@@ -263,136 +263,187 @@ func (c *Controller) drive(ctx context.Context, cand Candidate, model modelCoord
 		if err != nil {
 			return Result{}, err
 		}
-		switch ctrl.Phase {
-		case "IDLE", "CONFIRMED":
-			if ctrl.Phase == "CONFIRMED" && state.ConfirmedVersion == model.version {
-				records, lerr := c.loadRecords(ctx)
-				if lerr != nil {
-					return Result{}, lerr
-				}
-				return c.release(ctx, model, records, record)
-			}
-			expectedVersion := state.RemoteTip
-			if expectedVersion == "" || expectedVersion == "none" {
-				expectedVersion = "v0"
-			}
-			expectedOldSHA := ""
-			records, lerr := c.loadRecords(ctx)
-			if lerr != nil {
-				return Result{}, lerr
-			}
-			if records.RemoteTipVersion == expectedVersion {
-				expectedOldSHA = records.RemoteTipSHA
-			}
-			if expectedOldSHA == "" {
-				expectedOldSHA = cand.BaseSHA
-			}
-			record.ExpectedOldSHAModel = expectedOldSHA
-			record.ExpectedGeneration = state.RemoteGeneration
-			records.Candidates[model.version] = record
-			if serr := c.saveRecords(ctx, records); serr != nil {
-				return Result{}, serr
-			}
-			auth, aerr := c.a.AuthorizePublish(ctx, AuthorizePublishRequest{
-				OpID: record.OpID, Worker: model.worker, Lease: model.lease, Epoch: model.epoch,
-				Version: model.version, ExpectedVersion: expectedVersion, ExpectedGeneration: state.RemoteGeneration,
-			})
-			if aerr != nil {
-				return Result{}, aerr
-			}
-			if !auth.Authorized {
-				return Result{}, fmt.Errorf("publication: authorization for %s was rejected", model.version)
-			}
-		case "AUTHORIZED":
-			if _, ierr := c.a.IssuePush(ctx, IssuePushRequest{}); ierr != nil {
-				return Result{}, ierr
-			}
-		case "ISSUED":
-			head, contains, rerr := c.opts.Git.BranchContainsSHA(ctx, record.RepoURL, record.WorkBranch, record.CandidateSHA, cand.Auth)
-			if rerr != nil {
-				_, _ = c.a.Restart(ctx, RestartRequest{})
-				return Result{}, nil //nolint:nilerr // A transient git probe failure schedules Restart and retries on the next tick.
-			}
-			if !contains || head != record.CandidateSHA {
-				_, _ = c.a.Restart(ctx, RestartRequest{})
-				return Result{}, nil
-			}
-			applied, uerr := c.a.RemoteUpdate(ctx, RemoteUpdateRequest{
-				OpID: record.OpID, Worker: model.worker, Lease: model.lease, Epoch: model.epoch,
-				Version: model.version, ExpectedVersion: state.RemoteTip, ExpectedGeneration: record.ExpectedGeneration,
-			})
-			if uerr != nil {
-				return Result{}, uerr
-			}
-			if !applied.Applied {
-				return Result{}, nil
-			}
-			records, lerr := c.loadRecords(ctx)
-			if lerr != nil {
-				return Result{}, lerr
-			}
-			records.RemoteTipVersion = model.version
-			records.RemoteTipSHA = record.CandidateSHA
-			records.RemoteGeneration = state.RemoteGeneration + 1
-			if serr := c.saveRecords(ctx, records); serr != nil {
-				return Result{}, serr
-			}
-		case "REMOTE":
-			_, contains, rerr := c.opts.Git.BranchContainsSHA(ctx, record.RepoURL, record.WorkBranch, record.CandidateSHA, cand.Auth)
-			if rerr != nil {
-				return Result{}, nil //nolint:nilerr // A transient git probe failure leaves the candidate for a later reconcile tick.
-			}
-			if !contains {
-				return Result{}, nil
-			}
-			ack, aerr := c.a.ReceiveAck(ctx, ReceiveAckRequest{Epoch: model.epoch})
-			if aerr != nil {
-				return Result{}, aerr
-			}
-			if !ack.Confirmed {
-				return Result{}, nil
-			}
-			records, lerr := c.loadRecords(ctx)
-			if lerr != nil {
-				return Result{}, lerr
-			}
-			records.ConfirmedVersion = model.version
-			records.ConfirmedSHA = record.CandidateSHA
-			if serr := c.saveRecords(ctx, records); serr != nil {
-				return Result{}, serr
-			}
-			return c.release(ctx, model, records, record)
-		case "UNKNOWN":
-			head, contains, rerr := c.opts.Git.BranchContainsSHA(ctx, record.RepoURL, record.WorkBranch, record.CandidateSHA, cand.Auth)
-			if rerr != nil {
-				return Result{}, nil //nolint:nilerr // A transient git probe failure leaves the candidate for a later reconcile tick.
-			}
-			observedVersion := "v0"
-			observedGeneration := state.RemoteGeneration
-			if contains && head == record.CandidateSHA {
-				observedVersion = model.version
-				observedGeneration = record.ExpectedGeneration + 1
-			}
-			observe, oerr := c.a.ObserveRemote(ctx, ObserveRemoteRequest{
-				Epoch: model.epoch, Tip: observedVersion, Generation: observedGeneration, Readable: true,
-			})
-			if oerr != nil {
-				return Result{}, oerr
-			}
-			if !observe.Observed {
-				return Result{}, nil
-			}
-			rec, recErr := c.a.Reconcile(ctx, ReconcileRequest{Epoch: model.epoch})
-			if recErr != nil {
-				return Result{}, recErr
-			}
-			if !rec.Reconciled {
-				return Result{}, nil
-			}
-		default:
-			return Result{}, nil
+		result, done, err := c.driveStep(ctx, cand, model, &record, state, ctrl)
+		if done || err != nil {
+			return result, err
 		}
 	}
+}
+
+func (c *Controller) driveStep(
+	ctx context.Context,
+	cand Candidate,
+	model modelCoords,
+	record *candidateRecord,
+	state *PublicationStateResponse,
+	ctrl PublicationCtrl,
+) (Result, bool, error) {
+	switch ctrl.Phase {
+	case "IDLE", "CONFIRMED":
+		return c.stepAdmit(ctx, cand, model, record, state, ctrl)
+	case "AUTHORIZED":
+		_, err := c.a.IssuePush(ctx, IssuePushRequest{})
+		return Result{}, false, err
+	case "ISSUED":
+		return c.stepIssued(ctx, cand, model, record, state)
+	case "REMOTE":
+		return c.stepRemote(ctx, cand, model, record)
+	case "UNKNOWN":
+		return c.stepUnknown(ctx, cand, model, record, state)
+	default:
+		return Result{}, true, nil
+	}
+}
+
+func (c *Controller) stepAdmit(
+	ctx context.Context,
+	cand Candidate,
+	model modelCoords,
+	record *candidateRecord,
+	state *PublicationStateResponse,
+	ctrl PublicationCtrl,
+) (Result, bool, error) {
+	if ctrl.Phase == "CONFIRMED" && state.ConfirmedVersion == model.version {
+		records, err := c.loadRecords(ctx)
+		if err != nil {
+			return Result{}, true, err
+		}
+		result, err := c.release(ctx, model, records, *record)
+		return result, true, err
+	}
+	return c.authorizePublish(ctx, cand, model, record, state)
+}
+
+func (c *Controller) authorizePublish(
+	ctx context.Context,
+	cand Candidate,
+	model modelCoords,
+	record *candidateRecord,
+	state *PublicationStateResponse,
+) (Result, bool, error) {
+	expectedVersion := state.RemoteTip
+	if expectedVersion == "" || expectedVersion == "none" {
+		expectedVersion = "v0"
+	}
+	expectedOldSHA := ""
+	records, err := c.loadRecords(ctx)
+	if err != nil {
+		return Result{}, true, err
+	}
+	if records.RemoteTipVersion == expectedVersion {
+		expectedOldSHA = records.RemoteTipSHA
+	}
+	if expectedOldSHA == "" {
+		expectedOldSHA = cand.BaseSHA
+	}
+	record.ExpectedOldSHAModel = expectedOldSHA
+	record.ExpectedGeneration = state.RemoteGeneration
+	records.Candidates[model.version] = *record
+	if err := c.saveRecords(ctx, records); err != nil {
+		return Result{}, true, err
+	}
+	auth, err := c.a.AuthorizePublish(ctx, AuthorizePublishRequest{
+		OpID: record.OpID, Worker: model.worker, Lease: model.lease, Epoch: model.epoch,
+		Version: model.version, ExpectedVersion: expectedVersion, ExpectedGeneration: state.RemoteGeneration,
+	})
+	if err != nil {
+		return Result{}, true, err
+	}
+	if !auth.Authorized {
+		return Result{}, true, fmt.Errorf("publication: authorization for %s was rejected", model.version)
+	}
+	return Result{}, false, nil
+}
+
+func (c *Controller) stepIssued(ctx context.Context, cand Candidate, model modelCoords, record *candidateRecord, state *PublicationStateResponse) (Result, bool, error) {
+	head, contains, err := c.opts.Git.BranchContainsSHA(ctx, record.RepoURL, record.WorkBranch, record.CandidateSHA, cand.Auth)
+	if err != nil {
+		_, _ = c.a.Restart(ctx, RestartRequest{})
+		return Result{}, true, nil //nolint:nilerr // A transient git probe failure schedules Restart and retries on the next tick.
+	}
+	if !contains || head != record.CandidateSHA {
+		_, _ = c.a.Restart(ctx, RestartRequest{})
+		return Result{}, true, nil
+	}
+	applied, err := c.a.RemoteUpdate(ctx, RemoteUpdateRequest{
+		OpID: record.OpID, Worker: model.worker, Lease: model.lease, Epoch: model.epoch,
+		Version: model.version, ExpectedVersion: state.RemoteTip, ExpectedGeneration: record.ExpectedGeneration,
+	})
+	if err != nil {
+		return Result{}, true, err
+	}
+	if !applied.Applied {
+		return Result{}, true, nil
+	}
+	records, err := c.loadRecords(ctx)
+	if err != nil {
+		return Result{}, true, err
+	}
+	records.RemoteTipVersion = model.version
+	records.RemoteTipSHA = record.CandidateSHA
+	records.RemoteGeneration = state.RemoteGeneration + 1
+	if err := c.saveRecords(ctx, records); err != nil {
+		return Result{}, true, err
+	}
+	return Result{}, false, nil
+}
+
+func (c *Controller) stepRemote(ctx context.Context, cand Candidate, model modelCoords, record *candidateRecord) (Result, bool, error) {
+	_, contains, err := c.opts.Git.BranchContainsSHA(ctx, record.RepoURL, record.WorkBranch, record.CandidateSHA, cand.Auth)
+	if err != nil {
+		return Result{}, true, nil //nolint:nilerr // A transient git probe failure leaves the candidate for a later reconcile tick.
+	}
+	if !contains {
+		return Result{}, true, nil
+	}
+	ack, err := c.a.ReceiveAck(ctx, ReceiveAckRequest{Epoch: model.epoch})
+	if err != nil {
+		return Result{}, true, err
+	}
+	if !ack.Confirmed {
+		return Result{}, true, nil
+	}
+	records, err := c.loadRecords(ctx)
+	if err != nil {
+		return Result{}, true, err
+	}
+	records.ConfirmedVersion = model.version
+	records.ConfirmedSHA = record.CandidateSHA
+	if err := c.saveRecords(ctx, records); err != nil {
+		return Result{}, true, err
+	}
+	result, err := c.release(ctx, model, records, *record)
+	return result, true, err
+}
+
+func (c *Controller) stepUnknown(ctx context.Context, cand Candidate, model modelCoords, record *candidateRecord, state *PublicationStateResponse) (Result, bool, error) {
+	head, contains, err := c.opts.Git.BranchContainsSHA(ctx, record.RepoURL, record.WorkBranch, record.CandidateSHA, cand.Auth)
+	if err != nil {
+		return Result{}, true, nil //nolint:nilerr // A transient git probe failure leaves the candidate for a later reconcile tick.
+	}
+	observedVersion := "v0"
+	observedGeneration := state.RemoteGeneration
+	if contains && head == record.CandidateSHA {
+		observedVersion = model.version
+		observedGeneration = record.ExpectedGeneration + 1
+	}
+	observe, err := c.a.ObserveRemote(ctx, ObserveRemoteRequest{
+		Epoch: model.epoch, Tip: observedVersion, Generation: observedGeneration, Readable: true,
+	})
+	if err != nil {
+		return Result{}, true, err
+	}
+	if !observe.Observed {
+		return Result{}, true, nil
+	}
+	rec, err := c.a.Reconcile(ctx, ReconcileRequest{Epoch: model.epoch})
+	if err != nil {
+		return Result{}, true, err
+	}
+	if !rec.Reconciled {
+		return Result{}, true, nil
+	}
+	return Result{}, false, nil
 }
 
 func (c *Controller) release(ctx context.Context, model modelCoords, records publicationRecords, record candidateRecord) (Result, error) {

@@ -89,25 +89,47 @@ func (a *MergeActor) repairRecoveredEnvelope(
 	env actorrt.PersistedEnvelope[MergeCtrl, MergeDomain],
 ) (MergeCtrl, MergeDomain, []protocol.OutboxEnvelope, uint64, *mergetypes.RecoverResp, bool) {
 	oldCtrl := env.Control
-	dom := env.Domain
+	dom := normalizeRecoveredDomain(env.Domain)
+	outbox := slices.Clone(env.Outbox)
+	nextSeq := env.NextOutboxSeq
+	resp := &mergetypes.RecoverResp{}
+
+	liveClaims := liveClaimSet(dom)
+	torn := tornTickets(oldCtrl, dom)
+	pending := pendingReleases(a.effectiveActorID(), oldCtrl, dom, torn, liveClaims)
+	newCtrl := rebuildRecoveredCtrl(a.effectiveActorID(), oldCtrl, dom, pending)
+	resp.ReleasedClaims = len(pending)
+	resp.RequeuedTickets = len(newCtrl.Queue)
+	changed := !mergeCtrlEqual(oldCtrl, newCtrl)
+
+	dom, outbox, nextSeq, restored, noticesChanged := restoreTornNotices(a, dom, outbox, nextSeq, torn, oldCtrl)
+	resp.RestoredNotices += restored
+	changed = changed || noticesChanged
+	resp.Repaired = changed
+	return newCtrl, dom, outbox, nextSeq, resp, changed
+}
+
+func normalizeRecoveredDomain(dom MergeDomain) MergeDomain {
 	if dom.Tickets == nil {
 		// An empty ticket map is omitted by the JSON encoding, so a nil map is
 		// normal after a restart. Preserve History/Notices: they are the durable
 		// evidence a cold recovery repairs from.
 		dom.Tickets = make(map[string]mergedomain.Ticket)
 	}
-	outbox := slices.Clone(env.Outbox)
-	nextSeq := env.NextOutboxSeq
-	resp := &mergetypes.RecoverResp{}
-	changed := false
+	return dom
+}
 
+func liveClaimSet(dom MergeDomain) map[string]bool {
 	liveClaims := make(map[string]bool, len(dom.Tickets)+1)
 	for _, ticket := range dom.Tickets {
 		if key := strings.TrimSpace(ticket.ClaimKey); key != "" && key != noneValue {
 			liveClaims[key] = true
 		}
 	}
+	return liveClaims
+}
 
+func tornTickets(oldCtrl MergeCtrl, dom MergeDomain) map[string]bool {
 	// Torn tickets are the ones the control projection still marks active while
 	// the domain no longer tracks them. Terminal history rows alone are not
 	// enough: a settled ticket whose acknowledgement was already acknowledged is
@@ -133,7 +155,10 @@ func (a *MergeActor) repairRecoveredEnvelope(
 			torn[id] = true
 		}
 	}
+	return torn
+}
 
+func pendingReleases(actorID string, oldCtrl MergeCtrl, dom MergeDomain, torn, liveClaims map[string]bool) []string {
 	pending := make([]string, 0, len(oldCtrl.PendingReleases)+len(torn))
 	seenPending := make(map[string]bool, cap(pending))
 	addPending := func(key string) {
@@ -157,13 +182,16 @@ func (a *MergeActor) repairRecoveredEnvelope(
 		if history, ok := latestHistory(dom, id); ok {
 			key := strings.TrimSpace(history.LeaseKey)
 			if !activeValue(key) {
-				key = mergedomain.ClaimKey(nonEmpty(a.effectiveActorID(), "merge"), id, history.Attempt)
+				key = mergedomain.ClaimKey(nonEmpty(actorID, "merge"), id, history.Attempt)
 			}
 			addPending(key)
 		}
 	}
 	slices.Sort(pending)
+	return pending
+}
 
+func rebuildRecoveredCtrl(actorID string, oldCtrl MergeCtrl, dom MergeDomain, pending []string) MergeCtrl {
 	newCtrl := cloneMergeCtrl(oldCtrl)
 	newCtrl.Queue = make([]string, 0, len(dom.Queue))
 	newCtrl.TicketClaims = make(map[string]string, len(dom.Tickets)+1)
@@ -174,7 +202,7 @@ func (a *MergeActor) repairRecoveredEnvelope(
 			continue
 		}
 		newCtrl.Queue = append(newCtrl.Queue, id)
-		newCtrl.TicketClaims[id] = recoveredClaimKey(a.effectiveActorID(), id, ticket, oldCtrl)
+		newCtrl.TicketClaims[id] = recoveredClaimKey(actorID, id, ticket, oldCtrl)
 		newCtrl.TicketRuns[id] = ticket.Candidate.RunID
 	}
 	newCtrl.InFlight = noneValue
@@ -183,7 +211,7 @@ func (a *MergeActor) repairRecoveredEnvelope(
 	if id := strings.TrimSpace(dom.InFlight); id != "" {
 		if ticket, ok := dom.Ticket(id); ok {
 			newCtrl.InFlight = id
-			newCtrl.InFlightClaim = recoveredClaimKey(a.effectiveActorID(), id, ticket, oldCtrl)
+			newCtrl.InFlightClaim = recoveredClaimKey(actorID, id, ticket, oldCtrl)
 			newCtrl.TicketClaims[id] = newCtrl.InFlightClaim
 			newCtrl.TicketRuns[id] = ticket.Candidate.RunID
 			switch {
@@ -202,12 +230,19 @@ func (a *MergeActor) repairRecoveredEnvelope(
 	if dom.LatestTargetEpoch > newCtrl.LatestEpoch {
 		newCtrl.LatestEpoch = dom.LatestTargetEpoch
 	}
-	resp.ReleasedClaims = len(pending)
-	resp.RequeuedTickets = len(newCtrl.Queue)
-	if !mergeCtrlEqual(oldCtrl, newCtrl) {
-		changed = true
-	}
+	return newCtrl
+}
 
+func restoreTornNotices(
+	a *MergeActor,
+	dom MergeDomain,
+	outbox []protocol.OutboxEnvelope,
+	nextSeq uint64,
+	torn map[string]bool,
+	oldCtrl MergeCtrl,
+) (MergeDomain, []protocol.OutboxEnvelope, uint64, int, bool) {
+	restored := 0
+	changed := false
 	for id := range torn {
 		history, ok := latestHistory(dom, id)
 		if !ok || history.Status == mergetypes.TicketStatusCancelled {
@@ -215,7 +250,7 @@ func (a *MergeActor) repairRecoveredEnvelope(
 		}
 		if ensured, noticeChanged := dom.EnsureNotice(id); noticeChanged {
 			dom = ensured
-			resp.RestoredNotices++
+			restored++
 			changed = true
 		}
 		if hasNoticeOutbox(outbox, id) {
@@ -233,12 +268,10 @@ func (a *MergeActor) repairRecoveredEnvelope(
 			CorrelationID:   id,
 			CreatedAt:       time.Now().UTC(),
 		})
-		resp.RestoredNotices++
+		restored++
 		changed = true
 	}
-
-	resp.Repaired = changed
-	return newCtrl, dom, outbox, nextSeq, resp, changed
+	return dom, outbox, nextSeq, restored, changed
 }
 
 func activeValue(value string) bool {

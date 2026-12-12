@@ -109,12 +109,9 @@ func buildEmbeddedBundlerBundle(bundleRoot, targetOS, arch, cacheDir, cliVersion
 		return err
 	}
 
-	absBundleRoot, err := filepath.Abs(bundleRoot)
+	absBundleRoot, err := prepareBundleRoot(bundleRoot)
 	if err != nil {
-		return fmt.Errorf("resolve output bundle dir %q: %w", bundleRoot, err)
-	}
-	if err := os.MkdirAll(absBundleRoot, 0o755); err != nil {
-		return fmt.Errorf("create bundle directory %q: %w", absBundleRoot, err)
+		return err
 	}
 
 	stageDir, err := os.MkdirTemp("", "sofa-copilot-bundler-*")
@@ -130,56 +127,92 @@ func buildEmbeddedBundlerBundle(bundleRoot, targetOS, arch, cacheDir, cliVersion
 	stagedCmdDir := filepath.Join(stageDir, "cmd", "sofa-harness-copilot")
 	childEnv := stripGoModFlags(os.Environ())
 
-	var bundlerCacheDir string
-	cacheHit := false
-	if cacheDir != "" {
-		absCacheDir, err := filepath.Abs(cacheDir)
-		if err != nil {
-			return fmt.Errorf("resolve cache dir %q: %w", cacheDir, err)
-		}
-		bundlerCacheDir = filepath.Join(absCacheDir, "copilot-bundler-"+targetOS+"-"+arch)
-		cachedEntry := filepath.Join(bundlerCacheDir, "zcopilot_"+targetOS+"_"+arch+".go")
-		if isBundlerCacheValid(cachedEntry, cliVersion) {
-			if err := copyMatchingFiles(bundlerCacheDir, stagedCmdDir, "zcopilot"); err != nil {
-				return fmt.Errorf("restore cached bundler artifacts from %q: %w", bundlerCacheDir, err)
-			}
-			cacheHit = true
-			fmt.Printf("Using cached copilot-sdk bundler artifacts from %s\n", bundlerCacheDir)
-		}
-	}
-
-	if !cacheHit {
-		args := []string{
-			"run", "github.com/github/copilot-sdk/go/cmd/bundler",
-			"--platform", targetOS + "/" + arch,
-			"--output", stagedCmdDir,
-		}
-		if cliVersion != "" {
-			args = append(args, "--cli-version", cliVersion)
-		}
-		// One-shot bundler: no caller context exists, so the background context
-		// is the best available cancellation scope.
-		cmd := exec.CommandContext(context.Background(), "go", args...)
-		cmd.Dir = stageDir
-		cmd.Env = childEnv
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("run copilot-sdk cmd/bundler: %w: %s", err, strings.TrimSpace(string(out)))
-		}
-
-		if bundlerCacheDir != "" {
-			if err := os.MkdirAll(bundlerCacheDir, 0o755); err != nil {
-				return fmt.Errorf("create bundler cache dir %q: %w", bundlerCacheDir, err)
-			}
-			if err := copyMatchingFiles(stagedCmdDir, bundlerCacheDir, "zcopilot"); err != nil {
-				return fmt.Errorf("save bundler cache to %q: %w", bundlerCacheDir, err)
-			}
-		}
+	if err := ensureBundlerArtifacts(stageDir, stagedCmdDir, targetOS, arch, cacheDir, cliVersion, childEnv); err != nil {
+		return err
 	}
 
 	pluginDest := filepath.Join(absBundleRoot, bundleEntryName(targetOS))
 	if err := buildTargetBinary(stageDir, "./cmd/sofa-harness-copilot", pluginDest, targetOS, arch, childEnv); err != nil {
 		return fmt.Errorf("build sofa-harness-copilot: %w", err)
+	}
+	return nil
+}
+
+func prepareBundleRoot(bundleRoot string) (string, error) {
+	absBundleRoot, err := filepath.Abs(bundleRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolve output bundle dir %q: %w", bundleRoot, err)
+	}
+	if err := os.MkdirAll(absBundleRoot, 0o755); err != nil {
+		return "", fmt.Errorf("create bundle directory %q: %w", absBundleRoot, err)
+	}
+	return absBundleRoot, nil
+}
+
+func ensureBundlerArtifacts(stageDir, stagedCmdDir, targetOS, arch, cacheDir, cliVersion string, childEnv []string) error {
+	bundlerCacheDir, cacheHit, err := restoreBundlerCache(stagedCmdDir, targetOS, arch, cacheDir, cliVersion)
+	if err != nil {
+		return err
+	}
+	if cacheHit {
+		return nil
+	}
+	if err := runCopilotBundler(stageDir, stagedCmdDir, targetOS, arch, cliVersion, childEnv); err != nil {
+		return err
+	}
+	return saveBundlerCache(stagedCmdDir, bundlerCacheDir)
+}
+
+func restoreBundlerCache(stagedCmdDir, targetOS, arch, cacheDir, cliVersion string) (string, bool, error) {
+	var bundlerCacheDir string
+	if cacheDir != "" {
+		absCacheDir, err := filepath.Abs(cacheDir)
+		if err != nil {
+			return "", false, fmt.Errorf("resolve cache dir %q: %w", cacheDir, err)
+		}
+		bundlerCacheDir = filepath.Join(absCacheDir, "copilot-bundler-"+targetOS+"-"+arch)
+		cachedEntry := filepath.Join(bundlerCacheDir, "zcopilot_"+targetOS+"_"+arch+".go")
+		if isBundlerCacheValid(cachedEntry, cliVersion) {
+			if err := copyMatchingFiles(bundlerCacheDir, stagedCmdDir, "zcopilot"); err != nil {
+				return "", false, fmt.Errorf("restore cached bundler artifacts from %q: %w", bundlerCacheDir, err)
+			}
+			fmt.Printf("Using cached copilot-sdk bundler artifacts from %s\n", bundlerCacheDir)
+			return bundlerCacheDir, true, nil
+		}
+	}
+	return bundlerCacheDir, false, nil
+}
+
+func runCopilotBundler(stageDir, stagedCmdDir, targetOS, arch, cliVersion string, childEnv []string) error {
+	args := []string{
+		"run", "github.com/github/copilot-sdk/go/cmd/bundler",
+		"--platform", targetOS + "/" + arch,
+		"--output", stagedCmdDir,
+	}
+	if cliVersion != "" {
+		args = append(args, "--cli-version", cliVersion)
+	}
+	// One-shot bundler: no caller context exists, so the background context
+	// is the best available cancellation scope.
+	cmd := exec.CommandContext(context.Background(), "go", args...)
+	cmd.Dir = stageDir
+	cmd.Env = childEnv
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("run copilot-sdk cmd/bundler: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func saveBundlerCache(stagedCmdDir, bundlerCacheDir string) error {
+	if bundlerCacheDir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(bundlerCacheDir, 0o755); err != nil {
+		return fmt.Errorf("create bundler cache dir %q: %w", bundlerCacheDir, err)
+	}
+	if err := copyMatchingFiles(stagedCmdDir, bundlerCacheDir, "zcopilot"); err != nil {
+		return fmt.Errorf("save bundler cache to %q: %w", bundlerCacheDir, err)
 	}
 	return nil
 }

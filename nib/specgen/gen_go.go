@@ -320,41 +320,47 @@ func goDomainProdSigs(ir *ActorSpecIR) (map[string]domainProdSig, error) {
 
 // goWalkDomainCalls reports every spec domain method call of one action.
 func goWalkDomainCalls(ir *ActorSpecIR, action *ActionIR, domName string, report func(method, outcome string, line int) error) error {
-	var walk func(stages []StageIR) error
-	walk = func(stages []StageIR) error {
-		for i := range stages {
-			stage := &stages[i]
-			switch stage.Kind {
-			case StageAssign, StageReturn:
-				for _, value := range stage.Values {
-					if method, outcome, ok := goDomainValueCall(domName, value); ok {
-						if err := report(method, outcome, stage.Line); err != nil {
-							return err
-						}
-					}
-				}
-			case StageDomainCall:
-				if stage.Call == nil {
-					return fmt.Errorf("specgen: malformed domain call at %s line %d", ir.File, stage.Line)
-				}
-				if err := report(stage.Call.Method, "", stage.Line); err != nil {
-					return err
-				}
-			}
-			for _, part := range [][]StageIR{stage.Init, stage.Body, stage.Else} {
-				if err := walk(part); err != nil {
-					return err
-				}
-			}
-			for _, clause := range stage.Cases {
-				if err := walk(clause.Body); err != nil {
+	return walkDomainStages(ir, domName, report, action.Stages)
+}
+
+func walkDomainStages(ir *ActorSpecIR, domName string, report func(method, outcome string, line int) error, stages []StageIR) error {
+	for i := range stages {
+		if err := walkDomainStage(ir, domName, report, &stages[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func walkDomainStage(ir *ActorSpecIR, domName string, report func(method, outcome string, line int) error, stage *StageIR) error {
+	switch stage.Kind {
+	case StageAssign, StageReturn:
+		for _, value := range stage.Values {
+			if method, outcome, ok := goDomainValueCall(domName, value); ok {
+				if err := report(method, outcome, stage.Line); err != nil {
 					return err
 				}
 			}
 		}
-		return nil
+	case StageDomainCall:
+		if stage.Call == nil {
+			return fmt.Errorf("specgen: malformed domain call at %s line %d", ir.File, stage.Line)
+		}
+		if err := report(stage.Call.Method, "", stage.Line); err != nil {
+			return err
+		}
 	}
-	return walk(action.Stages)
+	for _, part := range [][]StageIR{stage.Init, stage.Body, stage.Else} {
+		if err := walkDomainStages(ir, domName, report, part); err != nil {
+			return err
+		}
+	}
+	for _, clause := range stage.Cases {
+		if err := walkDomainStages(ir, domName, report, clause.Body); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // goDomainValueCall unwraps one assignment/return value to the spec domain call
@@ -861,9 +867,16 @@ func reminderRoutes(ir *ActorSpecIR) []reminderRoute {
 // renderHelpers emits the persistence, transport and reminder adapters.
 func (g *goActorGen) renderHelpers() {
 	ir := g.ir
-	ctrl, dom := ir.CtrlType, ir.DomainType
-	envType := "actorrt.PersistedEnvelope[" + ctrl + ", " + dom + "]"
+	g.renderCloneHelper(ir)
+	g.renderEnvelopeHelpers(ir)
+	g.renderWakeHelpers(ir)
+	g.renderAckOutboxHelper(ir)
+	g.renderReminderDispatch(ir)
+	g.renderWakeDrain(ir)
+}
 
+func (g *goActorGen) renderCloneHelper(ir *ActorSpecIR) {
+	ctrl := ir.CtrlType
 	g.linef("// clone%s copies the container fields of %s so a chained write can never", ctrl, ctrl)
 	g.linef("// alias the snapshot an earlier stage read.")
 	g.linef("func clone%s(in %s) %s {", ctrl, ctrl, ctrl)
@@ -881,7 +894,11 @@ func (g *goActorGen) renderHelpers() {
 	g.depth--
 	g.linef("}")
 	g.linef("")
+}
 
+func (g *goActorGen) renderEnvelopeHelpers(ir *ActorSpecIR) {
+	ctrl, dom := ir.CtrlType, ir.DomainType
+	envType := "actorrt.PersistedEnvelope[" + ctrl + ", " + dom + "]"
 	g.linef("// loadEnvelope reads the single actor envelope of this actor instance.")
 	g.linef("func (a *%s) loadEnvelope(ctx context.Context) (%s, error) {", ir.ActorType, envType)
 	g.depth++
@@ -912,7 +929,9 @@ func (g *goActorGen) renderHelpers() {
 	g.depth--
 	g.linef("}")
 	g.linef("")
+}
 
+func (g *goActorGen) renderWakeHelpers(ir *ActorSpecIR) {
 	g.linef("// publishWake asks for one asynchronous turn on this very actor.")
 	g.linef("func (a *%s) publishWake(ctx context.Context, targetMethod, reason string) {", ir.ActorType)
 	g.depth++
@@ -961,70 +980,80 @@ func (g *goActorGen) renderHelpers() {
 	g.depth--
 	g.linef("}")
 	g.linef("")
+}
 
+func (g *goActorGen) renderAckOutboxHelper(ir *ActorSpecIR) {
 	g.linef("// AckOutbox settles one delivered outbox row from the owning instance, so the")
 	g.linef("// relay never mutates actor state through a second code path.")
 	g.linef("func (a *%s) AckOutbox(ctx context.Context, req *protocol.AckOutboxReq) (*protocol.AckOutboxResp, error) {", ir.ActorType)
 	g.depth++
-	g.linef("return a.rt.AckOutbox(ctx, &a.turnMu, a.GetStateManager(), a.ID(), default%s(), *new(%s), req)", ctrl, dom)
+	g.linef("return a.rt.AckOutbox(ctx, &a.turnMu, a.GetStateManager(), a.ID(), default%s(), *new(%s), req)", ir.CtrlType, ir.DomainType)
 	g.depth--
 	g.linef("}")
 	g.linef("")
+}
 
-	if routes := reminderRoutes(ir); len(routes) > 0 {
-		g.linef("// DispatchReminder routes one durable reminder payload to the action the spec")
-		g.linef("// bound to that reminder name.")
-		g.linef("func (a *%s) DispatchReminder(ctx context.Context, reminderName string, raw []byte) (bool, error) {", ir.ActorType)
+func (g *goActorGen) renderReminderDispatch(ir *ActorSpecIR) {
+	routes := reminderRoutes(ir)
+	if len(routes) == 0 {
+		return
+	}
+	g.linef("// DispatchReminder routes one durable reminder payload to the action the spec")
+	g.linef("// bound to that reminder name.")
+	g.linef("func (a *%s) DispatchReminder(ctx context.Context, reminderName string, raw []byte) (bool, error) {", ir.ActorType)
+	g.depth++
+	g.linef("switch reminderName {")
+	for _, route := range routes {
+		g.linef("case %q:", route.name)
 		g.depth++
-		g.linef("switch reminderName {")
-		for _, route := range routes {
-			g.linef("case %q:", route.name)
-			g.depth++
-			g.linef("var req %s", route.req)
-			g.linef("if err := json.Unmarshal(raw, &req); err != nil {")
-			g.depth++
-			g.linef("return false, err")
-			g.depth--
-			g.linef("}")
-			g.linef("if _, err := a.%s(ctx, req); err != nil {", route.method)
-			g.depth++
-			g.linef("return false, err")
-			g.depth--
-			g.linef("}")
-			g.linef("return true, nil")
-			g.depth--
-		}
-		g.linef("}")
-		g.linef("return false, nil")
+		g.linef("var req %s", route.req)
+		g.linef("if err := json.Unmarshal(raw, &req); err != nil {")
+		g.depth++
+		g.linef("return false, err")
 		g.depth--
 		g.linef("}")
-		g.linef("")
-	}
-
-	if targets := crossWakeTargets(ir); len(targets) > 0 {
-		g.linef("// drainWakeLoop replays the cross-method wakes a turn queued while no relay")
-		g.linef("// publisher was available, so a standalone runtime never loses a wake.")
-		g.linef("func (a *%s) drainWakeLoop(ctx context.Context) {", ir.ActorType)
+		g.linef("if _, err := a.%s(ctx, req); err != nil {", route.method)
 		g.depth++
-		for _, target := range targets {
-			arg := "ctx"
-			if target_action, ok := g.actionByMethod(target); ok && target_action.Req != "" {
-				arg += ", *new(" + target_action.Req + ")"
-			}
-			g.linef("a.loopMu.Lock()")
-			g.linef("loop%s := a.sfLoop_%s", target, target)
-			g.linef("a.sfLoop_%s = false", target)
-			g.linef("a.loopMu.Unlock()")
-			g.linef("if loop%s {", target)
-			g.depth++
-			g.linef("_, _ = a.%s(%s)", target, arg)
-			g.depth--
-			g.linef("}")
-		}
+		g.linef("return false, err")
 		g.depth--
 		g.linef("}")
-		g.linef("")
+		g.linef("return true, nil")
+		g.depth--
 	}
+	g.linef("}")
+	g.linef("return false, nil")
+	g.depth--
+	g.linef("}")
+	g.linef("")
+}
+
+func (g *goActorGen) renderWakeDrain(ir *ActorSpecIR) {
+	targets := crossWakeTargets(ir)
+	if len(targets) == 0 {
+		return
+	}
+	g.linef("// drainWakeLoop replays the cross-method wakes a turn queued while no relay")
+	g.linef("// publisher was available, so a standalone runtime never loses a wake.")
+	g.linef("func (a *%s) drainWakeLoop(ctx context.Context) {", ir.ActorType)
+	g.depth++
+	for _, target := range targets {
+		arg := "ctx"
+		if targetAction, ok := g.actionByMethod(target); ok && targetAction.Req != "" {
+			arg += ", *new(" + targetAction.Req + ")"
+		}
+		g.linef("a.loopMu.Lock()")
+		g.linef("loop%s := a.sfLoop_%s", target, target)
+		g.linef("a.sfLoop_%s = false", target)
+		g.linef("a.loopMu.Unlock()")
+		g.linef("if loop%s {", target)
+		g.depth++
+		g.linef("_, _ = a.%s(%s)", target, arg)
+		g.depth--
+		g.linef("}")
+	}
+	g.depth--
+	g.linef("}")
+	g.linef("")
 }
 
 // renderConstructor emits New<Actor> and the Dapr actor type accessor.
@@ -1137,39 +1166,50 @@ func (g *goActorGen) firstBoolField(typeName string) (string, bool) {
 		return "", false
 	}
 	for _, decl := range g.ir.parsed.file.Decls {
-		gen, ok := decl.(*ast.GenDecl)
-		if !ok || gen.Tok != token.TYPE {
-			continue
-		}
-		for _, spec := range gen.Specs {
-			ts, ok := spec.(*ast.TypeSpec)
-			if !ok || ts.Name.Name != typeName {
-				continue
-			}
-			structType, ok := ts.Type.(*ast.StructType)
-			if !ok {
-				return "", false
-			}
-			found := ""
-			for _, field := range structType.Fields.List {
-				ident, ok := field.Type.(*ast.Ident)
-				if !ok || ident.Name != "bool" {
-					continue
-				}
-				for _, name := range field.Names {
-					if found != "" {
-						return "", false
-					}
-					found = name.Name
-				}
-			}
-			if found == "" {
-				return "", false
-			}
-			return found, true
+		if field, matched := boolFieldInDecl(decl, typeName); matched {
+			return field, field != ""
 		}
 	}
 	return "", false
+}
+
+func boolFieldInDecl(decl ast.Decl, typeName string) (string, bool) {
+	gen, ok := decl.(*ast.GenDecl)
+	if !ok || gen.Tok != token.TYPE {
+		return "", false
+	}
+	for _, spec := range gen.Specs {
+		ts, ok := spec.(*ast.TypeSpec)
+		if !ok || ts.Name.Name != typeName {
+			continue
+		}
+		structType, ok := ts.Type.(*ast.StructType)
+		if !ok {
+			return "", true
+		}
+		return soleBoolField(structType)
+	}
+	return "", false
+}
+
+func soleBoolField(structType *ast.StructType) (string, bool) {
+	found := ""
+	for _, field := range structType.Fields.List {
+		ident, ok := field.Type.(*ast.Ident)
+		if !ok || ident.Name != "bool" {
+			continue
+		}
+		for _, name := range field.Names {
+			if found != "" {
+				return "", true
+			}
+			found = name.Name
+		}
+	}
+	if found == "" {
+		return "", true
+	}
+	return found, true
 }
 
 // renderAction emits one exported RPC method plus, for a SingleFlight action,
@@ -1948,62 +1988,15 @@ func (g *goActorGen) renderAssign(stage StageIR) error {
 			return g.renderContainerWrite(field, op, stage.Values[0].Args[1:], stage.Line)
 		}
 	}
-	prepared := stage.Values
-	if len(prepared) == 1 {
-		if method, outcome, ok := goDomainValueCall(g.domName, prepared[0]); ok {
-			sig, err := g.domainSig(method, stage.Line)
-			if err != nil {
-				return err
-			}
-			switch {
-			case sig.query:
-				return fmt.Errorf("specgen: read-only domain query %s cannot be called from a mutation action at %s line %d",
-					sig.method, g.methodName(), stage.Line)
-			case outcome == "":
-				return fmt.Errorf("specgen: domain method %s returns the next domain and an error, so its result must be wrapped in actorspec.Eval[T] or discarded at %s line %d",
-					sig.method, g.methodName(), stage.Line)
-			}
-			out, err := g.renderDomainMutation(sig, true)
-			if err != nil {
-				return err
-			}
-			prepared = []ExprIR{{Kind: ExprIdent, Name: out}}
-		}
+	prepared, err := g.prepareAssignValues(stage.Values, stage.Line)
+	if err != nil {
+		return err
 	}
-	if len(prepared) == 1 {
-		if method, ok := g.evalEffectsCall(prepared[0]); ok {
-			out, err := g.renderEffectsEval(method, prepared[0], stage.Line)
-			if err != nil {
-				return err
-			}
-			prepared = []ExprIR{{Kind: ExprIdent, Name: out}}
-		}
+	values, err := g.renderAssignValues(prepared)
+	if err != nil {
+		return err
 	}
-	if len(prepared) == 1 {
-		name, ok := g.directEffectsCall(prepared[0])
-		if ok && g.effectsArity(name) > 1 {
-			expanded, err := g.hoistMultiResult(&prepared[0], g.effectsArity(name))
-			if err != nil {
-				return err
-			}
-			prepared = expanded
-		}
-	}
-	values := make([]string, 0, len(prepared))
-	for i := range prepared {
-		text, err := g.prepareExpr(&prepared[i], "prevCtrl")
-		if err != nil {
-			return err
-		}
-		values = append(values, text)
-	}
-	targets := make([]string, 0, len(stage.Targets))
-	rooted := false
-	for i := range stage.Targets {
-		text, isCtrl := g.renderTarget(stage.Targets[i])
-		rooted = rooted || isCtrl
-		targets = append(targets, text)
-	}
+	targets, rooted := g.renderAssignTargets(stage.Targets)
 	operator := stage.Operator
 	if operator == "" {
 		operator = "="
@@ -2022,6 +2015,95 @@ func (g *goActorGen) renderAssign(stage StageIR) error {
 		g.linef("dirty = true")
 	}
 	return nil
+}
+
+func (g *goActorGen) prepareAssignValues(values []ExprIR, line int) ([]ExprIR, error) {
+	prepared := values
+	if len(prepared) != 1 {
+		return prepared, nil
+	}
+	out, ok, err := g.rewriteAssignDomain(prepared[0], line)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		prepared = []ExprIR{{Kind: ExprIdent, Name: out}}
+	}
+	out, ok, err = g.rewriteAssignEffects(prepared[0], line)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		prepared = []ExprIR{{Kind: ExprIdent, Name: out}}
+	}
+	name, ok := g.directEffectsCall(prepared[0])
+	if ok && g.effectsArity(name) > 1 {
+		expanded, err := g.hoistMultiResult(&prepared[0], g.effectsArity(name))
+		if err != nil {
+			return nil, err
+		}
+		prepared = expanded
+	}
+	return prepared, nil
+}
+
+func (g *goActorGen) rewriteAssignDomain(value ExprIR, line int) (string, bool, error) {
+	method, outcome, ok := goDomainValueCall(g.domName, value)
+	if !ok {
+		return "", false, nil
+	}
+	sig, err := g.domainSig(method, line)
+	if err != nil {
+		return "", false, err
+	}
+	switch {
+	case sig.query:
+		return "", false, fmt.Errorf("specgen: read-only domain query %s cannot be called from a mutation action at %s line %d",
+			sig.method, g.methodName(), line)
+	case outcome == "":
+		return "", false, fmt.Errorf("specgen: domain method %s returns the next domain and an error, so its result must be wrapped in actorspec.Eval[T] or discarded at %s line %d",
+			sig.method, g.methodName(), line)
+	}
+	out, err := g.renderDomainMutation(sig, true)
+	if err != nil {
+		return "", false, err
+	}
+	return out, true, nil
+}
+
+func (g *goActorGen) rewriteAssignEffects(value ExprIR, line int) (string, bool, error) {
+	method, ok := g.evalEffectsCall(value)
+	if !ok {
+		return "", false, nil
+	}
+	out, err := g.renderEffectsEval(method, value, line)
+	if err != nil {
+		return "", false, err
+	}
+	return out, true, nil
+}
+
+func (g *goActorGen) renderAssignValues(prepared []ExprIR) ([]string, error) {
+	values := make([]string, 0, len(prepared))
+	for i := range prepared {
+		text, err := g.prepareExpr(&prepared[i], "prevCtrl")
+		if err != nil {
+			return nil, err
+		}
+		values = append(values, text)
+	}
+	return values, nil
+}
+
+func (g *goActorGen) renderAssignTargets(irTargets []ExprIR) ([]string, bool) {
+	targets := make([]string, 0, len(irTargets))
+	rooted := false
+	for i := range irTargets {
+		text, isCtrl := g.renderTarget(irTargets[i])
+		rooted = rooted || isCtrl
+		targets = append(targets, text)
+	}
+	return targets, rooted
 }
 
 // renderDomainMutation lowers one mutation Domain call to the frozen production
@@ -2623,56 +2705,15 @@ func (g *goActorGen) effectsResults(method string) []string {
 func (g *goActorGen) renderExpr(e ExprIR, ctrlVar string) string {
 	switch e.Kind {
 	case ExprIdent:
-		// The generated turn always names its request parameter req, so a spec
-		// that called the parameter rem (a reminder payload) must still read the
-		// live argument instead of an undefined identifier.
-		if g.action != nil && g.action.Req != "" {
-			if name := g.reqParamName(g.action); name != "" && name != "req" && e.Name == name {
-				return "req"
-			}
-		}
-		switch e.Name {
-		case g.domName:
-			if g.domName != "" {
-				return "a.logic"
-			}
-		case g.fxName:
-			if g.fxName != "" {
-				return "a.fx"
-			}
-		case g.ctrlName:
-			if g.ctrlName != "" {
-				g.markCtrl(ctrlVar)
-				return ctrlVar
-			}
-		}
-		return e.Name
+		return g.renderIdent(e, ctrlVar)
 	case ExprLiteral, ExprOther:
 		return e.Value
 	case ExprSelector:
-		if e.X == nil {
-			return e.Name
-		}
-		if e.X.Kind == ExprIdent && g.ctrlName != "" && e.X.Name == g.ctrlName &&
-			ctrlVar != "nextCtrl" && g.readsFromNext(e.Name) {
-			g.useNext = true
-			return "nextCtrl." + e.Name
-		}
-		return g.renderExpr(*e.X, ctrlVar) + "." + e.Name
+		return g.renderSelector(e, ctrlVar)
 	case ExprIndex:
 		return g.renderExpr(*e.X, ctrlVar) + "[" + g.renderExpr(*e.Y, ctrlVar) + "]"
 	case ExprSlice:
-		low, high, max := "", "", ""
-		if e.Low != nil {
-			low = g.renderExpr(*e.Low, ctrlVar)
-		}
-		if e.High != nil {
-			high = g.renderExpr(*e.High, ctrlVar)
-		}
-		if e.Max != nil {
-			max = ":" + g.renderExpr(*e.Max, ctrlVar)
-		}
-		return g.renderExpr(*e.X, ctrlVar) + "[" + low + ":" + high + max + "]"
+		return g.renderSlice(e, ctrlVar)
 	case ExprStar:
 		return "*" + g.renderExpr(*e.X, ctrlVar)
 	case ExprParen:
@@ -2684,19 +2725,76 @@ func (g *goActorGen) renderExpr(e ExprIR, ctrlVar string) string {
 	case ExprKeyValue:
 		return g.renderExpr(*e.X, ctrlVar) + ": " + g.renderExpr(*e.Y, ctrlVar)
 	case ExprCompositeLit:
-		parts := make([]string, 0, len(e.Args))
-		for i := range e.Args {
-			parts = append(parts, g.renderExpr(e.Args[i], ctrlVar))
-		}
-		lit := "{" + strings.Join(parts, ", ") + "}"
-		if e.X == nil {
-			return lit
-		}
-		return g.renderExpr(*e.X, ctrlVar) + lit
+		return g.renderCompositeLit(e, ctrlVar)
 	case ExprCall:
 		return g.renderCall(e, ctrlVar)
 	}
 	return e.Value
+}
+
+func (g *goActorGen) renderIdent(e ExprIR, ctrlVar string) string {
+	// The generated turn always names its request parameter req, so a spec
+	// that called the parameter rem (a reminder payload) must still read the
+	// live argument instead of an undefined identifier.
+	if g.action != nil && g.action.Req != "" {
+		if name := g.reqParamName(g.action); name != "" && name != "req" && e.Name == name {
+			return "req"
+		}
+	}
+	switch e.Name {
+	case g.domName:
+		if g.domName != "" {
+			return "a.logic"
+		}
+	case g.fxName:
+		if g.fxName != "" {
+			return "a.fx"
+		}
+	case g.ctrlName:
+		if g.ctrlName != "" {
+			g.markCtrl(ctrlVar)
+			return ctrlVar
+		}
+	}
+	return e.Name
+}
+
+func (g *goActorGen) renderSelector(e ExprIR, ctrlVar string) string {
+	if e.X == nil {
+		return e.Name
+	}
+	if e.X.Kind == ExprIdent && g.ctrlName != "" && e.X.Name == g.ctrlName &&
+		ctrlVar != "nextCtrl" && g.readsFromNext(e.Name) {
+		g.useNext = true
+		return "nextCtrl." + e.Name
+	}
+	return g.renderExpr(*e.X, ctrlVar) + "." + e.Name
+}
+
+func (g *goActorGen) renderSlice(e ExprIR, ctrlVar string) string {
+	low, high, max := "", "", ""
+	if e.Low != nil {
+		low = g.renderExpr(*e.Low, ctrlVar)
+	}
+	if e.High != nil {
+		high = g.renderExpr(*e.High, ctrlVar)
+	}
+	if e.Max != nil {
+		max = ":" + g.renderExpr(*e.Max, ctrlVar)
+	}
+	return g.renderExpr(*e.X, ctrlVar) + "[" + low + ":" + high + max + "]"
+}
+
+func (g *goActorGen) renderCompositeLit(e ExprIR, ctrlVar string) string {
+	parts := make([]string, 0, len(e.Args))
+	for i := range e.Args {
+		parts = append(parts, g.renderExpr(e.Args[i], ctrlVar))
+	}
+	lit := "{" + strings.Join(parts, ", ") + "}"
+	if e.X == nil {
+		return lit
+	}
+	return g.renderExpr(*e.X, ctrlVar) + lit
 }
 
 // readsFromNext reports whether a ctrl field read must observe the mutable

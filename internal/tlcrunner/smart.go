@@ -214,42 +214,62 @@ func SelectAffectedModels(models []ModelArtifact, opts SelectOptions) []Decision
 // spread it, otherwise one shared actor would drag in every unrelated peer.
 func AffectedModelNames(models []ModelArtifact, opts SelectOptions) map[string]bool {
 	affected := map[string]bool{}
-	changed := map[string]bool{}
-	for _, path := range opts.ChangedPaths {
-		changed[filepath.ToSlash(path)] = true
-	}
+	changed := changedPathSet(opts.ChangedPaths)
 	changedActors := map[string]bool{}
 	for _, model := range models {
-		direct := false
-		inputs := append([]string{}, model.SourceSpecs...)
-		inputs = append(inputs, model.GoFiles...)
-		inputs = append(inputs, model.TLAFile, model.CFGFile)
-		for _, path := range inputs {
-			if path != "" && changed[filepath.ToSlash(path)] {
-				direct = true
-				break
-			}
-		}
-		if !direct && opts.Lock != nil {
-			if recorded, ok := opts.Lock.Models[model.Name]; ok && recorded.ArtifactSHA256 != model.Fingerprint() {
-				direct = true
-			}
-		}
-		if !direct && opts.BaselineLock != nil {
-			if base, ok := opts.BaselineLock.Models[model.Name]; !ok || base.ArtifactSHA256 != model.Fingerprint() {
-				direct = true
-			}
-		}
-		if !direct {
+		if !modelDirectlyChanged(model, opts, changed) {
 			continue
 		}
 		affected[model.Name] = true
-		if kindOf(model) == "single" {
-			for _, actor := range model.Actors {
-				changedActors[actor] = true
-			}
+		recordChangedActors(model, changedActors)
+	}
+	propagateActorChanges(models, affected, changedActors)
+	return affected
+}
+
+func changedPathSet(paths []string) map[string]bool {
+	changed := map[string]bool{}
+	for _, path := range paths {
+		changed[filepath.ToSlash(path)] = true
+	}
+	return changed
+}
+
+func modelDirectlyChanged(model ModelArtifact, opts SelectOptions, changed map[string]bool) bool {
+	for _, path := range modelInputs(model) {
+		if path != "" && changed[filepath.ToSlash(path)] {
+			return true
 		}
 	}
+	if opts.Lock != nil {
+		if recorded, ok := opts.Lock.Models[model.Name]; ok && recorded.ArtifactSHA256 != model.Fingerprint() {
+			return true
+		}
+	}
+	if opts.BaselineLock != nil {
+		if base, ok := opts.BaselineLock.Models[model.Name]; !ok || base.ArtifactSHA256 != model.Fingerprint() {
+			return true
+		}
+	}
+	return false
+}
+
+func modelInputs(model ModelArtifact) []string {
+	inputs := append([]string{}, model.SourceSpecs...)
+	inputs = append(inputs, model.GoFiles...)
+	return append(inputs, model.TLAFile, model.CFGFile)
+}
+
+func recordChangedActors(model ModelArtifact, changedActors map[string]bool) {
+	if kindOf(model) != "single" {
+		return
+	}
+	for _, actor := range model.Actors {
+		changedActors[actor] = true
+	}
+}
+
+func propagateActorChanges(models []ModelArtifact, affected, changedActors map[string]bool) {
 	for _, model := range models {
 		if affected[model.Name] {
 			continue
@@ -261,7 +281,6 @@ func AffectedModelNames(models []ModelArtifact, opts SelectOptions) map[string]b
 			}
 		}
 	}
-	return affected
 }
 
 func kindOf(model ModelArtifact) string { return orDefault(model.Kind, "single") }

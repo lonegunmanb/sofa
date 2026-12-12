@@ -49,6 +49,37 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	opts, code, ok := parseRunOptions(args, stderr)
+	if !ok {
+		return code
+	}
+	units, code, ok := loadSpecUnits(opts.specs.values, stderr)
+	if !ok {
+		return code
+	}
+	composeUnits, code, ok := loadComposeUnits(opts.composes.values, stderr)
+	if !ok {
+		return code
+	}
+	return executeRun(opts, units, composeUnits, stdout, stderr)
+}
+
+// runOptions is the fully parsed and validated command line.
+type runOptions struct {
+	specs      stringList
+	composes   stringList
+	check      bool
+	goOut      string
+	tlaOut     string
+	verify     bool
+	updateLock bool
+	checkLock  bool
+	baseRef    string
+	force      bool
+	supplied   map[string]bool
+}
+
+func parseRunOptions(args []string, stderr io.Writer) (*runOptions, int, bool) {
 	flags := flag.NewFlagSet("sofa-spec-gen", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 
@@ -70,7 +101,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if err := flags.Parse(args); err != nil {
-		return exitUsage
+		return nil, exitUsage, false
 	}
 	supplied := map[string]bool{}
 	flags.Visit(func(f *flag.Flag) { supplied[f.Name] = true })
@@ -78,14 +109,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		if !*verify {
 			_, _ = fmt.Fprintln(stderr, "sofa-spec-gen: --spec is required")
 			flags.Usage()
-			return exitUsage
+			return nil, exitUsage, false
 		}
 		// The verification gate is the one invocation that must cover the whole
 		// actor set, so a bare --verify discovers every declaration instead of
 		// silently verifying a subset.
 		if err := discoverContracts(&specs, &composes); err != nil {
 			_, _ = fmt.Fprintf(stderr, "sofa-spec-gen: %v\n", err)
-			return exitUsage
+			return nil, exitUsage, false
 		}
 	}
 
@@ -94,93 +125,122 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// instead, which is why multi-spec invocations must not pass --go-out.
 	if supplied["go-out"] && len(specs.values) > 1 {
 		_, _ = fmt.Fprintln(stderr, "sofa-spec-gen: --go-out requires a single --spec")
-		return exitUsage
+		return nil, exitUsage, false
 	}
 	// A cluster has no Go backend: it composes the already generated packages, so
 	// pairing --compose with --go-out would write nothing and mislead the caller.
 	if supplied["go-out"] && len(composes.values) > 0 {
 		_, _ = fmt.Fprintln(stderr, "sofa-spec-gen: --go-out cannot be combined with --compose")
-		return exitUsage
+		return nil, exitUsage, false
 	}
 	if supplied["compose"] && len(composes.values) == 0 {
 		_, _ = fmt.Fprintln(stderr, "sofa-spec-gen: --compose requires a non-empty path")
-		return exitUsage
+		return nil, exitUsage, false
 	}
 	// The ledger flags only make sense together with a real TLC run.
 	if (*updateLock || *checkLock || *baseRef != "" || *force) && !*verify {
 		_, _ = fmt.Fprintln(stderr, "sofa-spec-gen: --update-lock, --check-lock, --base-ref and --force require --verify")
-		return exitUsage
+		return nil, exitUsage, false
 	}
 	if supplied["go-out"] && *goOut == "" {
 		_, _ = fmt.Fprintln(stderr, "sofa-spec-gen: --go-out requires a non-empty directory")
-		return exitUsage
+		return nil, exitUsage, false
 	}
 	if supplied["tla-out"] && *tlaOut == "" {
 		_, _ = fmt.Fprintln(stderr, "sofa-spec-gen: --tla-out requires a non-empty directory")
-		return exitUsage
+		return nil, exitUsage, false
 	}
+	return &runOptions{
+		specs:      specs,
+		composes:   composes,
+		check:      *check,
+		goOut:      *goOut,
+		tlaOut:     *tlaOut,
+		verify:     *verify,
+		updateLock: *updateLock,
+		checkLock:  *checkLock,
+		baseRef:    *baseRef,
+		force:      *force,
+		supplied:   supplied,
+	}, exitOK, true
+}
 
-	units := make([]specUnit, 0, len(specs.values))
-	for _, spec := range specs.values {
+func loadSpecUnits(specs []string, stderr io.Writer) ([]specUnit, int, bool) {
+	units := make([]specUnit, 0, len(specs))
+	for _, spec := range specs {
 		ir, issues, err := specgen.Check(spec)
 		if err != nil {
 			var issue specgen.Issue
 			if errors.As(err, &issue) {
 				_, _ = fmt.Fprintln(stderr, issue.String())
-				return exitFinding
+				return nil, exitFinding, false
 			}
 			_, _ = fmt.Fprintf(stderr, "sofa-spec-gen: %v\n", err)
-			return exitFinding
+			return nil, exitFinding, false
 		}
 		for _, issue := range issues {
 			_, _ = fmt.Fprintln(stderr, issue.String())
 		}
 		if len(issues) > 0 {
 			_, _ = fmt.Fprintf(stderr, "sofa-spec-gen: %d violation(s) in %s\n", len(issues), spec)
-			return exitFinding
+			return nil, exitFinding, false
 		}
 		units = append(units, specUnit{spec: spec, ir: ir})
 	}
+	return units, exitOK, true
+}
 
-	composeUnits := make([]*specgen.ComposeUnit, 0, len(composes.values))
-	for _, path := range composes.values {
+func loadComposeUnits(paths []string, stderr io.Writer) ([]*specgen.ComposeUnit, int, bool) {
+	composeUnits := make([]*specgen.ComposeUnit, 0, len(paths))
+	for _, path := range paths {
 		unit, err := specgen.ParseComposeFile(path)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "sofa-spec-gen: %v\n", err)
-			return exitFinding
+			return nil, exitFinding, false
 		}
 		composeUnits = append(composeUnits, unit)
 	}
+	return composeUnits, exitOK, true
+}
 
+func executeRun(opts *runOptions, units []specUnit, composeUnits []*specgen.ComposeUnit, stdout, stderr io.Writer) int {
+	needGo, goOutputs, code, ok := prepareGeneration(opts, units, stderr)
+	if !ok {
+		return code
+	}
+	return writeOutputs(opts, units, composeUnits, needGo, goOutputs, stdout, stderr)
+}
+
+func prepareGeneration(opts *runOptions, units []specUnit, stderr io.Writer) (bool, []goOutput, int, bool) {
+	needGo := !opts.check && (opts.supplied["go-out"] || opts.verify)
+	if !needGo {
+		return false, nil, exitOK, true
+	}
+	root, err := tlcrunner.FindRepoRoot()
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "sofa-spec-gen: %v\n", err)
+		return false, nil, exitUsage, false
+	}
+	goOutputs, err := buildGoBackends(root, units, opts.goOut, opts.supplied["go-out"], opts.checkLock)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "sofa-spec-gen: %v\n", err)
+		return false, nil, exitUsage, false
+	}
+	return true, goOutputs, exitOK, true
+}
+
+func writeOutputs(opts *runOptions, units []specUnit, composeUnits []*specgen.ComposeUnit, needGo bool, goOutputs []goOutput, stdout, stderr io.Writer) int {
 	tlaOptions := tlaOptions{
-		verify:     *verify,
-		updateLock: *updateLock,
-		checkLock:  *checkLock,
-		baseRef:    *baseRef,
-		force:      *force,
-		supplied:   supplied["tla-out"],
-		outDir:     *tlaOut,
+		verify:     opts.verify,
+		updateLock: opts.updateLock,
+		checkLock:  opts.checkLock,
+		baseRef:    opts.baseRef,
+		force:      opts.force,
+		supplied:   opts.supplied["tla-out"],
+		outDir:     opts.tlaOut,
 	}
 
-	// Both backends are generated and compared in memory before the first byte
-	// is written: a drift report must never leave a half-regenerated tree behind
-	// with a ledger that describes the old one.
-	needGo := !*check && (supplied["go-out"] || *verify)
-	var goOutputs []goOutput
-	if needGo {
-		root, err := tlcrunner.FindRepoRoot()
-		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "sofa-spec-gen: %v\n", err)
-			return exitUsage
-		}
-		goOutputs, err = buildGoBackends(root, units, *goOut, supplied["go-out"], *checkLock)
-		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "sofa-spec-gen: %v\n", err)
-			return exitUsage
-		}
-	}
-
-	tlaWritten, genErr := writeTLABackend(units, composeUnits, goOutputs, tlaOptions, *check, stdout)
+	tlaWritten, genErr := writeTLABackend(units, composeUnits, goOutputs, tlaOptions, opts.check, stdout)
 	if genErr != nil {
 		var usage *usageError
 		if errors.As(genErr, &usage) {
@@ -191,16 +251,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitFinding
 	}
 	written := tlaWritten
-	if needGo && supplied["go-out"] && !*check {
+	if needGo && opts.supplied["go-out"] && !opts.check {
 		if err := writeGoFiles(goOutputs, stdout); err != nil {
 			_, _ = fmt.Fprintf(stderr, "sofa-spec-gen: %v\n", err)
 			return exitUsage
 		}
 		written = true
 	}
-	if !*check && !written {
+	if !opts.check && !written {
 		_, _ = fmt.Fprintf(stderr, "sofa-spec-gen: no output backend requested; %d spec(s) passed validation only\n", len(units))
 	}
+	printRunSummary(units, composeUnits, stdout)
+	return exitOK
+}
+
+func printRunSummary(units []specUnit, composeUnits []*specgen.ComposeUnit, stdout io.Writer) {
 	for _, unit := range units {
 		_, _ = fmt.Fprintf(stdout, "%s: %s OK (%d action(s), %d ctrl field(s), %d Domain method(s), %d Effects method(s))\n",
 			unit.ir.Name, unit.ir.File, len(unit.ir.Actions), len(unit.ir.CtrlFields), len(unit.ir.DomainMethods), len(unit.ir.EffectsMethods))
@@ -209,7 +274,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stdout, "%s: %s OK (%d wire(s), %d outbox route(s), %d reply domain(s), %d participant(s))\n",
 			unit.Name, unit.File, len(unit.Wires), len(unit.Outboxes), len(unit.ReplyDomains), len(unit.Participants))
 	}
-	return exitOK
 }
 
 // specUnit is one parsed spec file together with its IR.

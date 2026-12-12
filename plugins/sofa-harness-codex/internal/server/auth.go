@@ -194,55 +194,68 @@ func resolveAuth(req *harnessv1.OpenSessionRequest, opts sessionOptions, contain
 	res := authResolution{Mode: authModeProvider}
 	provider := req.GetProvider()
 
+	if err := validateAuthMode(opts, provider, hostCredentialEnv(req.GetHarnessEnv())); err != nil {
+		return res, err
+	}
+	if authUsesHost(opts, provider) {
+		return resolveHostAuth(req, opts, container)
+	}
+	return resolveProviderAuth(res, req, opts, provider)
+}
+
+func validateAuthMode(opts sessionOptions, provider *harnessv1.ProviderConfig, hostEnv []string) *harnessv1.ErrorDetail {
 	explicitProvider := provider != nil
-	hostEnv := hostCredentialEnv(req.GetHarnessEnv())
 
 	switch opts.AuthMode {
 	case authModeHost:
 		if explicitProvider || len(hostEnv) > 0 {
-			return res, invalidArgument("harness option auth_mode=host conflicts with supplied provider credentials; configure exactly one credential source")
+			return invalidArgument("harness option auth_mode=host conflicts with supplied provider credentials; configure exactly one credential source")
 		}
 	case authModeProvider:
 		if provider == nil {
-			return res, authFailure(401, "harness option auth_mode=provider requires a model_provider block with api_key or bearer_token")
+			return authFailure(401, "harness option auth_mode=provider requires a model_provider block with api_key or bearer_token")
 		}
 	default:
 		if !explicitProvider && len(hostEnv) > 0 {
-			return res, invalidArgument("harness env carries provider credentials (%s) but no model_provider block; configure exactly one credential source", strings.Join(hostEnv, ", "))
+			return invalidArgument("harness env carries provider credentials (%s) but no model_provider block; configure exactly one credential source", strings.Join(hostEnv, ", "))
 		}
 	}
+	return nil
+}
 
-	useHost := false
+func authUsesHost(opts sessionOptions, provider *harnessv1.ProviderConfig) bool {
 	switch opts.AuthMode {
 	case authModeHost:
-		useHost = true
+		return true
 	case authModeProvider:
-		useHost = false
-	default:
-		useHost = provider == nil
+		return false
 	}
+	return provider == nil
+}
 
-	if useHost {
-		if container {
-			return res, authFailure(401, "host credential reuse requires sandbox.runtime = \"host\"; this session runs inside a container where the operator's codex login is unavailable")
-		}
-		home := strings.TrimSpace(opts.CodexHome)
-		if home == "" {
-			home = hostCodexHome(req.GetHarnessEnv())
-		}
-		if home == "" {
-			return res, authFailure(401, "host credential reuse needs CODEX_HOME or a home directory; run `codex login` on the host first")
-		}
-		if _, err := os.Stat(filepath.Join(home, "auth.json")); err != nil {
-			return res, authFailure(401, "no codex host login found in %s; run `codex login` before using auth_mode=host", home)
-		}
-		res.Mode = authModeHost
-		res.HostLogin = true
-		res.CodexHome = home
-		res.ExtraEnv = map[string]string{}
-		return res, nil
+func resolveHostAuth(req *harnessv1.OpenSessionRequest, opts sessionOptions, container bool) (authResolution, *harnessv1.ErrorDetail) {
+	res := authResolution{Mode: authModeProvider}
+	if container {
+		return res, authFailure(401, "host credential reuse requires sandbox.runtime = \"host\"; this session runs inside a container where the operator's codex login is unavailable")
 	}
+	home := strings.TrimSpace(opts.CodexHome)
+	if home == "" {
+		home = hostCodexHome(req.GetHarnessEnv())
+	}
+	if home == "" {
+		return res, authFailure(401, "host credential reuse needs CODEX_HOME or a home directory; run `codex login` on the host first")
+	}
+	if _, err := os.Stat(filepath.Join(home, "auth.json")); err != nil {
+		return res, authFailure(401, "no codex host login found in %s; run `codex login` before using auth_mode=host", home)
+	}
+	res.Mode = authModeHost
+	res.HostLogin = true
+	res.CodexHome = home
+	res.ExtraEnv = map[string]string{}
+	return res, nil
+}
 
+func resolveProviderAuth(res authResolution, req *harnessv1.OpenSessionRequest, opts sessionOptions, provider *harnessv1.ProviderConfig) (authResolution, *harnessv1.ErrorDetail) {
 	if provider.GetType() != "openai" && provider.GetType() != "azure" {
 		return res, errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, 400,
 			"codex supports provider type openai or azure, got %q", provider.GetType())

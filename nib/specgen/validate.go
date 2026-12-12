@@ -182,6 +182,11 @@ func (v *validator) checkRangeStmt(roles *declRoles, node *ast.RangeStmt, stack 
 
 func (v *validator) checkGuardPositions(fn *ast.FuncDecl) {
 	roles := v.p.rolesFor(fn)
+	v.checkGuardPlacement(roles, fn)
+	v.checkGuardOrdering(roles, fn)
+}
+
+func (v *validator) checkGuardPlacement(roles *declRoles, fn *ast.FuncDecl) {
 	var stack []ast.Node
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		if n == nil {
@@ -208,31 +213,42 @@ func (v *validator) checkGuardPositions(fn *ast.FuncDecl) {
 		stack = append(stack, n)
 		return true
 	})
+}
 
+func (v *validator) checkGuardOrdering(roles *declRoles, fn *ast.FuncDecl) {
 	seenState := false
 	for _, stmt := range fn.Body.List {
 		if call, ok := exprStmtCall(stmt); ok {
-			if method, isCtx := v.ctxMethod(roles, call); isCtx {
-				switch method {
-				case "Require":
-					if seenState || v.guardEvaluatesWork(roles, call) {
-						v.report(call.Pos(), "SPEC002", "s.Require must precede every state mutation, Domain call and Effects call")
-					}
-					continue
-				case "BranchRequire":
-					if v.guardEvaluatesWork(roles, call) {
-						v.report(call.Pos(), "SPEC002", "s.BranchRequire must not evaluate Domain or Effects calls before its own guard runs")
-					}
-					continue
-				case "SingleFlight":
-					continue
-				}
+			if v.checkGuardOrder(roles, call, seenState) {
+				continue
 			}
 		}
 		if v.stmtTouchesState(roles, stmt) {
 			seenState = true
 		}
 	}
+}
+
+func (v *validator) checkGuardOrder(roles *declRoles, call *ast.CallExpr, seenState bool) bool {
+	method, isCtx := v.ctxMethod(roles, call)
+	if !isCtx {
+		return false
+	}
+	switch method {
+	case "Require":
+		if seenState || v.guardEvaluatesWork(roles, call) {
+			v.report(call.Pos(), "SPEC002", "s.Require must precede every state mutation, Domain call and Effects call")
+		}
+		return true
+	case "BranchRequire":
+		if v.guardEvaluatesWork(roles, call) {
+			v.report(call.Pos(), "SPEC002", "s.BranchRequire must not evaluate Domain or Effects calls before its own guard runs")
+		}
+		return true
+	case "SingleFlight":
+		return true
+	}
+	return false
 }
 
 // guardEvaluatesWork reports whether a guard condition itself runs a Domain or
@@ -470,58 +486,63 @@ func (v *validator) hasStateWorkAfter(roles *declRoles, fn *ast.FuncDecl, cut to
 		if found || n == nil {
 			return false
 		}
-		switch node := n.(type) {
-		case *ast.AssignStmt:
-			// A write completes after every right-hand side has been
-			// evaluated, so an assignment that ends exactly at the cut point
-			// (its value *is* the Effects call) is already past the cut.
-			for _, target := range node.Lhs {
-				if v.p.writesCtrl(roles, target) && node.End() >= cut {
-					found = true
-					return false
-				}
-			}
-			for _, value := range node.Rhs {
-				if v.p.readsCtrl(roles, value) && value.End() > cut {
-					found = true
-					return false
-				}
-			}
-		case *ast.IncDecStmt:
-			if v.p.writesCtrl(roles, node.X) && node.End() >= cut {
-				found = true
-				return false
-			}
-		case *ast.SelectorExpr:
-			if roles.isCtrl(v.p.objectOf(node.X)) && node.End() > cut {
-				found = true
-				return false
-			}
-		case *ast.Ident:
-			if roles.isCtrl(v.p.objectOf(node)) && node.End() > cut {
-				found = true
-				return false
-			}
-		case *ast.CallExpr:
-			if node.End() <= cut {
-				return true
-			}
-			if v.isDomainCall(roles, node) || v.isEffectsCall(roles, node) {
-				found = true
-				return false
-			}
-			if method, isCtx := v.ctxMethod(roles, node); isCtx && (method == "ScheduleReminder" || method == "CancelReminder") {
-				found = true
-				return false
-			}
-			if _, _, ok := v.p.containerOp(node, roles); ok {
-				found = true
-				return false
-			}
+		stateWork, descend := v.stateWorkAfterNode(roles, n, cut)
+		if stateWork {
+			found = true
+			return false
 		}
-		return true
+		return descend
 	})
 	return found
+}
+
+func (v *validator) stateWorkAfterNode(roles *declRoles, n ast.Node, cut token.Pos) (bool, bool) {
+	switch node := n.(type) {
+	case *ast.AssignStmt:
+		return v.assignmentStateWorkAfter(roles, node, cut), true
+	case *ast.IncDecStmt:
+		return v.p.writesCtrl(roles, node.X) && node.End() >= cut, true
+	case *ast.SelectorExpr:
+		return roles.isCtrl(v.p.objectOf(node.X)) && node.End() > cut, true
+	case *ast.Ident:
+		return roles.isCtrl(v.p.objectOf(node)) && node.End() > cut, true
+	case *ast.CallExpr:
+		return v.callStateWorkAfter(roles, node, cut)
+	}
+	return false, true
+}
+
+func (v *validator) assignmentStateWorkAfter(roles *declRoles, node *ast.AssignStmt, cut token.Pos) bool {
+	// A write completes after every right-hand side has been evaluated, so an
+	// assignment that ends exactly at the cut point (its value *is* the Effects
+	// call) is already past the cut.
+	for _, target := range node.Lhs {
+		if v.p.writesCtrl(roles, target) && node.End() >= cut {
+			return true
+		}
+	}
+	for _, value := range node.Rhs {
+		if v.p.readsCtrl(roles, value) && value.End() > cut {
+			return true
+		}
+	}
+	return false
+}
+
+func (v *validator) callStateWorkAfter(roles *declRoles, node *ast.CallExpr, cut token.Pos) (bool, bool) {
+	if node.End() <= cut {
+		return false, true
+	}
+	if v.isDomainCall(roles, node) || v.isEffectsCall(roles, node) {
+		return true, false
+	}
+	if method, isCtx := v.ctxMethod(roles, node); isCtx && (method == "ScheduleReminder" || method == "CancelReminder") {
+		return true, false
+	}
+	if _, _, ok := v.p.containerOp(node, roles); ok {
+		return true, false
+	}
+	return false, true
 }
 
 func isFirstTopLevelStmt(fn *ast.FuncDecl, call *ast.CallExpr) bool {
@@ -852,34 +873,8 @@ func (v *validator) checkDomainResp(fn *ast.FuncDecl) {
 		return
 	}
 	roles := v.p.rolesFor(fn)
-	mutation := token.NoPos
-	resp := token.NoPos
-	extra := token.NoPos
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.CallExpr:
-			ref, ok := v.p.resolveCall(node)
-			if !ok {
-				return true
-			}
-			if roles.isDomain(ref.recv) && !strings.HasPrefix(fn.Name.Name, "Query_") && mutation == token.NoPos {
-				mutation = node.Pos()
-			}
-			if ref.recv == nil && resp == token.NoPos && v.p.isActorspecFunc(ref, "DomainResp") {
-				resp = node.Pos()
-			}
-		case *ast.ReturnStmt:
-			if extra != token.NoPos || len(node.Results) != 1 {
-				return true
-			}
-			for _, result := range node.Results {
-				if _, isResp := v.p.domainRespType(result); isResp && len(node.Results) != 1 {
-					extra = node.Pos()
-				}
-			}
-		}
-		return true
-	})
+	mutation, resp := v.domainRespPositions(fn, roles)
+	extra := v.extraDomainRespReturn(fn)
 	if resp == token.NoPos {
 		return
 	}
@@ -889,6 +884,46 @@ func (v *validator) checkDomainResp(fn *ast.FuncDecl) {
 	if mutation == token.NoPos || resp < mutation || strings.HasPrefix(fn.Name.Name, "Query_") {
 		v.report(resp, "SPEC008", "actorspec.DomainResp in %s forwards no Domain mutation response; call a Domain mutation and return its response", fn.Name.Name)
 	}
+}
+
+func (v *validator) domainRespPositions(fn *ast.FuncDecl, roles *declRoles) (token.Pos, token.Pos) {
+	mutation := token.NoPos
+	resp := token.NoPos
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		node, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		ref, ok := v.p.resolveCall(node)
+		if !ok {
+			return true
+		}
+		if roles.isDomain(ref.recv) && !strings.HasPrefix(fn.Name.Name, "Query_") && mutation == token.NoPos {
+			mutation = node.Pos()
+		}
+		if ref.recv == nil && resp == token.NoPos && v.p.isActorspecFunc(ref, "DomainResp") {
+			resp = node.Pos()
+		}
+		return true
+	})
+	return mutation, resp
+}
+
+func (v *validator) extraDomainRespReturn(fn *ast.FuncDecl) token.Pos {
+	extra := token.NoPos
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		node, ok := n.(*ast.ReturnStmt)
+		if !ok || extra != token.NoPos || len(node.Results) != 1 {
+			return true
+		}
+		for _, result := range node.Results {
+			if _, isResp := v.p.domainRespType(result); isResp && len(node.Results) != 1 {
+				extra = node.Pos()
+			}
+		}
+		return true
+	})
+	return extra
 }
 
 func isModelBoundName(name string) bool {

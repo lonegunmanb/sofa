@@ -210,55 +210,10 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *mergetypes.Enque
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if req == nil {
-		return nil, errors.New("merge: enqueue candidate request is nil")
-	}
-	runID := strings.TrimSpace(req.RunID)
-	mergeAddr := strings.TrimSpace(req.MergeNodeAddr)
-	sourceAddr := strings.TrimSpace(req.SourceNodeAddr)
-	repoURL := strings.TrimSpace(req.RepoURL)
-	if runID == "" || mergeAddr == "" || sourceAddr == "" {
-		return nil, errors.New("merge: run_id, merge_node_addr, and source_node_addr are required")
-	}
-	if req.SourceEpoch == 0 {
-		return nil, errors.New("merge: source_epoch must be > 0")
-	}
-	if repoURL == "" {
-		return nil, errors.New("merge: repo_url is required")
-	}
-	cleanCandidate, err := git.NormalizeBranchName(req.CandidateBranch)
-	if err != nil {
-		return nil, fmt.Errorf("merge: invalid candidate_branch: %w", err)
-	}
-	candidateCommitSHA := strings.TrimSpace(req.CandidateCommitSHA)
-	if candidateCommitSHA != "" && !git.IsValidCommitSHA(candidateCommitSHA) {
-		return nil, fmt.Errorf("merge: invalid candidate_commit_sha %q", candidateCommitSHA)
-	}
-	targetBranch, err := mergetypes.EffectiveTargetBranch(runID, mergeAddr)
+	params, err := a.normalizeEnqueueCandidate(req)
 	if err != nil {
 		return nil, err
 	}
-	// In async mode RunActor owns branch registration before enqueue, so the
-	// generated dispatch turn must never call back upward.
-	if a.isAsyncMode() && !req.BranchPreRegistered {
-		return nil, fmt.Errorf("%w: candidate branch must be pre-registered", mergetypes.ErrInvalidTarget)
-	}
-	mergeEpoch := req.MergeEpoch
-	if mergeEpoch == 0 {
-		mergeEpoch = 1
-	}
-	tokenRef := cloneStrPtr(req.TokenRef)
-	sshKeyRef := cloneStrPtr(req.SSHKeyRef)
-	if tokenRef == nil && req.Auth.TokenRef != nil {
-		tokenRef = cloneStrPtr(req.Auth.TokenRef)
-	}
-	if sshKeyRef == nil && req.Auth.SSHKeyRef != nil {
-		sshKeyRef = cloneStrPtr(req.Auth.SSHKeyRef)
-	}
-	if tokenRef != nil && sshKeyRef != nil {
-		return nil, errors.New("merge: token_ref and ssh_key_ref are mutually exclusive")
-	}
-
 	deps := a.deps()
 	if deps == nil {
 		return nil, errors.New("merge: actor is not initialised")
@@ -267,33 +222,126 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *mergetypes.Enque
 	if err != nil {
 		return nil, err
 	}
-	if existing, ok := findActiveOrTerminalTicket(dom, runID, mergeAddr, mergeEpoch, sourceAddr, req.SourceEpoch); ok {
+	if existing, ok := findActiveOrTerminalTicket(dom, params.runID, params.mergeAddr, params.mergeEpoch, params.sourceAddr, req.SourceEpoch); ok {
 		return &mergetypes.EnqueueCandidateResp{Accepted: true, Deduplicated: true, Ticket: existing}, nil
 	}
 
-	now := deps.clock()
-	ticket := mergetypes.CandidateTicket{
+	ticket := newCandidateTicket(params, req, deps.clock())
+	actorID := a.effectiveActorID()
+	claimKey := mergedomain.ClaimKey(nonEmpty(actorID, "merge"), ticket.RequestID, 0)
+	deps.held.stageAdmit(ticket.RequestID, ticket, req.BranchPreRegistered)
+	if _, err := a.AdmitTicket(ctx, AdmitTicketRequest{
+		TicketID: ticket.RequestID,
+		RunID:    params.runID,
+		ClaimKey: claimKey,
+		Reason:   "enqueue_candidate",
+	}); err != nil {
+		return nil, err
+	}
+	// The AdmitTicket turn already fans out the dispatch phase: it publishes a
+	// wake in async mode and runs the coalesced TryDispatch loop synchronously
+	// otherwise. Enqueueing must never depend on that dispatch succeeding - the
+	// candidate is durably queued either way.
+	return &mergetypes.EnqueueCandidateResp{Accepted: true, Ticket: ticket}, nil
+}
+
+// enqueueCandidateParams is the validated, normalized form of an enqueue request.
+type enqueueCandidateParams struct {
+	runID              string
+	mergeAddr          string
+	sourceAddr         string
+	repoURL            string
+	mergeEpoch         uint64
+	candidateBranch    string
+	candidateCommitSHA string
+	targetBranch       string
+	tokenRef           *string
+	sshKeyRef          *string
+}
+
+func (a *MergeActor) normalizeEnqueueCandidate(req *mergetypes.EnqueueCandidateReq) (enqueueCandidateParams, error) {
+	var params enqueueCandidateParams
+	if req == nil {
+		return params, errors.New("merge: enqueue candidate request is nil")
+	}
+	params.runID = strings.TrimSpace(req.RunID)
+	params.mergeAddr = strings.TrimSpace(req.MergeNodeAddr)
+	params.sourceAddr = strings.TrimSpace(req.SourceNodeAddr)
+	params.repoURL = strings.TrimSpace(req.RepoURL)
+	if params.runID == "" || params.mergeAddr == "" || params.sourceAddr == "" {
+		return params, errors.New("merge: run_id, merge_node_addr, and source_node_addr are required")
+	}
+	if req.SourceEpoch == 0 {
+		return params, errors.New("merge: source_epoch must be > 0")
+	}
+	if params.repoURL == "" {
+		return params, errors.New("merge: repo_url is required")
+	}
+	cleanCandidate, err := git.NormalizeBranchName(req.CandidateBranch)
+	if err != nil {
+		return params, fmt.Errorf("merge: invalid candidate_branch: %w", err)
+	}
+	params.candidateBranch = cleanCandidate
+	params.candidateCommitSHA = strings.TrimSpace(req.CandidateCommitSHA)
+	if params.candidateCommitSHA != "" && !git.IsValidCommitSHA(params.candidateCommitSHA) {
+		return params, fmt.Errorf("merge: invalid candidate_commit_sha %q", params.candidateCommitSHA)
+	}
+	targetBranch, err := mergetypes.EffectiveTargetBranch(params.runID, params.mergeAddr)
+	if err != nil {
+		return params, err
+	}
+	params.targetBranch = targetBranch
+	// In async mode RunActor owns branch registration before enqueue, so the
+	// generated dispatch turn must never call back upward.
+	if a.isAsyncMode() && !req.BranchPreRegistered {
+		return params, fmt.Errorf("%w: candidate branch must be pre-registered", mergetypes.ErrInvalidTarget)
+	}
+	params.mergeEpoch = req.MergeEpoch
+	if params.mergeEpoch == 0 {
+		params.mergeEpoch = 1
+	}
+	params.tokenRef, params.sshKeyRef = resolveTicketAuthRefs(req)
+	if params.tokenRef != nil && params.sshKeyRef != nil {
+		return params, errors.New("merge: token_ref and ssh_key_ref are mutually exclusive")
+	}
+	return params, nil
+}
+
+func resolveTicketAuthRefs(req *mergetypes.EnqueueCandidateReq) (*string, *string) {
+	tokenRef := cloneStrPtr(req.TokenRef)
+	sshKeyRef := cloneStrPtr(req.SSHKeyRef)
+	if tokenRef == nil && req.Auth.TokenRef != nil {
+		tokenRef = cloneStrPtr(req.Auth.TokenRef)
+	}
+	if sshKeyRef == nil && req.Auth.SSHKeyRef != nil {
+		sshKeyRef = cloneStrPtr(req.Auth.SSHKeyRef)
+	}
+	return tokenRef, sshKeyRef
+}
+
+func newCandidateTicket(params enqueueCandidateParams, req *mergetypes.EnqueueCandidateReq, now time.Time) mergetypes.CandidateTicket {
+	return mergetypes.CandidateTicket{
 		RequestID:          uuid.NewString(),
-		RunID:              runID,
-		MergeNodeAddr:      mergeAddr,
-		MergeEpoch:         mergeEpoch,
-		SourceNodeAddr:     sourceAddr,
+		RunID:              params.runID,
+		MergeNodeAddr:      params.mergeAddr,
+		MergeEpoch:         params.mergeEpoch,
+		SourceNodeAddr:     params.sourceAddr,
 		SourceEpoch:        req.SourceEpoch,
-		RepoURL:            repoURL,
+		RepoURL:            params.repoURL,
 		BasedSource:        strings.TrimSpace(req.BasedSource),
 		BaseSHA:            strings.TrimSpace(req.BaseSHA),
-		TargetBranch:       targetBranch,
-		CandidateBranch:    cleanCandidate,
-		CandidateCommitSHA: candidateCommitSHA,
+		TargetBranch:       params.targetBranch,
+		CandidateBranch:    params.candidateBranch,
+		CandidateCommitSHA: params.candidateCommitSHA,
 		Strategy:           string(git.NormalizeMergeStrategy(req.Strategy)),
 		Namespace:          strings.TrimSpace(req.Namespace),
 		RunOverrides:       maps.Clone(req.RunOverrides),
 		RequiredEnvKeys:    slices.Clone(req.RequiredEnvKeys),
-		TokenRef:           tokenRef,
-		SSHKeyRef:          sshKeyRef,
+		TokenRef:           params.tokenRef,
+		SSHKeyRef:          params.sshKeyRef,
 		Auth: git.AuthConfig{
-			TokenRef:  cloneStrPtr(tokenRef),
-			SSHKeyRef: cloneStrPtr(sshKeyRef),
+			TokenRef:  cloneStrPtr(params.tokenRef),
+			SSHKeyRef: cloneStrPtr(params.sshKeyRef),
 		},
 		RequiredArch: strings.TrimSpace(req.RequiredArch),
 		Sandbox:      req.Sandbox,
@@ -307,23 +355,6 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *mergetypes.Enque
 		EnqueuedAt:   now,
 		UpdatedAt:    now,
 	}
-
-	actorID := a.effectiveActorID()
-	claimKey := mergedomain.ClaimKey(nonEmpty(actorID, "merge"), ticket.RequestID, 0)
-	deps.held.stageAdmit(ticket.RequestID, ticket, req.BranchPreRegistered)
-	if _, err := a.AdmitTicket(ctx, AdmitTicketRequest{
-		TicketID: ticket.RequestID,
-		RunID:    runID,
-		ClaimKey: claimKey,
-		Reason:   "enqueue_candidate",
-	}); err != nil {
-		return nil, err
-	}
-	// The AdmitTicket turn already fans out the dispatch phase: it publishes a
-	// wake in async mode and runs the coalesced TryDispatch loop synchronously
-	// otherwise. Enqueueing must never depend on that dispatch succeeding - the
-	// candidate is durably queued either way.
-	return &mergetypes.EnqueueCandidateResp{Accepted: true, Ticket: ticket}, nil
 }
 
 // ReportCandidateResult applies one worker outcome for the in-flight ticket.

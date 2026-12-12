@@ -117,63 +117,11 @@ func ParseComposeFile(path string) (*ComposeUnit, error) {
 	unit := &ComposeUnit{File: path, ReplyDomains: map[string][]string{}}
 	var declared bool
 	for _, comment := range p.comments() {
-		if raw, ok := directive(comment, "sofa:compose"); ok {
-			declared = true
-			kv, err := parseKVList(raw)
-			if err != nil {
-				return nil, p.errorf(comment.List[0], "specgen: malformed //sofa:compose directive: %v", err)
-			}
-			unit.Name = strings.TrimSpace(kv["name"])
-			for _, spec := range strings.Split(kv["specs"], ",") {
-				if spec = strings.TrimSpace(spec); spec != "" {
-					unit.Specs = append(unit.Specs, spec)
-				}
-			}
-			continue
+		wasDeclared, err := applyComposeDirective(p, comment, unit)
+		if err != nil {
+			return nil, err
 		}
-		if raw, ok := directive(comment, "tla:model_set"); ok {
-			name, value, found := strings.Cut(raw, "=")
-			if !found {
-				return nil, p.errorf(comment.List[0], "specgen: //tla:model_set requires `Name = {a, b}`")
-			}
-			set := ModelSetIR{Name: strings.TrimSpace(name)}
-			values, err := parseModelSetLiteral(set.Name, value)
-			if err != nil {
-				return nil, p.errorf(comment.List[0], "%s", err)
-			}
-			set.Values = values
-			unit.ModelSets = append(unit.ModelSets, set)
-			continue
-		}
-		if raw, ok := directive(comment, "tla:bound"); ok {
-			name, value, found := strings.Cut(raw, "=")
-			if !found {
-				return nil, p.errorf(comment.List[0], "specgen: //tla:bound requires `Name = Int`")
-			}
-			bound := ModelBoundIR{Name: strings.TrimSpace(name)}
-			number, err := parseModelBoundValue(bound.Name, value)
-			if err != nil {
-				return nil, p.errorf(comment.List[0], "%s", err)
-			}
-			bound.Value = number
-			unit.ModelBounds = append(unit.ModelBounds, bound)
-			continue
-		}
-		if raw, ok := directive(comment, "tla:wire_reply"); ok {
-			op, value, found := strings.Cut(raw, "=")
-			if !found {
-				return nil, p.errorf(comment.List[0], "specgen: //tla:wire_reply requires `Op = {A, B}`")
-			}
-			op = strings.TrimSpace(op)
-			if op == "" {
-				return nil, p.errorf(comment.List[0], "specgen: //tla:wire_reply requires an RPC method name")
-			}
-			values, err := parseModelSetLiteral(op, value)
-			if err != nil {
-				return nil, p.errorf(comment.List[0], "%s", err)
-			}
-			unit.ReplyDomains[op] = values
-		}
+		declared = declared || wasDeclared
 	}
 	if !declared {
 		return nil, fmt.Errorf("specgen: %s: no //sofa:compose directive found", path)
@@ -188,6 +136,85 @@ func ParseComposeFile(path string) (*ComposeUnit, error) {
 		return nil, fmt.Errorf("specgen: %s: %w", path, err)
 	}
 	return unit, nil
+}
+
+// applyComposeDirective parses one annotation comment into the compose unit.
+// It reports whether the comment was the //sofa:compose declaration itself.
+func applyComposeDirective(p *parsedSpec, comment *ast.CommentGroup, unit *ComposeUnit) (bool, error) {
+	if raw, ok := directive(comment, "sofa:compose"); ok {
+		return true, parseComposeDecl(p, comment, unit, raw)
+	}
+	if raw, ok := directive(comment, "tla:model_set"); ok {
+		return false, parseModelSetDecl(p, comment, unit, raw)
+	}
+	if raw, ok := directive(comment, "tla:bound"); ok {
+		return false, parseModelBoundDecl(p, comment, unit, raw)
+	}
+	if raw, ok := directive(comment, "tla:wire_reply"); ok {
+		return false, parseWireReplyDecl(p, comment, unit, raw)
+	}
+	return false, nil
+}
+
+func parseComposeDecl(p *parsedSpec, comment *ast.CommentGroup, unit *ComposeUnit, raw string) error {
+	kv, err := parseKVList(raw)
+	if err != nil {
+		return p.errorf(comment.List[0], "specgen: malformed //sofa:compose directive: %v", err)
+	}
+	unit.Name = strings.TrimSpace(kv["name"])
+	for _, spec := range strings.Split(kv["specs"], ",") {
+		if spec = strings.TrimSpace(spec); spec != "" {
+			unit.Specs = append(unit.Specs, spec)
+		}
+	}
+	return nil
+}
+
+func parseModelSetDecl(p *parsedSpec, comment *ast.CommentGroup, unit *ComposeUnit, raw string) error {
+	name, value, found := strings.Cut(raw, "=")
+	if !found {
+		return p.errorf(comment.List[0], "specgen: //tla:model_set requires `Name = {a, b}`")
+	}
+	set := ModelSetIR{Name: strings.TrimSpace(name)}
+	values, err := parseModelSetLiteral(set.Name, value)
+	if err != nil {
+		return p.errorf(comment.List[0], "%s", err)
+	}
+	set.Values = values
+	unit.ModelSets = append(unit.ModelSets, set)
+	return nil
+}
+
+func parseModelBoundDecl(p *parsedSpec, comment *ast.CommentGroup, unit *ComposeUnit, raw string) error {
+	name, value, found := strings.Cut(raw, "=")
+	if !found {
+		return p.errorf(comment.List[0], "specgen: //tla:bound requires `Name = Int`")
+	}
+	bound := ModelBoundIR{Name: strings.TrimSpace(name)}
+	number, err := parseModelBoundValue(bound.Name, value)
+	if err != nil {
+		return p.errorf(comment.List[0], "%s", err)
+	}
+	bound.Value = number
+	unit.ModelBounds = append(unit.ModelBounds, bound)
+	return nil
+}
+
+func parseWireReplyDecl(p *parsedSpec, comment *ast.CommentGroup, unit *ComposeUnit, raw string) error {
+	op, value, found := strings.Cut(raw, "=")
+	if !found {
+		return p.errorf(comment.List[0], "specgen: //tla:wire_reply requires `Op = {A, B}`")
+	}
+	op = strings.TrimSpace(op)
+	if op == "" {
+		return p.errorf(comment.List[0], "specgen: //tla:wire_reply requires an RPC method name")
+	}
+	values, err := parseModelSetLiteral(op, value)
+	if err != nil {
+		return p.errorf(comment.List[0], "%s", err)
+	}
+	unit.ReplyDomains[op] = values
+	return nil
 }
 
 // resolveComposeParticipants resolves every `specs=` entry against the compose
@@ -441,27 +468,45 @@ func stringLiteral(expr ast.Expr) (string, error) {
 // validate rejects a declaration the frozen cluster model cannot express. It
 // fails closed on every missing or drifted declaration instead of guessing.
 func (u *ComposeUnit) validate() error {
+	if err := u.validateHeader(); err != nil {
+		return err
+	}
+	if err := u.validateProjection(); err != nil {
+		return err
+	}
+	if err := u.validateTicketClaims(); err != nil {
+		return err
+	}
+	if err := u.validateWires(); err != nil {
+		return err
+	}
+	return u.validateOutbox()
+}
+
+func (u *ComposeUnit) validateHeader() error {
 	if u.Name == "" {
 		return fmt.Errorf("//sofa:compose is missing the name= field")
 	}
 	if len(u.Specs) == 0 {
 		return fmt.Errorf("//sofa:compose is missing the specs= field")
 	}
-	if _, err := u.modelSet("Workers"); err != nil {
-		return err
-	}
-	tickets, err := u.modelSet("Tickets")
-	if err != nil {
-		return err
-	}
-	claims, err := u.modelSet("Claims")
-	if err != nil {
-		return err
+	return nil
+}
+
+func (u *ComposeUnit) validateProjection() error {
+	for _, name := range []string{"Workers", "Tickets", "Claims"} {
+		if _, err := u.modelSet(name); err != nil {
+			return err
+		}
 	}
 	for _, name := range []string{"MaxQueue", "MaxOutbox", "MaxFaults"} {
 		if _, err := u.modelBound(name); err != nil {
 			return err
 		}
+	}
+	tickets, err := u.modelSet("Tickets")
+	if err != nil {
+		return err
 	}
 	maxQueue, err := u.modelBound("MaxQueue")
 	if err != nil {
@@ -469,6 +514,18 @@ func (u *ComposeUnit) validate() error {
 	}
 	if maxQueue < len(tickets.Values) {
 		return fmt.Errorf("MaxQueue = %d cannot hold the %d declared tickets", maxQueue, len(tickets.Values))
+	}
+	return nil
+}
+
+func (u *ComposeUnit) validateTicketClaims() error {
+	tickets, err := u.modelSet("Tickets")
+	if err != nil {
+		return err
+	}
+	claims, err := u.modelSet("Claims")
+	if err != nil {
+		return err
 	}
 	if len(u.TicketClaims) == 0 {
 		return fmt.Errorf("actorspec.TicketClaim is missing, so the model cannot relate a ticket to its claim")
@@ -491,6 +548,10 @@ func (u *ComposeUnit) validate() error {
 			return fmt.Errorf("actorspec.TicketClaim does not pair ticket %q", ticket)
 		}
 	}
+	return nil
+}
+
+func (u *ComposeUnit) validateWires() error {
 	wired := map[string]bool{}
 	for _, wire := range u.Wires {
 		if wired[wire.Op] {
@@ -517,6 +578,10 @@ func (u *ComposeUnit) validate() error {
 			return fmt.Errorf("actorspec.WireRPC declares the %s edge, which the cluster model does not describe", op)
 		}
 	}
+	return nil
+}
+
+func (u *ComposeUnit) validateOutbox() error {
 	if len(u.Outboxes) == 0 {
 		return fmt.Errorf("actorspec.WireOutbox is missing, so the cluster has no consuming outbox")
 	}

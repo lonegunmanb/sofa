@@ -601,6 +601,17 @@ func (p *parsedSpec) collectCtrlFields(ir *ActorSpecIR) error {
 // constants, in source order. The Go backend re-declares them verbatim so a
 // generated actorspec.Eval switch keeps the spec's constant names.
 func (p *parsedSpec) collectEnums(ir *ActorSpecIR) {
+	collected, index := p.collectEnumTypes()
+	p.collectEnumConsts(collected, index)
+	for _, enum := range collected {
+		if len(enum.Consts) == 0 {
+			continue
+		}
+		ir.Enums = append(ir.Enums, enum)
+	}
+}
+
+func (p *parsedSpec) collectEnumTypes() ([]EnumIR, map[string]int) {
 	index := map[string]int{}
 	var collected []EnumIR
 	for _, decl := range p.file.Decls {
@@ -624,6 +635,10 @@ func (p *parsedSpec) collectEnums(ir *ActorSpecIR) {
 			collected = append(collected, EnumIR{Name: typeSpec.Name.Name, Underlying: p.renderNode(typeSpec.Type)})
 		}
 	}
+	return collected, index
+}
+
+func (p *parsedSpec) collectEnumConsts(collected []EnumIR, index map[string]int) {
 	for _, decl := range p.file.Decls {
 		gen, ok := decl.(*ast.GenDecl)
 		if !ok || gen.Tok != token.CONST {
@@ -644,26 +659,24 @@ func (p *parsedSpec) collectEnums(ir *ActorSpecIR) {
 			if !ok {
 				continue
 			}
-			for i, name := range valueSpec.Names {
-				value := ""
-				if i < len(valueSpec.Values) {
-					value = p.renderNode(valueSpec.Values[i])
-				}
-				line, col := p.lineCol(name.Pos())
-				collected[position].Consts = append(collected[position].Consts, EnumConstIR{
-					Name:  name.Name,
-					Value: value,
-					Line:  line,
-					Col:   col,
-				})
-			}
+			p.appendEnumConsts(&collected[position], valueSpec)
 		}
 	}
-	for _, enum := range collected {
-		if len(enum.Consts) == 0 {
-			continue
+}
+
+func (p *parsedSpec) appendEnumConsts(enum *EnumIR, valueSpec *ast.ValueSpec) {
+	for i, name := range valueSpec.Names {
+		value := ""
+		if i < len(valueSpec.Values) {
+			value = p.renderNode(valueSpec.Values[i])
 		}
-		ir.Enums = append(ir.Enums, enum)
+		line, col := p.lineCol(name.Pos())
+		enum.Consts = append(enum.Consts, EnumConstIR{
+			Name:  name.Name,
+			Value: value,
+			Line:  line,
+			Col:   col,
+		})
 	}
 }
 
@@ -924,33 +937,54 @@ func (p *parsedSpec) interfaceMethods(name string, seen map[string]bool, depth i
 			out = append(out, embedded...)
 			continue
 		}
-		for _, ident := range method.Names {
-			if seen[ident.Name] {
-				continue
-			}
-			seen[ident.Name] = true
-			line, col := p.lineCol(ident.Pos())
-			sig := MethodSignatureIR{Name: ident.Name, Line: line, Col: col}
-			sig.Params = p.fieldTypes(fn.Params)
-			sig.Results = p.fieldTypes(fn.Results)
-			if raw, ok := directive(method.Doc, "tla:rpc"); ok {
-				kv, err := parseKVList(raw)
-				if err != nil {
-					return nil, p.errorf(method, "specgen: malformed //tla:rpc directive on %s: %v", ident.Name, err)
-				}
-				if target, ok := kv["target"]; ok {
-					actor, methodName, found := strings.Cut(target, ".")
-					if !found {
-						return nil, p.errorf(method, "specgen: //tla:rpc target=%q must be Actor.Method", target)
-					}
-					sig.TargetActor = actor
-					sig.TargetMethod = methodName
-				}
-			}
-			out = append(out, sig)
+		sigs, err := p.interfaceMethodSigs(method, fn, seen)
+		if err != nil {
+			return nil, err
 		}
+		out = append(out, sigs...)
 	}
 	return out, nil
+}
+
+func (p *parsedSpec) interfaceMethodSigs(method *ast.Field, fn *ast.FuncType, seen map[string]bool) ([]MethodSignatureIR, error) {
+	var out []MethodSignatureIR
+	for _, ident := range method.Names {
+		if seen[ident.Name] {
+			continue
+		}
+		seen[ident.Name] = true
+		line, col := p.lineCol(ident.Pos())
+		sig := MethodSignatureIR{Name: ident.Name, Line: line, Col: col}
+		sig.Params = p.fieldTypes(fn.Params)
+		sig.Results = p.fieldTypes(fn.Results)
+		if err := p.applyRPCDirective(method, ident.Name, &sig); err != nil {
+			return nil, err
+		}
+		out = append(out, sig)
+	}
+	return out, nil
+}
+
+func (p *parsedSpec) applyRPCDirective(method *ast.Field, name string, sig *MethodSignatureIR) error {
+	raw, ok := directive(method.Doc, "tla:rpc")
+	if !ok {
+		return nil
+	}
+	kv, err := parseKVList(raw)
+	if err != nil {
+		return p.errorf(method, "specgen: malformed //tla:rpc directive on %s: %v", name, err)
+	}
+	target, ok := kv["target"]
+	if !ok {
+		return nil
+	}
+	actor, methodName, found := strings.Cut(target, ".")
+	if !found {
+		return p.errorf(method, "specgen: //tla:rpc target=%q must be Actor.Method", target)
+	}
+	sig.TargetActor = actor
+	sig.TargetMethod = methodName
+	return nil
 }
 
 // embeddedInterfaceName reports the local type name of an embedded interface.
@@ -1115,38 +1149,7 @@ func (p *parsedSpec) parseStmt(stmt ast.Stmt, ctx *lowerCtx) (StageIR, error) {
 	case *ast.DeclStmt:
 		return p.parseDecl(s, ctx, line, col)
 	case *ast.IfStmt:
-		stage := StageIR{Kind: StageIf, Line: line, Col: col}
-		if s.Init != nil {
-			init, err := p.parseStmt(s.Init, ctx)
-			if err != nil {
-				return StageIR{}, err
-			}
-			stage.Init = []StageIR{init}
-		}
-		cond := p.expr(s.Cond)
-		stage.Expr = &cond
-		body, err := p.parseBlock(s.Body.List, ctx)
-		if err != nil {
-			return StageIR{}, err
-		}
-		stage.Body = body
-		if s.Else != nil {
-			switch alt := s.Else.(type) {
-			case *ast.BlockStmt:
-				elseBody, err := p.parseBlock(alt.List, ctx)
-				if err != nil {
-					return StageIR{}, err
-				}
-				stage.Else = elseBody
-			default:
-				elseStage, err := p.parseStmt(alt, ctx)
-				if err != nil {
-					return StageIR{}, err
-				}
-				stage.Else = []StageIR{elseStage}
-			}
-		}
-		return stage, nil
+		return p.parseIfStmt(s, ctx, line, col)
 	case *ast.SwitchStmt:
 		return p.parseSwitch(s, ctx, line, col)
 	case *ast.RangeStmt:
@@ -1156,18 +1159,7 @@ func (p *parsedSpec) parseStmt(stmt ast.Stmt, ctx *lowerCtx) (StageIR, error) {
 		}
 		return StageIR{Kind: StageRange, Range: &bounded, Line: line, Col: col}, nil
 	case *ast.ReturnStmt:
-		ret := ReturnIR{Line: line, Col: col}
-		for _, result := range s.Results {
-			if typeName, ok := p.domainRespType(result); ok {
-				ctx.action.DomainResp = true
-				if ctx.action.DomainRespType == "" {
-					ctx.action.DomainRespType = typeName
-				}
-			}
-			ret.Values = append(ret.Values, p.expr(result))
-		}
-		ctx.action.Returns = append(ctx.action.Returns, ret)
-		return StageIR{Kind: StageReturn, Values: ret.Values, Line: line, Col: col}, nil
+		return p.parseReturnStmt(s, ctx, line, col)
 	case *ast.BlockStmt:
 		body, err := p.parseBlock(s.List, ctx)
 		if err != nil {
@@ -1182,6 +1174,58 @@ func (p *parsedSpec) parseStmt(stmt ast.Stmt, ctx *lowerCtx) (StageIR, error) {
 		return StageIR{Kind: StageOther, Line: line, Col: col}, nil
 	}
 	return StageIR{}, p.errorf(stmt, "specgen: unsupported statement %T in the restricted spec dialect", stmt)
+}
+
+func (p *parsedSpec) parseIfStmt(s *ast.IfStmt, ctx *lowerCtx, line, col int) (StageIR, error) {
+	stage := StageIR{Kind: StageIf, Line: line, Col: col}
+	if s.Init != nil {
+		init, err := p.parseStmt(s.Init, ctx)
+		if err != nil {
+			return StageIR{}, err
+		}
+		stage.Init = []StageIR{init}
+	}
+	cond := p.expr(s.Cond)
+	stage.Expr = &cond
+	body, err := p.parseBlock(s.Body.List, ctx)
+	if err != nil {
+		return StageIR{}, err
+	}
+	stage.Body = body
+	if s.Else != nil {
+		elseStages, err := p.parseElse(s.Else, ctx)
+		if err != nil {
+			return StageIR{}, err
+		}
+		stage.Else = elseStages
+	}
+	return stage, nil
+}
+
+func (p *parsedSpec) parseElse(elseStmt ast.Stmt, ctx *lowerCtx) ([]StageIR, error) {
+	if alt, ok := elseStmt.(*ast.BlockStmt); ok {
+		return p.parseBlock(alt.List, ctx)
+	}
+	elseStage, err := p.parseStmt(elseStmt, ctx)
+	if err != nil {
+		return nil, err
+	}
+	return []StageIR{elseStage}, nil
+}
+
+func (p *parsedSpec) parseReturnStmt(s *ast.ReturnStmt, ctx *lowerCtx, line, col int) (StageIR, error) {
+	ret := ReturnIR{Line: line, Col: col}
+	for _, result := range s.Results {
+		if typeName, ok := p.domainRespType(result); ok {
+			ctx.action.DomainResp = true
+			if ctx.action.DomainRespType == "" {
+				ctx.action.DomainRespType = typeName
+			}
+		}
+		ret.Values = append(ret.Values, p.expr(result))
+	}
+	ctx.action.Returns = append(ctx.action.Returns, ret)
+	return StageIR{Kind: StageReturn, Values: ret.Values, Line: line, Col: col}, nil
 }
 
 func (p *parsedSpec) parseDecl(stmt *ast.DeclStmt, ctx *lowerCtx, line, col int) (StageIR, error) {
@@ -1787,9 +1831,7 @@ func parseKVList(raw string) (map[string]string, error) {
 	out := map[string]string{}
 	i := 0
 	for i < len(raw) {
-		for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') {
-			i++
-		}
+		i = skipKVSpace(raw, i)
 		if i >= len(raw) {
 			break
 		}
@@ -1802,46 +1844,54 @@ func parseKVList(raw string) (map[string]string, error) {
 			return nil, fmt.Errorf("token %q is not key=value", key)
 		}
 		i++
-		var value string
-		if i < len(raw) && raw[i] == '"' {
-			i++
-			var sb strings.Builder
-			closed := false
-			for i < len(raw) {
-				switch raw[i] {
-				case '\\':
-					if i+1 < len(raw) {
-						i++
-						sb.WriteByte(raw[i])
-						i++
-						continue
-					}
-					i++
-				case '"':
-					i++
-					closed = true
-				default:
-					sb.WriteByte(raw[i])
-					i++
-				}
-				if closed {
-					break
-				}
-			}
-			if !closed {
-				return nil, fmt.Errorf("value for %q has an unterminated quote", key)
-			}
-			value = sb.String()
-		} else {
-			start = i
-			for i < len(raw) && raw[i] != ' ' && raw[i] != '\t' {
-				i++
-			}
-			value = raw[start:i]
+		value, next, err := parseKVValue(raw, i, key)
+		if err != nil {
+			return nil, err
 		}
+		i = next
 		out[key] = value
 	}
 	return out, nil
+}
+
+func skipKVSpace(raw string, i int) int {
+	for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') {
+		i++
+	}
+	return i
+}
+
+func parseKVValue(raw string, i int, key string) (string, int, error) {
+	if i < len(raw) && raw[i] == '"' {
+		return parseQuotedKVValue(raw, i+1, key)
+	}
+	start := i
+	for i < len(raw) && raw[i] != ' ' && raw[i] != '\t' {
+		i++
+	}
+	return raw[start:i], i, nil
+}
+
+func parseQuotedKVValue(raw string, i int, key string) (string, int, error) {
+	var sb strings.Builder
+	for i < len(raw) {
+		switch raw[i] {
+		case '\\':
+			if i+1 < len(raw) {
+				i++
+				sb.WriteByte(raw[i])
+				i++
+				continue
+			}
+			i++
+		case '"':
+			return sb.String(), i + 1, nil
+		default:
+			sb.WriteByte(raw[i])
+			i++
+		}
+	}
+	return "", 0, fmt.Errorf("value for %q has an unterminated quote", key)
 }
 
 // splitTLATag splits a `tla:"..."` tag value on top-level commas only, so

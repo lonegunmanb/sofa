@@ -140,27 +140,79 @@ func (s *Server) GetCapabilities(context.Context, *harnessv1.GetCapabilitiesRequ
 
 // OpenSession creates or resumes a codex thread.
 func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequest) (*harnessv1.OpenSessionResponse, error) {
+	st, detail := s.resolveOpenSession(req)
+	if detail != nil {
+		return &harnessv1.OpenSessionResponse{Error: detail}, nil
+	}
+	if detail := s.startSessionBroker(ctx, req, st); detail != nil {
+		return &harnessv1.OpenSessionResponse{Error: detail}, nil
+	}
+	if detail := s.startSessionClient(ctx, req, st); detail != nil {
+		return &harnessv1.OpenSessionResponse{Error: detail}, nil
+	}
+	defer st.initCancel()
+
+	threadID, resumed, detail := s.openSessionThread(ctx, req, st)
+	if detail != nil {
+		return &harnessv1.OpenSessionResponse{Error: detail}, nil
+	}
+
+	st.sess.id = threadID
+	st.sess.model = st.model
+	st.sess.effort = strings.TrimSpace(req.GetReasoningEffort())
+	if err := writeThreadRecord(st.sessDir, threadID); err != nil {
+		st.sess.cleanup()
+		return &harnessv1.OpenSessionResponse{Error: errorDetail(
+			harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "persist thread record: %v", err)}, nil
+	}
+
+	s.mu.Lock()
+	s.sessions[threadID] = st.sess
+	s.mu.Unlock()
+
+	return &harnessv1.OpenSessionResponse{SessionId: threadID, Resumed: resumed}, nil
+}
+
+// openSessionState carries the resolved inputs and live runtime of one session.
+type openSessionState struct {
+	opts        sessionOptions
+	auth        authResolution
+	execPath    string
+	codexBin    string
+	sandboxMode string
+	resumeID    string
+	forkID      string
+	sessDir     string
+	home        string
+	cwd         string
+	model       string
+	sess        *session
+	initCtx     context.Context
+	initCancel  context.CancelFunc
+}
+
+func (s *Server) resolveOpenSession(req *harnessv1.OpenSessionRequest) (*openSessionState, *harnessv1.ErrorDetail) {
 	opts, optErr := parseOptions(req.GetHarnessOptionsJson())
 	if optErr != nil {
-		return &harnessv1.OpenSessionResponse{Error: optErr}, nil
+		return nil, optErr
 	}
 	if strings.TrimSpace(req.GetModel()) == "" {
-		return &harnessv1.OpenSessionResponse{Error: invalidArgument("model is required")}, nil
+		return nil, invalidArgument("model is required")
 	}
 	container := s.isContainer()
 	auth, authErr := resolveAuth(req, opts, container)
 	if authErr != nil {
-		return &harnessv1.OpenSessionResponse{Error: authErr}, nil
+		return nil, authErr
 	}
 	execPath, err := s.execPath()
 	if err != nil {
-		return &harnessv1.OpenSessionResponse{Error: invalidArgument("resolve plugin executable: %v", err)}, nil
+		return nil, invalidArgument("resolve plugin executable: %v", err)
 	}
 	codexBin, err := s.resolveCodex(opts, s.execPath, s.lookPath)
 	if err != nil {
-		return &harnessv1.OpenSessionResponse{Error: errorDetail(
+		return nil, errorDetail(
 			harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, 500,
-			"bundled codex executable is missing: %v", err)}, nil
+			"bundled codex executable is missing: %v", err)
 	}
 
 	sandboxMode := "danger-full-access"
@@ -173,9 +225,9 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 	if resumeID != "" && forkID != "" {
 		// Resuming the source and forking it in one call would let the sidecar
 		// append to the very transcript the fork must leave untouched.
-		return &harnessv1.OpenSessionResponse{Error: errorDetail(
+		return nil, errorDetail(
 			harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 400,
-			"resume_session_id and fork_from_session_id are mutually exclusive")}, nil
+			"resume_session_id and fork_from_session_id are mutually exclusive")
 	}
 	storeRoot := sessionStoreRoot(req.GetSessionStoreDirectory())
 	var sessDir, home string
@@ -186,88 +238,108 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 		sessDir, home, findErr = locateSession(storeRoot, resumeID, auth)
 	}
 	if findErr != nil {
-		return &harnessv1.OpenSessionResponse{Error: findErr}, nil
+		return nil, findErr
 	}
 	cwd := strings.TrimSpace(req.GetWorkingDirectory())
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
+	model := req.GetModel()
+	if wire := strings.TrimSpace(req.GetProvider().GetWireModel()); wire != "" {
+		model = wire
+	}
+	return &openSessionState{
+		opts:        opts,
+		auth:        auth,
+		execPath:    execPath,
+		codexBin:    codexBin,
+		sandboxMode: sandboxMode,
+		resumeID:    resumeID,
+		forkID:      forkID,
+		sessDir:     sessDir,
+		home:        home,
+		cwd:         cwd,
+		model:       model,
+	}, nil
+}
 
-	sess := &session{
+func (s *Server) startSessionBroker(ctx context.Context, req *harnessv1.OpenSessionRequest, st *openSessionState) *harnessv1.ErrorDetail {
+	st.sess = &session{
 		server:       s,
-		dir:          sessDir,
-		home:         home,
-		codexBin:     codexBin,
-		execPath:     execPath,
-		cwd:          cwd,
+		dir:          st.sessDir,
+		home:         st.home,
+		codexBin:     st.codexBin,
+		execPath:     st.execPath,
+		cwd:          st.cwd,
 		hostTools:    filterHostTools(req.GetHostTools(), req.GetAvailableTools(), req.GetExcludedTools()),
-		readOnly:     sandboxMode == "read-only",
-		sandbox:      sandboxMode,
-		scrubber:     scrubberForSession(req, auth),
+		readOnly:     st.sandboxMode == "read-only",
+		sandbox:      st.sandboxMode,
+		scrubber:     scrubberForSession(req, st.auth),
 		toolNames:    map[string]string{},
 		hookPosted:   map[string]bool{},
 		hookDeclined: map[string]bool{},
 	}
-	if br, brokerErr := startBroker(ctx, sess, filepath.Join(sessDir, "run")); brokerErr != nil {
-		_ = os.RemoveAll(sessDir)
-		return &harnessv1.OpenSessionResponse{Error: errorDetail(
-			harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "start bridge socket: %v", brokerErr)}, nil
-	} else {
-		sess.broker = br
+	br, brokerErr := startBroker(ctx, st.sess, filepath.Join(st.sessDir, "run"))
+	if brokerErr != nil {
+		_ = os.RemoveAll(st.sessDir)
+		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "start bridge socket: %v", brokerErr)
 	}
+	st.sess.broker = br
+	return nil
+}
 
+func (s *Server) startSessionClient(ctx context.Context, req *harnessv1.OpenSessionRequest, st *openSessionState) *harnessv1.ErrorDetail {
 	cfg := codexConfig{
-		Executable:     execPath,
-		SocketPath:     sess.broker.Path(),
-		ProviderTable:  auth.ProviderConfigToml,
-		ProviderName:   auth.ProviderName,
+		Executable:     st.execPath,
+		SocketPath:     st.sess.broker.Path(),
+		ProviderTable:  st.auth.ProviderConfigToml,
+		ProviderName:   st.auth.ProviderName,
 		Model:          req.GetModel(),
-		SandboxMode:    sandboxMode,
-		TrustedProject: cwd,
+		SandboxMode:    st.sandboxMode,
+		TrustedProject: st.cwd,
 		MCPServers:     req.GetMcpServers(),
 	}
-	if auth.Mode == authModeProvider {
-		cfg.Provider = &auth.Provider
+	if st.auth.Mode == authModeProvider {
+		cfg.Provider = &st.auth.Provider
 	}
 	appArgs := []string{"app-server"}
-	useOverrideArgs := auth.CodexHome != "" || forkID != ""
+	useOverrideArgs := st.auth.CodexHome != "" || st.forkID != ""
 	if useOverrideArgs {
 		// Host login and native forks reuse a CODEX_HOME that sofa does not own
 		// (the operator's ~/.codex, or the source session's directory that a
 		// fork must leave byte-identical), so session settings travel as -c
 		// flags and pre-existing mcp_servers tables are disabled, never rewritten.
-		appArgs = cfg.overrideArgs(rogueMCPNames(filepath.Join(home, "config.toml")))
-	} else if err := writeConfig(home, cfg); err != nil {
-		sess.cleanup()
-		return &harnessv1.OpenSessionResponse{Error: errorDetail(
-			harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "write codex config: %v", err)}, nil
+		appArgs = cfg.overrideArgs(rogueMCPNames(filepath.Join(st.home, "config.toml")))
+	} else if err := writeConfig(st.home, cfg); err != nil {
+		st.sess.cleanup()
+		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "write codex config: %v", err)
 	}
-	sess.hookConfig = cfg.trustedHookConfig(home, useOverrideArgs)
+	st.sess.hookConfig = cfg.trustedHookConfig(st.home, useOverrideArgs)
 
 	// Non-credential harness_env entries (HTTP_PROXY/HTTPS_PROXY/NO_PROXY, custom
 	// flags) must reach the codex child so its tools egress through the operator's
 	// proxy. auth.ExtraEnv and CODEX_HOME are merged afterwards so resolveAuth
 	// always owns the credential and the codex state directory.
 	env := mergeEnv(sanitizeChildEnv(os.Environ()), forwardHarnessEnv(req.GetHarnessEnv()))
-	env = mergeEnv(env, auth.ExtraEnv)
-	env = mergeEnv(env, map[string]string{"CODEX_HOME": home, "RUST_LOG": "error", "RUST_BACKTRACE": "0"})
+	env = mergeEnv(env, st.auth.ExtraEnv)
+	env = mergeEnv(env, map[string]string{"CODEX_HOME": st.home, "RUST_LOG": "error", "RUST_BACKTRACE": "0"})
 
 	client, startErr := appserver.Start(ctx, appserver.Options{
-		Command:        codexBin,
+		Command:        st.codexBin,
 		Args:           appArgs,
 		Env:            env,
-		Dir:            cwd,
-		OnNotification: sess.onNotification,
-		OnRequest:      sess.onServerRequest,
+		Dir:            st.cwd,
+		OnNotification: st.sess.onNotification,
+		OnRequest:      st.sess.onServerRequest,
 	})
 	if startErr != nil {
-		sess.cleanup()
-		return &harnessv1.OpenSessionResponse{Error: classifyCodexError(startErr)}, nil
+		st.sess.cleanup()
+		return classifyCodexError(startErr)
 	}
-	sess.client = client
+	st.sess.client = client
 
 	initCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
+	st.initCtx, st.initCancel = initCtx, cancel
 	if err := client.Call(initCtx, "initialize", appserver.InitializeParams{
 		ClientInfo: appserver.ClientInfo{Name: harnessName, Title: "sofa", Version: s.version},
 		Capabilities: &appserver.InitializeCapabilities{
@@ -275,113 +347,96 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 		},
 	}, nil); err != nil {
 		stderrTail := client.Stderr()
-		sess.cleanup()
+		st.sess.cleanup()
 		detail := classifyCodexError(err)
 		if stderrTail != "" {
 			detail.Message = strings.TrimSpace(detail.Message + " | stderr: " + truncate(stderrTail, 1500))
 		}
-		return &harnessv1.OpenSessionResponse{Error: detail}, nil
+		cancel()
+		return detail
 	}
+	return nil
+}
 
-	model := req.GetModel()
-	if wire := strings.TrimSpace(req.GetProvider().GetWireModel()); wire != "" {
-		model = wire
-	}
-	resumed := false
-	var threadID string
-	if resumeID != "" {
+func (s *Server) openSessionThread(ctx context.Context, req *harnessv1.OpenSessionRequest, st *openSessionState) (string, bool, *harnessv1.ErrorDetail) {
+	if st.resumeID != "" {
 		var resumedThread appserver.ThreadStartResult
 		resumeParams := appserver.ThreadResumeParams{
-			ThreadID:       resumeID,
-			Model:          model,
-			ModelProvider:  auth.ProviderName,
-			Cwd:            cwd,
+			ThreadID:       st.resumeID,
+			Model:          st.model,
+			ModelProvider:  st.auth.ProviderName,
+			Cwd:            st.cwd,
 			ApprovalPolicy: "never",
-			Sandbox:        sandboxMode,
-			Config:         sess.hookConfig,
+			Sandbox:        st.sandboxMode,
+			Config:         st.sess.hookConfig,
 		}
-		if err := client.Call(initCtx, "thread/resume", resumeParams, &resumedThread); err != nil {
-			sess.cleanup()
+		if err := st.sess.client.Call(st.initCtx, "thread/resume", resumeParams, &resumedThread); err != nil {
+			st.sess.cleanup()
 			detail := classifyCodexError(err)
 			if detail.Category == harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL {
 				detail = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404,
-					"resume codex thread %q: %s", resumeID, detail.Message)
+					"resume codex thread %q: %s", st.resumeID, detail.Message)
 			}
-			return &harnessv1.OpenSessionResponse{Error: detail}, nil
+			return "", false, detail
 		}
-		threadID = resumedThread.Thread.ID
+		threadID := resumedThread.Thread.ID
 		if threadID == "" {
-			threadID = resumeID
+			threadID = st.resumeID
 		}
-		resumed = true
-	} else if forkID != "" {
+		return threadID, true, nil
+	}
+	if st.forkID != "" {
 		var forked appserver.ThreadStartResult
 		forkParams := appserver.ThreadForkParams{
-			ThreadID:              forkID,
-			Model:                 model,
-			ModelProvider:         auth.ProviderName,
-			Cwd:                   cwd,
+			ThreadID:              st.forkID,
+			Model:                 st.model,
+			ModelProvider:         st.auth.ProviderName,
+			Cwd:                   st.cwd,
 			DeveloperInstructions: req.GetSystemPrompt(),
 			ApprovalPolicy:        "never",
-			Sandbox:               sandboxMode,
-			Config:                sess.hookConfig,
+			Sandbox:               st.sandboxMode,
+			Config:                st.sess.hookConfig,
 		}
-		if err := client.Call(initCtx, "thread/fork", forkParams, &forked); err != nil {
-			sess.cleanup()
+		if err := st.sess.client.Call(st.initCtx, "thread/fork", forkParams, &forked); err != nil {
+			st.sess.cleanup()
 			detail := classifyCodexError(err)
 			if detail.Category == harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL {
 				detail = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404,
-					"fork codex thread %q: %s", forkID, detail.Message)
+					"fork codex thread %q: %s", st.forkID, detail.Message)
 			}
-			return &harnessv1.OpenSessionResponse{Error: detail}, nil
+			return "", false, detail
 		}
-		threadID = forked.Thread.ID
+		threadID := forked.Thread.ID
 		if threadID == "" {
-			sess.cleanup()
-			return &harnessv1.OpenSessionResponse{Error: errorDetail(
-				harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "codex returned an empty fork thread id")}, nil
+			st.sess.cleanup()
+			return "", false, errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "codex returned an empty fork thread id")
 		}
 		// codex builds that ignore developerInstructions on thread/fork would
 		// otherwise run the fork without its read-only system prompt, so it is
 		// injected into the first turn instead.
-		sess.pendingSystemPrompt = strings.TrimSpace(req.GetSystemPrompt())
-	} else {
-		var started appserver.ThreadStartResult
-		startParams := appserver.ThreadStartParams{
-			Model:                 model,
-			ModelProvider:         auth.ProviderName,
-			Cwd:                   cwd,
-			DeveloperInstructions: req.GetSystemPrompt(),
-			ApprovalPolicy:        "never",
-			Sandbox:               sandboxMode,
-			Config:                sess.hookConfig,
-		}
-		if err := client.Call(initCtx, "thread/start", startParams, &started); err != nil {
-			sess.cleanup()
-			return &harnessv1.OpenSessionResponse{Error: classifyCodexError(err)}, nil
-		}
-		threadID = started.Thread.ID
-		if threadID == "" {
-			sess.cleanup()
-			return &harnessv1.OpenSessionResponse{Error: errorDetail(
-				harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "codex returned an empty thread id")}, nil
-		}
+		st.sess.pendingSystemPrompt = strings.TrimSpace(req.GetSystemPrompt())
+		return threadID, false, nil
 	}
-
-	sess.id = threadID
-	sess.model = model
-	sess.effort = strings.TrimSpace(req.GetReasoningEffort())
-	if err := writeThreadRecord(sessDir, threadID); err != nil {
-		sess.cleanup()
-		return &harnessv1.OpenSessionResponse{Error: errorDetail(
-			harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "persist thread record: %v", err)}, nil
+	var started appserver.ThreadStartResult
+	startParams := appserver.ThreadStartParams{
+		Model:                 st.model,
+		ModelProvider:         st.auth.ProviderName,
+		Cwd:                   st.cwd,
+		DeveloperInstructions: req.GetSystemPrompt(),
+		ApprovalPolicy:        "never",
+		Sandbox:               st.sandboxMode,
+		Config:                st.sess.hookConfig,
 	}
-
-	s.mu.Lock()
-	s.sessions[threadID] = sess
-	s.mu.Unlock()
-
-	return &harnessv1.OpenSessionResponse{SessionId: threadID, Resumed: resumed}, nil
+	if err := st.sess.client.Call(st.initCtx, "thread/start", startParams, &started); err != nil {
+		st.sess.cleanup()
+		return "", false, classifyCodexError(err)
+	}
+	threadID := started.Thread.ID
+	if threadID == "" {
+		st.sess.cleanup()
+		return "", false, errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "codex returned an empty thread id")
+	}
+	return threadID, false, nil
 }
 
 // RunTurn executes one turn and streams events back to the host.
@@ -780,53 +835,65 @@ func (s *session) handleNotification(note appserver.Notification) {
 func (s *session) handleItem(started bool, item appserver.ThreadItem) {
 	toolName := itemToolName(item)
 	if toolName == "" {
-		if !started && item.Type == "agentMessage" {
-			s.eventsMu.Lock()
-			full := item.Text
-			if full == "" {
-				full = s.finalText.String()
-			}
-			s.msgID = item.ID
-			s.finalText.Reset()
-			s.finalText.WriteString(full)
-			s.eventsMu.Unlock()
-			_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
-				e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE
-				e.MessageId = item.ID
-				e.Text = full
-			})
-		}
+		s.handleAssistantMessage(started, item)
 		return
 	}
 	s.warnIfHookMissing(toolName, item.ID)
 	if started {
-		s.stateMu.Lock()
-		s.toolNames[item.ID] = toolName
-		s.stateMu.Unlock()
-		args := item.Arguments
-		text := ""
-		switch item.Type {
-		case "commandExecution":
-			args, text = commandExecutionObservability(item)
-		case "fileChange":
-			args, text = fileChangeObservability(item)
-		case "mcpToolCall":
-			if summary := mcpArgumentsSummary(item.Arguments); summary != "" {
-				text = "arguments: " + summary
-			}
-		}
-		args = s.scrubBytes(args)
-		text = s.scrubText(text)
-		_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
-			e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
-			e.ToolCallId = item.ID
-			e.ToolName = toolName
-			e.ArgumentsJson = args
-			e.Text = text
-		})
+		s.handleItemStarted(item, toolName)
 		return
 	}
+	s.handleItemCompleted(item, toolName)
+}
 
+func (s *session) handleAssistantMessage(started bool, item appserver.ThreadItem) {
+	if started || item.Type != "agentMessage" {
+		return
+	}
+	s.eventsMu.Lock()
+	full := item.Text
+	if full == "" {
+		full = s.finalText.String()
+	}
+	s.msgID = item.ID
+	s.finalText.Reset()
+	s.finalText.WriteString(full)
+	s.eventsMu.Unlock()
+	_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
+		e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE
+		e.MessageId = item.ID
+		e.Text = full
+	})
+}
+
+func (s *session) handleItemStarted(item appserver.ThreadItem, toolName string) {
+	s.stateMu.Lock()
+	s.toolNames[item.ID] = toolName
+	s.stateMu.Unlock()
+	args := item.Arguments
+	text := ""
+	switch item.Type {
+	case "commandExecution":
+		args, text = commandExecutionObservability(item)
+	case "fileChange":
+		args, text = fileChangeObservability(item)
+	case "mcpToolCall":
+		if summary := mcpArgumentsSummary(item.Arguments); summary != "" {
+			text = "arguments: " + summary
+		}
+	}
+	args = s.scrubBytes(args)
+	text = s.scrubText(text)
+	_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
+		e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
+		e.ToolCallId = item.ID
+		e.ToolName = toolName
+		e.ArgumentsJson = args
+		e.Text = text
+	})
+}
+
+func (s *session) handleItemCompleted(item appserver.ThreadItem, toolName string) {
 	if (item.Type == "commandExecution" || item.Type == "fileChange") && !s.toolOutputWasStreamed(item.ID) {
 		if aggregate := aggregatedToolOutput(item); aggregate != "" {
 			s.markToolOutputStreamed(item.ID)
@@ -841,24 +908,7 @@ func (s *session) handleItem(started bool, item appserver.ThreadItem) {
 	}
 
 	failed, failure := toolFailure(item)
-	text := ""
-	switch item.Type {
-	case "commandExecution":
-		if code := commandExitCode(item); code != nil {
-			text = fmt.Sprintf("exit code %d", *code)
-		} else if failed {
-			text = failure
-		}
-	case "fileChange":
-		_, text = fileChangeObservability(item)
-		if failed {
-			text = strings.TrimSpace(text + " - " + failure)
-		}
-	case "mcpToolCall":
-		if failed {
-			text = failure
-		}
-	}
+	text := toolCompletionText(item, failed, failure)
 	_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
 		e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE
 		e.ToolCallId = item.ID
@@ -880,6 +930,29 @@ func (s *session) handleItem(started bool, item appserver.ThreadItem) {
 			Error:     s.scrubText(failure),
 		})
 	}
+}
+
+func toolCompletionText(item appserver.ThreadItem, failed bool, failure string) string {
+	switch item.Type {
+	case "commandExecution":
+		if code := commandExitCode(item); code != nil {
+			return fmt.Sprintf("exit code %d", *code)
+		}
+		if failed {
+			return failure
+		}
+	case "fileChange":
+		_, text := fileChangeObservability(item)
+		if failed {
+			return strings.TrimSpace(text + " - " + failure)
+		}
+		return text
+	case "mcpToolCall":
+		if failed {
+			return failure
+		}
+	}
+	return ""
 }
 
 // finishTurn builds the final result for a completed turn.

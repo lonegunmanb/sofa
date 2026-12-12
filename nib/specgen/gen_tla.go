@@ -243,84 +243,96 @@ func (g *tlaGen) resolveCtrl(f CtrlFieldIR) (*tlaCtrl, error) {
 	case strings.HasPrefix(f.GoType, "[]") && (kindHint == "set" || kindHint == "unordered_set"):
 		// An unordered set is modelled as a TLA+ set: every member is reachable in
 		// any order, so it carries no sequence length bound.
-		c.Kind = "Set"
-		elems, err := g.containerDomain(strings.TrimPrefix(f.GoType, "[]"), elemHint, f.Name)
-		if err != nil {
-			return nil, err
-		}
-		c.ElemSet = elems
-		c.KeySet = elems
+		return c, g.resolveSequenceCtrl(c, f, elemHint, true)
 	case strings.HasPrefix(f.GoType, "[]"):
-		c.Kind = "Seq"
-		elems, err := g.containerDomain(strings.TrimPrefix(f.GoType, "[]"), elemHint, f.Name)
-		if err != nil {
-			return nil, err
-		}
-		c.ElemSet = elems
-		c.KeySet = elems
-		if !c.HasBound {
-			return nil, fmt.Errorf("specgen: %s: ctrl field %s is a sequence and needs a finite //tla:bound Max%s length bound", g.module, f.Name, f.Name)
-		}
+		return c, g.resolveSequenceCtrl(c, f, elemHint, false)
 	case strings.HasPrefix(f.GoType, "map["):
-		c.Kind = "Map"
-		key, val, err := splitMapType(f.GoType)
-		if err != nil {
-			return nil, fmt.Errorf("specgen: %s: ctrl field %s: %w", g.module, f.Name, err)
-		}
-		keys, err := g.containerDomain(key, elemHint, f.Name)
-		if err != nil {
-			return nil, err
-		}
-		c.KeySet = keys
-		switch {
-		case g.structs[val] != nil:
-			if _, err := g.recordDomainBody(val); err != nil {
-				return nil, err
-			}
-			c.StructName = val
-			c.ValSet = val + "Set"
-		case len(attrs["values"]) > 0:
-			c.Values = splitValues(attrs["values"])
-			c.ValSet = g.literalSet(c.Values)
-		case strings.HasPrefix(val, "bool"):
-			// Boolean maps model a zero-safe membership flag: Go's absent key and
-			// TLA+'s FALSE init agree, so guards never compare against a sentinel
-			// literal the Go runtime cannot represent.
-			c.ValSet = "BOOLEAN"
-		case isNumericGoType(val):
-			c.Numeric = true
-			if !c.HasBound {
-				return nil, fmt.Errorf("specgen: %s: ctrl field %s holds numeric values and needs a finite //tla:bound Max%s", g.module, f.Name, f.Name)
-			}
-			c.ValSet = "0.." + c.BoundName
-		default:
-			return nil, fmt.Errorf("specgen: %s: ctrl field %s: cannot model map value type %q (add //tla:bound Max%s, a tla:\"values={...}\" tag or a spec-declared struct)", g.module, f.Name, val, f.Name)
-		}
+		return c, g.resolveMapCtrl(c, f, attrs, elemHint)
 	default:
-		c.Kind = "Scalar"
-		switch {
-		case g.structs[f.GoType] != nil:
-			if _, err := g.recordDomainBody(f.GoType); err != nil {
-				return nil, err
-			}
-			c.StructName = f.GoType
-			c.ValSet = f.GoType + "Set"
-		case len(attrs["values"]) > 0:
-			c.Values = splitValues(attrs["values"])
-			c.ValSet = g.literalSet(c.Values)
-		case isNumericGoType(f.GoType):
-			c.Numeric = true
-			if !c.HasBound {
-				return nil, fmt.Errorf("specgen: %s: monotonic field %s needs a finite //tla:bound Max%s so the TLA+ state graph stays finite", g.module, f.Name, f.Name)
-			}
-			c.ValSet = "0.." + c.BoundName
-		case strings.HasPrefix(f.GoType, "bool"):
-			c.ValSet = "BOOLEAN"
-		default:
-			return nil, fmt.Errorf("specgen: %s: ctrl field %s: cannot model scalar type %q (add a tla:\"values={...}\" tag)", g.module, f.Name, f.GoType)
-		}
+		return c, g.resolveScalarCtrl(c, f, attrs)
 	}
-	return c, nil
+}
+
+func (g *tlaGen) resolveSequenceCtrl(c *tlaCtrl, f CtrlFieldIR, elemHint string, unordered bool) error {
+	if unordered {
+		c.Kind = "Set"
+	} else {
+		c.Kind = "Seq"
+	}
+	elems, err := g.containerDomain(strings.TrimPrefix(f.GoType, "[]"), elemHint, f.Name)
+	if err != nil {
+		return err
+	}
+	c.ElemSet = elems
+	c.KeySet = elems
+	if !unordered && !c.HasBound {
+		return fmt.Errorf("specgen: %s: ctrl field %s is a sequence and needs a finite //tla:bound Max%s length bound", g.module, f.Name, f.Name)
+	}
+	return nil
+}
+
+func (g *tlaGen) resolveMapCtrl(c *tlaCtrl, f CtrlFieldIR, attrs map[string]string, elemHint string) error {
+	c.Kind = "Map"
+	key, val, err := splitMapType(f.GoType)
+	if err != nil {
+		return fmt.Errorf("specgen: %s: ctrl field %s: %w", g.module, f.Name, err)
+	}
+	keys, err := g.containerDomain(key, elemHint, f.Name)
+	if err != nil {
+		return err
+	}
+	c.KeySet = keys
+	switch {
+	case g.structs[val] != nil:
+		if _, err := g.recordDomainBody(val); err != nil {
+			return err
+		}
+		c.StructName = val
+		c.ValSet = val + "Set"
+	case len(attrs["values"]) > 0:
+		c.Values = splitValues(attrs["values"])
+		c.ValSet = g.literalSet(c.Values)
+	case strings.HasPrefix(val, "bool"):
+		// Boolean maps model a zero-safe membership flag: Go's absent key and
+		// TLA+'s FALSE init agree, so guards never compare against a sentinel
+		// literal the Go runtime cannot represent.
+		c.ValSet = "BOOLEAN"
+	case isNumericGoType(val):
+		c.Numeric = true
+		if !c.HasBound {
+			return fmt.Errorf("specgen: %s: ctrl field %s holds numeric values and needs a finite //tla:bound Max%s", g.module, f.Name, f.Name)
+		}
+		c.ValSet = "0.." + c.BoundName
+	default:
+		return fmt.Errorf("specgen: %s: ctrl field %s: cannot model map value type %q (add //tla:bound Max%s, a tla:\"values={...}\" tag or a spec-declared struct)", g.module, f.Name, val, f.Name)
+	}
+	return nil
+}
+
+func (g *tlaGen) resolveScalarCtrl(c *tlaCtrl, f CtrlFieldIR, attrs map[string]string) error {
+	c.Kind = "Scalar"
+	switch {
+	case g.structs[f.GoType] != nil:
+		if _, err := g.recordDomainBody(f.GoType); err != nil {
+			return err
+		}
+		c.StructName = f.GoType
+		c.ValSet = f.GoType + "Set"
+	case len(attrs["values"]) > 0:
+		c.Values = splitValues(attrs["values"])
+		c.ValSet = g.literalSet(c.Values)
+	case isNumericGoType(f.GoType):
+		c.Numeric = true
+		if !c.HasBound {
+			return fmt.Errorf("specgen: %s: monotonic field %s needs a finite //tla:bound Max%s so the TLA+ state graph stays finite", g.module, f.Name, f.Name)
+		}
+		c.ValSet = "0.." + c.BoundName
+	case strings.HasPrefix(f.GoType, "bool"):
+		c.ValSet = "BOOLEAN"
+	default:
+		return fmt.Errorf("specgen: %s: ctrl field %s: cannot model scalar type %q (add a tla:\"values={...}\" tag)", g.module, f.Name, f.GoType)
+	}
+	return nil
 }
 
 // containerDomain resolves the TLA+ domain of map keys or sequence elements.
@@ -487,62 +499,27 @@ func (g *tlaGen) usesLiteral(want string) bool {
 		}
 	}
 	found := false
-	var walkExpr func(e *ExprIR)
-	walkExpr = func(e *ExprIR) {
-		if e == nil || found {
-			return
-		}
-		if e.Kind == ExprLiteral {
-			if v, err := strconv.Unquote(e.Value); err == nil && v == want {
-				found = true
-				return
-			}
-		}
-		for _, sub := range []*ExprIR{e.X, e.Y, e.Low, e.High, e.Max} {
-			walkExpr(sub)
-		}
-		for i := range e.Args {
-			walkExpr(&e.Args[i])
-		}
-	}
-	var walkStages func(stages []StageIR)
-	walkStages = func(stages []StageIR) {
-		for i := range stages {
-			if found {
-				return
-			}
-			st := stages[i]
-			walkExpr(st.Expr)
-			for j := range st.Targets {
-				walkExpr(&st.Targets[j])
-			}
-			for j := range st.Values {
-				walkExpr(&st.Values[j])
-			}
-			if st.Call != nil {
-				for j := range st.Call.Args {
-					walkExpr(&st.Call.Args[j])
-				}
-			}
-			for j := range st.Cases {
-				walkStages(st.Cases[j].Body)
-			}
-			if st.Range != nil {
-				walkStages(st.Range.Body)
-			}
-			walkStages(st.Body)
-			walkStages(st.Else)
-		}
-	}
 	for i := range g.ir.Actions {
 		a := &g.ir.Actions[i]
-		walkStages(a.Stages)
+		if stagesUseLiteral(a.Stages, want) {
+			found = true
+			break
+		}
 		for j := range a.Requires {
-			walkExpr(&a.Requires[j].Expr)
+			if exprUsesLiteral(&a.Requires[j].Expr, want) {
+				found = true
+				break
+			}
+		}
+		if found {
+			break
 		}
 		for j := range a.Emits {
 			for k := range a.Emits[j].Args {
-				walkExpr(&a.Emits[j].Args[k])
+				if exprUsesLiteral(&a.Emits[j].Args[k], want) {
+					found = true
+					break
+				}
 			}
 		}
 	}
@@ -550,6 +527,69 @@ func (g *tlaGen) usesLiteral(want string) bool {
 		g.noneLiteral = &found
 	}
 	return found
+}
+
+func exprUsesLiteral(e *ExprIR, want string) bool {
+	if e == nil {
+		return false
+	}
+	if e.Kind == ExprLiteral {
+		if v, err := strconv.Unquote(e.Value); err == nil && v == want {
+			return true
+		}
+	}
+	for _, sub := range []*ExprIR{e.X, e.Y, e.Low, e.High, e.Max} {
+		if exprUsesLiteral(sub, want) {
+			return true
+		}
+	}
+	for i := range e.Args {
+		if exprUsesLiteral(&e.Args[i], want) {
+			return true
+		}
+	}
+	return false
+}
+
+func stagesUseLiteral(stages []StageIR, want string) bool {
+	for i := range stages {
+		if stageUsesLiteral(&stages[i], want) {
+			return true
+		}
+	}
+	return false
+}
+
+func stageUsesLiteral(st *StageIR, want string) bool {
+	if exprUsesLiteral(st.Expr, want) {
+		return true
+	}
+	for j := range st.Targets {
+		if exprUsesLiteral(&st.Targets[j], want) {
+			return true
+		}
+	}
+	for j := range st.Values {
+		if exprUsesLiteral(&st.Values[j], want) {
+			return true
+		}
+	}
+	if st.Call != nil {
+		for j := range st.Call.Args {
+			if exprUsesLiteral(&st.Call.Args[j], want) {
+				return true
+			}
+		}
+	}
+	for j := range st.Cases {
+		if stagesUseLiteral(st.Cases[j].Body, want) {
+			return true
+		}
+	}
+	if st.Range != nil && stagesUseLiteral(st.Range.Body, want) {
+		return true
+	}
+	return stagesUseLiteral(st.Body, want) || stagesUseLiteral(st.Else, want)
 }
 
 func (g *tlaGen) recordFieldsOf(name string) []StructFieldIR {
@@ -671,17 +711,28 @@ func (g *tlaGen) reminderAnchoredGeneration(epochField string) (string, *tlaCtrl
 		return "", nil, ""
 	}
 	want := tlaSnake(prefix) + tlaReminderTTL
-	var phase *tlaCtrl
-	for _, name := range g.ctrlOrder {
-		c := g.ctrl[name]
-		if c.Kind == "Scalar" && len(c.Values) > 0 && strings.HasPrefix(c.GoName, prefix) {
-			phase = c
-			break
-		}
-	}
+	phase := g.reminderPhase(prefix)
 	if phase == nil {
 		return "", nil, ""
 	}
+	scheduled, quiet := g.reminderScheduleState(want, phase)
+	if !scheduled || quiet == "" {
+		return "", nil, ""
+	}
+	return want, phase, quiet
+}
+
+func (g *tlaGen) reminderPhase(prefix string) *tlaCtrl {
+	for _, name := range g.ctrlOrder {
+		c := g.ctrl[name]
+		if c.Kind == "Scalar" && len(c.Values) > 0 && strings.HasPrefix(c.GoName, prefix) {
+			return c
+		}
+	}
+	return nil
+}
+
+func (g *tlaGen) reminderScheduleState(want string, phase *tlaCtrl) (bool, string) {
 	scheduled, quiet := false, ""
 	for i := range g.ir.Actions {
 		a := &g.ir.Actions[i]
@@ -697,24 +748,29 @@ func (g *tlaGen) reminderAnchoredGeneration(epochField string) (string, *tlaCtrl
 			if rem.Method != "CancelReminder" {
 				continue
 			}
-			for _, as := range a.Assignments {
-				for k, target := range as.Targets {
-					if field, ok := ctrlFieldOf(target); !ok || field != phase.GoName {
-						continue
-					}
-					if k < len(as.Values) && as.Values[k].Kind == ExprLiteral {
-						if v, err := strconv.Unquote(as.Values[k].Value); err == nil {
-							quiet = v
-						}
-					}
+			if value, ok := quietValueForPhase(a, phase.GoName); ok {
+				quiet = value
+			}
+		}
+	}
+	return scheduled, quiet
+}
+
+func quietValueForPhase(a *ActionIR, fieldName string) (string, bool) {
+	quiet, found := "", false
+	for _, as := range a.Assignments {
+		for k, target := range as.Targets {
+			if field, ok := ctrlFieldOf(target); !ok || field != fieldName {
+				continue
+			}
+			if k < len(as.Values) && as.Values[k].Kind == ExprLiteral {
+				if v, err := strconv.Unquote(as.Values[k].Value); err == nil {
+					quiet, found = v, true
 				}
 			}
 		}
 	}
-	if !scheduled || quiet == "" {
-		return "", nil, ""
-	}
-	return want, phase, quiet
+	return quiet, found
 }
 
 // consumesProbe reports whether the action handles a probe report, i.e. a guard
@@ -1108,49 +1164,60 @@ func (g *tlaGen) translateBinary(e *ExprIR, sc *tlaScope, p *tlaPath) (string, e
 
 func (g *tlaGen) translateCall(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) {
 	if e.X != nil && e.X.Kind == ExprIdent && e.X.Name == "len" {
-		if len(e.Args) != 1 {
-			return "", fmt.Errorf("len expects one argument")
-		}
-		inner, err := g.translate(&e.Args[0], sc, p)
-		if err != nil {
-			return "", err
-		}
-		if c := g.ctrlFieldOfExpr(&e.Args[0], sc); c != nil && c.Kind == "Set" {
-			return "Cardinality(" + inner + ")", nil
-		}
-		return "Len(" + inner + ")", nil
+		return g.translateLenCall(e, sc, p)
 	}
 	if e.X != nil && e.X.Kind == ExprSelector && e.X.X != nil && e.X.X.Kind == ExprIdent {
-		if op, ok := tlaPredicateOperators[e.X.Name]; ok && e.X.X.Name == "actorspec" {
-			if len(e.Args) != op.arity {
-				return "", fmt.Errorf("%s expects %d arguments", e.X.Name, op.arity)
+		if e.X.X.Name == "actorspec" {
+			if text, ok, err := g.translateActorspecCall(e, sc, p); ok || err != nil {
+				return text, err
 			}
-			args := make([]string, 0, len(e.Args))
-			for i := range e.Args {
-				text, err := g.translate(&e.Args[i], sc, p)
-				if err != nil {
-					return "", err
-				}
-				args = append(args, "("+text+")")
-			}
-			return op.render(args), nil
-		}
-		if op, ok := tlaSetOperators[e.X.Name]; ok && e.X.X.Name == "actorspec" {
-			if len(e.Args) != op.arity {
-				return "", fmt.Errorf("%s expects %d arguments", e.X.Name, op.arity)
-			}
-			args := make([]string, 0, len(e.Args))
-			for i := range e.Args {
-				text, err := g.translate(&e.Args[i], sc, p)
-				if err != nil {
-					return "", err
-				}
-				args = append(args, text)
-			}
-			return op.render(args), nil
 		}
 	}
 	return "", fmt.Errorf("call %q has no TLA+ translation", e.GoString())
+}
+
+func (g *tlaGen) translateLenCall(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) {
+	if len(e.Args) != 1 {
+		return "", fmt.Errorf("len expects one argument")
+	}
+	inner, err := g.translate(&e.Args[0], sc, p)
+	if err != nil {
+		return "", err
+	}
+	if c := g.ctrlFieldOfExpr(&e.Args[0], sc); c != nil && c.Kind == "Set" {
+		return "Cardinality(" + inner + ")", nil
+	}
+	return "Len(" + inner + ")", nil
+}
+
+func (g *tlaGen) translateActorspecCall(e *ExprIR, sc *tlaScope, p *tlaPath) (string, bool, error) {
+	if op, ok := tlaPredicateOperators[e.X.Name]; ok {
+		text, err := g.translateOpArgs(e, sc, p, e.X.Name, op.arity, op.render, true)
+		return text, true, err
+	}
+	if op, ok := tlaSetOperators[e.X.Name]; ok {
+		text, err := g.translateOpArgs(e, sc, p, e.X.Name, op.arity, op.render, false)
+		return text, true, err
+	}
+	return "", false, nil
+}
+
+func (g *tlaGen) translateOpArgs(e *ExprIR, sc *tlaScope, p *tlaPath, name string, arity int, render func([]string) string, parenthesize bool) (string, error) {
+	if len(e.Args) != arity {
+		return "", fmt.Errorf("%s expects %d arguments", name, arity)
+	}
+	args := make([]string, 0, len(e.Args))
+	for i := range e.Args {
+		text, err := g.translate(&e.Args[i], sc, p)
+		if err != nil {
+			return "", err
+		}
+		if parenthesize {
+			text = "(" + text + ")"
+		}
+		args = append(args, text)
+	}
+	return render(args), nil
 }
 
 // tlaSetOperators maps the unordered-set and container reader markers onto their
@@ -1266,68 +1333,96 @@ func (g *tlaGen) walk(stages []StageIR, sc *tlaScope, paths []*tlaPath) ([]*tlaP
 func (g *tlaGen) walkStage(st StageIR, sc *tlaScope, paths []*tlaPath) ([]*tlaPath, error) {
 	switch st.Kind {
 	case StageRequire, StageBranchRequire:
-		for _, p := range paths {
-			grd, err := g.translate(st.Expr, sc, p)
-			if err != nil {
-				return nil, err
-			}
-			p.guards = append(p.guards, grd)
-		}
-		return paths, nil
+		return g.guardStage(st, sc, paths)
 	case StageSingleFlight, StageReturn, StageExpr, StageDomainCall, StageEffectsCall:
 		return paths, nil
 	case StageBlock:
 		return g.walk(st.Body, sc, paths)
 	case StageEmit:
-		for _, p := range paths {
-			if err := g.emitStage(st.Call, sc, p); err != nil {
-				return nil, err
-			}
-		}
-		return paths, nil
+		return g.emitStages(st.Call, sc, paths)
 	case StageWakeSelf:
 		return g.wakeSelfStage(st.Call, paths)
 	case StageScheduleReminder:
-		for _, p := range paths {
-			if err := g.scheduleReminderStage(st.Call, sc, p); err != nil {
-				return nil, err
-			}
-		}
-		return paths, nil
+		return g.scheduleReminderStages(st.Call, sc, paths)
 	case StageCancelReminder:
-		for _, p := range paths {
-			if err := g.cancelReminderStage(st.Call, p); err != nil {
-				return nil, err
-			}
-		}
-		return paths, nil
+		return g.cancelReminderStages(st.Call, paths)
 	case StageAssign:
-		for _, p := range paths {
-			if err := g.assignStage(st, sc, p); err != nil {
-				return nil, err
-			}
-		}
-		return paths, nil
+		return g.assignStages(st, sc, paths)
 	case StageContainerOp:
-		for _, p := range paths {
-			if err := g.containerOpStage(st, sc, p); err != nil {
-				return nil, err
-			}
-		}
-		return paths, nil
+		return g.containerOpStages(st, sc, paths)
 	case StageRange:
-		for _, p := range paths {
-			if err := g.rangeStage(st, sc, p); err != nil {
-				return nil, err
-			}
-		}
-		return paths, nil
+		return g.rangeStages(st, sc, paths)
 	case StageIf:
 		return g.ifStage(st, sc, paths)
 	case StageSwitch:
 		return g.switchStage(st, sc, paths)
 	}
 	return nil, fmt.Errorf("stage kind %q has no TLA+ translation", st.Kind)
+}
+
+func (g *tlaGen) guardStage(st StageIR, sc *tlaScope, paths []*tlaPath) ([]*tlaPath, error) {
+	for _, p := range paths {
+		grd, err := g.translate(st.Expr, sc, p)
+		if err != nil {
+			return nil, err
+		}
+		p.guards = append(p.guards, grd)
+	}
+	return paths, nil
+}
+
+func (g *tlaGen) emitStages(call *CallIR, sc *tlaScope, paths []*tlaPath) ([]*tlaPath, error) {
+	for _, p := range paths {
+		if err := g.emitStage(call, sc, p); err != nil {
+			return nil, err
+		}
+	}
+	return paths, nil
+}
+
+func (g *tlaGen) scheduleReminderStages(call *CallIR, sc *tlaScope, paths []*tlaPath) ([]*tlaPath, error) {
+	for _, p := range paths {
+		if err := g.scheduleReminderStage(call, sc, p); err != nil {
+			return nil, err
+		}
+	}
+	return paths, nil
+}
+
+func (g *tlaGen) cancelReminderStages(call *CallIR, paths []*tlaPath) ([]*tlaPath, error) {
+	for _, p := range paths {
+		if err := g.cancelReminderStage(call, p); err != nil {
+			return nil, err
+		}
+	}
+	return paths, nil
+}
+
+func (g *tlaGen) assignStages(st StageIR, sc *tlaScope, paths []*tlaPath) ([]*tlaPath, error) {
+	for _, p := range paths {
+		if err := g.assignStage(st, sc, p); err != nil {
+			return nil, err
+		}
+	}
+	return paths, nil
+}
+
+func (g *tlaGen) containerOpStages(st StageIR, sc *tlaScope, paths []*tlaPath) ([]*tlaPath, error) {
+	for _, p := range paths {
+		if err := g.containerOpStage(st, sc, p); err != nil {
+			return nil, err
+		}
+	}
+	return paths, nil
+}
+
+func (g *tlaGen) rangeStages(st StageIR, sc *tlaScope, paths []*tlaPath) ([]*tlaPath, error) {
+	for _, p := range paths {
+		if err := g.rangeStage(st, sc, p); err != nil {
+			return nil, err
+		}
+	}
+	return paths, nil
 }
 
 func (g *tlaGen) wakeSelfStage(call *CallIR, paths []*tlaPath) ([]*tlaPath, error) {
@@ -1443,97 +1538,107 @@ func (g *tlaGen) applyContainerOp(c *tlaCtrl, op string, args []ExprIR, sc *tlaS
 	}
 	switch op {
 	case OpMapSet:
-		if c.Kind != "Map" {
-			return fmt.Errorf("MapSet on non-map field %s", c.GoName)
-		}
-		if len(args) != 2 {
-			return fmt.Errorf("MapSet on %s expects 2 arguments, got %d", c.GoName, len(args))
-		}
-		key, err := g.translate(&args[0], sc, p)
-		if err != nil {
-			return err
-		}
-		val, err := g.translate(&args[1], sc, p)
-		if err != nil {
-			return err
-		}
-		val = g.clamp(c, val)
-		p.pending[c.GoName] = "[" + cur + " EXCEPT ![" + key + "] = " + val + "]"
-		if c == g.probeNonce {
-			p.guards = append(p.guards,
-				"Cardinality({p \\in probes : p.worker = "+key+"}) < MaxInFlightProbes")
-			p.probesAdd = append(p.probesAdd, "[worker |-> "+key+", nonce |-> "+val+"]")
-		}
-		return nil
-	case OpSeqAppend:
-		if c.Kind != "Seq" {
-			return fmt.Errorf("SeqAppend on non-sequence field %s", c.GoName)
-		}
-		if len(args) != 1 {
-			return fmt.Errorf("SeqAppend on %s expects 1 argument, got %d", c.GoName, len(args))
-		}
-		val, err := g.translate(&args[0], sc, p)
-		if err != nil {
-			return err
-		}
-		p.guards = append(p.guards, "Len("+cur+") < "+c.BoundName)
-		p.pending[c.GoName] = "Append(" + cur + ", " + val + ")"
-		return nil
-	case OpSeqPrepend:
-		if c.Kind != "Seq" {
-			return fmt.Errorf("SeqPrepend on non-sequence field %s", c.GoName)
-		}
-		if len(args) != 1 {
-			return fmt.Errorf("SeqPrepend on %s expects 1 argument, got %d", c.GoName, len(args))
-		}
-		val, err := g.translate(&args[0], sc, p)
-		if err != nil {
-			return err
-		}
-		p.guards = append(p.guards, "Len("+cur+") < "+c.BoundName)
-		p.pending[c.GoName] = "<<" + val + ">> \\o " + cur
-		return nil
+		return g.applyMapSet(c, cur, args, sc, p)
+	case OpSeqAppend, OpSeqPrepend:
+		return g.applySeqInsert(c, op, cur, args, sc, p)
 	case OpSeqRemove:
-		if c.Kind != "Seq" {
-			return fmt.Errorf("SeqRemove on non-sequence field %s", c.GoName)
-		}
-		if len(args) != 1 {
-			return fmt.Errorf("SeqRemove on %s expects 1 argument, got %d", c.GoName, len(args))
-		}
-		val, err := g.translate(&args[0], sc, p)
-		if err != nil {
-			return err
-		}
-		p.pending[c.GoName] = "SelectSeq(" + cur + ", LAMBDA x : x # " + val + ")"
-		return nil
+		return g.applySeqRemove(c, cur, args, sc, p)
 	case OpSeqTail:
-		if c.Kind != "Seq" {
-			return fmt.Errorf("SeqTail on non-sequence field %s", c.GoName)
-		}
-		if len(args) != 0 {
-			return fmt.Errorf("SeqTail on %s expects 0 arguments, got %d", c.GoName, len(args))
-		}
-		p.pending[c.GoName] = "Tail(" + cur + ")"
-		return nil
+		return g.applySeqTail(c, cur, args, p)
 	case OpSetAdd, OpSetDel:
-		if c.Kind != "Set" {
-			return fmt.Errorf("%s on non-set field %s", op, c.GoName)
-		}
-		if len(args) != 1 {
-			return fmt.Errorf("%s on %s expects 1 argument, got %d", op, c.GoName, len(args))
-		}
-		val, err := g.translate(&args[0], sc, p)
-		if err != nil {
-			return err
-		}
-		if op == OpSetAdd {
-			p.pending[c.GoName] = "(" + cur + " \\cup {" + val + "})"
-			return nil
-		}
-		p.pending[c.GoName] = "(" + cur + " \\ {" + val + "})"
-		return nil
+		return g.applySetOp(c, op, cur, args, sc, p)
 	}
 	return fmt.Errorf("unsupported container operation %q on %s", op, c.GoName)
+}
+
+func (g *tlaGen) applyMapSet(c *tlaCtrl, cur string, args []ExprIR, sc *tlaScope, p *tlaPath) error {
+	if c.Kind != "Map" {
+		return fmt.Errorf("MapSet on non-map field %s", c.GoName)
+	}
+	if len(args) != 2 {
+		return fmt.Errorf("MapSet on %s expects 2 arguments, got %d", c.GoName, len(args))
+	}
+	key, err := g.translate(&args[0], sc, p)
+	if err != nil {
+		return err
+	}
+	val, err := g.translate(&args[1], sc, p)
+	if err != nil {
+		return err
+	}
+	val = g.clamp(c, val)
+	p.pending[c.GoName] = "[" + cur + " EXCEPT ![" + key + "] = " + val + "]"
+	if c == g.probeNonce {
+		p.guards = append(p.guards,
+			"Cardinality({p \\in probes : p.worker = "+key+"}) < MaxInFlightProbes")
+		p.probesAdd = append(p.probesAdd, "[worker |-> "+key+", nonce |-> "+val+"]")
+	}
+	return nil
+}
+
+func (g *tlaGen) applySeqInsert(c *tlaCtrl, op, cur string, args []ExprIR, sc *tlaScope, p *tlaPath) error {
+	if c.Kind != "Seq" {
+		return fmt.Errorf("%s on non-sequence field %s", op, c.GoName)
+	}
+	if len(args) != 1 {
+		return fmt.Errorf("%s on %s expects 1 argument, got %d", op, c.GoName, len(args))
+	}
+	val, err := g.translate(&args[0], sc, p)
+	if err != nil {
+		return err
+	}
+	p.guards = append(p.guards, "Len("+cur+") < "+c.BoundName)
+	if op == OpSeqAppend {
+		p.pending[c.GoName] = "Append(" + cur + ", " + val + ")"
+		return nil
+	}
+	p.pending[c.GoName] = "<<" + val + ">> \\o " + cur
+	return nil
+}
+
+func (g *tlaGen) applySeqRemove(c *tlaCtrl, cur string, args []ExprIR, sc *tlaScope, p *tlaPath) error {
+	if c.Kind != "Seq" {
+		return fmt.Errorf("SeqRemove on non-sequence field %s", c.GoName)
+	}
+	if len(args) != 1 {
+		return fmt.Errorf("SeqRemove on %s expects 1 argument, got %d", c.GoName, len(args))
+	}
+	val, err := g.translate(&args[0], sc, p)
+	if err != nil {
+		return err
+	}
+	p.pending[c.GoName] = "SelectSeq(" + cur + ", LAMBDA x : x # " + val + ")"
+	return nil
+}
+
+func (g *tlaGen) applySeqTail(c *tlaCtrl, cur string, args []ExprIR, p *tlaPath) error {
+	if c.Kind != "Seq" {
+		return fmt.Errorf("SeqTail on non-sequence field %s", c.GoName)
+	}
+	if len(args) != 0 {
+		return fmt.Errorf("SeqTail on %s expects 0 arguments, got %d", c.GoName, len(args))
+	}
+	p.pending[c.GoName] = "Tail(" + cur + ")"
+	return nil
+}
+
+func (g *tlaGen) applySetOp(c *tlaCtrl, op, cur string, args []ExprIR, sc *tlaScope, p *tlaPath) error {
+	if c.Kind != "Set" {
+		return fmt.Errorf("%s on non-set field %s", op, c.GoName)
+	}
+	if len(args) != 1 {
+		return fmt.Errorf("%s on %s expects 1 argument, got %d", op, c.GoName, len(args))
+	}
+	val, err := g.translate(&args[0], sc, p)
+	if err != nil {
+		return err
+	}
+	if op == OpSetAdd {
+		p.pending[c.GoName] = "(" + cur + " \\cup {" + val + "})"
+		return nil
+	}
+	p.pending[c.GoName] = "(" + cur + " \\ {" + val + "})"
+	return nil
 }
 
 // currentValue returns the current (possibly rewritten) value of a ctrl field.
@@ -1699,57 +1804,71 @@ func (g *tlaGen) collectMapWrites(stages []StageIR, c *tlaCtrl, keyVar string, s
 		guard = "TRUE"
 	}
 	for i := range stages {
-		st := stages[i]
-		switch st.Kind {
-		case StageIf:
-			if len(st.Init) > 0 {
-				return fmt.Errorf("map range condition with an init statement is not supported")
-			}
-			inner, err := g.translate(st.Expr, sc, p)
-			if err != nil {
-				return err
-			}
-			if err := g.collectMapWrites(st.Body, c, keyVar, sc, p, combineCond(cond, inner), out); err != nil {
-				return err
-			}
-			if err := g.collectMapWrites(st.Else, c, keyVar, sc, p, combineCond(cond, "~("+inner+")"), out); err != nil {
-				return err
-			}
-		case StageContainerOp:
-			if st.ContainerOp != OpMapSet {
-				return fmt.Errorf("map range body may only call actorspec.MapSet (found %q)", st.ContainerOp)
-			}
-			if st.Field != c.GoName {
-				return fmt.Errorf("map range over %s cannot write %s: the loop key indexes %s", c.GoName, st.Field, c.GoName)
-			}
-			args := containerOpArgs(st)
-			if len(args) != 2 {
-				return fmt.Errorf("MapSet on %s expects 2 arguments, got %d", c.GoName, len(args))
-			}
-			key, err := g.translate(&args[0], sc, p)
-			if err != nil {
-				return err
-			}
-			if key != keyVar {
-				return fmt.Errorf("map range over %s cannot write key %s: only the loop key %s is positional", c.GoName, key, keyVar)
-			}
-			val, err := g.translate(&args[1], sc, p)
-			if err != nil {
-				return err
-			}
-			*out = append(*out, mapWrite{cond: guard, value: g.clamp(c, val)})
-		case StageRequire, StageBranchRequire:
-			// A guard inside the loop is not a write; keep it as the write's
-			// condition so the comprehension honours it.
-			inner, err := g.translate(st.Expr, sc, p)
-			if err != nil {
-				return err
-			}
-			guard = combineCond(guard, inner)
-		default:
-			return fmt.Errorf("map range body may only contain if/MapSet (found %q)", st.Kind)
+		nextGuard, err := g.collectMapWriteStage(&stages[i], c, keyVar, sc, p, guard, out)
+		if err != nil {
+			return err
 		}
+		guard = nextGuard
 	}
+	return nil
+}
+
+func (g *tlaGen) collectMapWriteStage(st *StageIR, c *tlaCtrl, keyVar string, sc *tlaScope, p *tlaPath, guard string, out *[]mapWrite) (string, error) {
+	switch st.Kind {
+	case StageIf:
+		return guard, g.collectMapIf(st, c, keyVar, sc, p, guard, out)
+	case StageContainerOp:
+		return guard, g.collectMapSet(st, c, keyVar, sc, p, guard, out)
+	case StageRequire, StageBranchRequire:
+		// A guard inside the loop is not a write; keep it as the write's
+		// condition so the comprehension honours it.
+		inner, err := g.translate(st.Expr, sc, p)
+		if err != nil {
+			return guard, err
+		}
+		return combineCond(guard, inner), nil
+	default:
+		return guard, fmt.Errorf("map range body may only contain if/MapSet (found %q)", st.Kind)
+	}
+}
+
+func (g *tlaGen) collectMapIf(st *StageIR, c *tlaCtrl, keyVar string, sc *tlaScope, p *tlaPath, cond string, out *[]mapWrite) error {
+	if len(st.Init) > 0 {
+		return fmt.Errorf("map range condition with an init statement is not supported")
+	}
+	inner, err := g.translate(st.Expr, sc, p)
+	if err != nil {
+		return err
+	}
+	if err := g.collectMapWrites(st.Body, c, keyVar, sc, p, combineCond(cond, inner), out); err != nil {
+		return err
+	}
+	return g.collectMapWrites(st.Else, c, keyVar, sc, p, combineCond(cond, "~("+inner+")"), out)
+}
+
+func (g *tlaGen) collectMapSet(st *StageIR, c *tlaCtrl, keyVar string, sc *tlaScope, p *tlaPath, guard string, out *[]mapWrite) error {
+	if st.ContainerOp != OpMapSet {
+		return fmt.Errorf("map range body may only call actorspec.MapSet (found %q)", st.ContainerOp)
+	}
+	if st.Field != c.GoName {
+		return fmt.Errorf("map range over %s cannot write %s: the loop key indexes %s", c.GoName, st.Field, c.GoName)
+	}
+	args := containerOpArgs(*st)
+	if len(args) != 2 {
+		return fmt.Errorf("MapSet on %s expects 2 arguments, got %d", c.GoName, len(args))
+	}
+	key, err := g.translate(&args[0], sc, p)
+	if err != nil {
+		return err
+	}
+	if key != keyVar {
+		return fmt.Errorf("map range over %s cannot write key %s: only the loop key %s is positional", c.GoName, key, keyVar)
+	}
+	val, err := g.translate(&args[1], sc, p)
+	if err != nil {
+		return err
+	}
+	*out = append(*out, mapWrite{cond: guard, value: g.clamp(c, val)})
 	return nil
 }
 
@@ -2032,63 +2151,10 @@ func (g *tlaGen) renderAction(a *ActionIR) (tlaAction, error) {
 		out.ArgDomain = `{"none"}`
 	}
 
-	var pre, rest []StageIR
-	if a.SingleFlight {
-		cut := len(a.Stages)
-		for i := range a.Stages {
-			if isCutStage(a.Stages[i]) {
-				cut = i
-				break
-			}
-		}
-		pre, rest = a.Stages[:cut], a.Stages[cut:]
-	} else {
-		rest = a.Stages
-	}
-
-	// Pre-flight: guards, pinned single-flight arguments and hoisted locals.
-	var preGuards []string
-	// livenessGuards keeps the subset of the pre guards that only mentions
-	// state, so the liveness property never references an environment binder.
-	var livenessGuards []string
-	argVars := g.sfArgVars(a.Method, out.SFName)
-	pinIdx := 0
-	for i := range pre {
-		switch pre[i].Kind {
-		case StageRequire, StageBranchRequire:
-			bound := len(sc.binders.order)
-			grd, err := g.translate(pre[i].Expr, sc, newTLAPath())
-			if err != nil {
-				return out, fmt.Errorf("action %s: %w", a.Method, err)
-			}
-			preGuards = append(preGuards, grd)
-			if len(sc.binders.order) == bound {
-				livenessGuards = append(livenessGuards, grd)
-			}
-		case StageAssign:
-			if len(pre[i].Targets) == 0 || len(pre[i].Values) == 0 || pre[i].Targets[0].Kind != ExprIdent {
-				continue
-			}
-			name := pre[i].Targets[0].Name
-			val := pre[i].Values[0]
-			if val.Kind == ExprCall && callName(val.X) == "PinID" && len(val.Args) == 1 {
-				pin, err := g.buildPin(&val.Args[0], argVars, pinIdx, sc)
-				if err != nil {
-					return out, fmt.Errorf("action %s: %w", a.Method, err)
-				}
-				pinIdx++
-				out.Args = append(out.Args, pin)
-				if len(out.Args) == 1 {
-					out.ArgDomain = pin.Domain + ` \cup {"none"}`
-				}
-				sc.locals[name] = pin.Var
-				sc.localDom[name] = pin.Domain
-				continue
-			}
-			if inner, err := g.translate(&val, sc, newTLAPath()); err == nil {
-				sc.locals[name] = inner
-			}
-		}
+	pre, rest := splitActionStages(a)
+	preGuards, livenessGuards, err := g.collectPreflight(a, pre, sc, &out)
+	if err != nil {
+		return out, err
 	}
 
 	resumePaths, err := g.walk(rest, sc, []*tlaPath{newTLAPath()})
@@ -2109,66 +2175,88 @@ func (g *tlaGen) renderAction(a *ActionIR) (tlaAction, error) {
 	}
 
 	if !a.SingleFlight {
-		text, err := g.renderDisjunction(a.Method, resumePaths, sc, nil)
-		if err != nil {
-			return out, err
-		}
-		out.Text = text
-		return out, nil
+		return g.finishSimpleAction(a, sc, out, resumePaths)
 	}
+	return g.finishSingleFlightAction(a, sc, out, resumePaths, preGuards, livenessGuards)
+}
 
+func splitActionStages(a *ActionIR) ([]StageIR, []StageIR) {
+	if !a.SingleFlight {
+		return nil, a.Stages
+	}
+	for i := range a.Stages {
+		if isCutStage(a.Stages[i]) {
+			return a.Stages[:i], a.Stages[i:]
+		}
+	}
+	return a.Stages, nil
+}
+
+func (g *tlaGen) collectPreflight(a *ActionIR, pre []StageIR, sc *tlaScope, out *tlaAction) ([]string, []string, error) {
+	// Pre-flight: guards, pinned single-flight arguments and hoisted locals.
+	var preGuards []string
+	// livenessGuards keeps the subset of the pre guards that only mentions
+	// state, so the liveness property never references an environment binder.
+	var livenessGuards []string
+	argVars := g.sfArgVars(a.Method, out.SFName)
+	pinIdx := 0
+	for i := range pre {
+		switch pre[i].Kind {
+		case StageRequire, StageBranchRequire:
+			bound := len(sc.binders.order)
+			grd, err := g.translate(pre[i].Expr, sc, newTLAPath())
+			if err != nil {
+				return nil, nil, fmt.Errorf("action %s: %w", a.Method, err)
+			}
+			preGuards = append(preGuards, grd)
+			if len(sc.binders.order) == bound {
+				livenessGuards = append(livenessGuards, grd)
+			}
+		case StageAssign:
+			if len(pre[i].Targets) == 0 || len(pre[i].Values) == 0 || pre[i].Targets[0].Kind != ExprIdent {
+				continue
+			}
+			name := pre[i].Targets[0].Name
+			val := pre[i].Values[0]
+			if val.Kind == ExprCall && callName(val.X) == "PinID" && len(val.Args) == 1 {
+				pin, err := g.buildPin(&val.Args[0], argVars, pinIdx, sc)
+				if err != nil {
+					return nil, nil, fmt.Errorf("action %s: %w", a.Method, err)
+				}
+				pinIdx++
+				out.Args = append(out.Args, pin)
+				if len(out.Args) == 1 {
+					out.ArgDomain = pin.Domain + ` \cup {"none"}`
+				}
+				sc.locals[name] = pin.Var
+				sc.localDom[name] = pin.Domain
+				continue
+			}
+			if inner, err := g.translate(&val, sc, newTLAPath()); err == nil {
+				sc.locals[name] = inner
+			}
+		}
+	}
+	return preGuards, livenessGuards, nil
+}
+
+func (g *tlaGen) finishSimpleAction(a *ActionIR, sc *tlaScope, out tlaAction, resumePaths []*tlaPath) (tlaAction, error) {
+	text, err := g.renderDisjunction(a.Method, resumePaths, sc, nil)
+	if err != nil {
+		return out, err
+	}
+	out.Text = text
+	return out, nil
+}
+
+func (g *tlaGen) finishSingleFlightAction(a *ActionIR, sc *tlaScope, out tlaAction, resumePaths []*tlaPath, preGuards, livenessGuards []string) (tlaAction, error) {
 	pcVar := out.SFName + "_pc"
 	wakeVar := out.SFName + "_wake"
 	argVar := out.SFName + "_arg"
 
-	// pinLines primes every pinned argument slot. A SetPeek slot ranges
-	// existentially over the set members, so its binder has to be a fresh
-	// variable: priming an already bound identifier is illegal TLA+.
-	var pinLines []string
-	for i := range out.Args {
-		pin := out.Args[i]
-		if pin.Peek != "" {
-			pinLines = append(pinLines, "\\E "+pin.PeekVar+" \\in state."+pin.Peek+" : (Cardinality(state."+pin.Peek+") > 0 /\\ "+pin.Var+"' = "+pin.PeekVar+")")
-			continue
-		}
-		pinLines = append(pinLines, pin.Var+"' = "+primePriorPins(pin.Pin, out.Args, i))
-	}
-	if len(pinLines) == 0 {
-		pinLines = append(pinLines, argVar+"' = "+tlaInitialSFArg)
-	}
-
-	// Stage 0 pins the turn argument and parks the action at the single
-	// post-cut state. Modelling exactly one await point keeps the reachable
-	// graph small while still exposing every interleaving between the pin and
-	// the post-cut fragment.
-	nextReminders := "reminders"
-	reminderLine := "UNCHANGED reminders"
-	if a.RetryReminder != "" {
-		// The retry reminder is consumed when it fires, otherwise a stale
-		// reminder would keep the stage enabled forever.
-		nextReminders = "{r \\in reminders : r.name # " + strconv.Quote(a.RetryReminder) + "}"
-		reminderLine = "reminders' = " + nextReminders
-	}
-
 	var b strings.Builder
 	b.WriteString("Stage0_" + a.Method + " ==\n")
-	stage0 := []string{
-		pcVar + ` = "IDLE"`,
-		g.wakePrecondition(a, wakeVar),
-	}
-	stage0 = append(stage0, preGuards...)
-	stage0 = append(stage0, pinLines...)
-	stage0 = append(stage0,
-		wakeVar+"' = FALSE",
-		pcVar+`' = "WAIT_1"`,
-		"state' = CanonicalizeState(state, probes, "+nextReminders+")",
-		"UNCHANGED outbox",
-		"UNCHANGED network",
-		reminderLine,
-		"UNCHANGED probes",
-	)
-	stage0 = append(stage0, g.otherSFUnchanged(out.SFName)...)
-	for _, line := range stage0 {
+	for _, line := range g.singleFlightStage0(a, &out, preGuards, pcVar, wakeVar, argVar) {
 		b.WriteString("  /\\ " + line + "\n")
 	}
 
@@ -2189,6 +2277,60 @@ func (g *tlaGen) renderAction(a *ActionIR) (tlaAction, error) {
 	out.Text = b.String()
 	out.Liveness = g.renderLiveness(a, out.SFName, livenessGuards, out.Args)
 	return out, nil
+}
+
+func (g *tlaGen) singleFlightStage0(a *ActionIR, out *tlaAction, preGuards []string, pcVar, wakeVar, argVar string) []string {
+	// pinLines primes every pinned argument slot. A SetPeek slot ranges
+	// existentially over the set members, so its binder has to be a fresh
+	// variable: priming an already bound identifier is illegal TLA+.
+	pinLines := buildPinLines(out.Args, argVar)
+	if len(pinLines) == 0 {
+		pinLines = append(pinLines, argVar+"' = "+tlaInitialSFArg)
+	}
+
+	// Stage 0 pins the turn argument and parks the action at the single
+	// post-cut state. Modelling exactly one await point keeps the reachable
+	// graph small while still exposing every interleaving between the pin and
+	// the post-cut fragment.
+	nextReminders := "reminders"
+	reminderLine := "UNCHANGED reminders"
+	if a.RetryReminder != "" {
+		// The retry reminder is consumed when it fires, otherwise a stale
+		// reminder would keep the stage enabled forever.
+		nextReminders = "{r \\in reminders : r.name # " + strconv.Quote(a.RetryReminder) + "}"
+		reminderLine = "reminders' = " + nextReminders
+	}
+
+	stage0 := []string{
+		pcVar + ` = "IDLE"`,
+		g.wakePrecondition(a, wakeVar),
+	}
+	stage0 = append(stage0, preGuards...)
+	stage0 = append(stage0, pinLines...)
+	stage0 = append(stage0,
+		wakeVar+"' = FALSE",
+		pcVar+`' = "WAIT_1"`,
+		"state' = CanonicalizeState(state, probes, "+nextReminders+")",
+		"UNCHANGED outbox",
+		"UNCHANGED network",
+		reminderLine,
+		"UNCHANGED probes",
+	)
+	stage0 = append(stage0, g.otherSFUnchanged(out.SFName)...)
+	return stage0
+}
+
+func buildPinLines(args []tlaPin, argVar string) []string {
+	pinLines := make([]string, 0, len(args))
+	for i := range args {
+		pin := args[i]
+		if pin.Peek != "" {
+			pinLines = append(pinLines, "\\E "+pin.PeekVar+" \\in state."+pin.Peek+" : (Cardinality(state."+pin.Peek+") > 0 /\\ "+pin.Var+"' = "+pin.PeekVar+")")
+			continue
+		}
+		pinLines = append(pinLines, pin.Var+"' = "+primePriorPins(pin.Pin, args, i))
+	}
+	return pinLines
 }
 
 func (g *tlaGen) otherSFUnchanged(self string) []string {
@@ -2283,15 +2425,7 @@ func (g *tlaGen) renderPath(p *tlaPath, sc *tlaScope, tr *sfTransition) (string,
 	nextProbes := renderProbeSet(p.probesAdd, p.probePackets)
 	nextReminders := channelSet("reminders", p.remAdd, p.remDel)
 
-	raw := "state"
-	if len(p.pending) > 0 {
-		names := tlaSortedKeys(p.pending)
-		excepts := make([]string, 0, len(names))
-		for _, name := range names {
-			excepts = append(excepts, "!."+g.ctrl[name].Snake+" = "+p.pending[name])
-		}
-		raw = "[state EXCEPT " + strings.Join(excepts, ", ") + "]"
-	}
+	raw := g.pendingState(p)
 
 	body := append([]string(nil), p.guards...)
 	if tr != nil {
@@ -2302,62 +2436,12 @@ func (g *tlaGen) renderPath(p *tlaPath, sc *tlaScope, tr *sfTransition) (string,
 		"probes' = "+nextProbes,
 		"reminders' = "+nextReminders,
 	)
-	if len(p.outParts) == 0 {
-		body = append(body, "UNCHANGED outbox")
-	} else {
-		parts := "outbox \\o " + strings.Join(p.outParts, " \\o ")
-		body = append(body, "Len("+parts+") <= MaxOutbox")
-		body = append(body, "outbox' = "+parts)
-	}
+	body = append(body, outboxClauses(p)...)
 	body = append(body, "UNCHANGED network")
 
-	if tr != nil {
-		sf := tr.action
-		body = append(body, sf.SFName+"_pc' = "+tr.pcNext)
-		if containsString(p.wakes, sf.SFName+"_wake") {
-			body = append(body, sf.SFName+"_wake' = TRUE")
-		} else {
-			body = append(body, "UNCHANGED "+sf.SFName+"_wake")
-		}
-		for _, v := range g.sfArgVars(sf.Method, sf.SFName) {
-			if tr.pcNext == `"IDLE"` {
-				// Returning to IDLE must clear the pinned argument slots. Leaving
-				// stale PinID values in an idle SingleFlight multiplies the
-				// reachable state space by the cartesian product of every idle
-				// argument domain, which is what blew Merge.tla past its budget.
-				body = append(body, v+"' = "+tlaInitialSFArg)
-			} else {
-				body = append(body, "UNCHANGED "+v)
-			}
-		}
-	}
-	for _, other := range g.actions {
-		if !other.SF {
-			continue
-		}
-		if tr != nil && other.SFName == tr.action.SFName {
-			continue
-		}
-		woke := containsString(p.wakes, other.SFName+"_wake")
-		body = append(body, "UNCHANGED "+other.SFName+"_pc")
-		if woke {
-			body = append(body, other.SFName+"_wake' = TRUE")
-		} else {
-			body = append(body, "UNCHANGED "+other.SFName+"_wake")
-		}
-		for _, v := range g.sfArgVars(other.Method, other.SFName) {
-			body = append(body, "UNCHANGED "+v)
-		}
-	}
-
-	var binders []string
-	if sc.binders.reminderName != "" {
-		binders = append(binders,
-			"\\E "+sc.binders.reminderVar+" \\in {r \\in reminders : r.name = "+strconv.Quote(sc.binders.reminderName)+"}")
-	}
-	for _, name := range sc.binders.order {
-		binders = append(binders, "\\E "+name+" \\in "+sc.binders.dom[name])
-	}
+	body = append(body, g.selfSFClauses(p, tr)...)
+	body = append(body, g.otherSFClauses(p, tr)...)
+	binders := renderBinders(sc)
 
 	lines := make([]string, 0, len(body))
 	for _, line := range body {
@@ -2368,6 +2452,86 @@ func (g *tlaGen) renderPath(p *tlaPath, sc *tlaScope, tr *sfTransition) (string,
 		return text, nil
 	}
 	return strings.Join(binders, " :\n     ") + " :\n     " + text, nil
+}
+
+func (g *tlaGen) pendingState(p *tlaPath) string {
+	if len(p.pending) == 0 {
+		return "state"
+	}
+	names := tlaSortedKeys(p.pending)
+	excepts := make([]string, 0, len(names))
+	for _, name := range names {
+		excepts = append(excepts, "!."+g.ctrl[name].Snake+" = "+p.pending[name])
+	}
+	return "[state EXCEPT " + strings.Join(excepts, ", ") + "]"
+}
+
+func outboxClauses(p *tlaPath) []string {
+	if len(p.outParts) == 0 {
+		return []string{"UNCHANGED outbox"}
+	}
+	parts := "outbox \\o " + strings.Join(p.outParts, " \\o ")
+	return []string{"Len(" + parts + ") <= MaxOutbox", "outbox' = " + parts}
+}
+
+func (g *tlaGen) selfSFClauses(p *tlaPath, tr *sfTransition) []string {
+	if tr == nil {
+		return nil
+	}
+	sf := tr.action
+	out := []string{sf.SFName + "_pc' = " + tr.pcNext}
+	if containsString(p.wakes, sf.SFName+"_wake") {
+		out = append(out, sf.SFName+"_wake' = TRUE")
+	} else {
+		out = append(out, "UNCHANGED "+sf.SFName+"_wake")
+	}
+	for _, v := range g.sfArgVars(sf.Method, sf.SFName) {
+		if tr.pcNext == `"IDLE"` {
+			// Returning to IDLE must clear the pinned argument slots. Leaving
+			// stale PinID values in an idle SingleFlight multiplies the
+			// reachable state space by the cartesian product of every idle
+			// argument domain, which is what blew Merge.tla past its budget.
+			out = append(out, v+"' = "+tlaInitialSFArg)
+		} else {
+			out = append(out, "UNCHANGED "+v)
+		}
+	}
+	return out
+}
+
+func (g *tlaGen) otherSFClauses(p *tlaPath, tr *sfTransition) []string {
+	var out []string
+	for _, other := range g.actions {
+		if !other.SF {
+			continue
+		}
+		if tr != nil && other.SFName == tr.action.SFName {
+			continue
+		}
+		woke := containsString(p.wakes, other.SFName+"_wake")
+		out = append(out, "UNCHANGED "+other.SFName+"_pc")
+		if woke {
+			out = append(out, other.SFName+"_wake' = TRUE")
+		} else {
+			out = append(out, "UNCHANGED "+other.SFName+"_wake")
+		}
+		for _, v := range g.sfArgVars(other.Method, other.SFName) {
+			out = append(out, "UNCHANGED "+v)
+		}
+	}
+	return out
+}
+
+func renderBinders(sc *tlaScope) []string {
+	var binders []string
+	if sc.binders.reminderName != "" {
+		binders = append(binders,
+			"\\E "+sc.binders.reminderVar+" \\in {r \\in reminders : r.name = "+strconv.Quote(sc.binders.reminderName)+"}")
+	}
+	for _, name := range sc.binders.order {
+		binders = append(binders, "\\E "+name+" \\in "+sc.binders.dom[name])
+	}
+	return binders
 }
 
 // channelSet renders the next value of the outbox/network/reminders/probes
@@ -2441,46 +2605,69 @@ func (g *tlaGen) pinnedArgDomain(e *ExprIR) (string, error) {
 	}
 	switch e.Kind {
 	case ExprIndex:
-		field, ok := ctrlFieldOf(*e.X)
-		if !ok {
-			break
-		}
-		if c := g.ctrl[field]; c != nil && c.Kind == "Seq" {
-			return c.ElemSet, nil
-		}
+		return g.pinnedIndexDomain(e)
 	case ExprCall:
-		args := e.Args
-		switch callName(e.X) {
-		case "SeqHead":
-			if len(args) == 1 {
-				if field, ok := ctrlFieldOf(args[0]); ok {
-					if c := g.ctrl[field]; c != nil && c.Kind == "Seq" {
-						return c.ElemSet, nil
-					}
-				}
-			}
-		case "MapGet":
-			if len(args) == 2 {
-				if field, ok := ctrlFieldOf(args[0]); ok {
-					if c := g.ctrl[field]; c != nil && c.Kind == "Map" {
-						return c.ValSet, nil
-					}
-				}
-			}
-		case "SetPeek":
-			if len(args) == 1 {
-				if field, ok := ctrlFieldOf(args[0]); ok {
-					if c := g.ctrl[field]; c != nil && c.Kind == "Set" {
-						return c.ElemSet, nil
-					}
-				}
-			}
-		}
+		return g.pinnedCallDomain(e)
 	case ExprSelector:
-		if field, ok := ctrlFieldOf(*e); ok {
-			if c := g.ctrl[field]; c != nil && c.Kind == "Scalar" && len(c.Values) > 0 {
-				return g.literalSet(c.Values), nil
-			}
+		return g.pinnedSelectorDomain(e)
+	}
+	return "", fmt.Errorf("actorspec.PinID must pin a ctrl sequence head, map value, set member or finite scalar")
+}
+
+func (g *tlaGen) pinnedIndexDomain(e *ExprIR) (string, error) {
+	field, ok := ctrlFieldOf(*e.X)
+	if !ok {
+		return "", fmt.Errorf("actorspec.PinID must pin a ctrl sequence head, map value, set member or finite scalar")
+	}
+	if c := g.ctrl[field]; c != nil && c.Kind == "Seq" {
+		return c.ElemSet, nil
+	}
+	return "", fmt.Errorf("actorspec.PinID must pin a ctrl sequence head, map value, set member or finite scalar")
+}
+
+func (g *tlaGen) pinnedCallDomain(e *ExprIR) (string, error) {
+	switch callName(e.X) {
+	case "SeqHead":
+		if dom, ok := g.pinnedCollectionDomain(e.Args, 1, "Seq"); ok {
+			return dom, nil
+		}
+	case "MapGet":
+		if dom, ok := g.pinnedCollectionDomain(e.Args, 2, "Map"); ok {
+			return dom, nil
+		}
+	case "SetPeek":
+		if dom, ok := g.pinnedCollectionDomain(e.Args, 1, "Set"); ok {
+			return dom, nil
+		}
+	}
+	return "", fmt.Errorf("actorspec.PinID must pin a ctrl sequence head, map value, set member or finite scalar")
+}
+
+func (g *tlaGen) pinnedCollectionDomain(args []ExprIR, wantLen int, kind string) (string, bool) {
+	if len(args) != wantLen {
+		return "", false
+	}
+	field, ok := ctrlFieldOf(args[0])
+	if !ok {
+		return "", false
+	}
+	c := g.ctrl[field]
+	if c == nil || c.Kind != kind {
+		return "", false
+	}
+	switch kind {
+	case "Seq", "Set":
+		return c.ElemSet, true
+	case "Map":
+		return c.ValSet, true
+	}
+	return "", false
+}
+
+func (g *tlaGen) pinnedSelectorDomain(e *ExprIR) (string, error) {
+	if field, ok := ctrlFieldOf(*e); ok {
+		if c := g.ctrl[field]; c != nil && c.Kind == "Scalar" && len(c.Values) > 0 {
+			return g.literalSet(c.Values), nil
 		}
 	}
 	return "", fmt.Errorf("actorspec.PinID must pin a ctrl sequence head, map value, set member or finite scalar")
@@ -2581,6 +2768,26 @@ func tlaSortedKeys[V any](m map[string]V) []string {
 // ---------------------------------------------------------------------------
 
 func (g *tlaGen) renderModule() (string, string, error) {
+	if err := g.prepareActions(); err != nil {
+		return "", "", err
+	}
+
+	var b strings.Builder
+	b.WriteString("---- MODULE " + g.module + " ----\n")
+	b.WriteString("EXTENDS Naturals, Sequences, FiniteSets\n\n")
+	g.writeSetsAndBounds(&b)
+	if err := g.writeRecordSets(&b); err != nil {
+		return "", "", err
+	}
+	g.writeStateAndActions(&b)
+	if err := g.writePredicates(&b); err != nil {
+		return "", "", err
+	}
+	b.WriteString("====\n")
+	return b.String(), g.renderConfig(), nil
+}
+
+func (g *tlaGen) prepareActions() error {
 	// Stub every action first so a s.WakeSelf can target an action rendered later.
 	for i := range g.ir.Actions {
 		a := &g.ir.Actions[i]
@@ -2594,16 +2801,15 @@ func (g *tlaGen) renderModule() (string, string, error) {
 	for i := range g.ir.Actions {
 		a, err := g.renderAction(&g.ir.Actions[i])
 		if err != nil {
-			return "", "", err
+			return err
 		}
 		rendered[i] = a
 	}
 	g.actions = rendered
+	return nil
+}
 
-	var b strings.Builder
-	b.WriteString("---- MODULE " + g.module + " ----\n")
-	b.WriteString("EXTENDS Naturals, Sequences, FiniteSets\n\n")
-
+func (g *tlaGen) writeSetsAndBounds(b *strings.Builder) {
 	for _, name := range tlaSortedKeys(g.sets) {
 		b.WriteString(name + " == " + g.literalSet(g.sets[name]) + "\n")
 	}
@@ -2635,18 +2841,23 @@ func (g *tlaGen) renderModule() (string, string, error) {
 		}
 		b.WriteString("\n")
 	}
+}
 
+func (g *tlaGen) writeRecordSets(b *strings.Builder) error {
 	for _, name := range tlaSortedKeys(g.usedRecords) {
 		fields, err := g.recordDomainBody(name)
 		if err != nil {
-			return "", "", err
+			return err
 		}
 		b.WriteString(name + "Set == [" + fields + "]\n")
 	}
 	if len(g.usedRecords) > 0 {
 		b.WriteString("\n")
 	}
+	return nil
+}
 
+func (g *tlaGen) writeStateAndActions(b *strings.Builder) {
 	b.WriteString("MessageSet == " + g.messageSet() + "\n\n")
 	b.WriteString("ReminderSet == [name : " + g.reminderNameSet() + ", epoch : 0.." + g.epochBound() + "]\n\n")
 	if g.probeNonce != nil {
@@ -2671,18 +2882,20 @@ func (g *tlaGen) renderModule() (string, string, error) {
 	b.WriteString(g.renderChannels() + "\n")
 	b.WriteString(g.renderNext() + "\n\n")
 	b.WriteString(g.renderSpec() + "\n\n")
+}
 
+func (g *tlaGen) writePredicates(b *strings.Builder) error {
 	for _, inv := range g.ir.Invariants {
 		text, err := g.renderPredicate(inv)
 		if err != nil {
-			return "", "", err
+			return err
 		}
 		b.WriteString(text + "\n\n")
 	}
 	for _, live := range g.ir.Liveness {
 		text, err := g.renderPredicate(live)
 		if err != nil {
-			return "", "", err
+			return err
 		}
 		b.WriteString(text + "\n\n")
 	}
@@ -2691,9 +2904,7 @@ func (g *tlaGen) renderModule() (string, string, error) {
 			b.WriteString(a.Liveness + "\n\n")
 		}
 	}
-	b.WriteString("====\n")
-
-	return b.String(), g.renderConfig(), nil
+	return nil
 }
 
 func (g *tlaGen) renderConfig() string {

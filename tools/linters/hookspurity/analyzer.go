@@ -486,43 +486,59 @@ func isSlogLoggerPointer(p *types.Pointer) bool {
 
 func checkReceiverWrites(pass *analysis.Pass, file *ast.File, services serviceTypes) {
 	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Recv == nil || len(fn.Recv.List) == 0 || fn.Body == nil {
+		recvObj, body, ok := receiverBody(pass, decl, services)
+		if !ok {
 			continue
 		}
-		recv := fn.Recv.List[0]
-		if len(recv.Names) == 0 {
-			continue
-		}
-		recvObj := pass.TypesInfo.Defs[recv.Names[0]]
-		if recvObj == nil || !services.ownsPointerReceiver(recvObj.Type()) {
-			continue
-		}
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			switch node := n.(type) {
-			case *ast.AssignStmt:
-				for _, lhs := range node.Lhs {
-					reportReceiverWrite(pass, lhs, recvObj)
-				}
-			case *ast.IncDecStmt:
-				reportReceiverWrite(pass, node.X, recvObj)
-			case *ast.UnaryExpr:
-				if node.Op == token.AND {
-					reportReceiverWrite(pass, node.X, recvObj)
-				}
-			case *ast.RangeStmt:
-				if node.Tok != token.ASSIGN {
-					break
-				}
-				if node.Key != nil {
-					reportReceiverWrite(pass, node.Key, recvObj)
-				}
-				if node.Value != nil {
-					reportReceiverWrite(pass, node.Value, recvObj)
-				}
+		inspectReceiverWrites(pass, body, recvObj)
+	}
+}
+
+func receiverBody(pass *analysis.Pass, decl ast.Decl, services serviceTypes) (types.Object, *ast.BlockStmt, bool) {
+	fn, ok := decl.(*ast.FuncDecl)
+	if !ok || fn.Recv == nil || len(fn.Recv.List) == 0 || fn.Body == nil {
+		return nil, nil, false
+	}
+	recv := fn.Recv.List[0]
+	if len(recv.Names) == 0 {
+		return nil, nil, false
+	}
+	recvObj := pass.TypesInfo.Defs[recv.Names[0]]
+	if recvObj == nil || !services.ownsPointerReceiver(recvObj.Type()) {
+		return nil, nil, false
+	}
+	return recvObj, fn.Body, true
+}
+
+func inspectReceiverWrites(pass *analysis.Pass, body *ast.BlockStmt, recvObj types.Object) {
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range node.Lhs {
+				reportReceiverWrite(pass, lhs, recvObj)
 			}
-			return true
-		})
+		case *ast.IncDecStmt:
+			reportReceiverWrite(pass, node.X, recvObj)
+		case *ast.UnaryExpr:
+			if node.Op == token.AND {
+				reportReceiverWrite(pass, node.X, recvObj)
+			}
+		case *ast.RangeStmt:
+			reportRangeWrites(pass, node, recvObj)
+		}
+		return true
+	})
+}
+
+func reportRangeWrites(pass *analysis.Pass, node *ast.RangeStmt, recvObj types.Object) {
+	if node.Tok != token.ASSIGN {
+		return
+	}
+	if node.Key != nil {
+		reportReceiverWrite(pass, node.Key, recvObj)
+	}
+	if node.Value != nil {
+		reportReceiverWrite(pass, node.Value, recvObj)
 	}
 }
 
