@@ -292,14 +292,14 @@ func TestProcessRegistryAndWorkerDaemon_MultiDaprdSchedulingAndReminderFailover(
 		PubSub:            daemon.NewDaprPubSubPublisher(w1Client),
 		BlobStore:         blobStore,
 		HeartbeatInterval: 200 * time.Millisecond,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
-			if req.OnEvent != nil {
-				req.OnEvent(harnessruntime.Event{
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+			if env.OnEvent != nil {
+				env.OnEvent(harnessruntime.Event{
 					EventID: "it-ev-1",
 					Kind:    harnessruntime.EventAssistantMessageDelta,
 					Text:    "integration worker event",
 				})
-				req.OnEvent(harnessruntime.Event{
+				env.OnEvent(harnessruntime.Event{
 					EventID:  "it-ev-2",
 					Kind:     harnessruntime.EventToolExecutionComplete,
 					ToolName: "sofa_checkpoint",

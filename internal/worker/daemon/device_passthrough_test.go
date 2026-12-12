@@ -93,7 +93,7 @@ func (r *signallingReporter) waitForArchiveFlush(t *testing.T) {
 }
 
 // newDeviceDaemon starts a daemon whose node executor records the request it was handed.
-func newDeviceDaemon(t *testing.T, captured chan<- runner.NodeExecutionRequest, reporter *signallingReporter) *daemon.WorkerDaemon {
+func newDeviceDaemon(t *testing.T, captured chan<- daemon.NodeExecutionRequest, reporter *signallingReporter) *daemon.WorkerDaemon {
 	t.Helper()
 	store, err := blob.NewLocalStore(t.TempDir())
 	require.NoError(t, err)
@@ -107,7 +107,7 @@ func newDeviceDaemon(t *testing.T, captured chan<- runner.NodeExecutionRequest, 
 		PubSub:         &fakePubSub{},
 		BlobStore:      store,
 		NodeReporter:   reporter,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 			captured <- req
 			return runner.NodeOutcome{
 				Status:     runner.StatusSucceeded,
@@ -122,7 +122,7 @@ func newDeviceDaemon(t *testing.T, captured chan<- runner.NodeExecutionRequest, 
 
 // newDeviceDaemonWithOptions starts a device-aware daemon with extra options and a custom node
 // executor, so tests can observe both the executor request and the one-shot container runners.
-func newDeviceDaemonWithOptions(t *testing.T, reporter *signallingReporter, exec func(context.Context, runner.NodeExecutionRequest) (runner.NodeOutcome, error), extra daemon.Options) *daemon.WorkerDaemon {
+func newDeviceDaemonWithOptions(t *testing.T, reporter *signallingReporter, exec func(context.Context, daemon.NodeExecutionRequest, daemon.ExecutionEnv) (runner.NodeOutcome, error), extra daemon.Options) *daemon.WorkerDaemon {
 	t.Helper()
 	store, err := blob.NewLocalStore(t.TempDir())
 	require.NoError(t, err)
@@ -149,7 +149,7 @@ func newDeviceDaemonWithOptions(t *testing.T, reporter *signallingReporter, exec
 // allocation carried by the StartNodeRequest must reach the node executor so per-device CDI flags
 // and host CUDA_VISIBLE_DEVICES isolation are derived from real lease data.
 func TestStartNodeForwardsAllocatedDevices(t *testing.T) {
-	captured := make(chan runner.NodeExecutionRequest, 1)
+	captured := make(chan daemon.NodeExecutionRequest, 1)
 	reporter := newSignallingReporter()
 	d := newDeviceDaemon(t, captured, reporter)
 	svc := &fakeService{}
@@ -177,7 +177,7 @@ func TestStartNodeForwardsAllocatedDevices(t *testing.T) {
 // TestStartNodeWithoutAllocationStaysNil keeps the additive contract: a request that carries no
 // allocation must reach the executor with no allocation, so pre-065 behaviour is preserved.
 func TestStartNodeWithoutAllocationStaysNil(t *testing.T) {
-	captured := make(chan runner.NodeExecutionRequest, 1)
+	captured := make(chan daemon.NodeExecutionRequest, 1)
 	reporter := newSignallingReporter()
 	d := newDeviceDaemon(t, captured, reporter)
 	svc := &fakeService{}
@@ -288,7 +288,7 @@ func TestActionOneShotResolvesAuthoritativeLease(t *testing.T) {
 	devices := []sandboxspec.AllocatedDevice{daemonGPUDevice("0"), daemonGPUDevice("1")}
 	reg.setLeases(grantedLease("run-1", "build.step", 1, devices...))
 
-	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 		return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 	}, daemon.Options{
 		Registry: reg,
@@ -341,7 +341,7 @@ func TestActionOneShotHasNoDevicesWithoutAuthoritativeLease(t *testing.T) {
 			reg := &leaseRegistry{}
 			reg.setLeases(tc.leases...)
 
-			d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 				return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 			}, daemon.Options{
 				Registry: reg,
@@ -391,7 +391,7 @@ func TestActionOneShotResolvesLeaseOnNonOwningWorker(t *testing.T) {
 
 	owner := newSignallingReporter()
 	ownerDeviceCalls := make(chan []sandboxspec.AllocatedDevice, 4)
-	ownerDaemon := newDeviceDaemonWithOptions(t, owner, func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+	ownerDaemon := newDeviceDaemonWithOptions(t, owner, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 		return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 	}, daemon.Options{
 		Registry: reg,
@@ -419,7 +419,7 @@ func TestActionOneShotResolvesLeaseOnNonOwningWorker(t *testing.T) {
 	// A different worker handles the action and has no local history for this run.
 	other := newSignallingReporter()
 	otherDeviceCalls := make(chan []sandboxspec.AllocatedDevice, 4)
-	otherDaemon := newDeviceDaemonWithOptions(t, other, func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+	otherDaemon := newDeviceDaemonWithOptions(t, other, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 		return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 	}, daemon.Options{
 		Registry: reg,
@@ -480,7 +480,7 @@ func TestProbeOneShotResolvesAuthoritativeLease(t *testing.T) {
 	// probeTrapRequest runs as run-1/worker.build at epoch 7.
 	reg.setLeases(grantedLease("run-1", "worker.build", 7, devices...))
 
-	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 		return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 	}, daemon.Options{
 		Registry: reg,
@@ -515,7 +515,7 @@ func TestProbeOneShotHasNoDevicesForEarlierEpoch(t *testing.T) {
 	reg := &leaseRegistry{}
 	reg.setLeases(grantedLease("run-1", "worker.build", 6, daemonGPUDevice("4")))
 
-	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 		return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 	}, daemon.Options{
 		Registry: reg,
@@ -574,9 +574,9 @@ func TestMergeCandidateUsesOnlyItsOwnClaim(t *testing.T) {
 				AppID:         "sofa-worker-proc-merge-dev",
 				Registry:      reg,
 				MergeReporter: mergeRep,
-				MergeExecutor: funcMergeExecutor(func(_ context.Context, req runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
+				MergeExecutor: funcMergeExecutor(func(_ context.Context, req daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
 					captured <- req.AllocatedDevices
-					return runner.MergeCandidateResult{
+					return daemon.MergeCandidateResult{
 						Status:          runner.MergeStatusSucceeded,
 						LatestTargetSHA: strings.Repeat("c", 40),
 						MergedCommitSHA: strings.Repeat("c", 40),
@@ -648,7 +648,7 @@ func TestHostActionChildSeesLeaseDeviceEnv(t *testing.T) {
 			t.Setenv("CUDA_VISIBLE_DEVICES", "7,8,9")
 
 			reporter := newSignallingReporter()
-			d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 				return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 			}, daemon.Options{
 				Registry: productionRegistryAdapter(tc.leases...),
@@ -702,7 +702,7 @@ func TestHostProbeChildSeesLeaseDeviceEnv(t *testing.T) {
 			t.Setenv("CUDA_VISIBLE_DEVICES", "7,8,9")
 
 			reporter := newSignallingReporter()
-			d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 				return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 			}, daemon.Options{Registry: productionRegistryAdapter(tc.leases...), DevMode: true})
 			svc := &fakeService{}
@@ -737,7 +737,7 @@ func TestActionOneShotFinalArgvForEpochFence(t *testing.T) {
 		got []string
 	)
 	reporter := newSignallingReporter()
-	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 		return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 	}, daemon.Options{
 		Registry: reg,
@@ -798,7 +798,7 @@ func oneShotArgvDaemon(t *testing.T, reg daemon.RegistryClient, stdout string) (
 		got []string
 	)
 	reporter := newSignallingReporter()
-	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 		return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 	}, daemon.Options{
 		Registry: reg,
@@ -951,7 +951,7 @@ func TestOneShotWithoutLeaseViewWarnsOncePerRun(t *testing.T) {
 		warnings []string
 	)
 	reporter := newSignallingReporter()
-	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 		return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 	}, daemon.Options{
 		Registry: daemon.NewDaprRegistryClient(nil),

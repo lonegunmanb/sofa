@@ -113,10 +113,10 @@ func TestNodeLogPipeline_PersistsStructuralEventsPastCap(t *testing.T) {
 		// Effectively disable periodic flushes for this test; the checkpoint flush plus the final
 		// FlushAndClose are the interesting uploads.
 		LogFlushInterval: time.Hour,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
-			require.NotNil(t, req.OnEvent)
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+			require.NotNil(t, env.OnEvent)
 			for i := 0; i < deltaEventCount; i++ {
-				req.OnEvent(harnessruntime.Event{
+				env.OnEvent(harnessruntime.Event{
 					EventID:     "ev-delta-" + string(rune('a'+i)),
 					Kind:        harnessruntime.EventAssistantMessageDelta,
 					Text:        deltaText,
@@ -125,7 +125,7 @@ func TestNodeLogPipeline_PersistsStructuralEventsPastCap(t *testing.T) {
 					SessionID:   "sess-work-1",
 				})
 			}
-			req.OnEvent(harnessruntime.Event{
+			env.OnEvent(harnessruntime.Event{
 				EventID:     "ev-usage-worker",
 				Kind:        harnessruntime.EventAssistantUsage,
 				SessionRole: "worker",
@@ -139,7 +139,7 @@ func TestNodeLogPipeline_PersistsStructuralEventsPastCap(t *testing.T) {
 					CacheWriteTokens: 1,
 				},
 			})
-			req.OnEvent(harnessruntime.Event{
+			env.OnEvent(harnessruntime.Event{
 				EventID:     "ev-usage-qc",
 				Kind:        harnessruntime.EventAssistantUsage,
 				SessionRole: "qc",
@@ -151,14 +151,14 @@ func TestNodeLogPipeline_PersistsStructuralEventsPastCap(t *testing.T) {
 					ReasoningTokens: 2,
 				},
 			})
-			req.OnEvent(harnessruntime.Event{
+			env.OnEvent(harnessruntime.Event{
 				EventID:     "ev-gatekeeper-result",
 				Kind:        harnessruntime.EventGatekeeperResult,
 				Text:        "all checks passed",
 				SessionRole: "gatekeeper",
 				Round:       1,
 			})
-			req.OnEvent(harnessruntime.Event{
+			env.OnEvent(harnessruntime.Event{
 				EventID:     "ev-final-summary",
 				Kind:        harnessruntime.EventToolExecutionComplete,
 				ToolName:    "sofa_checkpoint",
@@ -258,8 +258,8 @@ func TestNodeLogPipeline_FlushesOnPhaseAndRoundTransitions(t *testing.T) {
 	opts := daemon.Options{
 		MaxLogBufferBytes: daemon.DefaultMaxLogBufferBytes,
 		LogFlushInterval:  time.Hour,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
-			req.OnEvent(harnessruntime.Event{
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+			env.OnEvent(harnessruntime.Event{
 				EventID:     "ev-worker-1",
 				Kind:        harnessruntime.EventAssistantMessageDelta,
 				Text:        "worker start",
@@ -268,7 +268,7 @@ func TestNodeLogPipeline_FlushesOnPhaseAndRoundTransitions(t *testing.T) {
 			})
 			close(emitted1)
 			<-step1
-			req.OnEvent(harnessruntime.Event{
+			env.OnEvent(harnessruntime.Event{
 				EventID:     "ev-gatekeeper-start",
 				Kind:        harnessruntime.EventGatekeeperStart,
 				Text:        "run unit",
@@ -277,7 +277,7 @@ func TestNodeLogPipeline_FlushesOnPhaseAndRoundTransitions(t *testing.T) {
 			})
 			close(emitted2)
 			<-step2
-			req.OnEvent(harnessruntime.Event{
+			env.OnEvent(harnessruntime.Event{
 				EventID:     "ev-worker-round-2",
 				Kind:        harnessruntime.EventAssistantUsage,
 				SessionRole: "worker",
@@ -340,8 +340,8 @@ func TestNodeLogPipeline_FlushesPeriodicallyWhileDirty(t *testing.T) {
 	opts := daemon.Options{
 		MaxLogBufferBytes: daemon.DefaultMaxLogBufferBytes,
 		LogFlushInterval:  20 * time.Millisecond,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
-			req.OnEvent(harnessruntime.Event{
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+			env.OnEvent(harnessruntime.Event{
 				EventID:     "ev-periodic-1",
 				Kind:        harnessruntime.EventAssistantMessageDelta,
 				Text:        "first delta",
@@ -350,7 +350,7 @@ func TestNodeLogPipeline_FlushesPeriodicallyWhileDirty(t *testing.T) {
 			})
 			close(emitted1)
 			<-step1
-			req.OnEvent(harnessruntime.Event{
+			env.OnEvent(harnessruntime.Event{
 				EventID:     "ev-periodic-2",
 				Kind:        harnessruntime.EventAssistantMessageDelta,
 				Text:        "second delta",

@@ -37,9 +37,9 @@ func TestNodeLogPipeline_CarriesSessionMetadata(t *testing.T) {
 		BlobStore:         store,
 		NodeReporter:      nodeRep,
 		HeartbeatInterval: 10 * time.Second,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
-			require.NotNil(t, req.OnEvent)
-			req.OnEvent(harnessruntime.Event{
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+			require.NotNil(t, env.OnEvent)
+			env.OnEvent(harnessruntime.Event{
 				EventID:     "ev-worker",
 				Kind:        harnessruntime.EventAssistantMessageDelta,
 				Text:        "worker says hi",
@@ -48,14 +48,14 @@ func TestNodeLogPipeline_CarriesSessionMetadata(t *testing.T) {
 				SessionID:   "sess-w",
 				Model:       "gpt-5",
 			})
-			req.OnEvent(harnessruntime.Event{
+			env.OnEvent(harnessruntime.Event{
 				EventID:     "ev-gk",
 				Kind:        harnessruntime.EventGatekeeperStart,
 				Text:        "run unit",
 				SessionRole: "gatekeeper",
 				Round:       1,
 			})
-			req.OnEvent(harnessruntime.Event{
+			env.OnEvent(harnessruntime.Event{
 				EventID:     "ev-usage",
 				Kind:        harnessruntime.EventAssistantUsage,
 				SessionRole: "worker",
@@ -70,7 +70,7 @@ func TestNodeLogPipeline_CarriesSessionMetadata(t *testing.T) {
 					CacheWriteTokens: 3,
 				},
 			})
-			req.OnEvent(harnessruntime.Event{
+			env.OnEvent(harnessruntime.Event{
 				EventID: "ev-legacy",
 				Kind:    harnessruntime.EventAssistantMessage,
 				Text:    "legacy line",
@@ -206,14 +206,14 @@ func TestEventKindLabels_HumanInterjectionAndBoardMessage(t *testing.T) {
 		BlobStore:         store,
 		NodeReporter:      &fakeNodeReporter{},
 		HeartbeatInterval: 10 * time.Second,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
-			require.NotNil(t, req.OnEvent)
-			req.OnEvent(harnessruntime.Event{
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+			require.NotNil(t, env.OnEvent)
+			env.OnEvent(harnessruntime.Event{
 				EventID: "ev-human-interjection",
 				Kind:    harnessruntime.EventHumanInterjection,
 				Text:    "human asks about " + secret,
 			})
-			req.OnEvent(harnessruntime.Event{
+			env.OnEvent(harnessruntime.Event{
 				EventID: "ev-board-message",
 				Kind:    harnessruntime.EventBoardMessage,
 				Text:    "agent replies with " + secret,

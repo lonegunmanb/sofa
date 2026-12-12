@@ -195,15 +195,22 @@ func (r *fakeMergeReporter) Reports() []daemon.MergeOutcomeReport {
 	return out
 }
 
-type funcNodeExecutor func(ctx context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error)
-
-func (fn funcNodeExecutor) ExecuteNode(ctx context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
-	return fn(ctx, req)
+// capturedNodeExecution pairs the substrate request with the environment the daemon assembled, so a
+// test can assert on both halves of the NodeExecutor SPI boundary.
+type capturedNodeExecution struct {
+	Req daemon.NodeExecutionRequest
+	Env daemon.ExecutionEnv
 }
 
-type funcMergeExecutor func(ctx context.Context, req runner.MergeCandidateRequest) (runner.MergeCandidateResult, error)
+type funcNodeExecutor func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error)
 
-func (fn funcMergeExecutor) ExecuteMergeCandidate(ctx context.Context, req runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
+func (fn funcNodeExecutor) ExecuteNode(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+	return fn(ctx, req, env)
+}
+
+type funcMergeExecutor func(ctx context.Context, req daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error)
+
+func (fn funcMergeExecutor) ExecuteMergeCandidate(ctx context.Context, req daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
 	return fn(ctx, req)
 }
 
@@ -294,18 +301,18 @@ func TestWorkerDaemon_PingStartAbortEnvIsolationAndDualLogging(t *testing.T) {
 		BlobStore:         store,
 		NodeReporter:      nodeRep,
 		HeartbeatInterval: 10 * time.Second,
-		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
-			require.NotNil(t, req.LookupEnv, "LookupEnv must never be nil (would fall back to os.LookupEnv)")
-			capturedLookupVal, capturedLookupOK = req.LookupEnv("HOST_ONLY_SECRET")
-			capturedManagedVal, _ = req.LookupEnv("MANAGED_KEY")
+		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+			require.NotNil(t, env.LookupEnv, "LookupEnv must never be nil (would fall back to os.LookupEnv)")
+			capturedLookupVal, capturedLookupOK = env.LookupEnv("HOST_ONLY_SECRET")
+			capturedManagedVal, _ = env.LookupEnv("MANAGED_KEY")
 
-			if req.OnEvent != nil {
-				req.OnEvent(harnessruntime.Event{
+			if env.OnEvent != nil {
+				env.OnEvent(harnessruntime.Event{
 					EventID: "ev-1",
 					Kind:    harnessruntime.EventAssistantMessageDelta,
 					Text:    "working on task",
 				})
-				req.OnEvent(harnessruntime.Event{
+				env.OnEvent(harnessruntime.Event{
 					EventID:  "ev-2",
 					Kind:     harnessruntime.EventToolExecutionComplete,
 					ToolName: "sofa_checkpoint",
@@ -419,7 +426,7 @@ func TestWorkerDaemon_PingStartAbortEnvIsolationAndDualLogging(t *testing.T) {
 		Registry:     reg,
 		BlobStore:    store,
 		NodeReporter: abortRep,
-		NodeExecutor: funcNodeExecutor(func(ctx context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(ctx context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 			<-ctx.Done()
 			close(abortedChan)
 			return runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: "aborted"}, ctx.Err()
@@ -511,13 +518,13 @@ func TestWorkerDaemon_RunMergeCandidateAndSelfFenceRotation(t *testing.T) {
 				fenceSignal <- deadPID
 			})
 		},
-		NodeExecutor: funcNodeExecutor(func(ctx context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(ctx context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 			<-ctx.Done()
 			close(taskCancelled)
 			return runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: "fenced"}, ctx.Err()
 		}),
-		MergeExecutor: funcMergeExecutor(func(_ context.Context, req runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
-			return runner.MergeCandidateResult{
+		MergeExecutor: funcMergeExecutor(func(_ context.Context, req daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
+			return daemon.MergeCandidateResult{
 				Status:          runner.MergeStatusSucceeded,
 				LatestTargetSHA: strings.Repeat("b", 40),
 				MergedCommitSHA: strings.Repeat("b", 40),
@@ -646,10 +653,10 @@ func TestWorkerDaemon_AbortMergeIdempotentAndFlagged(t *testing.T) {
 		AppID:         "sofa-worker-proc-merge-abort",
 		Registry:      reg,
 		MergeReporter: mergeRep,
-		MergeExecutor: funcMergeExecutor(func(ctx context.Context, _ runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
+		MergeExecutor: funcMergeExecutor(func(ctx context.Context, _ daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
 			<-ctx.Done()
 			close(mergeCancelled)
-			return runner.MergeCandidateResult{}, ctx.Err()
+			return daemon.MergeCandidateResult{}, ctx.Err()
 		}),
 	})
 	require.NoError(t, err)
@@ -716,14 +723,15 @@ func TestWorkerDaemon_RunMergeCandidateIsolatedGitEnv(t *testing.T) {
 		AppID:         "sofa-worker-proc-merge-env",
 		Registry:      reg,
 		MergeReporter: mergeRep,
-		MergeExecutor: funcMergeExecutor(func(_ context.Context, req runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
-			cli, ok := req.GitAdapter.(*git.CLIAdapter)
-			require.True(t, ok, "expected default git.CLIAdapter when Options.GitAdapter is nil")
-			require.NotNil(t, cli.LookupEnv, "LookupEnv on default git.CLIAdapter must never be nil")
+		MergeExecutor: funcMergeExecutor(func(_ context.Context, req daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
+			// The host injects the Git adapter: the daemon forwards Options.GitAdapter verbatim and
+			// SofaMergeExecutor supplies the default, so nil here is the expected contract.
+			require.Nil(t, req.GitAdapter, "the daemon must forward the injected adapter unchanged")
+			require.NotNil(t, req.LookupEnv, "LookupEnv must never be nil (would fall back to os.LookupEnv)")
 			adapterUsed = true
-			hostVal, hostOK = cli.LookupEnv("HOST_GIT_TOKEN")
-			managedVal, managedOK = cli.LookupEnv("MANAGED_GIT_TOKEN")
-			return runner.MergeCandidateResult{
+			hostVal, hostOK = req.LookupEnv("HOST_GIT_TOKEN")
+			managedVal, managedOK = req.LookupEnv("MANAGED_GIT_TOKEN")
+			return daemon.MergeCandidateResult{
 				Status:          runner.MergeStatusSucceeded,
 				LatestTargetSHA: strings.Repeat("c", 40),
 				MergedCommitSHA: strings.Repeat("c", 40),
@@ -757,7 +765,7 @@ func TestWorkerDaemon_RunMergeCandidateIsolatedGitEnv(t *testing.T) {
 		return len(mergeRep.Reports()) == 1
 	}, 2*time.Second, 15*time.Millisecond)
 	assert.True(t, adapterUsed)
-	assert.False(t, hostOK, "host os.Environ secret must not leak into merge GitAdapter")
+	assert.False(t, hostOK, "host os.Environ secret must not leak into the merge lookup environment")
 	assert.Empty(t, hostVal)
 	assert.True(t, managedOK)
 	assert.Equal(t, "managed-tok-val", managedVal)
@@ -772,8 +780,8 @@ func TestWorkerDaemon_UsesWorkerOptionsPluginDirTempDirAndHostOS(t *testing.T) {
 
 	var (
 		mu        sync.Mutex
-		nodeReqs  []runner.NodeExecutionRequest
-		mergeReqs []runner.MergeCandidateRequest
+		nodeReqs  []capturedNodeExecution
+		mergeReqs []daemon.MergeCandidateRequest
 	)
 
 	d, err := daemon.New(daemon.Options{
@@ -784,17 +792,17 @@ func TestWorkerDaemon_UsesWorkerOptionsPluginDirTempDirAndHostOS(t *testing.T) {
 		MergeReporter: mergeRep,
 		PluginDir:     "/opt/sofa/plugins",
 		TempDir:       "/var/tmp/sofa-worker",
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 			mu.Lock()
-			nodeReqs = append(nodeReqs, req)
+			nodeReqs = append(nodeReqs, capturedNodeExecution{Req: req, Env: env})
 			mu.Unlock()
 			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 		}),
-		MergeExecutor: funcMergeExecutor(func(_ context.Context, req runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
+		MergeExecutor: funcMergeExecutor(func(_ context.Context, req daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
 			mu.Lock()
 			mergeReqs = append(mergeReqs, req)
 			mu.Unlock()
-			return runner.MergeCandidateResult{
+			return daemon.MergeCandidateResult{
 				Status:          runner.MergeStatusSucceeded,
 				LatestTargetSHA: strings.Repeat("d", 40),
 				MergedCommitSHA: strings.Repeat("d", 40),
@@ -836,9 +844,9 @@ func TestWorkerDaemon_UsesWorkerOptionsPluginDirTempDirAndHostOS(t *testing.T) {
 	defer mu.Unlock()
 	require.Len(t, nodeReqs, 1)
 	require.Len(t, mergeReqs, 1)
-	assert.Equal(t, "/opt/sofa/plugins", nodeReqs[0].PluginResolveOpts.PluginDir)
-	assert.Equal(t, "/var/tmp/sofa-worker", nodeReqs[0].TempRoot)
-	assert.Equal(t, runtime.GOOS, nodeReqs[0].HostOS)
+	assert.Equal(t, "/opt/sofa/plugins", nodeReqs[0].Env.PluginDir)
+	assert.Equal(t, "/var/tmp/sofa-worker", nodeReqs[0].Env.TempRoot)
+	assert.Equal(t, runtime.GOOS, nodeReqs[0].Env.HostOS)
 
 	assert.Equal(t, "/var/tmp/sofa-worker", mergeReqs[0].TempRoot)
 	assert.Equal(t, runtime.GOOS, mergeReqs[0].HostOS)
@@ -965,8 +973,8 @@ func TestWorkerDaemon_BundleSingleflightReuseSHAMismatchAndMerge(t *testing.T) {
 
 	var (
 		mu        sync.Mutex
-		nodeReqs  []runner.NodeExecutionRequest
-		mergeReqs []runner.MergeCandidateRequest
+		nodeReqs  []capturedNodeExecution
+		mergeReqs []daemon.MergeCandidateRequest
 	)
 
 	d, err := daemon.New(daemon.Options{
@@ -978,17 +986,17 @@ func TestWorkerDaemon_BundleSingleflightReuseSHAMismatchAndMerge(t *testing.T) {
 		MergeReporter: mergeRep,
 		TempDir:       workerTempDir,
 		PluginDir:     workerPluginDir,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 			mu.Lock()
-			nodeReqs = append(nodeReqs, req)
+			nodeReqs = append(nodeReqs, capturedNodeExecution{Req: req, Env: env})
 			mu.Unlock()
 			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 		}),
-		MergeExecutor: funcMergeExecutor(func(_ context.Context, req runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
+		MergeExecutor: funcMergeExecutor(func(_ context.Context, req daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
 			mu.Lock()
 			mergeReqs = append(mergeReqs, req)
 			mu.Unlock()
-			return runner.MergeCandidateResult{
+			return daemon.MergeCandidateResult{
 				Status:          runner.MergeStatusSucceeded,
 				LatestTargetSHA: strings.Repeat("e", 40),
 				MergedCommitSHA: strings.Repeat("e", 40),
@@ -1072,21 +1080,21 @@ func TestWorkerDaemon_BundleSingleflightReuseSHAMismatchAndMerge(t *testing.T) {
 
 	extractRoot := filepath.Join(workerTempDir, "bundles", "run-bundle-1")
 	mu.Lock()
-	byNode := make(map[string]runner.NodeExecutionRequest, len(nodeReqs))
+	byNode := make(map[string]capturedNodeExecution, len(nodeReqs))
 	for _, r := range nodeReqs {
-		byNode[r.NodeAddr] = r
+		byNode[r.Req.NodeAddr] = r
 	}
 	require.Len(t, mergeReqs, 1)
 	mReq := mergeReqs[0]
 	mu.Unlock()
 
-	assert.Equal(t, extractRoot, byNode["worker.a"].BundleDir)
-	assert.Equal(t, extractRoot, byNode["module.sub.worker.b"].BundleDir)
-	assert.Equal(t, extractRoot, byNode["worker.c"].BundleDir)
-	assert.Equal(t, runtime.GOOS, byNode["worker.a"].HostOS)
-	assert.Equal(t, workerTempDir, byNode["worker.a"].TempRoot)
-	assert.Equal(t, workerPluginDir, byNode["worker.a"].PluginResolveOpts.PluginDir)
-	assert.Equal(t, wantLock, byNode["worker.a"].PluginResolveOpts.LockFile)
+	assert.Equal(t, extractRoot, byNode["worker.a"].Env.BundleDir)
+	assert.Equal(t, extractRoot, byNode["module.sub.worker.b"].Env.BundleDir)
+	assert.Equal(t, extractRoot, byNode["worker.c"].Env.BundleDir)
+	assert.Equal(t, runtime.GOOS, byNode["worker.a"].Env.HostOS)
+	assert.Equal(t, workerTempDir, byNode["worker.a"].Env.TempRoot)
+	assert.Equal(t, workerPluginDir, byNode["worker.a"].Env.PluginDir)
+	assert.Equal(t, wantLock, byNode["worker.a"].Env.PluginLockFile)
 
 	assert.Equal(t, extractRoot, mReq.BundleDir)
 	assert.Equal(t, runtime.GOOS, mReq.HostOS)
@@ -1180,15 +1188,15 @@ func TestWorkerDaemon_CleanupRun(t *testing.T) {
 		NodeReporter:  nodeRep,
 		MergeReporter: mergeRep,
 		TempDir:       workerTempDir,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 			close(nodeStarted)
 			<-nodeRelease
 			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 		}),
-		MergeExecutor: funcMergeExecutor(func(_ context.Context, _ runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
+		MergeExecutor: funcMergeExecutor(func(_ context.Context, _ daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
 			close(mergeStarted)
 			<-mergeRelease
-			return runner.MergeCandidateResult{
+			return daemon.MergeCandidateResult{
 				Status:          runner.MergeStatusSucceeded,
 				LatestTargetSHA: strings.Repeat("1", 40),
 				MergedCommitSHA: strings.Repeat("1", 40),
@@ -1306,7 +1314,7 @@ func TestWorkerDaemon_CleanupRun(t *testing.T) {
 		NodeReporter:  nodeRep,
 		MergeReporter: mergeRep,
 		TempDir:       workerTempDir,
-		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 			switch req.RunID {
 			case "run-abort-cleanup-slow":
 				close(slowStarted)
@@ -1321,14 +1329,14 @@ func TestWorkerDaemon_CleanupRun(t *testing.T) {
 				return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 			}
 		}),
-		MergeExecutor: funcMergeExecutor(func(ctx context.Context, req runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
+		MergeExecutor: funcMergeExecutor(func(ctx context.Context, req daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
 			if req.RunID == "run-abort-merge-fast" {
 				close(fastMergeStarted)
 				<-ctx.Done()
 				time.Sleep(30 * time.Millisecond)
-				return runner.MergeCandidateResult{}, ctx.Err()
+				return daemon.MergeCandidateResult{}, ctx.Err()
 			}
-			return runner.MergeCandidateResult{Status: runner.MergeStatusSucceeded}, nil
+			return daemon.MergeCandidateResult{Status: runner.MergeStatusSucceeded}, nil
 		}),
 	})
 	require.NoError(t, err)
@@ -1466,11 +1474,11 @@ func TestWorkerDaemon_HostSandboxGuard(t *testing.T) {
 			MergeReporter:    mergeRep,
 			DevMode:          devMode,
 			AllowHostSandbox: allowHostSandbox,
-			NodeExecutor: funcNodeExecutor(func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 				return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 			}),
-			MergeExecutor: funcMergeExecutor(func(_ context.Context, _ runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
-				return runner.MergeCandidateResult{
+			MergeExecutor: funcMergeExecutor(func(_ context.Context, _ daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
+				return daemon.MergeCandidateResult{
 					Status:          runner.MergeStatusSucceeded,
 					LatestTargetSHA: strings.Repeat("e", 40),
 					MergedCommitSHA: strings.Repeat("e", 40),
@@ -1625,14 +1633,14 @@ func TestDaemonPropagatesContainerNestingToNodeRequest(t *testing.T) {
 	store, err := blob.NewLocalStore(t.TempDir())
 	require.NoError(t, err)
 
-	reqs := make(chan runner.NodeExecutionRequest, 1)
+	reqs := make(chan daemon.NodeExecutionRequest, 1)
 	d, err := daemon.New(daemon.Options{
 		ProcessID:    "proc-nesting-1",
 		AppID:        "sofa-worker-proc-nesting-1",
 		Registry:     reg,
 		BlobStore:    store,
 		NodeReporter: nodeRep,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 			select {
 			case reqs <- req:
 			default:
@@ -2228,7 +2236,7 @@ func TestActionWireValueRoundTrip(t *testing.T) {
 	require.NotEmpty(t, wire.TypeJSON)
 	require.NotEmpty(t, wire.ValueJSON)
 
-	decoded, err := wire.DecodeActionWireValue()
+	decoded, err := wire.Decode()
 	require.NoError(t, err)
 	require.True(t, decoded.RawEquals(value))
 	assert.JSONEq(t, string(wire.TypeJSON), string(mustMarshalType(t, decoded.Type())))
@@ -2240,7 +2248,7 @@ func TestActionWireValueRoundTrip(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, markedWire.ValueJSON)
 
-		unmarked, err := markedWire.DecodeActionWireValue()
+		unmarked, err := markedWire.Decode()
 		require.NoError(t, err)
 		require.True(t, unmarked.RawEquals(value))
 		assert.False(t, unmarked.IsMarked())
@@ -2252,7 +2260,7 @@ func TestActionWireValueRoundTrip(t *testing.T) {
 		assert.True(t, nilWire.Unknown)
 		assert.Empty(t, nilWire.TypeJSON)
 
-		decoded, err := nilWire.DecodeActionWireValue()
+		decoded, err := nilWire.Decode()
 		require.NoError(t, err)
 		assert.Equal(t, cty.DynamicVal, decoded, "DynamicVal is the documented absence sentinel")
 	})
@@ -2998,32 +3006,32 @@ func TestWorkerDaemon_RedactsSecretsFromNodeLogsAndNodeReport(t *testing.T) {
 		BlobStore:         store,
 		NodeReporter:      nodeRep,
 		HeartbeatInterval: 10 * time.Second,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
-			require.NotNil(t, req.OnEvent)
-			req.OnEvent(harnessruntime.Event{
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+			require.NotNil(t, env.OnEvent)
+			env.OnEvent(harnessruntime.Event{
 				EventID: "ev-shell",
 				Kind:    harnessruntime.EventToolShellOutput,
 				Text: "curl -u x-access-token -H 'Authorization: Basic " + gitBasic +
 					"' && export TOKEN=" + envSecret + " while " + publicValue + " stays",
 			})
 			// The streamed/archived gatekeeper boundary must be covered too.
-			req.OnEvent(harnessruntime.Event{
+			env.OnEvent(harnessruntime.Event{
 				EventID:      "ev-gatekeeper",
 				Kind:         harnessruntime.EventGatekeeperFailure,
 				Text:         "gatekeeper command leaked " + gitToken,
 				ErrorMessage: "gatekeeper stderr leaked " + sshKey,
 			})
-			req.OnEvent(harnessruntime.Event{
+			env.OnEvent(harnessruntime.Event{
 				EventID:      "ev-provider",
 				Kind:         harnessruntime.EventToolExecutionComplete,
 				ErrorMessage: "provider accepted " + providerKey + " / " + providerKeyRef + " / " + bearerRefToken,
 			})
-			req.OnEvent(harnessruntime.Event{
+			env.OnEvent(harnessruntime.Event{
 				EventID: "ev-bearer",
 				Kind:    harnessruntime.EventToolShellOutput,
 				Text:    "using inline bearer " + bearerToken,
 			})
-			req.OnEvent(harnessruntime.Event{
+			env.OnEvent(harnessruntime.Event{
 				EventID:  "ev-ckpt",
 				Kind:     harnessruntime.EventToolExecutionComplete,
 				ToolName: "sofa_checkpoint",
@@ -3146,14 +3154,14 @@ func TestWorkerDaemon_RedactsSensitivePlanVarValues(t *testing.T) {
 		BlobStore:         store,
 		NodeReporter:      nodeRep,
 		HeartbeatInterval: 10 * time.Second,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
-			require.NotNil(t, req.OnEvent)
-			req.OnEvent(harnessruntime.Event{
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+			require.NotNil(t, env.OnEvent)
+			env.OnEvent(harnessruntime.Event{
 				EventID: "ev-var",
 				Kind:    harnessruntime.EventToolShellOutput,
 				Text:    "harness echoed " + varSecret + " while " + publicValue + " stays",
 			})
-			req.OnEvent(harnessruntime.Event{
+			env.OnEvent(harnessruntime.Event{
 				EventID:  "ev-ckpt-var",
 				Kind:     harnessruntime.EventToolExecutionComplete,
 				ToolName: "sofa_checkpoint",
@@ -3243,7 +3251,7 @@ func TestWorkerDaemon_RedactsResultJSONTokens(t *testing.T) {
 		BlobStore:         store,
 		NodeReporter:      nodeRep,
 		HeartbeatInterval: 10 * time.Second,
-		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 			idx := req.Epoch - 1
 			require.Less(t, int(idx), len(resultJSONs))
 			return runner.NodeOutcome{
@@ -3330,8 +3338,8 @@ func TestWorkerDaemon_RedactsSecretsFromMergeReport(t *testing.T) {
 		AppID:         "sofa-worker-proc-redact-merge",
 		Registry:      &fakeRegistryClient{},
 		MergeReporter: mergeRep,
-		MergeExecutor: funcMergeExecutor(func(context.Context, runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
-			return runner.MergeCandidateResult{
+		MergeExecutor: funcMergeExecutor(func(context.Context, daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
+			return daemon.MergeCandidateResult{
 				Status:        runner.MergeStatusReworkSource,
 				FailureReport: "gatekeeper rejected " + envSecret,
 				GatekeeperFailure: &sandboxruntime.GatekeeperFailure{
@@ -3715,8 +3723,8 @@ func TestWorkerDaemon_ZeroCredentialNodeTaskUsesPresignedStore(t *testing.T) {
 			mintedMu.Unlock()
 			return minter, nil
 		},
-		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
-			req.OnEvent(harnessruntime.Event{Kind: harnessruntime.EventAssistantMessage, Text: "zero-cred node finished"})
+		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+			env.OnEvent(harnessruntime.Event{Kind: harnessruntime.EventAssistantMessage, Text: "zero-cred node finished"})
 			store, ok := daemon.TaskBlobStoreFromContext(ctx)
 			observation := runnerObservation{taskStore: store}
 			if !ok || store == nil {
@@ -3830,7 +3838,7 @@ func TestWorkerDaemon_ZeroCredentialMergeTaskUsesPresignedStore(t *testing.T) {
 
 	var (
 		mu       sync.Mutex
-		mergeReq runner.MergeCandidateRequest
+		mergeReq daemon.MergeCandidateRequest
 	)
 	mergeRep := &fakeMergeReporter{}
 
@@ -3842,11 +3850,11 @@ func TestWorkerDaemon_ZeroCredentialMergeTaskUsesPresignedStore(t *testing.T) {
 		NodeReporter:  &fakeNodeReporter{},
 		MergeReporter: mergeRep,
 		TempDir:       filepath.Join(t.TempDir(), "worker-tmp"),
-		MergeExecutor: funcMergeExecutor(func(_ context.Context, req runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
+		MergeExecutor: funcMergeExecutor(func(_ context.Context, req daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
 			mu.Lock()
 			mergeReq = req
 			mu.Unlock()
-			return runner.MergeCandidateResult{
+			return daemon.MergeCandidateResult{
 				Status:          runner.MergeStatusSucceeded,
 				LatestTargetSHA: strings.Repeat("c", 40),
 				MergedCommitSHA: strings.Repeat("c", 40),
@@ -3897,7 +3905,7 @@ func TestWorkerDaemon_ZeroCredentialPlanWithoutPresignedURLsFailsClosed(t *testi
 		NodeReporter:  nodeRep,
 		MergeReporter: &fakeMergeReporter{},
 		TempDir:       filepath.Join(t.TempDir(), "worker-tmp"),
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 			t.Error("node executor must not run without a plan bundle")
 			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 		}),
@@ -3941,7 +3949,7 @@ func TestWorkerDaemon_ZeroCredentialLogUploadWithoutMinterFailsClosed(t *testing
 		NodeReporter:  nodeRep,
 		MergeReporter: &fakeMergeReporter{},
 		TempDir:       filepath.Join(t.TempDir(), "worker-tmp"),
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 		}),
 	})
@@ -3976,7 +3984,7 @@ func TestWorkerDaemon_GlobalBlobStoreStillUsedWithoutPresignedURLs(t *testing.T)
 
 	var (
 		mu      sync.Mutex
-		nodeReq runner.NodeExecutionRequest
+		nodeReq capturedNodeExecution
 	)
 
 	nodeRep := &fakeNodeReporter{}
@@ -3988,9 +3996,9 @@ func TestWorkerDaemon_GlobalBlobStoreStillUsedWithoutPresignedURLs(t *testing.T)
 		NodeReporter:  nodeRep,
 		MergeReporter: &fakeMergeReporter{},
 		TempDir:       filepath.Join(t.TempDir(), "worker-tmp"),
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 			mu.Lock()
-			nodeReq = req
+			nodeReq = capturedNodeExecution{Req: req, Env: env}
 			mu.Unlock()
 			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 		}),
@@ -4018,7 +4026,7 @@ func TestWorkerDaemon_GlobalBlobStoreStillUsedWithoutPresignedURLs(t *testing.T)
 
 	mu.Lock()
 	defer mu.Unlock()
-	content, err := os.ReadFile(filepath.Join(nodeReq.BundleDir, "config", "policy.txt"))
+	content, err := os.ReadFile(filepath.Join(nodeReq.Env.BundleDir, "config", "policy.txt"))
 	require.NoError(t, err)
 	assert.Equal(t, "Never hallucinate\n", string(content))
 }
@@ -4075,33 +4083,6 @@ func (stubNodeControlPlane) RegisterWorkBranch(context.Context, uint64, string, 
 	return nil
 }
 
-func TestRunnerNodeExecutorUsesPerTaskBlobStoreFromContext(t *testing.T) {
-	t.Parallel()
-
-	perTaskStore, err := presigned.New(presigned.Options{})
-	require.NoError(t, err)
-
-	executor := &daemon.RunnerNodeExecutor{
-		DepsProvider: func(context.Context, runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-			// Mirrors the CLI provider in zero-credential mode: no process-global store.
-			return runner.WorkerRunnerDeps{
-				ControlPlane: stubNodeControlPlane{},
-				GitAdapter:   git.NewCLIAdapter(git.CLIAdapterOptions{}),
-			}, nil
-		},
-	}
-
-	ctx := daemon.WithTaskBlobStore(context.Background(), perTaskStore)
-	_, err = executor.ExecuteNode(ctx, runner.NodeExecutionRequest{})
-	require.Error(t, err)
-	assert.NotContains(t, err.Error(), "blob_store is required", "the per-task store must be injected into the runner deps")
-
-	// Without a per-task store and without a global store the failure stays explicit.
-	_, err = executor.ExecuteNode(context.Background(), runner.NodeExecutionRequest{})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "blob_store is required")
-}
-
 func TestWorkerDaemon_ZeroCredentialPlanWithoutPresignedURLsFailsClosedWithMinter(t *testing.T) {
 	t.Parallel()
 
@@ -4124,7 +4105,7 @@ func TestWorkerDaemon_ZeroCredentialPlanWithoutPresignedURLsFailsClosedWithMinte
 		TaskBlobURLMinter: func(_ context.Context, _, _ string, _ uint64) (presigned.URLMinter, error) {
 			return minter, nil
 		},
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 			t.Error("node executor must not run when the plan bundle was never granted")
 			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 		}),
@@ -4164,9 +4145,9 @@ func TestWorkerDaemon_RunMergeCandidateForwardsStrategy(t *testing.T) {
 		AppID:         "sofa-worker-proc-merge-strategy",
 		Registry:      &fakeRegistryClient{},
 		MergeReporter: &fakeMergeReporter{},
-		MergeExecutor: funcMergeExecutor(func(_ context.Context, req runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
+		MergeExecutor: funcMergeExecutor(func(_ context.Context, req daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
 			received <- req.Strategy
-			return runner.MergeCandidateResult{
+			return daemon.MergeCandidateResult{
 				Status:          runner.MergeStatusSucceeded,
 				LatestTargetSHA: strings.Repeat("d", 40),
 				MergedCommitSHA: strings.Repeat("d", 40),
@@ -4229,11 +4210,11 @@ func TestWorkerDaemonRegistrationCarriesCapacityAndAttributes(t *testing.T) {
 		Attributes:             map[string]string{"meta.pool": "gpu-ci", "os": "linux"},
 		HeartbeatInterval:      25 * time.Millisecond,
 		OnFence:                func(context.Context, string) {},
-		NodeExecutor: funcNodeExecutor(func(context.Context, runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(context.Context, daemon.NodeExecutionRequest, daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 		}),
-		MergeExecutor: funcMergeExecutor(func(context.Context, runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
-			return runner.MergeCandidateResult{Status: runner.MergeStatusSucceeded}, nil
+		MergeExecutor: funcMergeExecutor(func(context.Context, daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
+			return daemon.MergeCandidateResult{Status: runner.MergeStatusSucceeded}, nil
 		}),
 	})
 	require.NoError(t, err)
@@ -4311,11 +4292,11 @@ func TestWorkerDaemonRegistrationCarriesDeviceGroups(t *testing.T) {
 		Devices:                devices,
 		HeartbeatInterval:      25 * time.Millisecond,
 		OnFence:                func(context.Context, string) {},
-		NodeExecutor: funcNodeExecutor(func(context.Context, runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(context.Context, daemon.NodeExecutionRequest, daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 		}),
-		MergeExecutor: funcMergeExecutor(func(context.Context, runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
-			return runner.MergeCandidateResult{Status: runner.MergeStatusSucceeded}, nil
+		MergeExecutor: funcMergeExecutor(func(context.Context, daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
+			return daemon.MergeCandidateResult{Status: runner.MergeStatusSucceeded}, nil
 		}),
 	})
 	require.NoError(t, err)
