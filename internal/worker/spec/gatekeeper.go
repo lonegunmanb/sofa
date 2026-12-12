@@ -7,6 +7,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -18,20 +19,9 @@ var gatekeeperAllowedAttrs = map[string]struct{}{
 	"require_clean_worktree": {},
 }
 
-type GatekeeperConfig struct {
-	Name             string
-	Command          []string
-	WorkingDir       string
-	Timeout          string
-	ExpectExitCode   int
-	RequireCleanTree bool
-}
-
-func (g GatekeeperConfig) Clone() GatekeeperConfig {
-	cloned := g
-	cloned.Command = slices.Clone(g.Command)
-	return cloned
-}
+// GatekeeperConfig is a real alias of the pure sandbox-runtime DTO so the engine never imports
+// this workflow-spec package. HCL decoding and validation stay here. Slice 191 removes the alias.
+type GatekeeperConfig = sandboxruntime.GatekeeperConfig
 
 type GatekeeperBlock struct {
 	Name             string

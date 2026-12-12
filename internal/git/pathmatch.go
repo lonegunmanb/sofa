@@ -4,14 +4,16 @@ import (
 	"path"
 	"sort"
 	"strings"
+
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 
 // ChangedPath describes one changed entry reported by git status in a workspace.
-type ChangedPath struct {
-	Path      string
-	OldPath   string
-	Untracked bool
-}
+//
+// It is a real alias of the nib sandbox runtime's domain-agnostic DTO so a git.Adapter satisfies
+// the engine's narrow WorkspaceGit interface without a conversion layer. Slice 191 removes this
+// transitional alias.
+type ChangedPath = sandboxruntime.ChangedPath
 
 // FindUnauthorizedPaths returns a sorted, deduplicated list of changed workspace paths
 // that do not match any glob in writableGlobs.

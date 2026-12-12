@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/sandbox/runtime"
+	"github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

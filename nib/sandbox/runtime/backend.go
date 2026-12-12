@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
 const (
