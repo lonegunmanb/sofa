@@ -9,8 +9,9 @@ import (
 	"slices"
 
 	"github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/protocol"
+	"github.com/lonegunmanb/sofa/nib/gitx"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
 // Work promotion Git operations. They are separate from the base-anchor op because their durable
@@ -38,7 +39,7 @@ type workPromotionRecord struct {
 
 // workPromotionKey scopes a promotion to exactly one remote ref.
 func workPromotionKey(repoURL, targetRef string) string {
-	return git.NormalizeRepoURL(repoURL) + "\x00" + strings.TrimPrefix(targetRef, "refs/heads/")
+	return gitx.NormalizeRepoURL(repoURL) + "\x00" + strings.TrimPrefix(targetRef, "refs/heads/")
 }
 
 func canonicalBranchName(branch string) string {
@@ -62,7 +63,7 @@ func workPromotionRef(st *persistedRunState, rec *nodeStateRecord) string {
 	if st == nil {
 		return ""
 	}
-	return git.WorkBranchName(st.RunID, rec.CanonicalAddress)
+	return gitx.WorkBranchName(runBranchNamespaces, st.RunID, rec.CanonicalAddress)
 }
 
 // workPromotionPublished reports whether rec's authoritative commit is confirmed on its shared
@@ -101,10 +102,10 @@ func workPromotionPublished(st *persistedRunState, rec *nodeStateRecord) bool {
 }
 
 // promotionCapableGit is the narrow Git surface the dispatcher needs for work promotion. It is
-// intentionally not part of git.Adapter so unrelated host-only fakes keep compiling.
+// intentionally not part of nibexecutor.GitAdapter so unrelated host-only fakes keep compiling.
 type promotionCapableGit interface {
-	AnchorBranchAtCommit(ctx context.Context, repoURL, commitSHA, targetBranch, expectedOldSHA string, auth git.AuthConfig) error
-	BranchContainsSHA(ctx context.Context, repoURL, remoteBranch, targetSHA string, auth git.AuthConfig) (string, bool, error)
+	AnchorBranchAtCommit(ctx context.Context, repoURL, commitSHA, targetBranch, expectedOldSHA string, auth nibexecutor.AuthConfig) error
+	BranchContainsSHA(ctx context.Context, repoURL, remoteBranch, targetSHA string, auth nibexecutor.AuthConfig) (string, bool, error)
 }
 
 // workPromotionAction is one synchronous publication executed after the actor lock is released.
@@ -145,7 +146,7 @@ func (a *RunActor) planWorkPromotionsLocked(st *persistedRunState, res *reconcil
 		}
 		desired := strings.TrimSpace(rec.CommitSHA)
 		repoURL := strings.TrimSpace(rec.RepoURL)
-		if desired == "" || repoURL == "" || !git.IsValidCommitSHA(desired) {
+		if desired == "" || repoURL == "" || !gitx.IsValidCommitSHA(desired) {
 			continue
 		}
 		targetRef := workPromotionRef(st, rec)
@@ -221,7 +222,7 @@ func (a *RunActor) planWorkPromotionsLocked(st *persistedRunState, res *reconcil
 				epoch = existing.Epoch + 1
 			}
 		}
-		if err := ledger.Register(repoURL, targetRef, desired, git.KindWorkBranch, rec.CanonicalAddress, epoch); err != nil {
+		if err := ledger.Register(repoURL, targetRef, desired, gitx.KindWorkBranch, rec.CanonicalAddress, epoch); err != nil {
 			return fmt.Errorf("register work promotion %q: %w", targetRef, err)
 		}
 		st.Ledger = ledger.Snapshot()
@@ -264,7 +265,7 @@ func (a *RunActor) publishWorkPromotions(ctx context.Context, actions []workProm
 	}
 	for _, rec := range reconciles {
 		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-		tip, _, err := promoter.BranchContainsSHA(stepCtx, rec.repoURL, rec.targetRef, rec.inFlightSHA, git.AuthConfig{})
+		tip, _, err := promoter.BranchContainsSHA(stepCtx, rec.repoURL, rec.targetRef, rec.inFlightSHA, nibexecutor.AuthConfig{})
 		cancel()
 		if err != nil {
 			return fmt.Errorf("reconcile work promotion %s: %w", rec.targetRef, err)
@@ -291,8 +292,8 @@ func (a *RunActor) publishWorkPromotions(ctx context.Context, actions []workProm
 	return nil
 }
 
-func (a *RunActor) resolveWorkPromotionAuth(ctx context.Context, tokenRef, sshKeyRef *string) (git.AuthConfig, error) {
-	auth := git.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}
+func (a *RunActor) resolveWorkPromotionAuth(ctx context.Context, tokenRef, sshKeyRef *string) (nibexecutor.AuthConfig, error) {
+	auth := nibexecutor.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}
 	var keys []string
 	if tokenRef != nil {
 		keys = append(keys, *tokenRef)

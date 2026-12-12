@@ -13,10 +13,11 @@ import (
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/protocol"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+	"github.com/lonegunmanb/sofa/nib/gitx"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
 // GitOpKind names one out-of-turn Git operation a node is suspended on. The persisted PendingGitOp
@@ -178,7 +179,7 @@ func (i *LocalRunCallbackInvoker) InvokeOnTrapPollResult(ctx context.Context, _ 
 
 // TaskDispatcherOptions configures DefaultTaskDispatcher.
 type TaskDispatcherOptions struct {
-	GitAdapter       git.Adapter
+	GitAdapter       nibexecutor.GitAdapter
 	ConfigManager    ConfigManager
 	ActionDispatcher WorkerActionDispatcher
 	ProcessLister    ProcessLister
@@ -215,7 +216,7 @@ func (d *DefaultTaskDispatcher) lockRef(repoURL, ref string) func() {
 	if d == nil {
 		return func() {}
 	}
-	key := git.NormalizeRepoURL(repoURL) + "\x00" + strings.TrimPrefix(ref, "refs/heads/")
+	key := gitx.NormalizeRepoURL(repoURL) + "\x00" + strings.TrimPrefix(ref, "refs/heads/")
 	d.refMu.Lock()
 	mu := d.refLocks[key]
 	if mu == nil {
@@ -377,8 +378,8 @@ func (d *DefaultTaskDispatcher) runGitOp(ctx context.Context, req GitTaskRequest
 
 // resolveGitAuth decrypts the configured credential keys in this goroutine only. The plaintext
 // lives on the stack for the duration of one Git call and is never handed back to the actor.
-func (d *DefaultTaskDispatcher) resolveGitAuth(ctx context.Context, req GitTaskRequest) (git.AuthConfig, error) {
-	auth := git.AuthConfig{TokenRef: req.TokenRef, SSHKeyRef: req.SSHKeyRef}
+func (d *DefaultTaskDispatcher) resolveGitAuth(ctx context.Context, req GitTaskRequest) (nibexecutor.AuthConfig, error) {
+	auth := nibexecutor.AuthConfig{TokenRef: req.TokenRef, SSHKeyRef: req.SSHKeyRef}
 	keys := req.authKeys()
 	if len(keys) == 0 || d.opts.ConfigManager == nil {
 		return auth, nil
@@ -392,9 +393,9 @@ func (d *DefaultTaskDispatcher) resolveGitAuth(ctx context.Context, req GitTaskR
 		Keys:         keys,
 	})
 	if err != nil {
-		return git.AuthConfig{}, err
+		return nibexecutor.AuthConfig{}, err
 	}
-	out := git.AuthConfig{}
+	out := nibexecutor.AuthConfig{}
 	if req.TokenRef != nil {
 		if v, ok := resp.Values[*req.TokenRef]; ok {
 			out.TokenRef = &v

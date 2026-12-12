@@ -8,10 +8,10 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
-	"github.com/lonegunmanb/sofa/internal/diverge"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	specpkg "github.com/lonegunmanb/sofa/internal/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/hcloverride"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -54,7 +54,7 @@ func validateNodeOverrides(st *persistedRunState, req *StartRunReq) error {
 		if _, allowed := overrideNodeKinds[strings.TrimSpace(rec.Kind)]; !allowed {
 			return fmt.Errorf("node_overrides: %q is a %s node and cannot be overridden", canon, rec.Kind)
 		}
-		if _, err := diverge.ParseOverrideMode(string(overrideModeOrDefault(override.Mode))); err != nil {
+		if _, err := hcloverride.ParseOverrideMode(string(overrideModeOrDefault(override.Mode))); err != nil {
 			return fmt.Errorf("node_overrides: %q: %w", canon, err)
 		}
 	}
@@ -62,9 +62,9 @@ func validateNodeOverrides(st *persistedRunState, req *StartRunReq) error {
 }
 
 // overrideModeOrDefault normalizes an absent override mode to the merge mode the API documents.
-func overrideModeOrDefault(mode diverge.OverrideMode) diverge.OverrideMode {
+func overrideModeOrDefault(mode hcloverride.OverrideMode) hcloverride.OverrideMode {
 	if mode == "" {
-		return diverge.OverrideModeMerge
+		return hcloverride.OverrideModeMerge
 	}
 	return mode
 }
@@ -134,23 +134,23 @@ func persistMergedOverrideHCL(st *persistedRunState, canon, merged string, res *
 // applyNodeOverrideDerivation runs the frozen diverge merger over the immutable planned origin
 // source. The plan is never mutated: the returned typed configuration is the effective one for
 // this dispatch only.
-func applyNodeOverrideDerivation(
+func (a *RunActor) applyNodeOverrideDerivation(
 	plannedNode plan.NodeSpec,
 	rec *nodeStateRecord,
 	evalCtx *hcl.EvalContext,
 	override PersistedNodeOverride,
-) diverge.ApplyHCLOverrideResult {
+) (NodeOverrideResult, error) {
 	kind := strings.TrimSpace(plannedNode.Kind)
 	if kind == "" && rec != nil {
 		kind = strings.TrimSpace(rec.Kind)
 	}
-	return diverge.ApplyHCLOverride(diverge.ApplyHCLOverrideRequest{
+	return a.runHooks().ApplyNodeOverride(NodeOverrideRequest{
 		NodeAddr:     nodeAddrFor(rec),
 		Kind:         kind,
 		ShortName:    overrideShortNameFor(rec),
 		ModulePrefix: modulePrefixFor(rec),
 		OriginalHCL:  plannedNode.Origin.Source,
-		Override:     override.OverlayHCL,
+		OverlayHCL:   override.OverlayHCL,
 		Mode:         overrideModeOrDefault(override.Mode),
 		EvalCtx:      evalCtx,
 		// `self` is a purely plan-derived snapshot, rebuilt by the merger from the origin source,
@@ -195,7 +195,7 @@ func nodeAddrFor(rec *nodeStateRecord) string {
 
 // overrideDiagnosticsError renders positional merger diagnostics as one dispatch error, so a bad
 // overlay fails the node with a line:column instead of a generic message.
-func overrideDiagnosticsError(nodeAddr string, diags []diverge.Diagnostic) error {
+func overrideDiagnosticsError(nodeAddr string, diags []HclDiagnostic) error {
 	if len(diags) == 0 {
 		return nil
 	}
@@ -217,9 +217,12 @@ func overrideDiagnosticsError(nodeAddr string, diags []diverge.Diagnostic) error
 
 // effectiveWorkerFromOverride selects the effective worker config an override produced. A dynamic
 // (or serialized) instance is identified by its parent's worker key.
-func effectiveWorkerFromOverride(result diverge.ApplyHCLOverrideResult, rec *nodeStateRecord) (*workerspec.Config, error) {
+func effectiveWorkerFromOverride(result NodeOverrideResult, rec *nodeStateRecord) (*workerspec.Config, error) {
 	if result.Worker != nil {
-		worker := *result.Worker
+		worker, ok := result.Worker.(workerspec.Config)
+		if !ok {
+			return nil, fmt.Errorf("node override for %s produced an unsupported worker configuration %T", nodeAddrFor(rec), result.Worker)
+		}
 		return &worker, nil
 	}
 	if len(result.DynamicWorkers) == 0 {
@@ -231,7 +234,10 @@ func effectiveWorkerFromOverride(result diverge.ApplyHCLOverrideResult, rec *nod
 	}
 	for i := range result.DynamicWorkers {
 		if result.DynamicWorkers[i].Name == key {
-			worker := result.DynamicWorkers[i].Config
+			worker, ok := result.DynamicWorkers[i].Config.(workerspec.Config)
+			if !ok {
+				return nil, fmt.Errorf("node override for %s produced an unsupported worker configuration %T", nodeAddrFor(rec), result.DynamicWorkers[i].Config)
+			}
 			return &worker, nil
 		}
 	}
