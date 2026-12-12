@@ -11,7 +11,6 @@ import (
 	"unicode"
 
 	"github.com/lonegunmanb/sofa/nib/sched"
-
 )
 
 const (

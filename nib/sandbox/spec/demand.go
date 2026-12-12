@@ -4,7 +4,6 @@ import (
 	"strings"
 
 	"github.com/lonegunmanb/sofa/nib/sched"
-
 )
 
 // SchedulerDemand is the flattened multi-dimensional resource demand a sandbox places on the
