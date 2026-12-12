@@ -14,10 +14,10 @@ import (
 )
 
 const (
-	NVIDIACDIKind = nibsysinfo.NVIDIACDIKind
-	NestedVirtAuto = nibsysinfo.NestedVirtAuto
+	NVIDIACDIKind   = nibsysinfo.NVIDIACDIKind
+	NestedVirtAuto  = nibsysinfo.NestedVirtAuto
 	NestedVirtFalse = nibsysinfo.NestedVirtFalse
-	NestedVirtTrue = nibsysinfo.NestedVirtTrue
+	NestedVirtTrue  = nibsysinfo.NestedVirtTrue
 )
 
 var (
@@ -25,19 +25,19 @@ var (
 )
 
 type (
-	CDIOptions = nibsysinfo.CDIOptions
-	Capacity = nibsysinfo.Capacity
-	ContainerVMProbe = nibsysinfo.ContainerVMProbe
+	CDIOptions          = nibsysinfo.CDIOptions
+	Capacity            = nibsysinfo.Capacity
+	ContainerVMProbe    = nibsysinfo.ContainerVMProbe
 	DockerRuntimeReader = nibsysinfo.DockerRuntimeReader
-	GPUCommandRunner = nibsysinfo.GPUCommandRunner
-	GPUProbeOptions = nibsysinfo.GPUProbeOptions
-	HostInfo = nibsysinfo.HostInfo
-	HostReader = nibsysinfo.HostReader
-	IPReader = nibsysinfo.IPReader
-	NestedVirtMode = nibsysinfo.NestedVirtMode
-	ProbeOptions = nibsysinfo.ProbeOptions
-	ReserveOptions = nibsysinfo.ReserveOptions
-	VirtReader = nibsysinfo.VirtReader
+	GPUCommandRunner    = nibsysinfo.GPUCommandRunner
+	GPUProbeOptions     = nibsysinfo.GPUProbeOptions
+	HostInfo            = nibsysinfo.HostInfo
+	HostReader          = nibsysinfo.HostReader
+	IPReader            = nibsysinfo.IPReader
+	NestedVirtMode      = nibsysinfo.NestedVirtMode
+	ProbeOptions        = nibsysinfo.ProbeOptions
+	ReserveOptions      = nibsysinfo.ReserveOptions
+	VirtReader          = nibsysinfo.VirtReader
 )
 
 func ComputeCapacity(p0 HostInfo, p1 ReserveOptions) (Capacity, error) {
@@ -95,4 +95,3 @@ func ValidateCPUReserve(p0 int64, p1 string) error {
 func ValidateReserveLiterals(p0 ReserveOptions) error {
 	return nibsysinfo.ValidateReserveLiterals(p0)
 }
-

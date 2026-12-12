@@ -12,10 +12,10 @@ import (
 
 const (
 	DefaultFloorMemoryBytes = nibsched.DefaultFloorMemoryBytes
-	DefaultFloorMilliCPU = nibsched.DefaultFloorMilliCPU
+	DefaultFloorMilliCPU    = nibsched.DefaultFloorMilliCPU
 	GPUSoftAvoidancePenalty = nibsched.GPUSoftAvoidancePenalty
-	ScoringBinPack = nibsched.ScoringBinPack
-	ScoringSpread = nibsched.ScoringSpread
+	ScoringBinPack          = nibsched.ScoringBinPack
+	ScoringSpread           = nibsched.ScoringSpread
 )
 
 var (
@@ -23,18 +23,18 @@ var (
 )
 
 type (
-	Affinity = nibsched.Affinity
-	CPUSet = nibsched.CPUSet
-	Constraint = nibsched.Constraint
-	DeviceAccounter = nibsched.DeviceAccounter
+	Affinity         = nibsched.Affinity
+	CPUSet           = nibsched.CPUSet
+	Constraint       = nibsched.Constraint
+	DeviceAccounter  = nibsched.DeviceAccounter
 	DeviceAssignment = nibsched.DeviceAssignment
-	DeviceInstance = nibsched.DeviceInstance
-	NodeCandidate = nibsched.NodeCandidate
-	NodeDeviceGroup = nibsched.NodeDeviceGroup
-	RequestedDevice = nibsched.RequestedDevice
-	ResourceRequest = nibsched.ResourceRequest
-	ResourceTuple = nibsched.ResourceTuple
-	ScoringStrategy = nibsched.ScoringStrategy
+	DeviceInstance   = nibsched.DeviceInstance
+	NodeCandidate    = nibsched.NodeCandidate
+	NodeDeviceGroup  = nibsched.NodeDeviceGroup
+	RequestedDevice  = nibsched.RequestedDevice
+	ResourceRequest  = nibsched.ResourceRequest
+	ResourceTuple    = nibsched.ResourceTuple
+	ScoringStrategy  = nibsched.ScoringStrategy
 )
 
 func AllocsFit(p0 ResourceTuple, p1 ResourceTuple, p2 ResourceTuple) bool {
@@ -81,4 +81,3 @@ func SelectCandidate(p0 ResourceRequest, p1 []NodeCandidate, p2 ScoringStrategy)
 	r0, r1 := nibsched.SelectCandidate(p0, p1, p2)
 	return r0, r1
 }
-
