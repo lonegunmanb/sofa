@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -398,4 +398,42 @@ func TestRunQCPhaseCloseErrorKeepsVerdict(t *testing.T) {
 	assert.Equal(t, "pass", res.Verdict.Decision)
 	require.Len(t, rec.warnings(), 1)
 	assert.Contains(t, rec.warnings()[0].Text, "session close failed")
+}
+
+// closeTestQCLedger is the minimal ledger used by RunQCPhase tests that omit an
+// explicit QCSessionConfig.Ledger.
+type closeTestQCLedger struct{}
+
+func (closeTestQCLedger) Criteria() map[string]string { return nil }
+func (closeTestQCLedger) SetCurrentRound(int)         {}
+func (closeTestQCLedger) OpenIssues([]QCIssueInput) ([]QCIssue, error) {
+	return nil, nil
+}
+func (closeTestQCLedger) ResolveIssues([]string, string) ([]QCIssue, error) {
+	return nil, nil
+}
+func (closeTestQCLedger) SubmitVerdict(decision, summary string) (QCVerdict, error) {
+	switch decision {
+	case "pass":
+	case "revise":
+		return QCVerdict{}, errors.New("cannot submit revise verdict with 0 open blocker issues")
+	default:
+		return QCVerdict{}, errors.New(`decision must be "pass" or "revise"`)
+	}
+	return QCVerdict{Decision: decision, Summary: summary}, nil
+}
+func (closeTestQCLedger) OpenIssuesSnapshot() []QCIssue        { return nil }
+func (closeTestQCLedger) OpenBlockerIssuesSnapshot() []QCIssue { return nil }
+func (closeTestQCLedger) AllIssues() []QCIssue                 { return nil }
+func (closeTestQCLedger) DowngradeIssue(string, string) (QCIssue, error) {
+	return QCIssue{}, nil
+}
+func (closeTestQCLedger) AppendNegotiation(string, QCNegotiationEntry) error { return nil }
+func (closeTestQCLedger) Snapshot() ([]byte, error)                          { return nil, nil }
+func (closeTestQCLedger) Restore([]byte) error                               { return nil }
+
+func init() {
+	RegisterQCLedgerFactory(func(map[string]string) (QCLedger, error) {
+		return closeTestQCLedger{}, nil
+	})
 }

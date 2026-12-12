@@ -6,17 +6,11 @@ import (
 	"strings"
 
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/harness/runtime"
+	nibsession "github.com/lonegunmanb/sofa/nib/session"
 )
 
 const ToolSofaGitignore = "sofa_gitignore"
-
-// GitignoreHost reads and edits the workspace `.gitignore` on the host side. *git.CLIAdapter
-// implements it (see git.CLIAdapter.ReadGitignore / UpdateGitignore); tests inject a fake.
-type GitignoreHost interface {
-	ReadGitignore(ctx context.Context, workspaceDir string) (git.GitignoreReadResult, error)
-	UpdateGitignore(ctx context.Context, workspaceDir, action string, patterns []string) (git.GitignoreUpdateResult, error)
-}
 
 // gitignoreMountable reports whether sofa_gitignore is available for this session. It is a Work
 // tool: a read-only QC audit must never be able to widen or narrow the workspace ignore rules it is
@@ -25,11 +19,11 @@ func gitignoreMountable(opts WorkProtocolOptions) bool {
 	if opts.GitignoreHost == nil || strings.TrimSpace(opts.GitignoreWorkspaceDir) == "" {
 		return false
 	}
-	return !isReadOnlyQCSessionRole(opts.SessionRole)
+	return !nibsession.IsReadOnlyQCSessionRole(opts.SessionRole)
 }
 
 func gitignoreSchemaJSON() []byte {
-	return mustMarshalSchema(map[string]any{
+	return nibsession.MustMarshalSchema(map[string]any{
 		"type":                 "object",
 		"additionalProperties": false,
 		"required":             []string{"action"},
@@ -53,8 +47,8 @@ func gitignoreSchemaJSON() []byte {
 // the edit tool, so the host can still detect direct tampering by comparing SHA-256 digests.
 func gitignoreHandler(opts WorkProtocolOptions) runtime.ToolHandler {
 	return func(ctx context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
-		if isReadOnlyQCSessionRole(opts.SessionRole) {
-			return modelProtocolRejection(fmt.Sprintf("%s is forbidden in read-only QC sessions", ToolSofaGitignore)), nil
+		if nibsession.IsReadOnlyQCSessionRole(opts.SessionRole) {
+			return nibsession.ModelProtocolRejection(fmt.Sprintf("%s is forbidden in read-only QC sessions", ToolSofaGitignore)), nil
 		}
 		if opts.GitignoreHost == nil || strings.TrimSpace(opts.GitignoreWorkspaceDir) == "" {
 			return runtime.ToolOutput{
@@ -68,8 +62,8 @@ func gitignoreHandler(opts WorkProtocolOptions) runtime.ToolHandler {
 			Action   string   `json:"action"`
 			Patterns []string `json:"patterns"`
 		}
-		if err := decodeStrictJSONObject(call.ArgumentsJSON, &req); err != nil {
-			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ToolSofaGitignore, err)), nil
+		if err := nibsession.DecodeStrictJSONObject(call.ArgumentsJSON, &req); err != nil {
+			return nibsession.ModelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ToolSofaGitignore, err)), nil
 		}
 		action := strings.ToLower(strings.TrimSpace(req.Action))
 		switch action {
@@ -78,7 +72,7 @@ func gitignoreHandler(opts WorkProtocolOptions) runtime.ToolHandler {
 			if err != nil {
 				return gitignoreFailure(action, err), nil
 			}
-			return modelAcceptedJSON(map[string]any{
+			return nibsession.ModelAcceptedJSON(map[string]any{
 				"accepted": true,
 				"action":   action,
 				"path":     result.Path,
@@ -91,7 +85,7 @@ func gitignoreHandler(opts WorkProtocolOptions) runtime.ToolHandler {
 			if err != nil {
 				return gitignoreFailure(action, err), nil
 			}
-			return modelAcceptedJSON(map[string]any{
+			return nibsession.ModelAcceptedJSON(map[string]any{
 				"accepted": true,
 				"action":   action,
 				"path":     result.Path,
@@ -104,7 +98,7 @@ func gitignoreHandler(opts WorkProtocolOptions) runtime.ToolHandler {
 				"trusted":  result.Trusted,
 			}), nil
 		default:
-			return modelProtocolRejection(fmt.Sprintf("invalid %s action %q: expected read, add, or remove", ToolSofaGitignore, req.Action)), nil
+			return nibsession.ModelProtocolRejection(fmt.Sprintf("invalid %s action %q: expected read, add, or remove", ToolSofaGitignore, req.Action)), nil
 		}
 	}
 }

@@ -2,12 +2,12 @@ package spec
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
+	nibspec "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -22,20 +22,10 @@ var (
 	}
 )
 
-type FallbackConfig struct {
-	Name       string
-	On         []string
-	Target     string
-	MaxReworks int
-	Artifacts  []string
-}
-
-func (f FallbackConfig) Clone() FallbackConfig {
-	cloned := f
-	cloned.On = slices.Clone(f.On)
-	cloned.Artifacts = slices.Clone(f.Artifacts)
-	return cloned
-}
+// FallbackConfig is a real alias onto the generic nib fallback DTO.
+//
+// Deprecated: use nib/spec.FallbackConfig instead.
+type FallbackConfig = nibspec.FallbackConfig
 
 // ParseFallbackTargetExpr parses a fallback target expression into a worker block
 // or worker for_each instance address (e.g. "worker.tasks" or "worker.matrix[linux]").
