@@ -28,7 +28,8 @@ const defaultPingTimeout = 2 * time.Second
 
 // Options configures ProcessRegistryActor timeouts, clocks, and Dapr boundaries.
 //
-// The field set intentionally matches the legacy internal/actor/registry.Options,
+// The field set intentionally matches the transitional
+// internal/actor/registry.Options alias,
 // so every host cuts over by changing only the constructor it calls.
 type Options struct {
 	ClientProvider    func() daprclient.Client

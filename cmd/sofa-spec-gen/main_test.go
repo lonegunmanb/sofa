@@ -580,3 +580,51 @@ func TestResolveActorGoPackageIgnoresForeignInterfaceFile(t *testing.T) {
 	require.NoError(t, err, "another actor's shared interface file must not make the package ambiguous")
 	assert.Equal(t, cutover, dir)
 }
+
+// TestResolveActorGoPackageFindsNibGenTree proves the drift gate also resolves an
+// actor whose generated package moved into nib/actor/gen/<name>, and that the
+// emitted package never imports internal/: nibboundary forbids it, so a stale
+// internal/ import would break the build of the extracted actor.
+func TestResolveActorGoPackageFindsNibGenTree(t *testing.T) {
+	root := t.TempDir()
+	units := parseUnits(t, filepath.Join("..", "..", "internal", "specgen", "testdata", "tlarange"))
+	pkg := units[0].ir.Package
+
+	// The DTO package sits next to the generated one and holds no generated
+	// file, so it must never be mistaken for the actor's generated package.
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "nib", "actor", pkg), 0o755))
+
+	nibDir := filepath.Join(root, "nib", "actor", "gen", pkg)
+	require.NoError(t, os.MkdirAll(nibDir, 0o755))
+	overrides := nibModuleImports(root, nibDir)
+	require.NotNil(t, overrides, "a package under nib/ must use the nib runtime imports")
+	files, err := specgen.GenerateGo(units[0].ir, specgen.GoGenOptions{Package: pkg, ModuleImports: overrides})
+	require.NoError(t, err)
+	writeGeneratedFiles(t, nibDir, files)
+
+	outputs, err := buildGoBackends(root, units, "", false, true)
+	require.NoError(t, err)
+	require.Len(t, outputs, 1)
+	assert.Equal(t, nibDir, outputs[0].dir, "the extracted package must be the one the drift gate resolves")
+	wantRel := make([]string, 0, len(outputs[0].rel))
+	for _, name := range sortedKeys(files) {
+		wantRel = append(wantRel, "nib/actor/gen/"+pkg+"/"+name)
+	}
+	assert.Equal(t, wantRel, outputs[0].rel, "the ledger must record the extracted paths")
+
+	for name, body := range outputs[0].files {
+		assert.NotContains(t, string(body), "github.com/lonegunmanb/sofa/internal/",
+			"%s must only reference the nib runtime", name)
+	}
+	assert.Nil(t, nibModuleImports(root, filepath.Join(root, "internal", "actor", pkg)),
+		"a legacy package keeps the internal/ imports it has always emitted")
+
+	// A leftover copy in the internal tree makes the resolution ambiguous: the
+	// gate must fail closed instead of gating whichever tree it saw first.
+	legacyDir := filepath.Join(root, "internal", "actor", "gen", pkg)
+	require.NoError(t, os.MkdirAll(legacyDir, 0o755))
+	writeGeneratedFiles(t, legacyDir, files)
+	_, err = buildGoBackends(root, units, "", false, true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "more than one package")
+}

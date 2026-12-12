@@ -13,7 +13,7 @@ import (
 
 	"github.com/dapr/go-sdk/actor"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
-	genregistry "github.com/lonegunmanb/sofa/nib/actor/registry/gen"
+	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	"github.com/lonegunmanb/sofa/nib/protocol"

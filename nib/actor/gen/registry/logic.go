@@ -10,7 +10,7 @@ import (
 )
 
 // RegistryDomain is the rich persisted decision core of the generated actor. It
-// is the same value the pure internal/actor/gen/registry/domain package reasons
+// is the same value the pure nib/actor/registry/domain package reasons
 // about, so the generated turn never touches leases or candidate scores itself.
 type RegistryDomain = registrydomain.State
 

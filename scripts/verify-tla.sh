@@ -11,8 +11,9 @@
 #      drifted from the committed proofs.lock.json (a hand-edited generated file
 #      must not escape TLC);
 #   1b. compares each actor's generated *.gen.go with its production package in
-#      internal/actor/<name>/ as well, and records those paths in the ledger so a
-#      Go-only change still selects the affected model;
+#      internal/actor/<name>/, internal/actor/gen/<name>/ or nib/actor/gen/<name>/
+#      as well, and records those paths in the ledger so a Go-only change still
+#      selects the affected model;
 #   2. verifies only the models whose fingerprint changed since the base ref
 #      (or all models with --force), walking the //sofa:compose interaction graph
 #      so a MergeActor change also re-verifies the cluster it participates in,

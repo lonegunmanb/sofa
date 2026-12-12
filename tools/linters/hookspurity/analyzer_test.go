@@ -196,6 +196,11 @@ import (
 	_ "github.com/lonegunmanb/sofa/internal/actorrt"
 	_ "github.com/lonegunmanb/sofa/internal/daprhost"
 	_ "github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	_ "github.com/lonegunmanb/sofa/nib/actor/relay"
+	_ "github.com/lonegunmanb/sofa/nib/actorrelay"
+	_ "github.com/lonegunmanb/sofa/nib/actorrt"
+	_ "github.com/lonegunmanb/sofa/nib/daprhost"
+	_ "github.com/lonegunmanb/sofa/nib/sched"
 	_ "golang.org/x/sync"
 	_ "golang.org/x/sync/errgroup"
 	_ "golang.org/x/syncplus"
@@ -239,6 +244,9 @@ import (
 		"github.com/lonegunmanb/sofa/internal/actor/relay": forbidden,
 		"github.com/lonegunmanb/sofa/internal/actorrt":     forbidden,
 		"github.com/lonegunmanb/sofa/internal/daprhost":    forbidden,
+		"github.com/lonegunmanb/sofa/nib/actor/relay":      forbidden,
+		"github.com/lonegunmanb/sofa/nib/actorrt":          forbidden,
+		"github.com/lonegunmanb/sofa/nib/daprhost":         forbidden,
 		"hash/maphash":  forbidden,
 		"io/fs":         forbidden,
 		"io/ioutil":     forbidden,
@@ -258,6 +266,8 @@ import (
 	allowed := []string{
 		"github.com/lonegunmanb/sofa/internal/actorrelay",
 		"github.com/lonegunmanb/sofa/internal/third_party/wontonsched",
+		"github.com/lonegunmanb/sofa/nib/actorrelay",
+		"github.com/lonegunmanb/sofa/nib/sched",
 		"golang.org/x/syncplus",
 		"log/slog",
 		"net/netip",
@@ -838,5 +848,43 @@ func Eval() {
 	got = runScratchAt(t, scratchOptions{pkgPath: genNotDomain, imp: importer.Default()}, src("domainish"))
 	if len(got) != 0 {
 		t.Fatalf("diagnostics = %v, want none for %s", got, genNotDomain)
+	}
+}
+
+// TestHooksPurity_NibDomainPackage proves the purity gate follows the domain
+// packages extracted into nib/actor/<name>/domain by Stage 12, so a migrated pure
+// core stays under HP001-HP005 exactly like its internal/ source.
+func TestHooksPurity_NibDomainPackage(t *testing.T) {
+	const body = `
+import "sync"
+
+func Eval() {
+	var mu sync.Mutex
+	_ = mu
+}
+`
+	src := func(pkgName string) string { return "package " + pkgName + "\n" + body }
+
+	const (
+		nibDomain    = "github.com/lonegunmanb/sofa/nib/actor/registry/domain"
+		nibNotDomain = "github.com/lonegunmanb/sofa/nib/actor/registry/domainish"
+		nibNoActor   = "github.com/lonegunmanb/sofa/nib/actorx/domain"
+	)
+
+	for _, path := range []string{nibDomain} {
+		got := runScratchAt(t, scratchOptions{pkgPath: path, imp: importer.Default()}, src("domain"))
+		if len(got) != 1 {
+			t.Fatalf("diagnostics = %v, want 1 HP001 for %s", got, path)
+		}
+		if !strings.HasPrefix(got[0].msg, "[HP001]") {
+			t.Fatalf("unexpected diagnostic %q", got[0].msg)
+		}
+	}
+
+	for _, path := range []string{nibNotDomain, nibNoActor} {
+		got := runScratchAt(t, scratchOptions{pkgPath: path, imp: importer.Default()}, src("domain"))
+		if len(got) != 0 {
+			t.Fatalf("diagnostics = %v, want none for %s", got, path)
+		}
 	}
 }

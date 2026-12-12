@@ -3,11 +3,11 @@
 //
 // Deprecated: every symbol below is a real Go type alias, constant re-export or
 // a plain function forward to the nib package. New code must import
-// github.com/lonegunmanb/sofa/nib/actor/registry/gen directly; slice 191 deletes this package.
+// github.com/lonegunmanb/sofa/nib/actor/gen/registry directly; slice 191 deletes this package.
 package registry
 
 import (
-	nib "github.com/lonegunmanb/sofa/nib/actor/registry/gen"
+	nib "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
 )
 
 const (

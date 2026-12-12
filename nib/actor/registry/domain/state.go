@@ -4,7 +4,7 @@
 // claim queue, the head-of-line drain reservation and the durable dead-owner
 // notice FIFO — and exposes total verdict transitions that never perform I/O.
 // The generated actor persists a State value as its domain payload and the
-// hand-written logic in internal/actor/gen/registry maps every verdict onto the
+// hand-written logic in nib/actor/gen/registry maps every verdict onto the
 // model-checked control projection.
 package domain
 
