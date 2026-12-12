@@ -479,7 +479,7 @@ func (m *Manager) waitForHTTPReady(ctx context.Context, url string, proc *manage
 	for {
 		select {
 		case <-proc.done:
-			return fmt.Errorf("process exited prematurely (%v)", proc.exitErr)
+			return fmt.Errorf("process exited prematurely: %w", proc.exitErr)
 		case <-waitCtx.Done():
 			if lastErr != nil {
 				return fmt.Errorf("timed out waiting for %s: %w", url, lastErr)
@@ -523,7 +523,7 @@ func (m *Manager) waitForActorPlacementReady(ctx context.Context, client daprcli
 	for {
 		select {
 		case <-proc.done:
-			return fmt.Errorf("daprd exited prematurely (%v)", proc.exitErr)
+			return fmt.Errorf("daprd exited prematurely: %w", proc.exitErr)
 		case <-waitCtx.Done():
 			if lastErr != nil {
 				return fmt.Errorf("timed out waiting for actor runtime placement (%s): %w", lastState, lastErr)
@@ -617,7 +617,8 @@ func reserveLoopbackPorts(count int) ([]int, error) {
 	}
 
 	for i := 0; i < count; i++ {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		var lc net.ListenConfig
+		ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 		if err != nil {
 			closeAll()
 			return nil, err
@@ -648,7 +649,7 @@ func buildIsolatedEnv(base []string, overrides map[string]string) []string {
 }
 
 func startManagedProcess(bin string, args []string, env []string) (*managedProc, error) {
-	cmd := exec.Command(bin, args...)
+	cmd := exec.CommandContext(context.Background(), bin, args...)
 	if env != nil {
 		cmd.Env = env
 	}

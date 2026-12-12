@@ -76,6 +76,7 @@ func (t *MCPResourceTool) Handler() harnessruntime.ToolHandler {
 		rawVal, err := parseSingleJSONValue(string(bytes.TrimSpace(call.ArgumentsJSON)))
 		if err != nil || len(rawVal) == 0 || rawVal[0] != '{' {
 			msg := fmt.Sprintf("invalid %s arguments: expected JSON object", MCPResourceToolName)
+			//nolint:nilerr // a bad invocation is returned as a structured tool-failure result, not an RPC error
 			return harnessruntime.ToolOutput{
 				ResultType:       harnessruntime.HostToolResultFailure,
 				TextResultForLLM: msg,

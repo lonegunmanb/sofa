@@ -49,7 +49,7 @@ func TestToolOutputObserverRoundTrip(t *testing.T) {
 
 	_, _, ok = ToolOutputObserverFromContext(context.Background())
 	assert.False(t, ok)
-	assert.NotPanics(t, func() { _ = WithToolOutputObserver(nil, "call-2", nil) })
+	assert.NotPanics(t, func() { _ = WithToolOutputObserver(nil, "call-2", nil) }) //nolint:staticcheck // nil context is the contract under test
 }
 
 func TestLineStreamerEmitsBufferedLinesThenFlushes(t *testing.T) {

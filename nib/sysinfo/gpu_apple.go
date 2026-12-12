@@ -35,7 +35,7 @@ func ProbeAppleGPU(ctx context.Context, opts GPUProbeOptions) ([]sched.NodeDevic
 
 	profileOut, err := runner.CombinedOutput(ctx, appleSystemProfiler, "SPDisplaysDataType", "-json")
 	if err != nil {
-		return nil, nil
+		return nil, nil //nolint:nilerr // a failed probe intentionally degrades to no devices, never a fabricated one
 	}
 	model, ok := parseAppleGPUModel(profileOut)
 	if !ok {
@@ -44,7 +44,7 @@ func ProbeAppleGPU(ctx context.Context, opts GPUProbeOptions) ([]sched.NodeDevic
 
 	memOut, err := runner.CombinedOutput(ctx, appleSysctl, "-n", "hw.memsize")
 	if err != nil {
-		return nil, nil
+		return nil, nil //nolint:nilerr // a failed probe intentionally degrades to no devices, never a fabricated one
 	}
 	memoryBytes, ok := parseAppleMemoryBytes(memOut)
 	if !ok {

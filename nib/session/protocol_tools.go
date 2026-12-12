@@ -849,7 +849,7 @@ func qcRespondReviewHandler(
 
 		snapshot, err := ledger.Snapshot()
 		if err != nil {
-			return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil
+			return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil //nolint:nilerr // ledger failure is surfaced to the model as a tool result, not an RPC error
 		}
 		accepted := make([]string, 0, len(req.Decisions))
 		disputed := make([]string, 0, len(req.Decisions))
@@ -864,7 +864,7 @@ func qcRespondReviewHandler(
 				Rationale: rationale,
 			}); err != nil {
 				_ = ledger.Restore(snapshot)
-				return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil
+				return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil //nolint:nilerr // ledger failure is surfaced to the model as a tool result, not an RPC error
 			}
 			switch action {
 			case "accept":
@@ -920,7 +920,7 @@ func qcResolveDisputesHandler(
 
 		snapshot, err := ledger.Snapshot()
 		if err != nil {
-			return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil
+			return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil //nolint:nilerr // ledger failure is surfaced to the model as a tool result, not an RPC error
 		}
 		ledger.SetCurrentRound(round)
 		upheld := make([]string, 0, len(req.Rulings))
@@ -934,7 +934,7 @@ func qcResolveDisputesHandler(
 			case "withdraw":
 				if _, err := ledger.ResolveIssues([]string{id}, "withdrawn during negotiation: "+rationale); err != nil {
 					_ = ledger.Restore(snapshot)
-					return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil
+					return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil //nolint:nilerr // ledger failure is surfaced to the model as a tool result, not an RPC error
 				}
 				if err := ledger.AppendNegotiation(id, QCNegotiationEntry{
 					Round:     round,
@@ -943,13 +943,13 @@ func qcResolveDisputesHandler(
 					Rationale: rationale,
 				}); err != nil {
 					_ = ledger.Restore(snapshot)
-					return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil
+					return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil //nolint:nilerr // ledger failure is surfaced to the model as a tool result, not an RPC error
 				}
 				withdrawn = append(withdrawn, id)
 			case "downgrade":
 				if _, err := ledger.DowngradeIssue(id, rationale); err != nil {
 					_ = ledger.Restore(snapshot)
-					return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil
+					return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil //nolint:nilerr // ledger failure is surfaced to the model as a tool result, not an RPC error
 				}
 				downgraded = append(downgraded, id)
 			case "uphold":
@@ -960,7 +960,7 @@ func qcResolveDisputesHandler(
 					Rationale: rationale,
 				}); err != nil {
 					_ = ledger.Restore(snapshot)
-					return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil
+					return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil //nolint:nilerr // ledger failure is surfaced to the model as a tool result, not an RPC error
 				}
 				upheld = append(upheld, id)
 			}

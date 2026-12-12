@@ -130,7 +130,7 @@ func runTurnWithTestGuard(
 	sess runtime.Session,
 	prompt string,
 	opts WatchdogTurnOptions,
-) (runtime.TurnSummary, error, time.Duration) {
+) (runtime.TurnSummary, time.Duration, error) {
 	t.Helper()
 
 	out := make(chan watchdogTurnOutcome, 1)
@@ -142,10 +142,10 @@ func runTurnWithTestGuard(
 
 	select {
 	case res := <-out:
-		return res.summary, res.err, time.Since(start)
+		return res.summary, time.Since(start), res.err
 	case <-time.After(5 * time.Second):
 		t.Fatal("RunTurnWithRetryAndWatchdog did not return within 5s: the watchdog never cancelled the stalled turn context")
-		return runtime.TurnSummary{}, nil, 0
+		return runtime.TurnSummary{}, 0, nil
 	}
 }
 
@@ -189,7 +189,7 @@ func TestWatchdog_CancelsTurnCtxWhenAbortIgnoresStall(t *testing.T) {
 		abortFn: func(context.Context) error { return errors.New("abort rpc timeout") },
 	}
 
-	summary, err, elapsed := runTurnWithTestGuard(t, context.Background(), exec, sess, "start", WatchdogTurnOptions{
+	summary, elapsed, err := runTurnWithTestGuard(t, context.Background(), exec, sess, "start", WatchdogTurnOptions{
 		StallTimeout:     30 * time.Millisecond,
 		CheckInterval:    5 * time.Millisecond,
 		AbortGracePeriod: 20 * time.Millisecond,
@@ -233,7 +233,7 @@ func TestWatchdog_GracefulAbortReturnsBeforeHardCancel(t *testing.T) {
 		},
 	}
 
-	summary, err, elapsed := runTurnWithTestGuard(t, context.Background(), exec, sess, "start", WatchdogTurnOptions{
+	summary, elapsed, err := runTurnWithTestGuard(t, context.Background(), exec, sess, "start", WatchdogTurnOptions{
 		StallTimeout:     20 * time.Millisecond,
 		CheckInterval:    5 * time.Millisecond,
 		AbortGracePeriod: grace,
@@ -287,7 +287,7 @@ func TestWatchdog_TurnContextLiveThroughAbortAndUntilGrace(t *testing.T) {
 		},
 	}
 
-	summary, err, _ := runTurnWithTestGuard(t, context.Background(), exec, sess, "start", WatchdogTurnOptions{
+	summary, _, err := runTurnWithTestGuard(t, context.Background(), exec, sess, "start", WatchdogTurnOptions{
 		StallTimeout:     20 * time.Millisecond,
 		CheckInterval:    5 * time.Millisecond,
 		AbortGracePeriod: grace,
@@ -326,7 +326,7 @@ func TestWatchdog_CompletionBeforeGraceExpiryIsNotCancelled(t *testing.T) {
 		abortFn: func(context.Context) error { return errors.New("abort rpc timeout") },
 	}
 
-	summary, err, elapsed := runTurnWithTestGuard(t, context.Background(), exec, sess, "start", WatchdogTurnOptions{
+	summary, elapsed, err := runTurnWithTestGuard(t, context.Background(), exec, sess, "start", WatchdogTurnOptions{
 		StallTimeout:     20 * time.Millisecond,
 		CheckInterval:    5 * time.Millisecond,
 		AbortGracePeriod: grace,
@@ -357,7 +357,7 @@ func TestWatchdog_StallRecoveryRequiresLifecycleBudget(t *testing.T) {
 		abortFn: func(context.Context) error { return errors.New("abort rpc timeout") },
 	}
 
-	_, err, elapsed := runTurnWithTestGuard(t, context.Background(), exec, sess, "start", WatchdogTurnOptions{
+	_, elapsed, err := runTurnWithTestGuard(t, context.Background(), exec, sess, "start", WatchdogTurnOptions{
 		StallTimeout:     20 * time.Millisecond,
 		CheckInterval:    5 * time.Millisecond,
 		AbortGracePeriod: 20 * time.Millisecond,
@@ -392,7 +392,7 @@ func TestWatchdog_GraceBudgetIsSharedWithAbort(t *testing.T) {
 		},
 	}
 
-	summary, err, elapsed := runTurnWithTestGuard(t, context.Background(), exec, sess, "start", WatchdogTurnOptions{
+	summary, elapsed, err := runTurnWithTestGuard(t, context.Background(), exec, sess, "start", WatchdogTurnOptions{
 		StallTimeout:     20 * time.Millisecond,
 		CheckInterval:    5 * time.Millisecond,
 		AbortGracePeriod: grace,
@@ -431,7 +431,7 @@ func TestWatchdog_AbortDeadlineCappedAtFiveSeconds(t *testing.T) {
 		},
 	}
 
-	summary, err, elapsed := runTurnWithTestGuard(t, context.Background(), exec, sess, "start", WatchdogTurnOptions{
+	summary, elapsed, err := runTurnWithTestGuard(t, context.Background(), exec, sess, "start", WatchdogTurnOptions{
 		StallTimeout:     20 * time.Millisecond,
 		CheckInterval:    5 * time.Millisecond,
 		AbortGracePeriod: grace,
@@ -467,7 +467,7 @@ func TestWatchdog_DefaultAbortGracePeriodIsTwoSeconds(t *testing.T) {
 		},
 	}
 
-	summary, err, _ := runTurnWithTestGuard(t, context.Background(), exec, sess, "start", WatchdogTurnOptions{
+	summary, _, err := runTurnWithTestGuard(t, context.Background(), exec, sess, "start", WatchdogTurnOptions{
 		StallTimeout:  20 * time.Millisecond,
 		CheckInterval: 5 * time.Millisecond,
 	})
@@ -491,7 +491,7 @@ func TestWatchdog_DisabledWatchdogReleasesTurnContext(t *testing.T) {
 		},
 	}
 
-	summary, err, elapsed := runTurnWithTestGuard(t, context.Background(), exec, sess, "hi", WatchdogTurnOptions{})
+	summary, elapsed, err := runTurnWithTestGuard(t, context.Background(), exec, sess, "hi", WatchdogTurnOptions{})
 
 	require.NoError(t, err)
 	assert.Equal(t, "no watchdog", summary.FinalContent, "a disabled watchdog must never cancel a running turn")
@@ -527,7 +527,7 @@ func TestWatchdog_ParentCancelInsideGraceWindow(t *testing.T) {
 		cancel()
 	}()
 
-	_, err, elapsed := runTurnWithTestGuard(t, ctx, exec, sess, "start", WatchdogTurnOptions{
+	_, elapsed, err := runTurnWithTestGuard(t, ctx, exec, sess, "start", WatchdogTurnOptions{
 		StallTimeout:     20 * time.Millisecond,
 		CheckInterval:    5 * time.Millisecond,
 		AbortGracePeriod: 2 * time.Second,
@@ -562,7 +562,7 @@ func TestWatchdog_ParentContextCancelDoesNotResume(t *testing.T) {
 		cancel()
 	}()
 
-	_, err, elapsed := runTurnWithTestGuard(t, ctx, exec, sess, "start", WatchdogTurnOptions{
+	_, elapsed, err := runTurnWithTestGuard(t, ctx, exec, sess, "start", WatchdogTurnOptions{
 		StallTimeout:     5 * time.Second,
 		CheckInterval:    10 * time.Millisecond,
 		AbortGracePeriod: 50 * time.Millisecond,

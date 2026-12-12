@@ -985,10 +985,10 @@ func computeBundleSHA256(entries []archiveEntry) string {
 		h.Write([]byte(entry.name))
 		h.Write([]byte{0})
 		if entry.isDir {
-			fmt.Fprintf(h, "D\x00%04o\x00", archiveDirMode.Perm())
+			_, _ = fmt.Fprintf(h, "D\x00%04o\x00", archiveDirMode.Perm())
 			continue
 		}
-		fmt.Fprintf(h, "F\x00%04o\x00%d\x00", normalizeArchiveFileMode(entry.mode), len(entry.data))
+		_, _ = fmt.Fprintf(h, "F\x00%04o\x00%d\x00", normalizeArchiveFileMode(entry.mode), len(entry.data))
 		h.Write(entry.data)
 		h.Write([]byte{0})
 	}

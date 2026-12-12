@@ -177,7 +177,10 @@ func (r *RetryExecutor) RunTurnWithRetryAndWatchdog(
 				}
 			}
 			if stallRecoveries >= r.Policy.LifecycleRetries {
-				return runtime.TurnSummary{}, fmt.Errorf("%w (%d/%d): %v", ErrStallRecoveryExhausted, stallRecoveries, r.Policy.LifecycleRetries, err)
+				if err != nil {
+					return runtime.TurnSummary{}, fmt.Errorf("%w (%d/%d): %w", ErrStallRecoveryExhausted, stallRecoveries, r.Policy.LifecycleRetries, err)
+				}
+				return runtime.TurnSummary{}, fmt.Errorf("%w (%d/%d)", ErrStallRecoveryExhausted, stallRecoveries, r.Policy.LifecycleRetries)
 			}
 			stallRecoveries++
 			resumed, resumeErr := r.resumeWithRetry(ctx, currentSession, opts)

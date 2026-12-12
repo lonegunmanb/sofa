@@ -19,7 +19,9 @@ type miniBackend struct {
 func (b *miniBackend) ListRuns(ctx context.Context, req *run.ListRunsReq) (*run.ListRunsResp, error) {
 	st, err := b.GetRunState(ctx, b.runActor.ID())
 	if err != nil || st == nil || st.RunID == "" {
-		return &run.ListRunsResp{}, nil
+		// The example run either does not exist yet or was read before StartRun; both are a
+		// legitimate empty listing rather than an API failure.
+		return &run.ListRunsResp{}, nil //nolint:nilerr // empty listing is the intended graceful fallback
 	}
 	if req != nil && req.Status != "" && req.Status != st.Status {
 		return &run.ListRunsResp{}, nil

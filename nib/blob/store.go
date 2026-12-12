@@ -100,7 +100,7 @@ func IsValidSHA256Hex(digest string) bool {
 	}
 	for i := 0; i < len(digest); i++ {
 		c := digest[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}

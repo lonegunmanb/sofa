@@ -31,7 +31,7 @@ func TestSecretRedactorContextRoundTrip(t *testing.T) {
 	ctx = executor.WithSecretRedactor(ctx, redactor)
 	require.Same(t, redactor, executor.SecretRedactorFromContext(ctx))
 
-	assert.Nil(t, executor.SecretRedactorFromContext(nil), "a nil context is safe")
+	assert.Nil(t, executor.SecretRedactorFromContext(nil), "a nil context is safe") //nolint:staticcheck // nil context is the contract under test
 }
 
 func TestWithSecretRedactorNilLeavesContextUntouched(t *testing.T) {
@@ -72,7 +72,7 @@ func TestTaskBlobStoreHelpersHandleNil(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "x", got.(fakeStore).tag)
 
-	store, ok := executor.TaskBlobStoreFromContext(nil)
+	store, ok := executor.TaskBlobStoreFromContext(nil) //nolint:staticcheck // nil context is the contract under test
 	assert.False(t, ok)
 	assert.Nil(t, store)
 }

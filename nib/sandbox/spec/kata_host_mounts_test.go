@@ -46,14 +46,6 @@ func fakeFileEntries(count int) []HostDirEntry {
 	return entries
 }
 
-func fakeDirEntries(count int) []HostDirEntry {
-	entries := make([]HostDirEntry, 0, count)
-	for index := 0; index < count; index++ {
-		entries = append(entries, HostDirEntry{Name: fmt.Sprintf("sub-%03d", index), IsDir: true})
-	}
-	return entries
-}
-
 func kataMountSpec(source, target string) MountSpec {
 	return MountSpec{Source: source, Target: target, ReadOnly: true}
 }

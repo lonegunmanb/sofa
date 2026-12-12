@@ -2323,8 +2323,6 @@ func (d *WorkerDaemon) handleCleanupRunInvocation(ctx context.Context, in *commo
 // TaskBlobURLMinterFunc is the injected factory signature for per-task URL minting.
 type TaskBlobURLMinterFunc = func(ctx context.Context, runID, nodeAddr string, epoch uint64) (presigned.URLMinter, error)
 
-type taskBlobStoreContextKey struct{}
-
 // taskBlobStore resolves the blob store for one task. The global store always wins so
 // explicitly configured compute planes keep the previous behaviour; otherwise a
 // credential-free presigned store is built from the URLs carried by the request plus an

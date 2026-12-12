@@ -1,6 +1,7 @@
 package gotool
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/build"
@@ -68,7 +69,7 @@ func AnalyzeWithDependencies(source string, dependencies []string) (Analysis, er
 		return Analysis{}, err
 	}
 	if !resolvesToStruct(typeDecls, inputSpec.Type, make(map[string]bool)) {
-		return Analysis{}, fmt.Errorf("Input must be a struct")
+		return Analysis{}, fmt.Errorf("Input must be a struct") //nolint:staticcheck // message text is asserted by internal/tool/gotool tests
 	}
 	if err := validateInvoke(file, contextAlias); err != nil {
 		return Analysis{}, err
@@ -136,7 +137,7 @@ func ValidateDependency(dependency string) error {
 		return fmt.Errorf("invalid dependency %q: module path must include a domain", dependency)
 	}
 	for _, r := range modulePath {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("._~/-", r)) {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && !strings.ContainsRune("._~/-", r) {
 			return fmt.Errorf("invalid dependency %q: invalid character in module path", dependency)
 		}
 	}
@@ -150,8 +151,8 @@ func ValidateDependency(dependency string) error {
 }
 
 func adjustParseErrorLines(err error) error {
-	errorList, ok := err.(scanner.ErrorList)
-	if !ok {
+	var errorList scanner.ErrorList
+	if !errors.As(err, &errorList) {
 		return err
 	}
 	adjusted := make(scanner.ErrorList, len(errorList))
@@ -354,25 +355,25 @@ func validateInvoke(file *ast.File, contextAlias string) error {
 		}
 	}
 	if invoke == nil {
-		return fmt.Errorf("Invoke must have signature func(context.Context, Input) (ToolResponse[Output], error)")
+		return fmt.Errorf("Invoke must have signature func(context.Context, Input) (ToolResponse[Output], error)") //nolint:staticcheck // message text is asserted by internal/tool/gotool tests
 	}
 	if invoke.Type.TypeParams != nil && invoke.Type.TypeParams.NumFields() > 0 {
-		return fmt.Errorf("Invoke must have signature func(context.Context, Input) (ToolResponse[Output], error)")
+		return fmt.Errorf("Invoke must have signature func(context.Context, Input) (ToolResponse[Output], error)") //nolint:staticcheck // message text is asserted by internal/tool/gotool tests
 	}
 	if hasVariadicParam(invoke.Type.Params) {
-		return fmt.Errorf("Invoke must have signature func(context.Context, Input) (ToolResponse[Output], error)")
+		return fmt.Errorf("Invoke must have signature func(context.Context, Input) (ToolResponse[Output], error)") //nolint:staticcheck // message text is asserted by internal/tool/gotool tests
 	}
 
 	params := expandFieldTypes(invoke.Type.Params)
 	results := expandFieldTypes(invoke.Type.Results)
 	if len(params) != 2 || len(results) != 2 || contextAlias == "" {
-		return fmt.Errorf("Invoke must have signature func(context.Context, Input) (ToolResponse[Output], error)")
+		return fmt.Errorf("Invoke must have signature func(context.Context, Input) (ToolResponse[Output], error)") //nolint:staticcheck // message text is asserted by internal/tool/gotool tests
 	}
 	if !isContextTypeExpr(params[0], contextAlias) || !isIdentExpr(params[1], "Input") || !isIdentExpr(results[1], "error") {
-		return fmt.Errorf("Invoke must have signature func(context.Context, Input) (ToolResponse[Output], error)")
+		return fmt.Errorf("Invoke must have signature func(context.Context, Input) (ToolResponse[Output], error)") //nolint:staticcheck // message text is asserted by internal/tool/gotool tests
 	}
 	if !isToolResponseOfOutput(results[0]) {
-		return fmt.Errorf("Invoke must return ToolResponse[Output]")
+		return fmt.Errorf("Invoke must return ToolResponse[Output]") //nolint:staticcheck // message text is asserted by internal/tool/gotool tests
 	}
 	return nil
 }
