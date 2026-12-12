@@ -5,7 +5,7 @@ import (
 	"errors"
 
 	daprclient "github.com/dapr/go-sdk/client"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
 )
 
 // daprAfterSlotManager routes after-chain slot claims to ProcessRegistryActor through Dapr. It is

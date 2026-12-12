@@ -30,6 +30,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	runsofahooks "github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	s3blob "github.com/lonegunmanb/sofa/internal/blob/s3"
@@ -38,7 +39,6 @@ import (
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/internal/server"
-	"github.com/lonegunmanb/sofa/internal/sofaorchestrator"
 	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	"github.com/lonegunmanb/sofa/internal/webui"
@@ -1008,8 +1008,8 @@ func registerControlPlaneActors(
 			BundleCacheRoot:    bundleCacheRoot,
 			GitAdapter:         gitAdapter,
 			TaskDispatcher:     wiring.taskDispatcher,
-			PublicationFactory: sofaorchestrator.NewPublicationControllerFactory(gitAdapter),
-			Hooks:              sofaorchestrator.SofaRunHooks{},
+			PublicationFactory: runsofahooks.NewPublicationControllerFactory(gitAdapter),
+			Hooks:              runsofahooks.SofaRunHooks{},
 		})
 	})
 }

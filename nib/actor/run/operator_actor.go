@@ -11,9 +11,9 @@ import (
 
 	"github.com/dapr/go-sdk/actor"
 	daprclient "github.com/dapr/go-sdk/client"
-	"github.com/lonegunmanb/sofa/internal/actor/relay"
-	"github.com/lonegunmanb/sofa/internal/daprhost"
-	"github.com/lonegunmanb/sofa/internal/protocol"
+	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	"github.com/lonegunmanb/sofa/nib/daprhost"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
 const operatorStateKey = "operator_actor_v1"

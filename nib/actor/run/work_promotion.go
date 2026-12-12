@@ -8,9 +8,9 @@ import (
 
 	"slices"
 
-	"github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/protocol"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
 	"github.com/lonegunmanb/sofa/nib/gitx"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 

@@ -25,30 +25,26 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
-	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
-	"github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/actor/relay"
-	"github.com/lonegunmanb/sofa/internal/applyeval"
-	"github.com/lonegunmanb/sofa/internal/artifact"
-	"github.com/lonegunmanb/sofa/internal/blob"
-	"github.com/lonegunmanb/sofa/internal/daprhost"
-	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
-	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
-	mcppkg "github.com/lonegunmanb/sofa/internal/mcp"
-	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
-	"github.com/lonegunmanb/sofa/internal/plan"
-	"github.com/lonegunmanb/sofa/internal/protocol"
-	"github.com/lonegunmanb/sofa/internal/provider"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	"github.com/lonegunmanb/sofa/internal/session"
-	corespec "github.com/lonegunmanb/sofa/internal/spec"
-	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
-	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	actorcfg "github.com/lonegunmanb/sofa/nib/actor/config"
 	"github.com/lonegunmanb/sofa/nib/actor/mergeapi"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/daprhost"
 	"github.com/lonegunmanb/sofa/nib/gitx"
+	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
+	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
+	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
+	"github.com/lonegunmanb/sofa/nib/plan"
+	"github.com/lonegunmanb/sofa/nib/protocol"
+	"github.com/lonegunmanb/sofa/nib/provider"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	"github.com/lonegunmanb/sofa/nib/session"
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
+	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/zclconf/go-cty/cty"
 	"golang.org/x/sync/errgroup"
@@ -1575,6 +1571,21 @@ func (a *RunActor) ensureArchiveLoaded(ctx context.Context, st persistedRunState
 	return loaded, nil
 }
 
+// SourceRecord is one resolved source declaration. It is exported so hosts and integration tests
+// can inspect the control plane's source resolution without reaching into actor state.
+type SourceRecord = sourceRecord
+
+// ResolvePlanSources resolves every source block of a plan through the configured config manager
+// and Git adapter. It is a thin exported delegate of the production startup path.
+func (a *RunActor) ResolvePlanSources(
+	ctx context.Context,
+	runID, namespace string,
+	runOverrides map[string]string,
+	root *plan.Plan,
+) (map[string]SourceRecord, []gitx.SourceRef, error) {
+	return a.resolvePlanSources(ctx, runID, namespace, runOverrides, root)
+}
+
 func (a *RunActor) resolvePlanSources(
 	ctx context.Context,
 	runID, namespace string,
@@ -2770,11 +2781,11 @@ func (a *RunActor) planReconcileActionsLocked(
 			res.mutated = true
 		}
 		if allDAGNodesSucceeded(st) {
-			evalCtx, err := buildScopeEvalContext(st, rootPlan, nil, "")
+			evalCtx, err := a.buildScopeEvalContext(st, rootPlan, nil, "")
 			if err != nil {
 				return res, err
 			}
-			outputs, err := evaluatePlanOutputsMap(rootPlan, evalCtx)
+			outputs, err := a.evaluatePlanOutputsMap(rootPlan, evalCtx)
 			if err != nil {
 				return res, err
 			}
@@ -2824,7 +2835,7 @@ func (a *RunActor) planReconcileActionsLocked(
 	a.reconcileAfterSlotLeasesLocked(st, &res)
 
 	// Evaluate top-level preserves & outputs when DAG nodes complete.
-	evalCtx, err := buildScopeEvalContext(st, rootPlan, nil, "")
+	evalCtx, err := a.buildScopeEvalContext(st, rootPlan, nil, "")
 	if err != nil {
 		return res, err
 	}
@@ -2833,7 +2844,7 @@ func (a *RunActor) planReconcileActionsLocked(
 	}
 
 	if allDAGNodesSucceeded(st) {
-		outputs, err := evaluatePlanOutputsMap(rootPlan, evalCtx)
+		outputs, err := a.evaluatePlanOutputsMap(rootPlan, evalCtx)
 		if err != nil {
 			return res, err
 		}
@@ -2901,14 +2912,14 @@ func (a *RunActor) reconcilePlanScopeLocked(
 		}
 	}
 
-	evalCtx, err := buildScopeEvalContext(st, currentPlan, parentPlans, modulePrefix)
+	evalCtx, err := a.buildScopeEvalContext(st, currentPlan, parentPlans, modulePrefix)
 	if err != nil {
 		return err
 	}
-	evalOpts := []applyeval.EvalOption{
-		applyeval.WithPlan(currentPlan),
-		applyeval.WithParentPlans(parentPlans...),
-		applyeval.WithBaseDir(bundleDirForPlan(loaded, currentPlan)),
+	evalScope := &EvalScope{
+		Plan:        currentPlan,
+		ParentPlans: parentPlans,
+		BaseDir:     bundleDirForPlan(loaded, currentPlan),
 	}
 
 	for _, n := range nodes {
@@ -2928,11 +2939,11 @@ func (a *RunActor) reconcilePlanScopeLocked(
 			if parallelBudget != nil && activeInModule >= *parallelBudget {
 				continue
 			}
-			mat, err := applyeval.EvalReadyWorker(evalCtx, n, evalOpts...)
+			mat, err := a.runHooks().EvalReadyWorker(ctx, EvalWorkerRequest{EvalCtx: evalCtx, Scope: evalScope, Node: n})
 			if err != nil {
 				return err
 			}
-			ready, err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, rec, mat, nil, res)
+			ready, err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalScope, n, rec, mat, nil, res)
 			if err != nil {
 				return err
 			}
@@ -2955,7 +2966,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				res.mutated = true
 			}
 			if !rec.DynamicExpanded {
-				items, err := applyeval.EvalDynamicWorkerList(evalCtx, n, workerspec.ResolveInheritedWorkerDefaults(evalCtx), evalOpts...)
+				items, err := a.runHooks().EvalDynamicWorkerList(ctx, EvalDynamicWorkerRequest{EvalCtx: evalCtx, Scope: evalScope, Node: n})
 				if err != nil {
 					return err
 				}
@@ -2987,7 +2998,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 					}
 					// Capture the instance `after` chain while the bound workers value is
 					// still in scope; it is armed once the instance completes.
-					if seedErr := seedExpandedInstanceChainLocked(evalCtx, n, k, st.Nodes[instCanon]); seedErr != nil {
+					if seedErr := a.seedExpandedInstanceChainLocked(evalCtx, n, k, st.Nodes[instCanon]); seedErr != nil {
 						return seedErr
 					}
 				}
@@ -3045,7 +3056,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 			}
 
 			dynLimit := dynamicWorkerDispatchLimit(n.Config, rec.Parallelism)
-			var dynConfigs map[string]workerspec.Config
+			var dynConfigs map[string]WorkerConfig
 			for _, k := range rec.DynamicKeys {
 				inst := st.Nodes[dynamicInstanceCanon(canon, k)]
 				if inst == nil || inst.Status != node.StatusPending {
@@ -3058,11 +3069,11 @@ func (a *RunActor) reconcilePlanScopeLocked(
 					break
 				}
 				if dynConfigs == nil {
-					items, err := applyeval.EvalDynamicWorkerList(evalCtx, n, workerspec.ResolveInheritedWorkerDefaults(evalCtx), evalOpts...)
+					items, err := a.runHooks().EvalDynamicWorkerList(ctx, EvalDynamicWorkerRequest{EvalCtx: evalCtx, Scope: evalScope, Node: n})
 					if err != nil {
 						return err
 					}
-					dynConfigs = make(map[string]workerspec.Config, len(items))
+					dynConfigs = make(map[string]WorkerConfig, len(items))
 					for _, item := range items {
 						dynConfigs[item.Name] = item.Config
 					}
@@ -3071,7 +3082,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				if !ok {
 					return fmt.Errorf("dynamic_worker %s: worker %q is missing from the evaluated workers list", canon, k)
 				}
-				ready, err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, inst, mat, nil, res)
+				ready, err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalScope, n, inst, mat, nil, res)
 				if err != nil {
 					return err
 				}
@@ -3090,7 +3101,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				continue
 			}
 			if !rec.DynamicExpanded {
-				ev, err := applyeval.EvalSerializedWorker(evalCtx, n, workerspec.ResolveInheritedWorkerDefaults(evalCtx), evalOpts...)
+				ev, err := a.runHooks().EvalSerializedWorker(ctx, EvalSerializedWorkerRequest{EvalCtx: evalCtx, Scope: evalScope, Node: n})
 				if err != nil {
 					return err
 				}
@@ -3162,7 +3173,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 					}
 					// Capture the instance `after` chain while the bound workers value is
 					// still in scope; it is armed once the instance completes.
-					if seedErr := seedExpandedInstanceChainLocked(evalCtx, n, k, st.Nodes[instCanon]); seedErr != nil {
+					if seedErr := a.seedExpandedInstanceChainLocked(evalCtx, n, k, st.Nodes[instCanon]); seedErr != nil {
 						return seedErr
 					}
 				}
@@ -3222,7 +3233,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 
 			// Strict sequential rolling chain: at most ONE slice may be dispatched per pass and
 			// slice idx+1 is never started before slice idx (including its after chain) succeeded.
-			var readyConfig *workerspec.Config
+			var readyConfig *WorkerConfig
 			for idx, k := range rec.DynamicKeys {
 				inst := st.Nodes[dynamicInstanceCanon(canon, k)]
 				if inst == nil {
@@ -3243,9 +3254,9 @@ func (a *RunActor) reconcilePlanScopeLocked(
 					// Materialize ONLY the ready slice: a later slice's deferred element
 					// expressions must never be evaluated before its predecessor published
 					// (§3.2 "materialize only the ready slice").
-					evaluated, unknown, evalErr := applyeval.EvalSerializedWorkerSlice(
-						evalCtx, n, k, workerspec.ResolveInheritedWorkerDefaults(evalCtx), evalOpts...,
-					)
+					evaluated, unknown, evalErr := a.runHooks().EvalSerializedWorkerSlice(ctx, EvalSerializedWorkerSliceRequest{
+						EvalCtx: evalCtx, Scope: evalScope, Node: n, Name: k,
+					})
 					if evalErr != nil {
 						return evalErr
 					}
@@ -3275,7 +3286,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				inst.RepoURL = locked.repoURL
 				inst.BasedSource = locked.ref
 				inst.BaseSHA = locked.sha
-				ready, err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, inst, mat, &locked, res)
+				ready, err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalScope, n, inst, mat, &locked, res)
 				if err != nil {
 					return err
 				}
@@ -3300,7 +3311,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 			if rec.Status == node.StatusSucceeded || rec.Status == node.StatusFailed {
 				continue
 			}
-			if err := a.reconcileMergeNodeLocked(ctx, st, loaded, currentPlan, parentPlans, modulePrefix, nodeByLocal, evalCtx, evalOpts, n, rec, res); err != nil {
+			if err := a.reconcileMergeNodeLocked(ctx, st, loaded, currentPlan, parentPlans, modulePrefix, nodeByLocal, evalCtx, evalScope, n, rec, res); err != nil {
 				return err
 			}
 
@@ -3315,7 +3326,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 			if !areLocalDepsSucceeded(st, nodeByLocal, modulePrefix, n.Dependencies) {
 				continue
 			}
-			bound, err := applyeval.EvalModuleInputsAndValidate(evalCtx, n, evalOpts...)
+			bound, err := a.runHooks().EvalModuleInputs(ctx, EvalModuleRequest{EvalCtx: evalCtx, Scope: evalScope, Node: n})
 			if err != nil {
 				return err
 			}
@@ -3335,11 +3346,11 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				return err
 			}
 			if areModuleChildrenSucceeded(st, bound.Plan, canon) {
-				childCtx, err := buildScopeEvalContext(st, bound.Plan, childParents, canon)
+				childCtx, err := a.buildScopeEvalContext(st, bound.Plan, childParents, canon)
 				if err != nil {
 					return err
 				}
-				modOuts, err := evaluatePlanOutputsMap(bound.Plan, childCtx)
+				modOuts, err := a.evaluatePlanOutputsMap(bound.Plan, childCtx)
 				if err != nil {
 					return err
 				}
@@ -3364,7 +3375,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 	modulePrefix string,
 	nodeByLocal map[string]plan.NodeSpec,
 	evalCtx *hcl.EvalContext,
-	evalOpts []applyeval.EvalOption,
+	evalScope *EvalScope,
 	n plan.NodeSpec,
 	rec *nodeStateRecord,
 	res *reconcilePlanResult,
@@ -3374,7 +3385,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 		return nil
 	}
 
-	mat, err := applyeval.EvalMergeBase(evalCtx, n, evalOpts...)
+	mat, err := a.runHooks().EvalMergeBase(ctx, EvalMergeRequest{EvalCtx: evalCtx, Scope: evalScope, Node: n})
 	if err != nil {
 		return err
 	}
@@ -3394,11 +3405,10 @@ func (a *RunActor) reconcileMergeNodeLocked(
 		persistMergedOverrideHCL(st, rec.CanonicalAddress, derived.MergedHCL, res)
 		// The resolved upstream/sources stay plan-derived (diverge refuses to retarget them), so only
 		// the editable merge policy is taken from the override.
-		overriddenPtr, ok := derived.Merge.(*mergespec.Config)
+		overridden, ok := derived.Merge.(MergePolicy)
 		if !ok {
 			return fmt.Errorf("node override for %s produced an unsupported merge configuration %T", rec.CanonicalAddress, derived.Merge)
 		}
-		overridden := *overriddenPtr
 		mat.Strategy = overridden.Strategy
 		mat.MaxReworks = overridden.MaxReworks
 		mat.Sandbox = overridden.Sandbox
@@ -4140,7 +4150,7 @@ func isSerializedMergeSource(st *persistedRunState, source string) bool {
 // only re-derives the source when the persisted one is empty, so the pair is never torn.
 func resolveWorkerBasePair(
 	rec *nodeStateRecord,
-	mat workerspec.Config,
+	mat WorkerConfig,
 	resolveSHA func(basedSource string) (string, error),
 ) (string, string, error) {
 	src, sha, _, err := resolveWorkerBasePairPending(rec, mat, func(basedSource string) (string, bool, error) {
@@ -4155,7 +4165,7 @@ func resolveWorkerBasePair(
 // that case the pair is left unresolved and the caller must not pin, anchor or dispatch the node.
 func resolveWorkerBasePairPending(
 	rec *nodeStateRecord,
-	mat workerspec.Config,
+	mat WorkerConfig,
 	resolveSHA func(basedSource string) (sha string, pending bool, err error),
 ) (string, string, bool, error) {
 	lockedBaseSHA := strings.TrimSpace(rec.BaseSHA)
@@ -4403,10 +4413,10 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	currentPlan *plan.Plan,
 	parentPlans []*plan.Plan,
 	evalCtx *hcl.EvalContext,
-	evalOpts []applyeval.EvalOption,
+	evalScope *EvalScope,
 	plannedNode plan.NodeSpec,
 	rec *nodeStateRecord,
-	mat workerspec.Config,
+	mat WorkerConfig,
 	locked *workerDispatchBaseline,
 	res *reconcilePlanResult,
 ) (bool, error) {
@@ -4511,7 +4521,7 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	if hasNodeOverride {
 		// The credential set belongs to the effective configuration: a switched harness /
 		// model_provider / tool must pull its own refs and drop the ones of the resource it replaced.
-		envKeys = overrideEffectiveEnvKeys(loaded.Plan, rec.CanonicalAddress, &originalMat, &mat)
+		envKeys = a.overrideEffectiveEnvKeys(loaded.Plan, rec.CanonicalAddress, &originalMat, &mat)
 	}
 	// Sensitive input-variable values are secrets in their own right: the worker must scrub them
 	// from logs and metadata without ever putting them into the container environment.
@@ -4533,9 +4543,13 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	if _, anchorErr := a.ensureBaseAnchorLocked(ctx, st, rec, repoURL, nibexecutor.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}, res); anchorErr != nil {
 		return false, anchorErr
 	}
-	matJSON, matErr := json.Marshal(mat)
-	if matErr != nil {
-		return false, fmt.Errorf("run: encode worker config: %w", matErr)
+	matJSON := mat.Raw
+	if len(matJSON) == 0 {
+		encoded, matErr := json.Marshal(mat)
+		if matErr != nil {
+			return false, fmt.Errorf("run: encode worker config: %w", matErr)
+		}
+		matJSON = encoded
 	}
 	if a.opts.TaskDispatcher != nil && !rec.BaseAnchorPublished {
 		// Async anchor publication is outstanding: cloning from an unpublished `sofa/base` ref
@@ -4588,7 +4602,7 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 		},
 	})
 	_ = evalCtx
-	_ = evalOpts
+	_ = evalScope
 	_ = plannedNode
 	return true, nil
 }
@@ -6680,7 +6694,7 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 	sort.Strings(toSyncState)
 
 	if loaded != nil && loaded.Plan != nil {
-		if evalCtx, eErr := buildScopeEvalContext(&st, loaded.Plan, nil, ""); eErr == nil {
+		if evalCtx, eErr := a.buildScopeEvalContext(&st, loaded.Plan, nil, ""); eErr == nil {
 			a.evaluatePreservesRecursive(&st, loaded.Plan, nil, "", evalCtx)
 		}
 	}
@@ -6935,9 +6949,9 @@ func buildRunStateRespLocked(st *persistedRunState) *GetRunStateResp {
 		return nodes[i].CanonicalAddress < nodes[j].CanonicalAddress
 	})
 
-	sources := make([]applyeval.SourceRuntimeState, 0, len(st.Sources))
+	sources := make([]SourceRuntimeState, 0, len(st.Sources))
 	for _, s := range st.Sources {
-		sources = append(sources, applyeval.SourceRuntimeState{
+		sources = append(sources, SourceRuntimeState{
 			Address:   s.Address,
 			Name:      s.Name,
 			URL:       s.URL,
@@ -7407,7 +7421,7 @@ func (a *RunActor) evaluatePreservesRecursive(
 		case "module":
 			if n.Module != nil && n.Module.Plan != nil {
 				childParents := append(slices.Clone(parentPlans), p)
-				if childCtx, err := buildScopeEvalContext(st, n.Module.Plan, childParents, canon); err == nil {
+				if childCtx, err := a.buildScopeEvalContext(st, n.Module.Plan, childParents, canon); err == nil {
 					if a.evaluatePreservesRecursive(st, n.Module.Plan, childParents, canon, childCtx) {
 						mutated = true
 					}
@@ -7418,7 +7432,7 @@ func (a *RunActor) evaluatePreservesRecursive(
 	return mutated
 }
 
-func buildScopeEvalContext(
+func (a *RunActor) buildScopeEvalContext(
 	st *persistedRunState,
 	p *plan.Plan,
 	parentPlans []*plan.Plan,
@@ -7466,13 +7480,13 @@ func buildScopeEvalContext(
 		}
 	}
 
-	rt := applyeval.RuntimeState{
-		Sources:           make(map[string]applyeval.SourceRuntimeState),
-		Workers:           make(map[string]applyeval.WorkerRuntimeResult),
-		DynamicWorkers:    make(map[string]applyeval.DynamicWorkerRuntimeResult),
-		SerializedWorkers: make(map[string]applyeval.SerializedWorkerRuntimeResult),
-		Merges:            make(map[string]applyeval.MergeRuntimeResult),
-		Modules:           make(map[string]applyeval.ModuleRuntimeResult),
+	rt := RuntimeState{
+		Sources:           make(map[string]SourceRuntimeState),
+		Workers:           make(map[string]WorkerRuntimeResult),
+		DynamicWorkers:    make(map[string]DynamicWorkerRuntimeResult),
+		SerializedWorkers: make(map[string]SerializedWorkerRuntimeResult),
+		Merges:            make(map[string]MergeRuntimeResult),
+		Modules:           make(map[string]ModuleRuntimeResult),
 	}
 
 	for _, n := range effPlan.Nodes() {
@@ -7480,7 +7494,7 @@ func buildScopeEvalContext(
 		switch n.Kind {
 		case "source":
 			if sRec, ok := st.Sources[canon]; ok {
-				rt.Sources[n.Address] = applyeval.SourceRuntimeState{
+				rt.Sources[n.Address] = SourceRuntimeState{
 					Address:   n.Address,
 					Name:      sRec.Name,
 					URL:       sRec.URL,
@@ -7494,14 +7508,14 @@ func buildScopeEvalContext(
 			}
 		case "dynamic_worker":
 			if rec := st.Nodes[canon]; rec != nil && rec.Status == node.StatusSucceeded {
-				instances := make(map[string]applyeval.WorkerRuntimeResult, len(rec.DynamicKeys))
+				instances := make(map[string]WorkerRuntimeResult, len(rec.DynamicKeys))
 				for _, k := range rec.DynamicKeys {
 					inst := st.Nodes[dynamicInstanceCanon(canon, k)]
 					if inst != nil {
 						instances[k] = toWorkerRuntimeResult(fmt.Sprintf("%s[%s]", n.Address, k), k, inst)
 					}
 				}
-				rt.DynamicWorkers[n.Address] = applyeval.DynamicWorkerRuntimeResult{
+				rt.DynamicWorkers[n.Address] = DynamicWorkerRuntimeResult{
 					Address:   n.Address,
 					Name:      nodeSimpleName(n),
 					Keys:      slices.Clone(rec.DynamicKeys),
@@ -7514,7 +7528,7 @@ func buildScopeEvalContext(
 			}
 		case "merge":
 			if rec := st.Nodes[canon]; rec != nil && rec.Status == node.StatusSucceeded {
-				rt.Merges[n.Address] = applyeval.MergeRuntimeResult{
+				rt.Merges[n.Address] = MergeRuntimeResult{
 					Address:    n.Address,
 					Name:       nodeSimpleName(n),
 					WorkBranch: rec.WorkBranch,
@@ -7531,7 +7545,7 @@ func buildScopeEvalContext(
 					}
 					outs[k] = v
 				}
-				rt.Modules[n.Address] = applyeval.ModuleRuntimeResult{
+				rt.Modules[n.Address] = ModuleRuntimeResult{
 					Address: n.Address,
 					Outputs: outs,
 				}
@@ -7539,7 +7553,11 @@ func buildScopeEvalContext(
 		}
 	}
 
-	return applyeval.BuildEvalContext(effPlan, rt, applyeval.WithPlan(effPlan), applyeval.WithParentPlans(parentPlans...))
+	return a.runHooks().BuildEvalContext(context.Background(), BuildEvalContextRequest{
+		Plan:    effPlan,
+		Parents: parentPlans,
+		State:   rt,
+	})
 }
 
 // toSerializedWorkerRuntimeResult projects a serialized_worker coordinator plus every slice that
@@ -7549,8 +7567,8 @@ func toSerializedWorkerRuntimeResult(
 	rec *nodeStateRecord,
 	st *persistedRunState,
 	canon string,
-) applyeval.SerializedWorkerRuntimeResult {
-	workers := make(map[string]applyeval.WorkerRuntimeResult, len(rec.DynamicKeys))
+) SerializedWorkerRuntimeResult {
+	workers := make(map[string]WorkerRuntimeResult, len(rec.DynamicKeys))
 	branches := make([]string, 0, len(rec.DynamicKeys))
 	known := make([]bool, 0, len(rec.DynamicKeys))
 	// Positions always follow the frozen declaration order, so a deferred consumer can tell a
@@ -7569,7 +7587,7 @@ func toSerializedWorkerRuntimeResult(
 		branches = append(branches, inst.WorkBranch)
 		known = append(known, published)
 	}
-	return applyeval.SerializedWorkerRuntimeResult{
+	return SerializedWorkerRuntimeResult{
 		Address:         n.Address,
 		Name:            nodeSimpleName(n),
 		URL:             rec.InitialRepoURL,
@@ -7583,10 +7601,10 @@ func toSerializedWorkerRuntimeResult(
 	}
 }
 
-func toWorkerRuntimeResult(addr, name string, rec *nodeStateRecord) applyeval.WorkerRuntimeResult {
-	arts := make(map[string]applyeval.ArtifactRuntimeState, len(rec.Artifacts))
+func toWorkerRuntimeResult(addr, name string, rec *nodeStateRecord) WorkerRuntimeResult {
+	arts := make(map[string]ArtifactRuntimeState, len(rec.Artifacts))
 	for _, a := range rec.Artifacts {
-		arts[a.Name] = applyeval.ArtifactRuntimeState{
+		arts[a.Name] = ArtifactRuntimeState{
 			ID:            a.ID,
 			Name:          a.Name,
 			Type:          a.Type,
@@ -7594,7 +7612,7 @@ func toWorkerRuntimeResult(addr, name string, rec *nodeStateRecord) applyeval.Wo
 			ContainerPath: a.ContainerPath,
 		}
 	}
-	return applyeval.WorkerRuntimeResult{
+	return WorkerRuntimeResult{
 		Address:    addr,
 		Name:       name,
 		WorkBranch: rec.WorkBranch,
@@ -7604,8 +7622,8 @@ func toWorkerRuntimeResult(addr, name string, rec *nodeStateRecord) applyeval.Wo
 	}
 }
 
-func evaluatePlanOutputsMap(p *plan.Plan, evalCtx *hcl.EvalContext) (map[string]EvaluatedOutput, error) {
-	vals, err := applyeval.EvalPlanOutputs(p, evalCtx)
+func (a *RunActor) evaluatePlanOutputsMap(p *plan.Plan, evalCtx *hcl.EvalContext) (map[string]EvaluatedOutput, error) {
+	vals, err := a.runHooks().EvalPlanOutputs(context.Background(), EvalPlanOutputsRequest{Plan: p, EvalCtx: evalCtx})
 	if err != nil {
 		return nil, err
 	}
@@ -9110,7 +9128,7 @@ func mcpIDPart(value string) string {
 	return result.String()
 }
 
-func resolveWorkerImports(st *persistedRunState, mat workerspec.Config) ([]artifact.ImportRequest, error) {
+func resolveWorkerImports(st *persistedRunState, mat WorkerConfig) ([]artifact.ImportRequest, error) {
 	if len(mat.Imports) == 0 {
 		return nil, nil
 	}
@@ -9528,7 +9546,7 @@ func applyTrapAnswerLocked(
 	if trapOutcomeMatches(readCtyStringListAttr(trapNode.Config, "pass_on"), outcome, selected) {
 		output, encErr := encodeTrapStepOutput(map[string]cty.Value{
 			"address":  cty.StringVal(step.Address),
-			"kind":     cty.StringVal(applyeval.AfterKindTrap),
+			"kind":     cty.StringVal(AfterKindTrap),
 			"type":     cty.StringVal("human"),
 			"name":     cty.StringVal(readCtyStringAttr(trapNode.Config, "name")),
 			"outcome":  cty.StringVal(outcome),
@@ -9826,7 +9844,7 @@ func (r trapReworkSpec) budget() int {
 	if r.maxReworks > 0 {
 		return r.maxReworks
 	}
-	return trapspec.DefaultMaxReworks
+	return DefaultMaxReworks
 }
 
 // findTrapRework picks the rework whose `on` list handles the resolved outcome.
@@ -9859,7 +9877,7 @@ func decodeTrapReworksValue(val cty.Value) []trapReworkSpec {
 			name:        readCtyStringAttr(elem, "name"),
 			on:          readCtyStringListAttr(elem, "on"),
 			target:      readCtyStringAttr(elem, "target"),
-			maxReworks:  trapspec.DefaultMaxReworks,
+			maxReworks:  DefaultMaxReworks,
 			reworksSeen: true,
 		}
 		// `max_reworks_set == false` keeps the frozen default budget; an explicit positive
@@ -10037,7 +10055,7 @@ func applyTrapPRClosedAnswerLocked(
 	index := -1
 	for i := len(rec.AfterSteps) - 1; i >= 0; i-- {
 		candidate := rec.AfterSteps[i]
-		if candidate.Kind != applyeval.AfterKindTrap || candidate.TrapType != trapspec.TypeGitHubPR {
+		if candidate.Kind != AfterKindTrap || candidate.TrapType != TrapTypeGitHubPR {
 			continue
 		}
 		if candidate.Address != card.TrapName || candidate.Status != node.StatusWaitingHuman {
