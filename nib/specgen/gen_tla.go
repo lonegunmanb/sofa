@@ -2015,7 +2015,7 @@ func isCutStage(st StageIR) bool {
 	case StageRequire, StageBranchRequire, StageSingleFlight, StageReturn, StageExpr, StageDomainCall:
 		return false
 	case StageAssign:
-		return !(len(st.Targets) > 0 && st.Targets[0].Kind == ExprIdent)
+		return len(st.Targets) == 0 || st.Targets[0].Kind != ExprIdent
 	}
 	return true
 }

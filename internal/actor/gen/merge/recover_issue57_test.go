@@ -92,18 +92,6 @@ func (s *recoverReminderScheduler) UnregisterSlotRetryReminder(_ context.Context
 	return nil
 }
 
-func (s *recoverReminderScheduler) isArmed(name string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.armed[name]
-}
-
-func (s *recoverReminderScheduler) registeredNames() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]string(nil), s.registered...)
-}
-
 func newRecoverActor(rig *mergeTestRig, pub *dropWakePublisher, reminders *recoverReminderScheduler) *genmerge.MergeActor {
 	actor := genmerge.NewMergeActor(genmerge.Options{
 		ConfigResolver:    rig.cfg,

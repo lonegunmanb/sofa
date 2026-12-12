@@ -368,9 +368,6 @@ func (n *daprDeadNotifier) NotifyWorkerDead(ctx context.Context, ownerActorType,
 	if err != nil {
 		return err
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	// OnWorkerDead calls back into ProcessRegistryActor.ClaimSlot and Dapr
 	// reentrancy is off, so the invocation must not run on the caller's turn.
 	go func() {

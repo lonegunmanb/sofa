@@ -214,7 +214,7 @@ func (r *Runner) Verify(ctx context.Context, model ModelArtifact) (Result, error
 	if err != nil {
 		return res, fmt.Errorf("tlcrunner: create TLC metadata scratch dir: %w", err)
 	}
-	defer os.RemoveAll(metaDir)
+	defer func() { _ = os.RemoveAll(metaDir) }()
 	ctrCfgPath := path.Join(WorkDirMountPath, filepath.Base(cfgPath))
 	ctrTlaPath := path.Join(WorkDirMountPath, filepath.Base(tlaPath))
 	args := []string{

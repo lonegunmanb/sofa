@@ -139,7 +139,7 @@ func TestRun(t *testing.T) {
 		if err != nil {
 			t.Fatalf("MkdirTemp: %v", err)
 		}
-		defer os.RemoveAll(dir)
+		defer func() { _ = os.RemoveAll(dir) }()
 		var stdout, stderr bytes.Buffer
 		assert.Equal(t, exitOK, run([]string{"--spec", validSpec, "--go-out", dir}, &stdout, &stderr))
 		assert.Empty(t, stderr.String())

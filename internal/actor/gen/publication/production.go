@@ -311,7 +311,7 @@ func (c *Controller) drive(ctx context.Context, cand Candidate, model modelCoord
 			head, contains, rerr := c.opts.Git.BranchContainsSHA(ctx, record.RepoURL, record.WorkBranch, record.CandidateSHA, cand.Auth)
 			if rerr != nil {
 				_, _ = c.a.Restart(ctx, RestartRequest{})
-				return Result{}, nil
+				return Result{}, nil //nolint:nilerr // A transient git probe failure schedules Restart and retries on the next tick.
 			}
 			if !contains || head != record.CandidateSHA {
 				_, _ = c.a.Restart(ctx, RestartRequest{})
@@ -340,7 +340,7 @@ func (c *Controller) drive(ctx context.Context, cand Candidate, model modelCoord
 		case "REMOTE":
 			_, contains, rerr := c.opts.Git.BranchContainsSHA(ctx, record.RepoURL, record.WorkBranch, record.CandidateSHA, cand.Auth)
 			if rerr != nil {
-				return Result{}, nil
+				return Result{}, nil //nolint:nilerr // A transient git probe failure leaves the candidate for a later reconcile tick.
 			}
 			if !contains {
 				return Result{}, nil
@@ -365,7 +365,7 @@ func (c *Controller) drive(ctx context.Context, cand Candidate, model modelCoord
 		case "UNKNOWN":
 			head, contains, rerr := c.opts.Git.BranchContainsSHA(ctx, record.RepoURL, record.WorkBranch, record.CandidateSHA, cand.Auth)
 			if rerr != nil {
-				return Result{}, nil
+				return Result{}, nil //nolint:nilerr // A transient git probe failure leaves the candidate for a later reconcile tick.
 			}
 			observedVersion := "v0"
 			observedGeneration := state.RemoteGeneration
@@ -508,7 +508,7 @@ func (c *Controller) issuePush(_ string, epoch uint64, targetVersion, expectedOl
 		return PushIssued, nil
 	}
 	if rerr != nil {
-		return PushTimedOut, nil
+		return PushTimedOut, nil //nolint:nilerr // Git probe failures map to PushTimedOut so the caller can retry.
 	}
 	_ = expectedOldVersion
 	_ = expectedGeneration
@@ -516,7 +516,7 @@ func (c *Controller) issuePush(_ string, epoch uint64, targetVersion, expectedOl
 		return PushTimedOut, nil
 	}
 	if err := c.opts.Git.PushCommit(context.Background(), c.opts.WorkspaceDir, record.RepoURL, record.WorkBranch, record.CandidateSHA, record.ExpectedOldSHAModel, auth); err != nil {
-		return PushTimedOut, nil
+		return PushTimedOut, nil //nolint:nilerr // Push failures map to PushTimedOut so the caller can retry.
 	}
 	return PushIssued, nil
 }

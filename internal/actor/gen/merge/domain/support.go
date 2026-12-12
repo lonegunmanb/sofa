@@ -21,10 +21,6 @@ func quote(status any) string {
 	return strconv.Quote(fmt.Sprint(status))
 }
 
-func itoa(v int) string {
-	return strconv.Itoa(v)
-}
-
 func utoa(v uint64) string {
 	return strconv.FormatUint(v, 10)
 }

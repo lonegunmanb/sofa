@@ -10,6 +10,7 @@ package main
 
 import (
 	"archive/zip"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -154,7 +155,7 @@ func runBundler(repoRoot, plugin string, target releaseTarget, staging string) e
 	var cmd *exec.Cmd
 	switch plugin {
 	case "copilot", "codex":
-		cmd = exec.Command("go", "run", "./scripts/build-bundle.go",
+		cmd = exec.CommandContext(context.Background(), "go", "run", "./scripts/build-bundle.go",
 			"-out", staging, "-os", target.OS, "-arch", target.Arch)
 	case "claude":
 		python := strings.TrimSpace(os.Getenv("SOFA_PYTHON"))
@@ -164,7 +165,7 @@ func runBundler(repoRoot, plugin string, target releaseTarget, staging string) e
 				python = "python"
 			}
 		}
-		cmd = exec.Command(python, "scripts/build_linux_bundle.py",
+		cmd = exec.CommandContext(context.Background(), python, "scripts/build_linux_bundle.py",
 			"--out", staging, "--os", target.OS, "--arch", target.Arch)
 	default:
 		return fmt.Errorf("unsupported plugin %q", plugin)

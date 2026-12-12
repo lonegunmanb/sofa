@@ -1633,7 +1633,7 @@ func nilComparison(ident, nilLit *ExprIR, name string) bool {
 func stageListMentions(stages []StageIR, name string, skipGuards bool) bool {
 	for i := range stages {
 		stage := &stages[i]
-		if !(skipGuards && (stage.Kind == StageRequire || stage.Kind == StageBranchRequire)) {
+		if !skipGuards || (stage.Kind != StageRequire && stage.Kind != StageBranchRequire) {
 			for _, expr := range stageExprList(stage) {
 				if exprMentions(expr, name) {
 					return true

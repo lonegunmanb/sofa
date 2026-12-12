@@ -79,8 +79,8 @@ func writeTLABackend(units []specUnit, composes []*specgen.ComposeUnit, goOutput
 		if err := os.WriteFile(filepath.Join(outDir, model.Name+".cfg"), model.CFG, 0o644); err != nil {
 			return false, err
 		}
-		fmt.Fprintf(stdout, "wrote %s\n", filepath.Join(outDir, model.Name+".tla"))
-		fmt.Fprintf(stdout, "wrote %s\n", filepath.Join(outDir, model.Name+".cfg"))
+		_, _ = fmt.Fprintf(stdout, "wrote %s\n", filepath.Join(outDir, model.Name+".tla"))
+		_, _ = fmt.Fprintf(stdout, "wrote %s\n", filepath.Join(outDir, model.Name+".cfg"))
 	}
 	if !opts.verify {
 		return true, nil
@@ -181,7 +181,7 @@ func verifyModels(root, outDir string, models []tlcrunner.ModelArtifact, opts tl
 		if err := tlcrunner.CheckDrift(models, lock, lockPath); err != nil {
 			return err
 		}
-		fmt.Fprintf(stdout, "check-lock: %d model(s) match %s\n", len(models), filepath.ToSlash(lockPath))
+		_, _ = fmt.Fprintf(stdout, "check-lock: %d model(s) match %s\n", len(models), filepath.ToSlash(lockPath))
 	}
 	var changedPaths []string
 	var baseline *tlcrunner.Lock
@@ -218,7 +218,7 @@ func verifyModels(root, outDir string, models []tlcrunner.ModelArtifact, opts tl
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "verify: %d model(s) verified, %d skipped\n", report.Verified, report.Skipped)
+	_, _ = fmt.Fprintf(stdout, "verify: %d model(s) verified, %d skipped\n", report.Verified, report.Skipped)
 	if !opts.updateLock {
 		return nil
 	}
@@ -242,7 +242,7 @@ func verifyModels(root, outDir string, models []tlcrunner.ModelArtifact, opts tl
 	if err := tlcrunner.SaveLock(lockPath, merged); err != nil {
 		return fmt.Errorf("save %s: %w", lockPath, err)
 	}
-	fmt.Fprintf(stdout, "updated %s\n", filepath.ToSlash(lockPath))
+	_, _ = fmt.Fprintf(stdout, "updated %s\n", filepath.ToSlash(lockPath))
 	return nil
 }
 
@@ -295,7 +295,7 @@ func gitShow(root, baseRef, path string) ([]byte, error) {
 }
 
 func gitOutput(root string, args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
+	cmd := exec.CommandContext(context.Background(), "git", args...)
 	cmd.Dir = root
 	var stderr strings.Builder
 	cmd.Stderr = &stderr

@@ -130,7 +130,7 @@ func (e *mergeEffects) ClaimSlot(claimKey string) (MergeClaimOutcome, error) {
 		// Saturated keeps the head queued: the generated turn arms the durable
 		// slot-retry reminder, and a head that left the queue meanwhile parks the
 		// claim key in ctrl.PendingReleases so the sweep compensates it.
-		return MergeClaimSaturated, nil
+		return MergeClaimSaturated, nil //nolint:nilerr // Claim saturation is reported through the effect outcome; the turn itself succeeds.
 	}
 	e.held.stageClaim(ticketID, registryClaim{
 		leaseID:          resp.LeaseID,
@@ -183,7 +183,7 @@ func (e *mergeEffects) ReportSuspect(ticketID string) (SuspectOutcome, error) {
 		Reason:    "merge: worker rejected the merge candidate",
 	})
 	if err != nil || resp == nil {
-		return SuspectIgnored, nil
+		return SuspectIgnored, nil //nolint:nilerr // Suspect reporting is best-effort and failure is represented by the outcome value.
 	}
 	return SuspectMarked, nil
 }

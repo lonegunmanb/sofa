@@ -807,7 +807,7 @@ func TestMain(m *testing.M) {
 	}
 	generatedBinary = filepath.Join(dir, "harness")
 	code := m.Run()
-	os.RemoveAll(dir)
+	_ = os.RemoveAll(dir)
 	os.Exit(code)
 }
 
@@ -832,7 +832,7 @@ func buildGeneratedHarness() (string, error) {
 		return "", err
 	}
 	cleanup := func(err error) (string, error) {
-		os.RemoveAll(dir)
+		_ = os.RemoveAll(dir)
 		return "", err
 	}
 	ir, issues, err := specgen.Check(filepath.Join("testdata", "ticketactor"))
@@ -1148,7 +1148,7 @@ func compileGeneratedPackage(t *testing.T, files map[string][]byte, support stri
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	for name, src := range files {
 		if err := os.WriteFile(filepath.Join(dir, name), src, 0o644); err != nil {
 			t.Fatalf("WriteFile: %v", err)

@@ -132,7 +132,7 @@ func prepareContainerTCPConfig() (grpc.ServerOption, string, int, error) {
 	ScrubPluginEnv()
 
 	if !cookieOK {
-		return nil, "", 0, errors.New("This binary is a sofa harness plugin and must be launched by sofa.")
+		return nil, "", 0, errors.New("this binary is a sofa harness plugin and must be launched by sofa")
 	}
 	if strings.TrimSpace(clientCertPEM) == "" {
 		return nil, "", 0, errors.New("PLUGIN_CLIENT_CERT is required in container TCP mode (AutoMTLS is mandatory)")
@@ -176,7 +176,8 @@ func serveContainerTCP(impl harnessv1.AgentHarnessServer, port int) {
 		credsOpt,
 	}
 
-	lis, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", port))
+	var listenConfig net.ListenConfig
+	lis, err := listenConfig.Listen(context.Background(), "tcp", fmt.Sprintf("0.0.0.0:%d", port))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to bind plugin TCP listener on 0.0.0.0:%d: %v\n", port, err)
 		os.Exit(1)

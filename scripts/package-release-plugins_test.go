@@ -65,7 +65,7 @@ func TestWriteBundleZipPreservesExecutableBits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reader.Close()
+	defer func() { _ = reader.Close() }()
 
 	entries := map[string]*zip.File{}
 	for _, f := range reader.File {
@@ -95,7 +95,7 @@ func TestWriteBundleZipPreservesExecutableBits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer windowsReader.Close()
+	defer func() { _ = windowsReader.Close() }()
 	for _, f := range windowsReader.File {
 		if f.Name == "sofa-harness-codex" && f.Mode().Perm()&0o111 != 0 {
 			t.Fatalf("windows entry %s must not carry POSIX exec bits", f.Name)
