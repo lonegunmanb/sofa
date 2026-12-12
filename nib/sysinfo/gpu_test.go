@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	"github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -402,7 +402,7 @@ func TestProbeGPUsDispatchByPlatform(t *testing.T) {
 	})
 }
 
-func countInstances(groups []wontonsched.NodeDeviceGroup) int {
+func countInstances(groups []sched.NodeDeviceGroup) int {
 	total := 0
 	for _, group := range groups {
 		total += len(group.Instances)
@@ -567,13 +567,13 @@ func TestProbeNVIDIABothQueryAndListFailureJoinErrors(t *testing.T) {
 }
 
 // findDeviceGroup returns the single group with the requested is_mig flag.
-func findDeviceGroup(t *testing.T, groups []wontonsched.NodeDeviceGroup, isMIG bool) wontonsched.NodeDeviceGroup {
+func findDeviceGroup(t *testing.T, groups []sched.NodeDeviceGroup, isMIG bool) sched.NodeDeviceGroup {
 	t.Helper()
 	want := "false"
 	if isMIG {
 		want = "true"
 	}
-	var matches []wontonsched.NodeDeviceGroup
+	var matches []sched.NodeDeviceGroup
 	for _, group := range groups {
 		if group.Attributes["is_mig"] == want {
 			matches = append(matches, group)

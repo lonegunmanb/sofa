@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	"github.com/lonegunmanb/sofa/nib/sched"
 )
 
 const (
@@ -104,7 +104,7 @@ func parseMemoryReserveLiteral(raw string) (uint64, error) {
 	case raw == "0":
 		return 0, nil
 	default:
-		bytes, err := wontonsched.ParseMemoryBytes(raw)
+		bytes, err := sched.ParseMemoryBytes(raw)
 		if err != nil {
 			return 0, fmt.Errorf("sysinfo: invalid --memory-reserve %q: %w", raw, err)
 		}
@@ -132,7 +132,7 @@ func parseCPUReserveLiteral(raw string) (int64, error) {
 	if raw == "" || raw == "0" {
 		return 0, nil
 	}
-	milli, err := wontonsched.ParseMilliCPU(raw)
+	milli, err := sched.ParseMilliCPU(raw)
 	if err != nil {
 		return 0, fmt.Errorf("sysinfo: invalid --cpu-reserve %q: %w", raw, err)
 	}

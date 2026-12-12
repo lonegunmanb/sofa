@@ -3,12 +3,12 @@ package devicehealth_test
 import (
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/devicehealth"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	"github.com/lonegunmanb/sofa/nib/devicehealth"
+	"github.com/lonegunmanb/sofa/nib/sched"
 )
 
-func group(vendor, model string, attributes map[string]string, instances ...wontonsched.DeviceInstance) wontonsched.NodeDeviceGroup {
-	return wontonsched.NodeDeviceGroup{
+func group(vendor, model string, attributes map[string]string, instances ...sched.DeviceInstance) sched.NodeDeviceGroup {
+	return sched.NodeDeviceGroup{
 		Vendor:     vendor,
 		Type:       "gpu",
 		Model:      model,
@@ -17,12 +17,12 @@ func group(vendor, model string, attributes map[string]string, instances ...wont
 	}
 }
 
-func instance(id string, healthy bool, desc string) wontonsched.DeviceInstance {
-	return wontonsched.DeviceInstance{ID: id, Healthy: healthy, HealthDesc: desc}
+func instance(id string, healthy bool, desc string) sched.DeviceInstance {
+	return sched.DeviceInstance{ID: id, Healthy: healthy, HealthDesc: desc}
 }
 
 func TestCloneDetachesNestedState(t *testing.T) {
-	source := []wontonsched.NodeDeviceGroup{
+	source := []sched.NodeDeviceGroup{
 		group("nvidia", "A100", map[string]string{"memory": "40960"}, instance("gpu-0", true, "")),
 		group("amd", "MI300", map[string]string{"memory": "196608"}, instance("gpu-1", false, "Unknown Error")),
 	}
@@ -51,7 +51,7 @@ func TestCloneDetachesNestedState(t *testing.T) {
 }
 
 func TestCloneNormalisesEmptyAttributes(t *testing.T) {
-	cloned := devicehealth.Clone([]wontonsched.NodeDeviceGroup{
+	cloned := devicehealth.Clone([]sched.NodeDeviceGroup{
 		group("nvidia", "A100", map[string]string{}, instance("gpu-0", true, "")),
 	})
 	if cloned[0].Attributes != nil {
@@ -63,7 +63,7 @@ func TestCloneNormalisesEmptyAttributes(t *testing.T) {
 }
 
 func TestOverlayHealthIdentityRule(t *testing.T) {
-	cached := []wontonsched.NodeDeviceGroup{
+	cached := []sched.NodeDeviceGroup{
 		group("nvidia", "A100", map[string]string{"memory": "40960"},
 			instance("gpu-0", true, ""), instance("gpu-1", true, "")),
 		group("amd", "MI300", map[string]string{"memory": "196608"}, instance("gpu-amd", true, "")),
@@ -71,14 +71,14 @@ func TestOverlayHealthIdentityRule(t *testing.T) {
 
 	tests := []struct {
 		name      string
-		reported  []wontonsched.NodeDeviceGroup
+		reported  []sched.NodeDeviceGroup
 		healthy   map[string]bool
 		desc      map[string]string
 		modelKept map[string]string
 	}{
 		{
 			name: "full tuple match applies health",
-			reported: []wontonsched.NodeDeviceGroup{
+			reported: []sched.NodeDeviceGroup{
 				group("nvidia", "A100", map[string]string{"memory": "40960"}, instance("gpu-1", false, "Unknown Error")),
 			},
 			healthy:   map[string]bool{"gpu-0": true, "gpu-1": false, "gpu-amd": true},
@@ -87,7 +87,7 @@ func TestOverlayHealthIdentityRule(t *testing.T) {
 		},
 		{
 			name: "same vendor rename still applies health",
-			reported: []wontonsched.NodeDeviceGroup{
+			reported: []sched.NodeDeviceGroup{
 				group("nvidia", "A100-PCIE", map[string]string{"memory": "81920"}, instance("gpu-0", false, "PCIe link lost")),
 			},
 			healthy:   map[string]bool{"gpu-0": false, "gpu-1": true, "gpu-amd": true},
@@ -96,7 +96,7 @@ func TestOverlayHealthIdentityRule(t *testing.T) {
 		},
 		{
 			name: "foreign vendor report is ignored",
-			reported: []wontonsched.NodeDeviceGroup{
+			reported: []sched.NodeDeviceGroup{
 				group("amd", "MI300", map[string]string{"memory": "196608"}, instance("gpu-0", false, "lost")),
 			},
 			healthy:   map[string]bool{"gpu-0": true, "gpu-1": true, "gpu-amd": true},
@@ -105,7 +105,7 @@ func TestOverlayHealthIdentityRule(t *testing.T) {
 		},
 		{
 			name: "absent instances and groups keep cached health",
-			reported: []wontonsched.NodeDeviceGroup{
+			reported: []sched.NodeDeviceGroup{
 				group("nvidia", "A100", map[string]string{"memory": "40960"}, instance("gpu-9", false, "ghost")),
 			},
 			healthy:   map[string]bool{"gpu-0": true, "gpu-1": true, "gpu-amd": true},
@@ -145,11 +145,11 @@ func TestOverlayHealthIdentityRule(t *testing.T) {
 }
 
 func TestOverlayHealthResolvesDuplicateKeysByInstance(t *testing.T) {
-	cached := []wontonsched.NodeDeviceGroup{
+	cached := []sched.NodeDeviceGroup{
 		group("nvidia", "A100", map[string]string{"memory": "40960"}, instance("gpu-0", true, "")),
 		group("nvidia", "A100", map[string]string{"memory": "40960"}, instance("gpu-1", true, "")),
 	}
-	reported := []wontonsched.NodeDeviceGroup{
+	reported := []sched.NodeDeviceGroup{
 		group("nvidia", "A100", map[string]string{"memory": "40960"}, instance("gpu-1", false, "ECC error")),
 	}
 
@@ -166,19 +166,19 @@ func TestOverlayHealthResolvesDuplicateKeysByInstance(t *testing.T) {
 // delimiter-joined key makes (nvidia, gpu, A|B) and (nvidia|gpu, A, B) compare equal, so the
 // full-tuple branch would apply a foreign report without ever consulting the vendor rule.
 func TestOverlayHealthRejectsDelimiterCollision(t *testing.T) {
-	cached := []wontonsched.NodeDeviceGroup{{
+	cached := []sched.NodeDeviceGroup{{
 		Vendor:     "nvidia",
 		Type:       "gpu",
 		Model:      "A|B",
 		Attributes: map[string]string{"memory": "40960", "is_mig": "false"},
-		Instances:  []wontonsched.DeviceInstance{instance("gpu-shared", true, "")},
+		Instances:  []sched.DeviceInstance{instance("gpu-shared", true, "")},
 	}}
-	reported := []wontonsched.NodeDeviceGroup{{
+	reported := []sched.NodeDeviceGroup{{
 		Vendor:     "nvidia|gpu",
 		Type:       "A",
 		Model:      "B",
 		Attributes: map[string]string{"memory": "40960", "is_mig": "false"},
-		Instances:  []wontonsched.DeviceInstance{instance("gpu-shared", false, "foreign report")},
+		Instances:  []sched.DeviceInstance{instance("gpu-shared", false, "foreign report")},
 	}}
 
 	merged := devicehealth.OverlayHealth(cached, reported)
@@ -194,10 +194,10 @@ func TestOverlayHealthRejectsDelimiterCollision(t *testing.T) {
 }
 
 func TestOverlayHealthDoesNotAliasInputsOrOutputs(t *testing.T) {
-	cached := []wontonsched.NodeDeviceGroup{
+	cached := []sched.NodeDeviceGroup{
 		group("nvidia", "A100", map[string]string{"memory": "40960"}, instance("gpu-0", true, "")),
 	}
-	reported := []wontonsched.NodeDeviceGroup{
+	reported := []sched.NodeDeviceGroup{
 		group("nvidia", "A100", map[string]string{"memory": "40960"}, instance("gpu-0", false, "ECC error")),
 	}
 
@@ -218,7 +218,7 @@ func TestOverlayHealthDoesNotAliasInputsOrOutputs(t *testing.T) {
 }
 
 func TestOverlayHealthLeavesEmptyCacheToCaller(t *testing.T) {
-	reported := []wontonsched.NodeDeviceGroup{
+	reported := []sched.NodeDeviceGroup{
 		group("nvidia", "A100", map[string]string{"memory": "40960"}, instance("gpu-0", false, "ECC error")),
 	}
 	if got := devicehealth.OverlayHealth(nil, reported); len(got) != 0 {
