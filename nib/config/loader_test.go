@@ -152,7 +152,9 @@ func TestLoadDirectoryContextWithBrandUsesAppNameSuffix(t *testing.T) {
 	require.False(t, diags.HasErrors(), diags.Error())
 	require.Len(t, loaded.Files, 1)
 	require.True(t, strings.HasSuffix(loaded.Files[0].Path, "main.r42.hcl"))
-	require.Equal(t, []string{"variable:r42_var"}, blockNames(loaded.Blocks))
+	require.Len(t, loaded.Blocks, 1)
+	require.Equal(t, "variable", loaded.Blocks[0].Type)
+	require.Contains(t, loaded.Blocks[0].Labels, "r42_var")
 }
 
 func TestLoadDirectoryContextDefaultKeepsSofaSuffix(t *testing.T) {
