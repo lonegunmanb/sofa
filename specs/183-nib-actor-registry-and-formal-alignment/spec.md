@@ -25,9 +25,12 @@ Slice 183 is a pure structural extraction. It moves the `ProcessRegistryActor` s
 - `nib/actor/registry/gen/registry` — the model-driven generated actor (`process_registry_actor.gen.go`,
   `domain_iface.gen.go`) plus its hand-written Effects/Logic adapters.
 
-`internal/actor/registry`, `internal/actor/gen/registry` and
-`internal/actor/gen/registry/domain` keep compiling through **real type aliases** and plain function
-forwards. Slice 191 removes the temporary facades.
+`internal/actor/registry` and `internal/actor/gen/registry` keep compiling through **real type
+aliases** and plain function forwards. Slice 191 removes the temporary facades.
+`internal/actor/gen/registry/domain` is deleted rather than aliased: after the move it had zero
+importers, and the `var Err… = nibdomain.Err…` forward it needs to stay source-compatible is a
+package-level mutable variable inside a `domain` package under `internal/actor/`, which is exactly
+what `hookspurity` HP003 forbids.
 
 The slice also aligns the model-driven toolchain with the new location: `hookspurity` must recognize
 `nib/actor/*/domain`, `sofa-spec-gen` must resolve the generated Go package under `nib/`, generated
@@ -66,8 +69,9 @@ any `sofa/internal/...`, `sofa/cmd/...` or `sofa/tools/...` package.
 
 ### User Story 2 — Existing sofa registry call sites remain source-compatible (Priority: P1)
 
-Every existing importer of `internal/actor/registry`, `internal/actor/gen/registry` and
-`internal/actor/gen/registry/domain` keeps compiling and behaving unchanged.
+Every existing importer of `internal/actor/registry` and `internal/actor/gen/registry` keeps
+compiling and behaving unchanged (`internal/actor/gen/registry/domain` had no remaining importer and
+is removed instead of aliased).
 
 **Acceptance**: the internal packages are alias facades with zero behavior; the full
 `ProcessRegistryActor` suite, the taint/toleration scheduling suite and the
@@ -122,10 +126,14 @@ matches the committed `verification/tla/generated/ProcessRegistry.{tla,cfg}` byt
   MUST reference the moved DTO package through its nib import path and document the new generated
   file location; the spec directives (`//sofa:actor`, `//tla:*`, `//sofa:rpc`, invariant/liveness
   declarations) MUST be unchanged so the generated TLA+ model stays byte-identical.
-- **FR-009**: `internal/actor/registry`, `internal/actor/gen/registry` and
-  `internal/actor/gen/registry/domain` MUST keep compiling as facades built exclusively from real
-  type aliases and plain value/function forwards, each carrying the standard Stage 12 deprecation
-  notice.
+- **FR-009**: `internal/actor/registry` and `internal/actor/gen/registry` MUST keep compiling as
+  facades built exclusively from real type aliases and plain value/function forwards, each carrying
+  the standard Stage 12 deprecation notice. `internal/actor/gen/registry/domain` MUST be removed: it
+  had no remaining importer, and the `var` forward a facade would need is an HP003 violation.
+- **FR-009b**: The compiler MUST resolve the field shape of an imported request/response struct
+  through a Go type alias (`types.Unalias`), so a frozen protocol type reached through a Stage 12
+  facade keeps feeding the TLA+ backend; this is behaviour-preserving for every named-type spec and
+  is what keeps `TestGenTLA_QualifiedRequestStruct` green on the alias migration.
 - **FR-010**: `.github/workflows/formal-actor-specs.yml` MUST watch the new nib paths and run the
   domain purity gate over both trees.
 - **FR-011**: No file under the parallel-owner forbidden areas may be modified:
@@ -152,8 +160,7 @@ matches the committed `verification/tla/generated/ProcessRegistry.{tla,cfg}` byt
 - `nib/actor/registry/domain.State` / `Policy` / `Verdict` — pure decision core.
 - `nib/actor/registry/gen/registry.ProcessRegistryActor` / `RegistryCtrl` / `RegistryDomain` — the
   generated Dapr actor and its control-state projection.
-- `internal/actor/registry`, `internal/actor/gen/registry`, `internal/actor/gen/registry/domain` —
-  transitional facades.
+- `internal/actor/registry`, `internal/actor/gen/registry` — transitional facades.
 
 ## Success Criteria
 

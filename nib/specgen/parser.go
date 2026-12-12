@@ -790,7 +790,10 @@ func qualifiedStructFields(ir *ActorSpecIR, imported map[string]*types.Package, 
 	if obj == nil {
 		return nil, false
 	}
-	named, ok := obj.Type().(*types.Named)
+	// A frozen protocol type may reach the spec through a type alias
+	// (`type Req = otherpkg.Req`), which go/types models as *types.Alias rather
+	// than *types.Named; unalias first so the field shape stays visible.
+	named, ok := types.Unalias(obj.Type()).(*types.Named)
 	if !ok {
 		return nil, false
 	}

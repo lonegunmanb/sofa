@@ -580,3 +580,45 @@ func TestResolveActorGoPackageIgnoresForeignInterfaceFile(t *testing.T) {
 	require.NoError(t, err, "another actor's shared interface file must not make the package ambiguous")
 	assert.Equal(t, cutover, dir)
 }
+
+// TestResolveActorGoPackageFindsNibGenTree covers Stage 12 slice 183's move of
+// the registry actor into the nib substrate tree, which nests the generated
+// package one level deeper: nib/actor/<name>/gen/<name>. Without that scan root
+// the drift gate would resolve nothing and silently stop verifying the
+// extracted actor.
+func TestResolveActorGoPackageFindsNibGenTree(t *testing.T) {
+	root := t.TempDir()
+	units := parseUnits(t, filepath.Join("..", "..", "internal", "specgen", "testdata", "tlarange"))
+	files, err := specgen.GenerateGo(units[0].ir, specgen.GoGenOptions{Package: units[0].ir.Package})
+	require.NoError(t, err)
+
+	genRoot := filepath.Join(root, "nib", "actor", units[0].ir.Package, "gen", units[0].ir.Package)
+	require.NoError(t, os.MkdirAll(genRoot, 0o755))
+	writeGeneratedFiles(t, genRoot, files)
+
+	dir, err := resolveActorGoPackage(root, units[0].ir)
+	require.NoError(t, err)
+	assert.Equal(t, genRoot, dir, "the nib gen tree must be a resolution root like internal/actor/gen")
+}
+
+// TestSubstrateImportsForPicksNibBelowNibRoot pins the boundary rule: only a
+// package that physically lives under nib/ may import the nib substrate, so
+// every internal/... actor keeps the byte-identical historical import block.
+func TestSubstrateImportsForPicksNibBelowNibRoot(t *testing.T) {
+	root := t.TempDir()
+
+	assert.Nil(t, substrateImportsFor(root, ""), "an unresolved actor writes nothing and keeps the default imports")
+	assert.Nil(t, substrateImportsFor(root, filepath.Join(root, "internal", "actor", "gen", "merge")),
+		"an internal package must keep the internal facades")
+	assert.Nil(t, substrateImportsFor(root, filepath.Join(root, "nibble", "actor")),
+		"a sibling directory that merely starts with nib must not match")
+
+	for _, rel := range [][]string{
+		{"nib", "actor", "registry", "gen", "registry"},
+		{"nib"},
+	} {
+		target := filepath.Join(append([]string{root}, rel...)...)
+		assert.Equal(t, specgen.NibSubstrateImports(), substrateImportsFor(root, target),
+			"a package under nib/ must import the nib substrate")
+	}
+}
