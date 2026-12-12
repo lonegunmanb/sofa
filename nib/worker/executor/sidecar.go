@@ -222,3 +222,10 @@ type SidecarSession interface {
 type SidecarOpener interface {
 	Open(ctx context.Context, rec LiveSessionRecord) (SidecarSession, error)
 }
+
+// SidecarSessionRegistrar is the name the substrate design uses for SidecarOpener: the seam that
+// turns a live session record into an independently driven read-only sidecar session.
+type SidecarSessionRegistrar = SidecarOpener
+
+// SidecarHook is the name the worker-executor slice uses for SidecarOpener.
+type SidecarHook = SidecarOpener

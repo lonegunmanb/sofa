@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
@@ -106,6 +107,20 @@ var commitSHAPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 // ValidCommitSHA reports whether sha is a full lowercase 40-hex commit id.
 func ValidCommitSHA(sha string) bool {
 	return commitSHAPattern.MatchString(sha)
+}
+
+// Plan returns the human-approved plan text carried by the directive: the clarification for a
+// clarify_and_rework ruling, otherwise the selected plan.
+func (d *ArbitrationResumeDirective) Plan() string {
+	if d == nil {
+		return ""
+	}
+	switch d.Action {
+	case ArbitrationDirectiveClarifyAndRework:
+		return strings.TrimSpace(d.HumanFeedback)
+	default:
+		return strings.TrimSpace(d.SelectedPlan)
+	}
 }
 
 // ValidateApproveE2Fingerprint rejects a directive that cannot bind approve_e2 to an exact

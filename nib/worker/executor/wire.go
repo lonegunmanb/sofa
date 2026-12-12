@@ -82,13 +82,3 @@ type SourceCredential struct {
 	TokenRef  *string `json:"token_ref,omitempty"`
 	SSHKeyRef *string `json:"ssh_key_ref,omitempty"`
 }
-
-// TrapRework describes one rework target a trap may request when its probe fails.
-type TrapRework struct {
-	Name          string   `json:"name"`
-	On            []string `json:"on,omitempty"`
-	Target        string   `json:"target,omitempty"`
-	TargetRaw     string   `json:"target_raw,omitempty"`
-	MaxReworks    int      `json:"max_reworks,omitempty"`
-	MaxReworksSet bool     `json:"max_reworks_set,omitempty"`
-}
