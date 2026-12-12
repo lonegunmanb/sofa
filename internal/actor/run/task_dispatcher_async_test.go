@@ -11,6 +11,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/stretchr/testify/assert"
@@ -26,6 +27,7 @@ func (h *runHarness) useAsyncTaskDispatcher(t *testing.T, pub *relayAsyncPublish
 		nodeCtrl = h.nodeCtrl
 	}
 	fresh := run.NewRunActor(run.RunOptions{
+		Hooks:             sofahooks.SofaRunHooks{},
 		RelayPublisher:    pub,
 		TaskDispatcher:    disp,
 		BlobStore:         h.blobStore,

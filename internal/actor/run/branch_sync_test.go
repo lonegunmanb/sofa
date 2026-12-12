@@ -10,6 +10,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/git"
 )
@@ -52,6 +53,7 @@ func (c *branchReportingNodeController) GetNodeState(ctx context.Context, runID,
 func (h *runHarness) withNodeController(t *testing.T, ctrl run.NodeController) *run.RunActor {
 	t.Helper()
 	fresh := run.NewRunActor(run.RunOptions{
+		Hooks:             sofahooks.SofaRunHooks{},
 		BlobStore:         h.blobStore,
 		BundleCacheRoot:   filepath.Join(t.TempDir(), "branches-bundles"),
 		NodeController:    ctrl,

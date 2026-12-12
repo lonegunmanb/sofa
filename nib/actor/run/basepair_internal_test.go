@@ -8,8 +8,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/plan"
+	"github.com/lonegunmanb/sofa/nib/plan"
+	"github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
 // These cases pin the dispatch-side precedence of resolveWorkerBasePair, including the upstream refs
@@ -176,14 +176,14 @@ func TestPrepareWorkerDispatchLocked_UnresolvableUpstreamLeavesRecordUntouched(t
 	assert.Equal(t, uint64(0), rec.CurrentEpoch)
 }
 
-// stubGitAdapter satisfies git.Adapter by embedding the interface: only ResolveBranchSHA is exercised
+// stubGitAdapter satisfies executor.GitAdapter by embedding the interface: only ResolveBranchSHA is exercised
 // by the dispatch pair resolution, and every other method panics if the code under test starts calling
 // an unexpected boundary.
 type stubGitAdapter struct {
-	git.Adapter
+	executor.GitAdapter
 	resolveErr error
 }
 
-func (s stubGitAdapter) ResolveBranchSHA(context.Context, string, string, git.AuthConfig) (string, error) {
+func (s stubGitAdapter) ResolveBranchSHA(context.Context, string, string, executor.AuthConfig) (string, error) {
 	return "", s.resolveErr
 }

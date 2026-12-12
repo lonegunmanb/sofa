@@ -1,11 +1,12 @@
-// Package sofaorchestrator is sofa's implementation of the generic Run orchestrator's host seam. It is
+// Package sofahooks is sofa's implementation of the generic Run orchestrator's host seam. It is
 // the only place where the orchestrator's product-specific dependencies (the Git CLI boundary, the
 // diverge HCL merger and the generated Publication state machine) are bound together, so
 // internal/actor/run itself stays domain-agnostic.
-package sofaorchestrator
+package sofahooks
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sort"
 	"strings"
@@ -344,6 +345,9 @@ func workerConfigFromSpec(c workerspec.Config) run.WorkerConfig {
 	}
 	if addresses := actorcfg.WorkerConfigResourceAddresses(c.ResourceRefs()); len(addresses) > 0 {
 		out.ResourceAddresses = addresses
+	}
+	if raw, err := json.Marshal(c); err == nil {
+		out.Raw = raw
 	}
 	return out
 }

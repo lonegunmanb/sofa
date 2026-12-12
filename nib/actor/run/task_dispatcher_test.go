@@ -9,11 +9,10 @@ import (
 	"time"
 
 	"github.com/dapr/go-sdk/actor"
-	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
-	"github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/applyeval"
-	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/protocol"
+	actorcfg "github.com/lonegunmanb/sofa/nib/actor/config"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
+	"github.com/lonegunmanb/sofa/nib/protocol"
+	"github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -105,14 +104,14 @@ func (m *probeStateManager) seed(t *testing.T, stateName string, value any) {
 	require.NoError(t, m.Save(context.Background()))
 }
 
-// probeGitAdapter satisfies git.Adapter by embedding the interface: these tests only exercise the
+// probeGitAdapter satisfies executor.GitAdapter by embedding the interface: these tests only exercise the
 // paths the dispatcher actually calls.
 type probeGitAdapter struct {
-	git.Adapter
+	executor.GitAdapter
 	mu         sync.Mutex
 	resolved   []string
 	anchored   []string
-	auths      []git.AuthConfig
+	auths      []executor.AuthConfig
 	resolveFn  func(repoURL, ref string) (string, error)
 	anchorErr  error
 	branchTips map[string]string
@@ -121,7 +120,7 @@ type probeGitAdapter struct {
 	maxActive  int
 }
 
-func (p *probeGitAdapter) ResolveBranchSHA(_ context.Context, repoURL, ref string, auth git.AuthConfig) (string, error) {
+func (p *probeGitAdapter) ResolveBranchSHA(_ context.Context, repoURL, ref string, auth executor.AuthConfig) (string, error) {
 	p.mu.Lock()
 	p.resolved = append(p.resolved, repoURL+"@"+ref)
 	p.auths = append(p.auths, auth)
@@ -132,7 +131,7 @@ func (p *probeGitAdapter) ResolveBranchSHA(_ context.Context, repoURL, ref strin
 	return "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678", nil
 }
 
-func (p *probeGitAdapter) AnchorBranchAtCommit(_ context.Context, repoURL, baseSHA, targetBranch, expectedOldSHA string, auth git.AuthConfig) error {
+func (p *probeGitAdapter) AnchorBranchAtCommit(_ context.Context, repoURL, baseSHA, targetBranch, expectedOldSHA string, auth executor.AuthConfig) error {
 	p.mu.Lock()
 	p.anchored = append(p.anchored, baseSHA+"->"+targetBranch)
 	p.auths = append(p.auths, auth)
@@ -151,7 +150,7 @@ func (p *probeGitAdapter) AnchorBranchAtCommit(_ context.Context, repoURL, baseS
 	return p.anchorErr
 }
 
-func (p *probeGitAdapter) BranchContainsSHA(_ context.Context, repoURL, remoteBranch, targetSHA string, _ git.AuthConfig) (string, bool, error) {
+func (p *probeGitAdapter) BranchContainsSHA(_ context.Context, repoURL, remoteBranch, targetSHA string, _ executor.AuthConfig) (string, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	tip := p.branchTips[remoteBranch]
@@ -284,7 +283,7 @@ func TestRunActor_OnAfterStepResultUnlocksBeforeMirroringToNodeActor(t *testing.
 				AfterSteps: []AfterStepRecord{{
 					Index:   0,
 					Address: "action.tool.publish",
-					Kind:    applyeval.AfterKindAction,
+					Kind:    AfterKindAction,
 					Status:  node.StatusRunning,
 				}},
 			},
@@ -613,7 +612,7 @@ func TestRunActor_OnTrapPollResultTransportFailureClearsInFlight(t *testing.T) {
 				AfterSteps: []AfterStepRecord{{
 					Index:           0,
 					Address:         "trap.probe.gate",
-					Kind:            applyeval.AfterKindTrap,
+					Kind:            AfterKindTrap,
 					Status:          node.StatusArmed,
 					PollInFlight:    true,
 					PollStartedAt:   started,

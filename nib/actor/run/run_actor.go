@@ -25,26 +25,26 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
-	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
-	"github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/actor/relay"
-	"github.com/lonegunmanb/sofa/internal/artifact"
-	"github.com/lonegunmanb/sofa/internal/blob"
-	"github.com/lonegunmanb/sofa/internal/daprhost"
-	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
-	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
-	mcppkg "github.com/lonegunmanb/sofa/internal/mcp"
-	"github.com/lonegunmanb/sofa/internal/plan"
-	"github.com/lonegunmanb/sofa/internal/protocol"
-	"github.com/lonegunmanb/sofa/internal/provider"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	"github.com/lonegunmanb/sofa/internal/session"
-	corespec "github.com/lonegunmanb/sofa/internal/spec"
-	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+	actorcfg "github.com/lonegunmanb/sofa/nib/actor/config"
 	"github.com/lonegunmanb/sofa/nib/actor/mergeapi"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/daprhost"
 	"github.com/lonegunmanb/sofa/nib/gitx"
+	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
+	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
+	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
+	"github.com/lonegunmanb/sofa/nib/plan"
+	"github.com/lonegunmanb/sofa/nib/protocol"
+	"github.com/lonegunmanb/sofa/nib/provider"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	"github.com/lonegunmanb/sofa/nib/session"
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
+	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/zclconf/go-cty/cty"
 	"golang.org/x/sync/errgroup"
@@ -1569,6 +1569,21 @@ func (a *RunActor) ensureArchiveLoaded(ctx context.Context, st persistedRunState
 	}
 	a.mu.Unlock()
 	return loaded, nil
+}
+
+// SourceRecord is one resolved source declaration. It is exported so hosts and integration tests
+// can inspect the control plane's source resolution without reaching into actor state.
+type SourceRecord = sourceRecord
+
+// ResolvePlanSources resolves every source block of a plan through the configured config manager
+// and Git adapter. It is a thin exported delegate of the production startup path.
+func (a *RunActor) ResolvePlanSources(
+	ctx context.Context,
+	runID, namespace string,
+	runOverrides map[string]string,
+	root *plan.Plan,
+) (map[string]SourceRecord, []gitx.SourceRef, error) {
+	return a.resolvePlanSources(ctx, runID, namespace, runOverrides, root)
 }
 
 func (a *RunActor) resolvePlanSources(
@@ -4528,9 +4543,13 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	if _, anchorErr := a.ensureBaseAnchorLocked(ctx, st, rec, repoURL, nibexecutor.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}, res); anchorErr != nil {
 		return false, anchorErr
 	}
-	matJSON, matErr := json.Marshal(mat)
-	if matErr != nil {
-		return false, fmt.Errorf("run: encode worker config: %w", matErr)
+	matJSON := mat.Raw
+	if len(matJSON) == 0 {
+		encoded, matErr := json.Marshal(mat)
+		if matErr != nil {
+			return false, fmt.Errorf("run: encode worker config: %w", matErr)
+		}
+		matJSON = encoded
 	}
 	if a.opts.TaskDispatcher != nil && !rec.BaseAnchorPublished {
 		// Async anchor publication is outstanding: cloning from an unpublished `sofa/base` ref

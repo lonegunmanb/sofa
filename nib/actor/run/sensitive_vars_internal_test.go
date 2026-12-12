@@ -3,7 +3,7 @@ package run
 import (
 	"testing"
 
-	corespec "github.com/lonegunmanb/sofa/internal/spec"
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/zclconf/go-cty/cty"
 )

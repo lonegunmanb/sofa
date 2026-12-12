@@ -1,6 +1,7 @@
 package run
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -42,6 +43,8 @@ type WorkerImport struct {
 // WorkerConfig is the host materialization of one worker declaration. It carries only the fields
 // the generic orchestrator consumes; the host keeps the full configuration behind its own type.
 type WorkerConfig struct {
+	// Raw is the host's complete worker-configuration JSON, forwarded verbatim to the node boundary.
+	Raw               json.RawMessage
 	SourceURL         string
 	Upstream          cty.Value
 	UpstreamRef       string

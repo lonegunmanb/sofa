@@ -8,7 +8,7 @@ import (
 
 	"github.com/dapr/go-sdk/actor"
 
-	"github.com/lonegunmanb/sofa/internal/actor/node"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 

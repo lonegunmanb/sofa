@@ -3,7 +3,7 @@ package run
 import (
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 	"github.com/stretchr/testify/assert"
 )
 

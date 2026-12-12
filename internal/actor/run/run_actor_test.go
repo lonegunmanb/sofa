@@ -16,6 +16,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/protocol"
@@ -563,6 +564,7 @@ func newRunHarnessWithNodeControllerTuned(t *testing.T, runID string, wrap func(
 
 	runSM := newMemoryStateManager()
 	runOpts := run.RunOptions{
+		Hooks:             sofahooks.SofaRunHooks{},
 		BlobStore:         bs,
 		BundleCacheRoot:   bundleRoot,
 		NodeController:    nodeController,
@@ -3062,6 +3064,7 @@ func (h *runHarness) useRelayAsyncMode(t *testing.T, pub *relayAsyncPublisher, n
 		index = &operatorAdapter{op: h.opActor}
 	}
 	fresh := run.NewRunActor(run.RunOptions{
+		Hooks:             sofahooks.SofaRunHooks{},
 		RelayPublisher:    pub,
 		BlobStore:         h.blobStore,
 		BundleCacheRoot:   filepath.Join(t.TempDir(), "async-bundles"),
@@ -3756,6 +3759,7 @@ func (h *runHarness) useRelayAsyncModeWithEvents(t *testing.T, pub *relayAsyncPu
 		events = h.events
 	}
 	fresh := run.NewRunActor(run.RunOptions{
+		Hooks:             sofahooks.SofaRunHooks{},
 		RelayPublisher:    pub,
 		BlobStore:         h.blobStore,
 		BundleCacheRoot:   filepath.Join(t.TempDir(), "async-bundles"),
@@ -4812,6 +4816,7 @@ worker "w1" {
 func (h *runHarness) useLegacyMode(t *testing.T) {
 	t.Helper()
 	fresh := run.NewRunActor(run.RunOptions{
+		Hooks:             sofahooks.SofaRunHooks{},
 		BlobStore:         h.blobStore,
 		BundleCacheRoot:   filepath.Join(t.TempDir(), "legacy-bundles"),
 		NodeController:    h.nodeCtrl,
