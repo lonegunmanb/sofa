@@ -18,7 +18,7 @@ CONTAINER_HARNESS_MARKER = Path("/.sofa/harness")
 SESSION_STORE_CONTAINER_PREFIX = "/.sofa/"
 DEFAULT_UPSTREAM_BASE_URL = "https://api.anthropic.com"
 
-AUTH_MODES = {"", "auto", "host"}
+AUTH_MODES = {"", "auto", "host", "provider"}
 
 SENSITIVE_ENV_KEYS = {
     "ANTHROPIC_API_KEY",
@@ -74,7 +74,7 @@ def parse_auth_mode(harness_options: dict[str, str] | None) -> str:
     mode = (raw or "").strip().lower()
     if mode not in AUTH_MODES:
         raise UnsupportedCapabilityError(
-            f"unsupported harness option auth_mode={raw!r}; expected auto or host"
+            f"unsupported harness option auth_mode={raw!r}; expected auto, host, or provider"
         )
     return mode
 
@@ -237,6 +237,33 @@ def resolve_auth(
         child_env[key] = value
 
     provider_set = params.provider is not None and bool((params.provider.type or "").strip())
+    env_provider_credentials = any(
+        params.harness_env.get(key, "").strip() for key in PROVIDER_CREDENTIAL_ENV_KEYS
+    )
+
+    if auth_mode == "provider":
+        # Strict provider semantics: credentials must arrive from an explicit
+        # model_provider block (or explicit harness_env credentials) and are
+        # always proxied in memory. Never fall back to a host login, even when
+        # sandbox.runtime = "host" and ~/.claude credentials are present.
+        if params.provider is not None:
+            proxy = _require_provider(params)
+        elif env_provider_credentials:
+            proxy = _require_env_credentials(params)
+        else:
+            raise AuthenticationError(
+                "harness option auth_mode='provider' requires a model_provider block "
+                "with api_key or bearer_token (or explicit provider credentials via harness_env)"
+            )
+        config_dir = _session_config_dir(params, child_env)
+        return AuthResolution(
+            mode="provider",
+            claude_config_dir=config_dir,
+            child_env=child_env,
+            proxy=proxy,
+            secrets=(proxy.secret,),
+        )
+
     if auth_mode == "host":
         if is_container:
             raise AuthenticationError(
@@ -256,7 +283,7 @@ def resolve_auth(
         config_dir = _session_config_dir(params, child_env)
         return AuthResolution(mode="provider", claude_config_dir=config_dir, child_env=child_env, proxy=proxy, secrets=(proxy.secret,))
 
-    if any(params.harness_env.get(key, "").strip() for key in PROVIDER_CREDENTIAL_ENV_KEYS):
+    if env_provider_credentials:
         proxy = _require_env_credentials(params)
         config_dir = _session_config_dir(params, child_env)
         return AuthResolution(mode="env", claude_config_dir=config_dir, child_env=child_env, proxy=proxy, secrets=(proxy.secret,))
