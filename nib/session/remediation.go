@@ -47,6 +47,11 @@ const pauseRemediationGraceDenialReason = "remediation grace exhausted: call " +
 	"after fixing the workspace, or call " + ToolSofaRequestDecision +
 	" if the blocker cannot be fixed from inside the workspace"
 
+// IgnoreRuleToolName is the host tool the remediation guidance tells the Agent
+// to use for adding ignore rules. Sofa keeps its historical name; a domain that
+// exposes a different tool can override this before running sessions.
+var IgnoreRuleToolName = "sofa_gitignore"
+
 // RemediationOutcome reports how Gate 2 accounted one workspace rejection.
 type RemediationOutcome struct {
 	// Remediable is false when the failure cannot be fixed from inside the workspace.
@@ -78,13 +83,13 @@ func (o RemediationOutcome) Guidance() string {
 				"(remediable rejection %d of %d before escalation). Fix the workspace — delete generated output or "+
 				"add ignore rules with %s — then call %s again. %s and the board tools stay available.",
 				o.GraceCallsGranted, o.ConsecutiveFailures, maxConsecutiveRemediableWorkspaceFailures,
-				ToolSofaGitignore, ToolSofaPause, ToolSofaRequestDecision)
+				IgnoreRuleToolName, ToolSofaPause, ToolSofaRequestDecision)
 		}
 		return fmt.Sprintf("Gate 2 granted a remediation grace budget of %d non-checkpoint tool calls "+
 			"(remediable rejection %d of %d before escalation). Fix the workspace — delete generated output or "+
 			"add ignore rules with %s — then call %s again. %s and terminate tools stay blocked.",
 			o.GraceCallsGranted, o.ConsecutiveFailures, maxConsecutiveRemediableWorkspaceFailures,
-			ToolSofaGitignore, ToolSofaCheckpoint, ToolSofaCompleteWork)
+			IgnoreRuleToolName, ToolSofaCheckpoint, ToolSofaCompleteWork)
 	}
 	if o.PauseRequested {
 		return fmt.Sprintf("remediation needed: fix the workspace, then call %s again. %s stays blocked until the "+

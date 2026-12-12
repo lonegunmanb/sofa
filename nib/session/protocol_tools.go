@@ -4,14 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
 	"strings"
 	"sync"
 
-	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
+	nibspec "github.com/lonegunmanb/sofa/nib/spec"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 )
 
@@ -109,6 +110,72 @@ type WorkProtocolOptions struct {
 	PreviousEpoch *PreviousEpochReference
 }
 
+// GitExecutableModeSetter records a Git executable bit without touching `.git`
+// from the Agent side. *git.CLIAdapter implements it; tests inject a fake.
+type GitExecutableModeSetter interface {
+	SetExecutableMode(ctx context.Context, workspaceDir string, paths []string, executable bool) error
+}
+
+// GitignoreHost reads and edits the workspace `.gitignore` on the host side.
+// *git.CLIAdapter implements it; tests inject a fake.
+type GitignoreHost interface {
+	ReadGitignore(ctx context.Context, workspaceDir string) (nibspec.GitignoreReadResult, error)
+	UpdateGitignore(ctx context.Context, workspaceDir, action string, patterns []string) (nibspec.GitignoreUpdateResult, error)
+}
+
+// WorkProtocolExtension contributes domain-specific host tools to Work sessions.
+// sofa registers git_chmod and gitignore; r42 can register its own tools.
+type WorkProtocolExtension interface {
+	ContributeWorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler)
+}
+
+var (
+	workProtocolExtensionMu sync.RWMutex
+	workProtocolExtensions  []WorkProtocolExtension
+)
+
+// RegisterWorkProtocolExtension appends ext to the Work-session tool extensions.
+// Registration is intended for init-time wiring; it is safe for concurrent use.
+func RegisterWorkProtocolExtension(ext WorkProtocolExtension) {
+	if ext == nil {
+		return
+	}
+	workProtocolExtensionMu.Lock()
+	workProtocolExtensions = append(workProtocolExtensions, ext)
+	workProtocolExtensionMu.Unlock()
+}
+
+func registeredWorkProtocolExtensions() []WorkProtocolExtension {
+	workProtocolExtensionMu.RLock()
+	defer workProtocolExtensionMu.RUnlock()
+	return append([]WorkProtocolExtension(nil), workProtocolExtensions...)
+}
+
+// IsReadOnlyQCSessionRole reports whether role denotes the read-only QC phase.
+func IsReadOnlyQCSessionRole(role string) bool { return isReadOnlyQCSessionRole(role) }
+
+// DecodeStrictJSONObject forwards to the protocol decoder for domain extensions.
+func DecodeStrictJSONObject(raw []byte, dst any) error { return decodeStrictJSONObject(raw, dst) }
+
+// ModelProtocolRejection renders the shared model-facing rejection envelope.
+func ModelProtocolRejection(message string) runtime.ToolOutput {
+	return modelProtocolRejection(message)
+}
+
+// ModelAcceptedJSON renders the shared model-facing acceptance envelope.
+func ModelAcceptedJSON(payload any) runtime.ToolOutput { return modelAcceptedJSON(payload) }
+
+// MustMarshalSchema marshals a tool JSON schema, matching the built-in tools.
+func MustMarshalSchema(schema map[string]any) []byte { return mustMarshalSchema(schema) }
+
+func isRemediableWorkspaceFailure(err error) bool {
+	var remediable interface{ RemediableWorkspaceFailure() bool }
+	if !errors.As(err, &remediable) {
+		return false
+	}
+	return remediable.RemediableWorkspaceFailure()
+}
+
 // WorkProtocolTools builds HostToolSpecs and gated ToolHandlers for a Work session.
 func WorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 	specs := make([]runtime.HostToolSpec, 0, 10)
@@ -174,35 +241,19 @@ func WorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runti
 		handlers[ToolSofaEscalate] = gates.WrapHostTool(ToolSofaEscalate, HostToolHandoff, "", escalateHandler(gates, opts.AgentEscalatedFallbacks))
 	}
 
-	// Windows filesystems cannot persist the POSIX executable bit, so the Agent records it through a
-	// host tool instead of editing `.git` or chmodding the index directly. This is a Work-only tool:
-	// a read-only QC role must never be able to mutate the index it is auditing.
-	if gitChmodMountable(opts) {
-		specs = append(specs, runtime.HostToolSpec{
-			Name:                 ToolSofaGitChmod,
-			Description:          "Record the Git executable bit (100755/100644) for workspace files on a Windows host without touching .git. Paths must stay inside the workspace and writable_paths.",
-			ParametersJSONSchema: gitChmodSchemaJSON(),
-		})
-		handlers[ToolSofaGitChmod] = gates.WrapHostTool(ToolSofaGitChmod, HostToolBusiness, "", gitChmodHandler(opts))
-	}
-
-	// The gitignore tool is the only sanctioned way for the Agent to change ignore rules. Because the
-	// host records the SHA-256 of every file it writes, `.gitignore` stays exempt from writable_paths
-	// only while the on-disk bytes still match; direct bash/edit tampering is still caught.
-	if gitignoreMountable(opts) {
-		specs = append(specs, runtime.HostToolSpec{
-			Name:                 ToolSofaGitignore,
-			Description:          "Read or update the workspace .gitignore without disturbing existing rules or comments. Use it instead of editing .gitignore directly so the change stays exempt from writable_paths.",
-			ParametersJSONSchema: gitignoreSchemaJSON(),
-		})
-		handlers[ToolSofaGitignore] = gates.WrapHostTool(ToolSofaGitignore, HostToolBusiness, "", gitignoreHandler(opts))
+	for _, ext := range registeredWorkProtocolExtensions() {
+		extSpecs, extHandlers := ext.ContributeWorkProtocolTools(gates, opts)
+		specs = append(specs, extSpecs...)
+		for name, handler := range extHandlers {
+			handlers[name] = handler
+		}
 	}
 
 	return specs, handlers
 }
 
 // QCProtocolTools builds HostToolSpecs and gated ToolHandlers for a QC audit session.
-func QCProtocolTools(gates *GateController, ledger *QCLedger) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
+func QCProtocolTools(gates *GateController, ledger QCLedger) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 	specs := []runtime.HostToolSpec{
 		{
 			Name:                 ToolSofaQCOpenIssues,
@@ -232,7 +283,7 @@ func QCProtocolTools(gates *GateController, ledger *QCLedger) ([]runtime.HostToo
 // Worker session.
 func WorkNegotiationProtocolTools(
 	gates *GateController,
-	ledger *QCLedger,
+	ledger QCLedger,
 	pendingIDs []string,
 	round int,
 ) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler, *NegotiationTurnState) {
@@ -257,7 +308,7 @@ func WorkNegotiationProtocolTools(
 // read-only QC negotiation turn.
 func QCNegotiationProtocolTools(
 	gates *GateController,
-	ledger *QCLedger,
+	ledger QCLedger,
 	disputedIDs []string,
 	round int,
 ) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler, *NegotiationTurnState) {
@@ -398,7 +449,7 @@ func WrapCustomTerminateHandler(gates *GateController, exec *toolruntime.Executo
 
 		unauth, valErr := gates.hooks.ValidateWorkspaceForHandoff(ctx)
 		if valErr != nil {
-			guidance := gates.RecordRemediableWorkspaceFailure(git.IsRemediableWorkspaceFailure(valErr)).Guidance()
+			guidance := gates.RecordRemediableWorkspaceFailure(isRemediableWorkspaceFailure(valErr)).Guidance()
 			return runtime.ToolOutput{
 				ResultType:       runtime.HostToolResultFailure,
 				TextResultForLLM: appendRemediationGuidance(valErr.Error(), guidance),
@@ -437,7 +488,7 @@ func checkpointHandler(gates *GateController, writablePaths []string) runtime.To
 		if err != nil {
 			// Only workspace-limit rejections are Agent-fixable; a host-side failure (for example a
 			// rejected git push) must escalate to the human operator instead of granting grace calls.
-			guidance := gates.RecordRemediableWorkspaceFailure(git.IsRemediableWorkspaceFailure(err)).Guidance()
+			guidance := gates.RecordRemediableWorkspaceFailure(isRemediableWorkspaceFailure(err)).Guidance()
 			return runtime.ToolOutput{
 				ResultType:       runtime.HostToolResultFailure,
 				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("workspace validation error: %v", err), guidance),
@@ -452,7 +503,7 @@ func checkpointHandler(gates *GateController, writablePaths []string) runtime.To
 		if err := gates.hooks.OnCheckpointRequested(ctx, diary); err != nil {
 			// A push/repository failure is not fixable from inside the workspace, so only a typed
 			// workspace-limit rejection raised through this path earns the remediation budget.
-			guidance := gates.RecordRemediableWorkspaceFailure(git.IsRemediableWorkspaceFailure(err)).Guidance()
+			guidance := gates.RecordRemediableWorkspaceFailure(isRemediableWorkspaceFailure(err)).Guidance()
 			return runtime.ToolOutput{
 				ResultType:       runtime.HostToolResultFailure,
 				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("checkpoint failed: %v", err), guidance),
@@ -490,7 +541,7 @@ func pauseHandler(gates *GateController, writablePaths []string) runtime.ToolHan
 		if err != nil {
 			// The pause gate grants the same bounded repair budget as Gate 2, so a workspace-limit
 			// rejection stays Agent-fixable while a host-side failure escalates to the human operator.
-			guidance := gates.RecordRemediableWorkspaceFailure(git.IsRemediableWorkspaceFailure(err)).Guidance()
+			guidance := gates.RecordRemediableWorkspaceFailure(isRemediableWorkspaceFailure(err)).Guidance()
 			return runtime.ToolOutput{
 				ResultType:       runtime.HostToolResultFailure,
 				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("workspace validation error: %v", err), guidance),
@@ -503,7 +554,7 @@ func pauseHandler(gates *GateController, writablePaths []string) runtime.ToolHan
 		}
 
 		if err := gates.hooks.OnCheckpointRequested(ctx, diary); err != nil {
-			guidance := gates.RecordRemediableWorkspaceFailure(git.IsRemediableWorkspaceFailure(err)).Guidance()
+			guidance := gates.RecordRemediableWorkspaceFailure(isRemediableWorkspaceFailure(err)).Guidance()
 			return runtime.ToolOutput{
 				ResultType:       runtime.HostToolResultFailure,
 				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("checkpoint failed: %v", err), guidance),
@@ -532,7 +583,7 @@ func completeWorkHandler(gates *GateController, writablePaths []string) runtime.
 
 		unauth, err := gates.hooks.ValidateWorkspaceForHandoff(ctx)
 		if err != nil {
-			guidance := gates.RecordRemediableWorkspaceFailure(git.IsRemediableWorkspaceFailure(err)).Guidance()
+			guidance := gates.RecordRemediableWorkspaceFailure(isRemediableWorkspaceFailure(err)).Guidance()
 			return runtime.ToolOutput{
 				ResultType:       runtime.HostToolResultFailure,
 				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("workspace validation error: %v", err), guidance),
@@ -679,7 +730,7 @@ func escalateHandler(gates *GateController, allowedFallbacks []string) runtime.T
 	}
 }
 
-func qcOpenIssuesHandler(ledger *QCLedger) runtime.ToolHandler {
+func qcOpenIssuesHandler(ledger QCLedger) runtime.ToolHandler {
 	return func(_ context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
 		if ledger == nil {
 			msg := "qc ledger is not configured"
@@ -702,7 +753,7 @@ func qcOpenIssuesHandler(ledger *QCLedger) runtime.ToolHandler {
 	}
 }
 
-func qcResolveIssuesHandler(ledger *QCLedger) runtime.ToolHandler {
+func qcResolveIssuesHandler(ledger QCLedger) runtime.ToolHandler {
 	return func(_ context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
 		if ledger == nil {
 			msg := "qc ledger is not configured"
@@ -726,7 +777,7 @@ func qcResolveIssuesHandler(ledger *QCLedger) runtime.ToolHandler {
 	}
 }
 
-func qcSubmitVerdictHandler(gates *GateController, ledger *QCLedger) runtime.ToolHandler {
+func qcSubmitVerdictHandler(gates *GateController, ledger QCLedger) runtime.ToolHandler {
 	return func(_ context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
 		if ledger == nil {
 			msg := "qc ledger is not configured"
@@ -773,7 +824,7 @@ type qcDisputeRuling struct {
 
 func qcRespondReviewHandler(
 	gates *GateController,
-	ledger *QCLedger,
+	ledger QCLedger,
 	pendingIDs []string,
 	round int,
 	state *NegotiationTurnState,
@@ -844,7 +895,7 @@ func qcRespondReviewHandler(
 
 func qcResolveDisputesHandler(
 	gates *GateController,
-	ledger *QCLedger,
+	ledger QCLedger,
 	disputedIDs []string,
 	round int,
 	state *NegotiationTurnState,
@@ -937,7 +988,7 @@ func qcResolveDisputesHandler(
 	}
 }
 
-func validateWorkerNegotiationDecisions(ledger *QCLedger, pendingIDs []string, decisions []qcWorkerDecision) error {
+func validateWorkerNegotiationDecisions(ledger QCLedger, pendingIDs []string, decisions []qcWorkerDecision) error {
 	expected, err := negotiationIDSet(pendingIDs)
 	if err != nil {
 		return err
@@ -979,7 +1030,7 @@ func validateWorkerNegotiationDecisions(ledger *QCLedger, pendingIDs []string, d
 	return nil
 }
 
-func validateQCDisputeRulings(ledger *QCLedger, disputedIDs []string, rulings []qcDisputeRuling) error {
+func validateQCDisputeRulings(ledger QCLedger, disputedIDs []string, rulings []qcDisputeRuling) error {
 	expected, err := negotiationIDSet(disputedIDs)
 	if err != nil {
 		return err
@@ -1039,7 +1090,7 @@ func negotiationIDSet(ids []string) (map[string]struct{}, error) {
 	return out, nil
 }
 
-func openBlockerIDSet(ledger *QCLedger) map[string]struct{} {
+func openBlockerIDSet(ledger QCLedger) map[string]struct{} {
 	open := ledger.OpenBlockerIssuesSnapshot()
 	out := make(map[string]struct{}, len(open))
 	for _, issue := range open {

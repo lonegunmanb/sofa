@@ -11,8 +11,8 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/provider"
+	nibspec "github.com/lonegunmanb/sofa/nib/spec"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 )
 
 const (
@@ -50,7 +50,7 @@ type WorkSessionConfig struct {
 	MaxProtocolAttempts   int
 	MaxTurns              int
 	ToolCallQuota         map[string]int
-	Fallbacks             []workerspec.FallbackConfig
+	Fallbacks             []nibspec.FallbackConfig
 	RetryPolicy           provider.RetryPolicy
 	StallTimeout          time.Duration
 	WatchdogCheckInterval time.Duration
@@ -94,7 +94,7 @@ type QCSessionConfig struct {
 	Opener                runtime.Opener
 	BaseSession           runtime.SessionConfig
 	Prompt                string
-	Ledger                *QCLedger
+	Ledger                QCLedger
 	Criteria              map[string]string
 	ToolExecutor          *toolruntime.Executor
 	ToolBindings          []toolruntime.ToolBinding
@@ -139,7 +139,7 @@ type WorkNegotiationConfig struct {
 	Opener                runtime.Opener
 	BaseSession           runtime.SessionConfig
 	Prompt                string
-	Ledger                *QCLedger
+	Ledger                QCLedger
 	PendingIssueIDs       []string
 	NegotiationRound      int
 	MaxProtocolAttempts   int
@@ -161,7 +161,7 @@ type QCNegotiationConfig struct {
 	Opener                runtime.Opener
 	BaseSession           runtime.SessionConfig
 	Prompt                string
-	Ledger                *QCLedger
+	Ledger                QCLedger
 	DisputedIssueIDs      []string
 	NegotiationRound      int
 	MaxProtocolAttempts   int
@@ -333,7 +333,7 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 
 	maxProto := cfg.MaxProtocolAttempts
 	if maxProto <= 0 {
-		maxProto = workerspec.DefaultMaxProtocolAttempts
+		maxProto = nibspec.DefaultMaxProtocolAttempts
 	}
 	maxTurns := cfg.MaxTurns
 	if maxTurns <= 0 {
@@ -397,7 +397,7 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 	ledger := cfg.Ledger
 	if ledger == nil {
 		var err error
-		ledger, err = NewQCLedger(cfg.Criteria)
+		ledger, err = newQCLedger(cfg.Criteria)
 		if err != nil {
 			return QCResult{}, err
 		}
@@ -519,7 +519,7 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 
 	maxProto := cfg.MaxProtocolAttempts
 	if maxProto <= 0 {
-		maxProto = workerspec.DefaultMaxProtocolAttempts
+		maxProto = nibspec.DefaultMaxProtocolAttempts
 	}
 	maxTurns := cfg.MaxTurns
 	if maxTurns <= 0 {
@@ -706,7 +706,7 @@ func RunArbitratorPhase(ctx context.Context, cfg ArbitratorSessionConfig) (Arbit
 
 	maxProto := cfg.MaxProtocolAttempts
 	if maxProto <= 0 {
-		maxProto = workerspec.DefaultMaxProtocolAttempts
+		maxProto = nibspec.DefaultMaxProtocolAttempts
 	}
 	maxTurns := cfg.MaxTurns
 	if maxTurns <= 0 {
@@ -823,7 +823,7 @@ func RunWorkNegotiationTurn(ctx context.Context, cfg WorkNegotiationConfig) (Neg
 
 	maxProto := cfg.MaxProtocolAttempts
 	if maxProto <= 0 {
-		maxProto = workerspec.DefaultMaxProtocolAttempts
+		maxProto = nibspec.DefaultMaxProtocolAttempts
 	}
 	maxTurns := cfg.MaxTurns
 	if maxTurns <= 0 {
@@ -920,7 +920,7 @@ func RunQCNegotiationTurn(ctx context.Context, cfg QCNegotiationConfig) (Negotia
 
 	maxProto := cfg.MaxProtocolAttempts
 	if maxProto <= 0 {
-		maxProto = workerspec.DefaultMaxProtocolAttempts
+		maxProto = nibspec.DefaultMaxProtocolAttempts
 	}
 	maxTurns := cfg.MaxTurns
 	if maxTurns <= 0 {
@@ -1338,7 +1338,7 @@ func customTerminateToolName(bindings []toolruntime.ToolBinding) string {
 	return ToolSofaCompleteWork
 }
 
-func collectAgentEscalatedFallbacks(fallbacks []workerspec.FallbackConfig) []string {
+func collectAgentEscalatedFallbacks(fallbacks []nibspec.FallbackConfig) []string {
 	var names []string
 	for _, fb := range fallbacks {
 		if slices.Contains(fb.On, "agent_escalated") {

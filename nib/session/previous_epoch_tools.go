@@ -11,10 +11,10 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 )
 
@@ -34,6 +34,14 @@ const (
 	previousEpochArtifactMaxFiles  = 2000
 )
 
+// sha40LowerPattern mirrors the frozen Git commit-SHA shape without importing a
+// concrete git implementation into the substrate.
+var sha40LowerPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+func isValidCommitSHA(sha string) bool {
+	return sha40LowerPattern.MatchString(sha)
+}
+
 // PreviousEpochReference is the host-side, read-only view of the baseline a rework replaced.
 // WorkspaceDir is a full Git checkout of SourceFinalSHA and ArtifactsDir is the restored staging
 // tree. Nothing in this descriptor is ever resumed as the active workspace.
@@ -52,8 +60,8 @@ type PreviousEpochReference struct {
 // Valid reports whether the reference can serve read-only queries.
 func (r *PreviousEpochReference) Valid() bool {
 	return r != nil &&
-		git.IsValidCommitSHA(r.SourceBaseSHA) &&
-		git.IsValidCommitSHA(r.SourceFinalSHA) &&
+		isValidCommitSHA(r.SourceBaseSHA) &&
+		isValidCommitSHA(r.SourceFinalSHA) &&
 		strings.TrimSpace(r.WorkspaceDir) != ""
 }
 

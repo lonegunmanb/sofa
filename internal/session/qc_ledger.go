@@ -8,57 +8,31 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	nibsession "github.com/lonegunmanb/sofa/nib/session"
 )
 
-const (
-	QCSeverityBlocker    = "blocker"
-	QCSeveritySuggestion = "suggestion"
-)
+// Deprecated: use nib/session.QCSeverityBlocker instead.
+const QCSeverityBlocker = nibsession.QCSeverityBlocker
+
+// Deprecated: use nib/session.QCSeveritySuggestion instead.
+const QCSeveritySuggestion = nibsession.QCSeveritySuggestion
 
 // QCSupersededByArbitrationReason is the resolution evidence recorded when arbitration archives
 // every open issue before a stateless fresh QC starts.
 const QCSupersededByArbitrationReason = "superseded_by_arbitration"
 
-// QCIssueInput describes a single issue opened by the QC agent without a model-chosen ID.
-type QCIssueInput struct {
-	Criterion  string `json:"criterion"`
-	Code       string `json:"code"`
-	Message    string `json:"message"`
-	Path       string `json:"path,omitempty"`
-	Evidence   string `json:"evidence,omitempty"`
-	RepairHint string `json:"repair_hint,omitempty"`
-	Severity   string `json:"severity,omitempty"`
-}
+// Deprecated: use nib/session.QCIssueInput instead.
+type QCIssueInput = nibsession.QCIssueInput
 
-// QCNegotiationEntry records one Worker/QC exchange on a specific issue.
-type QCNegotiationEntry struct {
-	Round     int    `json:"round"`
-	Actor     string `json:"actor"`
-	Action    string `json:"action"`
-	Rationale string `json:"rationale"`
-}
+// Deprecated: use nib/session.QCNegotiationEntry instead.
+type QCNegotiationEntry = nibsession.QCNegotiationEntry
 
-// QCIssue represents a host-tracked QC issue with a deterministic monotonic ID (QC-001, ...).
-type QCIssue struct {
-	ID                 string               `json:"id"`
-	Criterion          string               `json:"criterion"`
-	Code               string               `json:"code"`
-	Message            string               `json:"message"`
-	Path               string               `json:"path,omitempty"`
-	Evidence           string               `json:"evidence,omitempty"`
-	RepairHint         string               `json:"repair_hint,omitempty"`
-	Resolved           bool                 `json:"resolved"`
-	ResolutionEvidence string               `json:"resolution_evidence,omitempty"`
-	Severity           string               `json:"severity"`
-	OpenedRound        int                  `json:"opened_round,omitempty"`
-	NegotiationHistory []QCNegotiationEntry `json:"negotiation_history,omitempty"`
-}
+// Deprecated: use nib/session.QCIssue instead.
+type QCIssue = nibsession.QCIssue
 
-// QCVerdict records the validated outcome of sofa_qc_submit_verdict.
-type QCVerdict struct {
-	Decision string `json:"decision"`
-	Summary  string `json:"summary"`
-}
+// Deprecated: use nib/session.QCVerdict instead.
+type QCVerdict = nibsession.QCVerdict
 
 type qcLedgerSnapshot struct {
 	Criteria            map[string]string `json:"criteria"`
@@ -648,4 +622,10 @@ func compareQCIssueIDs(a, b string) int {
 		}
 	}
 	return strings.Compare(a, b)
+}
+
+func init() {
+	nibsession.RegisterQCLedgerFactory(func(criteria map[string]string) (nibsession.QCLedger, error) {
+		return NewQCLedger(criteria)
+	})
 }
