@@ -1,0 +1,645 @@
+package installer
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"github.com/lonegunmanb/sofa/nib/harness"
+	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
+)
+
+const (
+	// DefaultMaxSingleFileBytes limits each unpacked plugin ZIP entry to 512 MiB.
+	DefaultMaxSingleFileBytes int64 = 512 << 20
+	// DefaultMaxTotalBytes limits total uncompressed plugin ZIP bytes to 1 GiB.
+	DefaultMaxTotalBytes int64 = 1 << 30
+	// DefaultMaxEntries limits total entries in a plugin ZIP archive.
+	DefaultMaxEntries = 20000
+
+	verifiedMarkerFile = ".verified.sha256"
+)
+
+// Platform identifies a target harness plugin OS/architecture pair.
+type Platform struct {
+	OS   string
+	Arch string
+}
+
+// Key returns the underscore-delimited asset key such as "linux_amd64".
+func (p Platform) Key() string {
+	return p.OS + "_" + p.Arch
+}
+
+// Validate enforces that the target platform is linux, darwin, or windows on amd64 or arm64.
+func (p Platform) Validate() error {
+	switch p.OS {
+	case "linux", "darwin", "windows":
+	default:
+		return fmt.Errorf("harness target platform OS %q must be \"linux\", \"darwin\", or \"windows\"", p.OS)
+	}
+	switch p.Arch {
+	case "amd64", "arm64":
+		return nil
+	default:
+		return fmt.Errorf("harness target platform arch %q must be \"amd64\" or \"arm64\"", p.Arch)
+	}
+}
+
+// pluginEntryCandidates returns the accepted entrypoint file names for exeName on targetOS.
+func pluginEntryCandidates(exeName, targetOS string) []string {
+	if targetOS == "windows" {
+		return []string{exeName + ".exe", exeName + ".cmd", exeName}
+	}
+	return []string{exeName}
+}
+
+// probePluginEntrypoint resolves the first acceptable entrypoint named exeName inside dir, returning its
+// absolute cleaned path. Symlinks and non-regular files are rejected rather than skipped. When chmodFn is
+// non-nil and the target is not Windows, the entrypoint is made 0755 and any failure is returned to the
+// caller so an unusable entrypoint is never reported as prepared.
+func probePluginEntrypoint(dir, exeName, targetOS string, chmodFn func(string, os.FileMode) error) (string, bool, error) {
+	for _, name := range pluginEntryCandidates(exeName, targetOS) {
+		candidate := filepath.Join(dir, name)
+		info, err := os.Lstat(candidate)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return "", false, fmt.Errorf("inspect entrypoint candidate %q: %w", candidate, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return "", false, fmt.Errorf("entrypoint %q must be a regular file (not a directory or symlink)", candidate)
+		}
+		// Windows entrypoints must never be chmod-ed.
+		if chmodFn != nil && targetOS != "windows" {
+			if err := chmodFn(candidate, 0o755); err != nil {
+				return "", false, fmt.Errorf("set entrypoint %q mode 0755: %w", candidate, err)
+			}
+		}
+		absPath, err := filepath.Abs(candidate)
+		if err != nil {
+			return "", false, fmt.Errorf("resolve entrypoint %q: %w", candidate, err)
+		}
+		return filepath.Clean(absPath), true, nil
+	}
+	return "", false, nil
+}
+
+// PreparedPlugin describes a verified host harness plugin directory ready to mount into a container.
+type PreparedPlugin struct {
+	Name string
+	// HostDir is the absolute directory holding the plugin bundle.
+	HostDir string
+	// HostPath is the absolute entrypoint path on the host, with the platform-correct suffix.
+	HostPath string
+	// ContainerPath is the entrypoint path inside the container mount.
+	ContainerPath string
+}
+
+// ResolveOptions configures local discovery, remote lock verification, and cache extraction limits.
+type ResolveOptions struct {
+	PluginDir          string
+	WorkingDir         string
+	UserHomeDir        string
+	CacheRoot          string
+	LockFile           harness.PluginLockFile
+	ReleaseFetcher     harness.ReleaseFetcher
+	LookupEnv          func(string) (string, bool)
+	MaxSingleFileBytes int64
+	MaxTotalBytes      int64
+	MaxEntries         int
+}
+
+// Installer resolves local development harness plugins and caches/verifies locked remote plugins.
+type Installer struct {
+	mu         sync.Mutex
+	locks      map[string]*sync.Mutex
+	fetcher    harness.ReleaseFetcher
+	maxSingle  int64
+	maxTotal   int64
+	maxEntries int
+	// chmod applies entrypoint permissions; injectable so permission failures are testable.
+	chmod func(string, os.FileMode) error
+}
+
+// NewInstaller creates an Installer with safe default archive bounds and HTTP release fetcher.
+func NewInstaller() *Installer {
+	return &Installer{
+		locks:      make(map[string]*sync.Mutex),
+		fetcher:    harness.NewDefaultReleaseFetcher(),
+		maxSingle:  DefaultMaxSingleFileBytes,
+		maxTotal:   DefaultMaxTotalBytes,
+		maxEntries: DefaultMaxEntries,
+		chmod:      os.Chmod,
+	}
+}
+
+// chmodFn returns the configured entrypoint permission hook, defaulting to os.Chmod.
+func (i *Installer) chmodFn() func(string, os.FileMode) error {
+	if i != nil && i.chmod != nil {
+		return i.chmod
+	}
+	return os.Chmod
+}
+
+// Prepare resolves and verifies the harness plugin for cfg and platform, returning the host directory
+// to mount read-only at /.sofa/harness/ and the container entrypoint path.
+func (i *Installer) Prepare(ctx context.Context, cfg harnessspec.HarnessConfig, platform Platform, opts ResolveOptions) (PreparedPlugin, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return PreparedPlugin{}, err
+	}
+	if err := platform.Validate(); err != nil {
+		return PreparedPlugin{}, err
+	}
+	cfgCopy := cfg.Clone()
+	if err := cfgCopy.Validate(); err != nil {
+		return PreparedPlugin{}, err
+	}
+
+	if cfgCopy.Source == "" {
+		return prepareLocalPlugin(cfgCopy, platform, opts, i.chmodFn())
+	}
+	return i.prepareRemotePlugin(ctx, cfgCopy, platform, opts)
+}
+
+func prepareLocalPlugin(cfg harnessspec.HarnessConfig, platform Platform, opts ResolveOptions, chmodFn func(string, os.FileMode) error) (PreparedPlugin, error) {
+	lookupEnv := opts.LookupEnv
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+
+	var bases []string
+	if dir := strings.TrimSpace(opts.PluginDir); dir != "" {
+		bases = append(bases, dir)
+	}
+	if envDir, ok := lookupEnv("SOFA_PLUGIN_DIR"); ok && strings.TrimSpace(envDir) != "" {
+		bases = append(bases, strings.TrimSpace(envDir))
+	}
+	if workDir := strings.TrimSpace(opts.WorkingDir); workDir != "" {
+		bases = append(bases, filepath.Join(workDir, ".sofa", "plugins"))
+	}
+	if homeDir := resolveHomeDir(opts.UserHomeDir); homeDir != "" {
+		bases = append(bases, filepath.Join(homeDir, ".sofa", "plugins"))
+	}
+
+	exeName := "sofa-harness-" + cfg.Name
+	platformKey := platform.Key()
+	candidateNames := pluginEntryCandidates(exeName, platform.OS)
+	searched := make([]string, 0, len(bases)*2*len(candidateNames))
+
+	for _, base := range bases {
+		dirs := []string{
+			filepath.Join(base, exeName, platformKey),
+			filepath.Join(base, exeName),
+		}
+		for _, dir := range dirs {
+			for _, name := range candidateNames {
+				searched = append(searched, filepath.Join(dir, name))
+			}
+			hit, found, err := probePluginEntrypoint(dir, exeName, platform.OS, chmodFn)
+			if err != nil {
+				return PreparedPlugin{}, fmt.Errorf("harness %q %w", cfg.Name, err)
+			}
+			if !found {
+				continue
+			}
+			return PreparedPlugin{
+				Name:          cfg.Name,
+				HostDir:       filepath.Dir(hit),
+				HostPath:      hit,
+				ContainerPath: "/.sofa/harness/" + filepath.Base(hit),
+			}, nil
+		}
+	}
+
+	return PreparedPlugin{}, fmt.Errorf(
+		"local harness plugin %q for %s not found; searched: %s",
+		cfg.Name, platformKey, strings.Join(searched, ", "),
+	)
+}
+
+func (i *Installer) prepareRemotePlugin(ctx context.Context, cfg harnessspec.HarnessConfig, platform Platform, opts ResolveOptions) (PreparedPlugin, error) {
+	if opts.LockFile.FormatVersion != 0 || len(opts.LockFile.Plugins) > 0 {
+		if err := harness.ValidateLockFile(opts.LockFile); err != nil {
+			return PreparedPlugin{}, err
+		}
+	}
+	if err := harness.CanSatisfyHarnessLock(cfg, opts.LockFile); err != nil {
+		return PreparedPlugin{}, err
+	}
+
+	var lockedEntry *harness.PluginLockEntry
+	for idx := range opts.LockFile.Plugins {
+		if opts.LockFile.Plugins[idx].Name == cfg.Name {
+			lockedEntry = &opts.LockFile.Plugins[idx]
+			break
+		}
+	}
+	if lockedEntry == nil {
+		return PreparedPlugin{}, fmt.Errorf("harness %q is missing from plugins.lock.json", cfg.Name)
+	}
+
+	platformKey := platform.Key()
+	asset, ok := lockedEntry.Assets[platformKey]
+	if !ok {
+		return PreparedPlugin{}, fmt.Errorf("harness %q lockfile entry has no asset for platform %q", cfg.Name, platformKey)
+	}
+
+	cacheRoot := strings.TrimSpace(opts.CacheRoot)
+	if cacheRoot == "" {
+		homeDir := resolveHomeDir(opts.UserHomeDir)
+		if homeDir == "" {
+			return PreparedPlugin{}, errors.New("harness cache root could not be resolved (UserHomeDir unavailable)")
+		}
+		cacheRoot = filepath.Join(homeDir, ".sofa", "cache", "plugins")
+	}
+	absCacheRoot, err := filepath.Abs(cacheRoot)
+	if err != nil {
+		return PreparedPlugin{}, fmt.Errorf("resolve harness cache root %q: %w", cacheRoot, err)
+	}
+	absCacheRoot = filepath.Clean(absCacheRoot)
+
+	hostSegment := sanitizeHostDirSegment(cfg.SourceHost)
+	for _, seg := range []string{hostSegment, cfg.SourceOwner, cfg.SourceRepo, cfg.Version, platformKey} {
+		if err := validateCacheSegment(seg); err != nil {
+			return PreparedPlugin{}, fmt.Errorf("harness %q cache path: %w", cfg.Name, err)
+		}
+	}
+
+	cacheDir := filepath.Join(absCacheRoot, hostSegment, cfg.SourceOwner, cfg.SourceRepo, cfg.Version, platformKey)
+	exeName := "sofa-harness-" + cfg.Name
+
+	unlock := i.lockTarget(cacheDir)
+	defer unlock()
+
+	if hit, ok := isVerifiedCacheHit(cacheDir, exeName, platform.OS, asset.SHA256); ok {
+		return PreparedPlugin{
+			Name:          cfg.Name,
+			HostDir:       cacheDir,
+			HostPath:      hit,
+			ContainerPath: "/.sofa/harness/" + filepath.Base(hit),
+		}, nil
+	}
+
+	// Missing or corrupt cache marker: purge any stale target directory before fetching.
+	if err := os.RemoveAll(cacheDir); err != nil {
+		return PreparedPlugin{}, fmt.Errorf("purge stale plugin cache %q: %w", cacheDir, err)
+	}
+
+	fetcher := opts.ReleaseFetcher
+	if fetcher == nil && i != nil {
+		fetcher = i.fetcher
+	}
+	if fetcher == nil {
+		fetcher = harness.NewDefaultReleaseFetcher()
+	}
+
+	token := harness.ResolveGitHubToken(cfg.SourceHost, opts.LookupEnv)
+	tag := "v" + cfg.Version
+	zipBytes, err := fetcher.FetchReleaseAsset(ctx, cfg.SourceHost, cfg.SourceOwner, cfg.SourceRepo, tag, asset.Filename, token)
+	if err != nil {
+		return PreparedPlugin{}, fmt.Errorf("download harness %q asset %q: %w", cfg.Name, asset.Filename, redactSecret(err, token))
+	}
+
+	sum := sha256.Sum256(zipBytes)
+	actualSHA := hex.EncodeToString(sum[:])
+	if actualSHA != asset.SHA256 {
+		return PreparedPlugin{}, fmt.Errorf(
+			"harness %q asset %q sha256 mismatch: expected %s, got %s",
+			cfg.Name, asset.Filename, asset.SHA256, actualSHA,
+		)
+	}
+
+	parent := filepath.Dir(cacheDir)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return PreparedPlugin{}, fmt.Errorf("create harness cache parent %q: %w", parent, err)
+	}
+	stagingDir, err := os.MkdirTemp(parent, ".tmp-*")
+	if err != nil {
+		return PreparedPlugin{}, fmt.Errorf("create harness staging directory: %w", err)
+	}
+	cleanupStaging := true
+	defer func() {
+		if cleanupStaging {
+			_ = os.RemoveAll(stagingDir)
+		}
+	}()
+
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		return PreparedPlugin{}, fmt.Errorf("open harness %q archive %q: %w", cfg.Name, asset.Filename, err)
+	}
+
+	maxSingle, maxTotal, maxEntries := i.archiveLimits(opts)
+	if err := extractPluginZipToDir(stagingDir, zr, maxSingle, maxTotal, maxEntries); err != nil {
+		return PreparedPlugin{}, fmt.Errorf("extract harness %q archive %q: %w", cfg.Name, asset.Filename, err)
+	}
+
+	hit, found, probeErr := probePluginEntrypoint(stagingDir, exeName, platform.OS, i.chmodFn())
+	if probeErr != nil || !found {
+		return PreparedPlugin{}, fmt.Errorf("harness %q archive %q did not produce a regular file %q at bundle root", cfg.Name, asset.Filename, exeName)
+	}
+	hitName := filepath.Base(hit)
+
+	markerPath := filepath.Join(stagingDir, verifiedMarkerFile)
+	if err := os.WriteFile(markerPath, []byte(asset.SHA256+"\n"), 0o644); err != nil {
+		return PreparedPlugin{}, fmt.Errorf("write harness cache verification marker: %w", err)
+	}
+
+	if err := os.RemoveAll(cacheDir); err != nil {
+		return PreparedPlugin{}, fmt.Errorf("clear stale harness cache %q: %w", cacheDir, err)
+	}
+	if err := os.Rename(stagingDir, cacheDir); err != nil {
+		return PreparedPlugin{}, fmt.Errorf("activate harness cache %q: %w", cacheDir, err)
+	}
+	cleanupStaging = false
+
+	return PreparedPlugin{
+		Name:          cfg.Name,
+		HostDir:       cacheDir,
+		HostPath:      filepath.Join(cacheDir, hitName),
+		ContainerPath: "/.sofa/harness/" + hitName,
+	}, nil
+}
+
+func (i *Installer) lockTarget(key string) func() {
+	if i == nil {
+		return func() {}
+	}
+	i.mu.Lock()
+	if i.locks == nil {
+		i.locks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := i.locks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		i.locks[key] = mu
+	}
+	i.mu.Unlock()
+
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (i *Installer) archiveLimits(opts ResolveOptions) (int64, int64, int) {
+	maxSingle := DefaultMaxSingleFileBytes
+	maxTotal := DefaultMaxTotalBytes
+	maxEntries := DefaultMaxEntries
+	if i != nil {
+		if i.maxSingle > 0 {
+			maxSingle = i.maxSingle
+		}
+		if i.maxTotal > 0 {
+			maxTotal = i.maxTotal
+		}
+		if i.maxEntries > 0 {
+			maxEntries = i.maxEntries
+		}
+	}
+	if opts.MaxSingleFileBytes > 0 {
+		maxSingle = opts.MaxSingleFileBytes
+	}
+	if opts.MaxTotalBytes > 0 {
+		maxTotal = opts.MaxTotalBytes
+	}
+	if opts.MaxEntries > 0 {
+		maxEntries = opts.MaxEntries
+	}
+	return maxSingle, maxTotal, maxEntries
+}
+
+// ensureNoSymlinkPathComponents verifies that root and every component of target below root are real
+// directories/files. A verified cache marker or entrypoint reached through a symlink must never be trusted.
+func ensureNoSymlinkPathComponents(root, target string) error {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return fmt.Errorf("resolve %q: %w", root, err)
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return fmt.Errorf("resolve %q: %w", target, err)
+	}
+	absRoot = filepath.Clean(absRoot)
+	absTarget = filepath.Clean(absTarget)
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		return fmt.Errorf("relativize %q against %q: %w", absTarget, absRoot, err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%q is outside %q", absTarget, absRoot)
+	}
+	check := func(p string) error {
+		info, statErr := os.Lstat(p)
+		if statErr != nil {
+			return fmt.Errorf("inspect %q: %w", p, statErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%q must not be a symlink", p)
+		}
+		return nil
+	}
+	if err := check(absRoot); err != nil {
+		return err
+	}
+	current := absRoot
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		current = filepath.Join(current, part)
+		if err := check(current); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isVerifiedCacheHit(cacheDir, exeName, targetOS, expectedSHA string) (string, bool) {
+	if err := ensureNoSymlinkPathComponents(cacheDir, filepath.Join(cacheDir, verifiedMarkerFile)); err != nil {
+		return "", false
+	}
+	markerBytes, err := os.ReadFile(filepath.Join(cacheDir, verifiedMarkerFile))
+	if err != nil {
+		return "", false
+	}
+	if strings.TrimSpace(string(markerBytes)) != expectedSHA {
+		return "", false
+	}
+	hit, found, err := probePluginEntrypoint(cacheDir, exeName, targetOS, os.Chmod)
+	if err != nil || !found {
+		return "", false
+	}
+	if err := ensureNoSymlinkPathComponents(cacheDir, hit); err != nil {
+		return "", false
+	}
+	return hit, true
+}
+
+func extractPluginZipToDir(stagingDir string, zr *zip.Reader, maxSingle, maxTotal int64, maxEntries int) error {
+	if len(zr.File) > maxEntries {
+		return fmt.Errorf("archive entry count %d exceeds maximum %d", len(zr.File), maxEntries)
+	}
+
+	root, err := os.OpenRoot(stagingDir)
+	if err != nil {
+		return fmt.Errorf("open staging root %q: %w", stagingDir, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	seen := make(map[string]struct{}, len(zr.File))
+	var totalBytes int64
+
+	for _, f := range zr.File {
+		relName, isDir, err := validateZipEntry(f)
+		if err != nil {
+			return err
+		}
+		if _, dup := seen[relName]; dup {
+			return fmt.Errorf("duplicate archive entry %q", relName)
+		}
+		seen[relName] = struct{}{}
+
+		if isDir {
+			dirRel := strings.TrimSuffix(relName, "/")
+			if err := root.MkdirAll(dirRel, 0o755); err != nil {
+				return fmt.Errorf("create extracted directory %q: %w", dirRel, err)
+			}
+			continue
+		}
+
+		if parent := path.Dir(relName); parent != "." && parent != "" {
+			if err := root.MkdirAll(parent, 0o755); err != nil {
+				return fmt.Errorf("create extracted parent %q: %w", parent, err)
+			}
+		}
+
+		perm := os.FileMode(0o644)
+		if f.Mode().Perm()&0o111 != 0 {
+			perm = 0o755
+		}
+
+		written, err := extractZipEntryFile(root, f, relName, perm, maxSingle)
+		if err != nil {
+			return err
+		}
+		totalBytes += written
+		if totalBytes > maxTotal {
+			return fmt.Errorf("archive total uncompressed size exceeds maximum %d bytes", maxTotal)
+		}
+	}
+	return nil
+}
+
+func extractZipEntryFile(root *os.Root, f *zip.File, destRel string, perm os.FileMode, maxSingle int64) (int64, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return 0, fmt.Errorf("open archive entry %q: %w", f.Name, err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	out, err := root.OpenFile(destRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		return 0, fmt.Errorf("create extracted file %q: %w", destRel, err)
+	}
+	written, copyErr := io.Copy(out, io.LimitReader(rc, maxSingle+1))
+	closeErr := out.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		return 0, fmt.Errorf("write extracted file %q: %w", destRel, err)
+	}
+	if written > maxSingle {
+		_ = root.Remove(destRel)
+		return 0, fmt.Errorf("archive entry %q exceeds maximum single file size %d bytes", f.Name, maxSingle)
+	}
+	_ = root.Chmod(destRel, perm)
+	return written, nil
+}
+
+func validateZipEntry(f *zip.File) (string, bool, error) {
+	rawName := f.Name
+	if rawName == "" {
+		return "", false, fmt.Errorf("archive entry name must not be empty")
+	}
+	if strings.Contains(rawName, `\`) {
+		return "", false, fmt.Errorf("archive entry %q must not contain backslashes", rawName)
+	}
+	if strings.HasPrefix(rawName, "/") {
+		return "", false, fmt.Errorf("archive entry %q must not be absolute", rawName)
+	}
+	if len(rawName) >= 2 && isASCIIAlpha(rawName[0]) && rawName[1] == ':' {
+		return "", false, fmt.Errorf("archive entry %q must not contain a drive prefix", rawName)
+	}
+
+	mode := f.Mode()
+	if mode&os.ModeSymlink != 0 {
+		return "", false, fmt.Errorf("archive entry %q is a symlink, which is forbidden", rawName)
+	}
+	isDir := strings.HasSuffix(rawName, "/") || mode.IsDir()
+	if mode&os.ModeType != 0 && mode&os.ModeType != os.ModeDir {
+		return "", false, fmt.Errorf("archive entry %q has unsupported non-regular file mode %v", rawName, mode)
+	}
+
+	trimmed := strings.TrimSuffix(rawName, "/")
+	if trimmed == "" {
+		return "", false, fmt.Errorf("archive entry %q has an empty path", rawName)
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", false, fmt.Errorf("archive entry %q contains unsafe path segment %q", rawName, seg)
+		}
+	}
+	if isDir {
+		return trimmed + "/", true, nil
+	}
+	return trimmed, false, nil
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func sanitizeHostDirSegment(host string) string {
+	return strings.ReplaceAll(host, ":", "_")
+}
+
+func validateCacheSegment(seg string) error {
+	if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, `/\:`) {
+		return fmt.Errorf("invalid cache path segment %q", seg)
+	}
+	return nil
+}
+
+func resolveHomeDir(override string) string {
+	if trimmed := strings.TrimSpace(override); trimmed != "" {
+		return trimmed
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(home)
+}
+
+func redactSecret(err error, secret string) error {
+	if err == nil || secret == "" {
+		return err
+	}
+	if !strings.Contains(err.Error(), secret) {
+		return err
+	}
+	return errors.New(strings.ReplaceAll(err.Error(), secret, "<redacted>"))
+}

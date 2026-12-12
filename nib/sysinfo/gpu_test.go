@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/sofa/nib/sched"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

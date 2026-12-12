@@ -5,6 +5,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/devicehealth"
 	"github.com/lonegunmanb/sofa/nib/sched"
+
 )
 
 func group(vendor, model string, attributes map[string]string, instances ...sched.DeviceInstance) sched.NodeDeviceGroup {

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/lonegunmanb/sofa/nib/sched"
+
 )
 
 // Clone returns an independent copy of groups: the slice, every group struct, each Attributes map
