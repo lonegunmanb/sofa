@@ -2055,14 +2055,12 @@ func (g *goActorGen) renderDomainMutation(sig domainProdSig, wantOutcome bool) (
 	} else {
 		binds = append(binds, "_", errVar)
 	}
-	// Only an action that reaches a side effect needs a cut. A zero-cut action is
-	// one atomic turn: releasing the lock would let a concurrent turn advance the
-	// domain between the clone and the commit, and the whole-value domain result
-	// would silently drop that concurrent write.
-	cut := g.action == nil || len(g.action.EffectsCalls) > 0
-	if cut {
-		g.emitCut()
-	}
+	// A Domain call is pure in-process computation, so it always runs while the
+	// turn lock is held. The result is a whole-value domain: if the clone were
+	// taken before an Effects cut and committed after the reload, it would
+	// silently overwrite every domain write a concurrent turn committed in that
+	// window (the lost-ticket hazard D10 of specs/129c documents). Effects still
+	// cut around their own boundary; the domain decision never runs unlocked.
 	// actorrt.CloneDomain is the shipped deep copy: a Clone() method wins,
 	// otherwise the domain is JSON round-tripped, so a rejected branch can never
 	// observe a half-applied transition through an aliased map or slice.
@@ -2070,24 +2068,17 @@ func (g *goActorGen) renderDomainMutation(sig domainProdSig, wantOutcome bool) (
 	g.linef("%s, %s := actorrt.CloneDomain(nextDom)", domIn, cloneErr)
 	g.linef("if %s != nil {", cloneErr)
 	g.depth++
-	if !cut {
-		g.linef("a.turnMu.Unlock()")
-	}
+	g.linef("a.turnMu.Unlock()")
 	g.linef("return %s, %s", g.zeroResp(), cloneErr)
 	g.depth--
 	g.linef("}")
 	g.linef("%s := a.logic.%s(%s)", strings.Join(binds, ", "), sig.method, strings.Join(args, ", "))
 	g.linef("if %s != nil {", errVar)
 	g.depth++
-	if !cut {
-		g.linef("a.turnMu.Unlock()")
-	}
+	g.linef("a.turnMu.Unlock()")
 	g.linef("return %s, %s", g.zeroResp(), errVar)
 	g.depth--
 	g.linef("}")
-	if cut {
-		g.emitReload()
-	}
 	g.linef("nextDom = %s", domVar)
 	g.linef("dirty = true")
 	return outVar, nil

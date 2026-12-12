@@ -285,34 +285,16 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 			sfBool5 = actorrt.SeqHead(nextCtrl.Queue) == ticketID
 		}
 		if sfBool5 {
-			if dirty {
-				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				dirty = false
-			}
-			a.turnMu.Unlock()
 			sfDomIn1, sfCloneErr1 := actorrt.CloneDomain(nextDom)
 			if sfCloneErr1 != nil {
+				a.turnMu.Unlock()
 				return nil, sfCloneErr1
 			}
 			sfDom1, _, sfErr1 := a.logic.PrepFault(prevCtrl, sfDomIn1, req)
 			if sfErr1 != nil {
+				a.turnMu.Unlock()
 				return nil, sfErr1
 			}
-			a.turnMu.Lock()
-			env6, err := a.loadEnvelope(ctx)
-			if err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			prevCtrl = env6.Control
-			nextCtrl = cloneMergeCtrl(prevCtrl)
-			nextDom = env6.Domain
-			nextOutbox = env6.Outbox
-			nextOutboxSeq = env6.NextOutboxSeq
-			dirty = false
 			nextDom = sfDom1
 			dirty = true
 			nextCtrl.Queue = actorrt.SeqTail(nextCtrl.Queue)
@@ -349,16 +331,16 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 			a.sfWake_TryDispatch = true
 			a.sfMu.Unlock()
 			a.turnMu.Lock()
-			env7, err := a.loadEnvelope(ctx)
+			env6, err := a.loadEnvelope(ctx)
 			if err != nil {
 				a.turnMu.Unlock()
 				return nil, err
 			}
-			prevCtrl = env7.Control
+			prevCtrl = env6.Control
 			nextCtrl = cloneMergeCtrl(prevCtrl)
-			nextDom = env7.Domain
-			nextOutbox = env7.Outbox
-			nextOutboxSeq = env7.NextOutboxSeq
+			nextDom = env6.Domain
+			nextOutbox = env6.Outbox
+			nextOutboxSeq = env6.NextOutboxSeq
 			dirty = false
 		}
 	case MergeClaimSaturated:
@@ -377,16 +359,16 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 				return nil, reminderErr
 			}
 			a.turnMu.Lock()
-			env8, err := a.loadEnvelope(ctx)
+			env7, err := a.loadEnvelope(ctx)
 			if err != nil {
 				a.turnMu.Unlock()
 				return nil, err
 			}
-			prevCtrl = env8.Control
+			prevCtrl = env7.Control
 			nextCtrl = cloneMergeCtrl(prevCtrl)
-			nextDom = env8.Domain
-			nextOutbox = env8.Outbox
-			nextOutboxSeq = env8.NextOutboxSeq
+			nextDom = env7.Domain
+			nextOutbox = env7.Outbox
+			nextOutboxSeq = env7.NextOutboxSeq
 			dirty = false
 			if dirty {
 				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -407,22 +389,22 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 			a.sfWake_TryDispatch = true
 			a.sfMu.Unlock()
 			a.turnMu.Lock()
-			env9, err := a.loadEnvelope(ctx)
+			env8, err := a.loadEnvelope(ctx)
 			if err != nil {
 				a.turnMu.Unlock()
 				return nil, err
 			}
-			prevCtrl = env9.Control
+			prevCtrl = env8.Control
 			nextCtrl = cloneMergeCtrl(prevCtrl)
-			nextDom = env9.Domain
-			nextOutbox = env9.Outbox
-			nextOutboxSeq = env9.NextOutboxSeq
+			nextDom = env8.Domain
+			nextOutbox = env8.Outbox
+			nextOutboxSeq = env8.NextOutboxSeq
 			dirty = false
-			sfBool10 := prevCtrl.DispatchPhase == "IDLE"
-			if sfBool10 {
-				sfBool10 = actorrt.SeqLen(nextCtrl.Queue) > 0
+			sfBool9 := prevCtrl.DispatchPhase == "IDLE"
+			if sfBool9 {
+				sfBool9 = actorrt.SeqLen(nextCtrl.Queue) > 0
 			}
-			if sfBool10 {
+			if sfBool9 {
 				if dirty {
 					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 						a.turnMu.Unlock()
@@ -436,24 +418,24 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 				a.sfWake_TryDispatch = true
 				a.sfMu.Unlock()
 				a.turnMu.Lock()
-				env11, err := a.loadEnvelope(ctx)
+				env10, err := a.loadEnvelope(ctx)
 				if err != nil {
 					a.turnMu.Unlock()
 					return nil, err
 				}
-				prevCtrl = env11.Control
+				prevCtrl = env10.Control
 				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env11.Domain
-				nextOutbox = env11.Outbox
-				nextOutboxSeq = env11.NextOutboxSeq
+				nextDom = env10.Domain
+				nextOutbox = env10.Outbox
+				nextOutboxSeq = env10.NextOutboxSeq
 				dirty = false
 			}
 		} else {
-			sfBool12 := actorrt.SeqLen(nextCtrl.Queue) > 0
-			if sfBool12 {
-				sfBool12 = actorrt.SeqHead(nextCtrl.Queue) == ticketID
+			sfBool11 := actorrt.SeqLen(nextCtrl.Queue) > 0
+			if sfBool11 {
+				sfBool11 = actorrt.SeqHead(nextCtrl.Queue) == ticketID
 			}
-			if sfBool12 {
+			if sfBool11 {
 				if dirty {
 					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 						a.turnMu.Unlock()
@@ -466,16 +448,16 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 					return nil, reminderErr
 				}
 				a.turnMu.Lock()
-				env13, err := a.loadEnvelope(ctx)
+				env12, err := a.loadEnvelope(ctx)
 				if err != nil {
 					a.turnMu.Unlock()
 					return nil, err
 				}
-				prevCtrl = env13.Control
+				prevCtrl = env12.Control
 				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env13.Domain
-				nextOutbox = env13.Outbox
-				nextOutboxSeq = env13.NextOutboxSeq
+				nextDom = env12.Domain
+				nextOutbox = env12.Outbox
+				nextOutboxSeq = env12.NextOutboxSeq
 				dirty = false
 			} else {
 				if dirty {
@@ -491,61 +473,43 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 				a.sfWake_TryDispatch = true
 				a.sfMu.Unlock()
 				a.turnMu.Lock()
-				env14, err := a.loadEnvelope(ctx)
+				env13, err := a.loadEnvelope(ctx)
 				if err != nil {
 					a.turnMu.Unlock()
 					return nil, err
 				}
-				prevCtrl = env14.Control
+				prevCtrl = env13.Control
 				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env14.Domain
-				nextOutbox = env14.Outbox
-				nextOutboxSeq = env14.NextOutboxSeq
+				nextDom = env13.Domain
+				nextOutbox = env13.Outbox
+				nextOutboxSeq = env13.NextOutboxSeq
 				dirty = false
 			}
 		}
 	case MergeClaimGranted:
-		sfBool15 := prevCtrl.DispatchPhase == "IDLE"
+		sfBool14 := prevCtrl.DispatchPhase == "IDLE"
+		if sfBool14 {
+			sfBool14 = prevCtrl.InFlight == "none"
+		}
+		sfBool15 := sfBool14
 		if sfBool15 {
-			sfBool15 = prevCtrl.InFlight == "none"
+			sfBool15 = actorrt.SeqLen(nextCtrl.Queue) > 0
 		}
 		sfBool16 := sfBool15
 		if sfBool16 {
-			sfBool16 = actorrt.SeqLen(nextCtrl.Queue) > 0
+			sfBool16 = actorrt.SeqHead(nextCtrl.Queue) == ticketID
 		}
-		sfBool17 := sfBool16
-		if sfBool17 {
-			sfBool17 = actorrt.SeqHead(nextCtrl.Queue) == ticketID
-		}
-		if sfBool17 {
-			if dirty {
-				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				dirty = false
-			}
-			a.turnMu.Unlock()
+		if sfBool16 {
 			sfDomIn2, sfCloneErr2 := actorrt.CloneDomain(nextDom)
 			if sfCloneErr2 != nil {
+				a.turnMu.Unlock()
 				return nil, sfCloneErr2
 			}
 			sfDom2, _, sfErr2 := a.logic.CommitClaimed(prevCtrl, sfDomIn2, req)
 			if sfErr2 != nil {
+				a.turnMu.Unlock()
 				return nil, sfErr2
 			}
-			a.turnMu.Lock()
-			env18, err := a.loadEnvelope(ctx)
-			if err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			prevCtrl = env18.Control
-			nextCtrl = cloneMergeCtrl(prevCtrl)
-			nextDom = env18.Domain
-			nextOutbox = env18.Outbox
-			nextOutboxSeq = env18.NextOutboxSeq
-			dirty = false
 			nextDom = sfDom2
 			dirty = true
 			nextCtrl.Queue = actorrt.SeqTail(nextCtrl.Queue)
@@ -565,6 +529,62 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 			}
 			a.turnMu.Unlock()
 			if reminderErr := a.cancelReminder(ctx, "merge-slot-retry"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env17, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env17.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env17.Domain
+			nextOutbox = env17.Outbox
+			nextOutboxSeq = env17.NextOutboxSeq
+			dirty = false
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if a.rt.Config().RelayPublisher != nil {
+				a.publishWake(ctx, "LaunchClaimed", "claimed")
+			} else {
+				a.loopMu.Lock()
+				a.sfLoop_LaunchClaimed = true
+				a.loopMu.Unlock()
+			}
+			a.sfMu.Lock()
+			a.sfWake_TryDispatch = true
+			a.sfMu.Unlock()
+			a.turnMu.Lock()
+			env18, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env18.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env18.Domain
+			nextOutbox = env18.Outbox
+			nextOutboxSeq = env18.NextOutboxSeq
+			dirty = false
+		} else {
+			nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, claimKey)
+			dirty = true
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.armReminder(ctx, "merge-claim-release-retry", time.Minute); reminderErr != nil {
 				return nil, reminderErr
 			}
 			a.turnMu.Lock()
@@ -588,10 +608,10 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 			}
 			a.turnMu.Unlock()
 			if a.rt.Config().RelayPublisher != nil {
-				a.publishWake(ctx, "LaunchClaimed", "claimed")
+				a.publishWake(ctx, "SweepReleases", "stale_granted_claim")
 			} else {
 				a.loopMu.Lock()
-				a.sfLoop_LaunchClaimed = true
+				a.sfLoop_SweepReleases = true
 				a.loopMu.Unlock()
 			}
 			a.sfMu.Lock()
@@ -609,67 +629,11 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 			nextOutbox = env20.Outbox
 			nextOutboxSeq = env20.NextOutboxSeq
 			dirty = false
-		} else {
-			nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, claimKey)
-			dirty = true
-			if dirty {
-				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				dirty = false
+			sfBool21 := prevCtrl.DispatchPhase == "IDLE"
+			if sfBool21 {
+				sfBool21 = actorrt.SeqLen(nextCtrl.Queue) > 0
 			}
-			a.turnMu.Unlock()
-			if reminderErr := a.armReminder(ctx, "merge-claim-release-retry", time.Minute); reminderErr != nil {
-				return nil, reminderErr
-			}
-			a.turnMu.Lock()
-			env21, err := a.loadEnvelope(ctx)
-			if err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			prevCtrl = env21.Control
-			nextCtrl = cloneMergeCtrl(prevCtrl)
-			nextDom = env21.Domain
-			nextOutbox = env21.Outbox
-			nextOutboxSeq = env21.NextOutboxSeq
-			dirty = false
-			if dirty {
-				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				dirty = false
-			}
-			a.turnMu.Unlock()
-			if a.rt.Config().RelayPublisher != nil {
-				a.publishWake(ctx, "SweepReleases", "stale_granted_claim")
-			} else {
-				a.loopMu.Lock()
-				a.sfLoop_SweepReleases = true
-				a.loopMu.Unlock()
-			}
-			a.sfMu.Lock()
-			a.sfWake_TryDispatch = true
-			a.sfMu.Unlock()
-			a.turnMu.Lock()
-			env22, err := a.loadEnvelope(ctx)
-			if err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			prevCtrl = env22.Control
-			nextCtrl = cloneMergeCtrl(prevCtrl)
-			nextDom = env22.Domain
-			nextOutbox = env22.Outbox
-			nextOutboxSeq = env22.NextOutboxSeq
-			dirty = false
-			sfBool23 := prevCtrl.DispatchPhase == "IDLE"
-			if sfBool23 {
-				sfBool23 = actorrt.SeqLen(nextCtrl.Queue) > 0
-			}
-			if sfBool23 {
+			if sfBool21 {
 				if dirty {
 					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 						a.turnMu.Unlock()
@@ -683,16 +647,16 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 				a.sfWake_TryDispatch = true
 				a.sfMu.Unlock()
 				a.turnMu.Lock()
-				env24, err := a.loadEnvelope(ctx)
+				env22, err := a.loadEnvelope(ctx)
 				if err != nil {
 					a.turnMu.Unlock()
 					return nil, err
 				}
-				prevCtrl = env24.Control
+				prevCtrl = env22.Control
 				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env24.Domain
-				nextOutbox = env24.Outbox
-				nextOutboxSeq = env24.NextOutboxSeq
+				nextDom = env22.Domain
+				nextOutbox = env22.Outbox
+				nextOutboxSeq = env22.NextOutboxSeq
 				dirty = false
 			}
 		}
@@ -833,41 +797,23 @@ func (a *MergeActor) runLaunchClaimedOnce(ctx context.Context, req LaunchClaimed
 	case MergeLaunchRejected:
 		nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, claimKey)
 		dirty = true
-		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			dirty = false
-		}
-		a.turnMu.Unlock()
 		sfDomIn3, sfCloneErr3 := actorrt.CloneDomain(nextDom)
 		if sfCloneErr3 != nil {
+			a.turnMu.Unlock()
 			return nil, sfCloneErr3
 		}
 		sfDom3, _, sfErr3 := a.logic.RequeueAfterLaunchReject(prevCtrl, sfDomIn3, req)
 		if sfErr3 != nil {
+			a.turnMu.Unlock()
 			return nil, sfErr3
 		}
-		a.turnMu.Lock()
-		env6, err := a.loadEnvelope(ctx)
-		if err != nil {
-			a.turnMu.Unlock()
-			return nil, err
-		}
-		prevCtrl = env6.Control
-		nextCtrl = cloneMergeCtrl(prevCtrl)
-		nextDom = env6.Domain
-		nextOutbox = env6.Outbox
-		nextOutboxSeq = env6.NextOutboxSeq
-		dirty = false
 		nextDom = sfDom3
 		dirty = true
-		sfBool7 := prevCtrl.InFlight == ticketID
-		if sfBool7 {
-			sfBool7 = prevCtrl.InFlightClaim == claimKey
+		sfBool6 := prevCtrl.InFlight == ticketID
+		if sfBool6 {
+			sfBool6 = prevCtrl.InFlightClaim == claimKey
 		}
-		if sfBool7 {
+		if sfBool6 {
 			nextCtrl.DispatchPhase = "IDLE"
 			dirty = true
 			nextCtrl.InFlight = "none"
@@ -886,6 +832,29 @@ func (a *MergeActor) runLaunchClaimedOnce(ctx context.Context, req LaunchClaimed
 		}
 		a.turnMu.Unlock()
 		if reminderErr := a.armReminder(ctx, "merge-slot-retry", time.Minute); reminderErr != nil {
+			return nil, reminderErr
+		}
+		a.turnMu.Lock()
+		env7, err := a.loadEnvelope(ctx)
+		if err != nil {
+			a.turnMu.Unlock()
+			return nil, err
+		}
+		prevCtrl = env7.Control
+		nextCtrl = cloneMergeCtrl(prevCtrl)
+		nextDom = env7.Domain
+		nextOutbox = env7.Outbox
+		nextOutboxSeq = env7.NextOutboxSeq
+		dirty = false
+		if dirty {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			dirty = false
+		}
+		a.turnMu.Unlock()
+		if reminderErr := a.armReminder(ctx, "merge-claim-release-retry", time.Minute); reminderErr != nil {
 			return nil, reminderErr
 		}
 		a.turnMu.Lock()
@@ -908,9 +877,16 @@ func (a *MergeActor) runLaunchClaimedOnce(ctx context.Context, req LaunchClaimed
 			dirty = false
 		}
 		a.turnMu.Unlock()
-		if reminderErr := a.armReminder(ctx, "merge-claim-release-retry", time.Minute); reminderErr != nil {
-			return nil, reminderErr
+		if a.rt.Config().RelayPublisher != nil {
+			a.publishWake(ctx, "SweepReleases", "launch_rejected")
+		} else {
+			a.loopMu.Lock()
+			a.sfLoop_SweepReleases = true
+			a.loopMu.Unlock()
 		}
+		a.sfMu.Lock()
+		a.sfWake_LaunchClaimed = true
+		a.sfMu.Unlock()
 		a.turnMu.Lock()
 		env9, err := a.loadEnvelope(ctx)
 		if err != nil {
@@ -923,74 +899,26 @@ func (a *MergeActor) runLaunchClaimedOnce(ctx context.Context, req LaunchClaimed
 		nextOutbox = env9.Outbox
 		nextOutboxSeq = env9.NextOutboxSeq
 		dirty = false
-		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			dirty = false
-		}
-		a.turnMu.Unlock()
-		if a.rt.Config().RelayPublisher != nil {
-			a.publishWake(ctx, "SweepReleases", "launch_rejected")
-		} else {
-			a.loopMu.Lock()
-			a.sfLoop_SweepReleases = true
-			a.loopMu.Unlock()
-		}
-		a.sfMu.Lock()
-		a.sfWake_LaunchClaimed = true
-		a.sfMu.Unlock()
-		a.turnMu.Lock()
-		env10, err := a.loadEnvelope(ctx)
-		if err != nil {
-			a.turnMu.Unlock()
-			return nil, err
-		}
-		prevCtrl = env10.Control
-		nextCtrl = cloneMergeCtrl(prevCtrl)
-		nextDom = env10.Domain
-		nextOutbox = env10.Outbox
-		nextOutboxSeq = env10.NextOutboxSeq
-		dirty = false
 	case MergeLaunchNoDispatcher:
 		nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, claimKey)
 		dirty = true
-		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			dirty = false
-		}
-		a.turnMu.Unlock()
 		sfDomIn4, sfCloneErr4 := actorrt.CloneDomain(nextDom)
 		if sfCloneErr4 != nil {
+			a.turnMu.Unlock()
 			return nil, sfCloneErr4
 		}
 		sfDom4, _, sfErr4 := a.logic.FailDispatcherUnavailable(prevCtrl, sfDomIn4, req)
 		if sfErr4 != nil {
+			a.turnMu.Unlock()
 			return nil, sfErr4
 		}
-		a.turnMu.Lock()
-		env11, err := a.loadEnvelope(ctx)
-		if err != nil {
-			a.turnMu.Unlock()
-			return nil, err
-		}
-		prevCtrl = env11.Control
-		nextCtrl = cloneMergeCtrl(prevCtrl)
-		nextDom = env11.Domain
-		nextOutbox = env11.Outbox
-		nextOutboxSeq = env11.NextOutboxSeq
-		dirty = false
 		nextDom = sfDom4
 		dirty = true
-		sfBool12 := prevCtrl.InFlight == ticketID
-		if sfBool12 {
-			sfBool12 = prevCtrl.InFlightClaim == claimKey
+		sfBool10 := prevCtrl.InFlight == ticketID
+		if sfBool10 {
+			sfBool10 = prevCtrl.InFlightClaim == claimKey
 		}
-		if sfBool12 {
+		if sfBool10 {
 			nextOutboxSeq++
 			nextOutbox = append(nextOutbox, protocol.OutboxEnvelope{
 				MessageID:       fmt.Sprintf("%s|%s|%d", a.Type(), a.ID(), nextOutboxSeq),
@@ -1027,16 +955,16 @@ func (a *MergeActor) runLaunchClaimedOnce(ctx context.Context, req LaunchClaimed
 			return nil, reminderErr
 		}
 		a.turnMu.Lock()
-		env13, err := a.loadEnvelope(ctx)
+		env11, err := a.loadEnvelope(ctx)
 		if err != nil {
 			a.turnMu.Unlock()
 			return nil, err
 		}
-		prevCtrl = env13.Control
+		prevCtrl = env11.Control
 		nextCtrl = cloneMergeCtrl(prevCtrl)
-		nextDom = env13.Domain
-		nextOutbox = env13.Outbox
-		nextOutboxSeq = env13.NextOutboxSeq
+		nextDom = env11.Domain
+		nextOutbox = env11.Outbox
+		nextOutboxSeq = env11.NextOutboxSeq
 		dirty = false
 		if dirty {
 			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -1057,16 +985,16 @@ func (a *MergeActor) runLaunchClaimedOnce(ctx context.Context, req LaunchClaimed
 		a.sfWake_LaunchClaimed = true
 		a.sfMu.Unlock()
 		a.turnMu.Lock()
-		env14, err := a.loadEnvelope(ctx)
+		env12, err := a.loadEnvelope(ctx)
 		if err != nil {
 			a.turnMu.Unlock()
 			return nil, err
 		}
-		prevCtrl = env14.Control
+		prevCtrl = env12.Control
 		nextCtrl = cloneMergeCtrl(prevCtrl)
-		nextDom = env14.Domain
-		nextOutbox = env14.Outbox
-		nextOutboxSeq = env14.NextOutboxSeq
+		nextDom = env12.Domain
+		nextOutbox = env12.Outbox
+		nextOutboxSeq = env12.NextOutboxSeq
 		dirty = false
 		if actorrt.SeqLen(nextCtrl.Queue) > 0 {
 			if dirty {
@@ -1088,16 +1016,16 @@ func (a *MergeActor) runLaunchClaimedOnce(ctx context.Context, req LaunchClaimed
 			a.sfWake_LaunchClaimed = true
 			a.sfMu.Unlock()
 			a.turnMu.Lock()
-			env15, err := a.loadEnvelope(ctx)
+			env13, err := a.loadEnvelope(ctx)
 			if err != nil {
 				a.turnMu.Unlock()
 				return nil, err
 			}
-			prevCtrl = env15.Control
+			prevCtrl = env13.Control
 			nextCtrl = cloneMergeCtrl(prevCtrl)
-			nextDom = env15.Domain
-			nextOutbox = env15.Outbox
-			nextOutboxSeq = env15.NextOutboxSeq
+			nextDom = env13.Domain
+			nextOutbox = env13.Outbox
+			nextOutboxSeq = env13.NextOutboxSeq
 			dirty = false
 		}
 	}
