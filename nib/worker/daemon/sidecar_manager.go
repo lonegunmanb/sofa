@@ -3,15 +3,14 @@ package daemon
 import (
 	"context"
 	"errors"
-
-	"github.com/google/uuid"
-
-	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	"github.com/lonegunmanb/sofa/nib/redact"
-	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/redact"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
 // SidecarManagerOptions configures a SidecarManager.

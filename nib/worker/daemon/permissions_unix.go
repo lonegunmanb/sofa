@@ -2,9 +2,7 @@
 
 package daemon
 
-import (
-	"os"
-)
+import "os"
 
 func restrictLogFile(path string, file *os.File) error {
 	if file != nil {

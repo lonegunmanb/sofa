@@ -4,7 +4,6 @@ package daemon
 
 import (
 	"fmt"
-
 	"os"
 
 	"golang.org/x/sys/windows"
