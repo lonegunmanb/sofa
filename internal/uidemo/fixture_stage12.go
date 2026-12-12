@@ -731,11 +731,12 @@ func seedStage12Run(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, no
 		b.nodes[nodeKey(RunIDStage12, sp.addr)] = ns
 
 		// Seed realistic log shards for completed & running workers.
-		if sp.status == node.StatusSucceeded {
+		switch sp.status {
+		case node.StatusSucceeded:
 			if err := seedStage12CompletedLogs(ctx, blobs, sp, procID, workerModel, now); err != nil {
 				return err
 			}
-		} else if sp.status == node.StatusRunning {
+		case node.StatusRunning:
 			if err := seedStage12RunningLogs(ctx, blobs, sp, procID, workerModel, now); err != nil {
 				return err
 			}

@@ -185,6 +185,50 @@ func hasGoFiles(dir string) (bool, error) {
 	return found, err
 }
 
+func runGolangCILint(env []string) error {
+	if _, err := os.Stat(".golangci.yml"); err != nil {
+		return nil
+	}
+	lintBin, err := exec.LookPath("golangci-lint")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "check-go-quality: golangci-lint not found on PATH; skipping lint check\n")
+		return nil
+	}
+	targets := []struct {
+		dir  string
+		args []string
+	}{
+		{
+			dir:  ".",
+			args: []string{"run", "./nib/...", "./cmd/...", "./internal/...", "./pkg/...", "./scripts/...", "./tools/...", "./verification/..."},
+		},
+		{
+			dir:  filepath.Join("plugins", "sofa-harness-codex"),
+			args: []string{"run", "-c", "../../.golangci.yml", "./..."},
+		},
+		{
+			dir:  filepath.Join("plugins", "sofa-harness-copilot"),
+			args: []string{"run", "-c", "../../.golangci.yml", "./..."},
+		},
+	}
+	for _, target := range targets {
+		if target.dir != "." {
+			if _, statErr := os.Stat(target.dir); statErr != nil {
+				continue
+			}
+		}
+		cmd := exec.Command(lintBin, target.args...)
+		cmd.Dir = target.dir
+		cmd.Env = env
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if runErr := cmd.Run(); runErr != nil {
+			return fmt.Errorf("golangci-lint (%s): %w", target.dir, runErr)
+		}
+	}
+	return nil
+}
+
 func run() error {
 	env := resolveModuleEnv(sanitizedEnv())
 
@@ -217,6 +261,10 @@ func run() error {
 		if err := nibCmd.Run(); err != nil {
 			return fmt.Errorf("nibboundary ./nib/...: %w", err)
 		}
+	}
+
+	if err := runGolangCILint(env); err != nil {
+		return err
 	}
 
 	// -p 1 stops packages competing for CPU: the actor intake latency budgets
