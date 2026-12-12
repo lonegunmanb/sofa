@@ -7,6 +7,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
+	nibspec "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -18,20 +19,11 @@ var gatekeeperAllowedAttrs = map[string]struct{}{
 	"require_clean_worktree": {},
 }
 
-type GatekeeperConfig struct {
-	Name             string
-	Command          []string
-	WorkingDir       string
-	Timeout          string
-	ExpectExitCode   int
-	RequireCleanTree bool
-}
-
-func (g GatekeeperConfig) Clone() GatekeeperConfig {
-	cloned := g
-	cloned.Command = slices.Clone(g.Command)
-	return cloned
-}
+// GatekeeperConfig is the fully resolved form of one `gatekeeper` block.
+//
+// Deprecated: use nibspec.GatekeeperConfig instead; this alias keeps existing
+// callers compiling while the substrate import rewrite lands.
+type GatekeeperConfig = nibspec.GatekeeperConfig
 
 type GatekeeperBlock struct {
 	Name             string
