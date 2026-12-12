@@ -23,7 +23,7 @@ import (
 //
 // The turn is idempotent. Every repair is derived from durable domain/history
 // state, so calling Recover twice never duplicates an acknowledgement.
-func (a *MergeActor) Recover(ctx context.Context, req *mergetypes.RecoverReq) (*mergetypes.RecoverResp, error) {
+func (a *MergeActor) Recover(ctx context.Context, _ *mergetypes.RecoverReq) (*mergetypes.RecoverResp, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -31,10 +31,6 @@ func (a *MergeActor) Recover(ctx context.Context, req *mergetypes.RecoverReq) (*
 	if deps == nil {
 		return nil, errors.New("merge: actor is not initialised")
 	}
-	if req == nil {
-		req = &mergetypes.RecoverReq{}
-	}
-
 	a.turnMu.Lock()
 	env, err := a.loadEnvelope(ctx)
 	if err != nil {

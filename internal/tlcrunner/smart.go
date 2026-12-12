@@ -442,10 +442,10 @@ func (s *SmartRunner) Execute(ctx context.Context, models []ModelArtifact) (Repo
 	for _, decision := range report.Decisions {
 		if !decision.Verify {
 			report.Skipped++
-			fmt.Fprintf(out, "%s: %s\n", decision.Name, decision.Reason)
+			_, _ = fmt.Fprintf(out, "%s: %s\n", decision.Name, decision.Reason)
 			continue
 		}
-		fmt.Fprintf(out, "%s: NEEDS_VERIFY (%s)\n", decision.Name, decision.Reason)
+		_, _ = fmt.Fprintf(out, "%s: NEEDS_VERIFY (%s)\n", decision.Name, decision.Reason)
 		result, err := s.Verifier.Verify(ctx, byName[decision.Name])
 		if err != nil {
 			return report, err

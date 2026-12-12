@@ -386,7 +386,7 @@ func buildDispatchHarness(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("temp dir: %v", err)
 	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	ir, issues, err := specgen.Check(filepath.Join("testdata", "dispatchactor"))
 	if err != nil {
 		t.Fatalf("specgen.Check: %v", err)

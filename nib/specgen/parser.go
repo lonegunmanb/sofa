@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -1892,14 +1891,4 @@ func splitTLATag(raw string) (map[string]string, error) {
 		out[key] = strings.TrimSpace(value)
 	}
 	return out, nil
-}
-
-// sortedKeys is a small deterministic helper used by the validator.
-func sortedKeys(values map[string]bool) []string {
-	out := make([]string, 0, len(values))
-	for key := range values {
-		out = append(out, key)
-	}
-	sort.Strings(out)
-	return out
 }

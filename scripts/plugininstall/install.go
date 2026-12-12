@@ -6,6 +6,7 @@
 package plugininstall
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -125,7 +126,7 @@ func ResolveCodexSrc(moduleDir, src string, lookPath func(string) (string, error
 	if _, err := lookPath("go"); err != nil {
 		return "", fmt.Errorf("-codex-src %q is not a directory and go is unavailable to resolve it: %w", src, err)
 	}
-	cmd := exec.Command("go", "list", "-f", "{{.Dir}}", trimmed)
+	cmd := exec.CommandContext(context.Background(), "go", "list", "-f", "{{.Dir}}", trimmed)
 	cmd.Dir = moduleDir
 	out, err := cmd.Output()
 	if err != nil {
