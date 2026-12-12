@@ -1,0 +1,102 @@
+---
+name: "golang-gopls"
+description: "Semantic Go code intelligence via `gopls` CLI for sofa — go-to-definition, find references, implementation/call hierarchy, workspace symbol search, diagnostics, safe rename, imports/formatting, and code actions. Use when navigating Go code, checking blast radius before edits, running type-checked diagnostics, or performing mechanical refactors without MCP."
+compatibility: "Requires go and gopls (v0.20+) on PATH."
+metadata:
+  source: "Adapted from samber/cc-skills-golang@golang-gopls for sofa (CLI-only, no MCP)"
+---
+
+# Go Semantic Code Intelligence (`gopls` CLI for `sofa`)
+
+**Persona:** Reach for semantic code intelligence instead of text grep whenever a question is about the resolved Go build — `grep`/`rg` finds text; `gopls` finds types, call graphs, interface implementations, and shadowing.
+
+In `sofa`, `gopls` is invoked directly via the **`gopls` CLI** (no MCP server required). For multi-step structural refactors (`nib/` extraction, cycle-breaking, bulk rewrites), pair this skill with `golang-refactoring`.
+
+## Core CLI Workflows
+
+### Read Workflow (Understand Before Editing)
+
+1. **Workspace & symbol lookup** — locate a symbol across the repo without guessing file paths:
+   ```sh
+   gopls workspace_symbol -matcher fuzzy 'MergeActor'
+   ```
+2. **File outline** — inspect a file's top-level declarations:
+   ```sh
+   gopls symbols internal/spec/worker.go
+   ```
+3. **Jump to definition / implementations / call graph**:
+   ```sh
+   gopls definition internal/spec/worker.go:42:6
+   gopls implementation internal/spec/worker.go:42:6
+   gopls call_hierarchy internal/spec/worker.go:42:6
+   ```
+   > **Note:** `call_hierarchy` only shows **static** calls (calls through function values or interface methods are invisible). Corroborate with `gopls references` when dynamic dispatch matters.
+
+### Edit Workflow (Verify Until Clean)
+
+1. **Blast-radius check** before modifying any definition:
+   ```sh
+   gopls references -d internal/spec/worker.go:42:6
+   ```
+   (Use `-d` / `-declaration` to include the declaration itself.)
+2. **Make edits** — prefer `gopls rename -w` or `gopls codeaction -exec -w` for mechanical transforms; preview with `-d` (diff) or `-l` (file list) first when unsure.
+3. **Organize imports & format**:
+   ```sh
+   gopls imports -w path/to/file.go
+   gopls format -w path/to/file.go
+   ```
+4. **Diagnostics on changed files**:
+   ```sh
+   gopls check -severity=warning path/to/file.go
+   ```
+5. **Run `sofa` verification gates** after edits:
+   ```sh
+   go test ./<changed-package-path>
+   go build ./...
+   go vet ./...
+   go run ./cmd/nibboundary ./nib/...
+   go run scripts/check-go-quality.go
+   ```
+
+## `sofa`-Specific Gotchas
+
+- **OS & build-tag scoping:** `gopls references` and `gopls check` only see the build configuration of the queried file. `sofa` has `_windows.go` / `_linux.go` / `_darwin.go` files and `//go:build formal`, `integration`, `e2e` tags. A query on `foo_windows.go` will **not** surface call sites in `foo_linux.go`. Temporarily set `GOOS` or `GOFLAGS` when checking cross-platform or build-tagged impact:
+
+  **bash:**
+  ```bash
+  GOOS=linux gopls references internal/sandbox/engine.go:25:6
+  GOFLAGS="-tags=formal" gopls check internal/actor/gen/merge/spec_test.go
+  ```
+
+  **PowerShell:**
+  ```powershell
+  $env:GOOS = "linux"; gopls references internal/sandbox/engine.go:25:6; Remove-Item Env:GOOS
+  $env:GOFLAGS = "-tags=formal"; gopls check internal/actor/gen/merge/spec_test.go; Remove-Item Env:GOFLAGS
+  ```
+- **Generated files (`DO NOT EDIT`):** `proto/sofa/harness/v1/*.pb.go` and `internal/actor/gen/**/*_actor.gen.go` receive no `gopls` code actions. Edit the source `.proto` or actor spec and regenerate instead of patching generated files.
+- **HCL / JSON / YAML tags & `text/template`:** `gopls rename` only verifies Go compilation — it cannot see `hcl:"..."`, `json:"..."`, `yaml:"..."` struct tags, `text/template` fields, or reflection. Always `rg` for the old name after renaming tagged or template-referenced fields.
+- **`refactor.rewrite.fillStruct`:** Searches only the current file above the cursor and requires the struct's package to already be imported — run `gopls imports -w <file>` first if the type was just added.
+- **Extract refactors & comments:** `refactor.extract.function` / `method` can drop inline comments; always inspect the `-d` diff before applying `-w`.
+
+## Quick Command Reference
+
+| Goal | Command |
+| --- | --- |
+| Fuzzy-find symbol | `gopls workspace_symbol -matcher fuzzy '<query>'` |
+| File symbol outline | `gopls symbols <file>` |
+| Go to definition | `gopls definition <file:line:col>` |
+| Find all references | `gopls references [-d] <file:line:col>` |
+| Interface implementations | `gopls implementation <file:line:col>` |
+| Static callers / callees | `gopls call_hierarchy <file:line:col>` |
+| Function signature | `gopls signature <file:line:col>` |
+| Compiler + analyzer diagnostics | `gopls check [-severity=error\|warning] <file...>` |
+| Safe rename (preview / write) | `gopls rename [-d\|-w] <file:line:col> <NewName>` |
+| Organize imports | `gopls imports -w <file...>` |
+| Canonical format | `gopls format -w <file...>` |
+| List / run code actions | `gopls codeaction [-kind=<kind>] [-exec -d\|-w] <file:line:col>` |
+| Workspace stats | `gopls stats` |
+
+## Detailed References
+
+- **[references/cli.md](references/cli.md)** — Position syntax, global flags, shared write flags, navigation/transformation/codeaction/codelens commands, and full `CodeAction` kind reference.
+- **[references/features.md](references/features.md)** — Semantics and edge cases of `gopls` navigation, diagnostics, and refactoring transforms.
