@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/golden"
-	"github.com/lonegunmanb/sofa/internal/harness"
-	corespec "github.com/lonegunmanb/sofa/internal/spec"
+	"github.com/lonegunmanb/sofa/nib/harness"
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 	ctymsgpack "github.com/zclconf/go-cty/cty/msgpack"

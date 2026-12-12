@@ -12,7 +12,7 @@ import (
 	"unicode"
 
 	"github.com/lonegunmanb/golden"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	"github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -351,9 +351,9 @@ func validateConstraintSpec(kind, domain string, spec ConstraintSpec) error {
 			return fmt.Errorf("sandbox %s operator %q requires a value", kind, operator)
 		}
 	}
-	// Delegate operator syntax plus regexp/version compilation to wontonsched so
+	// Delegate operator syntax plus regexp/version compilation to nib/sched so
 	// the scheduler and the plan validator can never disagree.
-	constraint := wontonsched.Constraint{LTarget: spec.Attribute, Operand: operator, RTarget: spec.Value}
+	constraint := sched.Constraint{LTarget: spec.Attribute, Operand: operator, RTarget: spec.Value}
 	if err := constraint.Validate(); err != nil {
 		return fmt.Errorf("sandbox %s: %w", kind, err)
 	}
@@ -375,7 +375,7 @@ func validateAffinitySpec(kind, domain string, spec AffinitySpec) error {
 }
 
 // validateDeviceName enforces the hierarchical device grammar documented by
-// wontonsched: "gpu", "<vendor>/gpu" or "<vendor>/gpu/<model>".
+// nib/sched: "gpu", "<vendor>/gpu" or "<vendor>/gpu/<model>".
 func validateDeviceName(name string) error {
 	malformed := fmt.Errorf("sandbox resources device name %q must be \"gpu\", \"<vendor>/gpu\", or \"<vendor>/gpu/<model>\"", name)
 	parts := strings.Split(name, "/")

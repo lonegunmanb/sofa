@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -15,10 +16,11 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/golden"
-	"github.com/lonegunmanb/sofa/internal/harness"
-	"github.com/lonegunmanb/sofa/internal/module"
-	"github.com/lonegunmanb/sofa/internal/plan"
-	corespec "github.com/lonegunmanb/sofa/internal/spec"
+	"github.com/lonegunmanb/sofa/nib/brand"
+	"github.com/lonegunmanb/sofa/nib/harness"
+	"github.com/lonegunmanb/sofa/nib/module"
+	"github.com/lonegunmanb/sofa/nib/plan"
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -1917,4 +1919,166 @@ func TestDisplayStripsSerializedWorkerInternalExprFields(t *testing.T) {
 	assert.NotContains(t, displayed, "leak-upstream-expr")
 	assert.NotContains(t, displayed, "leak-workers-expr")
 	assert.NotContains(t, displayed, "leak-deferred-expression")
+}
+
+func readArchiveEntry(t *testing.T, zr *zip.ReadCloser, name string) []byte {
+	t.Helper()
+	for _, f := range zr.File {
+		if f.Name != name {
+			continue
+		}
+		rc, err := f.Open()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, rc.Close()) }()
+		data, err := io.ReadAll(rc)
+		require.NoError(t, err)
+		return data
+	}
+	t.Fatalf("archive entry %q not found", name)
+	return nil
+}
+
+func archiveEntryNames(t *testing.T, archivePath string) []string {
+	t.Helper()
+	zr, err := zip.OpenReader(archivePath)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, zr.Close()) }()
+	names := make([]string, 0, len(zr.File))
+	for _, f := range zr.File {
+		names = append(names, f.Name)
+	}
+	return names
+}
+
+func newBrandTestPlan(t *testing.T, configDir string) *plan.Plan {
+	t.Helper()
+	p, err := plan.New(plan.Args{
+		Directory:  configDir,
+		BundlePath: "config",
+		Nodes: []plan.NodeSpec{
+			{Address: "source.repo", Kind: "source", Config: cty.EmptyObjectVal},
+		},
+	})
+	require.NoError(t, err)
+	return p
+}
+
+func r42BrandConfig() brand.Config {
+	return brand.Config{
+		AppName:          "r42",
+		PubSubName:       "r42-pubsub",
+		EventTopicPrefix: "r42",
+		EnvVarPrefix:     "R42_VAR_",
+		PlanExtension:    ".r42plan",
+		ToolPrefix:       "r42_",
+		ContainerRootDir: "/.r42",
+	}
+}
+
+func TestArchiveBrandDrivesMetadataAndNaming(t *testing.T) {
+	t.Parallel()
+
+	configDir := filepath.Join(t.TempDir(), "config")
+	require.NoError(t, os.MkdirAll(configDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "main.r42.hcl"), []byte("# cfg\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "cached.r42plan"), []byte("stale"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, ".r42vars"), []byte("x=1"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, ".r42vars.json"), []byte("{}"), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(configDir, ".r42"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, ".r42", "state.json"), []byte("{}"), 0o600))
+
+	p := newBrandTestPlan(t, configDir)
+	archivePath := filepath.Join(t.TempDir(), "plan.r42plan")
+	require.NoError(t, plan.SaveArchive(archivePath, p, plan.ArchiveSource{
+		ConfigDir: configDir,
+		Brand:     r42BrandConfig(),
+	}))
+
+	names := archiveEntryNames(t, archivePath)
+	assert.Contains(t, names, "bundle/config/main.r42.hcl")
+	for _, unwanted := range []string{
+		"bundle/config/cached.r42plan",
+		"bundle/config/.r42vars",
+		"bundle/config/.r42vars.json",
+		"bundle/config/.r42/state.json",
+	} {
+		assert.NotContains(t, names, unwanted)
+	}
+
+	zr, err := zip.OpenReader(archivePath)
+	require.NoError(t, err)
+	manifestBytes := readArchiveEntry(t, zr, "manifest.json")
+	require.NoError(t, zr.Close())
+
+	var manifest map[string]any
+	require.NoError(t, json.Unmarshal(manifestBytes, &manifest))
+	assert.Equal(t, "r42", manifest["sofa_dsl"], "manifest JSON key must stay sofa_dsl")
+	assert.Equal(t, float64(1), manifest["format_version"])
+
+	loaded, err := plan.LoadArchive(archivePath, t.TempDir(), plan.LoadArchiveOptions{Brand: r42BrandConfig()})
+	require.NoError(t, err)
+	assert.Equal(t, "r42", loaded.Manifest.SofaDSL)
+	_, err = os.Stat(filepath.Join(loaded.ConfigDir, "main.r42.hcl"))
+	require.NoError(t, err)
+}
+
+func TestArchiveBrandRejectsForeignProductArchive(t *testing.T) {
+	t.Parallel()
+
+	configDir := filepath.Join(t.TempDir(), "config")
+	require.NoError(t, os.MkdirAll(configDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "main.r42.hcl"), []byte("# cfg\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "main.sofa.hcl"), []byte("# cfg\n"), 0o600))
+	p := newBrandTestPlan(t, configDir)
+
+	r42Archive := filepath.Join(t.TempDir(), "plan.r42plan")
+	require.NoError(t, plan.SaveArchive(r42Archive, p, plan.ArchiveSource{
+		ConfigDir: configDir,
+		Brand:     r42BrandConfig(),
+	}))
+	_, err := plan.LoadArchive(r42Archive, t.TempDir(), plan.LoadArchiveOptions{})
+	require.ErrorContains(t, err, "unsupported archive sofa_dsl")
+
+	sofaArchive := filepath.Join(t.TempDir(), "plan.sofaplan")
+	require.NoError(t, plan.SaveArchive(sofaArchive, p, plan.ArchiveSource{ConfigDir: configDir}))
+	_, err = plan.LoadArchive(sofaArchive, t.TempDir(), plan.LoadArchiveOptions{Brand: r42BrandConfig()})
+	require.ErrorContains(t, err, "unsupported archive sofa_dsl")
+}
+
+func TestArchiveDefaultBrandKeepsSofaNaming(t *testing.T) {
+	t.Parallel()
+
+	configDir := filepath.Join(t.TempDir(), "config")
+	require.NoError(t, os.MkdirAll(configDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "main.sofa.hcl"), []byte("# cfg\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "cached.sofaplan"), []byte("stale"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, ".sofavars"), []byte("x=1"), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(configDir, ".sofa"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, ".sofa", "state.json"), []byte("{}"), 0o600))
+
+	p := newBrandTestPlan(t, configDir)
+	first := filepath.Join(t.TempDir(), "one.sofaplan")
+	second := filepath.Join(t.TempDir(), "two.sofaplan")
+	require.NoError(t, plan.SaveArchive(first, p, plan.ArchiveSource{ConfigDir: configDir}))
+	require.NoError(t, plan.SaveArchive(second, p, plan.ArchiveSource{ConfigDir: configDir, Brand: brand.DefaultSofa()}))
+
+	firstBytes, err := os.ReadFile(first)
+	require.NoError(t, err)
+	secondBytes, err := os.ReadFile(second)
+	require.NoError(t, err)
+	assert.Equal(t, sha256.Sum256(firstBytes), sha256.Sum256(secondBytes))
+
+	names := archiveEntryNames(t, first)
+	assert.Contains(t, names, "bundle/config/main.sofa.hcl")
+	for _, unwanted := range []string{
+		"bundle/config/cached.sofaplan",
+		"bundle/config/.sofavars",
+		"bundle/config/.sofa/state.json",
+	} {
+		assert.NotContains(t, names, unwanted)
+	}
+
+	loaded, err := plan.LoadArchive(first, t.TempDir(), plan.LoadArchiveOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "sofa", loaded.Manifest.SofaDSL)
 }

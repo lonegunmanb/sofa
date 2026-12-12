@@ -19,15 +19,15 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
-	"github.com/lonegunmanb/sofa/internal/harness"
-	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
-	"github.com/lonegunmanb/sofa/internal/module"
+	"github.com/lonegunmanb/sofa/nib/brand"
+	"github.com/lonegunmanb/sofa/nib/harness"
+	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
+	"github.com/lonegunmanb/sofa/nib/module"
 	"github.com/zclconf/go-cty/cty"
 )
 
 const (
 	archiveFormatVersion = 1
-	archiveSofaDSL       = "sofa"
 
 	manifestEntryName   = "manifest.json"
 	planEntryName       = "plan.json"
@@ -50,8 +50,53 @@ type Manifest struct {
 	BundleSHA256      string `json:"bundle_sha256"`
 }
 
+// naming holds the brand-derived archive naming rules so every bundle walk in a
+// single operation stays consistent.
+type naming struct {
+	dslValue     string
+	configSuffix string
+	varsSuffixes []string
+	stateDir     string
+	planSuffix   string
+}
+
+func namingFor(cfg brand.Config) naming {
+	resolved := cfg.WithDefaults()
+	stateDir := strings.Trim(strings.TrimSpace(resolved.ContainerRootDir), "/")
+	if stateDir == "" {
+		stateDir = ".sofa"
+	}
+	return naming{
+		dslValue:     resolved.AppName,
+		configSuffix: "." + resolved.AppName + ".hcl",
+		varsSuffixes: []string{
+			"." + resolved.AppName + "vars",
+			"." + resolved.AppName + "vars.json",
+		},
+		stateDir:   stateDir,
+		planSuffix: resolved.PlanExtension,
+	}
+}
+
+func (n naming) isVarsFile(fileName string) bool {
+	lower := strings.ToLower(strings.TrimSpace(fileName))
+	for _, suffix := range n.varsSuffixes {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (n naming) isConfigFile(fileName string) bool {
+	return strings.HasSuffix(strings.ToLower(fileName), n.configSuffix)
+}
+
 // ArchiveSource provides the static bundle directories and optional lockfile for SaveArchive.
 type ArchiveSource struct {
+	// Brand selects the product identity recorded in the archive manifest and used
+	// for bundle naming rules. The zero value means brand.DefaultSofa().
+	Brand         brand.Config
 	ConfigDir     string
 	ModulesDir    string
 	RootSourceDir string
@@ -60,6 +105,9 @@ type ArchiveSource struct {
 
 // LoadArchiveOptions configures resource limits when unpacking a .sofaplan archive.
 type LoadArchiveOptions struct {
+	// Brand selects the product identity the archive must declare. The zero value
+	// means brand.DefaultSofa().
+	Brand              brand.Config
 	MaxSingleFileBytes int64
 	MaxTotalBytes      int64
 	MaxEntries         int
@@ -155,7 +203,7 @@ func SaveArchive(archivePath string, planned *Plan, source ArchiveSource) error 
 
 	manifest := Manifest{
 		FormatVersion:     archiveFormatVersion,
-		SofaDSL:           archiveSofaDSL,
+		SofaDSL:           namingFor(source.Brand).dslValue,
 		PlanSHA256:        sha256Hex(planBytes),
 		PluginsLockSHA256: lockSHA,
 		BundleSHA256:      computeBundleSHA256(bundleEntries),
@@ -228,6 +276,7 @@ func LoadArchive(archivePath, extractDir string, opts LoadArchiveOptions) (*Load
 		opts.MaxEntries = DefaultMaxEntries
 	}
 
+	nm := namingFor(opts.Brand)
 	entries, err := readValidatedArchiveEntries(archivePath, opts)
 	if err != nil {
 		return nil, err
@@ -269,7 +318,7 @@ func LoadArchive(archivePath, extractDir string, opts LoadArchiveOptions) (*Load
 	if manifest.FormatVersion != archiveFormatVersion {
 		return nil, fmt.Errorf("unsupported archive format_version %d", manifest.FormatVersion)
 	}
-	if manifest.SofaDSL != archiveSofaDSL {
+	if manifest.SofaDSL != nm.dslValue {
 		return nil, fmt.Errorf("unsupported archive sofa_dsl %q", manifest.SofaDSL)
 	}
 	if manifest.PlanSHA256 == "" || manifest.BundleSHA256 == "" {
@@ -558,7 +607,7 @@ func collectBundleEntries(planned *Plan, source ArchiveSource) ([]archiveEntry, 
 	}
 	entries := make([]archiveEntry, 0)
 
-	cfgEntries, cfgDirs, err := walkCleanBundleDir(source.ConfigDir, "bundle/config", true, nil)
+	cfgEntries, cfgDirs, err := walkCleanBundleDir(source.ConfigDir, "bundle/config", true, nil, namingFor(source.Brand))
 	if err != nil {
 		return nil, nil, fmt.Errorf("collect config bundle: %w", err)
 	}
@@ -567,14 +616,14 @@ func collectBundleEntries(planned *Plan, source ArchiveSource) ([]archiveEntry, 
 		bundleDirs[d] = true
 	}
 
-	activePrefixes := collectDeclaredModuleRelDirs(planned, source.ConfigDir, source.ModulesDir)
+	activePrefixes := collectDeclaredModuleRelDirs(planned, source.ConfigDir, source.ModulesDir, namingFor(source.Brand))
 	if len(activePrefixes) > 0 && strings.TrimSpace(source.ModulesDir) != "" {
 		info, statErr := os.Stat(source.ModulesDir)
 		switch {
 		case statErr == nil && !info.IsDir():
 			return nil, nil, fmt.Errorf("modules path %q is not a directory", source.ModulesDir)
 		case statErr == nil && info.IsDir():
-			modEntries, modDirs, err := walkCleanBundleDir(source.ModulesDir, "bundle/modules", false, activePrefixes)
+			modEntries, modDirs, err := walkCleanBundleDir(source.ModulesDir, "bundle/modules", false, activePrefixes, namingFor(source.Brand))
 			if err != nil {
 				return nil, nil, fmt.Errorf("collect modules bundle: %w", err)
 			}
@@ -623,19 +672,12 @@ func collectActiveModuleRelDirs(planned *Plan) map[string]struct{} {
 	return active
 }
 
-// isSofaVarsFile reports whether fileName is a local variable-assignment file
-// that must never be packaged into a .sofaplan archive.
-func isSofaVarsFile(fileName string) bool {
-	lower := strings.ToLower(strings.TrimSpace(fileName))
-	return strings.HasSuffix(lower, ".sofavars") || strings.HasSuffix(lower, ".sofavars.json")
-}
-
 // collectDeclaredModuleRelDirs returns the ModulesDir-relative directories that
 // should be bundled: runtime-active modules plus every statically declared module
 // that exists under modulesDir, recursively. This keeps conditionally inactive
 // (e.g. for_each = []) modules available for a later server-side fork while still
 // excluding undeclared orphan cache directories.
-func collectDeclaredModuleRelDirs(planned *Plan, configDir, modulesDir string) map[string]struct{} {
+func collectDeclaredModuleRelDirs(planned *Plan, configDir, modulesDir string, nm naming) map[string]struct{} {
 	active := collectActiveModuleRelDirs(planned)
 	if strings.TrimSpace(configDir) == "" || strings.TrimSpace(modulesDir) == "" {
 		return active
@@ -657,7 +699,7 @@ func collectDeclaredModuleRelDirs(planned *Plan, configDir, modulesDir string) m
 	for len(queue) > 0 {
 		current := queue[0]
 		queue = queue[1:]
-		for _, label := range scanDeclaredModuleLabels(current.dir) {
+		for _, label := range scanDeclaredModuleLabels(current.dir, nm) {
 			staticAddr := staticModuleAddress(current.staticAddr, label)
 			if _, seen := scanned[staticAddr]; seen {
 				continue
@@ -696,14 +738,14 @@ func staticModuleAddress(parentStaticAddr, label string) string {
 
 // scanDeclaredModuleLabels returns the labels of top-level module blocks declared
 // by direct *.sofa.hcl files in dir. Unreadable or unparseable files are skipped.
-func scanDeclaredModuleLabels(dir string) []string {
+func scanDeclaredModuleLabels(dir string, nm naming) []string {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
 	seen := make(map[string]struct{})
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".sofa.hcl") {
+		if entry.IsDir() || !nm.isConfigFile(entry.Name()) {
 			continue
 		}
 		fileName := filepath.Join(dir, entry.Name())
@@ -845,6 +887,7 @@ func walkCleanBundleDir(
 	bundlePrefix string,
 	skipInitializedMarker bool,
 	activePrefixes map[string]struct{},
+	nm naming,
 ) ([]archiveEntry, map[string]bool, error) {
 	info, err := os.Stat(dir)
 	if err != nil {
@@ -880,7 +923,7 @@ func walkCleanBundleDir(
 		}
 		if linfo.IsDir() {
 			name := d.Name()
-			if name == ".git" || name == ".sofa" {
+			if name == ".git" || name == nm.stateDir {
 				return fs.SkipDir
 			}
 			if activePrefixes != nil && !matchesActiveModuleDir(slashRel, activePrefixes) {
@@ -895,7 +938,7 @@ func walkCleanBundleDir(
 			return fmt.Errorf("entry %q is not a regular file", slashRel)
 		}
 		name := d.Name()
-		if name == ".git" || strings.HasSuffix(name, ".sofaplan") || isSofaVarsFile(name) || (skipInitializedMarker && name == ".initialized.json") {
+		if name == ".git" || strings.HasSuffix(name, nm.planSuffix) || nm.isVarsFile(name) || (skipInitializedMarker && name == ".initialized.json") {
 			return nil
 		}
 		if activePrefixes != nil && !matchesActiveModuleFile(slashRel, activePrefixes) {

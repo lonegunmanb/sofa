@@ -6,8 +6,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	"github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	"github.com/lonegunmanb/sofa/nib/sched"
 )
 
 const testGiB = 1024 * 1024 * 1024
@@ -23,9 +23,9 @@ func TestSchedulerDemandForNestingOnlyAddsToFloor(t *testing.T) {
 		},
 	})
 
-	assert.Equal(t, int64(wontonsched.DefaultFloorMilliCPU)+2000, demand.MilliCPU,
+	assert.Equal(t, int64(sched.DefaultFloorMilliCPU)+2000, demand.MilliCPU,
 		"nesting-only demand must be floor + explicit nesting")
-	assert.Equal(t, uint64(wontonsched.DefaultFloorMemoryBytes)+4*testGiB, demand.MemoryBytes)
+	assert.Equal(t, uint64(sched.DefaultFloorMemoryBytes)+4*testGiB, demand.MemoryBytes)
 	assert.Empty(t, demand.Devices)
 	assert.Empty(t, demand.Constraints)
 	assert.Empty(t, demand.Affinities)
@@ -45,7 +45,7 @@ func TestSchedulerDemandForPartiallyOmittedMainDimensions(t *testing.T) {
 			},
 		})
 		assert.Equal(t, int64(3000+2000), demand.MilliCPU)
-		assert.Equal(t, uint64(wontonsched.DefaultFloorMemoryBytes)+4*testGiB, demand.MemoryBytes,
+		assert.Equal(t, uint64(sched.DefaultFloorMemoryBytes)+4*testGiB, demand.MemoryBytes,
 			"an omitted main memory dimension must still take the floor")
 	})
 
@@ -57,7 +57,7 @@ func TestSchedulerDemandForPartiallyOmittedMainDimensions(t *testing.T) {
 				Resources: &spec.ResourcesSpec{CPUs: "2", Memory: "4g"},
 			},
 		})
-		assert.Equal(t, int64(wontonsched.DefaultFloorMilliCPU)+2000, demand.MilliCPU,
+		assert.Equal(t, int64(sched.DefaultFloorMilliCPU)+2000, demand.MilliCPU,
 			"an omitted main cpu dimension must still take the floor")
 		assert.Equal(t, uint64(2*testGiB+4*testGiB), demand.MemoryBytes)
 	})
@@ -73,7 +73,7 @@ func TestSchedulerDemandForOmittedNestingNeverAddsAFloor(t *testing.T) {
 		ContainerNesting: &spec.ContainerNestingSpec{Runtime: "podman"},
 	})
 	assert.Equal(t, int64(1000), demand.MilliCPU)
-	assert.Equal(t, uint64(wontonsched.DefaultFloorMemoryBytes), demand.MemoryBytes)
+	assert.Equal(t, uint64(sched.DefaultFloorMemoryBytes), demand.MemoryBytes)
 }
 
 // TestSchedulerDemandForEmptyConfigUsesFloors pins the zero-value fallback.
@@ -81,8 +81,8 @@ func TestSchedulerDemandForEmptyConfigUsesFloors(t *testing.T) {
 	t.Parallel()
 
 	demand := spec.SchedulerDemandFor(spec.SandboxConfig{})
-	assert.Equal(t, int64(wontonsched.DefaultFloorMilliCPU), demand.MilliCPU)
-	assert.Equal(t, uint64(wontonsched.DefaultFloorMemoryBytes), demand.MemoryBytes)
+	assert.Equal(t, int64(sched.DefaultFloorMilliCPU), demand.MilliCPU)
+	assert.Equal(t, uint64(sched.DefaultFloorMemoryBytes), demand.MemoryBytes)
 }
 
 // TestSchedulerDemandForMapsDevicesConstraintsAndAffinities pins the shared conversion so the
@@ -130,8 +130,8 @@ func TestDefaultSchedulerDemand(t *testing.T) {
 	t.Parallel()
 
 	demand := spec.DefaultSchedulerDemand()
-	assert.Equal(t, int64(wontonsched.DefaultFloorMilliCPU), demand.MilliCPU)
-	assert.Equal(t, uint64(wontonsched.DefaultFloorMemoryBytes), demand.MemoryBytes)
+	assert.Equal(t, int64(sched.DefaultFloorMilliCPU), demand.MilliCPU)
+	assert.Equal(t, uint64(sched.DefaultFloorMemoryBytes), demand.MemoryBytes)
 	assert.Empty(t, demand.Devices)
 	assert.Empty(t, demand.Constraints)
 	assert.Empty(t, demand.Affinities)
@@ -157,7 +157,7 @@ func TestSchedulerDemandForImplicitRuntimeAndExplicitNestedVirtConstraints(t *te
 		t.Parallel()
 		for _, rt := range []string{"docker", "nerdctl"} {
 			demand := spec.SchedulerDemandFor(spec.SandboxConfig{Runtime: rt})
-			require.Equal(t, []wontonsched.Constraint{{
+			require.Equal(t, []sched.Constraint{{
 				LTarget: "runtime",
 				Operand: "set_contains",
 				RTarget: rt,
@@ -188,7 +188,7 @@ func TestSchedulerDemandForImplicitRuntimeAndExplicitNestedVirtConstraints(t *te
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 				demand := spec.SchedulerDemandFor(tc.cfg)
-				require.Equal(t, []wontonsched.Constraint{
+				require.Equal(t, []sched.Constraint{
 					{LTarget: "runtime", Operand: "set_contains", RTarget: "katacontainer"},
 					{LTarget: spec.AttrKataDriver, Operand: "set_contains", RTarget: tc.want},
 				}, demand.Constraints, "isolated kernels must never auto-lock cpu.nested_virt")
@@ -206,7 +206,7 @@ func TestSchedulerDemandForImplicitRuntimeAndExplicitNestedVirtConstraints(t *te
 				Value:     "true",
 			}},
 		})
-		require.Equal(t, []wontonsched.Constraint{
+		require.Equal(t, []sched.Constraint{
 			{LTarget: "runtime", Operand: "set_contains", RTarget: "katacontainer"},
 			{LTarget: spec.AttrKataDriver, Operand: "set_contains", RTarget: "nerdctl"},
 			{LTarget: "cpu.nested_virt", Operand: "=", RTarget: "true"},
@@ -238,7 +238,7 @@ func TestSchedulerDemandForImplicitRuntimeAndExplicitNestedVirtConstraints(t *te
 				Value:     "katacontainer",
 			}},
 		})
-		require.Equal(t, []wontonsched.Constraint{
+		require.Equal(t, []sched.Constraint{
 			{LTarget: "runtime", Operand: "set_contains", RTarget: "katacontainer"},
 			{LTarget: spec.AttrKataDriver, Operand: "set_contains", RTarget: "nerdctl"},
 		}, demand.Constraints)
@@ -251,7 +251,7 @@ func TestSchedulerDemandForImplicitRuntimeAndExplicitNestedVirtConstraints(t *te
 				Operator:  "is_set",
 			}},
 		})
-		require.Equal(t, []wontonsched.Constraint{
+		require.Equal(t, []sched.Constraint{
 			{LTarget: "runtime", Operand: "set_contains", RTarget: "katacontainer"},
 			{LTarget: spec.AttrKataDriver, Operand: "set_contains", RTarget: "nerdctl"},
 			{LTarget: "runtime", Operand: "is_set", RTarget: ""},

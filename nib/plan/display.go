@@ -7,7 +7,7 @@ import (
 	"sort"
 
 	"github.com/lonegunmanb/golden"
-	corespec "github.com/lonegunmanb/sofa/internal/spec"
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 )

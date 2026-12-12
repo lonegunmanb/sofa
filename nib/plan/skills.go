@@ -12,7 +12,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/module"
+	"github.com/lonegunmanb/sofa/nib/module"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -40,6 +40,7 @@ type skillNormalizer struct {
 	bundleDirs    map[string]bool
 	extCollected  map[string]string // hash -> cleaned abs path
 	extEntries    []archiveEntry
+	nm            naming
 }
 
 func normalizeAndCollectSkillDirectories(
@@ -56,6 +57,7 @@ func normalizeAndCollectSkillDirectories(
 		moduleSources: make(map[string]string),
 		bundleDirs:    bundleDirs,
 		extCollected:  make(map[string]string),
+		nm:            namingFor(source.Brand),
 	}
 	n.collectModuleSourceDirs(planned, "config", rootSourceDir, source)
 
@@ -625,7 +627,7 @@ func (n *skillNormalizer) collectExternalSkillDir(nodeAddr, raw, absClient strin
 	}
 
 	bundlePrefix := "bundle/" + bundleRel
-	walked, _, err := walkCleanBundleDir(cleaned, bundlePrefix, false, nil)
+	walked, _, err := walkCleanBundleDir(cleaned, bundlePrefix, false, nil, n.nm)
 	if err != nil {
 		return "", fmt.Errorf("%s skill_directories entry %q (%s): %w", nodeAddr, raw, cleaned, err)
 	}

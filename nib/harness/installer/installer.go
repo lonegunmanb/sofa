@@ -16,8 +16,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/lonegunmanb/sofa/internal/harness"
-	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	"github.com/lonegunmanb/sofa/nib/brand"
+	"github.com/lonegunmanb/sofa/nib/harness"
+	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
 )
 
 const (
@@ -110,6 +111,9 @@ type PreparedPlugin struct {
 
 // ResolveOptions configures local discovery, remote lock verification, and cache extraction limits.
 type ResolveOptions struct {
+	// Brand selects the product identity (state directory name, plugin env var and
+	// harness binary prefix). The zero value means brand.DefaultSofa().
+	Brand              brand.Config
 	PluginDir          string
 	WorkingDir         string
 	UserHomeDir        string
@@ -155,7 +159,7 @@ func (i *Installer) chmodFn() func(string, os.FileMode) error {
 }
 
 // Prepare resolves and verifies the harness plugin for cfg and platform, returning the host directory
-// to mount read-only at /.sofa/harness/ and the container entrypoint path.
+// to mount read-only at <ContainerRootDir>/harness/ and the container entrypoint path.
 func (i *Installer) Prepare(ctx context.Context, cfg harnessspec.HarnessConfig, platform Platform, opts ResolveOptions) (PreparedPlugin, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -182,22 +186,23 @@ func prepareLocalPlugin(cfg harnessspec.HarnessConfig, platform Platform, opts R
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
 	}
+	pb := pluginBrandFor(opts)
 
 	var bases []string
 	if dir := strings.TrimSpace(opts.PluginDir); dir != "" {
 		bases = append(bases, dir)
 	}
-	if envDir, ok := lookupEnv("SOFA_PLUGIN_DIR"); ok && strings.TrimSpace(envDir) != "" {
+	if envDir, ok := lookupEnv(pb.pluginDirEnv); ok && strings.TrimSpace(envDir) != "" {
 		bases = append(bases, strings.TrimSpace(envDir))
 	}
 	if workDir := strings.TrimSpace(opts.WorkingDir); workDir != "" {
-		bases = append(bases, filepath.Join(workDir, ".sofa", "plugins"))
+		bases = append(bases, filepath.Join(workDir, pb.stateDir, "plugins"))
 	}
 	if homeDir := resolveHomeDir(opts.UserHomeDir); homeDir != "" {
-		bases = append(bases, filepath.Join(homeDir, ".sofa", "plugins"))
+		bases = append(bases, filepath.Join(homeDir, pb.stateDir, "plugins"))
 	}
 
-	exeName := "sofa-harness-" + cfg.Name
+	exeName := pb.exePrefix + cfg.Name
 	platformKey := platform.Key()
 	candidateNames := pluginEntryCandidates(exeName, platform.OS)
 	searched := make([]string, 0, len(bases)*2*len(candidateNames))
@@ -222,7 +227,7 @@ func prepareLocalPlugin(cfg harnessspec.HarnessConfig, platform Platform, opts R
 				Name:          cfg.Name,
 				HostDir:       filepath.Dir(hit),
 				HostPath:      hit,
-				ContainerPath: "/.sofa/harness/" + filepath.Base(hit),
+				ContainerPath: pb.containerDir + filepath.Base(hit),
 			}, nil
 		}
 	}
@@ -254,6 +259,7 @@ func (i *Installer) prepareRemotePlugin(ctx context.Context, cfg harnessspec.Har
 		return PreparedPlugin{}, fmt.Errorf("harness %q is missing from plugins.lock.json", cfg.Name)
 	}
 
+	pb := pluginBrandFor(opts)
 	platformKey := platform.Key()
 	asset, ok := lockedEntry.Assets[platformKey]
 	if !ok {
@@ -266,7 +272,7 @@ func (i *Installer) prepareRemotePlugin(ctx context.Context, cfg harnessspec.Har
 		if homeDir == "" {
 			return PreparedPlugin{}, errors.New("harness cache root could not be resolved (UserHomeDir unavailable)")
 		}
-		cacheRoot = filepath.Join(homeDir, ".sofa", "cache", "plugins")
+		cacheRoot = filepath.Join(homeDir, pb.stateDir, "cache", "plugins")
 	}
 	absCacheRoot, err := filepath.Abs(cacheRoot)
 	if err != nil {
@@ -282,7 +288,7 @@ func (i *Installer) prepareRemotePlugin(ctx context.Context, cfg harnessspec.Har
 	}
 
 	cacheDir := filepath.Join(absCacheRoot, hostSegment, cfg.SourceOwner, cfg.SourceRepo, cfg.Version, platformKey)
-	exeName := "sofa-harness-" + cfg.Name
+	exeName := pb.exePrefix + cfg.Name
 
 	unlock := i.lockTarget(cacheDir)
 	defer unlock()
@@ -292,7 +298,7 @@ func (i *Installer) prepareRemotePlugin(ctx context.Context, cfg harnessspec.Har
 			Name:          cfg.Name,
 			HostDir:       cacheDir,
 			HostPath:      hit,
-			ContainerPath: "/.sofa/harness/" + filepath.Base(hit),
+			ContainerPath: pb.containerDir + filepath.Base(hit),
 		}, nil
 	}
 
@@ -373,8 +379,31 @@ func (i *Installer) prepareRemotePlugin(ctx context.Context, cfg harnessspec.Har
 		Name:          cfg.Name,
 		HostDir:       cacheDir,
 		HostPath:      filepath.Join(cacheDir, hitName),
-		ContainerPath: "/.sofa/harness/" + hitName,
+		ContainerPath: pb.containerDir + hitName,
 	}, nil
+}
+
+// pluginBrand holds the brand-derived filesystem and environment names used while
+// resolving harness plugins.
+type pluginBrand struct {
+	pluginDirEnv string
+	stateDir     string
+	exePrefix    string
+	containerDir string
+}
+
+func pluginBrandFor(opts ResolveOptions) pluginBrand {
+	cfg := opts.Brand.WithDefaults()
+	stateDir := strings.Trim(strings.TrimSpace(cfg.ContainerRootDir), "/")
+	if stateDir == "" {
+		stateDir = ".sofa"
+	}
+	return pluginBrand{
+		pluginDirEnv: strings.ToUpper(cfg.AppName) + "_PLUGIN_DIR",
+		stateDir:     stateDir,
+		exePrefix:    cfg.AppName + "-harness-",
+		containerDir: "/" + stateDir + "/harness/",
+	}
 }
 
 func (i *Installer) lockTarget(key string) func() {

@@ -3,7 +3,7 @@ package spec
 import (
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	"github.com/lonegunmanb/sofa/nib/sched"
 )
 
 // SchedulerDemand is the flattened multi-dimensional resource demand a sandbox places on the
@@ -12,22 +12,22 @@ import (
 type SchedulerDemand struct {
 	MilliCPU    int64
 	MemoryBytes uint64
-	Devices     []wontonsched.RequestedDevice
-	Constraints []wontonsched.Constraint
-	Affinities  []wontonsched.Affinity
+	Devices     []sched.RequestedDevice
+	Constraints []sched.Constraint
+	Affinities  []sched.Affinity
 }
 
 // DefaultSchedulerDemand is the demand charged for a sandbox that cannot be resolved: the
-// main dimensions take the wontonsched floors and no device/constraint/affinity is requested.
+// main dimensions take the nib/sched floors and no device/constraint/affinity is requested.
 func DefaultSchedulerDemand() SchedulerDemand {
 	return SchedulerDemand{
-		MilliCPU:    wontonsched.DefaultFloorMilliCPU,
-		MemoryBytes: uint64(wontonsched.DefaultFloorMemoryBytes),
+		MilliCPU:    sched.DefaultFloorMilliCPU,
+		MemoryBytes: uint64(sched.DefaultFloorMemoryBytes),
 	}
 }
 
 // SchedulerDemandFor maps a sandbox configuration onto scheduler demand. Each MAIN dimension
-// is resolved to its explicit value or the wontonsched floor FIRST, and only explicitly
+// is resolved to its explicit value or the nib/sched floor FIRST, and only explicitly
 // declared container-nesting resources are then added on top; an omitted nesting dimension
 // never contributes another floor. Blueprint 066 §3.1 therefore charges
 // main-empty + nesting `cpus = "2", memory = "4g"` as 2500m / 5 GiB.
@@ -67,17 +67,17 @@ func SchedulerDemandFor(cfg SandboxConfig) SchedulerDemand {
 // pins its effective CLI through AttrKataDriver so a docker-driven task never lands on a
 // nerdctl-only worker (and vice versa); an omitted driver keeps matching legacy workers through the
 // historical nerdctl default.
-func implicitSystemConstraints(cfg SandboxConfig) []wontonsched.Constraint {
+func implicitSystemConstraints(cfg SandboxConfig) []sched.Constraint {
 	rt := strings.TrimSpace(cfg.Runtime)
 	switch rt {
 	case DockerRuntime, NerdctlRuntime:
-		return []wontonsched.Constraint{{
+		return []sched.Constraint{{
 			LTarget: AttrRuntime,
 			Operand: "set_contains",
 			RTarget: rt,
 		}}
 	case KataRuntime:
-		return []wontonsched.Constraint{
+		return []sched.Constraint{
 			{
 				LTarget: AttrRuntime,
 				Operand: "set_contains",
@@ -96,12 +96,12 @@ func implicitSystemConstraints(cfg SandboxConfig) []wontonsched.Constraint {
 
 // mergeConstraints concatenates the implicit predicates with the user predicates in order,
 // dropping only exact duplicates so an explicit runtime predicate is not applied twice.
-func mergeConstraints(system, user []wontonsched.Constraint) []wontonsched.Constraint {
+func mergeConstraints(system, user []sched.Constraint) []sched.Constraint {
 	if len(system) == 0 && len(user) == 0 {
 		return nil
 	}
-	out := make([]wontonsched.Constraint, 0, len(system)+len(user))
-	seen := make(map[wontonsched.Constraint]struct{}, len(system)+len(user))
+	out := make([]sched.Constraint, 0, len(system)+len(user))
+	seen := make(map[sched.Constraint]struct{}, len(system)+len(user))
 	for _, c := range system {
 		if _, dup := seen[c]; dup {
 			continue
@@ -119,14 +119,14 @@ func mergeConstraints(system, user []wontonsched.Constraint) []wontonsched.Const
 	return out
 }
 
-// MapRequestedDevices converts device specs onto wontonsched request descriptors.
-func MapRequestedDevices(in []DeviceSpec) []wontonsched.RequestedDevice {
+// MapRequestedDevices converts device specs onto nib/sched request descriptors.
+func MapRequestedDevices(in []DeviceSpec) []sched.RequestedDevice {
 	if len(in) == 0 {
 		return nil
 	}
-	out := make([]wontonsched.RequestedDevice, 0, len(in))
+	out := make([]sched.RequestedDevice, 0, len(in))
 	for _, device := range in {
-		out = append(out, wontonsched.RequestedDevice{
+		out = append(out, sched.RequestedDevice{
 			Name:        device.Name,
 			Count:       device.Count,
 			Constraints: MapConstraints(device.Constraints),
@@ -136,15 +136,15 @@ func MapRequestedDevices(in []DeviceSpec) []wontonsched.RequestedDevice {
 	return out
 }
 
-// MapConstraints converts hard constraint specs onto wontonsched constraints. An omitted
+// MapConstraints converts hard constraint specs onto nib/sched constraints. An omitted
 // operator means equality, matching the sandbox spec default.
-func MapConstraints(in []ConstraintSpec) []wontonsched.Constraint {
+func MapConstraints(in []ConstraintSpec) []sched.Constraint {
 	if len(in) == 0 {
 		return nil
 	}
-	out := make([]wontonsched.Constraint, 0, len(in))
+	out := make([]sched.Constraint, 0, len(in))
 	for _, c := range in {
-		out = append(out, wontonsched.Constraint{
+		out = append(out, sched.Constraint{
 			LTarget: c.Attribute,
 			Operand: Operator(c.Operator),
 			RTarget: c.Value,
@@ -153,15 +153,15 @@ func MapConstraints(in []ConstraintSpec) []wontonsched.Constraint {
 	return out
 }
 
-// MapAffinities converts soft preference specs onto wontonsched affinities.
-func MapAffinities(in []AffinitySpec) []wontonsched.Affinity {
+// MapAffinities converts soft preference specs onto nib/sched affinities.
+func MapAffinities(in []AffinitySpec) []sched.Affinity {
 	if len(in) == 0 {
 		return nil
 	}
-	out := make([]wontonsched.Affinity, 0, len(in))
+	out := make([]sched.Affinity, 0, len(in))
 	for _, a := range in {
-		out = append(out, wontonsched.Affinity{
-			Constraint: wontonsched.Constraint{
+		out = append(out, sched.Affinity{
+			Constraint: sched.Constraint{
 				LTarget: a.Attribute,
 				Operand: Operator(a.Operator),
 				RTarget: a.Value,
@@ -184,7 +184,7 @@ func resolveMilliCPU(raw string) (int64, bool) {
 	if strings.TrimSpace(raw) == "" {
 		return 0, false
 	}
-	parsed, err := wontonsched.ParseMilliCPU(raw)
+	parsed, err := sched.ParseMilliCPU(raw)
 	if err != nil || parsed <= 0 {
 		return 0, false
 	}
@@ -195,7 +195,7 @@ func resolveMemoryBytes(raw string) (uint64, bool) {
 	if strings.TrimSpace(raw) == "" {
 		return 0, false
 	}
-	parsed, err := wontonsched.ParseMemoryBytes(raw)
+	parsed, err := sched.ParseMemoryBytes(raw)
 	if err != nil || parsed <= 0 {
 		return 0, false
 	}

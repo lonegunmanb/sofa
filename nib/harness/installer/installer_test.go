@@ -15,9 +15,10 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/harness"
-	"github.com/lonegunmanb/sofa/internal/harness/installer"
-	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	"github.com/lonegunmanb/sofa/nib/brand"
+	"github.com/lonegunmanb/sofa/nib/harness"
+	"github.com/lonegunmanb/sofa/nib/harness/installer"
+	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -906,4 +907,101 @@ func buildTestZip(t *testing.T, entries []zipEntrySpec) []byte {
 	}
 	require.NoError(t, zw.Close())
 	return buf.Bytes()
+}
+
+func TestPrepareLocalPluginBrandDrivesDiscovery(t *testing.T) {
+	t.Parallel()
+
+	platform := installer.Platform{OS: "linux", Arch: "amd64"}
+	cfg := harnessspec.HarnessConfig{Name: "copilot"}
+	r42Brand := brand.Config{
+		AppName:          "r42",
+		PubSubName:       "r42-pubsub",
+		EventTopicPrefix: "r42",
+		EnvVarPrefix:     "R42_VAR_",
+		PlanExtension:    ".r42plan",
+		ToolPrefix:       "r42_",
+		ContainerRootDir: "/.r42",
+	}
+
+	workDir := filepath.Join(t.TempDir(), "work")
+	homeDir := filepath.Join(t.TempDir(), "home")
+	envDir := filepath.Join(t.TempDir(), "env")
+
+	writePlugin := func(base, exe string) string {
+		t.Helper()
+		exePath := filepath.Join(base, exe, platform.Key(), exe)
+		require.NoError(t, os.MkdirAll(filepath.Dir(exePath), 0o755))
+		require.NoError(t, os.WriteFile(exePath, []byte("binary"), 0o644))
+		return exePath
+	}
+
+	// A sofa-named plugin in the sofa state directory must never satisfy an r42 brand.
+	writePlugin(filepath.Join(workDir, ".sofa", "plugins"), "sofa-harness-copilot")
+	envExe := writePlugin(envDir, "r42-harness-copilot")
+
+	inst := installer.NewInstaller()
+	lookupEnv := func(k string) (string, bool) {
+		switch k {
+		case "R42_PLUGIN_DIR":
+			return envDir, true
+		case "SOFA_PLUGIN_DIR":
+			return filepath.Join(workDir, ".sofa", "plugins"), true
+		}
+		return "", false
+	}
+
+	// R42_PLUGIN_DIR is honored and the container path follows the r42 state root.
+	prep, err := inst.Prepare(t.Context(), cfg, platform, installer.ResolveOptions{
+		Brand:       r42Brand,
+		WorkingDir:  workDir,
+		UserHomeDir: homeDir,
+		LookupEnv:   lookupEnv,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Dir(envExe), prep.HostDir)
+	assert.Equal(t, "r42-harness-copilot", filepath.Base(prep.HostPath))
+	assert.Equal(t, "/.r42/harness/r42-harness-copilot", prep.ContainerPath)
+
+	// WorkingDir/.r42/plugins is used when no environment override exists.
+	workExe := writePlugin(filepath.Join(workDir, ".r42", "plugins"), "r42-harness-copilot")
+	prep, err = inst.Prepare(t.Context(), cfg, platform, installer.ResolveOptions{
+		Brand:       r42Brand,
+		WorkingDir:  workDir,
+		UserHomeDir: homeDir,
+		LookupEnv:   func(string) (string, bool) { return "", false },
+	})
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Dir(workExe), prep.HostDir)
+
+	// UserHomeDir/.r42/plugins is the final local fallback.
+	homeExe := writePlugin(filepath.Join(homeDir, ".r42", "plugins"), "r42-harness-copilot")
+	prep, err = inst.Prepare(t.Context(), cfg, platform, installer.ResolveOptions{
+		Brand:       r42Brand,
+		UserHomeDir: homeDir,
+		LookupEnv:   func(string) (string, bool) { return "", false },
+	})
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Dir(homeExe), prep.HostDir)
+}
+
+func TestPrepareLocalPluginDefaultBrandKeepsSofaDiscovery(t *testing.T) {
+	t.Parallel()
+
+	platform := installer.Platform{OS: "linux", Arch: "amd64"}
+	cfg := harnessspec.HarnessConfig{Name: "copilot"}
+	workDir := filepath.Join(t.TempDir(), "work")
+	exePath := filepath.Join(workDir, ".sofa", "plugins", "sofa-harness-copilot", platform.Key(), "sofa-harness-copilot")
+	require.NoError(t, os.MkdirAll(filepath.Dir(exePath), 0o755))
+	require.NoError(t, os.WriteFile(exePath, []byte("binary"), 0o644))
+
+	inst := installer.NewInstaller()
+	prep, err := inst.Prepare(t.Context(), cfg, platform, installer.ResolveOptions{
+		WorkingDir: workDir,
+		LookupEnv:  func(string) (string, bool) { return "", false },
+	})
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Dir(exePath), prep.HostDir)
+	assert.Equal(t, "sofa-harness-copilot", filepath.Base(prep.HostPath))
+	assert.Equal(t, "/.sofa/harness/sofa-harness-copilot", prep.ContainerPath)
 }

@@ -9,8 +9,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/harness"
-	corespec "github.com/lonegunmanb/sofa/internal/spec"
+	"github.com/lonegunmanb/sofa/nib/harness"
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/zclconf/go-cty/cty"
 )
 
