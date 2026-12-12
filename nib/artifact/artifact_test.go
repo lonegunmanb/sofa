@@ -16,7 +16,8 @@ import (
 
 func TestArtifactSpecPathsAndAliases(t *testing.T) {
 	spec := artifact.ArtifactSpec{Name: "plan", Type: "file", Path: "docs/plan.md"}
-	var historical artifact.Artifact = spec
+	// historical pins that artifact.Artifact remains a usable alias of artifact.ArtifactSpec.
+	historical := artifact.Artifact(spec)
 	assert.Equal(t, spec, historical)
 	assert.Equal(t, "/.sofa/artifacts/docs/plan.md", spec.ContainerPath())
 	assert.Equal(t, ".sofa/artifacts/docs/plan.md", spec.HostPath())

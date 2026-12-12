@@ -224,8 +224,8 @@ func TestAffinityScore(t *testing.T) {
 				t.Fatalf("Score() = %v outside [-1,1]", got)
 			}
 			if tc.a.Validate() == nil {
-				if gotMatches := tc.a.Matches(attrs); gotMatches != tc.a.Constraint.Evaluate(attrs) {
-					t.Fatalf("Matches() = %v, Evaluate() = %v", gotMatches, tc.a.Constraint.Evaluate(attrs))
+				if gotMatches := tc.a.Matches(attrs); gotMatches != tc.a.Evaluate(attrs) {
+					t.Fatalf("Matches() = %v, Evaluate() = %v", gotMatches, tc.a.Evaluate(attrs))
 				}
 			}
 		})

@@ -171,9 +171,9 @@ func (r *ContainerRunner) Start(ctx context.Context) error {
 		}
 	}
 
-	// Do NOT use exec.CommandContext(ctx, ...) because go-plugin cancels startCtx immediately
-	// after Start returns; container shutdown is managed explicitly by Kill.
-	cmd := exec.Command(r.runtimeBin, r.runArgs...)
+	// go-plugin cancels startCtx immediately after Start returns; container shutdown is managed
+	// explicitly by Kill, so bind a background context for noctx and keep process lifetime here.
+	cmd := exec.CommandContext(context.Background(), r.runtimeBin, r.runArgs...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("attach container stdout pipe: %w", err)
@@ -322,7 +322,7 @@ func (r *ContainerRunner) PluginToHost(pluginNet, pluginAddr string) (string, st
 	for attempt := 0; attempt < 10; attempt++ {
 		// .Output() keeps stdout free of the runtime's own stderr: a WSL2 `wsl.exe` proxy warning
 		// mixed into the mapping would become a bogus host port.
-		out, err := exec.Command(r.runtimeBin, "port", r.containerName, portArg).Output()
+		out, err := exec.CommandContext(context.Background(), r.runtimeBin, "port", r.containerName, portArg).Output()
 		if err == nil {
 			addr, _, normErr := sandboxruntime.NormalizePublishedLoopbackAddr(string(out))
 			if normErr == nil {

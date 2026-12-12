@@ -17,7 +17,6 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/blob/presigned"
-	"github.com/lonegunmanb/sofa/nib/checkpoint"
 
 	"github.com/lonegunmanb/sofa/nib/harness"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
@@ -4130,58 +4129,6 @@ func TestWorkerDaemon_GlobalBlobStoreStillUsedWithoutPresignedURLs(t *testing.T)
 	content, err := os.ReadFile(filepath.Join(nodeReq.Env.BundleDir, "config", "policy.txt"))
 	require.NoError(t, err)
 	assert.Equal(t, "Never hallucinate\n", string(content))
-}
-
-// stubNodeControlPlane satisfies runner.NodeControlPlane so RunnerNodeExecutor can be
-// constructed without a live Dapr actor client.
-type stubNodeControlPlane struct{}
-
-func (stubNodeControlPlane) BootstrapSessionContext(context.Context, uint64) (nibexecutor.SessionBootstrap, error) {
-	return nibexecutor.SessionBootstrap{}, nil
-}
-
-func (stubNodeControlPlane) PostBoardMessage(context.Context, string) (nibexecutor.BoardPostResult, error) {
-	return nibexecutor.BoardPostResult{}, nil
-}
-
-func (stubNodeControlPlane) ListConversation(context.Context, uint64) ([]session.ConversationEntry, int, error) {
-	return nil, 0, nil
-}
-
-func (stubNodeControlPlane) RegisterCheckpointBranch(context.Context, uint64, string, string, string) error {
-	return nil
-}
-
-func (stubNodeControlPlane) BeginCheckpoint(context.Context, uint64, string, string, session.DiaryInput) (uint64, error) {
-	return 0, nil
-}
-
-func (stubNodeControlPlane) AppendFinalSHA(context.Context, uint64, uint64, string) error { return nil }
-
-func (stubNodeControlPlane) CompleteCheckpoint(context.Context, uint64, uint64, string, *blob.ObjectMeta) error {
-	return nil
-}
-
-func (stubNodeControlPlane) ListCheckpoints(context.Context) ([]checkpoint.CheckpointRecord, error) {
-	return nil, nil
-}
-
-func (stubNodeControlPlane) DrainInterjections(context.Context) ([]session.HumanInterjection, error) {
-	return nil, nil
-}
-
-func (stubNodeControlPlane) DrainInterjectionsForRole(context.Context, string) ([]session.HumanInterjection, error) {
-	return nil, nil
-}
-
-func (stubNodeControlPlane) HasPendingInterjections(context.Context) (bool, error) { return false, nil }
-
-func (stubNodeControlPlane) SaveQCLedgerSnapshot(context.Context, uint64, []byte) error { return nil }
-
-func (stubNodeControlPlane) LoadQCLedgerSnapshot(context.Context) ([]byte, error) { return nil, nil }
-
-func (stubNodeControlPlane) RegisterWorkBranch(context.Context, uint64, string, string, string) error {
-	return nil
 }
 
 func TestWorkerDaemon_ZeroCredentialPlanWithoutPresignedURLsFailsClosedWithMinter(t *testing.T) {

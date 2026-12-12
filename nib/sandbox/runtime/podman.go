@@ -408,10 +408,6 @@ func (e *PodmanEngine) RemoveVolume(ctx context.Context, sandbox sandboxspec.San
 	return e.removeVolumesWithBin(ctx, backend.CLIBin, name)
 }
 
-func (e *PodmanEngine) removeVolumes(ctx context.Context, names ...string) error {
-	return e.removeVolumesWithBin(ctx, e.runtimeBin(), names...)
-}
-
 func (e *PodmanEngine) removeVolumesWithBin(ctx context.Context, cliBin string, names ...string) error {
 	if len(names) == 0 {
 		return nil

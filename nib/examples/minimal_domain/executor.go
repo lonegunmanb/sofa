@@ -94,7 +94,9 @@ func (x *miniExecutor) drainAndPause(
 	drained := map[string]struct{}{}
 	for {
 		if ctx.Err() != nil {
-			return nibexecutor.NodeOutcome{Status: nibexecutor.StatusPaused, PauseReason: "context cancelled"}, nil
+			// A cancelled context is the example cooperative-pause signal, so it maps to a Paused
+			// outcome instead of a hard node failure.
+			return nibexecutor.NodeOutcome{Status: nibexecutor.StatusPaused, PauseReason: "context cancelled"}, nil //nolint:nilerr // cancellation is modelled as a cooperative pause
 		}
 		items, err := cp.DrainInterjections(ctx)
 		if err != nil {

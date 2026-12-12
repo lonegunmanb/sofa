@@ -61,7 +61,7 @@ func NewLocalSubprocessOpenerWithOptions(binPath string, args []string, opts Ope
 		return nil, errors.New("plugin executable path is required")
 	}
 	cfg := baseClientConfig(opts)
-	cfg.Cmd = exec.Command(binPath, args...)
+	cfg.Cmd = exec.CommandContext(context.Background(), binPath, args...)
 	return NewOpenerFromClientConfig(cfg)
 }
 
@@ -82,7 +82,7 @@ func NewHostSubprocessOpener(binPath, workDir string, baseEnv []string, opts Ope
 		baseEnv = os.Environ()
 	}
 	cfg := baseClientConfig(opts)
-	cmd := exec.Command(binPath)
+	cmd := exec.CommandContext(context.Background(), binPath)
 	if workDir != "" {
 		cmd.Dir = workDir
 	}

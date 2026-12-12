@@ -204,7 +204,7 @@ func (a Affinity) Validate() error {
 
 // Matches reports whether the affinity's constraint holds.
 func (a Affinity) Matches(attrs map[string]string) bool {
-	return a.Constraint.Evaluate(attrs)
+	return a.Evaluate(attrs)
 }
 
 // Score returns +Weight/100 on a match and -Weight/100 otherwise, within [-1, 1].

@@ -108,24 +108,6 @@ func TestStore_PresignPutBindsSHA256MetadataAndContentLength(t *testing.T) {
 	assert.Equal(t, "900", u.Query().Get("X-Amz-Expires"))
 }
 
-// presignSizeSignature returns the parsed presigned PUT for sizeBytes, ensuring the
-// caller-visible X-Amz-Date is stable so two presigns are directly comparable.
-func presignSizeSignature(t *testing.T, store *Store, key, sum string, sizeBytes int64) (*url.URL, blob.PresignedURL) {
-	t.Helper()
-	for i := 0; i < 20; i++ {
-		put, err := store.PresignPut(context.Background(), key, sum, sizeBytes, 0)
-		require.NoError(t, err)
-		u := parsePresignURL(t, put.URL)
-		if u.Query().Get("X-Amz-Date") == currentAmzDate() {
-			return u, put
-		}
-	}
-	t.Fatalf("could not obtain a stable X-Amz-Date within the retry budget")
-	return nil, blob.PresignedURL{}
-}
-
-func currentAmzDate() string { return time.Now().UTC().Format("20060102T150405Z") }
-
 // TestStore_PresignPutBindsZeroLengthSize is the QC-003 regression: SigV4 only signs
 // Content-Length when it is strictly positive, so a zero-byte declaration must be
 // bound through the always-signed x-amz-meta-sofa-size metadata header instead.

@@ -98,10 +98,10 @@ func cpuReserveExceedsTotalError(reserve, total int64) error {
 // is unset (the total-dependent default is applied by resolveMemoryReserve).
 func parseMemoryReserveLiteral(raw string) (uint64, error) {
 	raw = strings.TrimSpace(raw)
-	switch {
-	case raw == "":
+	switch raw {
+	case "":
 		return 0, nil
-	case raw == "0":
+	case "0":
 		return 0, nil
 	default:
 		bytes, err := sched.ParseMemoryBytes(raw)

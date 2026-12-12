@@ -214,8 +214,9 @@ func (r *ExecContainerRunner) Start(ctx context.Context) error {
 		}
 	}
 
-	// Do NOT use exec.CommandContext: go-plugin cancels startCtx right after Start returns.
-	cmd := exec.Command(r.runtimeBin, r.args...)
+	// Bind a context for noctx lint; go-plugin cancels startCtx right after Start returns, so a
+	// background context is used deliberately and shutdown stays managed by Kill.
+	cmd := exec.CommandContext(context.Background(), r.runtimeBin, r.args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("attach exec stdout pipe: %w", err)
@@ -332,7 +333,9 @@ func (r *ExecContainerRunner) PluginToHost(pluginNet, pluginAddr string) (string
 	host, port, err := net.SplitHostPort(strings.TrimSpace(pluginAddr))
 	_, expectedPort, _ := net.SplitHostPort(containerPluginTCPAddrFor(r.containerPort))
 	if err != nil || port != expectedPort {
-		return pluginNet, pluginAddr, nil
+		// An address we cannot parse is preserved verbatim so an unexpected form surfaces as a
+		// startup failure instead of being silently rewritten.
+		return pluginNet, pluginAddr, nil //nolint:nilerr // preserve unparsable addresses unchanged
 	}
 	// The harness handshake advertises the listener it binds (0.0.0.0:19500, [::1]:19500 or
 	// [::]:19500); all of them reach the same published loopback port on the host.
