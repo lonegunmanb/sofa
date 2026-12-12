@@ -227,7 +227,7 @@ func rejectMultipartUpload(r *http.Request) error {
 	}
 	mediaType, _, err := mime.ParseMediaType(ct)
 	if err != nil {
-		return fmt.Errorf("malformed Content-Type %q: %v", ct, err)
+		return fmt.Errorf("malformed Content-Type %q: %w", ct, err)
 	}
 	if strings.HasPrefix(strings.ToLower(mediaType), "multipart/") {
 		return fmt.Errorf("multipart uploads are not accepted on plan upload tickets: %s", mediaType)

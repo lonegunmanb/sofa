@@ -165,7 +165,7 @@ func writeWebhookRPCError(w http.ResponseWriter, id json.RawMessage, err error) 
 	if !errors.As(err, &rpcErr) {
 		rpcErr = &WebhookRPCError{Code: -32603, Message: err.Error()}
 	}
-	writeJSONRaw(w, http.StatusOK, map[string]any{
+	_ = writeJSONRaw(w, http.StatusOK, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      json.RawMessage(idOrNull(id)),
 		"error":   eventsRPCError{Code: rpcErr.Code, Message: rpcErr.Message, Data: rpcErr.Data()},

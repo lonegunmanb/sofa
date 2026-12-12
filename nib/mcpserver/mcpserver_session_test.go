@@ -103,7 +103,8 @@ func (s *sseStream) waitClosed(t *testing.T, timeout time.Duration) {
 	t.Helper()
 	defer func() { _ = s.resp.Body.Close() }()
 	select {
-	case <-s.done:
+	case err := <-s.done:
+		_ = err
 	case <-time.After(timeout):
 		t.Fatal("an open SSE stream must terminate when the control plane shuts down")
 	}

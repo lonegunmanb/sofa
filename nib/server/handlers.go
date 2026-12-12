@@ -2493,7 +2493,7 @@ func (s *Server) lookupDecisionCard(ctx context.Context, cardID, runID, nodeAddr
 		return s.lookupDecisionCard(ctx, cardID, foundRun, foundNode)
 	}
 	st, stateErr := s.cfg.Backend.GetRunState(ctx, runID)
-	if stateErr != nil && stateErr != run.ErrRunNotFound {
+	if stateErr != nil && !errors.Is(stateErr, run.ErrRunNotFound) {
 		return nil, false, stateErr
 	}
 	top := buildDecisionTopology(st)
@@ -2610,7 +2610,7 @@ func (s *Server) handleMintDecisionWidgetTicket(w http.ResponseWriter, r *http.R
 
 	view, found, err := s.decisionWidgetCard(r.Context(), cardID, runID, nodeAddr)
 	if err != nil {
-		if err == run.ErrRunNotFound || err == run.ErrNodeNotFound {
+		if errors.Is(err, run.ErrRunNotFound) || errors.Is(err, run.ErrNodeNotFound) {
 			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q not found", cardID))
 			return
 		}
@@ -2653,7 +2653,7 @@ func (s *Server) handleDecisionWidgetContent(w http.ResponseWriter, r *http.Requ
 
 	view, found, err := s.decisionWidgetCard(r.Context(), cardID, runID, "")
 	if err != nil {
-		if err == run.ErrRunNotFound || err == run.ErrNodeNotFound {
+		if errors.Is(err, run.ErrRunNotFound) || errors.Is(err, run.ErrNodeNotFound) {
 			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q not found", cardID))
 			return
 		}
@@ -3063,7 +3063,7 @@ func extractArtifactPreviewContent(art artifact.PublishedArtifact, rawBytes []by
 
 	zr, err := zip.NewReader(bytes.NewReader(rawBytes), int64(len(rawBytes)))
 	if err != nil {
-		return rawBytes, detectArtifactContentType(art.RelPath, rawBytes), nil
+		return rawBytes, detectArtifactContentType(art.RelPath, rawBytes), nil //nolint:nilerr // non-zip artifacts are served raw by design
 	}
 
 	if art.Type == "directory" {

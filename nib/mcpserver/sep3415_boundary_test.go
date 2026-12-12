@@ -81,7 +81,7 @@ const mcpSessionHeader = "Mcp-Session-Id"
 func openMCPSession(t *testing.T, url string) string {
 	t.Helper()
 	resp := postMCP(t, url, eventsHeaders(nil), mcpInitializeBody())
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	sessionID := resp.Header.Get(mcpSessionHeader)
 	require.NotEmpty(t, sessionID, "initialize must return a session id")
@@ -300,7 +300,7 @@ func TestSEP3415_StreamHeartbeatDefaultsAndClamp(t *testing.T) {
 			var params map[string]any
 			require.NoError(t, json.Unmarshal([]byte(tc.params), &params))
 			resp := openEventStream(t, url, sessionID, requestID, params)
-			defer resp.Body.Close()
+			defer func() { _ = resp.Body.Close() }()
 			reader := bufio.NewReader(resp.Body)
 
 			active, skipped := awaitFrame(t, reader, "notifications/events/active", time.Now().Add(5*time.Second))
@@ -333,9 +333,9 @@ func TestSEP3415_StreamCancellationIsSessionScoped(t *testing.T) {
 
 	params := map[string]any{"name": "sofa.control.event", "cursor": nil, "heartbeatMs": 5000}
 	ownerStream := openEventStream(t, url, owner, "7", params)
-	defer ownerStream.Body.Close()
+	defer func() { _ = ownerStream.Body.Close() }()
 	otherStream := openEventStream(t, url, other, "7", params)
-	defer otherStream.Body.Close()
+	defer func() { _ = otherStream.Body.Close() }()
 
 	ownerReader := bufio.NewReader(ownerStream.Body)
 	otherReader := bufio.NewReader(otherStream.Body)
@@ -395,7 +395,7 @@ func TestSEP3415_DuplicateStreamAdmissionRejectedAndDrainCoversStream(t *testing
 	session := openMCPSession(t, url)
 	params := map[string]any{"name": "sofa.control.event", "cursor": nil, "heartbeatMs": 5000}
 	first := openEventStream(t, url, session, "dup", params)
-	defer first.Body.Close()
+	defer func() { _ = first.Body.Close() }()
 	reader := bufio.NewReader(first.Body)
 	active, _ := awaitFrame(t, reader, "notifications/events/active", time.Now().Add(5*time.Second))
 	require.NotNil(t, active)
@@ -403,7 +403,7 @@ func TestSEP3415_DuplicateStreamAdmissionRejectedAndDrainCoversStream(t *testing
 
 	duplicate, err := postEventStreamRaw(t, url, session, "dup", params)
 	require.NoError(t, err)
-	defer duplicate.Body.Close()
+	defer func() { _ = duplicate.Body.Close() }()
 	assert.Equal(t, http.StatusOK, duplicate.StatusCode)
 	assert.NotContains(t, duplicate.Header.Get("Content-Type"), "text/event-stream",
 		"a refused duplicate must not open a second SSE body")
@@ -574,7 +574,7 @@ func TestSEP3415_PollRetentionAndStreamGap(t *testing.T) {
 	stream := openEventStream(t, url, sessionID, "gap", map[string]any{
 		"name": "sofa.control.event", "cursor": nil, "heartbeatMs": 5000,
 	})
-	defer stream.Body.Close()
+	defer func() { _ = stream.Body.Close() }()
 	reader := bufio.NewReader(stream.Body)
 	first, _ := awaitFrame(t, reader, "notifications/events/active", time.Now().Add(5*time.Second))
 	require.NotNil(t, first)

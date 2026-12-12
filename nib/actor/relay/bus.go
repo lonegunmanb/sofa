@@ -322,7 +322,7 @@ func (b *RelayBus) HandleWake(
 
 	body, err := json.Marshal(wake)
 	if err != nil {
-		return false, nil
+		return false, nil //nolint:nilerr // malformed wake envelopes are dropped deliberately
 	}
 
 	key := wakeKey(wake)
@@ -484,7 +484,7 @@ func (b *DaprRelayBus) HandleOutboxEvent(
 
 	var env protocol.OutboxEnvelope
 	if err := event.Struct(&env); err != nil {
-		return false, nil
+		return false, nil //nolint:nilerr // malformed outbox deliveries are dropped deliberately
 	}
 	_, _ = b.dispatchOutbox(ctx, env, false)
 	return false, nil
@@ -501,7 +501,7 @@ func (b *DaprRelayBus) HandleWakeEvent(
 
 	var wake protocol.WakeEnvelope
 	if err := event.Struct(&wake); err != nil {
-		return false, nil
+		return false, nil //nolint:nilerr // malformed wake deliveries are dropped deliberately
 	}
 	_, _ = b.HandleWake(ctx, wake)
 	return false, nil

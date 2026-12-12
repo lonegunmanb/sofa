@@ -808,7 +808,7 @@ func pollTrapOnce(
 		procs, listErr := processLister.ListProcesses(listCtx, &registry.ListProcessesReq{})
 		cancelList()
 		if listErr != nil {
-			return req, daemon.PollTrapResponse{}, fmt.Errorf("list worker processes: %v", listErr)
+			return req, daemon.PollTrapResponse{}, fmt.Errorf("list worker processes: %w", listErr)
 		}
 		proc, ok := selectHealthyWorker(procs.Processes)
 		if !ok {

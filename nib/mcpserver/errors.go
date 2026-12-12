@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -80,8 +81,8 @@ func NewFuseError(limit string, max, current int) *ProtocolError {
 // toJSONRPCError converts a [*ProtocolError] into the SDK wire error. Every other error is returned
 // untouched so ordinary handler failures keep their existing treatment.
 func toJSONRPCError(err error) error {
-	protocolErr, ok := err.(*ProtocolError)
-	if !ok || protocolErr == nil {
+	var protocolErr *ProtocolError
+	if !errors.As(err, &protocolErr) || protocolErr == nil {
 		return err
 	}
 	wire := &jsonrpc.Error{Code: protocolErr.Code, Message: protocolErr.Message}
@@ -103,8 +104,9 @@ func protocolErrorMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 		if err == nil {
 			return res, nil
 		}
-		if mapped := toJSONRPCError(err); mapped != err {
-			return nil, mapped
+		var protocolErr *ProtocolError
+		if errors.As(err, &protocolErr) && protocolErr != nil {
+			return nil, toJSONRPCError(err)
 		}
 		return res, err
 	}

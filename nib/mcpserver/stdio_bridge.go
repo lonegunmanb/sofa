@@ -463,7 +463,7 @@ func (b *StdioBridge) writeToolResult(id json.RawMessage, result LocalToolResult
 		b.writeError(id, internalErrorCode, fmt.Sprintf("encode tool result: %v", err))
 		return
 	}
-	b.writeFrame(map[string]any{
+	_ = b.writeFrame(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      json.RawMessage(bridgeIDOrNull(id)),
 		"result": map[string]any{
@@ -772,7 +772,7 @@ func decodeRPCResult(label string, body []byte) (json.RawMessage, error) {
 		} `json:"content"`
 	}
 	if err := json.Unmarshal(envelope.Result, &result); err != nil {
-		return envelope.Result, nil
+		return envelope.Result, nil //nolint:nilerr // unstructured remote results are returned raw by design
 	}
 	if result.IsError {
 		text := "remote tool call failed"
@@ -889,7 +889,7 @@ func (b *StdioBridge) relayStream(ctx context.Context, body io.Reader) error {
 		if err != nil {
 			_ = flush()
 			if errors.Is(err, io.EOF) || ctx.Err() != nil {
-				return nil
+				return nil //nolint:nilerr // EOF and context cancellation are the normal stream shutdown path
 			}
 			return fmt.Errorf("read remote event stream: %w", err)
 		}

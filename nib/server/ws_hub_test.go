@@ -216,8 +216,8 @@ func TestWebSocketTopicsQueryFilter(t *testing.T) {
 	}
 }
 
-// wsTestTimeout reports that no frame arrived inside the test's expect window.
-var wsTestTimeout = errors.New("ws test: timed out waiting for a frame")
+// errWSTestTimeout reports that no frame arrived inside the test's expect window.
+var errWSTestTimeout = errors.New("ws test: timed out waiting for a frame")
 
 // dialWorkerWSTestClient dials /ws with the bearer subprotocol handshake and the given query.
 func dialWorkerWSTestClient(t *testing.T, baseURL, token, query string) *websocket.Conn {
@@ -275,7 +275,7 @@ func (r *wsFrameReader) next(timeout time.Duration) (WSEvent, error) {
 	case err := <-r.errs:
 		return WSEvent{}, err
 	case <-time.After(timeout):
-		return WSEvent{}, wsTestTimeout
+		return WSEvent{}, errWSTestTimeout
 	}
 }
 
@@ -321,9 +321,9 @@ func TestWorkerLifecycleEventsFanOutToWebSocketSubscribers(t *testing.T) {
 	assert.Equal(t, "2026-07-28T10:00:00Z", ev.Timestamp.UTC().Format(time.RFC3339))
 
 	_, err = other.next(300 * time.Millisecond)
-	assert.ErrorIs(t, err, wsTestTimeout, "a sofa-events subscriber must not receive worker frames")
+	assert.ErrorIs(t, err, errWSTestTimeout, "a sofa-events subscriber must not receive worker frames")
 	_, err = scoped.next(300 * time.Millisecond)
-	assert.ErrorIs(t, err, wsTestTimeout, "a run-scoped connection must not receive a cluster-level drained frame")
+	assert.ErrorIs(t, err, errWSTestTimeout, "a run-scoped connection must not receive a cluster-level drained frame")
 
 	started := []byte(`{"event_id":"evt_wtask_w1_4","seq":4,"kind":"task_started","process_id":"w1",` +
 		`"run_id":"run-1","node_addr":"node-a","timestamp":"2026-07-28T10:00:01Z","active_slots":1,` +

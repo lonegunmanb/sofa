@@ -529,9 +529,9 @@ func TestSidecarEventsFanOutOnDedicatedTopic(t *testing.T) {
 	assert.Equal(t, daemon.SidecarEventTurnStarted, ev.Type)
 
 	_, err = logs.next(300 * time.Millisecond)
-	assert.ErrorIs(t, err, wsTestTimeout, "a sofa-events subscriber must never see sidecar frames")
+	assert.ErrorIs(t, err, errWSTestTimeout, "a sofa-events subscriber must never see sidecar frames")
 	_, err = otherRun.next(300 * time.Millisecond)
-	assert.ErrorIs(t, err, wsTestTimeout, "a run-scoped subscriber must not see another run's sidecar frames")
+	assert.ErrorIs(t, err, errWSTestTimeout, "a run-scoped subscriber must not see another run's sidecar frames")
 }
 
 // TestSidecarEventFramesAreDeltaDroppableAndControlSafe pins the backpressure classification and the

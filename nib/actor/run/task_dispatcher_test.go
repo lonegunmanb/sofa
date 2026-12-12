@@ -90,13 +90,6 @@ func (m *probeStateManager) Flush(_ context.Context) {
 	m.mu.Unlock()
 }
 
-// rawState exposes the exact persisted bytes so a test can prove no plaintext credential leaked.
-func (m *probeStateManager) rawState(stateName string) string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return string(m.persisted[stateName])
-}
-
 // seed persists a state value without going through the actor.
 func (m *probeStateManager) seed(t *testing.T, stateName string, value any) {
 	t.Helper()
@@ -217,7 +210,6 @@ type probeDispatcher struct {
 	git    []GitTaskRequest
 	after  []AfterStepTaskRequest
 	traps  []TrapPollTaskRequest
-	wake   chan struct{}
 	wakeCh chan GitTaskRequest
 }
 
@@ -243,12 +235,6 @@ func (p *probeDispatcher) DispatchTrapPoll(_ context.Context, req TrapPollTaskRe
 	p.mu.Lock()
 	p.traps = append(p.traps, req)
 	p.mu.Unlock()
-}
-
-func (p *probeDispatcher) gitTasks() []GitTaskRequest {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return append([]GitTaskRequest(nil), p.git...)
 }
 
 func newProbeRunActor(t *testing.T, runID string, sm actor.StateManagerContext, opts RunOptions) *RunActor {

@@ -1112,7 +1112,7 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 
 	loaded, extractDir, err := a.downloadAndExtractArchive(ctx, runID, planKey, req.PlanSHA256)
 	if err != nil {
-		return &StartRunResp{
+		return &StartRunResp{ //nolint:nilerr // StartRun reports input failures in the RPC response
 			Accepted:     false,
 			RunID:        runID,
 			Status:       RunStatusFailed,
@@ -1124,7 +1124,7 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 	namespace := normalizeNamespace(req.Namespace)
 	sources, protectedRefs, err := a.resolvePlanSources(ctx, runID, namespace, req.RunOverrides, loaded.Plan)
 	if err != nil {
-		return &StartRunResp{
+		return &StartRunResp{ //nolint:nilerr // StartRun reports input failures in the RPC response
 			Accepted:     false,
 			RunID:        runID,
 			Status:       RunStatusFailed,
@@ -1163,7 +1163,7 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 	seedPlanNodesRecursive(&st, loaded.Plan, "")
 	st.Lineage = cloneDivergeLineage(req.Lineage)
 	if err := applyRunSeeds(&st, req); err != nil {
-		return &StartRunResp{
+		return &StartRunResp{ //nolint:nilerr // StartRun reports input failures in the RPC response
 			Accepted:     false,
 			RunID:        runID,
 			Status:       RunStatusFailed,
@@ -4706,7 +4706,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 		st, exists, err = a.loadStateLocked(ctx)
 		if err != nil || !exists {
 			a.mu.Unlock()
-			return &OnNodeEventResp{Accepted: false, ErrorCode: ErrCodeNotFound}, nil
+			return &OnNodeEventResp{Accepted: false, ErrorCode: ErrCodeNotFound}, nil //nolint:nilerr // a missing run after archive reload is surfaced as NotFound
 		}
 	}
 
@@ -4881,9 +4881,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 					updateDynamicAggregateStatus(&st, dynRec)
 				}
 			}
-			if a.armPublicationForSuccess(&st, rec) {
-				shouldReconcile = true
-			}
+			_ = a.armPublicationForSuccess(&st, rec)
 			shouldReconcile = true
 
 		case node.StatusFailed:
@@ -5074,7 +5072,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 		a.advancePendingPublications(ctx)
 	}
 
-	if statusChanged && !(st.Status == RunStatusPaused && st.ResumeQueued) {
+	if statusChanged && (st.Status != RunStatusPaused || !st.ResumeQueued) {
 		a.syncOperatorAndEvents(ctx, st)
 	}
 	if nodeEventChanged != nil {
@@ -5435,7 +5433,7 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *mergeapi.
 		st, exists, err = a.loadStateLocked(ctx)
 		if err != nil || !exists {
 			a.mu.Unlock()
-			return &OnMergeCandidateResultResp{Accepted: false, ErrorCode: ErrCodeNotFound}, nil
+			return &OnMergeCandidateResultResp{Accepted: false, ErrorCode: ErrCodeNotFound}, nil //nolint:nilerr // a missing run after archive reload is surfaced as NotFound
 		}
 	}
 
@@ -6205,7 +6203,7 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 		st, exists, err = a.loadStateLocked(ctx)
 		if err != nil || !exists {
 			a.mu.Unlock()
-			return &RerunNodeResp{Accepted: false, ErrorCode: ErrCodeNotFound}, nil
+			return &RerunNodeResp{Accepted: false, ErrorCode: ErrCodeNotFound}, nil //nolint:nilerr // a missing run after archive reload is surfaced as NotFound
 		}
 	}
 
@@ -6449,7 +6447,7 @@ func (a *RunActor) WakeFailedNode(ctx context.Context, req *WakeFailedNodeReq) (
 		RunPaused: st.ManualPaused,
 	})
 	if enqErr != nil {
-		return &WakeFailedNodeResp{
+		return &WakeFailedNodeResp{ //nolint:nilerr // node interjection failures are surfaced in the RPC response
 			Accepted:     false,
 			RunStatus:    priorStatus,
 			NodeStatus:   rec.Status,
@@ -8375,12 +8373,6 @@ func collectDownstreamNodes(root *plan.Plan, st *persistedRunState, startCanon s
 	return out
 }
 
-// anyExternallyMerged reports whether any of the given nodes (or any of their dynamic_worker /
-// serialized_worker children) was already merged into an external branch.
-func anyExternallyMerged(st *persistedRunState, addrs []string) bool {
-	return firstExternallyMerged(st, addrs) != nil
-}
-
 // externalMergeRefusal returns the human-readable refusal message when one of addrs (or extra) was
 // already merged into an external branch, or "" when the cascade is safe to apply.
 func externalMergeRefusal(st *persistedRunState, addrs []string, extra *nodeStateRecord) string {
@@ -9407,21 +9399,6 @@ func readCtyStringMapAttr(val cty.Value, attr string) map[string]string {
 	return out
 }
 
-func requireCtyString(val cty.Value, scope string) (string, error) {
-	if val == cty.NilVal {
-		return "", fmt.Errorf("%s is required", scope)
-	}
-	unmarked, _ := val.UnmarkDeep()
-	if unmarked.IsNull() || !unmarked.IsWhollyKnown() || !unmarked.Type().Equals(cty.String) {
-		return "", fmt.Errorf("%s must be a wholly known string", scope)
-	}
-	s := strings.TrimSpace(unmarked.AsString())
-	if s == "" {
-		return "", fmt.Errorf("%s must not be empty", scope)
-	}
-	return s, nil
-}
-
 func optionalCtyString(val cty.Value, scope string) (string, error) {
 	if val == cty.NilVal {
 		return "", nil
@@ -9973,7 +9950,7 @@ func (a *RunActor) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisi
 		st, exists, err = a.loadStateLocked(ctx)
 		if err != nil || !exists {
 			a.mu.Unlock()
-			return &SubmitTrapDecisionResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+			return &SubmitTrapDecisionResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil //nolint:nilerr // a missing run after archive reload is surfaced as NotFound
 		}
 	}
 	card := &st.TrapDecisions[cardIdx]
