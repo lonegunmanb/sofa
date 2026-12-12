@@ -18,7 +18,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/session"
-	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
@@ -28,6 +27,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/provider"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	"github.com/zclconf/go-cty/cty"
 )
 

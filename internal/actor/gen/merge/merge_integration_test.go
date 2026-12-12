@@ -25,9 +25,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
-	genregistry "github.com/lonegunmanb/sofa/internal/actor/gen/registry"
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/nib/actor/config"
+	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"

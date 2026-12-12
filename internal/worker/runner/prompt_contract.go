@@ -7,11 +7,11 @@ import (
 	"strings"
 
 	"github.com/lonegunmanb/sofa/internal/session"
-	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 )
 
 // HostSandboxRuntime is the sandbox runtime name that runs agent sessions directly

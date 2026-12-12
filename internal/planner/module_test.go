@@ -9,9 +9,9 @@ import (
 
 	"github.com/lonegunmanb/golden"
 	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
-	"github.com/lonegunmanb/sofa/internal/module"
 	specpkg "github.com/lonegunmanb/sofa/internal/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/module"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
 )

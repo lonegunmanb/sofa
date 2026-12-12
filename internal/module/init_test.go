@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/module"
+	"github.com/lonegunmanb/sofa/nib/module"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

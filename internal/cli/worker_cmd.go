@@ -20,7 +20,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/node/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/spec"
-	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/node"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
@@ -31,6 +30,7 @@ import (
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/sysinfo"
+	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 	"github.com/spf13/cobra"
 )

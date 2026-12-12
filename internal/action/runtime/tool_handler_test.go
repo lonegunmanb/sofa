@@ -14,12 +14,12 @@ import (
 
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
 	specpkg "github.com/lonegunmanb/sofa/internal/spec"
-	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/lonegunmanb/sofa/nib/provider"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"

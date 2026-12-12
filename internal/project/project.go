@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/harness"
-	"github.com/lonegunmanb/sofa/internal/module"
+	"github.com/lonegunmanb/sofa/nib/harness"
+	"github.com/lonegunmanb/sofa/nib/module"
 )
 
 const (
