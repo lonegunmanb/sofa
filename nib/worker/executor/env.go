@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/harness"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/redact"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
@@ -42,6 +43,22 @@ type ExecutionEnv struct {
 	// LookupEnv resolves one environment reference to its value. Secret values never leave the
 	// process that owns them.
 	LookupEnv func(string) (string, bool)
+
+	// BundleDir, ImportsDir, WorkspaceDir and SkillDirs are the resolved on-disk inputs of this
+	// execution. The substrate prepares and cleans them; the executor only reads them.
+	BundleDir    string
+	ImportsDir   string
+	WorkspaceDir string
+	SkillDirs    []string
+	// TempRoot is the daemon scratch root shared by every attempt.
+	TempRoot string
+	// HostOS is the plugin-transport host family (the daemon's runtime.GOOS).
+	HostOS string
+	// PluginDir is the installed harness-plugin search root.
+	PluginDir string
+	// PluginLockFile is the plugin lock carried by the extracted run bundle. The executor prefers
+	// it over the request's own lock file whenever the request carries a plan blob key.
+	PluginLockFile harness.PluginLockFile
 	// AllowHost reports whether host-runtime sandboxes are permitted on this worker.
 	AllowHost bool
 

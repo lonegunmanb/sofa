@@ -82,6 +82,19 @@ func (s *SidecarSession) ID() string {
 	return s.session.ID()
 }
 
+// RunTurn streams one answer from the forked session. It exists so *SidecarSession satisfies the
+// substrate SidecarSession interface without an extra adapter.
+func (s *SidecarSession) RunTurn(ctx context.Context, prompt string, onEvent func(harnessruntime.Event)) (harnessruntime.TurnSummary, error) {
+	if s == nil {
+		return harnessruntime.TurnSummary{}, errors.New("worker runner: sidecar session is not open")
+	}
+	session := s.Session()
+	if session == nil {
+		return harnessruntime.TurnSummary{}, errors.New("worker runner: sidecar session is not open")
+	}
+	return session.RunTurn(ctx, prompt, onEvent)
+}
+
 // Session returns the forked harness session a caller drives with RunTurn.
 func (s *SidecarSession) Session() harnessruntime.Session {
 	if s == nil {

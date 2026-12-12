@@ -46,6 +46,9 @@ type MergeCandidateRequest struct {
 	HostOS           string
 	TempRoot         string
 	AllocatedDevices []sandboxspec.AllocatedDevice
+	// LookupEnv resolves the environment references of an isolated adapter the executor has to
+	// build itself because the substrate left GitAdapter nil.
+	LookupEnv func(string) (string, bool)
 }
 
 // MergeCandidateResult captures the deterministic result of ExecuteMergeCandidate.
