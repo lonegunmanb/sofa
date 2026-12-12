@@ -5,7 +5,7 @@ import (
 	"slices"
 	"time"
 
-	regtypes "github.com/lonegunmanb/sofa/internal/actor/registry"
+	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
 )
 
 // hasIntroducedNewTaint reports whether next carries at least one token that prev

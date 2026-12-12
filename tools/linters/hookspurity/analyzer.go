@@ -1,5 +1,6 @@
 // Package hookspurity implements a golang.org/x/tools/go/analysis analyzer that
-// enforces the HP001-HP005 purity rules on internal/actor/*/domain packages.
+// enforces the HP001-HP005 purity rules on internal/actor/*/domain and
+// nib/actor/*/domain packages.
 //
 // Actor domain packages are compiled twice: into production Go actor code and
 // into a TLA+ model. Any concurrency, wall-clock, random or mutable-service-state
@@ -30,7 +31,7 @@ const (
 // Analyzer reports HP001-HP005 violations in actor domain packages.
 var Analyzer = &analysis.Analyzer{
 	Name: "hookspurity",
-	Doc:  "checks that internal/actor/*/domain packages stay deterministic and free of concurrency, external I/O and mutable service state (HP001-HP005)",
+	Doc:  "checks that internal/actor/*/domain and nib/actor/*/domain packages stay deterministic and free of concurrency, external I/O and mutable service state (HP001-HP005)",
 	Run:  run,
 }
 
@@ -53,13 +54,17 @@ func run(pass *analysis.Pass) (any, error) {
 
 // isTargetDomainPkg matches both real module paths and analysistest GOPATH
 // fixtures such as "sofa/internal/actor/bad/domain"; a module prefix check
-// would silently skip every fixture.
+// would silently skip every fixture. Slice 183 adds the nib substrate tree, so
+// the extracted nib/actor/*/domain packages stay under the same gate.
 func isTargetDomainPkg(pkg *types.Package) bool {
 	if pkg == nil || pkg.Name() != "domain" {
 		return false
 	}
 	path := filepath.ToSlash(pkg.Path())
-	return strings.Contains(path, "/internal/actor/") && strings.HasSuffix(path, "/domain")
+	if !strings.HasSuffix(path, "/domain") {
+		return false
+	}
+	return strings.Contains(path, "/internal/actor/") || strings.Contains(path, "/nib/actor/")
 }
 
 // HP001: concurrency primitives.
@@ -135,6 +140,9 @@ var forbiddenImportPrefixes = []string{
 	"github.com/lonegunmanb/sofa/internal/actorrt",
 	"github.com/lonegunmanb/sofa/internal/daprhost",
 	"github.com/lonegunmanb/sofa/internal/actor/relay",
+	"github.com/lonegunmanb/sofa/nib/actor/relay",
+	"github.com/lonegunmanb/sofa/nib/actorrt",
+	"github.com/lonegunmanb/sofa/nib/daprhost",
 }
 
 // pureImportExceptions are pure value/algorithm packages that must stay

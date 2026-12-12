@@ -6,9 +6,9 @@ import (
 	"strings"
 	"time"
 
-	regtypes "github.com/lonegunmanb/sofa/internal/actor/registry"
-	corespec "github.com/lonegunmanb/sofa/internal/spec"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
+	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
 )
 
 // NormalizeSchedulerAlg maps an unset or unknown strategy onto the package

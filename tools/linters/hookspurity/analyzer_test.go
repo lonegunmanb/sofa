@@ -196,6 +196,11 @@ import (
 	_ "github.com/lonegunmanb/sofa/internal/actorrt"
 	_ "github.com/lonegunmanb/sofa/internal/daprhost"
 	_ "github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	_ "github.com/lonegunmanb/sofa/nib/actor/relay"
+	_ "github.com/lonegunmanb/sofa/nib/actor/registry"
+	_ "github.com/lonegunmanb/sofa/nib/actorrelay"
+	_ "github.com/lonegunmanb/sofa/nib/actorrt"
+	_ "github.com/lonegunmanb/sofa/nib/daprhost"
 	_ "golang.org/x/sync"
 	_ "golang.org/x/sync/errgroup"
 	_ "golang.org/x/syncplus"
@@ -239,6 +244,9 @@ import (
 		"github.com/lonegunmanb/sofa/internal/actor/relay": forbidden,
 		"github.com/lonegunmanb/sofa/internal/actorrt":     forbidden,
 		"github.com/lonegunmanb/sofa/internal/daprhost":    forbidden,
+		"github.com/lonegunmanb/sofa/nib/actor/relay":      forbidden,
+		"github.com/lonegunmanb/sofa/nib/actorrt":          forbidden,
+		"github.com/lonegunmanb/sofa/nib/daprhost":         forbidden,
 		"hash/maphash":  forbidden,
 		"io/fs":         forbidden,
 		"io/ioutil":     forbidden,
@@ -258,6 +266,8 @@ import (
 	allowed := []string{
 		"github.com/lonegunmanb/sofa/internal/actorrelay",
 		"github.com/lonegunmanb/sofa/internal/third_party/wontonsched",
+		"github.com/lonegunmanb/sofa/nib/actor/registry",
+		"github.com/lonegunmanb/sofa/nib/actorrelay",
 		"golang.org/x/syncplus",
 		"log/slog",
 		"net/netip",
@@ -838,5 +848,55 @@ func Eval() {
 	got = runScratchAt(t, scratchOptions{pkgPath: genNotDomain, imp: importer.Default()}, src("domainish"))
 	if len(got) != 0 {
 		t.Fatalf("diagnostics = %v, want none for %s", got, genNotDomain)
+	}
+}
+
+// TestHooksPurity_NibActorDomainPackages proves the Stage 12 substrate tree is
+// gated exactly like the internal actor tree: once slice 183 extracts the
+// ProcessRegistry pure domain to nib/actor/registry/domain, an impure nib actor
+// domain package must fail HP001 just like its internal counterpart.
+func TestHooksPurity_NibActorDomainPackages(t *testing.T) {
+	const body = `
+import "sync"
+
+func Eval() {
+	var mu sync.Mutex
+	_ = mu
+}
+`
+	src := func(pkgName string) string { return "package " + pkgName + "\n" + body }
+
+	const (
+		nibDomain     = "github.com/lonegunmanb/sofa/nib/actor/registry/domain"
+		nibDeepDomain = "github.com/lonegunmanb/sofa/nib/actor/registry/gen/registry/domain"
+		nibNoActor    = "github.com/lonegunmanb/sofa/nib/actorx/domain"
+		nibNoDomain   = "github.com/lonegunmanb/sofa/nib/actor/registry/domainish"
+	)
+
+	cases := []struct {
+		name    string
+		pkgPath string
+		pkgName string
+		want    int
+	}{
+		{name: "extracted registry domain", pkgPath: nibDomain, pkgName: "domain", want: 1},
+		{name: "nested nib actor domain", pkgPath: nibDeepDomain, pkgName: "domain", want: 1},
+		{name: "package name is not domain", pkgPath: nibDomain, pkgName: "impl"},
+		{name: "path has no nib/actor segment", pkgPath: nibNoActor, pkgName: "domain"},
+		{name: "path has no domain suffix", pkgPath: nibNoDomain, pkgName: "domain"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runScratchAt(t, scratchOptions{
+				pkgPath: tc.pkgPath,
+				imp:     importer.Default(),
+			}, src(tc.pkgName))
+			if len(got) != tc.want {
+				t.Fatalf("diagnostics = %v, want %d", got, tc.want)
+			}
+			if tc.want > 0 && !strings.HasPrefix(got[0].msg, "[HP001]") {
+				t.Fatalf("unexpected diagnostic %q", got[0].msg)
+			}
+		})
 	}
 }

@@ -15,12 +15,12 @@ import (
 	"github.com/dapr/go-sdk/actor"
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/google/uuid"
-	"github.com/lonegunmanb/sofa/internal/actor/relay"
-	"github.com/lonegunmanb/sofa/internal/daprhost"
-	"github.com/lonegunmanb/sofa/internal/devicehealth"
-	"github.com/lonegunmanb/sofa/internal/protocol"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	"github.com/lonegunmanb/sofa/nib/daprhost"
+	"github.com/lonegunmanb/sofa/nib/devicehealth"
+	"github.com/lonegunmanb/sofa/nib/protocol"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 )
 
 const registryStateKey = "process_registry_v1"

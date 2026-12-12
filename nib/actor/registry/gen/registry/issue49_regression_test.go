@@ -6,10 +6,10 @@ import (
 	"sync"
 	"testing"
 
-	genregistry "github.com/lonegunmanb/sofa/internal/actor/gen/registry"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/actorrt"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	genregistry "github.com/lonegunmanb/sofa/nib/actor/registry/gen/registry"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
+	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

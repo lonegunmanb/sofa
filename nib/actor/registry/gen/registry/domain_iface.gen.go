@@ -3,7 +3,7 @@
 package registry
 
 import (
-	regtypes "github.com/lonegunmanb/sofa/internal/actor/registry"
+	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
 )
 
 // RegistryCtrl is the generated control state persisted for ProcessRegistryActor.

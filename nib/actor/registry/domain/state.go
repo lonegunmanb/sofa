@@ -12,9 +12,9 @@ import (
 	"maps"
 	"slices"
 
-	regtypes "github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/devicehealth"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/devicehealth"
+	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 )
 
 const (

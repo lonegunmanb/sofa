@@ -6,14 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/dapr/go-sdk/actor"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/protocol"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	genregistry "github.com/lonegunmanb/sofa/nib/actor/registry/gen/registry"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
+	"github.com/lonegunmanb/sofa/nib/daprhost"
+	"github.com/lonegunmanb/sofa/nib/protocol"
+	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -208,10 +212,10 @@ func newTestActor(
 	prober registry.Prober,
 	notifier registry.DeadNotifier,
 	sched registry.ReminderScheduler,
-) (*registry.ProcessRegistryActor, *memoryStateManager) {
+) (*genregistry.ProcessRegistryActor, *memoryStateManager) {
 	t.Helper()
 	sm := newMemoryStateManager()
-	a := registry.NewProcessRegistryActor(registry.Options{
+	a := genregistry.NewProcessRegistryActor(genregistry.Options{
 		Prober:            prober,
 		DeadNotifier:      notifier,
 		ReminderScheduler: sched,
@@ -635,8 +639,8 @@ func TestProcessRegistryActor_ThreeStateLivenessRecoveryAndDeadNotification(t *t
 	assert.NotEqual(t, l1.LeaseID, reclaim.LeaseID)
 }
 
-func reloadRegistryActor(sm *memoryStateManager) *registry.ProcessRegistryActor {
-	a := registry.NewProcessRegistryActor(registry.Options{
+func reloadRegistryActor(sm *memoryStateManager) *genregistry.ProcessRegistryActor {
+	a := genregistry.NewProcessRegistryActor(genregistry.Options{
 		Clock:          time.Now,
 		SuspectTimeout: 15 * time.Second,
 		ProbeInterval:  3 * time.Second,
@@ -804,9 +808,9 @@ func TestRegistryReadsLegacyRecordWithoutCapacityFields(t *testing.T) {
 	_, sm := newTestActor(t, time.Now, &fakeProber{}, &fakeDeadNotifier{}, nil)
 
 	// Seed a payload that predates slice 062: no capacity keys and no attributes.
-	legacy := []byte(`{"processes":{"proc-legacy":{"process_id":"proc-legacy","app_id":"app-legacy","max_concurrency":2,"active_slots":0,"arch":"amd64","status":"HEALTHY","registered_at":"2026-01-01T00:00:00Z","last_heartbeat_at":"2026-01-01T00:00:00Z","consecutive_failures":0}}}`)
+	legacy := []byte(`{"domain":{"processes":{"proc-legacy":{"process_id":"proc-legacy","app_id":"app-legacy","max_concurrency":2,"active_slots":0,"arch":"amd64","status":"HEALTHY","registered_at":"2026-01-01T00:00:00Z","last_heartbeat_at":"2026-01-01T00:00:00Z","consecutive_failures":0}}}}`)
 	sm.mu.Lock()
-	sm.persisted["process_registry_v1"] = legacy
+	sm.persisted["sofa:actor:envelope"] = legacy
 	sm.mu.Unlock()
 
 	resp, err := reloadRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
@@ -954,9 +958,9 @@ func TestRegistryReadsLegacyRecordWithoutDevices(t *testing.T) {
 	ctx := context.Background()
 	_, sm := newTestActor(t, time.Now, &fakeProber{}, &fakeDeadNotifier{}, nil)
 
-	legacy := []byte(`{"processes":{"proc-legacy-gpu":{"process_id":"proc-legacy-gpu","app_id":"app-legacy-gpu","max_concurrency":2,"active_slots":0,"arch":"amd64","status":"HEALTHY","registered_at":"2026-01-01T00:00:00Z","last_heartbeat_at":"2026-01-01T00:00:00Z","consecutive_failures":0}}}`)
+	legacy := []byte(`{"domain":{"processes":{"proc-legacy-gpu":{"process_id":"proc-legacy-gpu","app_id":"app-legacy-gpu","max_concurrency":2,"active_slots":0,"arch":"amd64","status":"HEALTHY","registered_at":"2026-01-01T00:00:00Z","last_heartbeat_at":"2026-01-01T00:00:00Z","consecutive_failures":0}}}}`)
 	sm.mu.Lock()
-	sm.persisted["process_registry_v1"] = legacy
+	sm.persisted["sofa:actor:envelope"] = legacy
 	sm.mu.Unlock()
 
 	resp, err := reloadRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
@@ -1058,8 +1062,8 @@ func (m *aliasingStateManager) Flush(_ context.Context) {
 
 var _ actor.StateManagerContext = (*aliasingStateManager)(nil)
 
-func newAliasingRegistryActor(sm *aliasingStateManager) *registry.ProcessRegistryActor {
-	a := registry.NewProcessRegistryActor(registry.Options{
+func newAliasingRegistryActor(sm *aliasingStateManager) *genregistry.ProcessRegistryActor {
+	a := genregistry.NewProcessRegistryActor(genregistry.Options{
 		Clock:          time.Now,
 		SuspectTimeout: 15 * time.Second,
 		ProbeInterval:  3 * time.Second,
@@ -1630,24 +1634,26 @@ func (p *fakeRelayPublisher) Envelopes() []protocol.OutboxEnvelope {
 func readPersistedPendingDeadAcks(t *testing.T, sm *memoryStateManager) []registry.PendingDeadNotice {
 	t.Helper()
 	sm.mu.Lock()
-	raw, ok := sm.persisted["process_registry_v1"]
+	raw, ok := sm.persisted["sofa:actor:envelope"]
 	sm.mu.Unlock()
 	if !ok {
 		return nil
 	}
 	var doc struct {
-		PendingDeadAcks []registry.PendingDeadNotice `json:"pending_dead_acks,omitempty"`
+		Domain struct {
+			PendingDeadAcks []registry.PendingDeadNotice `json:"pending_dead_acks,omitempty"`
+		} `json:"domain"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &doc))
-	return doc.PendingDeadAcks
+	return doc.Domain.PendingDeadAcks
 }
 
 func newRelayRegistryActor(
 	t *testing.T,
 	clock func() time.Time,
-	opts registry.Options,
+	opts genregistry.Options,
 	sm *memoryStateManager,
-) *registry.ProcessRegistryActor {
+) *genregistry.ProcessRegistryActor {
 	t.Helper()
 	opts.Clock = clock
 	if opts.SuspectTimeout == 0 {
@@ -1659,7 +1665,7 @@ func newRelayRegistryActor(
 	if opts.DeadThreshold == 0 {
 		opts.DeadThreshold = 3
 	}
-	a := registry.NewProcessRegistryActor(opts)
+	a := genregistry.NewProcessRegistryActor(opts)
 	a.SetID(registry.GlobalActorID)
 	a.SetStateManager(sm)
 	return a
@@ -1686,7 +1692,7 @@ func TestProcessRegistryActor_DeadWorkerOutboxSurvivesRestartAndSettlesViaAckOut
 	prober := &fakeProber{}
 	notifier := &fakeDeadNotifier{}
 	sm := newMemoryStateManager()
-	opts := registry.Options{
+	opts := genregistry.Options{
 		Prober:         prober,
 		DeadNotifier:   notifier,
 		DeadThreshold:  1,
@@ -1802,7 +1808,7 @@ func TestProcessRegistryActor_ProbeNoncePreventsDoubleFailureOnOverlappingOrRetr
 	}
 
 	sm := newMemoryStateManager()
-	a := newRelayRegistryActor(t, clock, registry.Options{
+	a := newRelayRegistryActor(t, clock, genregistry.Options{
 		Prober:          &fakeProber{},
 		DeadNotifier:    &fakeDeadNotifier{},
 		DeadThreshold:   2,
@@ -1875,7 +1881,7 @@ func TestProcessRegistryActor_AsyncProbeDispatcherDoesNotBlockAllocateSlotAndHon
 	}
 
 	sm := newMemoryStateManager()
-	a := newRelayRegistryActor(t, clock, registry.Options{
+	a := newRelayRegistryActor(t, clock, genregistry.Options{
 		Prober:          &fakeProber{},
 		DeadNotifier:    &fakeDeadNotifier{},
 		DeadThreshold:   3,
@@ -1963,7 +1969,7 @@ func TestProcessRegistryActor_AsyncProbeDispatcherDoesNotBlockAllocateSlotAndHon
 // deadOutboxFixture is one actor whose single-lease worker was just declared DEAD, leaving exactly one
 // durable PendingDeadAcks item behind because the relay publisher is failing.
 type deadOutboxFixture struct {
-	actor     *registry.ProcessRegistryActor
+	actor     *genregistry.ProcessRegistryActor
 	state     *memoryStateManager
 	publisher *fakeRelayPublisher
 	messageID string
@@ -1984,7 +1990,7 @@ func seedRegistryDeadOutbox(t *testing.T) deadOutboxFixture {
 	publisher := &fakeRelayPublisher{fail: true}
 	prober := &fakeProber{}
 	sm := newMemoryStateManager()
-	a := newRelayRegistryActor(t, clock, registry.Options{
+	a := newRelayRegistryActor(t, clock, genregistry.Options{
 		Prober:         prober,
 		DeadThreshold:  1,
 		RelayPublisher: publisher,
@@ -2056,6 +2062,9 @@ func TestProcessRegistryActor_AckOutboxSettlesEveryVerdict(t *testing.T) {
 			assert.Equal(t, tc.wantCleared, resp.Cleared, "Cleared for verdict %s", tc.verdict)
 			assert.Equal(t, tc.wantEmpty, resp.Empty, "Empty for verdict %s", tc.verdict)
 
+			// The ack settles the durable outbox row; the retired notice ledger is
+			// reconciled on the next sweep, which is the only clock of this actor.
+			fixture.actor.ReminderCall(registry.DefaultReminderName, nil, "3s", "3s")
 			persisted := readPersistedPendingDeadAcks(t, fixture.state)
 			if tc.wantCleared {
 				assert.Empty(t, persisted, "verdict %s must delete the durable notice", tc.verdict)
@@ -2103,5 +2112,694 @@ func TestProcessRegistryActor_AckOutboxRetryableThenAcceptedSettles(t *testing.T
 	require.NoError(t, err)
 	assert.True(t, settled.Cleared)
 	assert.True(t, settled.Empty)
+	// A settled row is retired from the durable notice ledger by the next sweep.
+	fixture.actor.ReminderCall(registry.DefaultReminderName, nil, "3s", "3s")
 	assert.Empty(t, readPersistedPendingDeadAcks(t, fixture.state))
+}
+
+// TestProcessRegistryActor_MemHarnessDeadNoticeLoopback proves the actor works on
+// the shared in-memory harness without a Dapr client: the durable notice is
+// persisted in the envelope, the transformed payload reaches the loopback, and a
+// restart replays nothing twice.
+func TestProcessRegistryActor_MemHarnessDeadNoticeLoopback(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	h := actorrt.NewMemHarness()
+	clock := newFakeClock()
+	notifier := &fakeDeadNotifier{}
+	prober := &fakeProber{}
+	a := genregistry.NewProcessRegistryActor(genregistry.Options{
+		Prober:         prober,
+		DeadNotifier:   notifier,
+		Clock:          clock.Now,
+		Now:            clock.Now,
+		DeadThreshold:  1,
+		SuspectTimeout: 15 * time.Second,
+		ProbeInterval:  3 * time.Second,
+	})
+	a.SetID(registry.GlobalActorID)
+	a.SetStateManager(h.StateManager())
+
+	_, err := a.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:      "p-harness",
+		AppID:          "sofa-worker-harness",
+		MaxConcurrency: 1,
+	})
+	require.NoError(t, err)
+	lease, err := a.ClaimSlot(ctx, &registry.ClaimSlotReq{
+		LeaseKey:       "run-h/worker/e1",
+		OwnerActorType: "NodeActor",
+		OwnerActorID:   "run-h__worker",
+	})
+	require.NoError(t, err)
+	require.True(t, lease.Granted)
+
+	prober.setErr("p-harness", errors.New("connection refused"))
+	clock.Advance(16 * time.Second)
+	a.ReminderCall(registry.DefaultReminderName, nil, "3s", "3s")
+
+	calls := notifier.Calls()
+	require.Len(t, calls, 1, "the in-process loopback must deliver exactly one OnWorkerDead notice")
+	assert.Equal(t, "NodeActor", calls[0].OwnerActorType)
+	assert.Equal(t, "run-h__worker", calls[0].OwnerActorID)
+	assert.Equal(t, "p-harness", calls[0].Notice.ProcessID)
+	assert.NotEmpty(t, calls[0].Notice.Reason)
+	assert.Equal(t, "run-h/worker/e1", calls[0].Notice.LeaseKey)
+
+	// The envelope must be the single source of truth for the delivery.
+	var raw json.RawMessage
+	require.NoError(t, h.StateManager().Get(ctx, actorrt.KeyActorEnvelope, &raw))
+	require.NotEmpty(t, raw, "the actor must persist under the actorrt envelope key")
+	var env struct {
+		Domain struct {
+			Processes map[string]struct {
+				Status string `json:"status"`
+			} `json:"processes"`
+			PendingDeadAcks []registry.PendingDeadNotice `json:"pending_dead_acks"`
+		} `json:"domain"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &env))
+	assert.Equal(t, string(registry.StatusDead), env.Domain.Processes["p-harness"].Status)
+	require.Len(t, env.Domain.PendingDeadAcks, 1, "the notice must stay durable for retries")
+
+	// A restart must not re-notify an already settled notice.
+	restarted := genregistry.NewProcessRegistryActor(genregistry.Options{
+		Prober:        prober,
+		DeadNotifier:  notifier,
+		Clock:         clock.Now,
+		Now:           clock.Now,
+		DeadThreshold: 1,
+	})
+	restarted.SetID(registry.GlobalActorID)
+	restarted.SetStateManager(h.StateManager())
+	restarted.ReminderCall(registry.DefaultReminderName, nil, "3s", "3s")
+	assert.Len(t, notifier.Calls(), 1, "a restarted instance must not duplicate a delivered notice")
+}
+
+// TestProcessRegistryActor_InstancesAreIsolated proves two actor instances that
+// share one factory own disjoint durable state: a claim on one instance can never
+// consume the other instance's capacity.
+func TestProcessRegistryActor_InstancesAreIsolated(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	newInstance := func(id string) (*genregistry.ProcessRegistryActor, *memoryStateManager) {
+		a := genregistry.NewProcessRegistryActor(genregistry.Options{
+			Prober:        &fakeProber{},
+			DeadNotifier:  &fakeDeadNotifier{},
+			Clock:         time.Now,
+			DeadThreshold: 3,
+		})
+		sm := newMemoryStateManager()
+		a.SetID(id)
+		a.SetStateManager(sm)
+		return a, sm
+	}
+
+	first, firstSM := newInstance("global")
+	second, _ := newInstance("global-shadow")
+
+	_, err := first.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:      "p-first",
+		AppID:          "sofa-worker-first",
+		MaxConcurrency: 1,
+	})
+	require.NoError(t, err)
+
+	empty, err := second.ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	assert.Empty(t, empty.Processes, "a second instance must start from its own empty state")
+
+	granted, err := second.ClaimSlot(ctx, &registry.ClaimSlotReq{
+		LeaseKey:       "run-i/worker/e1",
+		OwnerActorType: "NodeActor",
+		OwnerActorID:   "run-i__worker",
+	})
+	require.NoError(t, err)
+	assert.False(t, granted.Granted, "an instance with no workers must never grant a slot")
+
+	own, err := first.ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, own.Processes, 1)
+	assert.Equal(t, "p-first", own.Processes[0].ProcessID)
+	assert.Empty(t, own.Leases, "a foreign instance's claim must not leak into this instance")
+	assert.NotEmpty(t, peekEnvelope(t, firstSM))
+}
+
+// TestNewProcessRegistryActor_DefersIdentityUntilSetID pins the Dapr factory
+// contract: the constructor runs before the runtime knows the instance id, so no
+// turn may depend on an id that has not been bound yet.
+func TestNewProcessRegistryActor_DefersIdentityUntilSetID(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	a := genregistry.NewProcessRegistryActor(genregistry.Options{
+		Prober:       &fakeProber{},
+		DeadNotifier: &fakeDeadNotifier{},
+		Clock:        time.Now,
+	})
+	assert.Empty(t, a.ID(), "a freshly factory-built actor has no id yet")
+
+	// Binding the state manager before the id must not fail or fabricate one.
+	sm := newMemoryStateManager()
+	a.SetStateManager(sm)
+
+	a.SetID(registry.GlobalActorID)
+	require.Equal(t, registry.GlobalActorID, a.ID())
+	require.Equal(t, "ProcessRegistryActor", a.Type())
+
+	_, err := a.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:      "p-late",
+		AppID:          "sofa-worker-late",
+		MaxConcurrency: 1,
+	})
+	require.NoError(t, err)
+	list, err := a.ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, list.Processes, 1)
+}
+
+// TestProcessRegistryActor_NeverOversubscribesCapacity is the Go-side twin of the
+// TLA Inv_NoOversubscription predicate: granted leases can never exceed the
+// worker's advertised capacity, however the claims are interleaved.
+func TestProcessRegistryActor_NeverOversubscribesCapacity(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	a, _ := newTestActor(t, time.Now, &fakeProber{}, &fakeDeadNotifier{}, nil)
+	_, err := a.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:      "p-cap",
+		AppID:          "sofa-worker-cap",
+		MaxConcurrency: 2,
+		Arch:           "linux/amd64",
+	})
+	require.NoError(t, err)
+
+	granted := 0
+	for i := 0; i < 5; i++ {
+		resp, cerr := a.ClaimSlot(ctx, &registry.ClaimSlotReq{
+			LeaseKey:       fmt.Sprintf("run-cap/worker/e%d", i),
+			OwnerActorType: "NodeActor",
+			OwnerActorID:   fmt.Sprintf("run-cap__worker%d", i),
+			RequiredArch:   "linux/amd64",
+		})
+		require.NoError(t, cerr)
+		if resp.Granted {
+			granted++
+		}
+	}
+	assert.Equal(t, 2, granted, "capacity must cap granted leases no matter how many claims arrive")
+
+	list, err := a.ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, list.Leases, 2)
+	assert.Equal(t, 2, list.Processes[0].ActiveSlots)
+}
+
+// peekEnvelope reads the raw actorrt envelope straight out of the state store.
+func peekEnvelope(t *testing.T, sm *memoryStateManager) []byte {
+	t.Helper()
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	return sm.persisted[actorrt.KeyActorEnvelope]
+}
+
+// recordingEventPublisher records the best-effort worker lifecycle events a turn publishes after
+// the lock is released.
+type recordingEventPublisher struct {
+	mu      sync.Mutex
+	events  []registry.WorkerLifecycleEvent
+	pubSubs []string
+	topics  []string
+	err     error
+}
+
+func (p *recordingEventPublisher) PublishWorkerEvent(_ context.Context, pubSubName, topic string, event registry.WorkerLifecycleEvent) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.err != nil {
+		return p.err
+	}
+	p.events = append(p.events, event)
+	p.pubSubs = append(p.pubSubs, pubSubName)
+	p.topics = append(p.topics, topic)
+	return nil
+}
+
+func (p *recordingEventPublisher) snapshot() []registry.WorkerLifecycleEvent {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]registry.WorkerLifecycleEvent, len(p.events))
+	copy(out, p.events)
+	return out
+}
+
+func (p *recordingEventPublisher) byKind(kind string) []registry.WorkerLifecycleEvent {
+	out := make([]registry.WorkerLifecycleEvent, 0, 4)
+	for _, event := range p.snapshot() {
+		if event.Kind == kind {
+			out = append(out, event)
+		}
+	}
+	return out
+}
+
+func (p *recordingEventPublisher) topicsSeen() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.topics...)
+}
+
+func (p *recordingEventPublisher) pubSubNamesSeen() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.pubSubs...)
+}
+
+func (p *recordingEventPublisher) setErr(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.err = err
+}
+
+// TestRegistryEventsTaskStartedOncePerGrant pins the task_started contract: one event per NEW grant,
+// published after the save, and never for an idempotent replay of the same lease key.
+func TestRegistryEventsTaskStartedOncePerGrant(t *testing.T) {
+	t.Parallel()
+
+	rig := newSchedulerRig(t, wontonsched.ScoringSpread)
+	rig.register(t, registry.RegisterProcessReq{
+		ProcessID:              "w-1",
+		MaxConcurrency:         4,
+		Arch:                   "linux/amd64",
+		AllocatableMilliCPU:    8000,
+		AllocatableMemoryBytes: 16 * testGiB,
+		Attributes:             map[string]string{"hostname": "worker-one"},
+	})
+
+	req := registry.ClaimSlotReq{
+		LeaseKey:       "run-1/node.a/e1",
+		OwnerActorType: registry.ActorType,
+		OwnerActorID:   "run-1::node.a",
+		RunID:          "run-1",
+		NodeAddr:       "node.a",
+		MilliCPU:       1000,
+		MemoryBytes:    testGiB,
+		TaskKind:       registry.TaskKindTrapPoll,
+	}
+	granted := rig.claim(t, req)
+	require.True(t, granted.Granted, "%+v", granted)
+
+	started := rig.events.byKind(registry.WorkerEventTaskStarted)
+	require.Len(t, started, 1)
+	event := started[0]
+	assert.Equal(t, "w-1", event.ProcessID)
+	assert.Equal(t, "app-w-1", event.AppID)
+	assert.Equal(t, "worker-one", event.Hostname, "hostname must come from the worker attributes")
+	assert.Equal(t, granted.LeaseID, event.LeaseID)
+	assert.Equal(t, "run-1/node.a/e1", event.LeaseKey)
+	assert.Equal(t, registry.TaskKindTrapPoll, event.TaskKind)
+	assert.Equal(t, "run-1", event.RunID)
+	assert.Equal(t, "node.a", event.NodeAddr)
+	assert.Equal(t, 1, event.ActiveSlots)
+	assert.Equal(t, 4, event.MaxConcurrency)
+	assert.NotZero(t, event.Seq)
+	assert.NotEmpty(t, event.EventID)
+	assert.False(t, event.Tainted)
+	require.NotNil(t, event.Taints, "taints must serialize as an empty list, never null")
+	assert.Empty(t, event.Taints)
+
+	raw, err := json.Marshal(event)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"taints":[]`)
+
+	assert.Equal(t, []string{registry.DefaultWorkerEventsTopic}, rig.events.topicsSeen())
+	assert.Equal(t, []string{daprhost.PubSubComponentName}, rig.events.pubSubNamesSeen())
+
+	replay := rig.claim(t, req)
+	require.True(t, replay.Granted, "%+v", replay)
+	assert.Equal(t, granted.LeaseID, replay.LeaseID)
+	assert.Len(t, rig.events.byKind(registry.WorkerEventTaskStarted), 1,
+		"an idempotent replay must never publish a second task_started")
+}
+
+// TestRegistryEventsDrainedOnlyOnPositiveTransitions pins the drained suppression matrix for the
+// tasks_completed transition.
+func TestRegistryEventsDrainedOnlyOnPositiveTransitions(t *testing.T) {
+	t.Parallel()
+
+	rig := newSchedulerRig(t, wontonsched.ScoringSpread)
+	rig.register(t, registry.RegisterProcessReq{
+		ProcessID:              "w-1",
+		MaxConcurrency:         2,
+		Arch:                   "linux/amd64",
+		AllocatableMilliCPU:    2000,
+		AllocatableMemoryBytes: 2 * testGiB,
+	})
+
+	first := rig.claim(t, registry.ClaimSlotReq{LeaseKey: "run-1/node.a/e1", MilliCPU: 1000, MemoryBytes: testGiB})
+	require.True(t, first.Granted, "%+v", first)
+	second := rig.claim(t, registry.ClaimSlotReq{LeaseKey: "run-1/node.a/e2", MilliCPU: 1000, MemoryBytes: testGiB})
+	require.True(t, second.Granted, "%+v", second)
+
+	rig.updateTaints(t, registry.UpdateTaintsReq{
+		ProcessID: "w-1",
+		Mode:      registry.TaintUpdateModeSet,
+		Taints:    []string{"upgrading"},
+	})
+	assert.Empty(t, rig.events.byKind(registry.WorkerEventDrained),
+		"tainting a worker that still runs tasks must not publish drained")
+
+	rig.release(t, first.LeaseID)
+	assert.Empty(t, rig.events.byKind(registry.WorkerEventDrained),
+		"a 2 -> 1 release must not publish drained")
+
+	rig.release(t, second.LeaseID)
+	drained := rig.events.byKind(registry.WorkerEventDrained)
+	require.Len(t, drained, 1, "the 1 -> 0 release must publish exactly one drained")
+	assert.Equal(t, "tasks_completed", drained[0].Reason)
+	assert.Equal(t, "w-1", drained[0].ProcessID)
+	assert.True(t, drained[0].Tainted)
+	assert.Equal(t, []string{"upgrading"}, drained[0].Taints)
+	assert.Zero(t, drained[0].ActiveSlots)
+}
+
+// TestRegistryEventsTaintedWhileIdleLifecycle pins the tainted_while_idle and taints_cleared matrix.
+func TestRegistryEventsTaintedWhileIdleLifecycle(t *testing.T) {
+	t.Parallel()
+
+	rig := newSchedulerRig(t, wontonsched.ScoringSpread)
+	rig.register(t, registry.RegisterProcessReq{
+		ProcessID:              "w-1",
+		MaxConcurrency:         2,
+		Arch:                   "linux/amd64",
+		AllocatableMilliCPU:    2000,
+		AllocatableMemoryBytes: 2 * testGiB,
+	})
+
+	rig.updateTaints(t, registry.UpdateTaintsReq{
+		ProcessID: "w-1",
+		Mode:      registry.TaintUpdateModeSet,
+		Taints:    []string{"upgrading"},
+	})
+	drained := rig.events.byKind(registry.WorkerEventDrained)
+	require.Len(t, drained, 1)
+	assert.Equal(t, "tainted_while_idle", drained[0].Reason)
+	assert.True(t, drained[0].Tainted)
+	assert.Equal(t, []string{"upgrading"}, drained[0].Taints)
+
+	// An idempotent re-set of the same set is a hard suppression.
+	rig.updateTaints(t, registry.UpdateTaintsReq{
+		ProcessID: "w-1",
+		Mode:      registry.TaintUpdateModeSet,
+		Taints:    []string{"upgrading"},
+	})
+	assert.Len(t, rig.events.snapshot(), 1, "an identical re-set must publish nothing")
+
+	// A genuinely NEW taint on an idle worker is another tainted_while_idle.
+	rig.updateTaints(t, registry.UpdateTaintsReq{
+		ProcessID: "w-1",
+		Mode:      registry.TaintUpdateModeAdd,
+		Add:       []string{"maint"},
+	})
+	drained = rig.events.byKind(registry.WorkerEventDrained)
+	require.Len(t, drained, 2)
+	assert.Equal(t, "tainted_while_idle", drained[1].Reason)
+	assert.Equal(t, []string{"maint", "upgrading"}, drained[1].Taints)
+
+	// Removing one taint is neither drained nor taints_cleared.
+	rig.updateTaints(t, registry.UpdateTaintsReq{
+		ProcessID: "w-1",
+		Mode:      registry.TaintUpdateModeRemove,
+		Remove:    []string{"maint"},
+	})
+	assert.Len(t, rig.events.byKind(registry.WorkerEventDrained), 2, "a partial untaint must not drain")
+	assert.Empty(t, rig.events.byKind(registry.WorkerEventTaintsCleared))
+
+	// Clearing the whole set publishes exactly one taints_cleared.
+	cleared := rig.updateTaints(t, registry.UpdateTaintsReq{
+		ProcessID: "w-1",
+		Mode:      registry.TaintUpdateModeSet,
+		Taints:    []string{},
+	})
+	assert.False(t, cleared.Tainted)
+	assert.Len(t, rig.events.byKind(registry.WorkerEventDrained), 2, "untainting must never drain")
+	clearedEvents := rig.events.byKind(registry.WorkerEventTaintsCleared)
+	require.Len(t, clearedEvents, 1)
+	assert.Equal(t, []string{"upgrading"}, clearedEvents[0].PreviousTaints)
+	assert.NotNil(t, clearedEvents[0].Taints)
+	assert.Empty(t, clearedEvents[0].Taints)
+	assert.False(t, clearedEvents[0].Tainted)
+}
+
+// TestRegistryEventsLivenessChangedTransitions pins every liveness_changed transition and the
+// drained suppression on the DEAD purge.
+func TestRegistryEventsLivenessChangedTransitions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	rig := newSchedulerRig(t, wontonsched.ScoringSpread)
+	rig.register(t, registry.RegisterProcessReq{
+		ProcessID:              "w-1",
+		MaxConcurrency:         4,
+		Arch:                   "linux/amd64",
+		AllocatableMilliCPU:    8000,
+		AllocatableMemoryBytes: 16 * testGiB,
+	})
+	for i := 1; i <= 2; i++ {
+		resp := rig.claim(t, registry.ClaimSlotReq{
+			LeaseKey:    fmt.Sprintf("run-1/node.a/e%d", i),
+			MilliCPU:    1000,
+			MemoryBytes: testGiB,
+		})
+		require.True(t, resp.Granted, "%+v", resp)
+	}
+
+	liveness := func() []registry.WorkerLifecycleEvent {
+		return rig.events.byKind(registry.WorkerEventLivenessChanged)
+	}
+
+	// HEALTHY -> SUSPECT.
+	_, err := rig.actor.ReportSuspect(ctx, &registry.ReportSuspectReq{ProcessID: "w-1", Reason: "ping timeout"})
+	require.NoError(t, err)
+	events := liveness()
+	require.Len(t, events, 1)
+	assert.Equal(t, string(registry.StatusHealthy), events[0].PrevStatus)
+	assert.Equal(t, string(registry.StatusSuspect), events[0].Status)
+
+	// SUSPECT -> HEALTHY via a heartbeat.
+	hb, err := rig.actor.Heartbeat(ctx, &registry.HeartbeatReq{ProcessID: "w-1"})
+	require.NoError(t, err)
+	assert.Equal(t, registry.StatusHealthy, hb.Status)
+	assert.True(t, hb.TaintsKnown)
+	events = liveness()
+	require.Len(t, events, 2)
+	assert.Equal(t, string(registry.StatusSuspect), events[1].PrevStatus)
+	assert.Equal(t, string(registry.StatusHealthy), events[1].Status)
+
+	// A heartbeat on a HEALTHY worker is not a transition.
+	_, err = rig.actor.Heartbeat(ctx, &registry.HeartbeatReq{ProcessID: "w-1"})
+	require.NoError(t, err)
+	assert.Len(t, liveness(), 2, "a healthy heartbeat must not publish liveness_changed")
+
+	// SUSPECT -> HEALTHY via a same-process registration refresh.
+	_, err = rig.actor.ReportSuspect(ctx, &registry.ReportSuspectReq{ProcessID: "w-1"})
+	require.NoError(t, err)
+	require.Len(t, liveness(), 3)
+	rig.register(t, registry.RegisterProcessReq{
+		ProcessID:              "w-1",
+		MaxConcurrency:         4,
+		Arch:                   "linux/amd64",
+		AllocatableMilliCPU:    8000,
+		AllocatableMemoryBytes: 16 * testGiB,
+	})
+	events = liveness()
+	require.Len(t, events, 4)
+	assert.Equal(t, string(registry.StatusSuspect), events[3].PrevStatus)
+	assert.Equal(t, string(registry.StatusHealthy), events[3].Status)
+
+	// SUSPECT -> HEALTHY via a successful probe.
+	_, err = rig.actor.ReportSuspect(ctx, &registry.ReportSuspectReq{ProcessID: "w-1"})
+	require.NoError(t, err)
+	require.Len(t, liveness(), 5)
+	rig.actor.ReminderCall(registry.DefaultReminderName, nil, "3s", "3s")
+	events = liveness()
+	require.Len(t, events, 6, "a successful probe must publish a recovery event")
+	assert.Equal(t, string(registry.StatusSuspect), events[5].PrevStatus)
+	assert.Equal(t, string(registry.StatusHealthy), events[5].Status)
+
+	// SUSPECT -> DEAD purges both leases and publishes exactly one event, never drained.
+	// The default DEAD threshold is three consecutive failures, so the reminder is
+	// delivered until the worker is retired.
+	_, err = rig.actor.ReportSuspect(ctx, &registry.ReportSuspectReq{ProcessID: "w-1"})
+	require.NoError(t, err)
+	require.Len(t, liveness(), 7)
+	rig.probe.setErr("w-1", errors.New("connection refused"))
+	for i := 0; i < 3 && rig.process(t, "w-1").Status != registry.StatusDead; i++ {
+		rig.clock.Advance(16 * time.Second)
+		rig.actor.ReminderCall(registry.DefaultReminderName, nil, "3s", "3s")
+	}
+
+	proc := rig.process(t, "w-1")
+	require.Equal(t, registry.StatusDead, proc.Status)
+	assert.Zero(t, proc.ActiveSlots)
+
+	events = liveness()
+	require.Len(t, events, 8, "the DEAD transition must publish exactly one event")
+	death := events[7]
+	assert.Equal(t, string(registry.StatusSuspect), death.PrevStatus)
+	assert.Equal(t, string(registry.StatusDead), death.Status)
+	assert.Equal(t, 2, death.PurgedLeases)
+	assert.Empty(t, rig.events.byKind(registry.WorkerEventDrained),
+		"a DEAD purge must never publish drained")
+}
+
+// TestRegistryHeartbeatEchoesAuthoritativeTaints pins the heartbeat taint snapshot contract that
+// slice 147 relies on to keep in-memory taints across a rotated re-registration.
+func TestRegistryHeartbeatEchoesAuthoritativeTaints(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	rig := newSchedulerRigWith(t, func(opts *genregistry.Options) { opts.DeadThreshold = 1 })
+	rig.register(t, registry.RegisterProcessReq{
+		ProcessID:              "w-1",
+		MaxConcurrency:         2,
+		Arch:                   "linux/amd64",
+		AllocatableMilliCPU:    2000,
+		AllocatableMemoryBytes: 2 * testGiB,
+		Taints:                 []string{"canary", "gpu"},
+	})
+
+	healthy, err := rig.actor.Heartbeat(ctx, &registry.HeartbeatReq{ProcessID: "w-1"})
+	require.NoError(t, err)
+	assert.Equal(t, registry.StatusHealthy, healthy.Status)
+	assert.True(t, healthy.TaintsKnown)
+	assert.Equal(t, []string{"canary", "gpu"}, healthy.Taints)
+
+	unknown, err := rig.actor.Heartbeat(ctx, &registry.HeartbeatReq{ProcessID: "ghost"})
+	require.NoError(t, err)
+	assert.False(t, unknown.TaintsKnown, "an unknown process_id must report TaintsKnown=false")
+	assert.Empty(t, unknown.Taints)
+
+	rig.probe.setErr("w-1", errors.New("connection refused"))
+	rig.clock.Advance(16 * time.Second)
+	rig.actor.ReminderCall(registry.DefaultReminderName, nil, "3s", "3s")
+	require.Equal(t, registry.StatusDead, rig.process(t, "w-1").Status)
+
+	dead, err := rig.actor.Heartbeat(ctx, &registry.HeartbeatReq{ProcessID: "w-1"})
+	require.NoError(t, err)
+	assert.Equal(t, registry.StatusDead, dead.Status)
+	assert.True(t, dead.FenceRequired)
+	assert.True(t, dead.TaintsKnown, "a retained DEAD record must still echo its taint snapshot")
+	assert.Equal(t, []string{"canary", "gpu"}, dead.Taints)
+
+	_, err = rig.actor.UpdateTaints(ctx, &registry.UpdateTaintsReq{
+		ProcessID: "w-1",
+		Mode:      registry.TaintUpdateModeSet,
+		Taints:    []string{"maint"},
+	})
+	require.ErrorIs(t, err, registry.ErrWorkerDead)
+
+	_, err = rig.actor.UpdateTaints(ctx, &registry.UpdateTaintsReq{
+		ProcessID: "ghost",
+		Mode:      registry.TaintUpdateModeSet,
+		Taints:    []string{"maint"},
+	})
+	require.ErrorIs(t, err, registry.ErrWorkerNotFound)
+}
+
+// TestRegistryUpdateTaintsRejectsInvalidRequests pins the validation firewall of the taint RPC.
+func TestRegistryUpdateTaintsRejectsInvalidRequests(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	rig := newSchedulerRig(t, wontonsched.ScoringSpread)
+	rig.register(t, registry.RegisterProcessReq{ProcessID: "w-1", MaxConcurrency: 2, Arch: "linux/amd64"})
+
+	longToken := strings.Repeat("x", 129)
+	cases := []struct {
+		name string
+		req  registry.UpdateTaintsReq
+	}{
+		{name: "unknown mode", req: registry.UpdateTaintsReq{ProcessID: "w-1", Mode: "merge"}},
+		{name: "invalid token", req: registry.UpdateTaintsReq{ProcessID: "w-1", Taints: []string{"bad token"}}},
+		{name: "token too long", req: registry.UpdateTaintsReq{ProcessID: "w-1", Taints: []string{longToken}}},
+		{name: "add and remove overlap", req: registry.UpdateTaintsReq{ProcessID: "w-1", Mode: registry.TaintUpdateModeAdd, Add: []string{"gpu"}, Remove: []string{"gpu"}}},
+		{name: "too many taints", req: registry.UpdateTaintsReq{ProcessID: "w-1", Taints: tooManyTaints()}},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := rig.actor.UpdateTaints(ctx, &tc.req)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "taint")
+			assert.Empty(t, rig.process(t, "w-1").Taints, "a rejected update must not mutate state")
+		})
+	}
+}
+
+func tooManyTaints() []string {
+	out := make([]string, 0, 65)
+	for i := 0; i < 65; i++ {
+		out = append(out, fmt.Sprintf("t%d", i))
+	}
+	return out
+}
+
+// TestRegistryEventPublicationIsBestEffort proves a failing publisher never rolls back the commit.
+func TestRegistryEventPublicationIsBestEffort(t *testing.T) {
+	t.Parallel()
+
+	rig := newSchedulerRig(t, wontonsched.ScoringSpread)
+	rig.events.setErr(errors.New("pubsub unavailable"))
+	rig.register(t, registry.RegisterProcessReq{
+		ProcessID:              "w-1",
+		MaxConcurrency:         2,
+		Arch:                   "linux/amd64",
+		AllocatableMilliCPU:    2000,
+		AllocatableMemoryBytes: 2 * testGiB,
+	})
+
+	resp := rig.claim(t, registry.ClaimSlotReq{LeaseKey: "run-1/node.a/e1", MilliCPU: 1000, MemoryBytes: testGiB})
+	require.True(t, resp.Granted, "a failing publisher must never fail the claim: %+v", resp)
+	assert.Empty(t, rig.events.snapshot())
+	assert.Len(t, rig.list(t).Leases, 1, "the committed lease must survive a publish failure")
+
+	rig.events.setErr(nil)
+	second := rig.claim(t, registry.ClaimSlotReq{LeaseKey: "run-1/node.a/e2", MilliCPU: 1000, MemoryBytes: testGiB})
+	require.True(t, second.Granted, "%+v", second)
+	published := rig.events.byKind(registry.WorkerEventTaskStarted)
+	require.Len(t, published, 1, "the next turn must publish its own events again")
+	assert.Greater(t, published[0].Seq, uint64(0))
+}
+
+// TestRegistryCloneIsolatesTaintsAndTolerations proves a domain deep copy never aliases the taint
+// and toleration slices the caller keeps, so a QueueListProcesses snapshot cannot poison state.
+func TestRegistryCloneIsolatesTaintsAndTolerations(t *testing.T) {
+	t.Parallel()
+
+	rig := newSchedulerRig(t, wontonsched.ScoringSpread)
+	rig.register(t, registry.RegisterProcessReq{
+		ProcessID:              "w-1",
+		MaxConcurrency:         1,
+		Arch:                   "linux/amd64",
+		AllocatableMilliCPU:    1000,
+		AllocatableMemoryBytes: testGiB,
+		Taints:                 []string{"canary"},
+	})
+	queued := rig.claim(t, registry.ClaimSlotReq{LeaseKey: "run-1/node.a/e1", MilliCPU: 2000, MemoryBytes: testGiB, Tolerations: []string{"canary"}})
+	require.True(t, queued.Pending, "%+v", queued)
+
+	snapshot := rig.list(t)
+	require.Len(t, snapshot.Processes, 1)
+	require.Len(t, snapshot.PendingQueue, 1)
+	snapshot.Processes[0].Taints[0] = "mutated"
+	snapshot.PendingQueue[0].Tolerations[0] = "mutated"
+
+	fresh := rig.list(t)
+	assert.Equal(t, []string{"canary"}, fresh.Processes[0].Taints, "a snapshot must never alias persisted taints")
+	assert.Equal(t, []string{"canary"}, fresh.PendingQueue[0].Tolerations,
+		"a snapshot must never alias persisted tolerations")
 }

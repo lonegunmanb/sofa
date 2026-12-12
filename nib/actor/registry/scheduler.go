@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 )
 
 // normalizeSchedulerAlg maps an unset or unknown strategy onto the package default so an
