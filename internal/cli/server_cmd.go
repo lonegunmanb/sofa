@@ -510,34 +510,41 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		MergeReporter:          adapter,
 		TempDir:                DevWorkerTempDir(absStateDir, cfg.TempDir),
 		PluginDir:              strings.TrimSpace(cfg.PluginDir),
-		NodeRunnerDepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-			c := cpClientProvider()
-			remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
-			if cpErr != nil {
-				return runner.WorkerRunnerDeps{}, cpErr
-			}
-			gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv})
-			nodeEng := sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
-				Host: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
-				Container: sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
-					RuntimeBin:  runtimeBin,
-					GitAdapter:  gitAdapter,
-					TLSTempRoot: DevWorkerTempDir(absStateDir, cfg.TempDir),
-				}),
-			})
-			installer := harnessinstaller.NewInstaller()
-			toolCacheDir := filepath.Join(absStateDir, "tool-cache")
-			return runner.WorkerRunnerDeps{
-				ControlPlane:    remoteCP,
-				GitAdapter:      gitAdapter,
-				BlobStore:       blobStore,
-				ArtifactSvc:     artifact.NewService(blobStore, artifact.ServiceOptions{}),
-				SandboxEngine:   nodeEng,
-				SessionLauncher: devSessionLauncher(installer, toolCacheDir, 60*time.Second),
-				ToolExecFactory: func(containerID string) toolruntime.ContainerExecFunc {
-					return toolruntime.NewPodmanContainerExec(nodeEng, containerID)
-				},
-			}, nil
+		ActionExecutor:         runner.NewSofaActionExecutor(),
+		TrapPoller:             runner.NewSofaTrapPoller(),
+		MergeExecutor:          runner.NewSofaMergeExecutor(),
+		SidecarOpener:          runner.NewSofaSidecarOpener(),
+		NodeExecutor: &runner.SofaNodeExecutor{
+			BlobStore: blobStore,
+			DepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
+				c := cpClientProvider()
+				remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
+				if cpErr != nil {
+					return runner.WorkerRunnerDeps{}, cpErr
+				}
+				gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv})
+				nodeEng := sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
+					Host: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
+					Container: sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
+						RuntimeBin:  runtimeBin,
+						GitAdapter:  gitAdapter,
+						TLSTempRoot: DevWorkerTempDir(absStateDir, cfg.TempDir),
+					}),
+				})
+				installer := harnessinstaller.NewInstaller()
+				toolCacheDir := filepath.Join(absStateDir, "tool-cache")
+				return runner.WorkerRunnerDeps{
+					ControlPlane:    remoteCP,
+					GitAdapter:      gitAdapter,
+					BlobStore:       blobStore,
+					ArtifactSvc:     artifact.NewService(blobStore, artifact.ServiceOptions{}),
+					SandboxEngine:   nodeEng,
+					SessionLauncher: devSessionLauncher(installer, toolCacheDir, 60*time.Second),
+					ToolExecFactory: func(containerID string) toolruntime.ContainerExecFunc {
+						return toolruntime.NewPodmanContainerExec(nodeEng, containerID)
+					},
+				}, nil
+			},
 		},
 	})
 	if err != nil {

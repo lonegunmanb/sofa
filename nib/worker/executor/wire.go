@@ -16,6 +16,16 @@ type ActionNodeAddress struct {
 	Key  string `json:"key,omitempty"`
 }
 
+// String renders the golden address of the addressed instance. Key stays empty when the
+// originating block was not expanded by `for_each`.
+func (a ActionNodeAddress) String() string {
+	address := fmt.Sprintf("action.%s.%s", a.Type, a.Name)
+	if a.Key != "" {
+		return fmt.Sprintf("%s[%q]", address, a.Key)
+	}
+	return address
+}
+
 // ActionWireValue transports a cty.Value and its type over JSON so a typed HCL value can cross a
 // process boundary without the receiver re-evaluating any expression.
 type ActionWireValue struct {

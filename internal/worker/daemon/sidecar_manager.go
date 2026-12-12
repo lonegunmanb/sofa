@@ -11,70 +11,8 @@ import (
 
 	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
 	"github.com/lonegunmanb/sofa/internal/redact"
-	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
-
-// SidecarSession is one open read-only forked harness session a SidecarManager drives.
-type SidecarSession interface {
-	// ID returns the plugin session id of the sidecar.
-	ID() string
-	// RunTurn streams one answer from the forked session.
-	RunTurn(ctx context.Context, prompt string, onEvent func(harnessruntime.Event)) (harnessruntime.TurnSummary, error)
-	// Close tears the session and its plugin process/container down. It must be idempotent.
-	Close(ctx context.Context) error
-}
-
-// SidecarOpener forks a live harness session into a read-only sidecar. The production
-// implementation wraps runner.SidecarExecutor; tests inject a fake.
-type SidecarOpener interface {
-	Open(ctx context.Context, rec runner.LiveSessionRecord) (SidecarSession, error)
-}
-
-// executorSidecarOpener adapts runner.SidecarExecutor to the SidecarOpener seam.
-type executorSidecarOpener struct {
-	executor *runner.SidecarExecutor
-}
-
-func (o executorSidecarOpener) Open(ctx context.Context, rec runner.LiveSessionRecord) (SidecarSession, error) {
-	if o.executor == nil {
-		return nil, errors.New("worker daemon: sidecar executor is not configured")
-	}
-	sess, err := o.executor.Open(ctx, rec)
-	if err != nil {
-		return nil, err
-	}
-	return &executorSidecarSession{sess: sess}, nil
-}
-
-// executorSidecarSession adapts *runner.SidecarSession to SidecarSession.
-type executorSidecarSession struct {
-	sess *runner.SidecarSession
-}
-
-func (s *executorSidecarSession) ID() string {
-	if s == nil || s.sess == nil {
-		return ""
-	}
-	return s.sess.ID()
-}
-
-func (s *executorSidecarSession) RunTurn(ctx context.Context, prompt string, onEvent func(harnessruntime.Event)) (harnessruntime.TurnSummary, error) {
-	if s == nil || s.sess == nil {
-		return harnessruntime.TurnSummary{}, errors.New("worker daemon: sidecar session is not open")
-	}
-	session := s.sess.Session()
-	if session == nil {
-		return harnessruntime.TurnSummary{}, errors.New("worker daemon: sidecar session is not open")
-	}
-	return session.RunTurn(ctx, prompt, onEvent)
-}
-
-func (s *executorSidecarSession) Close(ctx context.Context) error {
-	if s == nil || s.sess == nil {
-		return nil
-	}
-	return s.sess.Close(ctx)
-}
 
 // SidecarManagerOptions configures a SidecarManager.
 type SidecarManagerOptions struct {
@@ -82,7 +20,7 @@ type SidecarManagerOptions struct {
 	PubSub PubSubPublisher
 	// PubSubName is the Dapr PubSub component the events are published to.
 	PubSubName string
-	// Opener forks the sidecar session. Nil uses the production runner.SidecarExecutor.
+	// Opener forks the sidecar session. Nil fails closed; the CLI injects the adapter.
 	Opener SidecarOpener
 	// TurnTimeout bounds one sidecar turn; zero uses DefaultSidecarTurnTimeout.
 	TurnTimeout time.Duration
@@ -104,7 +42,7 @@ type SidecarNodeRegistration struct {
 	// Context is the node execution context: cancelling it stops every sidecar turn of the node.
 	Context context.Context
 	// Sessions holds the forkable live harness sessions of the node.
-	Sessions *runner.LiveSessionRegistry
+	Sessions *LiveSessionRegistry
 	// Redactor scrubs the sidecar question, answer and error text.
 	Redactor *redact.Redactor
 }
@@ -142,7 +80,9 @@ func NewSidecarManager(opts SidecarManagerOptions) *SidecarManager {
 		m.pubsubName = PubSubComponentName
 	}
 	if m.opener == nil {
-		m.opener = executorSidecarOpener{executor: &runner.SidecarExecutor{}}
+		// The host injects the opener adapter; without one every sidecar ask fails closed
+		// instead of the substrate reaching for a concrete session engine.
+		m.opener = closedSidecarOpener{}
 	}
 	if m.turnTimeout <= 0 {
 		m.turnTimeout = DefaultSidecarTurnTimeout
@@ -183,7 +123,7 @@ type sidecarSlot struct {
 	nodeAddr string
 	epoch    int64
 	ctx      context.Context
-	sessions *runner.LiveSessionRegistry
+	sessions *LiveSessionRegistry
 	redactor *redact.Redactor
 
 	// opMu serialises every lifecycle transition (fork, preempt, idle reclaim, cleanup). It is a
@@ -357,7 +297,7 @@ func (m *SidecarManager) Get(_ context.Context, req SidecarGetRequest) (SidecarG
 		return resp, nil
 	}
 
-	var records []runner.LiveSessionRecord
+	var records []LiveSessionRecord
 	if slot.sessions != nil {
 		records = slot.sessions.Snapshot()
 	}
@@ -546,7 +486,7 @@ func (m *SidecarManager) claimSlot(slot *sidecarSlot, requestRole string, reset 
 // sidecarClaimPlan carries the immutable inputs of one claim into its background execution.
 type sidecarClaimPlan struct {
 	role        string
-	record      runner.LiveSessionRecord
+	record      LiveSessionRecord
 	question    string
 	llmQuestion string
 	turn        SidecarTurnRecord
@@ -653,9 +593,9 @@ func (m *SidecarManager) sidecarOpenError(err error) error {
 		return nil
 	}
 	switch {
-	case errors.Is(err, runner.ErrSidecarUnsupported):
+	case errors.Is(err, nibexecutor.ErrSidecarUnsupported):
 		return newSidecarError(SidecarErrorUnsupported, ErrSidecarUnsupported)
-	case errors.Is(err, runner.ErrSidecarSessionNotFound):
+	case errors.Is(err, nibexecutor.ErrSidecarSessionNotFound):
 		return newSidecarError(SidecarErrorSessionNotFound, ErrSidecarSessionNotFound)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return newSidecarError(SidecarErrorBusy, ErrSidecarBusy, "sidecar fork was cancelled")
@@ -821,19 +761,19 @@ func (m *SidecarManager) closeSession(slot *sidecarSlot, session SidecarSession,
 	m.publish(event)
 }
 
-func (m *SidecarManager) resolveRecord(slot *sidecarSlot, role string) (runner.LiveSessionRecord, error) {
+func (m *SidecarManager) resolveRecord(slot *sidecarSlot, role string) (LiveSessionRecord, error) {
 	if slot.sessions == nil {
-		return runner.LiveSessionRecord{}, newSidecarError(SidecarErrorSessionNotFound, ErrSidecarSessionNotFound)
+		return LiveSessionRecord{}, newSidecarError(SidecarErrorSessionNotFound, ErrSidecarSessionNotFound)
 	}
 	rec, err := slot.sessions.Resolve(role)
 	if err != nil {
-		if errors.Is(err, runner.ErrSidecarSessionNotFound) {
-			return runner.LiveSessionRecord{}, newSidecarError(SidecarErrorSessionNotFound, ErrSidecarSessionNotFound, "role %q", role)
+		if errors.Is(err, nibexecutor.ErrSidecarSessionNotFound) {
+			return LiveSessionRecord{}, newSidecarError(SidecarErrorSessionNotFound, ErrSidecarSessionNotFound, "role %q", role)
 		}
-		return runner.LiveSessionRecord{}, err
+		return LiveSessionRecord{}, err
 	}
 	if !rec.SupportsSessionFork {
-		return runner.LiveSessionRecord{}, newSidecarError(SidecarErrorUnsupported, ErrSidecarUnsupported, "harness %q session %q", rec.HarnessName, rec.SessionID)
+		return LiveSessionRecord{}, newSidecarError(SidecarErrorUnsupported, ErrSidecarUnsupported, "harness %q session %q", rec.HarnessName, rec.SessionID)
 	}
 	return rec, nil
 }
@@ -882,11 +822,11 @@ func normalizeSidecarRequestRole(role string) (string, error) {
 	switch normalized {
 	case "":
 		return "", nil
-	case runner.SidecarRoleWork, runner.SidecarRoleQC:
+	case SidecarRoleWork, SidecarRoleQC:
 		return normalized, nil
 	default:
 		return "", newSidecarError(SidecarErrorInvalidArgument, ErrSidecarInvalidArgument,
-			"session_role %q must be %q or %q", role, runner.SidecarRoleWork, runner.SidecarRoleQC)
+			"session_role %q must be %q or %q", role, SidecarRoleWork, SidecarRoleQC)
 	}
 }
 

@@ -90,3 +90,10 @@ type TrapRework struct {
 	MaxReworks    int
 	MaxReworksSet bool
 }
+
+// Clone returns a copy that does not share the On slice with the receiver.
+func (r TrapRework) Clone() TrapRework {
+	cloned := r
+	cloned.On = append([]string(nil), r.On...)
+	return cloned
+}

@@ -28,17 +28,12 @@ import (
 	"github.com/google/uuid"
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/blob/presigned"
-	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
 	"github.com/lonegunmanb/sofa/internal/devicehealth"
 	"github.com/lonegunmanb/sofa/internal/harness"
-	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
-	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
-	mcppkg "github.com/lonegunmanb/sofa/internal/mcp"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/provider"
@@ -47,10 +42,8 @@ import (
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
-	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	"github.com/zclconf/go-cty/cty"
-	ctyjson "github.com/zclconf/go-cty/cty/json"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -1027,6 +1020,10 @@ func (d *WorkerDaemon) runNodeTask(
 		execErr = bundleErr
 	} else {
 		isolatedLookup := makeIsolatedLookupEnv(req.ResolvedEnv)
+		lockFile := req.PluginResolve.LockFile
+		if strings.TrimSpace(req.PlanBlobKey) != "" {
+			lockFile = bundleInfo.PluginLock
+		}
 		execEnv := ExecutionEnv{
 			RunID:             req.RunID,
 			NodeAddr:          req.NodeAddr,
@@ -2579,7 +2576,25 @@ func isASCIIAlpha(b byte) bool {
 // Slice 049d — action execution
 // ---------------------------------------------------------------------------
 
-// ActionNodeAddress identifies the golden action instance being executed.
+// ExecuteActionResponse is the `execute_action` reply. It is a Dapr wire contract consumed by
+// the actor run side, so the field names and JSON tags are frozen.
+type ExecuteActionResponse struct {
+	ProcessID    string `json:"process_id"`
+	RunID        string `json:"run_id"`
+	HostNodeAddr string `json:"host_node_addr,omitempty"`
+	Epoch        uint64 `json:"epoch,omitempty"`
+	StepIndex    int    `json:"step_index"`
+
+	Accepted      bool            `json:"accepted"`
+	Output        ActionWireValue `json:"output"`
+	Attempts      int             `json:"attempts"`
+	DurationNanos int64           `json:"duration_nanoseconds"`
+
+	UpdatedURL    string `json:"updated_url,omitempty"`
+	UpdatedBranch string `json:"updated_branch,omitempty"`
+	UpdatedSHA    string `json:"updated_sha,omitempty"`
+}
+
 func (d *WorkerDaemon) actionLookupEnv() func(string) (string, bool) {
 	if d.opts.ActionLookupEnv != nil {
 		return d.opts.ActionLookupEnv
@@ -2600,7 +2615,7 @@ func (d *WorkerDaemon) actionHostEngine(devices []sandboxspec.AllocatedDevice) *
 	return engine.WithAllocatedDevices(devices)
 }
 
-func (d *WorkerDaemon) actionContainerRunner(devices []sandboxspec.AllocatedDevice) actionruntime.ContainerRunner {
+func (d *WorkerDaemon) actionContainerRunner(devices []sandboxspec.AllocatedDevice) ContainerRunner {
 	if d.opts.ActionContainerRunnerFactory != nil {
 		return d.opts.ActionContainerRunnerFactory(devices)
 	}
@@ -2697,7 +2712,7 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 		return ExecuteActionResponse{}, fmt.Errorf("daemon: execute_action process_id mismatch: expected %q, active %q", expected, pid)
 	}
 
-	want := actionruntime.ActionAddress{Type: req.Action.Type, Name: req.Action.Name, Key: req.Action.Key}
+	want := ActionNodeAddress{Type: req.Action.Type, Name: req.Action.Name, Key: req.Action.Key}
 	if !d.hostSandboxAllowed() && req.Action.Type == actionspec.TypeTool && strings.TrimSpace(req.Sandbox.Runtime) == sandboxspec.HostRuntime {
 		return ExecuteActionResponse{}, fmt.Errorf(
 			"daemon: action %s: sandbox %q uses runtime %q, which requires \"sofa worker --allow-host-sandbox\" (or single-node \"sofa server --dev\" mode)",
@@ -2990,12 +3005,12 @@ func NewOneShotContainerRunner(allocatedDevices []sandboxspec.AllocatedDevice) *
 
 // RunOnce builds the ephemeral container args and executes them. A non-zero container exit
 // is a normal result; only spawn/cancellation failures are errors.
-func (r *OneShotContainerRunner) RunOnce(ctx context.Context, req actionruntime.ContainerRunRequest) (actionruntime.ContainerRunResult, error) {
+func (r *OneShotContainerRunner) RunOnce(ctx context.Context, req ContainerRunRequest) (ContainerRunResult, error) {
 	if req.Sandbox.ContainerNesting != nil {
-		return actionruntime.ContainerRunResult{}, errors.New("action tool container runner: container_nesting is not supported for one-shot tool containers")
+		return ContainerRunResult{}, errors.New("action tool container runner: container_nesting is not supported for one-shot tool containers")
 	}
 	if len(req.Command) == 0 || strings.TrimSpace(req.Command[0]) == "" {
-		return actionruntime.ContainerRunResult{}, errors.New("action tool container runner: command is required")
+		return ContainerRunResult{}, errors.New("action tool container runner: command is required")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -3003,7 +3018,7 @@ func (r *OneShotContainerRunner) RunOnce(ctx context.Context, req actionruntime.
 
 	backend, err := sandboxruntime.ResolveSandboxBackend(req.Sandbox, "")
 	if err != nil {
-		return actionruntime.ContainerRunResult{}, fmt.Errorf("action tool container runner: %w", err)
+		return ContainerRunResult{}, fmt.Errorf("action tool container runner: %w", err)
 	}
 	runtimeBin := backend.CLIBin
 	containerName := "sofa-action-" + uuid.NewString()[:12]
@@ -3037,7 +3052,7 @@ func (r *OneShotContainerRunner) RunOnce(ctx context.Context, req actionruntime.
 
 	args, err := sandboxruntime.BuildRunArgs(layout)
 	if err != nil {
-		return actionruntime.ContainerRunResult{}, fmt.Errorf("action tool container runner: build arguments: %w", err)
+		return ContainerRunResult{}, fmt.Errorf("action tool container runner: build arguments: %w", err)
 	}
 
 	stdout, stderr, exitCode, execErr := execFn(ctx, runtimeBin, args, nil, req.Stdin)
@@ -3045,10 +3060,10 @@ func (r *OneShotContainerRunner) RunOnce(ctx context.Context, req actionruntime.
 		r.removeContainer(execFn, runtimeBin, containerName)
 		// A spawn or cancellation failure carries no usable output: leaking a partial exit
 		// code could be mistaken by callers for a classified container exit.
-		return actionruntime.ContainerRunResult{},
+		return ContainerRunResult{},
 			fmt.Errorf("action tool container runner: run %s: %w", runtimeBin, execErr)
 	}
-	return actionruntime.ContainerRunResult{Stdout: stdout, Stderr: stderr, ExitCode: exitCode}, nil
+	return ContainerRunResult{Stdout: stdout, Stderr: stderr, ExitCode: exitCode}, nil
 }
 
 // removeContainer is a best-effort cleanup for cancellation and spawn failures. It never

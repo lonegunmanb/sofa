@@ -76,8 +76,6 @@ type (
 	LiveSessionRecord   = nibexecutor.LiveSessionRecord
 	SidecarSession      = nibexecutor.SidecarSession
 	SidecarOpener       = nibexecutor.SidecarOpener
-	SidecarRoleWork     = nibexecutor.SidecarRoleWork
-	SidecarRoleQC       = nibexecutor.SidecarRoleQC
 
 	// GatekeeperConfig is re-exported so RunMergeCandidateRequest avoids a worker-spec import.
 	GatekeeperConfig = nibspec.GatekeeperConfig
@@ -92,6 +90,9 @@ const (
 
 	MergeStatusSucceeded    = nibexecutor.MergeStatusSucceeded
 	MergeStatusReworkSource = nibexecutor.MergeStatusReworkSource
+
+	SidecarRoleWork = nibexecutor.SidecarRoleWork
+	SidecarRoleQC   = nibexecutor.SidecarRoleQC
 )
 
 // NewLiveSessionRegistry returns an empty live session registry.
