@@ -26,7 +26,6 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
-	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/relay"
@@ -34,10 +33,10 @@ import (
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
-	"github.com/lonegunmanb/sofa/internal/git"
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	mcppkg "github.com/lonegunmanb/sofa/internal/mcp"
+	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/provider"
@@ -47,8 +46,10 @@ import (
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
-	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/actor/mergeapi"
+	"github.com/lonegunmanb/sofa/nib/gitx"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/zclconf/go-cty/cty"
 	"golang.org/x/sync/errgroup"
 )
@@ -67,9 +68,11 @@ type RunOptions struct {
 	ConfigManager     ConfigManager
 	EventPublisher    EventPublisher
 	ReminderScheduler ReminderScheduler
-	GitAdapter        git.Adapter
-	ProcessLister     ProcessLister
-	ActionDispatcher  WorkerActionDispatcher
+	GitAdapter        nibexecutor.GitAdapter
+	// Hooks is the host seam of the orchestrator; nil means the behaviour-preserving NoopRunHooks.
+	Hooks            RunHooks
+	ProcessLister    ProcessLister
+	ActionDispatcher WorkerActionDispatcher
 	// SlotManager reserves the real worker slot of an `after` action step or polling trap attempt.
 	// A nil manager keeps the legacy least-loaded selection path.
 	SlotManager          AfterSlotManager
@@ -124,9 +127,9 @@ type fallbackAdvanceGuard struct {
 }
 
 type fallbackCancelMerge struct {
-	RepoURL      string               `json:"repo_url"`
-	TargetBranch string               `json:"merge_branch,omitempty"`
-	Request      merge.CancelByRunReq `json:"request"`
+	RepoURL      string                  `json:"repo_url"`
+	TargetBranch string                  `json:"merge_branch,omitempty"`
+	Request      mergeapi.CancelByRunReq `json:"request"`
 }
 
 type nodeStateRecord struct {
@@ -252,7 +255,7 @@ type persistedRunState struct {
 	StallTimeout          time.Duration                         `json:"stall_timeout,omitempty"`
 	WatchdogCheckInterval time.Duration                         `json:"watchdog_check_interval,omitempty"`
 	Sources               map[string]sourceRecord               `json:"sources,omitempty"`
-	Ledger                git.LedgerSnapshot                    `json:"ledger,omitempty"`
+	Ledger                gitx.LedgerSnapshot                   `json:"ledger,omitempty"`
 	Nodes                 map[string]*nodeStateRecord           `json:"nodes,omitempty"`
 	PublishedArtifacts    map[string]artifact.PublishedArtifact `json:"published_artifacts,omitempty"`
 	// Lineage records the parent Run a diverged Run was cloned from.
@@ -267,9 +270,9 @@ type persistedRunState struct {
 	// PublicationRequired mirrors whether this RunActor was constructed with a
 	// PublicationFactory. It is a control-plane hint for the dependency gates and is
 	// refreshed on every load so a cold actor cannot inherit a stale value.
-	PublicationRequired bool                       `json:"publication_required,omitempty"`
-	EvaluatedPreserves  map[string]git.PreserveRef `json:"evaluated_preserves,omitempty"`
-	Outputs             map[string]EvaluatedOutput `json:"outputs,omitempty"`
+	PublicationRequired bool                        `json:"publication_required,omitempty"`
+	EvaluatedPreserves  map[string]gitx.PreserveRef `json:"evaluated_preserves,omitempty"`
+	Outputs             map[string]EvaluatedOutput  `json:"outputs,omitempty"`
 	// WorkPromotions tracks the shared `sofa/work/<run>/<node>` publication per (repo, ref). It is
 	// deliberately keyed independently of any node epoch: a rework must never erase an in-flight or
 	// unreconciled promotion of the previous epoch.
@@ -369,7 +372,7 @@ func NewRunActor(opts RunOptions) *RunActor {
 		opts.SlotManager = &daprAfterSlotManager{clientProvider: opts.ClientProvider}
 	}
 	if opts.GitAdapter == nil {
-		opts.GitAdapter = git.NewCLIAdapter(git.CLIAdapterOptions{})
+		opts.GitAdapter = opts.hooks().NewGitAdapter()
 	}
 	if opts.WorkerCleanupTimeout <= 0 {
 		opts.WorkerCleanupTimeout = DefaultWorkerCleanupTimeout
@@ -576,7 +579,7 @@ func (a *RunActor) loadStateLocked(ctx context.Context) (persistedRunState, bool
 		st.PublishedArtifacts = make(map[string]artifact.PublishedArtifact)
 	}
 	if st.EvaluatedPreserves == nil {
-		st.EvaluatedPreserves = make(map[string]git.PreserveRef)
+		st.EvaluatedPreserves = make(map[string]gitx.PreserveRef)
 	}
 	if st.Outputs == nil {
 		st.Outputs = make(map[string]EvaluatedOutput)
@@ -1059,7 +1062,7 @@ func isTerminalRunStatus(s RunStatus) bool {
 	return s == RunStatusSucceeded || s == RunStatusFailed || s == RunStatusDeleted
 }
 
-// StartRun initializes a Run from its .sofaplan archive, pins source SHAs, seeds git.Ledger,
+// StartRun initializes a Run from its .sofaplan archive, pins source SHAs, seeds gitx.Ledger,
 // registers the Run in OperatorActor, starts the reconcile reminder, and dispatches ready nodes.
 func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunResp, error) {
 	if req == nil {
@@ -1134,7 +1137,7 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 		}, nil
 	}
 
-	ledger := git.NewLedger(protectedRefs...)
+	ledger := gitx.NewLedger(runBranchNamespaces, protectedRefs...)
 	now := a.opts.Clock()
 	st := persistedRunState{
 		RunID:                 runID,
@@ -1154,7 +1157,7 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 		Ledger:                ledger.Snapshot(),
 		Nodes:                 make(map[string]*nodeStateRecord),
 		PublishedArtifacts:    make(map[string]artifact.PublishedArtifact),
-		EvaluatedPreserves:    make(map[string]git.PreserveRef),
+		EvaluatedPreserves:    make(map[string]gitx.PreserveRef),
 		Outputs:               make(map[string]EvaluatedOutput),
 		CreatedAt:             now,
 		UpdatedAt:             now,
@@ -1421,28 +1424,28 @@ func ensurePinnedNodeRecord(st *persistedRunState, canon string) *nodeStateRecor
 
 // validateSeededLedgerEntryRun rejects a seeded ledger entry whose ref is not one of the new Run's
 // own deterministic branch names for the declared kind.
-func validateSeededLedgerEntryRun(runID string, entry git.BranchEntry) error {
-	runSeg := git.RunBranchSegment(runID)
+func validateSeededLedgerEntryRun(runID string, entry gitx.BranchEntry) error {
+	runSeg := gitx.RunBranchSegment(runID)
 	branch := strings.TrimSpace(entry.Branch)
 	if branch == "" {
 		return errors.New("seeded ledger entry requires a branch")
 	}
 	var prefix string
 	switch entry.Kind {
-	case git.KindBaseBranch:
+	case gitx.KindBaseBranch:
 		prefix = "sofa/base/" + runSeg + "/"
-	case git.KindCheckpointBranch:
+	case gitx.KindCheckpointBranch:
 		prefix = "sofa/ckpt/" + runSeg + "/"
-	case git.KindWorkBranch, git.KindMergeBranch:
+	case gitx.KindWorkBranch, gitx.KindMergeBranch:
 		prefix = "sofa/work/" + runSeg + "/"
-	case git.KindCandidateBranch:
+	case gitx.KindCandidateBranch:
 		prefix = "sofa/candidate/" + runSeg + "/"
 	default:
 		return fmt.Errorf("seeded ledger entry %q has unsupported kind %q", branch, entry.Kind)
 	}
 	if !strings.HasPrefix(branch, prefix) {
 		return fmt.Errorf("%w: seeded ledger entry %q is not owned by run %q (expected prefix %q)",
-			git.ErrBranchOwnershipConflict, branch, runID, prefix)
+			gitx.ErrBranchOwnershipConflict, branch, runID, prefix)
 	}
 	return nil
 }
@@ -1577,9 +1580,9 @@ func (a *RunActor) resolvePlanSources(
 	runID, namespace string,
 	runOverrides map[string]string,
 	root *plan.Plan,
-) (map[string]sourceRecord, []git.SourceRef, error) {
+) (map[string]sourceRecord, []gitx.SourceRef, error) {
 	out := make(map[string]sourceRecord)
-	refs := make([]git.SourceRef, 0)
+	refs := make([]gitx.SourceRef, 0)
 	var collect func(p *plan.Plan, prefix string) error
 	collect = func(p *plan.Plan, prefix string) error {
 		if p == nil {
@@ -1594,7 +1597,7 @@ func (a *RunActor) resolvePlanSources(
 				name := nodeSimpleName(n)
 				tokenRef := readOptionalCtyStringPtr(n.Config, "token_ref")
 				sshKeyRef := readOptionalCtyStringPtr(n.Config, "ssh_key_ref")
-				auth := git.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}
+				auth := nibexecutor.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}
 				var envKeys []string
 				if tokenRef != nil {
 					envKeys = append(envKeys, *tokenRef)
@@ -1638,7 +1641,7 @@ func (a *RunActor) resolvePlanSources(
 					TokenRef:         tokenRef,
 					SSHKeyRef:        sshKeyRef,
 				}
-				refs = append(refs, git.SourceRef{URL: urlStr, Branch: branch})
+				refs = append(refs, gitx.SourceRef{URL: urlStr, Branch: branch})
 			case "module":
 				if n.Module != nil && n.Module.Plan != nil {
 					if err := collect(n.Module.Plan, canon); err != nil {
@@ -1746,7 +1749,7 @@ func seedPlanNodesRecursive(st *persistedRunState, p *plan.Plan, modulePrefix st
 	}
 }
 
-// RegisterManagedBranch enforces Run-level git.Ledger protected-source and ownership invariants.
+// RegisterManagedBranch enforces Run-level gitx.Ledger protected-source and ownership invariants.
 func (a *RunActor) RegisterManagedBranch(ctx context.Context, req *RegisterManagedBranchReq) (*RegisterManagedBranchResp, error) {
 	if req == nil {
 		return &RegisterManagedBranchResp{OK: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "request is nil"}, nil
@@ -1788,11 +1791,11 @@ func (a *RunActor) RegisterManagedBranch(ctx context.Context, req *RegisterManag
 
 func mapGitLedgerErrorCode(err error) string {
 	switch {
-	case errors.Is(err, git.ErrProtectedSourceBranch):
+	case errors.Is(err, gitx.ErrProtectedSourceBranch):
 		return ErrCodeProtectedSourceBranch
-	case errors.Is(err, git.ErrBranchOwnershipConflict):
+	case errors.Is(err, gitx.ErrBranchOwnershipConflict):
 		return ErrCodeBranchOwnershipConflict
-	case errors.Is(err, git.ErrInvalidBaseSHA):
+	case errors.Is(err, gitx.ErrInvalidBaseSHA):
 		return ErrCodeInvalidBaseSHA
 	default:
 		return ErrCodeInvalidInput
@@ -1801,7 +1804,7 @@ func mapGitLedgerErrorCode(err error) string {
 
 // sameBranchRegistration reports whether an outbox redelivery matches the entry already recorded in
 // the ledger field by field, which makes the redelivery an idempotent no-op instead of a conflict.
-func sameBranchRegistration(existing git.BranchEntry, req *RegisterManagedBranchReq) bool {
+func sameBranchRegistration(existing gitx.BranchEntry, req *RegisterManagedBranchReq) bool {
 	return existing.Epoch == req.Epoch &&
 		existing.BaseSHA == req.BaseSHA &&
 		existing.Kind == req.Kind &&
@@ -1833,7 +1836,7 @@ func mergeBranchEntriesIntoLedgerLocked(st *persistedRunState, entries []node.Re
 				continue
 			}
 		}
-		if regErr := ledger.Register(entry.RepoURL, entry.Branch, entry.BaseSHA, git.BranchKind(entry.Kind), entry.OwnerNode, entry.Epoch); regErr != nil {
+		if regErr := ledger.Register(entry.RepoURL, entry.Branch, entry.BaseSHA, gitx.BranchKind(entry.Kind), entry.OwnerNode, entry.Epoch); regErr != nil {
 			continue
 		}
 		changed = true
@@ -1851,11 +1854,11 @@ type dispatchNodeAction struct {
 }
 
 // anchorCapableGit is the narrow consumer-boundary surface a RunActor needs to publish the durable
-// anti-GC base anchor. It is deliberately not part of git.Adapter so host-only fakes of the wider
+// anti-GC base anchor. It is deliberately not part of nibexecutor.GitAdapter so host-only fakes of the wider
 // interface keep compiling, and a RunActor refuses to dispatch a pinned base when its adapter does
 // not implement it.
 type anchorCapableGit interface {
-	AnchorBranchAtCommit(ctx context.Context, repoURL, commitSHA, targetBranch, expectedOldSHA string, auth git.AuthConfig) error
+	AnchorBranchAtCommit(ctx context.Context, repoURL, commitSHA, targetBranch, expectedOldSHA string, auth nibexecutor.AuthConfig) error
 }
 
 // baseAnchorAction publishes one `sofa/base/<run>/<node>` anchor after the actor lock is released.
@@ -1867,7 +1870,7 @@ type baseAnchorAction struct {
 	// expectedOldSHA is the tip the ledger authorised a re-pin to move away from. It makes the
 	// publication a compare-and-swap instead of an unconditional overwrite.
 	expectedOldSHA string
-	auth           git.AuthConfig
+	auth           nibexecutor.AuthConfig
 }
 
 type enqueueMergeAction struct {
@@ -1878,7 +1881,7 @@ type enqueueMergeAction struct {
 	repoURL        string
 	targetBranch   string
 	sharedTarget   bool
-	req            *merge.EnqueueCandidateReq
+	req            *mergeapi.EnqueueCandidateReq
 }
 
 type mergeReworkAdvanceAction struct {
@@ -1902,7 +1905,7 @@ type mergeRecoverAction struct {
 type cancelMergeAction struct {
 	repoURL      string
 	targetBranch string
-	req          *merge.CancelByRunReq
+	req          *mergeapi.CancelByRunReq
 }
 
 // pausingTickActions are the RPCs one PAUSING reconcile tick wants to perform after a.mu is
@@ -2143,7 +2146,7 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			}
 			for _, recovery := range planResult.mergeRecoveries {
 				stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-				_, recErr := a.opts.MergeController.Recover(stepCtx, recovery.repoURL, recovery.targetBranch, &merge.RecoverReq{Reason: reason})
+				_, recErr := a.opts.MergeController.Recover(stepCtx, recovery.repoURL, recovery.targetBranch, &mergeapi.RecoverReq{Reason: reason})
 				cancelStep()
 				if recErr != nil {
 					slog.Warn("run: merge cold recovery failed",
@@ -2298,7 +2301,7 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			// The completion ticket already carries the merged tip, so the reducer never needs a
 			// second cross-actor merge-state round trip on the enqueue path.
 			latestTip := ""
-			if eErr == nil && resp != nil && resp.Ticket.Status == merge.TicketStatusCompleted && !enq.sharedTarget {
+			if eErr == nil && resp != nil && resp.Ticket.Status == mergeapi.TicketStatusCompleted && !enq.sharedTarget {
 				latestTip = strings.TrimSpace(resp.Ticket.LatestTargetSHA)
 			}
 			var mergeChanged *nodeStateRecord
@@ -3378,7 +3381,10 @@ func (a *RunActor) reconcileMergeNodeLocked(
 	// A merge node is editable through diverge exactly like a worker: the operator overlay becomes
 	// the effective merge configuration for this dispatch without touching the plan.
 	if override, ok := nodeOverrideForNode(st, rec); ok {
-		derived := applyNodeOverrideDerivation(n, rec, evalCtx, override)
+		derived, deriveErr := a.applyNodeOverrideDerivation(n, rec, evalCtx, override)
+		if deriveErr != nil {
+			return deriveErr
+		}
 		if err := overrideDiagnosticsError(rec.CanonicalAddress, derived.Diagnostics); err != nil {
 			return err
 		}
@@ -3388,7 +3394,11 @@ func (a *RunActor) reconcileMergeNodeLocked(
 		persistMergedOverrideHCL(st, rec.CanonicalAddress, derived.MergedHCL, res)
 		// The resolved upstream/sources stay plan-derived (diverge refuses to retarget them), so only
 		// the editable merge policy is taken from the override.
-		overridden := *derived.Merge
+		overriddenPtr, ok := derived.Merge.(*mergespec.Config)
+		if !ok {
+			return fmt.Errorf("node override for %s produced an unsupported merge configuration %T", rec.CanonicalAddress, derived.Merge)
+		}
+		overridden := *overriddenPtr
 		mat.Strategy = overridden.Strategy
 		mat.MaxReworks = overridden.MaxReworks
 		mat.Sandbox = overridden.Sandbox
@@ -3407,7 +3417,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 			repoURL = pinned
 		}
 	}
-	effectiveTarget, err := merge.EffectiveTargetBranch(st.RunID, rec.CanonicalAddress)
+	effectiveTarget, err := mergeapi.EffectiveTargetBranch(runBranchNamespaces, st.RunID, rec.CanonicalAddress)
 	if err != nil {
 		return err
 	}
@@ -3472,7 +3482,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 	// branch is initialized from BasedSource@BaseSHA, so that ref must survive a source rewrite
 	// even when the merge has no candidate to stream.
 	tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
-	if _, anchorErr := a.ensureBaseAnchorLocked(ctx, st, rec, repoURL, git.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}, res); anchorErr != nil {
+	if _, anchorErr := a.ensureBaseAnchorLocked(ctx, st, rec, repoURL, nibexecutor.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}, res); anchorErr != nil {
 		return anchorErr
 	}
 	if a.opts.TaskDispatcher != nil && !rec.BaseAnchorPublished {
@@ -3516,7 +3526,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 		if lErr != nil {
 			return lErr
 		}
-		if err := ledger.Register(repoURL, effectiveTarget, rec.BaseSHA, git.KindMergeBranch, rec.CanonicalAddress, rec.MergeEpoch); err != nil {
+		if err := ledger.Register(repoURL, effectiveTarget, rec.BaseSHA, gitx.KindMergeBranch, rec.CanonicalAddress, rec.MergeEpoch); err != nil {
 			return err
 		}
 		st.Ledger = ledger.Snapshot()
@@ -3548,7 +3558,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 			mergeEpoch:     rec.MergeEpoch,
 			repoURL:        repoURL,
 			targetBranch:   effectiveTarget,
-			req: &merge.EnqueueCandidateReq{
+			req: &mergeapi.EnqueueCandidateReq{
 				RunID:               st.RunID,
 				MergeNodeAddr:       rec.CanonicalAddress,
 				MergeEpoch:          rec.MergeEpoch,
@@ -3560,13 +3570,13 @@ func (a *RunActor) reconcileMergeNodeLocked(
 				BranchPreRegistered: rec.BaseSHA != "" && repoURL != "",
 				CandidateBranch:     cand.candidateBranch,
 				CandidateCommitSHA:  cand.commitSHA,
-				Strategy:            string(git.NormalizeMergeStrategy(mat.Strategy)),
+				Strategy:            string(nibexecutor.NormalizeMergeStrategy(mat.Strategy)),
 				Namespace:           st.Namespace,
 				RunOverrides:        maps.Clone(st.RunOverrides),
 				RequiredEnvKeys:     envKeys,
 				TokenRef:            tokenRef,
 				SSHKeyRef:           sshKeyRef,
-				Auth:                git.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef},
+				Auth:                nibexecutor.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef},
 				RequiredArch:        st.RequiredArch,
 				Sandbox:             sandboxCfg,
 				Gatekeepers:         slices.Clone(mat.Gatekeepers),
@@ -3632,15 +3642,15 @@ func mergeRecoveryNeeded(rec *nodeStateRecord) bool {
 	return false
 }
 
-func mergeEventForTicketStatus(status merge.TicketStatus) protocol.MergeEvent {
+func mergeEventForTicketStatus(status mergeapi.TicketStatus) protocol.MergeEvent {
 	switch status {
-	case merge.TicketStatusCompleted:
+	case mergeapi.TicketStatusCompleted:
 		return protocol.MergeEvTicketCompleted
-	case merge.TicketStatusReworkRequired:
+	case mergeapi.TicketStatusReworkRequired:
 		return protocol.MergeEvTicketReworkRequired
-	case merge.TicketStatusFailed:
+	case mergeapi.TicketStatusFailed:
 		return protocol.MergeEvTicketFailed
-	case merge.TicketStatusCancelled:
+	case mergeapi.TicketStatusCancelled:
 		return protocol.MergeEvTicketCancelled
 	default:
 		return protocol.MergeEvTicketActive
@@ -3670,9 +3680,9 @@ func firstNonBlankVerbatim(values ...string) string {
 
 func mergeEventForRuntimeStatus(status string) protocol.MergeEvent {
 	switch status {
-	case string(runner.MergeStatusSucceeded):
+	case string(nibexecutor.MergeStatusSucceeded):
 		return protocol.MergeEvTicketCompleted
-	case string(runner.MergeStatusReworkSource):
+	case string(nibexecutor.MergeStatusReworkSource):
 		return protocol.MergeEvTicketReworkRequired
 	default:
 		return protocol.MergeEvTicketFailed
@@ -4185,10 +4195,10 @@ func resolveWorkerBasePairPending(
 // (BasedSource, BaseSHA) pair a node just pinned and schedules its publication. It returns the
 // anchor ref the node must clone from, so dispatch never depends on the rewritable upstream ref.
 //
-// The anchor is registered in the Run's own git.Ledger before anything is published, which is what
+// The anchor is registered in the Run's own gitx.Ledger before anything is published, which is what
 // authorises the push: the batch anchor boundary refuses an unregistered target even when its name
 // carries an allowed `sofa/` prefix.
-func (a *RunActor) ensureBaseAnchorLocked(ctx context.Context, st *persistedRunState, rec *nodeStateRecord, repoURL string, auth git.AuthConfig, res *reconcilePlanResult) (string, error) {
+func (a *RunActor) ensureBaseAnchorLocked(ctx context.Context, st *persistedRunState, rec *nodeStateRecord, repoURL string, auth nibexecutor.AuthConfig, res *reconcilePlanResult) (string, error) {
 	if st == nil || rec == nil || res == nil {
 		return "", nil
 	}
@@ -4203,15 +4213,15 @@ func (a *RunActor) ensureBaseAnchorLocked(ctx context.Context, st *persistedRunS
 	// over verbatim would only work when that key happens to also be an exported variable, and the
 	// anchor push is mandatory before dispatch. Resolution is deferred to the first publication
 	// request so an already anchored node costs no config-manager round trip per reconcile.
-	var pubAuth git.AuthConfig
+	var pubAuth nibexecutor.AuthConfig
 	authResolved := false
-	resolvePubAuth := func() (git.AuthConfig, error) {
+	resolvePubAuth := func() (nibexecutor.AuthConfig, error) {
 		if authResolved {
 			return pubAuth, nil
 		}
 		resolved, err := a.resolveAnchorAuth(ctx, st, auth)
 		if err != nil {
-			return git.AuthConfig{}, err
+			return nibexecutor.AuthConfig{}, err
 		}
 		pubAuth = resolved
 		authResolved = true
@@ -4221,7 +4231,7 @@ func (a *RunActor) ensureBaseAnchorLocked(ctx context.Context, st *persistedRunS
 	// resolved here: only the configured key names travel with the pending record, and the
 	// dispatcher decrypts them in its own goroutine.
 	async := a.opts.TaskDispatcher != nil
-	anchorRef := git.BaseBranchName(st.RunID, rec.CanonicalAddress)
+	anchorRef := gitx.BaseBranchName(runBranchNamespaces, st.RunID, rec.CanonicalAddress)
 	if rec.BaseAnchorRef == anchorRef && rec.BaseAnchorSHA == baseSHA {
 		// The same commit is already anchored for this epoch: an idempotent retry only needs the
 		// publication step if the previous attempt never reached the remote.
@@ -4265,7 +4275,7 @@ func (a *RunActor) ensureBaseAnchorLocked(ctx context.Context, st *persistedRunS
 			epoch = existing.Epoch + 1
 		}
 	}
-	if err := ledger.Register(repoURL, anchorRef, baseSHA, git.KindBaseBranch, rec.CanonicalAddress, epoch); err != nil {
+	if err := ledger.Register(repoURL, anchorRef, baseSHA, gitx.KindBaseBranch, rec.CanonicalAddress, epoch); err != nil {
 		return "", fmt.Errorf("register base anchor %q: %w", anchorRef, err)
 	}
 	st.Ledger = ledger.Snapshot()
@@ -4300,7 +4310,7 @@ func (a *RunActor) ensureBaseAnchorLocked(ctx context.Context, st *persistedRunS
 // resolveAnchorAuth maps a configured credential key onto the run-scoped resolved value using the
 // same ConfigManager path as resolveBranchBaseSHA and DeleteRun. With no key, no resolver, or an
 // unresolvable key it degrades to the raw AuthConfig, matching the rest of the actor.
-func (a *RunActor) resolveAnchorAuth(ctx context.Context, st *persistedRunState, auth git.AuthConfig) (git.AuthConfig, error) {
+func (a *RunActor) resolveAnchorAuth(ctx context.Context, st *persistedRunState, auth nibexecutor.AuthConfig) (nibexecutor.AuthConfig, error) {
 	var keys []string
 	if auth.TokenRef != nil {
 		keys = append(keys, *auth.TokenRef)
@@ -4408,7 +4418,10 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	var nodeOverride PersistedNodeOverride
 	hasNodeOverride := false
 	if override, ok := nodeOverrideForNode(st, rec); ok {
-		derived := applyNodeOverrideDerivation(plannedNode, rec, evalCtx, override)
+		derived, deriveErr := a.applyNodeOverrideDerivation(plannedNode, rec, evalCtx, override)
+		if deriveErr != nil {
+			return false, deriveErr
+		}
 		if err := overrideDiagnosticsError(rec.CanonicalAddress, derived.Diagnostics); err != nil {
 			return false, err
 		}
@@ -4474,7 +4487,7 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	rec.RepoURL = repoURL
 	rec.BasedSource = basedSource
 	rec.BaseSHA = baseSHA
-	rec.WorkBranch = git.WorkBranchName(st.RunID, rec.CanonicalAddress)
+	rec.WorkBranch = gitx.WorkBranchName(runBranchNamespaces, st.RunID, rec.CanonicalAddress)
 
 	sysPrompt, err := optionalCtyString(mat.SystemPrompt, rec.CanonicalAddress+".system_prompt")
 	if err != nil {
@@ -4517,7 +4530,7 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	// serialized_worker slice whose baseline came from a rolling chain: the worker's clone ref must
 	// be a Run-owned `sofa/base/...` branch, never a source ref the host may force-rewrite.
 	// Publishing it is a precondition of dispatching this node.
-	if _, anchorErr := a.ensureBaseAnchorLocked(ctx, st, rec, repoURL, git.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}, res); anchorErr != nil {
+	if _, anchorErr := a.ensureBaseAnchorLocked(ctx, st, rec, repoURL, nibexecutor.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}, res); anchorErr != nil {
 		return false, anchorErr
 	}
 	matJSON, matErr := json.Marshal(mat)
@@ -4546,7 +4559,7 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 			SensitiveVarValues:    sensitiveVarValues,
 			TokenRef:              tokenRef,
 			SSHKeyRef:             sshKeyRef,
-			Auth:                  git.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef},
+			Auth:                  nibexecutor.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef},
 			RepoURL:               repoURL,
 			BasedSource:           basedSource,
 			BaseAnchorRef:         dispatchBaseAnchorRef(rec),
@@ -4811,7 +4824,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 			rec.ErrorMessage = ""
 			if notice.Outcome != nil {
 				if notice.Outcome.WorkBranch != "" {
-					shared := git.WorkBranchName(st.RunID, rec.CanonicalAddress)
+					shared := gitx.WorkBranchName(runBranchNamespaces, st.RunID, rec.CanonicalAddress)
 					if notice.Outcome.WorkBranch == shared || strings.HasPrefix(notice.Outcome.WorkBranch, "sofa/work/") {
 						// Legacy/non-worker outcomes already report the shared ref; it stays the
 						// downstream branch and no candidate namespace applies.
@@ -4951,7 +4964,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 						cancelMerges = append(cancelMerges, cancelMergeAction{
 							repoURL:      dsRec.RepoURL,
 							targetBranch: dsRec.TargetBranch,
-							req: &merge.CancelByRunReq{
+							req: &mergeapi.CancelByRunReq{
 								RunID:         st.RunID,
 								MergeNodeAddr: dsRec.CanonicalAddress,
 								Reason:        "fallback:" + fbName,
@@ -5377,7 +5390,7 @@ func isFallbackAdvanceTarget(st *persistedRunState, targetNodeAddr string) bool 
 
 // OnMergeCandidateResult handles MergeActor candidate outcomes, single-source MergeReworkSource,
 // and max_reworks exhaustion.
-func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.MergeCandidateNotification) (*OnMergeCandidateResultResp, error) {
+func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *mergeapi.MergeCandidateNotification) (*OnMergeCandidateResultResp, error) {
 	if notice == nil {
 		return &OnMergeCandidateResultResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "notification is nil"}, nil
 	}
@@ -5425,7 +5438,7 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 	srcRec := st.Nodes[notice.SourceNodeAddr]
 	if notice.SourceEpoch > 0 && srcRec != nil && mergeCandidateEpoch(srcRec) > notice.SourceEpoch {
 		a.mu.Unlock()
-		accepted := notice.Result.Status == runner.MergeStatusReworkSource
+		accepted := notice.Result.Status == nibexecutor.MergeStatusReworkSource
 		return &OnMergeCandidateResultResp{Accepted: accepted, IgnoredStale: true, RunStatus: st.Status}, nil
 	}
 
@@ -5469,7 +5482,7 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 		return &OnMergeCandidateResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}, nil
 	}
 	if notice.SourceEpoch > 0 && srcRec != nil && mergeCandidateEpoch(srcRec) > notice.SourceEpoch {
-		accepted := notice.Result.Status == runner.MergeStatusReworkSource
+		accepted := notice.Result.Status == nibexecutor.MergeStatusReworkSource
 		a.mu.Unlock()
 		return &OnMergeCandidateResultResp{Accepted: accepted, IgnoredStale: true, RunStatus: st.Status}, nil
 	}
@@ -5536,7 +5549,7 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 		}
 		exhaustedBeforeResolution := prospective.IncrementReworkCount && reworkCount+1 > maxReworks
 		if !exhaustedBeforeResolution && targetSource == "" && newBaseSHA != "" {
-			derived, derr := merge.EffectiveTargetBranch(st.RunID, notice.MergeNodeAddr)
+			derived, derr := mergeapi.EffectiveTargetBranch(runBranchNamespaces, st.RunID, notice.MergeNodeAddr)
 			if derr != nil {
 				a.mu.Unlock()
 				return nil, derr
@@ -5760,7 +5773,7 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 			toCancel = append(toCancel, cancelMergeAction{
 				repoURL:      rec.RepoURL,
 				targetBranch: rec.TargetBranch,
-				req: &merge.CancelByRunReq{
+				req: &mergeapi.CancelByRunReq{
 					RunID:         st.RunID,
 					MergeNodeAddr: canon,
 					Reason:        "pause:force",
@@ -5859,7 +5872,7 @@ func (a *RunActor) pausingTickActionsLocked(st *persistedRunState) pausingTickAc
 			tick.forceMerges = append(tick.forceMerges, cancelMergeAction{
 				repoURL:      rec.RepoURL,
 				targetBranch: rec.TargetBranch,
-				req: &merge.CancelByRunReq{
+				req: &mergeapi.CancelByRunReq{
 					RunID:         st.RunID,
 					MergeNodeAddr: canon,
 					Reason:        "pause:grace_expired",
@@ -6238,7 +6251,7 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 				cancelMerges = append(cancelMerges, cancelMergeAction{
 					repoURL:      rec.RepoURL,
 					targetBranch: rec.TargetBranch,
-					req: &merge.CancelByRunReq{
+					req: &mergeapi.CancelByRunReq{
 						RunID:         st.RunID,
 						MergeNodeAddr: addr,
 						Reason:        "rerun:" + targetAddr,
@@ -6655,7 +6668,7 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 			toCancel = append(toCancel, cancelMergeAction{
 				repoURL:      rec.RepoURL,
 				targetBranch: rec.TargetBranch,
-				req: &merge.CancelByRunReq{
+				req: &mergeapi.CancelByRunReq{
 					RunID:         st.RunID,
 					MergeNodeAddr: canon,
 					Reason:        "delete_run",
@@ -6672,11 +6685,11 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 		}
 	}
 
-	sources := make([]git.SourceRef, 0, len(st.Sources))
+	sources := make([]gitx.SourceRef, 0, len(st.Sources))
 	for _, s := range st.Sources {
-		sources = append(sources, git.SourceRef{URL: s.URL, Branch: s.Branch})
+		sources = append(sources, gitx.SourceRef{URL: s.URL, Branch: s.Branch})
 	}
-	preserves := make([]git.PreserveRef, 0, len(st.EvaluatedPreserves))
+	preserves := make([]gitx.PreserveRef, 0, len(st.EvaluatedPreserves))
 	for _, p := range st.EvaluatedPreserves {
 		preserves = append(preserves, p)
 	}
@@ -6728,13 +6741,13 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 	}
 	status := st.Status
 	ledger, lErr := restoreLedger(st.Ledger)
-	var cleanupTargets []git.BranchTarget
+	var cleanupTargets []gitx.BranchTarget
 	if lErr == nil {
 		cleanupTargets = ledger.PlanCleanup(sources, preserves)
 	}
 	a.mu.Unlock()
 
-	var deletedBranches []git.BranchTarget
+	var deletedBranches []gitx.BranchTarget
 	for _, target := range cleanupTargets {
 		auth, keys := authRefsForRepo(sourceAuthByRepo, target.RepoURL)
 		resolvedAuth, err := a.resolveGitAuth(ctx, runID, ns, runOverrides, auth, keys)
@@ -6936,7 +6949,7 @@ func buildRunStateRespLocked(st *persistedRunState) *GetRunStateResp {
 		return sources[i].Address < sources[j].Address
 	})
 
-	preserves := make([]git.PreserveRef, 0, len(st.EvaluatedPreserves))
+	preserves := make([]gitx.PreserveRef, 0, len(st.EvaluatedPreserves))
 	for _, p := range st.EvaluatedPreserves {
 		preserves = append(preserves, p)
 	}
@@ -7077,8 +7090,8 @@ func cloneWirePathSteps(in [][]WirePathStep) [][]WirePathStep {
 	return out
 }
 
-func cloneLedgerSnapshot(in git.LedgerSnapshot) git.LedgerSnapshot {
-	return git.LedgerSnapshot{
+func cloneLedgerSnapshot(in gitx.LedgerSnapshot) gitx.LedgerSnapshot {
+	return gitx.LedgerSnapshot{
 		ProtectedSources: slices.Clone(in.ProtectedSources),
 		Entries:          slices.Clone(in.Entries),
 	}
@@ -7239,9 +7252,9 @@ func (a *RunActor) resolveGitAuth(
 	ctx context.Context,
 	runID, namespace string,
 	runOverrides map[string]string,
-	rawAuth git.AuthConfig,
+	rawAuth nibexecutor.AuthConfig,
 	keys []string,
-) (git.AuthConfig, error) {
+) (nibexecutor.AuthConfig, error) {
 	if len(keys) == 0 || a.opts.ConfigManager == nil {
 		return rawAuth, nil
 	}
@@ -7252,9 +7265,9 @@ func (a *RunActor) resolveGitAuth(
 		Keys:         keys,
 	})
 	if err != nil {
-		return git.AuthConfig{}, err
+		return nibexecutor.AuthConfig{}, err
 	}
-	out := git.AuthConfig{}
+	out := nibexecutor.AuthConfig{}
 	if rawAuth.TokenRef != nil {
 		if v, ok := resp.Values[*rawAuth.TokenRef]; ok {
 			out.TokenRef = &v
@@ -7289,14 +7302,14 @@ func (a *RunActor) tryResolveBranchBaseSHALocked(
 	}
 	// 1. Pinned source branches.
 	for _, s := range st.Sources {
-		if s.Branch == branch && (repoURL == "" || git.NormalizeRepoURL(s.URL) == git.NormalizeRepoURL(repoURL)) {
+		if s.Branch == branch && (repoURL == "" || gitx.NormalizeRepoURL(s.URL) == gitx.NormalizeRepoURL(repoURL)) {
 			return s.CommitSHA, false, nil
 		}
 	}
 	// 2. Completed upstream worker or merge nodes producing work_branch == branch.
 	for _, other := range st.Nodes {
 		if other.WorkBranch == branch && other.CommitSHA != "" &&
-			(repoURL == "" || other.RepoURL == "" || git.NormalizeRepoURL(other.RepoURL) == git.NormalizeRepoURL(repoURL)) {
+			(repoURL == "" || other.RepoURL == "" || gitx.NormalizeRepoURL(other.RepoURL) == gitx.NormalizeRepoURL(repoURL)) {
 			return other.CommitSHA, false, nil
 		}
 	}
@@ -7321,14 +7334,14 @@ func (a *RunActor) resolveBranchBaseSHA(
 ) (string, error) {
 	// 1. Pinned source branches.
 	for _, s := range st.Sources {
-		if s.Branch == branch && (repoURL == "" || git.NormalizeRepoURL(s.URL) == git.NormalizeRepoURL(repoURL)) {
+		if s.Branch == branch && (repoURL == "" || gitx.NormalizeRepoURL(s.URL) == gitx.NormalizeRepoURL(repoURL)) {
 			return s.CommitSHA, nil
 		}
 	}
 	// 2. Completed upstream worker or merge nodes producing work_branch == branch.
 	for _, rec := range st.Nodes {
 		if rec.WorkBranch == branch && rec.CommitSHA != "" &&
-			(repoURL == "" || rec.RepoURL == "" || git.NormalizeRepoURL(rec.RepoURL) == git.NormalizeRepoURL(repoURL)) {
+			(repoURL == "" || rec.RepoURL == "" || gitx.NormalizeRepoURL(rec.RepoURL) == gitx.NormalizeRepoURL(repoURL)) {
 			return rec.CommitSHA, nil
 		}
 	}
@@ -7379,7 +7392,7 @@ func (a *RunActor) evaluatePreservesRecursive(
 				if !unmarked.IsNull() && unmarked.IsWhollyKnown() && unmarked.Type().Equals(cty.String) {
 					branch := strings.TrimSpace(unmarked.AsString())
 					if branch != "" {
-						ref := git.PreserveRef{URL: urlStr, Branch: branch}
+						ref := gitx.PreserveRef{URL: urlStr, Branch: branch}
 						if prev, ok := st.EvaluatedPreserves[canon]; !ok || prev != ref {
 							st.EvaluatedPreserves[canon] = ref
 							if rec := st.Nodes[canon]; rec != nil {
@@ -7781,7 +7794,7 @@ func candidateBranchForSource(st *persistedRunState, rec *nodeStateRecord) strin
 		if epoch == 0 {
 			epoch = 1
 		}
-		return git.CandidateBranchName(st.RunID, rec.CanonicalAddress, epoch)
+		return gitx.CandidateBranchName(runBranchNamespaces, st.RunID, rec.CanonicalAddress, epoch)
 	}
 	return rec.WorkBranch
 }
@@ -8677,7 +8690,7 @@ func extractNodeResourceCatalog(
 	[]mcppkg.Config,
 	[]toolruntime.MCPResourceSpec,
 	map[string]plan.ToolSpec,
-	map[string]runner.ExternalToolEnvConfig,
+	map[string]nibexecutor.ExternalToolEnvConfig,
 	error,
 ) {
 	sandboxes := make(map[string]sandboxspec.SandboxConfig)
@@ -8685,7 +8698,7 @@ func extractNodeResourceCatalog(
 	providers := make(map[string]provider.Config)
 	var mcpServers []mcppkg.Config
 	var mcpResources []toolruntime.MCPResourceSpec
-	toolEnvs := make(map[string]runner.ExternalToolEnvConfig)
+	toolEnvs := make(map[string]nibexecutor.ExternalToolEnvConfig)
 
 	toolsMap := make(map[string]plan.ToolSpec)
 	if rootPlan != nil {
@@ -9134,17 +9147,17 @@ func resolveWorkerImports(st *persistedRunState, mat workerspec.Config) ([]artif
 	return reqs, nil
 }
 
-func buildSourceAuthMap(st *persistedRunState) map[string]git.AuthConfig {
-	out := make(map[string]git.AuthConfig, len(st.Sources))
+func buildSourceAuthMap(st *persistedRunState) map[string]nibexecutor.AuthConfig {
+	out := make(map[string]nibexecutor.AuthConfig, len(st.Sources))
 	for _, s := range st.Sources {
-		norm := git.NormalizeRepoURL(s.URL)
-		out[norm] = git.AuthConfig{TokenRef: s.TokenRef, SSHKeyRef: s.SSHKeyRef}
+		norm := gitx.NormalizeRepoURL(s.URL)
+		out[norm] = nibexecutor.AuthConfig{TokenRef: s.TokenRef, SSHKeyRef: s.SSHKeyRef}
 	}
 	return out
 }
 
-func authRefsForRepo(byRepo map[string]git.AuthConfig, repoURL string) (git.AuthConfig, []string) {
-	auth := byRepo[git.NormalizeRepoURL(repoURL)]
+func authRefsForRepo(byRepo map[string]nibexecutor.AuthConfig, repoURL string) (nibexecutor.AuthConfig, []string) {
+	auth := byRepo[gitx.NormalizeRepoURL(repoURL)]
 	var keys []string
 	if auth.TokenRef != nil {
 		keys = append(keys, *auth.TokenRef)
@@ -9156,9 +9169,9 @@ func authRefsForRepo(byRepo map[string]git.AuthConfig, repoURL string) (git.Auth
 }
 
 func findSourceCredentialRefs(st *persistedRunState, repoURL string) (*string, *string) {
-	norm := git.NormalizeRepoURL(repoURL)
+	norm := gitx.NormalizeRepoURL(repoURL)
 	for _, s := range st.Sources {
-		if norm == "" || git.NormalizeRepoURL(s.URL) == norm {
+		if norm == "" || gitx.NormalizeRepoURL(s.URL) == norm {
 			return s.TokenRef, s.SSHKeyRef
 		}
 	}
@@ -9405,17 +9418,17 @@ func optionalCtyString(val cty.Value, scope string) (string, error) {
 	return unmarked.AsString(), nil
 }
 
-func isMergeBranchRegisteredInLedger(snap git.LedgerSnapshot, repoURL, branch, ownerNode string, epoch uint64, baseSHA string) bool {
-	normRepo := git.NormalizeRepoURL(repoURL)
-	cleanBranch, err := git.NormalizeBranchName(branch)
+func isMergeBranchRegisteredInLedger(snap gitx.LedgerSnapshot, repoURL, branch, ownerNode string, epoch uint64, baseSHA string) bool {
+	normRepo := gitx.NormalizeRepoURL(repoURL)
+	cleanBranch, err := gitx.NormalizeBranchName(branch)
 	if err != nil {
 		return false
 	}
 	for _, entry := range snap.Entries {
 		if entry.Registered &&
-			git.NormalizeRepoURL(entry.RepoURL) == normRepo &&
+			gitx.NormalizeRepoURL(entry.RepoURL) == normRepo &&
 			entry.Branch == cleanBranch &&
-			entry.Kind == git.KindMergeBranch &&
+			entry.Kind == gitx.KindMergeBranch &&
 			entry.OwnerNode == ownerNode &&
 			entry.Epoch == epoch &&
 			entry.BaseSHA == baseSHA {
@@ -9425,8 +9438,8 @@ func isMergeBranchRegisteredInLedger(snap git.LedgerSnapshot, repoURL, branch, o
 	return false
 }
 
-func restoreLedger(snap git.LedgerSnapshot) (*git.Ledger, error) {
-	l := git.NewLedger()
+func restoreLedger(snap gitx.LedgerSnapshot) (*gitx.Ledger, error) {
+	l := gitx.NewLedger(runBranchNamespaces)
 	if err := l.Restore(snap); err != nil {
 		return nil, err
 	}
@@ -9711,7 +9724,7 @@ func routeTrapReworkLocked(
 				cancelMerges = append(cancelMerges, cancelMergeAction{
 					repoURL:      dsRec.RepoURL,
 					targetBranch: dsRec.TargetBranch,
-					req: &merge.CancelByRunReq{
+					req: &mergeapi.CancelByRunReq{
 						RunID:         st.RunID,
 						MergeNodeAddr: dsRec.CanonicalAddress,
 						Reason:        "trap-rework:" + rework.name,

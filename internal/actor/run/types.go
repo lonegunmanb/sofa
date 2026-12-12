@@ -11,16 +11,16 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/lonegunmanb/golden"
 	"github.com/lonegunmanb/sofa/internal/actor/config"
-	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/applyeval"
 	"github.com/lonegunmanb/sofa/internal/artifact"
-	"github.com/lonegunmanb/sofa/internal/diverge"
-	"github.com/lonegunmanb/sofa/internal/git"
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+	mergeapi "github.com/lonegunmanb/sofa/nib/actor/mergeapi"
+	"github.com/lonegunmanb/sofa/nib/gitx"
+	"github.com/lonegunmanb/sofa/nib/hcloverride"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
@@ -480,9 +480,9 @@ type StartRunReq struct {
 	SeededNodes map[string]SeededNodeSpec `json:"seeded_nodes,omitempty"`
 	// SeededArtifacts holds the artifacts already copied under runs/<new_run_id>/.
 	SeededArtifacts map[string]artifact.PublishedArtifact `json:"seeded_artifacts,omitempty"`
-	// SeededLedgerEntries restores the git.Ledger entries of the branch pointers the parent
+	// SeededLedgerEntries restores the gitx.Ledger entries of the branch pointers the parent
 	// Run's cleanup must never delete (sofa/base/<run>/... anchors and reused work branches).
-	SeededLedgerEntries []git.BranchEntry `json:"seeded_ledger_entries,omitempty"`
+	SeededLedgerEntries []gitx.BranchEntry `json:"seeded_ledger_entries,omitempty"`
 	// PinnedNodeBases locks the (BasedSource, BaseSHA) pair of the diverged start nodes so their
 	// first dispatch can never re-resolve a moving source ref.
 	PinnedNodeBases map[string]PinnedBaseSpec `json:"pinned_node_bases,omitempty"`
@@ -537,9 +537,9 @@ type PinnedBaseSpec struct {
 // from it, retained so a reload can re-derive the same dispatch config and so the audit trail
 // shows what actually ran.
 type PersistedNodeOverride struct {
-	OverlayHCL string               `json:"overlay_hcl"`
-	Mode       diverge.OverrideMode `json:"mode"`
-	MergedHCL  string               `json:"merged_hcl,omitempty"`
+	OverlayHCL string                   `json:"overlay_hcl"`
+	Mode       hcloverride.OverrideMode `json:"mode"`
+	MergedHCL  string                   `json:"merged_hcl,omitempty"`
 }
 
 // Clone returns a deep copy so the persisted map never aliases a caller's value.
@@ -547,10 +547,10 @@ func (o PersistedNodeOverride) Clone() PersistedNodeOverride { return o }
 
 // AvailableSymbols is the HCL completion symbol table offered by the node editor. It aliases the
 // diverge projection so the REST wire shape and the editor's expectation can never drift apart.
-type AvailableSymbols = diverge.AvailableSymbols
+type AvailableSymbols = hcloverride.AvailableSymbols
 
 // HclDiagnostic is one positional HCL validation diagnostic returned with a 422 response.
-type HclDiagnostic = diverge.Diagnostic
+type HclDiagnostic = hcloverride.Diagnostic
 
 // NodeHCLResponse is the `GET /api/v1/runs/{run_id}/nodes/{node_addr}/hcl` payload.
 type NodeHCLResponse struct {
@@ -620,15 +620,15 @@ type ReconcileResp struct {
 	ErrorMessage    string    `json:"error_message,omitempty"`
 }
 
-// RegisterManagedBranchReq matches node.RegisterManagedBranchReq and merge.RegisterManagedBranchReq.
+// RegisterManagedBranchReq matches node.RegisterManagedBranchReq and mergeapi.RegisterManagedBranchReq.
 type RegisterManagedBranchReq struct {
-	RunID    string         `json:"run_id"`
-	NodeAddr string         `json:"node_addr"`
-	Epoch    uint64         `json:"epoch"`
-	RepoURL  string         `json:"repo_url"`
-	Branch   string         `json:"branch"`
-	BaseSHA  string         `json:"base_sha"`
-	Kind     git.BranchKind `json:"kind"`
+	RunID    string          `json:"run_id"`
+	NodeAddr string          `json:"node_addr"`
+	Epoch    uint64          `json:"epoch"`
+	RepoURL  string          `json:"repo_url"`
+	Branch   string          `json:"branch"`
+	BaseSHA  string          `json:"base_sha"`
+	Kind     gitx.BranchKind `json:"kind"`
 }
 
 // RegisterManagedBranchResp carries lossless error metadata across Dapr InvokeMethod.
@@ -825,11 +825,11 @@ type DeleteRunReq struct {
 
 // DeleteRunResp reports cleanup results for DeleteRun.
 type DeleteRunResp struct {
-	Deleted         bool               `json:"deleted"`
-	DeletedBranches []git.BranchTarget `json:"deleted_branches,omitempty"`
-	Status          RunStatus          `json:"status"`
-	ErrorCode       string             `json:"error_code,omitempty"`
-	ErrorMessage    string             `json:"error_message,omitempty"`
+	Deleted         bool                `json:"deleted"`
+	DeletedBranches []gitx.BranchTarget `json:"deleted_branches,omitempty"`
+	Status          RunStatus           `json:"status"`
+	ErrorCode       string              `json:"error_code,omitempty"`
+	ErrorMessage    string              `json:"error_message,omitempty"`
 	// Warning reports a degraded acknowledgement: the delete is running but one supporting
 	// mechanism (such as the durable retry reminder) could not be armed. It is never an error
 	// because the requested cleanup is still in progress.
@@ -851,8 +851,8 @@ type GetRunStateResp struct {
 	Nodes        []NodeRunSummary               `json:"nodes,omitempty"`
 	Outputs      map[string]EvaluatedOutput     `json:"outputs,omitempty"`
 	Sources      []applyeval.SourceRuntimeState `json:"sources,omitempty"`
-	Preserves    []git.PreserveRef              `json:"preserves,omitempty"`
-	Ledger       git.LedgerSnapshot             `json:"ledger,omitempty"`
+	Preserves    []gitx.PreserveRef             `json:"preserves,omitempty"`
+	Ledger       gitx.LedgerSnapshot            `json:"ledger,omitempty"`
 	CreatedAt    time.Time                      `json:"created_at"`
 	UpdatedAt    time.Time                      `json:"updated_at"`
 	ErrorCode    string                         `json:"error_code,omitempty"`
@@ -1038,11 +1038,11 @@ func mapRunErrorCode(code, msg string) error {
 	case ErrCodeConflict:
 		return wrap(ErrRunConflict)
 	case ErrCodeProtectedSourceBranch:
-		return wrap(git.ErrProtectedSourceBranch)
+		return wrap(gitx.ErrProtectedSourceBranch)
 	case ErrCodeBranchOwnershipConflict:
-		return wrap(git.ErrBranchOwnershipConflict)
+		return wrap(gitx.ErrBranchOwnershipConflict)
 	case ErrCodeInvalidBaseSHA:
-		return wrap(git.ErrInvalidBaseSHA)
+		return wrap(gitx.ErrInvalidBaseSHA)
 	default:
 		if msg != "" {
 			return errors.New(msg)
@@ -1070,11 +1070,11 @@ type NodeController interface {
 
 // MergeController interacts with target-branch MergeActors.
 type MergeController interface {
-	EnqueueCandidate(ctx context.Context, repoURL, effectiveTargetBranch string, req *merge.EnqueueCandidateReq) (*merge.EnqueueCandidateResp, error)
-	CancelByRun(ctx context.Context, repoURL, effectiveTargetBranch string, req *merge.CancelByRunReq) (*merge.CancelByRunResp, error)
-	GetMergeState(ctx context.Context, repoURL, effectiveTargetBranch string) (*merge.GetMergeStateResp, error)
+	EnqueueCandidate(ctx context.Context, repoURL, effectiveTargetBranch string, req *mergeapi.EnqueueCandidateReq) (*mergeapi.EnqueueCandidateResp, error)
+	CancelByRun(ctx context.Context, repoURL, effectiveTargetBranch string, req *mergeapi.CancelByRunReq) (*mergeapi.CancelByRunResp, error)
+	GetMergeState(ctx context.Context, repoURL, effectiveTargetBranch string) (*mergeapi.GetMergeStateResp, error)
 	// Recover reconciles a cold MergeActor snapshot during Run startup reconciliation.
-	Recover(ctx context.Context, repoURL, effectiveTargetBranch string, req *merge.RecoverReq) (*merge.RecoverResp, error)
+	Recover(ctx context.Context, repoURL, effectiveTargetBranch string, req *mergeapi.RecoverReq) (*mergeapi.RecoverResp, error)
 }
 
 // OperatorIndex updates the global OperatorActor index on Run transitions and deletion.
@@ -1182,7 +1182,7 @@ type RunClientStub struct {
 	Reconcile              func(context.Context, *ReconcileReq) (*ReconcileResp, error)
 	RegisterManagedBranch  func(context.Context, *RegisterManagedBranchReq) (*RegisterManagedBranchResp, error)
 	OnNodeEvent            func(context.Context, *node.NodeEventNotification) (*OnNodeEventResp, error)
-	OnMergeCandidateResult func(context.Context, *merge.MergeCandidateNotification) (*OnMergeCandidateResultResp, error)
+	OnMergeCandidateResult func(context.Context, *mergeapi.MergeCandidateNotification) (*OnMergeCandidateResultResp, error)
 	PauseRun               func(context.Context, *PauseRunReq) (*PauseRunResp, error)
 	ResumeRun              func(context.Context, *ResumeRunReq) (*ResumeRunResp, error)
 	RerunNode              func(context.Context, *RerunNodeReq) (*RerunNodeResp, error)
@@ -1526,40 +1526,40 @@ func NewDaprMergeController(clientProvider func() daprclient.Client) MergeContro
 	return &daprMergeController{clientProvider: clientProvider}
 }
 
-func (m *daprMergeController) stub(repoURL, effectiveTargetBranch string) (*merge.ClientStub, error) {
+func (m *daprMergeController) client(repoURL, effectiveTargetBranch string) (*mergeapi.Client, error) {
 	c := m.clientProvider()
 	if c == nil {
 		return nil, errors.New("run: dapr client unavailable")
 	}
-	return merge.NewClientStubForTarget(repoURL, effectiveTargetBranch, c)
+	return mergeapi.NewClientForTarget(repoURL, effectiveTargetBranch, c)
 }
 
-func (m *daprMergeController) EnqueueCandidate(ctx context.Context, repoURL, effectiveTargetBranch string, req *merge.EnqueueCandidateReq) (*merge.EnqueueCandidateResp, error) {
-	stub, err := m.stub(repoURL, effectiveTargetBranch)
+func (m *daprMergeController) EnqueueCandidate(ctx context.Context, repoURL, effectiveTargetBranch string, req *mergeapi.EnqueueCandidateReq) (*mergeapi.EnqueueCandidateResp, error) {
+	stub, err := m.client(repoURL, effectiveTargetBranch)
 	if err != nil {
 		return nil, err
 	}
 	return stub.EnqueueCandidate(ctx, req)
 }
 
-func (m *daprMergeController) CancelByRun(ctx context.Context, repoURL, effectiveTargetBranch string, req *merge.CancelByRunReq) (*merge.CancelByRunResp, error) {
-	stub, err := m.stub(repoURL, effectiveTargetBranch)
+func (m *daprMergeController) CancelByRun(ctx context.Context, repoURL, effectiveTargetBranch string, req *mergeapi.CancelByRunReq) (*mergeapi.CancelByRunResp, error) {
+	stub, err := m.client(repoURL, effectiveTargetBranch)
 	if err != nil {
 		return nil, err
 	}
 	return stub.CancelByRun(ctx, req)
 }
 
-func (m *daprMergeController) GetMergeState(ctx context.Context, repoURL, effectiveTargetBranch string) (*merge.GetMergeStateResp, error) {
-	stub, err := m.stub(repoURL, effectiveTargetBranch)
+func (m *daprMergeController) GetMergeState(ctx context.Context, repoURL, effectiveTargetBranch string) (*mergeapi.GetMergeStateResp, error) {
+	stub, err := m.client(repoURL, effectiveTargetBranch)
 	if err != nil {
 		return nil, err
 	}
-	return stub.GetState(ctx, &merge.GetMergeStateReq{})
+	return stub.GetState(ctx, &mergeapi.GetMergeStateReq{})
 }
 
-func (m *daprMergeController) Recover(ctx context.Context, repoURL, effectiveTargetBranch string, req *merge.RecoverReq) (*merge.RecoverResp, error) {
-	stub, err := m.stub(repoURL, effectiveTargetBranch)
+func (m *daprMergeController) Recover(ctx context.Context, repoURL, effectiveTargetBranch string, req *mergeapi.RecoverReq) (*mergeapi.RecoverResp, error) {
+	stub, err := m.client(repoURL, effectiveTargetBranch)
 	if err != nil {
 		return nil, err
 	}

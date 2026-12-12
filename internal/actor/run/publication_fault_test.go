@@ -10,12 +10,13 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/sofaorchestrator"
 )
 
 func TestRunActor_RestartResumesPendingPublicationAndDuplicatesDoNotReleaseTwice(t *testing.T) {
 	t.Parallel()
 	h := newRunHarnessTunedWithDeps(t, "run-pub-restart-1", nil, func(opts *run.RunOptions) {
-		opts.PublicationFactory = run.NewPublicationControllerFactory(opts.GitAdapter)
+		opts.PublicationFactory = sofaorchestrator.NewPublicationControllerFactory(opts.GitAdapter)
 	})
 	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
 		"main.sofa.hcl": `
@@ -93,7 +94,7 @@ merge "integrate" {
 func TestRunActor_OldExecutionCannotReleaseAfterNewerConfirmation(t *testing.T) {
 	t.Parallel()
 	h := newRunHarnessTunedWithDeps(t, "run-pub-stale-1", nil, func(opts *run.RunOptions) {
-		opts.PublicationFactory = run.NewPublicationControllerFactory(opts.GitAdapter)
+		opts.PublicationFactory = sofaorchestrator.NewPublicationControllerFactory(opts.GitAdapter)
 	})
 	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
 		"main.sofa.hcl": `

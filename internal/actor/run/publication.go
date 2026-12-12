@@ -8,34 +8,46 @@ import (
 
 	"github.com/dapr/go-sdk/actor"
 
-	"github.com/lonegunmanb/sofa/internal/actor/gen/publication"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/git"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
+
+// ErrStalePublicationCandidate reports a publication request whose modeled
+// predecessor no longer matches the candidate the orchestrator holds.
+var ErrStalePublicationCandidate = errors.New("publication: stale candidate")
+
+// PublicationCandidate is one node version handed to the publication boundary.
+// It contains credential *key names* only, never resolved secret material.
+type PublicationCandidate struct {
+	RunID        string
+	Node         string
+	RepoURL      string
+	WorkBranch   string
+	CandidateSHA string
+	BaseSHA      string
+	Epoch        uint64
+	Auth         nibexecutor.AuthConfig
+}
+
+// PublicationResult reports the outcome of one publication attempt.
+type PublicationResult struct {
+	Confirmed          bool
+	ConfirmedSHA       string
+	MergeReleased      bool
+	DownstreamReleased bool
+	Stale              bool
+}
 
 // PublicationController is the narrow production boundary RunActor uses to
 // drive one node's generated Publication state machine.
 type PublicationController interface {
-	Ensure(ctx context.Context, cand publication.Candidate) (publication.Result, error)
+	Ensure(ctx context.Context, cand PublicationCandidate) (PublicationResult, error)
 }
 
 // PublicationControllerFactory constructs a controller bound to one scoped
 // state-manager prefix. RunActor supplies its own state manager so publication
 // state survives an actor restart with the Run.
 type PublicationControllerFactory func(sm actor.StateManagerContext, scope string) (PublicationController, error)
-
-// NewPublicationControllerFactory wires the production adapter to one Git
-// boundary. The worker pushes its squashed work branch before reporting
-// success, so the controller verifies the remote instead of pushing again.
-func NewPublicationControllerFactory(gitAdapter git.Adapter) PublicationControllerFactory {
-	return func(sm actor.StateManagerContext, scope string) (PublicationController, error) {
-		return publication.NewController(publication.ControllerOptions{
-			Git:          gitAdapter,
-			StateManager: publication.ScopedStateManager(sm, scope),
-			ActorID:      "n1",
-		})
-	}
-}
 
 // publicationPendingRecord is the durable request used to retry a publication
 // after a crash or an unreadable remote. It contains credential *key names*
@@ -160,9 +172,9 @@ func (a *RunActor) advancePendingPublications(ctx context.Context) {
 		}
 
 		ctrl, ferr := a.opts.PublicationFactory(sm, "publication:"+addr)
-		var res publication.Result
+		var res PublicationResult
 		if ferr == nil {
-			res, ferr = ctrl.Ensure(ctx, publication.Candidate{
+			res, ferr = ctrl.Ensure(ctx, PublicationCandidate{
 				RunID:        st.RunID,
 				Node:         addr,
 				RepoURL:      pending.RepoURL,
@@ -170,7 +182,7 @@ func (a *RunActor) advancePendingPublications(ctx context.Context) {
 				CandidateSHA: pending.CandidateSHA,
 				BaseSHA:      pending.BaseSHA,
 				Epoch:        pending.Epoch,
-				Auth:         git.AuthConfig{TokenRef: pending.TokenRef, SSHKeyRef: pending.SSHKeyRef},
+				Auth:         nibexecutor.AuthConfig{TokenRef: pending.TokenRef, SSHKeyRef: pending.SSHKeyRef},
 			})
 		}
 
@@ -185,7 +197,7 @@ func (a *RunActor) advancePendingPublications(ctx context.Context) {
 		if rec != nil && rec.PublicationPending != nil &&
 			rec.PublicationPending.CandidateSHA == pending.CandidateSHA {
 			switch {
-			case ferr != nil && errors.Is(ferr, publication.ErrStaleCandidate):
+			case ferr != nil && errors.Is(ferr, ErrStalePublicationCandidate):
 				if rec.CommitSHA != pending.CandidateSHA {
 					rec.PublicationPending = nil
 					changed = true

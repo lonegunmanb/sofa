@@ -30,6 +30,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
+	"github.com/lonegunmanb/sofa/internal/sofaorchestrator"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
@@ -1226,6 +1227,7 @@ func newRunHarnessTunedWithDeps(t *testing.T, runID string, deps *sharedRunDeps,
 		ProcessLister:     procLister,
 		ActionDispatcher:  actionDisp,
 		Clock:             clock.Now,
+		Hooks:             sofaorchestrator.SofaRunHooks{},
 	}
 	if tune != nil {
 		tune(&runOpts)
@@ -1283,6 +1285,7 @@ func (h *runHarness) rebuildColdRunActor(t *testing.T) {
 		SlotManager:        h.slotMgr,
 		Clock:              h.clock.Now,
 		PublicationFactory: h.publicationFactory,
+		Hooks:              sofaorchestrator.SofaRunHooks{},
 	})
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
@@ -1323,6 +1326,7 @@ func (h *runHarness) useDaprRelayMode(t *testing.T) {
 		ActionDispatcher:   h.actionDisp,
 		Clock:              h.clock.Now,
 		PublicationFactory: h.publicationFactory,
+		Hooks:              sofaorchestrator.SofaRunHooks{},
 	})
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
@@ -5039,6 +5043,7 @@ func (h *runHarness) rebindGitAdapter(t *testing.T, adapter git.Adapter) {
 		ActionDispatcher:   h.actionDisp,
 		Clock:              h.clock.Now,
 		PublicationFactory: h.publicationFactory,
+		Hooks:              sofaorchestrator.SofaRunHooks{},
 	})
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
