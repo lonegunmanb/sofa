@@ -17,11 +17,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
-	"github.com/lonegunmanb/sofa/internal/actor/node"
-	run "github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
+	run "github.com/lonegunmanb/sofa/nib/actor/run"
 )
 
 const runEventsRoots = `

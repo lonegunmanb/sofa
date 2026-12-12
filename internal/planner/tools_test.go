@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/golden"
-	toolspec "github.com/lonegunmanb/sofa/internal/tool/spec"
+	toolspec "github.com/lonegunmanb/sofa/nib/tool/spec"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
 )

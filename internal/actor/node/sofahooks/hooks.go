@@ -10,11 +10,11 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/git"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	"github.com/zclconf/go-cty/cty"
 )
 

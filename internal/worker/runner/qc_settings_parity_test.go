@@ -9,12 +9,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
 
-	"github.com/lonegunmanb/sofa/internal/blob"
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
-	"github.com/lonegunmanb/sofa/internal/provider"
 	"github.com/lonegunmanb/sofa/internal/session"
 	runner "github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/provider"
 )
 
 // parityProviders extends the shared catalog with a second provider so an explicit QC

@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/golden"
-	providerpkg "github.com/lonegunmanb/sofa/internal/provider"
+	providerpkg "github.com/lonegunmanb/sofa/nib/provider"
 	"github.com/stretchr/testify/require"
 )
 

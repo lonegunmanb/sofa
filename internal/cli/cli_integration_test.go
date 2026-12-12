@@ -21,7 +21,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/cli"
 	"github.com/lonegunmanb/sofa/internal/git"
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

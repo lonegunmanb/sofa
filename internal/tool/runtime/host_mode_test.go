@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/plan"
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
-	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
+	"github.com/lonegunmanb/sofa/nib/plan"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"

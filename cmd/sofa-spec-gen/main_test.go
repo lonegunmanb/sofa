@@ -10,8 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/specgen"
 	"github.com/lonegunmanb/sofa/internal/tlcrunner"
+	"github.com/lonegunmanb/sofa/nib/specgen"
 )
 
 // validSupportSource is what a production package hand-writes next to the
@@ -20,7 +20,7 @@ import (
 // against it is the only way to prove the CLI wrote well-typed Go.
 const validSupportSource = `package valid
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 type Lease struct {
 	TicketID string

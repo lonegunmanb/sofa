@@ -3,7 +3,7 @@
 // three-index slice and container primitives nested inside control flow.
 package validirroundtrip
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=RoundActor type=RoundActor package=validirroundtrip domain_type=RoundDomain
 

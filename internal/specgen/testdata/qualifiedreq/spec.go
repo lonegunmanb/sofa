@@ -6,8 +6,8 @@
 package qualifiedreq
 
 import (
-	regtypes "github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/actorspec"
+	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actorspec"
 )
 
 //sofa:actor name=QualifiedReq type=QualifiedReqActor package=qualifiedreq domain_type=QualifiedReqDomain

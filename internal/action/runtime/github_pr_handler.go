@@ -12,9 +12,9 @@ import (
 	"unicode/utf8"
 
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
-	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/git"
 	specpkg "github.com/lonegunmanb/sofa/internal/spec"
+	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/zclconf/go-cty/cty"
 )
 

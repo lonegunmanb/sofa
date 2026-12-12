@@ -5,7 +5,7 @@
 // Live_TryDispatchProgress as violated.
 package tlamin_nowake
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=SlotActor type=SlotActor package=tlamin domain_type=SlotDomain
 //tla:model_set Tickets = {t1, t2}

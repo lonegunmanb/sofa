@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1420,7 +1420,7 @@ func TestPodmanEngineStartNodeContainerDualRoleMounts(t *testing.T) {
 	assertFlagPair(t, args, "--name", spec.ContainerName)
 	assertFlagPair(t, args, "--entrypoint", "/bin/sh")
 	// The blocking PID 1 keeps the container alive between rounds and exits on TERM/INT.
-	require.Equal(t, []string{"-c", runtime.NodeContainerBlockingScriptForTest()}, args[len(args)-2:])
+	require.Equal(t, []string{"-c", runtime.NodeContainerBlockingScriptBody()}, args[len(args)-2:])
 	assert.Equal(t, "alpine:latest", args[len(args)-3])
 
 	mounts := collectFlagValues(args, "-v")
@@ -1595,7 +1595,7 @@ func TestNodeReapScriptKillsEverythingButPidOneAndSelf(t *testing.T) {
 
 	// The fixture is created by the same shell process that sources the reaper, so the reaper's own
 	// PID ($self) is present in the tree and must survive.
-	script := runtime.NodeReapScriptForTest(procRoot, killScript)
+	script := runtime.NodeReapScript(procRoot, killScript)
 	scriptPath := filepath.Join(t.TempDir(), "reap.sh")
 	require.NoError(t, os.WriteFile(scriptPath, []byte(script), 0o644))
 	wrapper := `mkdir -p "$1/$$" && printf '%s (wrapper) S 1 1 1 0 -1 4194560\n' "$$" > "$1/$$/stat" && shift && . "$1"`

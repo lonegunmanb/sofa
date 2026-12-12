@@ -11,9 +11,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/nib/blob"
 )
 
 // LocalNodeStateStoreOptions configures a LocalNodeStateStore.

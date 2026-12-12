@@ -9,11 +9,11 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git"
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
 	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 )
 
 // previousEpochRefDirName is the stable host directory a successful extraction is renamed to. In

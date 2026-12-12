@@ -3,11 +3,10 @@ package spec_test
 import (
 	"testing"
 
+	"github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 )
 
 const testGiB = 1024 * 1024 * 1024

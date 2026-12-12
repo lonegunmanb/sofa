@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/variableschema"
+	"github.com/lonegunmanb/sofa/nib/variableschema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

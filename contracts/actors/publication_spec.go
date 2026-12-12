@@ -71,7 +71,7 @@ package actors
 import (
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/actorspec"
+	"github.com/lonegunmanb/sofa/nib/actorspec"
 )
 
 //sofa:actor name=Publication type=PublicationActor package=publication domain_type=PublicationDomain constructor=manual

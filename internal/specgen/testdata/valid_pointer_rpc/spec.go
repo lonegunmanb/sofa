@@ -2,7 +2,7 @@
 // req/resp bindings plus the coalesced_resp and retry_reminder directives.
 package validpointerrpc
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=DispatchActor type=DispatchActor package=validpointerrpc domain_type=DispatchDomain
 //tla:bound MaxQueue = 4

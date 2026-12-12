@@ -41,8 +41,8 @@ func TestGenerateGo_ModuleImportOverrides(t *testing.T) {
 	}
 	legacyBody := actorFile(legacy)
 	for _, want := range []string{
-		`"github.com/lonegunmanb/sofa/internal/actorrt"`,
-		`"github.com/lonegunmanb/sofa/internal/protocol"`,
+		`"github.com/lonegunmanb/sofa/nib/actorrt"`,
+		`"github.com/lonegunmanb/sofa/nib/protocol"`,
 	} {
 		if !strings.Contains(legacyBody, want) {
 			t.Fatalf("default generation must keep the legacy import %s:\n%s", want, legacyBody)

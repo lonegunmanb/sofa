@@ -4,7 +4,7 @@
 // checked for ordering.
 package invalidrenamedparams
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=RenamedActor type=RenamedActor package=invalidrenamedparams domain_type=RenamedDomain
 

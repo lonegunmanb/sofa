@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/specgen"
+	"github.com/lonegunmanb/sofa/nib/specgen"
 )
 
 // renderActorModule regenerates the single-actor TLA+ module for one shipped

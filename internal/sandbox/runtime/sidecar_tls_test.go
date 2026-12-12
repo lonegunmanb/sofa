@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/stretchr/testify/require"
 )
 

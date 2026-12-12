@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/specgen"
+	"github.com/lonegunmanb/sofa/nib/specgen"
 )
 
 // TestGenTLA_QualifiedRequestStruct proves the TLA+ backend resolves the field
