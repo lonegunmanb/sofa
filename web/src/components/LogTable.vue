@@ -44,7 +44,7 @@ const visibleLines = computed<FormattedLogLine[]>(() => {
 })
 
 function clampVisibleCount(total: number) {
-  const floor = Math.max(props.windowSize, EXPAND_STEP * 0)
+  const floor = Math.max(props.windowSize, 0)
   const target = visibleCount.value === 0 ? props.windowSize : visibleCount.value
   visibleCount.value = Math.min(Math.max(target, Math.min(floor, total)), Math.max(total, 0))
 }

@@ -4,7 +4,6 @@ import { nextTick } from 'vue'
 import DecisionCardItem from './DecisionCardItem.vue'
 import type {
   DecisionCard,
-  DecisionContextSnapshot,
   DecisionQuestion,
   RespondDecisionPayload,
   TrapOption

@@ -399,8 +399,9 @@ describe('pending WAITING_HUMAN contract (real client, HTTP-boundary)', () => {
       (call) => String(call[0]) === '/api/v1/decisions/dec-1/respond'
     )
     expect(respondCall).toBeTruthy()
-    expect((respondCall?.[1] as RequestInit).method).toBe('POST')
-    expect(JSON.parse(String((respondCall?.[1] as RequestInit).body))).toEqual({
+    const respondInit = respondCall?.[1] as RequestInit | undefined
+    expect(respondInit?.method).toBe('POST')
+    expect(JSON.parse(String(respondInit?.body))).toEqual({
       run_id: 'run-1',
       node_addr: 'worker.a',
       selected_option: 'approve',
@@ -441,7 +442,8 @@ describe('pending WAITING_HUMAN contract (real client, HTTP-boundary)', () => {
     const respondCall = fetchMock.mock.calls.find((call) =>
       String(call[0]).startsWith('/api/v1/decisions/dec-1/respond')
     )
-    expect(JSON.parse(String((respondCall?.[1] as RequestInit).body))).toEqual({
+    const respondInit = respondCall?.[1] as RequestInit | undefined
+    expect(JSON.parse(String(respondInit?.body))).toEqual({
       run_id: 'run-1',
       node_addr: 'worker.a',
       selected_option: 'rework',
