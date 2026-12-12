@@ -43,6 +43,34 @@ type RunHooks interface {
 	EvalDynamicExpansion(ctx context.Context, req DynamicExpansionRequest) (DynamicExpansionResult, error)
 	// EvalAfterConfig evaluates one `after` step or poll-trap configuration at dispatch time.
 	EvalAfterConfig(ctx context.Context, req AfterConfigRequest) (AfterConfigResult, error)
+	// BuildEvalContext projects the completed runtime state into one Apply-time HCL context.
+	BuildEvalContext(ctx context.Context, req BuildEvalContextRequest) (*hcl.EvalContext, error)
+	// EvalReadyWorker materializes one ready worker declaration.
+	EvalReadyWorker(ctx context.Context, req EvalWorkerRequest) (WorkerConfig, error)
+	// EvalDynamicWorkerList expands one dynamic_worker declaration.
+	EvalDynamicWorkerList(ctx context.Context, req EvalDynamicWorkerRequest) ([]DynamicWorkerItem, error)
+	// EvalSerializedWorker materializes one serialized_worker declaration.
+	EvalSerializedWorker(ctx context.Context, req EvalSerializedWorkerRequest) (SerializedWorkerEval, error)
+	// EvalSerializedWorkerSlice materializes one ready serialized slice.
+	EvalSerializedWorkerSlice(ctx context.Context, req EvalSerializedWorkerSliceRequest) (WorkerConfig, bool, error)
+	// EvalMergeBase materializes one merge declaration.
+	EvalMergeBase(ctx context.Context, req EvalMergeRequest) (MergePolicy, error)
+	// EvalModuleInputs evaluates one child module's runtime inputs.
+	EvalModuleInputs(ctx context.Context, req EvalModuleRequest) (BoundModule, error)
+	// EvalPlanOutputs evaluates the outputs of a plan in one scope.
+	EvalPlanOutputs(ctx context.Context, req EvalPlanOutputsRequest) (map[string]cty.Value, error)
+	// EvalAfterChain resolves one host's ordered after chain.
+	EvalAfterChain(ctx context.Context, req EvalAfterChainRequest) ([]AfterStepSpec, error)
+	// EvalAfterStepConfig evaluates one after step's configuration.
+	EvalAfterStepConfig(ctx context.Context, req EvalAfterStepRequest) (cty.Value, error)
+	// EvalAfterActionTolerations evaluates one action step's dynamic tolerations.
+	EvalAfterActionTolerations(ctx context.Context, req EvalAfterStepRequest) ([]string, error)
+	// EvalPollTrapConfig evaluates one polling trap's configuration.
+	EvalPollTrapConfig(ctx context.Context, req EvalPollTrapRequest) (TrapConfig, error)
+	// EvalPollTrapTolerations evaluates one polling trap's dynamic tolerations.
+	EvalPollTrapTolerations(ctx context.Context, req EvalPollTrapRequest) ([]string, error)
+	// OverrideEffectiveEnvKeys recomputes the credential set of an overridden worker.
+	OverrideEffectiveEnvKeys(ctx context.Context, req EffectiveEnvKeysRequest) []string
 	// HandleDomainCallback lets the host consume a callback it owns before the orchestrator's
 	// built-in protocol transition runs. handled=false keeps the built-in behaviour.
 	HandleDomainCallback(ctx context.Context, req DomainCallbackRequest) (DomainCallbackResult, error)
@@ -214,6 +242,76 @@ func (NoopRunHooks) EvalAfterConfig(context.Context, AfterConfigRequest) (AfterC
 // HandleDomainCallback keeps the orchestrator's built-in protocol transition.
 func (NoopRunHooks) HandleDomainCallback(context.Context, DomainCallbackRequest) (DomainCallbackResult, error) {
 	return DomainCallbackResult{}, nil
+}
+
+// BuildEvalContext reports that no evaluator is configured.
+func (NoopRunHooks) BuildEvalContext(context.Context, BuildEvalContextRequest) (*hcl.EvalContext, error) {
+	return nil, errNoEvaluator
+}
+
+// EvalReadyWorker reports that no evaluator is configured.
+func (NoopRunHooks) EvalReadyWorker(context.Context, EvalWorkerRequest) (WorkerConfig, error) {
+	return WorkerConfig{}, errNoEvaluator
+}
+
+// EvalDynamicWorkerList reports that no evaluator is configured.
+func (NoopRunHooks) EvalDynamicWorkerList(context.Context, EvalDynamicWorkerRequest) ([]DynamicWorkerItem, error) {
+	return nil, errNoEvaluator
+}
+
+// EvalSerializedWorker reports that no evaluator is configured.
+func (NoopRunHooks) EvalSerializedWorker(context.Context, EvalSerializedWorkerRequest) (SerializedWorkerEval, error) {
+	return SerializedWorkerEval{}, errNoEvaluator
+}
+
+// EvalSerializedWorkerSlice reports that no evaluator is configured.
+func (NoopRunHooks) EvalSerializedWorkerSlice(context.Context, EvalSerializedWorkerSliceRequest) (WorkerConfig, bool, error) {
+	return WorkerConfig{}, false, errNoEvaluator
+}
+
+// EvalMergeBase reports that no evaluator is configured.
+func (NoopRunHooks) EvalMergeBase(context.Context, EvalMergeRequest) (MergePolicy, error) {
+	return MergePolicy{}, errNoEvaluator
+}
+
+// EvalModuleInputs reports that no evaluator is configured.
+func (NoopRunHooks) EvalModuleInputs(context.Context, EvalModuleRequest) (BoundModule, error) {
+	return BoundModule{}, errNoEvaluator
+}
+
+// EvalPlanOutputs reports that no evaluator is configured.
+func (NoopRunHooks) EvalPlanOutputs(context.Context, EvalPlanOutputsRequest) (map[string]cty.Value, error) {
+	return nil, errNoEvaluator
+}
+
+// EvalAfterChain reports that no evaluator is configured.
+func (NoopRunHooks) EvalAfterChain(context.Context, EvalAfterChainRequest) ([]AfterStepSpec, error) {
+	return nil, errNoEvaluator
+}
+
+// EvalAfterStepConfig reports that no evaluator is configured.
+func (NoopRunHooks) EvalAfterStepConfig(context.Context, EvalAfterStepRequest) (cty.Value, error) {
+	return cty.NilVal, errNoEvaluator
+}
+
+// EvalAfterActionTolerations reports that no evaluator is configured.
+func (NoopRunHooks) EvalAfterActionTolerations(context.Context, EvalAfterStepRequest) ([]string, error) {
+	return nil, errNoEvaluator
+}
+
+// EvalPollTrapConfig reports that no evaluator is configured.
+func (NoopRunHooks) EvalPollTrapConfig(context.Context, EvalPollTrapRequest) (TrapConfig, error) {
+	return TrapConfig{}, errNoEvaluator
+}
+
+// EvalPollTrapTolerations reports that no evaluator is configured.
+func (NoopRunHooks) EvalPollTrapTolerations(context.Context, EvalPollTrapRequest) ([]string, error) {
+	return nil, errNoEvaluator
+}
+
+// OverrideEffectiveEnvKeys keeps the plan-derived credential set.
+func (NoopRunHooks) OverrideEffectiveEnvKeys(context.Context, EffectiveEnvKeysRequest) []string {
+	return nil
 }
 
 // runHooks returns the host seam of this actor, defaulting to the behaviour-preserving no-op.
