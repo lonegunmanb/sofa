@@ -6,7 +6,7 @@ import (
 	"regexp"
 	"strings"
 
-	specpkg "github.com/lonegunmanb/sofa/internal/spec"
+	specpkg "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
 )

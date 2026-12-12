@@ -3,7 +3,7 @@ package provider
 import (
 	"testing"
 
-	specpkg "github.com/lonegunmanb/sofa/internal/spec"
+	specpkg "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
 )

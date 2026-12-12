@@ -12,9 +12,8 @@ import (
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/lonegunmanb/golden"
+	"github.com/lonegunmanb/sofa/nib/brand"
 )
-
-const sofaConfigSuffix = ".sofa.hcl"
 
 type SourceFile struct {
 	Path   string
@@ -29,6 +28,13 @@ type Loaded struct {
 // LoadDirectoryContext loads all direct *.sofa.hcl files in deterministic
 // order and converts valid declarations to golden blocks.
 func LoadDirectoryContext(ctx context.Context, directory string) (Loaded, hcl.Diagnostics, error) {
+	return LoadDirectoryContextWithBrand(ctx, directory, brand.DefaultSofa())
+}
+
+// LoadDirectoryContextWithBrand loads all direct *.<app-name>.hcl files for the
+// product described by cfg in deterministic order and converts valid
+// declarations to golden blocks.
+func LoadDirectoryContextWithBrand(ctx context.Context, directory string, cfg brand.Config) (Loaded, hcl.Diagnostics, error) {
 	var loaded Loaded
 	if ctx == nil {
 		ctx = context.Background()
@@ -36,6 +42,8 @@ func LoadDirectoryContext(ctx context.Context, directory string) (Loaded, hcl.Di
 	if err := ctx.Err(); err != nil {
 		return loaded, nil, err
 	}
+	cfg = cfg.WithDefaults()
+	configSuffix := "." + cfg.AppName + ".hcl"
 
 	absoluteDir, err := filepath.Abs(directory)
 	if err != nil {
@@ -64,7 +72,7 @@ func LoadDirectoryContext(ctx context.Context, directory string) (Loaded, hcl.Di
 		if err := ctx.Err(); err != nil {
 			return loaded, nil, err
 		}
-		if !strings.HasSuffix(entry.Name(), sofaConfigSuffix) {
+		if !strings.HasSuffix(entry.Name(), configSuffix) {
 			continue
 		}
 		entryInfo, err := entry.Info()
@@ -83,7 +91,7 @@ func LoadDirectoryContext(ctx context.Context, directory string) (Loaded, hcl.Di
 		sourceFiles = append(sourceFiles, SourceFile{Path: path, Source: source})
 	}
 	if len(sourceFiles) == 0 {
-		return loaded, nil, fmt.Errorf("no .sofa.hcl files found in %s", absoluteDir)
+		return loaded, nil, fmt.Errorf("no %s files found in %s", configSuffix, absoluteDir)
 	}
 	loaded.Files = sourceFiles
 
@@ -130,7 +138,7 @@ func LoadDirectoryContext(ctx context.Context, directory string) (Loaded, hcl.Di
 			diags = append(diags, &hcl.Diagnostic{
 				Severity: hcl.DiagError,
 				Summary:  "Top-level attributes are not allowed",
-				Detail:   fmt.Sprintf("Only top-level blocks are allowed in sofa configuration files; move %q into a block.", name),
+				Detail:   fmt.Sprintf("Only top-level blocks are allowed in %s configuration files; move %q into a block.", cfg.AppName, name),
 				Subject:  attribute.NameRange.Ptr(),
 			})
 		}

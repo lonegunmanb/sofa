@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/golden"
+	"github.com/lonegunmanb/sofa/nib/brand"
 	"github.com/stretchr/testify/require"
 )
 
@@ -136,6 +137,30 @@ func TestLoadDirectoryContextIsDeterministic(t *testing.T) {
 		require.Equal(t, first.Files, next.Files)
 		require.Equal(t, blockNames(first.Blocks), blockNames(next.Blocks))
 	}
+}
+
+func TestLoadDirectoryContextWithBrandUsesAppNameSuffix(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "main.r42.hcl"), `variable "r42_var" { type = string }`)
+	writeTestFile(t, filepath.Join(dir, "ignored.sofa.hcl"), `variable "sofa_var" { type = string }`)
+
+	loaded, diags, err := LoadDirectoryContextWithBrand(context.Background(), dir, brand.Config{
+		AppName:      "r42",
+		EnvVarPrefix: "R42_VAR_",
+	})
+	require.NoError(t, err)
+	require.False(t, diags.HasErrors(), diags.Error())
+	require.Len(t, loaded.Files, 1)
+	require.True(t, strings.HasSuffix(loaded.Files[0].Path, "main.r42.hcl"))
+	require.Equal(t, []string{"variable:r42_var"}, blockNames(loaded.Blocks))
+}
+
+func TestLoadDirectoryContextDefaultKeepsSofaSuffix(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "main.r42.hcl"), `variable "r42_var" { type = string }`)
+
+	_, _, err := LoadDirectoryContext(context.Background(), dir)
+	require.ErrorContains(t, err, "no .sofa.hcl files found")
 }
 
 func writeTestFile(t *testing.T, path, content string) {

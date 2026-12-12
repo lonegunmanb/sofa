@@ -6,7 +6,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
-	mcppkg "github.com/lonegunmanb/sofa/internal/mcp"
+	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
 )

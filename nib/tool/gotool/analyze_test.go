@@ -3,7 +3,7 @@ package gotool_test
 import (
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/tool/gotool"
+	"github.com/lonegunmanb/sofa/nib/tool/gotool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
