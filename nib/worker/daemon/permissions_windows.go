@@ -5,8 +5,9 @@ package daemon
 import (
 	"fmt"
 
-	"golang.org/x/sys/windows"
 	"os"
+
+	"golang.org/x/sys/windows"
 )
 
 func restrictLogFile(path string, _ *os.File) error {

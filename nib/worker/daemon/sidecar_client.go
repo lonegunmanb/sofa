@@ -6,8 +6,9 @@ import (
 	"errors"
 	"fmt"
 
-	daprclient "github.com/dapr/go-sdk/client"
 	"strings"
+
+	daprclient "github.com/dapr/go-sdk/client"
 )
 
 // Sidecar service invocation method names served by the worker daemon.

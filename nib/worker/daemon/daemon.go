@@ -30,8 +30,6 @@ import (
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/session"
 
-	"github.com/zclconf/go-cty/cty"
-	"golang.org/x/sync/singleflight"
 	"io"
 	"maps"
 	"net/http"
@@ -46,6 +44,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/zclconf/go-cty/cty"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
