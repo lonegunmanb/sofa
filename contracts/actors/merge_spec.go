@@ -29,7 +29,7 @@ package actors
 import (
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/actorspec"
+	"github.com/lonegunmanb/sofa/nib/actorspec"
 )
 
 //sofa:actor name=Merge type=MergeActor package=merge domain_type=MergeDomain constructor=manual
