@@ -47,6 +47,9 @@ func seedAllFixtures(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, n
 		return err
 	}
 
+	if err := seedStage12Run(ctx, b, blobs, now); err != nil {
+		return err
+	}
 	if err := seedInteractiveRun(ctx, b, blobs, planMeta.Key, planMeta.SHA256, now); err != nil {
 		return err
 	}

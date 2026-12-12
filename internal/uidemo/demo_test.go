@@ -111,16 +111,17 @@ func TestDemoServerPresetRunsAndDAGInvariants(t *testing.T) {
 	_ = rootResp.Body.Close()
 	assert.Equal(t, http.StatusOK, rootResp.StatusCode)
 
-	// ListRuns returns at least 4 preset runs.
+	// ListRuns returns at least 5 preset runs.
 	listResp := getJSON[struct {
 		Runs []run.RunSummary `json:"runs"`
 	}](t, baseURL+"/api/v1/runs")
-	require.GreaterOrEqual(t, len(listResp.Runs), 4)
+	require.GreaterOrEqual(t, len(listResp.Runs), 5)
 
 	runIDs := map[string]bool{}
 	for _, r := range listResp.Runs {
 		runIDs[r.RunID] = true
 	}
+	assert.True(t, runIDs[uidemo.RunIDStage12])
 	assert.True(t, runIDs[uidemo.RunIDComplex])
 	assert.True(t, runIDs[uidemo.RunIDScale])
 	assert.True(t, runIDs[uidemo.RunIDInteractive])
@@ -385,4 +386,101 @@ func TestDemoServerInteractiveMutationsAndWebSocketEvents(t *testing.T) {
 		Summary run.NodeRunSummary `json:"summary"`
 	}](t, baseURL+"/api/v1/runs/"+uidemo.RunIDInteractive+"/nodes/"+b64Node(uidemo.InteractiveRunningNode))
 	assert.GreaterOrEqual(t, nodeAfter.Summary.CurrentEpoch, uint64(3))
+}
+
+func TestDemoServerStage12MidExecutionRunLogsDiaryAndArtifacts(t *testing.T) {
+	_, baseURL := startTestDemoServer(t, false, 0)
+
+	// 1. Run detail: RUNNING status, 21 nodes (10 SUCCEEDED, 2 RUNNING, 9 PENDING).
+	detail := getJSON[struct {
+		Status run.RunStatus        `json:"status"`
+		Nodes  []run.NodeRunSummary `json:"nodes"`
+	}](t, baseURL+"/api/v1/runs/"+uidemo.RunIDStage12)
+	assert.Equal(t, run.RunStatusRunning, detail.Status)
+	require.Len(t, detail.Nodes, 21)
+
+	counts := map[node.NodeStatus]int{}
+	for _, n := range detail.Nodes {
+		counts[n.Status]++
+	}
+	assert.Equal(t, 10, counts[node.StatusSucceeded])
+	assert.Equal(t, 2, counts[node.StatusRunning])
+	assert.Equal(t, 9, counts[node.StatusPending])
+
+	// 2. Multi-epoch logs + structured Diary checkpoints on RUNNING node worker.s183.
+	s183Param := b64Node(uidemo.Stage12RunningNodeA)
+	s183Detail := getJSON[struct {
+		Summary      run.NodeRunSummary        `json:"summary"`
+		Checkpoints  []map[string]any          `json:"checkpoints"`
+		Conversation []map[string]any          `json:"conversation"`
+		WorkerConfig *node.WorkerConfigSummary `json:"worker_config"`
+		QCSession    *server.NodeSessionDetail `json:"qc_session"`
+	}](t, baseURL+"/api/v1/runs/"+uidemo.RunIDStage12+"/nodes/"+s183Param)
+	assert.Equal(t, node.StatusRunning, s183Detail.Summary.Status)
+	assert.Equal(t, uint64(2), s183Detail.Summary.CurrentEpoch)
+	require.Len(t, s183Detail.Checkpoints, 2)
+	require.GreaterOrEqual(t, len(s183Detail.Conversation), 3)
+	require.NotNil(t, s183Detail.WorkerConfig)
+	require.NotNil(t, s183Detail.QCSession)
+	require.NotNil(t, s183Detail.QCSession.Runtime)
+
+	for _, ep := range []string{"1", "2"} {
+		resp, err := http.Get(baseURL + "/api/v1/runs/" + uidemo.RunIDStage12 + "/nodes/" + s183Param + "/logs?epoch=" + ep)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+		assert.NotEmpty(t, strings.TrimSpace(string(body)))
+	}
+
+	// 3. Parallel RUNNING node worker.s185 has logs and checkpoints.
+	s185Param := b64Node(uidemo.Stage12RunningNodeB)
+	s185Detail := getJSON[struct {
+		Summary     run.NodeRunSummary `json:"summary"`
+		Checkpoints []map[string]any   `json:"checkpoints"`
+	}](t, baseURL+"/api/v1/runs/"+uidemo.RunIDStage12+"/nodes/"+s185Param)
+	assert.Equal(t, node.StatusRunning, s185Detail.Summary.Status)
+	require.Len(t, s185Detail.Checkpoints, 2)
+
+	// 4. Completed node worker.s175 exposes summary.md artifact previewable via ticket.
+	s175Detail := getJSON[struct {
+		Summary     run.NodeRunSummary `json:"summary"`
+		Checkpoints []map[string]any   `json:"checkpoints"`
+	}](t, baseURL+"/api/v1/runs/"+uidemo.RunIDStage12+"/nodes/"+b64Node("worker.s175"))
+	require.NotEmpty(t, s175Detail.Summary.Artifacts)
+	require.Len(t, s175Detail.Checkpoints, 2)
+	artID := s175Detail.Summary.Artifacts[0].ID
+
+	ticketResp, err := http.Post(baseURL+"/api/v1/runs/"+uidemo.RunIDStage12+"/artifacts/"+artID+"/preview-ticket", "application/json", nil)
+	require.NoError(t, err)
+	var ticket struct {
+		Ticket string `json:"ticket"`
+	}
+	require.NoError(t, json.NewDecoder(ticketResp.Body).Decode(&ticket))
+	_ = ticketResp.Body.Close()
+	require.Equal(t, http.StatusOK, ticketResp.StatusCode)
+	require.NotEmpty(t, ticket.Ticket)
+
+	artResp, err := http.Get(baseURL + "/api/v1/runs/" + uidemo.RunIDStage12 + "/artifacts/" + artID + "/content?ticket=" + ticket.Ticket)
+	require.NoError(t, err)
+	artBody, err := io.ReadAll(artResp.Body)
+	_ = artResp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, artResp.StatusCode)
+	assert.Contains(t, string(artBody), "Slice 175")
+
+	// 5. .sofaplan vars & node HCL extraction work and contain no sensitive local paths/hosts.
+	varsRawResp, err := http.Get(baseURL + "/api/v1/runs/" + uidemo.RunIDStage12 + "/vars")
+	require.NoError(t, err)
+	varsBody, err := io.ReadAll(varsRawResp.Body)
+	_ = varsRawResp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, varsRawResp.StatusCode)
+	assert.Contains(t, string(varsBody), "work_sandbox_image")
+	assert.NotContains(t, string(varsBody), "192.168.")
+	assert.NotContains(t, string(varsBody), "C:/Users")
+
+	hclResp := getJSON[run.NodeHCLResponse](t, baseURL+"/api/v1/runs/"+uidemo.RunIDStage12+"/nodes/"+s183Param+"/hcl")
+	assert.Contains(t, hclResp.HCL, `worker "s183"`)
 }
