@@ -534,48 +534,70 @@ func RedactSourceInError(message, source string) string {
 		locator = after
 		out = strings.ReplaceAll(out, locator, RedactSource(locator))
 	}
-	if parsed, err := url.Parse(locator); err == nil {
-		if parsed.User != nil {
-			if rawUser := parsed.User.String(); rawUser != "" {
-				out = strings.ReplaceAll(out, rawUser+"@", "<redacted>@")
-			}
-			if password, ok := parsed.User.Password(); ok && password != "" {
-				out = strings.ReplaceAll(out, password, "<redacted>")
-			}
-			if user := parsed.User.Username(); user != "" {
-				out = strings.ReplaceAll(out, user+"@", "<redacted>@")
-			}
+	parsed, err := url.Parse(locator)
+	if err != nil {
+		return out
+	}
+	out = redactURLCredentials(out, parsed)
+	out = redactURLFragment(out, parsed)
+	out = redactURLRawQuery(out, parsed)
+	return redactURLQuery(out, parsed)
+}
+
+func redactURLCredentials(out string, parsed *url.URL) string {
+	if parsed.User == nil {
+		return out
+	}
+	if rawUser := parsed.User.String(); rawUser != "" {
+		out = strings.ReplaceAll(out, rawUser+"@", "<redacted>@")
+	}
+	if password, ok := parsed.User.Password(); ok && password != "" {
+		out = strings.ReplaceAll(out, password, "<redacted>")
+	}
+	if user := parsed.User.Username(); user != "" {
+		out = strings.ReplaceAll(out, user+"@", "<redacted>@")
+	}
+	return out
+}
+
+func redactURLFragment(out string, parsed *url.URL) string {
+	if escapedFrag := parsed.EscapedFragment(); escapedFrag != "" {
+		out = strings.ReplaceAll(out, "#"+escapedFrag, "")
+		out = strings.ReplaceAll(out, escapedFrag, "<redacted>")
+	}
+	if parsed.Fragment != "" {
+		out = strings.ReplaceAll(out, "#"+parsed.Fragment, "")
+		out = strings.ReplaceAll(out, parsed.Fragment, "<redacted>")
+	}
+	return out
+}
+
+func redactURLRawQuery(out string, parsed *url.URL) string {
+	for _, pair := range strings.Split(parsed.RawQuery, "&") {
+		if pair == "" {
+			continue
 		}
-		if escapedFrag := parsed.EscapedFragment(); escapedFrag != "" {
-			out = strings.ReplaceAll(out, "#"+escapedFrag, "")
-			out = strings.ReplaceAll(out, escapedFrag, "<redacted>")
+		rawKey, rawVal, hasEq := strings.Cut(pair, "=")
+		if rawKey == "ref" || !hasEq || rawVal == "" {
+			continue
 		}
-		if parsed.Fragment != "" {
-			out = strings.ReplaceAll(out, "#"+parsed.Fragment, "")
-			out = strings.ReplaceAll(out, parsed.Fragment, "<redacted>")
+		out = strings.ReplaceAll(out, rawKey+"="+rawVal, rawKey+"=<redacted>")
+		out = strings.ReplaceAll(out, rawVal, "<redacted>")
+	}
+	return out
+}
+
+func redactURLQuery(out string, parsed *url.URL) string {
+	for key, values := range parsed.Query() {
+		if key == "ref" {
+			continue
 		}
-		for _, pair := range strings.Split(parsed.RawQuery, "&") {
-			if pair == "" {
+		for _, value := range values {
+			if value == "" {
 				continue
 			}
-			rawKey, rawVal, hasEq := strings.Cut(pair, "=")
-			if rawKey == "ref" || !hasEq || rawVal == "" {
-				continue
-			}
-			out = strings.ReplaceAll(out, rawKey+"="+rawVal, rawKey+"=<redacted>")
-			out = strings.ReplaceAll(out, rawVal, "<redacted>")
-		}
-		for key, values := range parsed.Query() {
-			if key == "ref" {
-				continue
-			}
-			for _, value := range values {
-				if value == "" {
-					continue
-				}
-				out = strings.ReplaceAll(out, key+"="+value, key+"=<redacted>")
-				out = strings.ReplaceAll(out, value, "<redacted>")
-			}
+			out = strings.ReplaceAll(out, key+"="+value, key+"=<redacted>")
+			out = strings.ReplaceAll(out, value, "<redacted>")
 		}
 	}
 	return out

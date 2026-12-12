@@ -70,32 +70,11 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, expectedS
 		return ObjectMeta{}, fmt.Errorf("%w: invalid expected sha256 %q", ErrDigestMismatch, expectedSHA256)
 	}
 
-	tmpDataFile, err := os.CreateTemp(s.tmpDir, "upload-*.tmp")
+	payload, actualSHA256, written, err := s.stagePayload(ctx, r, expectedSHA256)
 	if err != nil {
-		return ObjectMeta{}, fmt.Errorf("create staging blob file: %w", err)
-	}
-	tmpDataPath := tmpDataFile.Name()
-	cleanupData := true
-	defer func() {
-		if cleanupData {
-			_ = os.Remove(tmpDataPath)
-		}
-	}()
-
-	hasher := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(tmpDataFile, hasher), &contextReader{ctx: ctx, r: r})
-	closeErr := tmpDataFile.Close()
-	if err := errors.Join(copyErr, closeErr); err != nil {
 		return ObjectMeta{}, err
 	}
-
-	actualSHA256 := hex.EncodeToString(hasher.Sum(nil))
-	if expectedSHA256 != "" && actualSHA256 != expectedSHA256 {
-		return ObjectMeta{}, fmt.Errorf("%w: expected %s, got %s", ErrDigestMismatch, expectedSHA256, actualSHA256)
-	}
-	if err := restrictBlobFile(tmpDataPath, nil); err != nil {
-		return ObjectMeta{}, fmt.Errorf("restrict staging blob permissions: %w", err)
-	}
+	defer payload.discard()
 
 	meta := ObjectMeta{
 		Key:       key,
@@ -108,55 +87,111 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, expectedS
 	}
 	metaBytes = append(metaBytes, '\n')
 
-	tmpMetaFile, err := os.CreateTemp(s.tmpDir, "meta-*.tmp")
+	metadata, err := s.stageMetadata(metaBytes)
 	if err != nil {
-		return ObjectMeta{}, fmt.Errorf("create staging metadata file: %w", err)
+		return ObjectMeta{}, err
 	}
-	tmpMetaPath := tmpMetaFile.Name()
-	cleanupMeta := true
-	defer func() {
-		if cleanupMeta {
-			_ = os.Remove(tmpMetaPath)
-		}
-	}()
-
-	_, metaWriteErr := tmpMetaFile.Write(metaBytes)
-	metaCloseErr := tmpMetaFile.Close()
-	if err := errors.Join(metaWriteErr, metaCloseErr); err != nil {
-		return ObjectMeta{}, fmt.Errorf("write staging metadata: %w", err)
-	}
-	if err := restrictBlobFile(tmpMetaPath, nil); err != nil {
-		return ObjectMeta{}, fmt.Errorf("restrict staging metadata permissions: %w", err)
-	}
+	defer metadata.discard()
 
 	objPath, metaPath := s.objectPaths(key)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if err := commitStagedPair(payload, metadata, objPath, metaPath, key); err != nil {
+		return ObjectMeta{}, err
+	}
+	return meta, nil
+}
+
+type stagedBlobFile struct {
+	path string
+	keep bool
+}
+
+func (f *stagedBlobFile) discard() {
+	if f != nil && !f.keep {
+		_ = os.Remove(f.path)
+	}
+}
+
+func (s *LocalStore) stagePayload(
+	ctx context.Context,
+	r io.Reader,
+	expectedSHA256 string,
+) (*stagedBlobFile, string, int64, error) {
+	tmpDataFile, err := os.CreateTemp(s.tmpDir, "upload-*.tmp")
+	if err != nil {
+		return nil, "", 0, fmt.Errorf("create staging blob file: %w", err)
+	}
+	staged := &stagedBlobFile{path: tmpDataFile.Name()}
+	fail := func(err error) (*stagedBlobFile, string, int64, error) {
+		_ = os.Remove(staged.path)
+		return nil, "", 0, err
+	}
+
+	hasher := sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(tmpDataFile, hasher), &contextReader{ctx: ctx, r: r})
+	closeErr := tmpDataFile.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		return fail(err)
+	}
+
+	actualSHA256 := hex.EncodeToString(hasher.Sum(nil))
+	if expectedSHA256 != "" && actualSHA256 != expectedSHA256 {
+		return fail(fmt.Errorf("%w: expected %s, got %s", ErrDigestMismatch, expectedSHA256, actualSHA256))
+	}
+	if err := restrictBlobFile(staged.path, nil); err != nil {
+		return fail(fmt.Errorf("restrict staging blob permissions: %w", err))
+	}
+	return staged, actualSHA256, written, nil
+}
+
+func (s *LocalStore) stageMetadata(metaBytes []byte) (*stagedBlobFile, error) {
+	tmpMetaFile, err := os.CreateTemp(s.tmpDir, "meta-*.tmp")
+	if err != nil {
+		return nil, fmt.Errorf("create staging metadata file: %w", err)
+	}
+	staged := &stagedBlobFile{path: tmpMetaFile.Name()}
+	fail := func(err error) (*stagedBlobFile, error) {
+		_ = os.Remove(staged.path)
+		return nil, err
+	}
+
+	_, metaWriteErr := tmpMetaFile.Write(metaBytes)
+	metaCloseErr := tmpMetaFile.Close()
+	if err := errors.Join(metaWriteErr, metaCloseErr); err != nil {
+		return fail(fmt.Errorf("write staging metadata: %w", err))
+	}
+	if err := restrictBlobFile(staged.path, nil); err != nil {
+		return fail(fmt.Errorf("restrict staging metadata permissions: %w", err))
+	}
+	return staged, nil
+}
+
+func commitStagedPair(payload, metadata *stagedBlobFile, objPath, metaPath, key string) error {
 	if err := os.MkdirAll(filepath.Dir(objPath), 0o700); err != nil {
-		return ObjectMeta{}, fmt.Errorf("create object parent directory: %w", err)
+		return fmt.Errorf("create object parent directory: %w", err)
 	}
 	if err := os.MkdirAll(filepath.Dir(metaPath), 0o700); err != nil {
-		return ObjectMeta{}, fmt.Errorf("create metadata parent directory: %w", err)
+		return fmt.Errorf("create metadata parent directory: %w", err)
 	}
-	if err := renameFile(tmpDataPath, objPath); err != nil {
-		return ObjectMeta{}, fmt.Errorf("commit blob object %q: %w", key, err)
+	if err := renameFile(payload.path, objPath); err != nil {
+		return fmt.Errorf("commit blob object %q: %w", key, err)
 	}
-	cleanupData = false
+	payload.keep = true
 	if err := restrictBlobFile(objPath, nil); err != nil {
-		return ObjectMeta{}, fmt.Errorf("restrict blob object permissions: %w", err)
+		return fmt.Errorf("restrict blob object permissions: %w", err)
 	}
 
-	if err := renameFile(tmpMetaPath, metaPath); err != nil {
-		return ObjectMeta{}, fmt.Errorf("commit blob metadata %q: %w", key, err)
+	if err := renameFile(metadata.path, metaPath); err != nil {
+		return fmt.Errorf("commit blob metadata %q: %w", key, err)
 	}
-	cleanupMeta = false
+	metadata.keep = true
 	if err := restrictBlobFile(metaPath, nil); err != nil {
-		return ObjectMeta{}, fmt.Errorf("restrict blob metadata permissions: %w", err)
+		return fmt.Errorf("restrict blob metadata permissions: %w", err)
 	}
-
-	return meta, nil
+	return nil
 }
 
 // Get opens a stream to key and wraps it with EOF digest verification against stored metadata

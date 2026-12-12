@@ -510,72 +510,83 @@ func (s *Service) stageSingleSource(ctx context.Context, root *os.Root, targetRe
 }
 
 func (s *Service) resolveVerifiedZip(ctx context.Context, blobKey, expectedSHA256 string) (string, func(), error) {
-	if err := blob.ValidateKey(blobKey); err != nil {
+	if err := validateResolveZipArgs(blobKey, expectedSHA256); err != nil {
 		return "", nil, err
+	}
+	if s.cacheDir == "" {
+		tmpPath, err := s.fetchZipTemp(ctx, blobKey, expectedSHA256, "", "sofa-stage-*.zip", "create temp stage file")
+		if err != nil {
+			return "", nil, err
+		}
+		return tmpPath, func() { _ = os.Remove(tmpPath) }, nil
+	}
+	cachePath, err := s.resolveCachedZip(ctx, blobKey, expectedSHA256)
+	if err != nil {
+		return "", nil, err
+	}
+	return cachePath, func() {}, nil
+}
+
+func validateResolveZipArgs(blobKey, expectedSHA256 string) error {
+	if err := blob.ValidateKey(blobKey); err != nil {
+		return err
 	}
 	if !blob.IsValidSHA256Hex(expectedSHA256) {
-		return "", nil, fmt.Errorf("%w: invalid sha256 %q", blob.ErrDigestMismatch, expectedSHA256)
+		return fmt.Errorf("%w: invalid sha256 %q", blob.ErrDigestMismatch, expectedSHA256)
 	}
+	return nil
+}
 
-	if s.cacheDir != "" {
-		unlock := s.lockForDigest(expectedSHA256)
-		defer unlock()
+func (s *Service) resolveCachedZip(ctx context.Context, blobKey, expectedSHA256 string) (string, error) {
+	unlock := s.lockForDigest(expectedSHA256)
+	defer unlock()
 
-		if err := os.MkdirAll(s.cacheDir, 0o700); err != nil {
-			return "", nil, fmt.Errorf("create artifact cache directory %q: %w", s.cacheDir, err)
-		}
-		if err := restrictArtifactDir(s.cacheDir); err != nil {
-			return "", nil, fmt.Errorf("restrict artifact cache directory %q: %w", s.cacheDir, err)
-		}
-		cachePath := filepath.Join(s.cacheDir, expectedSHA256+".zip")
-		if info, err := os.Lstat(cachePath); err == nil {
-			if info.Mode().IsRegular() {
-				if actual, hashErr := sha256File(cachePath); hashErr == nil && actual == expectedSHA256 {
-					return cachePath, func() {}, nil
-				}
+	if err := os.MkdirAll(s.cacheDir, 0o700); err != nil {
+		return "", fmt.Errorf("create artifact cache directory %q: %w", s.cacheDir, err)
+	}
+	if err := restrictArtifactDir(s.cacheDir); err != nil {
+		return "", fmt.Errorf("restrict artifact cache directory %q: %w", s.cacheDir, err)
+	}
+	cachePath := filepath.Join(s.cacheDir, expectedSHA256+".zip")
+	if info, err := os.Lstat(cachePath); err == nil {
+		if info.Mode().IsRegular() {
+			if actual, hashErr := sha256File(cachePath); hashErr == nil && actual == expectedSHA256 {
+				return cachePath, nil
 			}
-			_ = os.Remove(cachePath)
 		}
-
-		rc, _, err := s.store.Get(ctx, blobKey, expectedSHA256)
-		if err != nil {
-			return "", nil, err
-		}
-		tmpFile, err := os.CreateTemp(s.cacheDir, "cache-*.tmp")
-		if err != nil {
-			_ = rc.Close()
-			return "", nil, fmt.Errorf("create cache temp file: %w", err)
-		}
-		tmpPath := tmpFile.Name()
-		_, copyErr := io.Copy(tmpFile, rc)
-		rcCloseErr := rc.Close()
-		tmpCloseErr := tmpFile.Close()
-		if err := errors.Join(copyErr, rcCloseErr, tmpCloseErr); err != nil {
-			_ = os.Remove(tmpPath)
-			return "", nil, err
-		}
-		if err := restrictArtifactFile(tmpPath); err != nil {
-			_ = os.Remove(tmpPath)
-			return "", nil, fmt.Errorf("restrict cache temp file: %w", err)
-		}
-		if err := os.Rename(tmpPath, cachePath); err != nil {
-			_ = os.Remove(tmpPath)
-			return "", nil, fmt.Errorf("commit cache archive: %w", err)
-		}
-		if err := restrictArtifactFile(cachePath); err != nil {
-			return "", nil, fmt.Errorf("restrict cache archive: %w", err)
-		}
-		return cachePath, func() {}, nil
+		_ = os.Remove(cachePath)
 	}
 
+	tmpPath, err := s.fetchZipTemp(ctx, blobKey, expectedSHA256, s.cacheDir, "cache-*.tmp", "create cache temp file")
+	if err != nil {
+		return "", err
+	}
+	if err := restrictArtifactFile(tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("restrict cache temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, cachePath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("commit cache archive: %w", err)
+	}
+	if err := restrictArtifactFile(cachePath); err != nil {
+		return "", fmt.Errorf("restrict cache archive: %w", err)
+	}
+	return cachePath, nil
+}
+
+func (s *Service) fetchZipTemp(
+	ctx context.Context,
+	blobKey, expectedSHA256, dir, pattern, createErr string,
+) (string, error) {
 	rc, _, err := s.store.Get(ctx, blobKey, expectedSHA256)
 	if err != nil {
-		return "", nil, err
+		return "", err
 	}
-	tmpFile, err := os.CreateTemp("", "sofa-stage-*.zip")
+	tmpFile, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		_ = rc.Close()
-		return "", nil, fmt.Errorf("create temp stage file: %w", err)
+		return "", fmt.Errorf("%s: %w", createErr, err)
 	}
 	tmpPath := tmpFile.Name()
 	_, copyErr := io.Copy(tmpFile, rc)
@@ -583,9 +594,9 @@ func (s *Service) resolveVerifiedZip(ctx context.Context, blobKey, expectedSHA25
 	tmpCloseErr := tmpFile.Close()
 	if err := errors.Join(copyErr, rcCloseErr, tmpCloseErr); err != nil {
 		_ = os.Remove(tmpPath)
-		return "", nil, err
+		return "", err
 	}
-	return tmpPath, func() { _ = os.Remove(tmpPath) }, nil
+	return tmpPath, nil
 }
 
 func (s *Service) extractSinglePayload(root *os.Root, files []*zip.File, targetRel string) error {
@@ -617,48 +628,9 @@ func (s *Service) extractTreeEntries(root *os.Root, files []*zip.File, requiredP
 		return fmt.Errorf("archive entry count %d exceeds maximum %d", len(files), s.maxEntries)
 	}
 
-	seen := make(map[string]struct{}, len(files))
-	type validatedEntry struct {
-		file    *zip.File
-		destRel string
-		isDir   bool
-	}
-	validated := make([]validatedEntry, 0, len(files))
-
-	for _, f := range files {
-		name, isDir, err := validateArchiveEntry(f)
-		if err != nil {
-			return err
-		}
-		if _, dup := seen[name]; dup {
-			return fmt.Errorf("duplicate archive entry %q", name)
-		}
-		seen[name] = struct{}{}
-
-		relWithin := name
-		if requiredPrefix != "" {
-			if !strings.HasPrefix(name, requiredPrefix) {
-				return fmt.Errorf("archive entry %q outside expected prefix %q", name, requiredPrefix)
-			}
-			relWithin = strings.TrimPrefix(name, requiredPrefix)
-		}
-		relWithin = strings.TrimSuffix(relWithin, "/")
-		if relWithin == "" {
-			if isDir {
-				continue
-			}
-			return fmt.Errorf("archive entry %q has empty relative path", name)
-		}
-
-		destRel := relWithin
-		if targetBase != "" {
-			destRel = path.Join(targetBase, relWithin)
-		}
-		validated = append(validated, validatedEntry{
-			file:    f,
-			destRel: destRel,
-			isDir:   isDir,
-		})
+	validated, err := validateTreeEntries(files, requiredPrefix, targetBase)
+	if err != nil {
+		return err
 	}
 
 	if targetBase != "" {
@@ -666,7 +638,80 @@ func (s *Service) extractTreeEntries(root *os.Root, files []*zip.File, requiredP
 			return fmt.Errorf("create target directory %q: %w", targetBase, err)
 		}
 	}
+	return extractValidatedEntries(root, validated, s.maxSingleFileBytes, s.maxTotalBytes)
+}
 
+type validatedArchiveEntry struct {
+	file    *zip.File
+	destRel string
+	isDir   bool
+}
+
+func validateTreeEntries(
+	files []*zip.File,
+	requiredPrefix string,
+	targetBase string,
+) ([]validatedArchiveEntry, error) {
+	seen := make(map[string]struct{}, len(files))
+	validated := make([]validatedArchiveEntry, 0, len(files))
+
+	for _, f := range files {
+		name, isDir, err := validateArchiveEntry(f)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[name]; dup {
+			return nil, fmt.Errorf("duplicate archive entry %q", name)
+		}
+		seen[name] = struct{}{}
+
+		relWithin, ok, err := archiveEntryRelativePath(name, isDir, requiredPrefix)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		validated = append(validated, validatedArchiveEntry{
+			file:    f,
+			destRel: archiveEntryDestination(relWithin, targetBase),
+			isDir:   isDir,
+		})
+	}
+	return validated, nil
+}
+
+func archiveEntryRelativePath(name string, isDir bool, requiredPrefix string) (string, bool, error) {
+	relWithin := name
+	if requiredPrefix != "" {
+		if !strings.HasPrefix(name, requiredPrefix) {
+			return "", false, fmt.Errorf("archive entry %q outside expected prefix %q", name, requiredPrefix)
+		}
+		relWithin = strings.TrimPrefix(name, requiredPrefix)
+	}
+	relWithin = strings.TrimSuffix(relWithin, "/")
+	if relWithin == "" {
+		if isDir {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("archive entry %q has empty relative path", name)
+	}
+	return relWithin, true, nil
+}
+
+func archiveEntryDestination(relWithin, targetBase string) string {
+	if targetBase == "" {
+		return relWithin
+	}
+	return path.Join(targetBase, relWithin)
+}
+
+func extractValidatedEntries(
+	root *os.Root,
+	validated []validatedArchiveEntry,
+	maxSingle int64,
+	maxTotal int64,
+) error {
 	var totalBytes int64
 	for _, entry := range validated {
 		if entry.isDir {
@@ -680,13 +725,13 @@ func (s *Service) extractTreeEntries(root *os.Root, files []*zip.File, requiredP
 				return fmt.Errorf("create extracted parent %q: %w", parent, err)
 			}
 		}
-		written, err := extractZipFileToRoot(root, entry.file, entry.destRel, s.maxSingleFileBytes)
+		written, err := extractZipFileToRoot(root, entry.file, entry.destRel, maxSingle)
 		if err != nil {
 			return err
 		}
 		totalBytes += written
-		if totalBytes > s.maxTotalBytes {
-			return fmt.Errorf("archive total uncompressed size exceeds maximum %d bytes", s.maxTotalBytes)
+		if totalBytes > maxTotal {
+			return fmt.Errorf("archive total uncompressed size exceeds maximum %d bytes", maxTotal)
 		}
 	}
 	return nil

@@ -62,6 +62,49 @@ func (*ModuleBlock) CanExecutePrePlan() bool { return false }
 
 // Decode validates module schema, static metadata, preconditions, and business inputs.
 func (b *ModuleBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) error {
+	b.resetDecoded()
+
+	if len(block.Labels) != 2 {
+		return fmt.Errorf("module block must have exactly one name")
+	}
+	if err := validateModuleLabel(b.Name()); err != nil {
+		return err
+	}
+	hasDynamic, preconds, err := decodeDynamicPreconditions(block, baseCtx, b.Name())
+	if err != nil {
+		return err
+	}
+	b.hasDynamicPrecond = hasDynamic
+	b.dynamicPreconditions = preconds
+
+	source, err := decodeLiteralSource(block, b.Name())
+	if err != nil {
+		return err
+	}
+	parallelism, err := decodeModuleParallelism(block, baseCtx, b.Name())
+	if err != nil {
+		return err
+	}
+	timeout, timeoutRaw, err := decodeModuleTimeout(block, baseCtx, b.Name())
+	if err != nil {
+		return err
+	}
+	inputs, inputExprs, inputAttrs, err := decodeModuleInputs(block, baseCtx, b.Name())
+	if err != nil {
+		return err
+	}
+
+	b.Source = source
+	b.Parallelism = parallelism
+	b.Timeout = timeout
+	b.TimeoutRaw = timeoutRaw
+	b.Inputs = inputs
+	b.InputExprs = inputExprs
+	b.inputAttrs = inputAttrs
+	return nil
+}
+
+func (b *ModuleBlock) resetDecoded() {
 	b.Source = ""
 	b.Parallelism = nil
 	b.Timeout = nil
@@ -76,73 +119,58 @@ func (b *ModuleBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) e
 	b.plannedReady = false
 	b.planned = ModulePlan{}
 	b.mu.Unlock()
+}
 
-	if len(block.Labels) != 2 {
-		return fmt.Errorf("module block must have exactly one name")
-	}
-	if err := validateModuleLabel(b.Name()); err != nil {
-		return err
-	}
-	hasDynamic, err := validateModuleSchema(block, b.Name())
+func decodeDynamicPreconditions(
+	block *golden.HclBlock,
+	baseCtx *hcl.EvalContext,
+	name string,
+) (bool, []*golden.HclBlock, error) {
+	hasDynamic, err := validateModuleSchema(block, name)
 	if err != nil {
-		return err
+		return false, nil, err
 	}
-	if hasDynamic {
-		expanded, err := block.ExpandDynamicBlocks(baseCtx)
-		if err != nil {
-			return err
+	if !hasDynamic {
+		return false, nil, nil
+	}
+	expanded, err := block.ExpandDynamicBlocks(baseCtx)
+	if err != nil {
+		return false, nil, err
+	}
+	var preconds []*golden.HclBlock
+	for _, nested := range expanded.NestedBlocks() {
+		if nested.Type != "precondition" {
+			return false, nil, fmt.Errorf("module %q only supports dynamic \"precondition\" blocks", name)
 		}
-		var preconds []*golden.HclBlock
-		for _, nested := range expanded.NestedBlocks() {
-			if nested.Type != "precondition" {
-				return fmt.Errorf("module %q only supports dynamic \"precondition\" blocks", b.Name())
-			}
-			preconds = append(preconds, nested)
-		}
-		b.hasDynamicPrecond = true
-		b.dynamicPreconditions = preconds
+		preconds = append(preconds, nested)
 	}
+	return true, preconds, nil
+}
 
-	source, err := decodeLiteralSource(block, b.Name())
-	if err != nil {
-		return err
-	}
-	parallelism, err := decodeModuleParallelism(block, baseCtx, b.Name())
-	if err != nil {
-		return err
-	}
-	timeout, timeoutRaw, err := decodeModuleTimeout(block, baseCtx, b.Name())
-	if err != nil {
-		return err
-	}
-
+func decodeModuleInputs(
+	block *golden.HclBlock,
+	baseCtx *hcl.EvalContext,
+	name string,
+) (map[string]cty.Value, map[string]string, map[string]*golden.HclAttribute, error) {
 	inputs := make(map[string]cty.Value)
 	inputExprs := make(map[string]string)
 	inputAttrs := make(map[string]*golden.HclAttribute)
-	for name, attr := range block.Attributes() {
-		if isModuleFixedAttribute(name) || golden.MetaAttributeNames.Contains(name) {
+	for attrName, attr := range block.Attributes() {
+		if isModuleFixedAttribute(attrName) || golden.MetaAttributeNames.Contains(attrName) {
 			continue
 		}
 		val, diags := attr.Expr.Value(baseCtx)
 		if diags.HasErrors() {
-			return diags
+			return nil, nil, nil, diags
 		}
 		if hasCapsuleType(val.Type()) {
-			return fmt.Errorf("module %q input %q must not use a capsule type", b.Name(), name)
+			return nil, nil, nil, fmt.Errorf("module %q input %q must not use a capsule type", name, attrName)
 		}
-		inputs[name] = val
-		inputExprs[name] = attr.ExprString()
-		inputAttrs[name] = attr
+		inputs[attrName] = val
+		inputExprs[attrName] = attr.ExprString()
+		inputAttrs[attrName] = attr
 	}
-
-	b.Source = source
-	b.Parallelism = parallelism
-	b.Timeout = timeout
-	b.TimeoutRaw = timeoutRaw
-	b.Inputs = inputs
-	b.InputExprs = inputExprs
-	b.inputAttrs = inputAttrs
-	return nil
+	return inputs, inputExprs, inputAttrs, nil
 }
 
 // PreConditionCheck evaluates static preconditions or expanded dynamic preconditions.

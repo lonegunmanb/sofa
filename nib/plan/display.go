@@ -92,80 +92,13 @@ func ContainsSensitiveValues(planned *Plan) bool {
 }
 
 func displayPlan(planned *Plan) (map[string]any, error) {
-	nodes := make([]any, len(planned.nodes))
-	for i, node := range planned.nodes {
-		cfg := node.Config
-		if cfg == cty.NilVal {
-			cfg = cty.EmptyObjectVal
-		}
-		configView, err := displayValue(cfg)
-		if err != nil {
-			return nil, fmt.Errorf("display node %q config: %w", node.Address, err)
-		}
-		stripInternalExprFields(node.Kind, configView)
-		nodeView := map[string]any{
-			"address":      node.Address,
-			"kind":         node.Kind,
-			"dependencies": node.Dependencies,
-			"config":       configView,
-			"origin":       displayOrigin(node.Origin),
-		}
-		if node.CanonicalAddress != "" {
-			nodeView["canonical_address"] = node.CanonicalAddress
-		}
-		if node.Module != nil {
-			childView, err := displayPlan(node.Module.Plan)
-			if err != nil {
-				return nil, fmt.Errorf("display module %q: %w", node.Address, err)
-			}
-			modView := map[string]any{
-				"source":            node.Module.Source,
-				"canonical_address": node.Module.CanonicalAddress,
-				"bundle_path":       node.Module.BundlePath,
-				"plan":              childView,
-			}
-			if node.Module.Parallelism != nil {
-				modView["parallelism"] = *node.Module.Parallelism
-			}
-			if node.Module.Timeout != nil {
-				modView["timeout"] = node.Module.Timeout.String()
-			}
-			if len(node.Module.Inputs) > 0 {
-				inputsView := make(map[string]any, len(node.Module.Inputs))
-				for k, v := range node.Module.Inputs {
-					iv, err := displayValue(v)
-					if err != nil {
-						return nil, fmt.Errorf("display module %q input %q: %w", node.Address, k, err)
-					}
-					inputsView[k] = iv
-				}
-				modView["inputs"] = inputsView
-			}
-			nodeView["module"] = modView
-		}
-		nodes[i] = nodeView
+	nodes, err := displayPlanNodes(planned.nodes)
+	if err != nil {
+		return nil, err
 	}
-
-	outputs := make(map[string]any, len(planned.outputs))
-	for name, output := range planned.outputs {
-		var valView any
-		if output.Sensitive {
-			valView = sensitivePlaceholder
-		} else {
-			var err error
-			valView, err = displayValue(output.Value)
-			if err != nil {
-				return nil, fmt.Errorf("display output %q: %w", name, err)
-			}
-		}
-		outView := map[string]any{
-			"value":     valView,
-			"sensitive": output.Sensitive,
-		}
-		if output.Description != nil {
-			outView["description"] = *output.Description
-		}
-		outputs[name] = outView
+	outputs, err := displayPlanOutputs(planned.outputs)
+	if err != nil {
+		return nil, err
 	}
 
 	result := map[string]any{
@@ -181,18 +114,126 @@ func displayPlan(planned *Plan) (map[string]any, error) {
 		result["deferred_validations"] = planned.deferredValidations
 	}
 	if len(planned.tools) > 0 {
-		toolsView := make(map[string]any, len(planned.tools))
-		for id, tool := range planned.tools {
-			t := tool
-			t.Origin.Source = ""
-			toolsView[id] = t
-		}
-		result["tools"] = toolsView
+		result["tools"] = displayPlanTools(planned.tools)
 	}
 	if planned.pluginLock != nil && len(planned.pluginLock.Plugins) > 0 {
 		result["plugin_lock"] = planned.pluginLock
 	}
 	return result, nil
+}
+
+func displayPlanNodes(nodes []NodeSpec) ([]any, error) {
+	views := make([]any, len(nodes))
+	for i, node := range nodes {
+		nodeView, err := displayPlanNode(node)
+		if err != nil {
+			return nil, err
+		}
+		views[i] = nodeView
+	}
+	return views, nil
+}
+
+func displayPlanNode(node NodeSpec) (map[string]any, error) {
+	cfg := node.Config
+	if cfg == cty.NilVal {
+		cfg = cty.EmptyObjectVal
+	}
+	configView, err := displayValue(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("display node %q config: %w", node.Address, err)
+	}
+	stripInternalExprFields(node.Kind, configView)
+	nodeView := map[string]any{
+		"address":      node.Address,
+		"kind":         node.Kind,
+		"dependencies": node.Dependencies,
+		"config":       configView,
+		"origin":       displayOrigin(node.Origin),
+	}
+	if node.CanonicalAddress != "" {
+		nodeView["canonical_address"] = node.CanonicalAddress
+	}
+	if node.Module != nil {
+		modView, err := displayPlanModule(node)
+		if err != nil {
+			return nil, err
+		}
+		nodeView["module"] = modView
+	}
+	return nodeView, nil
+}
+
+func displayPlanModule(node NodeSpec) (map[string]any, error) {
+	childView, err := displayPlan(node.Module.Plan)
+	if err != nil {
+		return nil, fmt.Errorf("display module %q: %w", node.Address, err)
+	}
+	modView := map[string]any{
+		"source":            node.Module.Source,
+		"canonical_address": node.Module.CanonicalAddress,
+		"bundle_path":       node.Module.BundlePath,
+		"plan":              childView,
+	}
+	if node.Module.Parallelism != nil {
+		modView["parallelism"] = *node.Module.Parallelism
+	}
+	if node.Module.Timeout != nil {
+		modView["timeout"] = node.Module.Timeout.String()
+	}
+	if len(node.Module.Inputs) > 0 {
+		inputsView, err := displayPlanInputs(node)
+		if err != nil {
+			return nil, err
+		}
+		modView["inputs"] = inputsView
+	}
+	return modView, nil
+}
+
+func displayPlanInputs(node NodeSpec) (map[string]any, error) {
+	inputsView := make(map[string]any, len(node.Module.Inputs))
+	for k, v := range node.Module.Inputs {
+		iv, err := displayValue(v)
+		if err != nil {
+			return nil, fmt.Errorf("display module %q input %q: %w", node.Address, k, err)
+		}
+		inputsView[k] = iv
+	}
+	return inputsView, nil
+}
+
+func displayPlanOutputs(outputs map[string]OutputSpec) (map[string]any, error) {
+	result := make(map[string]any, len(outputs))
+	for name, output := range outputs {
+		var valView any = sensitivePlaceholder
+		if !output.Sensitive {
+			var err error
+			valView, err = displayValue(output.Value)
+			if err != nil {
+				return nil, fmt.Errorf("display output %q: %w", name, err)
+			}
+		}
+		outView := map[string]any{
+			"value":     valView,
+			"sensitive": output.Sensitive,
+		}
+		if output.Description != nil {
+			outView["description"] = *output.Description
+		}
+		result[name] = outView
+	}
+	return result, nil
+}
+
+func displayPlanTools(tools map[string]ToolSpec) map[string]any {
+	toolsView := make(map[string]any, len(tools))
+	for id, tool := range tools {
+		t := tool
+		t.Origin.Source = ""
+		toolsView[id] = t
+	}
+	return toolsView
 }
 
 func displayOrigin(origin Origin) Origin {

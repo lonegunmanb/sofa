@@ -344,61 +344,29 @@ func (l *Ledger) Register(repoURL, branch, baseSHA string, kind BranchKind, owne
 	if l == nil {
 		return errors.New("ledger is nil")
 	}
-	if strings.TrimSpace(repoURL) == "" {
-		return errors.New("repository url is required")
-	}
-	cleanBranch, err := NormalizeBranchName(branch)
+	cleanBranch, err := validateRegisterRequest(repoURL, branch, baseSHA, kind, ownerNode)
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(ownerNode) == "" {
-		return errors.New("owner_node is required")
-	}
-	if !IsValidBranchKind(kind) {
-		return fmt.Errorf("unsupported branch kind %q", kind)
-	}
-	if !IsValidCommitSHA(baseSHA) {
-		return fmt.Errorf("%w: %q", ErrInvalidBaseSHA, baseSHA)
-	}
-
 	normURL := NormalizeRepoURL(repoURL)
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	if kind != KindMergeBranch {
-		for _, src := range l.protectedSources {
-			if refMatches(normURL, cleanBranch, src.URL, src.Branch) {
-				return fmt.Errorf("%w: %q", ErrProtectedSourceBranch, cleanBranch)
-			}
+		if err := l.checkProtectedSource(normURL, cleanBranch); err != nil {
+			return err
 		}
 	}
 
 	key := ledgerKey{repoURL: normURL, branch: cleanBranch}
 	if existing, exists := l.entries[key]; exists {
-		if existing.OwnerNode != ownerNode || existing.Kind != kind {
-			return fmt.Errorf("%w: branch %q is owned by %q (%s), cannot register for %q (%s)",
-				ErrBranchOwnershipConflict, cleanBranch, existing.OwnerNode, existing.Kind, ownerNode, kind)
+		done, err := validateExistingEntry(existing, cleanBranch, baseSHA, kind, ownerNode, epoch)
+		if err != nil {
+			return err
 		}
-		if kind == KindBaseBranch {
-			// An anchor is idempotent for the exact (repoURL, branch, baseSHA) triple and immutable
-			// otherwise: only a merge-conflict rework that explicitly advances the owner epoch may
-			// move it to a different commit.
-			if existing.BaseSHA == baseSHA {
-				return nil
-			}
-			if epoch <= existing.Epoch {
-				return fmt.Errorf("base branch %q is immutable at epoch %d with base_sha %s (got %s at epoch %d)",
-					cleanBranch, existing.Epoch, existing.BaseSHA, baseSHA, epoch)
-			}
-		} else {
-			if epoch < existing.Epoch {
-				return fmt.Errorf("stale epoch %d for branch %q (current epoch %d)", epoch, cleanBranch, existing.Epoch)
-			}
-			if epoch == existing.Epoch && existing.BaseSHA != baseSHA {
-				return fmt.Errorf("branch %q already registered at epoch %d with base_sha %s (got %s)",
-					cleanBranch, epoch, existing.BaseSHA, baseSHA)
-			}
+		if done {
+			return nil
 		}
 	}
 
@@ -412,6 +380,74 @@ func (l *Ledger) Register(repoURL, branch, baseSHA string, kind BranchKind, owne
 		Registered: true,
 	}
 	return nil
+}
+
+func validateRegisterRequest(repoURL, branch, baseSHA string, kind BranchKind, ownerNode string) (string, error) {
+	if strings.TrimSpace(repoURL) == "" {
+		return "", errors.New("repository url is required")
+	}
+	cleanBranch, err := NormalizeBranchName(branch)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(ownerNode) == "" {
+		return "", errors.New("owner_node is required")
+	}
+	if !IsValidBranchKind(kind) {
+		return "", fmt.Errorf("unsupported branch kind %q", kind)
+	}
+	if !IsValidCommitSHA(baseSHA) {
+		return "", fmt.Errorf("%w: %q", ErrInvalidBaseSHA, baseSHA)
+	}
+	return cleanBranch, nil
+}
+
+func (l *Ledger) checkProtectedSource(normURL, branch string) error {
+	for _, src := range l.protectedSources {
+		if refMatches(normURL, branch, src.URL, src.Branch) {
+			return fmt.Errorf("%w: %q", ErrProtectedSourceBranch, branch)
+		}
+	}
+	return nil
+}
+
+func validateExistingEntry(
+	existing BranchEntry,
+	branch string,
+	baseSHA string,
+	kind BranchKind,
+	ownerNode string,
+	epoch uint64,
+) (bool, error) {
+	if existing.OwnerNode != ownerNode || existing.Kind != kind {
+		return false, fmt.Errorf("%w: branch %q is owned by %q (%s), cannot register for %q (%s)",
+			ErrBranchOwnershipConflict, branch, existing.OwnerNode, existing.Kind, ownerNode, kind)
+	}
+	if kind == KindBaseBranch {
+		// An anchor is idempotent for the exact (repoURL, branch, baseSHA) triple and immutable
+		// otherwise: only a merge-conflict rework that explicitly advances the owner epoch may
+		// move it to a different commit.
+		return validateBaseBranchUpdate(existing, branch, baseSHA, epoch)
+	}
+	if epoch < existing.Epoch {
+		return false, fmt.Errorf("stale epoch %d for branch %q (current epoch %d)", epoch, branch, existing.Epoch)
+	}
+	if epoch == existing.Epoch && existing.BaseSHA != baseSHA {
+		return false, fmt.Errorf("branch %q already registered at epoch %d with base_sha %s (got %s)",
+			branch, epoch, existing.BaseSHA, baseSHA)
+	}
+	return false, nil
+}
+
+func validateBaseBranchUpdate(existing BranchEntry, branch, baseSHA string, epoch uint64) (bool, error) {
+	if existing.BaseSHA == baseSHA {
+		return true, nil
+	}
+	if epoch <= existing.Epoch {
+		return false, fmt.Errorf("base branch %q is immutable at epoch %d with base_sha %s (got %s at epoch %d)",
+			branch, existing.Epoch, existing.BaseSHA, baseSHA, epoch)
+	}
+	return false, nil
 }
 
 // EnsureRegistered verifies that (repoURL, branch) has been registered in this Ledger.
@@ -529,49 +565,16 @@ func (l *Ledger) PlanCleanup(sources []SourceRef, preserves []PreserveRef) []Bra
 		return nil
 	}
 
-	l.mu.RLock()
-	protected := make([]SourceRef, len(l.protectedSources))
-	copy(protected, l.protectedSources)
-	entries := make([]BranchEntry, 0, len(l.entries))
-	for _, entry := range l.entries {
-		if entry.Registered {
-			entries = append(entries, entry)
-		}
-	}
-	l.mu.RUnlock()
-
+	protected, entries := l.cleanupSnapshot()
 	targets := make([]BranchTarget, 0, len(entries))
 	for _, entry := range entries {
-		normURL := NormalizeRepoURL(entry.RepoURL)
-		keep := false
-		for _, src := range protected {
-			if refMatches(normURL, entry.Branch, src.URL, src.Branch) {
-				keep = true
-				break
-			}
+		if branchPreserved(entry, protected, sources, preserves) {
+			continue
 		}
-		if !keep {
-			for _, src := range sources {
-				if refMatches(normURL, entry.Branch, src.URL, src.Branch) {
-					keep = true
-					break
-				}
-			}
-		}
-		if !keep {
-			for _, p := range preserves {
-				if refMatches(normURL, entry.Branch, p.URL, p.Branch) {
-					keep = true
-					break
-				}
-			}
-		}
-		if !keep {
-			targets = append(targets, BranchTarget{
-				RepoURL: entry.RepoURL,
-				Branch:  entry.Branch,
-			})
-		}
+		targets = append(targets, BranchTarget{
+			RepoURL: entry.RepoURL,
+			Branch:  entry.Branch,
+		})
 	}
 
 	sort.Slice(targets, func(i, j int) bool {
@@ -583,6 +586,40 @@ func (l *Ledger) PlanCleanup(sources []SourceRef, preserves []PreserveRef) []Bra
 		return targets[i].Branch < targets[j].Branch
 	})
 	return targets
+}
+
+func (l *Ledger) cleanupSnapshot() ([]SourceRef, []BranchEntry) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	protected := make([]SourceRef, len(l.protectedSources))
+	copy(protected, l.protectedSources)
+	entries := make([]BranchEntry, 0, len(l.entries))
+	for _, entry := range l.entries {
+		if entry.Registered {
+			entries = append(entries, entry)
+		}
+	}
+	return protected, entries
+}
+
+func branchPreserved(entry BranchEntry, protected, sources []SourceRef, preserves []PreserveRef) bool {
+	normURL := NormalizeRepoURL(entry.RepoURL)
+	for _, src := range protected {
+		if refMatches(normURL, entry.Branch, src.URL, src.Branch) {
+			return true
+		}
+	}
+	for _, src := range sources {
+		if refMatches(normURL, entry.Branch, src.URL, src.Branch) {
+			return true
+		}
+	}
+	for _, p := range preserves {
+		if refMatches(normURL, entry.Branch, p.URL, p.Branch) {
+			return true
+		}
+	}
+	return false
 }
 
 // Snapshot exports a JSON-serializable snapshot of protected sources and registered entries.

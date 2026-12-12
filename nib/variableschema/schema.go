@@ -137,27 +137,13 @@ func FormatText(document Document) string {
 func inspectVariable(block *golden.HclBlock) (Variable, error) {
 	name := block.Labels[1]
 	attributes := block.Attributes()
-	for attrName := range attributes {
-		if _, allowed := allowedAttributes[attrName]; !allowed {
-			return Variable{}, fmt.Errorf("variable %q has unsupported argument %q", name, attrName)
-		}
-	}
-	for _, nested := range block.NestedBlocks() {
-		if nested.Type != "validation" {
-			return Variable{}, fmt.Errorf("variable %q has unsupported block %q", name, nested.Type)
-		}
+	if err := validateVariableBlock(name, block); err != nil {
+		return Variable{}, err
 	}
 
-	typeAttribute, exists := attributes["type"]
-	if !exists {
-		return Variable{}, fmt.Errorf("variable %q must declare type", name)
-	}
-	variableType, defaults, diagnostics := typeexpr.TypeConstraintWithDefaults(typeAttribute.Expr)
-	if diagnostics.HasErrors() {
-		return Variable{}, fmt.Errorf("variable %q type: %w", name, diagnostics)
-	}
-	if err := corespec.ValidateType(variableType); err != nil {
-		return Variable{}, fmt.Errorf("variable %q type: %w", name, err)
+	variableType, defaults, err := decodeVariableType(name, attributes)
+	if err != nil {
+		return Variable{}, err
 	}
 
 	description, err := optionalStringAttribute(name, "description", attributes)
@@ -182,36 +168,11 @@ func inspectVariable(block *golden.HclBlock) (Variable, error) {
 		return Variable{}, fmt.Errorf("variable %q type: %w", name, err)
 	}
 
-	defaultJSON := json.RawMessage("null")
-	defaultAttribute, hasDefault := attributes["default"]
-	defaultRedacted := sensitive && hasDefault
-	if hasDefault {
-		value, valueDiagnostics := defaultAttribute.Expr.Value(nil)
-		if valueDiagnostics.HasErrors() {
-			if sensitive {
-				return Variable{}, fmt.Errorf("variable %q default is invalid", name)
-			}
-			return Variable{}, fmt.Errorf("variable %q default: %w", name, valueDiagnostics)
-		}
-		unmarked, _ := value.UnmarkDeep()
-		if unmarked.IsNull() && !nullable {
-			return Variable{}, fmt.Errorf("variable %q default cannot be null when nullable = false", name)
-		}
-		if !unmarked.IsNull() && defaults != nil {
-			unmarked = defaults.Apply(unmarked)
-		}
-		converted, convertErr := convert.Convert(unmarked, variableType)
-		if convertErr != nil {
-			return Variable{}, fmt.Errorf(
-				"variable %q default is incompatible with %s", name, formattedType,
-			)
-		}
-		if !sensitive {
-			defaultJSON, err = ctyjson.Marshal(converted, converted.Type())
-			if err != nil {
-				return Variable{}, fmt.Errorf("encode variable %q default: %w", name, err)
-			}
-		}
+	defaultJSON, hasDefault, err := decodeVariableDefault(
+		name, attributes, variableType, defaults, nullable, sensitive, formattedType,
+	)
+	if err != nil {
+		return Variable{}, err
 	}
 
 	return Variable{
@@ -223,8 +184,85 @@ func inspectVariable(block *golden.HclBlock) (Variable, error) {
 		Sensitive:       sensitive,
 		HasDefault:      hasDefault,
 		Default:         defaultJSON,
-		DefaultRedacted: defaultRedacted,
+		DefaultRedacted: sensitive && hasDefault,
 	}, nil
+}
+
+func validateVariableBlock(name string, block *golden.HclBlock) error {
+	for attrName := range block.Attributes() {
+		if _, allowed := allowedAttributes[attrName]; !allowed {
+			return fmt.Errorf("variable %q has unsupported argument %q", name, attrName)
+		}
+	}
+	for _, nested := range block.NestedBlocks() {
+		if nested.Type != "validation" {
+			return fmt.Errorf("variable %q has unsupported block %q", name, nested.Type)
+		}
+	}
+	return nil
+}
+
+func decodeVariableType(
+	name string,
+	attributes map[string]*golden.HclAttribute,
+) (cty.Type, *typeexpr.Defaults, error) {
+	typeAttribute, exists := attributes["type"]
+	if !exists {
+		return cty.NilType, nil, fmt.Errorf("variable %q must declare type", name)
+	}
+	variableType, defaults, diagnostics := typeexpr.TypeConstraintWithDefaults(typeAttribute.Expr)
+	if diagnostics.HasErrors() {
+		return cty.NilType, nil, fmt.Errorf("variable %q type: %w", name, diagnostics)
+	}
+	if err := corespec.ValidateType(variableType); err != nil {
+		return cty.NilType, nil, fmt.Errorf("variable %q type: %w", name, err)
+	}
+	return variableType, defaults, nil
+}
+
+func decodeVariableDefault(
+	name string,
+	attributes map[string]*golden.HclAttribute,
+	variableType cty.Type,
+	defaults *typeexpr.Defaults,
+	nullable bool,
+	sensitive bool,
+	formattedType string,
+) (json.RawMessage, bool, error) {
+	defaultJSON := json.RawMessage("null")
+	defaultAttribute, hasDefault := attributes["default"]
+	if !hasDefault {
+		return defaultJSON, false, nil
+	}
+
+	value, valueDiagnostics := defaultAttribute.Expr.Value(nil)
+	if valueDiagnostics.HasErrors() {
+		if sensitive {
+			return nil, false, fmt.Errorf("variable %q default is invalid", name)
+		}
+		return nil, false, fmt.Errorf("variable %q default: %w", name, valueDiagnostics)
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.IsNull() && !nullable {
+		return nil, false, fmt.Errorf("variable %q default cannot be null when nullable = false", name)
+	}
+	if !unmarked.IsNull() && defaults != nil {
+		unmarked = defaults.Apply(unmarked)
+	}
+	converted, convertErr := convert.Convert(unmarked, variableType)
+	if convertErr != nil {
+		return nil, false, fmt.Errorf(
+			"variable %q default is incompatible with %s", name, formattedType,
+		)
+	}
+	if !sensitive {
+		encoded, err := ctyjson.Marshal(converted, converted.Type())
+		if err != nil {
+			return nil, false, fmt.Errorf("encode variable %q default: %w", name, err)
+		}
+		defaultJSON = encoded
+	}
+	return defaultJSON, true, nil
 }
 
 func optionalStringAttribute(

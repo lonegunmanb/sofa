@@ -27,60 +27,81 @@ func validateOutboxTables(tables OutboxTable) error {
 	for _, boundary := range allHandoffBoundaries {
 		for _, state := range allOutboxStates {
 			for _, verdict := range allAckVerdicts {
-				key := OutboxTransitionKey{
-					Boundary:     boundary,
-					CurrentState: state,
-					Verdict:      verdict,
-				}
-				directive, ok := tables[key]
-				if !ok {
-					return fmt.Errorf(
-						"outbox coverage: missing %s/%s/%s",
-						boundary,
-						state,
-						verdict,
-					)
-				}
-				if !validOutboxState(directive.NextState) {
-					return fmt.Errorf(
-						"outbox coverage: %s/%s/%s has invalid next state %q",
-						boundary,
-						state,
-						verdict,
-						directive.NextState,
-					)
-				}
-				if verdict == AckRetryableError {
-					if directive.ClearOutboxItem ||
-						directive.ReleaseWorkerLease ||
-						!directive.EnsureRetryTimer {
-						return fmt.Errorf(
-							"retryable outbox transition %s/%s clears, releases, or disables retry",
-							boundary,
-							state,
-						)
-					}
-				}
-				if verdict == AckDuplicateNoOp || verdict == AckStaleOrDeleted {
-					if !directive.ClearOutboxItem {
-						return fmt.Errorf(
-							"outbox transition %s/%s/%s must clear the outbox item",
-							boundary,
-							state,
-							verdict,
-						)
-					}
-				}
-				if boundary != BoundaryWorkerToActor && directive.ReleaseWorkerLease {
-					return fmt.Errorf(
-						"outbox transition %s/%s/%s releases a worker lease outside the worker boundary",
-						boundary,
-						state,
-						verdict,
-					)
+				if err := validateOutboxTransition(tables, boundary, state, verdict); err != nil {
+					return err
 				}
 			}
 		}
+	}
+	return nil
+}
+
+func validateOutboxTransition(
+	tables OutboxTable,
+	boundary HandoffBoundary,
+	state OutboxState,
+	verdict AckVerdict,
+) error {
+	key := OutboxTransitionKey{
+		Boundary:     boundary,
+		CurrentState: state,
+		Verdict:      verdict,
+	}
+	directive, ok := tables[key]
+	if !ok {
+		return fmt.Errorf(
+			"outbox coverage: missing %s/%s/%s",
+			boundary,
+			state,
+			verdict,
+		)
+	}
+	if !validOutboxState(directive.NextState) {
+		return fmt.Errorf(
+			"outbox coverage: %s/%s/%s has invalid next state %q",
+			boundary,
+			state,
+			verdict,
+			directive.NextState,
+		)
+	}
+	return validateOutboxVerdictDirective(boundary, state, verdict, directive)
+}
+
+func validateOutboxVerdictDirective(
+	boundary HandoffBoundary,
+	state OutboxState,
+	verdict AckVerdict,
+	directive OutboxDirective,
+) error {
+	if verdict == AckRetryableError {
+		if directive.ClearOutboxItem ||
+			directive.ReleaseWorkerLease ||
+			!directive.EnsureRetryTimer {
+			return fmt.Errorf(
+				"retryable outbox transition %s/%s clears, releases, or disables retry",
+				boundary,
+				state,
+			)
+		}
+	}
+	if verdict == AckDuplicateNoOp || verdict == AckStaleOrDeleted {
+		if !directive.ClearOutboxItem {
+			return fmt.Errorf(
+				"outbox transition %s/%s/%s must clear the outbox item",
+				boundary,
+				state,
+				verdict,
+			)
+		}
+	}
+	if boundary != BoundaryWorkerToActor && directive.ReleaseWorkerLease {
+		return fmt.Errorf(
+			"outbox transition %s/%s/%s releases a worker lease outside the worker boundary",
+			boundary,
+			state,
+			verdict,
+		)
 	}
 	return nil
 }

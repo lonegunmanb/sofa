@@ -115,44 +115,63 @@ func SaveArchive(archivePath string, planned *Plan, source ArchiveSource) error 
 		return fmt.Errorf("config directory is required")
 	}
 
-	bundleEntries, bundleDirs, err := collectBundleEntries(planned, source)
+	bundleEntries, normalizedPlan, err := prepareArchiveBundle(planned, source)
 	if err != nil {
 		return err
 	}
-	normalizedPlan, extEntries, err := normalizeAndCollectSkillDirectories(planned, source, bundleDirs)
+	planBytes, err := Marshal(normalizedPlan)
 	if err != nil {
 		return err
+	}
+	lockBytes, lockSHA, err := encodeArchiveLock(source, normalizedPlan)
+	if err != nil {
+		return err
+	}
+	manifestBytes, err := buildArchiveManifest(planBytes, lockSHA, bundleEntries)
+	if err != nil {
+		return err
+	}
+	allEntries := assembleArchiveEntries(bundleEntries, manifestBytes, planBytes, lockBytes)
+	return publishArchive(archivePath, allEntries)
+}
+
+func prepareArchiveBundle(planned *Plan, source ArchiveSource) ([]archiveEntry, *Plan, error) {
+	bundleEntries, bundleDirs, err := collectBundleEntries(planned, source)
+	if err != nil {
+		return nil, nil, err
+	}
+	normalizedPlan, extEntries, err := normalizeAndCollectSkillDirectories(planned, source, bundleDirs)
+	if err != nil {
+		return nil, nil, err
 	}
 	bundleEntries = append(bundleEntries, extEntries...)
 	sort.Slice(bundleEntries, func(i, j int) bool {
 		return bundleEntries[i].name < bundleEntries[j].name
 	})
+	return bundleEntries, normalizedPlan, nil
+}
 
-	planBytes, err := Marshal(normalizedPlan)
-	if err != nil {
-		return err
-	}
-
+func encodeArchiveLock(source ArchiveSource, normalizedPlan *Plan) ([]byte, string, error) {
 	lock := source.PluginLock
 	if lock == nil {
 		lock = normalizedPlan.PluginLock()
 	}
-
-	var lockBytes []byte
-	var lockSHA string
-	if lock != nil && len(lock.Plugins) > 0 {
-		sortedLock := clonePluginLock(lock)
-		sort.Slice(sortedLock.Plugins, func(i, j int) bool {
-			return sortedLock.Plugins[i].Name < sortedLock.Plugins[j].Name
-		})
-		lockBytes, err = json.MarshalIndent(sortedLock, "", "  ")
-		if err != nil {
-			return fmt.Errorf("encode plugins lockfile: %w", err)
-		}
-		lockBytes = append(lockBytes, '\n')
-		lockSHA = sha256Hex(lockBytes)
+	if lock == nil || len(lock.Plugins) == 0 {
+		return nil, "", nil
 	}
+	sortedLock := clonePluginLock(lock)
+	sort.Slice(sortedLock.Plugins, func(i, j int) bool {
+		return sortedLock.Plugins[i].Name < sortedLock.Plugins[j].Name
+	})
+	lockBytes, err := json.MarshalIndent(sortedLock, "", "  ")
+	if err != nil {
+		return nil, "", fmt.Errorf("encode plugins lockfile: %w", err)
+	}
+	lockBytes = append(lockBytes, '\n')
+	return lockBytes, sha256Hex(lockBytes), nil
+}
 
+func buildArchiveManifest(planBytes []byte, lockSHA string, bundleEntries []archiveEntry) ([]byte, error) {
 	manifest := Manifest{
 		FormatVersion:     archiveFormatVersion,
 		SofaDSL:           archiveSofaDSL,
@@ -162,10 +181,15 @@ func SaveArchive(archivePath string, planned *Plan, source ArchiveSource) error 
 	}
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
-		return fmt.Errorf("encode manifest: %w", err)
+		return nil, fmt.Errorf("encode manifest: %w", err)
 	}
-	manifestBytes = append(manifestBytes, '\n')
+	return append(manifestBytes, '\n'), nil
+}
 
+func assembleArchiveEntries(
+	bundleEntries []archiveEntry,
+	manifestBytes, planBytes, lockBytes []byte,
+) []archiveEntry {
 	allEntries := make([]archiveEntry, 0, len(bundleEntries)+3)
 	allEntries = append(allEntries,
 		archiveEntry{name: manifestEntryName, mode: archiveFileMode, data: manifestBytes},
@@ -178,6 +202,10 @@ func SaveArchive(archivePath string, planned *Plan, source ArchiveSource) error 
 	sort.Slice(allEntries, func(i, j int) bool {
 		return allEntries[i].name < allEntries[j].name
 	})
+	return allEntries
+}
+
+func publishArchive(archivePath string, allEntries []archiveEntry) error {
 	if err := validateArchiveBudget(allEntries); err != nil {
 		return err
 	}
@@ -218,108 +246,33 @@ func LoadArchive(archivePath, extractDir string, opts LoadArchiveOptions) (*Load
 	if strings.TrimSpace(extractDir) == "" {
 		return nil, fmt.Errorf("extract directory is required")
 	}
-	if opts.MaxSingleFileBytes <= 0 {
-		opts.MaxSingleFileBytes = DefaultMaxSingleFileBytes
-	}
-	if opts.MaxTotalBytes <= 0 {
-		opts.MaxTotalBytes = DefaultMaxTotalBytes
-	}
-	if opts.MaxEntries <= 0 {
-		opts.MaxEntries = DefaultMaxEntries
-	}
+	normalizeLoadArchiveLimits(&opts)
 
 	entries, err := readValidatedArchiveEntries(archivePath, opts)
 	if err != nil {
 		return nil, err
 	}
-
-	var manifestBytes []byte
-	var planBytes []byte
-	var lockBytes []byte
-	var hasManifest, hasPlan, hasLock bool
-	bundleEntries := make([]archiveEntry, 0, len(entries))
-
-	for _, entry := range entries {
-		switch entry.name {
-		case manifestEntryName:
-			hasManifest = true
-			manifestBytes = entry.data
-		case planEntryName:
-			hasPlan = true
-			planBytes = entry.data
-		case pluginLockEntryName:
-			hasLock = true
-			lockBytes = entry.data
-		default:
-			bundleEntries = append(bundleEntries, entry)
-		}
-	}
-
-	if !hasManifest {
-		return nil, fmt.Errorf("plan archive missing %s", manifestEntryName)
-	}
-	if !hasPlan {
-		return nil, fmt.Errorf("plan archive missing %s", planEntryName)
-	}
-
-	var manifest Manifest
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
-		return nil, fmt.Errorf("decode %s: %w", manifestEntryName, err)
-	}
-	if manifest.FormatVersion != archiveFormatVersion {
-		return nil, fmt.Errorf("unsupported archive format_version %d", manifest.FormatVersion)
-	}
-	if manifest.SofaDSL != archiveSofaDSL {
-		return nil, fmt.Errorf("unsupported archive sofa_dsl %q", manifest.SofaDSL)
-	}
-	if manifest.PlanSHA256 == "" || manifest.BundleSHA256 == "" {
-		return nil, fmt.Errorf("%s is missing required sha256 digests", manifestEntryName)
-	}
-	if sha256Hex(planBytes) != manifest.PlanSHA256 {
-		return nil, fmt.Errorf("plan_sha256 mismatch: %s failed integrity check", planEntryName)
-	}
-
-	var pluginLock *harness.PluginLockFile
-	switch {
-	case manifest.PluginsLockSHA256 != "" && !hasLock:
-		return nil, fmt.Errorf("plan archive missing %s declared in %s", pluginLockEntryName, manifestEntryName)
-	case manifest.PluginsLockSHA256 == "" && hasLock:
-		return nil, fmt.Errorf("plan archive contains unlisted %s", pluginLockEntryName)
-	case hasLock:
-		if sha256Hex(lockBytes) != manifest.PluginsLockSHA256 {
-			return nil, fmt.Errorf("plugins_lock_sha256 mismatch: %s failed integrity check", pluginLockEntryName)
-		}
-		var decodedLock harness.PluginLockFile
-		if err := json.Unmarshal(lockBytes, &decodedLock); err != nil {
-			return nil, fmt.Errorf("decode %s: %w", pluginLockEntryName, err)
-		}
-		if err := harness.ValidateLockFile(decodedLock); err != nil {
-			return nil, fmt.Errorf("invalid %s: %w", pluginLockEntryName, err)
-		}
-		pluginLock = &decodedLock
-	}
-
-	sort.Slice(bundleEntries, func(i, j int) bool {
-		return bundleEntries[i].name < bundleEntries[j].name
-	})
-	if computeBundleSHA256(bundleEntries) != manifest.BundleSHA256 {
-		return nil, fmt.Errorf("bundle_sha256 mismatch: archive bundle failed integrity check")
-	}
-
-	planned, err := Unmarshal(planBytes)
+	parts, err := classifyArchiveEntries(entries)
 	if err != nil {
-		return nil, fmt.Errorf("decode %s: %w", planEntryName, err)
-	}
-	if err := validateArchiveHarnessLocks(planned, pluginLock); err != nil {
 		return nil, err
 	}
-
-	absExtract, err := filepath.Abs(extractDir)
+	manifest, err := decodeArchiveManifest(parts)
 	if err != nil {
-		return nil, fmt.Errorf("resolve extract directory: %w", err)
+		return nil, err
 	}
-	absExtract = filepath.Clean(absExtract)
-	if err := extractBundleEntries(absExtract, bundleEntries, lockBytes, hasLock); err != nil {
+	pluginLock, err := decodeArchivePluginLock(parts, manifest)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyArchiveBundle(parts, manifest); err != nil {
+		return nil, err
+	}
+	planned, err := decodeArchivePlan(parts.planBytes, pluginLock)
+	if err != nil {
+		return nil, err
+	}
+	absExtract, err := extractArchiveBundle(extractDir, parts)
+	if err != nil {
 		return nil, err
 	}
 
@@ -331,6 +284,132 @@ func LoadArchive(archivePath, extractDir string, opts LoadArchiveOptions) (*Load
 		ConfigDir:  filepath.Join(absExtract, "config"),
 		ModulesDir: filepath.Join(absExtract, "modules"),
 	}, nil
+}
+
+func normalizeLoadArchiveLimits(opts *LoadArchiveOptions) {
+	if opts.MaxSingleFileBytes <= 0 {
+		opts.MaxSingleFileBytes = DefaultMaxSingleFileBytes
+	}
+	if opts.MaxTotalBytes <= 0 {
+		opts.MaxTotalBytes = DefaultMaxTotalBytes
+	}
+	if opts.MaxEntries <= 0 {
+		opts.MaxEntries = DefaultMaxEntries
+	}
+}
+
+type archiveParts struct {
+	manifestBytes []byte
+	planBytes     []byte
+	lockBytes     []byte
+	hasLock       bool
+	bundleEntries []archiveEntry
+}
+
+func classifyArchiveEntries(entries []archiveEntry) (archiveParts, error) {
+	var parts archiveParts
+	var hasManifest, hasPlan bool
+	parts.bundleEntries = make([]archiveEntry, 0, len(entries))
+
+	for _, entry := range entries {
+		switch entry.name {
+		case manifestEntryName:
+			hasManifest = true
+			parts.manifestBytes = entry.data
+		case planEntryName:
+			hasPlan = true
+			parts.planBytes = entry.data
+		case pluginLockEntryName:
+			parts.hasLock = true
+			parts.lockBytes = entry.data
+		default:
+			parts.bundleEntries = append(parts.bundleEntries, entry)
+		}
+	}
+
+	if !hasManifest {
+		return archiveParts{}, fmt.Errorf("plan archive missing %s", manifestEntryName)
+	}
+	if !hasPlan {
+		return archiveParts{}, fmt.Errorf("plan archive missing %s", planEntryName)
+	}
+	sort.Slice(parts.bundleEntries, func(i, j int) bool {
+		return parts.bundleEntries[i].name < parts.bundleEntries[j].name
+	})
+	return parts, nil
+}
+
+func decodeArchiveManifest(parts archiveParts) (Manifest, error) {
+	var manifest Manifest
+	if err := json.Unmarshal(parts.manifestBytes, &manifest); err != nil {
+		return Manifest{}, fmt.Errorf("decode %s: %w", manifestEntryName, err)
+	}
+	if manifest.FormatVersion != archiveFormatVersion {
+		return Manifest{}, fmt.Errorf("unsupported archive format_version %d", manifest.FormatVersion)
+	}
+	if manifest.SofaDSL != archiveSofaDSL {
+		return Manifest{}, fmt.Errorf("unsupported archive sofa_dsl %q", manifest.SofaDSL)
+	}
+	if manifest.PlanSHA256 == "" || manifest.BundleSHA256 == "" {
+		return Manifest{}, fmt.Errorf("%s is missing required sha256 digests", manifestEntryName)
+	}
+	if sha256Hex(parts.planBytes) != manifest.PlanSHA256 {
+		return Manifest{}, fmt.Errorf("plan_sha256 mismatch: %s failed integrity check", planEntryName)
+	}
+	return manifest, nil
+}
+
+func decodeArchivePluginLock(parts archiveParts, manifest Manifest) (*harness.PluginLockFile, error) {
+	switch {
+	case manifest.PluginsLockSHA256 != "" && !parts.hasLock:
+		return nil, fmt.Errorf("plan archive missing %s declared in %s", pluginLockEntryName, manifestEntryName)
+	case manifest.PluginsLockSHA256 == "" && parts.hasLock:
+		return nil, fmt.Errorf("plan archive contains unlisted %s", pluginLockEntryName)
+	case parts.hasLock:
+		if sha256Hex(parts.lockBytes) != manifest.PluginsLockSHA256 {
+			return nil, fmt.Errorf("plugins_lock_sha256 mismatch: %s failed integrity check", pluginLockEntryName)
+		}
+		var decodedLock harness.PluginLockFile
+		if err := json.Unmarshal(parts.lockBytes, &decodedLock); err != nil {
+			return nil, fmt.Errorf("decode %s: %w", pluginLockEntryName, err)
+		}
+		if err := harness.ValidateLockFile(decodedLock); err != nil {
+			return nil, fmt.Errorf("invalid %s: %w", pluginLockEntryName, err)
+		}
+		return &decodedLock, nil
+	default:
+		return nil, nil
+	}
+}
+
+func verifyArchiveBundle(parts archiveParts, manifest Manifest) error {
+	if computeBundleSHA256(parts.bundleEntries) != manifest.BundleSHA256 {
+		return fmt.Errorf("bundle_sha256 mismatch: archive bundle failed integrity check")
+	}
+	return nil
+}
+
+func decodeArchivePlan(planBytes []byte, pluginLock *harness.PluginLockFile) (*Plan, error) {
+	planned, err := Unmarshal(planBytes)
+	if err != nil {
+		return nil, fmt.Errorf("decode %s: %w", planEntryName, err)
+	}
+	if err := validateArchiveHarnessLocks(planned, pluginLock); err != nil {
+		return nil, err
+	}
+	return planned, nil
+}
+
+func extractArchiveBundle(extractDir string, parts archiveParts) (string, error) {
+	absExtract, err := filepath.Abs(extractDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve extract directory: %w", err)
+	}
+	absExtract = filepath.Clean(absExtract)
+	if err := extractBundleEntries(absExtract, parts.bundleEntries, parts.lockBytes, parts.hasLock); err != nil {
+		return "", err
+	}
+	return absExtract, nil
 }
 
 func readValidatedArchiveEntries(archivePath string, opts LoadArchiveOptions) ([]archiveEntry, error) {
@@ -742,37 +821,45 @@ func validateArchiveHarnessLocks(planned *Plan, pluginLock *harness.PluginLockFi
 	if pluginLock != nil {
 		effectiveLock = *pluginLock
 	}
-	var walk func(*Plan) error
-	walk = func(p *Plan) error {
-		if p == nil {
-			return nil
-		}
-		for _, node := range p.nodes {
-			switch node.Kind {
-			case "harness":
-				cfg, isRemote, err := harnessConfigFromNode(node)
-				if err != nil {
-					return err
-				}
-				if isRemote {
-					if err := cfg.Validate(); err != nil {
-						return fmt.Errorf("harness %q: %w", cfg.Name, err)
-					}
-					if err := harness.CanSatisfyHarnessLock(cfg, effectiveLock); err != nil {
-						return err
-					}
-				}
-			case "module":
-				if node.Module != nil {
-					if err := walk(node.Module.Plan); err != nil {
-						return err
-					}
-				}
-			}
-		}
+	return walkPlanHarnessLocks(planned, effectiveLock)
+}
+
+func walkPlanHarnessLocks(planned *Plan, lock harness.PluginLockFile) error {
+	if planned == nil {
 		return nil
 	}
-	return walk(planned)
+	for _, node := range planned.nodes {
+		if err := validateNodeHarnessLock(node, lock); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateNodeHarnessLock(node NodeSpec, lock harness.PluginLockFile) error {
+	switch node.Kind {
+	case "harness":
+		return validateHarnessNodeLock(node, lock)
+	case "module":
+		if node.Module != nil {
+			return walkPlanHarnessLocks(node.Module.Plan, lock)
+		}
+	}
+	return nil
+}
+
+func validateHarnessNodeLock(node NodeSpec, lock harness.PluginLockFile) error {
+	cfg, isRemote, err := harnessConfigFromNode(node)
+	if err != nil {
+		return err
+	}
+	if !isRemote {
+		return nil
+	}
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("harness %q: %w", cfg.Name, err)
+	}
+	return harness.CanSatisfyHarnessLock(cfg, lock)
 }
 
 func harnessConfigFromNode(node NodeSpec) (harnessspec.HarnessConfig, bool, error) {
@@ -860,8 +947,14 @@ func walkCleanBundleDir(
 	}
 	defer func() { _ = root.Close() }()
 
-	dirs := make(map[string]bool)
-	entries := make([]archiveEntry, 0)
+	state := &bundleWalkState{
+		root:                  root,
+		bundlePrefix:          bundlePrefix,
+		skipInitializedMarker: skipInitializedMarker,
+		activePrefixes:        activePrefixes,
+		dirs:                  make(map[string]bool),
+		entries:               make([]archiveEntry, 0),
+	}
 
 	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -870,52 +963,80 @@ func walkCleanBundleDir(
 		if rel == "." {
 			return nil
 		}
-		slashRel := filepath.ToSlash(rel)
-		linfo, lerr := root.Lstat(rel)
-		if lerr != nil {
-			return fmt.Errorf("inspect %q: %w", slashRel, lerr)
-		}
-		if linfo.Mode()&fs.ModeSymlink != 0 {
-			return fmt.Errorf("entry %q is a symlink, which is not allowed in archive bundles", slashRel)
-		}
-		if linfo.IsDir() {
-			name := d.Name()
-			if name == ".git" || name == ".sofa" {
-				return fs.SkipDir
-			}
-			if activePrefixes != nil && !matchesActiveModuleDir(slashRel, activePrefixes) {
-				return fs.SkipDir
-			}
-			bundleDir := bundlePrefix + "/" + slashRel
-			dirs[bundleDir] = true
-			entries = append(entries, archiveEntry{name: bundleDir + "/", isDir: true, mode: archiveDirMode})
-			return nil
-		}
-		if !linfo.Mode().IsRegular() {
-			return fmt.Errorf("entry %q is not a regular file", slashRel)
-		}
-		name := d.Name()
-		if name == ".git" || strings.HasSuffix(name, ".sofaplan") || isSofaVarsFile(name) || (skipInitializedMarker && name == ".initialized.json") {
-			return nil
-		}
-		if activePrefixes != nil && !matchesActiveModuleFile(slashRel, activePrefixes) {
-			return nil
-		}
-		data, err := readRootRegularFile(root, rel)
+		entry, skipDir, err := state.visit(rel, d)
 		if err != nil {
 			return err
 		}
-		entries = append(entries, archiveEntry{
-			name: bundlePrefix + "/" + slashRel,
-			mode: determineBundleFileMode(linfo.Mode(), data),
-			data: data,
-		})
+		if entry != nil {
+			state.entries = append(state.entries, *entry)
+		}
+		if skipDir {
+			return fs.SkipDir
+		}
 		return nil
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	return entries, dirs, nil
+	return state.entries, state.dirs, nil
+}
+
+type bundleWalkState struct {
+	root                  *os.Root
+	bundlePrefix          string
+	skipInitializedMarker bool
+	activePrefixes        map[string]struct{}
+	dirs                  map[string]bool
+	entries               []archiveEntry
+}
+
+func (s *bundleWalkState) visit(rel string, d fs.DirEntry) (*archiveEntry, bool, error) {
+	slashRel := filepath.ToSlash(rel)
+	linfo, err := s.root.Lstat(rel)
+	if err != nil {
+		return nil, false, fmt.Errorf("inspect %q: %w", slashRel, err)
+	}
+	if linfo.Mode()&fs.ModeSymlink != 0 {
+		return nil, false, fmt.Errorf("entry %q is a symlink, which is not allowed in archive bundles", slashRel)
+	}
+	if linfo.IsDir() {
+		return s.visitDir(slashRel, d.Name())
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("entry %q is not a regular file", slashRel)
+	}
+	return s.visitFile(rel, slashRel, d.Name(), linfo)
+}
+
+func (s *bundleWalkState) visitDir(slashRel, name string) (*archiveEntry, bool, error) {
+	if name == ".git" || name == ".sofa" {
+		return nil, true, nil
+	}
+	if s.activePrefixes != nil && !matchesActiveModuleDir(slashRel, s.activePrefixes) {
+		return nil, true, nil
+	}
+	bundleDir := s.bundlePrefix + "/" + slashRel
+	s.dirs[bundleDir] = true
+	return &archiveEntry{name: bundleDir + "/", isDir: true, mode: archiveDirMode}, false, nil
+}
+
+func (s *bundleWalkState) visitFile(rel, slashRel, name string, linfo fs.FileInfo) (*archiveEntry, bool, error) {
+	if name == ".git" || strings.HasSuffix(name, ".sofaplan") || isSofaVarsFile(name) ||
+		(s.skipInitializedMarker && name == ".initialized.json") {
+		return nil, false, nil
+	}
+	if s.activePrefixes != nil && !matchesActiveModuleFile(slashRel, s.activePrefixes) {
+		return nil, false, nil
+	}
+	data, err := readRootRegularFile(s.root, rel)
+	if err != nil {
+		return nil, false, err
+	}
+	return &archiveEntry{
+		name: s.bundlePrefix + "/" + slashRel,
+		mode: determineBundleFileMode(linfo.Mode(), data),
+		data: data,
+	}, false, nil
 }
 
 func matchesActiveModuleDir(slashRel string, activePrefixes map[string]struct{}) bool {

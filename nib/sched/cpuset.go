@@ -34,56 +34,71 @@ func ParseCPUSet(raw string) (CPUSet, error) {
 		return set, nil
 	}
 	for _, part := range strings.Split(s, ",") {
-		token := strings.TrimSpace(part)
-		if token == "" {
-			return nil, fmt.Errorf("wontonsched: invalid CPU set %q: empty element", raw)
-		}
-		if !validCPUToken(token) {
-			return nil, fmt.Errorf("wontonsched: invalid CPU set %q: unexpected characters in %q", raw, token)
-		}
-		lo, hi, isRange := strings.Cut(token, "-")
-		if !isRange {
-			id, err := strconv.Atoi(token)
-			if err != nil {
-				return nil, fmt.Errorf("wontonsched: invalid CPU set %q: %q is not a CPU id", raw, token)
-			}
-			if id < 0 {
-				return nil, fmt.Errorf("wontonsched: invalid CPU set %q: negative CPU id %d", raw, id)
-			}
-			set[id] = struct{}{}
-			continue
-		}
-		if lo == "" || hi == "" || strings.Contains(hi, "-") {
-			return nil, fmt.Errorf("wontonsched: invalid CPU set %q: malformed range %q", raw, token)
-		}
-		start, err := strconv.Atoi(lo)
-		if err != nil {
-			return nil, fmt.Errorf("wontonsched: invalid CPU set %q: %q is not a CPU id", raw, lo)
-		}
-		end, err := strconv.Atoi(hi)
-		if err != nil {
-			return nil, fmt.Errorf("wontonsched: invalid CPU set %q: %q is not a CPU id", raw, hi)
-		}
-		if start < 0 || end < 0 {
-			return nil, fmt.Errorf("wontonsched: invalid CPU set %q: negative CPU id in %q", raw, token)
-		}
-		if start > end {
-			return nil, fmt.Errorf("wontonsched: invalid CPU set %q: reversed range %q", raw, token)
-		}
-		// Both endpoints are validated non-negative with start <= end, so the
-		// subtraction cannot wrap; >= enforces the inclusive cardinality bound
-		// (end-start+1 <= maxCPURangeSpan).
-		if end-start >= maxCPURangeSpan {
-			return nil, fmt.Errorf("wontonsched: invalid CPU set %q: range %q is too large", raw, token)
-		}
-		for id := start; ; id++ {
-			set[id] = struct{}{}
-			if id == end {
-				break
-			}
+		if err := addCPUSetToken(set, raw, part); err != nil {
+			return nil, err
 		}
 	}
 	return set, nil
+}
+
+func addCPUSetToken(set CPUSet, raw, part string) error {
+	token := strings.TrimSpace(part)
+	if token == "" {
+		return fmt.Errorf("wontonsched: invalid CPU set %q: empty element", raw)
+	}
+	if !validCPUToken(token) {
+		return fmt.Errorf("wontonsched: invalid CPU set %q: unexpected characters in %q", raw, token)
+	}
+	lo, hi, isRange := strings.Cut(token, "-")
+	if !isRange {
+		return addSingleCPU(set, raw, token)
+	}
+	return addCPURange(set, raw, token, lo, hi)
+}
+
+func addSingleCPU(set CPUSet, raw, token string) error {
+	id, err := strconv.Atoi(token)
+	if err != nil {
+		return fmt.Errorf("wontonsched: invalid CPU set %q: %q is not a CPU id", raw, token)
+	}
+	if id < 0 {
+		return fmt.Errorf("wontonsched: invalid CPU set %q: negative CPU id %d", raw, id)
+	}
+	set[id] = struct{}{}
+	return nil
+}
+
+func addCPURange(set CPUSet, raw, token, lo, hi string) error {
+	if lo == "" || hi == "" || strings.Contains(hi, "-") {
+		return fmt.Errorf("wontonsched: invalid CPU set %q: malformed range %q", raw, token)
+	}
+	start, err := strconv.Atoi(lo)
+	if err != nil {
+		return fmt.Errorf("wontonsched: invalid CPU set %q: %q is not a CPU id", raw, lo)
+	}
+	end, err := strconv.Atoi(hi)
+	if err != nil {
+		return fmt.Errorf("wontonsched: invalid CPU set %q: %q is not a CPU id", raw, hi)
+	}
+	if start < 0 || end < 0 {
+		return fmt.Errorf("wontonsched: invalid CPU set %q: negative CPU id in %q", raw, token)
+	}
+	if start > end {
+		return fmt.Errorf("wontonsched: invalid CPU set %q: reversed range %q", raw, token)
+	}
+	// Both endpoints are validated non-negative with start <= end, so the
+	// subtraction cannot wrap; >= enforces the inclusive cardinality bound
+	// (end-start+1 <= maxCPURangeSpan).
+	if end-start >= maxCPURangeSpan {
+		return fmt.Errorf("wontonsched: invalid CPU set %q: range %q is too large", raw, token)
+	}
+	for id := start; ; id++ {
+		set[id] = struct{}{}
+		if id == end {
+			break
+		}
+	}
+	return nil
 }
 
 func validCPUToken(token string) bool {

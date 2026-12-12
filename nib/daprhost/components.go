@@ -134,78 +134,90 @@ func WriteComponents(stateDir, keyFilePath string) (string, error) {
 	}
 
 	dbURI := "file:" + filepath.ToSlash(filepath.Join(absStateDir, "actor-state.db"))
+	if err := writeComponentManifests(componentsDir, componentManifests(absKeyFile, dbURI)); err != nil {
+		return "", err
+	}
+	return componentsDir, nil
+}
 
-	manifests := []struct {
-		fileName string
-		doc      componentManifest
-	}{
-		{
-			fileName: "local-secrets.yaml",
-			doc: componentManifest{
-				APIVersion: "dapr.io/v1alpha1",
-				Kind:       "Component",
-				Metadata:   componentMeta{Name: SecretStoreComponentName},
-				Spec: componentSpec{
-					Type:    "secretstores.local.file",
-					Version: "v1",
-					Metadata: []componentMetaItem{
-						{Name: "secretsFile", Value: absKeyFile},
-					},
-				},
-			},
-		},
-		{
-			fileName: "statestore.yaml",
-			doc: componentManifest{
-				APIVersion: "dapr.io/v1alpha1",
-				Kind:       "Component",
-				Metadata:   componentMeta{Name: StateStoreComponentName},
-				Spec: componentSpec{
-					Type:    "state.sqlite",
-					Version: "v1",
-					Metadata: []componentMetaItem{
-						{Name: "connectionString", Value: dbURI},
-						{Name: "actorStateStore", Value: "true"},
-						{
-							Name: "primaryEncryptionKey",
-							SecretKeyRef: &secretKeyRef{
-								Name: masterKeyJSONField,
-								Key:  masterKeyJSONField,
-							},
-						},
-					},
-				},
-				Auth: &componentAuthSpec{
-					SecretStore: SecretStoreComponentName,
-				},
-			},
-		},
-		{
-			fileName: "pubsub.yaml",
-			doc: componentManifest{
-				APIVersion: "dapr.io/v1alpha1",
-				Kind:       "Component",
-				Metadata:   componentMeta{Name: PubSubComponentName},
-				Spec: componentSpec{
-					Type:    "pubsub.in-memory",
-					Version: "v1",
-				},
+type componentFile struct {
+	fileName string
+	doc      componentManifest
+}
+
+func componentManifests(keyFilePath, dbURI string) []componentFile {
+	return []componentFile{
+		{fileName: "local-secrets.yaml", doc: localSecretsManifest(keyFilePath)},
+		{fileName: "statestore.yaml", doc: stateStoreManifest(dbURI)},
+		{fileName: "pubsub.yaml", doc: pubSubManifest()},
+	}
+}
+
+func localSecretsManifest(keyFilePath string) componentManifest {
+	return componentManifest{
+		APIVersion: "dapr.io/v1alpha1",
+		Kind:       "Component",
+		Metadata:   componentMeta{Name: SecretStoreComponentName},
+		Spec: componentSpec{
+			Type:    "secretstores.local.file",
+			Version: "v1",
+			Metadata: []componentMetaItem{
+				{Name: "secretsFile", Value: keyFilePath},
 			},
 		},
 	}
+}
 
+func stateStoreManifest(dbURI string) componentManifest {
+	return componentManifest{
+		APIVersion: "dapr.io/v1alpha1",
+		Kind:       "Component",
+		Metadata:   componentMeta{Name: StateStoreComponentName},
+		Spec: componentSpec{
+			Type:    "state.sqlite",
+			Version: "v1",
+			Metadata: []componentMetaItem{
+				{Name: "connectionString", Value: dbURI},
+				{Name: "actorStateStore", Value: "true"},
+				{
+					Name: "primaryEncryptionKey",
+					SecretKeyRef: &secretKeyRef{
+						Name: masterKeyJSONField,
+						Key:  masterKeyJSONField,
+					},
+				},
+			},
+		},
+		Auth: &componentAuthSpec{
+			SecretStore: SecretStoreComponentName,
+		},
+	}
+}
+
+func pubSubManifest() componentManifest {
+	return componentManifest{
+		APIVersion: "dapr.io/v1alpha1",
+		Kind:       "Component",
+		Metadata:   componentMeta{Name: PubSubComponentName},
+		Spec: componentSpec{
+			Type:    "pubsub.in-memory",
+			Version: "v1",
+		},
+	}
+}
+
+func writeComponentManifests(componentsDir string, manifests []componentFile) error {
 	for _, m := range manifests {
 		encoded, err := yaml.Marshal(&m.doc)
 		if err != nil {
-			return "", fmt.Errorf("marshal %s: %w", m.fileName, err)
+			return fmt.Errorf("marshal %s: %w", m.fileName, err)
 		}
 		targetPath := filepath.Join(componentsDir, m.fileName)
 		if err := writeRestrictedFileAtomic(componentsDir, targetPath, encoded, false); err != nil {
-			return "", fmt.Errorf("write %s: %w", m.fileName, err)
+			return fmt.Errorf("write %s: %w", m.fileName, err)
 		}
 	}
-
-	return componentsDir, nil
+	return nil
 }
 
 type daprConfigManifest struct {

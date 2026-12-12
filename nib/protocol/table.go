@@ -114,96 +114,58 @@ func LookupMergeTransition(
 }
 
 func buildOutboxTable() OutboxTable {
+	table := make(OutboxTable, len(allHandoffBoundaries)*len(allOutboxStates)*len(allAckVerdicts))
+	for _, rows := range []OutboxTable{
+		outboxWorkerToActorRows(),
+		outboxStandardRows(BoundaryNodeToRun),
+		outboxStandardRows(BoundaryMergeToRun),
+		outboxStandardRows(BoundaryRegistryToOwner),
+		outboxStandardRows(BoundaryPublicationToMerge),
+		outboxStandardRows(BoundaryPublicationToDownstream),
+	} {
+		for key, directive := range rows {
+			table[key] = directive
+		}
+	}
+	return table
+}
+
+func outboxWorkerToActorRows() OutboxTable {
+	boundary := BoundaryWorkerToActor
 	return OutboxTable{
-		{BoundaryWorkerToActor, OutboxIdle, AckAccepted}:       outboxSettled(false),
-		{BoundaryWorkerToActor, OutboxIdle, AckDuplicateNoOp}:  outboxSettled(false),
-		{BoundaryWorkerToActor, OutboxIdle, AckStaleOrDeleted}: outboxSettled(false),
-		{BoundaryWorkerToActor, OutboxIdle, AckRetryableError}: outboxRetry(OutboxIdle),
+		{boundary, OutboxIdle, AckAccepted}:       outboxSettled(false),
+		{boundary, OutboxIdle, AckDuplicateNoOp}:  outboxSettled(false),
+		{boundary, OutboxIdle, AckStaleOrDeleted}: outboxSettled(false),
+		{boundary, OutboxIdle, AckRetryableError}: outboxRetry(OutboxIdle),
 
-		{BoundaryWorkerToActor, OutboxPendingAck, AckAccepted}:       outboxSettled(true),
-		{BoundaryWorkerToActor, OutboxPendingAck, AckDuplicateNoOp}:  outboxSettled(true),
-		{BoundaryWorkerToActor, OutboxPendingAck, AckStaleOrDeleted}: outboxSettled(true),
-		{BoundaryWorkerToActor, OutboxPendingAck, AckRetryableError}: outboxRetry(OutboxPendingAck),
+		{boundary, OutboxPendingAck, AckAccepted}:       outboxSettled(true),
+		{boundary, OutboxPendingAck, AckDuplicateNoOp}:  outboxSettled(true),
+		{boundary, OutboxPendingAck, AckStaleOrDeleted}: outboxSettled(true),
+		{boundary, OutboxPendingAck, AckRetryableError}: outboxRetry(OutboxPendingAck),
 
-		{BoundaryWorkerToActor, OutboxSettled, AckAccepted}:       outboxSettled(false),
-		{BoundaryWorkerToActor, OutboxSettled, AckDuplicateNoOp}:  outboxSettled(false),
-		{BoundaryWorkerToActor, OutboxSettled, AckStaleOrDeleted}: outboxSettled(false),
-		{BoundaryWorkerToActor, OutboxSettled, AckRetryableError}: outboxRetry(OutboxSettled),
+		{boundary, OutboxSettled, AckAccepted}:       outboxSettled(false),
+		{boundary, OutboxSettled, AckDuplicateNoOp}:  outboxSettled(false),
+		{boundary, OutboxSettled, AckStaleOrDeleted}: outboxSettled(false),
+		{boundary, OutboxSettled, AckRetryableError}: outboxRetry(OutboxSettled),
+	}
+}
 
-		{BoundaryNodeToRun, OutboxIdle, AckAccepted}:       outboxSettled(false),
-		{BoundaryNodeToRun, OutboxIdle, AckDuplicateNoOp}:  outboxSettled(false),
-		{BoundaryNodeToRun, OutboxIdle, AckStaleOrDeleted}: outboxSettled(false),
-		{BoundaryNodeToRun, OutboxIdle, AckRetryableError}: outboxRetry(OutboxIdle),
+func outboxStandardRows(boundary HandoffBoundary) OutboxTable {
+	return OutboxTable{
+		{boundary, OutboxIdle, AckAccepted}:       outboxSettled(false),
+		{boundary, OutboxIdle, AckDuplicateNoOp}:  outboxSettled(false),
+		{boundary, OutboxIdle, AckStaleOrDeleted}: outboxSettled(false),
+		{boundary, OutboxIdle, AckRetryableError}: outboxRetry(OutboxIdle),
 
-		{BoundaryNodeToRun, OutboxPendingAck, AckAccepted}:       outboxSettled(false),
-		{BoundaryNodeToRun, OutboxPendingAck, AckDuplicateNoOp}:  outboxSettled(false),
-		{BoundaryNodeToRun, OutboxPendingAck, AckStaleOrDeleted}: outboxSettled(false),
-		{BoundaryNodeToRun, OutboxPendingAck, AckRetryableError}: outboxRetry(OutboxPendingAck),
+		{boundary, OutboxPendingAck, AckAccepted}:       outboxSettled(false),
+		{boundary, OutboxPendingAck, AckDuplicateNoOp}:  outboxSettled(false),
+		{boundary, OutboxPendingAck, AckStaleOrDeleted}: outboxSettled(false),
+		{boundary, OutboxPendingAck, AckRetryableError}: outboxRetry(OutboxPendingAck),
 
-		{BoundaryNodeToRun, OutboxSettled, AckAccepted}:       outboxSettled(false),
-		{BoundaryNodeToRun, OutboxSettled, AckDuplicateNoOp}:  outboxSettled(false),
-		{BoundaryNodeToRun, OutboxSettled, AckStaleOrDeleted}: outboxSettled(false),
-		{BoundaryNodeToRun, OutboxSettled, AckRetryableError}: outboxRetry(OutboxSettled),
-
-		{BoundaryMergeToRun, OutboxIdle, AckAccepted}:       outboxSettled(false),
-		{BoundaryMergeToRun, OutboxIdle, AckDuplicateNoOp}:  outboxSettled(false),
-		{BoundaryMergeToRun, OutboxIdle, AckStaleOrDeleted}: outboxSettled(false),
-		{BoundaryMergeToRun, OutboxIdle, AckRetryableError}: outboxRetry(OutboxIdle),
-
-		{BoundaryMergeToRun, OutboxPendingAck, AckAccepted}:       outboxSettled(false),
-		{BoundaryMergeToRun, OutboxPendingAck, AckDuplicateNoOp}:  outboxSettled(false),
-		{BoundaryMergeToRun, OutboxPendingAck, AckStaleOrDeleted}: outboxSettled(false),
-		{BoundaryMergeToRun, OutboxPendingAck, AckRetryableError}: outboxRetry(OutboxPendingAck),
-
-		{BoundaryMergeToRun, OutboxSettled, AckAccepted}:       outboxSettled(false),
-		{BoundaryMergeToRun, OutboxSettled, AckDuplicateNoOp}:  outboxSettled(false),
-		{BoundaryMergeToRun, OutboxSettled, AckStaleOrDeleted}: outboxSettled(false),
-		{BoundaryMergeToRun, OutboxSettled, AckRetryableError}: outboxRetry(OutboxSettled),
-
-		{BoundaryRegistryToOwner, OutboxIdle, AckAccepted}:       outboxSettled(false),
-		{BoundaryRegistryToOwner, OutboxIdle, AckDuplicateNoOp}:  outboxSettled(false),
-		{BoundaryRegistryToOwner, OutboxIdle, AckStaleOrDeleted}: outboxSettled(false),
-		{BoundaryRegistryToOwner, OutboxIdle, AckRetryableError}: outboxRetry(OutboxIdle),
-
-		{BoundaryRegistryToOwner, OutboxPendingAck, AckAccepted}:       outboxSettled(false),
-		{BoundaryRegistryToOwner, OutboxPendingAck, AckDuplicateNoOp}:  outboxSettled(false),
-		{BoundaryRegistryToOwner, OutboxPendingAck, AckStaleOrDeleted}: outboxSettled(false),
-		{BoundaryRegistryToOwner, OutboxPendingAck, AckRetryableError}: outboxRetry(OutboxPendingAck),
-
-		{BoundaryRegistryToOwner, OutboxSettled, AckAccepted}:       outboxSettled(false),
-		{BoundaryRegistryToOwner, OutboxSettled, AckDuplicateNoOp}:  outboxSettled(false),
-		{BoundaryRegistryToOwner, OutboxSettled, AckStaleOrDeleted}: outboxSettled(false),
-		{BoundaryRegistryToOwner, OutboxSettled, AckRetryableError}: outboxRetry(OutboxSettled),
-
-		{BoundaryPublicationToMerge, OutboxIdle, AckAccepted}:       outboxSettled(false),
-		{BoundaryPublicationToMerge, OutboxIdle, AckDuplicateNoOp}:  outboxSettled(false),
-		{BoundaryPublicationToMerge, OutboxIdle, AckStaleOrDeleted}: outboxSettled(false),
-		{BoundaryPublicationToMerge, OutboxIdle, AckRetryableError}: outboxRetry(OutboxIdle),
-
-		{BoundaryPublicationToMerge, OutboxPendingAck, AckAccepted}:       outboxSettled(false),
-		{BoundaryPublicationToMerge, OutboxPendingAck, AckDuplicateNoOp}:  outboxSettled(false),
-		{BoundaryPublicationToMerge, OutboxPendingAck, AckStaleOrDeleted}: outboxSettled(false),
-		{BoundaryPublicationToMerge, OutboxPendingAck, AckRetryableError}: outboxRetry(OutboxPendingAck),
-
-		{BoundaryPublicationToMerge, OutboxSettled, AckAccepted}:       outboxSettled(false),
-		{BoundaryPublicationToMerge, OutboxSettled, AckDuplicateNoOp}:  outboxSettled(false),
-		{BoundaryPublicationToMerge, OutboxSettled, AckStaleOrDeleted}: outboxSettled(false),
-		{BoundaryPublicationToMerge, OutboxSettled, AckRetryableError}: outboxRetry(OutboxSettled),
-
-		{BoundaryPublicationToDownstream, OutboxIdle, AckAccepted}:       outboxSettled(false),
-		{BoundaryPublicationToDownstream, OutboxIdle, AckDuplicateNoOp}:  outboxSettled(false),
-		{BoundaryPublicationToDownstream, OutboxIdle, AckStaleOrDeleted}: outboxSettled(false),
-		{BoundaryPublicationToDownstream, OutboxIdle, AckRetryableError}: outboxRetry(OutboxIdle),
-
-		{BoundaryPublicationToDownstream, OutboxPendingAck, AckAccepted}:       outboxSettled(false),
-		{BoundaryPublicationToDownstream, OutboxPendingAck, AckDuplicateNoOp}:  outboxSettled(false),
-		{BoundaryPublicationToDownstream, OutboxPendingAck, AckStaleOrDeleted}: outboxSettled(false),
-		{BoundaryPublicationToDownstream, OutboxPendingAck, AckRetryableError}: outboxRetry(OutboxPendingAck),
-
-		{BoundaryPublicationToDownstream, OutboxSettled, AckAccepted}:       outboxSettled(false),
-		{BoundaryPublicationToDownstream, OutboxSettled, AckDuplicateNoOp}:  outboxSettled(false),
-		{BoundaryPublicationToDownstream, OutboxSettled, AckStaleOrDeleted}: outboxSettled(false),
-		{BoundaryPublicationToDownstream, OutboxSettled, AckRetryableError}: outboxRetry(OutboxSettled),
+		{boundary, OutboxSettled, AckAccepted}:       outboxSettled(false),
+		{boundary, OutboxSettled, AckDuplicateNoOp}:  outboxSettled(false),
+		{boundary, OutboxSettled, AckStaleOrDeleted}: outboxSettled(false),
+		{boundary, OutboxSettled, AckRetryableError}: outboxRetry(OutboxSettled),
 	}
 }
 

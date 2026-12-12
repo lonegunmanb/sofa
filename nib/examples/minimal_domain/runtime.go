@@ -47,48 +47,21 @@ func newMiniRuntime(rootDir, runID, nodeAddr string) (*miniRuntime, error) {
 		return nil, fmt.Errorf("create local blob store: %w", err)
 	}
 
-	ctx := context.Background()
-	reg := genregistry.NewProcessRegistryActor(genregistry.Options{})
-	reg.SetID(registry.GlobalActorID)
-	reg.SetStateManager(miniStateManager("ProcessRegistryActor", registry.GlobalActorID, nil))
-
 	const processID = "mini-research-worker"
 	const appID = "mini-research-worker-app"
-	if _, err := reg.RegisterProcess(ctx, &registry.RegisterProcessReq{
-		ProcessID:      processID,
-		AppID:          appID,
-		MaxConcurrency: 2,
-		Arch:           "linux/" + runtime.GOARCH,
-	}); err != nil {
-		return nil, fmt.Errorf("register worker process: %w", err)
+	reg, err := newMiniRegistry(context.Background(), processID, appID)
+	if err != nil {
+		return nil, err
 	}
 
 	notifier := &miniRunNotifier{}
 	dispatcher := &miniDispatcher{}
-	nodeActor := node.NewNodeActor(node.Options{
-		SlotManager:      reg,
-		WorkerDispatcher: dispatcher,
-		RunNotifier:      notifier,
-		BlobStore:        store,
-		Clock:            func() time.Time { return time.Now().UTC() },
-	})
-	nodeID, err := node.EncodeNodeActorID(runID, nodeAddr)
+	nodeActor, err := newMiniNodeActor(reg, dispatcher, notifier, store, runID, nodeAddr)
 	if err != nil {
-		return nil, fmt.Errorf("encode node actor id: %w", err)
+		return nil, err
 	}
-	nodeActor.SetID(nodeID)
-	nodeActor.SetStateManager(miniStateManager("NodeActor", nodeID, nil))
 
-	controller := &miniNodeController{actor: nodeActor}
-	runActor := run.NewRunActor(run.RunOptions{
-		BlobStore:      store,
-		NodeController: controller,
-		GitAdapter:     stubGitAdapter{},
-		Hooks:          miniHooks{},
-		Clock:          func() time.Time { return time.Now().UTC() },
-	})
-	runActor.SetID(runID)
-	runActor.SetStateManager(miniStateManager("RunActor", runID, nil))
+	runActor := newMiniRunActor(runID, store, nodeActor)
 	notifier.run = runActor
 
 	executor := &miniExecutor{
@@ -96,16 +69,9 @@ func newMiniRuntime(rootDir, runID, nodeAddr string) (*miniRuntime, error) {
 		started:      make(chan uint64, 8),
 		drained:      make(chan []string, 8),
 	}
-	workerDaemon, err := daemon.New(daemon.Options{
-		ProcessID:    processID,
-		AppID:        appID,
-		DevMode:      true,
-		BlobStore:    store,
-		NodeExecutor: executor,
-		NodeReporter: &miniNodeReporter{actor: nodeActor},
-	})
+	workerDaemon, err := newMiniWorkerDaemon(store, executor, nodeActor, processID, appID)
 	if err != nil {
-		return nil, fmt.Errorf("construct worker daemon: %w", err)
+		return nil, err
 	}
 	svc := newMiniDaprService()
 	if err := workerDaemon.RegisterHandlers(svc); err != nil {
@@ -125,6 +91,81 @@ func newMiniRuntime(rootDir, runID, nodeAddr string) (*miniRuntime, error) {
 		Backend:  &miniBackend{runActor: runActor, nodeActor: nodeActor},
 		service:  svc,
 	}, nil
+}
+
+func newMiniRegistry(ctx context.Context, processID, appID string) (*genregistry.ProcessRegistryActor, error) {
+	reg := genregistry.NewProcessRegistryActor(genregistry.Options{})
+	reg.SetID(registry.GlobalActorID)
+	reg.SetStateManager(miniStateManager("ProcessRegistryActor", registry.GlobalActorID, nil))
+
+	if _, err := reg.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:      processID,
+		AppID:          appID,
+		MaxConcurrency: 2,
+		Arch:           "linux/" + runtime.GOARCH,
+	}); err != nil {
+		return nil, fmt.Errorf("register worker process: %w", err)
+	}
+	return reg, nil
+}
+
+func newMiniNodeActor(
+	reg *genregistry.ProcessRegistryActor,
+	dispatcher *miniDispatcher,
+	notifier *miniRunNotifier,
+	store *blob.LocalStore,
+	runID string,
+	nodeAddr string,
+) (*node.NodeActor, error) {
+	nodeActor := node.NewNodeActor(node.Options{
+		SlotManager:      reg,
+		WorkerDispatcher: dispatcher,
+		RunNotifier:      notifier,
+		BlobStore:        store,
+		Clock:            func() time.Time { return time.Now().UTC() },
+	})
+	nodeID, err := node.EncodeNodeActorID(runID, nodeAddr)
+	if err != nil {
+		return nil, fmt.Errorf("encode node actor id: %w", err)
+	}
+	nodeActor.SetID(nodeID)
+	nodeActor.SetStateManager(miniStateManager("NodeActor", nodeID, nil))
+	return nodeActor, nil
+}
+
+func newMiniRunActor(runID string, store *blob.LocalStore, nodeActor *node.NodeActor) *run.RunActor {
+	controller := &miniNodeController{actor: nodeActor}
+	runActor := run.NewRunActor(run.RunOptions{
+		BlobStore:      store,
+		NodeController: controller,
+		GitAdapter:     stubGitAdapter{},
+		Hooks:          miniHooks{},
+		Clock:          func() time.Time { return time.Now().UTC() },
+	})
+	runActor.SetID(runID)
+	runActor.SetStateManager(miniStateManager("RunActor", runID, nil))
+	return runActor
+}
+
+func newMiniWorkerDaemon(
+	store *blob.LocalStore,
+	executor *miniExecutor,
+	nodeActor *node.NodeActor,
+	processID string,
+	appID string,
+) (*daemon.WorkerDaemon, error) {
+	workerDaemon, err := daemon.New(daemon.Options{
+		ProcessID:    processID,
+		AppID:        appID,
+		DevMode:      true,
+		BlobStore:    store,
+		NodeExecutor: executor,
+		NodeReporter: &miniNodeReporter{actor: nodeActor},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("construct worker daemon: %w", err)
+	}
+	return workerDaemon, nil
 }
 
 // Close stops any in-flight daemon task and waits for it to exit.

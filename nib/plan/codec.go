@@ -117,7 +117,6 @@ func encodePlan(planned *Plan) (wirePlan, error) {
 		Directory:           planned.directory,
 		BundlePath:          planned.bundlePath,
 		Nodes:               make([]wireNode, len(planned.nodes)),
-		Outputs:             make(map[string]wireOutput, len(planned.outputs)),
 		Context:             make(map[string]wireValue, len(planned.context)),
 		LocalExpressions:    planned.LocalExpressions(),
 		DeferredValidations: planned.DeferredValidations(),
@@ -125,60 +124,94 @@ func encodePlan(planned *Plan) (wirePlan, error) {
 		PluginLock:          planned.PluginLock(),
 	}
 	for i, node := range planned.nodes {
-		cfgVal := node.Config
-		if cfgVal == cty.NilVal {
-			cfgVal = cty.EmptyObjectVal
-		}
-		config, err := encodeValue(cfgVal)
+		encodedNode, err := encodeWireNode(node)
 		if err != nil {
-			return wirePlan{}, fmt.Errorf("node %q config: %w", node.Address, err)
+			return wirePlan{}, err
 		}
-		result.Nodes[i] = wireNode{
-			Address:          node.Address,
-			CanonicalAddress: node.CanonicalAddress,
-			Kind:             node.Kind,
-			Dependencies:     node.Dependencies,
-			Config:           config,
-			Origin:           node.Origin,
-		}
-		if node.Module != nil {
-			child, err := encodePlan(node.Module.Plan)
-			if err != nil {
-				return wirePlan{}, fmt.Errorf("module %q: %w", node.Address, err)
-			}
-			inputs := make(map[string]wireValue, len(node.Module.Inputs))
-			for k, v := range node.Module.Inputs {
-				encodedInput, err := encodeValue(v)
-				if err != nil {
-					return wirePlan{}, fmt.Errorf("module %q input %q: %w", node.Address, k, err)
-				}
-				inputs[k] = encodedInput
-			}
-			var timeoutNanos *int64
-			if node.Module.Timeout != nil {
-				ns := int64(*node.Module.Timeout)
-				timeoutNanos = &ns
-			}
-			result.Nodes[i].Module = &wireModule{
-				Plan:                child,
-				Source:              node.Module.Source,
-				CanonicalAddress:    node.Module.CanonicalAddress,
-				BundlePath:          node.Module.BundlePath,
-				Parallelism:         node.Module.Parallelism,
-				TimeoutNanos:        timeoutNanos,
-				TimeoutRaw:          node.Module.TimeoutRaw,
-				Inputs:              inputs,
-				InputExprs:          node.Module.InputExprs,
-				DeferredValidations: node.Module.DeferredValidations,
-			}
-		}
+		result.Nodes[i] = encodedNode
 	}
-	for name, output := range planned.outputs {
+
+	outputs, err := encodeWireOutputs(planned.outputs)
+	if err != nil {
+		return wirePlan{}, err
+	}
+	result.Outputs = outputs
+
+	contextValues, err := encodeWireContext(planned.context)
+	if err != nil {
+		return wirePlan{}, err
+	}
+	result.Context = contextValues
+	return result, nil
+}
+
+func encodeWireNode(node NodeSpec) (wireNode, error) {
+	cfgVal := node.Config
+	if cfgVal == cty.NilVal {
+		cfgVal = cty.EmptyObjectVal
+	}
+	config, err := encodeValue(cfgVal)
+	if err != nil {
+		return wireNode{}, fmt.Errorf("node %q config: %w", node.Address, err)
+	}
+	encoded := wireNode{
+		Address:          node.Address,
+		CanonicalAddress: node.CanonicalAddress,
+		Kind:             node.Kind,
+		Dependencies:     node.Dependencies,
+		Config:           config,
+		Origin:           node.Origin,
+	}
+	if node.Module != nil {
+		module, err := encodeWireModule(node)
+		if err != nil {
+			return wireNode{}, err
+		}
+		encoded.Module = module
+	}
+	return encoded, nil
+}
+
+func encodeWireModule(node NodeSpec) (*wireModule, error) {
+	child, err := encodePlan(node.Module.Plan)
+	if err != nil {
+		return nil, fmt.Errorf("module %q: %w", node.Address, err)
+	}
+	inputs := make(map[string]wireValue, len(node.Module.Inputs))
+	for k, v := range node.Module.Inputs {
+		encodedInput, err := encodeValue(v)
+		if err != nil {
+			return nil, fmt.Errorf("module %q input %q: %w", node.Address, k, err)
+		}
+		inputs[k] = encodedInput
+	}
+	var timeoutNanos *int64
+	if node.Module.Timeout != nil {
+		ns := int64(*node.Module.Timeout)
+		timeoutNanos = &ns
+	}
+	return &wireModule{
+		Plan:                child,
+		Source:              node.Module.Source,
+		CanonicalAddress:    node.Module.CanonicalAddress,
+		BundlePath:          node.Module.BundlePath,
+		Parallelism:         node.Module.Parallelism,
+		TimeoutNanos:        timeoutNanos,
+		TimeoutRaw:          node.Module.TimeoutRaw,
+		Inputs:              inputs,
+		InputExprs:          node.Module.InputExprs,
+		DeferredValidations: node.Module.DeferredValidations,
+	}, nil
+}
+
+func encodeWireOutputs(outputs map[string]OutputSpec) (map[string]wireOutput, error) {
+	result := make(map[string]wireOutput, len(outputs))
+	for name, output := range outputs {
 		value, err := encodeValue(output.Value)
 		if err != nil {
-			return wirePlan{}, fmt.Errorf("output %q: %w", name, err)
+			return nil, fmt.Errorf("output %q: %w", name, err)
 		}
-		result.Outputs[name] = wireOutput{
+		result[name] = wireOutput{
 			Value:       value,
 			Description: output.Description,
 			Sensitive:   output.Sensitive,
@@ -186,12 +219,17 @@ func encodePlan(planned *Plan) (wirePlan, error) {
 			SourceURLs:  output.SourceURLs,
 		}
 	}
-	for name, value := range planned.context {
+	return result, nil
+}
+
+func encodeWireContext(contextValues map[string]cty.Value) (map[string]wireValue, error) {
+	result := make(map[string]wireValue, len(contextValues))
+	for name, value := range contextValues {
 		encoded, err := encodeValue(value)
 		if err != nil {
-			return wirePlan{}, fmt.Errorf("context %q: %w", name, err)
+			return nil, fmt.Errorf("context %q: %w", name, err)
 		}
-		result.Context[name] = encoded
+		result[name] = encoded
 	}
 	return result, nil
 }
@@ -200,81 +238,17 @@ func decodePlan(wire wirePlan) (*Plan, error) {
 	if wire.FormatVersion != FormatVersion {
 		return nil, fmt.Errorf("unsupported nested plan format_version %d", wire.FormatVersion)
 	}
-	nodes := make([]NodeSpec, len(wire.Nodes))
-	for i, node := range wire.Nodes {
-		config, err := decodeValue(node.Config)
-		if err != nil {
-			return nil, fmt.Errorf("node %q config: %w", node.Address, err)
-		}
-		nodes[i] = NodeSpec{
-			Address:          node.Address,
-			CanonicalAddress: node.CanonicalAddress,
-			Kind:             node.Kind,
-			Dependencies:     node.Dependencies,
-			Config:           config,
-			Origin:           node.Origin,
-		}
-		if node.Module != nil {
-			child, err := decodePlan(node.Module.Plan)
-			if err != nil {
-				return nil, fmt.Errorf("module %q: %w", node.Address, err)
-			}
-			var inputs map[string]cty.Value
-			if len(node.Module.Inputs) > 0 {
-				inputs = make(map[string]cty.Value, len(node.Module.Inputs))
-				for k, v := range node.Module.Inputs {
-					decodedInput, err := decodeValue(v)
-					if err != nil {
-						return nil, fmt.Errorf("module %q input %q: %w", node.Address, k, err)
-					}
-					inputs[k] = decodedInput
-				}
-			}
-			var timeout *time.Duration
-			if node.Module.TimeoutNanos != nil {
-				d := time.Duration(*node.Module.TimeoutNanos)
-				timeout = &d
-			}
-			nodes[i].Module = &ModuleSpec{
-				Plan:                child,
-				Source:              node.Module.Source,
-				CanonicalAddress:    node.Module.CanonicalAddress,
-				BundlePath:          node.Module.BundlePath,
-				Parallelism:         node.Module.Parallelism,
-				Timeout:             timeout,
-				TimeoutRaw:          node.Module.TimeoutRaw,
-				Inputs:              inputs,
-				InputExprs:          node.Module.InputExprs,
-				DeferredValidations: node.Module.DeferredValidations,
-			}
-		}
+	nodes, err := decodeWireNodes(wire.Nodes)
+	if err != nil {
+		return nil, err
 	}
-
-	outputs := make(map[string]OutputSpec, len(wire.Outputs))
-	for name, output := range wire.Outputs {
-		value, err := decodeValue(output.Value)
-		if err != nil {
-			return nil, fmt.Errorf("output %q: %w", name, err)
-		}
-		outputs[name] = OutputSpec{
-			Value:       value,
-			Description: output.Description,
-			Sensitive:   output.Sensitive,
-			Expression:  output.Expression,
-			SourceURLs:  output.SourceURLs,
-		}
+	outputs, err := decodeWireOutputs(wire.Outputs)
+	if err != nil {
+		return nil, err
 	}
-
-	var contextValues map[string]cty.Value
-	if len(wire.Context) > 0 {
-		contextValues = make(map[string]cty.Value, len(wire.Context))
-		for name, encoded := range wire.Context {
-			value, err := decodeValue(encoded)
-			if err != nil {
-				return nil, fmt.Errorf("context %q: %w", name, err)
-			}
-			contextValues[name] = value
-		}
+	contextValues, err := decodeWireContext(wire.Context)
+	if err != nil {
+		return nil, err
 	}
 
 	return New(Args{
@@ -288,6 +262,110 @@ func decodePlan(wire wirePlan) (*Plan, error) {
 		Tools:               wire.Tools,
 		PluginLock:          wire.PluginLock,
 	})
+}
+
+func decodeWireNodes(nodes []wireNode) ([]NodeSpec, error) {
+	decoded := make([]NodeSpec, len(nodes))
+	for i, node := range nodes {
+		decodedNode, err := decodeWireNode(node)
+		if err != nil {
+			return nil, err
+		}
+		decoded[i] = decodedNode
+	}
+	return decoded, nil
+}
+
+func decodeWireNode(node wireNode) (NodeSpec, error) {
+	config, err := decodeValue(node.Config)
+	if err != nil {
+		return NodeSpec{}, fmt.Errorf("node %q config: %w", node.Address, err)
+	}
+	decoded := NodeSpec{
+		Address:          node.Address,
+		CanonicalAddress: node.CanonicalAddress,
+		Kind:             node.Kind,
+		Dependencies:     node.Dependencies,
+		Config:           config,
+		Origin:           node.Origin,
+	}
+	if node.Module == nil {
+		return decoded, nil
+	}
+	module, err := decodeWireModule(node)
+	if err != nil {
+		return NodeSpec{}, err
+	}
+	decoded.Module = module
+	return decoded, nil
+}
+
+func decodeWireModule(node wireNode) (*ModuleSpec, error) {
+	child, err := decodePlan(node.Module.Plan)
+	if err != nil {
+		return nil, fmt.Errorf("module %q: %w", node.Address, err)
+	}
+	var inputs map[string]cty.Value
+	if len(node.Module.Inputs) > 0 {
+		inputs = make(map[string]cty.Value, len(node.Module.Inputs))
+		for k, v := range node.Module.Inputs {
+			decodedInput, err := decodeValue(v)
+			if err != nil {
+				return nil, fmt.Errorf("module %q input %q: %w", node.Address, k, err)
+			}
+			inputs[k] = decodedInput
+		}
+	}
+	var timeout *time.Duration
+	if node.Module.TimeoutNanos != nil {
+		d := time.Duration(*node.Module.TimeoutNanos)
+		timeout = &d
+	}
+	return &ModuleSpec{
+		Plan:                child,
+		Source:              node.Module.Source,
+		CanonicalAddress:    node.Module.CanonicalAddress,
+		BundlePath:          node.Module.BundlePath,
+		Parallelism:         node.Module.Parallelism,
+		Timeout:             timeout,
+		TimeoutRaw:          node.Module.TimeoutRaw,
+		Inputs:              inputs,
+		InputExprs:          node.Module.InputExprs,
+		DeferredValidations: node.Module.DeferredValidations,
+	}, nil
+}
+
+func decodeWireOutputs(outputs map[string]wireOutput) (map[string]OutputSpec, error) {
+	result := make(map[string]OutputSpec, len(outputs))
+	for name, output := range outputs {
+		value, err := decodeValue(output.Value)
+		if err != nil {
+			return nil, fmt.Errorf("output %q: %w", name, err)
+		}
+		result[name] = OutputSpec{
+			Value:       value,
+			Description: output.Description,
+			Sensitive:   output.Sensitive,
+			Expression:  output.Expression,
+			SourceURLs:  output.SourceURLs,
+		}
+	}
+	return result, nil
+}
+
+func decodeWireContext(contextValues map[string]wireValue) (map[string]cty.Value, error) {
+	if len(contextValues) == 0 {
+		return nil, nil
+	}
+	result := make(map[string]cty.Value, len(contextValues))
+	for name, encoded := range contextValues {
+		value, err := decodeValue(encoded)
+		if err != nil {
+			return nil, fmt.Errorf("context %q: %w", name, err)
+		}
+		result[name] = value
+	}
+	return result, nil
 }
 
 func encodeValue(value cty.Value) (wireValue, error) {

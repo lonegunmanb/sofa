@@ -109,20 +109,11 @@ func resolveChildModuleSourceDir(mod *ModuleSpec, childBundlePath, parentSourceD
 		return ""
 	}
 	if strings.TrimSpace(source.RootSourceDir) != "" {
-		if module.IsLocalSource(mod.Source) {
-			cand := filepath.FromSlash(mod.Source)
-			if !filepath.IsAbs(cand) && parentSourceDir != "" {
-				cand = filepath.Join(parentSourceDir, cand)
-			}
-			if abs, err := filepath.Abs(cand); err == nil {
-				return filepath.Clean(abs)
-			}
+		if dir := resolveLocalModuleDir(mod.Source, parentSourceDir); dir != "" {
+			return dir
 		}
-		if strings.HasPrefix(childBundlePath, "modules/") && strings.TrimSpace(source.ModulesDir) != "" {
-			rel := strings.TrimPrefix(childBundlePath, "modules/")
-			if abs, err := filepath.Abs(filepath.Join(source.ModulesDir, filepath.FromSlash(rel))); err == nil {
-				return filepath.Clean(abs)
-			}
+		if dir := resolveModulesDirPath(childBundlePath, source.ModulesDir); dir != "" {
+			return dir
 		}
 	}
 	if mod.Plan != nil && strings.TrimSpace(mod.Plan.Directory()) != "" {
@@ -130,22 +121,40 @@ func resolveChildModuleSourceDir(mod *ModuleSpec, childBundlePath, parentSourceD
 			return filepath.Clean(abs)
 		}
 	}
-	if strings.HasPrefix(childBundlePath, "modules/") && strings.TrimSpace(source.ModulesDir) != "" {
-		rel := strings.TrimPrefix(childBundlePath, "modules/")
-		if abs, err := filepath.Abs(filepath.Join(source.ModulesDir, filepath.FromSlash(rel))); err == nil {
-			return filepath.Clean(abs)
-		}
+	if dir := resolveModulesDirPath(childBundlePath, source.ModulesDir); dir != "" {
+		return dir
 	}
-	if module.IsLocalSource(mod.Source) && parentSourceDir != "" {
-		cand := filepath.FromSlash(mod.Source)
-		if !filepath.IsAbs(cand) {
-			cand = filepath.Join(parentSourceDir, cand)
-		}
-		if abs, err := filepath.Abs(cand); err == nil {
-			return filepath.Clean(abs)
-		}
+	if parentSourceDir != "" {
+		return resolveLocalModuleDir(mod.Source, parentSourceDir)
 	}
 	return ""
+}
+
+func resolveLocalModuleDir(source, parentSourceDir string) string {
+	if !module.IsLocalSource(source) {
+		return ""
+	}
+	cand := filepath.FromSlash(source)
+	if !filepath.IsAbs(cand) && parentSourceDir != "" {
+		cand = filepath.Join(parentSourceDir, cand)
+	}
+	abs, err := filepath.Abs(cand)
+	if err != nil {
+		return ""
+	}
+	return filepath.Clean(abs)
+}
+
+func resolveModulesDirPath(childBundlePath, modulesDir string) string {
+	if !strings.HasPrefix(childBundlePath, "modules/") || strings.TrimSpace(modulesDir) == "" {
+		return ""
+	}
+	rel := strings.TrimPrefix(childBundlePath, "modules/")
+	abs, err := filepath.Abs(filepath.Join(modulesDir, filepath.FromSlash(rel)))
+	if err != nil {
+		return ""
+	}
+	return filepath.Clean(abs)
 }
 
 func (n *skillNormalizer) normalizePlan(p *Plan, defaultBundleBase, moduleSourceDir string, source ArchiveSource) (*Plan, error) {
@@ -158,45 +167,8 @@ func (n *skillNormalizer) normalizePlan(p *Plan, defaultBundleBase, moduleSource
 	}
 	nodes := p.Nodes()
 	for i := range nodes {
-		node := &nodes[i]
-		switch node.Kind {
-		case "worker":
-			updatedCfg, changed, err := n.normalizeWorkerConfig(node.Address, node.CanonicalAddress, node.Config, base, moduleSourceDir)
-			if err != nil {
-				return nil, err
-			}
-			if changed {
-				node.Config = updatedCfg
-			}
-		case "dynamic_worker", "serialized_worker":
-			updatedCfg, changed, err := n.normalizeDynamicWorkerConfig(node.Address, node.CanonicalAddress, node.Config, base, moduleSourceDir)
-			if err != nil {
-				return nil, err
-			}
-			if changed {
-				node.Config = updatedCfg
-			}
-		case "arbitrator":
-			updatedCfg, changed, err := n.normalizeArbitratorConfig(node.Address, node.CanonicalAddress, node.Config, base, moduleSourceDir)
-			if err != nil {
-				return nil, err
-			}
-			if changed {
-				node.Config = updatedCfg
-			}
-		case "module":
-			if node.Module != nil && node.Module.Plan != nil {
-				childBase := node.Module.BundlePath
-				if childBase == "" {
-					childBase = node.Module.Plan.BundlePath()
-				}
-				childSourceDir := resolveChildModuleSourceDir(node.Module, childBase, moduleSourceDir, source)
-				childPlan, err := n.normalizePlan(node.Module.Plan, childBase, childSourceDir, source)
-				if err != nil {
-					return nil, err
-				}
-				node.Module.Plan = childPlan
-			}
+		if err := n.normalizePlanNode(&nodes[i], base, moduleSourceDir, source); err != nil {
+			return nil, err
 		}
 	}
 	return &Plan{
@@ -210,6 +182,56 @@ func (n *skillNormalizer) normalizePlan(p *Plan, defaultBundleBase, moduleSource
 		tools:               cloneTools(p.tools),
 		pluginLock:          clonePluginLock(p.pluginLock),
 	}, nil
+}
+
+func (n *skillNormalizer) normalizePlanNode(
+	node *NodeSpec,
+	base, moduleSourceDir string,
+	source ArchiveSource,
+) error {
+	var updated cty.Value
+	var changed bool
+	var err error
+	switch node.Kind {
+	case "worker":
+		updated, changed, err = n.normalizeWorkerConfig(node.Address, node.CanonicalAddress, node.Config, base, moduleSourceDir)
+	case "dynamic_worker", "serialized_worker":
+		updated, changed, err = n.normalizeDynamicWorkerConfig(node.Address, node.CanonicalAddress, node.Config, base, moduleSourceDir)
+	case "arbitrator":
+		updated, changed, err = n.normalizeArbitratorConfig(node.Address, node.CanonicalAddress, node.Config, base, moduleSourceDir)
+	case "module":
+		return n.normalizeChildModulePlan(node, moduleSourceDir, source)
+	default:
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if changed {
+		node.Config = updated
+	}
+	return nil
+}
+
+func (n *skillNormalizer) normalizeChildModulePlan(
+	node *NodeSpec,
+	moduleSourceDir string,
+	source ArchiveSource,
+) error {
+	if node.Module == nil || node.Module.Plan == nil {
+		return nil
+	}
+	childBase := node.Module.BundlePath
+	if childBase == "" {
+		childBase = node.Module.Plan.BundlePath()
+	}
+	childSourceDir := resolveChildModuleSourceDir(node.Module, childBase, moduleSourceDir, source)
+	childPlan, err := n.normalizePlan(node.Module.Plan, childBase, childSourceDir, source)
+	if err != nil {
+		return err
+	}
+	node.Module.Plan = childPlan
+	return nil
 }
 
 // normalizeDynamicWorkerConfig normalizes skill_directories inside every decoded workers
@@ -295,44 +317,16 @@ func (n *skillNormalizer) normalizeWorkerConfig(
 	}
 
 	if unmarked.Type().HasAttribute("qc") {
-		qcVal := unmarked.GetAttr("qc")
-		if qcVal != cty.NilVal && qcVal.IsKnown() && !qcVal.IsNull() {
-			qcUnmarked, qcMarks := qcVal.Unmark()
-			if qcUnmarked.Type().IsObjectType() {
-				var qcAttrs map[string]cty.Value
-				if qcUnmarked.Type().HasAttribute("skill_directories") {
-					updatedQCList, qcChanged, err := n.normalizeSkillDirList(displayAddr, qcUnmarked.GetAttr("skill_directories"), moduleBundlePath, moduleSourceDir)
-					if err != nil {
-						return cty.NilVal, false, err
-					}
-					if qcChanged {
-						qcAttrs = qcUnmarked.AsValueMap()
-						qcAttrs["skill_directories"] = updatedQCList
-					}
-				}
-				// The inline duo-review snapshot carries its own copy of both experts' skill
-				// directories, which the remote sandbox must resolve exactly like the node's.
-				if qcUnmarked.Type().HasAttribute("arbitrator_config") {
-					arbitratorVal := qcUnmarked.GetAttr("arbitrator_config")
-					updatedArbitrator, arbitratorChanged, err := n.normalizeExpertSkillDirs(displayAddr+".arbitrator_config", arbitratorVal, moduleBundlePath, moduleSourceDir)
-					if err != nil {
-						return cty.NilVal, false, err
-					}
-					if arbitratorChanged {
-						if qcAttrs == nil {
-							qcAttrs = qcUnmarked.AsValueMap()
-						}
-						qcAttrs["arbitrator_config"] = updatedArbitrator
-					}
-				}
-				if qcAttrs != nil {
-					if attrs == nil {
-						attrs = unmarked.AsValueMap()
-					}
-					attrs["qc"] = cty.ObjectVal(qcAttrs).WithMarks(qcMarks)
-					changed = true
-				}
+		updatedQC, qcChanged, err := n.normalizeQCConfig(displayAddr, unmarked.GetAttr("qc"), moduleBundlePath, moduleSourceDir)
+		if err != nil {
+			return cty.NilVal, false, err
+		}
+		if qcChanged {
+			if attrs == nil {
+				attrs = unmarked.AsValueMap()
 			}
+			attrs["qc"] = updatedQC
+			changed = true
 		}
 	}
 
@@ -340,6 +334,51 @@ func (n *skillNormalizer) normalizeWorkerConfig(
 		return cfg, false, nil
 	}
 	return cty.ObjectVal(attrs).WithMarks(cfgMarks), true, nil
+}
+
+func (n *skillNormalizer) normalizeQCConfig(
+	displayAddr string,
+	qcVal cty.Value,
+	moduleBundlePath, moduleSourceDir string,
+) (cty.Value, bool, error) {
+	if qcVal == cty.NilVal || !qcVal.IsKnown() || qcVal.IsNull() {
+		return qcVal, false, nil
+	}
+	qcUnmarked, qcMarks := qcVal.Unmark()
+	if !qcUnmarked.Type().IsObjectType() {
+		return qcVal, false, nil
+	}
+
+	var qcAttrs map[string]cty.Value
+	if qcUnmarked.Type().HasAttribute("skill_directories") {
+		updatedQCList, qcChanged, err := n.normalizeSkillDirList(displayAddr, qcUnmarked.GetAttr("skill_directories"), moduleBundlePath, moduleSourceDir)
+		if err != nil {
+			return cty.NilVal, false, err
+		}
+		if qcChanged {
+			qcAttrs = qcUnmarked.AsValueMap()
+			qcAttrs["skill_directories"] = updatedQCList
+		}
+	}
+	// The inline duo-review snapshot carries its own copy of both experts' skill
+	// directories, which the remote sandbox must resolve exactly like the node's.
+	if qcUnmarked.Type().HasAttribute("arbitrator_config") {
+		arbitratorVal := qcUnmarked.GetAttr("arbitrator_config")
+		updatedArbitrator, arbitratorChanged, err := n.normalizeExpertSkillDirs(displayAddr+".arbitrator_config", arbitratorVal, moduleBundlePath, moduleSourceDir)
+		if err != nil {
+			return cty.NilVal, false, err
+		}
+		if arbitratorChanged {
+			if qcAttrs == nil {
+				qcAttrs = qcUnmarked.AsValueMap()
+			}
+			qcAttrs["arbitrator_config"] = updatedArbitrator
+		}
+	}
+	if qcAttrs == nil {
+		return qcVal, false, nil
+	}
+	return cty.ObjectVal(qcAttrs).WithMarks(qcMarks), true, nil
 }
 
 // normalizeArbitratorConfig normalizes skill_directories inside both expert blocks of an
@@ -479,66 +518,97 @@ func (n *skillNormalizer) classifyAndCollectSkillDir(
 	}
 	slash := filepath.ToSlash(trimmed)
 
-	// 1. Container paths: /workspace, /workspace/..., /.sofa/imports/...
-	if slash == "/workspace" || strings.HasPrefix(slash, "/workspace/") ||
-		slash == "/.sofa/imports" || strings.HasPrefix(slash, "/.sofa/imports/") {
-		cleaned := path.Clean(slash)
-		if cleaned != "/workspace" && !strings.HasPrefix(cleaned, "/workspace/") &&
-			cleaned != "/.sofa/imports" && !strings.HasPrefix(cleaned, "/.sofa/imports/") {
-			return "", fmt.Errorf("%s skill_directories entry %q escapes container path", nodeAddr, raw)
-		}
-		return raw, nil
+	if result, matched, err := classifyContainerSkillPath(slash, nodeAddr, raw); matched {
+		return result, err
+	}
+	if result, matched, err := n.classifyHomeSkillPath(trimmed, slash, nodeAddr, raw); matched {
+		return result, err
+	}
+	if result, matched, err := n.classifyAbsoluteSkillPath(trimmed, slash, nodeAddr, raw); matched {
+		return result, err
 	}
 
-	// 2a. Home-expanded external paths: ~ or ~/...
-	if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) {
-		home, err := os.UserHomeDir()
-		if err != nil || strings.TrimSpace(home) == "" {
-			return "", fmt.Errorf("%s skill_directories entry %q cannot resolve user home directory: %w", nodeAddr, raw, err)
-		}
-		rel := strings.TrimPrefix(strings.TrimPrefix(slash, "~"), "/")
-		absClient := filepath.Clean(filepath.Join(home, filepath.FromSlash(rel)))
-		return n.collectExternalSkillDir(nodeAddr, raw, absClient)
-	}
-
-	// 2b. Absolute host paths (e.g. D:/x, C:\x, /home/u/x when not /workspace or /.sofa/imports).
-	if filepath.IsAbs(trimmed) || strings.HasPrefix(slash, "/") || (len(slash) >= 2 && isASCIIAlpha(slash[0]) && slash[1] == ':') {
-		hostPath := filepath.FromSlash(trimmed)
-		absClient, err := filepath.Abs(hostPath)
-		if err != nil {
-			return "", fmt.Errorf("%s skill_directories entry %q is invalid: %w", nodeAddr, raw, err)
-		}
-		return n.collectExternalSkillDir(nodeAddr, raw, filepath.Clean(absClient))
-	}
-
-	// 3. Bundle-prefixed paths ("config/...", "modules/<name>/...") when not explicitly relative ("./", "../").
 	modBase := moduleBundlePath
 	if modBase == "" {
 		modBase = "config"
 	}
-	if !strings.HasPrefix(slash, "./") && !strings.HasPrefix(slash, "../") && slash != "." && slash != ".." {
-		if slash == modBase || strings.HasPrefix(slash, modBase+"/") {
-			relFromMod := strings.TrimPrefix(strings.TrimPrefix(slash, modBase), "/")
-			if relFromMod == "" {
-				relFromMod = "."
-			}
-			return n.resolveClientRelativeSkillDir(nodeAddr, raw, relFromMod, modBase, moduleSourceDir)
-		}
-		if slash == "config" || strings.HasPrefix(slash, "config/") ||
-			slash == "modules" || strings.HasPrefix(slash, "modules/") {
-			cleaned := path.Clean(slash)
-			if cleaned == "config" || strings.HasPrefix(cleaned, "config/") ||
-				cleaned == "modules" || strings.HasPrefix(cleaned, "modules/") {
-				if err := n.requireBundleDir(nodeAddr, raw, cleaned); err != nil {
-					return "", err
-				}
-				return cleaned, nil
-			}
-		}
+	if result, matched, err := n.classifyBundleSkillPath(slash, modBase, nodeAddr, raw, moduleSourceDir); matched {
+		return result, err
 	}
 
-	// 4. Relative paths resolved on the client against the module's source directory.
+	// Relative paths resolved on the client against the module's source directory.
 	return n.resolveClientRelativeSkillDir(nodeAddr, raw, slash, modBase, moduleSourceDir)
+}
+
+func classifyContainerSkillPath(slash, nodeAddr, raw string) (string, bool, error) {
+	isContainer := slash == "/workspace" || strings.HasPrefix(slash, "/workspace/") ||
+		slash == "/.sofa/imports" || strings.HasPrefix(slash, "/.sofa/imports/")
+	if !isContainer {
+		return "", false, nil
+	}
+	cleaned := path.Clean(slash)
+	if cleaned != "/workspace" && !strings.HasPrefix(cleaned, "/workspace/") &&
+		cleaned != "/.sofa/imports" && !strings.HasPrefix(cleaned, "/.sofa/imports/") {
+		return "", true, fmt.Errorf("%s skill_directories entry %q escapes container path", nodeAddr, raw)
+	}
+	return raw, true, nil
+}
+
+func (n *skillNormalizer) classifyHomeSkillPath(trimmed, slash, nodeAddr, raw string) (string, bool, error) {
+	if trimmed != "~" && !strings.HasPrefix(trimmed, "~/") && !strings.HasPrefix(trimmed, `~\`) {
+		return "", false, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return "", true, fmt.Errorf("%s skill_directories entry %q cannot resolve user home directory: %w", nodeAddr, raw, err)
+	}
+	rel := strings.TrimPrefix(strings.TrimPrefix(slash, "~"), "/")
+	absClient := filepath.Clean(filepath.Join(home, filepath.FromSlash(rel)))
+	result, err := n.collectExternalSkillDir(nodeAddr, raw, absClient)
+	return result, true, err
+}
+
+func (n *skillNormalizer) classifyAbsoluteSkillPath(trimmed, slash, nodeAddr, raw string) (string, bool, error) {
+	isAbsolute := filepath.IsAbs(trimmed) || strings.HasPrefix(slash, "/") ||
+		(len(slash) >= 2 && isASCIIAlpha(slash[0]) && slash[1] == ':')
+	if !isAbsolute {
+		return "", false, nil
+	}
+	hostPath := filepath.FromSlash(trimmed)
+	absClient, err := filepath.Abs(hostPath)
+	if err != nil {
+		return "", true, fmt.Errorf("%s skill_directories entry %q is invalid: %w", nodeAddr, raw, err)
+	}
+	result, err := n.collectExternalSkillDir(nodeAddr, raw, filepath.Clean(absClient))
+	return result, true, err
+}
+
+func (n *skillNormalizer) classifyBundleSkillPath(
+	slash, modBase, nodeAddr, raw, moduleSourceDir string,
+) (string, bool, error) {
+	if strings.HasPrefix(slash, "./") || strings.HasPrefix(slash, "../") || slash == "." || slash == ".." {
+		return "", false, nil
+	}
+	if slash == modBase || strings.HasPrefix(slash, modBase+"/") {
+		relFromMod := strings.TrimPrefix(strings.TrimPrefix(slash, modBase), "/")
+		if relFromMod == "" {
+			relFromMod = "."
+		}
+		result, err := n.resolveClientRelativeSkillDir(nodeAddr, raw, relFromMod, modBase, moduleSourceDir)
+		return result, true, err
+	}
+	if slash == "config" || strings.HasPrefix(slash, "config/") ||
+		slash == "modules" || strings.HasPrefix(slash, "modules/") {
+		cleaned := path.Clean(slash)
+		if cleaned == "config" || strings.HasPrefix(cleaned, "config/") ||
+			cleaned == "modules" || strings.HasPrefix(cleaned, "modules/") {
+			if err := n.requireBundleDir(nodeAddr, raw, cleaned); err != nil {
+				return "", true, err
+			}
+			return cleaned, true, nil
+		}
+	}
+	return "", false, nil
 }
 
 func (n *skillNormalizer) resolveClientRelativeSkillDir(

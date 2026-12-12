@@ -267,79 +267,113 @@ func (m *Manager) Start(ctx context.Context) (daprclient.Client, error) {
 		return nil, errors.New("daprhost: manager already started")
 	}
 
-	keyPath, err := EnsureMasterKey(m.stateDir)
+	componentsDir, configPath, err := m.prepareComponents()
 	if err != nil {
 		return nil, err
 	}
-	componentsDir, err := WriteComponents(m.stateDir, keyPath)
+	rollback := func() {
+		_ = m.stopLocked(context.Background())
+	}
+
+	schedAddr, err := m.startScheduler(ctx, rollback)
 	if err != nil {
 		return nil, err
+	}
+	daprdProc, err := m.startDaprd(ctx, schedAddr, componentsDir, configPath, rollback)
+	if err != nil {
+		return nil, err
+	}
+	client, err := m.connectClient(ctx, daprdProc, rollback)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.waitForReadiness(ctx, client, daprdProc, rollback); err != nil {
+		return nil, err
+	}
+
+	m.started = true
+	return client, nil
+}
+
+func (m *Manager) prepareComponents() (string, string, error) {
+	keyPath, err := EnsureMasterKey(m.stateDir)
+	if err != nil {
+		return "", "", err
+	}
+	componentsDir, err := WriteComponents(m.stateDir, keyPath)
+	if err != nil {
+		return "", "", err
 	}
 	var configPath string
 	if m.nameResolutionDBPath != "" {
 		configPath, err = WriteNameResolutionConfig(m.stateDir, m.nameResolutionDBPath)
 		if err != nil {
-			return nil, err
+			return "", "", err
 		}
 	}
+	return componentsDir, configPath, nil
+}
 
-	rollback := func() {
-		_ = m.stopLocked(context.Background())
-	}
-
-	var schedAddr string
+func (m *Manager) startScheduler(ctx context.Context, rollback func()) (string, error) {
 	if m.externalSchedulerAddr != "" {
-		schedAddr = m.externalSchedulerAddr
-	} else {
-		schedDir := filepath.Join(m.stateDir, "scheduler")
-		if err := os.MkdirAll(schedDir, 0o700); err != nil {
-			return nil, fmt.Errorf("daprhost: create scheduler data dir: %w", err)
-		}
-
-		schedPorts, err := reserveLoopbackPorts(5) // grpc, healthz, metrics, etcd-client, etcd-peer
-		if err != nil {
-			return nil, fmt.Errorf("daprhost: allocate scheduler loopback ports: %w", err)
-		}
-		schedPort := schedPorts[0]
-		schedHealthzPort := schedPorts[1]
-		schedMetricsPort := schedPorts[2]
-		etcdClientPort := schedPorts[3]
-		etcdPeerPort := schedPorts[4]
-
-		schedArgs := []string{
-			"--mode=standalone",
-			"--id=dapr-scheduler-server-0",
-			"--etcd-embed=true",
-			"--etcd-data-dir=" + schedDir,
-			"--placement-enabled=true",
-			"--listen-address=127.0.0.1",
-			"--port=" + strconv.Itoa(schedPort),
-			"--healthz-listen-address=127.0.0.1",
-			"--healthz-port=" + strconv.Itoa(schedHealthzPort),
-			"--metrics-listen-address=127.0.0.1",
-			"--metrics-port=" + strconv.Itoa(schedMetricsPort),
-			"--enable-metrics=false",
-			"--etcd-client-listen-address=127.0.0.1",
-			"--etcd-client-port=" + strconv.Itoa(etcdClientPort),
-			"--etcd-initial-cluster=dapr-scheduler-server-0=http://127.0.0.1:" + strconv.Itoa(etcdPeerPort),
-			"--log-level=info",
-		}
-
-		schedProc, err := startManagedProcess(m.schedulerBin, schedArgs, nil)
-		if err != nil {
-			return nil, fmt.Errorf("daprhost: start scheduler: %w", err)
-		}
-		m.schedProc = schedProc
-		m.schedulerPort = schedPort
-		schedAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(schedPort))
-
-		healthzURL := fmt.Sprintf("http://127.0.0.1:%d/healthz", schedHealthzPort)
-		if err := m.waitForHTTPReady(ctx, healthzURL, schedProc, http.StatusOK); err != nil {
-			rollback()
-			return nil, fmt.Errorf("daprhost: scheduler readiness check failed: %w\noutput:\n%s", err, schedProc.output.String())
-		}
+		return m.externalSchedulerAddr, nil
 	}
 
+	schedDir := filepath.Join(m.stateDir, "scheduler")
+	if err := os.MkdirAll(schedDir, 0o700); err != nil {
+		return "", fmt.Errorf("daprhost: create scheduler data dir: %w", err)
+	}
+
+	schedPorts, err := reserveLoopbackPorts(5) // grpc, healthz, metrics, etcd-client, etcd-peer
+	if err != nil {
+		return "", fmt.Errorf("daprhost: allocate scheduler loopback ports: %w", err)
+	}
+	schedPort := schedPorts[0]
+	schedHealthzPort := schedPorts[1]
+	schedMetricsPort := schedPorts[2]
+	etcdClientPort := schedPorts[3]
+	etcdPeerPort := schedPorts[4]
+
+	schedArgs := []string{
+		"--mode=standalone",
+		"--id=dapr-scheduler-server-0",
+		"--etcd-embed=true",
+		"--etcd-data-dir=" + schedDir,
+		"--placement-enabled=true",
+		"--listen-address=127.0.0.1",
+		"--port=" + strconv.Itoa(schedPort),
+		"--healthz-listen-address=127.0.0.1",
+		"--healthz-port=" + strconv.Itoa(schedHealthzPort),
+		"--metrics-listen-address=127.0.0.1",
+		"--metrics-port=" + strconv.Itoa(schedMetricsPort),
+		"--enable-metrics=false",
+		"--etcd-client-listen-address=127.0.0.1",
+		"--etcd-client-port=" + strconv.Itoa(etcdClientPort),
+		"--etcd-initial-cluster=dapr-scheduler-server-0=http://127.0.0.1:" + strconv.Itoa(etcdPeerPort),
+		"--log-level=info",
+	}
+
+	schedProc, err := startManagedProcess(m.schedulerBin, schedArgs, nil)
+	if err != nil {
+		return "", fmt.Errorf("daprhost: start scheduler: %w", err)
+	}
+	m.schedProc = schedProc
+	m.schedulerPort = schedPort
+	schedAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(schedPort))
+
+	healthzURL := fmt.Sprintf("http://127.0.0.1:%d/healthz", schedHealthzPort)
+	if err := m.waitForHTTPReady(ctx, healthzURL, schedProc, http.StatusOK); err != nil {
+		rollback()
+		return "", fmt.Errorf("daprhost: scheduler readiness check failed: %w\noutput:\n%s", err, schedProc.output.String())
+	}
+	return schedAddr, nil
+}
+
+func (m *Manager) startDaprd(
+	ctx context.Context,
+	schedAddr, componentsDir, configPath string,
+	rollback func(),
+) (*managedProc, error) {
 	daprPorts, err := reserveLoopbackPorts(5) // http, grpc, internal-grpc, public, metrics
 	if err != nil {
 		rollback()
@@ -380,8 +414,15 @@ func (m *Manager) Start(ctx context.Context) (daprclient.Client, error) {
 		rollback()
 		return nil, fmt.Errorf("daprhost: daprd outbound readiness check failed: %w\noutput:\n%s", err, daprdProc.output.String())
 	}
+	return daprdProc, nil
+}
 
-	grpcAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(daprGRPCPort))
+func (m *Manager) connectClient(
+	ctx context.Context,
+	daprdProc *managedProc,
+	rollback func(),
+) (daprclient.Client, error) {
+	grpcAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(m.daprGRPCPort))
 	client, err := daprclient.NewClientWithAddressContext(ctx, grpcAddr)
 	if err != nil {
 		rollback()
@@ -389,24 +430,30 @@ func (m *Manager) Start(ctx context.Context) (daprclient.Client, error) {
 	}
 	client.WithAuthToken(m.daprAPIToken)
 	m.client = client
+	return client, nil
+}
 
+func (m *Manager) waitForReadiness(
+	ctx context.Context,
+	client daprclient.Client,
+	daprdProc *managedProc,
+	rollback func(),
+) error {
 	if m.appPort > 0 {
 		if err := m.waitForActorPlacementReady(ctx, client, daprdProc); err != nil {
 			rollback()
-			return nil, fmt.Errorf("daprhost: actor runtime readiness check failed: %w\noutput:\n%s", err, daprdProc.output.String())
+			return fmt.Errorf("daprhost: actor runtime readiness check failed: %w\noutput:\n%s", err, daprdProc.output.String())
 		}
-	} else {
-		waitCtx, cancel := m.withReadinessDeadline(ctx)
-		err := client.Wait(waitCtx, m.readinessTimeout)
-		cancel()
-		if err != nil {
-			rollback()
-			return nil, fmt.Errorf("daprhost: dapr gRPC readiness check failed: %w\noutput:\n%s", err, daprdProc.output.String())
-		}
+		return nil
 	}
-
-	m.started = true
-	return client, nil
+	waitCtx, cancel := m.withReadinessDeadline(ctx)
+	err := client.Wait(waitCtx, m.readinessTimeout)
+	cancel()
+	if err != nil {
+		rollback()
+		return fmt.Errorf("daprhost: dapr gRPC readiness check failed: %w\noutput:\n%s", err, daprdProc.output.String())
+	}
+	return nil
 }
 
 // Stop gracefully closes the Dapr client, shuts down daprd and scheduler, and

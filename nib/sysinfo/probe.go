@@ -81,40 +81,68 @@ func Probe(ctx context.Context, opts ProbeOptions) (HostInfo, error) {
 	}
 
 	info := HostInfo{Attributes: make(map[string]string)}
-	attrs := info.Attributes
-	attrs["os"] = runtime.GOOS
-	attrs["arch"] = runtime.GOARCH
+	info.Attributes["os"] = runtime.GOOS
+	info.Attributes["arch"] = runtime.GOARCH
 
-	if hostname, err := reader.Hostname(); err != nil {
+	collectHostnameAttribute(reader, &info)
+	collectIPAttribute(reader, opts, &info)
+	collectCPUAttributes(ctx, reader, &info)
+	memoryErr := collectMemoryAttributes(ctx, reader, &info)
+	vmProbe := probeContainerVM(ctx, reader, &info)
+	info.Attributes["cpu.nested_virt"] = resolveNestedVirtAttribute(opts.NestedVirtMode, vmProbe)
+
+	collectRuntimeAttributes(reader, opts, vmProbe, &info)
+	collectMetaAttributes(opts.Meta, info.Attributes)
+	return info, memoryErr
+}
+
+func collectHostnameAttribute(reader HostReader, info *HostInfo) {
+	hostname, err := reader.Hostname()
+	if err != nil {
 		info.Warnings = append(info.Warnings, fmt.Sprintf("hostname: %v", err))
-	} else if h := strings.TrimSpace(hostname); h != "" {
-		attrs["hostname"] = h
+		return
 	}
+	if h := strings.TrimSpace(hostname); h != "" {
+		info.Attributes["hostname"] = h
+	}
+}
 
+func collectIPAttribute(reader HostReader, opts ProbeOptions, info *HostInfo) {
 	if adv := strings.TrimSpace(opts.AdvertiseIP); adv != "" {
 		if normalized, err := NormalizeAdvertiseIP(adv); err != nil {
 			info.Warnings = append(info.Warnings, fmt.Sprintf("ip: %v", err))
 		} else if normalized != "" {
-			attrs["ip"] = normalized
+			info.Attributes["ip"] = normalized
 		}
-	} else if ipReader, ok := reader.(IPReader); ok {
-		if ip, err := ipReader.IPAddress(); err != nil {
-			info.Warnings = append(info.Warnings, fmt.Sprintf("ip: %v", err))
-		} else if trimmed := strings.TrimSpace(ip); trimmed != "" {
-			// Reader output goes through the same canonicalization as an explicit
-			// override: attributes["ip"] must never carry a mapped or non-IP value.
-			if normalized, normErr := NormalizeAdvertiseIP(trimmed); normErr != nil {
-				info.Warnings = append(info.Warnings, fmt.Sprintf("ip: %v", normErr))
-			} else if normalized != "" {
-				attrs["ip"] = normalized
-			}
-		}
+		return
 	}
+	ipReader, ok := reader.(IPReader)
+	if !ok {
+		return
+	}
+	ip, err := ipReader.IPAddress()
+	if err != nil {
+		info.Warnings = append(info.Warnings, fmt.Sprintf("ip: %v", err))
+		return
+	}
+	// Reader output goes through the same canonicalization as an explicit
+	// override: attributes["ip"] must never carry a mapped or non-IP value.
+	trimmed := strings.TrimSpace(ip)
+	if trimmed == "" {
+		return
+	}
+	if normalized, normErr := NormalizeAdvertiseIP(trimmed); normErr != nil {
+		info.Warnings = append(info.Warnings, fmt.Sprintf("ip: %v", normErr))
+	} else if normalized != "" {
+		info.Attributes["ip"] = normalized
+	}
+}
 
+func collectCPUAttributes(ctx context.Context, reader HostReader, info *HostInfo) {
 	cores := reader.NumCPU()
 	if cores > 0 {
 		info.TotalMilliCPU = int64(cores) * 1000
-		attrs["cpu.cores"] = strconv.Itoa(cores)
+		info.Attributes["cpu.cores"] = strconv.Itoa(cores)
 	} else {
 		info.Warnings = append(info.Warnings, "logical cpu count unavailable")
 	}
@@ -122,24 +150,28 @@ func Probe(ctx context.Context, opts ProbeOptions) (HostInfo, error) {
 	if model, err := reader.CPUModel(ctx); err != nil {
 		info.Warnings = append(info.Warnings, fmt.Sprintf("cpu model: %v", err))
 	} else if m := strings.TrimSpace(model); m != "" {
-		attrs["cpu.model"] = m
+		info.Attributes["cpu.model"] = m
 	}
+}
 
-	var memoryErr error
+func collectMemoryAttributes(ctx context.Context, reader HostReader, info *HostInfo) error {
 	totalMemory, err := reader.VirtualMemory(ctx)
 	switch {
 	case err != nil:
-		memoryErr = fmt.Errorf("sysinfo: probe host memory: %w", err)
+		return fmt.Errorf("sysinfo: probe host memory: %w", err)
 	case totalMemory == 0:
 		// Zero without an error means the reader could not determine a total. Treat it
 		// exactly like a reader failure so memory.total stays omitted and capacity is
 		// reported as unavailable instead of zero.
-		memoryErr = fmt.Errorf("sysinfo: probe host memory: reader reported zero total memory")
+		return fmt.Errorf("sysinfo: probe host memory: reader reported zero total memory")
 	default:
 		info.TotalMemoryBytes = totalMemory
-		attrs["memory.total"] = strconv.FormatUint(totalMemory, 10)
+		info.Attributes["memory.total"] = strconv.FormatUint(totalMemory, 10)
+		return nil
 	}
+}
 
+func probeContainerVM(ctx context.Context, reader HostReader, info *HostInfo) ContainerVMProbe {
 	var vmProbe ContainerVMProbe
 	if virtReader, ok := reader.(VirtReader); ok {
 		probed, vmErr := virtReader.ProbeContainerVM(ctx)
@@ -160,26 +192,28 @@ func Probe(ctx context.Context, opts ProbeOptions) (HostInfo, error) {
 			vmProbe.DockerKataRegistered = true
 		}
 	}
-	attrs["cpu.nested_virt"] = resolveNestedVirtAttribute(opts.NestedVirtMode, vmProbe)
+	return vmProbe
+}
 
+func collectRuntimeAttributes(reader HostReader, opts ProbeOptions, vmProbe ContainerVMProbe, info *HostInfo) {
 	runtimeSet, kataDrivers := detectRuntimes(reader, opts.AllowHostSandbox, vmProbe)
 	if len(runtimeSet) > 0 {
-		attrs["runtime"] = strings.Join(runtimeSet, ",")
+		info.Attributes["runtime"] = strings.Join(runtimeSet, ",")
 	}
 	if len(kataDrivers) > 0 {
-		attrs[attrKataDriver] = strings.Join(kataDrivers, ",")
+		info.Attributes[attrKataDriver] = strings.Join(kataDrivers, ",")
 	}
+}
 
-	metaKeys := make([]string, 0, len(opts.Meta))
-	for key := range opts.Meta {
+func collectMetaAttributes(meta map[string]string, attrs map[string]string) {
+	metaKeys := make([]string, 0, len(meta))
+	for key := range meta {
 		metaKeys = append(metaKeys, key)
 	}
 	sort.Strings(metaKeys)
 	for _, key := range metaKeys {
-		attrs["meta."+key] = opts.Meta[key]
+		attrs["meta."+key] = meta[key]
 	}
-
-	return info, memoryErr
 }
 
 // resolveNestedVirtAttribute applies the operator mode override, or the auto result when the
