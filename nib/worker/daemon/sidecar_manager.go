@@ -384,65 +384,9 @@ func (m *SidecarManager) CleanupAll() {
 // claimSlot reserves the slot for one turn and starts its background execution. The caller must
 // hold opMu.
 func (m *SidecarManager) claimSlot(slot *sidecarSlot, requestRole string, reset bool, question, llmQuestion string) (*sidecarClaim, <-chan sidecarOpened, error) {
-	slot.mu.Lock()
-	busy := slot.claim
-	activeRole := slot.role
-	attachedSourceID := slot.sourceID
-	session := slot.session
-	slot.mu.Unlock()
-
-	role := requestRole
-	if role == "" && busy != nil {
-		role = busy.role
-	}
-	if role == "" {
-		role = activeRole
-	}
-	if role == "" && slot.sessions != nil {
-		role = slot.sessions.ActiveRole()
-	}
-	if role == "" {
-		return nil, nil, newSidecarError(SidecarErrorSessionNotFound, ErrSidecarSessionNotFound)
-	}
-
-	if busy != nil {
-		if busy.role == role && !reset {
-			return nil, nil, newSidecarError(SidecarErrorBusy, ErrSidecarBusy)
-		}
-		// One-step preemption: cancel the in-flight handshake/turn, wait for it to release what it
-		// owns, and tear down the session it left attached. Preemption clears the attached session
-		// and the transcript, so the slot state must be re-read before deciding whether to reuse.
-		m.preemptSlot(slot)
-		slot.mu.Lock()
-		activeRole = slot.role
-		attachedSourceID = slot.sourceID
-		session = slot.session
-		slot.mu.Unlock()
-	}
-
-	rec, err := m.resolveRecord(slot, role)
+	role, rec, session, err := m.resolveClaimState(slot, requestRole, reset)
 	if err != nil {
 		return nil, nil, err
-	}
-
-	// Same-epoch continuity: keep the attached sidecar as long as it still serves the requested
-	// role, even when the registry already reports a newer live session of that role.
-	if reset || session == nil || activeRole != role {
-		if session != nil {
-			slot.mu.Lock()
-			stillAttached := slot.session == session
-			if stillAttached {
-				slot.session = nil
-				slot.role = ""
-				slot.sourceID = ""
-				slot.turns = nil
-			}
-			slot.mu.Unlock()
-			if stillAttached {
-				m.closeSession(slot, session, activeRole, attachedSourceID)
-			}
-		}
-		session = nil
 	}
 
 	turn := SidecarTurnRecord{
@@ -482,6 +426,89 @@ func (m *SidecarManager) claimSlot(slot *sidecarSlot, requestRole string, reset 
 	return claim, opened, nil
 }
 
+type sidecarClaimState struct {
+	busy       *sidecarClaim
+	activeRole string
+	sourceID   string
+	session    SidecarSession
+}
+
+func (s *sidecarSlot) claimState() sidecarClaimState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return sidecarClaimState{
+		busy:       s.claim,
+		activeRole: s.role,
+		sourceID:   s.sourceID,
+		session:    s.session,
+	}
+}
+
+func (m *SidecarManager) resolveClaimState(slot *sidecarSlot, requestRole string, reset bool) (string, LiveSessionRecord, SidecarSession, error) {
+	state := slot.claimState()
+	role, err := resolveClaimRole(slot, requestRole, state.busy, state.activeRole)
+	if err != nil {
+		return "", LiveSessionRecord{}, nil, err
+	}
+	if state.busy != nil {
+		if state.busy.role == role && !reset {
+			return "", LiveSessionRecord{}, nil, newSidecarError(SidecarErrorBusy, ErrSidecarBusy)
+		}
+		// One-step preemption: cancel the in-flight handshake/turn, wait for it to release what it
+		// owns, and tear down the session it left attached. Preemption clears the attached session
+		// and the transcript, so the slot state must be re-read before deciding whether to reuse.
+		m.preemptSlot(slot)
+		state = slot.claimState()
+	}
+
+	rec, err := m.resolveRecord(slot, role)
+	if err != nil {
+		return "", LiveSessionRecord{}, nil, err
+	}
+	// Same-epoch continuity: keep the attached sidecar as long as it still serves the requested
+	// role, even when the registry already reports a newer live session of that role.
+	if reset || state.session == nil || state.activeRole != role {
+		state.session = m.detachClaimSession(slot, state.session, state.activeRole, state.sourceID)
+	}
+	return role, rec, state.session, nil
+}
+
+func resolveClaimRole(slot *sidecarSlot, requestRole string, busy *sidecarClaim, activeRole string) (string, error) {
+	role := requestRole
+	if role == "" && busy != nil {
+		role = busy.role
+	}
+	if role == "" {
+		role = activeRole
+	}
+	if role == "" && slot.sessions != nil {
+		role = slot.sessions.ActiveRole()
+	}
+	if role == "" {
+		return "", newSidecarError(SidecarErrorSessionNotFound, ErrSidecarSessionNotFound)
+	}
+	return role, nil
+}
+
+func (m *SidecarManager) detachClaimSession(slot *sidecarSlot, session SidecarSession, role, sourceID string) SidecarSession {
+	if session == nil {
+		return nil
+	}
+	slot.mu.Lock()
+	stillAttached := slot.session == session
+	if stillAttached {
+		slot.session = nil
+		slot.role = ""
+		slot.sourceID = ""
+		slot.turns = nil
+	}
+	slot.mu.Unlock()
+	if stillAttached {
+		m.closeSession(slot, session, role, sourceID)
+	}
+	return nil
+}
+
 // sidecarClaimPlan carries the immutable inputs of one claim into its background execution.
 type sidecarClaimPlan struct {
 	role        string
@@ -505,32 +532,10 @@ func (m *SidecarManager) runClaim(slot *sidecarSlot, claimCtx context.Context, c
 
 	sess := plan.session
 	if sess == nil {
-		forked, err := m.opener.Open(turnCtx, plan.record)
-		if err != nil {
-			opened <- sidecarOpened{err: m.sidecarOpenError(err)}
-			m.settle(slot, claim, plan.turn, "", SidecarTurnFailed, redactor.Scrub(err.Error()))
+		sess = m.forkClaimSession(slot, turnCtx, claim, redactor, opened, plan)
+		if sess == nil {
 			return
 		}
-		slot.mu.Lock()
-		owned := slot.claim == claim && !slot.removed
-		removed := slot.removed
-		if owned {
-			slot.session = forked
-			slot.role = plan.role
-			slot.sourceID = plan.record.SessionID
-		}
-		slot.mu.Unlock()
-		if !owned {
-			m.closeSession(slot, forked, plan.role, plan.record.SessionID)
-			if removed {
-				opened <- sidecarOpened{err: newSidecarError(SidecarErrorNodeNotRunning, ErrSidecarNodeNotRunning)}
-			} else {
-				opened <- sidecarOpened{err: newSidecarError(SidecarErrorBusy, ErrSidecarBusy, "sidecar fork was preempted")}
-			}
-			m.settle(slot, claim, plan.turn, "", SidecarTurnFailed, "preempted")
-			return
-		}
-		sess = forked
 	}
 
 	sessionID := sess.ID()
@@ -539,7 +544,54 @@ func (m *SidecarManager) runClaim(slot *sidecarSlot, claimCtx context.Context, c
 
 	answer := newSidecarRedactStream(redactor, plan.holdback)
 	reasoning := newSidecarRedactStream(redactor, plan.holdback)
-	onEvent := func(ev harnessruntime.Event) {
+	onEvent := m.sidecarTurnEventHandler(slot, claim, sessionID, answer, reasoning)
+	m.executeSidecarTurn(turnCtx, slot, claim, sess, sessionID, redactor, plan, answer, reasoning, onEvent)
+}
+
+func (m *SidecarManager) forkClaimSession(
+	slot *sidecarSlot,
+	ctx context.Context,
+	claim *sidecarClaim,
+	redactor *redact.Redactor,
+	opened chan<- sidecarOpened,
+	plan sidecarClaimPlan,
+) SidecarSession {
+	forked, err := m.opener.Open(ctx, plan.record)
+	if err != nil {
+		opened <- sidecarOpened{err: m.sidecarOpenError(err)}
+		m.settle(slot, claim, plan.turn, "", SidecarTurnFailed, redactor.Scrub(err.Error()))
+		return nil
+	}
+	slot.mu.Lock()
+	owned := slot.claim == claim && !slot.removed
+	removed := slot.removed
+	if owned {
+		slot.session = forked
+		slot.role = plan.role
+		slot.sourceID = plan.record.SessionID
+	}
+	slot.mu.Unlock()
+	if owned {
+		return forked
+	}
+	m.closeSession(slot, forked, plan.role, plan.record.SessionID)
+	if removed {
+		opened <- sidecarOpened{err: newSidecarError(SidecarErrorNodeNotRunning, ErrSidecarNodeNotRunning)}
+	} else {
+		opened <- sidecarOpened{err: newSidecarError(SidecarErrorBusy, ErrSidecarBusy, "sidecar fork was preempted")}
+	}
+	m.settle(slot, claim, plan.turn, "", SidecarTurnFailed, "preempted")
+	return nil
+}
+
+func (m *SidecarManager) sidecarTurnEventHandler(
+	slot *sidecarSlot,
+	claim *sidecarClaim,
+	sessionID string,
+	answer *sidecarRedactStream,
+	reasoning *sidecarRedactStream,
+) func(harnessruntime.Event) {
+	return func(ev harnessruntime.Event) {
 		switch ev.Kind {
 		case harnessruntime.EventAssistantMessageDelta:
 			if text, ok := answer.push(ev.Text); ok {
@@ -555,7 +607,20 @@ func (m *SidecarManager) runClaim(slot *sidecarSlot, claimCtx context.Context, c
 			m.publish(slot.sidecarToolEvent(SidecarEventToolComplete, claim.turnID, sessionID, ev))
 		}
 	}
+}
 
+func (m *SidecarManager) executeSidecarTurn(
+	turnCtx context.Context,
+	slot *sidecarSlot,
+	claim *sidecarClaim,
+	sess SidecarSession,
+	sessionID string,
+	redactor *redact.Redactor,
+	plan sidecarClaimPlan,
+	answer *sidecarRedactStream,
+	reasoning *sidecarRedactStream,
+	onEvent func(harnessruntime.Event),
+) {
 	prompt := plan.llmQuestion
 	if strings.TrimSpace(prompt) == "" {
 		prompt = plan.question

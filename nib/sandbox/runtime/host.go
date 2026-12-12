@@ -384,82 +384,134 @@ func (e *HostEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec,
 	ga := e.gitAdapter()
 	baseEnv := WithHostDeviceEnv(SanitizeHostBaseEnv(e.baseEnv()), spec.AllocatedDevices, goruntime.GOOS)
 	for _, gk := range gatekeepers {
-		if len(gk.Command) == 0 || strings.TrimSpace(gk.Command[0]) == "" {
-			return nil, fmt.Errorf("gatekeeper %q command must not be empty", gk.Name)
+		failure, err := e.runHostGatekeeper(ctx, spec, gk, ga, baseEnv)
+		if err != nil || failure != nil {
+			return failure, err
 		}
-		timeout, err := time.ParseDuration(gk.Timeout)
-		if err != nil || timeout <= 0 {
-			return nil, fmt.Errorf("gatekeeper %q timeout %q must be a positive duration", gk.Name, gk.Timeout)
-		}
-		workDir, err := ResolveHostWorkingDir(spec.HostWorkspaceDir, gk.WorkingDir)
-		if err != nil {
-			return nil, fmt.Errorf("gatekeeper %q working_dir: %w", gk.Name, err)
-		}
-
-		cmd := RelocateBundleCommandArgsForHost(gk.Command, spec.BundleDir, spec.HostWorkspaceDir)
-
-		var snap *workspaceSnapshot
-		if gk.RequireCleanTree {
-			if ga == nil {
-				return nil, fmt.Errorf("gatekeeper %q requires a git adapter for require_clean_worktree", gk.Name)
-			}
-			snap, err = captureWorkspaceSnapshot(ctx, ga, spec.HostWorkspaceDir)
-			if err != nil {
-				return nil, fmt.Errorf("snapshot pre-gatekeeper workspace for %q: %w", gk.Name, err)
-			}
-		}
-
-		gkCtx, cancel := context.WithTimeout(ctx, timeout)
-		stdout, stderr, exitCode, runErr := runHostCommand(gkCtx, workDir, cmd, baseEnv)
-		timedOut := errors.Is(gkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
-		cancel()
-
-		if ctx.Err() != nil {
-			if snap != nil {
-				_, _ = snap.reconcileAndRestore(context.Background(), ga)
-				snap.cleanup()
-			}
-			return nil, ctx.Err()
-		}
-
-		if runErr != nil && !timedOut {
-			var exitErr *exec.ExitError
-			if !errors.As(runErr, &exitErr) && exitCode < 0 {
-				if snap != nil {
-					_, _ = snap.reconcileAndRestore(ctx, ga)
-					snap.cleanup()
-				}
-				return nil, fmt.Errorf("run gatekeeper %q: %w", gk.Name, runErr)
-			}
-		}
-
-		var dirtyFiles []string
-		if snap != nil {
-			var snapErr error
-			dirtyFiles, snapErr = snap.reconcileAndRestore(ctx, ga)
-			snap.cleanup()
-			if snapErr != nil {
-				return nil, fmt.Errorf("verify/restore clean worktree after gatekeeper %q: %w", gk.Name, snapErr)
-			}
-		}
-
-		if timedOut || exitCode != gk.ExpectExitCode || len(dirtyFiles) > 0 {
-			return newGatekeeperFailure(GatekeeperFailure{
-				Name:             gk.Name,
-				Command:          slices.Clone(cmd),
-				ExitCode:         exitCode,
-				ExpectedExitCode: gk.ExpectExitCode,
-				TimedOut:         timedOut,
-				DirtyFiles:       dirtyFiles,
-				Stdout:           stdout,
-				Stderr:           stderr,
-			}), nil
-		}
-
-		appendGatekeeperResult(spec, gk.Name, exitCode, stdout, stderr)
 	}
 
 	return nil, nil
+}
+
+func (e *HostEngine) runHostGatekeeper(
+	ctx context.Context,
+	spec GatekeeperRunSpec,
+	gk corespec.GatekeeperConfig,
+	ga GitAdapter,
+	baseEnv []string,
+) (*GatekeeperFailure, error) {
+	timeout, workDir, cmd, err := validateHostGatekeeper(spec, gk)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := captureHostGatekeeperSnapshot(ctx, ga, spec, gk)
+	if err != nil {
+		return nil, err
+	}
+
+	gkCtx, cancel := context.WithTimeout(ctx, timeout)
+	stdout, stderr, exitCode, runErr := runHostCommand(gkCtx, workDir, cmd, baseEnv)
+	timedOut := errors.Is(gkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+	cancel()
+	if ctx.Err() != nil {
+		discardHostGatekeeperSnapshot(context.Background(), snap, ga)
+		return nil, ctx.Err()
+	}
+	if isNonExitCommandFailure(runErr, timedOut, exitCode) {
+		discardHostGatekeeperSnapshot(ctx, snap, ga)
+		return nil, fmt.Errorf("run gatekeeper %q: %w", gk.Name, runErr)
+	}
+
+	dirtyFiles, err := reconcileHostGatekeeperSnapshot(ctx, snap, ga)
+	if err != nil {
+		return nil, fmt.Errorf("verify/restore clean worktree after gatekeeper %q: %w", gk.Name, err)
+	}
+	return hostGatekeeperOutcome(spec, gk, cmd, stdout, stderr, exitCode, timedOut, dirtyFiles), nil
+}
+
+func validateHostGatekeeper(spec GatekeeperRunSpec, gk corespec.GatekeeperConfig) (time.Duration, string, []string, error) {
+	if len(gk.Command) == 0 || strings.TrimSpace(gk.Command[0]) == "" {
+		return 0, "", nil, fmt.Errorf("gatekeeper %q command must not be empty", gk.Name)
+	}
+	timeout, err := time.ParseDuration(gk.Timeout)
+	if err != nil || timeout <= 0 {
+		return 0, "", nil, fmt.Errorf("gatekeeper %q timeout %q must be a positive duration", gk.Name, gk.Timeout)
+	}
+	workDir, err := ResolveHostWorkingDir(spec.HostWorkspaceDir, gk.WorkingDir)
+	if err != nil {
+		return 0, "", nil, fmt.Errorf("gatekeeper %q working_dir: %w", gk.Name, err)
+	}
+	cmd := RelocateBundleCommandArgsForHost(gk.Command, spec.BundleDir, spec.HostWorkspaceDir)
+	return timeout, workDir, cmd, nil
+}
+
+func captureHostGatekeeperSnapshot(
+	ctx context.Context,
+	ga GitAdapter,
+	spec GatekeeperRunSpec,
+	gk corespec.GatekeeperConfig,
+) (*workspaceSnapshot, error) {
+	if !gk.RequireCleanTree {
+		return nil, nil
+	}
+	if ga == nil {
+		return nil, fmt.Errorf("gatekeeper %q requires a git adapter for require_clean_worktree", gk.Name)
+	}
+	snap, err := captureWorkspaceSnapshot(ctx, ga, spec.HostWorkspaceDir)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot pre-gatekeeper workspace for %q: %w", gk.Name, err)
+	}
+	return snap, nil
+}
+
+func isNonExitCommandFailure(runErr error, timedOut bool, exitCode int) bool {
+	if runErr == nil || timedOut {
+		return false
+	}
+	var exitErr *exec.ExitError
+	return !errors.As(runErr, &exitErr) && exitCode < 0
+}
+
+func discardHostGatekeeperSnapshot(ctx context.Context, snap *workspaceSnapshot, ga GitAdapter) {
+	if snap == nil {
+		return
+	}
+	_, _ = snap.reconcileAndRestore(ctx, ga)
+	snap.cleanup()
+}
+
+func reconcileHostGatekeeperSnapshot(ctx context.Context, snap *workspaceSnapshot, ga GitAdapter) ([]string, error) {
+	if snap == nil {
+		return nil, nil
+	}
+	dirtyFiles, err := snap.reconcileAndRestore(ctx, ga)
+	snap.cleanup()
+	return dirtyFiles, err
+}
+
+func hostGatekeeperOutcome(
+	spec GatekeeperRunSpec,
+	gk corespec.GatekeeperConfig,
+	cmd []string,
+	stdout, stderr string,
+	exitCode int,
+	timedOut bool,
+	dirtyFiles []string,
+) *GatekeeperFailure {
+	if timedOut || exitCode != gk.ExpectExitCode || len(dirtyFiles) > 0 {
+		return newGatekeeperFailure(GatekeeperFailure{
+			Name:             gk.Name,
+			Command:          slices.Clone(cmd),
+			ExitCode:         exitCode,
+			ExpectedExitCode: gk.ExpectExitCode,
+			TimedOut:         timedOut,
+			DirtyFiles:       dirtyFiles,
+			Stdout:           stdout,
+			Stderr:           stderr,
+		})
+	}
+	appendGatekeeperResult(spec, gk.Name, exitCode, stdout, stderr)
+	return nil
 }
 
 func runHostCommand(ctx context.Context, workDir string, command []string, env []string) (string, string, int, error) {

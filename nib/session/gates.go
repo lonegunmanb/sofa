@@ -522,14 +522,10 @@ func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUs
 	defer g.mu.Unlock()
 
 	additionalCtx := formatInterjectionsContext(items)
-
-	// Gate 3: roundComplete blocks trailing tool calls.
-	if g.roundComplete {
-		return runtime.PreToolUseOutput{
-			Allow:             false,
-			DenyReason:        "round already complete: finish your final response without calling additional tools",
-			AdditionalContext: additionalCtx,
-		}, nil
+	if output, ctx := g.preToolRoundGateLocked(additionalCtx); output != nil {
+		return *output, nil
+	} else {
+		additionalCtx = ctx
 	}
 
 	// Gate 2: checkpointPending locks all non-checkpoint tools, except human-escalation tools so a
@@ -538,53 +534,118 @@ func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUs
 	// pre-empted while a pause is requested: the pause gate below would otherwise deny the very
 	// sofa_checkpoint Gate 2 asks for and the two gates would chase each other.
 	g.checkCheckpointDueLocked(g.now())
-	if !g.PauseRequested() && g.checkpointPending && input.ToolName != ToolSofaCheckpoint && !isExemptFromCheckpointGate(input.ToolName) {
-		allowed, remaining := g.consumeRemediationGraceLocked()
-		if !allowed {
-			return runtime.PreToolUseOutput{
-				Allow:             false,
-				DenyReason:        g.checkpointGateDenialLocked(),
-				AdditionalContext: additionalCtx,
-			}, nil
-		}
-		additionalCtx = appendContext(additionalCtx, g.remediationGraceContextLocked(remaining))
+	if output, ctx := g.preToolCheckpointGateLocked(input, additionalCtx); output != nil {
+		return *output, nil
+	} else {
+		additionalCtx = ctx
 	}
 
 	// Gate 2b: a requested pause locks every tool except sofa_pause and the human-escalation tools.
-	if g.PauseRequested() && input.ToolName != ToolSofaPause && !isExemptFromCheckpointGate(input.ToolName) {
-		allowed, remaining := g.consumeRemediationGraceLocked()
-		if !allowed {
-			return runtime.PreToolUseOutput{
-				Allow:             false,
-				DenyReason:        g.pauseGateDenialLocked(),
-				AdditionalContext: additionalCtx,
-			}, nil
-		}
-		additionalCtx = appendContext(additionalCtx, g.remediationGraceContextLocked(remaining))
+	if output, ctx := g.preToolPauseGateLocked(input, additionalCtx); output != nil {
+		return *output, nil
+	} else {
+		additionalCtx = ctx
 	}
 
 	// Gate 1: mustPauseForHuman locks mutating tools until sofa_pause_for_human is called.
-	if g.mustPauseForHuman && !isReadOnlyBuiltInTool(input.ToolName) {
-		return runtime.PreToolUseOutput{
-			Allow:             false,
-			DenyReason:        "human confirmation required: answer the human's question and call sofa_pause_for_human before making changes",
-			AdditionalContext: additionalCtx,
-		}, nil
+	if output := g.preToolHumanGateLocked(input, additionalCtx); output != nil {
+		return *output, nil
 	}
 
 	// Gate 4: Quota enforcement.
-	quotaReserved := false
-	if g.quota != nil {
-		if err := g.quota.Reserve(input.ToolName); err != nil {
-			return runtime.PreToolUseOutput{
-				Allow:             false,
-				DenyReason:        err.Error(),
-				AdditionalContext: additionalCtx,
-			}, nil
-		}
-		_, quotaReserved = g.quota.Remaining(input.ToolName)
+	if output, quotaReserved := g.reservePreToolQuotaLocked(input, additionalCtx); output != nil {
+		return *output, nil
+	} else {
+		g.recordAllowedPreToolLocked(input, quotaReserved)
 	}
 
+	return runtime.PreToolUseOutput{
+		Allow:             true,
+		AdditionalContext: additionalCtx,
+	}, nil
+}
+
+func (g *GateController) preToolRoundGateLocked(additionalCtx string) (*runtime.PreToolUseOutput, string) {
+	// Gate 3: roundComplete blocks trailing tool calls.
+	if !g.roundComplete {
+		return nil, additionalCtx
+	}
+	return &runtime.PreToolUseOutput{
+		Allow:             false,
+		DenyReason:        "round already complete: finish your final response without calling additional tools",
+		AdditionalContext: additionalCtx,
+	}, additionalCtx
+}
+
+func (g *GateController) preToolCheckpointGateLocked(
+	input runtime.PreToolUseInput,
+	additionalCtx string,
+) (*runtime.PreToolUseOutput, string) {
+	if g.PauseRequested() || !g.checkpointPending || input.ToolName == ToolSofaCheckpoint || isExemptFromCheckpointGate(input.ToolName) {
+		return nil, additionalCtx
+	}
+	allowed, remaining := g.consumeRemediationGraceLocked()
+	if !allowed {
+		return &runtime.PreToolUseOutput{
+			Allow:             false,
+			DenyReason:        g.checkpointGateDenialLocked(),
+			AdditionalContext: additionalCtx,
+		}, additionalCtx
+	}
+	return nil, appendContext(additionalCtx, g.remediationGraceContextLocked(remaining))
+}
+
+func (g *GateController) preToolPauseGateLocked(
+	input runtime.PreToolUseInput,
+	additionalCtx string,
+) (*runtime.PreToolUseOutput, string) {
+	if !g.PauseRequested() || input.ToolName == ToolSofaPause || isExemptFromCheckpointGate(input.ToolName) {
+		return nil, additionalCtx
+	}
+	allowed, remaining := g.consumeRemediationGraceLocked()
+	if !allowed {
+		return &runtime.PreToolUseOutput{
+			Allow:             false,
+			DenyReason:        g.pauseGateDenialLocked(),
+			AdditionalContext: additionalCtx,
+		}, additionalCtx
+	}
+	return nil, appendContext(additionalCtx, g.remediationGraceContextLocked(remaining))
+}
+
+func (g *GateController) preToolHumanGateLocked(
+	input runtime.PreToolUseInput,
+	additionalCtx string,
+) *runtime.PreToolUseOutput {
+	if !g.mustPauseForHuman || isReadOnlyBuiltInTool(input.ToolName) {
+		return nil
+	}
+	return &runtime.PreToolUseOutput{
+		Allow:             false,
+		DenyReason:        "human confirmation required: answer the human's question and call sofa_pause_for_human before making changes",
+		AdditionalContext: additionalCtx,
+	}
+}
+
+func (g *GateController) reservePreToolQuotaLocked(
+	input runtime.PreToolUseInput,
+	additionalCtx string,
+) (*runtime.PreToolUseOutput, bool) {
+	if g.quota == nil {
+		return nil, false
+	}
+	if err := g.quota.Reserve(input.ToolName); err != nil {
+		return &runtime.PreToolUseOutput{
+			Allow:             false,
+			DenyReason:        err.Error(),
+			AdditionalContext: additionalCtx,
+		}, false
+	}
+	_, reserved := g.quota.Remaining(input.ToolName)
+	return nil, reserved
+}
+
+func (g *GateController) recordAllowedPreToolLocked(input runtime.PreToolUseInput, quotaReserved bool) {
 	key := correlationKey(input.ToolCallID)
 	if key != "" {
 		g.inFlightNonHost[key] = nonHostReservation{
@@ -596,11 +657,6 @@ func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUs
 	}
 	g.lastActivityUnixNano = g.now().UnixNano()
 	g.recordBusinessToolCallLocked()
-
-	return runtime.PreToolUseOutput{
-		Allow:             true,
-		AdditionalContext: additionalCtx,
-	}, nil
 }
 
 // PostToolUse completes active tool tracking and rolls back quota on tool execution failure.
@@ -680,101 +736,167 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 		g.mu.Unlock()
 		g.emitEvents(events)
 
-		g.mu.Lock()
 		interjectionCtx := formatInterjectionsContext(items)
-
-		// Gate 3: roundComplete blocks trailing tool calls.
-		if g.roundComplete {
-			g.mu.Unlock()
-			return gateDenyFailure(appendContext("round already complete: finish your final response without calling additional tools", interjectionCtx)), nil
+		denial, interjectionCtx, quotaReserved, admitted := g.admitHostToolCall(toolName, kind, quotaKey, interjectionCtx)
+		if !admitted {
+			return *denial, nil
 		}
-
-		// Gate 2: checkpointPending blocks all host tools except sofa_checkpoint, the human-escalation
-		// tools that ask the operator for help when a checkpoint is stuck, and the bounded remediation
-		// grace budget. Completion/terminate kinds never consume grace: a handoff must pass validation.
-		// A requested pause pre-empts Gate 2 so the pause gate below is the only gate that fires.
-		g.checkCheckpointDueLocked(g.now())
-		if !g.PauseRequested() && g.checkpointPending && kind != HostToolCheckpoint && !isExemptFromCheckpointGate(toolName) {
-			allowed := false
-			remaining := 0
-			if !isHandoffKind(kind) {
-				allowed, remaining = g.consumeRemediationGraceLocked()
-			}
-			if !allowed {
-				g.mu.Unlock()
-				return gateDenyFailure(appendContext(g.checkpointGateDenialLocked(), interjectionCtx)), nil
-			}
-			interjectionCtx = appendContext(interjectionCtx, g.remediationGraceContextLocked(remaining))
-		}
-
-		// Gate 2b: a requested pause locks every host tool except sofa_pause and the human-escalation
-		// tools. Handoff kinds never consume grace: a handoff must pass validation.
-		if g.PauseRequested() && toolName != ToolSofaPause && !isExemptFromCheckpointGate(toolName) {
-			allowed := false
-			remaining := 0
-			if !isHandoffKind(kind) {
-				allowed, remaining = g.consumeRemediationGraceLocked()
-			}
-			if !allowed {
-				g.mu.Unlock()
-				return gateDenyFailure(appendContext(g.pauseGateDenialLocked(), interjectionCtx)), nil
-			}
-			interjectionCtx = appendContext(interjectionCtx, g.remediationGraceContextLocked(remaining))
-		}
-
-		// Gate 1: mustPauseForHuman locks mutating/completion/decision/escalate tools.
-		if g.mustPauseForHuman && !isAllowedDuringHumanPause(toolName, kind) {
-			g.mu.Unlock()
-			return gateDenyFailure(appendContext("human confirmation required: answer the human's question and call sofa_pause_for_human before making changes", interjectionCtx)), nil
-		}
-
-		// Unreplied board-message hard gate: completion and termination stay blocked until the Agent
-		// replies to every human message on the node board.
-		if isCompletionKind(kind) && g.unrepliedHumanMessages > 0 {
-			g.mu.Unlock()
-			g.recordRejectedHandoff()
-			return modelProtocolRejection(appendContext(unansweredHumanBoardMessageRejection, interjectionCtx)), nil
-		}
-
-		// Gate 3 concurrent barrier for handoff/termination tools (activeHostTools + nonHostInFlightLocked includes this call).
-		if isHandoffKind(kind) && (g.activeHostTools+g.nonHostInFlightLocked()) > 1 {
-			g.turnRejectedHandoffs++
-			g.mu.Unlock()
-			return modelProtocolRejection(appendContext("cannot complete or hand off round while other tool calls are still in flight; wait for concurrent tools to finish first", interjectionCtx)), nil
-		}
-
-		// Gate 4: Quota reservation.
-		quotaReserved := false
-		if quotaKey != "" && g.quota != nil {
-			if err := g.quota.Reserve(quotaKey); err != nil {
-				g.mu.Unlock()
-				return gateDenyFailure(appendContext(err.Error(), interjectionCtx)), nil
-			}
-			_, quotaReserved = g.quota.Remaining(quotaKey)
-		}
-		g.mu.Unlock()
 
 		out, callErr := handler(ctx, call)
-		if callErr != nil || out.HandlerError != "" {
-			if quotaReserved && g.quota != nil {
-				g.quota.Rollback(quotaKey)
-			}
-			if interjectionCtx != "" {
-				out.TextResultForLLM = appendContext(out.TextResultForLLM, interjectionCtx)
-			}
-			return out, callErr
-		}
+		g.finishHostToolCall(kind, quotaKey, quotaReserved, interjectionCtx, &out, callErr)
+		return out, callErr
+	}
+}
 
-		if kind == HostToolBusiness || kind == HostToolReadOnly || kind == HostToolBoardReply {
-			g.mu.Lock()
-			g.recordBusinessToolCallLocked()
-			g.mu.Unlock()
-		}
+func (g *GateController) admitHostToolCall(
+	toolName string,
+	kind HostToolKind,
+	quotaKey, interjectionCtx string,
+) (*runtime.ToolOutput, string, bool, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 
+	if out, ctx := g.hostToolRoundGateLocked(interjectionCtx); out != nil {
+		return out, ctx, false, false
+	} else {
+		interjectionCtx = ctx
+	}
+	// Gate 2 is pre-empted by a requested pause so the pause gate is the only gate that fires.
+	g.checkCheckpointDueLocked(g.now())
+	if out, ctx := g.hostToolCheckpointGateLocked(toolName, kind, interjectionCtx); out != nil {
+		return out, ctx, false, false
+	} else {
+		interjectionCtx = ctx
+	}
+	if out, ctx := g.hostToolPauseGateLocked(toolName, kind, interjectionCtx); out != nil {
+		return out, ctx, false, false
+	} else {
+		interjectionCtx = ctx
+	}
+	if out := g.hostToolHumanGateLocked(toolName, kind, interjectionCtx); out != nil {
+		return out, interjectionCtx, false, false
+	}
+	if out := g.hostToolCompletionGateLocked(kind, interjectionCtx); out != nil {
+		return out, interjectionCtx, false, false
+	}
+	if out, reserved := g.reserveHostToolQuotaLocked(quotaKey, interjectionCtx); out != nil {
+		return out, interjectionCtx, false, false
+	} else {
+		return nil, interjectionCtx, reserved, true
+	}
+}
+
+func (g *GateController) hostToolRoundGateLocked(interjectionCtx string) (*runtime.ToolOutput, string) {
+	// Gate 3: roundComplete blocks trailing tool calls.
+	if !g.roundComplete {
+		return nil, interjectionCtx
+	}
+	out := gateDenyFailure(appendContext("round already complete: finish your final response without calling additional tools", interjectionCtx))
+	return &out, interjectionCtx
+}
+
+func (g *GateController) hostToolCheckpointGateLocked(
+	toolName string,
+	kind HostToolKind,
+	interjectionCtx string,
+) (*runtime.ToolOutput, string) {
+	// Gate 2: checkpointPending blocks all host tools except sofa_checkpoint, human-escalation tools,
+	// and the bounded remediation grace budget. Completion/terminate kinds never consume grace.
+	if g.PauseRequested() || !g.checkpointPending || kind == HostToolCheckpoint || isExemptFromCheckpointGate(toolName) {
+		return nil, interjectionCtx
+	}
+	allowed, remaining := false, 0
+	if !isHandoffKind(kind) {
+		allowed, remaining = g.consumeRemediationGraceLocked()
+	}
+	if !allowed {
+		out := gateDenyFailure(appendContext(g.checkpointGateDenialLocked(), interjectionCtx))
+		return &out, interjectionCtx
+	}
+	return nil, appendContext(interjectionCtx, g.remediationGraceContextLocked(remaining))
+}
+
+func (g *GateController) hostToolPauseGateLocked(
+	toolName string,
+	kind HostToolKind,
+	interjectionCtx string,
+) (*runtime.ToolOutput, string) {
+	// Gate 2b: a requested pause locks every host tool except sofa_pause and human-escalation tools.
+	if !g.PauseRequested() || toolName == ToolSofaPause || isExemptFromCheckpointGate(toolName) {
+		return nil, interjectionCtx
+	}
+	allowed, remaining := false, 0
+	if !isHandoffKind(kind) {
+		allowed, remaining = g.consumeRemediationGraceLocked()
+	}
+	if !allowed {
+		out := gateDenyFailure(appendContext(g.pauseGateDenialLocked(), interjectionCtx))
+		return &out, interjectionCtx
+	}
+	return nil, appendContext(interjectionCtx, g.remediationGraceContextLocked(remaining))
+}
+
+func (g *GateController) hostToolHumanGateLocked(toolName string, kind HostToolKind, interjectionCtx string) *runtime.ToolOutput {
+	// Gate 1: mustPauseForHuman locks mutating/completion/decision/escalate tools.
+	if !g.mustPauseForHuman || isAllowedDuringHumanPause(toolName, kind) {
+		return nil
+	}
+	out := gateDenyFailure(appendContext("human confirmation required: answer the human's question and call sofa_pause_for_human before making changes", interjectionCtx))
+	return &out
+}
+
+func (g *GateController) hostToolCompletionGateLocked(kind HostToolKind, interjectionCtx string) *runtime.ToolOutput {
+	// Completion and termination stay blocked until every human board message has a reply.
+	if isCompletionKind(kind) && g.unrepliedHumanMessages > 0 {
+		g.turnRejectedHandoffs++
+		out := modelProtocolRejection(appendContext(unansweredHumanBoardMessageRejection, interjectionCtx))
+		return &out
+	}
+	// Gate 3 concurrent barrier includes this call in nonHostInFlightLocked.
+	if isHandoffKind(kind) && (g.activeHostTools+g.nonHostInFlightLocked()) > 1 {
+		g.turnRejectedHandoffs++
+		out := modelProtocolRejection(appendContext("cannot complete or hand off round while other tool calls are still in flight; wait for concurrent tools to finish first", interjectionCtx))
+		return &out
+	}
+	return nil
+}
+
+func (g *GateController) reserveHostToolQuotaLocked(quotaKey, interjectionCtx string) (*runtime.ToolOutput, bool) {
+	if quotaKey == "" || g.quota == nil {
+		return nil, false
+	}
+	if err := g.quota.Reserve(quotaKey); err != nil {
+		out := gateDenyFailure(appendContext(err.Error(), interjectionCtx))
+		return &out, false
+	}
+	_, reserved := g.quota.Remaining(quotaKey)
+	return nil, reserved
+}
+
+func (g *GateController) finishHostToolCall(
+	kind HostToolKind,
+	quotaKey string,
+	quotaReserved bool,
+	interjectionCtx string,
+	out *runtime.ToolOutput,
+	callErr error,
+) {
+	if callErr != nil || out.HandlerError != "" {
+		if quotaReserved && g.quota != nil {
+			g.quota.Rollback(quotaKey)
+		}
 		if interjectionCtx != "" {
 			out.TextResultForLLM = appendContext(out.TextResultForLLM, interjectionCtx)
 		}
-		return out, nil
+		return
+	}
+	if kind == HostToolBusiness || kind == HostToolReadOnly || kind == HostToolBoardReply {
+		g.mu.Lock()
+		g.recordBusinessToolCallLocked()
+		g.mu.Unlock()
+	}
+	if interjectionCtx != "" {
+		out.TextResultForLLM = appendContext(out.TextResultForLLM, interjectionCtx)
 	}
 }
 

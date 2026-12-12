@@ -58,43 +58,68 @@ func (c *HarnessConfig) Validate() error {
 	if c.Signature == "" {
 		c.Signature = SignatureModeAuto
 	}
-	switch c.Signature {
-	case SignatureModeAuto, SignatureModeAttestation, SignatureModePGP, SignatureModeNone:
-	default:
-		return fmt.Errorf("harness signature must be auto, attestation, pgp, or none")
+	if err := validateSignatureMode(c.Signature); err != nil {
+		return err
 	}
 
 	if c.Source == "" {
-		c.SourceHost = ""
-		c.SourceOwner = ""
-		c.SourceRepo = ""
-		if c.Signature != SignatureModeAuto {
-			return fmt.Errorf("harness signature %q is not valid in local plugin mode (omit source and version only with default signature)", c.Signature)
-		}
-		if strings.TrimSpace(c.SigningKey) != "" {
-			return fmt.Errorf("harness signing_key cannot be set in local plugin mode")
-		}
-	} else {
-		host, owner, repo, err := parseSource(c.Source)
-		if err != nil {
+		if err := c.validateLocalMode(); err != nil {
 			return err
 		}
-		c.SourceHost = host
-		c.SourceOwner = owner
-		c.SourceRepo = repo
-
-		if err := validateVersion(c.Version); err != nil {
-			return err
-		}
-		if c.Signature == SignatureModePGP && strings.TrimSpace(c.SigningKey) == "" {
-			return fmt.Errorf("harness signing_key is required when signature is %q", SignatureModePGP)
-		}
-		if strings.TrimSpace(c.SigningKey) != "" && (c.Signature == SignatureModeAttestation || c.Signature == SignatureModeNone) {
-			return fmt.Errorf("harness signing_key cannot be used when signature is %q", c.Signature)
-		}
+	} else if err := c.validateRemoteMode(); err != nil {
+		return err
 	}
 
-	for key, value := range c.EnvRefs {
+	if err := validateEnvRefs(c.EnvRefs); err != nil {
+		return err
+	}
+	return validateOptions(c.Options)
+}
+
+func validateSignatureMode(mode SignatureMode) error {
+	switch mode {
+	case SignatureModeAuto, SignatureModeAttestation, SignatureModePGP, SignatureModeNone:
+		return nil
+	default:
+		return fmt.Errorf("harness signature must be auto, attestation, pgp, or none")
+	}
+}
+
+func (c *HarnessConfig) validateLocalMode() error {
+	c.SourceHost = ""
+	c.SourceOwner = ""
+	c.SourceRepo = ""
+	if c.Signature != SignatureModeAuto {
+		return fmt.Errorf("harness signature %q is not valid in local plugin mode (omit source and version only with default signature)", c.Signature)
+	}
+	if strings.TrimSpace(c.SigningKey) != "" {
+		return fmt.Errorf("harness signing_key cannot be set in local plugin mode")
+	}
+	return nil
+}
+
+func (c *HarnessConfig) validateRemoteMode() error {
+	host, owner, repo, err := parseSource(c.Source)
+	if err != nil {
+		return err
+	}
+	c.SourceHost = host
+	c.SourceOwner = owner
+	c.SourceRepo = repo
+	if err := validateVersion(c.Version); err != nil {
+		return err
+	}
+	if c.Signature == SignatureModePGP && strings.TrimSpace(c.SigningKey) == "" {
+		return fmt.Errorf("harness signing_key is required when signature is %q", SignatureModePGP)
+	}
+	if strings.TrimSpace(c.SigningKey) != "" && (c.Signature == SignatureModeAttestation || c.Signature == SignatureModeNone) {
+		return fmt.Errorf("harness signing_key cannot be used when signature is %q", c.Signature)
+	}
+	return nil
+}
+
+func validateEnvRefs(refs map[string]string) error {
+	for key, value := range refs {
 		if !envVarPattern.MatchString(key) {
 			return fmt.Errorf("harness env_refs key %q is not a valid environment variable name", key)
 		}
@@ -102,22 +127,26 @@ func (c *HarnessConfig) Validate() error {
 			return fmt.Errorf("harness env_refs value %q for key %q is not a valid environment variable name", value, key)
 		}
 	}
+	return nil
+}
 
-	if c.Options != cty.NilVal {
-		unmarked, _ := c.Options.UnmarkDeep()
-		if !unmarked.IsNull() {
-			if !unmarked.IsWhollyKnown() {
-				return fmt.Errorf("harness options must be wholly known during plan")
-			}
-			if !unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType() {
-				return fmt.Errorf("harness options must be an object or map")
-			}
-			if err := validateOptionsValue(unmarked); err != nil {
-				return fmt.Errorf("harness options: %w", err)
-			}
-		}
+func validateOptions(options cty.Value) error {
+	if options == cty.NilVal {
+		return nil
 	}
-
+	unmarked, _ := options.UnmarkDeep()
+	if unmarked.IsNull() {
+		return nil
+	}
+	if !unmarked.IsWhollyKnown() {
+		return fmt.Errorf("harness options must be wholly known during plan")
+	}
+	if !unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType() {
+		return fmt.Errorf("harness options must be an object or map")
+	}
+	if err := validateOptionsValue(unmarked); err != nil {
+		return fmt.Errorf("harness options: %w", err)
+	}
 	return nil
 }
 

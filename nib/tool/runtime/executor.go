@@ -279,27 +279,92 @@ func (e *Executor) Invoke(ctx context.Context, binding ToolBinding, argumentsJSO
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	prepared, earlyResult := prepareInvocation(binding, argumentsJSON)
+	if earlyResult != nil {
+		return *earlyResult, nil
+	}
+	runtimeState, earlyResult := e.prepareInvocationRuntime(ctx, binding)
+	if earlyResult != nil {
+		return *earlyResult, nil
+	}
+	if runtimeState.channel != nil {
+		defer func() { _ = runtimeState.channel.Close() }()
+	}
+	defer runtimeState.flushStreams()
+	if runtimeState.cancelTimeout != nil {
+		defer runtimeState.cancelTimeout()
+	}
 
+	var output invocationOutput
+	switch binding.Spec.Kind {
+	case "go":
+		output, earlyResult = e.invokeGoTool(runtimeState, binding, prepared)
+	case "external":
+		output, earlyResult = e.invokeExternalTool(runtimeState, binding, prepared)
+	default:
+		result := failureResult(fmt.Sprintf("unsupported tool kind %q", binding.Spec.Kind))
+		return result, nil
+	}
+	if earlyResult != nil {
+		return *earlyResult, nil
+	}
+	if earlyResult = e.verifyInvocationOutput(binding, prepared.validatedInput, output.validated); earlyResult != nil {
+		return *earlyResult, nil
+	}
+	result, earlyResult := buildInvocationResult(binding, prepared.validatedInput, output)
+	if earlyResult != nil {
+		return *earlyResult, nil
+	}
+	return result, nil
+}
+
+type preparedInvocation struct {
+	inputType          cty.Type
+	outputType         cty.Type
+	validatedInput     cty.Value
+	canonicalInputJSON json.RawMessage
+}
+
+type invocationRuntime struct {
+	toolEnv       map[string]string
+	hostToolEnv   map[string]string
+	secrets       []string
+	channel       *perCallResultChannel
+	execCtx       context.Context
+	flushStreams  func()
+	cancelTimeout context.CancelFunc
+}
+
+type invocationOutput struct {
+	validated cty.Value
+	json      json.RawMessage
+}
+
+func prepareInvocation(binding ToolBinding, argumentsJSON []byte) (preparedInvocation, *InvocationResult) {
 	inputType, err := ctyjson.UnmarshalType(binding.Spec.InputType)
 	if err != nil {
-		return failureResult(fmt.Sprintf("invalid tool input_type %q: %v", binding.EffectiveName(), err)), nil
+		result := failureResult(fmt.Sprintf("invalid tool input_type %q: %v", binding.EffectiveName(), err))
+		return preparedInvocation{}, &result
 	}
 	outputType, err := ctyjson.UnmarshalType(binding.Spec.OutputType)
 	if err != nil {
-		return failureResult(fmt.Sprintf("invalid tool output_type %q: %v", binding.EffectiveName(), err)), nil
+		result := failureResult(fmt.Sprintf("invalid tool output_type %q: %v", binding.EffectiveName(), err))
+		return preparedInvocation{}, &result
 	}
 
 	llmArgs, err := parseStrictJSONObject(argumentsJSON)
 	if err != nil {
-		return modelRejectionResult(binding.Terminate, cty.NilVal, []Issue{{
+		result := modelRejectionResult(binding.Terminate, cty.NilVal, []Issue{{
 			Code:    "invalid_input",
 			Message: err.Error(),
-		}}), nil
+		}})
+		return preparedInvocation{}, &result
 	}
 
 	presetMap, err := resolvePresetInputMap(binding)
 	if err != nil {
-		return failureResult(fmt.Sprintf("invalid preset input for %q: %v", binding.EffectiveName(), err)), nil
+		result := failureResult(fmt.Sprintf("invalid preset input for %q: %v", binding.EffectiveName(), err))
+		return preparedInvocation{}, &result
 	}
 	for k, v := range presetMap {
 		llmArgs[k] = v
@@ -307,33 +372,43 @@ func (e *Executor) Invoke(ctx context.Context, binding ToolBinding, argumentsJSO
 
 	mergedJSON, err := json.Marshal(llmArgs)
 	if err != nil {
-		return failureResult(fmt.Sprintf("marshal merged input for %q: %v", binding.EffectiveName(), err)), nil
+		result := failureResult(fmt.Sprintf("marshal merged input for %q: %v", binding.EffectiveName(), err))
+		return preparedInvocation{}, &result
 	}
 	rawInput, err := ctyjson.Unmarshal(mergedJSON, inputType)
 	if err != nil {
-		return modelRejectionResult(binding.Terminate, cty.NilVal, []Issue{{
+		result := modelRejectionResult(binding.Terminate, cty.NilVal, []Issue{{
 			Code:    "invalid_input",
 			Message: fmt.Sprintf("input does not match schema: %v", err),
-		}}), nil
+		}})
+		return preparedInvocation{}, &result
 	}
 	validatedInput, err := toolspec.NewConstraint(inputType).Apply(rawInput)
 	if err != nil {
-		return modelRejectionResult(binding.Terminate, cty.NilVal, []Issue{{
+		result := modelRejectionResult(binding.Terminate, cty.NilVal, []Issue{{
 			Code:    "invalid_input",
 			Message: fmt.Sprintf("input constraint validation failed: %v", err),
-		}}), nil
+		}})
+		return preparedInvocation{}, &result
 	}
 	canonicalInputJSON, err := ctyjson.Marshal(validatedInput, inputType)
 	if err != nil {
-		return failureResult(fmt.Sprintf("marshal validated input for %q: %v", binding.EffectiveName(), err)), nil
+		result := failureResult(fmt.Sprintf("marshal validated input for %q: %v", binding.EffectiveName(), err))
+		return preparedInvocation{}, &result
 	}
+	return preparedInvocation{
+		inputType:          inputType,
+		outputType:         outputType,
+		validatedInput:     validatedInput,
+		canonicalInputJSON: canonicalInputJSON,
+	}, nil
+}
 
+func (e *Executor) prepareInvocationRuntime(ctx context.Context, binding ToolBinding) (invocationRuntime, *InvocationResult) {
 	if e.execFn == nil {
-		return failureResult(fmt.Sprintf("container exec function is not configured for tool %q", binding.EffectiveName())), nil
+		result := failureResult(fmt.Sprintf("container exec function is not configured for tool %q", binding.EffectiveName()))
+		return invocationRuntime{}, &result
 	}
-
-	var validatedOutput cty.Value
-	var outputJSON json.RawMessage
 
 	// Declared env/env_refs are validated the same way for every kind and every runtime, so a
 	// workflow can never smuggle a reserved SOFA_TOOL_* key past the container path.
@@ -342,17 +417,18 @@ func (e *Executor) Invoke(ctx context.Context, binding ToolBinding, argumentsJSO
 	if len(binding.Env) > 0 || len(binding.EnvRefs) > 0 {
 		overrides, envSecrets, envErr := materializeExternalToolEnv(binding.Env, binding.EnvRefs, e.lookupEnv)
 		if envErr != nil {
-			return failureResult(envErr.Error()), nil
+			result := failureResult(envErr.Error())
+			return invocationRuntime{}, &result
 		}
 		toolEnv = overrides
 		secrets = envSecrets
 	}
 	channel, channelErr := openPerCallResultChannel(e.hostToolIPCDir, e.containerIPCDir, e.hostMode, e.maxResultBytes)
 	if channelErr != nil {
-		return failureResult(channelErr.Error()), nil
+		result := failureResult(channelErr.Error())
+		return invocationRuntime{}, &result
 	}
 	if channel != nil {
-		defer func() { _ = channel.Close() }()
 		toolEnv[ToolResultPathEnv] = channel.TargetPath()
 	}
 	var hostToolEnvMap map[string]string
@@ -361,126 +437,155 @@ func (e *Executor) Invoke(ctx context.Context, binding ToolBinding, argumentsJSO
 	}
 
 	streamCtx, flushStreams := e.attachToolOutputStreams(ctx, binding, secrets)
-	defer flushStreams()
 	execCtx := streamCtx
+	var cancelTimeout context.CancelFunc
 	if binding.Timeout > 0 {
-		var streamCancel context.CancelFunc
-		execCtx, streamCancel = context.WithTimeout(streamCtx, binding.Timeout)
-		defer streamCancel()
+		execCtx, cancelTimeout = context.WithTimeout(streamCtx, binding.Timeout)
+	}
+	return invocationRuntime{
+		toolEnv:       toolEnv,
+		hostToolEnv:   hostToolEnvMap,
+		secrets:       secrets,
+		channel:       channel,
+		execCtx:       execCtx,
+		flushStreams:  flushStreams,
+		cancelTimeout: cancelTimeout,
+	}, nil
+}
+
+func (e *Executor) invokeGoTool(runtimeState invocationRuntime, binding ToolBinding, prepared preparedInvocation) (invocationOutput, *InvocationResult) {
+	cmd := []string{e.containerToolsRoot() + "/" + binding.Spec.ID}
+	workDir := sandboxruntime.DefaultContainerWorkingDir
+	env := runtimeState.toolEnv
+	if e.hostMode {
+		cmd = []string{filepath.Join(e.hostToolsDir, binding.Spec.ID+executableSuffix(goruntime.GOOS))}
+		workDir = e.workspaceDir
+		env = runtimeState.hostToolEnv
+	}
+	stdout, stderr, exitCode, execErr := e.execFn(runtimeState.execCtx, workDir, cmd, env, prepared.canonicalInputJSON)
+	if execErr != nil {
+		result := failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s execution error: %v", binding.EffectiveName(), execErr), runtimeState.secrets))
+		return invocationOutput{}, &result
+	}
+	if exitCode != 0 {
+		errMsg := strings.TrimSpace(stderr)
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(stdout)
+		}
+		result := failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s exited with code %d: %s", binding.EffectiveName(), exitCode, errMsg), runtimeState.secrets))
+		return invocationOutput{}, &result
 	}
 
-	switch binding.Spec.Kind {
-	case "go":
-		cmd := []string{e.containerToolsRoot() + "/" + binding.Spec.ID}
-		workDir := sandboxruntime.DefaultContainerWorkingDir
-		env := toolEnv
-		if e.hostMode {
-			cmd = []string{filepath.Join(e.hostToolsDir, binding.Spec.ID+executableSuffix(goruntime.GOOS))}
-			workDir = e.workspaceDir
-			env = hostToolEnvMap
-		}
-		stdout, stderr, exitCode, execErr := e.execFn(execCtx, workDir, cmd, env, canonicalInputJSON)
-		if execErr != nil {
-			return failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s execution error: %v", binding.EffectiveName(), execErr), secrets)), nil
-		}
-		if exitCode != 0 {
-			errMsg := strings.TrimSpace(stderr)
-			if errMsg == "" {
-				errMsg = strings.TrimSpace(stdout)
-			}
-			return failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s exited with code %d: %s", binding.EffectiveName(), exitCode, errMsg), secrets)), nil
-		}
-
-		if stdout, err = e.resolveToolStdout(binding, channel, stdout); err != nil {
-			return failureResult(e.scrubErrorText(err.Error(), secrets)), nil
-		}
-
-		rawResp, err := parseStrictGoToolResponse(stdout)
-		if err != nil {
-			return failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s invalid response: %v", binding.EffectiveName(), err), secrets)), nil
-		}
-		if !*rawResp.Accepted {
-			return modelRejectionResult(binding.Terminate, validatedInput, rawResp.Issues), nil
-		}
-
-		rawOut, err := ctyjson.Unmarshal(rawResp.Output, outputType)
-		if err != nil {
-			return failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s output type mismatch: %v", binding.EffectiveName(), err), secrets)), nil
-		}
-		validatedOutput, err = toolspec.NewConstraint(outputType).Apply(rawOut)
-		if err != nil {
-			return failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s output constraint failed: %v", binding.EffectiveName(), err), secrets)), nil
-		}
-		outputJSON, err = ctyjson.Marshal(validatedOutput, outputType)
-		if err != nil {
-			return failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s marshal output: %v", binding.EffectiveName(), err), secrets)), nil
-		}
-
-	case "external":
-		env := toolEnv
-		if e.hostMode {
-			env = hostToolEnvMap
-		}
-
-		var workDir string
-		if e.hostMode {
-			workDir, err = sandboxruntime.ResolveHostWorkingDir(e.workspaceDir, binding.Spec.WorkingDir)
-		} else {
-			workDir, err = sandboxruntime.ResolveContainerWorkDir(binding.Spec.WorkingDir)
-		}
-		if err != nil {
-			return failureResult(fmt.Sprintf("external_tool %s working_dir: %v", binding.EffectiveName(), err)), nil
-		}
-		if len(binding.Spec.Program) == 0 {
-			return failureResult(fmt.Sprintf("external_tool %s program is empty", binding.EffectiveName())), nil
-		}
-
-		var cmd []string
-		if e.hostMode {
-			cmd = sandboxruntime.RelocateBundleCommandArgsForHost(binding.Spec.Program, e.bundleDir, e.workspaceDir)
-		} else {
-			cmd = sandboxruntime.RelocateBundleCommandArgs(binding.Spec.Program, e.bundleDir, e.workspaceDir)
-		}
-		stdout, stderr, exitCode, execErr := e.execFn(execCtx, workDir, cmd, env, canonicalInputJSON)
-		if execErr != nil {
-			return failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s execution error: %v (%s)", binding.EffectiveName(), execErr, strings.TrimSpace(stderr)), secrets)), nil
-		}
-		if exitCode != 0 {
-			errMsg := strings.TrimSpace(stderr)
-			if errMsg == "" {
-				errMsg = strings.TrimSpace(stdout)
-			}
-			return failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s exited with code %d: %s", binding.EffectiveName(), exitCode, errMsg), secrets)), nil
-		}
-
-		if stdout, err = e.resolveToolStdout(binding, channel, stdout); err != nil {
-			return failureResult(e.scrubErrorText(err.Error(), secrets)), nil
-		}
-
-		rawOutJSON, err := parseSingleJSONValue(stdout)
-		if err != nil {
-			return failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s invalid JSON stdout: %v", binding.EffectiveName(), err), secrets)), nil
-		}
-		rawOut, err := ctyjson.Unmarshal(rawOutJSON, outputType)
-		if err != nil {
-			return failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s output type mismatch: %v", binding.EffectiveName(), err), secrets)), nil
-		}
-		validatedOutput, err = toolspec.NewConstraint(outputType).Apply(rawOut)
-		if err != nil {
-			return failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s output constraint failed: %v", binding.EffectiveName(), err), secrets)), nil
-		}
-		outputJSON, err = ctyjson.Marshal(validatedOutput, outputType)
-		if err != nil {
-			return failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s marshal output: %v", binding.EffectiveName(), err), secrets)), nil
-		}
-
-	default:
-		return failureResult(fmt.Sprintf("unsupported tool kind %q", binding.Spec.Kind)), nil
+	stdout, err := e.resolveToolStdout(binding, runtimeState.channel, stdout)
+	if err != nil {
+		result := failureResult(e.scrubErrorText(err.Error(), runtimeState.secrets))
+		return invocationOutput{}, &result
 	}
 
+	rawResp, err := parseStrictGoToolResponse(stdout)
+	if err != nil {
+		result := failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s invalid response: %v", binding.EffectiveName(), err), runtimeState.secrets))
+		return invocationOutput{}, &result
+	}
+	if !*rawResp.Accepted {
+		result := modelRejectionResult(binding.Terminate, prepared.validatedInput, rawResp.Issues)
+		return invocationOutput{}, &result
+	}
+
+	rawOut, err := ctyjson.Unmarshal(rawResp.Output, prepared.outputType)
+	if err != nil {
+		result := failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s output type mismatch: %v", binding.EffectiveName(), err), runtimeState.secrets))
+		return invocationOutput{}, &result
+	}
+	validatedOutput, err := toolspec.NewConstraint(prepared.outputType).Apply(rawOut)
+	if err != nil {
+		result := failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s output constraint failed: %v", binding.EffectiveName(), err), runtimeState.secrets))
+		return invocationOutput{}, &result
+	}
+	outputJSON, err := ctyjson.Marshal(validatedOutput, prepared.outputType)
+	if err != nil {
+		result := failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s marshal output: %v", binding.EffectiveName(), err), runtimeState.secrets))
+		return invocationOutput{}, &result
+	}
+	return invocationOutput{validated: validatedOutput, json: outputJSON}, nil
+}
+
+func (e *Executor) invokeExternalTool(runtimeState invocationRuntime, binding ToolBinding, prepared preparedInvocation) (invocationOutput, *InvocationResult) {
+	env := runtimeState.toolEnv
+	if e.hostMode {
+		env = runtimeState.hostToolEnv
+	}
+
+	var workDir string
+	var err error
+	if e.hostMode {
+		workDir, err = sandboxruntime.ResolveHostWorkingDir(e.workspaceDir, binding.Spec.WorkingDir)
+	} else {
+		workDir, err = sandboxruntime.ResolveContainerWorkDir(binding.Spec.WorkingDir)
+	}
+	if err != nil {
+		result := failureResult(fmt.Sprintf("external_tool %s working_dir: %v", binding.EffectiveName(), err))
+		return invocationOutput{}, &result
+	}
+	if len(binding.Spec.Program) == 0 {
+		result := failureResult(fmt.Sprintf("external_tool %s program is empty", binding.EffectiveName()))
+		return invocationOutput{}, &result
+	}
+
+	var cmd []string
+	if e.hostMode {
+		cmd = sandboxruntime.RelocateBundleCommandArgsForHost(binding.Spec.Program, e.bundleDir, e.workspaceDir)
+	} else {
+		cmd = sandboxruntime.RelocateBundleCommandArgs(binding.Spec.Program, e.bundleDir, e.workspaceDir)
+	}
+	stdout, stderr, exitCode, execErr := e.execFn(runtimeState.execCtx, workDir, cmd, env, prepared.canonicalInputJSON)
+	if execErr != nil {
+		result := failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s execution error: %v (%s)", binding.EffectiveName(), execErr, strings.TrimSpace(stderr)), runtimeState.secrets))
+		return invocationOutput{}, &result
+	}
+	if exitCode != 0 {
+		errMsg := strings.TrimSpace(stderr)
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(stdout)
+		}
+		result := failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s exited with code %d: %s", binding.EffectiveName(), exitCode, errMsg), runtimeState.secrets))
+		return invocationOutput{}, &result
+	}
+
+	stdout, err = e.resolveToolStdout(binding, runtimeState.channel, stdout)
+	if err != nil {
+		result := failureResult(e.scrubErrorText(err.Error(), runtimeState.secrets))
+		return invocationOutput{}, &result
+	}
+
+	rawOutJSON, err := parseSingleJSONValue(stdout)
+	if err != nil {
+		result := failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s invalid JSON stdout: %v", binding.EffectiveName(), err), runtimeState.secrets))
+		return invocationOutput{}, &result
+	}
+	rawOut, err := ctyjson.Unmarshal(rawOutJSON, prepared.outputType)
+	if err != nil {
+		result := failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s output type mismatch: %v", binding.EffectiveName(), err), runtimeState.secrets))
+		return invocationOutput{}, &result
+	}
+	validatedOutput, err := toolspec.NewConstraint(prepared.outputType).Apply(rawOut)
+	if err != nil {
+		result := failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s output constraint failed: %v", binding.EffectiveName(), err), runtimeState.secrets))
+		return invocationOutput{}, &result
+	}
+	outputJSON, err := ctyjson.Marshal(validatedOutput, prepared.outputType)
+	if err != nil {
+		result := failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s marshal output: %v", binding.EffectiveName(), err), runtimeState.secrets))
+		return invocationOutput{}, &result
+	}
+	return invocationOutput{validated: validatedOutput, json: outputJSON}, nil
+}
+
+func (e *Executor) verifyInvocationOutput(binding ToolBinding, validatedInput, validatedOutput cty.Value) *InvocationResult {
 	if binding.Spec.Kind == "go" && len(binding.Spec.QuotePaths) > 0 {
 		if issues := e.verifyQuotePaths(validatedOutput, binding.Spec.QuotePaths); len(issues) > 0 {
-			return modelRejectionResult(binding.Terminate, validatedInput, issues), nil
+			result := modelRejectionResult(binding.Terminate, validatedInput, issues)
+			return &result
 		}
 	}
 
@@ -496,14 +601,18 @@ func (e *Executor) Invoke(ctx context.Context, binding ToolBinding, argumentsJSO
 				if msg == "" && evalErr != nil {
 					msg = evalErr.Error()
 				}
-				return modelRejectionResult(binding.Terminate, validatedInput, []Issue{{
+				result := modelRejectionResult(binding.Terminate, validatedInput, []Issue{{
 					Code:    "postcondition_failed",
 					Message: msg,
-				}}), nil
+				}})
+				return &result
 			}
 		}
 	}
+	return nil
+}
 
+func buildInvocationResult(binding ToolBinding, validatedInput cty.Value, output invocationOutput) (InvocationResult, *InvocationResult) {
 	var llmText string
 	if binding.Spec.Kind == "go" {
 		envelope, err := json.Marshal(struct {
@@ -511,14 +620,15 @@ func (e *Executor) Invoke(ctx context.Context, binding ToolBinding, argumentsJSO
 			Output   json.RawMessage `json:"output"`
 		}{
 			Accepted: true,
-			Output:   outputJSON,
+			Output:   output.json,
 		})
 		if err != nil {
-			return failureResult(fmt.Sprintf("marshal accepted response for %q: %v", binding.EffectiveName(), err)), nil
+			result := failureResult(fmt.Sprintf("marshal accepted response for %q: %v", binding.EffectiveName(), err))
+			return InvocationResult{}, &result
 		}
 		llmText = string(envelope)
 	} else {
-		llmText = string(outputJSON)
+		llmText = string(output.json)
 	}
 
 	return InvocationResult{
@@ -529,8 +639,8 @@ func (e *Executor) Invoke(ctx context.Context, binding ToolBinding, argumentsJSO
 		Accepted:        true,
 		Terminate:       binding.Terminate,
 		ValidatedInput:  validatedInput,
-		ValidatedOutput: validatedOutput,
-		OutputJSON:      outputJSON,
+		ValidatedOutput: output.validated,
+		OutputJSON:      output.json,
 	}, nil
 }
 
@@ -772,74 +882,88 @@ func collectQuotesAlongPath(val cty.Value, steps []string, label string) ([]extr
 		return nil, nil
 	}
 	if len(steps) == 0 {
-		vt := val.Type()
-		if !vt.IsObjectType() && !vt.IsMapType() {
-			return nil, quoteIssue(label, "quote entry must be an object with path and exact_quote")
-		}
-		m := val.AsValueMap()
-		pathVal, okP := m["path"]
-		quoteVal, okQ := m["exact_quote"]
-		if !okP || !okQ || pathVal.IsNull() || quoteVal.IsNull() ||
-			!pathVal.Type().Equals(cty.String) || !quoteVal.Type().Equals(cty.String) {
-			return nil, quoteIssue(label, "quote entry must contain string 'path' and 'exact_quote'")
-		}
-		return []extractedQuote{{
-			Path:       pathVal.AsString(),
-			ExactQuote: quoteVal.AsString(),
-		}}, nil
+		return collectQuoteAtLeaf(val, label)
 	}
 
 	step := steps[0]
 	rest := steps[1:]
-	vt := val.Type()
-
 	switch step {
 	case "[]":
-		if !vt.IsListType() && !vt.IsTupleType() && !vt.IsSetType() {
-			return nil, quoteIssue(label, fmt.Sprintf("expected list/tuple/set at %s", label))
-		}
-		var out []extractedQuote
-		for it := val.ElementIterator(); it.Next(); {
-			_, elem := it.Element()
-			sub, issue := collectQuotesAlongPath(elem, rest, label)
-			if issue != nil {
-				return nil, issue
-			}
-			out = append(out, sub...)
-		}
-		return out, nil
-
+		return collectQuotesFromElements(val, rest, label)
 	case "*":
-		if !vt.IsMapType() && !vt.IsObjectType() {
-			return nil, quoteIssue(label, fmt.Sprintf("expected map/object at %s", label))
-		}
-		var out []extractedQuote
-		m := val.AsValueMap()
-		keys := make([]string, 0, len(m))
-		for k := range m {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			sub, issue := collectQuotesAlongPath(m[k], rest, label)
-			if issue != nil {
-				return nil, issue
-			}
-			out = append(out, sub...)
-		}
-		return out, nil
-
+		return collectQuotesFromMapValues(val, rest, label)
 	default:
-		if !vt.IsObjectType() && !vt.IsMapType() {
-			return nil, quoteIssue(label, fmt.Sprintf("expected object/map at %s", label))
-		}
-		m := val.AsValueMap()
-		child, exists := m[step]
-		if !exists || child.IsNull() {
-			return nil, nil
-		}
-		return collectQuotesAlongPath(child, rest, label)
+		return collectQuotesFromField(val, step, rest, label)
 	}
+}
+
+func collectQuoteAtLeaf(val cty.Value, label string) ([]extractedQuote, *Issue) {
+	valueType := val.Type()
+	if !valueType.IsObjectType() && !valueType.IsMapType() {
+		return nil, quoteIssue(label, "quote entry must be an object with path and exact_quote")
+	}
+	values := val.AsValueMap()
+	pathVal, hasPath := values["path"]
+	quoteVal, hasQuote := values["exact_quote"]
+	if !hasPath || !hasQuote || pathVal.IsNull() || quoteVal.IsNull() ||
+		!pathVal.Type().Equals(cty.String) || !quoteVal.Type().Equals(cty.String) {
+		return nil, quoteIssue(label, "quote entry must contain string 'path' and 'exact_quote'")
+	}
+	return []extractedQuote{{
+		Path:       pathVal.AsString(),
+		ExactQuote: quoteVal.AsString(),
+	}}, nil
+}
+
+func collectQuotesFromElements(val cty.Value, steps []string, label string) ([]extractedQuote, *Issue) {
+	valueType := val.Type()
+	if !valueType.IsListType() && !valueType.IsTupleType() && !valueType.IsSetType() {
+		return nil, quoteIssue(label, fmt.Sprintf("expected list/tuple/set at %s", label))
+	}
+	var out []extractedQuote
+	for iterator := val.ElementIterator(); iterator.Next(); {
+		_, element := iterator.Element()
+		sub, issue := collectQuotesAlongPath(element, steps, label)
+		if issue != nil {
+			return nil, issue
+		}
+		out = append(out, sub...)
+	}
+	return out, nil
+}
+
+func collectQuotesFromMapValues(val cty.Value, steps []string, label string) ([]extractedQuote, *Issue) {
+	valueType := val.Type()
+	if !valueType.IsMapType() && !valueType.IsObjectType() {
+		return nil, quoteIssue(label, fmt.Sprintf("expected map/object at %s", label))
+	}
+	values := val.AsValueMap()
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var out []extractedQuote
+	for _, key := range keys {
+		sub, issue := collectQuotesAlongPath(values[key], steps, label)
+		if issue != nil {
+			return nil, issue
+		}
+		out = append(out, sub...)
+	}
+	return out, nil
+}
+
+func collectQuotesFromField(val cty.Value, field string, steps []string, label string) ([]extractedQuote, *Issue) {
+	valueType := val.Type()
+	if !valueType.IsObjectType() && !valueType.IsMapType() {
+		return nil, quoteIssue(label, fmt.Sprintf("expected object/map at %s", label))
+	}
+	child, exists := val.AsValueMap()[field]
+	if !exists || child.IsNull() {
+		return nil, nil
+	}
+	return collectQuotesAlongPath(child, steps, label)
 }
 
 func quoteIssue(quotePath, msg string) *Issue {

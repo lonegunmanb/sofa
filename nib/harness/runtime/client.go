@@ -305,6 +305,185 @@ type GRPCSession struct {
 
 var _ Session = (*GRPCSession)(nil)
 
+type turnRunState struct {
+	session *GRPCSession
+	ctx     context.Context
+	cancel  context.CancelFunc
+	stream  harnessv1.AgentHarness_RunTurnClient
+	onEvent func(Event)
+
+	sendMu sync.Mutex
+	wg     sync.WaitGroup
+
+	sendErrMu    sync.Mutex
+	firstSendErr error
+}
+
+func (s *turnRunState) send(frame *harnessv1.HostTurnFrame) error {
+	// The frame is send-only, so normalizing it here is safe and covers every host message of
+	// the turn in one place.
+	sanitizeHostTurnFrame(frame)
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	return s.stream.Send(frame)
+}
+
+func (s *turnRunState) closeSend() {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	_ = s.stream.CloseSend()
+}
+
+func (s *turnRunState) recordSendErr(err error) {
+	if err == nil {
+		return
+	}
+	s.sendErrMu.Lock()
+	if s.firstSendErr == nil {
+		s.firstSendErr = err
+	}
+	s.sendErrMu.Unlock()
+	s.cancel()
+}
+
+func (s *turnRunState) takeSendErr() error {
+	s.sendErrMu.Lock()
+	defer s.sendErrMu.Unlock()
+	return s.firstSendErr
+}
+
+func (s *turnRunState) receiveFailure(parentCtx context.Context, recvErr error) error {
+	s.cancel()
+	s.wg.Wait()
+	if sendErr := s.takeSendErr(); sendErr != nil && parentCtx.Err() == nil {
+		return sendErr
+	}
+	return recvErr
+}
+
+func (s *turnRunState) handleFrame(frame *harnessv1.PluginTurnFrame) (TurnSummary, bool, error) {
+	switch p := frame.GetPayload().(type) {
+	case *harnessv1.PluginTurnFrame_Event:
+		if s.onEvent != nil && p.Event != nil {
+			s.onEvent(fromProtoEvent(p.Event))
+		}
+	case *harnessv1.PluginTurnFrame_PreToolUse:
+		s.startPreToolUse(p.PreToolUse)
+	case *harnessv1.PluginTurnFrame_PostToolUse:
+		s.startPostToolUse(p.PostToolUse)
+	case *harnessv1.PluginTurnFrame_InvokeHostTool:
+		s.startInvokeHostTool(p.InvokeHostTool)
+	case *harnessv1.PluginTurnFrame_TurnResult:
+		summary, err := s.finishTurn(p.TurnResult)
+		return summary, true, err
+	}
+	return TurnSummary{}, false, nil
+}
+
+func (s *turnRunState) startPreToolUse(req *harnessv1.PreToolUseRequest) {
+	if req == nil {
+		return
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		out := s.session.decidePreToolUse(s.ctx, req)
+		err := s.send(&harnessv1.HostTurnFrame{
+			Payload: &harnessv1.HostTurnFrame_PreToolUseDecision{
+				PreToolUseDecision: &harnessv1.PreToolUseDecision{
+					HookCallId:            req.GetHookCallId(),
+					Allow:                 out.Allow,
+					DenyReason:            out.DenyReason,
+					ModifiedArgumentsJson: append([]byte(nil), out.ModifiedArgumentsJSON...),
+					AdditionalContext:     out.AdditionalContext,
+				},
+			},
+		})
+		s.recordSendErr(err)
+	}()
+}
+
+func (s *turnRunState) startPostToolUse(req *harnessv1.PostToolUseRequest) {
+	if req == nil {
+		return
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.session.runPostToolUseHook(s.ctx, req)
+		err := s.send(&harnessv1.HostTurnFrame{
+			Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
+				PostToolUseAck: &harnessv1.PostToolUseAck{HookCallId: req.GetHookCallId()},
+			},
+		})
+		s.recordSendErr(err)
+	}()
+}
+
+func (s *turnRunState) startInvokeHostTool(req *harnessv1.InvokeHostToolRequest) {
+	if req == nil {
+		return
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		err := s.send(&harnessv1.HostTurnFrame{
+			Payload: &harnessv1.HostTurnFrame_InvokeHostToolResponse{
+				InvokeHostToolResponse: s.session.invokeHostTool(s.ctx, req),
+			},
+		})
+		s.recordSendErr(err)
+	}()
+}
+
+func (s *turnRunState) finishTurn(tr *harnessv1.TurnResult) (TurnSummary, error) {
+	s.wg.Wait()
+	s.closeSend()
+	if sendErr := s.takeSendErr(); sendErr != nil {
+		return TurnSummary{}, sendErr
+	}
+	if tr == nil {
+		return TurnSummary{}, errors.New("plugin returned empty turn_result")
+	}
+	if tr.GetError() != nil {
+		return TurnSummary{}, fromProtoError(tr.GetError())
+	}
+	return TurnSummary{
+		TurnID:             tr.GetTurnId(),
+		AssistantMessageID: tr.GetAssistantMessageId(),
+		FinalContent:       tr.GetFinalContent(),
+	}, nil
+}
+
+func (s *GRPCSession) decidePreToolUse(ctx context.Context, req *harnessv1.PreToolUseRequest) PreToolUseOutput {
+	if s.preToolUseHook == nil {
+		return PreToolUseOutput{Allow: true}
+	}
+	out, err := s.preToolUseHook(ctx, PreToolUseInput{
+		HookCallID:    req.GetHookCallId(),
+		ToolCallID:    req.GetToolCallId(),
+		ToolName:      req.GetToolName(),
+		ArgumentsJSON: append([]byte(nil), req.GetArgumentsJson()...),
+	})
+	if err != nil {
+		return PreToolUseOutput{Allow: false, DenyReason: err.Error()}
+	}
+	return out
+}
+
+func (s *GRPCSession) runPostToolUseHook(ctx context.Context, req *harnessv1.PostToolUseRequest) {
+	if s.postToolUseHook == nil {
+		return
+	}
+	_ = s.postToolUseHook(ctx, PostToolUseInput{
+		HookCallID:   req.GetHookCallId(),
+		ToolCallID:   req.GetToolCallId(),
+		ToolName:     req.GetToolName(),
+		Succeeded:    req.GetSucceeded(),
+		ErrorMessage: req.GetErrorMessage(),
+	})
+}
+
 // ID returns the effective session identifier.
 func (s *GRPCSession) ID() string {
 	return s.id
@@ -331,17 +510,15 @@ func (s *GRPCSession) RunTurn(ctx context.Context, prompt string, onEvent func(E
 		return TurnSummary{}, err
 	}
 
-	var sendMu sync.Mutex
-	sendFrame := func(frame *harnessv1.HostTurnFrame) error {
-		// The frame is send-only, so normalizing it here is safe and covers every host message of
-		// the turn in one place.
-		sanitizeHostTurnFrame(frame)
-		sendMu.Lock()
-		defer sendMu.Unlock()
-		return stream.Send(frame)
+	state := &turnRunState{
+		session: s,
+		ctx:     turnCtx,
+		cancel:  cancelTurn,
+		stream:  stream,
+		onEvent: onEvent,
 	}
 
-	if err := sendFrame(&harnessv1.HostTurnFrame{
+	if err := state.send(&harnessv1.HostTurnFrame{
 		Payload: &harnessv1.HostTurnFrame_StartTurn{
 			StartTurn: &harnessv1.StartTurnRequest{
 				SessionId: s.id,
@@ -353,149 +530,14 @@ func (s *GRPCSession) RunTurn(ctx context.Context, prompt string, onEvent func(E
 		return TurnSummary{}, err
 	}
 
-	var wg sync.WaitGroup
-	var sendErrMu sync.Mutex
-	var firstSendErr error
-	recordSendErr := func(err error) {
-		if err == nil {
-			return
-		}
-		sendErrMu.Lock()
-		if firstSendErr == nil {
-			firstSendErr = err
-		}
-		sendErrMu.Unlock()
-		cancelTurn()
-	}
-
 	for {
 		frame, recvErr := stream.Recv()
 		if recvErr != nil {
-			cancelTurn()
-			wg.Wait()
-			sendErrMu.Lock()
-			sErr := firstSendErr
-			sendErrMu.Unlock()
-			if sErr != nil && ctx.Err() == nil {
-				return TurnSummary{}, sErr
-			}
-			return TurnSummary{}, recvErr
+			return TurnSummary{}, state.receiveFailure(ctx, recvErr)
 		}
-
-		switch p := frame.GetPayload().(type) {
-		case *harnessv1.PluginTurnFrame_Event:
-			if onEvent != nil && p.Event != nil {
-				onEvent(fromProtoEvent(p.Event))
-			}
-
-		case *harnessv1.PluginTurnFrame_PreToolUse:
-			req := p.PreToolUse
-			if req == nil {
-				continue
-			}
-			wg.Add(1)
-			go func(r *harnessv1.PreToolUseRequest) {
-				defer wg.Done()
-				out := PreToolUseOutput{Allow: true}
-				if s.preToolUseHook != nil {
-					hookOut, hookErr := s.preToolUseHook(turnCtx, PreToolUseInput{
-						HookCallID:    r.GetHookCallId(),
-						ToolCallID:    r.GetToolCallId(),
-						ToolName:      r.GetToolName(),
-						ArgumentsJSON: append([]byte(nil), r.GetArgumentsJson()...),
-					})
-					if hookErr != nil {
-						out = PreToolUseOutput{
-							Allow:      false,
-							DenyReason: hookErr.Error(),
-						}
-					} else {
-						out = hookOut
-					}
-				}
-				err := sendFrame(&harnessv1.HostTurnFrame{
-					Payload: &harnessv1.HostTurnFrame_PreToolUseDecision{
-						PreToolUseDecision: &harnessv1.PreToolUseDecision{
-							HookCallId:            r.GetHookCallId(),
-							Allow:                 out.Allow,
-							DenyReason:            out.DenyReason,
-							ModifiedArgumentsJson: append([]byte(nil), out.ModifiedArgumentsJSON...),
-							AdditionalContext:     out.AdditionalContext,
-						},
-					},
-				})
-				recordSendErr(err)
-			}(req)
-
-		case *harnessv1.PluginTurnFrame_PostToolUse:
-			req := p.PostToolUse
-			if req == nil {
-				continue
-			}
-			wg.Add(1)
-			go func(r *harnessv1.PostToolUseRequest) {
-				defer wg.Done()
-				if s.postToolUseHook != nil {
-					_ = s.postToolUseHook(turnCtx, PostToolUseInput{
-						HookCallID:   r.GetHookCallId(),
-						ToolCallID:   r.GetToolCallId(),
-						ToolName:     r.GetToolName(),
-						Succeeded:    r.GetSucceeded(),
-						ErrorMessage: r.GetErrorMessage(),
-					})
-				}
-				err := sendFrame(&harnessv1.HostTurnFrame{
-					Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
-						PostToolUseAck: &harnessv1.PostToolUseAck{
-							HookCallId: r.GetHookCallId(),
-						},
-					},
-				})
-				recordSendErr(err)
-			}(req)
-
-		case *harnessv1.PluginTurnFrame_InvokeHostTool:
-			req := p.InvokeHostTool
-			if req == nil {
-				continue
-			}
-			wg.Add(1)
-			go func(r *harnessv1.InvokeHostToolRequest) {
-				defer wg.Done()
-				resp := s.invokeHostTool(turnCtx, r)
-				err := sendFrame(&harnessv1.HostTurnFrame{
-					Payload: &harnessv1.HostTurnFrame_InvokeHostToolResponse{
-						InvokeHostToolResponse: resp,
-					},
-				})
-				recordSendErr(err)
-			}(req)
-
-		case *harnessv1.PluginTurnFrame_TurnResult:
-			wg.Wait()
-			sendMu.Lock()
-			_ = stream.CloseSend()
-			sendMu.Unlock()
-
-			sendErrMu.Lock()
-			sErr := firstSendErr
-			sendErrMu.Unlock()
-			if sErr != nil {
-				return TurnSummary{}, sErr
-			}
-
-			tr := p.TurnResult
-			if tr == nil {
-				return TurnSummary{}, errors.New("plugin returned empty turn_result")
-			}
-			if tr.GetError() != nil {
-				return TurnSummary{}, fromProtoError(tr.GetError())
-			}
-			return TurnSummary{
-				TurnID:             tr.GetTurnId(),
-				AssistantMessageID: tr.GetAssistantMessageId(),
-				FinalContent:       tr.GetFinalContent(),
-			}, nil
+		summary, done, err := state.handleFrame(frame)
+		if done {
+			return summary, err
 		}
 	}
 }
@@ -835,72 +877,84 @@ func toProtoOpenSessionRequest(cfg SessionConfig) *harnessv1.OpenSessionRequest 
 	}
 
 	if cfg.Provider != nil {
-		p := &harnessv1.ProviderConfig{
-			Type:      cfg.Provider.Type,
-			BaseUrl:   cfg.Provider.BaseURL,
-			WireApi:   cfg.Provider.WireAPI,
-			Transport: cfg.Provider.Transport,
-			Headers:   maps.Clone(cfg.Provider.Headers),
-			ModelId:   cfg.Provider.ModelID,
-			WireModel: cfg.Provider.WireModel,
-		}
-		switch {
-		case cfg.Provider.APIKey != "":
-			p.Auth = &harnessv1.ProviderConfig_ApiKey{ApiKey: cfg.Provider.APIKey}
-		case cfg.Provider.BearerToken != "":
-			p.Auth = &harnessv1.ProviderConfig_BearerToken{BearerToken: cfg.Provider.BearerToken}
-		}
-		req.Provider = p
+		req.Provider = toProtoProviderConfig(cfg.Provider)
 	}
 
 	for _, ht := range cfg.HostTools {
-		req.HostTools = append(req.HostTools, &harnessv1.HostToolSpec{
-			Name:                 ht.Name,
-			Description:          ht.Description,
-			ParametersJsonSchema: append([]byte(nil), ht.ParametersJSONSchema...),
-		})
+		req.HostTools = append(req.HostTools, toProtoHostToolSpec(ht))
 	}
 
-	if cfg.AvailableTools.Configured {
-		req.AvailableTools = &harnessv1.ToolFilter{
-			Configured: true,
-			Names:      append([]string(nil), cfg.AvailableTools.Names...),
-		}
-	}
-	if cfg.ExcludedTools.Configured {
-		req.ExcludedTools = &harnessv1.ToolFilter{
-			Configured: true,
-			Names:      append([]string(nil), cfg.ExcludedTools.Names...),
-		}
-	}
+	req.AvailableTools = toProtoToolFilter(cfg.AvailableTools)
+	req.ExcludedTools = toProtoToolFilter(cfg.ExcludedTools)
 
 	for _, srv := range cfg.MCPServers {
-		ps := &harnessv1.MCPServerConfig{
-			Name:      srv.Name,
-			Tools:     append([]string(nil), srv.Tools...),
-			TimeoutMs: int32(srv.Timeout / time.Millisecond),
-		}
-		if srv.HTTP != nil {
-			ps.Transport = &harnessv1.MCPServerConfig_Http{
-				Http: &harnessv1.MCPHTTPTransport{
-					Url:     srv.HTTP.URL,
-					Headers: maps.Clone(srv.HTTP.Headers),
-				},
-			}
-		} else if srv.Stdio != nil {
-			ps.Transport = &harnessv1.MCPServerConfig_Stdio{
-				Stdio: &harnessv1.MCPStdioTransport{
-					Command:          srv.Stdio.Command,
-					Args:             append([]string(nil), srv.Stdio.Args...),
-					Env:              maps.Clone(srv.Stdio.Env),
-					WorkingDirectory: srv.Stdio.WorkingDirectory,
-				},
-			}
-		}
-		req.McpServers = append(req.McpServers, ps)
+		req.McpServers = append(req.McpServers, toProtoMCPServerConfig(srv))
 	}
 
 	return req
+}
+
+func toProtoProviderConfig(cfg *ProviderConfig) *harnessv1.ProviderConfig {
+	provider := &harnessv1.ProviderConfig{
+		Type:      cfg.Type,
+		BaseUrl:   cfg.BaseURL,
+		WireApi:   cfg.WireAPI,
+		Transport: cfg.Transport,
+		Headers:   maps.Clone(cfg.Headers),
+		ModelId:   cfg.ModelID,
+		WireModel: cfg.WireModel,
+	}
+	switch {
+	case cfg.APIKey != "":
+		provider.Auth = &harnessv1.ProviderConfig_ApiKey{ApiKey: cfg.APIKey}
+	case cfg.BearerToken != "":
+		provider.Auth = &harnessv1.ProviderConfig_BearerToken{BearerToken: cfg.BearerToken}
+	}
+	return provider
+}
+
+func toProtoHostToolSpec(cfg HostToolSpec) *harnessv1.HostToolSpec {
+	return &harnessv1.HostToolSpec{
+		Name:                 cfg.Name,
+		Description:          cfg.Description,
+		ParametersJsonSchema: append([]byte(nil), cfg.ParametersJSONSchema...),
+	}
+}
+
+func toProtoToolFilter(cfg ToolFilter) *harnessv1.ToolFilter {
+	if !cfg.Configured {
+		return nil
+	}
+	return &harnessv1.ToolFilter{
+		Configured: true,
+		Names:      append([]string(nil), cfg.Names...),
+	}
+}
+
+func toProtoMCPServerConfig(cfg MCPServerConfig) *harnessv1.MCPServerConfig {
+	server := &harnessv1.MCPServerConfig{
+		Name:      cfg.Name,
+		Tools:     append([]string(nil), cfg.Tools...),
+		TimeoutMs: int32(cfg.Timeout / time.Millisecond),
+	}
+	if cfg.HTTP != nil {
+		server.Transport = &harnessv1.MCPServerConfig_Http{
+			Http: &harnessv1.MCPHTTPTransport{
+				Url:     cfg.HTTP.URL,
+				Headers: maps.Clone(cfg.HTTP.Headers),
+			},
+		}
+	} else if cfg.Stdio != nil {
+		server.Transport = &harnessv1.MCPServerConfig_Stdio{
+			Stdio: &harnessv1.MCPStdioTransport{
+				Command:          cfg.Stdio.Command,
+				Args:             append([]string(nil), cfg.Stdio.Args...),
+				Env:              maps.Clone(cfg.Stdio.Env),
+				WorkingDirectory: cfg.Stdio.WorkingDirectory,
+			},
+		}
+	}
+	return server
 }
 
 func toProtoHostToolResultType(t HostToolResultType) harnessv1.HostToolResultType {

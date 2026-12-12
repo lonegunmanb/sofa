@@ -900,26 +900,64 @@ func (e *PodmanEngine) prepareIsolatedNestingRunArgs(ctx context.Context, layout
 		return cause
 	}
 
-	if err := e.createNetwork(ctx, backend.CLIBin, res.networkName); err != nil {
+	if err := e.startIsolatedNestingSidecar(ctx, layout, backend, res, tlsBundle, rollback); err != nil {
+		return nil, noop, err
+	}
+	sidecarIP, err := e.awaitIsolatedNestingSidecar(ctx, layout, backend, res, tlsBundle, rollback)
+	if err != nil {
+		return nil, noop, err
+	}
+
+	runArgs, err := buildRunArgsWithNesting(layout, "", &isolatedNestingAttach{
+		networkName:      res.networkName,
+		tmpVol:           res.tmpVol,
+		tlsClientHostDir: tlsBundle.ClientHostDir,
+		sidecarIP:        sidecarIP,
+	})
+	if err != nil {
 		return nil, noop, rollback(err)
 	}
+	return runArgs, cleanup, nil
+}
+
+func (e *PodmanEngine) startIsolatedNestingSidecar(
+	ctx context.Context,
+	layout SessionMountLayout,
+	backend ContainerBackend,
+	res sidecarResources,
+	tlsBundle *SidecarTLSBundle,
+	rollback func(error) error,
+) error {
+	if err := e.createNetwork(ctx, backend.CLIBin, res.networkName); err != nil {
+		return rollback(err)
+	}
 	if err := e.CreateVolume(ctx, layout.Sandbox, res.tmpVol); err != nil {
-		return nil, noop, rollback(err)
+		return rollback(err)
 	}
 	sidecarArgs, err := BuildIsolatedSidecarRunArgs(layout, res.sidecarName, res.networkName, res.tmpVol, tlsBundle.ServerHostDir)
 	if err != nil {
-		return nil, noop, rollback(err)
+		return rollback(err)
 	}
 	if _, stderr, _, runErr := e.cmdRunner().Run(ctx, backend.CLIBin, sidecarArgs, nil); runErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, noop, rollback(ctxErr)
+			return rollback(ctxErr)
 		}
-		return nil, noop, rollback(fmt.Errorf("start isolated-kernel sidecar %q: %w (%s)", res.sidecarName, runErr, strings.TrimSpace(stderr)))
+		return rollback(fmt.Errorf("start isolated-kernel sidecar %q: %w (%s)", res.sidecarName, runErr, strings.TrimSpace(stderr)))
 	}
+	return nil
+}
 
+func (e *PodmanEngine) awaitIsolatedNestingSidecar(
+	ctx context.Context,
+	layout SessionMountLayout,
+	backend ContainerBackend,
+	res sidecarResources,
+	tlsBundle *SidecarTLSBundle,
+	rollback func(error) error,
+) (string, error) {
 	timeout, err := parseNestingStartupTimeout(nestingStartupTimeoutOrEmpty(layout.Sandbox.ContainerNesting))
 	if err != nil {
-		return nil, noop, rollback(err)
+		return "", rollback(err)
 	}
 	probeCtx, cancelProbe := context.WithTimeout(ctx, timeout)
 	defer cancelProbe()
@@ -935,12 +973,12 @@ func (e *PodmanEngine) prepareIsolatedNestingRunArgs(ctx context.Context, layout
 			return ip, ok, ""
 		})
 	if err != nil {
-		return nil, noop, rollback(err)
+		return "", rollback(err)
 	}
 	// Phase two performs exactly one RSA signature for the observed address, then publishes the
 	// ready marker the sidecar entrypoint is waiting on.
 	if err := tlsBundle.ActivateServerCert(sidecarIP); err != nil {
-		return nil, noop, rollback(err)
+		return "", rollback(err)
 	}
 	probeArgs := isolatedSidecarProbeArgs(res.sidecarName)
 	if _, err := e.pollIsolatedSidecar(ctx, probeCtx, res.sidecarName, "did not become ready",
@@ -951,19 +989,9 @@ func (e *PodmanEngine) prepareIsolatedNestingRunArgs(ctx context.Context, layout
 			}
 			return "", false, strings.TrimSpace(stderr)
 		}); err != nil {
-		return nil, noop, rollback(err)
+		return "", rollback(err)
 	}
-
-	runArgs, err := buildRunArgsWithNesting(layout, "", &isolatedNestingAttach{
-		networkName:      res.networkName,
-		tmpVol:           res.tmpVol,
-		tlsClientHostDir: tlsBundle.ClientHostDir,
-		sidecarIP:        sidecarIP,
-	})
-	if err != nil {
-		return nil, noop, rollback(err)
-	}
-	return runArgs, cleanup, nil
+	return sidecarIP, nil
 }
 
 // DetectPlatform queries the container engine and normalizes its target Linux OS/architecture.
@@ -1440,21 +1468,54 @@ func (e *PodmanEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpe
 // nesting is enabled a fresh sidecar (never reusing an image store) is started before the command
 // and the sidecar plus its temporary volumes are destroyed on every return path.
 func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec, gk corespec.GatekeeperConfig) (failure *GatekeeperFailure, err error) {
+	timeout, ga, cmd, containerName, backend, layout, err := e.preparePodmanGatekeeper(spec, gk)
+	if err != nil {
+		return nil, err
+	}
+	runArgs, cleanup, err := e.prepareNestingRunArgs(ctx, layout)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		err = joinGatekeeperCleanupErr(err, cleanup(), gk.Name)
+	}()
+
+	snap, err := capturePodmanGatekeeperSnapshot(ctx, ga, spec, gk)
+	if err != nil {
+		return nil, err
+	}
+	stdout, stderr, exitCode, runErr, timedOut := e.runPodmanGatekeeperCommand(ctx, backend, runArgs, containerName, timeout)
+	return e.finishPodmanGatekeeper(ctx, spec, gk, ga, snap, cmd, stdout, stderr, exitCode, runErr, timedOut)
+}
+
+func (e *PodmanEngine) preparePodmanGatekeeper(
+	spec GatekeeperRunSpec,
+	gk corespec.GatekeeperConfig,
+) (time.Duration, GitAdapter, []string, string, ContainerBackend, SessionMountLayout, error) {
 	if len(gk.Command) == 0 || strings.TrimSpace(gk.Command[0]) == "" {
-		return nil, fmt.Errorf("gatekeeper %q command must not be empty", gk.Name)
+		return 0, nil, nil, "", ContainerBackend{}, SessionMountLayout{}, fmt.Errorf("gatekeeper %q command must not be empty", gk.Name)
 	}
 	timeout, err := time.ParseDuration(gk.Timeout)
 	if err != nil || timeout <= 0 {
-		return nil, fmt.Errorf("gatekeeper %q timeout %q must be a positive duration", gk.Name, gk.Timeout)
+		return 0, nil, nil, "", ContainerBackend{}, SessionMountLayout{}, fmt.Errorf("gatekeeper %q timeout %q must be a positive duration", gk.Name, gk.Timeout)
 	}
-
 	ga := e.gitAdapter()
 	cmd := RelocateBundleCommandArgs(gk.Command, spec.BundleDir, spec.HostWorkspaceDir)
 	containerName := "sofa-gk-" + uuid.NewString()[:12]
 	backend, err := e.backendForSandbox(spec.Sandbox)
 	if err != nil {
-		return nil, err
+		return 0, nil, nil, "", ContainerBackend{}, SessionMountLayout{}, err
 	}
+	layout := podmanGatekeeperLayout(spec, gk, containerName, cmd)
+	return timeout, ga, cmd, containerName, backend, layout, nil
+}
+
+func podmanGatekeeperLayout(
+	spec GatekeeperRunSpec,
+	gk corespec.GatekeeperConfig,
+	containerName string,
+	cmd []string,
+) SessionMountLayout {
 	layout := SessionMountLayout{
 		Sandbox:           spec.Sandbox,
 		HostOS:            spec.HostOS,
@@ -1476,89 +1537,80 @@ func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec
 	}
 	layout.Entrypoint = cmd[0]
 	layout.Args = cmd[1:]
-	runArgs, cleanup, err := e.prepareNestingRunArgs(ctx, layout)
+	return layout
+}
+
+func joinGatekeeperCleanupErr(err, cleanupErr error, name string) error {
+	if cleanupErr == nil {
+		return err
+	}
+	cleanupErr = fmt.Errorf("clean up nested sidecar for gatekeeper %q: %w", name, cleanupErr)
+	if err == nil {
+		return cleanupErr
+	}
+	return errors.Join(err, cleanupErr)
+}
+
+func capturePodmanGatekeeperSnapshot(
+	ctx context.Context,
+	ga GitAdapter,
+	spec GatekeeperRunSpec,
+	gk corespec.GatekeeperConfig,
+) (*workspaceSnapshot, error) {
+	if !gk.RequireCleanTree {
+		return nil, nil
+	}
+	snap, err := captureWorkspaceSnapshot(ctx, ga, spec.HostWorkspaceDir)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("snapshot pre-gatekeeper workspace for %q: %w", gk.Name, err)
 	}
-	defer func() {
-		if cleanupErr := cleanup(); cleanupErr != nil {
-			cleanupErr = fmt.Errorf("clean up nested sidecar for gatekeeper %q: %w", gk.Name, cleanupErr)
-			if err == nil {
-				err = cleanupErr
-			} else {
-				err = errors.Join(err, cleanupErr)
-			}
-		}
-	}()
+	return snap, nil
+}
 
-	var snap *workspaceSnapshot
-	if gk.RequireCleanTree {
-		snap, err = captureWorkspaceSnapshot(ctx, ga, spec.HostWorkspaceDir)
-		if err != nil {
-			return nil, fmt.Errorf("snapshot pre-gatekeeper workspace for %q: %w", gk.Name, err)
-		}
-	}
-
-	var stdout, stderr string
-	var exitCode int
-	var runErr error
-	timedOut := false
-
+func (e *PodmanEngine) runPodmanGatekeeperCommand(
+	ctx context.Context,
+	backend ContainerBackend,
+	runArgs []string,
+	containerName string,
+	timeout time.Duration,
+) (stdout, stderr string, exitCode int, runErr error, timedOut bool) {
 	gkCtx, cancel := context.WithTimeout(ctx, timeout)
 	stdout, stderr, exitCode, runErr = e.cmdRunner().Run(gkCtx, backend.CLIBin, runArgs, nil)
 	timedOut = errors.Is(gkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 	cancel()
-
 	if timedOut || (runErr != nil && exitCode < 0) {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = e.RemoveContainer(cleanupCtx, containerName)
 		cleanupCancel()
 	}
+	return stdout, stderr, exitCode, runErr, timedOut
+}
 
+func (e *PodmanEngine) finishPodmanGatekeeper(
+	ctx context.Context,
+	spec GatekeeperRunSpec,
+	gk corespec.GatekeeperConfig,
+	ga GitAdapter,
+	snap *workspaceSnapshot,
+	cmd []string,
+	stdout, stderr string,
+	exitCode int,
+	runErr error,
+	timedOut bool,
+) (*GatekeeperFailure, error) {
 	if ctx.Err() != nil {
-		if snap != nil {
-			_, _ = snap.reconcileAndRestore(context.Background(), ga)
-			snap.cleanup()
-		}
+		discardHostGatekeeperSnapshot(context.Background(), snap, ga)
 		return nil, ctx.Err()
 	}
-
-	if runErr != nil && !timedOut {
-		var exitErr *exec.ExitError
-		if !errors.As(runErr, &exitErr) && exitCode < 0 {
-			if snap != nil {
-				_, _ = snap.reconcileAndRestore(ctx, ga)
-				snap.cleanup()
-			}
-			return nil, fmt.Errorf("run gatekeeper %q: %w", gk.Name, runErr)
-		}
+	if isNonExitCommandFailure(runErr, timedOut, exitCode) {
+		discardHostGatekeeperSnapshot(ctx, snap, ga)
+		return nil, fmt.Errorf("run gatekeeper %q: %w", gk.Name, runErr)
 	}
-
-	var dirtyFiles []string
-	if snap != nil {
-		var snapErr error
-		dirtyFiles, snapErr = snap.reconcileAndRestore(ctx, ga)
-		snap.cleanup()
-		if snapErr != nil {
-			return nil, fmt.Errorf("verify/restore clean worktree after gatekeeper %q: %w", gk.Name, snapErr)
-		}
+	dirtyFiles, err := reconcileHostGatekeeperSnapshot(ctx, snap, ga)
+	if err != nil {
+		return nil, fmt.Errorf("verify/restore clean worktree after gatekeeper %q: %w", gk.Name, err)
 	}
-
-	if timedOut || exitCode != gk.ExpectExitCode || len(dirtyFiles) > 0 {
-		return newGatekeeperFailure(GatekeeperFailure{
-			Name:             gk.Name,
-			Command:          slices.Clone(cmd),
-			ExitCode:         exitCode,
-			ExpectedExitCode: gk.ExpectExitCode,
-			TimedOut:         timedOut,
-			DirtyFiles:       dirtyFiles,
-			Stdout:           stdout,
-			Stderr:           stderr,
-		}), nil
-	}
-
-	appendGatekeeperResult(spec, gk.Name, exitCode, stdout, stderr)
-	return nil, nil
+	return hostGatekeeperOutcome(spec, gk, cmd, stdout, stderr, exitCode, timedOut, dirtyFiles), nil
 }
 
 // execGatekeeper executes one gatekeeper inside the already-running shared node container, so the
@@ -1716,22 +1768,54 @@ func (s *workspaceSnapshot) reconcileAndRestore(ctx context.Context, ga GitAdapt
 	}
 	defer func() { _ = root.Close() }()
 
-	dirtySet := make(map[string]struct{})
-	var newDirty []string
-	var preRestore []string
+	dirtySet, preRestore, err := captureChangedSnapshotPaths(root, s.entries)
+	if err != nil {
+		return nil, err
+	}
+	newDirty := captureNewDirtyPaths(postChanged, s.entries, dirtySet)
 
+	if len(dirtySet) == 0 {
+		return nil, nil
+	}
+
+	// Close root before invoking git CLI RevertPaths, then reopen if pre-existing entries need byte restore.
+	_ = root.Close()
+
+	if err := revertNewDirtyPaths(ctx, ga, s.workspaceDir, newDirty); err != nil {
+		return nil, err
+	}
+	if err := restoreCapturedPaths(s.workspaceDir, preRestore, s.entries); err != nil {
+		return nil, err
+	}
+	return sortedDirtyPaths(dirtySet), nil
+}
+
+func captureChangedSnapshotPaths(
+	root *os.Root,
+	entries map[string]capturedEntry,
+) (map[string]struct{}, []string, error) {
+	dirtySet := make(map[string]struct{})
+	var preRestore []string
 	// 1. Check all pre-existing dirty/untracked/deleted paths against post-gatekeeper disk state.
-	for rel, pre := range s.entries {
+	for rel, pre := range entries {
 		changed, err := hasPathStateChanged(root, rel, pre)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if changed {
 			dirtySet[rel] = struct{}{}
 			preRestore = append(preRestore, rel)
 		}
 	}
+	return dirtySet, preRestore, nil
+}
 
+func captureNewDirtyPaths(
+	postChanged []corespec.ChangedPath,
+	entries map[string]capturedEntry,
+	dirtySet map[string]struct{},
+) []string {
+	var newDirty []string
 	// 2. Check any newly dirty paths reported by git status that were not in the pre-snapshot.
 	for _, c := range postChanged {
 		for _, candidate := range []string{c.Path, c.OldPath} {
@@ -1739,7 +1823,7 @@ func (s *workspaceSnapshot) reconcileAndRestore(ctx context.Context, ga GitAdapt
 			if rel == "" || rel == ".git" || strings.HasPrefix(rel, ".git/") {
 				continue
 			}
-			if _, existed := s.entries[rel]; existed {
+			if _, existed := entries[rel]; existed {
 				continue
 			}
 			if _, seen := dirtySet[rel]; seen {
@@ -1749,42 +1833,42 @@ func (s *workspaceSnapshot) reconcileAndRestore(ctx context.Context, ga GitAdapt
 			newDirty = append(newDirty, rel)
 		}
 	}
+	return newDirty
+}
 
-	if len(dirtySet) == 0 {
-		return nil, nil
+func revertNewDirtyPaths(ctx context.Context, ga GitAdapter, workspaceDir string, newDirty []string) error {
+	if len(newDirty) == 0 {
+		return nil
 	}
+	sort.Strings(newDirty)
+	return ga.RevertPaths(ctx, workspaceDir, newDirty)
+}
 
-	// Close root before invoking git CLI RevertPaths, then reopen if pre-existing entries need byte restore.
-	_ = root.Close()
-
-	if len(newDirty) > 0 {
-		sort.Strings(newDirty)
-		if err := ga.RevertPaths(ctx, s.workspaceDir, newDirty); err != nil {
-			return nil, err
+func restoreCapturedPaths(workspaceDir string, preRestore []string, entries map[string]capturedEntry) error {
+	if len(preRestore) == 0 {
+		return nil
+	}
+	sort.Strings(preRestore)
+	restoreRoot, err := os.OpenRoot(workspaceDir)
+	if err != nil {
+		return fmt.Errorf("reopen workspace root %q: %w", workspaceDir, err)
+	}
+	defer func() { _ = restoreRoot.Close() }()
+	for _, rel := range preRestore {
+		if err := restoreCapturedEntry(restoreRoot, rel, entries[rel]); err != nil {
+			return err
 		}
 	}
+	return nil
+}
 
-	if len(preRestore) > 0 {
-		sort.Strings(preRestore)
-		restoreRoot, err := os.OpenRoot(s.workspaceDir)
-		if err != nil {
-			return nil, fmt.Errorf("reopen workspace root %q: %w", s.workspaceDir, err)
-		}
-		defer func() { _ = restoreRoot.Close() }()
-
-		for _, rel := range preRestore {
-			if err := restoreCapturedEntry(restoreRoot, rel, s.entries[rel]); err != nil {
-				return nil, err
-			}
-		}
-	}
-
+func sortedDirtyPaths(dirtySet map[string]struct{}) []string {
 	dirty := make([]string, 0, len(dirtySet))
 	for rel := range dirtySet {
 		dirty = append(dirty, rel)
 	}
 	sort.Strings(dirty)
-	return dirty, nil
+	return dirty
 }
 
 func hasPathStateChanged(root *os.Root, rel string, pre capturedEntry) (bool, error) {
@@ -2062,36 +2146,11 @@ func (e *PodmanEngine) StartNodeContainer(ctx context.Context, spec NodeContaine
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	name := strings.TrimSpace(spec.ContainerName)
-	if name == "" {
-		return NodeContainerHandle{}, errors.New("node container name is required")
-	}
-	if err := spec.Sandbox.Validate(); err != nil {
-		return NodeContainerHandle{}, err
-	}
-	layout, err := NodeContainerLayout(spec)
+	name, layout, backend, err := e.prepareNodeContainer(spec)
 	if err != nil {
 		return NodeContainerHandle{}, err
 	}
-
-	backend, backendErr := e.backendForSandbox(spec.Sandbox)
-	if backendErr != nil {
-		return NodeContainerHandle{}, backendErr
-	}
-
-	// Serialize nerdctl port-publishing starts until `Port()` confirms the host binding so two
-	// concurrent nerdctl/katacontainer invocations never race on the same ephemeral port.
-	portLocked := false
-	unlockPort := func() {
-		if portLocked {
-			portLocked = false
-			nerdctlPortAllocMu.Unlock()
-		}
-	}
-	if layout.PublishPluginPort && backend.CLIBin == "nerdctl" {
-		nerdctlPortAllocMu.Lock()
-		portLocked = true
-	}
+	unlockPort := lockNerdctlNodeStart(layout, backend)
 	defer unlockPort()
 
 	runArgs, cleanup, err := e.prepareNestingRunArgs(ctx, layout)
@@ -2110,68 +2169,146 @@ func (e *PodmanEngine) StartNodeContainer(ctx context.Context, spec NodeContaine
 		if committed {
 			return
 		}
-		var rollbackErr error
-		if started {
-			cleanupCtx, cancel := e.cleanupContext()
-			rollbackErr = e.StopNodeContainer(cleanupCtx, name)
-			cancel()
-		} else {
-			rollbackErr = cleanup()
-		}
-		if rollbackErr != nil {
-			rollbackErr = fmt.Errorf("roll back node container %q: %w", name, rollbackErr)
-			if err == nil {
-				err = rollbackErr
-			} else {
-				err = errors.Join(err, rollbackErr)
-			}
-		}
+		err = joinNodeContainerRollbackErr(err, e.rollbackNodeContainer(name, started, cleanup))
 	}()
 
-	if _, stderr, _, runErr := e.cmdRunner().Run(ctx, backend.CLIBin, runArgs, nil); runErr != nil {
-		e.forgetContainer(name)
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return NodeContainerHandle{}, ctxErr
-		}
-		return NodeContainerHandle{}, fmt.Errorf("start node container %q: %w (%s)", name, runErr, strings.TrimSpace(stderr))
+	if err := e.runNodeContainer(ctx, name, backend, runArgs); err != nil {
+		return NodeContainerHandle{}, err
 	}
 	started = true
-
-	handle = NodeContainerHandle{ContainerName: name}
-	if res, ok := e.lookupSidecar(name); ok {
-		handle.SidecarContainerName = res.sidecarName
-	}
-	if layout.PublishPluginPort {
-		addr, portErr := e.Port(ctx, name, ContainerPluginPort)
-		if portErr != nil {
-			return NodeContainerHandle{}, portErr
-		}
-		_, port, portErr := NormalizePublishedLoopbackAddr(addr)
-		if portErr != nil {
-			return NodeContainerHandle{}, portErr
-		}
-		if claimErr := e.claimPluginPort(name, port); claimErr != nil {
-			return NodeContainerHandle{}, claimErr
-		}
-		handle.HostPluginPort = port
-		if len(layout.ExtraPluginPorts) > 0 {
-			extraPorts := make(map[int]int, len(layout.ExtraPluginPorts))
-			for _, containerPort := range layout.ExtraPluginPorts {
-				extraAddr, extraErr := e.Port(ctx, name, containerPort)
-				if extraErr != nil {
-					return NodeContainerHandle{}, extraErr
-				}
-				hostPort, extraErr := parseHostPort(extraAddr)
-				if extraErr != nil {
-					return NodeContainerHandle{}, extraErr
-				}
-				extraPorts[containerPort] = hostPort
-			}
-			handle.ExtraHostPluginPorts = extraPorts
-		}
+	handle, err = e.populateNodeContainerHandle(ctx, name, layout)
+	if err != nil {
+		return NodeContainerHandle{}, err
 	}
 	committed = true
 	return handle, nil
+}
+
+func (e *PodmanEngine) prepareNodeContainer(spec NodeContainerSpec) (string, SessionMountLayout, ContainerBackend, error) {
+	name := strings.TrimSpace(spec.ContainerName)
+	if name == "" {
+		return "", SessionMountLayout{}, ContainerBackend{}, errors.New("node container name is required")
+	}
+	if err := spec.Sandbox.Validate(); err != nil {
+		return "", SessionMountLayout{}, ContainerBackend{}, err
+	}
+	layout, err := NodeContainerLayout(spec)
+	if err != nil {
+		return "", SessionMountLayout{}, ContainerBackend{}, err
+	}
+
+	backend, backendErr := e.backendForSandbox(spec.Sandbox)
+	if backendErr != nil {
+		return "", SessionMountLayout{}, ContainerBackend{}, backendErr
+	}
+	return name, layout, backend, nil
+}
+
+func lockNerdctlNodeStart(layout SessionMountLayout, backend ContainerBackend) func() {
+	// Serialize nerdctl port-publishing starts until `Port()` confirms the host binding so two
+	// concurrent nerdctl/katacontainer invocations never race on the same ephemeral port.
+	if !layout.PublishPluginPort || backend.CLIBin != "nerdctl" {
+		return func() {}
+	}
+	nerdctlPortAllocMu.Lock()
+	var once sync.Once
+	return func() { once.Do(nerdctlPortAllocMu.Unlock) }
+}
+
+func (e *PodmanEngine) runNodeContainer(
+	ctx context.Context,
+	name string,
+	backend ContainerBackend,
+	runArgs []string,
+) error {
+	if _, stderr, _, runErr := e.cmdRunner().Run(ctx, backend.CLIBin, runArgs, nil); runErr != nil {
+		e.forgetContainer(name)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("start node container %q: %w (%s)", name, runErr, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+func (e *PodmanEngine) populateNodeContainerHandle(
+	ctx context.Context,
+	name string,
+	layout SessionMountLayout,
+) (NodeContainerHandle, error) {
+	handle := NodeContainerHandle{ContainerName: name}
+	if res, ok := e.lookupSidecar(name); ok {
+		handle.SidecarContainerName = res.sidecarName
+	}
+	if !layout.PublishPluginPort {
+		return handle, nil
+	}
+	addr, err := e.Port(ctx, name, ContainerPluginPort)
+	if err != nil {
+		return NodeContainerHandle{}, err
+	}
+	_, port, err := NormalizePublishedLoopbackAddr(addr)
+	if err != nil {
+		return NodeContainerHandle{}, err
+	}
+	if err := e.claimPluginPort(name, port); err != nil {
+		return NodeContainerHandle{}, err
+	}
+	handle.HostPluginPort = port
+	extraPorts, err := e.nodeContainerExtraPorts(ctx, name, layout.ExtraPluginPorts)
+	if err != nil {
+		return NodeContainerHandle{}, err
+	}
+	handle.ExtraHostPluginPorts = extraPorts
+	return handle, nil
+}
+
+func (e *PodmanEngine) nodeContainerExtraPorts(
+	ctx context.Context,
+	name string,
+	containerPorts []int,
+) (map[int]int, error) {
+	if len(containerPorts) == 0 {
+		return nil, nil
+	}
+	extraPorts := make(map[int]int, len(containerPorts))
+	for _, containerPort := range containerPorts {
+		extraAddr, err := e.Port(ctx, name, containerPort)
+		if err != nil {
+			return nil, err
+		}
+		hostPort, err := parseHostPort(extraAddr)
+		if err != nil {
+			return nil, err
+		}
+		extraPorts[containerPort] = hostPort
+	}
+	return extraPorts, nil
+}
+
+func (e *PodmanEngine) rollbackNodeContainer(name string, started bool, cleanup func() error) error {
+	var err error
+	if started {
+		cleanupCtx, cancel := e.cleanupContext()
+		err = e.StopNodeContainer(cleanupCtx, name)
+		cancel()
+	} else {
+		err = cleanup()
+	}
+	if err != nil {
+		return fmt.Errorf("roll back node container %q: %w", name, err)
+	}
+	return nil
+}
+
+func joinNodeContainerRollbackErr(err, rollbackErr error) error {
+	if rollbackErr == nil {
+		return err
+	}
+	if err == nil {
+		return rollbackErr
+	}
+	return errors.Join(err, rollbackErr)
 }
 
 // StopNodeContainer removes the node container together with its nesting sidecar and temporary

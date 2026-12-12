@@ -234,59 +234,19 @@ func prepareLocalPlugin(cfg harnessspec.HarnessConfig, platform Platform, opts R
 }
 
 func (i *Installer) prepareRemotePlugin(ctx context.Context, cfg harnessspec.HarnessConfig, platform Platform, opts ResolveOptions) (PreparedPlugin, error) {
-	if opts.LockFile.FormatVersion != 0 || len(opts.LockFile.Plugins) > 0 {
-		if err := harness.ValidateLockFile(opts.LockFile); err != nil {
-			return PreparedPlugin{}, err
-		}
-	}
-	if err := harness.CanSatisfyHarnessLock(cfg, opts.LockFile); err != nil {
+	asset, err := resolveRemotePluginAsset(cfg, platform, opts.LockFile)
+	if err != nil {
 		return PreparedPlugin{}, err
 	}
-
-	var lockedEntry *harness.PluginLockEntry
-	for idx := range opts.LockFile.Plugins {
-		if opts.LockFile.Plugins[idx].Name == cfg.Name {
-			lockedEntry = &opts.LockFile.Plugins[idx]
-			break
-		}
-	}
-	if lockedEntry == nil {
-		return PreparedPlugin{}, fmt.Errorf("harness %q is missing from plugins.lock.json", cfg.Name)
-	}
-
-	platformKey := platform.Key()
-	asset, ok := lockedEntry.Assets[platformKey]
-	if !ok {
-		return PreparedPlugin{}, fmt.Errorf("harness %q lockfile entry has no asset for platform %q", cfg.Name, platformKey)
-	}
-
-	cacheRoot := strings.TrimSpace(opts.CacheRoot)
-	if cacheRoot == "" {
-		homeDir := resolveHomeDir(opts.UserHomeDir)
-		if homeDir == "" {
-			return PreparedPlugin{}, errors.New("harness cache root could not be resolved (UserHomeDir unavailable)")
-		}
-		cacheRoot = filepath.Join(homeDir, ".sofa", "cache", "plugins")
-	}
-	absCacheRoot, err := filepath.Abs(cacheRoot)
+	cacheDir, err := resolveRemotePluginCacheDir(cfg, platform, opts)
 	if err != nil {
-		return PreparedPlugin{}, fmt.Errorf("resolve harness cache root %q: %w", cacheRoot, err)
+		return PreparedPlugin{}, err
 	}
-	absCacheRoot = filepath.Clean(absCacheRoot)
-
-	hostSegment := sanitizeHostDirSegment(cfg.SourceHost)
-	for _, seg := range []string{hostSegment, cfg.SourceOwner, cfg.SourceRepo, cfg.Version, platformKey} {
-		if err := validateCacheSegment(seg); err != nil {
-			return PreparedPlugin{}, fmt.Errorf("harness %q cache path: %w", cfg.Name, err)
-		}
-	}
-
-	cacheDir := filepath.Join(absCacheRoot, hostSegment, cfg.SourceOwner, cfg.SourceRepo, cfg.Version, platformKey)
-	exeName := "sofa-harness-" + cfg.Name
 
 	unlock := i.lockTarget(cacheDir)
 	defer unlock()
 
+	exeName := "sofa-harness-" + cfg.Name
 	if hit, ok := isVerifiedCacheHit(cacheDir, exeName, platform.OS, asset.SHA256); ok {
 		return PreparedPlugin{
 			Name:          cfg.Name,
@@ -301,6 +261,80 @@ func (i *Installer) prepareRemotePlugin(ctx context.Context, cfg harnessspec.Har
 		return PreparedPlugin{}, fmt.Errorf("purge stale plugin cache %q: %w", cacheDir, err)
 	}
 
+	zipBytes, err := i.fetchVerifiedPluginArchive(ctx, cfg, asset, opts)
+	if err != nil {
+		return PreparedPlugin{}, err
+	}
+	return i.installRemotePluginArchive(cfg, asset, platform, zipBytes, cacheDir, opts)
+}
+
+func resolveRemotePluginAsset(
+	cfg harnessspec.HarnessConfig,
+	platform Platform,
+	lockFile harness.PluginLockFile,
+) (harness.PluginAsset, error) {
+	if lockFile.FormatVersion != 0 || len(lockFile.Plugins) > 0 {
+		if err := harness.ValidateLockFile(lockFile); err != nil {
+			return harness.PluginAsset{}, err
+		}
+	}
+	if err := harness.CanSatisfyHarnessLock(cfg, lockFile); err != nil {
+		return harness.PluginAsset{}, err
+	}
+
+	var lockedEntry *harness.PluginLockEntry
+	for idx := range lockFile.Plugins {
+		if lockFile.Plugins[idx].Name == cfg.Name {
+			lockedEntry = &lockFile.Plugins[idx]
+			break
+		}
+	}
+	if lockedEntry == nil {
+		return harness.PluginAsset{}, fmt.Errorf("harness %q is missing from plugins.lock.json", cfg.Name)
+	}
+	platformKey := platform.Key()
+	asset, ok := lockedEntry.Assets[platformKey]
+	if !ok {
+		return harness.PluginAsset{}, fmt.Errorf("harness %q lockfile entry has no asset for platform %q", cfg.Name, platformKey)
+	}
+	return asset, nil
+}
+
+func resolveRemotePluginCacheDir(
+	cfg harnessspec.HarnessConfig,
+	platform Platform,
+	opts ResolveOptions,
+) (string, error) {
+	cacheRoot := strings.TrimSpace(opts.CacheRoot)
+	if cacheRoot == "" {
+		homeDir := resolveHomeDir(opts.UserHomeDir)
+		if homeDir == "" {
+			return "", errors.New("harness cache root could not be resolved (UserHomeDir unavailable)")
+		}
+		cacheRoot = filepath.Join(homeDir, ".sofa", "cache", "plugins")
+	}
+	absCacheRoot, err := filepath.Abs(cacheRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolve harness cache root %q: %w", cacheRoot, err)
+	}
+	absCacheRoot = filepath.Clean(absCacheRoot)
+
+	hostSegment := sanitizeHostDirSegment(cfg.SourceHost)
+	platformKey := platform.Key()
+	for _, seg := range []string{hostSegment, cfg.SourceOwner, cfg.SourceRepo, cfg.Version, platformKey} {
+		if err := validateCacheSegment(seg); err != nil {
+			return "", fmt.Errorf("harness %q cache path: %w", cfg.Name, err)
+		}
+	}
+	return filepath.Join(absCacheRoot, hostSegment, cfg.SourceOwner, cfg.SourceRepo, cfg.Version, platformKey), nil
+}
+
+func (i *Installer) fetchVerifiedPluginArchive(
+	ctx context.Context,
+	cfg harnessspec.HarnessConfig,
+	asset harness.PluginAsset,
+	opts ResolveOptions,
+) ([]byte, error) {
 	fetcher := opts.ReleaseFetcher
 	if fetcher == nil && i != nil {
 		fetcher = i.fetcher
@@ -313,18 +347,29 @@ func (i *Installer) prepareRemotePlugin(ctx context.Context, cfg harnessspec.Har
 	tag := "v" + cfg.Version
 	zipBytes, err := fetcher.FetchReleaseAsset(ctx, cfg.SourceHost, cfg.SourceOwner, cfg.SourceRepo, tag, asset.Filename, token)
 	if err != nil {
-		return PreparedPlugin{}, fmt.Errorf("download harness %q asset %q: %w", cfg.Name, asset.Filename, redactSecret(err, token))
+		return nil, fmt.Errorf("download harness %q asset %q: %w", cfg.Name, asset.Filename, redactSecret(err, token))
 	}
 
 	sum := sha256.Sum256(zipBytes)
 	actualSHA := hex.EncodeToString(sum[:])
 	if actualSHA != asset.SHA256 {
-		return PreparedPlugin{}, fmt.Errorf(
+		return nil, fmt.Errorf(
 			"harness %q asset %q sha256 mismatch: expected %s, got %s",
 			cfg.Name, asset.Filename, asset.SHA256, actualSHA,
 		)
 	}
+	return zipBytes, nil
+}
 
+func (i *Installer) installRemotePluginArchive(
+	cfg harnessspec.HarnessConfig,
+	asset harness.PluginAsset,
+	platform Platform,
+	zipBytes []byte,
+	cacheDir string,
+	opts ResolveOptions,
+) (PreparedPlugin, error) {
+	exeName := "sofa-harness-" + cfg.Name
 	parent := filepath.Dir(cacheDir)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return PreparedPlugin{}, fmt.Errorf("create harness cache parent %q: %w", parent, err)

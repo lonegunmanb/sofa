@@ -273,96 +273,28 @@ func buildDockerSidecarScript(hasMirror bool) string {
 // BuildSidecarRunArgs renders the nested container engine sidecar container arguments.
 // The sidecar owns the outer network namespace and, when requested, the published plugin port.
 func BuildSidecarRunArgs(layout SessionMountLayout, sidecarName, sockVol, tmpVol string) ([]string, error) {
-	if err := layout.Sandbox.Validate(); err != nil {
-		return nil, err
-	}
-	switch strings.ToLower(strings.TrimSpace(layout.Sandbox.Runtime)) {
-	case "podman", "docker", "nerdctl":
-	default:
-		return nil, fmt.Errorf("container nesting sidecar requires runtime podman, docker, or nerdctl (got %q)", layout.Sandbox.Runtime)
-	}
-
-	nesting := layout.Sandbox.ContainerNesting
-	runtimeName, err := validateNestingSpec(nesting)
-	if err != nil {
-		return nil, err
-	}
-	image, err := validateNestingImage(nesting.Image)
-	if err != nil {
-		return nil, err
-	}
-	mirror, err := normalizeRegistryMirror(nesting.RegistryMirror)
-	if err != nil {
-		return nil, err
-	}
-	name, err := validateNestingName(sidecarName, "sidecar")
-	if err != nil {
-		return nil, err
-	}
-	sock, err := validateNestingName(sockVol, "socket volume")
-	if err != nil {
-		return nil, err
-	}
-	tmp, err := validateNestingName(tmpVol, "temporary volume")
+	cfg, err := validateSidecarRunArgs(layout, sidecarName, sockVol, tmpVol)
 	if err != nil {
 		return nil, err
 	}
 
-	workspaceMounts, err := ComputeWorkspaceMounts(layout.HostWorkspaceDir, layout.ReadOnlyWorkspace, layout.WritablePaths)
-	if err != nil {
-		return nil, err
-	}
-
-	args := []string{"run", "-d", "--name", name, "--network", layout.Sandbox.Network}
-	if strings.EqualFold(strings.TrimSpace(layout.Sandbox.Runtime), "podman") {
+	args := []string{"run", "-d", "--name", cfg.name, "--network", layout.Sandbox.Network}
+	if cfg.outerRuntime == "podman" {
 		args = append(args, "--http-proxy=false")
 	}
 	args = append(args, "-e", "HOME=/tmp/sofa-home", "-e", "TMPDIR=/tmp")
-
-	// The sidecar owns every published plugin port because the primary container shares its netns,
-	// and each expert role needs its own loopback port to avoid a listener collision.
-	if layout.PublishPluginPort {
-		args = append(args, "-p", fmt.Sprintf("127.0.0.1::%d", ContainerPluginPort))
-		for _, extraPort := range layout.ExtraPluginPorts {
-			args = append(args, "-p", extraPluginPortPublishFlag(extraPort))
-		}
-	}
-
-	if nesting.Privileged {
-		args = append(args, "--privileged")
-	} else {
-		args = append(args,
-			"--security-opt", "seccomp=unconfined",
-			"--security-opt", "apparmor=unconfined",
-			"--security-opt", "label=disable",
-			"--device", "/dev/fuse",
-		)
-	}
-
-	if nesting.Resources != nil {
-		if strings.TrimSpace(nesting.Resources.CPUs) != "" {
-			args = append(args, "--cpus", strings.TrimSpace(nesting.Resources.CPUs))
-		}
-		if strings.TrimSpace(nesting.Resources.Memory) != "" {
-			args = append(args, "--memory", strings.TrimSpace(nesting.Resources.Memory))
-		}
-	}
-
+	args = appendSidecarPortArgs(args, layout)
+	args = appendSidecarSecurityArgs(args, cfg.nesting)
+	args = appendSidecarResourceArgs(args, cfg.nesting.Resources)
 	args = append(args,
-		"-v", BindMount{Source: sock, Target: ContainerNestingSocketDir}.FlagValue(),
-		"-v", BindMount{Source: tmp, Target: "/tmp"}.FlagValue(),
+		"-v", BindMount{Source: cfg.sock, Target: ContainerNestingSocketDir}.FlagValue(),
+		"-v", BindMount{Source: cfg.tmp, Target: "/tmp"}.FlagValue(),
 	)
-
-	// Only an explicitly supplied image-store volume is mounted; host caches are never exposed.
-	if store := strings.TrimSpace(layout.NestingStorageVolume); store != "" {
-		storeVol, err := validateNestingName(store, "nesting storage volume")
-		if err != nil {
-			return nil, err
-		}
-		args = append(args, "-v", BindMount{Source: storeVol, Target: nestingStoragePath(runtimeName)}.FlagValue())
+	args, err = appendNestingStorageVolume(args, layout.NestingStorageVolume, nestingStoragePath(cfg.nestedRuntime))
+	if err != nil {
+		return nil, err
 	}
-
-	for _, wm := range workspaceMounts {
+	for _, wm := range cfg.workspaceMounts {
 		args = append(args, "-v", wm.FlagValue())
 	}
 
@@ -374,7 +306,7 @@ func BuildSidecarRunArgs(layout SessionMountLayout, sidecarName, sockVol, tmpVol
 	// privileged sidecar inherits the host device nodes wholesale, so the CDI selectors cannot
 	// restrict what the nested engine sees. Reject the unsupported combination instead of
 	// advertising an isolation boundary that does not exist (slice 065).
-	if nesting.Privileged && len(deviceArgs) > 0 {
+	if cfg.nesting.Privileged && len(deviceArgs) > 0 {
 		return nil, fmt.Errorf(
 			"container nesting cannot isolate accelerator devices when sandbox.container_nesting.privileged is true: "+
 				"a privileged sidecar %q shares the host device namespace, so --device selectors for %d allocated device(s) "+
@@ -383,20 +315,142 @@ func BuildSidecarRunArgs(layout SessionMountLayout, sidecarName, sockVol, tmpVol
 	}
 	args = append(args, deviceArgs...)
 
-	var script, payload string
-	if runtimeName == nestedEngineDocker {
-		payload = mirror
-		script = buildDockerSidecarScript(payload != "")
+	script, payload, err := sidecarEntrypointScript(cfg.nestedRuntime, cfg.mirror)
+	if err != nil {
+		return nil, err
+	}
+	args = append(args, "--entrypoint", "/bin/sh", cfg.image, "-euc", script, "sh", payload)
+	return args, nil
+}
+
+type sidecarRunConfig struct {
+	nesting         *sandboxspec.ContainerNestingSpec
+	outerRuntime    string
+	nestedRuntime   string
+	image           string
+	mirror          string
+	name            string
+	sock            string
+	tmp             string
+	workspaceMounts []BindMount
+}
+
+func validateSidecarRunArgs(
+	layout SessionMountLayout,
+	sidecarName, sockVol, tmpVol string,
+) (sidecarRunConfig, error) {
+	if err := layout.Sandbox.Validate(); err != nil {
+		return sidecarRunConfig{}, err
+	}
+	outerRuntime := strings.ToLower(strings.TrimSpace(layout.Sandbox.Runtime))
+	switch outerRuntime {
+	case "podman", "docker", "nerdctl":
+	default:
+		return sidecarRunConfig{}, fmt.Errorf("container nesting sidecar requires runtime podman, docker, or nerdctl (got %q)", layout.Sandbox.Runtime)
+	}
+
+	nesting := layout.Sandbox.ContainerNesting
+	nestedRuntime, err := validateNestingSpec(nesting)
+	if err != nil {
+		return sidecarRunConfig{}, err
+	}
+	image, err := validateNestingImage(nesting.Image)
+	if err != nil {
+		return sidecarRunConfig{}, err
+	}
+	mirror, err := normalizeRegistryMirror(nesting.RegistryMirror)
+	if err != nil {
+		return sidecarRunConfig{}, err
+	}
+	name, err := validateNestingName(sidecarName, "sidecar")
+	if err != nil {
+		return sidecarRunConfig{}, err
+	}
+	sock, err := validateNestingName(sockVol, "socket volume")
+	if err != nil {
+		return sidecarRunConfig{}, err
+	}
+	tmp, err := validateNestingName(tmpVol, "temporary volume")
+	if err != nil {
+		return sidecarRunConfig{}, err
+	}
+
+	workspaceMounts, err := ComputeWorkspaceMounts(layout.HostWorkspaceDir, layout.ReadOnlyWorkspace, layout.WritablePaths)
+	if err != nil {
+		return sidecarRunConfig{}, err
+	}
+	return sidecarRunConfig{
+		nesting:         nesting,
+		outerRuntime:    outerRuntime,
+		nestedRuntime:   nestedRuntime,
+		image:           image,
+		mirror:          mirror,
+		name:            name,
+		sock:            sock,
+		tmp:             tmp,
+		workspaceMounts: workspaceMounts,
+	}, nil
+}
+
+func appendSidecarPortArgs(args []string, layout SessionMountLayout) []string {
+	// The sidecar owns every published plugin port because the primary container shares its netns,
+	// and each expert role needs its own loopback port to avoid a listener collision.
+	if layout.PublishPluginPort {
+		args = append(args, "-p", fmt.Sprintf("127.0.0.1::%d", ContainerPluginPort))
+		for _, extraPort := range layout.ExtraPluginPorts {
+			args = append(args, "-p", extraPluginPortPublishFlag(extraPort))
+		}
+	}
+	return args
+}
+
+func appendSidecarSecurityArgs(args []string, nesting *sandboxspec.ContainerNestingSpec) []string {
+	if nesting.Privileged {
+		args = append(args, "--privileged")
 	} else {
-		payload, err = BuildRegistryMirrorTOML(mirror)
+		args = append(args,
+			"--security-opt", "seccomp=unconfined",
+			"--security-opt", "apparmor=unconfined",
+			"--security-opt", "label=disable",
+			"--device", "/dev/fuse",
+		)
+	}
+	return args
+}
+
+func appendSidecarResourceArgs(args []string, resources *sandboxspec.ResourcesSpec) []string {
+	if resources != nil {
+		if strings.TrimSpace(resources.CPUs) != "" {
+			args = append(args, "--cpus", strings.TrimSpace(resources.CPUs))
+		}
+		if strings.TrimSpace(resources.Memory) != "" {
+			args = append(args, "--memory", strings.TrimSpace(resources.Memory))
+		}
+	}
+	return args
+}
+
+func appendNestingStorageVolume(args []string, raw, target string) ([]string, error) {
+	// Only an explicitly supplied image-store volume is mounted; host caches are never exposed.
+	if store := strings.TrimSpace(raw); store != "" {
+		storeVol, err := validateNestingName(store, "nesting storage volume")
 		if err != nil {
 			return nil, err
 		}
-		script = buildPodmanSidecarScript(payload != "")
+		args = append(args, "-v", BindMount{Source: storeVol, Target: target}.FlagValue())
 	}
-
-	args = append(args, "--entrypoint", "/bin/sh", image, "-euc", script, "sh", payload)
 	return args, nil
+}
+
+func sidecarEntrypointScript(nestedRuntime, mirror string) (string, string, error) {
+	if nestedRuntime == nestedEngineDocker {
+		return buildDockerSidecarScript(mirror != ""), mirror, nil
+	}
+	payload, err := BuildRegistryMirrorTOML(mirror)
+	if err != nil {
+		return "", "", err
+	}
+	return buildPodmanSidecarScript(payload != ""), payload, nil
 }
 
 // sidecarProbeArgs renders the readiness probe for a started sidecar.
@@ -486,58 +540,7 @@ func buildIsolatedSidecarScript(hasBackingVol, hasMirror bool, waitTicks int) st
 
 // BuildIsolatedSidecarRunArgs renders the engine sidecar of an isolated-kernel sandbox.
 func BuildIsolatedSidecarRunArgs(layout SessionMountLayout, sidecarName, networkName, tmpVol, tlsServerHostDir string) ([]string, error) {
-	if err := layout.Sandbox.Validate(); err != nil {
-		return nil, err
-	}
-	runtimeName := strings.ToLower(strings.TrimSpace(layout.Sandbox.Runtime))
-	if !sandboxspec.IsIsolatedKernelRuntime(runtimeName) {
-		return nil, fmt.Errorf("isolated container nesting sidecar requires runtime katacontainer (got %q)", layout.Sandbox.Runtime)
-	}
-	backend, err := ResolveSandboxBackend(layout.Sandbox, "")
-	if err != nil {
-		return nil, err
-	}
-	nesting := layout.Sandbox.ContainerNesting
-	nestedRuntime, err := validateNestingSpec(nesting)
-	if err != nil {
-		return nil, err
-	}
-	if nestedRuntime != nestedEngineDocker {
-		return nil, fmt.Errorf("isolated-kernel container nesting requires the docker engine (got %q)", nesting.Runtime)
-	}
-	image, err := validateNestingImage(nesting.Image)
-	if err != nil {
-		return nil, err
-	}
-	mirror, err := normalizeRegistryMirror(nesting.RegistryMirror)
-	if err != nil {
-		return nil, err
-	}
-	timeout, err := parseNestingStartupTimeout(nesting.StartupTimeout)
-	if err != nil {
-		return nil, err
-	}
-	name, err := validateNestingName(sidecarName, "sidecar")
-	if err != nil {
-		return nil, err
-	}
-	network, err := validateNestingName(networkName, "network")
-	if err != nil {
-		return nil, err
-	}
-	tmp, err := validateNestingName(tmpVol, "temporary volume")
-	if err != nil {
-		return nil, err
-	}
-	tlsServerDir := strings.TrimSpace(tlsServerHostDir)
-	if tlsServerDir == "" {
-		return nil, errors.New("isolated container nesting sidecar requires the sidecar TLS server directory")
-	}
-	absTLSServerDir, err := filepath.Abs(tlsServerDir)
-	if err != nil {
-		return nil, fmt.Errorf("resolve sidecar TLS server directory %q: %w", tlsServerDir, err)
-	}
-	workspaceMounts, err := ComputeWorkspaceMounts(layout.HostWorkspaceDir, layout.ReadOnlyWorkspace, layout.WritablePaths)
+	cfg, err := validateIsolatedSidecarRunArgs(layout, sidecarName, networkName, tmpVol, tlsServerHostDir)
 	if err != nil {
 		return nil, err
 	}
@@ -545,9 +548,9 @@ func BuildIsolatedSidecarRunArgs(layout SessionMountLayout, sidecarName, network
 	args := []string{"run", "-d"}
 	// --runtime must precede --name so the OCI runtime selector scopes the whole command.
 	args = append(args,
-		"--runtime", backend.OCIRuntime,
-		"--name", name,
-		"--network", network,
+		"--runtime", cfg.backend.OCIRuntime,
+		"--name", cfg.name,
+		"--network", cfg.network,
 		"-e", "HOME=/tmp/sofa-home",
 		"-e", "TMPDIR=/tmp",
 		// A privileged Kata MicroVM crashes the shim; these two flags grant the guest kernel
@@ -555,43 +558,117 @@ func BuildIsolatedSidecarRunArgs(layout SessionMountLayout, sidecarName, network
 		"--cap-add", "all",
 		"--security-opt", "seccomp=unconfined",
 	)
-	if nesting.Resources != nil {
-		if strings.TrimSpace(nesting.Resources.CPUs) != "" {
-			args = append(args, "--cpus", strings.TrimSpace(nesting.Resources.CPUs))
-		}
-		if strings.TrimSpace(nesting.Resources.Memory) != "" {
-			args = append(args, "--memory", strings.TrimSpace(nesting.Resources.Memory))
-		}
-	}
+	args = appendSidecarResourceArgs(args, cfg.nesting.Resources)
 	args = append(args,
-		"-v", BindMount{Source: absTLSServerDir, Target: ContainerNestingTLSServerDir, ReadOnly: true}.FlagValue(),
-		"-v", BindMount{Source: tmp, Target: "/tmp", ReadOnly: false}.FlagValue(),
+		"-v", BindMount{Source: cfg.absTLSServerDir, Target: ContainerNestingTLSServerDir, ReadOnly: true}.FlagValue(),
+		"-v", BindMount{Source: cfg.tmp, Target: "/tmp", ReadOnly: false}.FlagValue(),
 	)
 
 	store := strings.TrimSpace(layout.NestingStorageVolume)
-	if store != "" {
-		storeVol, err := validateNestingName(store, "nesting storage volume")
-		if err != nil {
-			return nil, err
-		}
-		// The backing volume is a virtiofs mount, which cannot host overlay2; the script turns it
-		// into a loop-mounted ext4 image instead of mounting it on /var/lib/docker.
-		args = append(args, "-v", BindMount{Source: storeVol, Target: isolatedNestingBackingDir, ReadOnly: false}.FlagValue())
-	} else {
+	args, err = appendNestingStorageVolume(args, store, isolatedNestingBackingDir)
+	if err != nil {
+		return nil, err
+	}
+	if store == "" {
 		args = append(args, "--tmpfs", "/var/lib/docker:exec")
 	}
-
-	for _, wm := range workspaceMounts {
+	for _, wm := range cfg.workspaceMounts {
 		args = append(args, "-v", wm.FlagValue())
 	}
 
 	script := buildIsolatedSidecarScript(
 		store != "",
-		mirror != "",
-		int(timeout/(50*time.Millisecond)),
+		cfg.mirror != "",
+		int(cfg.timeout/(50*time.Millisecond)),
 	)
-	args = append(args, "--entrypoint", "/bin/sh", image, "-euc", script, "sh", mirror)
+	args = append(args, "--entrypoint", "/bin/sh", cfg.image, "-euc", script, "sh", cfg.mirror)
 	return args, nil
+}
+
+type isolatedSidecarRunConfig struct {
+	backend         ContainerBackend
+	nesting         *sandboxspec.ContainerNestingSpec
+	image           string
+	mirror          string
+	timeout         time.Duration
+	name            string
+	network         string
+	tmp             string
+	absTLSServerDir string
+	workspaceMounts []BindMount
+}
+
+func validateIsolatedSidecarRunArgs(
+	layout SessionMountLayout,
+	sidecarName, networkName, tmpVol, tlsServerHostDir string,
+) (isolatedSidecarRunConfig, error) {
+	if err := layout.Sandbox.Validate(); err != nil {
+		return isolatedSidecarRunConfig{}, err
+	}
+	runtimeName := strings.ToLower(strings.TrimSpace(layout.Sandbox.Runtime))
+	if !sandboxspec.IsIsolatedKernelRuntime(runtimeName) {
+		return isolatedSidecarRunConfig{}, fmt.Errorf("isolated container nesting sidecar requires runtime katacontainer (got %q)", layout.Sandbox.Runtime)
+	}
+	backend, err := ResolveSandboxBackend(layout.Sandbox, "")
+	if err != nil {
+		return isolatedSidecarRunConfig{}, err
+	}
+	nesting := layout.Sandbox.ContainerNesting
+	nestedRuntime, err := validateNestingSpec(nesting)
+	if err != nil {
+		return isolatedSidecarRunConfig{}, err
+	}
+	if nestedRuntime != nestedEngineDocker {
+		return isolatedSidecarRunConfig{}, fmt.Errorf("isolated-kernel container nesting requires the docker engine (got %q)", nesting.Runtime)
+	}
+	image, err := validateNestingImage(nesting.Image)
+	if err != nil {
+		return isolatedSidecarRunConfig{}, err
+	}
+	mirror, err := normalizeRegistryMirror(nesting.RegistryMirror)
+	if err != nil {
+		return isolatedSidecarRunConfig{}, err
+	}
+	timeout, err := parseNestingStartupTimeout(nesting.StartupTimeout)
+	if err != nil {
+		return isolatedSidecarRunConfig{}, err
+	}
+	name, err := validateNestingName(sidecarName, "sidecar")
+	if err != nil {
+		return isolatedSidecarRunConfig{}, err
+	}
+	network, err := validateNestingName(networkName, "network")
+	if err != nil {
+		return isolatedSidecarRunConfig{}, err
+	}
+	tmp, err := validateNestingName(tmpVol, "temporary volume")
+	if err != nil {
+		return isolatedSidecarRunConfig{}, err
+	}
+	tlsServerDir := strings.TrimSpace(tlsServerHostDir)
+	if tlsServerDir == "" {
+		return isolatedSidecarRunConfig{}, errors.New("isolated container nesting sidecar requires the sidecar TLS server directory")
+	}
+	absTLSServerDir, err := filepath.Abs(tlsServerDir)
+	if err != nil {
+		return isolatedSidecarRunConfig{}, fmt.Errorf("resolve sidecar TLS server directory %q: %w", tlsServerDir, err)
+	}
+	workspaceMounts, err := ComputeWorkspaceMounts(layout.HostWorkspaceDir, layout.ReadOnlyWorkspace, layout.WritablePaths)
+	if err != nil {
+		return isolatedSidecarRunConfig{}, err
+	}
+	return isolatedSidecarRunConfig{
+		backend:         backend,
+		nesting:         nesting,
+		image:           image,
+		mirror:          mirror,
+		timeout:         timeout,
+		name:            name,
+		network:         network,
+		tmp:             tmp,
+		absTLSServerDir: absTLSServerDir,
+		workspaceMounts: workspaceMounts,
+	}, nil
 }
 
 // isolatedSidecarProbeArgs renders the readiness probe for an isolated-kernel engine sidecar. The

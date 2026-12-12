@@ -191,6 +191,92 @@ type NegotiationResult struct {
 
 // RunWorkPhase executes the full Work session lifecycle with protocol tools, four host gates,
 // quota tracking/rollback, retry policy, and dual-barrier stall watchdog.
+type eventRelay struct {
+	mu   sync.Mutex
+	sink func(runtime.Event)
+}
+
+func (r *eventRelay) forward(ev runtime.Event) {
+	r.mu.Lock()
+	sink := r.sink
+	r.mu.Unlock()
+	if sink != nil {
+		sink(ev)
+	}
+}
+
+func (r *eventRelay) set(sink func(runtime.Event)) {
+	r.mu.Lock()
+	r.sink = sink
+	r.mu.Unlock()
+}
+
+type sessionHolder struct {
+	mu      sync.RWMutex
+	session runtime.Session
+	id      string
+}
+
+func (h *sessionHolder) set(sess runtime.Session) {
+	h.mu.Lock()
+	h.session = sess
+	h.id = ""
+	if sess != nil {
+		h.id = sess.ID()
+	}
+	h.mu.Unlock()
+}
+
+func (h *sessionHolder) current() runtime.Session {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.session
+}
+
+func (h *sessionHolder) sessionID() string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.id
+}
+
+func (h *sessionHolder) readMCP(ctx context.Context, serverName, uri string) ([]runtime.MCPResourceContent, error) {
+	sess := h.current()
+	if sess == nil {
+		return nil, errors.New("session is not open")
+	}
+	return sess.ReadMCPResource(ctx, serverName, uri)
+}
+
+type workPhaseSetup struct {
+	quota        *QuotaTracker
+	gates        *GateController
+	retryExec    *RetryExecutor
+	sessionCfg   runtime.SessionConfig
+	hasTerminate bool
+	relay        *eventRelay
+}
+
+type openedPhaseSession struct {
+	session      runtime.Session
+	emit         func(runtime.Event)
+	closeCurrent func(runtime.Session)
+	recover      func(context.Context, runtime.Session, error, int) (runtime.Session, bool, error)
+	reopen       func(context.Context, string) (runtime.Session, error)
+	maxProtocol  int
+	maxTurns     int
+	terminalTool string
+}
+
+func resolvePhaseTurnLimits(maxProtocol, maxTurns int) (int, int) {
+	if maxProtocol <= 0 {
+		maxProtocol = nibspec.DefaultMaxProtocolAttempts
+	}
+	if maxTurns <= 0 {
+		maxTurns = defaultMaxTurnsSafetyLimit
+	}
+	return maxProtocol, maxTurns
+}
+
 func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -198,26 +284,43 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 	if cfg.Opener == nil {
 		return WorkResult{}, errors.New("work session opener is required")
 	}
-
-	quota, err := NewQuotaTracker(cfg.ToolCallQuota)
+	holder := &sessionHolder{}
+	setup, err := prepareWorkPhase(cfg, holder)
 	if err != nil {
 		return WorkResult{}, err
 	}
-	// Host-emitted events (board messages, human interjections) are produced before the session is
-	// open, so the sink is published once emit exists.
-	var (
-		eventMu   sync.Mutex
-		eventSink func(runtime.Event)
-	)
-	forwardEvent := func(ev runtime.Event) {
-		eventMu.Lock()
-		sink := eventSink
-		eventMu.Unlock()
-		if sink != nil {
-			sink(ev)
-		}
+	opened, err := openWorkPhaseSession(ctx, cfg, setup, holder)
+	if err != nil {
+		return WorkResult{}, err
 	}
+	defer func() { opened.closeCurrent(holder.current()) }()
+	outcome, err := driveTurnLoop(ctx, turnLoopParams{
+		Session:             opened.session,
+		RecoverSession:      opened.recover,
+		ReopenSession:       opened.reopen,
+		CloseSession:        opened.closeCurrent,
+		Gates:               setup.gates,
+		RetryExec:           setup.retryExec,
+		InitialPrompt:       cfg.Prompt,
+		MaxProtocolAttempts: opened.maxProtocol,
+		MaxTurns:            opened.maxTurns,
+		StallTimeout:        cfg.StallTimeout,
+		CheckInterval:       cfg.WatchdogCheckInterval,
+		OnEvent:             opened.emit,
+		AllowHumanPause:     true,
+		HasCustomTerminate:  setup.hasTerminate,
+		IsQC:                false,
+		NativeTerminalTool:  opened.terminalTool,
+	})
+	return workPhaseResult(holder, setup, outcome, err)
+}
 
+func prepareWorkPhase(cfg WorkSessionConfig, holder *sessionHolder) (*workPhaseSetup, error) {
+	quota, err := NewQuotaTracker(cfg.ToolCallQuota)
+	if err != nil {
+		return nil, err
+	}
+	relay := &eventRelay{}
 	gates := NewGateController(GateControllerConfig{
 		Hooks:                      cfg.Hooks,
 		Quota:                      quota,
@@ -229,34 +332,18 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 		InitialUnrepliedHumanCount: cfg.InitialUnrepliedHumanCount,
 		BoardHooks:                 cfg.BoardHooks,
 		PauseRequested:             cfg.PauseRequested,
-		OnEvent:                    forwardEvent,
+		OnEvent:                    relay.forward,
 	})
-
 	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
 	if err != nil {
-		return WorkResult{}, err
+		return nil, err
 	}
-
-	var (
-		sessionMu       sync.RWMutex
-		activeSession   runtime.Session
-		activeSessionID string
+	hasTerminate, customSpecs, customHandlers, err := buildCustomAndMCPTools(
+		gates, cfg.ToolExecutor, cfg.ToolBindings, cfg.MCPResources, cfg.ToolCallQuota, cfg.WritablePaths, holder.readMCP,
 	)
-	readMCP := func(rctx context.Context, serverName, uri string) ([]runtime.MCPResourceContent, error) {
-		sessionMu.RLock()
-		s := activeSession
-		sessionMu.RUnlock()
-		if s == nil {
-			return nil, errors.New("session is not open")
-		}
-		return s.ReadMCPResource(rctx, serverName, uri)
-	}
-
-	hasTerminate, customSpecs, customHandlers, err := buildCustomAndMCPTools(gates, cfg.ToolExecutor, cfg.ToolBindings, cfg.MCPResources, cfg.ToolCallQuota, cfg.WritablePaths, readMCP)
 	if err != nil {
-		return WorkResult{}, err
+		return nil, err
 	}
-
 	protoSpecs, protoHandlers := WorkProtocolTools(gates, WorkProtocolOptions{
 		HasCustomTerminate:      hasTerminate,
 		AgentEscalatedFallbacks: collectAgentEscalatedFallbacks(cfg.Fallbacks),
@@ -269,120 +356,80 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 		GitignoreWorkspaceDir:   cfg.GitignoreWorkspaceDir,
 		PreviousEpoch:           cfg.PreviousEpoch,
 	})
-
 	sessionCfg := assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)
+	return &workPhaseSetup{
+		quota:        quota,
+		gates:        gates,
+		retryExec:    retryExec,
+		sessionCfg:   sessionCfg,
+		hasTerminate: hasTerminate,
+		relay:        relay,
+	}, nil
+}
 
-	sess, _, err := retryExec.OpenWithRetry(ctx, cfg.Opener, sessionCfg, cfg.DiarySummary)
+func openWorkPhaseSession(
+	ctx context.Context,
+	cfg WorkSessionConfig,
+	setup *workPhaseSetup,
+	holder *sessionHolder,
+) (*openedPhaseSession, error) {
+	sess, _, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, setup.sessionCfg, cfg.DiarySummary)
 	if err != nil {
-		return WorkResult{}, err
+		return nil, err
 	}
-	sessionMu.Lock()
-	activeSession = sess
-	activeSessionID = sess.ID()
-	sessionMu.Unlock()
+	holder.set(sess)
 	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, sess.ID())
 	emit := func(ev runtime.Event) {
-		sessionMu.RLock()
-		sessionID := activeSessionID
-		sessionMu.RUnlock()
-		if stamped := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sessionID, cfg.Model); stamped != nil {
+		if stamped := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, holder.sessionID(), cfg.Model); stamped != nil {
 			stamped(ev)
 		}
 	}
-	eventMu.Lock()
-	eventSink = emit
-	eventMu.Unlock()
+	setup.relay.set(emit)
 	closeCurrent := func(current runtime.Session) {
 		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
 	}
-	defer func() {
-		sessionMu.RLock()
-		current := activeSession
-		sessionMu.RUnlock()
-		closeCurrent(current)
-	}()
 	recovery := newSessionRecovery(
-		cfg.Opener,
-		sessionCfg,
-		cfg.DiarySummary,
-		retryExec,
-		gates,
-		strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "",
-		emit,
-		cfg.OnSessionOpened,
+		cfg.Opener, setup.sessionCfg, cfg.DiarySummary, setup.retryExec, setup.gates,
+		strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "", emit, cfg.OnSessionOpened,
 	)
 	recoverSession := func(rctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error) {
 		fresh, recovered, recoverErr := recovery.recover(rctx, current, cause, completedTurns, closeCurrent)
 		if recovered {
-			sessionMu.Lock()
-			activeSession = fresh
-			activeSessionID = ""
-			if fresh != nil {
-				activeSessionID = fresh.ID()
-			}
-			sessionMu.Unlock()
+			holder.set(fresh)
 		}
 		return fresh, recovered, recoverErr
 	}
-	reopenSession := newSessionReopener(retryExec, cfg.Opener, sessionCfg, cfg.DiarySummary, cfg.OnSessionOpened, func(fresh runtime.Session) {
-		sessionMu.Lock()
-		activeSession = fresh
-		activeSessionID = fresh.ID()
-		sessionMu.Unlock()
-	})
-
-	maxProto := cfg.MaxProtocolAttempts
-	if maxProto <= 0 {
-		maxProto = nibspec.DefaultMaxProtocolAttempts
-	}
-	maxTurns := cfg.MaxTurns
-	if maxTurns <= 0 {
-		maxTurns = defaultMaxTurnsSafetyLimit
-	}
-
+	reopenSession := newSessionReopener(
+		setup.retryExec, cfg.Opener, setup.sessionCfg, cfg.DiarySummary, cfg.OnSessionOpened, holder.set,
+	)
+	maxProto, maxTurns := resolvePhaseTurnLimits(cfg.MaxProtocolAttempts, cfg.MaxTurns)
 	terminalTool := ToolSofaCompleteWork
-	if hasTerminate {
+	if setup.hasTerminate {
 		terminalTool = customTerminateToolName(cfg.ToolBindings)
 	}
-
-	outcome, err := driveTurnLoop(ctx, turnLoopParams{
-		Session:             sess,
-		RecoverSession:      recoverSession,
-		ReopenSession:       reopenSession,
-		CloseSession:        closeCurrent,
-		Gates:               gates,
-		RetryExec:           retryExec,
-		InitialPrompt:       cfg.Prompt,
-		MaxProtocolAttempts: maxProto,
-		MaxTurns:            maxTurns,
-		StallTimeout:        cfg.StallTimeout,
-		CheckInterval:       cfg.WatchdogCheckInterval,
-		OnEvent:             emit,
-		AllowHumanPause:     true,
-		HasCustomTerminate:  hasTerminate,
-		IsQC:                false,
-		NativeTerminalTool:  terminalTool,
-	})
-	if err != nil {
-		sessionMu.RLock()
-		sessionID := activeSessionID
-		sessionMu.RUnlock()
-		return WorkResult{
-			SessionID:      sessionID,
-			Diaries:        gates.Diaries(),
-			QuotaRemaining: quota.Snapshot(),
-		}, err
-	}
-
-	sessionMu.RLock()
-	sessionID := activeSessionID
-	sessionMu.RUnlock()
-	return WorkResult{
-		SessionID:      sessionID,
-		Outcome:        outcome,
-		Diaries:        gates.Diaries(),
-		QuotaRemaining: quota.Snapshot(),
+	return &openedPhaseSession{
+		session:      sess,
+		emit:         emit,
+		closeCurrent: closeCurrent,
+		recover:      recoverSession,
+		reopen:       reopenSession,
+		maxProtocol:  maxProto,
+		maxTurns:     maxTurns,
+		terminalTool: terminalTool,
 	}, nil
+}
+
+func workPhaseResult(holder *sessionHolder, setup *workPhaseSetup, outcome PhaseOutcome, err error) (WorkResult, error) {
+	result := WorkResult{
+		SessionID:      holder.sessionID(),
+		Diaries:        setup.gates.Diaries(),
+		QuotaRemaining: setup.quota.Snapshot(),
+	}
+	if err != nil {
+		return result, err
+	}
+	result.Outcome = outcome
+	return result, nil
 }
 
 // RunQCPhase executes the QC audit session lifecycle backed by the host-owned QCLedger.
@@ -393,184 +440,143 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 	if cfg.Opener == nil {
 		return QCResult{}, errors.New("qc session opener is required")
 	}
+	holder := &sessionHolder{}
+	setup, err := prepareQCPhase(cfg, holder)
+	if err != nil {
+		return QCResult{}, err
+	}
+	opened, err := openQCPhaseSession(ctx, cfg, setup, holder)
+	if err != nil {
+		return QCResult{}, err
+	}
+	defer func() { opened.closeCurrent(holder.current()) }()
+	outcome, err := driveTurnLoop(ctx, turnLoopParams{
+		Session:             opened.session,
+		RecoverSession:      opened.recover,
+		ReopenSession:       opened.reopen,
+		CloseSession:        opened.closeCurrent,
+		Gates:               setup.gates,
+		RetryExec:           setup.retryExec,
+		InitialPrompt:       cfg.Prompt,
+		MaxProtocolAttempts: opened.maxProtocol,
+		MaxTurns:            opened.maxTurns,
+		StallTimeout:        cfg.StallTimeout,
+		CheckInterval:       cfg.WatchdogCheckInterval,
+		OnEvent:             opened.emit,
+		AllowHumanPause:     false,
+		IsQC:                true,
+		NativeTerminalTool:  ToolSofaQCSubmitVerdict,
+	})
+	return qcPhaseResult(holder, setup, outcome, err)
+}
 
+type qcPhaseSetup struct {
+	ledger     QCLedger
+	quota      *QuotaTracker
+	gates      *GateController
+	retryExec  *RetryExecutor
+	sessionCfg runtime.SessionConfig
+	relay      *eventRelay
+}
+
+func prepareQCPhase(cfg QCSessionConfig, holder *sessionHolder) (*qcPhaseSetup, error) {
 	ledger := cfg.Ledger
 	if ledger == nil {
 		var err error
 		ledger, err = newQCLedger(cfg.Criteria)
 		if err != nil {
-			return QCResult{}, err
+			return nil, err
 		}
 	}
-
 	quota, err := NewQuotaTracker(cfg.ToolCallQuota)
 	if err != nil {
-		return QCResult{}, err
+		return nil, err
 	}
-	// Custom-tool stdio is produced before the session is open, so the attributed sink is published
-	// once emit exists, mirroring RunWorkPhase.
-	var (
-		qcEventMu   sync.Mutex
-		qcEventSink func(runtime.Event)
-	)
-	qcForwardEvent := func(ev runtime.Event) {
-		qcEventMu.Lock()
-		sink := qcEventSink
-		qcEventMu.Unlock()
-		if sink != nil {
-			sink(ev)
-		}
-	}
+	relay := &eventRelay{}
 	gates := NewGateController(GateControllerConfig{
-		Hooks:   cfg.Hooks,
-		Quota:   quota,
-		Now:     cfg.Now,
-		OnEvent: qcForwardEvent,
-		// QC guidance is review input only: the review session owns no board reply and cannot pause.
+		Hooks:                  cfg.Hooks,
+		Quota:                  quota,
+		Now:                    cfg.Now,
+		OnEvent:                relay.forward,
 		SuppressHumanBoardGate: true,
 	})
-
 	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
 	if err != nil {
-		return QCResult{}, err
+		return nil, err
 	}
-
-	var (
-		sessionMu       sync.RWMutex
-		activeSession   runtime.Session
-		activeSessionID string
+	_, customSpecs, customHandlers, err := buildCustomAndMCPTools(
+		gates, cfg.ToolExecutor, cfg.ToolBindings, cfg.MCPResources, cfg.ToolCallQuota, nil, holder.readMCP,
 	)
-	readMCP := func(rctx context.Context, serverName, uri string) ([]runtime.MCPResourceContent, error) {
-		sessionMu.RLock()
-		s := activeSession
-		sessionMu.RUnlock()
-		if s == nil {
-			return nil, errors.New("session is not open")
-		}
-		return s.ReadMCPResource(rctx, serverName, uri)
-	}
-
-	_, customSpecs, customHandlers, err := buildCustomAndMCPTools(gates, cfg.ToolExecutor, cfg.ToolBindings, cfg.MCPResources, cfg.ToolCallQuota, nil, readMCP)
 	if err != nil {
-		return QCResult{}, err
+		return nil, err
 	}
-
 	protoSpecs, protoHandlers := QCProtocolTools(gates, ledger)
 	sessionCfg := assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)
+	return &qcPhaseSetup{
+		ledger: ledger, quota: quota, gates: gates, retryExec: retryExec, sessionCfg: sessionCfg, relay: relay,
+	}, nil
+}
 
-	sess, _, err := retryExec.OpenWithRetry(ctx, cfg.Opener, sessionCfg, "")
+func openQCPhaseSession(
+	ctx context.Context,
+	cfg QCSessionConfig,
+	setup *qcPhaseSetup,
+	holder *sessionHolder,
+) (*openedPhaseSession, error) {
+	sess, _, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, setup.sessionCfg, "")
 	if err != nil {
-		return QCResult{}, err
+		return nil, err
 	}
-	sessionMu.Lock()
-	activeSession = sess
-	activeSessionID = sess.ID()
-	sessionMu.Unlock()
+	holder.set(sess)
 	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, sess.ID())
 	emit := func(ev runtime.Event) {
-		sessionMu.RLock()
-		sessionID := activeSessionID
-		sessionMu.RUnlock()
-		if stamped := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sessionID, cfg.Model); stamped != nil {
+		if stamped := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, holder.sessionID(), cfg.Model); stamped != nil {
 			stamped(ev)
 		}
 	}
-	qcEventMu.Lock()
-	qcEventSink = emit
-	qcEventMu.Unlock()
+	setup.relay.set(emit)
 	closeCurrent := func(current runtime.Session) {
 		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
 	}
-	defer func() {
-		sessionMu.RLock()
-		current := activeSession
-		sessionMu.RUnlock()
-		closeCurrent(current)
-	}()
 	recovery := newSessionRecovery(
-		cfg.Opener,
-		sessionCfg,
-		"",
-		retryExec,
-		gates,
-		strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "",
-		emit,
-		cfg.OnSessionOpened,
+		cfg.Opener, setup.sessionCfg, "", setup.retryExec, setup.gates,
+		strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "", emit, cfg.OnSessionOpened,
 	)
 	recoverSession := func(rctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error) {
 		fresh, recovered, recoverErr := recovery.recover(rctx, current, cause, completedTurns, closeCurrent)
 		if recovered {
-			sessionMu.Lock()
-			activeSession = fresh
-			activeSessionID = ""
-			if fresh != nil {
-				activeSessionID = fresh.ID()
-			}
-			sessionMu.Unlock()
+			holder.set(fresh)
 		}
 		return fresh, recovered, recoverErr
 	}
-	reopenSession := newSessionReopener(retryExec, cfg.Opener, sessionCfg, "", cfg.OnSessionOpened, func(fresh runtime.Session) {
-		sessionMu.Lock()
-		activeSession = fresh
-		activeSessionID = fresh.ID()
-		sessionMu.Unlock()
-	})
-
-	maxProto := cfg.MaxProtocolAttempts
-	if maxProto <= 0 {
-		maxProto = nibspec.DefaultMaxProtocolAttempts
-	}
-	maxTurns := cfg.MaxTurns
-	if maxTurns <= 0 {
-		maxTurns = defaultMaxTurnsSafetyLimit
-	}
-
-	outcome, err := driveTurnLoop(ctx, turnLoopParams{
-		Session:             sess,
-		RecoverSession:      recoverSession,
-		ReopenSession:       reopenSession,
-		CloseSession:        closeCurrent,
-		Gates:               gates,
-		RetryExec:           retryExec,
-		InitialPrompt:       cfg.Prompt,
-		MaxProtocolAttempts: maxProto,
-		MaxTurns:            maxTurns,
-		StallTimeout:        cfg.StallTimeout,
-		CheckInterval:       cfg.WatchdogCheckInterval,
-		OnEvent:             emit,
-		AllowHumanPause:     false,
-		IsQC:                true,
-		NativeTerminalTool:  ToolSofaQCSubmitVerdict,
-	})
-	if err != nil {
-		sessionMu.RLock()
-		sessionID := activeSessionID
-		sessionMu.RUnlock()
-		return QCResult{
-			SessionID:      sessionID,
-			OpenIssues:     ledger.OpenIssuesSnapshot(),
-			AllIssues:      ledger.AllIssues(),
-			QuotaRemaining: quota.Snapshot(),
-		}, err
-	}
-
-	var verdict QCVerdict
-	if outcome.QCVerdict != nil {
-		verdict = *outcome.QCVerdict
-	}
-
-	sessionMu.RLock()
-	sessionID := activeSessionID
-	sessionMu.RUnlock()
-	return QCResult{
-		SessionID:      sessionID,
-		Verdict:        verdict,
-		OpenIssues:     ledger.OpenIssuesSnapshot(),
-		AllIssues:      ledger.AllIssues(),
-		Outcome:        outcome,
-		QuotaRemaining: quota.Snapshot(),
+	reopenSession := newSessionReopener(setup.retryExec, cfg.Opener, setup.sessionCfg, "", cfg.OnSessionOpened, holder.set)
+	maxProto, maxTurns := resolvePhaseTurnLimits(cfg.MaxProtocolAttempts, cfg.MaxTurns)
+	return &openedPhaseSession{
+		session: sess, emit: emit, closeCurrent: closeCurrent, recover: recoverSession,
+		reopen: reopenSession, maxProtocol: maxProto, maxTurns: maxTurns,
 	}, nil
+}
+
+func qcPhaseResult(
+	holder *sessionHolder,
+	setup *qcPhaseSetup,
+	outcome PhaseOutcome,
+	err error,
+) (QCResult, error) {
+	result := QCResult{
+		SessionID:      holder.sessionID(),
+		OpenIssues:     setup.ledger.OpenIssuesSnapshot(),
+		AllIssues:      setup.ledger.AllIssues(),
+		QuotaRemaining: setup.quota.Snapshot(),
+	}
+	if err != nil {
+		return result, err
+	}
+	if outcome.QCVerdict != nil {
+		result.Verdict = *outcome.QCVerdict
+	}
+	result.Outcome = outcome
+	return result, nil
 }
 
 // ArbitratorSessionConfig configures one read-only duo-review expert arbitration session.
@@ -619,131 +625,121 @@ func RunArbitratorPhase(ctx context.Context, cfg ArbitratorSessionConfig) (Arbit
 	if cfg.Opener == nil {
 		return ArbitratorResult{}, errors.New("arbitrator session opener is required")
 	}
+	holder := &sessionHolder{}
+	setup, err := prepareArbitratorPhase(cfg, holder)
+	if err != nil {
+		return ArbitratorResult{}, err
+	}
+	opened, err := openArbitratorPhaseSession(ctx, cfg, setup, holder)
+	if err != nil {
+		return ArbitratorResult{}, err
+	}
+	defer func() { opened.closeCurrent(holder.current()) }()
+	outcome, err := driveTurnLoop(ctx, turnLoopParams{
+		Session:             opened.session,
+		ReopenSession:       opened.reopen,
+		CloseSession:        opened.closeCurrent,
+		Gates:               setup.gates,
+		RetryExec:           setup.retryExec,
+		InitialPrompt:       cfg.Prompt,
+		MaxProtocolAttempts: opened.maxProtocol,
+		MaxTurns:            opened.maxTurns,
+		StallTimeout:        cfg.StallTimeout,
+		CheckInterval:       cfg.WatchdogCheckInterval,
+		OnEvent:             opened.emit,
+		AllowHumanPause:     false,
+		ProtocolReminder:    arbitratorProtocolReminderPrompt(setup.role),
+		NativeTerminalTool:  ArbitratorOpinionToolName,
+	})
+	return finishArbitratorPhase(holder, setup, outcome, err)
+}
 
-	criteria := cfg.Criteria
+type arbitratorPhaseSetup struct {
+	quota      *QuotaTracker
+	gates      *GateController
+	retryExec  *RetryExecutor
+	sessionCfg runtime.SessionConfig
+	role       string
+	state      *ArbitratorOpinionState
+	relay      *eventRelay
+}
+
+func prepareArbitratorPhase(cfg ArbitratorSessionConfig, holder *sessionHolder) (*arbitratorPhaseSetup, error) {
 	quota, err := NewQuotaTracker(cfg.ToolCallQuota)
 	if err != nil {
-		return ArbitratorResult{}, err
+		return nil, err
 	}
-	var (
-		eventMu   sync.Mutex
-		eventSink func(runtime.Event)
-	)
-	forwardEvent := func(ev runtime.Event) {
-		eventMu.Lock()
-		sink := eventSink
-		eventMu.Unlock()
-		if sink != nil {
-			sink(ev)
-		}
-	}
+	relay := &eventRelay{}
 	gates := NewGateController(GateControllerConfig{
-		Hooks:   cfg.Hooks,
-		Quota:   quota,
-		Now:     cfg.Now,
-		OnEvent: forwardEvent,
-		// Expert arbitration is read-only review input: it owns no board reply and cannot pause.
+		Hooks:                  cfg.Hooks,
+		Quota:                  quota,
+		Now:                    cfg.Now,
+		OnEvent:                relay.forward,
 		SuppressHumanBoardGate: true,
 	})
-
 	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
 	if err != nil {
-		return ArbitratorResult{}, err
+		return nil, err
 	}
-
 	role := cfg.ExpertRole
 	if role == "" {
 		role = "arbitrator"
 	}
-
-	var (
-		sessionMu     sync.RWMutex
-		activeSession runtime.Session
+	_, customSpecs, customHandlers, err := buildCustomAndMCPTools(
+		gates, cfg.ToolExecutor, cfg.ToolBindings, cfg.MCPResources, cfg.ToolCallQuota, nil, holder.readMCP,
 	)
-	readMCP := func(rctx context.Context, serverName, uri string) ([]runtime.MCPResourceContent, error) {
-		sessionMu.RLock()
-		s := activeSession
-		sessionMu.RUnlock()
-		if s == nil {
-			return nil, errors.New("session is not open")
-		}
-		return s.ReadMCPResource(rctx, serverName, uri)
-	}
-
-	_, customSpecs, customHandlers, err := buildCustomAndMCPTools(gates, cfg.ToolExecutor, cfg.ToolBindings, cfg.MCPResources, cfg.ToolCallQuota, nil, readMCP)
 	if err != nil {
-		return ArbitratorResult{}, err
+		return nil, err
 	}
-
-	protoSpecs, protoHandlers, state := ArbitratorProtocolTools(gates, criteria, role)
+	protoSpecs, protoHandlers, state := ArbitratorProtocolTools(gates, cfg.Criteria, role)
 	sessionCfg := assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)
+	return &arbitratorPhaseSetup{
+		quota: quota, gates: gates, retryExec: retryExec, sessionCfg: sessionCfg, role: role, state: state, relay: relay,
+	}, nil
+}
 
-	sess, _, err := retryExec.OpenWithRetry(ctx, cfg.Opener, sessionCfg, "")
+func openArbitratorPhaseSession(
+	ctx context.Context,
+	cfg ArbitratorSessionConfig,
+	setup *arbitratorPhaseSetup,
+	holder *sessionHolder,
+) (*openedPhaseSession, error) {
+	sess, _, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, setup.sessionCfg, "")
 	if err != nil {
-		return ArbitratorResult{}, err
+		return nil, err
 	}
-	sessionMu.Lock()
-	activeSession = sess
-	sessionMu.Unlock()
+	holder.set(sess)
 	emit := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sess.ID(), cfg.Model)
-	eventMu.Lock()
-	eventSink = emit
-	eventMu.Unlock()
+	setup.relay.set(emit)
 	closeCurrent := func(current runtime.Session) {
 		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
 	}
-	defer func() {
-		sessionMu.RLock()
-		current := activeSession
-		sessionMu.RUnlock()
-		closeCurrent(current)
-	}()
-	reopenSession := newSessionReopener(retryExec, cfg.Opener, sessionCfg, "", nil, func(fresh runtime.Session) {
-		sessionMu.Lock()
-		activeSession = fresh
-		sessionMu.Unlock()
-	})
+	reopenSession := newSessionReopener(setup.retryExec, cfg.Opener, setup.sessionCfg, "", nil, holder.set)
+	maxProto, maxTurns := resolvePhaseTurnLimits(cfg.MaxProtocolAttempts, cfg.MaxTurns)
+	return &openedPhaseSession{
+		session: sess, emit: emit, closeCurrent: closeCurrent,
+		reopen: reopenSession, maxProtocol: maxProto, maxTurns: maxTurns,
+	}, nil
+}
 
-	maxProto := cfg.MaxProtocolAttempts
-	if maxProto <= 0 {
-		maxProto = nibspec.DefaultMaxProtocolAttempts
-	}
-	maxTurns := cfg.MaxTurns
-	if maxTurns <= 0 {
-		maxTurns = defaultMaxTurnsSafetyLimit
-	}
-
-	outcome, err := driveTurnLoop(ctx, turnLoopParams{
-		Session:             sess,
-		ReopenSession:       reopenSession,
-		CloseSession:        closeCurrent,
-		Gates:               gates,
-		RetryExec:           retryExec,
-		InitialPrompt:       cfg.Prompt,
-		MaxProtocolAttempts: maxProto,
-		MaxTurns:            maxTurns,
-		StallTimeout:        cfg.StallTimeout,
-		CheckInterval:       cfg.WatchdogCheckInterval,
-		OnEvent:             emit,
-		AllowHumanPause:     false,
-		ProtocolReminder:    arbitratorProtocolReminderPrompt(role),
-		NativeTerminalTool:  ArbitratorOpinionToolName,
-	})
-	sessionMu.RLock()
-	activeSessionID := activeSession.ID()
-	sessionMu.RUnlock()
+func finishArbitratorPhase(
+	holder *sessionHolder,
+	setup *arbitratorPhaseSetup,
+	outcome PhaseOutcome,
+	err error,
+) (ArbitratorResult, error) {
 	result := ArbitratorResult{
-		SessionID:      activeSessionID,
+		SessionID:      holder.sessionID(),
 		Outcome:        outcome,
-		QuotaRemaining: quota.Snapshot(),
+		QuotaRemaining: setup.quota.Snapshot(),
 	}
-	if opinion, ok := state.Opinion(); ok {
+	if opinion, ok := setup.state.Opinion(); ok {
 		result.Opinion = opinion
 	}
 	if err != nil {
 		return result, err
 	}
-	if !state.TurnDone() {
+	if !setup.state.TurnDone() {
 		return result, errors.New("arbitrator session ended without an accepted sofa_arbitrator_submit_opinion turn")
 	}
 	return result, nil
@@ -769,24 +765,7 @@ func RunWorkNegotiationTurn(ctx context.Context, cfg WorkNegotiationConfig) (Neg
 	if cfg.NegotiationRound <= 0 {
 		return NegotiationResult{}, errors.New("work negotiation round must be positive")
 	}
-
-	gates := NewGateController(GateControllerConfig{
-		Hooks:           cfg.Hooks,
-		NegotiationOnly: true,
-	})
-	specs, handlers, state := WorkNegotiationProtocolTools(
-		gates,
-		cfg.Ledger,
-		cfg.PendingIssueIDs,
-		cfg.NegotiationRound,
-	)
-	sessionCfg := assembleNegotiationSessionConfig(cfg.BaseSession, gates, specs, handlers)
-
-	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
-	if err != nil {
-		return NegotiationResult{}, err
-	}
-	sess, _, err := retryExec.OpenWithRetry(ctx, cfg.Opener, sessionCfg, "")
+	setup, err := prepareWorkNegotiation(cfg)
 	if err != nil {
 		return NegotiationResult{}, err
 	}
@@ -794,64 +773,35 @@ func RunWorkNegotiationTurn(ctx context.Context, cfg WorkNegotiationConfig) (Neg
 	if role == "" {
 		role = "worker-negotiation"
 	}
-	var (
-		activeMu      sync.Mutex
-		activeSession = sess
+	holder := &sessionHolder{}
+	opened, err := openNegotiationSession(
+		ctx, cfg.Opener, setup, holder, role, cfg.NegotiationRound, cfg.Model,
+		cfg.OnEvent, cfg.SessionCloseTimeout, cfg.MaxProtocolAttempts, cfg.MaxTurns,
 	)
-	emit := func(ev runtime.Event) {
-		activeMu.Lock()
-		sessionID := activeSession.ID()
-		activeMu.Unlock()
-		if stamped := stampSessionEvent(cfg.OnEvent, role, cfg.NegotiationRound, sessionID, cfg.Model); stamped != nil {
-			stamped(ev)
-		}
+	if err != nil {
+		return NegotiationResult{}, err
 	}
-	closeCurrent := func(current runtime.Session) {
-		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, role, cfg.NegotiationRound, cfg.Model)
-	}
-	defer func() {
-		activeMu.Lock()
-		current := activeSession
-		activeMu.Unlock()
-		closeCurrent(current)
-	}()
-	reopenSession := newSessionReopener(retryExec, cfg.Opener, sessionCfg, "", nil, func(fresh runtime.Session) {
-		activeMu.Lock()
-		activeSession = fresh
-		activeMu.Unlock()
-	})
-
-	maxProto := cfg.MaxProtocolAttempts
-	if maxProto <= 0 {
-		maxProto = nibspec.DefaultMaxProtocolAttempts
-	}
-	maxTurns := cfg.MaxTurns
-	if maxTurns <= 0 {
-		maxTurns = defaultMaxTurnsSafetyLimit
-	}
+	defer func() { opened.closeCurrent(holder.current()) }()
 	outcome, err := driveTurnLoop(ctx, turnLoopParams{
-		Session:             sess,
-		ReopenSession:       reopenSession,
-		CloseSession:        closeCurrent,
-		Gates:               gates,
-		RetryExec:           retryExec,
+		Session:             opened.session,
+		ReopenSession:       opened.reopen,
+		CloseSession:        opened.closeCurrent,
+		Gates:               setup.gates,
+		RetryExec:           setup.retryExec,
 		InitialPrompt:       cfg.Prompt,
-		MaxProtocolAttempts: maxProto,
-		MaxTurns:            maxTurns,
+		MaxProtocolAttempts: opened.maxProtocol,
+		MaxTurns:            opened.maxTurns,
 		StallTimeout:        cfg.StallTimeout,
 		CheckInterval:       cfg.WatchdogCheckInterval,
-		OnEvent:             emit,
+		OnEvent:             opened.emit,
 		ProtocolReminder:    workNegotiationReminderPrompt(),
 		NativeTerminalTool:  ToolSofaQCRespondReview,
 	})
-	activeMu.Lock()
-	activeSessionID := activeSession.ID()
-	activeMu.Unlock()
-	result := negotiationResultFromState(activeSessionID, outcome, state)
+	result := negotiationResultFromState(holder.sessionID(), outcome, setup.state)
 	if err != nil {
 		return result, err
 	}
-	if !state.TurnDone() {
+	if !setup.state.TurnDone() {
 		return result, errors.New("work negotiation ended without an accepted sofa_qc_respond_review turn")
 	}
 	return result, nil
@@ -869,21 +819,7 @@ func RunQCNegotiationTurn(ctx context.Context, cfg QCNegotiationConfig) (Negotia
 	if cfg.NegotiationRound <= 0 {
 		return NegotiationResult{}, errors.New("qc negotiation round must be positive")
 	}
-
-	gates := NewGateController(GateControllerConfig{Hooks: cfg.Hooks})
-	specs, handlers, state := QCNegotiationProtocolTools(
-		gates,
-		cfg.Ledger,
-		cfg.DisputedIssueIDs,
-		cfg.NegotiationRound,
-	)
-	sessionCfg := assembleNegotiationSessionConfig(cfg.BaseSession, gates, specs, handlers)
-
-	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
-	if err != nil {
-		return NegotiationResult{}, err
-	}
-	sess, _, err := retryExec.OpenWithRetry(ctx, cfg.Opener, sessionCfg, "")
+	setup, err := prepareQCNegotiation(cfg)
 	if err != nil {
 		return NegotiationResult{}, err
 	}
@@ -891,64 +827,100 @@ func RunQCNegotiationTurn(ctx context.Context, cfg QCNegotiationConfig) (Negotia
 	if role == "" {
 		role = "qc-negotiation"
 	}
-	var (
-		activeMu      sync.Mutex
-		activeSession = sess
+	holder := &sessionHolder{}
+	opened, err := openNegotiationSession(
+		ctx, cfg.Opener, setup, holder, role, cfg.NegotiationRound, cfg.Model,
+		cfg.OnEvent, cfg.SessionCloseTimeout, cfg.MaxProtocolAttempts, cfg.MaxTurns,
 	)
+	if err != nil {
+		return NegotiationResult{}, err
+	}
+	defer func() { opened.closeCurrent(holder.current()) }()
+	outcome, err := driveTurnLoop(ctx, turnLoopParams{
+		Session:             opened.session,
+		ReopenSession:       opened.reopen,
+		CloseSession:        opened.closeCurrent,
+		Gates:               setup.gates,
+		RetryExec:           setup.retryExec,
+		InitialPrompt:       cfg.Prompt,
+		MaxProtocolAttempts: opened.maxProtocol,
+		MaxTurns:            opened.maxTurns,
+		StallTimeout:        cfg.StallTimeout,
+		CheckInterval:       cfg.WatchdogCheckInterval,
+		OnEvent:             opened.emit,
+		ProtocolReminder:    qcNegotiationReminderPrompt(cfg.DisputedIssueIDs),
+		NativeTerminalTool:  ToolSofaQCResolveDisputes,
+	})
+	result := negotiationResultFromState(opened.session.ID(), outcome, setup.state)
+	if err != nil {
+		return result, err
+	}
+	if !setup.state.TurnDone() {
+		return result, errors.New("qc negotiation ended without an accepted sofa_qc_resolve_disputes turn")
+	}
+	return result, nil
+}
+
+type negotiationPhaseSetup struct {
+	gates      *GateController
+	retryExec  *RetryExecutor
+	sessionCfg runtime.SessionConfig
+	state      *NegotiationTurnState
+}
+
+func prepareWorkNegotiation(cfg WorkNegotiationConfig) (*negotiationPhaseSetup, error) {
+	gates := NewGateController(GateControllerConfig{Hooks: cfg.Hooks, NegotiationOnly: true})
+	specs, handlers, state := WorkNegotiationProtocolTools(gates, cfg.Ledger, cfg.PendingIssueIDs, cfg.NegotiationRound)
+	sessionCfg := assembleNegotiationSessionConfig(cfg.BaseSession, gates, specs, handlers)
+	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
+	if err != nil {
+		return nil, err
+	}
+	return &negotiationPhaseSetup{gates: gates, retryExec: retryExec, sessionCfg: sessionCfg, state: state}, nil
+}
+
+func prepareQCNegotiation(cfg QCNegotiationConfig) (*negotiationPhaseSetup, error) {
+	gates := NewGateController(GateControllerConfig{Hooks: cfg.Hooks})
+	specs, handlers, state := QCNegotiationProtocolTools(gates, cfg.Ledger, cfg.DisputedIssueIDs, cfg.NegotiationRound)
+	sessionCfg := assembleNegotiationSessionConfig(cfg.BaseSession, gates, specs, handlers)
+	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
+	if err != nil {
+		return nil, err
+	}
+	return &negotiationPhaseSetup{gates: gates, retryExec: retryExec, sessionCfg: sessionCfg, state: state}, nil
+}
+
+func openNegotiationSession(
+	ctx context.Context,
+	opener runtime.Opener,
+	setup *negotiationPhaseSetup,
+	holder *sessionHolder,
+	role string,
+	round int,
+	model string,
+	onEvent func(runtime.Event),
+	closeTimeout time.Duration,
+	maxProtocolAttempts, maxTurns int,
+) (*openedPhaseSession, error) {
+	sess, _, err := setup.retryExec.OpenWithRetry(ctx, opener, setup.sessionCfg, "")
+	if err != nil {
+		return nil, err
+	}
+	holder.set(sess)
 	emit := func(ev runtime.Event) {
-		activeMu.Lock()
-		sessionID := activeSession.ID()
-		activeMu.Unlock()
-		if stamped := stampSessionEvent(cfg.OnEvent, role, cfg.NegotiationRound, sessionID, cfg.Model); stamped != nil {
+		if stamped := stampSessionEvent(onEvent, role, round, holder.sessionID(), model); stamped != nil {
 			stamped(ev)
 		}
 	}
 	closeCurrent := func(current runtime.Session) {
-		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, role, cfg.NegotiationRound, cfg.Model)
+		closeSessionBounded(current, closeTimeout, emit, role, round, model)
 	}
-	defer func() {
-		activeMu.Lock()
-		current := activeSession
-		activeMu.Unlock()
-		closeCurrent(current)
-	}()
-	reopenSession := newSessionReopener(retryExec, cfg.Opener, sessionCfg, "", nil, func(fresh runtime.Session) {
-		activeMu.Lock()
-		activeSession = fresh
-		activeMu.Unlock()
-	})
-
-	maxProto := cfg.MaxProtocolAttempts
-	if maxProto <= 0 {
-		maxProto = nibspec.DefaultMaxProtocolAttempts
-	}
-	maxTurns := cfg.MaxTurns
-	if maxTurns <= 0 {
-		maxTurns = defaultMaxTurnsSafetyLimit
-	}
-	outcome, err := driveTurnLoop(ctx, turnLoopParams{
-		Session:             sess,
-		ReopenSession:       reopenSession,
-		CloseSession:        closeCurrent,
-		Gates:               gates,
-		RetryExec:           retryExec,
-		InitialPrompt:       cfg.Prompt,
-		MaxProtocolAttempts: maxProto,
-		MaxTurns:            maxTurns,
-		StallTimeout:        cfg.StallTimeout,
-		CheckInterval:       cfg.WatchdogCheckInterval,
-		OnEvent:             emit,
-		ProtocolReminder:    qcNegotiationReminderPrompt(cfg.DisputedIssueIDs),
-		NativeTerminalTool:  ToolSofaQCResolveDisputes,
-	})
-	result := negotiationResultFromState(sess.ID(), outcome, state)
-	if err != nil {
-		return result, err
-	}
-	if !state.TurnDone() {
-		return result, errors.New("qc negotiation ended without an accepted sofa_qc_resolve_disputes turn")
-	}
-	return result, nil
+	reopenSession := newSessionReopener(setup.retryExec, opener, setup.sessionCfg, "", nil, holder.set)
+	maxProto, maxTurns := resolvePhaseTurnLimits(maxProtocolAttempts, maxTurns)
+	return &openedPhaseSession{
+		session: sess, emit: emit, closeCurrent: closeCurrent, reopen: reopenSession,
+		maxProtocol: maxProto, maxTurns: maxTurns,
+	}, nil
 }
 
 type turnLoopParams struct {
@@ -998,24 +970,19 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 		// Pre-turn interjections are merged into the single first prompt so a human message before the
 		// first turn never consumes a dedicated turn nor causes InitialPrompt to be sent twice.
 		if !scheduledSent {
-			drained, err := p.Gates.DrainTurnInterjections(ctx)
+			var err error
+			nextPrompt, err = firstTurnPrompt(ctx, p)
 			if err != nil {
-				return PhaseOutcome{}, fmt.Errorf("drain pre-turn interjections: %w", err)
-			}
-			if len(drained) > 0 {
-				nextPrompt = mergePreTurnInterjections(p.InitialPrompt, drained, p.Gates.MustPauseForHuman(), p.IsQC)
-			}
-			// A pause requested before the first turn still needs the task prompt, so the reminder is
-			// appended instead of replacing it.
-			if p.Gates.PauseRequested() {
-				nextPrompt = appendPromptSection(nextPrompt, pauseReminderPrompt)
+				return PhaseOutcome{}, err
 			}
 			scheduledSent = true
 		}
 
-		wasCheckpointPending := p.Gates.CheckpointPending()
-		wasMustPause := p.Gates.MustPauseForHuman()
-		wasPauseRequested := p.Gates.PauseRequested()
+		before := turnGateFlags{
+			checkpointPending: p.Gates.CheckpointPending(),
+			mustPause:         p.Gates.MustPauseForHuman(),
+			pauseRequested:    p.Gates.PauseRequested(),
+		}
 
 		turnText.Reset()
 		summary, err := runOneTurn(ctx, p, nextPrompt)
@@ -1038,53 +1005,98 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 			return out, nil
 		}
 
-		acc := p.Gates.EndTurn()
-		pseudoTrigger := detectPseudoToolCall(turnAssistantText(summary.FinalContent, turnText.String()))
-
-		switch {
-		case p.Gates.PauseRequested():
-			// The reminder is a protocol instruction, so repeating it without a hand-off burns the
-			// protocol budget instead of looping until the max-turn ceiling.
-			if wasPauseRequested {
-				protocolAttempts++
-			}
-			nextPrompt = pauseReminderPrompt
-		case p.Gates.CheckpointPending():
-			if wasCheckpointPending && acc.CheckpointCalls == 0 {
-				protocolAttempts++
-			}
-			nextPrompt = checkpointReminderPrompt()
-		case p.Gates.MustPauseForHuman():
-			if wasMustPause && acc.BusinessToolCalls == 0 && acc.CheckpointCalls == 0 {
-				protocolAttempts++
-			}
-			nextPrompt = humanPauseReminderPrompt()
-		default:
-			if acc.RejectedHandoffs > 0 || (acc.BusinessToolCalls == 0 && acc.CheckpointCalls == 0) {
-				protocolAttempts++
-			}
-			if p.ProtocolReminder != "" {
-				nextPrompt = p.ProtocolReminder
-			} else if p.IsQC {
-				nextPrompt = qcProtocolReminderPrompt()
-			} else {
-				nextPrompt = workContinuationPrompt(p.HasCustomTerminate, acc.RejectedHandoffs > 0)
-			}
+		nextPrompt, protocolAttempts, err = nextTurnPromptAfterResult(p, summary, turnText.String(), before, protocolAttempts)
+		if err != nil {
+			return PhaseOutcome{}, err
 		}
-
-		// A turn that emitted no structured tool call but printed pseudo tool-call
-		// syntax gets a targeted correction instead of the generic continuation
-		// reminder, while still consuming a protocol attempt.
-		if pseudoTrigger != pseudoToolCallNone && acc.BusinessToolCalls == 0 && acc.CheckpointCalls == 0 {
-			nextPrompt = pseudoToolCallNudgePrompt(pseudoTrigger, p.NativeTerminalTool)
-		}
-
 		if protocolAttempts > p.MaxProtocolAttempts {
 			return PhaseOutcome{}, fmt.Errorf("%w (attempts=%d, max=%d)", ErrProtocolAttemptsExhausted, protocolAttempts, p.MaxProtocolAttempts)
 		}
 	}
 
 	return PhaseOutcome{}, fmt.Errorf("%w: exceeded max turn safety ceiling (%d)", ErrProtocolAttemptsExhausted, p.MaxTurns)
+}
+
+type turnGateFlags struct {
+	checkpointPending bool
+	mustPause         bool
+	pauseRequested    bool
+}
+
+func firstTurnPrompt(ctx context.Context, p turnLoopParams) (string, error) {
+	drained, err := p.Gates.DrainTurnInterjections(ctx)
+	if err != nil {
+		return "", fmt.Errorf("drain pre-turn interjections: %w", err)
+	}
+	prompt := p.InitialPrompt
+	if len(drained) > 0 {
+		prompt = mergePreTurnInterjections(p.InitialPrompt, drained, p.Gates.MustPauseForHuman(), p.IsQC)
+	}
+	// A pause requested before the first turn still needs the task prompt, so the reminder is
+	// appended instead of replacing it.
+	if p.Gates.PauseRequested() {
+		prompt = appendPromptSection(prompt, pauseReminderPrompt)
+	}
+	return prompt, nil
+}
+
+func nextTurnPromptAfterResult(
+	p turnLoopParams,
+	summary runtime.TurnSummary,
+	turnText string,
+	before turnGateFlags,
+	protocolAttempts int,
+) (string, int, error) {
+	acc := p.Gates.EndTurn()
+	pseudoTrigger := detectPseudoToolCall(turnAssistantText(summary.FinalContent, turnText))
+	nextPrompt, attempts := continuationPromptForGateState(p, acc, before, protocolAttempts)
+	// A turn that printed pseudo tool-call syntax without a native call gets a targeted correction
+	// while still consuming a protocol attempt.
+	if pseudoTrigger != pseudoToolCallNone && acc.BusinessToolCalls == 0 && acc.CheckpointCalls == 0 {
+		nextPrompt = pseudoToolCallNudgePrompt(pseudoTrigger, p.NativeTerminalTool)
+	}
+	return nextPrompt, attempts, nil
+}
+
+func continuationPromptForGateState(
+	p turnLoopParams,
+	acc TurnAccounting,
+	before turnGateFlags,
+	protocolAttempts int,
+) (string, int) {
+	switch {
+	case p.Gates.PauseRequested():
+		// Repeating a pause reminder without a hand-off burns protocol budget rather than looping.
+		if before.pauseRequested {
+			protocolAttempts++
+		}
+		return pauseReminderPrompt, protocolAttempts
+	case p.Gates.CheckpointPending():
+		if before.checkpointPending && acc.CheckpointCalls == 0 {
+			protocolAttempts++
+		}
+		return checkpointReminderPrompt(), protocolAttempts
+	case p.Gates.MustPauseForHuman():
+		if before.mustPause && acc.BusinessToolCalls == 0 && acc.CheckpointCalls == 0 {
+			protocolAttempts++
+		}
+		return humanPauseReminderPrompt(), protocolAttempts
+	default:
+		if acc.RejectedHandoffs > 0 || (acc.BusinessToolCalls == 0 && acc.CheckpointCalls == 0) {
+			protocolAttempts++
+		}
+		return defaultContinuationPromptForTurn(p, acc), protocolAttempts
+	}
+}
+
+func defaultContinuationPromptForTurn(p turnLoopParams, acc TurnAccounting) string {
+	if p.ProtocolReminder != "" {
+		return p.ProtocolReminder
+	}
+	if p.IsQC {
+		return qcProtocolReminderPrompt()
+	}
+	return workContinuationPrompt(p.HasCustomTerminate, acc.RejectedHandoffs > 0)
 }
 
 func assembleNegotiationSessionConfig(

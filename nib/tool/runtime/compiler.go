@@ -130,6 +130,11 @@ import (
 	if !strings.HasSuffix(source, "\n") {
 		b.WriteByte('\n')
 	}
+	appendGoToolWrapperEpilogue(&b)
+	return b.String()
+}
+
+func appendGoToolWrapperEpilogue(b *strings.Builder) {
 	b.WriteString(`
 type Issue struct {
 	ID         string ` + "`json:\"id,omitempty\"`" + `
@@ -144,7 +149,13 @@ type ToolResponse[T any] struct {
 	Output   *T      ` + "`json:\"output,omitempty\"`" + `
 	Issues   []Issue ` + "`json:\"issues,omitempty\"`" + `
 }
+`)
+	appendGoToolWrapperMain(b)
+	appendGoToolWrapperOutOfBandResult(b)
+}
 
+func appendGoToolWrapperMain(b *strings.Builder) {
+	b.WriteString(`
 func main() {
 	dec := _sofajson.NewDecoder(_sofaos.Stdin)
 	var raw _sofajson.RawMessage
@@ -215,7 +226,11 @@ func main() {
 		_sofaos.Exit(1)
 	}
 }
+`)
+}
 
+func appendGoToolWrapperOutOfBandResult(b *strings.Builder) {
+	b.WriteString(`
 // writeOutOfBandResult publishes the response atomically inside the per-call directory: the
 // payload never appears in stdout, and a same-directory rename guarantees the reader can never
 // observe a partially written file.
@@ -249,7 +264,6 @@ func writeOutOfBandResult(resultPath string, resp any) {
 	}
 }
 `)
-	return b.String()
 }
 
 // Compile compiles and caches a static executable for a go_tool specification.
@@ -260,22 +274,9 @@ func (c *Compiler) Compile(ctx context.Context, spec plan.ToolSpec) (CompiledToo
 	if err := ctx.Err(); err != nil {
 		return CompiledTool{}, err
 	}
-	if spec.Kind != "go" {
-		return CompiledTool{}, fmt.Errorf("tool %q has kind %q, expected \"go\"", spec.ID, spec.Kind)
-	}
-	if strings.TrimSpace(spec.ID) == "" {
-		return CompiledTool{}, errors.New("go_tool id is required")
-	}
-	if strings.TrimSpace(spec.Source) == "" {
-		return CompiledTool{}, fmt.Errorf("go_tool %q source is required", spec.ID)
-	}
-
-	sortedDeps := slices.Clone(spec.Dependencies)
-	slices.Sort(sortedDeps)
-	for _, dep := range sortedDeps {
-		if err := gotool.ValidateDependency(dep); err != nil {
-			return CompiledTool{}, fmt.Errorf("go_tool %q dependency: %w", spec.ID, err)
-		}
+	sortedDeps, err := validateGoToolCompileSpec(spec)
+	if err != nil {
+		return CompiledTool{}, err
 	}
 
 	wrappedSource := GenerateGoToolWrapper(spec.Source)
@@ -291,64 +292,94 @@ func (c *Compiler) Compile(ctx context.Context, spec plan.ToolSpec) (CompiledToo
 	containerPath := containerToolsDir + "/" + spec.ID + executableSuffix(c.targetOS)
 
 	if isCachedBinaryReady(finalBinPath) {
-		return CompiledTool{
-			ToolID:        spec.ID,
-			CacheKey:      cacheKey,
-			BinaryPath:    finalBinPath,
-			ContainerPath: containerPath,
-			TargetOS:      c.targetOS,
-			TargetArch:    c.targetArch,
-		}, nil
+		return c.compiledTool(spec, cacheKey, finalBinPath, containerPath), nil
 	}
+	if err := c.buildIntoCache(ctx, spec, cacheKey, wrappedSource, sortedDeps, keyDir, finalBinPath); err != nil {
+		return CompiledTool{}, err
+	}
+	return c.compiledTool(spec, cacheKey, finalBinPath, containerPath), nil
+}
 
+func validateGoToolCompileSpec(spec plan.ToolSpec) ([]string, error) {
+	if spec.Kind != "go" {
+		return nil, fmt.Errorf("tool %q has kind %q, expected \"go\"", spec.ID, spec.Kind)
+	}
+	if strings.TrimSpace(spec.ID) == "" {
+		return nil, errors.New("go_tool id is required")
+	}
+	if strings.TrimSpace(spec.Source) == "" {
+		return nil, fmt.Errorf("go_tool %q source is required", spec.ID)
+	}
+	sortedDeps := slices.Clone(spec.Dependencies)
+	slices.Sort(sortedDeps)
+	for _, dep := range sortedDeps {
+		if err := gotool.ValidateDependency(dep); err != nil {
+			return nil, fmt.Errorf("go_tool %q dependency: %w", spec.ID, err)
+		}
+	}
+	return sortedDeps, nil
+}
+
+func (c *Compiler) compiledTool(spec plan.ToolSpec, cacheKey, binaryPath, containerPath string) CompiledTool {
+	return CompiledTool{
+		ToolID:        spec.ID,
+		CacheKey:      cacheKey,
+		BinaryPath:    binaryPath,
+		ContainerPath: containerPath,
+		TargetOS:      c.targetOS,
+		TargetArch:    c.targetArch,
+	}
+}
+
+func (c *Compiler) buildIntoCache(
+	ctx context.Context,
+	spec plan.ToolSpec,
+	cacheKey string,
+	wrappedSource string,
+	sortedDeps []string,
+	keyDir string,
+	finalBinPath string,
+) error {
 	if err := os.MkdirAll(c.cacheDir, 0o755); err != nil {
-		return CompiledTool{}, fmt.Errorf("create compiler cache dir %q: %w", c.cacheDir, err)
+		return fmt.Errorf("create compiler cache dir %q: %w", c.cacheDir, err)
 	}
 	stagingDir, err := os.MkdirTemp(c.cacheDir, ".build-"+cacheKey[:12]+"-*")
 	if err != nil {
-		return CompiledTool{}, fmt.Errorf("create staging dir: %w", err)
+		return fmt.Errorf("create staging dir: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(stagingDir) }()
 
 	goMod := fmt.Sprintf("module sofa.inline.tool\n\ngo %s\n", c.goVersion)
 	if err := os.WriteFile(filepath.Join(stagingDir, "go.mod"), []byte(goMod), 0o644); err != nil {
-		return CompiledTool{}, fmt.Errorf("write go.mod: %w", err)
+		return fmt.Errorf("write go.mod: %w", err)
 	}
 	if err := os.WriteFile(filepath.Join(stagingDir, "main.go"), []byte(wrappedSource), 0o644); err != nil {
-		return CompiledTool{}, fmt.Errorf("write main.go: %w", err)
+		return fmt.Errorf("write main.go: %w", err)
 	}
 
 	env := buildGoEnv(c.targetOS, c.targetArch)
 	if len(sortedDeps) > 0 {
 		getArgs := append([]string{"get"}, sortedDeps...)
 		if err := c.buildFn(ctx, stagingDir, env, getArgs...); err != nil {
-			return CompiledTool{}, fmt.Errorf("go get dependencies for %q: %w", spec.ID, err)
+			return fmt.Errorf("go get dependencies for %q: %w", spec.ID, err)
 		}
 	}
 
-	tmpBinPath := filepath.Join(stagingDir, binName)
+	tmpBinPath := filepath.Join(stagingDir, filepath.Base(finalBinPath))
 	if err := c.buildFn(ctx, stagingDir, env, "build", "-trimpath", "-o", tmpBinPath, "main.go"); err != nil {
-		return CompiledTool{}, fmt.Errorf("compile go_tool %q: %w", spec.ID, err)
+		return fmt.Errorf("compile go_tool %q: %w", spec.ID, err)
 	}
 	if err := os.Chmod(tmpBinPath, 0o755); err != nil {
-		return CompiledTool{}, fmt.Errorf("chmod compiled binary %q: %w", tmpBinPath, err)
+		return fmt.Errorf("chmod compiled binary %q: %w", tmpBinPath, err)
 	}
 
 	if err := os.MkdirAll(keyDir, 0o755); err != nil {
-		return CompiledTool{}, fmt.Errorf("create cache entry dir %q: %w", keyDir, err)
+		return fmt.Errorf("create cache entry dir %q: %w", keyDir, err)
 	}
 	if err := atomicInstallFile(tmpBinPath, finalBinPath, 0o755); err != nil {
-		return CompiledTool{}, fmt.Errorf("cache compiled binary %q: %w", finalBinPath, err)
+		return fmt.Errorf("cache compiled binary %q: %w", finalBinPath, err)
 	}
-
-	return CompiledTool{
-		ToolID:        spec.ID,
-		CacheKey:      cacheKey,
-		BinaryPath:    finalBinPath,
-		ContainerPath: containerPath,
-		TargetOS:      c.targetOS,
-		TargetArch:    c.targetArch,
-	}, nil
+	return nil
 }
 
 // executableSuffix reports the platform binary suffix: ".exe" for windows targets only.

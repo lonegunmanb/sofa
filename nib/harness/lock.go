@@ -815,6 +815,20 @@ type httpAttestationVerifier struct {
 	client *http.Client
 }
 
+type attestationResponse struct {
+	Attestations []struct {
+		Bundle struct {
+			DSSEEnvelope struct {
+				PayloadType string `json:"payloadType"`
+				Payload     string `json:"payload"`
+				Signatures  []struct {
+					Sig string `json:"sig"`
+				} `json:"signatures"`
+			} `json:"dsseEnvelope"`
+		} `json:"bundle"`
+	} `json:"attestations"`
+}
+
 func (v *httpAttestationVerifier) VerifyAttestation(
 	ctx context.Context,
 	host, owner, repo, _ string,
@@ -824,6 +838,36 @@ func (v *httpAttestationVerifier) VerifyAttestation(
 	sum := sha256.Sum256(checksums)
 	digestHex := hex.EncodeToString(sum[:])
 
+	resp, err := v.fetchAttestationResponse(ctx, host, owner, repo, digestHex, token)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return ErrAttestationNotFound
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected HTTP %d querying attestations", resp.StatusCode)
+	}
+
+	var payload attestationResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&payload); err != nil {
+		return fmt.Errorf("decode attestation response: %w", err)
+	}
+	if len(payload.Attestations) == 0 {
+		return ErrAttestationNotFound
+	}
+	if attestationMatchesDigest(payload, digestHex) {
+		return nil
+	}
+	return fmt.Errorf("no attestation bundle matched checksums.txt sha256:%s", digestHex)
+}
+
+func (v *httpAttestationVerifier) fetchAttestationResponse(
+	ctx context.Context,
+	host, owner, repo, digestHex, token string,
+) (*http.Response, error) {
 	var urlStr string
 	switch {
 	case host == "github.com":
@@ -836,7 +880,7 @@ func (v *httpAttestationVerifier) VerifyAttestation(
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
 	if err != nil {
-		return redactTokenErr(err, token)
+		return nil, redactTokenErr(err, token)
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	if token != "" {
@@ -844,37 +888,12 @@ func (v *httpAttestationVerifier) VerifyAttestation(
 	}
 	resp, err := v.client.Do(req)
 	if err != nil {
-		return redactTokenErr(err, token)
+		return nil, redactTokenErr(err, token)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	return resp, nil
+}
 
-	if resp.StatusCode == http.StatusNotFound {
-		return ErrAttestationNotFound
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected HTTP %d querying attestations", resp.StatusCode)
-	}
-
-	var payload struct {
-		Attestations []struct {
-			Bundle struct {
-				DSSEEnvelope struct {
-					PayloadType string `json:"payloadType"`
-					Payload     string `json:"payload"`
-					Signatures  []struct {
-						Sig string `json:"sig"`
-					} `json:"signatures"`
-				} `json:"dsseEnvelope"`
-			} `json:"bundle"`
-		} `json:"attestations"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&payload); err != nil {
-		return fmt.Errorf("decode attestation response: %w", err)
-	}
-	if len(payload.Attestations) == 0 {
-		return ErrAttestationNotFound
-	}
-
+func attestationMatchesDigest(payload attestationResponse, digestHex string) bool {
 	for _, att := range payload.Attestations {
 		env := att.Bundle.DSSEEnvelope
 		if env.PayloadType != "application/vnd.in-toto+json" || env.Payload == "" {
@@ -904,11 +923,11 @@ func (v *httpAttestationVerifier) VerifyAttestation(
 		}
 		for _, subj := range statement.Subject {
 			if strings.EqualFold(subj.Digest["sha256"], digestHex) {
-				return nil
+				return true
 			}
 		}
 	}
-	return fmt.Errorf("no attestation bundle matched checksums.txt sha256:%s", digestHex)
+	return false
 }
 
 func isLoopbackHost(host string) bool {

@@ -65,16 +65,19 @@ func PrepareSidecarTLSBundle(tempRoot string) (*SidecarTLSBundle, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create sidecar TLS bundle root: %w", err)
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = os.RemoveAll(outerDir)
-		}
-	}()
 	if err := os.Chmod(outerDir, 0o700); err != nil {
+		_ = os.RemoveAll(outerDir)
 		return nil, fmt.Errorf("restrict sidecar TLS bundle root %q: %w", outerDir, err)
 	}
+	bundle, err := buildSidecarTLSBundle(outerDir)
+	if err != nil {
+		_ = os.RemoveAll(outerDir)
+		return nil, err
+	}
+	return bundle, nil
+}
 
+func buildSidecarTLSBundle(outerDir string) (*SidecarTLSBundle, error) {
 	serverDir := filepath.Join(outerDir, sidecarTLSServerDirName)
 	clientDir := filepath.Join(outerDir, sidecarTLSClientDirName)
 	for _, dir := range []string{serverDir, clientDir} {
@@ -88,30 +91,68 @@ func PrepareSidecarTLSBundle(tempRoot string) (*SidecarTLSBundle, error) {
 		}
 	}
 
-	caKey, err := generateSidecarRSAKey()
+	keys, err := generateSidecarTLSKeys()
 	if err != nil {
-		return nil, fmt.Errorf("generate sidecar TLS CA key: %w", err)
-	}
-	serverKey, err := generateSidecarRSAKey()
-	if err != nil {
-		return nil, fmt.Errorf("generate sidecar TLS server key: %w", err)
-	}
-	probeKey, err := generateSidecarRSAKey()
-	if err != nil {
-		return nil, fmt.Errorf("generate sidecar TLS probe key: %w", err)
-	}
-	clientKey, err := generateSidecarRSAKey()
-	if err != nil {
-		return nil, fmt.Errorf("generate sidecar TLS client key: %w", err)
+		return nil, err
 	}
 
 	now := time.Now()
 	notBefore := now.Add(-5 * time.Minute)
 	notAfter := now.Add(24 * time.Hour)
+	caDER, caCert, err := createSidecarCACert(keys.caKey, notBefore, notAfter)
+	if err != nil {
+		return nil, err
+	}
+	clientDER, probeDER, err := signSidecarClientCertificates(caCert, keys, notBefore, notAfter)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeSidecarTLSMaterial(serverDir, clientDir, keys, caDER, clientDER, probeDER); err != nil {
+		return nil, err
+	}
 
+	return &SidecarTLSBundle{
+		OuterHostDir:  outerDir,
+		ServerHostDir: serverDir,
+		ClientHostDir: clientDir,
+		caCert:        caCert,
+		caKey:         keys.caKey,
+		serverPub:     &keys.serverKey.PublicKey,
+	}, nil
+}
+
+type sidecarTLSKeys struct {
+	caKey     *rsa.PrivateKey
+	serverKey *rsa.PrivateKey
+	probeKey  *rsa.PrivateKey
+	clientKey *rsa.PrivateKey
+}
+
+func generateSidecarTLSKeys() (sidecarTLSKeys, error) {
+	var keys sidecarTLSKeys
+	keyFields := []struct {
+		name string
+		dst  **rsa.PrivateKey
+	}{
+		{"CA", &keys.caKey},
+		{"server", &keys.serverKey},
+		{"probe", &keys.probeKey},
+		{"client", &keys.clientKey},
+	}
+	for _, field := range keyFields {
+		key, err := generateSidecarRSAKey()
+		if err != nil {
+			return sidecarTLSKeys{}, fmt.Errorf("generate sidecar TLS %s key: %w", field.name, err)
+		}
+		*field.dst = key
+	}
+	return keys, nil
+}
+
+func createSidecarCACert(caKey *rsa.PrivateKey, notBefore, notAfter time.Time) ([]byte, *x509.Certificate, error) {
 	caSerial, err := newSidecarSerial()
 	if err != nil {
-		return nil, fmt.Errorf("allocate sidecar TLS CA serial: %w", err)
+		return nil, nil, fmt.Errorf("allocate sidecar TLS CA serial: %w", err)
 	}
 	caTmpl := &x509.Certificate{
 		SerialNumber:          caSerial,
@@ -125,77 +166,82 @@ func PrepareSidecarTLSBundle(tempRoot string) (*SidecarTLSBundle, error) {
 	}
 	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
 	if err != nil {
-		return nil, fmt.Errorf("sign sidecar TLS CA certificate: %w", err)
+		return nil, nil, fmt.Errorf("sign sidecar TLS CA certificate: %w", err)
 	}
 	caCert, err := x509.ParseCertificate(caDER)
 	if err != nil {
-		return nil, fmt.Errorf("parse sidecar TLS CA certificate: %w", err)
+		return nil, nil, fmt.Errorf("parse sidecar TLS CA certificate: %w", err)
 	}
+	return caDER, caCert, nil
+}
 
-	clientDER, err := signSidecarLeaf(caCert, caKey, &clientKey.PublicKey, pkix.Name{
+func signSidecarClientCertificates(
+	caCert *x509.Certificate,
+	keys sidecarTLSKeys,
+	notBefore, notAfter time.Time,
+) ([]byte, []byte, error) {
+	clientDER, err := signSidecarLeaf(caCert, keys.caKey, &keys.clientKey.PublicKey, pkix.Name{
 		CommonName:   "sofa-container-nesting-client",
 		Organization: []string{"sofa"},
 	}, notBefore, notAfter, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
 	if err != nil {
-		return nil, fmt.Errorf("sign sidecar TLS client certificate: %w", err)
+		return nil, nil, fmt.Errorf("sign sidecar TLS client certificate: %w", err)
 	}
-	probeDER, err := signSidecarLeaf(caCert, caKey, &probeKey.PublicKey, pkix.Name{
+	probeDER, err := signSidecarLeaf(caCert, keys.caKey, &keys.probeKey.PublicKey, pkix.Name{
 		CommonName:   "sofa-container-nesting-probe",
 		Organization: []string{"sofa"},
 	}, notBefore, notAfter, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
 	if err != nil {
-		return nil, fmt.Errorf("sign sidecar TLS probe certificate: %w", err)
+		return nil, nil, fmt.Errorf("sign sidecar TLS probe certificate: %w", err)
 	}
+	return clientDER, probeDER, nil
+}
 
+func writeSidecarTLSMaterial(
+	serverDir, clientDir string,
+	keys sidecarTLSKeys,
+	caDER, clientDER, probeDER []byte,
+) error {
 	caPEM := encodeSidecarCertificatePEM(caDER)
 	if err := writeAtomicFile(serverDir, sidecarTLSCAFile, 0o644, caPEM); err != nil {
-		return nil, fmt.Errorf("write sidecar TLS CA certificate: %w", err)
+		return fmt.Errorf("write sidecar TLS CA certificate: %w", err)
 	}
 	if err := writeAtomicFile(clientDir, sidecarTLSCAFile, 0o644, caPEM); err != nil {
-		return nil, fmt.Errorf("write container TLS CA certificate: %w", err)
+		return fmt.Errorf("write container TLS CA certificate: %w", err)
 	}
 
-	serverKeyPEM, err := encodeSidecarPrivateKeyPEM(serverKey)
+	serverKeyPEM, err := encodeSidecarPrivateKeyPEM(keys.serverKey)
 	if err != nil {
-		return nil, fmt.Errorf("encode sidecar TLS server key: %w", err)
+		return fmt.Errorf("encode sidecar TLS server key: %w", err)
 	}
 	// Only the sidecar's own UID 0 dockerd reads this key; every other user of the shared
 	// bundle root must be denied by DAC rather than by convention.
 	if err := writeAtomicFile(serverDir, sidecarTLSServerKey, 0o600, serverKeyPEM); err != nil {
-		return nil, fmt.Errorf("write sidecar TLS server key: %w", err)
+		return fmt.Errorf("write sidecar TLS server key: %w", err)
 	}
 
-	probeKeyPEM, err := encodeSidecarPrivateKeyPEM(probeKey)
+	probeKeyPEM, err := encodeSidecarPrivateKeyPEM(keys.probeKey)
 	if err != nil {
-		return nil, fmt.Errorf("encode sidecar TLS probe key: %w", err)
+		return fmt.Errorf("encode sidecar TLS probe key: %w", err)
 	}
 	if err := writeAtomicFile(serverDir, sidecarTLSProbeCert, 0o600, encodeSidecarCertificatePEM(probeDER)); err != nil {
-		return nil, fmt.Errorf("write sidecar TLS probe certificate: %w", err)
+		return fmt.Errorf("write sidecar TLS probe certificate: %w", err)
 	}
 	if err := writeAtomicFile(serverDir, sidecarTLSProbeKey, 0o600, probeKeyPEM); err != nil {
-		return nil, fmt.Errorf("write sidecar TLS probe key: %w", err)
+		return fmt.Errorf("write sidecar TLS probe key: %w", err)
 	}
 
-	clientKeyPEM, err := encodeSidecarPrivateKeyPEM(clientKey)
+	clientKeyPEM, err := encodeSidecarPrivateKeyPEM(keys.clientKey)
 	if err != nil {
-		return nil, fmt.Errorf("encode container TLS client key: %w", err)
+		return fmt.Errorf("encode container TLS client key: %w", err)
 	}
 	if err := writeAtomicFile(clientDir, sidecarTLSClientCert, 0o644, encodeSidecarCertificatePEM(clientDER)); err != nil {
-		return nil, fmt.Errorf("write container TLS client certificate: %w", err)
+		return fmt.Errorf("write container TLS client certificate: %w", err)
 	}
 	if err := writeAtomicFile(clientDir, sidecarTLSClientKey, 0o644, clientKeyPEM); err != nil {
-		return nil, fmt.Errorf("write container TLS client key: %w", err)
+		return fmt.Errorf("write container TLS client key: %w", err)
 	}
-
-	committed = true
-	return &SidecarTLSBundle{
-		OuterHostDir:  outerDir,
-		ServerHostDir: serverDir,
-		ClientHostDir: clientDir,
-		caCert:        caCert,
-		caKey:         caKey,
-		serverPub:     &serverKey.PublicKey,
-	}, nil
+	return nil
 }
 
 // ActivateServerCert signs the pre-generated server key for the observed sidecar IP. It performs

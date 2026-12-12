@@ -154,72 +154,124 @@ func (r *RetryExecutor) RunTurnWithRetryAndWatchdog(
 		contPrompt = defaultContinuationPrompt
 	}
 
-	currentPrompt := prompt
-	modelAttempt := 0
-	stallRecoveries := 0
-	transportReopens := 0
-	currentSession := sess
+	state := turnRetryState{
+		session:            sess,
+		prompt:             prompt,
+		continuationPrompt: contPrompt,
+	}
+	return r.runTurnRetryLoop(ctx, opts, &state)
+}
 
+type turnRetryState struct {
+	session            runtime.Session
+	prompt             string
+	continuationPrompt string
+	modelAttempt       int
+	stallRecoveries    int
+	transportReopens   int
+}
+
+func (r *RetryExecutor) runTurnRetryLoop(
+	ctx context.Context,
+	opts WatchdogTurnOptions,
+	state *turnRetryState,
+) (runtime.TurnSummary, error) {
 	for {
-		summary, stalled, err := r.runSingleTurnWithWatchdog(ctx, currentSession, currentPrompt, opts)
+		summary, stalled, turnErr := r.runSingleTurnWithWatchdog(ctx, state.session, state.prompt, opts)
 		if opts.Gates != nil {
-			opts.Gates.AbortTurnCleanup(stalled || err != nil)
+			opts.Gates.AbortTurnCleanup(stalled || turnErr != nil)
 		}
 		if ctx.Err() != nil {
 			return runtime.TurnSummary{}, ctx.Err()
 		}
-
 		if stalled {
-			// Dual barrier: RunTurn has returned AND we wait for all active host tool callbacks to reach 0.
-			if opts.Gates != nil {
-				if waitErr := opts.Gates.WaitForZeroActiveTools(ctx); waitErr != nil {
-					return runtime.TurnSummary{}, waitErr
-				}
+			terminal, stopErr := r.recoverStalledTurn(ctx, opts, state, turnErr)
+			if terminal {
+				return runtime.TurnSummary{}, stopErr
 			}
-			if stallRecoveries >= r.Policy.LifecycleRetries {
-				if err != nil {
-					return runtime.TurnSummary{}, fmt.Errorf("%w (%d/%d): %w", ErrStallRecoveryExhausted, stallRecoveries, r.Policy.LifecycleRetries, err)
-				}
-				return runtime.TurnSummary{}, fmt.Errorf("%w (%d/%d)", ErrStallRecoveryExhausted, stallRecoveries, r.Policy.LifecycleRetries)
-			}
-			stallRecoveries++
-			resumed, resumeErr := r.resumeWithRetry(ctx, currentSession, opts)
-			if resumeErr != nil {
-				return runtime.TurnSummary{}, fmt.Errorf("resume stalled session: %w", resumeErr)
-			}
-			currentSession = resumed
-			currentPrompt = contPrompt
 			continue
 		}
-
-		if err == nil {
+		if turnErr == nil {
 			return summary, nil
 		}
-
-		if isPermanentError(err) {
-			return runtime.TurnSummary{}, err
+		terminal, stopErr := r.retryTurnFailure(ctx, opts, state, turnErr)
+		if terminal {
+			return runtime.TurnSummary{}, stopErr
 		}
-		if isTransientTransportError(err) && opts.Reopen != nil {
-			if modelAttempt >= r.Policy.ModelCallRetries {
-				return runtime.TurnSummary{}, err
-			}
-			reopened, reopenErr := r.reopenDeadSession(ctx, opts, currentSession, err, &transportReopens)
-			if reopenErr != nil {
-				return runtime.TurnSummary{}, reopenErr
-			}
-			currentSession = reopened
-			modelAttempt++
-			currentPrompt = contPrompt
-			continue
-		}
-		if !r.isModelCallRetryable(err) || modelAttempt >= r.Policy.ModelCallRetries {
-			return runtime.TurnSummary{}, err
-		}
-		if sleepErr := r.sleepBackoff(ctx, modelAttempt); sleepErr != nil {
-			return runtime.TurnSummary{}, sleepErr
-		}
-		modelAttempt++
 	}
+}
+
+func (r *RetryExecutor) recoverStalledTurn(
+	ctx context.Context,
+	opts WatchdogTurnOptions,
+	state *turnRetryState,
+	turnErr error,
+) (bool, error) {
+	// Dual barrier: RunTurn has returned AND all active host tool callbacks have reached 0.
+	if opts.Gates != nil {
+		if waitErr := opts.Gates.WaitForZeroActiveTools(ctx); waitErr != nil {
+			return true, waitErr
+		}
+	}
+	if state.stallRecoveries >= r.Policy.LifecycleRetries {
+		return true, stallRecoveryExhaustedError(state.stallRecoveries, r.Policy.LifecycleRetries, turnErr)
+	}
+	state.stallRecoveries++
+	resumed, err := r.resumeWithRetry(ctx, state.session, opts)
+	if err != nil {
+		return true, fmt.Errorf("resume stalled session: %w", err)
+	}
+	state.session = resumed
+	state.prompt = state.continuationPrompt
+	return false, nil
+}
+
+func stallRecoveryExhaustedError(attempts, limit int, cause error) error {
+	if cause != nil {
+		return fmt.Errorf("%w (%d/%d): %w", ErrStallRecoveryExhausted, attempts, limit, cause)
+	}
+	return fmt.Errorf("%w (%d/%d)", ErrStallRecoveryExhausted, attempts, limit)
+}
+
+func (r *RetryExecutor) retryTurnFailure(
+	ctx context.Context,
+	opts WatchdogTurnOptions,
+	state *turnRetryState,
+	turnErr error,
+) (bool, error) {
+	if isPermanentError(turnErr) {
+		return true, turnErr
+	}
+	if isTransientTransportError(turnErr) && opts.Reopen != nil {
+		return r.reopenTurnAfterTransportFailure(ctx, opts, state, turnErr)
+	}
+	if !r.isModelCallRetryable(turnErr) || state.modelAttempt >= r.Policy.ModelCallRetries {
+		return true, turnErr
+	}
+	if err := r.sleepBackoff(ctx, state.modelAttempt); err != nil {
+		return true, err
+	}
+	state.modelAttempt++
+	return false, nil
+}
+
+func (r *RetryExecutor) reopenTurnAfterTransportFailure(
+	ctx context.Context,
+	opts WatchdogTurnOptions,
+	state *turnRetryState,
+	turnErr error,
+) (bool, error) {
+	if state.modelAttempt >= r.Policy.ModelCallRetries {
+		return true, turnErr
+	}
+	reopened, err := r.reopenDeadSession(ctx, opts, state.session, turnErr, &state.transportReopens)
+	if err != nil {
+		return true, err
+	}
+	state.session = reopened
+	state.modelAttempt++
+	state.prompt = state.continuationPrompt
+	return false, nil
 }
 
 func (r *RetryExecutor) runSingleTurnWithWatchdog(
@@ -260,88 +312,23 @@ func (r *RetryExecutor) runSingleTurnWithWatchdog(
 	turnFinishedCh := make(chan struct{})
 
 	if opts.StallTimeout > 0 {
-		checkInterval := opts.CheckInterval
-		if checkInterval <= 0 {
-			checkInterval = opts.StallTimeout / 4
-			if checkInterval < 5*time.Millisecond {
-				checkInterval = 5 * time.Millisecond
-			}
-			if checkInterval > 100*time.Millisecond {
-				checkInterval = 100 * time.Millisecond
-			}
+		watch := stallWatchdog{
+			ctx:            ctx,
+			sess:           sess,
+			opts:           opts,
+			lastActivity:   &lastActivity,
+			stalled:        &stalled,
+			turnFinished:   &turnFinished,
+			abortMu:        &abortMu,
+			cancelTurn:     cancelTurn,
+			stopWatch:      stopWatch,
+			turnFinishedCh: turnFinishedCh,
+			abortGrace:     abortGrace,
 		}
-
 		watchWg.Add(1)
 		go func() {
 			defer watchWg.Done()
-			ticker := time.NewTicker(checkInterval)
-			defer ticker.Stop()
-
-			for {
-				select {
-				case <-stopWatch:
-					return
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					if opts.Gates != nil && opts.Gates.ActiveHostToolCalls() > 0 {
-						lastActivity.Store(time.Now().UnixNano())
-						continue
-					}
-					lastNs := lastActivity.Load()
-					if opts.Gates != nil {
-						if gateNs := opts.Gates.LastActivity().UnixNano(); gateNs > lastNs {
-							lastNs = gateNs
-						}
-					}
-					if time.Since(time.Unix(0, lastNs)) >= opts.StallTimeout {
-						stallStart := time.Now()
-						abortMu.Lock()
-						if turnFinished.Load() {
-							abortMu.Unlock()
-							return
-						}
-						stalled.Store(true)
-						// Prefer a graceful stop: a healthy plugin flushes its tail on Abort. The RPC
-						// gets at most min(maxAbortTimeout, abortGrace) and what it consumes is charged
-						// to the same post-stall budget, so a blocking Abort cannot extend the watchdog.
-						abortTimeout := maxAbortTimeout
-						if abortGrace < abortTimeout {
-							abortTimeout = abortGrace
-						}
-						abortCtx, cancelAbort := context.WithTimeout(ctx, abortTimeout)
-						_ = sess.Abort(abortCtx)
-						cancelAbort()
-						abortMu.Unlock()
-
-						// Wait out the remainder of the grace window outside abortMu so the turn
-						// goroutine can publish completion.
-						graceLeft := abortGrace - time.Since(stallStart)
-						if graceLeft < 0 {
-							graceLeft = 0
-						}
-						graceTimer := time.NewTimer(graceLeft)
-						select {
-						case <-turnFinishedCh:
-						case <-stopWatch:
-						case <-ctx.Done():
-						case <-graceTimer.C:
-						}
-						graceTimer.Stop()
-
-						// Completion publication and the hard cancel share abortMu, so a turn that
-						// completed at the boundary is never cancelled and a cancelled turn is never
-						// reported as completed.
-						abortMu.Lock()
-						shouldCancel := ctx.Err() == nil && !turnFinished.Load()
-						if shouldCancel {
-							cancelTurn()
-						}
-						abortMu.Unlock()
-						return
-					}
-				}
-			}
+			runStallWatchdog(watch)
 		}()
 	}
 
@@ -364,6 +351,111 @@ func (r *RetryExecutor) runSingleTurnWithWatchdog(
 	watchWg.Wait()
 
 	return res.summary, stalled.Load(), res.err
+}
+
+type stallWatchdog struct {
+	ctx            context.Context
+	sess           runtime.Session
+	opts           WatchdogTurnOptions
+	lastActivity   *atomic.Int64
+	stalled        *atomic.Bool
+	turnFinished   *atomic.Bool
+	abortMu        *sync.Mutex
+	cancelTurn     context.CancelFunc
+	stopWatch      <-chan struct{}
+	turnFinishedCh <-chan struct{}
+	abortGrace     time.Duration
+}
+
+func runStallWatchdog(watch stallWatchdog) {
+	ticker := time.NewTicker(stallWatchdogInterval(watch.opts))
+	defer ticker.Stop()
+	for {
+		select {
+		case <-watch.stopWatch:
+			return
+		case <-watch.ctx.Done():
+			return
+		case <-ticker.C:
+			if watch.handleTick() {
+				return
+			}
+		}
+	}
+}
+
+func stallWatchdogInterval(opts WatchdogTurnOptions) time.Duration {
+	if opts.CheckInterval > 0 {
+		return opts.CheckInterval
+	}
+	interval := opts.StallTimeout / 4
+	if interval < 5*time.Millisecond {
+		return 5 * time.Millisecond
+	}
+	if interval > 100*time.Millisecond {
+		return 100 * time.Millisecond
+	}
+	return interval
+}
+
+func (watch stallWatchdog) handleTick() bool {
+	if watch.opts.Gates != nil && watch.opts.Gates.ActiveHostToolCalls() > 0 {
+		watch.lastActivity.Store(time.Now().UnixNano())
+		return false
+	}
+	lastNs := watch.lastActivity.Load()
+	if watch.opts.Gates != nil {
+		if gateNs := watch.opts.Gates.LastActivity().UnixNano(); gateNs > lastNs {
+			lastNs = gateNs
+		}
+	}
+	if time.Since(time.Unix(0, lastNs)) < watch.opts.StallTimeout {
+		return false
+	}
+	watch.triggerStall()
+	return true
+}
+
+func (watch stallWatchdog) triggerStall() {
+	stallStart := time.Now()
+	watch.abortMu.Lock()
+	if watch.turnFinished.Load() {
+		watch.abortMu.Unlock()
+		return
+	}
+	watch.stalled.Store(true)
+	// Prefer a graceful stop: a healthy plugin flushes its tail on Abort. The RPC gets at most
+	// min(maxAbortTimeout, abortGrace), charged to the same post-stall budget.
+	abortTimeout := maxAbortTimeout
+	if watch.abortGrace < abortTimeout {
+		abortTimeout = watch.abortGrace
+	}
+	abortCtx, cancelAbort := context.WithTimeout(watch.ctx, abortTimeout)
+	_ = watch.sess.Abort(abortCtx)
+	cancelAbort()
+	watch.abortMu.Unlock()
+
+	// Wait outside abortMu so the turn goroutine can publish completion.
+	graceLeft := watch.abortGrace - time.Since(stallStart)
+	if graceLeft < 0 {
+		graceLeft = 0
+	}
+	graceTimer := time.NewTimer(graceLeft)
+	select {
+	case <-watch.turnFinishedCh:
+	case <-watch.stopWatch:
+	case <-watch.ctx.Done():
+	case <-graceTimer.C:
+	}
+	graceTimer.Stop()
+
+	// Completion publication and hard cancel share abortMu: a turn that completed at the boundary
+	// is never cancelled, and a cancelled turn is never reported as completed.
+	watch.abortMu.Lock()
+	if watch.ctx.Err() == nil && !watch.turnFinished.Load() {
+		watch.cancelTurn()
+	}
+	watch.abortMu.Unlock()
 }
 
 // resumeWithRetry reconnects a stalled session, retrying transient resume failures (a dead

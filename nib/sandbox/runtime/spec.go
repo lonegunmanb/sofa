@@ -278,15 +278,10 @@ type VolumeManager interface {
 //     top-level directories (auto-creating missing directories safely) and existing root files;
 //     falls back to /workspace:rw + /workspace/.git:ro for root-level wildcards or missing root files.
 func ComputeWorkspaceMounts(hostWorkspace string, readOnlyWorkspace bool, writablePaths []string) ([]BindMount, error) {
-	if strings.TrimSpace(hostWorkspace) == "" {
-		return nil, errors.New("host workspace directory is required")
-	}
-	absWorkspace, err := filepath.Abs(hostWorkspace)
+	absWorkspace, err := resolveWorkspaceMountRoot(hostWorkspace)
 	if err != nil {
-		return nil, fmt.Errorf("resolve host workspace %q: %w", hostWorkspace, err)
+		return nil, err
 	}
-	absWorkspace = filepath.Clean(absWorkspace)
-
 	normalizedGlobs, err := validateAndNormalizeWritablePaths(writablePaths)
 	if err != nil {
 		return nil, err
@@ -300,32 +295,12 @@ func ComputeWorkspaceMounts(hostWorkspace string, readOnlyWorkspace bool, writab
 		}}, nil
 	}
 
-	gitPath := filepath.Join(absWorkspace, ".git")
-	gitExists := false
-	if _, err := os.Lstat(gitPath); err == nil {
-		gitExists = true
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("inspect workspace .git %q: %w", gitPath, err)
+	gitPath, gitExists, err := inspectWorkspaceGit(absWorkspace)
+	if err != nil {
+		return nil, err
 	}
-
-	rwFullWithGitRO := func() []BindMount {
-		mounts := []BindMount{{
-			Source:   absWorkspace,
-			Target:   DefaultContainerWorkingDir,
-			ReadOnly: false,
-		}}
-		if gitExists {
-			mounts = append(mounts, BindMount{
-				Source:   gitPath,
-				Target:   DefaultContainerWorkingDir + "/.git",
-				ReadOnly: true,
-			})
-		}
-		return mounts
-	}
-
 	if writablePaths == nil {
-		return rwFullWithGitRO(), nil
+		return fullWorkspaceMounts(absWorkspace, gitPath, gitExists), nil
 	}
 	if len(normalizedGlobs) == 0 {
 		return []BindMount{{
@@ -341,59 +316,12 @@ func ComputeWorkspaceMounts(hostWorkspace string, readOnlyWorkspace bool, writab
 	}
 	defer func() { _ = root.Close() }()
 
-	seenTargets := make(map[string]struct{})
-	var subMounts []BindMount
-	addSubMount := func(hostRel, containerTarget string) {
-		if _, dup := seenTargets[containerTarget]; dup {
-			return
-		}
-		seenTargets[containerTarget] = struct{}{}
-		subMounts = append(subMounts, BindMount{
-			Source:   filepath.Join(absWorkspace, filepath.FromSlash(hostRel)),
-			Target:   containerTarget,
-			ReadOnly: false,
-		})
+	subMounts, fallbackFull, err := computeWorkspaceSubMounts(root, absWorkspace, normalizedGlobs)
+	if err != nil {
+		return nil, err
 	}
-
-	for _, pat := range normalizedGlobs {
-		segs := strings.Split(pat, "/")
-		first := segs[0]
-		if first == "." || hasGlobMeta(first) {
-			return rwFullWithGitRO(), nil
-		}
-
-		if len(segs) == 1 {
-			info, err := root.Lstat(first)
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					return rwFullWithGitRO(), nil
-				}
-				return nil, fmt.Errorf("inspect writable root path %q: %w", first, err)
-			}
-			if info.Mode()&os.ModeSymlink != 0 {
-				return nil, fmt.Errorf("writable_paths entry %q must not be a symlink", first)
-			}
-			addSubMount(first, DefaultContainerWorkingDir+"/"+first)
-			continue
-		}
-
-		info, err := root.Lstat(first)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				return nil, fmt.Errorf("inspect writable directory %q: %w", first, err)
-			}
-			if mkErr := root.MkdirAll(first, 0o755); mkErr != nil {
-				return nil, fmt.Errorf("create writable directory %q: %w", first, mkErr)
-			}
-		} else {
-			if info.Mode()&os.ModeSymlink != 0 {
-				return nil, fmt.Errorf("writable_paths directory %q must not be a symlink", first)
-			}
-			if !info.IsDir() {
-				return nil, fmt.Errorf("writable_paths prefix %q exists as a non-directory", first)
-			}
-		}
-		addSubMount(first, DefaultContainerWorkingDir+"/"+first)
+	if fallbackFull {
+		return fullWorkspaceMounts(absWorkspace, gitPath, gitExists), nil
 	}
 
 	mounts := make([]BindMount, 0, 2+len(subMounts))
@@ -411,6 +339,132 @@ func ComputeWorkspaceMounts(hostWorkspace string, readOnlyWorkspace bool, writab
 		})
 	}
 	return mounts, nil
+}
+
+func resolveWorkspaceMountRoot(hostWorkspace string) (string, error) {
+	if strings.TrimSpace(hostWorkspace) == "" {
+		return "", errors.New("host workspace directory is required")
+	}
+	absWorkspace, err := filepath.Abs(hostWorkspace)
+	if err != nil {
+		return "", fmt.Errorf("resolve host workspace %q: %w", hostWorkspace, err)
+	}
+	return filepath.Clean(absWorkspace), nil
+}
+
+func inspectWorkspaceGit(absWorkspace string) (string, bool, error) {
+	gitPath := filepath.Join(absWorkspace, ".git")
+	if _, err := os.Lstat(gitPath); err == nil {
+		return gitPath, true, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", false, fmt.Errorf("inspect workspace .git %q: %w", gitPath, err)
+	}
+	return gitPath, false, nil
+}
+
+func fullWorkspaceMounts(absWorkspace, gitPath string, gitExists bool) []BindMount {
+	mounts := []BindMount{{
+		Source:   absWorkspace,
+		Target:   DefaultContainerWorkingDir,
+		ReadOnly: false,
+	}}
+	if gitExists {
+		mounts = append(mounts, BindMount{
+			Source:   gitPath,
+			Target:   DefaultContainerWorkingDir + "/.git",
+			ReadOnly: true,
+		})
+	}
+	return mounts
+}
+
+type workspaceSubMountBuilder struct {
+	root    *os.Root
+	absRoot string
+	seen    map[string]struct{}
+	mounts  []BindMount
+}
+
+func (b *workspaceSubMountBuilder) add(hostRel string) {
+	target := DefaultContainerWorkingDir + "/" + hostRel
+	if _, dup := b.seen[target]; dup {
+		return
+	}
+	b.seen[target] = struct{}{}
+	b.mounts = append(b.mounts, BindMount{
+		Source:   filepath.Join(b.absRoot, filepath.FromSlash(hostRel)),
+		Target:   target,
+		ReadOnly: false,
+	})
+}
+
+func computeWorkspaceSubMounts(
+	root *os.Root,
+	absWorkspace string,
+	globs []string,
+) ([]BindMount, bool, error) {
+	builder := &workspaceSubMountBuilder{
+		root:    root,
+		absRoot: absWorkspace,
+		seen:    make(map[string]struct{}),
+	}
+	for _, pat := range globs {
+		segs := strings.Split(pat, "/")
+		first := segs[0]
+		if first == "." || hasGlobMeta(first) {
+			return nil, true, nil
+		}
+		if len(segs) == 1 {
+			fallback, err := inspectWritableRootFile(root, first)
+			if err != nil {
+				return nil, false, err
+			}
+			if fallback {
+				return nil, true, nil
+			}
+			builder.add(first)
+			continue
+		}
+		if err := ensureWritableRootDir(root, first); err != nil {
+			return nil, false, err
+		}
+		builder.add(first)
+	}
+	return builder.mounts, false, nil
+}
+
+func inspectWritableRootFile(root *os.Root, first string) (bool, error) {
+	info, err := root.Lstat(first)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
+		return false, fmt.Errorf("inspect writable root path %q: %w", first, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("writable_paths entry %q must not be a symlink", first)
+	}
+	return false, nil
+}
+
+func ensureWritableRootDir(root *os.Root, first string) error {
+	info, err := root.Lstat(first)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("inspect writable directory %q: %w", first, err)
+		}
+		if mkErr := root.MkdirAll(first, 0o755); mkErr != nil {
+			return fmt.Errorf("create writable directory %q: %w", first, mkErr)
+		}
+		return nil
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("writable_paths directory %q must not be a symlink", first)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("writable_paths prefix %q exists as a non-directory", first)
+	}
+	return nil
 }
 
 // BuildRunArgs builds the container CLI `run` argument list while enforcing the zero-secret-env
@@ -441,39 +495,70 @@ func buildRunArgs(layout SessionMountLayout, sidecarName string) ([]string, erro
 // the container join the sidecar network namespace and mount the shared engine/tmp volumes; a
 // non-nil iso attaches it to the dedicated isolated-kernel bridge instead.
 func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso *isolatedNestingAttach) ([]string, error) {
-	if err := layout.Sandbox.Validate(); err != nil {
+	sidecarName = strings.TrimSpace(sidecarName)
+	backend, workDir, workspaceMounts, err := prepareRunArgsContext(layout, sidecarName, iso)
+	if err != nil {
 		return nil, err
 	}
 
-	sidecarName = strings.TrimSpace(sidecarName)
-	if sidecarName != "" {
-		if _, err := validateNestingSpec(layout.Sandbox.ContainerNesting); err != nil {
-			return nil, err
-		}
-		if _, err := validateNestingName(sidecarName, "sidecar"); err != nil {
-			return nil, err
-		}
-		if strings.TrimSpace(layout.ContainerName) == "" {
-			return nil, errors.New("container name is required when attaching to a sidecar")
-		}
+	args := appendRunModeArgs(nil, layout, sidecarName, iso, backend, workDir)
+	args, err = appendNestingEnvironmentArgs(args, layout, sidecarName, iso)
+	if err != nil {
+		return nil, err
 	}
-	if iso != nil {
-		if _, err := validateNestingSpec(layout.Sandbox.ContainerNesting); err != nil {
-			return nil, err
-		}
-		if _, err := validateNestingName(iso.networkName, "network"); err != nil {
-			return nil, err
-		}
-		if _, err := validateNestingName(iso.tmpVol, "temporary volume"); err != nil {
-			return nil, err
-		}
-		sidecarIP := strings.TrimSpace(iso.sidecarIP)
-		if net.ParseIP(sidecarIP) == nil {
-			return nil, fmt.Errorf("isolated nesting sidecar address %q must be an IP address", iso.sidecarIP)
-		}
-		if strings.TrimSpace(iso.tlsClientHostDir) == "" {
-			return nil, errors.New("isolated nesting requires the sidecar TLS client directory")
-		}
+	args, err = appendHandshakeEnvironmentArgs(args, layout.HandshakeEnv)
+	if err != nil {
+		return nil, err
+	}
+	args, err = appendExplicitEnvironmentArgs(args, layout.Env)
+	if err != nil {
+		return nil, err
+	}
+	args = appendSandboxResourceArgs(args, layout.Sandbox.Resources)
+	args = appendContainerLaunchArgs(args, layout, sidecarName, iso)
+	args, err = appendSandboxMountArgs(args, layout.Sandbox.Mounts)
+	if err != nil {
+		return nil, err
+	}
+	args, err = appendSystemMountArgs(args, layout)
+	if err != nil {
+		return nil, err
+	}
+	args, err = appendRoleMountArgs(args, layout.RoleMounts)
+	if err != nil {
+		return nil, err
+	}
+	args, err = appendSidecarVolumeArgs(args, layout, sidecarName, iso)
+	if err != nil {
+		return nil, err
+	}
+	for _, wm := range workspaceMounts {
+		args = append(args, "-v", wm.FlagValue())
+	}
+	deviceArgs, err := deviceRunArgs(layout.AllocatedDevices)
+	if err != nil {
+		return nil, err
+	}
+	args = append(args, deviceArgs...)
+	args = append(args, layout.Sandbox.Image)
+	args = append(args, layout.Args...)
+	return args, nil
+}
+
+func prepareRunArgsContext(
+	layout SessionMountLayout,
+	sidecarName string,
+	iso *isolatedNestingAttach,
+) (ContainerBackend, string, []BindMount, error) {
+	if err := layout.Sandbox.Validate(); err != nil {
+		return ContainerBackend{}, "", nil, err
+	}
+	sidecarName = strings.TrimSpace(sidecarName)
+	if err := validateSidecarAttachment(layout, sidecarName); err != nil {
+		return ContainerBackend{}, "", nil, err
+	}
+	if err := validateIsolatedAttachment(layout.Sandbox.ContainerNesting, iso); err != nil {
+		return ContainerBackend{}, "", nil, err
 	}
 
 	hostOS := strings.TrimSpace(layout.HostOS)
@@ -482,10 +567,10 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 	}
 	backend, err := ResolveSandboxBackend(layout.Sandbox, "")
 	if err != nil {
-		return nil, err
+		return ContainerBackend{}, "", nil, err
 	}
 	if layout.ForAgentSession && RequiresTCPPluginTransport(hostOS, layout.Sandbox.Runtime) && layout.Sandbox.Network == "none" {
-		return nil, fmt.Errorf(
+		return ContainerBackend{}, "", nil, fmt.Errorf(
 			"agent session on host OS %q with runtime %q cannot use sandbox network = \"none\" (loopback port forwarding is required to reach harness plugins)",
 			hostOS, layout.Sandbox.Runtime,
 		)
@@ -493,15 +578,63 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 
 	workDir, err := ResolveContainerWorkDir(layout.WorkingDir)
 	if err != nil {
-		return nil, err
+		return ContainerBackend{}, "", nil, err
 	}
 
 	workspaceMounts, err := ComputeWorkspaceMounts(layout.HostWorkspaceDir, layout.ReadOnlyWorkspace, layout.WritablePaths)
 	if err != nil {
-		return nil, err
+		return ContainerBackend{}, "", nil, err
 	}
+	return backend, workDir, workspaceMounts, nil
+}
 
-	args := []string{"run"}
+func validateSidecarAttachment(layout SessionMountLayout, sidecarName string) error {
+	if sidecarName == "" {
+		return nil
+	}
+	if _, err := validateNestingSpec(layout.Sandbox.ContainerNesting); err != nil {
+		return err
+	}
+	if _, err := validateNestingName(sidecarName, "sidecar"); err != nil {
+		return err
+	}
+	if strings.TrimSpace(layout.ContainerName) == "" {
+		return errors.New("container name is required when attaching to a sidecar")
+	}
+	return nil
+}
+
+func validateIsolatedAttachment(nesting *sandboxspec.ContainerNestingSpec, iso *isolatedNestingAttach) error {
+	if iso == nil {
+		return nil
+	}
+	if _, err := validateNestingSpec(nesting); err != nil {
+		return err
+	}
+	if _, err := validateNestingName(iso.networkName, "network"); err != nil {
+		return err
+	}
+	if _, err := validateNestingName(iso.tmpVol, "temporary volume"); err != nil {
+		return err
+	}
+	if net.ParseIP(strings.TrimSpace(iso.sidecarIP)) == nil {
+		return fmt.Errorf("isolated nesting sidecar address %q must be an IP address", iso.sidecarIP)
+	}
+	if strings.TrimSpace(iso.tlsClientHostDir) == "" {
+		return errors.New("isolated nesting requires the sidecar TLS client directory")
+	}
+	return nil
+}
+
+func appendRunModeArgs(
+	args []string,
+	layout SessionMountLayout,
+	sidecarName string,
+	iso *isolatedNestingAttach,
+	backend ContainerBackend,
+	workDir string,
+) []string {
+	args = append(args, "run")
 	// nerdctl rejects combining -d with --rm ("flags -d and --rm cannot be specified together");
 	// detached containers are already explicitly removed via RemoveContainer on teardown.
 	if !layout.Detached || backend.CLIBin != "nerdctl" {
@@ -542,13 +675,22 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 	if backend.DisablePodmanHTTPProxy {
 		args = append(args, "--http-proxy=false")
 	}
+	return args
+}
 
+func appendNestingEnvironmentArgs(
+	args []string,
+	layout SessionMountLayout,
+	sidecarName string,
+	iso *isolatedNestingAttach,
+) ([]string, error) {
 	// Nested engine plumbing is injected before HandshakeEnv/Env so explicit entries still win.
 	if sidecarName != "" || iso != nil {
 		var envEntries []string
 		if iso != nil {
 			envEntries = isolatedNestingEnvEntries(strings.TrimSpace(iso.sidecarIP))
 		} else {
+			var err error
 			envEntries, err = nestingEnvEntries(layout.Sandbox.ContainerNesting)
 			if err != nil {
 				return nil, err
@@ -558,30 +700,47 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 			args = append(args, "-e", entry)
 		}
 	}
+	return args, nil
+}
 
-	for _, entry := range layout.HandshakeEnv {
+func appendHandshakeEnvironmentArgs(args, entries []string) ([]string, error) {
+	for _, entry := range entries {
 		if err := validateHandshakeEnvEntry(entry); err != nil {
 			return nil, err
 		}
 		args = append(args, "-e", entry)
 	}
+	return args, nil
+}
 
-	for _, entry := range layout.Env {
+func appendExplicitEnvironmentArgs(args, entries []string) ([]string, error) {
+	for _, entry := range entries {
 		if err := validateExplicitEnvEntry(entry); err != nil {
 			return nil, err
 		}
 		args = append(args, "-e", entry)
 	}
+	return args, nil
+}
 
-	if layout.Sandbox.Resources != nil {
-		if layout.Sandbox.Resources.CPUs != "" {
-			args = append(args, "--cpus", layout.Sandbox.Resources.CPUs)
+func appendSandboxResourceArgs(args []string, resources *sandboxspec.ResourcesSpec) []string {
+	if resources != nil {
+		if resources.CPUs != "" {
+			args = append(args, "--cpus", resources.CPUs)
 		}
-		if layout.Sandbox.Resources.Memory != "" {
-			args = append(args, "--memory", layout.Sandbox.Resources.Memory)
+		if resources.Memory != "" {
+			args = append(args, "--memory", resources.Memory)
 		}
 	}
+	return args
+}
 
+func appendContainerLaunchArgs(
+	args []string,
+	layout SessionMountLayout,
+	sidecarName string,
+	iso *isolatedNestingAttach,
+) []string {
 	if name := strings.TrimSpace(layout.ContainerName); name != "" {
 		args = append(args, "--name", name)
 	}
@@ -599,8 +758,11 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 	if ep := strings.TrimSpace(layout.Entrypoint); ep != "" {
 		args = append(args, "--entrypoint", ep)
 	}
+	return args
+}
 
-	for _, m := range layout.Sandbox.Mounts {
+func appendSandboxMountArgs(args []string, mounts []sandboxspec.MountSpec) ([]string, error) {
+	for _, m := range mounts {
 		absSource, err := filepath.Abs(m.Source)
 		if err != nil {
 			return nil, fmt.Errorf("resolve sandbox mount source %q: %w", m.Source, err)
@@ -611,7 +773,10 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 			ReadOnly: true,
 		}.FlagValue())
 	}
+	return args, nil
+}
 
+func appendSystemMountArgs(args []string, layout SessionMountLayout) ([]string, error) {
 	appendSystemMount := func(hostDir, target string, readOnly bool) error {
 		trimmed := strings.TrimSpace(hostDir)
 		if trimmed == "" {
@@ -651,10 +816,13 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 			return nil, err
 		}
 	}
+	return args, nil
+}
 
+func appendRoleMountArgs(args []string, mounts []BindMount) ([]string, error) {
 	// Role mounts carry the shared node container's work+qc trees; they must precede the
 	// workspace mounts so /workspace/.git:ro stays last.
-	for _, rm := range layout.RoleMounts {
+	for _, rm := range mounts {
 		if strings.TrimSpace(rm.Source) == "" {
 			return nil, fmt.Errorf("role mount source for %s is required", rm.Target)
 		}
@@ -668,7 +836,15 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 			ReadOnly: rm.ReadOnly,
 		}.FlagValue())
 	}
+	return args, nil
+}
 
+func appendSidecarVolumeArgs(
+	args []string,
+	layout SessionMountLayout,
+	sidecarName string,
+	iso *isolatedNestingAttach,
+) ([]string, error) {
 	// Shared socket/tmp volumes must precede the workspace mounts so /workspace/.git:ro stays last.
 	if sidecarName != "" {
 		sockVol, tmpVol := nestingVolumeNames(layout.ContainerName)
@@ -688,20 +864,6 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 			"-v", BindMount{Source: iso.tmpVol, Target: "/tmp", ReadOnly: false}.FlagValue(),
 		)
 	}
-
-	// Workspace mounts go last so /workspace/.git:ro is always the final protective mount.
-	for _, wm := range workspaceMounts {
-		args = append(args, "-v", wm.FlagValue())
-	}
-
-	deviceArgs, err := deviceRunArgs(layout.AllocatedDevices)
-	if err != nil {
-		return nil, err
-	}
-	args = append(args, deviceArgs...)
-
-	args = append(args, layout.Sandbox.Image)
-	args = append(args, layout.Args...)
 	return args, nil
 }
 

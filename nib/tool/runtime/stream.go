@@ -157,36 +157,39 @@ func (s *redactingLineStreamer) Write(p []byte) (int, error) {
 	}
 	s.buf = append(s.buf, p...)
 
-	var batch strings.Builder
-	flushBatch := func() {
-		if batch.Len() == 0 {
-			return
-		}
-		s.budget.Emit(batch.String())
-		batch.Reset()
-	}
+	var batch redactedLineBatch
+	batch.budget = s.budget
+	s.flushCompleteLines(&batch)
+	s.flushOversizedOutput(&batch)
+	batch.flush()
+	return len(p), nil
+}
 
+type redactedLineBatch struct {
+	builder strings.Builder
+	budget  *streamBudget
+}
+
+func (b *redactedLineBatch) add(line string) {
+	if b.builder.Len() > 0 && b.builder.Len()+len(line) > MaxStreamLineBytes {
+		b.flush()
+	}
+	b.builder.WriteString(line)
+}
+
+func (b *redactedLineBatch) flush() {
+	if b.builder.Len() == 0 {
+		return
+	}
+	b.budget.Emit(b.builder.String())
+	b.builder.Reset()
+}
+
+func (s *redactingLineStreamer) flushCompleteLines(batch *redactedLineBatch) {
 	for {
-		lineEnd := -1
-		waitForMore := false
-		for i := 0; i < len(s.buf); i++ {
-			switch s.buf[i] {
-			case '\n':
-				lineEnd = i
-			case '\r':
-				if i == len(s.buf)-1 {
-					// A trailing CR may still be the first half of CRLF; wait for the next write.
-					waitForMore = true
-				} else {
-					lineEnd = i
-				}
-			}
-			if lineEnd >= 0 || waitForMore {
-				break
-			}
-		}
+		lineEnd := findLineEnd(s.buf)
 		if lineEnd < 0 {
-			break
+			return
 		}
 		consumed := lineEnd + 1
 		if s.buf[lineEnd] == '\r' && consumed < len(s.buf) && s.buf[consumed] == '\n' {
@@ -194,17 +197,33 @@ func (s *redactingLineStreamer) Write(p []byte) (int, error) {
 		}
 		line := s.scrub(s.buf[:lineEnd]) + "\n"
 		s.buf = append(s.buf[:0], s.buf[consumed:]...)
-		if batch.Len() > 0 && batch.Len()+len(line) > MaxStreamLineBytes {
-			flushBatch()
-		}
-		batch.WriteString(line)
+		batch.add(line)
 	}
+}
 
+// findLineEnd locates a complete line terminator. A trailing CR is inconclusive because it may
+// still be the first half of CRLF, so it waits for the next write.
+func findLineEnd(buffer []byte) int {
+	for index, current := range buffer {
+		if current == '\n' {
+			return index
+		}
+		if current == '\r' {
+			if index == len(buffer)-1 {
+				return -1
+			}
+			return index
+		}
+	}
+	return -1
+}
+
+func (s *redactingLineStreamer) flushOversizedOutput(batch *redactedLineBatch) {
 	// Output with no line terminator at all must still stream: force a chunk once enough bytes
 	// have accumulated, holding the window that a split secret could still complete.
 	holdback := s.holdback()
 	for len(s.buf) >= MaxStreamLineBytes+holdback {
-		flushBatch()
+		batch.flush()
 		window := s.buf
 		if limit := MaxStreamLineBytes + holdback; len(window) > limit {
 			window = window[:limit]
@@ -216,13 +235,10 @@ func (s *redactingLineStreamer) Write(p []byte) (int, error) {
 		}
 		next := append(remaining, tail...)
 		if len(next) >= len(s.buf) {
-			break
+			return
 		}
 		s.buf = next
 	}
-
-	flushBatch()
-	return len(p), nil
 }
 
 // Flush emits whatever is still buffered as a final line.

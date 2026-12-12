@@ -189,43 +189,58 @@ func inspectDeclarations(file *ast.File) (map[string]*ast.TypeSpec, map[string]b
 	for _, declaration := range file.Decls {
 		switch decl := declaration.(type) {
 		case *ast.FuncDecl:
-			if decl.Recv == nil {
-				if decl.Name.Name == "main" {
-					return nil, nil, fmt.Errorf("main function is not allowed")
-				}
-				continue
-			}
-			recvName := receiverTypeName(decl.Recv)
-			if isWireMethod(decl.Name.Name) && recvName != "" {
-				if recvName == "Issue" || recvName == "ToolResponse" {
-					return nil, nil, fmt.Errorf("%s: custom JSON or text methods are not supported", recvName)
-				}
-				wireMethods[recvName] = true
+			if err := inspectFuncDeclaration(decl, wireMethods); err != nil {
+				return nil, nil, err
 			}
 		case *ast.GenDecl:
-			if decl.Tok != token.TYPE {
-				continue
-			}
-			for _, spec := range decl.Specs {
-				typeSpec, ok := spec.(*ast.TypeSpec)
-				if !ok {
-					continue
-				}
-				name := typeSpec.Name.Name
-				if types.Universe.Lookup(name) != nil {
-					return nil, nil, fmt.Errorf("cannot redeclare predeclared Go identifier %s", name)
-				}
-				if name == "Issue" || name == "ToolResponse" {
-					return nil, nil, fmt.Errorf("type %s is reserved by go_tool wrapper", name)
-				}
-				if _, exists := typeDecls[name]; exists {
-					return nil, nil, fmt.Errorf("duplicate type declaration %s", name)
-				}
-				typeDecls[name] = typeSpec
+			if err := inspectTypeDeclaration(decl, typeDecls); err != nil {
+				return nil, nil, err
 			}
 		}
 	}
 	return typeDecls, wireMethods, nil
+}
+
+func inspectFuncDeclaration(declaration *ast.FuncDecl, wireMethods map[string]bool) error {
+	if declaration.Recv == nil {
+		if declaration.Name.Name == "main" {
+			return fmt.Errorf("main function is not allowed")
+		}
+		return nil
+	}
+	recvName := receiverTypeName(declaration.Recv)
+	if !isWireMethod(declaration.Name.Name) || recvName == "" {
+		return nil
+	}
+	if recvName == "Issue" || recvName == "ToolResponse" {
+		return fmt.Errorf("%s: custom JSON or text methods are not supported", recvName)
+	}
+	wireMethods[recvName] = true
+	return nil
+}
+
+func inspectTypeDeclaration(declaration *ast.GenDecl, typeDecls map[string]*ast.TypeSpec) error {
+	if declaration.Tok != token.TYPE {
+		return nil
+	}
+	for _, spec := range declaration.Specs {
+		typeSpec, ok := spec.(*ast.TypeSpec)
+		if !ok {
+			continue
+		}
+		name := typeSpec.Name.Name
+		if types.Universe.Lookup(name) != nil {
+			return fmt.Errorf("cannot redeclare predeclared Go identifier %s", name)
+		}
+		if name == "Issue" || name == "ToolResponse" {
+			return fmt.Errorf("type %s is reserved by go_tool wrapper", name)
+		}
+		if _, exists := typeDecls[name]; exists {
+			return fmt.Errorf("duplicate type declaration %s", name)
+		}
+		typeDecls[name] = typeSpec
+	}
+	return nil
 }
 
 func receiverTypeName(recv *ast.FieldList) string {
@@ -517,52 +532,60 @@ func (m astTypeMapper) mapExpr(expr ast.Expr, path string, jsonPath []string) (c
 	case *ast.SelectorExpr:
 		return cty.NilType, fmt.Errorf("%s: imported named Go types are not supported", path)
 	case *ast.ArrayType:
-		if typed.Len == nil {
-			if isByteTypeExpr(m.typeDecls, typed.Elt, make(map[string]bool)) {
-				return cty.NilType, fmt.Errorf("%s: []byte has JSON string semantics and is not supported", path)
-			}
-			elemType, err := m.mapExpr(typed.Elt, path+"[]", appendJSONPath(jsonPath, "[]"))
-			if err != nil {
-				return cty.NilType, err
-			}
-			return cty.List(elemType), nil
-		}
-		length, ok := arrayLen(typed.Len)
-		if !ok {
-			return cty.NilType, fmt.Errorf("%s: array length must be a non-negative integer literal", path)
-		}
-		elemType, err := m.mapExpr(typed.Elt, path+"[]", appendJSONPath(jsonPath, "[]"))
-		if err != nil {
-			return cty.NilType, err
-		}
-		elements := make([]cty.Type, length)
-		for index := range elements {
-			elements[index] = elemType
-		}
-		return cty.Tuple(elements), nil
+		return m.mapArrayType(typed, path, jsonPath)
 	case *ast.MapType:
-		if usesDefinedType(m.typeDecls, typed.Key, "Quote", make(map[string]bool)) {
-			return cty.NilType, fmt.Errorf("%s: Quote type is not allowed as map key", path)
-		}
-		keyMapper := m
-		keyMapper.quotePaths = nil
-		keyType, err := keyMapper.mapExpr(typed.Key, path+".<key>", appendJSONPath(jsonPath, "*"))
-		if err != nil {
-			return cty.NilType, err
-		}
-		if !keyType.Equals(cty.String) {
-			return cty.NilType, fmt.Errorf("%s: map keys must be strings", path)
-		}
-		elemType, err := m.mapExpr(typed.Value, path+".*", appendJSONPath(jsonPath, "*"))
-		if err != nil {
-			return cty.NilType, err
-		}
-		return cty.Map(elemType), nil
+		return m.mapMapType(typed, path, jsonPath)
 	case *ast.StructType:
 		return m.mapStruct(typed, path, jsonPath)
 	default:
 		return cty.NilType, fmt.Errorf("%s: unsupported Go type %T", path, expr)
 	}
+}
+
+func (m astTypeMapper) mapArrayType(arrayType *ast.ArrayType, path string, jsonPath []string) (cty.Type, error) {
+	if arrayType.Len == nil {
+		if isByteTypeExpr(m.typeDecls, arrayType.Elt, make(map[string]bool)) {
+			return cty.NilType, fmt.Errorf("%s: []byte has JSON string semantics and is not supported", path)
+		}
+		elemType, err := m.mapExpr(arrayType.Elt, path+"[]", appendJSONPath(jsonPath, "[]"))
+		if err != nil {
+			return cty.NilType, err
+		}
+		return cty.List(elemType), nil
+	}
+	length, ok := arrayLen(arrayType.Len)
+	if !ok {
+		return cty.NilType, fmt.Errorf("%s: array length must be a non-negative integer literal", path)
+	}
+	elemType, err := m.mapExpr(arrayType.Elt, path+"[]", appendJSONPath(jsonPath, "[]"))
+	if err != nil {
+		return cty.NilType, err
+	}
+	elements := make([]cty.Type, length)
+	for index := range elements {
+		elements[index] = elemType
+	}
+	return cty.Tuple(elements), nil
+}
+
+func (m astTypeMapper) mapMapType(mapType *ast.MapType, path string, jsonPath []string) (cty.Type, error) {
+	if usesDefinedType(m.typeDecls, mapType.Key, "Quote", make(map[string]bool)) {
+		return cty.NilType, fmt.Errorf("%s: Quote type is not allowed as map key", path)
+	}
+	keyMapper := m
+	keyMapper.quotePaths = nil
+	keyType, err := keyMapper.mapExpr(mapType.Key, path+".<key>", appendJSONPath(jsonPath, "*"))
+	if err != nil {
+		return cty.NilType, err
+	}
+	if !keyType.Equals(cty.String) {
+		return cty.NilType, fmt.Errorf("%s: map keys must be strings", path)
+	}
+	elemType, err := m.mapExpr(mapType.Value, path+".*", appendJSONPath(jsonPath, "*"))
+	if err != nil {
+		return cty.NilType, err
+	}
+	return cty.Map(elemType), nil
 }
 
 func (m astTypeMapper) mapStruct(structType *ast.StructType, path string, jsonPath []string) (cty.Type, error) {
@@ -576,44 +599,81 @@ func (m astTypeMapper) mapStruct(structType *ast.StructType, path string, jsonPa
 		if len(field.Names) == 0 {
 			return cty.NilType, fmt.Errorf("%s.%s: fields must be exported and non-embedded", path, embeddedFieldLabel(field.Type))
 		}
-		tagString := ""
-		if field.Tag != nil {
-			unquoted, err := strconv.Unquote(field.Tag.Value)
-			if err != nil {
-				return cty.NilType, fmt.Errorf("%s: invalid struct tag: %w", path, err)
-			}
-			tagString = unquoted
+		tagString, err := structFieldTag(field, path)
+		if err != nil {
+			return cty.NilType, err
 		}
-		for _, ident := range field.Names {
-			if !ast.IsExported(ident.Name) {
-				return cty.NilType, fmt.Errorf("%s.%s: fields must be exported and non-embedded", path, ident.Name)
-			}
-			name, omitted, omitempty, err := jsonField(ident.Name, tagString, path)
-			if err != nil {
-				return cty.NilType, err
-			}
-			if omitted {
-				continue
-			}
-			fieldExpr := unwrapParens(field.Type)
-			if star, ok := fieldExpr.(*ast.StarExpr); ok {
-				fieldExpr = star.X
-				omitempty = true
-			}
-			if _, exists := attributes[name]; exists {
-				return cty.NilType, fmt.Errorf("%s: duplicate JSON field %q", path, name)
-			}
-			mapped, err := m.mapExpr(fieldExpr, path+"."+name, appendJSONPath(jsonPath, name))
-			if err != nil {
-				return cty.NilType, err
-			}
-			attributes[name] = mapped
-			if omitempty {
-				optional = append(optional, name)
-			}
+		optional, err = m.mapStructField(field, tagString, path, jsonPath, attributes, optional)
+		if err != nil {
+			return cty.NilType, err
 		}
 	}
 	return cty.ObjectWithOptionalAttrs(attributes, optional), nil
+}
+
+func structFieldTag(field *ast.Field, path string) (string, error) {
+	if field.Tag == nil {
+		return "", nil
+	}
+	unquoted, err := strconv.Unquote(field.Tag.Value)
+	if err != nil {
+		return "", fmt.Errorf("%s: invalid struct tag: %w", path, err)
+	}
+	return unquoted, nil
+}
+
+func (m astTypeMapper) mapStructField(
+	field *ast.Field,
+	tagString string,
+	path string,
+	jsonPath []string,
+	attributes map[string]cty.Type,
+	optional []string,
+) ([]string, error) {
+	for _, ident := range field.Names {
+		name, mapped, omitted, omitempty, err := m.mapStructFieldName(ident, field.Type, tagString, path, jsonPath, attributes)
+		if err != nil {
+			return nil, err
+		}
+		if omitted {
+			continue
+		}
+		attributes[name] = mapped
+		if omitempty {
+			optional = append(optional, name)
+		}
+	}
+	return optional, nil
+}
+
+func (m astTypeMapper) mapStructFieldName(
+	ident *ast.Ident,
+	fieldType ast.Expr,
+	tagString string,
+	path string,
+	jsonPath []string,
+	attributes map[string]cty.Type,
+) (string, cty.Type, bool, bool, error) {
+	if !ast.IsExported(ident.Name) {
+		return "", cty.NilType, false, false, fmt.Errorf("%s.%s: fields must be exported and non-embedded", path, ident.Name)
+	}
+	name, omitted, omitempty, err := jsonField(ident.Name, tagString, path)
+	if err != nil || omitted {
+		return name, cty.NilType, omitted, omitempty, err
+	}
+	fieldExpr := unwrapParens(fieldType)
+	if star, ok := fieldExpr.(*ast.StarExpr); ok {
+		fieldExpr = star.X
+		omitempty = true
+	}
+	if _, exists := attributes[name]; exists {
+		return name, cty.NilType, false, omitempty, fmt.Errorf("%s: duplicate JSON field %q", path, name)
+	}
+	mapped, err := m.mapExpr(fieldExpr, path+"."+name, appendJSONPath(jsonPath, name))
+	if err != nil {
+		return name, cty.NilType, false, omitempty, err
+	}
+	return name, mapped, false, omitempty, nil
 }
 
 func embeddedFieldLabel(expr ast.Expr) string {

@@ -420,25 +420,55 @@ type WorkerDaemon struct {
 
 // New validates opts and constructs a WorkerDaemon.
 func New(opts Options) (*WorkerDaemon, error) {
-	pid := strings.TrimSpace(opts.ProcessID)
-	if pid == "" {
-		pid = uuid.NewString()
+	opts, defaults := normalizeWorkerOptions(opts)
+	if opts.SidecarManager == nil {
+		opts.SidecarManager = NewSidecarManager(SidecarManagerOptions{
+			PubSub:     opts.PubSub,
+			PubSubName: defaults.pubsubName,
+			Opener:     opts.SidecarOpener,
+		})
 	}
 
-	prefix := opts.AppIDPrefix
-	if prefix == "" {
-		prefix = "sofa-worker-"
-	}
+	stopCtx, stopCancel := context.WithCancel(context.Background())
+	return &WorkerDaemon{
+		opts:                 opts,
+		pubsubName:           defaults.pubsubName,
+		eventsTopic:          defaults.topic,
+		maxLogBufferBytes:    defaults.maxLogBufferBytes,
+		logMetadataBytes:     defaults.logMetadataBytes,
+		logFlushInterval:     defaults.logFlushInterval,
+		heartbeatInterval:    defaults.heartbeatInterval,
+		deviceHealthInterval: defaults.deviceHealthInterval,
+		devices:              devicehealth.Clone(opts.Devices),
+		currentTaints:        slices.Clone(opts.InitialTaints),
+		processID:            defaults.processID,
+		appID:                defaults.appID,
+		generation:           1,
+		generationCh:         make(chan struct{}),
+		nodeTasks:            make(map[string]activeTask),
+		mergeTasks:           make(map[string]activeTask),
+		liveTasks:            make(map[uint64]liveRunTask),
+		liveTaskCh:           make(chan struct{}),
+		stopCtx:              stopCtx,
+		stopCancel:           stopCancel,
+		bundleLocks:          make(map[string]*sync.Mutex),
+	}, nil
+}
 
-	appID := strings.TrimSpace(opts.AppID)
-	if appID == "" {
-		if strings.TrimSpace(opts.FixedAppID) != "" {
-			appID = strings.TrimSpace(opts.FixedAppID)
-		} else {
-			appID = prefix + pid
-		}
-	}
+type workerOptionDefaults struct {
+	processID            string
+	appID                string
+	heartbeatInterval    time.Duration
+	deviceHealthInterval time.Duration
+	maxLogBufferBytes    int64
+	logMetadataBytes     int64
+	logFlushInterval     time.Duration
+	pubsubName           string
+	topic                string
+}
 
+func normalizeWorkerOptions(opts Options) (Options, workerOptionDefaults) {
+	pid, appID, prefix := normalizeWorkerIdentity(opts)
 	maxConc := opts.MaxConcurrency
 	if maxConc <= 0 {
 		if opts.DevMode {
@@ -494,38 +524,39 @@ func New(opts Options) (*WorkerDaemon, error) {
 	if topic == "" {
 		topic = EventsTopic
 	}
-	if opts.SidecarManager == nil {
-		opts.SidecarManager = NewSidecarManager(SidecarManagerOptions{
-			PubSub:     opts.PubSub,
-			PubSubName: pubsubName,
-			Opener:     opts.SidecarOpener,
-		})
-	}
-
-	stopCtx, stopCancel := context.WithCancel(context.Background())
-	return &WorkerDaemon{
-		opts:                 opts,
-		pubsubName:           pubsubName,
-		eventsTopic:          topic,
+	return opts, workerOptionDefaults{
+		processID:            pid,
+		appID:                appID,
+		heartbeatInterval:    hb,
+		deviceHealthInterval: deviceHealth,
 		maxLogBufferBytes:    maxBuf,
 		logMetadataBytes:     metadataBuf,
 		logFlushInterval:     flushInterval,
-		heartbeatInterval:    hb,
-		deviceHealthInterval: deviceHealth,
-		devices:              devicehealth.Clone(opts.Devices),
-		currentTaints:        slices.Clone(opts.InitialTaints),
-		processID:            pid,
-		appID:                appID,
-		generation:           1,
-		generationCh:         make(chan struct{}),
-		nodeTasks:            make(map[string]activeTask),
-		mergeTasks:           make(map[string]activeTask),
-		liveTasks:            make(map[uint64]liveRunTask),
-		liveTaskCh:           make(chan struct{}),
-		stopCtx:              stopCtx,
-		stopCancel:           stopCancel,
-		bundleLocks:          make(map[string]*sync.Mutex),
-	}, nil
+		pubsubName:           pubsubName,
+		topic:                topic,
+	}
+}
+
+func normalizeWorkerIdentity(opts Options) (string, string, string) {
+	pid := strings.TrimSpace(opts.ProcessID)
+	if pid == "" {
+		pid = uuid.NewString()
+	}
+
+	prefix := opts.AppIDPrefix
+	if prefix == "" {
+		prefix = "sofa-worker-"
+	}
+
+	appID := strings.TrimSpace(opts.AppID)
+	if appID == "" {
+		if strings.TrimSpace(opts.FixedAppID) != "" {
+			appID = strings.TrimSpace(opts.FixedAppID)
+		} else {
+			appID = prefix + pid
+		}
+	}
+	return pid, appID, prefix
 }
 
 // Devices returns a copy of the latest GPU snapshot reported to the registry.
@@ -1000,64 +1031,96 @@ func (d *WorkerDaemon) runNodeTask(
 	})
 	defer pipeline.FlushAndClose()
 
-	var (
-		outcome NodeOutcome
-		execErr error
-	)
+	outcome, execErr := d.executeNodeTask(ctx, req, taskStore, taskStoreErr, redactor, liveSessions, pauseFlag, pipeline)
+	outcome, execErr = finalizeNodeTaskOutcome(pipeline, logKey, outcome, execErr)
+	scrubNodeTaskOutcome(redactor, &outcome)
 
-	var (
-		bundleInfo extractedBundle
-		bundleErr  = taskStoreErr
-	)
-	if bundleErr == nil {
-		bundleInfo, bundleErr = d.ensureRunBundleExtracted(ctx, taskStore, req.RunID, req.PlanBlobKey, req.PlanSHA256)
+	if !d.isGenerationCurrent(generation) {
+		// Daemon was self-fenced as DEAD; do not report stale outcomes or touch leases.
+		return
 	}
-	if bundleErr == nil {
-		bundleErr = validateBundlePath(req.BundlePath)
-	}
-	bundleDir := bundleInfo.ExtractDir
+
+	d.reportNodeTaskOutcome(generation, req, processID, abortedFlag, outcome, execErr, redactor)
+}
+
+func (d *WorkerDaemon) executeNodeTask(
+	ctx context.Context,
+	req StartNodeRequest,
+	taskStore blob.Store,
+	taskStoreErr error,
+	redactor *redact.Redactor,
+	liveSessions *LiveSessionRegistry,
+	pauseFlag *atomic.Bool,
+	pipeline *nodeLogPipeline,
+) (NodeOutcome, error) {
+	bundleInfo, bundleErr := d.loadTaskBundle(ctx, taskStore, taskStoreErr, req.RunID, req.PlanBlobKey, req.PlanSHA256, req.BundlePath)
 	if bundleErr != nil {
-		outcome = NodeOutcome{
-			Status:        StatusFailed,
-			FailureReason: bundleErr.Error(),
-		}
-		execErr = bundleErr
-	} else {
-		isolatedLookup := makeIsolatedLookupEnv(req.ResolvedEnv)
-		lockFile := req.PluginResolve.LockFile
-		if strings.TrimSpace(req.PlanBlobKey) != "" {
-			lockFile = bundleInfo.PluginLock
-		}
-		execEnv := ExecutionEnv{
-			RunID:             req.RunID,
-			NodeAddr:          req.NodeAddr,
-			Epoch:             req.Epoch,
-			BlobStore:         taskStore,
-			Redactor:          redactor,
-			GitAdapter:        d.opts.GitAdapter,
-			SandboxEngine:     d.opts.SandboxEngine,
-			HostEngineFor:     d.actionHostEngine,
-			ContainerFor:      d.actionContainerRunner,
-			LookupEnv:         isolatedLookup,
-			BundleDir:         bundleDir,
-			TempRoot:          strings.TrimSpace(d.opts.TempDir),
-			HostOS:            runtime.GOOS,
-			PluginDir:         strings.TrimSpace(d.opts.PluginDir),
-			PluginLockFile:    lockFile,
-			AllowHost:         d.hostSandboxAllowed(),
-			GitHubAPIBase:     d.opts.ActionGitHubAPIBase,
-			HTTPClient:        d.opts.ActionHTTPClient,
-			RegisterProtected: d.opts.ActionRegisterProtected,
-			OnEvent: func(ev harnessruntime.Event) {
-				pipeline.Emit(ev)
-			},
-			LiveSessions:   liveSessions,
-			PauseRequested: pauseFlag.Load,
-		}
-
-		execCtx := WithSecretRedactor(WithTaskBlobStore(ctx, taskStore), redactor)
-		outcome, execErr = d.opts.NodeExecutor.ExecuteNode(execCtx, req, execEnv)
+		return NodeOutcome{Status: StatusFailed, FailureReason: bundleErr.Error()}, bundleErr
 	}
+	execEnv := d.buildNodeExecutionEnv(req, bundleInfo, taskStore, redactor, liveSessions, pauseFlag, pipeline)
+	execCtx := WithSecretRedactor(WithTaskBlobStore(ctx, taskStore), redactor)
+	return d.opts.NodeExecutor.ExecuteNode(execCtx, req, execEnv)
+}
+
+func (d *WorkerDaemon) buildNodeExecutionEnv(
+	req StartNodeRequest,
+	bundleInfo extractedBundle,
+	taskStore blob.Store,
+	redactor *redact.Redactor,
+	liveSessions *LiveSessionRegistry,
+	pauseFlag *atomic.Bool,
+	pipeline *nodeLogPipeline,
+) ExecutionEnv {
+	lockFile := req.PluginResolve.LockFile
+	if strings.TrimSpace(req.PlanBlobKey) != "" {
+		lockFile = bundleInfo.PluginLock
+	}
+	return ExecutionEnv{
+		RunID:             req.RunID,
+		NodeAddr:          req.NodeAddr,
+		Epoch:             req.Epoch,
+		BlobStore:         taskStore,
+		Redactor:          redactor,
+		GitAdapter:        d.opts.GitAdapter,
+		SandboxEngine:     d.opts.SandboxEngine,
+		HostEngineFor:     d.actionHostEngine,
+		ContainerFor:      d.actionContainerRunner,
+		LookupEnv:         makeIsolatedLookupEnv(req.ResolvedEnv),
+		BundleDir:         bundleInfo.ExtractDir,
+		TempRoot:          strings.TrimSpace(d.opts.TempDir),
+		HostOS:            runtime.GOOS,
+		PluginDir:         strings.TrimSpace(d.opts.PluginDir),
+		PluginLockFile:    lockFile,
+		AllowHost:         d.hostSandboxAllowed(),
+		GitHubAPIBase:     d.opts.ActionGitHubAPIBase,
+		HTTPClient:        d.opts.ActionHTTPClient,
+		RegisterProtected: d.opts.ActionRegisterProtected,
+		OnEvent: func(ev harnessruntime.Event) {
+			pipeline.Emit(ev)
+		},
+		LiveSessions:   liveSessions,
+		PauseRequested: pauseFlag.Load,
+	}
+}
+
+func (d *WorkerDaemon) loadTaskBundle(
+	ctx context.Context,
+	taskStore blob.Store,
+	initialErr error,
+	runID, planBlobKey, planSHA256, bundlePath string,
+) (extractedBundle, error) {
+	bundleInfo := extractedBundle{}
+	bundleErr := initialErr
+	if bundleErr == nil {
+		bundleInfo, bundleErr = d.ensureRunBundleExtracted(ctx, taskStore, runID, planBlobKey, planSHA256)
+	}
+	if bundleErr == nil {
+		bundleErr = validateBundlePath(bundlePath)
+	}
+	return bundleInfo, bundleErr
+}
+
+func finalizeNodeTaskOutcome(pipeline *nodeLogPipeline, logKey string, outcome NodeOutcome, execErr error) (NodeOutcome, error) {
 	pipeline.FlushAndClose()
 	if uploadErr := pipeline.UploadError(); uploadErr != nil {
 		// Losing the log archive must be observable; it never falls back to the global store.
@@ -1067,7 +1130,10 @@ func (d *WorkerDaemon) runNodeTask(
 		}
 		execErr = errors.Join(execErr, fmt.Errorf("daemon: archive node log %q: %w", logKey, uploadErr))
 	}
+	return outcome, execErr
+}
 
+func scrubNodeTaskOutcome(redactor *redact.Redactor, outcome *NodeOutcome) {
 	outcome.FailureReason = redactor.Scrub(outcome.FailureReason)
 	outcome.FallbackReason = redactor.Scrub(outcome.FallbackReason)
 	outcome.PauseReason = redactor.Scrub(outcome.PauseReason)
@@ -1075,35 +1141,39 @@ func (d *WorkerDaemon) runNodeTask(
 	// A decision question is persisted into a DecisionCard and the node conversation, so it must be
 	// scrubbed before the report leaves the daemon.
 	outcome.DecisionRequest = scrubDecisionRequest(redactor, outcome.DecisionRequest)
+}
 
-	if !d.isGenerationCurrent(generation) {
-		// Daemon was self-fenced as DEAD; do not report stale outcomes or touch leases.
+func (d *WorkerDaemon) reportNodeTaskOutcome(
+	generation uint64,
+	req StartNodeRequest,
+	processID string,
+	abortedFlag *atomic.Bool,
+	outcome NodeOutcome,
+	execErr error,
+	redactor *redact.Redactor,
+) {
+	if d.opts.NodeReporter == nil {
+		d.releaseSlotBestEffort(req.LeaseID, req.LeaseKey)
 		return
 	}
-
-	if d.opts.NodeReporter != nil {
-		report := NodeOutcomeReport{
-			RunID:     req.RunID,
-			NodeAddr:  req.NodeAddr,
-			Epoch:     req.Epoch,
-			LeaseID:   req.LeaseID,
-			LeaseKey:  req.LeaseKey,
-			ProcessID: processID,
-			Aborted:   abortedFlag != nil && abortedFlag.Load(),
-			Outcome:   outcome,
-		}
-		if execErr != nil {
-			report.ErrMessage = redactor.Scrub(execErr.Error())
-		}
-		if d.deliverWithAckRetry(generation, func(stepCtx context.Context) error {
-			return d.opts.NodeReporter.ReportNodeOutcome(stepCtx, report)
-		}) && d.isGenerationCurrent(generation) {
-			d.releaseSlotBestEffort(req.LeaseID, req.LeaseKey)
-		}
-		return
+	report := NodeOutcomeReport{
+		RunID:     req.RunID,
+		NodeAddr:  req.NodeAddr,
+		Epoch:     req.Epoch,
+		LeaseID:   req.LeaseID,
+		LeaseKey:  req.LeaseKey,
+		ProcessID: processID,
+		Aborted:   abortedFlag != nil && abortedFlag.Load(),
+		Outcome:   outcome,
 	}
-
-	d.releaseSlotBestEffort(req.LeaseID, req.LeaseKey)
+	if execErr != nil {
+		report.ErrMessage = redactor.Scrub(execErr.Error())
+	}
+	if d.deliverWithAckRetry(generation, func(stepCtx context.Context) error {
+		return d.opts.NodeReporter.ReportNodeOutcome(stepCtx, report)
+	}) && d.isGenerationCurrent(generation) {
+		d.releaseSlotBestEffort(req.LeaseID, req.LeaseKey)
+	}
 }
 
 func (d *WorkerDaemon) handleAbortNodeInvocation(_ context.Context, in *common.InvocationEvent) (*common.Content, error) {
@@ -1381,83 +1451,85 @@ func (d *WorkerDaemon) runMergeTask(
 
 	redactor := buildRequestRedactor(req.SecretKeys, req.ResolvedEnv, req.Auth, nil, nil)
 
-	var (
-		res     MergeCandidateResult
-		execErr error
-	)
-
 	// Zero-credential mode: merge tasks only need read access, seeded by presigned_get_urls.
 	taskStore, taskStoreErr := d.taskBlobStore(ctx, req.RunID, req.MergeNodeAddr, req.Epoch, req.PresignedGetURLs)
-	var (
-		bundleInfo extractedBundle
-		bundleErr  = taskStoreErr
-	)
-	if bundleErr == nil {
-		bundleInfo, bundleErr = d.ensureRunBundleExtracted(ctx, taskStore, req.RunID, req.PlanBlobKey, req.PlanSHA256)
-	}
-	if bundleErr == nil {
-		bundleErr = validateBundlePath(req.BundlePath)
-	}
-	bundleDir := bundleInfo.ExtractDir
-	if bundleErr != nil {
-		execErr = bundleErr
-	} else {
-		mergeReq := MergeCandidateRequest{
-			RunID:              req.RunID,
-			MergeNodeAddr:      req.MergeNodeAddr,
-			Epoch:              req.Epoch,
-			RepoURL:            req.RepoURL,
-			BasedSource:        req.BasedSource,
-			BaseSHA:            req.BaseSHA,
-			CandidateBranch:    req.CandidateBranch,
-			CandidateCommitSHA: req.CandidateCommitSHA,
-			Strategy:           string(NormalizeMergeStrategy(req.Strategy)),
-			Auth:               req.Auth,
-			Sandbox:            req.Sandbox,
-			Gatekeepers:        req.Gatekeepers,
-			GitAdapter:         d.opts.GitAdapter,
-			SandboxEngine:      d.opts.SandboxEngine,
-			BundleDir:          bundleDir,
-			ImportsDir:         req.ImportsDir,
-			HostOS:             runtime.GOOS,
-			TempRoot:           strings.TrimSpace(d.opts.TempDir),
-			AllocatedDevices:   cloneAllocatedDevices(req.AllocatedDevices),
-			LookupEnv:          makeIsolatedLookupEnv(req.ResolvedEnv),
-		}
-
-		res, execErr = d.opts.MergeExecutor.ExecuteMergeCandidate(ctx, mergeReq)
-	}
+	res, execErr := d.executeMergeTask(ctx, req, taskStore, taskStoreErr)
 	res = scrubMergeResult(redactor, res)
 	if !d.isGenerationCurrent(generation) {
 		return
 	}
+	d.reportMergeTaskOutcome(generation, req, processID, abortedFlag, res, execErr, redactor)
+}
 
-	if d.opts.MergeReporter != nil {
-		report := MergeOutcomeReport{
-			MergeActorID:    req.MergeActorID,
-			RequestID:       req.RequestID,
-			RunID:           req.RunID,
-			MergeNodeAddr:   req.MergeNodeAddr,
-			Epoch:           req.Epoch,
-			CandidateBranch: req.CandidateBranch,
-			LeaseID:         req.LeaseID,
-			LeaseKey:        req.LeaseKey,
-			ProcessID:       processID,
-			Aborted:         abortedFlag != nil && abortedFlag.Load(),
-			Result:          res,
-		}
-		if execErr != nil {
-			report.ErrMessage = redactor.Scrub(execErr.Error())
-		}
-		if d.deliverWithAckRetry(generation, func(stepCtx context.Context) error {
-			return d.opts.MergeReporter.ReportCandidateResult(stepCtx, report)
-		}) && d.isGenerationCurrent(generation) {
-			d.releaseSlotBestEffort(req.LeaseID, req.LeaseKey)
-		}
+func (d *WorkerDaemon) executeMergeTask(
+	ctx context.Context,
+	req RunMergeCandidateRequest,
+	taskStore blob.Store,
+	taskStoreErr error,
+) (MergeCandidateResult, error) {
+	bundleInfo, bundleErr := d.loadTaskBundle(ctx, taskStore, taskStoreErr, req.RunID, req.PlanBlobKey, req.PlanSHA256, req.BundlePath)
+	if bundleErr != nil {
+		return MergeCandidateResult{}, bundleErr
+	}
+	mergeReq := MergeCandidateRequest{
+		RunID:              req.RunID,
+		MergeNodeAddr:      req.MergeNodeAddr,
+		Epoch:              req.Epoch,
+		RepoURL:            req.RepoURL,
+		BasedSource:        req.BasedSource,
+		BaseSHA:            req.BaseSHA,
+		CandidateBranch:    req.CandidateBranch,
+		CandidateCommitSHA: req.CandidateCommitSHA,
+		Strategy:           string(NormalizeMergeStrategy(req.Strategy)),
+		Auth:               req.Auth,
+		Sandbox:            req.Sandbox,
+		Gatekeepers:        req.Gatekeepers,
+		GitAdapter:         d.opts.GitAdapter,
+		SandboxEngine:      d.opts.SandboxEngine,
+		BundleDir:          bundleInfo.ExtractDir,
+		ImportsDir:         req.ImportsDir,
+		HostOS:             runtime.GOOS,
+		TempRoot:           strings.TrimSpace(d.opts.TempDir),
+		AllocatedDevices:   cloneAllocatedDevices(req.AllocatedDevices),
+		LookupEnv:          makeIsolatedLookupEnv(req.ResolvedEnv),
+	}
+	return d.opts.MergeExecutor.ExecuteMergeCandidate(ctx, mergeReq)
+}
+
+func (d *WorkerDaemon) reportMergeTaskOutcome(
+	generation uint64,
+	req RunMergeCandidateRequest,
+	processID string,
+	abortedFlag *atomic.Bool,
+	result MergeCandidateResult,
+	execErr error,
+	redactor *redact.Redactor,
+) {
+	if d.opts.MergeReporter == nil {
+		d.releaseSlotBestEffort(req.LeaseID, req.LeaseKey)
 		return
 	}
-
-	d.releaseSlotBestEffort(req.LeaseID, req.LeaseKey)
+	report := MergeOutcomeReport{
+		MergeActorID:    req.MergeActorID,
+		RequestID:       req.RequestID,
+		RunID:           req.RunID,
+		MergeNodeAddr:   req.MergeNodeAddr,
+		Epoch:           req.Epoch,
+		CandidateBranch: req.CandidateBranch,
+		LeaseID:         req.LeaseID,
+		LeaseKey:        req.LeaseKey,
+		ProcessID:       processID,
+		Aborted:         abortedFlag != nil && abortedFlag.Load(),
+		Result:          result,
+	}
+	if execErr != nil {
+		report.ErrMessage = redactor.Scrub(execErr.Error())
+	}
+	if d.deliverWithAckRetry(generation, func(stepCtx context.Context) error {
+		return d.opts.MergeReporter.ReportCandidateResult(stepCtx, report)
+	}) && d.isGenerationCurrent(generation) {
+		d.releaseSlotBestEffort(req.LeaseID, req.LeaseKey)
+	}
 }
 
 func (d *WorkerDaemon) deliverWithAckRetry(generation uint64, deliverFn func(stepCtx context.Context) error) bool {
@@ -2416,111 +2488,12 @@ func (d *WorkerDaemon) ensureRunBundleExtracted(ctx context.Context, taskBlobSto
 
 	sanitized := sanitizeSegment(runID, "run")
 	ch := d.bundleSF.DoChan(sanitized, func() (any, error) {
-		extractCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-
-		unlock := d.lockRunBundle(sanitized)
-		defer unlock()
-
-		extractDir := d.runBundleExtractDir(runID)
-		markerPath := filepath.Join(extractDir, bundleMarkerFile)
-		if markerBytes, err := os.ReadFile(markerPath); err == nil {
-			var marker bundleMarker
-			if uErr := json.Unmarshal(markerBytes, &marker); uErr != nil {
-				return nil, fmt.Errorf("daemon: invalid bundle marker for run %q: %w", runID, uErr)
-			}
-			if expSHA != "" && !strings.EqualFold(marker.PlanSHA256, expSHA) {
-				return nil, fmt.Errorf("daemon: bundle sha256 mismatch for run %q: cached %s, requested %s", runID, marker.PlanSHA256, expSHA)
-			}
-			if info, sErr := os.Stat(extractDir); sErr == nil && info.IsDir() {
-				lockFile, lErr := loadPluginLockFromExtract(extractDir)
-				if lErr != nil {
-					return nil, lErr
-				}
-				return extractedBundle{
-					ExtractDir: extractDir,
-					PluginLock: lockFile,
-				}, nil
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("daemon: read bundle marker for run %q: %w", runID, err)
-		}
-
-		if taskBlobStore == nil {
-			return nil, fmt.Errorf("daemon: no blob store available for plan bundle %q (zero-credential mode requires presigned_get_urls)", key)
-		}
-		bundlesRoot := filepath.Join(d.effectiveTempDir(), "bundles")
-		if err := os.MkdirAll(bundlesRoot, 0o755); err != nil {
-			return nil, fmt.Errorf("daemon: create bundles root %q: %w", bundlesRoot, err)
-		}
-
-		rc, _, err := taskBlobStore.Get(extractCtx, key, expSHA)
-		if err != nil {
-			return nil, fmt.Errorf("daemon: fetch plan %q from blob store: %w", key, err)
-		}
-		defer func() { _ = rc.Close() }()
-
-		tmpFile, err := os.CreateTemp(bundlesRoot, ".plan-"+sanitized+"-*.sofaplan")
-		if err != nil {
-			return nil, fmt.Errorf("daemon: create temp plan file: %w", err)
-		}
-		tmpPath := tmpFile.Name()
-		defer func() {
-			_ = tmpFile.Close()
-			_ = os.Remove(tmpPath)
-		}()
-
-		hasher := sha256.New()
-		if _, err := io.Copy(io.MultiWriter(tmpFile, hasher), rc); err != nil {
-			return nil, fmt.Errorf("daemon: stream plan %q: %w", key, err)
-		}
-		if err := tmpFile.Close(); err != nil {
-			return nil, fmt.Errorf("daemon: close temp plan file: %w", err)
-		}
-		actualSHA := hex.EncodeToString(hasher.Sum(nil))
-		if expSHA != "" && !strings.EqualFold(actualSHA, expSHA) {
-			return nil, fmt.Errorf("daemon: plan sha256 mismatch for run %q: expected %s, got %s", runID, expSHA, actualSHA)
-		}
-
-		stagingDir, err := os.MkdirTemp(bundlesRoot, ".staging-"+sanitized+"-*")
-		if err != nil {
-			return nil, fmt.Errorf("daemon: create staging bundle dir: %w", err)
-		}
-		defer func() { _ = os.RemoveAll(stagingDir) }()
-
-		loaded, err := plan.LoadArchive(tmpPath, stagingDir, plan.LoadArchiveOptions{})
-		if err != nil {
-			return nil, fmt.Errorf("daemon: load plan archive for run %q: %w", runID, err)
-		}
-
-		markerData, err := json.Marshal(bundleMarker{
-			PlanBlobKey: key,
-			PlanSHA256:  actualSHA,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("daemon: encode bundle marker: %w", err)
-		}
-		if err := os.WriteFile(filepath.Join(stagingDir, bundleMarkerFile), markerData, 0o600); err != nil {
-			return nil, fmt.Errorf("daemon: write bundle marker: %w", err)
-		}
-
-		if err := os.RemoveAll(extractDir); err != nil {
-			return nil, fmt.Errorf("daemon: clear stale bundle dir %q: %w", extractDir, err)
-		}
-		if err := os.Rename(stagingDir, extractDir); err != nil {
-			return nil, fmt.Errorf("daemon: activate bundle dir %q: %w", extractDir, err)
-		}
-
-		var lockFile harness.PluginLockFile
-		if loaded.PluginLock != nil {
-			lockFile = *loaded.PluginLock
-		}
-		return extractedBundle{
-			ExtractDir: extractDir,
-			PluginLock: lockFile,
-		}, nil
+		return d.loadOrExtractRunBundle(taskBlobStore, runID, sanitized, key, expSHA)
 	})
+	return waitForBundleExtraction(ctx, ch)
+}
 
+func waitForBundleExtraction(ctx context.Context, ch <-chan singleflight.Result) (extractedBundle, error) {
 	select {
 	case <-ctx.Done():
 		return extractedBundle{}, ctx.Err()
@@ -2534,6 +2507,143 @@ func (d *WorkerDaemon) ensureRunBundleExtracted(ctx context.Context, taskBlobSto
 		}
 		return bundle, nil
 	}
+}
+
+func (d *WorkerDaemon) loadOrExtractRunBundle(taskBlobStore blob.Store, runID, sanitized, key, expectedSHA string) (extractedBundle, error) {
+	extractCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	unlock := d.lockRunBundle(sanitized)
+	defer unlock()
+
+	extractDir := d.runBundleExtractDir(runID)
+	bundle, found, err := cachedRunBundle(runID, extractDir, expectedSHA)
+	if err != nil || found {
+		return bundle, err
+	}
+	if taskBlobStore == nil {
+		return extractedBundle{}, fmt.Errorf("daemon: no blob store available for plan bundle %q (zero-credential mode requires presigned_get_urls)", key)
+	}
+	return d.extractRunBundle(extractCtx, taskBlobStore, runID, sanitized, key, expectedSHA, extractDir)
+}
+
+func cachedRunBundle(runID, extractDir, expectedSHA string) (extractedBundle, bool, error) {
+	markerPath := filepath.Join(extractDir, bundleMarkerFile)
+	markerBytes, err := os.ReadFile(markerPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return extractedBundle{}, false, nil
+		}
+		return extractedBundle{}, false, fmt.Errorf("daemon: read bundle marker for run %q: %w", runID, err)
+	}
+	var marker bundleMarker
+	if err := json.Unmarshal(markerBytes, &marker); err != nil {
+		return extractedBundle{}, false, fmt.Errorf("daemon: invalid bundle marker for run %q: %w", runID, err)
+	}
+	if expectedSHA != "" && !strings.EqualFold(marker.PlanSHA256, expectedSHA) {
+		return extractedBundle{}, false, fmt.Errorf("daemon: bundle sha256 mismatch for run %q: cached %s, requested %s", runID, marker.PlanSHA256, expectedSHA)
+	}
+	if !runBundleDirReady(extractDir) {
+		return extractedBundle{}, false, nil
+	}
+	lockFile, err := loadPluginLockFromExtract(extractDir)
+	if err != nil {
+		return extractedBundle{}, false, err
+	}
+	return extractedBundle{ExtractDir: extractDir, PluginLock: lockFile}, true, nil
+}
+
+func runBundleDirReady(extractDir string) bool {
+	info, err := os.Stat(extractDir)
+	return err == nil && info.IsDir()
+}
+
+func (d *WorkerDaemon) extractRunBundle(
+	ctx context.Context,
+	taskBlobStore blob.Store,
+	runID string,
+	sanitized string,
+	key string,
+	expectedSHA string,
+	extractDir string,
+) (extractedBundle, error) {
+	bundlesRoot := filepath.Join(d.effectiveTempDir(), "bundles")
+	if err := os.MkdirAll(bundlesRoot, 0o755); err != nil {
+		return extractedBundle{}, fmt.Errorf("daemon: create bundles root %q: %w", bundlesRoot, err)
+	}
+	tmpPath, actualSHA, err := fetchPlanArchive(ctx, taskBlobStore, key, expectedSHA, runID, bundlesRoot, sanitized)
+	if err != nil {
+		return extractedBundle{}, err
+	}
+	defer func() { _ = os.Remove(tmpPath) }()
+	return activatePlanArchive(tmpPath, runID, key, actualSHA, extractDir, bundlesRoot, sanitized)
+}
+
+func fetchPlanArchive(ctx context.Context, store blob.Store, key, expectedSHA, runID, bundlesRoot, sanitized string) (string, string, error) {
+	rc, _, err := store.Get(ctx, key, expectedSHA)
+	if err != nil {
+		return "", "", fmt.Errorf("daemon: fetch plan %q from blob store: %w", key, err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	tmpFile, err := os.CreateTemp(bundlesRoot, ".plan-"+sanitized+"-*.sofaplan")
+	if err != nil {
+		return "", "", fmt.Errorf("daemon: create temp plan file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	success := false
+	defer func() {
+		if !success {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	hasher := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmpFile, hasher), rc); err != nil {
+		return "", "", fmt.Errorf("daemon: stream plan %q: %w", key, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return "", "", fmt.Errorf("daemon: close temp plan file: %w", err)
+	}
+	actualSHA := hex.EncodeToString(hasher.Sum(nil))
+	if expectedSHA != "" && !strings.EqualFold(actualSHA, expectedSHA) {
+		return "", "", fmt.Errorf("daemon: plan sha256 mismatch for run %q: expected %s, got %s", runID, expectedSHA, actualSHA)
+	}
+	success = true
+	return tmpPath, actualSHA, nil
+}
+
+func activatePlanArchive(tmpPath, runID, key, actualSHA, extractDir, bundlesRoot, sanitized string) (extractedBundle, error) {
+	stagingDir, err := os.MkdirTemp(bundlesRoot, ".staging-"+sanitized+"-*")
+	if err != nil {
+		return extractedBundle{}, fmt.Errorf("daemon: create staging bundle dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(stagingDir) }()
+
+	loaded, err := plan.LoadArchive(tmpPath, stagingDir, plan.LoadArchiveOptions{})
+	if err != nil {
+		return extractedBundle{}, fmt.Errorf("daemon: load plan archive for run %q: %w", runID, err)
+	}
+	markerData, err := json.Marshal(bundleMarker{PlanBlobKey: key, PlanSHA256: actualSHA})
+	if err != nil {
+		return extractedBundle{}, fmt.Errorf("daemon: encode bundle marker: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(stagingDir, bundleMarkerFile), markerData, 0o600); err != nil {
+		return extractedBundle{}, fmt.Errorf("daemon: write bundle marker: %w", err)
+	}
+	if err := os.RemoveAll(extractDir); err != nil {
+		return extractedBundle{}, fmt.Errorf("daemon: clear stale bundle dir %q: %w", extractDir, err)
+	}
+	if err := os.Rename(stagingDir, extractDir); err != nil {
+		return extractedBundle{}, fmt.Errorf("daemon: activate bundle dir %q: %w", extractDir, err)
+	}
+
+	var lockFile harness.PluginLockFile
+	if loaded.PluginLock != nil {
+		lockFile = *loaded.PluginLock
+	}
+	return extractedBundle{ExtractDir: extractDir, PluginLock: lockFile}, nil
 }
 
 func loadPluginLockFromExtract(extractDir string) (harness.PluginLockFile, error) {
@@ -2703,55 +2813,86 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if strings.TrimSpace(req.RunID) == "" || strings.TrimSpace(req.Action.Type) == "" || strings.TrimSpace(req.Action.Name) == "" {
-		return ExecuteActionResponse{}, errors.New("daemon: execute_action requires run_id, action.type, and action.name")
-	}
-
-	d.mu.Lock()
-	pid := d.processID
-	d.mu.Unlock()
-	if expected := strings.TrimSpace(req.ProcessID); expected != "" && expected != pid {
-		return ExecuteActionResponse{}, fmt.Errorf("daemon: execute_action process_id mismatch: expected %q, active %q", expected, pid)
-	}
-
-	want := ActionNodeAddress{Type: req.Action.Type, Name: req.Action.Name, Key: req.Action.Key}
-	if !d.hostSandboxAllowed() && req.Action.Type == actionTypeTool && strings.TrimSpace(req.Sandbox.Runtime) == sandboxspec.HostRuntime {
-		return ExecuteActionResponse{}, fmt.Errorf(
-			"daemon: action %s: sandbox %q uses runtime %q, which requires \"sofa worker --allow-host-sandbox\" (or single-node \"sofa server --dev\" mode)",
-			want.String(), req.SandboxAddress, sandboxspec.HostRuntime,
-		)
+	pid, err := d.validateExecuteActionRequest(req)
+	if err != nil {
+		return ExecuteActionResponse{}, err
 	}
 
 	// Every secret known to this request is scrubbed from returned errors and hand-off fields.
 	reqRedactor := d.actionRequestRedactor(req)
+	if err := validateExecuteActionPayload(req, reqRedactor); err != nil {
+		return ExecuteActionResponse{}, err
+	}
 
+	execEnv, err := d.buildActionExecutionEnv(ctx, req, reqRedactor)
+	if err != nil {
+		return ExecuteActionResponse{}, scrubError(reqRedactor, err)
+	}
+
+	if d.opts.ActionExecutor == nil {
+		return ExecuteActionResponse{}, scrubError(reqRedactor, errors.New("daemon: action executor is not configured"))
+	}
+	result, err := d.opts.ActionExecutor.ExecuteAction(ctx, req, execEnv)
+	if err != nil {
+		return ExecuteActionResponse{}, scrubError(reqRedactor, err)
+	}
+	resp, err := encodeExecuteActionResponse(pid, req, result, reqRedactor)
+	if err != nil {
+		return ExecuteActionResponse{}, scrubError(reqRedactor, err)
+	}
+	return resp, nil
+}
+
+func (d *WorkerDaemon) validateExecuteActionRequest(req ExecuteActionRequest) (string, error) {
+	if strings.TrimSpace(req.RunID) == "" || strings.TrimSpace(req.Action.Type) == "" || strings.TrimSpace(req.Action.Name) == "" {
+		return "", errors.New("daemon: execute_action requires run_id, action.type, and action.name")
+	}
+	d.mu.Lock()
+	pid := d.processID
+	d.mu.Unlock()
+	if expected := strings.TrimSpace(req.ProcessID); expected != "" && expected != pid {
+		return "", fmt.Errorf("daemon: execute_action process_id mismatch: expected %q, active %q", expected, pid)
+	}
+	want := ActionNodeAddress{Type: req.Action.Type, Name: req.Action.Name, Key: req.Action.Key}
+	if !d.hostSandboxAllowed() && req.Action.Type == actionTypeTool && strings.TrimSpace(req.Sandbox.Runtime) == sandboxspec.HostRuntime {
+		return "", fmt.Errorf(
+			"daemon: action %s: sandbox %q uses runtime %q, which requires \"sofa worker --allow-host-sandbox\" (or single-node \"sofa server --dev\" mode)",
+			want.String(), req.SandboxAddress, sandboxspec.HostRuntime,
+		)
+	}
+	return pid, nil
+}
+
+func validateExecuteActionPayload(req ExecuteActionRequest, redactor *redact.Redactor) error {
 	// The substrate owns request validation, so an undecodable config/caller must fail here with
 	// the daemon's own message before any handler runs.
 	if !req.Config.IsEmpty() {
 		if _, err := req.Config.Decode(); err != nil {
-			return ExecuteActionResponse{}, scrubError(reqRedactor, fmt.Errorf("daemon: execute_action decode config: %w", err))
+			return scrubError(redactor, fmt.Errorf("daemon: execute_action decode config: %w", err))
 		}
 	}
 	if req.Caller != nil {
 		if _, err := req.Caller.Decode(); err != nil {
-			return ExecuteActionResponse{}, scrubError(reqRedactor, fmt.Errorf("daemon: execute_action decode caller: %w", err))
+			return scrubError(redactor, fmt.Errorf("daemon: execute_action decode caller: %w", err))
 		}
 	}
+	return nil
+}
 
+func (d *WorkerDaemon) buildActionExecutionEnv(ctx context.Context, req ExecuteActionRequest, redactor *redact.Redactor) (ExecutionEnv, error) {
 	// Zero-credential mode: actions resolve their own presigned store from the request so
 	// the github_pr handler never needs ambient S3 credentials.
-	taskStore, taskStoreErr := d.taskBlobStore(ctx, req.RunID, req.HostNodeAddr, req.Epoch, req.PresignedGetURLs)
-	if taskStoreErr != nil {
-		return ExecuteActionResponse{}, scrubError(reqRedactor, taskStoreErr)
+	taskStore, err := d.taskBlobStore(ctx, req.RunID, req.HostNodeAddr, req.Epoch, req.PresignedGetURLs)
+	if err != nil {
+		return ExecutionEnv{}, err
 	}
-
 	devices := d.resolveOneShotDevices(ctx, req.RunID, req.HostNodeAddr, req.Epoch, req.AllocatedDevices)
-	execEnv := ExecutionEnv{
+	return ExecutionEnv{
 		RunID:         req.RunID,
 		NodeAddr:      req.HostNodeAddr,
 		Epoch:         req.Epoch,
 		BlobStore:     taskStore,
-		Redactor:      reqRedactor,
+		Redactor:      redactor,
 		GitAdapter:    d.opts.GitAdapter,
 		SandboxEngine: d.opts.SandboxEngine,
 		HostEngineFor: func([]sandboxspec.AllocatedDevice) *sandboxruntime.HostEngine {
@@ -2765,21 +2906,14 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 		GitHubAPIBase:     d.opts.ActionGitHubAPIBase,
 		HTTPClient:        d.opts.ActionHTTPClient,
 		RegisterProtected: d.opts.ActionRegisterProtected,
-	}
+	}, nil
+}
 
-	if d.opts.ActionExecutor == nil {
-		return ExecuteActionResponse{}, scrubError(reqRedactor, errors.New("daemon: action executor is not configured"))
-	}
-	result, err := d.opts.ActionExecutor.ExecuteAction(ctx, req, execEnv)
-	if err != nil {
-		return ExecuteActionResponse{}, scrubError(reqRedactor, err)
-	}
-
+func encodeExecuteActionResponse(pid string, req ExecuteActionRequest, result ExecuteActionResult, redactor *redact.Redactor) (ExecuteActionResponse, error) {
 	output, err := EncodeActionWireValue(result.Output)
 	if err != nil {
-		return ExecuteActionResponse{}, scrubError(reqRedactor, fmt.Errorf("daemon: execute_action encode output: %w", err))
+		return ExecuteActionResponse{}, fmt.Errorf("daemon: execute_action encode output: %w", err)
 	}
-
 	resp := ExecuteActionResponse{
 		ProcessID:     pid,
 		RunID:         req.RunID,
@@ -2792,9 +2926,9 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 		DurationNanos: result.DurationNanos,
 	}
 	resp.UpdatedURL, resp.UpdatedBranch, resp.UpdatedSHA = result.UpdatedURL, result.UpdatedBranch, result.UpdatedSHA
-	resp.UpdatedURL = reqRedactor.Scrub(resp.UpdatedURL)
-	resp.UpdatedBranch = reqRedactor.Scrub(resp.UpdatedBranch)
-	resp.UpdatedSHA = reqRedactor.Scrub(resp.UpdatedSHA)
+	resp.UpdatedURL = redactor.Scrub(resp.UpdatedURL)
+	resp.UpdatedBranch = redactor.Scrub(resp.UpdatedBranch)
+	resp.UpdatedSHA = redactor.Scrub(resp.UpdatedSHA)
 	return resp, nil
 }
 
@@ -3288,42 +3422,61 @@ func (d *WorkerDaemon) pollTrapOnce(ctx context.Context, req PollTrapRequest, re
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	pid, err := d.validatePollTrapRequest(req)
+	if err != nil {
+		return PollTrapResponse{}, err
+	}
+	execEnv := d.buildPollTrapExecutionEnv(ctx, req)
+	if d.opts.TrapPoller == nil {
+		return PollTrapResponse{}, errors.New("daemon: trap poller is not configured")
+	}
+	res, err := d.opts.TrapPoller.PollTrap(ctx, req, execEnv)
+	if err != nil {
+		return PollTrapResponse{}, err
+	}
+	return encodePollTrapResponse(pid, req, res, redactor)
+}
+
+func (d *WorkerDaemon) validatePollTrapRequest(req PollTrapRequest) (string, error) {
 	if strings.TrimSpace(req.RunID) == "" {
-		return PollTrapResponse{}, errors.New("daemon: poll_trap requires run_id")
+		return "", errors.New("daemon: poll_trap requires run_id")
 	}
 
 	d.mu.Lock()
 	pid := d.processID
 	d.mu.Unlock()
 	if expected := strings.TrimSpace(req.ProcessID); expected != "" && expected != pid {
-		return PollTrapResponse{}, fmt.Errorf("daemon: poll_trap process_id mismatch: expected %q, active %q", expected, pid)
+		return "", fmt.Errorf("daemon: poll_trap process_id mismatch: expected %q, active %q", expected, pid)
 	}
 
 	if strings.TrimSpace(req.Address) == "" || strings.TrimSpace(req.TrapName) == "" {
-		return PollTrapResponse{}, errors.New("daemon: poll_trap requires address and trap_name")
+		return "", errors.New("daemon: poll_trap requires address and trap_name")
 	}
 
 	switch req.TrapType {
 	case trapTypeProbe:
 		if strings.TrimSpace(req.ToolID) == "" || strings.TrimSpace(req.Tool.ID) == "" || strings.TrimSpace(req.SandboxAddress) == "" {
-			return PollTrapResponse{}, errors.New("daemon: poll_trap probe requires tool and sandbox")
+			return "", errors.New("daemon: poll_trap probe requires tool and sandbox")
 		}
 		if !d.hostSandboxAllowed() && req.Sandbox.Runtime == sandboxspec.HostRuntime {
-			return PollTrapResponse{}, fmt.Errorf(
+			return "", fmt.Errorf(
 				"daemon: trap %q with sandbox %q requires \"sofa worker --allow-host-sandbox\" (or single-node \"sofa server --dev\" mode)",
 				req.Address, req.SandboxAddress,
 			)
 		}
 	case trapTypeGitHubPR:
 		if !positivePRNumber(req.PRNumber) {
-			return PollTrapResponse{}, errors.New("daemon: poll_trap github_pr requires a positive pr_number")
+			return "", errors.New("daemon: poll_trap github_pr requires a positive pr_number")
 		}
 	default:
-		return PollTrapResponse{}, fmt.Errorf("daemon: unsupported trap type %q for poll_trap", req.TrapType)
+		return "", fmt.Errorf("daemon: unsupported trap type %q for poll_trap", req.TrapType)
 	}
+	return pid, nil
+}
 
+func (d *WorkerDaemon) buildPollTrapExecutionEnv(ctx context.Context, req PollTrapRequest) ExecutionEnv {
 	devices := d.resolveOneShotDevices(ctx, req.RunID, req.HostNodeAddr, req.Epoch, req.AllocatedDevices)
-	execEnv := ExecutionEnv{
+	return ExecutionEnv{
 		RunID:         req.RunID,
 		NodeAddr:      req.HostNodeAddr,
 		Epoch:         req.Epoch,
@@ -3341,15 +3494,9 @@ func (d *WorkerDaemon) pollTrapOnce(ctx context.Context, req PollTrapRequest, re
 		HTTPClient:        d.opts.ActionHTTPClient,
 		RegisterProtected: d.opts.ActionRegisterProtected,
 	}
+}
 
-	if d.opts.TrapPoller == nil {
-		return PollTrapResponse{}, errors.New("daemon: trap poller is not configured")
-	}
-	res, err := d.opts.TrapPoller.PollTrap(ctx, req, execEnv)
-	if err != nil {
-		return PollTrapResponse{}, err
-	}
-
+func encodePollTrapResponse(pid string, req PollTrapRequest, res PollTrapResult, redactor *pollTrapRedactor) (PollTrapResponse, error) {
 	output, err := EncodeActionWireValue(redactor.redactValue(res.Output))
 	if err != nil {
 		return PollTrapResponse{}, fmt.Errorf("daemon: poll_trap encode output: %w", err)

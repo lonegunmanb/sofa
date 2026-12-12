@@ -923,47 +923,9 @@ func qcResolveDisputesHandler(
 			return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil //nolint:nilerr // ledger failure is surfaced to the model as a tool result, not an RPC error
 		}
 		ledger.SetCurrentRound(round)
-		upheld := make([]string, 0, len(req.Rulings))
-		withdrawn := make([]string, 0, len(req.Rulings))
-		downgraded := make([]string, 0, len(req.Rulings))
-		for _, ruling := range req.Rulings {
-			id := strings.TrimSpace(ruling.IssueID)
-			action := strings.TrimSpace(ruling.Ruling)
-			rationale := strings.TrimSpace(ruling.Rationale)
-			switch action {
-			case "withdraw":
-				if _, err := ledger.ResolveIssues([]string{id}, "withdrawn during negotiation: "+rationale); err != nil {
-					_ = ledger.Restore(snapshot)
-					return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil //nolint:nilerr // ledger failure is surfaced to the model as a tool result, not an RPC error
-				}
-				if err := ledger.AppendNegotiation(id, QCNegotiationEntry{
-					Round:     round,
-					Actor:     "qc",
-					Action:    "withdraw",
-					Rationale: rationale,
-				}); err != nil {
-					_ = ledger.Restore(snapshot)
-					return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil //nolint:nilerr // ledger failure is surfaced to the model as a tool result, not an RPC error
-				}
-				withdrawn = append(withdrawn, id)
-			case "downgrade":
-				if _, err := ledger.DowngradeIssue(id, rationale); err != nil {
-					_ = ledger.Restore(snapshot)
-					return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil //nolint:nilerr // ledger failure is surfaced to the model as a tool result, not an RPC error
-				}
-				downgraded = append(downgraded, id)
-			case "uphold":
-				if err := ledger.AppendNegotiation(id, QCNegotiationEntry{
-					Round:     round,
-					Actor:     "qc",
-					Action:    "uphold",
-					Rationale: rationale,
-				}); err != nil {
-					_ = ledger.Restore(snapshot)
-					return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil //nolint:nilerr // ledger failure is surfaced to the model as a tool result, not an RPC error
-				}
-				upheld = append(upheld, id)
-			}
+		upheld, withdrawn, downgraded, failure := applyQCDisputeRulings(ledger, round, snapshot, req.Rulings)
+		if failure != nil {
+			return *failure, nil
 		}
 		slices.Sort(upheld)
 		slices.Sort(withdrawn)
@@ -986,6 +948,63 @@ func qcResolveDisputesHandler(
 			"downgraded_ids": downgraded,
 		}), nil
 	}
+}
+
+func applyQCDisputeRulings(
+	ledger QCLedger,
+	round int,
+	snapshot []byte,
+	rulings []qcDisputeRuling,
+) ([]string, []string, []string, *runtime.ToolOutput) {
+	upheld := make([]string, 0, len(rulings))
+	withdrawn := make([]string, 0, len(rulings))
+	downgraded := make([]string, 0, len(rulings))
+	for _, ruling := range rulings {
+		id := strings.TrimSpace(ruling.IssueID)
+		action := strings.TrimSpace(ruling.Ruling)
+		rationale := strings.TrimSpace(ruling.Rationale)
+		var err error
+		switch action {
+		case "withdraw":
+			err = withdrawQCDispute(ledger, id, round, rationale)
+			if err == nil {
+				withdrawn = append(withdrawn, id)
+			}
+		case "downgrade":
+			_, err = ledger.DowngradeIssue(id, rationale)
+			if err == nil {
+				downgraded = append(downgraded, id)
+			}
+		case "uphold":
+			err = ledger.AppendNegotiation(id, QCNegotiationEntry{
+				Round:     round,
+				Actor:     "qc",
+				Action:    "uphold",
+				Rationale: rationale,
+			})
+			if err == nil {
+				upheld = append(upheld, id)
+			}
+		}
+		if err != nil {
+			_ = ledger.Restore(snapshot)
+			out := runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}
+			return nil, nil, nil, &out
+		}
+	}
+	return upheld, withdrawn, downgraded, nil
+}
+
+func withdrawQCDispute(ledger QCLedger, id string, round int, rationale string) error {
+	if _, err := ledger.ResolveIssues([]string{id}, "withdrawn during negotiation: "+rationale); err != nil {
+		return err
+	}
+	return ledger.AppendNegotiation(id, QCNegotiationEntry{
+		Round:     round,
+		Actor:     "qc",
+		Action:    "withdraw",
+		Rationale: rationale,
+	})
 }
 
 func validateWorkerNegotiationDecisions(ledger QCLedger, pendingIDs []string, decisions []qcWorkerDecision) error {

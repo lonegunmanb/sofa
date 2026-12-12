@@ -543,43 +543,65 @@ func decodeDynamicPostconditions(
 	output cty.Value,
 	evalFuncs map[string]function.Function,
 ) ([]corespec.Condition, error) {
+	forEachValue, err := dynamicForEachValue(dynamicBlock, evalCtx)
+	if err != nil {
+		return nil, err
+	}
+	iteratorName, err := dynamicIteratorName(dynamicBlock)
+	if err != nil {
+		return nil, err
+	}
+	nestedBlocks, err := dynamicContentBlocks(dynamicBlock)
+	if err != nil {
+		return nil, err
+	}
+	return expandDynamicPostconditions(nestedBlocks, forEachValue, iteratorName, evalCtx, input, output, evalFuncs)
+}
+
+func dynamicForEachValue(dynamicBlock *golden.HclBlock, evalCtx *hcl.EvalContext) (cty.Value, error) {
 	for name := range dynamicBlock.Attributes() {
 		if name != "for_each" && name != "iterator" {
-			return nil, fmt.Errorf("unsupported dynamic postcondition argument %q", name)
+			return cty.NilVal, fmt.Errorf("unsupported dynamic postcondition argument %q", name)
 		}
 	}
 	forEachAttr, ok := dynamicBlock.Attributes()["for_each"]
 	if !ok {
-		return nil, fmt.Errorf("dynamic postcondition must declare for_each")
+		return cty.NilVal, fmt.Errorf("dynamic postcondition must declare for_each")
 	}
 	forEachVal, diagnostics := forEachAttr.Expr.Value(evalCtx)
 	if diagnostics.HasErrors() {
-		return nil, diagnostics
+		return cty.NilVal, diagnostics
 	}
 	forEachUnmarked, _ := forEachVal.UnmarkDeep()
 	if forEachUnmarked.IsNull() || !forEachUnmarked.IsKnown() {
-		return nil, fmt.Errorf("dynamic postcondition for_each must be a known collection")
+		return cty.NilVal, fmt.Errorf("dynamic postcondition for_each must be a known collection")
 	}
 	if !forEachUnmarked.CanIterateElements() {
-		return nil, fmt.Errorf("incorrect type for for_each, must be a collection")
+		return cty.NilVal, fmt.Errorf("incorrect type for for_each, must be a collection")
 	}
+	return forEachUnmarked, nil
+}
 
+func dynamicIteratorName(dynamicBlock *golden.HclBlock) (string, error) {
 	iteratorName := "postcondition"
 	if iteratorAttr, hasIterator := dynamicBlock.Attributes()["iterator"]; hasIterator {
 		traversal, diags := hcl.AbsTraversalForExpr(iteratorAttr.Expr)
 		if diags.HasErrors() || len(traversal) != 1 {
-			return nil, fmt.Errorf("dynamic postcondition iterator must be a single identifier")
+			return "", fmt.Errorf("dynamic postcondition iterator must be a single identifier")
 		}
 		candidate := traversal.RootName()
 		if !hclsyntax.ValidIdentifier(candidate) {
-			return nil, fmt.Errorf("dynamic postcondition iterator must be a single identifier")
+			return "", fmt.Errorf("dynamic postcondition iterator must be a single identifier")
 		}
 		if isReservedIteratorName(candidate) {
-			return nil, fmt.Errorf("dynamic postcondition iterator %q uses a reserved name", candidate)
+			return "", fmt.Errorf("dynamic postcondition iterator %q uses a reserved name", candidate)
 		}
 		iteratorName = candidate
 	}
+	return iteratorName, nil
+}
 
+func dynamicContentBlocks(dynamicBlock *golden.HclBlock) ([]*golden.HclBlock, error) {
 	nestedBlocks := dynamicBlock.NestedBlocks()
 	if len(nestedBlocks) == 0 {
 		return nil, fmt.Errorf("dynamic postcondition must contain a content block")
@@ -592,9 +614,20 @@ func decodeDynamicPostconditions(
 			return nil, fmt.Errorf("dynamic postcondition content block must not have labels")
 		}
 	}
+	return nestedBlocks, nil
+}
 
+func expandDynamicPostconditions(
+	nestedBlocks []*golden.HclBlock,
+	forEachValue cty.Value,
+	iteratorName string,
+	evalCtx *hcl.EvalContext,
+	input cty.Value,
+	output cty.Value,
+	evalFuncs map[string]function.Function,
+) ([]corespec.Condition, error) {
 	expanded := make([]corespec.Condition, 0)
-	for iterator := forEachUnmarked.ElementIterator(); iterator.Next(); {
+	for iterator := forEachValue.ElementIterator(); iterator.Next(); {
 		key, value := iterator.Element()
 		var childCtx *hcl.EvalContext
 		if evalCtx != nil {
