@@ -8,8 +8,7 @@ import (
 	"path"
 	"strings"
 
-	corespec "github.com/lonegunmanb/sofa/internal/spec"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
 )
 
 // Issue describes a structured artifact validation issue aligned with internal/spec.Issue.
@@ -18,15 +17,15 @@ type Issue = corespec.Issue
 // Validate verifies declared worker artifacts inside host artifactsDir (mounted at /.sofa/artifacts).
 // It confines traversal with os.OpenRoot, rejects any symlinks, and returns valid declarations
 // alongside structured validation issues for agent self-repair.
-func Validate(artifactsDir string, decls []workerspec.Artifact) ([]workerspec.Artifact, []Issue, error) {
+func Validate(artifactsDir string, decls []Artifact) ([]Artifact, []Issue, error) {
 	if strings.TrimSpace(artifactsDir) == "" {
 		return nil, nil, fmt.Errorf("artifact directory is required")
 	}
 
 	seen := make(map[string]struct{}, len(decls))
-	cleaned := make([]workerspec.Artifact, len(decls))
+	cleaned := make([]Artifact, len(decls))
 	for i, decl := range decls {
-		if err := workerspec.ValidateSafeLabel(decl.Name, "artifact", true); err != nil {
+		if err := ValidateSafeLabel(decl.Name, "artifact", true); err != nil {
 			return nil, nil, err
 		}
 		if _, dup := seen[decl.Name]; dup {
@@ -71,7 +70,7 @@ func Validate(artifactsDir string, decls []workerspec.Artifact) ([]workerspec.Ar
 	}
 	defer func() { _ = root.Close() }()
 
-	valid := make([]workerspec.Artifact, 0, len(cleaned))
+	valid := make([]Artifact, 0, len(cleaned))
 	issues := make([]Issue, 0)
 
 	for _, decl := range cleaned {
@@ -87,7 +86,7 @@ func Validate(artifactsDir string, decls []workerspec.Artifact) ([]workerspec.Ar
 	return valid, issues, nil
 }
 
-func validateOneArtifact(root *os.Root, decl workerspec.Artifact) ([]Issue, bool, error) {
+func validateOneArtifact(root *os.Root, decl Artifact) ([]Issue, bool, error) {
 	if blockedParent, blocked, missing, err := inspectAncestors(root, decl); err != nil {
 		return nil, false, err
 	} else if blocked {
@@ -151,7 +150,7 @@ func validateOneArtifact(root *os.Root, decl workerspec.Artifact) ([]Issue, bool
 	return nil, true, nil
 }
 
-func inspectAncestors(root *os.Root, decl workerspec.Artifact) (blockedParent string, blocked bool, missing bool, err error) {
+func inspectAncestors(root *os.Root, decl Artifact) (blockedParent string, blocked bool, missing bool, err error) {
 	parts := strings.Split(decl.Path, "/")
 	if len(parts) <= 1 {
 		return "", false, false, nil
@@ -174,7 +173,7 @@ func inspectAncestors(root *os.Root, decl workerspec.Artifact) (blockedParent st
 			return "", false, false, fmt.Errorf("artifact %q ancestor %q is a symlink, which is forbidden", decl.Name, cur)
 		}
 		if !info.IsDir() {
-			return path.Join(workerspec.ContainerArtifactsRoot, cur), true, false, nil
+			return path.Join(ContainerArtifactsRoot, cur), true, false, nil
 		}
 	}
 	return "", false, false, nil
@@ -208,7 +207,7 @@ func inspectDirectoryTree(root *os.Root, dirRel string) (bool, error) {
 	return hasRegularFile, nil
 }
 
-func missingArtifactIssue(decl workerspec.Artifact) Issue {
+func missingArtifactIssue(decl Artifact) Issue {
 	return newIssue(
 		"artifact_missing",
 		fmt.Sprintf("required artifact %q does not exist", decl.Name),
@@ -217,7 +216,7 @@ func missingArtifactIssue(decl workerspec.Artifact) Issue {
 	)
 }
 
-func emptyArtifactIssue(decl workerspec.Artifact) Issue {
+func emptyArtifactIssue(decl Artifact) Issue {
 	return newIssue(
 		"artifact_empty",
 		fmt.Sprintf("artifact %q is empty", decl.Name),

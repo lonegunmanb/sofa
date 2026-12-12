@@ -18,8 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/lonegunmanb/sofa/internal/blob"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/blob"
 )
 
 const (
@@ -96,7 +95,7 @@ func NewService(store blob.Store, opts ServiceOptions) *Service {
 }
 
 // Publish deterministically archives each valid artifact from artifactsDir and uploads it to BlobStore.
-func (s *Service) Publish(ctx context.Context, runID, artifactsDir string, validDecls []workerspec.Artifact) ([]PublishedArtifact, error) {
+func (s *Service) Publish(ctx context.Context, runID, artifactsDir string, validDecls []Artifact) ([]PublishedArtifact, error) {
 	if s == nil || s.store == nil {
 		return nil, fmt.Errorf("artifact service store is required")
 	}
@@ -118,7 +117,7 @@ func (s *Service) Publish(ctx context.Context, runID, artifactsDir string, valid
 
 	published := make([]PublishedArtifact, 0, len(validDecls))
 	for _, decl := range validDecls {
-		if err := workerspec.ValidateSafeLabel(decl.Name, "artifact", true); err != nil {
+		if err := ValidateSafeLabel(decl.Name, "artifact", true); err != nil {
 			return nil, err
 		}
 		if decl.Type != "file" && decl.Type != "directory" {
@@ -202,7 +201,7 @@ func (s *Service) StageImports(ctx context.Context, importsDir string, requests 
 			return fmt.Errorf("create import directory %q: %w", targetRel, err)
 		}
 		for idx, src := range req.Sources {
-			if err := workerspec.ValidateSafeLabel(src.Artifact.Name, "import source artifact", true); err != nil {
+			if err := ValidateSafeLabel(src.Artifact.Name, "import source artifact", true); err != nil {
 				return err
 			}
 			subRel := path.Join(targetRel, fmt.Sprintf("%03d_%s", idx, src.Artifact.Name))
@@ -344,7 +343,7 @@ type zipPackEntry struct {
 	isDir   bool
 }
 
-func (s *Service) collectArtifactEntries(root *os.Root, decl workerspec.Artifact) ([]zipPackEntry, error) {
+func (s *Service) collectArtifactEntries(root *os.Root, decl Artifact) ([]zipPackEntry, error) {
 	info, err := root.Lstat(decl.Path)
 	if err != nil {
 		return nil, fmt.Errorf("inspect artifact %q (%s): %w", decl.Name, decl.Path, err)
