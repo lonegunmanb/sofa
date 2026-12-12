@@ -28,14 +28,11 @@ import (
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
-	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/protocol"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
-	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
-	"github.com/zclconf/go-cty/cty"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
 const nodeStateKey = "node_actor_v1"
@@ -58,7 +55,7 @@ type persistedNodeState struct {
 	ManualPaused bool       `json:"manual_paused,omitempty"`
 	// PausePending records that a cooperative pause request reached a RUNNING node which has not
 	// handed in yet. It deliberately does not set ManualPaused, so a pausing session keeps its
-	// lease, checkpoint and blob-URL rights until the worker reports runner.StatusPaused.
+	// lease, checkpoint and blob-URL rights until the worker reports nibexecutor.StatusPaused.
 	PausePending    bool   `json:"pause_pending,omitempty"`
 	LeaseID         string `json:"lease_id,omitempty"`
 	LeaseKey        string `json:"lease_key,omitempty"`
@@ -86,7 +83,7 @@ type persistedNodeState struct {
 	InterjectionLog              []InterjectionRecord             `json:"interjection_log,omitempty"`
 	QCLedgerSnapshot             []byte                           `json:"qc_ledger_snapshot,omitempty"`
 	DecisionCards                []DecisionCard                   `json:"decision_cards,omitempty"`
-	Outcome                      *runner.NodeOutcome              `json:"outcome,omitempty"`
+	Outcome                      *nibexecutor.NodeOutcome         `json:"outcome,omitempty"`
 	LastError                    string                           `json:"last_error,omitempty"`
 	PendingEventAcks             []NodeEventNotification          `json:"pending_event_acks,omitempty"`
 	// PendingBranchRegs is the durable, FIFO branch-registration outbox of slice 108b. A row is
@@ -104,7 +101,7 @@ type persistedNodeState struct {
 	// PendingArbitrationDirective is the human duo_review ruling that must reach the next epoch.
 	// It is cleared on a new human pause, any terminal status, rerun and rework, and survives
 	// OnWorkerDead so a crashed retry replays the same human decision.
-	PendingArbitrationDirective *runner.ArbitrationResumeDirective `json:"pending_arbitration_directive,omitempty"`
+	PendingArbitrationDirective *nibexecutor.ArbitrationResumeDirective `json:"pending_arbitration_directive,omitempty"`
 	// ArbitrationCompleted records that the single duo_review arbitration already ran for this node.
 	ArbitrationCompleted bool `json:"arbitration_completed,omitempty"`
 }
@@ -265,6 +262,10 @@ type Options struct {
 	// RelayPublisher enables the asynchronous outbox/wake path (slice 108). It is the ONLY switch:
 	// leaving it nil keeps the synchronous legacy and Dapr reminder paths untouched.
 	RelayPublisher relay.Publisher
+	// Hooks is the sofa-side validation seam (slice 187). Nil falls back to a no-op.
+	Hooks NodeHooks
+	// Domain is the sofa-side domain seam (slice 187). Nil falls back to a no-op.
+	Domain NodeDomain
 }
 
 // NodeActor is the authoritative Dapr Actor state machine for a single static or dynamic_worker node.
@@ -283,6 +284,8 @@ type NodeActor struct {
 	slotRetryInterval time.Duration
 	reminderName      string
 	relayPublisher    relay.Publisher
+	hooks             NodeHooks
+	domain            NodeDomain
 }
 
 // NewNodeActor constructs a NodeActor with defaults and optional test/Dapr boundary overrides.
@@ -312,6 +315,14 @@ func NewNodeActor(opts Options) *NodeActor {
 		slotRetryInterval: interval,
 		reminderName:      remName,
 		relayPublisher:    opts.RelayPublisher,
+		hooks:             opts.Hooks,
+		domain:            opts.Domain,
+	}
+	if a.hooks == nil {
+		a.hooks = nilNodeHooks{}
+	}
+	if a.domain == nil {
+		a.domain = nilNodeDomain{}
 	}
 	if opts.ClientProvider != nil {
 		if a.configResolver == nil {
@@ -726,7 +737,7 @@ func (a *NodeActor) StartOrResume(ctx context.Context, req *StartOrResumeReq) (*
 		return resp, nil
 	}
 
-	state.Dispatch = mergeDispatchSpec(state.Dispatch, state.RunID, state.NodeAddr, req)
+	state.Dispatch = a.mergeDispatchSpec(state.Dispatch, state.RunID, state.NodeAddr, req)
 	if strings.TrimSpace(state.Dispatch.RepoURL) == "" {
 		a.mu.Unlock()
 		return nil, errors.New("node: repo_url is required")
@@ -850,7 +861,7 @@ func (a *NodeActor) OnWorkerDead(ctx context.Context, notice *registry.WorkerDea
 			state.LastError = "worker dead: " + reason
 		}
 		newEpoch := state.CurrentEpoch
-		upsertPendingEventAck(&state, NodeEventNotification{
+		a.upsertPendingEventAck(&state, NodeEventNotification{
 			RunID:        state.RunID,
 			NodeAddr:     state.NodeAddr,
 			Epoch:        newEpoch,
@@ -884,7 +895,7 @@ func (a *NodeActor) OnWorkerDead(ctx context.Context, notice *registry.WorkerDea
 	newEpoch := state.CurrentEpoch
 	runID, nodeAddr := state.RunID, state.NodeAddr
 	now := a.clock()
-	upsertPendingEventAck(&state, NodeEventNotification{
+	a.upsertPendingEventAck(&state, NodeEventNotification{
 		RunID:        runID,
 		NodeAddr:     nodeAddr,
 		Epoch:        newEpoch,
@@ -928,7 +939,7 @@ func (a *NodeActor) OnWorkerDead(ctx context.Context, notice *registry.WorkerDea
 
 // PauseNode applies cooperative pause semantics. A forced pause increments the epoch and aborts
 // any active worker immediately; a cooperative pause asks a RUNNING worker to hand in its work and
-// leaves the node RUNNING until the worker reports runner.StatusPaused.
+// leaves the node RUNNING until the worker reports nibexecutor.StatusPaused.
 func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNodeResp, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -965,7 +976,7 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 			Paused:             true,
 			Epoch:              state.CurrentEpoch,
 			Status:             state.Status,
-			RegisteredBranches: collectRegisteredBranchesLocked(&state),
+			RegisteredBranches: a.collectRegisteredBranchesLocked(&state),
 		}
 		if err := a.saveStateLocked(ctx, state); err != nil {
 			a.mu.Unlock()
@@ -1007,7 +1018,7 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 			OccurredAt:   a.clock(),
 		}
 		prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
-		upsertPendingEventAck(&state, *notifyEvent)
+		a.upsertPendingEventAck(&state, *notifyEvent)
 	} else {
 		switch state.Status {
 		case StatusRunning:
@@ -1053,7 +1064,7 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 		Status:             state.Status,
 		AbortedWorker:      needAbort,
 		PausePending:       pending,
-		RegisteredBranches: collectRegisteredBranchesLocked(&state),
+		RegisteredBranches: a.collectRegisteredBranchesLocked(&state),
 	}
 	dispatcher := a.workerDispatcher
 	slotMgr := a.slotManager
@@ -1281,11 +1292,13 @@ func (a *NodeActor) SeedReusedNode(ctx context.Context, req *SeedReusedNodeReq) 
 	if strings.TrimSpace(req.ReusedFrom.SourceRunID) == "" {
 		return nil, errors.New("node: SeedReusedNode requires reused_from.source_run_id")
 	}
-	if req.CommitSHA != "" && !git.IsValidCommitSHA(req.CommitSHA) {
-		return nil, fmt.Errorf("%w: commit_sha %q", git.ErrInvalidBaseSHA, req.CommitSHA)
-	}
-	if req.BaseSHA != "" && !git.IsValidCommitSHA(req.BaseSHA) {
-		return nil, fmt.Errorf("%w: base_sha %q", git.ErrInvalidBaseSHA, req.BaseSHA)
+	if err := a.hooks.ValidateStart(ctx, StartNodeRequest{
+		RunID:     actorRunID,
+		NodeAddr:  actorNodeAddr,
+		CommitSHA: req.CommitSHA,
+		BaseSHA:   req.BaseSHA,
+	}); err != nil {
+		return nil, err
 	}
 	resultJSON, err := normalizedSeedResultJSON(req.Result)
 	if err != nil {
@@ -1316,10 +1329,14 @@ func (a *NodeActor) SeedReusedNode(ctx context.Context, req *SeedReusedNodeReq) 
 	}
 	state.RunID = actorRunID
 	state.NodeAddr = actorNodeAddr
+	workBranch, err := a.domain.OwnedRef(RefKindWork, actorRunID, actorNodeAddr, state.CurrentEpoch)
+	if err != nil {
+		return nil, err
+	}
 	state.Status = StatusSucceeded
-	state.Outcome = &runner.NodeOutcome{
-		Status:     runner.StatusSucceeded,
-		WorkBranch: git.WorkBranchName(actorRunID, actorNodeAddr),
+	state.Outcome = &nibexecutor.NodeOutcome{
+		Status:     nibexecutor.StatusSucceeded,
+		WorkBranch: workBranch,
 		CommitSHA:  strings.TrimSpace(req.CommitSHA),
 		ResultJSON: resultJSON,
 		Artifacts:  slices.Clone(req.Artifacts),
@@ -1549,7 +1566,7 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 
 	// A hand-in that arrives after the node already left RUNNING must never fall through to the
 	// default branch (which would mark the node FAILED): the pause intent is already satisfied.
-	if req.Outcome.Status == runner.StatusPaused && state.Status != StatusRunning {
+	if req.Outcome.Status == nibexecutor.StatusPaused && state.Status != StatusRunning {
 		_ = a.saveStateLocked(ctx, state)
 		resp := &ReportNodeOutcomeResp{
 			Accepted:     false,
@@ -1572,7 +1589,7 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 	var createdCard *DecisionCard
 
 	switch req.Outcome.Status {
-	case runner.StatusSucceeded:
+	case nibexecutor.StatusSucceeded:
 		state.Status = StatusSucceeded
 		state.ManualPaused = false
 		state.PausePending = false
@@ -1580,7 +1597,7 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 		state.LastError = ""
 		invalidatePendingCardsLocked(&state, now, "node succeeded")
 
-	case runner.StatusPaused:
+	case nibexecutor.StatusPaused:
 		// A cooperative hand-in: the worker stopped of its own accord, so the epoch is kept and the
 		// lease is released right below like any other completion.
 		state.Status = StatusPaused
@@ -1588,7 +1605,7 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 		state.PausePending = false
 		state.LastError = ""
 
-	case runner.StatusWaitingHuman:
+	case nibexecutor.StatusWaitingHuman:
 		state.Status = StatusWaitingHuman
 		state.PausePending = false
 		state.Outcome = cloneNodeOutcome(&req.Outcome)
@@ -1608,7 +1625,7 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 		copied := cloneDecisionCard(card)
 		createdCard = &copied
 
-	case runner.StatusFallbackTriggered:
+	case nibexecutor.StatusFallbackTriggered:
 		state.Status = StatusFallbackTriggered
 		state.ManualPaused = false
 		state.PausePending = false
@@ -1641,7 +1658,7 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 		isTerminalStatus(state.Status) {
 		state.PendingArbitrationDirective = nil
 	}
-	upsertPendingEventAck(&state, notify)
+	a.upsertPendingEventAck(&state, notify)
 	if err := a.saveStateLocked(ctx, state); err != nil {
 		a.mu.Unlock()
 		return nil, err
@@ -1834,7 +1851,7 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 			},
 			OccurredAt: now,
 		}
-		upsertPendingEventAck(&state, notify)
+		a.upsertPendingEventAck(&state, notify)
 		if err := a.saveStateLocked(ctx, state); err != nil {
 			a.mu.Unlock()
 			return nil, err
@@ -1917,7 +1934,7 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 			DecisionCard: &answeredCard,
 			OccurredAt:   now,
 		}
-		upsertPendingEventAck(&state, notify)
+		a.upsertPendingEventAck(&state, notify)
 		if err := a.saveStateLocked(ctx, state); err != nil {
 			a.mu.Unlock()
 			return nil, err
@@ -1949,7 +1966,7 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 		DecisionCard: &answeredCard,
 		OccurredAt:   now,
 	}
-	upsertPendingEventAck(&state, notify)
+	a.upsertPendingEventAck(&state, notify)
 	if err := a.saveStateLocked(ctx, state); err != nil {
 		a.mu.Unlock()
 		return nil, err
@@ -1988,38 +2005,6 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 	}, nil
 }
 
-// sessionSummariesFromDispatch derives the configured worker/QC session identity from the
-// persisted dispatch spec. Both summaries are nil until the node has been dispatched, and the
-// QC summary is only emitted when the worker config declares a qc block.
-func sessionSummariesFromDispatch(dispatch *DispatchSpec) (*SessionConfigSummary, *SessionConfigSummary) {
-	if dispatch == nil {
-		return nil, nil
-	}
-	worker := dispatch.Worker
-	effective := workerspec.EffectiveQCSettings(worker)
-	workerSession := &SessionConfigSummary{
-		Model:           worker.Model,
-		Profile:         worker.Profile,
-		ReasoningEffort: worker.ReasoningEffort,
-		ModelProvider:   workerspec.BlockAddress(worker.ModelProvider),
-		Harness:         workerspec.BlockAddress(worker.Harness),
-		Sandbox:         workerspec.BlockAddress(worker.Sandbox),
-	}
-	if worker.QC == nil {
-		return workerSession, nil
-	}
-	qcSession := &SessionConfigSummary{
-		Model:           effective.Model,
-		Profile:         effective.Profile,
-		ReasoningEffort: effective.ReasoningEffort,
-		ModelProvider:   effective.ModelProvider,
-		Harness:         effective.Harness,
-		Sandbox:         effective.Sandbox,
-		MaxQCRounds:     worker.QC.MaxQCRounds,
-	}
-	return workerSession, qcSession
-}
-
 // GetState returns a deep copy of the NodeActor's authoritative persisted state.
 func (a *NodeActor) GetState(ctx context.Context, _ *GetNodeStateReq) (*GetNodeStateResp, error) {
 	if ctx == nil {
@@ -2034,8 +2019,8 @@ func (a *NodeActor) GetState(ctx context.Context, _ *GetNodeStateReq) (*GetNodeS
 	}
 	ckpts := cloneCheckpointRecords(state.Checkpoints)
 	sort.Slice(ckpts, func(i, j int) bool { return ckpts[i].Seq > ckpts[j].Seq })
-	workerSession, qcSession := sessionSummariesFromDispatch(state.Dispatch)
-	workerConfig := workerConfigSummaryFromDispatch(state.Dispatch)
+	workerSession, qcSession := a.domain.SessionSummaries(state.Dispatch)
+	workerConfig := a.domain.WorkerConfigSummary(state.Dispatch)
 
 	return &GetNodeStateResp{
 		RunID:                      state.RunID,
@@ -2060,7 +2045,7 @@ func (a *NodeActor) GetState(ctx context.Context, _ *GetNodeStateReq) (*GetNodeS
 		Conversation:               slices.Clone(state.Conversation),
 		PendingUnrepliedHumanCount: state.PendingUnrepliedHumanCount,
 		ReusedFrom:                 cloneReusedNodeOrigin(state.ReusedFrom),
-		RegisteredBranches:         collectRegisteredBranchesLocked(&state),
+		RegisteredBranches:         a.collectRegisteredBranchesLocked(&state),
 	}, nil
 }
 
@@ -2122,11 +2107,11 @@ func (a *NodeActor) BindMigrationStart(ctx context.Context, req *BindMigrationSt
 	if repoURL == "" {
 		return &BindMigrationStartResp{ErrorCode: errCodeInvalidInput, ErrorMessage: "repository url is required"}, nil
 	}
-	cleanBranch, err := git.NormalizeBranchName(req.Branch)
+	cleanBranch, err := a.domain.NormalizeRef(req.Branch)
 	if err != nil {
 		return &BindMigrationStartResp{ErrorCode: errCodeInvalidInput, ErrorMessage: err.Error()}, nil
 	}
-	if !git.IsValidCommitSHA(req.BaseSHA) {
+	if !a.domain.ValidRevision(req.BaseSHA) {
 		return &BindMigrationStartResp{ErrorCode: errCodeInvalidBaseSHA, ErrorMessage: req.BaseSHA}, nil
 	}
 	baseSHA := strings.ToLower(req.BaseSHA)
@@ -2160,7 +2145,15 @@ func (a *NodeActor) bindMigrationStartLocked(ctx context.Context, req *BindMigra
 			ErrorMessage: checkpoint.ErrStaleEpoch.Error(),
 		}, false, nil
 	}
-	expectedBranch := git.CheckpointBranchName(state.RunID, state.NodeAddr, req.Epoch)
+	expectedBranch, err := a.domain.OwnedRef(RefKindCheckpoint, state.RunID, state.NodeAddr, req.Epoch)
+	if err != nil {
+		return &BindMigrationStartResp{
+			OK:           false,
+			CurrentEpoch: state.CurrentEpoch,
+			ErrorCode:    errCodeInvalidInput,
+			ErrorMessage: err.Error(),
+		}, false, nil
+	}
 	if cleanBranch != expectedBranch {
 		return &BindMigrationStartResp{
 			OK:           false,
@@ -2173,7 +2166,7 @@ func (a *NodeActor) bindMigrationStartLocked(ctx context.Context, req *BindMigra
 	if state.MigrationStartSHA != "" && state.MigrationStartEpoch == req.Epoch {
 		return &BindMigrationStartResp{OK: true, CurrentEpoch: state.CurrentEpoch, BaseSHA: state.MigrationStartSHA}, false, nil
 	}
-	if fenced := a.validateLocalManagedBranch(state, repoURL, cleanBranch, baseSHA, git.KindCheckpointBranch, req.Epoch); fenced != nil {
+	if fenced := a.validateLocalManagedBranch(ctx, state, repoURL, cleanBranch, baseSHA, RefKindCheckpoint, req.Epoch); fenced != nil {
 		return &BindMigrationStartResp{
 			OK:           false,
 			StaleEpoch:   fenced.StaleEpoch,
@@ -2185,7 +2178,7 @@ func (a *NodeActor) bindMigrationStartLocked(ctx context.Context, req *BindMigra
 
 	state.MigrationStartSHA = baseSHA
 	state.MigrationStartEpoch = req.Epoch
-	if err := a.recordRegisteredBranchLocked(&state, repoURL, cleanBranch, baseSHA, git.KindCheckpointBranch, req.Epoch); err != nil {
+	if err := a.recordRegisteredBranchLocked(&state, repoURL, cleanBranch, baseSHA, RefKindCheckpoint, req.Epoch); err != nil {
 		return nil, false, err
 	}
 	queueWasEmpty := len(state.PendingBranchRegs) == 0
@@ -2196,9 +2189,9 @@ func (a *NodeActor) bindMigrationStartLocked(ctx context.Context, req *BindMigra
 		RepoURL:  repoURL,
 		Branch:   cleanBranch,
 		BaseSHA:  baseSHA,
-		Kind:     git.KindCheckpointBranch,
+		Kind:     RefKindCheckpoint,
 	})
-	stampRegisteredBranchSnapshot(&state)
+	a.stampRegisteredBranchSnapshot(&state)
 	currentEpoch := state.CurrentEpoch
 	if err := a.saveStateLocked(ctx, state); err != nil {
 		return nil, false, err
@@ -2238,21 +2231,21 @@ func (a *NodeActor) GetMigrationStart(ctx context.Context, req *GetMigrationStar
 
 // RegisterCheckpointBranch enforces epoch fencing and registers an e<epoch> checkpoint branch via RunNotifier before push.
 func (a *NodeActor) RegisterCheckpointBranch(ctx context.Context, req *RegisterCheckpointBranchReq) (*EpochFencedResp, error) {
-	return a.registerManagedBranch(ctx, req.Epoch, req.RepoURL, req.Branch, req.BaseSHA, git.KindCheckpointBranch)
+	return a.registerManagedBranch(ctx, req.Epoch, req.RepoURL, req.Branch, req.BaseSHA, RefKindCheckpoint)
 }
 
 // RegisterWorkBranch enforces epoch fencing and registers the node's final branch via RunNotifier
 // before push. A `sofa/candidate/` ref is a per-epoch candidate publication; everything else keeps
 // the historical shared work-branch kind.
 func (a *NodeActor) RegisterWorkBranch(ctx context.Context, req *RegisterWorkBranchReq) (*EpochFencedResp, error) {
-	kind := git.KindWorkBranch
-	if git.IsCandidateBranch(req.Branch) {
-		kind = git.KindCandidateBranch
+	kind := RefKindWork
+	if a.domain.IsCandidateRef(req.Branch) {
+		kind = RefKindCandidate
 	}
 	return a.registerManagedBranch(ctx, req.Epoch, req.RepoURL, req.Branch, req.BaseSHA, kind)
 }
 
-func (a *NodeActor) registerManagedBranch(ctx context.Context, reqEpoch uint64, repoURL, branch, baseSHA string, kind git.BranchKind) (*EpochFencedResp, error) {
+func (a *NodeActor) registerManagedBranch(ctx context.Context, reqEpoch uint64, repoURL, branch, baseSHA string, kind RefKind) (*EpochFencedResp, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2260,11 +2253,11 @@ func (a *NodeActor) registerManagedBranch(ctx context.Context, reqEpoch uint64, 
 	if repoURL == "" {
 		return errorResp(errCodeInvalidInput, "repository url is required"), nil
 	}
-	cleanBranch, err := git.NormalizeBranchName(branch)
+	cleanBranch, err := a.domain.NormalizeRef(branch)
 	if err != nil {
 		return errorResp(errCodeInvalidInput, err.Error()), nil
 	}
-	if !git.IsValidCommitSHA(baseSHA) {
+	if !a.domain.ValidRevision(baseSHA) {
 		return errorResp(errCodeInvalidBaseSHA, baseSHA), nil
 	}
 
@@ -2283,16 +2276,16 @@ func (a *NodeActor) registerManagedBranch(ctx context.Context, reqEpoch uint64, 
 		a.mu.Unlock()
 		return resp, nil
 	}
-	if resp := validateOwnedManagedBranchName(state.RunID, state.NodeAddr, cleanBranch, kind, reqEpoch); resp != nil {
+	if resp := a.validateOwnedManagedBranchName(state.RunID, state.NodeAddr, cleanBranch, kind, reqEpoch); resp != nil {
 		a.mu.Unlock()
 		return resp, nil
 	}
 
 	branchMap := state.RegisteredWorkBranches
-	if kind == git.KindCheckpointBranch {
+	if kind == RefKindCheckpoint {
 		branchMap = state.RegisteredCheckpointBranches
 	}
-	key := branchRegistrationKey(repoURL, cleanBranch)
+	key := a.branchRegistrationKey(repoURL, cleanBranch)
 	if existing, ok := branchMap[key]; ok {
 		if reqEpoch < existing.Epoch {
 			resp := staleEpochResp(state.CurrentEpoch)
@@ -2345,23 +2338,23 @@ func (a *NodeActor) registerManagedBranch(ctx context.Context, reqEpoch uint64, 
 
 // registerManagedBranchLocally is the slice-108b async mode: the registration is fenced, recorded and
 // queued inside this turn and only published afterwards, so the node never blocks on the RunActor.
-func (a *NodeActor) registerManagedBranchLocally(ctx context.Context, reqEpoch uint64, repoURL, cleanBranch, baseSHA string, kind git.BranchKind) (*EpochFencedResp, error) {
+func (a *NodeActor) registerManagedBranchLocally(ctx context.Context, reqEpoch uint64, repoURL, cleanBranch, baseSHA string, kind RefKind) (*EpochFencedResp, error) {
 	a.mu.Lock()
 	state, err := a.loadStateLocked(ctx)
 	if err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
-	if resp := a.validateLocalManagedBranch(state, repoURL, cleanBranch, baseSHA, kind, reqEpoch); resp != nil {
+	if resp := a.validateLocalManagedBranch(ctx, state, repoURL, cleanBranch, baseSHA, kind, reqEpoch); resp != nil {
 		a.mu.Unlock()
 		return resp, nil
 	}
 
 	branchMap := state.RegisteredWorkBranches
-	if kind == git.KindCheckpointBranch {
+	if kind == RefKindCheckpoint {
 		branchMap = state.RegisteredCheckpointBranches
 	}
-	if existing, ok := branchMap[branchRegistrationKey(repoURL, cleanBranch)]; ok {
+	if existing, ok := branchMap[a.branchRegistrationKey(repoURL, cleanBranch)]; ok {
 		if reqEpoch < existing.Epoch {
 			resp := staleEpochResp(state.CurrentEpoch)
 			a.mu.Unlock()
@@ -2390,7 +2383,7 @@ func (a *NodeActor) registerManagedBranchLocally(ctx context.Context, reqEpoch u
 	})
 	// The trailing node event carries the full branch snapshot, so refreshing it here is what lets
 	// the RunActor converge without a per-registration RPC.
-	stampRegisteredBranchSnapshot(&state)
+	a.stampRegisteredBranchSnapshot(&state)
 	currentEpoch := state.CurrentEpoch
 	if err := a.saveStateLocked(ctx, state); err != nil {
 		a.mu.Unlock()
@@ -2415,22 +2408,25 @@ func (a *NodeActor) asyncBranchOutbox() bool {
 // validateOwnedManagedBranchName enforces the exact deterministic name of a node-owned work or
 // candidate branch. It is shared by the inline and async registration paths so neither can accept a
 // hand-built prefix or another node's ref.
-func validateOwnedManagedBranchName(runID, nodeAddr, cleanBranch string, kind git.BranchKind, epoch uint64) *EpochFencedResp {
+func (a *NodeActor) validateOwnedManagedBranchName(runID, nodeAddr, cleanBranch string, kind RefKind, epoch uint64) *EpochFencedResp {
 	var expected string
 	switch kind {
-	case git.KindWorkBranch:
+	case RefKindWork:
 		// A non-managed branch keeps the historical path: the Run notifier decides whether it is a
 		// protected source or a plain ownership conflict, so the protected-source verdict is not
 		// masked by the exact-name rule.
 		if !strings.HasPrefix(cleanBranch, "sofa/work/") {
 			return nil
 		}
-		expected = git.WorkBranchName(runID, nodeAddr)
-	case git.KindCandidateBranch:
-		expected = git.CandidateBranchName(runID, nodeAddr, epoch)
+	case RefKindCandidate:
 	default:
 		return nil
 	}
+	owned, err := a.domain.OwnedRef(kind, runID, nodeAddr, epoch)
+	if err != nil {
+		return nil
+	}
+	expected = owned
 	if cleanBranch != expected {
 		return errorResp(errCodeBranchOwnershipConflict, fmt.Sprintf("branch %q is not the managed branch %q of node %q",
 			cleanBranch, expected, nodeAddr))
@@ -2441,28 +2437,30 @@ func validateOwnedManagedBranchName(runID, nodeAddr, cleanBranch string, kind gi
 // validateLocalManagedBranch applies the epoch fence, the protected-source/base-SHA fencing and the
 // exact managed-branch ownership rule of the Run ledger inside the node's own turn. It returns nil
 // when the registration is legal.
-func (a *NodeActor) validateLocalManagedBranch(state persistedNodeState, repoURL, cleanBranch, baseSHA string, kind git.BranchKind, reqEpoch uint64) *EpochFencedResp {
+func (a *NodeActor) validateLocalManagedBranch(ctx context.Context, state persistedNodeState, repoURL, cleanBranch, baseSHA string, kind RefKind, reqEpoch uint64) *EpochFencedResp {
 	if reqEpoch != state.CurrentEpoch {
 		return staleEpochResp(state.CurrentEpoch)
 	}
-	var expected string
-	switch kind {
-	case git.KindWorkBranch:
-		expected = git.WorkBranchName(state.RunID, state.NodeAddr)
-	case git.KindCandidateBranch:
-		expected = git.CandidateBranchName(state.RunID, state.NodeAddr, reqEpoch)
-	case git.KindCheckpointBranch:
-		expected = git.CheckpointBranchName(state.RunID, state.NodeAddr, reqEpoch)
-	default:
-		return errorResp(errCodeInvalidInput, fmt.Sprintf("unsupported branch kind %q", kind))
+	expected, err := a.domain.OwnedRef(kind, state.RunID, state.NodeAddr, reqEpoch)
+	if err != nil {
+		return errorResp(errCodeInvalidInput, err.Error())
 	}
 	// The protected-source / base-SHA verdict is decided first: a protected source branch can never
 	// carry a managed name, so classifying it as an ownership conflict would hide the real reason.
-	var sources []git.SourceRef
+	var sources []SourceRef
 	if state.Dispatch != nil {
 		sources = state.Dispatch.ProtectedSources
 	}
-	if err := git.NewLedger(sources...).Register(repoURL, cleanBranch, baseSHA, kind, state.NodeAddr, reqEpoch); err != nil {
+	if err := a.domain.ValidateRefRegistration(ctx, RefRegistration{
+		RunID:            state.RunID,
+		NodeAddr:         state.NodeAddr,
+		Epoch:            reqEpoch,
+		RepoURL:          repoURL,
+		Name:             cleanBranch,
+		Revision:         baseSHA,
+		Kind:             kind,
+		ProtectedSources: sources,
+	}); err != nil {
 		return mapDomainErrToResp(err)
 	}
 	if cleanBranch != expected {
@@ -2472,24 +2470,24 @@ func (a *NodeActor) validateLocalManagedBranch(state persistedNodeState, repoURL
 	return nil
 }
 
-func (a *NodeActor) recordRegisteredBranchLocked(state *persistedNodeState, repoURL, cleanBranch, baseSHA string, kind git.BranchKind, reqEpoch uint64) error {
+func (a *NodeActor) recordRegisteredBranchLocked(state *persistedNodeState, repoURL, cleanBranch, baseSHA string, kind RefKind, reqEpoch uint64) error {
 	entry := registeredBranchEntry{
 		RepoURL: repoURL,
 		Branch:  cleanBranch,
 		BaseSHA: baseSHA,
 		Epoch:   reqEpoch,
 	}
-	if kind == git.KindCheckpointBranch {
+	if kind == RefKindCheckpoint {
 		if state.RegisteredCheckpointBranches == nil {
 			state.RegisteredCheckpointBranches = make(map[string]registeredBranchEntry)
 		}
-		state.RegisteredCheckpointBranches[branchRegistrationKey(repoURL, cleanBranch)] = entry
+		state.RegisteredCheckpointBranches[a.branchRegistrationKey(repoURL, cleanBranch)] = entry
 		return nil
 	}
 	if state.RegisteredWorkBranches == nil {
 		state.RegisteredWorkBranches = make(map[string]registeredBranchEntry)
 	}
-	state.RegisteredWorkBranches[branchRegistrationKey(repoURL, cleanBranch)] = entry
+	state.RegisteredWorkBranches[a.branchRegistrationKey(repoURL, cleanBranch)] = entry
 	return nil
 }
 
@@ -2501,11 +2499,11 @@ func (a *NodeActor) BeginCheckpoint(ctx context.Context, req *BeginCheckpointReq
 	if req == nil {
 		return nil, errors.New("node: begin checkpoint request is nil")
 	}
-	cleanBranch, err := git.NormalizeBranchName(req.Branch)
+	cleanBranch, err := a.domain.NormalizeRef(req.Branch)
 	if err != nil {
 		return &BeginCheckpointResp{ErrorCode: errCodeInvalidInput, ErrorMessage: err.Error()}, nil
 	}
-	if !git.IsValidCommitSHA(req.InitialSHA) {
+	if err := a.hooks.ValidateCheckpoint(ctx, req.Epoch, CheckpointRef{Revision: req.InitialSHA, WorkspaceRef: cleanBranch}); err != nil {
 		return &BeginCheckpointResp{ErrorCode: errCodeInvalidBaseSHA, ErrorMessage: "initial_sha " + req.InitialSHA}, nil
 	}
 	if err := req.Diary.Validate(); err != nil {
@@ -2554,7 +2552,7 @@ func (a *NodeActor) AppendFinalSHA(ctx context.Context, req *AppendFinalSHAReq) 
 	if req == nil {
 		return nil, errors.New("node: append final sha request is nil")
 	}
-	if !git.IsValidCommitSHA(req.FinalSHA) {
+	if err := a.hooks.ValidatePublish(ctx, req.Epoch, PublishPayload{Epoch: req.Epoch, Ref: CheckpointRef{Revision: req.FinalSHA}}); err != nil {
 		return errorResp(errCodeInvalidBaseSHA, "final_sha "+req.FinalSHA), nil
 	}
 
@@ -2594,7 +2592,7 @@ func (a *NodeActor) CompleteCheckpoint(ctx context.Context, req *CompleteCheckpo
 	if req == nil {
 		return nil, errors.New("node: complete checkpoint request is nil")
 	}
-	if !git.IsValidCommitSHA(req.FinalSHA) {
+	if err := a.hooks.ValidatePublish(ctx, req.Epoch, PublishPayload{Epoch: req.Epoch, Ref: CheckpointRef{Revision: req.FinalSHA}}); err != nil {
 		return errorResp(errCodeInvalidBaseSHA, "final_sha "+req.FinalSHA), nil
 	}
 	if req.ArtifactsSnapshot != nil {
@@ -2887,7 +2885,7 @@ func (a *NodeActor) prepareHumanWakeLocked(state *persistedNodeState, now time.T
 	state.PausePending = false
 	state.Outcome = nil
 	state.LastError = ""
-	upsertPendingEventAck(state, NodeEventNotification{
+	a.upsertPendingEventAck(state, NodeEventNotification{
 		RunID:      state.RunID,
 		NodeAddr:   state.NodeAddr,
 		Epoch:      state.CurrentEpoch,
@@ -3240,14 +3238,14 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		return a.failDispatch(ctx, expectedEpoch, notifyRun, "node: slot manager unavailable")
 	}
 	leaseKey := fmt.Sprintf("%s/%s/e%d", runID, nodeAddr, expectedEpoch)
-	requireHostSandbox := dispatchRequiresHostSandbox(spec.Sandboxes, spec.Worker)
+	requireHostSandbox := a.domain.RequiresHostSandbox(spec.Sandboxes, spec.Worker)
 	requiredArch := spec.RequiredArch
 	if requireHostSandbox {
 		// A host sandbox runs directly on the worker machine, so the container platform arch is
 		// meaningless: the worker's own GOOS/GOARCH is what serves it.
 		requiredArch = ""
 	}
-	demand := sandboxResourceDemand(spec.Sandboxes, spec.Worker)
+	demand := a.domain.SandboxDemand(spec.Sandboxes, spec.Worker)
 	claimResp, claimErr := slotMgr.ClaimSlot(ctx, &registry.ClaimSlotReq{
 		LeaseKey:           leaseKey,
 		OwnerActorType:     ActorType,
@@ -3263,7 +3261,7 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		Affinities:         demand.Affinities,
 		// Slice 146: the worker instance's dynamically evaluated tolerations ride the claim so a
 		// tainted pool admits exactly the nodes that tolerate it.
-		Tolerations: slices.Clone(spec.Worker.Tolerations),
+		Tolerations: a.domain.Tolerations(spec.Worker),
 		TaskKind:    registry.TaskKindWorker,
 	})
 	if claimErr != nil || claimResp == nil || !claimResp.Granted {
@@ -3325,7 +3323,7 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 	state.AllocatedDevices = slices.Clone(claimResp.DeviceIDs)
 	state.LastError = ""
 	if notifyRun {
-		upsertPendingEventAck(&state, NodeEventNotification{
+		a.upsertPendingEventAck(&state, NodeEventNotification{
 			RunID:      runID,
 			NodeAddr:   nodeAddr,
 			Epoch:      expectedEpoch,
@@ -3345,7 +3343,7 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		return a.failDispatch(ctx, expectedEpoch, notifyRun, "node: worker dispatcher unavailable")
 	}
 
-	startReq, buildErr := buildDaemonStartNodeRequest(spec, expectedEpoch, claimResp, resolvedEnv, secretKeys,
+	startReq, buildErr := a.buildDaemonStartNodeRequest(ctx, spec, expectedEpoch, claimResp, resolvedEnv, secretKeys,
 		a.presignedGetURLs(ctx, &state, spec), state.PendingArbitrationDirective, state.ArbitrationCompleted, state.PreviousBaselineCheckpoints)
 	var startResp daemon.StartNodeResponse
 	startErr := buildErr
@@ -3470,7 +3468,7 @@ func (a *NodeActor) handleStartNodeFailure(ctx context.Context, failure startFai
 	state.Status = StatusQueuedSlot
 	state.LastError = failure.errMsg
 	if failure.notifyRun {
-		upsertPendingEventAck(&state, NodeEventNotification{
+		a.upsertPendingEventAck(&state, NodeEventNotification{
 			RunID:        state.RunID,
 			NodeAddr:     state.NodeAddr,
 			Epoch:        state.CurrentEpoch,
@@ -3572,7 +3570,7 @@ func (a *NodeActor) enterQueuedSlot(
 	state.Status = StatusQueuedSlot
 	state.LastError = reason
 	if notifyRun {
-		upsertPendingEventAck(&state, NodeEventNotification{
+		a.upsertPendingEventAck(&state, NodeEventNotification{
 			RunID:        state.RunID,
 			NodeAddr:     state.NodeAddr,
 			Epoch:        expectedEpoch,
@@ -3617,7 +3615,7 @@ func (a *NodeActor) pauseNodeFromPendingLocked(state *persistedNodeState) NodeEv
 		ErrorMessage: state.LastError,
 		OccurredAt:   a.clock(),
 	}
-	upsertPendingEventAck(state, ev)
+	a.upsertPendingEventAck(state, ev)
 	return ev
 }
 
@@ -3641,7 +3639,7 @@ func (a *NodeActor) failDispatch(ctx context.Context, expectedEpoch uint64, noti
 	state.Status = StatusFailed
 	state.LastError = reason
 	if notifyRun {
-		upsertPendingEventAck(&state, NodeEventNotification{
+		a.upsertPendingEventAck(&state, NodeEventNotification{
 			RunID:        state.RunID,
 			NodeAddr:     state.NodeAddr,
 			Epoch:        expectedEpoch,
@@ -3714,35 +3712,6 @@ func (a *NodeActor) saveStateLocked(ctx context.Context, state persistedNodeStat
 	return nil
 }
 
-// dispatchRequiresHostSandbox reports whether the node's selected sandbox runs on the host, so
-// the claim can require a worker that opted into host execution. The catalog is keyed by every
-// canonical/raw address and simple name, matching whatever address the worker reference holds.
-func dispatchRequiresHostSandbox(catalog map[string]sandboxspec.SandboxConfig, worker workerspec.Config) bool {
-	addr := workerspec.BlockAddress(worker.Sandbox)
-	if addr == "" {
-		return false
-	}
-	cfg, ok := catalog[addr]
-	if !ok {
-		return false
-	}
-	return strings.TrimSpace(cfg.Runtime) == sandboxspec.HostRuntime
-}
-
-// sandboxResourceDemand resolves the selected sandbox's scheduler demand through the shared
-// sandbox-spec mapper, so the node and merge dispatch surfaces can never drift.
-func sandboxResourceDemand(catalog map[string]sandboxspec.SandboxConfig, worker workerspec.Config) sandboxspec.SchedulerDemand {
-	addr := workerspec.BlockAddress(worker.Sandbox)
-	if addr == "" {
-		return sandboxspec.DefaultSchedulerDemand()
-	}
-	cfg, ok := catalog[addr]
-	if !ok {
-		return sandboxspec.DefaultSchedulerDemand()
-	}
-	return sandboxspec.SchedulerDemandFor(cfg)
-}
-
 // clampSlotRetry keeps registry-advised backoff inside [1s, DefaultClaimRetryInterval] so a
 // queued node neither busy-spins nor retries at (or after) the pending TTL, which would race the
 // registry expiry and lose its FIFO position and drain reservation.
@@ -3756,7 +3725,7 @@ func clampSlotRetry(d time.Duration) time.Duration {
 	return d
 }
 
-func mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string, req *StartOrResumeReq) *DispatchSpec {
+func (a *NodeActor) mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string, req *StartOrResumeReq) *DispatchSpec {
 	out := &DispatchSpec{
 		RunID:    runID,
 		NodeAddr: nodeAddr,
@@ -3809,7 +3778,7 @@ func mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string, req *StartOrR
 	if s := strings.TrimSpace(req.RequiredArch); s != "" {
 		out.RequiredArch = s
 	}
-	if !isZeroWorkerConfig(req.Worker) {
+	if !a.domain.WorkerPlanEmpty(req.Worker) {
 		out.Worker = req.Worker
 	}
 	if req.SystemPrompt != "" {
@@ -3818,8 +3787,9 @@ func mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string, req *StartOrR
 	if req.Prompt != "" {
 		out.Prompt = req.Prompt
 	}
-	out.SystemPromptSensitive = out.SystemPromptSensitive || hasSensitiveMark(req.Worker.SystemPrompt)
-	out.PromptSensitive = out.PromptSensitive || hasSensitiveMark(req.Worker.Prompt)
+	sysMarked, promptMarked := a.domain.PromptSensitive(req.Worker)
+	out.SystemPromptSensitive = out.SystemPromptSensitive || sysMarked
+	out.PromptSensitive = out.PromptSensitive || promptMarked
 	if req.QCPrompt != "" {
 		out.QCPrompt = req.QCPrompt
 	}
@@ -3878,22 +3848,6 @@ func mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string, req *StartOrR
 	return out
 }
 
-func isZeroWorkerConfig(w workerspec.Config) bool {
-	return w.Model == "" &&
-		w.Profile == "" &&
-		w.ReasoningEffort == "" &&
-		w.Permission == "" &&
-		w.Sandbox == cty.NilVal &&
-		w.Harness == cty.NilVal &&
-		w.SystemPrompt == cty.NilVal &&
-		w.Prompt == cty.NilVal &&
-		len(w.WritablePaths) == 0 &&
-		len(w.Artifacts) == 0 &&
-		len(w.Fallbacks) == 0 &&
-		len(w.Tolerations) == 0 &&
-		w.QC == nil
-}
-
 func collectRequiredKeys(spec *DispatchSpec) []string {
 	if spec == nil {
 		return nil
@@ -3938,15 +3892,20 @@ func workerCloneRef(spec *DispatchSpec) string {
 	return spec.BasedSource
 }
 
-func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *registry.ClaimSlotResp, resolvedEnv map[string]string, secretKeys []string, presignedGetURLs map[string]string, arbitrationDirective *runner.ArbitrationResumeDirective, arbitrationCompleted bool, previousBaselineCheckpoints []checkpoint.CheckpointRecord) (daemon.StartNodeRequest, error) {
-	auth := git.AuthConfig{
+func (a *NodeActor) buildDaemonStartNodeRequest(ctx context.Context, spec *DispatchSpec, epoch uint64, claim *registry.ClaimSlotResp, resolvedEnv map[string]string, secretKeys []string, presignedGetURLs map[string]string, arbitrationDirective *nibexecutor.ArbitrationResumeDirective, arbitrationCompleted bool, previousBaselineCheckpoints []checkpoint.CheckpointRecord) (daemon.StartNodeRequest, error) {
+	auth := nibexecutor.AuthConfig{
 		TokenRef:  cloneStrPtr(spec.TokenRef),
 		SSHKeyRef: cloneStrPtr(spec.SSHKeyRef),
 	}
 	// The substrate cannot name the sofa-only `worker` block type, so the request carries its
 	// canonical JSON encoding. Marshaling here yields the same bytes the dispatcher would have
 	// produced had the field kept its concrete type.
-	workerJSON, err := json.Marshal(spec.Worker)
+	workerJSON, err := a.hooks.BuildStartDomainPayload(ctx, NodeState{
+		RunID:      spec.RunID,
+		NodeAddr:   spec.NodeAddr,
+		Epoch:      epoch,
+		WorkerPlan: spec.Worker,
+	})
 	if err != nil {
 		return daemon.StartNodeRequest{}, fmt.Errorf("node: encode worker config: %w", err)
 	}
@@ -4004,7 +3963,7 @@ func resolveAllocatedDevices(spec *DispatchSpec, claim *registry.ClaimSlotResp) 
 	return slices.Clone(spec.AllocatedDevices)
 }
 
-func buildDecisionCard(runID, nodeAddr string, epoch uint64, out runner.NodeOutcome, now time.Time, widget *decisionWidgetUpload) DecisionCard {
+func buildDecisionCard(runID, nodeAddr string, epoch uint64, out nibexecutor.NodeOutcome, now time.Time, widget *decisionWidgetUpload) DecisionCard {
 	cardID := uuid.NewString()
 	if widget != nil && widget.cardID != "" {
 		cardID = widget.cardID
@@ -4030,17 +3989,17 @@ func buildDecisionCard(runID, nodeAddr string, epoch uint64, out runner.NodeOutc
 		if arb.IsOverrideConfirm {
 			card.Question = "Duo-review experts agree that QC was wrong. Approve e2 as-is, or clarify and rework?"
 			card.Options = []string{
-				string(runner.ArbitrationDirectiveApproveE2),
-				string(runner.ArbitrationDirectiveClarifyAndRework),
+				string(nibexecutor.ArbitrationDirectiveApproveE2),
+				string(nibexecutor.ArbitrationDirectiveClarifyAndRework),
 			}
-			card.Recommended = string(runner.ArbitrationDirectiveApproveE2)
+			card.Recommended = string(nibexecutor.ArbitrationDirectiveApproveE2)
 		} else {
 			card.Question = "Duo-review experts disagree. Approve e2, adopt one expert remediation plan, or clarify and rework?"
 			card.Options = []string{
-				string(runner.ArbitrationDirectiveApproveE2),
-				string(runner.ArbitrationDirectiveAdoptExpert1),
-				string(runner.ArbitrationDirectiveAdoptExpert2),
-				string(runner.ArbitrationDirectiveClarifyAndRework),
+				string(nibexecutor.ArbitrationDirectiveApproveE2),
+				string(nibexecutor.ArbitrationDirectiveAdoptExpert1),
+				string(nibexecutor.ArbitrationDirectiveAdoptExpert2),
+				string(nibexecutor.ArbitrationDirectiveClarifyAndRework),
 			}
 		}
 	case out.DecisionRequest != nil:
@@ -4076,7 +4035,7 @@ func buildDecisionCard(runID, nodeAddr string, epoch uint64, out runner.NodeOutc
 }
 
 // buildArbitrationDecisionContext deep-copies the runner payload into the persisted card context.
-func buildArbitrationDecisionContext(payload *runner.ArbitrationDecisionPayload) *ArbitrationDecisionContext {
+func buildArbitrationDecisionContext(payload *nibexecutor.ArbitrationDecisionPayload) *ArbitrationDecisionContext {
 	if payload == nil {
 		return nil
 	}
@@ -4146,7 +4105,7 @@ func formatArbitratorOpinion(role string, opinion *session.ArbitratorOpinion) st
 // buildArbitrationResumeDirective validates one arbitration answer and renders the durable ruling
 // that must reach the next epoch. Every rejection wraps both ErrInvalidInput and ErrInvalidDecision
 // so the REST layer answers HTTP 400.
-func buildArbitrationResumeDirective(card DecisionCard, selected, answer string) (*runner.ArbitrationResumeDirective, error) {
+func buildArbitrationResumeDirective(card DecisionCard, selected, answer string) (*nibexecutor.ArbitrationResumeDirective, error) {
 	if !slices.Contains(card.Options, selected) {
 		// The trailing "not a declared" detail is what the REST error mapper keys on to answer
 		// HTTP 400 instead of a 409 conflict for a malformed option.
@@ -4158,13 +4117,13 @@ func buildArbitrationResumeDirective(card DecisionCard, selected, answer string)
 		return nil, fmt.Errorf("%w: %w: arbitration card %q is missing its arbitration context",
 			ErrInvalidInput, ErrInvalidDecision, card.CardID)
 	}
-	directive := &runner.ArbitrationResumeDirective{
-		Action:        runner.ArbitrationDirectiveAction(selected),
+	directive := &nibexecutor.ArbitrationResumeDirective{
+		Action:        nibexecutor.ArbitrationDirectiveAction(selected),
 		HumanFeedback: answer,
 		TriggerRound:  arb.TriggerRound,
 	}
 	switch directive.Action {
-	case runner.ArbitrationDirectiveApproveE2:
+	case nibexecutor.ArbitrationDirectiveApproveE2:
 		directive.ResultJSON = append([]byte(nil), arb.ResultJSON...)
 		directive.CheckpointSeq = arb.CheckpointSeq
 		directive.FinalSHA = arb.FinalSHA
@@ -4174,21 +4133,21 @@ func buildArbitrationResumeDirective(card DecisionCard, selected, answer string)
 			return nil, fmt.Errorf("%w: %w: arbitration card %q cannot approve e2: %v",
 				ErrInvalidInput, ErrInvalidDecision, card.CardID, err)
 		}
-	case runner.ArbitrationDirectiveAdoptExpert1:
+	case nibexecutor.ArbitrationDirectiveAdoptExpert1:
 		if arb.Expert1 == nil {
 			return nil, fmt.Errorf("%w: %w: arbitration card %q is missing the expert1 opinion",
 				ErrInvalidInput, ErrInvalidDecision, card.CardID)
 		}
 		directive.SelectedExpertRole = "expert1"
 		directive.SelectedPlan = arb.Expert1.RemediationPlan
-	case runner.ArbitrationDirectiveAdoptExpert2:
+	case nibexecutor.ArbitrationDirectiveAdoptExpert2:
 		if arb.Expert2 == nil {
 			return nil, fmt.Errorf("%w: %w: arbitration card %q is missing the expert2 opinion",
 				ErrInvalidInput, ErrInvalidDecision, card.CardID)
 		}
 		directive.SelectedExpertRole = "expert2"
 		directive.SelectedPlan = arb.Expert2.RemediationPlan
-	case runner.ArbitrationDirectiveClarifyAndRework:
+	case nibexecutor.ArbitrationDirectiveClarifyAndRework:
 		if answer == "" {
 			return nil, fmt.Errorf("%w: %w: clarify_and_rework requires non-empty answer_text: answer_text is required",
 				ErrInvalidInput, ErrInvalidDecision)
@@ -4210,7 +4169,7 @@ type decisionWidgetUpload struct {
 // would actually persist this report. The body only reads state, so a stale-epoch, stale-lease or
 // aborted report is discarded here before the durable blob store is touched.
 func (a *NodeActor) decisionWidgetAcceptable(ctx context.Context, req *daemon.NodeOutcomeReport) bool {
-	if req.Aborted || req.Outcome.Status != runner.StatusWaitingHuman || req.Outcome.DecisionRequest == nil {
+	if req.Aborted || req.Outcome.Status != nibexecutor.StatusWaitingHuman || req.Outcome.DecisionRequest == nil {
 		return false
 	}
 	a.mu.Lock()
@@ -4242,7 +4201,7 @@ func (a *NodeActor) discardDecisionWidget(ctx context.Context, widget *decisionW
 // mutex is taken. It never fails the caller: a broken store or a fenced-out report degrades to the
 // inline fallback.
 func (a *NodeActor) prepareDecisionWidget(ctx context.Context, req *daemon.NodeOutcomeReport) *decisionWidgetUpload {
-	if req.Outcome.Status != runner.StatusWaitingHuman || req.Outcome.DecisionRequest == nil {
+	if req.Outcome.Status != nibexecutor.StatusWaitingHuman || req.Outcome.DecisionRequest == nil {
 		return nil
 	}
 	upload := &decisionWidgetUpload{cardID: uuid.NewString()}
@@ -5353,19 +5312,17 @@ func mapDomainErrToResp(err error) *EpochFencedResp {
 	switch {
 	case errors.Is(err, checkpoint.ErrStaleEpoch):
 		return &EpochFencedResp{OK: false, StaleEpoch: true, ErrorCode: errCodeStaleEpoch, ErrorMessage: err.Error()}
-	case errors.Is(err, git.ErrProtectedSourceBranch):
-		return errorResp(errCodeProtectedSourceBranch, err.Error())
-	case errors.Is(err, git.ErrBranchOwnershipConflict):
-		return errorResp(errCodeBranchOwnershipConflict, err.Error())
-	case errors.Is(err, git.ErrInvalidBaseSHA):
-		return errorResp(errCodeInvalidBaseSHA, err.Error())
 	default:
+		var domainErr *DomainError
+		if errors.As(err, &domainErr) {
+			return errorResp(domainErr.Code, err.Error())
+		}
 		return errorResp(errCodeInvalidInput, err.Error())
 	}
 }
 
-func branchRegistrationKey(repoURL, cleanBranch string) string {
-	return git.NormalizeRepoURL(repoURL) + "\x00" + cleanBranch
+func (a *NodeActor) branchRegistrationKey(repoURL, cleanBranch string) string {
+	return a.domain.NormalizeRepoURL(repoURL) + "\x00" + cleanBranch
 }
 
 func findCheckpointIndex(records []checkpoint.CheckpointRecord, seq uint64) int {
@@ -5495,7 +5452,7 @@ func cloneArbitratorOpinion(in *session.ArbitratorOpinion) *session.ArbitratorOp
 	return &out
 }
 
-func cloneArbitrationPayload(in *runner.ArbitrationDecisionPayload) *runner.ArbitrationDecisionPayload {
+func cloneArbitrationPayload(in *nibexecutor.ArbitrationDecisionPayload) *nibexecutor.ArbitrationDecisionPayload {
 	if in == nil {
 		return nil
 	}
@@ -5507,7 +5464,7 @@ func cloneArbitrationPayload(in *runner.ArbitrationDecisionPayload) *runner.Arbi
 	return &out
 }
 
-func cloneArbitrationDirective(in *runner.ArbitrationResumeDirective) *runner.ArbitrationResumeDirective {
+func cloneArbitrationDirective(in *nibexecutor.ArbitrationResumeDirective) *nibexecutor.ArbitrationResumeDirective {
 	if in == nil {
 		return nil
 	}
@@ -5527,7 +5484,7 @@ func cloneDecisionCards(src []DecisionCard) []DecisionCard {
 	return out
 }
 
-func cloneNodeOutcome(o *runner.NodeOutcome) *runner.NodeOutcome {
+func cloneNodeOutcome(o *nibexecutor.NodeOutcome) *nibexecutor.NodeOutcome {
 	if o == nil {
 		return nil
 	}
@@ -5583,11 +5540,11 @@ func isTerminalNodeEventStatus(status NodeStatus) bool {
 // event: trap answers are keyed by (epoch, CardID) because several answers legitimately share one
 // (epoch, RUNNING) identity, and losing one silently stalls the RunActor's `after` chain forever.
 // Plain status events keep the historical replace/merge rules among themselves only.
-func upsertPendingEventAck(state *persistedNodeState, event NodeEventNotification) {
+func (a *NodeActor) upsertPendingEventAck(state *persistedNodeState, event NodeEventNotification) {
 	event = cloneNodeEventNotification(event)
 	// Every queued node event carries the node's full branch snapshot: this is how the RunActor
 	// ledger converges without one upward RPC per registration (slice 108b).
-	event.RegisteredBranches = collectRegisteredBranchesLocked(state)
+	event.RegisteredBranches = a.collectRegisteredBranchesLocked(state)
 
 	if event.TrapAnswer != nil {
 		cardID := strings.TrimSpace(event.TrapAnswer.CardID)
@@ -5723,15 +5680,15 @@ func isNodeOutboxEmpty(state *persistedNodeState) bool {
 // collectRegisteredBranchesLocked returns the full branch snapshot the node has registered locally.
 // The snapshot is stable (sorted by repo URL, branch, then epoch) so the RunActor can merge it
 // monotonically and two consecutive snapshots never disagree on ordering.
-func collectRegisteredBranchesLocked(state *persistedNodeState) []git.BranchEntry {
+func (a *NodeActor) collectRegisteredBranchesLocked(state *persistedNodeState) []RefEntry {
 	total := len(state.RegisteredCheckpointBranches) + len(state.RegisteredWorkBranches)
 	if total == 0 {
 		return nil
 	}
-	out := make([]git.BranchEntry, 0, total)
-	appendEntries := func(entries map[string]registeredBranchEntry, kind git.BranchKind) {
+	out := make([]RefEntry, 0, total)
+	appendEntries := func(entries map[string]registeredBranchEntry, kind RefKind) {
 		for _, entry := range entries {
-			out = append(out, git.BranchEntry{
+			out = append(out, RefEntry{
 				RepoURL:    entry.RepoURL,
 				Branch:     entry.Branch,
 				BaseSHA:    entry.BaseSHA,
@@ -5742,13 +5699,13 @@ func collectRegisteredBranchesLocked(state *persistedNodeState) []git.BranchEntr
 			})
 		}
 	}
-	appendEntries(state.RegisteredCheckpointBranches, git.KindCheckpointBranch)
+	appendEntries(state.RegisteredCheckpointBranches, RefKindCheckpoint)
 	for _, entry := range state.RegisteredWorkBranches {
-		kind := git.KindWorkBranch
-		if git.IsCandidateBranch(entry.Branch) {
-			kind = git.KindCandidateBranch
+		kind := RefKindWork
+		if a.domain.IsCandidateRef(entry.Branch) {
+			kind = RefKindCandidate
 		}
-		out = append(out, git.BranchEntry{
+		out = append(out, RefEntry{
 			RepoURL:    entry.RepoURL,
 			Branch:     entry.Branch,
 			BaseSHA:    entry.BaseSHA,
@@ -5772,8 +5729,8 @@ func collectRegisteredBranchesLocked(state *persistedNodeState) []git.BranchEntr
 
 // stampRegisteredBranchSnapshot refreshes the branch snapshot of every queued node event, so the
 // next delivered event already carries the branches the node registered since it was queued.
-func stampRegisteredBranchSnapshot(state *persistedNodeState) {
-	snapshot := collectRegisteredBranchesLocked(state)
+func (a *NodeActor) stampRegisteredBranchSnapshot(state *persistedNodeState) {
+	snapshot := a.collectRegisteredBranchesLocked(state)
 	for i := range state.PendingEventAcks {
 		state.PendingEventAcks[i].RegisteredBranches = slices.Clone(snapshot)
 	}

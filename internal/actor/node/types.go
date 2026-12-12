@@ -15,7 +15,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
-	"github.com/lonegunmanb/sofa/internal/git"
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	mcppkg "github.com/lonegunmanb/sofa/internal/mcp"
@@ -26,8 +25,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/session"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
-	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
 const (
@@ -334,13 +332,13 @@ type WorkerDispatcher interface {
 
 // RegisterManagedBranchReq notifies RunActor to record a managed branch in the Run Git ledger before remote push.
 type RegisterManagedBranchReq struct {
-	RunID    string         `json:"run_id"`
-	NodeAddr string         `json:"node_addr"`
-	Epoch    uint64         `json:"epoch"`
-	RepoURL  string         `json:"repo_url"`
-	Branch   string         `json:"branch"`
-	BaseSHA  string         `json:"base_sha"`
-	Kind     git.BranchKind `json:"kind"`
+	RunID    string  `json:"run_id"`
+	NodeAddr string  `json:"node_addr"`
+	Epoch    uint64  `json:"epoch"`
+	RepoURL  string  `json:"repo_url"`
+	Branch   string  `json:"branch"`
+	BaseSHA  string  `json:"base_sha"`
+	Kind     RefKind `json:"kind"`
 }
 
 // BranchOutboxMessageID returns the deterministic outbox identity of one managed-branch
@@ -352,18 +350,18 @@ func BranchOutboxMessageID(req RegisterManagedBranchReq) string {
 
 // NodeEventNotification informs RunActor when a NodeActor transitions state, pauses for human input, or finishes.
 type NodeEventNotification struct {
-	RunID        string              `json:"run_id"`
-	NodeAddr     string              `json:"node_addr"`
-	Epoch        uint64              `json:"epoch"`
-	Status       NodeStatus          `json:"status"`
-	Outcome      *runner.NodeOutcome `json:"outcome,omitempty"`
-	DecisionCard *DecisionCard       `json:"decision_card,omitempty"`
-	TrapAnswer   *TrapAnswer         `json:"trap_answer,omitempty"`
-	ErrorMessage string              `json:"error_message,omitempty"`
-	OccurredAt   time.Time           `json:"occurred_at"`
+	RunID        string                   `json:"run_id"`
+	NodeAddr     string                   `json:"node_addr"`
+	Epoch        uint64                   `json:"epoch"`
+	Status       NodeStatus               `json:"status"`
+	Outcome      *nibexecutor.NodeOutcome `json:"outcome,omitempty"`
+	DecisionCard *DecisionCard            `json:"decision_card,omitempty"`
+	TrapAnswer   *TrapAnswer              `json:"trap_answer,omitempty"`
+	ErrorMessage string                   `json:"error_message,omitempty"`
+	OccurredAt   time.Time                `json:"occurred_at"`
 	// RegisteredBranches piggybacks this node's managed-branch snapshot so the Run ledger converges
 	// without one cross-actor RPC per branch registration (slice 108b).
-	RegisteredBranches []git.BranchEntry `json:"registered_branches,omitempty"`
+	RegisteredBranches []RefEntry `json:"registered_branches,omitempty"`
 }
 
 // TrapAnswer is the resolved answer of a `trap "human"` decision card submitted by a human.
@@ -451,32 +449,32 @@ type DispatchSpec struct {
 	BasedSource string `json:"based_source,omitempty"`
 	// ProtectedSources mirrors the Run ledger's protected source refs so this node can fence branch
 	// registrations locally, without an upward RunActor RPC (slice 108b).
-	ProtectedSources []git.SourceRef `json:"protected_sources,omitempty"`
+	ProtectedSources []SourceRef `json:"protected_sources,omitempty"`
 	// BaseAnchorRef is the Run-owned `sofa/base/<run>/<node>` ref that serves BaseSHA. The worker
 	// clones from it instead of the rewritable upstream ref, so a forced source rewrite can never
 	// make a pinned base unfetchable.
-	BaseAnchorRef string            `json:"base_anchor_ref,omitempty"`
-	BaseSHA       string            `json:"base_sha,omitempty"`
-	RequiredArch  string            `json:"required_arch,omitempty"`
-	Worker        workerspec.Config `json:"worker"`
-	SystemPrompt  string            `json:"system_prompt,omitempty"`
-	Prompt        string            `json:"prompt,omitempty"`
-	QCPrompt      string            `json:"qc_prompt,omitempty"`
+	BaseAnchorRef string          `json:"base_anchor_ref,omitempty"`
+	BaseSHA       string          `json:"base_sha,omitempty"`
+	RequiredArch  string          `json:"required_arch,omitempty"`
+	Worker        json.RawMessage `json:"worker"`
+	SystemPrompt  string          `json:"system_prompt,omitempty"`
+	Prompt        string          `json:"prompt,omitempty"`
+	QCPrompt      string          `json:"qc_prompt,omitempty"`
 	// SystemPromptSensitive/PromptSensitive remember the sensitivity marks of the planned prompt
 	// values. The state store does not preserve cty value marks, so they are captured at dispatch
 	// time for the read-only config projection.
-	SystemPromptSensitive bool                                    `json:"system_prompt_sensitive,omitempty"`
-	PromptSensitive       bool                                    `json:"prompt_sensitive,omitempty"`
-	Sandboxes             map[string]sandboxspec.SandboxConfig    `json:"sandboxes,omitempty"`
-	Harnesses             map[string]harnessspec.HarnessConfig    `json:"harnesses,omitempty"`
-	ModelProviders        map[string]provider.Config              `json:"model_providers,omitempty"`
-	MCPServers            []mcppkg.Config                         `json:"mcp_servers,omitempty"`
-	MCPResources          []toolruntime.MCPResourceSpec           `json:"mcp_resources,omitempty"`
-	Tools                 map[string]plan.ToolSpec                `json:"tools,omitempty"`
-	ToolEnvs              map[string]runner.ExternalToolEnvConfig `json:"tool_envs,omitempty"`
-	Imports               []artifact.ImportRequest                `json:"imports,omitempty"`
-	PlanBlobKey           string                                  `json:"plan_blob_key,omitempty"`
-	PlanSHA256            string                                  `json:"plan_sha256,omitempty"`
+	SystemPromptSensitive bool                                         `json:"system_prompt_sensitive,omitempty"`
+	PromptSensitive       bool                                         `json:"prompt_sensitive,omitempty"`
+	Sandboxes             map[string]sandboxspec.SandboxConfig         `json:"sandboxes,omitempty"`
+	Harnesses             map[string]harnessspec.HarnessConfig         `json:"harnesses,omitempty"`
+	ModelProviders        map[string]provider.Config                   `json:"model_providers,omitempty"`
+	MCPServers            []mcppkg.Config                              `json:"mcp_servers,omitempty"`
+	MCPResources          []toolruntime.MCPResourceSpec                `json:"mcp_resources,omitempty"`
+	Tools                 map[string]plan.ToolSpec                     `json:"tools,omitempty"`
+	ToolEnvs              map[string]nibexecutor.ExternalToolEnvConfig `json:"tool_envs,omitempty"`
+	Imports               []artifact.ImportRequest                     `json:"imports,omitempty"`
+	PlanBlobKey           string                                       `json:"plan_blob_key,omitempty"`
+	PlanSHA256            string                                       `json:"plan_sha256,omitempty"`
 	// SensitiveVarValues carries the unmarked raw values of sensitive input variables so the worker
 	// can scrub them from logs and metadata; it must never be forwarded into the container env.
 	SensitiveVarValues []string                   `json:"sensitive_var_values,omitempty"`
@@ -493,45 +491,45 @@ type DispatchSpec struct {
 
 // StartOrResumeReq dispatches or resumes a NodeActor execution.
 type StartOrResumeReq struct {
-	RunID           string            `json:"run_id"`
-	NodeAddr        string            `json:"node_addr"`
-	Namespace       string            `json:"namespace,omitempty"`
-	RunOverrides    map[string]string `json:"run_overrides,omitempty"`
-	RequiredEnvKeys []string          `json:"required_env_keys,omitempty"`
-	TokenRef        *string           `json:"token_ref,omitempty"`
-	SSHKeyRef       *string           `json:"ssh_key_ref,omitempty"`
-	Auth            git.AuthConfig    `json:"auth,omitempty"`
-	RepoURL         string            `json:"repo_url"`
+	RunID           string                 `json:"run_id"`
+	NodeAddr        string                 `json:"node_addr"`
+	Namespace       string                 `json:"namespace,omitempty"`
+	RunOverrides    map[string]string      `json:"run_overrides,omitempty"`
+	RequiredEnvKeys []string               `json:"required_env_keys,omitempty"`
+	TokenRef        *string                `json:"token_ref,omitempty"`
+	SSHKeyRef       *string                `json:"ssh_key_ref,omitempty"`
+	Auth            nibexecutor.AuthConfig `json:"auth,omitempty"`
+	RepoURL         string                 `json:"repo_url"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource string `json:"based_source,omitempty"`
 	// ProtectedSources mirrors the Run ledger's protected source refs so this node can fence branch
 	// registrations locally, without an upward RunActor RPC (slice 108b).
-	ProtectedSources []git.SourceRef `json:"protected_sources,omitempty"`
+	ProtectedSources []SourceRef `json:"protected_sources,omitempty"`
 	// BaseAnchorRef is the Run-owned `sofa/base/<run>/<node>` ref that serves BaseSHA. The worker
 	// clones from it instead of the rewritable upstream ref, so a forced source rewrite can never
 	// make a pinned base unfetchable.
-	BaseAnchorRef string            `json:"base_anchor_ref,omitempty"`
-	BaseSHA       string            `json:"base_sha,omitempty"`
-	RequiredArch  string            `json:"required_arch,omitempty"`
-	Worker        workerspec.Config `json:"worker"`
-	SystemPrompt  string            `json:"system_prompt,omitempty"`
-	Prompt        string            `json:"prompt,omitempty"`
-	QCPrompt      string            `json:"qc_prompt,omitempty"`
+	BaseAnchorRef string          `json:"base_anchor_ref,omitempty"`
+	BaseSHA       string          `json:"base_sha,omitempty"`
+	RequiredArch  string          `json:"required_arch,omitempty"`
+	Worker        json.RawMessage `json:"worker"`
+	SystemPrompt  string          `json:"system_prompt,omitempty"`
+	Prompt        string          `json:"prompt,omitempty"`
+	QCPrompt      string          `json:"qc_prompt,omitempty"`
 	// SystemPromptSensitive/PromptSensitive remember the sensitivity marks of the planned prompt
 	// values. The state store does not preserve cty value marks, so they are captured at dispatch
 	// time for the read-only config projection.
-	SystemPromptSensitive bool                                    `json:"system_prompt_sensitive,omitempty"`
-	PromptSensitive       bool                                    `json:"prompt_sensitive,omitempty"`
-	Sandboxes             map[string]sandboxspec.SandboxConfig    `json:"sandboxes,omitempty"`
-	Harnesses             map[string]harnessspec.HarnessConfig    `json:"harnesses,omitempty"`
-	ModelProviders        map[string]provider.Config              `json:"model_providers,omitempty"`
-	MCPServers            []mcppkg.Config                         `json:"mcp_servers,omitempty"`
-	MCPResources          []toolruntime.MCPResourceSpec           `json:"mcp_resources,omitempty"`
-	Tools                 map[string]plan.ToolSpec                `json:"tools,omitempty"`
-	ToolEnvs              map[string]runner.ExternalToolEnvConfig `json:"tool_envs,omitempty"`
-	Imports               []artifact.ImportRequest                `json:"imports,omitempty"`
-	PlanBlobKey           string                                  `json:"plan_blob_key,omitempty"`
-	PlanSHA256            string                                  `json:"plan_sha256,omitempty"`
+	SystemPromptSensitive bool                                         `json:"system_prompt_sensitive,omitempty"`
+	PromptSensitive       bool                                         `json:"prompt_sensitive,omitempty"`
+	Sandboxes             map[string]sandboxspec.SandboxConfig         `json:"sandboxes,omitempty"`
+	Harnesses             map[string]harnessspec.HarnessConfig         `json:"harnesses,omitempty"`
+	ModelProviders        map[string]provider.Config                   `json:"model_providers,omitempty"`
+	MCPServers            []mcppkg.Config                              `json:"mcp_servers,omitempty"`
+	MCPResources          []toolruntime.MCPResourceSpec                `json:"mcp_resources,omitempty"`
+	Tools                 map[string]plan.ToolSpec                     `json:"tools,omitempty"`
+	ToolEnvs              map[string]nibexecutor.ExternalToolEnvConfig `json:"tool_envs,omitempty"`
+	Imports               []artifact.ImportRequest                     `json:"imports,omitempty"`
+	PlanBlobKey           string                                       `json:"plan_blob_key,omitempty"`
+	PlanSHA256            string                                       `json:"plan_sha256,omitempty"`
 	// SensitiveVarValues carries the unmarked raw values of sensitive input variables so the worker
 	// can scrub them from logs and metadata; it must never be forwarded into the container env.
 	SensitiveVarValues    []string                   `json:"sensitive_var_values,omitempty"`
@@ -576,10 +574,10 @@ type PauseNodeResp struct {
 	Status        NodeStatus `json:"status"`
 	AbortedWorker bool       `json:"aborted_worker,omitempty"`
 	// PausePending reports that a RUNNING node accepted a cooperative pause request and will hand
-	// in its work; the node stays RUNNING until the worker reports runner.StatusPaused.
+	// in its work; the node stays RUNNING until the worker reports nibexecutor.StatusPaused.
 	PausePending bool `json:"pause_pending,omitempty"`
 	// RegisteredBranches lets DeleteRun recover registrations that never reached the Run ledger.
-	RegisteredBranches []git.BranchEntry `json:"registered_branches,omitempty"`
+	RegisteredBranches []RefEntry `json:"registered_branches,omitempty"`
 }
 
 // AdvanceForReworkReq advances epoch for fallback or MergeReworkSource repair.
@@ -689,14 +687,14 @@ type GetNodeStateResp struct {
 	PendingInterjections       []session.HumanInterjection   `json:"pending_interjections,omitempty"`
 	InterjectionLog            []InterjectionRecord          `json:"interjection_log,omitempty"`
 	DecisionCards              []DecisionCard                `json:"decision_cards,omitempty"`
-	Outcome                    *runner.NodeOutcome           `json:"outcome,omitempty"`
+	Outcome                    *nibexecutor.NodeOutcome      `json:"outcome,omitempty"`
 	AfterSteps                 []AfterStepRecord             `json:"after_steps,omitempty"`
 	Conversation               []session.ConversationEntry   `json:"conversation,omitempty"`
 	PendingUnrepliedHumanCount int                           `json:"pending_unreplied_human_count"`
 	// ReusedFrom is set when this node was cloned from a diverged parent Run instead of executed.
 	ReusedFrom *ReusedNodeOrigin `json:"reused_from,omitempty"`
 	// RegisteredBranches lets DeleteRun recover registrations from a finished-but-unsynced node.
-	RegisteredBranches []git.BranchEntry `json:"registered_branches,omitempty"`
+	RegisteredBranches []RefEntry `json:"registered_branches,omitempty"`
 }
 
 // ReusedNodeOrigin records the parent Run and epoch a cloned node's outcome was copied from.
