@@ -236,11 +236,11 @@ func decodeGitPushInto(config cty.Value) (string, git.AuthConfig, error) {
 
 	tokenRef, err := optionalCredentialRef(value, "token_ref")
 	if err != nil {
-		return "", git.AuthConfig{}, fmt.Errorf("git_push config: into.%s", err)
+		return "", git.AuthConfig{}, fmt.Errorf("git_push config: into.%w", err)
 	}
 	sshKeyRef, err := optionalCredentialRef(value, "ssh_key_ref")
 	if err != nil {
-		return "", git.AuthConfig{}, fmt.Errorf("git_push config: into.%s", err)
+		return "", git.AuthConfig{}, fmt.Errorf("git_push config: into.%w", err)
 	}
 	if tokenRef != nil && sshKeyRef != nil {
 		return "", git.AuthConfig{}, errors.New(

@@ -218,7 +218,7 @@ serialized_worker "implement" {
 }
 
 func TestSerializedWorkerElementNullUpstreamRejected(t *testing.T) {
-	src := fmt.Sprintf(`
+	src := `
 serialized_worker "implement" {
   upstream = source.repo
   workers = [
@@ -232,7 +232,7 @@ serialized_worker "implement" {
     },
   ]
 }
-`)
+`
 
 	_, err := decodeSerializedWorkerHCL(t, src, nil)
 	require.Error(t, err)

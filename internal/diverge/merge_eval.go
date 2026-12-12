@@ -31,13 +31,6 @@ var mergeLabeledBlocks = map[string]struct{}{
 	"import_artifact": {},
 }
 
-// numberAttributes are the only self attributes whose node value is numeric.
-var numberAttributes = map[string]struct{}{
-	"checkpoint_every_rounds":     {},
-	"checkpoint_every_tool_calls": {},
-	"max_protocol_attempts":       {},
-}
-
 type bodyAttr struct {
 	name string
 	expr hclsyntax.Expression

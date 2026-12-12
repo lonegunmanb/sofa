@@ -1410,7 +1410,7 @@ func blockOrigin(block *golden.HclBlock, moduleDir string) plan.Origin {
 	if block == nil || block.Block == nil {
 		return plan.Origin{}
 	}
-	rangeVal := block.Block.Range()
+	rangeVal := block.Range()
 	filename := filepath.ToSlash(rangeVal.Filename)
 	if moduleDir != "" {
 		if rel, err := filepath.Rel(moduleDir, rangeVal.Filename); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {

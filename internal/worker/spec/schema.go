@@ -1,3 +1,4 @@
+// Package spec defines the worker HCL specification and decoding helpers.
 package spec
 
 import (

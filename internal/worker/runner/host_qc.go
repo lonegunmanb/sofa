@@ -188,7 +188,7 @@ func (w *hostQCWorkspace) verifySourceUnchanged() error {
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf(
-					"worker runner: qc mutated the work workspace during read-only QC round %d: %s: .",
+					"worker runner: qc mutated the work workspace during read-only QC round %d: %s",
 					w.Round, root.Label)
 			}
 			return err
@@ -442,7 +442,7 @@ func verifyHostWorkspaceUnchanged(before *hostWorkspaceSnapshot, root string, ro
 	after, err := snapshotHostWorkspace(root)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("worker runner: qc workspace tampered during read-only QC round %d: .", round)
+			return fmt.Errorf("worker runner: qc workspace tampered during read-only QC round %d", round)
 		}
 		return err
 	}
@@ -564,7 +564,7 @@ func captureContainerQCGuard(target *NodeContainerTarget, workspaceDir string, s
 	if boundaryErr != nil {
 		// A node must never fail because the reset anchor could not be materialized.
 		guard.BoundaryErr = boundaryErr
-		return guard, nil
+		return guard, nil //nolint:nilerr // reset-anchor failure is recorded for the non-fatal restore path
 	}
 	if boundary.Empty() {
 		guard.BoundaryErr = errors.New("git qc boundary commit: no restore anchor returned")
@@ -609,7 +609,7 @@ func (w *containerQCWorkspace) verify() error {
 		current, err := snapshotHostWorkspace(root.Dir)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("worker runner: qc workspace tampered during read-only QC round %d: %s: .", w.Round, root.Label)
+				return fmt.Errorf("worker runner: qc workspace tampered during read-only QC round %d: %s", w.Round, root.Label)
 			}
 			return err
 		}
@@ -617,12 +617,12 @@ func (w *containerQCWorkspace) verify() error {
 			currentRoot, rootErr := hostRootSnapshotEntry(root.Dir)
 			if rootErr != nil {
 				if errors.Is(rootErr, os.ErrNotExist) {
-					return fmt.Errorf("worker runner: qc workspace tampered during read-only QC round %d: %s: .", w.Round, root.Label)
+					return fmt.Errorf("worker runner: qc workspace tampered during read-only QC round %d: %s", w.Round, root.Label)
 				}
 				return rootErr
 			}
 			if currentRoot != *root.Snapshot.Root {
-				return fmt.Errorf("worker runner: qc workspace tampered during read-only QC round %d: %s: .", w.Round, root.Label)
+				return fmt.Errorf("worker runner: qc workspace tampered during read-only QC round %d: %s", w.Round, root.Label)
 			}
 		}
 		offender, changed := firstHostSnapshotOffender(root.Snapshot, current)

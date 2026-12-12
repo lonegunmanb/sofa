@@ -862,7 +862,7 @@ func buildSerializedWorkerValue(node plan.NodeSpec, res SerializedWorkerRuntimeR
 	}
 	name := nodeSimpleName(node, res.Name)
 
-	urlVal := cty.UnknownVal(cty.String)
+	var urlVal cty.Value
 	switch {
 	case res.URL != "":
 		urlVal = cty.StringVal(res.URL)

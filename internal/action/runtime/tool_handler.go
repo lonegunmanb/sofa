@@ -531,7 +531,7 @@ func toolActionConfigJSON(addr string, config cty.Value) ([]byte, error) {
 	}
 	raw, err := ctyjson.Marshal(config, config.Type())
 	if err != nil {
-		return nil, Permanent(fmt.Errorf("action %s: marshal tool config: %v", addr, err))
+		return nil, Permanent(fmt.Errorf("action %s: marshal tool config: %w", addr, err))
 	}
 	return raw, nil
 }

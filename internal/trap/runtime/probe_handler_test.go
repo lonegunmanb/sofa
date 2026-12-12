@@ -347,7 +347,7 @@ func TestPollerDispatchesByTrapType(t *testing.T) {
 	require.Equal(t, []string{trapspec.TypeProbe, trapspec.TypeGitHubPR}, dispatcher.Types())
 
 	cfg := testProbeConfig(nil)
-	outcome, err := dispatcher.Poll(nil, PollRequest{
+	outcome, err := dispatcher.Poll(context.Background(), PollRequest{
 		TrapType: trapspec.TypeGitHubPR,
 		Config:   cfg,
 	})

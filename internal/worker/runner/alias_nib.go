@@ -8,6 +8,8 @@ import (
 // without importing this package. The aliases below keep every existing caller compiling while
 // the substrate import rewrite lands (cleaned up in slice 191).
 
+// OutcomeStatus is a deprecated alias for nibexecutor.OutcomeStatus.
+//
 // Deprecated: use nibexecutor.OutcomeStatus instead.
 type OutcomeStatus = nibexecutor.OutcomeStatus
 
@@ -24,12 +26,18 @@ const (
 	StatusFailed = nibexecutor.StatusFailed
 )
 
+// NodeOutcome is a deprecated alias for nibexecutor.NodeOutcome.
+//
 // Deprecated: use nibexecutor.NodeOutcome instead.
 type NodeOutcome = nibexecutor.NodeOutcome
 
+// ArbitrationDecisionPayload is a deprecated alias for nibexecutor.ArbitrationDecisionPayload.
+//
 // Deprecated: use nibexecutor.ArbitrationDecisionPayload instead.
 type ArbitrationDecisionPayload = nibexecutor.ArbitrationDecisionPayload
 
+// ArbitrationDirectiveAction is a deprecated alias for nibexecutor.ArbitrationDirectiveAction.
+//
 // Deprecated: use nibexecutor.ArbitrationDirectiveAction instead.
 type ArbitrationDirectiveAction = nibexecutor.ArbitrationDirectiveAction
 
@@ -44,24 +52,38 @@ const (
 	ArbitrationDirectiveClarifyAndRework = nibexecutor.ArbitrationDirectiveClarifyAndRework
 )
 
+// ArbitrationResumeDirective is a deprecated alias for nibexecutor.ArbitrationResumeDirective.
+//
 // Deprecated: use nibexecutor.ArbitrationResumeDirective instead.
 type ArbitrationResumeDirective = nibexecutor.ArbitrationResumeDirective
 
+// NodeControlPlane is a deprecated alias for nibexecutor.NodeControlPlane.
+//
 // Deprecated: use nibexecutor.NodeControlPlane instead.
 type NodeControlPlane = nibexecutor.NodeControlPlane
 
+// MigrationStartBinder is a deprecated alias for nibexecutor.MigrationStartBinder.
+//
 // Deprecated: use nibexecutor.MigrationStartBinder instead.
 type MigrationStartBinder = nibexecutor.MigrationStartBinder
 
+// SessionBootstrap is a deprecated alias for nibexecutor.SessionBootstrap.
+//
 // Deprecated: use nibexecutor.SessionBootstrap instead.
 type SessionBootstrap = nibexecutor.SessionBootstrap
 
+// BoardPostResult is a deprecated alias for nibexecutor.BoardPostResult.
+//
 // Deprecated: use nibexecutor.BoardPostResult instead.
 type BoardPostResult = nibexecutor.BoardPostResult
 
+// ExternalToolEnvConfig is a deprecated alias for nibexecutor.ExternalToolEnvConfig.
+//
 // Deprecated: use nibexecutor.ExternalToolEnvConfig instead.
 type ExternalToolEnvConfig = nibexecutor.ExternalToolEnvConfig
 
+// MergeStatus is a deprecated alias for nibexecutor.MergeStatus.
+//
 // Deprecated: use nibexecutor.MergeStatus instead.
 type MergeStatus = nibexecutor.MergeStatus
 
@@ -72,12 +94,18 @@ const (
 	MergeStatusReworkSource = nibexecutor.MergeStatusReworkSource
 )
 
+// MergeCandidateResult is a deprecated alias for nibexecutor.MergeCandidateResult.
+//
 // Deprecated: use nibexecutor.MergeCandidateResult instead.
 type MergeCandidateResult = nibexecutor.MergeCandidateResult
 
+// LiveSessionRecord is a deprecated alias for nibexecutor.LiveSessionRecord.
+//
 // Deprecated: use nibexecutor.LiveSessionRecord instead.
 type LiveSessionRecord = nibexecutor.LiveSessionRecord
 
+// LiveSessionRegistry is a deprecated alias for nibexecutor.LiveSessionRegistry.
+//
 // Deprecated: use nibexecutor.LiveSessionRegistry instead.
 type LiveSessionRegistry = nibexecutor.LiveSessionRegistry
 

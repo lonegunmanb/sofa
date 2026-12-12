@@ -280,7 +280,7 @@ func (h *githubPRHandler) decodeConfig(ctx context.Context, req Request) (github
 		return githubPRConfig{}, errors.New("github_pr config requires head_branch or from.work_branch")
 	}
 	if err := specpkg.ValidateBranchName(headBranch); err != nil {
-		return githubPRConfig{}, fmt.Errorf("github_pr config: head_branch %q is not a valid branch name: %v", headBranch, err)
+		return githubPRConfig{}, fmt.Errorf("github_pr config: head_branch %q is not a valid branch name: %w", headBranch, err)
 	}
 	out.headBranch = headBranch
 
@@ -295,7 +295,7 @@ func (h *githubPRHandler) decodeConfig(ctx context.Context, req Request) (github
 		return githubPRConfig{}, errors.New("github_pr config requires base_branch or into.branch")
 	}
 	if err := specpkg.ValidateBranchName(baseBranch); err != nil {
-		return githubPRConfig{}, fmt.Errorf("github_pr config: base_branch %q is not a valid branch name: %v", baseBranch, err)
+		return githubPRConfig{}, fmt.Errorf("github_pr config: base_branch %q is not a valid branch name: %w", baseBranch, err)
 	}
 	out.baseBranch = baseBranch
 

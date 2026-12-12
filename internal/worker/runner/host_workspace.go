@@ -65,7 +65,7 @@ func ensureHostWorkspaceExclude(ctx context.Context, hg hostWorkspaceGit, worksp
 	}
 	info, err := os.Stat(filepath.Join(workspaceDir, ".git"))
 	if err != nil || !info.IsDir() {
-		return nil
+		return nil //nolint:nilerr // no .git directory means there is no host repository exclude to update
 	}
 	return hg.EnsureSofaExclude(ctx, workspaceDir)
 }

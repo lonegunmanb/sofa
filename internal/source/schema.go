@@ -1,3 +1,4 @@
+// Package source defines the source repository HCL schema.
 package source
 
 import (

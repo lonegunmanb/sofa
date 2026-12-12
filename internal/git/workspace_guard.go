@@ -164,7 +164,7 @@ func (a *CLIAdapter) ValidateWorkspaceLimits(ctx context.Context, workspaceDir s
 	if err != nil {
 		// Not a git worktree (or git is unavailable): there is nothing to enumerate here, and the
 		// caller's own git operation surfaces the real error with better context.
-		return nil
+		return nil //nolint:nilerr // best-effort guard: the caller's git operation reports the real error
 	}
 
 	// The untracked/modified set is filtered to the paths a checkpoint would actually stage: the

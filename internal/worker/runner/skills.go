@@ -440,7 +440,7 @@ func hostSkillRoots(in sessionSkillsInput) []string {
 func verifyHostSkillContainment(entry, hostDir string, roots []string) error {
 	resolved, err := filepath.EvalSymlinks(hostDir)
 	if err != nil {
-		return nil
+		return nil //nolint:nilerr // unresolvable skill directories are skipped leniently by the caller
 	}
 	resolved = filepath.Clean(resolved)
 	for _, root := range roots {

@@ -562,13 +562,7 @@ type githubPRAPIStatus struct {
 }
 
 func (s githubPRAPIStatus) toCommitStatus() GitHubCommitStatus {
-	return GitHubCommitStatus{
-		Context:     s.Context,
-		State:       s.State,
-		Description: s.Description,
-		TargetURL:   s.TargetURL,
-		SHA:         s.SHA,
-	}
+	return GitHubCommitStatus(s)
 }
 
 type githubPRAPIReview struct {
