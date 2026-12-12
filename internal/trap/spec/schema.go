@@ -15,6 +15,7 @@ import (
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
 )
@@ -94,26 +95,9 @@ type TrapConfig struct {
 }
 
 // ReworkConfig is one decoded `rework` nested block.
-type ReworkConfig struct {
-	// Name is the `rework` block label.
-	Name string
-	// On lists the outcomes that schedule a rework.
-	On []string
-	// Target is the normalized rework target: "caller" or "worker.<name>[<key>]".
-	Target string
-	// TargetRaw is the original `target` source, empty when omitted.
-	TargetRaw string
-	// MaxReworks is the parsed `max_reworks`, DefaultMaxReworks when omitted.
-	MaxReworks int
-	// MaxReworksSet reports whether `max_reworks` was declared explicitly.
-	MaxReworksSet bool
-}
-
-func (r ReworkConfig) clone() ReworkConfig {
-	cloned := r
-	cloned.On = slices.Clone(r.On)
-	return cloned
-}
+//
+// Deprecated: use nibexecutor.TrapRework instead.
+type ReworkConfig = nibexecutor.TrapRework
 
 // TrapOption is one decoded `option` nested block of a human trap.
 type TrapOption struct {
@@ -146,7 +130,7 @@ func (c TrapConfig) Clone() TrapConfig {
 	if c.Reworks != nil {
 		cloned.Reworks = make([]ReworkConfig, len(c.Reworks))
 		for i, rework := range c.Reworks {
-			cloned.Reworks[i] = rework.clone()
+			cloned.Reworks[i] = rework.Clone()
 		}
 	}
 	if c.EnvRefs != nil {

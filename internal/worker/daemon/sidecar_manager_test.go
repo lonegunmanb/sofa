@@ -963,11 +963,11 @@ func TestNodeTaskPublishesLiveSessionsAndCleansSidecarOnAbort(t *testing.T) {
 		NodeReporter:      &fakeNodeReporter{},
 		HeartbeatInterval: 10 * time.Second,
 		SidecarManager:    mgr,
-		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
-			if req.LiveSessions == nil {
+		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+			if env.LiveSessions == nil {
 				return runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: "missing live session registry"}, errors.New("live sessions must be provided")
 			}
-			req.LiveSessions.Register(sidecarWorkRecord())
+			env.LiveSessions.Register(sidecarWorkRecord())
 			close(registryAvailable)
 			_, askErr = mgr.Ask(context.Background(), daemon.SidecarAskRequest{
 				RunID:    req.RunID,

@@ -1969,13 +1969,16 @@ func TestNodeActor_DispatchSpecImportsAndProviderHeadersJSONRoundTrip(t *testing
 	var decodedSpec node.DispatchSpec
 	require.NoError(t, json.Unmarshal(rawSpec, &decodedSpec))
 
-	// Also verify daemon.StartNodeRequest round-trip.
+	// Also verify daemon.StartNodeRequest round-trip. The substrate carries the sofa-only
+	// `worker` block as opaque JSON, so the test marshals it exactly as the producer does.
+	workerJSON, err := json.Marshal(decodedSpec.Worker)
+	require.NoError(t, err)
 	startReq := daemon.StartNodeRequest{
 		RunID:          spec.RunID,
 		NodeAddr:       spec.NodeAddr,
 		Epoch:          1,
 		RepoURL:        spec.RepoURL,
-		Worker:         decodedSpec.Worker,
+		Worker:         workerJSON,
 		ModelProviders: decodedSpec.ModelProviders,
 	}
 	rawStart, err := json.Marshal(startReq)
@@ -1984,7 +1987,9 @@ func TestNodeActor_DispatchSpecImportsAndProviderHeadersJSONRoundTrip(t *testing
 	var decodedStart daemon.StartNodeRequest
 	require.NoError(t, json.Unmarshal(rawStart, &decodedStart))
 
-	gotImport := decodedStart.Worker.Imports["design_spec"]
+	var decodedWorker workerspec.Config
+	require.NoError(t, json.Unmarshal(decodedStart.Worker, &decodedWorker))
+	gotImport := decodedWorker.Imports["design_spec"]
 	require.NotEqual(t, cty.NilVal, gotImport.Sources)
 	require.Equal(t, 1, gotImport.Sources.LengthInt())
 	assert.Equal(t, "art-1", gotImport.Sources.Index(cty.NumberIntVal(0)).GetAttr("id").AsString())

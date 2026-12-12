@@ -53,14 +53,14 @@ func TestWorkerDaemon_PauseNodeSetsFlagWithoutCancelling(t *testing.T) {
 	contextAlive := make(chan bool, 1)
 	pauseOutcome := runner.NodeOutcome{Status: runner.StatusPaused}
 
-	_, svc, reporter := newPauseNodeTestDaemon(t, funcNodeExecutor(func(ctx context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
-		if req.PauseRequested == nil {
+	_, svc, reporter := newPauseNodeTestDaemon(t, funcNodeExecutor(func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		if env.PauseRequested == nil {
 			started <- nil
 			return runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: "pause_requested not wired"}, nil
 		}
-		started <- req.PauseRequested
+		started <- env.PauseRequested
 		for range 3000 {
-			if req.PauseRequested() {
+			if env.PauseRequested() {
 				contextAlive <- ctx.Err() == nil
 				return pauseOutcome, nil
 			}
@@ -101,7 +101,7 @@ func TestWorkerDaemon_PauseNodeSetsFlagWithoutCancelling(t *testing.T) {
 // TestWorkerDaemon_PauseNodeUnknownTaskIsNotAnError proves an unknown (or already finished) task is
 // reported as not accepted instead of failing the RPC.
 func TestWorkerDaemon_PauseNodeUnknownTaskIsNotAnError(t *testing.T) {
-	_, svc, _ := newPauseNodeTestDaemon(t, funcNodeExecutor(func(context.Context, runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+	_, svc, _ := newPauseNodeTestDaemon(t, funcNodeExecutor(func(context.Context, daemon.NodeExecutionRequest, daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 		return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 	}))
 
@@ -120,8 +120,8 @@ func TestWorkerDaemon_PauseNodeIsEpochFenced(t *testing.T) {
 	started := make(chan func() bool, 1)
 	release := make(chan struct{})
 
-	_, svc, reporter := newPauseNodeTestDaemon(t, funcNodeExecutor(func(ctx context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
-		started <- req.PauseRequested
+	_, svc, reporter := newPauseNodeTestDaemon(t, funcNodeExecutor(func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		started <- env.PauseRequested
 		select {
 		case <-release:
 			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
@@ -157,8 +157,8 @@ func TestWorkerDaemon_PauseNodeIsIdempotent(t *testing.T) {
 	started := make(chan func() bool, 1)
 	release := make(chan struct{})
 
-	_, svc, reporter := newPauseNodeTestDaemon(t, funcNodeExecutor(func(ctx context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
-		started <- req.PauseRequested
+	_, svc, reporter := newPauseNodeTestDaemon(t, funcNodeExecutor(func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		started <- env.PauseRequested
 		select {
 		case <-release:
 			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
@@ -190,7 +190,7 @@ func TestWorkerDaemon_PauseNodeIsIdempotent(t *testing.T) {
 
 // TestWorkerDaemon_PauseNodeValidatesPayload proves the handler mirrors abort_node payload checks.
 func TestWorkerDaemon_PauseNodeValidatesPayload(t *testing.T) {
-	_, svc, _ := newPauseNodeTestDaemon(t, funcNodeExecutor(func(context.Context, runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+	_, svc, _ := newPauseNodeTestDaemon(t, funcNodeExecutor(func(context.Context, daemon.NodeExecutionRequest, daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 		return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 	}))
 

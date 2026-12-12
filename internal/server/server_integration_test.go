@@ -285,55 +285,58 @@ output "secret_note" {
 		NodeReporter:      cpAdapter,
 		HeartbeatInterval: 200 * time.Millisecond,
 		TempDir:           filepath.Join(rootDir, "worker-tmp"),
-		NodeRunnerDepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-			c := cpClientProvider()
-			remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
-			if cpErr != nil {
-				return runner.WorkerRunnerDeps{}, cpErr
-			}
-			return runner.WorkerRunnerDeps{
-				ControlPlane:  remoteCP,
-				GitAdapter:    git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv}),
-				BlobStore:     blobStore,
-				SandboxEngine: &itSandboxEngine{},
-				SessionLauncher: itLauncherFunc(func(_ context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
-					wsDir := launchReq.MountLayout.HostWorkspaceDir
-					artDir := launchReq.MountLayout.ArtifactsDir
-					opener := &itOpener{
-						onOpen: func(cfg harnessruntime.SessionConfig) harnessruntime.Session {
-							return &itSession{
-								id:  "srv-it-sess",
-								cfg: cfg,
-								onTurn: func(_ string, scfg harnessruntime.SessionConfig, onEvent func(harnessruntime.Event)) (harnessruntime.TurnSummary, error) {
-									if onEvent != nil {
-										onEvent(harnessruntime.Event{
-											EventID: "it-ev-msg",
-											Kind:    harnessruntime.EventAssistantMessageDelta,
-											Text:    "building html report",
+		NodeExecutor: &runner.SofaNodeExecutor{
+			BlobStore: blobStore,
+			DepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
+				c := cpClientProvider()
+				remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
+				if cpErr != nil {
+					return runner.WorkerRunnerDeps{}, cpErr
+				}
+				return runner.WorkerRunnerDeps{
+					ControlPlane:  remoteCP,
+					GitAdapter:    git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv}),
+					BlobStore:     blobStore,
+					SandboxEngine: &itSandboxEngine{},
+					SessionLauncher: itLauncherFunc(func(_ context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
+						wsDir := launchReq.MountLayout.HostWorkspaceDir
+						artDir := launchReq.MountLayout.ArtifactsDir
+						opener := &itOpener{
+							onOpen: func(cfg harnessruntime.SessionConfig) harnessruntime.Session {
+								return &itSession{
+									id:  "srv-it-sess",
+									cfg: cfg,
+									onTurn: func(_ string, scfg harnessruntime.SessionConfig, onEvent func(harnessruntime.Event)) (harnessruntime.TurnSummary, error) {
+										if onEvent != nil {
+											onEvent(harnessruntime.Event{
+												EventID: "it-ev-msg",
+												Kind:    harnessruntime.EventAssistantMessageDelta,
+												Text:    "building html report",
+											})
+										}
+										require.NoError(t, os.WriteFile(filepath.Join(wsDir, "allowed", "hello.txt"), []byte("hello\n"), 0o644))
+										require.NoError(t, os.MkdirAll(artDir, 0o755))
+										require.NoError(t, os.WriteFile(filepath.Join(artDir, "report.html"), []byte("<html><body><h1>Artifact Report</h1></body></html>"), 0o644))
+										raw, mErr := json.Marshal(map[string]string{"summary": "report ready"})
+										require.NoError(t, mErr)
+										h := scfg.ToolHandlers[session.ToolSofaCompleteWork]
+										require.NotNil(t, h)
+										out, tErr := h(context.Background(), harnessruntime.ToolInvocation{
+											ToolCallID:    "tc-complete",
+											ToolName:      session.ToolSofaCompleteWork,
+											ArgumentsJSON: raw,
 										})
-									}
-									require.NoError(t, os.WriteFile(filepath.Join(wsDir, "allowed", "hello.txt"), []byte("hello\n"), 0o644))
-									require.NoError(t, os.MkdirAll(artDir, 0o755))
-									require.NoError(t, os.WriteFile(filepath.Join(artDir, "report.html"), []byte("<html><body><h1>Artifact Report</h1></body></html>"), 0o644))
-									raw, mErr := json.Marshal(map[string]string{"summary": "report ready"})
-									require.NoError(t, mErr)
-									h := scfg.ToolHandlers[session.ToolSofaCompleteWork]
-									require.NotNil(t, h)
-									out, tErr := h(context.Background(), harnessruntime.ToolInvocation{
-										ToolCallID:    "tc-complete",
-										ToolName:      session.ToolSofaCompleteWork,
-										ArgumentsJSON: raw,
-									})
-									require.NoError(t, tErr)
-									require.Empty(t, out.HandlerError)
-									return harnessruntime.TurnSummary{}, nil
-								},
-							}
-						},
-					}
-					return &itSessionHandle{opener: opener}, nil
-				}),
-			}, nil
+										require.NoError(t, tErr)
+										require.Empty(t, out.HandlerError)
+										return harnessruntime.TurnSummary{}, nil
+									},
+								}
+							},
+						}
+						return &itSessionHandle{opener: opener}, nil
+					}),
+				}, nil
+			},
 		},
 	})
 	require.NoError(t, err)
@@ -1085,54 +1088,57 @@ merge "integrate" {
 		MergeReporter:          &itMergeReporter{provider: cpClientProvider},
 		HeartbeatInterval:      200 * time.Millisecond,
 		TempDir:                filepath.Join(rootDir, "worker-tmp"),
-		NodeRunnerDepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-			c := cpClientProvider()
-			remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
-			if cpErr != nil {
-				return runner.WorkerRunnerDeps{}, cpErr
-			}
-			sliceFile := itSliceFileName(req.NodeAddr)
-			return runner.WorkerRunnerDeps{
-				ControlPlane:  remoteCP,
-				GitAdapter:    git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv}),
-				BlobStore:     blobStore,
-				SandboxEngine: &itSandboxEngine{},
-				SessionLauncher: itLauncherFunc(func(_ context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
-					wsDir := launchReq.MountLayout.HostWorkspaceDir
-					opener := &itOpener{
-						onOpen: func(cfg harnessruntime.SessionConfig) harnessruntime.Session {
-							return &itSession{
-								id:  "srv-it-async-sess",
-								cfg: cfg,
-								onTurn: func(_ string, scfg harnessruntime.SessionConfig, onEvent func(harnessruntime.Event)) (harnessruntime.TurnSummary, error) {
-									if onEvent != nil {
-										onEvent(harnessruntime.Event{
-											EventID: "it-async-msg",
-											Kind:    harnessruntime.EventAssistantMessageDelta,
-											Text:    "writing " + sliceFile,
+		NodeExecutor: &runner.SofaNodeExecutor{
+			BlobStore: blobStore,
+			DepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
+				c := cpClientProvider()
+				remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
+				if cpErr != nil {
+					return runner.WorkerRunnerDeps{}, cpErr
+				}
+				sliceFile := itSliceFileName(req.NodeAddr)
+				return runner.WorkerRunnerDeps{
+					ControlPlane:  remoteCP,
+					GitAdapter:    git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv}),
+					BlobStore:     blobStore,
+					SandboxEngine: &itSandboxEngine{},
+					SessionLauncher: itLauncherFunc(func(_ context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
+						wsDir := launchReq.MountLayout.HostWorkspaceDir
+						opener := &itOpener{
+							onOpen: func(cfg harnessruntime.SessionConfig) harnessruntime.Session {
+								return &itSession{
+									id:  "srv-it-async-sess",
+									cfg: cfg,
+									onTurn: func(_ string, scfg harnessruntime.SessionConfig, onEvent func(harnessruntime.Event)) (harnessruntime.TurnSummary, error) {
+										if onEvent != nil {
+											onEvent(harnessruntime.Event{
+												EventID: "it-async-msg",
+												Kind:    harnessruntime.EventAssistantMessageDelta,
+												Text:    "writing " + sliceFile,
+											})
+										}
+										require.NoError(t, os.MkdirAll(filepath.Join(wsDir, "slices"), 0o755))
+										require.NoError(t, os.WriteFile(filepath.Join(wsDir, sliceFile), []byte(sliceFile+"\n"), 0o644))
+										raw, mErr := json.Marshal(map[string]string{"summary": sliceFile + " ready"})
+										require.NoError(t, mErr)
+										h := scfg.ToolHandlers[session.ToolSofaCompleteWork]
+										require.NotNil(t, h)
+										out, tErr := h(context.Background(), harnessruntime.ToolInvocation{
+											ToolCallID:    "tc-complete",
+											ToolName:      session.ToolSofaCompleteWork,
+											ArgumentsJSON: raw,
 										})
-									}
-									require.NoError(t, os.MkdirAll(filepath.Join(wsDir, "slices"), 0o755))
-									require.NoError(t, os.WriteFile(filepath.Join(wsDir, sliceFile), []byte(sliceFile+"\n"), 0o644))
-									raw, mErr := json.Marshal(map[string]string{"summary": sliceFile + " ready"})
-									require.NoError(t, mErr)
-									h := scfg.ToolHandlers[session.ToolSofaCompleteWork]
-									require.NotNil(t, h)
-									out, tErr := h(context.Background(), harnessruntime.ToolInvocation{
-										ToolCallID:    "tc-complete",
-										ToolName:      session.ToolSofaCompleteWork,
-										ArgumentsJSON: raw,
-									})
-									require.NoError(t, tErr)
-									require.Empty(t, out.HandlerError)
-									return harnessruntime.TurnSummary{}, nil
-								},
-							}
-						},
-					}
-					return &itSessionHandle{opener: opener}, nil
-				}),
-			}, nil
+										require.NoError(t, tErr)
+										require.Empty(t, out.HandlerError)
+										return harnessruntime.TurnSummary{}, nil
+									},
+								}
+							},
+						}
+						return &itSessionHandle{opener: opener}, nil
+					}),
+				}, nil
+			},
 		},
 	})
 	require.NoError(t, err)

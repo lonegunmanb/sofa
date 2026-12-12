@@ -392,66 +392,69 @@ func TestNodeActorAndRemoteControlPlane_RealDaprPauseAndCrossEpochResume(t *test
 		NodeReporter:      &daprNodeOutcomeReporter{client: wClient},
 		HeartbeatInterval: 250 * time.Millisecond,
 		TempDir:           filepath.Join(rootDir, "worker-tmp"),
-		NodeRunnerDepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-			remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(wClient, req.RunID, req.NodeAddr, req.Epoch)
-			if cpErr != nil {
-				return runner.WorkerRunnerDeps{}, cpErr
-			}
-			mu.Lock()
-			observedEpochs = append(observedEpochs, req.Epoch)
-			if v, ok := req.LookupEnv("NODE_MANAGED_SECRET"); ok {
-				observedEnvVal = v
-			}
-			mu.Unlock()
+		NodeExecutor: &runner.SofaNodeExecutor{
+			BlobStore: blobStore,
+			DepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
+				remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(wClient, req.RunID, req.NodeAddr, req.Epoch)
+				if cpErr != nil {
+					return runner.WorkerRunnerDeps{}, cpErr
+				}
+				mu.Lock()
+				observedEpochs = append(observedEpochs, req.Epoch)
+				if v, ok := req.LookupEnv("NODE_MANAGED_SECRET"); ok {
+					observedEnvVal = v
+				}
+				mu.Unlock()
 
-			return runner.WorkerRunnerDeps{
-				ControlPlane:  remoteCP,
-				GitAdapter:    git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv}),
-				BlobStore:     blobStore,
-				SandboxEngine: &itSandboxEngine{},
-				SessionLauncher: sessionLauncherFunc(func(_ context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
-					wsDir := launchReq.MountLayout.HostWorkspaceDir
-					opener := &itFakeOpener{
-						onOpen: func(cfg harnessruntime.SessionConfig) harnessruntime.Session {
-							return &itFakeSession{
-								id:  fmt.Sprintf("sess-e%d", req.Epoch),
-								cfg: cfg,
-								onTurn: func(prompt string, scfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
-									if req.Epoch == 1 {
-										require.NoError(t, os.WriteFile(filepath.Join(wsDir, "allowed", "step1.txt"), []byte("step1-ok\n"), 0o644))
-										invokeToolJSON(t, scfg, session.ToolSofaCheckpoint, session.DiaryInput{
-											Completed: []string{"wrote allowed/step1.txt"},
-											NextSteps: []string{"ask human for output format"},
-										})
-										invokeToolJSON(t, scfg, session.ToolSofaRequestDecision, session.DecisionRequest{
-											Question:    "Which format should we write?",
-											Context:     "The downstream consumer accepts exactly one serialization format.",
-											Options:     []string{"json", "yaml"},
-											Recommended: "yaml",
+				return runner.WorkerRunnerDeps{
+					ControlPlane:  remoteCP,
+					GitAdapter:    git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv}),
+					BlobStore:     blobStore,
+					SandboxEngine: &itSandboxEngine{},
+					SessionLauncher: sessionLauncherFunc(func(_ context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
+						wsDir := launchReq.MountLayout.HostWorkspaceDir
+						opener := &itFakeOpener{
+							onOpen: func(cfg harnessruntime.SessionConfig) harnessruntime.Session {
+								return &itFakeSession{
+									id:  fmt.Sprintf("sess-e%d", req.Epoch),
+									cfg: cfg,
+									onTurn: func(prompt string, scfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+										if req.Epoch == 1 {
+											require.NoError(t, os.WriteFile(filepath.Join(wsDir, "allowed", "step1.txt"), []byte("step1-ok\n"), 0o644))
+											invokeToolJSON(t, scfg, session.ToolSofaCheckpoint, session.DiaryInput{
+												Completed: []string{"wrote allowed/step1.txt"},
+												NextSteps: []string{"ask human for output format"},
+											})
+											invokeToolJSON(t, scfg, session.ToolSofaRequestDecision, session.DecisionRequest{
+												Question:    "Which format should we write?",
+												Context:     "The downstream consumer accepts exactly one serialization format.",
+												Options:     []string{"json", "yaml"},
+												Recommended: "yaml",
+											})
+											return harnessruntime.TurnSummary{}, nil
+										}
+
+										// Epoch 2: recovered workspace + diary context + human decision interjection!
+										_, statErr := os.Stat(filepath.Join(wsDir, "allowed", "step1.txt"))
+										mu.Lock()
+										step1InEpoch2 = statErr == nil
+										epoch2Prompt = prompt
+										epoch2SysPrompt = scfg.SystemPrompt
+										mu.Unlock()
+
+										require.NoError(t, os.WriteFile(filepath.Join(wsDir, "allowed", "final.txt"), []byte("format=yaml\n"), 0o644))
+										invokeToolJSON(t, scfg, session.ToolSofaCompleteWork, map[string]string{
+											"summary": "completed using human decision",
 										})
 										return harnessruntime.TurnSummary{}, nil
-									}
-
-									// Epoch 2: recovered workspace + diary context + human decision interjection!
-									_, statErr := os.Stat(filepath.Join(wsDir, "allowed", "step1.txt"))
-									mu.Lock()
-									step1InEpoch2 = statErr == nil
-									epoch2Prompt = prompt
-									epoch2SysPrompt = scfg.SystemPrompt
-									mu.Unlock()
-
-									require.NoError(t, os.WriteFile(filepath.Join(wsDir, "allowed", "final.txt"), []byte("format=yaml\n"), 0o644))
-									invokeToolJSON(t, scfg, session.ToolSofaCompleteWork, map[string]string{
-										"summary": "completed using human decision",
-									})
-									return harnessruntime.TurnSummary{}, nil
-								},
-							}
-						},
-					}
-					return &itSessionHandle{opener: opener, closed: &handlesClosed}, nil
-				}),
-			}, nil
+									},
+								}
+							},
+						}
+						return &itSessionHandle{opener: opener, closed: &handlesClosed}, nil
+					}),
+				}, nil
+			},
 		},
 	})
 	require.NoError(t, err)

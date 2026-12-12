@@ -618,19 +618,6 @@ func (r *WorkerRunner) captureWorkspaceDiff(ctx context.Context, workspaceDir, b
 	return diff, headSHA, truncated, nil
 }
 
-// arbitrationResumePlan returns the human-approved plan text carried by the directive.
-func (d *ArbitrationResumeDirective) arbitrationResumePlan() string {
-	if d == nil {
-		return ""
-	}
-	switch d.Action {
-	case ArbitrationDirectiveClarifyAndRework:
-		return strings.TrimSpace(d.HumanFeedback)
-	default:
-		return strings.TrimSpace(d.SelectedPlan)
-	}
-}
-
 // arbitrationResumeDecision renders the authoritative human decision line for both post-arbitration
 // prompts. It never derives anything from the QC ledger: the human ruling is the only new input.
 func arbitrationResumeDecision(d *ArbitrationResumeDirective) string {
@@ -671,7 +658,7 @@ func arbitrationFreshQCHumanNotice(d *ArbitrationResumeDirective) (string, strin
 	if decision == "" {
 		return "", ""
 	}
-	return decision, d.arbitrationResumePlan()
+	return decision, d.Plan()
 }
 
 // formatArbitrationResumeWorkPrompt builds the e3 Work prompt for an arbitration resume. The unmet
@@ -687,7 +674,7 @@ func formatArbitrationResumeWorkPrompt(
 		return ""
 	}
 	var expert1, expert2 *session.ArbitratorOpinion
-	plan := directive.arbitrationResumePlan()
+	plan := directive.Plan()
 	switch arbitrationSelectedRole(directive) {
 	case "expert1":
 		expert1 = &session.ArbitratorOpinion{

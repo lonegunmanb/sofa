@@ -109,7 +109,7 @@ func TestWorkerDaemon_NodeOutcomeRetriesUntilAckBeforeReleasingSlot(t *testing.T
 		OutcomeReportTimeout:       deliveryAckTestStepTimeout,
 		OutcomeRetryInitialBackoff: time.Millisecond,
 		OutcomeRetryMaxBackoff:     2 * time.Millisecond,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 			return runner.NodeOutcome{
 				Status:     runner.StatusSucceeded,
 				WorkBranch: "sofa/work/node-delivery-a/step",
@@ -173,8 +173,8 @@ func TestWorkerDaemon_MergeOutcomeRetriesUntilAckBeforeReleasingSlot(t *testing.
 		OutcomeReportTimeout:       deliveryAckTestStepTimeout,
 		OutcomeRetryInitialBackoff: time.Millisecond,
 		OutcomeRetryMaxBackoff:     2 * time.Millisecond,
-		MergeExecutor: funcMergeExecutor(func(_ context.Context, _ runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
-			return runner.MergeCandidateResult{
+		MergeExecutor: funcMergeExecutor(func(_ context.Context, _ daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
+			return daemon.MergeCandidateResult{
 				Status:          runner.MergeStatusSucceeded,
 				LatestTargetSHA: strings.Repeat("b", 40),
 				MergedCommitSHA: strings.Repeat("b", 40),
@@ -244,7 +244,7 @@ func TestWorkerDaemon_OutcomeRetryAbortsImmediatelyOnGenerationFence(t *testing.
 		OnFence: func(_ context.Context, deadPID string) {
 			fenced <- deadPID
 		},
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
 			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 		}),
 	})
@@ -297,8 +297,8 @@ func TestWorkerDaemon_OutcomeRetryRespectsDaemonShutdown(t *testing.T) {
 		OutcomeReportTimeout:       deliveryAckTestStepTimeout,
 		OutcomeRetryInitialBackoff: time.Second,
 		OutcomeRetryMaxBackoff:     time.Second,
-		MergeExecutor: funcMergeExecutor(func(_ context.Context, _ runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
-			return runner.MergeCandidateResult{Status: runner.MergeStatusSucceeded}, nil
+		MergeExecutor: funcMergeExecutor(func(_ context.Context, _ daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
+			return daemon.MergeCandidateResult{Status: runner.MergeStatusSucceeded}, nil
 		}),
 	})
 	require.NoError(t, err)

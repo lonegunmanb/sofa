@@ -26,21 +26,14 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/dapr/go-sdk/service/common"
 	"github.com/google/uuid"
-	actionruntime "github.com/lonegunmanb/sofa/internal/action/runtime"
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/blob/presigned"
-	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
 	"github.com/lonegunmanb/sofa/internal/devicehealth"
-	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/harness"
-	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
-	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
-	mcppkg "github.com/lonegunmanb/sofa/internal/mcp"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/provider"
@@ -49,13 +42,8 @@ import (
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
-	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
-	trapruntime "github.com/lonegunmanb/sofa/internal/trap/runtime"
 	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
-	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/zclconf/go-cty/cty"
-	ctyjson "github.com/zclconf/go-cty/cty/json"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -100,27 +88,17 @@ type PubSubPublisher interface {
 	PublishEvent(ctx context.Context, pubsubName, topicName string, data any) error
 }
 
-// NodeExecutor executes a single worker node request (defaulting to Stage 2 WorkerRunner).
-type NodeExecutor interface {
-	ExecuteNode(ctx context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error)
-}
-
-// MergeExecutor executes a single merge candidate check (defaulting to runner.ExecuteMergeCandidate).
-type MergeExecutor interface {
-	ExecuteMergeCandidate(ctx context.Context, req runner.MergeCandidateRequest) (runner.MergeCandidateResult, error)
-}
-
 // NodeOutcomeReport delivers completed or failed node execution outcomes back to NodeActor.
 type NodeOutcomeReport struct {
-	RunID      string             `json:"run_id"`
-	NodeAddr   string             `json:"node_addr"`
-	Epoch      uint64             `json:"epoch"`
-	LeaseID    string             `json:"lease_id"`
-	LeaseKey   string             `json:"lease_key,omitempty"`
-	ProcessID  string             `json:"process_id"`
-	Aborted    bool               `json:"aborted,omitempty"`
-	Outcome    runner.NodeOutcome `json:"outcome"`
-	ErrMessage string             `json:"err_message,omitempty"`
+	RunID      string      `json:"run_id"`
+	NodeAddr   string      `json:"node_addr"`
+	Epoch      uint64      `json:"epoch"`
+	LeaseID    string      `json:"lease_id"`
+	LeaseKey   string      `json:"lease_key,omitempty"`
+	ProcessID  string      `json:"process_id"`
+	Aborted    bool        `json:"aborted,omitempty"`
+	Outcome    NodeOutcome `json:"outcome"`
+	ErrMessage string      `json:"err_message,omitempty"`
 }
 
 // NodeResultReporter reports node completion back to the control plane.
@@ -130,18 +108,18 @@ type NodeResultReporter interface {
 
 // MergeOutcomeReport delivers completed or failed merge candidate outcomes back to MergeActor.
 type MergeOutcomeReport struct {
-	MergeActorID    string                      `json:"merge_actor_id,omitempty"`
-	RequestID       string                      `json:"request_id"`
-	RunID           string                      `json:"run_id"`
-	MergeNodeAddr   string                      `json:"merge_node_addr"`
-	Epoch           uint64                      `json:"epoch"`
-	CandidateBranch string                      `json:"candidate_branch"`
-	LeaseID         string                      `json:"lease_id"`
-	LeaseKey        string                      `json:"lease_key,omitempty"`
-	ProcessID       string                      `json:"process_id"`
-	Aborted         bool                        `json:"aborted,omitempty"`
-	Result          runner.MergeCandidateResult `json:"result"`
-	ErrMessage      string                      `json:"err_message,omitempty"`
+	MergeActorID    string               `json:"merge_actor_id,omitempty"`
+	RequestID       string               `json:"request_id"`
+	RunID           string               `json:"run_id"`
+	MergeNodeAddr   string               `json:"merge_node_addr"`
+	Epoch           uint64               `json:"epoch"`
+	CandidateBranch string               `json:"candidate_branch"`
+	LeaseID         string               `json:"lease_id"`
+	LeaseKey        string               `json:"lease_key,omitempty"`
+	ProcessID       string               `json:"process_id"`
+	Aborted         bool                 `json:"aborted,omitempty"`
+	Result          MergeCandidateResult `json:"result"`
+	ErrMessage      string               `json:"err_message,omitempty"`
 }
 
 // MergeResultReporter reports merge candidate completion back to the control plane.
@@ -154,71 +132,6 @@ type PingRequest = registry.PingRequest
 
 // PingResponse aliases registry.PingResponse for Dapr Service Invocation "ping".
 type PingResponse = registry.PingResponse
-
-// PluginResolveConfig carries JSON-serializable harness plugin resolution settings over Dapr RPC.
-type PluginResolveConfig struct {
-	LockFile           harness.PluginLockFile `json:"lock_file,omitempty"`
-	MaxSingleFileBytes int64                  `json:"max_single_file_bytes,omitempty"`
-	MaxTotalBytes      int64                  `json:"max_total_bytes,omitempty"`
-	MaxEntries         int                    `json:"max_entries,omitempty"`
-}
-
-// StartNodeRequest is the control-plane dispatch payload for worker "start_node".
-type StartNodeRequest struct {
-	ProcessID string `json:"process_id,omitempty"`
-	LeaseID   string `json:"lease_id"`
-	LeaseKey  string `json:"lease_key,omitempty"`
-	RunID     string `json:"run_id"`
-	NodeAddr  string `json:"node_addr"`
-	Epoch     uint64 `json:"epoch"`
-	RepoURL   string `json:"repo_url"`
-	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
-	BasedSource    string                                  `json:"based_source,omitempty"`
-	BaseSHA        string                                  `json:"base_sha,omitempty"`
-	Auth           git.AuthConfig                          `json:"auth,omitempty"`
-	Worker         workerspec.Config                       `json:"worker"`
-	SystemPrompt   string                                  `json:"system_prompt,omitempty"`
-	Prompt         string                                  `json:"prompt,omitempty"`
-	QCPrompt       string                                  `json:"qc_prompt,omitempty"`
-	Sandboxes      map[string]sandboxspec.SandboxConfig    `json:"sandboxes,omitempty"`
-	Harnesses      map[string]harnessspec.HarnessConfig    `json:"harnesses,omitempty"`
-	ModelProviders map[string]provider.Config              `json:"model_providers,omitempty"`
-	MCPServers     []mcppkg.Config                         `json:"mcp_servers,omitempty"`
-	MCPResources   []toolruntime.MCPResourceSpec           `json:"mcp_resources,omitempty"`
-	Tools          map[string]plan.ToolSpec                `json:"tools,omitempty"`
-	ToolEnvs       map[string]runner.ExternalToolEnvConfig `json:"tool_envs,omitempty"`
-	Imports        []artifact.ImportRequest                `json:"imports,omitempty"`
-	ResolvedEnv    map[string]string                       `json:"resolved_env,omitempty"`
-	// SecretKeys names the ResolvedEnv entries that are credentials, so the worker can scrub them
-	// from streaming logs, archived JSONL and failure reports (slice 068).
-	SecretKeys []string `json:"secret_keys,omitempty"`
-	// SecretValues carries raw sensitive plan-input-variable values. They are scrubbed from logs and
-	// archived metadata but never injected into ResolvedEnv, so they cannot reach the container.
-	SecretValues          []string                   `json:"secret_values,omitempty"`
-	PlanBlobKey           string                     `json:"plan_blob_key,omitempty"`
-	PlanSHA256            string                     `json:"plan_sha256,omitempty"`
-	BundlePath            string                     `json:"bundle_path,omitempty"`
-	TargetPlatform        *harnessinstaller.Platform `json:"target_platform,omitempty"`
-	PluginResolve         PluginResolveConfig        `json:"plugin_resolve,omitempty"`
-	MaxGatekeeperReworks  int                        `json:"max_gatekeeper_reworks,omitempty"`
-	MaxArtifactReworks    int                        `json:"max_artifact_reworks,omitempty"`
-	StallTimeout          time.Duration              `json:"stall_timeout,omitempty"`
-	WatchdogCheckInterval time.Duration              `json:"watchdog_check_interval,omitempty"`
-	// PresignedGetURLs maps blob keys to short-lived read URLs minted by the node actor
-	// when its blob store supports presigning; workers consume them in slice 070.
-	PresignedGetURLs map[string]string `json:"presigned_get_urls,omitempty"`
-	// AllocatedDevices carries the accelerator devices leased to this execution. It only drives
-	// per-device CDI flags and host-level CUDA_VISIBLE_DEVICES isolation (slice 065).
-	AllocatedDevices []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
-	// ArbitrationDirective carries the human ruling that unblocks a duo_review arbitration pause
-	// (slice 157); the runner consumes it in slice 158.
-	ArbitrationDirective *runner.ArbitrationResumeDirective `json:"arbitration_directive,omitempty"`
-	// ArbitrationCompleted marks that the single duo_review arbitration already ran for this node.
-	ArbitrationCompleted bool `json:"arbitration_completed,omitempty"`
-	// PreviousBaselineCheckpoints carries the read-only baseline a rework replaced, so the worker can
-	// expose its workspace, diff and staged artifacts without resuming them.
-	PreviousBaselineCheckpoints []checkpoint.CheckpointRecord `json:"previous_baseline_checkpoints,omitempty"`
-}
 
 // StartNodeResponse acknowledges asynchronous acceptance of a node task.
 type StartNodeResponse struct {
@@ -280,12 +193,12 @@ type RunMergeCandidateRequest struct {
 	CandidateCommitSHA string `json:"candidate_commit_sha,omitempty"`
 	// Strategy selects the integration strategy (rebase, merge, squash); empty normalizes to rebase.
 	Strategy    string            `json:"strategy,omitempty"`
-	Auth        git.AuthConfig    `json:"auth,omitempty"`
+	Auth        AuthConfig        `json:"auth,omitempty"`
 	ResolvedEnv map[string]string `json:"resolved_env,omitempty"`
 	// SecretKeys marks which ResolvedEnv entries are credentials (slice 068 redaction).
-	SecretKeys  []string                      `json:"secret_keys,omitempty"`
-	Sandbox     sandboxspec.SandboxConfig     `json:"sandbox"`
-	Gatekeepers []workerspec.GatekeeperConfig `json:"gatekeepers,omitempty"`
+	SecretKeys  []string                  `json:"secret_keys,omitempty"`
+	Sandbox     sandboxspec.SandboxConfig `json:"sandbox"`
+	Gatekeepers []GatekeeperConfig        `json:"gatekeepers,omitempty"`
 	// AllocatedDevices carries the accelerator devices leased for this merge execution so merge
 	// gatekeeper containers emit the same per-device CDI flags as the node container (slice 065).
 	AllocatedDevices []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
@@ -387,15 +300,16 @@ type Options struct {
 	// every upload fails closed.
 	TaskBlobURLMinter func(ctx context.Context, runID, nodeAddr string, epoch uint64) (presigned.URLMinter, error)
 	// NewPresignedStore overrides the per-task store factory. Defaults to presigned.New.
-	NewPresignedStore      func(presigned.Options) (blob.Store, error)
-	GitAdapter             git.Adapter
-	SandboxEngine          sandboxruntime.Engine
-	NodeExecutor           NodeExecutor
-	NodeRunnerDepsProvider func(ctx context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error)
-	MergeExecutor          MergeExecutor
-	NodeReporter           NodeResultReporter
-	MergeReporter          MergeResultReporter
-	HeartbeatInterval      time.Duration
+	NewPresignedStore func(presigned.Options) (blob.Store, error)
+	GitAdapter        GitAdapter
+	SandboxEngine     sandboxruntime.Engine
+	NodeExecutor      NodeExecutor
+	MergeExecutor     MergeExecutor
+	ActionExecutor    ActionExecutor
+	TrapPoller        TrapPoller
+	NodeReporter      NodeResultReporter
+	MergeReporter     MergeResultReporter
+	HeartbeatInterval time.Duration
 	// OutcomeReportTimeout overrides the independent deadline for one outcome report.
 	OutcomeReportTimeout time.Duration
 	// OutcomeRetryInitialBackoff overrides the first acknowledgement retry delay.
@@ -418,16 +332,19 @@ type Options struct {
 	// SidecarManager owns the per-node read-only sidecar sessions. Nil builds a default manager
 	// from PubSub/PubSubName so sidecar asks work without extra CLI wiring.
 	SidecarManager *SidecarManager
+	// SidecarOpener opens the read-only sidecar sessions a SidecarManager serves. The host
+	// injects its adapter; the daemon never constructs a concrete session engine itself.
+	SidecarOpener SidecarOpener
 
 	// ActionHostEngine isolates `action "tool"` host execution. It must stay a concrete
 	// *sandboxruntime.HostEngine so the tool handler can sanitize BaseEnv; SandboxEngine is
 	// never used for actions.
 	ActionHostEngine *sandboxruntime.HostEngine
 	// ActionContainerRunner runs one ephemeral container per tool attempt.
-	ActionContainerRunner actionruntime.ContainerRunner
+	ActionContainerRunner ContainerRunner
 	// ActionContainerRunnerFactory overrides how the per-action one-shot runner is created,
 	// receiving the accelerator devices leased for the action's node (slice 065).
-	ActionContainerRunnerFactory func(devices []sandboxspec.AllocatedDevice) actionruntime.ContainerRunner
+	ActionContainerRunnerFactory func(devices []sandboxspec.AllocatedDevice) ContainerRunner
 	// ActionLookupEnv resolves env refs and tool credentials locally.
 	ActionLookupEnv func(string) (string, bool)
 	// ActionGitHubAPIBase overrides the GitHub REST base URL (tests/enterprise).
@@ -577,17 +494,8 @@ func New(opts Options) (*WorkerDaemon, error) {
 		opts.SidecarManager = NewSidecarManager(SidecarManagerOptions{
 			PubSub:     opts.PubSub,
 			PubSubName: pubsubName,
+			Opener:     opts.SidecarOpener,
 		})
-	}
-
-	if opts.NodeExecutor == nil && opts.NodeRunnerDepsProvider != nil {
-		opts.NodeExecutor = &RunnerNodeExecutor{
-			DepsProvider: opts.NodeRunnerDepsProvider,
-			BlobStore:    opts.BlobStore,
-		}
-	}
-	if opts.MergeExecutor == nil {
-		opts.MergeExecutor = defaultMergeExecutor{}
 	}
 
 	stopCtx, stopCancel := context.WithCancel(context.Background())
@@ -1055,7 +963,7 @@ func (d *WorkerDaemon) runNodeTask(
 	redactor := buildRequestRedactor(req.SecretKeys, req.ResolvedEnv, req.Auth, req.ModelProviders, req.SecretValues)
 	// The live session registry exposes the forkable Work/QC sessions of this node execution to
 	// read-only sidecar asks, and the sidecar slot is torn down with the task on every exit path.
-	liveSessions := runner.NewLiveSessionRegistry()
+	liveSessions := NewLiveSessionRegistry()
 	if d.opts.SidecarManager != nil {
 		d.opts.SidecarManager.RegisterNode(SidecarNodeRegistration{
 			RunID:    req.RunID,
@@ -1089,7 +997,7 @@ func (d *WorkerDaemon) runNodeTask(
 	defer pipeline.FlushAndClose()
 
 	var (
-		outcome runner.NodeOutcome
+		outcome NodeOutcome
 		execErr error
 	)
 
@@ -1105,8 +1013,8 @@ func (d *WorkerDaemon) runNodeTask(
 	}
 	bundleDir := bundleInfo.ExtractDir
 	if bundleErr != nil {
-		outcome = runner.NodeOutcome{
-			Status:        runner.StatusFailed,
+		outcome = NodeOutcome{
+			Status:        StatusFailed,
 			FailureReason: bundleErr.Error(),
 		}
 		execErr = bundleErr
@@ -1116,62 +1024,41 @@ func (d *WorkerDaemon) runNodeTask(
 		if strings.TrimSpace(req.PlanBlobKey) != "" {
 			lockFile = bundleInfo.PluginLock
 		}
-
-		execReq := runner.NodeExecutionRequest{
-			RunID:                req.RunID,
-			NodeAddr:             req.NodeAddr,
-			Epoch:                req.Epoch,
-			RepoURL:              req.RepoURL,
-			BasedSource:          req.BasedSource,
-			BaseSHA:              req.BaseSHA,
-			Auth:                 req.Auth,
-			Worker:               req.Worker,
-			SystemPrompt:         req.SystemPrompt,
-			Prompt:               req.Prompt,
-			QCPrompt:             req.QCPrompt,
-			Sandboxes:            req.Sandboxes,
-			Harnesses:            req.Harnesses,
-			ModelProviders:       req.ModelProviders,
-			MCPServers:           req.MCPServers,
-			MCPResources:         req.MCPResources,
-			Tools:                req.Tools,
-			ToolEnvs:             req.ToolEnvs,
-			Imports:              req.Imports,
-			AllocatedDevices:     req.AllocatedDevices,
-			ArbitrationDirective: req.ArbitrationDirective,
-			ArbitrationCompleted: req.ArbitrationCompleted,
-			PauseRequested:       pauseFlag.Load,
-			BundleDir:            bundleDir,
-			TempRoot:             strings.TrimSpace(d.opts.TempDir),
-			HostOS:               runtime.GOOS,
-			TargetPlatform:       req.TargetPlatform,
-			LiveSessions:         liveSessions,
-			PluginResolveOpts: harnessinstaller.ResolveOptions{
-				PluginDir:          strings.TrimSpace(d.opts.PluginDir),
-				LockFile:           lockFile,
-				LookupEnv:          isolatedLookup,
-				MaxSingleFileBytes: req.PluginResolve.MaxSingleFileBytes,
-				MaxTotalBytes:      req.PluginResolve.MaxTotalBytes,
-				MaxEntries:         req.PluginResolve.MaxEntries,
-			},
-			LookupEnv:             isolatedLookup,
-			MaxGatekeeperReworks:  req.MaxGatekeeperReworks,
-			MaxArtifactReworks:    req.MaxArtifactReworks,
-			StallTimeout:          req.StallTimeout,
-			WatchdogCheckInterval: req.WatchdogCheckInterval,
+		execEnv := ExecutionEnv{
+			RunID:             req.RunID,
+			NodeAddr:          req.NodeAddr,
+			Epoch:             req.Epoch,
+			BlobStore:         taskStore,
+			Redactor:          redactor,
+			GitAdapter:        d.opts.GitAdapter,
+			SandboxEngine:     d.opts.SandboxEngine,
+			HostEngineFor:     d.actionHostEngine,
+			ContainerFor:      d.actionContainerRunner,
+			LookupEnv:         isolatedLookup,
+			BundleDir:         bundleDir,
+			TempRoot:          strings.TrimSpace(d.opts.TempDir),
+			HostOS:            runtime.GOOS,
+			PluginDir:         strings.TrimSpace(d.opts.PluginDir),
+			PluginLockFile:    lockFile,
+			AllowHost:         d.hostSandboxAllowed(),
+			GitHubAPIBase:     d.opts.ActionGitHubAPIBase,
+			HTTPClient:        d.opts.ActionHTTPClient,
+			RegisterProtected: d.opts.ActionRegisterProtected,
 			OnEvent: func(ev harnessruntime.Event) {
 				pipeline.Emit(ev)
 			},
+			LiveSessions:   liveSessions,
+			PauseRequested: pauseFlag.Load,
 		}
 
 		execCtx := WithSecretRedactor(WithTaskBlobStore(ctx, taskStore), redactor)
-		outcome, execErr = d.opts.NodeExecutor.ExecuteNode(execCtx, execReq)
+		outcome, execErr = d.opts.NodeExecutor.ExecuteNode(execCtx, req, execEnv)
 	}
 	pipeline.FlushAndClose()
 	if uploadErr := pipeline.UploadError(); uploadErr != nil {
 		// Losing the log archive must be observable; it never falls back to the global store.
 		if execErr == nil {
-			outcome.Status = runner.StatusFailed
+			outcome.Status = StatusFailed
 			outcome.FailureReason = fmt.Sprintf("daemon: archive node log %q: %v", logKey, uploadErr)
 		}
 		execErr = errors.Join(execErr, fmt.Errorf("daemon: archive node log %q: %w", logKey, uploadErr))
@@ -1491,7 +1378,7 @@ func (d *WorkerDaemon) runMergeTask(
 	redactor := buildRequestRedactor(req.SecretKeys, req.ResolvedEnv, req.Auth, nil, nil)
 
 	var (
-		res     runner.MergeCandidateResult
+		res     MergeCandidateResult
 		execErr error
 	)
 
@@ -1511,14 +1398,7 @@ func (d *WorkerDaemon) runMergeTask(
 	if bundleErr != nil {
 		execErr = bundleErr
 	} else {
-		gitAdapter := d.opts.GitAdapter
-		if gitAdapter == nil {
-			gitAdapter = git.NewCLIAdapter(git.CLIAdapterOptions{
-				LookupEnv: makeIsolatedLookupEnv(req.ResolvedEnv),
-			})
-		}
-
-		mergeReq := runner.MergeCandidateRequest{
+		mergeReq := MergeCandidateRequest{
 			RunID:              req.RunID,
 			MergeNodeAddr:      req.MergeNodeAddr,
 			Epoch:              req.Epoch,
@@ -1527,17 +1407,18 @@ func (d *WorkerDaemon) runMergeTask(
 			BaseSHA:            req.BaseSHA,
 			CandidateBranch:    req.CandidateBranch,
 			CandidateCommitSHA: req.CandidateCommitSHA,
-			Strategy:           string(git.NormalizeMergeStrategy(req.Strategy)),
+			Strategy:           string(NormalizeMergeStrategy(req.Strategy)),
 			Auth:               req.Auth,
 			Sandbox:            req.Sandbox,
 			Gatekeepers:        req.Gatekeepers,
-			GitAdapter:         gitAdapter,
+			GitAdapter:         d.opts.GitAdapter,
 			SandboxEngine:      d.opts.SandboxEngine,
 			BundleDir:          bundleDir,
 			ImportsDir:         req.ImportsDir,
 			HostOS:             runtime.GOOS,
 			TempRoot:           strings.TrimSpace(d.opts.TempDir),
 			AllocatedDevices:   cloneAllocatedDevices(req.AllocatedDevices),
+			LookupEnv:          makeIsolatedLookupEnv(req.ResolvedEnv),
 		}
 
 		res, execErr = d.opts.MergeExecutor.ExecuteMergeCandidate(ctx, mergeReq)
@@ -2205,78 +2086,6 @@ func eventKindLabel(k harnessruntime.EventKind) string {
 	}
 }
 
-// RunnerNodeExecutor adapts Stage 2 runner.WorkerRunner to NodeExecutor.
-type RunnerNodeExecutor struct {
-	DepsProvider func(ctx context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error)
-	BlobStore    blob.Store
-}
-
-// scrubbingNodeControlPlane decorates a node control plane so board messages written by the Agent
-// are scrubbed of known credentials before they can reach the Actor's conversation. Every other call
-// is delegated untouched, so fencing, counting and draining behave exactly as without the wrapper.
-type scrubbingNodeControlPlane struct {
-	runner.NodeControlPlane
-	redactor *redact.Redactor
-}
-
-// NewScrubbingNodeControlPlane wraps cp so PostBoardMessage text is scrubbed. A nil redactor is a
-// transparent passthrough.
-func NewScrubbingNodeControlPlane(cp runner.NodeControlPlane, r *redact.Redactor) runner.NodeControlPlane {
-	if cp == nil || r == nil {
-		return cp
-	}
-	return &scrubbingNodeControlPlane{NodeControlPlane: cp, redactor: r}
-}
-
-func (d *scrubbingNodeControlPlane) PostBoardMessage(ctx context.Context, text string) (runner.BoardPostResult, error) {
-	return d.NodeControlPlane.PostBoardMessage(ctx, d.redactor.Scrub(text))
-}
-
-// WithSecretRedactor attaches the request's redactor to ctx for the guarded runner executor. It
-// delegates to the runner helper, so the checkpoint writer inside the runner sees exactly the same
-// redactor without widening the serialized NodeExecutionRequest.
-func WithSecretRedactor(ctx context.Context, r *redact.Redactor) context.Context {
-	return runner.WithSecretRedactor(ctx, r)
-}
-
-// secretRedactorFrom returns the redactor attached by WithSecretRedactor, if any.
-func secretRedactorFrom(ctx context.Context) *redact.Redactor {
-	return runner.SecretRedactorFromContext(ctx)
-}
-
-// ExecuteNode constructs a runner.WorkerRunner using DepsProvider and executes req.
-func (e *RunnerNodeExecutor) ExecuteNode(ctx context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
-	if e.DepsProvider == nil {
-		return runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: "deps provider is nil"}, errors.New("daemon: runner deps provider is nil")
-	}
-	deps, err := e.DepsProvider(ctx, req)
-	if err != nil {
-		return runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: err.Error()}, err
-	}
-	// The per-task store (zero-credential mode) always wins so the runner and
-	// artifact.Service never reach for a process-global store.
-	if taskStore, ok := TaskBlobStoreFromContext(ctx); ok {
-		deps.BlobStore = taskStore
-	}
-	// The runner reaches the Actor through deps.ControlPlane, so the scrubber must sit here: an
-	// agent-authored board message is redacted before it is ever persisted or woken upon.
-	deps.ControlPlane = NewScrubbingNodeControlPlane(deps.ControlPlane, secretRedactorFrom(ctx))
-	if deps.BlobStore == nil {
-		deps.BlobStore = e.BlobStore
-	}
-	wr, err := runner.NewWorkerRunner(deps)
-	if err != nil {
-		return runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: err.Error()}, err
-	}
-	return wr.Run(ctx, req)
-}
-
-type defaultMergeExecutor struct{}
-
-func (defaultMergeExecutor) ExecuteMergeCandidate(ctx context.Context, req runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
-	return runner.ExecuteMergeCandidate(ctx, req)
-}
-
 type stubRegistryClient struct {
 	stub *registry.ClientStub
 }
@@ -2511,27 +2320,6 @@ func (d *WorkerDaemon) handleCleanupRunInvocation(ctx context.Context, in *commo
 type TaskBlobURLMinterFunc = func(ctx context.Context, runID, nodeAddr string, epoch uint64) (presigned.URLMinter, error)
 
 type taskBlobStoreContextKey struct{}
-
-// WithTaskBlobStore attaches the per-task blob store to ctx so the runner deps provider
-// (and artifact.Service) resolve the compute-plane store instead of a global one.
-func WithTaskBlobStore(ctx context.Context, store blob.Store) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, taskBlobStoreContextKey{}, store)
-}
-
-// TaskBlobStoreFromContext returns the per-task blob store attached to ctx, if any.
-func TaskBlobStoreFromContext(ctx context.Context) (blob.Store, bool) {
-	if ctx == nil {
-		return nil, false
-	}
-	store, ok := ctx.Value(taskBlobStoreContextKey{}).(blob.Store)
-	if !ok || store == nil {
-		return nil, false
-	}
-	return store, true
-}
 
 // taskBlobStore resolves the blob store for one task. The global store always wins so
 // explicitly configured compute planes keep the previous behaviour; otherwise a
@@ -2788,146 +2576,23 @@ func isASCIIAlpha(b byte) bool {
 // Slice 049d — action execution
 // ---------------------------------------------------------------------------
 
-// ActionNodeAddress identifies the golden action instance being executed.
-type ActionNodeAddress struct {
-	Type string `json:"type"`
-	Name string `json:"name"`
-	Key  string `json:"key,omitempty"`
-}
-
-// ActionWireValue transports a cty.Value and its type over JSON. The local copy is
-// intentional: internal/actor/run imports this package, so importing it back would create a
-// cycle.
-type ActionWireValue struct {
-	TypeJSON  json.RawMessage `json:"type_json,omitempty"`
-	ValueJSON json.RawMessage `json:"value_json,omitempty"`
-	Unknown   bool            `json:"unknown,omitempty"`
-}
-
-func (w ActionWireValue) isEmpty() bool {
-	return len(w.TypeJSON) == 0 && len(w.ValueJSON) == 0 && !w.Unknown
-}
-
-// ActionRetry mirrors the golden retry override for one action step.
-type ActionRetry struct {
-	LifecycleRetries  *int           `json:"lifecycle_retries,omitempty"`
-	ModelCallRetries  *int           `json:"model_call_retries,omitempty"`
-	Interval          *time.Duration `json:"interval,omitempty"`
-	MaxInterval       *time.Duration `json:"max_interval,omitempty"`
-	ErrorMessageRegex []string       `json:"error_message_regex,omitempty"`
-}
-
-// SourceCredential carries credential references for a `github_pr` source. Values never
-// cross the wire.
-type SourceCredential struct {
-	TokenRef  *string `json:"token_ref,omitempty"`
-	SSHKeyRef *string `json:"ssh_key_ref,omitempty"`
-}
-
-// ExecuteActionRequest is the wire payload of the `execute_action` Dapr route. Config and
-// Caller arrive already evaluated; the daemon never evaluates HCL.
-type ExecuteActionRequest struct {
-	ProcessID    string `json:"process_id,omitempty"`
+// ExecuteActionResponse is the `execute_action` reply. It is a Dapr wire contract consumed by
+// the actor run side, so the field names and JSON tags are frozen.
+type ExecuteActionResponse struct {
+	ProcessID    string `json:"process_id"`
 	RunID        string `json:"run_id"`
 	HostNodeAddr string `json:"host_node_addr,omitempty"`
 	Epoch        uint64 `json:"epoch,omitempty"`
-	StepIndex    int    `json:"step_index,omitempty"`
+	StepIndex    int    `json:"step_index"`
 
-	Action  ActionNodeAddress `json:"action"`
-	Config  ActionWireValue   `json:"config"`
-	Caller  *ActionWireValue  `json:"caller,omitempty"`
-	EnvRefs map[string]string `json:"env_refs,omitempty"` // names only; values are resolved locally
-	// SecretKeys names the env/credential refs the daemon must scrub from action output and errors
-	// (slice 068). Values themselves never cross the wire.
-	SecretKeys []string `json:"secret_keys,omitempty"`
-
-	TimeoutNanos *int64      `json:"timeout_nanoseconds,omitempty"`
-	Retry        ActionRetry `json:"retry,omitempty"`
-	HasRetry     bool        `json:"has_retry,omitempty"`
-
-	// action "tool" binding (049c resolvers).
-	ToolID         string                    `json:"tool_id,omitempty"`
-	Tool           plan.ToolSpec             `json:"tool,omitempty"`
-	SandboxAddress string                    `json:"sandbox_address,omitempty"`
-	Sandbox        sandboxspec.SandboxConfig `json:"sandbox,omitempty"`
-	// AllocatedDevices carries the accelerator devices leased for this action's node; when empty
-	// the daemon falls back to the allocation recorded at start_node for the same run/node.
-	AllocatedDevices []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
-
-	// github_pr `into` credentials, keyed by source address (e.g. "source.repo").
-	SourceCredentials map[string]SourceCredential `json:"source_credentials,omitempty"`
-
-	BundleDir    string   `json:"bundle_dir,omitempty"`
-	ImportsDir   string   `json:"imports_dir,omitempty"`
-	WorkspaceDir string   `json:"workspace_dir,omitempty"`
-	SkillDirs    []string `json:"skill_dirs,omitempty"`
-
-	// PresignedGetURLs maps blob keys to short-lived read URLs so a zero-credential
-	// worker can read artifact bodies (for example github_pr) without global credentials.
-	PresignedGetURLs map[string]string `json:"presigned_get_urls,omitempty"`
-}
-
-// ExecuteActionResponse carries the typed action output plus the 050 hand-off token.
-type ExecuteActionResponse struct {
-	ProcessID     string          `json:"process_id"`
-	RunID         string          `json:"run_id"`
-	HostNodeAddr  string          `json:"host_node_addr,omitempty"`
-	Epoch         uint64          `json:"epoch,omitempty"`
-	StepIndex     int             `json:"step_index,omitempty"`
 	Accepted      bool            `json:"accepted"`
 	Output        ActionWireValue `json:"output"`
 	Attempts      int             `json:"attempts"`
-	DurationNanos int64           `json:"duration_nanoseconds,omitempty"`
-	UpdatedURL    string          `json:"updated_url,omitempty"`
-	UpdatedBranch string          `json:"updated_branch,omitempty"`
-	UpdatedSHA    string          `json:"updated_sha,omitempty"`
-}
+	DurationNanos int64           `json:"duration_nanoseconds"`
 
-// encodeActionWireValue serializes v for the wire without marks. cty.NilVal maps to the
-// Unknown sentinel because there is no type to transmit.
-func encodeActionWireValue(v cty.Value) (ActionWireValue, error) {
-	if v == cty.NilVal {
-		return ActionWireValue{Unknown: true}, nil
-	}
-	unmarked, _ := v.UnmarkDeep()
-	typeJSON, err := ctyjson.MarshalType(unmarked.Type())
-	if err != nil {
-		return ActionWireValue{}, fmt.Errorf("marshal cty type: %w", err)
-	}
-	valueJSON, err := ctyjson.Marshal(unmarked, unmarked.Type())
-	if err != nil {
-		return ActionWireValue{}, fmt.Errorf("marshal cty value: %w", err)
-	}
-	return ActionWireValue{TypeJSON: typeJSON, ValueJSON: valueJSON}, nil
-}
-
-// decodeActionWireValue is the inverse of encodeActionWireValue. An empty type plus Unknown
-// is the absence sentinel (cty.DynamicVal); an empty type without Unknown is cty.NilVal.
-func (w ActionWireValue) decodeActionWireValue() (cty.Value, error) {
-	if len(w.TypeJSON) == 0 {
-		if w.Unknown {
-			return cty.DynamicVal, nil
-		}
-		return cty.NilVal, nil
-	}
-	ty, err := ctyjson.UnmarshalType(w.TypeJSON)
-	if err != nil {
-		return cty.NilVal, fmt.Errorf("decode cty type: %w", err)
-	}
-	if w.Unknown || len(w.ValueJSON) == 0 {
-		return cty.UnknownVal(ty), nil
-	}
-	return ctyjson.Unmarshal(w.ValueJSON, ty)
-}
-
-func toRetryOverride(retry ActionRetry) provider.RetryOverride {
-	return provider.RetryOverride{
-		LifecycleRetries:  retry.LifecycleRetries,
-		ModelCallRetries:  retry.ModelCallRetries,
-		Interval:          retry.Interval,
-		MaxInterval:       retry.MaxInterval,
-		ErrorMessageRegex: slices.Clone(retry.ErrorMessageRegex),
-	}
+	UpdatedURL    string `json:"updated_url,omitempty"`
+	UpdatedBranch string `json:"updated_branch,omitempty"`
+	UpdatedSHA    string `json:"updated_sha,omitempty"`
 }
 
 func (d *WorkerDaemon) actionLookupEnv() func(string) (string, bool) {
@@ -2950,7 +2615,7 @@ func (d *WorkerDaemon) actionHostEngine(devices []sandboxspec.AllocatedDevice) *
 	return engine.WithAllocatedDevices(devices)
 }
 
-func (d *WorkerDaemon) actionContainerRunner(devices []sandboxspec.AllocatedDevice) actionruntime.ContainerRunner {
+func (d *WorkerDaemon) actionContainerRunner(devices []sandboxspec.AllocatedDevice) ContainerRunner {
 	if d.opts.ActionContainerRunnerFactory != nil {
 		return d.opts.ActionContainerRunnerFactory(devices)
 	}
@@ -3047,7 +2712,7 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 		return ExecuteActionResponse{}, fmt.Errorf("daemon: execute_action process_id mismatch: expected %q, active %q", expected, pid)
 	}
 
-	want := actionruntime.ActionAddress{Type: req.Action.Type, Name: req.Action.Name, Key: req.Action.Key}
+	want := ActionNodeAddress{Type: req.Action.Type, Name: req.Action.Name, Key: req.Action.Key}
 	if !d.hostSandboxAllowed() && req.Action.Type == actionspec.TypeTool && strings.TrimSpace(req.Sandbox.Runtime) == sandboxspec.HostRuntime {
 		return ExecuteActionResponse{}, fmt.Errorf(
 			"daemon: action %s: sandbox %q uses runtime %q, which requires \"sofa worker --allow-host-sandbox\" (or single-node \"sofa server --dev\" mode)",
@@ -3058,23 +2723,17 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 	// Every secret known to this request is scrubbed from returned errors and hand-off fields.
 	reqRedactor := d.actionRequestRedactor(req)
 
-	config := cty.EmptyObjectVal
-	if !req.Config.isEmpty() {
-		decoded, err := req.Config.decodeActionWireValue()
-		if err != nil {
+	// The substrate owns request validation, so an undecodable config/caller must fail here with
+	// the daemon's own message before any handler runs.
+	if !req.Config.IsEmpty() {
+		if _, err := req.Config.Decode(); err != nil {
 			return ExecuteActionResponse{}, scrubError(reqRedactor, fmt.Errorf("daemon: execute_action decode config: %w", err))
 		}
-		if decoded != cty.NilVal {
-			config = decoded
-		}
 	}
-	caller := cty.NilVal
 	if req.Caller != nil {
-		decoded, err := req.Caller.decodeActionWireValue()
-		if err != nil {
+		if _, err := req.Caller.Decode(); err != nil {
 			return ExecuteActionResponse{}, scrubError(reqRedactor, fmt.Errorf("daemon: execute_action decode caller: %w", err))
 		}
-		caller = decoded
 	}
 
 	// Zero-credential mode: actions resolve their own presigned store from the request so
@@ -3084,83 +2743,37 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 		return ExecuteActionResponse{}, scrubError(reqRedactor, taskStoreErr)
 	}
 
-	handlers := []actionruntime.Handler{
-		actionruntime.NewGitPushHandler(d.opts.GitAdapter),
-		actionruntime.NewGitHubPRHandler(actionruntime.GitHubPRHandlerOptions{
-			Git: d.opts.GitAdapter,
-			ResolveSourceCred: func(address string) (*string, *string, bool) {
-				cred, ok := req.SourceCredentials[address]
-				if !ok {
-					return nil, nil, false
-				}
-				return cred.TokenRef, cred.SSHKeyRef, true
-			},
-			BlobStore:         taskStore,
-			RegisterProtected: d.opts.ActionRegisterProtected,
-			APIBase:           d.opts.ActionGitHubAPIBase,
-			HTTPClient:        d.opts.ActionHTTPClient,
-			RunID:             req.RunID,
-		}),
-		actionruntime.NewToolHandler(actionruntime.ToolHandlerOptions{
-			Binding: func(addr actionruntime.ActionAddress) (actionruntime.ToolActionBinding, bool) {
-				if addr != want {
-					return actionruntime.ToolActionBinding{}, false
-				}
-				return actionruntime.ToolActionBinding{ToolID: req.ToolID, SandboxAddress: req.SandboxAddress}, true
-			},
-			Tools: func(id string) (plan.ToolSpec, bool) {
-				if strings.TrimSpace(req.Tool.ID) != "" && strings.TrimSpace(id) == strings.TrimSpace(req.Tool.ID) {
-					return req.Tool, true
-				}
-				return plan.ToolSpec{}, false
-			},
-			Sandboxes: func(address string) (sandboxspec.SandboxConfig, bool) {
-				if address == req.SandboxAddress {
-					return req.Sandbox, true
-				}
-				return sandboxspec.SandboxConfig{}, false
-			},
-			Compiler:     nil,
-			HostEngine:   d.actionHostEngine(d.resolveOneShotDevices(ctx, req.RunID, req.HostNodeAddr, req.Epoch, req.AllocatedDevices)),
-			Container:    d.actionContainerRunner(d.resolveOneShotDevices(ctx, req.RunID, req.HostNodeAddr, req.Epoch, req.AllocatedDevices)),
-			BundleDir:    req.BundleDir,
-			ImportsDir:   req.ImportsDir,
-			WorkspaceDir: req.WorkspaceDir,
-			SkillDirs:    req.SkillDirs,
-			LookupEnv:    d.actionLookupEnv(),
-			AllowHost:    d.hostSandboxAllowed(),
-		}),
+	devices := d.resolveOneShotDevices(ctx, req.RunID, req.HostNodeAddr, req.Epoch, req.AllocatedDevices)
+	execEnv := ExecutionEnv{
+		RunID:         req.RunID,
+		NodeAddr:      req.HostNodeAddr,
+		Epoch:         req.Epoch,
+		BlobStore:     taskStore,
+		Redactor:      reqRedactor,
+		GitAdapter:    d.opts.GitAdapter,
+		SandboxEngine: d.opts.SandboxEngine,
+		HostEngineFor: func([]sandboxspec.AllocatedDevice) *sandboxruntime.HostEngine {
+			return d.actionHostEngine(devices)
+		},
+		ContainerFor: func([]sandboxspec.AllocatedDevice) ContainerRunner {
+			return d.actionContainerRunner(devices)
+		},
+		LookupEnv:         d.actionLookupEnv(),
+		AllowHost:         d.hostSandboxAllowed(),
+		GitHubAPIBase:     d.opts.ActionGitHubAPIBase,
+		HTTPClient:        d.opts.ActionHTTPClient,
+		RegisterProtected: d.opts.ActionRegisterProtected,
 	}
 
-	executor := actionruntime.NewExecutor(actionruntime.ExecutorOptions{
-		Handlers:  handlers,
-		LookupEnv: d.actionLookupEnv(),
-		Git:       d.opts.GitAdapter,
-	})
-
-	var timeout *time.Duration
-	if req.TimeoutNanos != nil {
-		value := time.Duration(*req.TimeoutNanos)
-		timeout = &value
+	if d.opts.ActionExecutor == nil {
+		return ExecuteActionResponse{}, scrubError(reqRedactor, errors.New("daemon: action executor is not configured"))
 	}
-
-	result, err := executor.Run(ctx, actionruntime.Request{
-		Address:   want,
-		Type:      req.Action.Type,
-		Config:    config,
-		Caller:    caller,
-		EnvRefs:   req.EnvRefs,
-		Timeout:   timeout,
-		Retry:     toRetryOverride(req.Retry),
-		HasRetry:  req.HasRetry,
-		LookupEnv: d.actionLookupEnv(),
-		Git:       d.opts.GitAdapter,
-	})
+	result, err := d.opts.ActionExecutor.ExecuteAction(ctx, req, execEnv)
 	if err != nil {
 		return ExecuteActionResponse{}, scrubError(reqRedactor, err)
 	}
 
-	output, err := encodeActionWireValue(result.Output)
+	output, err := EncodeActionWireValue(result.Output)
 	if err != nil {
 		return ExecuteActionResponse{}, scrubError(reqRedactor, fmt.Errorf("daemon: execute_action encode output: %w", err))
 	}
@@ -3174,9 +2787,9 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 		Accepted:      true,
 		Output:        output,
 		Attempts:      result.Attempts,
-		DurationNanos: result.Duration.Nanoseconds(),
+		DurationNanos: result.DurationNanos,
 	}
-	resp.UpdatedURL, resp.UpdatedBranch, resp.UpdatedSHA = actionUpdatedFields(result.Output)
+	resp.UpdatedURL, resp.UpdatedBranch, resp.UpdatedSHA = result.UpdatedURL, result.UpdatedBranch, result.UpdatedSHA
 	resp.UpdatedURL = reqRedactor.Scrub(resp.UpdatedURL)
 	resp.UpdatedBranch = reqRedactor.Scrub(resp.UpdatedBranch)
 	resp.UpdatedSHA = reqRedactor.Scrub(resp.UpdatedSHA)
@@ -3268,7 +2881,7 @@ func scrubError(r *redact.Redactor, err error) error {
 }
 
 // scrubMergeResult removes known secrets from every free-text field of a merge outcome.
-func scrubMergeResult(r *redact.Redactor, res runner.MergeCandidateResult) runner.MergeCandidateResult {
+func scrubMergeResult(r *redact.Redactor, res MergeCandidateResult) MergeCandidateResult {
 	res.FailureReport = r.Scrub(res.FailureReport)
 	if res.GatekeeperFailure != nil {
 		gk := res.GatekeeperFailure
@@ -3288,7 +2901,7 @@ func scrubMergeResult(r *redact.Redactor, res runner.MergeCandidateResult) runne
 // buildRequestRedactor collects the credential *values* a dispatched node/merge request already
 // knows: the explicitly declared secret keys, the Git auth refs (even when absent from
 // SecretKeys), and inline provider credentials.
-func buildRequestRedactor(secretKeys []string, resolvedEnv map[string]string, auth git.AuthConfig, providers map[string]provider.Config, secretValues []string) *redact.Redactor {
+func buildRequestRedactor(secretKeys []string, resolvedEnv map[string]string, auth AuthConfig, providers map[string]provider.Config, secretValues []string) *redact.Redactor {
 	var secrets []string
 	for _, value := range secretValues {
 		if strings.TrimSpace(value) == "" {
@@ -3360,34 +2973,6 @@ func (d *WorkerDaemon) actionRequestRedactor(req ExecuteActionRequest) *redact.R
 	return redact.New(secrets)
 }
 
-// actionUpdatedFields derives the 050 hand-off fields from an output object. Only known,
-// non-null attributes contribute; missing attributes stay empty.
-func actionUpdatedFields(output cty.Value) (url, branch, sha string) {
-	if output == cty.NilVal || !output.IsKnown() || output.IsNull() || !output.Type().IsObjectType() {
-		return "", "", ""
-	}
-	return actionOutputString(output, "url", "pr_url"),
-		actionOutputString(output, "ref", "head_branch"),
-		actionOutputString(output, "commit_sha", "head_sha")
-}
-
-func actionOutputString(output cty.Value, names ...string) string {
-	attributes := output.Type().AttributeTypes()
-	for _, name := range names {
-		if _, ok := attributes[name]; !ok {
-			continue
-		}
-		value := output.GetAttr(name)
-		if value == cty.NilVal || !value.IsKnown() || value.IsNull() || value.Type() != cty.String {
-			continue
-		}
-		if text := value.AsString(); strings.TrimSpace(text) != "" {
-			return text
-		}
-	}
-	return ""
-}
-
 func (d *WorkerDaemon) handleExecuteActionInvocation(ctx context.Context, in *common.InvocationEvent) (*common.Content, error) {
 	if in == nil || len(in.Data) == 0 {
 		return nil, errors.New("daemon: execute_action request is required")
@@ -3423,12 +3008,12 @@ func NewOneShotContainerRunner(allocatedDevices []sandboxspec.AllocatedDevice) *
 
 // RunOnce builds the ephemeral container args and executes them. A non-zero container exit
 // is a normal result; only spawn/cancellation failures are errors.
-func (r *OneShotContainerRunner) RunOnce(ctx context.Context, req actionruntime.ContainerRunRequest) (actionruntime.ContainerRunResult, error) {
+func (r *OneShotContainerRunner) RunOnce(ctx context.Context, req ContainerRunRequest) (ContainerRunResult, error) {
 	if req.Sandbox.ContainerNesting != nil {
-		return actionruntime.ContainerRunResult{}, errors.New("action tool container runner: container_nesting is not supported for one-shot tool containers")
+		return ContainerRunResult{}, errors.New("action tool container runner: container_nesting is not supported for one-shot tool containers")
 	}
 	if len(req.Command) == 0 || strings.TrimSpace(req.Command[0]) == "" {
-		return actionruntime.ContainerRunResult{}, errors.New("action tool container runner: command is required")
+		return ContainerRunResult{}, errors.New("action tool container runner: command is required")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -3436,7 +3021,7 @@ func (r *OneShotContainerRunner) RunOnce(ctx context.Context, req actionruntime.
 
 	backend, err := sandboxruntime.ResolveSandboxBackend(req.Sandbox, "")
 	if err != nil {
-		return actionruntime.ContainerRunResult{}, fmt.Errorf("action tool container runner: %w", err)
+		return ContainerRunResult{}, fmt.Errorf("action tool container runner: %w", err)
 	}
 	runtimeBin := backend.CLIBin
 	containerName := "sofa-action-" + uuid.NewString()[:12]
@@ -3470,7 +3055,7 @@ func (r *OneShotContainerRunner) RunOnce(ctx context.Context, req actionruntime.
 
 	args, err := sandboxruntime.BuildRunArgs(layout)
 	if err != nil {
-		return actionruntime.ContainerRunResult{}, fmt.Errorf("action tool container runner: build arguments: %w", err)
+		return ContainerRunResult{}, fmt.Errorf("action tool container runner: build arguments: %w", err)
 	}
 
 	stdout, stderr, exitCode, execErr := execFn(ctx, runtimeBin, args, nil, req.Stdin)
@@ -3478,10 +3063,10 @@ func (r *OneShotContainerRunner) RunOnce(ctx context.Context, req actionruntime.
 		r.removeContainer(execFn, runtimeBin, containerName)
 		// A spawn or cancellation failure carries no usable output: leaking a partial exit
 		// code could be mistaken by callers for a classified container exit.
-		return actionruntime.ContainerRunResult{},
+		return ContainerRunResult{},
 			fmt.Errorf("action tool container runner: run %s: %w", runtimeBin, execErr)
 	}
-	return actionruntime.ContainerRunResult{Stdout: stdout, Stderr: stderr, ExitCode: exitCode}, nil
+	return ContainerRunResult{Stdout: stdout, Stderr: stderr, ExitCode: exitCode}, nil
 }
 
 // removeContainer is a best-effort cleanup for cancellation and spawn failures. It never
@@ -3519,56 +3104,6 @@ func defaultActionContainerExec(ctx context.Context, runtimeBin string, args []s
 		return stdout, stderr, exitErr.ExitCode(), nil
 	}
 	return stdout, stderr, -1, fmt.Errorf("run %s: %w", runtimeBin, runErr)
-}
-
-// PollTrapRequest is one `poll_trap` attempt. The daemon performs exactly one probe tool run
-// or one GitHub REST read per call; every value is already evaluated by the RunActor, so no
-// HCL/cty expression, `sandbox` block or `source` block is resolved here.
-type PollTrapRequest struct {
-	ProcessID    string `json:"process_id,omitempty"`
-	RunID        string `json:"run_id"`
-	HostNodeAddr string `json:"host_node_addr,omitempty"`
-	Epoch        uint64 `json:"epoch,omitempty"`
-	StepIndex    int    `json:"step_index"`
-
-	Address  string `json:"address"`
-	TrapType string `json:"trap_type"`
-	TrapName string `json:"trap_name"`
-
-	// `trap "probe"` binding.
-	ToolID         string                    `json:"tool_id,omitempty"`
-	Tool           plan.ToolSpec             `json:"tool,omitempty"`
-	SandboxAddress string                    `json:"sandbox_address,omitempty"`
-	Sandbox        sandboxspec.SandboxConfig `json:"sandbox,omitempty"`
-	// AllocatedDevices carries the accelerator devices leased for this trap's node; when empty the
-	// daemon falls back to the allocation recorded at start_node for the same run/node.
-	AllocatedDevices []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
-	SandboxRef       ActionWireValue               `json:"sandbox_ref"`
-	Input            ActionWireValue               `json:"input"`
-	EnvRefs          map[string]string             `json:"env_refs,omitempty"`
-
-	// `trap "github_pr"` binding.
-	Source         ActionWireValue `json:"source"`
-	PRNumber       ActionWireValue `json:"pr_number"`
-	ChecksFailFast bool            `json:"checks_fail_fast,omitempty"`
-
-	// Shared trap surface.
-	PassOn            []string                `json:"pass_on,omitempty"`
-	Reworks           []trapspec.ReworkConfig `json:"reworks,omitempty"`
-	TimeoutNanos      *int64                  `json:"timeout_nanos,omitempty"`
-	PollIntervalNanos *int64                  `json:"poll_interval_nanos,omitempty"`
-	ExpectedHeadSHA   string                  `json:"expected_head_sha,omitempty"`
-	ArmedAtUnixNano   int64                   `json:"armed_at_unix_nano,omitempty"`
-	Caller            *ActionWireValue        `json:"caller,omitempty"`
-
-	SourceCredentials map[string]SourceCredential `json:"source_credentials,omitempty"`
-
-	BundleDir    string   `json:"bundle_dir,omitempty"`
-	ImportsDir   string   `json:"imports_dir,omitempty"`
-	WorkspaceDir string   `json:"workspace_dir,omitempty"`
-	SkillDirs    []string `json:"skill_dirs,omitempty"`
-
-	NowNanos *int64 `json:"now_nanos,omitempty"`
 }
 
 // PollTrapResponse carries one mapped poll outcome plus the fencing tokens echoed from the
@@ -3785,93 +3320,35 @@ func (d *WorkerDaemon) pollTrapOnce(ctx context.Context, req PollTrapRequest, re
 		return PollTrapResponse{}, fmt.Errorf("daemon: unsupported trap type %q for poll_trap", req.TrapType)
 	}
 
-	sandbox, err := decodeOptionalActionWireValue(req.SandboxRef, "sandbox")
-	if err != nil {
-		return PollTrapResponse{}, err
-	}
-	input, err := decodeOptionalActionWireValue(req.Input, "input")
-	if err != nil {
-		return PollTrapResponse{}, err
-	}
-	source, err := decodeOptionalActionWireValue(req.Source, "source")
-	if err != nil {
-		return PollTrapResponse{}, err
-	}
-	prNumber, err := decodeOptionalActionWireValue(req.PRNumber, "pr_number")
-	if err != nil {
-		return PollTrapResponse{}, err
-	}
-	caller := cty.NilVal
-	if req.Caller != nil {
-		decoded, err := req.Caller.decodeActionWireValue()
-		if err != nil {
-			return PollTrapResponse{}, fmt.Errorf("daemon: poll_trap decode caller: %w", err)
-		}
-		caller = decoded
+	devices := d.resolveOneShotDevices(ctx, req.RunID, req.HostNodeAddr, req.Epoch, req.AllocatedDevices)
+	execEnv := ExecutionEnv{
+		RunID:         req.RunID,
+		NodeAddr:      req.HostNodeAddr,
+		Epoch:         req.Epoch,
+		GitAdapter:    d.opts.GitAdapter,
+		SandboxEngine: d.opts.SandboxEngine,
+		HostEngineFor: func([]sandboxspec.AllocatedDevice) *sandboxruntime.HostEngine {
+			return d.actionHostEngine(devices)
+		},
+		ContainerFor: func([]sandboxspec.AllocatedDevice) ContainerRunner {
+			return d.actionContainerRunner(devices)
+		},
+		LookupEnv:         d.actionLookupEnv(),
+		AllowHost:         d.hostSandboxAllowed(),
+		GitHubAPIBase:     d.opts.ActionGitHubAPIBase,
+		HTTPClient:        d.opts.ActionHTTPClient,
+		RegisterProtected: d.opts.ActionRegisterProtected,
 	}
 
-	config := trapspec.TrapConfig{
-		Address:        req.Address,
-		Type:           req.TrapType,
-		Name:           req.TrapName,
-		Tool:           req.ToolID,
-		Sandbox:        sandbox,
-		Input:          input,
-		EnvRefs:        maps.Clone(req.EnvRefs),
-		PassOn:         slices.Clone(req.PassOn),
-		Reworks:        cloneReworkConfigs(req.Reworks),
-		Source:         source,
-		PRNumber:       prNumber,
-		ChecksFailFast: req.ChecksFailFast,
+	if d.opts.TrapPoller == nil {
+		return PollTrapResponse{}, errors.New("daemon: trap poller is not configured")
 	}
-	if req.TimeoutNanos != nil {
-		timeout := time.Duration(*req.TimeoutNanos)
-		config.Timeout = &timeout
-	}
-	if req.PollIntervalNanos != nil {
-		interval := time.Duration(*req.PollIntervalNanos)
-		config.PollInterval = &interval
-	}
-
-	runner, err := d.newProbeRunner(ctx, req)
-	if err != nil {
-		return PollTrapResponse{}, err
-	}
-	probeHandler, err := trapruntime.NewProbeHandler(trapruntime.ProbeHandlerOptions{
-		Runner:    runner,
-		LookupEnv: d.actionLookupEnv(),
-	})
-	if err != nil {
-		return PollTrapResponse{}, fmt.Errorf("daemon: poll_trap probe handler: %w", err)
-	}
-	githubHandler, err := trapruntime.NewGitHubPRHandler(d.githubPRPollOptions(req))
-	if err != nil {
-		return PollTrapResponse{}, fmt.Errorf("daemon: poll_trap github_pr handler: %w", err)
-	}
-	dispatcher, err := trapruntime.NewDispatcher(probeHandler, githubHandler)
-	if err != nil {
-		return PollTrapResponse{}, fmt.Errorf("daemon: poll_trap dispatcher: %w", err)
-	}
-
-	now := time.Now()
-	if req.NowNanos != nil {
-		now = time.Unix(0, *req.NowNanos)
-	}
-	outcome, err := dispatcher.Poll(ctx, trapruntime.PollRequest{
-		Address:   req.Address,
-		TrapType:  req.TrapType,
-		TrapName:  req.TrapName,
-		Config:    config,
-		Caller:    caller,
-		ArmedAt:   time.Unix(0, req.ArmedAtUnixNano),
-		Now:       now,
-		LookupEnv: d.actionLookupEnv(),
-	})
+	res, err := d.opts.TrapPoller.PollTrap(ctx, req, execEnv)
 	if err != nil {
 		return PollTrapResponse{}, err
 	}
 
-	output, err := encodeActionWireValue(redactor.redactValue(outcome.Output))
+	output, err := EncodeActionWireValue(redactor.redactValue(res.Output))
 	if err != nil {
 		return PollTrapResponse{}, fmt.Errorf("daemon: poll_trap encode output: %w", err)
 	}
@@ -3882,86 +3359,28 @@ func (d *WorkerDaemon) pollTrapOnce(ctx context.Context, req PollTrapRequest, re
 		Epoch:            req.Epoch,
 		StepIndex:        req.StepIndex,
 		Accepted:         true,
-		State:            string(outcome.State),
+		State:            res.State,
 		Output:           output,
-		Summary:          redactor.redactText(outcome.Summary),
-		ReworkName:       redactor.redactText(outcome.ReworkName),
-		ReworkOn:         redactor.redactText(outcome.ReworkOn),
-		LastObserved:     redactor.redactText(outcome.LastObserved),
-		Details:          redactPollTrapDetails(redactor, outcome.Details),
-		UpdatedURL:       redactor.redactText(outcome.UpdatedURL),
-		UpdatedBranch:    redactor.redactText(outcome.UpdatedBranch),
-		UpdatedSHA:       redactor.redactText(outcome.UpdatedSHA),
+		Summary:          redactor.redactText(res.Summary),
+		ReworkName:       redactor.redactText(res.ReworkName),
+		ReworkOn:         redactor.redactText(res.ReworkOn),
+		LastObserved:     redactor.redactText(res.LastObserved),
+		Details:          redactPollTrapDetails(redactor, res.Details),
+		UpdatedURL:       redactor.redactText(res.UpdatedURL),
+		UpdatedBranch:    redactor.redactText(res.UpdatedBranch),
+		UpdatedSHA:       redactor.redactText(res.UpdatedSHA),
 		ExpectedHeadSHA:  req.ExpectedHeadSHA,
 		ArmedAtUnixNano:  req.ArmedAtUnixNano,
-		PolledAtUnixNano: now.UnixNano(),
+		PolledAtUnixNano: res.PolledAtUnixNano,
 	}, nil
-}
-
-// newProbeRunner builds the one-invocation probe adapter. It reuses the frozen
-// runtime.NewActionToolProbeRunner so tool compilation, staging, container execution, env
-// filtering and sandbox selection are never duplicated, and it never registers a worker slot.
-func (d *WorkerDaemon) newProbeRunner(ctx context.Context, req PollTrapRequest) (trapruntime.ProbeRunner, error) {
-	return trapruntime.NewActionToolProbeRunner(trapruntime.ActionToolProbeRunnerOptions{
-		Tools: func(id string) (plan.ToolSpec, bool) {
-			if strings.TrimSpace(req.Tool.ID) != "" && strings.TrimSpace(id) == strings.TrimSpace(req.Tool.ID) {
-				return req.Tool, true
-			}
-			return plan.ToolSpec{}, false
-		},
-		Sandboxes: func(address string) (sandboxspec.SandboxConfig, bool) {
-			if address == req.SandboxAddress {
-				return req.Sandbox, true
-			}
-			return sandboxspec.SandboxConfig{}, false
-		},
-		HostEngine:   d.actionHostEngine(d.resolveOneShotDevices(ctx, req.RunID, req.HostNodeAddr, req.Epoch, req.AllocatedDevices)),
-		Container:    d.actionContainerRunner(d.resolveOneShotDevices(ctx, req.RunID, req.HostNodeAddr, req.Epoch, req.AllocatedDevices)),
-		BundleDir:    req.BundleDir,
-		ImportsDir:   req.ImportsDir,
-		WorkspaceDir: req.WorkspaceDir,
-		SkillDirs:    req.SkillDirs,
-		LookupEnv:    d.actionLookupEnv(),
-		AllowHost:    d.hostSandboxAllowed(),
-	})
-}
-
-// githubPRPollOptions builds the `github_pr` handler options. Tokens are resolved only from
-// declared `env_refs` or the source credential references, and never logged.
-func (d *WorkerDaemon) githubPRPollOptions(req PollTrapRequest) trapruntime.GitHubPRHandlerOptions {
-	return trapruntime.GitHubPRHandlerOptions{
-		APIBase:    d.opts.ActionGitHubAPIBase,
-		HTTPClient: d.opts.ActionHTTPClient,
-		LookupEnv:  d.actionLookupEnv(),
-		ResolveSourceCred: func(address string) (*string, *string, bool) {
-			cred, ok := req.SourceCredentials[address]
-			if !ok {
-				return nil, nil, false
-			}
-			return cred.TokenRef, cred.SSHKeyRef, true
-		},
-	}
-}
-
-// decodeOptionalActionWireValue decodes one optional wire value, treating an empty payload as
-// absent so the trap handlers apply their own null defaults.
-func decodeOptionalActionWireValue(value ActionWireValue, field string) (cty.Value, error) {
-	if value.isEmpty() {
-		return cty.NilVal, nil
-	}
-	decoded, err := value.decodeActionWireValue()
-	if err != nil {
-		return cty.NilVal, fmt.Errorf("daemon: poll_trap decode %s: %w", field, err)
-	}
-	return decoded, nil
 }
 
 // positivePRNumber reports whether value is a known positive whole number.
 func positivePRNumber(value ActionWireValue) bool {
-	if value.isEmpty() {
+	if value.IsEmpty() {
 		return false
 	}
-	decoded, err := value.decodeActionWireValue()
+	decoded, err := value.Decode()
 	if err != nil {
 		return false
 	}
@@ -3982,19 +3401,6 @@ func positivePRNumber(value ActionWireValue) bool {
 	}
 	toInt := whole.Int64()
 	return toInt > 0 && int64(int(toInt)) == toInt
-}
-
-// cloneReworkConfigs deep-copies the rework list so the frozen config is never aliased.
-func cloneReworkConfigs(reworks []trapspec.ReworkConfig) []trapspec.ReworkConfig {
-	if len(reworks) == 0 {
-		return nil
-	}
-	cloned := make([]trapspec.ReworkConfig, len(reworks))
-	for i, rework := range reworks {
-		cloned[i] = rework
-		cloned[i].On = slices.Clone(rework.On)
-	}
-	return cloned
 }
 
 func (d *WorkerDaemon) handlePollTrapInvocation(ctx context.Context, in *common.InvocationEvent) (*common.Content, error) {

@@ -42,159 +42,6 @@ const DefaultMaxGatekeeperReworks = workerspec.DefaultMaxGatekeeperReworks
 // DefaultMaxArtifactReworks bounds post-freeze artifact validation rework loops.
 const DefaultMaxArtifactReworks = 3
 
-// OutcomeStatus classifies the terminal or paused outcome of a WorkerRunner node execution.
-type OutcomeStatus string
-
-const (
-	StatusSucceeded         OutcomeStatus = "succeeded"
-	StatusWaitingHuman      OutcomeStatus = "waiting_human"
-	StatusPaused            OutcomeStatus = "paused"
-	StatusFallbackTriggered OutcomeStatus = "fallback_triggered"
-	StatusFailed            OutcomeStatus = "failed"
-)
-
-// NodeOutcome captures the full structured result of executing a single worker node.
-type NodeOutcome struct {
-	Status            OutcomeStatus                `json:"status"`
-	WorkBranch        string                       `json:"work_branch,omitempty"`
-	CommitSHA         string                       `json:"commit_sha,omitempty"`
-	ResultJSON        json.RawMessage              `json:"result_json,omitempty"`
-	Artifacts         []artifact.PublishedArtifact `json:"artifacts,omitempty"`
-	FallbackName      string                       `json:"fallback_name,omitempty"`
-	FallbackTarget    string                       `json:"fallback_target,omitempty"`
-	FallbackReason    string                       `json:"fallback_reason,omitempty"`
-	FallbackArtifacts []artifact.PublishedArtifact `json:"fallback_artifacts,omitempty"`
-	DecisionRequest   *session.DecisionRequest     `json:"decision_request,omitempty"`
-	PauseReason       string                       `json:"pause_reason,omitempty"`
-	FailureReason     string                       `json:"failure_reason,omitempty"`
-	// ArbitrationDecision carries the durable duo_review evidence when the node pauses for a human
-	// override confirmation or a split verdict. It is nil for every non-arbitrated outcome.
-	ArbitrationDecision *ArbitrationDecisionPayload `json:"arbitration_decision,omitempty"`
-}
-
-// ArbitrationDecisionPayload is the frozen DTO the control plane persists on a decision card. It
-// carries both expert opinions plus the exact e2 ResultJSON so a later epoch can publish the
-// approved work without rerunning the terminated session.
-type ArbitrationDecisionPayload struct {
-	TriggerRound      int                        `json:"trigger_round"`
-	RouteReason       string                     `json:"route_reason,omitempty"`
-	SplitReason       string                     `json:"split_reason,omitempty"`
-	IsOverrideConfirm bool                       `json:"is_override_confirm,omitempty"`
-	FailedCriteria    []string                   `json:"failed_criteria,omitempty"`
-	QCSummary         string                     `json:"qc_summary,omitempty"`
-	Expert1           *session.ArbitratorOpinion `json:"expert1,omitempty"`
-	Expert2           *session.ArbitratorOpinion `json:"expert2,omitempty"`
-	ResultJSON        json.RawMessage            `json:"result_json,omitempty"`
-	// CheckpointSeq/FinalSHA/HasArtifacts/ArtifactsSHA256 bind an approve_e2 ruling to the exact
-	// arbitration pause checkpoint. They are immutable evidence, never re-derived on resume.
-	CheckpointSeq   uint64 `json:"checkpoint_seq,omitempty"`
-	FinalSHA        string `json:"final_sha,omitempty"`
-	HasArtifacts    bool   `json:"has_artifacts,omitempty"`
-	ArtifactsSHA256 string `json:"artifacts_sha256,omitempty"`
-}
-
-// ArbitrationDirectiveAction is the human ruling a duo_review arbitration card produced.
-type ArbitrationDirectiveAction string
-
-const (
-	ArbitrationDirectiveApproveE2        ArbitrationDirectiveAction = "approve_e2"
-	ArbitrationDirectiveAdoptExpert1     ArbitrationDirectiveAction = "adopt_expert1"
-	ArbitrationDirectiveAdoptExpert2     ArbitrationDirectiveAction = "adopt_expert2"
-	ArbitrationDirectiveClarifyAndRework ArbitrationDirectiveAction = "clarify_and_rework"
-)
-
-// ArbitrationResumeDirective is the durable human ruling the control plane forwards to the next
-// epoch of the paused node. It is written by NodeActor.SubmitDecision and consumed by the runner.
-type ArbitrationResumeDirective struct {
-	Action             ArbitrationDirectiveAction `json:"action"`
-	SelectedExpertRole string                     `json:"selected_expert_role,omitempty"` // "expert1" | "expert2"
-	SelectedPlan       string                     `json:"selected_plan,omitempty"`        // RemediationPlan snapshot of the adopted expert
-	HumanFeedback      string                     `json:"human_feedback,omitempty"`       // trimmed SubmitDecision.AnswerText
-	TriggerRound       int                        `json:"trigger_round"`
-	ResultJSON         json.RawMessage            `json:"result_json,omitempty"` // persisted e2 terminal tool output for approve_e2
-	// The exact arbitration pause checkpoint fingerprint. approve_e2 must restore only this record
-	// and must never fall back to an older checkpoint.
-	CheckpointSeq   uint64 `json:"checkpoint_seq,omitempty"`
-	FinalSHA        string `json:"final_sha,omitempty"`
-	HasArtifacts    bool   `json:"has_artifacts,omitempty"`
-	ArtifactsSHA256 string `json:"artifacts_sha256,omitempty"`
-}
-
-// ValidateApproveE2Fingerprint rejects a directive that cannot bind approve_e2 to an exact
-// checkpoint. A legacy card without the fingerprint, or a malformed one, must fail instead of
-// silently backfilling from the latest checkpoint.
-func (d *ArbitrationResumeDirective) ValidateApproveE2Fingerprint() error {
-	if d == nil || d.Action != ArbitrationDirectiveApproveE2 {
-		return nil
-	}
-	if d.CheckpointSeq == 0 {
-		return errors.New("worker runner: approve_e2 fingerprint is missing checkpoint_seq")
-	}
-	if !git.IsValidCommitSHA(d.FinalSHA) {
-		return fmt.Errorf("worker runner: approve_e2 fingerprint has invalid final_sha %q", d.FinalSHA)
-	}
-	if !d.HasArtifacts && d.ArtifactsSHA256 != "" {
-		return fmt.Errorf("worker runner: approve_e2 fingerprint has artifacts_sha256 %q but has_artifacts is false", d.ArtifactsSHA256)
-	}
-	if d.HasArtifacts && !blob.IsValidSHA256Hex(d.ArtifactsSHA256) {
-		return fmt.Errorf("worker runner: approve_e2 fingerprint has malformed artifacts_sha256 %q", d.ArtifactsSHA256)
-	}
-	return nil
-}
-
-// NodeControlPlane abstracts epoch-fenced control-plane state for a single worker execution.
-type NodeControlPlane interface {
-	checkpoint.NodeStateStore
-	DrainInterjections(ctx context.Context) ([]session.HumanInterjection, error)
-	// DrainInterjectionsForRole drains only the messages addressed to one session role (worker or
-	// qc). A `both` message is delivered to each role independently.
-	DrainInterjectionsForRole(ctx context.Context, role string) ([]session.HumanInterjection, error)
-	HasPendingInterjections(ctx context.Context) (bool, error)
-	SaveQCLedgerSnapshot(ctx context.Context, epoch uint64, snapshot []byte) error
-	LoadQCLedgerSnapshot(ctx context.Context) ([]byte, error)
-	RegisterWorkBranch(ctx context.Context, epoch uint64, repoURL, branch, baseSHA string) error
-	// BootstrapSessionContext returns checkpoints, board conversation and the drained pending
-	// interjections in one atomic, epoch-fenced call.
-	BootstrapSessionContext(ctx context.Context, epoch uint64) (SessionBootstrap, error)
-	// ListConversation returns conversation entries after the exclusive afterSeq cursor.
-	ListConversation(ctx context.Context, afterSeq uint64) ([]session.ConversationEntry, int, error)
-	// PostBoardMessage appends a human board message and reports whether it woke the node.
-	PostBoardMessage(ctx context.Context, text string) (BoardPostResult, error)
-}
-
-// MigrationStartBinder is the optional control-plane surface for the atomic baseline-migration
-// binding. It is deliberately not part of NodeControlPlane so older control-plane implementations
-// (and their fakes) keep working without a migration binding.
-type MigrationStartBinder interface {
-	// BindMigrationStart atomically binds the epoch's migration start SHA and registers the epoch
-	// checkpoint branch with that base. A repeated bind returns the first writer's SHA.
-	BindMigrationStart(ctx context.Context, epoch uint64, repoURL, branch, baseSHA string) (string, error)
-	// GetMigrationStart returns the migration start bound to epoch, if any.
-	GetMigrationStart(ctx context.Context, epoch uint64) (string, bool, error)
-}
-
-// SessionBootstrap is the single-shot Turn-1 payload: it can never be assembled from two
-// independent reads, because the pending interjections it carries are drained atomically.
-type SessionBootstrap struct {
-	CurrentEpoch          uint64
-	Checkpoints           []checkpoint.CheckpointRecord
-	Conversation          []session.ConversationEntry
-	UnrepliedHumanCount   int
-	RestoredCheckpointSeq uint64
-	NextTimelineSeq       uint64
-	PendingInterjections  []session.HumanInterjection
-	// StaleEpoch reports that the requesting epoch was fenced off by a newer epoch. Nothing was
-	// drained in that case: the stale worker must not consume a newer epoch's messages.
-	StaleEpoch bool
-}
-
-// BoardPostResult reports the persisted agent reply position on the node board.
-type BoardPostResult struct {
-	Seq          uint64
-	CurrentEpoch uint64
-	Reply        string
-}
-
 // SessionLaunchRequest describes the container and plugin parameters for launching a Work or QC session.
 type SessionLaunchRequest struct {
 	Phase        string
@@ -445,13 +292,6 @@ func (l *ContainerSessionLauncher) Launch(ctx context.Context, req SessionLaunch
 	return &containerSessionHandle{opener: opener}, nil
 }
 
-// ExternalToolEnvConfig holds optional runtime env/env_refs/timeout overrides for an external_tool.
-type ExternalToolEnvConfig struct {
-	Env     map[string]string
-	EnvRefs map[string]string
-	Timeout time.Duration
-}
-
 // NodeExecutionRequest provides all planned inputs and resolved dependencies for running one worker node.
 type NodeExecutionRequest struct {
 	RunID    string
@@ -533,14 +373,6 @@ type WorkerRunnerDeps struct {
 	ToolExecFactory func(containerID string) toolruntime.ContainerExecFunc
 }
 
-// MergeStatus classifies the outcome of ExecuteMergeCandidate.
-type MergeStatus string
-
-const (
-	MergeStatusSucceeded    MergeStatus = "succeeded"
-	MergeStatusReworkSource MergeStatus = "rework_source"
-)
-
 // MergeCandidateRequest configures a single deterministic candidate rebase + gatekeeper merge check.
 type MergeCandidateRequest struct {
 	RunID         string
@@ -570,17 +402,6 @@ type MergeCandidateRequest struct {
 	// AllocatedDevices carries the accelerator devices leased for this merge execution so merge
 	// gatekeeper containers emit the same per-device CDI flags as the node container (slice 065).
 	AllocatedDevices []sandboxspec.AllocatedDevice
-}
-
-// MergeCandidateResult captures the deterministic result of ExecuteMergeCandidate.
-type MergeCandidateResult struct {
-	Status            MergeStatus
-	TargetBranch      string
-	LatestTargetSHA   string
-	MergedCommitSHA   string
-	ConflictFiles     []string
-	GatekeeperFailure *sandboxruntime.GatekeeperFailure
-	FailureReport     string
 }
 
 // LocalNodeControlPlaneOptions configures a Stage 2 LocalNodeControlPlane.

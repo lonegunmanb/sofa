@@ -3345,9 +3345,13 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		return a.failDispatch(ctx, expectedEpoch, notifyRun, "node: worker dispatcher unavailable")
 	}
 
-	startReq := buildDaemonStartNodeRequest(spec, expectedEpoch, claimResp, resolvedEnv, secretKeys,
+	startReq, buildErr := buildDaemonStartNodeRequest(spec, expectedEpoch, claimResp, resolvedEnv, secretKeys,
 		a.presignedGetURLs(ctx, &state, spec), state.PendingArbitrationDirective, state.ArbitrationCompleted, state.PreviousBaselineCheckpoints)
-	startResp, startErr := dispatcher.StartNode(ctx, claimResp.AppID, startReq)
+	var startResp daemon.StartNodeResponse
+	startErr := buildErr
+	if buildErr == nil {
+		startResp, startErr = dispatcher.StartNode(ctx, claimResp.AppID, startReq)
+	}
 	started := startErr == nil && startResp.Accepted
 	if !started {
 		errMsg := "worker rejected start_node"
@@ -3934,10 +3938,17 @@ func workerCloneRef(spec *DispatchSpec) string {
 	return spec.BasedSource
 }
 
-func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *registry.ClaimSlotResp, resolvedEnv map[string]string, secretKeys []string, presignedGetURLs map[string]string, arbitrationDirective *runner.ArbitrationResumeDirective, arbitrationCompleted bool, previousBaselineCheckpoints []checkpoint.CheckpointRecord) daemon.StartNodeRequest {
+func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *registry.ClaimSlotResp, resolvedEnv map[string]string, secretKeys []string, presignedGetURLs map[string]string, arbitrationDirective *runner.ArbitrationResumeDirective, arbitrationCompleted bool, previousBaselineCheckpoints []checkpoint.CheckpointRecord) (daemon.StartNodeRequest, error) {
 	auth := git.AuthConfig{
 		TokenRef:  cloneStrPtr(spec.TokenRef),
 		SSHKeyRef: cloneStrPtr(spec.SSHKeyRef),
+	}
+	// The substrate cannot name the sofa-only `worker` block type, so the request carries its
+	// canonical JSON encoding. Marshaling here yields the same bytes the dispatcher would have
+	// produced had the field kept its concrete type.
+	workerJSON, err := json.Marshal(spec.Worker)
+	if err != nil {
+		return daemon.StartNodeRequest{}, fmt.Errorf("node: encode worker config: %w", err)
 	}
 	return daemon.StartNodeRequest{
 		AllocatedDevices:            resolveAllocatedDevices(spec, claim),
@@ -3951,7 +3962,7 @@ func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *regist
 		BasedSource:                 workerCloneRef(spec),
 		BaseSHA:                     spec.BaseSHA,
 		Auth:                        auth,
-		Worker:                      spec.Worker,
+		Worker:                      workerJSON,
 		SystemPrompt:                spec.SystemPrompt,
 		Prompt:                      spec.Prompt,
 		QCPrompt:                    spec.QCPrompt,
@@ -3978,7 +3989,7 @@ func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *regist
 		ArbitrationDirective:        cloneArbitrationDirective(arbitrationDirective),
 		ArbitrationCompleted:        arbitrationCompleted,
 		PreviousBaselineCheckpoints: cloneCheckpointRecords(previousBaselineCheckpoints),
-	}
+	}, nil
 }
 
 // resolveAllocatedDevices prefers the allocation granted with the slot claim (the live lease) and

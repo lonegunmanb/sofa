@@ -222,37 +222,44 @@ func newWorkerCommand(opts Options) *cobra.Command {
 					}
 					return &nodeScopedURLMinter{cp: remoteCP, epoch: epoch}, nil
 				},
-				NodeRunnerDepsProvider: func(ctx context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-					c := cpClientProvider()
-					remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
-					if cpErr != nil {
-						return runner.WorkerRunnerDeps{}, cpErr
-					}
-					gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv})
-					nodeEng := sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
-						Host: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
-						Container: sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
-							RuntimeBin:  rtBin,
-							GitAdapter:  gitAdapter,
-							TLSTempRoot: resolvedTempDir,
-						}),
-					})
-					installer := harnessinstaller.NewInstaller()
-					taskStore := blobStore
-					if resolved, ok := daemon.TaskBlobStoreFromContext(ctx); ok {
-						taskStore = resolved
-					}
-					return runner.WorkerRunnerDeps{
-						ControlPlane:    remoteCP,
-						GitAdapter:      gitAdapter,
-						BlobStore:       taskStore,
-						ArtifactSvc:     artifact.NewService(taskStore, artifact.ServiceOptions{}),
-						SandboxEngine:   nodeEng,
-						SessionLauncher: devSessionLauncher(installer, toolCacheDir, 60*time.Second),
-						ToolExecFactory: func(containerID string) toolruntime.ContainerExecFunc {
-							return toolruntime.NewPodmanContainerExec(nodeEng, containerID)
-						},
-					}, nil
+				ActionExecutor: runner.NewSofaActionExecutor(),
+				TrapPoller:     runner.NewSofaTrapPoller(),
+				MergeExecutor:  runner.NewSofaMergeExecutor(),
+				SidecarOpener:  runner.NewSofaSidecarOpener(),
+				NodeExecutor: &runner.SofaNodeExecutor{
+					BlobStore: blobStore,
+					DepsProvider: func(ctx context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
+						c := cpClientProvider()
+						remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
+						if cpErr != nil {
+							return runner.WorkerRunnerDeps{}, cpErr
+						}
+						gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv})
+						nodeEng := sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
+							Host: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
+							Container: sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
+								RuntimeBin:  rtBin,
+								GitAdapter:  gitAdapter,
+								TLSTempRoot: resolvedTempDir,
+							}),
+						})
+						installer := harnessinstaller.NewInstaller()
+						taskStore := blobStore
+						if resolved, ok := daemon.TaskBlobStoreFromContext(ctx); ok {
+							taskStore = resolved
+						}
+						return runner.WorkerRunnerDeps{
+							ControlPlane:    remoteCP,
+							GitAdapter:      gitAdapter,
+							BlobStore:       taskStore,
+							ArtifactSvc:     artifact.NewService(taskStore, artifact.ServiceOptions{}),
+							SandboxEngine:   nodeEng,
+							SessionLauncher: devSessionLauncher(installer, toolCacheDir, 60*time.Second),
+							ToolExecFactory: func(containerID string) toolruntime.ContainerExecFunc {
+								return toolruntime.NewPodmanContainerExec(nodeEng, containerID)
+							},
+						}, nil
+					},
 				},
 			})
 			if err != nil {

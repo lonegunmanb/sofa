@@ -30,28 +30,19 @@ import (
 	"github.com/lonegunmanb/sofa/internal/session"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/zclconf/go-cty/cty"
 )
 
-// secretRedactorKey scopes the per-execution secret redactor on the runner context, so the single
-// trusted checkpoint writer can scrub agent-authored diary text before it is persisted.
-type secretRedactorKey struct{}
-
 // WithSecretRedactor attaches the execution redactor to ctx. A nil redactor leaves ctx untouched.
+// The context key lives in nib/worker/executor so the daemon and the runner share exactly one.
 func WithSecretRedactor(ctx context.Context, r *redact.Redactor) context.Context {
-	if r == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, secretRedactorKey{}, r)
+	return nibexecutor.WithSecretRedactor(ctx, r)
 }
 
 // SecretRedactorFromContext returns the redactor attached by WithSecretRedactor, if any.
 func SecretRedactorFromContext(ctx context.Context) *redact.Redactor {
-	if ctx == nil {
-		return nil
-	}
-	r, _ := ctx.Value(secretRedactorKey{}).(*redact.Redactor)
-	return r
+	return nibexecutor.SecretRedactorFromContext(ctx)
 }
 
 // WorkerRunner orchestrates single-node Work -> Freeze -> Gatekeeper -> Read-Only QC -> Publish execution.
