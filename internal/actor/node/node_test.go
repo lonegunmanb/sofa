@@ -23,6 +23,7 @@ import (
 	"github.com/lonegunmanb/golden"
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
+	"github.com/lonegunmanb/sofa/internal/actor/node/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/artifact"
@@ -639,6 +640,8 @@ func newTestRigWithStore(t *testing.T, runID, nodeAddr string, store blob.Store)
 
 	makeActor := func() *node.NodeActor {
 		a := node.NewNodeActor(node.Options{
+			Hooks:             sofahooks.New(),
+			Domain:            sofahooks.New(),
 			ConfigResolver:    cfg,
 			SlotManager:       slots,
 			WorkerDispatcher:  workers,
@@ -671,6 +674,8 @@ func newTestRigWithStore(t *testing.T, runID, nodeAddr string, store blob.Store)
 // actually persisted rather than merely cached on the live actor.
 func (r *testRig) freshActor() *node.NodeActor {
 	a := node.NewNodeActor(node.Options{
+		Hooks:             sofahooks.New(),
+		Domain:            sofahooks.New(),
 		ConfigResolver:    r.cfg,
 		SlotManager:       r.slots,
 		WorkerDispatcher:  r.workers,
@@ -686,6 +691,8 @@ func (r *testRig) freshActor() *node.NodeActor {
 
 func (r *testRig) newDaprModeActor() *node.NodeActor {
 	a := node.NewNodeActor(node.Options{
+		Hooks:             sofahooks.New(),
+		Domain:            sofahooks.New(),
 		ClientProvider:    func() daprclient.Client { return nil },
 		ConfigResolver:    r.cfg,
 		SlotManager:       r.slots,
@@ -708,7 +715,7 @@ func baseStartReq(runID, nodeAddr string) *node.StartOrResumeReq {
 		RepoURL:     "https://example.com/repo.git",
 		BasedSource: "main",
 		BaseSHA:     sha1,
-		Worker:      workerspec.Config{},
+		Worker:      mustWorkerPlan(workerspec.Config{}),
 	}
 }
 
@@ -873,7 +880,7 @@ func TestNodeActor_QueuedSlotReminderRetryAndExplicitPersistence(t *testing.T) {
 	assert.NotEmpty(t, rig.reminders.unregistered)
 
 	// Rehydrate a brand-new NodeActor from the same memoryStateManager to verify explicit Set+Save inside ReminderCall.
-	reloaded := node.NewNodeActor(node.Options{})
+	reloaded := node.NewNodeActor(node.Options{Hooks: sofahooks.New(), Domain: sofahooks.New()})
 	reloaded.SetID(rig.actorID)
 	reloaded.SetStateManager(rig.sm)
 	reloadedState, err := reloaded.GetState(ctx, &node.GetNodeStateReq{})
@@ -1316,12 +1323,12 @@ func TestNodeActor_BranchLedgerSyncAndReworkRerun(t *testing.T) {
 	cp1, err := node.NewRemoteNodeControlPlane(rig.stub, 1)
 	require.NoError(t, err)
 	err = cp1.RegisterWorkBranch(ctx, 1, "https://example.com/repo.git", "main", sha1)
-	require.ErrorIs(t, err, git.ErrProtectedSourceBranch)
+	require.ErrorIs(t, err, node.ErrProtectedSourceRef)
 
 	workBranch := git.WorkBranchName(runID, nodeAddr)
 	require.NoError(t, cp1.RegisterWorkBranch(ctx, 1, "https://example.com/repo.git", workBranch, sha1))
 	require.Len(t, rig.runNotify.branches, 1)
-	assert.Equal(t, git.KindWorkBranch, rig.runNotify.branches[0].Kind)
+	assert.Equal(t, node.RefKindWork, rig.runNotify.branches[0].Kind)
 
 	// AdvanceForRework with upgraded BaseSHA=sha2 must not carry stale publication state.
 	reworkResp, err := rig.actor.AdvanceForRework(ctx, &node.AdvanceForReworkReq{
@@ -1939,7 +1946,7 @@ func TestNodeActor_DispatchSpecImportsAndProviderHeadersJSONRoundTrip(t *testing
 		RunID:    "run-json-codec",
 		NodeAddr: "worker.impl",
 		RepoURL:  "https://example.com/repo.git",
-		Worker: workerspec.Config{
+		Worker: workerPlan(t, workerspec.Config{
 			Imports: map[string]workerspec.ImportArtifact{
 				"design_spec": {
 					Name:    "design_spec",
@@ -1948,7 +1955,7 @@ func TestNodeActor_DispatchSpecImportsAndProviderHeadersJSONRoundTrip(t *testing
 					Sources: importSources,
 				},
 			},
-		},
+		}),
 		ModelProviders: map[string]provider.Config{
 			"nested": {
 				Type:     provider.TypeOpenAI,
@@ -2893,7 +2900,7 @@ func TestNodeActor_CheckpointTimelineSeqSurvivesStateRoundTrip(t *testing.T) {
 
 	// A brand-new actor rehydrated from the same persisted state must still see the position: this is
 	// exactly the standalone/Dapr restart path that rebuilds the replay.
-	reloaded := node.NewNodeActor(node.Options{})
+	reloaded := node.NewNodeActor(node.Options{Hooks: sofahooks.New(), Domain: sofahooks.New()})
 	reloaded.SetID(rig.actorID)
 	reloaded.SetStateManager(rig.sm)
 	reloadedState, err := reloaded.GetState(ctx, &node.GetNodeStateReq{})
@@ -3871,13 +3878,13 @@ func TestNodeActor_ClaimRequestsHostCapabilityForHostSandbox(t *testing.T) {
 			req.Sandboxes = map[string]sandboxspec.SandboxConfig{
 				"sandbox.pool": {Runtime: tc.runtime},
 			}
-			req.Worker = workerspec.Config{
+			req.Worker = workerPlan(t, workerspec.Config{
 				Sandbox: cty.ObjectVal(map[string]cty.Value{
 					"address": cty.StringVal("sandbox.pool"),
 					"kind":    cty.StringVal("sandbox"),
 					"name":    cty.StringVal("pool"),
 				}),
-			}
+			})
 
 			resp, err := rig.actor.StartOrResume(ctx, req)
 			require.NoError(t, err)
@@ -4750,6 +4757,8 @@ func (p *recordingRelayPublisher) wakeMethods() []string {
 // that enables the slice-108 outbox and fast-intake behaviour.
 func (r *testRig) newRelayModeActor(pub relay.Publisher) *node.NodeActor {
 	a := node.NewNodeActor(node.Options{
+		Hooks:             sofahooks.New(),
+		Domain:            sofahooks.New(),
 		ConfigResolver:    r.cfg,
 		SlotManager:       r.slots,
 		WorkerDispatcher:  r.workers,
@@ -5098,6 +5107,8 @@ func TestNodeActor_AllFourWakePathsReturnImmediatelyUnderSlowDispatcher(t *testi
 	// Every dispatch in this test takes 300 ms, so any inline dispatch path is unmissable.
 	slow := &slowWorkerDispatcher{fakeWorkerDispatcher: rig.workers, delay: 300 * time.Millisecond}
 	actor := node.NewNodeActor(node.Options{
+		Hooks:             sofahooks.New(),
+		Domain:            sofahooks.New(),
 		ConfigResolver:    rig.cfg,
 		SlotManager:       rig.slots,
 		WorkerDispatcher:  slow,

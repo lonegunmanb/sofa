@@ -32,16 +32,16 @@ func TestNodeActor_CandidateBranchExactOwnershipAndEpochFence(t *testing.T) {
 	require.NoError(t, cp.RegisterWorkBranch(context.Background(), 1, repo, candidate, sha1))
 	require.Len(t, rig.runNotify.branches, 1)
 	assert.Equal(t, candidate, rig.runNotify.branches[0].Branch)
-	assert.Equal(t, git.KindCandidateBranch, rig.runNotify.branches[0].Kind,
+	assert.Equal(t, node.RefKindCandidate, rig.runNotify.branches[0].Kind,
 		"a candidate ref must be registered under the candidate kind, not the shared work kind")
 
 	// Another epoch's leaf can never be registered at the current epoch.
 	err = cp.RegisterWorkBranch(context.Background(), 1, repo, git.CandidateBranchName(runID, nodeAddr, 2), sha1)
-	require.ErrorIs(t, err, git.ErrBranchOwnershipConflict)
+	require.ErrorIs(t, err, node.ErrRefOwnershipConflict)
 
 	// Another node's candidate ref is never owned by this node.
 	err = cp.RegisterWorkBranch(context.Background(), 1, repo, git.CandidateBranchName(runID, "worker.other", 1), sha1)
-	require.ErrorIs(t, err, git.ErrBranchOwnershipConflict)
+	require.ErrorIs(t, err, node.ErrRefOwnershipConflict)
 
 	// A stale epoch is fenced before ownership is even compared.
 	err = cp.RegisterWorkBranch(context.Background(), 2, repo, git.CandidateBranchName(runID, nodeAddr, 2), sha1)

@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/internal/actor/node"
+	"github.com/lonegunmanb/sofa/internal/actor/node/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/protocol"
@@ -42,7 +43,7 @@ func (s *branchLedgerRunStub) register(req node.RegisterManagedBranchReq) error 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.regs = append(s.regs, req)
-	if err := s.ledger.Register(req.RepoURL, req.Branch, req.BaseSHA, req.Kind, req.NodeAddr, req.Epoch); err != nil {
+	if err := s.ledger.Register(req.RepoURL, req.Branch, req.BaseSHA, git.BranchKind(req.Kind), req.NodeAddr, req.Epoch); err != nil {
 		s.errs = append(s.errs, err.Error())
 		return err
 	}
@@ -218,6 +219,8 @@ func TestNodeActor_AsyncRegisterBranchEnforcesProtectedSourcesAndPrefixWithoutUp
 		ReminderScheduler: rig.reminders,
 		SlotRetryInterval: 50 * time.Millisecond,
 		RelayPublisher:    bus,
+		Hooks:             sofahooks.New(),
+		Domain:            sofahooks.New(),
 	})
 	actor.SetID(rig.actorID)
 	actor.SetStateManager(rig.sm)
@@ -225,7 +228,7 @@ func TestNodeActor_AsyncRegisterBranchEnforcesProtectedSourcesAndPrefixWithoutUp
 
 	startReq := baseStartReq(runID, nodeAddr)
 	startReq.RepoURL = repo
-	startReq.ProtectedSources = []git.SourceRef{{URL: repo, Branch: "main"}}
+	startReq.ProtectedSources = []node.SourceRef{{URL: repo, Branch: "main"}}
 	startResp, err := actor.StartOrResume(ctx, startReq)
 	require.NoError(t, err)
 	require.True(t, startResp.Accepted)
@@ -233,7 +236,7 @@ func TestNodeActor_AsyncRegisterBranchEnforcesProtectedSourcesAndPrefixWithoutUp
 
 	live := readLiveNodeState(t, actor)
 	require.Equal(t, uint64(1), live.CurrentEpoch)
-	require.Equal(t, []git.SourceRef{{URL: repo, Branch: "main"}}, readCommittedDispatch(t, rig).ProtectedSources,
+	require.Equal(t, []node.SourceRef{{URL: repo, Branch: "main"}}, readCommittedDispatch(t, rig).ProtectedSources,
 		"the protected sources must be persisted into the dispatch spec")
 
 	// (1) A protected source branch is rejected locally, before any ownership classification.
@@ -310,9 +313,9 @@ func TestNodeActor_AsyncRegisterBranchEnforcesProtectedSourcesAndPrefixWithoutUp
 
 	// Any node event emitted after the registrations carries the branch snapshot, which is how the
 	// RunActor converges without one RPC per registration.
-	wantSnapshot := []git.BranchEntry{
-		{RepoURL: repo, Branch: ckptBranch, BaseSHA: sha1, Kind: git.KindCheckpointBranch, OwnerNode: nodeAddr, Epoch: 1, Registered: true},
-		{RepoURL: repo, Branch: workBranch, BaseSHA: sha1, Kind: git.KindWorkBranch, OwnerNode: nodeAddr, Epoch: 1, Registered: true},
+	wantSnapshot := []node.RefEntry{
+		{RepoURL: repo, Branch: ckptBranch, BaseSHA: sha1, Kind: node.RefKindCheckpoint, OwnerNode: nodeAddr, Epoch: 1, Registered: true},
+		{RepoURL: repo, Branch: workBranch, BaseSHA: sha1, Kind: node.RefKindWork, OwnerNode: nodeAddr, Epoch: 1, Registered: true},
 	}
 	pauseResp, err := actor.PauseNode(ctx, &node.PauseNodeReq{Force: true, Reason: "fence check"})
 	require.NoError(t, err)
@@ -357,6 +360,8 @@ func TestNodeActor_AsyncCandidateBindingRegistersExactCandidateKind(t *testing.T
 	require.NoError(t, err)
 	defer bus.Close()
 	actor := node.NewNodeActor(node.Options{
+		Hooks:             sofahooks.New(),
+		Domain:            sofahooks.New(),
 		ConfigResolver:    rig.cfg,
 		SlotManager:       rig.slots,
 		WorkerDispatcher:  rig.workers,
@@ -370,7 +375,7 @@ func TestNodeActor_AsyncCandidateBindingRegistersExactCandidateKind(t *testing.T
 
 	startReq := baseStartReq(runID, nodeAddr)
 	startReq.RepoURL = repo
-	startReq.ProtectedSources = []git.SourceRef{{URL: repo, Branch: "main"}}
+	startReq.ProtectedSources = []node.SourceRef{{URL: repo, Branch: "main"}}
 	startResp, err := actor.StartOrResume(ctx, startReq)
 	require.NoError(t, err)
 	require.True(t, startResp.Accepted)
@@ -409,5 +414,5 @@ func TestNodeActor_AsyncCandidateBindingRegistersExactCandidateKind(t *testing.T
 	require.NoError(t, err)
 	require.Len(t, pauseResp.RegisteredBranches, 1)
 	assert.Equal(t, candidate, pauseResp.RegisteredBranches[0].Branch)
-	assert.Equal(t, git.KindCandidateBranch, pauseResp.RegisteredBranches[0].Kind)
+	assert.Equal(t, node.RefKindCandidate, pauseResp.RegisteredBranches[0].Kind)
 }

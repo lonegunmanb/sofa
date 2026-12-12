@@ -34,6 +34,7 @@ import (
 	genregistry "github.com/lonegunmanb/sofa/internal/actor/gen/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
+	"github.com/lonegunmanb/sofa/internal/actor/node/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
@@ -366,6 +367,8 @@ output "secret_note" {
 				return node.NewNodeActor(node.Options{
 					ClientProvider:    cpClientProvider,
 					SlotRetryInterval: 150 * time.Millisecond,
+					Hooks:             sofahooks.New(),
+					Domain:            sofahooks.New(),
 				})
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
@@ -1169,6 +1172,8 @@ merge "integrate" {
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 				return node.NewNodeActor(node.Options{
+					Hooks:             sofahooks.New(),
+					Domain:            sofahooks.New(),
 					ClientProvider:    cpClientProvider,
 					SlotRetryInterval: 150 * time.Millisecond,
 					RelayPublisher:    relayBus,

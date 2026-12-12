@@ -18,6 +18,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
+	"github.com/lonegunmanb/sofa/internal/actor/node/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
@@ -220,6 +221,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 					if cpErr != nil {
 						return nil, cpErr
 					}
+					remoteCP.WithDomain(sofahooks.New())
 					return &nodeScopedURLMinter{cp: remoteCP, epoch: epoch}, nil
 				},
 				ActionExecutor: runner.NewSofaActionExecutor(),
@@ -234,6 +236,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 						if cpErr != nil {
 							return runner.WorkerRunnerDeps{}, cpErr
 						}
+						remoteCP.WithDomain(sofahooks.New())
 						gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv})
 						nodeEng := sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
 							Host: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),

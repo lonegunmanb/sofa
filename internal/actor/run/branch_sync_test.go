@@ -18,14 +18,14 @@ import (
 // snapshot a real NodeActor now returns on PauseNode / GetNodeState (slice 108b).
 type branchReportingNodeController struct {
 	*fakeNodeController
-	branches map[string][]git.BranchEntry
+	branches map[string][]node.RefEntry
 }
 
 func newBranchReportingNodeController(base *fakeNodeController) *branchReportingNodeController {
-	return &branchReportingNodeController{fakeNodeController: base, branches: map[string][]git.BranchEntry{}}
+	return &branchReportingNodeController{fakeNodeController: base, branches: map[string][]node.RefEntry{}}
 }
 
-func (c *branchReportingNodeController) report(canonAddr string, entries ...git.BranchEntry) {
+func (c *branchReportingNodeController) report(canonAddr string, entries ...node.RefEntry) {
 	c.branches[canonAddr] = entries
 }
 
@@ -34,7 +34,7 @@ func (c *branchReportingNodeController) PauseNode(ctx context.Context, runID, ca
 	if err != nil || resp == nil {
 		return resp, err
 	}
-	resp.RegisteredBranches = append([]git.BranchEntry(nil), c.branches[canonicalNodeAddr]...)
+	resp.RegisteredBranches = append([]node.RefEntry(nil), c.branches[canonicalNodeAddr]...)
 	return resp, nil
 }
 
@@ -43,7 +43,7 @@ func (c *branchReportingNodeController) GetNodeState(ctx context.Context, runID,
 	if err != nil || resp == nil {
 		return resp, err
 	}
-	resp.RegisteredBranches = append([]git.BranchEntry(nil), c.branches[canonicalNodeAddr]...)
+	resp.RegisteredBranches = append([]node.RefEntry(nil), c.branches[canonicalNodeAddr]...)
 	return resp, nil
 }
 
@@ -125,9 +125,9 @@ func TestRunActor_RecoveredEpochCheckpointWithDifferentBaseSHAMergesCleanly(t *t
 		NodeAddr: canon,
 		Epoch:    1,
 		Status:   node.StatusRunning,
-		RegisteredBranches: []git.BranchEntry{{
+		RegisteredBranches: []node.RefEntry{{
 			RepoURL: repoURL, Branch: ckpt1, BaseSHA: shaBase,
-			Kind: git.KindCheckpointBranch, OwnerNode: canon, Epoch: 1, Registered: true,
+			Kind: node.RefKindCheckpoint, OwnerNode: canon, Epoch: 1, Registered: true,
 		}},
 	})
 	require.NoError(t, err)
@@ -155,9 +155,9 @@ func TestRunActor_RecoveredEpochCheckpointWithDifferentBaseSHAMergesCleanly(t *t
 		NodeAddr: canon,
 		Epoch:    2,
 		Status:   node.StatusRunning,
-		RegisteredBranches: []git.BranchEntry{
-			{RepoURL: repoURL, Branch: ckpt1, BaseSHA: shaBase, Kind: git.KindCheckpointBranch, OwnerNode: canon, Epoch: 1, Registered: true},
-			{RepoURL: repoURL, Branch: ckpt2, BaseSHA: shaCkpt1, Kind: git.KindCheckpointBranch, OwnerNode: canon, Epoch: 2, Registered: true},
+		RegisteredBranches: []node.RefEntry{
+			{RepoURL: repoURL, Branch: ckpt1, BaseSHA: shaBase, Kind: node.RefKindCheckpoint, OwnerNode: canon, Epoch: 1, Registered: true},
+			{RepoURL: repoURL, Branch: ckpt2, BaseSHA: shaCkpt1, Kind: node.RefKindCheckpoint, OwnerNode: canon, Epoch: 2, Registered: true},
 		},
 	})
 	require.NoError(t, err)
@@ -211,13 +211,13 @@ func TestRunActor_DeleteRunCollectsUnsyncedBranchesFromRunningAndFailedNodes(t *
 
 	ckpt1 := git.CheckpointBranchName(h.runID, "worker.w1", 1)
 	ckpt2 := git.CheckpointBranchName(h.runID, "worker.w2", 1)
-	ctrl.report("worker.w1", git.BranchEntry{
+	ctrl.report("worker.w1", node.RefEntry{
 		RepoURL: repoURL, Branch: ckpt1, BaseSHA: shaBase,
-		Kind: git.KindCheckpointBranch, OwnerNode: "worker.w1", Epoch: 1, Registered: true,
+		Kind: node.RefKindCheckpoint, OwnerNode: "worker.w1", Epoch: 1, Registered: true,
 	})
-	ctrl.report("worker.w2", git.BranchEntry{
+	ctrl.report("worker.w2", node.RefEntry{
 		RepoURL: repoURL, Branch: ckpt2, BaseSHA: shaBase,
-		Kind: git.KindCheckpointBranch, OwnerNode: "worker.w2", Epoch: 1, Registered: true,
+		Kind: node.RefKindCheckpoint, OwnerNode: "worker.w2", Epoch: 1, Registered: true,
 	})
 
 	// Neither branch is in the ledger yet, so a pre-pause PlanCleanup could not have seen them.

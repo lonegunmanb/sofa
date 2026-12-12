@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1811,7 +1812,7 @@ func sameBranchRegistration(existing git.BranchEntry, req *RegisterManagedBranch
 // authoritative run ledger. The merge is monotonic: entries older than what the ledger already
 // knows, and exact repeats, are skipped, so an out-of-order or duplicated node snapshot can never
 // roll the ledger back or raise a false ownership conflict.
-func mergeBranchEntriesIntoLedgerLocked(st *persistedRunState, entries []git.BranchEntry) bool {
+func mergeBranchEntriesIntoLedgerLocked(st *persistedRunState, entries []node.RefEntry) bool {
 	if st == nil || len(entries) == 0 {
 		return false
 	}
@@ -1832,7 +1833,7 @@ func mergeBranchEntriesIntoLedgerLocked(st *persistedRunState, entries []git.Bra
 				continue
 			}
 		}
-		if regErr := ledger.Register(entry.RepoURL, entry.Branch, entry.BaseSHA, entry.Kind, entry.OwnerNode, entry.Epoch); regErr != nil {
+		if regErr := ledger.Register(entry.RepoURL, entry.Branch, entry.BaseSHA, git.BranchKind(entry.Kind), entry.OwnerNode, entry.Epoch); regErr != nil {
 			continue
 		}
 		changed = true
@@ -4519,6 +4520,10 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	if _, anchorErr := a.ensureBaseAnchorLocked(ctx, st, rec, repoURL, git.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}, res); anchorErr != nil {
 		return false, anchorErr
 	}
+	matJSON, matErr := json.Marshal(mat)
+	if matErr != nil {
+		return false, fmt.Errorf("run: encode worker config: %w", matErr)
+	}
 	if a.opts.TaskDispatcher != nil && !rec.BaseAnchorPublished {
 		// Async anchor publication is outstanding: cloning from an unpublished `sofa/base` ref
 		// would let a forced source rewrite break the very retry the anchor defends.
@@ -4535,7 +4540,7 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 			RunID:                 st.RunID,
 			NodeAddr:              rec.CanonicalAddress,
 			Namespace:             st.Namespace,
-			ProtectedSources:      protectedSources,
+			ProtectedSources:      nodeSourceRefs(protectedSources),
 			RunOverrides:          maps.Clone(st.RunOverrides),
 			RequiredEnvKeys:       envKeys,
 			SensitiveVarValues:    sensitiveVarValues,
@@ -4547,7 +4552,7 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 			BaseAnchorRef:         dispatchBaseAnchorRef(rec),
 			BaseSHA:               baseSHA,
 			RequiredArch:          st.RequiredArch,
-			Worker:                mat,
+			Worker:                matJSON,
 			SystemPrompt:          sysPrompt,
 			Prompt:                promptStr,
 			QCPrompt:              qcPromptStr,
@@ -6685,7 +6690,7 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 	// Phase 2 (unlocked): collect the branches the nodes registered locally but never delivered.
 	// Pausing a RUNNING node returns its snapshot directly; a finished node is read through
 	// GetNodeState. Both happen outside the lock so no node turn can deadlock on this run turn.
-	collected := make([]git.BranchEntry, 0)
+	collected := make([]node.RefEntry, 0)
 	if a.opts.NodeController != nil {
 		for _, canon := range toPause {
 			pResp, pauseErr := a.opts.NodeController.PauseNode(ctx, runID, canon, &node.PauseNodeReq{

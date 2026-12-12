@@ -10,6 +10,7 @@ import (
 
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
+	"github.com/lonegunmanb/sofa/internal/actor/node/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/protocol"
@@ -102,6 +103,8 @@ func newRealNodeRigWithNotifier(t *testing.T, runID, nodeAddr string, notifier n
 		WorkerDispatcher:  workers,
 		RunNotifier:       notifier,
 		ReminderScheduler: noopNodeReminderScheduler{},
+		Hooks:             sofahooks.New(),
+		Domain:            sofahooks.New(),
 	})
 	a.SetID(actorID)
 	a.SetStateManager(newMemoryStateManager())
@@ -465,6 +468,8 @@ func TestRunActor_BoardMessageLeavesTheRunUntouchedWhenTheNodeRefusesTheWake(t *
 		WorkerDispatcher:  &noopNodeWorkerDispatcher{},
 		RunNotifier:       boardWakeRunNotifier{h: h},
 		ReminderScheduler: noopNodeReminderScheduler{},
+		Hooks:             sofahooks.New(),
+		Domain:            sofahooks.New(),
 	})
 	realNode.SetID(actorID)
 	realNode.SetStateManager(newMemoryStateManager())
@@ -539,6 +544,8 @@ func TestRunActor_BoardMessageNotificationWakesOnlyTargetFailedNode(t *testing.T
 		WorkerDispatcher:  workers,
 		RunNotifier:       boardWakeRunNotifier{h: h},
 		ReminderScheduler: noopNodeReminderScheduler{},
+		Hooks:             sofahooks.New(),
+		Domain:            sofahooks.New(),
 	})
 	realNode.SetID(actorID)
 	realNode.SetStateManager(newMemoryStateManager())

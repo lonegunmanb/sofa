@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"reflect"
 	"strings"
 	"testing"
@@ -29,7 +30,7 @@ func TestBuildDaemonStartNodeRequestForwardsLeaseAllocation(t *testing.T) {
 	}
 	spec := &DispatchSpec{RunID: "run-1", NodeAddr: "node-1"}
 
-	req, err := buildDaemonStartNodeRequest(spec, 7, claim, nil, nil, nil, nil, false, nil)
+	req, err := NewNodeActor(Options{}).buildDaemonStartNodeRequest(context.Background(), spec, 7, claim, nil, nil, nil, nil, false, nil)
 	require.NoError(t, err)
 
 	require.Equal(t, []sandboxspec.AllocatedDevice{nvidiaGPU("0"), nvidiaGPU("1")}, req.AllocatedDevices)
@@ -46,7 +47,7 @@ func TestBuildDaemonStartNodeRequestFallsBackToDispatchAllocation(t *testing.T) 
 		AllocatedDevices: []sandboxspec.AllocatedDevice{nvidiaGPU("GPU-abc")},
 	}
 
-	req, err := buildDaemonStartNodeRequest(spec, 1, claim, nil, nil, nil, nil, false, nil)
+	req, err := NewNodeActor(Options{}).buildDaemonStartNodeRequest(context.Background(), spec, 1, claim, nil, nil, nil, nil, false, nil)
 	require.NoError(t, err)
 
 	require.Equal(t, []sandboxspec.AllocatedDevice{nvidiaGPU("GPU-abc")}, req.AllocatedDevices)
@@ -58,7 +59,7 @@ func TestBuildDaemonStartNodeRequestKeepsNoAllocationNil(t *testing.T) {
 	claim := &registry.ClaimSlotResp{Granted: true, LeaseID: "lease-1"}
 	spec := &DispatchSpec{RunID: "run-1", NodeAddr: "node-1"}
 
-	req, err := buildDaemonStartNodeRequest(spec, 1, claim, nil, nil, nil, nil, false, nil)
+	req, err := NewNodeActor(Options{}).buildDaemonStartNodeRequest(context.Background(), spec, 1, claim, nil, nil, nil, nil, false, nil)
 	require.NoError(t, err)
 
 	assert.Nil(t, req.AllocatedDevices)
@@ -74,7 +75,7 @@ func TestBuildDaemonStartNodeRequestCopiesAllocation(t *testing.T) {
 	}
 	spec := &DispatchSpec{RunID: "run-1", NodeAddr: "node-1"}
 
-	req, err := buildDaemonStartNodeRequest(spec, 1, claim, nil, nil, nil, nil, false, nil)
+	req, err := NewNodeActor(Options{}).buildDaemonStartNodeRequest(context.Background(), spec, 1, claim, nil, nil, nil, nil, false, nil)
 	require.NoError(t, err)
 	claim.AllocatedDevices[0].ID = "9"
 

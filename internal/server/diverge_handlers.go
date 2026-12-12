@@ -978,7 +978,7 @@ func (s *Server) preflightDivergeOverlays(root *plan.Plan, resetSet map[string]s
 		for _, cfg := range effective {
 			// The overlay may widen or narrow the credential set: recompute it from the effective
 			// configuration so a switched harness pulls its own refs.
-			for _, ref := range config.WorkerConfigResourceAddresses(cfg) {
+			for _, ref := range config.WorkerConfigResourceAddresses(cfg.ResourceRefs()) {
 				resourceRefs, err := config.ExtractNodeEnvRefs(root, ref)
 				if err != nil {
 					continue
