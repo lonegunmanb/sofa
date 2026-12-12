@@ -15,7 +15,7 @@ import (
 
 	getter "github.com/hashicorp/go-getter/v2"
 	"github.com/hashicorp/hcl/v2"
-	"github.com/lonegunmanb/sofa/internal/config"
+	"github.com/lonegunmanb/sofa/nib/config"
 	"github.com/zclconf/go-cty/cty"
 )
 

@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/golden"
-	mcppkg "github.com/lonegunmanb/sofa/internal/mcp"
+	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
 )

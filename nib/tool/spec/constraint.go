@@ -5,7 +5,7 @@ import (
 	"sort"
 
 	"github.com/hashicorp/hcl/v2/ext/typeexpr"
-	corespec "github.com/lonegunmanb/sofa/internal/spec"
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
 )

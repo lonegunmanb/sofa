@@ -10,8 +10,8 @@ import (
 
 	"github.com/hashicorp/hcl/v2/ext/typeexpr"
 	"github.com/lonegunmanb/golden"
-	"github.com/lonegunmanb/sofa/internal/config"
-	corespec "github.com/lonegunmanb/sofa/internal/spec"
+	"github.com/lonegunmanb/sofa/nib/config"
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
