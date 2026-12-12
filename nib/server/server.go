@@ -112,6 +112,10 @@ type Config struct {
 	// reports empty strings so an embedding product can inject its own version string.
 	Build BuildInfo
 
+	// ProjectNodeHCL renders the editable HCL of one plan node. A nil projection simply omits the
+	// node HCL excerpt from the node read, so the shell never fails for a missing domain hook.
+	ProjectNodeHCL func(ctx context.Context, runID, nodeAddr string) (*run.NodeHCLResponse, error)
+
 	// StaticWorkerResolver projects the statically declared worker configuration of a plan node.
 	// It is domain-supplied because the projection needs the domain HCL evaluation; a nil resolver
 	// simply omits the static worker/session projection.
@@ -140,7 +144,6 @@ type StaticWorkerResolver func(
 
 // RouterExtension mounts domain-specific routes on the authenticated public router.
 type RouterExtension func(r chi.Router)
-
 
 // Server manages physically isolated public REST/WebSocket and internal Dapr callback listeners.
 type Server struct {
@@ -252,6 +255,14 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// buildInfo returns the /api/v1/version payload injected through Config.Build.
+func (s *Server) buildInfo() any {
+	if s.cfg.Build.Info != nil {
+		return s.cfg.Build.Info()
+	}
+	return map[string]string{"version": s.cfg.Build.Version}
 }
 
 // resolveStaticWorkerConfig projects the statically declared worker configuration of an

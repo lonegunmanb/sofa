@@ -1,155 +1,102 @@
 package server
 
 import (
-	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"net"
-	"net/http"
-	"strconv"
-	"strings"
 	"sync"
-	"sync/atomic"
-	"time"
 
-	"github.com/dapr/go-sdk/service/common"
-	daprhttp "github.com/dapr/go-sdk/service/http"
 	"github.com/go-chi/chi/v5"
-	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
-	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/blob"
-	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
-	"github.com/lonegunmanb/sofa/internal/mcpserver"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+
+	"github.com/lonegunmanb/sofa/internal/version"
+	nibserver "github.com/lonegunmanb/sofa/nib/server"
 )
-
-// daemonEventsTopicName is the WorkerDaemon streaming topic the board-chat frames arrive on.
-const daemonEventsTopicName = daemon.EventsTopic
-
-// errRunObservationUnavailable is the best-effort sentinel for a frame that cannot be projected
-// into a run snapshot. The ingestor is an observability sidecar, so this is never surfaced.
-var errRunObservationUnavailable = errors.New("server: run observation unavailable")
-
-// RelaySubscriber receives the detached actor outbox/wake deliveries. It is implemented by
-// relay.DaprRelayBus and only ever mounted on the internal Dapr callback listener.
-type RelaySubscriber interface {
-	HandleOutboxEvent(context.Context, *common.TopicEvent) (bool, error)
-	HandleWakeEvent(context.Context, *common.TopicEvent) (bool, error)
-}
 
 const (
 	// DefaultStallTimeout bounds how long a harness session may stay silent before the
-	// StallWatchdog aborts and resumes it. 10m covers a single non-streaming reasoning window
-	// of slow models while still self-healing a genuine deadlock within ten minutes instead of
-	// hanging the run indefinitely.
-	DefaultStallTimeout = 10 * time.Minute
+	// StallWatchdog aborts and resumes it.
+	DefaultStallTimeout = nibserver.DefaultStallTimeout
 	// DefaultWatchdogCheckInterval is how often the StallWatchdog samples session activity.
-	DefaultWatchdogCheckInterval = 1 * time.Second
+	DefaultWatchdogCheckInterval = nibserver.DefaultWatchdogCheckInterval
 )
 
-// RunStartDefaults provides server-level defaults applied when invoking RunActor.StartRun.
-type RunStartDefaults struct {
-	RequiredArch          string
-	TargetPlatform        *harnessinstaller.Platform
-	MaxGatekeeperReworks  int
-	MaxArtifactReworks    int
-	StallTimeout          time.Duration
-	WatchdogCheckInterval time.Duration
+// The substrate shell owns every generic control-plane primitive. They are re-exported here as
+// real Go aliases so the `sofa` call sites keep compiling untouched (slice 191).
+type (
+	// Backend is the read/write Actor boundary the shell projects.
+	Backend = nibserver.Backend
+	// CachingBackend is the generation-fenced single-flight read cache.
+	CachingBackend = nibserver.CachingBackend
+	// StateCacheOptions tunes the CachingBackend.
+	StateCacheOptions = nibserver.StateCacheOptions
+	// RelaySubscriber receives the detached actor outbox/wake deliveries.
+	RelaySubscriber = nibserver.RelaySubscriber
+	// RunStartDefaults provides server-level defaults applied when invoking RunActor.StartRun.
+	RunStartDefaults = nibserver.RunStartDefaults
+	// WorkerLister is the read-only ProcessRegistryActor boundary backing GET /api/v1/workers.
+	WorkerLister = nibserver.WorkerLister
+	// WorkerTaintUpdater is the write boundary behind the worker taint endpoints.
+	WorkerTaintUpdater = nibserver.WorkerTaintUpdater
+	// WSHub is the WebSocket fan-out hub.
+	WSHub = nibserver.WSHub
+	// NodeSessionDetail is the projected session runtime of one plan node.
+	NodeSessionDetail = nibserver.NodeSessionDetail
+	// SessionPhase is the projected lifecycle phase of a node session.
+	SessionPhase = nibserver.SessionPhase
+	// SessionRuntimeStatus is the projected runtime status of a node session.
+	SessionRuntimeStatus = nibserver.SessionRuntimeStatus
+	// RunDetailResponse is the GET /api/v1/runs/{run_id} payload.
+	RunDetailResponse = nibserver.RunDetailResponse
+	// RunOutputView is the projected outputs of a Run.
+	RunOutputView = nibserver.RunOutputView
+	// NodeDetailResponse is the GET /api/v1/runs/{run_id}/nodes/{node_id} payload.
+	NodeDetailResponse = nibserver.NodeDetailResponse
+	// BoardConversationResponse is the node board conversation payload.
+	BoardConversationResponse = nibserver.BoardConversationResponse
+	// DecisionTarget names the object a decision resolves.
+	DecisionTarget = nibserver.DecisionTarget
+	// RespondDecisionRequest is the POST /api/v1/decisions/{id}/respond payload.
+	RespondDecisionRequest = nibserver.RespondDecisionRequest
+	// DecisionResolution is the recorded outcome of a human decision.
+	DecisionResolution = nibserver.DecisionResolution
+	// WorkersResponse is the GET /api/v1/workers payload.
+	WorkersResponse = nibserver.WorkersResponse
+	// WorkerView is one worker row of WorkersResponse.
+	WorkerView = nibserver.WorkerView
+	// WorkerTaintsResponse is the worker taint mutation payload.
+	WorkerTaintsResponse = nibserver.WorkerTaintsResponse
+	// ResourcesView is the probed hardware of one worker.
+	ResourcesView = nibserver.ResourcesView
+	// LeaseView is the currently held lease of one worker.
+	LeaseView = nibserver.LeaseView
+	// PlanUploadTicketClaims is the decoded `.sofaplan` upload ticket.
+	PlanUploadTicketClaims = nibserver.PlanUploadTicketClaims
+	// MCPQuotaExceededError is the MCP runaway fuse rejection.
+	MCPQuotaExceededError = nibserver.MCPQuotaExceededError
+)
+
+// NewWSHub builds a WebSocket fan-out hub with the given per-client buffer.
+func NewWSHub(bufferSize int) *WSHub { return nibserver.NewWSHub(bufferSize) }
+
+// ValidateListenSecurity enforces the listen/addressing invariants of the dual-port server.
+func ValidateListenSecurity(publicAddr, internalAddr, apiToken string, devMode bool) error {
+	return nibserver.ValidateListenSecurity(publicAddr, internalAddr, apiToken, devMode)
 }
 
-// Config configures the dual-port REST/WebSocket and Dapr internal callback Server.
+// Config is the `sofa` control-plane configuration: the substrate shell configuration plus the
+// domain extensions only `sofa` can supply.
 type Config struct {
-	PublicAddr          string
-	InternalAddr        string
-	APIToken            string
-	AppAPIToken         string
-	AppAPITokenProvider func() string
-	DevMode             bool
-	// AllowHostSandbox opts a distributed (non-dev) server into accepting plans that declare a
-	// `runtime = "host"` sandbox. It is always true in dev mode; see hostSandboxAllowed.
-	AllowHostSandbox bool
-	// MCPMaxLineageDepth and MCPMaxActiveRuns are the opt-in MCP runaway fuses. Both default to 0
-	// (disabled), so existing deployments keep their exact behaviour until an operator opts in.
-	MCPMaxLineageDepth int
-	MCPMaxActiveRuns   int
-	// MCPSessionTimeout bounds how long an idle MCP Streamable HTTP session is retained before the
-	// transport closes it. Zero keeps the 30-minute default.
-	MCPSessionTimeout time.Duration
-	PreviewSecret     []byte
-	PreviewTicketTTL  time.Duration
-	MaxUploadBytes    int64
-	Backend           Backend
-	BlobStore         blob.Store
-	// Workers is the read-only ProcessRegistryActor boundary backing GET /api/v1/workers.
-	// A nil lister is a first-class 503 state (distributed mode without a reachable sidecar).
-	Workers          WorkerLister
-	UIHandler        http.Handler
-	RegisterInternal func(svc common.Service) error
-	RunDefaults      RunStartDefaults
-	Clock            func() time.Time
+	nibserver.Config
+
 	// BranchAnchorer materializes the branch pointers a diverged Run depends on. It is nil when the
 	// deployment cannot reach a Git remote, in which case `POST .../diverge` answers 503.
 	BranchAnchorer BranchAnchorer
-	// RelayBus subscribes the internal listener to the actor outbox/wake topics. A nil bus keeps the
-	// legacy single-hop behaviour: no relay routes are registered at all.
-	RelayBus RelaySubscriber
-	// MCPJournal is the SEP-3415 event ledger. Nil falls back to the in-process memory ledger so a
-	// single-node server still serves events/list, events/poll and events/stream.
-	MCPJournal mcpjournal.JournalClient
-	// MCPAllowInsecureWebhooks opts a non-dev server into plaintext SEP-3415 webhook callbacks.
-	// Loopback targets stay blocked outside DevMode regardless of this flag.
-	MCPAllowInsecureWebhooks bool
-	// MCPBlockedLocalPorts reports additional control-plane ports a dev-mode loopback webhook must
-	// never reach (the Dapr sidecar gRPC and HTTP ports). It is evaluated at dial time because the
-	// sidecar ports only exist after the manager starts.
-	MCPBlockedLocalPorts func() []int
 }
 
-// Server manages physically isolated public REST/WebSocket and internal Dapr callback listeners.
+// Server is the `sofa` control plane. The generic REST/WebSocket shell lives in nib/server; this
+// type only adds the domain endpoints (fork, divergence, HCL projection, variables) and the domain
+// MCP tools.
 type Server struct {
-	cfg                Config
-	hub                *WSHub
-	ticketSigner       *previewTicketSigner
-	uploadTicketSigner *planUploadTicketSigner
-	publicRouter       *chi.Mux
-	internalMux        *chi.Mux
+	*nibserver.Server
 
-	// mcp serves the Streamable HTTP MCP endpoint. It is nil when no Actor backend is configured,
-	// which makes `/mcp` a plain 503 rather than a half-working endpoint.
-	mcp          *mcpserver.Handler
-	mcpEvents    *mcpserver.EventIngestor
-	stopCapacity func()
-	// blockedWebhookPorts is the live loopback port policy handed to the webhook dialer. It is kept
-	// here so BlockedWebhookLocalPorts can report the exact policy the dialer enforces.
-	blockedWebhookPorts func() []int
-	internalSvc         common.Service
-	appTokenValue       atomic.Value
-
-	// mcpQuotaMu serializes the fuse check *and* the slot reservation so two concurrent MCP tool
-	// calls cannot both slip under the same active-run limit.
-	//
-	// mcpQuotaReservations holds the run ids admitted but not yet visible in the durable run list.
-	// It is guarded by mcpQuotaMu and drains itself on the first check that sees the run durably.
-	mcpQuotaMu           sync.Mutex
-	mcpQuotaReservations map[string]struct{}
-
-	mu              sync.Mutex
-	started         bool
-	publicStarted   bool
-	internalStarted bool
-	publicLn        net.Listener
-	publicHTTP      *http.Server
-	publicAddr      string
-	internalAddr    string
-	internalErr     chan error
-	publicErr       chan error
-
-	// sessionRuntimeMu guards the lazily-initialised session-runtime digest cache. It is never
-	// held across blob I/O: lookups and stores are short critical sections.
-	sessionRuntimeMu      sync.Mutex
-	sessionRuntimeEntries map[string]sessionRuntimeCacheEntry
-	sessionRuntimeOrder   []string
+	cfg Config
 
 	// planVarsMu guards the bounded immutable per-PlanSHA256 input-variable projection cache. It is
 	// never held across blob I/O: lookups and stores are short critical sections.
@@ -164,668 +111,31 @@ type Server struct {
 	planArchiveOrder   []string
 }
 
-// New validates security invariants and builds the dual-port Server without binding sockets yet.
+// New builds the dual-port Server without binding sockets yet.
 func New(cfg Config) (*Server, error) {
-	if strings.TrimSpace(cfg.PublicAddr) == "" {
-		cfg.PublicAddr = "127.0.0.1:8080"
-	}
-	if err := ValidateListenSecurity(cfg.PublicAddr, cfg.InternalAddr, cfg.APIToken, cfg.DevMode); err != nil {
-		return nil, err
-	}
-	if cfg.PreviewTicketTTL <= 0 {
-		cfg.PreviewTicketTTL = 5 * time.Minute
-	}
-	if cfg.MaxUploadBytes <= 0 {
-		cfg.MaxUploadBytes = defaultMaxUploadBytes
-	}
-	if cfg.Clock == nil {
-		cfg.Clock = func() time.Time { return time.Now().UTC() }
-	}
+	s := &Server{cfg: cfg}
+	sub := cfg.Config
+	sub.MCPService = s
+	sub.Build = nibserver.BuildInfo{Version: version.Version, Info: version.Info}
+	sub.StaticWorkerResolver = s.resolveStaticWorkerConfig
+	sub.ExtendRoutes = s.extendPublicRoutes
 
-	signer, err := newPreviewTicketSigner(cfg.PreviewSecret, cfg.APIToken, cfg.Clock)
+	shell, err := nibserver.New(sub)
 	if err != nil {
 		return nil, err
 	}
-	uploadTickets, err := newPlanUploadTicketSigner(cfg.PreviewSecret, cfg.APIToken, cfg.Clock)
-	if err != nil {
-		return nil, err
-	}
-
-	s := &Server{
-		cfg:                cfg,
-		hub:                NewWSHub(defaultWSClientBuffer),
-		ticketSigner:       signer,
-		uploadTicketSigner: uploadTickets,
-		internalAddr:       strings.TrimSpace(cfg.InternalAddr),
-	}
-	s.appTokenValue.Store(cfg.AppAPIToken)
-
-	if cfg.Backend != nil {
-		// The ingestor is mounted before the MCP handler so every transport path — REST poll and SSE
-		// stream — reads the same journal-backed mirror.
-		s.mcpEvents = mcpserver.NewEventIngestor(mcpserver.EventIngestorOptions{Journal: cfg.MCPJournal})
-		s.stopCapacity = s.mcpEvents.StartCapacitySampler(context.Background(), cfg.Workers)
-		s.blockedWebhookPorts = s.mcpBlockedLocalPorts(cfg)
-		mcpHandler, mcpErr := mcpserver.New(mcpserver.Config{
-			Service:               s,
-			BlobStore:             cfg.BlobStore,
-			SessionTimeout:        cfg.MCPSessionTimeout,
-			Events:                s.mcpEvents,
-			DevMode:               cfg.DevMode,
-			AllowInsecureWebhooks: cfg.MCPAllowInsecureWebhooks,
-			BlockedLocalPorts:     s.blockedWebhookPorts,
-		})
-		if mcpErr != nil {
-			return nil, fmt.Errorf("server: build mcp endpoint: %w", mcpErr)
-		}
-		s.mcp = mcpHandler
-	}
-
-	s.publicRouter = s.buildPublicRouter()
-
-	if err := s.initInternalService(); err != nil {
-		return nil, err
-	}
+	s.Server = shell
 	return s, nil
 }
 
-func (s *Server) buildPublicRouter() *chi.Mux {
-	r := chi.NewRouter()
-	r.Get("/healthz", s.handleHealthz)
+// extendPublicRoutes mounts the `sofa`-specific endpoints on the authenticated /api/v1 group.
+func (s *Server) extendPublicRoutes(r chi.Router) {
+	r.Get("/runs/{run_id}/nodes/{node_id}/hcl", s.handleNodeHCL)
+	r.Post("/runs/{run_id}/nodes/{node_id}/diverge", s.handleDivergeRun)
 
-	// Explicitly block Dapr actor/runtime paths on the public listener even when UIHandler is set.
-	r.HandleFunc("/actors/*", http.NotFound)
-	r.HandleFunc("/dapr/*", http.NotFound)
-
-	// The MCP Streamable HTTP endpoint lives outside /api/v1 so MCP clients can use the canonical
-	// `/mcp` path. It is token-gated (401) whenever APIToken is set and rejects cross-origin
-	// requests on every method, including GET and DELETE session traffic.
-	r.Handle(mcpserver.MCPEndpointPath, mcpOriginMiddleware(bearerAuthMiddleware(s.cfg.APIToken)(s.mcpHandler())))
-
-	r.Route("/api/v1", func(api chi.Router) {
-		api.Use(originAntiCSRFMiddleware())
-
-		// WebSocket route authenticates via Bearer header or Sec-WebSocket-Protocol subprotocol.
-		api.Get("/ws", s.handleWebSocket)
-
-		// Artifact preview content route authenticates via Bearer header or scoped ?ticket=.
-		api.Get("/runs/{run_id}/artifacts/{artifact_id}/content", s.handleArtifactContent)
-
-		// Decision widget content is agent-authored HTML and is ticket-only (zero egress).
-		api.Get("/runs/{run_id}/decisions/{card_id}/widget", s.handleDecisionWidgetContent)
-
-		// Agent `.sofaplan` uploads authenticate with the single-use HMAC ticket only: the caller
-		// never holds a bearer token and can never pass envs/secrets alongside the archive.
-		api.Post("/runs/upload-tickets/{ticket}", s.handleRedeemUploadTicket)
-
-		// Build metadata is public, like /healthz: it carries no tenant data and lets operators
-		// verify which binary a deployment is actually running.
-		api.Get("/version", s.handleVersion)
-
-		// All remaining /api/v1/* endpoints strictly enforce Bearer auth when APIToken is set.
-		api.Group(func(authed chi.Router) {
-			authed.Use(bearerAuthMiddleware(s.cfg.APIToken))
-
-			authed.Post("/runs", s.handleCreateRun)
-			authed.Get("/runs", s.handleListRuns)
-			authed.Get("/runs/{run_id}", s.handleGetRun)
-			authed.Post("/runs/{run_id}/pause", s.handlePauseRun)
-			authed.Post("/runs/{run_id}/resume", s.handleResumeRun)
-			authed.Delete("/runs/{run_id}", s.handleDeleteRun)
-
-			authed.Get("/runs/{run_id}/nodes/{node_id}", s.handleGetNode)
-			authed.Get("/runs/{run_id}/nodes/{node_id}/logs", s.handleGetNodeLogs)
-			authed.Get("/runs/{run_id}/nodes/{node_id}/hcl", s.handleNodeHCL)
-			authed.Post("/runs/{run_id}/nodes/{node_id}/diverge", s.handleDivergeRun)
-			authed.Post("/runs/{run_id}/nodes/{node_id}/rerun", s.handleRerunNode)
-			authed.Get("/runs/{run_id}/nodes/{node_id}/messages", s.handleListBoardMessages)
-			authed.Post("/runs/{run_id}/nodes/{node_id}/messages", s.handlePostBoardMessage)
-			authed.Post("/runs/{run_id}/nodes/{node_id}/diary-messages", s.handlePostBoardMessage)
-			authed.Post("/runs/{run_id}/nodes/{node_id}/interject", s.handlePostBoardMessage)
-
-			// Read-only sidecar conversation: the worker daemon that leases the node is the single
-			// source of truth for fork capability and in-memory turn history.
-			authed.Post("/runs/{run_id}/nodes/{node_id}/sidecar-ask", s.handleSidecarAsk)
-			authed.Get("/runs/{run_id}/nodes/{node_id}/sidecar-ask", s.handleSidecarGet)
-			authed.Delete("/runs/{run_id}/nodes/{node_id}/sidecar-ask", s.handleSidecarReset)
-
-			authed.Post("/runs/{run_id}/artifacts/{artifact_id}/preview-ticket", s.handleMintPreviewTicket)
-
-			authed.Get("/workers", s.handleListWorkers)
-			authed.Put("/workers/{process_id}/taints", s.handlePutWorkerTaints)
-			authed.Patch("/workers/{process_id}/taints", s.handlePatchWorkerTaints)
-
-			authed.Get("/decisions", s.handleListDecisions)
-			authed.Get("/decisions/{id}", s.handleGetDecision)
-			authed.Post("/decisions/{id}/respond", s.handleRespondDecision)
-			authed.Post("/runs/{run_id}/decisions/{card_id}/widget-ticket", s.handleMintDecisionWidgetTicket)
-
-			authed.Get("/envs", s.handleListEnvs)
-			authed.Put("/envs", s.handleUpsertEnvs)
-			authed.Put("/envs/{name}", s.handleUpsertEnvs)
-			authed.Delete("/envs", s.handleDeleteEnvs)
-			authed.Delete("/envs/{name}", s.handleDeleteEnvs)
-
-			authed.Get("/secrets", s.handleListSecrets)
-			authed.Put("/secrets", s.handleUpsertSecrets)
-			authed.Put("/secrets/{name}", s.handleUpsertSecrets)
-			authed.Delete("/secrets", s.handleDeleteSecrets)
-			authed.Delete("/secrets/{name}", s.handleDeleteSecrets)
-
-			authed.Get("/vars", s.handleListVars)
-			authed.Put("/vars", s.handleUpsertVars)
-			authed.Delete("/vars/{name}", s.handleDeleteVar)
-			authed.Get("/runs/{run_id}/vars", s.handleGetRunVars)
-			authed.Post("/runs/{run_id}/fork", s.handleForkRun)
-		})
-	})
-
-	r.NotFound(func(w http.ResponseWriter, req *http.Request) {
-		p := ""
-		if req != nil && req.URL != nil {
-			p = req.URL.Path
-		}
-		if isReservedPublicPrefix(p) {
-			writeJSONError(w, http.StatusNotFound, "not found")
-			return
-		}
-		if s.cfg.UIHandler != nil {
-			s.cfg.UIHandler.ServeHTTP(w, req)
-			return
-		}
-		http.NotFound(w, req)
-	})
-	return r
-}
-
-// mcpHandler returns the mounted MCP handler, or a JSON 503 shim when the control plane has no
-// Actor backend so MCP clients get a clean protocol-level failure instead of SPA HTML.
-func (s *Server) mcpHandler() http.Handler {
-	if s.mcp != nil {
-		return s.mcp
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeJSONError(w, http.StatusServiceUnavailable, "mcp backend unavailable")
-	})
-}
-
-// closeMCP terminates every live MCP session and the capacity sampler. It is idempotent and safe
-// on nil wiring.
-//
-// MCP teardown runs first: it writes each SSE stream's final StreamEventsResult, and StopPublic
-// budgets the whole drain well under 100ms, so no sampler wait may sit in front of it. The sampler
-// stop is still synchronous but only after the streams are already closed.
-func (s *Server) closeMCP() {
-	if s.mcp != nil {
-		s.mcp.Close()
-	}
-	if s.stopCapacity != nil {
-		s.stopCapacity()
-		s.stopCapacity = nil
-	}
-}
-
-// MCPEventIngestor exposes the SEP-3415 ingestor for observability and tests. It is nil when the
-// server was built without an Actor backend.
-func (s *Server) MCPEventIngestor() *mcpserver.EventIngestor {
-	return s.mcpEvents
-}
-
-// MCPWebhookDispatcher exposes the SEP-3415 webhook dispatcher so the CLI can drain it in the
-// Stage 3 shutdown step. It is nil when the endpoint is disabled.
-func (s *Server) MCPWebhookDispatcher() *mcpserver.MCPWebhookDispatcher {
-	if s.mcp == nil {
-		return nil
-	}
-	return s.mcp.Webhooks()
-}
-
-// mcpBlockedLocalPorts composes the live port policy handed to the webhook dialer. The public and
-// internal listener ports are read from the bound listeners at dial time, because the dev CLI binds
-// both on port 0: only the resolved address in s.publicAddr/s.internalAddr names the real
-// control-plane port (FR-014). The configured addresses are still included for the window before the
-// listeners bind, and the CLI supplies the Dapr sidecar ports through MCPBlockedLocalPorts.
-func (s *Server) mcpBlockedLocalPorts(cfg Config) func() []int {
-	extra := cfg.MCPBlockedLocalPorts
-	return func() []int {
-		s.mu.Lock()
-		bound := []string{s.publicAddr, s.internalAddr}
-		s.mu.Unlock()
-		ports := make([]int, 0, 4)
-		for _, addr := range bound {
-			ports = append(ports, listenerPort(addr))
-		}
-		for _, addr := range []string{cfg.PublicAddr, cfg.InternalAddr} {
-			ports = append(ports, listenerPort(addr))
-		}
-		if extra != nil {
-			ports = append(ports, extra()...)
-		}
-		return dedupeListenerPorts(ports)
-	}
-}
-
-// BlockedWebhookLocalPorts reports the loopback control-plane ports the SEP-3415 webhook dialer
-// refuses. It evaluates the same live policy the dialer uses, so callers (and tests) observe the
-// bound listener ports rather than the configured ones.
-func (s *Server) BlockedWebhookLocalPorts() []int {
-	if s.blockedWebhookPorts == nil {
-		return nil
-	}
-	return s.blockedWebhookPorts()
-}
-
-// listenerPort extracts the port from a "host:port" listener address, returning 0 when the address
-// is empty or unbounded (port 0), which is never a real control-plane port.
-func listenerPort(addr string) int {
-	trimmed := strings.TrimSpace(addr)
-	if trimmed == "" {
-		return 0
-	}
-	_, port, err := net.SplitHostPort(trimmed)
-	if err != nil {
-		return 0
-	}
-	value, err := strconv.Atoi(port)
-	if err != nil || value <= 0 {
-		return 0
-	}
-	return value
-}
-
-// dedupeListenerPorts drops zero and repeated ports while preserving order.
-func dedupeListenerPorts(ports []int) []int {
-	seen := make(map[int]struct{}, len(ports))
-	out := make([]int, 0, len(ports))
-	for _, port := range ports {
-		if port <= 0 {
-			continue
-		}
-		if _, ok := seen[port]; ok {
-			continue
-		}
-		seen[port] = struct{}{}
-		out = append(out, port)
-	}
-	return out
-}
-
-// MCPHandler exposes the MCP endpoint handler for observability and tests. It is nil when the
-// endpoint is disabled.
-func (s *Server) MCPHandler() *mcpserver.Handler {
-	return s.mcp
-}
-
-// MCPSessionCount reports how many live MCP sessions the endpoint currently tracks. It exists for
-// observability and tests, and is 0 when the endpoint is disabled.
-func (s *Server) MCPSessionCount() int {
-	if s.mcp == nil {
-		return 0
-	}
-	return s.mcp.SessionCount()
-}
-
-// MCPSessionInfo reports the authenticated identity recorded for an MCP session id, so callers can
-// audit who is attached to a session without ever materialising the credential itself.
-func (s *Server) MCPSessionInfo(sessionID string) (mcpserver.SessionInfo, bool) {
-	if s.mcp == nil {
-		return mcpserver.SessionInfo{}, false
-	}
-	return s.mcp.SessionInfo(sessionID)
-}
-
-func isReservedPublicPrefix(p string) bool {
-	for _, prefix := range []string{"/api", "/actors", "/dapr", "/pubsub", "/mcp"} {
-		if p == prefix || strings.HasPrefix(p, prefix+"/") {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Server) initInternalService() error {
-	internalMux := chi.NewRouter()
-	internalMux.Use(internalAppTokenMiddleware(func() string {
-		if s.cfg.AppAPITokenProvider != nil {
-			if v := s.cfg.AppAPITokenProvider(); v != "" {
-				return v
-			}
-		}
-		tok, _ := s.appTokenValue.Load().(string)
-		return tok
-	}))
-
-	addr := s.internalAddr
-	if addr == "" {
-		addr = "127.0.0.1:0"
-	}
-	if strings.HasSuffix(addr, ":0") {
-		port, err := reserveLoopbackPort()
-		if err != nil {
-			return fmt.Errorf("server: reserve internal callback port: %w", err)
-		}
-		host, _, _ := net.SplitHostPort(addr)
-		addr = net.JoinHostPort(host, fmt.Sprintf("%d", port))
-		if s.internalAddr != "" {
-			s.internalAddr = addr
-		}
-	}
-
-	svc := daprhttp.NewServiceWithMux(addr, internalMux)
-	if err := s.registerPubSubHandlers(svc); err != nil {
-		return err
-	}
-	if s.cfg.RegisterInternal != nil {
-		if err := s.cfg.RegisterInternal(svc); err != nil {
-			return fmt.Errorf("server: register internal handlers: %w", err)
-		}
-	}
-	s.internalMux = internalMux
-	s.internalSvc = svc
-	return nil
-}
-
-// SetAppAPIToken updates the expected dapr-api-token on the internal callback listener.
-func (s *Server) SetAppAPIToken(token string) {
-	s.appTokenValue.Store(token)
-}
-
-// PublicHandler returns the public HTTP/WebSocket router (without /actors/* or /dapr/*).
-func (s *Server) PublicHandler() http.Handler {
-	return s.publicRouter
-}
-
-// InternalHandler returns the APP_API_TOKEN-protected Dapr callback router.
-func (s *Server) InternalHandler() http.Handler {
-	return s.internalMux
-}
-
-// InternalService returns the underlying Dapr common.Service attached to the internal listener.
-func (s *Server) InternalService() common.Service {
-	return s.internalSvc
-}
-
-// Hub returns the WebSocket fan-out hub.
-func (s *Server) Hub() *WSHub {
-	return s.hub
-}
-
-// PublicAddr returns the bound public listener address after Start (or configured address before Start).
-func (s *Server) PublicAddr() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.publicAddr != "" {
-		return s.publicAddr
-	}
-	return s.cfg.PublicAddr
-}
-
-// InternalAddr returns the bound internal Dapr callback address.
-func (s *Server) InternalAddr() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.internalAddr
-}
-
-// HandlePubSubEvent invalidates the run projection cache for run lifecycle events, then fans the
-// event out to WebSocket subscribers. Daemon tool-log events are high frequency and never affect a
-// run projection, so they must not invalidate.
-func (s *Server) HandlePubSubEvent(ctx context.Context, topic string, rawData []byte) error {
-	if topic == run.DefaultRunEventsTopic {
-		var meta struct {
-			RunID string `json:"run_id"`
-		}
-		if err := json.Unmarshal(rawData, &meta); err == nil {
-			s.invalidateRunCache(meta.RunID)
-		}
-	}
-	s.observeForEvents(ctx, topic, rawData)
-	return s.hub.HandlePubSubEvent(ctx, topic, rawData)
-}
-
-// invalidateRunCache drops the cached projection for runID when the configured backend supports it.
-func (s *Server) invalidateRunCache(runID string) {
-	runID = strings.TrimSpace(runID)
-	if runID == "" {
-		return
-	}
-	if inv, ok := s.cfg.Backend.(RunCacheInvalidator); ok {
-		inv.InvalidateRun(runID)
-	}
-}
-
-// MintPreviewTicket creates a short-lived HMAC-SHA256 preview ticket scoped strictly to (runID, artifactID).
-func (s *Server) MintPreviewTicket(runID, artifactID string, ttl time.Duration) (string, time.Time, error) {
-	return s.ticketSigner.mint(runID, artifactID, ttl)
-}
-
-// VerifyPreviewTicket validates a preview ticket's signature, expiry, and (runID, artifactID) scope.
-func (s *Server) VerifyPreviewTicket(ticket, runID, artifactID string) error {
-	return s.ticketSigner.verify(ticket, runID, artifactID)
-}
-
-// StartInternal begins serving only the internal Dapr callback server.
-func (s *Server) StartInternal(_ context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.startInternalLocked()
-}
-
-// StartPublic begins serving only the public HTTP/WebSocket listener.
-func (s *Server) StartPublic(_ context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.startPublicLocked()
-}
-
-// Start begins serving the public HTTP/WebSocket listener and, when configured, the internal Dapr callback server.
-func (s *Server) Start(_ context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.started || s.publicStarted || s.internalStarted {
-		return errors.New("server: already started")
-	}
-
-	if err := s.startPublicLocked(); err != nil {
-		return err
-	}
-	if err := s.startInternalLocked(); err != nil {
-		if s.publicHTTP != nil {
-			_ = s.publicHTTP.Close()
-		}
-		s.publicStarted = false
-		s.started = false
-		s.publicLn = nil
-		s.publicHTTP = nil
-		return err
-	}
-
-	s.started = true
-	return nil
-}
-
-func (s *Server) startPublicLocked() error {
-	if s.publicStarted {
-		return errors.New("server: public listener already started")
-	}
-	ln, err := net.Listen("tcp", s.cfg.PublicAddr)
-	if err != nil {
-		return fmt.Errorf("server: listen public %q: %w", s.cfg.PublicAddr, err)
-	}
-	pubHTTP := &http.Server{
-		Handler:           s.publicRouter,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	pubErr := make(chan error, 1)
-	go func() {
-		err := pubHTTP.Serve(ln)
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			pubErr <- err
-		}
-		close(pubErr)
-	}()
-
-	s.publicLn = ln
-	s.publicHTTP = pubHTTP
-	s.publicAddr = ln.Addr().String()
-	s.publicErr = pubErr
-	s.publicStarted = true
-	s.started = true
-	return nil
-}
-
-func (s *Server) startInternalLocked() error {
-	if s.internalStarted {
-		return errors.New("server: internal listener already started")
-	}
-	if s.internalAddr != "" && s.internalSvc != nil {
-		intErr := make(chan error, 1)
-		go func() {
-			err := s.internalSvc.Start()
-			if err != nil && !errors.Is(err, http.ErrServerClosed) {
-				intErr <- err
-			}
-			close(intErr)
-		}()
-		if err := waitTCPReady(s.internalAddr, 5*time.Second); err != nil {
-			_ = s.internalSvc.Stop()
-			return fmt.Errorf("server: wait internal callback listener %q: %w", s.internalAddr, err)
-		}
-		s.internalErr = intErr
-		s.internalStarted = true
-		s.started = true
-	}
-	return nil
-}
-
-// StopPublic gracefully closes only the public REST/WebSocket listener and its subscribers. The
-// internal Dapr callback listener keeps running so late actor callbacks (Git results, outbox acks,
-// probe reports) can still land during an ordered shutdown. Calling it repeatedly is safe.
-func (s *Server) StopPublic(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	s.mu.Lock()
-	pubHTTP := s.publicHTTP
-	pubErr := s.publicErr
-	s.publicHTTP = nil
-	s.publicLn = nil
-	s.publicErr = nil
-	s.publicStarted = false
-	if !s.internalStarted {
-		s.started = false
-	}
-	s.mu.Unlock()
-
-	s.hub.Close()
-	// MCP sessions are pinned to the public listener's lifetime: closing them here guarantees that a
-	// StopPublic drain also terminates every in-flight Streamable HTTP session instead of leaking it.
-	s.closeMCP()
-
-	var errs []error
-	if pubHTTP != nil {
-		shutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		if err := pubHTTP.Shutdown(shutCtx); err != nil {
-			errs = append(errs, fmt.Errorf("shutdown public server: %w", err))
-		}
-		cancel()
-		if pubErr != nil {
-			select {
-			case err := <-pubErr:
-				if err != nil {
-					errs = append(errs, err)
-				}
-			case <-time.After(2 * time.Second):
-			}
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// Stop gracefully closes WebSocket subscribers, the public listener, and the internal Dapr callback server.
-func (s *Server) Stop(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	s.mu.Lock()
-	if !s.started && !s.publicStarted && !s.internalStarted {
-		s.mu.Unlock()
-		s.hub.Close()
-		s.closeMCP()
-		return nil
-	}
-	pubHTTP := s.publicHTTP
-	pubErr := s.publicErr
-	internalSvc := s.internalSvc
-	intErr := s.internalErr
-	hasInternal := s.internalStarted && s.internalAddr != ""
-	s.started = false
-	s.publicStarted = false
-	s.internalStarted = false
-	s.publicLn = nil
-	s.publicHTTP = nil
-	s.mu.Unlock()
-
-	s.hub.Close()
-	s.closeMCP()
-
-	var errs []error
-	if pubHTTP != nil {
-		shutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		if err := pubHTTP.Shutdown(shutCtx); err != nil {
-			errs = append(errs, fmt.Errorf("shutdown public server: %w", err))
-		}
-		cancel()
-		if pubErr != nil {
-			select {
-			case err := <-pubErr:
-				if err != nil {
-					errs = append(errs, err)
-				}
-			case <-time.After(2 * time.Second):
-			}
-		}
-	}
-
-	if hasInternal && internalSvc != nil {
-		if err := internalSvc.Stop(); err != nil {
-			errs = append(errs, fmt.Errorf("stop internal dapr service: %w", err))
-		}
-		if intErr != nil {
-			select {
-			case err := <-intErr:
-				if err != nil {
-					errs = append(errs, err)
-				}
-			case <-time.After(2 * time.Second):
-			}
-		}
-	}
-
-	return errors.Join(errs...)
-}
-
-func reserveLoopbackPort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port, nil
-}
-
-func waitTCPReady(addr string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return err
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
+	r.Get("/vars", s.handleListVars)
+	r.Put("/vars", s.handleUpsertVars)
+	r.Delete("/vars/{name}", s.handleDeleteVar)
+	r.Get("/runs/{run_id}/vars", s.handleGetRunVars)
+	r.Post("/runs/{run_id}/fork", s.handleForkRun)
 }

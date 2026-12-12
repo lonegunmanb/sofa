@@ -8,16 +8,16 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/actor/config"
-	actornode "github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/artifact"
-	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/mcpserver"
-	"github.com/lonegunmanb/sofa/internal/session"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
-	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	"github.com/lonegunmanb/sofa/nib/actor/config"
+	actornode "github.com/lonegunmanb/sofa/nib/actor/node"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
+	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/gitx"
+	"github.com/lonegunmanb/sofa/nib/mcpserver"
+	"github.com/lonegunmanb/sofa/nib/session"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
+	runner "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
 // This file is the MCP port: it projects the control plane onto the read-only `mcpserver.Service`
@@ -26,6 +26,14 @@ import (
 
 // errMCPBackendUnavailable is returned when the control plane has no Actor backend configured.
 var errMCPBackendUnavailable = errors.New("server backend unavailable")
+
+// projectNodeHCL delegates the node HCL projection to the domain hook.
+func (s *Server) projectNodeHCL(ctx context.Context, runID, nodeAddr string) (*run.NodeHCLResponse, error) {
+	if s.cfg.ProjectNodeHCL == nil {
+		return nil, errors.New("node hcl projection unavailable")
+	}
+	return s.cfg.ProjectNodeHCL(ctx, runID, nodeAddr)
+}
 
 // MCPListRuns projects the run list.
 func (s *Server) MCPListRuns(ctx context.Context, q mcpserver.RunListQuery) ([]run.RunSummary, error) {
@@ -77,7 +85,7 @@ func (s *Server) MCPRunDetail(ctx context.Context, q mcpserver.RunDetailQuery) (
 		MCPLineageDepth: st.MCPLineageDepth,
 		Outputs:         make([]mcpserver.OutputView, 0, len(outputs)),
 		Nodes:           append([]run.NodeRunSummary(nil), st.Nodes...),
-		ManagedBranches: append([]git.BranchEntry(nil), st.Ledger.Entries...),
+		ManagedBranches: append([]gitx.BranchEntry(nil), st.Ledger.Entries...),
 		CreatedAt:       st.CreatedAt,
 		UpdatedAt:       st.UpdatedAt,
 	}

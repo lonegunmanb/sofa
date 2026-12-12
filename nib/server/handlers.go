@@ -27,8 +27,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/lonegunmanb/golden"
-	"github.com/lonegunmanb/sofa/internal/version"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/actor/config"
 	"github.com/lonegunmanb/sofa/nib/actor/node"
 	"github.com/lonegunmanb/sofa/nib/actor/run"
@@ -38,6 +36,7 @@ import (
 	git "github.com/lonegunmanb/sofa/nib/gitx"
 	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/lonegunmanb/sofa/nib/session"
+	"github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 	runner "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/zclconf/go-cty/cty"
@@ -515,7 +514,7 @@ func planHasHostSandbox(planned *plan.Plan) bool {
 		return false
 	}
 	for _, node := range planned.Nodes() {
-		if node.Kind == "sandbox" && workerspec.SandboxRuntimeIsHost(node.Config) {
+		if node.Kind == "sandbox" && spec.SandboxRuntimeIsHost(node.Config) {
 			return true
 		}
 		if node.Module != nil && planHasHostSandbox(node.Module.Plan) {
@@ -526,11 +525,11 @@ func planHasHostSandbox(planned *plan.Plan) bool {
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": version.Version})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": s.cfg.Build.Version})
 }
 
 func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, version.Info())
+	writeJSON(w, http.StatusOK, s.buildInfo())
 }
 
 func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
