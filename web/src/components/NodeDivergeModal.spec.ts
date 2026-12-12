@@ -122,7 +122,7 @@ function controllableViewport(initialNarrow: boolean) {
   return {
     flip(narrow: boolean): void {
       matches = narrow
-      for (const listener of [...listeners]) {
+      for (const listener of listeners.slice()) {
         listener({ matches: narrow } as MediaQueryListEvent)
       }
     }

@@ -308,7 +308,7 @@ async function loadDecisions() {
     })
     const next = Array.isArray(loaded) ? loaded.filter(isDecisionCard) : []
     cards.value = next
-    for (const id of [...submittedCardIds]) {
+    for (const id of Array.from(submittedCardIds)) {
       if (!next.some((card) => card.card_id === id)) {
         submittedCardIds.delete(id)
         const drafts = { ...draftsByCard.value }
