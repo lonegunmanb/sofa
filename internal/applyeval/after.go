@@ -649,38 +649,55 @@ func splitAfterTree(raw cty.Value, kind string) (map[string]map[string]cty.Value
 	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.Type().IsObjectType() {
 		return direct, indexed
 	}
-
 	for typeLabel, typeVal := range unmarked.AsValueMap() {
-		typeVal, _ = typeVal.UnmarkDeep()
-		if typeVal == cty.NilVal || typeVal.IsNull() || !typeVal.IsKnown() || !typeVal.Type().IsObjectType() {
-			continue
-		}
-		for name, nameVal := range typeVal.AsValueMap() {
-			if nameVal != cty.NilVal {
-				nameVal, _ = nameVal.UnmarkDeep()
-			}
-			if nameVal == cty.NilVal || nameVal.IsNull() || !nameVal.IsKnown() {
-				continue
-			}
-			if hasAttr(nameVal, "kind") && readStringAttr(nameVal, "kind") == kind {
-				setDirect(direct, typeLabel, name, nameVal)
-				continue
-			}
-			if nameVal.Type().IsObjectType() || nameVal.Type().IsMapType() {
-				instances := make(map[string]cty.Value, nameVal.LengthInt())
-				for key, instanceVal := range nameVal.AsValueMap() {
-					instances[key] = instanceVal
-				}
-				if indexed[typeLabel] == nil {
-					indexed[typeLabel] = make(map[string]map[string]cty.Value)
-				}
-				indexed[typeLabel][name] = instances
-				continue
-			}
-			setDirect(direct, typeLabel, name, nameVal)
-		}
+		collectAfterTypeEntries(kind, typeLabel, typeVal, direct, indexed)
 	}
 	return direct, indexed
+}
+
+func collectAfterTypeEntries(
+	kind, typeLabel string,
+	typeVal cty.Value,
+	direct map[string]map[string]cty.Value,
+	indexed map[string]map[string]map[string]cty.Value,
+) {
+	typeVal, _ = typeVal.UnmarkDeep()
+	if typeVal == cty.NilVal || typeVal.IsNull() || !typeVal.IsKnown() || !typeVal.Type().IsObjectType() {
+		return
+	}
+	for name, nameVal := range typeVal.AsValueMap() {
+		collectAfterNameEntry(kind, typeLabel, name, nameVal, direct, indexed)
+	}
+}
+
+func collectAfterNameEntry(
+	kind, typeLabel, name string,
+	nameVal cty.Value,
+	direct map[string]map[string]cty.Value,
+	indexed map[string]map[string]map[string]cty.Value,
+) {
+	if nameVal != cty.NilVal {
+		nameVal, _ = nameVal.UnmarkDeep()
+	}
+	if nameVal == cty.NilVal || nameVal.IsNull() || !nameVal.IsKnown() {
+		return
+	}
+	if hasAttr(nameVal, "kind") && readStringAttr(nameVal, "kind") == kind {
+		setDirect(direct, typeLabel, name, nameVal)
+		return
+	}
+	if !nameVal.Type().IsObjectType() && !nameVal.Type().IsMapType() {
+		setDirect(direct, typeLabel, name, nameVal)
+		return
+	}
+	instances := make(map[string]cty.Value, nameVal.LengthInt())
+	for key, instanceVal := range nameVal.AsValueMap() {
+		instances[key] = instanceVal
+	}
+	if indexed[typeLabel] == nil {
+		indexed[typeLabel] = make(map[string]map[string]cty.Value)
+	}
+	indexed[typeLabel][name] = instances
 }
 
 func setDirect(direct map[string]map[string]cty.Value, typeLabel, name string, val cty.Value) {

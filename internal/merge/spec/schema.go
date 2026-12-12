@@ -118,17 +118,9 @@ func (m *MergeBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) er
 	if err := validateMergeSchema(block); err != nil {
 		return err
 	}
-
-	expanded := block
-	if workerspec.HasDynamicBlocks(block) {
-		var err error
-		expanded, err = block.ExpandDynamicBlocks(baseCtx)
-		if err != nil {
-			return err
-		}
-		if err := validateMergeSchema(expanded); err != nil {
-			return err
-		}
+	expanded, err := expandMergeBlock(block, baseCtx)
+	if err != nil {
+		return err
 	}
 
 	scope := fmt.Sprintf("merge %q", m.Name())
@@ -139,91 +131,26 @@ func (m *MergeBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) er
 		Sandbox:    cty.NullVal(cty.EmptyObject),
 	}
 
-	upstreamAttr, ok := expanded.Attributes()["upstream"]
-	if !ok {
-		return fmt.Errorf("%s upstream is required", scope)
-	}
-	upstreamSpec, resolvedUpstream, _, err := corespec.ParseUpstreamExpr(upstreamAttr.Expr, baseCtx, scope)
-	if err != nil {
+	if err := decodeMergeUpstream(expanded, baseCtx, scope, &cfg); err != nil {
 		return err
 	}
-	cfg.Upstream = upstreamSpec.Value
-	cfg.UpstreamExpr = upstreamAttr.ExprString()
-	cfg.UpstreamURL = resolvedUpstream.URL
-	cfg.UpstreamRef = resolvedUpstream.Ref
-	cfg.UpstreamSHA = resolvedUpstream.CommitSHA
-
-	sourcesVal, sourcesExpr, err := decodeMergeSources(expanded, baseCtx, scope)
-	if err != nil {
+	if err := decodeMergeSourcesIntoConfig(&cfg, expanded, baseCtx, scope); err != nil {
 		return err
 	}
-	cfg.Sources = sourcesVal
-	cfg.SourcesExpr = sourcesExpr
-
-	if tolAttr, ok := expanded.Attributes()["tolerations"]; ok {
-		tolVal, diags := tolAttr.Expr.Value(baseCtx)
-		if diags.HasErrors() {
-			return diags
-		}
-		tokens, known, tolErr := corespec.EvalTolerationsValue(tolVal, scope, true)
-		if tolErr != nil {
-			return tolErr
-		}
-		cfg.TolerationsVal = tolVal
-		cfg.TolerationsExpr = tolAttr.ExprString()
-		if known {
-			cfg.Tolerations = tokens
-		}
-	}
-
-	if strategy, set, err := workerspec.OptionalKnownString(expanded, baseCtx, "strategy", scope); err != nil {
-		return err
-	} else if set {
-		switch strategy {
-		case "rebase", "merge", "squash":
-			cfg.Strategy = strategy
-		default:
-			return fmt.Errorf("%s strategy must be one of \"rebase\", \"merge\", or \"squash\"", scope)
-		}
-	}
-
-	maxReworks, err := workerspec.OptionalWholeInt(expanded, baseCtx, "max_reworks", 2, scope)
-	if err != nil {
+	if err := decodeMergeTolerations(&cfg, expanded, baseCtx, scope); err != nil {
 		return err
 	}
-	if maxReworks < 0 {
-		return fmt.Errorf("%s max_reworks must be non-negative", scope)
+	if err := decodeMergeStrategy(&cfg, expanded, baseCtx, scope); err != nil {
+		return err
 	}
-	cfg.MaxReworks = maxReworks
-
-	gatekeeperNames := map[string]struct{}{}
-	for _, nested := range expanded.NestedBlocks() {
-		if nested.Type != "gatekeeper" {
-			continue
-		}
-		gk, err := workerspec.DecodeGatekeeper(nested, baseCtx)
-		if err != nil {
-			return err
-		}
-		if _, dup := gatekeeperNames[gk.Name]; dup {
-			return fmt.Errorf("%s gatekeeper %q is declared more than once", scope, gk.Name)
-		}
-		gatekeeperNames[gk.Name] = struct{}{}
-		cfg.Gatekeepers = append(cfg.Gatekeepers, gk)
+	if err := decodeMergeMaxReworks(&cfg, expanded, baseCtx, scope); err != nil {
+		return err
 	}
-
-	if sandboxAttr, hasSandbox := expanded.Attributes()["sandbox"]; hasSandbox {
-		sandboxVal, diags := sandboxAttr.Expr.Value(baseCtx)
-		if diags.HasErrors() {
-			return diags
-		}
-		unmarkedSandbox, _ := sandboxVal.UnmarkDeep()
-		if !unmarkedSandbox.IsNull() {
-			if err := workerspec.ValidateBlockReference(sandboxVal, "sandbox", scope+" sandbox"); err != nil {
-				return err
-			}
-			cfg.Sandbox = sandboxVal
-		}
+	if err := decodeMergeGatekeepers(&cfg, expanded, baseCtx, scope); err != nil {
+		return err
+	}
+	if err := decodeMergeSandbox(&cfg, expanded, baseCtx, scope); err != nil {
+		return err
 	}
 	if cfg.After, err = workerspec.OptionalAfterList(expanded, baseCtx, scope); err != nil {
 		return err
@@ -233,6 +160,136 @@ func (m *MergeBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) er
 	}
 
 	m.planned = cfg
+	return nil
+}
+
+func expandMergeBlock(block *golden.HclBlock, baseCtx *hcl.EvalContext) (*golden.HclBlock, error) {
+	if !workerspec.HasDynamicBlocks(block) {
+		return block, nil
+	}
+	expanded, err := block.ExpandDynamicBlocks(baseCtx)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateMergeSchema(expanded); err != nil {
+		return nil, err
+	}
+	return expanded, nil
+}
+
+func decodeMergeUpstream(block *golden.HclBlock, ctx *hcl.EvalContext, scope string, cfg *Config) error {
+	upstreamAttr, ok := block.Attributes()["upstream"]
+	if !ok {
+		return fmt.Errorf("%s upstream is required", scope)
+	}
+	upstreamSpec, resolvedUpstream, _, err := corespec.ParseUpstreamExpr(upstreamAttr.Expr, ctx, scope)
+	if err != nil {
+		return err
+	}
+	cfg.Upstream = upstreamSpec.Value
+	cfg.UpstreamExpr = upstreamAttr.ExprString()
+	cfg.UpstreamURL = resolvedUpstream.URL
+	cfg.UpstreamRef = resolvedUpstream.Ref
+	cfg.UpstreamSHA = resolvedUpstream.CommitSHA
+	return nil
+}
+
+func decodeMergeSourcesIntoConfig(cfg *Config, block *golden.HclBlock, ctx *hcl.EvalContext, scope string) error {
+	sourcesVal, sourcesExpr, err := decodeMergeSources(block, ctx, scope)
+	if err != nil {
+		return err
+	}
+	cfg.Sources = sourcesVal
+	cfg.SourcesExpr = sourcesExpr
+	return nil
+}
+
+func decodeMergeTolerations(cfg *Config, block *golden.HclBlock, ctx *hcl.EvalContext, scope string) error {
+	tolAttr, ok := block.Attributes()["tolerations"]
+	if !ok {
+		return nil
+	}
+	tolVal, diags := tolAttr.Expr.Value(ctx)
+	if diags.HasErrors() {
+		return diags
+	}
+	tokens, known, err := corespec.EvalTolerationsValue(tolVal, scope, true)
+	if err != nil {
+		return err
+	}
+	cfg.TolerationsVal = tolVal
+	cfg.TolerationsExpr = tolAttr.ExprString()
+	if known {
+		cfg.Tolerations = tokens
+	}
+	return nil
+}
+
+func decodeMergeStrategy(cfg *Config, block *golden.HclBlock, ctx *hcl.EvalContext, scope string) error {
+	strategy, set, err := workerspec.OptionalKnownString(block, ctx, "strategy", scope)
+	if err != nil {
+		return err
+	}
+	if !set {
+		return nil
+	}
+	switch strategy {
+	case "rebase", "merge", "squash":
+		cfg.Strategy = strategy
+	default:
+		return fmt.Errorf("%s strategy must be one of \"rebase\", \"merge\", or \"squash\"", scope)
+	}
+	return nil
+}
+
+func decodeMergeMaxReworks(cfg *Config, block *golden.HclBlock, ctx *hcl.EvalContext, scope string) error {
+	maxReworks, err := workerspec.OptionalWholeInt(block, ctx, "max_reworks", 2, scope)
+	if err != nil {
+		return err
+	}
+	if maxReworks < 0 {
+		return fmt.Errorf("%s max_reworks must be non-negative", scope)
+	}
+	cfg.MaxReworks = maxReworks
+	return nil
+}
+
+func decodeMergeGatekeepers(cfg *Config, block *golden.HclBlock, ctx *hcl.EvalContext, scope string) error {
+	gatekeeperNames := map[string]struct{}{}
+	for _, nested := range block.NestedBlocks() {
+		if nested.Type != "gatekeeper" {
+			continue
+		}
+		gk, err := workerspec.DecodeGatekeeper(nested, ctx)
+		if err != nil {
+			return err
+		}
+		if _, dup := gatekeeperNames[gk.Name]; dup {
+			return fmt.Errorf("%s gatekeeper %q is declared more than once", scope, gk.Name)
+		}
+		gatekeeperNames[gk.Name] = struct{}{}
+		cfg.Gatekeepers = append(cfg.Gatekeepers, gk)
+	}
+	return nil
+}
+
+func decodeMergeSandbox(cfg *Config, block *golden.HclBlock, ctx *hcl.EvalContext, scope string) error {
+	sandboxAttr, hasSandbox := block.Attributes()["sandbox"]
+	if !hasSandbox {
+		return nil
+	}
+	sandboxVal, diags := sandboxAttr.Expr.Value(ctx)
+	if diags.HasErrors() {
+		return diags
+	}
+	unmarked, _ := sandboxVal.UnmarkDeep()
+	if unmarked.IsNull() {
+		return nil
+	}
+	if err := workerspec.ValidateBlockReference(sandboxVal, "sandbox", scope+" sandbox"); err != nil {
+		return err
+	}
+	cfg.Sandbox = sandboxVal
 	return nil
 }
 
@@ -270,127 +327,13 @@ func upstreamSourceURLValue(url string) cty.Value {
 }
 
 func (m *MergeBlock) resolveUpstreamSourceURL(reg ModuleRegistry) (string, error) {
-	upstreamURLs := map[string]struct{}{}
-	if m.planned.UpstreamURL != "" {
-		upstreamURLs[m.planned.UpstreamURL] = struct{}{}
+	upstreamURLs, sourceURLs := m.collectSourceURLs(reg)
+	url, found, err := mergeUniqueSourceURL(m.Name(), upstreamURLs, sourceURLs)
+	if err != nil {
+		return "", err
 	}
-	sourceURLs := map[string]struct{}{}
-
-	collect := func(expr hcl.Expression, urls map[string]struct{}) {
-		if expr == nil {
-			return
-		}
-		visitedLocals := map[string]struct{}{}
-		var inspectExpr func(hcl.Expression)
-		inspectExpr = func(inner hcl.Expression) {
-			if inner == nil {
-				return
-			}
-			for _, traversal := range inner.Variables() {
-				switch traversal.RootName() {
-				case "local":
-					if len(traversal) >= 2 {
-						if localAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-							if _, seen := visitedLocals[localAttr.Name]; seen {
-								continue
-							}
-							visitedLocals[localAttr.Name] = struct{}{}
-							if localExpr, exists := reg.ResolveLocalExpr(localAttr.Name); exists {
-								inspectExpr(localExpr)
-							}
-						}
-					}
-				case "source":
-					if len(traversal) >= 2 {
-						if srcAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-							if u, exists := reg.LookupSourceURL(srcAttr.Name); exists && u != "" {
-								urls[u] = struct{}{}
-							}
-						}
-					}
-				case "worker", "dynamic_worker", "merge", "serialized_worker":
-					if len(traversal) >= 2 {
-						if wAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-							addr := traversal.RootName() + "." + wAttr.Name
-							if len(traversal) >= 3 {
-								if idx, ok := traversal[2].(hcl.TraverseIndex); ok {
-									k, _ := idx.Key.UnmarkDeep()
-									if k.IsKnown() && !k.IsNull() && (k.Type().Equals(cty.String) || k.Type().Equals(cty.Number)) {
-										addr = fmt.Sprintf("%s[%s]", addr, golden.CtyValueToString(k))
-									}
-								}
-							}
-							if found, exists := reg.LookupUpstreamSourceURLs(addr); exists {
-								for _, u := range found {
-									if u != "" {
-										urls[u] = struct{}{}
-									}
-								}
-							}
-						}
-					}
-				case "var":
-					if len(traversal) >= 2 {
-						if vAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-							if varURLs, exists := reg.LookupVariableSourceURLs(vAttr.Name); exists {
-								for _, u := range varURLs {
-									if u != "" {
-										urls[u] = struct{}{}
-									}
-								}
-							}
-						}
-					}
-				case "module":
-					if addr, outputName, ok := workerspec.ParseModuleOutputTraversal(traversal); ok {
-						if modURLs, exists := reg.LookupModuleOutputSourceURLs(addr, outputName); exists {
-							for _, u := range modURLs {
-								if u != "" {
-									urls[u] = struct{}{}
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-		inspectExpr(expr)
-	}
-
-	if upstreamAttr, ok := m.HclBlock().Attributes()["upstream"]; ok {
-		collect(upstreamAttr.Expr, upstreamURLs)
-	}
-	if sourcesAttr, ok := m.HclBlock().Attributes()["sources"]; ok {
-		collect(sourcesAttr.Expr, sourceURLs)
-	}
-
-	if len(upstreamURLs) > 1 {
-		return "", fmt.Errorf("merge %q upstream references multiple distinct source repositories", m.Name())
-	}
-	if len(sourceURLs) > 1 {
-		return "", fmt.Errorf("merge %q references multiple distinct source repositories", m.Name())
-	}
-
-	urls := map[string]struct{}{}
-	for u := range upstreamURLs {
-		urls[u] = struct{}{}
-	}
-	for u := range sourceURLs {
-		if len(upstreamURLs) > 0 {
-			if _, ok := upstreamURLs[u]; !ok {
-				return "", fmt.Errorf("merge %q references multiple distinct source repositories", m.Name())
-			}
-		}
-		urls[u] = struct{}{}
-	}
-
-	if len(urls) > 1 {
-		return "", fmt.Errorf("merge %q references multiple distinct source repositories", m.Name())
-	}
-	if len(urls) == 1 {
-		for u := range urls {
-			return u, nil
-		}
+	if found {
+		return url, nil
 	}
 
 	singleURL, sourceCount := reg.SingleRootSourceURL()
@@ -402,6 +345,157 @@ func (m *MergeBlock) resolveUpstreamSourceURL(reg ModuleRegistry) (string, error
 	default:
 		return "", fmt.Errorf("merge %q upstream does not identify a source repository and %d source blocks exist; reference upstream = source.<name> or upstream = worker.<name>", m.Name(), sourceCount)
 	}
+}
+
+func (m *MergeBlock) collectSourceURLs(reg ModuleRegistry) (map[string]struct{}, map[string]struct{}) {
+	upstreamURLs := map[string]struct{}{}
+	if m.planned.UpstreamURL != "" {
+		upstreamURLs[m.planned.UpstreamURL] = struct{}{}
+	}
+	sourceURLs := map[string]struct{}{}
+	if attr, ok := m.HclBlock().Attributes()["upstream"]; ok {
+		collectMergeExprURLs(reg, attr.Expr, upstreamURLs, map[string]struct{}{})
+	}
+	if attr, ok := m.HclBlock().Attributes()["sources"]; ok {
+		collectMergeExprURLs(reg, attr.Expr, sourceURLs, map[string]struct{}{})
+	}
+	return upstreamURLs, sourceURLs
+}
+
+func collectMergeExprURLs(reg ModuleRegistry, expr hcl.Expression, urls map[string]struct{}, visitedLocals map[string]struct{}) {
+	if expr == nil {
+		return
+	}
+	for _, traversal := range expr.Variables() {
+		collectMergeTraversalURLs(reg, traversal, urls, visitedLocals)
+	}
+}
+
+func collectMergeTraversalURLs(reg ModuleRegistry, traversal hcl.Traversal, urls map[string]struct{}, visitedLocals map[string]struct{}) {
+	switch traversal.RootName() {
+	case "local":
+		collectMergeLocalURLs(reg, traversal, urls, visitedLocals)
+	case "source":
+		collectMergeSourceURLs(reg, traversal, urls)
+	case "worker", "dynamic_worker", "merge", "serialized_worker":
+		collectMergeWorkerURLs(reg, traversal, urls)
+	case "var":
+		collectMergeVariableURLs(reg, traversal, urls)
+	case "module":
+		collectMergeModuleURLs(reg, traversal, urls)
+	}
+}
+
+func collectMergeLocalURLs(reg ModuleRegistry, traversal hcl.Traversal, urls map[string]struct{}, visitedLocals map[string]struct{}) {
+	if len(traversal) < 2 {
+		return
+	}
+	localAttr, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return
+	}
+	if _, seen := visitedLocals[localAttr.Name]; seen {
+		return
+	}
+	visitedLocals[localAttr.Name] = struct{}{}
+	if localExpr, exists := reg.ResolveLocalExpr(localAttr.Name); exists {
+		collectMergeExprURLs(reg, localExpr, urls, visitedLocals)
+	}
+}
+
+func collectMergeSourceURLs(reg ModuleRegistry, traversal hcl.Traversal, urls map[string]struct{}) {
+	if len(traversal) < 2 {
+		return
+	}
+	srcAttr, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return
+	}
+	if u, exists := reg.LookupSourceURL(srcAttr.Name); exists && u != "" {
+		urls[u] = struct{}{}
+	}
+}
+
+func collectMergeWorkerURLs(reg ModuleRegistry, traversal hcl.Traversal, urls map[string]struct{}) {
+	if len(traversal) < 2 {
+		return
+	}
+	wAttr, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return
+	}
+	addr := traversal.RootName() + "." + wAttr.Name
+	if len(traversal) >= 3 {
+		if idx, ok := traversal[2].(hcl.TraverseIndex); ok {
+			k, _ := idx.Key.UnmarkDeep()
+			if k.IsKnown() && !k.IsNull() && (k.Type().Equals(cty.String) || k.Type().Equals(cty.Number)) {
+				addr = fmt.Sprintf("%s[%s]", addr, golden.CtyValueToString(k))
+			}
+		}
+	}
+	if found, exists := reg.LookupUpstreamSourceURLs(addr); exists {
+		addMergeURLs(urls, found)
+	}
+}
+
+func collectMergeVariableURLs(reg ModuleRegistry, traversal hcl.Traversal, urls map[string]struct{}) {
+	if len(traversal) < 2 {
+		return
+	}
+	vAttr, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return
+	}
+	if varURLs, exists := reg.LookupVariableSourceURLs(vAttr.Name); exists {
+		addMergeURLs(urls, varURLs)
+	}
+}
+
+func collectMergeModuleURLs(reg ModuleRegistry, traversal hcl.Traversal, urls map[string]struct{}) {
+	addr, outputName, ok := workerspec.ParseModuleOutputTraversal(traversal)
+	if !ok {
+		return
+	}
+	if modURLs, exists := reg.LookupModuleOutputSourceURLs(addr, outputName); exists {
+		addMergeURLs(urls, modURLs)
+	}
+}
+
+func addMergeURLs(urls map[string]struct{}, candidates []string) {
+	for _, u := range candidates {
+		if u != "" {
+			urls[u] = struct{}{}
+		}
+	}
+}
+
+func mergeUniqueSourceURL(name string, upstreamURLs, sourceURLs map[string]struct{}) (string, bool, error) {
+	if len(upstreamURLs) > 1 {
+		return "", false, fmt.Errorf("merge %q upstream references multiple distinct source repositories", name)
+	}
+	if len(sourceURLs) > 1 {
+		return "", false, fmt.Errorf("merge %q references multiple distinct source repositories", name)
+	}
+
+	urls := map[string]struct{}{}
+	for u := range upstreamURLs {
+		urls[u] = struct{}{}
+	}
+	for u := range sourceURLs {
+		if len(upstreamURLs) > 0 {
+			if _, ok := upstreamURLs[u]; !ok {
+				return "", false, fmt.Errorf("merge %q references multiple distinct source repositories", name)
+			}
+		}
+		urls[u] = struct{}{}
+	}
+	if len(urls) > 1 {
+		return "", false, fmt.Errorf("merge %q references multiple distinct source repositories", name)
+	}
+	for u := range urls {
+		return u, true, nil
+	}
+	return "", false, nil
 }
 
 func validateMergeSchema(block *golden.HclBlock) error {

@@ -168,32 +168,50 @@ func staticDynamicWorkerFallbackTargets(expr hcl.Expression) []string {
 	}
 	var targets []string
 	for _, element := range elements {
-		pairs, diags := hcl.ExprMap(element)
-		if diags.HasErrors() {
+		targets = append(targets, fallbackTargetsFromElement(element)...)
+	}
+	return targets
+}
+
+func fallbackTargetsFromElement(element hcl.Expression) []string {
+	pairs, diags := hcl.ExprMap(element)
+	if diags.HasErrors() {
+		return nil
+	}
+	var targets []string
+	for _, pair := range pairs {
+		if key, ok := staticObjectKey(pair.Key); !ok || key != "fallbacks" {
 			continue
 		}
-		for _, pair := range pairs {
-			if key, ok := staticObjectKey(pair.Key); !ok || key != "fallbacks" {
-				continue
-			}
-			fallbacks, diags := hcl.ExprList(pair.Value)
-			if diags.HasErrors() {
-				continue
-			}
-			for _, fallback := range fallbacks {
-				fallbackPairs, diags := hcl.ExprMap(fallback)
-				if diags.HasErrors() {
-					continue
-				}
-				for _, fallbackPair := range fallbackPairs {
-					if key, ok := staticObjectKey(fallbackPair.Key); !ok || key != "target" {
-						continue
-					}
-					if target, ok := staticFallbackTarget(fallbackPair.Value); ok {
-						targets = append(targets, target)
-					}
-				}
-			}
+		targets = append(targets, fallbackTargetsFromList(pair.Value)...)
+	}
+	return targets
+}
+
+func fallbackTargetsFromList(expr hcl.Expression) []string {
+	fallbacks, diags := hcl.ExprList(expr)
+	if diags.HasErrors() {
+		return nil
+	}
+	var targets []string
+	for _, fallback := range fallbacks {
+		targets = append(targets, fallbackTargetsFromObject(fallback)...)
+	}
+	return targets
+}
+
+func fallbackTargetsFromObject(expr hcl.Expression) []string {
+	fallbackPairs, diags := hcl.ExprMap(expr)
+	if diags.HasErrors() {
+		return nil
+	}
+	var targets []string
+	for _, fallbackPair := range fallbackPairs {
+		if key, ok := staticObjectKey(fallbackPair.Key); !ok || key != "target" {
+			continue
+		}
+		if target, ok := staticFallbackTarget(fallbackPair.Value); ok {
+			targets = append(targets, target)
 		}
 	}
 	return targets
@@ -434,6 +452,16 @@ type trapHostChain struct {
 // target must exist and be a positive ancestor of the host. Ancestry is delegated to
 // ValidateWorkerFallbackTargets so golden's DAG walk is never re-implemented.
 func (c *SofaConfig) validateTrapReworkChains() error {
+	traps, hosts := c.collectTrapChains()
+	for _, address := range sortedTrapHostAddresses(hosts) {
+		if err := c.validateTrapHost(hosts[address], traps); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *SofaConfig) collectTrapChains() (map[string]trapspec.TrapConfig, map[string]trapHostChain) {
 	traps := map[string]trapspec.TrapConfig{}
 	hosts := map[string]trapHostChain{}
 	for address, vertex := range c.GetVertices() {
@@ -449,17 +477,8 @@ func (c *SofaConfig) validateTrapReworkChains() error {
 			}
 			continue
 		}
-		var refs []afterChainReference
-		switch typed := vertex.(type) {
-		case *mergespec.MergeBlock:
-			refs = afterChainReferences(typed.MergeConfig().After)
-		case *workerspec.WorkerBlock:
-			refs = afterChainReferences(typed.WorkerConfig().After)
-		case *workerspec.DynamicWorkerBlock:
-			for _, item := range typed.DynamicWorkerConfig().Items {
-				refs = append(refs, afterChainReferences(item.Config.After)...)
-			}
-		default:
+		refs, ok := trapHostRefs(vertex)
+		if !ok {
 			continue
 		}
 		if len(refs) == 0 {
@@ -470,37 +489,61 @@ func (c *SofaConfig) validateTrapReworkChains() error {
 		}
 		hosts[address] = trapHostChain{address: address, kind: block.BlockType(), refs: refs}
 	}
+	return traps, hosts
+}
 
-	for _, address := range sortedTrapHostAddresses(hosts) {
-		host := hosts[address]
-		for _, ref := range host.refs {
-			if ref.kind != trapBlockType {
-				continue
-			}
-			planned, ok := traps[ref.address]
-			if !ok {
-				continue
-			}
-			for _, rework := range planned.Reworks {
-				if rework.Target == reworkCallerTarget {
-					if host.kind != "merge" {
-						continue
-					}
-					return fmt.Errorf(
-						"trap %s rework %q is mounted on %s and must declare an explicit target = worker.<name>; rework targets may only default to caller on worker or dynamic_worker hosts",
-						ref.address,
-						rework.Name,
-						host.address,
-					)
-				}
-				if !strings.HasPrefix(rework.Target, "worker.") {
-					continue
-				}
-				if err := c.validateReworkTargetAncestor(host.address, rework.Target); err != nil {
-					return fmt.Errorf("trap %s rework %q: %w", ref.address, rework.Name, err)
-				}
+func trapHostRefs(vertex any) ([]afterChainReference, bool) {
+	switch typed := vertex.(type) {
+	case *mergespec.MergeBlock:
+		return afterChainReferences(typed.MergeConfig().After), true
+	case *workerspec.WorkerBlock:
+		return afterChainReferences(typed.WorkerConfig().After), true
+	case *workerspec.DynamicWorkerBlock:
+		var refs []afterChainReference
+		for _, item := range typed.DynamicWorkerConfig().Items {
+			refs = append(refs, afterChainReferences(item.Config.After)...)
+		}
+		return refs, true
+	default:
+		return nil, false
+	}
+}
+
+func (c *SofaConfig) validateTrapHost(host trapHostChain, traps map[string]trapspec.TrapConfig) error {
+	for _, ref := range host.refs {
+		if ref.kind != trapBlockType {
+			continue
+		}
+		planned, ok := traps[ref.address]
+		if !ok {
+			continue
+		}
+		for _, rework := range planned.Reworks {
+			if err := c.validateTrapRework(host, ref, rework); err != nil {
+				return err
 			}
 		}
+	}
+	return nil
+}
+
+func (c *SofaConfig) validateTrapRework(host trapHostChain, ref afterChainReference, rework trapspec.ReworkConfig) error {
+	if rework.Target == reworkCallerTarget {
+		if host.kind != "merge" {
+			return nil
+		}
+		return fmt.Errorf(
+			"trap %s rework %q is mounted on %s and must declare an explicit target = worker.<name>; rework targets may only default to caller on worker or dynamic_worker hosts",
+			ref.address,
+			rework.Name,
+			host.address,
+		)
+	}
+	if !strings.HasPrefix(rework.Target, "worker.") {
+		return nil
+	}
+	if err := c.validateReworkTargetAncestor(host.address, rework.Target); err != nil {
+		return fmt.Errorf("trap %s rework %q: %w", ref.address, rework.Name, err)
 	}
 	return nil
 }

@@ -64,128 +64,21 @@ func (c *SofaConfig) ExportPlan(opts ExportOptions) (*plan.Plan, error) {
 }
 
 func (c *SofaConfig) exportPlan(opts ExportOptions, deferredValidations map[string][]corespec.Condition) (*plan.Plan, error) {
-	var lockFile harness.PluginLockFile
-	if opts.PluginLock != nil {
-		lockFile = *opts.PluginLock
-	} else {
-		lockFile = harness.PluginLockFile{FormatVersion: harness.LockFormatVersion}
-	}
-
+	lockFile := exportLockFile(opts)
 	vertices := c.GetVertices()
-	exportedAddrs := make(map[string]struct{})
-	nodeBlocks := make([]golden.Block, 0, len(vertices))
-	tools := make(map[string]plan.ToolSpec)
-
-	for addr, vertex := range vertices {
-		switch b := vertex.(type) {
-		case *sourcespec.SourceBlock,
-			*sourcespec.PreserveBlock,
-			*sandboxspec.SandboxBlock,
-			*providerspec.ModelProviderBlock,
-			*mcpspec.ServerBlock,
-			*workerspec.WorkerBlock,
-			*workerspec.DynamicWorkerBlock,
-			*workerspec.SerializedWorkerBlock,
-			*mergespec.MergeBlock,
-			*modulespec.ModuleBlock:
-			exportedAddrs[addr] = struct{}{}
-			nodeBlocks = append(nodeBlocks, b.(golden.Block))
-		case *harnessspec.HarnessBlock:
-			if opts.RequirePluginLock {
-				if err := harness.CanSatisfyHarnessLock(b.HarnessConfig(), lockFile); err != nil {
-					return nil, err
-				}
-			}
-			exportedAddrs[addr] = struct{}{}
-			nodeBlocks = append(nodeBlocks, b)
-		case *toolspec.GoToolBlock:
-			exportedAddrs[addr] = struct{}{}
-			nodeBlocks = append(nodeBlocks, b)
-			ts, err := encodeGoToolSpec(b, c.directory)
-			if err != nil {
-				return nil, fmt.Errorf("export %s: %w", addr, err)
-			}
-			tools[ts.ID] = ts
-		case *toolspec.ExternalToolBlock:
-			exportedAddrs[addr] = struct{}{}
-			nodeBlocks = append(nodeBlocks, b)
-			ts, err := encodeExternalToolSpec(b, c.directory)
-			if err != nil {
-				return nil, fmt.Errorf("export %s: %w", addr, err)
-			}
-			tools[ts.ID] = ts
-		case actionspec.PlannedBlock:
-			exportedAddrs[addr] = struct{}{}
-			nodeBlocks = append(nodeBlocks, b)
-		case trapPlannedBlock:
-			exportedAddrs[addr] = struct{}{}
-			nodeBlocks = append(nodeBlocks, b)
-		case arbitratorPlannedBlock:
-			exportedAddrs[addr] = struct{}{}
-			nodeBlocks = append(nodeBlocks, b)
-		}
+	exportedAddrs, nodeBlocks, tools, err := c.collectExportNodes(vertices, opts, lockFile)
+	if err != nil {
+		return nil, err
 	}
-
-	// Collect intra-plan transitive dependencies (including across locals/vars).
-	depsByAddr := make(map[string][]string, len(exportedAddrs))
-	for addr := range exportedAddrs {
-		ancestors, err := c.GetAncestors(addr)
-		if err != nil {
-			return nil, fmt.Errorf("read ancestors for %s: %w", addr, err)
-		}
-		deps := make([]string, 0)
-		for anc := range ancestors {
-			if anc == addr {
-				continue
-			}
-			if _, ok := exportedAddrs[anc]; ok {
-				deps = append(deps, anc)
-			}
-		}
-		sort.Strings(deps)
-		depsByAddr[addr] = deps
+	depsByAddr, err := c.exportDependencyMap(exportedAddrs)
+	if err != nil {
+		return nil, err
 	}
-
-	nodes := make([]plan.NodeSpec, 0, len(nodeBlocks))
-	for _, block := range nodeBlocks {
-		addr := block.Address()
-		node, err := c.exportNode(block, depsByAddr[addr], opts, tools)
-		if err != nil {
-			return nil, fmt.Errorf("export node %s: %w", addr, err)
-		}
-		nodes = append(nodes, node)
+	nodes, err := c.exportNodes(nodeBlocks, depsByAddr, opts, tools)
+	if err != nil {
+		return nil, err
 	}
-
-	depths := computeTopologicalDepths(nodes)
-	sort.Slice(nodes, func(i, j int) bool {
-		di, dj := depths[nodes[i].Address], depths[nodes[j].Address]
-		if di != dj {
-			return di < dj
-		}
-		return nodes[i].Address < nodes[j].Address
-	})
-
-	outputsList := c.Outputs()
-	outputs := make(map[string]plan.OutputSpec, len(outputsList))
-	outputBlocks := make(map[string]*golden.OutputBlock)
-	for _, ob := range golden.Blocks[*golden.OutputBlock](c) {
-		outputBlocks[ob.Name()] = ob
-	}
-	for _, out := range outputsList {
-		var sourceURLs []string
-		if ob := outputBlocks[out.Name]; ob != nil {
-			if valAttr, ok := ob.HclBlock().Attributes()["value"]; ok {
-				sourceURLs = c.resolveExpressionSourceURLs(valAttr.Expr, nil)
-			}
-		}
-		outputs[out.Name] = plan.OutputSpec{
-			Value:       out.Value,
-			Description: out.Description,
-			Sensitive:   out.Sensitive,
-			Expression:  out.Expression,
-			SourceURLs:  sourceURLs,
-		}
-	}
+	outputs := c.exportOutputs()
 
 	contextValues := make(map[string]cty.Value)
 	if evalCtx := c.EvalContext(); evalCtx != nil {
@@ -195,7 +88,6 @@ func (c *SofaConfig) exportPlan(opts ExportOptions, deferredValidations map[stri
 			}
 		}
 	}
-
 	localExprs := make(map[string]string)
 	for _, lb := range golden.Blocks[*golden.LocalBlock](c) {
 		if attr, ok := lb.HclBlock().Attributes()["value"]; ok {
@@ -221,6 +113,151 @@ func (c *SofaConfig) exportPlan(opts ExportOptions, deferredValidations map[stri
 	})
 }
 
+func exportLockFile(opts ExportOptions) harness.PluginLockFile {
+	if opts.PluginLock != nil {
+		return *opts.PluginLock
+	}
+	return harness.PluginLockFile{FormatVersion: harness.LockFormatVersion}
+}
+
+func (c *SofaConfig) collectExportNodes(
+	vertices map[string]any,
+	opts ExportOptions,
+	lockFile harness.PluginLockFile,
+) (map[string]struct{}, []golden.Block, map[string]plan.ToolSpec, error) {
+	exportedAddrs := make(map[string]struct{})
+	nodeBlocks := make([]golden.Block, 0, len(vertices))
+	tools := make(map[string]plan.ToolSpec)
+	for addr, vertex := range vertices {
+		switch b := vertex.(type) {
+		case *sourcespec.SourceBlock,
+			*sourcespec.PreserveBlock,
+			*sandboxspec.SandboxBlock,
+			*providerspec.ModelProviderBlock,
+			*mcpspec.ServerBlock,
+			*workerspec.WorkerBlock,
+			*workerspec.DynamicWorkerBlock,
+			*workerspec.SerializedWorkerBlock,
+			*mergespec.MergeBlock,
+			*modulespec.ModuleBlock:
+			exportedAddrs[addr] = struct{}{}
+			nodeBlocks = append(nodeBlocks, b.(golden.Block))
+		case *harnessspec.HarnessBlock:
+			if err := checkHarnessLock(opts, b, lockFile); err != nil {
+				return nil, nil, nil, err
+			}
+			exportedAddrs[addr] = struct{}{}
+			nodeBlocks = append(nodeBlocks, b)
+		case *toolspec.GoToolBlock:
+			exportedAddrs[addr] = struct{}{}
+			nodeBlocks = append(nodeBlocks, b)
+			ts, err := encodeGoToolSpec(b, c.directory)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("export %s: %w", addr, err)
+			}
+			tools[ts.ID] = ts
+		case *toolspec.ExternalToolBlock:
+			exportedAddrs[addr] = struct{}{}
+			nodeBlocks = append(nodeBlocks, b)
+			ts, err := encodeExternalToolSpec(b, c.directory)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("export %s: %w", addr, err)
+			}
+			tools[ts.ID] = ts
+		case actionspec.PlannedBlock:
+			exportedAddrs[addr] = struct{}{}
+			nodeBlocks = append(nodeBlocks, b)
+		case trapPlannedBlock:
+			exportedAddrs[addr] = struct{}{}
+			nodeBlocks = append(nodeBlocks, b)
+		case arbitratorPlannedBlock:
+			exportedAddrs[addr] = struct{}{}
+			nodeBlocks = append(nodeBlocks, b)
+		}
+	}
+	return exportedAddrs, nodeBlocks, tools, nil
+}
+
+func checkHarnessLock(opts ExportOptions, b *harnessspec.HarnessBlock, lockFile harness.PluginLockFile) error {
+	if !opts.RequirePluginLock {
+		return nil
+	}
+	return harness.CanSatisfyHarnessLock(b.HarnessConfig(), lockFile)
+}
+
+func (c *SofaConfig) exportDependencyMap(exportedAddrs map[string]struct{}) (map[string][]string, error) {
+	depsByAddr := make(map[string][]string, len(exportedAddrs))
+	for addr := range exportedAddrs {
+		ancestors, err := c.GetAncestors(addr)
+		if err != nil {
+			return nil, fmt.Errorf("read ancestors for %s: %w", addr, err)
+		}
+		deps := make([]string, 0)
+		for anc := range ancestors {
+			if anc == addr {
+				continue
+			}
+			if _, ok := exportedAddrs[anc]; ok {
+				deps = append(deps, anc)
+			}
+		}
+		sort.Strings(deps)
+		depsByAddr[addr] = deps
+	}
+	return depsByAddr, nil
+}
+
+func (c *SofaConfig) exportNodes(
+	nodeBlocks []golden.Block,
+	depsByAddr map[string][]string,
+	opts ExportOptions,
+	tools map[string]plan.ToolSpec,
+) ([]plan.NodeSpec, error) {
+	nodes := make([]plan.NodeSpec, 0, len(nodeBlocks))
+	for _, block := range nodeBlocks {
+		addr := block.Address()
+		node, err := c.exportNode(block, depsByAddr[addr], opts, tools)
+		if err != nil {
+			return nil, fmt.Errorf("export node %s: %w", addr, err)
+		}
+		nodes = append(nodes, node)
+	}
+	depths := computeTopologicalDepths(nodes)
+	sort.Slice(nodes, func(i, j int) bool {
+		di, dj := depths[nodes[i].Address], depths[nodes[j].Address]
+		if di != dj {
+			return di < dj
+		}
+		return nodes[i].Address < nodes[j].Address
+	})
+	return nodes, nil
+}
+
+func (c *SofaConfig) exportOutputs() map[string]plan.OutputSpec {
+	outputsList := c.Outputs()
+	outputs := make(map[string]plan.OutputSpec, len(outputsList))
+	outputBlocks := make(map[string]*golden.OutputBlock)
+	for _, ob := range golden.Blocks[*golden.OutputBlock](c) {
+		outputBlocks[ob.Name()] = ob
+	}
+	for _, out := range outputsList {
+		var sourceURLs []string
+		if ob := outputBlocks[out.Name]; ob != nil {
+			if valAttr, ok := ob.HclBlock().Attributes()["value"]; ok {
+				sourceURLs = c.resolveExpressionSourceURLs(valAttr.Expr, nil)
+			}
+		}
+		outputs[out.Name] = plan.OutputSpec{
+			Value:       out.Value,
+			Description: out.Description,
+			Sensitive:   out.Sensitive,
+			Expression:  out.Expression,
+			SourceURLs:  sourceURLs,
+		}
+	}
+	return outputs
+}
+
 func (c *SofaConfig) exportNode(
 	block golden.Block,
 	deps []string,
@@ -233,176 +270,93 @@ func (c *SofaConfig) exportNode(
 
 	switch b := block.(type) {
 	case *sourcespec.SourceBlock:
-		return plan.NodeSpec{
-			Address:          addr,
-			CanonicalAddress: canonical,
-			Kind:             "source",
-			Dependencies:     deps,
-			Config:           encodeSourceConfig(b.SourceConfig()),
-			Origin:           origin,
-		}, nil
+		return newPlanNode(addr, canonical, "source", deps, encodeSourceConfig(b.SourceConfig()), origin), nil
 	case *sourcespec.PreserveBlock:
-		return plan.NodeSpec{
-			Address:          addr,
-			CanonicalAddress: canonical,
-			Kind:             "preserve",
-			Dependencies:     deps,
-			Config:           encodePreserveConfig(b.PreserveConfig()),
-			Origin:           origin,
-		}, nil
+		return newPlanNode(addr, canonical, "preserve", deps, encodePreserveConfig(b.PreserveConfig()), origin), nil
 	case *sandboxspec.SandboxBlock:
-		return plan.NodeSpec{
-			Address:          addr,
-			CanonicalAddress: canonical,
-			Kind:             "sandbox",
-			Dependencies:     deps,
-			Config:           encodeSandboxConfig(b.SandboxConfig()),
-			Origin:           origin,
-		}, nil
+		return newPlanNode(addr, canonical, "sandbox", deps, encodeSandboxConfig(b.SandboxConfig()), origin), nil
 	case *harnessspec.HarnessBlock:
-		return plan.NodeSpec{
-			Address:          addr,
-			CanonicalAddress: canonical,
-			Kind:             "harness",
-			Dependencies:     deps,
-			Config:           encodeHarnessConfig(b),
-			Origin:           origin,
-		}, nil
+		return newPlanNode(addr, canonical, "harness", deps, encodeHarnessConfig(b), origin), nil
 	case *providerspec.ModelProviderBlock:
-		return plan.NodeSpec{
-			Address:          addr,
-			CanonicalAddress: canonical,
-			Kind:             "model_provider",
-			Dependencies:     deps,
-			Config:           encodeModelProviderConfig(b),
-			Origin:           origin,
-		}, nil
+		return newPlanNode(addr, canonical, "model_provider", deps, encodeModelProviderConfig(b), origin), nil
 	case *mcpspec.ServerBlock:
-		return plan.NodeSpec{
-			Address:          addr,
-			CanonicalAddress: canonical,
-			Kind:             "mcp_server",
-			Dependencies:     deps,
-			Config:           encodeMCPServerConfig(b),
-			Origin:           origin,
-		}, nil
+		return newPlanNode(addr, canonical, "mcp_server", deps, encodeMCPServerConfig(b), origin), nil
 	case *toolspec.GoToolBlock:
-		return plan.NodeSpec{
-			Address:          addr,
-			CanonicalAddress: canonical,
-			Kind:             "go_tool",
-			Dependencies:     deps,
-			Config:           encodeGoToolConfig(b.GoToolConfig()),
-			Origin:           origin,
-		}, nil
+		return newPlanNode(addr, canonical, "go_tool", deps, encodeGoToolConfig(b.GoToolConfig()), origin), nil
 	case *toolspec.ExternalToolBlock:
-		return plan.NodeSpec{
-			Address:          addr,
-			CanonicalAddress: canonical,
-			Kind:             "external_tool",
-			Dependencies:     deps,
-			Config:           encodeExternalToolConfig(b.ExternalToolConfig()),
-			Origin:           origin,
-		}, nil
+		return newPlanNode(addr, canonical, "external_tool", deps, encodeExternalToolConfig(b.ExternalToolConfig()), origin), nil
 	case *workerspec.WorkerBlock:
-		return plan.NodeSpec{
-			Address:          addr,
-			CanonicalAddress: canonical,
-			Kind:             "worker",
-			Dependencies:     deps,
-			Config:           encodeWorkerConfig(b.WorkerConfig(), blockEachValue(b)),
-			Origin:           origin,
-		}, nil
+		return newPlanNode(addr, canonical, "worker", deps, encodeWorkerConfig(b.WorkerConfig(), blockEachValue(b)), origin), nil
 	case *workerspec.DynamicWorkerBlock:
-		return plan.NodeSpec{
-			Address:          addr,
-			CanonicalAddress: canonical,
-			Kind:             "dynamic_worker",
-			Dependencies:     deps,
-			Config:           encodeDynamicWorkerConfig(b.DynamicWorkerConfig()),
-			Origin:           origin,
-		}, nil
+		return newPlanNode(addr, canonical, "dynamic_worker", deps, encodeDynamicWorkerConfig(b.DynamicWorkerConfig()), origin), nil
 	case *workerspec.SerializedWorkerBlock:
-		return plan.NodeSpec{
-			Address:          addr,
-			CanonicalAddress: canonical,
-			Kind:             "serialized_worker",
-			Dependencies:     deps,
-			Config:           encodeSerializedWorkerConfig(b.SerializedWorkerConfig()),
-			Origin:           origin,
-		}, nil
+		return newPlanNode(addr, canonical, "serialized_worker", deps, encodeSerializedWorkerConfig(b.SerializedWorkerConfig()), origin), nil
 	case *mergespec.MergeBlock:
-		return plan.NodeSpec{
-			Address:          addr,
-			CanonicalAddress: canonical,
-			Kind:             "merge",
-			Dependencies:     deps,
-			Config:           encodeMergeConfig(b.MergeConfig(), blockEachValue(b)),
-			Origin:           origin,
-		}, nil
+		return newPlanNode(addr, canonical, "merge", deps, encodeMergeConfig(b.MergeConfig(), blockEachValue(b)), origin), nil
 	case *modulespec.ModuleBlock:
-		mp := b.PlannedModule()
-		childCfg, ok := mp.ChildConfig.(*SofaConfig)
-		if !ok || childCfg == nil {
-			return plan.NodeSpec{}, fmt.Errorf("module %s has no planned SofaConfig", addr)
-		}
-		childPlan, err := childCfg.exportPlan(opts, mp.DeferredValidations)
-		if err != nil {
-			return plan.NodeSpec{}, err
-		}
-		for id, ts := range childPlan.Tools() {
-			tools[id] = ts
-		}
-		return plan.NodeSpec{
-			Address:          addr,
-			CanonicalAddress: canonical,
-			Kind:             "module",
-			Dependencies:     deps,
-			Config:           encodeModuleNodeConfig(mp, blockEachValue(b)),
-			Module: &plan.ModuleSpec{
-				Plan:                childPlan,
-				Source:              mp.Source,
-				CanonicalAddress:    mp.CanonicalAddress,
-				BundlePath:          mp.BundlePath,
-				Parallelism:         mp.Parallelism,
-				Timeout:             mp.Timeout,
-				TimeoutRaw:          mp.TimeoutRaw,
-				Inputs:              maps.Clone(mp.Inputs),
-				InputExprs:          maps.Clone(mp.InputExprs),
-				DeferredValidations: mp.DeferredValidations,
-			},
-			Origin: origin,
-		}, nil
+		return c.exportModuleNode(b, addr, canonical, deps, opts, tools, origin)
 	case actionspec.PlannedBlock:
-		return plan.NodeSpec{
-			Address:          addr,
-			CanonicalAddress: canonical,
-			Kind:             "action",
-			Dependencies:     deps,
-			Config:           encodeActionConfig(b.ActionConfig(), blockEachValue(b)),
-			Origin:           origin,
-		}, nil
+		return newPlanNode(addr, canonical, "action", deps, encodeActionConfig(b.ActionConfig(), blockEachValue(b)), origin), nil
 	case trapPlannedBlock:
-		return plan.NodeSpec{
-			Address:          addr,
-			CanonicalAddress: canonical,
-			Kind:             "trap",
-			Dependencies:     deps,
-			Config:           encodeTrapConfig(b.TrapConfig(), blockEachValue(b)),
-			Origin:           origin,
-		}, nil
+		return newPlanNode(addr, canonical, "trap", deps, encodeTrapConfig(b.TrapConfig(), blockEachValue(b)), origin), nil
 	case arbitratorPlannedBlock:
-		return plan.NodeSpec{
-			Address:          addr,
-			CanonicalAddress: canonical,
-			Kind:             "arbitrator",
-			Dependencies:     deps,
-			Config:           encodeArbitratorConfig(b.ArbitratorConfig(), blockEachValue(b)),
-			Origin:           origin,
-		}, nil
+		return newPlanNode(addr, canonical, "arbitrator", deps, encodeArbitratorConfig(b.ArbitratorConfig(), blockEachValue(b)), origin), nil
 	default:
 		return plan.NodeSpec{}, fmt.Errorf("unsupported block type %T", block)
 	}
+}
+
+func newPlanNode(addr, canonical, kind string, deps []string, config cty.Value, origin plan.Origin) plan.NodeSpec {
+	return plan.NodeSpec{
+		Address:          addr,
+		CanonicalAddress: canonical,
+		Kind:             kind,
+		Dependencies:     deps,
+		Config:           config,
+		Origin:           origin,
+	}
+}
+
+func (c *SofaConfig) exportModuleNode(
+	b *modulespec.ModuleBlock,
+	addr, canonical string,
+	deps []string,
+	opts ExportOptions,
+	tools map[string]plan.ToolSpec,
+	origin plan.Origin,
+) (plan.NodeSpec, error) {
+	mp := b.PlannedModule()
+	childCfg, ok := mp.ChildConfig.(*SofaConfig)
+	if !ok || childCfg == nil {
+		return plan.NodeSpec{}, fmt.Errorf("module %s has no planned SofaConfig", addr)
+	}
+	childPlan, err := childCfg.exportPlan(opts, mp.DeferredValidations)
+	if err != nil {
+		return plan.NodeSpec{}, err
+	}
+	for id, ts := range childPlan.Tools() {
+		tools[id] = ts
+	}
+	return plan.NodeSpec{
+		Address:          addr,
+		CanonicalAddress: canonical,
+		Kind:             "module",
+		Dependencies:     deps,
+		Config:           encodeModuleNodeConfig(mp, blockEachValue(b)),
+		Module: &plan.ModuleSpec{
+			Plan:                childPlan,
+			Source:              mp.Source,
+			CanonicalAddress:    mp.CanonicalAddress,
+			BundlePath:          mp.BundlePath,
+			Parallelism:         mp.Parallelism,
+			Timeout:             mp.Timeout,
+			TimeoutRaw:          mp.TimeoutRaw,
+			Inputs:              maps.Clone(mp.Inputs),
+			InputExprs:          maps.Clone(mp.InputExprs),
+			DeferredValidations: mp.DeferredValidations,
+		},
+		Origin: origin,
+	}, nil
 }
 
 func computeTopologicalDepths(nodes []plan.NodeSpec) map[string]int {
@@ -831,143 +785,12 @@ func blockEachValue(block golden.Block) cty.Value {
 }
 
 func encodeWorkerConfig(cfg workerspec.Config, eachVal cty.Value) cty.Value {
-	if eachVal == cty.NilVal {
-		eachVal = cty.NullVal(cty.EmptyObject)
-	}
-	promptVal := cfg.Prompt
-	if promptVal == cty.NilVal {
-		promptVal = cty.NullVal(cty.String)
-	}
-	sandboxVal := cfg.Sandbox
-	if sandboxVal == cty.NilVal {
-		sandboxVal = cty.NullVal(cty.EmptyObject)
-	}
-	harnessVal := cfg.Harness
-	if harnessVal == cty.NilVal {
-		harnessVal = cty.NullVal(cty.EmptyObject)
-	}
-	providerVal := cfg.ModelProvider
-	if providerVal == cty.NilVal {
-		providerVal = cty.NullVal(cty.EmptyObject)
-	}
-	afterVal := cfg.After
-	if afterVal == cty.NilVal {
-		afterVal = cty.EmptyTupleVal
-	}
-
-	toolUses := make([]cty.Value, len(cfg.ToolUses))
-	for i, tu := range cfg.ToolUses {
-		input := tu.Input
-		if input == cty.NilVal {
-			input = cty.EmptyObjectVal
-		}
-		toolUses[i] = cty.ObjectVal(map[string]cty.Value{
-			"name":      cty.StringVal(tu.Name),
-			"tool_id":   cty.StringVal(tu.ToolID),
-			"terminate": cty.BoolVal(tu.Terminate),
-			"input":     input,
-		})
-	}
-	toolUsesVal := cty.EmptyTupleVal
-	if len(toolUses) > 0 {
-		toolUsesVal = cty.TupleVal(toolUses)
-	}
-
-	artifacts := make(map[string]cty.Value, len(cfg.Artifacts))
-	for name, art := range cfg.Artifacts {
-		artifacts[name] = cty.ObjectVal(map[string]cty.Value{
-			"name":           cty.StringVal(art.Name),
-			"type":           cty.StringVal(art.Type),
-			"path":           cty.StringVal(art.Path),
-			"container_path": cty.StringVal(art.ContainerPath()),
-			"description":    cty.StringVal(art.Description),
-			"required":       cty.BoolVal(art.Required),
-			"non_empty":      cty.BoolVal(art.NonEmpty),
-		})
-	}
-	artifactsVal := cty.EmptyObjectVal
-	if len(artifacts) > 0 {
-		artifactsVal = cty.ObjectVal(artifacts)
-	}
-
-	imports := make(map[string]cty.Value, len(cfg.Imports))
-	for name, imp := range cfg.Imports {
-		srcs := imp.Sources
-		if srcs == cty.NilVal {
-			srcs = cty.EmptyTupleVal
-		}
-		imports[name] = cty.ObjectVal(map[string]cty.Value{
-			"name":           cty.StringVal(imp.Name),
-			"desc":           cty.StringVal(imp.Desc),
-			"path":           cty.StringVal(workerspec.EffectiveImportRelPath(imp)),
-			"container_path": cty.StringVal(imp.ContainerPath()),
-			"sources":        srcs,
-		})
-	}
-	importsVal := cty.EmptyObjectVal
-	if len(imports) > 0 {
-		importsVal = cty.ObjectVal(imports)
-	}
-
-	qcVal := cty.NullVal(cty.EmptyObject)
-	if cfg.QC != nil {
-		criteria := cfg.QC.Criteria
-		if criteria == cty.NilVal {
-			criteria = cty.MapValEmpty(cty.String)
-		}
-		qcH := cfg.QC.Harness
-		if qcH == cty.NilVal {
-			qcH = cty.NullVal(cty.EmptyObject)
-		}
-		qcMP := cfg.QC.ModelProvider
-		if qcMP == cty.NilVal {
-			qcMP = cty.NullVal(cty.EmptyObject)
-		}
-		qcVal = cty.ObjectVal(map[string]cty.Value{
-			"criteria":                      criteria,
-			"harness":                       qcH,
-			"model_provider":                qcMP,
-			"model_provider_set":            cty.BoolVal(cfg.QC.ModelProviderSet),
-			"model":                         cty.StringVal(cfg.QC.Model),
-			"profile":                       cty.StringVal(cfg.QC.Profile),
-			"reasoning_effort":              cty.StringVal(cfg.QC.ReasoningEffort),
-			"permission":                    cty.StringVal(cfg.QC.Permission),
-			"max_qc_rounds":                 cty.NumberIntVal(int64(cfg.QC.MaxQCRounds)),
-			"max_qc_negotiation_rounds":     cty.NumberIntVal(int64(cfg.QC.MaxQCNegotiationRounds)),
-			"max_gatekeeper_reworks":        cty.NumberIntVal(int64(cfg.QC.MaxGatekeeperReworks)),
-			"max_gatekeeper_reworks_set":    cty.BoolVal(cfg.QC.MaxGatekeeperReworksSet),
-			"max_qc_negotiation_rounds_set": cty.BoolVal(cfg.QC.MaxQCNegotiationRoundsSet),
-			"arbitrator":                    encodeQCArbitratorRef(cfg.QC),
-			"arbitrator_config":             encodeQCArbitratorConfig(cfg.QC),
-			"gatekeepers":                   encodeGatekeepers(cfg.QC.Gatekeepers),
-			"tool_ids":                      stringListVal(cfg.QC.ToolIDs),
-			"tool_call_quota":               intMapVal(cfg.QC.ToolCallQuota),
-			"allowed_tools":                 optionalStringListVal(cfg.QC.AllowedTools),
-			"disallowed_tools":              optionalStringListVal(cfg.QC.DisallowedTools),
-			"skill_directories":             stringListVal(cfg.QC.SkillDirectories),
-			"skills":                        stringListVal(cfg.QC.Skills),
-			"disabled_skills":               stringListVal(cfg.QC.DisabledSkills),
-			"retry":                         encodeRetryOverride(cfg.QC.Retry),
-		})
-	}
-
-	fallbacks := make([]cty.Value, len(cfg.Fallbacks))
-	for i, fb := range cfg.Fallbacks {
-		fallbacks[i] = cty.ObjectVal(map[string]cty.Value{
-			"name":        cty.StringVal(fb.Name),
-			"on":          stringListVal(fb.On),
-			"target":      cty.StringVal(fb.Target),
-			"max_reworks": cty.NumberIntVal(int64(fb.MaxReworks)),
-			"artifacts":   stringListVal(fb.Artifacts),
-		})
-	}
-	fallbacksVal := cty.ListValEmpty(cty.Object(map[string]cty.Type{
-		"name": cty.String, "on": cty.List(cty.String), "target": cty.String,
-		"max_reworks": cty.Number, "artifacts": cty.List(cty.String),
-	}))
-	if len(fallbacks) > 0 {
-		fallbacksVal = cty.ListVal(fallbacks)
-	}
+	eachVal = defaultCtyValue(eachVal, cty.NullVal(cty.EmptyObject))
+	promptVal := defaultCtyValue(cfg.Prompt, cty.NullVal(cty.String))
+	sandboxVal := defaultCtyValue(cfg.Sandbox, cty.NullVal(cty.EmptyObject))
+	harnessVal := defaultCtyValue(cfg.Harness, cty.NullVal(cty.EmptyObject))
+	providerVal := defaultCtyValue(cfg.ModelProvider, cty.NullVal(cty.EmptyObject))
+	afterVal := defaultCtyValue(cfg.After, cty.EmptyTupleVal)
 
 	return cty.ObjectVal(map[string]cty.Value{
 		"upstream":                        ctyUpstreamVal(cfg.Upstream),
@@ -1004,15 +827,131 @@ func encodeWorkerConfig(cfg workerspec.Config, eachVal cty.Value) cty.Value {
 		"skill_directories":               stringListVal(cfg.SkillDirectories),
 		"skills":                          stringListVal(cfg.Skills),
 		"disabled_skills":                 stringListVal(cfg.DisabledSkills),
-		"tool_uses":                       toolUsesVal,
-		"artifacts":                       artifactsVal,
-		"imports":                         importsVal,
-		"qc":                              qcVal,
-		"fallbacks":                       fallbacksVal,
+		"tool_uses":                       encodeWorkerToolUses(cfg.ToolUses),
+		"artifacts":                       encodeWorkerArtifacts(cfg.Artifacts),
+		"imports":                         encodeWorkerImports(cfg.Imports),
+		"qc":                              encodeWorkerQC(cfg.QC),
+		"fallbacks":                       encodeWorkerFallbacks(cfg.Fallbacks),
 		"deferred_expression":             cty.StringVal(cfg.DeferredExpression),
 		"after":                           afterVal,
 		"each":                            eachVal,
 	})
+}
+
+func defaultCtyValue(value, fallback cty.Value) cty.Value {
+	if value == cty.NilVal {
+		return fallback
+	}
+	return value
+}
+
+func encodeWorkerToolUses(uses []workerspec.ToolUse) cty.Value {
+	toolUses := make([]cty.Value, len(uses))
+	for i, tu := range uses {
+		input := defaultCtyValue(tu.Input, cty.EmptyObjectVal)
+		toolUses[i] = cty.ObjectVal(map[string]cty.Value{
+			"name":      cty.StringVal(tu.Name),
+			"tool_id":   cty.StringVal(tu.ToolID),
+			"terminate": cty.BoolVal(tu.Terminate),
+			"input":     input,
+		})
+	}
+	if len(toolUses) == 0 {
+		return cty.EmptyTupleVal
+	}
+	return cty.TupleVal(toolUses)
+}
+
+func encodeWorkerArtifacts(specs map[string]workerspec.Artifact) cty.Value {
+	artifacts := make(map[string]cty.Value, len(specs))
+	for name, art := range specs {
+		artifacts[name] = cty.ObjectVal(map[string]cty.Value{
+			"name":           cty.StringVal(art.Name),
+			"type":           cty.StringVal(art.Type),
+			"path":           cty.StringVal(art.Path),
+			"container_path": cty.StringVal(art.ContainerPath()),
+			"description":    cty.StringVal(art.Description),
+			"required":       cty.BoolVal(art.Required),
+			"non_empty":      cty.BoolVal(art.NonEmpty),
+		})
+	}
+	if len(artifacts) == 0 {
+		return cty.EmptyObjectVal
+	}
+	return cty.ObjectVal(artifacts)
+}
+
+func encodeWorkerImports(specs map[string]workerspec.ImportArtifact) cty.Value {
+	imports := make(map[string]cty.Value, len(specs))
+	for name, imp := range specs {
+		srcs := defaultCtyValue(imp.Sources, cty.EmptyTupleVal)
+		imports[name] = cty.ObjectVal(map[string]cty.Value{
+			"name":           cty.StringVal(imp.Name),
+			"desc":           cty.StringVal(imp.Desc),
+			"path":           cty.StringVal(workerspec.EffectiveImportRelPath(imp)),
+			"container_path": cty.StringVal(imp.ContainerPath()),
+			"sources":        srcs,
+		})
+	}
+	if len(imports) == 0 {
+		return cty.EmptyObjectVal
+	}
+	return cty.ObjectVal(imports)
+}
+
+func encodeWorkerQC(qc *workerspec.QCConfig) cty.Value {
+	if qc == nil {
+		return cty.NullVal(cty.EmptyObject)
+	}
+	criteria := defaultCtyValue(qc.Criteria, cty.MapValEmpty(cty.String))
+	qcH := defaultCtyValue(qc.Harness, cty.NullVal(cty.EmptyObject))
+	qcMP := defaultCtyValue(qc.ModelProvider, cty.NullVal(cty.EmptyObject))
+	return cty.ObjectVal(map[string]cty.Value{
+		"criteria":                      criteria,
+		"harness":                       qcH,
+		"model_provider":                qcMP,
+		"model_provider_set":            cty.BoolVal(qc.ModelProviderSet),
+		"model":                         cty.StringVal(qc.Model),
+		"profile":                       cty.StringVal(qc.Profile),
+		"reasoning_effort":              cty.StringVal(qc.ReasoningEffort),
+		"permission":                    cty.StringVal(qc.Permission),
+		"max_qc_rounds":                 cty.NumberIntVal(int64(qc.MaxQCRounds)),
+		"max_qc_negotiation_rounds":     cty.NumberIntVal(int64(qc.MaxQCNegotiationRounds)),
+		"max_gatekeeper_reworks":        cty.NumberIntVal(int64(qc.MaxGatekeeperReworks)),
+		"max_gatekeeper_reworks_set":    cty.BoolVal(qc.MaxGatekeeperReworksSet),
+		"max_qc_negotiation_rounds_set": cty.BoolVal(qc.MaxQCNegotiationRoundsSet),
+		"arbitrator":                    encodeQCArbitratorRef(qc),
+		"arbitrator_config":             encodeQCArbitratorConfig(qc),
+		"gatekeepers":                   encodeGatekeepers(qc.Gatekeepers),
+		"tool_ids":                      stringListVal(qc.ToolIDs),
+		"tool_call_quota":               intMapVal(qc.ToolCallQuota),
+		"allowed_tools":                 optionalStringListVal(qc.AllowedTools),
+		"disallowed_tools":              optionalStringListVal(qc.DisallowedTools),
+		"skill_directories":             stringListVal(qc.SkillDirectories),
+		"skills":                        stringListVal(qc.Skills),
+		"disabled_skills":               stringListVal(qc.DisabledSkills),
+		"retry":                         encodeRetryOverride(qc.Retry),
+	})
+}
+
+func encodeWorkerFallbacks(specs []workerspec.FallbackConfig) cty.Value {
+	fallbacks := make([]cty.Value, len(specs))
+	for i, fb := range specs {
+		fallbacks[i] = cty.ObjectVal(map[string]cty.Value{
+			"name":        cty.StringVal(fb.Name),
+			"on":          stringListVal(fb.On),
+			"target":      cty.StringVal(fb.Target),
+			"max_reworks": cty.NumberIntVal(int64(fb.MaxReworks)),
+			"artifacts":   stringListVal(fb.Artifacts),
+		})
+	}
+	if len(fallbacks) == 0 {
+		return cty.ListValEmpty(cty.Object(map[string]cty.Type{
+			"name": cty.String, "on": cty.List(cty.String), "target": cty.String,
+			"max_reworks": cty.Number, "artifacts": cty.List(cty.String),
+		}))
+	}
+	return cty.ListVal(fallbacks)
 }
 
 func encodeDynamicWorkerConfig(cfg workerspec.DynamicConfig) cty.Value {

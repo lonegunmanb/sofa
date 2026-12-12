@@ -228,7 +228,7 @@ type itemPresence struct {
 
 func newItemPresence(item *workerspec.NamedWorkerItem) itemPresence {
 	presence := itemPresence{attrs: map[string]bool{}, qcAttrs: map[string]bool{}, qcSensitive: map[string]bool{}}
-	if item == nil || item.Value == cty.NilVal || !item.Value.IsKnown() || item.Value.IsNull() || !item.Value.Type().IsObjectType() {
+	if itemIsUnknownOrNull(item) {
 		presence.all = true
 		return presence
 	}
@@ -238,42 +238,51 @@ func newItemPresence(item *workerspec.NamedWorkerItem) itemPresence {
 		presence.attrs[name] = true
 	}
 	if qcVal, ok := values["qc"]; ok {
-		presence.qc = true
-		unmarkedQC, _ := qcVal.UnmarkDeep()
-		if unmarkedQC != cty.NilVal && !unmarkedQC.IsNull() && unmarkedQC.IsKnown() && (unmarkedQC.Type().IsObjectType() || unmarkedQC.Type().IsMapType()) {
-			for name, value := range unmarkedQC.AsValueMap() {
-				presence.qcAttrs[name] = true
-				if value != cty.NilVal && value.HasMarkDeep(golden.SensitiveMark) {
-					presence.qcSensitive[name] = true
-				}
-			}
-		}
+		applyItemQCPresence(&presence, qcVal)
 	}
 	if _, ok := values["retry"]; ok {
 		presence.retry = true
 	}
 	if val, ok := values["artifacts"]; ok {
-		presence.artifacts = map[string]bool{}
-		unmarkedVal, _ := val.UnmarkDeep()
-		if unmarkedVal != cty.NilVal && unmarkedVal.IsKnown() && !unmarkedVal.IsNull() && (unmarkedVal.Type().IsObjectType() || unmarkedVal.Type().IsMapType()) {
-			for name := range unmarkedVal.AsValueMap() {
-				presence.artifacts[name] = true
-			}
-		}
+		presence.artifacts = valueNameSet(val)
 	}
 	if val, ok := values["imports"]; ok {
-		presence.imports = map[string]bool{}
-		unmarkedVal, _ := val.UnmarkDeep()
-		if unmarkedVal != cty.NilVal && unmarkedVal.IsKnown() && !unmarkedVal.IsNull() && (unmarkedVal.Type().IsObjectType() || unmarkedVal.Type().IsMapType()) {
-			for name := range unmarkedVal.AsValueMap() {
-				presence.imports[name] = true
-			}
-		}
+		presence.imports = valueNameSet(val)
 	}
 	_, presence.fallbacks = values["fallbacks"]
 	_, presence.toolUses = values["tool_uses"]
 	presence.gatekeepers = presence.qcAttrs["gatekeepers"]
 	return presence
+}
+
+func itemIsUnknownOrNull(item *workerspec.NamedWorkerItem) bool {
+	return item == nil || item.Value == cty.NilVal || !item.Value.IsKnown() || item.Value.IsNull() || !item.Value.Type().IsObjectType()
+}
+
+func applyItemQCPresence(presence *itemPresence, qcVal cty.Value) {
+	presence.qc = true
+	unmarkedQC, _ := qcVal.UnmarkDeep()
+	if unmarkedQC == cty.NilVal || unmarkedQC.IsNull() || !unmarkedQC.IsKnown() || (!unmarkedQC.Type().IsObjectType() && !unmarkedQC.Type().IsMapType()) {
+		return
+	}
+	for name, value := range unmarkedQC.AsValueMap() {
+		presence.qcAttrs[name] = true
+		if value != cty.NilVal && value.HasMarkDeep(golden.SensitiveMark) {
+			presence.qcSensitive[name] = true
+		}
+	}
+}
+
+func valueNameSet(val cty.Value) map[string]bool {
+	out := map[string]bool{}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked == cty.NilVal || !unmarked.IsKnown() || unmarked.IsNull() || (!unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType()) {
+		return out
+	}
+	for name := range unmarked.AsValueMap() {
+		out[name] = true
+	}
+	return out
 }
 
 func (p itemPresence) has(name string) bool {
@@ -326,6 +335,19 @@ func shardAttributeExpression(attribute string, cfg *workerspec.Config, item *wo
 	if shardAttributeSensitive(attribute, cfg, item) {
 		return "self." + attribute + " # sensitive", true
 	}
+	if expression, ok := shardFallbackAttribute(attribute, cfg, item); ok {
+		return expression, true
+	}
+	if expression, ok := shardStringAttribute(attribute, cfg, item); ok {
+		return expression, true
+	}
+	if expression, ok := shardListAttribute(attribute, cfg, presence); ok {
+		return expression, true
+	}
+	return shardScalarAttribute(attribute, cfg)
+}
+
+func shardFallbackAttribute(attribute string, cfg *workerspec.Config, item *workerspec.NamedWorkerItem) (string, bool) {
 	switch attribute {
 	case "upstream":
 		return ctyExpressionWithFallback(cfg.Upstream, item, attribute)
@@ -335,6 +357,15 @@ func shardAttributeExpression(attribute string, cfg *workerspec.Config, item *wo
 		return ctyExpressionWithFallback(cfg.Harness, item, attribute)
 	case "model_provider":
 		return ctyExpressionWithFallback(cfg.ModelProvider, item, attribute)
+	case "after":
+		return ctyExpressionWithFallback(cfg.After, item, attribute)
+	default:
+		return "", false
+	}
+}
+
+func shardStringAttribute(attribute string, cfg *workerspec.Config, item *workerspec.NamedWorkerItem) (string, bool) {
+	switch attribute {
 	case "model":
 		return nonEmptyStringExpression(cfg.Model)
 	case "profile":
@@ -353,6 +384,17 @@ func shardAttributeExpression(attribute string, cfg *workerspec.Config, item *wo
 			return expression, ok
 		}
 		return ctyStringExpression(itemAttribute(item, attribute))
+	case "terminate_tool_id":
+		return nonEmptyStringExpression(cfg.TerminateToolID)
+	case "timeout":
+		return nonEmptyStringExpression(cfg.TimeoutRaw)
+	default:
+		return "", false
+	}
+}
+
+func shardListAttribute(attribute string, cfg *workerspec.Config, presence *itemPresence) (string, bool) {
+	switch attribute {
 	case "writable_paths":
 		return optionalStringListExpression(cfg.WritablePaths, presence.has(attribute))
 	case "tolerations":
@@ -363,22 +405,6 @@ func shardAttributeExpression(attribute string, cfg *workerspec.Config, item *wo
 		return stringListExpression(cfg.MCPToolIDs, presence.has(attribute))
 	case "mcp_resource_ids":
 		return stringListExpression(cfg.MCPResourceIDs, presence.has(attribute))
-	case "terminate_tool_id":
-		return nonEmptyStringExpression(cfg.TerminateToolID)
-	case "tool_call_quota":
-		if len(cfg.ToolCallQuota) == 0 {
-			return "{}", true
-		}
-		names := make([]string, 0, len(cfg.ToolCallQuota))
-		for name := range cfg.ToolCallQuota {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		parts := make([]string, 0, len(names))
-		for _, name := range names {
-			parts = append(parts, fmt.Sprintf("%s = %d", strconv.Quote(name), cfg.ToolCallQuota[name]))
-		}
-		return "{ " + strings.Join(parts, ", ") + " }", true
 	case "allowed_tools":
 		return stringListExpression(cfg.AllowedTools, presence.has(attribute))
 	case "disallowed_tools":
@@ -389,6 +415,15 @@ func shardAttributeExpression(attribute string, cfg *workerspec.Config, item *wo
 		return stringListExpression(cfg.Skills, presence.has(attribute))
 	case "disabled_skills":
 		return stringListExpression(cfg.DisabledSkills, presence.has(attribute))
+	default:
+		return "", false
+	}
+}
+
+func shardScalarAttribute(attribute string, cfg *workerspec.Config) (string, bool) {
+	switch attribute {
+	case "tool_call_quota":
+		return toolCallQuotaExpression(cfg.ToolCallQuota)
 	case "checkpoint_every_rounds":
 		return fmt.Sprintf("%d", cfg.CheckpointRounds), true
 	case "checkpoint_every_tool_calls":
@@ -397,10 +432,6 @@ func shardAttributeExpression(attribute string, cfg *workerspec.Config, item *wo
 		return strconv.Quote(cfg.CheckpointInterval.String()), true
 	case "max_protocol_attempts":
 		return fmt.Sprintf("%d", cfg.MaxProtocolAttempts), true
-	case "timeout":
-		return nonEmptyStringExpression(cfg.TimeoutRaw)
-	case "after":
-		return ctyExpressionWithFallback(cfg.After, item, attribute)
 	default:
 		return "", false
 	}

@@ -727,15 +727,48 @@ func EvalModuleInputsAndValidate(
 	childPlan := mod.Plan
 	evalOpts := resolveEvalOptions(childPlan, opts)
 	evalCtx := withNodeEachContext(parentCtx, node)
+	varMap := initialModuleVarMap(childPlan)
+	inputNames := moduleInputNames(mod)
 
-	varMap := make(map[string]cty.Value)
-	if existingVar, ok := childPlan.Context()["var"]; ok && existingVar != cty.NilVal {
-		unmarked, _ := existingVar.UnmarkDeep()
-		if !unmarked.IsNull() && unmarked.IsKnown() && (unmarked.Type().IsObjectType() || unmarked.Type().IsMapType()) {
-			varMap = existingVar.AsValueMap()
-		}
+	boundInputs, varMap, err := bindModuleInputs(inputNames, node, mod, evalCtx, varMap)
+	if err != nil {
+		return BoundModule{}, err
+	}
+	varObject := cty.EmptyObjectVal
+	if len(varMap) > 0 {
+		varObject = cty.ObjectVal(varMap)
 	}
 
+	validations := mergeValidationMaps(mod.DeferredValidations, childPlan.DeferredValidations())
+	if err := validateDeferredModuleInputs(parentCtx, evalOpts, node, validations, varObject); err != nil {
+		return BoundModule{}, err
+	}
+
+	updatedCtx := childPlan.Context()
+	if updatedCtx == nil {
+		updatedCtx = make(map[string]cty.Value, 1)
+	}
+	updatedCtx["var"] = varObject
+	updatedPlan, err := rebuildBoundPlan(childPlan, updatedCtx, node.Address)
+	if err != nil {
+		return BoundModule{}, err
+	}
+	return BoundModule{Plan: updatedPlan, Inputs: boundInputs, VarObject: varObject}, nil
+}
+
+func initialModuleVarMap(childPlan *plan.Plan) map[string]cty.Value {
+	existingVar, ok := childPlan.Context()["var"]
+	if !ok || existingVar == cty.NilVal {
+		return map[string]cty.Value{}
+	}
+	unmarked, _ := existingVar.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.IsKnown() || (!unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType()) {
+		return map[string]cty.Value{}
+	}
+	return existingVar.AsValueMap()
+}
+
+func moduleInputNames(mod *plan.ModuleSpec) []string {
 	inputNames := make([]string, 0, len(mod.InputExprs)+len(mod.Inputs))
 	seenInput := make(map[string]struct{}, len(mod.InputExprs)+len(mod.Inputs))
 	for name := range mod.InputExprs {
@@ -749,84 +782,105 @@ func EvalModuleInputsAndValidate(
 		}
 	}
 	sort.Strings(inputNames)
+	return inputNames
+}
 
+func bindModuleInputs(
+	inputNames []string,
+	node plan.NodeSpec,
+	mod *plan.ModuleSpec,
+	evalCtx *hcl.EvalContext,
+	varMap map[string]cty.Value,
+) (map[string]cty.Value, map[string]cty.Value, error) {
 	boundInputs := make(map[string]cty.Value, len(inputNames))
 	for _, name := range inputNames {
-		planVal, hasPlanVal := mod.Inputs[name]
-		childVar, hasChildVar := varMap[name]
-		childWasSensitive := (hasChildVar && corespec.IsSensitive(childVar)) ||
-			(hasPlanVal && corespec.IsSensitive(planVal))
-
-		var evaluated cty.Value
-		if hasPlanVal && planVal != cty.NilVal && planVal.IsWhollyKnown() {
-			evaluated = planVal
-		} else if exprStr, hasExpr := mod.InputExprs[name]; hasExpr && strings.TrimSpace(exprStr) != "" {
-			expr, diags := hclsyntax.ParseExpression([]byte(exprStr), node.Address+"."+name, hcl.InitialPos)
-			if diags.HasErrors() {
-				return BoundModule{}, fmt.Errorf("module %s input %q: %w", node.Address, name, diags)
-			}
-			val, evalDiags := expr.Value(evalCtx)
-			if evalDiags.HasErrors() {
-				return BoundModule{}, fmt.Errorf("module %s input %q: %w", node.Address, name, evalDiags)
-			}
-			evaluated = val
-		} else if hasPlanVal {
-			evaluated = planVal
-		} else {
+		evaluated, keep, err := evaluateModuleInput(name, node, mod, evalCtx, varMap)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !keep {
 			continue
-		}
-
-		if hasChildVar && childVar != cty.NilVal {
-			converted, err := convertPreservingMarks(evaluated, childVar.Type())
-			if err != nil {
-				return BoundModule{}, fmt.Errorf("module %s input %q: %w", node.Address, name, err)
-			}
-			evaluated = converted
-		}
-		if childWasSensitive {
-			evaluated = corespec.MarkSensitive(evaluated)
 		}
 		boundInputs[name] = evaluated
 		varMap[name] = evaluated
 	}
+	return boundInputs, varMap, nil
+}
 
-	varObject := cty.EmptyObjectVal
-	if len(varMap) > 0 {
-		varObject = cty.ObjectVal(varMap)
+func evaluateModuleInput(name string, node plan.NodeSpec, mod *plan.ModuleSpec, evalCtx *hcl.EvalContext, varMap map[string]cty.Value) (cty.Value, bool, error) {
+	planVal, hasPlanVal := mod.Inputs[name]
+	childVar, hasChildVar := varMap[name]
+	childWasSensitive := (hasChildVar && corespec.IsSensitive(childVar)) ||
+		(hasPlanVal && corespec.IsSensitive(planVal))
+
+	evaluated, keep, err := evaluateModuleInputRaw(name, node, mod, evalCtx, planVal, hasPlanVal)
+	if err != nil || !keep {
+		return cty.NilVal, keep, err
 	}
+	if hasChildVar && childVar != cty.NilVal {
+		converted, convErr := convertPreservingMarks(evaluated, childVar.Type())
+		if convErr != nil {
+			return cty.NilVal, false, fmt.Errorf("module %s input %q: %w", node.Address, name, convErr)
+		}
+		evaluated = converted
+	}
+	if childWasSensitive {
+		evaluated = corespec.MarkSensitive(evaluated)
+	}
+	return evaluated, true, nil
+}
 
-	validations := mergeValidationMaps(mod.DeferredValidations, childPlan.DeferredValidations())
-	if len(validations) > 0 {
-		fns := parentCtx.Functions
-		if len(fns) == 0 {
-			fns = config.Functions(evalOpts.baseDir)
+func evaluateModuleInputRaw(name string, node plan.NodeSpec, mod *plan.ModuleSpec, evalCtx *hcl.EvalContext, planVal cty.Value, hasPlanVal bool) (cty.Value, bool, error) {
+	if hasPlanVal && planVal != cty.NilVal && planVal.IsWhollyKnown() {
+		return planVal, true, nil
+	}
+	if exprStr, hasExpr := mod.InputExprs[name]; hasExpr && strings.TrimSpace(exprStr) != "" {
+		expr, diags := hclsyntax.ParseExpression([]byte(exprStr), node.Address+"."+name, hcl.InitialPos)
+		if diags.HasErrors() {
+			return cty.NilVal, false, fmt.Errorf("module %s input %q: %w", node.Address, name, diags)
 		}
-		varNames := make([]string, 0, len(validations))
-		for varName := range validations {
-			varNames = append(varNames, varName)
+		val, evalDiags := expr.Value(evalCtx)
+		if evalDiags.HasErrors() {
+			return cty.NilVal, false, fmt.Errorf("module %s input %q: %w", node.Address, name, evalDiags)
 		}
-		sort.Strings(varNames)
-		evalVars := map[string]cty.Value{"var": varObject}
-		canonicalAddr := nodeCanonicalOrAddress(node)
-		for _, varName := range varNames {
-			for _, cond := range validations[varName] {
-				ok, err := cond.Evaluate(evalVars, fns)
-				if err != nil {
-					return BoundModule{}, fmt.Errorf("invalid value for variable %s in %s: %w", varName, canonicalAddr, err)
-				}
-				if !ok {
-					return BoundModule{}, fmt.Errorf("deferred validation for variable %s in %s did not resolve to a known boolean", varName, canonicalAddr)
-				}
+		return val, true, nil
+	}
+	if hasPlanVal {
+		return planVal, true, nil
+	}
+	return cty.NilVal, false, nil
+}
+
+func validateDeferredModuleInputs(parentCtx *hcl.EvalContext, evalOpts evalOptions, node plan.NodeSpec, validations map[string][]corespec.Condition, varObject cty.Value) error {
+	if len(validations) == 0 {
+		return nil
+	}
+	fns := parentCtx.Functions
+	if len(fns) == 0 {
+		fns = config.Functions(evalOpts.baseDir)
+	}
+	varNames := make([]string, 0, len(validations))
+	for varName := range validations {
+		varNames = append(varNames, varName)
+	}
+	sort.Strings(varNames)
+	evalVars := map[string]cty.Value{"var": varObject}
+	canonicalAddr := nodeCanonicalOrAddress(node)
+	for _, varName := range varNames {
+		for _, cond := range validations[varName] {
+			ok, err := cond.Evaluate(evalVars, fns)
+			if err != nil {
+				return fmt.Errorf("invalid value for variable %s in %s: %w", varName, canonicalAddr, err)
+			}
+			if !ok {
+				return fmt.Errorf("deferred validation for variable %s in %s did not resolve to a known boolean", varName, canonicalAddr)
 			}
 		}
 	}
+	return nil
+}
 
-	updatedCtx := childPlan.Context()
-	if updatedCtx == nil {
-		updatedCtx = make(map[string]cty.Value, 1)
-	}
-	updatedCtx["var"] = varObject
-
+func rebuildBoundPlan(childPlan *plan.Plan, updatedCtx map[string]cty.Value, nodeAddr string) (*plan.Plan, error) {
 	updatedPlan, err := plan.New(plan.Args{
 		Directory:           childPlan.Directory(),
 		BundlePath:          childPlan.BundlePath(),
@@ -839,14 +893,9 @@ func EvalModuleInputsAndValidate(
 		PluginLock:          childPlan.PluginLock(),
 	})
 	if err != nil {
-		return BoundModule{}, fmt.Errorf("rebuild bound child plan for %s: %w", node.Address, err)
+		return nil, fmt.Errorf("rebuild bound child plan for %s: %w", nodeAddr, err)
 	}
-
-	return BoundModule{
-		Plan:      updatedPlan,
-		Inputs:    boundInputs,
-		VarObject: varObject,
-	}, nil
+	return updatedPlan, nil
 }
 
 func mergeValidationMaps(a, b map[string][]corespec.Condition) map[string][]corespec.Condition {
@@ -1111,97 +1160,127 @@ func decodeWorkerConfigFromPlanVal(val cty.Value, scope string) (workerspec.Conf
 
 func decodeWorkerConfigFromDeferredObject(val cty.Value, planned workerspec.Config, scope string) (workerspec.Config, error) {
 	cfg := planned.Clone()
-
-	if hasAttr(val, "upstream") {
-		cfg.Upstream = attrOrNil(val, "upstream")
-		cfg.UpstreamExpr = readStringAttr(val, "upstream_expr")
-		if resolved, rerr := corespec.ParseUpstreamValue(cfg.Upstream, scope+" upstream"); rerr == nil {
-			cfg.UpstreamURL = resolved.URL
-			cfg.UpstreamRef = resolved.Ref
-			cfg.UpstreamSHA = resolved.CommitSHA
-			if resolved.URL != "" && cfg.SourceURL == "" {
-				cfg.SourceURL = resolved.URL
-			}
-		}
-	}
+	applyDeferredUpstream(&cfg, val, scope)
 	cfg.Sandbox = defaultNullObject(attrOrNil(val, "sandbox"))
 	cfg.Harness = defaultNullObject(attrOrNil(val, "harness"))
 	cfg.ModelProvider = defaultNullObject(attrOrNil(val, "model_provider"))
 	cfg.SystemPrompt = attrOrNil(val, "system_prompt")
 	cfg.Prompt = optionalPromptValue(attrOrNil(val, "prompt"))
 
-	if m, set, err := optionalKnownStringVal(attrOrNil(val, "model"), scope+" model"); err != nil {
+	if err := applyDeferredWorkerStrings(&cfg, val, scope); err != nil {
 		return workerspec.Config{}, err
+	}
+	if err := applyDeferredCheckpointSettings(&cfg, val, scope); err != nil {
+		return workerspec.Config{}, err
+	}
+	if err := applyDeferredToolConfig(&cfg, val, planned, scope); err != nil {
+		return workerspec.Config{}, err
+	}
+	if err := applyDeferredRetryArtifacts(&cfg, val, planned, scope); err != nil {
+		return workerspec.Config{}, err
+	}
+	if err := applyDeferredQCAndFallbacks(&cfg, val, planned, scope); err != nil {
+		return workerspec.Config{}, err
+	}
+	return cfg, nil
+}
+
+func applyDeferredUpstream(cfg *workerspec.Config, val cty.Value, scope string) {
+	if !hasAttr(val, "upstream") {
+		return
+	}
+	cfg.Upstream = attrOrNil(val, "upstream")
+	cfg.UpstreamExpr = readStringAttr(val, "upstream_expr")
+	if resolved, err := corespec.ParseUpstreamValue(cfg.Upstream, scope+" upstream"); err == nil {
+		cfg.UpstreamURL = resolved.URL
+		cfg.UpstreamRef = resolved.Ref
+		cfg.UpstreamSHA = resolved.CommitSHA
+		if resolved.URL != "" && cfg.SourceURL == "" {
+			cfg.SourceURL = resolved.URL
+		}
+	}
+}
+
+func applyDeferredWorkerStrings(cfg *workerspec.Config, val cty.Value, scope string) error {
+	if m, set, err := optionalKnownStringVal(attrOrNil(val, "model"), scope+" model"); err != nil {
+		return err
 	} else if set {
 		cfg.Model = m
 	}
 	if p, set, err := optionalKnownStringVal(attrOrNil(val, "profile"), scope+" profile"); err != nil {
-		return workerspec.Config{}, err
+		return err
 	} else if set {
 		cfg.Profile = p
 	}
 	if e, set, err := optionalKnownStringVal(attrOrNil(val, "reasoning_effort"), scope+" reasoning_effort"); err != nil {
-		return workerspec.Config{}, err
+		return err
 	} else if set {
 		cfg.ReasoningEffort = e
 	}
 	if hasAttr(val, "writable_paths") {
 		wp, err := decodeOptionalStringSliceVal(attrOrNil(val, "writable_paths"), scope+" writable_paths")
 		if err != nil {
-			return workerspec.Config{}, err
+			return err
 		}
 		cfg.WritablePaths = wp
 	}
 	if hasAttr(val, "tolerations") {
-		tokens, _, tErr := corespec.EvalTolerationsValue(val.GetAttr("tolerations"), scope+" tolerations", false)
-		if tErr != nil {
-			return workerspec.Config{}, tErr
+		tokens, _, err := corespec.EvalTolerationsValue(val.GetAttr("tolerations"), scope+" tolerations", false)
+		if err != nil {
+			return err
 		}
 		cfg.Tolerations = tokens
 	}
+	return nil
+}
+
+func applyDeferredCheckpointSettings(cfg *workerspec.Config, val cty.Value, scope string) error {
 	if cr, set, err := optionalWholeIntVal(attrOrNil(val, "checkpoint_every_rounds"), scope+" checkpoint_every_rounds"); err != nil {
-		return workerspec.Config{}, err
+		return err
 	} else if set {
 		cfg.CheckpointRounds = cr
 	}
 	if calls, set, err := optionalWholeIntVal(attrOrNil(val, "checkpoint_every_tool_calls"), scope+" checkpoint_every_tool_calls"); err != nil {
-		return workerspec.Config{}, err
+		return err
 	} else if set {
 		if calls <= 0 {
-			return workerspec.Config{}, fmt.Errorf("%s checkpoint_every_tool_calls must be positive", scope)
+			return fmt.Errorf("%s checkpoint_every_tool_calls must be positive", scope)
 		}
 		cfg.CheckpointToolCalls = calls
 	}
 	if rawInterval, set, err := optionalKnownStringVal(attrOrNil(val, "checkpoint_interval"), scope+" checkpoint_interval"); err != nil {
-		return workerspec.Config{}, err
+		return err
 	} else if set {
 		interval, parseErr := time.ParseDuration(rawInterval)
 		if parseErr != nil || interval <= 0 {
-			return workerspec.Config{}, fmt.Errorf("%s checkpoint_interval must be a positive duration", scope)
+			return fmt.Errorf("%s checkpoint_interval must be a positive duration", scope)
 		}
 		cfg.CheckpointInterval = interval
 	}
 	if perm, set, err := optionalKnownStringVal(attrOrNil(val, "permission"), scope+" permission"); err != nil {
-		return workerspec.Config{}, err
+		return err
 	} else if set {
 		cfg.Permission = perm
 	}
 	if mpa, set, err := optionalWholeIntVal(attrOrNil(val, "max_protocol_attempts"), scope+" max_protocol_attempts"); err != nil {
-		return workerspec.Config{}, err
+		return err
 	} else if set {
 		cfg.MaxProtocolAttempts = mpa
 	}
 	if rawTimeout, set, err := optionalKnownStringVal(attrOrNil(val, "timeout"), scope+" timeout"); err != nil {
-		return workerspec.Config{}, err
+		return err
 	} else if set {
 		d, parseErr := time.ParseDuration(rawTimeout)
 		if parseErr != nil || d <= 0 {
-			return workerspec.Config{}, fmt.Errorf("%s timeout must be a positive duration", scope)
+			return fmt.Errorf("%s timeout must be a positive duration", scope)
 		}
 		cfg.Timeout = &d
 		cfg.TimeoutRaw = rawTimeout
 	}
+	return nil
+}
 
+func applyDeferredToolConfig(cfg *workerspec.Config, val cty.Value, planned workerspec.Config, scope string) error {
 	for _, pair := range []struct {
 		attr string
 		dst  *[]string
@@ -1217,38 +1296,41 @@ func decodeWorkerConfigFromDeferredObject(val cty.Value, planned workerspec.Conf
 			continue
 		}
 		if s, err := decodeOptionalStringSliceVal(attrOrNil(val, pair.attr), scope+" "+pair.attr); err != nil {
-			return workerspec.Config{}, err
+			return err
 		} else if s != nil {
 			*pair.dst = s
 		}
 	}
 	if term, set, err := optionalKnownStringVal(attrOrNil(val, "terminate_tool_id"), scope+" terminate_tool_id"); err != nil {
-		return workerspec.Config{}, err
+		return err
 	} else if set {
 		cfg.TerminateToolID = term
 	}
 	if hasAttr(val, "tool_call_quota") {
 		if quota, err := decodeIntMapVal(val.GetAttr("tool_call_quota"), scope+" tool_call_quota"); err != nil {
-			return workerspec.Config{}, err
+			return err
 		} else if quota != nil {
 			cfg.ToolCallQuota = quota
 		}
 	}
 	if hasAttr(val, "allowed_tools") {
-		if s, err := decodeOptionalStringSliceVal(val.GetAttr("allowed_tools"), scope+" allowed_tools"); err != nil {
-			return workerspec.Config{}, err
-		} else {
-			cfg.AllowedTools = s
+		s, err := decodeOptionalStringSliceVal(val.GetAttr("allowed_tools"), scope+" allowed_tools")
+		if err != nil {
+			return err
 		}
+		cfg.AllowedTools = s
 	}
 	if hasAttr(val, "disallowed_tools") {
-		if s, err := decodeOptionalStringSliceVal(val.GetAttr("disallowed_tools"), scope+" disallowed_tools"); err != nil {
-			return workerspec.Config{}, err
-		} else {
-			cfg.DisallowedTools = s
+		s, err := decodeOptionalStringSliceVal(val.GetAttr("disallowed_tools"), scope+" disallowed_tools")
+		if err != nil {
+			return err
 		}
+		cfg.DisallowedTools = s
 	}
+	return nil
+}
 
+func applyDeferredRetryArtifacts(cfg *workerspec.Config, val cty.Value, planned workerspec.Config, scope string) error {
 	if hasAttr(val, "retry") {
 		retryVal := val.GetAttr("retry")
 		unmarkedRetry, _ := retryVal.UnmarkDeep()
@@ -1264,9 +1346,8 @@ func decodeWorkerConfigFromDeferredObject(val cty.Value, planned workerspec.Conf
 	if hasAttr(val, "import_artifact") {
 		imports, err := decodeImportsFromPlanMap(val.GetAttr("import_artifact"), true)
 		if err != nil {
-			return workerspec.Config{}, fmt.Errorf("%s: %w", scope, err)
+			return fmt.Errorf("%s: %w", scope, err)
 		}
-		// Preserve planned relative ImportArtifact.Path when available.
 		for name, imp := range imports {
 			if plannedImp, ok := planned.Imports[name]; ok && plannedImp.Path != "" {
 				imp.Path = plannedImp.Path
@@ -1278,10 +1359,14 @@ func decodeWorkerConfigFromDeferredObject(val cty.Value, planned workerspec.Conf
 	if hasAttr(val, "tool_use") {
 		uses, err := decodeToolUsesFromDeferredMap(val.GetAttr("tool_use"), planned.ToolUses)
 		if err != nil {
-			return workerspec.Config{}, fmt.Errorf("%s: %w", scope, err)
+			return fmt.Errorf("%s: %w", scope, err)
 		}
 		cfg.ToolUses = uses
 	}
+	return nil
+}
+
+func applyDeferredQCAndFallbacks(cfg *workerspec.Config, val cty.Value, planned workerspec.Config, scope string) error {
 	if hasAttr(val, "qc") {
 		qcVal := val.GetAttr("qc")
 		unmarkedQC, _ := qcVal.UnmarkDeep()
@@ -1290,7 +1375,7 @@ func decodeWorkerConfigFromDeferredObject(val cty.Value, planned workerspec.Conf
 		} else {
 			qc, err := decodeQCFromPlanVal(qcVal, planned.QC, scope)
 			if err != nil {
-				return workerspec.Config{}, err
+				return err
 			}
 			cfg.QC = qc
 		}
@@ -1298,28 +1383,64 @@ func decodeWorkerConfigFromDeferredObject(val cty.Value, planned workerspec.Conf
 	if hasAttr(val, "fallback") {
 		fbs, err := decodeFallbacksFromDeferredMap(val.GetAttr("fallback"), planned.Fallbacks)
 		if err != nil {
-			return workerspec.Config{}, fmt.Errorf("%s: %w", scope, err)
+			return fmt.Errorf("%s: %w", scope, err)
 		}
 		cfg.Fallbacks = fbs
 	}
-	return cfg, nil
+	return nil
 }
 
 func validateMaterializedWorker(cfg *workerspec.Config, scope string, ctx *hcl.EvalContext) error {
+	if err := validateWorkerUpstream(cfg, scope); err != nil {
+		return err
+	}
+	if err := validateWorkerBlockRefs(cfg, scope); err != nil {
+		return err
+	}
+	if strings.TrimSpace(cfg.Model) == "" {
+		return fmt.Errorf("%s model must not be empty", scope)
+	}
+	fillWorkerArbitratorSnapshot(cfg, ctx)
+	if err := workerspec.ValidateWorkerQCArbitrator(*cfg, nil); err != nil {
+		return err
+	}
+	if _, err := requireKnownNonBlankStringVal(cfg.SystemPrompt, scope+" system_prompt"); err != nil {
+		return err
+	}
+	if err := validateWorkerPrompt(cfg, scope); err != nil {
+		return err
+	}
+	normalized, err := corespec.NormalizeTaintSet(cfg.Tolerations)
+	if err != nil {
+		return fmt.Errorf("%s tolerations: %w", scope, err)
+	}
+	cfg.Tolerations = normalized
+	if err := validateWorkerImports(cfg, scope); err != nil {
+		return err
+	}
+	return validateWorkerQC(cfg, scope)
+}
+
+func validateWorkerUpstream(cfg *workerspec.Config, scope string) error {
 	if cfg.Upstream == cty.NilVal && strings.TrimSpace(cfg.UpstreamExpr) == "" {
 		return fmt.Errorf("%s upstream is required", scope)
 	}
-	if cfg.Upstream != cty.NilVal {
-		resolved, uerr := corespec.ParseUpstreamValue(cfg.Upstream, scope+" upstream")
-		if uerr != nil {
-			return uerr
-		}
-		if resolved.CommitSHA == "" {
-			if err := corespec.ValidateBranchName(resolved.Ref); err != nil {
-				return fmt.Errorf("%s upstream: %w", scope, err)
-			}
+	if cfg.Upstream == cty.NilVal {
+		return nil
+	}
+	resolved, err := corespec.ParseUpstreamValue(cfg.Upstream, scope+" upstream")
+	if err != nil {
+		return err
+	}
+	if resolved.CommitSHA == "" {
+		if err := corespec.ValidateBranchName(resolved.Ref); err != nil {
+			return fmt.Errorf("%s upstream: %w", scope, err)
 		}
 	}
+	return nil
+}
+
+func validateWorkerBlockRefs(cfg *workerspec.Config, scope string) error {
 	if err := validateKnownBlockRef(cfg.Sandbox, "sandbox", scope+" sandbox"); err != nil {
 		return err
 	}
@@ -1332,33 +1453,36 @@ func validateMaterializedWorker(cfg *workerspec.Config, scope string, ctx *hcl.E
 			return err
 		}
 	}
-	if strings.TrimSpace(cfg.Model) == "" {
-		return fmt.Errorf("%s model must not be empty", scope)
+	return nil
+}
+
+func fillWorkerArbitratorSnapshot(cfg *workerspec.Config, ctx *hcl.EvalContext) {
+	if cfg.QC == nil || cfg.QC.ArbitratorAddr == "" {
+		return
 	}
-	if cfg.QC != nil && cfg.QC.ArbitratorAddr != "" && (cfg.QC.ArbitratorConfig == nil || cfg.QC.ArbitratorConfig.DuoReview == nil) {
-		if snapshot, ok := workerspec.LookupArbitratorConfig(ctx, cfg.QC.ArbitratorAddr); ok {
-			cfg.QC.ArbitratorConfig = snapshot
-		}
+	if cfg.QC.ArbitratorConfig != nil && cfg.QC.ArbitratorConfig.DuoReview != nil {
+		return
 	}
-	if err := workerspec.ValidateWorkerQCArbitrator(*cfg, nil); err != nil {
-		return err
+	if snapshot, ok := workerspec.LookupArbitratorConfig(ctx, cfg.QC.ArbitratorAddr); ok {
+		cfg.QC.ArbitratorConfig = snapshot
 	}
-	if _, err := requireKnownNonBlankStringVal(cfg.SystemPrompt, scope+" system_prompt"); err != nil {
-		return err
+}
+
+func validateWorkerPrompt(cfg *workerspec.Config, scope string) error {
+	if cfg.Prompt == cty.NilVal {
+		return nil
 	}
-	if cfg.Prompt != cty.NilVal {
-		unmarkedPrompt, _ := cfg.Prompt.UnmarkDeep()
-		if !unmarkedPrompt.IsNull() {
-			if !unmarkedPrompt.IsWhollyKnown() || !unmarkedPrompt.Type().Equals(cty.String) {
-				return fmt.Errorf("%s prompt must be a known string", scope)
-			}
-		}
+	unmarkedPrompt, _ := cfg.Prompt.UnmarkDeep()
+	if unmarkedPrompt.IsNull() {
+		return nil
 	}
-	normalized, err := corespec.NormalizeTaintSet(cfg.Tolerations)
-	if err != nil {
-		return fmt.Errorf("%s tolerations: %w", scope, err)
+	if !unmarkedPrompt.IsWhollyKnown() || !unmarkedPrompt.Type().Equals(cty.String) {
+		return fmt.Errorf("%s prompt must be a known string", scope)
 	}
-	cfg.Tolerations = normalized
+	return nil
+}
+
+func validateWorkerImports(cfg *workerspec.Config, scope string) error {
 	for name, imp := range cfg.Imports {
 		if imp.Sources == cty.NilVal {
 			return fmt.Errorf("%s import_artifact %q sources must not be null", scope, name)
@@ -1374,38 +1498,52 @@ func validateMaterializedWorker(cfg *workerspec.Config, scope string, ctx *hcl.E
 			}
 		}
 	}
-	if cfg.QC != nil {
-		if cfg.QC.MaxGatekeeperReworks < 0 {
-			return fmt.Errorf("%s qc max_gatekeeper_reworks must be non-negative", scope)
-		}
-		for _, gk := range cfg.QC.Gatekeepers {
-			if err := workerspec.ValidateGatekeeper(gk); err != nil {
-				return fmt.Errorf("%s qc: %w", scope, err)
-			}
-		}
-		hasCriteria := false
-		if cfg.QC.Criteria != cty.NilVal {
-			unmarkedCrit, _ := cfg.QC.Criteria.UnmarkDeep()
-			if !unmarkedCrit.IsNull() {
-				if !unmarkedCrit.IsWhollyKnown() || (!unmarkedCrit.Type().IsMapType() && !unmarkedCrit.Type().IsObjectType()) {
-					return fmt.Errorf("%s qc criteria must be a known map(string)", scope)
-				}
-				if unmarkedCrit.LengthInt() > 0 {
-					for it := unmarkedCrit.ElementIterator(); it.Next(); {
-						k, v := it.Element()
-						if strings.TrimSpace(k.AsString()) == "" || v.IsNull() || !v.Type().Equals(cty.String) || strings.TrimSpace(v.AsString()) == "" {
-							return fmt.Errorf("%s qc criteria keys and values must be non-empty strings", scope)
-						}
-					}
-					hasCriteria = true
-				}
-			}
-		}
-		if !hasCriteria && len(cfg.QC.Gatekeepers) == 0 {
-			return fmt.Errorf("%s qc must declare at least one gatekeeper or non-empty criteria", scope)
+	return nil
+}
+
+func validateWorkerQC(cfg *workerspec.Config, scope string) error {
+	if cfg.QC == nil {
+		return nil
+	}
+	if cfg.QC.MaxGatekeeperReworks < 0 {
+		return fmt.Errorf("%s qc max_gatekeeper_reworks must be non-negative", scope)
+	}
+	for _, gk := range cfg.QC.Gatekeepers {
+		if err := workerspec.ValidateGatekeeper(gk); err != nil {
+			return fmt.Errorf("%s qc: %w", scope, err)
 		}
 	}
+	hasCriteria, err := validateWorkerQCCriteria(cfg.QC.Criteria, scope)
+	if err != nil {
+		return err
+	}
+	if !hasCriteria && len(cfg.QC.Gatekeepers) == 0 {
+		return fmt.Errorf("%s qc must declare at least one gatekeeper or non-empty criteria", scope)
+	}
 	return nil
+}
+
+func validateWorkerQCCriteria(criteria cty.Value, scope string) (bool, error) {
+	if criteria == cty.NilVal {
+		return false, nil
+	}
+	unmarked, _ := criteria.UnmarkDeep()
+	if unmarked.IsNull() {
+		return false, nil
+	}
+	if !unmarked.IsWhollyKnown() || (!unmarked.Type().IsMapType() && !unmarked.Type().IsObjectType()) {
+		return false, fmt.Errorf("%s qc criteria must be a known map(string)", scope)
+	}
+	if unmarked.LengthInt() == 0 {
+		return false, nil
+	}
+	for it := unmarked.ElementIterator(); it.Next(); {
+		k, v := it.Element()
+		if strings.TrimSpace(k.AsString()) == "" || v.IsNull() || !v.Type().Equals(cty.String) || strings.TrimSpace(v.AsString()) == "" {
+			return false, fmt.Errorf("%s qc criteria keys and values must be non-empty strings", scope)
+		}
+	}
+	return true, nil
 }
 
 func validateKnownBlockRef(val cty.Value, expectedKind, scope string) error {
@@ -1593,53 +1731,17 @@ func decodeQCFromPlanVal(val cty.Value, plannedQC *workerspec.QCConfig, scope st
 	if n, ok := readOptionalIntAttr(val, "max_qc_rounds"); ok {
 		maxRounds = n
 	}
-	maxNegotiationRounds := workerspec.DefaultMaxQCNegotiationRounds
-	if hasAttr(val, "max_qc_negotiation_rounds") {
-		n, set, err := optionalWholeIntVal(val.GetAttr("max_qc_negotiation_rounds"), scope+" qc max_qc_negotiation_rounds")
-		if err != nil {
-			return nil, err
-		}
-		if set {
-			if n < 0 {
-				return nil, fmt.Errorf("%s qc max_qc_negotiation_rounds must be non-negative", scope)
-			}
-			maxNegotiationRounds = n
-		}
+	maxNegotiationRounds, err := decodeQCNegotiationRounds(val, scope)
+	if err != nil {
+		return nil, err
 	}
-	maxGKReworks := workerspec.DefaultMaxGatekeeperReworks
-	maxGKReworksSet := false
-	if hasAttr(val, "max_gatekeeper_reworks") {
-		n, set, err := optionalWholeIntVal(val.GetAttr("max_gatekeeper_reworks"), scope+" qc max_gatekeeper_reworks")
-		if err != nil {
-			return nil, err
-		}
-		if set {
-			if n < 0 {
-				return nil, fmt.Errorf("%s qc max_gatekeeper_reworks must be non-negative", scope)
-			}
-			maxGKReworks = n
-			maxGKReworksSet = readBoolAttr(val, "max_gatekeeper_reworks_set", true)
-		}
+	maxGKReworks, maxGKReworksSet, err := decodeQCGatekeeperReworks(val, scope)
+	if err != nil {
+		return nil, err
 	}
-	var gatekeepers []workerspec.GatekeeperConfig
-	var err error
-	if hasAttr(val, "gatekeepers") {
-		gatekeepers, err = decodeGatekeepersFromPlanVal(val.GetAttr("gatekeepers"), scope+" qc")
-		if err != nil {
-			return nil, err
-		}
-	} else if hasAttr(val, "gatekeeper") {
-		gatekeepers, err = decodeGatekeepersFromPlanVal(val.GetAttr("gatekeeper"), scope+" qc")
-		if err != nil {
-			return nil, err
-		}
-		if plannedQC != nil && len(plannedQC.Gatekeepers) > 0 && len(gatekeepers) > 0 {
-			byName := make(map[string]workerspec.GatekeeperConfig, len(gatekeepers))
-			for _, gk := range gatekeepers {
-				byName[gk.Name] = gk
-			}
-			gatekeepers = orderByPlannedNames(byName, plannedQC.Gatekeepers, func(g workerspec.GatekeeperConfig) string { return g.Name })
-		}
+	gatekeepers, err := decodeQCGatekeepers(val, plannedQC, scope)
+	if err != nil {
+		return nil, err
 	}
 	criteria := attrOrNil(val, "criteria")
 	if criteria == cty.NilVal || criteria.IsNull() {
@@ -1651,35 +1753,10 @@ func decodeQCFromPlanVal(val cty.Value, plannedQC *workerspec.QCConfig, scope st
 	if plannedQC != nil && len(plannedQC.SkillDirectories) > 0 {
 		skillDirs = slices.Clone(plannedQC.SkillDirectories)
 	}
-	negotiationSet := false
-	if hasAttr(val, "max_qc_negotiation_rounds_set") {
-		negotiationSet = readBoolAttr(val, "max_qc_negotiation_rounds_set", false)
-	} else if hasAttr(val, "max_qc_negotiation_rounds") {
-		negotiationSet = maxNegotiationRounds != workerspec.DefaultMaxQCNegotiationRounds
-	}
-	arbitratorVal := cty.NullVal(cty.EmptyObject)
-	arbitratorAddr := ""
-	if raw := attrOrNil(val, "arbitrator"); raw != cty.NilVal {
-		unmarkedArbitrator, _ := raw.UnmarkDeep()
-		if !unmarkedArbitrator.IsNull() {
-			addr, err := workerspec.ArbitratorReferenceAddress(raw)
-			if err != nil {
-				return nil, fmt.Errorf("%s: %w", scope, err)
-			}
-			arbitratorVal = raw
-			arbitratorAddr = addr
-		}
-	}
-	var arbitratorCfg *arbitratorspec.ArbitratorConfig
-	if raw := attrOrNil(val, "arbitrator_config"); raw != cty.NilVal {
-		unmarkedSnapshot, _ := raw.UnmarkDeep()
-		if !unmarkedSnapshot.IsNull() {
-			decoded, err := workerspec.DecodeArbitratorConfigValue(scope+" qc arbitrator", raw)
-			if err != nil {
-				return nil, err
-			}
-			arbitratorCfg = decoded
-		}
+	negotiationSet := resolveQCNegotiationSet(val, maxNegotiationRounds)
+	arbitratorVal, arbitratorAddr, arbitratorCfg, err := decodeQCArbitratorFields(val, scope)
+	if err != nil {
+		return nil, err
 	}
 	return &workerspec.QCConfig{
 		Criteria:                  criteria,
@@ -1708,6 +1785,101 @@ func decodeQCFromPlanVal(val cty.Value, plannedQC *workerspec.QCConfig, scope st
 		DisabledSkills:            readStringSliceAttr(val, "disabled_skills"),
 		Retry:                     decodeRetryOverrideFromPlanConfig(attrOrNil(val, "retry")),
 	}, nil
+}
+
+func decodeQCNegotiationRounds(val cty.Value, scope string) (int, error) {
+	maxNegotiationRounds := workerspec.DefaultMaxQCNegotiationRounds
+	if !hasAttr(val, "max_qc_negotiation_rounds") {
+		return maxNegotiationRounds, nil
+	}
+	n, set, err := optionalWholeIntVal(val.GetAttr("max_qc_negotiation_rounds"), scope+" qc max_qc_negotiation_rounds")
+	if err != nil {
+		return 0, err
+	}
+	if !set {
+		return maxNegotiationRounds, nil
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("%s qc max_qc_negotiation_rounds must be non-negative", scope)
+	}
+	return n, nil
+}
+
+func decodeQCGatekeeperReworks(val cty.Value, scope string) (int, bool, error) {
+	maxGKReworks := workerspec.DefaultMaxGatekeeperReworks
+	if !hasAttr(val, "max_gatekeeper_reworks") {
+		return maxGKReworks, false, nil
+	}
+	n, set, err := optionalWholeIntVal(val.GetAttr("max_gatekeeper_reworks"), scope+" qc max_gatekeeper_reworks")
+	if err != nil {
+		return 0, false, err
+	}
+	if !set {
+		return maxGKReworks, false, nil
+	}
+	if n < 0 {
+		return 0, false, fmt.Errorf("%s qc max_gatekeeper_reworks must be non-negative", scope)
+	}
+	return n, readBoolAttr(val, "max_gatekeeper_reworks_set", true), nil
+}
+
+func decodeQCGatekeepers(val cty.Value, plannedQC *workerspec.QCConfig, scope string) ([]workerspec.GatekeeperConfig, error) {
+	if hasAttr(val, "gatekeepers") {
+		return decodeGatekeepersFromPlanVal(val.GetAttr("gatekeepers"), scope+" qc")
+	}
+	if !hasAttr(val, "gatekeeper") {
+		return nil, nil
+	}
+	gatekeepers, err := decodeGatekeepersFromPlanVal(val.GetAttr("gatekeeper"), scope+" qc")
+	if err != nil {
+		return nil, err
+	}
+	if plannedQC == nil || len(plannedQC.Gatekeepers) == 0 || len(gatekeepers) == 0 {
+		return gatekeepers, nil
+	}
+	byName := make(map[string]workerspec.GatekeeperConfig, len(gatekeepers))
+	for _, gk := range gatekeepers {
+		byName[gk.Name] = gk
+	}
+	return orderByPlannedNames(byName, plannedQC.Gatekeepers, func(g workerspec.GatekeeperConfig) string { return g.Name }), nil
+}
+
+func resolveQCNegotiationSet(val cty.Value, maxNegotiationRounds int) bool {
+	if hasAttr(val, "max_qc_negotiation_rounds_set") {
+		return readBoolAttr(val, "max_qc_negotiation_rounds_set", false)
+	}
+	if hasAttr(val, "max_qc_negotiation_rounds") {
+		return maxNegotiationRounds != workerspec.DefaultMaxQCNegotiationRounds
+	}
+	return false
+}
+
+func decodeQCArbitratorFields(val cty.Value, scope string) (cty.Value, string, *arbitratorspec.ArbitratorConfig, error) {
+	arbitratorVal := cty.NullVal(cty.EmptyObject)
+	arbitratorAddr := ""
+	if raw := attrOrNil(val, "arbitrator"); raw != cty.NilVal {
+		unmarkedArbitrator, _ := raw.UnmarkDeep()
+		if !unmarkedArbitrator.IsNull() {
+			addr, err := workerspec.ArbitratorReferenceAddress(raw)
+			if err != nil {
+				return cty.NilVal, "", nil, fmt.Errorf("%s: %w", scope, err)
+			}
+			arbitratorVal = raw
+			arbitratorAddr = addr
+		}
+	}
+	var arbitratorCfg *arbitratorspec.ArbitratorConfig
+	if raw := attrOrNil(val, "arbitrator_config"); raw != cty.NilVal {
+		unmarkedSnapshot, _ := raw.UnmarkDeep()
+		if !unmarkedSnapshot.IsNull() {
+			decoded, err := workerspec.DecodeArbitratorConfigValue(scope+" qc arbitrator", raw)
+			if err != nil {
+				return cty.NilVal, "", nil, err
+			}
+			arbitratorCfg = decoded
+		}
+	}
+	return arbitratorVal, arbitratorAddr, arbitratorCfg, nil
 }
 
 func decodeFallbacksFromPlanList(val cty.Value) ([]workerspec.FallbackConfig, error) {
@@ -1835,6 +2007,31 @@ func evalApplyUpstream(ctx *hcl.EvalContext, cfg cty.Value, scope string) (cores
 }
 
 func resolveApplySourceURL(ctx *hcl.EvalContext, opts evalOptions, node plan.NodeSpec, extraExpr string) string {
+	plansToSearch := sourceURLPlans(opts)
+	exprs := sourceURLExprs(node, extraExpr)
+	if opts.plan != nil && len(exprs) > 0 {
+		if u := resolveSourceURLFromExprs(opts.plan, exprs); u != "" {
+			return u
+		}
+	}
+	if opts.plan != nil {
+		if u := dependencySourceURL(node, opts.plan); u != "" {
+			return u
+		}
+	}
+	for _, p := range plansToSearch {
+		u, ambiguous := singlePlanSourceURL(p)
+		if u != "" {
+			return u
+		}
+		if ambiguous {
+			break
+		}
+	}
+	return contextSourceURL(ctx)
+}
+
+func sourceURLPlans(opts evalOptions) []*plan.Plan {
 	plansToSearch := make([]*plan.Plan, 0, 1+len(opts.parentPlans))
 	if opts.plan != nil {
 		plansToSearch = append(plansToSearch, opts.plan)
@@ -1842,8 +2039,10 @@ func resolveApplySourceURL(ctx *hcl.EvalContext, opts evalOptions, node plan.Nod
 	for i := len(opts.parentPlans) - 1; i >= 0; i-- {
 		plansToSearch = append(plansToSearch, opts.parentPlans[i])
 	}
+	return plansToSearch
+}
 
-	// Inspect expressions if available.
+func sourceURLExprs(node plan.NodeSpec, extraExpr string) []string {
 	var exprs []string
 	if upstreamExpr := readStringAttr(node.Config, "upstream_expr"); upstreamExpr != "" {
 		exprs = append(exprs, upstreamExpr)
@@ -1851,69 +2050,71 @@ func resolveApplySourceURL(ctx *hcl.EvalContext, opts evalOptions, node plan.Nod
 	if extraExpr != "" {
 		exprs = append(exprs, extraExpr)
 	}
-	if opts.plan != nil && len(exprs) > 0 {
-		if u := resolveSourceURLFromExprs(opts.plan, exprs); u != "" {
+	return exprs
+}
+
+func dependencySourceURL(node plan.NodeSpec, planned *plan.Plan) string {
+	byAddr := make(map[string]plan.NodeSpec, len(planned.Nodes()))
+	for _, n := range planned.Nodes() {
+		byAddr[n.Address] = n
+	}
+	for _, dep := range node.Dependencies {
+		depNode, ok := byAddr[dep]
+		if !ok {
+			continue
+		}
+		if u := dependencyNodeSourceURL(depNode); u != "" {
 			return u
 		}
 	}
+	return ""
+}
 
-	// Check upstream dependency nodes in current plan.
-	if opts.plan != nil {
-		byAddr := make(map[string]plan.NodeSpec, len(opts.plan.Nodes()))
-		for _, n := range opts.plan.Nodes() {
-			byAddr[n.Address] = n
-		}
-		for _, dep := range node.Dependencies {
-			if depNode, ok := byAddr[dep]; ok {
-				switch depNode.Kind {
-				case "source":
-					if u := readStringAttr(depNode.Config, "url"); u != "" {
-						return u
-					}
-				case "worker", "merge":
-					if u := readStringAttr(depNode.Config, "source_url"); u != "" {
-						return u
-					}
-				case "dynamic_worker":
-					if hasAttr(depNode.Config, "content") {
-						if u := readStringAttr(depNode.Config.GetAttr("content"), "source_url"); u != "" {
-							return u
-						}
-					}
-				}
-			}
+func dependencyNodeSourceURL(node plan.NodeSpec) string {
+	switch node.Kind {
+	case "source":
+		return readStringAttr(node.Config, "url")
+	case "worker", "merge":
+		return readStringAttr(node.Config, "source_url")
+	case "dynamic_worker":
+		if hasAttr(node.Config, "content") {
+			return readStringAttr(node.Config.GetAttr("content"), "source_url")
 		}
 	}
+	return ""
+}
 
-	// Fall back to single source in plan or ancestor parent plans.
-	for _, p := range plansToSearch {
-		var sourceURLs []string
-		for _, n := range p.Nodes() {
-			if n.Kind == "source" {
-				if u := readStringAttr(n.Config, "url"); u != "" {
-					sourceURLs = append(sourceURLs, u)
-				}
-			}
+func singlePlanSourceURL(planned *plan.Plan) (string, bool) {
+	var sourceURLs []string
+	for _, n := range planned.Nodes() {
+		if n.Kind != "source" {
+			continue
 		}
-		if len(sourceURLs) == 1 {
-			return sourceURLs[0]
-		}
-		if len(sourceURLs) > 1 {
-			break
+		if u := readStringAttr(n.Config, "url"); u != "" {
+			sourceURLs = append(sourceURLs, u)
 		}
 	}
+	if len(sourceURLs) == 1 {
+		return sourceURLs[0], false
+	}
+	return "", len(sourceURLs) > 1
+}
 
-	// Final fallback: single source in ctx.Variables["source"].
-	if ctx != nil && ctx.Variables != nil {
-		if srcObj, ok := ctx.Variables["source"]; ok && srcObj != cty.NilVal {
-			unmarked, _ := srcObj.UnmarkDeep()
-			if unmarked.IsKnown() && !unmarked.IsNull() && unmarked.Type().IsObjectType() && unmarked.LengthInt() == 1 {
-				for _, entry := range unmarked.AsValueMap() {
-					if u := readStringAttr(entry, "url"); u != "" {
-						return u
-					}
-				}
-			}
+func contextSourceURL(ctx *hcl.EvalContext) string {
+	if ctx == nil || ctx.Variables == nil {
+		return ""
+	}
+	srcObj, ok := ctx.Variables["source"]
+	if !ok || srcObj == cty.NilVal {
+		return ""
+	}
+	unmarked, _ := srcObj.UnmarkDeep()
+	if !unmarked.IsKnown() || unmarked.IsNull() || !unmarked.Type().IsObjectType() || unmarked.LengthInt() != 1 {
+		return ""
+	}
+	for _, entry := range unmarked.AsValueMap() {
+		if u := readStringAttr(entry, "url"); u != "" {
+			return u
 		}
 	}
 	return ""
@@ -1927,68 +2128,102 @@ func resolveSourceURLFromExprs(planned *plan.Plan, exprs []string) string {
 	localExprs := planned.LocalExpressions()
 	visitedLocals := make(map[string]bool)
 	urls := make(map[string]struct{})
-
-	var inspect func(hcl.Expression)
-	inspect = func(expr hcl.Expression) {
-		if expr == nil {
-			return
-		}
-		for _, tr := range expr.Variables() {
-			root := tr.RootName()
-			switch root {
-			case "local":
-				if len(tr) >= 2 {
-					if attr, ok := tr[1].(hcl.TraverseAttr); ok && !visitedLocals[attr.Name] {
-						visitedLocals[attr.Name] = true
-						if raw, ok := localExprs[attr.Name]; ok {
-							if parsed, diags := hclsyntax.ParseExpression([]byte(raw), "local."+attr.Name, hcl.InitialPos); !diags.HasErrors() {
-								inspect(parsed)
-							}
-						}
-					}
-				}
-			case "source":
-				if len(tr) >= 2 {
-					if attr, ok := tr[1].(hcl.TraverseAttr); ok {
-						if n, ok := byAddr["source."+attr.Name]; ok {
-							if u := readStringAttr(n.Config, "url"); u != "" {
-								urls[u] = struct{}{}
-							}
-						}
-					}
-				}
-			case "worker", "dynamic_worker", "serialized_worker", "merge":
-				if len(tr) >= 2 {
-					if attr, ok := tr[1].(hcl.TraverseAttr); ok {
-						addr := root + "." + attr.Name
-						if n, ok := byAddr[addr]; ok {
-							if u := readStringAttr(n.Config, "source_url"); u != "" {
-								urls[u] = struct{}{}
-							} else if n.Kind == "dynamic_worker" && hasAttr(n.Config, "content") {
-								if u := readStringAttr(n.Config.GetAttr("content"), "source_url"); u != "" {
-									urls[u] = struct{}{}
-								}
-							} else if n.Kind == "serialized_worker" && hasAttr(n.Config, "upstream") {
-								if u := readStringAttr(n.Config.GetAttr("upstream"), "url"); u != "" {
-									urls[u] = struct{}{}
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-
 	for _, raw := range exprs {
-		if parsed, diags := hclsyntax.ParseExpression([]byte(raw), "source-url", hcl.InitialPos); !diags.HasErrors() {
-			inspect(parsed)
+		parsed, diags := hclsyntax.ParseExpression([]byte(raw), "source-url", hcl.InitialPos)
+		if diags.HasErrors() {
+			continue
 		}
+		inspectSourceURLPlanExpr(parsed, byAddr, localExprs, visitedLocals, urls)
 	}
-	if len(urls) == 1 {
-		for u := range urls {
+	for u := range urls {
+		if len(urls) == 1 {
 			return u
 		}
+	}
+	return ""
+}
+
+func inspectSourceURLPlanExpr(expr hcl.Expression, byAddr map[string]plan.NodeSpec, localExprs map[string]string, visitedLocals map[string]bool, urls map[string]struct{}) {
+	if expr == nil {
+		return
+	}
+	for _, tr := range expr.Variables() {
+		collectSourceURLPlanTraversal(tr, byAddr, localExprs, visitedLocals, urls)
+	}
+}
+
+func collectSourceURLPlanTraversal(tr hcl.Traversal, byAddr map[string]plan.NodeSpec, localExprs map[string]string, visitedLocals map[string]bool, urls map[string]struct{}) {
+	switch tr.RootName() {
+	case "local":
+		collectLocalPlanSourceURL(tr, byAddr, localExprs, visitedLocals, urls)
+	case "source":
+		collectSourceBlockPlanURL(tr, byAddr, urls)
+	case "worker", "dynamic_worker", "serialized_worker", "merge":
+		collectWorkerPlanSourceURL(tr, byAddr, urls)
+	}
+}
+
+func collectLocalPlanSourceURL(tr hcl.Traversal, byAddr map[string]plan.NodeSpec, localExprs map[string]string, visitedLocals map[string]bool, urls map[string]struct{}) {
+	if len(tr) < 2 {
+		return
+	}
+	attr, ok := tr[1].(hcl.TraverseAttr)
+	if !ok || visitedLocals[attr.Name] {
+		return
+	}
+	visitedLocals[attr.Name] = true
+	raw, ok := localExprs[attr.Name]
+	if !ok {
+		return
+	}
+	parsed, diags := hclsyntax.ParseExpression([]byte(raw), "local."+attr.Name, hcl.InitialPos)
+	if diags.HasErrors() {
+		return
+	}
+	inspectSourceURLPlanExpr(parsed, byAddr, localExprs, visitedLocals, urls)
+}
+
+func collectSourceBlockPlanURL(tr hcl.Traversal, byAddr map[string]plan.NodeSpec, urls map[string]struct{}) {
+	if len(tr) < 2 {
+		return
+	}
+	attr, ok := tr[1].(hcl.TraverseAttr)
+	if !ok {
+		return
+	}
+	if n, exists := byAddr["source."+attr.Name]; exists {
+		if u := readStringAttr(n.Config, "url"); u != "" {
+			urls[u] = struct{}{}
+		}
+	}
+}
+
+func collectWorkerPlanSourceURL(tr hcl.Traversal, byAddr map[string]plan.NodeSpec, urls map[string]struct{}) {
+	if len(tr) < 2 {
+		return
+	}
+	attr, ok := tr[1].(hcl.TraverseAttr)
+	if !ok {
+		return
+	}
+	n, exists := byAddr[tr.RootName()+"."+attr.Name]
+	if !exists {
+		return
+	}
+	if u := workerPlanNodeSourceURL(n); u != "" {
+		urls[u] = struct{}{}
+	}
+}
+
+func workerPlanNodeSourceURL(node plan.NodeSpec) string {
+	if u := readStringAttr(node.Config, "source_url"); u != "" {
+		return u
+	}
+	if node.Kind == "dynamic_worker" && hasAttr(node.Config, "content") {
+		return readStringAttr(node.Config.GetAttr("content"), "source_url")
+	}
+	if node.Kind == "serialized_worker" && hasAttr(node.Config, "upstream") {
+		return readStringAttr(node.Config.GetAttr("upstream"), "url")
 	}
 	return ""
 }

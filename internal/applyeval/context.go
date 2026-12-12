@@ -170,7 +170,25 @@ func BuildEvalContext(planned *plan.Plan, state RuntimeState, opts ...EvalOption
 		return nil, fmt.Errorf("applyeval: plan is nil")
 	}
 	cfg := resolveEvalOptions(planned, opts)
+	vars := buildEvalVariables(planned)
 
+	byKind := make(map[string]map[string]map[string]cty.Value)
+	indexedByKind := make(map[string]map[string]map[string]map[string]cty.Value)
+	completedNodes := collectPlanRuntimeValues(planned, state, byKind, indexedByKind)
+
+	injectParentInheritedSingletons(planned, cfg.parentPlans, byKind)
+	publishKindValues(byKind, indexedByKind, vars)
+	ctx := &hcl.EvalContext{
+		Variables: vars,
+		Functions: config.Functions(cfg.baseDir),
+	}
+	if err := evaluateLocalsTopologically(ctx, planned, completedNodes); err != nil {
+		return nil, err
+	}
+	return ctx, nil
+}
+
+func buildEvalVariables(planned *plan.Plan) map[string]cty.Value {
 	vars := make(map[string]cty.Value)
 	for k, v := range planned.Context() {
 		if v != cty.NilVal {
@@ -188,74 +206,23 @@ func BuildEvalContext(planned *plan.Plan, state RuntimeState, opts ...EvalOption
 			"module": cty.StringVal(planned.Directory()),
 		})
 	}
+	return vars
+}
 
-	byKind := make(map[string]map[string]map[string]cty.Value)
-	indexedByKind := make(map[string]map[string]map[string]map[string]cty.Value)
+func collectPlanRuntimeValues(
+	planned *plan.Plan,
+	state RuntimeState,
+	byKind map[string]map[string]map[string]cty.Value,
+	indexedByKind map[string]map[string]map[string]map[string]cty.Value,
+) map[string]bool {
 	completedNodes := make(map[string]bool)
-
 	for _, node := range planned.Nodes() {
 		addr, ok := parseNodeAddress(node.Address)
 		if !ok {
 			continue
 		}
-		var val cty.Value
-		var completed bool
-		switch node.Kind {
-		case "source":
-			sState, ok := state.Sources[node.Address]
-			completed = ok
-			val = buildSourceValue(node, sState, ok)
-		case "preserve":
-			val = buildPreserveValue(node)
-			completed = true
-		case "sandbox":
-			val = buildSandboxValue(node)
-			completed = true
-		case "harness":
-			val = buildHarnessValue(node)
-			completed = true
-		case "model_provider":
-			val = buildModelProviderValue(node)
-			completed = true
-		case "mcp_server":
-			val = buildMCPServerValue(node)
-			completed = true
-		case "go_tool":
-			val = buildGoToolValue(node)
-			completed = true
-		case "external_tool":
-			val = buildExternalToolValue(node)
-			completed = true
-		case "worker":
-			wRes, ok := state.Workers[node.Address]
-			completed = ok
-			val = buildWorkerValue(node, wRes, ok)
-		case "dynamic_worker":
-			dRes, ok := state.DynamicWorkers[node.Address]
-			completed = ok
-			val = buildDynamicWorkerValue(node, dRes, ok)
-		case "serialized_worker":
-			sRes, sOk := state.SerializedWorkers[node.Address]
-			completed = sOk && sRes.Completed
-			val = buildSerializedWorkerValue(node, sRes, completed)
-		case "merge":
-			mRes, ok := state.Merges[node.Address]
-			completed = ok
-			val = buildMergeValue(node, mRes, ok)
-		case "module":
-			modRes, ok := state.Modules[node.Address]
-			completed = ok
-			val = buildModuleValue(node, modRes, ok)
-		case "action":
-			val = buildActionValue(node)
-			completed = true
-		case "trap":
-			val = buildTrapValue(node)
-			completed = true
-		case "arbitrator":
-			val = buildArbitratorValue(node)
-			completed = true
-		default:
+		val, completed, ok := nodeRuntimeValue(node, state)
+		if !ok {
 			continue
 		}
 		if completed {
@@ -263,9 +230,60 @@ func BuildEvalContext(planned *plan.Plan, state RuntimeState, opts ...EvalOption
 		}
 		insertBlockValue(byKind, indexedByKind, addr, val)
 	}
+	return completedNodes
+}
 
-	injectParentInheritedSingletons(planned, cfg.parentPlans, byKind)
+func nodeRuntimeValue(node plan.NodeSpec, state RuntimeState) (cty.Value, bool, bool) {
+	switch node.Kind {
+	case "source":
+		sState, ok := state.Sources[node.Address]
+		return buildSourceValue(node, sState, ok), ok, true
+	case "preserve":
+		return buildPreserveValue(node), true, true
+	case "sandbox":
+		return buildSandboxValue(node), true, true
+	case "harness":
+		return buildHarnessValue(node), true, true
+	case "model_provider":
+		return buildModelProviderValue(node), true, true
+	case "mcp_server":
+		return buildMCPServerValue(node), true, true
+	case "go_tool":
+		return buildGoToolValue(node), true, true
+	case "external_tool":
+		return buildExternalToolValue(node), true, true
+	case "worker":
+		wRes, ok := state.Workers[node.Address]
+		return buildWorkerValue(node, wRes, ok), ok, true
+	case "dynamic_worker":
+		dRes, ok := state.DynamicWorkers[node.Address]
+		return buildDynamicWorkerValue(node, dRes, ok), ok, true
+	case "serialized_worker":
+		sRes, sOk := state.SerializedWorkers[node.Address]
+		completed := sOk && sRes.Completed
+		return buildSerializedWorkerValue(node, sRes, completed), completed, true
+	case "merge":
+		mRes, ok := state.Merges[node.Address]
+		return buildMergeValue(node, mRes, ok), ok, true
+	case "module":
+		modRes, ok := state.Modules[node.Address]
+		return buildModuleValue(node, modRes, ok), ok, true
+	case "action":
+		return buildActionValue(node), true, true
+	case "trap":
+		return buildTrapValue(node), true, true
+	case "arbitrator":
+		return buildArbitratorValue(node), true, true
+	default:
+		return cty.NilVal, false, false
+	}
+}
 
+func publishKindValues(
+	byKind map[string]map[string]map[string]cty.Value,
+	indexedByKind map[string]map[string]map[string]map[string]cty.Value,
+	vars map[string]cty.Value,
+) {
 	for _, kind := range []string{
 		"source", "preserve", "sandbox", "harness", "model_provider",
 		"mcp_server", "go_tool", "external_tool", "worker", "dynamic_worker",
@@ -279,16 +297,6 @@ func BuildEvalContext(planned *plan.Plan, state RuntimeState, opts ...EvalOption
 			vars[kind] = cty.ObjectVal(merged)
 		}
 	}
-
-	ctx := &hcl.EvalContext{
-		Variables: vars,
-		Functions: config.Functions(cfg.baseDir),
-	}
-
-	if err := evaluateLocalsTopologically(ctx, planned, completedNodes); err != nil {
-		return nil, err
-	}
-	return ctx, nil
 }
 
 // buildArbitratorValue publishes the planned arbitrator snapshot under its
@@ -444,6 +452,12 @@ func mergeKindValues(
 	return out
 }
 
+type inheritedSingletonEntry struct {
+	status int // 0=none, 1=unique, 2=ambiguous
+	name   string
+	val    cty.Value
+}
+
 func injectParentInheritedSingletons(
 	planned *plan.Plan,
 	parentPlans []*plan.Plan,
@@ -452,6 +466,12 @@ func injectParentInheritedSingletons(
 	if len(parentPlans) == 0 {
 		return
 	}
+	localCounts := countLocalSingletons(planned)
+	inherited := collectInheritedSingletons(parentPlans)
+	applyInheritedSingletons(byKind, localCounts, inherited)
+}
+
+func countLocalSingletons(planned *plan.Plan) map[string]int {
 	localCounts := map[string]int{}
 	for _, node := range planned.Nodes() {
 		switch node.Kind {
@@ -459,55 +479,72 @@ func injectParentInheritedSingletons(
 			localCounts[node.Kind]++
 		}
 	}
+	return localCounts
+}
 
-	type inheritedEntry struct {
-		status int // 0=none, 1=unique, 2=ambiguous
-		name   string
-		val    cty.Value
-	}
+func collectInheritedSingletons(parentPlans []*plan.Plan) map[string]inheritedSingletonEntry {
 	dims := []string{"sandbox", "harness", "model_provider"}
-	inherited := make(map[string]inheritedEntry, len(dims))
-
+	inherited := make(map[string]inheritedSingletonEntry, len(dims))
 	for _, p := range parentPlans {
 		if p == nil {
 			continue
 		}
-		grouped := map[string][]plan.NodeSpec{}
-		for _, n := range p.Nodes() {
-			switch n.Kind {
-			case "sandbox", "harness", "model_provider":
-				grouped[n.Kind] = append(grouped[n.Kind], n)
-			}
-		}
+		grouped := groupSingletonNodes(p)
 		for _, dim := range dims {
-			nodes := grouped[dim]
-			switch len(nodes) {
-			case 0:
-				// Preserve inherited singleton from outer ancestor.
-			case 1:
-				n := nodes[0]
-				addr, ok := parseNodeAddress(n.Address)
-				if !ok || addr.hasKey || addr.name == "" {
-					inherited[dim] = inheritedEntry{status: 2}
-					continue
-				}
-				var val cty.Value
-				switch dim {
-				case "sandbox":
-					val = buildSandboxValue(n)
-				case "harness":
-					val = buildHarnessValue(n)
-				case "model_provider":
-					val = buildModelProviderValue(n)
-				}
-				inherited[dim] = inheritedEntry{status: 1, name: addr.name, val: val}
-			default:
-				inherited[dim] = inheritedEntry{status: 2}
+			if entry, set := resolveInheritedDimension(dim, grouped[dim]); set {
+				inherited[dim] = entry
 			}
 		}
 	}
+	return inherited
+}
 
-	for _, dim := range dims {
+func groupSingletonNodes(planned *plan.Plan) map[string][]plan.NodeSpec {
+	grouped := map[string][]plan.NodeSpec{}
+	for _, n := range planned.Nodes() {
+		switch n.Kind {
+		case "sandbox", "harness", "model_provider":
+			grouped[n.Kind] = append(grouped[n.Kind], n)
+		}
+	}
+	return grouped
+}
+
+func resolveInheritedDimension(dim string, nodes []plan.NodeSpec) (inheritedSingletonEntry, bool) {
+	switch len(nodes) {
+	case 0:
+		return inheritedSingletonEntry{}, false
+	case 1:
+		n := nodes[0]
+		addr, ok := parseNodeAddress(n.Address)
+		if !ok || addr.hasKey || addr.name == "" {
+			return inheritedSingletonEntry{status: 2}, true
+		}
+		return inheritedSingletonEntry{status: 1, name: addr.name, val: singletonNodeValue(dim, n)}, true
+	default:
+		return inheritedSingletonEntry{status: 2}, true
+	}
+}
+
+func singletonNodeValue(dim string, node plan.NodeSpec) cty.Value {
+	switch dim {
+	case "sandbox":
+		return buildSandboxValue(node)
+	case "harness":
+		return buildHarnessValue(node)
+	case "model_provider":
+		return buildModelProviderValue(node)
+	default:
+		return cty.NilVal
+	}
+}
+
+func applyInheritedSingletons(
+	byKind map[string]map[string]map[string]cty.Value,
+	localCounts map[string]int,
+	inherited map[string]inheritedSingletonEntry,
+) {
+	for _, dim := range []string{"sandbox", "harness", "model_provider"} {
 		if localCounts[dim] != 0 {
 			continue
 		}
@@ -1273,71 +1310,94 @@ func evaluateLocalsTopologically(ctx *hcl.EvalContext, planned *plan.Plan, compl
 	if len(localExprs) == 0 {
 		return nil
 	}
-
-	localMap := map[string]cty.Value{}
-	if existing, ok := ctx.Variables["local"]; ok && existing != cty.NilVal {
-		unmarked, _ := existing.UnmarkDeep()
-		if !unmarked.IsNull() && unmarked.IsKnown() && (unmarked.Type().IsObjectType() || unmarked.Type().IsMapType()) {
-			localMap = existing.AsValueMap()
-		}
+	localMap := initialLocalValues(ctx)
+	parsed, deps, err := parseLocalExpressions(localExprs)
+	if err != nil {
+		return err
 	}
-
-	parsed := make(map[string]hcl.Expression, len(localExprs))
-	deps := make(map[string][]string, len(localExprs))
-	for name, raw := range localExprs {
-		expr, diags := hclsyntax.ParseExpression([]byte(raw), "local."+name, hcl.InitialPos)
-		if diags.HasErrors() {
-			return fmt.Errorf("parse local.%s: %w", name, diags)
-		}
-		parsed[name] = expr
-		var localDeps []string
-		seen := make(map[string]struct{})
-		for _, tr := range expr.Variables() {
-			if tr.RootName() == "local" && len(tr) >= 2 {
-				if attr, ok := tr[1].(hcl.TraverseAttr); ok {
-					if _, exists := localExprs[attr.Name]; exists {
-						if _, dup := seen[attr.Name]; !dup {
-							seen[attr.Name] = struct{}{}
-							localDeps = append(localDeps, attr.Name)
-						}
-					}
-				}
-			}
-		}
-		sort.Strings(localDeps)
-		deps[name] = localDeps
-	}
-
 	order, err := topoSortLocals(localExprs, deps)
 	if err != nil {
 		return err
 	}
-
 	for _, name := range order {
-		if len(localMap) == 0 {
-			ctx.Variables["local"] = cty.EmptyObjectVal
-		} else {
-			ctx.Variables["local"] = cty.ObjectVal(localMap)
-		}
+		setLocalValues(ctx, localMap)
 		expr := parsed[name]
 		val, diags := expr.Value(ctx)
 		if diags.HasErrors() {
-			if hasUncompletedNodeDependency(expr, parsed, completedNodes, map[string]bool{}) {
-				if _, hasPlanVal := localMap[name]; hasPlanVal {
-					continue
-				}
+			if shouldSkipUncompletedLocal(name, expr, parsed, completedNodes, localMap) {
+				continue
 			}
 			return fmt.Errorf("evaluate local.%s: %w", name, diags)
 		}
 		localMap[name] = val
 	}
+	setLocalValues(ctx, localMap)
+	return nil
+}
 
+func initialLocalValues(ctx *hcl.EvalContext) map[string]cty.Value {
+	existing, ok := ctx.Variables["local"]
+	if !ok || existing == cty.NilVal {
+		return map[string]cty.Value{}
+	}
+	unmarked, _ := existing.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.IsKnown() || (!unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType()) {
+		return map[string]cty.Value{}
+	}
+	return existing.AsValueMap()
+}
+
+func parseLocalExpressions(localExprs map[string]string) (map[string]hcl.Expression, map[string][]string, error) {
+	parsed := make(map[string]hcl.Expression, len(localExprs))
+	deps := make(map[string][]string, len(localExprs))
+	for name, raw := range localExprs {
+		expr, diags := hclsyntax.ParseExpression([]byte(raw), "local."+name, hcl.InitialPos)
+		if diags.HasErrors() {
+			return nil, nil, fmt.Errorf("parse local.%s: %w", name, diags)
+		}
+		parsed[name] = expr
+		deps[name] = localExpressionDeps(expr, localExprs)
+	}
+	return parsed, deps, nil
+}
+
+func localExpressionDeps(expr hcl.Expression, localExprs map[string]string) []string {
+	var localDeps []string
+	seen := make(map[string]struct{})
+	for _, tr := range expr.Variables() {
+		if tr.RootName() != "local" || len(tr) < 2 {
+			continue
+		}
+		attr, ok := tr[1].(hcl.TraverseAttr)
+		if !ok {
+			continue
+		}
+		if _, exists := localExprs[attr.Name]; !exists {
+			continue
+		}
+		if _, dup := seen[attr.Name]; !dup {
+			seen[attr.Name] = struct{}{}
+			localDeps = append(localDeps, attr.Name)
+		}
+	}
+	sort.Strings(localDeps)
+	return localDeps
+}
+
+func setLocalValues(ctx *hcl.EvalContext, localMap map[string]cty.Value) {
 	if len(localMap) == 0 {
 		ctx.Variables["local"] = cty.EmptyObjectVal
-	} else {
-		ctx.Variables["local"] = cty.ObjectVal(localMap)
+		return
 	}
-	return nil
+	ctx.Variables["local"] = cty.ObjectVal(localMap)
+}
+
+func shouldSkipUncompletedLocal(name string, expr hcl.Expression, parsed map[string]hcl.Expression, completedNodes map[string]bool, localMap map[string]cty.Value) bool {
+	if !hasUncompletedNodeDependency(expr, parsed, completedNodes, map[string]bool{}) {
+		return false
+	}
+	_, hasPlanVal := localMap[name]
+	return hasPlanVal
 }
 
 func topoSortLocals(localExprs map[string]string, deps map[string][]string) ([]string, error) {
@@ -1385,43 +1445,59 @@ func hasUncompletedNodeDependency(
 		return false
 	}
 	for _, tr := range expr.Variables() {
-		root := tr.RootName()
-		switch root {
+		switch tr.RootName() {
 		case "local":
-			if len(tr) >= 2 {
-				if attr, ok := tr[1].(hcl.TraverseAttr); ok && !visitedLocals[attr.Name] {
-					visitedLocals[attr.Name] = true
-					if subExpr, ok := localExprs[attr.Name]; ok {
-						if hasUncompletedNodeDependency(subExpr, localExprs, completedNodes, visitedLocals) {
-							return true
-						}
-					}
-				}
+			if hasUncompletedLocalDependency(tr, localExprs, completedNodes, visitedLocals) {
+				return true
 			}
 		case "source", "worker", "dynamic_worker", "serialized_worker", "merge", "module":
-			if len(tr) >= 2 {
-				if attr, ok := tr[1].(hcl.TraverseAttr); ok {
-					addr := root + "." + attr.Name
-					if len(tr) >= 3 {
-						if idx, ok := tr[2].(hcl.TraverseIndex); ok {
-							k, _ := idx.Key.UnmarkDeep()
-							if k.IsKnown() && !k.IsNull() && k.Type().Equals(cty.String) {
-								indexedAddr := addr + "[" + k.AsString() + "]"
-								if !completedNodes[indexedAddr] {
-									return true
-								}
-								continue
-							}
-						}
-					}
-					if !completedNodes[addr] {
-						return true
-					}
-				}
+			if hasUncompletedNodeTraversal(tr, completedNodes) {
+				return true
 			}
 		}
 	}
 	return false
+}
+
+func hasUncompletedLocalDependency(
+	tr hcl.Traversal,
+	localExprs map[string]hcl.Expression,
+	completedNodes map[string]bool,
+	visitedLocals map[string]bool,
+) bool {
+	if len(tr) < 2 {
+		return false
+	}
+	attr, ok := tr[1].(hcl.TraverseAttr)
+	if !ok || visitedLocals[attr.Name] {
+		return false
+	}
+	visitedLocals[attr.Name] = true
+	subExpr, ok := localExprs[attr.Name]
+	if !ok {
+		return false
+	}
+	return hasUncompletedNodeDependency(subExpr, localExprs, completedNodes, visitedLocals)
+}
+
+func hasUncompletedNodeTraversal(tr hcl.Traversal, completedNodes map[string]bool) bool {
+	if len(tr) < 2 {
+		return false
+	}
+	attr, ok := tr[1].(hcl.TraverseAttr)
+	if !ok {
+		return false
+	}
+	addr := tr.RootName() + "." + attr.Name
+	if len(tr) >= 3 {
+		if idx, ok := tr[2].(hcl.TraverseIndex); ok {
+			k, _ := idx.Key.UnmarkDeep()
+			if k.IsKnown() && !k.IsNull() && k.Type().Equals(cty.String) {
+				return !completedNodes[addr+"["+k.AsString()+"]"]
+			}
+		}
+	}
+	return !completedNodes[addr]
 }
 
 func decodeRetryOverrideFromPlanConfig(val cty.Value) provider.RetryOverride {

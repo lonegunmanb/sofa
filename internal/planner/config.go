@@ -581,23 +581,33 @@ func (c *SofaConfig) evalKnownHclStringAttr(
 		unmarked, _ = val.UnmarkDeep()
 	}
 	if diags.HasErrors() || unmarked.IsNull() || !unmarked.IsWhollyKnown() {
-		if traversal, tDiags := hcl.AbsTraversalForExpr(attr.Expr); !tDiags.HasErrors() && len(traversal) == 3 && traversal.RootName() == "source" {
-			if srcName, ok := traversal[1].(hcl.TraverseAttr); ok {
-				if fieldAttr, ok := traversal[2].(hcl.TraverseAttr); ok && (fieldAttr.Name == "url" || fieldAttr.Name == "branch") {
-					for _, s := range golden.Blocks[*sourcespec.SourceBlock](c) {
-						if s.Name() == srcName.Name {
-							return c.evalKnownHclStringAttr(s.HclBlock(), fieldAttr.Name, ctx, depth+1)
-						}
-					}
-				}
-			}
-		}
-		return "", false
+		return c.resolveKnownSourceField(attr, ctx, depth)
 	}
 	if !unmarked.Type().Equals(cty.String) {
 		return "", false
 	}
 	return unmarked.AsString(), true
+}
+
+func (c *SofaConfig) resolveKnownSourceField(attr *golden.HclAttribute, ctx *hcl.EvalContext, depth int) (string, bool) {
+	traversal, tDiags := hcl.AbsTraversalForExpr(attr.Expr)
+	if tDiags.HasErrors() || len(traversal) != 3 || traversal.RootName() != "source" {
+		return "", false
+	}
+	srcName, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return "", false
+	}
+	fieldAttr, ok := traversal[2].(hcl.TraverseAttr)
+	if !ok || (fieldAttr.Name != "url" && fieldAttr.Name != "branch") {
+		return "", false
+	}
+	for _, s := range golden.Blocks[*sourcespec.SourceBlock](c) {
+		if s.Name() == srcName.Name {
+			return c.evalKnownHclStringAttr(s.HclBlock(), fieldAttr.Name, ctx, depth+1)
+		}
+	}
+	return "", false
 }
 
 func (c *SofaConfig) ResolveLocalExpr(name string) (hcl.Expression, bool) {

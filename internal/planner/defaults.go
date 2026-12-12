@@ -108,6 +108,12 @@ func (d RootDefaults) ResolveDefaultModelProvider(consumerAddr string) (*string,
 	}
 }
 
+type omittedPreserve struct {
+	name         string
+	blockIndex   int
+	upstreamExpr hcl.Expression
+}
+
 func applyModuleDefaults(
 	blocks []*golden.HclBlock,
 	modulePrefix string,
@@ -115,6 +121,34 @@ func applyModuleDefaults(
 	inherited InheritedSingletons,
 ) ([]*golden.HclBlock, InheritedSingletons, error) {
 	defaults := InspectRootDefaults(blocks)
+	usedInherited := resolveUsedInherited(defaults, inherited)
+
+	result := append([]*golden.HclBlock(nil), blocks...)
+	localSingletons, preserves := collectModuleDeclarations(blocks)
+	if err := applyPreserveURLOmissions(result, preserves, defaults, moduleLabel); err != nil {
+		return nil, InheritedSingletons{}, err
+	}
+
+	resolver := moduleDefaultResolver{
+		modulePrefix: modulePrefix,
+		moduleLabel:  moduleLabel,
+		local:        defaults,
+		inherited:    inherited,
+	}
+	for index, block := range result {
+		if block == nil || len(block.Labels) != 2 {
+			continue
+		}
+		updated, err := injectBlockModuleDefaults(block, resolver, defaults, localSingletons)
+		if err != nil {
+			return nil, InheritedSingletons{}, err
+		}
+		result[index] = updated
+	}
+	return result, usedInherited, nil
+}
+
+func resolveUsedInherited(defaults RootDefaults, inherited InheritedSingletons) InheritedSingletons {
 	var usedInherited InheritedSingletons
 	if len(defaults.Sandboxes) == 0 && inherited.Sandbox.Status == SingletonUnique {
 		usedInherited.Sandbox = inherited.Sandbox
@@ -125,16 +159,12 @@ func applyModuleDefaults(
 	if len(defaults.ModelProviders) == 0 && inherited.ModelProvider.Status == SingletonUnique {
 		usedInherited.ModelProvider = inherited.ModelProvider
 	}
+	return usedInherited
+}
 
-	result := append([]*golden.HclBlock(nil), blocks...)
-	type omittedPreserve struct {
-		name         string
-		blockIndex   int
-		upstreamExpr hcl.Expression
-	}
-	var preserves []omittedPreserve
+func collectModuleDeclarations(blocks []*golden.HclBlock) (map[string]*golden.HclBlock, []omittedPreserve) {
 	localSingletons := map[string]*golden.HclBlock{}
-
+	var preserves []omittedPreserve
 	for index, block := range blocks {
 		if block == nil || len(block.Labels) != 2 || block.Labels[0] != "" {
 			continue
@@ -143,113 +173,90 @@ func applyModuleDefaults(
 		case "sandbox", "harness", "model_provider":
 			localSingletons[block.Type+"."+block.Labels[1]] = block
 		case "preserve":
-			if _, explicitURL := block.Body.Attributes["url"]; !explicitURL {
-				omitted := omittedPreserve{
-					name:       block.Labels[1],
-					blockIndex: index,
-				}
-				if upstreamAttr, hasUpstream := block.Body.Attributes["upstream"]; hasUpstream {
-					omitted.upstreamExpr = upstreamAttr.Expr
-				}
-				preserves = append(preserves, omitted)
-			}
-		}
-	}
-	if len(preserves) > 0 {
-		var branchOnly []omittedPreserve
-		for _, preserve := range preserves {
-			if preserve.upstreamExpr == nil {
-				branchOnly = append(branchOnly, preserve)
+			if _, explicitURL := block.Body.Attributes["url"]; explicitURL {
 				continue
 			}
-			original := blocks[preserve.blockIndex]
-			if traversal, ok := upstreamURLTraversal(preserve.upstreamExpr, original.TypeRange); ok {
-				result[preserve.blockIndex] = cloneBlockWithTraversalAttribute(original, "url", traversal)
+			omitted := omittedPreserve{name: block.Labels[1], blockIndex: index}
+			if upstreamAttr, hasUpstream := block.Body.Attributes["upstream"]; hasUpstream {
+				omitted.upstreamExpr = upstreamAttr.Expr
 			}
-		}
-		if len(branchOnly) > 0 {
-			switch len(defaults.Sources) {
-			case 0:
-				return nil, InheritedSingletons{}, fmt.Errorf(
-					"preserve %q omits url, but no source block is declared in %s",
-					branchOnly[0].name,
-					moduleLabel,
-				)
-			case 1:
-			default:
-				return nil, InheritedSingletons{}, fmt.Errorf(
-					"preserve %q omits url, but multiple source blocks are declared in %s (%s); set url explicitly",
-					branchOnly[0].name,
-					moduleLabel,
-					strings.Join(defaults.Sources, ", "),
-				)
-			}
-			sourceName := defaults.Sources[0]
-			for _, preserve := range branchOnly {
-				original := blocks[preserve.blockIndex]
-				traversal := hcl.Traversal{
-					hcl.TraverseRoot{Name: "source", SrcRange: original.TypeRange},
-					hcl.TraverseAttr{Name: sourceName, SrcRange: original.TypeRange},
-					hcl.TraverseAttr{Name: "url", SrcRange: original.TypeRange},
-				}
-				result[preserve.blockIndex] = cloneBlockWithTraversalAttribute(original, "url", traversal)
-			}
+			preserves = append(preserves, omitted)
 		}
 	}
+	return localSingletons, preserves
+}
 
-	resolver := moduleDefaultResolver{
-		modulePrefix: modulePrefix,
-		moduleLabel:  moduleLabel,
-		local:        defaults,
-		inherited:    inherited,
+func applyPreserveURLOmissions(result []*golden.HclBlock, preserves []omittedPreserve, defaults RootDefaults, moduleLabel string) error {
+	if len(preserves) == 0 {
+		return nil
 	}
-
-	for index, block := range result {
-		if block == nil || len(block.Labels) != 2 {
+	var branchOnly []omittedPreserve
+	for _, preserve := range preserves {
+		if preserve.upstreamExpr == nil {
+			branchOnly = append(branchOnly, preserve)
 			continue
 		}
-		switch block.Type {
-		case "worker":
-			worker, err := injectWorkerModuleDefaults(block, resolver)
-			if err != nil {
-				return nil, InheritedSingletons{}, err
-			}
-			result[index] = worker
-		case "dynamic_worker", "serialized_worker":
-			dynWorker, err := injectDynamicWorkerModuleDefaults(block, resolver)
-			if err != nil {
-				return nil, InheritedSingletons{}, err
-			}
-			result[index] = dynWorker
-		case "merge":
-			mergeBlock, err := injectMergeModuleDefaults(block, resolver)
-			if err != nil {
-				return nil, InheritedSingletons{}, err
-			}
-			result[index] = mergeBlock
-		case "action":
-			action, err := injectToolActionModuleDefaults(block, resolver)
-			if err != nil {
-				return nil, InheritedSingletons{}, err
-			}
-			result[index] = action
-		case "trap":
-			trap, err := injectTrapModuleDefaults(block, resolver)
-			if err != nil {
-				return nil, InheritedSingletons{}, err
-			}
-			result[index] = trap
-		case "arbitrator":
-			arbitrator, err := injectArbitratorModuleDefaults(block, resolver)
-			if err != nil {
-				return nil, InheritedSingletons{}, err
-			}
-			result[index] = arbitrator
-		case "module":
-			result[index] = injectModuleSingletonDeps(block, defaults, localSingletons)
+		original := result[preserve.blockIndex]
+		if traversal, ok := upstreamURLTraversal(preserve.upstreamExpr, original.TypeRange); ok {
+			result[preserve.blockIndex] = cloneBlockWithTraversalAttribute(original, "url", traversal)
 		}
 	}
-	return result, usedInherited, nil
+	if len(branchOnly) == 0 {
+		return nil
+	}
+	switch len(defaults.Sources) {
+	case 0:
+		return fmt.Errorf(
+			"preserve %q omits url, but no source block is declared in %s",
+			branchOnly[0].name,
+			moduleLabel,
+		)
+	case 1:
+	default:
+		return fmt.Errorf(
+			"preserve %q omits url, but multiple source blocks are declared in %s (%s); set url explicitly",
+			branchOnly[0].name,
+			moduleLabel,
+			strings.Join(defaults.Sources, ", "),
+		)
+	}
+	sourceName := defaults.Sources[0]
+	for _, preserve := range branchOnly {
+		original := result[preserve.blockIndex]
+		traversal := hcl.Traversal{
+			hcl.TraverseRoot{Name: "source", SrcRange: original.TypeRange},
+			hcl.TraverseAttr{Name: sourceName, SrcRange: original.TypeRange},
+			hcl.TraverseAttr{Name: "url", SrcRange: original.TypeRange},
+		}
+		result[preserve.blockIndex] = cloneBlockWithTraversalAttribute(original, "url", traversal)
+	}
+	return nil
+}
+
+func injectBlockModuleDefaults(
+	block *golden.HclBlock,
+	resolver moduleDefaultResolver,
+	defaults RootDefaults,
+	localSingletons map[string]*golden.HclBlock,
+) (*golden.HclBlock, error) {
+	switch block.Type {
+	case "worker":
+		return injectWorkerModuleDefaults(block, resolver)
+	case "dynamic_worker", "serialized_worker":
+		return injectDynamicWorkerModuleDefaults(block, resolver)
+	case "merge":
+		return injectMergeModuleDefaults(block, resolver)
+	case "action":
+		return injectToolActionModuleDefaults(block, resolver)
+	case "trap":
+		return injectTrapModuleDefaults(block, resolver)
+	case "arbitrator":
+		return injectArbitratorModuleDefaults(block, resolver)
+	case "module":
+		return injectModuleSingletonDeps(block, defaults, localSingletons), nil
+	default:
+		return block, nil
+	}
 }
 
 type moduleDefaultResolver struct {

@@ -54,11 +54,10 @@ func Init(ctx context.Context, sourceLocation, stateDirectory string, options In
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	state, err := filepath.Abs(stateDirectory)
+	state, err := resolveStateDirectory(stateDirectory)
 	if err != nil {
-		return fmt.Errorf("resolve sofa state directory: %w", err)
+		return err
 	}
-	state = filepath.Clean(state)
 
 	localSource := localConfigurationSource(sourceLocation)
 	source, sourceKey, cleanupSource, err := resolveConfigurationSource(ctx, sourceLocation, options.Fetch)
@@ -74,19 +73,9 @@ func Init(ctx context.Context, sourceLocation, stateDirectory string, options In
 		return fmt.Errorf("create sofa state directory: %w", err)
 	}
 
-	transaction := filepath.Join(state, transactionFileName)
-	interrupted, err := pathExists(transaction)
-	if err != nil {
-		return fmt.Errorf("inspect initialization transaction: %w", err)
-	}
-	sourceChanged, err := configurationSourceChanged(state, sourceKey)
+	transaction, effectiveUpgrade, err := beginInitialization(state, sourceKey, options.Upgrade)
 	if err != nil {
 		return err
-	}
-	effectiveUpgrade := options.Upgrade || sourceChanged || interrupted
-
-	if err = os.WriteFile(transaction, []byte("initializing\n"), 0o600); err != nil {
-		return fmt.Errorf("begin initialization transaction: %w", err)
 	}
 
 	temporary, err := os.MkdirTemp(state, ".sofa-config-")
@@ -110,28 +99,15 @@ func Init(ctx context.Context, sourceLocation, stateDirectory string, options In
 	}
 
 	initializedAt := time.Now().UTC()
-	encoded, err := json.MarshalIndent(marker{
-		FormatVersion: markerFormatVersion,
-		SourceKey:     sourceKey,
-		InitializedAt: initializedAt,
-	}, "", "  ")
-	if err != nil {
-		return fmt.Errorf("encode initialization marker: %w", err)
-	}
-	if err = os.WriteFile(filepath.Join(staging, markerFileName), append(encoded, '\n'), 0o600); err != nil {
-		return fmt.Errorf("write initialization marker: %w", err)
+	if err = writeInitializationMarker(staging, sourceKey, initializedAt); err != nil {
+		return err
 	}
 	if err = activateConfiguration(staging, filepath.Join(state, configDirectoryName)); err != nil {
 		return err
 	}
 
-	if _, err = harness.LockPlugins(ctx, state, harness.LockOptions{
-		Upgrade:             effectiveUpgrade,
-		ReleaseFetcher:      options.ReleaseFetcher,
-		AttestationVerifier: options.AttestationVerifier,
-		LookupEnv:           options.LookupEnv,
-	}); err != nil {
-		return fmt.Errorf("lock harness plugins: %w", err)
+	if err = lockProjectPlugins(ctx, state, effectiveUpgrade, options); err != nil {
+		return err
 	}
 
 	stateSource := sourceLocation
@@ -143,6 +119,58 @@ func Init(ctx context.Context, sourceLocation, stateDirectory string, options In
 		return fmt.Errorf("write initialized project state: %w", err)
 	}
 	return removeTransaction(transaction)
+}
+
+func resolveStateDirectory(stateDirectory string) (string, error) {
+	state, err := filepath.Abs(stateDirectory)
+	if err != nil {
+		return "", fmt.Errorf("resolve sofa state directory: %w", err)
+	}
+	return filepath.Clean(state), nil
+}
+
+func beginInitialization(state, sourceKey string, upgrade bool) (string, bool, error) {
+	transaction := filepath.Join(state, transactionFileName)
+	interrupted, err := pathExists(transaction)
+	if err != nil {
+		return "", false, fmt.Errorf("inspect initialization transaction: %w", err)
+	}
+	sourceChanged, err := configurationSourceChanged(state, sourceKey)
+	if err != nil {
+		return "", false, err
+	}
+	if err = os.WriteFile(transaction, []byte("initializing\n"), 0o600); err != nil {
+		return "", false, fmt.Errorf("begin initialization transaction: %w", err)
+	}
+	return transaction, upgrade || sourceChanged || interrupted, nil
+}
+
+func writeInitializationMarker(staging, sourceKey string, initializedAt time.Time) error {
+	encoded, err := json.MarshalIndent(marker{
+		FormatVersion: markerFormatVersion,
+		SourceKey:     sourceKey,
+		InitializedAt: initializedAt,
+	}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode initialization marker: %w", err)
+	}
+	if err = os.WriteFile(filepath.Join(staging, markerFileName), append(encoded, '\n'), 0o600); err != nil {
+		return fmt.Errorf("write initialization marker: %w", err)
+	}
+	return nil
+}
+
+func lockProjectPlugins(ctx context.Context, state string, upgrade bool, options InitOptions) error {
+	_, err := harness.LockPlugins(ctx, state, harness.LockOptions{
+		Upgrade:             upgrade,
+		ReleaseFetcher:      options.ReleaseFetcher,
+		AttestationVerifier: options.AttestationVerifier,
+		LookupEnv:           options.LookupEnv,
+	})
+	if err != nil {
+		return fmt.Errorf("lock harness plugins: %w", err)
+	}
+	return nil
 }
 
 // Open validates stateDirectory and returns its active config and modules directories.

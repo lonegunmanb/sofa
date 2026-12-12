@@ -76,27 +76,13 @@ type mergedBody struct {
 func ApplyHCLOverride(req ApplyHCLOverrideRequest) ApplyHCLOverrideResult {
 	result := ApplyHCLOverrideResult{}
 	kind := resolveNodeKind(req.Kind, req.NodeAddr)
-	switch kind {
-	case "worker", "dynamic_worker", "merge":
-	default:
-		result.Diagnostics = append(result.Diagnostics, Diagnostic{
-			NodeAddr: req.NodeAddr,
-			Summary:  "unsupported node kind for HCL override",
-			Detail:   fmt.Sprintf("kind %q is not editable through diverge; expected worker, dynamic_worker or merge", kind),
-		})
+	if diags := validateOverrideKind(req.NodeAddr, kind); len(diags) > 0 {
+		result.Diagnostics = diags
 		return result
 	}
-
-	mode := req.Mode
-	if mode == "" {
-		mode = OverrideModeMerge
-	}
-	if mode != OverrideModeMerge && mode != OverrideModeReplace {
-		result.Diagnostics = append(result.Diagnostics, Diagnostic{
-			NodeAddr: req.NodeAddr,
-			Summary:  "unsupported override mode",
-			Detail:   fmt.Sprintf("mode %q is not %q or %q", mode, OverrideModeMerge, OverrideModeReplace),
-		})
+	mode, diags := resolveOverrideMode(req.NodeAddr, req.Mode)
+	if len(diags) > 0 {
+		result.Diagnostics = append(result.Diagnostics, diags...)
 		return result
 	}
 
@@ -112,49 +98,20 @@ func ApplyHCLOverride(req ApplyHCLOverrideRequest) ApplyHCLOverrideResult {
 		merged = combineBodies(originalBody, nil, mode)
 	}
 
-	selfValue := cty.NilVal
-	var originalWorker *workerspec.Config
-	var originalItems []workerspec.NamedWorkerItem
-	var originalMerge *mergespec.Config
-	if req.OriginalHCL != "" && strings.TrimSpace(req.OriginalHCL) != "" {
-		baseCtx := contextWithInherited(req.EvalCtx, req.Inherited)
-		if req.Self != cty.NilVal {
-			baseCtx = contextWithSelf(baseCtx, req.Self)
-		}
-		worker, items, mergeCfg, diags := decodeNodeHCL(req, kind, name, req.OriginalHCL, baseCtx)
-		result.Diagnostics = append(result.Diagnostics, diags...)
-		if hasDiagnostics(diags) {
-			return result
-		}
-		originalWorker, originalItems, originalMerge = worker, items, mergeCfg
-		selfValue = buildSelfValue(kind, req.ShortName, worker, items, mergeCfg, req.Self)
+	selfValue, originalWorker, originalItems, originalMerge, decodeDiags := prepareOriginalNode(req, kind, name)
+	result.Diagnostics = append(result.Diagnostics, decodeDiags...)
+	if hasDiagnostics(decodeDiags) {
+		return result
 	}
 
-	var overrideBody *parsedBody
-	overrideOffset := 0
-	if strings.TrimSpace(req.Override) != "" && !hasDiagnostics(result.Diagnostics) {
-		wrapped, offset, wrapDiags := WrapInlineBodyIfNeeded(req.NodeAddr, kind, name, req.Override)
-		result.Diagnostics = append(result.Diagnostics, wrapDiags...)
-		if hasDiagnostics(wrapDiags) {
-			return result
-		}
-
-		overrideOffset = offset
-		var parseDiags []Diagnostic
-		overrideBody, parseDiags = parseOverrideBody(wrapped, offset, req.NodeAddr, kind, name, req.Override)
-		result.Diagnostics = append(result.Diagnostics, parseDiags...)
-		if hasDiagnostics(parseDiags) {
-			return result
-		}
-
-		guardDiags := overrideGuards(req, kind, name, wrapped, offset, overrideBody, originalBody, originalWorker, originalItems, originalMerge)
-		result.Diagnostics = append(result.Diagnostics, guardDiags...)
-		selfDiags := validateSelfReferences(overrideBody, req.NodeAddr, offset)
-		result.Diagnostics = append(result.Diagnostics, selfDiags...)
-		if hasDiagnostics(result.Diagnostics) {
-			return result
-		}
-
+	overrideBody, overrideOffset, overrideDiags := prepareOverrideBody(
+		req, kind, name, originalBody, originalWorker, originalItems, originalMerge,
+	)
+	result.Diagnostics = append(result.Diagnostics, overrideDiags...)
+	if hasDiagnostics(overrideDiags) {
+		return result
+	}
+	if overrideBody != nil {
 		merged = combineBodies(originalBody, overrideBody, mode)
 	}
 
@@ -165,9 +122,9 @@ func ApplyHCLOverride(req ApplyHCLOverrideRequest) ApplyHCLOverrideResult {
 	if selfValue != cty.NilVal {
 		evalCtx = contextWithSelf(evalCtx, selfValue)
 	}
-	worker, items, mergeCfg, diags := decodeNodeHCL(req, kind, name, mergedHCL, evalCtx)
-	result.Diagnostics = append(result.Diagnostics, diags...)
-	if !hasDiagnostics(diags) {
+	worker, items, mergeCfg, nodeDiags := decodeNodeHCL(req, kind, name, mergedHCL, evalCtx)
+	result.Diagnostics = append(result.Diagnostics, nodeDiags...)
+	if !hasDiagnostics(nodeDiags) {
 		contractDiags := contractGuards(req, name, overrideBody, overrideOffset, originalWorker, originalItems, originalMerge, worker, items, mergeCfg)
 		result.Diagnostics = append(result.Diagnostics, contractDiags...)
 	}
@@ -179,6 +136,80 @@ func ApplyHCLOverride(req ApplyHCLOverrideRequest) ApplyHCLOverrideResult {
 	result.DynamicWorkers = items
 	result.Merge = mergeCfg
 	return result
+}
+
+func validateOverrideKind(nodeAddr, kind string) []Diagnostic {
+	switch kind {
+	case "worker", "dynamic_worker", "merge":
+		return nil
+	default:
+		return []Diagnostic{{
+			NodeAddr: nodeAddr,
+			Summary:  "unsupported node kind for HCL override",
+			Detail:   fmt.Sprintf("kind %q is not editable through diverge; expected worker, dynamic_worker or merge", kind),
+		}}
+	}
+}
+
+func resolveOverrideMode(nodeAddr string, mode OverrideMode) (OverrideMode, []Diagnostic) {
+	if mode == "" {
+		mode = OverrideModeMerge
+	}
+	if mode == OverrideModeMerge || mode == OverrideModeReplace {
+		return mode, nil
+	}
+	return mode, []Diagnostic{{
+		NodeAddr: nodeAddr,
+		Summary:  "unsupported override mode",
+		Detail:   fmt.Sprintf("mode %q is not %q or %q", mode, OverrideModeMerge, OverrideModeReplace),
+	}}
+}
+
+func prepareOriginalNode(
+	req ApplyHCLOverrideRequest,
+	kind, name string,
+) (cty.Value, *workerspec.Config, []workerspec.NamedWorkerItem, *mergespec.Config, []Diagnostic) {
+	if req.OriginalHCL == "" || strings.TrimSpace(req.OriginalHCL) == "" {
+		return cty.NilVal, nil, nil, nil, nil
+	}
+	baseCtx := contextWithInherited(req.EvalCtx, req.Inherited)
+	if req.Self != cty.NilVal {
+		baseCtx = contextWithSelf(baseCtx, req.Self)
+	}
+	worker, items, mergeCfg, diags := decodeNodeHCL(req, kind, name, req.OriginalHCL, baseCtx)
+	if hasDiagnostics(diags) {
+		return cty.NilVal, nil, nil, nil, diags
+	}
+	selfValue := buildSelfValue(kind, req.ShortName, worker, items, mergeCfg, req.Self)
+	return selfValue, worker, items, mergeCfg, diags
+}
+
+func prepareOverrideBody(
+	req ApplyHCLOverrideRequest,
+	kind, name string,
+	originalBody *parsedBody,
+	originalWorker *workerspec.Config,
+	originalItems []workerspec.NamedWorkerItem,
+	originalMerge *mergespec.Config,
+) (*parsedBody, int, []Diagnostic) {
+	if strings.TrimSpace(req.Override) == "" {
+		return nil, 0, nil
+	}
+	wrapped, offset, wrapDiags := WrapInlineBodyIfNeeded(req.NodeAddr, kind, name, req.Override)
+	if hasDiagnostics(wrapDiags) {
+		return nil, offset, wrapDiags
+	}
+	overrideBody, parseDiags := parseOverrideBody(wrapped, offset, req.NodeAddr, kind, name, req.Override)
+	if hasDiagnostics(parseDiags) {
+		return nil, offset, parseDiags
+	}
+	guardDiags := overrideGuards(req, kind, name, wrapped, offset, overrideBody, originalBody, originalWorker, originalItems, originalMerge)
+	selfDiags := validateSelfReferences(overrideBody, req.NodeAddr, offset)
+	diags := append(guardDiags, selfDiags...)
+	if hasDiagnostics(diags) {
+		return nil, offset, diags
+	}
+	return overrideBody, offset, nil
 }
 
 func overrideShortName(req ApplyHCLOverrideRequest, kind string) string {
@@ -395,59 +426,80 @@ func sourceSlice(source string, rng hcl.Range) string {
 // combineBodies merges override into original: attributes override per-name, singleton
 // blocks merge per-attribute, repeated block groups are replaced as a whole.
 func combineBodies(original, override *parsedBody, mode OverrideMode) mergedBody {
-	merged := mergedBody{}
 	if mode == OverrideModeReplace {
-		if override != nil {
-			for _, attr := range override.attrs {
-				merged.attrs = append(merged.attrs, renderedAttr{name: attr.name, text: attr.text})
-			}
-			for _, block := range override.blocks {
-				merged.blocks = append(merged.blocks, renderedBlock{text: block.text})
-			}
-		}
+		return replacedBody(override)
+	}
+	merged := mergedBody{attrs: mergeBodyAttrs(original, override)}
+	if original == nil {
+		appendAllOverrideBlocks(&merged, override)
 		return merged
 	}
+	blocks, emitted := mergeOriginalBlocks(original, override)
+	merged.blocks = blocks
+	appendOverrideBlocks(&merged, override, emitted)
+	return merged
+}
 
+func replacedBody(override *parsedBody) mergedBody {
+	merged := mergedBody{}
+	if override == nil {
+		return merged
+	}
+	for _, attr := range override.attrs {
+		merged.attrs = append(merged.attrs, renderedAttr{name: attr.name, text: attr.text})
+	}
+	for _, block := range override.blocks {
+		merged.blocks = append(merged.blocks, renderedBlock{text: block.text})
+	}
+	return merged
+}
+
+func mergeBodyAttrs(original, override *parsedBody) []renderedAttr {
 	overrideAttrs := map[string]bodyAttr{}
 	if override != nil {
 		for _, attr := range override.attrs {
 			overrideAttrs[attr.name] = attr
 		}
 	}
+	var merged []renderedAttr
 	if original != nil {
 		for _, attr := range original.attrs {
 			if _, replaced := overrideAttrs[attr.name]; replaced {
 				continue
 			}
-			merged.attrs = append(merged.attrs, renderedAttr{name: attr.name, text: attr.text})
+			merged = append(merged, renderedAttr{name: attr.name, text: attr.text})
 		}
 	}
 	if override != nil {
 		for _, attr := range override.attrs {
-			merged.attrs = append(merged.attrs, renderedAttr{name: attr.name, text: attr.text})
+			merged = append(merged, renderedAttr{name: attr.name, text: attr.text})
 		}
 	}
+	return merged
+}
 
-	if original == nil {
-		if override != nil {
-			for _, block := range override.blocks {
-				merged.blocks = append(merged.blocks, renderedBlock{text: block.text})
-			}
-		}
-		return merged
+func appendAllOverrideBlocks(merged *mergedBody, override *parsedBody) {
+	if override == nil {
+		return
 	}
+	for _, block := range override.blocks {
+		merged.blocks = append(merged.blocks, renderedBlock{text: block.text})
+	}
+}
 
+func mergeOriginalBlocks(original, override *parsedBody) ([]renderedBlock, map[string]bool) {
 	overrideByType := map[string][]bodyBlock{}
 	if override != nil {
 		for _, block := range override.blocks {
 			overrideByType[block.typeName] = append(overrideByType[block.typeName], block)
 		}
 	}
+	var blocks []renderedBlock
 	emitted := map[string]bool{}
 	for _, block := range original.blocks {
 		replacements := overrideByType[block.typeName]
 		if len(replacements) == 0 {
-			merged.blocks = append(merged.blocks, renderedBlock{text: block.text})
+			blocks = append(blocks, renderedBlock{text: block.text})
 			continue
 		}
 		if _, singleton := mergeSingletonBlocks[block.typeName]; singleton {
@@ -455,42 +507,45 @@ func combineBodies(original, override *parsedBody, mode OverrideMode) mergedBody
 				continue
 			}
 			nested := combineBodies(block.body, replacements[0].body, OverrideModeMerge)
-			merged.blocks = append(merged.blocks, renderedBlock{text: renderBlockText(block.typeName, block.labels, nested)})
+			blocks = append(blocks, renderedBlock{text: renderBlockText(block.typeName, block.labels, nested)})
 			emitted[block.typeName] = true
 			continue
 		}
 		if _, labeled := mergeLabeledBlocks[block.typeName]; labeled {
 			replaced := matchingLabeledBlocks(replacements, block)
 			if len(replaced) > 0 {
-				merged.blocks = append(merged.blocks, renderedBlock{text: replaced[0].text})
+				blocks = append(blocks, renderedBlock{text: replaced[0].text})
 			} else {
-				merged.blocks = append(merged.blocks, renderedBlock{text: block.text})
+				blocks = append(blocks, renderedBlock{text: block.text})
 			}
 			emitted[labelKey(block)] = true
-			continue
 		}
 		// Repeated block groups are replaced atomically by the override group.
 	}
-	if override != nil {
-		for _, block := range override.blocks {
-			if _, singleton := mergeSingletonBlocks[block.typeName]; singleton {
-				if emitted[block.typeName] {
-					continue
-				}
-				merged.blocks = append(merged.blocks, renderedBlock{text: block.text})
-				emitted[block.typeName] = true
+	return blocks, emitted
+}
+
+func appendOverrideBlocks(merged *mergedBody, override *parsedBody, emitted map[string]bool) {
+	if override == nil {
+		return
+	}
+	for _, block := range override.blocks {
+		if _, singleton := mergeSingletonBlocks[block.typeName]; singleton {
+			if emitted[block.typeName] {
 				continue
 			}
-			if _, labeled := mergeLabeledBlocks[block.typeName]; labeled {
-				if emitted[labelKey(block)] {
-					continue
-				}
-				emitted[labelKey(block)] = true
-			}
 			merged.blocks = append(merged.blocks, renderedBlock{text: block.text})
+			emitted[block.typeName] = true
+			continue
 		}
+		if _, labeled := mergeLabeledBlocks[block.typeName]; labeled {
+			if emitted[labelKey(block)] {
+				continue
+			}
+			emitted[labelKey(block)] = true
+		}
+		merged.blocks = append(merged.blocks, renderedBlock{text: block.text})
 	}
-	return merged
 }
 
 func labelKey(block bodyBlock) string {
@@ -708,45 +763,58 @@ func decodeDiagnostic(nodeAddr string, err error) []Diagnostic {
 
 // overrideGuards rejects override mutations that break the frozen node contract.
 func overrideGuards(req ApplyHCLOverrideRequest, kind, shortName, wrapped string, offset int, override *parsedBody, originalBody *parsedBody, originalWorker *workerspec.Config, originalItems []workerspec.NamedWorkerItem, originalMerge *mergespec.Config) []Diagnostic {
-	var diags []Diagnostic
 	if override == nil {
-		return diags
+		return nil
 	}
 	attrs := map[string]bodyAttr{}
 	for _, attr := range override.attrs {
 		attrs[attr.name] = attr
 	}
+	var diags []Diagnostic
+	diags = append(diags, guardUpstreamReadOnly(req, attrs, wrapped, offset, originalBody)...)
+	diags = append(diags, guardImmutableAttributes(req.NodeAddr, attrs, offset)...)
+	diags = append(diags, guardTerminateToolID(req, attrs, offset, originalWorker)...)
+	return diags
+}
 
-	if attr, ok := attrs["upstream"]; ok {
-		readOnly := req.Mode != OverrideModeReplace
-		if !readOnly {
-			originalText := ""
-			if originalBody != nil {
-				for _, original := range originalBody.attrs {
-					if original.name == "upstream" {
-						originalText = strings.TrimSpace(original.text)
-					}
+func guardUpstreamReadOnly(req ApplyHCLOverrideRequest, attrs map[string]bodyAttr, wrapped string, offset int, originalBody *parsedBody) []Diagnostic {
+	attr, ok := attrs["upstream"]
+	if !ok {
+		return nil
+	}
+	readOnly := req.Mode != OverrideModeReplace
+	if !readOnly {
+		originalText := ""
+		if originalBody != nil {
+			for _, original := range originalBody.attrs {
+				if original.name == "upstream" {
+					originalText = strings.TrimSpace(original.text)
 				}
 			}
-			readOnly = originalText != "" && strings.TrimSpace(attr.text) != originalText
 		}
-		if readOnly {
-			line, column, found := firstMentionPosition(wrapped, "upstream")
-			if !found {
-				line, column = attr.line, attr.col
-			}
-			diags = append(diags, Diagnostic{
-				NodeAddr: req.NodeAddr,
-				Summary:  "upstream is read-only",
-				Detail:   "an override cannot change upstream; branch the node with `sofa diverge` instead",
-				Line:     adjustLine(line, offset),
-				Column:   column,
-			})
-		}
+		readOnly = originalText != "" && strings.TrimSpace(attr.text) != originalText
 	}
+	if !readOnly {
+		return nil
+	}
+	line, column, found := firstMentionPosition(wrapped, "upstream")
+	if !found {
+		line, column = attr.line, attr.col
+	}
+	return []Diagnostic{{
+		NodeAddr: req.NodeAddr,
+		Summary:  "upstream is read-only",
+		Detail:   "an override cannot change upstream; branch the node with `sofa diverge` instead",
+		Line:     adjustLine(line, offset),
+		Column:   column,
+	}}
+}
+
+func guardImmutableAttributes(nodeAddr string, attrs map[string]bodyAttr, offset int) []Diagnostic {
+	var diags []Diagnostic
 	if attr, ok := attrs["depends_on"]; ok {
 		diags = append(diags, Diagnostic{
-			NodeAddr: req.NodeAddr,
+			NodeAddr: nodeAddr,
 			Summary:  "depends_on is read-only",
 			Detail:   "depends_on is owned by the module DAG and cannot be overridden",
 			Line:     adjustLine(attr.line, offset),
@@ -755,7 +823,7 @@ func overrideGuards(req ApplyHCLOverrideRequest, kind, shortName, wrapped string
 	}
 	if attr, ok := attrs["for_each"]; ok {
 		diags = append(diags, Diagnostic{
-			NodeAddr: req.NodeAddr,
+			NodeAddr: nodeAddr,
 			Summary:  "for_each is not allowed on a node override",
 			Detail:   "edit the dynamic_worker block to change shards; a single node override cannot add for_each",
 			Line:     adjustLine(attr.line, offset),
@@ -764,31 +832,37 @@ func overrideGuards(req ApplyHCLOverrideRequest, kind, shortName, wrapped string
 	}
 	if attr, ok := attrs["self"]; ok {
 		diags = append(diags, Diagnostic{
-			NodeAddr: req.NodeAddr,
+			NodeAddr: nodeAddr,
 			Summary:  "self is read-only",
 			Detail:   "`self` is an immutable snapshot of the node being overridden and cannot be assigned",
 			Line:     adjustLine(attr.line, offset),
 			Column:   attr.col,
 		})
 	}
-	if attr, ok := attrs["terminate_tool_id"]; ok && originalWorker != nil {
-		locked := originalWorker.TerminateToolID
-		value, valueDiags := attr.expr.Value(req.EvalCtx)
-		changed := valueDiags.HasErrors() || !value.IsKnown() || value.IsNull() || !value.Type().Equals(cty.String)
-		if !changed {
-			changed = value.AsString() != locked
-		}
-		if changed {
-			diags = append(diags, Diagnostic{
-				NodeAddr: req.NodeAddr,
-				Summary:  "terminate_tool_id is read-only",
-				Detail:   "the terminating tool contract is frozen for an existing node",
-				Line:     adjustLine(attr.line, offset),
-				Column:   attr.col,
-			})
-		}
-	}
 	return diags
+}
+
+func guardTerminateToolID(req ApplyHCLOverrideRequest, attrs map[string]bodyAttr, offset int, originalWorker *workerspec.Config) []Diagnostic {
+	attr, ok := attrs["terminate_tool_id"]
+	if !ok || originalWorker == nil {
+		return nil
+	}
+	locked := originalWorker.TerminateToolID
+	value, valueDiags := attr.expr.Value(req.EvalCtx)
+	changed := valueDiags.HasErrors() || !value.IsKnown() || value.IsNull() || !value.Type().Equals(cty.String)
+	if !changed {
+		changed = value.AsString() != locked
+	}
+	if !changed {
+		return nil
+	}
+	return []Diagnostic{{
+		NodeAddr: req.NodeAddr,
+		Summary:  "terminate_tool_id is read-only",
+		Detail:   "the terminating tool contract is frozen for an existing node",
+		Line:     adjustLine(attr.line, offset),
+		Column:   attr.col,
+	}}
 }
 
 func adjustLine(line, offset int) int {
@@ -1022,9 +1096,15 @@ func fillWorkerSelf(attrs map[string]cty.Value, cfg *workerspec.Config, name str
 	attrs["after"] = selfValueOrNull(cfg.After)
 	attrs["qc"] = qcSelfValue(cfg.QC)
 	attrs["retry"] = retrySelfValue(cfg.Retry)
+	fillWorkerToolUses(attrs, cfg.ToolUses)
+	fillWorkerArtifacts(attrs, cfg.Artifacts)
+	fillWorkerImports(attrs, cfg.Imports)
+	fillWorkerFallbacks(attrs, cfg.Fallbacks)
+}
 
-	toolUses := make([]cty.Value, 0, len(cfg.ToolUses))
-	for _, use := range cfg.ToolUses {
+func fillWorkerToolUses(attrs map[string]cty.Value, uses []workerspec.ToolUse) {
+	toolUses := make([]cty.Value, 0, len(uses))
+	for _, use := range uses {
 		toolUses = append(toolUses, cty.ObjectVal(map[string]cty.Value{
 			"name":      cty.StringVal(use.Name),
 			"tool_id":   cty.StringVal(use.ToolID),
@@ -1035,14 +1115,16 @@ func fillWorkerSelf(attrs map[string]cty.Value, cfg *workerspec.Config, name str
 	if len(toolUses) == 0 {
 		attrs["tool_uses"] = cty.EmptyTupleVal
 		attrs["tool_use"] = cty.EmptyTupleVal
-	} else {
-		tuple := cty.TupleVal(toolUses)
-		attrs["tool_uses"] = tuple
-		attrs["tool_use"] = tuple
+		return
 	}
+	tuple := cty.TupleVal(toolUses)
+	attrs["tool_uses"] = tuple
+	attrs["tool_use"] = tuple
+}
 
+func fillWorkerArtifacts(attrs map[string]cty.Value, specs map[string]workerspec.Artifact) {
 	artifacts := map[string]cty.Value{}
-	for artifactName, artifact := range cfg.Artifacts {
+	for artifactName, artifact := range specs {
 		artifacts[artifactName] = cty.ObjectVal(map[string]cty.Value{
 			"type":        cty.StringVal(artifact.Type),
 			"path":        cty.StringVal(artifact.Path),
@@ -1057,9 +1139,11 @@ func fillWorkerSelf(attrs map[string]cty.Value, cfg *workerspec.Config, name str
 	}
 	attrs["artifacts"] = artifactValue
 	attrs["artifact"] = artifactValue
+}
 
+func fillWorkerImports(attrs map[string]cty.Value, specs map[string]workerspec.ImportArtifact) {
 	imports := map[string]cty.Value{}
-	for importName, imported := range cfg.Imports {
+	for importName, imported := range specs {
 		imports[importName] = cty.ObjectVal(map[string]cty.Value{
 			"path":    cty.StringVal(imported.Path),
 			"desc":    cty.StringVal(imported.Desc),
@@ -1072,9 +1156,11 @@ func fillWorkerSelf(attrs map[string]cty.Value, cfg *workerspec.Config, name str
 	}
 	attrs["imports"] = importValue
 	attrs["import_artifact"] = importValue
+}
 
-	fallbacks := make([]cty.Value, 0, len(cfg.Fallbacks))
-	for _, fallback := range cfg.Fallbacks {
+func fillWorkerFallbacks(attrs map[string]cty.Value, specs []workerspec.FallbackConfig) {
+	fallbacks := make([]cty.Value, 0, len(specs))
+	for _, fallback := range specs {
 		fallbacks = append(fallbacks, cty.ObjectVal(map[string]cty.Value{
 			"name":        cty.StringVal(fallback.Name),
 			"on":          stringListValue(fallback.On),
@@ -1086,11 +1172,11 @@ func fillWorkerSelf(attrs map[string]cty.Value, cfg *workerspec.Config, name str
 	if len(fallbacks) == 0 {
 		attrs["fallbacks"] = cty.EmptyTupleVal
 		attrs["fallback"] = cty.EmptyTupleVal
-	} else {
-		tuple := cty.TupleVal(fallbacks)
-		attrs["fallbacks"] = tuple
-		attrs["fallback"] = tuple
+		return
 	}
+	tuple := cty.TupleVal(fallbacks)
+	attrs["fallbacks"] = tuple
+	attrs["fallback"] = tuple
 }
 
 func qcSelfValue(qc *workerspec.QCConfig) cty.Value {
@@ -1250,40 +1336,62 @@ func contractGuards(req ApplyHCLOverrideRequest, shortName string, override *par
 
 func workerContractGuards(nodeAddr string, original, merged *workerspec.Config, override *parsedBody, offset int) []Diagnostic {
 	var diags []Diagnostic
+	diags = append(diags, artifactContractGuards(nodeAddr, original, merged, override, offset)...)
+	diags = append(diags, importContractGuards(nodeAddr, original, merged, override, offset)...)
+	diags = append(diags, addedArtifactGuards(nodeAddr, original, merged, override, offset)...)
+	diags = append(diags, addedImportGuards(nodeAddr, original, merged, override, offset)...)
+	diags = append(diags, terminatingToolGuards(nodeAddr, original, merged, override, offset)...)
+	return diags
+}
+
+func artifactContractGuards(nodeAddr string, original, merged *workerspec.Config, override *parsedBody, offset int) []Diagnostic {
+	var diags []Diagnostic
 	for name, artifact := range original.Artifacts {
 		mergedArtifact, exists := merged.Artifacts[name]
-		if !exists || mergedArtifact.Path != artifact.Path || mergedArtifact.Type != artifact.Type {
-			violated := ""
-			if exists {
-				if mergedArtifact.Type != artifact.Type {
-					violated = "type"
-				} else if mergedArtifact.Path != artifact.Path {
-					violated = "path"
-				}
-			}
-			line, column, anchored := declarationAnchor(override, offset, "artifact", name, violated)
-			diags = append(diags, Diagnostic{
-				NodeAddr: nodeAddr,
-				Summary:  "artifact contract violated",
-				Detail:   "artifact " + strconv.Quote(name) + " must keep its name, type and path; delete or rename it is not allowed by an override" + anchored,
-				Line:     line,
-				Column:   column,
-			})
+		if exists && mergedArtifact.Path == artifact.Path && mergedArtifact.Type == artifact.Type {
+			continue
 		}
+		violated := ""
+		if exists {
+			if mergedArtifact.Type != artifact.Type {
+				violated = "type"
+			} else if mergedArtifact.Path != artifact.Path {
+				violated = "path"
+			}
+		}
+		line, column, anchored := declarationAnchor(override, offset, "artifact", name, violated)
+		diags = append(diags, Diagnostic{
+			NodeAddr: nodeAddr,
+			Summary:  "artifact contract violated",
+			Detail:   "artifact " + strconv.Quote(name) + " must keep its name, type and path; delete or rename it is not allowed by an override" + anchored,
+			Line:     line,
+			Column:   column,
+		})
 	}
+	return diags
+}
+
+func importContractGuards(nodeAddr string, original, merged *workerspec.Config, override *parsedBody, offset int) []Diagnostic {
+	var diags []Diagnostic
 	for name, imported := range original.Imports {
 		mergedImport, exists := merged.Imports[name]
-		if !exists || mergedImport.Path != imported.Path {
-			line, column, anchored := declarationAnchor(override, offset, "import_artifact", name, "path")
-			diags = append(diags, Diagnostic{
-				NodeAddr: nodeAddr,
-				Summary:  "import_artifact contract violated",
-				Detail:   "import_artifact " + strconv.Quote(name) + " must keep its name and path" + anchored,
-				Line:     line,
-				Column:   column,
-			})
+		if exists && mergedImport.Path == imported.Path {
+			continue
 		}
+		line, column, anchored := declarationAnchor(override, offset, "import_artifact", name, "path")
+		diags = append(diags, Diagnostic{
+			NodeAddr: nodeAddr,
+			Summary:  "import_artifact contract violated",
+			Detail:   "import_artifact " + strconv.Quote(name) + " must keep its name and path" + anchored,
+			Line:     line,
+			Column:   column,
+		})
 	}
+	return diags
+}
+
+func addedArtifactGuards(nodeAddr string, original, merged *workerspec.Config, override *parsedBody, offset int) []Diagnostic {
+	var diags []Diagnostic
 	for name := range merged.Artifacts {
 		if _, existed := original.Artifacts[name]; existed {
 			continue
@@ -1297,6 +1405,11 @@ func workerContractGuards(nodeAddr string, original, merged *workerspec.Config, 
 			Column:   column,
 		})
 	}
+	return diags
+}
+
+func addedImportGuards(nodeAddr string, original, merged *workerspec.Config, override *parsedBody, offset int) []Diagnostic {
+	var diags []Diagnostic
 	for name := range merged.Imports {
 		if _, existed := original.Imports[name]; existed {
 			continue
@@ -1310,6 +1423,10 @@ func workerContractGuards(nodeAddr string, original, merged *workerspec.Config, 
 			Column:   column,
 		})
 	}
+	return diags
+}
+
+func terminatingToolGuards(nodeAddr string, original, merged *workerspec.Config, override *parsedBody, offset int) []Diagnostic {
 	originalUse, originalHasUse := terminatingTool(original)
 	originalTerminating := terminatingToolID(original)
 	mergedUse, mergedHasUse := terminatingTool(merged)
@@ -1317,24 +1434,25 @@ func workerContractGuards(nodeAddr string, original, merged *workerspec.Config, 
 	switch {
 	case originalTerminating != "" && mergedTerminating != originalTerminating:
 		line, column, anchored := terminatingToolAnchor(override, offset, originalUse, originalHasUse)
-		diags = append(diags, Diagnostic{
+		return []Diagnostic{{
 			NodeAddr: nodeAddr,
 			Summary:  "terminating tool_use contract violated",
 			Detail:   "the override must keep the terminating tool " + strconv.Quote(originalTerminating) + anchored,
 			Line:     line,
 			Column:   column,
-		})
+		}}
 	case originalTerminating == "" && mergedHasUse && mergedTerminating != "":
 		line, column, anchored := introducedTerminatingAnchor(override, offset, mergedUse)
-		diags = append(diags, Diagnostic{
+		return []Diagnostic{{
 			NodeAddr: nodeAddr,
 			Summary:  "terminating tool_use contract violated",
 			Detail:   "the override cannot introduce a terminating tool_use (" + strconv.Quote(mergedTerminating) + "); the terminating tool contract is frozen" + anchored,
 			Line:     line,
 			Column:   column,
-		})
+		}}
+	default:
+		return nil
 	}
-	return diags
 }
 
 // declarationAnchor finds where the override declares blockType with the given label and returns
@@ -1378,35 +1496,51 @@ func declarationAnchorPosition(body *parsedBody, offset int, blockType, label st
 // first tool_use group, and finally the override block header.
 func introducedTerminatingAnchor(body *parsedBody, offset int, introduced workerspec.ToolUse) (int, int, string) {
 	if body != nil {
-		for _, attr := range body.attrs {
-			if attr.name == "terminate_tool_id" {
-				return adjustLine(attr.line, offset), attr.col, ""
-			}
+		if line, column, ok := terminateToolIDAttrAnchor(body, offset); ok {
+			return line, column, ""
 		}
 		if introduced.Name != "" {
 			if line, column, ok := blockPosition(body, offset, "tool_use", introduced.Name); ok {
 				return line, column, ""
 			}
 		}
-		for _, block := range body.blocks {
-			if block.typeName != "tool_use" {
-				continue
-			}
-			if introduced.ToolID != "" && block.body != nil {
-				for _, attr := range block.body.attrs {
-					if attr.name != "tool_id" {
-						continue
-					}
-					if strings.Contains(strings.TrimSpace(attr.text), strconv.Quote(introduced.ToolID)) {
-						return adjustLine(block.line, offset), block.col, ""
-					}
-				}
-			}
-			return adjustLine(block.line, offset), block.col, "; anchored at the introduced tool_use group in the override"
+		if line, column, suffix, ok := introducedToolUseGroupAnchor(body, offset, introduced); ok {
+			return line, column, suffix
 		}
 	}
 	line, column := overrideHeaderAnchor(body, offset)
 	return line, column, "; anchored at the override block header"
+}
+
+func terminateToolIDAttrAnchor(body *parsedBody, offset int) (int, int, bool) {
+	for _, attr := range body.attrs {
+		if attr.name == "terminate_tool_id" {
+			return adjustLine(attr.line, offset), attr.col, true
+		}
+	}
+	return 0, 0, false
+}
+
+func introducedToolUseGroupAnchor(body *parsedBody, offset int, introduced workerspec.ToolUse) (int, int, string, bool) {
+	for _, block := range body.blocks {
+		if block.typeName != "tool_use" {
+			continue
+		}
+		if introduced.ToolID != "" && block.body != nil && blockMentionsToolID(block.body.attrs, introduced.ToolID) {
+			return adjustLine(block.line, offset), block.col, "", true
+		}
+		return adjustLine(block.line, offset), block.col, "; anchored at the introduced tool_use group in the override", true
+	}
+	return 0, 0, "", false
+}
+
+func blockMentionsToolID(attrs []bodyAttr, toolID string) bool {
+	for _, attr := range attrs {
+		if attr.name == "tool_id" && strings.Contains(strings.TrimSpace(attr.text), strconv.Quote(toolID)) {
+			return true
+		}
+	}
+	return false
 }
 
 // terminatingToolAnchor points at the override tool_use that broke the terminating contract,

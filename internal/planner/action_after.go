@@ -84,43 +84,57 @@ func hclBlockScope(block *golden.HclBlock) string {
 func staticAfterChains(block *golden.HclBlock) []afterActionChain {
 	switch block.Type {
 	case "worker", "merge":
-		attr, ok := block.Attributes()["after"]
-		if !ok || attr == nil || attr.Expr == nil {
-			return nil
-		}
-		var chains []afterActionChain
-		for _, exprs := range staticTupleBranches(attr.Expr) {
-			chains = append(chains, afterActionChain{scope: hclBlockScope(block), exprs: exprs})
-		}
-		return chains
+		return staticHostAfterChains(block)
 	case "dynamic_worker":
-		attr, ok := block.Attributes()["workers"]
-		if !ok || attr == nil || attr.Expr == nil {
-			return nil
-		}
-		var chains []afterActionChain
-		for _, elements := range staticTupleBranches(attr.Expr) {
-			for elementIndex, elementExpr := range elements {
-				pairs, diags := hcl.ExprMap(elementExpr)
-				if diags.HasErrors() {
-					continue
-				}
-				for _, pair := range pairs {
-					key, keyOK := staticObjectKey(pair.Key)
-					if !keyOK || key != "after" {
-						continue
-					}
-					scope := fmt.Sprintf("dynamic_worker %q workers element %d", block.Labels[len(block.Labels)-1], elementIndex)
-					for _, exprs := range staticTupleBranches(pair.Value) {
-						chains = append(chains, afterActionChain{scope: scope, exprs: exprs})
-					}
-				}
-			}
-		}
-		return chains
+		return staticDynamicWorkerAfterChains(block)
 	default:
 		return nil
 	}
+}
+
+func staticHostAfterChains(block *golden.HclBlock) []afterActionChain {
+	attr, ok := block.Attributes()["after"]
+	if !ok || attr == nil || attr.Expr == nil {
+		return nil
+	}
+	var chains []afterActionChain
+	for _, exprs := range staticTupleBranches(attr.Expr) {
+		chains = append(chains, afterActionChain{scope: hclBlockScope(block), exprs: exprs})
+	}
+	return chains
+}
+
+func staticDynamicWorkerAfterChains(block *golden.HclBlock) []afterActionChain {
+	attr, ok := block.Attributes()["workers"]
+	if !ok || attr == nil || attr.Expr == nil {
+		return nil
+	}
+	var chains []afterActionChain
+	for _, elements := range staticTupleBranches(attr.Expr) {
+		for elementIndex, elementExpr := range elements {
+			chains = append(chains, dynamicWorkerElementAfterChains(block, elementExpr, elementIndex)...)
+		}
+	}
+	return chains
+}
+
+func dynamicWorkerElementAfterChains(block *golden.HclBlock, elementExpr hcl.Expression, elementIndex int) []afterActionChain {
+	pairs, diags := hcl.ExprMap(elementExpr)
+	if diags.HasErrors() {
+		return nil
+	}
+	scope := fmt.Sprintf("dynamic_worker %q workers element %d", block.Labels[len(block.Labels)-1], elementIndex)
+	var chains []afterActionChain
+	for _, pair := range pairs {
+		key, keyOK := staticObjectKey(pair.Key)
+		if !keyOK || key != "after" {
+			continue
+		}
+		for _, exprs := range staticTupleBranches(pair.Value) {
+			chains = append(chains, afterActionChain{scope: scope, exprs: exprs})
+		}
+	}
+	return chains
 }
 
 // staticTupleBranches unwraps the statically enumerable shapes of an expression

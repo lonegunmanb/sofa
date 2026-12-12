@@ -208,23 +208,11 @@ func (p *PreserveBlock) AddressLength() int      { return 2 }
 func (p *PreserveBlock) CanExecutePrePlan() bool { return false }
 
 func (p *PreserveBlock) Decode(block *golden.HclBlock, ctx *hcl.EvalContext) error {
-	p.URL = ""
-	p.Branch = specpkg.BranchRef{}
-	p.Upstream = cty.NilVal
-	p.UpstreamExpr = ""
-	p.planned = cty.NilVal
+	p.reset()
 
-	for name := range block.Body.Attributes {
-		if name != "url" && name != "branch" && name != "upstream" && !golden.MetaAttributeNames.Contains(name) {
-			return fmt.Errorf("preserve %q contains unknown attribute %q", p.Name(), name)
-		}
+	if err := validatePreserveShape(block, p.Name()); err != nil {
+		return err
 	}
-	for _, nested := range block.NestedBlocks() {
-		if !golden.MetaNestedBlockNames.Contains(nested.Type) {
-			return fmt.Errorf("preserve %q contains unsupported nested block %q", p.Name(), nested.Type)
-		}
-	}
-
 	branchAttribute, hasBranch := block.Attributes()["branch"]
 	upstreamAttribute, hasUpstream := block.Attributes()["upstream"]
 	if hasBranch && hasUpstream {
@@ -234,68 +222,116 @@ func (p *PreserveBlock) Decode(block *golden.HclBlock, ctx *hcl.EvalContext) err
 		return fmt.Errorf("preserve %q MUST declare branch or upstream", p.Name())
 	}
 
-	var resolvedUpstream specpkg.ResolvedUpstream
-	if hasUpstream {
-		upstreamValue, diags := upstreamAttribute.Expr.Value(ctx)
-		if diags.HasErrors() {
-			return diags
-		}
-		resolved, err := decodePreserveUpstream(upstreamValue, p.Name())
-		if err != nil {
-			return err
-		}
-		resolvedUpstream = resolved
-		p.Upstream = upstreamValue
-		p.UpstreamExpr = upstreamAttribute.ExprString()
+	resolvedUpstream, err := p.decodeUpstream(upstreamAttribute, hasUpstream, ctx)
+	if err != nil {
+		return err
 	}
-
 	urlAttribute, hasURL := block.Body.Attributes["url"]
+	var urlExpr hcl.Expression
 	if hasURL {
-		urlValue, diags := urlAttribute.Expr.Value(ctx)
-		if diags.HasErrors() {
-			return diags
-		}
-		urlValue, _ = urlValue.UnmarkDeep()
-		if !urlValue.IsKnown() || urlValue.IsNull() || !urlValue.Type().Equals(cty.String) {
-			return fmt.Errorf("preserve %q url must be a known non-null string", p.Name())
-		}
-		p.URL = urlValue.AsString()
-		if err := ValidateRepositoryURL(p.URL); err != nil {
-			return fmt.Errorf("preserve %q url: %w", p.Name(), err)
-		}
-		if hasUpstream && resolvedUpstream.URL != "" && p.URL != resolvedUpstream.URL {
-			return fmt.Errorf("preserve %q url %q must match upstream url %q", p.Name(), p.URL, resolvedUpstream.URL)
-		}
+		urlExpr = urlAttribute.Expr
+	}
+	if err := p.decodeURL(urlExpr, hasURL, hasUpstream, resolvedUpstream, ctx); err != nil {
+		return err
 	}
 
 	if hasUpstream {
-		unmarked, _ := p.Upstream.UnmarkDeep()
-		workBranch := unmarked.GetAttr("work_branch")
-		branch, err := specpkg.NewBranchRef(workBranch, p.UpstreamExpr+".work_branch")
-		if err != nil {
-			return fmt.Errorf("preserve %q upstream work_branch: %w", p.Name(), err)
+		return p.applyUpstreamBranch(resolvedUpstream)
+	}
+	return p.applyDirectBranch(branchAttribute, hasURL, ctx)
+}
+
+func (p *PreserveBlock) reset() {
+	p.URL = ""
+	p.Branch = specpkg.BranchRef{}
+	p.Upstream = cty.NilVal
+	p.UpstreamExpr = ""
+	p.planned = cty.NilVal
+}
+
+func validatePreserveShape(block *golden.HclBlock, name string) error {
+	for attrName := range block.Body.Attributes {
+		if attrName != "url" && attrName != "branch" && attrName != "upstream" && !golden.MetaAttributeNames.Contains(attrName) {
+			return fmt.Errorf("preserve %q contains unknown attribute %q", name, attrName)
 		}
-		p.Branch = branch
-		if p.URL == "" {
-			if resolvedUpstream.URL == "" {
-				return fmt.Errorf("preserve %q omits url and its upstream does not expose a known repository url", p.Name())
-			}
-			p.URL = resolvedUpstream.URL
-			if err := ValidateRepositoryURL(p.URL); err != nil {
-				return fmt.Errorf("preserve %q url: %w", p.Name(), err)
-			}
+	}
+	for _, nested := range block.NestedBlocks() {
+		if !golden.MetaNestedBlockNames.Contains(nested.Type) {
+			return fmt.Errorf("preserve %q contains unsupported nested block %q", name, nested.Type)
 		}
+	}
+	return nil
+}
+
+func (p *PreserveBlock) decodeUpstream(attribute *golden.HclAttribute, hasUpstream bool, ctx *hcl.EvalContext) (specpkg.ResolvedUpstream, error) {
+	if !hasUpstream {
+		return specpkg.ResolvedUpstream{}, nil
+	}
+	upstreamValue, diags := attribute.Expr.Value(ctx)
+	if diags.HasErrors() {
+		return specpkg.ResolvedUpstream{}, diags
+	}
+	resolved, err := decodePreserveUpstream(upstreamValue, p.Name())
+	if err != nil {
+		return specpkg.ResolvedUpstream{}, err
+	}
+	p.Upstream = upstreamValue
+	p.UpstreamExpr = attribute.ExprString()
+	return resolved, nil
+}
+
+func (p *PreserveBlock) decodeURL(expr hcl.Expression, hasURL, hasUpstream bool, resolved specpkg.ResolvedUpstream, ctx *hcl.EvalContext) error {
+	if !hasURL {
 		return nil
 	}
-
-	if !hasURL {
-		return fmt.Errorf("preserve %q MUST declare url, upstream, or be bound to a single root source", p.Name())
-	}
-	branchValue, diags := branchAttribute.Expr.Value(ctx)
+	urlValue, diags := expr.Value(ctx)
 	if diags.HasErrors() {
 		return diags
 	}
-	branch, err := specpkg.NewBranchRef(branchValue, branchAttribute.ExprString())
+	urlValue, _ = urlValue.UnmarkDeep()
+	if !urlValue.IsKnown() || urlValue.IsNull() || !urlValue.Type().Equals(cty.String) {
+		return fmt.Errorf("preserve %q url must be a known non-null string", p.Name())
+	}
+	p.URL = urlValue.AsString()
+	if err := ValidateRepositoryURL(p.URL); err != nil {
+		return fmt.Errorf("preserve %q url: %w", p.Name(), err)
+	}
+	if hasUpstream && resolved.URL != "" && p.URL != resolved.URL {
+		return fmt.Errorf("preserve %q url %q must match upstream url %q", p.Name(), p.URL, resolved.URL)
+	}
+	return nil
+}
+
+func (p *PreserveBlock) applyUpstreamBranch(resolved specpkg.ResolvedUpstream) error {
+	unmarked, _ := p.Upstream.UnmarkDeep()
+	workBranch := unmarked.GetAttr("work_branch")
+	branch, err := specpkg.NewBranchRef(workBranch, p.UpstreamExpr+".work_branch")
+	if err != nil {
+		return fmt.Errorf("preserve %q upstream work_branch: %w", p.Name(), err)
+	}
+	p.Branch = branch
+	if p.URL != "" {
+		return nil
+	}
+	if resolved.URL == "" {
+		return fmt.Errorf("preserve %q omits url and its upstream does not expose a known repository url", p.Name())
+	}
+	p.URL = resolved.URL
+	if err := ValidateRepositoryURL(p.URL); err != nil {
+		return fmt.Errorf("preserve %q url: %w", p.Name(), err)
+	}
+	return nil
+}
+
+func (p *PreserveBlock) applyDirectBranch(attribute *golden.HclAttribute, hasURL bool, ctx *hcl.EvalContext) error {
+	if !hasURL {
+		return fmt.Errorf("preserve %q MUST declare url, upstream, or be bound to a single root source", p.Name())
+	}
+	branchValue, diags := attribute.Expr.Value(ctx)
+	if diags.HasErrors() {
+		return diags
+	}
+	branch, err := specpkg.NewBranchRef(branchValue, attribute.ExprString())
 	if err != nil {
 		return fmt.Errorf("preserve %q branch: %w", p.Name(), err)
 	}

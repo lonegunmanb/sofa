@@ -90,24 +90,10 @@ func (c *SofaConfig) PlanChildModule(req modulespec.ModulePlanRequest) (modulesp
 		return modulespec.ModulePlan{}, fmt.Errorf("module source cycle at %s: %s", canonicalAddr, childDir)
 	}
 
-	loaded, diags, err := config.LoadDirectoryContext(c.Context(), childDir)
-	if err != nil {
-		return modulespec.ModulePlan{}, fmt.Errorf("reading module %s directory %q: %w", canonicalAddr, childDir, err)
-	}
-	if diags.HasErrors() {
-		return modulespec.ModulePlan{}, diags
-	}
-
-	varDecls, err := inspectChildVariables(loaded.Blocks, canonicalAddr)
+	loadedBlocks, varDecls, err := loadChildModuleBlocks(c, req, childDir, canonicalAddr)
 	if err != nil {
 		return modulespec.ModulePlan{}, err
 	}
-	for inputName := range req.Inputs {
-		if _, declared := varDecls[inputName]; !declared {
-			return modulespec.ModulePlan{}, fmt.Errorf("module %s: input %q is not declared as a variable", canonicalAddr, inputName)
-		}
-	}
-
 	outgoingInherited, err := c.outgoingInheritedSingletons(canonicalAddr)
 	if err != nil {
 		return modulespec.ModulePlan{}, err
@@ -119,50 +105,12 @@ func (c *SofaConfig) PlanChildModule(req modulespec.ModulePlanRequest) (modulesp
 	}
 	disabledVarDir := filepath.Join(childDir, ".sofa-disabled-child-varfiles")
 
-	childConfig := NewSofaConfig(ConfigArgs{
-		Context:          c.Context(),
-		Directory:        childDir,
-		ModulesDirectory: c.modulesDirectory,
-		BundlePath:       childBundlePath,
-		VarConfigDir:     &disabledVarDir,
-	})
-	childConfig.addressPrefix = canonicalAddr
-	childConfig.moduleStack = append(slices.Clone(c.moduleStack), childDir)
-	childConfig.incomingInherited = outgoingInherited
-	childConfig.variableSourceURLs = c.resolveInputSourceURLs(req)
-	childConfig.parentConfig = c
-	childConfig.isChildModule = true
-	childConfig.hostOS = c.hostOS
-	childConfig.kataHostDirReader = c.kataHostDirReader
-
-	assigned := make(map[string]cty.Value, len(varDecls))
-	sensitiveVars := make(map[string]struct{})
-	deferredValidations := make(map[string][]specpkg.Condition)
-	stripValidationVars := make(map[string]struct{})
-
-	names := make([]string, 0, len(varDecls))
-	for name := range varDecls {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
-	emptyFns := childConfig.EmptyEvalContext().Functions
-	for _, name := range names {
-		decl := varDecls[name]
-		converted, sensitive, deferred, err := bindChildVariable(decl, req.Inputs, canonicalAddr, emptyFns)
-		if err != nil {
-			return modulespec.ModulePlan{}, err
-		}
-		assigned[name] = converted
-		if sensitive {
-			sensitiveVars[name] = struct{}{}
-		}
-		if len(deferred) > 0 {
-			deferredValidations[name] = deferred
-		}
-		if !converted.IsWhollyKnown() && len(decl.validationBlocks) > 0 {
-			stripValidationVars[name] = struct{}{}
-		}
+	childConfig := c.newChildConfig(req, childDir, childBundlePath, disabledVarDir, canonicalAddr, outgoingInherited)
+	assigned, sensitiveVars, deferredValidations, stripValidationVars, err := bindChildVariables(
+		childConfig, varDecls, req.Inputs, canonicalAddr,
+	)
+	if err != nil {
+		return modulespec.ModulePlan{}, err
 	}
 
 	childConfig.BaseConfig = config.NewBaseConfig(golden.NewBaseConfigArgs{
@@ -174,7 +122,7 @@ func (c *SofaConfig) PlanChildModule(req modulespec.ModulePlanRequest) (modulesp
 		CliFlagAssignedVariables: []golden.CliFlagAssignedVariables{assignedValues(assigned)},
 	})
 
-	preparedBlocks := stripVariableValidations(loaded.Blocks, stripValidationVars)
+	preparedBlocks := stripVariableValidations(loadedBlocks, stripValidationVars)
 	if err := childConfig.Init(preparedBlocks); err != nil {
 		return modulespec.ModulePlan{}, err
 	}
@@ -186,28 +134,9 @@ func (c *SofaConfig) PlanChildModule(req modulespec.ModulePlanRequest) (modulesp
 	if err := childConfig.RunPlan(); err != nil {
 		return modulespec.ModulePlan{}, err
 	}
+	outputsMap := collectPlannedOutputs(childConfig)
 
-	outputsList := childConfig.Outputs()
-	outputBlocks := map[string]*golden.OutputBlock{}
-	for _, ob := range golden.Blocks[*golden.OutputBlock](childConfig) {
-		outputBlocks[ob.Name()] = ob
-	}
-	outputsMap := make(map[string]modulespec.Output, len(outputsList))
-	for _, out := range outputsList {
-		if ob := outputBlocks[out.Name]; ob != nil {
-			if valAttr, ok := ob.HclBlock().Attributes()["value"]; ok {
-				out.SourceURLs = childConfig.resolveExpressionSourceURLs(valAttr.Expr, nil)
-			}
-		}
-		outputsMap[out.Name] = out
-	}
-
-	exportedInputs := maps.Clone(req.Inputs)
-	for name := range sensitiveVars {
-		if val, exists := exportedInputs[name]; exists {
-			exportedInputs[name] = specpkg.MarkSensitive(val)
-		}
-	}
+	exportedInputs := markSensitiveModuleInputs(req.Inputs, sensitiveVars)
 
 	return modulespec.ModulePlan{
 		Plan: modulespec.Plan{
@@ -228,6 +157,115 @@ func (c *SofaConfig) PlanChildModule(req modulespec.ModulePlanRequest) (modulesp
 		Inputs:           exportedInputs,
 		InputExprs:       maps.Clone(req.InputExprs),
 	}, nil
+}
+
+func loadChildModuleBlocks(c *SofaConfig, req modulespec.ModulePlanRequest, childDir, canonicalAddr string) ([]*golden.HclBlock, map[string]childVariableDecl, error) {
+	loaded, diags, err := config.LoadDirectoryContext(c.Context(), childDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("reading module %s directory %q: %w", canonicalAddr, childDir, err)
+	}
+	if diags.HasErrors() {
+		return nil, nil, diags
+	}
+	varDecls, err := inspectChildVariables(loaded.Blocks, canonicalAddr)
+	if err != nil {
+		return nil, nil, err
+	}
+	for inputName := range req.Inputs {
+		if _, declared := varDecls[inputName]; !declared {
+			return nil, nil, fmt.Errorf("module %s: input %q is not declared as a variable", canonicalAddr, inputName)
+		}
+	}
+	return loaded.Blocks, varDecls, nil
+}
+
+func (c *SofaConfig) newChildConfig(
+	req modulespec.ModulePlanRequest,
+	childDir, childBundlePath, disabledVarDir, canonicalAddr string,
+	outgoingInherited InheritedSingletons,
+) *SofaConfig {
+	childConfig := NewSofaConfig(ConfigArgs{
+		Context:          c.Context(),
+		Directory:        childDir,
+		ModulesDirectory: c.modulesDirectory,
+		BundlePath:       childBundlePath,
+		VarConfigDir:     &disabledVarDir,
+	})
+	childConfig.addressPrefix = canonicalAddr
+	childConfig.moduleStack = append(slices.Clone(c.moduleStack), childDir)
+	childConfig.incomingInherited = outgoingInherited
+	childConfig.variableSourceURLs = c.resolveInputSourceURLs(req)
+	childConfig.parentConfig = c
+	childConfig.isChildModule = true
+	childConfig.hostOS = c.hostOS
+	childConfig.kataHostDirReader = c.kataHostDirReader
+	return childConfig
+}
+
+func bindChildVariables(
+	childConfig *SofaConfig,
+	varDecls map[string]childVariableDecl,
+	inputs map[string]cty.Value,
+	canonicalAddr string,
+) (map[string]cty.Value, map[string]struct{}, map[string][]specpkg.Condition, map[string]struct{}, error) {
+	assigned := make(map[string]cty.Value, len(varDecls))
+	sensitiveVars := make(map[string]struct{})
+	deferredValidations := make(map[string][]specpkg.Condition)
+	stripValidationVars := make(map[string]struct{})
+
+	names := make([]string, 0, len(varDecls))
+	for name := range varDecls {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	emptyFns := childConfig.EmptyEvalContext().Functions
+	for _, name := range names {
+		decl := varDecls[name]
+		converted, sensitive, deferred, err := bindChildVariable(decl, inputs, canonicalAddr, emptyFns)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		assigned[name] = converted
+		if sensitive {
+			sensitiveVars[name] = struct{}{}
+		}
+		if len(deferred) > 0 {
+			deferredValidations[name] = deferred
+		}
+		if !converted.IsWhollyKnown() && len(decl.validationBlocks) > 0 {
+			stripValidationVars[name] = struct{}{}
+		}
+	}
+	return assigned, sensitiveVars, deferredValidations, stripValidationVars, nil
+}
+
+func markSensitiveModuleInputs(inputs map[string]cty.Value, sensitiveVars map[string]struct{}) map[string]cty.Value {
+	exported := maps.Clone(inputs)
+	for name := range sensitiveVars {
+		if val, exists := exported[name]; exists {
+			exported[name] = specpkg.MarkSensitive(val)
+		}
+	}
+	return exported
+}
+
+func collectPlannedOutputs(childConfig *SofaConfig) map[string]modulespec.Output {
+	outputsList := childConfig.Outputs()
+	outputBlocks := map[string]*golden.OutputBlock{}
+	for _, ob := range golden.Blocks[*golden.OutputBlock](childConfig) {
+		outputBlocks[ob.Name()] = ob
+	}
+	outputsMap := make(map[string]modulespec.Output, len(outputsList))
+	for _, out := range outputsList {
+		if ob := outputBlocks[out.Name]; ob != nil {
+			if valAttr, ok := ob.HclBlock().Attributes()["value"]; ok {
+				out.SourceURLs = childConfig.resolveExpressionSourceURLs(valAttr.Expr, nil)
+			}
+		}
+		outputsMap[out.Name] = out
+	}
+	return outputsMap
 }
 
 func (c *SofaConfig) resolveChildModuleDirectory(source, canonicalAddr, staticAddr string) (string, error) {
@@ -285,99 +323,140 @@ func inspectChildVariables(blocks []*golden.HclBlock, canonicalAddr string) (map
 		if block == nil || block.Type != "variable" {
 			continue
 		}
-		if len(block.Labels) != 2 {
-			return nil, fmt.Errorf("module %s contains variable block without a valid name", canonicalAddr)
+		name, err := childVariableName(block, canonicalAddr)
+		if err != nil {
+			return nil, err
 		}
-		name := block.Labels[1]
 		if _, dup := decls[name]; dup {
 			return nil, fmt.Errorf("module %s declares duplicate variable %q", canonicalAddr, name)
 		}
-		for attrName := range block.Attributes() {
-			if _, allowed := allowedVariableAttrs[attrName]; !allowed {
-				return nil, fmt.Errorf("module %s variable %q has unsupported argument %q", canonicalAddr, name, attrName)
-			}
+		decl, err := inspectChildVariable(block, canonicalAddr, name)
+		if err != nil {
+			return nil, err
 		}
-
-		typeAttr, hasType := block.Body.Attributes["type"]
-		if !hasType {
-			return nil, fmt.Errorf("module %s variable %q MUST declare a concrete type", canonicalAddr, name)
-		}
-		varType, defaults, diags := typeexpr.TypeConstraintWithDefaults(typeAttr.Expr)
-		if diags.HasErrors() {
-			return nil, fmt.Errorf("module %s variable %q has invalid type: %s", canonicalAddr, name, diags.Error())
-		}
-		if err := specpkg.ValidateType(varType); err != nil {
-			return nil, fmt.Errorf("module %s variable %q: %w", canonicalAddr, name, err)
-		}
-
-		nullable := true
-		if nullAttr, hasNullable := block.Body.Attributes["nullable"]; hasNullable {
-			val, diags := nullAttr.Expr.Value(nil)
-			if diags.HasErrors() {
-				return nil, fmt.Errorf("module %s variable %q nullable: %s", canonicalAddr, name, diags.Error())
-			}
-			unmarked, _ := val.UnmarkDeep()
-			if unmarked.IsNull() || !unmarked.IsWhollyKnown() || !unmarked.Type().Equals(cty.Bool) {
-				return nil, fmt.Errorf("module %s variable %q nullable MUST be a known boolean", canonicalAddr, name)
-			}
-			nullable = unmarked.True()
-		}
-
-		sensitive := false
-		if sensAttr, hasSens := block.Body.Attributes["sensitive"]; hasSens {
-			val, diags := sensAttr.Expr.Value(nil)
-			if diags.HasErrors() {
-				return nil, fmt.Errorf("module %s variable %q sensitive: %s", canonicalAddr, name, diags.Error())
-			}
-			unmarked, _ := val.UnmarkDeep()
-			if unmarked.IsNull() || !unmarked.IsWhollyKnown() || !unmarked.Type().Equals(cty.Bool) {
-				return nil, fmt.Errorf("module %s variable %q sensitive flag MUST be a known boolean", canonicalAddr, name)
-			}
-			sensitive = unmarked.True()
-		}
-
-		var hasDefault bool
-		var defaultVal cty.Value
-		if defAttr, ok := block.Body.Attributes["default"]; ok {
-			val, diags := defAttr.Expr.Value(nil)
-			if diags.HasErrors() {
-				return nil, fmt.Errorf("module %s variable %q default: %s", canonicalAddr, name, diags.Error())
-			}
-			unmarked, _ := val.UnmarkDeep()
-			if unmarked.IsNull() && !nullable {
-				return nil, fmt.Errorf("module %s variable %q default cannot be null when nullable = false", canonicalAddr, name)
-			}
-			if !unmarked.IsNull() && defaults != nil {
-				unmarked = defaults.Apply(unmarked)
-			}
-			converted, err := convert.Convert(unmarked, varType)
-			if err != nil {
-				return nil, fmt.Errorf("module %s variable %q default incompatible with %s: %w", canonicalAddr, name, varType.FriendlyName(), err)
-			}
-			hasDefault = true
-			defaultVal = converted
-		}
-
-		var validations []*golden.HclBlock
-		for _, nested := range block.NestedBlocks() {
-			if nested.Type != "validation" {
-				return nil, fmt.Errorf("module %s variable %q has unsupported block %q", canonicalAddr, name, nested.Type)
-			}
-			validations = append(validations, nested)
-		}
-
-		decls[name] = childVariableDecl{
-			name:             name,
-			varType:          varType,
-			defaults:         defaults,
-			nullable:         nullable,
-			sensitive:        sensitive,
-			hasDefault:       hasDefault,
-			defaultVal:       defaultVal,
-			validationBlocks: validations,
-		}
+		decls[name] = decl
 	}
 	return decls, nil
+}
+
+func childVariableName(block *golden.HclBlock, canonicalAddr string) (string, error) {
+	if len(block.Labels) != 2 {
+		return "", fmt.Errorf("module %s contains variable block without a valid name", canonicalAddr)
+	}
+	return block.Labels[1], nil
+}
+
+func inspectChildVariable(block *golden.HclBlock, canonicalAddr, name string) (childVariableDecl, error) {
+	for attrName := range block.Attributes() {
+		if _, allowed := allowedVariableAttrs[attrName]; !allowed {
+			return childVariableDecl{}, fmt.Errorf("module %s variable %q has unsupported argument %q", canonicalAddr, name, attrName)
+		}
+	}
+
+	typeAttr, hasType := block.Body.Attributes["type"]
+	if !hasType {
+		return childVariableDecl{}, fmt.Errorf("module %s variable %q MUST declare a concrete type", canonicalAddr, name)
+	}
+	varType, defaults, diags := typeexpr.TypeConstraintWithDefaults(typeAttr.Expr)
+	if diags.HasErrors() {
+		return childVariableDecl{}, fmt.Errorf("module %s variable %q has invalid type: %s", canonicalAddr, name, diags.Error())
+	}
+	if err := specpkg.ValidateType(varType); err != nil {
+		return childVariableDecl{}, fmt.Errorf("module %s variable %q: %w", canonicalAddr, name, err)
+	}
+
+	nullable, err := childVariableNullable(block, canonicalAddr, name)
+	if err != nil {
+		return childVariableDecl{}, err
+	}
+	sensitive, err := childVariableSensitive(block, canonicalAddr, name)
+	if err != nil {
+		return childVariableDecl{}, err
+	}
+	hasDefault, defaultVal, err := childVariableDefault(block, canonicalAddr, name, varType, defaults, nullable)
+	if err != nil {
+		return childVariableDecl{}, err
+	}
+	validations, err := childVariableValidations(block, canonicalAddr, name)
+	if err != nil {
+		return childVariableDecl{}, err
+	}
+	return childVariableDecl{
+		name:             name,
+		varType:          varType,
+		defaults:         defaults,
+		nullable:         nullable,
+		sensitive:        sensitive,
+		hasDefault:       hasDefault,
+		defaultVal:       defaultVal,
+		validationBlocks: validations,
+	}, nil
+}
+
+func childVariableNullable(block *golden.HclBlock, canonicalAddr, name string) (bool, error) {
+	nullAttr, hasNullable := block.Body.Attributes["nullable"]
+	if !hasNullable {
+		return true, nil
+	}
+	val, diags := nullAttr.Expr.Value(nil)
+	if diags.HasErrors() {
+		return false, fmt.Errorf("module %s variable %q nullable: %s", canonicalAddr, name, diags.Error())
+	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.IsWhollyKnown() || !unmarked.Type().Equals(cty.Bool) {
+		return false, fmt.Errorf("module %s variable %q nullable MUST be a known boolean", canonicalAddr, name)
+	}
+	return unmarked.True(), nil
+}
+
+func childVariableSensitive(block *golden.HclBlock, canonicalAddr, name string) (bool, error) {
+	sensAttr, hasSensitive := block.Body.Attributes["sensitive"]
+	if !hasSensitive {
+		return false, nil
+	}
+	val, diags := sensAttr.Expr.Value(nil)
+	if diags.HasErrors() {
+		return false, fmt.Errorf("module %s variable %q sensitive: %s", canonicalAddr, name, diags.Error())
+	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.IsWhollyKnown() || !unmarked.Type().Equals(cty.Bool) {
+		return false, fmt.Errorf("module %s variable %q sensitive flag MUST be a known boolean", canonicalAddr, name)
+	}
+	return unmarked.True(), nil
+}
+
+func childVariableDefault(block *golden.HclBlock, canonicalAddr, name string, varType cty.Type, defaults *typeexpr.Defaults, nullable bool) (bool, cty.Value, error) {
+	defAttr, ok := block.Body.Attributes["default"]
+	if !ok {
+		return false, cty.NilVal, nil
+	}
+	val, diags := defAttr.Expr.Value(nil)
+	if diags.HasErrors() {
+		return false, cty.NilVal, fmt.Errorf("module %s variable %q default: %s", canonicalAddr, name, diags.Error())
+	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked.IsNull() && !nullable {
+		return false, cty.NilVal, fmt.Errorf("module %s variable %q default cannot be null when nullable = false", canonicalAddr, name)
+	}
+	if !unmarked.IsNull() && defaults != nil {
+		unmarked = defaults.Apply(unmarked)
+	}
+	converted, err := convert.Convert(unmarked, varType)
+	if err != nil {
+		return false, cty.NilVal, fmt.Errorf("module %s variable %q default incompatible with %s: %w", canonicalAddr, name, varType.FriendlyName(), err)
+	}
+	return true, converted, nil
+}
+
+func childVariableValidations(block *golden.HclBlock, canonicalAddr, name string) ([]*golden.HclBlock, error) {
+	var validations []*golden.HclBlock
+	for _, nested := range block.NestedBlocks() {
+		if nested.Type != "validation" {
+			return nil, fmt.Errorf("module %s variable %q has unsupported block %q", canonicalAddr, name, nested.Type)
+		}
+		validations = append(validations, nested)
+	}
+	return validations, nil
 }
 
 func bindChildVariable(
@@ -798,99 +877,7 @@ func (c *SofaConfig) resolveExpressionSourceURLs(expr hcl.Expression, eachForEac
 	}
 	urls := map[string]struct{}{}
 	visitedLocals := map[string]struct{}{}
-
-	var inspect func(hcl.Expression)
-	inspect = func(e hcl.Expression) {
-		if e == nil {
-			return
-		}
-		for _, traversal := range e.Variables() {
-			switch traversal.RootName() {
-			case "local":
-				if len(traversal) >= 2 {
-					if localAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-						if _, seen := visitedLocals[localAttr.Name]; seen {
-							continue
-						}
-						visitedLocals[localAttr.Name] = struct{}{}
-						if localExpr, exists := c.ResolveLocalExpr(localAttr.Name); exists {
-							inspect(localExpr)
-						}
-					}
-				}
-			case "source":
-				if len(traversal) >= 2 {
-					if srcAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-						if u, exists := c.LookupSourceURL(srcAttr.Name); exists && u != "" {
-							urls[u] = struct{}{}
-						}
-					}
-				}
-			case "worker":
-				if len(traversal) >= 2 {
-					if wAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-						addr := "worker." + wAttr.Name
-						if len(traversal) >= 3 {
-							if idx, ok := traversal[2].(hcl.TraverseIndex); ok {
-								k, _ := idx.Key.UnmarkDeep()
-								if k.IsKnown() && !k.IsNull() && (k.Type().Equals(cty.String) || k.Type().Equals(cty.Number)) {
-									addr = fmt.Sprintf("%s[%s]", addr, golden.CtyValueToString(k))
-								}
-							}
-						}
-						if workerURLs, exists := c.LookupWorkerSourceURLs(addr); exists {
-							for _, u := range workerURLs {
-								if u != "" {
-									urls[u] = struct{}{}
-								}
-							}
-						}
-					}
-				}
-			case "dynamic_worker", "merge", "serialized_worker":
-				if len(traversal) >= 2 {
-					if uAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-						addr := traversal.RootName() + "." + uAttr.Name
-						if upstreamURLs, exists := c.LookupWorkerSourceURLs(addr); exists {
-							for _, u := range upstreamURLs {
-								if u != "" {
-									urls[u] = struct{}{}
-								}
-							}
-						}
-					}
-				}
-			case "var":
-				if len(traversal) >= 2 {
-					if vAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-						if varURLs, exists := c.LookupVariableSourceURLs(vAttr.Name); exists {
-							for _, u := range varURLs {
-								if u != "" {
-									urls[u] = struct{}{}
-								}
-							}
-						}
-					}
-				}
-			case "module":
-				if addr, outputName, ok := workerspec.ParseModuleOutputTraversal(traversal); ok {
-					if modURLs, exists := c.LookupModuleOutputSourceURLs(addr, outputName); exists {
-						for _, u := range modURLs {
-							if u != "" {
-								urls[u] = struct{}{}
-							}
-						}
-					}
-				}
-			case "each":
-				if eachForEachExpr != nil {
-					inspect(eachForEachExpr)
-				}
-			}
-		}
-	}
-
-	inspect(expr)
+	c.inspectSourceURLExpr(expr, eachForEachExpr, urls, visitedLocals)
 	if len(urls) == 0 {
 		return nil
 	}
@@ -900,6 +887,133 @@ func (c *SofaConfig) resolveExpressionSourceURLs(expr hcl.Expression, eachForEac
 	}
 	sort.Strings(out)
 	return out
+}
+
+func (c *SofaConfig) inspectSourceURLExpr(expr, eachForEachExpr hcl.Expression, urls map[string]struct{}, visitedLocals map[string]struct{}) {
+	if expr == nil {
+		return
+	}
+	for _, traversal := range expr.Variables() {
+		c.collectSourceURLTraversal(traversal, eachForEachExpr, urls, visitedLocals)
+	}
+}
+
+func (c *SofaConfig) collectSourceURLTraversal(traversal hcl.Traversal, eachForEachExpr hcl.Expression, urls map[string]struct{}, visitedLocals map[string]struct{}) {
+	switch traversal.RootName() {
+	case "local":
+		c.collectLocalSourceURL(traversal, eachForEachExpr, urls, visitedLocals)
+	case "source":
+		c.collectSourceBlockURL(traversal, urls)
+	case "worker":
+		c.collectWorkerSourceURL(traversal, urls)
+	case "dynamic_worker", "merge", "serialized_worker":
+		c.collectUpstreamSourceURL(traversal, urls)
+	case "var":
+		c.collectVariableSourceURL(traversal, urls)
+	case "module":
+		c.collectModuleOutputSourceURL(traversal, urls)
+	case "each":
+		if eachForEachExpr != nil {
+			c.inspectSourceURLExpr(eachForEachExpr, eachForEachExpr, urls, visitedLocals)
+		}
+	}
+}
+
+func (c *SofaConfig) collectLocalSourceURL(traversal hcl.Traversal, eachForEachExpr hcl.Expression, urls map[string]struct{}, visitedLocals map[string]struct{}) {
+	if len(traversal) < 2 {
+		return
+	}
+	localAttr, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return
+	}
+	if _, seen := visitedLocals[localAttr.Name]; seen {
+		return
+	}
+	visitedLocals[localAttr.Name] = struct{}{}
+	if localExpr, exists := c.ResolveLocalExpr(localAttr.Name); exists {
+		c.inspectSourceURLExpr(localExpr, eachForEachExpr, urls, visitedLocals)
+	}
+}
+
+func (c *SofaConfig) collectSourceBlockURL(traversal hcl.Traversal, urls map[string]struct{}) {
+	if len(traversal) < 2 {
+		return
+	}
+	srcAttr, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return
+	}
+	if u, exists := c.LookupSourceURL(srcAttr.Name); exists && u != "" {
+		urls[u] = struct{}{}
+	}
+}
+
+func (c *SofaConfig) collectWorkerSourceURL(traversal hcl.Traversal, urls map[string]struct{}) {
+	if len(traversal) < 2 {
+		return
+	}
+	wAttr, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return
+	}
+	addr := "worker." + wAttr.Name
+	if len(traversal) >= 3 {
+		if idx, ok := traversal[2].(hcl.TraverseIndex); ok {
+			k, _ := idx.Key.UnmarkDeep()
+			if k.IsKnown() && !k.IsNull() && (k.Type().Equals(cty.String) || k.Type().Equals(cty.Number)) {
+				addr = fmt.Sprintf("%s[%s]", addr, golden.CtyValueToString(k))
+			}
+		}
+	}
+	if workerURLs, exists := c.LookupWorkerSourceURLs(addr); exists {
+		addPlannerURLs(urls, workerURLs)
+	}
+}
+
+func (c *SofaConfig) collectUpstreamSourceURL(traversal hcl.Traversal, urls map[string]struct{}) {
+	if len(traversal) < 2 {
+		return
+	}
+	uAttr, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return
+	}
+	addr := traversal.RootName() + "." + uAttr.Name
+	if upstreamURLs, exists := c.LookupWorkerSourceURLs(addr); exists {
+		addPlannerURLs(urls, upstreamURLs)
+	}
+}
+
+func (c *SofaConfig) collectVariableSourceURL(traversal hcl.Traversal, urls map[string]struct{}) {
+	if len(traversal) < 2 {
+		return
+	}
+	vAttr, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return
+	}
+	if varURLs, exists := c.LookupVariableSourceURLs(vAttr.Name); exists {
+		addPlannerURLs(urls, varURLs)
+	}
+}
+
+func (c *SofaConfig) collectModuleOutputSourceURL(traversal hcl.Traversal, urls map[string]struct{}) {
+	addr, outputName, ok := workerspec.ParseModuleOutputTraversal(traversal)
+	if !ok {
+		return
+	}
+	if modURLs, exists := c.LookupModuleOutputSourceURLs(addr, outputName); exists {
+		addPlannerURLs(urls, modURLs)
+	}
+}
+
+func addPlannerURLs(urls map[string]struct{}, candidates []string) {
+	for _, u := range candidates {
+		if u != "" {
+			urls[u] = struct{}{}
+		}
+	}
 }
 
 var _ modulespec.ModulePlanner = (*SofaConfig)(nil)
