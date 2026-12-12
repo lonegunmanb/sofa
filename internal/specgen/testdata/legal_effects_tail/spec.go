@@ -6,7 +6,7 @@ package legaleffectstail
 import (
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/actorspec"
+	"github.com/lonegunmanb/sofa/nib/actorspec"
 )
 
 //sofa:actor name=TailActor type=TailActor package=legaleffectstail domain_type=TailDomain

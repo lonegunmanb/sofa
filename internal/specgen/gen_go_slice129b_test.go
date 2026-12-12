@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/specgen"
+	"github.com/lonegunmanb/sofa/nib/specgen"
 )
 
 // dispatchHarnessSource drives the slice-129b fixture: it declares the payload
@@ -22,8 +22,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/actorrt"
-	"github.com/lonegunmanb/sofa/internal/protocol"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
 type ClaimRequest struct {

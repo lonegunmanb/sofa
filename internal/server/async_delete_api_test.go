@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
 )
 
 // TestDeleteRunNoWaitQueryIsPlumbed proves the REST surface forwards `no_wait` into the backend and

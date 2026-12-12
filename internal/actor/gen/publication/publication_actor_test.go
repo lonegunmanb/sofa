@@ -9,8 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/internal/actor/gen/publication"
-	"github.com/lonegunmanb/sofa/internal/actorrt"
-	"github.com/lonegunmanb/sofa/internal/protocol"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
 // pushCall records one Git boundary invocation and the durable operation record

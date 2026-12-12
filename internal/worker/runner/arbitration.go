@@ -15,19 +15,19 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
-	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git"
-	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
-	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
-	"github.com/lonegunmanb/sofa/internal/plan"
-	"github.com/lonegunmanb/sofa/internal/provider"
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
-	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/artifact"
+	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
+	"github.com/lonegunmanb/sofa/nib/plan"
+	"github.com/lonegunmanb/sofa/nib/provider"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -618,19 +618,6 @@ func (r *WorkerRunner) captureWorkspaceDiff(ctx context.Context, workspaceDir, b
 	return diff, headSHA, truncated, nil
 }
 
-// arbitrationResumePlan returns the human-approved plan text carried by the directive.
-func (d *ArbitrationResumeDirective) arbitrationResumePlan() string {
-	if d == nil {
-		return ""
-	}
-	switch d.Action {
-	case ArbitrationDirectiveClarifyAndRework:
-		return strings.TrimSpace(d.HumanFeedback)
-	default:
-		return strings.TrimSpace(d.SelectedPlan)
-	}
-}
-
 // arbitrationResumeDecision renders the authoritative human decision line for both post-arbitration
 // prompts. It never derives anything from the QC ledger: the human ruling is the only new input.
 func arbitrationResumeDecision(d *ArbitrationResumeDirective) string {
@@ -671,7 +658,7 @@ func arbitrationFreshQCHumanNotice(d *ArbitrationResumeDirective) (string, strin
 	if decision == "" {
 		return "", ""
 	}
-	return decision, d.arbitrationResumePlan()
+	return decision, d.Plan()
 }
 
 // formatArbitrationResumeWorkPrompt builds the e3 Work prompt for an arbitration resume. The unmet
@@ -687,7 +674,7 @@ func formatArbitrationResumeWorkPrompt(
 		return ""
 	}
 	var expert1, expert2 *session.ArbitratorOpinion
-	plan := directive.arbitrationResumePlan()
+	plan := directive.Plan()
 	switch arbitrationSelectedRole(directive) {
 	case "expert1":
 		expert1 = &session.ArbitratorOpinion{

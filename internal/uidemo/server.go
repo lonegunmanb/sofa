@@ -11,7 +11,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/webui"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 )
 
 // Options configures a DemoServer instance.

@@ -2,7 +2,7 @@
 // state mutation, an index write, an increment or an effectful guard argument.
 package invalidrequireordering
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=OrderActor type=OrderActor package=invalidrequireordering domain_type=OrderDomain
 

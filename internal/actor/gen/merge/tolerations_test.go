@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

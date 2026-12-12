@@ -1,4 +1,4 @@
-package run
+package run_test
 
 import (
 	"context"
@@ -8,12 +8,13 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/golden"
-	actorconfig "github.com/lonegunmanb/sofa/internal/actor/config"
-	appcfg "github.com/lonegunmanb/sofa/internal/config"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	"github.com/lonegunmanb/sofa/internal/project"
+	actorconfig "github.com/lonegunmanb/sofa/nib/actor/config"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
+	appcfg "github.com/lonegunmanb/sofa/nib/config"
+	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -153,9 +154,9 @@ func TestRunActorResolvePlanSourcesLocalDefaultNeedsNoCredentials(t *testing.T) 
 
 	manager := &selfHostResolveConfigManager{}
 	adapter := &selfHostResolveGitAdapter{local: localRepo}
-	a := NewRunActor(RunOptions{GitAdapter: adapter, ConfigManager: manager})
+	a := run.NewRunActor(run.RunOptions{GitAdapter: adapter, ConfigManager: manager})
 
-	sources, refs, err := a.resolvePlanSources(context.Background(), "run-055-local", "default", nil, planned)
+	sources, refs, err := a.ResolvePlanSources(context.Background(), "run-055-local", "default", nil, planned)
 	require.NoError(t, err)
 
 	require.Len(t, sources, 1, "the shipped example declares exactly one source")
@@ -185,12 +186,12 @@ func TestRunActorResolvePlanSourcesTokenRefComesFromRunOverrides(t *testing.T) {
 
 	t.Run("missing credential rejects the run", func(t *testing.T) {
 		manager := &selfHostResolveConfigManager{}
-		a := NewRunActor(RunOptions{
+		a := run.NewRunActor(run.RunOptions{
 			GitAdapter:    &selfHostResolveGitAdapter{local: localRepo},
 			ConfigManager: manager,
 		})
 
-		_, _, err := a.resolvePlanSources(context.Background(), "run-055-token", "default", nil, planned)
+		_, _, err := a.ResolvePlanSources(context.Background(), "run-055-token", "default", nil, planned)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "missing source credentials for source.repo: GITHUB_TOKEN")
 		assert.Equal(t, []string{"GITHUB_TOKEN"}, manager.keys,
@@ -200,9 +201,9 @@ func TestRunActorResolvePlanSourcesTokenRefComesFromRunOverrides(t *testing.T) {
 	t.Run("run override resolves credential and rewritten url", func(t *testing.T) {
 		manager := &selfHostResolveConfigManager{}
 		adapter := &selfHostResolveGitAdapter{local: localRepo}
-		a := NewRunActor(RunOptions{GitAdapter: adapter, ConfigManager: manager})
+		a := run.NewRunActor(run.RunOptions{GitAdapter: adapter, ConfigManager: manager})
 
-		sources, _, err := a.resolvePlanSources(
+		sources, _, err := a.ResolvePlanSources(
 			context.Background(), "run-055-token", "default",
 			map[string]string{"GITHUB_TOKEN": "integration-token"}, planned,
 		)

@@ -7,8 +7,8 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
-	"github.com/lonegunmanb/sofa/internal/config"
-	toolspec "github.com/lonegunmanb/sofa/internal/tool/spec"
+	"github.com/lonegunmanb/sofa/nib/config"
+	toolspec "github.com/lonegunmanb/sofa/nib/tool/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

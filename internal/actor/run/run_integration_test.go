@@ -28,27 +28,28 @@ import (
 	"github.com/dapr/go-sdk/service/common"
 	daprhttp "github.com/dapr/go-sdk/service/http"
 	"github.com/go-chi/chi/v5"
-	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
-	genregistry "github.com/lonegunmanb/sofa/internal/actor/gen/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
-	"github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/blob"
-	appcfg "github.com/lonegunmanb/sofa/internal/config"
-	"github.com/lonegunmanb/sofa/internal/daprhost"
+	"github.com/lonegunmanb/sofa/internal/actor/node/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
-	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
-	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/internal/session"
-	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	actorcfg "github.com/lonegunmanb/sofa/nib/actor/config"
+	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	appcfg "github.com/lonegunmanb/sofa/nib/config"
+	"github.com/lonegunmanb/sofa/nib/daprhost"
+	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/plan"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -408,6 +409,8 @@ output "final_branch" {
 				return node.NewNodeActor(node.Options{
 					ClientProvider:    cpClientProvider,
 					SlotRetryInterval: 150 * time.Millisecond,
+					Hooks:             sofahooks.New(),
+					Domain:            sofahooks.New(),
 				})
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
@@ -511,45 +514,48 @@ output "final_branch" {
 		NodeReporter:      &itNodeOutcomeReporter{client: w1Client, killed: &worker1Killed},
 		HeartbeatInterval: 150 * time.Millisecond,
 		TempDir:           filepath.Join(rootDir, "worker1-tmp"),
-		NodeRunnerDepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-			remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(w1Client, req.RunID, req.NodeAddr, req.Epoch)
-			if cpErr != nil {
-				return runner.WorkerRunnerDeps{}, cpErr
-			}
-			return runner.WorkerRunnerDeps{
-				ControlPlane:  remoteCP,
-				GitAdapter:    git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv}),
-				BlobStore:     blobStore,
-				SandboxEngine: &itSandboxEngine{},
-				SessionLauncher: itSessionLauncherFunc(func(_ context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
-					wsDir := launchReq.MountLayout.HostWorkspaceDir
-					opener := &itFakeOpener{
-						onOpen: func(cfg harnessruntime.SessionConfig) harnessruntime.Session {
-							return &itFakeSession{
-								id:  fmt.Sprintf("w1-%s-e%d", req.NodeAddr, req.Epoch),
-								cfg: cfg,
-								onTurn: func(_ string, scfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
-									if req.NodeAddr == "worker.step1" {
-										require.NoError(t, os.WriteFile(filepath.Join(wsDir, "allowed", "step1.txt"), []byte("from-step1\n"), 0o644))
-										invokeITToolJSON(t, scfg, session.ToolSofaCompleteWork, map[string]string{"summary": "step1 done"})
-										return harnessruntime.TurnSummary{}, nil
-									}
-									// worker.step2 epoch 1: write checkpoint & block mid-RUNNING!
-									require.NoError(t, os.WriteFile(filepath.Join(wsDir, "allowed", "step2_e1.txt"), []byte("ckpt-e1\n"), 0o644))
-									invokeITToolJSON(t, scfg, session.ToolSofaCheckpoint, session.DiaryInput{
-										Completed: []string{"wrote allowed/step2_e1.txt"},
-										NextSteps: []string{"finish step2"},
-									})
-									step2CheckpointedOnce.Do(func() { close(step2CheckpointedCh) })
-									<-step2ReleaseCh
-									return harnessruntime.TurnSummary{}, context.Canceled
-								},
-							}
-						},
-					}
-					return &itSessionHandle{opener: opener}, nil
-				}),
-			}, nil
+		NodeExecutor: &runner.SofaNodeExecutor{
+			BlobStore: blobStore,
+			DepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
+				remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(w1Client, req.RunID, req.NodeAddr, req.Epoch)
+				if cpErr != nil {
+					return runner.WorkerRunnerDeps{}, cpErr
+				}
+				return runner.WorkerRunnerDeps{
+					ControlPlane:  remoteCP,
+					GitAdapter:    git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv}),
+					BlobStore:     blobStore,
+					SandboxEngine: &itSandboxEngine{},
+					SessionLauncher: itSessionLauncherFunc(func(_ context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
+						wsDir := launchReq.MountLayout.HostWorkspaceDir
+						opener := &itFakeOpener{
+							onOpen: func(cfg harnessruntime.SessionConfig) harnessruntime.Session {
+								return &itFakeSession{
+									id:  fmt.Sprintf("w1-%s-e%d", req.NodeAddr, req.Epoch),
+									cfg: cfg,
+									onTurn: func(_ string, scfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+										if req.NodeAddr == "worker.step1" {
+											require.NoError(t, os.WriteFile(filepath.Join(wsDir, "allowed", "step1.txt"), []byte("from-step1\n"), 0o644))
+											invokeITToolJSON(t, scfg, session.ToolSofaCompleteWork, map[string]string{"summary": "step1 done"})
+											return harnessruntime.TurnSummary{}, nil
+										}
+										// worker.step2 epoch 1: write checkpoint & block mid-RUNNING!
+										require.NoError(t, os.WriteFile(filepath.Join(wsDir, "allowed", "step2_e1.txt"), []byte("ckpt-e1\n"), 0o644))
+										invokeITToolJSON(t, scfg, session.ToolSofaCheckpoint, session.DiaryInput{
+											Completed: []string{"wrote allowed/step2_e1.txt"},
+											NextSteps: []string{"finish step2"},
+										})
+										step2CheckpointedOnce.Do(func() { close(step2CheckpointedCh) })
+										<-step2ReleaseCh
+										return harnessruntime.TurnSummary{}, context.Canceled
+									},
+								}
+							},
+						}
+						return &itSessionHandle{opener: opener}, nil
+					}),
+				}, nil
+			},
 		},
 	})
 	require.NoError(t, err)
@@ -673,48 +679,51 @@ output "final_branch" {
 		MergeReporter:     &itMergeResultReporter{client: w2Client},
 		HeartbeatInterval: 150 * time.Millisecond,
 		TempDir:           filepath.Join(rootDir, "worker2-tmp"),
-		NodeRunnerDepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-			remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(w2Client, req.RunID, req.NodeAddr, req.Epoch)
-			if cpErr != nil {
-				return runner.WorkerRunnerDeps{}, cpErr
-			}
-			return runner.WorkerRunnerDeps{
-				ControlPlane:  remoteCP,
-				GitAdapter:    git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv}),
-				BlobStore:     blobStore,
-				SandboxEngine: &itSandboxEngine{},
-				SessionLauncher: itSessionLauncherFunc(func(_ context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
-					wsDir := launchReq.MountLayout.HostWorkspaceDir
-					opener := &itFakeOpener{
-						onOpen: func(cfg harnessruntime.SessionConfig) harnessruntime.Session {
-							return &itFakeSession{
-								id:  fmt.Sprintf("w2-%s-e%d", req.NodeAddr, req.Epoch),
-								cfg: cfg,
-								onTurn: func(_ string, scfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
-									t.Logf("worker2 session turn start node=%s epoch=%d", req.NodeAddr, req.Epoch)
-									if req.NodeAddr == "worker.step1" {
+		NodeExecutor: &runner.SofaNodeExecutor{
+			BlobStore: blobStore,
+			DepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
+				remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(w2Client, req.RunID, req.NodeAddr, req.Epoch)
+				if cpErr != nil {
+					return runner.WorkerRunnerDeps{}, cpErr
+				}
+				return runner.WorkerRunnerDeps{
+					ControlPlane:  remoteCP,
+					GitAdapter:    git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv}),
+					BlobStore:     blobStore,
+					SandboxEngine: &itSandboxEngine{},
+					SessionLauncher: itSessionLauncherFunc(func(_ context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
+						wsDir := launchReq.MountLayout.HostWorkspaceDir
+						opener := &itFakeOpener{
+							onOpen: func(cfg harnessruntime.SessionConfig) harnessruntime.Session {
+								return &itFakeSession{
+									id:  fmt.Sprintf("w2-%s-e%d", req.NodeAddr, req.Epoch),
+									cfg: cfg,
+									onTurn: func(_ string, scfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+										t.Logf("worker2 session turn start node=%s epoch=%d", req.NodeAddr, req.Epoch)
+										if req.NodeAddr == "worker.step1" {
+											w2Mu.Lock()
+											step1ReranOnW2 = true
+											w2Mu.Unlock()
+										}
+										_, statE1 := os.Stat(filepath.Join(wsDir, "allowed", "step2_e1.txt"))
 										w2Mu.Lock()
-										step1ReranOnW2 = true
+										if req.Epoch >= 2 {
+											step2Epoch2Seen = true
+										}
+										step2E1FileRestor = statE1 == nil
 										w2Mu.Unlock()
-									}
-									_, statE1 := os.Stat(filepath.Join(wsDir, "allowed", "step2_e1.txt"))
-									w2Mu.Lock()
-									if req.Epoch >= 2 {
-										step2Epoch2Seen = true
-									}
-									step2E1FileRestor = statE1 == nil
-									w2Mu.Unlock()
 
-									require.NoError(t, os.WriteFile(filepath.Join(wsDir, "allowed", "step2_final.txt"), []byte("done-in-e2\n"), 0o644))
-									invokeITToolJSON(t, scfg, session.ToolSofaCompleteWork, map[string]string{"summary": "step2 done in epoch 2"})
-									return harnessruntime.TurnSummary{}, nil
-								},
-							}
-						},
-					}
-					return &itSessionHandle{opener: opener}, nil
-				}),
-			}, nil
+										require.NoError(t, os.WriteFile(filepath.Join(wsDir, "allowed", "step2_final.txt"), []byte("done-in-e2\n"), 0o644))
+										invokeITToolJSON(t, scfg, session.ToolSofaCompleteWork, map[string]string{"summary": "step2 done in epoch 2"})
+										return harnessruntime.TurnSummary{}, nil
+									},
+								}
+							},
+						}
+						return &itSessionHandle{opener: opener}, nil
+					}),
+				}, nil
+			},
 		},
 	})
 	require.NoError(t, err)
@@ -1007,6 +1016,8 @@ func startAfterChainITEnvWithOptions(
 		return node.NewNodeActor(node.Options{
 			ClientProvider:    cpClientProvider,
 			SlotRetryInterval: 150 * time.Millisecond,
+			Hooks:             sofahooks.New(),
+			Domain:            sofahooks.New(),
 		})
 	})
 	cpSvc.RegisterActorImplFactoryContext(func() actor.ServerContext {
@@ -1135,52 +1146,55 @@ func startAfterChainITEnvWithOptions(
 		MergeReporter:       &itMergeResultReporter{client: wClient},
 		HeartbeatInterval:   150 * time.Millisecond,
 		TempDir:             filepath.Join(rootDir, "worker-tmp"),
-		NodeRunnerDepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-			remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(wClient, req.RunID, req.NodeAddr, req.Epoch)
-			if cpErr != nil {
-				return runner.WorkerRunnerDeps{}, cpErr
-			}
-			return runner.WorkerRunnerDeps{
-				ControlPlane:  remoteCP,
-				GitAdapter:    decorateGitAdapter(git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv})),
-				BlobStore:     blobStore,
-				SandboxEngine: &itSandboxEngine{},
-				SessionLauncher: itSessionLauncherFunc(func(_ context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
-					wsDir := launchReq.MountLayout.HostWorkspaceDir
-					// The fake launcher replaces HostSessionLauncher, so it owns the go_tool
-					// compile+stage step that the real host launcher performs.
-					if err := stageITGoTools(launchReq); err != nil {
-						return nil, err
-					}
-					opener := &itFakeOpener{
-						onOpen: func(sessionCfg harnessruntime.SessionConfig) harnessruntime.Session {
-							return &itFakeSession{
-								id:  fmt.Sprintf("it-%s-e%d", req.NodeAddr, req.Epoch),
-								cfg: sessionCfg,
-								onTurn: func(_ string, scfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
-									if opts.onTurn != nil {
-										if turnErr := opts.onTurn(req.NodeAddr, wsDir, scfg); turnErr != nil {
-											return harnessruntime.TurnSummary{}, turnErr
+		NodeExecutor: &runner.SofaNodeExecutor{
+			BlobStore: blobStore,
+			DepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
+				remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(wClient, req.RunID, req.NodeAddr, req.Epoch)
+				if cpErr != nil {
+					return runner.WorkerRunnerDeps{}, cpErr
+				}
+				return runner.WorkerRunnerDeps{
+					ControlPlane:  remoteCP,
+					GitAdapter:    decorateGitAdapter(git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv})),
+					BlobStore:     blobStore,
+					SandboxEngine: &itSandboxEngine{},
+					SessionLauncher: itSessionLauncherFunc(func(_ context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
+						wsDir := launchReq.MountLayout.HostWorkspaceDir
+						// The fake launcher replaces HostSessionLauncher, so it owns the go_tool
+						// compile+stage step that the real host launcher performs.
+						if err := stageITGoTools(launchReq); err != nil {
+							return nil, err
+						}
+						opener := &itFakeOpener{
+							onOpen: func(sessionCfg harnessruntime.SessionConfig) harnessruntime.Session {
+								return &itFakeSession{
+									id:  fmt.Sprintf("it-%s-e%d", req.NodeAddr, req.Epoch),
+									cfg: sessionCfg,
+									onTurn: func(_ string, scfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+										if opts.onTurn != nil {
+											if turnErr := opts.onTurn(req.NodeAddr, wsDir, scfg); turnErr != nil {
+												return harnessruntime.TurnSummary{}, turnErr
+											}
+										} else {
+											require.NoError(t, os.WriteFile(
+												filepath.Join(wsDir, "allowed", "after_chain.txt"),
+												[]byte("after-chain\n"),
+												0o644,
+											))
 										}
-									} else {
-										require.NoError(t, os.WriteFile(
-											filepath.Join(wsDir, "allowed", "after_chain.txt"),
-											[]byte("after-chain\n"),
-											0o644,
-										))
-									}
-									if opts.ownsCompletion != nil && opts.ownsCompletion(req.NodeAddr) {
+										if opts.ownsCompletion != nil && opts.ownsCompletion(req.NodeAddr) {
+											return harnessruntime.TurnSummary{}, nil
+										}
+										invokeITToolJSON(t, scfg, session.ToolSofaCompleteWork, map[string]string{"summary": "done"})
 										return harnessruntime.TurnSummary{}, nil
-									}
-									invokeITToolJSON(t, scfg, session.ToolSofaCompleteWork, map[string]string{"summary": "done"})
-									return harnessruntime.TurnSummary{}, nil
-								},
-							}
-						},
-					}
-					return &itSessionHandle{opener: opener}, nil
-				}),
-			}, nil
+									},
+								}
+							},
+						}
+						return &itSessionHandle{opener: opener}, nil
+					}),
+				}, nil
+			},
 		},
 	})
 	require.NoError(t, err)

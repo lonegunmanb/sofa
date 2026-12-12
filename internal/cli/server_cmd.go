@@ -20,28 +20,30 @@ import (
 	"github.com/dapr/go-sdk/actor"
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/dapr/go-sdk/service/common"
-	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
-	genregistry "github.com/lonegunmanb/sofa/internal/actor/gen/registry"
-	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
-	"github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/actor/relay"
-	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/artifact"
-	"github.com/lonegunmanb/sofa/internal/blob"
-	s3blob "github.com/lonegunmanb/sofa/internal/blob/s3"
-	"github.com/lonegunmanb/sofa/internal/daprhost"
+	"github.com/lonegunmanb/sofa/internal/actor/node/sofahooks"
+	runsofahooks "github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
-	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/internal/server"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
-	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	"github.com/lonegunmanb/sofa/internal/webui"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	actorcfg "github.com/lonegunmanb/sofa/nib/actor/config"
+	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/mcpjournal"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
+	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	s3blob "github.com/lonegunmanb/sofa/nib/blob/s3"
+	"github.com/lonegunmanb/sofa/nib/daprhost"
+	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
+	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 	"github.com/spf13/cobra"
 )
 
@@ -510,34 +512,42 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		MergeReporter:          adapter,
 		TempDir:                DevWorkerTempDir(absStateDir, cfg.TempDir),
 		PluginDir:              strings.TrimSpace(cfg.PluginDir),
-		NodeRunnerDepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-			c := cpClientProvider()
-			remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
-			if cpErr != nil {
-				return runner.WorkerRunnerDeps{}, cpErr
-			}
-			gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv})
-			nodeEng := sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
-				Host: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
-				Container: sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
-					RuntimeBin:  runtimeBin,
-					GitAdapter:  gitAdapter,
-					TLSTempRoot: DevWorkerTempDir(absStateDir, cfg.TempDir),
-				}),
-			})
-			installer := harnessinstaller.NewInstaller()
-			toolCacheDir := filepath.Join(absStateDir, "tool-cache")
-			return runner.WorkerRunnerDeps{
-				ControlPlane:    remoteCP,
-				GitAdapter:      gitAdapter,
-				BlobStore:       blobStore,
-				ArtifactSvc:     artifact.NewService(blobStore, artifact.ServiceOptions{}),
-				SandboxEngine:   nodeEng,
-				SessionLauncher: devSessionLauncher(installer, toolCacheDir, 60*time.Second),
-				ToolExecFactory: func(containerID string) toolruntime.ContainerExecFunc {
-					return toolruntime.NewPodmanContainerExec(nodeEng, containerID)
-				},
-			}, nil
+		ActionExecutor:         runner.NewSofaActionExecutor(),
+		TrapPoller:             runner.NewSofaTrapPoller(),
+		MergeExecutor:          runner.NewSofaMergeExecutor(),
+		SidecarOpener:          runner.NewSofaSidecarOpener(),
+		NodeExecutor: &runner.SofaNodeExecutor{
+			BlobStore: blobStore,
+			DepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
+				c := cpClientProvider()
+				remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
+				if cpErr != nil {
+					return runner.WorkerRunnerDeps{}, cpErr
+				}
+				remoteCP.WithDomain(sofahooks.New())
+				gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv})
+				nodeEng := sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
+					Host: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
+					Container: sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
+						RuntimeBin:  runtimeBin,
+						GitAdapter:  gitAdapter,
+						TLSTempRoot: DevWorkerTempDir(absStateDir, cfg.TempDir),
+					}),
+				})
+				installer := harnessinstaller.NewInstaller()
+				toolCacheDir := filepath.Join(absStateDir, "tool-cache")
+				return runner.WorkerRunnerDeps{
+					ControlPlane:    remoteCP,
+					GitAdapter:      gitAdapter,
+					BlobStore:       blobStore,
+					ArtifactSvc:     artifact.NewService(blobStore, artifact.ServiceOptions{}),
+					SandboxEngine:   nodeEng,
+					SessionLauncher: devSessionLauncher(installer, toolCacheDir, 60*time.Second),
+					ToolExecFactory: func(containerID string) toolruntime.ContainerExecFunc {
+						return toolruntime.NewPodmanContainerExec(nodeEng, containerID)
+					},
+				}, nil
+			},
 		},
 	})
 	if err != nil {
@@ -968,6 +978,8 @@ func registerControlPlaneActors(
 			ClientProvider: cpClientProvider,
 			BlobStore:      blobStore,
 			RelayPublisher: wiring.relayPublisher,
+			Hooks:          sofahooks.New(),
+			Domain:         sofahooks.New(),
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
@@ -996,7 +1008,8 @@ func registerControlPlaneActors(
 			BundleCacheRoot:    bundleCacheRoot,
 			GitAdapter:         gitAdapter,
 			TaskDispatcher:     wiring.taskDispatcher,
-			PublicationFactory: run.NewPublicationControllerFactory(gitAdapter),
+			PublicationFactory: runsofahooks.NewPublicationControllerFactory(gitAdapter),
+			Hooks:              runsofahooks.SofaRunHooks{},
 		})
 	})
 }

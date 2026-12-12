@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/specgen"
 	"github.com/lonegunmanb/sofa/internal/tlcrunner"
+	"github.com/lonegunmanb/sofa/nib/specgen"
 )
 
 // formalTimeout bounds one containerised TLC run.

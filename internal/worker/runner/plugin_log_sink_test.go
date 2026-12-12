@@ -14,10 +14,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
-	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
-	"github.com/lonegunmanb/sofa/internal/provider"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
+	"github.com/lonegunmanb/sofa/nib/provider"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

@@ -2,7 +2,7 @@
 // into executable Go guard code via s.BranchRequire and an if condition.
 package invalid_bound_guard
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=MergeActor type=MergeActor package=invalid_bound_guard domain_type=MergeDomain
 //tla:bound MaxEpoch = 2

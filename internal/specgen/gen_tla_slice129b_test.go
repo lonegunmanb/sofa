@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/specgen"
+	"github.com/lonegunmanb/sofa/nib/specgen"
 )
 
 // setActorModule renders the slice-129b TLA+ fixture.

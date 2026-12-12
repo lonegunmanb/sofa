@@ -11,6 +11,8 @@ import (
 	"os"
 	"strings"
 	"sync"
+
+	nibspec "github.com/lonegunmanb/sofa/nib/spec"
 )
 
 const (
@@ -18,11 +20,11 @@ const (
 	GitignoreFileName = ".gitignore"
 
 	// GitignoreActionRead returns the current file without mutating it.
-	GitignoreActionRead = "read"
+	GitignoreActionRead = nibspec.GitignoreActionRead
 	// GitignoreActionAdd appends patterns that are not already present.
-	GitignoreActionAdd = "add"
+	GitignoreActionAdd = nibspec.GitignoreActionAdd
 	// GitignoreActionRemove deletes exact pattern lines.
-	GitignoreActionRemove = "remove"
+	GitignoreActionRemove = nibspec.GitignoreActionRemove
 
 	// maxGitignoreBytes bounds how much of a .gitignore the host is willing to read; a file that
 	// large is not a real ignore list and is rejected instead of loaded into memory.
@@ -32,26 +34,15 @@ const (
 	maxTrackedIgnoreMatches = 20
 )
 
-// GitignoreReadResult is the host-side view of a workspace .gitignore.
-type GitignoreReadResult struct {
-	Path     string   `json:"path"`
-	Content  string   `json:"content"`
-	Patterns []string `json:"patterns"`
-	Trusted  bool     `json:"trusted"`
-}
+// GitignoreReadResult is a real alias onto the generic nib DTO.
+//
+// Deprecated: use nib/spec.GitignoreReadResult instead.
+type GitignoreReadResult = nibspec.GitignoreReadResult
 
-// GitignoreUpdateResult describes one add/remove mutation and its warnings.
-type GitignoreUpdateResult struct {
-	Path     string   `json:"path"`
-	Action   string   `json:"action"`
-	Added    []string `json:"added,omitempty"`
-	Removed  []string `json:"removed,omitempty"`
-	Skipped  []string `json:"skipped,omitempty"`
-	Patterns []string `json:"patterns"`
-	Warnings []string `json:"warnings,omitempty"`
-	SHA256   string   `json:"sha256"`
-	Trusted  bool     `json:"trusted"`
-}
+// GitignoreUpdateResult is a real alias onto the generic nib DTO.
+//
+// Deprecated: use nib/spec.GitignoreUpdateResult instead.
+type GitignoreUpdateResult = nibspec.GitignoreUpdateResult
 
 // hostGitignoreTrust records the SHA-256 of every .gitignore the host itself wrote. The registry is
 // process memory only: it is never persisted, so a restarted epoch falls back to "not trusted" and

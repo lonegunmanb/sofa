@@ -8,11 +8,11 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/golden"
-	"github.com/lonegunmanb/sofa/internal/actor/node"
-	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
-	"github.com/lonegunmanb/sofa/internal/provider"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
+	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
+	"github.com/lonegunmanb/sofa/nib/provider"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -24,7 +24,9 @@ func configSummaryDispatchReq(t *testing.T) *node.StartOrResumeReq {
 	req.RequiredArch = "linux/amd64"
 	req.SystemPrompt = "system prompt text"
 	req.Prompt = "prompt-secret"
-	req.Worker = workerspec.Config{
+	// cty marks cannot cross the opaque worker-plan seam, so the dispatch-time flag carries them.
+	req.PromptSensitive = true
+	req.Worker = workerPlan(t, workerspec.Config{
 		Model:               "gpt-5",
 		Profile:             "work-profile",
 		ReasoningEffort:     "high",
@@ -95,7 +97,7 @@ func configSummaryDispatchReq(t *testing.T) *node.StartOrResumeReq {
 			MaxReworks: 2,
 			Artifacts:  []string{"summary"},
 		}},
-	}
+	})
 	req.Sandboxes = map[string]sandboxspec.SandboxConfig{
 		"sandbox.work": {
 			Runtime: "podman",

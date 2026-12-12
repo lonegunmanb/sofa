@@ -2,7 +2,7 @@
 // directive must fail closed instead of silently generating a default factory.
 package invalidconstructor
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=BadActor type=BadActor package=invalidconstructor domain_type=BadDomain constructor=automatic
 

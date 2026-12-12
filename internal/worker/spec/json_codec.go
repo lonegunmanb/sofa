@@ -92,41 +92,6 @@ func (u *ToolUse) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// MarshalJSON preserves Sources (cty.Value) on ImportArtifact across JSON RPCs.
-func (i ImportArtifact) MarshalJSON() ([]byte, error) {
-	type alias ImportArtifact
-	src, err := encodeCtyValue(i.Sources)
-	if err != nil {
-		return nil, err
-	}
-	return json.Marshal(struct {
-		alias
-		Sources *wireCtyValue `json:"Sources,omitempty"`
-	}{
-		alias:   alias(i),
-		Sources: src,
-	})
-}
-
-// UnmarshalJSON restores Sources (cty.Value) on ImportArtifact from JSON.
-func (i *ImportArtifact) UnmarshalJSON(data []byte) error {
-	type alias ImportArtifact
-	var wire struct {
-		alias
-		Sources *wireCtyValue `json:"Sources,omitempty"`
-	}
-	if err := json.Unmarshal(data, &wire); err != nil {
-		return err
-	}
-	*i = ImportArtifact(wire.alias)
-	src, err := decodeCtyValue(wire.Sources)
-	if err != nil {
-		return err
-	}
-	i.Sources = src
-	return nil
-}
-
 // MarshalJSON preserves cty.Value fields on QCConfig across JSON RPCs.
 func (q QCConfig) MarshalJSON() ([]byte, error) {
 	type alias QCConfig

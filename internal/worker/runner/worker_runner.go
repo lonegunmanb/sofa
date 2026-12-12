@@ -14,44 +14,35 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/lonegunmanb/sofa/internal/artifact"
-	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git"
-	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
-	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
-	mcppkg "github.com/lonegunmanb/sofa/internal/mcp"
-	"github.com/lonegunmanb/sofa/internal/plan"
-	"github.com/lonegunmanb/sofa/internal/provider"
-	"github.com/lonegunmanb/sofa/internal/redact"
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
-	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
+	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
+	"github.com/lonegunmanb/sofa/nib/plan"
+	"github.com/lonegunmanb/sofa/nib/provider"
+	"github.com/lonegunmanb/sofa/nib/redact"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/zclconf/go-cty/cty"
 )
 
-// secretRedactorKey scopes the per-execution secret redactor on the runner context, so the single
-// trusted checkpoint writer can scrub agent-authored diary text before it is persisted.
-type secretRedactorKey struct{}
-
 // WithSecretRedactor attaches the execution redactor to ctx. A nil redactor leaves ctx untouched.
+// The context key lives in nib/worker/executor so the daemon and the runner share exactly one.
 func WithSecretRedactor(ctx context.Context, r *redact.Redactor) context.Context {
-	if r == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, secretRedactorKey{}, r)
+	return nibexecutor.WithSecretRedactor(ctx, r)
 }
 
 // SecretRedactorFromContext returns the redactor attached by WithSecretRedactor, if any.
 func SecretRedactorFromContext(ctx context.Context) *redact.Redactor {
-	if ctx == nil {
-		return nil
-	}
-	r, _ := ctx.Value(secretRedactorKey{}).(*redact.Redactor)
-	return r
+	return nibexecutor.SecretRedactorFromContext(ctx)
 }
 
 // WorkerRunner orchestrates single-node Work -> Freeze -> Gatekeeper -> Read-Only QC -> Publish execution.

@@ -3,8 +3,9 @@ name: Formal actor specs
 # Smart differential TLC gate for the model-driven Actor specs.
 #
 # Every path that can change a verified artefact re-runs the gate. That includes
-# the generator, the runtime primitives, the domain packages under each actor and
-# the committed verification tree itself, so hand-editing a generated *.gen.go or
+# the generator, the runtime primitives, the domain packages under each actor
+# (both the legacy internal/actor tree and the extracted nib/actor tree) and the
+# committed verification tree itself, so hand-editing a generated *.gen.go or
 # silently rewriting proofs.lock.json cannot slip through with a "docs only"
 # change set.
 on:
@@ -22,6 +23,13 @@ on:
       - 'internal/actor/merge/**'
       - 'internal/actor/registry/**'
       - 'internal/actor/gen/**'
+      - 'nib/actor/**'
+      - 'nib/actorrt/**'
+      - 'nib/actorspec/**'
+      - 'nib/daprhost/**'
+      - 'nib/sched/**'
+      - 'nib/spec/**'
+      - 'nib/specgen/**'
       - 'verification/tla/**'
       - 'scripts/fetch-tla2tools.*'
       - 'scripts/verify-tla.*'
@@ -39,6 +47,13 @@ on:
       - 'internal/actor/merge/**'
       - 'internal/actor/registry/**'
       - 'internal/actor/gen/**'
+      - 'nib/actor/**'
+      - 'nib/actorrt/**'
+      - 'nib/actorspec/**'
+      - 'nib/daprhost/**'
+      - 'nib/sched/**'
+      - 'nib/spec/**'
+      - 'nib/specgen/**'
       - 'verification/tla/**'
       - 'scripts/fetch-tla2tools.*'
       - 'scripts/verify-tla.*'
@@ -79,8 +94,10 @@ jobs:
           cache: true
 
       # Domain purity gate: milliseconds, and it fails before any container work.
+      # The extracted nib/actor/*/domain packages are gated exactly like the
+      # internal/actor/*/domain ones they came from.
       - name: Hook purity
-        run: go run ./cmd/hookspurity ./internal/actor/...
+        run: go run ./cmd/hookspurity ./internal/actor/... ./nib/actor/...
 
       - name: Fetch pinned TLC jar
         run: bash scripts/fetch-tla2tools.sh

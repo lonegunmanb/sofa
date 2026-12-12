@@ -18,21 +18,23 @@ import (
 
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/lonegunmanb/golden"
-	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
-	"github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/artifact"
-	"github.com/lonegunmanb/sofa/internal/blob"
-	appcfg "github.com/lonegunmanb/sofa/internal/config"
+	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/diverge"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	actorcfg "github.com/lonegunmanb/sofa/nib/actor/config"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
+	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	appcfg "github.com/lonegunmanb/sofa/nib/config"
+	"github.com/lonegunmanb/sofa/nib/plan"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -1225,6 +1227,7 @@ func newRunHarnessTunedWithDeps(t *testing.T, runID string, deps *sharedRunDeps,
 		ProcessLister:     procLister,
 		ActionDispatcher:  actionDisp,
 		Clock:             clock.Now,
+		Hooks:             sofahooks.SofaRunHooks{},
 	}
 	if tune != nil {
 		tune(&runOpts)
@@ -1282,6 +1285,7 @@ func (h *runHarness) rebuildColdRunActor(t *testing.T) {
 		SlotManager:        h.slotMgr,
 		Clock:              h.clock.Now,
 		PublicationFactory: h.publicationFactory,
+		Hooks:              sofahooks.SofaRunHooks{},
 	})
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
@@ -1322,6 +1326,7 @@ func (h *runHarness) useDaprRelayMode(t *testing.T) {
 		ActionDispatcher:   h.actionDisp,
 		Clock:              h.clock.Now,
 		PublicationFactory: h.publicationFactory,
+		Hooks:              sofahooks.SofaRunHooks{},
 	})
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
@@ -2880,6 +2885,7 @@ func TestRunActor_DispatchDecoupledAndDeleteRunCleansWorkerBundles(t *testing.T)
 
 	cpBundleRoot := filepath.Join(t.TempDir(), "cp-bundles")
 	h.runActor = run.NewRunActor(run.RunOptions{
+		Hooks:                sofahooks.SofaRunHooks{},
 		BlobStore:            h.blobStore,
 		BundleCacheRoot:      cpBundleRoot,
 		NodeController:       h.nodeCtrl,
@@ -3022,6 +3028,7 @@ func TestRunActor_SyncStartOrResumeFailedTransitionsRunToFailed(t *testing.T) {
 	t.Parallel()
 	h := newRunHarness(t, "run-sync-fail-001")
 	h.runActor = run.NewRunActor(run.RunOptions{
+		Hooks:             sofahooks.SofaRunHooks{},
 		BlobStore:         h.blobStore,
 		BundleCacheRoot:   t.TempDir(),
 		NodeController:    &syncFailNodeController{fakeNodeController: h.nodeCtrl, failAddr: "worker.w1", failMsg: "missing required managed env/secret keys: MISSING_SECRET"},
@@ -5038,6 +5045,7 @@ func (h *runHarness) rebindGitAdapter(t *testing.T, adapter git.Adapter) {
 		ActionDispatcher:   h.actionDisp,
 		Clock:              h.clock.Now,
 		PublicationFactory: h.publicationFactory,
+		Hooks:              sofahooks.SofaRunHooks{},
 	})
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
@@ -7143,15 +7151,15 @@ func TestRunActor_NodeOverridesApplyAtDispatchAndSurviveReload(t *testing.T) {
 	planRecBefore := h.nodeCtrl.snapshot(h.runID, "worker.plan")
 	require.Equal(t, 1, planRecBefore.startCalls, "the upstream must dispatch first")
 	require.NotNil(t, planRecBefore.lastReq)
-	assert.Equal(t, "gpt-5", planRecBefore.lastReq.Worker.Model, "an unrelated node must keep the plan model")
+	assert.Equal(t, "gpt-5", decodeWorkerPlan(t, planRecBefore.lastReq.Worker).Model, "an unrelated node must keep the plan model")
 	assert.NotContains(t, planRecBefore.lastReq.RequiredEnvKeys, "ALT_HARNESS_TOKEN")
 	h.completeNode(t, "worker.plan", git.WorkBranchName(h.runID, "worker.plan"), shaW1, nil)
 
 	implRec := h.nodeCtrl.snapshot(h.runID, "worker.impl")
 	require.Equal(t, 1, implRec.startCalls, "the overridden node must dispatch")
 	require.NotNil(t, implRec.lastReq)
-	assert.Equal(t, "gpt-4.1", implRec.lastReq.Worker.Model, "the override must be the effective model")
-	assert.Equal(t, "harness.alt", ctyAddress(t, implRec.lastReq.Worker.Harness),
+	assert.Equal(t, "gpt-4.1", decodeWorkerPlan(t, implRec.lastReq.Worker).Model, "the override must be the effective model")
+	assert.Equal(t, "harness.alt", ctyAddress(t, decodeWorkerPlan(t, implRec.lastReq.Worker).Harness),
 		"the override must be the effective harness")
 	assert.Contains(t, implRec.lastReq.RequiredEnvKeys, "ALT_HARNESS_TOKEN",
 		"a switched harness must pull its credential env refs")
@@ -7476,6 +7484,14 @@ merge "top" {
 	require.NotNil(t, topReq, "merge.top must enqueue upstream serialized_worker.chain")
 	assert.GreaterOrEqual(t, topReq.SourceEpoch, uint64(1),
 		"upstream serialized_worker source must supply positive SourceEpoch (>= 1), not zero CurrentEpoch")
+}
+
+// decodeWorkerPlan decodes the opaque node worker plan carried over the substrate seam.
+func decodeWorkerPlan(t *testing.T, raw json.RawMessage) workerspec.Config {
+	t.Helper()
+	var cfg workerspec.Config
+	require.NoError(t, json.Unmarshal(raw, &cfg))
+	return cfg
 }
 
 // ctyAddress reads the `address` attribute of a plan resource reference value.

@@ -6,9 +6,9 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/golden"
-	"github.com/lonegunmanb/sofa/internal/config"
 	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/config"
 	"github.com/stretchr/testify/require"
 )
 

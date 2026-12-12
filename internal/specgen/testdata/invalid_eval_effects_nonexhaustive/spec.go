@@ -4,7 +4,7 @@
 // outcome switch.
 package invalidevaleffectsnonexhaustive
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=ProbeActor type=ProbeActor package=invalid_eval_effects_nonexhaustive domain_type=ProbeDomain
 

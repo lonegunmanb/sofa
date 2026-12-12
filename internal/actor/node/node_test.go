@@ -21,21 +21,22 @@ import (
 
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/lonegunmanb/golden"
-	"github.com/lonegunmanb/sofa/internal/actor/config"
-	"github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/actor/relay"
-	"github.com/lonegunmanb/sofa/internal/artifact"
-	"github.com/lonegunmanb/sofa/internal/blob"
+	"github.com/lonegunmanb/sofa/internal/actor/node/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/protocol"
-	"github.com/lonegunmanb/sofa/internal/provider"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/actor/config"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/protocol"
+	"github.com/lonegunmanb/sofa/nib/provider"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -639,6 +640,8 @@ func newTestRigWithStore(t *testing.T, runID, nodeAddr string, store blob.Store)
 
 	makeActor := func() *node.NodeActor {
 		a := node.NewNodeActor(node.Options{
+			Hooks:             sofahooks.New(),
+			Domain:            sofahooks.New(),
 			ConfigResolver:    cfg,
 			SlotManager:       slots,
 			WorkerDispatcher:  workers,
@@ -671,6 +674,8 @@ func newTestRigWithStore(t *testing.T, runID, nodeAddr string, store blob.Store)
 // actually persisted rather than merely cached on the live actor.
 func (r *testRig) freshActor() *node.NodeActor {
 	a := node.NewNodeActor(node.Options{
+		Hooks:             sofahooks.New(),
+		Domain:            sofahooks.New(),
 		ConfigResolver:    r.cfg,
 		SlotManager:       r.slots,
 		WorkerDispatcher:  r.workers,
@@ -686,6 +691,8 @@ func (r *testRig) freshActor() *node.NodeActor {
 
 func (r *testRig) newDaprModeActor() *node.NodeActor {
 	a := node.NewNodeActor(node.Options{
+		Hooks:             sofahooks.New(),
+		Domain:            sofahooks.New(),
 		ClientProvider:    func() daprclient.Client { return nil },
 		ConfigResolver:    r.cfg,
 		SlotManager:       r.slots,
@@ -708,7 +715,7 @@ func baseStartReq(runID, nodeAddr string) *node.StartOrResumeReq {
 		RepoURL:     "https://example.com/repo.git",
 		BasedSource: "main",
 		BaseSHA:     sha1,
-		Worker:      workerspec.Config{},
+		Worker:      mustWorkerPlan(workerspec.Config{}),
 	}
 }
 
@@ -873,7 +880,7 @@ func TestNodeActor_QueuedSlotReminderRetryAndExplicitPersistence(t *testing.T) {
 	assert.NotEmpty(t, rig.reminders.unregistered)
 
 	// Rehydrate a brand-new NodeActor from the same memoryStateManager to verify explicit Set+Save inside ReminderCall.
-	reloaded := node.NewNodeActor(node.Options{})
+	reloaded := node.NewNodeActor(node.Options{Hooks: sofahooks.New(), Domain: sofahooks.New()})
 	reloaded.SetID(rig.actorID)
 	reloaded.SetStateManager(rig.sm)
 	reloadedState, err := reloaded.GetState(ctx, &node.GetNodeStateReq{})
@@ -1316,12 +1323,12 @@ func TestNodeActor_BranchLedgerSyncAndReworkRerun(t *testing.T) {
 	cp1, err := node.NewRemoteNodeControlPlane(rig.stub, 1)
 	require.NoError(t, err)
 	err = cp1.RegisterWorkBranch(ctx, 1, "https://example.com/repo.git", "main", sha1)
-	require.ErrorIs(t, err, git.ErrProtectedSourceBranch)
+	require.ErrorIs(t, err, node.ErrProtectedSourceRef)
 
 	workBranch := git.WorkBranchName(runID, nodeAddr)
 	require.NoError(t, cp1.RegisterWorkBranch(ctx, 1, "https://example.com/repo.git", workBranch, sha1))
 	require.Len(t, rig.runNotify.branches, 1)
-	assert.Equal(t, git.KindWorkBranch, rig.runNotify.branches[0].Kind)
+	assert.Equal(t, node.RefKindWork, rig.runNotify.branches[0].Kind)
 
 	// AdvanceForRework with upgraded BaseSHA=sha2 must not carry stale publication state.
 	reworkResp, err := rig.actor.AdvanceForRework(ctx, &node.AdvanceForReworkReq{
@@ -1939,7 +1946,7 @@ func TestNodeActor_DispatchSpecImportsAndProviderHeadersJSONRoundTrip(t *testing
 		RunID:    "run-json-codec",
 		NodeAddr: "worker.impl",
 		RepoURL:  "https://example.com/repo.git",
-		Worker: workerspec.Config{
+		Worker: workerPlan(t, workerspec.Config{
 			Imports: map[string]workerspec.ImportArtifact{
 				"design_spec": {
 					Name:    "design_spec",
@@ -1948,7 +1955,7 @@ func TestNodeActor_DispatchSpecImportsAndProviderHeadersJSONRoundTrip(t *testing
 					Sources: importSources,
 				},
 			},
-		},
+		}),
 		ModelProviders: map[string]provider.Config{
 			"nested": {
 				Type:     provider.TypeOpenAI,
@@ -1969,13 +1976,16 @@ func TestNodeActor_DispatchSpecImportsAndProviderHeadersJSONRoundTrip(t *testing
 	var decodedSpec node.DispatchSpec
 	require.NoError(t, json.Unmarshal(rawSpec, &decodedSpec))
 
-	// Also verify daemon.StartNodeRequest round-trip.
+	// Also verify daemon.StartNodeRequest round-trip. The substrate carries the sofa-only
+	// `worker` block as opaque JSON, so the test marshals it exactly as the producer does.
+	workerJSON, err := json.Marshal(decodedSpec.Worker)
+	require.NoError(t, err)
 	startReq := daemon.StartNodeRequest{
 		RunID:          spec.RunID,
 		NodeAddr:       spec.NodeAddr,
 		Epoch:          1,
 		RepoURL:        spec.RepoURL,
-		Worker:         decodedSpec.Worker,
+		Worker:         workerJSON,
 		ModelProviders: decodedSpec.ModelProviders,
 	}
 	rawStart, err := json.Marshal(startReq)
@@ -1984,7 +1994,9 @@ func TestNodeActor_DispatchSpecImportsAndProviderHeadersJSONRoundTrip(t *testing
 	var decodedStart daemon.StartNodeRequest
 	require.NoError(t, json.Unmarshal(rawStart, &decodedStart))
 
-	gotImport := decodedStart.Worker.Imports["design_spec"]
+	var decodedWorker workerspec.Config
+	require.NoError(t, json.Unmarshal(decodedStart.Worker, &decodedWorker))
+	gotImport := decodedWorker.Imports["design_spec"]
 	require.NotEqual(t, cty.NilVal, gotImport.Sources)
 	require.Equal(t, 1, gotImport.Sources.LengthInt())
 	assert.Equal(t, "art-1", gotImport.Sources.Index(cty.NumberIntVal(0)).GetAttr("id").AsString())
@@ -2888,7 +2900,7 @@ func TestNodeActor_CheckpointTimelineSeqSurvivesStateRoundTrip(t *testing.T) {
 
 	// A brand-new actor rehydrated from the same persisted state must still see the position: this is
 	// exactly the standalone/Dapr restart path that rebuilds the replay.
-	reloaded := node.NewNodeActor(node.Options{})
+	reloaded := node.NewNodeActor(node.Options{Hooks: sofahooks.New(), Domain: sofahooks.New()})
 	reloaded.SetID(rig.actorID)
 	reloaded.SetStateManager(rig.sm)
 	reloadedState, err := reloaded.GetState(ctx, &node.GetNodeStateReq{})
@@ -3866,13 +3878,13 @@ func TestNodeActor_ClaimRequestsHostCapabilityForHostSandbox(t *testing.T) {
 			req.Sandboxes = map[string]sandboxspec.SandboxConfig{
 				"sandbox.pool": {Runtime: tc.runtime},
 			}
-			req.Worker = workerspec.Config{
+			req.Worker = workerPlan(t, workerspec.Config{
 				Sandbox: cty.ObjectVal(map[string]cty.Value{
 					"address": cty.StringVal("sandbox.pool"),
 					"kind":    cty.StringVal("sandbox"),
 					"name":    cty.StringVal("pool"),
 				}),
-			}
+			})
 
 			resp, err := rig.actor.StartOrResume(ctx, req)
 			require.NoError(t, err)
@@ -4745,6 +4757,8 @@ func (p *recordingRelayPublisher) wakeMethods() []string {
 // that enables the slice-108 outbox and fast-intake behaviour.
 func (r *testRig) newRelayModeActor(pub relay.Publisher) *node.NodeActor {
 	a := node.NewNodeActor(node.Options{
+		Hooks:             sofahooks.New(),
+		Domain:            sofahooks.New(),
 		ConfigResolver:    r.cfg,
 		SlotManager:       r.slots,
 		WorkerDispatcher:  r.workers,
@@ -5093,6 +5107,8 @@ func TestNodeActor_AllFourWakePathsReturnImmediatelyUnderSlowDispatcher(t *testi
 	// Every dispatch in this test takes 300 ms, so any inline dispatch path is unmissable.
 	slow := &slowWorkerDispatcher{fakeWorkerDispatcher: rig.workers, delay: 300 * time.Millisecond}
 	actor := node.NewNodeActor(node.Options{
+		Hooks:             sofahooks.New(),
+		Domain:            sofahooks.New(),
 		ConfigResolver:    rig.cfg,
 		SlotManager:       rig.slots,
 		WorkerDispatcher:  slow,

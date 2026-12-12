@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/provider"
+	"github.com/lonegunmanb/sofa/nib/provider"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 )

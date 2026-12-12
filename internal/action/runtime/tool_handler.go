@@ -13,10 +13,10 @@ import (
 	"strings"
 
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
-	"github.com/lonegunmanb/sofa/internal/plan"
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
+	"github.com/lonegunmanb/sofa/nib/plan"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
@@ -93,36 +93,6 @@ func (c *toolActionCompiler) TargetArch() string { return c.targetArch }
 
 func (c *toolActionCompiler) Compile(ctx context.Context, spec plan.ToolSpec) (toolruntime.CompiledTool, error) {
 	return c.compiler.Compile(ctx, spec)
-}
-
-// ContainerRunRequest is one one-shot container execution: a fresh unprivileged container
-// per call, workspace read-write, bundle/imports/tools read-only, one command.
-type ContainerRunRequest struct {
-	Sandbox          sandboxspec.SandboxConfig
-	HostWorkspaceDir string
-	BundleDir        string
-	ImportsDir       string
-	ToolsDir         string
-	Env              map[string]string
-	Command          []string
-	WorkingDir       string
-	Stdin            []byte
-	// ToolIPCDir is the per-call out-of-band tool result root, created by the handler
-	// outside the workspace so a tool can never write its result inside the work tree.
-	ToolIPCDir string
-}
-
-// ContainerRunResult captures the captured output of the single command.
-type ContainerRunResult struct {
-	Stdout   string
-	Stderr   string
-	ExitCode int
-}
-
-// ContainerRunner runs exactly one command in a fresh ephemeral container and removes it
-// before returning. Implementations must never detach, reuse, or nest containers.
-type ContainerRunner interface {
-	RunOnce(ctx context.Context, req ContainerRunRequest) (ContainerRunResult, error)
 }
 
 // ToolHandlerOptions configures the shared `action "tool"` handler. One handler serves

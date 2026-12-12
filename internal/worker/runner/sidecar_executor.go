@@ -13,11 +13,11 @@ import (
 
 	"github.com/hashicorp/go-hclog"
 
-	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
+	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
 // SidecarReadOnlyPermissionMode is the harness permission mode of a read-only sidecar session.
@@ -80,6 +80,19 @@ func (s *SidecarSession) ID() string {
 		return ""
 	}
 	return s.session.ID()
+}
+
+// RunTurn streams one answer from the forked session. It exists so *SidecarSession satisfies the
+// substrate SidecarSession interface without an extra adapter.
+func (s *SidecarSession) RunTurn(ctx context.Context, prompt string, onEvent func(harnessruntime.Event)) (harnessruntime.TurnSummary, error) {
+	if s == nil {
+		return harnessruntime.TurnSummary{}, errors.New("worker runner: sidecar session is not open")
+	}
+	session := s.Session()
+	if session == nil {
+		return harnessruntime.TurnSummary{}, errors.New("worker runner: sidecar session is not open")
+	}
+	return session.RunTurn(ctx, prompt, onEvent)
 }
 
 // Session returns the forked harness session a caller drives with RunTurn.

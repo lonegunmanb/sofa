@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/git"
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 )
 
 // hostQCStateDirs names the Work-phase state directories that must be replicated into the QC

@@ -4,14 +4,15 @@ import (
 	"path"
 	"sort"
 	"strings"
+
+	nibspec "github.com/lonegunmanb/sofa/nib/spec"
 )
 
 // ChangedPath describes one changed entry reported by git status in a workspace.
-type ChangedPath struct {
-	Path      string
-	OldPath   string
-	Untracked bool
-}
+//
+// Deprecated: use nibspec.ChangedPath instead; this alias keeps existing
+// callers compiling while the substrate import rewrite lands.
+type ChangedPath = nibspec.ChangedPath
 
 // FindUnauthorizedPaths returns a sorted, deduplicated list of changed workspace paths
 // that do not match any glob in writableGlobs.

@@ -6,7 +6,7 @@
 // instead of silently dropping or misdirecting the write.
 package tlabadrange
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=BadRangeActor type=BadRangeActor package=tlabadrange domain_type=BadRangeDomain
 //tla:model_set Tickets = {l1, l2}

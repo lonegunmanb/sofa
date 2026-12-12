@@ -17,10 +17,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
-	"github.com/lonegunmanb/sofa/internal/actor/node"
-	run "github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
+	run "github.com/lonegunmanb/sofa/nib/actor/run"
 )
 
 const runEventsRoots = `
@@ -612,6 +613,7 @@ worker "w1" {
 func newRunActorWithPublisher(t *testing.T, h *runHarness, pub run.EventPublisher) *run.RunActor {
 	t.Helper()
 	actor := run.NewRunActor(run.RunOptions{
+		Hooks:             sofahooks.SofaRunHooks{},
 		BlobStore:         h.blobStore,
 		BundleCacheRoot:   t.TempDir(),
 		NodeController:    h.nodeCtrl,

@@ -2,7 +2,7 @@
 // whose Effects surface calls the owning actor synchronously.
 package invalid_self_callback
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=MergeActor type=MergeActor package=invalid_self_callback
 
