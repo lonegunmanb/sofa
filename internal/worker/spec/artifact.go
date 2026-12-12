@@ -9,14 +9,15 @@ import (
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	nibartifact "github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/zclconf/go-cty/cty"
 )
 
 const (
-	ContainerArtifactsRoot = "/.sofa/artifacts"
-	ContainerImportsRoot   = "/.sofa/imports"
-	HostArtifactsRoot      = ".sofa/artifacts"
-	HostImportsRoot        = ".sofa/imports"
+	ContainerArtifactsRoot = nibartifact.ContainerArtifactsRoot
+	ContainerImportsRoot   = nibartifact.ContainerImportsRoot
+	HostArtifactsRoot      = nibartifact.HostArtifactsRoot
+	HostImportsRoot        = nibartifact.HostImportsRoot
 )
 
 var (
@@ -40,55 +41,17 @@ var artifactValueType = cty.Object(map[string]cty.Type{
 	"non_empty":   cty.Bool,
 })
 
-type Artifact struct {
-	Name        string
-	Type        string
-	Path        string
-	Description string
-	Required    bool
-	NonEmpty    bool
-}
+// Deprecated: use nib/artifact.ArtifactSpec instead.
+type Artifact = nibartifact.Artifact
 
-func (a Artifact) ContainerPath() string {
-	return path.Join(ContainerArtifactsRoot, a.Path)
-}
+// Deprecated: use nib/artifact.ArtifactSpec instead.
+type ArtifactSpec = nibartifact.ArtifactSpec
 
-// HostPath returns the workspace-relative artifact path resolved for host sandboxes.
-func (a Artifact) HostPath() string {
-	return path.Join(HostArtifactsRoot, a.Path)
-}
+// Deprecated: use nib/artifact.ImportSpec instead.
+type ImportArtifact = nibartifact.ImportArtifact
 
-// ArtifactPath resolves the artifact path for the bound sandbox runtime.
-func (a Artifact) ArtifactPath(hostSandbox bool) string {
-	if hostSandbox {
-		return a.HostPath()
-	}
-	return a.ContainerPath()
-}
-
-type ImportArtifact struct {
-	Name    string
-	Desc    string
-	Path    string
-	Sources cty.Value
-}
-
-func (i ImportArtifact) ContainerPath() string {
-	return path.Join(ContainerImportsRoot, effectiveImportRelPath(i))
-}
-
-// HostPath returns the workspace-relative import path resolved for host sandboxes.
-func (i ImportArtifact) HostPath() string {
-	return path.Join(HostImportsRoot, effectiveImportRelPath(i))
-}
-
-// ImportPath resolves the import path for the bound sandbox runtime.
-func (i ImportArtifact) ImportPath(hostSandbox bool) string {
-	if hostSandbox {
-		return i.HostPath()
-	}
-	return i.ContainerPath()
-}
+// Deprecated: use nib/artifact.ImportSpec instead.
+type ImportSpec = nibartifact.ImportSpec
 
 // SandboxRuntimeIsHost reports whether a planned sandbox value declares runtime "host".
 // It tolerates non-object, map-shaped, absent, null, and unknown runtime inputs, returning false
@@ -138,19 +101,11 @@ func artifactValueForRuntime(artifact Artifact, hostSandbox bool) cty.Value {
 }
 
 func ValidateSafeLabel(label, scope string, forbidPathTokens bool) error {
-	return validateSafeLabel(label, scope, forbidPathTokens)
+	return nibartifact.ValidateSafeLabel(label, scope, forbidPathTokens)
 }
 
 func validateSafeLabel(label, scope string, forbidPathTokens bool) error {
-	if strings.TrimSpace(label) == "" {
-		return fmt.Errorf("%s name must not be empty", scope)
-	}
-	if forbidPathTokens {
-		if label == "." || label == ".." || strings.ContainsAny(label, `/\`) {
-			return fmt.Errorf("%s name %q must not contain path separators or '.'/'..'", scope, label)
-		}
-	}
-	return nil
+	return ValidateSafeLabel(label, scope, forbidPathTokens)
 }
 
 func validateWorkspaceRelativePath(value, label string, allowDot bool) error {
@@ -178,14 +133,11 @@ func validateWorkspaceRelativePath(value, label string, allowDot bool) error {
 
 // EffectiveImportRelPath returns the cleaned container-relative sub-path for an ImportArtifact.
 func EffectiveImportRelPath(imported ImportArtifact) string {
-	return effectiveImportRelPath(imported)
+	return nibartifact.EffectiveImportRelPath(imported)
 }
 
 func effectiveImportRelPath(imported ImportArtifact) string {
-	if imported.Path != "" {
-		return path.Clean(imported.Path)
-	}
-	return imported.Name
+	return nibartifact.EffectiveImportRelPath(imported)
 }
 
 func decodeArtifact(block *golden.HclBlock, ctx *hcl.EvalContext) (Artifact, error) {
