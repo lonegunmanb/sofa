@@ -99,8 +99,8 @@ func TestFormal_RegistryLedgerMatchesCommittedArtifacts(t *testing.T) {
 		Actors:      []string{"ProcessRegistryActor"},
 		SourceSpecs: []string{"contracts/actors/registry_spec.go"},
 		GoFiles: []string{
-			"internal/actor/gen/registry/domain_iface.gen.go",
-			"internal/actor/gen/registry/process_registry_actor.gen.go",
+			"nib/actor/registry/gen/registry/domain_iface.gen.go",
+			"nib/actor/registry/gen/registry/process_registry_actor.gen.go",
 		},
 		TLAFile: tlcrunner.GeneratedRelDir + "/ProcessRegistry.tla",
 		CFGFile: tlcrunner.GeneratedRelDir + "/ProcessRegistry.cfg",

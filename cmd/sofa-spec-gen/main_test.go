@@ -440,7 +440,7 @@ func TestResolveActorGoPackageRejectsAmbiguity(t *testing.T) {
 		writeGeneratedFiles(t, dir, files)
 	}
 
-	_, err = resolveActorGoPackage(root, units[0].ir, files)
+	_, err = resolveActorGoPackage(root, units[0].ir)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "more than one package")
 }
@@ -507,14 +507,14 @@ func TestResolveActorGoPackageFindsGenTree(t *testing.T) {
 	require.NoError(t, os.MkdirAll(cutover, 0o755))
 	writeGeneratedFiles(t, cutover, files)
 
-	dir, err := resolveActorGoPackage(root, units[0].ir, files)
+	dir, err := resolveActorGoPackage(root, units[0].ir)
 	require.NoError(t, err)
 	assert.Equal(t, cutover, dir, "the cutover package must win when it is the only one holding generated code")
 
 	// A copy in the legacy tree makes the resolution ambiguous: the gate must
 	// fail closed instead of gating the stale package.
 	writeGeneratedFiles(t, legacy, files)
-	_, err = resolveActorGoPackage(root, units[0].ir, files)
+	_, err = resolveActorGoPackage(root, units[0].ir)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "more than one package")
 }
@@ -576,7 +576,7 @@ func TestResolveActorGoPackageIgnoresForeignInterfaceFile(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(cutover, name), content, 0o644))
 	}
 
-	dir, err := resolveActorGoPackage(root, units[0].ir, files)
+	dir, err := resolveActorGoPackage(root, units[0].ir)
 	require.NoError(t, err, "another actor's shared interface file must not make the package ambiguous")
 	assert.Equal(t, cutover, dir)
 }

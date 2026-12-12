@@ -22,6 +22,11 @@ on:
       - 'internal/actor/merge/**'
       - 'internal/actor/registry/**'
       - 'internal/actor/gen/**'
+      - 'nib/actor/**'
+      - 'nib/actorspec/**'
+      - 'nib/actorrt/**'
+      - 'nib/protocol/**'
+      - 'nib/specgen/**'
       - 'verification/tla/**'
       - 'scripts/fetch-tla2tools.*'
       - 'scripts/verify-tla.*'
@@ -39,6 +44,11 @@ on:
       - 'internal/actor/merge/**'
       - 'internal/actor/registry/**'
       - 'internal/actor/gen/**'
+      - 'nib/actor/**'
+      - 'nib/actorspec/**'
+      - 'nib/actorrt/**'
+      - 'nib/protocol/**'
+      - 'nib/specgen/**'
       - 'verification/tla/**'
       - 'scripts/fetch-tla2tools.*'
       - 'scripts/verify-tla.*'
@@ -80,7 +90,7 @@ jobs:
 
       # Domain purity gate: milliseconds, and it fails before any container work.
       - name: Hook purity
-        run: go run ./cmd/hookspurity ./internal/actor/...
+        run: go run ./cmd/hookspurity ./internal/actor/... ./nib/actor/...
 
       - name: Fetch pinned TLC jar
         run: bash scripts/fetch-tla2tools.sh

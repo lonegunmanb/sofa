@@ -1,19 +1,20 @@
 // Package actors holds the model-driven actor specifications consumed by
 // `sofa-spec-gen`. This file is never imported by production code: it is the
 // single source of truth that generates both
-// internal/actor/gen/registry/process_registry_actor.gen.go and the TLA+ model
+// nib/actor/registry/gen/registry/process_registry_actor.gen.go and the TLA+ model
 // under verification/tla/generated/ProcessRegistry.
 //
 // Stage 9 slice 129d converges the ProcessRegistry state machine onto the
-// model-driven pipeline in production. The legacy internal/actor/registry
-// package keeps owning the shared protocol DTOs, so every binding below names
+// model-driven pipeline in production, and Stage 12 slice 183 extracts the
+// whole substrate into nib/actor/registry (shared protocol DTOs, pure domain and
+// generated actor) behind compatibility aliases, so every binding below names
 // the real Dapr method and the real shared request/response type: consumers see
 // zero wire changes while the state machine itself becomes generated.
 //
 // The rich half of every decision — wontonsched placement scoring, the GPU/MIG
 // device ledger, affinity and constraint filtering, the anti-starvation pending
 // claim queue and drain reservations — lives in
-// internal/actor/gen/registry/domain and returns a total verdict plus the
+// nib/actor/registry/domain and returns a total verdict plus the
 // production response DTO. The control projection below keeps only the finite
 // state a TLA+ model can exhaust, and every control mutation is total: a
 // projection that disagrees with the domain can never fail a production turn.
@@ -24,8 +25,8 @@ package actors
 import (
 	"time"
 
-	regtypes "github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/actorspec"
+	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actorspec"
 )
 
 //sofa:actor name=ProcessRegistry type=ProcessRegistryActor package=registry domain_type=RegistryDomain constructor=manual
@@ -153,7 +154,7 @@ type RegistryCtrl struct {
 }
 
 // RegistryDomain is the pure decision core owned by
-// internal/actor/gen/registry/domain. Every transition returns a total verdict
+// nib/actor/registry/domain. Every transition returns a total verdict
 // plus the production response DTO, and never performs I/O; the rich records
 // live in the domain state.
 type RegistryDomain interface {

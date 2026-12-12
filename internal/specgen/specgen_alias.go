@@ -219,6 +219,13 @@ func GenerateGo(ir *ActorSpecIR, opts GoGenOptions) (map[string][]byte, error) {
 	return nibspecgen.GenerateGo(ir, opts)
 }
 
+// GoGeneratedFileNames lists the file names GenerateGo emits for the spec.
+func GoGeneratedFileNames(ir *ActorSpecIR) []string { return nibspecgen.GoGeneratedFileNames(ir) }
+
+// NibSubstrateImports is the SubstrateImports value for a generated package that
+// lives inside the nib/... substrate tree.
+func NibSubstrateImports() map[string]string { return nibspecgen.NibSubstrateImports() }
+
 // GenerateTLA lowers the ActorSpecIR into a TLA+ module and TLC config.
 func GenerateTLA(ir *ActorSpecIR) ([]byte, []byte, error) { return nibspecgen.GenerateTLA(ir) }
 

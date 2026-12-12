@@ -296,16 +296,24 @@ func buildGoBackends(root string, units []specUnit, dir string, supplied, drift 
 	outputs := make([]goOutput, 0, len(units))
 	var problems []string
 	for _, unit := range units {
-		files, err := specgen.GenerateGo(unit.ir, specgen.GoGenOptions{Package: unit.ir.Package})
-		if err != nil {
-			return nil, err
-		}
 		target := dir
 		if !supplied {
-			target, err = resolveActorGoPackage(root, unit.ir, files)
-			if err != nil {
-				return nil, err
+			resolved, resolveErr := resolveActorGoPackage(root, unit.ir)
+			if resolveErr != nil {
+				return nil, resolveErr
 			}
+			target = resolved
+		}
+		// The target package decides which substrate tree the generated actor
+		// imports: a nib/... package must never import the internal facades,
+		// while every other package keeps the historical internal imports so
+		// the existing generated files stay byte identical.
+		files, err := specgen.GenerateGo(unit.ir, specgen.GoGenOptions{
+			Package:          unit.ir.Package,
+			SubstrateImports: substrateImportsFor(root, target),
+		})
+		if err != nil {
+			return nil, err
 		}
 		if target != "" && drift {
 			// An explicitly supplied directory may be a fresh package, so absent
@@ -333,8 +341,8 @@ func buildGoBackends(root string, units []specUnit, dir string, supplied, drift 
 // package that has not opted into code generation yet. An empty result means the
 // actor has no generated package, which is the state of every actor until its
 // slice lands the Go backend.
-func resolveActorGoPackage(root string, ir *specgen.ActorSpecIR, files map[string][]byte) (string, error) {
-	names := sortedKeys(files)
+func resolveActorGoPackage(root string, ir *specgen.ActorSpecIR) (string, error) {
+	names := specgen.GoGeneratedFileNames(ir)
 	candidates, err := scanGeneratedPackages(root, names, generatedActorFileName(names), ir.Package)
 	if err != nil {
 		return "", err
@@ -353,6 +361,30 @@ func resolveActorGoPackage(root string, ir *specgen.ActorSpecIR, files map[strin
 		return "", fmt.Errorf("actor %s: generated Go exists in more than one package, so the drift gate is ambiguous:\n  %s",
 			ir.Name, strings.Join(candidates, "\n  "))
 	}
+}
+
+// substrateImportsFor returns the substrate import override for a generated
+// package directory: a package under nib/ imports the nib substrate directly,
+// every other package keeps the internal compatibility facades. An unresolved
+// target (an actor with no generated package yet) returns nil, which keeps the
+// historical import block and therefore writes nothing.
+func substrateImportsFor(root, target string) map[string]string {
+	if target == "" {
+		return nil
+	}
+	rel := target
+	if root != "" && filepath.IsAbs(target) {
+		repoRelative, err := filepath.Rel(root, target)
+		if err != nil {
+			return nil
+		}
+		rel = repoRelative
+	}
+	rel = filepath.ToSlash(filepath.Clean(rel))
+	if rel == "nib" || strings.HasPrefix(rel, "nib/") {
+		return specgen.NibSubstrateImports()
+	}
+	return nil
 }
 
 // generatedActorFileName picks the file that identifies one actor's package: the
@@ -384,7 +416,16 @@ func scanGeneratedPackages(root string, names []string, anchor, pkg string) ([]s
 	roots := []string{
 		filepath.Join(root, "internal", "actor"),
 		filepath.Join(root, "internal", "actor", "gen"),
+		// Stage 12 slices 183+ extract the actors into the nib substrate tree,
+		// which nests the generated package one level deeper under
+		// nib/actor/<name>/gen/<name>.
+		filepath.Join(root, "nib", "actor"),
 	}
+	nibGenRoots, err := filepath.Glob(filepath.Join(root, "nib", "actor", "*", "gen"))
+	if err != nil {
+		return nil, err
+	}
+	roots = append(roots, nibGenRoots...)
 	var candidates []string
 	for _, actorRoot := range roots {
 		entries, err := os.ReadDir(actorRoot)

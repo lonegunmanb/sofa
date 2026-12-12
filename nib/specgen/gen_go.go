@@ -27,6 +27,14 @@ type GoGenOptions struct {
 	// import path, e.g. {"registry": "example.com/mod/registry"}. A qualifier
 	// is emitted only when the generated source references it.
 	Imports map[string]string
+	// SubstrateImports overrides the import path of a substrate runtime package
+	// the actor backend always knows about, keyed by its qualifier
+	// ("actorrt", "protocol"). It lets a spec unit that generates into the
+	// nib/... substrate tree import nib/actorrt and nib/protocol while a
+	// spec unit generated into internal/... keeps the internal facades. An
+	// empty map therefore reproduces the historical internal import block
+	// byte for byte.
+	SubstrateImports map[string]string
 }
 
 // GenerateGo renders the ActorSpecIR into the two files of the idiomatic Go
@@ -532,6 +540,37 @@ var goModuleImportSpecs = []goImportSpec{
 	{"protocol", "github.com/lonegunmanb/sofa/internal/protocol"},
 }
 
+// NibSubstrateImports is the SubstrateImports value for a generated package that
+// lives inside the nib/... substrate tree: such a package must never import the
+// internal facades, so the runtime types come from nib/actorrt and nib/protocol.
+// The returned map is a fresh copy, so callers may hand it straight to
+// GoGenOptions without aliasing package state.
+func NibSubstrateImports() map[string]string {
+	return map[string]string{
+		"actorrt":  NibActorRTImportPath,
+		"protocol": NibProtocolImportPath,
+	}
+}
+
+// NibActorRTImportPath is the import path of the extracted actor-runtime substrate.
+const NibActorRTImportPath = "github.com/lonegunmanb/sofa/nib/actorrt"
+
+// NibProtocolImportPath is the import path of the extracted wire-protocol substrate.
+const NibProtocolImportPath = "github.com/lonegunmanb/sofa/nib/protocol"
+
+// GoGeneratedFileNames lists the file names GenerateGo emits for the spec. A
+// caller that must pick the target package before rendering (the substrate
+// import paths depend on where the package lives) resolves the directory from
+// these names instead of generating twice.
+func GoGeneratedFileNames(ir *ActorSpecIR) []string {
+	if ir == nil || ir.ActorType == "" {
+		return nil
+	}
+	names := []string{GoIfaceFileName, goActorFileName(ir.ActorType)}
+	sort.Strings(names)
+	return names
+}
+
 // goImportBlock emits only the imports the rendered source actually uses, so a
 // generated file never carries an unused import.
 func goImportBlock(body string, opts GoGenOptions) string {
@@ -545,9 +584,13 @@ func goImportBlock(body string, opts GoGenOptions) string {
 		}
 	}
 	for _, spec := range goModuleImportSpecs {
-		if goQualifierUsed(body, spec.qualifier) && !seen[spec.path] {
-			seen[spec.path] = true
-			external = append(external, goImportLine(spec.qualifier, spec.path))
+		path := spec.path
+		if override := opts.SubstrateImports[spec.qualifier]; override != "" {
+			path = override
+		}
+		if goQualifierUsed(body, spec.qualifier) && !seen[path] {
+			seen[path] = true
+			external = append(external, goImportLine(spec.qualifier, path))
 		}
 	}
 	qualifiers := make([]string, 0, len(opts.Imports))
