@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 )
 
 const (

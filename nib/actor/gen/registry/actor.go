@@ -10,13 +10,13 @@ import (
 	"github.com/dapr/go-sdk/actor"
 	daprclient "github.com/dapr/go-sdk/client"
 
-	registrydomain "github.com/lonegunmanb/sofa/internal/actor/gen/registry/domain"
-	regtypes "github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/actor/relay"
-	"github.com/lonegunmanb/sofa/internal/actorrt"
-	"github.com/lonegunmanb/sofa/internal/daprhost"
-	"github.com/lonegunmanb/sofa/internal/protocol"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
+	registrydomain "github.com/lonegunmanb/sofa/nib/actor/registry/domain"
+	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
+	"github.com/lonegunmanb/sofa/nib/daprhost"
+	"github.com/lonegunmanb/sofa/nib/protocol"
+	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 )
 
 // noneValue is the sentinel the control projection uses for "unset". It must

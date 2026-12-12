@@ -4,9 +4,9 @@ import (
 	"errors"
 	"time"
 
-	registrydomain "github.com/lonegunmanb/sofa/internal/actor/gen/registry/domain"
-	regtypes "github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/actorrt"
+	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
+	registrydomain "github.com/lonegunmanb/sofa/nib/actor/registry/domain"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
 )
 
 // RegistryDomain is the rich persisted decision core of the generated actor. It

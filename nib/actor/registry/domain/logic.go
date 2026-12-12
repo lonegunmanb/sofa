@@ -9,11 +9,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	regtypes "github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/devicehealth"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	corespec "github.com/lonegunmanb/sofa/internal/spec"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/devicehealth"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
 )
 
 // ErrProcessDead is the DEAD re-registration sentinel. It is a domain error, so
