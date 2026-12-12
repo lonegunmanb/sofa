@@ -13,6 +13,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/git"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	"github.com/lonegunmanb/sofa/internal/session"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -111,6 +112,13 @@ func (h *Hooks) ValidateRefRegistration(_ context.Context, reg node.RefRegistrat
 		return nil
 	}
 	return mapRefErr(err)
+}
+
+// ResetLedgerState clears the one-shot arbitration flags of a persisted sofa QC ledger snapshot
+// on a same-base rework. Corrupt snapshots surface the validation error so the substrate keeps the
+// original bytes byte-identical, exactly as it did before the nib extraction.
+func (h *Hooks) ResetLedgerState(raw []byte) ([]byte, error) {
+	return session.ClearQCLedgerArbitrationState(raw)
 }
 
 // mapRefErr classifies a ledger failure into the substrate's wire error code while keeping the

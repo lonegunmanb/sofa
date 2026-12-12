@@ -319,10 +319,10 @@ func NewNodeActor(opts Options) *NodeActor {
 		domain:            opts.Domain,
 	}
 	if a.hooks == nil {
-		a.hooks = nilNodeHooks{}
+		a.hooks = NoopNodeHooks{}
 	}
 	if a.domain == nil {
-		a.domain = nilNodeDomain{}
+		a.domain = NoopNodeDomain{}
 	}
 	if opts.ClientProvider != nil {
 		if a.configResolver == nil {

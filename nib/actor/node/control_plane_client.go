@@ -32,7 +32,7 @@ func NewRemoteNodeControlPlane(stub *ClientStub, epoch uint64) (*RemoteNodeContr
 	return &RemoteNodeControlPlane{
 		stub:   stub,
 		epoch:  epoch,
-		domain: nilNodeDomain{},
+		domain: NoopNodeDomain{},
 	}, nil
 }
 
@@ -47,7 +47,7 @@ func (c *RemoteNodeControlPlane) WithDomain(domain NodeDomain) *RemoteNodeContro
 
 func (c *RemoteNodeControlPlane) refDomain() NodeDomain {
 	if c == nil || c.domain == nil {
-		return nilNodeDomain{}
+		return NoopNodeDomain{}
 	}
 	return c.domain
 }
