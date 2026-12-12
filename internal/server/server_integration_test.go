@@ -34,6 +34,7 @@ import (
 	genregistry "github.com/lonegunmanb/sofa/internal/actor/gen/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
+	"github.com/lonegunmanb/sofa/internal/actor/node/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/actor/run"

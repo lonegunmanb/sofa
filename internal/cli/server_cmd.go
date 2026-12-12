@@ -26,6 +26,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
+	"github.com/lonegunmanb/sofa/internal/actor/node/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
@@ -522,6 +523,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 				if cpErr != nil {
 					return runner.WorkerRunnerDeps{}, cpErr
 				}
+				remoteCP.WithDomain(sofahooks.New())
 				gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv})
 				nodeEng := sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
 					Host: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
@@ -975,6 +977,8 @@ func registerControlPlaneActors(
 			ClientProvider: cpClientProvider,
 			BlobStore:      blobStore,
 			RelayPublisher: wiring.relayPublisher,
+			Hooks:          sofahooks.New(),
+			Domain:         sofahooks.New(),
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {

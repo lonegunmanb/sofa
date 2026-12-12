@@ -286,7 +286,7 @@ func track3DReportNodeOutcome(
 	h *runHarness,
 	epoch uint64,
 	candidateBranch, commitSHA string,
-	branches []git.BranchEntry,
+	branches []node.RefEntry,
 ) *run.OnNodeEventResp {
 	t.Helper()
 	resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
@@ -467,9 +467,9 @@ output "final_branch" {
 	// ---- Step 1 (Epoch 1): W1 candidate + lost first promotion callback ----
 	w1 := track3DPushCommit(t, bareDir, "main", candidateE1, "allowed/w1.txt", "w1-content\n", "epoch 1 work")
 	runGitCLI(t, bareDir, "-c", "safe.bareRepository=all", "push", bareDir, w1+":refs/heads/"+ckptE1)
-	resp := track3DReportNodeOutcome(t, h, 1, candidateE1, w1, []git.BranchEntry{
-		{RepoURL: bareDir, Branch: candidateE1, BaseSHA: baseSHA, Kind: git.KindCandidateBranch, OwnerNode: "worker.impl", Epoch: 1, Registered: true},
-		{RepoURL: bareDir, Branch: ckptE1, BaseSHA: w1, Kind: git.KindCheckpointBranch, OwnerNode: "worker.impl", Epoch: 1, Registered: true},
+	resp := track3DReportNodeOutcome(t, h, 1, candidateE1, w1, []node.RefEntry{
+		{RepoURL: bareDir, Branch: candidateE1, BaseSHA: baseSHA, Kind: node.RefKindCandidate, OwnerNode: "worker.impl", Epoch: 1, Registered: true},
+		{RepoURL: bareDir, Branch: ckptE1, BaseSHA: w1, Kind: node.RefKindCheckpoint, OwnerNode: "worker.impl", Epoch: 1, Registered: true},
 	})
 	require.True(t, resp.Accepted)
 
@@ -506,16 +506,16 @@ output "final_branch" {
 	w2 := track3DPushCommit(t, bareDir, "main", candidateE2, "allowed/w2.txt", "w2-content\n", "epoch 2 work")
 	require.NotEqual(t, w1, w2)
 	runGitCLI(t, bareDir, "-c", "safe.bareRepository=all", "push", bareDir, w2+":refs/heads/"+ckptE2)
-	resp = track3DReportNodeOutcome(t, h, 2, candidateE2, w2, []git.BranchEntry{
-		{RepoURL: bareDir, Branch: candidateE2, BaseSHA: baseSHA, Kind: git.KindCandidateBranch, OwnerNode: "worker.impl", Epoch: 2, Registered: true},
-		{RepoURL: bareDir, Branch: ckptE2, BaseSHA: w2, Kind: git.KindCheckpointBranch, OwnerNode: "worker.impl", Epoch: 2, Registered: true},
+	resp = track3DReportNodeOutcome(t, h, 2, candidateE2, w2, []node.RefEntry{
+		{RepoURL: bareDir, Branch: candidateE2, BaseSHA: baseSHA, Kind: node.RefKindCandidate, OwnerNode: "worker.impl", Epoch: 2, Registered: true},
+		{RepoURL: bareDir, Branch: ckptE2, BaseSHA: w2, Kind: node.RefKindCheckpoint, OwnerNode: "worker.impl", Epoch: 2, Registered: true},
 	})
 	require.True(t, resp.Accepted)
 
 	// ---- Step 2c: the stalled Epoch 1 resumes, pushes its candidate again and reports late ----
 	runGitCLI(t, bareDir, "-c", "safe.bareRepository=all", "push", bareDir, w1+":refs/heads/"+candidateE1)
-	late := track3DReportNodeOutcome(t, h, 1, candidateE1, w1, []git.BranchEntry{
-		{RepoURL: bareDir, Branch: candidateE1, BaseSHA: baseSHA, Kind: git.KindCandidateBranch, OwnerNode: "worker.impl", Epoch: 1, Registered: true},
+	late := track3DReportNodeOutcome(t, h, 1, candidateE1, w1, []node.RefEntry{
+		{RepoURL: bareDir, Branch: candidateE1, BaseSHA: baseSHA, Kind: node.RefKindCandidate, OwnerNode: "worker.impl", Epoch: 1, Registered: true},
 	})
 	assert.False(t, late.Accepted)
 	assert.True(t, late.StaleEpoch, "the late epoch 1 report must be fenced as stale")

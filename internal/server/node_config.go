@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	actornode "github.com/lonegunmanb/sofa/internal/actor/node"
+	"github.com/lonegunmanb/sofa/internal/actor/node/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/applyeval"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
@@ -48,7 +49,7 @@ func (s *Server) resolveStaticWorkerConfig(
 		return nil, nil, nil
 	}
 	sandboxes, harnesses, providers := planResourceCatalogs(loaded.Plan)
-	projected := actornode.BuildWorkerConfigSummary("plan", workerCfg, sandboxes, harnesses, providers)
+	projected := sofahooks.BuildWorkerConfigSummary("plan", workerCfg, sandboxes, harnesses, providers)
 	redactWorkerConfigSummary(projected, planSensitiveRedactor(loaded.Plan))
 	workerSession, qcSession := staticSessionDetails(workerCfg)
 	return projected, workerSession, qcSession

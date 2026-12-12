@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/internal/actor/node"
+	"github.com/lonegunmanb/sofa/internal/actor/node/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/protocol"
@@ -42,7 +43,7 @@ func (s *branchLedgerRunStub) register(req node.RegisterManagedBranchReq) error 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.regs = append(s.regs, req)
-	if err := s.ledger.Register(req.RepoURL, req.Branch, req.BaseSHA, req.Kind, req.NodeAddr, req.Epoch); err != nil {
+	if err := s.ledger.Register(req.RepoURL, req.Branch, req.BaseSHA, git.BranchKind(req.Kind), req.NodeAddr, req.Epoch); err != nil {
 		s.errs = append(s.errs, err.Error())
 		return err
 	}

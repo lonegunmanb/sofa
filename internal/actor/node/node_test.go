@@ -23,6 +23,7 @@ import (
 	"github.com/lonegunmanb/golden"
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
+	"github.com/lonegunmanb/sofa/internal/actor/node/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/artifact"
@@ -873,7 +874,7 @@ func TestNodeActor_QueuedSlotReminderRetryAndExplicitPersistence(t *testing.T) {
 	assert.NotEmpty(t, rig.reminders.unregistered)
 
 	// Rehydrate a brand-new NodeActor from the same memoryStateManager to verify explicit Set+Save inside ReminderCall.
-	reloaded := node.NewNodeActor(node.Options{})
+	reloaded := node.NewNodeActor(node.Options{Hooks: sofahooks.New(), Domain: sofahooks.New()})
 	reloaded.SetID(rig.actorID)
 	reloaded.SetStateManager(rig.sm)
 	reloadedState, err := reloaded.GetState(ctx, &node.GetNodeStateReq{})
@@ -2893,7 +2894,7 @@ func TestNodeActor_CheckpointTimelineSeqSurvivesStateRoundTrip(t *testing.T) {
 
 	// A brand-new actor rehydrated from the same persisted state must still see the position: this is
 	// exactly the standalone/Dapr restart path that rebuilds the replay.
-	reloaded := node.NewNodeActor(node.Options{})
+	reloaded := node.NewNodeActor(node.Options{Hooks: sofahooks.New(), Domain: sofahooks.New()})
 	reloaded.SetID(rig.actorID)
 	reloaded.SetStateManager(rig.sm)
 	reloadedState, err := reloaded.GetState(ctx, &node.GetNodeStateReq{})

@@ -14,6 +14,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/git"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/zclconf/go-cty/cty"
 )
 
 // Hooks is sofa's implementation of the substrate's node seams: the state-transition hooks
@@ -164,6 +165,24 @@ func (h *Hooks) WorkerPlanEmpty(plan json.RawMessage) bool {
 		return true
 	}
 	return isZeroWorkerConfig(cfg)
+}
+
+// isZeroWorkerConfig mirrors the historical node-side emptiness probe: every scalar field unset,
+// no list membership, and no qc block.
+func isZeroWorkerConfig(w workerspec.Config) bool {
+	return w.Model == "" &&
+		w.Profile == "" &&
+		w.ReasoningEffort == "" &&
+		w.Permission == "" &&
+		w.Sandbox == cty.NilVal &&
+		w.Harness == cty.NilVal &&
+		w.SystemPrompt == cty.NilVal &&
+		w.Prompt == cty.NilVal &&
+		len(w.WritablePaths) == 0 &&
+		len(w.Artifacts) == 0 &&
+		len(w.Fallbacks) == 0 &&
+		len(w.Tolerations) == 0 &&
+		w.QC == nil
 }
 
 // PromptSensitive reports whether the planned prompts carry sensitivity marks.

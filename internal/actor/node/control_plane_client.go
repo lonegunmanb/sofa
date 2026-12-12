@@ -9,19 +9,19 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
-	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/session"
-	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
-// RemoteNodeControlPlane implements runner.NodeControlPlane over a NodeActor ClientStub,
+// RemoteNodeControlPlane implements nibexecutor.NodeControlPlane over a NodeActor ClientStub,
 // translating lossless StaleEpoch / ErrorCode RPC responses back into Go sentinel errors.
 type RemoteNodeControlPlane struct {
-	stub  *ClientStub
-	epoch uint64
+	stub   *ClientStub
+	epoch  uint64
+	domain NodeDomain
 }
 
-var _ runner.NodeControlPlane = (*RemoteNodeControlPlane)(nil)
+var _ nibexecutor.NodeControlPlane = (*RemoteNodeControlPlane)(nil)
 
 // NewRemoteNodeControlPlane wraps a NodeActor ClientStub and optional execution epoch
 // (used to fence DrainInterjections when epoch > 0).
@@ -30,9 +30,26 @@ func NewRemoteNodeControlPlane(stub *ClientStub, epoch uint64) (*RemoteNodeContr
 		return nil, errors.New("node: client stub is required")
 	}
 	return &RemoteNodeControlPlane{
-		stub:  stub,
-		epoch: epoch,
+		stub:   stub,
+		epoch:  epoch,
+		domain: nilNodeDomain{},
 	}, nil
+}
+
+// WithDomain installs the ref-naming domain the client pre-flights local arguments with. The
+// actor re-validates every argument server-side, so this only short-circuits obvious mistakes.
+func (c *RemoteNodeControlPlane) WithDomain(domain NodeDomain) *RemoteNodeControlPlane {
+	if domain != nil {
+		c.domain = domain
+	}
+	return c
+}
+
+func (c *RemoteNodeControlPlane) refDomain() NodeDomain {
+	if c == nil || c.domain == nil {
+		return nilNodeDomain{}
+	}
+	return c.domain
 }
 
 // NewRemoteNodeControlPlaneForNode constructs a Dapr-backed RemoteNodeControlPlane for (runID, canonicalNodeAddr, epoch).
@@ -56,11 +73,11 @@ func (c *RemoteNodeControlPlane) BindMigrationStart(ctx context.Context, epoch u
 	if strings.TrimSpace(repoURL) == "" {
 		return "", errors.New("repository url is required")
 	}
-	if _, err := git.NormalizeBranchName(branch); err != nil {
+	if _, err := c.refDomain().NormalizeRef(branch); err != nil {
 		return "", err
 	}
-	if !git.IsValidCommitSHA(baseSHA) {
-		return "", fmt.Errorf("%w: %q", git.ErrInvalidBaseSHA, baseSHA)
+	if !c.refDomain().ValidRevision(baseSHA) {
+		return "", fmt.Errorf("%w: %q", ErrInvalidRevision, baseSHA)
 	}
 	resp, err := c.stub.BindMigrationStart(ensureCtx(ctx), &BindMigrationStartReq{
 		Epoch:   epoch,
@@ -118,11 +135,11 @@ func (c *RemoteNodeControlPlane) RegisterCheckpointBranch(ctx context.Context, e
 	if strings.TrimSpace(repoURL) == "" {
 		return errors.New("repository url is required")
 	}
-	if _, err := git.NormalizeBranchName(branch); err != nil {
+	if _, err := c.refDomain().NormalizeRef(branch); err != nil {
 		return err
 	}
-	if !git.IsValidCommitSHA(baseSHA) {
-		return fmt.Errorf("%w: %q", git.ErrInvalidBaseSHA, baseSHA)
+	if !c.refDomain().ValidRevision(baseSHA) {
+		return fmt.Errorf("%w: %q", ErrInvalidRevision, baseSHA)
 	}
 	resp, err := c.stub.RegisterCheckpointBranch(ensureCtx(ctx), &RegisterCheckpointBranchReq{
 		Epoch:   epoch,
@@ -144,11 +161,11 @@ func (c *RemoteNodeControlPlane) RegisterWorkBranch(ctx context.Context, epoch u
 	if strings.TrimSpace(repoURL) == "" {
 		return errors.New("repository url is required")
 	}
-	if _, err := git.NormalizeBranchName(branch); err != nil {
+	if _, err := c.refDomain().NormalizeRef(branch); err != nil {
 		return err
 	}
-	if !git.IsValidCommitSHA(baseSHA) {
-		return fmt.Errorf("%w: %q", git.ErrInvalidBaseSHA, baseSHA)
+	if !c.refDomain().ValidRevision(baseSHA) {
+		return fmt.Errorf("%w: %q", ErrInvalidRevision, baseSHA)
 	}
 	resp, err := c.stub.RegisterWorkBranch(ensureCtx(ctx), &RegisterWorkBranchReq{
 		Epoch:   epoch,
@@ -167,11 +184,11 @@ func (c *RemoteNodeControlPlane) BeginCheckpoint(ctx context.Context, reqEpoch u
 	if err := checkCtx(ctx); err != nil {
 		return 0, err
 	}
-	if _, err := git.NormalizeBranchName(branch); err != nil {
+	if _, err := c.refDomain().NormalizeRef(branch); err != nil {
 		return 0, err
 	}
-	if !git.IsValidCommitSHA(initialSHA) {
-		return 0, fmt.Errorf("%w: initial_sha %q", git.ErrInvalidBaseSHA, initialSHA)
+	if !c.refDomain().ValidRevision(initialSHA) {
+		return 0, fmt.Errorf("%w: initial_sha %q", ErrInvalidRevision, initialSHA)
 	}
 	if err := diary.Validate(); err != nil {
 		return 0, err
@@ -202,8 +219,8 @@ func (c *RemoteNodeControlPlane) AppendFinalSHA(ctx context.Context, reqEpoch, s
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
-	if !git.IsValidCommitSHA(finalSHA) {
-		return fmt.Errorf("%w: final_sha %q", git.ErrInvalidBaseSHA, finalSHA)
+	if !c.refDomain().ValidRevision(finalSHA) {
+		return fmt.Errorf("%w: final_sha %q", ErrInvalidRevision, finalSHA)
 	}
 	resp, err := c.stub.AppendFinalSHA(ensureCtx(ctx), &AppendFinalSHAReq{
 		Epoch:    reqEpoch,
@@ -221,8 +238,8 @@ func (c *RemoteNodeControlPlane) CompleteCheckpoint(ctx context.Context, reqEpoc
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
-	if !git.IsValidCommitSHA(finalSHA) {
-		return fmt.Errorf("%w: final_sha %q", git.ErrInvalidBaseSHA, finalSHA)
+	if !c.refDomain().ValidRevision(finalSHA) {
+		return fmt.Errorf("%w: final_sha %q", ErrInvalidRevision, finalSHA)
 	}
 	if artifactsSnap != nil {
 		if err := blob.ValidateKey(artifactsSnap.Key); err != nil {
@@ -379,18 +396,18 @@ func (c *RemoteNodeControlPlane) ListConversation(ctx context.Context, afterSeq 
 
 // PostBoardMessage appends a human board message and surfaces the actor's wake decision. A stale
 // epoch is mapped to checkpoint.ErrStaleEpoch so the caller can rebootstrap instead of retrying.
-func (c *RemoteNodeControlPlane) PostBoardMessage(ctx context.Context, text string) (runner.BoardPostResult, error) {
+func (c *RemoteNodeControlPlane) PostBoardMessage(ctx context.Context, text string) (nibexecutor.BoardPostResult, error) {
 	if err := checkCtx(ctx); err != nil {
-		return runner.BoardPostResult{}, err
+		return nibexecutor.BoardPostResult{}, err
 	}
 	resp, err := c.stub.PostBoardMessage(ensureCtx(ctx), &PostBoardMessageReq{Epoch: c.epoch, Text: text})
 	if err != nil {
-		return runner.BoardPostResult{}, err
+		return nibexecutor.BoardPostResult{}, err
 	}
 	if resp == nil {
-		return runner.BoardPostResult{}, errors.New("node: nil actor response")
+		return nibexecutor.BoardPostResult{}, errors.New("node: nil actor response")
 	}
-	result := runner.BoardPostResult{
+	result := nibexecutor.BoardPostResult{
 		Seq:          resp.Seq,
 		CurrentEpoch: resp.CurrentEpoch,
 		Reply:        resp.Reply,
@@ -409,26 +426,26 @@ func (c *RemoteNodeControlPlane) PostBoardMessage(ctx context.Context, text stri
 
 // BootstrapSessionContext fetches checkpoints, conversation and the drained pending
 // interjections in one fenced call, guaranteeing single delivery of human messages.
-func (c *RemoteNodeControlPlane) BootstrapSessionContext(ctx context.Context, epoch uint64) (runner.SessionBootstrap, error) {
+func (c *RemoteNodeControlPlane) BootstrapSessionContext(ctx context.Context, epoch uint64) (nibexecutor.SessionBootstrap, error) {
 	if err := checkCtx(ctx); err != nil {
-		return runner.SessionBootstrap{}, err
+		return nibexecutor.SessionBootstrap{}, err
 	}
 	// The epoch is passed through verbatim: the actor fences the drain, so silently substituting a
 	// guessed epoch would let a caller with no epoch drain another epoch's queue.
 	resp, err := c.stub.BootstrapSessionContext(ensureCtx(ctx), &BootstrapSessionContextReq{Epoch: epoch})
 	if err != nil {
-		return runner.SessionBootstrap{}, err
+		return nibexecutor.SessionBootstrap{}, err
 	}
 	if resp == nil {
-		return runner.SessionBootstrap{}, errors.New("node: nil actor response")
+		return nibexecutor.SessionBootstrap{}, errors.New("node: nil actor response")
 	}
 	if resp.StaleEpoch {
-		return runner.SessionBootstrap{}, checkpoint.ErrStaleEpoch
+		return nibexecutor.SessionBootstrap{}, checkpoint.ErrStaleEpoch
 	}
 	if !resp.OK {
-		return runner.SessionBootstrap{}, errors.New("node: bootstrap session context rejected")
+		return nibexecutor.SessionBootstrap{}, errors.New("node: bootstrap session context rejected")
 	}
-	return runner.SessionBootstrap{
+	return nibexecutor.SessionBootstrap{
 		CurrentEpoch:          resp.CurrentEpoch,
 		Checkpoints:           cloneCheckpointRecords(resp.Checkpoints),
 		Conversation:          resp.Conversation,
@@ -460,11 +477,11 @@ func mapErrorCode(code, msg string) error {
 	case errCodeStaleEpoch:
 		return checkpoint.ErrStaleEpoch
 	case errCodeInvalidBaseSHA:
-		return fmt.Errorf("%w: %s", git.ErrInvalidBaseSHA, msg)
+		return fmt.Errorf("%w: %s", ErrInvalidRevision, msg)
 	case errCodeProtectedSourceBranch:
-		return fmt.Errorf("%w: %s", git.ErrProtectedSourceBranch, msg)
+		return fmt.Errorf("%w: %s", ErrProtectedSourceRef, msg)
 	case errCodeBranchOwnershipConflict:
-		return fmt.Errorf("%w: %s", git.ErrBranchOwnershipConflict, msg)
+		return fmt.Errorf("%w: %s", ErrRefOwnershipConflict, msg)
 	case errCodeBlobDigestMismatch:
 		return fmt.Errorf("%w: %s", blob.ErrDigestMismatch, msg)
 	case errCodeBlobInvalidKey:

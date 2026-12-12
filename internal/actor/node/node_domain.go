@@ -132,10 +132,10 @@ type NodeState struct {
 
 // PublishPayload is the opaque terminal publication a host validates before it is accepted.
 type PublishPayload struct {
-	RunID   string
+	RunID    string
 	NodeAddr string
-	Epoch   uint64
-	Ref     CheckpointRef
+	Epoch    uint64
+	Ref      CheckpointRef
 }
 
 // NodeHooks is the domain seam the host injects to vet state transitions. Every method is
