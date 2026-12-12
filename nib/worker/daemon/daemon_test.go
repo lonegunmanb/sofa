@@ -8,6 +8,36 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	"github.com/dapr/go-sdk/actor"
+	actorconfig "github.com/dapr/go-sdk/actor/config"
+	"github.com/dapr/go-sdk/service/common"
+	"github.com/lonegunmanb/golden"
+
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/blob/presigned"
+	"github.com/lonegunmanb/sofa/nib/checkpoint"
+
+	"github.com/lonegunmanb/sofa/nib/harness"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/plan"
+	"github.com/lonegunmanb/sofa/nib/provider"
+	"github.com/lonegunmanb/sofa/nib/redact"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+
+	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
+	"github.com/lonegunmanb/sofa/nib/session"
+	nibspec "github.com/lonegunmanb/sofa/nib/spec"
+
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/zclconf/go-cty/cty"
+	ctyjson "github.com/zclconf/go-cty/cty/json"
 	"io"
 	"maps"
 	"net/http"
@@ -23,32 +53,6 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"github.com/dapr/go-sdk/actor"
-	actorconfig "github.com/dapr/go-sdk/actor/config"
-	"github.com/dapr/go-sdk/service/common"
-	"github.com/lonegunmanb/golden"
-	actionruntime "github.com/lonegunmanb/sofa/internal/action/runtime"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/blob"
-	"github.com/lonegunmanb/sofa/internal/blob/presigned"
-	"github.com/lonegunmanb/sofa/internal/checkpoint"
-	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/harness"
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
-	"github.com/lonegunmanb/sofa/internal/plan"
-	"github.com/lonegunmanb/sofa/internal/provider"
-	"github.com/lonegunmanb/sofa/internal/redact"
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	"github.com/lonegunmanb/sofa/internal/session"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
-	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	"github.com/zclconf/go-cty/cty"
-	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
 
 type fakeRegistryClient struct {
@@ -202,9 +206,9 @@ type capturedNodeExecution struct {
 	Env daemon.ExecutionEnv
 }
 
-type funcNodeExecutor func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error)
+type funcNodeExecutor func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error)
 
-func (fn funcNodeExecutor) ExecuteNode(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+func (fn funcNodeExecutor) ExecuteNode(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 	return fn(ctx, req, env)
 }
 
@@ -301,7 +305,7 @@ func TestWorkerDaemon_PingStartAbortEnvIsolationAndDualLogging(t *testing.T) {
 		BlobStore:         store,
 		NodeReporter:      nodeRep,
 		HeartbeatInterval: 10 * time.Second,
-		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			require.NotNil(t, env.LookupEnv, "LookupEnv must never be nil (would fall back to os.LookupEnv)")
 			capturedLookupVal, capturedLookupOK = env.LookupEnv("HOST_ONLY_SECRET")
 			capturedManagedVal, _ = env.LookupEnv("MANAGED_KEY")
@@ -323,13 +327,13 @@ func TestWorkerDaemon_PingStartAbortEnvIsolationAndDualLogging(t *testing.T) {
 
 			select {
 			case <-allowFinish:
-				return runner.NodeOutcome{
-					Status:     runner.StatusSucceeded,
+				return nibexecutor.NodeOutcome{
+					Status:     nibexecutor.StatusSucceeded,
 					WorkBranch: "sofa/work/run-1/step1",
 					CommitSHA:  strings.Repeat("a", 40),
 				}, nil
 			case <-ctx.Done():
-				return runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: ctx.Err().Error()}, ctx.Err()
+				return nibexecutor.NodeOutcome{Status: nibexecutor.StatusFailed, FailureReason: ctx.Err().Error()}, ctx.Err()
 			}
 		}),
 	})
@@ -413,7 +417,7 @@ func TestWorkerDaemon_PingStartAbortEnvIsolationAndDualLogging(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return len(nodeRep.Reports()) == 1 && len(reg.Releases()) == 1
 	}, 2*time.Second, 15*time.Millisecond)
-	assert.Equal(t, runner.StatusSucceeded, nodeRep.Reports()[0].Outcome.Status)
+	assert.Equal(t, nibexecutor.StatusSucceeded, nodeRep.Reports()[0].Outcome.Status)
 	assert.False(t, nodeRep.Reports()[0].Aborted)
 	assert.Equal(t, "lease-1", reg.Releases()[0].LeaseID)
 
@@ -426,10 +430,10 @@ func TestWorkerDaemon_PingStartAbortEnvIsolationAndDualLogging(t *testing.T) {
 		Registry:     reg,
 		BlobStore:    store,
 		NodeReporter: abortRep,
-		NodeExecutor: funcNodeExecutor(func(ctx context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(ctx context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			<-ctx.Done()
 			close(abortedChan)
-			return runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: "aborted"}, ctx.Err()
+			return nibexecutor.NodeOutcome{Status: nibexecutor.StatusFailed, FailureReason: "aborted"}, ctx.Err()
 		}),
 	})
 	require.NoError(t, err)
@@ -518,14 +522,14 @@ func TestWorkerDaemon_RunMergeCandidateAndSelfFenceRotation(t *testing.T) {
 				fenceSignal <- deadPID
 			})
 		},
-		NodeExecutor: funcNodeExecutor(func(ctx context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(ctx context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			<-ctx.Done()
 			close(taskCancelled)
-			return runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: "fenced"}, ctx.Err()
+			return nibexecutor.NodeOutcome{Status: nibexecutor.StatusFailed, FailureReason: "fenced"}, ctx.Err()
 		}),
 		MergeExecutor: funcMergeExecutor(func(_ context.Context, req daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
 			return daemon.MergeCandidateResult{
-				Status:          runner.MergeStatusSucceeded,
+				Status:          nibexecutor.MergeStatusSucceeded,
 				LatestTargetSHA: strings.Repeat("b", 40),
 				MergedCommitSHA: strings.Repeat("b", 40),
 			}, nil
@@ -554,7 +558,7 @@ func TestWorkerDaemon_RunMergeCandidateAndSelfFenceRotation(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return len(mergeRep.Reports()) == 1 && len(reg.Releases()) == 1
 	}, 2*time.Second, 15*time.Millisecond)
-	assert.Equal(t, runner.MergeStatusSucceeded, mergeRep.Reports()[0].Result.Status)
+	assert.Equal(t, nibexecutor.MergeStatusSucceeded, mergeRep.Reports()[0].Result.Status)
 	assert.False(t, mergeRep.Reports()[0].Aborted)
 	assert.Equal(t, "lease-merge-1", reg.Releases()[0].LeaseID)
 
@@ -732,7 +736,7 @@ func TestWorkerDaemon_RunMergeCandidateIsolatedGitEnv(t *testing.T) {
 			hostVal, hostOK = req.LookupEnv("HOST_GIT_TOKEN")
 			managedVal, managedOK = req.LookupEnv("MANAGED_GIT_TOKEN")
 			return daemon.MergeCandidateResult{
-				Status:          runner.MergeStatusSucceeded,
+				Status:          nibexecutor.MergeStatusSucceeded,
 				LatestTargetSHA: strings.Repeat("c", 40),
 				MergedCommitSHA: strings.Repeat("c", 40),
 			}, nil
@@ -753,7 +757,7 @@ func TestWorkerDaemon_RunMergeCandidateIsolatedGitEnv(t *testing.T) {
 		Epoch:           1,
 		RepoURL:         "https://example.com/repo.git",
 		CandidateBranch: "sofa/work/run-m-env/w1",
-		Auth:            git.AuthConfig{TokenRef: &tokRef},
+		Auth:            nibexecutor.AuthConfig{TokenRef: &tokRef},
 		ResolvedEnv: map[string]string{
 			"MANAGED_GIT_TOKEN": "managed-tok-val",
 		},
@@ -792,18 +796,18 @@ func TestWorkerDaemon_UsesWorkerOptionsPluginDirTempDirAndHostOS(t *testing.T) {
 		MergeReporter: mergeRep,
 		PluginDir:     "/opt/sofa/plugins",
 		TempDir:       "/var/tmp/sofa-worker",
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			mu.Lock()
 			nodeReqs = append(nodeReqs, capturedNodeExecution{Req: req, Env: env})
 			mu.Unlock()
-			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+			return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 		}),
 		MergeExecutor: funcMergeExecutor(func(_ context.Context, req daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
 			mu.Lock()
 			mergeReqs = append(mergeReqs, req)
 			mu.Unlock()
 			return daemon.MergeCandidateResult{
-				Status:          runner.MergeStatusSucceeded,
+				Status:          nibexecutor.MergeStatusSucceeded,
 				LatestTargetSHA: strings.Repeat("d", 40),
 				MergedCommitSHA: strings.Repeat("d", 40),
 			}, nil
@@ -986,18 +990,18 @@ func TestWorkerDaemon_BundleSingleflightReuseSHAMismatchAndMerge(t *testing.T) {
 		MergeReporter: mergeRep,
 		TempDir:       workerTempDir,
 		PluginDir:     workerPluginDir,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			mu.Lock()
 			nodeReqs = append(nodeReqs, capturedNodeExecution{Req: req, Env: env})
 			mu.Unlock()
-			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+			return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 		}),
 		MergeExecutor: funcMergeExecutor(func(_ context.Context, req daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
 			mu.Lock()
 			mergeReqs = append(mergeReqs, req)
 			mu.Unlock()
 			return daemon.MergeCandidateResult{
-				Status:          runner.MergeStatusSucceeded,
+				Status:          nibexecutor.MergeStatusSucceeded,
 				LatestTargetSHA: strings.Repeat("e", 40),
 				MergedCommitSHA: strings.Repeat("e", 40),
 			}, nil
@@ -1116,7 +1120,7 @@ func TestWorkerDaemon_BundleSingleflightReuseSHAMismatchAndMerge(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return len(nodeRep.Reports()) == 4
 	}, 5*time.Second, 15*time.Millisecond)
-	assert.Equal(t, runner.StatusFailed, nodeRep.Reports()[3].Outcome.Status)
+	assert.Equal(t, nibexecutor.StatusFailed, nodeRep.Reports()[3].Outcome.Status)
 	assert.Contains(t, nodeRep.Reports()[3].ErrMessage, "bundle_path")
 
 	// Task with mismatched SHA against existing marker must fail clearly without re-downloading.
@@ -1137,7 +1141,7 @@ func TestWorkerDaemon_BundleSingleflightReuseSHAMismatchAndMerge(t *testing.T) {
 		return len(nodeRep.Reports()) == 5
 	}, 5*time.Second, 15*time.Millisecond)
 	badReport := nodeRep.Reports()[4]
-	assert.Equal(t, runner.StatusFailed, badReport.Outcome.Status)
+	assert.Equal(t, nibexecutor.StatusFailed, badReport.Outcome.Status)
 	assert.NotEmpty(t, badReport.ErrMessage)
 	assert.Equal(t, int32(1), store.getCalls.Load())
 
@@ -1157,7 +1161,7 @@ func TestWorkerDaemon_BundleSingleflightReuseSHAMismatchAndMerge(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return len(nodeRep.Reports()) == 6
 	}, 5*time.Second, 15*time.Millisecond)
-	assert.Equal(t, runner.StatusFailed, nodeRep.Reports()[5].Outcome.Status)
+	assert.Equal(t, nibexecutor.StatusFailed, nodeRep.Reports()[5].Outcome.Status)
 	assert.NotEmpty(t, nodeRep.Reports()[5].ErrMessage)
 	_, freshBadStat := os.Stat(filepath.Join(workerTempDir, "bundles", "run-bundle-bad-fresh"))
 	assert.ErrorIs(t, freshBadStat, os.ErrNotExist)
@@ -1188,16 +1192,16 @@ func TestWorkerDaemon_CleanupRun(t *testing.T) {
 		NodeReporter:  nodeRep,
 		MergeReporter: mergeRep,
 		TempDir:       workerTempDir,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			close(nodeStarted)
 			<-nodeRelease
-			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+			return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 		}),
 		MergeExecutor: funcMergeExecutor(func(_ context.Context, _ daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
 			close(mergeStarted)
 			<-mergeRelease
 			return daemon.MergeCandidateResult{
-				Status:          runner.MergeStatusSucceeded,
+				Status:          nibexecutor.MergeStatusSucceeded,
 				LatestTargetSHA: strings.Repeat("1", 40),
 				MergedCommitSHA: strings.Repeat("1", 40),
 			}, nil
@@ -1314,19 +1318,19 @@ func TestWorkerDaemon_CleanupRun(t *testing.T) {
 		NodeReporter:  nodeRep,
 		MergeReporter: mergeRep,
 		TempDir:       workerTempDir,
-		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			switch req.RunID {
 			case "run-abort-cleanup-slow":
 				close(slowStarted)
 				<-slowRelease
-				return runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: "aborted slow"}, nil
+				return nibexecutor.NodeOutcome{Status: nibexecutor.StatusFailed, FailureReason: "aborted slow"}, nil
 			case "run-abort-cleanup-fast":
 				close(fastStarted)
 				<-ctx.Done()
 				time.Sleep(30 * time.Millisecond)
-				return runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: "aborted fast"}, ctx.Err()
+				return nibexecutor.NodeOutcome{Status: nibexecutor.StatusFailed, FailureReason: "aborted fast"}, ctx.Err()
 			default:
-				return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+				return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 			}
 		}),
 		MergeExecutor: funcMergeExecutor(func(ctx context.Context, req daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
@@ -1336,7 +1340,7 @@ func TestWorkerDaemon_CleanupRun(t *testing.T) {
 				time.Sleep(30 * time.Millisecond)
 				return daemon.MergeCandidateResult{}, ctx.Err()
 			}
-			return daemon.MergeCandidateResult{Status: runner.MergeStatusSucceeded}, nil
+			return daemon.MergeCandidateResult{Status: nibexecutor.MergeStatusSucceeded}, nil
 		}),
 	})
 	require.NoError(t, err)
@@ -1474,12 +1478,12 @@ func TestWorkerDaemon_HostSandboxGuard(t *testing.T) {
 			MergeReporter:    mergeRep,
 			DevMode:          devMode,
 			AllowHostSandbox: allowHostSandbox,
-			NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
-				return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+			NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
+				return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 			}),
 			MergeExecutor: funcMergeExecutor(func(_ context.Context, _ daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
 				return daemon.MergeCandidateResult{
-					Status:          runner.MergeStatusSucceeded,
+					Status:          nibexecutor.MergeStatusSucceeded,
 					LatestTargetSHA: strings.Repeat("e", 40),
 					MergedCommitSHA: strings.Repeat("e", 40),
 				}, nil
@@ -1640,12 +1644,12 @@ func TestDaemonPropagatesContainerNestingToNodeRequest(t *testing.T) {
 		Registry:     reg,
 		BlobStore:    store,
 		NodeReporter: nodeRep,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			select {
 			case reqs <- req:
 			default:
 			}
-			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+			return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 		}),
 	})
 	require.NoError(t, err)
@@ -1736,29 +1740,29 @@ func (a *fakeActionGitAdapter) Calls() []fakeActionGitCall {
 	return append([]fakeActionGitCall{}, a.calls...)
 }
 
-func (a *fakeActionGitAdapter) ResolveBranchSHA(_ context.Context, repoURL, branch string, _ git.AuthConfig) (string, error) {
+func (a *fakeActionGitAdapter) ResolveBranchSHA(_ context.Context, repoURL, branch string, _ nibexecutor.AuthConfig) (string, error) {
 	a.record(fakeActionGitCall{operation: "resolve", repoURL: repoURL, branch: branch})
 	return a.resolveSHA, a.resolveErr
 }
 
-func (a *fakeActionGitAdapter) PrepareWorkspace(_ context.Context, repoURL, fetchBranch, pinSHA, destDir string, _ git.AuthConfig) error {
+func (a *fakeActionGitAdapter) PrepareWorkspace(_ context.Context, repoURL, fetchBranch, pinSHA, destDir string, _ nibexecutor.AuthConfig) error {
 	a.record(fakeActionGitCall{operation: "prepare", repoURL: repoURL, branch: fetchBranch, commitSHA: pinSHA, destDir: destDir})
 	return a.prepareErr
 }
 
 func (a *fakeActionGitAdapter) HeadSHA(context.Context, string) (string, error) { return "", nil }
 
-func (a *fakeActionGitAdapter) StatusPaths(context.Context, string) ([]git.ChangedPath, error) {
+func (a *fakeActionGitAdapter) StatusPaths(context.Context, string) ([]nibspec.ChangedPath, error) {
 	return nil, nil
 }
 
 func (a *fakeActionGitAdapter) RevertPaths(context.Context, string, []string) error { return nil }
 
-func (a *fakeActionGitAdapter) CommitAllAndPush(context.Context, string, string, string, string, git.AuthConfig) (string, bool, error) {
+func (a *fakeActionGitAdapter) CommitAllAndPush(context.Context, string, string, string, string, nibexecutor.AuthConfig) (string, bool, error) {
 	return "", false, nil
 }
 
-func (a *fakeActionGitAdapter) PushCommit(_ context.Context, workspaceDir, repoURL, remoteBranch, commitSHA, expectedOldRemoteSHA string, _ git.AuthConfig) error {
+func (a *fakeActionGitAdapter) PushCommit(_ context.Context, workspaceDir, repoURL, remoteBranch, commitSHA, expectedOldRemoteSHA string, _ nibexecutor.AuthConfig) error {
 	a.record(fakeActionGitCall{
 		operation: "push",
 		repoURL:   repoURL,
@@ -1770,7 +1774,7 @@ func (a *fakeActionGitAdapter) PushCommit(_ context.Context, workspaceDir, repoU
 	return a.pushErr
 }
 
-func (a *fakeActionGitAdapter) BranchContainsSHA(context.Context, string, string, string, git.AuthConfig) (string, bool, error) {
+func (a *fakeActionGitAdapter) BranchContainsSHA(context.Context, string, string, string, nibexecutor.AuthConfig) (string, bool, error) {
 	return "", false, nil
 }
 
@@ -1778,28 +1782,28 @@ func (a *fakeActionGitAdapter) SquashCommitsSinceBase(context.Context, string, s
 	return "", false, nil
 }
 
-func (a *fakeActionGitAdapter) DeleteRemoteBranch(context.Context, string, string, git.AuthConfig) error {
+func (a *fakeActionGitAdapter) DeleteRemoteBranch(context.Context, string, string, nibexecutor.AuthConfig) error {
 	return nil
 }
 
-func (a *fakeActionGitAdapter) RebaseCandidate(context.Context, string, string, string, string, git.AuthConfig) (git.RebaseOutcome, error) {
-	return git.RebaseOutcome{}, nil
+func (a *fakeActionGitAdapter) RebaseCandidate(context.Context, string, string, string, string, nibexecutor.AuthConfig) (nibexecutor.RebaseOutcome, error) {
+	return nibexecutor.RebaseOutcome{}, nil
 }
 
-func (a *fakeActionGitAdapter) IntegrateCandidate(_ context.Context, _, _, _, _ string, _ git.MergeStrategy, _ string, _ git.AuthConfig) (git.RebaseOutcome, error) {
-	return git.RebaseOutcome{}, nil
+func (a *fakeActionGitAdapter) IntegrateCandidate(_ context.Context, _, _, _, _ string, _ nibexecutor.MergeStrategy, _ string, _ nibexecutor.AuthConfig) (nibexecutor.RebaseOutcome, error) {
+	return nibexecutor.RebaseOutcome{}, nil
 }
 
-var _ git.Adapter = (*fakeActionGitAdapter)(nil)
+var _ nibexecutor.GitAdapter = (*fakeActionGitAdapter)(nil)
 
-// withDefaultExecutors fills in the sofa action/trap adapters the daemon used to build itself, so
-// a test that only cares about one boundary still gets the production implementations.
+// withDefaultExecutors fills in the nib executor SPI fakes used by tests that only care about the
+// daemon boundary. Concrete sofa action/trap behavior is covered by its internal runtime suites.
 func withDefaultExecutors(opts daemon.Options) daemon.Options {
 	if opts.ActionExecutor == nil {
-		opts.ActionExecutor = runner.NewSofaActionExecutor()
+		opts.ActionExecutor = fakeActionExecutor{}
 	}
 	if opts.TrapPoller == nil {
-		opts.TrapPoller = runner.NewSofaTrapPoller()
+		opts.TrapPoller = fakeTrapPoller{}
 	}
 	return opts
 }
@@ -1904,13 +1908,21 @@ func gitPushConfigWire(t *testing.T, ref, intoURL, fromSHA string) daemon.Action
 
 // T001 — host tool in dev mode resolves EnvRefs through the daemon lookup and returns typed output.
 func TestWorkerDaemon_ExecuteActionToolHostModeUsesEnvRefs(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("host tool fixture requires a POSIX shell")
-	}
 	const greetingRef = "SOFA_TEST_GREETING"
+	var gotGreeting string
 	d, svc := newActionDaemon(t, daemon.Options{
 		DevMode:    true,
 		GitAdapter: &fakeActionGitAdapter{},
+		ActionExecutor: fakeActionExecutor{fn: func(_ context.Context, req nibexecutor.ExecuteActionRequest, env nibexecutor.ExecutionEnv) (nibexecutor.ExecuteActionResult, error) {
+			if req.ToolID != "greet" || req.SandboxAddress != "tools" {
+				return nibexecutor.ExecuteActionResult{}, fmt.Errorf("unexpected tool binding: %#v", req)
+			}
+			gotGreeting, _ = env.Lookup(req.EnvRefs["GREETING"])
+			return nibexecutor.ExecuteActionResult{
+				Output:   cty.ObjectVal(map[string]cty.Value{"echo": cty.StringVal(gotGreeting)}),
+				Attempts: 1,
+			}, nil
+		}},
 		ActionLookupEnv: func(key string) (string, bool) {
 			if key == greetingRef {
 				return "hello", true
@@ -1944,6 +1956,7 @@ func TestWorkerDaemon_ExecuteActionToolHostModeUsesEnvRefs(t *testing.T) {
 	require.Equal(t, "build.step", resp.HostNodeAddr)
 	require.Equal(t, uint64(4), resp.Epoch)
 	require.Equal(t, 2, resp.StepIndex)
+	assert.Equal(t, "hello", gotGreeting)
 
 	out := decodeActionWire(t, resp.Output)
 	require.True(t, out.RawEquals(cty.ObjectVal(map[string]cty.Value{"echo": cty.StringVal("hello")})), "output = %#v", out)
@@ -1951,24 +1964,22 @@ func TestWorkerDaemon_ExecuteActionToolHostModeUsesEnvRefs(t *testing.T) {
 
 // T002 — the daemon enforces the host-sandbox guard for tool actions before any engine runs.
 func TestWorkerDaemon_ExecuteActionRejectsHostToolSandboxWhenNotDevMode(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("host tool fixture requires a POSIX shell")
-	}
-	marker := filepath.Join(t.TempDir(), "executed.marker")
-	tool := hostGreetTool(t)
-	tool.Program = []string{"/bin/sh", "-c", "touch " + marker + `; printf '{"echo":"hello"}'`}
-
-	d, svc := newActionDaemon(t, daemon.Options{
+	var calls int
+	executor := fakeActionExecutor{fn: func(context.Context, nibexecutor.ExecuteActionRequest, nibexecutor.ExecutionEnv) (nibexecutor.ExecuteActionResult, error) {
+		calls++
+		return nibexecutor.ExecuteActionResult{Output: cty.ObjectVal(map[string]cty.Value{"echo": cty.StringVal("hello")}), Attempts: 1}, nil
+	}}
+	_, svc := newActionDaemon(t, daemon.Options{
 		GitAdapter:       &fakeActionGitAdapter{},
+		ActionExecutor:   executor,
 		ActionHostEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
 	})
-	_ = d
 
 	req := daemon.ExecuteActionRequest{
 		RunID:          "run-1",
 		Action:         daemon.ActionNodeAddress{Type: "tool", Name: "notify"},
 		ToolID:         "greet",
-		Tool:           tool,
+		Tool:           hostGreetTool(t),
 		SandboxAddress: "tools",
 		Sandbox:        sandboxspec.SandboxConfig{Runtime: "host", Network: "host"},
 		BundleDir:      t.TempDir(),
@@ -1980,17 +1991,19 @@ func TestWorkerDaemon_ExecuteActionRejectsHostToolSandboxWhenNotDevMode(t *testi
 	assert.Contains(t, err.Error(), "action.tool.notify")
 	assert.Contains(t, err.Error(), `runtime "host"`)
 	assert.Contains(t, err.Error(), "sofa server --dev")
-	assert.NoFileExists(t, marker, "the guard must run before any host engine touches the tool program")
+	assert.Zero(t, calls, "the guard must run before the executor is invoked")
 
 	// Slice 061: --allow-host-sandbox on a distributed worker is equivalent to --dev for the
 	// tool host gate, so the tool must actually run.
 	t.Run("allow-host-sandbox executes the host tool", func(t *testing.T) {
-		allowedMarker := filepath.Join(t.TempDir(), "allowed.marker")
-		allowedTool := hostGreetTool(t)
-		allowedTool.Program = []string{"/bin/sh", "-c", "touch " + allowedMarker + `; printf '{"echo":"hello"}'`}
-
+		var allowed int
+		allowedExecutor := fakeActionExecutor{fn: func(context.Context, nibexecutor.ExecuteActionRequest, nibexecutor.ExecutionEnv) (nibexecutor.ExecuteActionResult, error) {
+			allowed++
+			return nibexecutor.ExecuteActionResult{Output: cty.ObjectVal(map[string]cty.Value{"echo": cty.StringVal("hello")}), Attempts: 1}, nil
+		}}
 		_, svc := newActionDaemon(t, daemon.Options{
 			GitAdapter:       &fakeActionGitAdapter{},
+			ActionExecutor:   allowedExecutor,
 			ActionHostEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
 			AllowHostSandbox: true,
 		})
@@ -1999,7 +2012,7 @@ func TestWorkerDaemon_ExecuteActionRejectsHostToolSandboxWhenNotDevMode(t *testi
 			RunID:          "run-1",
 			Action:         daemon.ActionNodeAddress{Type: "tool", Name: "notify"},
 			ToolID:         "greet",
-			Tool:           allowedTool,
+			Tool:           hostGreetTool(t),
 			SandboxAddress: "tools",
 			Sandbox:        sandboxspec.SandboxConfig{Runtime: "host", Network: "host"},
 			BundleDir:      t.TempDir(),
@@ -2007,12 +2020,18 @@ func TestWorkerDaemon_ExecuteActionRejectsHostToolSandboxWhenNotDevMode(t *testi
 		})
 		require.NoError(t, err)
 		require.True(t, resp.Accepted)
-		assert.FileExists(t, allowedMarker, "--allow-host-sandbox must let the host tool run")
+		assert.Equal(t, 1, allowed, "--allow-host-sandbox must let the executor run")
 	})
 
 	t.Run("non-tool action with host sandbox is not guard-rejected", func(t *testing.T) {
 		fake := &fakeActionGitAdapter{}
-		_, svc := newActionDaemon(t, daemon.Options{GitAdapter: fake, DevMode: false})
+		_, svc := newActionDaemon(t, daemon.Options{
+			GitAdapter: fake,
+			DevMode:    false,
+			ActionExecutor: fakeActionExecutor{fn: func(context.Context, nibexecutor.ExecuteActionRequest, nibexecutor.ExecutionEnv) (nibexecutor.ExecuteActionResult, error) {
+				return nibexecutor.ExecuteActionResult{Output: cty.EmptyObjectVal, Attempts: 1, UpdatedBranch: "feat/push"}, nil
+			}},
+		})
 		sha := strings.Repeat("b", 40)
 
 		resp, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
@@ -2030,12 +2049,37 @@ func TestWorkerDaemon_ExecuteActionRejectsHostToolSandboxWhenNotDevMode(t *testi
 	})
 }
 
-// T003 — git_push dispatches through the daemon entrypoint and reports Updated* fields.
+// T003 — the daemon hands the control-plane Git adapter to the injected executor and reports
+// every Updated* hand-off field the executor returns.
 func TestWorkerDaemon_ExecuteActionDispatchesGitPush(t *testing.T) {
 	fake := &fakeActionGitAdapter{}
-	_, svc := newActionDaemon(t, daemon.Options{GitAdapter: fake})
 	sha := strings.Repeat("a", 40)
 	repoURL := "https://example.com/repo.git"
+	_, svc := newActionDaemon(t, daemon.Options{
+		GitAdapter: fake,
+		ActionExecutor: fakeActionExecutor{fn: func(ctx context.Context, req nibexecutor.ExecuteActionRequest, env nibexecutor.ExecutionEnv) (nibexecutor.ExecuteActionResult, error) {
+			if env.GitAdapter == nil {
+				return nibexecutor.ExecuteActionResult{}, errors.New("git adapter was not forwarded")
+			}
+			if err := env.GitAdapter.PrepareWorkspace(ctx, repoURL, "main", sha, "/tmp/work", nibexecutor.AuthConfig{}); err != nil {
+				return nibexecutor.ExecuteActionResult{}, err
+			}
+			if err := env.GitAdapter.PushCommit(ctx, "/tmp/work", repoURL, "feat/push", sha, "", nibexecutor.AuthConfig{}); err != nil {
+				return nibexecutor.ExecuteActionResult{}, err
+			}
+			return nibexecutor.ExecuteActionResult{
+				Output: cty.ObjectVal(map[string]cty.Value{
+					"url":        cty.StringVal(repoURL),
+					"ref":        cty.StringVal("feat/push"),
+					"commit_sha": cty.StringVal(sha),
+				}),
+				Attempts:      1,
+				UpdatedURL:    repoURL,
+				UpdatedBranch: "feat/push",
+				UpdatedSHA:    sha,
+			}, nil
+		}},
+	})
 
 	resp, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
 		RunID:        "run-1",
@@ -2076,50 +2120,43 @@ func TestWorkerDaemon_ExecuteActionDispatchesGitPush(t *testing.T) {
 	assert.Equal(t, sha, resp.UpdatedSHA)
 }
 
-// T004 — github_pr dispatches through the daemon entrypoint, reuses no duplicate PR and never
-// leaks the resolved token value.
+// T004 — the daemon forwards the GitHub API base, HTTP client, source credentials and resolver to
+// the injected executor, then preserves the typed output and hand-off fields.
 func TestWorkerDaemon_ExecuteActionDispatchesGitHubPR(t *testing.T) {
 	const secret = "s3cret-token-value"
 	sha := strings.Repeat("c", 40)
-	var (
-		getCount   int
-		postCount  int
-		authHeader string
-		posted     map[string]any
-	)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/repos/acme/widget/pulls" {
-			t.Errorf("unexpected path %q", r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		authHeader = r.Header.Get("Authorization")
-		switch r.Method {
-		case http.MethodGet:
-			getCount++
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte("[]"))
-		case http.MethodPost:
-			postCount++
-			var body map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Errorf("decode pull request body: %v", err)
-			}
-			posted = body
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"number":7,"html_url":"https://github.com/acme/widget/pull/7"}`))
-		default:
-			t.Errorf("unexpected method %q", r.Method)
-			w.WriteHeader(http.StatusMethodNotAllowed)
-		}
-	}))
-	defer server.Close()
-
 	fake := &fakeActionGitAdapter{resolveSHA: sha}
+	var sawToken bool
 	_, svc := newActionDaemon(t, daemon.Options{
 		GitAdapter:          fake,
-		ActionGitHubAPIBase: server.URL,
-		ActionHTTPClient:    server.Client(),
+		ActionGitHubAPIBase: "https://api.github.test",
+		ActionHTTPClient:    &http.Client{},
+		ActionExecutor: fakeActionExecutor{fn: func(_ context.Context, req nibexecutor.ExecuteActionRequest, env nibexecutor.ExecutionEnv) (nibexecutor.ExecuteActionResult, error) {
+			if env.GitAdapter == nil || env.GitHubAPIBase != "https://api.github.test" || env.HTTPClient == nil {
+				return nibexecutor.ExecuteActionResult{}, errors.New("github execution env was not forwarded")
+			}
+			if req.SourceCredentials["source.repo"].TokenRef == nil || *req.SourceCredentials["source.repo"].TokenRef != "GH_TOKEN" {
+				return nibexecutor.ExecuteActionResult{}, errors.New("source credential ref was not forwarded")
+			}
+			value, ok := env.Lookup("GH_TOKEN")
+			sawToken = ok && value == secret
+			if !ok || value != secret {
+				return nibexecutor.ExecuteActionResult{}, errors.New("resolved token was not available to the executor")
+			}
+			return nibexecutor.ExecuteActionResult{
+				Output: cty.ObjectVal(map[string]cty.Value{
+					"pr_number":   cty.NumberIntVal(7),
+					"pr_url":      cty.StringVal("https://github.com/acme/widget/pull/7"),
+					"head_branch": cty.StringVal("feat/x"),
+					"base_branch": cty.StringVal("main"),
+					"head_sha":    cty.StringVal(sha),
+					"token_state": cty.StringVal(env.Redactor.Scrub(value)),
+				}),
+				Attempts:      1,
+				UpdatedBranch: "feat/x",
+				UpdatedSHA:    sha,
+			}, nil
+		}},
 		ActionLookupEnv: func(key string) (string, bool) {
 			if key == "GH_TOKEN" {
 				return secret, true
@@ -2160,31 +2197,16 @@ func TestWorkerDaemon_ExecuteActionDispatchesGitHubPR(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.True(t, resp.Accepted)
-	assert.Equal(t, 1, getCount, "exactly one open-PR lookup")
-	assert.Equal(t, 1, postCount, "exactly one PR creation")
-	assert.NotEmpty(t, authHeader, "the token must reach the API as an Authorization header")
-
-	if posted != nil {
-		assert.Equal(t, "feat/x", posted["head"])
-		assert.Equal(t, "main", posted["base"])
-		assert.Equal(t, "T", posted["title"])
-		assert.Equal(t, "B", posted["body"])
-		if draft, ok := posted["draft"]; ok {
-			assert.Equal(t, false, draft)
-		}
-	}
+	assert.True(t, sawToken, "the daemon resolver must reach the executor")
 
 	out := decodeActionWire(t, resp.Output)
-	assert.True(t, out.RawEquals(cty.ObjectVal(map[string]cty.Value{
-		"pr_number":   cty.NumberIntVal(7),
-		"pr_url":      cty.StringVal("https://github.com/acme/widget/pull/7"),
-		"head_branch": cty.StringVal("feat/x"),
-		"base_branch": cty.StringVal("main"),
-		"head_sha":    cty.StringVal(sha),
-	})), "output = %#v", out)
+	assert.True(t, cty.NumberIntVal(7).RawEquals(out.GetAttr("pr_number")))
+	assert.Equal(t, "feat/x", out.GetAttr("head_branch").AsString())
+	assert.Equal(t, "main", out.GetAttr("base_branch").AsString())
+	assert.Equal(t, sha, out.GetAttr("head_sha").AsString())
+	assert.Equal(t, "[redacted]", out.GetAttr("token_state").AsString())
 	assert.Equal(t, "feat/x", resp.UpdatedBranch)
 	assert.Equal(t, sha, resp.UpdatedSHA)
-	assert.NotContains(t, out.GoString(), secret)
 
 	encoded, err := json.Marshal(resp)
 	require.NoError(t, err)
@@ -2310,7 +2332,7 @@ func TestOneShotContainerRunnerBuildsEphemeralArgs(t *testing.T) {
 		return "stdout-body", "stderr-body", 7, nil
 	}}
 
-	req := actionruntime.ContainerRunRequest{
+	req := nibexecutor.ContainerRunRequest{
 		Sandbox: sandboxspec.SandboxConfig{
 			Runtime: "podman",
 			Image:   "alpine:latest",
@@ -2390,8 +2412,8 @@ func TestOneShotContainerRunnerCleansUpAfterFailure(t *testing.T) {
 		stdin   []byte
 	}
 
-	newReq := func() actionruntime.ContainerRunRequest {
-		return actionruntime.ContainerRunRequest{
+	newReq := func() nibexecutor.ContainerRunRequest {
+		return nibexecutor.ContainerRunRequest{
 			Sandbox: sandboxspec.SandboxConfig{
 				Runtime: "podman",
 				Image:   "alpine:latest",
@@ -2450,7 +2472,7 @@ func TestOneShotContainerRunnerCleansUpAfterFailure(t *testing.T) {
 		result, err := runner.RunOnce(context.Background(), newReq())
 		require.Error(t, err)
 		assert.ErrorIs(t, err, sentinel, "the original spawn error must be preserved")
-		assert.Equal(t, actionruntime.ContainerRunResult{}, result, "a failed spawn must not leak output or an exit code")
+		assert.Equal(t, nibexecutor.ContainerRunResult{}, result, "a failed spawn must not leak output or an exit code")
 		assert.Empty(t, result.Stdout)
 		assert.Empty(t, result.Stderr)
 		assert.Zero(t, result.ExitCode)
@@ -2468,7 +2490,7 @@ func TestOneShotContainerRunnerCleansUpAfterFailure(t *testing.T) {
 		result, err := runner.RunOnce(ctx, newReq())
 		require.Error(t, err)
 		assert.ErrorIs(t, err, context.Canceled, "the cancellation cause must be preserved")
-		assert.Equal(t, actionruntime.ContainerRunResult{}, result)
+		assert.Equal(t, nibexecutor.ContainerRunResult{}, result)
 		assert.Empty(t, result.Stdout)
 		assert.Empty(t, result.Stderr)
 		assert.Zero(t, result.ExitCode)
@@ -2492,7 +2514,7 @@ func TestOneShotContainerRunnerRoutesKataThroughNerdctl(t *testing.T) {
 		return "ok", "", 0, nil
 	}}
 
-	req := actionruntime.ContainerRunRequest{
+	req := nibexecutor.ContainerRunRequest{
 		Sandbox: sandboxspec.SandboxConfig{
 			Runtime: "katacontainer",
 			Image:   "alpine:latest",
@@ -2559,19 +2581,18 @@ func TestActionContainerDefaultExecFailureClassification(t *testing.T) {
 
 // T008 — tool failures never surface resolved env values.
 func TestWorkerDaemon_ExecuteActionToolErrorRedactsEnv(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("host tool fixture requires a POSIX shell")
-	}
 	const (
 		secretRef = "SOFA_TEST_TOOL_SECRET"
 		secret    = "super-secret-value"
 	)
-	tool := hostGreetTool(t)
-	tool.Program = []string{"/bin/sh", "-c", `printf '%s' "$API_TOKEN" >&2; exit 3`}
 
-	d, svc := newActionDaemon(t, daemon.Options{
-		DevMode:          true,
-		GitAdapter:       &fakeActionGitAdapter{},
+	_, svc := newActionDaemon(t, daemon.Options{
+		DevMode:    true,
+		GitAdapter: &fakeActionGitAdapter{},
+		ActionExecutor: fakeActionExecutor{fn: func(_ context.Context, req nibexecutor.ExecuteActionRequest, env nibexecutor.ExecutionEnv) (nibexecutor.ExecuteActionResult, error) {
+			value, _ := env.Lookup(req.EnvRefs["API_TOKEN"])
+			return nibexecutor.ExecuteActionResult{}, errors.New("tool failed with " + value)
+		}},
 		ActionHostEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
 		ActionLookupEnv: func(key string) (string, bool) {
 			if key == secretRef {
@@ -2580,13 +2601,12 @@ func TestWorkerDaemon_ExecuteActionToolErrorRedactsEnv(t *testing.T) {
 			return "", false
 		},
 	})
-	_ = d
 
 	_, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
 		RunID:          "run-1",
 		Action:         daemon.ActionNodeAddress{Type: "tool", Name: "notify"},
 		ToolID:         "greet",
-		Tool:           tool,
+		Tool:           hostGreetTool(t),
 		SandboxAddress: "tools",
 		Sandbox:        sandboxspec.SandboxConfig{Runtime: "host", Network: "host"},
 		EnvRefs:        map[string]string{"API_TOKEN": secretRef},
@@ -2597,7 +2617,7 @@ func TestWorkerDaemon_ExecuteActionToolErrorRedactsEnv(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), secret, "the resolved env value must be redacted")
-	assert.Contains(t, err.Error(), "[REDACTED]")
+	assert.Contains(t, err.Error(), "[redacted]")
 }
 
 // T006 — `poll_trap` runs exactly one probe tool invocation per call and maps the tool's
@@ -2646,18 +2666,29 @@ func probeTrapRequest(t *testing.T, tool plan.ToolSpec, script string) daemon.Po
 }
 
 func TestWorkerDaemon_PollTrapProbeStateMapping(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("host tool fixture requires a POSIX shell")
-	}
-	counter := filepath.Join(t.TempDir(), "invocations")
-	tool := hostProbeTool(t, `printf 'x' >> `+counter+`; printf '{"status":"pending","summary":"waiting on CI"}'`)
+	var calls int
+	poller := fakeTrapPoller{fn: func(_ context.Context, req nibexecutor.PollTrapRequest, _ nibexecutor.ExecutionEnv) (nibexecutor.PollTrapResult, error) {
+		calls++
+		if req.ToolID == "pass" {
+			return nibexecutor.PollTrapResult{
+				State:  "PASS",
+				Output: cty.ObjectVal(map[string]cty.Value{"outcome": cty.StringVal("ready"), "summary": cty.StringVal("all green")}),
+			}, nil
+		}
+		return nibexecutor.PollTrapResult{
+			State:            "WAITING",
+			Output:           cty.ObjectVal(map[string]cty.Value{"outcome": cty.StringVal("pending"), "summary": cty.StringVal("waiting on CI")}),
+			PolledAtUnixNano: time.Now().UnixNano(),
+		}, nil
+	}}
 
 	d, svc := newActionDaemon(t, daemon.Options{
 		DevMode:          true,
 		ActionHostEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
+		TrapPoller:       poller,
 	})
 
-	req := probeTrapRequest(t, tool, "")
+	req := probeTrapRequest(t, hostProbeTool(t, ""), "")
 	req.BundleDir = t.TempDir()
 	req.WorkspaceDir = t.TempDir()
 
@@ -2670,18 +2701,18 @@ func TestWorkerDaemon_PollTrapProbeStateMapping(t *testing.T) {
 	assert.Equal(t, "run-1", resp.RunID)
 	assert.Equal(t, "worker.build", resp.HostNodeAddr)
 	assert.NotZero(t, resp.PolledAtUnixNano)
+	assert.Equal(t, 1, calls, "exactly one probe invocation per PollTrap call")
 
-	body, readErr := os.ReadFile(counter)
-	require.NoError(t, readErr)
-	assert.Equal(t, "x", string(body), "exactly one probe invocation per PollTrap call")
-
-	passTool := hostProbeTool(t, `printf '{"status":"ready","summary":"all green"}'`)
+	passTool := hostProbeTool(t, "")
 	passReq := probeTrapRequest(t, passTool, "")
+	passReq.ToolID = "pass"
+	passReq.Tool.ID = "pass"
 	passReq.BundleDir = t.TempDir()
 	passReq.WorkspaceDir = t.TempDir()
 	passResp, err := d.PollTrap(context.Background(), passReq)
 	require.NoError(t, err)
 	assert.Equal(t, "PASS", passResp.State)
+	assert.Equal(t, 2, calls)
 
 	out := decodeActionWire(t, passResp.Output)
 	require.True(t, out.Type().IsObjectType())
@@ -2693,19 +2724,19 @@ func TestWorkerDaemon_PollTrapProbeStateMapping(t *testing.T) {
 
 // T007 — the `poll_trap` probe path enforces the same host-sandbox guard as `execute_action`.
 func TestWorkerDaemon_PollTrapProbeRejectsHostSandboxOutsideDevMode(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("host tool fixture requires a POSIX shell")
-	}
-
 	t.Run("default worker rejects a host probe sandbox", func(t *testing.T) {
-		marker := filepath.Join(t.TempDir(), "executed.marker")
-		tool := hostProbeTool(t, "touch "+marker+`; printf '{"status":"ready","summary":"ok"}'`)
+		var calls int
+		poller := fakeTrapPoller{fn: func(context.Context, nibexecutor.PollTrapRequest, nibexecutor.ExecutionEnv) (nibexecutor.PollTrapResult, error) {
+			calls++
+			return nibexecutor.PollTrapResult{State: "PASS"}, nil
+		}}
 
 		_, svc := newActionDaemon(t, daemon.Options{
 			ActionHostEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
+			TrapPoller:       poller,
 		})
 
-		req := probeTrapRequest(t, tool, "")
+		req := probeTrapRequest(t, hostProbeTool(t, ""), "")
 		req.BundleDir = t.TempDir()
 		req.WorkspaceDir = t.TempDir()
 
@@ -2714,20 +2745,24 @@ func TestWorkerDaemon_PollTrapProbeRejectsHostSandboxOutsideDevMode(t *testing.T
 		assert.Contains(t, err.Error(), "trap.probe.gate")
 		assert.Contains(t, err.Error(), "sofa server --dev")
 		assert.Contains(t, err.Error(), "--allow-host-sandbox")
-		assert.NoFileExists(t, marker, "the guard must run before any host engine touches the tool program")
+		assert.Zero(t, calls, "the guard must run before the poller is invoked")
 	})
 
 	// Slice 061: --allow-host-sandbox is an equivalent opt-in for the trap probe gate.
 	t.Run("allow-host-sandbox runs the host probe sandbox", func(t *testing.T) {
-		marker := filepath.Join(t.TempDir(), "allowed.marker")
-		tool := hostProbeTool(t, "touch "+marker+`; printf '{"status":"ready","summary":"ok"}'`)
+		var calls int
+		poller := fakeTrapPoller{fn: func(context.Context, nibexecutor.PollTrapRequest, nibexecutor.ExecutionEnv) (nibexecutor.PollTrapResult, error) {
+			calls++
+			return nibexecutor.PollTrapResult{State: "PASS", Output: cty.EmptyObjectVal}, nil
+		}}
 
 		_, svc := newActionDaemon(t, daemon.Options{
 			ActionHostEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
 			AllowHostSandbox: true,
+			TrapPoller:       poller,
 		})
 
-		req := probeTrapRequest(t, tool, "")
+		req := probeTrapRequest(t, hostProbeTool(t, ""), "")
 		req.BundleDir = t.TempDir()
 		req.WorkspaceDir = t.TempDir()
 
@@ -2735,25 +2770,47 @@ func TestWorkerDaemon_PollTrapProbeRejectsHostSandboxOutsideDevMode(t *testing.T
 		require.NoError(t, err)
 		require.True(t, resp.Accepted)
 		assert.Equal(t, "PASS", resp.State)
-		assert.FileExists(t, marker, "--allow-host-sandbox must let the host probe run")
+		assert.Equal(t, 1, calls, "--allow-host-sandbox must let the poller run")
 	})
 }
 
 // T008 — `poll_trap` github_pr reads one GitHub API pull request and maps merged/closed.
 func TestWorkerDaemon_PollTrapGitHubPRMergedAndClosed(t *testing.T) {
-	var body string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "/repos/acme/widgets/pulls/42", r.URL.Path)
-		assert.Equal(t, "Bearer "+"secret-token", r.Header.Get("Authorization"))
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(body))
-	}))
-	t.Cleanup(server.Close)
-
 	tokenRef := "GH_TOKEN"
+	merged := true
 	d, svc := newActionDaemon(t, daemon.Options{
-		ActionGitHubAPIBase: server.URL,
-		ActionHTTPClient:    server.Client(),
+		ActionGitHubAPIBase: "https://api.github.test",
+		ActionHTTPClient:    &http.Client{},
+		TrapPoller: fakeTrapPoller{fn: func(_ context.Context, _ nibexecutor.PollTrapRequest, env nibexecutor.ExecutionEnv) (nibexecutor.PollTrapResult, error) {
+			if env.GitHubAPIBase != "https://api.github.test" || env.HTTPClient == nil {
+				return nibexecutor.PollTrapResult{}, errors.New("github poll env was not forwarded")
+			}
+			if token, ok := env.Lookup(tokenRef); !ok || token != "secret-token" {
+				return nibexecutor.PollTrapResult{}, errors.New("github token was not resolvable")
+			}
+			if merged {
+				return nibexecutor.PollTrapResult{
+					State: "PASS",
+					Output: cty.ObjectVal(map[string]cty.Value{
+						"outcome":          cty.StringVal("merged"),
+						"merge_commit_sha": cty.StringVal("merge123"),
+						"branch":           cty.StringVal("main"),
+					}),
+					UpdatedURL:    "https://github.com/acme/widgets",
+					UpdatedBranch: "main",
+					UpdatedSHA:    "merge123",
+				}, nil
+			}
+			return nibexecutor.PollTrapResult{
+				State: "PR_CLOSED",
+				Details: map[string]string{
+					"decision_kind": "trap_pr_closed",
+					"pr_number":     "42",
+					"options":       "continue_rework,abort_run",
+				},
+				LastObserved: "closed",
+			}, nil
+		}},
 		ActionLookupEnv: func(key string) (string, bool) {
 			if key == tokenRef {
 				return "secret-token", true
@@ -2782,7 +2839,6 @@ func TestWorkerDaemon_PollTrapGitHubPRMergedAndClosed(t *testing.T) {
 		},
 	}
 
-	body = `{"merged":true,"state":"closed","merge_commit_sha":"merge123","html_url":"https://github.com/acme/widgets/pull/42","base":{"ref":"main"}}`
 	resp, err := invokeFakeHandler[daemon.PollTrapRequest, daemon.PollTrapResponse](t, svc, "poll_trap", baseReq)
 	require.NoError(t, err)
 	assert.Equal(t, "PASS", resp.State)
@@ -2796,7 +2852,7 @@ func TestWorkerDaemon_PollTrapGitHubPRMergedAndClosed(t *testing.T) {
 	assert.Equal(t, "merge123", out.GetAttr("merge_commit_sha").AsString())
 	assert.Equal(t, "main", out.GetAttr("branch").AsString())
 
-	body = `{"merged":false,"state":"closed","merge_commit_sha":"","html_url":"https://github.com/acme/widgets/pull/42","base":{"ref":"main"}}`
+	merged = false
 	closedResp, err := d.PollTrap(context.Background(), baseReq)
 	require.NoError(t, err)
 	assert.Equal(t, "PR_CLOSED", closedResp.State)
@@ -2909,9 +2965,6 @@ func TestWorkerDaemon_PollTrapWireJSONShapeIsFrozen(t *testing.T) {
 
 // T011 — no resolved env value may cross the `poll_trap` endpoint, on success or on failure.
 func TestWorkerDaemon_PollTrapNeverEchoesResolvedEnvValues(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("host tool fixture requires a POSIX shell")
-	}
 	const secret = "ghp-poll-secret-value"
 	const ref = "SOFA_TEST_POLL_TOKEN"
 
@@ -2921,15 +2974,30 @@ func TestWorkerDaemon_PollTrapNeverEchoesResolvedEnvValues(t *testing.T) {
 		}
 		return "", false
 	}
-	d, svc := newActionDaemon(t, daemon.Options{
+	mode := "waiting"
+	poller := fakeTrapPoller{fn: func(_ context.Context, req nibexecutor.PollTrapRequest, env nibexecutor.ExecutionEnv) (nibexecutor.PollTrapResult, error) {
+		value, _ := env.Lookup(req.EnvRefs["PROBE_TOKEN"])
+		switch mode {
+		case "pass":
+			return nibexecutor.PollTrapResult{
+				State:  "PASS",
+				Output: cty.ObjectVal(map[string]cty.Value{"outcome": cty.StringVal("ready"), "summary": cty.StringVal("token=" + value)}),
+			}, nil
+		case "error":
+			return nibexecutor.PollTrapResult{}, fmt.Errorf("%s: tool exploded with %s", req.Address, value)
+		default:
+			return nibexecutor.PollTrapResult{State: "WAITING", LastObserved: "pending-" + value, Output: cty.EmptyObjectVal}, nil
+		}
+	}}
+	_, svc := newActionDaemon(t, daemon.Options{
 		DevMode:          true,
 		ActionLookupEnv:  lookup,
 		ActionHostEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
+		TrapPoller:       poller,
 	})
-	_ = d
 
-	probeReq := func(script string) daemon.PollTrapRequest {
-		req := probeTrapRequest(t, hostProbeTool(t, script), "")
+	probeReq := func() daemon.PollTrapRequest {
+		req := probeTrapRequest(t, hostProbeTool(t, ""), "")
 		req.BundleDir = t.TempDir()
 		req.WorkspaceDir = t.TempDir()
 		req.PassOn = []string{"ready"}
@@ -2938,7 +3006,8 @@ func TestWorkerDaemon_PollTrapNeverEchoesResolvedEnvValues(t *testing.T) {
 	}
 
 	t.Run("waiting", func(t *testing.T) {
-		req := probeReq(`printf '{"status":"pending-%s","summary":"waiting"}' "$PROBE_TOKEN"`)
+		mode = "waiting"
+		req := probeReq()
 		resp, err := invokeFakeHandler[daemon.PollTrapRequest, daemon.PollTrapResponse](t, svc, "poll_trap", req)
 		require.NoError(t, err)
 		require.Equal(t, "WAITING", resp.State)
@@ -2950,7 +3019,8 @@ func TestWorkerDaemon_PollTrapNeverEchoesResolvedEnvValues(t *testing.T) {
 	})
 
 	t.Run("pass", func(t *testing.T) {
-		req := probeReq(`printf '{"status":"ready","summary":"token=%s"}' "$PROBE_TOKEN"`)
+		mode = "pass"
+		req := probeReq()
 		resp, err := invokeFakeHandler[daemon.PollTrapRequest, daemon.PollTrapResponse](t, svc, "poll_trap", req)
 		require.NoError(t, err)
 		require.Equal(t, "PASS", resp.State)
@@ -2966,7 +3036,8 @@ func TestWorkerDaemon_PollTrapNeverEchoesResolvedEnvValues(t *testing.T) {
 	})
 
 	t.Run("runtime error", func(t *testing.T) {
-		req := probeReq(`printf 'tool exploded with %s\n' "$PROBE_TOKEN" >&2; exit 3`)
+		mode = "error"
+		req := probeReq()
 		_, err := invokeFakeHandler[daemon.PollTrapRequest, daemon.PollTrapResponse](t, svc, "poll_trap", req)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "trap.probe.gate",
@@ -3018,7 +3089,7 @@ func TestWorkerDaemon_RedactsSecretsFromNodeLogsAndNodeReport(t *testing.T) {
 		BlobStore:         store,
 		NodeReporter:      nodeRep,
 		HeartbeatInterval: 10 * time.Second,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			require.NotNil(t, env.OnEvent)
 			env.OnEvent(harnessruntime.Event{
 				EventID: "ev-shell",
@@ -3048,8 +3119,8 @@ func TestWorkerDaemon_RedactsSecretsFromNodeLogsAndNodeReport(t *testing.T) {
 				Kind:     harnessruntime.EventToolExecutionComplete,
 				ToolName: "sofa_checkpoint",
 			})
-			return runner.NodeOutcome{
-				Status:         runner.StatusFailed,
+			return nibexecutor.NodeOutcome{
+				Status:         nibexecutor.StatusFailed,
 				FailureReason:  "failed with " + envSecret,
 				FallbackReason: "fallback " + providerKey,
 				PauseReason:    "paused on " + gitBasic,
@@ -3072,7 +3143,7 @@ func TestWorkerDaemon_RedactsSecretsFromNodeLogsAndNodeReport(t *testing.T) {
 		Epoch:     1,
 		RepoURL:   "https://example.com/repo.git",
 		// Auth refs are deliberately absent from SecretKeys: the daemon must still force them.
-		Auth: git.AuthConfig{TokenRef: &gitTokenRef, SSHKeyRef: &sshKeyRef},
+		Auth: nibexecutor.AuthConfig{TokenRef: &gitTokenRef, SSHKeyRef: &sshKeyRef},
 		ResolvedEnv: map[string]string{
 			"MANAGED_TOKEN":       envSecret,
 			"PUBLIC_VALUE":        publicValue,
@@ -3166,7 +3237,7 @@ func TestWorkerDaemon_RedactsSensitivePlanVarValues(t *testing.T) {
 		BlobStore:         store,
 		NodeReporter:      nodeRep,
 		HeartbeatInterval: 10 * time.Second,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			require.NotNil(t, env.OnEvent)
 			env.OnEvent(harnessruntime.Event{
 				EventID: "ev-var",
@@ -3178,8 +3249,8 @@ func TestWorkerDaemon_RedactsSensitivePlanVarValues(t *testing.T) {
 				Kind:     harnessruntime.EventToolExecutionComplete,
 				ToolName: "sofa_checkpoint",
 			})
-			return runner.NodeOutcome{
-				Status:        runner.StatusFailed,
+			return nibexecutor.NodeOutcome{
+				Status:        nibexecutor.StatusFailed,
 				FailureReason: "failed with " + varSecret,
 				PauseReason:   "paused on " + varSecret,
 				ResultJSON:    json.RawMessage(`{"note":"` + varSecret + `","ok":true}`),
@@ -3263,11 +3334,11 @@ func TestWorkerDaemon_RedactsResultJSONTokens(t *testing.T) {
 		BlobStore:         store,
 		NodeReporter:      nodeRep,
 		HeartbeatInterval: 10 * time.Second,
-		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			idx := req.Epoch - 1
 			require.Less(t, int(idx), len(resultJSONs))
-			return runner.NodeOutcome{
-				Status:     runner.StatusSucceeded,
+			return nibexecutor.NodeOutcome{
+				Status:     nibexecutor.StatusSucceeded,
 				ResultJSON: json.RawMessage(resultJSONs[idx]),
 			}, nil
 		}),
@@ -3352,7 +3423,7 @@ func TestWorkerDaemon_RedactsSecretsFromMergeReport(t *testing.T) {
 		MergeReporter: mergeRep,
 		MergeExecutor: funcMergeExecutor(func(context.Context, daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
 			return daemon.MergeCandidateResult{
-				Status:        runner.MergeStatusReworkSource,
+				Status:        nibexecutor.MergeStatusReworkSource,
 				FailureReport: "gatekeeper rejected " + envSecret,
 				GatekeeperFailure: &sandboxruntime.GatekeeperFailure{
 					Name:       "lint-" + envSecret,
@@ -3434,7 +3505,12 @@ func TestWorkerDaemon_ExecuteActionRedactsSecretsFromErrorsAndHandOffFields(t *t
 
 	t.Run("push error", func(t *testing.T) {
 		fake := &fakeActionGitAdapter{pushErr: errors.New("push failed: " + secret)}
-		_, svc := newActionDaemon(t, newOpts(fake))
+		opts := newOpts(fake)
+		opts.ActionExecutor = fakeActionExecutor{fn: func(_ context.Context, req nibexecutor.ExecuteActionRequest, env nibexecutor.ExecutionEnv) (nibexecutor.ExecuteActionResult, error) {
+			value, _ := env.Lookup(req.EnvRefs["API_TOKEN"])
+			return nibexecutor.ExecuteActionResult{}, errors.New("push failed: " + value)
+		}}
+		_, svc := newActionDaemon(t, opts)
 
 		_, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
 			RunID:      "run-1",
@@ -3452,7 +3528,12 @@ func TestWorkerDaemon_ExecuteActionRedactsSecretsFromErrorsAndHandOffFields(t *t
 
 	t.Run("hand-off fields", func(t *testing.T) {
 		fake := &fakeActionGitAdapter{}
-		_, svc := newActionDaemon(t, newOpts(fake))
+		opts := newOpts(fake)
+		opts.ActionExecutor = fakeActionExecutor{fn: func(_ context.Context, req nibexecutor.ExecuteActionRequest, env nibexecutor.ExecutionEnv) (nibexecutor.ExecuteActionResult, error) {
+			value, _ := env.Lookup(req.EnvRefs["API_TOKEN"])
+			return nibexecutor.ExecuteActionResult{Output: cty.EmptyObjectVal, Attempts: 1, UpdatedBranch: "feat/" + value, UpdatedSHA: sha}, nil
+		}}
+		_, svc := newActionDaemon(t, opts)
 
 		resp, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
 			RunID:      "run-1",
@@ -3476,6 +3557,14 @@ func TestWorkerDaemon_ExecuteActionRedactsSecretsFromErrorsAndHandOffFields(t *t
 			}
 			return "", false
 		}
+		opts.ActionExecutor = fakeActionExecutor{fn: func(_ context.Context, req nibexecutor.ExecuteActionRequest, env nibexecutor.ExecutionEnv) (nibexecutor.ExecuteActionResult, error) {
+			ref := req.SourceCredentials["source.repo"].TokenRef
+			if ref == nil || *ref != "PR_TOKEN" {
+				return nibexecutor.ExecuteActionResult{}, errors.New("source credential ref was not forwarded")
+			}
+			value, _ := env.Lookup(*ref)
+			return nibexecutor.ExecuteActionResult{}, errors.New("resolve failed: " + value)
+		}}
 		_, svc := newActionDaemon(t, opts)
 
 		_, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
@@ -3735,7 +3824,7 @@ func TestWorkerDaemon_ZeroCredentialNodeTaskUsesPresignedStore(t *testing.T) {
 			mintedMu.Unlock()
 			return minter, nil
 		},
-		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			env.OnEvent(harnessruntime.Event{Kind: harnessruntime.EventAssistantMessage, Text: "zero-cred node finished"})
 			store, ok := daemon.TaskBlobStoreFromContext(ctx)
 			observation := runnerObservation{taskStore: store}
@@ -3758,7 +3847,7 @@ func TestWorkerDaemon_ZeroCredentialNodeTaskUsesPresignedStore(t *testing.T) {
 			obsMu.Lock()
 			obs = append(obs, observation)
 			obsMu.Unlock()
-			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+			return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 		}),
 	})
 	require.NoError(t, err)
@@ -3785,7 +3874,7 @@ func TestWorkerDaemon_ZeroCredentialNodeTaskUsesPresignedStore(t *testing.T) {
 	require.NoError(t, err)
 
 	report := waitForNodeReports(t, nodeRep, 1)[0]
-	assert.Equal(t, runner.StatusSucceeded, report.Outcome.Status, report.ErrMessage)
+	assert.Equal(t, nibexecutor.StatusSucceeded, report.Outcome.Status, report.ErrMessage)
 
 	obsMu.Lock()
 	require.Len(t, obs, 1)
@@ -3837,7 +3926,7 @@ func TestWorkerDaemon_ZeroCredentialNodeTaskUsesPresignedStore(t *testing.T) {
 	})
 	require.NoError(t, err)
 	report = waitForNodeReports(t, nodeRep, 2)[1]
-	assert.Equal(t, runner.StatusSucceeded, report.Outcome.Status, report.ErrMessage)
+	assert.Equal(t, nibexecutor.StatusSucceeded, report.Outcome.Status, report.ErrMessage)
 	assert.Equal(t, 1, registry.getCount(planKey), "extracted bundle must be reused across node tasks of the same run")
 }
 
@@ -3867,7 +3956,7 @@ func TestWorkerDaemon_ZeroCredentialMergeTaskUsesPresignedStore(t *testing.T) {
 			mergeReq = req
 			mu.Unlock()
 			return daemon.MergeCandidateResult{
-				Status:          runner.MergeStatusSucceeded,
+				Status:          nibexecutor.MergeStatusSucceeded,
 				LatestTargetSHA: strings.Repeat("c", 40),
 				MergedCommitSHA: strings.Repeat("c", 40),
 			}, nil
@@ -3917,9 +4006,9 @@ func TestWorkerDaemon_ZeroCredentialPlanWithoutPresignedURLsFailsClosed(t *testi
 		NodeReporter:  nodeRep,
 		MergeReporter: &fakeMergeReporter{},
 		TempDir:       filepath.Join(t.TempDir(), "worker-tmp"),
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			t.Error("node executor must not run without a plan bundle")
-			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+			return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 		}),
 	})
 	require.NoError(t, err)
@@ -3940,7 +4029,7 @@ func TestWorkerDaemon_ZeroCredentialPlanWithoutPresignedURLsFailsClosed(t *testi
 	require.NoError(t, err)
 
 	report := waitForNodeReports(t, nodeRep, 1)[0]
-	assert.Equal(t, runner.StatusFailed, report.Outcome.Status)
+	assert.Equal(t, nibexecutor.StatusFailed, report.Outcome.Status)
 	assert.Contains(t, report.Outcome.FailureReason, "zero-credential mode requires presigned_get_urls")
 	assert.Contains(t, report.ErrMessage, "zero-credential mode requires presigned_get_urls")
 }
@@ -3961,8 +4050,8 @@ func TestWorkerDaemon_ZeroCredentialLogUploadWithoutMinterFailsClosed(t *testing
 		NodeReporter:  nodeRep,
 		MergeReporter: &fakeMergeReporter{},
 		TempDir:       filepath.Join(t.TempDir(), "worker-tmp"),
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
-			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
+			return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 		}),
 	})
 	require.NoError(t, err)
@@ -3982,7 +4071,7 @@ func TestWorkerDaemon_ZeroCredentialLogUploadWithoutMinterFailsClosed(t *testing
 	require.NoError(t, err)
 
 	report := waitForNodeReports(t, nodeRep, 1)[0]
-	assert.Equal(t, runner.StatusFailed, report.Outcome.Status)
+	assert.Equal(t, nibexecutor.StatusFailed, report.Outcome.Status)
 	assert.Contains(t, report.Outcome.FailureReason, "zero-credential mode requires a URL minter for uploads")
 	assert.Contains(t, report.Outcome.FailureReason, "blob: presigner unavailable")
 }
@@ -4008,11 +4097,11 @@ func TestWorkerDaemon_GlobalBlobStoreStillUsedWithoutPresignedURLs(t *testing.T)
 		NodeReporter:  nodeRep,
 		MergeReporter: &fakeMergeReporter{},
 		TempDir:       filepath.Join(t.TempDir(), "worker-tmp"),
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			mu.Lock()
 			nodeReq = capturedNodeExecution{Req: req, Env: env}
 			mu.Unlock()
-			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+			return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 		}),
 	})
 	require.NoError(t, err)
@@ -4034,7 +4123,7 @@ func TestWorkerDaemon_GlobalBlobStoreStillUsedWithoutPresignedURLs(t *testing.T)
 	require.NoError(t, err)
 
 	report := waitForNodeReports(t, nodeRep, 1)[0]
-	assert.Equal(t, runner.StatusSucceeded, report.Outcome.Status, report.ErrMessage)
+	assert.Equal(t, nibexecutor.StatusSucceeded, report.Outcome.Status, report.ErrMessage)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -4047,12 +4136,12 @@ func TestWorkerDaemon_GlobalBlobStoreStillUsedWithoutPresignedURLs(t *testing.T)
 // constructed without a live Dapr actor client.
 type stubNodeControlPlane struct{}
 
-func (stubNodeControlPlane) BootstrapSessionContext(context.Context, uint64) (runner.SessionBootstrap, error) {
-	return runner.SessionBootstrap{}, nil
+func (stubNodeControlPlane) BootstrapSessionContext(context.Context, uint64) (nibexecutor.SessionBootstrap, error) {
+	return nibexecutor.SessionBootstrap{}, nil
 }
 
-func (stubNodeControlPlane) PostBoardMessage(context.Context, string) (runner.BoardPostResult, error) {
-	return runner.BoardPostResult{}, nil
+func (stubNodeControlPlane) PostBoardMessage(context.Context, string) (nibexecutor.BoardPostResult, error) {
+	return nibexecutor.BoardPostResult{}, nil
 }
 
 func (stubNodeControlPlane) ListConversation(context.Context, uint64) ([]session.ConversationEntry, int, error) {
@@ -4117,9 +4206,9 @@ func TestWorkerDaemon_ZeroCredentialPlanWithoutPresignedURLsFailsClosedWithMinte
 		TaskBlobURLMinter: func(_ context.Context, _, _ string, _ uint64) (presigned.URLMinter, error) {
 			return minter, nil
 		},
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			t.Error("node executor must not run when the plan bundle was never granted")
-			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+			return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 		}),
 	})
 	require.NoError(t, err)
@@ -4141,7 +4230,7 @@ func TestWorkerDaemon_ZeroCredentialPlanWithoutPresignedURLsFailsClosedWithMinte
 	require.NoError(t, err)
 
 	report := waitForNodeReports(t, nodeRep, 1)[0]
-	assert.Equal(t, runner.StatusFailed, report.Outcome.Status)
+	assert.Equal(t, nibexecutor.StatusFailed, report.Outcome.Status)
 	assert.Contains(t, report.Outcome.FailureReason, "zero-credential mode requires presigned_get_urls")
 	assert.Contains(t, report.ErrMessage, "zero-credential mode requires presigned_get_urls")
 	assert.Equal(t, int32(0), minter.getCalls.Load(), "a missing seed must never fall back to MintGetURL")
@@ -4160,7 +4249,7 @@ func TestWorkerDaemon_RunMergeCandidateForwardsStrategy(t *testing.T) {
 		MergeExecutor: funcMergeExecutor(func(_ context.Context, req daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
 			received <- req.Strategy
 			return daemon.MergeCandidateResult{
-				Status:          runner.MergeStatusSucceeded,
+				Status:          nibexecutor.MergeStatusSucceeded,
 				LatestTargetSHA: strings.Repeat("d", 40),
 				MergedCommitSHA: strings.Repeat("d", 40),
 			}, nil
@@ -4222,11 +4311,11 @@ func TestWorkerDaemonRegistrationCarriesCapacityAndAttributes(t *testing.T) {
 		Attributes:             map[string]string{"meta.pool": "gpu-ci", "os": "linux"},
 		HeartbeatInterval:      25 * time.Millisecond,
 		OnFence:                func(context.Context, string) {},
-		NodeExecutor: funcNodeExecutor(func(context.Context, daemon.NodeExecutionRequest, daemon.ExecutionEnv) (runner.NodeOutcome, error) {
-			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+		NodeExecutor: funcNodeExecutor(func(context.Context, daemon.NodeExecutionRequest, daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
+			return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 		}),
 		MergeExecutor: funcMergeExecutor(func(context.Context, daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
-			return daemon.MergeCandidateResult{Status: runner.MergeStatusSucceeded}, nil
+			return daemon.MergeCandidateResult{Status: nibexecutor.MergeStatusSucceeded}, nil
 		}),
 	})
 	require.NoError(t, err)
@@ -4304,11 +4393,11 @@ func TestWorkerDaemonRegistrationCarriesDeviceGroups(t *testing.T) {
 		Devices:                devices,
 		HeartbeatInterval:      25 * time.Millisecond,
 		OnFence:                func(context.Context, string) {},
-		NodeExecutor: funcNodeExecutor(func(context.Context, daemon.NodeExecutionRequest, daemon.ExecutionEnv) (runner.NodeOutcome, error) {
-			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+		NodeExecutor: funcNodeExecutor(func(context.Context, daemon.NodeExecutionRequest, daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
+			return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 		}),
 		MergeExecutor: funcMergeExecutor(func(context.Context, daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
-			return daemon.MergeCandidateResult{Status: runner.MergeStatusSucceeded}, nil
+			return daemon.MergeCandidateResult{Status: nibexecutor.MergeStatusSucceeded}, nil
 		}),
 	})
 	require.NoError(t, err)

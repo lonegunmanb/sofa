@@ -1,10 +1,10 @@
 package daemon
 
 import (
-	"testing"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 
-	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/stretchr/testify/assert"
+	"testing"
 )
 
 // TestBuildRequestRedactorIncludesSensitiveVarValues is the slice-075 redaction seam: sensitive
@@ -13,7 +13,7 @@ import (
 func TestBuildRequestRedactorIncludesSensitiveVarValues(t *testing.T) {
 	const sensitiveVarValue = "sk-live-plan-var-0123456789"
 
-	r := buildRequestRedactor(nil, nil, git.AuthConfig{}, nil, []string{sensitiveVarValue})
+	r := buildRequestRedactor(nil, nil, nibexecutor.AuthConfig{}, nil, []string{sensitiveVarValue})
 
 	out := r.Scrub("the harness echoed " + sensitiveVarValue + " back")
 	assert.NotContains(t, out, sensitiveVarValue)
@@ -31,7 +31,7 @@ func TestBuildRequestRedactorKeepsEnvAndVarSecrets(t *testing.T) {
 	r := buildRequestRedactor(
 		[]string{"SOME_TOKEN"},
 		map[string]string{"SOME_TOKEN": envValue},
-		git.AuthConfig{},
+		nibexecutor.AuthConfig{},
 		nil,
 		[]string{varValue},
 	)
@@ -47,7 +47,7 @@ func TestBuildRequestRedactorKeepsEnvAndVarSecrets(t *testing.T) {
 func TestBuildRequestRedactorEmptySecretValuesIsNoop(t *testing.T) {
 	const envValue = "env-only-secret-value"
 
-	r := buildRequestRedactor([]string{"K"}, map[string]string{"K": envValue}, git.AuthConfig{}, nil, nil)
+	r := buildRequestRedactor([]string{"K"}, map[string]string{"K": envValue}, nibexecutor.AuthConfig{}, nil, nil)
 	assert.Equal(t, "hello world", r.Scrub("hello world"))
 	assert.NotContains(t, r.Scrub("token "+envValue), envValue)
 }

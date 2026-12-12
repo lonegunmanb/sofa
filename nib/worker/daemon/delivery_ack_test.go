@@ -3,16 +3,17 @@ package daemon_test
 import (
 	"context"
 	"errors"
+
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
-	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 const deliveryAckTestStepTimeout = 100 * time.Millisecond
@@ -109,9 +110,9 @@ func TestWorkerDaemon_NodeOutcomeRetriesUntilAckBeforeReleasingSlot(t *testing.T
 		OutcomeReportTimeout:       deliveryAckTestStepTimeout,
 		OutcomeRetryInitialBackoff: time.Millisecond,
 		OutcomeRetryMaxBackoff:     2 * time.Millisecond,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
-			return runner.NodeOutcome{
-				Status:     runner.StatusSucceeded,
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
+			return nibexecutor.NodeOutcome{
+				Status:     nibexecutor.StatusSucceeded,
 				WorkBranch: "sofa/work/node-delivery-a/step",
 				CommitSHA:  strings.Repeat("a", 40),
 			}, nil
@@ -142,7 +143,7 @@ func TestWorkerDaemon_NodeOutcomeRetriesUntilAckBeforeReleasingSlot(t *testing.T
 
 	assert.Equal(t, []int{0, 0, 0, 0}, releaseCounts, "slot must stay occupied through every retryable attempt")
 	reports := nodeRep.Reports()
-	assert.Equal(t, runner.StatusSucceeded, reports[3].Outcome.Status)
+	assert.Equal(t, nibexecutor.StatusSucceeded, reports[3].Outcome.Status)
 	assert.Equal(t, strings.Repeat("a", 40), reports[3].Outcome.CommitSHA)
 	assert.Equal(t, "lease-delivery-node", reg.Releases()[0].LeaseID)
 
@@ -175,7 +176,7 @@ func TestWorkerDaemon_MergeOutcomeRetriesUntilAckBeforeReleasingSlot(t *testing.
 		OutcomeRetryMaxBackoff:     2 * time.Millisecond,
 		MergeExecutor: funcMergeExecutor(func(_ context.Context, _ daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
 			return daemon.MergeCandidateResult{
-				Status:          runner.MergeStatusSucceeded,
+				Status:          nibexecutor.MergeStatusSucceeded,
 				LatestTargetSHA: strings.Repeat("b", 40),
 				MergedCommitSHA: strings.Repeat("b", 40),
 			}, nil
@@ -208,7 +209,7 @@ func TestWorkerDaemon_MergeOutcomeRetriesUntilAckBeforeReleasingSlot(t *testing.
 
 	assert.Equal(t, []int{0, 0, 0}, releaseCounts, "slot must stay occupied through every retryable attempt")
 	reports := mergeRep.Reports()
-	assert.Equal(t, runner.MergeStatusSucceeded, reports[2].Result.Status)
+	assert.Equal(t, nibexecutor.MergeStatusSucceeded, reports[2].Result.Status)
 	assert.Equal(t, strings.Repeat("b", 40), reports[2].Result.MergedCommitSHA)
 	assert.Equal(t, "lease-delivery-merge", reg.Releases()[0].LeaseID)
 
@@ -244,8 +245,8 @@ func TestWorkerDaemon_OutcomeRetryAbortsImmediatelyOnGenerationFence(t *testing.
 		OnFence: func(_ context.Context, deadPID string) {
 			fenced <- deadPID
 		},
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
-			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
+			return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 		}),
 	})
 	require.NoError(t, err)
@@ -298,7 +299,7 @@ func TestWorkerDaemon_OutcomeRetryRespectsDaemonShutdown(t *testing.T) {
 		OutcomeRetryInitialBackoff: time.Second,
 		OutcomeRetryMaxBackoff:     time.Second,
 		MergeExecutor: funcMergeExecutor(func(_ context.Context, _ daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
-			return daemon.MergeCandidateResult{Status: runner.MergeStatusSucceeded}, nil
+			return daemon.MergeCandidateResult{Status: nibexecutor.MergeStatusSucceeded}, nil
 		}),
 	})
 	require.NoError(t, err)

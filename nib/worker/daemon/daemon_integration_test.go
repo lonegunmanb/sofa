@@ -7,6 +7,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	"github.com/dapr/go-sdk/actor"
+	daprclient "github.com/dapr/go-sdk/client"
+	"github.com/dapr/go-sdk/service/common"
+	daprhttp "github.com/dapr/go-sdk/service/http"
+	"github.com/go-chi/chi/v5"
+	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/daprhost"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"io"
 	"net"
 	"net/http"
@@ -19,21 +35,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/dapr/go-sdk/actor"
-	daprclient "github.com/dapr/go-sdk/client"
-	"github.com/dapr/go-sdk/service/common"
-	daprhttp "github.com/dapr/go-sdk/service/http"
-	"github.com/go-chi/chi/v5"
-	genregistry "github.com/lonegunmanb/sofa/internal/actor/gen/registry"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/blob"
-	"github.com/lonegunmanb/sofa/internal/daprhost"
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
-	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 // MockNodeActor receives OnWorkerDead callbacks from ProcessRegistryActor over real Dapr Actor RPC.
@@ -292,7 +293,7 @@ func TestProcessRegistryAndWorkerDaemon_MultiDaprdSchedulingAndReminderFailover(
 		PubSub:            daemon.NewDaprPubSubPublisher(w1Client),
 		BlobStore:         blobStore,
 		HeartbeatInterval: 200 * time.Millisecond,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			if env.OnEvent != nil {
 				env.OnEvent(harnessruntime.Event{
 					EventID: "it-ev-1",
@@ -305,8 +306,8 @@ func TestProcessRegistryAndWorkerDaemon_MultiDaprdSchedulingAndReminderFailover(
 					ToolName: "sofa_checkpoint",
 				})
 			}
-			return runner.NodeOutcome{
-				Status:     runner.StatusSucceeded,
+			return nibexecutor.NodeOutcome{
+				Status:     nibexecutor.StatusSucceeded,
 				WorkBranch: "sofa/work/run-it/step1",
 				CommitSHA:  strings.Repeat("c", 40),
 			}, nil
@@ -410,7 +411,7 @@ func TestProcessRegistryAndWorkerDaemon_MultiDaprdSchedulingAndReminderFailover(
 		defer outcomeMu.Unlock()
 		return len(nodeOutcomes) == 1
 	}, 10*time.Second, 25*time.Millisecond)
-	assert.Equal(t, runner.StatusSucceeded, nodeOutcomes[0].Outcome.Status)
+	assert.Equal(t, nibexecutor.StatusSucceeded, nodeOutcomes[0].Outcome.Status)
 
 	logKey := daemon.NodeLogBlobKey("run-it", "worker.step1", 1)
 	require.Eventually(t, func() bool {

@@ -3,18 +3,19 @@ package daemon_test
 import (
 	"context"
 	"encoding/json"
+
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"io"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/blob"
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
-	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 // TestNodeLogPipeline_CarriesSessionMetadata asserts the same LogEvent metadata is published to the
@@ -37,7 +38,7 @@ func TestNodeLogPipeline_CarriesSessionMetadata(t *testing.T) {
 		BlobStore:         store,
 		NodeReporter:      nodeRep,
 		HeartbeatInterval: 10 * time.Second,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			require.NotNil(t, env.OnEvent)
 			env.OnEvent(harnessruntime.Event{
 				EventID:     "ev-worker",
@@ -75,8 +76,8 @@ func TestNodeLogPipeline_CarriesSessionMetadata(t *testing.T) {
 				Kind:    harnessruntime.EventAssistantMessage,
 				Text:    "legacy line",
 			})
-			return runner.NodeOutcome{
-				Status:     runner.StatusSucceeded,
+			return nibexecutor.NodeOutcome{
+				Status:     nibexecutor.StatusSucceeded,
 				WorkBranch: "sofa/work/run-logs2/step1",
 				CommitSHA:  strings.Repeat("b", 40),
 			}, nil
@@ -206,7 +207,7 @@ func TestEventKindLabels_HumanInterjectionAndBoardMessage(t *testing.T) {
 		BlobStore:         store,
 		NodeReporter:      &fakeNodeReporter{},
 		HeartbeatInterval: 10 * time.Second,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			require.NotNil(t, env.OnEvent)
 			env.OnEvent(harnessruntime.Event{
 				EventID: "ev-human-interjection",
@@ -218,8 +219,8 @@ func TestEventKindLabels_HumanInterjectionAndBoardMessage(t *testing.T) {
 				Kind:    harnessruntime.EventBoardMessage,
 				Text:    "agent replies with " + secret,
 			})
-			return runner.NodeOutcome{
-				Status:     runner.StatusSucceeded,
+			return nibexecutor.NodeOutcome{
+				Status:     nibexecutor.StatusSucceeded,
 				WorkBranch: "sofa/work/run-board/step1",
 				CommitSHA:  strings.Repeat("c", 40),
 			}, nil

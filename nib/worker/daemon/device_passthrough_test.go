@@ -3,6 +3,18 @@ package daemon_test
 import (
 	"context"
 	"fmt"
+
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/plan"
+
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/zclconf/go-cty/cty"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,19 +23,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/zclconf/go-cty/cty"
-
-	actionruntime "github.com/lonegunmanb/sofa/internal/action/runtime"
-	"github.com/lonegunmanb/sofa/internal/plan"
-
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/blob"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
-	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func daemonGPUDevice(id string) sandboxspec.AllocatedDevice {
@@ -107,10 +106,10 @@ func newDeviceDaemon(t *testing.T, captured chan<- daemon.NodeExecutionRequest, 
 		PubSub:         &fakePubSub{},
 		BlobStore:      store,
 		NodeReporter:   reporter,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			captured <- req
-			return runner.NodeOutcome{
-				Status:     runner.StatusSucceeded,
+			return nibexecutor.NodeOutcome{
+				Status:     nibexecutor.StatusSucceeded,
 				WorkBranch: "sofa/work/run-1/node",
 				CommitSHA:  "abc",
 			}, nil
@@ -122,7 +121,7 @@ func newDeviceDaemon(t *testing.T, captured chan<- daemon.NodeExecutionRequest, 
 
 // newDeviceDaemonWithOptions starts a device-aware daemon with extra options and a custom node
 // executor, so tests can observe both the executor request and the one-shot container runners.
-func newDeviceDaemonWithOptions(t *testing.T, reporter *signallingReporter, exec func(context.Context, daemon.NodeExecutionRequest, daemon.ExecutionEnv) (runner.NodeOutcome, error), extra daemon.Options) *daemon.WorkerDaemon {
+func newDeviceDaemonWithOptions(t *testing.T, reporter *signallingReporter, exec func(context.Context, daemon.NodeExecutionRequest, daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error), extra daemon.Options) *daemon.WorkerDaemon {
 	t.Helper()
 	store, err := blob.NewLocalStore(t.TempDir())
 	require.NoError(t, err)
@@ -227,7 +226,7 @@ func TestOneShotContainerRunnerEmitsLeaseDeviceFlags(t *testing.T) {
 				return "", "", 0, nil
 			}
 
-			_, err := r.RunOnce(context.Background(), actionruntime.ContainerRunRequest{
+			_, err := r.RunOnce(context.Background(), nibexecutor.ContainerRunRequest{
 				Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
 				HostWorkspaceDir: ws,
 				Command:          []string{"true"},
@@ -260,7 +259,7 @@ func TestOneShotContainerRunnerRejectsUnsafeLeaseDeviceID(t *testing.T) {
 		return "", "", 0, nil
 	}
 
-	_, err := r.RunOnce(context.Background(), actionruntime.ContainerRunRequest{
+	_, err := r.RunOnce(context.Background(), nibexecutor.ContainerRunRequest{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
 		HostWorkspaceDir: ws,
 		Command:          []string{"true"},
@@ -274,8 +273,8 @@ func TestOneShotContainerRunnerRejectsUnsafeLeaseDeviceID(t *testing.T) {
 // plumbing can be observed without a container runtime.
 type stubContainerRunner struct{}
 
-func (stubContainerRunner) RunOnce(_ context.Context, _ actionruntime.ContainerRunRequest) (actionruntime.ContainerRunResult, error) {
-	return actionruntime.ContainerRunResult{Stdout: `{"echo":"hello"}`}, nil
+func (stubContainerRunner) RunOnce(_ context.Context, _ nibexecutor.ContainerRunRequest) (nibexecutor.ContainerRunResult, error) {
+	return nibexecutor.ContainerRunResult{Stdout: `{"echo":"hello"}`}, nil
 }
 
 // TestActionOneShotResolvesAuthoritativeLease closes the action-tool path: the request carries no
@@ -288,11 +287,11 @@ func TestActionOneShotResolvesAuthoritativeLease(t *testing.T) {
 	devices := []sandboxspec.AllocatedDevice{daemonGPUDevice("0"), daemonGPUDevice("1")}
 	reg.setLeases(grantedLease("run-1", "build.step", 1, devices...))
 
-	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
-		return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
+		return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 	}, daemon.Options{
 		Registry: reg,
-		ActionContainerRunnerFactory: func(devices []sandboxspec.AllocatedDevice) actionruntime.ContainerRunner {
+		ActionContainerRunnerFactory: func(devices []sandboxspec.AllocatedDevice) nibexecutor.ContainerRunner {
 			deviceCalls <- devices
 			return stubContainerRunner{}
 		},
@@ -341,11 +340,11 @@ func TestActionOneShotHasNoDevicesWithoutAuthoritativeLease(t *testing.T) {
 			reg := &leaseRegistry{}
 			reg.setLeases(tc.leases...)
 
-			d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
-				return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+			d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
+				return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 			}, daemon.Options{
 				Registry: reg,
-				ActionContainerRunnerFactory: func(devices []sandboxspec.AllocatedDevice) actionruntime.ContainerRunner {
+				ActionContainerRunnerFactory: func(devices []sandboxspec.AllocatedDevice) nibexecutor.ContainerRunner {
 					deviceCalls <- devices
 					return stubContainerRunner{}
 				},
@@ -391,11 +390,11 @@ func TestActionOneShotResolvesLeaseOnNonOwningWorker(t *testing.T) {
 
 	owner := newSignallingReporter()
 	ownerDeviceCalls := make(chan []sandboxspec.AllocatedDevice, 4)
-	ownerDaemon := newDeviceDaemonWithOptions(t, owner, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
-		return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+	ownerDaemon := newDeviceDaemonWithOptions(t, owner, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
+		return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 	}, daemon.Options{
 		Registry: reg,
-		ActionContainerRunnerFactory: func(devices []sandboxspec.AllocatedDevice) actionruntime.ContainerRunner {
+		ActionContainerRunnerFactory: func(devices []sandboxspec.AllocatedDevice) nibexecutor.ContainerRunner {
 			ownerDeviceCalls <- devices
 			return stubContainerRunner{}
 		},
@@ -419,11 +418,11 @@ func TestActionOneShotResolvesLeaseOnNonOwningWorker(t *testing.T) {
 	// A different worker handles the action and has no local history for this run.
 	other := newSignallingReporter()
 	otherDeviceCalls := make(chan []sandboxspec.AllocatedDevice, 4)
-	otherDaemon := newDeviceDaemonWithOptions(t, other, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
-		return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+	otherDaemon := newDeviceDaemonWithOptions(t, other, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
+		return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 	}, daemon.Options{
 		Registry: reg,
-		ActionContainerRunnerFactory: func(devices []sandboxspec.AllocatedDevice) actionruntime.ContainerRunner {
+		ActionContainerRunnerFactory: func(devices []sandboxspec.AllocatedDevice) nibexecutor.ContainerRunner {
 			otherDeviceCalls <- devices
 			return stubContainerRunner{}
 		},
@@ -465,8 +464,8 @@ func containerGreetTool(t *testing.T) plan.ToolSpec {
 // probeContainerRunner returns a probe-shaped payload so the trap handler accepts the output.
 type probeContainerRunner struct{}
 
-func (probeContainerRunner) RunOnce(_ context.Context, _ actionruntime.ContainerRunRequest) (actionruntime.ContainerRunResult, error) {
-	return actionruntime.ContainerRunResult{Stdout: `{"status":"pending","summary":"waiting on CI"}`}, nil
+func (probeContainerRunner) RunOnce(_ context.Context, _ nibexecutor.ContainerRunRequest) (nibexecutor.ContainerRunResult, error) {
+	return nibexecutor.ContainerRunResult{Stdout: `{"status":"pending","summary":"waiting on CI"}`}, nil
 }
 
 // TestProbeOneShotResolvesAuthoritativeLease covers the trap-probe branch of the one-shot runner:
@@ -480,11 +479,11 @@ func TestProbeOneShotResolvesAuthoritativeLease(t *testing.T) {
 	// probeTrapRequest runs as run-1/worker.build at epoch 7.
 	reg.setLeases(grantedLease("run-1", "worker.build", 7, devices...))
 
-	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
-		return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
+		return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 	}, daemon.Options{
 		Registry: reg,
-		ActionContainerRunnerFactory: func(devices []sandboxspec.AllocatedDevice) actionruntime.ContainerRunner {
+		ActionContainerRunnerFactory: func(devices []sandboxspec.AllocatedDevice) nibexecutor.ContainerRunner {
 			deviceCalls <- devices
 			return probeContainerRunner{}
 		},
@@ -515,11 +514,11 @@ func TestProbeOneShotHasNoDevicesForEarlierEpoch(t *testing.T) {
 	reg := &leaseRegistry{}
 	reg.setLeases(grantedLease("run-1", "worker.build", 6, daemonGPUDevice("4")))
 
-	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
-		return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
+		return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 	}, daemon.Options{
 		Registry: reg,
-		ActionContainerRunnerFactory: func(devices []sandboxspec.AllocatedDevice) actionruntime.ContainerRunner {
+		ActionContainerRunnerFactory: func(devices []sandboxspec.AllocatedDevice) nibexecutor.ContainerRunner {
 			deviceCalls <- devices
 			return probeContainerRunner{}
 		},
@@ -577,7 +576,7 @@ func TestMergeCandidateUsesOnlyItsOwnClaim(t *testing.T) {
 				MergeExecutor: funcMergeExecutor(func(_ context.Context, req daemon.MergeCandidateRequest) (daemon.MergeCandidateResult, error) {
 					captured <- req.AllocatedDevices
 					return daemon.MergeCandidateResult{
-						Status:          runner.MergeStatusSucceeded,
+						Status:          nibexecutor.MergeStatusSucceeded,
 						LatestTargetSHA: strings.Repeat("c", 40),
 						MergedCommitSHA: strings.Repeat("c", 40),
 					}, nil
@@ -648,8 +647,8 @@ func TestHostActionChildSeesLeaseDeviceEnv(t *testing.T) {
 			t.Setenv("CUDA_VISIBLE_DEVICES", "7,8,9")
 
 			reporter := newSignallingReporter()
-			d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
-				return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+			d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
+				return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 			}, daemon.Options{
 				Registry: productionRegistryAdapter(tc.leases...),
 				DevMode:  true,
@@ -702,8 +701,8 @@ func TestHostProbeChildSeesLeaseDeviceEnv(t *testing.T) {
 			t.Setenv("CUDA_VISIBLE_DEVICES", "7,8,9")
 
 			reporter := newSignallingReporter()
-			d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
-				return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+			d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
+				return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 			}, daemon.Options{Registry: productionRegistryAdapter(tc.leases...), DevMode: true})
 			svc := &fakeService{}
 			require.NoError(t, d.RegisterHandlers(svc))
@@ -737,11 +736,11 @@ func TestActionOneShotFinalArgvForEpochFence(t *testing.T) {
 		got []string
 	)
 	reporter := newSignallingReporter()
-	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
-		return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
+		return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 	}, daemon.Options{
 		Registry: reg,
-		ActionContainerRunnerFactory: func(devices []sandboxspec.AllocatedDevice) actionruntime.ContainerRunner {
+		ActionContainerRunnerFactory: func(devices []sandboxspec.AllocatedDevice) nibexecutor.ContainerRunner {
 			real := daemon.NewOneShotContainerRunner(devices)
 			real.Exec = func(_ context.Context, _ string, args []string, _ []string, _ []byte) (string, string, int, error) {
 				mu.Lock()
@@ -798,11 +797,11 @@ func oneShotArgvDaemon(t *testing.T, reg daemon.RegistryClient, stdout string) (
 		got []string
 	)
 	reporter := newSignallingReporter()
-	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
-		return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
+		return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 	}, daemon.Options{
 		Registry: reg,
-		ActionContainerRunnerFactory: func(devices []sandboxspec.AllocatedDevice) actionruntime.ContainerRunner {
+		ActionContainerRunnerFactory: func(devices []sandboxspec.AllocatedDevice) nibexecutor.ContainerRunner {
 			real := daemon.NewOneShotContainerRunner(devices)
 			real.Exec = func(_ context.Context, _ string, args []string, _ []string, _ []byte) (string, string, int, error) {
 				mu.Lock()
@@ -951,8 +950,8 @@ func TestOneShotWithoutLeaseViewWarnsOncePerRun(t *testing.T) {
 		warnings []string
 	)
 	reporter := newSignallingReporter()
-	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (runner.NodeOutcome, error) {
-		return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+	d := newDeviceDaemonWithOptions(t, reporter, func(_ context.Context, _ daemon.NodeExecutionRequest, _ daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
+		return nibexecutor.NodeOutcome{Status: nibexecutor.StatusSucceeded}, nil
 	}, daemon.Options{
 		Registry: daemon.NewDaprRegistryClient(nil),
 		Warnf: func(format string, args ...any) {
@@ -960,7 +959,7 @@ func TestOneShotWithoutLeaseViewWarnsOncePerRun(t *testing.T) {
 			defer mu.Unlock()
 			warnings = append(warnings, fmt.Sprintf(format, args...))
 		},
-		ActionContainerRunnerFactory: func([]sandboxspec.AllocatedDevice) actionruntime.ContainerRunner {
+		ActionContainerRunnerFactory: func([]sandboxspec.AllocatedDevice) nibexecutor.ContainerRunner {
 			return stubContainerRunner{}
 		},
 	})

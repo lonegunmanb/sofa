@@ -5,20 +5,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
+	daprclient "github.com/dapr/go-sdk/client"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/redact"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	daprclient "github.com/dapr/go-sdk/client"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
-	"github.com/lonegunmanb/sofa/internal/redact"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
-	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 // sidecarFakeSession is a harness-session stand-in whose RunTurn behavior each test supplies.
@@ -91,18 +92,18 @@ func (s *sidecarFakeSession) Closed() <-chan struct{} { return s.closed }
 // run at the same time.
 type sidecarFakeOpener struct {
 	mu        sync.Mutex
-	records   []runner.LiveSessionRecord
+	records   []nibexecutor.LiveSessionRecord
 	sessions  []*sidecarFakeSession
 	opens     int
 	openErr   error
 	openDelay time.Duration
-	newFn     func(rec runner.LiveSessionRecord, seq int) *sidecarFakeSession
+	newFn     func(rec nibexecutor.LiveSessionRecord, seq int) *sidecarFakeSession
 
 	inFlight    atomic.Int32
 	maxInFlight atomic.Int32
 }
 
-func (o *sidecarFakeOpener) Open(ctx context.Context, rec runner.LiveSessionRecord) (daemon.SidecarSession, error) {
+func (o *sidecarFakeOpener) Open(ctx context.Context, rec nibexecutor.LiveSessionRecord) (daemon.SidecarSession, error) {
 	cur := o.inFlight.Add(1)
 	defer o.inFlight.Add(-1)
 	for {
@@ -164,10 +165,10 @@ func (o *sidecarFakeOpener) Sessions() []*sidecarFakeSession {
 	return out
 }
 
-func (o *sidecarFakeOpener) Records() []runner.LiveSessionRecord {
+func (o *sidecarFakeOpener) Records() []nibexecutor.LiveSessionRecord {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	out := make([]runner.LiveSessionRecord, len(o.records))
+	out := make([]nibexecutor.LiveSessionRecord, len(o.records))
 	copy(out, o.records)
 	return out
 }
@@ -261,17 +262,17 @@ func newTestSidecarManager(t *testing.T, opts daemon.SidecarManagerOptions) *dae
 	return mgr
 }
 
-func sidecarWorkRecord() runner.LiveSessionRecord {
-	return runner.LiveSessionRecord{Role: runner.SidecarRoleWork, SessionID: "src-work", SupportsSessionFork: true, HarnessName: "claude"}
+func sidecarWorkRecord() nibexecutor.LiveSessionRecord {
+	return nibexecutor.LiveSessionRecord{Role: nibexecutor.SidecarRoleWork, SessionID: "src-work", SupportsSessionFork: true, HarnessName: "claude"}
 }
 
-func sidecarQCRecord() runner.LiveSessionRecord {
-	return runner.LiveSessionRecord{Role: runner.SidecarRoleQC, SessionID: "src-qc", SupportsSessionFork: true, HarnessName: "claude"}
+func sidecarQCRecord() nibexecutor.LiveSessionRecord {
+	return nibexecutor.LiveSessionRecord{Role: nibexecutor.SidecarRoleQC, SessionID: "src-qc", SupportsSessionFork: true, HarnessName: "claude"}
 }
 
-func registerSidecarNode(t *testing.T, mgr *daemon.SidecarManager, runID, nodeAddr string, epoch int64, redactor *redact.Redactor, records ...runner.LiveSessionRecord) {
+func registerSidecarNode(t *testing.T, mgr *daemon.SidecarManager, runID, nodeAddr string, epoch int64, redactor *redact.Redactor, records ...nibexecutor.LiveSessionRecord) {
 	t.Helper()
-	reg := runner.NewLiveSessionRegistry()
+	reg := nibexecutor.NewLiveSessionRegistry()
 	for _, rec := range records {
 		require.True(t, reg.Register(rec), "role %q must be forkable", rec.Role)
 	}
@@ -327,7 +328,7 @@ func TestSidecarManagerReusesOneForkSessionAcrossTurns(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, first.ErrorCode)
 	require.True(t, strings.HasPrefix(first.TurnID, "sturn-"), "turn id must be a manager-minted sturn id, got %q", first.TurnID)
-	assert.Equal(t, runner.SidecarRoleWork, first.SourceRole)
+	assert.Equal(t, nibexecutor.SidecarRoleWork, first.SourceRole)
 	assert.Equal(t, "src-work", first.SourceSessionID)
 
 	sessions := opener.Sessions()
@@ -350,9 +351,9 @@ func TestSidecarManagerReusesOneForkSessionAcrossTurns(t *testing.T) {
 	assert.True(t, status.Running)
 	assert.True(t, status.Supported)
 	assert.Equal(t, first.SidecarSessionID, status.SessionID)
-	assert.Equal(t, runner.SidecarRoleWork, status.ActiveRole)
+	assert.Equal(t, nibexecutor.SidecarRoleWork, status.ActiveRole)
 	require.Len(t, status.Roles, 1)
-	assert.Equal(t, runner.SidecarRoleWork, status.Roles[0].Role)
+	assert.Equal(t, nibexecutor.SidecarRoleWork, status.Roles[0].Role)
 	assert.True(t, status.Roles[0].SupportsSessionFork)
 	assert.True(t, status.Roles[0].Active)
 
@@ -409,7 +410,7 @@ func TestSidecarManagerRejectsUnregisteredRoleWithSessionNotFound(t *testing.T) 
 	registerSidecarNode(t, mgr, "run-miss", "node-miss", 6, redact.New(nil), sidecarWorkRecord())
 
 	req := sidecarAskRequest("run-miss", "node-miss", 6, "qc question")
-	req.SessionRole = runner.SidecarRoleQC
+	req.SessionRole = nibexecutor.SidecarRoleQC
 	_, err := mgr.Ask(context.Background(), req)
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, daemon.ErrSidecarSessionNotFound), "want ErrSidecarSessionNotFound, got %v", err)
@@ -423,7 +424,7 @@ func TestSidecarManagerRejectsUnregisteredRoleWithSessionNotFound(t *testing.T) 
 // rejects a concurrent same-role ask, while an explicit reset or role switch preempts it.
 func TestSidecarManagerRejectsSameRoleReaskAndPreemptsOnResetOrRoleSwitch(t *testing.T) {
 	pubsub := &sidecarPubSub{}
-	opener := &sidecarFakeOpener{newFn: func(_ runner.LiveSessionRecord, seq int) *sidecarFakeSession {
+	opener := &sidecarFakeOpener{newFn: func(_ nibexecutor.LiveSessionRecord, seq int) *sidecarFakeSession {
 		sess := newSidecarFakeSession(fmt.Sprintf("sidecar-%d", seq))
 		sess.run = blockingSidecarRun()
 		return sess
@@ -436,7 +437,7 @@ func TestSidecarManagerRejectsSameRoleReaskAndPreemptsOnResetOrRoleSwitch(t *tes
 	// turns to work so this scenario really exercises "busy work sidecar then switch to qc".
 	workAsk := func(question string) daemon.SidecarAskRequest {
 		req := sidecarAskRequest("run-2", "node-b", 3, question)
-		req.SessionRole = runner.SidecarRoleWork
+		req.SessionRole = nibexecutor.SidecarRoleWork
 		return req
 	}
 	first, err := mgr.Ask(context.Background(), workAsk("first question"))
@@ -475,11 +476,11 @@ func TestSidecarManagerRejectsSameRoleReaskAndPreemptsOnResetOrRoleSwitch(t *tes
 		NodeAddr:    "node-b",
 		Epoch:       3,
 		Question:    "qc question",
-		SessionRole: runner.SidecarRoleQC,
+		SessionRole: nibexecutor.SidecarRoleQC,
 	})
 	require.NoError(t, err)
 	require.Empty(t, switched.ErrorCode)
-	assert.Equal(t, runner.SidecarRoleQC, switched.SourceRole)
+	assert.Equal(t, nibexecutor.SidecarRoleQC, switched.SourceRole)
 	assert.Equal(t, "src-qc", switched.SourceSessionID)
 	assert.Equal(t, 3, opener.OpenCount(), "a role switch must preempt the work sidecar")
 	sessions := opener.Sessions()
@@ -491,7 +492,7 @@ func TestSidecarManagerRejectsSameRoleReaskAndPreemptsOnResetOrRoleSwitch(t *tes
 	}
 	status, err := mgr.Get(context.Background(), getReq)
 	require.NoError(t, err)
-	assert.Equal(t, runner.SidecarRoleQC, status.ActiveRole)
+	assert.Equal(t, nibexecutor.SidecarRoleQC, status.ActiveRole)
 
 	reset, err := mgr.Reset(context.Background(), daemon.SidecarResetRequest{RunID: "run-2", NodeAddr: "node-b", Epoch: 3})
 	require.NoError(t, err)
@@ -521,7 +522,7 @@ func TestSidecarManagerRejectsSameRoleReaskAndPreemptsOnResetOrRoleSwitch(t *tes
 func TestSidecarManagerSerializesConcurrentPreemptions(t *testing.T) {
 	opener := &sidecarFakeOpener{
 		openDelay: 20 * time.Millisecond,
-		newFn: func(_ runner.LiveSessionRecord, seq int) *sidecarFakeSession {
+		newFn: func(_ nibexecutor.LiveSessionRecord, seq int) *sidecarFakeSession {
 			sess := newSidecarFakeSession(fmt.Sprintf("sidecar-%d", seq))
 			sess.run = blockingSidecarRun()
 			return sess
@@ -572,7 +573,7 @@ func TestSidecarManagerSerializesConcurrentPreemptions(t *testing.T) {
 // turn without leaking the busy claim.
 func TestSidecarManagerTurnTimeoutMarksFailedAndReleasesSlot(t *testing.T) {
 	pubsub := &sidecarPubSub{}
-	opener := &sidecarFakeOpener{newFn: func(_ runner.LiveSessionRecord, seq int) *sidecarFakeSession {
+	opener := &sidecarFakeOpener{newFn: func(_ nibexecutor.LiveSessionRecord, seq int) *sidecarFakeSession {
 		sess := newSidecarFakeSession(fmt.Sprintf("sidecar-%d", seq))
 		sess.run = blockingSidecarRun()
 		return sess
@@ -702,7 +703,7 @@ func TestSidecarManagerStreamsRedactedDeltasOnDedicatedTopic(t *testing.T) {
 	wantQuestion := strings.ReplaceAll(question, secret, redact.Placeholder)
 
 	pubsub := &sidecarPubSub{}
-	opener := &sidecarFakeOpener{newFn: func(_ runner.LiveSessionRecord, seq int) *sidecarFakeSession {
+	opener := &sidecarFakeOpener{newFn: func(_ nibexecutor.LiveSessionRecord, seq int) *sidecarFakeSession {
 		sess := newSidecarFakeSession(fmt.Sprintf("sidecar-%d", seq))
 		sess.run = func(_ context.Context, _ string, emit func(harnessruntime.Event)) (harnessruntime.TurnSummary, error) {
 			for i := 0; i < len(answer); i += 5 {
@@ -801,7 +802,7 @@ func TestSidecarRPCsExposeEnvelopeErrorsAndLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, daemon.SidecarErrorInvalidArgument, unknownRoleResp.ErrorCode)
 
-	unsupported := daemon.SidecarAskRequest{RunID: "run-rpc", NodeAddr: "node-rpc", Epoch: 4, Question: "hi?", SessionRole: runner.SidecarRoleQC}
+	unsupported := daemon.SidecarAskRequest{RunID: "run-rpc", NodeAddr: "node-rpc", Epoch: 4, Question: "hi?", SessionRole: nibexecutor.SidecarRoleQC}
 	unsupportedResp, err := invokeFakeHandler[daemon.SidecarAskRequest, daemon.SidecarAskResponse](t, svc, "sidecar_ask", unsupported)
 	require.NoError(t, err)
 	assert.Empty(t, unsupportedResp.ErrorCode)
@@ -811,9 +812,9 @@ func TestSidecarRPCsExposeEnvelopeErrorsAndLifecycle(t *testing.T) {
 		NodeAddr: "node-unsupported",
 		Epoch:    1,
 		Context:  context.Background(),
-		Sessions: func() *runner.LiveSessionRegistry {
-			reg := runner.NewLiveSessionRegistry()
-			reg.Register(runner.LiveSessionRecord{Role: runner.SidecarRoleWork, SessionID: "src-frozen", SupportsSessionFork: false})
+		Sessions: func() *nibexecutor.LiveSessionRegistry {
+			reg := nibexecutor.NewLiveSessionRegistry()
+			reg.Register(nibexecutor.LiveSessionRecord{Role: nibexecutor.SidecarRoleWork, SessionID: "src-frozen", SupportsSessionFork: false})
 			return reg
 		}(),
 		Redactor: redact.New(nil),
@@ -825,12 +826,12 @@ func TestSidecarRPCsExposeEnvelopeErrorsAndLifecycle(t *testing.T) {
 	assert.Equal(t, daemon.SidecarErrorUnsupported, frozenResp.ErrorCode)
 
 	okResp, err := invokeFakeHandler[daemon.SidecarAskRequest, daemon.SidecarAskResponse](t, svc, "sidecar_ask", daemon.SidecarAskRequest{
-		RunID: "run-rpc", NodeAddr: "node-rpc", Epoch: 4, Question: "hello again?", SessionRole: runner.SidecarRoleWork,
+		RunID: "run-rpc", NodeAddr: "node-rpc", Epoch: 4, Question: "hello again?", SessionRole: nibexecutor.SidecarRoleWork,
 	})
 	require.NoError(t, err)
 	require.Empty(t, okResp.ErrorCode)
 	assert.NotEmpty(t, okResp.TurnID)
-	assert.Equal(t, runner.SidecarRoleWork, okResp.SourceRole)
+	assert.Equal(t, nibexecutor.SidecarRoleWork, okResp.SourceRole)
 
 	lifecycle, err := invokeFakeHandler[daemon.SidecarGetRequest, daemon.SidecarGetResponse](t, svc, "sidecar_get", daemon.SidecarGetRequest{RunID: "run-rpc", NodeAddr: "node-rpc", Epoch: 4})
 	require.NoError(t, err)
@@ -936,7 +937,7 @@ func TestSidecarClientSurfacesBusinessErrors(t *testing.T) {
 // harness sessions with the sidecar manager and closes the sidecar when the node goes away.
 func TestNodeTaskPublishesLiveSessionsAndCleansSidecarOnAbort(t *testing.T) {
 	pubsub := &sidecarPubSub{}
-	opener := &sidecarFakeOpener{newFn: func(_ runner.LiveSessionRecord, seq int) *sidecarFakeSession {
+	opener := &sidecarFakeOpener{newFn: func(_ nibexecutor.LiveSessionRecord, seq int) *sidecarFakeSession {
 		sess := newSidecarFakeSession(fmt.Sprintf("sidecar-%d", seq))
 		sess.run = blockingSidecarRun()
 		return sess
@@ -963,9 +964,9 @@ func TestNodeTaskPublishesLiveSessionsAndCleansSidecarOnAbort(t *testing.T) {
 		NodeReporter:      &fakeNodeReporter{},
 		HeartbeatInterval: 10 * time.Second,
 		SidecarManager:    mgr,
-		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			if env.LiveSessions == nil {
-				return runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: "missing live session registry"}, errors.New("live sessions must be provided")
+				return nibexecutor.NodeOutcome{Status: nibexecutor.StatusFailed, FailureReason: "missing live session registry"}, errors.New("live sessions must be provided")
 			}
 			env.LiveSessions.Register(sidecarWorkRecord())
 			close(registryAvailable)
@@ -979,7 +980,7 @@ func TestNodeTaskPublishesLiveSessionsAndCleansSidecarOnAbort(t *testing.T) {
 				close(turnStarted)
 			}
 			<-ctx.Done()
-			return runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: ctx.Err().Error()}, ctx.Err()
+			return nibexecutor.NodeOutcome{Status: nibexecutor.StatusFailed, FailureReason: ctx.Err().Error()}, ctx.Err()
 		}),
 	})
 	require.NoError(t, err)

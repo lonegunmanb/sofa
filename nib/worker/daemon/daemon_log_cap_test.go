@@ -3,19 +3,20 @@ package daemon_test
 import (
 	"context"
 	"encoding/json"
+
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"io"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/blob"
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
-	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 // putCountingBlobStore records how many archive uploads the log pipeline performed while delegating
@@ -113,7 +114,7 @@ func TestNodeLogPipeline_PersistsStructuralEventsPastCap(t *testing.T) {
 		// Effectively disable periodic flushes for this test; the checkpoint flush plus the final
 		// FlushAndClose are the interesting uploads.
 		LogFlushInterval: time.Hour,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			require.NotNil(t, env.OnEvent)
 			for i := 0; i < deltaEventCount; i++ {
 				env.OnEvent(harnessruntime.Event{
@@ -167,8 +168,8 @@ func TestNodeLogPipeline_PersistsStructuralEventsPastCap(t *testing.T) {
 				Round:       2,
 				SessionID:   "sess-work-2",
 			})
-			return runner.NodeOutcome{
-				Status:     runner.StatusSucceeded,
+			return nibexecutor.NodeOutcome{
+				Status:     nibexecutor.StatusSucceeded,
 				WorkBranch: "sofa/work/run-cap/step1",
 				CommitSHA:  strings.Repeat("d", 40),
 			}, nil
@@ -258,7 +259,7 @@ func TestNodeLogPipeline_FlushesOnPhaseAndRoundTransitions(t *testing.T) {
 	opts := daemon.Options{
 		MaxLogBufferBytes: daemon.DefaultMaxLogBufferBytes,
 		LogFlushInterval:  time.Hour,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			env.OnEvent(harnessruntime.Event{
 				EventID:     "ev-worker-1",
 				Kind:        harnessruntime.EventAssistantMessageDelta,
@@ -286,8 +287,8 @@ func TestNodeLogPipeline_FlushesOnPhaseAndRoundTransitions(t *testing.T) {
 			})
 			close(emitted3)
 			<-step3
-			return runner.NodeOutcome{
-				Status:     runner.StatusSucceeded,
+			return nibexecutor.NodeOutcome{
+				Status:     nibexecutor.StatusSucceeded,
 				WorkBranch: "sofa/work/run-transition/step1",
 				CommitSHA:  strings.Repeat("e", 40),
 			}, nil
@@ -340,7 +341,7 @@ func TestNodeLogPipeline_FlushesPeriodicallyWhileDirty(t *testing.T) {
 	opts := daemon.Options{
 		MaxLogBufferBytes: daemon.DefaultMaxLogBufferBytes,
 		LogFlushInterval:  20 * time.Millisecond,
-		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (runner.NodeOutcome, error) {
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req daemon.NodeExecutionRequest, env daemon.ExecutionEnv) (nibexecutor.NodeOutcome, error) {
 			env.OnEvent(harnessruntime.Event{
 				EventID:     "ev-periodic-1",
 				Kind:        harnessruntime.EventAssistantMessageDelta,
@@ -359,8 +360,8 @@ func TestNodeLogPipeline_FlushesPeriodicallyWhileDirty(t *testing.T) {
 			})
 			close(emitted2)
 			<-step2
-			return runner.NodeOutcome{
-				Status:     runner.StatusSucceeded,
+			return nibexecutor.NodeOutcome{
+				Status:     nibexecutor.StatusSucceeded,
 				WorkBranch: "sofa/work/run-periodic/step1",
 				CommitSHA:  strings.Repeat("f", 40),
 			}, nil

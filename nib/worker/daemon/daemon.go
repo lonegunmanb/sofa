@@ -26,23 +26,21 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/dapr/go-sdk/service/common"
 	"github.com/google/uuid"
-	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/blob"
-	"github.com/lonegunmanb/sofa/internal/blob/presigned"
-	"github.com/lonegunmanb/sofa/internal/daprhost"
-	"github.com/lonegunmanb/sofa/internal/devicehealth"
-	"github.com/lonegunmanb/sofa/internal/harness"
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
-	"github.com/lonegunmanb/sofa/internal/plan"
-	"github.com/lonegunmanb/sofa/internal/protocol"
-	"github.com/lonegunmanb/sofa/internal/provider"
-	"github.com/lonegunmanb/sofa/internal/redact"
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	"github.com/lonegunmanb/sofa/internal/session"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
-	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/blob/presigned"
+	"github.com/lonegunmanb/sofa/nib/daprhost"
+	"github.com/lonegunmanb/sofa/nib/devicehealth"
+	"github.com/lonegunmanb/sofa/nib/harness"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/plan"
+	"github.com/lonegunmanb/sofa/nib/protocol"
+	"github.com/lonegunmanb/sofa/nib/provider"
+	"github.com/lonegunmanb/sofa/nib/redact"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
+	"github.com/lonegunmanb/sofa/nib/session"
 	"github.com/zclconf/go-cty/cty"
 	"golang.org/x/sync/singleflight"
 )
@@ -74,6 +72,12 @@ const (
 	cleanupAbortGraceTimeout    = 1500 * time.Millisecond
 	defaultOutcomeRetryInitial  = protocol.DefaultOutboxRetryPeriod / 10
 	defaultOutcomeRetryMax      = protocol.DefaultOutboxRetryPeriod
+
+	// Frozen action and polling-trap type labels. The daemon only needs the wire
+	// values, so it does not import the sofa-specific action/trap schema packages.
+	actionTypeTool   = "tool"
+	trapTypeProbe    = "probe"
+	trapTypeGitHubPR = "github_pr"
 )
 
 // RegistryClient abstracts ProcessRegistryActor calls made by WorkerDaemon.
@@ -2713,7 +2717,7 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 	}
 
 	want := ActionNodeAddress{Type: req.Action.Type, Name: req.Action.Name, Key: req.Action.Key}
-	if !d.hostSandboxAllowed() && req.Action.Type == actionspec.TypeTool && strings.TrimSpace(req.Sandbox.Runtime) == sandboxspec.HostRuntime {
+	if !d.hostSandboxAllowed() && req.Action.Type == actionTypeTool && strings.TrimSpace(req.Sandbox.Runtime) == sandboxspec.HostRuntime {
 		return ExecuteActionResponse{}, fmt.Errorf(
 			"daemon: action %s: sandbox %q uses runtime %q, which requires \"sofa worker --allow-host-sandbox\" (or single-node \"sofa server --dev\" mode)",
 			want.String(), req.SandboxAddress, sandboxspec.HostRuntime,
@@ -3302,7 +3306,7 @@ func (d *WorkerDaemon) pollTrapOnce(ctx context.Context, req PollTrapRequest, re
 	}
 
 	switch req.TrapType {
-	case trapspec.TypeProbe:
+	case trapTypeProbe:
 		if strings.TrimSpace(req.ToolID) == "" || strings.TrimSpace(req.Tool.ID) == "" || strings.TrimSpace(req.SandboxAddress) == "" {
 			return PollTrapResponse{}, errors.New("daemon: poll_trap probe requires tool and sandbox")
 		}
@@ -3312,7 +3316,7 @@ func (d *WorkerDaemon) pollTrapOnce(ctx context.Context, req PollTrapRequest, re
 				req.Address, req.SandboxAddress,
 			)
 		}
-	case trapspec.TypeGitHubPR:
+	case trapTypeGitHubPR:
 		if !positivePRNumber(req.PRNumber) {
 			return PollTrapResponse{}, errors.New("daemon: poll_trap github_pr requires a positive pr_number")
 		}
