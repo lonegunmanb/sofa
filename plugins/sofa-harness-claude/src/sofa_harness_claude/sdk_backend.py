@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -342,7 +343,6 @@ def build_claude_runtime(
 ) -> ClaudeRuntime:
     """Construct real ClaudeAgentOptions from the resolved credential plan."""
     sdk = _load_sdk()
-    scrub = scrubber or default_scrubber
 
     env = child_env_with_proxy(resolution, proxy_base_url) if resolution.proxy is not None else dict(resolution.child_env)
     env["CLAUDE_CONFIG_DIR"] = resolution.claude_config_dir
@@ -1007,10 +1007,8 @@ class ClaudeAgentSession:
     async def interrupt(self) -> None:
         client = self._client
         if client is not None and hasattr(client, "interrupt"):
-            try:
+            with contextlib.suppress(Exception):
                 await client.interrupt()
-            except Exception:
-                pass
 
     async def resume(self) -> None:
         # The SDK resumes through options.resume; a live client keeps its thread.
@@ -1028,13 +1026,14 @@ class ClaudeAgentSession:
                 method = getattr(client, method_name, None)
                 if method is None:
                     continue
-                try:
+                closed = False
+                with contextlib.suppress(Exception):
                     result = method(None, None, None) if method_name == "__aexit__" else method()
                     if asyncio.iscoroutine(result):
                         await result
+                    closed = True
+                if closed:
                     break
-                except Exception:
-                    continue
         if self._proxy is not None:
             await self._proxy.aclose()
             self._proxy = None

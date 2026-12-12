@@ -25,14 +25,17 @@ def test_importing_the_package_exposes_the_generated_proto_modules() -> None:
         [
             sys.executable,
             "-c",
-            "import sofa_harness_claude; "
-            "from sofa.harness.v1 import harness_pb2, harness_pb2_grpc; "
-            "print(harness_pb2.DESCRIPTOR.package, harness_pb2_grpc.AgentHarnessStub.__name__)",
+            (
+                "import sofa_harness_claude; "
+                "from sofa.harness.v1 import harness_pb2, harness_pb2_grpc; "
+                "print(harness_pb2.DESCRIPTOR.package, harness_pb2_grpc.AgentHarnessStub.__name__)"
+            ),
         ],
         cwd=str(SRC),
         env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
         capture_output=True,
         text=True,
+        check=False,
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "sofa.harness.v1 AgentHarnessStub"

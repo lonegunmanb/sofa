@@ -287,13 +287,15 @@ async def test_proxy_injects_bearer_and_relays_sse_incrementally():
     try:
         arrivals: list[float] = []
         body = b""
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=None)) as client:
-            async with client.stream(
+        async with (
+            httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=None)) as client,
+            client.stream(
                 "POST",
                 base_url + "/v1/messages",
                 json={"model": "claude-test"},
                 headers={"authorization": "Bearer sofa-loopback", "x-api-key": "sofa-loopback"},
-            ) as response:
+            ) as response,
+        ):
                 assert response.status_code == 200
                 async for chunk in response.aiter_bytes():
                     arrivals.append(time.monotonic())

@@ -31,29 +31,29 @@ def provider_config(
 
 
 def open_params(**overrides) -> SessionOpenParams:
-    defaults = dict(
-        session_id="",
-        resume_session_id="",
-        model="model-from-request",
-        profile="",
-        reasoning_effort="",
-        system_prompt="be terse",
-        working_directory="/tmp/sofa-claude-work",
-        session_store_directory="/tmp/sofa-claude-store",
-        permission_mode="default",
-        harness_env={},
-        harness_options={},
-        host_tools=[],
-        available_tools_configured=False,
-        available_tools=[],
-        excluded_tools_configured=False,
-        excluded_tools=[],
-        skill_directories=[],
-        skills=[],
-        disabled_skills=[],
-        mcp_servers=[],
-        provider=None,
-    )
+    defaults = {
+        "session_id": "",
+        "resume_session_id": "",
+        "model": "model-from-request",
+        "profile": "",
+        "reasoning_effort": "",
+        "system_prompt": "be terse",
+        "working_directory": "/tmp/sofa-claude-work",
+        "session_store_directory": "/tmp/sofa-claude-store",
+        "permission_mode": "default",
+        "harness_env": {},
+        "harness_options": {},
+        "host_tools": [],
+        "available_tools_configured": False,
+        "available_tools": [],
+        "excluded_tools_configured": False,
+        "excluded_tools": [],
+        "skill_directories": [],
+        "skills": [],
+        "disabled_skills": [],
+        "mcp_servers": [],
+        "provider": None,
+    }
     defaults.update(overrides)
     return SessionOpenParams(**defaults)
 

@@ -30,7 +30,7 @@ def harden_process() -> None:
         return
     try:
         ctypes.CDLL(None, use_errno=True).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
-    except Exception:
+    except (OSError, AttributeError):
         return
 
 

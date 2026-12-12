@@ -11,6 +11,7 @@ Three hard constraints:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import secrets
 import socket
 from urllib.parse import urlsplit
@@ -87,10 +88,8 @@ class AuthProxy:
     async def aclose(self) -> None:
         if self._server is not None:
             self._server.close()
-            try:
+            with contextlib.suppress(OSError, RuntimeError):
                 await self._server.wait_closed()
-            except Exception:
-                pass
             self._server = None
         if self._client is not None:
             await self._client.aclose()
@@ -112,16 +111,12 @@ class AuthProxy:
             await self._forward(writer, method, suffix, headers, body)
         except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError):
             pass
-        except Exception:
-            try:
+        except Exception:  # noqa: BLE001 - per-request proxy fault isolation
+            with contextlib.suppress(Exception):
                 await _write_simple(writer, 502, b"proxy error")
-            except Exception:
-                pass
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 writer.close()
-            except Exception:
-                pass
 
     async def _forward(
         self,

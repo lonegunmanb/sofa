@@ -178,7 +178,7 @@ async def _tls_handshake(server_ctx: ssl.SSLContext, client_ctx: ssl.SSLContext,
         try:
             writer.write(b"x")
             await writer.drain()
-        except Exception:
+        except (ConnectionError, OSError):
             pass
         writer.close()
 
