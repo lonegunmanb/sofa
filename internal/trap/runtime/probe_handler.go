@@ -11,11 +11,11 @@ import (
 
 	actionruntime "github.com/lonegunmanb/sofa/internal/action/runtime"
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
-	"github.com/lonegunmanb/sofa/internal/plan"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
+	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/zclconf/go-cty/cty"
 )
 

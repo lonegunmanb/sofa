@@ -3,8 +3,8 @@ package checkpoint
 import (
 	"context"
 
-	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/nib/blob"
 	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 )
 

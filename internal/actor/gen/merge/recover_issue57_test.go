@@ -13,10 +13,10 @@ import (
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
 	mergedomain "github.com/lonegunmanb/sofa/internal/actor/gen/merge/domain"
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/actorrt"
-	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
 // dropWakePublisher is the controllable async relay harness: outbox rows are

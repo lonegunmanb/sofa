@@ -5,10 +5,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/config"
 	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
-	"github.com/lonegunmanb/sofa/internal/plan"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/config"
+	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
 )

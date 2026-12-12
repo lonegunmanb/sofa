@@ -8,7 +8,7 @@
 // inspecting the generated text.
 package tlarange
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=RangeActor type=RangeActor package=tlarange domain_type=RangeDomain
 //tla:model_set Tickets = {l1, l2}

@@ -10,11 +10,11 @@ import (
 	"github.com/lonegunmanb/golden"
 	actorconfig "github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	appcfg "github.com/lonegunmanb/sofa/internal/config"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	"github.com/lonegunmanb/sofa/internal/project"
+	appcfg "github.com/lonegunmanb/sofa/nib/config"
+	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

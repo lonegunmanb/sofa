@@ -16,8 +16,8 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/sofa/internal/harness"
-	"github.com/lonegunmanb/sofa/internal/harness/installer"
-	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	"github.com/lonegunmanb/sofa/nib/harness/installer"
+	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

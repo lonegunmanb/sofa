@@ -2,7 +2,7 @@
 // before an Effects cut point and used after it.
 package invalid_stale_snapshot
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=MergeActor type=MergeActor package=invalid_stale_snapshot
 

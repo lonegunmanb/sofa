@@ -10,9 +10,9 @@ import (
 
 	"github.com/dapr/go-sdk/actor"
 
-	"github.com/lonegunmanb/sofa/internal/actorrt"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/protocol"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
 // ErrStaleCandidate reports a candidate whose modeled epoch is older than the

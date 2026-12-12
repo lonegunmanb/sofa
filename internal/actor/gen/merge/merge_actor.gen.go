@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/dapr/go-sdk/actor"
-	"github.com/lonegunmanb/sofa/internal/actorrt"
-	"github.com/lonegunmanb/sofa/internal/protocol"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
 // MergeActor is the generated Dapr actor state machine for spec "Merge".

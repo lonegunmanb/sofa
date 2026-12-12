@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
 	"github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

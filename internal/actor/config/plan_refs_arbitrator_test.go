@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	configactor "github.com/lonegunmanb/sofa/internal/actor/config"
-	"github.com/lonegunmanb/sofa/internal/config"
 	"github.com/lonegunmanb/sofa/internal/planner"
+	"github.com/lonegunmanb/sofa/nib/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

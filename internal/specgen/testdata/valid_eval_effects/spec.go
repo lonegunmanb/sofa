@@ -4,7 +4,7 @@
 // call was handed a ctrl-derived argument.
 package validevaleffects
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=ProbeActor type=ProbeActor package=valid_eval_effects domain_type=ProbeDomain
 

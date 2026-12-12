@@ -10,11 +10,11 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

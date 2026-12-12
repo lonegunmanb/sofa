@@ -1,7 +1,7 @@
 // Package invalid_for exercises [SPEC001]: unrestricted statements.
 package invalid_for
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=MergeActor type=MergeActor package=invalid_for
 

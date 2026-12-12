@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/blob"
-	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 

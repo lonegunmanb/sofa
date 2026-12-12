@@ -11,8 +11,8 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
-	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/nib/blob"
 )
 
 // branchReportingNodeController is the fakeNodeController of the shared harness plus the branch

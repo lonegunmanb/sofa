@@ -3,7 +3,7 @@ package runner
 import (
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/provider"
+	"github.com/lonegunmanb/sofa/nib/provider"
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/zclconf/go-cty/cty"
 )

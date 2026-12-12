@@ -10,8 +10,8 @@ import (
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/lonegunmanb/golden"
-	"github.com/lonegunmanb/sofa/internal/provider"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/provider"
 	"github.com/zclconf/go-cty/cty"
 )
 

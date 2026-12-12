@@ -13,12 +13,12 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/actor/relay"
-	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/git"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	"github.com/lonegunmanb/sofa/nib/blob"
 )
 
 // releaseAttempts bounds one registry release retry burst inside a sweep step.

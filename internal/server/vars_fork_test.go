@@ -17,12 +17,12 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/blob"
-	appcfg "github.com/lonegunmanb/sofa/internal/config"
-	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	"github.com/lonegunmanb/sofa/internal/server"
 	specpkg "github.com/lonegunmanb/sofa/internal/spec"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	appcfg "github.com/lonegunmanb/sofa/nib/config"
+	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

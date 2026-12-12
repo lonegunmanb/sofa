@@ -3,7 +3,7 @@
 // one — and every read-only Query_ action — has nothing to forward.
 package invaliddomainresp
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=ClaimActor type=ClaimActor package=invalid_domainresp domain_type=ClaimDomain
 

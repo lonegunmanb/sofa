@@ -13,10 +13,10 @@ import (
 	"strings"
 
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
-	"github.com/lonegunmanb/sofa/internal/plan"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
+	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 )

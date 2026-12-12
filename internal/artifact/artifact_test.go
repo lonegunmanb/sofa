@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/artifact"
-	"github.com/lonegunmanb/sofa/internal/blob"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

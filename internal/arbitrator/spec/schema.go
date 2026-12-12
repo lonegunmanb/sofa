@@ -10,8 +10,8 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
-	"github.com/lonegunmanb/sofa/internal/provider"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
+	"github.com/lonegunmanb/sofa/nib/provider"
 	"github.com/zclconf/go-cty/cty"
 )
 

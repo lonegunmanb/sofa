@@ -7,9 +7,9 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
-	"github.com/lonegunmanb/sofa/internal/plan"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
+	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/zclconf/go-cty/cty"
 )
 

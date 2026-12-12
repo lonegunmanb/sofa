@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/stretchr/testify/require"
 )
 

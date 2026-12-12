@@ -8,7 +8,7 @@ package ticketactor
 import (
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/actorspec"
+	"github.com/lonegunmanb/sofa/nib/actorspec"
 )
 
 //sofa:actor name=TicketActor type=TicketActor package=ticketactor domain_type=TicketDomain

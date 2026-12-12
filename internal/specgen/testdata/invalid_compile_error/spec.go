@@ -2,7 +2,7 @@
 // must surface the real Go compilation error instead of a partial IR.
 package invalidcompile
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=BrokenActor type=BrokenActor package=invalidcompile domain_type=BrokenDomain
 

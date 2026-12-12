@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/golden"
-	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
 )

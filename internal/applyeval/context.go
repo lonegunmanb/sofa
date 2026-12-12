@@ -12,10 +12,10 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
-	"github.com/lonegunmanb/sofa/internal/config"
-	"github.com/lonegunmanb/sofa/internal/plan"
-	"github.com/lonegunmanb/sofa/internal/provider"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/config"
+	"github.com/lonegunmanb/sofa/nib/plan"
+	"github.com/lonegunmanb/sofa/nib/provider"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
 )

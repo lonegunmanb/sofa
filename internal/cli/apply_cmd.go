@@ -19,13 +19,13 @@ import (
 	"github.com/coder/websocket"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/config"
 	"github.com/lonegunmanb/sofa/internal/harness"
-	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	"github.com/lonegunmanb/sofa/internal/project"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+	"github.com/lonegunmanb/sofa/nib/config"
+	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/spf13/cobra"
 )
 

@@ -7,8 +7,8 @@ package qualifiedactor
 import (
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/actorspec"
-	"github.com/lonegunmanb/sofa/internal/protocol"
+	"github.com/lonegunmanb/sofa/nib/actorspec"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
 //sofa:actor name=QualifiedActor type=QualifiedActor package=qualifiedactor domain_type=QualifiedDomain

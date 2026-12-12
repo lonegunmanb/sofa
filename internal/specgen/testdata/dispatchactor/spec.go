@@ -8,7 +8,7 @@ package dispatchactor
 import (
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/actorspec"
+	"github.com/lonegunmanb/sofa/nib/actorspec"
 )
 
 //sofa:actor name=DispatchActor type=DispatchActor package=dispatchactor domain_type=DispatchDomain

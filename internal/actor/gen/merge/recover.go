@@ -11,8 +11,8 @@ import (
 
 	mergedomain "github.com/lonegunmanb/sofa/internal/actor/gen/merge/domain"
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
-	"github.com/lonegunmanb/sofa/internal/actorrt"
-	"github.com/lonegunmanb/sofa/internal/protocol"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
 // Recover reconciles a cold actor snapshot with its rich domain state. It is the

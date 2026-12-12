@@ -9,10 +9,10 @@ import (
 
 	"github.com/lonegunmanb/golden"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
-	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
-	"github.com/lonegunmanb/sofa/internal/provider"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
+	"github.com/lonegunmanb/sofa/nib/provider"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"

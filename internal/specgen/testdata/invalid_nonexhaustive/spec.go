@@ -2,7 +2,7 @@
 // enum outcome.
 package invalid_nonexhaustive
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=MergeActor type=MergeActor package=invalid_nonexhaustive domain_type=MergeDomain
 

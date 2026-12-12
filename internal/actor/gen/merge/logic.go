@@ -8,9 +8,9 @@ import (
 
 	mergedomain "github.com/lonegunmanb/sofa/internal/actor/gen/merge/domain"
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
-	"github.com/lonegunmanb/sofa/internal/actorrt"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
 )
 
 // MergeDomain is the rich persisted decision core of the generated actor. It is

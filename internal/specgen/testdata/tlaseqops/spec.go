@@ -8,7 +8,7 @@
 package tlaseqops
 
 import (
-	"github.com/lonegunmanb/sofa/internal/actorspec"
+	"github.com/lonegunmanb/sofa/nib/actorspec"
 )
 
 //sofa:actor name=SeqActor type=SeqActor package=tlaseqops domain_type=SeqDomain

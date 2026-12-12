@@ -3,7 +3,7 @@
 // same-named local PinID helper that must not earn the exemption.
 package invalidsnapshotcuts
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=SnapActor type=SnapActor package=invalidsnapshotcuts domain_type=SnapDomain
 

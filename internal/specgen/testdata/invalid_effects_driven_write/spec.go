@@ -3,7 +3,7 @@
 // s.SingleFlight() even though the target selector appears earlier in the file.
 package invalideffectsdrivenwrite
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=CutActor type=CutActor package=invalideffectsdrivenwrite domain_type=CutDomain
 

@@ -2,7 +2,7 @@
 // allowed in an outcome switch, even when every value is listed.
 package invalid_default_case
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=MergeActor type=MergeActor package=invalid_default_case domain_type=MergeDomain
 

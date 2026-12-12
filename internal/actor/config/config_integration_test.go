@@ -23,7 +23,7 @@ import (
 	daprhttp "github.com/dapr/go-sdk/service/http"
 	"github.com/go-chi/chi/v5"
 	configactor "github.com/lonegunmanb/sofa/internal/actor/config"
-	"github.com/lonegunmanb/sofa/internal/daprhost"
+	"github.com/lonegunmanb/sofa/nib/daprhost"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

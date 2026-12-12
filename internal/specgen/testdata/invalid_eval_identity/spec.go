@@ -4,7 +4,7 @@
 package invalevalidity
 
 import (
-	"github.com/lonegunmanb/sofa/internal/actorspec"
+	"github.com/lonegunmanb/sofa/nib/actorspec"
 
 	"github.com/lonegunmanb/sofa/internal/specgen/testdata/enumhelper"
 )

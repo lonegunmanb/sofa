@@ -4,7 +4,7 @@
 // synchronous self-callback.
 package invalideffectscollision
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=CollideActor type=CollideActor package=invalideffectscollision domain_type=CollideDomain
 

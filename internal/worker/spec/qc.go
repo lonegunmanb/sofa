@@ -9,7 +9,7 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
 	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
-	"github.com/lonegunmanb/sofa/internal/provider"
+	"github.com/lonegunmanb/sofa/nib/provider"
 	"github.com/zclconf/go-cty/cty"
 )
 

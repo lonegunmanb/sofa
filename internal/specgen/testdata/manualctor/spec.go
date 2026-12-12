@@ -3,7 +3,7 @@
 // based constructor.
 package manualctor
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=ManualActor type=ManualActor package=manualctor domain_type=ManualDomain constructor=manual
 

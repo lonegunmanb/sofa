@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

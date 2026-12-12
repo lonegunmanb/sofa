@@ -2,7 +2,7 @@
 // method binding directive.
 package invalidmissingrpc
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=MissingActor type=MissingActor package=invalidmissingrpc domain_type=MissingDomain
 

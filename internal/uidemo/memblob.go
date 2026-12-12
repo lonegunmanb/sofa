@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/lonegunmanb/sofa/internal/blob"
+	"github.com/lonegunmanb/sofa/nib/blob"
 )
 
 type memBlobEntry struct {

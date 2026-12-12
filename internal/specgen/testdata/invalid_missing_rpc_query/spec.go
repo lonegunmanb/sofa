@@ -2,7 +2,7 @@
 // //sofa:rpc method binding directive.
 package invalidmissingrpcquery
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=QueryActor type=QueryActor package=invalidmissingrpcquery domain_type=QueryDomain
 

@@ -10,7 +10,7 @@ package tlasetactor
 import (
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/actorspec"
+	"github.com/lonegunmanb/sofa/nib/actorspec"
 )
 
 //sofa:actor name=SetActor type=SetActor package=tlasetactor domain_type=SetDomain

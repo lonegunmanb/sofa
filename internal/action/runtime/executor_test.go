@@ -12,8 +12,8 @@ import (
 
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/protocol"
-	"github.com/lonegunmanb/sofa/internal/provider"
+	"github.com/lonegunmanb/sofa/nib/protocol"
+	"github.com/lonegunmanb/sofa/nib/provider"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
 )

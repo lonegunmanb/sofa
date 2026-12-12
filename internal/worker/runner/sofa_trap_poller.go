@@ -8,10 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/plan"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	trapruntime "github.com/lonegunmanb/sofa/internal/trap/runtime"
 	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
+	"github.com/lonegunmanb/sofa/nib/plan"
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/zclconf/go-cty/cty"
 )

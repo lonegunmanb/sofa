@@ -13,9 +13,9 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/node/sofahooks"
-	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/protocol"
+	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
 // bombRunNotifier fails the test if the NodeActor ever calls the RunActor synchronously for a branch

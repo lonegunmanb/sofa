@@ -12,9 +12,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/internal/actor/gen/publication"
-	"github.com/lonegunmanb/sofa/internal/actorrt"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
 )
 
 func runBareRepoGit(t *testing.T, dir string, args ...string) string {

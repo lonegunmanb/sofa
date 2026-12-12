@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/config"
+	"github.com/lonegunmanb/sofa/nib/config"
 	"github.com/stretchr/testify/require"
 )
 

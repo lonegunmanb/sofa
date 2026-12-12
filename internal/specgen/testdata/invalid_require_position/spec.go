@@ -2,7 +2,7 @@
 // state mutation and s.BranchRequire outside a switch case head.
 package invalid_require_position
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=MergeActor type=MergeActor package=invalid_require_position
 

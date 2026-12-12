@@ -14,10 +14,10 @@ import (
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/diverge"
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/zclconf/go-cty/cty"
 )
 

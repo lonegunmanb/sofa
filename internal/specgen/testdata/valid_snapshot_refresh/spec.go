@@ -3,7 +3,7 @@
 // is used past the Effects cut point.
 package validsnapshotrefresh
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=RefreshActor type=RefreshActor package=validsnapshotrefresh domain_type=RefreshDomain
 

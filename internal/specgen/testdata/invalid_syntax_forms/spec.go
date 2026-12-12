@@ -3,7 +3,7 @@
 // non-container range targets.
 package invalidsyntax
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=SyntaxActor type=SyntaxActor package=invalidsyntax domain_type=SyntaxDomain
 

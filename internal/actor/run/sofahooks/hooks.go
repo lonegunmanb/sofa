@@ -22,8 +22,8 @@ import (
 	"github.com/lonegunmanb/sofa/internal/diverge"
 	"github.com/lonegunmanb/sofa/internal/git"
 	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
-	"github.com/lonegunmanb/sofa/internal/plan"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/plan"
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 

@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/golden"
-	"github.com/lonegunmanb/sofa/internal/config"
 	specpkg "github.com/lonegunmanb/sofa/internal/spec"
+	"github.com/lonegunmanb/sofa/nib/config"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
 )

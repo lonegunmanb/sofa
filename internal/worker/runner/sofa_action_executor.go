@@ -7,8 +7,8 @@ import (
 	"time"
 
 	actionruntime "github.com/lonegunmanb/sofa/internal/action/runtime"
-	"github.com/lonegunmanb/sofa/internal/plan"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	"github.com/lonegunmanb/sofa/nib/plan"
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/zclconf/go-cty/cty"
 )

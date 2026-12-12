@@ -8,7 +8,7 @@
 //	func OnTryDispatch(...)   { ... s.WakeSelf("TryDispatch", "slot_expired") }
 package tlamin
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=SlotActor type=SlotActor package=tlamin domain_type=SlotDomain
 //tla:model_set Tickets = {t1, t2}

@@ -8,7 +8,7 @@ import (
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/lonegunmanb/golden"
-	"github.com/lonegunmanb/sofa/internal/config"
+	"github.com/lonegunmanb/sofa/nib/config"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
 )

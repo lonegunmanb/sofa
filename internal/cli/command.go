@@ -12,15 +12,15 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
-	"github.com/lonegunmanb/sofa/internal/config"
 	"github.com/lonegunmanb/sofa/internal/harness"
 	"github.com/lonegunmanb/sofa/internal/module"
-	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	"github.com/lonegunmanb/sofa/internal/project"
 	"github.com/lonegunmanb/sofa/internal/sysinfo"
 	"github.com/lonegunmanb/sofa/internal/variableschema"
 	"github.com/lonegunmanb/sofa/internal/version"
+	"github.com/lonegunmanb/sofa/nib/config"
+	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/spf13/cobra"
 )
 

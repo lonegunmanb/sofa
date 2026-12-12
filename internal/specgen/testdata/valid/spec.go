@@ -2,7 +2,7 @@
 // exercises every supported DSL construct and must produce zero findings.
 package valid
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 //sofa:actor name=MergeActor type=MergeActor package=valid domain_type=MergeDomain
 //tla:model_set Tickets = {t1, t2}
