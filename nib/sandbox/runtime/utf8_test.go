@@ -12,7 +12,6 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -138,7 +137,7 @@ func TestPodmanEngineGatekeeperFailureEvidenceIsSanitized(t *testing.T) {
 		}}
 		eng := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 
-		failure, err := eng.RunGatekeepers(t.Context(), spec(nil), []workerspec.GatekeeperConfig{{
+		failure, err := eng.RunGatekeepers(t.Context(), spec(nil), []runtime.GatekeeperConfig{{
 			Name: "lint", Command: []string{"sh", "-c", "false"}, Timeout: "30s", ExpectExitCode: 0,
 		}})
 		require.NoError(t, err)
@@ -159,7 +158,7 @@ func TestPodmanEngineGatekeeperFailureEvidenceIsSanitized(t *testing.T) {
 		runSpec := spec(nil)
 		runSpec.ExistingContainerName = "sofa-node-1-abcdef"
 
-		failure, err := eng.RunGatekeepers(t.Context(), runSpec, []workerspec.GatekeeperConfig{{
+		failure, err := eng.RunGatekeepers(t.Context(), runSpec, []runtime.GatekeeperConfig{{
 			Name: "unit", Command: []string{"sh", "-c", "false"}, Timeout: "30s", ExpectExitCode: 0,
 		}})
 		require.NoError(t, err)
@@ -183,7 +182,7 @@ func TestPodmanEngineGatekeeperFailureEvidenceIsSanitized(t *testing.T) {
 		eng := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 		results := []runtime.GatekeeperRunResult{}
 
-		failure, err := eng.RunGatekeepers(t.Context(), spec(&results), []workerspec.GatekeeperConfig{{
+		failure, err := eng.RunGatekeepers(t.Context(), spec(&results), []runtime.GatekeeperConfig{{
 			Name: "lint", Command: []string{"sh", "-c", "true"}, Timeout: "30s", ExpectExitCode: 0,
 		}})
 		require.NoError(t, err)
@@ -203,7 +202,7 @@ func TestHostEngineGatekeeperFailureEvidenceIsSanitized(t *testing.T) {
 	failure, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 		HostWorkspaceDir: t.TempDir(),
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.GatekeeperConfig{{
 		Name:           "raw",
 		Command:        []string{"sh", "-c", `printf 'out \377\376\n'; printf 'err \376\n' >&2; exit 4`},
 		Timeout:        "30s",

@@ -7,15 +7,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
-	"slices"
 	"strings"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/git"
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -30,7 +26,7 @@ func requireHostShell(t *testing.T) {
 
 func hostTestEngine(baseEnv []string) *runtime.HostEngine {
 	return runtime.NewHostEngine(runtime.HostEngineOptions{
-		GitAdapter: git.NewCLIAdapter(git.CLIAdapterOptions{}),
+		GitAdapter: newTestWorkspaceGit(),
 		BaseEnv:    func() []string { return baseEnv },
 	})
 }
@@ -85,7 +81,7 @@ func TestHostEngineRunGatekeepersExitCodeAndExpectation(t *testing.T) {
 	failure, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 		HostWorkspaceDir: ws,
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.GatekeeperConfig{{
 		Name:           "ok",
 		Command:        okCommand,
 		WorkingDir:     ".",
@@ -99,7 +95,7 @@ func TestHostEngineRunGatekeepersExitCodeAndExpectation(t *testing.T) {
 	failure, err = eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 		HostWorkspaceDir: ws,
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.GatekeeperConfig{{
 		Name:           "mismatch",
 		Command:        mismatchCommand,
 		WorkingDir:     ".",
@@ -120,7 +116,7 @@ func TestHostEngineRunGatekeepersExitCodeAndExpectation(t *testing.T) {
 	failure, err = eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 		HostWorkspaceDir: ws,
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.GatekeeperConfig{{
 		Name:           "expect-one",
 		Command:        []string{"sh", "-c", "exit 1"},
 		WorkingDir:     ".",
@@ -139,7 +135,7 @@ func TestHostEngineRunGatekeepersTimeoutSetsTimedOut(t *testing.T) {
 	failure, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 		HostWorkspaceDir: t.TempDir(),
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.GatekeeperConfig{{
 		Name:       "sleepy",
 		Command:    []string{"sh", "-c", "sleep 5"},
 		WorkingDir: ".",
@@ -171,7 +167,7 @@ func TestHostEngineRunGatekeepersRequireCleanTreeRestoresDirtyFiles(t *testing.T
 	failure, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 		HostWorkspaceDir: ws,
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.GatekeeperConfig{{
 		Name:             "mutating",
 		Command:          []string{"sh", "-c", "printf 'dirty' > clean.txt"},
 		WorkingDir:       ".",
@@ -216,7 +212,7 @@ func TestHostEngineRunGatekeepersRelocatesBundleArgs(t *testing.T) {
 		BundleDir:        bundleDir,
 	}
 
-	failure, err := eng.RunGatekeepers(t.Context(), spec, []workerspec.GatekeeperConfig{
+	failure, err := eng.RunGatekeepers(t.Context(), spec, []runtime.GatekeeperConfig{
 		{
 			Name:       "bundle_config",
 			Command:    []string{"sh", "config/probe.sh"},
@@ -229,7 +225,7 @@ func TestHostEngineRunGatekeepersRelocatesBundleArgs(t *testing.T) {
 
 	// Remove the workspace copy so the bundle copy for modules/ is used.
 	require.NoError(t, os.Remove(filepath.Join(ws, "config", "probe.sh")))
-	failure, err = eng.RunGatekeepers(t.Context(), spec, []workerspec.GatekeeperConfig{
+	failure, err = eng.RunGatekeepers(t.Context(), spec, []runtime.GatekeeperConfig{
 		{
 			Name:       "bundle_modules",
 			Command:    []string{"sh", "modules/sub/probe.sh"},
@@ -259,7 +255,7 @@ func TestHostEngineRunGatekeepersRelocationPassesHostPath(t *testing.T) {
 		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 		HostWorkspaceDir: ws,
 		BundleDir:        bundleDir,
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.GatekeeperConfig{{
 		Name:       "record",
 		Command:    []string{"sh", "config/record.sh", outFile},
 		WorkingDir: ".",
@@ -285,7 +281,7 @@ func TestHostEngineRunGatekeepersRejectsWorkingDirEscape(t *testing.T) {
 		_, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
 			Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 			HostWorkspaceDir: ws,
-		}, []workerspec.GatekeeperConfig{{
+		}, []runtime.GatekeeperConfig{{
 			Name:       "escape",
 			Command:    []string{"sh", "-c", "touch ran.marker"},
 			WorkingDir: bad,
@@ -404,7 +400,7 @@ func TestDispatchEngineRouting(t *testing.T) {
 		_, err := dispatch.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
 			Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
 			HostWorkspaceDir: t.TempDir(),
-		}, []workerspec.GatekeeperConfig{{
+		}, []runtime.GatekeeperConfig{{
 			Name:       "host-gk",
 			Command:    []string{"sh", "-c", "printf host-gk"},
 			WorkingDir: ".",
@@ -417,7 +413,7 @@ func TestDispatchEngineRouting(t *testing.T) {
 			Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
 			HostWorkspaceDir: t.TempDir(),
 			HostOS:           "linux",
-		}, []workerspec.GatekeeperConfig{{
+		}, []runtime.GatekeeperConfig{{
 			Name:       "container-gk",
 			Command:    []string{"sh", "-c", "exit 0"},
 			WorkingDir: ".",
@@ -437,7 +433,7 @@ func TestDispatchEngineRouting(t *testing.T) {
 	})
 }
 
-func TestSanitizeHostBaseEnvParityBetweenPackages(t *testing.T) {
+func TestSanitizeHostBaseEnvStripsControlTokens(t *testing.T) {
 	t.Parallel()
 
 	in := []string{
@@ -453,9 +449,11 @@ func TestSanitizeHostBaseEnvParityBetweenPackages(t *testing.T) {
 		"HOME=/home/dev",
 		"NO_EQUALS",
 	}
-	want := harnessruntime.SanitizeHostBaseEnv(in)
+	// PLUGIN_* is part of the reserved plugin-selection namespace and is stripped like the
+	// credential/git tokens, so only unrelated entries survive in order.
+	want := []string{"PATH=/bin", "HOME=/home/dev", "NO_EQUALS"}
 	got := runtime.SanitizeHostBaseEnv(in)
-	assert.True(t, slices.Equal(want, got), "sanitizer implementations must agree: want %v got %v", want, got)
+	assert.Equal(t, want, got, "sanitizer must strip credential/git control tokens in place")
 }
 
 // TestHostEngineStopNodeContainerBlankIsANoOp pins the frozen Engine precondition split (QC-009):
@@ -602,7 +600,7 @@ func TestHostEngineGatekeeperChildSeesLeaseDeviceEnv(t *testing.T) {
 				HostWorkspaceDir: ws,
 				HostOS:           "linux",
 				AllocatedDevices: tc.devices,
-			}, []workerspec.GatekeeperConfig{{
+			}, []runtime.GatekeeperConfig{{
 				Name:           "dump-devices",
 				Command:        []string{"sh", "-c", `printf '%s' "$CUDA_VISIBLE_DEVICES" > ` + dump},
 				WorkingDir:     ".",
@@ -637,7 +635,7 @@ func TestHostEngineRunGatekeepersCapturesPassOutputTails(t *testing.T) {
 	}
 
 	results := []runtime.GatekeeperRunResult{}
-	failure, err := eng.RunGatekeepers(t.Context(), hostSpec(&results), []workerspec.GatekeeperConfig{{
+	failure, err := eng.RunGatekeepers(t.Context(), hostSpec(&results), []runtime.GatekeeperConfig{{
 		Name:           "unit",
 		Command:        []string{"sh", "-c", "echo host-out; echo host-err >&2; exit 0"},
 		WorkingDir:     ".",
@@ -653,7 +651,7 @@ func TestHostEngineRunGatekeepersCapturesPassOutputTails(t *testing.T) {
 
 	// The tail is bounded so a chatty gatekeeper cannot inflate a run checkpoint.
 	results = []runtime.GatekeeperRunResult{}
-	failure, err = eng.RunGatekeepers(t.Context(), hostSpec(&results), []workerspec.GatekeeperConfig{{
+	failure, err = eng.RunGatekeepers(t.Context(), hostSpec(&results), []runtime.GatekeeperConfig{{
 		Name:           "chatty",
 		Command:        []string{"sh", "-c", "i=0; while [ $i -lt 300 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done"},
 		WorkingDir:     ".",
@@ -668,7 +666,7 @@ func TestHostEngineRunGatekeepersCapturesPassOutputTails(t *testing.T) {
 
 	// A failing gatekeeper is reported through GatekeeperFailure only.
 	results = []runtime.GatekeeperRunResult{}
-	failure, err = eng.RunGatekeepers(t.Context(), hostSpec(&results), []workerspec.GatekeeperConfig{{
+	failure, err = eng.RunGatekeepers(t.Context(), hostSpec(&results), []runtime.GatekeeperConfig{{
 		Name:           "broken",
 		Command:        []string{"sh", "-c", "exit 4"},
 		WorkingDir:     ".",
