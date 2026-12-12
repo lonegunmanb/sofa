@@ -1,0 +1,3187 @@
+package server
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"mime"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	daprclient "github.com/dapr/go-sdk/client"
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/lonegunmanb/golden"
+	"github.com/lonegunmanb/sofa/internal/version"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/actor/config"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
+	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/checkpoint"
+	git "github.com/lonegunmanb/sofa/nib/gitx"
+	"github.com/lonegunmanb/sofa/nib/plan"
+	"github.com/lonegunmanb/sofa/nib/session"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
+	runner "github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/zclconf/go-cty/cty"
+	ctyjson "github.com/zclconf/go-cty/cty/json"
+	"golang.org/x/sync/errgroup"
+)
+
+const (
+	defaultMaxUploadBytes int64 = 256 << 20
+	sensitiveMaskLiteral        = "<sensitive>"
+	// tailWindowInitialCapacity caps the pre-read allocation of a newest-lines window, so an
+	// arbitrarily large `tail_lines` cannot allocate (or overflow) before records are read.
+	tailWindowInitialCapacity = 64
+)
+
+// Backend defines the Control Plane Actor boundary used by HTTP handlers.
+type Backend interface {
+	ListRuns(ctx context.Context, req *run.ListRunsReq) (*run.ListRunsResp, error)
+	StartRun(ctx context.Context, req *run.StartRunReq) (*run.StartRunResp, error)
+	GetRunState(ctx context.Context, runID string) (*run.GetRunStateResp, error)
+	PauseRun(ctx context.Context, runID string, req *run.PauseRunReq) (*run.PauseRunResp, error)
+	ResumeRun(ctx context.Context, runID string) (*run.ResumeRunResp, error)
+	DeleteRun(ctx context.Context, runID string, noWait bool) (*run.DeleteRunResp, error)
+	RerunNode(ctx context.Context, runID string, req *run.RerunNodeReq) (*run.RerunNodeResp, error)
+	ListDecisions(ctx context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error)
+	ListNodeTrapDecisions(ctx context.Context, runID, nodeAddr string) (*run.ListDecisionsResp, error)
+	GetNodeState(ctx context.Context, runID, nodeAddr string) (*node.GetNodeStateResp, error)
+	EnqueueInterjection(ctx context.Context, runID, nodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error)
+	SubmitDecision(ctx context.Context, runID, nodeAddr string, req *node.SubmitDecisionReq) (*node.SubmitDecisionResp, error)
+	SubmitTrapDecision(ctx context.Context, runID string, req *run.SubmitTrapDecisionReq) (*run.SubmitTrapDecisionResp, error)
+	PreflightCheck(ctx context.Context, req *config.PreflightCheckReq) (*config.PreflightCheckResp, error)
+	UpsertConfig(ctx context.Context, req *config.UpsertEntriesReq) (*config.UpsertEntriesResp, error)
+	DeleteConfig(ctx context.Context, req *config.DeleteEntryReq) (*config.DeleteEntryResp, error)
+	ListConfig(ctx context.Context, req *config.ListMetadataReq) (*config.ListMetadataResp, error)
+	DeleteRunScope(ctx context.Context, runID string) (*config.DeleteRunScopeResp, error)
+	ListVars(ctx context.Context, req *config.ListVarsReq) (*config.ListVarsResp, error)
+	UpsertVars(ctx context.Context, req *config.UpsertVarsReq) (*config.UpsertVarsResp, error)
+	DeleteVar(ctx context.Context, req *config.DeleteVarReq) (*config.DeleteVarResp, error)
+	ResolveVarsForPlan(ctx context.Context, req *config.ResolveVarsForPlanReq) (*config.ResolveVarsForPlanResp, error)
+	// SidecarAsk/SidecarGet/SidecarReset are the read-only sidecar boundary: they target the worker
+	// daemon that leases the node, so workerAppID always comes from the NodeActor lease.
+	SidecarAsk(ctx context.Context, workerAppID string, req daemon.SidecarAskRequest) (daemon.SidecarAskResponse, error)
+	SidecarGet(ctx context.Context, workerAppID string, req daemon.SidecarGetRequest) (daemon.SidecarGetResponse, error)
+	SidecarReset(ctx context.Context, workerAppID string, req daemon.SidecarResetRequest) (daemon.SidecarResetResponse, error)
+}
+
+type daprBackend struct {
+	clientProvider func() daprclient.Client
+}
+
+// NewDaprBackend constructs a Backend wired to Dapr Control Plane Actors via clientProvider.
+func NewDaprBackend(clientProvider func() daprclient.Client) Backend {
+	return &daprBackend{clientProvider: clientProvider}
+}
+
+func (b *daprBackend) client() (daprclient.Client, error) {
+	if b.clientProvider == nil {
+		return nil, errors.New("server: dapr client provider is nil")
+	}
+	c := b.clientProvider()
+	if c == nil {
+		return nil, errors.New("server: dapr client unavailable")
+	}
+	return c, nil
+}
+
+func (b *daprBackend) ListRuns(ctx context.Context, req *run.ListRunsReq) (*run.ListRunsResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	if req == nil {
+		req = &run.ListRunsReq{}
+	}
+	return run.NewOperatorClientStub(c).ListRuns(ctx, req)
+}
+
+func (b *daprBackend) StartRun(ctx context.Context, req *run.StartRunReq) (*run.StartRunResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := run.NewDaprRunClient(req.RunID, c)
+	if err != nil {
+		return nil, err
+	}
+	return rc.StartRun(ctx, req)
+}
+
+func (b *daprBackend) GetRunState(ctx context.Context, runID string) (*run.GetRunStateResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := run.NewDaprRunClient(runID, c)
+	if err != nil {
+		return nil, err
+	}
+	return rc.GetRunState(ctx, &run.GetRunStateReq{})
+}
+
+func (b *daprBackend) PauseRun(ctx context.Context, runID string, req *run.PauseRunReq) (*run.PauseRunResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := run.NewDaprRunClient(runID, c)
+	if err != nil {
+		return nil, err
+	}
+	return rc.PauseRun(ctx, req)
+}
+
+func (b *daprBackend) ResumeRun(ctx context.Context, runID string) (*run.ResumeRunResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := run.NewDaprRunClient(runID, c)
+	if err != nil {
+		return nil, err
+	}
+	return rc.ResumeRun(ctx, &run.ResumeRunReq{})
+}
+
+func (b *daprBackend) DeleteRun(ctx context.Context, runID string, noWait bool) (*run.DeleteRunResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := run.NewDaprRunClient(runID, c)
+	if err != nil {
+		return nil, err
+	}
+	return rc.DeleteRun(ctx, &run.DeleteRunReq{NoWait: noWait})
+}
+
+func (b *daprBackend) RerunNode(ctx context.Context, runID string, req *run.RerunNodeReq) (*run.RerunNodeResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := run.NewDaprRunClient(runID, c)
+	if err != nil {
+		return nil, err
+	}
+	return rc.RerunNode(ctx, req)
+}
+
+func (b *daprBackend) ListDecisions(ctx context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := run.NewDaprRunClient(runID, c)
+	if err != nil {
+		return nil, err
+	}
+	if req == nil {
+		req = &run.ListDecisionsReq{}
+	}
+	return rc.ListDecisions(ctx, req)
+}
+
+// ListNodeTrapDecisions reads the RunActor-owned trap cards parked for one host. Merge hosts and
+// closed-PR workers keep their gates on the RunActor rather than a NodeActor, and the scoped
+// request skips the run-wide worker fan-out.
+func (b *daprBackend) ListNodeTrapDecisions(ctx context.Context, runID, nodeAddr string) (*run.ListDecisionsResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := run.NewDaprRunClient(runID, c)
+	if err != nil {
+		return nil, err
+	}
+	return rc.ListDecisions(ctx, &run.ListDecisionsReq{NodeAddr: nodeAddr})
+}
+
+func (b *daprBackend) GetNodeState(ctx context.Context, runID, nodeAddr string) (*node.GetNodeStateResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	stub, err := node.NewClientStubForNode(runID, nodeAddr, c)
+	if err != nil {
+		return nil, err
+	}
+	return stub.GetState(ctx, &node.GetNodeStateReq{})
+}
+
+func (b *daprBackend) EnqueueInterjection(ctx context.Context, runID, nodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	stub, err := node.NewClientStubForNode(runID, nodeAddr, c)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := stub.EnqueueInterjection(ctx, req)
+	if err != nil {
+		return resp, translateNodeError(err)
+	}
+	return resp, nil
+}
+
+func (b *daprBackend) SidecarAsk(ctx context.Context, workerAppID string, req daemon.SidecarAskRequest) (daemon.SidecarAskResponse, error) {
+	c, err := b.client()
+	if err != nil {
+		return daemon.SidecarAskResponse{}, err
+	}
+	return daemon.InvokeSidecarAsk(ctx, c, workerAppID, req)
+}
+
+func (b *daprBackend) SidecarGet(ctx context.Context, workerAppID string, req daemon.SidecarGetRequest) (daemon.SidecarGetResponse, error) {
+	c, err := b.client()
+	if err != nil {
+		return daemon.SidecarGetResponse{}, err
+	}
+	return daemon.InvokeSidecarGet(ctx, c, workerAppID, req)
+}
+
+func (b *daprBackend) SidecarReset(ctx context.Context, workerAppID string, req daemon.SidecarResetRequest) (daemon.SidecarResetResponse, error) {
+	c, err := b.client()
+	if err != nil {
+		return daemon.SidecarResetResponse{}, err
+	}
+	return daemon.InvokeSidecarReset(ctx, c, workerAppID, req)
+}
+
+func (b *daprBackend) SubmitDecision(ctx context.Context, runID, nodeAddr string, req *node.SubmitDecisionReq) (*node.SubmitDecisionResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	stub, err := node.NewClientStubForNode(runID, nodeAddr, c)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := stub.SubmitDecision(ctx, req)
+	if err != nil {
+		return resp, translateNodeError(err)
+	}
+	return resp, nil
+}
+
+func (b *daprBackend) SubmitTrapDecision(ctx context.Context, runID string, req *run.SubmitTrapDecisionReq) (*run.SubmitTrapDecisionResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := run.NewDaprRunClient(runID, c)
+	if err != nil {
+		return nil, err
+	}
+	return rc.SubmitTrapDecision(ctx, req)
+}
+
+func (b *daprBackend) PreflightCheck(ctx context.Context, req *config.PreflightCheckReq) (*config.PreflightCheckResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := config.NewClientStub(c).PreflightCheck(ctx, req)
+	if err != nil {
+		return resp, translateConfigError(err)
+	}
+	return resp, nil
+}
+
+func (b *daprBackend) UpsertConfig(ctx context.Context, req *config.UpsertEntriesReq) (*config.UpsertEntriesResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := config.NewClientStub(c).UpsertEntries(ctx, req)
+	if err != nil {
+		return resp, translateConfigError(err)
+	}
+	return resp, nil
+}
+
+func (b *daprBackend) DeleteConfig(ctx context.Context, req *config.DeleteEntryReq) (*config.DeleteEntryResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := config.NewClientStub(c).DeleteEntry(ctx, req)
+	if err != nil {
+		return resp, translateConfigError(err)
+	}
+	return resp, nil
+}
+
+func (b *daprBackend) ListConfig(ctx context.Context, req *config.ListMetadataReq) (*config.ListMetadataResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := config.NewClientStub(c).ListMetadata(ctx, req)
+	if err != nil {
+		return resp, translateConfigError(err)
+	}
+	return resp, nil
+}
+
+func (b *daprBackend) DeleteRunScope(ctx context.Context, runID string) (*config.DeleteRunScopeResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := config.NewClientStub(c).DeleteRunScope(ctx, &config.DeleteRunScopeReq{RunID: runID})
+	if err != nil {
+		return resp, translateConfigError(err)
+	}
+	return resp, nil
+}
+
+func translateConfigError(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	switch {
+	case errors.Is(err, config.ErrKindConflict) || strings.Contains(msg, config.ErrKindConflict.Error()):
+		return fmt.Errorf("%w: %s", config.ErrKindConflict, msg)
+	case errors.Is(err, config.ErrInvalidKeyName) || strings.Contains(msg, config.ErrInvalidKeyName.Error()):
+		return fmt.Errorf("%w: %s", config.ErrInvalidKeyName, msg)
+	case errors.Is(err, config.ErrInvalidScope) || strings.Contains(msg, config.ErrInvalidScope.Error()):
+		return fmt.Errorf("%w: %s", config.ErrInvalidScope, msg)
+	case errors.Is(err, config.ErrInvalidVarValue) || strings.Contains(msg, config.ErrInvalidVarValue.Error()):
+		return fmt.Errorf("%w: %s", config.ErrInvalidVarValue, msg)
+	default:
+		return err
+	}
+}
+
+// translateNodeError restores the sentinel identity that the actor transport drops. A Dapr gRPC
+// call only preserves the error message, so errors.Is alone cannot classify a remote refusal.
+func translateNodeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	for _, sentinel := range []error{node.ErrInvalidDecision, node.ErrInvalidState, node.ErrInvalidInput} {
+		if errors.Is(err, sentinel) {
+			return err
+		}
+		if !strings.Contains(msg, sentinel.Error()) {
+			continue
+		}
+		// The remote message already carries the sentinel text; re-prefixing it would duplicate
+		// the reason in the REST error body.
+		detail := strings.TrimSpace(strings.TrimPrefix(msg, sentinel.Error()+": "))
+		if detail == "" {
+			detail = msg
+		}
+		return fmt.Errorf("%w: %s", sentinel, detail)
+	}
+	return err
+}
+
+// RunOutputView is the REST JSON representation of one Run output value.
+type RunOutputView struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Sensitive   bool   `json:"sensitive"`
+	Unknown     bool   `json:"unknown,omitempty"`
+	Value       any    `json:"value,omitempty"`
+}
+
+// RunDetailResponse is the REST JSON representation of GET /api/v1/runs/{run_id}.
+type RunDetailResponse struct {
+	RunID        string                   `json:"run_id"`
+	Namespace    string                   `json:"namespace"`
+	Status       run.RunStatus            `json:"status"`
+	ManualPaused bool                     `json:"manual_paused"`
+	PlanBlobKey  string                   `json:"plan_blob_key,omitempty"`
+	PlanSHA256   string                   `json:"plan_sha256,omitempty"`
+	ErrorMessage string                   `json:"error_message,omitempty"`
+	Nodes        []run.NodeRunSummary     `json:"nodes,omitempty"`
+	Outputs      map[string]RunOutputView `json:"outputs,omitempty"`
+	Sources      []run.SourceRuntimeState `json:"sources,omitempty"`
+	Preserves    []git.PreserveRef        `json:"preserves,omitempty"`
+	Ledger       git.LedgerSnapshot       `json:"ledger,omitempty"`
+	CreatedAt    time.Time                `json:"created_at"`
+	UpdatedAt    time.Time                `json:"updated_at"`
+}
+
+// AfterStepView is the REST projection of one host `after` chain step.
+type AfterStepView struct {
+	Index         int             `json:"index"`
+	Address       string          `json:"address,omitempty"`
+	Kind          string          `json:"kind,omitempty"`
+	Status        node.NodeStatus `json:"status"`
+	Output        any             `json:"output,omitempty"`
+	OutputMasked  bool            `json:"output_masked,omitempty"`
+	UpdatedURL    string          `json:"updated_url,omitempty"`
+	UpdatedBranch string          `json:"updated_branch,omitempty"`
+	UpdatedSHA    string          `json:"updated_sha,omitempty"`
+	ErrorMessage  string          `json:"error_message,omitempty"`
+}
+
+// NodeDetailResponse is the REST JSON representation of GET /api/v1/runs/{run_id}/nodes/{node_id}.
+type NodeDetailResponse struct {
+	RunID           string              `json:"run_id"`
+	NodeAddr        string              `json:"node_addr"`
+	Summary         *run.NodeRunSummary `json:"summary,omitempty"`
+	CurrentEpoch    uint64              `json:"current_epoch"`
+	Status          node.NodeStatus     `json:"status"`
+	ManualPaused    bool                `json:"manual_paused"`
+	WorkerProcessID string              `json:"worker_process_id,omitempty"`
+	WorkerAppID     string              `json:"worker_app_id,omitempty"`
+	LastError       string              `json:"last_error,omitempty"`
+	WorkerSession   *NodeSessionDetail  `json:"worker_session,omitempty"`
+	QCSession       *NodeSessionDetail  `json:"qc_session,omitempty"`
+	// WorkerConfig is the sanitized effective configuration projection (slice 113). Dispatched
+	// nodes project the actor's DispatchSpec; PENDING nodes fall back to the compiled plan.
+	WorkerConfig         *node.WorkerConfigSummary     `json:"worker_config,omitempty"`
+	ActivePhase          SessionPhase                  `json:"active_phase,omitempty"`
+	Checkpoints          []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
+	PendingInterjections []session.HumanInterjection   `json:"pending_interjections,omitempty"`
+	InterjectionLog      []node.InterjectionRecord     `json:"interjection_log,omitempty"`
+	DecisionCards        []node.DecisionCard           `json:"decision_cards,omitempty"`
+	Artifacts            []artifact.PublishedArtifact  `json:"artifacts,omitempty"`
+	Outcome              *runner.NodeOutcome           `json:"outcome,omitempty"`
+	AfterSteps           []AfterStepView               `json:"after_steps,omitempty"`
+	// Conversation is the cross-epoch board conversation projection (060d).
+	Conversation               []session.ConversationEntry `json:"conversation,omitempty"`
+	PendingUnrepliedHumanCount int                         `json:"pending_unreplied_human_count"`
+}
+
+// BoardConversationResponse is the REST projection of GET /api/v1/runs/{run_id}/nodes/{node_id}/messages.
+type BoardConversationResponse struct {
+	Conversation               []session.ConversationEntry `json:"conversation"`
+	PendingUnrepliedHumanCount int                         `json:"pending_unreplied_human_count"`
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"error": msg})
+}
+
+func decodeRunBackendError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound):
+		writeJSONError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, run.ErrRunConflict):
+		writeJSONError(w, http.StatusConflict, err.Error())
+	default:
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+	}
+}
+
+// hostSandboxRejection is the single frozen admission message for a host sandbox the control
+// plane was not explicitly configured to accept.
+const hostSandboxRejection = `sandbox runtime "host" requires "sofa server --dev" or "--allow-host-sandbox"`
+
+// hostSandboxAllowed reports whether this control plane accepts `runtime = "host"` sandboxes.
+// `--dev` implies it (single-node deployments stay 100% backward compatible); a distributed
+// server must opt in explicitly, which is the control-plane half of the dual safety gate.
+func (s *Server) hostSandboxAllowed() bool {
+	return s.cfg.DevMode || s.cfg.AllowHostSandbox
+}
+
+// planHasHostSandbox reports whether the plan, or any nested module plan, declares a host sandbox.
+func planHasHostSandbox(planned *plan.Plan) bool {
+	if planned == nil {
+		return false
+	}
+	for _, node := range planned.Nodes() {
+		if node.Kind == "sandbox" && workerspec.SandboxRuntimeIsHost(node.Config) {
+			return true
+		}
+		if node.Module != nil && planHasHostSandbox(node.Module.Plan) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": version.Version})
+}
+
+func (s *Server) handleVersion(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, version.Info())
+}
+
+func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Backend == nil || s.cfg.BlobStore == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "server backend or blob store unavailable")
+		return
+	}
+
+	tmpDir, err := os.MkdirTemp("", "sofa-upload-*")
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	planPath := filepath.Join(tmpDir, "plan.sofaplan")
+	namespace := ""
+	runID := ""
+	envs := make(map[string]string)
+	secrets := make(map[string]string)
+
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxUploadBytes)
+		if err := r.ParseMultipartForm(32 << 20); err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid multipart payload: %v", err))
+			return
+		}
+		namespace = strings.TrimSpace(r.FormValue("namespace"))
+		runID = strings.TrimSpace(r.FormValue("run_id"))
+		if rawEnvs := strings.TrimSpace(r.FormValue("envs")); rawEnvs != "" {
+			if err := json.Unmarshal([]byte(rawEnvs), &envs); err != nil {
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid envs JSON: %v", err))
+				return
+			}
+		}
+		if rawSecrets := strings.TrimSpace(r.FormValue("secrets")); rawSecrets != "" {
+			if err := json.Unmarshal([]byte(rawSecrets), &secrets); err != nil {
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid secrets JSON: %v", err))
+				return
+			}
+		}
+		file, _, err := r.FormFile("plan")
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("missing plan file field: %v", err))
+			return
+		}
+		defer func() { _ = file.Close() }()
+		if err := copyBoundedToFile(file, planPath, s.cfg.MaxUploadBytes); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	} else {
+		r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxUploadBytes)
+		namespace = strings.TrimSpace(r.URL.Query().Get("namespace"))
+		runID = strings.TrimSpace(r.URL.Query().Get("run_id"))
+		if err := copyBoundedToFile(r.Body, planPath, s.cfg.MaxUploadBytes); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	namespace = config.NormalizeNamespace(namespace)
+	if runID == "" {
+		runID = "run-" + uuid.NewString()
+	}
+	if err := blob.ValidateKey(fmt.Sprintf("runs/%s/plan/plan.sofaplan", runID)); err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid run_id %q: %v", runID, err))
+		return
+	}
+
+	runOverrides := make(map[string]string, len(envs)+len(secrets))
+	entries := make([]config.EntryInput, 0, len(envs)+len(secrets))
+	for k, v := range envs {
+		if err := config.ValidateKeyName(k); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if _, dup := secrets[k]; dup {
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf("key %q cannot be specified in both envs and secrets", k))
+			return
+		}
+		runOverrides[k] = v
+		entries = append(entries, config.EntryInput{Name: k, Value: v, IsSecret: false})
+	}
+	for k, v := range secrets {
+		if err := config.ValidateKeyName(k); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		runOverrides[k] = v
+		entries = append(entries, config.EntryInput{Name: k, Value: v, IsSecret: true})
+	}
+
+	payload, status, startErr := s.startRunFromPlan(r.Context(), planStartRequest{
+		PlanPath:     planPath,
+		ExtractDir:   filepath.Join(tmpDir, "extract"),
+		Namespace:    namespace,
+		RunID:        runID,
+		RunOverrides: runOverrides,
+		Entries:      entries,
+	})
+	if startErr != nil {
+		writeJSON(w, startErr.Status, startErr.Payload)
+		return
+	}
+	writeJSON(w, status, payload)
+}
+
+// planStartRequest is the shared `.sofaplan -> Run` tail of every upload entry point: the
+// operator-facing POST /api/v1/runs and the ticket-only agent upload route.
+type planStartRequest struct {
+	PlanPath        string
+	ExtractDir      string
+	Namespace       string
+	RunID           string
+	RunOverrides    map[string]string
+	Entries         []config.EntryInput
+	CreatedBy       session.CallerSource
+	MCPLineageDepth uint32
+	SingleUse       bool
+}
+
+// planStartError carries the exact HTTP status and body an upload failure must surface, so both
+// upload entry points share one response contract instead of duplicating the error policy.
+type planStartError struct {
+	Status  int
+	Payload any
+}
+
+// apiError is a transport-neutral HTTP-shaped failure produced by a shared orchestration entry. The
+// REST handler writes Status/Payload verbatim, while the MCP port inspects Cause to decide whether the
+// failure must surface as JSON-RPC `-32024` or `-32025` instead of a business-text tool error.
+type apiError struct {
+	Status  int
+	Payload any
+	Cause   error
+}
+
+// runBackendAPIError maps a run backend failure onto the REST contract, preserving the typed cause so
+// the MCP port can react to it.
+func runBackendAPIError(err error) *apiError {
+	switch {
+	case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound):
+		return &apiError{Status: http.StatusNotFound, Payload: errorPayload(err.Error()), Cause: err}
+	case errors.Is(err, run.ErrRunConflict):
+		return &apiError{Status: http.StatusConflict, Payload: errorPayload(err.Error()), Cause: err}
+	default:
+		return &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error()), Cause: err}
+	}
+}
+
+// varsBackendAPIError maps a variable backend failure onto the REST contract, preserving the cause.
+func varsBackendAPIError(err error) *apiError {
+	switch {
+	case errors.Is(err, config.ErrKindConflict):
+		return &apiError{Status: http.StatusConflict, Payload: errorPayload(err.Error()), Cause: err}
+	case errors.Is(err, config.ErrInvalidKeyName),
+		errors.Is(err, config.ErrInvalidScope),
+		errors.Is(err, config.ErrInvalidVarValue):
+		return &apiError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error()), Cause: err}
+	default:
+		return &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error()), Cause: err}
+	}
+}
+
+func errorPayload(msg string) map[string]any { return map[string]any{"error": msg} }
+
+// planBlobKeyForAttempt returns a plan blob key unique to one upload attempt. RunActor downloads the
+// archive during StartRun, so an accepted attempt must have already stored its bytes; giving every
+// attempt its own key means a losing redemption (a replayed single-use upload ticket, on any replica)
+// can never overwrite or delete the archive that the winning redemption committed.
+func planBlobKeyForAttempt(runID string) string {
+	return fmt.Sprintf("runs/%s/plan/plan-%s.sofaplan", runID, uuid.NewString())
+}
+
+// startRunFromPlan validates, preflights, stores, and starts one uploaded plan archive. It never
+// writes to the response: the caller owns the status code and the body.
+func (s *Server) startRunFromPlan(ctx context.Context, in planStartRequest) (map[string]any, int, *planStartError) {
+	loaded, err := plan.LoadArchive(in.PlanPath, in.ExtractDir, plan.LoadArchiveOptions{})
+	if err != nil {
+		return nil, 0, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(fmt.Sprintf("invalid .sofaplan archive: %v", err))}
+	}
+	if !s.hostSandboxAllowed() && planHasHostSandbox(loaded.Plan) {
+		return nil, 0, &planStartError{Status: http.StatusUnprocessableEntity, Payload: errorPayload(hostSandboxRejection)}
+	}
+
+	pf, err := s.cfg.Backend.PreflightCheck(ctx, &config.PreflightCheckReq{
+		Namespace:    in.Namespace,
+		RunID:        in.RunID,
+		RunOverrides: in.RunOverrides,
+		RequiredKeys: config.ExtractPlanEnvRefs(loaded.Plan),
+	})
+	if err != nil {
+		if errors.Is(err, config.ErrInvalidKeyName) {
+			return nil, 0, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
+		}
+		return nil, 0, &planStartError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
+	}
+	if pf != nil && (!pf.OK || len(pf.MissingKeys) > 0) {
+		return nil, 0, &planStartError{Status: http.StatusUnprocessableEntity, Payload: map[string]any{
+			"error":        "missing required environment variables or secrets",
+			"missing_keys": pf.MissingKeys,
+		}}
+	}
+
+	releaseRunScope := func() {
+		if len(in.Entries) > 0 {
+			_, _ = s.cfg.Backend.DeleteRunScope(ctx, in.RunID)
+		}
+	}
+	if len(in.Entries) > 0 {
+		if _, err := s.cfg.Backend.UpsertConfig(ctx, &config.UpsertEntriesReq{
+			Scope:   config.ScopeRun,
+			RunID:   in.RunID,
+			Entries: in.Entries,
+		}); err != nil {
+			if errors.Is(err, config.ErrKindConflict) {
+				return nil, 0, &planStartError{Status: http.StatusConflict, Payload: errorPayload(err.Error())}
+			}
+			return nil, 0, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
+		}
+	}
+
+	planSHA, err := sha256HexFile(in.PlanPath)
+	if err != nil {
+		releaseRunScope()
+		return nil, 0, &planStartError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
+	}
+	f, err := os.Open(in.PlanPath)
+	if err != nil {
+		releaseRunScope()
+		return nil, 0, &planStartError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
+	}
+	planKey := planBlobKeyForAttempt(in.RunID)
+	meta, putErr := s.cfg.BlobStore.Put(ctx, planKey, f, planSHA)
+	_ = f.Close()
+	if putErr != nil {
+		releaseRunScope()
+		return nil, 0, &planStartError{Status: http.StatusInternalServerError, Payload: errorPayload(putErr.Error())}
+	}
+
+	startResp, err := s.cfg.Backend.StartRun(ctx, &run.StartRunReq{
+		RunID:                 in.RunID,
+		Namespace:             in.Namespace,
+		PlanBlobKey:           meta.Key,
+		PlanSHA256:            meta.SHA256,
+		RequiredArch:          s.cfg.RunDefaults.RequiredArch,
+		TargetPlatform:        s.cfg.RunDefaults.TargetPlatform,
+		MaxGatekeeperReworks:  s.cfg.RunDefaults.MaxGatekeeperReworks,
+		MaxArtifactReworks:    s.cfg.RunDefaults.MaxArtifactReworks,
+		StallTimeout:          s.cfg.RunDefaults.StallTimeout,
+		WatchdogCheckInterval: s.cfg.RunDefaults.WatchdogCheckInterval,
+		CreatedBy:             in.CreatedBy,
+		MCPLineageDepth:       in.MCPLineageDepth,
+		SingleUse:             in.SingleUse,
+	})
+	if err == nil && startResp != nil && startResp.Accepted {
+		return map[string]any{
+			"run_id":    startResp.RunID,
+			"namespace": in.Namespace,
+			"status":    startResp.Status,
+		}, http.StatusCreated, nil
+	}
+
+	// Only this attempt's own staging key is removed. A rejected replay therefore cannot delete the
+	// archive an accepted attempt already committed at its own, attempt-unique key.
+	_ = s.cfg.BlobStore.Delete(ctx, meta.Key)
+	releaseRunScope()
+	switch {
+	case errors.Is(err, run.ErrRunConflict):
+		return nil, 0, &planStartError{Status: http.StatusConflict, Payload: errorPayload(err.Error())}
+	case err != nil:
+		return nil, 0, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
+	}
+	msg := "failed to start run"
+	if startResp != nil && startResp.ErrorMessage != "" {
+		msg = startResp.ErrorMessage
+	}
+	return nil, 0, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(msg)}
+}
+
+func copyBoundedToFile(src io.Reader, dstPath string, maxBytes int64) error {
+	f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	n, copyErr := io.Copy(f, io.LimitReader(src, maxBytes+1))
+	closeErr := f.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		return err
+	}
+	if n == 0 {
+		return errors.New("plan payload is empty")
+	}
+	if n > maxBytes {
+		return fmt.Errorf("plan payload exceeds maximum size %d bytes", maxBytes)
+	}
+	return nil
+}
+
+func sha256HexFile(filePath string) (string, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// runStateFreshnessRequested reports whether the caller explicitly demanded a non-cached snapshot:
+// either a `Cache-Control: no-cache` directive or the `?fresh=true` query escape hatch.
+func runStateFreshnessRequested(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("fresh")), "true") {
+		return true
+	}
+	// HTTP allows repeated field lines, and net/http keeps them as separate values. `Header.Get`
+	// only returns the first one, so every line must be inspected: `no-cache` on a later line has
+	// exactly the same meaning as on the first.
+	for _, field := range r.Header.Values("Cache-Control") {
+		for _, directive := range strings.Split(field, ",") {
+			if strings.EqualFold(strings.TrimSpace(directive), "no-cache") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
+	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
+	status := run.RunStatus(strings.TrimSpace(r.URL.Query().Get("status")))
+	resp, err := s.cfg.Backend.ListRuns(r.Context(), &run.ListRunsReq{
+		Namespace: ns,
+		Status:    status,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	runs := []run.RunSummary{}
+	if resp != nil && resp.Runs != nil {
+		runs = resp.Runs
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
+}
+
+func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "run_id")
+	// An explicit no-cache read must observe state written after the cached snapshot was taken, so
+	// the invalidation has to happen before the read and not after it.
+	if runStateFreshnessRequested(r) {
+		s.invalidateRunCache(runID)
+	}
+	st, err := s.cfg.Backend.GetRunState(r.Context(), runID)
+	if err != nil {
+		decodeRunBackendError(w, err)
+		return
+	}
+	reveal := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("reveal_sensitive")), "true")
+	outputs, err := formatRunOutputs(st.Outputs, reveal)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	// Sanitize a copy: the RunActor state returned by the backend must never be mutated by a
+	// read path, otherwise a later non-revealing request would leak the revealed values.
+	var nodes []run.NodeRunSummary
+	if st.Nodes != nil {
+		nodes = make([]run.NodeRunSummary, len(st.Nodes))
+		copy(nodes, st.Nodes)
+		for i := range nodes {
+			nodes[i].AfterSteps = sanitizeSummaryAfterSteps(st.Nodes[i].AfterSteps, reveal)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, RunDetailResponse{
+		RunID:        st.RunID,
+		Namespace:    st.Namespace,
+		Status:       st.Status,
+		ManualPaused: st.ManualPaused,
+		PlanBlobKey:  st.PlanBlobKey,
+		PlanSHA256:   st.PlanSHA256,
+		ErrorMessage: st.ErrorMessage,
+		Nodes:        nodes,
+		Outputs:      outputs,
+		Sources:      st.Sources,
+		Preserves:    st.Preserves,
+		Ledger:       st.Ledger,
+		CreatedAt:    st.CreatedAt,
+		UpdatedAt:    st.UpdatedAt,
+	})
+}
+
+func formatRunOutputs(raw map[string]run.EvaluatedOutput, reveal bool) (map[string]RunOutputView, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]RunOutputView, len(raw))
+	for name, eo := range raw {
+		val, err := eo.DecodeValue()
+		if err != nil {
+			return nil, fmt.Errorf("decode output %q: %w", name, err)
+		}
+		isSensitive := eo.Sensitive || eo.HasMarks || len(eo.SensitivePaths) > 0 || (val != cty.NilVal && val.HasMarkDeep(golden.SensitiveMark))
+		view := RunOutputView{
+			Name:        eo.Name,
+			Description: eo.Description,
+			Sensitive:   isSensitive,
+			Unknown:     eo.Unknown,
+		}
+		if view.Name == "" {
+			view.Name = name
+		}
+		if isSensitive && !reveal && (eo.Sensitive || (val != cty.NilVal && val.HasMark(golden.SensitiveMark))) {
+			view.Value = sensitiveMaskLiteral
+			out[name] = view
+			continue
+		}
+		if eo.Unknown || val == cty.NilVal || !val.IsKnown() {
+			out[name] = view
+			continue
+		}
+		rendered, err := renderCtyValue(val, reveal)
+		if err != nil {
+			return nil, fmt.Errorf("render output %q: %w", name, err)
+		}
+		view.Value = rendered
+		out[name] = view
+	}
+	return out, nil
+}
+
+func renderCtyValue(val cty.Value, reveal bool) (any, error) {
+	if val == cty.NilVal {
+		return nil, nil
+	}
+	if !reveal && val.HasMark(golden.SensitiveMark) {
+		return sensitiveMaskLiteral, nil
+	}
+	unmarked, _ := val.Unmark()
+	if unmarked.IsNull() {
+		return nil, nil
+	}
+	if !unmarked.IsKnown() {
+		return nil, nil
+	}
+	t := unmarked.Type()
+	switch {
+	case t.IsObjectType() || t.IsMapType():
+		m := make(map[string]any)
+		for it := unmarked.ElementIterator(); it.Next(); {
+			k, elem := it.Element()
+			kUnmarked, _ := k.UnmarkDeep()
+			v, err := renderCtyValue(elem, reveal)
+			if err != nil {
+				return nil, err
+			}
+			m[kUnmarked.AsString()] = v
+		}
+		return m, nil
+	case t.IsListType() || t.IsTupleType() || t.IsSetType():
+		arr := make([]any, 0, unmarked.LengthInt())
+		for it := unmarked.ElementIterator(); it.Next(); {
+			_, elem := it.Element()
+			v, err := renderCtyValue(elem, reveal)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, v)
+		}
+		return arr, nil
+	default:
+		deepUnmarked, _ := unmarked.UnmarkDeep()
+		encoded, err := json.Marshal(ctyjson.SimpleJSONValue{Value: deepUnmarked})
+		if err != nil {
+			return nil, err
+		}
+		// json.RawMessage marshals verbatim, so the encoded primitive is emitted as-is instead of
+		// being decoded into an `any` only for writeJSON to re-encode it.
+		return json.RawMessage(encoded), nil
+	}
+}
+
+func (s *Server) handlePauseRun(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "run_id")
+	const unsupportedMode = "pause mode is no longer supported; use grace_seconds or immediate"
+	query := r.URL.Query()
+	if query.Has("mode") {
+		writeJSONError(w, http.StatusBadRequest, unsupportedMode)
+		return
+	}
+
+	var body struct {
+		Reason       string `json:"reason"`
+		GraceSeconds *int   `json:"grace_seconds"`
+		Immediate    bool   `json:"immediate"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		decoder := json.NewDecoder(r.Body)
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			message := fmt.Sprintf("invalid json body: %v", err)
+			if strings.Contains(err.Error(), `unknown field "mode"`) {
+				message = unsupportedMode
+			}
+			writeJSONError(w, http.StatusBadRequest, message)
+			return
+		}
+	}
+
+	if query.Has("grace_seconds") {
+		raw := query.Get("grace_seconds")
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid grace_seconds %q", raw))
+			return
+		}
+		body.GraceSeconds = &parsed
+	}
+	if query.Has("immediate") {
+		raw := query.Get("immediate")
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid immediate %q", raw))
+			return
+		}
+		body.Immediate = parsed
+	}
+	if body.GraceSeconds != nil && *body.GraceSeconds <= 0 {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid grace_seconds %d (must be > 0)", *body.GraceSeconds))
+		return
+	}
+	if body.Immediate && body.GraceSeconds != nil {
+		writeJSONError(w, http.StatusBadRequest, "immediate and grace_seconds are mutually exclusive")
+		return
+	}
+
+	resp, err := s.cfg.Backend.PauseRun(r.Context(), runID, &run.PauseRunReq{
+		Reason:       body.Reason,
+		GraceSeconds: body.GraceSeconds,
+		Immediate:    body.Immediate,
+	})
+	if err != nil {
+		decodeRunBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleResumeRun(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "run_id")
+	resp, err := s.cfg.Backend.ResumeRun(r.Context(), runID)
+	if err != nil {
+		decodeRunBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "run_id")
+	noWait := false
+	if raw := strings.TrimSpace(r.URL.Query().Get("no_wait")); raw != "" {
+		parsed, perr := strconv.ParseBool(raw)
+		if perr != nil {
+			writeJSONError(w, http.StatusBadRequest, "no_wait must be a boolean")
+			return
+		}
+		noWait = parsed
+	}
+	resp, err := s.cfg.Backend.DeleteRun(r.Context(), runID, noWait)
+	if err != nil {
+		decodeRunBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func decodeNodeIDParam(r *http.Request) string {
+	raw := chi.URLParam(r, "node_id")
+	if unescaped, err := url.PathUnescape(raw); err == nil {
+		return unescaped
+	}
+	return raw
+}
+
+func findNodeSummary(st *run.GetRunStateResp, nodeAddr string) *run.NodeRunSummary {
+	if st == nil {
+		return nil
+	}
+	for i := range st.Nodes {
+		if st.Nodes[i].CanonicalAddress == nodeAddr || st.Nodes[i].Address == nodeAddr {
+			cp := st.Nodes[i]
+			return &cp
+		}
+	}
+	return nil
+}
+
+// getRunStateWithRetryOnMiss reads the run projection and, when pred rejects it, invalidates the
+// backend cache and re-reads exactly once. Without the retry a PubSub delivery that lags a
+// just-expanded node or freshly published artifact surfaces as a false 404.
+func (s *Server) getRunStateWithRetryOnMiss(ctx context.Context, runID string, pred func(*run.GetRunStateResp) bool) (*run.GetRunStateResp, error) {
+	st, err := s.cfg.Backend.GetRunState(ctx, runID)
+	if err != nil || st == nil || pred == nil || pred(st) {
+		return st, err
+	}
+	invalidator, ok := s.cfg.Backend.(RunCacheInvalidator)
+	if !ok {
+		return st, nil
+	}
+	invalidator.InvalidateRun(runID)
+	return s.cfg.Backend.GetRunState(ctx, runID)
+}
+
+// afterStepOutputIsSensitive reports whether a persisted after-step output carries
+// golden.SensitiveMark at the top level or on any nested path.
+func afterStepOutputIsSensitive(w *run.WireValue, val cty.Value) bool {
+	if w == nil {
+		return false
+	}
+	if w.Sensitive || w.HasMarks || len(w.SensitivePaths) > 0 {
+		return true
+	}
+	return val != cty.NilVal && val.HasMarkDeep(golden.SensitiveMark)
+}
+
+// formatAfterSteps projects the authoritative RunActor after-chain snapshot into the REST view,
+// preserving persisted order (sorted by Index) and masking sensitive output unless reveal is set.
+func formatAfterSteps(steps []run.AfterStepRecord, reveal bool) []AfterStepView {
+	if len(steps) == 0 {
+		return nil
+	}
+	ordered := make([]run.AfterStepRecord, len(steps))
+	copy(ordered, steps)
+	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].Index < ordered[j].Index })
+
+	views := make([]AfterStepView, 0, len(ordered))
+	for _, step := range ordered {
+		view := AfterStepView{
+			Index:         step.Index,
+			Address:       step.Address,
+			Kind:          step.Kind,
+			Status:        step.Status,
+			UpdatedURL:    step.UpdatedURL,
+			UpdatedBranch: step.UpdatedBranch,
+			UpdatedSHA:    step.UpdatedSHA,
+			ErrorMessage:  step.ErrorMessage,
+		}
+		if step.Output != nil {
+			val, err := step.Output.DecodeWireValue()
+			switch {
+			case err != nil, step.Output.Unknown, val == cty.NilVal, !val.IsKnown():
+				// Absent/undecodable output is omitted; one bad step must not fail the request.
+			case afterStepOutputIsSensitive(step.Output, val) && !reveal:
+				view.Output = sensitiveMaskLiteral
+				view.OutputMasked = true
+			default:
+				if rendered, renderErr := renderCtyValue(val, reveal); renderErr == nil {
+					view.Output = rendered
+				}
+			}
+		}
+		views = append(views, view)
+	}
+	return views
+}
+
+// sanitizeSummaryAfterSteps removes sensitive step outputs embedded in the node summary so the
+// plaintext never appears anywhere in the response body. The summary shape stays unchanged.
+func sanitizeSummaryAfterSteps(steps []run.AfterStepRecord, reveal bool) []run.AfterStepRecord {
+	if len(steps) == 0 || reveal {
+		return steps
+	}
+	out := make([]run.AfterStepRecord, len(steps))
+	copy(out, steps)
+	masked, err := run.EncodeWireValue(cty.StringVal(sensitiveMaskLiteral))
+	if err != nil {
+		return out
+	}
+	for i := range out {
+		if out[i].Output == nil {
+			continue
+		}
+		val, decErr := out[i].Output.DecodeWireValue()
+		switch {
+		case decErr != nil:
+			out[i].Output = nil
+		case afterStepOutputIsSensitive(out[i].Output, val):
+			cp := masked
+			out[i].Output = &cp
+		}
+	}
+	return out
+}
+
+func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "run_id")
+	nodeAddr := decodeNodeIDParam(r)
+
+	runState, err := s.getRunStateWithRetryOnMiss(r.Context(), runID, func(st *run.GetRunStateResp) bool {
+		return findNodeSummary(st, nodeAddr) != nil
+	})
+	if err != nil {
+		decodeRunBackendError(w, err)
+		return
+	}
+	sum := findNodeSummary(runState, nodeAddr)
+	if sum == nil {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("node %q not found in run %q", nodeAddr, runID))
+		return
+	}
+	canonical := sum.CanonicalAddress
+	if canonical == "" {
+		canonical = nodeAddr
+	}
+	reveal := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("reveal_sensitive")), "true")
+	// `projection=board` is the conversation-refresh view: it carries the actor-owned chat state
+	// only, so it never opens the current epoch's log archive.
+	boardOnly := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("projection")), "board")
+	summary := sum
+	if len(sum.AfterSteps) > 0 {
+		sanitized := *sum
+		sanitized.AfterSteps = sanitizeSummaryAfterSteps(sum.AfterSteps, reveal)
+		summary = &sanitized
+	}
+
+	detail := NodeDetailResponse{
+		RunID:        runID,
+		NodeAddr:     canonical,
+		Summary:      summary,
+		CurrentEpoch: sum.CurrentEpoch,
+		Status:       sum.Status,
+		LastError:    sum.ErrorMessage,
+		Artifacts:    sum.Artifacts,
+		AfterSteps:   formatAfterSteps(sum.AfterSteps, reveal),
+	}
+
+	if ns, nErr := s.cfg.Backend.GetNodeState(r.Context(), runID, canonical); nErr == nil && ns != nil {
+		detail.Conversation = ns.Conversation
+		detail.PendingUnrepliedHumanCount = ns.PendingUnrepliedHumanCount
+		if sum.Kind == "worker" {
+			detail.CurrentEpoch = ns.CurrentEpoch
+			detail.Status = ns.Status
+			detail.ManualPaused = ns.ManualPaused
+			detail.WorkerProcessID = ns.WorkerProcessID
+			detail.WorkerAppID = ns.WorkerAppID
+			if ns.LastError != "" {
+				detail.LastError = ns.LastError
+			}
+			detail.Checkpoints = ns.Checkpoints
+			detail.PendingInterjections = ns.PendingInterjections
+			detail.InterjectionLog = ns.InterjectionLog
+			detail.DecisionCards = ns.DecisionCards
+			detail.Outcome = ns.Outcome
+			detail.WorkerSession = sessionDetailFromSummary(ns.WorkerSession)
+			detail.QCSession = sessionDetailFromSummary(ns.QCSession)
+			detail.WorkerConfig = ns.WorkerConfig
+			if digest := s.sessionRuntimeDigest(r.Context(), runID, canonical, detail.CurrentEpoch, boardOnly); digest != nil {
+				detail.ActivePhase = SessionPhase(digest.activePhase)
+				applySessionRuntime(detail.WorkerSession, "worker", digest)
+				applySessionRuntime(detail.QCSession, "qc", digest)
+			}
+			if len(detail.Artifacts) == 0 && ns.Outcome != nil {
+				detail.Artifacts = ns.Outcome.Artifacts
+			}
+		}
+	}
+
+	// An undispatched node has no authoritative DispatchSpec yet, so the control plane projects the
+	// compiled plan instead. The board projection stays archive-free: it is refreshed by the chat
+	// poller and must never touch blob storage.
+	if detail.WorkerConfig == nil && !boardOnly && (sum.Kind == "worker" || sum.ParentDynamicAddr != "") {
+		if projected, workerSession, qcSession := s.resolveStaticWorkerConfig(r.Context(), runState, sum, canonical); projected != nil {
+			detail.WorkerConfig = projected
+			if detail.WorkerSession == nil {
+				detail.WorkerSession = workerSession
+			}
+			if detail.QCSession == nil {
+				detail.QCSession = qcSession
+			}
+		}
+	}
+
+	// RunActor-owned trap gates (merge hosts, closed-PR workers) are parked on the run, so they are
+	// projected into the node view here; the lookup is scoped to this node and never scans the run.
+	detail.DecisionCards = mergeDecisionCards(
+		detail.DecisionCards,
+		s.runOwnedTrapCards(r.Context(), runID, canonical),
+	)
+
+	writeJSON(w, http.StatusOK, detail)
+}
+
+// runOwnedTrapCards returns the RunActor-owned trap cards parked for one host. Failures are
+// swallowed: the node projection must still render when the run trap view is unavailable.
+// sessionRuntimeDigest skips the archive read entirely for the board-only projection.
+func (s *Server) sessionRuntimeDigest(ctx context.Context, runID, nodeAddr string, epoch uint64, skip bool) *runtimeDigest {
+	if skip {
+		return nil
+	}
+	return s.readSessionRuntime(ctx, runID, nodeAddr, epoch)
+}
+
+// pendingRunOwnedTrap reports the pending RunActor-owned trap gate of one host, if any.
+func (s *Server) pendingRunOwnedTrap(ctx context.Context, runID, nodeAddr string) (node.DecisionCard, bool) {
+	for _, card := range s.runOwnedTrapCards(ctx, runID, nodeAddr) {
+		if card.Status != node.DecisionStatusPending {
+			continue
+		}
+		if card.Kind != node.DecisionKindTrapHuman && card.Kind != node.DecisionKindTrapPRClosed {
+			continue
+		}
+		return card, true
+	}
+	return node.DecisionCard{}, false
+}
+
+func (s *Server) runOwnedTrapCards(ctx context.Context, runID, nodeAddr string) []node.DecisionCard {
+	resp, err := s.cfg.Backend.ListNodeTrapDecisions(ctx, runID, nodeAddr)
+	if err != nil || resp == nil {
+		return nil
+	}
+	return resp.Decisions
+}
+
+// mergeDecisionCards unions two card projections by CardID, keeping the first occurrence.
+func mergeDecisionCards(existing, extra []node.DecisionCard) []node.DecisionCard {
+	if len(extra) == 0 {
+		return existing
+	}
+	seen := make(map[string]struct{}, len(existing)+len(extra))
+	out := make([]node.DecisionCard, 0, len(existing)+len(extra))
+	for _, card := range existing {
+		seen[card.CardID] = struct{}{}
+		out = append(out, card)
+	}
+	for _, card := range extra {
+		if _, dup := seen[card.CardID]; dup {
+			continue
+		}
+		seen[card.CardID] = struct{}{}
+		out = append(out, card)
+	}
+	return out
+}
+
+// normalizeNDJSONShard appends a trailing newline when a shard does not end with one, so
+// concatenated shards can never fuse two JSON documents into an invalid line.
+func normalizeNDJSONShard(shard []byte) []byte {
+	if len(shard) == 0 || shard[len(shard)-1] == '\n' {
+		return shard
+	}
+	out := make([]byte, len(shard)+1)
+	copy(out, shard)
+	out[len(shard)] = '\n'
+	return out
+}
+
+// splitNDJSONLines splits a shard into its records. It reuses normalizeNDJSONShard so a shard
+// that lacks a trailing newline can never merge its last record with the next shard's first.
+func splitNDJSONLines(shard []byte) []string {
+	var lines []string
+	for _, line := range strings.Split(string(normalizeNDJSONShard(shard)), "\n") {
+		if line == "" {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+// ndjsonShardWriter streams shards to the client while keeping one record per line across
+// shard boundaries, without buffering more than a single copy chunk.
+type ndjsonShardWriter struct {
+	w        io.Writer
+	lastByte byte
+	wrote    bool
+}
+
+func (n *ndjsonShardWriter) Write(p []byte) (int, error) {
+	written, err := n.w.Write(p)
+	if written > 0 {
+		n.lastByte = p[written-1]
+		n.wrote = true
+	}
+	return written, err
+}
+
+// beginShard terminates a previous shard that did not end with a newline.
+func (n *ndjsonShardWriter) beginShard() error {
+	if !n.wrote || n.lastByte == '\n' {
+		return nil
+	}
+	if _, err := n.w.Write([]byte("\n")); err != nil {
+		return err
+	}
+	n.lastByte = '\n'
+	return nil
+}
+
+func (n *ndjsonShardWriter) finish() error {
+	if !n.wrote || n.lastByte == '\n' {
+		return nil
+	}
+	_, err := n.w.Write([]byte("\n"))
+	return err
+}
+
+func (s *Server) openNodeLogShard(ctx context.Context, runID, nodeAddr string, epoch uint64) (io.ReadCloser, error) {
+	rc, _, err := s.cfg.BlobStore.Get(ctx, daemon.NodeLogBlobKey(runID, nodeAddr, epoch), "")
+	if err != nil {
+		return nil, err
+	}
+	return rc, nil
+}
+
+func (s *Server) readNodeLogShard(ctx context.Context, runID, nodeAddr string, epoch uint64) ([]byte, error) {
+	rc, err := s.openNodeLogShard(ctx, runID, nodeAddr, epoch)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rc.Close() }()
+	return io.ReadAll(rc)
+}
+
+// tailNodeLogShard returns the newest maxRecords records of one shard, the total number of records
+// it holds, and whether any retained record exceeded the per-record ceiling. The shard is streamed
+// through a reusable chunk buffer, so the read costs memory proportional to the window rather than
+// to the shard, and no single record can break that bound.
+func (s *Server) tailNodeLogShard(ctx context.Context, runID, nodeAddr string, epoch uint64, maxRecords int) ([]string, int, bool, error) {
+	rc, err := s.openNodeLogShard(ctx, runID, nodeAddr, epoch)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer func() { _ = rc.Close() }()
+	return tailRecordWindow(rc, maxRecords)
+}
+
+func writeNodeLogHeaders(w http.ResponseWriter, truncated bool) {
+	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if truncated {
+		w.Header().Set("X-Sofa-Logs-Truncated", "true")
+	}
+}
+
+func writeNodeLogs(w http.ResponseWriter, body []byte, truncated bool) {
+	writeNodeLogHeaders(w, truncated)
+	w.WriteHeader(http.StatusOK)
+	if len(body) > 0 {
+		_, _ = w.Write(body)
+	}
+}
+
+func (s *Server) handleGetNodeLogs(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.BlobStore == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "blob store unavailable")
+		return
+	}
+	runID := chi.URLParam(r, "run_id")
+	nodeAddr := decodeNodeIDParam(r)
+
+	runState, err := s.cfg.Backend.GetRunState(r.Context(), runID)
+	if err != nil {
+		decodeRunBackendError(w, err)
+		return
+	}
+	sum := findNodeSummary(runState, nodeAddr)
+	if sum == nil {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("node %q not found in run %q", nodeAddr, runID))
+		return
+	}
+	canonical := sum.CanonicalAddress
+	if canonical == "" {
+		canonical = nodeAddr
+	}
+	currentEpoch := sum.CurrentEpoch
+	if ns, nErr := s.cfg.Backend.GetNodeState(r.Context(), runID, canonical); nErr == nil && ns != nil && ns.CurrentEpoch > 0 {
+		currentEpoch = ns.CurrentEpoch
+	}
+	if currentEpoch == 0 {
+		currentEpoch = 1
+	}
+
+	// Explicit ?epoch= keeps single-shard semantics (404 for an unarchived shard).
+	if rawEpoch := strings.TrimSpace(r.URL.Query().Get("epoch")); rawEpoch != "" {
+		epoch, parseErr := strconv.ParseUint(rawEpoch, 10, 64)
+		if parseErr != nil || epoch == 0 {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid epoch %q", rawEpoch))
+			return
+		}
+		body, readErr := s.readNodeLogShard(r.Context(), runID, canonical, epoch)
+		if readErr != nil {
+			if errors.Is(readErr, blob.ErrNotFound) {
+				writeJSONError(w, http.StatusNotFound, fmt.Sprintf("logs not found for %s epoch %d", canonical, epoch))
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, readErr.Error())
+			return
+		}
+		writeNodeLogs(w, normalizeNDJSONShard(body), false)
+		return
+	}
+
+	tailLines := 0
+	// A *supplied* tail_lines is validated even when its value is empty: an empty or
+	// whitespace-only window is an invalid request, not an omitted parameter.
+	if q := r.URL.Query(); q.Has("tail_lines") {
+		rawTail := strings.TrimSpace(q.Get("tail_lines"))
+		parsed, parseErr := strconv.Atoi(rawTail)
+		// tail_lines scopes the response to a strictly positive newest-lines window; zero would
+		// silently select the unwindowed path, so it is rejected like any other invalid value.
+		if parseErr != nil || parsed <= 0 {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid tail_lines %q", rawTail))
+			return
+		}
+		tailLines = parsed
+	}
+
+	// Seamless cross-epoch view: unarchived shards are skipped, never surfaced as 404.
+	if tailLines > 0 {
+		s.writeNodeLogTail(r.Context(), w, runID, canonical, currentEpoch, tailLines)
+		return
+	}
+	s.streamNodeLogs(r.Context(), w, runID, canonical, currentEpoch)
+}
+
+// streamNodeLogs delivers the seamless cross-epoch NDJSON view shard by shard in ascending epoch
+// order so that the first record reaches the client without buffering the whole history.
+func (s *Server) streamNodeLogs(ctx context.Context, w http.ResponseWriter, runID, nodeAddr string, currentEpoch uint64) {
+	stream := &ndjsonShardWriter{w: w}
+	headersSent := false
+	buf := make([]byte, 32*1024)
+	for epoch := uint64(1); epoch <= currentEpoch; epoch++ {
+		rc, openErr := s.openNodeLogShard(ctx, runID, nodeAddr, epoch)
+		if openErr != nil {
+			if errors.Is(openErr, blob.ErrNotFound) {
+				continue
+			}
+			if !headersSent {
+				writeJSONError(w, http.StatusInternalServerError, openErr.Error())
+			}
+			// Once the 200 and the first records are on the wire the status is already
+			// committed; stop rather than emit a second, invalid response.
+			return
+		}
+		if !headersSent {
+			writeNodeLogHeaders(w, false)
+			w.WriteHeader(http.StatusOK)
+			headersSent = true
+		}
+		if beginErr := stream.beginShard(); beginErr != nil {
+			_ = rc.Close()
+			return
+		}
+		_, copyErr := io.CopyBuffer(stream, rc, buf)
+		_ = rc.Close()
+		if copyErr != nil {
+			return
+		}
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	}
+	if !headersSent {
+		writeNodeLogHeaders(w, false)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	_ = stream.finish()
+}
+
+// writeNodeLogTail emits the newest tailLines records. Shards are read newest-first and only the
+// window is retained, so memory is bounded by the records that actually exist rather than by the
+// archive size. The initial capacity is deliberately capped: `tail_lines` accepts any positive
+// value, and sizing the window from the request would allocate (or panic) before a single record
+// is read.
+func (s *Server) writeNodeLogTail(ctx context.Context, w http.ResponseWriter, runID, nodeAddr string, currentEpoch uint64, tailLines int) {
+	window, _, truncated, err := s.nodeLogTailWindow(ctx, runID, nodeAddr, currentEpoch, tailLines)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var body []byte
+	if len(window) > 0 {
+		body = []byte(strings.Join(window, "\n") + "\n")
+	}
+	writeNodeLogs(w, body, truncated)
+}
+
+// nodeLogTailWindow collects the newest tailLines records across epochs, newest-first, and reports
+// the newest epoch that actually contributed a read plus whether older records were dropped.
+func (s *Server) nodeLogTailWindow(ctx context.Context, runID, nodeAddr string, currentEpoch uint64, tailLines int) ([]string, uint64, bool, error) {
+	initialCapacity := tailLines
+	if initialCapacity > tailWindowInitialCapacity {
+		initialCapacity = tailWindowInitialCapacity
+	}
+	window := make([]string, 0, initialCapacity)
+	readRecords := 0
+	var newestReadEpoch uint64
+	stoppedEarly := false
+	clipped := false
+
+	for epoch := currentEpoch; epoch >= 1; epoch-- {
+		// The shard is streamed, never buffered: only the newest tailLines records survive the
+		// read, so a huge archive costs no more memory than a tiny one.
+		shardLines, shardRecords, shardClipped, readErr := s.tailNodeLogShard(ctx, runID, nodeAddr, epoch, tailLines)
+		if readErr != nil {
+			if errors.Is(readErr, blob.ErrNotFound) {
+				continue
+			}
+			return nil, 0, false, readErr
+		}
+		newestReadEpoch = epoch
+		readRecords += shardRecords
+		clipped = clipped || shardClipped
+		window = append(append(make([]string, 0, len(shardLines)+len(window)), shardLines...), window...)
+		if len(window) > tailLines {
+			window = window[len(window)-tailLines:]
+		}
+		if len(window) >= tailLines {
+			// Older epochs can only hold older records, so they need not be read at all.
+			stoppedEarly = epoch > 1
+			break
+		}
+	}
+
+	// Truncation is reported only when content really was dropped: either a read shard contained
+	// more records than the window holds, a retained record exceeded the per-record ceiling, or an
+	// older shard still holds records.
+	truncated := readRecords > len(window) || clipped
+	if !truncated && stoppedEarly {
+		truncated = s.hasNodeLogRecordsBefore(ctx, runID, nodeAddr, newestReadEpoch)
+	}
+	return window, newestReadEpoch, truncated, nil
+}
+
+// hasNodeLogRecordsBefore reports whether any archived shard strictly older than newestEpoch still
+// holds records. Metadata is enough when it is readable; when it is not, the shard itself is read so
+// truncation is only ever reported for a record that really exists.
+func (s *Server) hasNodeLogRecordsBefore(ctx context.Context, runID, nodeAddr string, newestEpoch uint64) bool {
+	for epoch := newestEpoch; epoch > 1; epoch-- {
+		older := epoch - 1
+		meta, statErr := s.cfg.BlobStore.Stat(ctx, daemon.NodeLogBlobKey(runID, nodeAddr, older))
+		if statErr == nil {
+			if meta.SizeBytes > 0 {
+				return true
+			}
+			continue
+		}
+		if errors.Is(statErr, blob.ErrNotFound) {
+			continue
+		}
+		// Metadata is unavailable, so an unarchived shard would otherwise be indistinguishable from
+		// an unreadable one. Read it: the header may only be set for omitted records. Only one
+		// record has to be retained to answer the question, so the shard is still streamed.
+		_, total, _, readErr := s.tailNodeLogShard(ctx, runID, nodeAddr, older, 1)
+		if readErr != nil {
+			continue
+		}
+		if total > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) handleRerunNode(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "run_id")
+	nodeAddr := decodeNodeIDParam(r)
+	var body struct {
+		Reason            string `json:"reason"`
+		ClearConversation bool   `json:"clear_conversation"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
+			return
+		}
+	}
+	resp, err := s.cfg.Backend.RerunNode(r.Context(), runID, &run.RerunNodeReq{
+		NodeAddr:          nodeAddr,
+		Reason:            body.Reason,
+		ClearConversation: body.ClearConversation,
+	})
+	if err != nil {
+		decodeRunBackendError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// matchesSentinel reports whether err carries sentinel, tolerating transports (Dapr gRPC) that
+// preserve only the message text of a remote Go error.
+func matchesSentinel(err error, msg string, sentinel error) bool {
+	return errors.Is(err, sentinel) || strings.Contains(msg, sentinel.Error())
+}
+
+// decodeBoardMessageError maps the NodeActor wake-matrix refusals onto REST contracts:
+// missing run/node is 404, and a fail-closed state/decision refusal is 409 Conflict.
+func decodeBoardMessageError(w http.ResponseWriter, err error) {
+	msg := err.Error()
+	switch {
+	case matchesSentinel(err, msg, run.ErrRunNotFound), matchesSentinel(err, msg, run.ErrNodeNotFound):
+		writeJSONError(w, http.StatusNotFound, err.Error())
+	case matchesSentinel(err, msg, session.ErrInvalidInterjectionTarget):
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+	case matchesSentinel(err, msg, node.ErrInvalidState),
+		matchesSentinel(err, msg, node.ErrInvalidDecision),
+		matchesSentinel(err, msg, node.ErrInvalidInput),
+		matchesSentinel(err, msg, run.ErrRunConflict):
+		writeJSONError(w, http.StatusConflict, err.Error())
+	default:
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+	}
+}
+
+func (s *Server) handleListBoardMessages(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "run_id")
+	nodeAddr := decodeNodeIDParam(r)
+
+	runState, err := s.cfg.Backend.GetRunState(r.Context(), runID)
+	if err != nil {
+		decodeRunBackendError(w, err)
+		return
+	}
+	sum := findNodeSummary(runState, nodeAddr)
+	if sum == nil {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("node %q not found in run %q", nodeAddr, runID))
+		return
+	}
+	canonical := sum.CanonicalAddress
+	if canonical == "" {
+		canonical = nodeAddr
+	}
+	ns, err := s.cfg.Backend.GetNodeState(r.Context(), runID, canonical)
+	if err != nil {
+		if matchesSentinel(err, err.Error(), run.ErrNodeNotFound) {
+			writeJSONError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		// The node exists in the run summary but its actor state is unreachable: the board
+		// projection cannot be rendered right now, which is a retryable 503 rather than a 500.
+		writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("node state unavailable: %v", err))
+		return
+	}
+	// conversation is a required array; a nil slice would serialize as JSON null.
+	conversation := ns.Conversation
+	if conversation == nil {
+		conversation = []session.ConversationEntry{}
+	}
+	writeJSON(w, http.StatusOK, BoardConversationResponse{
+		Conversation:               conversation,
+		PendingUnrepliedHumanCount: ns.PendingUnrepliedHumanCount,
+	})
+}
+
+func (s *Server) handlePostBoardMessage(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "run_id")
+	nodeAddr := decodeNodeIDParam(r)
+	var req node.EnqueueInterjectionReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
+		return
+	}
+	if strings.TrimSpace(req.Message) == "" {
+		writeJSONError(w, http.StatusBadRequest, "message is required")
+		return
+	}
+	target, err := session.NormalizeInterjectionTarget(req.Target)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Target = target
+
+	// Verify run & node exist before enqueueing on NodeActor.
+	runState, err := s.getRunStateWithRetryOnMiss(r.Context(), runID, func(st *run.GetRunStateResp) bool {
+		return findNodeSummary(st, nodeAddr) != nil
+	})
+	if err != nil {
+		decodeRunBackendError(w, err)
+		return
+	}
+	sum := findNodeSummary(runState, nodeAddr)
+	if sum == nil {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("node %q not found in run %q", nodeAddr, runID))
+		return
+	}
+
+	// RunPaused is derived server-side from RunState.ManualPaused; the client can never spoof it.
+	req.RunPaused = runState.ManualPaused
+
+	canonical := sum.CanonicalAddress
+	if canonical == "" {
+		canonical = nodeAddr
+	}
+	// A RunActor-owned trap gate (merge host, closed-PR worker) has no NodeActor card list, so the
+	// node actor would happily queue the message. Refuse here instead: the gate must be answered
+	// through the decision API before the node may be woken.
+	if card, ok := s.pendingRunOwnedTrap(r.Context(), runID, canonical); ok {
+		writeJSONError(w, http.StatusConflict, fmt.Sprintf(
+			"%s: node %s has a pending %s trap decision %s that must be answered before posting a board message",
+			node.ErrInvalidDecision.Error(), canonical, card.Kind, card.CardID))
+		return
+	}
+
+	resp, err := s.cfg.Backend.EnqueueInterjection(r.Context(), runID, canonical, &req)
+	if err != nil {
+		decodeBoardMessageError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// decisionFanOutLimit caps concurrent RunActor decision reads so a wide board never opens hundreds
+// of Dapr gRPC calls at once.
+const decisionFanOutLimit = 8
+
+// runStatusCanOwnPendingDecision reports whether a run may still park a pending decision card.
+// Terminal runs (SUCCEEDED/FAILED/DELETED) can only hold stale cards, so badge queries skip them.
+func runStatusCanOwnPendingDecision(status run.RunStatus) bool {
+	switch status {
+	case run.RunStatusRunning, run.RunStatusWaitingHuman, run.RunStatusPausing, run.RunStatusPaused:
+		return true
+	default:
+		return false
+	}
+}
+
+const (
+	decisionPriorityP0 = "P0"
+	decisionPriorityP1 = "P1"
+	decisionPriorityP2 = "P2"
+	// decisionBlockingSampleLimit bounds the number of downstream node addresses echoed per card.
+	decisionBlockingSampleLimit = 4
+	// decisionWidgetTicketPrefix namespaces widget tickets away from artifact preview tickets so the
+	// two scopes are cryptographically non-interchangeable.
+	decisionWidgetTicketPrefix = "decision-widget:"
+)
+
+// decisionCardView is the server-side read model shipped to the decision board. It embeds the frozen
+// 080a card and adds topology-derived triage fields the Actor state must never store.
+type decisionCardView struct {
+	node.DecisionCard
+	Namespace     string   `json:"namespace,omitempty"`
+	Priority      string   `json:"priority"`
+	BlockingCount int      `json:"blocking_count"`
+	BlockingNodes []string `json:"blocking_nodes,omitempty"`
+}
+
+// decisionTopology is the forward-adjacency graph of one Run, including the implicit
+// `dynamic_worker child -> parent` aggregation edge that makes a stalled shard's merge impact
+// visible.
+type decisionTopology struct {
+	byAddr         map[string]run.NodeRunSummary
+	dependents     map[string][]string
+	expandedParent map[string]bool
+}
+
+func buildDecisionTopology(st *run.GetRunStateResp) *decisionTopology {
+	top := &decisionTopology{
+		byAddr:         make(map[string]run.NodeRunSummary),
+		dependents:     make(map[string][]string),
+		expandedParent: make(map[string]bool),
+	}
+	if st == nil {
+		return top
+	}
+	for _, n := range st.Nodes {
+		addr := n.CanonicalAddress
+		if addr == "" {
+			addr = n.Address
+		}
+		if addr == "" {
+			continue
+		}
+		top.byAddr[addr] = n
+		if n.ParentDynamicAddr != "" {
+			// The parent placeholder is the only address declared consumers (such as merge hosts)
+			// depend on, so the aggregation edge is what makes a shard's blast radius transitive.
+			top.expandedParent[n.ParentDynamicAddr] = true
+			top.dependents[addr] = append(top.dependents[addr], n.ParentDynamicAddr)
+		}
+		for _, dep := range n.DependsOn {
+			top.dependents[dep] = append(top.dependents[dep], addr)
+		}
+	}
+	for addr := range top.dependents {
+		sort.Strings(top.dependents[addr])
+	}
+	return top
+}
+
+func isTrapDecisionKind(kind node.DecisionCardKind) bool {
+	return kind == node.DecisionKindTrapHuman || kind == node.DecisionKindTrapPRClosed
+}
+
+// mergeUpstreamSettled reports whether an upstream node can no longer hold the merge host open.
+func mergeUpstreamSettled(status node.NodeStatus) bool {
+	switch status {
+	case node.StatusSucceeded, node.StatusFailed, node.StatusFallbackTriggered:
+		return true
+	default:
+		return false
+	}
+}
+
+// decideBlastRadius BFS-walks downstream from start, counting real nodes that have not succeeded.
+// An expanded dynamic_worker placeholder is traversed but not counted, so a single stalled shard is
+// not double-counted through its own parent shell.
+func (t *decisionTopology) decideBlastRadius(start string) (int, []string, bool) {
+	if start == "" {
+		return 0, nil, false
+	}
+	visited := map[string]bool{start: true}
+	queue := []string{start}
+	blocking := make([]string, 0, 4)
+	count := 0
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, next := range t.dependents[cur] {
+			if visited[next] {
+				continue
+			}
+			visited[next] = true
+			if sum, ok := t.byAddr[next]; ok {
+				placeholder := sum.Kind == "dynamic_worker" && t.expandedParent[next]
+				if !placeholder && sum.Status != node.StatusSucceeded {
+					count++
+					blocking = append(blocking, next)
+				}
+			}
+			queue = append(queue, next)
+		}
+	}
+	soleBlocker := t.soleBlockerOfMerge(start, visited)
+	sort.Strings(blocking)
+	if len(blocking) > decisionBlockingSampleLimit {
+		blocking = blocking[:decisionBlockingSampleLimit]
+	}
+	return count, blocking, soleBlocker
+}
+
+// soleBlockerOfMerge reports whether a reachable merge host is parked only on this card's chain.
+func (t *decisionTopology) soleBlockerOfMerge(start string, visited map[string]bool) bool {
+	for addr := range visited {
+		if addr == start {
+			continue
+		}
+		sum, ok := t.byAddr[addr]
+		if !ok || sum.Kind != "merge" {
+			continue
+		}
+		chainBlocker := false
+		otherPending := false
+		for _, dep := range sum.DependsOn {
+			depSum, exists := t.byAddr[dep]
+			pending := !exists || !mergeUpstreamSettled(depSum.Status)
+			if visited[dep] && pending {
+				chainBlocker = true
+				continue
+			}
+			if pending {
+				otherPending = true
+				break
+			}
+		}
+		if chainBlocker && !otherPending {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *decisionTopology) priorityFor(card node.DecisionCard, blocking int, soleBlocker bool) string {
+	if isTrapDecisionKind(card.Kind) || soleBlocker || blocking >= 3 {
+		return decisionPriorityP0
+	}
+	if blocking >= 1 || card.Category == session.DecisionCategorySecurity ||
+		card.Category == session.DecisionCategoryArchitecture {
+		return decisionPriorityP1
+	}
+	return decisionPriorityP2
+}
+
+func (t *decisionTopology) view(card node.DecisionCard, st *run.GetRunStateResp, excludeWidgets bool) decisionCardView {
+	if card.Category == "" && isTrapDecisionKind(card.Kind) {
+		card.Category = session.DecisionCategoryReleaseGate
+	}
+	if card.WidgetHTML != "" {
+		card.HasWidget = true
+	}
+	// An offloaded widget must never ride the JSON board; the UI loads it through a ticket instead.
+	if excludeWidgets || card.WidgetBlobKey != "" {
+		card.WidgetHTML = ""
+	}
+	blockingCount, blockingNodes, soleBlocker := t.decideBlastRadius(card.NodeAddr)
+	namespace := ""
+	if st != nil {
+		namespace = st.Namespace
+	}
+	if namespace == "" {
+		namespace = run.DefaultNamespace
+	}
+	return decisionCardView{
+		DecisionCard:  card,
+		Namespace:     namespace,
+		Priority:      t.priorityFor(card, blockingCount, soleBlocker),
+		BlockingCount: blockingCount,
+		BlockingNodes: blockingNodes,
+	}
+}
+
+func decisionPriorityRank(priority string) int {
+	switch priority {
+	case decisionPriorityP0:
+		return 0
+	case decisionPriorityP1:
+		return 1
+	default:
+		return 2
+	}
+}
+
+func decisionCardMatchesFilters(view decisionCardView, namespace string, category session.DecisionCategory, tag, priority, status string) bool {
+	if status != "" && view.Status != node.DecisionCardStatus(status) {
+		return false
+	}
+	if namespace != "" && view.Namespace != namespace {
+		return false
+	}
+	if category != "" && view.Category != category {
+		return false
+	}
+	if priority != "" && view.Priority != priority {
+		return false
+	}
+	if tag != "" {
+		found := false
+		for _, candidate := range view.Tags {
+			if strings.EqualFold(candidate, tag) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func queryAlias(q url.Values, primary, alias string) string {
+	if v := strings.TrimSpace(q.Get(primary)); v != "" {
+		return v
+	}
+	return strings.TrimSpace(q.Get(alias))
+}
+
+// decisionQuery is the transport-neutral form of a decision-list read, shared by the REST handler
+// and the MCP read-only tools.
+type decisionQuery struct {
+	RunID          string
+	Status         node.DecisionCardStatus
+	Namespace      string
+	Category       session.DecisionCategory
+	Tag            string
+	Priority       string
+	ExcludeWidgets bool
+}
+
+func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	countOnly := strings.EqualFold(strings.TrimSpace(q.Get("count_only")), "true")
+	query := decisionQuery{
+		RunID:          queryAlias(q, "run_id", "run"),
+		Status:         node.DecisionCardStatus(strings.ToUpper(strings.TrimSpace(q.Get("status")))),
+		Namespace:      strings.TrimSpace(q.Get("namespace")),
+		Category:       session.DecisionCategory(strings.TrimSpace(q.Get("category"))),
+		Tag:            strings.TrimSpace(q.Get("tag")),
+		Priority:       strings.ToUpper(strings.TrimSpace(q.Get("priority"))),
+		ExcludeWidgets: strings.EqualFold(strings.TrimSpace(q.Get("exclude_widgets")), "true"),
+	}
+
+	views, fanOutErr := s.buildDecisionViews(r.Context(), query)
+	if fanOutErr != nil {
+		// A run-scoped read keeps its 404/500 disambiguation; an unscoped sweep has no single run
+		// to blame, so it must still surface the backend failure instead of masquerading as an
+		// empty result set.
+		if query.RunID != "" {
+			decodeRunBackendError(w, fanOutErr)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, fanOutErr.Error())
+		return
+	}
+	if countOnly {
+		writeJSON(w, http.StatusOK, map[string]any{"count": len(views)})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"decisions": views})
+}
+
+// buildDecisionViews fans out over the runs that can own a matching card and returns the
+// deterministically sorted, blast-radius enriched decision views.
+func (s *Server) buildDecisionViews(ctx context.Context, query decisionQuery) ([]decisionCardView, error) {
+	runIDFilter := query.RunID
+	statusFilter := query.Status
+	namespaceFilter := query.Namespace
+	categoryFilter := query.Category
+	tagFilter := query.Tag
+	priorityFilter := query.Priority
+	excludeWidgets := query.ExcludeWidgets
+
+	var runIDs []string
+	if runIDFilter != "" {
+		runIDs = []string{runIDFilter}
+	} else {
+		listResp, err := s.cfg.Backend.ListRuns(ctx, &run.ListRunsReq{})
+		if err != nil {
+			return nil, err
+		}
+		// A pending-badge query only cares about runs that can still own a pending card, so skip
+		// terminal runs before fanning out. Every other status filter keeps the full run sweep.
+		pruneInactive := statusFilter == node.DecisionStatusPending
+		if listResp != nil {
+			for _, rs := range listResp.Runs {
+				if rs.Status == run.RunStatusDeleted {
+					continue
+				}
+				if pruneInactive && !runStatusCanOwnPendingDecision(rs.Status) {
+					continue
+				}
+				runIDs = append(runIDs, rs.RunID)
+			}
+		}
+	}
+
+	var (
+		mu        sync.Mutex
+		scopedErr error
+		// Each slot is filled by the goroutine that owns that run, so fan-out completion order can
+		// never leak into the response; the final deterministic sort happens after the barrier.
+		perRun = make([][]decisionCardView, len(runIDs))
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(decisionFanOutLimit)
+	for i, rid := range runIDs {
+		i, rid := i, rid
+		g.Go(func() error {
+			resp, err := s.cfg.Backend.ListDecisions(gctx, rid, &run.ListDecisionsReq{Status: statusFilter})
+			if err != nil {
+				if runIDFilter != "" {
+					mu.Lock()
+					scopedErr = err
+					mu.Unlock()
+				}
+				return nil
+			}
+			if resp == nil {
+				return nil
+			}
+			// Exactly one run-state read per run keeps blast-radius enrichment at O(runs + nodes)
+			// instead of an N+1 `GetNodeState` sweep per card.
+			st, stateErr := s.cfg.Backend.GetRunState(gctx, rid)
+			if stateErr != nil {
+				if runIDFilter != "" {
+					// Blast radius is derived entirely from the run topology, so a run-scoped read
+					// that cannot be enriched must fail the request instead of emitting cards with
+					// bogus "default" namespace and P2 priority.
+					mu.Lock()
+					if scopedErr == nil {
+						scopedErr = stateErr
+					}
+					mu.Unlock()
+					return nil
+				}
+				st = nil
+			}
+			top := buildDecisionTopology(st)
+			cards := make([]decisionCardView, 0, len(resp.Decisions))
+			for _, card := range resp.Decisions {
+				if statusFilter != "" && card.Status != statusFilter {
+					continue
+				}
+				view := top.view(card, st, excludeWidgets)
+				if !decisionCardMatchesFilters(view, namespaceFilter, categoryFilter, tagFilter, priorityFilter, "") {
+					continue
+				}
+				cards = append(cards, view)
+			}
+			perRun[i] = cards
+			return nil
+		})
+	}
+	_ = g.Wait()
+
+	views := make([]decisionCardView, 0)
+	for i := range perRun {
+		views = append(views, perRun[i]...)
+	}
+	sort.SliceStable(views, func(i, j int) bool {
+		li, lj := decisionPriorityRank(views[i].Priority), decisionPriorityRank(views[j].Priority)
+		if li != lj {
+			return li < lj
+		}
+		if views[i].BlockingCount != views[j].BlockingCount {
+			return views[i].BlockingCount > views[j].BlockingCount
+		}
+		if !views[i].CreatedAt.Equal(views[j].CreatedAt) {
+			return views[i].CreatedAt.Before(views[j].CreatedAt)
+		}
+		return views[i].CardID < views[j].CardID
+	})
+
+	mu.Lock()
+	fanOutErr := scopedErr
+	mu.Unlock()
+	if runIDFilter != "" && fanOutErr != nil {
+		return nil, fanOutErr
+	}
+	return views, nil
+}
+
+func (s *Server) handleRespondDecision(w http.ResponseWriter, r *http.Request) {
+	cardID := chi.URLParam(r, "id")
+	var body struct {
+		RunID          string                         `json:"run_id,omitempty"`
+		NodeAddr       string                         `json:"node_addr,omitempty"`
+		SelectedOption string                         `json:"selected_option,omitempty"`
+		AnswerText     string                         `json:"answer_text,omitempty"`
+		Answers        map[string]node.DecisionAnswer `json:"answers,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
+		return
+	}
+
+	runID := strings.TrimSpace(body.RunID)
+	nodeAddr := strings.TrimSpace(body.NodeAddr)
+	if runID == "" || nodeAddr == "" {
+		foundRun, foundNode, found, err := s.locateDecisionOwner(r.Context(), cardID)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if !found {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q not found", cardID))
+			return
+		}
+		runID = foundRun
+		nodeAddr = foundNode
+	}
+
+	resolution, err := s.RespondDecision(r.Context(), RespondDecisionRequest{
+		RunID:          runID,
+		NodeAddr:       nodeAddr,
+		CardID:         cardID,
+		SelectedOption: body.SelectedOption,
+		AnswerText:     body.AnswerText,
+		Answers:        body.Answers,
+	})
+	if err != nil {
+		writeDecisionResponseError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resolution.Payload)
+}
+
+// writeDecisionResponseError maps a decision write failure onto its REST status.
+func writeDecisionResponseError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, node.ErrInvalidDecision):
+		switch {
+		case invalidDecisionIsNotFound(err):
+			writeJSONError(w, http.StatusNotFound, err.Error())
+		case invalidDecisionIsValidation(err):
+			// Malformed or unsatisfiable answers are the caller's fault, not a conflict with
+			// concurrent state, so they must surface as 400 rather than 409.
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		default:
+			writeJSONError(w, http.StatusConflict, err.Error())
+		}
+	case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound):
+		writeJSONError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, run.ErrRunConflict):
+		writeJSONError(w, http.StatusConflict, err.Error())
+	default:
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+	}
+}
+
+// DecisionTarget identifies which Actor owns the card that a decision answer addressed.
+type DecisionTarget string
+
+const (
+	// DecisionTargetNode is a card parked on a NodeActor.
+	DecisionTargetNode DecisionTarget = "node"
+	// DecisionTargetRunTrap is a card owned by the RunActor (merge hosts and closed-PR workers).
+	DecisionTargetRunTrap DecisionTarget = "run_trap"
+)
+
+// RespondDecisionRequest is the transport-neutral decision answer shape shared by the REST handler
+// and (in slice 117) the MCP tool surface.
+type RespondDecisionRequest struct {
+	RunID          string
+	NodeAddr       string
+	CardID         string
+	SelectedOption string
+	AnswerText     string
+	Answers        map[string]node.DecisionAnswer
+	// Source is the trusted caller provenance forwarded to the owning Actor.
+	Source session.CallerSource
+}
+
+// DecisionResolution reports which Actor resolved the card and the payload to project back.
+type DecisionResolution struct {
+	RunID    string
+	NodeAddr string
+	Target   DecisionTarget
+	Payload  any
+}
+
+// RespondDecision routes one human answer to the Actor that actually owns the card. Trap cards
+// parked on a merge host have no NodeActor, so probing the RunActor's trap projection first is what
+// keeps the REST decision center and the MCP tool surface from mis-routing a merge gate.
+func (s *Server) RespondDecision(ctx context.Context, req RespondDecisionRequest) (*DecisionResolution, error) {
+	runID := strings.TrimSpace(req.RunID)
+	nodeAddr := strings.TrimSpace(req.NodeAddr)
+	cardID := strings.TrimSpace(req.CardID)
+	if runID == "" || nodeAddr == "" || cardID == "" {
+		return nil, fmt.Errorf("%w: run_id, node_addr and card_id are required", node.ErrInvalidDecision)
+	}
+
+	if s.runTrapOwnsCard(ctx, runID, nodeAddr, cardID) {
+		resp, err := s.cfg.Backend.SubmitTrapDecision(ctx, runID, &run.SubmitTrapDecisionReq{
+			CardID:         cardID,
+			SelectedOption: req.SelectedOption,
+			AnswerText:     req.AnswerText,
+			Source:         req.Source.Normalize(),
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &DecisionResolution{RunID: runID, NodeAddr: nodeAddr, Target: DecisionTargetRunTrap, Payload: resp}, nil
+	}
+
+	runPaused := false
+	if st, err := s.cfg.Backend.GetRunState(ctx, runID); err == nil && st != nil {
+		runPaused = st.ManualPaused || st.Status == run.RunStatusPaused || st.Status == run.RunStatusPausing
+	}
+	resp, err := s.cfg.Backend.SubmitDecision(ctx, runID, nodeAddr, &node.SubmitDecisionReq{
+		CardID:         cardID,
+		SelectedOption: req.SelectedOption,
+		AnswerText:     req.AnswerText,
+		Answers:        req.Answers,
+		RunPaused:      runPaused,
+		Source:         req.Source.Normalize(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &DecisionResolution{RunID: runID, NodeAddr: nodeAddr, Target: DecisionTargetNode, Payload: resp}, nil
+}
+
+// runTrapOwnsCard reports whether cardID is one of the RunActor-owned trap cards parked for host.
+// A lookup failure is treated as "not a trap card": the node path re-surfaces the same error.
+func (s *Server) runTrapOwnsCard(ctx context.Context, runID, nodeAddr, cardID string) bool {
+	resp, err := s.cfg.Backend.ListNodeTrapDecisions(ctx, runID, nodeAddr)
+	if err != nil || resp == nil {
+		return false
+	}
+	for _, card := range resp.Decisions {
+		if card.CardID == cardID {
+			return true
+		}
+	}
+	return false
+}
+
+func invalidDecisionIsNotFound(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") || strings.Contains(msg, "unknown card")
+}
+
+func invalidDecisionIsValidation(err error) bool {
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"exceeds",
+		"unknown question",
+		"not declared",
+		"not a declared",
+		"single-select",
+		"single select",
+		"single",
+		"required",
+		"cannot both",
+		"too large",
+		"byte limit",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) locateDecisionOwner(ctx context.Context, cardID string) (runID, nodeAddr string, found bool, err error) {
+	listResp, err := s.cfg.Backend.ListRuns(ctx, &run.ListRunsReq{})
+	if err != nil {
+		return "", "", false, err
+	}
+	if listResp == nil {
+		return "", "", false, nil
+	}
+	var fallbackRun, fallbackNode string
+	for _, rs := range listResp.Runs {
+		if rs.Status == run.RunStatusDeleted {
+			continue
+		}
+		decResp, dErr := s.cfg.Backend.ListDecisions(ctx, rs.RunID, nil)
+		if dErr != nil || decResp == nil {
+			continue
+		}
+		for _, c := range decResp.Decisions {
+			if c.CardID == cardID {
+				if c.Status == node.DecisionStatusPending {
+					return c.RunID, c.NodeAddr, true, nil
+				}
+				fallbackRun = c.RunID
+				fallbackNode = c.NodeAddr
+			}
+		}
+	}
+	if fallbackRun != "" {
+		return fallbackRun, fallbackNode, true, nil
+	}
+	return "", "", false, nil
+}
+
+// lookupDecisionCard resolves one card without sweeping every run. With a run and node address it
+// performs at most one `GetRunState` plus one `GetNodeState`, which keeps deep links O(1) even for
+// finished runs whose cards are no longer listed as pending.
+func (s *Server) lookupDecisionCard(ctx context.Context, cardID, runID, nodeAddr string) (*decisionCardView, bool, error) {
+	runID = strings.TrimSpace(runID)
+	nodeAddr = strings.TrimSpace(nodeAddr)
+	if runID == "" {
+		foundRun, foundNode, found, err := s.locateDecisionOwner(ctx, cardID)
+		if err != nil || !found {
+			return nil, false, err
+		}
+		return s.lookupDecisionCard(ctx, cardID, foundRun, foundNode)
+	}
+	st, stateErr := s.cfg.Backend.GetRunState(ctx, runID)
+	if stateErr != nil && stateErr != run.ErrRunNotFound {
+		return nil, false, stateErr
+	}
+	top := buildDecisionTopology(st)
+	if st != nil {
+		if card, ok := matchDecisionCard(st.TrapDecisions, cardID); ok {
+			view := top.view(card, st, false)
+			return &view, true, nil
+		}
+		if nodeAddr == "" {
+			decResp, err := s.cfg.Backend.ListDecisions(ctx, runID, nil)
+			if err != nil && !errors.Is(err, run.ErrRunNotFound) {
+				return nil, false, err
+			}
+			if decResp != nil {
+				if card, ok := matchDecisionCard(decResp.Decisions, cardID); ok {
+					view := top.view(card, st, false)
+					return &view, true, nil
+				}
+			}
+			return nil, false, nil
+		}
+	}
+	if nodeAddr != "" {
+		// The deep-link query may carry either an alias or the canonical address; always key the
+		// single node read on the canonical owner so aliases cannot 404 or read the wrong actor.
+		if st != nil {
+			summary := findNodeSummary(st, nodeAddr)
+			if summary == nil {
+				return nil, false, nil
+			}
+			if summary.CanonicalAddress != "" {
+				nodeAddr = summary.CanonicalAddress
+			}
+		}
+		nodeState, err := s.cfg.Backend.GetNodeState(ctx, runID, nodeAddr)
+		if err != nil {
+			if errors.Is(err, run.ErrNodeNotFound) || errors.Is(err, run.ErrRunNotFound) {
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+		if nodeState != nil {
+			if card, ok := matchDecisionCard(nodeState.DecisionCards, cardID); ok {
+				view := top.view(card, st, false)
+				return &view, true, nil
+			}
+		}
+	}
+	if st == nil {
+		return nil, false, nil
+	}
+	// The caller may not know the owning node, so fall back to a single run-scoped list read.
+	decResp, err := s.cfg.Backend.ListDecisions(ctx, runID, nil)
+	if err != nil {
+		if errors.Is(err, run.ErrRunNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if decResp != nil {
+		if card, ok := matchDecisionCard(decResp.Decisions, cardID); ok {
+			view := top.view(card, st, false)
+			return &view, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+func matchDecisionCard(cards []node.DecisionCard, cardID string) (node.DecisionCard, bool) {
+	for _, card := range cards {
+		if card.CardID == cardID {
+			return card, true
+		}
+	}
+	return node.DecisionCard{}, false
+}
+
+func (s *Server) handleGetDecision(w http.ResponseWriter, r *http.Request) {
+	cardID := chi.URLParam(r, "id")
+	q := r.URL.Query()
+	runID := queryAlias(q, "run_id", "run")
+	nodeAddr := queryAlias(q, "node_addr", "node")
+	excludeWidgets := strings.EqualFold(strings.TrimSpace(q.Get("exclude_widgets")), "true")
+
+	view, found, err := s.lookupDecisionCard(r.Context(), cardID, runID, nodeAddr)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found || view == nil {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q not found", cardID))
+		return
+	}
+	if excludeWidgets {
+		view.WidgetHTML = ""
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+// decisionWidgetCard resolves the card backing a widget request and reports whether an offloaded
+// blob exists for it.
+func (s *Server) decisionWidgetCard(ctx context.Context, cardID, runID, nodeAddr string) (*decisionCardView, bool, error) {
+	view, found, err := s.lookupDecisionCard(ctx, cardID, runID, nodeAddr)
+	if err != nil || !found || view == nil {
+		return nil, false, err
+	}
+	return view, true, nil
+}
+
+func (s *Server) handleMintDecisionWidgetTicket(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "run_id")
+	cardID := chi.URLParam(r, "card_id")
+	nodeAddr := queryAlias(r.URL.Query(), "node_addr", "node")
+
+	view, found, err := s.decisionWidgetCard(r.Context(), cardID, runID, nodeAddr)
+	if err != nil {
+		if err == run.ErrRunNotFound || err == run.ErrNodeNotFound {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q not found", cardID))
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q not found", cardID))
+		return
+	}
+	if !view.HasWidget && view.WidgetBlobKey == "" && view.WidgetHTML == "" {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q has no widget", cardID))
+		return
+	}
+	ticket, expiresAt, err := s.MintPreviewTicket(runID, decisionWidgetTicketPrefix+cardID, s.cfg.PreviewTicketTTL)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ticket":     ticket,
+		"expires_at": expiresAt.UTC().Format(time.RFC3339),
+	})
+}
+
+// handleDecisionWidgetContent serves agent-authored HTML under a hard zero-egress policy. The ticket
+// is the only credential accepted, and it is scoped to exactly (run_id, card_id).
+func (s *Server) handleDecisionWidgetContent(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "run_id")
+	cardID := chi.URLParam(r, "card_id")
+	ticket := strings.TrimSpace(r.URL.Query().Get("ticket"))
+	if ticket == "" {
+		writeJSONError(w, http.StatusUnauthorized, "widget ticket required")
+		return
+	}
+	if err := s.VerifyPreviewTicket(ticket, runID, decisionWidgetTicketPrefix+cardID); err != nil {
+		writeJSONError(w, http.StatusUnauthorized, "invalid widget ticket")
+		return
+	}
+
+	view, found, err := s.decisionWidgetCard(r.Context(), cardID, runID, "")
+	if err != nil {
+		if err == run.ErrRunNotFound || err == run.ErrNodeNotFound {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q not found", cardID))
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q not found", cardID))
+		return
+	}
+
+	html, err := s.decisionWidgetHTML(r.Context(), *view)
+	if err != nil {
+		if errors.Is(err, blob.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q widget content not found", cardID))
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	h := w.Header()
+	h.Set("Content-Security-Policy", ArtifactPreviewCSP)
+	h.Set("Origin-Agent-Cluster", "?1")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Cache-Control", "private, no-store")
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(html)
+}
+
+// decisionWidgetHTML returns the widget body, distinguishing "missing" (blob.ErrNotFound) from
+// genuine storage/transport faults so the caller can map them to 404 and 500 respectively.
+func (s *Server) decisionWidgetHTML(ctx context.Context, card decisionCardView) ([]byte, error) {
+	if card.WidgetBlobKey != "" {
+		if s.cfg.BlobStore == nil {
+			return nil, errors.New("decision widget blob store is not configured")
+		}
+		rc, _, err := s.cfg.BlobStore.Get(ctx, card.WidgetBlobKey, card.WidgetSHA256)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = rc.Close() }()
+		data, readErr := io.ReadAll(rc)
+		if readErr != nil {
+			return nil, readErr
+		}
+		return data, nil
+	}
+	if card.WidgetHTML == "" {
+		return nil, fmt.Errorf("decision widget content: %w", blob.ErrNotFound)
+	}
+	return []byte(card.WidgetHTML), nil
+}
+
+func parseConfigScope(scopeStr, nsStr string) (config.Scope, string, error) {
+	s := strings.ToLower(strings.TrimSpace(scopeStr))
+	ns := strings.TrimSpace(nsStr)
+	if s == "" {
+		if ns != "" {
+			return config.ScopeNamespace, config.NormalizeNamespace(ns), nil
+		}
+		return config.ScopeGlobal, "", nil
+	}
+	switch config.Scope(s) {
+	case config.ScopeGlobal:
+		if ns != "" {
+			return "", "", fmt.Errorf("%w: namespace must be empty for global scope", config.ErrInvalidScope)
+		}
+		return config.ScopeGlobal, "", nil
+	case config.ScopeNamespace:
+		return config.ScopeNamespace, config.NormalizeNamespace(ns), nil
+	default:
+		return "", "", fmt.Errorf("%w: unsupported scope %q (allowed: global, namespace)", config.ErrInvalidScope, scopeStr)
+	}
+}
+
+func (s *Server) handleListEnvs(w http.ResponseWriter, r *http.Request) {
+	s.handleListConfigKind(w, r, false)
+}
+
+func (s *Server) handleListSecrets(w http.ResponseWriter, r *http.Request) {
+	s.handleListConfigKind(w, r, true)
+}
+
+func (s *Server) handleListConfigKind(w http.ResponseWriter, r *http.Request, isSecret bool) {
+	scope, ns, err := parseConfigScope(r.URL.Query().Get("scope"), r.URL.Query().Get("namespace"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resp, err := s.cfg.Backend.ListConfig(r.Context(), &config.ListMetadataReq{
+		Scope:     scope,
+		Namespace: ns,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if isSecret {
+		secrets := []config.SecretMeta{}
+		if resp != nil && resp.Secrets != nil {
+			secrets = resp.Secrets
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"scope":     scope,
+			"namespace": ns,
+			"secrets":   secrets,
+		})
+		return
+	}
+	envs := []config.EnvEntry{}
+	if resp != nil && resp.Envs != nil {
+		envs = resp.Envs
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"scope":     scope,
+		"namespace": ns,
+		"envs":      envs,
+	})
+}
+
+type configUpsertPayload struct {
+	Scope     string `json:"scope,omitempty"`
+	Namespace string `json:"namespace,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Value     string `json:"value,omitempty"`
+	Entries   []struct {
+		Name  string `json:"name"`
+		Value string `json:"value"`
+	} `json:"entries,omitempty"`
+}
+
+func (s *Server) handleUpsertEnvs(w http.ResponseWriter, r *http.Request) {
+	s.handleUpsertConfigKind(w, r, false)
+}
+
+func (s *Server) handleUpsertSecrets(w http.ResponseWriter, r *http.Request) {
+	s.handleUpsertConfigKind(w, r, true)
+}
+
+func (s *Server) handleUpsertConfigKind(w http.ResponseWriter, r *http.Request, isSecret bool) {
+	var body configUpsertPayload
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
+		return
+	}
+	scope, ns, err := parseConfigScope(body.Scope, body.Namespace)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if pathName := strings.TrimSpace(chi.URLParam(r, "name")); pathName != "" && body.Name == "" {
+		body.Name = pathName
+	}
+
+	var entries []config.EntryInput
+	if len(body.Entries) > 0 {
+		entries = make([]config.EntryInput, 0, len(body.Entries))
+		for _, item := range body.Entries {
+			entries = append(entries, config.EntryInput{Name: item.Name, Value: item.Value, IsSecret: isSecret})
+		}
+	} else if strings.TrimSpace(body.Name) != "" {
+		entries = []config.EntryInput{{Name: body.Name, Value: body.Value, IsSecret: isSecret}}
+	} else {
+		writeJSONError(w, http.StatusBadRequest, "name or entries is required")
+		return
+	}
+
+	resp, err := s.cfg.Backend.UpsertConfig(r.Context(), &config.UpsertEntriesReq{
+		Scope:     scope,
+		Namespace: ns,
+		Entries:   entries,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, config.ErrKindConflict):
+			writeJSONError(w, http.StatusConflict, err.Error())
+		case errors.Is(err, config.ErrInvalidKeyName), errors.Is(err, config.ErrInvalidScope):
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		default:
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleDeleteEnvs(w http.ResponseWriter, r *http.Request) {
+	s.handleDeleteConfigKind(w, r, false)
+}
+
+func (s *Server) handleDeleteSecrets(w http.ResponseWriter, r *http.Request) {
+	s.handleDeleteConfigKind(w, r, true)
+}
+
+func (s *Server) handleDeleteConfigKind(w http.ResponseWriter, r *http.Request, isSecret bool) {
+	var body struct {
+		Scope     string `json:"scope,omitempty"`
+		Namespace string `json:"namespace,omitempty"`
+		Name      string `json:"name,omitempty"`
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
+			return
+		}
+	}
+	if qScope := strings.TrimSpace(r.URL.Query().Get("scope")); qScope != "" && body.Scope == "" {
+		body.Scope = qScope
+	}
+	if qNS := strings.TrimSpace(r.URL.Query().Get("namespace")); qNS != "" && body.Namespace == "" {
+		body.Namespace = qNS
+	}
+	if pathName := strings.TrimSpace(chi.URLParam(r, "name")); pathName != "" && body.Name == "" {
+		body.Name = pathName
+	}
+	if qName := strings.TrimSpace(r.URL.Query().Get("name")); qName != "" && body.Name == "" {
+		body.Name = qName
+	}
+
+	scope, ns, err := parseConfigScope(body.Scope, body.Namespace)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := config.ValidateKeyName(body.Name); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	meta, err := s.cfg.Backend.ListConfig(r.Context(), &config.ListMetadataReq{
+		Scope:     scope,
+		Namespace: ns,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if meta != nil {
+		if isSecret {
+			for _, env := range meta.Envs {
+				if env.Name == body.Name {
+					writeJSONError(w, http.StatusConflict, fmt.Sprintf("key %q is an env, not a secret", body.Name))
+					return
+				}
+			}
+		} else {
+			for _, sec := range meta.Secrets {
+				if sec.Name == body.Name {
+					writeJSONError(w, http.StatusConflict, fmt.Sprintf("key %q is a secret, not an env", body.Name))
+					return
+				}
+			}
+		}
+	}
+
+	resp, err := s.cfg.Backend.DeleteConfig(r.Context(), &config.DeleteEntryReq{
+		Scope:     scope,
+		Namespace: ns,
+		Name:      body.Name,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func findArtifactInState(st *run.GetRunStateResp, artifactID string) (artifact.PublishedArtifact, bool) {
+	if st == nil {
+		return artifact.PublishedArtifact{}, false
+	}
+	for _, n := range st.Nodes {
+		for _, art := range n.Artifacts {
+			if art.ID == artifactID {
+				return art, true
+			}
+		}
+	}
+	return artifact.PublishedArtifact{}, false
+}
+
+func (s *Server) findArtifactInRun(ctx context.Context, runID, artifactID string) (artifact.PublishedArtifact, bool, error) {
+	st, err := s.getRunStateWithRetryOnMiss(ctx, runID, func(st *run.GetRunStateResp) bool {
+		_, found := findArtifactInState(st, artifactID)
+		return found
+	})
+	if err != nil {
+		return artifact.PublishedArtifact{}, false, err
+	}
+	if art, found := findArtifactInState(st, artifactID); found {
+		return art, true, nil
+	}
+	if decResp, dErr := s.cfg.Backend.ListDecisions(ctx, runID, nil); dErr == nil && decResp != nil {
+		for _, card := range decResp.Decisions {
+			for _, art := range card.Artifacts {
+				if art.ID == artifactID {
+					return art, true, nil
+				}
+			}
+		}
+	}
+	return artifact.PublishedArtifact{}, false, nil
+}
+
+func (s *Server) handleMintPreviewTicket(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "run_id")
+	artifactID := chi.URLParam(r, "artifact_id")
+	if _, found, err := s.findArtifactInRun(r.Context(), runID, artifactID); err != nil {
+		decodeRunBackendError(w, err)
+		return
+	} else if !found {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("artifact %q not found in run %q", artifactID, runID))
+		return
+	}
+
+	ticket, expiresAt, err := s.MintPreviewTicket(runID, artifactID, s.cfg.PreviewTicketTTL)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ticket":     ticket,
+		"expires_at": expiresAt,
+	})
+}
+
+func (s *Server) handleArtifactContent(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "run_id")
+	artifactID := chi.URLParam(r, "artifact_id")
+
+	// Authorize via either Bearer token (when APIToken set) OR scoped HMAC preview ticket.
+	if s.cfg.APIToken != "" {
+		authorized := false
+		if tok, ok := extractBearerToken(r); ok && constantTimeEqual(tok, s.cfg.APIToken) {
+			authorized = true
+		} else if ticket := strings.TrimSpace(r.URL.Query().Get("ticket")); ticket != "" {
+			if err := s.VerifyPreviewTicket(ticket, runID, artifactID); err == nil {
+				authorized = true
+			}
+		}
+		if !authorized {
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+	} else if ticket := strings.TrimSpace(r.URL.Query().Get("ticket")); ticket != "" {
+		if err := s.VerifyPreviewTicket(ticket, runID, artifactID); err != nil {
+			writeJSONError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+	}
+
+	if s.cfg.BlobStore == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "blob store unavailable")
+		return
+	}
+	art, found, err := s.findArtifactInRun(r.Context(), runID, artifactID)
+	if err != nil {
+		decodeRunBackendError(w, err)
+		return
+	}
+	if !found {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("artifact %q not found in run %q", artifactID, runID))
+		return
+	}
+
+	blobKey := strings.TrimSpace(art.BlobKey)
+	if blobKey == "" {
+		blobKey = fmt.Sprintf("runs/%s/artifacts/%s.zip", runID, artifactID)
+	}
+	rc, _, err := s.cfg.BlobStore.Get(r.Context(), blobKey, art.SHA256)
+	if err != nil {
+		if errors.Is(err, blob.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "artifact blob not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	rawBytes, readErr := io.ReadAll(rc)
+	_ = rc.Close()
+	if readErr != nil {
+		writeJSONError(w, http.StatusInternalServerError, readErr.Error())
+		return
+	}
+
+	payload, contentType, err := extractArtifactPreviewContent(art, rawBytes, strings.TrimSpace(r.URL.Query().Get("entry")))
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, err.Error())
+		return
+	}
+
+	w.Header().Set("Content-Security-Policy", ArtifactPreviewCSP)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Type", contentType)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(payload)
+}
+
+func extractArtifactPreviewContent(art artifact.PublishedArtifact, rawBytes []byte, entryQuery string) ([]byte, string, error) {
+	isZip := len(rawBytes) >= 4 && bytes.Equal(rawBytes[:4], []byte{'P', 'K', 0x03, 0x04})
+	if !isZip {
+		return rawBytes, detectArtifactContentType(art.RelPath, rawBytes), nil
+	}
+
+	zr, err := zip.NewReader(bytes.NewReader(rawBytes), int64(len(rawBytes)))
+	if err != nil {
+		return rawBytes, detectArtifactContentType(art.RelPath, rawBytes), nil
+	}
+
+	if art.Type == "directory" {
+		targetEntry := ""
+		if entryQuery != "" {
+			clean := path.Clean(strings.TrimPrefix(entryQuery, "/"))
+			if clean == "." || strings.HasPrefix(clean, "..") {
+				return nil, "", errors.New("invalid entry path")
+			}
+			targetEntry = "tree/" + clean
+		} else {
+			for _, f := range zr.File {
+				if f.Name == "tree/index.html" {
+					targetEntry = f.Name
+					break
+				}
+			}
+		}
+		if targetEntry == "" {
+			names := make([]string, 0, len(zr.File))
+			for _, f := range zr.File {
+				if !strings.HasSuffix(f.Name, "/") {
+					names = append(names, strings.TrimPrefix(f.Name, "tree/"))
+				}
+			}
+			listing, _ := json.Marshal(map[string]any{"entries": names})
+			return listing, "application/json", nil
+		}
+		for _, f := range zr.File {
+			if f.Name == targetEntry && !f.Mode().IsDir() {
+				data, err := readZipFileBytes(f)
+				if err != nil {
+					return nil, "", err
+				}
+				return data, detectArtifactContentType(targetEntry, data), nil
+			}
+		}
+		return nil, "", fmt.Errorf("artifact entry %q not found", entryQuery)
+	}
+
+	for _, f := range zr.File {
+		if f.Name == "payload" && !f.Mode().IsDir() {
+			data, err := readZipFileBytes(f)
+			if err != nil {
+				return nil, "", err
+			}
+			return data, detectArtifactContentType(art.RelPath, data), nil
+		}
+	}
+	return rawBytes, detectArtifactContentType(art.RelPath, rawBytes), nil
+}
+
+func readZipFileBytes(f *zip.File) ([]byte, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rc.Close() }()
+	return io.ReadAll(io.LimitReader(rc, artifact.DefaultMaxSingleFileBytes))
+}
+
+func detectArtifactContentType(relPath string, data []byte) string {
+	if ext := filepath.Ext(relPath); ext != "" {
+		if ct := mime.TypeByExtension(ext); ct != "" {
+			return ct
+		}
+	}
+	return http.DetectContentType(data)
+}
+
+// Unused import safeguard check for maps.
+var _ = maps.Clone[map[string]string]
+
+func (b *daprBackend) ListVars(ctx context.Context, req *config.ListVarsReq) (*config.ListVarsResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := config.NewClientStub(c).ListVars(ctx, req)
+	if err != nil {
+		return resp, translateConfigError(err)
+	}
+	return resp, nil
+}
+
+func (b *daprBackend) UpsertVars(ctx context.Context, req *config.UpsertVarsReq) (*config.UpsertVarsResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := config.NewClientStub(c).UpsertVars(ctx, req)
+	if err != nil {
+		return resp, translateConfigError(err)
+	}
+	return resp, nil
+}
+
+func (b *daprBackend) DeleteVar(ctx context.Context, req *config.DeleteVarReq) (*config.DeleteVarResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := config.NewClientStub(c).DeleteVar(ctx, req)
+	if err != nil {
+		return resp, translateConfigError(err)
+	}
+	return resp, nil
+}
+
+func (b *daprBackend) ResolveVarsForPlan(ctx context.Context, req *config.ResolveVarsForPlanReq) (*config.ResolveVarsForPlanResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := config.NewClientStub(c).ResolveVarsForPlan(ctx, req)
+	if err != nil {
+		return resp, translateConfigError(err)
+	}
+	return resp, nil
+}

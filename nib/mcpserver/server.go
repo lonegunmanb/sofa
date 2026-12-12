@@ -13,8 +13,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/lonegunmanb/sofa/internal/blob"
-	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/session"
 )
 
 const (

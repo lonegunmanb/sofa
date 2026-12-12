@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/mcpserver"
+	"github.com/lonegunmanb/sofa/nib/mcpserver"
 )
 
 // sidecarFakeService scripts the three sidecar port methods on top of the shared write fake. The

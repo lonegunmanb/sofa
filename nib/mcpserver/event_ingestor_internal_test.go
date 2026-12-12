@@ -10,8 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/mcpjournal"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
 )
 
 // switchableJournal is one shared ledger with two failure modes a real Actor deployment has: an

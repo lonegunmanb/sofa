@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
+	"github.com/lonegunmanb/sofa/nib/actor/mcpjournal"
 )
 
 // TestSEP3415Webhook_NodeStateChangedFilteredDelivery proves the webhook path honours the

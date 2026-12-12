@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
+	"github.com/lonegunmanb/sofa/nib/actor/mcpjournal"
 )
 
 const (

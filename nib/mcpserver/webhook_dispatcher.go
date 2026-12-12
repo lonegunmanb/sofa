@@ -21,7 +21,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
+	"github.com/lonegunmanb/sofa/nib/actor/mcpjournal"
 )
 
 // SEP-3415 Appendix A soft-state bounds. A webhook subscription is process memory only; the client

@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
+	"github.com/lonegunmanb/sofa/nib/actor/mcpjournal"
 )
 
 // nodeAttentionEvents replays every retained sofa.node.attention_needed occurrence in ledger order.

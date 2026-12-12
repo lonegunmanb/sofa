@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
+	"github.com/lonegunmanb/sofa/nib/actor/mcpjournal"
 )
 
 // nodeStateObservation builds one RunObservation with a single node so a test can drive exactly one

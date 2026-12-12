@@ -15,13 +15,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/actor/config"
-	"github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/artifact"
-	"github.com/lonegunmanb/sofa/internal/checkpoint"
-	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/nib/actor/config"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
+	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/checkpoint"
+	"github.com/lonegunmanb/sofa/nib/gitx"
+	"github.com/lonegunmanb/sofa/nib/session"
 )
 
 const (
@@ -330,7 +330,7 @@ type RunProjection struct {
 	MCPLineageDepth uint32               `json:"mcp_lineage_depth,omitempty"`
 	Outputs         []OutputView         `json:"outputs"`
 	Nodes           []run.NodeRunSummary `json:"nodes"`
-	ManagedBranches []git.BranchEntry    `json:"managed_branches,omitempty"`
+	ManagedBranches []gitx.BranchEntry    `json:"managed_branches,omitempty"`
 	CreatedAt       time.Time            `json:"created_at"`
 	UpdatedAt       time.Time            `json:"updated_at"`
 }
