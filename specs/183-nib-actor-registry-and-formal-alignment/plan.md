@@ -29,8 +29,10 @@
 
 - Go module: `github.com/lonegunmanb/sofa`.
 - New packages: `nib/actor/registry`, `nib/actor/registry/domain`, `nib/actor/registry/gen/registry`.
-- Transitional facades: `internal/actor/registry`, `internal/actor/gen/registry`,
-  `internal/actor/gen/registry/domain`.
+- Transitional facades: `internal/actor/registry`, `internal/actor/gen/registry`.
+  `internal/actor/gen/registry/domain` is deleted instead of aliased: zero importers remain, and the
+  `var Err… = nibdomain.Err…` forward it needs is an HP003 package-level mutable variable inside a
+  `domain` package under `internal/actor/`.
 - Moved test suites: `registry_test.go`, `scheduler_test.go`, `attributes_internal_test.go` (base),
   `registry_test.go`, `scheduler_test.go`, `issue49_regression_test.go` (generated).
 - Test that stays: `internal/actor/gen/registry/formal_tlc_test.go` (`//go:build formal`), because it
