@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"strings"
 
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 )
 
 // MCPResourceToolName is the fixed host tool name exposed when a session declares mcp_resource_ids.

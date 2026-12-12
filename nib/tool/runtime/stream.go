@@ -6,7 +6,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
-	"github.com/lonegunmanb/sofa/internal/redact"
+	"github.com/lonegunmanb/sofa/nib/redact"
 )
 
 const (

@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/redact"
+	"github.com/lonegunmanb/sofa/nib/redact"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
