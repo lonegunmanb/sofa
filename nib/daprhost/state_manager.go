@@ -329,12 +329,12 @@ func (e *trackedEntry) load(stateName string, reply any) error {
 
 func assignValue(reply, value any) error {
 	target := reflect.ValueOf(reply)
-	if target.Kind() != reflect.Ptr || target.IsNil() {
+	if target.Kind() != reflect.Pointer || target.IsNil() {
 		return errors.New("reply must be a non-nil pointer")
 	}
 	target = target.Elem()
 	source := reflect.ValueOf(value)
-	if source.Kind() == reflect.Ptr {
+	if source.Kind() == reflect.Pointer {
 		if source.IsNil() {
 			return errors.New("state value is a nil pointer")
 		}

@@ -727,7 +727,7 @@ func (e *Executor) attachToolOutputStreams(ctx context.Context, binding ToolBind
 func (e *Executor) resolveToolStdout(binding ToolBinding, channel *perCallResultChannel, stdout string) (string, error) {
 	payload, used, err := channel.ReadResult()
 	if err != nil {
-		return "", fmt.Errorf("%s_tool %s invalid out-of-band result: %v", binding.Spec.Kind, binding.EffectiveName(), err)
+		return "", fmt.Errorf("%s_tool %s invalid out-of-band result: %w", binding.Spec.Kind, binding.EffectiveName(), err)
 	}
 	if used && len(payload) > 0 {
 		return string(payload), nil

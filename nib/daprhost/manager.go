@@ -479,7 +479,7 @@ func (m *Manager) waitForHTTPReady(ctx context.Context, url string, proc *manage
 	for {
 		select {
 		case <-proc.done:
-			return fmt.Errorf("process exited prematurely (%v)", proc.exitErr)
+			return fmt.Errorf("process exited prematurely: %w", proc.exitErr)
 		case <-waitCtx.Done():
 			if lastErr != nil {
 				return fmt.Errorf("timed out waiting for %s: %w", url, lastErr)
@@ -523,7 +523,7 @@ func (m *Manager) waitForActorPlacementReady(ctx context.Context, client daprcli
 	for {
 		select {
 		case <-proc.done:
-			return fmt.Errorf("daprd exited prematurely (%v)", proc.exitErr)
+			return fmt.Errorf("daprd exited prematurely: %w", proc.exitErr)
 		case <-waitCtx.Done():
 			if lastErr != nil {
 				return fmt.Errorf("timed out waiting for actor runtime placement (%s): %w", lastState, lastErr)
