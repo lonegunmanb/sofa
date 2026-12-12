@@ -5,8 +5,7 @@ import (
 	"io"
 	"strings"
 
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
 // DispatchEngineOptions configures a DispatchEngine with its host and container sub-engines.
@@ -74,7 +73,7 @@ func (d *DispatchEngine) ExecStream(ctx context.Context, containerName, workDir 
 }
 
 // RunGatekeepers selects host execution exactly when the sandbox runtime is host.
-func (d *DispatchEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []workerspec.GatekeeperConfig) (*GatekeeperFailure, error) {
+func (d *DispatchEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []GatekeeperConfig) (*GatekeeperFailure, error) {
 	if spec.Sandbox.Runtime == sandboxspec.HostRuntime {
 		return d.host.RunGatekeepers(ctx, spec, gatekeepers)
 	}

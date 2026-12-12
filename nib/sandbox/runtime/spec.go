@@ -15,9 +15,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/harness/installer"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/harness/installer"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
 const (
@@ -251,7 +250,7 @@ type GatekeeperFailure struct {
 type Engine interface {
 	DetectPlatform(ctx context.Context) (Platform, error)
 	Exec(ctx context.Context, containerName, workDir string, command []string, env map[string]string, stdin io.Reader) (ExecResult, error)
-	RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []workerspec.GatekeeperConfig) (*GatekeeperFailure, error)
+	RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []GatekeeperConfig) (*GatekeeperFailure, error)
 	// StartNodeContainer starts the single long-lived node container of one (node, epoch)
 	// execution. It is called at most once per execution and never for host-runtime workers.
 	StartNodeContainer(ctx context.Context, spec NodeContainerSpec) (NodeContainerHandle, error)

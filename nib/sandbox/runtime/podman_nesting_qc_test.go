@@ -11,8 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/sandbox/runtime"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -166,7 +165,7 @@ func TestRunGatekeeperIgnoresWorkImageStore(t *testing.T) {
 		HostWorkspaceDir:     ws,
 		HostOS:               "linux",
 		NestingStorageVolume: "sofa-store-work",
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.GatekeeperConfig{{
 		Name:           "unit",
 		Command:        []string{"sh", "-c", "true"},
 		Timeout:        "30s",
@@ -270,7 +269,7 @@ func TestRunGatekeepersReportsCleanupFailure(t *testing.T) {
 		Sandbox:          cfg,
 		HostWorkspaceDir: ws,
 		HostOS:           "linux",
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.GatekeeperConfig{{
 		Name:           "unit",
 		Command:        []string{"sh", "-c", "true"},
 		Timeout:        "30s",

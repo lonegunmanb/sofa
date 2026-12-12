@@ -13,10 +13,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -148,7 +146,7 @@ func TestPodmanIntegrationDetachedExecStdinAndExitCodes(t *testing.T) {
 
 func TestPodmanIntegrationRunGatekeepers(t *testing.T) {
 	eng := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{
-		GitAdapter: git.NewCLIAdapter(git.CLIAdapterOptions{}),
+		GitAdapter: newTestWorkspaceGit(),
 	})
 	sbCfg := sandboxspec.SandboxConfig{
 		Runtime: "podman",
@@ -166,7 +164,7 @@ func TestPodmanIntegrationRunGatekeepers(t *testing.T) {
 			Sandbox:          sbCfg,
 			HostWorkspaceDir: ws,
 			HostOS:           "linux",
-		}, []workerspec.GatekeeperConfig{
+		}, []runtime.GatekeeperConfig{
 			{
 				Name:             "verify-worker-file",
 				Command:          []string{"sh", "-c", "grep -q worker-v1 /workspace/allowed/worker_edit.txt"},
@@ -190,7 +188,7 @@ func TestPodmanIntegrationRunGatekeepers(t *testing.T) {
 			Sandbox:          sbCfg,
 			HostWorkspaceDir: ws,
 			HostOS:           "linux",
-		}, []workerspec.GatekeeperConfig{
+		}, []runtime.GatekeeperConfig{
 			{
 				Name:             "unit-tests",
 				Command:          []string{"sh", "-c", "echo test-out; echo test-err >&2; exit 7"},
@@ -216,7 +214,7 @@ func TestPodmanIntegrationRunGatekeepers(t *testing.T) {
 			Sandbox:          sbCfg,
 			HostWorkspaceDir: ws,
 			HostOS:           "linux",
-		}, []workerspec.GatekeeperConfig{
+		}, []runtime.GatekeeperConfig{
 			{
 				Name:             "slow-check",
 				Command:          []string{"sleep", "15"},
@@ -243,7 +241,7 @@ func TestPodmanIntegrationRunGatekeepers(t *testing.T) {
 			Sandbox:          sbCfg,
 			HostWorkspaceDir: ws,
 			HostOS:           "linux",
-		}, []workerspec.GatekeeperConfig{
+		}, []runtime.GatekeeperConfig{
 			{
 				Name:             "sneaky-gatekeeper",
 				Command:          []string{"sh", "-c", "echo junk > /workspace/garbage.txt && echo mutated > /workspace/allowed/worker_edit.txt"},
@@ -369,7 +367,7 @@ func startNestedIntegrationSandbox(t *testing.T, mainName, workspaceDir string) 
 	t.Helper()
 
 	eng := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{
-		GitAdapter: git.NewCLIAdapter(git.CLIAdapterOptions{}),
+		GitAdapter: newTestWorkspaceGit(),
 	})
 	// Bounded fallback cleanup is registered before startup so a failed start cannot leak.
 	t.Cleanup(func() {

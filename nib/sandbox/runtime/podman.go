@@ -21,9 +21,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/lonegunmanb/sofa/internal/git"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
 // CommandRunner abstracts container CLI process execution for deterministic Tier 1 tests.
@@ -95,7 +93,7 @@ func (execCommandRunner) RunStream(ctx context.Context, bin string, args []strin
 // PodmanEngineOptions configures a PodmanEngine.
 type PodmanEngineOptions struct {
 	RuntimeBin string
-	GitAdapter git.Adapter
+	GitAdapter WorkspaceGit
 	Runner     CommandRunner
 	// Sleep waits for a retry delay while honoring ctx cancellation. Nil uses a context-aware
 	// timer; Tier 1 tests inject a recorder so port-inspect retries never really sleep.
@@ -125,7 +123,7 @@ type sidecarResources struct {
 // sandbox runtimes, resolving the owning CLI per call from the sandbox runtime.
 type PodmanEngine struct {
 	RuntimeBin string
-	GitAdapter git.Adapter
+	GitAdapter WorkspaceGit
 	runner     CommandRunner
 
 	// explicitBin is the caller-supplied CLI override. When empty the CLI is derived from each
@@ -155,8 +153,12 @@ var globalContainerBackends sync.Map // map[string]ContainerBackend
 // to two containers started simultaneously.
 var nerdctlPortAllocMu sync.Mutex
 
-// NewPodmanEngine constructs a PodmanEngine with defaults for RuntimeBin ("podman"),
-// GitAdapter (CLIAdapter), and Runner (os/exec).
+// NewPodmanEngine constructs a PodmanEngine with defaults for RuntimeBin ("podman") and Runner
+// (os/exec).
+//
+// The Git workspace adapter is caller-supplied: the domain-agnostic substrate has no built-in Git
+// implementation. An embedding product injects its own adapter (sofa does this in the
+// internal/sandbox/runtime facade so existing callers keep the historical CLI default).
 func NewPodmanEngine(opts PodmanEngineOptions) *PodmanEngine {
 	explicit := strings.TrimSpace(opts.RuntimeBin)
 	bin := explicit
@@ -164,9 +166,6 @@ func NewPodmanEngine(opts PodmanEngineOptions) *PodmanEngine {
 		bin = "podman"
 	}
 	ga := opts.GitAdapter
-	if ga == nil {
-		ga = git.NewCLIAdapter(git.CLIAdapterOptions{})
-	}
 	runner := opts.Runner
 	if runner == nil {
 		runner = execCommandRunner{}
@@ -338,11 +337,11 @@ func (e *PodmanEngine) cmdRunner() CommandRunner {
 	return execCommandRunner{}
 }
 
-func (e *PodmanEngine) gitAdapter() git.Adapter {
+func (e *PodmanEngine) gitAdapter() WorkspaceGit {
 	if e != nil && e.GitAdapter != nil {
 		return e.GitAdapter
 	}
-	return git.NewCLIAdapter(git.CLIAdapterOptions{})
+	return nil
 }
 
 func (e *PodmanEngine) storeSidecar(mainContainerName string, res sidecarResources) {
@@ -1395,7 +1394,7 @@ func (e *PodmanEngine) Port(ctx context.Context, containerName string, container
 // When ExistingContainerName is set every gatekeeper execs into the shared epoch container instead;
 // that path never judges the workspace, because the runner anchors and restores the epoch workspace
 // around each command itself.
-func (e *PodmanEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []workerspec.GatekeeperConfig) (*GatekeeperFailure, error) {
+func (e *PodmanEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []GatekeeperConfig) (*GatekeeperFailure, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1444,7 +1443,7 @@ func (e *PodmanEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpe
 // runGatekeeper executes one gatekeeper in a short-lived isolated container. When container
 // nesting is enabled a fresh sidecar (never reusing an image store) is started before the command
 // and the sidecar plus its temporary volumes are destroyed on every return path.
-func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec, gk workerspec.GatekeeperConfig) (failure *GatekeeperFailure, err error) {
+func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec, gk GatekeeperConfig) (failure *GatekeeperFailure, err error) {
 	if len(gk.Command) == 0 || strings.TrimSpace(gk.Command[0]) == "" {
 		return nil, fmt.Errorf("gatekeeper %q command must not be empty", gk.Name)
 	}
@@ -1498,6 +1497,9 @@ func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec
 
 	var snap *workspaceSnapshot
 	if gk.RequireCleanTree {
+		if ga == nil {
+			return nil, fmt.Errorf("gatekeeper %q requires a workspace git adapter for require_clean_worktree", gk.Name)
+		}
 		snap, err = captureWorkspaceSnapshot(ctx, ga, spec.HostWorkspaceDir)
 		if err != nil {
 			return nil, fmt.Errorf("snapshot pre-gatekeeper workspace for %q: %w", gk.Name, err)
@@ -1576,7 +1578,7 @@ func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec
 // worktree, restores it host-side after every command and reports the reverted paths as a warning.
 // Enforcing RequireCleanTree here would consume a gatekeeper rework budget for a node that only wrote
 // its own workspace. Exit-code, timeout and execution failures stay fatal.
-func (e *PodmanEngine) execGatekeeper(ctx context.Context, spec GatekeeperRunSpec, containerName string, gk workerspec.GatekeeperConfig) (failure *GatekeeperFailure, err error) {
+func (e *PodmanEngine) execGatekeeper(ctx context.Context, spec GatekeeperRunSpec, containerName string, gk GatekeeperConfig) (failure *GatekeeperFailure, err error) {
 	if len(gk.Command) == 0 || strings.TrimSpace(gk.Command[0]) == "" {
 		return nil, fmt.Errorf("gatekeeper %q command must not be empty", gk.Name)
 	}
@@ -1629,7 +1631,7 @@ type workspaceSnapshot struct {
 	entries      map[string]capturedEntry
 }
 
-func captureWorkspaceSnapshot(ctx context.Context, ga git.Adapter, workspaceDir string) (*workspaceSnapshot, error) {
+func captureWorkspaceSnapshot(ctx context.Context, ga WorkspaceGit, workspaceDir string) (*workspaceSnapshot, error) {
 	changed, err := ga.StatusPaths(ctx, workspaceDir)
 	if err != nil {
 		return nil, err
@@ -1709,7 +1711,7 @@ func (s *workspaceSnapshot) cleanup() {
 	}
 }
 
-func (s *workspaceSnapshot) reconcileAndRestore(ctx context.Context, ga git.Adapter) ([]string, error) {
+func (s *workspaceSnapshot) reconcileAndRestore(ctx context.Context, ga WorkspaceGit) ([]string, error) {
 	postChanged, err := ga.StatusPaths(ctx, s.workspaceDir)
 	if err != nil {
 		return nil, err

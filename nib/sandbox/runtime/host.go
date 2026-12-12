@@ -16,9 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/git"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
 // hostEnvStripKeys are the exact, case-insensitive environment keys removed before launching a
@@ -95,14 +93,14 @@ func ResolveHostWorkingDir(hostWorkspaceDir, relOrAbs string) (string, error) {
 
 // HostEngineOptions configures a HostEngine.
 type HostEngineOptions struct {
-	GitAdapter     git.Adapter
+	GitAdapter     WorkspaceGit
 	BaseEnv        func() []string
 	DefaultTimeout time.Duration
 }
 
 // HostEngine implements Engine by running commands directly on the host without a container.
 type HostEngine struct {
-	GitAdapter git.Adapter
+	GitAdapter WorkspaceGit
 	BaseEnv    func() []string
 	// allocatedDevices/deviceScoped carry the lease this engine executes under (see
 	// WithAllocatedDevices). They stay unexported so a scoped engine is only ever produced through
@@ -127,12 +125,13 @@ func (e *HostEngine) WithAllocatedDevices(devices []sandboxspec.AllocatedDevice)
 	return &clone
 }
 
-// NewHostEngine constructs a HostEngine with git CLI default and os.Environ base env defaults.
+// NewHostEngine constructs a HostEngine with an os.Environ base env default.
+//
+// The Git workspace adapter is caller-supplied: the domain-agnostic substrate has no built-in Git
+// implementation. An embedding product injects its own adapter (sofa does this in the
+// internal/sandbox/runtime facade so existing callers keep the historical CLI default).
 func NewHostEngine(opts HostEngineOptions) *HostEngine {
 	ga := opts.GitAdapter
-	if ga == nil {
-		ga = git.NewCLIAdapter(git.CLIAdapterOptions{})
-	}
 	baseEnv := opts.BaseEnv
 	if baseEnv == nil {
 		baseEnv = os.Environ
@@ -146,7 +145,7 @@ func NewHostEngine(opts HostEngineOptions) *HostEngine {
 
 var _ Engine = (*HostEngine)(nil)
 
-func (e *HostEngine) gitAdapter() git.Adapter {
+func (e *HostEngine) gitAdapter() WorkspaceGit {
 	if e != nil {
 		return e.GitAdapter
 	}
@@ -368,7 +367,7 @@ func (e *HostEngine) StopNodeContainer(ctx context.Context, containerName string
 	return nil
 }
 
-func (e *HostEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []workerspec.GatekeeperConfig) (*GatekeeperFailure, error) {
+func (e *HostEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []GatekeeperConfig) (*GatekeeperFailure, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}

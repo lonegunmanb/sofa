@@ -14,10 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -606,10 +604,10 @@ func TestPodmanEngineRunGatekeepersSnapshotAndRestore(t *testing.T) {
 
 	eng := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{
 		Runner:     runner,
-		GitAdapter: git.NewCLIAdapter(git.CLIAdapterOptions{}),
+		GitAdapter: newTestWorkspaceGit(),
 	})
 
-	gks := []workerspec.GatekeeperConfig{
+	gks := []runtime.GatekeeperConfig{
 		{
 			Name:             "lint",
 			Command:          []string{"sh", "-c", "echo ok"},
@@ -689,7 +687,7 @@ func TestPodmanEngineRunGatekeepersRelocatesBundleScripts(t *testing.T) {
 		HostWorkspaceDir: ws,
 		BundleDir:        bundleDir,
 		HostOS:           "linux",
-	}, []workerspec.GatekeeperConfig{
+	}, []runtime.GatekeeperConfig{
 		{
 			Name:       "bundle_sh",
 			Command:    []string{"sh", "config/check.sh"},
@@ -1303,7 +1301,7 @@ func TestPodmanEngineRunGatekeepersSidecarLifecycle(t *testing.T) {
 		HostWorkspaceDir:     ws,
 		HostOS:               "linux",
 		NestingStorageVolume: "sofa-store-work",
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.GatekeeperConfig{{
 		Name:           "unit",
 		Command:        []string{"sh", "-c", "true"},
 		Timeout:        "30s",
@@ -1354,7 +1352,7 @@ func TestPodmanEngineRunGatekeepersWithoutNestingIsUnchanged(t *testing.T) {
 		Sandbox:          cfg,
 		HostWorkspaceDir: ws,
 		HostOS:           "linux",
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.GatekeeperConfig{{
 		Name:           "unit",
 		Command:        []string{"sh", "-c", "true"},
 		Timeout:        "30s",
@@ -1623,7 +1621,7 @@ func TestPodmanEngineExecGatekeeperRunsInExistingContainer(t *testing.T) {
 		HostWorkspaceDir:      ws,
 		HostOS:                "linux",
 		ExistingContainerName: "sofa-node-1-abcdef",
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.GatekeeperConfig{{
 		Name:           "unit",
 		Command:        []string{"sh", "-c", "true"},
 		WorkingDir:     "sub",
@@ -1654,7 +1652,7 @@ func TestPodmanEngineExecGatekeeperRunsInExistingContainer(t *testing.T) {
 		HostWorkspaceDir:      ws,
 		HostOS:                "linux",
 		ExistingContainerName: "sofa-node-1-abcdef",
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.GatekeeperConfig{{
 		Name:           "unit",
 		Command:        []string{"sh", "-c", "false"},
 		Timeout:        "30s",
@@ -1692,7 +1690,7 @@ func TestPodmanEngineExecGatekeeperIgnoresWorkspaceWrites(t *testing.T) {
 		HostWorkspaceDir:      ws,
 		HostOS:                "linux",
 		ExistingContainerName: "sofa-node-1-abcdef",
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.GatekeeperConfig{{
 		Name:             "unit",
 		Command:          []string{"sh", "-c", "true"},
 		Timeout:          "30s",
@@ -1717,7 +1715,7 @@ func TestPodmanEngineExecGatekeeperIgnoresWorkspaceWrites(t *testing.T) {
 		HostWorkspaceDir:      ws,
 		HostOS:                "linux",
 		ExistingContainerName: "sofa-node-1-abcdef",
-	}, []workerspec.GatekeeperConfig{{
+	}, []runtime.GatekeeperConfig{{
 		Name:             "unit",
 		Command:          []string{"sh", "-c", "false"},
 		Timeout:          "30s",
@@ -2791,7 +2789,7 @@ func TestPodmanEngineRunGatekeepersCapturesPassOutputTails(t *testing.T) {
 		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 		runSpec := spec(&[]runtime.GatekeeperRunResult{})
 		runSpec.ExistingContainerName = "sofa-node-1-abcdef"
-		failure, err := engine.RunGatekeepers(context.Background(), runSpec, []workerspec.GatekeeperConfig{{
+		failure, err := engine.RunGatekeepers(context.Background(), runSpec, []runtime.GatekeeperConfig{{
 			Name: "unit", Command: []string{"sh", "-c", "true"}, Timeout: "30s", ExpectExitCode: 0,
 		}})
 		require.NoError(t, err)
@@ -2815,7 +2813,7 @@ func TestPodmanEngineRunGatekeepersCapturesPassOutputTails(t *testing.T) {
 		}}
 		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
 		runSpec := spec(&[]runtime.GatekeeperRunResult{})
-		failure, err := engine.RunGatekeepers(context.Background(), runSpec, []workerspec.GatekeeperConfig{{
+		failure, err := engine.RunGatekeepers(context.Background(), runSpec, []runtime.GatekeeperConfig{{
 			Name: "lint", Command: []string{"sh", "-c", "true"}, Timeout: "30s", ExpectExitCode: 0,
 		}})
 		require.NoError(t, err)
@@ -2836,7 +2834,7 @@ func TestPodmanEngineRunGatekeepersCapturesPassOutputTails(t *testing.T) {
 		results := []runtime.GatekeeperRunResult{}
 		runSpec := spec(&results)
 		runSpec.ExistingContainerName = "sofa-node-1-abcdef"
-		failure, err := engine.RunGatekeepers(context.Background(), runSpec, []workerspec.GatekeeperConfig{{
+		failure, err := engine.RunGatekeepers(context.Background(), runSpec, []runtime.GatekeeperConfig{{
 			Name: "unit", Command: []string{"sh", "-c", "false"}, Timeout: "30s", ExpectExitCode: 0,
 		}})
 		require.NoError(t, err)
@@ -2849,7 +2847,7 @@ func TestPodmanEngineRunGatekeepersCapturesPassOutputTails(t *testing.T) {
 			return "fine\n", "", 0, nil
 		}}
 		engine2 := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner2})
-		failure, err = engine2.RunGatekeepers(context.Background(), nilSpec, []workerspec.GatekeeperConfig{{
+		failure, err = engine2.RunGatekeepers(context.Background(), nilSpec, []runtime.GatekeeperConfig{{
 			Name: "unit", Command: []string{"sh", "-c", "true"}, Timeout: "30s", ExpectExitCode: 0,
 		}})
 		require.NoError(t, err)

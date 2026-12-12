@@ -356,7 +356,7 @@ func TestMultiRuntimeIsolatedKernelNestedDockerGrandchild(t *testing.T) {
 			require.NoError(t, err)
 			require.Zero(t, mountType.ExitCode, "stat /var/lib/docker failed: %s", mountType.Stderr)
 			loopSize, err := eng.Exec(t.Context(), handle.SidecarContainerName, "/",
-				[]string{"stat", "-c", "%s", sandboxruntime.IsolatedNestingBackingImageForTest()}, nil, nil)
+				[]string{"stat", "-c", "%s", "/.sofa/docker-backing/docker.ext4"}, nil, nil)
 			require.NoError(t, err)
 			require.Zero(t, loopSize.ExitCode,
 				"Kata must loop-mount the sparse docker.ext4 image: %s", loopSize.Stderr)
