@@ -1,16 +1,15 @@
 package run
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
-	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	specpkg "github.com/lonegunmanb/sofa/internal/spec"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/hcloverride"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -156,7 +155,7 @@ func (a *RunActor) applyNodeOverrideDerivation(
 		// `self` is a purely plan-derived snapshot, rebuilt by the merger from the origin source,
 		// which is the exact declaration the operator saw in the editor.
 		Self:      cty.NilVal,
-		Inherited: workerspec.ResolveInheritedWorkerDefaults(evalCtx),
+		Inherited: nil,
 	})
 }
 
@@ -217,9 +216,9 @@ func overrideDiagnosticsError(nodeAddr string, diags []HclDiagnostic) error {
 
 // effectiveWorkerFromOverride selects the effective worker config an override produced. A dynamic
 // (or serialized) instance is identified by its parent's worker key.
-func effectiveWorkerFromOverride(result NodeOverrideResult, rec *nodeStateRecord) (*workerspec.Config, error) {
+func effectiveWorkerFromOverride(result NodeOverrideResult, rec *nodeStateRecord) (*WorkerConfig, error) {
 	if result.Worker != nil {
-		worker, ok := result.Worker.(workerspec.Config)
+		worker, ok := result.Worker.(WorkerConfig)
 		if !ok {
 			return nil, fmt.Errorf("node override for %s produced an unsupported worker configuration %T", nodeAddrFor(rec), result.Worker)
 		}
@@ -234,7 +233,7 @@ func effectiveWorkerFromOverride(result NodeOverrideResult, rec *nodeStateRecord
 	}
 	for i := range result.DynamicWorkers {
 		if result.DynamicWorkers[i].Name == key {
-			worker, ok := result.DynamicWorkers[i].Config.(workerspec.Config)
+			worker, ok := result.DynamicWorkers[i].Config.(WorkerConfig)
 			if !ok {
 				return nil, fmt.Errorf("node override for %s produced an unsupported worker configuration %T", nodeAddrFor(rec), result.DynamicWorkers[i].Config)
 			}
@@ -247,49 +246,16 @@ func effectiveWorkerFromOverride(result NodeOverrideResult, rec *nodeStateRecord
 // overrideEffectiveEnvKeys recomputes the credential set a dispatch requires from the EFFECTIVE
 // configuration instead of the immutable plan, so a switched harness / model_provider / tool pulls
 // its own credentials and the credentials of the resource it replaced are dropped.
-func overrideEffectiveEnvKeys(planned *plan.Plan, canon string, original, effective *workerspec.Config) []string {
-	refs := make(map[string]struct{})
-	if planned != nil && strings.TrimSpace(canon) != "" {
-		if base, err := actorcfg.ExtractNodeEnvRefs(planned, canon); err == nil {
-			for _, ref := range base {
-				refs[ref] = struct{}{}
-			}
-		}
+func (a *RunActor) overrideEffectiveEnvKeys(planned *plan.Plan, canon string, original, effective *WorkerConfig) []string {
+	if original == nil || effective == nil {
+		return nil
 	}
-	effectiveAddrs := actorcfg.WorkerConfigResourceAddresses(effective.ResourceRefs())
-	effectiveSet := make(map[string]struct{}, len(effectiveAddrs))
-	for _, addr := range effectiveAddrs {
-		effectiveSet[addr] = struct{}{}
-	}
-	// A resource the overlay replaced may only contribute the credentials it uniquely owned, so its
-	// refs are dropped before the effective refs are added back.
-	for _, addr := range actorcfg.WorkerConfigResourceAddresses(original.ResourceRefs()) {
-		if _, kept := effectiveSet[addr]; kept {
-			continue
-		}
-		replaced, err := actorcfg.ExtractNodeEnvRefs(planned, addr)
-		if err != nil {
-			continue
-		}
-		for _, ref := range replaced {
-			delete(refs, ref)
-		}
-	}
-	for _, addr := range effectiveAddrs {
-		effectiveRefs, err := actorcfg.ExtractNodeEnvRefs(planned, addr)
-		if err != nil {
-			continue
-		}
-		for _, ref := range effectiveRefs {
-			refs[ref] = struct{}{}
-		}
-	}
-	out := make([]string, 0, len(refs))
-	for ref := range refs {
-		out = append(out, ref)
-	}
-	sort.Strings(out)
-	return out
+	return a.runHooks().OverrideEffectiveEnvKeys(context.Background(), EffectiveEnvKeysRequest{
+		Plan:             planned,
+		CanonicalAddress: canon,
+		Original:         *original,
+		Effective:        *effective,
+	})
 }
 
 // overrideScrubValues collects the plaintext of every sensitive `var.*` / `local.*` value the

@@ -1,7 +1,8 @@
 package run
 
 import (
-	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -21,8 +22,8 @@ const (
 	TrapTypeProbe    = "probe"
 	TrapTypeGitHubPR = "github_pr"
 
-	DefaultMaxReworks   = 5
-	DefaultPollInterval = time.Minute
+	DefaultMaxReworks       = 5
+	DefaultTrapPollInterval = time.Minute
 )
 
 // EvalScope is the immutable HCL evaluation scope of one plan module.
@@ -41,21 +42,15 @@ type WorkerImport struct {
 // WorkerConfig is the host materialization of one worker declaration. It carries only the fields
 // the generic orchestrator consumes; the host keeps the full configuration behind its own type.
 type WorkerConfig struct {
-	Strategy     string
-	MaxReworks   int
-	Sandbox      cty.Value
-	Gatekeepers  []nibspec.GatekeeperConfig
-	Tolerations  []string
-	SourceURL    string
-	Upstream     cty.Value
-	UpstreamRef  string
-	UpstreamSHA  string
-	UpstreamURL  string
-	SystemPrompt cty.Value
-	Prompt       cty.Value
-	Imports      map[string]WorkerImport
-	Sources      []string
-	SourcesKnown bool
+	SourceURL         string
+	Upstream          cty.Value
+	UpstreamRef       string
+	UpstreamSHA       string
+	UpstreamURL       string
+	SystemPrompt      cty.Value
+	Prompt            cty.Value
+	Imports           map[string]WorkerImport
+	ResourceAddresses []string
 }
 
 // ResolvedUpstream is the host-resolved upstream triple of a merge declaration.
@@ -442,4 +437,50 @@ func dynamicWorkerElementByName(node plan.NodeSpec, name string) cty.Value {
 		}
 	}
 	return cty.NilVal
+}
+
+var errTrapPollTimeout = errors.New("trap poll timed out")
+
+// trapPollState mirrors the deterministic outcome of one poll tick.
+type trapPollState string
+
+const (
+	trapPollWaiting  trapPollState = "WAITING"
+	trapPollPass     trapPollState = "PASS"
+	trapPollRework   trapPollState = "REWORK"
+	trapPollPRClosed trapPollState = "PR_CLOSED"
+)
+
+// pollDeadlineAt returns the outer timeout deadline. ok is false when no timeout is set.
+func pollDeadlineAt(armedAt time.Time, timeout *time.Duration) (time.Time, bool) {
+	if timeout == nil {
+		return time.Time{}, false
+	}
+	return armedAt.Add(*timeout), true
+}
+
+// pollExpired reports whether now has reached the outer timeout of a step armed at armedAt.
+func pollExpired(armedAt, now time.Time, timeout *time.Duration) bool {
+	if timeout == nil {
+		return false
+	}
+	return !now.Before(armedAt.Add(*timeout))
+}
+
+// effectivePollInterval normalizes a nil or non-positive configured interval.
+func effectivePollInterval(cfg TrapConfig) time.Duration {
+	if cfg.PollInterval == nil || *cfg.PollInterval <= 0 {
+		return DefaultTrapPollInterval
+	}
+	return *cfg.PollInterval
+}
+
+// trapPollTimeoutError builds the outer timeout error with the historical message.
+func trapPollTimeoutError(address string, timeout time.Duration, lastObserved string) error {
+	last := strings.TrimSpace(lastObserved)
+	if last == "" {
+		last = "unknown"
+	}
+	return fmt.Errorf("trap %s poll timed out after %s (last observed status %q): %w",
+		address, timeout, last, errTrapPollTimeout)
 }

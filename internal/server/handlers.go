@@ -30,7 +30,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/applyeval"
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
@@ -413,20 +412,20 @@ type RunOutputView struct {
 
 // RunDetailResponse is the REST JSON representation of GET /api/v1/runs/{run_id}.
 type RunDetailResponse struct {
-	RunID        string                         `json:"run_id"`
-	Namespace    string                         `json:"namespace"`
-	Status       run.RunStatus                  `json:"status"`
-	ManualPaused bool                           `json:"manual_paused"`
-	PlanBlobKey  string                         `json:"plan_blob_key,omitempty"`
-	PlanSHA256   string                         `json:"plan_sha256,omitempty"`
-	ErrorMessage string                         `json:"error_message,omitempty"`
-	Nodes        []run.NodeRunSummary           `json:"nodes,omitempty"`
-	Outputs      map[string]RunOutputView       `json:"outputs,omitempty"`
-	Sources      []applyeval.SourceRuntimeState `json:"sources,omitempty"`
-	Preserves    []git.PreserveRef              `json:"preserves,omitempty"`
-	Ledger       git.LedgerSnapshot             `json:"ledger,omitempty"`
-	CreatedAt    time.Time                      `json:"created_at"`
-	UpdatedAt    time.Time                      `json:"updated_at"`
+	RunID        string                   `json:"run_id"`
+	Namespace    string                   `json:"namespace"`
+	Status       run.RunStatus            `json:"status"`
+	ManualPaused bool                     `json:"manual_paused"`
+	PlanBlobKey  string                   `json:"plan_blob_key,omitempty"`
+	PlanSHA256   string                   `json:"plan_sha256,omitempty"`
+	ErrorMessage string                   `json:"error_message,omitempty"`
+	Nodes        []run.NodeRunSummary     `json:"nodes,omitempty"`
+	Outputs      map[string]RunOutputView `json:"outputs,omitempty"`
+	Sources      []run.SourceRuntimeState `json:"sources,omitempty"`
+	Preserves    []git.PreserveRef        `json:"preserves,omitempty"`
+	Ledger       git.LedgerSnapshot       `json:"ledger,omitempty"`
+	CreatedAt    time.Time                `json:"created_at"`
+	UpdatedAt    time.Time                `json:"updated_at"`
 }
 
 // AfterStepView is the REST projection of one host `after` chain step.

@@ -13,7 +13,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/applyeval"
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	"github.com/lonegunmanb/sofa/internal/session"
@@ -841,21 +840,21 @@ type GetRunStateReq struct{}
 
 // GetRunStateResp contains the full authoritative Run state, nodes, outputs, and ledger.
 type GetRunStateResp struct {
-	RunID        string                         `json:"run_id"`
-	Namespace    string                         `json:"namespace"`
-	Status       RunStatus                      `json:"status"`
-	ManualPaused bool                           `json:"manual_paused"`
-	PlanBlobKey  string                         `json:"plan_blob_key,omitempty"`
-	PlanSHA256   string                         `json:"plan_sha256,omitempty"`
-	ErrorMessage string                         `json:"error_message,omitempty"`
-	Nodes        []NodeRunSummary               `json:"nodes,omitempty"`
-	Outputs      map[string]EvaluatedOutput     `json:"outputs,omitempty"`
-	Sources      []applyeval.SourceRuntimeState `json:"sources,omitempty"`
-	Preserves    []gitx.PreserveRef             `json:"preserves,omitempty"`
-	Ledger       gitx.LedgerSnapshot            `json:"ledger,omitempty"`
-	CreatedAt    time.Time                      `json:"created_at"`
-	UpdatedAt    time.Time                      `json:"updated_at"`
-	ErrorCode    string                         `json:"error_code,omitempty"`
+	RunID        string                     `json:"run_id"`
+	Namespace    string                     `json:"namespace"`
+	Status       RunStatus                  `json:"status"`
+	ManualPaused bool                       `json:"manual_paused"`
+	PlanBlobKey  string                     `json:"plan_blob_key,omitempty"`
+	PlanSHA256   string                     `json:"plan_sha256,omitempty"`
+	ErrorMessage string                     `json:"error_message,omitempty"`
+	Nodes        []NodeRunSummary           `json:"nodes,omitempty"`
+	Outputs      map[string]EvaluatedOutput `json:"outputs,omitempty"`
+	Sources      []SourceRuntimeState       `json:"sources,omitempty"`
+	Preserves    []gitx.PreserveRef         `json:"preserves,omitempty"`
+	Ledger       gitx.LedgerSnapshot        `json:"ledger,omitempty"`
+	CreatedAt    time.Time                  `json:"created_at"`
+	UpdatedAt    time.Time                  `json:"updated_at"`
+	ErrorCode    string                     `json:"error_code,omitempty"`
 	// TrapDecisions exposes the RunActor-owned trap cards parked on hosts without a NodeActor
 	// (merge hosts), so the decision center can list every pending gate from one projection.
 	TrapDecisions []node.DecisionCard `json:"trap_decisions,omitempty"`

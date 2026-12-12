@@ -17,11 +17,9 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/applyeval"
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/protocol"
-	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
@@ -154,7 +152,7 @@ func (a *RunActor) resolveAfterChainLocked(st *persistedRunState, loaded *plan.L
 	if !ok {
 		return false, nil
 	}
-	hclCtx, err := buildScopeEvalContext(st, scopePlan, parentPlans, prefix)
+	hclCtx, err := a.buildScopeEvalContext(st, scopePlan, parentPlans, prefix)
 	if err != nil {
 		return false, err
 	}
@@ -164,7 +162,7 @@ func (a *RunActor) resolveAfterChainLocked(st *persistedRunState, loaded *plan.L
 		// instances capture their chain at expansion time (seedExpandedInstanceChainLocked).
 		return false, nil
 	}
-	hasChain, err := applyAfterChain(hclCtx, hostNode, instance, rec)
+	hasChain, err := a.applyAfterChain(hclCtx, hostNode, instance, rec)
 	if err != nil {
 		return false, err
 	}
@@ -176,15 +174,15 @@ func (a *RunActor) resolveAfterChainLocked(st *persistedRunState, loaded *plan.L
 
 // applyAfterChain resolves node's `after` chain in the given evaluation scope and seeds
 // the host record with PENDING step entries. It reports false when the chain is empty.
-func applyAfterChain(hclCtx *hcl.EvalContext, host plan.NodeSpec, instance string, rec *nodeStateRecord) (bool, error) {
-	hostSpec := applyeval.AfterHost{Node: host, Instance: instance}
-	steps, err := applyeval.EvalAfterChain(hclCtx, hostSpec)
+func (a *RunActor) applyAfterChain(hclCtx *hcl.EvalContext, host plan.NodeSpec, instance string, rec *nodeStateRecord) (bool, error) {
+	hostSpec := AfterHost{Node: host, Instance: instance}
+	steps, err := a.runHooks().EvalAfterChain(context.Background(), EvalAfterChainRequest{EvalCtx: hclCtx, Host: hostSpec})
 	if err != nil && isMissingDynamicWorkerElement(err) {
 		// A deferred `workers` expression is only known at apply time, so the planned
 		// workers value cannot be indexed here; evaluate the source expression instead.
 		if expr := expandedInstanceAfterExpr(host, instance); expr != "" {
 			hostSpec.AfterExpr = expr
-			steps, err = applyeval.EvalAfterChain(hclCtx, hostSpec)
+			steps, err = a.runHooks().EvalAfterChain(context.Background(), EvalAfterChainRequest{EvalCtx: hclCtx, Host: hostSpec})
 		}
 	}
 	if err != nil {
@@ -238,11 +236,11 @@ func expandedInstanceAfterExpr(host plan.NodeSpec, instance string) string {
 // instance while the caller still holds the bound evaluation scope. Module-scoped
 // `workers` values cannot be re-evaluated later, so the chain is captured here and armed
 // when the instance completes.
-func seedExpandedInstanceChainLocked(hclCtx *hcl.EvalContext, host plan.NodeSpec, instance string, rec *nodeStateRecord) error {
+func (a *RunActor) seedExpandedInstanceChainLocked(hclCtx *hcl.EvalContext, host plan.NodeSpec, instance string, rec *nodeStateRecord) error {
 	if rec == nil || hclCtx == nil {
 		return nil
 	}
-	_, err := applyAfterChain(hclCtx, host, instance, rec)
+	_, err := a.applyAfterChain(hclCtx, host, instance, rec)
 	return err
 }
 
@@ -275,10 +273,10 @@ func (a *RunActor) seedAfterChainsLocked(st *persistedRunState, loaded *plan.Loa
 }
 
 // callerForHost renders the host runtime state handed to an after step as `caller`.
-func callerForHost(rec *nodeStateRecord, hostNode plan.NodeSpec, instance string) applyeval.CallerState {
+func (a *RunActor) callerForHost(rec *nodeStateRecord, hostNode plan.NodeSpec, instance string) CallerState {
 	switch hostNode.Kind {
 	case "merge":
-		return applyeval.MergeCaller(hostNode, applyeval.MergeRuntimeResult{
+		return MergeCaller(hostNode, MergeRuntimeResult{
 			Address:    rec.CanonicalAddress,
 			Name:       rec.DynamicKey,
 			WorkBranch: rec.WorkBranch,
@@ -286,25 +284,25 @@ func callerForHost(rec *nodeStateRecord, hostNode plan.NodeSpec, instance string
 		})
 	case "dynamic_worker":
 		res := toWorkerRuntimeResult(rec.CanonicalAddress, instance, rec)
-		return applyeval.DynamicWorkerCaller(hostNode, instance, res)
+		return DynamicWorkerCaller(hostNode, instance, res)
 	case "serialized_worker":
 		res := toWorkerRuntimeResult(rec.CanonicalAddress, instance, rec)
-		return applyeval.SerializedWorkerCaller(hostNode, instance, res, rec.RepoURL)
+		return SerializedWorkerCaller(hostNode, instance, res, rec.RepoURL)
 	default:
 		res := toWorkerRuntimeResult(rec.CanonicalAddress, nodeSimpleName(hostNode), rec)
-		return applyeval.WorkerCaller(hostNode, res)
+		return WorkerCaller(hostNode, res)
 	}
 }
 
 // predecessorOutputs decodes the outputs of the already successful steps before upto.
-func predecessorOutputs(rec *nodeStateRecord, upto int) ([]applyeval.AfterStepOutput, error) {
+func predecessorOutputs(rec *nodeStateRecord, upto int) ([]AfterStepOutput, error) {
 	if rec == nil || upto <= 0 {
 		return nil, nil
 	}
 	if upto > len(rec.AfterSteps) {
 		return nil, fmt.Errorf("run: after chain of %s has %d steps, cannot look up predecessors up to %d", rec.CanonicalAddress, len(rec.AfterSteps), upto)
 	}
-	out := make([]applyeval.AfterStepOutput, 0, upto)
+	out := make([]AfterStepOutput, 0, upto)
 	for _, step := range rec.AfterSteps[:upto] {
 		if step.Status != node.StatusSucceeded || step.Output == nil {
 			continue
@@ -313,8 +311,8 @@ func predecessorOutputs(rec *nodeStateRecord, upto int) ([]applyeval.AfterStepOu
 		if err != nil {
 			return nil, fmt.Errorf("run: decode output of after step %q: %w", step.Address, err)
 		}
-		out = append(out, applyeval.AfterStepOutput{
-			Step:   applyeval.AfterStepSpec{Index: step.Index, Kind: step.Kind, Address: step.Address},
+		out = append(out, AfterStepOutput{
+			Step:   AfterStepSpec{Index: step.Index, Kind: step.Kind, Address: step.Address},
 			Output: val,
 		})
 	}
@@ -336,17 +334,21 @@ func (a *RunActor) buildAfterStepRequest(
 	if hclCtx == nil {
 		return daemon.ExecuteActionRequest{}, nil, errAfterStepNoHLContext
 	}
-	stepSpec := applyeval.AfterStepSpec{Index: step.Index, Kind: step.Kind, Address: step.Address}
-	caller := callerForHost(rec, hostNode, instance)
+	stepSpec := AfterStepSpec{Index: step.Index, Kind: step.Kind, Address: step.Address}
+	caller := a.callerForHost(rec, hostNode, instance)
 	predecessors, err := predecessorOutputs(rec, step.Index)
 	if err != nil {
 		return daemon.ExecuteActionRequest{}, nil, err
 	}
-	tolerations, err := applyeval.EvalAfterActionTolerations(hclCtx, currentPlan, stepSpec, caller, predecessors)
+	tolerations, err := a.runHooks().EvalAfterActionTolerations(context.Background(), EvalAfterStepRequest{
+		EvalCtx: hclCtx, Scope: &EvalScope{Plan: currentPlan}, Step: stepSpec, Caller: caller, Predecessors: predecessors,
+	})
 	if err != nil {
 		return daemon.ExecuteActionRequest{}, nil, fmt.Errorf("run: evaluate tolerations of after step %q: %w", step.Address, err)
 	}
-	cfgVal, err := applyeval.EvalAfterStepConfig(hclCtx, currentPlan, stepSpec, caller, predecessors)
+	cfgVal, err := a.runHooks().EvalAfterStepConfig(context.Background(), EvalAfterStepRequest{
+		EvalCtx: hclCtx, Scope: &EvalScope{Plan: currentPlan}, Step: stepSpec, Caller: caller, Predecessors: predecessors,
+	})
 	if err != nil {
 		return daemon.ExecuteActionRequest{}, nil, err
 	}
@@ -354,7 +356,7 @@ func (a *RunActor) buildAfterStepRequest(
 	if err != nil {
 		return daemon.ExecuteActionRequest{}, nil, fmt.Errorf("run: encode config of after step %q: %w", step.Address, err)
 	}
-	callerWire, err := encodeAfterWireValue(applyeval.CallerValue(caller))
+	callerWire, err := encodeAfterWireValue(CallerValue(caller))
 	if err != nil {
 		return daemon.ExecuteActionRequest{}, nil, fmt.Errorf("run: encode caller of after step %q: %w", step.Address, err)
 	}
@@ -483,7 +485,7 @@ func parseActionBlockAddress(address string) (actionBlockAddress, error) {
 	if dot <= 0 || dot+1 >= len(addr) {
 		return actionBlockAddress{}, fmt.Errorf("run: after step address %q is not an action block reference", address)
 	}
-	if kind := addr[:dot]; kind != applyeval.AfterKindAction {
+	if kind := addr[:dot]; kind != AfterKindAction {
 		return actionBlockAddress{}, fmt.Errorf("run: after step address %q is not an action block reference", address)
 	}
 	rest := addr[dot+1:]
@@ -919,14 +921,14 @@ func applyFinalAfterStepOutcome(rec *nodeStateRecord) {
 // as a `github_pr` trap (which only passes once the pull request was merged) or as a `github_pr`
 // action block reached from the after chain.
 func isExternalMergeStep(step AfterStepRecord) bool {
-	if step.Kind == applyeval.AfterKindTrap {
-		return step.TrapType == trapspec.TypeGitHubPR
+	if step.Kind == AfterKindTrap {
+		return step.TrapType == TrapTypeGitHubPR
 	}
 	addr, err := parseActionBlockAddress(step.Address)
 	if err != nil {
 		return false
 	}
-	return addr.Type == trapspec.TypeGitHubPR
+	return addr.Type == TrapTypeGitHubPR
 }
 
 // externalMergedPair returns the (branch, sha) pair published by the last confirmed external merge
@@ -1072,14 +1074,14 @@ func (a *RunActor) startAfterStepAttemptLocked(
 	retry bool,
 ) error {
 	step := rec.AfterSteps[index]
-	if step.Kind == applyeval.AfterKindTrap {
+	if step.Kind == AfterKindTrap {
 		return a.suspendOnTrapStepLocked(st, loaded, canon, rec, index, res)
 	}
 	hostNode, scopePlan, parentPlans, prefix, ok := locateNodeScope(loaded.Plan, canon)
 	if !ok {
 		return fmt.Errorf("run: after chain host %q is not present in the plan", canon)
 	}
-	hclCtx, err := buildScopeEvalContext(st, scopePlan, parentPlans, prefix)
+	hclCtx, err := a.buildScopeEvalContext(st, scopePlan, parentPlans, prefix)
 	if err != nil {
 		return err
 	}
@@ -1307,7 +1309,7 @@ func (a *RunActor) suspendOnTrapStepLocked(
 		res.persist = true
 		return nil
 
-	case trapspec.TypeProbe, trapspec.TypeGitHubPR:
+	case TrapTypeProbe, TrapTypeGitHubPR:
 		return a.armTrapPollStepLocked(st, loaded, canon, rec, index, res)
 
 	default:
@@ -1382,16 +1384,18 @@ func (a *RunActor) buildTrapHumanCardRequest(
 	if err != nil {
 		return nil, err
 	}
-	hclCtx, err := buildScopeEvalContext(st, scopePlan, parentPlans, prefix)
+	hclCtx, err := a.buildScopeEvalContext(st, scopePlan, parentPlans, prefix)
 	if err != nil {
 		return nil, err
 	}
-	stepSpec := applyeval.AfterStepSpec{Index: step.Index, Kind: step.Kind, Address: step.Address}
+	stepSpec := AfterStepSpec{Index: step.Index, Kind: step.Kind, Address: step.Address}
 	predecessors, err := predecessorOutputs(rec, step.Index)
 	if err != nil {
 		return nil, err
 	}
-	cfg, err := applyeval.EvalAfterStepConfig(hclCtx, scopePlan, stepSpec, callerForHost(rec, hostNode, rec.DynamicKey), predecessors)
+	cfg, err := a.runHooks().EvalAfterStepConfig(context.Background(), EvalAfterStepRequest{
+		EvalCtx: hclCtx, Scope: &EvalScope{Plan: scopePlan}, Step: stepSpec, Caller: a.callerForHost(rec, hostNode, rec.DynamicKey), Predecessors: predecessors,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1455,7 +1459,7 @@ func (a *RunActor) expireTrapTimerStepLocked(
 	name := readCtyStringAttr(mustTrapPlanNode(loaded, canon, step.Address).Config, "name")
 	output, err := encodeTrapStepOutput(map[string]cty.Value{
 		"address":      cty.StringVal(step.Address),
-		"kind":         cty.StringVal(applyeval.AfterKindTrap),
+		"kind":         cty.StringVal(AfterKindTrap),
 		"type":         cty.StringVal("timer"),
 		"name":         cty.StringVal(name),
 		"completed_at": cty.StringVal(now.UTC().Format(time.RFC3339)),

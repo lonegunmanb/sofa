@@ -10,11 +10,8 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/applyeval"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/protocol"
-	trapruntime "github.com/lonegunmanb/sofa/internal/trap/runtime"
-	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -66,23 +63,23 @@ type trapPollReminderAction struct {
 
 // isTrapPollStep reports whether an after step is parked in a polling trap (probe / github_pr).
 func isTrapPollStep(step AfterStepRecord) bool {
-	if step.Kind != applyeval.AfterKindTrap {
+	if step.Kind != AfterKindTrap {
 		return false
 	}
-	return step.TrapType == trapspec.TypeProbe || step.TrapType == trapspec.TypeGitHubPR
+	return step.TrapType == TrapTypeProbe || step.TrapType == TrapTypeGitHubPR
 }
 
 // normalizedPollInterval is the effective cadence of a polling trap step.
 func normalizedPollInterval(step AfterStepRecord) time.Duration {
 	if step.PollInterval <= 0 {
-		return trapruntime.DefaultTrapPollInterval
+		return DefaultTrapPollInterval
 	}
 	return step.PollInterval
 }
 
 // pollDeadline converts the frozen timeout helper into the persisted deadline shape.
 func pollDeadline(armedAt time.Time, timeout *time.Duration) *time.Time {
-	deadline, ok := trapruntime.PollDeadline(armedAt, timeout)
+	deadline, ok := pollDeadlineAt(armedAt, timeout)
 	if !ok {
 		return nil
 	}
@@ -119,7 +116,7 @@ func (a *RunActor) armTrapPollStepLocked(
 
 	now := a.opts.Clock()
 	step.TrapType = nonEmptyString(strings.TrimSpace(cfg.Type), step.TrapType)
-	step.PollInterval = trapruntime.PollInterval(cfg)
+	step.PollInterval = effectivePollInterval(cfg)
 	if step.ArmedAt.IsZero() {
 		step.ArmedAt = now
 	}
@@ -137,7 +134,7 @@ func (a *RunActor) armTrapPollStepLocked(
 	res.persist = true
 
 	// An already elapsed outer timeout must fail before a single container is started.
-	if trapruntime.PollExpired(step.ArmedAt, now, cfg.Timeout) {
+	if pollExpired(step.ArmedAt, now, cfg.Timeout) {
 		a.failTrapPollTimeoutLocked(st, rec, index, cfg.Timeout, res)
 		return nil
 	}
@@ -181,32 +178,34 @@ func (a *RunActor) evalPollTrapConfigLocked(
 	canon string,
 	rec *nodeStateRecord,
 	index int,
-) (trapspec.TrapConfig, *plan.Plan, error) {
+) (TrapConfig, *plan.Plan, error) {
 	step := rec.AfterSteps[index]
 	hostNode, scopePlan, parentPlans, prefix, ok := locateNodeScope(loaded.Plan, canon)
 	if !ok {
-		return trapspec.TrapConfig{}, nil, fmt.Errorf("run: after chain host %q is not present in the plan", canon)
+		return TrapConfig{}, nil, fmt.Errorf("run: after chain host %q is not present in the plan", canon)
 	}
 	trapNode, err := findTrapPlanNodeOrErr(loaded.Plan, canon, step.Address)
 	if err != nil {
-		return trapspec.TrapConfig{}, nil, err
+		return TrapConfig{}, nil, err
 	}
-	hclCtx, err := buildScopeEvalContext(st, scopePlan, parentPlans, prefix)
+	hclCtx, err := a.buildScopeEvalContext(st, scopePlan, parentPlans, prefix)
 	if err != nil {
-		return trapspec.TrapConfig{}, nil, err
+		return TrapConfig{}, nil, err
 	}
 	predecessors, err := predecessorOutputs(rec, index)
 	if err != nil {
-		return trapspec.TrapConfig{}, nil, err
+		return TrapConfig{}, nil, err
 	}
-	cfg, err := applyeval.EvalPollTrapConfig(hclCtx, applyeval.PollTrapEvalInput{
-		Planned:      trapNode,
-		Step:         applyeval.AfterStepSpec{Index: step.Index, Kind: step.Kind, Address: step.Address},
-		Caller:       callerForHost(rec, hostNode, rec.DynamicKey),
+	cfg, err := a.runHooks().EvalPollTrapConfig(context.Background(), EvalPollTrapRequest{
+		EvalCtx:      hclCtx,
+		Scope:        &EvalScope{Plan: scopePlan},
+		TrapNode:     trapNode,
+		Step:         AfterStepSpec{Index: step.Index, Kind: step.Kind, Address: step.Address},
+		Caller:       a.callerForHost(rec, hostNode, rec.DynamicKey),
 		Predecessors: predecessors,
 	})
 	if err != nil {
-		return trapspec.TrapConfig{}, nil, err
+		return TrapConfig{}, nil, err
 	}
 	return cfg, scopePlan, nil
 }
@@ -228,7 +227,7 @@ func (a *RunActor) evalPollTrapTolerationsLocked(
 	if _, err := findTrapPlanNodeOrErr(loaded.Plan, canon, step.Address); err != nil {
 		return nil, err
 	}
-	hclCtx, err := buildScopeEvalContext(st, scopePlan, parentPlans, prefix)
+	hclCtx, err := a.buildScopeEvalContext(st, scopePlan, parentPlans, prefix)
 	if err != nil {
 		return nil, err
 	}
@@ -236,11 +235,13 @@ func (a *RunActor) evalPollTrapTolerationsLocked(
 	if err != nil {
 		return nil, err
 	}
-	tolerations, err := applyeval.EvalPollTrapTolerations(hclCtx, scopePlan, applyeval.AfterStepSpec{
-		Index:   step.Index,
-		Kind:    step.Kind,
-		Address: step.Address,
-	}, callerForHost(rec, hostNode, rec.DynamicKey), predecessors)
+	tolerations, err := a.runHooks().EvalPollTrapTolerations(context.Background(), EvalPollTrapRequest{
+		EvalCtx:      hclCtx,
+		Scope:        &EvalScope{Plan: scopePlan},
+		Step:         AfterStepSpec{Index: step.Index, Kind: step.Kind, Address: step.Address},
+		Caller:       a.callerForHost(rec, hostNode, rec.DynamicKey),
+		Predecessors: predecessors,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("run: evaluate tolerations of trap %q: %w", step.Address, err)
 	}
@@ -254,7 +255,7 @@ func (a *RunActor) trapPollExpectedHeadSHA(loaded *plan.LoadedArchive, canon str
 	if !ok {
 		return ""
 	}
-	return strings.TrimSpace(callerForHost(rec, hostNode, rec.DynamicKey).CommitSHA)
+	return strings.TrimSpace(a.callerForHost(rec, hostNode, rec.DynamicKey).CommitSHA)
 }
 
 // scheduleTrapPollIfDueLocked emits exactly one poll attempt when the step has none outstanding
@@ -320,7 +321,7 @@ func (a *RunActor) buildTrapPollRequest(
 	canon string,
 	rec *nodeStateRecord,
 	index int,
-	cfg trapspec.TrapConfig,
+	cfg TrapConfig,
 	now time.Time,
 ) (daemon.PollTrapRequest, error) {
 	step := rec.AfterSteps[index]
@@ -328,7 +329,7 @@ func (a *RunActor) buildTrapPollRequest(
 	if !ok {
 		return daemon.PollTrapRequest{}, fmt.Errorf("run: after chain host %q is not present in the plan", canon)
 	}
-	callerWire, err := encodeAfterWireValue(applyeval.CallerValue(callerForHost(rec, hostNode, rec.DynamicKey)))
+	callerWire, err := encodeAfterWireValue(CallerValue(a.callerForHost(rec, hostNode, rec.DynamicKey)))
 	if err != nil {
 		return daemon.PollTrapRequest{}, fmt.Errorf("run: encode caller of trap %q: %w", step.Address, err)
 	}
@@ -364,7 +365,7 @@ func (a *RunActor) buildTrapPollRequest(
 	}
 
 	switch step.TrapType {
-	case trapspec.TypeProbe:
+	case TrapTypeProbe:
 		req.ToolID = strings.TrimSpace(cfg.Tool)
 		req.SandboxRef, err = encodeAfterWireValue(cfg.Sandbox)
 		if err != nil {
@@ -383,7 +384,7 @@ func (a *RunActor) buildTrapPollRequest(
 			}
 			req.Sandbox = sandboxCfg
 		}
-	case trapspec.TypeGitHubPR:
+	case TrapTypeGitHubPR:
 		if req.Source, err = encodeAfterWireValue(cfg.Source); err != nil {
 			return daemon.PollTrapRequest{}, fmt.Errorf("run: encode source of trap %q: %w", step.Address, err)
 		}
@@ -481,7 +482,7 @@ func (a *RunActor) recordTrapPollReminderRegistration(ctx context.Context, canon
 func (a *RunActor) checkTrapPollTimeoutLocked(st *persistedRunState, rec *nodeStateRecord, index int, res *reconcilePlanResult) bool {
 	step := rec.AfterSteps[index]
 	timeout := trapPollTimeout(step)
-	if !trapruntime.PollExpired(step.ArmedAt, a.opts.Clock(), timeout) {
+	if !pollExpired(step.ArmedAt, a.opts.Clock(), timeout) {
 		return false
 	}
 	a.failTrapPollTimeoutLocked(st, rec, index, timeout, res)
@@ -502,7 +503,7 @@ func (a *RunActor) failTrapPollTimeoutLocked(
 	if timeout != nil {
 		remaining = *timeout
 	}
-	message := trapruntime.PollTimeoutError(step.Address, remaining, step.LastObserved).Error()
+	message := trapPollTimeoutError(step.Address, remaining, step.LastObserved).Error()
 	step.Status = node.StatusFailed
 	step.Outcome = "timeout"
 	step.ErrorMessage = message
@@ -659,13 +660,13 @@ func (a *RunActor) applyTrapPollResultLocked(
 	}
 	step.PollInFlight = false
 
-	switch trapruntime.PollState(resp.State) {
-	case trapruntime.PollWaiting:
+	switch trapPollState(resp.State) {
+	case trapPollWaiting:
 		step.LastObserved = nonEmptyString(strings.TrimSpace(resp.LastObserved), strings.TrimSpace(resp.Summary))
 		step.PollLastAt = now
 		return act, nil
 
-	case trapruntime.PollPass:
+	case trapPollPass:
 		step.Status = node.StatusSucceeded
 		step.Output = afterStepOutputOf(resp.Output)
 		step.UpdatedURL = resp.UpdatedURL
@@ -681,10 +682,10 @@ func (a *RunActor) applyTrapPollResultLocked(
 		act.reconcile = true
 		return act, nil
 
-	case trapruntime.PollRework:
+	case trapPollRework:
 		return a.applyTrapPollReworkLocked(st, loaded, rec, index, resp, now)
 
-	case trapruntime.PollPRClosed:
+	case trapPollPRClosed:
 		return a.applyTrapPollPRClosedLocked(st, rec, index, resp, now)
 
 	default:
@@ -966,7 +967,7 @@ func (a *RunActor) newTrapPRClosedCard(
 			{ID: "continue_rework", Label: "Continue with another rework round"},
 			{ID: "abort_run", Label: "Abort the run"},
 		},
-		TrapType:  nonEmptyString(strings.TrimSpace(step.TrapType), trapspec.TypeGitHubPR),
+		TrapType:  nonEmptyString(strings.TrimSpace(step.TrapType), TrapTypeGitHubPR),
 		TrapName:  step.Address,
 		CommitSHA: rec.CommitSHA,
 		CreatedAt: now.UTC(),

@@ -10,7 +10,6 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/plan"
-	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 )
 
 // These cases pin the dispatch-side precedence of resolveWorkerBasePair, including the upstream refs
@@ -19,7 +18,7 @@ import (
 func TestResolveWorkerBasePair_LockedPairIgnoresBlankUpstreamRefs(t *testing.T) {
 	rec := &nodeStateRecord{CanonicalAddress: "worker.a", BasedSource: "mergeBranch", BaseSHA: "shaMerge"}
 
-	src, sha, err := resolveWorkerBasePair(rec, workerspec.Config{
+	src, sha, err := resolveWorkerBasePair(rec, WorkerConfig{
 		UpstreamRef: "   ",
 		UpstreamSHA: "\t",
 	}, func(string) (string, error) {
@@ -34,7 +33,7 @@ func TestResolveWorkerBasePair_LockedPairIgnoresBlankUpstreamRefs(t *testing.T) 
 func TestResolveWorkerBasePair_LegacyLockedBaseFallsBackToUpstreamSHA(t *testing.T) {
 	rec := &nodeStateRecord{CanonicalAddress: "worker.a", BaseSHA: "shaMerge"}
 
-	src, sha, err := resolveWorkerBasePair(rec, workerspec.Config{
+	src, sha, err := resolveWorkerBasePair(rec, WorkerConfig{
 		UpstreamRef: "  ",
 		UpstreamSHA: "shaUpstream",
 	}, func(string) (string, error) {
@@ -49,7 +48,7 @@ func TestResolveWorkerBasePair_LegacyLockedBaseFallsBackToUpstreamSHA(t *testing
 func TestResolveWorkerBasePair_UnlockedWithoutUpstreamFailsBeforeMutation(t *testing.T) {
 	rec := &nodeStateRecord{CanonicalAddress: "worker.plan"}
 
-	src, sha, err := resolveWorkerBasePair(rec, workerspec.Config{
+	src, sha, err := resolveWorkerBasePair(rec, WorkerConfig{
 		UpstreamRef: " ",
 		UpstreamSHA: "\t",
 	}, func(string) (string, error) {
@@ -66,7 +65,7 @@ func TestResolveWorkerBasePair_UnlockedWithoutUpstreamFailsBeforeMutation(t *tes
 func TestResolveWorkerBasePair_UnlockedPinnedUpstreamSHA(t *testing.T) {
 	rec := &nodeStateRecord{CanonicalAddress: "worker.plan"}
 
-	src, sha, err := resolveWorkerBasePair(rec, workerspec.Config{
+	src, sha, err := resolveWorkerBasePair(rec, WorkerConfig{
 		UpstreamSHA: "  shaPin  ",
 	}, func(string) (string, error) {
 		t.Fatal("a pinned upstream SHA must not need branch base resolution")
@@ -81,7 +80,7 @@ func TestResolveWorkerBasePair_UnlockedUpstreamRefResolvesTrimmedRef(t *testing.
 	rec := &nodeStateRecord{CanonicalAddress: "worker.plan"}
 
 	var gotRef string
-	src, sha, err := resolveWorkerBasePair(rec, workerspec.Config{
+	src, sha, err := resolveWorkerBasePair(rec, WorkerConfig{
 		UpstreamRef: "  refs/heads/main  ",
 	}, func(ref string) (string, error) {
 		gotRef = ref
@@ -102,7 +101,7 @@ func TestResolveWorkerBasePair_WhitespaceOnlyPersistedSHAIsUnlocked(t *testing.T
 		BaseSHA:          "  \t ",
 	}
 
-	src, sha, err := resolveWorkerBasePair(rec, workerspec.Config{
+	src, sha, err := resolveWorkerBasePair(rec, WorkerConfig{
 		UpstreamRef: "refs/heads/main",
 		UpstreamSHA: "shaUpstream",
 	}, func(string) (string, error) {
@@ -119,7 +118,7 @@ func TestResolveWorkerBasePair_WhitespaceOnlyPersistedSHAIsUnlocked(t *testing.T
 func TestResolveWorkerBasePair_WhitespaceOnlyPersistedRefIsLegacy(t *testing.T) {
 	rec := &nodeStateRecord{CanonicalAddress: "worker.a", BasedSource: " \t ", BaseSHA: "shaMerge"}
 
-	src, sha, err := resolveWorkerBasePair(rec, workerspec.Config{
+	src, sha, err := resolveWorkerBasePair(rec, WorkerConfig{
 		UpstreamRef: "refs/heads/plan",
 	}, func(string) (string, error) {
 		t.Fatal("a locked base SHA must not need branch base resolution")
@@ -143,7 +142,7 @@ func TestPrepareWorkerDispatchLocked_ResolverErrorLeavesRecordUntouched(t *testi
 	out := res.dispatches
 
 	_, err := actor.prepareWorkerDispatchLocked(context.Background(), st, nil, nil, nil, nil, nil,
-		plan.NodeSpec{}, rec, workerspec.Config{UpstreamRef: "  refs/heads/unknown  "}, nil, res)
+		plan.NodeSpec{}, rec, WorkerConfig{UpstreamRef: "  refs/heads/unknown  "}, nil, res)
 
 	require.Error(t, err)
 	require.Equal(t, resolveErr, err, "the resolver error must surface unchanged")
@@ -166,7 +165,7 @@ func TestPrepareWorkerDispatchLocked_UnresolvableUpstreamLeavesRecordUntouched(t
 	out := res.dispatches
 
 	_, err := actor.prepareWorkerDispatchLocked(context.Background(), st, nil, nil, nil, nil, nil,
-		plan.NodeSpec{}, rec, workerspec.Config{UpstreamRef: "  ", UpstreamSHA: "\t"}, nil, res)
+		plan.NodeSpec{}, rec, WorkerConfig{UpstreamRef: "  ", UpstreamSHA: "\t"}, nil, res)
 
 	require.EqualError(t, err, "worker.demo upstream must resolve to a branch/tag ref or commit SHA")
 	assert.Empty(t, out)
