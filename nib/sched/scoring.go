@@ -3,7 +3,7 @@
 // Portions ported and trimmed from github.com/openwonton/openwonton.
 // See the LICENSE file in this directory for the full license text.
 
-package wontonsched
+package sched
 
 // ResourceTuple is a (CPU, memory) capacity vector: milli-CPU and bytes.
 type ResourceTuple struct {
