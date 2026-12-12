@@ -226,13 +226,44 @@ func normalizeTaintRequest(tokens []string) ([]string, error) {
 // Validation happens strictly before any mutation so a rejected request can
 // never leave a half-applied taint set behind.
 func UpdateTaints(st *State, pol Policy, req *regtypes.UpdateTaintsReq, now time.Time) (Verdict, *regtypes.UpdateTaintsResp, error) {
-	if req == nil {
-		return TaintsUnchanged, nil, errors.New("registry: update taints request is nil")
+	processID, mode, err := validateTaintUpdateRequest(req)
+	if err != nil {
+		return TaintsUnchanged, nil, err
 	}
 	pol = pol.Normalized()
+
+	ensureMaps(st)
+	proc, err := loadTaintTarget(st, processID)
+	if err != nil {
+		return TaintsUnchanged, nil, err
+	}
+
+	set, add, remove, err := normalizeTaintUpdateSets(req)
+	if err != nil {
+		return TaintsUnchanged, nil, err
+	}
+	next, err := buildTaintSet(proc.Taints, mode, set, add, remove)
+	if err != nil {
+		return TaintsUnchanged, nil, err
+	}
+
+	previous := cloneStrings(proc.Taints)
+	verdict, proc := applyTaintUpdate(st, pol, processID, proc, previous, next, now)
+	return verdict, &regtypes.UpdateTaintsResp{
+		ProcessID: processID,
+		Taints:    cloneStrings(proc.Taints),
+		Tainted:   len(proc.Taints) > 0,
+		Updated:   verdict != TaintsUnchanged,
+	}, nil
+}
+
+func validateTaintUpdateRequest(req *regtypes.UpdateTaintsReq) (string, regtypes.TaintUpdateMode, error) {
+	if req == nil {
+		return "", "", errors.New("registry: update taints request is nil")
+	}
 	processID := strings.TrimSpace(req.ProcessID)
 	if processID == "" {
-		return TaintsUnchanged, nil, errors.New("registry: process_id is required for a taint update")
+		return "", "", errors.New("registry: process_id is required for a taint update")
 	}
 	mode := regtypes.TaintUpdateMode(strings.TrimSpace(string(req.Mode)))
 	if mode == "" {
@@ -240,38 +271,42 @@ func UpdateTaints(st *State, pol Policy, req *regtypes.UpdateTaintsReq, now time
 	}
 	switch mode {
 	case regtypes.TaintUpdateModeSet, regtypes.TaintUpdateModeAdd, regtypes.TaintUpdateModeRemove:
+		return processID, mode, nil
 	default:
-		return TaintsUnchanged, nil, fmt.Errorf("registry: taint update mode %q is not one of set, add or remove", mode)
+		return "", "", fmt.Errorf("registry: taint update mode %q is not one of set, add or remove", mode)
 	}
+}
 
-	ensureMaps(st)
+func loadTaintTarget(st *State, processID string) (regtypes.ProcessRecord, error) {
 	proc, exists := st.Processes[processID]
 	if !exists {
-		return TaintsUnchanged, nil, regtypes.ErrWorkerNotFound
+		return regtypes.ProcessRecord{}, regtypes.ErrWorkerNotFound
 	}
 	if proc.Status == regtypes.StatusDead {
-		return TaintsUnchanged, nil, regtypes.ErrWorkerDead
+		return regtypes.ProcessRecord{}, regtypes.ErrWorkerDead
 	}
+	return proc, nil
+}
 
-	set, err := normalizeTaintRequest(req.Taints)
-	if err != nil {
-		return TaintsUnchanged, nil, fmt.Errorf("registry: invalid taint set: %w", err)
+func normalizeTaintUpdateSets(req *regtypes.UpdateTaintsReq) (set, add, remove []string, err error) {
+	if set, err = normalizeTaintRequest(req.Taints); err != nil {
+		return nil, nil, nil, fmt.Errorf("registry: invalid taint set: %w", err)
 	}
-	add, err := normalizeTaintRequest(req.Add)
-	if err != nil {
-		return TaintsUnchanged, nil, fmt.Errorf("registry: invalid taint set: %w", err)
+	if add, err = normalizeTaintRequest(req.Add); err != nil {
+		return nil, nil, nil, fmt.Errorf("registry: invalid taint set: %w", err)
 	}
-	remove, err := normalizeTaintRequest(req.Remove)
-	if err != nil {
-		return TaintsUnchanged, nil, fmt.Errorf("registry: invalid taint set: %w", err)
+	if remove, err = normalizeTaintRequest(req.Remove); err != nil {
+		return nil, nil, nil, fmt.Errorf("registry: invalid taint set: %w", err)
 	}
 	for _, token := range add {
 		if slices.Contains(remove, token) {
-			return TaintsUnchanged, nil, fmt.Errorf("registry: taint %q cannot be added and removed in the same update", token)
+			return nil, nil, nil, fmt.Errorf("registry: taint %q cannot be added and removed in the same update", token)
 		}
 	}
+	return set, add, remove, nil
+}
 
-	previous := cloneStrings(proc.Taints)
+func buildTaintSet(previous []string, mode regtypes.TaintUpdateMode, set, add, remove []string) ([]string, error) {
 	base := previous
 	if mode == regtypes.TaintUpdateModeSet {
 		base = set
@@ -292,38 +327,35 @@ func UpdateTaints(st *State, pol Policy, req *regtypes.UpdateTaintsReq, now time
 		}
 		next = kept
 	}
-	next, err = corespec.NormalizeTaintSet(next)
+	next, err := corespec.NormalizeTaintSet(next)
 	if err != nil {
-		return TaintsUnchanged, nil, fmt.Errorf("registry: invalid taint set: %w", err)
+		return nil, fmt.Errorf("registry: invalid taint set: %w", err)
 	}
+	return next, nil
+}
 
-	verdict := TaintsUnchanged
-	if !slices.Equal(previous, next) {
-		introduced := hasIntroducedNewTaint(previous, next)
-		proc.Taints = next
-		st.Processes[processID] = proc
-		verdict = TaintsApplied
-		if introduced && proc.ActiveSlots == 0 {
-			emitDrained(st, proc, regtypes.WorkerDrainReasonTaintedWhileIdle, now)
-		}
-		if len(previous) > 0 && len(next) == 0 {
-			verdict = TaintsCleared
-			emitTaintsCleared(st, previous, proc, now)
-		}
-		// The tolerance relation changed, so the head-of-line reservation may now
-		// target a different worker (or none at all).
-		reconcileDrain(st, now, pol.SchedulerAlg)
-		if st.ActiveDrain == nil {
-			ensureDrainReservation(st, drainEligibleClaim(st, pol.SchedulerAlg), now, pol.SchedulerAlg)
-		}
+func applyTaintUpdate(st *State, pol Policy, processID string, proc regtypes.ProcessRecord, previous, next []string, now time.Time) (Verdict, regtypes.ProcessRecord) {
+	if slices.Equal(previous, next) {
+		return TaintsUnchanged, proc
 	}
-
-	return verdict, &regtypes.UpdateTaintsResp{
-		ProcessID: processID,
-		Taints:    cloneStrings(proc.Taints),
-		Tainted:   len(proc.Taints) > 0,
-		Updated:   verdict != TaintsUnchanged,
-	}, nil
+	introduced := hasIntroducedNewTaint(previous, next)
+	proc.Taints = next
+	st.Processes[processID] = proc
+	verdict := TaintsApplied
+	if introduced && proc.ActiveSlots == 0 {
+		emitDrained(st, proc, regtypes.WorkerDrainReasonTaintedWhileIdle, now)
+	}
+	if len(previous) > 0 && len(next) == 0 {
+		verdict = TaintsCleared
+		emitTaintsCleared(st, previous, proc, now)
+	}
+	// The tolerance relation changed, so the head-of-line reservation may now
+	// target a different worker (or none at all).
+	reconcileDrain(st, now, pol.SchedulerAlg)
+	if st.ActiveDrain == nil {
+		ensureDrainReservation(st, drainEligibleClaim(st, pol.SchedulerAlg), now, pol.SchedulerAlg)
+	}
+	return verdict, proc
 }
 
 // Claim idempotently returns an existing valid lease for LeaseKey or places the
@@ -333,103 +365,33 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 		return ClaimRejected, nil, errors.New("registry: claim slot request is nil")
 	}
 	pol = pol.Normalized()
-	leaseKey := strings.TrimSpace(req.LeaseKey)
-	ownerType := strings.TrimSpace(req.OwnerActorType)
-	ownerID := strings.TrimSpace(req.OwnerActorID)
-	if leaseKey == "" {
-		return ClaimRejected, nil, errors.New("registry: lease_key is required")
+	leaseKey, ownerType, ownerID, requiredArch, err := validateDomainClaim(req)
+	if err != nil {
+		return ClaimRejected, nil, err
 	}
-	if ownerType == "" || ownerID == "" {
-		return ClaimRejected, nil, errors.New("registry: owner_actor_type and owner_actor_id are required")
-	}
-	requiredArch := strings.TrimSpace(req.RequiredArch)
 
 	ensureMaps(st)
 	pruneDeadRecords(st, now)
 	prunePendingClaims(st, now, pol.SchedulerAlg)
 
-	// Idempotent lookup by LeaseKey when the owning worker is still non-DEAD.
-	if existingLeaseID, ok := st.LeaseKeys[leaseKey]; ok {
-		if existingLease, found := st.Leases[existingLeaseID]; found {
-			if proc, procOK := st.Processes[existingLease.ProcessID]; procOK && proc.Status != regtypes.StatusDead {
-				// Reuse must satisfy the SAME capability predicate as fresh
-				// allocation, otherwise a lease granted before the capability was
-				// withdrawn would silently hand a host task back to a worker that
-				// no longer opted in.
-				if req.RequireHostSandbox && !proc.AllowHostSandbox {
-					// Fail closed WITHOUT touching the lease: this worker may still
-					// be executing the task, so releasing or transferring the slot
-					// here would risk double execution.
-					return ClaimRejected, &regtypes.ClaimSlotResp{Granted: false, Reason: ErrHostSandboxDenied.Error()}, nil
-				}
-				clearDrainFor(st, existingLease.LeaseKey, "")
-				return ClaimIdempotent, leaseResponse(existingLease), nil
-			}
-			// Stale lease referencing a DEAD or missing worker: clean it up before
-			// fresh allocation.
-			removeLease(st, existingLeaseID)
-		} else {
-			delete(st.LeaseKeys, leaseKey)
-		}
+	if verdict, resp, handled := reuseDomainLease(st, leaseKey, req); handled {
+		return verdict, resp, nil
 	}
 
 	milliCPU, memoryBytes := resolveDemand(req.MilliCPU, req.MemoryBytes)
 	outcome := rankCandidates(st, pol.SchedulerAlg, req, milliCPU, memoryBytes, requiredArch)
 	if outcome.found {
-		lease := regtypes.SlotLease{
-			LeaseID:          uuid.NewString(),
-			LeaseKey:         leaseKey,
-			ProcessID:        outcome.process.ProcessID,
-			AppID:            outcome.process.AppID,
-			OwnerActorType:   ownerType,
-			OwnerActorID:     ownerID,
-			RunID:            req.RunID,
-			NodeAddr:         req.NodeAddr,
-			MilliCPU:         milliCPU,
-			MemoryBytes:      memoryBytes,
-			DeviceIDs:        cloneStrings(outcome.deviceIDs),
-			AllocatedDevices: allocatedDevicesForLease(outcome.process.Devices, outcome.deviceIDs),
-			AcquiredAt:       now,
-		}
-		selected := outcome.process
-		selected.ActiveSlots++
-		st.Processes[selected.ProcessID] = selected
-		st.Leases[lease.LeaseID] = lease
-		st.LeaseKeys[lease.LeaseKey] = lease.LeaseID
-		removePendingClaim(st, leaseKey)
-		clearDrainFor(st, leaseKey, "")
-		// Only a NEW grant is announced: the idempotent replay above returns before
-		// this point, so a repeated LeaseKey never duplicates task_started.
-		emitTaskStarted(st, lease, selected, req.TaskKind, now)
-		return ClaimGranted, leaseResponse(lease), nil
+		verdict, lease := grantDomainClaim(st, req, leaseKey, ownerType, ownerID, now, milliCPU, memoryBytes, outcome)
+		return verdict, leaseResponse(lease), nil
 	}
 
 	if req.NoQueue {
 		// A short out-of-turn probe (poll_trap) must be able to ask "is a slot free
 		// right now?" without reserving a worker, queueing a claim or writing state.
-		return ClaimNoFit, &regtypes.ClaimSlotResp{
-			Granted:         false,
-			LeaseKey:        leaseKey,
-			RunID:           req.RunID,
-			NodeAddr:        req.NodeAddr,
-			MilliCPU:        milliCPU,
-			MemoryBytes:     memoryBytes,
-			Pending:         false,
-			Rejections:      outcome.rejections,
-			PendingQueueLen: 0,
-			Reason:          "no_queue: no fit (" + outcome.rejections.Summary() + ")",
-		}, nil
+		return ClaimNoFit, domainNoQueueResponse(req, leaseKey, milliCPU, memoryBytes, outcome), nil
 	}
 
-	claim := upsertPendingClaim(st, req, milliCPU, memoryBytes, now, outcome.rejections)
-	ensureDrainReservation(st, drainEligibleClaim(st, pol.SchedulerAlg), now, pol.SchedulerAlg)
-
-	reason := "queued: no fit (" + outcome.rejections.Summary() + ")"
-	if req.RequireHostSandbox && outcome.rejections.HostDisabled > 0 && !hasHostCapableWorker(st.Processes) {
-		reason = ErrHostSandboxDenied.Error() + "; " + outcome.rejections.Summary()
-	} else if _, satisfiable := findDrainTarget(st, pol.SchedulerAlg, claim); !satisfiable {
-		reason = "insufficient cluster capacity: " + reason
-	}
+	_, reason := queueDomainClaim(st, pol, req, leaseKey, milliCPU, memoryBytes, now, outcome)
 	return ClaimQueued, &regtypes.ClaimSlotResp{
 		Granted:         false,
 		LeaseKey:        leaseKey,
@@ -443,6 +405,108 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 		PendingQueueLen: len(st.PendingQueue),
 		Reason:          reason,
 	}, nil
+}
+
+func validateDomainClaim(req *regtypes.ClaimSlotReq) (leaseKey, ownerType, ownerID, requiredArch string, err error) {
+	leaseKey = strings.TrimSpace(req.LeaseKey)
+	ownerType = strings.TrimSpace(req.OwnerActorType)
+	ownerID = strings.TrimSpace(req.OwnerActorID)
+	if leaseKey == "" {
+		return "", "", "", "", errors.New("registry: lease_key is required")
+	}
+	if ownerType == "" || ownerID == "" {
+		return "", "", "", "", errors.New("registry: owner_actor_type and owner_actor_id are required")
+	}
+	return leaseKey, ownerType, ownerID, strings.TrimSpace(req.RequiredArch), nil
+}
+
+// reuseDomainLease returns an existing live-owner lease for the same LeaseKey. The handled
+// flag reports whether the caller has its answer (including a fail-closed host denial).
+func reuseDomainLease(st *State, leaseKey string, req *regtypes.ClaimSlotReq) (Verdict, *regtypes.ClaimSlotResp, bool) {
+	existingLeaseID, ok := st.LeaseKeys[leaseKey]
+	if !ok {
+		return ClaimRejected, nil, false
+	}
+	existingLease, found := st.Leases[existingLeaseID]
+	if !found {
+		delete(st.LeaseKeys, leaseKey)
+		return ClaimRejected, nil, false
+	}
+	proc, procOK := st.Processes[existingLease.ProcessID]
+	if !procOK || proc.Status == regtypes.StatusDead {
+		// Stale lease referencing a DEAD or missing worker: clean it up before
+		// fresh allocation.
+		removeLease(st, existingLeaseID)
+		return ClaimRejected, nil, false
+	}
+	// Reuse must satisfy the SAME capability predicate as fresh allocation, otherwise a
+	// lease granted before the capability was withdrawn would silently hand a host task
+	// back to a worker that no longer opted in.
+	if req.RequireHostSandbox && !proc.AllowHostSandbox {
+		// Fail closed WITHOUT touching the lease: this worker may still be executing the
+		// task, so releasing or transferring the slot here would risk double execution.
+		return ClaimRejected, &regtypes.ClaimSlotResp{Granted: false, Reason: ErrHostSandboxDenied.Error()}, true
+	}
+	clearDrainFor(st, existingLease.LeaseKey, "")
+	return ClaimIdempotent, leaseResponse(existingLease), true
+}
+
+// grantDomainClaim persists a new lease and returns the grant verdict and the new lease.
+func grantDomainClaim(st *State, req *regtypes.ClaimSlotReq, leaseKey, ownerType, ownerID string, now time.Time, milliCPU int64, memoryBytes uint64, outcome placementOutcome) (Verdict, regtypes.SlotLease) {
+	lease := regtypes.SlotLease{
+		LeaseID:          uuid.NewString(),
+		LeaseKey:         leaseKey,
+		ProcessID:        outcome.process.ProcessID,
+		AppID:            outcome.process.AppID,
+		OwnerActorType:   ownerType,
+		OwnerActorID:     ownerID,
+		RunID:            req.RunID,
+		NodeAddr:         req.NodeAddr,
+		MilliCPU:         milliCPU,
+		MemoryBytes:      memoryBytes,
+		DeviceIDs:        cloneStrings(outcome.deviceIDs),
+		AllocatedDevices: allocatedDevicesForLease(outcome.process.Devices, outcome.deviceIDs),
+		AcquiredAt:       now,
+	}
+	selected := outcome.process
+	selected.ActiveSlots++
+	st.Processes[selected.ProcessID] = selected
+	st.Leases[lease.LeaseID] = lease
+	st.LeaseKeys[lease.LeaseKey] = lease.LeaseID
+	removePendingClaim(st, leaseKey)
+	clearDrainFor(st, leaseKey, "")
+	// Only a NEW grant is announced: the idempotent replay above returns before
+	// this point, so a repeated LeaseKey never duplicates task_started.
+	emitTaskStarted(st, lease, selected, req.TaskKind, now)
+	return ClaimGranted, lease
+}
+
+func domainNoQueueResponse(req *regtypes.ClaimSlotReq, leaseKey string, milliCPU int64, memoryBytes uint64, outcome placementOutcome) *regtypes.ClaimSlotResp {
+	return &regtypes.ClaimSlotResp{
+		Granted:         false,
+		LeaseKey:        leaseKey,
+		RunID:           req.RunID,
+		NodeAddr:        req.NodeAddr,
+		MilliCPU:        milliCPU,
+		MemoryBytes:     memoryBytes,
+		Pending:         false,
+		Rejections:      outcome.rejections,
+		PendingQueueLen: 0,
+		Reason:          "no_queue: no fit (" + outcome.rejections.Summary() + ")",
+	}
+}
+
+func queueDomainClaim(st *State, pol Policy, req *regtypes.ClaimSlotReq, leaseKey string, milliCPU int64, memoryBytes uint64, now time.Time, outcome placementOutcome) (*regtypes.PendingClaim, string) {
+	claim := upsertPendingClaim(st, req, milliCPU, memoryBytes, now, outcome.rejections)
+	ensureDrainReservation(st, drainEligibleClaim(st, pol.SchedulerAlg), now, pol.SchedulerAlg)
+
+	reason := "queued: no fit (" + outcome.rejections.Summary() + ")"
+	if req.RequireHostSandbox && outcome.rejections.HostDisabled > 0 && !hasHostCapableWorker(st.Processes) {
+		reason = ErrHostSandboxDenied.Error() + "; " + outcome.rejections.Summary()
+	} else if _, satisfiable := findDrainTarget(st, pol.SchedulerAlg, claim); !satisfiable {
+		reason = "insufficient cluster capacity: " + reason
+	}
+	return claim, reason
 }
 
 // Release idempotently returns an active slot lease or closes the drain

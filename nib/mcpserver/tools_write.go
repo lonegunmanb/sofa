@@ -36,6 +36,12 @@ const (
 // Service port, which internal/server implements on top of the same orchestration the REST handlers
 // use, so the MCP surface can never drift away from the dashboard.
 func registerWriteTools(server *mcp.Server, h *Handler) {
+	registerRunWriteTools(server, h)
+	registerNodeWriteTools(server, h)
+	registerVarAndWorkerWriteTools(server, h)
+}
+
+func registerRunWriteTools(server *mcp.Server, h *Handler) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:  ToolMintPlanUpload,
 		Title: "Mint plan upload ticket",
@@ -72,7 +78,9 @@ func registerWriteTools(server *mcp.Server, h *Handler) {
 		Description: "Delete a run and release its resources. This cannot be undone.",
 		Annotations: destructiveAnnotations("Delete run"),
 	}, h.deleteRunTool)
+}
 
+func registerNodeWriteTools(server *mcp.Server, h *Handler) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        ToolRerunNode,
 		Title:       "Rerun node",
@@ -106,7 +114,9 @@ func registerWriteTools(server *mcp.Server, h *Handler) {
 			"Multi-question cards accept `answers` keyed by question id.",
 		Annotations: writeAnnotations("Respond decision"),
 	}, h.respondDecisionTool)
+}
 
+func registerVarAndWorkerWriteTools(server *mcp.Server, h *Handler) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:  ToolUpsertVars,
 		Title: "Upsert variables",

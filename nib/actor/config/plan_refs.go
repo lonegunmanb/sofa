@@ -330,95 +330,134 @@ func (idx *planIndex) collectReferencedBlockRefs(target indexedNode, dst map[str
 }
 
 func (idx *planIndex) collectWorkerRefs(entry indexedNode, workerCfg cty.Value, dst map[string]struct{}) {
-	hasExplicitResourceCfg := false
+	hasExplicitResourceCfg := idx.collectWorkerPrimaryResourceRefs(entry, workerCfg, dst)
+	if idx.collectWorkerQCRefs(entry, workerCfg, dst) {
+		hasExplicitResourceCfg = true
+	}
+	if idx.collectWorkerSourceRefs(entry, workerCfg, dst) {
+		hasExplicitResourceCfg = true
+	}
+	if idx.collectWorkerMCPRefs(entry, workerCfg, dst) {
+		hasExplicitResourceCfg = true
+	}
+	if idx.collectWorkerToolRefs(entry, workerCfg, dst) {
+		hasExplicitResourceCfg = true
+	}
+	// Fallback for minimal test plans where Config omits explicit resource references
+	// and wires dependencies directly via NodeSpec.Dependencies.
+	if !hasExplicitResourceCfg {
+		idx.collectWorkerDependencyFallback(entry, dst)
+	}
+}
 
+// collectWorkerPrimaryResourceRefs resolves the worker-level harness and model-provider
+// references. It reports whether either was configured explicitly.
+func (idx *planIndex) collectWorkerPrimaryResourceRefs(entry indexedNode, workerCfg cty.Value, dst map[string]struct{}) bool {
+	hasExplicit := false
 	if harnessObj, ok := ctyObjectAttr(workerCfg, "harness"); ok {
 		if addr, ok := ctyStringAttr(harnessObj, "address"); ok {
-			hasExplicitResourceCfg = true
-			if target, exists := idx.resolveRefAddr(entry, addr); exists {
-				extractResourceNodeRefs(target.node, dst)
-			}
+			hasExplicit = true
+			idx.collectAddressResourceRef(entry, addr, dst)
 		}
 	}
 	if mpObj, ok := ctyObjectAttr(workerCfg, "model_provider"); ok {
 		if addr, ok := ctyStringAttr(mpObj, "address"); ok {
-			hasExplicitResourceCfg = true
+			hasExplicit = true
+			idx.collectAddressResourceRef(entry, addr, dst)
+		}
+	}
+	return hasExplicit
+}
+
+// collectWorkerQCRefs resolves the QC harness, model provider, arbitrator and inline
+// arbitrator config. It reports whether the worker declared a qc block at all.
+func (idx *planIndex) collectWorkerQCRefs(entry indexedNode, workerCfg cty.Value, dst map[string]struct{}) bool {
+	qcObj, ok := ctyObjectAttr(workerCfg, "qc")
+	if !ok {
+		return false
+	}
+	if qcHarness, ok := ctyObjectAttr(qcObj, "harness"); ok {
+		if addr, ok := ctyStringAttr(qcHarness, "address"); ok {
+			idx.collectAddressResourceRef(entry, addr, dst)
+		}
+	}
+	if qcMP, ok := ctyObjectAttr(qcObj, "model_provider"); ok {
+		if addr, ok := ctyStringAttr(qcMP, "address"); ok {
+			idx.collectAddressResourceRef(entry, addr, dst)
+		}
+	}
+	// Duo-review experts are independent sessions with their own harness credentials and
+	// model-provider API keys: a worker that binds an arbitrator must authorize all three.
+	if arbitratorRef, ok := ctyObjectAttr(qcObj, "arbitrator"); ok {
+		if addr, ok := ctyStringAttr(arbitratorRef, "address"); ok {
 			if target, exists := idx.resolveRefAddr(entry, addr); exists {
+				idx.collectArbitratorRefs(target, target.node.Config, dst)
+			}
+		}
+	}
+	if arbitratorCfg, ok := ctyObjectAttr(qcObj, "arbitrator_config"); ok {
+		idx.collectArbitratorRefs(entry, arbitratorCfg, dst)
+	}
+	return true
+}
+
+// collectWorkerSourceRefs resolves source_url/upstream references. It reports whether
+// either source attribute was present.
+func (idx *planIndex) collectWorkerSourceRefs(entry indexedNode, workerCfg cty.Value, dst map[string]struct{}) bool {
+	if _, hasURL := ctyStringAttr(workerCfg, "source_url"); hasURL || ctyHasNonNullAttr(workerCfg, "upstream") {
+		idx.collectSourceRefsForNode(entry, workerCfg, dst)
+		return true
+	}
+	return false
+}
+
+// collectWorkerMCPRefs resolves MCP tool/resource ids. It reports whether any id exists.
+func (idx *planIndex) collectWorkerMCPRefs(entry indexedNode, workerCfg cty.Value, dst map[string]struct{}) bool {
+	mcpIDs := append(ctyStringSliceAttr(workerCfg, "mcp_tool_ids"), ctyStringSliceAttr(workerCfg, "mcp_resource_ids")...)
+	if len(mcpIDs) == 0 {
+		return false
+	}
+	for _, id := range mcpIDs {
+		if srv, ok := idx.mcpByToolID[id]; ok {
+			extractResourceNodeRefs(srv.node, dst)
+		} else if srv, ok := idx.mcpByResourceID[id]; ok {
+			extractResourceNodeRefs(srv.node, dst)
+		}
+	}
+	return true
+}
+
+// collectWorkerToolRefs resolves worker tool ids. It reports whether any id exists.
+func (idx *planIndex) collectWorkerToolRefs(entry indexedNode, workerCfg cty.Value, dst map[string]struct{}) bool {
+	toolIDs := collectWorkerToolIDs(workerCfg)
+	if len(toolIDs) == 0 {
+		return false
+	}
+	for _, toolID := range toolIDs {
+		if ts, ok := idx.lookupToolSpec(entry.modulePlan, toolID); ok {
+			if target, exists := idx.resolveToolNode(entry, ts); exists {
 				extractResourceNodeRefs(target.node, dst)
 			}
 		}
 	}
-	if qcObj, ok := ctyObjectAttr(workerCfg, "qc"); ok {
-		hasExplicitResourceCfg = true
-		if qcHarness, ok := ctyObjectAttr(qcObj, "harness"); ok {
-			if addr, ok := ctyStringAttr(qcHarness, "address"); ok {
-				if target, exists := idx.resolveRefAddr(entry, addr); exists {
-					extractResourceNodeRefs(target.node, dst)
-				}
-			}
-		}
-		if qcMP, ok := ctyObjectAttr(qcObj, "model_provider"); ok {
-			if addr, ok := ctyStringAttr(qcMP, "address"); ok {
-				if target, exists := idx.resolveRefAddr(entry, addr); exists {
-					extractResourceNodeRefs(target.node, dst)
-				}
-			}
-		}
-		// Duo-review experts are independent sessions with their own harness credentials and
-		// model-provider API keys: a worker that binds an arbitrator must authorize all three.
-		if arbitratorRef, ok := ctyObjectAttr(qcObj, "arbitrator"); ok {
-			if addr, ok := ctyStringAttr(arbitratorRef, "address"); ok {
-				if target, exists := idx.resolveRefAddr(entry, addr); exists {
-					idx.collectArbitratorRefs(target, target.node.Config, dst)
-				}
-			}
-		}
-		if arbitratorCfg, ok := ctyObjectAttr(qcObj, "arbitrator_config"); ok {
-			idx.collectArbitratorRefs(entry, arbitratorCfg, dst)
-		}
-	}
+	return true
+}
 
-	if _, hasURL := ctyStringAttr(workerCfg, "source_url"); hasURL || ctyHasNonNullAttr(workerCfg, "upstream") {
-		hasExplicitResourceCfg = true
-		idx.collectSourceRefsForNode(entry, workerCfg, dst)
-	}
-
-	mcpIDs := append(ctyStringSliceAttr(workerCfg, "mcp_tool_ids"), ctyStringSliceAttr(workerCfg, "mcp_resource_ids")...)
-	if len(mcpIDs) > 0 {
-		hasExplicitResourceCfg = true
-		for _, id := range mcpIDs {
-			if srv, ok := idx.mcpByToolID[id]; ok {
-				extractResourceNodeRefs(srv.node, dst)
-			} else if srv, ok := idx.mcpByResourceID[id]; ok {
-				extractResourceNodeRefs(srv.node, dst)
+func (idx *planIndex) collectWorkerDependencyFallback(entry indexedNode, dst map[string]struct{}) {
+	localMap := idx.byLocalInPlan[entry.modulePlan]
+	for _, depAddr := range entry.node.Dependencies {
+		if depEntry, ok := localMap[depAddr]; ok {
+			switch depEntry.node.Kind {
+			case "source", "model_provider", "harness", "mcp_server", "external_tool":
+				extractResourceNodeRefs(depEntry.node, dst)
 			}
 		}
 	}
+}
 
-	toolIDs := collectWorkerToolIDs(workerCfg)
-	if len(toolIDs) > 0 {
-		hasExplicitResourceCfg = true
-		for _, toolID := range toolIDs {
-			if ts, ok := idx.lookupToolSpec(entry.modulePlan, toolID); ok {
-				if target, exists := idx.resolveToolNode(entry, ts); exists {
-					extractResourceNodeRefs(target.node, dst)
-				}
-			}
-		}
-	}
-
-	// Fallback for minimal test plans where Config omits explicit resource references
-	// and wires dependencies directly via NodeSpec.Dependencies.
-	if !hasExplicitResourceCfg {
-		localMap := idx.byLocalInPlan[entry.modulePlan]
-		for _, depAddr := range entry.node.Dependencies {
-			if depEntry, ok := localMap[depAddr]; ok {
-				switch depEntry.node.Kind {
-				case "source", "model_provider", "harness", "mcp_server", "external_tool":
-					extractResourceNodeRefs(depEntry.node, dst)
-				}
-			}
-		}
+func (idx *planIndex) collectAddressResourceRef(entry indexedNode, addr string, dst map[string]struct{}) {
+	if target, exists := idx.resolveRefAddr(entry, addr); exists {
+		extractResourceNodeRefs(target.node, dst)
 	}
 }
 

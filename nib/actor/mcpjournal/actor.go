@@ -153,13 +153,7 @@ func (a *JournalActor) Query(ctx context.Context, req *QueryReq) (*QueryResp, er
 }
 
 func queryEntries(store *persistedJournalState, req *QueryReq, now time.Time) (*QueryResp, error) {
-	maxEvents := req.MaxEvents
-	if maxEvents <= 0 {
-		maxEvents = DefaultMaxEvents
-	}
-	if maxEvents > MaxPollEvents {
-		maxEvents = MaxPollEvents
-	}
+	maxEvents := clampQueryMaxEvents(req.MaxEvents)
 	// NextSeq is 1-based, but a never-written store may still be zero. Clamping here keeps the
 	// tail cursor at sequence 0 instead of underflowing to math.MaxUint64.
 	nextSeq := store.NextSeq
@@ -179,16 +173,7 @@ func queryEntries(store *persistedJournalState, req *QueryReq, now time.Time) (*
 		return nil, err
 	}
 
-	// Retention is a bound on every read path, not just on writes: an idle journal never appends,
-	// so nothing would ever evict and a query would happily replay week-old records. A caller's
-	// max_age_ms can only narrow the window, never widen it past MaxJournalAge.
-	ageCutoff := now.Add(-MaxJournalAge)
-	if req.MaxAgeMs > 0 {
-		if callerCutoff := now.Add(-time.Duration(req.MaxAgeMs) * time.Millisecond); callerCutoff.After(ageCutoff) {
-			ageCutoff = callerCutoff
-		}
-	}
-	expired := func(entry Entry) bool { return entry.Timestamp.Before(ageCutoff) }
+	ageCutoff := queryAgeCutoff(now, req.MaxAgeMs)
 
 	resp := &QueryResp{Entries: []Entry{}, JournalEpoch: store.JournalEpoch}
 	cursor := parts.Seq
@@ -196,17 +181,7 @@ func queryEntries(store *persistedJournalState, req *QueryReq, now time.Time) (*
 	// an epoch rotation), cannot be matched to retained records; the caller must resynchronize.
 	truncated := parts.Epoch != store.JournalEpoch || parts.Seq > tail
 
-	start := -1
-	for idx, entry := range store.Entries {
-		if expired(entry) {
-			continue
-		}
-		if entry.Seq <= parts.Seq {
-			continue
-		}
-		start = idx
-		break
-	}
+	start := firstRetainedIndex(store.Entries, parts.Seq, ageCutoff)
 	if start < 0 {
 		// Nothing retained after the cursor. Park the caller at the real tail instead of echoing a
 		// foreign sequence, which would hide every future event below it.
@@ -223,30 +198,78 @@ func queryEntries(store *persistedJournalState, req *QueryReq, now time.Time) (*
 		truncated = true
 	}
 
-	for idx := start; idx < len(store.Entries) && len(resp.Entries) < maxEvents; idx++ {
-		entry := store.Entries[idx]
-		if expired(entry) || entry.Seq <= cursor {
-			continue
-		}
-		resp.Entries = append(resp.Entries, entry)
-		cursor = entry.Seq
-	}
+	cursor = collectRetainedEntries(resp, store.Entries, start, cursor, maxEvents, ageCutoff)
 	if len(resp.Entries) == 0 {
 		// Every retained record in the window had expired: hand back the tail so the next poll
 		// starts from a position that can actually see new events.
 		cursor = tail
 		truncated = truncated || parts.Seq < tail
 	}
-	for _, entry := range store.Entries {
-		if entry.Seq <= cursor || expired(entry) {
-			continue
-		}
-		resp.HasMore = true
-		break
-	}
+	resp.HasMore = hasRetainedAfter(store.Entries, cursor, ageCutoff)
 	resp.Truncated = truncated
 	resp.Cursor = EncodeCursor(store.JournalEpoch, cursor)
 	return resp, nil
+}
+
+func clampQueryMaxEvents(maxEvents int) int {
+	if maxEvents <= 0 {
+		return DefaultMaxEvents
+	}
+	if maxEvents > MaxPollEvents {
+		return MaxPollEvents
+	}
+	return maxEvents
+}
+
+// queryAgeCutoff applies retention to every read path. A caller's max_age_ms can only narrow
+// the window, never widen it past MaxJournalAge.
+func queryAgeCutoff(now time.Time, maxAgeMs int64) time.Time {
+	ageCutoff := now.Add(-MaxJournalAge)
+	if maxAgeMs > 0 {
+		if callerCutoff := now.Add(-time.Duration(maxAgeMs) * time.Millisecond); callerCutoff.After(ageCutoff) {
+			ageCutoff = callerCutoff
+		}
+	}
+	return ageCutoff
+}
+
+func entryExpired(entry Entry, cutoff time.Time) bool {
+	return entry.Timestamp.Before(cutoff)
+}
+
+func firstRetainedIndex(entries []Entry, afterSeq uint64, cutoff time.Time) int {
+	for idx, entry := range entries {
+		if entryExpired(entry, cutoff) {
+			continue
+		}
+		if entry.Seq <= afterSeq {
+			continue
+		}
+		return idx
+	}
+	return -1
+}
+
+func collectRetainedEntries(resp *QueryResp, entries []Entry, start int, cursor uint64, maxEvents int, cutoff time.Time) uint64 {
+	for idx := start; idx < len(entries) && len(resp.Entries) < maxEvents; idx++ {
+		entry := entries[idx]
+		if entryExpired(entry, cutoff) || entry.Seq <= cursor {
+			continue
+		}
+		resp.Entries = append(resp.Entries, entry)
+		cursor = entry.Seq
+	}
+	return cursor
+}
+
+func hasRetainedAfter(entries []Entry, cursor uint64, cutoff time.Time) bool {
+	for _, entry := range entries {
+		if entry.Seq <= cursor || entryExpired(entry, cutoff) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // evict prunes expired records wherever they sit. Producer timestamps are not assumed to be

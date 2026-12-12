@@ -14,7 +14,10 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/config"
 	"github.com/lonegunmanb/sofa/nib/actor/node"
 	"github.com/lonegunmanb/sofa/nib/actor/run"
+	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/redact"
+	"github.com/lonegunmanb/sofa/nib/session"
 )
 
 const (
@@ -413,7 +416,10 @@ func (h *Handler) getNodeTool(ctx context.Context, _ *mcp.CallToolRequest, in ge
 	if projection == nil {
 		return nil, getNodeOut{}, fmt.Errorf("node %q not found in run %q", nodeAddr, runID)
 	}
+	return nil, h.buildGetNodeOut(projection), nil
+}
 
+func (h *Handler) buildGetNodeOut(projection *NodeProjection) getNodeOut {
 	out := getNodeOut{
 		RunID:                      projection.RunID,
 		NodeAddr:                   projection.NodeAddr,
@@ -433,8 +439,18 @@ func (h *Handler) getNodeTool(ctx context.Context, _ *mcp.CallToolRequest, in ge
 		workerConfig := *projection.WorkerConfig
 		out.WorkerConfig = &workerConfig
 	}
-	for _, cp := range projection.Checkpoints {
-		out.Checkpoints = append(out.Checkpoints, checkpointOut{
+	out.Checkpoints = projectNodeCheckpoints(projection.Checkpoints)
+	out.Conversation = projectNodeConversation(projection.Conversation)
+	out.DecisionCards = h.projectNodeDecisionCards(projection)
+	out.Artifacts = projectNodeArtifacts(projection.Artifacts)
+	out.HCL = projectNodeHCL(projection.HCL)
+	return out
+}
+
+func projectNodeCheckpoints(checkpoints []checkpoint.CheckpointRecord) []checkpointOut {
+	out := make([]checkpointOut, 0, len(checkpoints))
+	for _, cp := range checkpoints {
+		out = append(out, checkpointOut{
 			Seq:         cp.Seq,
 			TimelineSeq: cp.TimelineSeq,
 			Epoch:       cp.Epoch,
@@ -444,8 +460,13 @@ func (h *Handler) getNodeTool(ctx context.Context, _ *mcp.CallToolRequest, in ge
 			NextSteps:   cp.Diary.NextSteps,
 		})
 	}
-	for _, entry := range projection.Conversation {
-		out.Conversation = append(out.Conversation, messageOut{
+	return out
+}
+
+func projectNodeConversation(entries []session.ConversationEntry) []messageOut {
+	out := make([]messageOut, 0, len(entries))
+	for _, entry := range entries {
+		out = append(out, messageOut{
 			ID:        entry.ID,
 			Kind:      string(entry.Kind),
 			Text:      entry.Text,
@@ -453,14 +474,24 @@ func (h *Handler) getNodeTool(ctx context.Context, _ *mcp.CallToolRequest, in ge
 			CreatedAt: formatTime(entry.CreatedAt),
 		})
 	}
+	return out
+}
+
+func (h *Handler) projectNodeDecisionCards(projection *NodeProjection) []cardOut {
+	out := make([]cardOut, 0, len(projection.DecisionCards))
 	for _, card := range projection.DecisionCards {
-		out.DecisionCards = append(out.DecisionCards, h.cardOut(DecisionView{
+		out = append(out, h.cardOut(DecisionView{
 			Card:  card,
 			RunID: projection.RunID,
 		}))
 	}
-	for _, art := range projection.Artifacts {
-		out.Artifacts = append(out.Artifacts, artifactOut{
+	return out
+}
+
+func projectNodeArtifacts(artifacts []artifact.PublishedArtifact) []artifactOut {
+	out := make([]artifactOut, 0, len(artifacts))
+	for _, art := range artifacts {
+		out = append(out, artifactOut{
 			ID:        art.ID,
 			Name:      art.Name,
 			Type:      art.Type,
@@ -469,16 +500,20 @@ func (h *Handler) getNodeTool(ctx context.Context, _ *mcp.CallToolRequest, in ge
 			SizeBytes: art.SizeBytes,
 		})
 	}
-	if projection.HCL != nil {
-		out.HCL = &hclOut{
-			Kind:        projection.HCL.Kind,
-			HCL:         projection.HCL.HCL,
-			HasWorkHead: projection.HCL.HasWorkHead,
-			WorkHeadSHA: projection.HCL.WorkHeadSHA,
-			BaseSHA:     projection.HCL.BaseSHA,
-		}
+	return out
+}
+
+func projectNodeHCL(hcl *run.NodeHCLResponse) *hclOut {
+	if hcl == nil {
+		return nil
 	}
-	return nil, out, nil
+	return &hclOut{
+		Kind:        hcl.Kind,
+		HCL:         hcl.HCL,
+		HasWorkHead: hcl.HasWorkHead,
+		WorkHeadSHA: hcl.WorkHeadSHA,
+		BaseSHA:     hcl.BaseSHA,
+	}
 }
 
 // cardOut projects one decision card into the text-only MCP shape. It never carries widget HTML or a

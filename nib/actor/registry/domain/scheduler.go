@@ -149,33 +149,7 @@ func rankCandidates(state *State, alg wontonsched.ScoringStrategy, req *regtypes
 	for _, id := range ids {
 		proc := state.Processes[id]
 		attrs := processAttributes(proc)
-
-		switch {
-		case proc.Status != regtypes.StatusHealthy:
-			outcome.rejections.UnhealthyOrDead++
-			continue
-		case req.RequireHostSandbox && !proc.AllowHostSandbox:
-			outcome.rejections.HostDisabled++
-			continue
-		case !corespec.ToleratesAll(req.Tolerations, proc.Taints):
-			// The taint funnel sits between the capability firewall and every
-			// resource dimension, so an operator can fence a worker off the pool
-			// without inventing a fake shortage.
-			outcome.rejections.Tainted++
-			continue
-		}
-
-		constraintFailed := requiredArch != "" && !strings.EqualFold(strings.TrimSpace(proc.Arch), requiredArch)
-		if !constraintFailed {
-			for _, c := range req.Constraints {
-				if !c.Evaluate(attrs) {
-					constraintFailed = true
-					break
-				}
-			}
-		}
-		if constraintFailed {
-			outcome.rejections.Constraint++
+		if rejectIneligibleCandidate(&outcome, proc, req, requiredArch, attrs) {
 			continue
 		}
 
@@ -209,17 +183,60 @@ func rankCandidates(state *State, alg wontonsched.ScoringStrategy, req *regtypes
 			outcome.rejections.CPUMemory++
 			continue
 		}
-		score += affinityBonus(req.Affinities, attrs)
-
-		if !outcome.found || score > outcome.score ||
-			(score == outcome.score && proc.ProcessID < outcome.process.ProcessID) {
-			outcome.process = proc
-			outcome.deviceIDs = flattenAssignments(assignments)
-			outcome.score = score
-			outcome.found = true
-		}
+		considerCandidate(&outcome, proc, assignments, score+affinityBonus(req.Affinities, attrs))
 	}
 	return outcome
+}
+
+// rejectIneligibleCandidate applies the capability firewall and the static constraint
+// dimensions. It reports the FIRST failing dimension for this worker.
+func rejectIneligibleCandidate(outcome *placementOutcome, proc regtypes.ProcessRecord, req *regtypes.ClaimSlotReq, requiredArch string, attrs map[string]string) bool {
+	switch {
+	case proc.Status != regtypes.StatusHealthy:
+		outcome.rejections.UnhealthyOrDead++
+		return true
+	case req.RequireHostSandbox && !proc.AllowHostSandbox:
+		outcome.rejections.HostDisabled++
+		return true
+	case !corespec.ToleratesAll(req.Tolerations, proc.Taints):
+		// The taint funnel sits between the capability firewall and every
+		// resource dimension, so an operator can fence a worker off the pool
+		// without inventing a fake shortage.
+		outcome.rejections.Tainted++
+		return true
+	}
+	if candidateConstraintsFailed(proc, req, requiredArch, attrs) {
+		outcome.rejections.Constraint++
+		return true
+	}
+	return false
+}
+
+func candidateConstraintsFailed(proc regtypes.ProcessRecord, req *regtypes.ClaimSlotReq, requiredArch string, attrs map[string]string) bool {
+	if requiredArch != "" && !strings.EqualFold(strings.TrimSpace(proc.Arch), requiredArch) {
+		return true
+	}
+	for _, c := range req.Constraints {
+		if !c.Evaluate(attrs) {
+			return true
+		}
+	}
+	return false
+}
+
+// considerCandidate records a survivable candidate when it beats the current best score, breaking ties
+// by ascending process ID.
+func considerCandidate(o *placementOutcome, proc regtypes.ProcessRecord, assignments []wontonsched.DeviceAssignment, score float64) {
+	if o.found && score < o.score {
+		return
+	}
+	if o.found && score == o.score && proc.ProcessID >= o.process.ProcessID {
+		return
+	}
+	o.process = proc
+	o.deviceIDs = flattenAssignments(assignments)
+	o.score = score
+	o.found = true
 }
 
 func flattenAssignments(assignments []wontonsched.DeviceAssignment) []string {

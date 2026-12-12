@@ -76,80 +76,17 @@ type Options struct {
 // machine with the same defaults and optional boundary overrides the legacy
 // actor accepted.
 func NewProcessRegistryActor(opts Options) *ProcessRegistryActor {
-	hb := opts.HeartbeatInterval
-	if hb <= 0 {
-		hb = regtypes.DefaultHeartbeatInterval
-	}
-	suspect := opts.SuspectTimeout
-	if suspect <= 0 {
-		suspect = regtypes.DefaultSuspectTimeout
-	}
-	probe := opts.ProbeInterval
-	if probe <= 0 {
-		probe = regtypes.DefaultProbeInterval
-	}
-	deadThreshold := opts.DeadThreshold
-	if deadThreshold <= 0 {
-		deadThreshold = regtypes.DefaultDeadThreshold
-	}
-	pingTimeout := opts.PingTimeout
-	if pingTimeout <= 0 {
-		pingTimeout = defaultPingTimeout
-		if probe > 0 && probe < pingTimeout {
-			pingTimeout = probe
-		}
-	}
-	clock := opts.Clock
-	if clock == nil {
-		clock = func() time.Time { return time.Now().UTC() }
-	}
-	reminderName := strings.TrimSpace(opts.ReminderName)
-	if reminderName == "" {
-		reminderName = regtypes.DefaultReminderName
-	}
-
+	resolved := resolveRegistryOptions(opts)
 	a := &ProcessRegistryActor{}
-	deps := &registryEffects{
-		actor:             a,
-		clientProvider:    opts.ClientProvider,
-		prober:            opts.Prober,
-		deadNotifier:      opts.DeadNotifier,
-		reminderScheduler: opts.ReminderScheduler,
-		relayPublisher:    opts.RelayPublisher,
-		probeDispatcher:   opts.ProbeDispatcher,
-		clock:             clock,
-		nowFn:             opts.Now,
-		heartbeatInterval: hb,
-		suspectTimeout:    suspect,
-		probeInterval:     probe,
-		deadThreshold:     deadThreshold,
-		pingTimeout:       pingTimeout,
-		reminderName:      reminderName,
-		schedulerAlg:      opts.SchedulerAlg,
-		baseContext:       opts.BaseContext,
-		eventPublisher:    opts.EventPublisher,
-		eventPubSubName:   strings.TrimSpace(opts.PubSubName),
-		eventTopic:        strings.TrimSpace(opts.WorkerEventsTopic),
-	}
-	if deps.clientProvider != nil {
-		if deps.prober == nil {
-			deps.prober = &daprProber{clientProvider: deps.clientProvider}
-		}
-		if deps.deadNotifier == nil {
-			deps.deadNotifier = &daprDeadNotifier{clientProvider: deps.clientProvider}
-		}
-		if deps.reminderScheduler == nil {
-			deps.reminderScheduler = &daprReminderScheduler{clientProvider: deps.clientProvider}
-		}
-	}
+	deps := resolved.newEffects(a, opts)
 
 	logic := NewRegistryLogicWithOptions(RegistryPolicy{
 		SchedulerAlg:   opts.SchedulerAlg,
-		SuspectTimeout: suspect,
-		DeadThreshold:  deadThreshold,
-		PingTimeout:    pingTimeout,
+		SuspectTimeout: resolved.suspectTimeout,
+		DeadThreshold:  resolved.deadThreshold,
+		PingTimeout:    resolved.pingTimeout,
 	}, func() int64 { return deps.now().UnixNano() })
-	logic.SetHeartbeatInterval(hb)
+	logic.SetHeartbeatInterval(resolved.heartbeatInterval)
 	logic.effects = deps
 	a.logic = logic
 
@@ -174,6 +111,91 @@ func NewProcessRegistryActor(opts Options) *ProcessRegistryActor {
 	}
 	a.rt = actorrt.NewRuntime[RegistryCtrl, RegistryDomain]("", cfg)
 	return a
+}
+
+type resolvedRegistryOptions struct {
+	heartbeatInterval time.Duration
+	suspectTimeout    time.Duration
+	probeInterval     time.Duration
+	deadThreshold     int
+	pingTimeout       time.Duration
+	clock             func() time.Time
+	reminderName      string
+}
+
+func resolveRegistryOptions(opts Options) resolvedRegistryOptions {
+	resolved := resolvedRegistryOptions{
+		heartbeatInterval: opts.HeartbeatInterval,
+		suspectTimeout:    opts.SuspectTimeout,
+		probeInterval:     opts.ProbeInterval,
+		deadThreshold:     opts.DeadThreshold,
+		pingTimeout:       opts.PingTimeout,
+		clock:             opts.Clock,
+		reminderName:      strings.TrimSpace(opts.ReminderName),
+	}
+	if resolved.heartbeatInterval <= 0 {
+		resolved.heartbeatInterval = regtypes.DefaultHeartbeatInterval
+	}
+	if resolved.suspectTimeout <= 0 {
+		resolved.suspectTimeout = regtypes.DefaultSuspectTimeout
+	}
+	if resolved.probeInterval <= 0 {
+		resolved.probeInterval = regtypes.DefaultProbeInterval
+	}
+	if resolved.deadThreshold <= 0 {
+		resolved.deadThreshold = regtypes.DefaultDeadThreshold
+	}
+	if resolved.pingTimeout <= 0 {
+		resolved.pingTimeout = defaultPingTimeout
+		if resolved.probeInterval > 0 && resolved.probeInterval < resolved.pingTimeout {
+			resolved.pingTimeout = resolved.probeInterval
+		}
+	}
+	if resolved.clock == nil {
+		resolved.clock = func() time.Time { return time.Now().UTC() }
+	}
+	if resolved.reminderName == "" {
+		resolved.reminderName = regtypes.DefaultReminderName
+	}
+	return resolved
+}
+
+func (r resolvedRegistryOptions) newEffects(a *ProcessRegistryActor, opts Options) *registryEffects {
+	deps := &registryEffects{
+		actor:             a,
+		clientProvider:    opts.ClientProvider,
+		prober:            opts.Prober,
+		deadNotifier:      opts.DeadNotifier,
+		reminderScheduler: opts.ReminderScheduler,
+		relayPublisher:    opts.RelayPublisher,
+		probeDispatcher:   opts.ProbeDispatcher,
+		clock:             r.clock,
+		nowFn:             opts.Now,
+		heartbeatInterval: r.heartbeatInterval,
+		suspectTimeout:    r.suspectTimeout,
+		probeInterval:     r.probeInterval,
+		deadThreshold:     r.deadThreshold,
+		pingTimeout:       r.pingTimeout,
+		reminderName:      r.reminderName,
+		schedulerAlg:      opts.SchedulerAlg,
+		baseContext:       opts.BaseContext,
+		eventPublisher:    opts.EventPublisher,
+		eventPubSubName:   strings.TrimSpace(opts.PubSubName),
+		eventTopic:        strings.TrimSpace(opts.WorkerEventsTopic),
+	}
+	if deps.clientProvider == nil {
+		return deps
+	}
+	if deps.prober == nil {
+		deps.prober = &daprProber{clientProvider: deps.clientProvider}
+	}
+	if deps.deadNotifier == nil {
+		deps.deadNotifier = &daprDeadNotifier{clientProvider: deps.clientProvider}
+	}
+	if deps.reminderScheduler == nil {
+		deps.reminderScheduler = &daprReminderScheduler{clientProvider: deps.clientProvider}
+	}
+	return deps
 }
 
 // SetStateManager binds state persistence to daprhost.NewActorStateManager when a

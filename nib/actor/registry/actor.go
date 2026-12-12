@@ -202,22 +202,10 @@ func (a *ProcessRegistryActor) SetStateManager(sm actor.StateManagerContext) {
 
 // RegisterProcess registers a healthy worker process and ensures the liveness sweep reminder is active.
 func (a *ProcessRegistryActor) RegisterProcess(ctx context.Context, req *RegisterProcessReq) (*RegisterProcessResp, error) {
-	if req == nil {
-		return nil, errors.New("registry: register request is nil")
+	processID, appID, maxConc, arch, err := validateRegisterProcess(req)
+	if err != nil {
+		return nil, err
 	}
-	processID := strings.TrimSpace(req.ProcessID)
-	appID := strings.TrimSpace(req.AppID)
-	if processID == "" {
-		return nil, errors.New("registry: process_id is required")
-	}
-	if appID == "" {
-		return nil, errors.New("registry: app_id is required")
-	}
-	maxConc := req.MaxConcurrency
-	if maxConc <= 0 {
-		maxConc = DefaultWorkerMaxConcurrency
-	}
-	arch := strings.TrimSpace(req.Arch)
 
 	a.mu.Lock()
 	state, err := a.loadState(ctx)
@@ -228,48 +216,10 @@ func (a *ProcessRegistryActor) RegisterProcess(ctx context.Context, req *Registe
 	state.ensureMaps()
 	pruneDeadRecords(&state, a.now())
 
-	if existing, ok := state.Processes[processID]; ok {
-		if existing.Status == StatusDead {
-			a.mu.Unlock()
-			return nil, fmt.Errorf("registry: process_id %q is DEAD and cannot be re-registered; rotate process_id", processID)
-		}
-		existing.AppID = appID
-		existing.MaxConcurrency = maxConc
-		if arch != "" {
-			existing.Arch = arch
-		}
-		existing.TotalMilliCPU = req.TotalMilliCPU
-		existing.AllocatableMilliCPU = req.AllocatableMilliCPU
-		existing.TotalMemoryBytes = req.TotalMemoryBytes
-		existing.AllocatableMemoryBytes = req.AllocatableMemoryBytes
-		existing.Attributes = cloneAttributes(req.Attributes)
-		existing.Devices = devicehealth.Clone(req.Devices)
-		existing.AllowHostSandbox = req.AllowHostSandbox
-		existing.Status = StatusHealthy
-		existing.LastHeartbeatAt = a.clock()
-		existing.ConsecutiveFailures = 0
-		existing.LastProbeError = ""
-		state.Processes[processID] = existing
-	} else {
-		now := a.clock()
-		state.Processes[processID] = ProcessRecord{
-			ProcessID:              processID,
-			AppID:                  appID,
-			MaxConcurrency:         maxConc,
-			Arch:                   arch,
-			TotalMilliCPU:          req.TotalMilliCPU,
-			AllocatableMilliCPU:    req.AllocatableMilliCPU,
-			TotalMemoryBytes:       req.TotalMemoryBytes,
-			AllocatableMemoryBytes: req.AllocatableMemoryBytes,
-			Attributes:             cloneAttributes(req.Attributes),
-			Devices:                devicehealth.Clone(req.Devices),
-			AllowHostSandbox:       req.AllowHostSandbox,
-			Status:                 StatusHealthy,
-			RegisteredAt:           now,
-			LastHeartbeatAt:        now,
-		}
+	if err := a.upsertRegisteredProcess(&state, req, processID, appID, maxConc, arch); err != nil {
+		a.mu.Unlock()
+		return nil, err
 	}
-
 	if err := a.saveState(ctx, state); err != nil {
 		a.mu.Unlock()
 		return nil, err
@@ -292,6 +242,75 @@ func (a *ProcessRegistryActor) RegisterProcess(ctx context.Context, req *Registe
 		Status:              StatusHealthy,
 		HeartbeatIntervalMs: a.heartbeatInterval.Milliseconds(),
 	}, nil
+}
+
+func validateRegisterProcess(req *RegisterProcessReq) (processID, appID string, maxConc int, arch string, err error) {
+	if req == nil {
+		return "", "", 0, "", errors.New("registry: register request is nil")
+	}
+	processID = strings.TrimSpace(req.ProcessID)
+	appID = strings.TrimSpace(req.AppID)
+	if processID == "" {
+		return "", "", 0, "", errors.New("registry: process_id is required")
+	}
+	if appID == "" {
+		return "", "", 0, "", errors.New("registry: app_id is required")
+	}
+	maxConc = req.MaxConcurrency
+	if maxConc <= 0 {
+		maxConc = DefaultWorkerMaxConcurrency
+	}
+	return processID, appID, maxConc, strings.TrimSpace(req.Arch), nil
+}
+
+func (a *ProcessRegistryActor) upsertRegisteredProcess(
+	state *persistedRegistryState,
+	req *RegisterProcessReq,
+	processID, appID string,
+	maxConc int,
+	arch string,
+) error {
+	if existing, ok := state.Processes[processID]; ok {
+		if existing.Status == StatusDead {
+			return fmt.Errorf("registry: process_id %q is DEAD and cannot be re-registered; rotate process_id", processID)
+		}
+		existing.AppID = appID
+		existing.MaxConcurrency = maxConc
+		if arch != "" {
+			existing.Arch = arch
+		}
+		existing.TotalMilliCPU = req.TotalMilliCPU
+		existing.AllocatableMilliCPU = req.AllocatableMilliCPU
+		existing.TotalMemoryBytes = req.TotalMemoryBytes
+		existing.AllocatableMemoryBytes = req.AllocatableMemoryBytes
+		existing.Attributes = cloneAttributes(req.Attributes)
+		existing.Devices = devicehealth.Clone(req.Devices)
+		existing.AllowHostSandbox = req.AllowHostSandbox
+		existing.Status = StatusHealthy
+		existing.LastHeartbeatAt = a.clock()
+		existing.ConsecutiveFailures = 0
+		existing.LastProbeError = ""
+		state.Processes[processID] = existing
+		return nil
+	}
+	now := a.clock()
+	state.Processes[processID] = ProcessRecord{
+		ProcessID:              processID,
+		AppID:                  appID,
+		MaxConcurrency:         maxConc,
+		Arch:                   arch,
+		TotalMilliCPU:          req.TotalMilliCPU,
+		AllocatableMilliCPU:    req.AllocatableMilliCPU,
+		TotalMemoryBytes:       req.TotalMemoryBytes,
+		AllocatableMemoryBytes: req.AllocatableMemoryBytes,
+		Attributes:             cloneAttributes(req.Attributes),
+		Devices:                devicehealth.Clone(req.Devices),
+		AllowHostSandbox:       req.AllowHostSandbox,
+		Status:                 StatusHealthy,
+		RegisteredAt:           now,
+		LastHeartbeatAt:        now,
+	}
+	return nil
 }
 
 // Heartbeat refreshes a worker's liveness timestamp or forces self-fencing when unknown or DEAD.
@@ -384,19 +403,10 @@ func (a *ProcessRegistryActor) ReportSuspect(ctx context.Context, req *ReportSus
 // the best-scoring worker across the six-dimension funnel. When nothing fits, the claim joins
 // the FIFO pending queue and the response reports the rejection funnel plus a retry hint.
 func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *ClaimSlotReq) (*ClaimSlotResp, error) {
-	if req == nil {
-		return nil, errors.New("registry: claim slot request is nil")
+	leaseKey, ownerType, ownerID, requiredArch, err := validateClaimSlot(req)
+	if err != nil {
+		return nil, err
 	}
-	leaseKey := strings.TrimSpace(req.LeaseKey)
-	if leaseKey == "" {
-		return nil, errors.New("registry: lease_key is required")
-	}
-	ownerType := strings.TrimSpace(req.OwnerActorType)
-	ownerID := strings.TrimSpace(req.OwnerActorID)
-	if ownerType == "" || ownerID == "" {
-		return nil, errors.New("registry: owner_actor_type and owner_actor_id are required")
-	}
-	requiredArch := strings.TrimSpace(req.RequiredArch)
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -411,80 +421,17 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *ClaimSlotReq)
 	pruneDeadRecords(&state, now)
 	a.prunePendingClaims(&state, now)
 
-	// Idempotent lookup by LeaseKey when the owning worker is still non-DEAD.
-	if existingLeaseID, ok := state.LeaseKeys[leaseKey]; ok {
-		if existingLease, found := state.Leases[existingLeaseID]; found {
-			if proc, procOK := state.Processes[existingLease.ProcessID]; procOK && proc.Status != StatusDead {
-				// Reuse must satisfy the SAME capability predicate as fresh allocation, otherwise
-				// a lease granted before the capability was withdrawn would silently hand a host
-				// task back to a worker that no longer opted in (INV-3).
-				if req.RequireHostSandbox && !proc.AllowHostSandbox {
-					// Fail closed WITHOUT touching the lease: unlike the DEAD-owner branch above,
-					// this worker may still be executing the task, so releasing or transferring
-					// the slot here would risk double execution. The caller keeps retrying and the
-					// lease frees through the normal release/outcome flow.
-					return &ClaimSlotResp{
-						Granted: false,
-						Reason:  hostSandboxClaimDeniedReason,
-					}, nil
-				}
-				clearDrainFor(&state, existingLease.LeaseKey, "")
-				if err := a.saveState(ctx, state); err != nil {
-					return nil, err
-				}
-				return leaseResponse(existingLease, 0), nil
-			}
-			// Stale lease referencing a DEAD or missing worker: clean it up before fresh allocation.
-			a.removeLeaseLocked(&state, existingLeaseID)
-		} else {
-			delete(state.LeaseKeys, leaseKey)
-		}
+	if resp, handled, err := a.reuseExistingLeaseLocked(ctx, &state, leaseKey, req); handled {
+		return resp, err
 	}
 
 	milliCPU, memoryBytes := resolveDemand(req.MilliCPU, req.MemoryBytes)
 	outcome := a.rankCandidates(&state, req, milliCPU, memoryBytes, requiredArch)
 	if outcome.found {
-		lease := SlotLease{
-			LeaseID:          uuid.NewString(),
-			LeaseKey:         leaseKey,
-			ProcessID:        outcome.process.ProcessID,
-			AppID:            outcome.process.AppID,
-			OwnerActorType:   ownerType,
-			OwnerActorID:     ownerID,
-			RunID:            req.RunID,
-			NodeAddr:         req.NodeAddr,
-			MilliCPU:         milliCPU,
-			MemoryBytes:      memoryBytes,
-			DeviceIDs:        cloneStrings(outcome.deviceIDs),
-			AllocatedDevices: allocatedDevicesForLease(outcome.process.Devices, outcome.deviceIDs),
-			AcquiredAt:       now,
-		}
-		selected := outcome.process
-		selected.ActiveSlots++
-		state.Processes[selected.ProcessID] = selected
-		state.Leases[lease.LeaseID] = lease
-		state.LeaseKeys[lease.LeaseKey] = lease.LeaseID
-		removePendingClaim(&state, leaseKey)
-		clearDrainFor(&state, leaseKey, "")
-
-		if err := a.saveState(ctx, state); err != nil {
-			return nil, err
-		}
-		return leaseResponse(lease, 0), nil
+		return a.persistGrantedLeaseLocked(ctx, &state, req, leaseKey, ownerType, ownerID, now, milliCPU, memoryBytes, outcome)
 	}
 
-	claim := upsertPendingClaim(&state, req, milliCPU, memoryBytes, now, outcome.rejections)
-	a.ensureDrainReservation(&state, a.drainEligibleClaim(&state), now)
-
-	reason := "queued: no fit (" + outcome.rejections.Summary() + ")"
-	if req.RequireHostSandbox && outcome.rejections.HostDisabled > 0 && !hasHostCapableWorker(state.Processes) {
-		// Keep the operator-facing remedy for the pure capability-miss case; the funnel summary
-		// would otherwise blame capacity that is not the actual blocker.
-		reason = hostSandboxClaimDeniedReason + "; " + outcome.rejections.Summary()
-	} else if _, satisfiable := a.findDrainTarget(&state, claim); !satisfiable {
-		reason = "insufficient cluster capacity: " + reason
-	}
-
+	_, reason := a.queuePendingClaimLocked(&state, req, leaseKey, milliCPU, memoryBytes, now, outcome)
 	if err := a.saveState(ctx, state); err != nil {
 		return nil, err
 	}
@@ -501,6 +448,127 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *ClaimSlotReq)
 		PendingQueueLen: len(state.PendingQueue),
 		Reason:          reason,
 	}, nil
+}
+
+func validateClaimSlot(req *ClaimSlotReq) (leaseKey, ownerType, ownerID, requiredArch string, err error) {
+	if req == nil {
+		return "", "", "", "", errors.New("registry: claim slot request is nil")
+	}
+	leaseKey = strings.TrimSpace(req.LeaseKey)
+	if leaseKey == "" {
+		return "", "", "", "", errors.New("registry: lease_key is required")
+	}
+	ownerType = strings.TrimSpace(req.OwnerActorType)
+	ownerID = strings.TrimSpace(req.OwnerActorID)
+	if ownerType == "" || ownerID == "" {
+		return "", "", "", "", errors.New("registry: owner_actor_type and owner_actor_id are required")
+	}
+	return leaseKey, ownerType, ownerID, strings.TrimSpace(req.RequiredArch), nil
+}
+
+// reuseExistingLeaseLocked returns an existing live-owner lease for the same LeaseKey. The
+// handled flag reports whether the caller has its answer (including the fail-closed host
+// capability denial) and must not allocate a fresh slot.
+func (a *ProcessRegistryActor) reuseExistingLeaseLocked(
+	ctx context.Context,
+	state *persistedRegistryState,
+	leaseKey string,
+	req *ClaimSlotReq,
+) (*ClaimSlotResp, bool, error) {
+	existingLeaseID, ok := state.LeaseKeys[leaseKey]
+	if !ok {
+		return nil, false, nil
+	}
+	existingLease, found := state.Leases[existingLeaseID]
+	if !found {
+		delete(state.LeaseKeys, leaseKey)
+		return nil, false, nil
+	}
+	proc, procOK := state.Processes[existingLease.ProcessID]
+	if !procOK || proc.Status == StatusDead {
+		// Stale lease referencing a DEAD or missing worker: clean it up before fresh allocation.
+		a.removeLeaseLocked(state, existingLeaseID)
+		return nil, false, nil
+	}
+	// Reuse must satisfy the SAME capability predicate as fresh allocation, otherwise a lease
+	// granted before the capability was withdrawn would silently hand a host task back to a
+	// worker that no longer opted in (INV-3).
+	if req.RequireHostSandbox && !proc.AllowHostSandbox {
+		// Fail closed WITHOUT touching the lease: unlike a DEAD owner, this worker may still be
+		// executing the task, so releasing or transferring the slot would risk double execution.
+		// The caller keeps retrying and the lease frees through the normal release/outcome flow.
+		return &ClaimSlotResp{
+			Granted: false,
+			Reason:  hostSandboxClaimDeniedReason,
+		}, true, nil
+	}
+	clearDrainFor(state, existingLease.LeaseKey, "")
+	if err := a.saveState(ctx, *state); err != nil {
+		return nil, true, err
+	}
+	return leaseResponse(existingLease, 0), true, nil
+}
+
+func (a *ProcessRegistryActor) persistGrantedLeaseLocked(
+	ctx context.Context,
+	state *persistedRegistryState,
+	req *ClaimSlotReq,
+	leaseKey, ownerType, ownerID string,
+	now time.Time,
+	milliCPU int64,
+	memoryBytes uint64,
+	outcome placementOutcome,
+) (*ClaimSlotResp, error) {
+	lease := SlotLease{
+		LeaseID:          uuid.NewString(),
+		LeaseKey:         leaseKey,
+		ProcessID:        outcome.process.ProcessID,
+		AppID:            outcome.process.AppID,
+		OwnerActorType:   ownerType,
+		OwnerActorID:     ownerID,
+		RunID:            req.RunID,
+		NodeAddr:         req.NodeAddr,
+		MilliCPU:         milliCPU,
+		MemoryBytes:      memoryBytes,
+		DeviceIDs:        cloneStrings(outcome.deviceIDs),
+		AllocatedDevices: allocatedDevicesForLease(outcome.process.Devices, outcome.deviceIDs),
+		AcquiredAt:       now,
+	}
+	selected := outcome.process
+	selected.ActiveSlots++
+	state.Processes[selected.ProcessID] = selected
+	state.Leases[lease.LeaseID] = lease
+	state.LeaseKeys[lease.LeaseKey] = lease.LeaseID
+	removePendingClaim(state, leaseKey)
+	clearDrainFor(state, leaseKey, "")
+
+	if err := a.saveState(ctx, *state); err != nil {
+		return nil, err
+	}
+	return leaseResponse(lease, 0), nil
+}
+
+func (a *ProcessRegistryActor) queuePendingClaimLocked(
+	state *persistedRegistryState,
+	req *ClaimSlotReq,
+	leaseKey string,
+	milliCPU int64,
+	memoryBytes uint64,
+	now time.Time,
+	outcome placementOutcome,
+) (*PendingClaim, string) {
+	claim := upsertPendingClaim(state, req, milliCPU, memoryBytes, now, outcome.rejections)
+	a.ensureDrainReservation(state, a.drainEligibleClaim(state), now)
+
+	reason := "queued: no fit (" + outcome.rejections.Summary() + ")"
+	if req.RequireHostSandbox && outcome.rejections.HostDisabled > 0 && !hasHostCapableWorker(state.Processes) {
+		// Keep the operator-facing remedy for the pure capability-miss case; the funnel summary
+		// would otherwise blame capacity that is not the actual blocker.
+		reason = hostSandboxClaimDeniedReason + "; " + outcome.rejections.Summary()
+	} else if _, satisfiable := a.findDrainTarget(state, claim); !satisfiable {
+		reason = "insufficient cluster capacity: " + reason
+	}
+	return claim, reason
 }
 
 // leaseResponse renders a granted claim from its persisted lease.
@@ -674,6 +742,19 @@ func (a *ProcessRegistryActor) ListProcesses(ctx context.Context, _ *ListProcess
 	}, nil
 }
 
+// probeTarget captures one SUSPECT process snapshot for an out-of-turn or synchronous probe.
+type probeTarget struct {
+	processID           string
+	appID               string
+	snapshotHeartbeated time.Time
+}
+
+// probeOutcome binds a synchronous probe result to its snapshot.
+type probeOutcome struct {
+	target probeTarget
+	err    error
+}
+
 // ReminderCall executes periodic liveness sweeps:
 //  1. HEALTHY workers whose heartbeat elapsed >= SuspectTimeout transition to SUSPECT.
 //  2. SUSPECT workers are probed. With an injected ProbeDispatcher the probe runs out of turn and
@@ -684,12 +765,6 @@ func (a *ProcessRegistryActor) ListProcesses(ctx context.Context, _ *ListProcess
 //  4. Every sweep is the at-least-once fallback re-publisher for unacknowledged PendingDeadAcks.
 func (a *ProcessRegistryActor) ReminderCall(_ string, _ []byte, _ string, _ string) {
 	ctx := context.Background()
-
-	type probeTarget struct {
-		processID           string
-		appID               string
-		snapshotHeartbeated time.Time
-	}
 
 	a.mu.Lock()
 	state, err := a.loadState(ctx)
@@ -705,18 +780,61 @@ func (a *ProcessRegistryActor) ReminderCall(_ string, _ []byte, _ string, _ stri
 	// prune-only sweep (nothing to probe, no transition) must still be persisted, otherwise the
 	// eviction is silently discarded on the next load.
 	changed := pruneDeadRecords(&state, now)
-	targets := make([]probeTarget, 0)
-	var snapshots []ProbeTargetSnapshot
+	targets, snapshots, sweepChanged := a.sweepSuspectsLocked(&state, now)
+	if sweepChanged {
+		changed = true
+	}
+	if a.prunePendingClaimsForSweepLocked(&state, now) {
+		changed = true
+	}
+	if changed {
+		_ = a.saveState(ctx, state)
+	}
+	prober := a.prober
+	notifier := a.deadNotifier
+	pendingDead := len(state.PendingDeadAcks)
+	asyncProbe := a.probeDispatcher != nil
+	dispatcher := a.probeDispatcher
+	a.mu.Unlock()
+
+	// The periodic sweep doubles as the fallback re-publisher for durable dead notices.
+	if a.relayPublisher != nil && pendingDead > 0 {
+		a.publishPendingDeadAcksAsync(ctx)
+	}
+
+	if asyncProbe {
+		a.dispatchAsyncProbes(snapshots, dispatcher)
+		return
+	}
+	if len(targets) == 0 || prober == nil {
+		return
+	}
+
+	outcomes := a.runSyncProbes(ctx, prober, targets)
+	notices := a.applyProbeOutcomes(ctx, outcomes)
+
+	if a.relayPublisher != nil {
+		if len(notices) > 0 {
+			a.publishPendingDeadAcksAsync(ctx)
+		}
+		return
+	}
+	notifyDeadTargets(ctx, notifier, notices)
+}
+
+func (a *ProcessRegistryActor) sweepSuspectsLocked(
+	state *persistedRegistryState,
+	now time.Time,
+) (targets []probeTarget, snapshots []ProbeTargetSnapshot, changed bool) {
 	asyncProbe := a.probeDispatcher != nil
 	grace := a.probeInFlightGrace()
-
 	for pid, proc := range state.Processes {
 		if proc.Status == StatusHealthy && now.Sub(proc.LastHeartbeatAt) >= a.suspectTimeout {
 			proc.Status = StatusSuspect
 			state.Processes[pid] = proc
 			// A reservation is only justified while its target is HEALTHY: clear it on every
 			// transition that leaves HEALTHY so a later probe recovery cannot revive a stale drain.
-			clearDrainFor(&state, "", pid)
+			clearDrainFor(state, "", pid)
 			changed = true
 		}
 		if proc.Status != StatusSuspect {
@@ -746,51 +864,33 @@ func (a *ProcessRegistryActor) ReminderCall(_ string, _ []byte, _ string, _ stri
 			snapshotHeartbeated: proc.LastHeartbeatAt,
 		})
 	}
+	return targets, snapshots, changed
+}
 
-	// The sweep is the authoritative expiry tick for queue entries and their reservation.
+// prunePendingClaimsForSweepLocked is the authoritative expiry tick for queue entries and their
+// reservation. It reports whether the queue or the drain reservation changed.
+func (a *ProcessRegistryActor) prunePendingClaimsForSweepLocked(state *persistedRegistryState, now time.Time) bool {
 	pendingBefore, drainBefore := len(state.PendingQueue), state.ActiveDrain != nil
-	a.prunePendingClaims(&state, now)
-	if len(state.PendingQueue) != pendingBefore || (state.ActiveDrain != nil) != drainBefore {
-		changed = true
-	}
-	if changed {
-		_ = a.saveState(ctx, state)
-	}
-	prober := a.prober
-	notifier := a.deadNotifier
-	pendingDead := len(state.PendingDeadAcks)
-	a.mu.Unlock()
+	a.prunePendingClaims(state, now)
+	return len(state.PendingQueue) != pendingBefore || (state.ActiveDrain != nil) != drainBefore
+}
 
-	// The periodic sweep doubles as the fallback re-publisher for durable dead notices.
-	if a.relayPublisher != nil && pendingDead > 0 {
-		a.publishPendingDeadAcksAsync(ctx)
-	}
-
-	if asyncProbe {
-		if len(snapshots) == 0 {
-			return
-		}
-		// Call the dispatcher AFTER releasing the mutex so the network Ping never holds the
-		// cluster-wide singleton turn lock. Implementations must return promptly.
-		sort.Slice(snapshots, func(i, j int) bool {
-			return snapshots[i].ProcessID < snapshots[j].ProcessID
-		})
-		a.probeDispatcher(snapshots)
+func (a *ProcessRegistryActor) dispatchAsyncProbes(snapshots []ProbeTargetSnapshot, dispatcher func([]ProbeTargetSnapshot)) {
+	if len(snapshots) == 0 {
 		return
 	}
+	// Call the dispatcher AFTER releasing the mutex so the network Ping never holds the
+	// cluster-wide singleton turn lock. Implementations must return promptly.
+	sort.Slice(snapshots, func(i, j int) bool {
+		return snapshots[i].ProcessID < snapshots[j].ProcessID
+	})
+	dispatcher(snapshots)
+}
 
-	if len(targets) == 0 || prober == nil {
-		return
-	}
-
+func (a *ProcessRegistryActor) runSyncProbes(ctx context.Context, prober Prober, targets []probeTarget) []probeOutcome {
 	sort.Slice(targets, func(i, j int) bool {
 		return targets[i].processID < targets[j].processID
 	})
-
-	type probeOutcome struct {
-		target probeTarget
-		err    error
-	}
 	outcomes := make([]probeOutcome, 0, len(targets))
 	for _, tgt := range targets {
 		pCtx, cancel := context.WithTimeout(ctx, a.pingTimeout)
@@ -798,12 +898,15 @@ func (a *ProcessRegistryActor) ReminderCall(_ string, _ []byte, _ string, _ stri
 		cancel()
 		outcomes = append(outcomes, probeOutcome{target: tgt, err: pErr})
 	}
+	return outcomes
+}
 
+func (a *ProcessRegistryActor) applyProbeOutcomes(ctx context.Context, outcomes []probeOutcome) []deadNoticeTarget {
 	a.mu.Lock()
-	state, err = a.loadState(ctx)
+	defer a.mu.Unlock()
+	state, err := a.loadState(ctx)
 	if err != nil {
-		a.mu.Unlock()
-		return
+		return nil
 	}
 	state.ensureMaps()
 
@@ -837,15 +940,7 @@ func (a *ProcessRegistryActor) ReminderCall(_ string, _ []byte, _ string, _ stri
 	if stateMutated {
 		_ = a.saveState(ctx, state)
 	}
-	a.mu.Unlock()
-
-	if a.relayPublisher != nil {
-		if len(notices) > 0 {
-			a.publishPendingDeadAcksAsync(ctx)
-		}
-		return
-	}
-	notifyDeadTargets(ctx, notifier, notices)
+	return notices
 }
 
 // deadNoticeTarget binds one OnWorkerDead payload to its owning actor.

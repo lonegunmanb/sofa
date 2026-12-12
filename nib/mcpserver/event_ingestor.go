@@ -325,13 +325,7 @@ func (i *EventIngestor) ObserveRun(ctx context.Context, obs RunObservation) erro
 
 	now := i.now().UTC()
 	prev := i.runs[obs.RunID]
-	cur := &observedRun{
-		status:    obs.Status,
-		planSHA:   obs.PlanSHA,
-		namespace: obs.Namespace,
-		nodes:     make(map[string]observedNode, len(obs.Nodes)),
-		decisions: make(map[string]observedDecision, len(obs.Decisions)),
-	}
+	cur := newObservedRun(obs)
 	if obs.Namespace != "" {
 		i.namespaces[obs.RunID] = obs.Namespace
 	}
@@ -340,35 +334,71 @@ func (i *EventIngestor) ObserveRun(ctx context.Context, obs RunObservation) erro
 		// from the durable ledger, because a process-local counter restarts at zero and would reuse
 		// evt_run_<run>_1 / evt_node_<run>_<addr>_<status>_1 after a restart, letting the idempotent
 		// journal suppress a genuinely new transition.
-		seeded, nodeSeeds, err := i.seedTransitionSeqLocked(ctx, obs.RunID)
-		if err != nil {
+		if err := i.initializeObservedRunLocked(ctx, obs, cur); err != nil {
 			return err
-		}
-		cur.statusSeq = seeded
-		cur.nodeOrdinals = nodeSeeds.ordinals
-		cur.nodeLatest = nodeSeeds.latest
-		cur.nodeRetained = nodeSeeds.retained
-		cur.nodeHighWater = nodeSeeds.highWater
-		cur.nodeWatermark = make(map[string]uint64, len(nodeSeeds.latest))
-		for addr, seed := range nodeSeeds.latest {
-			cur.nodeWatermark[addr] = seed.seq
-		}
-		for _, node := range obs.Nodes {
-			// The snapshot status is the baseline verbatim. Inferring freshness from a mismatch with
-			// the ledger is wrong in both directions: it turns an unchanged snapshot into a phantom
-			// transition and swallows a real return to the previously committed status. Replica
-			// convergence is handled per transition against the ledger instead (nodeLatest).
-			cur.nodes[node.NodeAddr] = observedNode{status: node.Status, epoch: node.Epoch}
-		}
-		for _, card := range obs.Decisions {
-			cur.decisions[card.CardID] = observedDecision{
-				status: card.Status, kind: card.Kind, category: card.Category,
-				tags: append([]string(nil), card.Tags...), hasWidget: card.HasWidget, nodeAddr: card.NodeAddr,
-			}
 		}
 		i.runs[obs.RunID] = cur
 		return nil
 	}
+	copyObservedRunProgress(cur, prev)
+
+	var pending []mcpjournal.AppendEntry
+	pending = append(pending, runStatusTransition(prev, cur, obs, now)...)
+	pending = append(pending, decisionTransitions(prev, cur, obs, i.namespaces[obs.RunID], now)...)
+	pending = append(pending, i.nodeTransitions(prev, cur, obs, now)...)
+
+	// Commit the new baseline only after the journal accepted the batch. If the append fails the
+	// previous baseline survives, so replaying the same observation re-emits the same transitions
+	// (same event ids) instead of losing them.
+	if err := i.appendLocked(ctx, pending); err != nil {
+		return err
+	}
+	i.runs[obs.RunID] = cur
+	return nil
+}
+
+func newObservedRun(obs RunObservation) *observedRun {
+	cur := &observedRun{
+		status:    obs.Status,
+		planSHA:   obs.PlanSHA,
+		namespace: obs.Namespace,
+		nodes:     make(map[string]observedNode, len(obs.Nodes)),
+		decisions: make(map[string]observedDecision, len(obs.Decisions)),
+	}
+	for _, node := range obs.Nodes {
+		// The snapshot status is the baseline verbatim. Inferring freshness from a mismatch with
+		// the ledger is wrong in both directions: it turns an unchanged snapshot into a phantom
+		// transition and swallows a real return to the previously committed status. Replica
+		// convergence is handled per transition against the ledger instead (nodeLatest).
+		cur.nodes[node.NodeAddr] = observedNode{status: node.Status, epoch: node.Epoch}
+	}
+	for _, card := range obs.Decisions {
+		cur.decisions[card.CardID] = observedDecision{
+			status: card.Status, kind: card.Kind, category: card.Category,
+			tags: append([]string(nil), card.Tags...), hasWidget: card.HasWidget, nodeAddr: card.NodeAddr,
+		}
+	}
+	return cur
+}
+
+func (i *EventIngestor) initializeObservedRunLocked(ctx context.Context, obs RunObservation, cur *observedRun) error {
+	seeded, nodeSeeds, err := i.seedTransitionSeqLocked(ctx, obs.RunID)
+	if err != nil {
+		return err
+	}
+	cur.statusSeq = seeded
+	cur.nodeOrdinals = nodeSeeds.ordinals
+	cur.nodeLatest = nodeSeeds.latest
+	cur.nodeRetained = nodeSeeds.retained
+	cur.nodeHighWater = nodeSeeds.highWater
+	cur.nodeWatermark = make(map[string]uint64, len(nodeSeeds.latest))
+	for addr, seed := range nodeSeeds.latest {
+		cur.nodeWatermark[addr] = seed.seq
+	}
+	return nil
+}
+
+func copyObservedRunProgress(cur, prev *observedRun) {
 	cur.statusSeq = prev.statusSeq
 	cur.nodeOrdinals = make(map[string]uint64, len(prev.nodeOrdinals))
 	for key, ordinal := range prev.nodeOrdinals {
@@ -387,93 +417,108 @@ func (i *EventIngestor) ObserveRun(ctx context.Context, obs RunObservation) erro
 	for addr, watermark := range prev.nodeWatermark {
 		cur.nodeWatermark[addr] = watermark
 	}
+}
 
-	var pending []mcpjournal.AppendEntry
-	if prev.status != obs.Status {
-		cur.statusSeq++
-		failed := make([]string, 0, len(obs.Nodes))
-		for _, node := range obs.Nodes {
-			if node.Status == "FAILED" {
-				failed = append(failed, node.NodeAddr)
-			}
-		}
-		data := map[string]any{
-			"run_id":            obs.RunID,
-			"namespace":         obs.Namespace,
-			"prev_status":       prev.status,
-			"status":            obs.Status,
-			"plan_sha256":       obs.PlanSHA,
-			"failed_node_addrs": failed,
-		}
-		pending = append(pending, mcpjournal.AppendEntry{
-			EventID:   fmt.Sprintf("evt_run_%s_%d", obs.RunID, cur.statusSeq),
-			Name:      EventRunStateChanged,
-			Namespace: obs.Namespace,
-			RunID:     obs.RunID,
-			Timestamp: now,
-			Data:      mustJSON(data),
-		})
+func runStatusTransition(prev, cur *observedRun, obs RunObservation, now time.Time) []mcpjournal.AppendEntry {
+	if prev.status == obs.Status {
+		return nil
 	}
+	cur.statusSeq++
+	failed := make([]string, 0, len(obs.Nodes))
+	for _, node := range obs.Nodes {
+		if node.Status == "FAILED" {
+			failed = append(failed, node.NodeAddr)
+		}
+	}
+	data := map[string]any{
+		"run_id":            obs.RunID,
+		"namespace":         obs.Namespace,
+		"prev_status":       prev.status,
+		"status":            obs.Status,
+		"plan_sha256":       obs.PlanSHA,
+		"failed_node_addrs": failed,
+	}
+	return []mcpjournal.AppendEntry{{
+		EventID:   fmt.Sprintf("evt_run_%s_%d", obs.RunID, cur.statusSeq),
+		Name:      EventRunStateChanged,
+		Namespace: obs.Namespace,
+		RunID:     obs.RunID,
+		Timestamp: now,
+		Data:      mustJSON(data),
+	}}
+}
 
+func decisionTransitions(prev, cur *observedRun, obs RunObservation, fallbackNamespace string, now time.Time) []mcpjournal.AppendEntry {
+	var pending []mcpjournal.AppendEntry
 	for _, card := range obs.Decisions {
-		record := observedDecision{
+		cur.decisions[card.CardID] = observedDecision{
 			status: card.Status, kind: card.Kind, category: card.Category,
 			tags: append([]string(nil), card.Tags...), hasWidget: card.HasWidget, nodeAddr: card.NodeAddr,
 		}
-		cur.decisions[card.CardID] = record
 		prevCard, known := prev.decisions[card.CardID]
 		switch {
 		case card.Status == "PENDING" && (!known || prevCard.status != "PENDING"):
-			namespace := firstNonEmpty(obs.Namespace, i.namespaces[obs.RunID])
-			data := map[string]any{
-				"card_id":       card.CardID,
-				"run_id":        obs.RunID,
-				"node_addr":     card.NodeAddr,
-				"namespace":     namespace,
-				"decision_kind": card.Kind,
-				"category":      card.Category,
-				"tags":          nonNilStrings(card.Tags),
-				"has_widget":    card.HasWidget,
-				"deeplink":      fmt.Sprintf("/decisions/%s?run=%s&node=%s", card.CardID, obs.RunID, card.NodeAddr),
-			}
-			pending = append(pending, mcpjournal.AppendEntry{
-				EventID:   fmt.Sprintf("evt_decreq_%s_%s", obs.RunID, card.CardID),
-				Name:      EventDecisionRequested,
-				Namespace: namespace,
-				RunID:     obs.RunID,
-				NodeAddr:  card.NodeAddr,
-				Timestamp: now,
-				Data:      mustJSON(data),
-			})
+			pending = append(pending, decisionRequestedEntry(obs, card, fallbackNamespace, now))
 		case known && prevCard.status == "PENDING" && (card.Status == "ANSWERED" || card.Status == "INVALIDATED"):
-			resolution := strings.ToLower(card.Status)
-			namespace := firstNonEmpty(obs.Namespace, i.namespaces[obs.RunID])
-			data := map[string]any{
-				"card_id":     card.CardID,
-				"run_id":      obs.RunID,
-				"node_addr":   card.NodeAddr,
-				"namespace":   namespace,
-				"resolution":  resolution,
-				"resolved_by": card.ResolvedBy,
-			}
-			pending = append(pending, mcpjournal.AppendEntry{
-				EventID:   fmt.Sprintf("evt_decres_%s_%s_%s", obs.RunID, card.CardID, resolution),
-				Name:      EventDecisionResolved,
-				Namespace: namespace,
-				RunID:     obs.RunID,
-				NodeAddr:  card.NodeAddr,
-				Timestamp: now,
-				Data:      mustJSON(data),
-			})
+			pending = append(pending, decisionResolvedEntry(obs, card, fallbackNamespace, now))
 		}
 	}
+	return pending
+}
 
+func decisionRequestedEntry(obs RunObservation, card DecisionObservation, fallbackNamespace string, now time.Time) mcpjournal.AppendEntry {
+	namespace := firstNonEmpty(obs.Namespace, fallbackNamespace)
+	data := map[string]any{
+		"card_id":       card.CardID,
+		"run_id":        obs.RunID,
+		"node_addr":     card.NodeAddr,
+		"namespace":     namespace,
+		"decision_kind": card.Kind,
+		"category":      card.Category,
+		"tags":          nonNilStrings(card.Tags),
+		"has_widget":    card.HasWidget,
+		"deeplink":      fmt.Sprintf("/decisions/%s?run=%s&node=%s", card.CardID, obs.RunID, card.NodeAddr),
+	}
+	return mcpjournal.AppendEntry{
+		EventID:   fmt.Sprintf("evt_decreq_%s_%s", obs.RunID, card.CardID),
+		Name:      EventDecisionRequested,
+		Namespace: namespace,
+		RunID:     obs.RunID,
+		NodeAddr:  card.NodeAddr,
+		Timestamp: now,
+		Data:      mustJSON(data),
+	}
+}
+
+func decisionResolvedEntry(obs RunObservation, card DecisionObservation, fallbackNamespace string, now time.Time) mcpjournal.AppendEntry {
+	resolution := strings.ToLower(card.Status)
+	namespace := firstNonEmpty(obs.Namespace, fallbackNamespace)
+	data := map[string]any{
+		"card_id":     card.CardID,
+		"run_id":      obs.RunID,
+		"node_addr":   card.NodeAddr,
+		"namespace":   namespace,
+		"resolution":  resolution,
+		"resolved_by": card.ResolvedBy,
+	}
+	return mcpjournal.AppendEntry{
+		EventID:   fmt.Sprintf("evt_decres_%s_%s_%s", obs.RunID, card.CardID, resolution),
+		Name:      EventDecisionResolved,
+		Namespace: namespace,
+		RunID:     obs.RunID,
+		NodeAddr:  card.NodeAddr,
+		Timestamp: now,
+		Data:      mustJSON(data),
+	}
+}
+
+func (i *EventIngestor) nodeTransitions(prev, cur *observedRun, obs RunObservation, now time.Time) []mcpjournal.AppendEntry {
 	// A run being deleted no longer owns its node instances, but its snapshots can still carry the
 	// retained summaries. Diffing those would synthesize node transitions (and rework attention) out
 	// of state the run has already given up, so the node projection is silenced for the duration of
 	// the deletion while the run-level lifecycle event keeps flowing.
 	nodeEventsSuppressed := obs.Status == string(run.RunStatusDeleting) || obs.Status == string(run.RunStatusDeleted)
-
+	var pending []mcpjournal.AppendEntry
 	for _, node := range obs.Nodes {
 		if node.NodeAddr == "" {
 			// An unnamed node cannot be addressed by a consumer, so it is never journaled.
@@ -482,92 +527,104 @@ func (i *EventIngestor) ObserveRun(ctx context.Context, obs RunObservation) erro
 		prevNode := prev.nodes[node.NodeAddr]
 		next := observedNode{status: node.Status, epoch: node.Epoch}
 		namespace := firstNonEmpty(obs.Namespace, i.namespaces[obs.RunID])
-		// Every visible status change is a transition, including a node that only appears after the
-		// baseline (its prev_status is then empty). An epoch bump alone is not a status transition:
-		// sofa.node.attention_needed already reports rework for it.
-		if !nodeEventsSuppressed && prevNode.status != node.Status {
-			// Suppression compares the transition's whole identity against the ledger's last commit for
-			// this address AND orders that commit against this process's baseline watermark. Identity
-			// alone cannot tell a stale replay from a recurrence: the same (prev_status, status, epoch)
-			// recurs legitimately, so suppressing on identity would drop it. Requiring the matching entry
-			// to have been committed after the baseline is what makes the decision provable - that is the
-			// catch-up case, where the replica has simply not yet accounted for a transition the ledger
-			// already holds. An entry at or below the watermark predates the baseline snapshot, so it
-			// cannot be distinguished from a new occurrence and is published (at-least-once).
-			// The address must likewise have been present in the previous snapshot: a node that
-			// reappears repeats the birth identity of an earlier occurrence and must still be published.
-			seed, committed := cur.nodeLatest[node.NodeAddr]
-			_, existed := prev.nodes[node.NodeAddr]
-			alreadyJournaled := committed && existed &&
-				seed.prevStatus == prevNode.status && seed.status == node.Status && seed.epoch == node.Epoch &&
-				seed.seq > cur.nodeWatermark[node.NodeAddr]
-			// The state append is skipped for an already journaled transition; the attention judgement
-			// below is independent, so it still runs.
-			if !alreadyJournaled {
-				seq := cur.nextNodeOrdinalLocked(node.NodeAddr, node.Status)
-				cur.nodeRetained[node.NodeAddr] = true
-				// The locally published entry carries no ledger sequence: its commit position is not
-				// known here, and this process cannot observe the same transition twice in a row, so it
-				// is never the entry suppression needs ordering evidence for.
-				cur.nodeLatest[node.NodeAddr] = nodeSeed{
-					ordinal: seq, prevStatus: prevNode.status, status: node.Status, epoch: node.Epoch,
-				}
-				data := map[string]any{
-					"run_id":        obs.RunID,
-					"namespace":     namespace,
-					"node_addr":     node.NodeAddr,
-					"node_kind":     node.NodeKind,
-					"prev_status":   prevNode.status,
-					"status":        node.Status,
-					"epoch":         node.Epoch,
-					"work_branch":   node.WorkBranch,
-					"error_message": nodeErrorSummary(node.ErrorMessage),
-				}
-				pending = append(pending, mcpjournal.AppendEntry{
-					EventID:   fmt.Sprintf("evt_node_%s_%s_%s_%d", obs.RunID, node.NodeAddr, node.Status, seq),
-					Name:      EventNodeStateChanged,
-					Namespace: namespace,
-					RunID:     obs.RunID,
-					NodeAddr:  node.NodeAddr,
-					Timestamp: now,
-					Data:      mustJSON(data),
-				})
-			}
+		if entry, ok := i.nodeStateTransitionEntry(obs.RunID, prev, cur, node, namespace, now, nodeEventsSuppressed); ok {
+			pending = append(pending, entry)
 		}
 		cur.nodes[node.NodeAddr] = next
-		reason := attentionReason(prevNode, node)
-		if nodeEventsSuppressed || reason == "" {
-			continue
+		if entry, ok := nodeAttentionEntry(obs.RunID, prevNode, node, namespace, now, nodeEventsSuppressed); ok {
+			pending = append(pending, entry)
 		}
-		data := map[string]any{
-			"run_id":           obs.RunID,
-			"namespace":        namespace,
-			"node_addr":        node.NodeAddr,
-			"epoch":            node.Epoch,
-			"reason":           reason,
-			"rework_count":     node.ReworkCount,
-			"qc_open_blockers": node.QCOpenBlockers,
-		}
-		pending = append(pending, mcpjournal.AppendEntry{
-			EventID: fmt.Sprintf("evt_attn_%s_%s_e%d_%s_%d",
-				obs.RunID, node.NodeAddr, node.Epoch, reason, node.ReworkCount),
-			Name:      EventNodeAttention,
-			Namespace: namespace,
-			RunID:     obs.RunID,
-			NodeAddr:  node.NodeAddr,
-			Timestamp: now,
-			Data:      mustJSON(data),
-		})
 	}
+	return pending
+}
 
-	// Commit the new baseline only after the journal accepted the batch. If the append fails the
-	// previous baseline survives, so replaying the same observation re-emits the same transitions
-	// (same event ids) instead of losing them.
-	if err := i.appendLocked(ctx, pending); err != nil {
-		return err
+func (i *EventIngestor) nodeStateTransitionEntry(
+	runID string,
+	prev, cur *observedRun,
+	node NodeObservation,
+	namespace string,
+	now time.Time,
+	suppressed bool,
+) (mcpjournal.AppendEntry, bool) {
+	prevNode := prev.nodes[node.NodeAddr]
+	// Every visible status change is a transition, including a node that only appears after the
+	// baseline (its prev_status is then empty). An epoch bump alone is not a status transition:
+	// sofa.node.attention_needed already reports rework for it.
+	if suppressed || prevNode.status == node.Status {
+		return mcpjournal.AppendEntry{}, false
 	}
-	i.runs[obs.RunID] = cur
-	return nil
+	// Suppression compares the transition's whole identity against the ledger's last commit for
+	// this address AND orders that commit against this process's baseline watermark. Identity
+	// alone cannot tell a stale replay from a recurrence: the same (prev_status, status, epoch)
+	// recurs legitimately, so suppressing on identity would drop it. Requiring the matching entry
+	// to have been committed after the baseline is what makes the decision provable - that is the
+	// catch-up case, where the replica has simply not yet accounted for a transition the ledger
+	// already holds. An entry at or below the watermark predates the baseline snapshot, so it
+	// cannot be distinguished from a new occurrence and is published (at-least-once).
+	// The address must likewise have been present in the previous snapshot: a node that
+	// reappears repeats the birth identity of an earlier occurrence and must still be published.
+	seed, committed := cur.nodeLatest[node.NodeAddr]
+	_, existed := prev.nodes[node.NodeAddr]
+	alreadyJournaled := committed && existed &&
+		seed.prevStatus == prevNode.status && seed.status == node.Status && seed.epoch == node.Epoch &&
+		seed.seq > cur.nodeWatermark[node.NodeAddr]
+	if alreadyJournaled {
+		return mcpjournal.AppendEntry{}, false
+	}
+	seq := cur.nextNodeOrdinalLocked(node.NodeAddr, node.Status)
+	cur.nodeRetained[node.NodeAddr] = true
+	// The locally published entry carries no ledger sequence: its commit position is not known
+	// here, and this process cannot observe the same transition twice in a row, so it is never the
+	// entry suppression needs ordering evidence for.
+	cur.nodeLatest[node.NodeAddr] = nodeSeed{
+		ordinal: seq, prevStatus: prevNode.status, status: node.Status, epoch: node.Epoch,
+	}
+	data := map[string]any{
+		"run_id":        runID,
+		"namespace":     namespace,
+		"node_addr":     node.NodeAddr,
+		"node_kind":     node.NodeKind,
+		"prev_status":   prevNode.status,
+		"status":        node.Status,
+		"epoch":         node.Epoch,
+		"work_branch":   node.WorkBranch,
+		"error_message": nodeErrorSummary(node.ErrorMessage),
+	}
+	return mcpjournal.AppendEntry{
+		EventID:   fmt.Sprintf("evt_node_%s_%s_%s_%d", runID, node.NodeAddr, node.Status, seq),
+		Name:      EventNodeStateChanged,
+		Namespace: namespace,
+		RunID:     runID,
+		NodeAddr:  node.NodeAddr,
+		Timestamp: now,
+		Data:      mustJSON(data),
+	}, true
+}
+
+func nodeAttentionEntry(runID string, prevNode observedNode, node NodeObservation, namespace string, now time.Time, suppressed bool) (mcpjournal.AppendEntry, bool) {
+	reason := attentionReason(prevNode, node)
+	if suppressed || reason == "" {
+		return mcpjournal.AppendEntry{}, false
+	}
+	data := map[string]any{
+		"run_id":           runID,
+		"namespace":        namespace,
+		"node_addr":        node.NodeAddr,
+		"epoch":            node.Epoch,
+		"reason":           reason,
+		"rework_count":     node.ReworkCount,
+		"qc_open_blockers": node.QCOpenBlockers,
+	}
+	return mcpjournal.AppendEntry{
+		EventID: fmt.Sprintf("evt_attn_%s_%s_e%d_%s_%d",
+			runID, node.NodeAddr, node.Epoch, reason, node.ReworkCount),
+		Name:      EventNodeAttention,
+		Namespace: namespace,
+		RunID:     runID,
+		NodeAddr:  node.NodeAddr,
+		Timestamp: now,
+		Data:      mustJSON(data),
+	}, true
 }
 
 // nextNodeOrdinalLocked mints the next transition ordinal for one (address, status) pair and raises
@@ -621,45 +678,7 @@ func (i *EventIngestor) seedTransitionSeqLocked(ctx context.Context, runID strin
 			if entry.RunID != runID {
 				continue
 			}
-			ordinal, ok := runStateOrdinal(entry.EventID)
-			if !ok {
-				continue
-			}
-			switch entry.Name {
-			case EventRunStateChanged:
-				if ordinal > seeded {
-					seeded = ordinal
-				}
-			case EventNodeStateChanged:
-				data := decodeData(entry.Data)
-				addr := entry.NodeAddr
-				if addr == "" {
-					addr = asString(data["node_addr"])
-				}
-				if addr == "" {
-					continue
-				}
-				status := asString(data["status"])
-				if key := nodeStatusKey(addr, status); ordinal > seed.ordinals[key] {
-					seed.ordinals[key] = ordinal
-				}
-				if ordinal > seed.highWater {
-					seed.highWater = ordinal
-				}
-				seed.retained[addr] = true
-				// The last committed transition is the newest entry in ledger order, not the one with
-				// the highest ordinal: ordinals are scoped per status now, so they are not ordered.
-				if entry.Seq >= latestAt[addr] {
-					latestAt[addr] = entry.Seq
-					seed.latest[addr] = nodeSeed{
-						ordinal:    ordinal,
-						prevStatus: asString(data["prev_status"]),
-						status:     status,
-						epoch:      asUint64(data["epoch"]),
-						seq:        entry.Seq,
-					}
-				}
-			}
+			seeded = seedFromLedgerEntry(entry, &seed, latestAt, seeded)
 		}
 		if !resp.HasMore || resp.Cursor == "" || resp.Cursor == cursor {
 			return seeded, seed, nil
@@ -667,6 +686,53 @@ func (i *EventIngestor) seedTransitionSeqLocked(ctx context.Context, runID strin
 		cursor = resp.Cursor
 	}
 	return seeded, seed, nil
+}
+
+func seedFromLedgerEntry(entry mcpjournal.Entry, seed *nodeLedgerSeed, latestAt map[string]uint64, seeded uint64) uint64 {
+	ordinal, ok := runStateOrdinal(entry.EventID)
+	if !ok {
+		return seeded
+	}
+	switch entry.Name {
+	case EventRunStateChanged:
+		if ordinal > seeded {
+			return ordinal
+		}
+	case EventNodeStateChanged:
+		seedNodeLedgerEntry(entry, ordinal, seed, latestAt)
+	}
+	return seeded
+}
+
+func seedNodeLedgerEntry(entry mcpjournal.Entry, ordinal uint64, seed *nodeLedgerSeed, latestAt map[string]uint64) {
+	data := decodeData(entry.Data)
+	addr := entry.NodeAddr
+	if addr == "" {
+		addr = asString(data["node_addr"])
+	}
+	if addr == "" {
+		return
+	}
+	status := asString(data["status"])
+	if key := nodeStatusKey(addr, status); ordinal > seed.ordinals[key] {
+		seed.ordinals[key] = ordinal
+	}
+	if ordinal > seed.highWater {
+		seed.highWater = ordinal
+	}
+	seed.retained[addr] = true
+	// The last committed transition is the newest entry in ledger order, not the one with
+	// the highest ordinal: ordinals are scoped per status now, so they are not ordered.
+	if entry.Seq >= latestAt[addr] {
+		latestAt[addr] = entry.Seq
+		seed.latest[addr] = nodeSeed{
+			ordinal:    ordinal,
+			prevStatus: asString(data["prev_status"]),
+			status:     status,
+			epoch:      asUint64(data["epoch"]),
+			seq:        entry.Seq,
+		}
+	}
 }
 
 // runStateOrdinal parses the trailing ordinal of an evt_run_<run_id>_<n> event id.
@@ -1344,6 +1410,22 @@ func matchesEventFilter(entry mcpjournal.Entry, name string, args map[string]any
 		return true
 	}
 	data := decodeData(entry.Data)
+	if !matchesEventCommonFilter(entry, data, args) {
+		return false
+	}
+	if !matchesEventNameFilter(entry.Name, data, args) {
+		return false
+	}
+	if name == EventControlAggregate {
+		if names := listArg(args, "event_names"); len(names) > 0 && !containsString(names, entry.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+// matchesEventCommonFilter applies the identity and taint filters shared by every event name.
+func matchesEventCommonFilter(entry mcpjournal.Entry, data map[string]any, args map[string]any) bool {
 	if value, ok := stringArg(args, "namespace"); ok && value != "" {
 		if firstNonEmpty(entry.Namespace, asString(data["namespace"])) != value {
 			return false
@@ -1371,45 +1453,36 @@ func matchesEventFilter(entry mcpjournal.Entry, name string, args map[string]any
 			return false
 		}
 	}
-	switch entry.Name {
+	return true
+}
+
+// matchesEventNameFilter applies the per-event attribute lists (states, kinds, reasons, ...).
+func matchesEventNameFilter(entryName string, data map[string]any, args map[string]any) bool {
+	switch entryName {
 	case EventRunStateChanged, EventNodeStateChanged:
-		if states := listArg(args, "target_states"); len(states) > 0 && !containsString(states, asString(data["status"])) {
-			return false
-		}
+		return listMatches(args, "target_states", asString(data["status"]))
 	case EventDecisionRequested:
-		if kinds := listArg(args, "decision_kinds"); len(kinds) > 0 && !containsString(kinds, asString(data["decision_kind"])) {
+		if !listMatches(args, "decision_kinds", asString(data["decision_kind"])) {
 			return false
 		}
-		if categories := listArg(args, "categories"); len(categories) > 0 && !containsString(categories, asString(data["category"])) {
-			return false
-		}
+		return listMatches(args, "categories", asString(data["category"]))
 	case EventNodeAttention:
-		if reasons := listArg(args, "reasons"); len(reasons) > 0 && !containsString(reasons, asString(data["reason"])) {
-			return false
-		}
+		return listMatches(args, "reasons", asString(data["reason"]))
 	case EventClusterCapacity:
-		if kinds := listArg(args, "alert_kinds"); len(kinds) > 0 && !containsString(kinds, asString(data["alert_kind"])) {
-			return false
-		}
+		return listMatches(args, "alert_kinds", asString(data["alert_kind"]))
 	case EventWorkerTaskStarted:
-		if kinds := listArg(args, "task_kinds"); len(kinds) > 0 && !containsString(kinds, asString(data["task_kind"])) {
-			return false
-		}
+		return listMatches(args, "task_kinds", asString(data["task_kind"]))
 	case EventWorkerDrained:
-		if reasons := listArg(args, "reasons"); len(reasons) > 0 && !containsString(reasons, asString(data["reason"])) {
-			return false
-		}
+		return listMatches(args, "reasons", asString(data["reason"]))
 	case EventWorkerLivenessChanged:
-		if statuses := listArg(args, "target_statuses"); len(statuses) > 0 && !containsString(statuses, asString(data["status"])) {
-			return false
-		}
-	}
-	if name == EventControlAggregate {
-		if names := listArg(args, "event_names"); len(names) > 0 && !containsString(names, entry.Name) {
-			return false
-		}
+		return listMatches(args, "target_statuses", asString(data["status"]))
 	}
 	return true
+}
+
+func listMatches(args map[string]any, key, target string) bool {
+	values := listArg(args, key)
+	return len(values) == 0 || containsString(values, target)
 }
 
 func aggregateData(entry mcpjournal.Entry) json.RawMessage {

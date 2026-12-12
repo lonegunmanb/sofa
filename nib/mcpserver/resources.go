@@ -215,6 +215,23 @@ func (h *Handler) readTopology(ctx context.Context, uri, runID string) (*mcp.Rea
 		return nil, mcp.ResourceNotFoundError(uri)
 	}
 
+	nodes := buildTopologyNodes(projection)
+	payload, err := fitTopologyNodes(nodes, projection)
+	if err != nil {
+		return nil, err
+	}
+	text, err := jsonText(payload)
+	if err != nil {
+		return nil, err
+	}
+	text, err = shrinkTopologyDocument(&payload, text)
+	if err != nil {
+		return nil, err
+	}
+	return textResult(uri, "application/json", text), nil
+}
+
+func buildTopologyNodes(projection *RunProjection) []topologyNode {
 	nodes := make([]topologyNode, 0, len(projection.Nodes))
 	for _, node := range projection.Nodes {
 		addr := strings.TrimSpace(node.CanonicalAddress)
@@ -234,9 +251,12 @@ func (h *Handler) readTopology(ctx context.Context, uri, runID string) (*mcp.Rea
 		})
 	}
 	sort.SliceStable(nodes, func(i, j int) bool { return nodes[i].NodeAddr < nodes[j].NodeAddr })
+	return nodes
+}
 
-	// The payload is truncated node-by-node so the emitted JSON always stays parseable: a byte
-	// cut through a JSON document would turn a size guard into a client-side parse error.
+// fitTopologyNodes truncates node-by-node so the emitted JSON always stays parseable: a byte cut
+// through a JSON document would turn a size guard into a client-side parse error.
+func fitTopologyNodes(nodes []topologyNode, projection *RunProjection) (topologyPayload, error) {
 	payload := topologyPayload{
 		RunID:     projection.RunID,
 		Namespace: projection.Namespace,
@@ -257,13 +277,13 @@ func (h *Handler) readTopology(ctx context.Context, uri, runID string) (*mcp.Rea
 	}
 	envelopeText, envelopeErr := jsonText(envelope)
 	if envelopeErr != nil {
-		return nil, envelopeErr
+		return topologyPayload{}, envelopeErr
 	}
 	budget := maxStructuredResourceBytes - len(envelopeText)
 	for _, node := range nodes {
 		encoded, encodeErr := json.Marshal(node)
 		if encodeErr != nil {
-			return nil, fmt.Errorf("encode topology node %q: %w", node.NodeAddr, encodeErr)
+			return topologyPayload{}, fmt.Errorf("encode topology node %q: %w", node.NodeAddr, encodeErr)
 		}
 		cost := len(encoded)
 		if len(payload.Nodes) > 0 {
@@ -276,17 +296,20 @@ func (h *Handler) readTopology(ctx context.Context, uri, runID string) (*mcp.Rea
 		budget -= cost
 		payload.Nodes = append(payload.Nodes, node)
 	}
-	text, err := jsonText(payload)
-	if err != nil {
-		return nil, err
-	}
+	return payload, nil
+}
+
+// shrinkTopologyDocument re-measures the real document and sheds trailing nodes, then clips the
+// longest metadata field, until the whole payload fits the frozen ceiling.
+func shrinkTopologyDocument(payload *topologyPayload, text string) (string, error) {
+	var err error
 	// Safety net: the estimate above is exact for compact JSON, but re-measure the real document and
 	// shed trailing nodes until it fits so the ceiling can never be exceeded.
 	for len(text) > maxStructuredResourceBytes && len(payload.Nodes) > 0 {
 		payload.Truncated = true
 		payload.Nodes = payload.Nodes[:len(payload.Nodes)-1]
-		if text, err = jsonText(payload); err != nil {
-			return nil, err
+		if text, err = jsonText(*payload); err != nil {
+			return "", err
 		}
 	}
 	// A node-less document can still be over budget: the free-form metadata (namespace, run id,
@@ -296,7 +319,7 @@ func (h *Handler) readTopology(ctx context.Context, uri, runID string) (*mcp.Rea
 	// response. Every removed byte shortens the encoded document by at least one byte, so the loop
 	// converges; the guard is only there to keep a hypothetical encoding surprise from spinning.
 	for guard := 0; len(text) > maxStructuredResourceBytes && guard < 8; guard++ {
-		field := longestTopologyMetadata(&payload)
+		field := longestTopologyMetadata(payload)
 		if field == nil {
 			break
 		}
@@ -307,11 +330,11 @@ func (h *Handler) readTopology(ctx context.Context, uri, runID string) (*mcp.Rea
 			keep = 0
 		}
 		*field = (*field)[:clampRuneCut(*field, keep)]
-		if text, err = jsonText(payload); err != nil {
-			return nil, err
+		if text, err = jsonText(*payload); err != nil {
+			return "", err
 		}
 	}
-	return textResult(uri, "application/json", text), nil
+	return text, nil
 }
 
 // longestTopologyMetadata returns the payload's longest free-form metadata field, or nil when every
@@ -454,22 +477,7 @@ func (h *Handler) readArtifactResource(ctx context.Context, req *mcp.ReadResourc
 	deeplink := runDeeplink(runID, projection.NodeAddr)
 
 	omit := func(reason string, sizeBytes int64) (*mcp.ReadResourceResult, error) {
-		text, err := jsonText(artifactOmission{
-			RunID:          runID,
-			NodeAddr:       projection.NodeAddr,
-			ArtifactID:     artifactID,
-			Name:           art.Name,
-			RelPath:        art.RelPath,
-			Type:           art.Type,
-			SizeBytes:      sizeBytes,
-			ContentOmitted: true,
-			Reason:         reason,
-			Deeplink:       deeplink,
-		})
-		if err != nil {
-			return nil, err
-		}
-		return textResult(uri, "application/json", text), nil
+		return artifactOmissionResult(uri, projection, sizeBytes, reason, deeplink)
 	}
 	// Agent-authored HTML is served to the dashboard through a ticketed, sandboxed preview only.
 	// Returning the source here would hand an MCP client the exact XSS payload the CSP contains.

@@ -53,139 +53,181 @@ type eventDescriptor struct {
 // eventsCatalog is the SEP-3415 catalogue: the Stage 8 control-plane names, the cluster capacity
 // alert, the four Stage 9 Track E worker lifecycle events, and the aggregate stream last.
 func eventsCatalog() []eventDescriptor {
-	push := []string{"poll", "push", "webhook"}
-	filter := func(properties map[string]any) map[string]any {
-		return map[string]any{
-			"type":                 "object",
-			"properties":           properties,
-			"additionalProperties": false,
-		}
+	builder := newEventSchemaBuilder()
+	out := builder.runEventDescriptors()
+	out = append(out, builder.decisionEventDescriptors()...)
+	out = append(out, builder.nodeEventDescriptors()...)
+	out = append(out, builder.workerEventDescriptors()...)
+	out = append(out, builder.aggregateEventDescriptor())
+	return out
+}
+
+// eventSchemaBuilder shares the small JSON-schema fragments across catalogue entries.
+type eventSchemaBuilder struct {
+	push    []string
+	str     map[string]any
+	strList map[string]any
+	boolean map[string]any
+}
+
+func newEventSchemaBuilder() eventSchemaBuilder {
+	return eventSchemaBuilder{
+		push:    []string{"poll", "push", "webhook"},
+		str:     map[string]any{"type": "string"},
+		strList: map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+		boolean: map[string]any{"type": "boolean"},
 	}
-	str := map[string]any{"type": "string"}
-	strList := map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
-	boolean := map[string]any{"type": "boolean"}
+}
+
+func (b eventSchemaBuilder) filter(properties map[string]any) map[string]any {
+	return map[string]any{
+		"type":                 "object",
+		"properties":           properties,
+		"additionalProperties": false,
+	}
+}
+
+func (b eventSchemaBuilder) runEventDescriptors() []eventDescriptor {
 	return []eventDescriptor{
 		{
 			Name:        EventRunStateChanged,
 			Description: "A run transitioned to a new lifecycle state.",
-			Delivery:    push,
-			InputSchema: filter(map[string]any{
-				"namespace":     str,
-				"run_id":        str,
-				"target_states": strList,
+			Delivery:    b.push,
+			InputSchema: b.filter(map[string]any{
+				"namespace":     b.str,
+				"run_id":        b.str,
+				"target_states": b.strList,
 			}),
 		},
+	}
+}
+
+func (b eventSchemaBuilder) decisionEventDescriptors() []eventDescriptor {
+	return []eventDescriptor{
 		{
 			Name:        EventDecisionRequested,
 			Description: "A human decision card became pending.",
-			Delivery:    push,
-			InputSchema: filter(map[string]any{
-				"namespace":      str,
-				"run_id":         str,
-				"categories":     strList,
-				"decision_kinds": strList,
+			Delivery:    b.push,
+			InputSchema: b.filter(map[string]any{
+				"namespace":      b.str,
+				"run_id":         b.str,
+				"categories":     b.strList,
+				"decision_kinds": b.strList,
 			}),
 		},
 		{
 			Name:        EventDecisionResolved,
 			Description: "A pending decision card was answered or invalidated.",
-			Delivery:    push,
-			InputSchema: filter(map[string]any{
-				"namespace": str,
-				"run_id":    str,
+			Delivery:    b.push,
+			InputSchema: b.filter(map[string]any{
+				"namespace": b.str,
+				"run_id":    b.str,
 			}),
 		},
+	}
+}
+
+func (b eventSchemaBuilder) nodeEventDescriptors() []eventDescriptor {
+	return []eventDescriptor{
 		{
 			Name:        EventNodeAttention,
 			Description: "A node failed, triggered a fallback, or started a rework epoch.",
-			Delivery:    push,
-			InputSchema: filter(map[string]any{
-				"namespace": str,
-				"run_id":    str,
-				"reasons":   strList,
+			Delivery:    b.push,
+			InputSchema: b.filter(map[string]any{
+				"namespace": b.str,
+				"run_id":    b.str,
+				"reasons":   b.strList,
 			}),
 		},
 		{
 			Name:        EventNodeBoardReplied,
 			Description: "An agent posted a board message on a node.",
-			Delivery:    push,
-			InputSchema: filter(map[string]any{
-				"namespace": str,
-				"run_id":    str,
-				"node_addr": str,
+			Delivery:    b.push,
+			InputSchema: b.filter(map[string]any{
+				"namespace": b.str,
+				"run_id":    b.str,
+				"node_addr": b.str,
 			}),
 		},
 		{
 			Name:        EventNodeStateChanged,
 			Description: "A node transitioned to a new status, including its rework epoch.",
-			Delivery:    push,
-			InputSchema: filter(map[string]any{
-				"namespace":     str,
-				"run_id":        str,
-				"node_addr":     str,
-				"target_states": strList,
+			Delivery:    b.push,
+			InputSchema: b.filter(map[string]any{
+				"namespace":     b.str,
+				"run_id":        b.str,
+				"node_addr":     b.str,
+				"target_states": b.strList,
 			}),
 		},
+	}
+}
+
+func (b eventSchemaBuilder) workerEventDescriptors() []eventDescriptor {
+	return []eventDescriptor{
 		{
 			Name:        EventClusterCapacity,
 			Description: "Worker capacity degraded or the pending queue is blocked.",
-			Delivery:    push,
-			InputSchema: filter(map[string]any{
-				"alert_kinds": strList,
+			Delivery:    b.push,
+			InputSchema: b.filter(map[string]any{
+				"alert_kinds": b.strList,
 			}),
 		},
 		{
 			Name:        EventWorkerTaskStarted,
 			Description: "A worker allocated a slot for a new task.",
-			Delivery:    push,
-			InputSchema: filter(map[string]any{
-				"process_id":   str,
-				"run_id":       str,
-				"task_kinds":   strList,
-				"tainted_only": boolean,
+			Delivery:    b.push,
+			InputSchema: b.filter(map[string]any{
+				"process_id":   b.str,
+				"run_id":       b.str,
+				"task_kinds":   b.strList,
+				"tainted_only": b.boolean,
 			}),
 		},
 		{
 			Name:        EventWorkerDrained,
 			Description: "A worker drained its last task or was tainted while idle.",
-			Delivery:    push,
-			InputSchema: filter(map[string]any{
-				"process_id":   str,
-				"reasons":      strList,
-				"tainted_only": boolean,
+			Delivery:    b.push,
+			InputSchema: b.filter(map[string]any{
+				"process_id":   b.str,
+				"reasons":      b.strList,
+				"tainted_only": b.boolean,
 			}),
 		},
 		{
 			Name:        EventWorkerTaintsCleared,
 			Description: "Every taint was removed from a live worker.",
-			Delivery:    push,
-			InputSchema: filter(map[string]any{
-				"process_id": str,
+			Delivery:    b.push,
+			InputSchema: b.filter(map[string]any{
+				"process_id": b.str,
 			}),
 		},
 		{
 			Name:        EventWorkerLivenessChanged,
 			Description: "A worker transitioned between HEALTHY, SUSPECT and DEAD.",
-			Delivery:    push,
-			InputSchema: filter(map[string]any{
-				"process_id":      str,
-				"target_statuses": strList,
+			Delivery:    b.push,
+			InputSchema: b.filter(map[string]any{
+				"process_id":      b.str,
+				"target_statuses": b.strList,
 			}),
 		},
-		{
-			Name:        EventControlAggregate,
-			Description: "Every control-plane event on one shared cursor.",
-			Delivery:    push,
-			InputSchema: filter(map[string]any{
-				"event_names":   strList,
-				"namespace":     str,
-				"run_id":        str,
-				"node_addr":     str,
-				"target_states": strList,
-				"process_id":    str,
-				"tainted_only":  boolean,
-			}),
-		},
+	}
+}
+
+func (b eventSchemaBuilder) aggregateEventDescriptor() eventDescriptor {
+	return eventDescriptor{
+		Name:        EventControlAggregate,
+		Description: "Every control-plane event on one shared cursor.",
+		Delivery:    b.push,
+		InputSchema: b.filter(map[string]any{
+			"event_names":   b.strList,
+			"namespace":     b.str,
+			"run_id":        b.str,
+			"node_addr":     b.str,
+			"target_states": b.strList,
+			"process_id":    b.str,
+			"tainted_only":  b.boolean,
+		}),
 	}
 }
 
@@ -391,20 +433,8 @@ func (h *Handler) serveEventsStream(w http.ResponseWriter, r *http.Request, req 
 			fmt.Sprintf("Invalid params: unknown event name %q", params.Name))
 		return
 	}
-	heartbeatMs := params.HeartbeatMs
-	if heartbeatMs <= 0 {
-		heartbeatMs = defaultHeartbeatMs
-	}
-	if heartbeatMs < minHeartbeatMs {
-		heartbeatMs = minHeartbeatMs
-	}
-	if heartbeatMs > maxHeartbeatMs {
-		heartbeatMs = maxHeartbeatMs
-	}
-	initialCursor := ""
-	if params.Cursor != nil {
-		initialCursor = strings.TrimSpace(*params.Cursor)
-	}
+	heartbeatMs := clampHeartbeatMs(params.HeartbeatMs)
+	initialCursor := initialStreamCursor(params)
 	cursor, truncated, err := h.events.ResolveCursor(r.Context(), initialCursor)
 	if err != nil {
 		writeEventsRPCError(w, http.StatusOK, req.ID, invalidParamsCode, "Invalid params: "+err.Error())
@@ -426,22 +456,8 @@ func (h *Handler) serveEventsStream(w http.ResponseWriter, r *http.Request, req 
 		cancel:         cancel,
 		done:           make(chan struct{}),
 	}
-	// Admission happens before any header is flushed and under the same lock Close takes, so a
-	// stream either joins the drain set or is refused. A stream admitted after the drain snapshot
-	// would otherwise never receive its final frame.
-	switch admitErr := h.admitEventStream(eventStreamKey{sessionID: stream.sessionID, requestID: stream.requestID}, stream); {
-	case admitErr == nil:
-	case errors.Is(admitErr, errDuplicateEventStream):
-		// Refuse before any SSE header is written, so the caller gets a well-formed JSON-RPC error
-		// and no second event-stream body. The already-admitted stream stays registered and remains
-		// reachable by StopPublic drain, notifications/cancelled and disconnect.
-		cancel()
-		writeEventsRPCError(w, http.StatusOK, req.ID, invalidRequestCode,
-			fmt.Sprintf("Invalid Request: request id %s already has an open events/stream on this session", subscriptionID))
-		return
-	default:
-		cancel()
-		writeEventsRPCError(w, http.StatusServiceUnavailable, req.ID, -32000, "Server is shutting down")
+	streamKey := eventStreamKey{sessionID: stream.sessionID, requestID: stream.requestID}
+	if !h.admitStreamForRequest(w, req, stream, cancel, subscriptionID) {
 		return
 	}
 
@@ -451,37 +467,15 @@ func (h *Handler) serveEventsStream(w http.ResponseWriter, r *http.Request, req 
 		params["_meta"] = meta
 		return writer.notify(method, params)
 	}
-	streamKey := eventStreamKey{sessionID: stream.sessionID, requestID: stream.requestID}
 
 	defer func() {
 		h.unregisterEventStream(streamKey, stream)
 		cancel()
-		// The final result is the only signal a client gets that shutdown closed the stream
-		// cleanly, so it is written even after the context was cancelled. The SSE header is already
-		// flushed, so the payload is written directly instead of re-entering WriteHeader.
-		payload, mErr := json.Marshal(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      json.RawMessage(idOrNull(req.ID)),
-			"result": map[string]any{
-				"resultType":         "complete",
-				"StreamEventsResult": true,
-				"reason":             stream.finalReason(),
-				"cursor":             cursor,
-				"truncated":          truncated,
-			},
-		})
-		if mErr == nil {
-			_ = writer.writeRaw(payload, streamDrainTimeout)
-		}
+		writeStreamCompletion(writer, req.ID, stream, cursor, truncated)
 		close(stream.done)
 	}()
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	if stream.sessionID != "" {
-		w.Header().Set(sessionIDHeader, stream.sessionID)
-	}
+	writeSSEStreamHeaders(w, stream.sessionID)
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
@@ -493,6 +487,94 @@ func (h *Handler) serveEventsStream(w http.ResponseWriter, r *http.Request, req 
 		return
 	}
 
+	h.runEventStreamLoop(streamCtx, stream, send, params, heartbeatMs, &cursor, &truncated)
+}
+
+func clampHeartbeatMs(heartbeatMs int) int {
+	if heartbeatMs <= 0 {
+		heartbeatMs = defaultHeartbeatMs
+	}
+	if heartbeatMs < minHeartbeatMs {
+		heartbeatMs = minHeartbeatMs
+	}
+	if heartbeatMs > maxHeartbeatMs {
+		heartbeatMs = maxHeartbeatMs
+	}
+	return heartbeatMs
+}
+
+func initialStreamCursor(params eventsRPCParams) string {
+	if params.Cursor != nil {
+		return strings.TrimSpace(*params.Cursor)
+	}
+	return ""
+}
+
+// admitStreamForRequest joins the drain set under the same lock Close takes. A stream admitted
+// after the drain snapshot would otherwise never receive its final frame.
+func (h *Handler) admitStreamForRequest(
+	w http.ResponseWriter,
+	req eventsRPCRequest,
+	stream *eventStream,
+	cancel context.CancelFunc,
+	subscriptionID string,
+) bool {
+	admitErr := h.admitEventStream(eventStreamKey{sessionID: stream.sessionID, requestID: stream.requestID}, stream)
+	switch {
+	case admitErr == nil:
+		return true
+	case errors.Is(admitErr, errDuplicateEventStream):
+		// Refuse before any SSE header is written, so the caller gets a well-formed JSON-RPC error
+		// and no second event-stream body. The already-admitted stream stays registered and remains
+		// reachable by StopPublic drain, notifications/cancelled and disconnect.
+		cancel()
+		writeEventsRPCError(w, http.StatusOK, req.ID, invalidRequestCode,
+			fmt.Sprintf("Invalid Request: request id %s already has an open events/stream on this session", subscriptionID))
+		return false
+	default:
+		cancel()
+		writeEventsRPCError(w, http.StatusServiceUnavailable, req.ID, -32000, "Server is shutting down")
+		return false
+	}
+}
+
+// writeStreamCompletion emits the final result: the only signal a client gets that shutdown
+// closed the stream cleanly. It is written even after the context was cancelled.
+func writeStreamCompletion(writer *sseWriter, requestID json.RawMessage, stream *eventStream, cursor string, truncated bool) {
+	payload, mErr := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      json.RawMessage(idOrNull(requestID)),
+		"result": map[string]any{
+			"resultType":         "complete",
+			"StreamEventsResult": true,
+			"reason":             stream.finalReason(),
+			"cursor":             cursor,
+			"truncated":          truncated,
+		},
+	})
+	if mErr == nil {
+		_ = writer.writeRaw(payload, streamDrainTimeout)
+	}
+}
+
+func writeSSEStreamHeaders(w http.ResponseWriter, sessionID string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	if sessionID != "" {
+		w.Header().Set(sessionIDHeader, sessionID)
+	}
+}
+
+func (h *Handler) runEventStreamLoop(
+	streamCtx context.Context,
+	stream *eventStream,
+	send func(string, map[string]any) error,
+	params eventsRPCParams,
+	heartbeatMs int,
+	cursor *string,
+	truncated *bool,
+) {
 	pollTicker := time.NewTicker(streamPollInterval)
 	defer pollTicker.Stop()
 	heartbeat := time.NewTicker(time.Duration(heartbeatMs) * time.Millisecond)
@@ -505,47 +587,60 @@ func (h *Handler) serveEventsStream(w http.ResponseWriter, r *http.Request, req 
 		case <-heartbeat.C:
 			// The ticker *is* the silence guard: events and heartbeats share one writer, so an
 			// unconditional tick keeps a quiet stream alive exactly every heartbeatMs.
-			if err := send("notifications/events/heartbeat", map[string]any{"cursor": cursor}); err != nil {
+			if err := send("notifications/events/heartbeat", map[string]any{"cursor": *cursor}); err != nil {
 				return
 			}
 		case <-pollTicker.C:
 			result, err := h.events.Poll(streamCtx, PollRequest{
 				Name:      params.Name,
 				Arguments: params.Arguments,
-				Cursor:    &cursor,
+				Cursor:    cursor,
 				MaxAgeMs:  params.MaxAgeMs,
 				MaxEvents: 200,
 			})
 			if err != nil {
 				return
 			}
-			if result.Truncated {
-				if err := send("notifications/events/active", map[string]any{
-					"cursor":      result.Cursor,
-					"truncated":   true,
-					"heartbeatMs": heartbeatMs,
-				}); err != nil {
-					return
-				}
-				truncated = true
-			}
-			for _, event := range result.Events {
-				if err := send("notifications/events/event", map[string]any{
-					"eventId":   event.EventID,
-					"name":      event.Name,
-					"timestamp": event.Timestamp,
-					"data":      event.Data,
-					"cursor":    event.Cursor,
-				}); err != nil {
-					return
-				}
-				cursor = event.Cursor
-			}
-			if len(result.Events) == 0 && result.Cursor != "" {
-				cursor = result.Cursor
+			if !forwardStreamPoll(send, result, heartbeatMs, cursor, truncated) {
+				return
 			}
 		}
 	}
+}
+
+func forwardStreamPoll(
+	send func(string, map[string]any) error,
+	result *PollResult,
+	heartbeatMs int,
+	cursor *string,
+	truncated *bool,
+) bool {
+	if result.Truncated {
+		if err := send("notifications/events/active", map[string]any{
+			"cursor":      result.Cursor,
+			"truncated":   true,
+			"heartbeatMs": heartbeatMs,
+		}); err != nil {
+			return false
+		}
+		*truncated = true
+	}
+	for _, event := range result.Events {
+		if err := send("notifications/events/event", map[string]any{
+			"eventId":   event.EventID,
+			"name":      event.Name,
+			"timestamp": event.Timestamp,
+			"data":      event.Data,
+			"cursor":    event.Cursor,
+		}); err != nil {
+			return false
+		}
+		*cursor = event.Cursor
+	}
+	if len(result.Events) == 0 && result.Cursor != "" {
+		*cursor = result.Cursor
+	}
+	return true
 }
 
 // sseWriter bounds every SSE write so a stalled client fails out instead of pinning the stream.

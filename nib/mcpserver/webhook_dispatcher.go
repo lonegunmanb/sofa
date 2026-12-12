@@ -254,27 +254,10 @@ func (d *MCPWebhookDispatcher) Subscribe(ctx context.Context, req WebhookSubscri
 	if d == nil {
 		return nil, &WebhookRPCError{Code: -32000, Message: "webhook delivery is not configured"}
 	}
-	if strings.TrimSpace(req.Principal) == "" {
-		return nil, &WebhookRPCError{Code: forbiddenCode, Message: "webhook subscriptions require an authenticated principal"}
-	}
-	if d.ingestor == nil {
-		return nil, &WebhookRPCError{Code: -32603, Message: "event ledger is not configured"}
-	}
-	parsed, err := ValidateWebhookURL(req.URL, d.allowInsecure)
+	spec, err := d.validateSubscribeRequest(req)
 	if err != nil {
-		return nil, &WebhookRPCError{Code: invalidParamsCode, Message: "Invalid params: " + err.Error()}
+		return nil, err
 	}
-	if !knownEventName(req.Name) {
-		return nil, &WebhookRPCError{Code: invalidParamsCode, Message: fmt.Sprintf("Invalid params: unknown event name %q", req.Name)}
-	}
-	secret, err := decodeWebhookSecret(req.Secret)
-	if err != nil {
-		return nil, &WebhookRPCError{Code: invalidParamsCode, Message: "Invalid params: " + err.Error()}
-	}
-	ttl := clampWebhookTTL(req.TTLMs, req.TTLNull)
-	canonical := canonicalWebhookArguments(req.Arguments)
-	key := webhookSubscriptionKey(req.Principal, parsed.String(), req.Name, canonical)
-	id := "sub_" + shortHash(key)
 
 	d.mu.Lock()
 	closed := d.closed
@@ -283,23 +266,73 @@ func (d *MCPWebhookDispatcher) Subscribe(ctx context.Context, req WebhookSubscri
 		return nil, &WebhookRPCError{Code: -32000, Message: "server is shutting down"}
 	}
 
-	if err := d.verifyCallback(ctx, req.Principal, parsed, secret, id); err != nil {
+	if err := d.verifyCallback(ctx, spec.req.Principal, spec.parsed, spec.secret, spec.id); err != nil {
 		return nil, err
 	}
+	if err := d.resolveSubscribeCursor(ctx, &spec); err != nil {
+		return nil, err
+	}
+	return d.registerSubscription(spec)
+}
 
+// webhookSubscribeSpec carries the validated, pre-verified subscription inputs into the table turn.
+type webhookSubscribeSpec struct {
+	req         WebhookSubscribeRequest
+	parsed      *url.URL
+	secret      []byte
+	ttl         time.Duration
+	key         string
+	id          string
+	startCursor string
+	truncated   bool
+	epoch       string
+	seq         uint64
+}
+
+func (d *MCPWebhookDispatcher) validateSubscribeRequest(req WebhookSubscribeRequest) (webhookSubscribeSpec, error) {
+	if strings.TrimSpace(req.Principal) == "" {
+		return webhookSubscribeSpec{}, &WebhookRPCError{Code: forbiddenCode, Message: "webhook subscriptions require an authenticated principal"}
+	}
+	if d.ingestor == nil {
+		return webhookSubscribeSpec{}, &WebhookRPCError{Code: -32603, Message: "event ledger is not configured"}
+	}
+	parsed, err := ValidateWebhookURL(req.URL, d.allowInsecure)
+	if err != nil {
+		return webhookSubscribeSpec{}, &WebhookRPCError{Code: invalidParamsCode, Message: "Invalid params: " + err.Error()}
+	}
+	if !knownEventName(req.Name) {
+		return webhookSubscribeSpec{}, &WebhookRPCError{Code: invalidParamsCode, Message: fmt.Sprintf("Invalid params: unknown event name %q", req.Name)}
+	}
+	secret, err := decodeWebhookSecret(req.Secret)
+	if err != nil {
+		return webhookSubscribeSpec{}, &WebhookRPCError{Code: invalidParamsCode, Message: "Invalid params: " + err.Error()}
+	}
+	canonical := canonicalWebhookArguments(req.Arguments)
+	key := webhookSubscriptionKey(req.Principal, parsed.String(), req.Name, canonical)
+	return webhookSubscribeSpec{
+		req:    req,
+		parsed: parsed,
+		secret: secret,
+		ttl:    clampWebhookTTL(req.TTLMs, req.TTLNull),
+		key:    key,
+		id:     "sub_" + shortHash(key),
+	}, nil
+}
+
+func (d *MCPWebhookDispatcher) resolveSubscribeCursor(ctx context.Context, spec *webhookSubscribeSpec) error {
 	startCursor := ""
 	truncated := false
-	if req.Cursor == nil || strings.TrimSpace(*req.Cursor) == "" {
+	if spec.req.Cursor == nil || strings.TrimSpace(*spec.req.Cursor) == "" {
 		page, pollErr := d.ingestor.Poll(ctx, PollRequest{Name: EventControlAggregate, MaxEvents: 1})
 		if pollErr != nil {
-			return nil, &WebhookRPCError{Code: -32603, Message: "cannot anchor the subscription cursor: " + pollErr.Error()}
+			return &WebhookRPCError{Code: -32603, Message: "cannot anchor the subscription cursor: " + pollErr.Error()}
 		}
 		startCursor = page.Cursor
 		truncated = page.Truncated
 	} else {
-		resolved, trunc, resolveErr := d.ingestor.ResolveCursor(ctx, *req.Cursor)
+		resolved, trunc, resolveErr := d.ingestor.ResolveCursor(ctx, *spec.req.Cursor)
 		if resolveErr != nil {
-			return nil, &WebhookRPCError{Code: invalidParamsCode, Message: "Invalid params: " + resolveErr.Error()}
+			return &WebhookRPCError{Code: invalidParamsCode, Message: "Invalid params: " + resolveErr.Error()}
 		}
 		startCursor = resolved
 		truncated = trunc
@@ -310,51 +343,58 @@ func (d *MCPWebhookDispatcher) Subscribe(ctx context.Context, req WebhookSubscri
 		// watermark starts empty and the first flush delivers a signed gap envelope.
 		epoch, seq = "", 0
 	}
+	spec.startCursor = startCursor
+	spec.truncated = truncated
+	spec.epoch = epoch
+	spec.seq = seq
+	return nil
+}
 
+func (d *MCPWebhookDispatcher) registerSubscription(spec webhookSubscribeSpec) (*WebhookSubscribeResult, error) {
 	now := d.now().UTC()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
 		return nil, &WebhookRPCError{Code: -32000, Message: "server is shutting down"}
 	}
-	sub := d.subs[id]
+	sub := d.subs[spec.id]
 	if sub == nil {
 		subCtx, cancel := context.WithCancel(d.ctx)
 		sub = &webhookSubscription{
-			id:            id,
-			key:           key,
-			principal:     req.Principal,
-			name:          req.Name,
-			url:           parsed.String(),
-			arguments:     cloneWebhookArguments(req.Arguments),
-			maxAgeMs:      req.MaxAgeMs,
-			secret:        secret,
-			ttl:           ttl,
-			refreshBefore: now.Add(ttl),
-			epoch:         epoch,
-			initialCursor: startCursor,
-			scanSeq:       seq,
-			watermark:     seq,
+			id:            spec.id,
+			key:           spec.key,
+			principal:     spec.req.Principal,
+			name:          spec.req.Name,
+			url:           spec.parsed.String(),
+			arguments:     cloneWebhookArguments(spec.req.Arguments),
+			maxAgeMs:      spec.req.MaxAgeMs,
+			secret:        spec.secret,
+			ttl:           spec.ttl,
+			refreshBefore: now.Add(spec.ttl),
+			epoch:         spec.epoch,
+			initialCursor: spec.startCursor,
+			scanSeq:       spec.seq,
+			watermark:     spec.seq,
 			pending:       map[uint64]bool{},
 			handled:       map[uint64]bool{},
-			truncated:     truncated,
+			truncated:     spec.truncated,
 			slots:         make(chan struct{}, webhookMaxInFlight),
 			cancel:        cancel,
 		}
-		d.subs[id] = sub
+		d.subs[spec.id] = sub
 		d.wg.Add(1)
 		go d.runSubscription(subCtx, sub)
-	} else {
-		if !bytes.Equal(sub.secret, secret) {
-			sub.previousSecret = sub.secret
-			sub.previousUntil = now.Add(webhookRotationGrace)
-			sub.secret = secret
-		}
-		sub.ttl = ttl
-		sub.refreshBefore = now.Add(ttl)
-		if req.MaxAgeMs > 0 {
-			sub.maxAgeMs = req.MaxAgeMs
-		}
+		return sub.result(), nil
+	}
+	if !bytes.Equal(sub.secret, spec.secret) {
+		sub.previousSecret = sub.secret
+		sub.previousUntil = now.Add(webhookRotationGrace)
+		sub.secret = spec.secret
+	}
+	sub.ttl = spec.ttl
+	sub.refreshBefore = now.Add(spec.ttl)
+	if spec.req.MaxAgeMs > 0 {
+		sub.maxAgeMs = spec.req.MaxAgeMs
 	}
 	return sub.result(), nil
 }

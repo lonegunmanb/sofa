@@ -303,97 +303,120 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 	// requests on every method, including GET and DELETE session traffic.
 	r.Handle(mcpserver.MCPEndpointPath, mcpOriginMiddleware(bearerAuthMiddleware(s.cfg.APIToken)(s.mcpHandler())))
 
-	r.Route("/api/v1", func(api chi.Router) {
-		api.Use(originAntiCSRFMiddleware())
-
-		// WebSocket route authenticates via Bearer header or Sec-WebSocket-Protocol subprotocol.
-		api.Get("/ws", s.handleWebSocket)
-
-		// Artifact preview content route authenticates via Bearer header or scoped ?ticket=.
-		api.Get("/runs/{run_id}/artifacts/{artifact_id}/content", s.handleArtifactContent)
-
-		// Decision widget content is agent-authored HTML and is ticket-only (zero egress).
-		api.Get("/runs/{run_id}/decisions/{card_id}/widget", s.handleDecisionWidgetContent)
-
-		// Agent `.sofaplan` uploads authenticate with the single-use HMAC ticket only: the caller
-		// never holds a bearer token and can never pass envs/secrets alongside the archive.
-		api.Post("/runs/upload-tickets/{ticket}", s.handleRedeemUploadTicket)
-
-		// Build metadata is public, like /healthz: it carries no tenant data and lets operators
-		// verify which binary a deployment is actually running.
-		api.Get("/version", s.handleVersion)
-
-		// All remaining /api/v1/* endpoints strictly enforce Bearer auth when APIToken is set.
-		api.Group(func(authed chi.Router) {
-			authed.Use(bearerAuthMiddleware(s.cfg.APIToken))
-
-			authed.Post("/runs", s.handleCreateRun)
-			authed.Get("/runs", s.handleListRuns)
-			authed.Get("/runs/{run_id}", s.handleGetRun)
-			authed.Post("/runs/{run_id}/pause", s.handlePauseRun)
-			authed.Post("/runs/{run_id}/resume", s.handleResumeRun)
-			authed.Delete("/runs/{run_id}", s.handleDeleteRun)
-
-			authed.Get("/runs/{run_id}/nodes/{node_id}", s.handleGetNode)
-			authed.Get("/runs/{run_id}/nodes/{node_id}/logs", s.handleGetNodeLogs)
-			authed.Post("/runs/{run_id}/nodes/{node_id}/rerun", s.handleRerunNode)
-			authed.Get("/runs/{run_id}/nodes/{node_id}/messages", s.handleListBoardMessages)
-			authed.Post("/runs/{run_id}/nodes/{node_id}/messages", s.handlePostBoardMessage)
-			authed.Post("/runs/{run_id}/nodes/{node_id}/diary-messages", s.handlePostBoardMessage)
-			authed.Post("/runs/{run_id}/nodes/{node_id}/interject", s.handlePostBoardMessage)
-
-			// Read-only sidecar conversation: the worker daemon that leases the node is the single
-			// source of truth for fork capability and in-memory turn history.
-			authed.Post("/runs/{run_id}/nodes/{node_id}/sidecar-ask", s.handleSidecarAsk)
-			authed.Get("/runs/{run_id}/nodes/{node_id}/sidecar-ask", s.handleSidecarGet)
-			authed.Delete("/runs/{run_id}/nodes/{node_id}/sidecar-ask", s.handleSidecarReset)
-
-			authed.Post("/runs/{run_id}/artifacts/{artifact_id}/preview-ticket", s.handleMintPreviewTicket)
-
-			authed.Get("/workers", s.handleListWorkers)
-			authed.Put("/workers/{process_id}/taints", s.handlePutWorkerTaints)
-			authed.Patch("/workers/{process_id}/taints", s.handlePatchWorkerTaints)
-
-			authed.Get("/decisions", s.handleListDecisions)
-			authed.Get("/decisions/{id}", s.handleGetDecision)
-			authed.Post("/decisions/{id}/respond", s.handleRespondDecision)
-			authed.Post("/runs/{run_id}/decisions/{card_id}/widget-ticket", s.handleMintDecisionWidgetTicket)
-
-			authed.Get("/envs", s.handleListEnvs)
-			authed.Put("/envs", s.handleUpsertEnvs)
-			authed.Put("/envs/{name}", s.handleUpsertEnvs)
-			authed.Delete("/envs", s.handleDeleteEnvs)
-			authed.Delete("/envs/{name}", s.handleDeleteEnvs)
-
-			authed.Get("/secrets", s.handleListSecrets)
-			authed.Put("/secrets", s.handleUpsertSecrets)
-			authed.Put("/secrets/{name}", s.handleUpsertSecrets)
-			authed.Delete("/secrets", s.handleDeleteSecrets)
-			authed.Delete("/secrets/{name}", s.handleDeleteSecrets)
-
-			// Domain endpoints of the embedding product (fork, HCL projection, variables, ...).
-			if s.cfg.ExtendRoutes != nil {
-				s.cfg.ExtendRoutes(authed)
-			}
-		})
-	})
-
-	r.NotFound(func(w http.ResponseWriter, req *http.Request) {
-		p := ""
-		if req != nil && req.URL != nil {
-			p = req.URL.Path
-		}
-		if isReservedPublicPrefix(p) {
-			writeJSONError(w, http.StatusNotFound, "not found")
-			return
-		}
-		if s.cfg.UIHandler != nil {
-			s.cfg.UIHandler.ServeHTTP(w, req)
-			return
-		}
-		http.NotFound(w, req)
-	})
+	r.Route("/api/v1", s.mountAPIRoutes)
+	r.NotFound(s.handlePublicNotFound)
 	return r
+}
+
+func (s *Server) mountAPIRoutes(api chi.Router) {
+	api.Use(originAntiCSRFMiddleware())
+	s.mountPublicAPIRoutes(api)
+
+	// All remaining /api/v1/* endpoints strictly enforce Bearer auth when APIToken is set.
+	api.Group(func(authed chi.Router) {
+		authed.Use(bearerAuthMiddleware(s.cfg.APIToken))
+		s.mountAuthedRunRoutes(authed)
+		s.mountAuthedNodeRoutes(authed)
+		s.mountAuthedWorkerRoutes(authed)
+		s.mountAuthedDecisionRoutes(authed)
+		s.mountAuthedConfigRoutes(authed)
+		s.mountExtendedRoutes(authed)
+	})
+}
+
+func (s *Server) mountPublicAPIRoutes(api chi.Router) {
+	// WebSocket route authenticates via Bearer header or Sec-WebSocket-Protocol subprotocol.
+	api.Get("/ws", s.handleWebSocket)
+
+	// Artifact preview content route authenticates via Bearer header or scoped ?ticket=.
+	api.Get("/runs/{run_id}/artifacts/{artifact_id}/content", s.handleArtifactContent)
+
+	// Decision widget content is agent-authored HTML and is ticket-only (zero egress).
+	api.Get("/runs/{run_id}/decisions/{card_id}/widget", s.handleDecisionWidgetContent)
+
+	// Agent `.sofaplan` uploads authenticate with the single-use HMAC ticket only: the caller
+	// never holds a bearer token and can never pass envs/secrets alongside the archive.
+	api.Post("/runs/upload-tickets/{ticket}", s.handleRedeemUploadTicket)
+
+	// Build metadata is public, like /healthz: it carries no tenant data and lets operators
+	// verify which binary a deployment is actually running.
+	api.Get("/version", s.handleVersion)
+}
+
+func (s *Server) mountAuthedRunRoutes(authed chi.Router) {
+	authed.Post("/runs", s.handleCreateRun)
+	authed.Get("/runs", s.handleListRuns)
+	authed.Get("/runs/{run_id}", s.handleGetRun)
+	authed.Post("/runs/{run_id}/pause", s.handlePauseRun)
+	authed.Post("/runs/{run_id}/resume", s.handleResumeRun)
+	authed.Delete("/runs/{run_id}", s.handleDeleteRun)
+	authed.Post("/runs/{run_id}/artifacts/{artifact_id}/preview-ticket", s.handleMintPreviewTicket)
+}
+
+func (s *Server) mountAuthedNodeRoutes(authed chi.Router) {
+	authed.Get("/runs/{run_id}/nodes/{node_id}", s.handleGetNode)
+	authed.Get("/runs/{run_id}/nodes/{node_id}/logs", s.handleGetNodeLogs)
+	authed.Post("/runs/{run_id}/nodes/{node_id}/rerun", s.handleRerunNode)
+	authed.Get("/runs/{run_id}/nodes/{node_id}/messages", s.handleListBoardMessages)
+	authed.Post("/runs/{run_id}/nodes/{node_id}/messages", s.handlePostBoardMessage)
+	authed.Post("/runs/{run_id}/nodes/{node_id}/diary-messages", s.handlePostBoardMessage)
+	authed.Post("/runs/{run_id}/nodes/{node_id}/interject", s.handlePostBoardMessage)
+
+	// Read-only sidecar conversation: the worker daemon that leases the node is the single
+	// source of truth for fork capability and in-memory turn history.
+	authed.Post("/runs/{run_id}/nodes/{node_id}/sidecar-ask", s.handleSidecarAsk)
+	authed.Get("/runs/{run_id}/nodes/{node_id}/sidecar-ask", s.handleSidecarGet)
+	authed.Delete("/runs/{run_id}/nodes/{node_id}/sidecar-ask", s.handleSidecarReset)
+}
+
+func (s *Server) mountAuthedWorkerRoutes(authed chi.Router) {
+	authed.Get("/workers", s.handleListWorkers)
+	authed.Put("/workers/{process_id}/taints", s.handlePutWorkerTaints)
+	authed.Patch("/workers/{process_id}/taints", s.handlePatchWorkerTaints)
+}
+
+func (s *Server) mountAuthedDecisionRoutes(authed chi.Router) {
+	authed.Get("/decisions", s.handleListDecisions)
+	authed.Get("/decisions/{id}", s.handleGetDecision)
+	authed.Post("/decisions/{id}/respond", s.handleRespondDecision)
+	authed.Post("/runs/{run_id}/decisions/{card_id}/widget-ticket", s.handleMintDecisionWidgetTicket)
+}
+
+func (s *Server) mountAuthedConfigRoutes(authed chi.Router) {
+	authed.Get("/envs", s.handleListEnvs)
+	authed.Put("/envs", s.handleUpsertEnvs)
+	authed.Put("/envs/{name}", s.handleUpsertEnvs)
+	authed.Delete("/envs", s.handleDeleteEnvs)
+	authed.Delete("/envs/{name}", s.handleDeleteEnvs)
+
+	authed.Get("/secrets", s.handleListSecrets)
+	authed.Put("/secrets", s.handleUpsertSecrets)
+	authed.Put("/secrets/{name}", s.handleUpsertSecrets)
+	authed.Delete("/secrets", s.handleDeleteSecrets)
+	authed.Delete("/secrets/{name}", s.handleDeleteSecrets)
+}
+
+func (s *Server) mountExtendedRoutes(authed chi.Router) {
+	// Domain endpoints of the embedding product (fork, HCL projection, variables, ...).
+	if s.cfg.ExtendRoutes != nil {
+		s.cfg.ExtendRoutes(authed)
+	}
+}
+
+func (s *Server) handlePublicNotFound(w http.ResponseWriter, req *http.Request) {
+	p := ""
+	if req != nil && req.URL != nil {
+		p = req.URL.Path
+	}
+	if isReservedPublicPrefix(p) {
+		writeJSONError(w, http.StatusNotFound, "not found")
+		return
+	}
+	if s.cfg.UIHandler != nil {
+		s.cfg.UIHandler.ServeHTTP(w, req)
+		return
+	}
+	http.NotFound(w, req)
 }
 
 // mcpHandler returns the mounted MCP handler, or a JSON 503 shim when the control plane has no

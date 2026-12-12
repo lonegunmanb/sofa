@@ -546,50 +546,9 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	planPath := filepath.Join(tmpDir, "plan.sofaplan")
-	namespace := ""
-	runID := ""
-	envs := make(map[string]string)
-	secrets := make(map[string]string)
-
-	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
-	if strings.HasPrefix(ct, "multipart/form-data") {
-		r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxUploadBytes)
-		if err := r.ParseMultipartForm(32 << 20); err != nil {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid multipart payload: %v", err))
-			return
-		}
-		namespace = strings.TrimSpace(r.FormValue("namespace"))
-		runID = strings.TrimSpace(r.FormValue("run_id"))
-		if rawEnvs := strings.TrimSpace(r.FormValue("envs")); rawEnvs != "" {
-			if err := json.Unmarshal([]byte(rawEnvs), &envs); err != nil {
-				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid envs JSON: %v", err))
-				return
-			}
-		}
-		if rawSecrets := strings.TrimSpace(r.FormValue("secrets")); rawSecrets != "" {
-			if err := json.Unmarshal([]byte(rawSecrets), &secrets); err != nil {
-				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid secrets JSON: %v", err))
-				return
-			}
-		}
-		file, _, err := r.FormFile("plan")
-		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("missing plan file field: %v", err))
-			return
-		}
-		defer func() { _ = file.Close() }()
-		if err := copyBoundedToFile(file, planPath, s.cfg.MaxUploadBytes); err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	} else {
-		r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxUploadBytes)
-		namespace = strings.TrimSpace(r.URL.Query().Get("namespace"))
-		runID = strings.TrimSpace(r.URL.Query().Get("run_id"))
-		if err := copyBoundedToFile(r.Body, planPath, s.cfg.MaxUploadBytes); err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-			return
-		}
+	namespace, runID, envs, secrets, ok := parseCreateRunUpload(w, r, planPath, s.cfg.MaxUploadBytes)
+	if !ok {
+		return
 	}
 
 	namespace = config.NormalizeNamespace(namespace)
@@ -601,27 +560,10 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	runOverrides := make(map[string]string, len(envs)+len(secrets))
-	entries := make([]config.EntryInput, 0, len(envs)+len(secrets))
-	for k, v := range envs {
-		if err := config.ValidateKeyName(k); err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if _, dup := secrets[k]; dup {
-			writeJSONError(w, http.StatusConflict, fmt.Sprintf("key %q cannot be specified in both envs and secrets", k))
-			return
-		}
-		runOverrides[k] = v
-		entries = append(entries, config.EntryInput{Name: k, Value: v, IsSecret: false})
-	}
-	for k, v := range secrets {
-		if err := config.ValidateKeyName(k); err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		runOverrides[k] = v
-		entries = append(entries, config.EntryInput{Name: k, Value: v, IsSecret: true})
+	runOverrides, entries, runOverrideErr := buildRunOverrideEntries(envs, secrets)
+	if runOverrideErr != nil {
+		writeJSON(w, runOverrideErr.Status, runOverrideErr.Payload)
+		return
 	}
 
 	payload, status, startErr := s.startRunFromPlan(r.Context(), planStartRequest{
@@ -637,6 +579,86 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, status, payload)
+}
+
+// parseCreateRunUpload reads either a multipart form or a raw body upload into planPath. It writes
+// the HTTP error itself and reports false when the caller must stop.
+func parseCreateRunUpload(
+	w http.ResponseWriter,
+	r *http.Request,
+	planPath string,
+	maxUploadBytes int64,
+) (namespace, runID string, envs, secrets map[string]string, ok bool) {
+	envs = make(map[string]string)
+	secrets = make(map[string]string)
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if !strings.HasPrefix(ct, "multipart/form-data") {
+		r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+		namespace = strings.TrimSpace(r.URL.Query().Get("namespace"))
+		runID = strings.TrimSpace(r.URL.Query().Get("run_id"))
+		if err := copyBoundedToFile(r.Body, planPath, maxUploadBytes); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return "", "", nil, nil, false
+		}
+		return namespace, runID, envs, secrets, true
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid multipart payload: %v", err))
+		return "", "", nil, nil, false
+	}
+	namespace = strings.TrimSpace(r.FormValue("namespace"))
+	runID = strings.TrimSpace(r.FormValue("run_id"))
+	if rawEnvs := strings.TrimSpace(r.FormValue("envs")); rawEnvs != "" {
+		if err := json.Unmarshal([]byte(rawEnvs), &envs); err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid envs JSON: %v", err))
+			return "", "", nil, nil, false
+		}
+	}
+	if rawSecrets := strings.TrimSpace(r.FormValue("secrets")); rawSecrets != "" {
+		if err := json.Unmarshal([]byte(rawSecrets), &secrets); err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid secrets JSON: %v", err))
+			return "", "", nil, nil, false
+		}
+	}
+	file, _, err := r.FormFile("plan")
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("missing plan file field: %v", err))
+		return "", "", nil, nil, false
+	}
+	defer func() { _ = file.Close() }()
+	if err := copyBoundedToFile(file, planPath, maxUploadBytes); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return "", "", nil, nil, false
+	}
+	return namespace, runID, envs, secrets, true
+}
+
+func buildRunOverrideEntries(envs, secrets map[string]string) (map[string]string, []config.EntryInput, *planStartError) {
+	runOverrides := make(map[string]string, len(envs)+len(secrets))
+	entries := make([]config.EntryInput, 0, len(envs)+len(secrets))
+	for k, v := range envs {
+		if err := config.ValidateKeyName(k); err != nil {
+			return nil, nil, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
+		}
+		if _, dup := secrets[k]; dup {
+			return nil, nil, &planStartError{
+				Status:  http.StatusConflict,
+				Payload: errorPayload(fmt.Sprintf("key %q cannot be specified in both envs and secrets", k)),
+			}
+		}
+		runOverrides[k] = v
+		entries = append(entries, config.EntryInput{Name: k, Value: v, IsSecret: false})
+	}
+	for k, v := range secrets {
+		if err := config.ValidateKeyName(k); err != nil {
+			return nil, nil, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
+		}
+		runOverrides[k] = v
+		entries = append(entries, config.EntryInput{Name: k, Value: v, IsSecret: true})
+	}
+	return runOverrides, entries, nil
 }
 
 // planStartRequest is the shared `.sofaplan -> Run` tail of every upload entry point: the
@@ -709,14 +731,56 @@ func planBlobKeyForAttempt(runID string) string {
 // startRunFromPlan validates, preflights, stores, and starts one uploaded plan archive. It never
 // writes to the response: the caller owns the status code and the body.
 func (s *Server) startRunFromPlan(ctx context.Context, in planStartRequest) (map[string]any, int, *planStartError) {
-	loaded, err := plan.LoadArchive(in.PlanPath, in.ExtractDir, plan.LoadArchiveOptions{})
-	if err != nil {
-		return nil, 0, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(fmt.Sprintf("invalid .sofaplan archive: %v", err))}
-	}
-	if !s.hostSandboxAllowed() && planHasHostSandbox(loaded.Plan) {
-		return nil, 0, &planStartError{Status: http.StatusUnprocessableEntity, Payload: errorPayload(hostSandboxRejection)}
+	if startErr := s.preflightPlan(ctx, in); startErr != nil {
+		return nil, 0, startErr
 	}
 
+	releaseRunScope := func() {
+		if len(in.Entries) > 0 {
+			_, _ = s.cfg.Backend.DeleteRunScope(ctx, in.RunID)
+		}
+	}
+	if startErr := s.upsertPlanRunEntries(ctx, in); startErr != nil {
+		return nil, 0, startErr
+	}
+
+	planSHA, err := sha256HexFile(in.PlanPath)
+	if err != nil {
+		releaseRunScope()
+		return nil, 0, &planStartError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
+	}
+	meta, startErr := s.storePlanArchive(ctx, in.PlanPath, in.RunID, planSHA)
+	if startErr != nil {
+		releaseRunScope()
+		return nil, 0, startErr
+	}
+
+	startResp, err := s.cfg.Backend.StartRun(ctx, s.startRunReq(in, meta))
+	if err == nil && startResp != nil && startResp.Accepted {
+		return map[string]any{
+			"run_id":    startResp.RunID,
+			"namespace": in.Namespace,
+			"status":    startResp.Status,
+		}, http.StatusCreated, nil
+	}
+
+	// Only this attempt's own staging key is removed. A rejected replay therefore cannot delete the
+	// archive an accepted attempt already committed at its own, attempt-unique key.
+	_ = s.cfg.BlobStore.Delete(ctx, meta.Key)
+	releaseRunScope()
+	return mapStartRunFailure(err, startResp)
+}
+
+// loadPreflightPlan parses the archive and validates the host-sandbox gate and managed env/secret
+// preflight before any run state is written.
+func (s *Server) preflightPlan(ctx context.Context, in planStartRequest) *planStartError {
+	loaded, err := plan.LoadArchive(in.PlanPath, in.ExtractDir, plan.LoadArchiveOptions{})
+	if err != nil {
+		return &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(fmt.Sprintf("invalid .sofaplan archive: %v", err))}
+	}
+	if !s.hostSandboxAllowed() && planHasHostSandbox(loaded.Plan) {
+		return &planStartError{Status: http.StatusUnprocessableEntity, Payload: errorPayload(hostSandboxRejection)}
+	}
 	pf, err := s.cfg.Backend.PreflightCheck(ctx, &config.PreflightCheckReq{
 		Namespace:    in.Namespace,
 		RunID:        in.RunID,
@@ -725,54 +789,51 @@ func (s *Server) startRunFromPlan(ctx context.Context, in planStartRequest) (map
 	})
 	if err != nil {
 		if errors.Is(err, config.ErrInvalidKeyName) {
-			return nil, 0, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
+			return &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
 		}
-		return nil, 0, &planStartError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
+		return &planStartError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
 	}
 	if pf != nil && (!pf.OK || len(pf.MissingKeys) > 0) {
-		return nil, 0, &planStartError{Status: http.StatusUnprocessableEntity, Payload: map[string]any{
+		return &planStartError{Status: http.StatusUnprocessableEntity, Payload: map[string]any{
 			"error":        "missing required environment variables or secrets",
 			"missing_keys": pf.MissingKeys,
 		}}
 	}
+	return nil
+}
 
-	releaseRunScope := func() {
-		if len(in.Entries) > 0 {
-			_, _ = s.cfg.Backend.DeleteRunScope(ctx, in.RunID)
-		}
+func (s *Server) upsertPlanRunEntries(ctx context.Context, in planStartRequest) *planStartError {
+	if len(in.Entries) == 0 {
+		return nil
 	}
-	if len(in.Entries) > 0 {
-		if _, err := s.cfg.Backend.UpsertConfig(ctx, &config.UpsertEntriesReq{
-			Scope:   config.ScopeRun,
-			RunID:   in.RunID,
-			Entries: in.Entries,
-		}); err != nil {
-			if errors.Is(err, config.ErrKindConflict) {
-				return nil, 0, &planStartError{Status: http.StatusConflict, Payload: errorPayload(err.Error())}
-			}
-			return nil, 0, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
+	if _, err := s.cfg.Backend.UpsertConfig(ctx, &config.UpsertEntriesReq{
+		Scope:   config.ScopeRun,
+		RunID:   in.RunID,
+		Entries: in.Entries,
+	}); err != nil {
+		if errors.Is(err, config.ErrKindConflict) {
+			return &planStartError{Status: http.StatusConflict, Payload: errorPayload(err.Error())}
 		}
+		return &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
 	}
+	return nil
+}
 
-	planSHA, err := sha256HexFile(in.PlanPath)
+func (s *Server) storePlanArchive(ctx context.Context, planPath, runID, planSHA string) (blob.ObjectMeta, *planStartError) {
+	f, err := os.Open(planPath)
 	if err != nil {
-		releaseRunScope()
-		return nil, 0, &planStartError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
+		return blob.ObjectMeta{}, &planStartError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
 	}
-	f, err := os.Open(in.PlanPath)
-	if err != nil {
-		releaseRunScope()
-		return nil, 0, &planStartError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
-	}
-	planKey := planBlobKeyForAttempt(in.RunID)
-	meta, putErr := s.cfg.BlobStore.Put(ctx, planKey, f, planSHA)
+	meta, putErr := s.cfg.BlobStore.Put(ctx, planBlobKeyForAttempt(runID), f, planSHA)
 	_ = f.Close()
 	if putErr != nil {
-		releaseRunScope()
-		return nil, 0, &planStartError{Status: http.StatusInternalServerError, Payload: errorPayload(putErr.Error())}
+		return blob.ObjectMeta{}, &planStartError{Status: http.StatusInternalServerError, Payload: errorPayload(putErr.Error())}
 	}
+	return meta, nil
+}
 
-	startResp, err := s.cfg.Backend.StartRun(ctx, &run.StartRunReq{
+func (s *Server) startRunReq(in planStartRequest, meta blob.ObjectMeta) *run.StartRunReq {
+	return &run.StartRunReq{
 		RunID:                 in.RunID,
 		Namespace:             in.Namespace,
 		PlanBlobKey:           meta.Key,
@@ -786,19 +847,10 @@ func (s *Server) startRunFromPlan(ctx context.Context, in planStartRequest) (map
 		CreatedBy:             in.CreatedBy,
 		MCPLineageDepth:       in.MCPLineageDepth,
 		SingleUse:             in.SingleUse,
-	})
-	if err == nil && startResp != nil && startResp.Accepted {
-		return map[string]any{
-			"run_id":    startResp.RunID,
-			"namespace": in.Namespace,
-			"status":    startResp.Status,
-		}, http.StatusCreated, nil
 	}
+}
 
-	// Only this attempt's own staging key is removed. A rejected replay therefore cannot delete the
-	// archive an accepted attempt already committed at its own, attempt-unique key.
-	_ = s.cfg.BlobStore.Delete(ctx, meta.Key)
-	releaseRunScope()
+func mapStartRunFailure(err error, startResp *run.StartRunResp) (map[string]any, int, *planStartError) {
 	switch {
 	case errors.Is(err, run.ErrRunConflict):
 		return nil, 0, &planStartError{Status: http.StatusConflict, Payload: errorPayload(err.Error())}
@@ -1273,52 +1325,8 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		Artifacts:    sum.Artifacts,
 		AfterSteps:   formatAfterSteps(sum.AfterSteps, reveal),
 	}
-
-	if ns, nErr := s.cfg.Backend.GetNodeState(r.Context(), runID, canonical); nErr == nil && ns != nil {
-		detail.Conversation = ns.Conversation
-		detail.PendingUnrepliedHumanCount = ns.PendingUnrepliedHumanCount
-		if sum.Kind == "worker" {
-			detail.CurrentEpoch = ns.CurrentEpoch
-			detail.Status = ns.Status
-			detail.ManualPaused = ns.ManualPaused
-			detail.WorkerProcessID = ns.WorkerProcessID
-			detail.WorkerAppID = ns.WorkerAppID
-			if ns.LastError != "" {
-				detail.LastError = ns.LastError
-			}
-			detail.Checkpoints = ns.Checkpoints
-			detail.PendingInterjections = ns.PendingInterjections
-			detail.InterjectionLog = ns.InterjectionLog
-			detail.DecisionCards = ns.DecisionCards
-			detail.Outcome = ns.Outcome
-			detail.WorkerSession = sessionDetailFromSummary(ns.WorkerSession)
-			detail.QCSession = sessionDetailFromSummary(ns.QCSession)
-			detail.WorkerConfig = ns.WorkerConfig
-			if digest := s.sessionRuntimeDigest(r.Context(), runID, canonical, detail.CurrentEpoch, boardOnly); digest != nil {
-				detail.ActivePhase = SessionPhase(digest.activePhase)
-				applySessionRuntime(detail.WorkerSession, "worker", digest)
-				applySessionRuntime(detail.QCSession, "qc", digest)
-			}
-			if len(detail.Artifacts) == 0 && ns.Outcome != nil {
-				detail.Artifacts = ns.Outcome.Artifacts
-			}
-		}
-	}
-
-	// An undispatched node has no authoritative DispatchSpec yet, so the control plane projects the
-	// compiled plan instead. The board projection stays archive-free: it is refreshed by the chat
-	// poller and must never touch blob storage.
-	if detail.WorkerConfig == nil && !boardOnly && (sum.Kind == "worker" || sum.ParentDynamicAddr != "") {
-		if projected, workerSession, qcSession := s.resolveStaticWorkerConfig(r.Context(), runState, sum, canonical); projected != nil {
-			detail.WorkerConfig = projected
-			if detail.WorkerSession == nil {
-				detail.WorkerSession = workerSession
-			}
-			if detail.QCSession == nil {
-				detail.QCSession = qcSession
-			}
-		}
-	}
+	s.applyNodeActorState(r.Context(), runID, canonical, boardOnly, sum, &detail)
+	s.applyStaticWorkerConfig(r.Context(), runState, sum, canonical, boardOnly, &detail)
 
 	// RunActor-owned trap gates (merge hosts, closed-PR workers) are parked on the run, so they are
 	// projected into the node view here; the lookup is scoped to this node and never scans the run.
@@ -1328,6 +1336,75 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 	)
 
 	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) applyNodeActorState(
+	ctx context.Context,
+	runID, canonical string,
+	boardOnly bool,
+	sum *run.NodeRunSummary,
+	detail *NodeDetailResponse,
+) {
+	ns, nErr := s.cfg.Backend.GetNodeState(ctx, runID, canonical)
+	if nErr != nil || ns == nil {
+		return
+	}
+	detail.Conversation = ns.Conversation
+	detail.PendingUnrepliedHumanCount = ns.PendingUnrepliedHumanCount
+	if sum.Kind != "worker" {
+		return
+	}
+	detail.CurrentEpoch = ns.CurrentEpoch
+	detail.Status = ns.Status
+	detail.ManualPaused = ns.ManualPaused
+	detail.WorkerProcessID = ns.WorkerProcessID
+	detail.WorkerAppID = ns.WorkerAppID
+	if ns.LastError != "" {
+		detail.LastError = ns.LastError
+	}
+	detail.Checkpoints = ns.Checkpoints
+	detail.PendingInterjections = ns.PendingInterjections
+	detail.InterjectionLog = ns.InterjectionLog
+	detail.DecisionCards = ns.DecisionCards
+	detail.Outcome = ns.Outcome
+	detail.WorkerSession = sessionDetailFromSummary(ns.WorkerSession)
+	detail.QCSession = sessionDetailFromSummary(ns.QCSession)
+	detail.WorkerConfig = ns.WorkerConfig
+	if digest := s.sessionRuntimeDigest(ctx, runID, canonical, detail.CurrentEpoch, boardOnly); digest != nil {
+		detail.ActivePhase = SessionPhase(digest.activePhase)
+		applySessionRuntime(detail.WorkerSession, "worker", digest)
+		applySessionRuntime(detail.QCSession, "qc", digest)
+	}
+	if len(detail.Artifacts) == 0 && ns.Outcome != nil {
+		detail.Artifacts = ns.Outcome.Artifacts
+	}
+}
+
+// An undispatched node has no authoritative DispatchSpec yet, so the control plane projects the
+// compiled plan instead. The board projection stays archive-free: it is refreshed by the chat poller
+// and must never touch blob storage.
+func (s *Server) applyStaticWorkerConfig(
+	ctx context.Context,
+	runState *run.GetRunStateResp,
+	sum *run.NodeRunSummary,
+	canonical string,
+	boardOnly bool,
+	detail *NodeDetailResponse,
+) {
+	if detail.WorkerConfig != nil || boardOnly || (sum.Kind != "worker" && sum.ParentDynamicAddr == "") {
+		return
+	}
+	projected, workerSession, qcSession := s.resolveStaticWorkerConfig(ctx, runState, sum, canonical)
+	if projected == nil {
+		return
+	}
+	detail.WorkerConfig = projected
+	if detail.WorkerSession == nil {
+		detail.WorkerSession = workerSession
+	}
+	if detail.QCSession == nil {
+		detail.QCSession = qcSession
+	}
 }
 
 // runOwnedTrapCards returns the RunActor-owned trap cards parked for one host. Failures are
@@ -2146,35 +2223,9 @@ func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
 // deterministically sorted, blast-radius enriched decision views.
 func (s *Server) buildDecisionViews(ctx context.Context, query decisionQuery) ([]decisionCardView, error) {
 	runIDFilter := query.RunID
-	statusFilter := query.Status
-	namespaceFilter := query.Namespace
-	categoryFilter := query.Category
-	tagFilter := query.Tag
-	priorityFilter := query.Priority
-	excludeWidgets := query.ExcludeWidgets
-
-	var runIDs []string
-	if runIDFilter != "" {
-		runIDs = []string{runIDFilter}
-	} else {
-		listResp, err := s.cfg.Backend.ListRuns(ctx, &run.ListRunsReq{})
-		if err != nil {
-			return nil, err
-		}
-		// A pending-badge query only cares about runs that can still own a pending card, so skip
-		// terminal runs before fanning out. Every other status filter keeps the full run sweep.
-		pruneInactive := statusFilter == node.DecisionStatusPending
-		if listResp != nil {
-			for _, rs := range listResp.Runs {
-				if rs.Status == run.RunStatusDeleted {
-					continue
-				}
-				if pruneInactive && !runStatusCanOwnPendingDecision(rs.Status) {
-					continue
-				}
-				runIDs = append(runIDs, rs.RunID)
-			}
-		}
+	runIDs, err := s.decisionRunIDs(ctx, query)
+	if err != nil {
+		return nil, err
 	}
 
 	var (
@@ -2189,46 +2240,14 @@ func (s *Server) buildDecisionViews(ctx context.Context, query decisionQuery) ([
 	for i, rid := range runIDs {
 		i, rid := i, rid
 		g.Go(func() error {
-			resp, err := s.cfg.Backend.ListDecisions(gctx, rid, &run.ListDecisionsReq{Status: statusFilter})
-			if err != nil {
+			cards, runErr := s.decisionsForRun(gctx, rid, query, runIDFilter != "")
+			if runErr != nil {
 				if runIDFilter != "" {
 					mu.Lock()
-					scopedErr = err
+					scopedErr = runErr
 					mu.Unlock()
 				}
 				return nil
-			}
-			if resp == nil {
-				return nil
-			}
-			// Exactly one run-state read per run keeps blast-radius enrichment at O(runs + nodes)
-			// instead of an N+1 `GetNodeState` sweep per card.
-			st, stateErr := s.cfg.Backend.GetRunState(gctx, rid)
-			if stateErr != nil {
-				if runIDFilter != "" {
-					// Blast radius is derived entirely from the run topology, so a run-scoped read
-					// that cannot be enriched must fail the request instead of emitting cards with
-					// bogus "default" namespace and P2 priority.
-					mu.Lock()
-					if scopedErr == nil {
-						scopedErr = stateErr
-					}
-					mu.Unlock()
-					return nil
-				}
-				st = nil
-			}
-			top := buildDecisionTopology(st)
-			cards := make([]decisionCardView, 0, len(resp.Decisions))
-			for _, card := range resp.Decisions {
-				if statusFilter != "" && card.Status != statusFilter {
-					continue
-				}
-				view := top.view(card, st, excludeWidgets)
-				if !decisionCardMatchesFilters(view, namespaceFilter, categoryFilter, tagFilter, priorityFilter, "") {
-					continue
-				}
-				cards = append(cards, view)
 			}
 			perRun[i] = cards
 			return nil
@@ -2240,6 +2259,85 @@ func (s *Server) buildDecisionViews(ctx context.Context, query decisionQuery) ([
 	for i := range perRun {
 		views = append(views, perRun[i]...)
 	}
+	sortDecisionViews(views)
+
+	mu.Lock()
+	fanOutErr := scopedErr
+	mu.Unlock()
+	if runIDFilter != "" && fanOutErr != nil {
+		return nil, fanOutErr
+	}
+	return views, nil
+}
+
+// decisionRunIDs selects the runs a decision query fans out over. A pending-badge query only cares
+// about runs that can still own a pending card, so terminal runs are skipped before fan-out.
+func (s *Server) decisionRunIDs(ctx context.Context, query decisionQuery) ([]string, error) {
+	if query.RunID != "" {
+		return []string{query.RunID}, nil
+	}
+	listResp, err := s.cfg.Backend.ListRuns(ctx, &run.ListRunsReq{})
+	if err != nil {
+		return nil, err
+	}
+	var runIDs []string
+	pruneInactive := query.Status == node.DecisionStatusPending
+	if listResp == nil {
+		return runIDs, nil
+	}
+	for _, rs := range listResp.Runs {
+		if rs.Status == run.RunStatusDeleted {
+			continue
+		}
+		if pruneInactive && !runStatusCanOwnPendingDecision(rs.Status) {
+			continue
+		}
+		runIDs = append(runIDs, rs.RunID)
+	}
+	return runIDs, nil
+}
+
+// decisionsForRun loads one run's decisions and enriches them from a single run-state read. A
+// run-scoped query surfaces lookup failures; an unscoped sweep degrades to the decisions it has.
+func (s *Server) decisionsForRun(ctx context.Context, rid string, query decisionQuery, runScoped bool) ([]decisionCardView, error) {
+	resp, err := s.cfg.Backend.ListDecisions(ctx, rid, &run.ListDecisionsReq{Status: query.Status})
+	if err != nil {
+		if runScoped {
+			return nil, err
+		}
+		return nil, nil
+	}
+	if resp == nil {
+		return nil, nil
+	}
+	// Exactly one run-state read per run keeps blast-radius enrichment at O(runs + nodes)
+	// instead of an N+1 `GetNodeState` sweep per card.
+	st, stateErr := s.cfg.Backend.GetRunState(ctx, rid)
+	if stateErr != nil {
+		if runScoped {
+			// Blast radius is derived entirely from the run topology, so a run-scoped read that
+			// cannot be enriched must fail the request instead of emitting cards with bogus
+			// "default" namespace and P2 priority.
+			return nil, stateErr
+		}
+		st = nil
+	}
+	top := buildDecisionTopology(st)
+	cards := make([]decisionCardView, 0, len(resp.Decisions))
+	for _, card := range resp.Decisions {
+		if query.Status != "" && card.Status != query.Status {
+			continue
+		}
+		view := top.view(card, st, query.ExcludeWidgets)
+		if !decisionCardMatchesFilters(view, query.Namespace, query.Category, query.Tag, query.Priority, "") {
+			continue
+		}
+		cards = append(cards, view)
+	}
+	return cards, nil
+}
+
+func sortDecisionViews(views []decisionCardView) {
 	sort.SliceStable(views, func(i, j int) bool {
 		li, lj := decisionPriorityRank(views[i].Priority), decisionPriorityRank(views[j].Priority)
 		if li != lj {
@@ -2253,14 +2351,6 @@ func (s *Server) buildDecisionViews(ctx context.Context, query decisionQuery) ([
 		}
 		return views[i].CardID < views[j].CardID
 	})
-
-	mu.Lock()
-	fanOutErr := scopedErr
-	mu.Unlock()
-	if runIDFilter != "" && fanOutErr != nil {
-		return nil, fanOutErr
-	}
-	return views, nil
 }
 
 func (s *Server) handleRespondDecision(w http.ResponseWriter, r *http.Request) {
@@ -2492,6 +2582,10 @@ func (s *Server) lookupDecisionCard(ctx context.Context, cardID, runID, nodeAddr
 		}
 		return s.lookupDecisionCard(ctx, cardID, foundRun, foundNode)
 	}
+	return s.lookupDecisionCardInRun(ctx, cardID, runID, nodeAddr)
+}
+
+func (s *Server) lookupDecisionCardInRun(ctx context.Context, cardID, runID, nodeAddr string) (*decisionCardView, bool, error) {
 	st, stateErr := s.cfg.Backend.GetRunState(ctx, runID)
 	if stateErr != nil && !errors.Is(stateErr, run.ErrRunNotFound) {
 		return nil, false, stateErr
@@ -2503,49 +2597,64 @@ func (s *Server) lookupDecisionCard(ctx context.Context, cardID, runID, nodeAddr
 			return &view, true, nil
 		}
 		if nodeAddr == "" {
-			decResp, err := s.cfg.Backend.ListDecisions(ctx, runID, nil)
-			if err != nil && !errors.Is(err, run.ErrRunNotFound) {
-				return nil, false, err
-			}
-			if decResp != nil {
-				if card, ok := matchDecisionCard(decResp.Decisions, cardID); ok {
-					view := top.view(card, st, false)
-					return &view, true, nil
-				}
-			}
-			return nil, false, nil
+			return s.lookupListedDecision(ctx, cardID, runID, st, top)
 		}
 	}
 	if nodeAddr != "" {
-		// The deep-link query may carry either an alias or the canonical address; always key the
-		// single node read on the canonical owner so aliases cannot 404 or read the wrong actor.
-		if st != nil {
-			summary := findNodeSummary(st, nodeAddr)
-			if summary == nil {
-				return nil, false, nil
-			}
-			if summary.CanonicalAddress != "" {
-				nodeAddr = summary.CanonicalAddress
-			}
-		}
-		nodeState, err := s.cfg.Backend.GetNodeState(ctx, runID, nodeAddr)
-		if err != nil {
-			if errors.Is(err, run.ErrNodeNotFound) || errors.Is(err, run.ErrRunNotFound) {
-				return nil, false, nil
-			}
-			return nil, false, err
-		}
-		if nodeState != nil {
-			if card, ok := matchDecisionCard(nodeState.DecisionCards, cardID); ok {
-				view := top.view(card, st, false)
-				return &view, true, nil
-			}
+		if view, found, definitive, err := s.lookupNodeDecision(ctx, cardID, runID, nodeAddr, st, top); definitive || err != nil {
+			return view, found, err
 		}
 	}
 	if st == nil {
 		return nil, false, nil
 	}
 	// The caller may not know the owning node, so fall back to a single run-scoped list read.
+	return s.lookupListedDecision(ctx, cardID, runID, st, top)
+}
+
+// lookupNodeDecision resolves a card from one canonical node state. definitive reports that the
+// node projection answered (including a missing node) and the run-scoped list must not be consulted.
+func (s *Server) lookupNodeDecision(
+	ctx context.Context,
+	cardID, runID, nodeAddr string,
+	st *run.GetRunStateResp,
+	top *decisionTopology,
+) (*decisionCardView, bool, bool, error) {
+	// The deep-link query may carry either an alias or the canonical address; always key the
+	// single node read on the canonical owner so aliases cannot 404 or read the wrong actor.
+	if st != nil {
+		summary := findNodeSummary(st, nodeAddr)
+		if summary == nil {
+			return nil, false, true, nil
+		}
+		if summary.CanonicalAddress != "" {
+			nodeAddr = summary.CanonicalAddress
+		}
+	}
+	nodeState, err := s.cfg.Backend.GetNodeState(ctx, runID, nodeAddr)
+	if err != nil {
+		if errors.Is(err, run.ErrNodeNotFound) || errors.Is(err, run.ErrRunNotFound) {
+			return nil, false, true, nil
+		}
+		return nil, false, true, err
+	}
+	if nodeState == nil {
+		return nil, false, false, nil
+	}
+	card, ok := matchDecisionCard(nodeState.DecisionCards, cardID)
+	if !ok {
+		return nil, false, false, nil
+	}
+	view := top.view(card, st, false)
+	return &view, true, true, nil
+}
+
+func (s *Server) lookupListedDecision(
+	ctx context.Context,
+	cardID, runID string,
+	st *run.GetRunStateResp,
+	top *decisionTopology,
+) (*decisionCardView, bool, error) {
 	decResp, err := s.cfg.Backend.ListDecisions(ctx, runID, nil)
 	if err != nil {
 		if errors.Is(err, run.ErrRunNotFound) {
@@ -2553,13 +2662,15 @@ func (s *Server) lookupDecisionCard(ctx context.Context, cardID, runID, nodeAddr
 		}
 		return nil, false, err
 	}
-	if decResp != nil {
-		if card, ok := matchDecisionCard(decResp.Decisions, cardID); ok {
-			view := top.view(card, st, false)
-			return &view, true, nil
-		}
+	if decResp == nil {
+		return nil, false, nil
 	}
-	return nil, false, nil
+	card, ok := matchDecisionCard(decResp.Decisions, cardID)
+	if !ok {
+		return nil, false, nil
+	}
+	view := top.view(card, st, false)
+	return &view, true, nil
 }
 
 func matchDecisionCard(cards []node.DecisionCard, cardID string) (node.DecisionCard, bool) {
@@ -2894,22 +3005,9 @@ func (s *Server) handleDeleteConfigKind(w http.ResponseWriter, r *http.Request, 
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if meta != nil {
-		if isSecret {
-			for _, env := range meta.Envs {
-				if env.Name == body.Name {
-					writeJSONError(w, http.StatusConflict, fmt.Sprintf("key %q is an env, not a secret", body.Name))
-					return
-				}
-			}
-		} else {
-			for _, sec := range meta.Secrets {
-				if sec.Name == body.Name {
-					writeJSONError(w, http.StatusConflict, fmt.Sprintf("key %q is a secret, not an env", body.Name))
-					return
-				}
-			}
-		}
+	if conflict := deleteConfigKindConflict(meta, body.Name, isSecret); conflict != "" {
+		writeJSONError(w, http.StatusConflict, conflict)
+		return
 	}
 
 	resp, err := s.cfg.Backend.DeleteConfig(r.Context(), &config.DeleteEntryReq{
@@ -2922,6 +3020,26 @@ func (s *Server) handleDeleteConfigKind(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func deleteConfigKindConflict(meta *config.ListMetadataResp, name string, isSecret bool) string {
+	if meta == nil {
+		return ""
+	}
+	if isSecret {
+		for _, env := range meta.Envs {
+			if env.Name == name {
+				return fmt.Sprintf("key %q is an env, not a secret", name)
+			}
+		}
+		return ""
+	}
+	for _, sec := range meta.Secrets {
+		if sec.Name == name {
+			return fmt.Sprintf("key %q is a secret, not an env", name)
+		}
+	}
+	return ""
 }
 
 func findArtifactInState(st *run.GetRunStateResp, artifactID string) (artifact.PublishedArtifact, bool) {
@@ -3056,8 +3174,7 @@ func (s *Server) handleArtifactContent(w http.ResponseWriter, r *http.Request) {
 }
 
 func extractArtifactPreviewContent(art artifact.PublishedArtifact, rawBytes []byte, entryQuery string) ([]byte, string, error) {
-	isZip := len(rawBytes) >= 4 && bytes.Equal(rawBytes[:4], []byte{'P', 'K', 0x03, 0x04})
-	if !isZip {
+	if !isZipArtifact(rawBytes) {
 		return rawBytes, detectArtifactContentType(art.RelPath, rawBytes), nil
 	}
 
@@ -3067,53 +3184,77 @@ func extractArtifactPreviewContent(art artifact.PublishedArtifact, rawBytes []by
 	}
 
 	if art.Type == "directory" {
-		targetEntry := ""
-		if entryQuery != "" {
-			clean := path.Clean(strings.TrimPrefix(entryQuery, "/"))
-			if clean == "." || strings.HasPrefix(clean, "..") {
-				return nil, "", errors.New("invalid entry path")
-			}
-			targetEntry = "tree/" + clean
-		} else {
-			for _, f := range zr.File {
-				if f.Name == "tree/index.html" {
-					targetEntry = f.Name
-					break
-				}
-			}
-		}
-		if targetEntry == "" {
-			names := make([]string, 0, len(zr.File))
-			for _, f := range zr.File {
-				if !strings.HasSuffix(f.Name, "/") {
-					names = append(names, strings.TrimPrefix(f.Name, "tree/"))
-				}
-			}
-			listing, _ := json.Marshal(map[string]any{"entries": names})
-			return listing, "application/json", nil
-		}
-		for _, f := range zr.File {
-			if f.Name == targetEntry && !f.Mode().IsDir() {
-				data, err := readZipFileBytes(f)
-				if err != nil {
-					return nil, "", err
-				}
-				return data, detectArtifactContentType(targetEntry, data), nil
-			}
-		}
+		return extractDirectoryPreview(zr, entryQuery)
+	}
+	return extractPayloadPreview(zr, art, rawBytes)
+}
+
+func isZipArtifact(rawBytes []byte) bool {
+	return len(rawBytes) >= 4 && bytes.Equal(rawBytes[:4], []byte{'P', 'K', 0x03, 0x04})
+}
+
+func extractDirectoryPreview(zr *zip.Reader, entryQuery string) ([]byte, string, error) {
+	targetEntry, err := resolveDirectoryPreviewEntry(zr, entryQuery)
+	if err != nil {
+		return nil, "", err
+	}
+	if targetEntry == "" {
+		listing, _ := json.Marshal(map[string]any{"entries": directoryEntryNames(zr)})
+		return listing, "application/json", nil
+	}
+	f := findZipFile(zr, targetEntry)
+	if f == nil || f.Mode().IsDir() {
 		return nil, "", fmt.Errorf("artifact entry %q not found", entryQuery)
 	}
+	data, err := readZipFileBytes(f)
+	if err != nil {
+		return nil, "", err
+	}
+	return data, detectArtifactContentType(targetEntry, data), nil
+}
 
+func resolveDirectoryPreviewEntry(zr *zip.Reader, entryQuery string) (string, error) {
+	if entryQuery == "" {
+		if f := findZipFile(zr, "tree/index.html"); f != nil {
+			return f.Name, nil
+		}
+		return "", nil
+	}
+	clean := path.Clean(strings.TrimPrefix(entryQuery, "/"))
+	if clean == "." || strings.HasPrefix(clean, "..") {
+		return "", errors.New("invalid entry path")
+	}
+	return "tree/" + clean, nil
+}
+
+func directoryEntryNames(zr *zip.Reader) []string {
+	names := make([]string, 0, len(zr.File))
 	for _, f := range zr.File {
-		if f.Name == "payload" && !f.Mode().IsDir() {
-			data, err := readZipFileBytes(f)
-			if err != nil {
-				return nil, "", err
-			}
-			return data, detectArtifactContentType(art.RelPath, data), nil
+		if !strings.HasSuffix(f.Name, "/") {
+			names = append(names, strings.TrimPrefix(f.Name, "tree/"))
 		}
 	}
+	return names
+}
+
+func extractPayloadPreview(zr *zip.Reader, art artifact.PublishedArtifact, rawBytes []byte) ([]byte, string, error) {
+	if f := findZipFile(zr, "payload"); f != nil && !f.Mode().IsDir() {
+		data, err := readZipFileBytes(f)
+		if err != nil {
+			return nil, "", err
+		}
+		return data, detectArtifactContentType(art.RelPath, data), nil
+	}
 	return rawBytes, detectArtifactContentType(art.RelPath, rawBytes), nil
+}
+
+func findZipFile(zr *zip.Reader, name string) *zip.File {
+	for _, f := range zr.File {
+		if f.Name == name {
+			return f
+		}
+	}
+	return nil
 }
 
 func readZipFileBytes(f *zip.File) ([]byte, error) {

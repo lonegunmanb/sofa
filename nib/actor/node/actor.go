@@ -500,45 +500,14 @@ func (a *NodeActor) flushPendingNodeEventAcks(ctx context.Context) {
 			a.unregisterEventAckReminder(ctx)
 			return
 		}
-		var (
-			branchHead *RegisterManagedBranchReq
-			eventHead  NodeEventNotification
-		)
-		if len(state.PendingBranchRegs) > 0 {
-			req := state.PendingBranchRegs[0]
-			branchHead = &req
-		} else {
-			eventHead = cloneNodeEventNotification(state.PendingEventAcks[0])
-		}
+		branchHead, eventHead := pendingNodeOutboxHead(&state)
 		notifier := a.runNotifier
 		a.mu.Unlock()
 		if notifier == nil {
 			return
 		}
 
-		var (
-			msgID     string
-			verdict   protocol.AckVerdict
-			delivered bool
-		)
-		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-		if branchHead != nil {
-			msgID = BranchOutboxMessageID(*branchHead)
-			// This flush only runs off-turn (reminder tick or a turn that is not holding the lock),
-			// so the historical notifier call is safe here even without a relay publisher.
-			delivered = notifier.RegisterManagedBranch(stepCtx, *branchHead) == nil
-		} else {
-			msgID = NodeOutboxMessageID(eventHead)
-			verdict = notifier.NotifyNodeEvent(stepCtx, eventHead)
-			delivered = true
-		}
-		cancel()
-		if branchHead != nil {
-			verdict = protocol.AckAccepted
-			if !delivered {
-				verdict = protocol.AckRetryableError
-			}
-		}
+		msgID, verdict, _ := a.deliverNodeOutboxHead(ctx, notifier, branchHead, eventHead)
 		directive := protocol.LookupOutboxTransition(protocol.BoundaryNodeToRun, protocol.OutboxPendingAck, verdict)
 
 		a.mu.Lock()
@@ -569,6 +538,45 @@ func (a *NodeActor) flushPendingNodeEventAcks(ctx context.Context) {
 			return
 		}
 	}
+}
+
+func pendingNodeOutboxHead(state *persistedNodeState) (*RegisterManagedBranchReq, NodeEventNotification) {
+	if len(state.PendingBranchRegs) > 0 {
+		req := state.PendingBranchRegs[0]
+		return &req, NodeEventNotification{}
+	}
+	return nil, cloneNodeEventNotification(state.PendingEventAcks[0])
+}
+
+// deliverNodeOutboxHead sends exactly one head item to the run notifier and normalizes the
+// branch-registration verdict, which has no wire-level ack of its own.
+func (a *NodeActor) deliverNodeOutboxHead(
+	ctx context.Context,
+	notifier RunNotifier,
+	branchHead *RegisterManagedBranchReq,
+	eventHead NodeEventNotification,
+) (string, protocol.AckVerdict, bool) {
+	var (
+		msgID     string
+		verdict   protocol.AckVerdict
+		delivered bool
+	)
+	stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+	defer cancel()
+	if branchHead != nil {
+		msgID = BranchOutboxMessageID(*branchHead)
+		// This flush only runs off-turn (reminder tick or a turn that is not holding the lock),
+		// so the historical notifier call is safe here even without a relay publisher.
+		delivered = notifier.RegisterManagedBranch(stepCtx, *branchHead) == nil
+		verdict = protocol.AckAccepted
+		if !delivered {
+			verdict = protocol.AckRetryableError
+		}
+		return msgID, verdict, delivered
+	}
+	msgID = NodeOutboxMessageID(eventHead)
+	verdict = notifier.NotifyNodeEvent(stepCtx, eventHead)
+	return msgID, verdict, true
 }
 
 // AckOutbox settles one delivered OutboxEnvelope on this actor and relays the next head, so the
@@ -849,27 +857,8 @@ func (a *NodeActor) OnWorkerDead(ctx context.Context, notice *registry.WorkerDea
 	// A cooperative pause that has not handed in yet must never be requeued: the worker may come
 	// back or die, and either way the human asked for the node to stop, so settle it as PAUSED.
 	if state.PausePending {
-		releaseLease := state.LeaseID
-		releaseKey := state.LeaseKey
-		state.CurrentEpoch++
-		prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
-		clearLeaseLocked(&state)
-		state.Status = StatusPaused
-		state.ManualPaused = true
-		state.PausePending = false
-		if reason := strings.TrimSpace(notice.Reason); reason != "" {
-			state.LastError = "worker dead: " + reason
-		}
-		newEpoch := state.CurrentEpoch
-		a.upsertPendingEventAck(&state, NodeEventNotification{
-			RunID:        state.RunID,
-			NodeAddr:     state.NodeAddr,
-			Epoch:        newEpoch,
-			Status:       StatusPaused,
-			ErrorMessage: state.LastError,
-			OccurredAt:   a.clock(),
-		})
-		if err := a.saveStateLocked(ctx, state); err != nil {
+		resp, releaseLease, releaseKey, err := a.markWorkerDeadPausedLocked(ctx, &state, notice)
+		if err != nil {
 			a.mu.Unlock()
 			return nil, err
 		}
@@ -878,32 +867,11 @@ func (a *NodeActor) OnWorkerDead(ctx context.Context, notice *registry.WorkerDea
 
 		a.releaseSlotClaim(ctx, slotMgr, releaseLease, releaseKey)
 		a.deliverPendingNodeEvents(ctx)
-		return &OnWorkerDeadResp{
-			Handled: true,
-			Epoch:   newEpoch,
-			Status:  StatusPaused,
-		}, nil
+		return resp, nil
 	}
 
-	state.CurrentEpoch++
-	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
-	clearLeaseLocked(&state)
-	state.ManualPaused = false
-	state.PausePending = false
-	state.Status = StatusQueuedSlot
-	state.LastError = "worker dead: " + strings.TrimSpace(notice.Reason)
-	newEpoch := state.CurrentEpoch
-	runID, nodeAddr := state.RunID, state.NodeAddr
-	now := a.clock()
-	a.upsertPendingEventAck(&state, NodeEventNotification{
-		RunID:        runID,
-		NodeAddr:     nodeAddr,
-		Epoch:        newEpoch,
-		Status:       StatusQueuedSlot,
-		ErrorMessage: state.LastError,
-		OccurredAt:   now,
-	})
-	if err := a.saveStateLocked(ctx, state); err != nil {
+	newEpoch, err := a.requeueWorkerDeadLocked(ctx, &state, notice)
+	if err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
@@ -937,6 +905,84 @@ func (a *NodeActor) OnWorkerDead(ctx context.Context, notice *registry.WorkerDea
 	}, nil
 }
 
+func (a *NodeActor) markWorkerDeadPausedLocked(
+	ctx context.Context,
+	state *persistedNodeState,
+	notice *registry.WorkerDeadNotification,
+) (*OnWorkerDeadResp, string, string, error) {
+	releaseLease := state.LeaseID
+	releaseKey := state.LeaseKey
+	state.CurrentEpoch++
+	prunePendingIntermediateEventsBelowEpoch(state, state.CurrentEpoch)
+	clearLeaseLocked(state)
+	state.Status = StatusPaused
+	state.ManualPaused = true
+	state.PausePending = false
+	if reason := strings.TrimSpace(notice.Reason); reason != "" {
+		state.LastError = "worker dead: " + reason
+	}
+	newEpoch := state.CurrentEpoch
+	a.upsertPendingEventAck(state, NodeEventNotification{
+		RunID:        state.RunID,
+		NodeAddr:     state.NodeAddr,
+		Epoch:        newEpoch,
+		Status:       StatusPaused,
+		ErrorMessage: state.LastError,
+		OccurredAt:   a.clock(),
+	})
+	if err := a.saveStateLocked(ctx, *state); err != nil {
+		return nil, "", "", err
+	}
+	return &OnWorkerDeadResp{
+		Handled: true,
+		Epoch:   newEpoch,
+		Status:  StatusPaused,
+	}, releaseLease, releaseKey, nil
+}
+
+func (a *NodeActor) requeueWorkerDeadLocked(
+	ctx context.Context,
+	state *persistedNodeState,
+	notice *registry.WorkerDeadNotification,
+) (uint64, error) {
+	state.CurrentEpoch++
+	prunePendingIntermediateEventsBelowEpoch(state, state.CurrentEpoch)
+	clearLeaseLocked(state)
+	state.ManualPaused = false
+	state.PausePending = false
+	state.Status = StatusQueuedSlot
+	state.LastError = "worker dead: " + strings.TrimSpace(notice.Reason)
+	newEpoch := state.CurrentEpoch
+	now := a.clock()
+	a.upsertPendingEventAck(state, NodeEventNotification{
+		RunID:        state.RunID,
+		NodeAddr:     state.NodeAddr,
+		Epoch:        newEpoch,
+		Status:       StatusQueuedSlot,
+		ErrorMessage: state.LastError,
+		OccurredAt:   now,
+	})
+	if err := a.saveStateLocked(ctx, *state); err != nil {
+		return 0, err
+	}
+	return newEpoch, nil
+}
+
+// pauseNodeEffects captures the out-of-turn work a pause turn must perform after it commits.
+type pauseNodeEffects struct {
+	needAbort    bool
+	abortAppID   string
+	abortReq     daemon.AbortNodeRequest
+	releaseLease string
+	releaseKey   string
+	stopReminder bool
+	notifyEvent  *NodeEventNotification
+	sendPauseRPC bool
+	pauseAppID   string
+	pauseReq     daemon.PauseNodeRequest
+	pending      bool
+}
+
 // PauseNode applies cooperative pause semantics. A forced pause increments the epoch and aborts
 // any active worker immediately; a cooperative pause asks a RUNNING worker to hand in its work and
 // leaves the node RUNNING until the worker reports nibexecutor.StatusPaused.
@@ -947,20 +993,6 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 	if req == nil {
 		return nil, errors.New("node: pause request is nil")
 	}
-
-	var (
-		needAbort    bool
-		abortAppID   string
-		abortReq     daemon.AbortNodeRequest
-		releaseLease string
-		releaseKey   string
-		stopReminder bool
-		notifyEvent  *NodeEventNotification
-		sendPauseRPC bool
-		pauseAppID   string
-		pauseReq     daemon.PauseNodeRequest
-		pending      bool
-	)
 
 	a.mu.Lock()
 	state, err := a.loadStateLocked(ctx)
@@ -986,72 +1018,11 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 		return resp, nil
 	}
 
+	var effects pauseNodeEffects
 	if req.Force {
-		if state.Status == StatusRunning || state.Status == StatusQueuedSlot {
-			prevEpoch := state.CurrentEpoch
-			if state.Status == StatusRunning && state.WorkerAppID != "" {
-				needAbort = true
-				abortAppID = state.WorkerAppID
-				abortReq = daemon.AbortNodeRequest{
-					RunID:    state.RunID,
-					NodeAddr: state.NodeAddr,
-					Epoch:    prevEpoch,
-				}
-			}
-			releaseLease = state.LeaseID
-			releaseKey = state.LeaseKey
-			stopReminder = true
-			state.CurrentEpoch++
-			clearLeaseLocked(&state)
-		}
-		state.Status = StatusPaused
-		state.PausePending = false
-		if reason := strings.TrimSpace(req.Reason); reason != "" {
-			state.LastError = reason
-		}
-		notifyEvent = &NodeEventNotification{
-			RunID:        state.RunID,
-			NodeAddr:     state.NodeAddr,
-			Epoch:        state.CurrentEpoch,
-			Status:       state.Status,
-			ErrorMessage: state.LastError,
-			OccurredAt:   a.clock(),
-		}
-		prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
-		a.upsertPendingEventAck(&state, *notifyEvent)
+		effects = a.applyForcedPauseLocked(&state, req)
 	} else {
-		switch state.Status {
-		case StatusRunning:
-			// Cooperative pause: keep RUNNING and the lease so the session can still checkpoint and
-			// upload logs while it unwinds. ManualPaused must stay false (design D7), otherwise every
-			// lease-fenced RPC would be rejected before the worker can hand in.
-			state.ManualPaused = false
-			state.PausePending = true
-			pending = true
-			if state.WorkerAppID != "" {
-				sendPauseRPC = true
-				pauseAppID = state.WorkerAppID
-				pauseReq = daemon.PauseNodeRequest{
-					RunID:    state.RunID,
-					NodeAddr: state.NodeAddr,
-					Epoch:    state.CurrentEpoch,
-				}
-			}
-		case StatusQueuedSlot, StatusPending:
-			// planned pause: halt queued or pending work.
-			stopReminder = state.Status == StatusQueuedSlot
-			if state.LeaseID == "" && state.LeaseKey != "" {
-				// A queued attempt owns a registry pending claim, not a lease: cancel the claim so
-				// a paused node cannot keep a head-of-line reservation alive.
-				releaseKey = state.LeaseKey
-				state.LeaseKey = ""
-			}
-			state.Status = StatusPaused
-			state.PausePending = false
-		default:
-			// WAITING_HUMAN / FAILED / ARMED / PAUSED: flag only, so the RunActor never auto-wakes it.
-			state.PausePending = false
-		}
+		effects = a.applyCooperativePauseLocked(&state)
 	}
 
 	if err := a.saveStateLocked(ctx, state); err != nil {
@@ -1059,11 +1030,11 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 		return nil, err
 	}
 	resp := &PauseNodeResp{
-		Paused:             !pending,
+		Paused:             !effects.pending,
 		Epoch:              state.CurrentEpoch,
 		Status:             state.Status,
-		AbortedWorker:      needAbort,
-		PausePending:       pending,
+		AbortedWorker:      effects.needAbort,
+		PausePending:       effects.pending,
 		RegisteredBranches: a.collectRegisteredBranchesLocked(&state),
 	}
 	dispatcher := a.workerDispatcher
@@ -1073,25 +1044,99 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 	remName := a.reminderName
 	a.mu.Unlock()
 
-	if stopReminder && remSched != nil && actorID != "" {
+	if effects.stopReminder && remSched != nil && actorID != "" {
 		_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, remName)
 	}
-	if needAbort && dispatcher != nil {
-		_, _ = dispatcher.AbortNode(ctx, abortAppID, abortReq)
+	if effects.needAbort && dispatcher != nil {
+		_, _ = dispatcher.AbortNode(ctx, effects.abortAppID, effects.abortReq)
 	}
-	if releaseLease != "" || releaseKey != "" {
-		a.releaseSlotClaim(ctx, slotMgr, releaseLease, releaseKey)
+	if effects.releaseLease != "" || effects.releaseKey != "" {
+		a.releaseSlotClaim(ctx, slotMgr, effects.releaseLease, effects.releaseKey)
 	}
-	if notifyEvent != nil {
+	if effects.notifyEvent != nil {
 		a.deliverPendingNodeEvents(ctx)
 	}
 	// Best effort, exactly like AbortNode: the RunActor reconcile loop resends the request if this
 	// RPC is lost, and an error here must never fail a pause the state machine already recorded.
-	if sendPauseRPC && dispatcher != nil {
-		_, _ = dispatcher.PauseNode(ctx, pauseAppID, pauseReq)
+	if effects.sendPauseRPC && dispatcher != nil {
+		_, _ = dispatcher.PauseNode(ctx, effects.pauseAppID, effects.pauseReq)
 	}
 
 	return resp, nil
+}
+
+func (a *NodeActor) applyForcedPauseLocked(state *persistedNodeState, req *PauseNodeReq) pauseNodeEffects {
+	var effects pauseNodeEffects
+	if state.Status == StatusRunning || state.Status == StatusQueuedSlot {
+		prevEpoch := state.CurrentEpoch
+		if state.Status == StatusRunning && state.WorkerAppID != "" {
+			effects.needAbort = true
+			effects.abortAppID = state.WorkerAppID
+			effects.abortReq = daemon.AbortNodeRequest{
+				RunID:    state.RunID,
+				NodeAddr: state.NodeAddr,
+				Epoch:    prevEpoch,
+			}
+		}
+		effects.releaseLease = state.LeaseID
+		effects.releaseKey = state.LeaseKey
+		effects.stopReminder = true
+		state.CurrentEpoch++
+		clearLeaseLocked(state)
+	}
+	state.Status = StatusPaused
+	state.PausePending = false
+	if reason := strings.TrimSpace(req.Reason); reason != "" {
+		state.LastError = reason
+	}
+	effects.notifyEvent = &NodeEventNotification{
+		RunID:        state.RunID,
+		NodeAddr:     state.NodeAddr,
+		Epoch:        state.CurrentEpoch,
+		Status:       state.Status,
+		ErrorMessage: state.LastError,
+		OccurredAt:   a.clock(),
+	}
+	prunePendingIntermediateEventsBelowEpoch(state, state.CurrentEpoch)
+	a.upsertPendingEventAck(state, *effects.notifyEvent)
+	return effects
+}
+
+func (a *NodeActor) applyCooperativePauseLocked(state *persistedNodeState) pauseNodeEffects {
+	var effects pauseNodeEffects
+	switch state.Status {
+	case StatusRunning:
+		// Cooperative pause: keep RUNNING and the lease so the session can still checkpoint and
+		// upload logs while it unwinds. ManualPaused must stay false (design D7), otherwise every
+		// lease-fenced RPC would be rejected before the worker can hand in.
+		state.ManualPaused = false
+		state.PausePending = true
+		effects.pending = true
+		if state.WorkerAppID != "" {
+			effects.sendPauseRPC = true
+			effects.pauseAppID = state.WorkerAppID
+			effects.pauseReq = daemon.PauseNodeRequest{
+				RunID:    state.RunID,
+				NodeAddr: state.NodeAddr,
+				Epoch:    state.CurrentEpoch,
+			}
+		}
+	case StatusQueuedSlot, StatusPending:
+		// planned pause: halt queued or pending work.
+		effects.stopReminder = state.Status == StatusQueuedSlot
+		if state.LeaseID == "" && state.LeaseKey != "" {
+			// A queued attempt owns a registry pending claim, not a lease: cancel the claim so
+			// a paused node cannot keep a head-of-line reservation alive.
+			effects.releaseKey = state.LeaseKey
+			state.LeaseKey = ""
+		}
+		state.Status = StatusPaused
+		state.PausePending = false
+	default:
+		// WAITING_HUMAN / FAILED / ARMED / PAUSED: flag only, so the RunActor never auto-wakes it.
+		state.PausePending = false
+	}
+	return effects
 }
 
 // applyReworkBaselineLocked reconciles the requested base pair with the persisted dispatch snapshot.
@@ -1160,6 +1205,49 @@ func applyReworkBaselineLocked(state *persistedNodeState, req *AdvanceForReworkR
 	return changed, baseChanged
 }
 
+// abortReleaseEffects captures the worker and slot resources a fencing turn must release after
+// the state mutation commits and the actor mutex is dropped.
+type abortReleaseEffects struct {
+	needAbort    bool
+	abortAppID   string
+	abortReq     daemon.AbortNodeRequest
+	releaseLease string
+	releaseKey   string
+}
+
+func (a *NodeActor) captureAbortReleaseLocked(state *persistedNodeState) abortReleaseEffects {
+	var effects abortReleaseEffects
+	if state.Status == StatusRunning && state.WorkerAppID != "" {
+		effects.needAbort = true
+		effects.abortAppID = state.WorkerAppID
+		effects.abortReq = daemon.AbortNodeRequest{
+			RunID:    state.RunID,
+			NodeAddr: state.NodeAddr,
+			Epoch:    state.CurrentEpoch,
+		}
+	}
+	effects.releaseLease = state.LeaseID
+	effects.releaseKey = state.LeaseKey
+	return effects
+}
+
+func (a *NodeActor) finishAbortRelease(ctx context.Context, effects abortReleaseEffects) {
+	remSched := a.reminderScheduler
+	actorID := a.effectiveActorID()
+	remName := a.reminderName
+	if remSched != nil && actorID != "" {
+		_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, remName)
+	}
+	dispatcher := a.workerDispatcher
+	slotMgr := a.slotManager
+	if effects.needAbort && dispatcher != nil {
+		_, _ = dispatcher.AbortNode(ctx, effects.abortAppID, effects.abortReq)
+	}
+	if effects.releaseLease != "" || effects.releaseKey != "" {
+		a.releaseSlotClaim(ctx, slotMgr, effects.releaseLease, effects.releaseKey)
+	}
+}
+
 // AdvanceForRework fences prior epochs, aborts any active worker, updates BaseSHA/BasedSource,
 // clears pending publication/approval, and injects the rework reason as a high-priority interjection.
 func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkReq) (*AdvanceForReworkResp, error) {
@@ -1169,14 +1257,6 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	if req == nil {
 		return nil, errors.New("node: advance for rework request is nil")
 	}
-
-	var (
-		needAbort    bool
-		abortAppID   string
-		abortReq     daemon.AbortNodeRequest
-		releaseLease string
-		releaseKey   string
-	)
 
 	a.mu.Lock()
 	state, err := a.loadStateLocked(ctx)
@@ -1204,19 +1284,7 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 		return resp, nil
 	}
 
-	prevEpoch := state.CurrentEpoch
-	if state.Status == StatusRunning && state.WorkerAppID != "" {
-		needAbort = true
-		abortAppID = state.WorkerAppID
-		abortReq = daemon.AbortNodeRequest{
-			RunID:    state.RunID,
-			NodeAddr: state.NodeAddr,
-			Epoch:    prevEpoch,
-		}
-	}
-	releaseLease = state.LeaseID
-	releaseKey = state.LeaseKey
-
+	effects := a.captureAbortReleaseLocked(&state)
 	state.CurrentEpoch++
 	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
 	clearMigrationBindingLocked(&state)
@@ -1232,15 +1300,7 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	state.ArbitrationCompleted = false
 
 	_, _ = applyReworkBaselineLocked(&state, req, a.domain)
-
-	if reason := strings.TrimSpace(req.Reason); reason != "" {
-		rec := appendInterjectionLocked(&state, "", "[Rework Required] "+reason, session.InterjectionTargetWorker, false, session.CallerSource{}, now)
-		// A rework instruction is host-originated, so it is recorded on the timeline for replay but
-		// never counted as an unanswered human message. The entry carries the queue identity it
-		// mirrors, exactly like EnqueueInterjection, so the bootstrap consumes the FIFO record
-		// instead of rendering the same instruction a second time.
-		a.appendConversationEntryWithIdentityLocked(&state, session.ConversationKindHumanMessage, rec.Message, rec.ID, false, now)
-	}
+	a.appendReworkReasonLocked(&state, req.Reason, now)
 
 	if err := a.saveStateLocked(ctx, state); err != nil {
 		a.mu.Unlock()
@@ -1249,26 +1309,24 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	resp := &AdvanceForReworkResp{
 		Epoch:         state.CurrentEpoch,
 		Status:        state.Status,
-		AbortedWorker: needAbort,
+		AbortedWorker: effects.needAbort,
 	}
-	dispatcher := a.workerDispatcher
-	slotMgr := a.slotManager
-	remSched := a.reminderScheduler
-	actorID := a.effectiveActorID()
-	remName := a.reminderName
 	a.mu.Unlock()
-
-	if remSched != nil && actorID != "" {
-		_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, remName)
-	}
-	if needAbort && dispatcher != nil {
-		_, _ = dispatcher.AbortNode(ctx, abortAppID, abortReq)
-	}
-	if releaseLease != "" || releaseKey != "" {
-		a.releaseSlotClaim(ctx, slotMgr, releaseLease, releaseKey)
-	}
-
+	a.finishAbortRelease(ctx, effects)
 	return resp, nil
+}
+
+func (a *NodeActor) appendReworkReasonLocked(state *persistedNodeState, reason string, now time.Time) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return
+	}
+	rec := appendInterjectionLocked(state, "", "[Rework Required] "+reason, session.InterjectionTargetWorker, false, session.CallerSource{}, now)
+	// A rework instruction is host-originated, so it is recorded on the timeline for replay but
+	// never counted as an unanswered human message. The entry carries the queue identity it
+	// mirrors, exactly like EnqueueInterjection, so the bootstrap consumes the FIFO record
+	// instead of rendering the same instruction a second time.
+	a.appendConversationEntryWithIdentityLocked(state, session.ConversationKindHumanMessage, rec.Message, rec.ID, false, now)
 }
 
 // SeedReusedNode clones a reused upstream node's succeeded outcome into this pristine NodeActor.
@@ -1388,14 +1446,6 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 		req = &ResetForRerunReq{}
 	}
 
-	var (
-		needAbort    bool
-		abortAppID   string
-		abortReq     daemon.AbortNodeRequest
-		releaseLease string
-		releaseKey   string
-	)
-
 	a.mu.Lock()
 	state, err := a.loadStateLocked(ctx)
 	if err != nil {
@@ -1403,19 +1453,7 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 		return nil, err
 	}
 
-	prevEpoch := state.CurrentEpoch
-	if state.Status == StatusRunning && state.WorkerAppID != "" {
-		needAbort = true
-		abortAppID = state.WorkerAppID
-		abortReq = daemon.AbortNodeRequest{
-			RunID:    state.RunID,
-			NodeAddr: state.NodeAddr,
-			Epoch:    prevEpoch,
-		}
-	}
-	releaseLease = state.LeaseID
-	releaseKey = state.LeaseKey
-
+	effects := a.captureAbortReleaseLocked(&state)
 	state.CurrentEpoch++
 	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
 	clearMigrationBindingLocked(&state)
@@ -1436,35 +1474,8 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 	invalidatePendingCardsLocked(&state, now, "reset for rerun")
 	state.PendingArbitrationDirective = nil
 	state.ArbitrationCompleted = false
-
-	if state.Dispatch != nil {
-		if req.ClearBaseSHA {
-			state.Dispatch.BaseSHA = ""
-			state.Dispatch.BasedSource = ""
-		}
-		if sha := strings.TrimSpace(req.BaseSHA); sha != "" {
-			state.Dispatch.BaseSHA = sha
-		}
-		if src := strings.TrimSpace(req.BasedSource); src != "" {
-			state.Dispatch.BasedSource = src
-		}
-	}
-
-	// The timeline is append-only, so a cleared conversation is archived instead of deleted. A
-	// retained conversation gets a divider that pins where the rerun starts, and the operator reason
-	// in both modes is a fresh human message the agent must still answer.
-	reason := strings.TrimSpace(req.Reason)
-	if req.ClearConversation {
-		archiveConversationLocked(&state)
-		state.PendingInterjections = nil
-		state.PendingUnrepliedHumanCount = 0
-	} else {
-		a.appendConversationEntryLocked(&state, session.ConversationKindRerunDivider,
-			"rerun: workspace reset to the base revision, earlier conversation retained", false, now)
-	}
-	if reason != "" {
-		a.appendConversationEntryLocked(&state, session.ConversationKindHumanMessage, reason, true, now)
-	}
+	applyRerunBaselineLocked(&state, req)
+	a.resetRerunConversationLocked(&state, req, now)
 
 	if err := a.saveStateLocked(ctx, state); err != nil {
 		a.mu.Unlock()
@@ -1473,26 +1484,44 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 	resp := &ResetForRerunResp{
 		Epoch:         state.CurrentEpoch,
 		Status:        state.Status,
-		AbortedWorker: needAbort,
+		AbortedWorker: effects.needAbort,
 	}
-	dispatcher := a.workerDispatcher
-	slotMgr := a.slotManager
-	remSched := a.reminderScheduler
-	actorID := a.effectiveActorID()
-	remName := a.reminderName
 	a.mu.Unlock()
-
-	if remSched != nil && actorID != "" {
-		_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, remName)
-	}
-	if needAbort && dispatcher != nil {
-		_, _ = dispatcher.AbortNode(ctx, abortAppID, abortReq)
-	}
-	if releaseLease != "" || releaseKey != "" {
-		a.releaseSlotClaim(ctx, slotMgr, releaseLease, releaseKey)
-	}
-
+	a.finishAbortRelease(ctx, effects)
 	return resp, nil
+}
+
+func applyRerunBaselineLocked(state *persistedNodeState, req *ResetForRerunReq) {
+	if state.Dispatch == nil {
+		return
+	}
+	if req.ClearBaseSHA {
+		state.Dispatch.BaseSHA = ""
+		state.Dispatch.BasedSource = ""
+	}
+	if sha := strings.TrimSpace(req.BaseSHA); sha != "" {
+		state.Dispatch.BaseSHA = sha
+	}
+	if src := strings.TrimSpace(req.BasedSource); src != "" {
+		state.Dispatch.BasedSource = src
+	}
+}
+
+// resetRerunConversationLocked preserves the append-only timeline while letting the operator
+// archive the old conversation and pin a fresh human instruction for the rerun.
+func (a *NodeActor) resetRerunConversationLocked(state *persistedNodeState, req *ResetForRerunReq, now time.Time) {
+	reason := strings.TrimSpace(req.Reason)
+	if req.ClearConversation {
+		archiveConversationLocked(state)
+		state.PendingInterjections = nil
+		state.PendingUnrepliedHumanCount = 0
+	} else {
+		a.appendConversationEntryLocked(state, session.ConversationKindRerunDivider,
+			"rerun: workspace reset to the base revision, earlier conversation retained", false, now)
+	}
+	if reason != "" {
+		a.appendConversationEntryLocked(state, session.ConversationKindHumanMessage, reason, true, now)
+	}
 }
 
 // ReportNodeOutcome enforces epoch fencing, releases slots, updates node status, and creates DecisionCards on WAITING_HUMAN.
@@ -1516,25 +1545,8 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 		return nil, err
 	}
 
-	if req.Epoch != state.CurrentEpoch {
-		resp := &ReportNodeOutcomeResp{
-			Accepted:     false,
-			StaleEpoch:   true,
-			CurrentEpoch: state.CurrentEpoch,
-			Status:       state.Status,
-		}
-		a.mu.Unlock()
-		a.discardDecisionWidget(ctx, widget)
-		return resp, nil
-	}
-
-	if state.LeaseID != "" && req.LeaseID != "" && req.LeaseID != state.LeaseID {
-		resp := &ReportNodeOutcomeResp{
-			Accepted:     false,
-			StaleEpoch:   true,
-			CurrentEpoch: state.CurrentEpoch,
-			Status:       state.Status,
-		}
+	if req.Epoch != state.CurrentEpoch || staleOutcomeLease(state.LeaseID, req.LeaseID) {
+		resp := staleOutcomeResponse(state)
 		a.mu.Unlock()
 		a.discardDecisionWidget(ctx, widget)
 		return resp, nil
@@ -1545,101 +1557,28 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 	clearLeaseLocked(&state)
 
 	if req.Aborted {
-		_ = a.saveStateLocked(ctx, state)
 		resp := &ReportNodeOutcomeResp{
 			Accepted:       false,
 			IgnoredAborted: true,
 			CurrentEpoch:   state.CurrentEpoch,
 			Status:         state.Status,
 		}
-		slotMgr := a.slotManager
-		a.mu.Unlock()
-		a.discardDecisionWidget(ctx, widget)
-		if (releaseLease != "" || releaseKey != "") && slotMgr != nil {
-			_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{
-				LeaseID:  releaseLease,
-				LeaseKey: releaseKey,
-			})
-		}
-		return resp, nil
+		return a.finishDiscardedOutcomeLocked(ctx, &state, widget, resp, releaseLease, releaseKey), nil
 	}
 
 	// A hand-in that arrives after the node already left RUNNING must never fall through to the
 	// default branch (which would mark the node FAILED): the pause intent is already satisfied.
 	if req.Outcome.Status == nibexecutor.StatusPaused && state.Status != StatusRunning {
-		_ = a.saveStateLocked(ctx, state)
 		resp := &ReportNodeOutcomeResp{
 			Accepted:     false,
 			CurrentEpoch: state.CurrentEpoch,
 			Status:       state.Status,
 		}
-		slotMgr := a.slotManager
-		a.mu.Unlock()
-		a.discardDecisionWidget(ctx, widget)
-		if (releaseLease != "" || releaseKey != "") && slotMgr != nil {
-			_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{
-				LeaseID:  releaseLease,
-				LeaseKey: releaseKey,
-			})
-		}
-		return resp, nil
+		return a.finishDiscardedOutcomeLocked(ctx, &state, widget, resp, releaseLease, releaseKey), nil
 	}
 
 	now := a.clock()
-	var createdCard *DecisionCard
-
-	switch req.Outcome.Status {
-	case nibexecutor.StatusSucceeded:
-		state.Status = StatusSucceeded
-		state.ManualPaused = false
-		state.PausePending = false
-		state.Outcome = cloneNodeOutcome(&req.Outcome)
-		state.LastError = ""
-		invalidatePendingCardsLocked(&state, now, "node succeeded")
-
-	case nibexecutor.StatusPaused:
-		// A cooperative hand-in: the worker stopped of its own accord, so the epoch is kept and the
-		// lease is released right below like any other completion.
-		state.Status = StatusPaused
-		state.ManualPaused = true
-		state.PausePending = false
-		state.LastError = ""
-
-	case nibexecutor.StatusWaitingHuman:
-		state.Status = StatusWaitingHuman
-		state.PausePending = false
-		state.Outcome = cloneNodeOutcome(&req.Outcome)
-		state.LastError = ""
-		invalidatePendingCardsLocked(&state, now, "superseded by new human pause")
-
-		card := buildDecisionCard(state.RunID, state.NodeAddr, state.CurrentEpoch, req.Outcome, now, widget)
-		card.Snapshot = buildDecisionSnapshotLocked(&state, card.Kind, "")
-		if widget != nil && widget.err != nil {
-			// A failed widget upload must never lose the decision; the inline bytes stay on the card
-			// and the failure is surfaced on a field the WAITING_HUMAN branch just cleared, so it can
-			// never mask a decision or failure diagnostic.
-			state.LastError = fmt.Sprintf("decision widget upload failed: %v", widget.err)
-		}
-		state.DecisionCards = append(state.DecisionCards, card)
-		a.appendDecisionRequestEntryLocked(&state, card, now)
-		copied := cloneDecisionCard(card)
-		createdCard = &copied
-
-	case nibexecutor.StatusFallbackTriggered:
-		state.Status = StatusFallbackTriggered
-		state.ManualPaused = false
-		state.PausePending = false
-		state.Outcome = cloneNodeOutcome(&req.Outcome)
-		state.LastError = strings.TrimSpace(req.Outcome.FallbackReason)
-		invalidatePendingCardsLocked(&state, now, "fallback triggered")
-
-	default:
-		state.Status = StatusFailed
-		state.PausePending = false
-		state.Outcome = cloneNodeOutcome(&req.Outcome)
-		state.LastError = nonEmpty(req.Outcome.FailureReason, req.ErrMessage)
-	}
-
+	createdCard := a.applyOutcomeStatusLocked(&state, req, now, widget)
 	notify := NodeEventNotification{
 		RunID:        state.RunID,
 		NodeAddr:     state.NodeAddr,
@@ -1669,20 +1608,119 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 		Status:       state.Status,
 		DecisionCard: createdCard,
 	}
+	a.mu.Unlock()
+
+	a.finishAcceptedOutcome(ctx, releaseLease, releaseKey)
+	a.deliverPendingNodeEvents(ctx)
+	return resp, nil
+}
+
+func staleOutcomeLease(stateLeaseID, reqLeaseID string) bool {
+	return stateLeaseID != "" && reqLeaseID != "" && reqLeaseID != stateLeaseID
+}
+
+func staleOutcomeResponse(state persistedNodeState) *ReportNodeOutcomeResp {
+	return &ReportNodeOutcomeResp{
+		Accepted:     false,
+		StaleEpoch:   true,
+		CurrentEpoch: state.CurrentEpoch,
+		Status:       state.Status,
+	}
+}
+
+// finishDiscardedOutcomeLocked persists the cleared lease, releases the mutex and best-effort
+// releases the slot for an outcome the state machine ignores.
+func (a *NodeActor) finishDiscardedOutcomeLocked(
+	ctx context.Context,
+	state *persistedNodeState,
+	widget *decisionWidgetUpload,
+	resp *ReportNodeOutcomeResp,
+	releaseLease, releaseKey string,
+) *ReportNodeOutcomeResp {
+	_ = a.saveStateLocked(ctx, *state)
 	slotMgr := a.slotManager
+	a.mu.Unlock()
+	a.discardDecisionWidget(ctx, widget)
+	if (releaseLease != "" || releaseKey != "") && slotMgr != nil {
+		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{
+			LeaseID:  releaseLease,
+			LeaseKey: releaseKey,
+		})
+	}
+	return resp
+}
+
+func (a *NodeActor) finishAcceptedOutcome(ctx context.Context, releaseLease, releaseKey string) {
 	remSched := a.reminderScheduler
 	actorID := a.effectiveActorID()
 	remName := a.reminderName
-	a.mu.Unlock()
-
 	if remSched != nil && actorID != "" {
 		_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, remName)
 	}
 	if releaseLease != "" || releaseKey != "" {
-		a.releaseSlotClaim(ctx, slotMgr, releaseLease, releaseKey)
+		a.releaseSlotClaim(ctx, a.slotManager, releaseLease, releaseKey)
 	}
-	a.deliverPendingNodeEvents(ctx)
-	return resp, nil
+}
+
+func (a *NodeActor) applyOutcomeStatusLocked(
+	state *persistedNodeState,
+	req *daemon.NodeOutcomeReport,
+	now time.Time,
+	widget *decisionWidgetUpload,
+) *DecisionCard {
+	var createdCard *DecisionCard
+	switch req.Outcome.Status {
+	case nibexecutor.StatusSucceeded:
+		state.Status = StatusSucceeded
+		state.ManualPaused = false
+		state.PausePending = false
+		state.Outcome = cloneNodeOutcome(&req.Outcome)
+		state.LastError = ""
+		invalidatePendingCardsLocked(state, now, "node succeeded")
+
+	case nibexecutor.StatusPaused:
+		// A cooperative hand-in: the worker stopped of its own accord, so the epoch is kept and the
+		// lease is released right below like any other completion.
+		state.Status = StatusPaused
+		state.ManualPaused = true
+		state.PausePending = false
+		state.LastError = ""
+
+	case nibexecutor.StatusWaitingHuman:
+		state.Status = StatusWaitingHuman
+		state.PausePending = false
+		state.Outcome = cloneNodeOutcome(&req.Outcome)
+		state.LastError = ""
+		invalidatePendingCardsLocked(state, now, "superseded by new human pause")
+
+		card := buildDecisionCard(state.RunID, state.NodeAddr, state.CurrentEpoch, req.Outcome, now, widget)
+		card.Snapshot = buildDecisionSnapshotLocked(state, card.Kind, "")
+		if widget != nil && widget.err != nil {
+			// A failed widget upload must never lose the decision; the inline bytes stay on the card
+			// and the failure is surfaced on a field the WAITING_HUMAN branch just cleared, so it can
+			// never mask a decision or failure diagnostic.
+			state.LastError = fmt.Sprintf("decision widget upload failed: %v", widget.err)
+		}
+		state.DecisionCards = append(state.DecisionCards, card)
+		a.appendDecisionRequestEntryLocked(state, card, now)
+		copied := cloneDecisionCard(card)
+		createdCard = &copied
+
+	case nibexecutor.StatusFallbackTriggered:
+		state.Status = StatusFallbackTriggered
+		state.ManualPaused = false
+		state.PausePending = false
+		state.Outcome = cloneNodeOutcome(&req.Outcome)
+		state.LastError = strings.TrimSpace(req.Outcome.FallbackReason)
+		invalidatePendingCardsLocked(state, now, "fallback triggered")
+
+	default:
+		state.Status = StatusFailed
+		state.PausePending = false
+		state.Outcome = cloneNodeOutcome(&req.Outcome)
+		state.LastError = nonEmpty(req.Outcome.FailureReason, req.ErrMessage)
+	}
+	return createdCard
 }
 
 // RaiseTrapDecision raises a `trap "human"` decision card and parks the node in WAITING_HUMAN.
@@ -1807,153 +1845,216 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 
 	switch card.Kind {
 	case DecisionKindTrapHuman:
-		selected := strings.TrimSpace(req.SelectedOption)
-		answer := strings.TrimSpace(req.AnswerText)
-		option, ok := lookupTrapOption(card.TrapOptions, selected)
-		if !ok {
-			a.mu.Unlock()
-			return nil, fmt.Errorf("%w: selected_option %q is not a declared trap option", ErrInvalidDecision, selected)
-		}
-		if option.RequireFeedback && answer == "" {
-			a.mu.Unlock()
-			return nil, fmt.Errorf("%w: %w: option %q requires feedback, answer_text is required",
-				ErrInvalidInput, ErrInvalidDecision, selected)
-		}
-		card.SelectedOption = selected
-		card.AnswerText = answer
-		card.Status = DecisionStatusAnswered
-		card.UpdatedAt = now
-		card.AnsweredAt = &now
-		state.DecisionCards[cardIdx] = card
-		a.appendDecisionResponseEntryLocked(&state, card, req.Source, now)
-		if state.Status == StatusWaitingHuman {
-			state.Status = StatusRunning
-		}
-		answeredTrap := cloneDecisionCard(card)
-		// A trap answer never opens a new epoch, claims a slot, clears the lease, or re-runs the
-		// worker: the RunActor owns the `after` chain and resumes it from the answer event.
-		notify := NodeEventNotification{
-			RunID:    state.RunID,
-			NodeAddr: state.NodeAddr,
-			Epoch:    state.CurrentEpoch,
-			Status:   state.Status,
-			TrapAnswer: &TrapAnswer{
-				CardID:         card.CardID,
-				TrapType:       card.TrapType,
-				TrapName:       card.TrapName,
-				SelectedOption: selected,
-				AnswerText:     answer,
-				Outcome:        selected,
-				CommitSHA:      card.CommitSHA,
-				ArtifactIDs:    slices.Clone(card.ArtifactIDs),
-				Epoch:          state.CurrentEpoch,
-				AnsweredAt:     now,
-			},
-			OccurredAt: now,
-		}
-		a.upsertPendingEventAck(&state, notify)
-		if err := a.saveStateLocked(ctx, state); err != nil {
+		resp, err := a.completeTrapDecisionLocked(ctx, &state, cardIdx, card, req, now)
+		if err != nil {
 			a.mu.Unlock()
 			return nil, err
-		}
-		resp := &SubmitDecisionResp{
-			Accepted:    true,
-			Card:        &answeredTrap,
-			Epoch:       state.CurrentEpoch,
-			Status:      state.Status,
-			AutoResumed: false,
 		}
 		a.mu.Unlock()
 		a.deliverPendingNodeEvents(ctx)
 		return resp, nil
 
 	case DecisionKindArbitration:
-		selected := strings.TrimSpace(req.SelectedOption)
-		answer := strings.TrimSpace(req.AnswerText)
-		directive, dirErr := buildArbitrationResumeDirective(card, selected, answer)
-		if dirErr != nil {
+		if err := a.applyArbitrationDecisionLocked(&state, cardIdx, &card, req, now); err != nil {
 			a.mu.Unlock()
-			return nil, dirErr
+			return nil, err
 		}
-		card.SelectedOption = selected
-		card.AnswerText = answer
-		card.Status = DecisionStatusAnswered
-		card.UpdatedAt = now
-		card.AnsweredAt = &now
-		state.DecisionCards[cardIdx] = card
-		a.appendDecisionResponseEntryLocked(&state, card, req.Source, now)
-		// The ruling is durable before the epoch bump below, so a crash between persistence and
-		// dispatch replays the same human decision instead of losing it.
-		state.PendingArbitrationDirective = directive
-		state.ArbitrationCompleted = true
 
 	case DecisionKindRequestDecision, DecisionKindPauseForHuman:
-		selected := strings.TrimSpace(req.SelectedOption)
-		answer := strings.TrimSpace(req.AnswerText)
-		if len(card.Questions) > 0 {
-			answers, err := validateDecisionAnswers(card.Questions, req.Answers)
-			if err != nil {
-				a.mu.Unlock()
-				return nil, err
-			}
-			card.Answers = answers
-			card.SelectedOption = selected
-			card.AnswerText = answer
-		} else {
-			if selected == "" && answer == "" {
-				a.mu.Unlock()
-				return nil, fmt.Errorf("%w: selected_option or answer_text is required", ErrInvalidDecision)
-			}
-			card.SelectedOption = selected
-			card.AnswerText = answer
+		if err := a.applyRequestDecisionLocked(&state, cardIdx, &card, req, now); err != nil {
+			a.mu.Unlock()
+			return nil, err
 		}
-		card.Status = DecisionStatusAnswered
-		card.UpdatedAt = now
-		card.AnsweredAt = &now
-		state.DecisionCards[cardIdx] = card
-		a.appendDecisionResponseEntryLocked(&state, card, req.Source, now)
-
-		msg := formatDecisionInterjection(card)
-		appendInterjectionLocked(&state, decisionInterjectionID(card.CardID), msg, session.InterjectionTargetWorker, false, req.Source, now)
-		confirmAwaitingInterjectionsLocked(&state, now)
 
 	default:
 		a.mu.Unlock()
 		return nil, fmt.Errorf("%w: unsupported card kind %q", ErrInvalidDecision, card.Kind)
 	}
 
-	isManuallyPaused := req.RunPaused || state.Status == StatusPaused || (state.ManualPaused && state.Status != StatusWaitingHuman)
-	answeredCard := cloneDecisionCard(card)
+	return a.finishDecisionLocked(ctx, &state, card, req, now)
+}
 
-	if isManuallyPaused {
-		notify := NodeEventNotification{
-			RunID:        state.RunID,
-			NodeAddr:     state.NodeAddr,
-			Epoch:        state.CurrentEpoch,
-			Status:       state.Status,
-			DecisionCard: &answeredCard,
-			OccurredAt:   now,
-		}
-		a.upsertPendingEventAck(&state, notify)
-		if err := a.saveStateLocked(ctx, state); err != nil {
-			a.mu.Unlock()
-			return nil, err
-		}
-		resp := &SubmitDecisionResp{
-			Accepted:    true,
-			Card:        &answeredCard,
-			Epoch:       state.CurrentEpoch,
-			Status:      state.Status,
-			AutoResumed: false,
-		}
-		a.mu.Unlock()
-		a.deliverPendingNodeEvents(ctx)
-		return resp, nil
+func (a *NodeActor) completeTrapDecisionLocked(
+	ctx context.Context,
+	state *persistedNodeState,
+	cardIdx int,
+	card DecisionCard,
+	req *SubmitDecisionReq,
+	now time.Time,
+) (*SubmitDecisionResp, error) {
+	selected := strings.TrimSpace(req.SelectedOption)
+	answer := strings.TrimSpace(req.AnswerText)
+	option, ok := lookupTrapOption(card.TrapOptions, selected)
+	if !ok {
+		return nil, fmt.Errorf("%w: selected_option %q is not a declared trap option", ErrInvalidDecision, selected)
 	}
+	if option.RequireFeedback && answer == "" {
+		return nil, fmt.Errorf("%w: %w: option %q requires feedback, answer_text is required",
+			ErrInvalidInput, ErrInvalidDecision, selected)
+	}
+	card.SelectedOption = selected
+	card.AnswerText = answer
+	card.Status = DecisionStatusAnswered
+	card.UpdatedAt = now
+	card.AnsweredAt = &now
+	state.DecisionCards[cardIdx] = card
+	a.appendDecisionResponseEntryLocked(state, card, req.Source, now)
+	if state.Status == StatusWaitingHuman {
+		state.Status = StatusRunning
+	}
+	answeredTrap := cloneDecisionCard(card)
+	// A trap answer never opens a new epoch, claims a slot, clears the lease, or re-runs the
+	// worker: the RunActor owns the `after` chain and resumes it from the answer event.
+	notify := NodeEventNotification{
+		RunID:    state.RunID,
+		NodeAddr: state.NodeAddr,
+		Epoch:    state.CurrentEpoch,
+		Status:   state.Status,
+		TrapAnswer: &TrapAnswer{
+			CardID:         card.CardID,
+			TrapType:       card.TrapType,
+			TrapName:       card.TrapName,
+			SelectedOption: selected,
+			AnswerText:     answer,
+			Outcome:        selected,
+			CommitSHA:      card.CommitSHA,
+			ArtifactIDs:    slices.Clone(card.ArtifactIDs),
+			Epoch:          state.CurrentEpoch,
+			AnsweredAt:     now,
+		},
+		OccurredAt: now,
+	}
+	a.upsertPendingEventAck(state, notify)
+	if err := a.saveStateLocked(ctx, *state); err != nil {
+		return nil, err
+	}
+	return &SubmitDecisionResp{
+		Accepted:    true,
+		Card:        &answeredTrap,
+		Epoch:       state.CurrentEpoch,
+		Status:      state.Status,
+		AutoResumed: false,
+	}, nil
+}
 
+func (a *NodeActor) applyArbitrationDecisionLocked(
+	state *persistedNodeState,
+	cardIdx int,
+	card *DecisionCard,
+	req *SubmitDecisionReq,
+	now time.Time,
+) error {
+	selected := strings.TrimSpace(req.SelectedOption)
+	answer := strings.TrimSpace(req.AnswerText)
+	directive, dirErr := buildArbitrationResumeDirective(*card, selected, answer)
+	if dirErr != nil {
+		return dirErr
+	}
+	card.SelectedOption = selected
+	card.AnswerText = answer
+	card.Status = DecisionStatusAnswered
+	card.UpdatedAt = now
+	card.AnsweredAt = &now
+	state.DecisionCards[cardIdx] = *card
+	a.appendDecisionResponseEntryLocked(state, *card, req.Source, now)
+	// The ruling is durable before the epoch bump below, so a crash between persistence and
+	// dispatch replays the same human decision instead of losing it.
+	state.PendingArbitrationDirective = directive
+	state.ArbitrationCompleted = true
+	return nil
+}
+
+func (a *NodeActor) applyRequestDecisionLocked(
+	state *persistedNodeState,
+	cardIdx int,
+	card *DecisionCard,
+	req *SubmitDecisionReq,
+	now time.Time,
+) error {
+	selected := strings.TrimSpace(req.SelectedOption)
+	answer := strings.TrimSpace(req.AnswerText)
+	if len(card.Questions) > 0 {
+		answers, err := validateDecisionAnswers(card.Questions, req.Answers)
+		if err != nil {
+			return err
+		}
+		card.Answers = answers
+		card.SelectedOption = selected
+		card.AnswerText = answer
+	} else {
+		if selected == "" && answer == "" {
+			return fmt.Errorf("%w: selected_option or answer_text is required", ErrInvalidDecision)
+		}
+		card.SelectedOption = selected
+		card.AnswerText = answer
+	}
+	card.Status = DecisionStatusAnswered
+	card.UpdatedAt = now
+	card.AnsweredAt = &now
+	state.DecisionCards[cardIdx] = *card
+	a.appendDecisionResponseEntryLocked(state, *card, req.Source, now)
+
+	msg := formatDecisionInterjection(*card)
+	appendInterjectionLocked(state, decisionInterjectionID(card.CardID), msg, session.InterjectionTargetWorker, false, req.Source, now)
+	confirmAwaitingInterjectionsLocked(state, now)
+	return nil
+}
+
+func (a *NodeActor) finishDecisionLocked(
+	ctx context.Context,
+	state *persistedNodeState,
+	card DecisionCard,
+	req *SubmitDecisionReq,
+	now time.Time,
+) (*SubmitDecisionResp, error) {
+	answeredCard := cloneDecisionCard(card)
+	isManuallyPaused := req.RunPaused || state.Status == StatusPaused || (state.ManualPaused && state.Status != StatusWaitingHuman)
+	if isManuallyPaused {
+		return a.finishPausedDecisionLocked(ctx, state, &answeredCard, now)
+	}
+	return a.finishResumedDecisionLocked(ctx, state, &answeredCard, now)
+}
+
+func (a *NodeActor) finishPausedDecisionLocked(
+	ctx context.Context,
+	state *persistedNodeState,
+	answeredCard *DecisionCard,
+	now time.Time,
+) (*SubmitDecisionResp, error) {
+	notify := NodeEventNotification{
+		RunID:        state.RunID,
+		NodeAddr:     state.NodeAddr,
+		Epoch:        state.CurrentEpoch,
+		Status:       state.Status,
+		DecisionCard: answeredCard,
+		OccurredAt:   now,
+	}
+	a.upsertPendingEventAck(state, notify)
+	if err := a.saveStateLocked(ctx, *state); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	resp := &SubmitDecisionResp{
+		Accepted:    true,
+		Card:        answeredCard,
+		Epoch:       state.CurrentEpoch,
+		Status:      state.Status,
+		AutoResumed: false,
+	}
+	a.mu.Unlock()
+	a.deliverPendingNodeEvents(ctx)
+	return resp, nil
+}
+
+func (a *NodeActor) finishResumedDecisionLocked(
+	ctx context.Context,
+	state *persistedNodeState,
+	answeredCard *DecisionCard,
+	now time.Time,
+) (*SubmitDecisionResp, error) {
 	state.CurrentEpoch++
-	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
-	clearLeaseLocked(&state)
+	prunePendingIntermediateEventsBelowEpoch(state, state.CurrentEpoch)
+	clearLeaseLocked(state)
 	state.ManualPaused = false
 	state.PausePending = false
 	state.Status = StatusQueuedSlot
@@ -1963,11 +2064,11 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 		NodeAddr:     state.NodeAddr,
 		Epoch:        newEpoch,
 		Status:       StatusQueuedSlot,
-		DecisionCard: &answeredCard,
+		DecisionCard: answeredCard,
 		OccurredAt:   now,
 	}
-	a.upsertPendingEventAck(&state, notify)
-	if err := a.saveStateLocked(ctx, state); err != nil {
+	a.upsertPendingEventAck(state, notify)
+	if err := a.saveStateLocked(ctx, *state); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
@@ -1979,7 +2080,7 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 		a.wakeTryDispatchAsync(ctx, "submit_decision")
 		return &SubmitDecisionResp{
 			Accepted:    true,
-			Card:        &answeredCard,
+			Card:        answeredCard,
 			Epoch:       newEpoch,
 			Status:      StatusQueuedSlot,
 			AutoResumed: true,
@@ -1990,7 +2091,7 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 	if dispErr != nil {
 		return &SubmitDecisionResp{
 			Accepted:    true,
-			Card:        &answeredCard,
+			Card:        answeredCard,
 			Epoch:       newEpoch,
 			Status:      StatusQueuedSlot,
 			AutoResumed: false,
@@ -1998,7 +2099,7 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 	}
 	return &SubmitDecisionResp{
 		Accepted:    true,
-		Card:        &answeredCard,
+		Card:        answeredCard,
 		Epoch:       dispResp.Epoch,
 		Status:      dispResp.Status,
 		AutoResumed: true,
@@ -2250,58 +2351,22 @@ func (a *NodeActor) registerManagedBranch(ctx context.Context, reqEpoch uint64, 
 		ctx = context.Background()
 	}
 	repoURL = strings.TrimSpace(repoURL)
-	if repoURL == "" {
-		return errorResp(errCodeInvalidInput, "repository url is required"), nil
-	}
-	cleanBranch, err := a.domain.NormalizeRef(branch)
-	if err != nil {
-		return errorResp(errCodeInvalidInput, err.Error()), nil
-	}
-	if !a.domain.ValidRevision(baseSHA) {
-		return errorResp(errCodeInvalidBaseSHA, baseSHA), nil
+	cleanBranch, resp := a.validateManagedBranchInputs(repoURL, branch, baseSHA)
+	if resp != nil {
+		return resp, nil
 	}
 
 	if a.asyncBranchOutbox() {
 		return a.registerManagedBranchLocally(ctx, reqEpoch, repoURL, cleanBranch, baseSHA, kind)
 	}
 
-	a.mu.Lock()
-	state, err := a.loadStateLocked(ctx)
+	runID, nodeAddr, notifier, resp, err := a.prepareInlineManagedBranchLocked(ctx, reqEpoch, repoURL, cleanBranch, baseSHA, kind)
 	if err != nil {
-		a.mu.Unlock()
 		return nil, err
 	}
-	if reqEpoch != state.CurrentEpoch {
-		resp := staleEpochResp(state.CurrentEpoch)
-		a.mu.Unlock()
+	if resp != nil {
 		return resp, nil
 	}
-	if resp := a.validateOwnedManagedBranchName(state.RunID, state.NodeAddr, cleanBranch, kind, reqEpoch); resp != nil {
-		a.mu.Unlock()
-		return resp, nil
-	}
-
-	branchMap := state.RegisteredWorkBranches
-	if kind == RefKindCheckpoint {
-		branchMap = state.RegisteredCheckpointBranches
-	}
-	key := a.branchRegistrationKey(repoURL, cleanBranch)
-	if existing, ok := branchMap[key]; ok {
-		if reqEpoch < existing.Epoch {
-			resp := staleEpochResp(state.CurrentEpoch)
-			a.mu.Unlock()
-			return resp, nil
-		}
-		if existing.Epoch == reqEpoch && existing.BaseSHA != baseSHA {
-			a.mu.Unlock()
-			return errorResp(errCodeConflict, fmt.Sprintf("branch %q already registered at epoch %d with base_sha %s (got %s)",
-				cleanBranch, reqEpoch, existing.BaseSHA, baseSHA)), nil
-		}
-	}
-	runID := state.RunID
-	nodeAddr := state.NodeAddr
-	notifier := a.runNotifier
-	a.mu.Unlock()
 
 	if notifier != nil {
 		if regErr := notifier.RegisterManagedBranch(ctx, RegisterManagedBranchReq{
@@ -2319,7 +2384,7 @@ func (a *NodeActor) registerManagedBranch(ctx context.Context, reqEpoch uint64, 
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	state, err = a.loadStateLocked(ctx)
+	state, err := a.loadStateLocked(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -2334,6 +2399,71 @@ func (a *NodeActor) registerManagedBranch(ctx context.Context, reqEpoch uint64, 
 		return nil, err
 	}
 	return &EpochFencedResp{OK: true, CurrentEpoch: state.CurrentEpoch}, nil
+}
+
+func (a *NodeActor) validateManagedBranchInputs(repoURL, branch, baseSHA string) (string, *EpochFencedResp) {
+	if repoURL == "" {
+		return "", errorResp(errCodeInvalidInput, "repository url is required")
+	}
+	cleanBranch, err := a.domain.NormalizeRef(branch)
+	if err != nil {
+		return "", errorResp(errCodeInvalidInput, err.Error())
+	}
+	if !a.domain.ValidRevision(baseSHA) {
+		return "", errorResp(errCodeInvalidBaseSHA, baseSHA)
+	}
+	return cleanBranch, nil
+}
+
+func (a *NodeActor) prepareInlineManagedBranchLocked(
+	ctx context.Context,
+	reqEpoch uint64,
+	repoURL, cleanBranch, baseSHA string,
+	kind RefKind,
+) (runID, nodeAddr string, notifier RunNotifier, resp *EpochFencedResp, err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return "", "", nil, nil, err
+	}
+	if reqEpoch != state.CurrentEpoch {
+		return "", "", nil, staleEpochResp(state.CurrentEpoch), nil
+	}
+	if resp := a.validateOwnedManagedBranchName(state.RunID, state.NodeAddr, cleanBranch, kind, reqEpoch); resp != nil {
+		return "", "", nil, resp, nil
+	}
+	if resp := a.existingBranchRegistrationResp(state, cleanBranch, repoURL, baseSHA, kind, reqEpoch); resp != nil {
+		return "", "", nil, resp, nil
+	}
+	return state.RunID, state.NodeAddr, a.runNotifier, nil, nil
+}
+
+// existingBranchRegistrationResp reports the stale-epoch or conflicting-base verdict for an
+// already-registered branch, or nil when the caller may proceed.
+func (a *NodeActor) existingBranchRegistrationResp(
+	state persistedNodeState,
+	cleanBranch, repoURL, baseSHA string,
+	kind RefKind,
+	reqEpoch uint64,
+) *EpochFencedResp {
+	branchMap := state.RegisteredWorkBranches
+	if kind == RefKindCheckpoint {
+		branchMap = state.RegisteredCheckpointBranches
+	}
+	key := a.branchRegistrationKey(repoURL, cleanBranch)
+	existing, ok := branchMap[key]
+	if !ok {
+		return nil
+	}
+	if reqEpoch < existing.Epoch {
+		return staleEpochResp(state.CurrentEpoch)
+	}
+	if existing.Epoch == reqEpoch && existing.BaseSHA != baseSHA {
+		return errorResp(errCodeConflict, fmt.Sprintf("branch %q already registered at epoch %d with base_sha %s (got %s)",
+			cleanBranch, reqEpoch, existing.BaseSHA, baseSHA))
+	}
+	return nil
 }
 
 // registerManagedBranchLocally is the slice-108b async mode: the registration is fenced, recorded and
@@ -2774,15 +2904,10 @@ func (a *NodeActor) EnqueueInterjection(ctx context.Context, req *EnqueueInterje
 	if req == nil {
 		return nil, errors.New("node: enqueue interjection request is nil")
 	}
-	msg := strings.TrimSpace(req.Message)
-	if msg == "" {
-		return nil, errors.New("node: interjection message is required")
-	}
-	target, err := session.NormalizeInterjectionTarget(req.Target)
+	msg, target, workerTargeted, err := validateInterjectionRequest(req)
 	if err != nil {
 		return nil, err
 	}
-	workerTargeted := session.InterjectionTargetIncludesRole(target, session.InterjectionTargetWorker)
 
 	a.mu.Lock()
 
@@ -2794,20 +2919,9 @@ func (a *NodeActor) EnqueueInterjection(ctx context.Context, req *EnqueueInterje
 	now := a.clock()
 	status := state.Status
 	paused := req.RunPaused || state.ManualPaused || status == StatusPaused
-
-	// 1. A terminal node can never be woken by chat and never records a message, regardless of the
-	// pause flags: a pause may not re-open a finished node.
-	if isTerminalStatus(status) {
+	if err := guardInterjectionStatusLocked(&state, status); err != nil {
 		a.mu.Unlock()
-		return nil, fmt.Errorf("%w: node status %s cannot be woken by a board message", ErrInvalidState, status)
-	}
-	// 2. A pending trap card is the only legal way to resolve a human gate; chat must not bypass it.
-	if status == StatusWaitingHuman {
-		if card := pendingSubmitDecisionOnlyCardLocked(&state); card != nil {
-			a.mu.Unlock()
-			return nil, fmt.Errorf("%w: pending %s decision %q must be resolved with SubmitDecision",
-				ErrInvalidDecision, card.Kind, card.CardID)
-		}
+		return nil, err
 	}
 
 	rec := appendInterjectionLocked(&state, req.ID, msg, target, req.WaitForConfirmation, req.Source, now)
@@ -2819,31 +2933,7 @@ func (a *NodeActor) EnqueueInterjection(ctx context.Context, req *EnqueueInterje
 		entry.Target = target
 	}
 
-	wake := false
-	var newEpoch uint64
-	switch {
-	case paused:
-		// Record-only: keep status, epoch and lease, and never dispatch.
-	case status == StatusFailed:
-		// Recovery mirrors OnWorkerDead: epoch++, pruned events, cleared lease, QUEUED_SLOT. The QC
-		// ledger snapshot is deliberately retained so the resumed agent keeps its review history.
-		newEpoch = a.prepareHumanWakeLocked(&state, now)
-		wake = true
-	case status == StatusWaitingHuman:
-		if !workerTargeted {
-			// QC guidance can never answer a human gate: keep the node parked and deliver the message
-			// on its next QC round instead of settling the card or opening a new epoch.
-			break
-		}
-		// The chat reply settles the pending (non-trap) card itself, so the card can never be
-		// answered twice: the human text becomes the recorded answer and the node resumes.
-		answerPendingCardsWithMessageLocked(&state, msg, now)
-		newEpoch = a.prepareHumanWakeLocked(&state, now)
-		wake = true
-	default:
-		// RUNNING keeps the existing mid-flight injection behaviour: the message waits in the FIFO
-		// queue and is drained by the live session. PENDING/QUEUED_SLOT just queue it.
-	}
+	wake, newEpoch := a.resolveInterjectionWakeLocked(&state, msg, workerTargeted, paused, now)
 
 	resp := &EnqueueInterjectionResp{
 		ID:                  rec.ID,
@@ -2871,6 +2961,70 @@ func (a *NodeActor) EnqueueInterjection(ctx context.Context, req *EnqueueInterje
 		_, _ = a.dispatchCurrentEpoch(ctx, newEpoch, true)
 	}
 	return resp, nil
+}
+
+func validateInterjectionRequest(req *EnqueueInterjectionReq) (msg, target string, workerTargeted bool, err error) {
+	msg = strings.TrimSpace(req.Message)
+	if msg == "" {
+		return "", "", false, errors.New("node: interjection message is required")
+	}
+	target, err = session.NormalizeInterjectionTarget(req.Target)
+	if err != nil {
+		return "", "", false, err
+	}
+	return msg, target, session.InterjectionTargetIncludesRole(target, session.InterjectionTargetWorker), nil
+}
+
+// guardInterjectionStatusLocked rejects a chat message that could re-open a terminal node or bypass
+// a pending decision card.
+func guardInterjectionStatusLocked(state *persistedNodeState, status NodeStatus) error {
+	// 1. A terminal node can never be woken by chat and never records a message, regardless of the
+	// pause flags: a pause may not re-open a finished node.
+	if isTerminalStatus(status) {
+		return fmt.Errorf("%w: node status %s cannot be woken by a board message", ErrInvalidState, status)
+	}
+	// 2. A pending trap card is the only legal way to resolve a human gate; chat must not bypass it.
+	if status == StatusWaitingHuman {
+		if card := pendingSubmitDecisionOnlyCardLocked(state); card != nil {
+			return fmt.Errorf("%w: pending %s decision %q must be resolved with SubmitDecision",
+				ErrInvalidDecision, card.Kind, card.CardID)
+		}
+	}
+	return nil
+}
+
+// resolveInterjectionWakeLocked records the role-specific wake semantics without touching the
+// commentably-recorded message. It reports whether the node must be dispatched and at which epoch.
+func (a *NodeActor) resolveInterjectionWakeLocked(
+	state *persistedNodeState,
+	msg string,
+	workerTargeted bool,
+	paused bool,
+	now time.Time,
+) (bool, uint64) {
+	switch {
+	case paused:
+		// Record-only: keep status, epoch and lease, and never dispatch.
+		return false, 0
+	case state.Status == StatusFailed:
+		// Recovery mirrors OnWorkerDead: epoch++, pruned events, cleared lease, QUEUED_SLOT. The QC
+		// ledger snapshot is deliberately retained so the resumed agent keeps its review history.
+		return true, a.prepareHumanWakeLocked(state, now)
+	case state.Status == StatusWaitingHuman:
+		if !workerTargeted {
+			// QC guidance can never answer a human gate: keep the node parked and deliver the message
+			// on its next QC round instead of settling the card or opening a new epoch.
+			return false, 0
+		}
+		// The chat reply settles the pending (non-trap) card itself, so the card can never be
+		// answered twice: the human text becomes the recorded answer and the node resumes.
+		answerPendingCardsWithMessageLocked(state, msg, now)
+		return true, a.prepareHumanWakeLocked(state, now)
+	default:
+		// RUNNING keeps the existing mid-flight injection behaviour: the message waits in the FIFO
+		// queue and is drained by the live session. PENDING/QUEUED_SLOT just queue it.
+		return false, 0
+	}
 }
 
 // prepareHumanWakeLocked advances the execution epoch and parks the node in QUEUED_SLOT. Callers
@@ -3149,12 +3303,49 @@ func (a *NodeActor) LoadQCLedgerSnapshot(ctx context.Context, _ *LoadQCLedgerSna
 	return &LoadQCLedgerSnapshotResp{Snapshot: append([]byte(nil), state.QCLedgerSnapshot...)}, nil
 }
 
+type dispatchPlan struct {
+	spec          *DispatchSpec
+	runID         string
+	nodeAddr      string
+	actorID       string
+	cfgResolver   ConfigResolver
+	slotMgr       SlotManager
+	dispatcher    WorkerDispatcher
+	remSched      ReminderScheduler
+	retryInterval time.Duration
+	remName       string
+}
+
 func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint64, notifyRun bool) (*StartOrResumeResp, error) {
+	plan, resp, err := a.prepareDispatchPlan(ctx, expectedEpoch)
+	if err != nil || resp != nil {
+		return resp, err
+	}
+	// Retry claim releases that a previous cancellation could not confirm after the actor mutex is
+	// released and before any credential/claim work, so a transient registry failure delays a
+	// cancelled claim's release by one sweep instead of until the pending TTL.
+	a.flushPendingReleases(ctx, plan.slotMgr)
+	resolvedEnv, secretKeys, resp, err := a.resolveDispatchCredentials(ctx, plan, expectedEpoch, notifyRun)
+	if err != nil || resp != nil {
+		return resp, err
+	}
+	claimResp, resp, err := a.claimWorkerSlot(ctx, plan, expectedEpoch, notifyRun)
+	if err != nil || resp != nil {
+		return resp, err
+	}
+	state, resp, err := a.commitRunningClaim(ctx, plan, claimResp, expectedEpoch, notifyRun)
+	if err != nil || resp != nil {
+		return resp, err
+	}
+	return a.startDispatchedWorker(ctx, plan, state, claimResp, resolvedEnv, secretKeys, expectedEpoch, notifyRun)
+}
+
+func (a *NodeActor) prepareDispatchPlan(ctx context.Context, expectedEpoch uint64) (dispatchPlan, *StartOrResumeResp, error) {
 	a.mu.Lock()
 	state, err := a.loadStateLocked(ctx)
 	if err != nil {
 		a.mu.Unlock()
-		return nil, err
+		return dispatchPlan{}, nil, err
 	}
 	if state.CurrentEpoch == expectedEpoch && state.PausePending && !isTerminalStatus(state.Status) {
 		// No daemon task exists yet for this attempt, so a pending cooperative pause is settled here
@@ -3162,7 +3353,7 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		a.pauseNodeFromPendingLocked(&state)
 		if saveErr := a.saveStateLocked(ctx, state); saveErr != nil {
 			a.mu.Unlock()
-			return nil, saveErr
+			return dispatchPlan{}, nil, saveErr
 		}
 		resp := &StartOrResumeResp{
 			Accepted:        false,
@@ -3174,7 +3365,7 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		}
 		a.mu.Unlock()
 		a.deliverPendingNodeEvents(ctx)
-		return resp, nil
+		return dispatchPlan{}, resp, nil
 	}
 	if state.CurrentEpoch != expectedEpoch || state.ManualPaused || state.Dispatch == nil || isTerminalStatus(state.Status) {
 		resp := &StartOrResumeResp{
@@ -3186,74 +3377,90 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 			WorkerAppID:     state.WorkerAppID,
 		}
 		a.mu.Unlock()
-		return resp, nil
+		return dispatchPlan{}, resp, nil
 	}
-
-	spec := cloneDispatchSpec(state.Dispatch)
-	runID := state.RunID
-	nodeAddr := state.NodeAddr
-	actorID := a.effectiveActorID()
-	cfgResolver := a.configResolver
-	slotMgr := a.slotManager
-	dispatcher := a.workerDispatcher
-	remSched := a.reminderScheduler
-	retryInterval := a.slotRetryInterval
-	remName := a.reminderName
+	plan := dispatchPlan{
+		spec:          cloneDispatchSpec(state.Dispatch),
+		runID:         state.RunID,
+		nodeAddr:      state.NodeAddr,
+		actorID:       a.effectiveActorID(),
+		cfgResolver:   a.configResolver,
+		slotMgr:       a.slotManager,
+		dispatcher:    a.workerDispatcher,
+		remSched:      a.reminderScheduler,
+		retryInterval: a.slotRetryInterval,
+		remName:       a.reminderName,
+	}
 	a.mu.Unlock()
+	return plan, nil, nil
+}
 
-	// Retry claim releases that a previous cancellation could not confirm, so a transient registry
-	// failure delays a cancelled claim's release by one sweep instead of until the pending TTL.
-	a.flushPendingReleases(ctx, slotMgr)
-
-	// Step 1: Resolve minimal managed env + Git credentials outside actor mutex.
-	keys := collectRequiredKeys(spec)
-	var resolvedEnv map[string]string
-	var secretKeys []string
-	if len(keys) > 0 {
-		if cfgResolver == nil {
-			return a.failDispatch(ctx, expectedEpoch, notifyRun, "node: config resolver unavailable for required keys")
-		}
-		resResp, resErr := cfgResolver.ResolveForNode(ctx, &config.ResolveForNodeReq{
-			RunID:        runID,
-			Namespace:    spec.Namespace,
-			RunOverrides: maps.Clone(spec.RunOverrides),
-			Keys:         keys,
-		})
-		if resErr != nil {
-			return a.failDispatch(ctx, expectedEpoch, notifyRun, fmt.Sprintf("resolve node credentials: %v", resErr))
-		}
-		if resResp == nil || len(resResp.MissingKeys) > 0 {
-			missing := []string(nil)
-			if resResp != nil {
-				missing = resResp.MissingKeys
-			}
-			return a.failDispatch(ctx, expectedEpoch, notifyRun, fmt.Sprintf("missing required managed env/secret keys: %s", strings.Join(missing, ", ")))
-		}
-		resolvedEnv = maps.Clone(resResp.Values)
-		secretKeys = slices.Clone(resResp.SecretKeys)
+// resolveDispatchCredentials resolves the minimal managed env + Git credentials outside the actor mutex.
+func (a *NodeActor) resolveDispatchCredentials(
+	ctx context.Context,
+	plan dispatchPlan,
+	expectedEpoch uint64,
+	notifyRun bool,
+) (map[string]string, []string, *StartOrResumeResp, error) {
+	keys := collectRequiredKeys(plan.spec)
+	if len(keys) == 0 {
+		return nil, nil, nil, nil
 	}
-
-	// Step 2: Claim least-load worker slot outside actor mutex.
-	if slotMgr == nil {
-		return a.failDispatch(ctx, expectedEpoch, notifyRun, "node: slot manager unavailable")
+	if plan.cfgResolver == nil {
+		resp, err := a.failDispatch(ctx, expectedEpoch, notifyRun, "node: config resolver unavailable for required keys")
+		return nil, nil, resp, err
 	}
-	leaseKey := fmt.Sprintf("%s/%s/e%d", runID, nodeAddr, expectedEpoch)
-	requireHostSandbox := a.domain.RequiresHostSandbox(spec.Sandboxes, spec.Worker)
-	requiredArch := spec.RequiredArch
+	resResp, resErr := plan.cfgResolver.ResolveForNode(ctx, &config.ResolveForNodeReq{
+		RunID:        plan.runID,
+		Namespace:    plan.spec.Namespace,
+		RunOverrides: maps.Clone(plan.spec.RunOverrides),
+		Keys:         keys,
+	})
+	if resErr != nil {
+		resp, err := a.failDispatch(ctx, expectedEpoch, notifyRun, fmt.Sprintf("resolve node credentials: %v", resErr))
+		return nil, nil, resp, err
+	}
+	if resResp == nil || len(resResp.MissingKeys) > 0 {
+		missing := []string(nil)
+		if resResp != nil {
+			missing = resResp.MissingKeys
+		}
+		resp, err := a.failDispatch(ctx, expectedEpoch, notifyRun,
+			fmt.Sprintf("missing required managed env/secret keys: %s", strings.Join(missing, ", ")))
+		return nil, nil, resp, err
+	}
+	return maps.Clone(resResp.Values), slices.Clone(resResp.SecretKeys), nil, nil
+}
+
+// claimWorkerSlot claims the least-load worker slot outside the actor mutex, or parks the node in
+// QUEUED_SLOT when no worker fits.
+func (a *NodeActor) claimWorkerSlot(
+	ctx context.Context,
+	plan dispatchPlan,
+	expectedEpoch uint64,
+	notifyRun bool,
+) (*registry.ClaimSlotResp, *StartOrResumeResp, error) {
+	if plan.slotMgr == nil {
+		resp, err := a.failDispatch(ctx, expectedEpoch, notifyRun, "node: slot manager unavailable")
+		return nil, resp, err
+	}
+	leaseKey := fmt.Sprintf("%s/%s/e%d", plan.runID, plan.nodeAddr, expectedEpoch)
+	requireHostSandbox := a.domain.RequiresHostSandbox(plan.spec.Sandboxes, plan.spec.Worker)
+	requiredArch := plan.spec.RequiredArch
 	if requireHostSandbox {
 		// A host sandbox runs directly on the worker machine, so the container platform arch is
 		// meaningless: the worker's own GOOS/GOARCH is what serves it.
 		requiredArch = ""
 	}
-	demand := a.domain.SandboxDemand(spec.Sandboxes, spec.Worker)
-	claimResp, claimErr := slotMgr.ClaimSlot(ctx, &registry.ClaimSlotReq{
+	demand := a.domain.SandboxDemand(plan.spec.Sandboxes, plan.spec.Worker)
+	claimResp, claimErr := plan.slotMgr.ClaimSlot(ctx, &registry.ClaimSlotReq{
 		LeaseKey:           leaseKey,
 		OwnerActorType:     ActorType,
-		OwnerActorID:       actorID,
+		OwnerActorID:       plan.actorID,
 		RequiredArch:       requiredArch,
 		RequireHostSandbox: requireHostSandbox,
-		RunID:              runID,
-		NodeAddr:           nodeAddr,
+		RunID:              plan.runID,
+		NodeAddr:           plan.nodeAddr,
 		MilliCPU:           demand.MilliCPU,
 		MemoryBytes:        demand.MemoryBytes,
 		RequestedDevices:   demand.Devices,
@@ -3261,29 +3468,41 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		Affinities:         demand.Affinities,
 		// Slice 146: the worker instance's dynamically evaluated tolerations ride the claim so a
 		// tainted pool admits exactly the nodes that tolerate it.
-		Tolerations: a.domain.Tolerations(spec.Worker),
+		Tolerations: a.domain.Tolerations(plan.spec.Worker),
 		TaskKind:    registry.TaskKindWorker,
 	})
-	if claimErr != nil || claimResp == nil || !claimResp.Granted {
-		reason := "no healthy worker with available capacity"
-		if claimErr != nil {
-			reason = claimErr.Error()
-		} else if claimResp != nil && claimResp.Reason != "" {
-			reason = claimResp.Reason
-		}
-		if claimResp != nil && claimResp.Pending && claimResp.RetryAfter > 0 {
-			retryInterval = clampSlotRetry(claimResp.RetryAfter)
-		}
-		return a.enterQueuedSlot(ctx, expectedEpoch, reason, leaseKey, slotMgr, remSched, notifyRun, actorID, remName, retryInterval)
+	if claimErr == nil && claimResp != nil && claimResp.Granted {
+		return claimResp, nil, nil
 	}
+	reason := "no healthy worker with available capacity"
+	if claimErr != nil {
+		reason = claimErr.Error()
+	} else if claimResp != nil && claimResp.Reason != "" {
+		reason = claimResp.Reason
+	}
+	retryInterval := plan.retryInterval
+	if claimResp != nil && claimResp.Pending && claimResp.RetryAfter > 0 {
+		retryInterval = clampSlotRetry(claimResp.RetryAfter)
+	}
+	resp, err := a.enterQueuedSlot(ctx, expectedEpoch, reason, leaseKey, plan.slotMgr, plan.remSched, notifyRun, plan.actorID, plan.remName, retryInterval)
+	return nil, resp, err
+}
 
-	// Step 3: Commit RUNNING + lease info BEFORE calling StartNode so concurrent Outcome callbacks match.
+// commitRunningClaim persists RUNNING + lease info BEFORE StartNode so concurrent Outcome
+// callbacks match. Any superseded attempt releases the freshly granted slot.
+func (a *NodeActor) commitRunningClaim(
+	ctx context.Context,
+	plan dispatchPlan,
+	claim *registry.ClaimSlotResp,
+	expectedEpoch uint64,
+	notifyRun bool,
+) (persistedNodeState, *StartOrResumeResp, error) {
 	a.mu.Lock()
-	state, err = a.loadStateLocked(ctx)
+	state, err := a.loadStateLocked(ctx)
 	if err != nil {
 		a.mu.Unlock()
-		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
-		return nil, err
+		releaseClaimSlot(ctx, plan.slotMgr, claim)
+		return persistedNodeState{}, nil, err
 	}
 	if state.CurrentEpoch == expectedEpoch && state.PausePending && !isTerminalStatus(state.Status) {
 		// The pause landed while the slot claim was in flight, so drop the freshly granted lease
@@ -3291,8 +3510,8 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		a.pauseNodeFromPendingLocked(&state)
 		if saveErr := a.saveStateLocked(ctx, state); saveErr != nil {
 			a.mu.Unlock()
-			_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
-			return nil, saveErr
+			releaseClaimSlot(ctx, plan.slotMgr, claim)
+			return persistedNodeState{}, nil, saveErr
 		}
 		resp := &StartOrResumeResp{
 			Accepted: false,
@@ -3300,9 +3519,9 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 			Status:   state.Status,
 		}
 		a.mu.Unlock()
-		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
+		releaseClaimSlot(ctx, plan.slotMgr, claim)
 		a.deliverPendingNodeEvents(ctx)
-		return resp, nil
+		return persistedNodeState{}, resp, nil
 	}
 	if state.CurrentEpoch != expectedEpoch || state.ManualPaused || isTerminalStatus(state.Status) {
 		resp := &StartOrResumeResp{
@@ -3311,21 +3530,21 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 			Status:   state.Status,
 		}
 		a.mu.Unlock()
-		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
-		return resp, nil
+		releaseClaimSlot(ctx, plan.slotMgr, claim)
+		return persistedNodeState{}, resp, nil
 	}
 
 	state.Status = StatusRunning
-	state.LeaseID = claimResp.LeaseID
-	state.LeaseKey = claimResp.LeaseKey
-	state.WorkerProcessID = claimResp.ProcessID
-	state.WorkerAppID = claimResp.AppID
-	state.AllocatedDevices = slices.Clone(claimResp.DeviceIDs)
+	state.LeaseID = claim.LeaseID
+	state.LeaseKey = claim.LeaseKey
+	state.WorkerProcessID = claim.ProcessID
+	state.WorkerAppID = claim.AppID
+	state.AllocatedDevices = slices.Clone(claim.DeviceIDs)
 	state.LastError = ""
 	if notifyRun {
 		a.upsertPendingEventAck(&state, NodeEventNotification{
-			RunID:      runID,
-			NodeAddr:   nodeAddr,
+			RunID:      plan.runID,
+			NodeAddr:   plan.nodeAddr,
 			Epoch:      expectedEpoch,
 			Status:     StatusRunning,
 			OccurredAt: a.clock(),
@@ -3333,22 +3552,34 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 	}
 	if err := a.saveStateLocked(ctx, state); err != nil {
 		a.mu.Unlock()
-		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
-		return nil, err
+		releaseClaimSlot(ctx, plan.slotMgr, claim)
+		return persistedNodeState{}, nil, err
 	}
 	a.mu.Unlock()
+	return state, nil, nil
+}
 
-	if dispatcher == nil {
-		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
+func (a *NodeActor) startDispatchedWorker(
+	ctx context.Context,
+	plan dispatchPlan,
+	state persistedNodeState,
+	claim *registry.ClaimSlotResp,
+	resolvedEnv map[string]string,
+	secretKeys []string,
+	expectedEpoch uint64,
+	notifyRun bool,
+) (*StartOrResumeResp, error) {
+	if plan.dispatcher == nil {
+		releaseClaimSlot(ctx, plan.slotMgr, claim)
 		return a.failDispatch(ctx, expectedEpoch, notifyRun, "node: worker dispatcher unavailable")
 	}
 
-	startReq, buildErr := a.buildDaemonStartNodeRequest(ctx, spec, expectedEpoch, claimResp, resolvedEnv, secretKeys,
-		a.presignedGetURLs(ctx, &state, spec), state.PendingArbitrationDirective, state.ArbitrationCompleted, state.PreviousBaselineCheckpoints)
+	startReq, buildErr := a.buildDaemonStartNodeRequest(ctx, plan.spec, expectedEpoch, claim, resolvedEnv, secretKeys,
+		a.presignedGetURLs(ctx, &state, plan.spec), state.PendingArbitrationDirective, state.ArbitrationCompleted, state.PreviousBaselineCheckpoints)
 	var startResp daemon.StartNodeResponse
 	startErr := buildErr
 	if buildErr == nil {
-		startResp, startErr = dispatcher.StartNode(ctx, claimResp.AppID, startReq)
+		startResp, startErr = plan.dispatcher.StartNode(ctx, claim.AppID, startReq)
 	}
 	started := startErr == nil && startResp.Accepted
 	if !started {
@@ -3356,25 +3587,25 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		if startErr != nil {
 			errMsg = startErr.Error()
 		}
-		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
-		_, _ = slotMgr.ReportSuspect(ctx, &registry.ReportSuspectReq{ProcessID: claimResp.ProcessID, Reason: errMsg})
+		releaseClaimSlot(ctx, plan.slotMgr, claim)
+		_, _ = plan.slotMgr.ReportSuspect(ctx, &registry.ReportSuspectReq{ProcessID: claim.ProcessID, Reason: errMsg})
 		return a.handleStartNodeFailure(ctx, startFailure{
 			expectedEpoch: expectedEpoch,
-			claim:         claimResp,
+			claim:         claim,
 			errMsg:        errMsg,
 			unknownRPC:    startErr != nil,
 			notifyRun:     notifyRun,
-			slotMgr:       slotMgr,
-			remSched:      remSched,
-			dispatcher:    dispatcher,
-			actorID:       actorID,
-			remName:       remName,
-			retryInterval: retryInterval,
+			slotMgr:       plan.slotMgr,
+			remSched:      plan.remSched,
+			dispatcher:    plan.dispatcher,
+			actorID:       plan.actorID,
+			remName:       plan.remName,
+			retryInterval: plan.retryInterval,
 		})
 	}
 
-	if remSched != nil && actorID != "" {
-		_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, remName)
+	if plan.remSched != nil && plan.actorID != "" {
+		_ = plan.remSched.UnregisterSlotRetryReminder(ctx, ActorType, plan.actorID, plan.remName)
 	}
 	if notifyRun {
 		a.deliverPendingNodeEvents(ctx)
@@ -3384,10 +3615,17 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		Accepted:        true,
 		Epoch:           expectedEpoch,
 		Status:          StatusRunning,
-		LeaseID:         claimResp.LeaseID,
-		WorkerProcessID: claimResp.ProcessID,
-		WorkerAppID:     claimResp.AppID,
+		LeaseID:         claim.LeaseID,
+		WorkerProcessID: claim.ProcessID,
+		WorkerAppID:     claim.AppID,
 	}, nil
+}
+
+func releaseClaimSlot(ctx context.Context, slotMgr SlotManager, claim *registry.ClaimSlotResp) {
+	if slotMgr == nil || claim == nil {
+		return
+	}
+	_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claim.LeaseID, LeaseKey: claim.LeaseKey})
 }
 
 // startFailure carries the already-released StartNode failure into the guarded fallback.
@@ -3420,9 +3658,7 @@ func (a *NodeActor) handleStartNodeFailure(ctx context.Context, failure startFai
 		a.mu.Unlock()
 		return &StartOrResumeResp{Accepted: false, Epoch: state.CurrentEpoch, Status: state.Status}, nil
 	}
-	if state.CurrentEpoch != failure.expectedEpoch ||
-		state.Status != StatusRunning ||
-		state.LeaseID != claim.LeaseID {
+	if !startFailureOwnsState(state, failure, claim) {
 		// A concurrent outcome, pause, reset, rework or newer dispatch already owns the node. Never
 		// rewrite that newer state (and never schedule a retry for the superseded attempt).
 		resp := &StartOrResumeResp{
@@ -3438,37 +3674,81 @@ func (a *NodeActor) handleStartNodeFailure(ctx context.Context, failure startFai
 	}
 
 	if state.PausePending && !isTerminalStatus(state.Status) {
-		// The pause intent wins over both the queued fallback and the epoch bump: no daemon task
-		// exists for this attempt, so there is nothing to abort.
-		a.pauseNodeFromPendingLocked(&state)
-		if saveErr := a.saveStateLocked(ctx, state); saveErr != nil {
+		resp, err := a.pauseAfterStartFailureLocked(ctx, &state)
+		if err != nil {
 			a.mu.Unlock()
-			return nil, saveErr
-		}
-		resp := &StartOrResumeResp{
-			Accepted: false,
-			Epoch:    state.CurrentEpoch,
-			Status:   state.Status,
+			return nil, err
 		}
 		a.mu.Unlock()
 		a.deliverPendingNodeEvents(ctx)
 		return resp, nil
 	}
 
-	abortEpoch := failure.expectedEpoch
-	abortAppID := claim.AppID
-	needAbort := failure.unknownRPC
+	resp, saveErr := a.fallbackAfterStartFailureLocked(ctx, &state, failure, claim)
+	a.mu.Unlock()
+
+	// An unknown RPC outcome may have left the old-epoch daemon alive. Abort is best effort and must
+	// not be skipped just because the fallback state could not be persisted.
+	if failure.unknownRPC && failure.dispatcher != nil {
+		_, _ = failure.dispatcher.AbortNode(ctx, claim.AppID, daemon.AbortNodeRequest{
+			RunID:    respEpochRunID(state),
+			NodeAddr: respNodeAddr(state),
+			Epoch:    failure.expectedEpoch,
+		})
+	}
+	if saveErr != nil {
+		return nil, saveErr
+	}
+	if failure.remSched != nil && failure.actorID != "" {
+		_ = failure.remSched.RegisterSlotRetryReminder(ctx, ActorType, failure.actorID, failure.remName, failure.retryInterval, failure.retryInterval)
+	}
+	if failure.notifyRun {
+		a.deliverPendingNodeEvents(ctx)
+	}
+	return resp, nil
+}
+
+func startFailureOwnsState(state persistedNodeState, failure startFailure, claim *registry.ClaimSlotResp) bool {
+	return state.CurrentEpoch == failure.expectedEpoch &&
+		state.Status == StatusRunning &&
+		state.LeaseID == claim.LeaseID
+}
+
+// pauseAfterStartFailureLocked settles a pause that landed while StartNode was in flight. The pause
+// intent wins over both the queued fallback and the epoch bump: no daemon task exists for this
+// attempt, so there is nothing to abort.
+func (a *NodeActor) pauseAfterStartFailureLocked(ctx context.Context, state *persistedNodeState) (*StartOrResumeResp, error) {
+	a.pauseNodeFromPendingLocked(state)
+	if saveErr := a.saveStateLocked(ctx, *state); saveErr != nil {
+		return nil, saveErr
+	}
+	return &StartOrResumeResp{
+		Accepted: false,
+		Epoch:    state.CurrentEpoch,
+		Status:   state.Status,
+	}, nil
+}
+
+// fallbackAfterStartFailureLocked records the QUEUED_SLOT fallback, fencing the old epoch when the
+// RPC outcome is unknown. It returns the response plus any save error so the caller can still abort
+// the possibly-live daemon before surfacing the error.
+func (a *NodeActor) fallbackAfterStartFailureLocked(
+	ctx context.Context,
+	state *persistedNodeState,
+	failure startFailure,
+	claim *registry.ClaimSlotResp,
+) (*StartOrResumeResp, error) {
 	if failure.unknownRPC {
 		// The RPC may have reached a live daemon: fence it immediately even though the node is
 		// falling back to QUEUED_SLOT, then abort the old epoch after releasing the actor lock.
 		state.CurrentEpoch++
-		prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
+		prunePendingIntermediateEventsBelowEpoch(state, state.CurrentEpoch)
 	}
-	clearLeaseLocked(&state)
+	clearLeaseLocked(state)
 	state.Status = StatusQueuedSlot
 	state.LastError = failure.errMsg
 	if failure.notifyRun {
-		a.upsertPendingEventAck(&state, NodeEventNotification{
+		a.upsertPendingEventAck(state, NodeEventNotification{
 			RunID:        state.RunID,
 			NodeAddr:     state.NodeAddr,
 			Epoch:        state.CurrentEpoch,
@@ -3483,28 +3763,7 @@ func (a *NodeActor) handleStartNodeFailure(ctx context.Context, failure startFai
 		Status:       StatusQueuedSlot,
 		ErrorMessage: failure.errMsg,
 	}
-	saveErr := a.saveStateLocked(ctx, state)
-	a.mu.Unlock()
-
-	// An unknown RPC outcome may have left the old-epoch daemon alive. Abort is best effort and must
-	// not be skipped just because the fallback state could not be persisted.
-	if needAbort && failure.dispatcher != nil {
-		_, _ = failure.dispatcher.AbortNode(ctx, abortAppID, daemon.AbortNodeRequest{
-			RunID:    respEpochRunID(state),
-			NodeAddr: respNodeAddr(state),
-			Epoch:    abortEpoch,
-		})
-	}
-	if saveErr != nil {
-		return nil, saveErr
-	}
-	if failure.remSched != nil && failure.actorID != "" {
-		_ = failure.remSched.RegisterSlotRetryReminder(ctx, ActorType, failure.actorID, failure.remName, failure.retryInterval, failure.retryInterval)
-	}
-	if failure.notifyRun {
-		a.deliverPendingNodeEvents(ctx)
-	}
-	return resp, nil
+	return resp, a.saveStateLocked(ctx, *state)
 }
 
 // respEpochRunID and respNodeAddr read run/node identity from a persisted state snapshot. They are
@@ -3735,6 +3994,16 @@ func (a *NodeActor) mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string
 		out.RunID = runID
 		out.NodeAddr = nodeAddr
 	}
+	applyDispatchMetadata(out, req)
+	applyDispatchAuth(out, req)
+	applyDispatchRepoIdentity(out, req)
+	a.applyDispatchPrompts(out, req)
+	applyDispatchResources(out, req)
+	applyDispatchArtifacts(out, req)
+	return out
+}
+
+func applyDispatchMetadata(out *DispatchSpec, req *StartOrResumeReq) {
 	if ns := strings.TrimSpace(req.Namespace); ns != "" {
 		out.Namespace = ns
 	}
@@ -3747,19 +4016,26 @@ func (a *NodeActor) mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string
 	if req.ProtectedSources != nil {
 		out.ProtectedSources = slices.Clone(req.ProtectedSources)
 	}
-	if req.TokenRef != nil {
+}
+
+func applyDispatchAuth(out *DispatchSpec, req *StartOrResumeReq) {
+	switch {
+	case req.TokenRef != nil:
 		out.TokenRef = cloneStrPtr(req.TokenRef)
 		out.SSHKeyRef = nil
-	} else if req.SSHKeyRef != nil {
+	case req.SSHKeyRef != nil:
 		out.SSHKeyRef = cloneStrPtr(req.SSHKeyRef)
 		out.TokenRef = nil
-	} else if req.Auth.TokenRef != nil {
+	case req.Auth.TokenRef != nil:
 		out.TokenRef = cloneStrPtr(req.Auth.TokenRef)
 		out.SSHKeyRef = nil
-	} else if req.Auth.SSHKeyRef != nil {
+	case req.Auth.SSHKeyRef != nil:
 		out.SSHKeyRef = cloneStrPtr(req.Auth.SSHKeyRef)
 		out.TokenRef = nil
 	}
+}
+
+func applyDispatchRepoIdentity(out *DispatchSpec, req *StartOrResumeReq) {
 	if s := strings.TrimSpace(req.RepoURL); s != "" {
 		out.RepoURL = s
 	}
@@ -3778,6 +4054,9 @@ func (a *NodeActor) mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string
 	if s := strings.TrimSpace(req.RequiredArch); s != "" {
 		out.RequiredArch = s
 	}
+}
+
+func (a *NodeActor) applyDispatchPrompts(out *DispatchSpec, req *StartOrResumeReq) {
 	if !a.domain.WorkerPlanEmpty(req.Worker) {
 		out.Worker = req.Worker
 	}
@@ -3795,6 +4074,9 @@ func (a *NodeActor) mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string
 	if req.QCPrompt != "" {
 		out.QCPrompt = req.QCPrompt
 	}
+}
+
+func applyDispatchResources(out *DispatchSpec, req *StartOrResumeReq) {
 	if req.Sandboxes != nil {
 		out.Sandboxes = maps.Clone(req.Sandboxes)
 	}
@@ -3819,6 +4101,9 @@ func (a *NodeActor) mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string
 	if req.Imports != nil {
 		out.Imports = slices.Clone(req.Imports)
 	}
+}
+
+func applyDispatchArtifacts(out *DispatchSpec, req *StartOrResumeReq) {
 	if req.PlanBlobKey != "" {
 		out.PlanBlobKey = req.PlanBlobKey
 	}
@@ -3847,7 +4132,6 @@ func (a *NodeActor) mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string
 	if req.WatchdogCheckInterval > 0 {
 		out.WatchdogCheckInterval = req.WatchdogCheckInterval
 	}
-	return out
 }
 
 func collectRequiredKeys(spec *DispatchSpec) []string {
@@ -4990,71 +5274,16 @@ func (a *NodeActor) MintScopedBlobURL(ctx context.Context, req *MintScopedBlobUR
 	}
 
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
-	switch method {
-	case http.MethodGet, http.MethodHead:
-	case http.MethodPut:
-		if !blob.IsValidSHA256Hex(req.SHA256) {
-			return &MintScopedBlobURLResp{
-				OK:           false,
-				ErrorCode:    errCodeBlobDigestMismatch,
-				ErrorMessage: fmt.Sprintf("%v: sha256 must be 64 lowercase hex characters", blob.ErrDigestMismatch),
-			}, nil
-		}
-		if req.SizeBytes < 0 {
-			return &MintScopedBlobURLResp{
-				OK:           false,
-				ErrorCode:    errCodeBlobDigestMismatch,
-				ErrorMessage: fmt.Sprintf("%v: size_bytes must be non-negative", blob.ErrDigestMismatch),
-			}, nil
-		}
-	default:
-		return &MintScopedBlobURLResp{
-			OK:           false,
-			ErrorCode:    errCodeBlobInvalidKey,
-			ErrorMessage: fmt.Sprintf("%v: unsupported method %q (only GET, HEAD and PUT are allowed)", blob.ErrInvalidKey, req.Method),
-		}, nil
+	if resp := validateMintScopedMethod(method, req); resp != nil {
+		return resp, nil
 	}
 	if err := mintScopedKeyAllowed(&state, req, method); err != nil {
 		return &MintScopedBlobURLResp{OK: false, ErrorCode: errCodeBlobInvalidKey, ErrorMessage: err.Error()}, nil //nolint:nilerr // validation failures are encoded in the RPC response
 	}
 
-	// Clamp in seconds before converting to time.Duration: a huge positive
-	// TTLSeconds would otherwise overflow the int64 nanosecond product and wrap to
-	// a negative duration (which the presigner would read as "use the default").
-	ttlSeconds := req.TTLSeconds
-	if ttlSeconds > maxPresignTTLSeconds {
-		ttlSeconds = maxPresignTTLSeconds
-	}
-	ttl := blob.DefaultPresignTTL
-	if ttlSeconds > 0 {
-		ttl = time.Duration(ttlSeconds) * time.Second
-	}
-	var out blob.PresignedURL
-	switch method {
-	case http.MethodGet:
-		out, err = presigner.PresignGet(ctx, req.Key, ttl)
-	case http.MethodHead:
-		out, err = presigner.PresignHead(ctx, req.Key, ttl)
-	case http.MethodPut:
-		out, err = presigner.PresignPut(ctx, req.Key, req.SHA256, req.SizeBytes, ttl)
-	default:
-		// Unreachable: the method switch above already rejected anything but GET/HEAD/PUT.
-		return &MintScopedBlobURLResp{
-			OK:           false,
-			ErrorCode:    errCodeBlobInvalidKey,
-			ErrorMessage: fmt.Sprintf("%v: unsupported method %q", blob.ErrInvalidKey, req.Method),
-		}, nil
-	}
+	out, err := mintPresignedURL(ctx, presigner, method, req, mintScopedTTL(req.TTLSeconds))
 	if err != nil {
-		switch {
-		case errors.Is(err, blob.ErrInvalidKey):
-			return &MintScopedBlobURLResp{OK: false, ErrorCode: errCodeBlobInvalidKey, ErrorMessage: err.Error()}, nil
-		case errors.Is(err, blob.ErrDigestMismatch):
-			return &MintScopedBlobURLResp{OK: false, ErrorCode: errCodeBlobDigestMismatch, ErrorMessage: err.Error()}, nil
-		case errors.Is(err, blob.ErrPresignerUnavailable):
-			return &MintScopedBlobURLResp{OK: false, ErrorCode: errCodePresignUnavailable, ErrorMessage: err.Error()}, nil
-		}
-		return nil, err
+		return mintScopedErrorResponse(err)
 	}
 	return &MintScopedBlobURLResp{
 		OK:        true,
@@ -5063,6 +5292,79 @@ func (a *NodeActor) MintScopedBlobURL(ctx context.Context, req *MintScopedBlobUR
 		ExpiresAt: out.ExpiresAt,
 		Headers:   out.Headers,
 	}, nil
+}
+
+func validateMintScopedMethod(method string, req *MintScopedBlobURLReq) *MintScopedBlobURLResp {
+	switch method {
+	case http.MethodGet, http.MethodHead:
+		return nil
+	case http.MethodPut:
+		if !blob.IsValidSHA256Hex(req.SHA256) {
+			return &MintScopedBlobURLResp{
+				OK:           false,
+				ErrorCode:    errCodeBlobDigestMismatch,
+				ErrorMessage: fmt.Sprintf("%v: sha256 must be 64 lowercase hex characters", blob.ErrDigestMismatch),
+			}
+		}
+		if req.SizeBytes < 0 {
+			return &MintScopedBlobURLResp{
+				OK:           false,
+				ErrorCode:    errCodeBlobDigestMismatch,
+				ErrorMessage: fmt.Sprintf("%v: size_bytes must be non-negative", blob.ErrDigestMismatch),
+			}
+		}
+		return nil
+	default:
+		return &MintScopedBlobURLResp{
+			OK:           false,
+			ErrorCode:    errCodeBlobInvalidKey,
+			ErrorMessage: fmt.Sprintf("%v: unsupported method %q (only GET, HEAD and PUT are allowed)", blob.ErrInvalidKey, req.Method),
+		}
+	}
+}
+
+// mintScopedTTL clamps in seconds before converting to time.Duration: a huge positive
+// TTLSeconds would otherwise overflow the int64 nanosecond product and wrap to a negative
+// duration (which the presigner would read as "use the default").
+func mintScopedTTL(ttlSeconds int64) time.Duration {
+	if ttlSeconds > maxPresignTTLSeconds {
+		ttlSeconds = maxPresignTTLSeconds
+	}
+	if ttlSeconds > 0 {
+		return time.Duration(ttlSeconds) * time.Second
+	}
+	return blob.DefaultPresignTTL
+}
+
+func mintPresignedURL(
+	ctx context.Context,
+	presigner blob.Presigner,
+	method string,
+	req *MintScopedBlobURLReq,
+	ttl time.Duration,
+) (blob.PresignedURL, error) {
+	switch method {
+	case http.MethodGet:
+		return presigner.PresignGet(ctx, req.Key, ttl)
+	case http.MethodHead:
+		return presigner.PresignHead(ctx, req.Key, ttl)
+	case http.MethodPut:
+		return presigner.PresignPut(ctx, req.Key, req.SHA256, req.SizeBytes, ttl)
+	default:
+		return blob.PresignedURL{}, fmt.Errorf("%w: unsupported method %q", blob.ErrInvalidKey, req.Method)
+	}
+}
+
+func mintScopedErrorResponse(err error) (*MintScopedBlobURLResp, error) {
+	switch {
+	case errors.Is(err, blob.ErrInvalidKey):
+		return &MintScopedBlobURLResp{OK: false, ErrorCode: errCodeBlobInvalidKey, ErrorMessage: err.Error()}, nil
+	case errors.Is(err, blob.ErrDigestMismatch):
+		return &MintScopedBlobURLResp{OK: false, ErrorCode: errCodeBlobDigestMismatch, ErrorMessage: err.Error()}, nil
+	case errors.Is(err, blob.ErrPresignerUnavailable):
+		return &MintScopedBlobURLResp{OK: false, ErrorCode: errCodePresignUnavailable, ErrorMessage: err.Error()}, nil
+	}
+	return nil, err
 }
 
 // presignedGetURLs returns read URLs for the dispatch's plan and import artifacts
@@ -5118,37 +5420,49 @@ func mintScopedKeyAllowed(state *persistedNodeState, req *MintScopedBlobURLReq, 
 
 	switch method {
 	case http.MethodPut:
-		if req.Key == daemon.NodeLogBlobKey(state.RunID, state.NodeAddr, req.Epoch) {
+		if putScopedKeyAllowed(state, req, checkpointPrefix, artifactPrefix) {
 			return nil
-		}
-		if name, ok := strings.CutPrefix(req.Key, artifactPrefix); ok && isArtifactObjectName(name) {
-			return nil
-		}
-		if name, ok := strings.CutPrefix(req.Key, checkpointPrefix); ok {
-			if epoch, ok := checkpointObjectEpoch(name); ok && epoch == req.Epoch {
-				return nil
-			}
 		}
 	case http.MethodGet, http.MethodHead:
-		if state.Dispatch != nil {
-			if state.Dispatch.PlanBlobKey != "" && req.Key == state.Dispatch.PlanBlobKey {
-				return nil
-			}
-			for _, imp := range state.Dispatch.Imports {
-				for _, src := range imp.Sources {
-					if src.Artifact.BlobKey != "" && req.Key == src.Artifact.BlobKey {
-						return nil
-					}
-				}
-			}
-		}
-		if name, ok := strings.CutPrefix(req.Key, checkpointPrefix); ok {
-			if _, ok := checkpointObjectEpoch(name); ok {
-				return nil
-			}
+		if getScopedKeyAllowed(state, req, checkpointPrefix) {
+			return nil
 		}
 	}
 	return fmt.Errorf("%w: %q is not reachable by node %s(%s) via %s", blob.ErrInvalidKey, req.Key, state.NodeAddr, runSegment, method)
+}
+
+func putScopedKeyAllowed(state *persistedNodeState, req *MintScopedBlobURLReq, checkpointPrefix, artifactPrefix string) bool {
+	if req.Key == daemon.NodeLogBlobKey(state.RunID, state.NodeAddr, req.Epoch) {
+		return true
+	}
+	if name, ok := strings.CutPrefix(req.Key, artifactPrefix); ok && isArtifactObjectName(name) {
+		return true
+	}
+	if name, ok := strings.CutPrefix(req.Key, checkpointPrefix); ok {
+		epoch, ok := checkpointObjectEpoch(name)
+		return ok && epoch == req.Epoch
+	}
+	return false
+}
+
+func getScopedKeyAllowed(state *persistedNodeState, req *MintScopedBlobURLReq, checkpointPrefix string) bool {
+	if state.Dispatch != nil {
+		if state.Dispatch.PlanBlobKey != "" && req.Key == state.Dispatch.PlanBlobKey {
+			return true
+		}
+		for _, imp := range state.Dispatch.Imports {
+			for _, src := range imp.Sources {
+				if src.Artifact.BlobKey != "" && req.Key == src.Artifact.BlobKey {
+					return true
+				}
+			}
+		}
+	}
+	if name, ok := strings.CutPrefix(req.Key, checkpointPrefix); ok {
+		_, ok := checkpointObjectEpoch(name)
+		return ok
+	}
+	return false
 }
 
 func isArtifactObjectName(name string) bool {
@@ -5531,21 +5845,39 @@ func (a *NodeActor) upsertPendingEventAck(state *persistedNodeState, event NodeE
 	event.RegisteredBranches = a.collectRegisteredBranchesLocked(state)
 
 	if event.TrapAnswer != nil {
-		cardID := strings.TrimSpace(event.TrapAnswer.CardID)
-		for i := range state.PendingEventAcks {
-			pending := &state.PendingEventAcks[i]
-			if pending.TrapAnswer == nil || pending.Epoch != event.Epoch {
-				continue
-			}
-			if strings.TrimSpace(pending.TrapAnswer.CardID) == cardID {
-				*pending = event
-				return
-			}
-		}
-		state.PendingEventAcks = append(state.PendingEventAcks, event)
+		upsertTrapAnswerAck(state, event)
 		return
 	}
+	if replaceMatchingStatusAck(state, event) {
+		return
+	}
+	if isIntermediateNodeEventStatus(event.Status) && handleIntermediateAck(state, event) {
+		return
+	}
+	if isTerminalNodeEventStatus(event.Status) && insertTerminalAck(state, event) {
+		return
+	}
+	state.PendingEventAcks = append(state.PendingEventAcks, event)
+}
 
+// upsertTrapAnswerAck merges a trap answer by (epoch, CardID) because several answers legitimately
+// share one (epoch, RUNNING) identity.
+func upsertTrapAnswerAck(state *persistedNodeState, event NodeEventNotification) {
+	cardID := strings.TrimSpace(event.TrapAnswer.CardID)
+	for i := range state.PendingEventAcks {
+		pending := &state.PendingEventAcks[i]
+		if pending.TrapAnswer == nil || pending.Epoch != event.Epoch {
+			continue
+		}
+		if strings.TrimSpace(pending.TrapAnswer.CardID) == cardID {
+			*pending = event
+			return
+		}
+	}
+	state.PendingEventAcks = append(state.PendingEventAcks, event)
+}
+
+func replaceMatchingStatusAck(state *persistedNodeState, event NodeEventNotification) bool {
 	for i := range state.PendingEventAcks {
 		pending := &state.PendingEventAcks[i]
 		if pending.TrapAnswer != nil {
@@ -5553,47 +5885,58 @@ func (a *NodeActor) upsertPendingEventAck(state *persistedNodeState, event NodeE
 		}
 		if pending.Epoch == event.Epoch && pending.Status == event.Status {
 			*pending = event
-			return
+			return true
 		}
 	}
-	if isIntermediateNodeEventStatus(event.Status) {
-		for i := range state.PendingEventAcks {
-			pending := state.PendingEventAcks[i]
-			if pending.TrapAnswer != nil {
-				continue
-			}
-			if pending.Epoch == event.Epoch && isTerminalNodeEventStatus(pending.Status) {
-				return
-			}
-			if pending.Epoch == event.Epoch && isIntermediateNodeEventStatus(pending.Status) {
-				state.PendingEventAcks[i] = event
-				return
-			}
+	return false
+}
+
+// handleIntermediateAck replaces an older intermediate status in the same epoch. A terminal event
+// already queued for that epoch wins and the new intermediate event is dropped.
+func handleIntermediateAck(state *persistedNodeState, event NodeEventNotification) bool {
+	for i := range state.PendingEventAcks {
+		pending := state.PendingEventAcks[i]
+		if pending.TrapAnswer != nil {
+			continue
+		}
+		if pending.Epoch != event.Epoch {
+			continue
+		}
+		if isTerminalNodeEventStatus(pending.Status) {
+			return true
+		}
+		if isIntermediateNodeEventStatus(pending.Status) {
+			state.PendingEventAcks[i] = event
+			return true
 		}
 	}
-	if isTerminalNodeEventStatus(event.Status) {
-		out := make([]NodeEventNotification, 0, len(state.PendingEventAcks)+1)
-		inserted := false
-		for _, pending := range state.PendingEventAcks {
-			if pending.TrapAnswer != nil {
-				out = append(out, pending)
-				continue
-			}
-			if pending.Epoch == event.Epoch && isIntermediateNodeEventStatus(pending.Status) {
-				if !inserted {
-					out = append(out, event)
-					inserted = true
-				}
-				continue
-			}
+	return false
+}
+
+// insertTerminalAck places a terminal event before the superseded intermediate rows of its epoch,
+// preserving trap answers and every other epoch. It reports whether it inserted anything.
+func insertTerminalAck(state *persistedNodeState, event NodeEventNotification) bool {
+	out := make([]NodeEventNotification, 0, len(state.PendingEventAcks)+1)
+	inserted := false
+	for _, pending := range state.PendingEventAcks {
+		if pending.TrapAnswer != nil {
 			out = append(out, pending)
+			continue
 		}
-		if inserted {
-			state.PendingEventAcks = out
-			return
+		if pending.Epoch == event.Epoch && isIntermediateNodeEventStatus(pending.Status) {
+			if !inserted {
+				out = append(out, event)
+				inserted = true
+			}
+			continue
 		}
+		out = append(out, pending)
 	}
-	state.PendingEventAcks = append(state.PendingEventAcks, event)
+	if !inserted {
+		return false
+	}
+	state.PendingEventAcks = out
+	return true
 }
 
 // prunePendingIntermediateEventsBelowEpoch drops superseded intermediate status events of an older
