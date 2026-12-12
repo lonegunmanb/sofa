@@ -65,7 +65,7 @@ func runFakeAppServer() {
 	}
 	in := bufio.NewReader(os.Stdin)
 	out := bufio.NewWriter(os.Stdout)
-	defer out.Flush()
+	defer func() { _ = out.Flush() }()
 	writeFrame := func(v any) {
 		payload, err := json.Marshal(v)
 		if err != nil {

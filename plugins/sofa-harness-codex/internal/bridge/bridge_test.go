@@ -36,7 +36,7 @@ func startControlServer(t *testing.T, handler func(serverproto.Request) serverpr
 				return
 			}
 			go func() {
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				reader := bufio.NewReader(conn)
 				line, readErr := reader.ReadBytes('\n')
 				if readErr != nil {

@@ -648,7 +648,7 @@ func TestRunTurnHooksAntiDoubleInterceptionAndStreaming(t *testing.T) {
 	)
 	for {
 		frame, recvErr := stream.Recv()
-		if recvErr == io.EOF {
+		if errors.Is(recvErr, io.EOF) {
 			break
 		}
 		require.NoError(t, recvErr)
@@ -798,7 +798,7 @@ func TestAbortTurnCancelsBlockedSendAndWaitConcurrently(t *testing.T) {
 	var tr *harnessv1.TurnResult
 	for {
 		frame, recvErr := stream.Recv()
-		if recvErr == io.EOF {
+		if errors.Is(recvErr, io.EOF) {
 			break
 		}
 		require.NoError(t, recvErr)

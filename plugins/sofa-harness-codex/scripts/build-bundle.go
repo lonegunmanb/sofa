@@ -13,6 +13,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -197,7 +198,13 @@ func codexAssetURL(targetOS, arch, version string) (string, error) {
 
 func downloadVerified(url, dest, expectedSHA string) error {
 	client := &http.Client{Timeout: 20 * time.Minute}
-	resp, err := client.Get(url)
+	// The bundler is a one-shot CLI with no caller context; the client timeout
+	// bounds the download.
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
+	if err != nil {
+		return fmt.Errorf("download %s: %w", url, err)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("download %s: %w", url, err)
 	}
@@ -327,7 +334,9 @@ func writeBounded(src io.Reader, limit int64, dest string) error {
 }
 
 func buildTargetBinary(workDir, pkgPath, outPath, targetOS, arch string, baseEnv []string) error {
-	cmd := exec.Command("go", "build", "-trimpath", "-o", outPath, pkgPath)
+	// One-shot bundler: no caller context exists, and the compiler is not
+	// cancellable from the CLI, so the background context is sufficient.
+	cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", outPath, pkgPath)
 	cmd.Dir = workDir
 	cmd.Env = append(append([]string{}, baseEnv...),
 		"CGO_ENABLED=0",

@@ -7,6 +7,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -156,7 +157,9 @@ func buildEmbeddedBundlerBundle(bundleRoot, targetOS, arch, cacheDir, cliVersion
 		if cliVersion != "" {
 			args = append(args, "--cli-version", cliVersion)
 		}
-		cmd := exec.Command("go", args...)
+		// One-shot bundler: no caller context exists, so the background context
+		// is the best available cancellation scope.
+		cmd := exec.CommandContext(context.Background(), "go", args...)
 		cmd.Dir = stageDir
 		cmd.Env = childEnv
 		out, err := cmd.CombinedOutput()
@@ -349,7 +352,9 @@ func stripGoModFlags(baseEnv []string) []string {
 }
 
 func buildTargetBinary(workDir, pkgPath, outPath, targetOS, arch string, baseEnv []string) error {
-	cmd := exec.Command("go", "build", "-trimpath", "-o", outPath, pkgPath)
+	// One-shot bundler: no caller context exists, so the background context is
+	// the best available cancellation scope.
+	cmd := exec.CommandContext(context.Background(), "go", "build", "-trimpath", "-o", outPath, pkgPath)
 	cmd.Dir = workDir
 	cmd.Env = append(append([]string{}, baseEnv...),
 		"CGO_ENABLED=0",

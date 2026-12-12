@@ -5,6 +5,7 @@ package bridge
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -22,11 +23,14 @@ type controlResponse = serverproto.Response
 // call sends one control frame to the plugin and reads the reply.
 func call(socket string, req controlRequest) (controlResponse, error) {
 	var resp controlResponse
-	conn, err := net.DialTimeout("unix", socket, 30*time.Second)
+	// Bridge helpers are spawned per tool call with no caller context, so a
+	// background context with an explicit dial timeout is the best available.
+	dialer := &net.Dialer{Timeout: 30 * time.Second}
+	conn, err := dialer.DialContext(context.Background(), "unix", socket)
 	if err != nil {
 		return resp, fmt.Errorf("dial control socket %s: %w", socket, err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	if err := conn.SetDeadline(time.Now().Add(24 * time.Hour)); err != nil {
 		return resp, err
 	}

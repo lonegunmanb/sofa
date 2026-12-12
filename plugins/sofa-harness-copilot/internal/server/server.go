@@ -361,6 +361,7 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 
 	mcpServers, err := buildMCPServers(req.GetMcpServers())
 	if err != nil {
+		//nolint:nilerr // OpenSession reports failures through OpenSessionResponse.Error, not the Go error.
 		return &harnessv1.OpenSessionResponse{
 			Error: &harnessv1.ErrorDetail{
 				Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
@@ -372,6 +373,7 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 
 	cliPath, err := s.resolveCLIPath(req.GetHarnessOptionsJson())
 	if err != nil {
+		//nolint:nilerr // OpenSession reports failures through OpenSessionResponse.Error, not the Go error.
 		return &harnessv1.OpenSessionResponse{
 			Error: &harnessv1.ErrorDetail{
 				Category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
@@ -428,6 +430,7 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 	sdkTools, err := buildHostSDKTools(req.GetHostTools(), managed)
 	if err != nil {
 		_ = client.Stop()
+		//nolint:nilerr // OpenSession reports failures through OpenSessionResponse.Error, not the Go error.
 		return &harnessv1.OpenSessionResponse{
 			Error: &harnessv1.ErrorDetail{
 				Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,

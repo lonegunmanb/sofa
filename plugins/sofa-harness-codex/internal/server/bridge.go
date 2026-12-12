@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -46,7 +45,7 @@ type broker struct {
 const maxUnixSocketPath = 100
 
 // startBroker creates the control socket for a session.
-func startBroker(sess *session, dir string) (*broker, error) {
+func startBroker(ctx context.Context, sess *session, dir string) (*broker, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create bridge dir: %w", err)
 	}
@@ -54,23 +53,26 @@ func startBroker(sess *session, dir string) (*broker, error) {
 	// The kernel limits unix socket paths to 108 bytes, and host-mounted filesystems
 	// (e.g. Windows/WSL2 9p or virtiofs session stores) often reject AF_UNIX bind().
 	// Fall back to a short-lived local temp directory in either case.
+	listen := func(path string) (net.Listener, error) {
+		return (&net.ListenConfig{}).Listen(ctx, "unix", path)
+	}
 	var tempDir string
 	var ln net.Listener
 	var err error
 	if len(path) <= maxUnixSocketPath {
-		ln, err = net.Listen("unix", path)
+		ln, err = listen(path)
 	}
 	if ln == nil {
 		short, mkErr := os.MkdirTemp("", "sofa-codex-")
 		if mkErr != nil {
 			if err != nil {
-				return nil, fmt.Errorf("listen control socket: %w (fallback temp dir: %v)", err, mkErr)
+				return nil, fmt.Errorf("listen control socket: %w (fallback temp dir: %w)", err, mkErr)
 			}
 			return nil, fmt.Errorf("create short socket dir: %w", mkErr)
 		}
 		tempDir = short
 		path = filepath.Join(short, "c.sock")
-		ln, err = net.Listen("unix", path)
+		ln, err = listen(path)
 		if err != nil {
 			_ = os.RemoveAll(tempDir)
 			return nil, fmt.Errorf("listen control socket: %w", err)
@@ -108,7 +110,7 @@ func (b *broker) serve() {
 }
 
 func (b *broker) handle(conn net.Conn) {
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(24 * time.Hour))
 	reader := bufio.NewReaderSize(conn, 1<<20)
 	writer := bufio.NewWriter(conn)
@@ -187,14 +189,4 @@ const hostToolPrefix = "mcp__sofa__"
 // MCP bridge. Host tools bypass PreToolUse/PostToolUse by contract.
 func isHostTool(toolName string) bool {
 	return strings.HasPrefix(toolName, hostToolPrefix)
-}
-
-// hostToolName strips the codex MCP namespace from a tool name.
-func hostToolName(toolName string) string {
-	return strings.TrimPrefix(toolName, hostToolPrefix)
-}
-
-// errorsJoin joins non-nil errors.
-func errorsJoin(errs ...error) error {
-	return errors.Join(errs...)
 }

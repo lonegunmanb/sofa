@@ -333,7 +333,10 @@ func TestRunTurnClassifiesProviderAuthError(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- srv.RunTurn(stream) }()
 	_, result := stream.collect(t)
-	<-done
+	if turnErr := <-done; turnErr != nil {
+		// The turn's user-visible failure is asserted through the result.
+		t.Logf("RunTurn returned: %v", turnErr)
+	}
 	detail := result.GetError()
 	if detail == nil {
 		t.Fatal("expected a turn error")
@@ -386,7 +389,7 @@ func TestHostToolRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial control socket: %v", err)
 	}
-	defer bridgeConn.Close()
+	defer func() { _ = bridgeConn.Close() }()
 	request, _ := json.Marshal(map[string]any{
 		"op": "call_tool", "tool": "sofa_complete_work", "args": map[string]any{"summary": "done"},
 	})
@@ -422,7 +425,9 @@ func TestHostToolRoundTrip(t *testing.T) {
 	if !strings.Contains(response.Text, `accepted`) {
 		t.Fatalf("tool text = %q", response.Text)
 	}
-	<-done
+	if turnErr := <-done; turnErr != nil {
+		t.Logf("RunTurn returned: %v", turnErr)
+	}
 }
 
 // TestPreToolUseGateRoundTrip verifies the host gate denies a tool with a
@@ -449,7 +454,7 @@ func TestPreToolUseGateRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial control socket: %v", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	request, _ := json.Marshal(map[string]any{
 		"op": "pre_tool_use", "tool": "Shell", "hook_id": "hook-1", "args": map[string]any{"command": "touch x"},
 	})
@@ -480,7 +485,9 @@ func TestPreToolUseGateRoundTrip(t *testing.T) {
 	if response.Reason != "human confirmation required" {
 		t.Fatalf("deny reason = %q", response.Reason)
 	}
-	<-done
+	if turnErr := <-done; turnErr != nil {
+		t.Logf("RunTurn returned: %v", turnErr)
+	}
 }
 
 func TestUnsuccessfulShellReportsPostToolUseFailure(t *testing.T) {
@@ -610,7 +617,7 @@ func TestPreToolUseSkipsHostTools(t *testing.T) {
 			t.Fatalf("write: %v", err)
 		}
 		response, err := readControl(conn)
-		conn.Close()
+		_ = conn.Close()
 		if err != nil {
 			t.Fatalf("read: %v", err)
 		}
@@ -618,7 +625,9 @@ func TestPreToolUseSkipsHostTools(t *testing.T) {
 			t.Fatalf("%s must bypass agent gates, got allow=false", name)
 		}
 	}
-	<-done
+	if turnErr := <-done; turnErr != nil {
+		t.Logf("RunTurn returned: %v", turnErr)
+	}
 }
 
 type immediateAckStream struct {

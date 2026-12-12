@@ -138,17 +138,6 @@ func (s *Server) GetCapabilities(context.Context, *harnessv1.GetCapabilitiesRequ
 	}, nil
 }
 
-// sessionOptionsCarrier keeps the resolved option snapshot on the session.
-type resolvedSession struct {
-	auth    authResolution
-	opts    sessionOptions
-	exec    string
-	codex   string
-	home    string
-	dir     string
-	sandbox string
-}
-
 // OpenSession creates or resumes a codex thread.
 func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequest) (*harnessv1.OpenSessionResponse, error) {
 	opts, optErr := parseOptions(req.GetHarnessOptionsJson())
@@ -219,7 +208,7 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 		hookPosted:   map[string]bool{},
 		hookDeclined: map[string]bool{},
 	}
-	if br, brokerErr := startBroker(sess, filepath.Join(sessDir, "run")); brokerErr != nil {
+	if br, brokerErr := startBroker(ctx, sess, filepath.Join(sessDir, "run")); brokerErr != nil {
 		_ = os.RemoveAll(sessDir)
 		return &harnessv1.OpenSessionResponse{Error: errorDetail(
 			harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "start bridge socket: %v", brokerErr)}, nil
@@ -697,7 +686,7 @@ func (s *session) runTurn(ctx context.Context, start *harnessv1.StartTurnRequest
 			return s.finishTurn(start.GetTurnId(), completed)
 		case failure := <-s.turnErrs:
 			if !failure.WillRetry && failure.Error != nil {
-				s.emitEvent(func(e *harnessv1.SessionEvent) {
+				_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
 					e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING
 					e.Text = truncate(failure.Error.Message, 2000)
 				})
