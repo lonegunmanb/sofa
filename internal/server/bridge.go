@@ -4,8 +4,8 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/run"
 	"github.com/lonegunmanb/sofa/nib/mcpserver"
 	"github.com/lonegunmanb/sofa/nib/plan"
-	"github.com/lonegunmanb/sofa/nib/session"
 	nibserver "github.com/lonegunmanb/sofa/nib/server"
+	"github.com/lonegunmanb/sofa/nib/session"
 )
 
 // The shell owns the canonical transport primitives; the domain handlers below reuse them through

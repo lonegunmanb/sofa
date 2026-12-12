@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/golden"
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/lonegunmanb/sofa/nib/harness"
 	"github.com/lonegunmanb/sofa/nib/module"
-	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

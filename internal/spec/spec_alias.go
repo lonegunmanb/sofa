@@ -47,20 +47,9 @@ func ValidateType(valueType cty.Type) error {
 	return nibspec.ValidateType(valueType)
 }
 
-// ValidateTaintToken applies the frozen taint/toleration token grammar.
-func ValidateTaintToken(raw string) error {
-	return nibspec.ValidateTaintToken(raw)
-}
-
 // NormalizeTaintSet validates, dedupes, and sorts a taint/toleration set ascending.
 func NormalizeTaintSet(tokens []string) ([]string, error) {
 	return nibspec.NormalizeTaintSet(tokens)
-}
-
-// ToleratesAll reports whether taskTolerations is a superset of (or equal to)
-// workerTaints.
-func ToleratesAll(taskTolerations, workerTaints []string) bool {
-	return nibspec.ToleratesAll(taskTolerations, workerTaints)
 }
 
 // EvalTolerationsValue decodes a `tolerations` value into a normalized token set.

@@ -330,7 +330,7 @@ type RunProjection struct {
 	MCPLineageDepth uint32               `json:"mcp_lineage_depth,omitempty"`
 	Outputs         []OutputView         `json:"outputs"`
 	Nodes           []run.NodeRunSummary `json:"nodes"`
-	ManagedBranches []gitx.BranchEntry    `json:"managed_branches,omitempty"`
+	ManagedBranches []gitx.BranchEntry   `json:"managed_branches,omitempty"`
 	CreatedAt       time.Time            `json:"created_at"`
 	UpdatedAt       time.Time            `json:"updated_at"`
 }

@@ -3,8 +3,8 @@ package spec
 import (
 	"strings"
 
-	"github.com/zclconf/go-cty/cty"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	"github.com/zclconf/go-cty/cty"
 )
 
 // SandboxRuntimeIsHost reports whether a planned sandbox value declares runtime "host".

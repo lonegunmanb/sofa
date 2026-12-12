@@ -22,9 +22,9 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-plugin/runner"
-	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
+	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
 	"github.com/lonegunmanb/sofa/nib/provider"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
