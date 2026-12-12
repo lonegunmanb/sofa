@@ -20,7 +20,7 @@ import (
 // against it is the only way to prove the CLI wrote well-typed Go.
 const validSupportSource = `package valid
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import "github.com/lonegunmanb/sofa/nib/actorspec"
 
 type Lease struct {
 	TicketID string
@@ -88,9 +88,9 @@ var (
 `
 
 func TestRun(t *testing.T) {
-	validSpec := filepath.Join("..", "..", "nib", "specgen", "testdata", "valid")
-	invalidSpec := filepath.Join("..", "..", "nib", "specgen", "testdata", "invalid_self_callback")
-	tlaSpec := filepath.Join("..", "..", "nib", "specgen", "testdata", "tlaactor")
+	validSpec := filepath.Join("..", "..", "internal", "specgen", "testdata", "valid")
+	invalidSpec := filepath.Join("..", "..", "internal", "specgen", "testdata", "invalid_self_callback")
+	tlaSpec := filepath.Join("..", "..", "internal", "specgen", "testdata", "tlaactor")
 	composeFixture := filepath.Join("..", "..", "contracts", "actors", "merge_registry_compose.go")
 
 	t.Run("missing spec is a usage error", func(t *testing.T) {
@@ -135,7 +135,7 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("go-out output compiles", func(t *testing.T) {
-		dir, err := os.MkdirTemp(filepath.Join("..", "..", "nib", "specgen", "testdata"), "_cliout")
+		dir, err := os.MkdirTemp(filepath.Join("..", "..", "internal", "specgen", "testdata"), "_cliout")
 		if err != nil {
 			t.Fatalf("MkdirTemp: %v", err)
 		}
@@ -348,8 +348,8 @@ func TestSharedLedgerIsCheckedInOneInvocation(t *testing.T) {
 	root := t.TempDir()
 	outDir := filepath.Join(root, "verification", "tla", "generated")
 	units := parseUnits(t,
-		filepath.Join("..", "..", "nib", "specgen", "testdata", "tlaactor"),
-		filepath.Join("..", "..", "nib", "specgen", "testdata", "tlarange"),
+		filepath.Join("..", "..", "internal", "specgen", "testdata", "tlaactor"),
+		filepath.Join("..", "..", "internal", "specgen", "testdata", "tlarange"),
 	)
 
 	models, err := buildTLAModels(root, outDir, units, nil, nil)
@@ -380,7 +380,7 @@ func TestSharedLedgerIsCheckedInOneInvocation(t *testing.T) {
 // §3.5).
 func TestGoBackendsCompareProductionPackages(t *testing.T) {
 	root := t.TempDir()
-	units := parseUnits(t, filepath.Join("..", "..", "nib", "specgen", "testdata", "tlarange"))
+	units := parseUnits(t, filepath.Join("..", "..", "internal", "specgen", "testdata", "tlarange"))
 	pkgDir := filepath.Join(root, "internal", "actor", units[0].ir.Package)
 	require.NoError(t, os.MkdirAll(pkgDir, 0o755))
 
@@ -430,7 +430,7 @@ func TestGoBackendsCompareProductionPackages(t *testing.T) {
 // two packages holding the same generated file name is a hard error.
 func TestResolveActorGoPackageRejectsAmbiguity(t *testing.T) {
 	root := t.TempDir()
-	units := parseUnits(t, filepath.Join("..", "..", "nib", "specgen", "testdata", "tlarange"))
+	units := parseUnits(t, filepath.Join("..", "..", "internal", "specgen", "testdata", "tlarange"))
 	files, err := specgen.GenerateGo(units[0].ir, specgen.GoGenOptions{Package: units[0].ir.Package})
 	require.NoError(t, err)
 
@@ -496,7 +496,7 @@ func writeGeneratedFiles(t *testing.T, dir string, files map[string][]byte) {
 // after they leave internal/actor/<name>.
 func TestResolveActorGoPackageFindsGenTree(t *testing.T) {
 	root := t.TempDir()
-	units := parseUnits(t, filepath.Join("..", "..", "nib", "specgen", "testdata", "tlarange"))
+	units := parseUnits(t, filepath.Join("..", "..", "internal", "specgen", "testdata", "tlarange"))
 	files, err := specgen.GenerateGo(units[0].ir, specgen.GoGenOptions{Package: units[0].ir.Package})
 	require.NoError(t, err)
 
@@ -562,7 +562,7 @@ func TestCommittedLedgerCoversTheMergeSingleModel(t *testing.T) {
 // the legacy internal/actor/process tree still existed.
 func TestResolveActorGoPackageIgnoresForeignInterfaceFile(t *testing.T) {
 	root := t.TempDir()
-	units := parseUnits(t, filepath.Join("..", "..", "nib", "specgen", "testdata", "tlarange"))
+	units := parseUnits(t, filepath.Join("..", "..", "internal", "specgen", "testdata", "tlarange"))
 	files, err := specgen.GenerateGo(units[0].ir, specgen.GoGenOptions{Package: units[0].ir.Package})
 	require.NoError(t, err)
 
@@ -587,7 +587,7 @@ func TestResolveActorGoPackageIgnoresForeignInterfaceFile(t *testing.T) {
 // internal/ import would break the build of the extracted actor.
 func TestResolveActorGoPackageFindsNibGenTree(t *testing.T) {
 	root := t.TempDir()
-	units := parseUnits(t, filepath.Join("..", "..", "nib", "specgen", "testdata", "tlarange"))
+	units := parseUnits(t, filepath.Join("..", "..", "internal", "specgen", "testdata", "tlarange"))
 	pkg := units[0].ir.Package
 
 	// The DTO package sits next to the generated one and holds no generated

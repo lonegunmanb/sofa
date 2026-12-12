@@ -28,8 +28,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/actorrt"
-	"github.com/lonegunmanb/sofa/internal/protocol"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
 // The spec-declared payload types and the hand-written persisted domain state
@@ -1054,8 +1054,8 @@ const qualifiedSupportSource = `package qualifiedactor
 import (
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/actorspec"
-	"github.com/lonegunmanb/sofa/internal/protocol"
+	"github.com/lonegunmanb/sofa/nib/actorspec"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
 type LeaseRequest struct {
@@ -1121,7 +1121,7 @@ func TestGenGo_QualifiedTypesResolveSpecImports(t *testing.T) {
 		"Cooldown(p0 time.Duration) error",
 		"RenewedAt time.Time",
 		"QueryProject(ctrl QualifiedCtrl, dom QualifiedDomain, req *PeekQuery) (*protocol.OutboxEnvelope, error)",
-		"\"github.com/lonegunmanb/sofa/internal/protocol\"",
+		"\"github.com/lonegunmanb/sofa/nib/protocol\"",
 	} {
 		if !strings.Contains(iface, want) {
 			t.Fatalf("domain_iface.gen.go missing %q:\n%s", want, iface)
@@ -1129,7 +1129,7 @@ func TestGenGo_QualifiedTypesResolveSpecImports(t *testing.T) {
 	}
 	actorSrc := string(files["qualified_actor.gen.go"])
 	for _, want := range []string{
-		"\"github.com/lonegunmanb/sofa/internal/protocol\"",
+		"\"github.com/lonegunmanb/sofa/nib/protocol\"",
 		"(ctx context.Context, req *LeaseRequest) (*protocol.OutboxEnvelope, error)",
 	} {
 		if !strings.Contains(actorSrc, want) {

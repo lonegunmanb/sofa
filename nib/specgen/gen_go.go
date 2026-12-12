@@ -534,8 +534,8 @@ var goStdImportSpecs = []goImportSpec{
 
 var goModuleImportSpecs = []goImportSpec{
 	{"actor", "github.com/dapr/go-sdk/actor"},
-	{"actorrt", "github.com/lonegunmanb/sofa/internal/actorrt"},
-	{"protocol", "github.com/lonegunmanb/sofa/internal/protocol"},
+	{"actorrt", "github.com/lonegunmanb/sofa/nib/actorrt"},
+	{"protocol", "github.com/lonegunmanb/sofa/nib/protocol"},
 }
 
 // goImportBlock emits only the imports the rendered source actually uses, so a

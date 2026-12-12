@@ -20,7 +20,7 @@ import (
 const (
 	// actorspecImportPath is the transitional marker package existing sofa spec
 	// sources embed their Domain/Effects interfaces from.
-	actorspecImportPath = "github.com/lonegunmanb/sofa/internal/actorspec"
+	actorspecImportPath = "github.com/lonegunmanb/sofa/nib/actorspec"
 	// nibActorspecImportPath is the public substrate marker package new spec
 	// sources import after the Stage 12 extraction.
 	nibActorspecImportPath = "github.com/lonegunmanb/sofa/nib/actorspec"
