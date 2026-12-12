@@ -86,6 +86,48 @@ def test_auth_mode_host_accepts_local_credentials(tmp_path):
     assert resolution.claude_config_dir == str(tmp_path)
 
 
+def test_auth_mode_provider_with_model_provider_uses_proxy():
+    params = open_params(
+        harness_options={"auth_mode": "provider"},
+        provider=provider_config(bearer="sk-ant-provider"),
+    )
+    resolution = resolve_auth(params, is_container_fn=NEVER_CONTAINER, environ={})
+    assert resolution.mode == "provider"
+    assert resolution.proxy is not None
+    assert resolution.proxy.secret == "sk-ant-provider"
+    env = child_env_with_proxy(resolution, "http://127.0.0.1:7/s/provider")
+    assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:7/s/provider"
+    assert env["ANTHROPIC_API_KEY"] == "sofa-loopback"
+    assert "sk-ant-provider" not in "".join(env.values())
+
+
+def test_auth_mode_provider_accepts_explicit_harness_env_credentials():
+    params = open_params(
+        harness_options={"auth_mode": "provider"},
+        harness_env={"ANTHROPIC_API_KEY": "sk-ant-env"},
+    )
+    resolution = resolve_auth(params, is_container_fn=NEVER_CONTAINER, environ={})
+    assert resolution.proxy is not None
+    assert resolution.proxy.secret == "sk-ant-env"
+    env = child_env_with_proxy(resolution, "http://127.0.0.1:8/s/env")
+    assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8/s/env"
+    assert "sk-ant-env" not in "".join(env.values())
+
+
+def test_auth_mode_provider_never_falls_back_to_host_login(tmp_path):
+    """Even with a valid host login, provider mode must fail closed with 401."""
+    (tmp_path / ".credentials.json").write_text('{"access_token":"stub"}', encoding="utf-8")
+    params = open_params(
+        harness_options={"auth_mode": "provider"},
+        harness_env={"CLAUDE_CONFIG_DIR": str(tmp_path)},
+    )
+    with pytest.raises(AuthenticationError) as exc:
+        resolve_auth(params, is_container_fn=NEVER_CONTAINER, environ={})
+    message = str(exc.value)
+    assert "model_provider" in message
+    assert "auth_mode='provider'" in message
+
+
 def test_provider_bearer_token_routes_through_proxy():
     params = open_params(provider=provider_config(bearer="sk-ant-secret"))
     resolution = resolve_auth(params, is_container_fn=ALWAYS_CONTAINER, environ={})
@@ -169,14 +211,18 @@ def test_child_env_pins_eager_tool_loading():
     assert overridden.child_env["ENABLE_TOOL_SEARCH"] == "auto:5"
 
 
-@pytest.mark.parametrize("raw", ["", "auto", "host", "AUTO", " Host "])
+@pytest.mark.parametrize("raw", ["", "auto", "host", "provider", "AUTO", " Host ", " PROVIDER "])
 def test_parse_auth_mode_accepts_known_values(raw):
-    assert parse_auth_mode({"auth_mode": raw}) in {"", "auto", "host"}
+    assert parse_auth_mode({"auth_mode": raw}) in {"", "auto", "host", "provider"}
 
 
 def test_parse_auth_mode_rejects_unknown_values():
-    with pytest.raises(UnsupportedCapabilityError):
+    with pytest.raises(UnsupportedCapabilityError) as exc:
         parse_auth_mode({"auth_mode": "root"})
+    message = str(exc.value)
+    assert "auto" in message
+    assert "host" in message
+    assert "provider" in message
 
 
 # --------------------------------------------------------------------------- proxy
