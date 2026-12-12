@@ -16,9 +16,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-plugin"
-	mcppkg "github.com/lonegunmanb/sofa/internal/mcp"
-	"github.com/lonegunmanb/sofa/internal/provider"
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
+	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
+	"github.com/lonegunmanb/sofa/nib/provider"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/pkg/harnessplugin"
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 	"github.com/zclconf/go-cty/cty"
@@ -66,7 +66,7 @@ func NewLocalSubprocessOpenerWithOptions(binPath string, args []string, opts Ope
 }
 
 // SanitizeHostBaseEnv strips sofa/git control tokens from a host environment before launching a
-// native subprocess. The canonical strip list lives in internal/sandbox/runtime to avoid an import
+// native subprocess. The canonical strip list lives in nib/sandbox/runtime to avoid an import
 // cycle; this wrapper exposes it alongside the harness opener.
 func SanitizeHostBaseEnv(environ []string) []string {
 	return sandboxruntime.SanitizeHostBaseEnv(environ)

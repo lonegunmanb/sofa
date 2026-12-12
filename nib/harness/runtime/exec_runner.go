@@ -19,7 +19,7 @@ import (
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-plugin"
 	"github.com/hashicorp/go-plugin/runner"
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 
 // ExecRunnerSpec describes how to launch a harness plugin inside an already running container.

@@ -1,7 +1,7 @@
 package runtime
 
 import (
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 )
 
