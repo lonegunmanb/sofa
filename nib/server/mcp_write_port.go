@@ -154,6 +154,9 @@ func (s *Server) MCPForkRun(ctx context.Context, q mcpserver.ForkRunQuery) (*mcp
 	if runID == "" {
 		return nil, invalidParamsError("run_id is required")
 	}
+	if s.cfg.ForkRun == nil {
+		return nil, errors.New("fork orchestration unavailable")
+	}
 	if s.cfg.Backend == nil || s.cfg.BlobStore == nil {
 		return nil, errors.New("server backend or blob store unavailable")
 	}
@@ -161,7 +164,7 @@ func (s *Server) MCPForkRun(ctx context.Context, q mcpserver.ForkRunQuery) (*mcp
 	if err != nil {
 		return nil, mcpBackendError(err)
 	}
-	outcome, apiErr := s.ForkRun(ctx, ForkRunInput{
+	outcome, apiErr := s.cfg.ForkRun(ctx, ForkRunInput{
 		RunID:            runID,
 		Body:             ForkRunRequest{Vars: q.Vars},
 		Caller:           callerSourceFromIdentity(q.Caller),
@@ -284,6 +287,9 @@ func (s *Server) MCPDivergeNode(ctx context.Context, q mcpserver.DivergeNodeQuer
 	if nodeAddr == "" {
 		return nil, invalidParamsError("node_addr is required")
 	}
+	if s.cfg.DivergeNode == nil {
+		return nil, errors.New("diverge orchestration unavailable")
+	}
 	if s.cfg.Backend == nil {
 		return nil, errors.New("server backend unavailable")
 	}
@@ -291,7 +297,7 @@ func (s *Server) MCPDivergeNode(ctx context.Context, q mcpserver.DivergeNodeQuer
 	if err != nil {
 		return nil, mcpBackendError(err)
 	}
-	resp, apiErr := s.DivergeNode(ctx, DivergeInput{
+	resp, apiErr := s.cfg.DivergeNode(ctx, DivergeInput{
 		RunID:    runID,
 		NodeAddr: nodeAddr,
 		Body: run.DivergeRunRequest{

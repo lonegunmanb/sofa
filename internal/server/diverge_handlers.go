@@ -17,18 +17,18 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/hashicorp/hcl/v2"
-	"github.com/lonegunmanb/sofa/internal/actor/config"
-	actornode "github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/applyeval"
-	"github.com/lonegunmanb/sofa/internal/artifact"
-	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/diverge"
-	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/plan"
-	"github.com/lonegunmanb/sofa/internal/session"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/actor/config"
+	actornode "github.com/lonegunmanb/sofa/nib/actor/node"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
+	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	git "github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/nib/plan"
+	"github.com/lonegunmanb/sofa/nib/session"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 	"github.com/zclconf/go-cty/cty"
 	"golang.org/x/sync/errgroup"
 )
@@ -452,16 +452,6 @@ func dynamicWorkerItem(scope *plan.Plan, parents []*plan.Plan, parent plan.NodeS
 		}
 	}
 	return workerspec.NamedWorkerItem{}, false
-}
-
-// DivergeInput is one diverge request plus the trusted caller provenance and the lineage depth
-// assigned to the clone. The HTTP entry point passes the zero caller source and depth 0.
-type DivergeInput struct {
-	RunID            string
-	NodeAddr         string
-	Body             run.DivergeRunRequest
-	Caller           session.CallerSource
-	NextLineageDepth uint32
 }
 
 // handleDivergeRun serves POST /api/v1/runs/{run_id}/nodes/{node_id}/diverge.

@@ -23,16 +23,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/actor/config"
-	"github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/artifact"
-	"github.com/lonegunmanb/sofa/internal/blob"
-	"github.com/lonegunmanb/sofa/internal/checkpoint"
-	"github.com/lonegunmanb/sofa/internal/server"
-	"github.com/lonegunmanb/sofa/internal/session"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+	"github.com/lonegunmanb/sofa/nib/actor/config"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
+	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/checkpoint"
+	"github.com/lonegunmanb/sofa/nib/server"
+	"github.com/lonegunmanb/sofa/nib/session"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 )
 
 const (

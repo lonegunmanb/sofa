@@ -13,8 +13,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
-	"github.com/lonegunmanb/sofa/internal/mcpserver"
+	"github.com/lonegunmanb/sofa/nib/actor/mcpjournal"
+	"github.com/lonegunmanb/sofa/nib/mcpserver"
 )
 
 // nodeDescriptor finds one events/list descriptor by name.

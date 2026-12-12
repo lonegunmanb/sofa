@@ -3,6 +3,7 @@ package server
 import (
 	"sync"
 
+	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/go-chi/chi/v5"
 
 	"github.com/lonegunmanb/sofa/internal/version"
@@ -36,6 +37,8 @@ type (
 	WorkerTaintUpdater = nibserver.WorkerTaintUpdater
 	// WSHub is the WebSocket fan-out hub.
 	WSHub = nibserver.WSHub
+	// WSEvent is one WebSocket frame pushed to dashboard clients.
+	WSEvent = nibserver.WSEvent
 	// NodeSessionDetail is the projected session runtime of one plan node.
 	NodeSessionDetail = nibserver.NodeSessionDetail
 	// SessionPhase is the projected lifecycle phase of a node session.
@@ -70,7 +73,25 @@ type (
 	PlanUploadTicketClaims = nibserver.PlanUploadTicketClaims
 	// MCPQuotaExceededError is the MCP runaway fuse rejection.
 	MCPQuotaExceededError = nibserver.MCPQuotaExceededError
+	// ForkRunRequest is the payload of one fork.
+	ForkRunRequest = nibserver.ForkRunRequest
+	// ForkRunInput is one fork request plus the trusted caller provenance.
+	ForkRunInput = nibserver.ForkRunInput
+	// ForkRunOutcome is the projected result of a successful fork.
+	ForkRunOutcome = nibserver.ForkRunOutcome
+	// DivergeInput is one diverge request plus the trusted caller provenance.
+	DivergeInput = nibserver.DivergeInput
 )
+
+// NewCachingBackend wraps inner with the shell's generation-fenced single-flight read cache.
+func NewCachingBackend(inner Backend, opts StateCacheOptions) *CachingBackend {
+	return nibserver.NewCachingBackend(inner, opts)
+}
+
+// NewDaprBackend builds the production Backend over the Dapr actor client.
+func NewDaprBackend(clientProvider func() daprclient.Client) Backend {
+	return nibserver.NewDaprBackend(clientProvider)
+}
 
 // NewWSHub builds a WebSocket fan-out hub with the given per-client buffer.
 func NewWSHub(bufferSize int) *WSHub { return nibserver.NewWSHub(bufferSize) }
@@ -115,9 +136,11 @@ type Server struct {
 func New(cfg Config) (*Server, error) {
 	s := &Server{cfg: cfg}
 	sub := cfg.Config
-	sub.MCPService = s
-	sub.Build = nibserver.BuildInfo{Version: version.Version, Info: version.Info}
+	sub.Build = nibserver.BuildInfo{Version: version.Version, Info: func() any { return version.Info() }}
 	sub.StaticWorkerResolver = s.resolveStaticWorkerConfig
+	sub.ForkRun = s.ForkRun
+	sub.DivergeNode = s.DivergeNode
+	sub.ProjectNodeHCL = s.projectNodeHCL
 	sub.ExtendRoutes = s.extendPublicRoutes
 
 	shell, err := nibserver.New(sub)

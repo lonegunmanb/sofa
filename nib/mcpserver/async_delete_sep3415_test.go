@@ -8,8 +8,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/mcpserver"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
+	"github.com/lonegunmanb/sofa/nib/mcpserver"
 )
 
 // TestAsyncDeleteRunStateReachesSEP3415Wire proves the async-delete lifecycle a `sofa events watch`

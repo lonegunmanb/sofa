@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/hcl/v2"
-	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/project"
+	"github.com/lonegunmanb/sofa/nib/mcpserver"
 	"github.com/spf13/cobra"
 )
 

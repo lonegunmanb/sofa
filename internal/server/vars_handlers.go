@@ -14,15 +14,15 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	"github.com/lonegunmanb/sofa/internal/actor/config"
-	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/blob"
-	hclconfig "github.com/lonegunmanb/sofa/internal/config"
-	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
-	"github.com/lonegunmanb/sofa/internal/redact"
-	"github.com/lonegunmanb/sofa/internal/session"
-	specpkg "github.com/lonegunmanb/sofa/internal/spec"
+	"github.com/lonegunmanb/sofa/nib/actor/config"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	hclconfig "github.com/lonegunmanb/sofa/nib/config"
+	"github.com/lonegunmanb/sofa/nib/plan"
+	"github.com/lonegunmanb/sofa/nib/redact"
+	"github.com/lonegunmanb/sofa/nib/session"
+	specpkg "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
@@ -53,14 +53,6 @@ type runVariablesResponse struct {
 	Namespace  string                `json:"namespace"`
 	PlanSHA256 string                `json:"plan_sha256,omitempty"`
 	Vars       []RunVariableItemView `json:"vars"`
-}
-
-// ForkRunRequest is the POST /api/v1/runs/{run_id}/fork payload.
-type ForkRunRequest struct {
-	Namespace    string                     `json:"namespace,omitempty"`
-	PersistScope string                     `json:"persist_scope,omitempty"`
-	Vars         map[string]json.RawMessage `json:"vars,omitempty"`
-	NewCustom    []config.VarInput          `json:"new_custom,omitempty"`
 }
 
 // upsertVarsRequest is the PUT /api/v1/vars payload.
@@ -532,29 +524,6 @@ func scopeLabel(scope config.Scope) string {
 func marshalSnapshotValue(value cty.Value) (json.RawMessage, error) {
 	unmarked, _ := value.UnmarkDeep()
 	return ctyjson.Marshal(unmarked, unmarked.Type())
-}
-
-// ForkRunInput is one fork request plus the trusted caller provenance and the lineage depth assigned
-// to the derived Run. The HTTP entry point passes the zero caller source and depth 0.
-type ForkRunInput struct {
-	RunID string
-	Body  ForkRunRequest
-	// Caller records which trusted caller asked for the fork.
-	Caller session.CallerSource
-	// NextLineageDepth is stored on the derived Run. A human HTTP fork always resets it to 0.
-	NextLineageDepth uint32
-	// LockNamespace pins the derived Run to the parent namespace instead of honouring Body.Namespace.
-	LockNamespace bool
-	// SkipPersist forbids writing the overrides into the namespace/global tiers.
-	SkipPersist bool
-}
-
-// ForkRunOutcome is the projected result of a successful fork.
-type ForkRunOutcome struct {
-	RunID      string        `json:"run_id"`
-	Namespace  string        `json:"namespace"`
-	Status     run.RunStatus `json:"status"`
-	PlanSHA256 string        `json:"plan_sha256"`
 }
 
 func (s *Server) handleForkRun(w http.ResponseWriter, r *http.Request) {

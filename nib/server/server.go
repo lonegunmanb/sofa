@@ -112,6 +112,14 @@ type Config struct {
 	// reports empty strings so an embedding product can inject its own version string.
 	Build BuildInfo
 
+	// ForkRun materializes the derived Run of a fork. It is domain orchestration: the substrate owns
+	// the fuse and lineage checks, the product owns the plan/variable rewrite.
+	ForkRun func(ctx context.Context, in ForkRunInput) (*ForkRunOutcome, *APIError)
+
+	// DivergeNode branches one node into a self-contained clone. Like ForkRun it is domain
+	// orchestration supplied by the embedding product.
+	DivergeNode func(ctx context.Context, in DivergeInput) (*run.DivergeRunResponse, *APIError)
+
 	// ProjectNodeHCL renders the editable HCL of one plan node. A nil projection simply omits the
 	// node HCL excerpt from the node read, so the shell never fails for a missing domain hook.
 	ProjectNodeHCL func(ctx context.Context, runID, nodeAddr string) (*run.NodeHCLResponse, error)
@@ -228,6 +236,9 @@ func New(cfg Config) (*Server, error) {
 	s.appTokenValue.Store(cfg.AppAPIToken)
 
 	mcpService := cfg.MCPService
+	if mcpService == nil {
+		mcpService = s
+	}
 	if cfg.Backend != nil && mcpService != nil {
 		// The ingestor is mounted before the MCP handler so every transport path — REST poll and SSE
 		// stream — reads the same journal-backed mirror.

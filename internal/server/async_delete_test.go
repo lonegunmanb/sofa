@@ -12,7 +12,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/mcpserver"
+	"github.com/lonegunmanb/sofa/nib/mcpserver"
 )
 
 // deleteTransitionBackend serves a cached DELETING projection until it is invalidated, at which
