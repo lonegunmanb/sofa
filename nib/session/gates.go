@@ -1,0 +1,1098 @@
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/nib/harness/runtime"
+)
+
+// OutcomeStatus classifies the completed state of a Work or QC session phase.
+type OutcomeStatus string
+
+const (
+	OutcomeSucceeded      OutcomeStatus = "succeeded"
+	OutcomeWaitingHuman   OutcomeStatus = "waiting_human"
+	OutcomeAgentEscalated OutcomeStatus = "agent_escalated"
+	OutcomeQCCompleted    OutcomeStatus = "qc_completed"
+	OutcomePaused         OutcomeStatus = "paused"
+)
+
+// PhaseOutcome records the structured handoff/completion result emitted by a protocol or terminate tool.
+type PhaseOutcome struct {
+	Status          OutcomeStatus      `json:"status"`
+	Summary         string             `json:"summary,omitempty"`
+	ResultJSON      json.RawMessage    `json:"result_json,omitempty"`
+	DecisionRequest *DecisionRequest   `json:"decision_request,omitempty"`
+	PauseReason     string             `json:"pause_reason,omitempty"`
+	Escalation      *EscalationRequest `json:"escalation,omitempty"`
+	QCVerdict       *QCVerdict         `json:"qc_verdict,omitempty"`
+}
+
+// HostToolKind classifies how GateController gates and accounts for a host tool.
+type HostToolKind int
+
+const (
+	HostToolBusiness HostToolKind = iota
+	HostToolReadOnly
+	HostToolCheckpoint
+	HostToolHandoff
+	HostToolCompleteWork
+	HostToolCustomTerminate
+	HostToolNegotiation
+	HostToolBoardReply
+)
+
+// unansweredHumanBoardMessageRejection is the deterministic hard-gate message returned when the
+// Agent tries to complete or terminate with human board messages still awaiting a reply.
+const unansweredHumanBoardMessageRejection = "unanswered human board message(s) pending: call " +
+	ToolSofaPostMessage + " to reply to the human operator on the node board before completing work"
+
+const NegotiationToolLockDenialReason = "Denied by preToolUse hook: negotiation phase active — all workspace/shell tools are locked; call sofa_qc_respond_review to accept or dispute each open blocker."
+
+// TurnAccounting summarizes tool activity observed during a single RunTurn.
+type TurnAccounting struct {
+	BusinessToolCalls int
+	CheckpointCalls   int
+	RejectedHandoffs  int
+}
+
+// GateControllerConfig configures a GateController for a Work or QC session.
+type GateControllerConfig struct {
+	Hooks                 ControlHooks
+	Quota                 *QuotaTracker
+	CheckpointEveryRounds int
+	CheckpointToolCalls   int
+	CheckpointInterval    time.Duration
+	Now                   func() time.Time
+	WritablePaths         []string
+	OnActivity            func()
+	NegotiationOnly       bool
+	// InitialUnrepliedHumanCount seeds the unreplied board-message hard gate when a restarted epoch
+	// resumes a conversation that already contains unanswered human messages.
+	InitialUnrepliedHumanCount int
+	// OnEvent receives host-emitted events (human interjections, board replies).
+	OnEvent func(runtime.Event)
+	// BoardHooks persists Agent board replies. When nil the controller falls back to a ControlHooks
+	// implementation of BoardMessageHooks, then to NoopControlHooks.
+	BoardHooks BoardMessageHooks
+	// SuppressHumanBoardGate keeps drained interjections out of the reply gate. A QC session has no
+	// board-reply tool and must never park for a human, so its guidance is review input only.
+	SuppressHumanBoardGate bool
+	// PauseRequested is the pull-based cooperative-pause signal. The controller asks it before every
+	// tool call, so the run controller never has to push a signal into an in-flight session.
+	PauseRequested func() bool
+}
+
+type nonHostReservation struct {
+	toolName      string
+	quotaReserved bool
+}
+
+// GateController enforces the four host safety gates across PreToolUse, PostToolUse, and InvokeHostTool.
+type GateController struct {
+	hooks                  ControlHooks
+	quota                  *QuotaTracker
+	checkpointEveryRounds  int
+	checkpointToolCalls    int
+	checkpointInterval     time.Duration
+	now                    func() time.Time
+	writablePaths          []string
+	onActivity             func()
+	negotiationOnly        bool
+	onEvent                func(runtime.Event)
+	boardHooks             BoardMessageHooks
+	suppressHumanBoardGate bool
+	pauseRequested         func() bool
+
+	mu                            sync.Mutex
+	activeHostTools               int
+	hostIdleCh                    chan struct{}
+	lastActivityUnixNano          int64
+	mustPauseForHuman             bool
+	checkpointPending             bool
+	roundsSinceCheckpoint         int
+	businessToolsSinceCheckpoint  int
+	lastCheckpointAt              time.Time
+	consecutiveRemediableFailures int
+	remediationGraceRemaining     int
+	remediationExhausted          bool
+	roundComplete                 bool
+	unrepliedHumanMessages        int
+	hasOutcome                    bool
+	outcome                       PhaseOutcome
+	diaries                       []DiaryInput
+
+	turnBusinessTools    int
+	turnCheckpointCalls  int
+	turnRejectedHandoffs int
+
+	inFlightNonHost map[string]nonHostReservation
+	anonByTool      map[string]int
+}
+
+// NewGateController constructs a GateController with closed idle barrier and initialized activity timestamp.
+func NewGateController(cfg GateControllerConfig) *GateController {
+	hooks := cfg.Hooks
+	if hooks == nil {
+		hooks = NoopControlHooks{}
+	}
+	boardHooks := cfg.BoardHooks
+	if boardHooks == nil {
+		if resolved, ok := hooks.(BoardMessageHooks); ok {
+			boardHooks = resolved
+		} else {
+			boardHooks = NoopControlHooks{}
+		}
+	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	initialNow := now()
+	idle := make(chan struct{})
+	close(idle)
+	return &GateController{
+		hooks:                  hooks,
+		quota:                  cfg.Quota,
+		checkpointEveryRounds:  cfg.CheckpointEveryRounds,
+		checkpointToolCalls:    cfg.CheckpointToolCalls,
+		checkpointInterval:     cfg.CheckpointInterval,
+		now:                    now,
+		writablePaths:          slices.Clone(cfg.WritablePaths),
+		onActivity:             cfg.OnActivity,
+		negotiationOnly:        cfg.NegotiationOnly,
+		onEvent:                cfg.OnEvent,
+		boardHooks:             boardHooks,
+		hostIdleCh:             idle,
+		lastActivityUnixNano:   initialNow.UnixNano(),
+		lastCheckpointAt:       initialNow,
+		unrepliedHumanMessages: cfg.InitialUnrepliedHumanCount,
+		suppressHumanBoardGate: cfg.SuppressHumanBoardGate,
+		pauseRequested:         cfg.PauseRequested,
+		inFlightNonHost:        make(map[string]nonHostReservation),
+		anonByTool:             make(map[string]int),
+	}
+}
+
+// SetNegotiationOnly enables or disables the strict Worker negotiation tool lock.
+func (g *GateController) SetNegotiationOnly(enabled bool) {
+	g.mu.Lock()
+	g.negotiationOnly = enabled
+	g.mu.Unlock()
+}
+
+// NegotiationOnly reports whether all non-negotiation tools are currently locked.
+func (g *GateController) NegotiationOnly() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.negotiationOnly
+}
+
+// TouchActivity refreshes the activity timestamp and triggers optional watchdog heartbeat callback.
+func (g *GateController) TouchActivity() {
+	g.mu.Lock()
+	g.lastActivityUnixNano = g.now().UnixNano()
+	cb := g.onActivity
+	g.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+// EmitToolOutput forwards one live chunk of a custom tool's stdio to the session event stream and
+// refreshes the stall watchdog, so a long-running tool that keeps printing is never declared stalled.
+func (g *GateController) EmitToolOutput(callID, toolName, text string) {
+	if g == nil || text == "" {
+		return
+	}
+	g.TouchActivity()
+	g.mu.Lock()
+	cb := g.onEvent
+	g.mu.Unlock()
+	if cb == nil {
+		return
+	}
+	cb(runtime.Event{
+		TimestampUnixNano: g.now().UnixNano(),
+		Kind:              runtime.EventToolShellOutput,
+		ToolCallID:        callID,
+		ToolName:          toolName,
+		Text:              text,
+	})
+}
+
+// LastActivity returns the latest recorded tool or session activity timestamp.
+func (g *GateController) LastActivity() time.Time {
+	g.mu.Lock()
+	ns := g.lastActivityUnixNano
+	g.mu.Unlock()
+	return time.Unix(0, ns)
+}
+
+// ActiveHostToolCalls returns the current number of in-flight host tool invocations.
+func (g *GateController) ActiveHostToolCalls() int {
+	g.mu.Lock()
+	n := g.activeHostTools
+	g.mu.Unlock()
+	return n
+}
+
+// ActiveToolCalls returns the total number of in-flight host and non-host tool invocations.
+func (g *GateController) ActiveToolCalls() int {
+	g.mu.Lock()
+	n := g.activeHostTools + g.nonHostInFlightLocked()
+	g.mu.Unlock()
+	return n
+}
+
+// IdleCh returns a channel that is closed when ActiveHostToolCalls reaches zero.
+func (g *GateController) IdleCh() <-chan struct{} {
+	g.mu.Lock()
+	ch := g.hostIdleCh
+	g.mu.Unlock()
+	return ch
+}
+
+// WaitForZeroActiveTools blocks until all in-flight host tool calls have completed or ctx is cancelled.
+func (g *GateController) WaitForZeroActiveTools(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		g.mu.Lock()
+		if g.activeHostTools == 0 {
+			g.mu.Unlock()
+			return nil
+		}
+		ch := g.hostIdleCh
+		g.mu.Unlock()
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (g *GateController) nonHostInFlightLocked() int {
+	n := len(g.inFlightNonHost)
+	for _, cnt := range g.anonByTool {
+		n += cnt
+	}
+	return n
+}
+
+func (g *GateController) enterHostToolCallLocked() {
+	if g.activeHostTools == 0 {
+		g.hostIdleCh = make(chan struct{})
+	}
+	g.activeHostTools++
+	g.lastActivityUnixNano = g.now().UnixNano()
+}
+
+func (g *GateController) leaveHostToolCallLocked() {
+	if g.activeHostTools <= 0 {
+		return
+	}
+	g.activeHostTools--
+	g.lastActivityUnixNano = g.now().UnixNano()
+	if g.activeHostTools == 0 {
+		close(g.hostIdleCh)
+	}
+}
+
+// AbortTurnCleanup clears any unclosed non-host tool reservations from an ended or aborted turn
+// and rolls back their reserved quotas when turnFailed is true.
+func (g *GateController) AbortTurnCleanup(turnFailed bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.cleanupNonHostLocked(turnFailed)
+}
+
+func (g *GateController) cleanupNonHostLocked(rollbackQuota bool) {
+	if rollbackQuota && g.quota != nil {
+		for _, res := range g.inFlightNonHost {
+			if res.quotaReserved {
+				g.quota.Rollback(res.toolName)
+			}
+		}
+		for toolName, cnt := range g.anonByTool {
+			if _, limited := g.quota.Remaining(toolName); limited {
+				for i := 0; i < cnt; i++ {
+					g.quota.Rollback(toolName)
+				}
+			}
+		}
+	}
+	if len(g.inFlightNonHost) > 0 {
+		clear(g.inFlightNonHost)
+	}
+	if len(g.anonByTool) > 0 {
+		clear(g.anonByTool)
+	}
+}
+
+// BeginTurn resets per-turn counters before issuing a RunTurn.
+func (g *GateController) BeginTurn() {
+	g.mu.Lock()
+	g.turnBusinessTools = 0
+	g.turnCheckpointCalls = 0
+	g.turnRejectedHandoffs = 0
+	g.lastActivityUnixNano = g.now().UnixNano()
+	g.mu.Unlock()
+}
+
+// EndTurn finalizes round accounting after a RunTurn returns.
+func (g *GateController) EndTurn() TurnAccounting {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.cleanupNonHostLocked(false)
+	acc := TurnAccounting{
+		BusinessToolCalls: g.turnBusinessTools,
+		CheckpointCalls:   g.turnCheckpointCalls,
+		RejectedHandoffs:  g.turnRejectedHandoffs,
+	}
+	if !g.roundComplete && g.turnBusinessTools > 0 {
+		g.roundsSinceCheckpoint++
+		if g.usesLegacyRoundThresholdLocked() && g.roundsSinceCheckpoint >= g.checkpointEveryRounds {
+			g.checkpointPending = true
+		}
+	}
+	g.checkCheckpointDueLocked(g.now())
+	return acc
+}
+
+// CheckpointPending reports whether a periodic checkpoint is required before continuing.
+func (g *GateController) CheckpointPending() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.checkpointPending
+}
+
+// MustPauseForHuman reports whether a WaitForConfirmation human interjection requires pausing.
+func (g *GateController) MustPauseForHuman() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.mustPauseForHuman
+}
+
+// PauseRequested reports whether the controller asked this session to hand in its work. The puller is
+// an immutable field, so this method never takes the gate mutex and stays safe to call while a gate
+// holds it.
+func (g *GateController) PauseRequested() bool {
+	return g.pauseRequested != nil && g.pauseRequested()
+}
+
+// RoundComplete reports whether an accepted handoff or termination tool completed the phase.
+func (g *GateController) RoundComplete() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.roundComplete
+}
+
+// Outcome returns the recorded PhaseOutcome if RoundComplete is true.
+func (g *GateController) Outcome() (PhaseOutcome, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.outcome, g.hasOutcome
+}
+
+// Diaries returns a copy of all DiaryInput entries committed during this session.
+func (g *GateController) Diaries() []DiaryInput {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.diaries)
+}
+
+// DrainTurnInterjections drains human interjections prior to issuing a RunTurn and updates Gate 1 state.
+func (g *GateController) DrainTurnInterjections(ctx context.Context) ([]HumanInterjection, error) {
+	items, err := g.hooks.DrainInterjections(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+	g.mu.Lock()
+	events := g.recordInterjectionsLocked(items)
+	g.mu.Unlock()
+	g.emitEvents(events)
+	return items, nil
+}
+
+// recordInterjectionsLocked applies one drained interjection batch to Gate 1 state and the
+// unreplied board-message counter, returning the events the caller must emit after unlocking.
+// GateController is the single emitter of EventHumanInterjection, so no caller re-emits it.
+func (g *GateController) recordInterjectionsLocked(items []HumanInterjection) []runtime.Event {
+	if len(items) == 0 {
+		return nil
+	}
+	events := make([]runtime.Event, 0, len(items))
+	for _, item := range items {
+		if !g.suppressHumanBoardGate {
+			if item.WaitForConfirmation {
+				g.mustPauseForHuman = true
+			}
+			g.unrepliedHumanMessages++
+		}
+		events = append(events, runtime.Event{Kind: runtime.EventHumanInterjection, Text: item.Message})
+	}
+	return events
+}
+
+// emitEvents forwards already-recorded events outside the controller mutex.
+func (g *GateController) emitEvents(events []runtime.Event) {
+	if len(events) == 0 {
+		return
+	}
+	g.mu.Lock()
+	cb := g.onEvent
+	g.mu.Unlock()
+	if cb == nil {
+		return
+	}
+	for _, ev := range events {
+		cb(ev)
+	}
+}
+
+// PendingHumanBoardMessages reports how many human board messages still await an Agent reply.
+func (g *GateController) PendingHumanBoardMessages() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.unrepliedHumanMessages
+}
+
+// boardReplyBoundary snapshots how many human board messages the Agent has observed before it starts
+// persisting a reply. Only those can be acknowledged by that reply: a message drained while the
+// persistence call is in flight arrived after the Agent composed its answer and must stay pending.
+func (g *GateController) boardReplyBoundary() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.unrepliedHumanMessages
+}
+
+// acceptBoardReply acknowledges up to ack pending human messages, preserving arrivals recorded after
+// the reply began. A proactive reply with nothing pending acknowledges nothing.
+func (g *GateController) acceptBoardReply(ack int) {
+	if ack <= 0 {
+		return
+	}
+	g.mu.Lock()
+	if ack >= g.unrepliedHumanMessages {
+		g.unrepliedHumanMessages = 0
+	} else {
+		g.unrepliedHumanMessages -= ack
+	}
+	g.mu.Unlock()
+}
+
+// PreToolUse enforces Gates 1-4 on non-host built-in and MCP tools.
+func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUseInput) (runtime.PreToolUseOutput, error) {
+	g.TouchActivity()
+
+	if g.NegotiationOnly() {
+		return runtime.PreToolUseOutput{
+			Allow:      false,
+			DenyReason: NegotiationToolLockDenialReason,
+		}, nil
+	}
+
+	items, err := g.hooks.DrainInterjections(ctx)
+	if err != nil {
+		return runtime.PreToolUseOutput{
+			Allow:      false,
+			DenyReason: fmt.Sprintf("drain human interjections: %v", err),
+		}, nil
+	}
+
+	g.mu.Lock()
+	events := g.recordInterjectionsLocked(items)
+	g.mu.Unlock()
+	g.emitEvents(events)
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	additionalCtx := formatInterjectionsContext(items)
+
+	// Gate 3: roundComplete blocks trailing tool calls.
+	if g.roundComplete {
+		return runtime.PreToolUseOutput{
+			Allow:             false,
+			DenyReason:        "round already complete: finish your final response without calling additional tools",
+			AdditionalContext: additionalCtx,
+		}, nil
+	}
+
+	// Gate 2: checkpointPending locks all non-checkpoint tools, except human-escalation tools so a
+	// stuck checkpoint can still reach the human operator instead of dead-looping, and except the
+	// bounded remediation grace budget granted after a remediable workspace rejection. Gate 2 is
+	// pre-empted while a pause is requested: the pause gate below would otherwise deny the very
+	// sofa_checkpoint Gate 2 asks for and the two gates would chase each other.
+	g.checkCheckpointDueLocked(g.now())
+	if !g.PauseRequested() && g.checkpointPending && input.ToolName != ToolSofaCheckpoint && !isExemptFromCheckpointGate(input.ToolName) {
+		allowed, remaining := g.consumeRemediationGraceLocked()
+		if !allowed {
+			return runtime.PreToolUseOutput{
+				Allow:             false,
+				DenyReason:        g.checkpointGateDenialLocked(),
+				AdditionalContext: additionalCtx,
+			}, nil
+		}
+		additionalCtx = appendContext(additionalCtx, g.remediationGraceContextLocked(remaining))
+	}
+
+	// Gate 2b: a requested pause locks every tool except sofa_pause and the human-escalation tools.
+	if g.PauseRequested() && input.ToolName != ToolSofaPause && !isExemptFromCheckpointGate(input.ToolName) {
+		allowed, remaining := g.consumeRemediationGraceLocked()
+		if !allowed {
+			return runtime.PreToolUseOutput{
+				Allow:             false,
+				DenyReason:        g.pauseGateDenialLocked(),
+				AdditionalContext: additionalCtx,
+			}, nil
+		}
+		additionalCtx = appendContext(additionalCtx, g.remediationGraceContextLocked(remaining))
+	}
+
+	// Gate 1: mustPauseForHuman locks mutating tools until sofa_pause_for_human is called.
+	if g.mustPauseForHuman && !isReadOnlyBuiltInTool(input.ToolName) {
+		return runtime.PreToolUseOutput{
+			Allow:             false,
+			DenyReason:        "human confirmation required: answer the human's question and call sofa_pause_for_human before making changes",
+			AdditionalContext: additionalCtx,
+		}, nil
+	}
+
+	// Gate 4: Quota enforcement.
+	quotaReserved := false
+	if g.quota != nil {
+		if err := g.quota.Reserve(input.ToolName); err != nil {
+			return runtime.PreToolUseOutput{
+				Allow:             false,
+				DenyReason:        err.Error(),
+				AdditionalContext: additionalCtx,
+			}, nil
+		}
+		_, quotaReserved = g.quota.Remaining(input.ToolName)
+	}
+
+	key := correlationKey(input.ToolCallID)
+	if key != "" {
+		g.inFlightNonHost[key] = nonHostReservation{
+			toolName:      input.ToolName,
+			quotaReserved: quotaReserved,
+		}
+	} else {
+		g.anonByTool[input.ToolName]++
+	}
+	g.lastActivityUnixNano = g.now().UnixNano()
+	g.recordBusinessToolCallLocked()
+
+	return runtime.PreToolUseOutput{
+		Allow:             true,
+		AdditionalContext: additionalCtx,
+	}, nil
+}
+
+// PostToolUse completes active tool tracking and rolls back quota on tool execution failure.
+func (g *GateController) PostToolUse(_ context.Context, input runtime.PostToolUseInput) error {
+	g.TouchActivity()
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	key := correlationKey(input.ToolCallID)
+	var res nonHostReservation
+	found := false
+	if key != "" {
+		res, found = g.inFlightNonHost[key]
+		if found {
+			delete(g.inFlightNonHost, key)
+		}
+	} else if cnt := g.anonByTool[input.ToolName]; cnt > 0 {
+		found = true
+		if cnt == 1 {
+			delete(g.anonByTool, input.ToolName)
+		} else {
+			g.anonByTool[input.ToolName] = cnt - 1
+		}
+		if g.quota != nil {
+			_, limited := g.quota.Remaining(input.ToolName)
+			res = nonHostReservation{toolName: input.ToolName, quotaReserved: limited}
+		}
+	}
+
+	if !found {
+		return nil
+	}
+
+	if !input.Succeeded && res.quotaReserved && g.quota != nil {
+		g.quota.Rollback(res.toolName)
+	}
+	return nil
+}
+
+// WrapHostTool wraps any host-managed tool (protocol, typed tool, or MCP resource reader)
+// with active tool accounting and Gates 1-4.
+func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaKey string, handler runtime.ToolHandler) runtime.ToolHandler {
+	return func(ctx context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
+		if g.NegotiationOnly() &&
+			(kind != HostToolNegotiation || strings.TrimSpace(toolName) != ToolSofaQCRespondReview) {
+			return gateDenyFailure(fmt.Sprintf(
+				"negotiation phase active: host tool %q is locked; call %s to accept or dispute each open blocker",
+				toolName,
+				ToolSofaQCRespondReview,
+			)), nil
+		}
+
+		g.mu.Lock()
+		g.enterHostToolCallLocked()
+		g.mu.Unlock()
+		if g.onActivity != nil {
+			g.onActivity()
+		}
+
+		defer func() {
+			g.mu.Lock()
+			g.leaveHostToolCallLocked()
+			g.mu.Unlock()
+			if g.onActivity != nil {
+				g.onActivity()
+			}
+		}()
+
+		items, err := g.hooks.DrainInterjections(ctx)
+		if err != nil {
+			return gateDenyFailure(fmt.Sprintf("drain human interjections: %v", err)), nil
+		}
+
+		g.mu.Lock()
+		events := g.recordInterjectionsLocked(items)
+		g.mu.Unlock()
+		g.emitEvents(events)
+
+		g.mu.Lock()
+		interjectionCtx := formatInterjectionsContext(items)
+
+		// Gate 3: roundComplete blocks trailing tool calls.
+		if g.roundComplete {
+			g.mu.Unlock()
+			return gateDenyFailure(appendContext("round already complete: finish your final response without calling additional tools", interjectionCtx)), nil
+		}
+
+		// Gate 2: checkpointPending blocks all host tools except sofa_checkpoint, the human-escalation
+		// tools that ask the operator for help when a checkpoint is stuck, and the bounded remediation
+		// grace budget. Completion/terminate kinds never consume grace: a handoff must pass validation.
+		// A requested pause pre-empts Gate 2 so the pause gate below is the only gate that fires.
+		g.checkCheckpointDueLocked(g.now())
+		if !g.PauseRequested() && g.checkpointPending && kind != HostToolCheckpoint && !isExemptFromCheckpointGate(toolName) {
+			allowed := false
+			remaining := 0
+			if !isHandoffKind(kind) {
+				allowed, remaining = g.consumeRemediationGraceLocked()
+			}
+			if !allowed {
+				g.mu.Unlock()
+				return gateDenyFailure(appendContext(g.checkpointGateDenialLocked(), interjectionCtx)), nil
+			}
+			interjectionCtx = appendContext(interjectionCtx, g.remediationGraceContextLocked(remaining))
+		}
+
+		// Gate 2b: a requested pause locks every host tool except sofa_pause and the human-escalation
+		// tools. Handoff kinds never consume grace: a handoff must pass validation.
+		if g.PauseRequested() && toolName != ToolSofaPause && !isExemptFromCheckpointGate(toolName) {
+			allowed := false
+			remaining := 0
+			if !isHandoffKind(kind) {
+				allowed, remaining = g.consumeRemediationGraceLocked()
+			}
+			if !allowed {
+				g.mu.Unlock()
+				return gateDenyFailure(appendContext(g.pauseGateDenialLocked(), interjectionCtx)), nil
+			}
+			interjectionCtx = appendContext(interjectionCtx, g.remediationGraceContextLocked(remaining))
+		}
+
+		// Gate 1: mustPauseForHuman locks mutating/completion/decision/escalate tools.
+		if g.mustPauseForHuman && !isAllowedDuringHumanPause(toolName, kind) {
+			g.mu.Unlock()
+			return gateDenyFailure(appendContext("human confirmation required: answer the human's question and call sofa_pause_for_human before making changes", interjectionCtx)), nil
+		}
+
+		// Unreplied board-message hard gate: completion and termination stay blocked until the Agent
+		// replies to every human message on the node board.
+		if isCompletionKind(kind) && g.unrepliedHumanMessages > 0 {
+			g.mu.Unlock()
+			g.recordRejectedHandoff()
+			return modelProtocolRejection(appendContext(unansweredHumanBoardMessageRejection, interjectionCtx)), nil
+		}
+
+		// Gate 3 concurrent barrier for handoff/termination tools (activeHostTools + nonHostInFlightLocked includes this call).
+		if isHandoffKind(kind) && (g.activeHostTools+g.nonHostInFlightLocked()) > 1 {
+			g.turnRejectedHandoffs++
+			g.mu.Unlock()
+			return modelProtocolRejection(appendContext("cannot complete or hand off round while other tool calls are still in flight; wait for concurrent tools to finish first", interjectionCtx)), nil
+		}
+
+		// Gate 4: Quota reservation.
+		quotaReserved := false
+		if quotaKey != "" && g.quota != nil {
+			if err := g.quota.Reserve(quotaKey); err != nil {
+				g.mu.Unlock()
+				return gateDenyFailure(appendContext(err.Error(), interjectionCtx)), nil
+			}
+			_, quotaReserved = g.quota.Remaining(quotaKey)
+		}
+		g.mu.Unlock()
+
+		out, callErr := handler(ctx, call)
+		if callErr != nil || out.HandlerError != "" {
+			if quotaReserved && g.quota != nil {
+				g.quota.Rollback(quotaKey)
+			}
+			if interjectionCtx != "" {
+				out.TextResultForLLM = appendContext(out.TextResultForLLM, interjectionCtx)
+			}
+			return out, callErr
+		}
+
+		if kind == HostToolBusiness || kind == HostToolReadOnly || kind == HostToolBoardReply {
+			g.mu.Lock()
+			g.recordBusinessToolCallLocked()
+			g.mu.Unlock()
+		}
+
+		if interjectionCtx != "" {
+			out.TextResultForLLM = appendContext(out.TextResultForLLM, interjectionCtx)
+		}
+		return out, nil
+	}
+}
+
+func (g *GateController) recordRejectedHandoff() {
+	g.mu.Lock()
+	g.turnRejectedHandoffs++
+	g.mu.Unlock()
+}
+
+func (g *GateController) completeCheckpoint(diary DiaryInput) {
+	g.mu.Lock()
+	g.consecutiveRemediableFailures = 0
+	g.remediationGraceRemaining = 0
+	g.remediationExhausted = false
+	g.resetCheckpointCountersLocked(diary)
+	g.mu.Unlock()
+}
+
+// resetCheckpointCountersLocked clears the periodic checkpoint accounting after a diary has been
+// accepted. It is shared by the periodic checkpoint and the cooperative pause so the two hand-off
+// paths cannot drift apart. Callers must hold g.mu.
+func (g *GateController) resetCheckpointCountersLocked(diary DiaryInput) {
+	g.checkpointPending = false
+	g.roundsSinceCheckpoint = 0
+	g.businessToolsSinceCheckpoint = 0
+	g.lastCheckpointAt = g.now()
+	g.turnBusinessTools = 0
+	g.turnCheckpointCalls++
+	g.diaries = append(g.diaries, diary)
+}
+
+// completePause ends the Work session after the Agent answered a controller pause request with
+// sofa_pause: the accepted diary is treated exactly like a checkpoint, then the phase completes with
+// OutcomePaused so the controller regains control and can release the node's slot claim.
+func (g *GateController) completePause(diary DiaryInput) {
+	g.mu.Lock()
+	g.resetCheckpointCountersLocked(diary)
+	g.mu.Unlock()
+	g.completeRound(PhaseOutcome{
+		Status:  OutcomePaused,
+		Summary: "paused at controller request",
+	})
+}
+
+func (g *GateController) usesLegacyRoundThresholdLocked() bool {
+	return g.checkpointToolCalls == 0 && g.checkpointInterval == 0 && g.checkpointEveryRounds > 0
+}
+
+func (g *GateController) checkCheckpointDueLocked(now time.Time) {
+	if g.checkpointToolCalls > 0 && g.businessToolsSinceCheckpoint >= g.checkpointToolCalls {
+		g.checkpointPending = true
+	}
+	if g.checkpointInterval > 0 && now.Sub(g.lastCheckpointAt) >= g.checkpointInterval {
+		g.checkpointPending = true
+	}
+}
+
+func (g *GateController) recordBusinessToolCallLocked() {
+	g.turnBusinessTools++
+	if g.usesLegacyRoundThresholdLocked() {
+		if g.turnBusinessTools > g.checkpointEveryRounds*4 {
+			g.checkpointPending = true
+		}
+		return
+	}
+	if g.checkpointToolCalls > 0 || g.checkpointInterval > 0 {
+		g.businessToolsSinceCheckpoint++
+		g.checkCheckpointDueLocked(g.now())
+	}
+}
+
+func (g *GateController) completeRound(outcome PhaseOutcome) {
+	g.mu.Lock()
+	if outcome.Status == OutcomeWaitingHuman {
+		g.mustPauseForHuman = false
+		g.unrepliedHumanMessages = 0
+	}
+	g.roundComplete = true
+	g.hasOutcome = true
+	g.outcome = outcome
+	g.mu.Unlock()
+}
+
+// isExemptFromCheckpointGate reports whether toolName may run while Gate 2 (checkpointPending) is
+// still locking every other tool. The human-decision, pause, escalation, and board-reply tools stay
+// callable so an Agent whose checkpoint is stuck on a host-side issue can ask the human operator for
+// help immediately instead of dead-looping on sofa_checkpoint. Mutating, completion, and terminate
+// tools deliberately stay blocked.
+func isExemptFromCheckpointGate(toolName string) bool {
+	switch strings.TrimSpace(toolName) {
+	case ToolSofaRequestDecision, ToolSofaPauseForHuman, ToolSofaEscalate, ToolSofaPostMessage:
+		return true
+	default:
+		return false
+	}
+}
+
+func isHandoffKind(kind HostToolKind) bool {
+	return kind == HostToolHandoff || kind == HostToolCompleteWork || kind == HostToolCustomTerminate
+}
+
+func isCompletionKind(kind HostToolKind) bool {
+	return kind == HostToolCompleteWork || kind == HostToolCustomTerminate
+}
+
+func isAllowedDuringHumanPause(toolName string, kind HostToolKind) bool {
+	if kind == HostToolCheckpoint || kind == HostToolReadOnly || kind == HostToolBoardReply {
+		return true
+	}
+	return toolName == ToolSofaPauseForHuman || toolName == ToolSofaCheckpoint ||
+		toolName == ToolSofaPause || toolName == ToolSofaPostMessage || toolName == "sofa_read_mcp_resource"
+}
+
+// IsReadOnlyBuiltInTool reports whether toolName is a built-in, side-effect-free inspection tool
+// (file reads, glob, grep, directory listing). Host read-only sidecar sessions (Stage 11) use it as
+// a hard allowlist so every other built-in, including Bash and sub-agent tools, is denied.
+func IsReadOnlyBuiltInTool(toolName string) bool {
+	return isReadOnlyBuiltInTool(toolName)
+}
+
+func isReadOnlyBuiltInTool(toolName string) bool {
+	// Harnesses disagree on casing for the same built-in tool (Claude Code reports
+	// Read/Grep/Glob/LS/NotebookRead, Copilot reports lowercase names), so normalize
+	// before matching to avoid locking read-only tools behind Gate 1.
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "view", "read", "read_file", "notebookread", "grep", "grep_search", "glob", "glob_files", "list_dir", "find_by_name", "ls", "search":
+		return true
+	default:
+		return false
+	}
+}
+
+// isReadOnlyQCSessionRole reports whether a session role denotes the read-only QC audit phase.
+func isReadOnlyQCSessionRole(role string) bool {
+	return strings.EqualFold(strings.TrimSpace(role), "qc")
+}
+
+// validateGitChmodPaths enforces the sofa_git_chmod path fence. Every path must be a normalized
+// workspace-relative POSIX path that stays inside the workspace, is not a symlink, resolves to a
+// regular file inside the workspace root, never touches Git metadata, and matches writable_paths.
+func validateGitChmodPaths(workspaceDir string, paths, writablePaths []string) ([]string, error) {
+	if strings.TrimSpace(workspaceDir) == "" {
+		return nil, errors.New("git chmod requires a host workspace directory")
+	}
+	if len(paths) == 0 {
+		return nil, errors.New("git chmod requires at least one workspace-relative path")
+	}
+	root, err := filepath.Abs(filepath.Clean(workspaceDir))
+	if err != nil {
+		return nil, fmt.Errorf("git chmod workspace %q: %w", workspaceDir, err)
+	}
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		return nil, fmt.Errorf("git chmod workspace %q: %w", workspaceDir, err)
+	}
+	if !rootInfo.IsDir() {
+		return nil, fmt.Errorf("git chmod workspace %q is not a directory", workspaceDir)
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, fmt.Errorf("git chmod workspace %q: %w", workspaceDir, err)
+	}
+
+	seen := make(map[string]struct{}, len(paths))
+	validated := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		rel, err := normalizeGitChmodPath(raw)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[rel]; dup {
+			continue
+		}
+		if !gitChmodPathWritable(rel, writablePaths) {
+			return nil, fmt.Errorf("git chmod path %q is outside writable_paths", raw)
+		}
+		target := filepath.Join(root, filepath.FromSlash(rel))
+		info, err := os.Lstat(target)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("git chmod path %q does not exist", raw)
+			}
+			return nil, fmt.Errorf("git chmod path %q: %w", raw, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("git chmod path %q must not be a symlink", raw)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("git chmod path %q must be a regular file", raw)
+		}
+		resolved, err := filepath.EvalSymlinks(target)
+		if err != nil {
+			return nil, fmt.Errorf("git chmod path %q: %w", raw, err)
+		}
+		if !pathWithinRoot(resolvedRoot, resolved) {
+			return nil, fmt.Errorf("git chmod path %q resolves outside the workspace", raw)
+		}
+		seen[rel] = struct{}{}
+		validated = append(validated, rel)
+	}
+	return validated, nil
+}
+
+// normalizeGitChmodPath accepts only canonical workspace-relative '/'-separated paths. Inputs are
+// never cleaned into shape: an absolute path, a drive prefix, a Windows stream name, a backslash, a
+// '.' or '..' segment, a duplicate separator, or any '.git' segment is rejected outright.
+func normalizeGitChmodPath(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", errors.New("git chmod path must not be empty")
+	}
+	if strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("git chmod path %q must not contain NUL", raw)
+	}
+	if strings.Contains(raw, `\`) {
+		return "", fmt.Errorf("git chmod path %q must use '/' separators", raw)
+	}
+	if strings.HasPrefix(raw, "/") || (len(raw) >= 2 && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) && raw[1] == ':') {
+		return "", fmt.Errorf("git chmod path %q must be workspace-relative", raw)
+	}
+	if strings.Contains(raw, ":") {
+		return "", fmt.Errorf("git chmod path %q must not contain ':'", raw)
+	}
+	segments := strings.Split(raw, "/")
+	for _, segment := range segments {
+		switch segment {
+		case "":
+			return "", fmt.Errorf("git chmod path %q must be normalized", raw)
+		case ".", "..":
+			return "", fmt.Errorf("git chmod path %q must not contain '.' or '..' segments", raw)
+		}
+		if strings.EqualFold(segment, ".git") {
+			return "", fmt.Errorf("git chmod path %q must not target .git", raw)
+		}
+	}
+	if cleaned := path.Clean(raw); cleaned != raw {
+		return "", fmt.Errorf("git chmod path %q must be normalized", raw)
+	}
+	return raw, nil
+}
+
+// gitChmodPathWritable mirrors writable_paths semantics: nil allows every path, an explicit empty
+// list forbids every path, and otherwise the path must match one glob.
+func gitChmodPathWritable(rel string, writablePaths []string) bool {
+	if writablePaths == nil {
+		return true
+	}
+	for _, pattern := range writablePaths {
+		if git.MatchGlob(pattern, rel) {
+			return true
+		}
+	}
+	return false
+}
+
+// pathWithinRoot reports whether resolved stays inside resolvedRoot (both absolute, symlink-free).
+func pathWithinRoot(resolvedRoot, resolved string) bool {
+	rel, err := filepath.Rel(resolvedRoot, resolved)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// correlationKey identifies a non-host tool reservation across PreToolUse and PostToolUse. Only a
+// stable harness ToolCallID may be used: the per-RPC HookCallID differs between the pre and post
+// hooks (hk-pre-* vs hk-post-*), so keying by it would leak inFlightNonHost forever. Empty IDs fall
+// back to the per-tool anonymous counter.
+func correlationKey(toolCallID string) string {
+	if strings.TrimSpace(toolCallID) != "" {
+		return "tc:" + toolCallID
+	}
+	return ""
+}
+
+func formatInterjectionsContext(items []HumanInterjection) string {
+	if len(items) == 0 {
+		return ""
+	}
+	header := "[Human Interjection]"
+	for _, item := range items {
+		if item.Source.EffectiveKind() == CallerKindMCP {
+			header = "[Board Interjection]"
+			break
+		}
+	}
+	var b strings.Builder
+	b.WriteString(header)
+	for _, item := range items {
+		b.WriteString("\n- ")
+		if item.ID != "" {
+			fmt.Fprintf(&b, "(%s) ", item.ID)
+		}
+		b.WriteString(FormatInterjectionForLLM(item))
+		if item.WaitForConfirmation {
+			b.WriteString(" [WAIT_FOR_CONFIRMATION: answer the human and call sofa_pause_for_human]")
+		}
+	}
+	return b.String()
+}
+
+func appendContext(base, extra string) string {
+	if extra == "" {
+		return base
+	}
+	if strings.TrimSpace(base) == "" {
+		return extra
+	}
+	return base + "\n\n" + extra
+}
+
+func gateDenyFailure(reason string) runtime.ToolOutput {
+	return runtime.ToolOutput{
+		ResultType:       runtime.HostToolResultFailure,
+		TextResultForLLM: reason,
+	}
+}
