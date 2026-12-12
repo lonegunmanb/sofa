@@ -33,6 +33,7 @@ import (
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -7143,15 +7144,15 @@ func TestRunActor_NodeOverridesApplyAtDispatchAndSurviveReload(t *testing.T) {
 	planRecBefore := h.nodeCtrl.snapshot(h.runID, "worker.plan")
 	require.Equal(t, 1, planRecBefore.startCalls, "the upstream must dispatch first")
 	require.NotNil(t, planRecBefore.lastReq)
-	assert.Equal(t, "gpt-5", planRecBefore.lastReq.Worker.Model, "an unrelated node must keep the plan model")
+	assert.Equal(t, "gpt-5", decodeWorkerPlan(t, planRecBefore.lastReq.Worker).Model, "an unrelated node must keep the plan model")
 	assert.NotContains(t, planRecBefore.lastReq.RequiredEnvKeys, "ALT_HARNESS_TOKEN")
 	h.completeNode(t, "worker.plan", git.WorkBranchName(h.runID, "worker.plan"), shaW1, nil)
 
 	implRec := h.nodeCtrl.snapshot(h.runID, "worker.impl")
 	require.Equal(t, 1, implRec.startCalls, "the overridden node must dispatch")
 	require.NotNil(t, implRec.lastReq)
-	assert.Equal(t, "gpt-4.1", implRec.lastReq.Worker.Model, "the override must be the effective model")
-	assert.Equal(t, "harness.alt", ctyAddress(t, implRec.lastReq.Worker.Harness),
+	assert.Equal(t, "gpt-4.1", decodeWorkerPlan(t, implRec.lastReq.Worker).Model, "the override must be the effective model")
+	assert.Equal(t, "harness.alt", ctyAddress(t, decodeWorkerPlan(t, implRec.lastReq.Worker).Harness),
 		"the override must be the effective harness")
 	assert.Contains(t, implRec.lastReq.RequiredEnvKeys, "ALT_HARNESS_TOKEN",
 		"a switched harness must pull its credential env refs")
@@ -7476,6 +7477,14 @@ merge "top" {
 	require.NotNil(t, topReq, "merge.top must enqueue upstream serialized_worker.chain")
 	assert.GreaterOrEqual(t, topReq.SourceEpoch, uint64(1),
 		"upstream serialized_worker source must supply positive SourceEpoch (>= 1), not zero CurrentEpoch")
+}
+
+// decodeWorkerPlan decodes the opaque node worker plan carried over the substrate seam.
+func decodeWorkerPlan(t *testing.T, raw json.RawMessage) workerspec.Config {
+	t.Helper()
+	var cfg workerspec.Config
+	require.NoError(t, json.Unmarshal(raw, &cfg))
+	return cfg
 }
 
 // ctyAddress reads the `address` attribute of a plan resource reference value.

@@ -35,14 +35,14 @@ func TestGetState_WorkerSessionConfiguredWithoutQC(t *testing.T) {
 	rig := newTestRig(t, runID, nodeAddr)
 
 	req := baseStartReq(runID, nodeAddr)
-	req.Worker = workerspec.Config{
+	req.Worker = workerPlan(t, workerspec.Config{
 		Model:           "gpt-5",
 		Profile:         "work-profile",
 		ReasoningEffort: "high",
 		ModelProvider:   refVal("model_provider", "openai"),
 		Harness:         refVal("harness", "copilot"),
 		Sandbox:         refVal("sandbox", "work"),
-	}
+	})
 	_, err := rig.actor.StartOrResume(ctx, req)
 	require.NoError(t, err)
 
@@ -66,7 +66,7 @@ func TestGetState_QCSessionInheritsAndOverrides(t *testing.T) {
 	rig := newTestRig(t, runID, nodeAddr)
 
 	req := baseStartReq(runID, nodeAddr)
-	req.Worker = workerspec.Config{
+	req.Worker = workerPlan(t, workerspec.Config{
 		Model:           "gpt-5",
 		Profile:         "work-profile",
 		ReasoningEffort: "high",
@@ -81,7 +81,7 @@ func TestGetState_QCSessionInheritsAndOverrides(t *testing.T) {
 			MaxQCRounds:   4,
 			Criteria:      cty.MapVal(map[string]cty.Value{"quality": cty.StringVal("must pass")}),
 		},
-	}
+	})
 	_, err := rig.actor.StartOrResume(ctx, req)
 	require.NoError(t, err)
 
@@ -104,7 +104,7 @@ func TestGetState_QCSessionExplicitNullProviderClearsInheritance(t *testing.T) {
 	rig := newTestRig(t, runID, nodeAddr)
 
 	req := baseStartReq(runID, nodeAddr)
-	req.Worker = workerspec.Config{
+	req.Worker = workerPlan(t, workerspec.Config{
 		Model:         "gpt-5",
 		ModelProvider: refVal("model_provider", "openai"),
 		Harness:       refVal("harness", "copilot"),
@@ -116,7 +116,7 @@ func TestGetState_QCSessionExplicitNullProviderClearsInheritance(t *testing.T) {
 			MaxQCRounds:      2,
 			Criteria:         cty.MapVal(map[string]cty.Value{"quality": cty.StringVal("must pass")}),
 		},
-	}
+	})
 	_, err := rig.actor.StartOrResume(ctx, req)
 	require.NoError(t, err)
 
@@ -135,12 +135,12 @@ func TestGetState_WorkerBlockReferenceEdgeCases(t *testing.T) {
 	rig := newTestRig(t, runID, nodeAddr)
 
 	req := baseStartReq(runID, nodeAddr)
-	req.Worker = workerspec.Config{
+	req.Worker = workerPlan(t, workerspec.Config{
 		Model:         "gpt-5",
 		ModelProvider: cty.NullVal(cty.EmptyObject),
 		Harness:       cty.StringVal("harness.copilot"),
 		Sandbox:       cty.ObjectVal(map[string]cty.Value{"name": cty.StringVal("work")}),
-	}
+	})
 	_, err := rig.actor.StartOrResume(ctx, req)
 	require.NoError(t, err)
 

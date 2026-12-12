@@ -219,6 +219,8 @@ func TestNodeActor_AsyncRegisterBranchEnforcesProtectedSourcesAndPrefixWithoutUp
 		ReminderScheduler: rig.reminders,
 		SlotRetryInterval: 50 * time.Millisecond,
 		RelayPublisher:    bus,
+		Hooks:             sofahooks.New(),
+		Domain:            sofahooks.New(),
 	})
 	actor.SetID(rig.actorID)
 	actor.SetStateManager(rig.sm)
@@ -226,7 +228,7 @@ func TestNodeActor_AsyncRegisterBranchEnforcesProtectedSourcesAndPrefixWithoutUp
 
 	startReq := baseStartReq(runID, nodeAddr)
 	startReq.RepoURL = repo
-	startReq.ProtectedSources = []git.SourceRef{{URL: repo, Branch: "main"}}
+	startReq.ProtectedSources = []node.SourceRef{{URL: repo, Branch: "main"}}
 	startResp, err := actor.StartOrResume(ctx, startReq)
 	require.NoError(t, err)
 	require.True(t, startResp.Accepted)
@@ -234,7 +236,7 @@ func TestNodeActor_AsyncRegisterBranchEnforcesProtectedSourcesAndPrefixWithoutUp
 
 	live := readLiveNodeState(t, actor)
 	require.Equal(t, uint64(1), live.CurrentEpoch)
-	require.Equal(t, []git.SourceRef{{URL: repo, Branch: "main"}}, readCommittedDispatch(t, rig).ProtectedSources,
+	require.Equal(t, []node.SourceRef{{URL: repo, Branch: "main"}}, readCommittedDispatch(t, rig).ProtectedSources,
 		"the protected sources must be persisted into the dispatch spec")
 
 	// (1) A protected source branch is rejected locally, before any ownership classification.
@@ -358,6 +360,8 @@ func TestNodeActor_AsyncCandidateBindingRegistersExactCandidateKind(t *testing.T
 	require.NoError(t, err)
 	defer bus.Close()
 	actor := node.NewNodeActor(node.Options{
+		Hooks:             sofahooks.New(),
+		Domain:            sofahooks.New(),
 		ConfigResolver:    rig.cfg,
 		SlotManager:       rig.slots,
 		WorkerDispatcher:  rig.workers,
@@ -371,7 +375,7 @@ func TestNodeActor_AsyncCandidateBindingRegistersExactCandidateKind(t *testing.T
 
 	startReq := baseStartReq(runID, nodeAddr)
 	startReq.RepoURL = repo
-	startReq.ProtectedSources = []git.SourceRef{{URL: repo, Branch: "main"}}
+	startReq.ProtectedSources = []node.SourceRef{{URL: repo, Branch: "main"}}
 	startResp, err := actor.StartOrResume(ctx, startReq)
 	require.NoError(t, err)
 	require.True(t, startResp.Accepted)

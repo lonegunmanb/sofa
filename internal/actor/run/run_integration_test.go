@@ -409,6 +409,8 @@ output "final_branch" {
 				return node.NewNodeActor(node.Options{
 					ClientProvider:    cpClientProvider,
 					SlotRetryInterval: 150 * time.Millisecond,
+					Hooks:             sofahooks.New(),
+					Domain:            sofahooks.New(),
 				})
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
@@ -1014,6 +1016,8 @@ func startAfterChainITEnvWithOptions(
 		return node.NewNodeActor(node.Options{
 			ClientProvider:    cpClientProvider,
 			SlotRetryInterval: 150 * time.Millisecond,
+			Hooks:             sofahooks.New(),
+			Domain:            sofahooks.New(),
 		})
 	})
 	cpSvc.RegisterActorImplFactoryContext(func() actor.ServerContext {

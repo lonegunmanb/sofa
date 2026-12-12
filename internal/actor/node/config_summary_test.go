@@ -24,7 +24,7 @@ func configSummaryDispatchReq(t *testing.T) *node.StartOrResumeReq {
 	req.RequiredArch = "linux/amd64"
 	req.SystemPrompt = "system prompt text"
 	req.Prompt = "prompt-secret"
-	req.Worker = workerspec.Config{
+	req.Worker = workerPlan(t, workerspec.Config{
 		Model:               "gpt-5",
 		Profile:             "work-profile",
 		ReasoningEffort:     "high",
@@ -95,7 +95,7 @@ func configSummaryDispatchReq(t *testing.T) *node.StartOrResumeReq {
 			MaxReworks: 2,
 			Artifacts:  []string{"summary"},
 		}},
-	}
+	})
 	req.Sandboxes = map[string]sandboxspec.SandboxConfig{
 		"sandbox.work": {
 			Runtime: "podman",

@@ -20,7 +20,7 @@ func TestNodeActor_ClaimSlotCarriesWorkerTolerationsAndTaskKind(t *testing.T) {
 	rig := newTestRig(t, runID, nodeAddr)
 
 	req := baseStartReq(runID, nodeAddr)
-	req.Worker = workerspec.Config{Tolerations: []string{"zone:canary", "gpu"}}
+	req.Worker = workerPlan(t, workerspec.Config{Tolerations: []string{"zone:canary", "gpu"}})
 	_, err := rig.actor.StartOrResume(context.Background(), req)
 	require.NoError(t, err)
 

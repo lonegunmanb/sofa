@@ -136,7 +136,7 @@ type ledgerRunNotifier struct {
 }
 
 func (n *ledgerRunNotifier) RegisterManagedBranch(_ context.Context, req node.RegisterManagedBranchReq) error {
-	return n.ledger.Register(req.RepoURL, req.Branch, req.BaseSHA, req.Kind, req.NodeAddr, req.Epoch)
+	return n.ledger.Register(req.RepoURL, req.Branch, req.BaseSHA, git.BranchKind(req.Kind), req.NodeAddr, req.Epoch)
 }
 
 func (n *ledgerRunNotifier) NotifyNodeEvent(_ context.Context, ev node.NodeEventNotification) protocol.AckVerdict {
@@ -299,6 +299,8 @@ func TestNodeActorAndRemoteControlPlane_RealDaprPauseAndCrossEpochResume(t *test
 			ClientProvider:    cpClientProvider,
 			RunNotifier:       runNotifier,
 			SlotRetryInterval: 100 * time.Millisecond,
+			Hooks:             sofahooks.New(),
+			Domain:            sofahooks.New(),
 		})
 	})
 	cpSrv := &itHTTPServer{port: cpPort, svc: cpSvc, errCh: make(chan error, 1)}
@@ -484,7 +486,7 @@ func TestNodeActorAndRemoteControlPlane_RealDaprPauseAndCrossEpochResume(t *test
 		Harnesses: map[string]harnessspec.HarnessConfig{
 			"harness.fake": {Name: "fake"},
 		},
-		Worker: workerspec.Config{
+		Worker: workerPlan(t, workerspec.Config{
 			Sandbox: cty.ObjectVal(map[string]cty.Value{
 				"address": cty.StringVal("sandbox.alpine"),
 				"kind":    cty.StringVal("sandbox"),
@@ -499,7 +501,7 @@ func TestNodeActorAndRemoteControlPlane_RealDaprPauseAndCrossEpochResume(t *test
 			SystemPrompt:  cty.StringVal("sys"),
 			Prompt:        cty.StringVal("do work"),
 			WritablePaths: []string{"allowed/**"},
-		},
+		}),
 	})
 	require.NoError(t, err)
 	assert.True(t, startResp.Accepted)
