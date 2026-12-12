@@ -158,16 +158,8 @@ func (a *RunActor) advancePendingPublications(ctx context.Context) {
 		return
 	}
 	for attempt := 0; attempt < 16; attempt++ {
-		a.mu.Lock()
-		st, exists, err := a.loadStateLocked(ctx)
-		if err != nil || !exists {
-			a.mu.Unlock()
-			return
-		}
-		addr, pending := nextPendingPublication(&st)
-		sm := a.GetStateManager()
-		a.mu.Unlock()
-		if pending == nil || sm == nil {
+		st, addr, pending, sm, ok := a.nextPendingPublicationLocked(ctx)
+		if !ok {
 			return
 		}
 
@@ -186,49 +178,72 @@ func (a *RunActor) advancePendingPublications(ctx context.Context) {
 			})
 		}
 
-		a.mu.Lock()
-		cur, ok, loadErr := a.loadStateLocked(ctx)
-		if loadErr != nil || !ok {
-			a.mu.Unlock()
-			return
-		}
-		rec := cur.Nodes[addr]
-		changed := false
-		if rec != nil && rec.PublicationPending != nil &&
-			rec.PublicationPending.CandidateSHA == pending.CandidateSHA {
-			switch {
-			case ferr != nil && errors.Is(ferr, ErrStalePublicationCandidate):
-				if rec.CommitSHA != pending.CandidateSHA {
-					rec.PublicationPending = nil
-					changed = true
-				}
-			case ferr != nil:
-				rec.Status = node.StatusFailed
-				rec.ErrorMessage = fmt.Sprintf("publication: %v", ferr)
-				cur.Status = RunStatusFailed
-				cur.ErrorMessage = fmt.Sprintf("node %s publication: %v", addr, ferr)
-				changed = true
-			case res.Confirmed && res.ConfirmedSHA == pending.CandidateSHA:
-				rec.PublicationConfirmedSHA = res.ConfirmedSHA
-				rec.PublicationMergeReleased = rec.PublicationMergeReleased || res.MergeReleased
-				rec.PublicationDownstreamReleased = rec.PublicationDownstreamReleased || res.DownstreamReleased
-				if rec.PublicationMergeReleased && rec.PublicationDownstreamReleased {
-					rec.PublicationPending = nil
-				}
-				changed = true
-			}
-		}
-		if changed {
-			if saveErr := a.saveStateLocked(ctx, cur); saveErr != nil {
-				a.mu.Unlock()
-				return
-			}
-		}
-		a.mu.Unlock()
-		if ferr != nil || !res.Confirmed {
+		if !a.recordPublicationAttemptLocked(ctx, addr, pending, res, ferr) {
 			return
 		}
 	}
+}
+
+// nextPendingPublicationLocked picks the next durable pending publication and the state manager the
+// controller must be bound to. It takes and releases a.mu itself.
+func (a *RunActor) nextPendingPublicationLocked(ctx context.Context) (persistedRunState, string, *publicationPendingRecord, actor.StateManagerContext, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		return persistedRunState{}, "", nil, nil, false
+	}
+	addr, pending := nextPendingPublication(&st)
+	sm := a.GetStateManager()
+	if pending == nil || sm == nil {
+		return persistedRunState{}, "", nil, nil, false
+	}
+	return st, addr, pending, sm, true
+}
+
+// recordPublicationAttemptLocked folds one attempt outcome into the durable state and reports
+// whether the caller may continue with another pending publication.
+func (a *RunActor) recordPublicationAttemptLocked(ctx context.Context, addr string, pending *publicationPendingRecord, res PublicationResult, ferr error) bool {
+	a.mu.Lock()
+	cur, ok, loadErr := a.loadStateLocked(ctx)
+	if loadErr != nil || !ok {
+		a.mu.Unlock()
+		return false
+	}
+	rec := cur.Nodes[addr]
+	changed := false
+	if rec != nil && rec.PublicationPending != nil &&
+		rec.PublicationPending.CandidateSHA == pending.CandidateSHA {
+		switch {
+		case ferr != nil && errors.Is(ferr, ErrStalePublicationCandidate):
+			if rec.CommitSHA != pending.CandidateSHA {
+				rec.PublicationPending = nil
+				changed = true
+			}
+		case ferr != nil:
+			rec.Status = node.StatusFailed
+			rec.ErrorMessage = fmt.Sprintf("publication: %v", ferr)
+			cur.Status = RunStatusFailed
+			cur.ErrorMessage = fmt.Sprintf("node %s publication: %v", addr, ferr)
+			changed = true
+		case res.Confirmed && res.ConfirmedSHA == pending.CandidateSHA:
+			rec.PublicationConfirmedSHA = res.ConfirmedSHA
+			rec.PublicationMergeReleased = rec.PublicationMergeReleased || res.MergeReleased
+			rec.PublicationDownstreamReleased = rec.PublicationDownstreamReleased || res.DownstreamReleased
+			if rec.PublicationMergeReleased && rec.PublicationDownstreamReleased {
+				rec.PublicationPending = nil
+			}
+			changed = true
+		}
+	}
+	if changed {
+		if saveErr := a.saveStateLocked(ctx, cur); saveErr != nil {
+			a.mu.Unlock()
+			return false
+		}
+	}
+	a.mu.Unlock()
+	return ferr == nil && res.Confirmed
 }
 
 func nextPendingPublication(st *persistedRunState) (string, *publicationPendingRecord) {

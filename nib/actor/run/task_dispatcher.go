@@ -20,7 +20,7 @@ import (
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
-// GitOpKind names one out-of-turn Git operation a node is suspended on. The persisted PendingGitOp
+// GitOpKind names one out-of-turn Git operation a node is suspended on. The persisted PendingGitOpRecord
 // carries it so a callback is fenced against the exact operation it answers.
 type GitOpKind string
 
@@ -493,34 +493,61 @@ func (a *RunActor) dispatchGitTasks(ctx context.Context, tasks []gitTaskAction) 
 }
 
 // OnGitTaskResult folds one dispatched Git outcome into the run state. It is the only writer of
-// PendingGitOp answers and is fenced on (node, kind, token, epoch): a reply that no longer owns the
+// PendingGitOpRecord answers and is fenced on (node, kind, token, epoch): a reply that no longer owns the
 // outstanding operation is acknowledged as stale without mutating anything.
 func (a *RunActor) OnGitTaskResult(ctx context.Context, req *GitTaskResultReq) (*GitTaskResultResp, error) {
 	if req == nil {
 		return &GitTaskResultResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "git task result is nil"}, nil
 	}
-	stale := func(status RunStatus) (*GitTaskResultResp, error) {
-		return &GitTaskResultResp{Accepted: false, IgnoredStale: true, RunStatus: status}, nil
-	}
 
 	a.mu.Lock()
-	st, exists, err := a.loadStateLocked(ctx)
+	st, rec, op, badResp, err := a.loadGitTaskTargetLocked(ctx, req)
 	if err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
-	if !exists {
+	if badResp != nil {
 		a.mu.Unlock()
-		return &GitTaskResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+		return badResp, nil
+	}
+	rec.PendingGitOp = nil
+	if req.ErrorMessage != "" {
+		return a.handleGitTaskError(ctx, st, rec, op, req)
+	}
+
+	a.applyGitTaskSuccessLocked(st, rec, op, req)
+	if err := a.saveStateLocked(ctx, st); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	nodeStatus := rec.Status
+	runStatus := st.Status
+	a.mu.Unlock()
+
+	// The suspension is over: the next turn re-plans the node against the freshly written baseline.
+	a.publishRunProjectionEvent(ctx, st)
+	a.wakeReconcileAsync(ctx, "git_task_done")
+	return &GitTaskResultResp{Accepted: true, RunStatus: runStatus, NodeStatus: nodeStatus}, nil
+}
+
+// loadGitTaskTargetLocked validates the run/node/pending-operation fence. Caller holds a.mu.
+func (a *RunActor) loadGitTaskTargetLocked(ctx context.Context, req *GitTaskResultReq) (persistedRunState, *nodeStateRecord, PendingGitOpRecord, *GitTaskResultResp, error) {
+	stale := func(status RunStatus) *GitTaskResultResp {
+		return &GitTaskResultResp{Accepted: false, IgnoredStale: true, RunStatus: status}
+	}
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return persistedRunState{}, nil, PendingGitOpRecord{}, nil, err
+	}
+	if !exists {
+		return persistedRunState{}, nil, PendingGitOpRecord{}, &GitTaskResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
 	}
 	if isTerminalRunStatus(st.Status) || st.Status == RunStatusDeleted {
-		a.mu.Unlock()
-		return stale(st.Status)
+		return st, nil, PendingGitOpRecord{}, stale(st.Status), nil
 	}
 	rec := st.Nodes[req.NodeAddr]
 	if rec == nil || rec.PendingGitOp == nil {
-		a.mu.Unlock()
-		return stale(st.Status)
+		return st, nil, PendingGitOpRecord{}, stale(st.Status), nil
 	}
 	op := *rec.PendingGitOp
 	// Work promotions are ref-scoped and deliberately outlive a node epoch bump: a rework must not
@@ -530,48 +557,51 @@ func (a *RunActor) OnGitTaskResult(ctx context.Context, req *GitTaskResultReq) (
 		(op.NodeEpoch != rec.CurrentEpoch && !isWorkPromotionKind(op.Kind)) ||
 		(req.Ref != "" && req.Ref != op.Ref) ||
 		(req.BaseSHA != "" && req.BaseSHA != op.BaseSHA) {
-		a.mu.Unlock()
-		return stale(st.Status)
+		return st, nil, PendingGitOpRecord{}, stale(st.Status), nil
 	}
-	rec.PendingGitOp = nil
+	return st, rec, op, nil, nil
+}
 
-	if req.ErrorMessage != "" {
-		if isWorkPromotionKind(req.Kind) {
-			// A failed/lost promotion never fails the run: the ref-scoped record keeps the desired
-			// commit, drops the in-flight flag, and the next pass reconciles and retries.
-			key := workPromotionKey(op.RepoURL, op.Ref)
-			if promo, ok := st.WorkPromotions[key]; ok {
-				promo.InFlightSHA = ""
-				promo.LastError = req.ErrorMessage
-				st.WorkPromotions[key] = promo
-			}
-			if err := a.saveStateLocked(ctx, st); err != nil {
-				a.mu.Unlock()
-				return nil, err
-			}
-			nodeStatus := rec.Status
-			runStatus := st.Status
-			a.mu.Unlock()
-			a.wakeReconcileAsync(ctx, "work_promotion_retry")
-			return &GitTaskResultResp{Accepted: true, RunStatus: runStatus, NodeStatus: nodeStatus}, nil
+// handleGitTaskError records a failed out-of-band Git operation. It unlocks a.mu before publishing.
+func (a *RunActor) handleGitTaskError(ctx context.Context, st persistedRunState, rec *nodeStateRecord, op PendingGitOpRecord, req *GitTaskResultReq) (*GitTaskResultResp, error) {
+	if isWorkPromotionKind(req.Kind) {
+		// A failed/lost promotion never fails the run: the ref-scoped record keeps the desired
+		// commit, drops the in-flight flag, and the next pass reconciles and retries.
+		key := workPromotionKey(op.RepoURL, op.Ref)
+		if promo, ok := st.WorkPromotions[key]; ok {
+			promo.InFlightSHA = ""
+			promo.LastError = req.ErrorMessage
+			st.WorkPromotions[key] = promo
 		}
-		rec.Status = node.StatusFailed
-		rec.ErrorMessage = req.ErrorMessage
-		st.Status = RunStatusFailed
-		st.ErrorMessage = fmt.Sprintf("node %s: %s", rec.CanonicalAddress, req.ErrorMessage)
 		if err := a.saveStateLocked(ctx, st); err != nil {
 			a.mu.Unlock()
 			return nil, err
 		}
 		nodeStatus := rec.Status
+		runStatus := st.Status
 		a.mu.Unlock()
-		a.syncOperatorAndEvents(ctx, st)
-		if a.opts.ReminderScheduler != nil && a.ID() != "" {
-			_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
-		}
-		return &GitTaskResultResp{Accepted: true, RunStatus: st.Status, NodeStatus: nodeStatus}, nil
+		a.wakeReconcileAsync(ctx, "work_promotion_retry")
+		return &GitTaskResultResp{Accepted: true, RunStatus: runStatus, NodeStatus: nodeStatus}, nil
 	}
+	rec.Status = node.StatusFailed
+	rec.ErrorMessage = req.ErrorMessage
+	st.Status = RunStatusFailed
+	st.ErrorMessage = fmt.Sprintf("node %s: %s", rec.CanonicalAddress, req.ErrorMessage)
+	if err := a.saveStateLocked(ctx, st); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	nodeStatus := rec.Status
+	a.mu.Unlock()
+	a.syncOperatorAndEvents(ctx, st)
+	if a.opts.ReminderScheduler != nil && a.ID() != "" {
+		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
+	}
+	return &GitTaskResultResp{Accepted: true, RunStatus: st.Status, NodeStatus: nodeStatus}, nil
+}
 
+// applyGitTaskSuccessLocked folds one successful Git operation into the state.
+func (a *RunActor) applyGitTaskSuccessLocked(st persistedRunState, rec *nodeStateRecord, op PendingGitOpRecord, req *GitTaskResultReq) {
 	switch req.Kind {
 	case GitOpResolveRef:
 		rec.BaseSHA = nonEmptyString(strings.TrimSpace(req.ResolvedSHA), strings.TrimSpace(req.BaseSHA))
@@ -600,18 +630,6 @@ func (a *RunActor) OnGitTaskResult(ctx context.Context, req *GitTaskResultReq) (
 			st.WorkPromotions[key] = promo
 		}
 	}
-	if err := a.saveStateLocked(ctx, st); err != nil {
-		a.mu.Unlock()
-		return nil, err
-	}
-	nodeStatus := rec.Status
-	runStatus := st.Status
-	a.mu.Unlock()
-
-	// The suspension is over: the next turn re-plans the node against the freshly written baseline.
-	a.publishRunProjectionEvent(ctx, st)
-	a.wakeReconcileAsync(ctx, "git_task_done")
-	return &GitTaskResultResp{Accepted: true, RunStatus: runStatus, NodeStatus: nodeStatus}, nil
 }
 
 // executeAfterStepTask claims the step's worker slot and invokes `execute_action` for one chain

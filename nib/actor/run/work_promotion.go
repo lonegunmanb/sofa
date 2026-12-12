@@ -137,113 +137,145 @@ func (a *RunActor) planWorkPromotionsLocked(st *persistedRunState, res *reconcil
 		if rec == nil || rec.Kind != "worker" {
 			continue
 		}
-		// A host whose own work finished keeps RUNNING while its after chain drains; its work
-		// commit must still be promoted so those steps (and downstream consumers) can start.
-		workDone := rec.Status == node.StatusSucceeded ||
-			(rec.Status == node.StatusRunning && rec.AfterChainArmed)
-		if !workDone {
-			continue
-		}
-		desired := strings.TrimSpace(rec.CommitSHA)
-		repoURL := strings.TrimSpace(rec.RepoURL)
-		if desired == "" || repoURL == "" || !gitx.IsValidCommitSHA(desired) {
-			continue
-		}
-		targetRef := workPromotionRef(st, rec)
-		if targetRef == "" || !strings.HasPrefix(canonicalBranchName(targetRef), "sofa/work/") {
-			// Only the managed shared work ref is promoted. An external/merge after-step branch is
-			// already published upstream and must never be rewritten here.
-			continue
-		}
-		key := workPromotionKey(repoURL, targetRef)
-		if st.WorkPromotions == nil {
-			st.WorkPromotions = make(map[string]workPromotionRecord)
-		}
-		promo, ok := st.WorkPromotions[key]
-		if !ok {
-			promo = workPromotionRecord{RepoURL: repoURL, TargetRef: targetRef}
-		}
-		promo.RepoURL = repoURL
-		promo.TargetRef = targetRef
-		if promo.DesiredSHA != desired {
-			promo.DesiredSHA = desired
-			res.mutated = true
-		}
-		if promo.PromotedSHA == desired && promo.InFlightSHA == "" {
-			st.WorkPromotions[key] = promo
-			continue
-		}
-
-		if promo.InFlightSHA != "" {
-			if now.Sub(promo.StartedAt) < gitOpInFlightGrace {
-				st.WorkPromotions[key] = promo
-				continue
-			}
-			// The push callback was lost (crash, timeout, restart). Reconcile the remote tip
-			// against the ledger before any new promotion of this ref may launch.
-			if async {
-				tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
-				if a.queueGitTaskLocked(st, rec, GitOpReconcileWorkPromotion, repoURL, targetRef,
-					promo.InFlightSHA, "", tokenRef, sshKeyRef, res) {
-					promo.StartedAt = now
-					st.WorkPromotions[key] = promo
-					res.mutated = true
-				}
-				continue
-			}
-			// Synchronous mode reconciles inline below (after the lock) through the same action.
-			promo.StartedAt = now
-			st.WorkPromotions[key] = promo
-			res.promotionReconciles = append(res.promotionReconciles, workPromotionReconcileAction{
-				repoURL: repoURL, targetRef: targetRef, inFlightSHA: promo.InFlightSHA,
-			})
-			res.mutated = true
-			continue
-		}
-
-		// Register the shared branch in the Run ledger before the push authorises it. The ledger's
-		// BaseSHA is only the registration *intent*: after a reconciled lost callback the remote tip
-		// is authoritative, so the lease comes from the promotion record, never from a ledger entry
-		// that a previous pass wrote before its push.
-		ledger, err := restoreLedger(st.Ledger)
-		if err != nil {
+		if err := a.planOneWorkPromotionLocked(st, rec, now, async, res); err != nil {
 			return err
 		}
-		expectedOld := strings.TrimSpace(promo.PromotedSHA)
-		epoch := rec.CurrentEpoch
-		if epoch == 0 {
-			epoch = 1
-		}
-		if existing, exists := ledger.Lookup(repoURL, targetRef); exists {
-			if expectedOld == "" {
-				expectedOld = existing.BaseSHA
-			}
-			if epoch <= existing.Epoch {
-				epoch = existing.Epoch + 1
-			}
-		}
-		if err := ledger.Register(repoURL, targetRef, desired, gitx.KindWorkBranch, rec.CanonicalAddress, epoch); err != nil {
-			return fmt.Errorf("register work promotion %q: %w", targetRef, err)
-		}
-		st.Ledger = ledger.Snapshot()
-		promo.InFlightSHA = desired
-		promo.InFlightEpoch = rec.CurrentEpoch
-		promo.StartedAt = now
-		promo.LastError = ""
-		st.WorkPromotions[key] = promo
-		res.mutated = true
-
-		tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
-		if async {
-			a.queueGitTaskLocked(st, rec, GitOpPublishWorkPromotion, repoURL, targetRef, desired,
-				expectedOld, tokenRef, sshKeyRef, res)
-			continue
-		}
-		res.promotions = append(res.promotions, workPromotionAction{
-			repoURL: repoURL, targetRef: targetRef, sha: desired, expectedOldSHA: expectedOld,
-			tokenRef: tokenRef, sshKeyRef: sshKeyRef,
-		})
 	}
+	return nil
+}
+
+// planOneWorkPromotionLocked advances at most one step of a single worker's promotion.
+func (a *RunActor) planOneWorkPromotionLocked(st *persistedRunState, rec *nodeStateRecord, now time.Time, async bool, res *reconcilePlanResult) error {
+	// A host whose own work finished keeps RUNNING while its after chain drains; its work
+	// commit must still be promoted so those steps (and downstream consumers) can start.
+	workDone := rec.Status == node.StatusSucceeded ||
+		(rec.Status == node.StatusRunning && rec.AfterChainArmed)
+	if !workDone {
+		return nil
+	}
+	desired := strings.TrimSpace(rec.CommitSHA)
+	repoURL := strings.TrimSpace(rec.RepoURL)
+	if desired == "" || repoURL == "" || !gitx.IsValidCommitSHA(desired) {
+		return nil
+	}
+	targetRef := workPromotionRef(st, rec)
+	if targetRef == "" || !strings.HasPrefix(canonicalBranchName(targetRef), "sofa/work/") {
+		// Only the managed shared work ref is promoted. An external/merge after-step branch is
+		// already published upstream and must never be rewritten here.
+		return nil
+	}
+	if st.WorkPromotions == nil {
+		st.WorkPromotions = make(map[string]workPromotionRecord)
+	}
+	key := workPromotionKey(repoURL, targetRef)
+	promo, ok := st.WorkPromotions[key]
+	if !ok {
+		promo = workPromotionRecord{RepoURL: repoURL, TargetRef: targetRef}
+	}
+	promo.RepoURL = repoURL
+	promo.TargetRef = targetRef
+	if promo.DesiredSHA != desired {
+		promo.DesiredSHA = desired
+		res.mutated = true
+	}
+	if promo.PromotedSHA == desired && promo.InFlightSHA == "" {
+		st.WorkPromotions[key] = promo
+		return nil
+	}
+	if promo.InFlightSHA != "" {
+		return a.reconcileInFlightPromotionLocked(st, rec, promo, key, repoURL, targetRef, now, async, res)
+	}
+	return a.launchWorkPromotionLocked(st, rec, promo, key, repoURL, targetRef, desired, now, async, res)
+}
+
+// reconcileInFlightPromotionLocked handles a promotion whose push callback has not arrived.
+func (a *RunActor) reconcileInFlightPromotionLocked(
+	st *persistedRunState,
+	rec *nodeStateRecord,
+	promo workPromotionRecord,
+	key, repoURL, targetRef string,
+	now time.Time,
+	async bool,
+	res *reconcilePlanResult,
+) error {
+	if now.Sub(promo.StartedAt) < gitOpInFlightGrace {
+		st.WorkPromotions[key] = promo
+		return nil
+	}
+	// The push callback was lost (crash, timeout, restart). Reconcile the remote tip
+	// against the ledger before any new promotion of this ref may launch.
+	if async {
+		tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
+		if a.queueGitTaskLocked(st, rec, GitOpReconcileWorkPromotion, repoURL, targetRef,
+			promo.InFlightSHA, "", tokenRef, sshKeyRef, res) {
+			promo.StartedAt = now
+			st.WorkPromotions[key] = promo
+			res.mutated = true
+		}
+		return nil
+	}
+	// Synchronous mode reconciles inline below (after the lock) through the same action.
+	promo.StartedAt = now
+	st.WorkPromotions[key] = promo
+	res.promotionReconciles = append(res.promotionReconciles, workPromotionReconcileAction{
+		repoURL: repoURL, targetRef: targetRef, inFlightSHA: promo.InFlightSHA,
+	})
+	res.mutated = true
+	return nil
+}
+
+// launchWorkPromotionLocked registers the shared ref in the ledger and queues the push.
+func (a *RunActor) launchWorkPromotionLocked(
+	st *persistedRunState,
+	rec *nodeStateRecord,
+	promo workPromotionRecord,
+	key, repoURL, targetRef, desired string,
+	now time.Time,
+	async bool,
+	res *reconcilePlanResult,
+) error {
+	// Register the shared branch in the Run ledger before the push authorises it. The ledger's
+	// BaseSHA is only the registration *intent*: after a reconciled lost callback the remote tip
+	// is authoritative, so the lease comes from the promotion record, never from a ledger entry
+	// that a previous pass wrote before its push.
+	ledger, err := restoreLedger(st.Ledger)
+	if err != nil {
+		return err
+	}
+	expectedOld := strings.TrimSpace(promo.PromotedSHA)
+	epoch := rec.CurrentEpoch
+	if epoch == 0 {
+		epoch = 1
+	}
+	if existing, exists := ledger.Lookup(repoURL, targetRef); exists {
+		if expectedOld == "" {
+			expectedOld = existing.BaseSHA
+		}
+		if epoch <= existing.Epoch {
+			epoch = existing.Epoch + 1
+		}
+	}
+	if err := ledger.Register(repoURL, targetRef, desired, gitx.KindWorkBranch, rec.CanonicalAddress, epoch); err != nil {
+		return fmt.Errorf("register work promotion %q: %w", targetRef, err)
+	}
+	st.Ledger = ledger.Snapshot()
+	promo.InFlightSHA = desired
+	promo.InFlightEpoch = rec.CurrentEpoch
+	promo.StartedAt = now
+	promo.LastError = ""
+	st.WorkPromotions[key] = promo
+	res.mutated = true
+
+	tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
+	if async {
+		a.queueGitTaskLocked(st, rec, GitOpPublishWorkPromotion, repoURL, targetRef, desired,
+			expectedOld, tokenRef, sshKeyRef, res)
+		return nil
+	}
+	res.promotions = append(res.promotions, workPromotionAction{
+		repoURL: repoURL, targetRef: targetRef, sha: desired, expectedOldSHA: expectedOld,
+		tokenRef: tokenRef, sshKeyRef: sshKeyRef,
+	})
 	return nil
 }
 

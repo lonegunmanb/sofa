@@ -336,29 +336,9 @@ func (a *RunActor) buildAfterStepRequest(
 	}
 	stepSpec := AfterStepSpec{Index: step.Index, Kind: step.Kind, Address: step.Address}
 	caller := a.callerForHost(rec, hostNode, instance)
-	predecessors, err := predecessorOutputs(rec, step.Index)
+	cfgWire, callerWire, tolerations, err := a.evalAfterStepPayloads(currentPlan, rec, stepSpec, caller, hclCtx)
 	if err != nil {
 		return daemon.ExecuteActionRequest{}, nil, err
-	}
-	tolerations, err := a.runHooks().EvalAfterActionTolerations(context.Background(), EvalAfterStepRequest{
-		EvalCtx: hclCtx, Scope: &EvalScope{Plan: currentPlan}, Step: stepSpec, Caller: caller, Predecessors: predecessors,
-	})
-	if err != nil {
-		return daemon.ExecuteActionRequest{}, nil, fmt.Errorf("run: evaluate tolerations of after step %q: %w", step.Address, err)
-	}
-	cfgVal, err := a.runHooks().EvalAfterStepConfig(context.Background(), EvalAfterStepRequest{
-		EvalCtx: hclCtx, Scope: &EvalScope{Plan: currentPlan}, Step: stepSpec, Caller: caller, Predecessors: predecessors,
-	})
-	if err != nil {
-		return daemon.ExecuteActionRequest{}, nil, err
-	}
-	cfgWire, err := encodeAfterWireValue(cfgVal)
-	if err != nil {
-		return daemon.ExecuteActionRequest{}, nil, fmt.Errorf("run: encode config of after step %q: %w", step.Address, err)
-	}
-	callerWire, err := encodeAfterWireValue(CallerValue(caller))
-	if err != nil {
-		return daemon.ExecuteActionRequest{}, nil, fmt.Errorf("run: encode caller of after step %q: %w", step.Address, err)
 	}
 
 	actionAddr, err := parseActionBlockAddress(step.Address)
@@ -388,27 +368,9 @@ func (a *RunActor) buildAfterStepRequest(
 		Retry:        decodeActionRetryFromPlanConfig(actionNode.Config),
 		BundleDir:    bundleDirForPlan(loaded, currentPlan),
 	}
-
-	if actionAddr.Type == "tool" {
-		toolID := readCtyStringAttr(actionNode.Config, "tool_id")
-		req.ToolID = toolID
-		if currentPlan != nil && toolID != "" {
-			if tool, exists := currentPlan.Tools()[toolID]; exists {
-				req.Tool = tool
-			}
-		}
-		if sandboxVal := getCtyAttr(actionNode.Config, "sandbox"); sandboxVal != cty.NilVal && !sandboxVal.IsNull() && sandboxVal.IsKnown() && sandboxVal.Type().IsObjectType() {
-			req.SandboxAddress = readCtyStringAttr(sandboxVal, "address")
-			cfg, sErr := decodeSandboxFromPlanConfig(sandboxVal)
-			if sErr != nil {
-				return daemon.ExecuteActionRequest{}, nil, sErr
-			}
-			req.Sandbox = cfg
-		}
-		// ImportsDir/WorkspaceDir/SkillDirs stay empty: they are prepared by the node's own
-		// bundle provisioning, which after steps do not run (see research.md R7).
+	if err := fillAfterStepToolRequest(&req, currentPlan, actionNode); err != nil {
+		return daemon.ExecuteActionRequest{}, nil, err
 	}
-
 	if actionAddr.Type == "github_pr" {
 		req.SourceCredentials = collectAfterStepSourceCredentials(st)
 	}
@@ -416,6 +378,67 @@ func (a *RunActor) buildAfterStepRequest(
 	// must be treated as a secret alongside the source credential refs (slice 068).
 	req.SecretKeys = afterStepSecretKeys(req.EnvRefs, req.SourceCredentials)
 	return req, tolerations, nil
+}
+
+// evalAfterStepPayloads evaluates config/caller/tolerations for one chain step.
+func (a *RunActor) evalAfterStepPayloads(
+	currentPlan *plan.Plan,
+	rec *nodeStateRecord,
+	stepSpec AfterStepSpec,
+	caller CallerState,
+	hclCtx *hcl.EvalContext,
+) (daemon.ActionWireValue, daemon.ActionWireValue, []string, error) {
+	predecessors, err := predecessorOutputs(rec, stepSpec.Index)
+	if err != nil {
+		return daemon.ActionWireValue{}, daemon.ActionWireValue{}, nil, err
+	}
+	evalReq := EvalAfterStepRequest{
+		EvalCtx: hclCtx, Scope: &EvalScope{Plan: currentPlan}, Step: stepSpec, Caller: caller, Predecessors: predecessors,
+	}
+	tolerations, err := a.runHooks().EvalAfterActionTolerations(context.Background(), evalReq)
+	if err != nil {
+		return daemon.ActionWireValue{}, daemon.ActionWireValue{}, nil, fmt.Errorf("run: evaluate tolerations of after step %q: %w", stepSpec.Address, err)
+	}
+	cfgVal, err := a.runHooks().EvalAfterStepConfig(context.Background(), evalReq)
+	if err != nil {
+		return daemon.ActionWireValue{}, daemon.ActionWireValue{}, nil, err
+	}
+	cfgWire, err := encodeAfterWireValue(cfgVal)
+	if err != nil {
+		return daemon.ActionWireValue{}, daemon.ActionWireValue{}, nil, fmt.Errorf("run: encode config of after step %q: %w", stepSpec.Address, err)
+	}
+	callerWire, err := encodeAfterWireValue(CallerValue(caller))
+	if err != nil {
+		return daemon.ActionWireValue{}, daemon.ActionWireValue{}, nil, fmt.Errorf("run: encode caller of after step %q: %w", stepSpec.Address, err)
+	}
+	return cfgWire, callerWire, tolerations, nil
+}
+
+// fillAfterStepToolRequest fills the tool/sandbox fields of a `tool` action request.
+func fillAfterStepToolRequest(req *daemon.ExecuteActionRequest, currentPlan *plan.Plan, actionNode plan.NodeSpec) error {
+	if req.Action.Type != "tool" {
+		return nil
+	}
+	toolID := readCtyStringAttr(actionNode.Config, "tool_id")
+	req.ToolID = toolID
+	if currentPlan != nil && toolID != "" {
+		if tool, exists := currentPlan.Tools()[toolID]; exists {
+			req.Tool = tool
+		}
+	}
+	sandboxVal := getCtyAttr(actionNode.Config, "sandbox")
+	if sandboxVal == cty.NilVal || sandboxVal.IsNull() || !sandboxVal.IsKnown() || !sandboxVal.Type().IsObjectType() {
+		return nil
+	}
+	req.SandboxAddress = readCtyStringAttr(sandboxVal, "address")
+	cfg, err := decodeSandboxFromPlanConfig(sandboxVal)
+	if err != nil {
+		return err
+	}
+	req.Sandbox = cfg
+	// ImportsDir/WorkspaceDir/SkillDirs stay empty: they are prepared by the node's own
+	// bundle provisioning, which after steps do not run (see research.md R7).
+	return nil
 }
 
 // afterStepSecretKeys collects the env-ref names/values and source credential refs the worker must
@@ -754,35 +777,13 @@ func (a *RunActor) OnAfterStepResult(ctx context.Context, notice *AfterStepResul
 		a.mu.Unlock()
 		return &OnAfterStepResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
 	}
-	if isTerminalRunStatus(st.Status) || st.Status == RunStatusDeleted {
+	if bad := validateAfterStepNoticeLocked(st, notice); bad != nil {
 		a.mu.Unlock()
-		return &OnAfterStepResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}, nil
-	}
-	// Fencing token leg 1: a delivery for another run must never reach the host lookup, so a
-	// misrouted callback cannot mutate this run even when address/epoch/step all match.
-	if notice.RunID != "" && st.RunID != "" && notice.RunID != st.RunID {
-		a.mu.Unlock()
-		return &OnAfterStepResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}, nil
-	}
-	rec := st.Nodes[notice.HostNodeAddr]
-	if rec == nil {
-		a.mu.Unlock()
-		return &OnAfterStepResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: fmt.Sprintf("host node %q not found", notice.HostNodeAddr), RunStatus: st.Status}, nil
-	}
-	if notice.Epoch > 0 && rec.CurrentEpoch > notice.Epoch {
-		a.mu.Unlock()
-		return &OnAfterStepResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}, nil
-	}
-	if notice.StepIndex < 0 || notice.StepIndex >= len(rec.AfterSteps) {
-		a.mu.Unlock()
-		return &OnAfterStepResultResp{Accepted: false, Duplicate: true, RunStatus: st.Status}, nil
-	}
-	step := &rec.AfterSteps[notice.StepIndex]
-	if step.Status != node.StatusRunning && step.Status != node.StatusQueuedSlot {
-		a.mu.Unlock()
-		return &OnAfterStepResultResp{Accepted: false, Duplicate: true, RunStatus: st.Status}, nil
+		return bad, nil
 	}
 
+	rec := st.Nodes[notice.HostNodeAddr]
+	step := &rec.AfterSteps[notice.StepIndex]
 	prevStatus := st.Status
 	hostPrevStatus := rec.Status
 	hostPrevErr := rec.ErrorMessage
@@ -790,36 +791,85 @@ func (a *RunActor) OnAfterStepResult(ctx context.Context, notice *AfterStepResul
 	// A refused claim parks the step instead of failing it. The park is recorded here rather than
 	// re-planned: re-entering Reconcile from this callback would spin on a tainted pool.
 	if notice.SlotQueued {
-		wasQueued := step.Status == node.StatusQueuedSlot
-		step.Status = node.StatusQueuedSlot
-		step.DispatchInFlight = false
-		step.DispatchStartedAt = time.Time{}
-		step.NextSlotRetryAt = a.opts.Clock().Add(clampAfterSlotRetry(notice.RetryAfter))
-		step.ErrorMessage = notice.RetryReason
-		a.trackAfterSlotLeaseLocked(&st, step.SlotLeaseKey)
-		hostRecCopy := snapshotNodeState(rec)
-		mirrorReq := afterStepsMirrorOf(rec)
-		if err := a.saveStateLocked(ctx, st); err != nil {
-			a.mu.Unlock()
-			return nil, err
-		}
-		a.mu.Unlock()
-		a.recordAfterStepsMirror(ctx, st.RunID, hostRecCopy.CanonicalAddress, mirrorReq)
-		a.publishRunProjectionEvent(ctx, st)
-		if !wasQueued {
-			// Only the transition into QUEUED_SLOT is news; a repeated refusal of the same parked
-			// step must not amplify the node state topic.
-			a.publishNodeStateEvent(ctx, st.RunID, hostRecCopy, hostRecCopy.Status, hostPrevStatus, hostPrevErr, hostRecCopy.ErrorMessage)
-		}
-		return &OnAfterStepResultResp{Accepted: true, RunStatus: st.Status}, nil
+		return a.parkAfterStepSlot(ctx, st, rec, step, notice, hostPrevStatus, hostPrevErr)
 	}
 
-	var hostRecCopy *nodeStateRecord
 	step.DispatchInFlight = false
 	step.DispatchStartedAt = time.Time{}
 	step.NextSlotRetryAt = time.Time{}
 	a.untrackAfterSlotLeaseLocked(&st, step.SlotLeaseKey)
 	step.SlotLeaseKey = ""
+	applyAfterStepOutcome(&st, rec, step, notice)
+
+	if st.Status == RunStatusFailed {
+		return a.failAfterStepResult(ctx, st, rec, hostPrevStatus, hostPrevErr)
+	}
+	return a.settleAfterStepResult(ctx, st, rec, prevStatus, hostPrevStatus, hostPrevErr)
+}
+
+// validateAfterStepNoticeLocked rejects stale, misrouted or duplicate callbacks. Caller holds a.mu.
+func validateAfterStepNoticeLocked(st persistedRunState, notice *AfterStepResultNotification) *OnAfterStepResultResp {
+	if isTerminalRunStatus(st.Status) || st.Status == RunStatusDeleted {
+		return &OnAfterStepResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}
+	}
+	// Fencing token leg 1: a delivery for another run must never reach the host lookup, so a
+	// misrouted callback cannot mutate this run even when address/epoch/step all match.
+	if notice.RunID != "" && st.RunID != "" && notice.RunID != st.RunID {
+		return &OnAfterStepResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}
+	}
+	rec := st.Nodes[notice.HostNodeAddr]
+	if rec == nil {
+		return &OnAfterStepResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: fmt.Sprintf("host node %q not found", notice.HostNodeAddr), RunStatus: st.Status}
+	}
+	if notice.Epoch > 0 && rec.CurrentEpoch > notice.Epoch {
+		return &OnAfterStepResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}
+	}
+	if notice.StepIndex < 0 || notice.StepIndex >= len(rec.AfterSteps) {
+		return &OnAfterStepResultResp{Accepted: false, Duplicate: true, RunStatus: st.Status}
+	}
+	step := &rec.AfterSteps[notice.StepIndex]
+	if step.Status != node.StatusRunning && step.Status != node.StatusQueuedSlot {
+		return &OnAfterStepResultResp{Accepted: false, Duplicate: true, RunStatus: st.Status}
+	}
+	return nil
+}
+
+// parkAfterStepSlot records a refused claim as QUEUED_SLOT, then unlocks and publishes.
+func (a *RunActor) parkAfterStepSlot(
+	ctx context.Context,
+	st persistedRunState,
+	rec *nodeStateRecord,
+	step *AfterStepRecord,
+	notice *AfterStepResultNotification,
+	hostPrevStatus node.NodeStatus,
+	hostPrevErr string,
+) (*OnAfterStepResultResp, error) {
+	wasQueued := step.Status == node.StatusQueuedSlot
+	step.Status = node.StatusQueuedSlot
+	step.DispatchInFlight = false
+	step.DispatchStartedAt = time.Time{}
+	step.NextSlotRetryAt = a.opts.Clock().Add(clampAfterSlotRetry(notice.RetryAfter))
+	step.ErrorMessage = notice.RetryReason
+	a.trackAfterSlotLeaseLocked(&st, step.SlotLeaseKey)
+	hostRecCopy := snapshotNodeState(rec)
+	mirrorReq := afterStepsMirrorOf(rec)
+	if err := a.saveStateLocked(ctx, st); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	a.mu.Unlock()
+	a.recordAfterStepsMirror(ctx, st.RunID, hostRecCopy.CanonicalAddress, mirrorReq)
+	a.publishRunProjectionEvent(ctx, st)
+	if !wasQueued {
+		// Only the transition into QUEUED_SLOT is news; a repeated refusal of the same parked
+		// step must not amplify the node state topic.
+		a.publishNodeStateEvent(ctx, st.RunID, hostRecCopy, hostRecCopy.Status, hostPrevStatus, hostPrevErr, hostRecCopy.ErrorMessage)
+	}
+	return &OnAfterStepResultResp{Accepted: true, RunStatus: st.Status}, nil
+}
+
+// applyAfterStepOutcome folds one succeeded/failed step result into the run state.
+func applyAfterStepOutcome(st *persistedRunState, rec *nodeStateRecord, step *AfterStepRecord, notice *AfterStepResultNotification) {
 	if notice.Succeeded {
 		step.Status = node.StatusSucceeded
 		step.Output = notice.Output
@@ -827,32 +877,36 @@ func (a *RunActor) OnAfterStepResult(ctx context.Context, notice *AfterStepResul
 		step.UpdatedBranch = notice.UpdatedBranch
 		step.UpdatedSHA = notice.UpdatedSHA
 		step.ErrorMessage = ""
-	} else {
-		step.Status = node.StatusFailed
-		step.ErrorMessage = nonEmptyString(notice.ErrorMessage, "after step failed")
-		rec.Status = node.StatusFailed
-		rec.ErrorMessage = fmt.Sprintf("after step %s failed: %s", step.Address, step.ErrorMessage)
-		st.Status = RunStatusFailed
-		st.ErrorMessage = fmt.Sprintf("node %s failed: %s", rec.CanonicalAddress, rec.ErrorMessage)
+		return
 	}
+	step.Status = node.StatusFailed
+	step.ErrorMessage = nonEmptyString(notice.ErrorMessage, "after step failed")
+	rec.Status = node.StatusFailed
+	rec.ErrorMessage = fmt.Sprintf("after step %s failed: %s", step.Address, step.ErrorMessage)
+	st.Status = RunStatusFailed
+	st.ErrorMessage = fmt.Sprintf("node %s failed: %s", rec.CanonicalAddress, rec.ErrorMessage)
+}
 
-	if st.Status == RunStatusFailed {
-		mirrorReq := afterStepsMirrorOf(rec)
-		hostRecCopy = snapshotNodeState(rec)
-		if err := a.saveStateLocked(ctx, st); err != nil {
-			a.mu.Unlock()
-			return nil, err
-		}
+// failAfterStepResult persists a failed chain step, then unlocks and publishes the failure.
+func (a *RunActor) failAfterStepResult(ctx context.Context, st persistedRunState, rec *nodeStateRecord, hostPrevStatus node.NodeStatus, hostPrevErr string) (*OnAfterStepResultResp, error) {
+	mirrorReq := afterStepsMirrorOf(rec)
+	hostRecCopy := snapshotNodeState(rec)
+	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
-		a.recordAfterStepsMirror(ctx, st.RunID, hostRecCopy.CanonicalAddress, mirrorReq)
-		a.syncOperatorAndEvents(ctx, st)
-		a.publishNodeStateEvent(ctx, st.RunID, hostRecCopy, hostRecCopy.Status, hostPrevStatus, hostPrevErr, hostRecCopy.ErrorMessage)
-		if a.opts.ReminderScheduler != nil && a.ID() != "" {
-			_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
-		}
-		return &OnAfterStepResultResp{Accepted: true, RunStatus: st.Status}, nil
+		return nil, err
 	}
+	a.mu.Unlock()
+	a.recordAfterStepsMirror(ctx, st.RunID, hostRecCopy.CanonicalAddress, mirrorReq)
+	a.syncOperatorAndEvents(ctx, st)
+	a.publishNodeStateEvent(ctx, st.RunID, hostRecCopy, hostRecCopy.Status, hostPrevStatus, hostPrevErr, hostRecCopy.ErrorMessage)
+	if a.opts.ReminderScheduler != nil && a.ID() != "" {
+		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
+	}
+	return &OnAfterStepResultResp{Accepted: true, RunStatus: st.Status}, nil
+}
 
+// settleAfterStepResult persists a successful/unfinished step, then unlocks and publishes.
+func (a *RunActor) settleAfterStepResult(ctx context.Context, st persistedRunState, rec *nodeStateRecord, prevStatus RunStatus, hostPrevStatus node.NodeStatus, hostPrevErr string) (*OnAfterStepResultResp, error) {
 	if !hasIncompleteAfterChain(rec) {
 		applyFinalAfterStepOutcome(rec)
 	}
@@ -862,7 +916,7 @@ func (a *RunActor) OnAfterStepResult(ctx context.Context, notice *AfterStepResul
 		st.Status = RunStatusPaused
 	}
 	mirrorReq := afterStepsMirrorOf(rec)
-	hostRecCopy = snapshotNodeState(rec)
+	hostRecCopy := snapshotNodeState(rec)
 	mirrorCanon := hostRecCopy.CanonicalAddress
 	mirrorRunID := st.RunID
 	if err := a.saveStateLocked(ctx, st); err != nil {

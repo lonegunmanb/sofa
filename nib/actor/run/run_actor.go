@@ -912,23 +912,7 @@ func nodeProjectionFingerprint(st *persistedRunState, rec *nodeStateRecord) stri
 	// WorkBranches/Slices are derived from the child instance records (see attachSerializedSlices),
 	// so a slice advance is a change of the host's exposed projection even though the sibling record
 	// is the one that mutated.
-	if st != nil {
-		for _, k := range rec.DynamicKeys {
-			inst := st.Nodes[dynamicInstanceCanon(rec.CanonicalAddress, k)]
-			if inst == nil {
-				b.WriteByte('-')
-				continue
-			}
-			b.WriteString(string(inst.Status))
-			b.WriteByte(':')
-			b.WriteString(inst.WorkBranch)
-			b.WriteByte(':')
-			b.WriteString(inst.CommitSHA)
-			b.WriteByte(':')
-			b.WriteString(inst.BaseSHA)
-			b.WriteByte(',')
-		}
-	}
+	writeDynamicInstanceProjection(&b, st, rec)
 	b.WriteByte('|')
 	b.WriteString(rec.LatestTargetSHA)
 	b.WriteByte('|')
@@ -945,25 +929,59 @@ func nodeProjectionFingerprint(st *persistedRunState, rec *nodeStateRecord) stri
 		b.WriteByte(',')
 	}
 	b.WriteByte('|')
-	keys := make([]string, 0, len(rec.TrapReworkCounts))
-	for k := range rec.TrapReworkCounts {
+	writeSortedCountMap(&b, rec.TrapReworkCounts)
+	b.WriteByte('|')
+	writeSortedMergeTracks(&b, rec.MergeCandidates)
+	b.WriteByte('|')
+	writeSortedStringMap(&b, rec.EnqueuedSources)
+	b.WriteByte('|')
+	writeAfterStepProjection(&b, rec.AfterSteps)
+	return b.String()
+}
+
+func writeDynamicInstanceProjection(b *strings.Builder, st *persistedRunState, rec *nodeStateRecord) {
+	if st == nil {
+		return
+	}
+	for _, k := range rec.DynamicKeys {
+		inst := st.Nodes[dynamicInstanceCanon(rec.CanonicalAddress, k)]
+		if inst == nil {
+			b.WriteByte('-')
+			continue
+		}
+		b.WriteString(string(inst.Status))
+		b.WriteByte(':')
+		b.WriteString(inst.WorkBranch)
+		b.WriteByte(':')
+		b.WriteString(inst.CommitSHA)
+		b.WriteByte(':')
+		b.WriteString(inst.BaseSHA)
+		b.WriteByte(',')
+	}
+}
+
+func writeSortedCountMap(b *strings.Builder, counts map[string]int) {
+	keys := make([]string, 0, len(counts))
+	for k := range counts {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
 		b.WriteString(k)
 		b.WriteByte('=')
-		b.WriteString(strconv.Itoa(rec.TrapReworkCounts[k]))
+		b.WriteString(strconv.Itoa(counts[k]))
 		b.WriteByte(',')
 	}
-	b.WriteByte('|')
-	trackKeys := make([]string, 0, len(rec.MergeCandidates))
-	for k := range rec.MergeCandidates {
-		trackKeys = append(trackKeys, k)
+}
+
+func writeSortedMergeTracks(b *strings.Builder, tracks map[string]MergeCandidateTrack) {
+	keys := make([]string, 0, len(tracks))
+	for k := range tracks {
+		keys = append(keys, k)
 	}
-	sort.Strings(trackKeys)
-	for _, k := range trackKeys {
-		track := rec.MergeCandidates[k]
+	sort.Strings(keys)
+	for _, k := range keys {
+		track := tracks[k]
 		b.WriteString(k)
 		b.WriteByte('=')
 		b.WriteString(strconv.FormatUint(track.SourceEpoch, 10))
@@ -973,20 +991,24 @@ func nodeProjectionFingerprint(st *persistedRunState, rec *nodeStateRecord) stri
 		b.WriteString(track.ReworkBaseSHA)
 		b.WriteByte(',')
 	}
-	b.WriteByte('|')
-	srcKeys := make([]string, 0, len(rec.EnqueuedSources))
-	for k := range rec.EnqueuedSources {
-		srcKeys = append(srcKeys, k)
+}
+
+func writeSortedStringMap(b *strings.Builder, values map[string]string) {
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		keys = append(keys, k)
 	}
-	sort.Strings(srcKeys)
-	for _, k := range srcKeys {
+	sort.Strings(keys)
+	for _, k := range keys {
 		b.WriteString(k)
 		b.WriteByte('=')
-		b.WriteString(rec.EnqueuedSources[k])
+		b.WriteString(values[k])
 		b.WriteByte(',')
 	}
-	b.WriteByte('|')
-	for _, step := range rec.AfterSteps {
+}
+
+func writeAfterStepProjection(b *strings.Builder, steps []AfterStepRecord) {
+	for _, step := range steps {
 		b.WriteString(strconv.Itoa(step.Index))
 		b.WriteByte(':')
 		b.WriteString(string(step.Status))
@@ -998,7 +1020,6 @@ func nodeProjectionFingerprint(st *persistedRunState, rec *nodeStateRecord) stri
 		b.WriteString(step.TrapCardID)
 		b.WriteByte(';')
 	}
-	return b.String()
 }
 
 func snapshotNodeState(rec *nodeStateRecord) *nodeStateRecord {
@@ -1064,144 +1085,29 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 	if req == nil {
 		return nil, errors.New("run: StartRun request is nil")
 	}
-	runID := a.runIDFallback(req.RunID)
-	if runID == "" {
-		return &StartRunResp{
-			Accepted:     false,
-			ErrorCode:    ErrCodeInvalidInput,
-			ErrorMessage: "run_id is required",
-		}, nil
+	runID, planKey, badResp := startRunIdentity(req, a.runIDFallback(req.RunID))
+	if badResp != nil {
+		return badResp, nil
 	}
-	planKey := strings.TrimSpace(req.PlanBlobKey)
-	if planKey == "" {
-		planKey = fmt.Sprintf("runs/%s/plan/plan.sofaplan", runID)
+	if resp, handled, err := a.existingStartRunState(ctx, req, runID); err != nil || handled {
+		return resp, err
 	}
 
-	a.mu.Lock()
-	existing, exists, err := a.loadStateLocked(ctx)
-	a.mu.Unlock()
+	st, loaded, badResp, err := a.initializeRunState(ctx, req, runID, planKey)
 	if err != nil {
 		return nil, err
 	}
-	if exists && existing.Status != "" {
-		if existing.Status == RunStatusDeleting || existing.Status == RunStatusDeleted {
-			return &StartRunResp{
-				Accepted:     false,
-				RunID:        existing.RunID,
-				Status:       existing.Status,
-				ErrorCode:    ErrCodeConflict,
-				ErrorMessage: fmt.Sprintf("cannot start run in state %s", existing.Status),
-			}, nil
-		}
-		// A pre-allocated run_id (upload ticket) is single-use: once its Run is initialized the
-		// RunActor lock is the only authority that can cancel a replay, and it must do so on every
-		// replica without an in-memory used-ticket table.
-		if req.SingleUse && existing.SeedsApplied {
-			return &StartRunResp{
-				Accepted:     false,
-				RunID:        existing.RunID,
-				Status:       existing.Status,
-				ErrorCode:    ErrCodeConflict,
-				ErrorMessage: fmt.Sprintf("run %q was already created by a spent upload ticket", existing.RunID),
-			}, nil
-		}
-		// A previous StartRun may have committed the RUNNING state and then died mid-seed. Resume
-		// the initialization phase instead of accepting a Run that is missing its seeded outcomes.
-		return a.resumeRunInitialization(ctx, existing)
+	if badResp != nil {
+		return badResp, nil
+	}
+	if resp, handled, err := a.installInitialRunState(ctx, req, st, loaded); err != nil || handled {
+		return resp, err
 	}
 
-	loaded, extractDir, err := a.downloadAndExtractArchive(ctx, runID, planKey, req.PlanSHA256)
-	if err != nil {
-		return &StartRunResp{ //nolint:nilerr // StartRun reports input failures in the RPC response
-			Accepted:     false,
-			RunID:        runID,
-			Status:       RunStatusFailed,
-			ErrorCode:    ErrCodeInvalidInput,
-			ErrorMessage: err.Error(),
-		}, nil
-	}
-
-	namespace := normalizeNamespace(req.Namespace)
-	sources, protectedRefs, err := a.resolvePlanSources(ctx, runID, namespace, req.RunOverrides, loaded.Plan)
-	if err != nil {
-		return &StartRunResp{ //nolint:nilerr // StartRun reports input failures in the RPC response
-			Accepted:     false,
-			RunID:        runID,
-			Status:       RunStatusFailed,
-			ErrorCode:    ErrCodeInvalidInput,
-			ErrorMessage: err.Error(),
-		}, nil
-	}
-
-	ledger := gitx.NewLedger(runBranchNamespaces, protectedRefs...)
-	now := a.opts.Clock()
-	st := persistedRunState{
-		RunID:                 runID,
-		Namespace:             namespace,
-		Status:                RunStatusRunning,
-		PlanBlobKey:           planKey,
-		PlanSHA256:            strings.TrimSpace(req.PlanSHA256),
-		BundleExtractDir:      extractDir,
-		RunOverrides:          maps.Clone(req.RunOverrides),
-		RequiredArch:          req.RequiredArch,
-		TargetPlatform:        req.TargetPlatform,
-		MaxGatekeeperReworks:  req.MaxGatekeeperReworks,
-		MaxArtifactReworks:    req.MaxArtifactReworks,
-		StallTimeout:          req.StallTimeout,
-		WatchdogCheckInterval: req.WatchdogCheckInterval,
-		Sources:               sources,
-		Ledger:                ledger.Snapshot(),
-		Nodes:                 make(map[string]*nodeStateRecord),
-		PublishedArtifacts:    make(map[string]artifact.PublishedArtifact),
-		EvaluatedPreserves:    make(map[string]gitx.PreserveRef),
-		Outputs:               make(map[string]EvaluatedOutput),
-		CreatedAt:             now,
-		UpdatedAt:             now,
-		CreatedBy:             req.CreatedBy,
-		MCPLineageDepth:       req.MCPLineageDepth,
-	}
-	seedPlanNodesRecursive(&st, loaded.Plan, "")
-	st.Lineage = cloneDivergeLineage(req.Lineage)
-	if err := applyRunSeeds(&st, req); err != nil {
-		return &StartRunResp{ //nolint:nilerr // StartRun reports input failures in the RPC response
-			Accepted:     false,
-			RunID:        runID,
-			Status:       RunStatusFailed,
-			ErrorCode:    ErrCodeInvalidInput,
-			ErrorMessage: err.Error(),
-		}, nil
-	}
-
-	a.mu.Lock()
-	// Re-check under lock in case StartRun raced with itself.
-	if again, okAgain, lErr := a.loadStateLocked(ctx); lErr == nil && okAgain && again.Status != "" {
-		a.mu.Unlock()
-		if req.SingleUse && again.SeedsApplied {
-			return &StartRunResp{
-				Accepted:     false,
-				RunID:        again.RunID,
-				Status:       again.Status,
-				ErrorCode:    ErrCodeConflict,
-				ErrorMessage: fmt.Sprintf("run %q was already created by a spent upload ticket", again.RunID),
-			}, nil
-		}
-		return a.resumeRunInitialization(ctx, again)
-	}
-	a.cachedArchive = loaded
-	if err := a.saveStateLocked(ctx, st); err != nil {
-		a.mu.Unlock()
-		return nil, err
-	}
-	a.mu.Unlock()
-
-	if err := a.seedReusedNodeActors(ctx, st); err != nil {
-		return nil, err
-	}
-	st, err = a.markSeedsApplied(ctx, st)
+	st, err = a.seedReusedNodeActorsAndMark(ctx, st)
 	if err != nil {
 		return nil, err
 	}
-
 	a.syncOperatorAndEvents(ctx, st)
 	if a.opts.ReminderScheduler != nil && a.ID() != "" {
 		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
@@ -1218,6 +1124,163 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 		ErrorCode:    recResp.ErrorCode,
 		ErrorMessage: recResp.ErrorMessage,
 	}, nil
+}
+
+func startRunIdentity(req *StartRunReq, fallbackRunID string) (string, string, *StartRunResp) {
+	runID := fallbackRunID
+	if runID == "" {
+		return "", "", &StartRunResp{
+			Accepted:     false,
+			ErrorCode:    ErrCodeInvalidInput,
+			ErrorMessage: "run_id is required",
+		}
+	}
+	planKey := strings.TrimSpace(req.PlanBlobKey)
+	if planKey == "" {
+		planKey = fmt.Sprintf("runs/%s/plan/plan.sofaplan", runID)
+	}
+	return runID, planKey, nil
+}
+
+// existingStartRunState accepts or resumes an already initialized Run, or reports that the caller
+// must continue with fresh initialization.
+func (a *RunActor) existingStartRunState(ctx context.Context, req *StartRunReq, runID string) (*StartRunResp, bool, error) {
+	a.mu.Lock()
+	existing, exists, err := a.loadStateLocked(ctx)
+	a.mu.Unlock()
+	if err != nil {
+		return nil, false, err
+	}
+	if !exists || existing.Status == "" {
+		return nil, false, nil
+	}
+	if existing.Status == RunStatusDeleting || existing.Status == RunStatusDeleted {
+		return &StartRunResp{
+			Accepted:     false,
+			RunID:        existing.RunID,
+			Status:       existing.Status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: fmt.Sprintf("cannot start run in state %s", existing.Status),
+		}, true, nil
+	}
+	// A pre-allocated run_id (upload ticket) is single-use: once its Run is initialized the
+	// RunActor lock is the only authority that can cancel a replay, and it must do so on every
+	// replica without an in-memory used-ticket table.
+	if req.SingleUse && existing.SeedsApplied {
+		return spentUploadTicketResp(existing), true, nil
+	}
+	// A previous StartRun may have committed the RUNNING state and then died mid-seed. Resume
+	// the initialization phase instead of accepting a Run that is missing its seeded outcomes.
+	resp, err := a.resumeRunInitialization(ctx, existing)
+	return resp, true, err
+}
+
+func spentUploadTicketResp(st persistedRunState) *StartRunResp {
+	return &StartRunResp{
+		Accepted:     false,
+		RunID:        st.RunID,
+		Status:       st.Status,
+		ErrorCode:    ErrCodeConflict,
+		ErrorMessage: fmt.Sprintf("run %q was already created by a spent upload ticket", st.RunID),
+	}
+}
+
+// initializeRunState downloads the plan archive, resolves sources and builds the fresh Run state.
+func (a *RunActor) initializeRunState(ctx context.Context, req *StartRunReq, runID, planKey string) (persistedRunState, *plan.LoadedArchive, *StartRunResp, error) {
+	loaded, extractDir, err := a.downloadAndExtractArchive(ctx, runID, planKey, req.PlanSHA256)
+	if err != nil {
+		return persistedRunState{}, nil, &StartRunResp{ //nolint:nilerr // StartRun reports input failures in the RPC response
+			Accepted:     false,
+			RunID:        runID,
+			Status:       RunStatusFailed,
+			ErrorCode:    ErrCodeInvalidInput,
+			ErrorMessage: err.Error(),
+		}, nil
+	}
+
+	namespace := normalizeNamespace(req.Namespace)
+	sources, protectedRefs, err := a.resolvePlanSources(ctx, runID, namespace, req.RunOverrides, loaded.Plan)
+	if err != nil {
+		return persistedRunState{}, nil, &StartRunResp{ //nolint:nilerr // StartRun reports input failures in the RPC response
+			Accepted:     false,
+			RunID:        runID,
+			Status:       RunStatusFailed,
+			ErrorCode:    ErrCodeInvalidInput,
+			ErrorMessage: err.Error(),
+		}, nil
+	}
+
+	ledger := gitx.NewLedger(runBranchNamespaces, protectedRefs...)
+	now := a.opts.Clock()
+	st := newPersistedRunState(req, runID, namespace, planKey, extractDir, sources, ledger.Snapshot(), now)
+	seedPlanNodesRecursive(&st, loaded.Plan, "")
+	st.Lineage = cloneDivergeLineage(req.Lineage)
+	if err := applyRunSeeds(&st, req); err != nil {
+		return persistedRunState{}, nil, &StartRunResp{ //nolint:nilerr // StartRun reports input failures in the RPC response
+			Accepted:     false,
+			RunID:        runID,
+			Status:       RunStatusFailed,
+			ErrorCode:    ErrCodeInvalidInput,
+			ErrorMessage: err.Error(),
+		}, nil
+	}
+	return st, loaded, nil, nil
+}
+
+func newPersistedRunState(req *StartRunReq, runID, namespace, planKey, extractDir string, sources map[string]sourceRecord, ledger gitx.LedgerSnapshot, now time.Time) persistedRunState {
+	return persistedRunState{
+		RunID:                 runID,
+		Namespace:             namespace,
+		Status:                RunStatusRunning,
+		PlanBlobKey:           planKey,
+		PlanSHA256:            strings.TrimSpace(req.PlanSHA256),
+		BundleExtractDir:      extractDir,
+		RunOverrides:          maps.Clone(req.RunOverrides),
+		RequiredArch:          req.RequiredArch,
+		TargetPlatform:        req.TargetPlatform,
+		MaxGatekeeperReworks:  req.MaxGatekeeperReworks,
+		MaxArtifactReworks:    req.MaxArtifactReworks,
+		StallTimeout:          req.StallTimeout,
+		WatchdogCheckInterval: req.WatchdogCheckInterval,
+		Sources:               sources,
+		Ledger:                ledger,
+		Nodes:                 make(map[string]*nodeStateRecord),
+		PublishedArtifacts:    make(map[string]artifact.PublishedArtifact),
+		EvaluatedPreserves:    make(map[string]gitx.PreserveRef),
+		Outputs:               make(map[string]EvaluatedOutput),
+		CreatedAt:             now,
+		UpdatedAt:             now,
+		CreatedBy:             req.CreatedBy,
+		MCPLineageDepth:       req.MCPLineageDepth,
+	}
+}
+
+// installInitialRunState persists the freshly built state unless a racing StartRun already won.
+func (a *RunActor) installInitialRunState(ctx context.Context, req *StartRunReq, st persistedRunState, loaded *plan.LoadedArchive) (*StartRunResp, bool, error) {
+	a.mu.Lock()
+	// Re-check under lock in case StartRun raced with itself.
+	if again, okAgain, lErr := a.loadStateLocked(ctx); lErr == nil && okAgain && again.Status != "" {
+		a.mu.Unlock()
+		if req.SingleUse && again.SeedsApplied {
+			return spentUploadTicketResp(again), true, nil
+		}
+		resp, err := a.resumeRunInitialization(ctx, again)
+		return resp, true, err
+	}
+	a.cachedArchive = loaded
+	if err := a.saveStateLocked(ctx, st); err != nil {
+		a.mu.Unlock()
+		return nil, false, err
+	}
+	a.mu.Unlock()
+	return nil, false, nil
+}
+
+func (a *RunActor) seedReusedNodeActorsAndMark(ctx context.Context, st persistedRunState) (persistedRunState, error) {
+	if err := a.seedReusedNodeActors(ctx, st); err != nil {
+		return st, err
+	}
+	return a.markSeedsApplied(ctx, st)
 }
 
 // resumeRunInitialization finishes a StartRun that already committed its RUNNING state but never
@@ -1293,84 +1356,113 @@ func applyRunSeeds(st *persistedRunState, req *StartRunReq) error {
 		return err
 	}
 	storeNodeOverrides(st, req)
-	if len(req.SeededLedgerEntries) > 0 {
-		ledger, err := restoreLedger(st.Ledger)
-		if err != nil {
-			return err
-		}
-		for _, entry := range req.SeededLedgerEntries {
-			// A diverged Run only ever owns refs under its own ID. Registering a parent's ref here
-			// would hand the child the authority to delete that ref on its own cleanup.
-			if err := validateSeededLedgerEntryRun(st.RunID, entry); err != nil {
-				return err
-			}
-			if err := ledger.Register(entry.RepoURL, entry.Branch, entry.BaseSHA, entry.Kind, entry.OwnerNode, entry.Epoch); err != nil {
-				return fmt.Errorf("restore seeded ledger entry %q: %w", entry.Branch, err)
-			}
-		}
-		st.Ledger = ledger.Snapshot()
+	if err := restoreSeededLedger(st, req.SeededLedgerEntries); err != nil {
+		return err
 	}
 	if st.PublishedArtifacts == nil {
 		st.PublishedArtifacts = make(map[string]artifact.PublishedArtifact)
 	}
-	for addr, spec := range req.SeededNodes {
-		canon := strings.TrimSpace(addr)
-		if canon == "" {
-			continue
-		}
-		rec := st.Nodes[canon]
-		if rec == nil {
-			kind := spec.Kind
-			if kind == "" {
-				kind = "worker"
-			}
-			parentCanon, dynamicKey := resolveDynamicParent(canon, st.Nodes)
-			rec = &nodeStateRecord{
-				Address:           canon,
-				CanonicalAddress:  canon,
-				Kind:              kind,
-				ParentDynamicAddr: parentCanon,
-				DynamicKey:        dynamicKey,
-				CurrentEpoch:      1,
-				MergeEpoch:        1,
-			}
-			st.Nodes[canon] = rec
-		}
-		if spec.Kind != "" {
-			rec.Kind = spec.Kind
-		}
-		rec.Status = spec.Status
-		if rec.Status == "" {
-			rec.Status = node.StatusSucceeded
-		}
-		if rec.CurrentEpoch == 0 {
-			rec.CurrentEpoch = 1
-		}
-		rec.BasedSource = spec.BasedSource
-		rec.BaseSHA = spec.BaseSHA
-		rec.RepoURL = spec.RepoURL
-		rec.WorkBranch = spec.WorkBranch
-		if rec.Kind == "worker" && strings.TrimSpace(spec.WorkBranch) != "" && rec.CandidateBranch == "" {
-			// A reused node was seeded from an already-published pair on the shared work ref; it
-			// owns no epoch-scoped candidate, so merge sources must fetch the confirmed work ref.
-			rec.CandidateBranch = spec.WorkBranch
-		}
-		rec.CommitSHA = spec.CommitSHA
-		rec.Result = spec.Result
-		rec.Artifacts = slices.Clone(spec.Artifacts)
-		rec.DynamicExpanded = spec.DynamicExpanded
-		rec.DynamicKeys = slices.Clone(spec.DynamicKeys)
-		rec.DynamicElements = maps.Clone(spec.DynamicElements)
-		rec.ModuleOutputs = maps.Clone(spec.ModuleOutputs)
-		rec.ReusedFrom = cloneReusedNodeOrigin(spec.ReusedFrom)
-		for _, art := range spec.Artifacts {
-			st.PublishedArtifacts[art.ID] = art
-		}
+	if err := applySeededNodes(st, req.SeededNodes); err != nil {
+		return err
 	}
 	for id, art := range req.SeededArtifacts {
 		st.PublishedArtifacts[id] = art
 	}
-	for addr, base := range req.PinnedNodeBases {
+	applyPinnedNodeBases(st, req.PinnedNodeBases)
+	return nil
+}
+
+func restoreSeededLedger(st *persistedRunState, entries []gitx.BranchEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	ledger, err := restoreLedger(st.Ledger)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		// A diverged Run only ever owns refs under its own ID. Registering a parent's ref here
+		// would hand the child the authority to delete that ref on its own cleanup.
+		if err := validateSeededLedgerEntryRun(st.RunID, entry); err != nil {
+			return err
+		}
+		if err := ledger.Register(entry.RepoURL, entry.Branch, entry.BaseSHA, entry.Kind, entry.OwnerNode, entry.Epoch); err != nil {
+			return fmt.Errorf("restore seeded ledger entry %q: %w", entry.Branch, err)
+		}
+	}
+	st.Ledger = ledger.Snapshot()
+	return nil
+}
+
+func applySeededNodes(st *persistedRunState, seeded map[string]SeededNodeSpec) error {
+	for addr, spec := range seeded {
+		canon := strings.TrimSpace(addr)
+		if canon == "" {
+			continue
+		}
+		rec := ensureSeededNodeRecord(st, canon, spec)
+		applySeededNodeSpec(rec, spec)
+		for _, art := range spec.Artifacts {
+			st.PublishedArtifacts[art.ID] = art
+		}
+	}
+	return nil
+}
+
+func ensureSeededNodeRecord(st *persistedRunState, canon string, spec SeededNodeSpec) *nodeStateRecord {
+	if rec := st.Nodes[canon]; rec != nil {
+		return rec
+	}
+	kind := spec.Kind
+	if kind == "" {
+		kind = "worker"
+	}
+	parentCanon, dynamicKey := resolveDynamicParent(canon, st.Nodes)
+	rec := &nodeStateRecord{
+		Address:           canon,
+		CanonicalAddress:  canon,
+		Kind:              kind,
+		ParentDynamicAddr: parentCanon,
+		DynamicKey:        dynamicKey,
+		CurrentEpoch:      1,
+		MergeEpoch:        1,
+	}
+	st.Nodes[canon] = rec
+	return rec
+}
+
+func applySeededNodeSpec(rec *nodeStateRecord, spec SeededNodeSpec) {
+	if spec.Kind != "" {
+		rec.Kind = spec.Kind
+	}
+	rec.Status = spec.Status
+	if rec.Status == "" {
+		rec.Status = node.StatusSucceeded
+	}
+	if rec.CurrentEpoch == 0 {
+		rec.CurrentEpoch = 1
+	}
+	rec.BasedSource = spec.BasedSource
+	rec.BaseSHA = spec.BaseSHA
+	rec.RepoURL = spec.RepoURL
+	rec.WorkBranch = spec.WorkBranch
+	if rec.Kind == "worker" && strings.TrimSpace(spec.WorkBranch) != "" && rec.CandidateBranch == "" {
+		// A reused node was seeded from an already-published pair on the shared work ref; it
+		// owns no epoch-scoped candidate, so merge sources must fetch the confirmed work ref.
+		rec.CandidateBranch = spec.WorkBranch
+	}
+	rec.CommitSHA = spec.CommitSHA
+	rec.Result = spec.Result
+	rec.Artifacts = slices.Clone(spec.Artifacts)
+	rec.DynamicExpanded = spec.DynamicExpanded
+	rec.DynamicKeys = slices.Clone(spec.DynamicKeys)
+	rec.DynamicElements = maps.Clone(spec.DynamicElements)
+	rec.ModuleOutputs = maps.Clone(spec.ModuleOutputs)
+	rec.ReusedFrom = cloneReusedNodeOrigin(spec.ReusedFrom)
+}
+
+func applyPinnedNodeBases(st *persistedRunState, bases map[string]PinnedBaseSpec) {
+	for addr, base := range bases {
 		canon := strings.TrimSpace(addr)
 		if canon == "" {
 			continue
@@ -1385,7 +1477,6 @@ func applyRunSeeds(st *persistedRunState, req *StartRunReq) error {
 		// away from the SHA it was pinned to.
 		rec.BasePairPinned = strings.TrimSpace(base.BaseSHA) != ""
 	}
-	return nil
 }
 
 // ensurePinnedNodeRecord resolves the record a pinned base applies to, initializing an absent
@@ -1603,56 +1694,12 @@ func (a *RunActor) resolvePlanSources(
 			canon := canonicalForNode(n, prefix)
 			switch n.Kind {
 			case "source":
-				urlStr := readCtyStringAttr(n.Config, "url")
-				branch := readCtyStringAttr(n.Config, "branch")
-				name := nodeSimpleName(n)
-				tokenRef := readOptionalCtyStringPtr(n.Config, "token_ref")
-				sshKeyRef := readOptionalCtyStringPtr(n.Config, "ssh_key_ref")
-				auth := nibexecutor.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}
-				var envKeys []string
-				if tokenRef != nil {
-					envKeys = append(envKeys, *tokenRef)
-				}
-				if sshKeyRef != nil {
-					envKeys = append(envKeys, *sshKeyRef)
-				}
-				if len(envKeys) > 0 && a.opts.ConfigManager != nil {
-					resolved, err := a.opts.ConfigManager.ResolveForNode(ctx, &actorcfg.ResolveForNodeReq{
-						RunID:        runID,
-						Namespace:    namespace,
-						RunOverrides: runOverrides,
-						Keys:         envKeys,
-					})
-					if err != nil {
-						return fmt.Errorf("resolve source credentials for %s: %w", canon, err)
-					}
-					if len(resolved.MissingKeys) > 0 {
-						return fmt.Errorf("missing source credentials for %s: %s", canon, strings.Join(resolved.MissingKeys, ", "))
-					}
-					if tokenRef != nil {
-						v := resolved.Values[*tokenRef]
-						auth.TokenRef = &v
-					}
-					if sshKeyRef != nil {
-						v := resolved.Values[*sshKeyRef]
-						auth.SSHKeyRef = &v
-					}
-				}
-				commitSHA, err := a.opts.GitAdapter.ResolveBranchSHA(ctx, urlStr, branch, auth)
+				rec, ref, err := a.resolvePlanSourceNode(ctx, runID, namespace, runOverrides, canon, n)
 				if err != nil {
-					return fmt.Errorf("resolve source %s (%s@%s): %w", canon, urlStr, branch, err)
+					return err
 				}
-				out[canon] = sourceRecord{
-					Address:          n.Address,
-					CanonicalAddress: canon,
-					Name:             name,
-					URL:              urlStr,
-					Branch:           branch,
-					CommitSHA:        commitSHA,
-					TokenRef:         tokenRef,
-					SSHKeyRef:        sshKeyRef,
-				}
-				refs = append(refs, gitx.SourceRef{URL: urlStr, Branch: branch})
+				out[canon] = rec
+				refs = append(refs, ref)
 			case "module":
 				if n.Module != nil && n.Module.Plan != nil {
 					if err := collect(n.Module.Plan, canon); err != nil {
@@ -1667,6 +1714,78 @@ func (a *RunActor) resolvePlanSources(
 		return nil, nil, err
 	}
 	return out, refs, nil
+}
+
+func (a *RunActor) resolvePlanSourceNode(
+	ctx context.Context,
+	runID, namespace string,
+	runOverrides map[string]string,
+	canon string,
+	n plan.NodeSpec,
+) (sourceRecord, gitx.SourceRef, error) {
+	urlStr := readCtyStringAttr(n.Config, "url")
+	branch := readCtyStringAttr(n.Config, "branch")
+	tokenRef := readOptionalCtyStringPtr(n.Config, "token_ref")
+	sshKeyRef := readOptionalCtyStringPtr(n.Config, "ssh_key_ref")
+	auth, err := a.resolveSourceAuth(ctx, runID, namespace, runOverrides, canon, tokenRef, sshKeyRef)
+	if err != nil {
+		return sourceRecord{}, gitx.SourceRef{}, err
+	}
+	commitSHA, err := a.opts.GitAdapter.ResolveBranchSHA(ctx, urlStr, branch, auth)
+	if err != nil {
+		return sourceRecord{}, gitx.SourceRef{}, fmt.Errorf("resolve source %s (%s@%s): %w", canon, urlStr, branch, err)
+	}
+	return sourceRecord{
+		Address:          n.Address,
+		CanonicalAddress: canon,
+		Name:             nodeSimpleName(n),
+		URL:              urlStr,
+		Branch:           branch,
+		CommitSHA:        commitSHA,
+		TokenRef:         tokenRef,
+		SSHKeyRef:        sshKeyRef,
+	}, gitx.SourceRef{URL: urlStr, Branch: branch}, nil
+}
+
+func (a *RunActor) resolveSourceAuth(
+	ctx context.Context,
+	runID, namespace string,
+	runOverrides map[string]string,
+	canon string,
+	tokenRef, sshKeyRef *string,
+) (nibexecutor.AuthConfig, error) {
+	auth := nibexecutor.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}
+	var envKeys []string
+	if tokenRef != nil {
+		envKeys = append(envKeys, *tokenRef)
+	}
+	if sshKeyRef != nil {
+		envKeys = append(envKeys, *sshKeyRef)
+	}
+	if len(envKeys) == 0 || a.opts.ConfigManager == nil {
+		return auth, nil
+	}
+	resolved, err := a.opts.ConfigManager.ResolveForNode(ctx, &actorcfg.ResolveForNodeReq{
+		RunID:        runID,
+		Namespace:    namespace,
+		RunOverrides: runOverrides,
+		Keys:         envKeys,
+	})
+	if err != nil {
+		return nibexecutor.AuthConfig{}, fmt.Errorf("resolve source credentials for %s: %w", canon, err)
+	}
+	if len(resolved.MissingKeys) > 0 {
+		return nibexecutor.AuthConfig{}, fmt.Errorf("missing source credentials for %s: %s", canon, strings.Join(resolved.MissingKeys, ", "))
+	}
+	if tokenRef != nil {
+		v := resolved.Values[*tokenRef]
+		auth.TokenRef = &v
+	}
+	if sshKeyRef != nil {
+		v := resolved.Values[*sshKeyRef]
+		auth.SSHKeyRef = &v
+	}
+	return auth, nil
 }
 
 // dagEdgeKinds lists the only plan kinds that form DAG vertices. Every other kind (sources,
@@ -1941,46 +2060,25 @@ type fallbackAdvanceAction struct {
 }
 
 // Reconcile evaluates the Run DAG non-blockingly and dispatches ready workers & streaming merges.
+// reconcileTotals accumulates the dispatch/enqueue counters of one Reconcile call.
+type reconcileTotals struct {
+	dispatched int
+	enqueued   int
+}
+
+// reconcilePass carries the state and plan of one planning pass.
+type reconcilePass struct {
+	st     persistedRunState
+	loaded *plan.LoadedArchive
+}
+
 func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*ReconcileResp, error) {
-	a.mu.Lock()
-	if a.reconciling {
-		a.reconcileWake = true
-		st, exists, err := a.loadStateLocked(ctx)
-		a.mu.Unlock()
-		if err != nil {
-			return nil, err
-		}
-		if !exists {
-			return &ReconcileResp{RunID: a.runIDFallback(""), ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
-		}
-		return &ReconcileResp{RunID: st.RunID, Status: st.Status}, nil
+	if resp, handled, err := a.enterReconcile(ctx); handled {
+		return resp, err
 	}
-	a.reconciling = true
-	a.reconcileWake = false
-	a.mu.Unlock()
+	defer a.exitReconcile(ctx, req)
 
-	defer func() {
-		a.mu.Lock()
-		a.reconciling = false
-		// A re-entrant call can arrive after the final loop iteration already consumed the wake
-		// flag (e.g. an after-chain callback lands while this pass is unwinding). Dropping that
-		// wake would strand the run in RUNNING forever, so replay the pass once.
-		wake := a.reconcileWake
-		a.reconcileWake = false
-		a.mu.Unlock()
-		if !wake {
-			return
-		}
-		if a.isAsyncMode() {
-			// Async mode never re-enters the turn on its own stack: the wake (or its reminder
-			// fallback) replays the pass so the Dapr turn lock is released first.
-			a.wakeReconcileAsync(context.WithoutCancel(ctx), "reconcile_wake")
-			return
-		}
-		go func() { _, _ = a.Reconcile(context.WithoutCancel(ctx), req) }()
-	}()
-
-	var totalDispatched, totalEnqueued int
+	var totals reconcileTotals
 	var lastSt persistedRunState
 
 	// Drive every durable publication before planning so a restart that lost the
@@ -1992,599 +2090,38 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 	a.releaseStaleAfterSlotLeases(ctx)
 
 	for {
-		a.mu.Lock()
-		st, exists, err := a.loadStateLocked(ctx)
-		a.mu.Unlock()
+		st, resp, err := a.loadReconcileLoopState(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if !exists {
-			return &ReconcileResp{RunID: a.runIDFallback(""), ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+		if resp != nil {
+			return resp, nil
 		}
 		lastSt = st
 
 		if st.Status == RunStatusPaused && st.ResumeQueued {
 			// A ResumeRun that arrived while the run was still PAUSING is applied here, in an owned
-			// reconcile turn: the settle that parked the run and the resume can never interleave, and
-			// the pass continues so the rewound work is dispatched immediately.
-			a.mu.Lock()
-			cur, ok, lErr := a.loadStateLocked(ctx)
-			if lErr != nil {
-				a.mu.Unlock()
-				return nil, lErr
-			}
-			if !ok || cur.Status != RunStatusPaused || !cur.ResumeQueued {
-				a.mu.Unlock()
-				continue
-			}
-			waitingWorkers := a.applyResumeReducerLocked(&cur)
-			if sErr := a.saveStateLocked(ctx, cur); sErr != nil {
-				a.mu.Unlock()
-				return nil, sErr
-			}
-			a.mu.Unlock()
-			a.wakeAnsweredWaitingWorkers(ctx, cur.RunID, waitingWorkers)
-
-			a.mu.Lock()
-			if latest, latestOK, latestErr := a.loadStateLocked(ctx); latestErr == nil && latestOK {
-				cur = latest
-			}
-			a.mu.Unlock()
-			a.syncOperatorAndEvents(ctx, cur)
-			if a.opts.ReminderScheduler != nil && a.ID() != "" {
-				_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
+			// reconcile turn: the settle that parked the run and the resume can never interleave.
+			if err := a.applyQueuedResume(ctx); err != nil {
+				return nil, err
 			}
 			continue
 		}
-
 		if isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused || st.Status == RunStatusDeleting {
-			if a.isAsyncMode() && isTerminalRunStatus(st.Status) {
-				// Async deliveries deliberately skip the teardown on the intake turn, so this
-				// follow-up turn owns it: without this sweep a run that went terminal inside a
-				// reducer would keep a live reconcile/poll reminder forever.
-				a.teardownTerminalReminders(ctx)
-			}
-			return &ReconcileResp{
-				RunID:           st.RunID,
-				Status:          st.Status,
-				DispatchedNodes: totalDispatched,
-				EnqueuedMerges:  totalEnqueued,
-			}, nil
+			return a.haltedReconcileResp(ctx, st, totals), nil
 		}
 
-		// 075b §3.2: NodeActor seeding must finish before the first reconciliation. A Run whose
-		// RUNNING snapshot is persisted but whose seed fan-out never completed (a crash or an RPC
-		// failure during StartRun) must never be planned or dispatched: finish the initialization
-		// phase here so a reminder-driven Reconcile recovers it instead of running with missing
-		// seeded outcomes.
-		if !st.SeedsApplied {
-			seeded, sErr := a.completeSeedingPhase(ctx, st)
-			if sErr != nil {
-				return nil, sErr
-			}
-			st = seeded
-		}
-
-		loaded, archErr := a.ensureArchiveLoaded(ctx, st)
-		if archErr != nil {
-			a.mu.Lock()
-			st, _, _ = a.loadStateLocked(ctx)
-			st.Status = RunStatusFailed
-			st.ErrorMessage = archErr.Error()
-			_ = a.saveStateLocked(ctx, st)
-			a.mu.Unlock()
-			a.syncOperatorAndEvents(ctx, st)
-			return &ReconcileResp{
-				RunID:        st.RunID,
-				Status:       RunStatusFailed,
-				ErrorCode:    ErrCodeInvalidInput,
-				ErrorMessage: archErr.Error(),
-			}, nil
-		}
-
-		a.mu.Lock()
-		st, exists, err = a.loadStateLocked(ctx)
+		it, err := a.runReconcileIteration(ctx, req, st, &totals)
 		if err != nil {
-			a.mu.Unlock()
 			return nil, err
 		}
-		if !exists || isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused || st.Status == RunStatusDeleting {
-			a.mu.Unlock()
-			return &ReconcileResp{RunID: st.RunID, Status: st.Status, DispatchedNodes: totalDispatched, EnqueuedMerges: totalEnqueued}, nil
+		if it.done != nil {
+			return it.done, nil
 		}
-
-		prevStatus := st.Status
-		planResult, err := a.planReconcileActionsLocked(ctx, &st, loaded)
-		if err != nil {
-			st.Status = RunStatusFailed
-			st.ErrorMessage = err.Error()
-			_ = a.saveStateLocked(ctx, st)
-			a.mu.Unlock()
-			a.syncOperatorAndEvents(ctx, st)
-			return &ReconcileResp{RunID: st.RunID, Status: st.Status, ErrorCode: ErrCodeInvalidInput, ErrorMessage: err.Error()}, nil
+		if it.last.RunID != "" {
+			lastSt = it.last
 		}
-
-		if planResult.statusChanged || len(planResult.dispatches) > 0 || len(planResult.enqueues) > 0 ||
-			len(planResult.gitTasks) > 0 || len(planResult.afterDispatches) > 0 ||
-			len(planResult.trapCards) > 0 || len(planResult.trapReminders) > 0 ||
-			len(planResult.trapPolls) > 0 || len(planResult.trapPollReminders) > 0 ||
-			planResult.mutated || planResult.persist {
-			if err := a.saveStateLocked(ctx, st); err != nil {
-				a.mu.Unlock()
-				return nil, err
-			}
-		}
-		a.mu.Unlock()
-
-		// The shared work ref is the promotion barrier: publish (or reconcile) it before any
-		// after-chain trap/action or downstream consumer can observe the epoch's commit.
-		if aErr := a.publishWorkPromotions(ctx, planResult.promotions, planResult.promotionReconciles); aErr != nil {
-			a.mu.Lock()
-			failed := st
-			if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok {
-				cur.Status = RunStatusFailed
-				cur.ErrorMessage = aErr.Error()
-				_ = a.saveStateLocked(ctx, cur)
-				failed = cur
-			}
-			a.mu.Unlock()
-			if a.opts.ReminderScheduler != nil && a.ID() != "" {
-				_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
-			}
-			a.syncOperatorAndEvents(ctx, failed)
-			return &ReconcileResp{
-				RunID:           failed.RunID,
-				Status:          failed.Status,
-				DispatchedNodes: totalDispatched,
-				EnqueuedMerges:  totalEnqueued,
-				ErrorMessage:    failed.ErrorMessage,
-			}, nil
-		}
-		if (len(planResult.promotions) > 0 || len(planResult.promotionReconciles) > 0) && a.publicationEnabled() {
-			a.advancePendingPublications(ctx)
-			a.mu.Lock()
-			a.reconcileWake = true
-			a.mu.Unlock()
-		}
-
-		// A cold Run reconciliation heals every non-terminal merge target before any new work
-		// competes for the same slot. These are cross-actor RPCs and therefore never run inside
-		// the Run lock; a temporary failure is retried by the next reconcile reminder.
-		if a.opts.MergeController != nil && len(planResult.mergeRecoveries) > 0 {
-			reason := "run-reconcile"
-			if req != nil && strings.TrimSpace(req.Reason) != "" {
-				reason = req.Reason
-			}
-			for _, recovery := range planResult.mergeRecoveries {
-				stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-				_, recErr := a.opts.MergeController.Recover(stepCtx, recovery.repoURL, recovery.targetBranch, &mergeapi.RecoverReq{Reason: reason})
-				cancelStep()
-				if recErr != nil {
-					slog.Warn("run: merge cold recovery failed",
-						"run_id", st.RunID,
-						"merge_node", recovery.mergeCanonAddr,
-						"target_branch", recovery.targetBranch,
-						"error", recErr)
-				}
-			}
-		}
-
-		// Queued reservations whose step is gone go back before any new dispatch competes for
-		// capacity; the call is outside the lock because it is a registry RPC.
-		a.releaseAfterSlotLeases(ctx, planResult.afterSlotReleases)
-
-		// Design D9: the PAUSING tick re-sends the cooperative pause (or force-terminates the
-		// stragglers of an expired grace window). Every Node/Merge RPC stays outside a.mu.
-		if tick := planResult.pausingTick; tick.force || len(tick.resendNodes) > 0 {
-			st = a.executePausingTickActions(ctx, st, tick)
-		}
-
-		// The pending Git operations are durable now: hand them to the dispatcher so the slow
-		// remote work happens outside this turn and the callback resumes the node.
-		a.dispatchGitTasks(ctx, planResult.gitTasks)
-
-		if len(planResult.trapCards) > 0 || len(planResult.trapReminders) > 0 ||
-			len(planResult.trapPolls) > 0 || len(planResult.trapPollReminders) > 0 {
-			a.applyTrapSuspensionActions(ctx, st, planResult)
-		}
-
-		if planResult.statusChanged || st.Status != prevStatus {
-			if req != nil && req.Reason == "operator-recovery" {
-				snapshot := st
-				go a.syncOperatorAndEvents(context.Background(), snapshot)
-			} else {
-				a.syncOperatorAndEvents(ctx, st)
-			}
-		} else if planResult.mutated {
-			// The run projection moved (new node state, artifacts) without a status transition.
-			a.publishRunProjectionEvent(ctx, st)
-		}
-		// The graph itself grew: announce every expanded instance so a dashboard that only holds a
-		// node list can reload the run instead of showing a stale DAG.
-		for _, snapshot := range planResult.topology {
-			if req != nil && req.Reason == "operator-recovery" {
-				go a.publishTopologyChangedEvent(context.Background(), st.RunID, snapshot)
-				continue
-			}
-			a.publishTopologyChangedEvent(ctx, st.RunID, snapshot)
-		}
-		if isTerminalRunStatus(st.Status) && a.opts.ReminderScheduler != nil && a.ID() != "" {
-			_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
-			// A run can terminate while other hosts are still armed on a polling trap: sweep
-			// every recorded poll reminder so nothing wakes the finished run.
-			a.sweepTrapPollReminders(ctx)
-		}
-
-		if aErr := a.publishBaseAnchors(ctx, planResult.anchors); aErr != nil {
-			a.mu.Lock()
-			failed := st
-			if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok {
-				cur.Status = RunStatusFailed
-				cur.ErrorMessage = aErr.Error()
-				_ = a.saveStateLocked(ctx, cur)
-				failed = cur
-			}
-			a.mu.Unlock()
-			if a.opts.ReminderScheduler != nil && a.ID() != "" {
-				_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
-			}
-			a.syncOperatorAndEvents(ctx, failed)
-			return &ReconcileResp{
-				RunID:           failed.RunID,
-				Status:          failed.Status,
-				DispatchedNodes: totalDispatched,
-				EnqueuedMerges:  totalEnqueued,
-				ErrorMessage:    failed.ErrorMessage,
-			}, nil
-		}
-
-		dispatchedNow := 0
-		failedRun := false
-		outcomes := a.dispatchNodes(ctx, st.RunID, planResult.dispatches)
-		// The calls ran concurrently, but the write-back is serialized in plan order: every node is
-		// folded into the same persisted state, so a fast neighbour can never be overwritten by a
-		// slow one, and a single failing node never cancels the batch.
-		for i, act := range planResult.dispatches {
-			out := outcomes[i]
-			dErr, resp := out.err, out.resp
-			// The transition snapshot is captured under the lock and published only after it is
-			// released: the event bus must never be called inside the critical section.
-			var changed *nodeStateRecord
-			var changedStatus, changedPriorStatus node.NodeStatus
-			var changedErr, changedPriorErr, changedRunID string
-			a.mu.Lock()
-			cur, ok, lErr := a.loadStateLocked(ctx)
-			if lErr == nil && ok {
-				if rec, exists := cur.Nodes[act.canonAddr]; exists {
-					priorStatus := rec.Status
-					priorErr := rec.ErrorMessage
-					if dErr == nil && resp != nil && resp.Status == node.StatusFailed {
-						rec.Status = node.StatusFailed
-						rec.ErrorMessage = resp.ErrorMessage
-						cur.Status = RunStatusFailed
-						cur.ErrorMessage = fmt.Sprintf("node %s failed: %s", act.canonAddr, rec.ErrorMessage)
-						failedRun = true
-						st = cur
-					} else if dErr != nil || resp == nil || !resp.Accepted {
-						if rec.Status == node.StatusQueuedSlot {
-							rec.Status = node.StatusPending
-						}
-						if dErr != nil {
-							rec.ErrorMessage = dErr.Error()
-						} else if resp != nil && resp.ErrorMessage != "" {
-							rec.ErrorMessage = resp.ErrorMessage
-						}
-					} else {
-						// Monotonic write-back: a node that already reported progress through
-						// OnNodeEvent while the RPC was in flight must never regress.
-						applyDispatchStatusLocked(rec, resp)
-						rec.ErrorMessage = ""
-						dispatchedNow++
-					}
-					_ = a.saveStateLocked(ctx, cur)
-					if priorStatus != rec.Status || priorErr != rec.ErrorMessage {
-						changed = snapshotNodeState(rec)
-						changedStatus = rec.Status
-						changedPriorStatus = priorStatus
-						changedErr = rec.ErrorMessage
-						changedPriorErr = priorErr
-						changedRunID = cur.RunID
-					}
-				}
-			}
-			a.mu.Unlock()
-			if changed != nil {
-				// Publish immediately after the unlock and before the failure early return, so a
-				// terminal dispatch failure is still streamed to the dashboard.
-				a.publishNodeStateEvent(ctx, changedRunID, changed, changedStatus, changedPriorStatus, changedPriorErr, changedErr)
-			}
-			if failedRun {
-				break
-			}
-		}
-		totalDispatched += dispatchedNow
-
-		enqueuedNow := 0
-		for _, enq := range planResult.enqueues {
-			stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-			resp, eErr := a.opts.MergeController.EnqueueCandidate(stepCtx, enq.repoURL, enq.targetBranch, enq.req)
-			cancelStep()
-			// The completion ticket already carries the merged tip, so the reducer never needs a
-			// second cross-actor merge-state round trip on the enqueue path.
-			latestTip := ""
-			if eErr == nil && resp != nil && resp.Ticket.Status == mergeapi.TicketStatusCompleted && !enq.sharedTarget {
-				latestTip = strings.TrimSpace(resp.Ticket.LatestTargetSHA)
-			}
-			var mergeChanged *nodeStateRecord
-			var mergeChangedRunID string
-			var mergePriorStatus node.NodeStatus
-			a.mu.Lock()
-			cur, ok, lErr := a.loadStateLocked(ctx)
-			if lErr == nil && ok {
-				if mRec, exists := cur.Nodes[enq.mergeCanonAddr]; exists {
-					mergePriorStatus = mRec.Status
-					mergePriorErr := mRec.ErrorMessage
-					ensureMergeCandidateTracking(mRec)
-					if eErr != nil || resp == nil || !resp.Accepted {
-						applyMergeTrackTransition(
-							mRec,
-							enq.sourceCanon,
-							enq.sourceEpoch,
-							"",
-							protocol.MergeEvEnqueueRPCFailed,
-							true,
-						)
-						if eErr != nil {
-							mRec.ErrorMessage = eErr.Error()
-						} else if resp != nil && resp.Ticket.ErrorMessage != "" {
-							mRec.ErrorMessage = resp.Ticket.ErrorMessage
-						}
-					} else {
-						ticket := resp.Ticket
-						if ticket.SourceEpoch == 0 {
-							ticket.SourceEpoch = enq.sourceEpoch
-						}
-						currentTrack := lookupMergeTrack(mRec, enq.sourceCanon, enq.sourceEpoch)
-						sameEpoch := currentTrack.SourceEpoch == 0 || enq.sourceEpoch >= currentTrack.SourceEpoch
-						switch mergeEventForTicketStatus(ticket.Status) {
-						case protocol.MergeEvTicketCompleted:
-							progressTip := latestTip
-							if progressTip == "" {
-								progressTip = nonEmptyString(ticket.LatestTargetSHA, ticket.MergedCommitSHA)
-							}
-							applyMergeCompletedLocked(
-								&cur,
-								mRec,
-								enq.sourceCanon,
-								enq.sourceEpoch,
-								ticket.RequestID,
-								progressTip,
-								ticket.MergedCommitSHA,
-								sameEpoch,
-							)
-							enqueuedNow++
-							a.reconcileWake = true
-						case protocol.MergeEvTicketReworkRequired:
-							action, exhausted := applyMergeReworkLocked(
-								&cur,
-								mRec,
-								enq.sourceCanon,
-								enq.sourceEpoch,
-								ticket.RequestID,
-								nonEmptyString(ticket.LatestTargetSHA, latestTip),
-								nonEmptyString(ticket.TargetBranch, enq.targetBranch),
-								nonEmptyString(ticket.ErrorMessage, "merge source requires rework"),
-								lookupMergeMaxReworks(loaded.Plan, enq.mergeCanonAddr),
-								sameEpoch,
-							)
-							if action != nil {
-								planResult.reworkAdvances = append(planResult.reworkAdvances, *action)
-							}
-							if exhausted {
-								failedRun = true
-							}
-						case protocol.MergeEvTicketFailed:
-							failedRun = applyMergeFailedLocked(
-								&cur,
-								mRec,
-								enq.sourceCanon,
-								enq.sourceEpoch,
-								ticket.RequestID,
-								ticket.ErrorMessage,
-								sameEpoch,
-							)
-						case protocol.MergeEvTicketCancelled:
-							applyMergeCancelledLocked(mRec, enq.sourceCanon, enq.sourceEpoch, ticket.RequestID, sameEpoch)
-						default:
-							applyMergeTrackTransition(
-								mRec,
-								enq.sourceCanon,
-								enq.sourceEpoch,
-								ticket.RequestID,
-								protocol.MergeEvTicketActive,
-								true,
-							)
-							enqueuedNow++
-						}
-					}
-					if finalizeMergedTracksLocked(&cur) {
-						a.reconcileWake = true
-					}
-					if merged, seedErr := a.seedAfterChainsLocked(&cur, loaded); seedErr == nil && merged {
-						a.reconcileWake = true
-					}
-					if failedRun {
-						st = cur
-					}
-					_ = a.saveStateLocked(ctx, cur)
-					if mergePriorStatus != mRec.Status || mergePriorErr != mRec.ErrorMessage {
-						mergeChanged = snapshotNodeState(mRec)
-						mergeChangedRunID = cur.RunID
-					}
-				}
-			}
-			a.mu.Unlock()
-			if mergeChanged != nil {
-				// A settled merge candidate can unlock downstream nodes and always moves the merge
-				// host, so the graph is re-announced rather than patched.
-				a.publishTopologyFor(ctx, mergeChangedRunID, topologyReasonMergeCandidateEnqueued, mergeChanged.CurrentEpoch)
-			}
-			if failedRun {
-				break
-			}
-		}
-		if failedRun {
-			a.syncOperatorAndEvents(ctx, st)
-			if a.opts.ReminderScheduler != nil && a.ID() != "" {
-				_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
-			}
-			return &ReconcileResp{
-				RunID:           st.RunID,
-				Status:          st.Status,
-				DispatchedNodes: totalDispatched,
-				EnqueuedMerges:  totalEnqueued + enqueuedNow,
-				ErrorMessage:    st.ErrorMessage,
-			}, nil
-		}
-		totalEnqueued += enqueuedNow
-
-		for _, advance := range planResult.reworkAdvances {
-			if isSerializedMergeSource(&st, advance.sourceCanon) {
-				// The coordinator has no NodeActor: only its publishing slice is advanced, so the
-				// RPC targets the slice while the persistent state still belongs to the run.
-				if a.advanceSerializedMergeRework(ctx, st.RunID, advance.mergeCanonAddr, advance.sourceCanon, advance.targetEpoch) {
-					a.mu.Lock()
-					if cur, ok, loadErr := a.loadStateLocked(ctx); loadErr == nil && ok {
-						lastSt = cur
-					}
-					a.mu.Unlock()
-				}
-				continue
-			}
-			stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-			resp, advanceErr := a.opts.NodeController.AdvanceForRework(stepCtx, st.RunID, advance.sourceCanon, &node.AdvanceForReworkReq{
-				BaseSHA:       advance.baseSHA,
-				BasedSource:   advance.basedSource,
-				Reason:        advance.reason,
-				ExpectedEpoch: advance.targetEpoch,
-			})
-			cancelStep()
-			if advanceErr != nil || resp == nil {
-				continue
-			}
-			a.mu.Lock()
-			cur, ok, loadErr := a.loadStateLocked(ctx)
-			if loadErr == nil && ok && applyMergeSourceEpochAdvancedLocked(&cur, advance.mergeCanonAddr, advance.sourceCanon, advance.targetEpoch, resp.Epoch) {
-				_ = a.saveStateLocked(ctx, cur)
-				a.reconcileWake = true
-				lastSt = cur
-			}
-			a.mu.Unlock()
-		}
-
-		for _, advance := range planResult.fallbackAdvances {
-			for _, cm := range advance.cancelMerges {
-				stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-				_, _ = a.opts.MergeController.CancelByRun(stepCtx, cm.RepoURL, cm.TargetBranch, &cm.Request)
-				cancelStep()
-			}
-			// Every suffix reset is fenced individually: a confirmed reset is pruned from the
-			// persisted guard right away (ResetForRerun bumps the NodeActor epoch, so repeating it
-			// is not harmless) and a failed one stays pending. The caller is advanced only once the
-			// whole list is confirmed, so a transient failure can never lose the rework intent.
-			resetFailures := 0
-			for _, nodeAddr := range advance.resetNodeAddrs {
-				stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-				resp, resetErr := a.opts.NodeController.ResetForRerun(stepCtx, advance.runID, nodeAddr, &node.ResetForRerunReq{
-					ClearBaseSHA: true,
-					Reason:       "upstream fallback cascade",
-				})
-				cancelStep()
-				if resetErr != nil || resp == nil {
-					resetFailures++
-					continue
-				}
-				a.updateNodeEpochFromRPC(ctx, nodeAddr, resp.Epoch, node.StatusPending)
-				a.confirmFallbackReset(ctx, advance.triggerNodeAddr, advance.sourceEpoch, advance.targetNodeAddr, nodeAddr)
-			}
-			if resetFailures > 0 {
-				// The guard stays armed and only the unconfirmed resets are retried later. The retry
-				// must NOT be scheduled through a.reconcileWake: that flag re-runs this very turn, so
-				// a persistently failing NodeActor would spin the actor forever.
-				a.wakeReconcileAsync(ctx, "fallback_reset_retry")
-				continue
-			}
-			if len(advance.cancelMerges) > 0 || len(advance.resetNodeAddrs) > 0 {
-				a.clearFallbackCascadeActions(ctx, advance.triggerNodeAddr, advance.sourceEpoch, advance.targetNodeAddr)
-			}
-
-			a.mu.Lock()
-			cur, ok, loadErr := a.loadStateLocked(ctx)
-			var (
-				baseSHA     string
-				basedSource string
-				runID       string
-			)
-			if loadErr == nil && ok {
-				if targetRec := cur.Nodes[advance.targetNodeAddr]; targetRec != nil {
-					baseSHA = targetRec.BaseSHA
-					basedSource = targetRec.BasedSource
-				}
-				runID = cur.RunID
-			}
-			a.mu.Unlock()
-			if loadErr != nil || runID == "" {
-				continue
-			}
-			stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-			resp, advanceErr := a.opts.NodeController.AdvanceForRework(stepCtx, runID, advance.targetNodeAddr, &node.AdvanceForReworkReq{
-				BaseSHA:       baseSHA,
-				BasedSource:   basedSource,
-				Reason:        advance.reason,
-				ExpectedEpoch: advance.expectedEpoch,
-			})
-			cancelStep()
-			if advanceErr != nil || resp == nil {
-				continue
-			}
-			a.completeFallbackAdvance(
-				ctx,
-				advance.triggerNodeAddr,
-				advance.sourceEpoch,
-				advance.targetNodeAddr,
-				advance.expectedEpoch,
-				resp.Epoch,
-			)
-			a.mu.Lock()
-			a.reconcileWake = true
-			a.mu.Unlock()
-		}
-
-		// After chain steps run outside the actor turn; the callback re-enters Reconcile.
-		for _, act := range planResult.afterDispatches {
-			if a.opts.TaskDispatcher != nil {
-				a.opts.TaskDispatcher.DispatchAfterStep(ctx, AfterStepTaskRequest{
-					RunID:        act.req.RunID,
-					HostNodeAddr: act.hostCanon,
-					Epoch:        act.epoch,
-					StepIndex:    act.stepIndex,
-					Req:          act.req,
-					Tolerations:  act.tolerations,
-				})
-				continue
-			}
-			go a.dispatchAfterStep(ctx, act)
-		}
-
-		a.mu.Lock()
-		latest, latestOK, _ := a.loadStateLocked(ctx)
-		wake := a.reconcileWake || (latestOK && latest.Status == RunStatusRunning && planResult.mutated && len(planResult.dispatches) == 0 && len(planResult.enqueues) == 0)
-		a.reconcileWake = false
-		a.mu.Unlock()
-		if latestOK {
-			lastSt = latest
-		}
-		if !wake {
+		if !it.wake {
 			break
 		}
 	}
@@ -2592,9 +2129,801 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 	return &ReconcileResp{
 		RunID:           lastSt.RunID,
 		Status:          lastSt.Status,
-		DispatchedNodes: totalDispatched,
-		EnqueuedMerges:  totalEnqueued,
+		DispatchedNodes: totals.dispatched,
+		EnqueuedMerges:  totals.enqueued,
 	}, nil
+}
+
+// enterReconcile claims the reconciling flag, absorbing a re-entrant call into a wake.
+func (a *RunActor) enterReconcile(ctx context.Context) (*ReconcileResp, bool, error) {
+	a.mu.Lock()
+	if !a.reconciling {
+		a.reconciling = true
+		a.reconcileWake = false
+		a.mu.Unlock()
+		return nil, false, nil
+	}
+	a.reconcileWake = true
+	st, exists, err := a.loadStateLocked(ctx)
+	a.mu.Unlock()
+	if err != nil {
+		return nil, true, err
+	}
+	if !exists {
+		return &ReconcileResp{RunID: a.runIDFallback(""), ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, true, nil
+	}
+	return &ReconcileResp{RunID: st.RunID, Status: st.Status}, true, nil
+}
+
+// exitReconcile releases the reconciling flag and replays a wake that arrived too late.
+func (a *RunActor) exitReconcile(ctx context.Context, req *ReconcileReq) {
+	a.mu.Lock()
+	a.reconciling = false
+	// A re-entrant call can arrive after the final loop iteration already consumed the wake
+	// flag (e.g. an after-chain callback lands while this pass is unwinding). Dropping that
+	// wake would strand the run in RUNNING forever, so replay the pass once.
+	wake := a.reconcileWake
+	a.reconcileWake = false
+	a.mu.Unlock()
+	if !wake {
+		return
+	}
+	if a.isAsyncMode() {
+		// Async mode never re-enters the turn on its own stack: the wake (or its reminder
+		// fallback) replays the pass so the Dapr turn lock is released first.
+		a.wakeReconcileAsync(context.WithoutCancel(ctx), "reconcile_wake")
+		return
+	}
+	go func() { _, _ = a.Reconcile(context.WithoutCancel(ctx), req) }()
+}
+
+// reconcileIteration is the outcome of one planning+execution pass.
+type reconcileIteration struct {
+	last persistedRunState
+	done *ReconcileResp
+	wake bool
+}
+
+// runReconcileIteration plans and executes one pass of the reconcile loop.
+func (a *RunActor) runReconcileIteration(ctx context.Context, req *ReconcileReq, st persistedRunState, totals *reconcileTotals) (reconcileIteration, error) {
+	pass, resp, err := a.prepareReconcilePass(ctx, st)
+	if err != nil {
+		return reconcileIteration{}, err
+	}
+	if resp != nil {
+		return reconcileIteration{done: resp}, nil
+	}
+	st, resp, err = a.reloadReconcileState(ctx, *totals)
+	if err != nil {
+		return reconcileIteration{}, err
+	}
+	if resp != nil {
+		return reconcileIteration{done: resp}, nil
+	}
+
+	prevStatus := st.Status
+	planResult, resp, err := a.planReconcilePassLocked(ctx, &st, pass.loaded, *totals)
+	if err != nil {
+		return reconcileIteration{}, err
+	}
+	if resp != nil {
+		return reconcileIteration{done: resp}, nil
+	}
+	state := &reconcilePassState{req: req, st: st, prevStatus: prevStatus, loaded: pass.loaded, plan: planResult, totals: *totals}
+
+	if resp, err := a.publishReconcilePromotions(ctx, state); err != nil || resp != nil {
+		return reconcileIteration{done: resp}, err
+	}
+	a.recoverMergeTargets(ctx, req, state.st, planResult)
+	a.releaseAfterSlotLeases(ctx, planResult.afterSlotReleases)
+	if tick := planResult.pausingTick; tick.force || len(tick.resendNodes) > 0 {
+		state.st = a.executePausingTickActions(ctx, state.st, tick)
+	}
+	a.dispatchReconcileSideEffects(ctx, state.st, planResult)
+	a.publishReconcileProjections(ctx, req, state.st, state.prevStatus, planResult)
+	if resp, err := a.publishReconcileAnchors(ctx, state, *totals); err != nil || resp != nil {
+		return reconcileIteration{done: resp}, err
+	}
+
+	dispatched, failed := a.applyReconcileDispatches(ctx, state.st.RunID, &state.st, planResult)
+	totals.dispatched += dispatched
+	// Base always enters the enqueue phase, even after a terminal dispatch failure: it runs the
+	// first enqueue iteration and only then stops. Preserve that observable RPC ordering.
+	enqueued, enqFailed := a.applyReconcileEnqueues(ctx, &state.st, state.loaded, &planResult, failed)
+	totals.enqueued += enqueued
+	if enqFailed {
+		failed = true
+	}
+	if failed {
+		return reconcileIteration{last: state.st, done: a.failReconcileDispatch(ctx, state.st, *totals)}, nil
+	}
+
+	last := a.applyReconcileReworkAdvances(ctx, &state.st, planResult)
+	a.applyReconcileFallbackAdvances(ctx, planResult)
+	a.dispatchAfterChainSteps(ctx, planResult)
+	latest, wake := a.reconcileLoopShouldContinue(ctx, planResult)
+	if latest.RunID != "" {
+		last = latest
+	}
+	return reconcileIteration{last: last, wake: wake}, nil
+}
+
+// loadReconcileLoopState loads the run snapshot that drives one loop iteration.
+func (a *RunActor) loadReconcileLoopState(ctx context.Context) (persistedRunState, *ReconcileResp, error) {
+	a.mu.Lock()
+	st, exists, err := a.loadStateLocked(ctx)
+	a.mu.Unlock()
+	if err != nil {
+		return st, nil, err
+	}
+	if !exists {
+		return st, &ReconcileResp{RunID: a.runIDFallback(""), ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	return st, nil, nil
+}
+
+// applyQueuedResume applies a ResumeRun that arrived while the run was still PAUSING.
+func (a *RunActor) applyQueuedResume(ctx context.Context) error {
+	a.mu.Lock()
+	cur, ok, lErr := a.loadStateLocked(ctx)
+	if lErr != nil {
+		a.mu.Unlock()
+		return lErr
+	}
+	if !ok || cur.Status != RunStatusPaused || !cur.ResumeQueued {
+		a.mu.Unlock()
+		return nil
+	}
+	waitingWorkers := a.applyResumeReducerLocked(&cur)
+	if sErr := a.saveStateLocked(ctx, cur); sErr != nil {
+		a.mu.Unlock()
+		return sErr
+	}
+	a.mu.Unlock()
+	a.wakeAnsweredWaitingWorkers(ctx, cur.RunID, waitingWorkers)
+
+	a.mu.Lock()
+	if latest, latestOK, latestErr := a.loadStateLocked(ctx); latestErr == nil && latestOK {
+		cur = latest
+	}
+	a.mu.Unlock()
+	a.syncOperatorAndEvents(ctx, cur)
+	if a.opts.ReminderScheduler != nil && a.ID() != "" {
+		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
+	}
+	return nil
+}
+
+// haltedReconcileResp renders the early return of a paused, deleting or terminal run.
+func (a *RunActor) haltedReconcileResp(ctx context.Context, st persistedRunState, totals reconcileTotals) *ReconcileResp {
+	if a.isAsyncMode() && isTerminalRunStatus(st.Status) {
+		// Async deliveries deliberately skip the teardown on the intake turn, so this
+		// follow-up turn owns it: without this sweep a run that went terminal inside a
+		// reducer would keep a live reconcile/poll reminder forever.
+		a.teardownTerminalReminders(ctx)
+	}
+	return &ReconcileResp{
+		RunID:           st.RunID,
+		Status:          st.Status,
+		DispatchedNodes: totals.dispatched,
+		EnqueuedMerges:  totals.enqueued,
+	}
+}
+
+// prepareReconcilePass finishes seeding and loads the plan archive before planning.
+func (a *RunActor) prepareReconcilePass(ctx context.Context, st persistedRunState) (reconcilePass, *ReconcileResp, error) {
+	// 075b §3.2: NodeActor seeding must finish before the first reconciliation. A Run whose
+	// RUNNING snapshot is persisted but whose seed fan-out never completed (a crash or an RPC
+	// failure during StartRun) must never be planned or dispatched: finish the initialization
+	// phase here so a reminder-driven Reconcile recovers it instead of running with missing
+	// seeded outcomes.
+	if !st.SeedsApplied {
+		seeded, sErr := a.completeSeedingPhase(ctx, st)
+		if sErr != nil {
+			return reconcilePass{}, nil, sErr
+		}
+		st = seeded
+	}
+	loaded, archErr := a.ensureArchiveLoaded(ctx, st)
+	if archErr != nil {
+		return reconcilePass{}, a.failReconcileArchive(ctx, archErr), nil
+	}
+	return reconcilePass{st: st, loaded: loaded}, nil, nil
+}
+
+// failReconcileArchive latches a run whose plan archive cannot be loaded.
+func (a *RunActor) failReconcileArchive(ctx context.Context, archErr error) *ReconcileResp {
+	a.mu.Lock()
+	st, _, _ := a.loadStateLocked(ctx)
+	st.Status = RunStatusFailed
+	st.ErrorMessage = archErr.Error()
+	_ = a.saveStateLocked(ctx, st)
+	a.mu.Unlock()
+	a.syncOperatorAndEvents(ctx, st)
+	return &ReconcileResp{
+		RunID:        st.RunID,
+		Status:       RunStatusFailed,
+		ErrorCode:    ErrCodeInvalidInput,
+		ErrorMessage: archErr.Error(),
+	}
+}
+
+// reloadReconcileState reloads the run after the archive load and re-checks for a halt. It returns
+// with a.mu held on the planning path.
+func (a *RunActor) reloadReconcileState(ctx context.Context, totals reconcileTotals) (persistedRunState, *ReconcileResp, error) {
+	a.mu.Lock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return st, nil, err
+	}
+	if !exists || isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused || st.Status == RunStatusDeleting {
+		a.mu.Unlock()
+		return st, &ReconcileResp{
+			RunID:           st.RunID,
+			Status:          st.Status,
+			DispatchedNodes: totals.dispatched,
+			EnqueuedMerges:  totals.enqueued,
+		}, nil
+	}
+	return st, nil, nil
+}
+
+// planReconcilePassLocked plans and persists the pass. It releases a.mu on every path.
+func (a *RunActor) planReconcilePassLocked(ctx context.Context, st *persistedRunState, loaded *plan.LoadedArchive, totals reconcileTotals) (reconcilePlanResult, *ReconcileResp, error) {
+	planResult, err := a.planReconcileActionsLocked(ctx, st, loaded)
+	if err != nil {
+		st.Status = RunStatusFailed
+		st.ErrorMessage = err.Error()
+		_ = a.saveStateLocked(ctx, *st)
+		a.mu.Unlock()
+		a.syncOperatorAndEvents(ctx, *st)
+		return planResult, &ReconcileResp{RunID: st.RunID, Status: st.Status, ErrorCode: ErrCodeInvalidInput, ErrorMessage: err.Error()}, nil //nolint:nilerr // planning failures are reported in the RPC response
+	}
+	if reconcilePlanNeedsSave(&planResult) {
+		if err := a.saveStateLocked(ctx, *st); err != nil {
+			a.mu.Unlock()
+			return planResult, nil, err
+		}
+	}
+	a.mu.Unlock()
+	return planResult, nil, nil
+}
+
+// reconcilePlanNeedsSave reports whether the planning pass moved persisted state.
+func reconcilePlanNeedsSave(r *reconcilePlanResult) bool {
+	return r.statusChanged || len(r.dispatches) > 0 || len(r.enqueues) > 0 ||
+		len(r.gitTasks) > 0 || len(r.afterDispatches) > 0 ||
+		len(r.trapCards) > 0 || len(r.trapReminders) > 0 ||
+		len(r.trapPolls) > 0 || len(r.trapPollReminders) > 0 ||
+		r.mutated || r.persist
+}
+
+// reconcilePassState carries one planning pass across the outside-the-lock phases.
+type reconcilePassState struct {
+	req        *ReconcileReq
+	st         persistedRunState
+	prevStatus RunStatus
+	loaded     *plan.LoadedArchive
+	plan       reconcilePlanResult
+	totals     reconcileTotals
+}
+
+// publishReconcilePromotions publishes the shared work refs before any gated consumer dispatches.
+func (a *RunActor) publishReconcilePromotions(ctx context.Context, p *reconcilePassState) (*ReconcileResp, error) {
+	// The shared work ref is the promotion barrier: publish (or reconcile) it before any
+	// after-chain trap/action or downstream consumer can observe the epoch's commit.
+	if aErr := a.publishWorkPromotions(ctx, p.plan.promotions, p.plan.promotionReconciles); aErr != nil {
+		return a.failReconcileRun(ctx, p.st, aErr, p.totals), nil
+	}
+	if (len(p.plan.promotions) > 0 || len(p.plan.promotionReconciles) > 0) && a.publicationEnabled() {
+		a.advancePendingPublications(ctx)
+		a.mu.Lock()
+		a.reconcileWake = true
+		a.mu.Unlock()
+	}
+	return nil, nil
+}
+
+// failReconcileRun latches a run that failed outside a planning pass.
+func (a *RunActor) failReconcileRun(ctx context.Context, st persistedRunState, runErr error, totals reconcileTotals) *ReconcileResp {
+	a.mu.Lock()
+	failed := st
+	if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok {
+		cur.Status = RunStatusFailed
+		cur.ErrorMessage = runErr.Error()
+		_ = a.saveStateLocked(ctx, cur)
+		failed = cur
+	}
+	a.mu.Unlock()
+	if a.opts.ReminderScheduler != nil && a.ID() != "" {
+		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
+	}
+	a.syncOperatorAndEvents(ctx, failed)
+	return &ReconcileResp{
+		RunID:           failed.RunID,
+		Status:          failed.Status,
+		DispatchedNodes: totals.dispatched,
+		EnqueuedMerges:  totals.enqueued,
+		ErrorMessage:    failed.ErrorMessage,
+	}
+}
+
+// failReconcileDispatch renders the early return after a failed dispatch/enqueue batch.
+func (a *RunActor) failReconcileDispatch(ctx context.Context, st persistedRunState, totals reconcileTotals) *ReconcileResp {
+	a.syncOperatorAndEvents(ctx, st)
+	if a.opts.ReminderScheduler != nil && a.ID() != "" {
+		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
+	}
+	return &ReconcileResp{
+		RunID:           st.RunID,
+		Status:          st.Status,
+		DispatchedNodes: totals.dispatched,
+		EnqueuedMerges:  totals.enqueued,
+		ErrorMessage:    st.ErrorMessage,
+	}
+}
+
+// recoverMergeTargets heals every non-terminal merge target before new work competes for a slot.
+func (a *RunActor) recoverMergeTargets(ctx context.Context, req *ReconcileReq, st persistedRunState, plan reconcilePlanResult) {
+	if a.opts.MergeController == nil || len(plan.mergeRecoveries) == 0 {
+		return
+	}
+	reason := "run-reconcile"
+	if req != nil && strings.TrimSpace(req.Reason) != "" {
+		reason = req.Reason
+	}
+	for _, recovery := range plan.mergeRecoveries {
+		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		_, recErr := a.opts.MergeController.Recover(stepCtx, recovery.repoURL, recovery.targetBranch, &mergeapi.RecoverReq{Reason: reason})
+		cancelStep()
+		if recErr != nil {
+			slog.Warn("run: merge cold recovery failed",
+				"run_id", st.RunID,
+				"merge_node", recovery.mergeCanonAddr,
+				"target_branch", recovery.targetBranch,
+				"error", recErr)
+		}
+	}
+}
+
+// dispatchReconcileSideEffects hands off out-of-turn Git work and trap suspension actions.
+func (a *RunActor) dispatchReconcileSideEffects(ctx context.Context, st persistedRunState, plan reconcilePlanResult) {
+	// The pending Git operations are durable now: hand them to the dispatcher so the slow
+	// remote work happens outside this turn and the callback resumes the node.
+	a.dispatchGitTasks(ctx, plan.gitTasks)
+	if len(plan.trapCards) > 0 || len(plan.trapReminders) > 0 ||
+		len(plan.trapPolls) > 0 || len(plan.trapPollReminders) > 0 {
+		a.applyTrapSuspensionActions(ctx, st, plan)
+	}
+}
+
+// publishReconcileProjections streams status, projection and topology changes of the pass.
+func (a *RunActor) publishReconcileProjections(ctx context.Context, req *ReconcileReq, st persistedRunState, prevStatus RunStatus, plan reconcilePlanResult) {
+	if plan.statusChanged || st.Status != prevStatus {
+		if req != nil && req.Reason == "operator-recovery" {
+			snapshot := st
+			go a.syncOperatorAndEvents(context.Background(), snapshot)
+		} else {
+			a.syncOperatorAndEvents(ctx, st)
+		}
+	} else if plan.mutated {
+		// The run projection moved (new node state, artifacts) without a status transition.
+		a.publishRunProjectionEvent(ctx, st)
+	}
+	// The graph itself grew: announce every expanded instance so a dashboard that only holds a
+	// node list can reload the run instead of showing a stale DAG.
+	for _, snapshot := range plan.topology {
+		if req != nil && req.Reason == "operator-recovery" {
+			go a.publishTopologyChangedEvent(context.Background(), st.RunID, snapshot)
+			continue
+		}
+		a.publishTopologyChangedEvent(ctx, st.RunID, snapshot)
+	}
+	if isTerminalRunStatus(st.Status) && a.opts.ReminderScheduler != nil && a.ID() != "" {
+		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
+		// A run can terminate while other hosts are still armed on a polling trap: sweep
+		// every recorded poll reminder so nothing wakes the finished run.
+		a.sweepTrapPollReminders(ctx)
+	}
+}
+
+// publishReconcileAnchors registers the base-branch anchors of this pass.
+func (a *RunActor) publishReconcileAnchors(ctx context.Context, p *reconcilePassState, totals reconcileTotals) (*ReconcileResp, error) {
+	if aErr := a.publishBaseAnchors(ctx, p.plan.anchors); aErr != nil {
+		return a.failReconcileRun(ctx, p.st, aErr, totals), nil
+	}
+	return nil, nil
+}
+
+// dispatchFoldResult captures the state change folded back from one dispatch RPC.
+type dispatchFoldResult struct {
+	changed     *nodeStateRecord
+	priorStatus node.NodeStatus
+	priorErr    string
+	dispatched  bool
+	failedRun   bool
+}
+
+// foldDispatchOutcomeLocked folds one StartOrResume result into the persisted run.
+func foldDispatchOutcomeLocked(cur *persistedRunState, act dispatchNodeAction, out dispatchCallOutcome) dispatchFoldResult {
+	rec, exists := cur.Nodes[act.canonAddr]
+	if !exists {
+		return dispatchFoldResult{}
+	}
+	res := dispatchFoldResult{priorStatus: rec.Status, priorErr: rec.ErrorMessage}
+	switch {
+	case out.err == nil && out.resp != nil && out.resp.Status == node.StatusFailed:
+		rec.Status = node.StatusFailed
+		rec.ErrorMessage = out.resp.ErrorMessage
+		cur.Status = RunStatusFailed
+		cur.ErrorMessage = fmt.Sprintf("node %s failed: %s", act.canonAddr, rec.ErrorMessage)
+		res.failedRun = true
+	case out.err != nil || out.resp == nil || !out.resp.Accepted:
+		if rec.Status == node.StatusQueuedSlot {
+			rec.Status = node.StatusPending
+		}
+		if out.err != nil {
+			rec.ErrorMessage = out.err.Error()
+		} else if out.resp != nil && out.resp.ErrorMessage != "" {
+			rec.ErrorMessage = out.resp.ErrorMessage
+		}
+	default:
+		// Monotonic write-back: a node that already reported progress through OnNodeEvent
+		// while the RPC was in flight must never regress.
+		applyDispatchStatusLocked(rec, out.resp)
+		rec.ErrorMessage = ""
+		res.dispatched = true
+	}
+	if res.priorStatus != rec.Status || res.priorErr != rec.ErrorMessage {
+		res.changed = snapshotNodeState(rec)
+	}
+	return res
+}
+
+// applyReconcileDispatches fans out the pass' dispatches and folds the results in plan order.
+func (a *RunActor) applyReconcileDispatches(ctx context.Context, runID string, st *persistedRunState, plan reconcilePlanResult) (int, bool) {
+	dispatchedNow := 0
+	outcomes := a.dispatchNodes(ctx, runID, plan.dispatches)
+	// The calls ran concurrently, but the write-back is serialized in plan order: every node is
+	// folded into the same persisted state, so a fast neighbour can never be overwritten by a
+	// slow one, and a single failing node never cancels the batch.
+	for i, act := range plan.dispatches {
+		var res dispatchFoldResult
+		var cur persistedRunState
+		a.mu.Lock()
+		loaded, ok, lErr := a.loadStateLocked(ctx)
+		if lErr == nil && ok {
+			cur = loaded
+			res = foldDispatchOutcomeLocked(&cur, act, outcomes[i])
+			if res.failedRun {
+				*st = cur
+			}
+			_ = a.saveStateLocked(ctx, cur)
+		}
+		a.mu.Unlock()
+		if res.changed != nil {
+			// Publish immediately after the unlock and before the failure early return, so a
+			// terminal dispatch failure is still streamed to the dashboard.
+			a.publishNodeStateEvent(ctx, cur.RunID, res.changed, res.changed.Status, res.priorStatus, res.priorErr, res.changed.ErrorMessage)
+		}
+		if res.dispatched {
+			dispatchedNow++
+		}
+		if res.failedRun {
+			return dispatchedNow, true
+		}
+	}
+	return dispatchedNow, false
+}
+
+// applyReconcileEnqueues submits every queued merge candidate and folds the tickets back.
+// When stopAfterFirst is set (a dispatch already failed the run), it mirrors base by running
+// exactly one enqueue iteration before returning.
+func (a *RunActor) applyReconcileEnqueues(ctx context.Context, st *persistedRunState, loaded *plan.LoadedArchive, plan *reconcilePlanResult, stopAfterFirst bool) (int, bool) {
+	enqueuedNow := 0
+	for _, enq := range plan.enqueues {
+		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		resp, eErr := a.opts.MergeController.EnqueueCandidate(stepCtx, enq.repoURL, enq.targetBranch, enq.req)
+		cancelStep()
+		// The completion ticket already carries the merged tip, so the reducer never needs a
+		// second cross-actor merge-state round trip on the enqueue path.
+		latestTip := ""
+		if eErr == nil && resp != nil && resp.Ticket.Status == mergeapi.TicketStatusCompleted && !enq.sharedTarget {
+			latestTip = strings.TrimSpace(resp.Ticket.LatestTargetSHA)
+		}
+		var changed *nodeStateRecord
+		var changedRunID string
+		var failed bool
+		a.mu.Lock()
+		cur, ok, lErr := a.loadStateLocked(ctx)
+		if lErr == nil && ok {
+			_, mergeHostExists := cur.Nodes[enq.mergeCanonAddr]
+			var enqueuedOne int
+			changed, enqueuedOne, failed = a.foldMergeEnqueueLocked(&cur, enq, resp, eErr, latestTip, loaded, plan)
+			changedRunID = cur.RunID
+			enqueuedNow += enqueuedOne
+			if mergeHostExists && (failed || stopAfterFirst) {
+				*st = cur
+			}
+			_ = a.saveStateLocked(ctx, cur)
+		}
+		a.mu.Unlock()
+		if changed != nil {
+			// A settled merge candidate can unlock downstream nodes and always moves the merge
+			// host, so the graph is re-announced rather than patched.
+			a.publishTopologyFor(ctx, changedRunID, topologyReasonMergeCandidateEnqueued, changed.CurrentEpoch)
+		}
+		if failed || stopAfterFirst {
+			return enqueuedNow, failed
+		}
+	}
+	return enqueuedNow, false
+}
+
+// foldMergeEnqueueLocked folds one EnqueueCandidate response into its merge host record.
+func (a *RunActor) foldMergeEnqueueLocked(cur *persistedRunState, enq enqueueMergeAction, resp *mergeapi.EnqueueCandidateResp, eErr error, latestTip string, loaded *plan.LoadedArchive, plan *reconcilePlanResult) (*nodeStateRecord, int, bool) {
+	mRec, exists := cur.Nodes[enq.mergeCanonAddr]
+	if !exists {
+		return nil, 0, false
+	}
+	priorStatus := mRec.Status
+	priorErr := mRec.ErrorMessage
+	ensureMergeCandidateTracking(mRec)
+	enqueued, failed := 0, false
+	if eErr != nil || resp == nil || !resp.Accepted {
+		applyMergeTrackTransition(
+			mRec,
+			enq.sourceCanon,
+			enq.sourceEpoch,
+			"",
+			protocol.MergeEvEnqueueRPCFailed,
+			true,
+		)
+		if eErr != nil {
+			mRec.ErrorMessage = eErr.Error()
+		} else if resp != nil && resp.Ticket.ErrorMessage != "" {
+			mRec.ErrorMessage = resp.Ticket.ErrorMessage
+		}
+	} else {
+		enqueued, failed = a.applyMergeEnqueueTicketLocked(cur, mRec, enq, resp.Ticket, latestTip, loaded, plan)
+	}
+	if finalizeMergedTracksLocked(cur) {
+		a.reconcileWake = true
+	}
+	if merged, seedErr := a.seedAfterChainsLocked(cur, loaded); seedErr == nil && merged {
+		a.reconcileWake = true
+	}
+	var changed *nodeStateRecord
+	if priorStatus != mRec.Status || priorErr != mRec.ErrorMessage {
+		changed = snapshotNodeState(mRec)
+	}
+	return changed, enqueued, failed
+}
+
+// applyMergeEnqueueTicketLocked applies one accepted merge candidate ticket to its host.
+func (a *RunActor) applyMergeEnqueueTicketLocked(cur *persistedRunState, mRec *nodeStateRecord, enq enqueueMergeAction, ticket mergeapi.CandidateTicket, latestTip string, loaded *plan.LoadedArchive, plan *reconcilePlanResult) (int, bool) {
+	if ticket.SourceEpoch == 0 {
+		ticket.SourceEpoch = enq.sourceEpoch
+	}
+	currentTrack := lookupMergeTrack(mRec, enq.sourceCanon, enq.sourceEpoch)
+	sameEpoch := currentTrack.SourceEpoch == 0 || enq.sourceEpoch >= currentTrack.SourceEpoch
+	switch mergeEventForTicketStatus(ticket.Status) {
+	case protocol.MergeEvTicketCompleted:
+		progressTip := latestTip
+		if progressTip == "" {
+			progressTip = nonEmptyString(ticket.LatestTargetSHA, ticket.MergedCommitSHA)
+		}
+		applyMergeCompletedLocked(
+			cur,
+			mRec,
+			enq.sourceCanon,
+			enq.sourceEpoch,
+			ticket.RequestID,
+			progressTip,
+			ticket.MergedCommitSHA,
+			sameEpoch,
+		)
+		a.reconcileWake = true
+		return 1, false
+	case protocol.MergeEvTicketReworkRequired:
+		action, exhausted := applyMergeReworkLocked(
+			cur,
+			mRec,
+			enq.sourceCanon,
+			enq.sourceEpoch,
+			ticket.RequestID,
+			nonEmptyString(ticket.LatestTargetSHA, latestTip),
+			nonEmptyString(ticket.TargetBranch, enq.targetBranch),
+			nonEmptyString(ticket.ErrorMessage, "merge source requires rework"),
+			lookupMergeMaxReworks(loaded.Plan, enq.mergeCanonAddr),
+			sameEpoch,
+		)
+		if action != nil {
+			plan.reworkAdvances = append(plan.reworkAdvances, *action)
+		}
+		return 0, exhausted
+	case protocol.MergeEvTicketFailed:
+		return 0, applyMergeFailedLocked(
+			cur,
+			mRec,
+			enq.sourceCanon,
+			enq.sourceEpoch,
+			ticket.RequestID,
+			ticket.ErrorMessage,
+			sameEpoch,
+		)
+	case protocol.MergeEvTicketCancelled:
+		applyMergeCancelledLocked(mRec, enq.sourceCanon, enq.sourceEpoch, ticket.RequestID, sameEpoch)
+		return 0, false
+	default:
+		applyMergeTrackTransition(
+			mRec,
+			enq.sourceCanon,
+			enq.sourceEpoch,
+			ticket.RequestID,
+			protocol.MergeEvTicketActive,
+			true,
+		)
+		return 1, false
+	}
+}
+
+// applyReconcileReworkAdvances advances every merge source that requires rework.
+func (a *RunActor) applyReconcileReworkAdvances(ctx context.Context, st *persistedRunState, plan reconcilePlanResult) persistedRunState {
+	last := *st
+	for _, advance := range plan.reworkAdvances {
+		if isSerializedMergeSource(st, advance.sourceCanon) {
+			// The coordinator has no NodeActor: only its publishing slice is advanced, so the
+			// RPC targets the slice while the persistent state still belongs to the run.
+			if a.advanceSerializedMergeRework(ctx, st.RunID, advance.mergeCanonAddr, advance.sourceCanon, advance.targetEpoch) {
+				a.mu.Lock()
+				if cur, ok, loadErr := a.loadStateLocked(ctx); loadErr == nil && ok {
+					last = cur
+				}
+				a.mu.Unlock()
+			}
+			continue
+		}
+		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		resp, advanceErr := a.opts.NodeController.AdvanceForRework(stepCtx, st.RunID, advance.sourceCanon, &node.AdvanceForReworkReq{
+			BaseSHA:       advance.baseSHA,
+			BasedSource:   advance.basedSource,
+			Reason:        advance.reason,
+			ExpectedEpoch: advance.targetEpoch,
+		})
+		cancelStep()
+		if advanceErr != nil || resp == nil {
+			continue
+		}
+		a.mu.Lock()
+		if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok && applyMergeSourceEpochAdvancedLocked(&cur, advance.mergeCanonAddr, advance.sourceCanon, advance.targetEpoch, resp.Epoch) {
+			_ = a.saveStateLocked(ctx, cur)
+			a.reconcileWake = true
+			last = cur
+		}
+		a.mu.Unlock()
+	}
+	return last
+}
+
+// applyReconcileFallbackAdvances replays every armed fallback advance.
+func (a *RunActor) applyReconcileFallbackAdvances(ctx context.Context, plan reconcilePlanResult) {
+	for _, advance := range plan.fallbackAdvances {
+		a.applyFallbackAdvance(ctx, advance)
+	}
+}
+
+// applyFallbackAdvance cancels, resets and advances one fallback cascade.
+func (a *RunActor) applyFallbackAdvance(ctx context.Context, advance fallbackAdvanceAction) {
+	for _, cm := range advance.cancelMerges {
+		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		_, _ = a.opts.MergeController.CancelByRun(stepCtx, cm.RepoURL, cm.TargetBranch, &cm.Request)
+		cancelStep()
+	}
+	if a.resetFallbackNodes(ctx, advance) > 0 {
+		// The guard stays armed and only the unconfirmed resets are retried later. The retry
+		// must NOT be scheduled through a.reconcileWake: that flag re-runs this very turn, so
+		// a persistently failing NodeActor would spin the actor forever.
+		a.wakeReconcileAsync(ctx, "fallback_reset_retry")
+		return
+	}
+	if len(advance.cancelMerges) > 0 || len(advance.resetNodeAddrs) > 0 {
+		a.clearFallbackCascadeActions(ctx, advance.triggerNodeAddr, advance.sourceEpoch, advance.targetNodeAddr)
+	}
+	a.advanceFallbackTarget(ctx, advance)
+}
+
+// resetFallbackNodes resets every suffix node of one fallback cascade, returning the failures.
+// Every suffix reset is fenced individually: a confirmed reset is pruned from the persisted guard
+// right away (ResetForRerun bumps the NodeActor epoch, so repeating it is not harmless) and a failed
+// one stays pending.
+func (a *RunActor) resetFallbackNodes(ctx context.Context, advance fallbackAdvanceAction) int {
+	resetFailures := 0
+	for _, nodeAddr := range advance.resetNodeAddrs {
+		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		resp, resetErr := a.opts.NodeController.ResetForRerun(stepCtx, advance.runID, nodeAddr, &node.ResetForRerunReq{
+			ClearBaseSHA: true,
+			Reason:       "upstream fallback cascade",
+		})
+		cancelStep()
+		if resetErr != nil || resp == nil {
+			resetFailures++
+			continue
+		}
+		a.updateNodeEpochFromRPC(ctx, nodeAddr, resp.Epoch, node.StatusPending)
+		a.confirmFallbackReset(ctx, advance.triggerNodeAddr, advance.sourceEpoch, advance.targetNodeAddr, nodeAddr)
+	}
+	return resetFailures
+}
+
+// advanceFallbackTarget sends the final AdvanceForRework once every reset is confirmed.
+func (a *RunActor) advanceFallbackTarget(ctx context.Context, advance fallbackAdvanceAction) {
+	a.mu.Lock()
+	cur, ok, loadErr := a.loadStateLocked(ctx)
+	var baseSHA, basedSource, runID string
+	if loadErr == nil && ok {
+		if targetRec := cur.Nodes[advance.targetNodeAddr]; targetRec != nil {
+			baseSHA = targetRec.BaseSHA
+			basedSource = targetRec.BasedSource
+		}
+		runID = cur.RunID
+	}
+	a.mu.Unlock()
+	if loadErr != nil || runID == "" {
+		return
+	}
+	stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+	resp, advanceErr := a.opts.NodeController.AdvanceForRework(stepCtx, runID, advance.targetNodeAddr, &node.AdvanceForReworkReq{
+		BaseSHA:       baseSHA,
+		BasedSource:   basedSource,
+		Reason:        advance.reason,
+		ExpectedEpoch: advance.expectedEpoch,
+	})
+	cancelStep()
+	if advanceErr != nil || resp == nil {
+		return
+	}
+	a.completeFallbackAdvance(
+		ctx,
+		advance.triggerNodeAddr,
+		advance.sourceEpoch,
+		advance.targetNodeAddr,
+		advance.expectedEpoch,
+		resp.Epoch,
+	)
+	a.mu.Lock()
+	a.reconcileWake = true
+	a.mu.Unlock()
+}
+
+// dispatchAfterChainSteps hands every planned after step to its out-of-turn dispatcher.
+func (a *RunActor) dispatchAfterChainSteps(ctx context.Context, plan reconcilePlanResult) {
+	// After chain steps run outside the actor turn; the callback re-enters Reconcile.
+	for _, act := range plan.afterDispatches {
+		if a.opts.TaskDispatcher != nil {
+			a.opts.TaskDispatcher.DispatchAfterStep(ctx, AfterStepTaskRequest{
+				RunID:        act.req.RunID,
+				HostNodeAddr: act.hostCanon,
+				Epoch:        act.epoch,
+				StepIndex:    act.stepIndex,
+				Req:          act.req,
+				Tolerations:  act.tolerations,
+			})
+			continue
+		}
+		go a.dispatchAfterStep(ctx, act)
+	}
+}
+
+// reconcileLoopShouldContinue decides whether another planning pass is required.
+func (a *RunActor) reconcileLoopShouldContinue(ctx context.Context, plan reconcilePlanResult) (persistedRunState, bool) {
+	a.mu.Lock()
+	latest, latestOK, _ := a.loadStateLocked(ctx)
+	wake := a.reconcileWake || (latestOK && latest.Status == RunStatusRunning && plan.mutated && len(plan.dispatches) == 0 && len(plan.enqueues) == 0)
+	a.reconcileWake = false
+	a.mu.Unlock()
+	return latest, wake
 }
 
 // dispatchNodes fans the pass' StartOrResume calls out concurrently, bounded by
@@ -2768,54 +3097,7 @@ func (a *RunActor) planReconcileActionsLocked(
 
 	// Check for PAUSING -> PAUSED before scheduling any new work.
 	if st.ManualPaused || st.Status == RunStatusPausing {
-		if finalizeMergedTracksLocked(st) {
-			res.mutated = true
-		}
-		if seeded, err := a.seedAfterChainsLocked(st, loaded); err != nil {
-			return res, err
-		} else if seeded {
-			res.mutated = true
-		}
-		res.reworkAdvances = collectMergeReworkAdvanceLocked(st)
-		if len(res.reworkAdvances) > 0 {
-			res.mutated = true
-		}
-		if allDAGNodesSucceeded(st) {
-			evalCtx, err := a.buildScopeEvalContext(st, rootPlan, nil, "")
-			if err != nil {
-				return res, err
-			}
-			outputs, err := a.evaluatePlanOutputsMap(rootPlan, evalCtx)
-			if err != nil {
-				return res, err
-			}
-			st.Outputs = outputs
-			st.Status = RunStatusSucceeded
-			st.ErrorMessage = ""
-			res.mutated = true
-			res.statusChanged = true
-			return res, nil
-		}
-		if !hasInFlightExecution(st) && st.Status != RunStatusPaused {
-			st.Status = RunStatusPaused
-			res.mutated = true
-			res.statusChanged = true
-		}
-		if st.Status == RunStatusPausing {
-			// Design D9: the reconcile reminder is the only clock. Re-ask every in-flight worker on
-			// each tick, or force-terminate the stragglers once the pause grace window expired.
-			res.pausingTick = a.pausingTickActionsLocked(st)
-			if res.pausingTick.force {
-				res.mutated = true
-				res.statusChanged = true
-			}
-		}
-		if st.Status == RunStatusPaused && st.ResumeQueued {
-			// The settle observed inside this very pass hands the run over to the queued resume, so
-			// the caller replays the loop instead of returning a PAUSED the operator already undid.
-			a.reconcileWake = true
-		}
-		return res, nil
+		return a.planPausedReconcileLocked(ctx, st, loaded, rootPlan, res)
 	}
 
 	if err := a.reconcilePlanScopeLocked(ctx, st, loaded, rootPlan, nil, "", nil, &res); err != nil {
@@ -2842,20 +3124,86 @@ func (a *RunActor) planReconcileActionsLocked(
 	if a.evaluatePreservesRecursive(st, rootPlan, nil, "", evalCtx) {
 		res.mutated = true
 	}
+	if done, err := a.completeRunIfSucceeded(st, rootPlan, evalCtx, &res); err != nil {
+		return res, err
+	} else if done {
+		return res, nil
+	}
+	updateWaitingHumanStatusLocked(st, &res)
+	return res, nil
+}
 
+// planPausedReconcileLocked handles the PAUSING -> PAUSED path without planning new work.
+func (a *RunActor) planPausedReconcileLocked(
+	ctx context.Context,
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	rootPlan *plan.Plan,
+	res reconcilePlanResult,
+) (reconcilePlanResult, error) {
+	if finalizeMergedTracksLocked(st) {
+		res.mutated = true
+	}
+	if seeded, err := a.seedAfterChainsLocked(st, loaded); err != nil {
+		return res, err
+	} else if seeded {
+		res.mutated = true
+	}
+	res.reworkAdvances = collectMergeReworkAdvanceLocked(st)
+	if len(res.reworkAdvances) > 0 {
+		res.mutated = true
+	}
 	if allDAGNodesSucceeded(st) {
-		outputs, err := a.evaluatePlanOutputsMap(rootPlan, evalCtx)
+		evalCtx, err := a.buildScopeEvalContext(st, rootPlan, nil, "")
 		if err != nil {
 			return res, err
 		}
-		st.Outputs = outputs
-		st.Status = RunStatusSucceeded
-		st.ErrorMessage = ""
+		if done, err := a.completeRunIfSucceeded(st, rootPlan, evalCtx, &res); err != nil {
+			return res, err
+		} else if done {
+			return res, nil
+		}
+	}
+	if !hasInFlightExecution(st) && st.Status != RunStatusPaused {
+		st.Status = RunStatusPaused
 		res.mutated = true
 		res.statusChanged = true
-		return res, nil
 	}
+	if st.Status == RunStatusPausing {
+		// Design D9: the reconcile reminder is the only clock. Re-ask every in-flight worker on
+		// each tick, or force-terminate the stragglers once the pause grace window expired.
+		res.pausingTick = a.pausingTickActionsLocked(st)
+		if res.pausingTick.force {
+			res.mutated = true
+			res.statusChanged = true
+		}
+	}
+	if st.Status == RunStatusPaused && st.ResumeQueued {
+		// The settle observed inside this very pass hands the run over to the queued resume, so
+		// the caller replays the loop instead of returning a PAUSED the operator already undid.
+		a.reconcileWake = true
+	}
+	return res, nil
+}
 
+// completeRunIfSucceeded evaluates outputs and latches SUCCEEDED once every DAG node is done.
+func (a *RunActor) completeRunIfSucceeded(st *persistedRunState, rootPlan *plan.Plan, evalCtx *hcl.EvalContext, res *reconcilePlanResult) (bool, error) {
+	if !allDAGNodesSucceeded(st) {
+		return false, nil
+	}
+	outputs, err := a.evaluatePlanOutputsMap(rootPlan, evalCtx)
+	if err != nil {
+		return false, err
+	}
+	st.Outputs = outputs
+	st.Status = RunStatusSucceeded
+	st.ErrorMessage = ""
+	res.mutated = true
+	res.statusChanged = true
+	return true, nil
+}
+
+func updateWaitingHumanStatusLocked(st *persistedRunState, res *reconcilePlanResult) {
 	// Update WAITING_HUMAN vs RUNNING status dynamically.
 	if hasWaitingHuman(st) {
 		if st.Status != RunStatusWaitingHuman {
@@ -2863,12 +3211,29 @@ func (a *RunActor) planReconcileActionsLocked(
 			res.mutated = true
 			res.statusChanged = true
 		}
-	} else if st.Status == RunStatusWaitingHuman || st.Status == RunStatusPending {
+		return
+	}
+	if st.Status == RunStatusWaitingHuman || st.Status == RunStatusPending {
 		st.Status = RunStatusRunning
 		res.mutated = true
 		res.statusChanged = true
 	}
-	return res, nil
+}
+
+// reconcileScope carries the per-plan-scope state threaded through the node planners.
+type reconcileScope struct {
+	ctx            context.Context
+	st             *persistedRunState
+	loaded         *plan.LoadedArchive
+	currentPlan    *plan.Plan
+	parentPlans    []*plan.Plan
+	modulePrefix   string
+	parallelBudget *int
+	nodeByLocal    map[string]plan.NodeSpec
+	evalCtx        *hcl.EvalContext
+	evalScope      *EvalScope
+	res            *reconcilePlanResult
+	activeInModule int
 }
 
 func (a *RunActor) reconcilePlanScopeLocked(
@@ -2884,485 +3249,624 @@ func (a *RunActor) reconcilePlanScopeLocked(
 	if currentPlan == nil {
 		return nil
 	}
-	nodes := currentPlan.Nodes()
-	nodeByLocal := make(map[string]plan.NodeSpec, len(nodes))
-	for _, n := range nodes {
-		nodeByLocal[n.Address] = n
-	}
-
-	// Track active nodes in this module scope to enforce module.parallelism if configured.
-	activeInModule := 0
-	if parallelBudget != nil {
-		for _, n := range nodes {
-			canon := canonicalForNode(n, modulePrefix)
-			switch n.Kind {
-			case "worker", "merge":
-				if rec := st.Nodes[canon]; rec != nil && isNodeSlotActive(rec.Status) {
-					activeInModule++
-				}
-			case "dynamic_worker", "serialized_worker":
-				if rec := st.Nodes[canon]; rec != nil && rec.DynamicExpanded {
-					for _, k := range rec.DynamicKeys {
-						if inst := st.Nodes[dynamicInstanceCanon(canon, k)]; inst != nil && isNodeSlotActive(inst.Status) {
-							activeInModule++
-						}
-					}
-				}
-			}
-		}
-	}
-
-	evalCtx, err := a.buildScopeEvalContext(st, currentPlan, parentPlans, modulePrefix)
+	scope, err := a.newReconcileScope(ctx, st, loaded, currentPlan, parentPlans, modulePrefix, parallelBudget, res)
 	if err != nil {
 		return err
 	}
-	evalScope := &EvalScope{
+	for _, n := range currentPlan.Nodes() {
+		if err := a.reconcileOnePlanNode(scope, n, canonicalForNode(n, modulePrefix)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// newReconcileScope snapshots the scope eval context and the module parallelism bookkeeping.
+func (a *RunActor) newReconcileScope(
+	ctx context.Context,
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	currentPlan *plan.Plan,
+	parentPlans []*plan.Plan,
+	modulePrefix string,
+	parallelBudget *int,
+	res *reconcilePlanResult,
+) (*reconcileScope, error) {
+	nodes := currentPlan.Nodes()
+	scope := &reconcileScope{
+		ctx:            ctx,
+		st:             st,
+		loaded:         loaded,
+		currentPlan:    currentPlan,
+		parentPlans:    parentPlans,
+		modulePrefix:   modulePrefix,
+		parallelBudget: parallelBudget,
+		nodeByLocal:    make(map[string]plan.NodeSpec, len(nodes)),
+		res:            res,
+	}
+	for _, n := range nodes {
+		scope.nodeByLocal[n.Address] = n
+	}
+	scope.activeInModule = countActiveModuleSlots(st, nodes, modulePrefix, parallelBudget != nil)
+	evalCtx, err := a.buildScopeEvalContext(st, currentPlan, parentPlans, modulePrefix)
+	if err != nil {
+		return nil, err
+	}
+	scope.evalCtx = evalCtx
+	scope.evalScope = &EvalScope{
 		Plan:        currentPlan,
 		ParentPlans: parentPlans,
 		BaseDir:     bundleDirForPlan(loaded, currentPlan),
 	}
+	return scope, nil
+}
 
+// countActiveModuleSlots counts the slots this scope already occupies, if module.parallelism is set.
+func countActiveModuleSlots(st *persistedRunState, nodes []plan.NodeSpec, modulePrefix string, parallelEnabled bool) int {
+	if !parallelEnabled {
+		return 0
+	}
+	active := 0
 	for _, n := range nodes {
 		canon := canonicalForNode(n, modulePrefix)
 		switch n.Kind {
-		case "worker":
-			rec := ensureNodeRecord(st, currentPlan, n, modulePrefix)
-			if rec.Status != node.StatusPending {
-				continue
+		case "worker", "merge":
+			if rec := st.Nodes[canon]; rec != nil && isNodeSlotActive(rec.Status) {
+				active++
 			}
-			if isFallbackAdvanceTarget(st, canon) {
-				continue
-			}
-			if !areLocalDepsSucceeded(st, nodeByLocal, modulePrefix, n.Dependencies) {
-				continue
-			}
-			if parallelBudget != nil && activeInModule >= *parallelBudget {
-				continue
-			}
-			mat, err := a.runHooks().EvalReadyWorker(ctx, EvalWorkerRequest{EvalCtx: evalCtx, Scope: evalScope, Node: n})
-			if err != nil {
-				return err
-			}
-			ready, err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalScope, n, rec, mat, nil, res)
-			if err != nil {
-				return err
-			}
-			if !ready {
-				// Suspended on an out-of-turn Git operation: the node stays PENDING and consumes no
-				// parallelism budget until the callback re-plans it.
-				continue
-			}
-			rec.Status = node.StatusQueuedSlot
-			activeInModule++
-			res.mutated = true
-
-		case "dynamic_worker":
-			rec := ensureNodeRecord(st, currentPlan, n, modulePrefix)
-			if !areLocalDepsSucceeded(st, nodeByLocal, modulePrefix, n.Dependencies) {
-				continue
-			}
-			if p := plannedDynamicParallelism(n.Config); p != nil && (rec.Parallelism == nil || *rec.Parallelism != *p) {
-				rec.Parallelism = p
-				res.mutated = true
-			}
-			if !rec.DynamicExpanded {
-				items, err := a.runHooks().EvalDynamicWorkerList(ctx, EvalDynamicWorkerRequest{EvalCtx: evalCtx, Scope: evalScope, Node: n})
-				if err != nil {
-					return err
-				}
-				keys := make([]string, 0, len(items))
-				rec.DynamicExpanded = true
-				rec.DynamicElements = make(map[string]WireValue, len(items))
-				for _, item := range items {
-					k := item.Name
-					keys = append(keys, k)
-					wv, wErr := EncodeWireValue(item.Value)
-					if wErr != nil {
-						return fmt.Errorf("encode dynamic_worker %s[%s]: %w", canon, k, wErr)
-					}
-					rec.DynamicElements[k] = wv
-					instCanon := dynamicInstanceCanon(canon, k)
-					if _, ok := st.Nodes[instCanon]; !ok {
-						st.Nodes[instCanon] = &nodeStateRecord{
-							Address:           fmt.Sprintf("%s[%s]", n.Address, k),
-							CanonicalAddress:  instCanon,
-							Kind:              "worker",
-							ModulePath:        modulePrefix,
-							ParentDynamicAddr: canon,
-							DynamicKey:        k,
-							DependsOn:         []string{canon},
-							Status:            node.StatusPending,
-							CurrentEpoch:      1,
-						}
-						res.addTopologyNode(topologyReasonDynamicWorkerExpanded, st.Nodes[instCanon])
-					}
-					// Capture the instance `after` chain while the bound workers value is
-					// still in scope; it is armed once the instance completes.
-					if seedErr := a.seedExpandedInstanceChainLocked(evalCtx, n, k, st.Nodes[instCanon]); seedErr != nil {
-						return seedErr
+		case "dynamic_worker", "serialized_worker":
+			if rec := st.Nodes[canon]; rec != nil && rec.DynamicExpanded {
+				for _, k := range rec.DynamicKeys {
+					if inst := st.Nodes[dynamicInstanceCanon(canon, k)]; inst != nil && isNodeSlotActive(inst.Status) {
+						active++
 					}
 				}
-				rec.DynamicKeys = keys
-				if len(keys) == 0 {
-					rec.Status = node.StatusSucceeded
-				} else {
-					rec.Status = node.StatusRunning
-				}
-				res.mutated = true
-			}
-
-			if len(rec.DynamicKeys) == 0 {
-				if rec.Status != node.StatusSucceeded {
-					rec.Status = node.StatusSucceeded
-					res.mutated = true
-				}
-				continue
-			}
-
-			allInstDone := true
-			anyInstWaiting := false
-			activeInDyn := 0
-			for _, k := range rec.DynamicKeys {
-				inst := st.Nodes[dynamicInstanceCanon(canon, k)]
-				if inst == nil {
-					allInstDone = false
-					continue
-				}
-				if inst.Status != node.StatusSucceeded {
-					allInstDone = false
-				}
-				if inst.Status == node.StatusWaitingHuman {
-					anyInstWaiting = true
-				}
-				if isDynamicSiblingActive(inst.Status) {
-					activeInDyn++
-				}
-			}
-			if allInstDone {
-				if rec.Status != node.StatusSucceeded {
-					rec.Status = node.StatusSucceeded
-					res.mutated = true
-				}
-				continue
-			}
-			if anyInstWaiting {
-				if rec.Status != node.StatusWaitingHuman {
-					rec.Status = node.StatusWaitingHuman
-					res.mutated = true
-				}
-			} else if rec.Status != node.StatusRunning {
-				rec.Status = node.StatusRunning
-				res.mutated = true
-			}
-
-			dynLimit := dynamicWorkerDispatchLimit(n.Config, rec.Parallelism)
-			var dynConfigs map[string]WorkerConfig
-			for _, k := range rec.DynamicKeys {
-				inst := st.Nodes[dynamicInstanceCanon(canon, k)]
-				if inst == nil || inst.Status != node.StatusPending {
-					continue
-				}
-				if parallelBudget != nil && activeInModule >= *parallelBudget {
-					break
-				}
-				if dynLimit > 0 && activeInDyn >= dynLimit {
-					break
-				}
-				if dynConfigs == nil {
-					items, err := a.runHooks().EvalDynamicWorkerList(ctx, EvalDynamicWorkerRequest{EvalCtx: evalCtx, Scope: evalScope, Node: n})
-					if err != nil {
-						return err
-					}
-					dynConfigs = make(map[string]WorkerConfig, len(items))
-					for _, item := range items {
-						dynConfigs[item.Name] = item.Config
-					}
-				}
-				mat, ok := dynConfigs[k]
-				if !ok {
-					return fmt.Errorf("dynamic_worker %s: worker %q is missing from the evaluated workers list", canon, k)
-				}
-				ready, err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalScope, n, inst, mat, nil, res)
-				if err != nil {
-					return err
-				}
-				if !ready {
-					continue
-				}
-				inst.Status = node.StatusQueuedSlot
-				activeInModule++
-				activeInDyn++
-				res.mutated = true
-			}
-
-		case "serialized_worker":
-			rec := ensureNodeRecord(st, currentPlan, n, modulePrefix)
-			if !areLocalDepsSucceeded(st, nodeByLocal, modulePrefix, n.Dependencies) {
-				continue
-			}
-			if !rec.DynamicExpanded {
-				ev, err := a.runHooks().EvalSerializedWorker(ctx, EvalSerializedWorkerRequest{EvalCtx: evalCtx, Scope: evalScope, Node: n})
-				if err != nil {
-					return err
-				}
-				// The initial triple is pinned exactly ONCE, at first readiness: a branch/tag
-				// only upstream carries no commit SHA, and a moving ref must not be re-resolved
-				// on every reconcile/rerun (§3.2). The pin only resets when the plan's upstream
-				// itself changed, so it is preserved by a cascade reset.
-				if rec.InitialRepoURL != "" && (rec.InitialRepoURL != ev.URL || rec.InitialRef != ev.Ref) {
-					rec.InitialBaseSHA = ""
-				}
-				if ev.URL != "" {
-					rec.InitialRepoURL = ev.URL
-				}
-				if ev.Ref != "" {
-					rec.InitialRef = ev.Ref
-				}
-				if ev.CommitSHA != "" {
-					rec.InitialBaseSHA = ev.CommitSHA
-				}
-				if ev.Unknown {
-					// A deferred workers list is NOT an empty chain: keep the coordinator PENDING
-					// and re-evaluate on the next pass, so a `for` over a not-yet-published
-					// artifact can never be published as a zero-slice pass-through (§3.2).
-					rec.Status = node.StatusPending
-					continue
-				}
-				if rec.InitialBaseSHA == "" && rec.InitialRepoURL != "" && rec.InitialRef != "" {
-					pinnedSHA, pinPending, pinErr := a.tryResolveBranchBaseSHALocked(ctx, st, currentPlan, parentPlans,
-						rec.InitialRepoURL, rec.InitialRef, rec, GitOpResolveInitialRef, res)
-					if pinErr != nil {
-						return fmt.Errorf("serialized_worker %s: resolve initial upstream %s@%s: %w", canon, rec.InitialRepoURL, rec.InitialRef, pinErr)
-					}
-					if pinPending {
-						// The rolling chain stays un-expanded until the resolution lands: expanding
-						// now would freeze slice 0 onto an empty baseline.
-						rec.Status = node.StatusPending
-						continue
-					}
-					if pinnedSHA == "" {
-						return fmt.Errorf("serialized_worker %s: initial upstream %s@%s resolved to an empty commit", canon, rec.InitialRepoURL, rec.InitialRef)
-					}
-					rec.InitialBaseSHA = pinnedSHA
-				}
-				keys := make([]string, 0, len(ev.Workers))
-				for idx, item := range ev.Workers {
-					k := item.Name
-					keys = append(keys, k)
-					instCanon := dynamicInstanceCanon(canon, k)
-					if _, ok := st.Nodes[instCanon]; !ok {
-						// A rolling chain is a strict line: slice 0 is entered from the
-						// coordinator, every later slice from its immediate predecessor.
-						dependsOn := []string{canon}
-						if idx > 0 {
-							dependsOn = []string{dynamicInstanceCanon(canon, keys[idx-1])}
-						}
-						st.Nodes[instCanon] = &nodeStateRecord{
-							Address:           fmt.Sprintf("%s[%s]", n.Address, k),
-							CanonicalAddress:  instCanon,
-							Kind:              "worker",
-							ModulePath:        modulePrefix,
-							ParentDynamicAddr: canon,
-							DynamicKey:        k,
-							DependsOn:         dependsOn,
-							Status:            node.StatusPending,
-							CurrentEpoch:      1,
-							MergeEpoch:        1,
-						}
-						res.addTopologyNode(topologyReasonSerializedWorkerExpanded, st.Nodes[instCanon])
-					}
-					// Capture the instance `after` chain while the bound workers value is
-					// still in scope; it is armed once the instance completes.
-					if seedErr := a.seedExpandedInstanceChainLocked(evalCtx, n, k, st.Nodes[instCanon]); seedErr != nil {
-						return seedErr
-					}
-				}
-				rec.DynamicKeys = keys
-				rec.DynamicExpanded = true
-				if len(keys) == 0 {
-					// Pass-through: an empty chain publishes the pinned upstream triple.
-					rec.RepoURL = rec.InitialRepoURL
-					rec.WorkBranch = rec.InitialRef
-					rec.CommitSHA = rec.InitialBaseSHA
-					rec.Status = node.StatusSucceeded
-				} else {
-					rec.Status = node.StatusRunning
-				}
-				res.mutated = true
-			}
-
-			if len(rec.DynamicKeys) == 0 {
-				if rec.Status != node.StatusSucceeded {
-					rec.RepoURL = rec.InitialRepoURL
-					rec.WorkBranch = rec.InitialRef
-					rec.CommitSHA = rec.InitialBaseSHA
-					rec.Status = node.StatusSucceeded
-					res.mutated = true
-				}
-				continue
-			}
-
-			allInstDone := true
-			anyInstWaiting := false
-			for _, k := range rec.DynamicKeys {
-				inst := st.Nodes[dynamicInstanceCanon(canon, k)]
-				if inst == nil || inst.Status != node.StatusSucceeded {
-					allInstDone = false
-				}
-				if inst != nil && inst.Status == node.StatusWaitingHuman {
-					anyInstWaiting = true
-				}
-			}
-			if allInstDone {
-				// Every slice AND every slice after-chain finished: publish the rolling result.
-				applySerializedFinalPair(st, rec)
-				if rec.Status != node.StatusSucceeded {
-					rec.Status = node.StatusSucceeded
-					res.mutated = true
-				}
-				continue
-			}
-			aggregate := node.StatusRunning
-			if anyInstWaiting {
-				aggregate = node.StatusWaitingHuman
-			}
-			if rec.Status != aggregate {
-				rec.Status = aggregate
-				res.mutated = true
-			}
-
-			// Strict sequential rolling chain: at most ONE slice may be dispatched per pass and
-			// slice idx+1 is never started before slice idx (including its after chain) succeeded.
-			var readyConfig *WorkerConfig
-			for idx, k := range rec.DynamicKeys {
-				inst := st.Nodes[dynamicInstanceCanon(canon, k)]
-				if inst == nil {
-					break
-				}
-				if inst.Status == node.StatusSucceeded {
-					continue
-				}
-				if inst.Status != node.StatusPending {
-					// QUEUED_SLOT/RUNNING/WAITING_HUMAN/FAILED (or a running after chain) blocks
-					// every later slice: never let idx+1 overtake idx.
-					break
-				}
-				if parallelBudget != nil && activeInModule >= *parallelBudget {
-					break
-				}
-				if readyConfig == nil {
-					// Materialize ONLY the ready slice: a later slice's deferred element
-					// expressions must never be evaluated before its predecessor published
-					// (§3.2 "materialize only the ready slice").
-					evaluated, unknown, evalErr := a.runHooks().EvalSerializedWorkerSlice(ctx, EvalSerializedWorkerSliceRequest{
-						EvalCtx: evalCtx, Scope: evalScope, Node: n, Name: k,
-					})
-					if evalErr != nil {
-						return evalErr
-					}
-					if unknown {
-						// The frozen name list outlived a workers expression that went deferred
-						// again: park the chain instead of evaluating or failing it.
-						break
-					}
-					readyConfig = &evaluated
-				}
-				mat := *readyConfig
-				locked, baselineOK := serializedSliceBaseline(st, rec, idx)
-				if !baselineOK {
-					if serializedPredecessorAwaitingPromotion(st, rec, idx) {
-						// The predecessor has published its pair but the shared work ref is not yet
-						// confirmed: park the chain without failing it.
-						break
-					}
-					// Never fall back to the original upstream: an unpublished predecessor pair
-					// means the rolling chain cannot be continued correctly.
-					return fmt.Errorf(
-						"serialized_worker %s: slice %q cannot start: its predecessor published no complete (work_branch, commit_sha) pair",
-						canon, k,
-					)
-				}
-				// Record the locked triple before dispatch so nothing downstream can re-derive it.
-				inst.RepoURL = locked.repoURL
-				inst.BasedSource = locked.ref
-				inst.BaseSHA = locked.sha
-				ready, err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalScope, n, inst, mat, &locked, res)
-				if err != nil {
-					return err
-				}
-				if !ready {
-					// A suspended slice parks the whole chain: slice i+1 must never start before
-					// slice i published its (work_branch, commit_sha) pair.
-					break
-				}
-				inst.Status = node.StatusQueuedSlot
-				activeInModule++
-				res.mutated = true
-				break
-			}
-			continue
-
-		case "action", "trap", "arbitrator":
-			// Declarative only: no top-level dispatch, see seedPlanNodesRecursive. A trap step is
-			// suspended from planAfterStepDispatchesLocked instead.
-
-		case "merge":
-			rec := ensureNodeRecord(st, currentPlan, n, modulePrefix)
-			if rec.Status == node.StatusSucceeded || rec.Status == node.StatusFailed {
-				continue
-			}
-			if err := a.reconcileMergeNodeLocked(ctx, st, loaded, currentPlan, parentPlans, modulePrefix, nodeByLocal, evalCtx, evalScope, n, rec, res); err != nil {
-				return err
-			}
-
-		case "module":
-			if n.Module == nil || n.Module.Plan == nil {
-				continue
-			}
-			rec := ensureNodeRecord(st, currentPlan, n, modulePrefix)
-			if rec.Status == node.StatusSucceeded {
-				continue
-			}
-			if !areLocalDepsSucceeded(st, nodeByLocal, modulePrefix, n.Dependencies) {
-				continue
-			}
-			bound, err := a.runHooks().EvalModuleInputs(ctx, EvalModuleRequest{EvalCtx: evalCtx, Scope: evalScope, Node: n})
-			if err != nil {
-				return err
-			}
-			if len(bound.Inputs) > 0 && len(rec.BoundInputs) == 0 {
-				rec.BoundInputs = make(map[string]WireValue, len(bound.Inputs))
-				for k, v := range bound.Inputs {
-					wv, wErr := EncodeWireValue(v)
-					if wErr != nil {
-						return wErr
-					}
-					rec.BoundInputs[k] = wv
-				}
-				res.mutated = true
-			}
-			childParents := append(slices.Clone(parentPlans), currentPlan)
-			if err := a.reconcilePlanScopeLocked(ctx, st, loaded, bound.Plan, childParents, canon, n.Module.Parallelism, res); err != nil {
-				return err
-			}
-			if areModuleChildrenSucceeded(st, bound.Plan, canon) {
-				childCtx, err := a.buildScopeEvalContext(st, bound.Plan, childParents, canon)
-				if err != nil {
-					return err
-				}
-				modOuts, err := a.evaluatePlanOutputsMap(bound.Plan, childCtx)
-				if err != nil {
-					return err
-				}
-				rec.ModuleOutputs = modOuts
-				rec.Status = node.StatusSucceeded
-				res.mutated = true
-			} else if rec.Status == node.StatusPending {
-				rec.Status = node.StatusRunning
-				res.mutated = true
 			}
 		}
 	}
+	return active
+}
+
+// reconcileOnePlanNode dispatches one plan node to its kind-specific planner.
+func (a *RunActor) reconcileOnePlanNode(scope *reconcileScope, n plan.NodeSpec, canon string) error {
+	switch n.Kind {
+	case "worker":
+		return a.reconcileWorkerNodeLocked(scope, n, canon)
+	case "dynamic_worker":
+		return a.reconcileDynamicWorkerNodeLocked(scope, n, canon)
+	case "serialized_worker":
+		return a.reconcileSerializedWorkerNodeLocked(scope, n, canon)
+	case "action", "trap", "arbitrator":
+		// Declarative only: no top-level dispatch, see seedPlanNodesRecursive. A trap step is
+		// suspended from planAfterStepDispatchesLocked instead.
+		return nil
+	case "merge":
+		return a.reconcileMergePlanNodeLocked(scope, n)
+	case "module":
+		return a.reconcileModuleNodeLocked(scope, n, canon)
+	}
+	return nil
+}
+
+// reconcileMergePlanNodeLocked plans one merge host.
+func (a *RunActor) reconcileMergePlanNodeLocked(scope *reconcileScope, n plan.NodeSpec) error {
+	rec := ensureNodeRecord(scope.st, scope.currentPlan, n, scope.modulePrefix)
+	if rec.Status == node.StatusSucceeded || rec.Status == node.StatusFailed {
+		return nil
+	}
+	return a.reconcileMergeNodeLocked(
+		scope.ctx,
+		scope.st,
+		scope.loaded,
+		scope.currentPlan,
+		scope.parentPlans,
+		scope.modulePrefix,
+		scope.nodeByLocal,
+		scope.evalCtx,
+		scope.evalScope,
+		n,
+		rec,
+		scope.res,
+	)
+}
+
+// reconcileWorkerNodeLocked plans one plain worker node.
+func (a *RunActor) reconcileWorkerNodeLocked(scope *reconcileScope, n plan.NodeSpec, canon string) error {
+	rec := ensureNodeRecord(scope.st, scope.currentPlan, n, scope.modulePrefix)
+	if rec.Status != node.StatusPending {
+		return nil
+	}
+	if isFallbackAdvanceTarget(scope.st, canon) {
+		return nil
+	}
+	if !areLocalDepsSucceeded(scope.st, scope.nodeByLocal, scope.modulePrefix, n.Dependencies) {
+		return nil
+	}
+	if scope.parallelBudget != nil && scope.activeInModule >= *scope.parallelBudget {
+		return nil
+	}
+	mat, err := a.runHooks().EvalReadyWorker(scope.ctx, EvalWorkerRequest{EvalCtx: scope.evalCtx, Scope: scope.evalScope, Node: n})
+	if err != nil {
+		return err
+	}
+	ready, err := a.prepareWorkerDispatchLocked(scope.ctx, scope.st, scope.loaded, scope.currentPlan, scope.parentPlans, scope.evalCtx, scope.evalScope, n, rec, mat, nil, scope.res)
+	if err != nil {
+		return err
+	}
+	if !ready {
+		// Suspended on an out-of-turn Git operation: the node stays PENDING and consumes no
+		// parallelism budget until the callback re-plans it.
+		return nil
+	}
+	rec.Status = node.StatusQueuedSlot
+	scope.activeInModule++
+	scope.res.mutated = true
+	return nil
+}
+
+// reconcileDynamicWorkerNodeLocked plans one fan-out dynamic_worker host and its instances.
+func (a *RunActor) reconcileDynamicWorkerNodeLocked(scope *reconcileScope, n plan.NodeSpec, canon string) error {
+	rec := ensureNodeRecord(scope.st, scope.currentPlan, n, scope.modulePrefix)
+	if !areLocalDepsSucceeded(scope.st, scope.nodeByLocal, scope.modulePrefix, n.Dependencies) {
+		return nil
+	}
+	if p := plannedDynamicParallelism(n.Config); p != nil && (rec.Parallelism == nil || *rec.Parallelism != *p) {
+		rec.Parallelism = p
+		scope.res.mutated = true
+	}
+	if !rec.DynamicExpanded {
+		if err := a.expandDynamicWorkerLocked(scope, n, canon, rec); err != nil {
+			return err
+		}
+	}
+	if len(rec.DynamicKeys) == 0 {
+		if rec.Status != node.StatusSucceeded {
+			rec.Status = node.StatusSucceeded
+			scope.res.mutated = true
+		}
+		return nil
+	}
+	agg := summarizeDynamicWorker(scope.st, canon, rec)
+	if agg.allDone {
+		if rec.Status != node.StatusSucceeded {
+			rec.Status = node.StatusSucceeded
+			scope.res.mutated = true
+		}
+		return nil
+	}
+	target := node.StatusRunning
+	if agg.anyWaiting {
+		target = node.StatusWaitingHuman
+	}
+	if rec.Status != target {
+		rec.Status = target
+		scope.res.mutated = true
+	}
+	return a.dispatchDynamicPendingInstances(scope, n, canon, rec, agg.active)
+}
+
+// expandDynamicWorkerLocked materializes the evaluated workers list of a dynamic_worker.
+func (a *RunActor) expandDynamicWorkerLocked(scope *reconcileScope, n plan.NodeSpec, canon string, rec *nodeStateRecord) error {
+	items, err := a.runHooks().EvalDynamicWorkerList(scope.ctx, EvalDynamicWorkerRequest{EvalCtx: scope.evalCtx, Scope: scope.evalScope, Node: n})
+	if err != nil {
+		return err
+	}
+	keys := make([]string, 0, len(items))
+	rec.DynamicExpanded = true
+	rec.DynamicElements = make(map[string]WireValue, len(items))
+	for _, item := range items {
+		k := item.Name
+		keys = append(keys, k)
+		wv, wErr := EncodeWireValue(item.Value)
+		if wErr != nil {
+			return fmt.Errorf("encode dynamic_worker %s[%s]: %w", canon, k, wErr)
+		}
+		rec.DynamicElements[k] = wv
+		instCanon := dynamicInstanceCanon(canon, k)
+		if _, ok := scope.st.Nodes[instCanon]; !ok {
+			scope.st.Nodes[instCanon] = &nodeStateRecord{
+				Address:           fmt.Sprintf("%s[%s]", n.Address, k),
+				CanonicalAddress:  instCanon,
+				Kind:              "worker",
+				ModulePath:        scope.modulePrefix,
+				ParentDynamicAddr: canon,
+				DynamicKey:        k,
+				DependsOn:         []string{canon},
+				Status:            node.StatusPending,
+				CurrentEpoch:      1,
+			}
+			scope.res.addTopologyNode(topologyReasonDynamicWorkerExpanded, scope.st.Nodes[instCanon])
+		}
+		// Capture the instance `after` chain while the bound workers value is still in scope; it
+		// is armed once the instance completes.
+		if seedErr := a.seedExpandedInstanceChainLocked(scope.evalCtx, n, k, scope.st.Nodes[instCanon]); seedErr != nil {
+			return seedErr
+		}
+	}
+	rec.DynamicKeys = keys
+	if len(keys) != 0 {
+		rec.Status = node.StatusRunning
+	}
+	scope.res.mutated = true
+	return nil
+}
+
+// dynamicWorkerAggregate summarizes the instance states of one dynamic_worker.
+type dynamicWorkerAggregate struct {
+	allDone    bool
+	anyWaiting bool
+	active     int
+}
+
+func summarizeDynamicWorker(st *persistedRunState, canon string, rec *nodeStateRecord) dynamicWorkerAggregate {
+	agg := dynamicWorkerAggregate{allDone: true}
+	for _, k := range rec.DynamicKeys {
+		inst := st.Nodes[dynamicInstanceCanon(canon, k)]
+		if inst == nil {
+			agg.allDone = false
+			continue
+		}
+		if inst.Status != node.StatusSucceeded {
+			agg.allDone = false
+		}
+		if inst.Status == node.StatusWaitingHuman {
+			agg.anyWaiting = true
+		}
+		if isDynamicSiblingActive(inst.Status) {
+			agg.active++
+		}
+	}
+	return agg
+}
+
+// dispatchDynamicPendingInstances starts every PENDING instance within the chain and module budgets.
+func (a *RunActor) dispatchDynamicPendingInstances(scope *reconcileScope, n plan.NodeSpec, canon string, rec *nodeStateRecord, activeInDyn int) error {
+	dynLimit := dynamicWorkerDispatchLimit(n.Config, rec.Parallelism)
+	var dynConfigs map[string]WorkerConfig
+	for _, k := range rec.DynamicKeys {
+		inst := scope.st.Nodes[dynamicInstanceCanon(canon, k)]
+		if inst == nil || inst.Status != node.StatusPending {
+			continue
+		}
+		if scope.parallelBudget != nil && scope.activeInModule >= *scope.parallelBudget {
+			break
+		}
+		if dynLimit > 0 && activeInDyn >= dynLimit {
+			break
+		}
+		if dynConfigs == nil {
+			items, err := a.runHooks().EvalDynamicWorkerList(scope.ctx, EvalDynamicWorkerRequest{EvalCtx: scope.evalCtx, Scope: scope.evalScope, Node: n})
+			if err != nil {
+				return err
+			}
+			dynConfigs = make(map[string]WorkerConfig, len(items))
+			for _, item := range items {
+				dynConfigs[item.Name] = item.Config
+			}
+		}
+		mat, ok := dynConfigs[k]
+		if !ok {
+			return fmt.Errorf("dynamic_worker %s: worker %q is missing from the evaluated workers list", canon, k)
+		}
+		ready, err := a.prepareWorkerDispatchLocked(scope.ctx, scope.st, scope.loaded, scope.currentPlan, scope.parentPlans, scope.evalCtx, scope.evalScope, n, inst, mat, nil, scope.res)
+		if err != nil {
+			return err
+		}
+		if !ready {
+			continue
+		}
+		inst.Status = node.StatusQueuedSlot
+		scope.activeInModule++
+		activeInDyn++
+		scope.res.mutated = true
+	}
+	return nil
+}
+
+// reconcileSerializedWorkerNodeLocked plans one rolling serialized_worker chain.
+func (a *RunActor) reconcileSerializedWorkerNodeLocked(scope *reconcileScope, n plan.NodeSpec, canon string) error {
+	rec := ensureNodeRecord(scope.st, scope.currentPlan, n, scope.modulePrefix)
+	if !areLocalDepsSucceeded(scope.st, scope.nodeByLocal, scope.modulePrefix, n.Dependencies) {
+		return nil
+	}
+	expanded := false
+	if !rec.DynamicExpanded {
+		var parked bool
+		var err error
+		expanded, parked, err = a.expandSerializedWorkerLocked(scope, n, canon, rec)
+		if err != nil {
+			return err
+		}
+		if parked {
+			// A deferred workers list or an unresolved initial pin parks the chain: it must not
+			// fall through to the zero-slice pass-through below.
+			return nil
+		}
+	}
+	if len(rec.DynamicKeys) == 0 {
+		a.publishSerializedPassThrough(scope, rec, expanded)
+		return nil
+	}
+	allDone, anyWaiting := serializedChainAggregate(scope.st, canon, rec)
+	if allDone {
+		// Every slice AND every slice after-chain finished: publish the rolling result.
+		applySerializedFinalPair(scope.st, rec)
+		if rec.Status != node.StatusSucceeded {
+			rec.Status = node.StatusSucceeded
+			scope.res.mutated = true
+		}
+		return nil
+	}
+	target := node.StatusRunning
+	if anyWaiting {
+		target = node.StatusWaitingHuman
+	}
+	if rec.Status != target {
+		rec.Status = target
+		scope.res.mutated = true
+	}
+	return a.dispatchReadySerializedSlice(scope, n, canon, rec)
+}
+
+// publishSerializedPassThrough publishes the pinned upstream triple of an empty rolling chain.
+func (a *RunActor) publishSerializedPassThrough(scope *reconcileScope, rec *nodeStateRecord, expanded bool) {
+	if !expanded && rec.Status == node.StatusSucceeded {
+		return
+	}
+	rec.RepoURL = rec.InitialRepoURL
+	rec.WorkBranch = rec.InitialRef
+	rec.CommitSHA = rec.InitialBaseSHA
+	if rec.Status != node.StatusSucceeded {
+		rec.Status = node.StatusSucceeded
+	}
+	scope.res.mutated = true
+}
+
+// expandSerializedWorkerLocked pins the initial upstream triple and materializes the slices.
+// It reports whether the chain was expanded on this pass and whether it must stay parked.
+func (a *RunActor) expandSerializedWorkerLocked(scope *reconcileScope, n plan.NodeSpec, canon string, rec *nodeStateRecord) (bool, bool, error) {
+	ev, err := a.runHooks().EvalSerializedWorker(scope.ctx, EvalSerializedWorkerRequest{EvalCtx: scope.evalCtx, Scope: scope.evalScope, Node: n})
+	if err != nil {
+		return false, false, err
+	}
+	// The initial triple is pinned exactly ONCE, at first readiness: a branch/tag only upstream
+	// carries no commit SHA, and a moving ref must not be re-resolved on every reconcile/rerun
+	// (§3.2). The pin only resets when the plan's upstream itself changed, so it is preserved by a
+	// cascade reset.
+	if rec.InitialRepoURL != "" && (rec.InitialRepoURL != ev.URL || rec.InitialRef != ev.Ref) {
+		rec.InitialBaseSHA = ""
+	}
+	if ev.URL != "" {
+		rec.InitialRepoURL = ev.URL
+	}
+	if ev.Ref != "" {
+		rec.InitialRef = ev.Ref
+	}
+	if ev.CommitSHA != "" {
+		rec.InitialBaseSHA = ev.CommitSHA
+	}
+	if ev.Unknown {
+		// A deferred workers list is NOT an empty chain: keep the coordinator PENDING and
+		// re-evaluate on the next pass, so a `for` over a not-yet-published artifact can never be
+		// published as a zero-slice pass-through (§3.2).
+		rec.Status = node.StatusPending
+		return false, true, nil
+	}
+	proceed, err := a.pinSerializedInitialBaseLocked(scope, canon, rec)
+	if err != nil {
+		return false, false, err
+	}
+	if !proceed {
+		return false, true, nil
+	}
+	keys := make([]string, 0, len(ev.Workers))
+	for idx, item := range ev.Workers {
+		k := item.Name
+		keys = append(keys, k)
+		instCanon := dynamicInstanceCanon(canon, k)
+		if _, ok := scope.st.Nodes[instCanon]; !ok {
+			// A rolling chain is a strict line: slice 0 is entered from the coordinator, every
+			// later slice from its immediate predecessor.
+			dependsOn := []string{canon}
+			if idx > 0 {
+				dependsOn = []string{dynamicInstanceCanon(canon, keys[idx-1])}
+			}
+			scope.st.Nodes[instCanon] = &nodeStateRecord{
+				Address:           fmt.Sprintf("%s[%s]", n.Address, k),
+				CanonicalAddress:  instCanon,
+				Kind:              "worker",
+				ModulePath:        scope.modulePrefix,
+				ParentDynamicAddr: canon,
+				DynamicKey:        k,
+				DependsOn:         dependsOn,
+				Status:            node.StatusPending,
+				CurrentEpoch:      1,
+				MergeEpoch:        1,
+			}
+			scope.res.addTopologyNode(topologyReasonSerializedWorkerExpanded, scope.st.Nodes[instCanon])
+		}
+		// Capture the instance `after` chain while the bound workers value is still in scope; it
+		// is armed once the instance completes.
+		if seedErr := a.seedExpandedInstanceChainLocked(scope.evalCtx, n, k, scope.st.Nodes[instCanon]); seedErr != nil {
+			return false, false, seedErr
+		}
+	}
+	rec.DynamicKeys = keys
+	rec.DynamicExpanded = true
+	if len(keys) != 0 {
+		rec.Status = node.StatusRunning
+	}
+	scope.res.mutated = true
+	return true, false, nil
+}
+
+// pinSerializedInitialBaseLocked resolves the first readiness pin of the chain's upstream. It
+// reports false when the resolution is still pending, which keeps the chain un-expanded.
+func (a *RunActor) pinSerializedInitialBaseLocked(scope *reconcileScope, canon string, rec *nodeStateRecord) (bool, error) {
+	if rec.InitialBaseSHA != "" || rec.InitialRepoURL == "" || rec.InitialRef == "" {
+		return true, nil
+	}
+	pinnedSHA, pinPending, pinErr := a.tryResolveBranchBaseSHALocked(scope.ctx, scope.st, scope.currentPlan, scope.parentPlans,
+		rec.InitialRepoURL, rec.InitialRef, rec, GitOpResolveInitialRef, scope.res)
+	if pinErr != nil {
+		return false, fmt.Errorf("serialized_worker %s: resolve initial upstream %s@%s: %w", canon, rec.InitialRepoURL, rec.InitialRef, pinErr)
+	}
+	if pinPending {
+		// The rolling chain stays un-expanded until the resolution lands: expanding now would
+		// freeze slice 0 onto an empty baseline.
+		rec.Status = node.StatusPending
+		return false, nil
+	}
+	if pinnedSHA == "" {
+		return false, fmt.Errorf("serialized_worker %s: initial upstream %s@%s resolved to an empty commit", canon, rec.InitialRepoURL, rec.InitialRef)
+	}
+	rec.InitialBaseSHA = pinnedSHA
+	return true, nil
+}
+
+// serializedChainAggregate reports whether every slice finished and whether any slice is parked.
+func serializedChainAggregate(st *persistedRunState, canon string, rec *nodeStateRecord) (allDone, anyWaiting bool) {
+	allDone = true
+	for _, k := range rec.DynamicKeys {
+		inst := st.Nodes[dynamicInstanceCanon(canon, k)]
+		if inst == nil || inst.Status != node.StatusSucceeded {
+			allDone = false
+		}
+		if inst != nil && inst.Status == node.StatusWaitingHuman {
+			anyWaiting = true
+		}
+	}
+	return allDone, anyWaiting
+}
+
+// dispatchReadySerializedSlice starts at most one slice, and only the earliest ready one.
+func (a *RunActor) dispatchReadySerializedSlice(scope *reconcileScope, n plan.NodeSpec, canon string, rec *nodeStateRecord) error {
+	var readyConfig *WorkerConfig
+	for idx, k := range rec.DynamicKeys {
+		inst := scope.st.Nodes[dynamicInstanceCanon(canon, k)]
+		if inst == nil {
+			break
+		}
+		if inst.Status == node.StatusSucceeded {
+			continue
+		}
+		if inst.Status != node.StatusPending {
+			// QUEUED_SLOT/RUNNING/WAITING_HUMAN/FAILED (or a running after chain) blocks every
+			// later slice: never let idx+1 overtake idx.
+			break
+		}
+		if scope.parallelBudget != nil && scope.activeInModule >= *scope.parallelBudget {
+			break
+		}
+		if readyConfig == nil {
+			// Materialize ONLY the ready slice: a later slice's deferred element expressions must
+			// never be evaluated before its predecessor published (§3.2 "materialize only the
+			// ready slice").
+			evaluated, unknown, evalErr := a.runHooks().EvalSerializedWorkerSlice(scope.ctx, EvalSerializedWorkerSliceRequest{
+				EvalCtx: scope.evalCtx, Scope: scope.evalScope, Node: n, Name: k,
+			})
+			if evalErr != nil {
+				return evalErr
+			}
+			if unknown {
+				// The frozen name list outlived a workers expression that went deferred again:
+				// park the chain instead of evaluating or failing it.
+				break
+			}
+			readyConfig = &evaluated
+		}
+		mat := *readyConfig
+		locked, baselineOK := serializedSliceBaseline(scope.st, rec, idx)
+		if !baselineOK {
+			if serializedPredecessorAwaitingPromotion(scope.st, rec, idx) {
+				// The predecessor has published its pair but the shared work ref is not yet
+				// confirmed: park the chain without failing it.
+				break
+			}
+			// Never fall back to the original upstream: an unpublished predecessor pair means the
+			// rolling chain cannot be continued correctly.
+			return fmt.Errorf(
+				"serialized_worker %s: slice %q cannot start: its predecessor published no complete (work_branch, commit_sha) pair",
+				canon, k,
+			)
+		}
+		// Record the locked triple before dispatch so nothing downstream can re-derive it.
+		inst.RepoURL = locked.repoURL
+		inst.BasedSource = locked.ref
+		inst.BaseSHA = locked.sha
+		ready, err := a.prepareWorkerDispatchLocked(scope.ctx, scope.st, scope.loaded, scope.currentPlan, scope.parentPlans, scope.evalCtx, scope.evalScope, n, inst, mat, &locked, scope.res)
+		if err != nil {
+			return err
+		}
+		if !ready {
+			// A suspended slice parks the whole chain: slice i+1 must never start before slice i
+			// published its (work_branch, commit_sha) pair.
+			break
+		}
+		inst.Status = node.StatusQueuedSlot
+		scope.activeInModule++
+		scope.res.mutated = true
+		break
+	}
+	return nil
+}
+
+// reconcileModuleNodeLocked plans one child module scope.
+func (a *RunActor) reconcileModuleNodeLocked(scope *reconcileScope, n plan.NodeSpec, canon string) error {
+	if n.Module == nil || n.Module.Plan == nil {
+		return nil
+	}
+	rec := ensureNodeRecord(scope.st, scope.currentPlan, n, scope.modulePrefix)
+	if rec.Status == node.StatusSucceeded {
+		return nil
+	}
+	if !areLocalDepsSucceeded(scope.st, scope.nodeByLocal, scope.modulePrefix, n.Dependencies) {
+		return nil
+	}
+	bound, err := a.runHooks().EvalModuleInputs(scope.ctx, EvalModuleRequest{EvalCtx: scope.evalCtx, Scope: scope.evalScope, Node: n})
+	if err != nil {
+		return err
+	}
+	if err := applyModuleBoundInputs(rec, bound.Inputs, scope.res); err != nil {
+		return err
+	}
+	childParents := append(slices.Clone(scope.parentPlans), scope.currentPlan)
+	if err := a.reconcilePlanScopeLocked(scope.ctx, scope.st, scope.loaded, bound.Plan, childParents, canon, n.Module.Parallelism, scope.res); err != nil {
+		return err
+	}
+	if areModuleChildrenSucceeded(scope.st, bound.Plan, canon) {
+		childCtx, err := a.buildScopeEvalContext(scope.st, bound.Plan, childParents, canon)
+		if err != nil {
+			return err
+		}
+		modOuts, err := a.evaluatePlanOutputsMap(bound.Plan, childCtx)
+		if err != nil {
+			return err
+		}
+		rec.ModuleOutputs = modOuts
+		rec.Status = node.StatusSucceeded
+		scope.res.mutated = true
+	} else if rec.Status == node.StatusPending {
+		rec.Status = node.StatusRunning
+		scope.res.mutated = true
+	}
+	return nil
+}
+
+// applyModuleBoundInputs latches the module's evaluated inputs on first binding.
+func applyModuleBoundInputs(rec *nodeStateRecord, inputs map[string]cty.Value, res *reconcilePlanResult) error {
+	if len(inputs) == 0 || len(rec.BoundInputs) != 0 {
+		return nil
+	}
+	rec.BoundInputs = make(map[string]WireValue, len(inputs))
+	for k, v := range inputs {
+		wv, wErr := EncodeWireValue(v)
+		if wErr != nil {
+			return wErr
+		}
+		rec.BoundInputs[k] = wv
+	}
+	res.mutated = true
 	return nil
 }
 
@@ -3391,30 +3895,93 @@ func (a *RunActor) reconcileMergeNodeLocked(
 	}
 	// A merge node is editable through diverge exactly like a worker: the operator overlay becomes
 	// the effective merge configuration for this dispatch without touching the plan.
-	if override, ok := nodeOverrideForNode(st, rec); ok {
-		derived, deriveErr := a.applyNodeOverrideDerivation(n, rec, evalCtx, override)
-		if deriveErr != nil {
-			return deriveErr
-		}
-		if err := overrideDiagnosticsError(rec.CanonicalAddress, derived.Diagnostics); err != nil {
-			return err
-		}
-		if derived.Merge == nil {
-			return fmt.Errorf("node override for %s did not produce a merge configuration", rec.CanonicalAddress)
-		}
-		persistMergedOverrideHCL(st, rec.CanonicalAddress, derived.MergedHCL, res)
-		// The resolved upstream/sources stay plan-derived (diverge refuses to retarget them), so only
-		// the editable merge policy is taken from the override.
-		overridden, ok := derived.Merge.(MergePolicy)
-		if !ok {
-			return fmt.Errorf("node override for %s produced an unsupported merge configuration %T", rec.CanonicalAddress, derived.Merge)
-		}
-		mat.Strategy = overridden.Strategy
-		mat.MaxReworks = overridden.MaxReworks
-		mat.Sandbox = overridden.Sandbox
-		mat.Gatekeepers = overridden.Gatekeepers
-		mat.Tolerations = slices.Clone(overridden.Tolerations)
+	if mat, err = a.applyMergeNodeOverride(st, n, rec, evalCtx, mat, res); err != nil {
+		return err
 	}
+	repoURL := resolveMergeRepoURL(st, currentPlan, rec, mat)
+	effectiveTarget, upstreamRef, pending, err := a.prepareMergeIdentityLocked(ctx, st, currentPlan, parentPlans, rec, mat, repoURL, res)
+	if err != nil {
+		return err
+	}
+	if pending {
+		// The merge base is unresolved: anchoring or streaming candidates from an empty base
+		// would publish a merge result nobody authorised.
+		return nil
+	}
+	recordMergeSourcesKnown(rec, mat, res)
+	ensureMergeEpoch(rec)
+
+	// Anchor the pinned merge base before anything can consume it - and specifically before the
+	// zero-candidate pass-through below, which publishes BaseSHA as the merge output.
+	tokenRef, sshKeyRef, ready, err := a.ensureMergeAnchorLocked(ctx, st, rec, repoURL, res)
+	if err != nil {
+		return err
+	}
+	if !ready {
+		return nil
+	}
+
+	// Handle 0-candidate merge (e.g., empty dynamic_worker) immediately when SourcesKnown and empty.
+	if completeZeroCandidateMerge(rec, res) {
+		return nil
+	}
+
+	// Identify candidate-producing upstream nodes and stream any completed ones immediately.
+	candidates := prepareMergeCandidates(st, currentPlan, modulePrefix, n, rec)
+	sandboxCfg, err := extractMergeSandboxConfig(mat.Sandbox, evalCtx, currentPlan, parentPlans)
+	if err != nil {
+		return err
+	}
+	envKeys, _ := actorcfg.ExtractNodeEnvRefs(loaded.Plan, rec.CanonicalAddress)
+
+	mergeBaseSource := resolveMergeBaseSource(rec, upstreamRef)
+	if err := a.registerMergeBranchLocked(st, rec, repoURL, effectiveTarget, res); err != nil {
+		return err
+	}
+
+	plan := mergeDispatchPlan{
+		st:           st,
+		currentPlan:  currentPlan,
+		modulePrefix: modulePrefix,
+		n:            n,
+		rec:          rec,
+		mat:          mat,
+		repoURL:      repoURL,
+		target:       effectiveTarget,
+		mergeBase:    mergeBaseSource,
+		tokenRef:     tokenRef,
+		sshKeyRef:    sshKeyRef,
+		sandboxCfg:   sandboxCfg,
+		envKeys:      envKeys,
+		res:          res,
+	}
+	enqueueMergeCandidatesLocked(plan, candidates)
+	finalizeMergeCandidateState(rec, candidates, repoURL, effectiveTarget, res)
+	return nil
+}
+
+func resolveMergeBaseSource(rec *nodeStateRecord, upstreamRef string) string {
+	mergeBaseSource := dispatchBaseSource(rec, rec.BasedSource)
+	if strings.TrimSpace(mergeBaseSource) == "" {
+		return upstreamRef
+	}
+	return mergeBaseSource
+}
+
+func ensureMergeEpoch(rec *nodeStateRecord) {
+	if rec.MergeEpoch == 0 {
+		rec.MergeEpoch = 1
+	}
+}
+
+func prepareMergeCandidates(st *persistedRunState, currentPlan *plan.Plan, modulePrefix string, n plan.NodeSpec, rec *nodeStateRecord) []mergeCandidateSource {
+	candidates := collectMergeCandidateSources(st, currentPlan, modulePrefix, n)
+	ensureMergeCandidateTracking(rec)
+	return candidates
+}
+
+// resolveMergeRepoURL chooses the repository a merge clones from.
+func resolveMergeRepoURL(st *persistedRunState, currentPlan *plan.Plan, rec *nodeStateRecord, mat MergePolicy) string {
 	repoURL := strings.TrimSpace(mat.SourceURL)
 	if repoURL == "" {
 		repoURL = inferSingleSourceURL(st, currentPlan)
@@ -3427,9 +3994,92 @@ func (a *RunActor) reconcileMergeNodeLocked(
 			repoURL = pinned
 		}
 	}
+	return repoURL
+}
+
+func recordMergeSourcesKnown(rec *nodeStateRecord, mat MergePolicy, res *reconcilePlanResult) {
+	if !mat.SourcesKnown || (rec.SourcesKnown && slices.Equal(rec.ExpectedSources, mat.Sources)) {
+		return
+	}
+	rec.SourcesKnown = true
+	rec.ExpectedSources = slices.Clone(mat.Sources)
+	res.mutated = true
+}
+
+// ensureMergeAnchorLocked publishes the pinned merge base and reports whether dispatch may proceed.
+func (a *RunActor) ensureMergeAnchorLocked(ctx context.Context, st *persistedRunState, rec *nodeStateRecord, repoURL string, res *reconcilePlanResult) (*string, *string, bool, error) {
+	tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
+	if _, anchorErr := a.ensureBaseAnchorLocked(ctx, st, rec, repoURL, nibexecutor.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}, res); anchorErr != nil {
+		return nil, nil, false, anchorErr
+	}
+	if a.opts.TaskDispatcher != nil && !rec.BaseAnchorPublished {
+		// Async anchor publication is outstanding: every consumer below - the 0-candidate
+		// pass-through and the candidate stream alike - clones from `sofa/base`, so an
+		// unpublished anchor would make the very fetch that defends the pinned base fail.
+		return nil, nil, false, nil
+	}
+	return tokenRef, sshKeyRef, true, nil
+}
+
+// completeZeroCandidateMerge latches a merge whose known source list is empty.
+func completeZeroCandidateMerge(rec *nodeStateRecord, res *reconcilePlanResult) bool {
+	if !rec.SourcesKnown || len(rec.ExpectedSources) != 0 {
+		return false
+	}
+	rec.CommitSHA = rec.BaseSHA
+	rec.LatestTargetSHA = rec.BaseSHA
+	if !hasIncompleteAfterChain(rec) {
+		rec.Status = node.StatusSucceeded
+		res.mutated = true
+	}
+	return true
+}
+
+// applyMergeNodeOverride layers the operator's diverge overlay onto the evaluated merge policy.
+func (a *RunActor) applyMergeNodeOverride(st *persistedRunState, n plan.NodeSpec, rec *nodeStateRecord, evalCtx *hcl.EvalContext, mat MergePolicy, res *reconcilePlanResult) (MergePolicy, error) {
+	override, ok := nodeOverrideForNode(st, rec)
+	if !ok {
+		return mat, nil
+	}
+	derived, err := a.applyNodeOverrideDerivation(n, rec, evalCtx, override)
+	if err != nil {
+		return mat, err
+	}
+	if err := overrideDiagnosticsError(rec.CanonicalAddress, derived.Diagnostics); err != nil {
+		return mat, err
+	}
+	if derived.Merge == nil {
+		return mat, fmt.Errorf("node override for %s did not produce a merge configuration", rec.CanonicalAddress)
+	}
+	persistMergedOverrideHCL(st, rec.CanonicalAddress, derived.MergedHCL, res)
+	// The resolved upstream/sources stay plan-derived (diverge refuses to retarget them), so only
+	// the editable merge policy is taken from the override.
+	overridden, ok := derived.Merge.(MergePolicy)
+	if !ok {
+		return mat, fmt.Errorf("node override for %s produced an unsupported merge configuration %T", rec.CanonicalAddress, derived.Merge)
+	}
+	mat.Strategy = overridden.Strategy
+	mat.MaxReworks = overridden.MaxReworks
+	mat.Sandbox = overridden.Sandbox
+	mat.Gatekeepers = overridden.Gatekeepers
+	mat.Tolerations = slices.Clone(overridden.Tolerations)
+	return mat, nil
+}
+
+// prepareMergeIdentityLocked normalizes the merge target/ref and resolves its base commit.
+func (a *RunActor) prepareMergeIdentityLocked(
+	ctx context.Context,
+	st *persistedRunState,
+	currentPlan *plan.Plan,
+	parentPlans []*plan.Plan,
+	rec *nodeStateRecord,
+	mat MergePolicy,
+	repoURL string,
+	res *reconcilePlanResult,
+) (string, string, bool, error) {
 	effectiveTarget, err := mergeapi.EffectiveTargetBranch(runBranchNamespaces, st.RunID, rec.CanonicalAddress)
 	if err != nil {
-		return err
+		return "", "", false, err
 	}
 	upstreamRef := mat.Upstream.Ref
 	// A seeded merge start node carries a pinned (BasedSource, BaseSHA) pair that a diverged Run
@@ -3451,153 +4101,128 @@ func (a *RunActor) reconcileMergeNodeLocked(
 		rec.WorkBranch = effectiveTarget
 		res.mutated = true
 	}
-
+	if rec.BaseSHA != "" {
+		return effectiveTarget, upstreamRef, false, nil
+	}
 	// Pin the base SHA from the upstream: a known commit SHA is used directly, otherwise the
 	// upstream ref (branch or tag) is resolved through the Git adapter.
-	if rec.BaseSHA == "" {
-		baseSHA := strings.TrimSpace(mat.Upstream.CommitSHA)
-		if baseSHA == "" {
-			resolveRef := upstreamRef
-			if rec.BasePairPinned && rec.BasedSource != "" {
-				resolveRef = rec.BasedSource
-			}
-			var pending bool
-			baseSHA, pending, err = a.tryResolveBranchBaseSHALocked(ctx, st, currentPlan, parentPlans,
-				repoURL, resolveRef, rec, GitOpResolveRef, res)
-			if err != nil {
-				return err
-			}
-			if pending {
-				// The merge base is unresolved: anchoring or streaming candidates from an empty base
-				// would publish a merge result nobody authorised.
-				return nil
-			}
+	baseSHA := strings.TrimSpace(mat.Upstream.CommitSHA)
+	if baseSHA == "" {
+		resolveRef := upstreamRef
+		if rec.BasePairPinned && rec.BasedSource != "" {
+			resolveRef = rec.BasedSource
 		}
-		rec.BaseSHA = baseSHA
-		res.mutated = true
-	}
-
-	if mat.SourcesKnown && (!rec.SourcesKnown || !slices.Equal(rec.ExpectedSources, mat.Sources)) {
-		rec.SourcesKnown = true
-		rec.ExpectedSources = slices.Clone(mat.Sources)
-		res.mutated = true
-	}
-
-	if rec.MergeEpoch == 0 {
-		rec.MergeEpoch = 1
-	}
-
-	// Anchor the pinned merge base before anything can consume it - and specifically before the
-	// zero-candidate pass-through below, which publishes BaseSHA as the merge output. The target
-	// branch is initialized from BasedSource@BaseSHA, so that ref must survive a source rewrite
-	// even when the merge has no candidate to stream.
-	tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
-	if _, anchorErr := a.ensureBaseAnchorLocked(ctx, st, rec, repoURL, nibexecutor.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}, res); anchorErr != nil {
-		return anchorErr
-	}
-	if a.opts.TaskDispatcher != nil && !rec.BaseAnchorPublished {
-		// Async anchor publication is outstanding: every consumer below - the 0-candidate
-		// pass-through and the candidate stream alike - clones from `sofa/base`, so an
-		// unpublished anchor would make the very fetch that defends the pinned base fail.
-		return nil
-	}
-
-	// Handle 0-candidate merge (e.g., empty dynamic_worker) immediately when SourcesKnown and empty.
-	if rec.SourcesKnown && len(rec.ExpectedSources) == 0 {
-		rec.CommitSHA = rec.BaseSHA
-		rec.LatestTargetSHA = rec.BaseSHA
-		if !hasIncompleteAfterChain(rec) {
-			rec.Status = node.StatusSucceeded
-			res.mutated = true
+		var pending bool
+		baseSHA, pending, err = a.tryResolveBranchBaseSHALocked(ctx, st, currentPlan, parentPlans,
+			repoURL, resolveRef, rec, GitOpResolveRef, res)
+		if err != nil {
+			return "", "", false, err
 		}
-		return nil
+		if pending {
+			return "", "", true, nil
+		}
 	}
+	rec.BaseSHA = baseSHA
+	res.mutated = true
+	return effectiveTarget, upstreamRef, false, nil
+}
 
-	// Identify candidate-producing upstream nodes and stream any completed ones immediately.
-	candidates := collectMergeCandidateSources(st, currentPlan, modulePrefix, n)
-	ensureMergeCandidateTracking(rec)
-	sandboxCfg, err := extractMergeSandboxConfig(mat.Sandbox, evalCtx, currentPlan, parentPlans)
-	if err != nil {
-		return err
-	}
-	envKeys, _ := actorcfg.ExtractNodeEnvRefs(loaded.Plan, rec.CanonicalAddress)
-
-	mergeBaseSource := dispatchBaseSource(rec, rec.BasedSource)
-	if strings.TrimSpace(mergeBaseSource) == "" {
-		mergeBaseSource = upstreamRef
-	}
-
+// registerMergeBranchLocked pre-registers the Run-exclusive merge branch exactly once.
+func (a *RunActor) registerMergeBranchLocked(st *persistedRunState, rec *nodeStateRecord, repoURL, effectiveTarget string, res *reconcilePlanResult) error {
 	// Pre-register Run-exclusive KindMergeBranch directly in st.Ledger once per (branch, epoch, baseSHA)
 	// so MergeActor.EnqueueCandidate never synchronously calls back into RunActor.RegisterManagedBranch
 	// under Dapr's turn lock.
-	if rec.BaseSHA != "" && repoURL != "" &&
-		!isMergeBranchRegisteredInLedger(st.Ledger, repoURL, effectiveTarget, rec.CanonicalAddress, rec.MergeEpoch, rec.BaseSHA) {
-		ledger, lErr := restoreLedger(st.Ledger)
-		if lErr != nil {
-			return lErr
-		}
-		if err := ledger.Register(repoURL, effectiveTarget, rec.BaseSHA, gitx.KindMergeBranch, rec.CanonicalAddress, rec.MergeEpoch); err != nil {
-			return err
-		}
-		st.Ledger = ledger.Snapshot()
-		res.mutated = true
+	if rec.BaseSHA == "" || repoURL == "" ||
+		isMergeBranchRegisteredInLedger(st.Ledger, repoURL, effectiveTarget, rec.CanonicalAddress, rec.MergeEpoch, rec.BaseSHA) {
+		return nil
 	}
+	ledger, err := restoreLedger(st.Ledger)
+	if err != nil {
+		return err
+	}
+	if err := ledger.Register(repoURL, effectiveTarget, rec.BaseSHA, gitx.KindMergeBranch, rec.CanonicalAddress, rec.MergeEpoch); err != nil {
+		return err
+	}
+	st.Ledger = ledger.Snapshot()
+	res.mutated = true
+	return nil
+}
 
+// mergeDispatchPlan carries the evaluated inputs shared by the enqueue and finalize helpers.
+type mergeDispatchPlan struct {
+	st           *persistedRunState
+	currentPlan  *plan.Plan
+	modulePrefix string
+	n            plan.NodeSpec
+	rec          *nodeStateRecord
+	mat          MergePolicy
+	repoURL      string
+	target       string
+	mergeBase    string
+	tokenRef     *string
+	sshKeyRef    *string
+	sandboxCfg   sandboxspec.SandboxConfig
+	envKeys      []string
+	res          *reconcilePlanResult
+}
+
+// enqueueMergeCandidatesLocked streams every untracked completed candidate to the MergeActor.
+func enqueueMergeCandidatesLocked(p mergeDispatchPlan, candidates []mergeCandidateSource) {
 	for _, cand := range candidates {
-		if st.ManualPaused || st.Status == RunStatusPausing {
+		if p.st.ManualPaused || p.st.Status == RunStatusPausing {
 			break
 		}
-		track := mergeTrackFor(rec, cand.canonAddr, cand.epoch)
-		if track.State != protocol.MergeTrackUntracked {
-			continue
-		}
-		if cand.workBranch == "" {
+		track := mergeTrackFor(p.rec, cand.canonAddr, cand.epoch)
+		if track.State != protocol.MergeTrackUntracked || cand.workBranch == "" {
 			continue
 		}
 		transition := protocol.LookupMergeTransition(track.State, protocol.MergeEvBeginEnqueue, true)
 		track.State = transition.NextState
-		setMergeCandidateState(rec, cand.canonAddr, track)
-		if rec.Status == node.StatusPending {
-			rec.Status = node.StatusRunning
+		setMergeCandidateState(p.rec, cand.canonAddr, track)
+		if p.rec.Status == node.StatusPending {
+			p.rec.Status = node.StatusRunning
 		}
-		res.mutated = true
-		res.enqueues = append(res.enqueues, enqueueMergeAction{
-			mergeCanonAddr: rec.CanonicalAddress,
+		p.res.mutated = true
+		p.res.enqueues = append(p.res.enqueues, enqueueMergeAction{
+			mergeCanonAddr: p.rec.CanonicalAddress,
 			sourceCanon:    cand.canonAddr,
 			sourceEpoch:    cand.epoch,
-			mergeEpoch:     rec.MergeEpoch,
-			repoURL:        repoURL,
-			targetBranch:   effectiveTarget,
+			mergeEpoch:     p.rec.MergeEpoch,
+			repoURL:        p.repoURL,
+			targetBranch:   p.target,
 			req: &mergeapi.EnqueueCandidateReq{
-				RunID:               st.RunID,
-				MergeNodeAddr:       rec.CanonicalAddress,
-				MergeEpoch:          rec.MergeEpoch,
+				RunID:               p.st.RunID,
+				MergeNodeAddr:       p.rec.CanonicalAddress,
+				MergeEpoch:          p.rec.MergeEpoch,
 				SourceNodeAddr:      cand.canonAddr,
 				SourceEpoch:         cand.epoch,
-				RepoURL:             repoURL,
-				BasedSource:         mergeBaseSource,
-				BaseSHA:             rec.BaseSHA,
-				BranchPreRegistered: rec.BaseSHA != "" && repoURL != "",
+				RepoURL:             p.repoURL,
+				BasedSource:         p.mergeBase,
+				BaseSHA:             p.rec.BaseSHA,
+				BranchPreRegistered: p.rec.BaseSHA != "" && p.repoURL != "",
 				CandidateBranch:     cand.candidateBranch,
 				CandidateCommitSHA:  cand.commitSHA,
-				Strategy:            string(nibexecutor.NormalizeMergeStrategy(mat.Strategy)),
-				Namespace:           st.Namespace,
-				RunOverrides:        maps.Clone(st.RunOverrides),
-				RequiredEnvKeys:     envKeys,
-				TokenRef:            tokenRef,
-				SSHKeyRef:           sshKeyRef,
-				Auth:                nibexecutor.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef},
-				RequiredArch:        st.RequiredArch,
-				Sandbox:             sandboxCfg,
-				Gatekeepers:         slices.Clone(mat.Gatekeepers),
-				Tolerations:         slices.Clone(mat.Tolerations),
-				PlanBlobKey:         st.PlanBlobKey,
-				PlanSHA256:          st.PlanSHA256,
-				BundlePath:          currentPlan.BundlePath(),
+				Strategy:            string(nibexecutor.NormalizeMergeStrategy(p.mat.Strategy)),
+				Namespace:           p.st.Namespace,
+				RunOverrides:        maps.Clone(p.st.RunOverrides),
+				RequiredEnvKeys:     p.envKeys,
+				TokenRef:            p.tokenRef,
+				SSHKeyRef:           p.sshKeyRef,
+				Auth:                nibexecutor.AuthConfig{TokenRef: p.tokenRef, SSHKeyRef: p.sshKeyRef},
+				RequiredArch:        p.st.RequiredArch,
+				Sandbox:             p.sandboxCfg,
+				Gatekeepers:         slices.Clone(p.mat.Gatekeepers),
+				Tolerations:         slices.Clone(p.mat.Tolerations),
+				PlanBlobKey:         p.st.PlanBlobKey,
+				PlanSHA256:          p.st.PlanSHA256,
+				BundlePath:          p.currentPlan.BundlePath(),
 			},
 		})
 	}
+}
 
+// finalizeMergeCandidateState latches SUCCEEDED and records recovery/rework intents.
+func finalizeMergeCandidateState(rec *nodeStateRecord, candidates []mergeCandidateSource, repoURL, targetBranch string, res *reconcilePlanResult) {
 	if rec.SourcesKnown && len(rec.ExpectedSources) > 0 && len(candidates) >= len(rec.ExpectedSources) {
 		allMerged := true
 		for _, cand := range candidates {
@@ -3614,11 +4239,9 @@ func (a *RunActor) reconcileMergeNodeLocked(
 			res.mutated = true
 		}
 	}
-
 	if mergeRecoveryNeeded(rec) {
-		res.addMergeRecovery(repoURL, effectiveTarget, rec.CanonicalAddress)
+		res.addMergeRecovery(repoURL, targetBranch, rec.CanonicalAddress)
 	}
-
 	for source, track := range rec.MergeCandidates {
 		if track.State != protocol.MergeTrackReworkAdvancing || track.TargetSourceEpoch == 0 {
 			continue
@@ -3632,7 +4255,6 @@ func (a *RunActor) reconcileMergeNodeLocked(
 			reason:         track.ReworkReason,
 		})
 	}
-	return nil
 }
 
 // mergeRecoveryNeeded reports whether a merge node still owns an in-flight
@@ -4223,8 +4845,10 @@ func (a *RunActor) ensureBaseAnchorLocked(ctx context.Context, st *persistedRunS
 	// over verbatim would only work when that key happens to also be an exported variable, and the
 	// anchor push is mandatory before dispatch. Resolution is deferred to the first publication
 	// request so an already anchored node costs no config-manager round trip per reconcile.
-	var pubAuth nibexecutor.AuthConfig
-	authResolved := false
+	var (
+		pubAuth      nibexecutor.AuthConfig
+		authResolved bool
+	)
 	resolvePubAuth := func() (nibexecutor.AuthConfig, error) {
 		if authResolved {
 			return pubAuth, nil
@@ -4246,27 +4870,22 @@ func (a *RunActor) ensureBaseAnchorLocked(ctx context.Context, st *persistedRunS
 		// The same commit is already anchored for this epoch: an idempotent retry only needs the
 		// publication step if the previous attempt never reached the remote.
 		if !rec.BaseAnchorPublished {
-			if async {
-				a.queueGitTaskLocked(st, rec, GitOpPublishAnchor, repoURL, anchorRef, baseSHA,
-					rec.BaseAnchorExpectedOldSHA, auth.TokenRef, auth.SSHKeyRef, res)
-				return anchorRef, nil
-			}
-			pubAuth, aerr := resolvePubAuth()
-			if aerr != nil {
-				return "", aerr
-			}
-			res.anchors = append(res.anchors, baseAnchorAction{
-				canonAddr:      rec.CanonicalAddress,
-				repoURL:        repoURL,
-				baseSHA:        baseSHA,
-				anchorRef:      anchorRef,
-				expectedOldSHA: rec.BaseAnchorExpectedOldSHA,
-				auth:           pubAuth,
-			})
+			return a.publishOrQueueBaseAnchorLocked(st, rec, res, repoURL, baseSHA, anchorRef,
+				rec.BaseAnchorExpectedOldSHA, auth, async, resolvePubAuth)
 		}
 		return anchorRef, nil
 	}
 
+	expectedOldSHA, err := a.registerBaseAnchorLocked(st, rec, repoURL, anchorRef, baseSHA, res)
+	if err != nil {
+		return "", err
+	}
+	return a.publishOrQueueBaseAnchorLocked(st, rec, res, repoURL, baseSHA, anchorRef,
+		expectedOldSHA, auth, async, resolvePubAuth)
+}
+
+// registerBaseAnchorLocked moves the Run ledger to the anchor commit and latches the lease.
+func (a *RunActor) registerBaseAnchorLocked(st *persistedRunState, rec *nodeStateRecord, repoURL, anchorRef, baseSHA string, res *reconcilePlanResult) (string, error) {
 	epoch := rec.CurrentEpoch
 	if epoch == 0 {
 		epoch = 1
@@ -4297,14 +4916,27 @@ func (a *RunActor) ensureBaseAnchorLocked(ctx context.Context, st *persistedRunS
 	// the ref as a compare-and-swap against the tip the ledger authorised.
 	rec.BaseAnchorExpectedOldSHA = expectedOldSHA
 	res.mutated = true
+	return expectedOldSHA, nil
+}
+
+// publishOrQueueBaseAnchorLocked queues the async Git op or records the synchronous action.
+func (a *RunActor) publishOrQueueBaseAnchorLocked(
+	st *persistedRunState,
+	rec *nodeStateRecord,
+	res *reconcilePlanResult,
+	repoURL, baseSHA, anchorRef, expectedOldSHA string,
+	auth nibexecutor.AuthConfig,
+	async bool,
+	resolvePubAuth func() (nibexecutor.AuthConfig, error),
+) (string, error) {
 	if async {
 		a.queueGitTaskLocked(st, rec, GitOpPublishAnchor, repoURL, anchorRef, baseSHA,
 			expectedOldSHA, auth.TokenRef, auth.SSHKeyRef, res)
 		return anchorRef, nil
 	}
-	pubAuth, aerr := resolvePubAuth()
-	if aerr != nil {
-		return "", aerr
+	pubAuth, err := resolvePubAuth()
+	if err != nil {
+		return "", err
 	}
 	res.anchors = append(res.anchors, baseAnchorAction{
 		canonAddr:      rec.CanonicalAddress,
@@ -4424,74 +5056,20 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	// An operator node override replaces the planned declaration with an audited effective one for
 	// this dispatch only. It must be applied before anything derives from mat - the resource catalog,
 	// the imports and the credential set all read the effective configuration.
-	originalMat := mat
-	var nodeOverride PersistedNodeOverride
-	hasNodeOverride := false
-	if override, ok := nodeOverrideForNode(st, rec); ok {
-		derived, deriveErr := a.applyNodeOverrideDerivation(plannedNode, rec, evalCtx, override)
-		if deriveErr != nil {
-			return false, deriveErr
-		}
-		if err := overrideDiagnosticsError(rec.CanonicalAddress, derived.Diagnostics); err != nil {
-			return false, err
-		}
-		effective, err := effectiveWorkerFromOverride(derived, rec)
-		if err != nil {
-			return false, err
-		}
-		persistMergedOverrideHCL(st, rec.CanonicalAddress, derived.MergedHCL, res)
-		mat = *effective
-		nodeOverride = override
-		hasNodeOverride = true
+	originalMat, mat, nodeOverride, hasNodeOverride, err := a.applyWorkerOverride(st, plannedNode, rec, evalCtx, mat, res)
+	if err != nil {
+		return false, err
 	}
-	repoURL := ""
-	if locked != nil {
-		// A rolling baseline wins over the plan attributes: the slice must clone the URL its
-		// predecessor actually published on, never the original upstream.
-		repoURL = strings.TrimSpace(locked.repoURL)
-	}
-	// A pinned start baseline is a (repoURL, ref, SHA) unit: the commit may live on the repository
-	// the diverging caller declared and not on the plan upstream at all, so the seeded repository
-	// must survive reconcile exactly like the seeded ref and SHA. The pin latch is released with
-	// the pair by clearBasePair on an intentional re-baseline.
-	if repoURL == "" && rec.BasePairPinned {
-		repoURL = strings.TrimSpace(rec.RepoURL)
-	}
-	if repoURL == "" {
-		repoURL = strings.TrimSpace(mat.SourceURL)
-	}
-	if repoURL == "" {
-		repoURL = strings.TrimSpace(mat.UpstreamURL)
-	}
-	if repoURL == "" {
-		repoURL = inferSingleSourceURL(st, currentPlan)
-	}
+	repoURL := resolveWorkerRepoURL(st, currentPlan, rec, mat, locked)
 
-	var basedSource, baseSHA string
-	if locked != nil {
-		basedSource = strings.TrimSpace(locked.ref)
-		baseSHA = strings.TrimSpace(locked.sha)
-		if basedSource == "" {
-			basedSource = baseSHA
-		}
-		if baseSHA == "" {
-			return false, fmt.Errorf("%s rolling baseline has no commit: the predecessor published no (work_branch, commit_sha) pair", rec.CanonicalAddress)
-		}
-	} else {
-		var pairErr error
-		var pending bool
-		basedSource, baseSHA, pending, pairErr = resolveWorkerBasePairPending(rec, mat, func(source string) (string, bool, error) {
-			return a.tryResolveBranchBaseSHALocked(ctx, st, currentPlan, parentPlans, repoURL, source,
-				rec, GitOpResolveRef, res)
-		})
-		if pairErr != nil {
-			return false, pairErr
-		}
-		if pending {
-			// The node is suspended on an out-of-turn ref resolution: it must stay PENDING, and no
-			// baseline may be pinned before the resolution lands.
-			return false, nil
-		}
+	basedSource, baseSHA, pending, err := a.resolveWorkerBaselineLocked(ctx, st, currentPlan, parentPlans, rec, mat, repoURL, locked, res)
+	if err != nil {
+		return false, err
+	}
+	if pending {
+		// The node is suspended on an out-of-turn ref resolution: it must stay PENDING, and no
+		// baseline may be pinned before the resolution lands.
+		return false, nil
 	}
 
 	rec.RepoURL = repoURL
@@ -4499,16 +5077,10 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	rec.BaseSHA = baseSHA
 	rec.WorkBranch = gitx.WorkBranchName(runBranchNamespaces, st.RunID, rec.CanonicalAddress)
 
-	sysPrompt, err := optionalCtyString(mat.SystemPrompt, rec.CanonicalAddress+".system_prompt")
+	sysPrompt, promptStr, err := workerPrompts(mat, rec)
 	if err != nil {
 		return false, err
 	}
-	promptStr, err := optionalCtyString(mat.Prompt, rec.CanonicalAddress+".prompt")
-	if err != nil {
-		return false, err
-	}
-	qcPromptStr := ""
-
 	sandboxes, harnesses, providers, mcpServers, mcpResources, toolsMap, toolEnvs, err := extractNodeResourceCatalog(loaded.Plan, currentPlan, parentPlans)
 	if err != nil {
 		return false, fmt.Errorf("extract resource catalog for %s: %w", rec.CanonicalAddress, err)
@@ -4543,13 +5115,9 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	if _, anchorErr := a.ensureBaseAnchorLocked(ctx, st, rec, repoURL, nibexecutor.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}, res); anchorErr != nil {
 		return false, anchorErr
 	}
-	matJSON := mat.Raw
-	if len(matJSON) == 0 {
-		encoded, matErr := json.Marshal(mat)
-		if matErr != nil {
-			return false, fmt.Errorf("run: encode worker config: %w", matErr)
-		}
-		matJSON = encoded
+	matJSON, err := encodeWorkerConfig(mat)
+	if err != nil {
+		return false, err
 	}
 	if a.opts.TaskDispatcher != nil && !rec.BaseAnchorPublished {
 		// Async anchor publication is outstanding: cloning from an unpublished `sofa/base` ref
@@ -4557,11 +5125,141 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 		return false, nil
 	}
 
+	*out = append(*out, a.newWorkerDispatchAction(st, currentPlan, rec, matJSON, sysPrompt, promptStr,
+		repoURL, basedSource, baseSHA, tokenRef, sshKeyRef, envKeys, sensitiveVarValues,
+		sandboxes, harnesses, providers, mcpServers, mcpResources, toolsMap, toolEnvs, imports))
+	_ = evalScope
+	_ = plannedNode
+	return true, nil
+}
+
+func workerPrompts(mat WorkerConfig, rec *nodeStateRecord) (string, string, error) {
+	sysPrompt, err := optionalCtyString(mat.SystemPrompt, rec.CanonicalAddress+".system_prompt")
+	if err != nil {
+		return "", "", err
+	}
+	promptStr, err := optionalCtyString(mat.Prompt, rec.CanonicalAddress+".prompt")
+	if err != nil {
+		return "", "", err
+	}
+	return sysPrompt, promptStr, nil
+}
+
+func encodeWorkerConfig(mat WorkerConfig) ([]byte, error) {
+	if len(mat.Raw) > 0 {
+		return mat.Raw, nil
+	}
+	encoded, err := json.Marshal(mat)
+	if err != nil {
+		return nil, fmt.Errorf("run: encode worker config: %w", err)
+	}
+	return encoded, nil
+}
+
+// applyWorkerOverride derives and persists the effective node override, if any.
+func (a *RunActor) applyWorkerOverride(st *persistedRunState, plannedNode plan.NodeSpec, rec *nodeStateRecord, evalCtx *hcl.EvalContext, mat WorkerConfig, res *reconcilePlanResult) (WorkerConfig, WorkerConfig, PersistedNodeOverride, bool, error) {
+	originalMat := mat
+	override, ok := nodeOverrideForNode(st, rec)
+	if !ok {
+		return originalMat, mat, PersistedNodeOverride{}, false, nil
+	}
+	derived, err := a.applyNodeOverrideDerivation(plannedNode, rec, evalCtx, override)
+	if err != nil {
+		return originalMat, mat, PersistedNodeOverride{}, false, err
+	}
+	if err := overrideDiagnosticsError(rec.CanonicalAddress, derived.Diagnostics); err != nil {
+		return originalMat, mat, PersistedNodeOverride{}, false, err
+	}
+	effective, err := effectiveWorkerFromOverride(derived, rec)
+	if err != nil {
+		return originalMat, mat, PersistedNodeOverride{}, false, err
+	}
+	persistMergedOverrideHCL(st, rec.CanonicalAddress, derived.MergedHCL, res)
+	return originalMat, *effective, override, true, nil
+}
+
+// resolveWorkerRepoURL chooses the repository a slice clones from.
+func resolveWorkerRepoURL(st *persistedRunState, currentPlan *plan.Plan, rec *nodeStateRecord, mat WorkerConfig, locked *workerDispatchBaseline) string {
+	if locked != nil {
+		// A rolling baseline wins over the plan attributes: the slice must clone the URL its
+		// predecessor actually published on, never the original upstream.
+		if repoURL := strings.TrimSpace(locked.repoURL); repoURL != "" {
+			return repoURL
+		}
+	}
+	// A pinned start baseline is a (repoURL, ref, SHA) unit: the commit may live on the repository
+	// the diverging caller declared and not on the plan upstream at all, so the seeded repository
+	// must survive reconcile exactly like the seeded ref and SHA. The pin latch is released with
+	// the pair by clearBasePair on an intentional re-baseline.
+	if rec.BasePairPinned {
+		if repoURL := strings.TrimSpace(rec.RepoURL); repoURL != "" {
+			return repoURL
+		}
+	}
+	if repoURL := strings.TrimSpace(mat.SourceURL); repoURL != "" {
+		return repoURL
+	}
+	if repoURL := strings.TrimSpace(mat.UpstreamURL); repoURL != "" {
+		return repoURL
+	}
+	return inferSingleSourceURL(st, currentPlan)
+}
+
+// resolveWorkerBaselineLocked derives the (ref, sha) baseline of one dispatch.
+func (a *RunActor) resolveWorkerBaselineLocked(
+	ctx context.Context,
+	st *persistedRunState,
+	currentPlan *plan.Plan,
+	parentPlans []*plan.Plan,
+	rec *nodeStateRecord,
+	mat WorkerConfig,
+	repoURL string,
+	locked *workerDispatchBaseline,
+	res *reconcilePlanResult,
+) (string, string, bool, error) {
+	if locked != nil {
+		basedSource := strings.TrimSpace(locked.ref)
+		baseSHA := strings.TrimSpace(locked.sha)
+		if basedSource == "" {
+			basedSource = baseSHA
+		}
+		if baseSHA == "" {
+			return "", "", false, fmt.Errorf("%s rolling baseline has no commit: the predecessor published no (work_branch, commit_sha) pair", rec.CanonicalAddress)
+		}
+		return basedSource, baseSHA, false, nil
+	}
+	basedSource, baseSHA, pending, err := resolveWorkerBasePairPending(rec, mat, func(source string) (string, bool, error) {
+		return a.tryResolveBranchBaseSHALocked(ctx, st, currentPlan, parentPlans, repoURL, source,
+			rec, GitOpResolveRef, res)
+	})
+	if err != nil {
+		return "", "", false, err
+	}
+	return basedSource, baseSHA, pending, nil
+}
+
+// newWorkerDispatchAction assembles the StartOrResume request for one prepared worker.
+func (a *RunActor) newWorkerDispatchAction(
+	st *persistedRunState,
+	currentPlan *plan.Plan,
+	rec *nodeStateRecord,
+	matJSON []byte,
+	sysPrompt, promptStr, repoURL, basedSource, baseSHA string,
+	tokenRef, sshKeyRef *string,
+	envKeys, sensitiveVarValues []string,
+	sandboxes map[string]sandboxspec.SandboxConfig,
+	harnesses map[string]harnessspec.HarnessConfig,
+	providers map[string]provider.Config,
+	mcpServers []mcppkg.Config,
+	mcpResources []toolruntime.MCPResourceSpec,
+	toolsMap map[string]plan.ToolSpec,
+	toolEnvs map[string]nibexecutor.ExternalToolEnvConfig,
+	imports []artifact.ImportRequest,
+) dispatchNodeAction {
 	// The node fences branch registrations locally (slice 108b), so it needs the same protected
 	// source set the run ledger enforces. The set is read from the authoritative ledger snapshot.
 	protectedSources := slices.Clone(st.Ledger.ProtectedSources)
-
-	*out = append(*out, dispatchNodeAction{
+	return dispatchNodeAction{
 		canonAddr: rec.CanonicalAddress,
 		req: &node.StartOrResumeReq{
 			RunID:                 st.RunID,
@@ -4582,7 +5280,7 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 			Worker:                matJSON,
 			SystemPrompt:          sysPrompt,
 			Prompt:                promptStr,
-			QCPrompt:              qcPromptStr,
+			QCPrompt:              "",
 			Sandboxes:             sandboxes,
 			Harnesses:             harnesses,
 			ModelProviders:        providers,
@@ -4600,11 +5298,7 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 			StallTimeout:          st.StallTimeout,
 			WatchdogCheckInterval: st.WatchdogCheckInterval,
 		},
-	})
-	_ = evalCtx
-	_ = evalScope
-	_ = plannedNode
-	return true, nil
+	}
 }
 
 // OnNodeEvent handles NodeActor lifecycle transitions and fallback rework cascades.
@@ -4613,46 +5307,16 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 		return &OnNodeEventResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "notification is nil"}, nil
 	}
 
-	var advanceAct *struct {
-		canonAddr string
-		req       *node.AdvanceForReworkReq
-	}
-	var resetActs []string
-	var cancelMerges []cancelMergeAction
-	var shouldReconcile bool
-	var statusChanged bool
-	resetReason := "upstream fallback cascade"
-
 	a.mu.Lock()
-	st, exists, err := a.loadStateLocked(ctx)
-	if err != nil {
-		a.mu.Unlock()
-		return nil, err
+	st, resp, err := a.beginNodeEventLocked(ctx, notice)
+	if err != nil || resp != nil {
+		return resp, err
 	}
-	if !exists {
+	// An unknown node is rejected before the ledger merge, exactly as before: a stray event must
+	// never mutate the authoritative branch ledger.
+	if _, notFoundResp := lookupNodeEventRecord(st, notice); notFoundResp != nil {
 		a.mu.Unlock()
-		return &OnNodeEventResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
-	}
-	if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
-		status := st.Status
-		a.mu.Unlock()
-		return &OnNodeEventResp{
-			Accepted:     false,
-			RunStatus:    status,
-			ErrorCode:    ErrCodeConflict,
-			ErrorMessage: fmt.Sprintf("run is %s; node events are no longer accepted", status),
-		}, nil
-	}
-
-	rec, ok := st.Nodes[notice.NodeAddr]
-	if !ok {
-		a.mu.Unlock()
-		return &OnNodeEventResp{
-			Accepted:     false,
-			RunStatus:    st.Status,
-			ErrorCode:    ErrCodeNotFound,
-			ErrorMessage: fmt.Sprintf("node %q not found", notice.NodeAddr),
-		}, nil
+		return notFoundResp, nil
 	}
 	// Branch registrations travel with the node event snapshot (slice 108b). Merging them before the
 	// status reduction keeps the ledger consistent for every reduction branch below, and persisting
@@ -4663,404 +5327,37 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 			return nil, saveErr
 		}
 	}
-	if notice.TrapAnswer == nil && isDuplicateAckedNodeEvent(rec, notice) {
-		guard := cloneFallbackAdvanceGuard(rec.FallbackAdvancing)
-		runStatus := st.Status
-		manualPaused := st.ManualPaused
-		async := a.isAsyncMode()
-		a.mu.Unlock()
-		if async {
-			// A pure reducer must not run the advance RPC on this turn; the wake replays it.
-			if notice.Status == node.StatusFallbackTriggered && guard != nil && !manualPaused {
-				a.wakeReconcileAsync(ctx, "fallback_retry")
-			}
-			return &OnNodeEventResp{Accepted: true, Duplicate: true, RunStatus: runStatus}, nil
+	if _, early, handled, unlocked := a.checkNodeEventIntakeLocked(ctx, st, notice); handled {
+		if !unlocked {
+			a.mu.Unlock()
 		}
-		if notice.Status == node.StatusFallbackTriggered && guard != nil {
-			a.retryFallbackAdvance(ctx, guard, notice)
-		}
-		return &OnNodeEventResp{Accepted: true, RunStatus: runStatus}, nil
-	}
-	if notice.Epoch > 0 && rec.CurrentEpoch > notice.Epoch {
-		a.mu.Unlock()
-		return &OnNodeEventResp{
-			Accepted:   false,
-			StaleEpoch: true,
-			RunStatus:  st.Status,
-		}, nil
-	}
-	if isSupersededSameEpochProgressEvent(rec, notice) {
-		runStatus := st.Status
-		a.mu.Unlock()
-		return &OnNodeEventResp{Accepted: true, Duplicate: true, RunStatus: runStatus}, nil
+		return early, nil
 	}
 
-	loaded, err := a.ensureArchiveLoadedNoLockHint(&st)
+	loaded, stateErr, gone, err := a.loadArchiveForNodeEventLocked(ctx, &st)
+	if err != nil {
+		return nil, err
+	}
+	if stateErr != nil || gone {
+		a.mu.Unlock()
+		return &OnNodeEventResp{Accepted: false, ErrorCode: ErrCodeNotFound}, nil //nolint:nilerr // a missing run after archive reload is surfaced as NotFound
+	}
+	rec, earlyResp, handled, unlocked := a.checkNodeEventIntakeLocked(ctx, st, notice)
+	if handled {
+		if !unlocked {
+			a.mu.Unlock()
+		}
+		return earlyResp, nil
+	}
+
+	effects, delta, earlyResp, err := a.reduceNodeEventLocked(&st, loaded, rec, notice)
 	if err != nil {
 		a.mu.Unlock()
-		loaded, err = a.ensureArchiveLoaded(ctx, st)
-		if err != nil {
-			return nil, err
-		}
-		a.mu.Lock()
-		st, exists, err = a.loadStateLocked(ctx)
-		if err != nil || !exists {
-			a.mu.Unlock()
-			return &OnNodeEventResp{Accepted: false, ErrorCode: ErrCodeNotFound}, nil //nolint:nilerr // a missing run after archive reload is surfaced as NotFound
-		}
+		return nil, err
 	}
-
-	rec, ok = st.Nodes[notice.NodeAddr]
-	if !ok {
+	if earlyResp != nil {
 		a.mu.Unlock()
-		return &OnNodeEventResp{
-			Accepted:     false,
-			RunStatus:    st.Status,
-			ErrorCode:    ErrCodeNotFound,
-			ErrorMessage: fmt.Sprintf("node %q not found", notice.NodeAddr),
-		}, nil
-	}
-	if notice.TrapAnswer == nil && isDuplicateAckedNodeEvent(rec, notice) {
-		guard := cloneFallbackAdvanceGuard(rec.FallbackAdvancing)
-		runStatus := st.Status
-		manualPaused := st.ManualPaused
-		async := a.isAsyncMode()
-		a.mu.Unlock()
-		if async {
-			// A pure reducer must not run the advance RPC on this turn; the wake replays it.
-			if notice.Status == node.StatusFallbackTriggered && guard != nil && !manualPaused {
-				a.wakeReconcileAsync(ctx, "fallback_retry")
-			}
-			return &OnNodeEventResp{Accepted: true, Duplicate: true, RunStatus: runStatus}, nil
-		}
-		if notice.Status == node.StatusFallbackTriggered && guard != nil {
-			a.retryFallbackAdvance(ctx, guard, notice)
-		}
-		return &OnNodeEventResp{Accepted: true, RunStatus: runStatus}, nil
-	}
-	if notice.Epoch > 0 && rec.CurrentEpoch > notice.Epoch {
-		a.mu.Unlock()
-		return &OnNodeEventResp{
-			Accepted:   false,
-			StaleEpoch: true,
-			RunStatus:  st.Status,
-		}, nil
-	}
-	if isSupersededSameEpochProgressEvent(rec, notice) {
-		runStatus := st.Status
-		a.mu.Unlock()
-		return &OnNodeEventResp{Accepted: true, Duplicate: true, RunStatus: runStatus}, nil
-	}
-	if notice.Epoch > rec.CurrentEpoch {
-		rec.CurrentEpoch = notice.Epoch
-	}
-	prevStatus := st.Status
-	nodePrevStatus := rec.Status
-	nodePrevErr := rec.ErrorMessage
-	nodePrevProjection := nodeProjectionFingerprint(&st, rec)
-	var nodeEventChanged *nodeStateRecord
-	var nodeTopologyTouched bool
-
-	if notice.TrapAnswer != nil {
-		cardID := strings.TrimSpace(notice.TrapAnswer.CardID)
-		if cardID != "" && rec.LastAckedTrapCardID == cardID {
-			runStatus := st.Status
-			a.mu.Unlock()
-			return &OnNodeEventResp{Accepted: true, Duplicate: true, RunStatus: runStatus}, nil
-		}
-		trapAct, tErr := applyTrapAnswerLocked(&st, loaded, rec, notice)
-		if tErr != nil {
-			// A rejected trap answer leaves the card PENDING and the chain parked. In async mode the
-			// error is absorbed as a semantic response so the redelivery does not poison the turn.
-			if a.isAsyncMode() && (errors.Is(tErr, node.ErrInvalidInput) || errors.Is(tErr, node.ErrInvalidDecision)) {
-				runStatus := st.Status
-				a.mu.Unlock()
-				return &OnNodeEventResp{
-					Accepted:     false,
-					RunStatus:    runStatus,
-					ErrorCode:    ErrCodeInvalidInput,
-					ErrorMessage: tErr.Error(),
-				}, nil
-			}
-			a.mu.Unlock()
-			return nil, tErr
-		}
-		if cardID != "" {
-			rec.LastAckedTrapCardID = cardID
-		}
-		resetActs = trapAct.resetActs
-		cancelMerges = trapAct.cancelMerges
-		advanceAct = trapAct.advance
-		shouldReconcile = trapAct.reconcile
-		resetReason = trapAct.resetReason
-	} else {
-		switch notice.Status {
-		case node.StatusQueuedSlot, node.StatusRunning:
-			rec.Status = notice.Status
-			if notice.Status == node.StatusRunning {
-				rec.ErrorMessage = ""
-			}
-			switch {
-			case st.Status == RunStatusWaitingHuman && !hasWaitingHuman(&st):
-				st.Status = RunStatusRunning
-			case st.Status == RunStatusFailed && !st.ManualPaused:
-				// A targeted wake re-opens ONLY the notified node. Siblings that stayed FAILED keep
-				// their own status and error message; the Run just becomes schedulable again.
-				st.Status = RunStatusRunning
-				st.ErrorMessage = ""
-				rec.ErrorMessage = ""
-				shouldReconcile = true
-			}
-
-		case node.StatusWaitingHuman:
-			rec.Status = node.StatusWaitingHuman
-			// A parked serialized_worker slice parks the whole rolling chain immediately.
-			if rec.ParentDynamicAddr != "" {
-				if dynRec := st.Nodes[rec.ParentDynamicAddr]; dynRec != nil && dynRec.Kind == "serialized_worker" {
-					updateDynamicAggregateStatus(&st, dynRec)
-				}
-			}
-			if !st.ManualPaused && st.Status == RunStatusRunning {
-				st.Status = RunStatusWaitingHuman
-			}
-
-		case node.StatusPaused:
-			rec.Status = node.StatusPaused
-			if (st.ManualPaused || st.Status == RunStatusPausing) && !hasInFlightExecution(&st) {
-				st.Status = RunStatusPaused
-			}
-			// A queued resume makes the settle reactive again: the reconcile turn must observe the
-			// PAUSED state and apply the resume instead of leaving the run parked.
-			shouldReconcile = !st.ManualPaused || (st.Status == RunStatusPaused && st.ResumeQueued)
-
-		case node.StatusSucceeded:
-			rec.Status = node.StatusSucceeded
-			rec.ErrorMessage = ""
-			if notice.Outcome != nil {
-				if notice.Outcome.WorkBranch != "" {
-					shared := gitx.WorkBranchName(runBranchNamespaces, st.RunID, rec.CanonicalAddress)
-					if notice.Outcome.WorkBranch == shared || strings.HasPrefix(notice.Outcome.WorkBranch, "sofa/work/") {
-						// Legacy/non-worker outcomes already report the shared ref; it stays the
-						// downstream branch and no candidate namespace applies.
-						rec.WorkBranch = notice.Outcome.WorkBranch
-					} else {
-						// Workers publish an epoch-scoped candidate. Downstream HCL, `after` chains,
-						// `diverge` and merges keep using the shared work ref, which is only valid
-						// once the promotion barrier confirms the same commit on it.
-						rec.CandidateBranch = notice.Outcome.WorkBranch
-						rec.WorkBranch = shared
-					}
-				}
-				if notice.Outcome.CommitSHA != "" {
-					rec.CommitSHA = notice.Outcome.CommitSHA
-				}
-				if len(notice.Outcome.ResultJSON) > 0 {
-					s := string(notice.Outcome.ResultJSON)
-					rec.Result = &s
-				}
-				if len(notice.Outcome.Artifacts) > 0 {
-					rec.Artifacts = slices.Clone(notice.Outcome.Artifacts)
-					for _, art := range notice.Outcome.Artifacts {
-						st.PublishedArtifacts[art.ID] = art
-					}
-				}
-			}
-			if hasChain, chainErr := a.resolveAfterChainLocked(&st, loaded, rec); chainErr != nil {
-				rec.Status = node.StatusFailed
-				rec.ErrorMessage = chainErr.Error()
-				st.Status = RunStatusFailed
-				st.ErrorMessage = fmt.Sprintf("node %s after chain: %s", notice.NodeAddr, chainErr.Error())
-				break
-			} else if hasChain {
-				// The host keeps the slot (RUNNING) until every after step succeeds. Step execution
-				// itself stays gated on the work promotion barrier.
-				rec.Status = node.StatusRunning
-			}
-			if rec.ParentDynamicAddr != "" {
-				if dynRec := st.Nodes[rec.ParentDynamicAddr]; dynRec != nil {
-					updateDynamicAggregateStatus(&st, dynRec)
-				}
-			}
-			_ = a.armPublicationForSuccess(&st, rec)
-			shouldReconcile = true
-
-		case node.StatusFailed:
-			rec.Status = node.StatusFailed
-			rec.ErrorMessage = notice.ErrorMessage
-			if notice.ErrorMessage == "" && notice.Outcome != nil {
-				rec.ErrorMessage = notice.Outcome.FailureReason
-			}
-			st.Status = RunStatusFailed
-			st.ErrorMessage = fmt.Sprintf("node %s failed: %s", notice.NodeAddr, rec.ErrorMessage)
-
-		case node.StatusFallbackTriggered:
-			rec.Status = node.StatusFallbackTriggered
-			rec.FallbackAdvancing = nil
-			if notice.Outcome == nil {
-				st.Status = RunStatusFailed
-				st.ErrorMessage = fmt.Sprintf("node %s triggered fallback without outcome", notice.NodeAddr)
-				break
-			}
-			fbName := notice.Outcome.FallbackName
-			maxReworks, plannedTarget, fbErr := lookupFallbackSpec(loaded.Plan, notice.NodeAddr, fbName)
-			if fbErr != nil {
-				rec.Status = node.StatusFailed
-				rec.ErrorMessage = fbErr.Error()
-				st.Status = RunStatusFailed
-				st.ErrorMessage = fbErr.Error()
-				break
-			}
-			if rec.FallbackCounts == nil {
-				rec.FallbackCounts = make(map[string]int)
-			}
-			rec.FallbackCounts[fbName]++
-			if rec.FallbackCounts[fbName] > maxReworks {
-				rec.Status = node.StatusFailed
-				rec.ErrorMessage = fmt.Sprintf("fallback %q exceeded max_reworks (%d)", fbName, maxReworks)
-				st.Status = RunStatusFailed
-				st.ErrorMessage = fmt.Sprintf("node %s %s", notice.NodeAddr, rec.ErrorMessage)
-				break
-			}
-
-			targetCanon := notice.Outcome.FallbackTarget
-			if strings.TrimSpace(targetCanon) == "" {
-				targetCanon = plannedTarget
-			}
-			targetCanon = resolveModuleScopedTarget(rec.ModulePath, targetCanon)
-			targetRec, targetOK := st.Nodes[targetCanon]
-			if !targetOK {
-				rec.Status = node.StatusFailed
-				st.Status = RunStatusFailed
-				st.ErrorMessage = fmt.Sprintf("fallback target %q not found", targetCanon)
-				break
-			}
-
-			// Compute affected downstream nodes from targetCanon (excluding targetCanon itself, which gets AdvanceForRework).
-			downstream := collectDownstreamNodes(loaded.Plan, &st, targetCanon)
-			// A slice of a rolling chain owns no slice-to-slice DAG edge, so the failing slice drags
-			// its ordered suffix along, and so does the rewind target (§3.3). When the rewind target
-			// lives outside the chain the whole chain restarts from its pinned initial triple,
-			// otherwise the failing slice would stay wedged in FALLBACK_TRIGGERED.
-			notifyParent, _, notifySuffix := serializedSliceSuffix(&st, notice.NodeAddr)
-			targetParent, _, targetSuffix := serializedSliceSuffix(&st, targetCanon)
-			downstream = append(downstream, notifySuffix...)
-			downstream = append(downstream, targetSuffix...)
-			if notifyParent != nil && targetParent != notifyParent {
-				downstream = append(downstream, notifyParent.CanonicalAddress)
-			}
-			probe := append(slices.Clone(downstream), targetCanon)
-			if msg := externalMergeRefusal(&st, probe, targetRec); msg != "" {
-				rec.Status = node.StatusFailed
-				st.Status = RunStatusFailed
-				st.ErrorMessage = msg
-				break
-			}
-
-			// Cancel affected MergeActor tickets & reset downstream state in RunActor.
-			for _, dsAddr := range downstream {
-				if strings.HasSuffix(dsAddr, "::outputs") {
-					modAddr := strings.TrimSuffix(dsAddr, "::outputs")
-					if modRec := st.Nodes[modAddr]; modRec != nil && modRec.Kind == "module" {
-						modRec.Status = node.StatusPending
-						modRec.ModuleOutputs = nil
-						modRec.ErrorMessage = ""
-					}
-					continue
-				}
-				dsRec := st.Nodes[dsAddr]
-				if dsRec == nil {
-					continue
-				}
-				if dsRec.Kind == "merge" {
-					if dsRec.RepoURL != "" && dsRec.TargetBranch != "" {
-						cancelMerges = append(cancelMerges, cancelMergeAction{
-							repoURL:      dsRec.RepoURL,
-							targetBranch: dsRec.TargetBranch,
-							req: &mergeapi.CancelByRunReq{
-								RunID:         st.RunID,
-								MergeNodeAddr: dsRec.CanonicalAddress,
-								Reason:        "fallback:" + fbName,
-							},
-						})
-					}
-					resetMergeRecordForCascade(dsRec)
-					continue
-				}
-				if dsRec.Kind == "dynamic_worker" {
-					resetDynamicParentForCascade(&st, dsRec, &resetActs)
-					continue
-				}
-				if dsRec.Kind == "serialized_worker" {
-					resetSerializedParentForCascade(&st, dsRec, &resetActs)
-					continue
-				}
-				if dsRec.Kind == "module" {
-					resetModuleRecordForCascade(dsRec)
-					continue
-				}
-				if dsRec.Kind == "worker" {
-					resetWorkerRecordForCascade(dsRec, false)
-					if dsRec.ParentDynamicAddr != "" {
-						if dyn := st.Nodes[dsRec.ParentDynamicAddr]; dyn != nil {
-							updateDynamicAggregateStatus(&st, dyn)
-						}
-					}
-					resetActs = append(resetActs, dsAddr)
-				}
-			}
-
-			// Re-pin target BaseSHA from the upstream if needed and advance target node epoch.
-			targetRec.Status = node.StatusPending
-			targetRec.Result = nil
-			targetRec.Artifacts = nil
-			targetRec.CommitSHA = ""
-			targetRec.PendingFallbackReason = notice.Outcome.FallbackReason
-			targetRec.PendingFallbackArtifacts = slices.Clone(notice.Outcome.FallbackArtifacts)
-			if targetRec.CurrentEpoch == 0 {
-				targetRec.CurrentEpoch = 1
-			}
-			expectedEpoch := targetRec.CurrentEpoch + 1
-			rec.FallbackAdvancing = &fallbackAdvanceGuard{
-				FallbackName:    fbName,
-				TriggerNodeAddr: notice.NodeAddr,
-				SourceEpoch:     notice.Epoch,
-				TargetNodeAddr:  targetCanon,
-				ExpectedEpoch:   expectedEpoch,
-				Reason:          notice.Outcome.FallbackReason,
-				ResetNodeAddrs:  slices.Clone(resetActs),
-				CancelMerges:    persistedFallbackCancels(cancelMerges),
-			}
-			advanceAct = &struct {
-				canonAddr string
-				req       *node.AdvanceForReworkReq
-			}{
-				canonAddr: targetCanon,
-				req: &node.AdvanceForReworkReq{
-					BaseSHA:           targetRec.BaseSHA,
-					BasedSource:       targetRec.BasedSource,
-					Reason:            notice.Outcome.FallbackReason,
-					ExpectedEpoch:     expectedEpoch,
-					FallbackArtifacts: slices.Clone(notice.Outcome.FallbackArtifacts),
-				},
-			}
-			shouldReconcile = !st.ManualPaused
-		}
-
-	}
-
-	if notice.TrapAnswer == nil {
-		rec.LastAckedEventEpoch = notice.Epoch
-		rec.LastAckedEventStatus = notice.Status
-	}
-	if st.Status != prevStatus {
-		statusChanged = true
-	}
-	if rec.Status != nodePrevStatus || strings.TrimSpace(rec.ErrorMessage) != strings.TrimSpace(nodePrevErr) ||
-		nodeProjectionFingerprint(&st, rec) != nodePrevProjection {
-		nodeEventChanged = snapshotNodeState(rec)
-	}
-	if rec.ParentDynamicAddr != "" || len(resetActs) > 0 || advanceAct != nil || len(cancelMerges) > 0 {
-		nodeTopologyTouched = true
+		return earlyResp, nil
 	}
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
@@ -5068,17 +5365,476 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	}
 	a.mu.Unlock()
 
+	return a.finishNodeEvent(ctx, st, notice, effects, delta), nil
+}
+
+// beginNodeEventLocked loads the run and rejects a missing or deleting run. It unlocks when it
+// renders an early response or error.
+func (a *RunActor) beginNodeEventLocked(ctx context.Context, notice *node.NodeEventNotification) (persistedRunState, *OnNodeEventResp, error) {
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return st, nil, err
+	}
+	if !exists {
+		a.mu.Unlock()
+		return st, &OnNodeEventResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
+		status := st.Status
+		a.mu.Unlock()
+		return st, &OnNodeEventResp{
+			Accepted:     false,
+			RunStatus:    status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: fmt.Sprintf("run is %s; node events are no longer accepted", status),
+		}, nil
+	}
+	return st, nil, nil
+}
+
+// nodeEventDelta snapshots the projection change of one node status reduction.
+type nodeEventDelta struct {
+	changed         *nodeStateRecord
+	priorStatus     node.NodeStatus
+	priorErr        string
+	statusChanged   bool
+	topologyTouched bool
+}
+
+// reduceNodeEventLocked applies the trap answer or status transition and snapshots the outcome.
+func (a *RunActor) reduceNodeEventLocked(st *persistedRunState, loaded *plan.LoadedArchive, rec *nodeStateRecord, notice *node.NodeEventNotification) (nodeEventEffects, nodeEventDelta, *OnNodeEventResp, error) {
+	if notice.Epoch > rec.CurrentEpoch {
+		rec.CurrentEpoch = notice.Epoch
+	}
+	prevStatus := st.Status
+	nodePrevStatus := rec.Status
+	nodePrevErr := rec.ErrorMessage
+	nodePrevProjection := nodeProjectionFingerprint(st, rec)
+
+	var effects nodeEventEffects
+	if notice.TrapAnswer != nil {
+		trapEffects, earlyResp, tErr := a.applyNodeTrapAnswerLocked(st, loaded, rec, notice)
+		if tErr != nil {
+			return effects, nodeEventDelta{}, nil, tErr
+		}
+		if earlyResp != nil {
+			return effects, nodeEventDelta{}, earlyResp, nil
+		}
+		effects = trapEffects
+	} else {
+		effects = a.applyNodeStatusEventLocked(st, loaded, rec, notice)
+	}
+
+	if notice.TrapAnswer == nil {
+		rec.LastAckedEventEpoch = notice.Epoch
+		rec.LastAckedEventStatus = notice.Status
+	}
+	delta := nodeEventDelta{
+		priorStatus:   nodePrevStatus,
+		priorErr:      nodePrevErr,
+		statusChanged: st.Status != prevStatus,
+	}
+	if rec.Status != nodePrevStatus || strings.TrimSpace(rec.ErrorMessage) != strings.TrimSpace(nodePrevErr) ||
+		nodeProjectionFingerprint(st, rec) != nodePrevProjection {
+		delta.changed = snapshotNodeState(rec)
+	}
+	delta.topologyTouched = rec.ParentDynamicAddr != "" || len(effects.resetActs) > 0 || effects.advance != nil || len(effects.cancelMerges) > 0
+	return effects, delta, nil, nil
+}
+
+// finishNodeEvent publishes the projection and runs the outside-the-lock RPCs.
+func (a *RunActor) finishNodeEvent(ctx context.Context, st persistedRunState, notice *node.NodeEventNotification, effects nodeEventEffects, delta nodeEventDelta) *OnNodeEventResp {
 	if a.publicationEnabled() {
 		a.advancePendingPublications(ctx)
 	}
+	a.publishNodeEventOutcome(ctx, st, delta.changed, delta.priorStatus, delta.priorErr, delta.statusChanged, delta.topologyTouched)
+	if a.isAsyncMode() {
+		// Async reducers never run Node/Merge/Reconcile RPCs on this turn; the persisted guard and
+		// the wake are the whole contract. A terminal delivery still wakes the follow-up turn,
+		// because that turn owns the reminder teardown this tail deliberately skipped.
+		if (effects.shouldReconcile || isTerminalRunStatus(st.Status)) && st.Status != RunStatusDeleted {
+			a.wakeReconcileAsync(ctx, "node_event:"+string(notice.Status))
+		}
+		return &OnNodeEventResp{Accepted: true, RunStatus: st.Status}
+	}
+	a.executeNodeEventActions(ctx, st, notice, effects)
+	if effects.shouldReconcile {
+		_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "node_event:" + string(notice.Status)})
+	}
+	return &OnNodeEventResp{Accepted: true, RunStatus: st.Status}
+}
 
+// nodeEventEffects is the post-lock side-effect plan of one node status reduction.
+type nodeEventEffects struct {
+	advance         *nodeAdvanceAction
+	resetActs       []string
+	cancelMerges    []cancelMergeAction
+	shouldReconcile bool
+	resetReason     string
+}
+
+// lookupNodeEventRecord resolves the notified node, rendering the NotFound response when absent.
+func lookupNodeEventRecord(st persistedRunState, notice *node.NodeEventNotification) (*nodeStateRecord, *OnNodeEventResp) {
+	rec, ok := st.Nodes[notice.NodeAddr]
+	if !ok {
+		return nil, &OnNodeEventResp{
+			Accepted:     false,
+			RunStatus:    st.Status,
+			ErrorCode:    ErrCodeNotFound,
+			ErrorMessage: fmt.Sprintf("node %q not found", notice.NodeAddr),
+		}
+	}
+	return rec, nil
+}
+
+// checkNodeEventIntakeLocked resolves the node record, then rejects duplicates and stale epochs.
+// It reports whether the lock was already released on the handled path.
+func (a *RunActor) checkNodeEventIntakeLocked(ctx context.Context, st persistedRunState, notice *node.NodeEventNotification) (*nodeStateRecord, *OnNodeEventResp, bool, bool) {
+	rec, notFound := lookupNodeEventRecord(st, notice)
+	if notFound != nil {
+		return nil, notFound, true, false
+	}
+	if resp, handled := a.handleDuplicateNodeEventLocked(ctx, st, rec, notice); handled {
+		return nil, resp, true, true
+	}
+	if resp, stale := nodeEventStaleResp(st, rec, notice); stale {
+		return nil, resp, true, false
+	}
+	return rec, nil, false, false
+}
+
+// handleDuplicateNodeEventLocked absorbs a redelivered event. It unlocks on the handled path.
+func (a *RunActor) handleDuplicateNodeEventLocked(ctx context.Context, st persistedRunState, rec *nodeStateRecord, notice *node.NodeEventNotification) (*OnNodeEventResp, bool) {
+	if notice.TrapAnswer != nil || !isDuplicateAckedNodeEvent(rec, notice) {
+		return nil, false
+	}
+	guard := cloneFallbackAdvanceGuard(rec.FallbackAdvancing)
+	runStatus := st.Status
+	manualPaused := st.ManualPaused
+	async := a.isAsyncMode()
+	a.mu.Unlock()
+	if async {
+		// A pure reducer must not run the advance RPC on this turn; the wake replays it.
+		if notice.Status == node.StatusFallbackTriggered && guard != nil && !manualPaused {
+			a.wakeReconcileAsync(ctx, "fallback_retry")
+		}
+		return &OnNodeEventResp{Accepted: true, Duplicate: true, RunStatus: runStatus}, true
+	}
+	if notice.Status == node.StatusFallbackTriggered && guard != nil {
+		a.retryFallbackAdvance(ctx, guard, notice)
+	}
+	return &OnNodeEventResp{Accepted: true, RunStatus: runStatus}, true
+}
+
+// nodeEventStaleResp rejects a stale epoch or a superseded same-epoch progress event.
+func nodeEventStaleResp(st persistedRunState, rec *nodeStateRecord, notice *node.NodeEventNotification) (*OnNodeEventResp, bool) {
+	if notice.Epoch > 0 && rec.CurrentEpoch > notice.Epoch {
+		return &OnNodeEventResp{Accepted: false, StaleEpoch: true, RunStatus: st.Status}, true
+	}
+	if isSupersededSameEpochProgressEvent(rec, notice) {
+		return &OnNodeEventResp{Accepted: true, Duplicate: true, RunStatus: st.Status}, true
+	}
+	return nil, false
+}
+
+// loadArchiveForNodeEventLocked loads the plan archive, dropping a.mu for the slow path.
+//
+// The slow path reloads the run state after re-acquiring the lock, because another turn may have
+// mutated it while the lock was released. A state reload error and a vanished run both surface as
+// NotFound, matching the pre-refactor contract. The archive error is returned with a.mu released.
+func (a *RunActor) loadArchiveForNodeEventLocked(ctx context.Context, st *persistedRunState) (*plan.LoadedArchive, error, bool, error) {
+	loaded, err := a.ensureArchiveLoadedNoLockHint(st)
+	if err == nil {
+		return loaded, nil, false, nil
+	}
+	snapshot := *st
+	a.mu.Unlock()
+	loaded, err = a.ensureArchiveLoaded(ctx, snapshot)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	a.mu.Lock()
+	reloaded, exists, loadErr := a.loadStateLocked(ctx)
+	if loadErr != nil || !exists {
+		return nil, loadErr, true, nil
+	}
+	*st = reloaded
+	return loaded, nil, false, nil
+}
+
+// applyNodeTrapAnswerLocked resolves a trap answer carried by a node event.
+func (a *RunActor) applyNodeTrapAnswerLocked(st *persistedRunState, loaded *plan.LoadedArchive, rec *nodeStateRecord, notice *node.NodeEventNotification) (nodeEventEffects, *OnNodeEventResp, error) {
+	effects := nodeEventEffects{resetReason: "upstream fallback cascade"}
+	cardID := strings.TrimSpace(notice.TrapAnswer.CardID)
+	if cardID != "" && rec.LastAckedTrapCardID == cardID {
+		return effects, &OnNodeEventResp{Accepted: true, Duplicate: true, RunStatus: st.Status}, nil
+	}
+	trapAct, tErr := applyTrapAnswerLocked(st, loaded, rec, notice)
+	if tErr != nil {
+		// A rejected trap answer leaves the card PENDING and the chain parked. In async mode the
+		// error is absorbed as a semantic response so the redelivery does not poison the turn.
+		if a.isAsyncMode() && (errors.Is(tErr, node.ErrInvalidInput) || errors.Is(tErr, node.ErrInvalidDecision)) {
+			return effects, &OnNodeEventResp{
+				Accepted:     false,
+				RunStatus:    st.Status,
+				ErrorCode:    ErrCodeInvalidInput,
+				ErrorMessage: tErr.Error(),
+			}, nil
+		}
+		return effects, nil, tErr
+	}
+	if cardID != "" {
+		rec.LastAckedTrapCardID = cardID
+	}
+	effects.resetActs = trapAct.resetActs
+	effects.cancelMerges = trapAct.cancelMerges
+	effects.advance = trapAct.advance
+	effects.shouldReconcile = trapAct.reconcile
+	effects.resetReason = trapAct.resetReason
+	return effects, nil, nil
+}
+
+// applyNodeStatusEventLocked reduces one non-trap node status transition.
+func (a *RunActor) applyNodeStatusEventLocked(st *persistedRunState, loaded *plan.LoadedArchive, rec *nodeStateRecord, notice *node.NodeEventNotification) nodeEventEffects {
+	effects := nodeEventEffects{resetReason: "upstream fallback cascade"}
+	switch notice.Status {
+	case node.StatusQueuedSlot, node.StatusRunning:
+		rec.Status = notice.Status
+		if notice.Status == node.StatusRunning {
+			rec.ErrorMessage = ""
+		}
+		switch {
+		case st.Status == RunStatusWaitingHuman && !hasWaitingHuman(st):
+			st.Status = RunStatusRunning
+		case st.Status == RunStatusFailed && !st.ManualPaused:
+			// A targeted wake re-opens ONLY the notified node. Siblings that stayed FAILED keep
+			// their own status and error message; the Run just becomes schedulable again.
+			st.Status = RunStatusRunning
+			st.ErrorMessage = ""
+			rec.ErrorMessage = ""
+			effects.shouldReconcile = true
+		}
+	case node.StatusWaitingHuman:
+		applyNodeWaitingHumanEventLocked(st, rec)
+	case node.StatusPaused:
+		rec.Status = node.StatusPaused
+		if (st.ManualPaused || st.Status == RunStatusPausing) && !hasInFlightExecution(st) {
+			st.Status = RunStatusPaused
+		}
+		// A queued resume makes the settle reactive again: the reconcile turn must observe the
+		// PAUSED state and apply the resume instead of leaving the run parked.
+		effects.shouldReconcile = !st.ManualPaused || (st.Status == RunStatusPaused && st.ResumeQueued)
+	case node.StatusSucceeded:
+		a.applyNodeSucceededEventLocked(st, loaded, rec, notice)
+		effects.shouldReconcile = true
+	case node.StatusFailed:
+		rec.Status = node.StatusFailed
+		rec.ErrorMessage = notice.ErrorMessage
+		if notice.ErrorMessage == "" && notice.Outcome != nil {
+			rec.ErrorMessage = notice.Outcome.FailureReason
+		}
+		st.Status = RunStatusFailed
+		st.ErrorMessage = fmt.Sprintf("node %s failed: %s", notice.NodeAddr, rec.ErrorMessage)
+	case node.StatusFallbackTriggered:
+		effects = a.applyNodeFallbackEventLocked(st, loaded, rec, notice)
+	}
+	return effects
+}
+
+func applyNodeWaitingHumanEventLocked(st *persistedRunState, rec *nodeStateRecord) {
+	rec.Status = node.StatusWaitingHuman
+	// A parked serialized_worker slice parks the whole rolling chain immediately.
+	if rec.ParentDynamicAddr != "" {
+		if dynRec := st.Nodes[rec.ParentDynamicAddr]; dynRec != nil && dynRec.Kind == "serialized_worker" {
+			updateDynamicAggregateStatus(st, dynRec)
+		}
+	}
+	if !st.ManualPaused && st.Status == RunStatusRunning {
+		st.Status = RunStatusWaitingHuman
+	}
+}
+
+func (a *RunActor) applyNodeSucceededEventLocked(st *persistedRunState, loaded *plan.LoadedArchive, rec *nodeStateRecord, notice *node.NodeEventNotification) {
+	rec.Status = node.StatusSucceeded
+	rec.ErrorMessage = ""
+	applyNodeOutcomeFields(st, rec, notice.Outcome)
+	hasChain, chainErr := a.resolveAfterChainLocked(st, loaded, rec)
+	if chainErr != nil {
+		rec.Status = node.StatusFailed
+		rec.ErrorMessage = chainErr.Error()
+		st.Status = RunStatusFailed
+		st.ErrorMessage = fmt.Sprintf("node %s after chain: %s", notice.NodeAddr, chainErr.Error())
+		return
+	}
+	if hasChain {
+		// The host keeps the slot (RUNNING) until every after step succeeds. Step execution
+		// itself stays gated on the work promotion barrier.
+		rec.Status = node.StatusRunning
+	}
+	if rec.ParentDynamicAddr != "" {
+		if dynRec := st.Nodes[rec.ParentDynamicAddr]; dynRec != nil {
+			updateDynamicAggregateStatus(st, dynRec)
+		}
+	}
+	_ = a.armPublicationForSuccess(st, rec)
+}
+
+// applyNodeOutcomeFields latches the published outcome of a successful node.
+func applyNodeOutcomeFields(st *persistedRunState, rec *nodeStateRecord, outcome *nibexecutor.NodeOutcome) {
+	if outcome == nil {
+		return
+	}
+	applyNodeOutcomeBranch(st, rec, outcome)
+	if outcome.CommitSHA != "" {
+		rec.CommitSHA = outcome.CommitSHA
+	}
+	if len(outcome.ResultJSON) > 0 {
+		result := string(outcome.ResultJSON)
+		rec.Result = &result
+	}
+	if len(outcome.Artifacts) > 0 {
+		rec.Artifacts = slices.Clone(outcome.Artifacts)
+		for _, art := range outcome.Artifacts {
+			st.PublishedArtifacts[art.ID] = art
+		}
+	}
+}
+
+func applyNodeOutcomeBranch(st *persistedRunState, rec *nodeStateRecord, outcome *nibexecutor.NodeOutcome) {
+	if outcome.WorkBranch == "" {
+		return
+	}
+	shared := gitx.WorkBranchName(runBranchNamespaces, st.RunID, rec.CanonicalAddress)
+	if outcome.WorkBranch == shared || strings.HasPrefix(outcome.WorkBranch, "sofa/work/") {
+		// Legacy/non-worker outcomes already report the shared ref; it stays the
+		// downstream branch and no candidate namespace applies.
+		rec.WorkBranch = outcome.WorkBranch
+		return
+	}
+	// Workers publish an epoch-scoped candidate. Downstream HCL, `after` chains,
+	// `diverge` and merges keep using the shared work ref, which is only valid
+	// once the promotion barrier confirms the same commit on it.
+	rec.CandidateBranch = outcome.WorkBranch
+	rec.WorkBranch = shared
+}
+
+// applyNodeFallbackEventLocked plans the fallback rework cascade of a triggered node.
+func (a *RunActor) applyNodeFallbackEventLocked(st *persistedRunState, loaded *plan.LoadedArchive, rec *nodeStateRecord, notice *node.NodeEventNotification) nodeEventEffects {
+	effects := nodeEventEffects{resetReason: "upstream fallback cascade"}
+	rec.Status = node.StatusFallbackTriggered
+	rec.FallbackAdvancing = nil
+	if notice.Outcome == nil {
+		st.Status = RunStatusFailed
+		st.ErrorMessage = fmt.Sprintf("node %s triggered fallback without outcome", notice.NodeAddr)
+		return effects
+	}
+	fbName := notice.Outcome.FallbackName
+	maxReworks, plannedTarget, fbErr := lookupFallbackSpec(loaded.Plan, notice.NodeAddr, fbName)
+	if fbErr != nil {
+		rec.Status = node.StatusFailed
+		rec.ErrorMessage = fbErr.Error()
+		st.Status = RunStatusFailed
+		st.ErrorMessage = fbErr.Error()
+		return effects
+	}
+	if rec.FallbackCounts == nil {
+		rec.FallbackCounts = make(map[string]int)
+	}
+	rec.FallbackCounts[fbName]++
+	if rec.FallbackCounts[fbName] > maxReworks {
+		rec.Status = node.StatusFailed
+		rec.ErrorMessage = fmt.Sprintf("fallback %q exceeded max_reworks (%d)", fbName, maxReworks)
+		st.Status = RunStatusFailed
+		st.ErrorMessage = fmt.Sprintf("node %s %s", notice.NodeAddr, rec.ErrorMessage)
+		return effects
+	}
+	targetCanon := notice.Outcome.FallbackTarget
+	if strings.TrimSpace(targetCanon) == "" {
+		targetCanon = plannedTarget
+	}
+	targetCanon = resolveModuleScopedTarget(rec.ModulePath, targetCanon)
+	targetRec, targetOK := st.Nodes[targetCanon]
+	if !targetOK {
+		rec.Status = node.StatusFailed
+		st.Status = RunStatusFailed
+		st.ErrorMessage = fmt.Sprintf("fallback target %q not found", targetCanon)
+		return effects
+	}
+	downstream := fallbackDownstreamNodes(st, loaded, notice.NodeAddr, targetCanon)
+	probe := append(slices.Clone(downstream), targetCanon)
+	if msg := externalMergeRefusal(st, probe, targetRec); msg != "" {
+		rec.Status = node.StatusFailed
+		st.Status = RunStatusFailed
+		st.ErrorMessage = msg
+		return effects
+	}
+	effects.resetActs, effects.cancelMerges = resetTrapCascadeRecords(st, downstream, "fallback:"+fbName)
+	armNodeFallbackAdvance(st, rec, notice, targetRec, targetCanon, fbName, &effects)
+	return effects
+}
+
+// fallbackDownstreamNodes includes the ordered serialized suffixes and the foreign chain parent.
+func fallbackDownstreamNodes(st *persistedRunState, loaded *plan.LoadedArchive, notifyAddr, targetCanon string) []string {
+	downstream := collectDownstreamNodes(loaded.Plan, st, targetCanon)
+	// A slice of a rolling chain owns no slice-to-slice DAG edge, so the failing slice drags
+	// its ordered suffix along, and so does the rewind target (§3.3). When the rewind target
+	// lives outside the chain the whole chain restarts from its pinned initial triple,
+	// otherwise the failing slice would stay wedged in FALLBACK_TRIGGERED.
+	notifyParent, _, notifySuffix := serializedSliceSuffix(st, notifyAddr)
+	targetParent, _, targetSuffix := serializedSliceSuffix(st, targetCanon)
+	downstream = append(downstream, notifySuffix...)
+	downstream = append(downstream, targetSuffix...)
+	if notifyParent != nil && targetParent != notifyParent {
+		downstream = append(downstream, notifyParent.CanonicalAddress)
+	}
+	return downstream
+}
+
+func armNodeFallbackAdvance(st *persistedRunState, rec *nodeStateRecord, notice *node.NodeEventNotification, targetRec *nodeStateRecord, targetCanon, fbName string, effects *nodeEventEffects) {
+	// Re-pin target BaseSHA from the upstream if needed and advance target node epoch.
+	targetRec.Status = node.StatusPending
+	targetRec.Result = nil
+	targetRec.Artifacts = nil
+	targetRec.CommitSHA = ""
+	targetRec.PendingFallbackReason = notice.Outcome.FallbackReason
+	targetRec.PendingFallbackArtifacts = slices.Clone(notice.Outcome.FallbackArtifacts)
+	if targetRec.CurrentEpoch == 0 {
+		targetRec.CurrentEpoch = 1
+	}
+	expectedEpoch := targetRec.CurrentEpoch + 1
+	rec.FallbackAdvancing = &fallbackAdvanceGuard{
+		FallbackName:    fbName,
+		TriggerNodeAddr: notice.NodeAddr,
+		SourceEpoch:     notice.Epoch,
+		TargetNodeAddr:  targetCanon,
+		ExpectedEpoch:   expectedEpoch,
+		Reason:          notice.Outcome.FallbackReason,
+		ResetNodeAddrs:  slices.Clone(effects.resetActs),
+		CancelMerges:    persistedFallbackCancels(effects.cancelMerges),
+	}
+	effects.advance = &nodeAdvanceAction{
+		canonAddr: targetCanon,
+		req: &node.AdvanceForReworkReq{
+			BaseSHA:           targetRec.BaseSHA,
+			BasedSource:       targetRec.BasedSource,
+			Reason:            notice.Outcome.FallbackReason,
+			ExpectedEpoch:     expectedEpoch,
+			FallbackArtifacts: slices.Clone(notice.Outcome.FallbackArtifacts),
+		},
+	}
+	effects.shouldReconcile = !st.ManualPaused
+}
+
+// publishNodeEventOutcome streams the projection/topology changes of one node event.
+func (a *RunActor) publishNodeEventOutcome(ctx context.Context, st persistedRunState, nodeEventChanged *nodeStateRecord, nodePrevStatus node.NodeStatus, nodePrevErr string, statusChanged, topologyTouched bool) {
 	if statusChanged && (st.Status != RunStatusPaused || !st.ResumeQueued) {
 		a.syncOperatorAndEvents(ctx, st)
 	}
 	if nodeEventChanged != nil {
 		a.publishNodeStateEvent(ctx, st.RunID, nodeEventChanged, nodeEventChanged.Status, nodePrevStatus, nodePrevErr, nodeEventChanged.ErrorMessage)
 	}
-	if nodeEventChanged != nil && nodeTopologyTouched {
+	if nodeEventChanged != nil && topologyTouched {
 		a.publishTopologyFor(ctx, st.RunID, topologyReasonNodeEvent, nodeEventChanged.CurrentEpoch)
 	}
 	if !statusChanged && nodeEventChanged != nil {
@@ -5088,20 +5844,11 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	if !a.isAsyncMode() && isTerminalRunStatus(st.Status) && a.opts.ReminderScheduler != nil && a.ID() != "" {
 		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
 	}
-	if a.isAsyncMode() {
-		// Async reducers never run Node/Merge/Reconcile RPCs on this turn; the persisted guard and
-		// the wake are the whole contract. A terminal delivery still wakes the follow-up turn,
-		// because that turn owns the reminder teardown this tail deliberately skipped.
-		if (shouldReconcile || isTerminalRunStatus(st.Status)) && st.Status != RunStatusDeleted {
-			a.wakeReconcileAsync(ctx, "node_event:"+string(notice.Status))
-		}
-		return &OnNodeEventResp{
-			Accepted:  true,
-			RunStatus: st.Status,
-		}, nil
-	}
+}
 
-	for _, cm := range cancelMerges {
+// executeNodeEventActions runs the outside-the-lock cancel/reset/advance RPCs.
+func (a *RunActor) executeNodeEventActions(ctx context.Context, st persistedRunState, notice *node.NodeEventNotification, effects nodeEventEffects) {
+	for _, cm := range effects.cancelMerges {
 		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		_, _ = a.opts.MergeController.CancelByRun(stepCtx, cm.repoURL, cm.targetBranch, cm.req)
 		cancelStep()
@@ -5109,11 +5856,11 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	// Same fencing as the Reconcile replay path: checkpoint each confirmed reset, keep a failed one
 	// pending and never advance the caller on a partial cascade.
 	resetFailures := 0
-	for _, rs := range resetActs {
+	for _, rs := range effects.resetActs {
 		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		resp, rErr := a.opts.NodeController.ResetForRerun(stepCtx, st.RunID, rs, &node.ResetForRerunReq{
 			ClearBaseSHA: true,
-			Reason:       resetReason,
+			Reason:       effects.resetReason,
 		})
 		cancelStep()
 		if rErr != nil || resp == nil {
@@ -5121,35 +5868,27 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 			continue
 		}
 		a.updateNodeEpochFromRPC(ctx, rs, resp.Epoch, node.StatusPending)
-		if advanceAct != nil {
-			a.confirmFallbackReset(ctx, notice.NodeAddr, notice.Epoch, advanceAct.canonAddr, rs)
+		if effects.advance != nil {
+			a.confirmFallbackReset(ctx, notice.NodeAddr, notice.Epoch, effects.advance.canonAddr, rs)
 		}
 		if notice.TrapAnswer != nil {
 			a.clearAfterStepsMirror(ctx, st, rs)
 		}
 	}
-	if notice.TrapAnswer != nil && advanceAct != nil {
-		a.clearAfterStepsMirror(ctx, st, advanceAct.canonAddr)
+	if notice.TrapAnswer != nil && effects.advance != nil {
+		a.clearAfterStepsMirror(ctx, st, effects.advance.canonAddr)
 	}
-	if resetFailures == 0 && advanceAct != nil && (len(cancelMerges) > 0 || len(resetActs) > 0) {
-		a.clearFallbackCascadeActions(ctx, notice.NodeAddr, notice.Epoch, advanceAct.canonAddr)
+	if resetFailures == 0 && effects.advance != nil && (len(effects.cancelMerges) > 0 || len(effects.resetActs) > 0) {
+		a.clearFallbackCascadeActions(ctx, notice.NodeAddr, notice.Epoch, effects.advance.canonAddr)
 	}
-	if resetFailures == 0 && advanceAct != nil {
+	if resetFailures == 0 && effects.advance != nil {
 		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-		resp, aErr := a.opts.NodeController.AdvanceForRework(stepCtx, st.RunID, advanceAct.canonAddr, advanceAct.req)
+		resp, aErr := a.opts.NodeController.AdvanceForRework(stepCtx, st.RunID, effects.advance.canonAddr, effects.advance.req)
 		cancelStep()
 		if aErr == nil && resp != nil {
-			a.completeFallbackAdvance(ctx, notice.NodeAddr, notice.Epoch, advanceAct.canonAddr, advanceAct.req.ExpectedEpoch, resp.Epoch)
+			a.completeFallbackAdvance(ctx, notice.NodeAddr, notice.Epoch, effects.advance.canonAddr, effects.advance.req.ExpectedEpoch, resp.Epoch)
 		}
 	}
-
-	if shouldReconcile {
-		_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "node_event:" + string(notice.Status)})
-	}
-	return &OnNodeEventResp{
-		Accepted:  true,
-		RunStatus: st.Status,
-	}, nil
 }
 
 func isDuplicateAckedNodeEvent(rec *nodeStateRecord, notice *node.NodeEventNotification) bool {
@@ -5408,207 +6147,41 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *mergeapi.
 	}
 
 	a.mu.Lock()
-	st, exists, err := a.loadStateLocked(ctx)
+	st, loaded, _, badResp, err := a.intakeMergeNoticeLocked(ctx, notice)
 	if err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
-	if !exists {
+	if badResp != nil {
 		a.mu.Unlock()
-		return &OnMergeCandidateResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+		return badResp, nil
 	}
-	if st.Status == RunStatusDeleted {
-		a.mu.Unlock()
-		return &OnMergeCandidateResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}, nil
-	}
-
-	loaded, err := a.ensureArchiveLoadedNoLockHint(&st)
-	if err != nil {
-		a.mu.Unlock()
-		loaded, err = a.ensureArchiveLoaded(ctx, st)
-		if err != nil {
-			return nil, err
-		}
-		a.mu.Lock()
-		st, exists, err = a.loadStateLocked(ctx)
-		if err != nil || !exists {
-			a.mu.Unlock()
-			return &OnMergeCandidateResultResp{Accepted: false, ErrorCode: ErrCodeNotFound}, nil //nolint:nilerr // a missing run after archive reload is surfaced as NotFound
-		}
-	}
-
-	mRec, ok := st.Nodes[notice.MergeNodeAddr]
-	if !ok {
-		a.mu.Unlock()
-		return &OnMergeCandidateResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "merge node not found"}, nil
-	}
-	if notice.MergeEpoch > 0 && mRec.MergeEpoch > notice.MergeEpoch {
-		a.mu.Unlock()
-		return &OnMergeCandidateResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}, nil
-	}
-
-	srcRec := st.Nodes[notice.SourceNodeAddr]
-	if notice.SourceEpoch > 0 && srcRec != nil && mergeCandidateEpoch(srcRec) > notice.SourceEpoch {
-		a.mu.Unlock()
-		accepted := notice.Result.Status == nibexecutor.MergeStatusReworkSource
-		return &OnMergeCandidateResultResp{Accepted: accepted, IgnoredStale: true, RunStatus: st.Status}, nil
-	}
-
 	a.mu.Unlock()
 
 	// MergeActor stamps Result.LatestTargetSHA; RunActor must never call back into MergeActor here
 	// (deadlock, issue #16). Only non-blank values are selected, but the selected bytes are kept
 	// verbatim so a padded authoritative SHA still round-trips unchanged.
-	authoritativeTip := firstNonBlankVerbatim(notice.Result.LatestTargetSHA, notice.Result.MergedCommitSHA)
-	noticeMergedTip := firstNonBlankVerbatim(notice.Result.MergedCommitSHA)
-
 	a.mu.Lock()
-	st, exists, err = a.loadStateLocked(ctx)
+	var mRec *nodeStateRecord
+	st, loaded, mRec, badResp, err = a.reloadMergeNoticeLocked(ctx, notice, loaded)
 	if err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
-	if !exists {
+	if badResp != nil {
 		a.mu.Unlock()
-		return &OnMergeCandidateResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
-	}
-	if st.Status == RunStatusDeleted {
-		a.mu.Unlock()
-		return &OnMergeCandidateResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}, nil
-	}
-	if loaded == nil {
-		loaded, err = a.ensureArchiveLoadedNoLockHint(&st)
-		if err != nil {
-			a.mu.Unlock()
-			return nil, err
-		}
-	}
-	mRec = st.Nodes[notice.MergeNodeAddr]
-	srcRec = st.Nodes[notice.SourceNodeAddr]
-	if mRec == nil {
-		a.mu.Unlock()
-		return &OnMergeCandidateResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "merge node not found"}, nil
-	}
-	if notice.MergeEpoch > 0 && mRec.MergeEpoch > notice.MergeEpoch {
-		a.mu.Unlock()
-		return &OnMergeCandidateResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}, nil
-	}
-	if notice.SourceEpoch > 0 && srcRec != nil && mergeCandidateEpoch(srcRec) > notice.SourceEpoch {
-		accepted := notice.Result.Status == nibexecutor.MergeStatusReworkSource
-		a.mu.Unlock()
-		return &OnMergeCandidateResultResp{Accepted: accepted, IgnoredStale: true, RunStatus: st.Status}, nil
+		return badResp, nil
 	}
 
 	prevStatus := st.Status
 	mergePrevStatus := mRec.Status
 	mergePrevErr := mRec.ErrorMessage
 	mergePrevProjection := nodeProjectionFingerprint(&st, mRec)
-	track := lookupMergeTrack(mRec, notice.SourceNodeAddr, notice.SourceEpoch)
-	sameEpoch := track.SourceEpoch == 0 || notice.SourceEpoch >= track.SourceEpoch
-	rawNoticeBranch := notice.Result.TargetBranch
-	if rawNoticeBranch == "" {
-		rawNoticeBranch = notice.TargetBranch
-	}
-	rawNoticeLatest := notice.Result.LatestTargetSHA
-	trimmedNoticeBranch := strings.TrimSpace(notice.Result.TargetBranch)
-	if trimmedNoticeBranch == "" {
-		trimmedNoticeBranch = strings.TrimSpace(notice.TargetBranch)
-	}
-
-	var advanceAction *mergeReworkAdvanceAction
-	shouldReconcile := false
-	duplicate := false
-	switch mergeEventForRuntimeStatus(string(notice.Result.Status)) {
-	case protocol.MergeEvTicketCompleted:
-		if sameEpoch {
-			duplicate = protocol.LookupMergeTransition(track.State, protocol.MergeEvTicketCompleted, true).Verdict == protocol.AckDuplicateNoOp
-			if rawNoticeBranch != "" {
-				mRec.TargetBranch = rawNoticeBranch
-				mRec.WorkBranch = rawNoticeBranch
-			}
-			// Both notification SHAs were blank: pass no tip so applyMergeCompletedLocked keeps
-			// the tip already persisted on the merge record instead of writing blank bytes.
-			applyMergeCompletedLocked(
-				&st,
-				mRec,
-				notice.SourceNodeAddr,
-				notice.SourceEpoch,
-				notice.RequestID,
-				authoritativeTip,
-				noticeMergedTip,
-				sameEpoch,
-			)
-			shouldReconcile = true
-		}
-	case protocol.MergeEvTicketReworkRequired:
-		newBaseSHA := strings.TrimSpace(rawNoticeLatest)
-		if newBaseSHA == "" {
-			newBaseSHA = strings.TrimSpace(mRec.LatestTargetSHA)
-		}
-		if newBaseSHA == "" {
-			newBaseSHA = strings.TrimSpace(mRec.BaseSHA)
-		}
-		targetSource := trimmedNoticeBranch
-		if targetSource == "" {
-			targetSource = strings.TrimSpace(mRec.TargetBranch)
-		}
-		maxReworks := lookupMergeMaxReworks(loaded.Plan, notice.MergeNodeAddr)
-		prospective := protocol.LookupMergeTransition(track.State, protocol.MergeEvTicketReworkRequired, sameEpoch)
-		duplicate = prospective.Verdict == protocol.AckDuplicateNoOp
-		reworkCount := 0
-		if mRec.ReworkCounts != nil {
-			reworkCount = mRec.ReworkCounts[notice.SourceNodeAddr]
-		}
-		exhaustedBeforeResolution := prospective.IncrementReworkCount && reworkCount+1 > maxReworks
-		if !exhaustedBeforeResolution && targetSource == "" && newBaseSHA != "" {
-			derived, derr := mergeapi.EffectiveTargetBranch(runBranchNamespaces, st.RunID, notice.MergeNodeAddr)
-			if derr != nil {
-				a.mu.Unlock()
-				return nil, derr
-			}
-			targetSource = derived
-		}
-		if targetSource != "" {
-			mRec.TargetBranch = targetSource
-			mRec.WorkBranch = targetSource
-		}
-		reason := nonEmptyString(notice.Result.FailureReport, notice.ErrorMessage, "merge source requires rework")
-		var exhausted bool
-		advanceAction, exhausted = applyMergeReworkLocked(
-			&st,
-			mRec,
-			notice.SourceNodeAddr,
-			notice.SourceEpoch,
-			notice.RequestID,
-			newBaseSHA,
-			targetSource,
-			reason,
-			maxReworks,
-			sameEpoch,
-		)
-		if exhausted {
-			if rawNoticeBranch != "" {
-				mRec.TargetBranch = rawNoticeBranch
-				mRec.WorkBranch = rawNoticeBranch
-			}
-			if tip := firstNonBlankVerbatim(rawNoticeLatest); tip != "" {
-				mRec.LatestTargetSHA = tip
-			}
-		} else if trimmed := strings.TrimSpace(rawNoticeLatest); trimmed != "" {
-			mRec.LatestTargetSHA = trimmed
-		}
-		shouldReconcile = !exhausted && !st.ManualPaused
-	default:
-		duplicate = protocol.LookupMergeTransition(track.State, protocol.MergeEvTicketFailed, sameEpoch).Verdict == protocol.AckDuplicateNoOp
-		if rawNoticeBranch != "" {
-			mRec.TargetBranch = rawNoticeBranch
-			mRec.WorkBranch = rawNoticeBranch
-		}
-		if tip := firstNonBlankVerbatim(rawNoticeLatest); tip != "" {
-			mRec.LatestTargetSHA = tip
-		}
-		errMsg := nonEmptyString(notice.ErrorMessage, notice.Result.FailureReport, "merge candidate failed")
-		_ = applyMergeFailedLocked(&st, mRec, notice.SourceNodeAddr, notice.SourceEpoch, notice.RequestID, errMsg, sameEpoch)
+	view := newMergeNoticeView(mRec, notice)
+	advanceAction, shouldReconcile, duplicate, err := applyMergeNoticeLocked(&st, loaded, mRec, notice, view)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
 	}
 	finalizeMergedTracksLocked(&st)
 
@@ -5622,6 +6195,257 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *mergeapi.
 	}
 	a.mu.Unlock()
 
+	a.publishMergeNoticeResult(ctx, st, mergeRecCopy, mergePrevStatus, mergePrevErr, statusChanged, mergeChanged, advanceAction)
+
+	if a.isAsyncMode() {
+		// A merge delivery turn must never nest Node/Merge/Reconcile calls (issue #16); the woken
+		// Reconcile turn replays the persisted merge tracks, rework advances and terminal reminder
+		// teardown instead.
+		if st.Status != RunStatusDeleted {
+			// A terminal merge delivery still wakes the turn that owns the reminder teardown.
+			a.wakeReconcileAsync(ctx, "merge_candidate_result")
+		}
+		return &OnMergeCandidateResultResp{Accepted: true, Duplicate: duplicate, RunStatus: st.Status}, nil
+	}
+
+	st = a.runMergeAdvanceAction(ctx, st, advanceAction)
+
+	if shouldReconcile {
+		// Reconcile enqueues merge candidates and may read merge state, so it must run on its own
+		// actor invocation. Running it here would nest MergeActor calls inside a merge delivery
+		// turn and reintroduce the issue #16 deadlock (FR-001) in every configuration, including
+		// direct/embedded mode.
+		a.scheduleReconcileReminder(ctx)
+	}
+	return &OnMergeCandidateResultResp{Accepted: true, Duplicate: duplicate, RunStatus: st.Status}, nil
+}
+
+// intakeMergeNoticeLocked loads state and the plan archive for a fresh merge delivery.
+func (a *RunActor) intakeMergeNoticeLocked(ctx context.Context, notice *mergeapi.MergeCandidateNotification) (persistedRunState, *plan.LoadedArchive, *nodeStateRecord, *OnMergeCandidateResultResp, error) {
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return persistedRunState{}, nil, nil, nil, err
+	}
+	if !exists {
+		return persistedRunState{}, nil, nil, &OnMergeCandidateResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if st.Status == RunStatusDeleted {
+		return st, nil, nil, &OnMergeCandidateResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}, nil
+	}
+	loaded, err := a.ensureArchiveLoadedNoLockHint(&st)
+	if err != nil {
+		a.mu.Unlock()
+		loaded, err = a.ensureArchiveLoaded(ctx, st)
+		if err != nil {
+			return persistedRunState{}, nil, nil, nil, err
+		}
+		a.mu.Lock()
+		st, exists, err = a.loadStateLocked(ctx)
+		if err != nil || !exists {
+			return persistedRunState{}, nil, nil, &OnMergeCandidateResultResp{Accepted: false, ErrorCode: ErrCodeNotFound}, nil //nolint:nilerr // a missing run after archive reload is surfaced as NotFound
+		}
+	}
+	mRec, _, badResp := validateMergeNoticeLocked(st, notice)
+	return st, loaded, mRec, badResp, nil
+}
+
+// reloadMergeNoticeLocked revalidates the state after the notification SHAs were normalized.
+func (a *RunActor) reloadMergeNoticeLocked(ctx context.Context, notice *mergeapi.MergeCandidateNotification, loaded *plan.LoadedArchive) (persistedRunState, *plan.LoadedArchive, *nodeStateRecord, *OnMergeCandidateResultResp, error) {
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return persistedRunState{}, nil, nil, nil, err
+	}
+	if !exists {
+		return persistedRunState{}, nil, nil, &OnMergeCandidateResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if loaded == nil {
+		loaded, err = a.ensureArchiveLoadedNoLockHint(&st)
+		if err != nil {
+			return persistedRunState{}, nil, nil, nil, err
+		}
+	}
+	mRec, _, badResp := validateMergeNoticeLocked(st, notice)
+	return st, loaded, mRec, badResp, nil
+}
+
+// validateMergeNoticeLocked fences a merge delivery on run state and both epochs.
+func validateMergeNoticeLocked(st persistedRunState, notice *mergeapi.MergeCandidateNotification) (*nodeStateRecord, *nodeStateRecord, *OnMergeCandidateResultResp) {
+	if st.Status == RunStatusDeleted {
+		return nil, nil, &OnMergeCandidateResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}
+	}
+	mRec := st.Nodes[notice.MergeNodeAddr]
+	if mRec == nil {
+		return nil, nil, &OnMergeCandidateResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "merge node not found"}
+	}
+	if notice.MergeEpoch > 0 && mRec.MergeEpoch > notice.MergeEpoch {
+		return nil, nil, &OnMergeCandidateResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}
+	}
+	srcRec := st.Nodes[notice.SourceNodeAddr]
+	if notice.SourceEpoch > 0 && srcRec != nil && mergeCandidateEpoch(srcRec) > notice.SourceEpoch {
+		accepted := notice.Result.Status == nibexecutor.MergeStatusReworkSource
+		return nil, nil, &OnMergeCandidateResultResp{Accepted: accepted, IgnoredStale: true, RunStatus: st.Status}
+	}
+	return mRec, srcRec, nil
+}
+
+// mergeNoticeView is the normalized per-notification data shared by the reducers.
+type mergeNoticeView struct {
+	track         MergeCandidateTrack
+	sameEpoch     bool
+	rawBranch     string
+	rawLatest     string
+	trimmedBranch string
+}
+
+func newMergeNoticeView(mRec *nodeStateRecord, notice *mergeapi.MergeCandidateNotification) mergeNoticeView {
+	track := lookupMergeTrack(mRec, notice.SourceNodeAddr, notice.SourceEpoch)
+	view := mergeNoticeView{
+		track:     track,
+		sameEpoch: track.SourceEpoch == 0 || notice.SourceEpoch >= track.SourceEpoch,
+		rawBranch: notice.Result.TargetBranch,
+		rawLatest: notice.Result.LatestTargetSHA,
+	}
+	if view.rawBranch == "" {
+		view.rawBranch = notice.TargetBranch
+	}
+	view.trimmedBranch = strings.TrimSpace(notice.Result.TargetBranch)
+	if view.trimmedBranch == "" {
+		view.trimmedBranch = strings.TrimSpace(notice.TargetBranch)
+	}
+	return view
+}
+
+// applyMergeNoticeLocked dispatches one candidate notification to its state reducer.
+func applyMergeNoticeLocked(
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	mRec *nodeStateRecord,
+	notice *mergeapi.MergeCandidateNotification,
+	view mergeNoticeView,
+) (*mergeReworkAdvanceAction, bool, bool, error) {
+	switch mergeEventForRuntimeStatus(string(notice.Result.Status)) {
+	case protocol.MergeEvTicketCompleted:
+		duplicate, shouldReconcile := applyMergeCompletedNotice(st, mRec, notice, view)
+		return nil, shouldReconcile, duplicate, nil
+	case protocol.MergeEvTicketReworkRequired:
+		return applyMergeReworkNotice(st, loaded, mRec, notice, view)
+	default:
+		return nil, false, applyMergeFailedNotice(st, mRec, notice, view), nil
+	}
+}
+
+func applyMergeCompletedNotice(st *persistedRunState, mRec *nodeStateRecord, notice *mergeapi.MergeCandidateNotification, view mergeNoticeView) (bool, bool) {
+	if !view.sameEpoch {
+		return false, false
+	}
+	duplicate := protocol.LookupMergeTransition(view.track.State, protocol.MergeEvTicketCompleted, true).Verdict == protocol.AckDuplicateNoOp
+	if view.rawBranch != "" {
+		mRec.TargetBranch = view.rawBranch
+		mRec.WorkBranch = view.rawBranch
+	}
+	// Both notification SHAs were blank: pass no tip so applyMergeCompletedLocked keeps
+	// the tip already persisted on the merge record instead of writing blank bytes.
+	applyMergeCompletedLocked(
+		st,
+		mRec,
+		notice.SourceNodeAddr,
+		notice.SourceEpoch,
+		notice.RequestID,
+		firstNonBlankVerbatim(notice.Result.LatestTargetSHA, notice.Result.MergedCommitSHA),
+		firstNonBlankVerbatim(notice.Result.MergedCommitSHA),
+		view.sameEpoch,
+	)
+	return duplicate, true
+}
+
+func applyMergeReworkNotice(
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	mRec *nodeStateRecord,
+	notice *mergeapi.MergeCandidateNotification,
+	view mergeNoticeView,
+) (*mergeReworkAdvanceAction, bool, bool, error) {
+	newBaseSHA := strings.TrimSpace(view.rawLatest)
+	if newBaseSHA == "" {
+		newBaseSHA = strings.TrimSpace(mRec.LatestTargetSHA)
+	}
+	if newBaseSHA == "" {
+		newBaseSHA = strings.TrimSpace(mRec.BaseSHA)
+	}
+	targetSource := view.trimmedBranch
+	if targetSource == "" {
+		targetSource = strings.TrimSpace(mRec.TargetBranch)
+	}
+	maxReworks := lookupMergeMaxReworks(loaded.Plan, notice.MergeNodeAddr)
+	prospective := protocol.LookupMergeTransition(view.track.State, protocol.MergeEvTicketReworkRequired, view.sameEpoch)
+	duplicate := prospective.Verdict == protocol.AckDuplicateNoOp
+	reworkCount := 0
+	if mRec.ReworkCounts != nil {
+		reworkCount = mRec.ReworkCounts[notice.SourceNodeAddr]
+	}
+	exhaustedBeforeResolution := prospective.IncrementReworkCount && reworkCount+1 > maxReworks
+	if !exhaustedBeforeResolution && targetSource == "" && newBaseSHA != "" {
+		derived, err := mergeapi.EffectiveTargetBranch(runBranchNamespaces, st.RunID, notice.MergeNodeAddr)
+		if err != nil {
+			return nil, false, false, err
+		}
+		targetSource = derived
+	}
+	if targetSource != "" {
+		mRec.TargetBranch = targetSource
+		mRec.WorkBranch = targetSource
+	}
+	reason := nonEmptyString(notice.Result.FailureReport, notice.ErrorMessage, "merge source requires rework")
+	advanceAction, exhausted := applyMergeReworkLocked(
+		st,
+		mRec,
+		notice.SourceNodeAddr,
+		notice.SourceEpoch,
+		notice.RequestID,
+		newBaseSHA,
+		targetSource,
+		reason,
+		maxReworks,
+		view.sameEpoch,
+	)
+	if exhausted {
+		if view.rawBranch != "" {
+			mRec.TargetBranch = view.rawBranch
+			mRec.WorkBranch = view.rawBranch
+		}
+		if tip := firstNonBlankVerbatim(view.rawLatest); tip != "" {
+			mRec.LatestTargetSHA = tip
+		}
+	} else if trimmed := strings.TrimSpace(view.rawLatest); trimmed != "" {
+		mRec.LatestTargetSHA = trimmed
+	}
+	return advanceAction, !exhausted && !st.ManualPaused, duplicate, nil
+}
+
+func applyMergeFailedNotice(st *persistedRunState, mRec *nodeStateRecord, notice *mergeapi.MergeCandidateNotification, view mergeNoticeView) bool {
+	duplicate := protocol.LookupMergeTransition(view.track.State, protocol.MergeEvTicketFailed, view.sameEpoch).Verdict == protocol.AckDuplicateNoOp
+	if view.rawBranch != "" {
+		mRec.TargetBranch = view.rawBranch
+		mRec.WorkBranch = view.rawBranch
+	}
+	if tip := firstNonBlankVerbatim(view.rawLatest); tip != "" {
+		mRec.LatestTargetSHA = tip
+	}
+	errMsg := nonEmptyString(notice.ErrorMessage, notice.Result.FailureReport, "merge candidate failed")
+	_ = applyMergeFailedLocked(st, mRec, notice.SourceNodeAddr, notice.SourceEpoch, notice.RequestID, errMsg, view.sameEpoch)
+	return duplicate
+}
+
+// publishMergeNoticeResult streams the projection/topology changes of one merge delivery.
+func (a *RunActor) publishMergeNoticeResult(
+	ctx context.Context,
+	st persistedRunState,
+	mergeRecCopy *nodeStateRecord,
+	mergePrevStatus node.NodeStatus,
+	mergePrevErr string,
+	statusChanged, mergeChanged bool,
+	advanceAction *mergeReworkAdvanceAction,
+) {
 	if statusChanged {
 		a.syncOperatorAndEvents(ctx, st)
 	}
@@ -5635,19 +6459,14 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *mergeapi.
 	if !a.isAsyncMode() && isTerminalRunStatus(st.Status) && a.opts.ReminderScheduler != nil && a.ID() != "" {
 		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
 	}
+}
 
-	if a.isAsyncMode() {
-		// A merge delivery turn must never nest Node/Merge/Reconcile calls (issue #16); the woken
-		// Reconcile turn replays the persisted merge tracks, rework advances and terminal reminder
-		// teardown instead.
-		if st.Status != RunStatusDeleted {
-			// A terminal merge delivery still wakes the turn that owns the reminder teardown.
-			a.wakeReconcileAsync(ctx, "merge_candidate_result")
-		}
-		return &OnMergeCandidateResultResp{Accepted: true, Duplicate: duplicate, RunStatus: st.Status}, nil
+// runMergeAdvanceAction executes one rework advance outside the actor lock.
+func (a *RunActor) runMergeAdvanceAction(ctx context.Context, st persistedRunState, advanceAction *mergeReworkAdvanceAction) persistedRunState {
+	if advanceAction == nil {
+		return st
 	}
-
-	if advanceAction != nil && isSerializedMergeSource(&st, advanceAction.sourceCanon) {
+	if isSerializedMergeSource(&st, advanceAction.sourceCanon) {
 		// The coordinator owns no NodeActor, so the rework advance targets its publishing slice
 		// (handled inside advanceSerializedMergeRework) instead of the coordinator address.
 		a.advanceSerializedMergeRework(ctx, st.RunID, advanceAction.mergeCanonAddr, advanceAction.sourceCanon, advanceAction.targetEpoch)
@@ -5656,35 +6475,27 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *mergeapi.
 			st = cur
 		}
 		a.mu.Unlock()
-		advanceAction = nil
-	} else if advanceAction != nil {
-		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-		resp, aErr := a.opts.NodeController.AdvanceForRework(stepCtx, st.RunID, advanceAction.sourceCanon, &node.AdvanceForReworkReq{
-			BaseSHA:       advanceAction.baseSHA,
-			BasedSource:   advanceAction.basedSource,
-			Reason:        advanceAction.reason,
-			ExpectedEpoch: advanceAction.targetEpoch,
-		})
-		cancelStep()
-		if aErr == nil && resp != nil {
-			a.mu.Lock()
-			cur, ok, loadErr := a.loadStateLocked(ctx)
-			if loadErr == nil && ok && applyMergeSourceEpochAdvancedLocked(&cur, advanceAction.mergeCanonAddr, advanceAction.sourceCanon, advanceAction.targetEpoch, resp.Epoch) {
-				_ = a.saveStateLocked(ctx, cur)
-				st = cur
-			}
-			a.mu.Unlock()
-		}
+		return st
 	}
-
-	if shouldReconcile {
-		// Reconcile enqueues merge candidates and may read merge state, so it must run on its own
-		// actor invocation. Running it here would nest MergeActor calls inside a merge delivery
-		// turn and reintroduce the issue #16 deadlock (FR-001) in every configuration, including
-		// direct/embedded mode.
-		a.scheduleReconcileReminder(ctx)
+	stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+	resp, aErr := a.opts.NodeController.AdvanceForRework(stepCtx, st.RunID, advanceAction.sourceCanon, &node.AdvanceForReworkReq{
+		BaseSHA:       advanceAction.baseSHA,
+		BasedSource:   advanceAction.basedSource,
+		Reason:        advanceAction.reason,
+		ExpectedEpoch: advanceAction.targetEpoch,
+	})
+	cancelStep()
+	if aErr != nil || resp == nil {
+		return st
 	}
-	return &OnMergeCandidateResultResp{Accepted: true, Duplicate: duplicate, RunStatus: st.Status}, nil
+	a.mu.Lock()
+	cur, ok, loadErr := a.loadStateLocked(ctx)
+	if loadErr == nil && ok && applyMergeSourceEpochAdvancedLocked(&cur, advanceAction.mergeCanonAddr, advanceAction.sourceCanon, advanceAction.targetEpoch, resp.Epoch) {
+		_ = a.saveStateLocked(ctx, cur)
+		st = cur
+	}
+	a.mu.Unlock()
+	return st
 }
 
 // scheduleReconcileReminder defers the post-notification reconcile to a later actor invocation
@@ -5710,33 +6521,90 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 	if req == nil {
 		req = &PauseRunReq{}
 	}
+	if resp := validatePauseRequest(req); resp != nil {
+		return resp, nil
+	}
+	force := req.Immediate
+
+	a.mu.Lock()
+	st, badResp, err := a.loadPauseStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	if badResp != nil {
+		a.mu.Unlock()
+		return badResp, nil
+	}
+	toPause, toCancel := a.applyPauseIntentLocked(&st, req, force)
+	if err := a.saveStateLocked(ctx, st); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	a.mu.Unlock()
+
+	a.pauseWorkers(ctx, st.RunID, toPause, force, req.Reason)
+	if force {
+		a.forcePauseMerges(ctx, toCancel)
+	}
+
+	// Re-read the authoritative state: NodeActor.PauseNode settles QUEUED_SLOT/PENDING nodes without
+	// emitting an event, so a pause whose only in-flight work was queued must converge here instead of
+	// waiting for the next reconcile tick.
+	var needWake bool
+	a.mu.Lock()
+	cur, ok, _ := a.loadStateLocked(ctx)
+	if ok {
+		needWake = a.settlePausedRunLocked(ctx, &cur, force)
+		st = cur
+	}
+	a.mu.Unlock()
+
+	if needWake {
+		// The settle this call performed must be consumed by the reconciler: it never runs on the
+		// caller's stack, so the PAUSING -> PAUSED -> RUNNING sequence stays inside reconcile turns.
+		if a.isAsyncMode() {
+			a.wakeReconcileAsync(ctx, "pause_settle")
+		} else {
+			_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "pause_settle"})
+		}
+	} else {
+		a.syncOperatorAndEvents(ctx, st)
+	}
+	return &PauseRunResp{
+		Paused: st.Status == RunStatusPaused || st.Status == RunStatusPausing,
+		RunID:  st.RunID,
+		Status: st.Status,
+	}, nil
+}
+
+func validatePauseRequest(req *PauseRunReq) *PauseRunResp {
 	if req.Immediate && req.GraceSeconds != nil {
 		return &PauseRunResp{
 			ErrorCode:    ErrCodeInvalidInput,
 			ErrorMessage: "immediate and grace_seconds are mutually exclusive",
-		}, nil
+		}
 	}
 	if req.GraceSeconds != nil && *req.GraceSeconds <= 0 {
 		return &PauseRunResp{
 			ErrorCode:    ErrCodeInvalidInput,
 			ErrorMessage: fmt.Sprintf("invalid grace_seconds %d (must be > 0)", *req.GraceSeconds),
-		}, nil
+		}
 	}
-	force := req.Immediate
+	return nil
+}
 
-	a.mu.Lock()
+// loadPauseStateLocked loads the Run and rejects states that can never be paused. Caller holds a.mu.
+func (a *RunActor) loadPauseStateLocked(ctx context.Context) (persistedRunState, *PauseRunResp, error) {
 	st, exists, err := a.loadStateLocked(ctx)
 	if err != nil {
-		a.mu.Unlock()
-		return nil, err
+		return persistedRunState{}, nil, err
 	}
 	if !exists {
-		a.mu.Unlock()
-		return &PauseRunResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+		return persistedRunState{}, &PauseRunResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
 	}
 	if st.Status == RunStatusDeleting {
-		a.mu.Unlock()
-		return &PauseRunResp{
+		return st, &PauseRunResp{
 			RunID:        st.RunID,
 			Status:       st.Status,
 			ErrorCode:    ErrCodeConflict,
@@ -5744,15 +6612,18 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 		}, nil
 	}
 	if isTerminalRunStatus(st.Status) {
-		a.mu.Unlock()
-		return &PauseRunResp{
+		return st, &PauseRunResp{
 			RunID:        st.RunID,
 			Status:       st.Status,
 			ErrorCode:    ErrCodeConflict,
 			ErrorMessage: fmt.Sprintf("cannot pause run in terminal state %s", st.Status),
 		}, nil
 	}
+	return st, nil, nil
+}
 
+// applyPauseIntentLocked records the pause intent and returns the worker/merge RPC targets.
+func (a *RunActor) applyPauseIntentLocked(st *persistedRunState, req *PauseRunReq, force bool) ([]string, []cancelMergeAction) {
 	prev := st.Status
 	st.ManualPaused = true
 	// An operator pause cancels a resume that was still queued: the last intent wins, so a stop
@@ -5761,14 +6632,7 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 	// The grace deadline belongs to ONE pause session (design D14): a fresh session clears any stale
 	// deadline, a re-entrant pause keeps it unless the caller supplies a new value, and the forced
 	// path never leaves a deadline behind.
-	switch {
-	case force:
-		st.PauseGraceDeadline = time.Time{}
-	case req.GraceSeconds != nil:
-		st.PauseGraceDeadline = a.opts.Clock().Add(time.Duration(*req.GraceSeconds) * time.Second)
-	case prev != RunStatusPausing:
-		st.PauseGraceDeadline = time.Time{}
-	}
+	applyPauseGraceDeadline(a, st, req, force, prev)
 	if prev != RunStatusPausing && prev != RunStatusPaused {
 		st.PausedAt = a.opts.Clock()
 	}
@@ -5795,59 +6659,38 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 	}
 	sort.Strings(toPause)
 
-	if force || !hasInFlightExecution(&st) {
+	if force || !hasInFlightExecution(st) {
 		st.Status = RunStatusPaused
 	} else {
 		st.Status = RunStatusPausing
 	}
-	if err := a.saveStateLocked(ctx, st); err != nil {
-		a.mu.Unlock()
-		return nil, err
-	}
-	a.mu.Unlock()
+	return toPause, toCancel
+}
 
-	a.pauseWorkers(ctx, st.RunID, toPause, force, req.Reason)
-	if force {
-		a.forcePauseMerges(ctx, toCancel)
+func applyPauseGraceDeadline(a *RunActor, st *persistedRunState, req *PauseRunReq, force bool, prev RunStatus) {
+	switch {
+	case force:
+		st.PauseGraceDeadline = time.Time{}
+	case req.GraceSeconds != nil:
+		st.PauseGraceDeadline = a.opts.Clock().Add(time.Duration(*req.GraceSeconds) * time.Second)
+	case prev != RunStatusPausing:
+		st.PauseGraceDeadline = time.Time{}
 	}
+}
 
-	// Re-read the authoritative state: NodeActor.PauseNode settles QUEUED_SLOT/PENDING nodes without
-	// emitting an event, so a pause whose only in-flight work was queued must converge here instead of
-	// waiting for the next reconcile tick.
-	var needWake bool
-	a.mu.Lock()
-	cur, ok, _ := a.loadStateLocked(ctx)
-	if ok {
-		if force {
-			cur.Status = RunStatusPaused
-			cur.PauseGraceDeadline = time.Time{}
-			_ = a.saveStateLocked(ctx, cur)
-		} else if cur.Status == RunStatusPausing && !hasInFlightExecution(&cur) {
-			cur.Status = RunStatusPaused
-			cur.PauseGraceDeadline = time.Time{}
-			_ = a.saveStateLocked(ctx, cur)
-		}
-		st = cur
-		needWake = cur.Status == RunStatusPaused && cur.ResumeQueued
+// settlePausedRunLocked converges PAUSING to PAUSED after the node RPCs and reports a queued resume.
+func (a *RunActor) settlePausedRunLocked(ctx context.Context, st *persistedRunState, force bool) bool {
+	switch {
+	case force:
+		st.Status = RunStatusPaused
+		st.PauseGraceDeadline = time.Time{}
+		_ = a.saveStateLocked(ctx, *st)
+	case st.Status == RunStatusPausing && !hasInFlightExecution(st):
+		st.Status = RunStatusPaused
+		st.PauseGraceDeadline = time.Time{}
+		_ = a.saveStateLocked(ctx, *st)
 	}
-	a.mu.Unlock()
-
-	if needWake {
-		// The settle this call performed must be consumed by the reconciler: it never runs on the
-		// caller's stack, so the PAUSING -> PAUSED -> RUNNING sequence stays inside reconcile turns.
-		if a.isAsyncMode() {
-			a.wakeReconcileAsync(ctx, "pause_settle")
-		} else {
-			_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "pause_settle"})
-		}
-	} else {
-		a.syncOperatorAndEvents(ctx, st)
-	}
-	return &PauseRunResp{
-		Paused: st.Status == RunStatusPaused || st.Status == RunStatusPausing,
-		RunID:  st.RunID,
-		Status: st.Status,
-	}, nil
+	return st.Status == RunStatusPaused && st.ResumeQueued
 }
 
 // pausingTickActionsLocked computes the PAUSING tick intents. It is a pure calculation that issues
@@ -5968,23 +6811,14 @@ func (a *RunActor) forcePauseMerges(ctx context.Context, toCancel []cancelMergeA
 // intent is persisted instead and applied by the reconcile pass that observes the settle into PAUSED.
 func (a *RunActor) ResumeRun(ctx context.Context, _ *ResumeRunReq) (*ResumeRunResp, error) {
 	a.mu.Lock()
-	st, exists, err := a.loadStateLocked(ctx)
+	st, badResp, err := a.loadResumeStateLocked(ctx)
 	if err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
-	if !exists {
+	if badResp != nil {
 		a.mu.Unlock()
-		return &ResumeRunResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
-	}
-	if st.Status == RunStatusDeleted || st.Status == RunStatusDeleting || st.Status == RunStatusSucceeded {
-		a.mu.Unlock()
-		return &ResumeRunResp{
-			RunID:        st.RunID,
-			Status:       st.Status,
-			ErrorCode:    ErrCodeConflict,
-			ErrorMessage: fmt.Sprintf("cannot resume run in state %s", st.Status),
-		}, nil
+		return badResp, nil
 	}
 	if st.Status == RunStatusPausing {
 		// The grace deadline stays armed: a straggler that never hands in must still be terminated
@@ -6032,6 +6866,26 @@ func (a *RunActor) ResumeRun(ctx context.Context, _ *ResumeRunReq) (*ResumeRunRe
 	}, nil
 }
 
+// loadResumeStateLocked loads the Run and rejects states that can never be resumed.
+func (a *RunActor) loadResumeStateLocked(ctx context.Context) (persistedRunState, *ResumeRunResp, error) {
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return persistedRunState{}, nil, err
+	}
+	if !exists {
+		return persistedRunState{}, &ResumeRunResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if st.Status == RunStatusDeleted || st.Status == RunStatusDeleting || st.Status == RunStatusSucceeded {
+		return st, &ResumeRunResp{
+			RunID:        st.RunID,
+			Status:       st.Status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: fmt.Sprintf("cannot resume run in state %s", st.Status),
+		}, nil
+	}
+	return st, nil, nil
+}
+
 // applyResumeReducerLocked is the pure state transition of a resume: it clears the pause intent and
 // rewinds everything the pause stopped, without any Actor RPC. The caller holds a.mu, saves the
 // returned state and then dispatches outside the lock.
@@ -6052,55 +6906,72 @@ func (a *RunActor) applyResumeReducerLocked(st *persistedRunState) []string {
 			continue
 		}
 		for i := range rec.AfterSteps {
-			step := &rec.AfterSteps[i]
-			switch step.Status {
-			case node.StatusQueuedSlot:
-				// The slot lease is released by the pause, so a resume starts a fresh attempt instead
-				// of waiting for a retry deadline that belongs to the cancelled queue round. A queued
-				// step never dispatched, so no attempt token may survive either.
-				step.Status = node.StatusPending
-				step.NextSlotRetryAt = time.Time{}
-				step.DispatchInFlight = false
-				step.DispatchStartedAt = time.Time{}
-			case node.StatusRunning:
-				if !a.afterDispatchStillInFlight(*step, now) {
-					step.Status = node.StatusPending
-				}
-			}
-			if step.Status == node.StatusArmed && isTrapPollStep(*step) {
-				// A paused run must not poll: drop the cadence marker and arm the very next
-				// reconcile pass with a due poll instead of one full interval later.
-				step.PollLastAt = time.Time{}
-				delete(st.TrapPollReminders, canon)
-				if !st.PausedAt.IsZero() {
-					if shift := now.Sub(st.PausedAt); shift > 0 {
-						// The trap timeout is wall-clock based, so the parked window must be shifted
-						// out of both ends: otherwise a resume would either cancel the trap (negative
-						// remaining) or silently extend its deadline.
-						if !step.ArmedAt.IsZero() {
-							step.ArmedAt = step.ArmedAt.Add(shift)
-						}
-						if step.DeadlineAt != nil {
-							shifted := step.DeadlineAt.Add(shift)
-							step.DeadlineAt = &shifted
-						}
-					}
-				}
-			}
+			a.rewindAfterStepForResume(st, canon, &rec.AfterSteps[i], now)
 		}
-		if rec.Status == node.StatusPaused || rec.Status == node.StatusFailed {
-			rec.Status = node.StatusPending
-			rec.ErrorMessage = ""
-		} else if rec.Kind == "worker" && rec.Status == node.StatusWaitingHuman {
+		if resumeNodeRecord(st, canon, rec) {
 			waitingWorkers = append(waitingWorkers, canon)
-		}
-		if (rec.Kind == "dynamic_worker" || rec.Kind == "serialized_worker") && rec.DynamicExpanded && rec.Status != node.StatusSucceeded {
-			updateDynamicAggregateStatus(st, rec)
 		}
 	}
 	sort.Strings(waitingWorkers)
 	st.PausedAt = time.Time{}
 	return waitingWorkers
+}
+
+// rewindAfterStepForResume clears the dispatch/queue/poll markers a pause left on one after step.
+func (a *RunActor) rewindAfterStepForResume(st *persistedRunState, canon string, step *AfterStepRecord, now time.Time) {
+	switch step.Status {
+	case node.StatusQueuedSlot:
+		// The slot lease is released by the pause, so a resume starts a fresh attempt instead
+		// of waiting for a retry deadline that belongs to the cancelled queue round. A queued
+		// step never dispatched, so no attempt token may survive either.
+		step.Status = node.StatusPending
+		step.NextSlotRetryAt = time.Time{}
+		step.DispatchInFlight = false
+		step.DispatchStartedAt = time.Time{}
+	case node.StatusRunning:
+		if !a.afterDispatchStillInFlight(*step, now) {
+			step.Status = node.StatusPending
+		}
+	}
+	if step.Status != node.StatusArmed || !isTrapPollStep(*step) {
+		return
+	}
+	// A paused run must not poll: drop the cadence marker and arm the very next
+	// reconcile pass with a due poll instead of one full interval later.
+	step.PollLastAt = time.Time{}
+	delete(st.TrapPollReminders, canon)
+	if st.PausedAt.IsZero() {
+		return
+	}
+	shift := now.Sub(st.PausedAt)
+	if shift <= 0 {
+		return
+	}
+	// The trap timeout is wall-clock based, so the parked window must be shifted
+	// out of both ends: otherwise a resume would either cancel the trap (negative
+	// remaining) or silently extend its deadline.
+	if !step.ArmedAt.IsZero() {
+		step.ArmedAt = step.ArmedAt.Add(shift)
+	}
+	if step.DeadlineAt != nil {
+		shifted := step.DeadlineAt.Add(shift)
+		step.DeadlineAt = &shifted
+	}
+}
+
+// resumeNodeRecord rewinds one node record and reports whether it is a WAITING_HUMAN worker.
+func resumeNodeRecord(st *persistedRunState, canon string, rec *nodeStateRecord) bool {
+	switch {
+	case rec.Status == node.StatusPaused || rec.Status == node.StatusFailed:
+		rec.Status = node.StatusPending
+		rec.ErrorMessage = ""
+	case rec.Kind == "worker" && rec.Status == node.StatusWaitingHuman:
+		return true
+	}
+	if (rec.Kind == "dynamic_worker" || rec.Kind == "serialized_worker") && rec.DynamicExpanded && rec.Status != node.StatusSucceeded {
+		updateDynamicAggregateStatus(st, rec)
+	}
+	return rec.Kind == "worker" && rec.Status == node.StatusWaitingHuman
 }
 
 // wakeAnsweredWaitingWorkers hands the WAITING_HUMAN workers of a resume whose cards were already
@@ -6192,13 +7063,12 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 		}, nil
 	}
 
-	loaded, err := a.ensureArchiveLoadedNoLockHint(&st)
+	loaded, reloaded, err := a.loadArchiveForRerunLocked(ctx, &st)
 	if err != nil {
 		a.mu.Unlock()
-		loaded, err = a.ensureArchiveLoaded(ctx, st)
-		if err != nil {
-			return nil, err
-		}
+		return nil, err
+	}
+	if reloaded {
 		a.mu.Lock()
 		st, exists, err = a.loadStateLocked(ctx)
 		if err != nil || !exists {
@@ -6208,97 +7078,23 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 	}
 
 	targetAddr := strings.TrimSpace(req.NodeAddr)
-	targetRec, ok := st.Nodes[targetAddr]
-	if !ok {
+	if _, ok := st.Nodes[targetAddr]; !ok {
+		status := st.Status
 		a.mu.Unlock()
 		return &RerunNodeResp{
 			Accepted:     false,
-			RunStatus:    st.Status,
+			RunStatus:    status,
 			ErrorCode:    ErrCodeNotFound,
 			ErrorMessage: fmt.Sprintf("node %q not found", targetAddr),
 		}, nil
 	}
 
-	// A serialized_worker slice rerun keeps every earlier slice EXACTLY as published and resets
-	// every later slice, so the strict rolling chain re-serializes from the new output.
-	sliceParent, _, isSlice := serializedSliceTarget(&st, targetAddr)
-	forceClearBase := map[string]bool{}
-	affected := append([]string{targetAddr}, collectDownstreamNodes(loaded.Plan, &st, targetAddr)...)
-	if isSlice {
-		forceClearBase[targetAddr] = true
-		if parent, _, suffix := serializedSliceSuffix(&st, targetAddr); parent != nil {
-			sliceParent = parent
-			affected = append(affected, suffix...)
-		}
-	}
-	if msg := externalMergeRefusal(&st, affected, nil); msg != "" {
+	cancelMerges, resetNodes, forceClearBase, badResp := a.planRerunCascadeLocked(&st, loaded, targetAddr)
+	if badResp != nil {
 		a.mu.Unlock()
-		return &RerunNodeResp{
-			Accepted:     false,
-			RunStatus:    st.Status,
-			ErrorCode:    ErrCodeConflict,
-			ErrorMessage: msg,
-		}, nil
+		return badResp, nil
 	}
-
-	var cancelMerges []cancelMergeAction
-	var resetNodes []string
-	for _, addr := range affected {
-		if strings.HasSuffix(addr, "::outputs") {
-			modAddr := strings.TrimSuffix(addr, "::outputs")
-			if modRec := st.Nodes[modAddr]; modRec != nil && modRec.Kind == "module" {
-				modRec.Status = node.StatusPending
-				modRec.ModuleOutputs = nil
-				modRec.ErrorMessage = ""
-			}
-			continue
-		}
-		rec := st.Nodes[addr]
-		if rec == nil {
-			continue
-		}
-		switch rec.Kind {
-		case "merge":
-			if rec.RepoURL != "" && rec.TargetBranch != "" {
-				cancelMerges = append(cancelMerges, cancelMergeAction{
-					repoURL:      rec.RepoURL,
-					targetBranch: rec.TargetBranch,
-					req: &mergeapi.CancelByRunReq{
-						RunID:         st.RunID,
-						MergeNodeAddr: addr,
-						Reason:        "rerun:" + targetAddr,
-					},
-				})
-			}
-			resetMergeRecordForCascade(rec)
-		case "dynamic_worker":
-			resetDynamicParentForCascade(&st, rec, &resetNodes)
-		case "serialized_worker":
-			resetSerializedParentForCascade(&st, rec, &resetNodes)
-		case "module":
-			resetModuleRecordForCascade(rec)
-		case "worker":
-			clearBase := addr != targetAddr || forceClearBase[addr]
-			resetWorkerRecordForCascade(rec, clearBase)
-			if addr != targetAddr {
-				// Later slices must forget their published pair: reconcile re-dispatches them
-				// serially from the predecessor's NEW output.
-				rec.WorkBranch = ""
-			}
-			if rec.ParentDynamicAddr != "" {
-				if dyn := st.Nodes[rec.ParentDynamicAddr]; dyn != nil {
-					updateDynamicAggregateStatus(&st, dyn)
-				}
-			}
-			resetNodes = append(resetNodes, addr)
-		}
-	}
-	if isSlice && sliceParent != nil {
-		updateDynamicAggregateStatus(&st, sliceParent)
-	}
-
 	// Re-open Run status for re-execution.
-	_ = targetRec
 	st.Status = RunStatusRunning
 	st.ManualPaused = false
 	st.ErrorMessage = ""
@@ -6311,6 +7107,149 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 	a.mu.Unlock()
 
 	a.syncOperatorAndEvents(ctx, st)
+	a.applyRerunNodeResets(ctx, st, targetAddr, req, forceClearBase, resetNodes, cancelMerges)
+
+	if a.opts.ReminderScheduler != nil && a.ID() != "" {
+		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
+	}
+	recResp, err := a.Reconcile(ctx, &ReconcileReq{Reason: "rerun:" + targetAddr})
+	if err != nil {
+		return nil, err
+	}
+	return &RerunNodeResp{
+		Accepted:  true,
+		RunStatus: recResp.Status,
+	}, nil
+}
+
+// loadArchiveForRerunLocked attempts the no-RPC archive cache first and falls back to the loaded
+// archive outside the lock. A non-nil error accompanied by a non-nil loaded archive means the
+// caller must reload state; a nil loaded means the archive itself is unavailable.
+func (a *RunActor) loadArchiveForRerunLocked(ctx context.Context, st *persistedRunState) (*plan.LoadedArchive, bool, error) {
+	loaded, err := a.ensureArchiveLoadedNoLockHint(st)
+	if err == nil {
+		return loaded, false, nil
+	}
+	snapshot := *st
+	// The slow archive load must run outside the actor lock so it cannot stall a state read.
+	a.mu.Unlock()
+	loaded, err = a.ensureArchiveLoaded(ctx, snapshot)
+	a.mu.Lock()
+	return loaded, true, err
+}
+
+// planRerunCascadeLocked rewinds the target, its downstream nodes and a serialized slice suffix.
+func (a *RunActor) planRerunCascadeLocked(st *persistedRunState, loaded *plan.LoadedArchive, targetAddr string) ([]cancelMergeAction, []string, map[string]bool, *RerunNodeResp) {
+	// A serialized_worker slice rerun keeps every earlier slice EXACTLY as published and resets
+	// every later slice, so the strict rolling chain re-serializes from the new output.
+	sliceParent, _, isSlice := serializedSliceTarget(st, targetAddr)
+	forceClearBase := map[string]bool{}
+	affected := append([]string{targetAddr}, collectDownstreamNodes(loaded.Plan, st, targetAddr)...)
+	if isSlice {
+		forceClearBase[targetAddr] = true
+		if parent, _, suffix := serializedSliceSuffix(st, targetAddr); parent != nil {
+			sliceParent = parent
+			affected = append(affected, suffix...)
+		}
+	}
+	if msg := externalMergeRefusal(st, affected, nil); msg != "" {
+		return nil, nil, nil, &RerunNodeResp{
+			Accepted:     false,
+			RunStatus:    st.Status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: msg,
+		}
+	}
+
+	var cancelMerges []cancelMergeAction
+	var resetNodes []string
+	for _, addr := range affected {
+		cancel, reset := a.resetRerunCascadeRecordLocked(st, addr, targetAddr, forceClearBase)
+		cancelMerges = append(cancelMerges, cancel...)
+		resetNodes = append(resetNodes, reset...)
+	}
+	if isSlice && sliceParent != nil {
+		updateDynamicAggregateStatus(st, sliceParent)
+	}
+	return cancelMerges, resetNodes, forceClearBase, nil
+}
+
+func (a *RunActor) resetRerunCascadeRecordLocked(st *persistedRunState, addr, targetAddr string, forceClearBase map[string]bool) ([]cancelMergeAction, []string) {
+	if strings.HasSuffix(addr, "::outputs") {
+		modAddr := strings.TrimSuffix(addr, "::outputs")
+		if modRec := st.Nodes[modAddr]; modRec != nil && modRec.Kind == "module" {
+			modRec.Status = node.StatusPending
+			modRec.ModuleOutputs = nil
+			modRec.ErrorMessage = ""
+		}
+		return nil, nil
+	}
+	rec := st.Nodes[addr]
+	if rec == nil {
+		return nil, nil
+	}
+	switch rec.Kind {
+	case "merge":
+		return cancelMergeForRerun(st, rec, addr, targetAddr), nil
+	case "dynamic_worker":
+		var reset []string
+		resetDynamicParentForCascade(st, rec, &reset)
+		return nil, reset
+	case "serialized_worker":
+		var reset []string
+		resetSerializedParentForCascade(st, rec, &reset)
+		return nil, reset
+	case "module":
+		resetModuleRecordForCascade(rec)
+	case "worker":
+		return nil, resetWorkerForRerun(st, rec, addr, targetAddr, forceClearBase)
+	}
+	return nil, nil
+}
+
+func cancelMergeForRerun(st *persistedRunState, rec *nodeStateRecord, addr, targetAddr string) []cancelMergeAction {
+	var out []cancelMergeAction
+	if rec.RepoURL != "" && rec.TargetBranch != "" {
+		out = append(out, cancelMergeAction{
+			repoURL:      rec.RepoURL,
+			targetBranch: rec.TargetBranch,
+			req: &mergeapi.CancelByRunReq{
+				RunID:         st.RunID,
+				MergeNodeAddr: addr,
+				Reason:        "rerun:" + targetAddr,
+			},
+		})
+	}
+	resetMergeRecordForCascade(rec)
+	return out
+}
+
+func resetWorkerForRerun(st *persistedRunState, rec *nodeStateRecord, addr, targetAddr string, forceClearBase map[string]bool) []string {
+	clearBase := addr != targetAddr || forceClearBase[addr]
+	resetWorkerRecordForCascade(rec, clearBase)
+	if addr != targetAddr {
+		// Later slices must forget their published pair: reconcile re-dispatches them
+		// serially from the predecessor's NEW output.
+		rec.WorkBranch = ""
+	}
+	if rec.ParentDynamicAddr != "" {
+		if dyn := st.Nodes[rec.ParentDynamicAddr]; dyn != nil {
+			updateDynamicAggregateStatus(st, dyn)
+		}
+	}
+	return []string{addr}
+}
+
+// applyRerunNodeResets runs the outside-the-lock cancel/reset RPCs and mirror cleanup.
+func (a *RunActor) applyRerunNodeResets(
+	ctx context.Context,
+	st persistedRunState,
+	targetAddr string,
+	req *RerunNodeReq,
+	forceClearBase map[string]bool,
+	resetNodes []string,
+	cancelMerges []cancelMergeAction,
+) {
 	for _, cm := range cancelMerges {
 		_, _ = a.opts.MergeController.CancelByRun(ctx, cm.repoURL, cm.targetBranch, cm.req)
 	}
@@ -6334,18 +7273,6 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 		}
 		a.clearAfterStepsMirror(ctx, st, addr)
 	}
-
-	if a.opts.ReminderScheduler != nil && a.ID() != "" {
-		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
-	}
-	recResp, err := a.Reconcile(ctx, &ReconcileReq{Reason: "rerun:" + targetAddr})
-	if err != nil {
-		return nil, err
-	}
-	return &RerunNodeResp{
-		Accepted:  true,
-		RunStatus: recResp.Status,
-	}, nil
 }
 
 // WakeFailedNode re-opens one FAILED node without touching its failed siblings. The wake is
@@ -6369,66 +7296,10 @@ func (a *RunActor) WakeFailedNode(ctx context.Context, req *WakeFailedNodeReq) (
 	}
 
 	a.mu.Lock()
-	st, exists, err := a.loadStateLocked(ctx)
-	if err != nil {
+	st, rec, badResp, err := a.loadWakeFailedStateLocked(ctx, req, addr)
+	if err != nil || badResp != nil {
 		a.mu.Unlock()
-		return nil, err
-	}
-	if !exists {
-		a.mu.Unlock()
-		return &WakeFailedNodeResp{Accepted: false, RunStatus: RunStatusFailed, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
-	}
-	if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
-		status := st.Status
-		a.mu.Unlock()
-		return &WakeFailedNodeResp{
-			Accepted:     false,
-			RunStatus:    status,
-			ErrorCode:    ErrCodeConflict,
-			ErrorMessage: fmt.Sprintf("cannot wake a node of a run in state %s", status),
-		}, nil
-	}
-	rec, ok := st.Nodes[addr]
-	if !ok {
-		a.mu.Unlock()
-		return &WakeFailedNodeResp{Accepted: false, RunStatus: st.Status, ErrorCode: ErrCodeNotFound, ErrorMessage: "node not found"}, nil
-	}
-	if req.Epoch != 0 && req.Epoch != rec.CurrentEpoch {
-		resp := &WakeFailedNodeResp{
-			Accepted:     false,
-			StaleEpoch:   true,
-			RunStatus:    st.Status,
-			NodeStatus:   rec.Status,
-			Epoch:        rec.CurrentEpoch,
-			ErrorCode:    ErrCodeStaleEpoch,
-			ErrorMessage: "stale node epoch",
-		}
-		a.mu.Unlock()
-		return resp, nil
-	}
-	if st.ManualPaused {
-		resp := &WakeFailedNodeResp{
-			Accepted:     false,
-			RunStatus:    st.Status,
-			NodeStatus:   rec.Status,
-			Epoch:        rec.CurrentEpoch,
-			ErrorCode:    ErrCodeInvalidState,
-			ErrorMessage: "run is manually paused; resume it before waking a failed node",
-		}
-		a.mu.Unlock()
-		return resp, nil
-	}
-	if rec.Status != node.StatusFailed {
-		resp := &WakeFailedNodeResp{
-			Accepted:     false,
-			RunStatus:    st.Status,
-			NodeStatus:   rec.Status,
-			Epoch:        rec.CurrentEpoch,
-			ErrorCode:    ErrCodeInvalidState,
-			ErrorMessage: fmt.Sprintf("node %s is %s, only FAILED nodes can be woken", addr, rec.Status),
-		}
-		a.mu.Unlock()
-		return resp, nil
+		return badResp, err
 	}
 	runID := st.RunID
 	priorStatus := st.Status
@@ -6442,34 +7313,10 @@ func (a *RunActor) WakeFailedNode(ctx context.Context, req *WakeFailedNodeReq) (
 	if reason == "" {
 		reason = fmt.Sprintf("Operator woke failed node %s for a fresh attempt.", addr)
 	}
-	enq, enqErr := a.opts.NodeController.EnqueueInterjection(ctx, runID, addr, &node.EnqueueInterjectionReq{
-		Message:   reason,
-		RunPaused: st.ManualPaused,
-	})
-	if enqErr != nil {
-		return &WakeFailedNodeResp{ //nolint:nilerr // node interjection failures are surfaced in the RPC response
-			Accepted:     false,
-			RunStatus:    priorStatus,
-			NodeStatus:   rec.Status,
-			Epoch:        rec.CurrentEpoch,
-			ErrorCode:    ErrCodeInvalidState,
-			ErrorMessage: enqErr.Error(),
-		}, nil
+	wokenEpoch, badResp, err := wakeFailedNodeInterjection(ctx, a.opts.NodeController, runID, addr, reason, rec, priorStatus)
+	if err != nil || badResp != nil {
+		return badResp, err
 	}
-	// A rejected or record-only wake leaves the node in its old epoch. Publishing RUNNING anyway would
-	// claim a recovery that never happened, so the transition is refused unless the node moved.
-	if enq == nil || enq.Epoch <= rec.CurrentEpoch {
-		return &WakeFailedNodeResp{
-			Accepted:   false,
-			RunStatus:  priorStatus,
-			NodeStatus: rec.Status,
-			Epoch:      rec.CurrentEpoch,
-			ErrorCode:  ErrCodeInvalidState,
-			ErrorMessage: fmt.Sprintf(
-				"node %s stayed in epoch %d; the wake was recorded but the node was not resumed", addr, rec.CurrentEpoch),
-		}, nil
-	}
-	wokenEpoch := enq.Epoch
 
 	// EnqueueInterjection delivers the node's queued notifications and dispatches synchronously, so an
 	// authoritative RUNNING — or a fresh FAILED from a turn that failed immediately — can already have
@@ -6477,43 +7324,9 @@ func (a *RunActor) WakeFailedNode(ctx context.Context, req *WakeFailedNodeReq) (
 	// no notification of its own; publishing it over an authoritative status would regress the read
 	// model to QUEUED_SLOT or silently re-open a node that just failed again.
 	if !a.nodeMirrorMovedSince(ctx, addr, rec.CurrentEpoch, rec.Status) {
-		// The Run transition runs through the one node-event implementation, so the wake can never
-		// drift from the worker-driven path (manual pause, targeted revival, reconcile scheduling).
-		evt, evtErr := a.OnNodeEvent(ctx, &node.NodeEventNotification{
-			RunID:      runID,
-			NodeAddr:   addr,
-			Epoch:      wokenEpoch,
-			Status:     node.StatusQueuedSlot,
-			OccurredAt: time.Now().UTC(),
-		})
-		if evtErr != nil {
-			return nil, evtErr
-		}
-		if evt == nil || !evt.Accepted {
-			code := ErrCodeInvalidState
-			if evt != nil && evt.ErrorCode != "" {
-				code = evt.ErrorCode
-			}
-			return &WakeFailedNodeResp{
-				Accepted:     false,
-				StaleEpoch:   evt != nil && evt.StaleEpoch,
-				RunStatus:    priorStatus,
-				NodeStatus:   rec.Status,
-				Epoch:        wokenEpoch,
-				ErrorCode:    code,
-				ErrorMessage: "the node-event transition rejected the wake",
-			}, nil
-		}
-
-		// An already-RUNNING Run keeps its status, so the shared transition does not schedule the
-		// recovered node on its own; the retry still has to be dispatched.
-		if evt.RunStatus == priorStatus {
-			if a.opts.ReminderScheduler != nil && a.ID() != "" {
-				_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
-			}
-			if _, recErr := a.Reconcile(ctx, &ReconcileReq{Reason: "wake_failed:" + addr}); recErr != nil {
-				return nil, recErr
-			}
+		badResp, err := a.publishSyntheticWake(ctx, runID, addr, rec, wokenEpoch, priorStatus)
+		if err != nil || badResp != nil {
+			return badResp, err
 		}
 	}
 
@@ -6534,6 +7347,143 @@ func (a *RunActor) WakeFailedNode(ctx context.Context, req *WakeFailedNodeReq) (
 		NodeStatus: nodeStatus,
 		Epoch:      wokenEpoch,
 	}, nil
+}
+
+// loadWakeFailedStateLocked validates that addr may be woken. Caller holds a.mu.
+func (a *RunActor) loadWakeFailedStateLocked(ctx context.Context, req *WakeFailedNodeReq, addr string) (persistedRunState, *nodeStateRecord, *WakeFailedNodeResp, error) {
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return persistedRunState{}, nil, nil, err
+	}
+	if !exists {
+		return persistedRunState{}, nil, &WakeFailedNodeResp{Accepted: false, RunStatus: RunStatusFailed, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
+		status := st.Status
+		return st, nil, &WakeFailedNodeResp{
+			Accepted:     false,
+			RunStatus:    status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: fmt.Sprintf("cannot wake a node of a run in state %s", status),
+		}, nil
+	}
+	rec, ok := st.Nodes[addr]
+	if !ok {
+		return st, nil, &WakeFailedNodeResp{Accepted: false, RunStatus: st.Status, ErrorCode: ErrCodeNotFound, ErrorMessage: "node not found"}, nil
+	}
+	if req.Epoch != 0 && req.Epoch != rec.CurrentEpoch {
+		return st, rec, &WakeFailedNodeResp{
+			Accepted:     false,
+			StaleEpoch:   true,
+			RunStatus:    st.Status,
+			NodeStatus:   rec.Status,
+			Epoch:        rec.CurrentEpoch,
+			ErrorCode:    ErrCodeStaleEpoch,
+			ErrorMessage: "stale node epoch",
+		}, nil
+	}
+	if st.ManualPaused {
+		return st, rec, &WakeFailedNodeResp{
+			Accepted:     false,
+			RunStatus:    st.Status,
+			NodeStatus:   rec.Status,
+			Epoch:        rec.CurrentEpoch,
+			ErrorCode:    ErrCodeInvalidState,
+			ErrorMessage: "run is manually paused; resume it before waking a failed node",
+		}, nil
+	}
+	if rec.Status != node.StatusFailed {
+		return st, rec, &WakeFailedNodeResp{
+			Accepted:     false,
+			RunStatus:    st.Status,
+			NodeStatus:   rec.Status,
+			Epoch:        rec.CurrentEpoch,
+			ErrorCode:    ErrCodeInvalidState,
+			ErrorMessage: fmt.Sprintf("node %s is %s, only FAILED nodes can be woken", addr, rec.Status),
+		}, nil
+	}
+	return st, rec, nil, nil
+}
+
+// wakeFailedNodeInterjection asks the NodeActor for a fresh epoch and validates that it moved.
+func wakeFailedNodeInterjection(
+	ctx context.Context,
+	controller NodeController,
+	runID, addr, reason string,
+	rec *nodeStateRecord,
+	priorStatus RunStatus,
+) (uint64, *WakeFailedNodeResp, error) {
+	enq, enqErr := controller.EnqueueInterjection(ctx, runID, addr, &node.EnqueueInterjectionReq{
+		Message:   reason,
+		RunPaused: false,
+	})
+	if enqErr != nil {
+		return 0, &WakeFailedNodeResp{ //nolint:nilerr // node interjection failures are surfaced in the RPC response
+			Accepted:     false,
+			RunStatus:    priorStatus,
+			NodeStatus:   rec.Status,
+			Epoch:        rec.CurrentEpoch,
+			ErrorCode:    ErrCodeInvalidState,
+			ErrorMessage: enqErr.Error(),
+		}, nil
+	}
+	// A rejected or record-only wake leaves the node in its old epoch. Publishing RUNNING anyway would
+	// claim a recovery that never happened, so the transition is refused unless the node moved.
+	if enq == nil || enq.Epoch <= rec.CurrentEpoch {
+		return 0, &WakeFailedNodeResp{
+			Accepted:   false,
+			RunStatus:  priorStatus,
+			NodeStatus: rec.Status,
+			Epoch:      rec.CurrentEpoch,
+			ErrorCode:  ErrCodeInvalidState,
+			ErrorMessage: fmt.Sprintf(
+				"node %s stayed in epoch %d; the wake was recorded but the node was not resumed", addr, rec.CurrentEpoch),
+		}, nil
+	}
+	return enq.Epoch, nil, nil
+}
+
+// publishSyntheticWake routes the wake through the one node-event implementation.
+func (a *RunActor) publishSyntheticWake(ctx context.Context, runID, addr string, rec *nodeStateRecord, wokenEpoch uint64, priorStatus RunStatus) (*WakeFailedNodeResp, error) {
+	// The Run transition runs through the one node-event implementation, so the wake can never
+	// drift from the worker-driven path (manual pause, targeted revival, reconcile scheduling).
+	evt, evtErr := a.OnNodeEvent(ctx, &node.NodeEventNotification{
+		RunID:      runID,
+		NodeAddr:   addr,
+		Epoch:      wokenEpoch,
+		Status:     node.StatusQueuedSlot,
+		OccurredAt: time.Now().UTC(),
+	})
+	if evtErr != nil {
+		return nil, evtErr
+	}
+	if evt == nil || !evt.Accepted {
+		code := ErrCodeInvalidState
+		if evt != nil && evt.ErrorCode != "" {
+			code = evt.ErrorCode
+		}
+		return &WakeFailedNodeResp{
+			Accepted:     false,
+			StaleEpoch:   evt != nil && evt.StaleEpoch,
+			RunStatus:    priorStatus,
+			NodeStatus:   rec.Status,
+			Epoch:        wokenEpoch,
+			ErrorCode:    code,
+			ErrorMessage: "the node-event transition rejected the wake",
+		}, nil
+	}
+
+	// An already-RUNNING Run keeps its status, so the shared transition does not schedule the
+	// recovered node on its own; the retry still has to be dispatched.
+	if evt.RunStatus == priorStatus {
+		if a.opts.ReminderScheduler != nil && a.ID() != "" {
+			_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
+		}
+		if _, recErr := a.Reconcile(ctx, &ReconcileReq{Reason: "wake_failed:" + addr}); recErr != nil {
+			return nil, recErr
+		}
+	}
+	return nil, nil
 }
 
 // nodeMirrorMovedSince reports whether the Run already mirrors a state other than the pre-wake
@@ -6659,25 +7609,87 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 		a.mu.Unlock()
 		return &DeleteRunResp{Deleted: false, ErrorCode: ErrCodeNotFound}, nil
 	}
-
 	// Phase 1 (locked): classify the nodes whose locally registered branches have not necessarily
 	// reached this ledger yet, and build the cleanup inputs. No cross-actor RPC happens here.
-	var (
-		toPause     []string
-		toSyncState []string
-		toCancel    []cancelMergeAction
-	)
+	inputs := a.collectDeletePhaseInputs(&st, loaded)
+	a.mu.Unlock()
+
+	// Phase 2 (unlocked): collect the branches the nodes registered locally but never delivered.
+	// Pausing a RUNNING node returns its snapshot directly; a finished node is read through
+	// GetNodeState. Both happen outside the lock so no node turn can deadlock on this run turn.
+	collected := a.collectDeleteRegisteredBranches(ctx, inputs)
+
+	// Phase 3 (re-locked): fold the collected branches into the authoritative ledger BEFORE cleanup
+	// is planned, so no branch a node created can be orphaned by the deletion.
+	a.mu.Lock()
+	st, exists, err = a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		a.mu.Unlock()
+		return &DeleteRunResp{Deleted: false, ErrorCode: ErrCodeNotFound}, nil
+	}
+	status, cleanupTargets, cErr := a.foldDeleteBranchesLocked(ctx, &st, inputs, collected)
+	if cErr != nil {
+		a.mu.Unlock()
+		return nil, cErr
+	}
+	a.mu.Unlock()
+
+	deletedBranches, badResp, err := a.deleteCleanupBranches(ctx, inputs, cleanupTargets, status)
+	if err != nil || badResp != nil {
+		return badResp, err
+	}
+	if err := a.deleteRunResources(ctx, inputs); err != nil {
+		return nil, err
+	}
+	a.markRunDeleted(ctx, inputs.runID)
+
+	if a.opts.EventPublisher != nil {
+		_ = a.opts.EventPublisher.PublishEvent(ctx, a.opts.PubSubName, a.opts.EventsTopic, map[string]any{
+			"run_id":     inputs.runID,
+			"status":     RunStatusDeleted,
+			"updated_at": a.opts.Clock(),
+		})
+	}
+	return &DeleteRunResp{
+		Deleted:         true,
+		DeletedBranches: deletedBranches,
+		Status:          RunStatusDeleted,
+	}, nil
+}
+
+type deleteCleanupInputs struct {
+	toPause          []string
+	toSyncState      []string
+	toCancel         []cancelMergeAction
+	sources          []gitx.SourceRef
+	preserves        []gitx.PreserveRef
+	sourceAuthByRepo map[string]nibexecutor.AuthConfig
+	runID            string
+	namespace        string
+	runOverrides     map[string]string
+	extractDir       string
+}
+
+// collectDeletePhaseInputs classifies nodes and builds the cleanup inputs. Caller holds a.mu.
+func (a *RunActor) collectDeletePhaseInputs(st *persistedRunState, loaded *plan.LoadedArchive) *deleteCleanupInputs {
+	inputs := &deleteCleanupInputs{
+		sourceAuthByRepo: buildSourceAuthMap(st),
+		runID:            st.RunID,
+		namespace:        st.Namespace,
+		runOverrides:     maps.Clone(st.RunOverrides),
+		extractDir:       st.BundleExtractDir,
+	}
 	for canon, rec := range st.Nodes {
 		if rec.Kind == "worker" && isNodeSlotActive(rec.Status) {
-			toPause = append(toPause, canon)
+			inputs.toPause = append(inputs.toPause, canon)
 			continue
 		}
 		if rec.Kind == "worker" && !isNodeSlotActive(rec.Status) && rec.CurrentEpoch > 0 {
-			toSyncState = append(toSyncState, canon)
+			inputs.toSyncState = append(inputs.toSyncState, canon)
 			continue
 		}
 		if rec.Kind == "merge" && rec.RepoURL != "" && rec.TargetBranch != "" {
-			toCancel = append(toCancel, cancelMergeAction{
+			inputs.toCancel = append(inputs.toCancel, cancelMergeAction{
 				repoURL:      rec.RepoURL,
 				targetBranch: rec.TargetBranch,
 				req: &mergeapi.CancelByRunReq{
@@ -6688,37 +7700,32 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 			})
 		}
 	}
-	sort.Strings(toPause)
-	sort.Strings(toSyncState)
+	sort.Strings(inputs.toPause)
+	sort.Strings(inputs.toSyncState)
 
 	if loaded != nil && loaded.Plan != nil {
-		if evalCtx, eErr := a.buildScopeEvalContext(&st, loaded.Plan, nil, ""); eErr == nil {
-			a.evaluatePreservesRecursive(&st, loaded.Plan, nil, "", evalCtx)
+		if evalCtx, eErr := a.buildScopeEvalContext(st, loaded.Plan, nil, ""); eErr == nil {
+			_ = a.evaluatePreservesRecursive(st, loaded.Plan, nil, "", evalCtx)
 		}
 	}
-
-	sources := make([]gitx.SourceRef, 0, len(st.Sources))
+	inputs.sources = make([]gitx.SourceRef, 0, len(st.Sources))
 	for _, s := range st.Sources {
-		sources = append(sources, gitx.SourceRef{URL: s.URL, Branch: s.Branch})
+		inputs.sources = append(inputs.sources, gitx.SourceRef{URL: s.URL, Branch: s.Branch})
 	}
-	preserves := make([]gitx.PreserveRef, 0, len(st.EvaluatedPreserves))
+	inputs.preserves = make([]gitx.PreserveRef, 0, len(st.EvaluatedPreserves))
 	for _, p := range st.EvaluatedPreserves {
-		preserves = append(preserves, p)
+		inputs.preserves = append(inputs.preserves, p)
 	}
-	sourceAuthByRepo := buildSourceAuthMap(&st)
-	runID := st.RunID
-	ns := st.Namespace
-	runOverrides := maps.Clone(st.RunOverrides)
-	extractDir := st.BundleExtractDir
-	a.mu.Unlock()
+	return inputs
+}
 
-	// Phase 2 (unlocked): collect the branches the nodes registered locally but never delivered.
-	// Pausing a RUNNING node returns its snapshot directly; a finished node is read through
-	// GetNodeState. Both happen outside the lock so no node turn can deadlock on this run turn.
+// collectDeleteRegisteredBranches gathers the branches nodes registered locally but never
+// delivered, outside the actor lock.
+func (a *RunActor) collectDeleteRegisteredBranches(ctx context.Context, inputs *deleteCleanupInputs) []node.RefEntry {
 	collected := make([]node.RefEntry, 0)
 	if a.opts.NodeController != nil {
-		for _, canon := range toPause {
-			pResp, pauseErr := a.opts.NodeController.PauseNode(ctx, runID, canon, &node.PauseNodeReq{
+		for _, canon := range inputs.toPause {
+			pResp, pauseErr := a.opts.NodeController.PauseNode(ctx, inputs.runID, canon, &node.PauseNodeReq{
 				Force:  true,
 				Reason: "delete_run",
 			})
@@ -6726,45 +7733,45 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 				collected = append(collected, pResp.RegisteredBranches...)
 			}
 		}
-		for _, canon := range toSyncState {
-			nsResp, nsErr := a.opts.NodeController.GetNodeState(ctx, runID, canon)
+		for _, canon := range inputs.toSyncState {
+			nsResp, nsErr := a.opts.NodeController.GetNodeState(ctx, inputs.runID, canon)
 			if nsErr == nil && nsResp != nil {
 				collected = append(collected, nsResp.RegisteredBranches...)
 			}
 		}
 	}
-	for _, cm := range toCancel {
+	for _, cm := range inputs.toCancel {
 		_, _ = a.opts.MergeController.CancelByRun(ctx, cm.repoURL, cm.targetBranch, cm.req)
 	}
+	return collected
+}
 
-	// Phase 3 (re-locked): fold the collected branches into the authoritative ledger BEFORE cleanup
-	// is planned, so no branch a node created can be orphaned by the deletion.
-	a.mu.Lock()
-	st, exists, err = a.loadStateLocked(ctx)
-	if err != nil || !exists {
-		a.mu.Unlock()
-		return &DeleteRunResp{Deleted: false, ErrorCode: ErrCodeNotFound}, nil
-	}
-	if mergeBranchEntriesIntoLedgerLocked(&st, collected) {
-		if saveErr := a.saveStateLocked(ctx, st); saveErr != nil {
-			a.mu.Unlock()
-			return nil, saveErr
+// foldDeleteBranchesLocked records the collected branches and computes the cleanup targets.
+// Cleanup uses the phase-1 snapshots of sources/preserves so the preserve evaluation performed
+// before the lock was dropped is honoured.
+func (a *RunActor) foldDeleteBranchesLocked(ctx context.Context, st *persistedRunState, inputs *deleteCleanupInputs, collected []node.RefEntry) (RunStatus, []gitx.BranchTarget, error) {
+	if mergeBranchEntriesIntoLedgerLocked(st, collected) {
+		if saveErr := a.saveStateLocked(ctx, *st); saveErr != nil {
+			return "", nil, saveErr
 		}
 	}
 	status := st.Status
 	ledger, lErr := restoreLedger(st.Ledger)
 	var cleanupTargets []gitx.BranchTarget
 	if lErr == nil {
-		cleanupTargets = ledger.PlanCleanup(sources, preserves)
+		cleanupTargets = ledger.PlanCleanup(inputs.sources, inputs.preserves)
 	}
-	a.mu.Unlock()
+	return status, cleanupTargets, nil
+}
 
+// deleteCleanupBranches deletes every planned remote branch.
+func (a *RunActor) deleteCleanupBranches(ctx context.Context, inputs *deleteCleanupInputs, cleanupTargets []gitx.BranchTarget, status RunStatus) ([]gitx.BranchTarget, *DeleteRunResp, error) {
 	var deletedBranches []gitx.BranchTarget
 	for _, target := range cleanupTargets {
-		auth, keys := authRefsForRepo(sourceAuthByRepo, target.RepoURL)
-		resolvedAuth, err := a.resolveGitAuth(ctx, runID, ns, runOverrides, auth, keys)
+		auth, keys := authRefsForRepo(inputs.sourceAuthByRepo, target.RepoURL)
+		resolvedAuth, err := a.resolveGitAuth(ctx, inputs.runID, inputs.namespace, inputs.runOverrides, auth, keys)
 		if err != nil {
-			return &DeleteRunResp{
+			return nil, &DeleteRunResp{ //nolint:nilerr // Git auth failures are surfaced as an RPC response conflict
 				Deleted:      false,
 				Status:       status,
 				ErrorCode:    ErrCodeConflict,
@@ -6772,7 +7779,7 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 			}, nil
 		}
 		if err := a.opts.GitAdapter.DeleteRemoteBranch(ctx, target.RepoURL, target.Branch, resolvedAuth); err != nil {
-			return &DeleteRunResp{
+			return nil, &DeleteRunResp{
 				Deleted:      false,
 				Status:       status,
 				ErrorCode:    ErrCodeConflict,
@@ -6781,20 +7788,24 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 		}
 		deletedBranches = append(deletedBranches, target)
 	}
+	return deletedBranches, nil, nil
+}
 
+// deleteRunResources removes every non-branch artifact of the deleted Run.
+func (a *RunActor) deleteRunResources(ctx context.Context, inputs *deleteCleanupInputs) error {
 	if a.opts.BlobStore != nil {
-		if err := a.opts.BlobStore.DeletePrefix(ctx, fmt.Sprintf("runs/%s/", runID)); err != nil {
-			return nil, fmt.Errorf("delete run blobs: %w", err)
+		if err := a.opts.BlobStore.DeletePrefix(ctx, fmt.Sprintf("runs/%s/", inputs.runID)); err != nil {
+			return fmt.Errorf("delete run blobs: %w", err)
 		}
 	}
 	if a.opts.ConfigManager != nil {
-		if _, err := a.opts.ConfigManager.DeleteRunScope(ctx, &actorcfg.DeleteRunScopeReq{RunID: runID}); err != nil {
-			return nil, fmt.Errorf("delete run config scope: %w", err)
+		if _, err := a.opts.ConfigManager.DeleteRunScope(ctx, &actorcfg.DeleteRunScopeReq{RunID: inputs.runID}); err != nil {
+			return fmt.Errorf("delete run config scope: %w", err)
 		}
 	}
 	if a.opts.OperatorIndex != nil {
-		if _, err := a.opts.OperatorIndex.RemoveRun(ctx, &RemoveRunReq{RunID: runID}); err != nil {
-			return nil, fmt.Errorf("remove run from operator index: %w", err)
+		if _, err := a.opts.OperatorIndex.RemoveRun(ctx, &RemoveRunReq{RunID: inputs.runID}); err != nil {
+			return fmt.Errorf("remove run from operator index: %w", err)
 		}
 	}
 	if a.opts.ReminderScheduler != nil && a.ID() != "" {
@@ -6804,32 +7815,22 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 	// alike. Any zombie reminder would keep invoking DeleteRun forever.
 	a.unregisterDeleteReminder(ctx)
 	a.sweepTrapPollReminders(ctx)
-	if extractDir != "" {
-		_ = os.RemoveAll(extractDir)
+	if inputs.extractDir != "" {
+		_ = os.RemoveAll(inputs.extractDir)
 	}
-	a.cleanupWorkerBundles(ctx, runID)
+	a.cleanupWorkerBundles(ctx, inputs.runID)
+	return nil
+}
 
+// markRunDeleted latches the terminal DELETED status.
+func (a *RunActor) markRunDeleted(ctx context.Context, runID string) {
 	a.mu.Lock()
-	st, exists, err = a.loadStateLocked(ctx)
-	if err == nil && exists {
+	if st, exists, err := a.loadStateLocked(ctx); err == nil && exists {
 		st.Status = RunStatusDeleted
 		a.cachedArchive = nil
 		_ = a.saveStateLocked(ctx, st)
 	}
 	a.mu.Unlock()
-
-	if a.opts.EventPublisher != nil {
-		_ = a.opts.EventPublisher.PublishEvent(ctx, a.opts.PubSubName, a.opts.EventsTopic, map[string]any{
-			"run_id":     runID,
-			"status":     RunStatusDeleted,
-			"updated_at": a.opts.Clock(),
-		})
-	}
-	return &DeleteRunResp{
-		Deleted:         true,
-		DeletedBranches: deletedBranches,
-		Status:          RunStatusDeleted,
-	}, nil
 }
 
 func (a *RunActor) cleanupWorkerBundles(ctx context.Context, runID string) {
@@ -7384,50 +8385,74 @@ func (a *RunActor) evaluatePreservesRecursive(
 		canon := canonicalForNode(n, modulePrefix)
 		switch n.Kind {
 		case "preserve":
-			urlStr := readCtyStringAttr(n.Config, "url")
-			if urlStr == "" {
-				urlStr = inferSingleSourceURL(st, p)
-			}
-			var branchVal cty.Value
-			branchExpr := strings.TrimSpace(readCtyStringAttr(n.Config, "branch_expr"))
-			if branchExpr != "" {
-				if expr, diags := hclsyntax.ParseExpression([]byte(branchExpr), canon+".branch", hcl.InitialPos); !diags.HasErrors() {
-					if v, vDiags := expr.Value(evalCtx); !vDiags.HasErrors() {
-						branchVal = v
-					}
-				}
-			} else if n.Config != cty.NilVal && n.Config.Type().IsObjectType() && n.Config.Type().HasAttribute("branch") {
-				branchVal = n.Config.GetAttr("branch")
-			}
-			if branchVal != cty.NilVal {
-				unmarked, _ := branchVal.UnmarkDeep()
-				if !unmarked.IsNull() && unmarked.IsWhollyKnown() && unmarked.Type().Equals(cty.String) {
-					branch := strings.TrimSpace(unmarked.AsString())
-					if branch != "" {
-						ref := gitx.PreserveRef{URL: urlStr, Branch: branch}
-						if prev, ok := st.EvaluatedPreserves[canon]; !ok || prev != ref {
-							st.EvaluatedPreserves[canon] = ref
-							if rec := st.Nodes[canon]; rec != nil {
-								rec.WorkBranch = branch
-								rec.Status = node.StatusSucceeded
-							}
-							mutated = true
-						}
-					}
-				}
+			if a.evaluatePreserveNode(st, p, canon, n, evalCtx) {
+				mutated = true
 			}
 		case "module":
-			if n.Module != nil && n.Module.Plan != nil {
-				childParents := append(slices.Clone(parentPlans), p)
-				if childCtx, err := a.buildScopeEvalContext(st, n.Module.Plan, childParents, canon); err == nil {
-					if a.evaluatePreservesRecursive(st, n.Module.Plan, childParents, canon, childCtx) {
-						mutated = true
-					}
-				}
+			if a.evaluateModulePreserves(st, n, canon, parentPlans, p, evalCtx) {
+				mutated = true
 			}
 		}
 	}
 	return mutated
+}
+
+// evaluatePreserveNode resolves one `preserve` node's branch and latches the published pair.
+func (a *RunActor) evaluatePreserveNode(st *persistedRunState, p *plan.Plan, canon string, n plan.NodeSpec, evalCtx *hcl.EvalContext) bool {
+	urlStr := readCtyStringAttr(n.Config, "url")
+	if urlStr == "" {
+		urlStr = inferSingleSourceURL(st, p)
+	}
+	branchVal := evaluatePreserveBranch(n, canon, evalCtx)
+	if branchVal == cty.NilVal {
+		return false
+	}
+	unmarked, _ := branchVal.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.IsWhollyKnown() || !unmarked.Type().Equals(cty.String) {
+		return false
+	}
+	branch := strings.TrimSpace(unmarked.AsString())
+	if branch == "" {
+		return false
+	}
+	ref := gitx.PreserveRef{URL: urlStr, Branch: branch}
+	if prev, ok := st.EvaluatedPreserves[canon]; ok && prev == ref {
+		return false
+	}
+	st.EvaluatedPreserves[canon] = ref
+	if rec := st.Nodes[canon]; rec != nil {
+		rec.WorkBranch = branch
+		rec.Status = node.StatusSucceeded
+	}
+	return true
+}
+
+func evaluatePreserveBranch(n plan.NodeSpec, canon string, evalCtx *hcl.EvalContext) cty.Value {
+	branchExpr := strings.TrimSpace(readCtyStringAttr(n.Config, "branch_expr"))
+	if branchExpr != "" {
+		if expr, diags := hclsyntax.ParseExpression([]byte(branchExpr), canon+".branch", hcl.InitialPos); !diags.HasErrors() {
+			if v, vDiags := expr.Value(evalCtx); !vDiags.HasErrors() {
+				return v
+			}
+		}
+		return cty.NilVal
+	}
+	if n.Config != cty.NilVal && n.Config.Type().IsObjectType() && n.Config.Type().HasAttribute("branch") {
+		return n.Config.GetAttr("branch")
+	}
+	return cty.NilVal
+}
+
+func (a *RunActor) evaluateModulePreserves(st *persistedRunState, n plan.NodeSpec, canon string, parentPlans []*plan.Plan, p *plan.Plan, _ *hcl.EvalContext) bool {
+	if n.Module == nil || n.Module.Plan == nil {
+		return false
+	}
+	childParents := append(slices.Clone(parentPlans), p)
+	childCtx, err := a.buildScopeEvalContext(st, n.Module.Plan, childParents, canon)
+	if err != nil {
+		return false
+	}
+	return a.evaluatePreservesRecursive(st, n.Module.Plan, childParents, canon, childCtx)
 }
 
 func (a *RunActor) buildScopeEvalContext(
@@ -7436,48 +8461,65 @@ func (a *RunActor) buildScopeEvalContext(
 	parentPlans []*plan.Plan,
 	modulePrefix string,
 ) (*hcl.EvalContext, error) {
-	effPlan := p
-	if modulePrefix != "" {
-		if modRec := st.Nodes[modulePrefix]; modRec != nil && len(modRec.BoundInputs) > 0 {
-			varMap := make(map[string]cty.Value)
-			if existingVar, ok := p.Context()["var"]; ok && existingVar != cty.NilVal {
-				unmarked, _ := existingVar.UnmarkDeep()
-				if !unmarked.IsNull() && unmarked.IsKnown() && (unmarked.Type().IsObjectType() || unmarked.Type().IsMapType()) {
-					varMap = existingVar.AsValueMap()
-				}
-			}
-			for k, wv := range modRec.BoundInputs {
-				v, err := wv.DecodeWireValue()
-				if err != nil {
-					return nil, err
-				}
-				varMap[k] = v
-			}
-			updatedCtx := p.Context()
-			if updatedCtx == nil {
-				updatedCtx = make(map[string]cty.Value, 1)
-			}
-			if len(varMap) > 0 {
-				updatedCtx["var"] = cty.ObjectVal(varMap)
-			}
-			var err error
-			effPlan, err = plan.New(plan.Args{
-				Directory:           p.Directory(),
-				BundlePath:          p.BundlePath(),
-				Nodes:               p.Nodes(),
-				Outputs:             p.Outputs(),
-				Context:             updatedCtx,
-				LocalExpressions:    p.LocalExpressions(),
-				DeferredValidations: p.DeferredValidations(),
-				Tools:               p.Tools(),
-				PluginLock:          p.PluginLock(),
-			})
-			if err != nil {
-				return nil, err
-			}
+	effPlan, err := a.scopedPlanForEval(st, p, modulePrefix)
+	if err != nil {
+		return nil, err
+	}
+	rt, err := buildEvalRuntimeState(st, effPlan, modulePrefix)
+	if err != nil {
+		return nil, err
+	}
+	return a.runHooks().BuildEvalContext(context.Background(), BuildEvalContextRequest{
+		Plan:    effPlan,
+		Parents: parentPlans,
+		State:   rt,
+	})
+}
+
+// scopedPlanForEval overlays a module's bound inputs as `var` values and rebuilds the plan.
+func (a *RunActor) scopedPlanForEval(st *persistedRunState, p *plan.Plan, modulePrefix string) (*plan.Plan, error) {
+	if modulePrefix == "" {
+		return p, nil
+	}
+	modRec := st.Nodes[modulePrefix]
+	if modRec == nil || len(modRec.BoundInputs) == 0 {
+		return p, nil
+	}
+	varMap := make(map[string]cty.Value)
+	if existingVar, ok := p.Context()["var"]; ok && existingVar != cty.NilVal {
+		unmarked, _ := existingVar.UnmarkDeep()
+		if !unmarked.IsNull() && unmarked.IsKnown() && (unmarked.Type().IsObjectType() || unmarked.Type().IsMapType()) {
+			varMap = existingVar.AsValueMap()
 		}
 	}
+	for k, wv := range modRec.BoundInputs {
+		v, err := wv.DecodeWireValue()
+		if err != nil {
+			return nil, err
+		}
+		varMap[k] = v
+	}
+	updatedCtx := p.Context()
+	if updatedCtx == nil {
+		updatedCtx = make(map[string]cty.Value, 1)
+	}
+	if len(varMap) > 0 {
+		updatedCtx["var"] = cty.ObjectVal(varMap)
+	}
+	return plan.New(plan.Args{
+		Directory:           p.Directory(),
+		BundlePath:          p.BundlePath(),
+		Nodes:               p.Nodes(),
+		Outputs:             p.Outputs(),
+		Context:             updatedCtx,
+		LocalExpressions:    p.LocalExpressions(),
+		DeferredValidations: p.DeferredValidations(),
+		Tools:               p.Tools(),
+		PluginLock:          p.PluginLock(),
+	})
+}
 
+func buildEvalRuntimeState(st *persistedRunState, effPlan *plan.Plan, modulePrefix string) (RuntimeState, error) {
 	rt := RuntimeState{
 		Sources:           make(map[string]SourceRuntimeState),
 		Workers:           make(map[string]WorkerRuntimeResult),
@@ -7486,76 +8528,90 @@ func (a *RunActor) buildScopeEvalContext(
 		Merges:            make(map[string]MergeRuntimeResult),
 		Modules:           make(map[string]ModuleRuntimeResult),
 	}
-
 	for _, n := range effPlan.Nodes() {
 		canon := canonicalForNode(n, modulePrefix)
-		switch n.Kind {
-		case "source":
-			if sRec, ok := st.Sources[canon]; ok {
-				rt.Sources[n.Address] = SourceRuntimeState{
-					Address:   n.Address,
-					Name:      sRec.Name,
-					URL:       sRec.URL,
-					Branch:    sRec.Branch,
-					CommitSHA: sRec.CommitSHA,
-				}
-			}
-		case "worker":
-			if rec := st.Nodes[canon]; rec != nil && rec.Status == node.StatusSucceeded {
-				rt.Workers[n.Address] = toWorkerRuntimeResult(n.Address, nodeSimpleName(n), rec)
-			}
-		case "dynamic_worker":
-			if rec := st.Nodes[canon]; rec != nil && rec.Status == node.StatusSucceeded {
-				instances := make(map[string]WorkerRuntimeResult, len(rec.DynamicKeys))
-				for _, k := range rec.DynamicKeys {
-					inst := st.Nodes[dynamicInstanceCanon(canon, k)]
-					if inst != nil {
-						instances[k] = toWorkerRuntimeResult(fmt.Sprintf("%s[%s]", n.Address, k), k, inst)
-					}
-				}
-				rt.DynamicWorkers[n.Address] = DynamicWorkerRuntimeResult{
-					Address:   n.Address,
-					Name:      nodeSimpleName(n),
-					Keys:      slices.Clone(rec.DynamicKeys),
-					Instances: instances,
-				}
-			}
-		case "serialized_worker":
-			if rec := st.Nodes[canon]; rec != nil {
-				rt.SerializedWorkers[n.Address] = toSerializedWorkerRuntimeResult(n, rec, st, canon)
-			}
-		case "merge":
-			if rec := st.Nodes[canon]; rec != nil && rec.Status == node.StatusSucceeded {
-				rt.Merges[n.Address] = MergeRuntimeResult{
-					Address:    n.Address,
-					Name:       nodeSimpleName(n),
-					WorkBranch: rec.WorkBranch,
-					CommitSHA:  rec.CommitSHA,
-				}
-			}
-		case "module":
-			if rec := st.Nodes[canon]; rec != nil && rec.Status == node.StatusSucceeded {
-				outs := make(map[string]cty.Value, len(rec.ModuleOutputs))
-				for k, eo := range rec.ModuleOutputs {
-					v, err := eo.DecodeValue()
-					if err != nil {
-						return nil, err
-					}
-					outs[k] = v
-				}
-				rt.Modules[n.Address] = ModuleRuntimeResult{
-					Address: n.Address,
-					Outputs: outs,
-				}
-			}
+		if err := addEvalRuntimeNode(&rt, st, n, canon); err != nil {
+			return RuntimeState{}, err
 		}
 	}
+	return rt, nil
+}
 
-	return a.runHooks().BuildEvalContext(context.Background(), BuildEvalContextRequest{
-		Plan:    effPlan,
-		Parents: parentPlans,
-		State:   rt,
-	})
+func addEvalRuntimeNode(rt *RuntimeState, st *persistedRunState, n plan.NodeSpec, canon string) error {
+	switch n.Kind {
+	case "source":
+		if sRec, ok := st.Sources[canon]; ok {
+			rt.Sources[n.Address] = SourceRuntimeState{
+				Address:   n.Address,
+				Name:      sRec.Name,
+				URL:       sRec.URL,
+				Branch:    sRec.Branch,
+				CommitSHA: sRec.CommitSHA,
+			}
+		}
+	case "worker":
+		if rec := st.Nodes[canon]; rec != nil && rec.Status == node.StatusSucceeded {
+			rt.Workers[n.Address] = toWorkerRuntimeResult(n.Address, nodeSimpleName(n), rec)
+		}
+	case "dynamic_worker":
+		addDynamicRuntimeResult(rt, st, n, canon)
+	case "serialized_worker":
+		if rec := st.Nodes[canon]; rec != nil {
+			rt.SerializedWorkers[n.Address] = toSerializedWorkerRuntimeResult(n, rec, st, canon)
+		}
+	case "merge":
+		if rec := st.Nodes[canon]; rec != nil && rec.Status == node.StatusSucceeded {
+			rt.Merges[n.Address] = MergeRuntimeResult{
+				Address:    n.Address,
+				Name:       nodeSimpleName(n),
+				WorkBranch: rec.WorkBranch,
+				CommitSHA:  rec.CommitSHA,
+			}
+		}
+	case "module":
+		return addModuleRuntimeResult(rt, st, n, canon)
+	}
+	return nil
+}
+
+func addDynamicRuntimeResult(rt *RuntimeState, st *persistedRunState, n plan.NodeSpec, canon string) {
+	rec := st.Nodes[canon]
+	if rec == nil || rec.Status != node.StatusSucceeded {
+		return
+	}
+	instances := make(map[string]WorkerRuntimeResult, len(rec.DynamicKeys))
+	for _, k := range rec.DynamicKeys {
+		inst := st.Nodes[dynamicInstanceCanon(canon, k)]
+		if inst != nil {
+			instances[k] = toWorkerRuntimeResult(fmt.Sprintf("%s[%s]", n.Address, k), k, inst)
+		}
+	}
+	rt.DynamicWorkers[n.Address] = DynamicWorkerRuntimeResult{
+		Address:   n.Address,
+		Name:      nodeSimpleName(n),
+		Keys:      slices.Clone(rec.DynamicKeys),
+		Instances: instances,
+	}
+}
+
+func addModuleRuntimeResult(rt *RuntimeState, st *persistedRunState, n plan.NodeSpec, canon string) error {
+	rec := st.Nodes[canon]
+	if rec == nil || rec.Status != node.StatusSucceeded {
+		return nil
+	}
+	outs := make(map[string]cty.Value, len(rec.ModuleOutputs))
+	for k, eo := range rec.ModuleOutputs {
+		v, err := eo.DecodeValue()
+		if err != nil {
+			return err
+		}
+		outs[k] = v
+	}
+	rt.Modules[n.Address] = ModuleRuntimeResult{
+		Address: n.Address,
+		Outputs: outs,
+	}
+	return nil
 }
 
 // toSerializedWorkerRuntimeResult projects a serialized_worker coordinator plus every slice that
@@ -7723,42 +8779,63 @@ func collectExprBlockRefsOrdered(p *plan.Plan, rawExpr string) []string {
 	if p == nil || strings.TrimSpace(rawExpr) == "" {
 		return nil
 	}
-	localExprs := p.LocalExpressions()
-	visitedLocals := make(map[string]bool)
-	seen := make(map[string]bool)
-	var out []string
-	var inspect func(hcl.Expression)
-	inspect = func(expr hcl.Expression) {
-		if expr == nil {
-			return
-		}
-		for _, tr := range expr.Variables() {
-			root := tr.RootName()
-			if root == "local" && len(tr) >= 2 {
-				if attr, ok := tr[1].(hcl.TraverseAttr); ok && !visitedLocals[attr.Name] {
-					visitedLocals[attr.Name] = true
-					if raw, ok := localExprs[attr.Name]; ok {
-						if parsed, diags := hclsyntax.ParseExpression([]byte(raw), "local."+attr.Name, hcl.InitialPos); !diags.HasErrors() {
-							inspect(parsed)
-						}
-					}
-				}
-				continue
-			}
-			if len(tr) >= 2 {
-				if ref, ok := exprBlockAddr(tr); ok {
-					if !seen[ref] {
-						seen[ref] = true
-						out = append(out, ref)
-					}
-				}
-			}
-		}
+	w := &exprRefWalker{
+		localExprs:    p.LocalExpressions(),
+		visitedLocals: make(map[string]bool),
+		seen:          make(map[string]bool),
 	}
 	if parsed, diags := hclsyntax.ParseExpression([]byte(rawExpr), "expr", hcl.InitialPos); !diags.HasErrors() {
-		inspect(parsed)
+		w.inspect(parsed)
 	}
-	return out
+	return w.out
+}
+
+// exprRefWalker accumulates block references while expanding local.* references in place.
+type exprRefWalker struct {
+	localExprs    map[string]string
+	visitedLocals map[string]bool
+	seen          map[string]bool
+	out           []string
+}
+
+func (w *exprRefWalker) inspect(expr hcl.Expression) {
+	if expr == nil {
+		return
+	}
+	for _, tr := range expr.Variables() {
+		w.inspectTraversal(tr)
+	}
+}
+
+func (w *exprRefWalker) inspectTraversal(tr hcl.Traversal) {
+	if tr.RootName() == "local" {
+		w.expandLocal(tr)
+		return
+	}
+	if len(tr) >= 2 {
+		if ref, ok := exprBlockAddr(tr); ok && !w.seen[ref] {
+			w.seen[ref] = true
+			w.out = append(w.out, ref)
+		}
+	}
+}
+
+func (w *exprRefWalker) expandLocal(tr hcl.Traversal) {
+	if len(tr) < 2 {
+		return
+	}
+	attr, ok := tr[1].(hcl.TraverseAttr)
+	if !ok || w.visitedLocals[attr.Name] {
+		return
+	}
+	w.visitedLocals[attr.Name] = true
+	raw, ok := w.localExprs[attr.Name]
+	if !ok {
+		return
+	}
+	if parsed, diags := hclsyntax.ParseExpression([]byte(raw), "local."+attr.Name, hcl.InitialPos); !diags.HasErrors() {
+		w.inspect(parsed)
+	}
 }
 
 // exprBlockAddr returns the block address a static traversal references. Roots that address
@@ -7821,28 +8898,7 @@ func collectMergeCandidateSources(
 	modulePrefix string,
 	mergeNode plan.NodeSpec,
 ) []mergeCandidateSource {
-	sourcesExpr := readCtyStringAttr(mergeNode.Config, "sources_expr")
-	refs := collectExprBlockRefsOrdered(currentPlan, sourcesExpr)
-	nodeByLocal := make(map[string]plan.NodeSpec, len(currentPlan.Nodes()))
-	for _, n := range currentPlan.Nodes() {
-		nodeByLocal[n.Address] = n
-	}
-
-	var candidateAddrs []string
-	isCandidateKind := isMergeCandidateKind
-	if len(refs) > 0 {
-		for _, ref := range refs {
-			if n, ok := nodeByLocal[ref]; ok && isCandidateKind(n.Kind) {
-				candidateAddrs = append(candidateAddrs, ref)
-			}
-		}
-	} else {
-		for _, dep := range mergeNode.Dependencies {
-			if n, ok := nodeByLocal[dep]; ok && isCandidateKind(n.Kind) {
-				candidateAddrs = append(candidateAddrs, dep)
-			}
-		}
-	}
+	nodeByLocal, candidateAddrs := mergeCandidateLocalAddrs(currentPlan, mergeNode)
 
 	var out []mergeCandidateSource
 	for _, localAddr := range candidateAddrs {
@@ -7851,45 +8907,57 @@ func collectMergeCandidateSources(
 		if rec == nil {
 			continue
 		}
-		if rec.Kind == "worker" {
-			if rec.Status == node.StatusSucceeded && rec.WorkBranch != "" && publicationReleasedForMerge(st, rec) && workPromotionPublished(st, rec) {
-				out = append(out, mergeCandidateSource{
-					canonAddr:       rec.CanonicalAddress,
-					epoch:           rec.CurrentEpoch,
-					workBranch:      rec.WorkBranch,
-					candidateBranch: candidateBranchForSource(st, rec),
-					commitSHA:       publicationCandidateSHA(rec),
-				})
-			}
-			continue
-		}
-		if rec.Kind == "merge" {
-			if rec.Status == node.StatusSucceeded && rec.WorkBranch != "" {
-				out = append(out, mergeCandidateSource{
-					canonAddr:       rec.CanonicalAddress,
-					epoch:           mergeCandidateEpoch(rec),
-					workBranch:      rec.WorkBranch,
-					candidateBranch: rec.WorkBranch,
-					commitSHA:       rec.CommitSHA,
-				})
-			}
-			continue
-		}
-		if rec.Kind == "dynamic_worker" && rec.DynamicExpanded {
-			for _, k := range rec.DynamicKeys {
-				inst := st.Nodes[dynamicInstanceCanon(canon, k)]
-				if inst != nil && inst.Status == node.StatusSucceeded && inst.WorkBranch != "" && publicationReleasedForMerge(st, inst) && workPromotionPublished(st, inst) {
-					out = append(out, mergeCandidateSource{
-						canonAddr:       inst.CanonicalAddress,
-						epoch:           inst.CurrentEpoch,
-						workBranch:      inst.WorkBranch,
-						candidateBranch: candidateBranchForSource(st, inst),
-						commitSHA:       publicationCandidateSHA(inst),
-					})
-				}
+		out = append(out, candidateSourcesForNode(st, canon, rec)...)
+	}
+	return out
+}
+
+// mergeCandidateLocalAddrs resolves the local plan addresses of a merge's candidate sources,
+// preferring the declared sources expression and falling back to plan dependencies.
+func mergeCandidateLocalAddrs(currentPlan *plan.Plan, mergeNode plan.NodeSpec) (map[string]plan.NodeSpec, []string) {
+	refs := collectExprBlockRefsOrdered(currentPlan, readCtyStringAttr(mergeNode.Config, "sources_expr"))
+	nodeByLocal := make(map[string]plan.NodeSpec, len(currentPlan.Nodes()))
+	for _, n := range currentPlan.Nodes() {
+		nodeByLocal[n.Address] = n
+	}
+	var candidateAddrs []string
+	if len(refs) > 0 {
+		for _, ref := range refs {
+			if n, ok := nodeByLocal[ref]; ok && isMergeCandidateKind(n.Kind) {
+				candidateAddrs = append(candidateAddrs, ref)
 			}
 		}
-		if rec.Kind == "serialized_worker" && rec.Status == node.StatusSucceeded &&
+	} else {
+		for _, dep := range mergeNode.Dependencies {
+			if n, ok := nodeByLocal[dep]; ok && isMergeCandidateKind(n.Kind) {
+				candidateAddrs = append(candidateAddrs, dep)
+			}
+		}
+	}
+	return nodeByLocal, candidateAddrs
+}
+
+// candidateSourcesForNode projects one plan record into its published merge sources.
+func candidateSourcesForNode(st *persistedRunState, canon string, rec *nodeStateRecord) []mergeCandidateSource {
+	switch rec.Kind {
+	case "worker":
+		if rec.Status == node.StatusSucceeded && rec.WorkBranch != "" && publicationReleasedForMerge(st, rec) && workPromotionPublished(st, rec) {
+			return []mergeCandidateSource{newWorkerCandidateSource(st, rec)}
+		}
+	case "merge":
+		if rec.Status == node.StatusSucceeded && rec.WorkBranch != "" {
+			return []mergeCandidateSource{{
+				canonAddr:       rec.CanonicalAddress,
+				epoch:           mergeCandidateEpoch(rec),
+				workBranch:      rec.WorkBranch,
+				candidateBranch: rec.WorkBranch,
+				commitSHA:       rec.CommitSHA,
+			}}
+		}
+	case "dynamic_worker":
+		return dynamicWorkerCandidateSources(st, canon, rec)
+	case "serialized_worker":
+		if rec.Status == node.StatusSucceeded &&
 			rec.WorkBranch != "" && rec.CommitSHA != "" && publicationReleasedForMerge(st, rec) && workPromotionPublished(st, rec) {
 			candBranch := rec.CandidateBranch
 			if candBranch == "" && len(rec.DynamicKeys) > 0 {
@@ -7900,13 +8968,37 @@ func collectMergeCandidateSources(
 			// has no commit at all, so it is never a merge source.
 			// A serialized_worker chain owns exactly ONE published branch: the last slice's.
 			// Its instances are never enumerated as separate merge sources.
-			out = append(out, mergeCandidateSource{
+			return []mergeCandidateSource{{
 				canonAddr:       rec.CanonicalAddress,
 				epoch:           mergeCandidateEpoch(rec),
 				workBranch:      rec.WorkBranch,
 				candidateBranch: candBranch,
 				commitSHA:       publicationCandidateSHA(rec),
-			})
+			}}
+		}
+	}
+	return nil
+}
+
+func newWorkerCandidateSource(st *persistedRunState, rec *nodeStateRecord) mergeCandidateSource {
+	return mergeCandidateSource{
+		canonAddr:       rec.CanonicalAddress,
+		epoch:           rec.CurrentEpoch,
+		workBranch:      rec.WorkBranch,
+		candidateBranch: candidateBranchForSource(st, rec),
+		commitSHA:       publicationCandidateSHA(rec),
+	}
+}
+
+func dynamicWorkerCandidateSources(st *persistedRunState, canon string, rec *nodeStateRecord) []mergeCandidateSource {
+	if !rec.DynamicExpanded {
+		return nil
+	}
+	var out []mergeCandidateSource
+	for _, k := range rec.DynamicKeys {
+		inst := st.Nodes[dynamicInstanceCanon(canon, k)]
+		if inst != nil && inst.Status == node.StatusSucceeded && inst.WorkBranch != "" && publicationReleasedForMerge(st, inst) && workPromotionPublished(st, inst) {
+			out = append(out, newWorkerCandidateSource(st, inst))
 		}
 	}
 	return out
@@ -8291,69 +9383,8 @@ func externallyMerged(rec *nodeStateRecord) bool {
 }
 
 func collectDownstreamNodes(root *plan.Plan, st *persistedRunState, startCanon string) []string {
-	type edgeGraph struct {
-		adj map[string][]string
-	}
-	g := edgeGraph{adj: make(map[string][]string)}
-	addEdge := func(from, to string) {
-		g.adj[from] = append(g.adj[from], to)
-	}
-
-	var walk func(p *plan.Plan, prefix string)
-	walk = func(p *plan.Plan, prefix string) {
-		if p == nil {
-			return
-		}
-		localByAddr := make(map[string]plan.NodeSpec, len(p.Nodes()))
-		for _, n := range p.Nodes() {
-			localByAddr[n.Address] = n
-		}
-		for _, n := range p.Nodes() {
-			canon := canonicalForNode(n, prefix)
-			for _, dep := range n.Dependencies {
-				depNode, ok := localByAddr[dep]
-				if !ok {
-					continue
-				}
-				depCanon := canonicalForNode(depNode, prefix)
-				addEdge(depCanon, canon)
-				if depNode.Kind == "module" {
-					addEdge(depCanon+"::outputs", canon)
-				}
-				if depNode.Kind == "dynamic_worker" || depNode.Kind == "serialized_worker" {
-					if dyn := st.Nodes[depCanon]; dyn != nil {
-						for _, k := range dyn.DynamicKeys {
-							addEdge(dynamicInstanceCanon(depCanon, k), canon)
-						}
-					}
-				}
-			}
-			if n.Kind == "dynamic_worker" || n.Kind == "serialized_worker" {
-				if dyn := st.Nodes[canon]; dyn != nil {
-					for _, k := range dyn.DynamicKeys {
-						addEdge(canon, dynamicInstanceCanon(canon, k))
-					}
-				}
-			}
-			if n.Kind == "module" && n.Module != nil && n.Module.Plan != nil {
-				addEdge(canon, canon+"::outputs")
-				walk(n.Module.Plan, canon)
-				for _, cn := range n.Module.Plan.Nodes() {
-					cnCanon := canonicalForNode(cn, canon)
-					addEdge(canon, cnCanon)
-					addEdge(cnCanon, canon+"::outputs")
-					if cn.Kind == "dynamic_worker" || cn.Kind == "serialized_worker" {
-						if dyn := st.Nodes[cnCanon]; dyn != nil {
-							for _, k := range dyn.DynamicKeys {
-								addEdge(dynamicInstanceCanon(cnCanon, k), canon+"::outputs")
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	walk(root, "")
+	g := downstreamEdges{}
+	walkDownstreamPlan(g, root, "", st)
 
 	visited := map[string]bool{startCanon: true}
 	queue := []string{startCanon}
@@ -8361,7 +9392,7 @@ func collectDownstreamNodes(root *plan.Plan, st *persistedRunState, startCanon s
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		for _, next := range g.adj[cur] {
+		for _, next := range g[cur] {
 			if visited[next] {
 				continue
 			}
@@ -8371,6 +9402,80 @@ func collectDownstreamNodes(root *plan.Plan, st *persistedRunState, startCanon s
 		}
 	}
 	return out
+}
+
+type downstreamEdges map[string][]string
+
+func (g downstreamEdges) add(from, to string) {
+	g[from] = append(g[from], to)
+}
+
+func walkDownstreamPlan(g downstreamEdges, p *plan.Plan, prefix string, st *persistedRunState) {
+	if p == nil {
+		return
+	}
+	localByAddr := make(map[string]plan.NodeSpec, len(p.Nodes()))
+	for _, n := range p.Nodes() {
+		localByAddr[n.Address] = n
+	}
+	for _, n := range p.Nodes() {
+		canon := canonicalForNode(n, prefix)
+		for _, dep := range n.Dependencies {
+			addDownstreamDependencyEdges(g, st, localByAddr, prefix, canon, dep)
+		}
+		if n.Kind == "dynamic_worker" || n.Kind == "serialized_worker" {
+			addParentInstanceEdges(g, st, canon)
+		}
+		if n.Kind == "module" && n.Module != nil && n.Module.Plan != nil {
+			addModuleDownstreamEdges(g, st, n, canon)
+		}
+	}
+}
+
+func addDownstreamDependencyEdges(g downstreamEdges, st *persistedRunState, localByAddr map[string]plan.NodeSpec, prefix, canon, dep string) {
+	depNode, ok := localByAddr[dep]
+	if !ok {
+		return
+	}
+	depCanon := canonicalForNode(depNode, prefix)
+	g.add(depCanon, canon)
+	if depNode.Kind == "module" {
+		g.add(depCanon+"::outputs", canon)
+	}
+	if depNode.Kind == "dynamic_worker" || depNode.Kind == "serialized_worker" {
+		addDynamicInstanceEdges(g, st, depCanon, canon)
+	}
+}
+
+// addParentInstanceEdges links an aggregate to each of its own instances, so the aggregate is
+// upstream of every slice it expands (the inverse of the dependency edge direction below).
+func addParentInstanceEdges(g downstreamEdges, st *persistedRunState, canon string) {
+	if dyn := st.Nodes[canon]; dyn != nil {
+		for _, k := range dyn.DynamicKeys {
+			g.add(canon, dynamicInstanceCanon(canon, k))
+		}
+	}
+}
+
+func addDynamicInstanceEdges(g downstreamEdges, st *persistedRunState, dynCanon, targetCanon string) {
+	if dyn := st.Nodes[dynCanon]; dyn != nil {
+		for _, k := range dyn.DynamicKeys {
+			g.add(dynamicInstanceCanon(dynCanon, k), targetCanon)
+		}
+	}
+}
+
+func addModuleDownstreamEdges(g downstreamEdges, st *persistedRunState, n plan.NodeSpec, canon string) {
+	g.add(canon, canon+"::outputs")
+	walkDownstreamPlan(g, n.Module.Plan, canon, st)
+	for _, cn := range n.Module.Plan.Nodes() {
+		cnCanon := canonicalForNode(cn, canon)
+		g.add(canon, cnCanon)
+		g.add(cnCanon, canon+"::outputs")
+		if cn.Kind == "dynamic_worker" || cn.Kind == "serialized_worker" {
+			addDynamicInstanceEdges(g, st, cnCanon, canon+"::outputs")
+		}
+	}
 }
 
 // externalMergeRefusal returns the human-readable refusal message when one of addrs (or extra) was
@@ -8576,6 +9681,20 @@ func dynamicWorkerElementWithFallback(workers cty.Value, fbName string) (cty.Val
 }
 
 func lookupFallbackSpec(root *plan.Plan, nodeCanon, fbName string) (int, string, error) {
+	found := findPlanNodeCanon(root, nodeCanon, true)
+	if found == nil {
+		return 0, "", fmt.Errorf("worker node %q not found in plan", nodeCanon)
+	}
+	cfgVal, err := fallbackConfigValue(*found, nodeCanon, fbName)
+	if err != nil {
+		return 0, "", err
+	}
+	return lookupFallbackEntry(cfgVal, nodeCanon, fbName)
+}
+
+// findPlanNodeCanon walks the plan tree for the node whose canonical address matches target.
+// Dynamic/serialized instances may match their coordinator's `[key]` prefix when expanded is set.
+func findPlanNodeCanon(root *plan.Plan, target string, expanded bool) *plan.NodeSpec {
 	var found *plan.NodeSpec
 	var search func(p *plan.Plan, prefix string)
 	search = func(p *plan.Plan, prefix string) {
@@ -8584,8 +9703,8 @@ func lookupFallbackSpec(root *plan.Plan, nodeCanon, fbName string) (int, string,
 		}
 		for _, n := range p.Nodes() {
 			canon := canonicalForNode(n, prefix)
-			expanded := (n.Kind == "dynamic_worker" || n.Kind == "serialized_worker") && strings.HasPrefix(nodeCanon, canon+"[")
-			if canon == nodeCanon || expanded {
+			isExpanded := expanded && (n.Kind == "dynamic_worker" || n.Kind == "serialized_worker") && strings.HasPrefix(target, canon+"[")
+			if canon == target || isExpanded {
 				cp := n
 				found = &cp
 				return
@@ -8596,18 +9715,20 @@ func lookupFallbackSpec(root *plan.Plan, nodeCanon, fbName string) (int, string,
 		}
 	}
 	search(root, "")
-	if found == nil {
-		return 0, "", fmt.Errorf("worker node %q not found in plan", nodeCanon)
-	}
+	return found
+}
+
+// fallbackConfigValue resolves the config object whose fallbacks list applies to the node.
+func fallbackConfigValue(found plan.NodeSpec, nodeCanon, fbName string) (cty.Value, error) {
 	cfgVal := found.Config
 	if found.Kind == "dynamic_worker" && cfgVal.Type().IsObjectType() && cfgVal.Type().HasAttribute("workers") {
 		// Fallbacks live inside each workers element, so search the element objects; the
 		// first element that declares the requested fallback wins.
 		elem, ok := dynamicWorkerElementWithFallback(cfgVal.GetAttr("workers"), fbName)
 		if !ok {
-			return 0, "", fmt.Errorf("node %q has no fallback %q", nodeCanon, fbName)
+			return cty.NilVal, fmt.Errorf("node %q has no fallback %q", nodeCanon, fbName)
 		}
-		cfgVal = elem
+		return elem, nil
 	}
 	if found.Kind == "serialized_worker" && cfgVal.Type().IsObjectType() && cfgVal.Type().HasAttribute("workers") {
 		// A serialized slice's fallbacks live on its OWN workers element, so resolve the element
@@ -8623,10 +9744,15 @@ func lookupFallbackSpec(root *plan.Plan, nodeCanon, fbName string) (int, string,
 			elem, ok = dynamicWorkerElementWithFallback(workers, fbName)
 		}
 		if !ok {
-			return 0, "", fmt.Errorf("node %q has no fallback %q", nodeCanon, fbName)
+			return cty.NilVal, fmt.Errorf("node %q has no fallback %q", nodeCanon, fbName)
 		}
-		cfgVal = elem
+		return elem, nil
 	}
+	return cfgVal, nil
+}
+
+// lookupFallbackEntry reads max_reworks and target for fbName from the resolved config.
+func lookupFallbackEntry(cfgVal cty.Value, nodeCanon, fbName string) (int, string, error) {
 	if cfgVal == cty.NilVal || !cfgVal.Type().IsObjectType() || !cfgVal.Type().HasAttribute("fallbacks") {
 		return 0, "", fmt.Errorf("node %q has no fallback %q", nodeCanon, fbName)
 	}
@@ -8637,40 +9763,25 @@ func lookupFallbackSpec(root *plan.Plan, nodeCanon, fbName string) (int, string,
 	for it := fbs.ElementIterator(); it.Next(); {
 		_, elem := it.Element()
 		if readCtyStringAttr(elem, "name") == fbName {
-			maxReworks := 2
-			if maxVal := getCtyAttr(elem, "max_reworks"); maxVal != cty.NilVal && !maxVal.IsNull() && maxVal.IsKnown() && maxVal.Type().Equals(cty.Number) {
-				i64, _ := maxVal.AsBigFloat().Int64()
-				if i64 > 0 {
-					maxReworks = int(i64)
-				}
-			}
-			target := readCtyStringAttr(elem, "target")
-			return maxReworks, target, nil
+			return fallbackMaxReworks(elem), readCtyStringAttr(elem, "target"), nil
 		}
 	}
 	return 0, "", fmt.Errorf("fallback %q not found on %q", fbName, nodeCanon)
 }
 
-func lookupMergeMaxReworks(root *plan.Plan, mergeCanon string) int {
-	var found *plan.NodeSpec
-	var search func(p *plan.Plan, prefix string)
-	search = func(p *plan.Plan, prefix string) {
-		if p == nil || found != nil {
-			return
-		}
-		for _, n := range p.Nodes() {
-			canon := canonicalForNode(n, prefix)
-			if canon == mergeCanon {
-				cp := n
-				found = &cp
-				return
-			}
-			if n.Kind == "module" && n.Module != nil && n.Module.Plan != nil {
-				search(n.Module.Plan, canon)
-			}
+func fallbackMaxReworks(elem cty.Value) int {
+	maxReworks := 2
+	if maxVal := getCtyAttr(elem, "max_reworks"); maxVal != cty.NilVal && !maxVal.IsNull() && maxVal.IsKnown() && maxVal.Type().Equals(cty.Number) {
+		i64, _ := maxVal.AsBigFloat().Int64()
+		if i64 > 0 {
+			maxReworks = int(i64)
 		}
 	}
-	search(root, "")
+	return maxReworks
+}
+
+func lookupMergeMaxReworks(root *plan.Plan, mergeCanon string) int {
+	found := findPlanNodeCanon(root, mergeCanon, false)
 	if found == nil {
 		return 2
 	}
@@ -8718,55 +9829,72 @@ func extractNodeResourceCatalog(
 		maps.Copy(toolsMap, currentPlan.Tools())
 	}
 
-	plansInOrder := make([]*plan.Plan, 0, len(parentPlans)+2)
-	if rootPlan != nil {
-		plansInOrder = append(plansInOrder, rootPlan)
-	}
-	for _, pp := range parentPlans {
-		if pp != nil && pp != rootPlan {
-			plansInOrder = append(plansInOrder, pp)
-		}
-	}
-	if currentPlan != nil && currentPlan != rootPlan {
-		plansInOrder = append(plansInOrder, currentPlan)
-	}
-
-	for _, p := range plansInOrder {
+	for _, p := range resourceCatalogPlans(rootPlan, parentPlans, currentPlan) {
 		for _, n := range p.Nodes() {
-			canon := canonicalForNode(n, "")
-			switch n.Kind {
-			case "sandbox":
-				sb, err := decodeSandboxFromPlanConfig(n.Config)
-				if err != nil {
-					return nil, nil, nil, nil, nil, nil, nil, err
-				}
-				sandboxes[canon] = sb
-				if n.Address != canon {
-					sandboxes[n.Address] = sb
-				}
-				sandboxes[nodeSimpleName(n)] = sb
-			case "harness":
-				h := decodeHarnessFromPlanConfig(n.Config, nodeSimpleName(n))
-				harnesses[canon] = h
-				if n.Address != canon {
-					harnesses[n.Address] = h
-				}
-				harnesses[h.Name] = h
-			case "model_provider":
-				prov := decodeProviderFromPlanConfig(n.Config)
-				providers[canon] = prov
-				if n.Address != canon {
-					providers[n.Address] = prov
-				}
-				providers[nodeSimpleName(n)] = prov
-			case "mcp_server":
-				srv, specs := decodeMCPFromPlanConfig(n, canon)
-				mcpServers = append(mcpServers, srv)
-				mcpResources = append(mcpResources, specs...)
+			if err := addNodeResourceCatalog(n, sandboxes, harnesses, providers, &mcpServers, &mcpResources); err != nil {
+				return nil, nil, nil, nil, nil, nil, nil, err
 			}
 		}
 	}
 	return sandboxes, harnesses, providers, mcpServers, mcpResources, toolsMap, toolEnvs, nil
+}
+
+func resourceCatalogPlans(rootPlan *plan.Plan, parentPlans []*plan.Plan, currentPlan *plan.Plan) []*plan.Plan {
+	plans := make([]*plan.Plan, 0, len(parentPlans)+2)
+	if rootPlan != nil {
+		plans = append(plans, rootPlan)
+	}
+	for _, pp := range parentPlans {
+		if pp != nil && pp != rootPlan {
+			plans = append(plans, pp)
+		}
+	}
+	if currentPlan != nil && currentPlan != rootPlan {
+		plans = append(plans, currentPlan)
+	}
+	return plans
+}
+
+func addNodeResourceCatalog(
+	n plan.NodeSpec,
+	sandboxes map[string]sandboxspec.SandboxConfig,
+	harnesses map[string]harnessspec.HarnessConfig,
+	providers map[string]provider.Config,
+	mcpServers *[]mcppkg.Config,
+	mcpResources *[]toolruntime.MCPResourceSpec,
+) error {
+	canon := canonicalForNode(n, "")
+	switch n.Kind {
+	case "sandbox":
+		sb, err := decodeSandboxFromPlanConfig(n.Config)
+		if err != nil {
+			return err
+		}
+		sandboxes[canon] = sb
+		if n.Address != canon {
+			sandboxes[n.Address] = sb
+		}
+		sandboxes[nodeSimpleName(n)] = sb
+	case "harness":
+		h := decodeHarnessFromPlanConfig(n.Config, nodeSimpleName(n))
+		harnesses[canon] = h
+		if n.Address != canon {
+			harnesses[n.Address] = h
+		}
+		harnesses[h.Name] = h
+	case "model_provider":
+		prov := decodeProviderFromPlanConfig(n.Config)
+		providers[canon] = prov
+		if n.Address != canon {
+			providers[n.Address] = prov
+		}
+		providers[nodeSimpleName(n)] = prov
+	case "mcp_server":
+		srv, specs := decodeMCPFromPlanConfig(n, canon)
+		*mcpServers = append(*mcpServers, srv)
+		*mcpResources = append(*mcpResources, specs...)
+	}
+	return nil
 }
 
 func extractMergeSandboxConfig(
@@ -8775,39 +9903,47 @@ func extractMergeSandboxConfig(
 	currentPlan *plan.Plan,
 	parentPlans []*plan.Plan,
 ) (sandboxspec.SandboxConfig, error) {
+	plans := append(slices.Clone(parentPlans), currentPlan)
 	if sandboxRef != cty.NilVal && !sandboxRef.IsNull() && sandboxRef.IsWhollyKnown() && sandboxRef.Type().IsObjectType() {
 		if addr := readCtyStringAttr(sandboxRef, "address"); addr != "" {
-			for _, p := range append(slices.Clone(parentPlans), currentPlan) {
-				if p == nil {
-					continue
-				}
-				for _, n := range p.Nodes() {
-					if n.Kind == "sandbox" && (canonicalForNode(n, "") == addr || n.Address == addr) {
-						return decodeSandboxFromPlanConfig(n.Config)
-					}
-				}
+			if cfg, ok, err := lookupSandboxByAddr(plans, addr); ok {
+				return cfg, err
 			}
 		}
 	}
-	if evalCtx != nil && evalCtx.Variables != nil {
-		if sbObj, ok := evalCtx.Variables["sandbox"]; ok && sbObj != cty.NilVal && !sbObj.IsNull() && sbObj.IsKnown() && sbObj.Type().IsObjectType() {
-			for _, v := range sbObj.AsValueMap() {
-				if addr := readCtyStringAttr(v, "address"); addr != "" {
-					for _, p := range append(slices.Clone(parentPlans), currentPlan) {
-						if p == nil {
-							continue
-						}
-						for _, n := range p.Nodes() {
-							if n.Kind == "sandbox" && (canonicalForNode(n, "") == addr || n.Address == addr) {
-								return decodeSandboxFromPlanConfig(n.Config)
-							}
-						}
-					}
-				}
+	if evalCtx == nil || evalCtx.Variables == nil {
+		return sandboxspec.SandboxConfig{}, nil
+	}
+	sbObj, ok := evalCtx.Variables["sandbox"]
+	if !ok || sbObj == cty.NilVal || sbObj.IsNull() || !sbObj.IsKnown() || !sbObj.Type().IsObjectType() {
+		return sandboxspec.SandboxConfig{}, nil
+	}
+	for _, v := range sbObj.AsValueMap() {
+		if addr := readCtyStringAttr(v, "address"); addr != "" {
+			if cfg, ok, err := lookupSandboxByAddr(plans, addr); ok {
+				return cfg, err
 			}
 		}
 	}
 	return sandboxspec.SandboxConfig{}, nil
+}
+
+func lookupSandboxByAddr(plans []*plan.Plan, addr string) (sandboxspec.SandboxConfig, bool, error) {
+	for _, p := range plans {
+		if p == nil {
+			continue
+		}
+		for _, n := range p.Nodes() {
+			if n.Kind == "sandbox" && (canonicalForNode(n, "") == addr || n.Address == addr) {
+				cfg, err := decodeSandboxFromPlanConfig(n.Config)
+				if err != nil {
+					return sandboxspec.SandboxConfig{}, true, err
+				}
+				return cfg, true, nil
+			}
+		}
+	}
+	return sandboxspec.SandboxConfig{}, false, nil
 }
 
 func decodeSandboxFromPlanConfig(val cty.Value) (sandboxspec.SandboxConfig, error) {
@@ -9445,11 +10581,13 @@ var _ = corespec.IsSensitive
 var _ = strconv.Itoa
 
 // trapAnswerActions is the post-lock side-effect plan of one resolved `trap "human"` answer.
+type nodeAdvanceAction struct {
+	canonAddr string
+	req       *node.AdvanceForReworkReq
+}
+
 type trapAnswerActions struct {
-	advance *struct {
-		canonAddr string
-		req       *node.AdvanceForReworkReq
-	}
+	advance      *nodeAdvanceAction
 	resetActs    []string
 	cancelMerges []cancelMergeAction
 	reconcile    bool
@@ -9478,23 +10616,8 @@ func applyTrapAnswerLocked(
 	if answer == nil || strings.TrimSpace(answer.CardID) == "" {
 		return act, nil
 	}
-	index := -1
-	for i := range rec.AfterSteps {
-		if rec.AfterSteps[i].TrapCardID == strings.TrimSpace(answer.CardID) {
-			index = i
-			break
-		}
-	}
-	if index < 0 {
-		return act, nil
-	}
-	step := &rec.AfterSteps[index]
-	// A settled step already consumed its answer; a redelivery must not re-run the rework budget.
-	if step.Status == node.StatusSucceeded || step.Status == node.StatusFailed {
-		return act, nil
-	}
-	trapNode, err := findTrapPlanNodeOrErr(loaded.Plan, notice.NodeAddr, step.Address)
-	if err != nil {
+	step, trapNode, err := findAnsweredTrapStep(loaded, rec, notice.NodeAddr, answer.CardID)
+	if err != nil || step == nil {
 		return act, err
 	}
 
@@ -9507,40 +10630,12 @@ func applyTrapAnswerLocked(
 	if outcome == "" {
 		return act, fmt.Errorf("%w: trap answer for %q carries no outcome", node.ErrInvalidInput, step.Address)
 	}
-	if selected != "" {
-		option, ok := lookupTrapOptionByID(decodeTrapOptionsValue(getCtyAttr(trapNode.Config, "options")), selected)
-		if !ok {
-			return act, fmt.Errorf("%w: option %q is not declared by trap %q", node.ErrInvalidDecision, selected, step.Address)
-		}
-		if option.RequireFeedback && feedback == "" {
-			return act, fmt.Errorf(
-				"%w: option %q requires feedback: answer_text is required: %w",
-				node.ErrInvalidInput, selected, node.ErrInvalidDecision,
-			)
-		}
+	if err := validateTrapAnswerOption(trapNode, selected, feedback); err != nil {
+		return act, err
 	}
 
 	if trapOutcomeMatches(readCtyStringListAttr(trapNode.Config, "pass_on"), outcome, selected) {
-		output, encErr := encodeTrapStepOutput(map[string]cty.Value{
-			"address":  cty.StringVal(step.Address),
-			"kind":     cty.StringVal(AfterKindTrap),
-			"type":     cty.StringVal("human"),
-			"name":     cty.StringVal(readCtyStringAttr(trapNode.Config, "name")),
-			"outcome":  cty.StringVal(outcome),
-			"feedback": cty.StringVal(feedback),
-		})
-		if encErr != nil {
-			return act, encErr
-		}
-		step.Status = node.StatusSucceeded
-		step.Outcome = outcome
-		step.Output = output
-		step.ErrorMessage = ""
-		if !hasIncompleteAfterChain(rec) {
-			applyFinalAfterStepOutcome(rec)
-		}
-		act.reconcile = true
-		return act, nil
+		return applyTrapPassOnOutcome(rec, step, trapNode, outcome, feedback)
 	}
 
 	rework, ok := findTrapRework(decodeTrapReworksValue(getCtyAttr(trapNode.Config, "reworks")), outcome, selected)
@@ -9553,6 +10648,72 @@ func applyTrapAnswerLocked(
 
 	reason := fmt.Sprintf("trap %s rework %q: %s", step.Address, rework.name, nonEmptyString(feedback, selected, outcome))
 	return routeTrapReworkLocked(st, loaded, rec, step, rework, reason, notice.Epoch, true)
+}
+
+// findAnsweredTrapStep locates the parked step a card answer belongs to. A settled step already
+// consumed its answer, so a redelivery returns (nil, nil) without re-running the rework budget.
+func findAnsweredTrapStep(loaded *plan.LoadedArchive, rec *nodeStateRecord, nodeAddr, cardID string) (*AfterStepRecord, plan.NodeSpec, error) {
+	index := -1
+	for i := range rec.AfterSteps {
+		if rec.AfterSteps[i].TrapCardID == strings.TrimSpace(cardID) {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return nil, plan.NodeSpec{}, nil
+	}
+	step := &rec.AfterSteps[index]
+	if step.Status == node.StatusSucceeded || step.Status == node.StatusFailed {
+		return nil, plan.NodeSpec{}, nil
+	}
+	trapNode, err := findTrapPlanNodeOrErr(loaded.Plan, nodeAddr, step.Address)
+	if err != nil {
+		return nil, plan.NodeSpec{}, err
+	}
+	return step, trapNode, nil
+}
+
+func validateTrapAnswerOption(trapNode plan.NodeSpec, selected, feedback string) error {
+	if selected == "" {
+		return nil
+	}
+	option, ok := lookupTrapOptionByID(decodeTrapOptionsValue(getCtyAttr(trapNode.Config, "options")), selected)
+	if !ok {
+		return fmt.Errorf("%w: option %q is not declared by trap %q", node.ErrInvalidDecision, selected, trapNode.Address)
+	}
+	if option.RequireFeedback && feedback == "" {
+		return fmt.Errorf(
+			"%w: option %q requires feedback: answer_text is required: %w",
+			node.ErrInvalidInput, selected, node.ErrInvalidDecision,
+		)
+	}
+	return nil
+}
+
+// applyTrapPassOnOutcome records the successful pass-on outcome of a trap step.
+func applyTrapPassOnOutcome(rec *nodeStateRecord, step *AfterStepRecord, trapNode plan.NodeSpec, outcome, feedback string) (trapAnswerActions, error) {
+	var act trapAnswerActions
+	output, err := encodeTrapStepOutput(map[string]cty.Value{
+		"address":  cty.StringVal(step.Address),
+		"kind":     cty.StringVal(AfterKindTrap),
+		"type":     cty.StringVal("human"),
+		"name":     cty.StringVal(readCtyStringAttr(trapNode.Config, "name")),
+		"outcome":  cty.StringVal(outcome),
+		"feedback": cty.StringVal(feedback),
+	})
+	if err != nil {
+		return act, err
+	}
+	step.Status = node.StatusSucceeded
+	step.Outcome = outcome
+	step.Output = output
+	step.ErrorMessage = ""
+	if !hasIncompleteAfterChain(rec) {
+		applyFinalAfterStepOutcome(rec)
+	}
+	act.reconcile = true
+	return act, nil
 }
 
 // routeTrapReworkLocked is the shared 051 rework routing of a trap after step: it applies the
@@ -9570,117 +10731,127 @@ func routeTrapReworkLocked(
 	countTowardBudget bool,
 ) (trapAnswerActions, error) {
 	var act trapAnswerActions
-	if countTowardBudget {
-		if rec.TrapReworkCounts == nil {
-			rec.TrapReworkCounts = make(map[string]int)
-		}
-		countKey := rec.CanonicalAddress + "|" + step.Address + "|" + rework.name
-		rec.TrapReworkCounts[countKey]++
-		if budget := rework.budget(); rec.TrapReworkCounts[countKey] > budget {
-			message := fmt.Sprintf(
-				"trap %s rework %q exceeded max_reworks (%d)",
-				step.Address, rework.name, budget,
-			)
-			step.Status = node.StatusFailed
-			step.ErrorMessage = message
-			rec.Status = node.StatusFailed
-			rec.ErrorMessage = message
-			st.Status = RunStatusFailed
-			st.ErrorMessage = fmt.Sprintf("node %s %s", rec.CanonicalAddress, message)
-			return act, nil
-		}
-	}
-	step.ReworkName = rework.name
-
-	target := strings.TrimSpace(rework.target)
-	if target == "" || target == "caller" {
-		// A rework must never rewrite a commit that was CONFIRMED merged into an external branch
-		// (already published outside the Run, so irreversible), and a slice of a rolling chain
-		// must drag its whole suffix along with it (§3.3). Merges into the Run-exclusive managed
-		// branch stay reworkable.
-		suffixParent, _, suffix := serializedSliceSuffix(st, rec.CanonicalAddress)
-		affected := append([]string{rec.CanonicalAddress}, suffix...)
-		if msg := externalMergeRefusal(st, affected, nil); msg != "" {
-			step.Status = node.StatusFailed
-			step.ErrorMessage = msg
-			rec.Status = node.StatusFailed
-			rec.ErrorMessage = msg
-			st.Status = RunStatusFailed
-			st.ErrorMessage = fmt.Sprintf("node %s %s", rec.CanonicalAddress, msg)
-			return act, nil
-		}
-		// Caller rework: drop the whole resolved chain so the re-run resolves it again.
-		rec.AfterSteps = nil
-		rec.AfterChainResolved = false
-		rec.AfterChainArmed = false
-		rec.Result = nil
-		rec.Artifacts = nil
-		rec.CommitSHA = ""
-		rec.PendingFallbackReason = reason
-		rec.PendingFallbackArtifacts = nil
-		rec.Status = node.StatusPending
-		rec.ErrorMessage = ""
-		if rec.CurrentEpoch == 0 {
-			rec.CurrentEpoch = 1
-		}
-		// Later slices were dispatched from the pre-rework commit: reset them so the strict
-		// rolling chain re-serializes from the caller's new output instead of reusing a stale
-		// baseline, while every EARLIER slice stays exactly as published.
-		for _, addr := range suffix {
-			inst := st.Nodes[addr]
-			if inst == nil || inst.Kind != "worker" {
-				continue
-			}
-			resetWorkerRecordForCascade(inst, true)
-			inst.WorkBranch = ""
-		}
-		if suffixParent != nil && len(suffix) > 0 {
-			updateDynamicAggregateStatus(st, suffixParent)
-		}
-		expectedEpoch := rec.CurrentEpoch + 1
-		// The guard is what lets a later async Reconcile turn replay the advance after the
-		// reducer returned; without it a pure reducer would lose the pending rework.
-		rec.FallbackAdvancing = &fallbackAdvanceGuard{
-			FallbackName:    "trap:" + rework.name,
-			TriggerNodeAddr: rec.CanonicalAddress,
-			SourceEpoch:     sourceEpoch,
-			TargetNodeAddr:  rec.CanonicalAddress,
-			ExpectedEpoch:   expectedEpoch,
-			Reason:          reason,
-			ResetNodeAddrs:  slices.Clone(suffix),
-		}
-		act.advance = &struct {
-			canonAddr string
-			req       *node.AdvanceForReworkReq
-		}{
-			canonAddr: rec.CanonicalAddress,
-			req: &node.AdvanceForReworkReq{
-				BaseSHA:       rec.BaseSHA,
-				BasedSource:   rec.BasedSource,
-				Reason:        reason,
-				ExpectedEpoch: expectedEpoch,
-			},
-		}
-		act.sourceEpoch = sourceEpoch
-		act.resetActs = slices.Clone(suffix)
-		act.reconcile = !st.ManualPaused
-		act.resetReason = reason
+	if countTowardBudget && trapReworkBudgetExceeded(st, rec, step, rework) {
 		return act, nil
 	}
+	step.ReworkName = rework.name
+	target := strings.TrimSpace(rework.target)
+	if target == "" || target == "caller" {
+		return routeTrapCallerRework(st, rec, step, rework, reason, sourceEpoch), nil
+	}
+	return routeTrapTargetRework(st, loaded, rec, step, rework, target, reason, sourceEpoch), nil
+}
 
+// trapReworkBudgetExceeded applies one budget unit and fails the run when the trap exhausted it.
+func trapReworkBudgetExceeded(st *persistedRunState, rec *nodeStateRecord, step *AfterStepRecord, rework trapReworkSpec) bool {
+	if rec.TrapReworkCounts == nil {
+		rec.TrapReworkCounts = make(map[string]int)
+	}
+	countKey := rec.CanonicalAddress + "|" + step.Address + "|" + rework.name
+	rec.TrapReworkCounts[countKey]++
+	budget := rework.budget()
+	if rec.TrapReworkCounts[countKey] <= budget {
+		return false
+	}
+	message := fmt.Sprintf(
+		"trap %s rework %q exceeded max_reworks (%d)",
+		step.Address, rework.name, budget,
+	)
+	failTrapReworkRun(st, rec, step, message)
+	return true
+}
+
+func failTrapRework(rec *nodeStateRecord, step *AfterStepRecord, message string) {
+	step.Status = node.StatusFailed
+	step.ErrorMessage = message
+	rec.Status = node.StatusFailed
+	rec.ErrorMessage = message
+}
+
+func failTrapReworkRun(st *persistedRunState, rec *nodeStateRecord, step *AfterStepRecord, message string) {
+	failTrapRework(rec, step, message)
+	st.Status = RunStatusFailed
+	st.ErrorMessage = fmt.Sprintf("node %s %s", rec.CanonicalAddress, message)
+}
+
+func failTrapRunRaw(st *persistedRunState, rec *nodeStateRecord, step *AfterStepRecord, message string) {
+	failTrapRework(rec, step, message)
+	st.Status = RunStatusFailed
+	st.ErrorMessage = message
+}
+
+// routeTrapCallerRework resets the caller chain and renders its AdvanceForRework action.
+func routeTrapCallerRework(st *persistedRunState, rec *nodeStateRecord, step *AfterStepRecord, rework trapReworkSpec, reason string, sourceEpoch uint64) trapAnswerActions {
+	var act trapAnswerActions
+	// A rework must never rewrite a commit that was CONFIRMED merged into an external branch
+	// (already published outside the Run, so irreversible), and a slice of a rolling chain
+	// must drag its whole suffix along with it (§3.3). Merges into the Run-exclusive managed
+	// branch stay reworkable.
+	suffixParent, _, suffix := serializedSliceSuffix(st, rec.CanonicalAddress)
+	affected := append([]string{rec.CanonicalAddress}, suffix...)
+	if msg := externalMergeRefusal(st, affected, nil); msg != "" {
+		failTrapReworkRun(st, rec, step, msg)
+		return act
+	}
+	// Caller rework: drop the whole resolved chain so the re-run resolves it again.
+	rec.AfterSteps = nil
+	rec.AfterChainResolved = false
+	rec.AfterChainArmed = false
+	rec.Result = nil
+	rec.Artifacts = nil
+	rec.CommitSHA = ""
+	rec.PendingFallbackReason = reason
+	rec.PendingFallbackArtifacts = nil
+	rec.Status = node.StatusPending
+	rec.ErrorMessage = ""
+	if rec.CurrentEpoch == 0 {
+		rec.CurrentEpoch = 1
+	}
+	// Later slices were dispatched from the pre-rework commit: reset them so the strict
+	// rolling chain re-serializes from the caller's new output instead of reusing a stale
+	// baseline, while every EARLIER slice stays exactly as published.
+	resetSerializedSuffix(st, suffix)
+	if suffixParent != nil && len(suffix) > 0 {
+		updateDynamicAggregateStatus(st, suffixParent)
+	}
+	expectedEpoch := rec.CurrentEpoch + 1
+	// The guard is what lets a later async Reconcile turn replay the advance after the
+	// reducer returned; without it a pure reducer would lose the pending rework.
+	rec.FallbackAdvancing = &fallbackAdvanceGuard{
+		FallbackName:    "trap:" + rework.name,
+		TriggerNodeAddr: rec.CanonicalAddress,
+		SourceEpoch:     sourceEpoch,
+		TargetNodeAddr:  rec.CanonicalAddress,
+		ExpectedEpoch:   expectedEpoch,
+		Reason:          reason,
+		ResetNodeAddrs:  slices.Clone(suffix),
+	}
+	act.advance = &nodeAdvanceAction{
+		canonAddr: rec.CanonicalAddress,
+		req: &node.AdvanceForReworkReq{
+			BaseSHA:       rec.BaseSHA,
+			BasedSource:   rec.BasedSource,
+			Reason:        reason,
+			ExpectedEpoch: expectedEpoch,
+		},
+	}
+	act.sourceEpoch = sourceEpoch
+	act.resetActs = slices.Clone(suffix)
+	act.reconcile = !st.ManualPaused
+	act.resetReason = reason
+	return act
+}
+
+// routeTrapTargetRework resets the declared target subtree and renders its AdvanceForRework action.
+func routeTrapTargetRework(st *persistedRunState, loaded *plan.LoadedArchive, rec *nodeStateRecord, step *AfterStepRecord, rework trapReworkSpec, target, reason string, sourceEpoch uint64) trapAnswerActions {
+	var act trapAnswerActions
 	targetCanon := resolveModuleScopedTarget(rec.ModulePath, target)
 	targetRec, targetOK := st.Nodes[targetCanon]
 	if !targetOK {
 		message := fmt.Sprintf("trap %s rework %q target %q not found", step.Address, rework.name, target)
-		step.Status = node.StatusFailed
-		step.ErrorMessage = message
-		rec.Status = node.StatusFailed
-		rec.ErrorMessage = message
-		st.Status = RunStatusFailed
-		st.ErrorMessage = fmt.Sprintf("node %s %s", rec.CanonicalAddress, message)
-		return act, nil
+		failTrapReworkRun(st, rec, step, message)
+		return act
 	}
-
 	downstream := collectDownstreamNodes(loaded.Plan, st, targetCanon)
 	if parent, _, suffix := serializedSliceSuffix(st, targetCanon); parent != nil {
 		// Reworking one slice of a rolling chain always re-runs its whole suffix.
@@ -9688,15 +10859,51 @@ func routeTrapReworkLocked(
 	}
 	probe := append(slices.Clone(downstream), targetCanon)
 	if msg := externalMergeRefusal(st, probe, targetRec); msg != "" {
-		step.Status = node.StatusFailed
-		step.ErrorMessage = msg
-		rec.Status = node.StatusFailed
-		rec.ErrorMessage = msg
-		st.Status = RunStatusFailed
-		st.ErrorMessage = msg
-		return act, nil
+		failTrapRunRaw(st, rec, step, msg)
+		return act
 	}
+	resetActs, cancelMerges := resetTrapCascadeRecords(st, downstream, "trap-rework:"+rework.name)
+	targetRec.Status = node.StatusPending
+	targetRec.Result = nil
+	targetRec.Artifacts = nil
+	targetRec.CommitSHA = ""
+	targetRec.PendingFallbackReason = reason
+	targetRec.PendingFallbackArtifacts = nil
+	if targetRec.CurrentEpoch == 0 {
+		targetRec.CurrentEpoch = 1
+	}
+	expectedEpoch := targetRec.CurrentEpoch + 1
+	// The guard is installed after the cascade reset loop, which clears FallbackAdvancing.
+	rec.FallbackAdvancing = &fallbackAdvanceGuard{
+		FallbackName:    "trap:" + rework.name,
+		TriggerNodeAddr: rec.CanonicalAddress,
+		SourceEpoch:     sourceEpoch,
+		TargetNodeAddr:  targetCanon,
+		ExpectedEpoch:   expectedEpoch,
+		Reason:          reason,
+		ResetNodeAddrs:  slices.Clone(resetActs),
+		CancelMerges:    persistedFallbackCancels(cancelMerges),
+	}
+	act.advance = &nodeAdvanceAction{
+		canonAddr: targetCanon,
+		req: &node.AdvanceForReworkReq{
+			BaseSHA:       targetRec.BaseSHA,
+			BasedSource:   targetRec.BasedSource,
+			Reason:        reason,
+			ExpectedEpoch: expectedEpoch,
+		},
+	}
+	act.resetActs = resetActs
+	act.cancelMerges = cancelMerges
+	act.sourceEpoch = sourceEpoch
+	act.reconcile = !st.ManualPaused
+	act.resetReason = reason
+	return act
+}
 
+// resetTrapCascadeRecords resets every downstream record of a target rework, cancelling any merge
+// ticket with the given reason.
+func resetTrapCascadeRecords(st *persistedRunState, downstream []string, cancelReason string) ([]string, []cancelMergeAction) {
 	var resetActs []string
 	var cancelMerges []cancelMergeAction
 	for _, dsAddr := range downstream {
@@ -9722,7 +10929,7 @@ func routeTrapReworkLocked(
 					req: &mergeapi.CancelByRunReq{
 						RunID:         st.RunID,
 						MergeNodeAddr: dsRec.CanonicalAddress,
-						Reason:        "trap-rework:" + rework.name,
+						Reason:        cancelReason,
 					},
 				})
 			}
@@ -9743,46 +10950,7 @@ func routeTrapReworkLocked(
 			resetActs = append(resetActs, dsAddr)
 		}
 	}
-
-	targetRec.Status = node.StatusPending
-	targetRec.Result = nil
-	targetRec.Artifacts = nil
-	targetRec.CommitSHA = ""
-	targetRec.PendingFallbackReason = reason
-	targetRec.PendingFallbackArtifacts = nil
-	if targetRec.CurrentEpoch == 0 {
-		targetRec.CurrentEpoch = 1
-	}
-	expectedEpoch := targetRec.CurrentEpoch + 1
-	// The guard is installed after the cascade reset loop, which clears FallbackAdvancing.
-	rec.FallbackAdvancing = &fallbackAdvanceGuard{
-		FallbackName:    "trap:" + rework.name,
-		TriggerNodeAddr: rec.CanonicalAddress,
-		SourceEpoch:     sourceEpoch,
-		TargetNodeAddr:  targetCanon,
-		ExpectedEpoch:   expectedEpoch,
-		Reason:          reason,
-		ResetNodeAddrs:  slices.Clone(resetActs),
-		CancelMerges:    persistedFallbackCancels(cancelMerges),
-	}
-	act.advance = &struct {
-		canonAddr string
-		req       *node.AdvanceForReworkReq
-	}{
-		canonAddr: targetCanon,
-		req: &node.AdvanceForReworkReq{
-			BaseSHA:       targetRec.BaseSHA,
-			BasedSource:   targetRec.BasedSource,
-			Reason:        reason,
-			ExpectedEpoch: expectedEpoch,
-		},
-	}
-	act.resetActs = resetActs
-	act.cancelMerges = cancelMerges
-	act.sourceEpoch = sourceEpoch
-	act.reconcile = !st.ManualPaused
-	act.resetReason = reason
-	return act, nil
+	return resetActs, cancelMerges
 }
 
 // lookupTrapOptionByID returns the declared trap option with this id.
@@ -9923,21 +11091,10 @@ func (a *RunActor) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisi
 			ErrorMessage: fmt.Sprintf("cannot answer a trap decision of a run in state %s", status),
 		}, nil
 	}
-	cardIdx := -1
-	for i := range st.TrapDecisions {
-		if st.TrapDecisions[i].CardID == cardID && st.TrapDecisions[i].Status == node.DecisionStatusPending {
-			cardIdx = i
-			break
-		}
-	}
-	if cardIdx < 0 {
+	cardIdx, hostAddr, badResp := findPendingTrapDecision(st, cardID)
+	if badResp != nil {
 		a.mu.Unlock()
-		return &SubmitTrapDecisionResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "pending trap decision not found"}, nil
-	}
-	hostAddr := st.TrapDecisions[cardIdx].NodeAddr
-	if st.Nodes[hostAddr] == nil {
-		a.mu.Unlock()
-		return &SubmitTrapDecisionResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "trap host not found"}, nil
+		return badResp, nil
 	}
 	loaded, err := a.ensureArchiveLoadedNoLockHint(&st)
 	if err != nil {
@@ -9963,17 +11120,7 @@ func (a *RunActor) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisi
 		AnswerText:     req.AnswerText,
 		Epoch:          card.Epoch,
 	}
-	var act trapAnswerActions
-	if card.Kind == node.DecisionKindTrapPRClosed {
-		act, err = applyTrapPRClosedAnswerLocked(&st, rec, card, req.SelectedOption)
-	} else {
-		act, err = applyTrapAnswerLocked(&st, loaded, rec, &node.NodeEventNotification{
-			RunID:      st.RunID,
-			NodeAddr:   hostAddr,
-			Epoch:      card.Epoch,
-			TrapAnswer: &answer,
-		})
-	}
+	act, err := a.applyTrapDecisionAnswer(&st, loaded, rec, card, hostAddr, req, &answer)
 	if err != nil {
 		runStatus := st.Status
 		a.mu.Unlock()
@@ -9995,7 +11142,17 @@ func (a *RunActor) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisi
 		return nil, err
 	}
 	a.mu.Unlock()
+	return a.completeTrapDecisionSubmission(ctx, hostAddr, runID, act, card, &answer, runStatus), nil
+}
 
+func (a *RunActor) completeTrapDecisionSubmission(
+	ctx context.Context,
+	hostAddr, runID string,
+	act trapAnswerActions,
+	card *node.DecisionCard,
+	answer *node.TrapAnswer,
+	runStatus RunStatus,
+) *SubmitTrapDecisionResp {
 	if a.isAsyncMode() {
 		// Pure reducer (C1): persist the answer, publish the reduced state, and let the woken
 		// Reconcile turn perform EVERY reminder teardown and every rework action. No reminder RPC may
@@ -10010,11 +11167,51 @@ func (a *RunActor) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisi
 			// teardown this reducer deliberately skipped.
 			a.wakeReconcileAsync(ctx, "trap_decision")
 		}
-		return &SubmitTrapDecisionResp{Accepted: true, Card: *card, TrapAnswer: &answer, RunStatus: runStatus}, nil
+		return &SubmitTrapDecisionResp{Accepted: true, Card: *card, TrapAnswer: answer, RunStatus: runStatus}
 	}
 
 	a.applyTrapAnswerActions(ctx, runID, hostAddr, act)
-	return &SubmitTrapDecisionResp{Accepted: true, Card: *card, TrapAnswer: &answer, RunStatus: runStatus}, nil
+	return &SubmitTrapDecisionResp{Accepted: true, Card: *card, TrapAnswer: answer, RunStatus: runStatus}
+}
+
+// findPendingTrapDecision locates a pending card and its host, returning a ready-made NotFound
+// response when either is missing.
+func findPendingTrapDecision(st persistedRunState, cardID string) (int, string, *SubmitTrapDecisionResp) {
+	cardIdx := -1
+	for i := range st.TrapDecisions {
+		if st.TrapDecisions[i].CardID == cardID && st.TrapDecisions[i].Status == node.DecisionStatusPending {
+			cardIdx = i
+			break
+		}
+	}
+	if cardIdx < 0 {
+		return -1, "", &SubmitTrapDecisionResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "pending trap decision not found"}
+	}
+	hostAddr := st.TrapDecisions[cardIdx].NodeAddr
+	if st.Nodes[hostAddr] == nil {
+		return -1, "", &SubmitTrapDecisionResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "trap host not found"}
+	}
+	return cardIdx, hostAddr, nil
+}
+
+func (a *RunActor) applyTrapDecisionAnswer(
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	rec *nodeStateRecord,
+	card *node.DecisionCard,
+	hostAddr string,
+	req *SubmitTrapDecisionReq,
+	answer *node.TrapAnswer,
+) (trapAnswerActions, error) {
+	if card.Kind == node.DecisionKindTrapPRClosed {
+		return applyTrapPRClosedAnswerLocked(st, rec, card, req.SelectedOption)
+	}
+	return applyTrapAnswerLocked(st, loaded, rec, &node.NodeEventNotification{
+		RunID:      st.RunID,
+		NodeAddr:   hostAddr,
+		Epoch:      card.Epoch,
+		TrapAnswer: answer,
+	})
 }
 
 // applyTrapPRClosedAnswerLocked resolves a RunActor-owned `trap_pr_closed` card. The human choice
@@ -10026,10 +11223,27 @@ func applyTrapPRClosedAnswerLocked(
 	card *node.DecisionCard,
 	answer string,
 ) (trapAnswerActions, error) {
-	var act trapAnswerActions
 	option := strings.TrimSpace(answer)
+	step, err := findPRClosedTrapStep(rec, card)
+	if err != nil {
+		return trapAnswerActions{}, err
+	}
+	prLabel := "#" + nonEmptyString(strings.TrimSpace(cardPRNumber(card)), "unknown")
+	switch option {
+	case "continue_rework":
+		return applyPRClosedContinueRework(st, rec, card, step, prLabel), nil
+	case "abort_run":
+		return applyPRClosedAbortRun(st, rec, step, prLabel), nil
+	default:
+		return trapAnswerActions{}, fmt.Errorf(
+			"%w: trap PR closed decision: unsupported option %q",
+			node.ErrInvalidDecision, option,
+		)
+	}
+}
 
-	index := -1
+// findPRClosedTrapStep finds the still-parked github_pr trap step a PR-closed card refers to.
+func findPRClosedTrapStep(rec *nodeStateRecord, card *node.DecisionCard) (*AfterStepRecord, error) {
 	for i := len(rec.AfterSteps) - 1; i >= 0; i-- {
 		candidate := rec.AfterSteps[i]
 		if candidate.Kind != AfterKindTrap || candidate.TrapType != TrapTypeGitHubPR {
@@ -10038,116 +11252,111 @@ func applyTrapPRClosedAnswerLocked(
 		if candidate.Address != card.TrapName || candidate.Status != node.StatusWaitingHuman {
 			continue
 		}
-		index = i
-		break
+		return &rec.AfterSteps[i], nil
 	}
-	if index < 0 {
-		return act, fmt.Errorf(
-			"%w: PR closed card %q is not bound to a parked trap step",
-			node.ErrInvalidDecision, card.CardID,
-		)
+	return nil, fmt.Errorf(
+		"%w: PR closed card %q is not bound to a parked trap step",
+		node.ErrInvalidDecision, card.CardID,
+	)
+}
+
+// applyPRClosedContinueRework drops the chain and arms one more caller rework round.
+func applyPRClosedContinueRework(st *persistedRunState, rec *nodeStateRecord, card *node.DecisionCard, step *AfterStepRecord, prLabel string) trapAnswerActions {
+	var act trapAnswerActions
+	reason := fmt.Sprintf(
+		"GitHub PR %s closed without merge; human requested another rework round", prLabel,
+	)
+	rec.AfterSteps = nil
+	rec.AfterChainResolved = false
+	rec.AfterChainArmed = false
+	rec.Result = nil
+	rec.Artifacts = nil
+	rec.CommitSHA = ""
+	rec.PendingFallbackReason = reason
+	rec.PendingFallbackArtifacts = nil
+	rec.Status = node.StatusPending
+	rec.ErrorMessage = ""
+	if st.Status == RunStatusWaitingHuman {
+		st.Status = RunStatusRunning
 	}
-	step := &rec.AfterSteps[index]
-	prLabel := "#" + nonEmptyString(strings.TrimSpace(cardPRNumber(card)), "unknown")
+	st.AwaitedStepCanon = ""
+	st.AwaitedStepIndex = 0
+	if rec.CurrentEpoch == 0 {
+		rec.CurrentEpoch = 1
+	}
+	// Another rework round re-serializes the chain from this caller, so the dispatched
+	// suffixes must be reset exactly once (before the advance is replayed).
+	suffixParent, _, suffix := serializedSliceSuffix(st, rec.CanonicalAddress)
+	resetSerializedSuffix(st, suffix)
+	if suffixParent != nil && len(suffix) > 0 {
+		updateDynamicAggregateStatus(st, suffixParent)
+	}
+	expectedEpoch := rec.CurrentEpoch + 1
+	rec.FallbackAdvancing = &fallbackAdvanceGuard{
+		FallbackName:    "trap_pr_closed:" + card.TrapName,
+		TriggerNodeAddr: rec.CanonicalAddress,
+		SourceEpoch:     card.Epoch,
+		TargetNodeAddr:  rec.CanonicalAddress,
+		ExpectedEpoch:   expectedEpoch,
+		Reason:          reason,
+		ResetNodeAddrs:  slices.Clone(suffix),
+	}
+	act.advance = &nodeAdvanceAction{
+		canonAddr: rec.CanonicalAddress,
+		req: &node.AdvanceForReworkReq{
+			BaseSHA:       rec.BaseSHA,
+			BasedSource:   rec.BasedSource,
+			Reason:        reason,
+			ExpectedEpoch: expectedEpoch,
+		},
+	}
+	act.sourceEpoch = card.Epoch
+	act.resetActs = slices.Clone(suffix)
+	act.reconcile = true
+	act.resetReason = reason
+	return act
+}
 
-	switch option {
-	case "continue_rework":
-		reason := fmt.Sprintf(
-			"GitHub PR %s closed without merge; human requested another rework round", prLabel,
-		)
-		rec.AfterSteps = nil
-		rec.AfterChainResolved = false
-		rec.AfterChainArmed = false
-		rec.Result = nil
-		rec.Artifacts = nil
-		rec.CommitSHA = ""
-		rec.PendingFallbackReason = reason
-		rec.PendingFallbackArtifacts = nil
-		rec.Status = node.StatusPending
-		rec.ErrorMessage = ""
-		if st.Status == RunStatusWaitingHuman {
-			st.Status = RunStatusRunning
+// applyPRClosedAbortRun fails the host and the run without consuming a rework round.
+func applyPRClosedAbortRun(st *persistedRunState, rec *nodeStateRecord, step *AfterStepRecord, prLabel string) trapAnswerActions {
+	var act trapAnswerActions
+	message := fmt.Sprintf("GitHub PR %s was closed without merge; run aborted by human", prLabel)
+	step.Status = node.StatusFailed
+	step.Outcome = "aborted"
+	step.ErrorMessage = message
+	step.PollInFlight = false
+	rec.Status = node.StatusFailed
+	rec.ErrorMessage = message
+	st.Status = RunStatusFailed
+	st.ErrorMessage = fmt.Sprintf("node %s %s", rec.CanonicalAddress, message)
+	st.AwaitedStepCanon = ""
+	st.AwaitedStepIndex = 0
+	if st.TrapPollReminders != nil {
+		delete(st.TrapPollReminders, rec.CanonicalAddress)
+	}
+	if step.PollReminderName != "" {
+		act.pollReminder = &trapPollReminderAction{
+			canon:      rec.CanonicalAddress,
+			name:       step.PollReminderName,
+			unregister: true,
 		}
-		st.AwaitedStepCanon = ""
-		st.AwaitedStepIndex = 0
-		if rec.CurrentEpoch == 0 {
-			rec.CurrentEpoch = 1
-		}
-		// Another rework round re-serializes the chain from this caller, so the dispatched
-		// suffixes must be reset exactly once (before the advance is replayed).
-		suffixParent, _, suffix := serializedSliceSuffix(st, rec.CanonicalAddress)
-		for _, addr := range suffix {
-			inst := st.Nodes[addr]
-			if inst == nil || inst.Kind != "worker" {
-				continue
-			}
-			resetWorkerRecordForCascade(inst, true)
-			inst.WorkBranch = ""
-		}
-		if suffixParent != nil && len(suffix) > 0 {
-			updateDynamicAggregateStatus(st, suffixParent)
-		}
-		expectedEpoch := rec.CurrentEpoch + 1
-		rec.FallbackAdvancing = &fallbackAdvanceGuard{
-			FallbackName:    "trap_pr_closed:" + card.TrapName,
-			TriggerNodeAddr: rec.CanonicalAddress,
-			SourceEpoch:     card.Epoch,
-			TargetNodeAddr:  rec.CanonicalAddress,
-			ExpectedEpoch:   expectedEpoch,
-			Reason:          reason,
-			ResetNodeAddrs:  slices.Clone(suffix),
-		}
-		act.advance = &struct {
-			canonAddr string
-			req       *node.AdvanceForReworkReq
-		}{
-			canonAddr: rec.CanonicalAddress,
-			req: &node.AdvanceForReworkReq{
-				BaseSHA:       rec.BaseSHA,
-				BasedSource:   rec.BasedSource,
-				Reason:        reason,
-				ExpectedEpoch: expectedEpoch,
-			},
-		}
-		act.sourceEpoch = card.Epoch
-		act.resetActs = slices.Clone(suffix)
-		act.reconcile = true
-		act.resetReason = reason
-		return act, nil
+		step.PollReminderName = ""
+	}
+	// Reconcile short-circuits terminal runs before its terminal cleanup branch, so an abort
+	// must run the same publication and reminder teardown inline.
+	act.terminalPublish = true
+	return act
+}
 
-	case "abort_run":
-		message := fmt.Sprintf("GitHub PR %s was closed without merge; run aborted by human", prLabel)
-		step.Status = node.StatusFailed
-		step.Outcome = "aborted"
-		step.ErrorMessage = message
-		step.PollInFlight = false
-		rec.Status = node.StatusFailed
-		rec.ErrorMessage = message
-		st.Status = RunStatusFailed
-		st.ErrorMessage = fmt.Sprintf("node %s %s", rec.CanonicalAddress, message)
-		st.AwaitedStepCanon = ""
-		st.AwaitedStepIndex = 0
-		if st.TrapPollReminders != nil {
-			delete(st.TrapPollReminders, rec.CanonicalAddress)
+// resetSerializedSuffix clears every later slice of a rolling chain.
+func resetSerializedSuffix(st *persistedRunState, suffix []string) {
+	for _, addr := range suffix {
+		inst := st.Nodes[addr]
+		if inst == nil || inst.Kind != "worker" {
+			continue
 		}
-		if step.PollReminderName != "" {
-			act.pollReminder = &trapPollReminderAction{
-				canon:      rec.CanonicalAddress,
-				name:       step.PollReminderName,
-				unregister: true,
-			}
-			step.PollReminderName = ""
-		}
-		// Reconcile short-circuits terminal runs before its terminal cleanup branch, so an abort
-		// must run the same publication and reminder teardown inline.
-		act.terminalPublish = true
-		return act, nil
-
-	default:
-		return act, fmt.Errorf(
-			"%w: trap PR closed decision: unsupported option %q",
-			node.ErrInvalidDecision, option,
-		)
+		resetWorkerRecordForCascade(inst, true)
+		inst.WorkBranch = ""
 	}
 }
 
