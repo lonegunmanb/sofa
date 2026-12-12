@@ -6,7 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/actorspec"
+	"github.com/lonegunmanb/sofa/nib/actorspec"
 )
 
 // Compile-time assertions binding the frozen compose marker surface of

@@ -17,9 +17,19 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
-// actorspecImportPath is the marker package every spec source embeds its
-// Domain/Effects interfaces from.
-const actorspecImportPath = "github.com/lonegunmanb/sofa/internal/actorspec"
+const (
+	// actorspecImportPath is the transitional marker package existing sofa spec
+	// sources embed their Domain/Effects interfaces from.
+	actorspecImportPath = "github.com/lonegunmanb/sofa/internal/actorspec"
+	// nibActorspecImportPath is the public substrate marker package new spec
+	// sources import after the Stage 12 extraction.
+	nibActorspecImportPath = "github.com/lonegunmanb/sofa/nib/actorspec"
+)
+
+// isActorspecImportPath reports whether path is a recognized marker package.
+func isActorspecImportPath(path string) bool {
+	return path == actorspecImportPath || path == nibActorspecImportPath
+}
 
 // packageLoadMode is the frozen go/packages load mode from the slice 124
 // blueprint: full syntax, full type information and type sizes.
@@ -260,7 +270,7 @@ func (p *parsedSpec) collectImports(ir *ActorSpecIR) {
 		}
 		// internal/actorspec is a marker package the generated code must never
 		// import (blueprint §3.1.2), so it never enters the resolution map.
-		if path == actorspecImportPath {
+		if isActorspecImportPath(path) {
 			continue
 		}
 		qualifier := byPath[path]
@@ -489,11 +499,12 @@ func (p *parsedSpec) paramRole(expr ast.Expr) string {
 		return RoleRequest
 	}
 	base := t
-	if ptr, ok := t.(*types.Pointer); ok {
+	if ptr, ok := base.(*types.Pointer); ok {
 		base = ptr.Elem()
 	}
+	base = types.Unalias(base)
 	if named, ok := base.(*types.Named); ok {
-		if obj := named.Obj(); obj.Pkg() != nil && obj.Pkg().Path() == actorspecImportPath && obj.Name() == "Ctx" {
+		if obj := named.Obj(); obj.Pkg() != nil && isActorspecImportPath(obj.Pkg().Path()) && obj.Name() == "Ctx" {
 			return RoleCtx
 		}
 	}
@@ -514,10 +525,12 @@ func (p *parsedSpec) paramRole(expr ast.Expr) string {
 // markerInterface resolves actorspec.Domain / actorspec.Effects from the loaded
 // import graph, falling back to a synthesized marker signature.
 func (p *parsedSpec) markerInterface(name string) *types.Interface {
-	if imported, ok := p.pkg.Imports[actorspecImportPath]; ok && imported.Types != nil {
-		if obj, ok := imported.Types.Scope().Lookup(name).(*types.TypeName); ok {
-			if iface, ok := obj.Type().Underlying().(*types.Interface); ok {
-				return iface.Complete()
+	for _, path := range []string{actorspecImportPath, nibActorspecImportPath} {
+		if imported, ok := p.pkg.Imports[path]; ok && imported.Types != nil {
+			if obj, ok := imported.Types.Scope().Lookup(name).(*types.TypeName); ok {
+				if iface, ok := obj.Type().Underlying().(*types.Interface); ok {
+					return iface.Complete()
+				}
 			}
 		}
 	}
