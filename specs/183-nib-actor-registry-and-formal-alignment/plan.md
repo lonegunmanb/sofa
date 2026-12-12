@@ -66,6 +66,11 @@
 7. **Facades contain only aliases, re-exports and forwards.** A temporary `go/types`-driven generator
    emitted `type X = nib.X`, `const`/`var` re-exports, and forwarding functions; the generator was
    deleted after producing the two facade files.
+   The move surfaced one real tooling gap: `nib/specgen.qualifiedStructFields` asserted
+   `obj.Type().(*types.Named)` directly, so a `//sofa:rpc` binding that names a transitional alias
+   (`*regtypes.ClaimSlotReq` where `regtypes` is now all aliases) failed closed with
+   `request type *regtypes.ClaimSlotReq has no field LeaseKey`. The resolver now calls
+   `types.Unalias` before the assertion, matching the existing `paramRole` pattern.
 8. **`hookspurity` matches on the `/nib/actor/` subtree instead of a module prefix.** The existing
    matcher keyed on `analysistest` GOPATH-style fixture paths, so the nib check is a second
    `strings.Contains` branch; `nib/sched`, `nib/spec`, and `nib/sandbox/spec` remain importable by a

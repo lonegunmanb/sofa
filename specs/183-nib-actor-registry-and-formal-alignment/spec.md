@@ -121,7 +121,10 @@ reports "check-lock: 4 model(s) match proofs.lock.json".
   `nib/actor/gen/registry/*.gen.go`.
 - **FR-012**: `verification/tla/generated/proofs.lock.json` and every generated TLA+/CFG file MUST
   remain byte-identical; no `--update-lock` run is permitted in this slice.
-- **FR-013**: No file under the parallel-owner forbidden areas may be modified:
+- **FR-014**: `nib/specgen` MUST resolve a package-qualified request/response struct through a
+  transitional type alias, so a `//sofa:rpc` binding that names `internal/...` aliases keeps
+  generating the same TLA+ actions as the moved `nib` types.
+- **FR-015**: No file under the parallel-owner forbidden areas may be modified:
   `internal/session/**`, `nib/session/**`, `internal/worker/daemon/**`,
   `nib/worker/executor/**`, and `web/**`.
 

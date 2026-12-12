@@ -790,7 +790,11 @@ func qualifiedStructFields(ir *ActorSpecIR, imported map[string]*types.Package, 
 	if obj == nil {
 		return nil, false
 	}
-	named, ok := obj.Type().(*types.Named)
+	// The binding may name a transitional type alias (type X = otherpkg.X)
+	// rather than the frozen production struct, so the field list has to be read
+	// through the alias hop instead of failing closed.
+	unaliased := types.Unalias(obj.Type())
+	named, ok := unaliased.(*types.Named)
 	if !ok {
 		return nil, false
 	}

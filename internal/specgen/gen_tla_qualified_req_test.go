@@ -10,9 +10,11 @@ import (
 
 // TestGenTLA_QualifiedRequestStruct proves the TLA+ backend resolves the field
 // list of a request struct declared in another package. Slice 129d binds the
-// generated ProcessRegistry actor to the frozen production protocol types
-// (internal/actor/registry), so the spec never re-declares those request structs
-// and the backend has to read their fields from the imported package.
+// generated ProcessRegistry actor to the frozen production protocol types, so
+// the spec never re-declares those request structs and the backend has to read
+// their fields from the imported package. Since slice 183 moved those types to
+// nib/actor/registry, the fixture's `internal/actor/registry` binding also
+// exercises the transitional real-type-alias hop that the resolver must follow.
 func TestGenTLA_QualifiedRequestStruct(t *testing.T) {
 	ir, issues, err := specgen.Check(filepath.Join("testdata", "qualifiedreq"))
 	if err != nil {

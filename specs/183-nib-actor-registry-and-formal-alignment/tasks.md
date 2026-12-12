@@ -68,6 +68,10 @@
       `check-lock: 4 model(s) match proofs.lock.json` before the containerised TLC step.
 - [x] T022 Run the moved suites plus `internal/actor/merge`, `internal/actor/node`,
       `cmd/sofa-spec-gen`, `nib/specgen`, and `tools/linters/hookspurity` with `-count=1`.
+- [x] T022b Fix `nib/specgen.qualifiedStructFields` to follow the transitional real-type-alias hop
+      (`types.Unalias`) when a `//sofa:rpc` binding names an aliased request struct; without it the
+      TLA+ backend failed closed with `request type *regtypes.ClaimSlotReq has no field LeaseKey` in
+      `TestGenTLA_QualifiedRequestStruct` after the move.
 - [x] T023 Run `go run ./cmd/hookspurity ./...`, `gofmt -l .`, `go vet ./...`,
       `go run ./cmd/nibboundary ./nib/...`, and `go run ./scripts/check-go-quality.go` green.
 - [x] T024 Confirm no file under `internal/session/**`, `nib/session/**`,
