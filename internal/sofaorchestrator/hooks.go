@@ -1,8 +1,8 @@
-// Package sofahooks is sofa's implementation of the generic Run orchestrator's host seam. It is
+// Package sofaorchestrator is sofa's implementation of the generic Run orchestrator's host seam. It is
 // the only place where the orchestrator's product-specific dependencies (the Git CLI boundary, the
 // diverge HCL merger and the generated Publication state machine) are bound together, so
 // internal/actor/run itself stays domain-agnostic.
-package sofahooks
+package sofaorchestrator
 
 import (
 	"context"
@@ -18,22 +18,22 @@ import (
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
-// SofaHooks implements run.RunHooks with sofa's Git CLI boundary, frozen diverge merger and
+// SofaRunHooks implements run.RunHooks with sofa's Git CLI boundary, frozen diverge merger and
 // generated Publication controller. Plan evaluation, domain node kinds and output projection stay
 // on the orchestrator's built-in path, exactly as before the seam existed.
-type SofaHooks struct{}
+type SofaRunHooks struct{}
 
-var _ run.RunHooks = SofaHooks{}
+var _ run.RunHooks = SofaRunHooks{}
 
 // NewGitAdapter returns the Git CLI boundary the orchestrator used to construct for itself.
-func (SofaHooks) NewGitAdapter() nibexecutor.GitAdapter {
+func (SofaRunHooks) NewGitAdapter() nibexecutor.GitAdapter {
 	return git.NewCLIAdapter(git.CLIAdapterOptions{})
 }
 
 // ApplyNodeOverride merges one operator overlay into the immutable planned origin source through the
 // frozen diverge merger. The plan is never mutated: the result is the effective configuration of one
 // dispatch only.
-func (SofaHooks) ApplyNodeOverride(req run.NodeOverrideRequest) (run.NodeOverrideResult, error) {
+func (SofaRunHooks) ApplyNodeOverride(req run.NodeOverrideRequest) (run.NodeOverrideResult, error) {
 	inherited, _ := req.Inherited.(workerspec.InheritedWorkerDefaults)
 	result := diverge.ApplyHCLOverride(diverge.ApplyHCLOverrideRequest{
 		NodeAddr:     req.NodeAddr,
@@ -71,33 +71,33 @@ func (SofaHooks) ApplyNodeOverride(req run.NodeOverrideRequest) (run.NodeOverrid
 
 // DispatchDomainNode leaves every plan node to the orchestrator's generic dispatch: sofa owns no
 // node kind outside the generic worker/merge/action/trap vocabulary.
-func (SofaHooks) DispatchDomainNode(context.Context, run.DomainNodeRequest) (run.DomainNodeDecision, error) {
+func (SofaRunHooks) DispatchDomainNode(context.Context, run.DomainNodeRequest) (run.DomainNodeDecision, error) {
 	return run.DomainNodeDecision{}, nil
 }
 
 // CleanupRunResources has no host-owned resources to release: deleting the branches the orchestrator
 // owns is the whole cleanup.
-func (SofaHooks) CleanupRunResources(_ context.Context, req run.CleanupRunResourcesRequest) (run.CleanupRunResourcesResult, error) {
+func (SofaRunHooks) CleanupRunResources(_ context.Context, req run.CleanupRunResourcesRequest) (run.CleanupRunResourcesResult, error) {
 	return run.CleanupRunResourcesResult{DeletedTargets: req.DeletedTargets}, nil
 }
 
 // BuildNodeOutputValue defers to the orchestrator's generic wire-value decoding.
-func (SofaHooks) BuildNodeOutputValue(context.Context, run.NodeOutputValueRequest) (run.NodeOutputValues, error) {
+func (SofaRunHooks) BuildNodeOutputValue(context.Context, run.NodeOutputValueRequest) (run.NodeOutputValues, error) {
 	return run.NodeOutputValues{}, nil
 }
 
 // EvalDynamicExpansion defers to the orchestrator's built-in expansion.
-func (SofaHooks) EvalDynamicExpansion(context.Context, run.DynamicExpansionRequest) (run.DynamicExpansionResult, error) {
+func (SofaRunHooks) EvalDynamicExpansion(context.Context, run.DynamicExpansionRequest) (run.DynamicExpansionResult, error) {
 	return run.DynamicExpansionResult{}, nil
 }
 
 // EvalAfterConfig defers to the orchestrator's built-in `after` evaluation.
-func (SofaHooks) EvalAfterConfig(context.Context, run.AfterConfigRequest) (run.AfterConfigResult, error) {
+func (SofaRunHooks) EvalAfterConfig(context.Context, run.AfterConfigRequest) (run.AfterConfigResult, error) {
 	return run.AfterConfigResult{}, nil
 }
 
 // HandleDomainCallback keeps the orchestrator's built-in protocol transition.
-func (SofaHooks) HandleDomainCallback(context.Context, run.DomainCallbackRequest) (run.DomainCallbackResult, error) {
+func (SofaRunHooks) HandleDomainCallback(context.Context, run.DomainCallbackRequest) (run.DomainCallbackResult, error) {
 	return run.DomainCallbackResult{}, nil
 }
 

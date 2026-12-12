@@ -38,6 +38,7 @@ import (
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/internal/server"
+	"github.com/lonegunmanb/sofa/internal/sofaorchestrator"
 	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	"github.com/lonegunmanb/sofa/internal/webui"
@@ -1007,7 +1008,8 @@ func registerControlPlaneActors(
 			BundleCacheRoot:    bundleCacheRoot,
 			GitAdapter:         gitAdapter,
 			TaskDispatcher:     wiring.taskDispatcher,
-			PublicationFactory: run.NewPublicationControllerFactory(gitAdapter),
+			PublicationFactory: sofaorchestrator.NewPublicationControllerFactory(gitAdapter),
+			Hooks:              sofaorchestrator.SofaRunHooks{},
 		})
 	})
 }
