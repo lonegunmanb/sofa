@@ -7,21 +7,21 @@ package devicehealth
 import (
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	"github.com/lonegunmanb/sofa/nib/sched"
 )
 
 // Clone returns an independent copy of groups: the slice, every group struct, each Attributes map
 // and each Instances slice. An empty Attributes map normalises to nil so both call sites agree on
 // the serialised shape.
-func Clone(groups []wontonsched.NodeDeviceGroup) []wontonsched.NodeDeviceGroup {
+func Clone(groups []sched.NodeDeviceGroup) []sched.NodeDeviceGroup {
 	if len(groups) == 0 {
 		return nil
 	}
-	cloned := make([]wontonsched.NodeDeviceGroup, len(groups))
+	cloned := make([]sched.NodeDeviceGroup, len(groups))
 	for i, group := range groups {
 		group.Attributes = cloneAttributes(group.Attributes)
 		if len(group.Instances) > 0 {
-			instances := make([]wontonsched.DeviceInstance, len(group.Instances))
+			instances := make([]sched.DeviceInstance, len(group.Instances))
 			copy(instances, group.Instances)
 			group.Instances = instances
 		}
@@ -38,7 +38,7 @@ func Clone(groups []wontonsched.NodeDeviceGroup) []wontonsched.NodeDeviceGroup {
 // can rename model/memory when it reports an unhealthy card while the instance UUID stays
 // authoritative. Reports from another vendor never match, and an empty cache stays empty — seeding
 // inventory from a report is the caller's policy.
-func OverlayHealth(cached, reported []wontonsched.NodeDeviceGroup) []wontonsched.NodeDeviceGroup {
+func OverlayHealth(cached, reported []sched.NodeDeviceGroup) []sched.NodeDeviceGroup {
 	merged := Clone(cached)
 	if len(merged) == 0 || len(reported) == 0 {
 		return merged
@@ -78,7 +78,7 @@ func OverlayHealth(cached, reported []wontonsched.NodeDeviceGroup) []wontonsched
 
 // matchSameVendorInstance finds a cached group from the same vendor that owns id. It is the only
 // fallback the wire contract allows: identity is (vendor, instance id), never a bare id.
-func matchSameVendorInstance(groups []wontonsched.NodeDeviceGroup, vendor, id string) int {
+func matchSameVendorInstance(groups []sched.NodeDeviceGroup, vendor, id string) int {
 	for i := range groups {
 		if !strings.EqualFold(strings.TrimSpace(groups[i].Vendor), strings.TrimSpace(vendor)) {
 			continue
@@ -90,7 +90,7 @@ func matchSameVendorInstance(groups []wontonsched.NodeDeviceGroup, vendor, id st
 	return -1
 }
 
-func groupHasInstance(group wontonsched.NodeDeviceGroup, id string) bool {
+func groupHasInstance(group sched.NodeDeviceGroup, id string) bool {
 	for _, instance := range group.Instances {
 		if instance.ID == id {
 			return true
@@ -110,7 +110,7 @@ type groupKey struct {
 	isMIG  string
 }
 
-func groupKeyOf(group wontonsched.NodeDeviceGroup) groupKey {
+func groupKeyOf(group sched.NodeDeviceGroup) groupKey {
 	return groupKey{
 		vendor: group.Vendor,
 		typ:    group.Type,

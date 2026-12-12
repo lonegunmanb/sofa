@@ -8,7 +8,7 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	"github.com/lonegunmanb/sofa/nib/sched"
 	"gopkg.in/yaml.v3"
 )
 
@@ -33,13 +33,13 @@ type CDIOptions struct {
 	SearchDirs []string
 	// Devices is the probed host device list (slice 063). Validation is skipped when it
 	// carries no allocatable NVIDIA GPU.
-	Devices []wontonsched.NodeDeviceGroup
+	Devices []sched.NodeDeviceGroup
 	// DisableGPU turns the node into a CPU-only node: no probing, no validation, no devices.
 	DisableGPU bool
 }
 
 // ReportDevices returns the devices this node should report. `--disable-gpu` reports none.
-func (o CDIOptions) ReportDevices() []wontonsched.NodeDeviceGroup {
+func (o CDIOptions) ReportDevices() []sched.NodeDeviceGroup {
 	if o.DisableGPU {
 		return nil
 	}
@@ -82,7 +82,7 @@ func HasContainerRuntime(attributes map[string]string) bool {
 	return false
 }
 
-func hasAllocatableNVIDIAGPU(devices []wontonsched.NodeDeviceGroup) bool {
+func hasAllocatableNVIDIAGPU(devices []sched.NodeDeviceGroup) bool {
 	for _, group := range devices {
 		if !strings.EqualFold(strings.TrimSpace(group.Vendor), "nvidia") {
 			continue

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	"github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -28,25 +28,25 @@ devices:
         - NVIDIA_VISIBLE_DEVICES=1
 `
 
-func cdiTestNVIDIADevices() []wontonsched.NodeDeviceGroup {
-	return []wontonsched.NodeDeviceGroup{{
+func cdiTestNVIDIADevices() []sched.NodeDeviceGroup {
+	return []sched.NodeDeviceGroup{{
 		Vendor:     "nvidia",
 		Type:       "gpu",
 		Model:      "NVIDIA L4",
 		Attributes: map[string]string{"memory": "25757220864", "is_mig": "false"},
-		Instances: []wontonsched.DeviceInstance{
+		Instances: []sched.DeviceInstance{
 			{ID: "GPU-11111111-1111-1111-1111-111111111111"},
 		},
 	}}
 }
 
-func cdiTestAppleDevices() []wontonsched.NodeDeviceGroup {
-	return []wontonsched.NodeDeviceGroup{{
+func cdiTestAppleDevices() []sched.NodeDeviceGroup {
+	return []sched.NodeDeviceGroup{{
 		Vendor:     "apple",
 		Type:       "gpu",
 		Model:      "Apple M3 Max",
 		Attributes: map[string]string{"memory": "38654705664", "is_mig": "false"},
-		Instances:  []wontonsched.DeviceInstance{{ID: "apple-gpu-0"}},
+		Instances:  []sched.DeviceInstance{{ID: "apple-gpu-0"}},
 	}}
 }
 
@@ -208,14 +208,14 @@ func TestEnsureNVIDIACDISkipsWhenNoNVIDIAGPU(t *testing.T) {
 	t.Parallel()
 
 	missing := []string{filepath.Join(t.TempDir(), "nope")}
-	cases := map[string][]wontonsched.NodeDeviceGroup{
+	cases := map[string][]sched.NodeDeviceGroup{
 		"cpu-only":  nil,
 		"apple-gpu": cdiTestAppleDevices(),
 		"nvidia-zero-instances": {
 			{Vendor: "nvidia", Type: "gpu", Model: "NVIDIA L4", Attributes: map[string]string{"memory": "1"}},
 		},
 		"other-vendor": {
-			{Vendor: "amd", Type: "gpu", Model: "MI300", Instances: []wontonsched.DeviceInstance{{ID: "amd-0"}}},
+			{Vendor: "amd", Type: "gpu", Model: "MI300", Instances: []sched.DeviceInstance{{ID: "amd-0"}}},
 		},
 	}
 

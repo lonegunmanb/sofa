@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	"github.com/lonegunmanb/sofa/nib/sched"
 )
 
 const (
@@ -18,7 +18,7 @@ const (
 // ProbeAppleGPU reports exactly one apple/gpu group on Apple Silicon when host sandbox is
 // allowed. Any missing tool, failing command, or unparsable model degrades to nil, nil so no
 // device is ever fabricated.
-func ProbeAppleGPU(ctx context.Context, opts GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+func ProbeAppleGPU(ctx context.Context, opts GPUProbeOptions) ([]sched.NodeDeviceGroup, error) {
 	if opts.goos() != "darwin" || opts.goarch() != "arm64" || !opts.AllowHostSandbox {
 		return nil, nil
 	}
@@ -51,7 +51,7 @@ func ProbeAppleGPU(ctx context.Context, opts GPUProbeOptions) ([]wontonsched.Nod
 		return nil, nil
 	}
 
-	return []wontonsched.NodeDeviceGroup{
+	return []sched.NodeDeviceGroup{
 		{
 			Vendor: "apple",
 			Type:   "gpu",
@@ -60,7 +60,7 @@ func ProbeAppleGPU(ctx context.Context, opts GPUProbeOptions) ([]wontonsched.Nod
 				"memory": strconv.FormatUint(memoryBytes, 10),
 				"is_mig": "false",
 			},
-			Instances: []wontonsched.DeviceInstance{
+			Instances: []sched.DeviceInstance{
 				{ID: appleGPUInstanceID, Healthy: true},
 			},
 		},

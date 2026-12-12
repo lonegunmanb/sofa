@@ -10,7 +10,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	"github.com/lonegunmanb/sofa/nib/sched"
 )
 
 const (
@@ -70,7 +70,7 @@ func (o GPUProbeOptions) runner() GPUCommandRunner {
 
 // ProbeGPUs dispatches to the vendor probe for the target platform. A non-GPU platform
 // returns nil, nil without touching a runner.
-func ProbeGPUs(ctx context.Context, opts GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+func ProbeGPUs(ctx context.Context, opts GPUProbeOptions) ([]sched.NodeDeviceGroup, error) {
 	switch opts.goos() {
 	case "linux", "windows":
 		// Windows is treated as NVIDIA-capable for WSL2; nvidia-smi presence is the gate.
@@ -105,7 +105,7 @@ func unhealthyGPUValue(raw string) (string, bool) {
 // ProbeNVIDIADevices reports NVIDIA physical cards and, when MIG is enabled, their MIG
 // partition instances instead of the parent card. A missing nvidia-smi is silent; any other
 // failure is a non-fatal degradation returning the groups parsed so far.
-func ProbeNVIDIADevices(ctx context.Context, opts GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+func ProbeNVIDIADevices(ctx context.Context, opts GPUProbeOptions) ([]sched.NodeDeviceGroup, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -160,8 +160,8 @@ func wrapGPUProbeError(step string, err error) error {
 	return fmt.Errorf("sysinfo: %s: %w", step, err)
 }
 
-func deviceInstance(id, healthDesc string) wontonsched.DeviceInstance {
-	inst := wontonsched.DeviceInstance{ID: id, Healthy: healthDesc == ""}
+func deviceInstance(id, healthDesc string) sched.DeviceInstance {
+	inst := sched.DeviceInstance{ID: id, Healthy: healthDesc == ""}
 	if healthDesc != "" {
 		inst.HealthDesc = healthDesc
 	}
@@ -410,14 +410,14 @@ type deviceGroupKey struct {
 type deviceGroupBuilder struct {
 	vendor string
 	index  map[deviceGroupKey]int
-	groups []wontonsched.NodeDeviceGroup
+	groups []sched.NodeDeviceGroup
 }
 
 func newDeviceGroupBuilder(vendor string) *deviceGroupBuilder {
 	return &deviceGroupBuilder{vendor: vendor, index: make(map[deviceGroupKey]int)}
 }
 
-func (b *deviceGroupBuilder) add(key deviceGroupKey, inst wontonsched.DeviceInstance) {
+func (b *deviceGroupBuilder) add(key deviceGroupKey, inst sched.DeviceInstance) {
 	if idx, ok := b.index[key]; ok {
 		b.groups[idx].Instances = append(b.groups[idx].Instances, inst)
 		return
@@ -427,7 +427,7 @@ func (b *deviceGroupBuilder) add(key deviceGroupKey, inst wontonsched.DeviceInst
 		isMig = "true"
 	}
 	b.index[key] = len(b.groups)
-	b.groups = append(b.groups, wontonsched.NodeDeviceGroup{
+	b.groups = append(b.groups, sched.NodeDeviceGroup{
 		Vendor: b.vendor,
 		Type:   "gpu",
 		Model:  key.model,
@@ -435,6 +435,6 @@ func (b *deviceGroupBuilder) add(key deviceGroupKey, inst wontonsched.DeviceInst
 			"memory": strconv.FormatUint(key.memoryBytes, 10),
 			"is_mig": isMig,
 		},
-		Instances: []wontonsched.DeviceInstance{inst},
+		Instances: []sched.DeviceInstance{inst},
 	})
 }
