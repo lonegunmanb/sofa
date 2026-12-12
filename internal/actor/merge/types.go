@@ -2,8 +2,6 @@ package merge
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +15,8 @@ import (
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/mergeapi"
+	"github.com/lonegunmanb/sofa/nib/brand"
+	"github.com/lonegunmanb/sofa/nib/gitx"
 )
 
 const (
@@ -43,38 +43,29 @@ const (
 
 var (
 	// ErrInvalidTarget indicates an invalid repo_url, run_id, node address, or branch name.
-	ErrInvalidTarget = errors.New("merge: invalid merge target")
+	//
+	// Deprecated: use mergeapi.ErrInvalidTarget instead.
+	ErrInvalidTarget = mergeapi.ErrInvalidTarget
 )
 
 // EffectiveTargetBranch resolves the effective target branch for a merge node. Every merge node
-// always integrates onto the Run-exclusive managed branch git.WorkBranchName(runID, addr); the
-// former explicit `merge.target_branch` shared branch was removed in 056b.
+// always integrates onto the Run-exclusive managed work branch; the former explicit
+// `merge.target_branch` shared branch was removed in 056b.
+//
+// Deprecated: use mergeapi.EffectiveTargetBranch instead.
 func EffectiveTargetBranch(runID, mergeNodeCanonicalAddr string) (string, error) {
-	if strings.TrimSpace(runID) == "" {
-		return "", fmt.Errorf("%w: run_id is required", ErrInvalidTarget)
-	}
-	if strings.TrimSpace(mergeNodeCanonicalAddr) == "" {
-		return "", fmt.Errorf("%w: merge_node_addr is required", ErrInvalidTarget)
-	}
-	return git.WorkBranchName(runID, mergeNodeCanonicalAddr), nil
+	return mergeapi.EffectiveTargetBranch(sofaNamespaces(), runID, mergeNodeCanonicalAddr)
 }
 
 // MergeActorID computes the deterministic, URL-safe 64-char lowercase hex Dapr Actor ID for (repoURL, effectiveTargetBranch).
+//
+// Deprecated: use mergeapi.MergeActorID instead.
 func MergeActorID(repoURL, effectiveTargetBranch string) (string, error) {
-	if strings.TrimSpace(repoURL) == "" {
-		return "", fmt.Errorf("%w: repo_url is required", ErrInvalidTarget)
-	}
-	normRepo := git.NormalizeRepoURL(repoURL)
-	if normRepo == "" {
-		return "", fmt.Errorf("%w: repo_url normalized to empty", ErrInvalidTarget)
-	}
-	cleanBranch, err := git.NormalizeBranchName(effectiveTargetBranch)
-	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrInvalidTarget, err)
-	}
-	sum := sha256.Sum256([]byte(normRepo + "\x00" + cleanBranch))
-	return hex.EncodeToString(sum[:]), nil
+	return mergeapi.MergeActorID(repoURL, effectiveTargetBranch)
 }
+
+// sofaNamespaces is the managed-ref namespace this host publishes.
+func sofaNamespaces() gitx.Namespaces { return gitx.NamespacesFor(brand.DefaultSofa()) }
 
 // TicketStatus represents the lifecycle state of a queued merge candidate ticket.
 //

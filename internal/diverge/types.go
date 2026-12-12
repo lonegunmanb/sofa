@@ -3,74 +3,45 @@ package diverge
 import (
 	"fmt"
 	"sort"
-	"strings"
 
 	"github.com/hashicorp/hcl/v2"
 	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/hcloverride"
 	"github.com/zclconf/go-cty/cty"
 )
 
 // OverrideMode selects how a submitted override is combined with the original block.
-type OverrideMode string
+//
+// Deprecated: use hcloverride.OverrideMode instead.
+type OverrideMode = hcloverride.OverrideMode
 
 const (
-	// OverrideModeMerge applies Terraform-style override semantics: only the submitted
-	// attributes/blocks change, everything else is preserved (CLI default).
-	OverrideModeMerge OverrideMode = "merge"
-	// OverrideModeReplace treats the submitted block as the complete replacement
-	// (Web UI default).
-	OverrideModeReplace OverrideMode = "replace"
+	// OverrideModeMerge applies Terraform-style override semantics.
+	//
+	// Deprecated: use hcloverride.OverrideModeMerge instead.
+	OverrideModeMerge = hcloverride.OverrideModeMerge
+	// OverrideModeReplace treats the submitted block as the complete replacement.
+	//
+	// Deprecated: use hcloverride.OverrideModeReplace instead.
+	OverrideModeReplace = hcloverride.OverrideModeReplace
 )
 
 // ParseOverrideMode normalizes a user supplied mode. An empty value defaults to merge.
-func ParseOverrideMode(raw string) (OverrideMode, error) {
-	switch OverrideMode(strings.ToLower(strings.TrimSpace(raw))) {
-	case "", OverrideModeMerge:
-		return OverrideModeMerge, nil
-	case OverrideModeReplace:
-		return OverrideModeReplace, nil
-	default:
-		return "", fmt.Errorf("unsupported override mode %q: expected %q or %q", raw, OverrideModeMerge, OverrideModeReplace)
-	}
-}
+//
+// Deprecated: use hcloverride.ParseOverrideMode instead.
+func ParseOverrideMode(raw string) (OverrideMode, error) { return hcloverride.ParseOverrideMode(raw) }
 
-// Diagnostic is a structured, non-fatal override/export error. Line and Column are
-// 1-based coordinates in the text the operator submitted (auto-wrap offsets removed).
-type Diagnostic struct {
-	NodeAddr string `json:"node_addr,omitempty"`
-	Summary  string `json:"summary"`
-	Detail   string `json:"detail,omitempty"`
-	Line     int    `json:"line,omitempty"`
-	Column   int    `json:"column,omitempty"`
-}
-
-func (d Diagnostic) Error() string {
-	position := ""
-	if d.Line > 0 {
-		position = fmt.Sprintf(" at %d:%d", d.Line, d.Column)
-	}
-	if d.NodeAddr != "" {
-		position = fmt.Sprintf("%s%s", d.NodeAddr, position)
-	}
-	if d.Detail != "" {
-		return fmt.Sprintf("%s: %s (%s)", position, d.Summary, d.Detail)
-	}
-	return fmt.Sprintf("%s: %s", position, d.Summary)
-}
+// Diagnostic is a structured, non-fatal override/export error.
+//
+// Deprecated: use hcloverride.Diagnostic instead.
+type Diagnostic = hcloverride.Diagnostic
 
 // AvailableSymbols lists the module-scope references an exported node may use.
-type AvailableSymbols struct {
-	Sandboxes      []string `json:"sandboxes,omitempty"`
-	Harnesses      []string `json:"harnesses,omitempty"`
-	ModelProviders []string `json:"model_providers,omitempty"`
-	Tools          []string `json:"tools,omitempty"`
-	MCPTools       []string `json:"mcp_tools,omitempty"`
-	MCPResources   []string `json:"mcp_resources,omitempty"`
-	Arbitrators    []string `json:"arbitrators,omitempty"`
-	SelfAttrs      []string `json:"self_attrs,omitempty"`
-}
+//
+// Deprecated: use hcloverride.AvailableSymbols instead.
+type AvailableSymbols = hcloverride.AvailableSymbols
 
 // selfAttributeNames is the read-only `self` snapshot surface exposed to overrides.
 var selfAttributeNames = []string{
