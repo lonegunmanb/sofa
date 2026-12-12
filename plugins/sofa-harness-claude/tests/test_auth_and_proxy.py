@@ -23,8 +23,8 @@ from sofa_harness_claude.auth import (
 )
 from sofa_harness_claude.proxy import CAPABILITY_PATH_PREFIX, AuthProxy
 
-ALWAYS_CONTAINER = lambda _store: True  # noqa: E731
-NEVER_CONTAINER = lambda _store: False  # noqa: E731
+ALWAYS_CONTAINER = lambda _store: True
+NEVER_CONTAINER = lambda _store: False
 
 
 

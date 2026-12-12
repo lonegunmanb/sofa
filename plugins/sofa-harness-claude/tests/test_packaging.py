@@ -14,7 +14,7 @@ from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
-from sofa_harness_claude.handshake import _generate_rsa4096_cert_pair  # noqa: E402
+from sofa_harness_claude.handshake import _generate_rsa4096_cert_pair
 
 
 def test_importing_the_package_exposes_the_generated_proto_modules() -> None:
@@ -43,9 +43,8 @@ def test_handshake_survives_the_ambient_env_scrub() -> None:
     # version list in the environment, then scrubs every ANTHROPIC_/CLAUDE_/
     # PLUGIN_ variable so the SDK child cannot inherit host state. The scrub must
     # happen after the handshake values are read, never before.
-    import threading
-
     import socket
+    import threading
 
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))

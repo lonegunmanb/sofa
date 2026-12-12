@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
+from typing import Any
 
 from sofa.harness.v1 import harness_pb2, harness_pb2_grpc
+
 from sofa_harness_agy import __version__
 from sofa_harness_agy.backend import (
     AgentBackend,
@@ -164,7 +167,7 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
                 loaded = json.loads(request.harness_options_json.decode("utf-8"))
                 if isinstance(loaded, dict):
                     harness_options = loaded
-            except Exception as exc:
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 return harness_pb2.OpenSessionResponse(
                     error=harness_pb2.ErrorDetail(
                         category=harness_pb2.ERROR_CATEGORY_INTERNAL,
@@ -197,15 +200,13 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
 
         try:
             sess_id, resumed, backend_session = await self._backend.open_session(params)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - RPC boundary maps backend faults to ErrorDetail
             return harness_pb2.OpenSessionResponse(error=classify_exception(exc))
 
         displaced = self._sessions.get(sess_id)
         if displaced is not None and displaced.backend_session is not backend_session:
-            try:
+            with contextlib.suppress(Exception):
                 await displaced.backend_session.close()
-            except Exception:
-                pass
 
         self._sessions[sess_id] = _ManagedSession(
             session_id=sess_id,
@@ -286,7 +287,7 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
                                 fut.set_result(resp)
                 except asyncio.CancelledError:
                     raise
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - propagate stream faults to pending calls
                     for fut in list(turn.pending_hooks.values()):
                         if not fut.done():
                             fut.set_exception(exc)
@@ -301,7 +302,7 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
                     outcome = await session.backend_session.run_turn(start.turn_id, start.prompt, callbacks)
                 except asyncio.CancelledError as exc:
                     err_detail = classify_exception(exc, aborted=True)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - turn boundary maps backend faults
                     err_detail = classify_exception(exc, aborted=turn.aborted)
                 finally:
                     for fut in list(turn.pending_hooks.values()):
@@ -373,7 +374,7 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
             )
         try:
             await session.backend_session.resume()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - RPC boundary maps backend faults to ErrorDetail
             return harness_pb2.ResumeSessionResponse(error=classify_exception(exc))
         return harness_pb2.ResumeSessionResponse()
 
@@ -392,7 +393,7 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
         try:
             contents = await session.backend_session.read_mcp_resource(request.server_name, request.uri)
             return harness_pb2.ReadMCPResourceResponse(contents=contents)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - RPC boundary maps backend faults to ErrorDetail
             return harness_pb2.ReadMCPResourceResponse(error=classify_exception(exc))
 
     async def CloseSession(
@@ -403,7 +404,7 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
             return harness_pb2.CloseSessionResponse()
         try:
             await session.backend_session.close()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - RPC boundary maps backend faults to ErrorDetail
             return harness_pb2.CloseSessionResponse(error=classify_exception(exc))
         return harness_pb2.CloseSessionResponse()
 
@@ -412,7 +413,5 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
         sessions = list(self._sessions.values())
         self._sessions.clear()
         for session in sessions:
-            try:
+            with contextlib.suppress(Exception):
                 await session.backend_session.close()
-            except Exception:
-                pass

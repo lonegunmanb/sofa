@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import datetime
 import ipaddress
 import logging
@@ -29,7 +30,6 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
-
 from sofa.harness.v1 import harness_pb2_grpc
 
 CORE_PROTOCOL_VERSION = 1
@@ -80,10 +80,8 @@ class ManagedGRPCServer:
 
     async def stop(self, grace: float | None = None) -> None:
         self._tls_server.close()
-        try:
+        with contextlib.suppress(OSError, RuntimeError):
             await self._tls_server.wait_closed()
-        except Exception:
-            pass
         for task in list(self._active_conns):
             task.cancel()
         if self._active_conns:
@@ -114,25 +112,23 @@ def _negotiate_protocol_version(raw: str, default_version: int = APP_PROTOCOL_VE
 
 
 def _load_cert_chain_from_pem(ctx: ssl.SSLContext, cert_pem: bytes, key_pem: bytes) -> None:
-    cert_file = None
-    key_file = None
+    cert_path = None
+    key_path = None
     try:
-        cert_file = tempfile.NamedTemporaryFile("wb", delete=False)
-        cert_file.write(cert_pem)
-        cert_file.close()
+        with tempfile.NamedTemporaryFile("wb", delete=False) as cert_file:
+            cert_file.write(cert_pem)
+            cert_path = cert_file.name
 
-        key_file = tempfile.NamedTemporaryFile("wb", delete=False)
-        key_file.write(key_pem)
-        key_file.close()
+        with tempfile.NamedTemporaryFile("wb", delete=False) as key_file:
+            key_file.write(key_pem)
+            key_path = key_file.name
 
-        ctx.load_cert_chain(certfile=cert_file.name, keyfile=key_file.name)
+        ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
     finally:
-        for tmp_f in (cert_file, key_file):
-            if tmp_f is not None:
-                try:
-                    os.unlink(tmp_f.name)
-                except OSError:
-                    pass
+        for path in (cert_path, key_path):
+            if path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
 
 
 def _build_openssl_server_context(
@@ -169,7 +165,7 @@ def _build_openssl_client_context(
 
 def _generate_rsa4096_cert_pair(common_name: str = "localhost") -> tuple[bytes, bytes, bytes]:
     key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     subject = issuer = x509.Name(
         [
             x509.NameAttribute(NameOID.COMMON_NAME, common_name),
@@ -200,6 +196,7 @@ def _generate_rsa4096_cert_pair(common_name: str = "localhost") -> tuple[bytes, 
                 key_cert_sign=True,
                 content_commitment=False,
                 data_encipherment=False,
+                key_agreement=False,
                 crl_sign=False,
                 encipher_only=False,
                 decipher_only=False,
@@ -300,10 +297,8 @@ async def _pipe_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
             writer.write(data)
             await writer.drain()
         if writer.can_write_eof():
-            try:
+            with contextlib.suppress(OSError):
                 writer.write_eof()
-            except Exception:
-                pass
     except (asyncio.CancelledError, OSError, ssl.SSLError):
         pass
 
@@ -333,10 +328,8 @@ async def start_grpc_server(
     async def _shutdown_rpc(_request: bytes, _context: grpc.aio.ServicerContext) -> bytes:
         close_fn = getattr(servicer, "close_all", None)
         if callable(close_fn):
-            try:
+            with contextlib.suppress(Exception):
                 await close_fn()
-            except Exception:
-                pass
 
         async def _deferred_stop() -> None:
             await asyncio.sleep(0.05)
@@ -400,10 +393,8 @@ async def start_grpc_server(
         finally:
             for w in (upstream_writer, client_writer):
                 if w is not None:
-                    try:
+                    with contextlib.suppress(OSError, RuntimeError):
                         w.close()
-                    except Exception:
-                        pass
 
     tls_server: asyncio.AbstractServer | None = None
     if prepared.unix_socket_dir:

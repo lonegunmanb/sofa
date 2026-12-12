@@ -192,7 +192,7 @@ async def _tls_handshake(server_ctx: ssl.SSLContext, client_ctx: ssl.SSLContext,
             accepted = await asyncio.wait_for(reader.read(1), timeout=5) == b"x"
             writer.close()
             await writer.wait_closed()
-        except (ssl.SSLError, ConnectionError, OSError, asyncio.TimeoutError):
+        except (TimeoutError, ssl.SSLError, ConnectionError, OSError):
             accepted = False
         if expect_failure:
             assert accepted is False, "mTLS accepted an unauthenticated peer"

@@ -126,7 +126,7 @@ def main() -> int:
                 continue
 
             _write_mcp_message(stdout, {"jsonrpc": "2.0", "id": msg_id, "result": result}, framing)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - keep the MCP stdio loop alive per request
             _write_mcp_message(
                 stdout,
                 {

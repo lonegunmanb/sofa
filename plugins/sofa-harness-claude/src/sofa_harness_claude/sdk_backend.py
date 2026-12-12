@@ -7,13 +7,13 @@ import json
 import os
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Protocol
+from typing import Any
 
 from sofa.harness.v1 import harness_pb2
 
-from sofa_harness_claude import HARNESS_NAME
 from sofa_harness_claude.auth import (
     AuthResolution,
     child_env_with_proxy,
@@ -22,7 +22,6 @@ from sofa_harness_claude.auth import (
 )
 from sofa_harness_claude.backend import (
     AgentSession,
-    AuthenticationError,
     SessionNotFoundError,
     SessionOpenParams,
     TurnCallbacks,
@@ -95,7 +94,7 @@ class ClaudeRuntime:
     env: dict[str, str]
     host_tool_names: dict[str, str] = field(default_factory=dict)
     permission_mode: str = PERMISSION_MODE_DEFAULT
-    bridge: "HostToolBridge | None" = None
+    bridge: HostToolBridge | None = None
 
 
 def select_tools(params: SessionOpenParams) -> list[str] | None:
@@ -232,7 +231,7 @@ def _is_sdk_instance(message: Any, sdk: Any, class_name: str) -> bool:
 
 def _load_sdk() -> Any:
     try:
-        import claude_agent_sdk  # noqa: F401
+        import claude_agent_sdk
     except ModuleNotFoundError as exc:  # pragma: no cover - exercised via monkeypatch
         raise SDKUnavailableError(
             "claude-agent-sdk is not installed in this plugin runtime"
@@ -391,7 +390,7 @@ def build_claude_runtime(
 
 def _build_host_mcp_server(
     sdk: Any, host_tools: list[harness_pb2.HostToolSpec]
-) -> tuple[Any, "HostToolBridge"]:
+) -> tuple[Any, HostToolBridge]:
     """Expose sofa host tools as an in-process SDK MCP server named `sofa`.
 
     The raw McpSdkServerConfig must reach `options.mcp_servers` unwrapped: the CLI

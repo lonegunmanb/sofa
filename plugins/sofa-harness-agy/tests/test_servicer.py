@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 from typing import Any
 
 import grpc
 import pytest
-
 from sofa.harness.v1 import harness_pb2, harness_pb2_grpc
+
 from sofa_harness_agy.backend import (
     AgentBackend,
     AgentSession,

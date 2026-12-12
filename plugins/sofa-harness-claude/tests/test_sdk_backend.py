@@ -14,17 +14,17 @@ from sofa.harness.v1 import harness_pb2
 from sofa_harness_claude.auth import resolve_auth
 from sofa_harness_claude.backend import SessionNotFoundError
 from sofa_harness_claude.sdk_backend import (
-    _schema_from_spec,
     HOST_MCP_SERVER_NAME,
     HOST_TOOL_PREFIX,
     ClaudeAgentSession,
+    _schema_from_spec,
     build_claude_runtime,
     restore_host_tool_name,
     select_disallowed_tools,
     select_tools,
 )
 
-ALWAYS_CONTAINER = lambda _store: True  # noqa: E731
+ALWAYS_CONTAINER = lambda _store: True
 
 
 def _runtime(**overrides):

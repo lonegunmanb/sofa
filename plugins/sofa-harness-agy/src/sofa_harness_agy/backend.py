@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -10,7 +11,7 @@ import shutil
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -356,7 +357,7 @@ class GoogleAntigravitySession:
 
     def __init__(
         self,
-        backend: "GoogleAntigravityBackend",
+        backend: GoogleAntigravityBackend,
         params: SessionOpenParams,
     ) -> None:
         self._backend = backend
@@ -391,8 +392,8 @@ class GoogleAntigravitySession:
                 loaded = json.loads(spec.parameters_json_schema.decode("utf-8"))
                 if isinstance(loaded, dict):
                     schema = loaded
-            except Exception:
-                pass
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                schema = {"type": "object", "properties": {}}
 
         tool_name = spec.name
         tool_desc = spec.description or f"Host tool {tool_name}"
@@ -444,7 +445,7 @@ class GoogleAntigravitySession:
                     parsed = json.loads(decision.modified_arguments_json.decode("utf-8"))
                     if isinstance(parsed, dict):
                         modified_args = parsed
-                except Exception:
+                except (UnicodeDecodeError, json.JSONDecodeError):
                     modified_args = None
             return ag_types.HookResult(
                 allow=True,
@@ -562,10 +563,8 @@ class GoogleAntigravitySession:
             )
         except asyncio.CancelledError:
             if response is not None:
-                try:
+                with contextlib.suppress(Exception):
                     await response.cancel()
-                except Exception:
-                    pass
             raise
         finally:
             self._callbacks = None
@@ -617,7 +616,8 @@ class GoogleAntigravityBackend:
         tool_callables: list[Any],
         hooks: list[Any],
     ) -> tuple[Any, str | None]:
-        from google.antigravity import CapabilitiesConfig, LocalAgentConfig, types as ag_types
+        from google.antigravity import CapabilitiesConfig, LocalAgentConfig
+        from google.antigravity import types as ag_types
         from google.antigravity.hooks import policy
 
         disabled: list[ag_types.BuiltinTools] = []
@@ -947,7 +947,6 @@ class ScriptedFakeSession:
         if self._temp_stage_root:
             shutil.rmtree(self._temp_stage_root, ignore_errors=True)
             self._temp_stage_root = None
-        return None
 
 
 class ScriptedFakeBackend:

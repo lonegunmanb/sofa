@@ -29,7 +29,6 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
-
 from sofa.harness.v1 import harness_pb2_grpc
 
 CORE_PROTOCOL_VERSION = 1
@@ -169,7 +168,7 @@ def _build_openssl_client_context(
 
 def _generate_rsa4096_cert_pair(common_name: str = "localhost") -> tuple[bytes, bytes, bytes]:
     key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     subject = issuer = x509.Name(
         [
             x509.NameAttribute(NameOID.COMMON_NAME, common_name),

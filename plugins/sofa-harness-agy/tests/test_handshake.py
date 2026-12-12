@@ -7,7 +7,6 @@ import datetime
 import io
 import ipaddress
 import os
-import sys
 
 import grpc
 import pytest
@@ -16,8 +15,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 from grpc_health.v1 import health_pb2, health_pb2_grpc
-
 from sofa.harness.v1 import harness_pb2, harness_pb2_grpc
+
 from sofa_harness_agy.handshake import (
     MAGIC_COOKIE_KEY,
     MAGIC_COOKIE_VALUE,
@@ -36,7 +35,7 @@ def _generate_client_cert_pair(curve=None) -> tuple[bytes, bytes]:
     else:
         key = ec.generate_private_key(curve)
         hash_alg = hashes.SHA512() if isinstance(curve, ec.SECP521R1) else hashes.SHA256()
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "sofa-test-client")])
     cert = (
         x509.CertificateBuilder()

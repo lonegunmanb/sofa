@@ -169,7 +169,7 @@ class AuthProxy:
                 writer.write(b"0\r\n\r\n")
                 await writer.drain()
         except httpx.HTTPError as exc:
-            await _write_simple(writer, 502, f"upstream error: {type(exc).__name__}".encode("utf-8"))
+            await _write_simple(writer, 502, f"upstream error: {type(exc).__name__}".encode())
 
 
 async def _read_request(

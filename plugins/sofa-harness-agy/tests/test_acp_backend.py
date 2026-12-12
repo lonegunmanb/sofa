@@ -10,10 +10,14 @@ from typing import Any
 
 import pytest
 from google.antigravity import types as ag_types
-
 from sofa.harness.v1 import harness_pb2
+
 from sofa_harness_agy.acp_backend import AgyACPBackend
-from sofa_harness_agy.backend import GoogleAntigravityBackend, HybridBackend, SessionOpenParams
+from sofa_harness_agy.backend import (
+    GoogleAntigravityBackend,
+    HybridBackend,
+    SessionOpenParams,
+)
 
 
 def _make_params(**overrides: Any) -> SessionOpenParams:

@@ -25,6 +25,12 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.ruff]
+extend-exclude = ["**/*_pb2*.py"]
+
+[tool.ruff.lint]
+ignore = ["EXE002"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"

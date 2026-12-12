@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
+from typing import Any
 
 from sofa.harness.v1 import harness_pb2, harness_pb2_grpc
+
 from sofa_harness_claude import __version__
 from sofa_harness_claude.backend import (
     AgentBackend,

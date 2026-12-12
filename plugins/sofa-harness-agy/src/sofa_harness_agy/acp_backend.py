@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import json
 import os
 import secrets
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from sofa.harness.v1 import harness_pb2
+
 from sofa_harness_agy.backend import (
     AgentSession,
     SessionOpenParams,
@@ -118,7 +120,7 @@ def _extract_tool_error(update: dict[str, Any]) -> str:
 class AgyACPSession:
     """Persistent ACP v1 session backed by a dedicated `agy acp` subprocess."""
 
-    def __init__(self, backend: "AgyACPBackend", sofa_session_id: str, params: SessionOpenParams) -> None:
+    def __init__(self, backend: AgyACPBackend, sofa_session_id: str, params: SessionOpenParams) -> None:
         self._backend = backend
         self._sofa_session_id = sofa_session_id
         self._params = params
@@ -311,31 +313,25 @@ class AgyACPSession:
             target_model_id = f"{desired_model}-{effort}" if effort and not desired_model.endswith(f"-{effort}") else desired_model
 
         if target_model_id:
-            try:
+            with contextlib.suppress(RuntimeError, KeyError, OSError):
                 await self._call_rpc(
                     "session/set_model",
                     {"sessionId": self._acp_session_id, "modelId": target_model_id},
                 )
                 return
-            except Exception:
-                pass
 
         if desired_model:
-            try:
+            with contextlib.suppress(RuntimeError, KeyError, OSError):
                 await self._call_rpc(
                     "session/set_config_option",
                     {"sessionId": self._acp_session_id, "configId": "model", "value": desired_model},
                 )
-            except Exception:
-                pass
         if effort:
-            try:
+            with contextlib.suppress(RuntimeError, KeyError, OSError):
                 await self._call_rpc(
                     "session/set_config_option",
                     {"sessionId": self._acp_session_id, "configId": "thought_level", "value": effort},
                 )
-            except Exception:
-                pass
 
     async def _start_host_tool_bridge(self) -> None:
         if not self._host_tool_specs:
@@ -349,8 +345,8 @@ class AgyACPSession:
                     parsed = json.loads(spec.parameters_json_schema.decode("utf-8"))
                     if isinstance(parsed, dict):
                         schema = parsed
-                except Exception:
-                    pass
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    schema = {"type": "object", "properties": {}}
             tools_manifest.append(
                 {
                     "name": spec.name,
@@ -393,16 +389,16 @@ class AgyACPSession:
                     resp = {"is_error": True, "text": f"unknown bridge op: {req.get('op')}"}
                 writer.write((json.dumps(resp) + "\n").encode("utf-8"))
                 await writer.drain()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - isolate per-connection bridge faults
                 try:
                     writer.write((json.dumps({"is_error": True, "text": str(exc)}) + "\n").encode("utf-8"))
                     await writer.drain()
-                except Exception:
+                except (OSError, RuntimeError):
                     pass
             finally:
                 try:
                     writer.close()
-                except Exception:
+                except (OSError, RuntimeError):
                     pass
 
         self._bridge_server = await asyncio.start_server(_handle_bridge, host="127.0.0.1", port=0)
@@ -449,11 +445,10 @@ class AgyACPSession:
         return False
 
     def _is_forbidden_by_tool_filters(self, name: str) -> bool:
-        if self._params.excluded_tools_configured and name in self._params.excluded_tools:
-            return True
-        if self._params.available_tools_configured and name not in self._params.available_tools:
-            return True
-        return False
+        return bool(
+            (self._params.excluded_tools_configured and name in self._params.excluded_tools)
+            or (self._params.available_tools_configured and name not in self._params.available_tools)
+        )
 
     async def _handle_permission_request(self, rid: int, params: dict[str, Any]) -> None:
         self._pending_perm_ids.append(rid)
@@ -611,7 +606,7 @@ class AgyACPSession:
                     continue
                 try:
                     msg = json.loads(text)
-                except Exception:
+                except json.JSONDecodeError:
                     continue
 
                 if "method" in msg and "id" in msg and msg["id"] is not None:
@@ -640,7 +635,7 @@ class AgyACPSession:
             if self._stderr_task is not None and not self._closed:
                 try:
                     await asyncio.wait_for(self._stderr_task, timeout=0.5)
-                except Exception:
+                except (TimeoutError, OSError):
                     pass
             stderr_tail = "\n".join(self._stderr_tail).strip()
             err_msg = f"agy acp subprocess exited unexpectedly{f': {stderr_tail}' if stderr_tail else ''}"
@@ -658,26 +653,22 @@ class AgyACPSession:
                 text = line.decode("utf-8", errors="replace").rstrip()
                 if text:
                     self._stderr_tail.append(text)
-        except Exception:
-            pass
+        except OSError:
+            return
 
     async def abort_turn(self) -> None:
         if not self._acp_session_id or self._proc is None:
             return
         for rid in list(self._pending_perm_ids):
-            try:
+            with contextlib.suppress(RuntimeError, KeyError, OSError):
                 await self._send_json(
                     {"jsonrpc": "2.0", "id": rid, "result": {"outcome": {"outcome": "cancelled"}}}
                 )
-            except Exception:
-                pass
         self._pending_perm_ids.clear()
-        try:
+        with contextlib.suppress(RuntimeError, KeyError, OSError):
             await self._send_json(
                 {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": self._acp_session_id}}
             )
-        except Exception:
-            pass
 
     async def run_turn(self, turn_id: str, prompt: str, callbacks: TurnCallbacks) -> TurnOutcome:
         self._callbacks = callbacks
@@ -722,31 +713,25 @@ class AgyACPSession:
         self._closed = True
         try:
             if self._acp_session_id and self._proc is not None and self._proc.returncode is None:
-                try:
+                with contextlib.suppress(TimeoutError, RuntimeError, KeyError, OSError):
                     await asyncio.wait_for(
                         self._call_rpc("session/close", {"sessionId": self._acp_session_id}),
                         timeout=1.5,
                     )
-                except Exception:
-                    pass
         finally:
             if self._bridge_server is not None:
                 self._bridge_server.close()
-                try:
+                with contextlib.suppress(OSError, RuntimeError):
                     await self._bridge_server.wait_closed()
-                except Exception:
-                    pass
                 self._bridge_server = None
             if self._proc is not None:
                 if self._proc.returncode is None:
                     try:
                         self._proc.terminate()
                         await asyncio.wait_for(self._proc.wait(), timeout=2.0)
-                    except Exception:
-                        try:
+                    except (OSError, TimeoutError):
+                        with contextlib.suppress(OSError):
                             self._proc.kill()
-                        except Exception:
-                            pass
                 self._proc = None
             if self._reader_task is not None and not self._reader_task.done():
                 self._reader_task.cancel()

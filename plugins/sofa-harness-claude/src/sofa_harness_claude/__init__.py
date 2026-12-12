@@ -15,4 +15,4 @@ if _PROTO_ROOT not in sys.path:
 __version__ = "0.1.0"
 HARNESS_NAME = "claude"
 
-__all__ = ["__version__", "HARNESS_NAME"]
+__all__ = ["HARNESS_NAME", "__version__"]
