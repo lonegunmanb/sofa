@@ -313,9 +313,9 @@ func TestNodeActor_AsyncRegisterBranchEnforcesProtectedSourcesAndPrefixWithoutUp
 
 	// Any node event emitted after the registrations carries the branch snapshot, which is how the
 	// RunActor converges without one RPC per registration.
-	wantSnapshot := []git.BranchEntry{
-		{RepoURL: repo, Branch: ckptBranch, BaseSHA: sha1, Kind: git.KindCheckpointBranch, OwnerNode: nodeAddr, Epoch: 1, Registered: true},
-		{RepoURL: repo, Branch: workBranch, BaseSHA: sha1, Kind: git.KindWorkBranch, OwnerNode: nodeAddr, Epoch: 1, Registered: true},
+	wantSnapshot := []node.RefEntry{
+		{RepoURL: repo, Branch: ckptBranch, BaseSHA: sha1, Kind: node.RefKindCheckpoint, OwnerNode: nodeAddr, Epoch: 1, Registered: true},
+		{RepoURL: repo, Branch: workBranch, BaseSHA: sha1, Kind: node.RefKindWork, OwnerNode: nodeAddr, Epoch: 1, Registered: true},
 	}
 	pauseResp, err := actor.PauseNode(ctx, &node.PauseNodeReq{Force: true, Reason: "fence check"})
 	require.NoError(t, err)
@@ -414,5 +414,5 @@ func TestNodeActor_AsyncCandidateBindingRegistersExactCandidateKind(t *testing.T
 	require.NoError(t, err)
 	require.Len(t, pauseResp.RegisteredBranches, 1)
 	assert.Equal(t, candidate, pauseResp.RegisteredBranches[0].Branch)
-	assert.Equal(t, git.KindCandidateBranch, pauseResp.RegisteredBranches[0].Kind)
+	assert.Equal(t, node.RefKindCandidate, pauseResp.RegisteredBranches[0].Kind)
 }

@@ -1323,12 +1323,12 @@ func TestNodeActor_BranchLedgerSyncAndReworkRerun(t *testing.T) {
 	cp1, err := node.NewRemoteNodeControlPlane(rig.stub, 1)
 	require.NoError(t, err)
 	err = cp1.RegisterWorkBranch(ctx, 1, "https://example.com/repo.git", "main", sha1)
-	require.ErrorIs(t, err, git.ErrProtectedSourceBranch)
+	require.ErrorIs(t, err, node.ErrProtectedSourceRef)
 
 	workBranch := git.WorkBranchName(runID, nodeAddr)
 	require.NoError(t, cp1.RegisterWorkBranch(ctx, 1, "https://example.com/repo.git", workBranch, sha1))
 	require.Len(t, rig.runNotify.branches, 1)
-	assert.Equal(t, git.KindWorkBranch, rig.runNotify.branches[0].Kind)
+	assert.Equal(t, node.RefKindWork, rig.runNotify.branches[0].Kind)
 
 	// AdvanceForRework with upgraded BaseSHA=sha2 must not carry stale publication state.
 	reworkResp, err := rig.actor.AdvanceForRework(ctx, &node.AdvanceForReworkReq{

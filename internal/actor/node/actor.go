@@ -2313,7 +2313,7 @@ func (a *NodeActor) registerManagedBranch(ctx context.Context, reqEpoch uint64, 
 			BaseSHA:  baseSHA,
 			Kind:     kind,
 		}); regErr != nil {
-			return mapDomainErrToResp(regErr), nil
+			return a.mapDomainErrToResp(regErr), nil
 		}
 	}
 
@@ -2461,7 +2461,7 @@ func (a *NodeActor) validateLocalManagedBranch(ctx context.Context, state persis
 		Kind:             kind,
 		ProtectedSources: sources,
 	}); err != nil {
-		return mapDomainErrToResp(err)
+		return a.mapDomainErrToResp(err)
 	}
 	if cleanBranch != expected {
 		return errorResp(errCodeBranchOwnershipConflict, fmt.Sprintf("branch %q is not the managed branch %q of node %q",
@@ -3787,9 +3787,11 @@ func (a *NodeActor) mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string
 	if req.Prompt != "" {
 		out.Prompt = req.Prompt
 	}
+	// The domain is the only party that can still see plan marks; a caller that already captured
+	// them may also pass the flags explicitly, since JSON drops cty marks at the actor boundary.
 	sysMarked, promptMarked := a.domain.PromptSensitive(req.Worker)
-	out.SystemPromptSensitive = out.SystemPromptSensitive || sysMarked
-	out.PromptSensitive = out.PromptSensitive || promptMarked
+	out.SystemPromptSensitive = out.SystemPromptSensitive || sysMarked || req.SystemPromptSensitive
+	out.PromptSensitive = out.PromptSensitive || promptMarked || req.PromptSensitive
 	if req.QCPrompt != "" {
 		out.QCPrompt = req.QCPrompt
 	}
@@ -5308,7 +5310,7 @@ func errorResp(code, msg string) *EpochFencedResp {
 	}
 }
 
-func mapDomainErrToResp(err error) *EpochFencedResp {
+func (a *NodeActor) mapDomainErrToResp(err error) *EpochFencedResp {
 	switch {
 	case errors.Is(err, checkpoint.ErrStaleEpoch):
 		return &EpochFencedResp{OK: false, StaleEpoch: true, ErrorCode: errCodeStaleEpoch, ErrorMessage: err.Error()}
@@ -5316,6 +5318,9 @@ func mapDomainErrToResp(err error) *EpochFencedResp {
 		var domainErr *DomainError
 		if errors.As(err, &domainErr) {
 			return errorResp(domainErr.Code, err.Error())
+		}
+		if code := a.domain.ClassifyError(err); code != "" {
+			return errorResp(code, err.Error())
 		}
 		return errorResp(errCodeInvalidInput, err.Error())
 	}

@@ -185,6 +185,22 @@ func isZeroWorkerConfig(w workerspec.Config) bool {
 		w.QC == nil
 }
 
+// ClassifyError maps a git or node seam error onto NodeActor's wire error code, so a collaborator
+// that returns a raw host error never degrades into the generic invalid-input code.
+func (h *Hooks) ClassifyError(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, git.ErrInvalidBaseSHA), errors.Is(err, node.ErrInvalidRevision):
+		return node.ErrorCodeInvalidRevision
+	case errors.Is(err, git.ErrProtectedSourceBranch), errors.Is(err, node.ErrProtectedSourceRef):
+		return node.ErrorCodeProtectedSourceRef
+	case errors.Is(err, git.ErrBranchOwnershipConflict), errors.Is(err, node.ErrRefOwnershipConflict):
+		return node.ErrorCodeRefOwnershipConflict
+	}
+	return ""
+}
+
 // PromptSensitive reports whether the planned prompts carry sensitivity marks.
 func (h *Hooks) PromptSensitive(plan json.RawMessage) (bool, bool) {
 	cfg, ok := decodePlan(plan)

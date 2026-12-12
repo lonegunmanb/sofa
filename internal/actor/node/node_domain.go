@@ -164,6 +164,9 @@ type NodeDomain interface {
 	OwnedRef(kind RefKind, runID, nodeAddr string, epoch uint64) (string, error)
 	// NormalizeRepoURL canonicalizes a repository URL for ownership comparison.
 	NormalizeRepoURL(repoURL string) string
+	// ClassifyError maps a host error surfaced by an injected collaborator (the run notifier, a git
+	// adapter) onto the substrate wire error code, or "" when the error carries no domain class.
+	ClassifyError(err error) string
 	// ValidateRefRegistration enforces protected-source and ownership invariants.
 	ValidateRefRegistration(ctx context.Context, reg RefRegistration) error
 	// WorkerPlanEmpty reports whether plan carries no effective worker configuration.
@@ -214,6 +217,8 @@ func (nilNodeDomain) OwnedRef(RefKind, string, string, uint64) (string, error) {
 }
 
 func (nilNodeDomain) NormalizeRepoURL(repoURL string) string { return strings.TrimSpace(repoURL) }
+
+func (nilNodeDomain) ClassifyError(error) string { return "" }
 
 func (nilNodeDomain) ValidateRefRegistration(context.Context, RefRegistration) error { return nil }
 
