@@ -210,42 +210,9 @@ func (e *Executor) Run(ctx context.Context, req Request) (Result, error) {
 			return Result{Attempts: 0, Duration: time.Since(start)}, err
 		}
 
-		attemptCtx, cancel := ctx, context.CancelFunc(func() {})
-		if req.Timeout != nil && *req.Timeout > 0 {
-			attemptCtx, cancel = context.WithTimeout(ctx, *req.Timeout)
-		}
-
-		workDir, dirErr := e.tempDir()
-		if dirErr != nil {
-			cancel()
-			return Result{Attempts: attempt, Duration: time.Since(start)},
-				fmt.Errorf("action %s: create attempt workspace: %w", label, dirErr)
-		}
-
-		attemptReq := req
-		attemptReq.EnvVars = envVars
-		attemptReq.LookupEnv = lookupEnv
-		attemptReq.WorkDir = workDir
-		if attemptReq.Git == nil {
-			attemptReq.Git = e.git
-		}
-
-		result, execErr := handler.Execute(attemptCtx, attemptReq)
-		timedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
-		cancel()
-		_ = os.RemoveAll(workDir)
-
-		if parentErr := ctx.Err(); parentErr != nil {
-			return Result{Attempts: attempt + 1, Duration: time.Since(start)}, parentErr
-		}
-		if timedOut {
-			return Result{Attempts: attempt + 1, Duration: time.Since(start)},
-				fmt.Errorf("action %s timed out after %s", label, req.Timeout.String())
-		}
-		if execErr == nil {
-			result.Attempts = attempt + 1
-			result.Duration = time.Since(start)
-			return result, nil
+		result, execErr, done := e.runAttempt(ctx, req, handler, envVars, lookupEnv, attempt, start)
+		if done {
+			return result, execErr
 		}
 
 		lastErr = execErr
@@ -259,6 +226,57 @@ func (e *Executor) Run(ctx context.Context, req Request) (Result, error) {
 
 	return Result{Attempts: attempted, Duration: time.Since(start)},
 		fmt.Errorf("action %s failed after %d attempt(s): %w", label, attempted, lastErr)
+}
+
+// runAttempt executes one retry attempt. done reports whether the caller must return
+// immediately with result/err; otherwise err is a retryable handler failure.
+func (e *Executor) runAttempt(
+	ctx context.Context,
+	req Request,
+	handler Handler,
+	envVars map[string]string,
+	lookupEnv func(string) (string, bool),
+	attempt int,
+	start time.Time,
+) (Result, error, bool) {
+	attemptCtx, cancel := ctx, context.CancelFunc(func() {})
+	if req.Timeout != nil && *req.Timeout > 0 {
+		attemptCtx, cancel = context.WithTimeout(ctx, *req.Timeout)
+	}
+
+	workDir, dirErr := e.tempDir()
+	if dirErr != nil {
+		cancel()
+		return Result{Attempts: attempt, Duration: time.Since(start)},
+			fmt.Errorf("action %s: create attempt workspace: %w", req.Address.String(), dirErr), true
+	}
+
+	attemptReq := req
+	attemptReq.EnvVars = envVars
+	attemptReq.LookupEnv = lookupEnv
+	attemptReq.WorkDir = workDir
+	if attemptReq.Git == nil {
+		attemptReq.Git = e.git
+	}
+
+	result, execErr := handler.Execute(attemptCtx, attemptReq)
+	timedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
+	cancel()
+	_ = os.RemoveAll(workDir)
+
+	if parentErr := ctx.Err(); parentErr != nil {
+		return Result{Attempts: attempt + 1, Duration: time.Since(start)}, parentErr, true
+	}
+	if timedOut {
+		return Result{Attempts: attempt + 1, Duration: time.Since(start)},
+			fmt.Errorf("action %s timed out after %s", req.Address.String(), req.Timeout.String()), true
+	}
+	if execErr == nil {
+		result.Attempts = attempt + 1
+		result.Duration = time.Since(start)
+		return result, nil, true
+	}
+	return result, execErr, false
 }
 
 func (e *Executor) handler(actionType string) (Handler, bool) {

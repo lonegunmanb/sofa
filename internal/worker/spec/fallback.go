@@ -133,13 +133,7 @@ func decodeFallbackArtifacts(
 	if !ok {
 		return nil, nil
 	}
-	traversals := attr.Expr.Variables()
-	if _, isLit := attr.Expr.(*hclsyntax.LiteralValueExpr); isLit && strings.TrimSpace(attr.ExprString()) != "" {
-		if reparsed, parseDiags := hclsyntax.ParseExpression([]byte(attr.ExprString()), "fallback-artifacts", hcl.InitialPos); !parseDiags.HasErrors() {
-			traversals = reparsed.Variables()
-		}
-	}
-	for _, traversal := range traversals {
+	for _, traversal := range fallbackArtifactTraversals(attr) {
 		if traversal.RootName() == "worker" {
 			return nil, fail("%s artifacts must reference local artifact() declarations, not %q", scope, traversal.RootName())
 		}
@@ -162,35 +156,59 @@ func decodeFallbackArtifacts(
 	result := make([]string, 0, len(elements))
 	seen := make(map[string]struct{}, len(elements))
 	for _, elem := range elements {
-		if elem.IsNull() || !elem.IsKnown() || !elem.Type().IsObjectType() {
-			return nil, fail("%s artifacts elements must be artifact(\"...\") objects", scope)
+		artName, err := decodeFallbackArtifactElement(elem, declared, hostSandbox, scope, seen)
+		if err != nil {
+			return nil, err
 		}
-		if !elem.Type().HasAttribute("kind") || !elem.Type().HasAttribute("name") {
-			return nil, fail("%s artifacts elements must be artifact(\"...\") objects", scope)
-		}
-		kindVal := elem.GetAttr("kind")
-		if kindVal.IsNull() || !kindVal.IsKnown() || !kindVal.Type().Equals(cty.String) || kindVal.AsString() != "artifact" {
-			return nil, fail("%s artifacts elements must have kind = \"artifact\"", scope)
-		}
-		nameVal := elem.GetAttr("name")
-		if nameVal.IsNull() || !nameVal.IsKnown() || !nameVal.Type().Equals(cty.String) {
-			return nil, fail("%s artifacts elements must have a known artifact name", scope)
-		}
-		artName := nameVal.AsString()
-		art, exists := declared[artName]
-		if !exists {
-			return nil, fail("%s references unknown artifact %q", scope, artName)
-		}
-		if !matchesDeclaredArtifact(elem, art, hostSandbox) {
-			return nil, fail("%s artifacts must reference local artifact(%q) declared in this worker", scope, artName)
-		}
-		if _, dup := seen[artName]; dup {
-			return nil, fail("%s artifacts contains duplicate reference %q", scope, artName)
-		}
-		seen[artName] = struct{}{}
 		result = append(result, artName)
 	}
 	return result, nil
+}
+
+func fallbackArtifactTraversals(attr *golden.HclAttribute) []hcl.Traversal {
+	traversals := attr.Expr.Variables()
+	if _, isLit := attr.Expr.(*hclsyntax.LiteralValueExpr); isLit && strings.TrimSpace(attr.ExprString()) != "" {
+		if reparsed, parseDiags := hclsyntax.ParseExpression([]byte(attr.ExprString()), "fallback-artifacts", hcl.InitialPos); !parseDiags.HasErrors() {
+			traversals = reparsed.Variables()
+		}
+	}
+	return traversals
+}
+
+func decodeFallbackArtifactElement(
+	elem cty.Value,
+	declared map[string]Artifact,
+	hostSandbox bool,
+	scope string,
+	seen map[string]struct{},
+) (string, error) {
+	if elem.IsNull() || !elem.IsKnown() || !elem.Type().IsObjectType() {
+		return "", fail("%s artifacts elements must be artifact(\"...\") objects", scope)
+	}
+	if !elem.Type().HasAttribute("kind") || !elem.Type().HasAttribute("name") {
+		return "", fail("%s artifacts elements must be artifact(\"...\") objects", scope)
+	}
+	kindVal := elem.GetAttr("kind")
+	if kindVal.IsNull() || !kindVal.IsKnown() || !kindVal.Type().Equals(cty.String) || kindVal.AsString() != "artifact" {
+		return "", fail("%s artifacts elements must have kind = \"artifact\"", scope)
+	}
+	nameVal := elem.GetAttr("name")
+	if nameVal.IsNull() || !nameVal.IsKnown() || !nameVal.Type().Equals(cty.String) {
+		return "", fail("%s artifacts elements must have a known artifact name", scope)
+	}
+	artName := nameVal.AsString()
+	art, exists := declared[artName]
+	if !exists {
+		return "", fail("%s references unknown artifact %q", scope, artName)
+	}
+	if !matchesDeclaredArtifact(elem, art, hostSandbox) {
+		return "", fail("%s artifacts must reference local artifact(%q) declared in this worker", scope, artName)
+	}
+	if _, dup := seen[artName]; dup {
+		return "", fail("%s artifacts contains duplicate reference %q", scope, artName)
+	}
+	seen[artName] = struct{}{}
+	return artName, nil
 }
 
 func matchesDeclaredArtifact(elem cty.Value, art Artifact, hostSandbox bool) bool {

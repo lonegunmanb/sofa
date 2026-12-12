@@ -1,0 +1,642 @@
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/session"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/artifact"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
+	"github.com/lonegunmanb/sofa/nib/provider"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+)
+
+func (r *WorkerRunner) executeWorkQCLoop(ctx context.Context, st *runState) (NodeOutcome, bool, error) {
+	for {
+		outcome, action, err := r.runWorkPhase(ctx, st)
+		switch action {
+		case loopReturn:
+			return outcome, true, err
+		case loopContinue:
+			continue
+		}
+		outcome, action, err = r.runGatekeeperPhase(ctx, st)
+		switch action {
+		case loopReturn:
+			return outcome, true, err
+		case loopContinue:
+			continue
+		}
+		outcome, action, err = r.runQCRoundPhase(ctx, st)
+		switch action {
+		case loopReturn:
+			return outcome, true, err
+		case loopContinue:
+			continue
+		}
+		return NodeOutcome{}, false, nil
+	}
+}
+
+func (r *WorkerRunner) runWorkPhase(ctx context.Context, st *runState) (NodeOutcome, loopAction, error) {
+	st.refreshBoard()
+	st.workAttempt++
+	params, err := st.buildWorkTurn()
+	if err != nil {
+		outcome, failErr := failedOutcome(err)
+		return outcome, loopReturn, failErr
+	}
+	workRes, workErr := r.runWorkAttempt(ctx, *params)
+	if workErr != nil {
+		return r.handleWorkAttemptError(ctx, st, workErr)
+	}
+	st.absorbWorkResult(workRes)
+	if outcome, terminal, specialErr := r.handleSpecialWorkOutcome(ctx, st, workRes); terminal {
+		return outcome, loopReturn, specialErr
+	}
+	if outcome, action, freezeErr := r.verifyWorkFreeze(ctx, st); action != loopNext {
+		return outcome, action, freezeErr
+	}
+	if outcome, action, artErr := r.validateWorkArtifacts(ctx, st); action != loopNext {
+		return outcome, action, artErr
+	}
+	if err := r.prepareQCWorkspaceForRound(ctx, st); err != nil {
+		outcome, failErr := failedOutcome(err)
+		return outcome, loopReturn, failErr
+	}
+	return NodeOutcome{}, loopNext, nil
+}
+
+func (r *WorkerRunner) handleWorkAttemptError(ctx context.Context, st *runState, workErr error) (NodeOutcome, loopAction, error) {
+	if rbErr := r.rollbackUnauthorizedState(ctx, st.nesting, st.roots.workspaceDir, st.req.Worker.WritablePaths, st.cfg.forbiddenPrefixes); rbErr != nil {
+		outcome, failErr := failedOutcome(rbErr)
+		return outcome, loopReturn, failErr
+	}
+	outcome, failErr := failedOutcome(workErr)
+	if errors.Is(workErr, session.ErrProtocolAttemptsExhausted) {
+		return outcome, loopReturn, nil
+	}
+	return outcome, loopReturn, failErr
+}
+
+func (s *runState) absorbWorkResult(workRes session.WorkResult) {
+	if workRes.SessionID != "" {
+		s.lastWorkSessionID = workRes.SessionID
+	}
+	if len(workRes.Diaries) > 0 {
+		d := workRes.Diaries[len(workRes.Diaries)-1]
+		s.lastDiary = &d
+	}
+	if len(workRes.Outcome.ResultJSON) > 0 {
+		s.resultJSON = append([]byte(nil), workRes.Outcome.ResultJSON...)
+	}
+}
+
+func (r *WorkerRunner) handleSpecialWorkOutcome(ctx context.Context, st *runState, workRes session.WorkResult) (NodeOutcome, bool, error) {
+	switch workRes.Outcome.Status {
+	case session.OutcomeWaitingHuman:
+		pauseDiary := pauseCheckpointDiary(st.lastDiary, workRes.Outcome.DecisionRequest, workRes.Outcome.PauseReason)
+		if _, ckptErr := st.saveCheckpoint(ctx, pauseDiary); ckptErr != nil {
+			outcome, failErr := failedOutcome(ckptErr)
+			return outcome, true, failErr
+		}
+		if err := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); err != nil {
+			outcome, failErr := failedOutcome(err)
+			return outcome, true, failErr
+		}
+		return NodeOutcome{
+			Status:          StatusWaitingHuman,
+			DecisionRequest: workRes.Outcome.DecisionRequest,
+			PauseReason:     workRes.Outcome.PauseReason,
+		}, true, nil
+
+	case session.OutcomePaused:
+		if err := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); err != nil {
+			outcome, failErr := failedOutcome(err)
+			return outcome, true, failErr
+		}
+		return NodeOutcome{Status: StatusPaused}, true, nil
+
+	case session.OutcomeAgentEscalated:
+		escName := ""
+		if workRes.Outcome.Escalation != nil {
+			escName = workRes.Outcome.Escalation.FallbackName
+		}
+		fb, found := findFallback(st.req.Worker.Fallbacks, "agent_escalated", escName)
+		if !found {
+			return NodeOutcome{Status: StatusFailed, FailureReason: "agent escalated without matching fallback"}, true, nil
+		}
+		if rbErr := r.rollbackUnauthorizedState(ctx, st.nesting, st.roots.workspaceDir, st.req.Worker.WritablePaths, st.cfg.forbiddenPrefixes); rbErr != nil {
+			outcome, failErr := failedOutcome(rbErr)
+			return outcome, true, failErr
+		}
+		escDiary := effectiveCheckpointDiary(st.lastDiary, "agent escalated to fallback "+fb.Name, "hand off to "+fb.Target)
+		if _, ckptErr := st.saveCheckpoint(ctx, escDiary); ckptErr != nil {
+			outcome, failErr := failedOutcome(ckptErr)
+			return outcome, true, failErr
+		}
+		fbArts, pubErr := r.publishFallbackArtifacts(ctx, st.artSvc, st.req.RunID, st.roots.artifactsDir, st.req.Worker.Artifacts, fb.Artifacts)
+		if pubErr != nil {
+			outcome, failErr := failedOutcome(pubErr)
+			return outcome, true, failErr
+		}
+		return NodeOutcome{
+			Status:            StatusFallbackTriggered,
+			FallbackName:      fb.Name,
+			FallbackTarget:    fb.Target,
+			FallbackReason:    "agent_escalated",
+			FallbackArtifacts: fbArts,
+		}, true, nil
+	}
+	return NodeOutcome{}, false, nil
+}
+
+func (r *WorkerRunner) verifyWorkFreeze(ctx context.Context, st *runState) (NodeOutcome, loopAction, error) {
+	if syncErr := st.nesting.SyncWorktree(ctx); syncErr != nil {
+		outcome, failErr := failedOutcome(syncErr)
+		return outcome, loopReturn, failErr
+	}
+	changed, err := r.deps.GitAdapter.StatusPaths(ctx, st.roots.workspaceDir)
+	if err != nil {
+		outcome, failErr := failedOutcome(err)
+		return outcome, loopReturn, failErr
+	}
+	unauth := git.FilterTrustedGitignore(
+		git.FindUnauthorizedPathsWithForbidden(changed, st.req.Worker.WritablePaths, st.cfg.forbiddenPrefixes),
+		st.roots.workspaceDir)
+	if len(unauth) == 0 {
+		return NodeOutcome{}, loopNext, nil
+	}
+	if rbErr := r.deps.GitAdapter.RevertPaths(ctx, st.roots.workspaceDir, unauth); rbErr != nil {
+		outcome, failErr := failedOutcome(rbErr)
+		return outcome, loopReturn, failErr
+	}
+	if resetErr := st.nesting.ResetToTrusted(ctx); resetErr != nil {
+		outcome, failErr := failedOutcome(resetErr)
+		return outcome, loopReturn, failErr
+	}
+	return NodeOutcome{
+		Status:        StatusFailed,
+		FailureReason: fmt.Sprintf("unauthorized paths detected after work freeze and reverted: %s", strings.Join(unauth, ", ")),
+	}, loopReturn, nil
+}
+
+func (r *WorkerRunner) validateWorkArtifacts(ctx context.Context, st *runState) (NodeOutcome, loopAction, error) {
+	if len(st.artifactDecls) == 0 {
+		return NodeOutcome{}, loopNext, nil
+	}
+	_, artIssues, artErr := artifact.Validate(st.roots.artifactsDir, st.artifactDecls)
+	if artErr != nil {
+		outcome, failErr := failedOutcome(artErr)
+		return outcome, loopReturn, failErr
+	}
+	if len(artIssues) == 0 {
+		return NodeOutcome{}, loopNext, nil
+	}
+	if st.artifactReworks < st.maxArtReworks {
+		st.artifactReworks++
+		st.reworkPrompt = formatArtifactIssuesPrompt(artIssues)
+		return NodeOutcome{}, loopContinue, nil
+	}
+	return NodeOutcome{Status: StatusFailed, FailureReason: formatArtifactIssuesPrompt(artIssues)}, loopReturn, nil
+}
+
+func (r *WorkerRunner) prepareQCWorkspaceForRound(ctx context.Context, st *runState) error {
+	st.hostQC = nil
+	qc := st.req.Worker.QC
+	if st.cfg.qcIsHost && qc != nil && (len(qc.Gatekeepers) > 0 || len(st.qcCriteria) > 0) {
+		hostQC, err := r.prepareHostQCWorkspace(ctx, st.roots.execRoot, sandboxruntime.NodeQCRole, st.roots.workspaceDir,
+			hostQCStateDirs{ArtifactsDir: st.roots.artifactsDir, ImportsDir: st.roots.importsDir}, st.qcRound+1)
+		if err != nil {
+			return err
+		}
+		st.hostQC = hostQC
+	}
+	st.qcWorkspaceDir = st.roots.workspaceDir
+	st.qcImportsDir = st.roots.importsDir
+	st.qcArtifactsDir = st.roots.artifactsDir
+	if st.hostQC != nil {
+		st.qcWorkspaceDir = st.hostQC.WorkspaceDir
+		st.qcImportsDir = st.hostQC.ImportsDir
+		st.qcArtifactsDir = st.hostQC.ArtifactsDir
+	}
+	if st.nodeContainer != nil {
+		st.qcWorkspaceDir = st.workWorkspaceDir
+		st.qcImportsDir = st.roots.importsDir
+		st.qcArtifactsDir = st.roots.artifactsDir
+	}
+	return nil
+}
+
+func (r *WorkerRunner) runGatekeeperPhase(ctx context.Context, st *runState) (NodeOutcome, loopAction, error) {
+	qc := st.req.Worker.QC
+	if qc == nil || len(qc.Gatekeepers) == 0 {
+		if tamperErr := st.hostQC.verifyIsolation(); tamperErr != nil {
+			outcome, failErr := failedOutcome(tamperErr)
+			return outcome, loopReturn, failErr
+		}
+		return NodeOutcome{}, loopNext, nil
+	}
+	st.gatekeeperAttempt++
+	st.emitGatekeeper(harnessruntime.EventGatekeeperStart, st.gatekeeperAttempt, fmt.Sprintf("running %d gatekeeper(s)", len(qc.Gatekeepers)))
+	results, gkFail, gkErr, phaseErr := r.executeGatekeepers(ctx, st)
+	if phaseErr != nil {
+		outcome, failErr := failedOutcome(phaseErr)
+		return outcome, loopReturn, failErr
+	}
+	return r.handleGatekeeperResult(ctx, st, results, gkFail, gkErr)
+}
+
+func (r *WorkerRunner) executeGatekeepers(ctx context.Context, st *runState) ([]sandboxruntime.GatekeeperRunResult, *sandboxruntime.GatekeeperFailure, error, error) {
+	var gkFail *sandboxruntime.GatekeeperFailure
+	var gkErr error
+	var roundResults []sandboxruntime.GatekeeperRunResult
+	for _, gatekeeper := range st.req.Worker.QC.Gatekeepers {
+		guard, guardErr := captureContainerQCGuard(st.nodeContainer, st.workWorkspaceDir,
+			hostQCStateDirs{ArtifactsDir: st.roots.artifactsDir, ImportsDir: st.roots.importsDir},
+			st.gatekeeperAttempt, qcWorkspaceRestorerFor(r.deps.GitAdapter))
+		if guardErr != nil {
+			return nil, nil, nil, guardErr
+		}
+		gkFail, gkErr = r.sandboxEngine().RunGatekeepers(ctx, sandboxruntime.GatekeeperRunSpec{
+			Sandbox:               st.cfg.qcSandbox,
+			HostWorkspaceDir:      st.qcWorkspaceDir,
+			BundleDir:             st.req.BundleDir,
+			ImportsDir:            st.qcImportsDir,
+			ArtifactsDir:          st.qcArtifactsDir,
+			HostOS:                st.cfg.hostOS,
+			NestingStorageVolume:  "",
+			ExistingContainerName: nodeContainerName(st.nodeContainer),
+			AllocatedDevices:      st.req.AllocatedDevices,
+			Results:               &roundResults,
+		}, []workerspec.GatekeeperConfig{gatekeeper})
+		if st.nodeContainer != nil {
+			r.reapNodeContainerProcesses(st.req)
+		}
+		if tamperErr := st.hostQC.verifyIsolation(); tamperErr != nil {
+			return nil, nil, nil, tamperErr
+		}
+		if tamperErr := guard.verify(); tamperErr != nil {
+			return nil, nil, nil, tamperErr
+		}
+		guard.restoreWorkspace(ctx, st.gatekeeperAttempt, qcWorkspaceWarnFunc(st.req))
+		if gkErr != nil || gkFail != nil {
+			break
+		}
+	}
+	return roundResults, gkFail, gkErr, nil
+}
+
+func (r *WorkerRunner) handleGatekeeperResult(ctx context.Context, st *runState, results []sandboxruntime.GatekeeperRunResult, gkFail *sandboxruntime.GatekeeperFailure, gkErr error) (NodeOutcome, loopAction, error) {
+	if gkErr != nil {
+		st.emitGatekeeper(harnessruntime.EventGatekeeperFailure, st.gatekeeperAttempt, gkErr.Error())
+		outcome, failErr := failedOutcome(gkErr)
+		return outcome, loopReturn, failErr
+	}
+	if gkFail == nil {
+		st.gatekeeperResults = results
+		st.emitGatekeeper(harnessruntime.EventGatekeeperResult, st.gatekeeperAttempt, "gatekeeper passed")
+		return NodeOutcome{}, loopNext, nil
+	}
+	st.emitGatekeeper(harnessruntime.EventGatekeeperFailure, st.gatekeeperAttempt, formatGatekeeperFailurePrompt(gkFail))
+	if st.gatekeeperReworks < st.maxGKReworks {
+		st.gatekeeperReworks++
+		st.reworkPrompt = formatGatekeeperFailurePrompt(gkFail)
+		return NodeOutcome{}, loopContinue, nil
+	}
+	if fb, found := findFallback(st.req.Worker.Fallbacks, "gatekeeper_exhausted", ""); found {
+		fbArts, pubErr := r.publishFallbackArtifacts(ctx, st.artSvc, st.req.RunID, st.roots.artifactsDir, st.req.Worker.Artifacts, fb.Artifacts)
+		if pubErr != nil {
+			outcome, failErr := failedOutcome(pubErr)
+			return outcome, loopReturn, failErr
+		}
+		return NodeOutcome{
+			Status:            StatusFallbackTriggered,
+			FallbackName:      fb.Name,
+			FallbackTarget:    fb.Target,
+			FallbackReason:    "gatekeeper_exhausted",
+			FallbackArtifacts: fbArts,
+		}, loopReturn, nil
+	}
+	return NodeOutcome{Status: StatusFailed, FailureReason: formatGatekeeperFailurePrompt(gkFail)}, loopReturn, nil
+}
+
+func (s *runState) emitGatekeeper(kind harnessruntime.EventKind, round int, text string) {
+	if s.req.OnEvent == nil {
+		return
+	}
+	s.req.OnEvent(harnessruntime.Event{
+		TimestampUnixNano: time.Now().UnixNano(),
+		Kind:              kind,
+		SessionRole:       "gatekeeper",
+		Round:             round,
+		Text:              text,
+	})
+}
+
+func (r *WorkerRunner) runQCRoundPhase(ctx context.Context, st *runState) (NodeOutcome, loopAction, error) {
+	if st.req.Worker.QC == nil || len(st.qcCriteria) == 0 {
+		return NodeOutcome{}, loopNext, nil
+	}
+	st.refreshBoard()
+	st.qcRound++
+	st.qcLedger.SetCurrentRound(st.qcRound)
+	promptOverride, err := r.buildFreshQCOverride(ctx, st)
+	if err != nil {
+		outcome, failErr := failedOutcome(err)
+		return outcome, loopReturn, failErr
+	}
+	containerQC, guardErr := captureContainerQCGuard(st.nodeContainer, st.workWorkspaceDir,
+		hostQCStateDirs{ArtifactsDir: st.roots.artifactsDir, ImportsDir: st.roots.importsDir},
+		st.qcRound, qcWorkspaceRestorerFor(r.deps.GitAdapter))
+	if guardErr != nil {
+		outcome, failErr := failedOutcome(guardErr)
+		return outcome, loopReturn, failErr
+	}
+	qcRes, qcErr := r.runQCRound(ctx, st.req, st.qcRoundParams(containerQC, promptOverride))
+	containerQC.restoreWorkspace(ctx, st.qcRound, qcWorkspaceWarnFunc(st.req))
+	if tamperErr := containerQC.verify(); tamperErr != nil {
+		_ = r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger)
+		outcome, failErr := failedOutcome(tamperErr)
+		return outcome, loopReturn, failErr
+	}
+	if snapErr := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); snapErr != nil {
+		outcome, failErr := failedOutcome(snapErr)
+		return outcome, loopReturn, failErr
+	}
+	if qcErr != nil {
+		outcome, failErr := failedOutcome(qcErr)
+		if errors.Is(qcErr, session.ErrProtocolAttemptsExhausted) {
+			return outcome, loopReturn, nil
+		}
+		return outcome, loopReturn, failErr
+	}
+	st.lastQCSessionID = qcRes.SessionID
+	if qcRes.Verdict.Decision != "revise" {
+		return NodeOutcome{}, loopNext, nil
+	}
+	return r.handleQCRevise(ctx, st, qcRes)
+}
+
+func (r *WorkerRunner) buildFreshQCOverride(ctx context.Context, st *runState) (string, error) {
+	if !st.forceFreshNextQC {
+		return "", nil
+	}
+	st.forceFreshNextQC = false
+	st.lastQCSessionID = ""
+	st.qcLedger.SupersedeAllOpenIssues(session.QCSupersededByArbitrationReason, st.qcRound)
+	if persistErr := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); persistErr != nil {
+		return "", persistErr
+	}
+	freshBase := strings.TrimSpace(st.baseSHA)
+	diff, headSHA, _, diffErr := r.captureWorkspaceDiff(ctx, st.qcWorkspaceDir, freshBase, arbitrationDiffLimitBytes)
+	if diffErr != nil {
+		return "", diffErr
+	}
+	return session.FormatFreshQCArbitrationNotice(session.FreshQCArbitrationInput{
+		SpecPrompt:        st.req.QCPrompt,
+		Criteria:          st.qcCriteria,
+		GatekeeperSummary: formatGatekeeperPassSummary(st.gatekeeperResults),
+		BaseSHA:           freshBase,
+		HeadSHA:           headSHA,
+		Diff:              diff,
+		MaxDiffBytes:      arbitrationDiffLimitBytes,
+		HumanDecision:     st.freshQCHumanDecision,
+		HumanPlan:         st.freshQCHumanPlan,
+	}), nil
+}
+
+func (s *runState) qcRoundParams(containerQC *containerQCWorkspace, promptOverride string) qcRoundParams {
+	return qcRoundParams{
+		Round:               s.qcRound,
+		BoardConversation:   s.boardConversation,
+		Req:                 s.req,
+		Criteria:            s.qcCriteria,
+		Ledger:              s.qcLedger,
+		Platform:            s.qcPlatform,
+		HostOS:              s.cfg.hostOS,
+		LookupEnv:           s.cfg.lookupEnv,
+		QCSandbox:           s.cfg.qcSandbox,
+		WorkHarness:         s.cfg.workHarness,
+		HasWorkProvider:     s.cfg.hasWorkProvider,
+		WorkProvider:        s.cfg.workProvider,
+		WorkRetry:           s.cfg.workRetry,
+		WorkspaceDir:        s.qcWorkspaceDir,
+		ImportsDir:          s.qcImportsDir,
+		ArtifactsDir:        s.qcArtifactsDir,
+		ToolsDir:            s.roots.qcToolsDir,
+		SessionStoreDir:     s.roots.qcStoreDir,
+		ExecRoot:            s.roots.execRoot,
+		HostQC:              s.hostQC,
+		ContainerQC:         containerQC,
+		ContainerToolsDir:   s.qcContainerToolsDir,
+		ContainerSkillsRoot: s.qcContainerSkillsRoot,
+		ToolIPCDir:          s.roots.qcToolIPCDir,
+		OnSessionConfig: func(cfg harnessruntime.SessionConfig) {
+			s.lastQCBase = cfg
+		},
+		OnPrepared: func(harness harnessspec.HarnessConfig, retry provider.RetryPolicy) {
+			s.lastQCHarness = harness
+			s.lastQCRetry = retry
+		},
+		PromptOverride: promptOverride,
+		OnSessionOpened: func(sessionID string, _ harnessruntime.Capabilities) {
+			if sessionID != "" {
+				s.lastQCSessionID = sessionID
+			}
+		},
+	}
+}
+
+func (r *WorkerRunner) handleQCRevise(ctx context.Context, st *runState, qcRes session.QCResult) (NodeOutcome, loopAction, error) {
+	if outcome, action, handled, err := r.maybeRunArbitration(ctx, st, qcRes); handled {
+		return outcome, action, err
+	}
+	if st.qcRound >= st.req.Worker.QC.MaxQCRounds {
+		return r.exhaustQC(ctx, st, qcRes)
+	}
+	if st.cfg.duo == nil && st.req.Worker.QC.MaxQCNegotiationRounds > 0 {
+		return r.runNegotiationRework(ctx, st)
+	}
+	st.reworkPrompt = formatQCRevisePrompt(qcRes.Verdict, qcRes.OpenIssues)
+	return NodeOutcome{}, loopContinue, nil
+}
+
+func (r *WorkerRunner) maybeRunArbitration(ctx context.Context, st *runState, qcRes session.QCResult) (NodeOutcome, loopAction, bool, error) {
+	duo := st.cfg.duo
+	if duo == nil || st.qcRound != duo.TriggerAfterRound || st.arbitrationExecuted {
+		return NodeOutcome{}, loopNext, false, nil
+	}
+	st.arbitrationExecuted = true
+	arbRes, arbErr := r.runDuoReviewArbitration(ctx, duoReviewArbitrationParams{
+		Req:               st.req,
+		Round:             st.qcRound,
+		Criteria:          st.qcCriteria,
+		Ledger:            st.qcLedger,
+		QCSummary:         qcRes.Verdict.Summary,
+		ResultJSON:        st.resultJSON,
+		GatekeeperResults: st.gatekeeperResults,
+		QCSandbox:         st.cfg.qcSandbox,
+		Platform:          st.qcPlatform,
+		HostOS:            st.cfg.hostOS,
+		LookupEnv:         st.cfg.lookupEnv,
+		HasWorkProvider:   st.cfg.hasWorkProvider,
+		WorkProvider:      st.cfg.workProvider,
+		ExecRoot:          st.roots.execRoot,
+		BaseSHA:           st.baseSHA,
+		WorkspaceDir:      st.qcWorkspaceDir,
+		ArtifactsDir:      st.qcArtifactsDir,
+		ImportsDir:        st.qcImportsDir,
+		NodeContainer:     st.nodeContainer,
+	})
+	if arbErr != nil {
+		outcome, failErr := failedOutcome(arbErr)
+		return outcome, loopReturn, true, failErr
+	}
+	switch arbRes.Outcome.Action {
+	case session.ArbitrationActionPassOverride:
+		st.qcLedger.MarkArbitrationExecuted(false)
+		if persistErr := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); persistErr != nil {
+			outcome, failErr := failedOutcome(persistErr)
+			return outcome, loopReturn, true, failErr
+		}
+		st.lastQCSessionID = ""
+		return NodeOutcome{}, loopNext, true, nil
+	case session.ArbitrationActionProceedE3:
+		st.qcLedger.MarkArbitrationExecuted(duo.FreshQCAfterArbitration)
+		if persistErr := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); persistErr != nil {
+			outcome, failErr := failedOutcome(persistErr)
+			return outcome, loopReturn, true, failErr
+		}
+		st.forceFreshNextQC = duo.FreshQCAfterArbitration
+		st.lastQCSessionID = ""
+		st.reworkPrompt = session.FormatArbitrationReworkPrompt(session.ArbitrationReworkPromptInput{
+			SpecPrompt:  st.req.QCPrompt,
+			Criteria:    st.qcCriteria,
+			UnmetIssues: qcRes.OpenIssues,
+			Expert1:     &arbRes.Expert1,
+			Expert2:     &arbRes.Expert2,
+		})
+		return NodeOutcome{}, loopContinue, true, nil
+	default:
+		outcome, err := r.pauseForArbitration(ctx, st, arbRes)
+		return outcome, loopReturn, true, err
+	}
+}
+
+func (r *WorkerRunner) pauseForArbitration(ctx context.Context, st *runState, arbRes *duoReviewArbitrationResult) (NodeOutcome, error) {
+	st.qcLedger.MarkArbitrationExecuted(false)
+	if persistErr := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); persistErr != nil {
+		outcome, failErr := failedOutcome(persistErr)
+		return outcome, failErr
+	}
+	pauseRec, ckptErr := st.saveCheckpoint(ctx, pauseCheckpointDiary(st.lastDiary, nil, arbRes.Outcome.Reason))
+	if ckptErr != nil {
+		outcome, failErr := failedOutcome(ckptErr)
+		return outcome, failErr
+	}
+	if arbRes.Payload != nil {
+		arbRes.Payload.CheckpointSeq = pauseRec.Seq
+		arbRes.Payload.FinalSHA = pauseRec.FinalSHA
+		arbRes.Payload.HasArtifacts = pauseRec.ArtifactsSnapshot != nil
+		if pauseRec.ArtifactsSnapshot != nil {
+			arbRes.Payload.ArtifactsSHA256 = pauseRec.ArtifactsSnapshot.SHA256
+		}
+	}
+	return NodeOutcome{
+		Status:              StatusWaitingHuman,
+		PauseReason:         arbRes.Outcome.Reason,
+		ArbitrationDecision: arbRes.Payload,
+	}, nil
+}
+
+func (r *WorkerRunner) runNegotiationRework(ctx context.Context, st *runState) (NodeOutcome, loopAction, error) {
+	st.refreshBoard()
+	directPass, negotiatedRework, negErr := runQCNegotiationLoop(ctx, qcNegotiationLoopConfig{
+		Ledger:       st.qcLedger,
+		Conversation: st.boardConversation,
+		MaxRounds:    st.req.Worker.QC.MaxQCNegotiationRounds,
+		WorkTurn: func(turnCtx context.Context, pendingIDs []string, round int, prompt string) (session.NegotiationResult, error) {
+			return r.runWorkNegotiationAttempt(turnCtx, workNegotiationParams{
+				Req:              st.req,
+				Sandbox:          st.cfg.workSandbox,
+				Harness:          st.cfg.workHarness,
+				MountLayout:      st.workLayout,
+				Platform:         st.workPlatform,
+				BaseSession:      st.lastWorkBase,
+				SessionID:        st.lastWorkSessionID,
+				Prompt:           prompt,
+				Ledger:           st.qcLedger,
+				PendingIssueIDs:  pendingIDs,
+				NegotiationRound: round,
+				RetryPolicy:      st.cfg.workRetry,
+			})
+		},
+		QCTurn: func(turnCtx context.Context, disputedIDs []string, round int, prompt string) (session.NegotiationResult, error) {
+			return r.runQCNegotiationAttempt(turnCtx, qcNegotiationParams{
+				Req:              st.req,
+				Sandbox:          st.cfg.qcSandbox,
+				Harness:          st.lastQCHarness,
+				Platform:         st.qcPlatform,
+				BaseSession:      st.lastQCBase,
+				SessionID:        st.lastQCSessionID,
+				Prompt:           prompt,
+				Ledger:           st.qcLedger,
+				DisputedIDs:      disputedIDs,
+				NegotiationRound: round,
+				QCRound:          st.qcRound,
+				WorkspaceDir:     st.qcWorkspaceDir,
+				ImportsDir:       st.qcImportsDir,
+				ArtifactsDir:     st.qcArtifactsDir,
+				ToolsDir:         st.roots.qcToolsDir,
+				SessionStoreDir:  st.roots.qcStoreDir,
+				ToolIPCDir:       st.roots.qcToolIPCDir,
+				HostQC:           st.hostQC,
+				RetryPolicy:      st.lastQCRetry,
+				HostOS:           st.cfg.hostOS,
+			})
+		},
+		Persist: func(persistCtx context.Context) error {
+			return r.persistQCLedger(persistCtx, st.req.Epoch, st.qcLedger)
+		},
+	})
+	if negErr != nil {
+		outcome, failErr := failedOutcome(negErr)
+		if errors.Is(negErr, errQCNegotiationExhausted) {
+			return outcome, loopReturn, nil
+		}
+		return outcome, loopReturn, failErr
+	}
+	if directPass {
+		return NodeOutcome{}, loopNext, nil
+	}
+	st.reworkPrompt = negotiatedRework
+	return NodeOutcome{}, loopContinue, nil
+}
+
+func (r *WorkerRunner) exhaustQC(ctx context.Context, st *runState, qcRes session.QCResult) (NodeOutcome, loopAction, error) {
+	if fb, found := findFallback(st.req.Worker.Fallbacks, "qc_exhausted", ""); found {
+		fbArts, pubErr := r.publishFallbackArtifacts(ctx, st.artSvc, st.req.RunID, st.roots.artifactsDir, st.req.Worker.Artifacts, fb.Artifacts)
+		if pubErr != nil {
+			outcome, failErr := failedOutcome(pubErr)
+			return outcome, loopReturn, failErr
+		}
+		return NodeOutcome{
+			Status:            StatusFallbackTriggered,
+			FallbackName:      fb.Name,
+			FallbackTarget:    fb.Target,
+			FallbackReason:    "qc_exhausted",
+			FallbackArtifacts: fbArts,
+		}, loopReturn, nil
+	}
+	return NodeOutcome{
+		Status:        StatusFailed,
+		FailureReason: fmt.Sprintf("qc exhausted after %d rounds: %s", st.qcRound, qcRes.Verdict.Summary),
+	}, loopReturn, nil
+}

@@ -102,42 +102,16 @@ func (m *Manager) SaveCheckpoint(
 	writablePaths []string,
 	diary session.DiaryInput,
 ) (CheckpointRecord, error) {
-	if err := checkContext(ctx); err != nil {
-		return CheckpointRecord{}, err
-	}
-	if epoch == 0 {
-		return CheckpointRecord{}, errors.New("checkpoint: epoch must be greater than 0")
-	}
-	if strings.TrimSpace(workspaceDir) == "" {
-		return CheckpointRecord{}, errors.New("checkpoint: workspace_dir is required")
-	}
-	if err := diary.Validate(); err != nil {
+	if err := validateSaveCheckpointInput(ctx, epoch, workspaceDir, diary); err != nil {
 		return CheckpointRecord{}, err
 	}
 
 	// Pre-check: never commit or record checkpoints with unauthorized workspace modifications or a
 	// workspace the pre-stage guard rejects. Both run before BeginCheckpoint, so a rejected
 	// workspace leaves zero PENDING checkpoint records behind.
-	changed, err := m.gitAdapter.StatusPaths(ctx, workspaceDir)
+	initialSHA, err := m.precheckCheckpoint(ctx, workspaceDir, writablePaths)
 	if err != nil {
-		return CheckpointRecord{}, fmt.Errorf("checkpoint pre-check status: %w", err)
-	}
-	if limiter, ok := m.gitAdapter.(git.WorkspaceLimiter); ok && limiter != nil {
-		if guardErr := limiter.ValidateWorkspaceLimits(ctx, workspaceDir); guardErr != nil {
-			return CheckpointRecord{}, guardErr
-		}
-	}
-	unauthorized := git.FilterTrustedGitignore(git.FindUnauthorizedPaths(changed, writablePaths), workspaceDir)
-	if len(unauthorized) > 0 {
-		return CheckpointRecord{}, fmt.Errorf("checkpoint blocked: unauthorized workspace paths outside writable_paths: %s", strings.Join(unauthorized, ", "))
-	}
-
-	initialSHA, err := m.gitAdapter.HeadSHA(ctx, workspaceDir)
-	if err != nil {
-		return CheckpointRecord{}, fmt.Errorf("checkpoint read HEAD sha: %w", err)
-	}
-	if !git.IsValidCommitSHA(initialSHA) {
-		return CheckpointRecord{}, fmt.Errorf("%w: %q", git.ErrInvalidBaseSHA, initialSHA)
+		return CheckpointRecord{}, err
 	}
 
 	ckptBranch := git.CheckpointBranchName(m.runID, m.nodeAddr, epoch)
@@ -153,45 +127,15 @@ func (m *Manager) SaveCheckpoint(
 
 	// Phase 2: Commit (if dirty) and push to e<epoch>, append new FinalSHA if changed, and snapshot /.sofa/artifacts.
 	commitMsg := formatCheckpointCommitMessage(m.runID, m.nodeAddr, epoch, seq, diary)
-	finalSHA, committed, err := m.gitAdapter.CommitAllAndPush(ctx, workspaceDir, m.repoURL, ckptBranch, commitMsg, m.auth)
+	finalSHA, artifactsSnap, err := m.commitAndSnapshotCheckpoint(
+		ctx, epoch, workspaceDir, artifactsDir, ckptBranch, initialSHA, seq, commitMsg,
+	)
 	if err != nil {
-		return CheckpointRecord{}, fmt.Errorf("checkpoint commit and push: %w", err)
-	}
-	if !git.IsValidCommitSHA(finalSHA) {
-		return CheckpointRecord{}, fmt.Errorf("checkpoint commit returned invalid sha %q", finalSHA)
-	}
-
-	if committed && finalSHA != initialSHA {
-		if err := m.stateStore.AppendFinalSHA(ctx, epoch, seq, finalSHA); err != nil {
-			return CheckpointRecord{}, err
-		}
-	}
-
-	var artifactsSnap *blob.ObjectMeta
-	if strings.TrimSpace(artifactsDir) != "" {
-		ckptBlobKey := m.checkpointBlobKey(seq, epoch)
-		artifactsSnap, err = m.snapshots.Save(ctx, ckptBlobKey, artifactsDir)
-		if err != nil {
-			return CheckpointRecord{}, fmt.Errorf("checkpoint snapshot artifacts: %w", err)
-		}
+		return CheckpointRecord{}, err
 	}
 
 	// Phase 3: Three-way alignment verification (Git remote branch + BlobStore + epoch fence).
-	_, contains, err := m.gitAdapter.BranchContainsSHA(ctx, m.repoURL, ckptBranch, finalSHA, m.auth)
-	if err != nil {
-		return CheckpointRecord{}, fmt.Errorf("checkpoint verify remote branch: %w", err)
-	}
-	if !contains {
-		return CheckpointRecord{}, fmt.Errorf("checkpoint alignment failed: remote branch %q does not contain sha %s", ckptBranch, finalSHA)
-	}
-
-	if artifactsSnap != nil {
-		if err := m.verifyArtifactBlob(ctx, artifactsSnap.Key, artifactsSnap.SHA256); err != nil {
-			return CheckpointRecord{}, fmt.Errorf("checkpoint verify artifact blob %q: %w", artifactsSnap.Key, err)
-		}
-	}
-
-	if err := m.stateStore.CompleteCheckpoint(ctx, epoch, seq, finalSHA, artifactsSnap); err != nil {
+	if err := m.verifyAndCompleteCheckpoint(ctx, epoch, seq, ckptBranch, finalSHA, artifactsSnap); err != nil {
 		return CheckpointRecord{}, err
 	}
 
@@ -207,6 +151,96 @@ func (m *Manager) SaveCheckpoint(
 	}, nil
 }
 
+func validateSaveCheckpointInput(ctx context.Context, epoch uint64, workspaceDir string, diary session.DiaryInput) error {
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	if epoch == 0 {
+		return errors.New("checkpoint: epoch must be greater than 0")
+	}
+	if strings.TrimSpace(workspaceDir) == "" {
+		return errors.New("checkpoint: workspace_dir is required")
+	}
+	return diary.Validate()
+}
+
+func (m *Manager) precheckCheckpoint(ctx context.Context, workspaceDir string, writablePaths []string) (string, error) {
+	changed, err := m.gitAdapter.StatusPaths(ctx, workspaceDir)
+	if err != nil {
+		return "", fmt.Errorf("checkpoint pre-check status: %w", err)
+	}
+	if limiter, ok := m.gitAdapter.(git.WorkspaceLimiter); ok && limiter != nil {
+		if guardErr := limiter.ValidateWorkspaceLimits(ctx, workspaceDir); guardErr != nil {
+			return "", guardErr
+		}
+	}
+	unauthorized := git.FilterTrustedGitignore(git.FindUnauthorizedPaths(changed, writablePaths), workspaceDir)
+	if len(unauthorized) > 0 {
+		return "", fmt.Errorf("checkpoint blocked: unauthorized workspace paths outside writable_paths: %s", strings.Join(unauthorized, ", "))
+	}
+
+	initialSHA, err := m.gitAdapter.HeadSHA(ctx, workspaceDir)
+	if err != nil {
+		return "", fmt.Errorf("checkpoint read HEAD sha: %w", err)
+	}
+	if !git.IsValidCommitSHA(initialSHA) {
+		return "", fmt.Errorf("%w: %q", git.ErrInvalidBaseSHA, initialSHA)
+	}
+	return initialSHA, nil
+}
+
+func (m *Manager) commitAndSnapshotCheckpoint(
+	ctx context.Context,
+	epoch uint64,
+	workspaceDir, artifactsDir, ckptBranch, initialSHA string,
+	seq uint64,
+	commitMsg string,
+) (string, *blob.ObjectMeta, error) {
+	finalSHA, committed, err := m.gitAdapter.CommitAllAndPush(ctx, workspaceDir, m.repoURL, ckptBranch, commitMsg, m.auth)
+	if err != nil {
+		return "", nil, fmt.Errorf("checkpoint commit and push: %w", err)
+	}
+	if !git.IsValidCommitSHA(finalSHA) {
+		return "", nil, fmt.Errorf("checkpoint commit returned invalid sha %q", finalSHA)
+	}
+	if committed && finalSHA != initialSHA {
+		if err := m.stateStore.AppendFinalSHA(ctx, epoch, seq, finalSHA); err != nil {
+			return "", nil, err
+		}
+	}
+
+	var artifactsSnap *blob.ObjectMeta
+	if strings.TrimSpace(artifactsDir) != "" {
+		ckptBlobKey := m.checkpointBlobKey(seq, epoch)
+		artifactsSnap, err = m.snapshots.Save(ctx, ckptBlobKey, artifactsDir)
+		if err != nil {
+			return "", nil, fmt.Errorf("checkpoint snapshot artifacts: %w", err)
+		}
+	}
+	return finalSHA, artifactsSnap, nil
+}
+
+func (m *Manager) verifyAndCompleteCheckpoint(
+	ctx context.Context,
+	epoch, seq uint64,
+	ckptBranch, finalSHA string,
+	artifactsSnap *blob.ObjectMeta,
+) error {
+	_, contains, err := m.gitAdapter.BranchContainsSHA(ctx, m.repoURL, ckptBranch, finalSHA, m.auth)
+	if err != nil {
+		return fmt.Errorf("checkpoint verify remote branch: %w", err)
+	}
+	if !contains {
+		return fmt.Errorf("checkpoint alignment failed: remote branch %q does not contain sha %s", ckptBranch, finalSHA)
+	}
+	if artifactsSnap != nil {
+		if err := m.verifyArtifactBlob(ctx, artifactsSnap.Key, artifactsSnap.SHA256); err != nil {
+			return fmt.Errorf("checkpoint verify artifact blob %q: %w", artifactsSnap.Key, err)
+		}
+	}
+	return m.stateStore.CompleteCheckpoint(ctx, epoch, seq, finalSHA, artifactsSnap)
+}
+
 // RecoverLatestAligned scans checkpoints newest-to-oldest, discards incomplete or unaligned candidates,
 // registers the new epoch branch from the aligned FinalSHA, checks out workspace code, restores
 // /.sofa/artifacts, and returns chronological diary history up to the aligned checkpoint.
@@ -216,14 +250,8 @@ func (m *Manager) RecoverLatestAligned(
 	destWorkspaceDir string,
 	destArtifactsDir string,
 ) (RecoveryResult, error) {
-	if err := checkContext(ctx); err != nil {
+	if err := validateRecoveryInput(ctx, newEpoch, destWorkspaceDir); err != nil {
 		return RecoveryResult{}, err
-	}
-	if newEpoch == 0 {
-		return RecoveryResult{}, errors.New("checkpoint: new_epoch must be greater than 0")
-	}
-	if strings.TrimSpace(destWorkspaceDir) == "" {
-		return RecoveryResult{}, errors.New("checkpoint: dest_workspace_dir is required")
 	}
 
 	records, err := m.stateStore.ListCheckpoints(ctx)
@@ -233,75 +261,120 @@ func (m *Manager) RecoverLatestAligned(
 	if len(records) == 0 {
 		return RecoveryResult{}, ErrNoAlignedCheckpoint
 	}
+	ordered := recordsNewestFirst(records)
 
+	for _, rec := range ordered {
+		result, found, err := m.recoverAlignedRecord(ctx, rec, ordered, newEpoch, destWorkspaceDir, destArtifactsDir)
+		if err != nil {
+			return RecoveryResult{}, err
+		}
+		if found {
+			return result, nil
+		}
+	}
+
+	return RecoveryResult{}, ErrNoAlignedCheckpoint
+}
+
+func validateRecoveryInput(ctx context.Context, newEpoch uint64, destWorkspaceDir string) error {
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	if newEpoch == 0 {
+		return errors.New("checkpoint: new_epoch must be greater than 0")
+	}
+	if strings.TrimSpace(destWorkspaceDir) == "" {
+		return errors.New("checkpoint: dest_workspace_dir is required")
+	}
+	return nil
+}
+
+func recordsNewestFirst(records []CheckpointRecord) []CheckpointRecord {
 	// Ensure descending Seq order regardless of custom NodeStateStore implementation.
 	ordered := cloneRecordSlice(records)
 	sort.Slice(ordered, func(i, j int) bool {
 		return ordered[i].Seq > ordered[j].Seq
 	})
+	return ordered
+}
 
-	for _, rec := range ordered {
-		if rec.Status != StatusComplete || !git.IsValidCommitSHA(rec.FinalSHA) {
-			continue
-		}
-
-		_, contains, err := m.gitAdapter.BranchContainsSHA(ctx, m.repoURL, rec.Branch, rec.FinalSHA, m.auth)
-		if err != nil {
-			return RecoveryResult{}, fmt.Errorf("recovery verify remote branch %q: %w", rec.Branch, err)
-		}
-		if !contains {
-			continue
-		}
-
-		if rec.ArtifactsSnapshot != nil {
-			readErr := m.verifyArtifactBlob(ctx, rec.ArtifactsSnapshot.Key, rec.ArtifactsSnapshot.SHA256)
-			if errors.Is(readErr, blob.ErrNotFound) || errors.Is(readErr, blob.ErrDigestMismatch) {
-				// A missing or corrupted snapshot is a fallback signal, never a license to restore
-				// the wrong tree. Unauthorized keys and transport failures stay hard errors.
-				continue
-			}
-			if readErr != nil {
-				return RecoveryResult{}, fmt.Errorf("recovery read artifact blob %q: %w", rec.ArtifactsSnapshot.Key, readErr)
-			}
-		}
-
-		newBranch := git.CheckpointBranchName(m.runID, m.nodeAddr, newEpoch)
-		if err := m.fenceRecoveryBranch(ctx, newEpoch, rec, newBranch); err != nil {
-			return RecoveryResult{}, err
-		}
-
-		if err := m.gitAdapter.PrepareWorkspace(ctx, m.repoURL, rec.Branch, rec.FinalSHA, destWorkspaceDir, m.auth); err != nil {
-			return RecoveryResult{}, fmt.Errorf("recovery prepare workspace: %w", err)
-		}
-
-		if rec.ArtifactsSnapshot != nil {
-			if strings.TrimSpace(destArtifactsDir) == "" {
-				return RecoveryResult{}, errors.New("checkpoint: dest_artifacts_dir is required to restore snapshot")
-			}
-			if err := m.snapshots.Restore(ctx, *rec.ArtifactsSnapshot, destArtifactsDir); err != nil {
-				return RecoveryResult{}, fmt.Errorf("recovery restore artifacts: %w", err)
-			}
-		}
-
-		var chronological []CheckpointRecord
-		for _, cand := range ordered {
-			if cand.Seq <= rec.Seq && cand.Status == StatusComplete {
-				chronological = append(chronological, cand.Clone())
-			}
-		}
-		sort.Slice(chronological, func(i, j int) bool {
-			return chronological[i].Seq < chronological[j].Seq
-		})
-
-		return RecoveryResult{
-			Record:               rec.Clone(),
-			NewCheckpointBranch:  newBranch,
-			ChronologicalDiaries: chronological,
-			DiaryPromptContext:   FormatDiaryPromptContext(chronological),
-		}, nil
+// recoverAlignedRecord attempts one candidate. found=false means the candidate is incomplete or
+// unaligned and the caller should fall back to the next older record.
+func (m *Manager) recoverAlignedRecord(
+	ctx context.Context,
+	rec CheckpointRecord,
+	ordered []CheckpointRecord,
+	newEpoch uint64,
+	destWorkspaceDir, destArtifactsDir string,
+) (RecoveryResult, bool, error) {
+	if rec.Status != StatusComplete || !git.IsValidCommitSHA(rec.FinalSHA) {
+		return RecoveryResult{}, false, nil
 	}
 
-	return RecoveryResult{}, ErrNoAlignedCheckpoint
+	_, contains, err := m.gitAdapter.BranchContainsSHA(ctx, m.repoURL, rec.Branch, rec.FinalSHA, m.auth)
+	if err != nil {
+		return RecoveryResult{}, false, fmt.Errorf("recovery verify remote branch %q: %w", rec.Branch, err)
+	}
+	if !contains {
+		return RecoveryResult{}, false, nil
+	}
+
+	if rec.ArtifactsSnapshot != nil {
+		readErr := m.verifyArtifactBlob(ctx, rec.ArtifactsSnapshot.Key, rec.ArtifactsSnapshot.SHA256)
+		if errors.Is(readErr, blob.ErrNotFound) || errors.Is(readErr, blob.ErrDigestMismatch) {
+			// A missing or corrupted snapshot is a fallback signal, never a license to restore
+			// the wrong tree. Unauthorized keys and transport failures stay hard errors.
+			return RecoveryResult{}, false, nil
+		}
+		if readErr != nil {
+			return RecoveryResult{}, false, fmt.Errorf("recovery read artifact blob %q: %w", rec.ArtifactsSnapshot.Key, readErr)
+		}
+	}
+
+	newBranch := git.CheckpointBranchName(m.runID, m.nodeAddr, newEpoch)
+	if err := m.fenceRecoveryBranch(ctx, newEpoch, rec, newBranch); err != nil {
+		return RecoveryResult{}, false, err
+	}
+	if err := m.gitAdapter.PrepareWorkspace(ctx, m.repoURL, rec.Branch, rec.FinalSHA, destWorkspaceDir, m.auth); err != nil {
+		return RecoveryResult{}, false, fmt.Errorf("recovery prepare workspace: %w", err)
+	}
+	if err := m.restoreRecoveredArtifacts(ctx, rec, destArtifactsDir); err != nil {
+		return RecoveryResult{}, false, err
+	}
+
+	chronological := chronologicalThrough(ordered, rec.Seq)
+	return RecoveryResult{
+		Record:               rec.Clone(),
+		NewCheckpointBranch:  newBranch,
+		ChronologicalDiaries: chronological,
+		DiaryPromptContext:   FormatDiaryPromptContext(chronological),
+	}, true, nil
+}
+
+func (m *Manager) restoreRecoveredArtifacts(ctx context.Context, rec CheckpointRecord, destArtifactsDir string) error {
+	if rec.ArtifactsSnapshot == nil {
+		return nil
+	}
+	if strings.TrimSpace(destArtifactsDir) == "" {
+		return errors.New("checkpoint: dest_artifacts_dir is required to restore snapshot")
+	}
+	if err := m.snapshots.Restore(ctx, *rec.ArtifactsSnapshot, destArtifactsDir); err != nil {
+		return fmt.Errorf("recovery restore artifacts: %w", err)
+	}
+	return nil
+}
+
+func chronologicalThrough(ordered []CheckpointRecord, maxSeq uint64) []CheckpointRecord {
+	var chronological []CheckpointRecord
+	for _, cand := range ordered {
+		if cand.Seq <= maxSeq && cand.Status == StatusComplete {
+			chronological = append(chronological, cand.Clone())
+		}
+	}
+	sort.Slice(chronological, func(i, j int) bool {
+		return chronological[i].Seq < chronological[j].Seq
+	})
+	return chronological
 }
 
 // RecoverCheckpointExact restores one specific complete checkpoint record and never falls back to
@@ -313,35 +386,17 @@ func (m *Manager) RecoverCheckpointExact(
 	destWorkspaceDir string,
 	destArtifactsDir string,
 ) (RecoveryResult, error) {
-	if err := checkContext(ctx); err != nil {
+	if err := validateRecoverCheckpointExactInput(ctx, newEpoch, seq, destWorkspaceDir); err != nil {
 		return RecoveryResult{}, err
-	}
-	if newEpoch == 0 {
-		return RecoveryResult{}, errors.New("checkpoint: new_epoch must be greater than 0")
-	}
-	if seq == 0 {
-		return RecoveryResult{}, errors.New("checkpoint: seq must be greater than 0")
-	}
-	if strings.TrimSpace(destWorkspaceDir) == "" {
-		return RecoveryResult{}, errors.New("checkpoint: dest_workspace_dir is required")
 	}
 
 	records, err := m.stateStore.ListCheckpoints(ctx)
 	if err != nil {
 		return RecoveryResult{}, err
 	}
-	var rec *CheckpointRecord
-	for i := range records {
-		if records[i].Seq == seq {
-			rec = &records[i]
-			break
-		}
-	}
-	if rec == nil {
-		return RecoveryResult{}, fmt.Errorf("checkpoint: exact record seq %d not found", seq)
-	}
-	if rec.Status != StatusComplete || !git.IsValidCommitSHA(rec.FinalSHA) {
-		return RecoveryResult{}, fmt.Errorf("checkpoint: exact record seq %d is not complete (status %s, final_sha %q)", seq, rec.Status, rec.FinalSHA)
+	rec, err := findCheckpointRecord(records, seq)
+	if err != nil {
+		return RecoveryResult{}, err
 	}
 
 	_, contains, err := m.gitAdapter.BranchContainsSHA(ctx, m.repoURL, rec.Branch, rec.FinalSHA, m.auth)
@@ -353,39 +408,19 @@ func (m *Manager) RecoverCheckpointExact(
 	}
 
 	newBranch := git.CheckpointBranchName(m.runID, m.nodeAddr, newEpoch)
-	if err := m.fenceRecoveryBranch(ctx, newEpoch, *rec, newBranch); err != nil {
+	if err := m.fenceRecoveryBranch(ctx, newEpoch, rec, newBranch); err != nil {
 		return RecoveryResult{}, err
 	}
-
 	if err := m.gitAdapter.PrepareWorkspace(ctx, m.repoURL, rec.Branch, rec.FinalSHA, destWorkspaceDir, m.auth); err != nil {
 		return RecoveryResult{}, fmt.Errorf("recovery prepare exact workspace: %w", err)
 	}
-
-	if rec.ArtifactsSnapshot != nil {
-		if strings.TrimSpace(destArtifactsDir) == "" {
-			return RecoveryResult{}, errors.New("checkpoint: dest_artifacts_dir is required to restore snapshot")
-		}
-		if err := resetStagingDir(destArtifactsDir); err != nil {
-			return RecoveryResult{}, err
-		}
-		if err := m.snapshots.Restore(ctx, *rec.ArtifactsSnapshot, destArtifactsDir); err != nil {
-			return RecoveryResult{}, fmt.Errorf("recovery restore exact artifacts: %w", err)
-		}
-	} else if strings.TrimSpace(destArtifactsDir) != "" {
-		// HasArtifacts=false must not leak a stale staging tree into the approved publication.
-		if err := resetStagingDir(destArtifactsDir); err != nil {
-			return RecoveryResult{}, err
-		}
+	if err := restoreExactArtifacts(ctx, m.snapshots, rec, destArtifactsDir); err != nil {
+		return RecoveryResult{}, err
 	}
 
 	ordered := cloneRecordSlice(records)
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Seq < ordered[j].Seq })
-	var chronological []CheckpointRecord
-	for _, cand := range ordered {
-		if cand.Seq <= rec.Seq && cand.Status == StatusComplete {
-			chronological = append(chronological, cand.Clone())
-		}
-	}
+	chronological := chronologicalThrough(ordered, rec.Seq)
 
 	return RecoveryResult{
 		Record:               rec.Clone(),
@@ -393,6 +428,63 @@ func (m *Manager) RecoverCheckpointExact(
 		ChronologicalDiaries: chronological,
 		DiaryPromptContext:   FormatDiaryPromptContext(chronological),
 	}, nil
+}
+
+func validateRecoverCheckpointExactInput(ctx context.Context, newEpoch, seq uint64, destWorkspaceDir string) error {
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	if newEpoch == 0 {
+		return errors.New("checkpoint: new_epoch must be greater than 0")
+	}
+	if seq == 0 {
+		return errors.New("checkpoint: seq must be greater than 0")
+	}
+	if strings.TrimSpace(destWorkspaceDir) == "" {
+		return errors.New("checkpoint: dest_workspace_dir is required")
+	}
+	return nil
+}
+
+func findCheckpointRecord(records []CheckpointRecord, seq uint64) (CheckpointRecord, error) {
+	for i := range records {
+		if records[i].Seq != seq {
+			continue
+		}
+		rec := records[i]
+		if rec.Status != StatusComplete || !git.IsValidCommitSHA(rec.FinalSHA) {
+			return CheckpointRecord{}, fmt.Errorf("checkpoint: exact record seq %d is not complete (status %s, final_sha %q)", seq, rec.Status, rec.FinalSHA)
+		}
+		return rec, nil
+	}
+	return CheckpointRecord{}, fmt.Errorf("checkpoint: exact record seq %d not found", seq)
+}
+
+func restoreExactArtifacts(
+	ctx context.Context,
+	snapshots *nibcheckpoint.SnapshotStore,
+	rec CheckpointRecord,
+	destArtifactsDir string,
+) error {
+	if rec.ArtifactsSnapshot != nil {
+		if strings.TrimSpace(destArtifactsDir) == "" {
+			return errors.New("checkpoint: dest_artifacts_dir is required to restore snapshot")
+		}
+		if err := resetStagingDir(destArtifactsDir); err != nil {
+			return err
+		}
+		if err := snapshots.Restore(ctx, *rec.ArtifactsSnapshot, destArtifactsDir); err != nil {
+			return fmt.Errorf("recovery restore exact artifacts: %w", err)
+		}
+		return nil
+	}
+	if strings.TrimSpace(destArtifactsDir) != "" {
+		// HasArtifacts=false must not leak a stale staging tree into the approved publication.
+		if err := resetStagingDir(destArtifactsDir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // resetStagingDir clears and recreates a local artifact staging directory.

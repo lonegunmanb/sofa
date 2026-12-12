@@ -187,11 +187,8 @@ func writeAnonymousBlock(
 	if unmarked == cty.NilVal || unmarked.IsNull() {
 		return nil
 	}
-	if !unmarked.IsKnown() || !unmarked.Type().IsObjectType() {
-		if label != nil {
-			return fail("%s %q must be a fully known object", blockType, *label)
-		}
-		return fail("%s must be a fully known object", blockType)
+	if err := validateAnonymousBlockValue(unmarked, blockType, label); err != nil {
+		return err
 	}
 	if label != nil {
 		fmt.Fprintf(sb, "%s%s %q {\n", indent, blockType, *label)
@@ -199,6 +196,33 @@ func writeAnonymousBlock(
 		fmt.Fprintf(sb, "%s%s {\n", indent, blockType)
 	}
 	inner := indent + "  "
+	if err := writeAnonymousBlockAttributes(sb, inner, blockType, unmarked, binder, label); err != nil {
+		return err
+	}
+	if err := writeAnonymousNestedBlocks(sb, inner, nested, binder); err != nil {
+		return err
+	}
+	fmt.Fprintf(sb, "%s}\n", indent)
+	return nil
+}
+
+func validateAnonymousBlockValue(unmarked cty.Value, blockType string, label *string) error {
+	if !unmarked.IsKnown() || !unmarked.Type().IsObjectType() {
+		if label != nil {
+			return fail("%s %q must be a fully known object", blockType, *label)
+		}
+		return fail("%s must be a fully known object", blockType)
+	}
+	return nil
+}
+
+func writeAnonymousBlockAttributes(
+	sb *strings.Builder,
+	inner, blockType string,
+	unmarked cty.Value,
+	binder *workerObjectBinder,
+	label *string,
+) error {
 	for _, key := range sortedValueKeys(unmarked.AsValueMap()) {
 		if key == "name" && label != nil {
 			continue
@@ -216,21 +240,30 @@ func writeAnonymousBlock(
 		}
 		fmt.Fprintf(sb, "%s%s = %s\n", inner, key, binder.bind(attrVal))
 	}
-	if len(nested) > 0 {
-		for _, key := range sortedValueKeys(nested[0]) {
-			switch key {
-			case "gatekeepers":
-				if err := writeObjectListBlocks(sb, inner, "gatekeeper", nested[0][key], binder); err != nil {
-					return err
-				}
-			case "retry":
-				if err := writeAnonymousBlock(sb, inner, "retry", nested[0][key], binder, nil); err != nil {
-					return err
-				}
+	return nil
+}
+
+func writeAnonymousNestedBlocks(
+	sb *strings.Builder,
+	inner string,
+	nested []map[string]cty.Value,
+	binder *workerObjectBinder,
+) error {
+	if len(nested) == 0 {
+		return nil
+	}
+	for _, key := range sortedValueKeys(nested[0]) {
+		switch key {
+		case "gatekeepers":
+			if err := writeObjectListBlocks(sb, inner, "gatekeeper", nested[0][key], binder); err != nil {
+				return err
+			}
+		case "retry":
+			if err := writeAnonymousBlock(sb, inner, "retry", nested[0][key], binder, nil); err != nil {
+				return err
 			}
 		}
 	}
-	fmt.Fprintf(sb, "%s}\n", indent)
 	return nil
 }
 

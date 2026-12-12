@@ -79,80 +79,109 @@ func (a *CLIAdapter) buildAuthEnv(auth AuthConfig) ([]string, []string, func(), 
 
 	env := sanitizedGitBaseEnv(os.Environ())
 	env = append(env, "GIT_TERMINAL_PROMPT=0")
-
-	var secrets []string
-	cleanup := noop
 	lookup := a.lookupEnvFunc()
 
-	if auth.TokenRef != nil {
-		refName := strings.TrimSpace(*auth.TokenRef)
-		if refName == "" {
-			return nil, nil, noop, errors.New("token_ref environment variable name must not be empty")
-		}
-		token, ok := lookup(refName)
-		if !ok || strings.TrimSpace(token) == "" {
-			return nil, nil, noop, fmt.Errorf("git token environment variable %q is not set or empty", refName)
-		}
-		basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
-		header := "Authorization: Basic " + basic
-		secrets = append(secrets, token, basic, header)
-		env = append(env,
-			"GIT_CONFIG_COUNT=1",
-			"GIT_CONFIG_KEY_0=http.extraHeader",
-			"GIT_CONFIG_VALUE_0="+header,
-		)
+	tokenEnv, secrets, err := gitTokenEnv(auth.TokenRef, lookup)
+	if err != nil {
+		return nil, nil, noop, err
 	}
+	env = append(env, tokenEnv...)
 
-	if auth.SSHKeyRef != nil {
-		refName := strings.TrimSpace(*auth.SSHKeyRef)
-		if refName == "" {
-			return nil, nil, noop, errors.New("ssh_key_ref environment variable name must not be empty")
-		}
-		val, ok := lookup(refName)
-		if !ok || strings.TrimSpace(val) == "" {
-			return nil, nil, noop, fmt.Errorf("git ssh key environment variable %q is not set or empty", refName)
-		}
-
-		keyPath := strings.TrimSpace(val)
-		if strings.HasPrefix(keyPath, "-----BEGIN") {
-			secrets = append(secrets, val, keyPath)
-			tmpDir, err := os.MkdirTemp("", "sofa-ssh-*")
-			if err != nil {
-				return nil, nil, noop, fmt.Errorf("create temp ssh key directory: %w", err)
-			}
-			keyFilePath := filepath.Join(tmpDir, "id_key")
-			f, err := os.OpenFile(keyFilePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-			if err != nil {
-				_ = os.RemoveAll(tmpDir)
-				return nil, nil, noop, fmt.Errorf("create temp ssh key file: %w", err)
-			}
-			content := val
-			if !strings.HasSuffix(content, "\n") {
-				content += "\n"
-			}
-			_, writeErr := f.WriteString(content)
-			closeErr := f.Close()
-			if err := errors.Join(writeErr, closeErr); err != nil {
-				_ = os.RemoveAll(tmpDir)
-				return nil, nil, noop, fmt.Errorf("write temp ssh key file: %w", err)
-			}
-			if err := restrictPrivateKeyFile(keyFilePath); err != nil {
-				_ = os.RemoveAll(tmpDir)
-				return nil, nil, noop, fmt.Errorf("restrict temp ssh key permissions: %w", err)
-			}
-			keyPath = keyFilePath
-			cleanup = func() {
-				_ = os.Remove(keyFilePath)
-				_ = os.RemoveAll(tmpDir)
-			}
-		}
-
-		slashKeyPath := strings.ReplaceAll(filepath.ToSlash(keyPath), `"`, `\"`)
-		sshCmd := fmt.Sprintf(`ssh -i "%s" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new`, slashKeyPath)
-		env = append(env, "GIT_SSH_COMMAND="+sshCmd)
+	sshEnv, sshSecrets, cleanup, err := gitSSHEnv(auth.SSHKeyRef, lookup)
+	if err != nil {
+		return nil, nil, noop, err
 	}
-
+	secrets = append(secrets, sshSecrets...)
+	env = append(env, sshEnv...)
 	return env, secrets, cleanup, nil
+}
+
+func gitTokenEnv(tokenRef *string, lookup func(string) (string, bool)) ([]string, []string, error) {
+	if tokenRef == nil {
+		return nil, nil, nil
+	}
+	refName := strings.TrimSpace(*tokenRef)
+	if refName == "" {
+		return nil, nil, errors.New("token_ref environment variable name must not be empty")
+	}
+	token, ok := lookup(refName)
+	if !ok || strings.TrimSpace(token) == "" {
+		return nil, nil, fmt.Errorf("git token environment variable %q is not set or empty", refName)
+	}
+	basic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+	header := "Authorization: Basic " + basic
+	secrets := []string{token, basic, header}
+	env := []string{
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=http.extraHeader",
+		"GIT_CONFIG_VALUE_0=" + header,
+	}
+	return env, secrets, nil
+}
+
+func gitSSHEnv(sshKeyRef *string, lookup func(string) (string, bool)) ([]string, []string, func(), error) {
+	noop := func() {}
+	if sshKeyRef == nil {
+		return nil, nil, noop, nil
+	}
+	refName := strings.TrimSpace(*sshKeyRef)
+	if refName == "" {
+		return nil, nil, noop, errors.New("ssh_key_ref environment variable name must not be empty")
+	}
+	val, ok := lookup(refName)
+	if !ok || strings.TrimSpace(val) == "" {
+		return nil, nil, noop, fmt.Errorf("git ssh key environment variable %q is not set or empty", refName)
+	}
+
+	keyPath := strings.TrimSpace(val)
+	var secrets []string
+	cleanup := noop
+	if strings.HasPrefix(keyPath, "-----BEGIN") {
+		secrets = append(secrets, val, keyPath)
+		writtenPath, writtenCleanup, err := writeTempSSHKey(val)
+		if err != nil {
+			return nil, nil, noop, err
+		}
+		keyPath = writtenPath
+		cleanup = writtenCleanup
+	}
+
+	slashKeyPath := strings.ReplaceAll(filepath.ToSlash(keyPath), `"`, `\"`)
+	sshCmd := fmt.Sprintf(`ssh -i "%s" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new`, slashKeyPath)
+	return []string{"GIT_SSH_COMMAND=" + sshCmd}, secrets, cleanup, nil
+}
+
+func writeTempSSHKey(val string) (string, func(), error) {
+	noop := func() {}
+	tmpDir, err := os.MkdirTemp("", "sofa-ssh-*")
+	if err != nil {
+		return "", noop, fmt.Errorf("create temp ssh key directory: %w", err)
+	}
+	keyFilePath := filepath.Join(tmpDir, "id_key")
+	f, err := os.OpenFile(keyFilePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", noop, fmt.Errorf("create temp ssh key file: %w", err)
+	}
+	content := val
+	if !strings.HasSuffix(content, "\n") {
+		content += "\n"
+	}
+	_, writeErr := f.WriteString(content)
+	closeErr := f.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", noop, fmt.Errorf("write temp ssh key file: %w", err)
+	}
+	if err := restrictPrivateKeyFile(keyFilePath); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", noop, fmt.Errorf("restrict temp ssh key permissions: %w", err)
+	}
+	cleanup := func() {
+		_ = os.Remove(keyFilePath)
+		_ = os.RemoveAll(tmpDir)
+	}
+	return keyFilePath, cleanup, nil
 }
 
 func sanitizedGitBaseEnv(environ []string) []string {
@@ -779,12 +808,39 @@ func (a *CLIAdapter) RevertPaths(ctx context.Context, workspaceDir string, paths
 		return errors.New("workspace directory is required")
 	}
 
+	cleanPaths, err := cleanRevertPaths(paths)
+	if err != nil {
+		return err
+	}
+
+	var headBacked []string
+	var stagedNew []string
+	var removeFiles []string
+	for _, rel := range cleanPaths {
+		headExists, staged, err := a.classifyRevertPath(ctx, workspaceDir, rel)
+		if err != nil {
+			return err
+		}
+		if headExists {
+			headBacked = append(headBacked, rel)
+			continue
+		}
+		if staged {
+			stagedNew = append(stagedNew, rel)
+		}
+		removeFiles = append(removeFiles, rel)
+	}
+
+	return a.applyRevertPaths(ctx, workspaceDir, headBacked, stagedNew, removeFiles)
+}
+
+func cleanRevertPaths(paths []string) ([]string, error) {
 	seen := make(map[string]struct{}, len(paths))
 	cleanPaths := make([]string, 0, len(paths))
 	for _, raw := range paths {
 		rel, err := validateWorkspaceRelPath(raw)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if _, dup := seen[rel]; dup {
 			continue
@@ -793,30 +849,26 @@ func (a *CLIAdapter) RevertPaths(ctx context.Context, workspaceDir string, paths
 		cleanPaths = append(cleanPaths, rel)
 	}
 	sort.Strings(cleanPaths)
+	return cleanPaths, nil
+}
 
-	var headBacked []string
-	var stagedNew []string
-	var removeFiles []string
-
-	for _, rel := range cleanPaths {
-		_, _, headCode, headErr := a.runGit(ctx, workspaceDir, nil, nil, "cat-file", "-e", "HEAD:"+rel)
-		if headErr == nil && headCode == 0 {
-			headBacked = append(headBacked, rel)
-			continue
-		}
-		if headCode != 128 && headCode != 1 && headErr != nil {
-			// Check whether HEAD itself exists; if git failed for context/exec reasons, propagate.
-			if ctx != nil && ctx.Err() != nil {
-				return ctx.Err()
-			}
-		}
-		_, _, idxCode, _ := a.runGit(ctx, workspaceDir, nil, nil, "ls-files", "--error-unmatch", "--", rel)
-		if idxCode == 0 {
-			stagedNew = append(stagedNew, rel)
-		}
-		removeFiles = append(removeFiles, rel)
+// classifyRevertPath reports whether rel exists at HEAD and whether it is newly staged.
+func (a *CLIAdapter) classifyRevertPath(ctx context.Context, workspaceDir, rel string) (bool, bool, error) {
+	_, _, headCode, headErr := a.runGit(ctx, workspaceDir, nil, nil, "cat-file", "-e", "HEAD:"+rel)
+	if headErr == nil && headCode == 0 {
+		return true, false, nil
 	}
+	if headCode != 128 && headCode != 1 && headErr != nil {
+		// Check whether HEAD itself exists; if git failed for context/exec reasons, propagate.
+		if ctx != nil && ctx.Err() != nil {
+			return false, false, ctx.Err()
+		}
+	}
+	_, _, idxCode, _ := a.runGit(ctx, workspaceDir, nil, nil, "ls-files", "--error-unmatch", "--", rel)
+	return false, idxCode == 0, nil
+}
 
+func (a *CLIAdapter) applyRevertPaths(ctx context.Context, workspaceDir string, headBacked, stagedNew, removeFiles []string) error {
 	if len(stagedNew) > 0 {
 		args := append([]string{"reset", "HEAD", "--"}, stagedNew...)
 		if _, _, _, err := a.runGit(ctx, workspaceDir, nil, nil, args...); err != nil {
@@ -829,20 +881,21 @@ func (a *CLIAdapter) RevertPaths(ctx context.Context, workspaceDir string, paths
 			return err
 		}
 	}
+	if len(removeFiles) == 0 {
+		return nil
+	}
 
-	if len(removeFiles) > 0 {
-		root, err := os.OpenRoot(workspaceDir)
-		if err != nil {
-			return fmt.Errorf("open workspace root %q: %w", workspaceDir, err)
-		}
-		defer func() { _ = root.Close() }()
+	root, err := os.OpenRoot(workspaceDir)
+	if err != nil {
+		return fmt.Errorf("open workspace root %q: %w", workspaceDir, err)
+	}
+	defer func() { _ = root.Close() }()
 
-		for _, rel := range removeFiles {
-			if err := removePathInRoot(root, rel); err != nil {
-				return fmt.Errorf("remove unauthorized path %q: %w", rel, err)
-			}
-			pruneEmptyParentsInRoot(root, path.Dir(rel))
+	for _, rel := range removeFiles {
+		if err := removePathInRoot(root, rel); err != nil {
+			return fmt.Errorf("remove unauthorized path %q: %w", rel, err)
 		}
+		pruneEmptyParentsInRoot(root, path.Dir(rel))
 	}
 	return nil
 }
@@ -1091,51 +1144,9 @@ func (a *CLIAdapter) AnchorBranchesAtCommits(ctx context.Context, repoURL string
 	if err != nil {
 		return err
 	}
-
-	type anchorPair struct {
-		sha       string
-		branch    string
-		expectOld string
-	}
-	uniqueSHAs := make([]string, 0, len(specs))
-	seenSHAs := make(map[string]struct{}, len(specs))
-	pairs := make([]anchorPair, 0, len(specs))
-	seenPairs := make(map[string]struct{}, len(specs))
-	pairSHA := make(map[string]string, len(specs))
-	for _, spec := range specs {
-		sha := strings.TrimSpace(spec.CommitSHA)
-		if !IsValidCommitSHA(sha) {
-			return fmt.Errorf("%w: commit_sha %q", ErrInvalidBaseSHA, spec.CommitSHA)
-		}
-		expectOld := strings.TrimSpace(spec.ExpectedOldSHA)
-		if expectOld != "" && !IsValidCommitSHA(expectOld) {
-			return fmt.Errorf("%w: expected_old_sha %q", ErrInvalidBaseSHA, spec.ExpectedOldSHA)
-		}
-		cleanBranch, err := validateBranchForCLI(spec.TargetBranch)
-		if err != nil {
-			return err
-		}
-		if !isManagedAnchorBranch(cleanBranch) {
-			return fmt.Errorf("anchor target %q must be a managed sofa branch (%s)",
-				cleanBranch, strings.Join(managedAnchorBranchPrefixes, ", "))
-		}
-		if _, ok := seenSHAs[sha]; !ok {
-			seenSHAs[sha] = struct{}{}
-			uniqueSHAs = append(uniqueSHAs, sha)
-		}
-		// One refspec per branch: two commits racing for the same target ref is a caller bug, and
-		// letting it through would make the push outcome depend on refspec ordering.
-		if prev, ok := pairSHA[cleanBranch]; ok && prev != sha {
-			return fmt.Errorf("anchor target %q was requested for two different commits (%s, %s)",
-				cleanBranch, prev, sha)
-		}
-		pairKey := sha + "\x00" + cleanBranch
-		if _, ok := seenPairs[pairKey]; ok {
-			continue
-		}
-		seenPairs[pairKey] = struct{}{}
-		pairSHA[cleanBranch] = sha
-		pairs = append(pairs, anchorPair{sha: sha, branch: cleanBranch, expectOld: expectOld})
+	uniqueSHAs, pairs, err := planBranchAnchors(specs)
+	if err != nil {
+		return err
 	}
 	if len(pairs) == 0 {
 		return nil
@@ -1158,14 +1169,6 @@ func (a *CLIAdapter) AnchorBranchesAtCommits(ctx context.Context, repoURL string
 	}
 	defer cleanup()
 
-	// First publication is an explicit compare-and-swap against "ref absent". A plain
-	// `git push <sha>:refs/heads/<branch>` fast-forwards an existing ref, so an empty expected tip
-	// would silently advance a ref that no ledger entry ever authorised moving - and inside one
-	// batch the current tip can already sit in the scratch repository because another target asked
-	// the single fetch to bring it. Probe every target in one ls-remote before any mutation:
-	//   absent                 -> create-only push (a lease naming no tip, i.e. "must not exist")
-	//   tip == requested commit -> idempotent replay, skipped
-	//   any other tip          -> only an exactly matching authorised lease may move it
 	targets := make([]string, 0, len(pairs))
 	for _, pair := range pairs {
 		targets = append(targets, pair.branch)
@@ -1174,21 +1177,9 @@ func (a *CLIAdapter) AnchorBranchesAtCommits(ctx context.Context, repoURL string
 	if err != nil {
 		return err
 	}
-	pending := make([]anchorPair, 0, len(pairs))
-	for _, pair := range pairs {
-		tip := tips[pair.branch]
-		switch {
-		case tip == "":
-			pending = append(pending, pair)
-		case tip == pair.sha:
-			// The ref already serves exactly the requested commit, so a replay is a no-op.
-		case pair.expectOld == "":
-			return fmt.Errorf("anchor target %q already exists at %s: an existing anchor tip must not be advanced without an authorised re-pin lease", pair.branch, tip)
-		case !strings.EqualFold(pair.expectOld, tip):
-			return fmt.Errorf("anchor target %q moved to %s while the lease expected %s: refusing a stale re-pin", pair.branch, tip, pair.expectOld)
-		default:
-			pending = append(pending, pair)
-		}
+	pending, err := selectPendingAnchors(pairs, tips)
+	if err != nil {
+		return err
 	}
 	if len(pending) == 0 {
 		return nil
@@ -1219,6 +1210,87 @@ func (a *CLIAdapter) AnchorBranchesAtCommits(ctx context.Context, repoURL string
 		return fmt.Errorf("clear anchor shallow boundary: %w", err)
 	}
 
+	return pushAnchorRefs(ctx, a, dir, cleanURL, pending, env, secrets)
+}
+
+type branchAnchorPair struct {
+	sha       string
+	branch    string
+	expectOld string
+}
+
+func planBranchAnchors(specs []BranchAnchorSpec) ([]string, []branchAnchorPair, error) {
+	uniqueSHAs := make([]string, 0, len(specs))
+	seenSHAs := make(map[string]struct{}, len(specs))
+	pairs := make([]branchAnchorPair, 0, len(specs))
+	seenPairs := make(map[string]struct{}, len(specs))
+	pairSHA := make(map[string]string, len(specs))
+	for _, spec := range specs {
+		sha := strings.TrimSpace(spec.CommitSHA)
+		if !IsValidCommitSHA(sha) {
+			return nil, nil, fmt.Errorf("%w: commit_sha %q", ErrInvalidBaseSHA, spec.CommitSHA)
+		}
+		expectOld := strings.TrimSpace(spec.ExpectedOldSHA)
+		if expectOld != "" && !IsValidCommitSHA(expectOld) {
+			return nil, nil, fmt.Errorf("%w: expected_old_sha %q", ErrInvalidBaseSHA, spec.ExpectedOldSHA)
+		}
+		cleanBranch, err := validateBranchForCLI(spec.TargetBranch)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !isManagedAnchorBranch(cleanBranch) {
+			return nil, nil, fmt.Errorf("anchor target %q must be a managed sofa branch (%s)",
+				cleanBranch, strings.Join(managedAnchorBranchPrefixes, ", "))
+		}
+		if _, ok := seenSHAs[sha]; !ok {
+			seenSHAs[sha] = struct{}{}
+			uniqueSHAs = append(uniqueSHAs, sha)
+		}
+		// One refspec per branch: two commits racing for the same target ref is a caller bug, and
+		// letting it through would make the push outcome depend on refspec ordering.
+		if prev, ok := pairSHA[cleanBranch]; ok && prev != sha {
+			return nil, nil, fmt.Errorf("anchor target %q was requested for two different commits (%s, %s)",
+				cleanBranch, prev, sha)
+		}
+		pairKey := sha + "\x00" + cleanBranch
+		if _, ok := seenPairs[pairKey]; ok {
+			continue
+		}
+		seenPairs[pairKey] = struct{}{}
+		pairSHA[cleanBranch] = sha
+		pairs = append(pairs, branchAnchorPair{sha: sha, branch: cleanBranch, expectOld: expectOld})
+	}
+	return uniqueSHAs, pairs, nil
+}
+
+// selectPendingAnchors reconciles each requested anchor with the current remote tip.
+func selectPendingAnchors(pairs []branchAnchorPair, tips map[string]string) ([]branchAnchorPair, error) {
+	pending := make([]branchAnchorPair, 0, len(pairs))
+	for _, pair := range pairs {
+		tip := tips[pair.branch]
+		switch {
+		case tip == "":
+			pending = append(pending, pair)
+		case tip == pair.sha:
+			// The ref already serves exactly the requested commit, so a replay is a no-op.
+		case pair.expectOld == "":
+			return nil, fmt.Errorf("anchor target %q already exists at %s: an existing anchor tip must not be advanced without an authorised re-pin lease", pair.branch, tip)
+		case !strings.EqualFold(pair.expectOld, tip):
+			return nil, fmt.Errorf("anchor target %q moved to %s while the lease expected %s: refusing a stale re-pin", pair.branch, tip, pair.expectOld)
+		default:
+			pending = append(pending, pair)
+		}
+	}
+	return pending, nil
+}
+
+func pushAnchorRefs(
+	ctx context.Context,
+	a *CLIAdapter,
+	dir, cleanURL string,
+	pending []branchAnchorPair,
+	env, secrets []string,
+) error {
 	pushArgs := make([]string, 0, len(pending)+2)
 	pushArgs = append(pushArgs, "push")
 	// Every refspec carries a lease: an absent target is published create-only (an empty lease tip
@@ -1233,7 +1305,7 @@ func (a *CLIAdapter) AnchorBranchesAtCommits(ctx context.Context, repoURL string
 	for _, pair := range pending {
 		pushArgs = append(pushArgs, pair.sha+":"+fullBranchRef(pair.branch))
 	}
-	_, _, _, err = a.runRemoteGit(ctx, dir, env, secrets, pushArgs...)
+	_, _, _, err := a.runRemoteGit(ctx, dir, env, secrets, pushArgs...)
 	return err
 }
 

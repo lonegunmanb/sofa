@@ -19,27 +19,47 @@ func buildDeferredExpression(
 	var builder strings.Builder
 	builder.WriteString("{\n")
 	writeExprAttributes(&builder, block.Attributes(), workerAttributes, nil)
+	writeDeferredRetry(&builder, block)
+	writeDeferredArtifacts(&builder, block)
+	writeDeferredImportArtifacts(&builder, block, imports)
+	writeDeferredToolUses(&builder, block)
+	writeDeferredQCSection(&builder, block)
+	writeDeferredFallbacks(&builder, block, fallbacks)
+	builder.WriteString("}\n")
 
+	expr := builder.String()
+	_, diags := hclsyntax.ParseExpression([]byte(expr), block.Range().Filename, block.Range().Start)
+	if diags.HasErrors() {
+		return "", diags
+	}
+	return expr, nil
+}
+
+func writeDeferredRetry(builder *strings.Builder, block *golden.HclBlock) {
 	retryBlocks := nestedBlocksByType(block, "retry")
 	builder.WriteString("retry = ")
 	if len(retryBlocks) == 0 {
 		builder.WriteString("null\n")
-	} else {
-		writeDeferredObject(&builder, retryBlocks[0], nil, nil)
+		return
 	}
+	writeDeferredObject(builder, retryBlocks[0], nil, nil)
+}
 
+func writeDeferredArtifacts(builder *strings.Builder, block *golden.HclBlock) {
 	builder.WriteString("artifact = {\n")
 	for _, art := range nestedBlocksByType(block, "artifact") {
 		name := labelOf(art)
-		fmt.Fprintf(&builder, "%s = ", strconv.Quote(name))
-		writeDeferredObject(&builder, art, map[string]string{
+		fmt.Fprintf(builder, "%s = ", strconv.Quote(name))
+		writeDeferredObject(builder, art, map[string]string{
 			"name":      strconv.Quote(name),
 			"required":  "false",
 			"non_empty": "false",
 		}, nil)
 	}
 	builder.WriteString("}\n")
+}
 
+func writeDeferredImportArtifacts(builder *strings.Builder, block *golden.HclBlock, imports map[string]ImportArtifact) {
 	builder.WriteString("import_artifact = {\n")
 	for _, imp := range nestedBlocksByType(block, "import_artifact") {
 		name := labelOf(imp)
@@ -47,32 +67,38 @@ func buildDeferredExpression(
 		if resolved, ok := imports[name]; ok {
 			effectivePath = resolved.ContainerPath()
 		}
-		fmt.Fprintf(&builder, "%s = ", strconv.Quote(name))
-		writeDeferredObject(&builder, imp, nil, map[string]string{
+		fmt.Fprintf(builder, "%s = ", strconv.Quote(name))
+		writeDeferredObject(builder, imp, nil, map[string]string{
 			"path": strconv.Quote(effectivePath),
 		})
 	}
 	builder.WriteString("}\n")
+}
 
+func writeDeferredToolUses(builder *strings.Builder, block *golden.HclBlock) {
 	builder.WriteString("tool_use = {\n")
 	for _, tu := range nestedBlocksByType(block, "tool_use") {
 		name := labelOf(tu)
-		fmt.Fprintf(&builder, "%s = ", strconv.Quote(name))
-		writeDeferredObject(&builder, tu, map[string]string{
+		fmt.Fprintf(builder, "%s = ", strconv.Quote(name))
+		writeDeferredObject(builder, tu, map[string]string{
 			"terminate": "false",
 			"input":     "{}",
 		}, nil)
 	}
 	builder.WriteString("}\n")
+}
 
+func writeDeferredQCSection(builder *strings.Builder, block *golden.HclBlock) {
 	qcBlocks := nestedBlocksByType(block, "qc")
 	builder.WriteString("qc = ")
 	if len(qcBlocks) == 0 {
 		builder.WriteString("null\n")
-	} else {
-		writeDeferredQC(&builder, qcBlocks[0])
+		return
 	}
+	writeDeferredQC(builder, qcBlocks[0])
+}
 
+func writeDeferredFallbacks(builder *strings.Builder, block *golden.HclBlock, fallbacks []FallbackConfig) {
 	fallbackTargets := make(map[string]string, len(fallbacks))
 	for _, fb := range fallbacks {
 		fallbackTargets[fb.Name] = fb.Target
@@ -88,22 +114,14 @@ func buildDeferredExpression(
 				}
 			}
 		}
-		fmt.Fprintf(&builder, "%s = ", strconv.Quote(name))
-		writeDeferredObject(&builder, fb, map[string]string{
+		fmt.Fprintf(builder, "%s = ", strconv.Quote(name))
+		writeDeferredObject(builder, fb, map[string]string{
 			"max_reworks": "2",
 		}, map[string]string{
 			"target": strconv.Quote(target),
 		})
 	}
 	builder.WriteString("}\n")
-	builder.WriteString("}\n")
-
-	expr := builder.String()
-	_, diags := hclsyntax.ParseExpression([]byte(expr), block.Range().Filename, block.Range().Start)
-	if diags.HasErrors() {
-		return "", diags
-	}
-	return expr, nil
 }
 
 func writeDeferredQC(builder *strings.Builder, block *golden.HclBlock) {

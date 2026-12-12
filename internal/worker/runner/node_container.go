@@ -126,18 +126,10 @@ const nodeReapTimeout = 30 * time.Second
 // startNodeContainerForEpoch starts the single long-lived container of this (node, epoch)
 // execution and returns the target every later session appends to its launch request.
 func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeContainerStartParams) (*NodeContainerTarget, error) {
-	workHarnessDir, err := prepareNodeHarnessDir(ctx, p.WorkHarness, p.Platform, p.Req.PluginResolveOpts)
+	workHarnessDir, qcHarnessDir, err := prepareNodeHarnessDirs(ctx, p)
 	if err != nil {
 		return nil, err
 	}
-	qcHarnessDir := workHarnessDir
-	if p.QCHarness != nil {
-		qcHarnessDir, err = prepareNodeHarnessDir(ctx, *p.QCHarness, p.Platform, p.Req.PluginResolveOpts)
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	// An isolated kernel (Kata MicroVM, gVisor Sentry) cannot forward a host AF_UNIX connect()
 	// across its kernel boundary, so it publishes the loopback plugin port even on Linux.
 	publishPluginPort := sandboxruntime.RequiresTCPPluginTransport(p.HostOS, p.Sandbox.Runtime)
@@ -145,9 +137,9 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 	if !publishPluginPort {
 		pluginSocketDir = p.PluginSocketDir
 	}
-	backend, backendErr := sandboxruntime.ResolveSandboxBackend(p.Sandbox, "")
-	if backendErr != nil {
-		return nil, backendErr
+	backend, err := sandboxruntime.ResolveSandboxBackend(p.Sandbox, "")
+	if err != nil {
+		return nil, err
 	}
 
 	expert1HarnessDir, err := r.prepareExpertNodeRole(ctx, p, p.Expert1Harness, sandboxruntime.NodeExpert1Role,
@@ -161,6 +153,63 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		return nil, err
 	}
 
+	spec := newNodeContainerSpec(p, workHarnessDir, qcHarnessDir, pluginSocketDir, publishPluginPort, expert1HarnessDir, expert2HarnessDir)
+	startCtx, cancel := context.WithTimeout(ctx, nodeContainerTimeout)
+	defer cancel()
+	handle, err := startNodeContainerFn(startCtx, r.sandboxEngine(), spec)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, fmt.Errorf("worker runner: start shared node container: %w", err)
+	}
+	return &NodeContainerTarget{
+		ContainerName:   handle.ContainerName,
+		HostOS:          p.HostOS,
+		RuntimeBin:      backend.CLIBin,
+		PluginSocketDir: nodeContainerDialSocketDir(p, publishPluginPort, pluginSocketDir),
+		HostPluginPort:  handle.HostPluginPort,
+		UseTCPPlugin:    publishPluginPort,
+
+		ExtraHostPluginPorts: handle.ExtraHostPluginPorts,
+	}, nil
+}
+
+func prepareNodeHarnessDirs(ctx context.Context, p nodeContainerStartParams) (string, string, error) {
+	workHarnessDir, err := prepareNodeHarnessDir(ctx, p.WorkHarness, p.Platform, p.Req.PluginResolveOpts)
+	if err != nil {
+		return "", "", err
+	}
+	qcHarnessDir := workHarnessDir
+	if p.QCHarness != nil {
+		qcHarnessDir, err = prepareNodeHarnessDir(ctx, *p.QCHarness, p.Platform, p.Req.PluginResolveOpts)
+		if err != nil {
+			return "", "", err
+		}
+	}
+	return workHarnessDir, qcHarnessDir, nil
+}
+
+func nodeContainerDialSocketDir(p nodeContainerStartParams, publishPluginPort bool, pluginSocketDir string) string {
+	if publishPluginPort {
+		return ""
+	}
+	dialSocketDir := pluginSocketDir
+	if p.HostOS == "linux" {
+		dialSocketDir = p.PluginSocketDialDir
+		if strings.TrimSpace(dialSocketDir) == "" {
+			dialSocketDir = pluginSocketDir
+		}
+	}
+	return dialSocketDir
+}
+
+func newNodeContainerSpec(
+	p nodeContainerStartParams,
+	workHarnessDir, qcHarnessDir, pluginSocketDir string,
+	publishPluginPort bool,
+	expert1HarnessDir, expert2HarnessDir string,
+) sandboxruntime.NodeContainerSpec {
 	spec := sandboxruntime.NodeContainerSpec{
 		Sandbox:              p.Sandbox,
 		HostOS:               p.HostOS,
@@ -204,36 +253,7 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 			sandboxruntime.ContainerExpert2PluginPort,
 		}
 	}
-
-	startCtx, cancel := context.WithTimeout(ctx, nodeContainerTimeout)
-	defer cancel()
-	handle, err := startNodeContainerFn(startCtx, r.sandboxEngine(), spec)
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
-		return nil, fmt.Errorf("worker runner: start shared node container: %w", err)
-	}
-	dialSocketDir := ""
-	if !publishPluginPort {
-		dialSocketDir = pluginSocketDir
-		if p.HostOS == "linux" {
-			dialSocketDir = p.PluginSocketDialDir
-			if strings.TrimSpace(dialSocketDir) == "" {
-				dialSocketDir = pluginSocketDir
-			}
-		}
-	}
-	return &NodeContainerTarget{
-		ContainerName:   handle.ContainerName,
-		HostOS:          p.HostOS,
-		RuntimeBin:      backend.CLIBin,
-		PluginSocketDir: dialSocketDir,
-		HostPluginPort:  handle.HostPluginPort,
-		UseTCPPlugin:    publishPluginPort,
-
-		ExtraHostPluginPorts: handle.ExtraHostPluginPorts,
-	}, nil
+	return spec
 }
 
 // prepareExpertNodeRole prepares the optional harness of one duo_review expert and makes sure its

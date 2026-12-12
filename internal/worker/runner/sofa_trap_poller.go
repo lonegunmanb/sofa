@@ -32,78 +32,16 @@ func (p *SofaTrapPoller) PollTrap(
 	req nibexecutor.PollTrapRequest,
 	env nibexecutor.ExecutionEnv,
 ) (nibexecutor.PollTrapResult, error) {
-	sandbox, err := decodeOptionalWireValue(req.SandboxRef, "sandbox")
+	config, caller, err := buildTrapPollConfig(req)
 	if err != nil {
 		return nibexecutor.PollTrapResult{}, err
 	}
-	input, err := decodeOptionalWireValue(req.Input, "input")
+	dispatcher, err := buildTrapDispatcher(req, env)
 	if err != nil {
 		return nibexecutor.PollTrapResult{}, err
 	}
-	source, err := decodeOptionalWireValue(req.Source, "source")
-	if err != nil {
-		return nibexecutor.PollTrapResult{}, err
-	}
-	prNumber, err := decodeOptionalWireValue(req.PRNumber, "pr_number")
-	if err != nil {
-		return nibexecutor.PollTrapResult{}, err
-	}
-	caller := cty.NilVal
-	if req.Caller != nil {
-		decoded, decodeErr := req.Caller.Decode()
-		if decodeErr != nil {
-			return nibexecutor.PollTrapResult{}, fmt.Errorf("decode caller: %w", decodeErr)
-		}
-		caller = decoded
-	}
+	now := trapPollNow(req)
 
-	config := trapspec.TrapConfig{
-		Address:        req.Address,
-		Type:           req.TrapType,
-		Name:           req.TrapName,
-		Tool:           req.ToolID,
-		Sandbox:        sandbox,
-		Input:          input,
-		EnvRefs:        maps.Clone(req.EnvRefs),
-		PassOn:         slices.Clone(req.PassOn),
-		Reworks:        cloneReworkConfigs(req.Reworks),
-		Source:         source,
-		PRNumber:       prNumber,
-		ChecksFailFast: req.ChecksFailFast,
-	}
-	if req.TimeoutNanos != nil {
-		timeout := time.Duration(*req.TimeoutNanos)
-		config.Timeout = &timeout
-	}
-	if req.PollIntervalNanos != nil {
-		interval := time.Duration(*req.PollIntervalNanos)
-		config.PollInterval = &interval
-	}
-
-	probeRunner, err := newProbeRunner(req, env)
-	if err != nil {
-		return nibexecutor.PollTrapResult{}, err
-	}
-	probeHandler, err := trapruntime.NewProbeHandler(trapruntime.ProbeHandlerOptions{
-		Runner:    probeRunner,
-		LookupEnv: env.Lookup,
-	})
-	if err != nil {
-		return nibexecutor.PollTrapResult{}, fmt.Errorf("probe handler: %w", err)
-	}
-	githubHandler, err := trapruntime.NewGitHubPRHandler(githubPRPollOptions(req, env))
-	if err != nil {
-		return nibexecutor.PollTrapResult{}, fmt.Errorf("github_pr handler: %w", err)
-	}
-	dispatcher, err := trapruntime.NewDispatcher(probeHandler, githubHandler)
-	if err != nil {
-		return nibexecutor.PollTrapResult{}, fmt.Errorf("dispatcher: %w", err)
-	}
-
-	now := time.Now()
-	if req.NowNanos != nil {
-		now = time.Unix(0, *req.NowNanos)
-	}
 	outcome, err := dispatcher.Poll(ctx, trapruntime.PollRequest{
 		Address:   req.Address,
 		TrapType:  req.TrapType,
@@ -130,6 +68,86 @@ func (p *SofaTrapPoller) PollTrap(
 		UpdatedSHA:       outcome.UpdatedSHA,
 		PolledAtUnixNano: now.UnixNano(),
 	}, nil
+}
+
+func buildTrapPollConfig(req nibexecutor.PollTrapRequest) (trapspec.TrapConfig, cty.Value, error) {
+	sandbox, err := decodeOptionalWireValue(req.SandboxRef, "sandbox")
+	if err != nil {
+		return trapspec.TrapConfig{}, cty.NilVal, err
+	}
+	input, err := decodeOptionalWireValue(req.Input, "input")
+	if err != nil {
+		return trapspec.TrapConfig{}, cty.NilVal, err
+	}
+	source, err := decodeOptionalWireValue(req.Source, "source")
+	if err != nil {
+		return trapspec.TrapConfig{}, cty.NilVal, err
+	}
+	prNumber, err := decodeOptionalWireValue(req.PRNumber, "pr_number")
+	if err != nil {
+		return trapspec.TrapConfig{}, cty.NilVal, err
+	}
+	caller := cty.NilVal
+	if req.Caller != nil {
+		decoded, decodeErr := req.Caller.Decode()
+		if decodeErr != nil {
+			return trapspec.TrapConfig{}, cty.NilVal, fmt.Errorf("decode caller: %w", decodeErr)
+		}
+		caller = decoded
+	}
+	config := trapspec.TrapConfig{
+		Address:        req.Address,
+		Type:           req.TrapType,
+		Name:           req.TrapName,
+		Tool:           req.ToolID,
+		Sandbox:        sandbox,
+		Input:          input,
+		EnvRefs:        maps.Clone(req.EnvRefs),
+		PassOn:         slices.Clone(req.PassOn),
+		Reworks:        cloneReworkConfigs(req.Reworks),
+		Source:         source,
+		PRNumber:       prNumber,
+		ChecksFailFast: req.ChecksFailFast,
+	}
+	if req.TimeoutNanos != nil {
+		timeout := time.Duration(*req.TimeoutNanos)
+		config.Timeout = &timeout
+	}
+	if req.PollIntervalNanos != nil {
+		interval := time.Duration(*req.PollIntervalNanos)
+		config.PollInterval = &interval
+	}
+	return config, caller, nil
+}
+
+func buildTrapDispatcher(req nibexecutor.PollTrapRequest, env nibexecutor.ExecutionEnv) (*trapruntime.Dispatcher, error) {
+	probeRunner, err := newProbeRunner(req, env)
+	if err != nil {
+		return nil, err
+	}
+	probeHandler, err := trapruntime.NewProbeHandler(trapruntime.ProbeHandlerOptions{
+		Runner:    probeRunner,
+		LookupEnv: env.Lookup,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("probe handler: %w", err)
+	}
+	githubHandler, err := trapruntime.NewGitHubPRHandler(githubPRPollOptions(req, env))
+	if err != nil {
+		return nil, fmt.Errorf("github_pr handler: %w", err)
+	}
+	dispatcher, err := trapruntime.NewDispatcher(probeHandler, githubHandler)
+	if err != nil {
+		return nil, fmt.Errorf("dispatcher: %w", err)
+	}
+	return dispatcher, nil
+}
+
+func trapPollNow(req nibexecutor.PollTrapRequest) time.Time {
+	if req.NowNanos != nil {
+		return time.Unix(0, *req.NowNanos)
+	}
+	return time.Now()
 }
 
 // newProbeRunner builds the one-invocation probe adapter. It reuses the frozen

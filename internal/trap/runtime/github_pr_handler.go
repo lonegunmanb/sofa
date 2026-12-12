@@ -103,38 +103,11 @@ func (h *GitHubPRHandler) Poll(ctx context.Context, req PollRequest) (PollOutcom
 		return PollOutcome{}, githubPRWrap(address, err)
 	}
 
-	if pull.Merged {
-		mergeSHA := strings.TrimSpace(pull.MergeCommitSHA)
-		if containsGitHubPROutcome(cfg.PassOn, "merged") && mergeSHA != "" {
-			return PollOutcome{
-				State: PollPass,
-				Output: githubPRPassOutput(number, "merged", "merged", mergeSHA, sourceURL,
-					pull.BaseRef, mergeSHA),
-				LastObserved:  "merged",
-				UpdatedURL:    sourceURL,
-				UpdatedBranch: pull.BaseRef,
-				UpdatedSHA:    mergeSHA,
-			}, nil
-		}
-		return PollOutcome{State: PollWaiting, Output: cty.NilVal, LastObserved: "merged"}, nil
+	if outcome, done := githubPRMergedOutcome(cfg, number, sourceURL, pull); done {
+		return outcome, nil
 	}
-
-	state := strings.ToLower(strings.TrimSpace(pull.State))
-	if state == "closed" {
-		reason := fmt.Sprintf("PR #%d was closed without being merged", number)
-		return PollOutcome{
-			State:        PollPRClosed,
-			Output:       cty.NilVal,
-			Summary:      reason,
-			LastObserved: "closed",
-			Details: map[string]string{
-				"decision_kind": "trap_pr_closed",
-				"pr_number":     strconv.Itoa(number),
-				"url":           pull.HTMLURL,
-				"reason":        reason,
-				"options":       "continue_rework,abort_run",
-			},
-		}, nil
+	if outcome, done := githubPRClosedOutcome(number, pull); done {
+		return outcome, nil
 	}
 
 	reviews, err := client.ListReviews(ctx, number)
@@ -142,72 +115,16 @@ func (h *GitHubPRHandler) Poll(ctx context.Context, req PollRequest) (PollOutcom
 		return PollOutcome{}, githubPRWrap(address, err)
 	}
 	latestReviews := latestGitHubPRReviewStates(reviews)
-	changesRequested := githubPRChangesRequested(latestReviews)
-	if len(changesRequested) > 0 {
-		if rework, ok := matchGitHubPRRework(cfg, "changes_requested"); ok {
-			comments, err := client.ListReviewComments(ctx, number)
-			if err != nil {
-				return PollOutcome{}, githubPRWrap(address, err)
-			}
-			return PollOutcome{
-				State:        PollRework,
-				Output:       cty.NilVal,
-				Summary:      renderGitHubPRReviewReport(number, changesRequested, comments),
-				ReworkName:   rework.Name,
-				ReworkOn:     "changes_requested",
-				LastObserved: "changes_requested",
-			}, nil
-		}
-		return PollOutcome{State: PollWaiting, Output: cty.NilVal, LastObserved: "changes_requested"}, nil
+	if outcome, done, err := githubPRChangesRequestedOutcome(ctx, client, address, cfg, number, latestReviews); done || err != nil {
+		return outcome, err
 	}
 
-	expectedSHA := callerCommitSHA(req.Caller)
-	if expectedSHA == "" {
-		expectedSHA = strings.TrimSpace(pull.HeadSHA)
-	}
-	runs, err := client.ListCheckRuns(ctx, expectedSHA)
+	report, err := githubPREvaluateChecks(ctx, client, req, address, pull)
 	if err != nil {
-		return PollOutcome{}, githubPRWrap(address, err)
+		return PollOutcome{}, err
 	}
-	statuses, err := client.ListCommitStatuses(ctx, expectedSHA)
-	if err != nil {
-		return PollOutcome{}, githubPRWrap(address, err)
-	}
-	report := evaluateGitHubPRChecks(expectedSHA, runs, statuses)
-
-	if report.failed() {
-		if cfg.ChecksFailFast || report.Pending == 0 {
-			if rework, ok := matchGitHubPRRework(cfg, "checks_failed"); ok {
-				return PollOutcome{
-					State:        PollRework,
-					Output:       cty.NilVal,
-					Summary:      renderGitHubPRCheckReport(number, report.Failures),
-					ReworkName:   rework.Name,
-					ReworkOn:     "checks_failed",
-					LastObserved: githubPRCheckCounts(report),
-				}, nil
-			}
-			return PollOutcome{State: PollWaiting, Output: cty.NilVal, LastObserved: "checks_failed"}, nil
-		}
-		return PollOutcome{
-			State: PollWaiting, Output: cty.NilVal, LastObserved: githubPRCheckCounts(report),
-		}, nil
-	}
-
-	if report.Seen > 0 && report.Pending == 0 && containsGitHubPROutcome(cfg.PassOn, "checks_passed") {
-		return PollOutcome{
-			State:        PollPass,
-			Output:       githubPRPassOutput(number, "checks_passed", pull.State, "", sourceURL, pull.BaseRef, pull.HeadSHA),
-			LastObserved: "checks_passed",
-		}, nil
-	}
-
-	if containsGitHubPROutcome(cfg.PassOn, "approved") && githubPRApproved(latestReviews) {
-		return PollOutcome{
-			State:        PollPass,
-			Output:       githubPRPassOutput(number, "approved", pull.State, "", sourceURL, pull.BaseRef, pull.HeadSHA),
-			LastObserved: "approved",
-		}, nil
+	if outcome, done := githubPRChecksOutcome(cfg, number, sourceURL, pull, latestReviews, report); done {
+		return outcome, nil
 	}
 
 	return PollOutcome{
@@ -215,6 +132,144 @@ func (h *GitHubPRHandler) Poll(ctx context.Context, req PollRequest) (PollOutcom
 		Output:       cty.NilVal,
 		LastObserved: githubPRWaitingObservation(report),
 	}, nil
+}
+
+func githubPRMergedOutcome(cfg trapspec.TrapConfig, number int, sourceURL string, pull *actionruntime.GitHubPullRequest) (PollOutcome, bool) {
+	if !pull.Merged {
+		return PollOutcome{}, false
+	}
+	mergeSHA := strings.TrimSpace(pull.MergeCommitSHA)
+	if containsGitHubPROutcome(cfg.PassOn, "merged") && mergeSHA != "" {
+		return PollOutcome{
+			State: PollPass,
+			Output: githubPRPassOutput(number, "merged", "merged", mergeSHA, sourceURL,
+				pull.BaseRef, mergeSHA),
+			LastObserved:  "merged",
+			UpdatedURL:    sourceURL,
+			UpdatedBranch: pull.BaseRef,
+			UpdatedSHA:    mergeSHA,
+		}, true
+	}
+	return PollOutcome{State: PollWaiting, Output: cty.NilVal, LastObserved: "merged"}, true
+}
+
+func githubPRClosedOutcome(number int, pull *actionruntime.GitHubPullRequest) (PollOutcome, bool) {
+	if strings.ToLower(strings.TrimSpace(pull.State)) != "closed" {
+		return PollOutcome{}, false
+	}
+	reason := fmt.Sprintf("PR #%d was closed without being merged", number)
+	return PollOutcome{
+		State:        PollPRClosed,
+		Output:       cty.NilVal,
+		Summary:      reason,
+		LastObserved: "closed",
+		Details: map[string]string{
+			"decision_kind": "trap_pr_closed",
+			"pr_number":     strconv.Itoa(number),
+			"url":           pull.HTMLURL,
+			"reason":        reason,
+			"options":       "continue_rework,abort_run",
+		},
+	}, true
+}
+
+func githubPRChangesRequestedOutcome(
+	ctx context.Context,
+	client GitHubPRClient,
+	address string,
+	cfg trapspec.TrapConfig,
+	number int,
+	latestReviews []githubPRLatestReview,
+) (PollOutcome, bool, error) {
+	changesRequested := githubPRChangesRequested(latestReviews)
+	if len(changesRequested) == 0 {
+		return PollOutcome{}, false, nil
+	}
+	rework, ok := matchGitHubPRRework(cfg, "changes_requested")
+	if !ok {
+		return PollOutcome{State: PollWaiting, Output: cty.NilVal, LastObserved: "changes_requested"}, true, nil
+	}
+	comments, err := client.ListReviewComments(ctx, number)
+	if err != nil {
+		return PollOutcome{}, true, githubPRWrap(address, err)
+	}
+	return PollOutcome{
+		State:        PollRework,
+		Output:       cty.NilVal,
+		Summary:      renderGitHubPRReviewReport(number, changesRequested, comments),
+		ReworkName:   rework.Name,
+		ReworkOn:     "changes_requested",
+		LastObserved: "changes_requested",
+	}, true, nil
+}
+
+func githubPREvaluateChecks(
+	ctx context.Context,
+	client GitHubPRClient,
+	req PollRequest,
+	address string,
+	pull *actionruntime.GitHubPullRequest,
+) (githubPRCheckReport, error) {
+	expectedSHA := callerCommitSHA(req.Caller)
+	if expectedSHA == "" {
+		expectedSHA = strings.TrimSpace(pull.HeadSHA)
+	}
+	runs, err := client.ListCheckRuns(ctx, expectedSHA)
+	if err != nil {
+		return githubPRCheckReport{}, githubPRWrap(address, err)
+	}
+	statuses, err := client.ListCommitStatuses(ctx, expectedSHA)
+	if err != nil {
+		return githubPRCheckReport{}, githubPRWrap(address, err)
+	}
+	return evaluateGitHubPRChecks(expectedSHA, runs, statuses), nil
+}
+
+func githubPRChecksOutcome(
+	cfg trapspec.TrapConfig,
+	number int,
+	sourceURL string,
+	pull *actionruntime.GitHubPullRequest,
+	latestReviews []githubPRLatestReview,
+	report githubPRCheckReport,
+) (PollOutcome, bool) {
+	if report.failed() {
+		required := cfg.ChecksFailFast || report.Pending == 0
+		rework, ok := matchGitHubPRRework(cfg, "checks_failed")
+		if required && ok {
+			return PollOutcome{
+				State:        PollRework,
+				Output:       cty.NilVal,
+				Summary:      renderGitHubPRCheckReport(number, report.Failures),
+				ReworkName:   rework.Name,
+				ReworkOn:     "checks_failed",
+				LastObserved: githubPRCheckCounts(report),
+			}, true
+		}
+		if required {
+			return PollOutcome{State: PollWaiting, Output: cty.NilVal, LastObserved: "checks_failed"}, true
+		}
+		return PollOutcome{
+			State: PollWaiting, Output: cty.NilVal, LastObserved: githubPRCheckCounts(report),
+		}, true
+	}
+
+	if report.Seen > 0 && report.Pending == 0 && containsGitHubPROutcome(cfg.PassOn, "checks_passed") {
+		return PollOutcome{
+			State:        PollPass,
+			Output:       githubPRPassOutput(number, "checks_passed", pull.State, "", sourceURL, pull.BaseRef, pull.HeadSHA),
+			LastObserved: "checks_passed",
+		}, true
+	}
+
+	if containsGitHubPROutcome(cfg.PassOn, "approved") && githubPRApproved(latestReviews) {
+		return PollOutcome{
+			State:        PollPass,
+			Output:       githubPRPassOutput(number, "approved", pull.State, "", sourceURL, pull.BaseRef, pull.HeadSHA),
+			LastObserved: "approved",
+		}, true
+	}
+	return PollOutcome{}, false
 }
 
 func (h *GitHubPRHandler) client(repo actionruntime.GitHubRepo, token string) GitHubPRClient {

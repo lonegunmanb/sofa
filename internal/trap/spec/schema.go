@@ -649,6 +649,33 @@ func nestedBlockIdentifier(block *golden.HclBlock, ctx *hcl.EvalContext, attribu
 	return id, nil
 }
 
+// decodePollTrapInterval applies the shared default poll_interval to poll-based traps.
+func decodePollTrapInterval(block *golden.HclBlock, baseCtx *hcl.EvalContext, scope string, cfg *TrapConfig) error {
+	interval := DefaultPollInterval
+	cfg.PollInterval = &interval
+	pollInterval, pollIntervalRaw, pollIntervalSet, err := optionalPositiveDuration(block, baseCtx, "poll_interval", scope)
+	if err != nil {
+		return err
+	}
+	if pollIntervalSet {
+		cfg.PollInterval = pollInterval
+		cfg.PollIntervalRaw = pollIntervalRaw
+	}
+	return nil
+}
+
+// decodeTrapPassOn requires and decodes the pass_on argument shared by poll traps.
+func decodeTrapPassOn(block *golden.HclBlock, ctx *hcl.EvalContext, quoted, scope string) ([]string, error) {
+	if _, ok := block.Attributes()["pass_on"]; !ok {
+		return nil, fmt.Errorf("%s requires the pass_on argument", quoted)
+	}
+	passOn, _, err := decodeStringListAttribute(block, ctx, "pass_on", scope+" pass_on")
+	if err != nil {
+		return nil, err
+	}
+	return passOn, nil
+}
+
 func decodeTrapOptions(block *golden.HclBlock, ctx *hcl.EvalContext, scope string) ([]TrapOption, error) {
 	var options []TrapOption
 	seen := map[string]struct{}{}
@@ -656,58 +683,86 @@ func decodeTrapOptions(block *golden.HclBlock, ctx *hcl.EvalContext, scope strin
 		if nested.Type != "option" {
 			continue
 		}
-		id, err := nestedBlockIdentifier(nested, ctx, "id", scope, "option")
+		option, err := decodeTrapOption(nested, ctx, scope)
 		if err != nil {
 			return nil, err
 		}
-		optionScope := fmt.Sprintf("%s option %q", scope, id)
-		if err := workerspec.ValidateSafeLabel(id, scope+" option", false); err != nil {
-			return nil, err
+		if _, duplicate := seen[option.ID]; duplicate {
+			return nil, fmt.Errorf("%s option id %q is declared more than once", scope, option.ID)
 		}
-		if _, duplicate := seen[id]; duplicate {
-			return nil, fmt.Errorf("%s option id %q is declared more than once", scope, id)
-		}
-		seen[id] = struct{}{}
-		for _, attribute := range sortedKeys(nested.Attributes()) {
-			if _, ok := optionAttributes[attribute]; !ok {
-				return nil, fmt.Errorf("unsupported argument %q in option block", attribute)
-			}
-		}
-		if len(nested.NestedBlocks()) != 0 {
-			return nil, fmt.Errorf("%s does not allow nested blocks", optionScope)
-		}
-
-		label, _, set, err := trapAttributeValue(nested, ctx, "label")
-		if err != nil {
-			return nil, err
-		}
-		if !set {
-			return nil, fmt.Errorf("%s requires the label argument", optionScope)
-		}
-		if !label.Type().Equals(cty.String) {
-			return nil, fmt.Errorf("%s label must be a string", optionScope)
-		}
-		if !label.IsKnown() {
-			return nil, fmt.Errorf("%s label must be known during plan", optionScope)
-		}
-		if strings.TrimSpace(label.AsString()) == "" {
-			return nil, fmt.Errorf("%s label must not be empty", optionScope)
-		}
-
-		requireFeedback := false
-		feedback, _, feedbackSet, err := trapAttributeValue(nested, ctx, "require_feedback")
-		if err != nil {
-			return nil, err
-		}
-		if feedbackSet {
-			if !feedback.IsKnown() || !feedback.Type().Equals(cty.Bool) {
-				return nil, fmt.Errorf("%s require_feedback must be a bool", optionScope)
-			}
-			requireFeedback = feedback.True()
-		}
-		options = append(options, TrapOption{ID: id, Label: label.AsString(), RequireFeedback: requireFeedback})
+		seen[option.ID] = struct{}{}
+		options = append(options, option)
 	}
 	return options, nil
+}
+
+func decodeTrapOption(nested *golden.HclBlock, ctx *hcl.EvalContext, scope string) (TrapOption, error) {
+	id, err := nestedBlockIdentifier(nested, ctx, "id", scope, "option")
+	if err != nil {
+		return TrapOption{}, err
+	}
+	optionScope := fmt.Sprintf("%s option %q", scope, id)
+	if err := workerspec.ValidateSafeLabel(id, scope+" option", false); err != nil {
+		return TrapOption{}, err
+	}
+	if err := validateTrapOptionShape(nested, optionScope); err != nil {
+		return TrapOption{}, err
+	}
+	label, err := decodeTrapOptionLabel(nested, ctx, optionScope)
+	if err != nil {
+		return TrapOption{}, err
+	}
+	requireFeedback, err := decodeTrapOptionRequireFeedback(nested, ctx, optionScope)
+	if err != nil {
+		return TrapOption{}, err
+	}
+	return TrapOption{ID: id, Label: label, RequireFeedback: requireFeedback}, nil
+}
+
+func validateTrapOptionShape(nested *golden.HclBlock, optionScope string) error {
+	for _, attribute := range sortedKeys(nested.Attributes()) {
+		if _, ok := optionAttributes[attribute]; !ok {
+			return fmt.Errorf("unsupported argument %q in option block", attribute)
+		}
+	}
+	if len(nested.NestedBlocks()) != 0 {
+		return fmt.Errorf("%s does not allow nested blocks", optionScope)
+	}
+	return nil
+}
+
+func decodeTrapOptionLabel(nested *golden.HclBlock, ctx *hcl.EvalContext, optionScope string) (string, error) {
+	label, _, set, err := trapAttributeValue(nested, ctx, "label")
+	if err != nil {
+		return "", err
+	}
+	if !set {
+		return "", fmt.Errorf("%s requires the label argument", optionScope)
+	}
+	if !label.Type().Equals(cty.String) {
+		return "", fmt.Errorf("%s label must be a string", optionScope)
+	}
+	if !label.IsKnown() {
+		return "", fmt.Errorf("%s label must be known during plan", optionScope)
+	}
+	if strings.TrimSpace(label.AsString()) == "" {
+		return "", fmt.Errorf("%s label must not be empty", optionScope)
+	}
+	return label.AsString(), nil
+}
+
+func decodeTrapOptionRequireFeedback(nested *golden.HclBlock, ctx *hcl.EvalContext, optionScope string) (bool, error) {
+	feedback, _, feedbackSet, err := trapAttributeValue(nested, ctx, "require_feedback")
+	if err != nil {
+		return false, err
+	}
+	if !feedbackSet {
+		return false, nil
+	}
+	if !feedback.IsKnown() || !feedback.Type().Equals(cty.Bool) {
+		return false, fmt.Errorf("%s require_feedback must be a bool", optionScope)
+	}
+	return feedback.True(), nil
 }
 
 // decodeTrapReworks decodes every `rework` block of the trap. Pass-on and option-id

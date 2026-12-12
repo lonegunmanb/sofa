@@ -131,49 +131,110 @@ func (r *WorkerRunner) runDuoReviewArbitration(ctx context.Context, p duoReviewA
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	expert1, err := r.resolveDuoReviewExpert(p, sandboxruntime.NodeExpert1Role, duo.Expert1)
+	experts, err := r.resolveDuoReviewExperts(p, duo)
 	if err != nil {
 		return nil, err
+	}
+	hostQC, containerQC, err := r.prepareDuoReviewWorkspaces(ctx, p, experts)
+	if err != nil {
+		return nil, err
+	}
+	opinions, waitErr := r.runDuoReviewExperts(ctx, p, experts, hostQC, containerQC)
+	if waitErr != nil {
+		return nil, waitErr
+	}
+
+	outcome, err := session.EvaluateDuoReview(session.DuoReviewInput{
+		GatekeepersPassed:             true,
+		RequireHumanConfirmOnOverride: duo.RequireHumanConfirmOnOverride,
+		Expert1:                       opinions[0],
+		Expert2:                       opinions[1],
+	})
+	if err != nil {
+		return nil, fmt.Errorf("worker runner: evaluate duo_review: %w", err)
+	}
+	payload := buildArbitrationDecisionPayload(p, outcome, opinions)
+	result := &duoReviewArbitrationResult{
+		Outcome: outcome,
+		Payload: payload,
+		Expert1: opinions[0],
+		Expert2: opinions[1],
+	}
+	// The BaseSHA..HEAD diff is captured once, now, while the arbitrated workspace is still the
+	// final rework snapshot. The fresh QC prompt later consumes this snapshot instead of racing a
+	// second Git process after the pause/route decision.
+	if strings.TrimSpace(p.BaseSHA) != "" {
+		if err := r.captureDuoReviewDiff(ctx, p, result); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+func (r *WorkerRunner) resolveDuoReviewExperts(
+	p duoReviewArbitrationParams,
+	duo *arbitratorspec.DuoReviewConfig,
+) ([2]resolvedDuoReviewExpert, error) {
+	var experts [2]resolvedDuoReviewExpert
+	expert1, err := r.resolveDuoReviewExpert(p, sandboxruntime.NodeExpert1Role, duo.Expert1)
+	if err != nil {
+		return experts, err
 	}
 	expert2, err := r.resolveDuoReviewExpert(p, sandboxruntime.NodeExpert2Role, duo.Expert2)
 	if err != nil {
-		return nil, err
+		return experts, err
 	}
+	experts[0], experts[1] = expert1, expert2
+	return experts, nil
+}
 
+func (r *WorkerRunner) prepareDuoReviewWorkspaces(
+	ctx context.Context,
+	p duoReviewArbitrationParams,
+	experts [2]resolvedDuoReviewExpert,
+) (map[string]*hostQCWorkspace, *containerQCWorkspace, error) {
 	hostQC := map[string]*hostQCWorkspace{}
-	var containerQC *containerQCWorkspace
 	if sandboxspec.HostRuntime == p.QCSandbox.Runtime {
-		for _, resolved := range []resolvedDuoReviewExpert{expert1, expert2} {
-			clone, cloneErr := r.prepareHostQCWorkspace(ctx, p.ExecRoot, resolved.Role, p.WorkspaceDir, hostQCStateDirs{
+		for _, resolved := range experts {
+			clone, err := r.prepareHostQCWorkspace(ctx, p.ExecRoot, resolved.Role, p.WorkspaceDir, hostQCStateDirs{
 				ArtifactsDir: p.ArtifactsDir,
 				ImportsDir:   p.ImportsDir,
 			}, p.Round)
-			if cloneErr != nil {
-				return nil, fmt.Errorf("worker runner: prepare %s read-only workspace: %w", resolved.Role, cloneErr)
+			if err != nil {
+				return nil, nil, fmt.Errorf("worker runner: prepare %s read-only workspace: %w", resolved.Role, err)
 			}
 			hostQC[resolved.Role] = clone
 		}
-	} else {
-		containerQC, err = captureContainerQCGuard(p.NodeContainer, p.WorkspaceDir, hostQCStateDirs{
-			ArtifactsDir: p.ArtifactsDir,
-			ImportsDir:   p.ImportsDir,
-		}, p.Round, qcWorkspaceRestorerFor(r.deps.GitAdapter))
-		if err != nil {
-			return nil, err
-		}
-		if strictErr := containerQC.captureStrictWorkspace(); strictErr != nil {
-			return nil, strictErr
-		}
+		return hostQC, nil, nil
 	}
+	containerQC, err := captureContainerQCGuard(p.NodeContainer, p.WorkspaceDir, hostQCStateDirs{
+		ArtifactsDir: p.ArtifactsDir,
+		ImportsDir:   p.ImportsDir,
+	}, p.Round, qcWorkspaceRestorerFor(r.deps.GitAdapter))
+	if err != nil {
+		return nil, nil, err
+	}
+	if strictErr := containerQC.captureStrictWorkspace(); strictErr != nil {
+		return nil, nil, strictErr
+	}
+	return hostQC, containerQC, nil
+}
 
+func (r *WorkerRunner) runDuoReviewExperts(
+	ctx context.Context,
+	p duoReviewArbitrationParams,
+	experts [2]resolvedDuoReviewExpert,
+	hostQC map[string]*hostQCWorkspace,
+	containerQC *containerQCWorkspace,
+) ([2]session.ArbitratorOpinion, error) {
 	gatekeeperSummary := formatGatekeeperPassSummary(p.GatekeeperResults)
 	issues := p.Ledger.OpenIssuesSnapshot()
 
 	group, groupCtx := errgroup.WithContext(ctx)
 	// Indexed slots keep the concurrent writes race-free without a mutex: each goroutine owns
 	// exactly one index and the slice is read only after Wait returns.
-	opinions := make([]session.ArbitratorOpinion, 2)
-	for i, resolved := range []resolvedDuoReviewExpert{expert1, expert2} {
+	var opinions [2]session.ArbitratorOpinion
+	for i, resolved := range experts {
 		i, resolved := i, resolved
 		group.Go(func() error {
 			var workDir string
@@ -195,26 +256,21 @@ func (r *WorkerRunner) runDuoReviewArbitration(ctx context.Context, p duoReviewA
 		r.reapNodeContainerProcesses(p.Req)
 	}
 	if tamperErr := containerQC.verifyStrict(); tamperErr != nil {
-		return nil, fmt.Errorf("worker runner: duo_review expert isolation violation: %w", tamperErr)
+		return opinions, fmt.Errorf("worker runner: duo_review expert isolation violation: %w", tamperErr)
 	}
 	for role, clone := range hostQC {
 		if tamperErr := clone.verifyIsolation(); tamperErr != nil {
-			return nil, fmt.Errorf("worker runner: %s isolation violation: %w", role, tamperErr)
+			return opinions, fmt.Errorf("worker runner: %s isolation violation: %w", role, tamperErr)
 		}
 	}
-	if waitErr != nil {
-		return nil, waitErr
-	}
+	return opinions, waitErr
+}
 
-	outcome, err := session.EvaluateDuoReview(session.DuoReviewInput{
-		GatekeepersPassed:             true,
-		RequireHumanConfirmOnOverride: duo.RequireHumanConfirmOnOverride,
-		Expert1:                       opinions[0],
-		Expert2:                       opinions[1],
-	})
-	if err != nil {
-		return nil, fmt.Errorf("worker runner: evaluate duo_review: %w", err)
-	}
+func buildArbitrationDecisionPayload(
+	p duoReviewArbitrationParams,
+	outcome session.DuoReviewOutcome,
+	opinions [2]session.ArbitratorOpinion,
+) *ArbitrationDecisionPayload {
 	payload := &ArbitrationDecisionPayload{
 		TriggerRound:      p.Round,
 		RouteReason:       outcome.Reason,
@@ -233,26 +289,19 @@ func (r *WorkerRunner) runDuoReviewArbitration(ctx context.Context, p duoReviewA
 			payload.Expert2 = &op
 		}
 	}
-	result := &duoReviewArbitrationResult{
-		Outcome: outcome,
-		Payload: payload,
-		Expert1: opinions[0],
-		Expert2: opinions[1],
+	return payload
+}
+
+func (r *WorkerRunner) captureDuoReviewDiff(ctx context.Context, p duoReviewArbitrationParams, result *duoReviewArbitrationResult) error {
+	diff, headSHA, trimmed, err := r.captureWorkspaceDiff(ctx, p.WorkspaceDir, p.BaseSHA, arbitrationDiffLimitBytes)
+	if err != nil {
+		return fmt.Errorf("worker runner: capture duo_review workspace diff: %w", err)
 	}
-	// The BaseSHA..HEAD diff is captured once, now, while the arbitrated workspace is still the
-	// final rework snapshot. The fresh QC prompt later consumes this snapshot instead of racing a
-	// second Git process after the pause/route decision.
-	if strings.TrimSpace(p.BaseSHA) != "" {
-		diff, headSHA, trimmed, diffErr := r.captureWorkspaceDiff(ctx, p.WorkspaceDir, p.BaseSHA, arbitrationDiffLimitBytes)
-		if diffErr != nil {
-			return nil, fmt.Errorf("worker runner: capture duo_review workspace diff: %w", diffErr)
-		}
-		result.BaseSHA = p.BaseSHA
-		result.HeadSHA = headSHA
-		result.Diff = diff
-		result.DiffTrim = trimmed
-	}
-	return result, nil
+	result.BaseSHA = p.BaseSHA
+	result.HeadSHA = headSHA
+	result.Diff = diff
+	result.DiffTrim = trimmed
+	return nil
 }
 
 // runDuoReviewExpert opens one role-scoped read-only session and drives it to an accepted opinion.
@@ -262,63 +311,15 @@ func (r *WorkerRunner) runDuoReviewExpert(ctx context.Context, p duoReviewArbitr
 	if workspaceDir == "" {
 		workspaceDir = p.WorkspaceDir
 	}
-	containerSkillsRoot := ""
-	if !isHost {
-		containerSkillsRoot = dirJoin(sandboxruntime.ContainerSkillsDir, expert.Role)
-	}
-	skills, err := prepareSessionSkills(sessionSkillsInput{
-		SkillDirectories:    expert.Config.SkillDirectories,
-		Skills:              expert.Config.Skills,
-		DisabledSkills:      expert.Config.DisabledSkills,
-		BundleDir:           p.Req.BundleDir,
-		WorkspaceDir:        workspaceDir,
-		ImportsDir:          p.ImportsDir,
-		SandboxMounts:       p.QCSandbox.Mounts,
-		StageRootDir:        expert.Paths.SkillsDir,
-		ContainerSkillsRoot: containerSkillsRoot,
-		HostMode:            isHost,
-	})
+	expert, err := prepareDuoExpertSkills(p, expert, isHost, workspaceDir)
 	if err != nil {
 		return session.ArbitratorOpinion{}, err
 	}
-	expert.Skills = skills
-
-	var matProvider *harnessruntime.ProviderConfig
-	if expert.HasProvider {
-		mat, matErr := harnessruntime.MaterializeProviderConfig(expert.Provider, expert.Model, effectiveModelID(expert.Model, expert.Profile), p.LookupEnv)
-		if matErr != nil {
-			return session.ArbitratorOpinion{}, matErr
-		}
-		matProvider = &mat
-	}
-	matHarnessEnv, err := harnessruntime.MaterializeHarnessEnv(expert.Harness.EnvRefs, p.LookupEnv)
+	matProvider, matHarnessEnv, harnessOpts, err := materializeDuoExpertRuntime(p, expert)
 	if err != nil {
 		return session.ArbitratorOpinion{}, err
 	}
-	harnessOpts, err := harnessruntime.MarshalHarnessOptions(expert.Harness.Options)
-	if err != nil {
-		return session.ArbitratorOpinion{}, err
-	}
-
-	layout := sandboxruntime.SessionMountLayout{
-		Sandbox:              p.QCSandbox,
-		HostOS:               p.HostOS,
-		ForAgentSession:      true,
-		Entrypoint:           "/.sofa/harness/sofa-harness-" + expert.Harness.Name,
-		WorkingDir:           ".",
-		HostWorkspaceDir:     workspaceDir,
-		ReadOnlyWorkspace:    true,
-		BundleDir:            p.Req.BundleDir,
-		SkillsDir:            expert.Skills.HostSkillsDir,
-		ImportsDir:           p.ImportsDir,
-		ArtifactsDir:         p.ArtifactsDir,
-		ReadOnlyArtifacts:    true,
-		ToolsDir:             expert.Paths.ToolsDir,
-		SessionStoreDir:      expert.Paths.StoreDir,
-		ToolIPCDir:           expert.Paths.ToolIPCDir,
-		NestingStorageVolume: "",
-		AllocatedDevices:     p.Req.AllocatedDevices,
-	}
+	layout := duoExpertMountLayout(p, expert, workspaceDir)
 
 	sink, _ := newRoundPluginLogSink(p.Req, expert.Role, p.Round)
 	defer func() { _ = sink.Close() }()
@@ -342,41 +343,11 @@ func (r *WorkerRunner) runDuoReviewExpert(ctx context.Context, p duoReviewArbitr
 	// experts finish, outside errgroup.Wait.
 	defer func() { _ = handle.Close() }()
 
-	var toolExec *toolruntime.Executor
-	if len(expert.Bindings) > 0 {
-		if scrubErr := toolruntime.ScrubToolIPCDir(expert.Paths.ToolIPCDir, isHost); scrubErr != nil {
-			return session.ArbitratorOpinion{}, scrubErr
-		}
-		containerIPCDir := ""
-		if isHost {
-			containerIPCDir = ""
-		} else if expert.Role == sandboxruntime.NodeExpert1Role {
-			containerIPCDir = sandboxruntime.NodeExpert1ToolIPCDir
-		} else {
-			containerIPCDir = sandboxruntime.NodeExpert2ToolIPCDir
-		}
-		toolExec = toolruntime.NewExecutor(toolruntime.ExecutorOptions{
-			WorkspaceDir:        workspaceDir,
-			ImportsDir:          p.ImportsDir,
-			BundleDir:           p.Req.BundleDir,
-			Exec:                r.toolExecForContainer(handle.ContainerID(), p.Req.AllocatedDevices),
-			LookupEnv:           p.LookupEnv,
-			HostMode:            isHost,
-			HostToolsDir:        expert.Paths.ToolsDir,
-			ContainerToolsDir:   dirJoin(sandboxruntime.ContainerToolsDir, expert.Role),
-			SkillDirs:           absoluteSkillDirs(expert.Skills.SkillDirectories),
-			HostToolIPCDir:      expert.Paths.ToolIPCDir,
-			ContainerToolIPCDir: containerIPCDir,
-			Redactor:            SecretRedactorFromContext(ctx),
-		})
+	toolExec, err := r.buildDuoExpertToolExecutor(ctx, p, expert, handle, workspaceDir, isHost)
+	if err != nil {
+		return session.ArbitratorOpinion{}, err
 	}
-
-	workingDir := sandboxruntime.DefaultContainerWorkingDir
-	sessionStoreDir := dirJoin(sandboxruntime.ContainerSessionStoreDir, expert.Role)
-	if isHost {
-		workingDir = workspaceDir
-		sessionStoreDir = expert.Paths.StoreDir
-	}
+	workingDir, sessionStoreDir := duoExpertWorkingDirs(expert, workspaceDir, isHost)
 	prompt := session.FormatArbitratorExpertPrompt(session.ArbitratorExpertPromptInput{
 		ExpertRole:        expert.Role,
 		Round:             p.Round,
@@ -385,23 +356,7 @@ func (r *WorkerRunner) runDuoReviewExpert(ctx context.Context, p duoReviewArbitr
 		GatekeeperSummary: gatekeeperSummary,
 		QCIssues:          issues,
 	})
-	baseSession := harnessruntime.SessionConfig{
-		Model:                 expert.Model,
-		Profile:               expert.Profile,
-		ReasoningEffort:       expert.ReasoningEffort,
-		SystemPrompt:          buildDuoReviewExpertSystemPrompt(expert.Role, workspaceDir, expert, isHost),
-		WorkingDirectory:      workingDir,
-		SessionStoreDirectory: sessionStoreDir,
-		PermissionMode:        expert.Permission,
-		Provider:              matProvider,
-		HarnessEnv:            matHarnessEnv,
-		HarnessOptionsJSON:    harnessOpts,
-		AvailableTools:        toToolFilter(expert.Config.AllowedTools),
-		ExcludedTools:         toToolFilter(expert.Config.DisallowedTools),
-		SkillDirectories:      expert.Skills.SkillDirectories,
-		Skills:                expert.Skills.Skills,
-		DisabledSkills:        expert.Skills.DisabledSkills,
-	}
+	baseSession := duoExpertBaseSession(expert, workspaceDir, isHost, workingDir, sessionStoreDir, matProvider, matHarnessEnv, harnessOpts)
 	result, err := session.RunArbitratorPhase(ctx, session.ArbitratorSessionConfig{
 		Opener:                handle.Opener(),
 		BaseSession:           baseSession,
@@ -429,6 +384,155 @@ func (r *WorkerRunner) runDuoReviewExpert(ctx context.Context, p duoReviewArbitr
 	return result.Opinion, nil
 }
 
+func prepareDuoExpertSkills(
+	p duoReviewArbitrationParams,
+	expert resolvedDuoReviewExpert,
+	isHost bool,
+	workspaceDir string,
+) (resolvedDuoReviewExpert, error) {
+	containerSkillsRoot := ""
+	if !isHost {
+		containerSkillsRoot = dirJoin(sandboxruntime.ContainerSkillsDir, expert.Role)
+	}
+	skills, err := prepareSessionSkills(sessionSkillsInput{
+		SkillDirectories:    expert.Config.SkillDirectories,
+		Skills:              expert.Config.Skills,
+		DisabledSkills:      expert.Config.DisabledSkills,
+		BundleDir:           p.Req.BundleDir,
+		WorkspaceDir:        workspaceDir,
+		ImportsDir:          p.ImportsDir,
+		SandboxMounts:       p.QCSandbox.Mounts,
+		StageRootDir:        expert.Paths.SkillsDir,
+		ContainerSkillsRoot: containerSkillsRoot,
+		HostMode:            isHost,
+	})
+	if err != nil {
+		return expert, err
+	}
+	expert.Skills = skills
+	return expert, nil
+}
+
+func materializeDuoExpertRuntime(
+	p duoReviewArbitrationParams,
+	expert resolvedDuoReviewExpert,
+) (*harnessruntime.ProviderConfig, map[string]string, []byte, error) {
+	var matProvider *harnessruntime.ProviderConfig
+	if expert.HasProvider {
+		mat, err := harnessruntime.MaterializeProviderConfig(expert.Provider, expert.Model, effectiveModelID(expert.Model, expert.Profile), p.LookupEnv)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		matProvider = &mat
+	}
+	matHarnessEnv, err := harnessruntime.MaterializeHarnessEnv(expert.Harness.EnvRefs, p.LookupEnv)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	harnessOpts, err := harnessruntime.MarshalHarnessOptions(expert.Harness.Options)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return matProvider, matHarnessEnv, harnessOpts, nil
+}
+
+func duoExpertMountLayout(p duoReviewArbitrationParams, expert resolvedDuoReviewExpert, workspaceDir string) sandboxruntime.SessionMountLayout {
+	return sandboxruntime.SessionMountLayout{
+		Sandbox:              p.QCSandbox,
+		HostOS:               p.HostOS,
+		ForAgentSession:      true,
+		Entrypoint:           "/.sofa/harness/sofa-harness-" + expert.Harness.Name,
+		WorkingDir:           ".",
+		HostWorkspaceDir:     workspaceDir,
+		ReadOnlyWorkspace:    true,
+		BundleDir:            p.Req.BundleDir,
+		SkillsDir:            expert.Skills.HostSkillsDir,
+		ImportsDir:           p.ImportsDir,
+		ArtifactsDir:         p.ArtifactsDir,
+		ReadOnlyArtifacts:    true,
+		ToolsDir:             expert.Paths.ToolsDir,
+		SessionStoreDir:      expert.Paths.StoreDir,
+		ToolIPCDir:           expert.Paths.ToolIPCDir,
+		NestingStorageVolume: "",
+		AllocatedDevices:     p.Req.AllocatedDevices,
+	}
+}
+
+func (r *WorkerRunner) buildDuoExpertToolExecutor(
+	ctx context.Context,
+	p duoReviewArbitrationParams,
+	expert resolvedDuoReviewExpert,
+	handle SessionHandle,
+	workspaceDir string,
+	isHost bool,
+) (*toolruntime.Executor, error) {
+	if len(expert.Bindings) == 0 {
+		return nil, nil
+	}
+	if err := toolruntime.ScrubToolIPCDir(expert.Paths.ToolIPCDir, isHost); err != nil {
+		return nil, err
+	}
+	containerIPCDir := ""
+	if isHost {
+		containerIPCDir = ""
+	} else if expert.Role == sandboxruntime.NodeExpert1Role {
+		containerIPCDir = sandboxruntime.NodeExpert1ToolIPCDir
+	} else {
+		containerIPCDir = sandboxruntime.NodeExpert2ToolIPCDir
+	}
+	return toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		WorkspaceDir:        workspaceDir,
+		ImportsDir:          p.ImportsDir,
+		BundleDir:           p.Req.BundleDir,
+		Exec:                r.toolExecForContainer(handle.ContainerID(), p.Req.AllocatedDevices),
+		LookupEnv:           p.LookupEnv,
+		HostMode:            isHost,
+		HostToolsDir:        expert.Paths.ToolsDir,
+		ContainerToolsDir:   dirJoin(sandboxruntime.ContainerToolsDir, expert.Role),
+		SkillDirs:           absoluteSkillDirs(expert.Skills.SkillDirectories),
+		HostToolIPCDir:      expert.Paths.ToolIPCDir,
+		ContainerToolIPCDir: containerIPCDir,
+		Redactor:            SecretRedactorFromContext(ctx),
+	}), nil
+}
+
+func duoExpertWorkingDirs(expert resolvedDuoReviewExpert, workspaceDir string, isHost bool) (string, string) {
+	workingDir := sandboxruntime.DefaultContainerWorkingDir
+	sessionStoreDir := dirJoin(sandboxruntime.ContainerSessionStoreDir, expert.Role)
+	if isHost {
+		workingDir = workspaceDir
+		sessionStoreDir = expert.Paths.StoreDir
+	}
+	return workingDir, sessionStoreDir
+}
+
+func duoExpertBaseSession(
+	expert resolvedDuoReviewExpert,
+	workspaceDir string,
+	isHost bool,
+	workingDir, sessionStoreDir string,
+	matProvider *harnessruntime.ProviderConfig,
+	matHarnessEnv map[string]string,
+	harnessOpts []byte,
+) harnessruntime.SessionConfig {
+	return harnessruntime.SessionConfig{
+		Model:                 expert.Model,
+		Profile:               expert.Profile,
+		ReasoningEffort:       expert.ReasoningEffort,
+		SystemPrompt:          buildDuoReviewExpertSystemPrompt(expert.Role, workspaceDir, expert, isHost),
+		WorkingDirectory:      workingDir,
+		SessionStoreDirectory: sessionStoreDir,
+		PermissionMode:        expert.Permission,
+		Provider:              matProvider,
+		HarnessEnv:            matHarnessEnv,
+		HarnessOptionsJSON:    harnessOpts,
+		AvailableTools:        toToolFilter(expert.Config.AllowedTools),
+		ExcludedTools:         toToolFilter(expert.Config.DisallowedTools),
+		SkillDirectories:      expert.Skills.SkillDirectories,
+		Skills:                expert.Skills.Skills,
+		DisabledSkills:        expert.Skills.DisabledSkills,
+	}
+}
 func (r *WorkerRunner) resolveDuoReviewExpert(p duoReviewArbitrationParams, role string, raw arbitratorspec.ExpertConfig) (resolvedDuoReviewExpert, error) {
 	expert := resolvedDuoReviewExpert{
 		Role:            role,

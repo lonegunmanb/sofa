@@ -63,32 +63,7 @@ const migrationCommitMessageFormat = "sofa(migrate): source=%s..%s target=%s"
 // change onto the new target base. Any conflict or unmerged index entry aborts automatic migration
 // and returns the clean target SHA so the caller never stages conflict markers.
 func (a *CLIAdapter) BuildMigrationStart(ctx context.Context, workspaceDir string, req MigrationStartRequest) (MigrationStartResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return MigrationStartResult{}, err
-	}
-	if strings.TrimSpace(workspaceDir) == "" {
-		return MigrationStartResult{}, errors.New("migration workspace directory is required")
-	}
-	if !IsValidCommitSHA(req.TargetSHA) {
-		return MigrationStartResult{}, fmt.Errorf("%w: target_sha %q", ErrInvalidBaseSHA, req.TargetSHA)
-	}
-	if !IsValidCommitSHA(req.SourceBaseSHA) {
-		return MigrationStartResult{}, fmt.Errorf("%w: source_base_sha %q", ErrInvalidBaseSHA, req.SourceBaseSHA)
-	}
-	if !IsValidCommitSHA(req.SourceFinalSHA) {
-		return MigrationStartResult{}, fmt.Errorf("%w: source_final_sha %q", ErrInvalidBaseSHA, req.SourceFinalSHA)
-	}
-	if strings.TrimSpace(req.RepoURL) == "" {
-		return MigrationStartResult{}, errors.New("repository url is required")
-	}
-	cleanURL, err := validateRepoURLForCLI(req.RepoURL)
-	if err != nil {
-		return MigrationStartResult{}, err
-	}
-	sourceBranch, err := validateBranchForCLI(req.SourceBranch)
+	plan, err := planMigrationStart(ctx, workspaceDir, req)
 	if err != nil {
 		return MigrationStartResult{}, err
 	}
@@ -99,89 +74,162 @@ func (a *CLIAdapter) BuildMigrationStart(ctx context.Context, workspaceDir strin
 	}
 	defer cleanup()
 
-	target := strings.ToLower(req.TargetSHA)
-	base := strings.ToLower(req.SourceBaseSHA)
-	final := strings.ToLower(req.SourceFinalSHA)
-
 	// The source branch is the only place the previous baseline's final commit is guaranteed to be
 	// reachable; the prepared target workspace only carries the new base history.
-	refspec := "+" + fullBranchRef(sourceBranch) + ":refs/remotes/sofa/migrate-source"
-	if _, _, _, err := a.runRemoteGit(ctx, workspaceDir, env, secrets, "fetch", "--no-tags", cleanURL, refspec); err != nil {
-		return MigrationStartResult{}, fmt.Errorf("migration fetch source branch %q: %w", sourceBranch, err)
+	refspec := "+" + fullBranchRef(plan.sourceBranch) + ":refs/remotes/sofa/migrate-source"
+	if _, _, _, err := a.runRemoteGit(ctx, workspaceDir, env, secrets, "fetch", "--no-tags", plan.cleanURL, refspec); err != nil {
+		return MigrationStartResult{}, fmt.Errorf("migration fetch source branch %q: %w", plan.sourceBranch, err)
 	}
-	if !a.commitObjectExists(ctx, workspaceDir, env, secrets, final) {
-		return MigrationStartResult{}, fmt.Errorf("migration source final commit %s is not available", final)
+	if !a.commitObjectExists(ctx, workspaceDir, env, secrets, plan.final) {
+		return MigrationStartResult{}, fmt.Errorf("migration source final commit %s is not available", plan.final)
 	}
-	if base == final {
-		return MigrationStartResult{StartSHA: target}, nil
+	if plan.base == plan.final {
+		return MigrationStartResult{StartSHA: plan.target}, nil
 	}
-	if _, _, code, err := a.runGit(ctx, workspaceDir, env, secrets, "merge-base", "--is-ancestor", base, final); err != nil {
+	if _, _, code, err := a.runGit(ctx, workspaceDir, env, secrets, "merge-base", "--is-ancestor", plan.base, plan.final); err != nil {
 		if code == 1 {
-			return MigrationStartResult{}, fmt.Errorf("migration source base %s is not an ancestor of %s", base, final)
+			return MigrationStartResult{}, fmt.Errorf("migration source base %s is not an ancestor of %s", plan.base, plan.final)
 		}
 		return MigrationStartResult{}, err
 	}
 
-	changed, err := a.sourceChangedPaths(ctx, workspaceDir, env, secrets, base, final)
+	patch, done, err := a.migrationPatchForRequest(ctx, workspaceDir, env, secrets, plan, req)
 	if err != nil {
 		return MigrationStartResult{}, err
+	}
+	if done {
+		return MigrationStartResult{StartSHA: plan.target}, nil
+	}
+
+	indexPath, indexEnv, err := createMigrationIndex(env)
+	if err != nil {
+		return MigrationStartResult{}, err
+	}
+	defer func() { _ = os.Remove(indexPath) }()
+
+	conflict, err := a.applyMigrationPatchToIndex(ctx, workspaceDir, env, secrets, indexEnv, plan.target, patch)
+	if err != nil {
+		return MigrationStartResult{}, err
+	}
+	if conflict != nil {
+		return *conflict, nil
+	}
+	return a.finalizeMigrationCommit(ctx, workspaceDir, env, secrets, indexEnv, plan)
+}
+
+type migrationStartPlan struct {
+	cleanURL     string
+	sourceBranch string
+	target       string
+	base         string
+	final        string
+}
+
+func planMigrationStart(ctx context.Context, workspaceDir string, req MigrationStartRequest) (migrationStartPlan, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return migrationStartPlan{}, err
+	}
+	if strings.TrimSpace(workspaceDir) == "" {
+		return migrationStartPlan{}, errors.New("migration workspace directory is required")
+	}
+	if !IsValidCommitSHA(req.TargetSHA) {
+		return migrationStartPlan{}, fmt.Errorf("%w: target_sha %q", ErrInvalidBaseSHA, req.TargetSHA)
+	}
+	if !IsValidCommitSHA(req.SourceBaseSHA) {
+		return migrationStartPlan{}, fmt.Errorf("%w: source_base_sha %q", ErrInvalidBaseSHA, req.SourceBaseSHA)
+	}
+	if !IsValidCommitSHA(req.SourceFinalSHA) {
+		return migrationStartPlan{}, fmt.Errorf("%w: source_final_sha %q", ErrInvalidBaseSHA, req.SourceFinalSHA)
+	}
+	if strings.TrimSpace(req.RepoURL) == "" {
+		return migrationStartPlan{}, errors.New("repository url is required")
+	}
+	cleanURL, err := validateRepoURLForCLI(req.RepoURL)
+	if err != nil {
+		return migrationStartPlan{}, err
+	}
+	sourceBranch, err := validateBranchForCLI(req.SourceBranch)
+	if err != nil {
+		return migrationStartPlan{}, err
+	}
+	return migrationStartPlan{
+		cleanURL:     cleanURL,
+		sourceBranch: sourceBranch,
+		target:       strings.ToLower(req.TargetSHA),
+		base:         strings.ToLower(req.SourceBaseSHA),
+		final:        strings.ToLower(req.SourceFinalSHA),
+	}, nil
+}
+
+func (a *CLIAdapter) migrationPatchForRequest(
+	ctx context.Context,
+	workspaceDir string,
+	env, secrets []string,
+	plan migrationStartPlan,
+	req MigrationStartRequest,
+) (string, bool, error) {
+	changed, err := a.sourceChangedPaths(ctx, workspaceDir, env, secrets, plan.base, plan.final)
+	if err != nil {
+		return "", false, err
 	}
 	kept := filterAuthorizedMigrationPaths(changed, req.WritablePaths, req.ForbiddenPrefixes)
 	if len(kept) == 0 {
-		return MigrationStartResult{StartSHA: target}, nil
+		return "", true, nil
 	}
-
-	patch, err := a.migrationPatch(ctx, workspaceDir, env, secrets, base, final, kept)
+	patch, err := a.migrationPatch(ctx, workspaceDir, env, secrets, plan.base, plan.final, kept)
 	if err != nil {
-		return MigrationStartResult{}, err
+		return "", false, err
 	}
 	if strings.TrimSpace(patch) == "" {
-		return MigrationStartResult{StartSHA: target}, nil
+		return "", true, nil
 	}
+	return patch, false, nil
+}
 
+func createMigrationIndex(env []string) (string, []string, error) {
 	indexFile, err := os.CreateTemp("", "sofa-migration-index-*")
 	if err != nil {
-		return MigrationStartResult{}, fmt.Errorf("create migration index: %w", err)
+		return "", nil, fmt.Errorf("create migration index: %w", err)
 	}
 	indexPath := indexFile.Name()
 	if closeErr := indexFile.Close(); closeErr != nil {
 		_ = os.Remove(indexPath)
-		return MigrationStartResult{}, fmt.Errorf("close migration index: %w", closeErr)
+		return "", nil, fmt.Errorf("close migration index: %w", closeErr)
 	}
-	defer func() { _ = os.Remove(indexPath) }()
 	indexEnv := append(append([]string(nil), env...), "GIT_INDEX_FILE="+indexPath)
+	return indexPath, indexEnv, nil
+}
 
+func (a *CLIAdapter) applyMigrationPatchToIndex(
+	ctx context.Context,
+	workspaceDir string,
+	env, secrets, indexEnv []string,
+	target, patch string,
+) (*MigrationStartResult, error) {
 	if _, _, _, err := a.runGit(ctx, workspaceDir, indexEnv, secrets, "read-tree", target); err != nil {
-		return MigrationStartResult{}, fmt.Errorf("migration read target tree: %w", err)
+		return nil, fmt.Errorf("migration read target tree: %w", err)
 	}
 
-	patchFile, err := os.CreateTemp("", "sofa-migration-patch-*")
+	patchPath, err := writeMigrationPatchFile(patch)
 	if err != nil {
-		return MigrationStartResult{}, fmt.Errorf("create migration patch: %w", err)
-	}
-	patchPath := patchFile.Name()
-	if _, err := patchFile.WriteString(patch); err != nil {
-		_ = patchFile.Close()
-		_ = os.Remove(patchPath)
-		return MigrationStartResult{}, fmt.Errorf("write migration patch: %w", err)
-	}
-	if closeErr := patchFile.Close(); closeErr != nil {
-		_ = os.Remove(patchPath)
-		return MigrationStartResult{}, fmt.Errorf("close migration patch: %w", closeErr)
+		return nil, err
 	}
 	defer func() { _ = os.Remove(patchPath) }()
 
 	_, stderr, applyCode, applyErr := a.runGit(ctx, workspaceDir, indexEnv, secrets, "apply", "--cached", "--3way", "--whitespace=nowarn", patchPath)
 	conflicts, conflictErr := a.migrationUnmergedPaths(ctx, workspaceDir, indexEnv, secrets)
 	if conflictErr != nil {
-		return MigrationStartResult{}, fmt.Errorf("migration inspect unmerged entries: %w", conflictErr)
+		return nil, fmt.Errorf("migration inspect unmerged entries: %w", conflictErr)
 	}
 	if len(conflicts) > 0 {
 		details := strings.TrimSpace(stderr)
 		if details == "" && applyErr != nil {
 			details = applyErr.Error()
 		}
-		return MigrationStartResult{
+		return &MigrationStartResult{
 			StartSHA:      target,
 			Conflicted:    true,
 			ConflictFiles: conflicts,
@@ -190,11 +238,37 @@ func (a *CLIAdapter) BuildMigrationStart(ctx context.Context, workspaceDir strin
 	}
 	if applyErr != nil || applyCode != 0 {
 		if applyErr != nil {
-			return MigrationStartResult{}, fmt.Errorf("migration apply filtered patch: %w", applyErr)
+			return nil, fmt.Errorf("migration apply filtered patch: %w", applyErr)
 		}
-		return MigrationStartResult{}, fmt.Errorf("migration apply filtered patch exited with code %d", applyCode)
+		return nil, fmt.Errorf("migration apply filtered patch exited with code %d", applyCode)
 	}
+	return nil, nil
+}
 
+func writeMigrationPatchFile(patch string) (string, error) {
+	patchFile, err := os.CreateTemp("", "sofa-migration-patch-*")
+	if err != nil {
+		return "", fmt.Errorf("create migration patch: %w", err)
+	}
+	patchPath := patchFile.Name()
+	if _, err := patchFile.WriteString(patch); err != nil {
+		_ = patchFile.Close()
+		_ = os.Remove(patchPath)
+		return "", fmt.Errorf("write migration patch: %w", err)
+	}
+	if closeErr := patchFile.Close(); closeErr != nil {
+		_ = os.Remove(patchPath)
+		return "", fmt.Errorf("close migration patch: %w", closeErr)
+	}
+	return patchPath, nil
+}
+
+func (a *CLIAdapter) finalizeMigrationCommit(
+	ctx context.Context,
+	workspaceDir string,
+	env, secrets, indexEnv []string,
+	plan migrationStartPlan,
+) (MigrationStartResult, error) {
 	treeOut, _, _, err := a.runGit(ctx, workspaceDir, indexEnv, secrets, "write-tree")
 	if err != nil {
 		return MigrationStartResult{}, fmt.Errorf("migration write tree: %w", err)
@@ -203,21 +277,21 @@ func (a *CLIAdapter) BuildMigrationStart(ctx context.Context, workspaceDir strin
 	if !IsValidCommitSHA(treeSHA) {
 		return MigrationStartResult{}, fmt.Errorf("migration produced an invalid tree sha %q", treeSHA)
 	}
-	targetTreeSHA, err := a.commitTreeSHA(ctx, workspaceDir, env, secrets, target)
+	targetTreeSHA, err := a.commitTreeSHA(ctx, workspaceDir, env, secrets, plan.target)
 	if err != nil {
 		return MigrationStartResult{}, err
 	}
 	if treeSHA == targetTreeSHA {
 		// The filtered net change did not alter the target tree; M1 is already the correct start.
-		return MigrationStartResult{StartSHA: target}, nil
+		return MigrationStartResult{StartSHA: plan.target}, nil
 	}
 
-	commitEnv, err := a.deterministicCommitEnv(ctx, workspaceDir, env, secrets, final)
+	commitEnv, err := a.deterministicCommitEnv(ctx, workspaceDir, env, secrets, plan.final)
 	if err != nil {
 		return MigrationStartResult{}, err
 	}
-	message := fmt.Sprintf(migrationCommitMessageFormat, base, final, target)
-	out, _, _, err := a.runGit(ctx, workspaceDir, commitEnv, secrets, "commit-tree", treeSHA, "-p", target, "-m", message)
+	message := fmt.Sprintf(migrationCommitMessageFormat, plan.base, plan.final, plan.target)
+	out, _, _, err := a.runGit(ctx, workspaceDir, commitEnv, secrets, "commit-tree", treeSHA, "-p", plan.target, "-m", message)
 	if err != nil {
 		return MigrationStartResult{}, fmt.Errorf("migration commit-tree: %w", err)
 	}

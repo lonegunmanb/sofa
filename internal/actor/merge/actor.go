@@ -189,59 +189,91 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *EnqueueCandidate
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	input, err := parseEnqueueCandidateRequest(a, req)
+	if err != nil {
+		return nil, err
+	}
+	return a.enqueueCandidateTicket(ctx, req, input)
+}
+
+type enqueueCandidateInput struct {
+	runID              string
+	mergeAddr          string
+	sourceAddr         string
+	repoURL            string
+	candidateBranch    string
+	candidateCommitSHA string
+	targetBranch       string
+	mergeEpoch         uint64
+	tokenRef           *string
+	sshKeyRef          *string
+}
+
+func parseEnqueueCandidateRequest(a *MergeActor, req *EnqueueCandidateReq) (enqueueCandidateInput, error) {
 	if req == nil {
-		return nil, errors.New("merge: enqueue candidate request is nil")
+		return enqueueCandidateInput{}, errors.New("merge: enqueue candidate request is nil")
 	}
 
-	runID := strings.TrimSpace(req.RunID)
-	mergeAddr := strings.TrimSpace(req.MergeNodeAddr)
-	sourceAddr := strings.TrimSpace(req.SourceNodeAddr)
-	repoURL := strings.TrimSpace(req.RepoURL)
-	if runID == "" || mergeAddr == "" || sourceAddr == "" {
-		return nil, errors.New("merge: run_id, merge_node_addr, and source_node_addr are required")
+	input := enqueueCandidateInput{
+		runID:              strings.TrimSpace(req.RunID),
+		mergeAddr:          strings.TrimSpace(req.MergeNodeAddr),
+		sourceAddr:         strings.TrimSpace(req.SourceNodeAddr),
+		repoURL:            strings.TrimSpace(req.RepoURL),
+		candidateCommitSHA: strings.TrimSpace(req.CandidateCommitSHA),
+	}
+	if input.runID == "" || input.mergeAddr == "" || input.sourceAddr == "" {
+		return enqueueCandidateInput{}, errors.New("merge: run_id, merge_node_addr, and source_node_addr are required")
 	}
 	if req.SourceEpoch == 0 {
-		return nil, errors.New("merge: source_epoch must be > 0")
+		return enqueueCandidateInput{}, errors.New("merge: source_epoch must be > 0")
 	}
-	if repoURL == "" {
-		return nil, errors.New("merge: repo_url is required")
+	if input.repoURL == "" {
+		return enqueueCandidateInput{}, errors.New("merge: repo_url is required")
 	}
 	cleanCandidate, err := git.NormalizeBranchName(req.CandidateBranch)
 	if err != nil {
-		return nil, fmt.Errorf("merge: invalid candidate_branch: %w", err)
+		return enqueueCandidateInput{}, fmt.Errorf("merge: invalid candidate_branch: %w", err)
 	}
-	candidateCommitSHA := strings.TrimSpace(req.CandidateCommitSHA)
-	if candidateCommitSHA != "" && !git.IsValidCommitSHA(candidateCommitSHA) {
-		return nil, fmt.Errorf("merge: invalid candidate_commit_sha %q", candidateCommitSHA)
+	input.candidateBranch = cleanCandidate
+	if input.candidateCommitSHA != "" && !git.IsValidCommitSHA(input.candidateCommitSHA) {
+		return enqueueCandidateInput{}, fmt.Errorf("merge: invalid candidate_commit_sha %q", input.candidateCommitSHA)
 	}
 
-	targetBranch, err := EffectiveTargetBranch(runID, mergeAddr)
+	targetBranch, err := EffectiveTargetBranch(input.runID, input.mergeAddr)
 	if err != nil {
-		return nil, err
+		return enqueueCandidateInput{}, err
 	}
 	// In async mode RunActor owns branch registration before enqueue, so MergeActor must
 	// never call back upward from its dispatch turn.
 	if a.isAsyncMode() && !req.BranchPreRegistered {
-		return nil, fmt.Errorf("%w: candidate branch must be pre-registered", ErrInvalidTarget)
+		return enqueueCandidateInput{}, fmt.Errorf("%w: candidate branch must be pre-registered", ErrInvalidTarget)
+	}
+	input.targetBranch = targetBranch
+
+	input.mergeEpoch = req.MergeEpoch
+	if input.mergeEpoch == 0 {
+		input.mergeEpoch = 1
 	}
 
-	mergeEpoch := req.MergeEpoch
-	if mergeEpoch == 0 {
-		mergeEpoch = 1
+	input.tokenRef = cloneStrPtr(req.TokenRef)
+	input.sshKeyRef = cloneStrPtr(req.SSHKeyRef)
+	if input.tokenRef == nil && req.Auth.TokenRef != nil {
+		input.tokenRef = cloneStrPtr(req.Auth.TokenRef)
 	}
+	if input.sshKeyRef == nil && req.Auth.SSHKeyRef != nil {
+		input.sshKeyRef = cloneStrPtr(req.Auth.SSHKeyRef)
+	}
+	if input.tokenRef != nil && input.sshKeyRef != nil {
+		return enqueueCandidateInput{}, errors.New("merge: token_ref and ssh_key_ref are mutually exclusive")
+	}
+	return input, nil
+}
 
-	tokenRef := cloneStrPtr(req.TokenRef)
-	sshKeyRef := cloneStrPtr(req.SSHKeyRef)
-	if tokenRef == nil && req.Auth.TokenRef != nil {
-		tokenRef = cloneStrPtr(req.Auth.TokenRef)
-	}
-	if sshKeyRef == nil && req.Auth.SSHKeyRef != nil {
-		sshKeyRef = cloneStrPtr(req.Auth.SSHKeyRef)
-	}
-	if tokenRef != nil && sshKeyRef != nil {
-		return nil, errors.New("merge: token_ref and ssh_key_ref are mutually exclusive")
-	}
-
+func (a *MergeActor) enqueueCandidateTicket(
+	ctx context.Context,
+	req *EnqueueCandidateReq,
+	input enqueueCandidateInput,
+) (*EnqueueCandidateResp, error) {
 	a.mu.Lock()
 	state, err := a.loadStateLocked(ctx)
 	if err != nil {
@@ -249,7 +281,7 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *EnqueueCandidate
 		return nil, err
 	}
 
-	if existing, ok := findActiveOrTerminalTicket(state, runID, mergeAddr, mergeEpoch, sourceAddr, req.SourceEpoch); ok {
+	if existing, ok := findActiveOrTerminalTicket(state, input.runID, input.mergeAddr, input.mergeEpoch, input.sourceAddr, req.SourceEpoch); ok {
 		a.mu.Unlock()
 		return &EnqueueCandidateResp{
 			Accepted:     true,
@@ -258,29 +290,59 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *EnqueueCandidate
 		}, nil
 	}
 
-	now := a.clock()
-	ticket := CandidateTicket{
+	ticket := newCandidateTicket(req, input, a.clock())
+	if state.RepoURL == "" {
+		state.RepoURL = input.repoURL
+	}
+	if state.TargetBranch == "" {
+		state.TargetBranch = input.targetBranch
+	}
+	if req.BranchPreRegistered {
+		state.RegisteredMergeBranches[branchRegKey(input.runID, input.mergeAddr, input.mergeEpoch)] = true
+	}
+	state.Queue = append(state.Queue, ticket)
+	if err := a.saveStateLocked(ctx, state); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	a.mu.Unlock()
+
+	if a.isAsyncMode() {
+		a.wakeTryDispatchAsync(ctx, "enqueue")
+		return &EnqueueCandidateResp{Accepted: true, Ticket: ticket}, nil
+	}
+	if err := a.tryDispatchNext(ctx, true); err != nil {
+		return nil, err
+	}
+	if updated, ok := a.snapshotTicket(ctx, ticket.RequestID); ok {
+		ticket = updated
+	}
+	return &EnqueueCandidateResp{Accepted: true, Ticket: ticket}, nil
+}
+
+func newCandidateTicket(req *EnqueueCandidateReq, input enqueueCandidateInput, now time.Time) CandidateTicket {
+	return CandidateTicket{
 		RequestID:          uuid.NewString(),
-		RunID:              runID,
-		MergeNodeAddr:      mergeAddr,
-		MergeEpoch:         mergeEpoch,
-		SourceNodeAddr:     sourceAddr,
+		RunID:              input.runID,
+		MergeNodeAddr:      input.mergeAddr,
+		MergeEpoch:         input.mergeEpoch,
+		SourceNodeAddr:     input.sourceAddr,
 		SourceEpoch:        req.SourceEpoch,
-		RepoURL:            repoURL,
+		RepoURL:            input.repoURL,
 		BasedSource:        strings.TrimSpace(req.BasedSource),
 		BaseSHA:            strings.TrimSpace(req.BaseSHA),
-		TargetBranch:       targetBranch,
-		CandidateBranch:    cleanCandidate,
-		CandidateCommitSHA: candidateCommitSHA,
+		TargetBranch:       input.targetBranch,
+		CandidateBranch:    input.candidateBranch,
+		CandidateCommitSHA: input.candidateCommitSHA,
 		Strategy:           string(git.NormalizeMergeStrategy(req.Strategy)),
 		Namespace:          strings.TrimSpace(req.Namespace),
 		RunOverrides:       maps.Clone(req.RunOverrides),
 		RequiredEnvKeys:    slices.Clone(req.RequiredEnvKeys),
-		TokenRef:           tokenRef,
-		SSHKeyRef:          sshKeyRef,
+		TokenRef:           input.tokenRef,
+		SSHKeyRef:          input.sshKeyRef,
 		Auth: git.AuthConfig{
-			TokenRef:  cloneStrPtr(tokenRef),
-			SSHKeyRef: cloneStrPtr(sshKeyRef),
+			TokenRef:  cloneStrPtr(input.tokenRef),
+			SSHKeyRef: cloneStrPtr(input.sshKeyRef),
 		},
 		RequiredArch: strings.TrimSpace(req.RequiredArch),
 		Sandbox:      req.Sandbox,
@@ -293,42 +355,6 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *EnqueueCandidate
 		EnqueuedAt:   now,
 		UpdatedAt:    now,
 	}
-
-	if state.RepoURL == "" {
-		state.RepoURL = repoURL
-	}
-	if state.TargetBranch == "" {
-		state.TargetBranch = targetBranch
-	}
-	if req.BranchPreRegistered {
-		state.RegisteredMergeBranches[branchRegKey(runID, mergeAddr, mergeEpoch)] = true
-	}
-	state.Queue = append(state.Queue, ticket)
-	if err := a.saveStateLocked(ctx, state); err != nil {
-		a.mu.Unlock()
-		return nil, err
-	}
-	a.mu.Unlock()
-
-	if a.isAsyncMode() {
-		a.wakeTryDispatchAsync(ctx, "enqueue")
-		return &EnqueueCandidateResp{
-			Accepted: true,
-			Ticket:   ticket,
-		}, nil
-	}
-
-	if err := a.tryDispatchNext(ctx, true); err != nil {
-		return nil, err
-	}
-
-	if updated, ok := a.snapshotTicket(ctx, ticket.RequestID); ok {
-		ticket = updated
-	}
-	return &EnqueueCandidateResp{
-		Accepted: true,
-		Ticket:   ticket,
-	}, nil
 }
 
 // ReportCandidateResult validates RequestID/LeaseID against the active IN_FLIGHT ticket, updates
@@ -347,24 +373,9 @@ func (a *MergeActor) ReportCandidateResult(ctx context.Context, report *daemon.M
 		a.mu.Unlock()
 		return nil, err
 	}
-
-	if state.InFlight == nil || state.InFlight.RequestID != report.RequestID {
-		resp := &ReportCandidateResultResp{
-			Accepted:        false,
-			IgnoredStale:    true,
-			LatestTargetSHA: state.LatestTargetSHA,
-		}
+	if stale := staleCandidateResponse(state, report); stale != nil {
 		a.mu.Unlock()
-		return resp, nil
-	}
-	if state.InFlight.LeaseID != "" && report.LeaseID != "" && report.LeaseID != state.InFlight.LeaseID {
-		resp := &ReportCandidateResultResp{
-			Accepted:        false,
-			IgnoredStale:    true,
-			LatestTargetSHA: state.LatestTargetSHA,
-		}
-		a.mu.Unlock()
-		return resp, nil
+		return stale, nil
 	}
 
 	ticket := cloneCandidateTicket(*state.InFlight)
@@ -372,131 +383,7 @@ func (a *MergeActor) ReportCandidateResult(ctx context.Context, report *daemon.M
 	releaseLeaseKey := nonEmpty(report.LeaseKey, ticket.LeaseKey)
 	state.InFlight = nil
 
-	now := a.clock()
-	var notice *MergeCandidateNotification
-
-	switch {
-	case report.Aborted:
-		ticket.Status = TicketStatusCancelled
-		ticket.ErrorMessage = nonEmpty(report.ErrMessage, "merge candidate aborted")
-		ticket.UpdatedAt = now
-		state.History = append(state.History, ticket)
-
-	case strings.TrimSpace(report.ErrMessage) != "":
-		ticket.Status = TicketStatusFailed
-		ticket.ErrorMessage = strings.TrimSpace(report.ErrMessage)
-		ticket.UpdatedAt = now
-		state.History = append(state.History, ticket)
-		res := report.Result
-		if res.TargetBranch == "" {
-			res.TargetBranch = ticket.TargetBranch
-		}
-		if res.LatestTargetSHA == "" {
-			res.LatestTargetSHA = state.LatestTargetSHA
-		}
-		notice = &MergeCandidateNotification{
-			RequestID:       ticket.RequestID,
-			RunID:           ticket.RunID,
-			MergeNodeAddr:   ticket.MergeNodeAddr,
-			MergeEpoch:      ticket.MergeEpoch,
-			SourceNodeAddr:  ticket.SourceNodeAddr,
-			SourceEpoch:     ticket.SourceEpoch,
-			CandidateBranch: ticket.CandidateBranch,
-			TargetBranch:    nonEmpty(res.TargetBranch, ticket.TargetBranch),
-			Result:          res,
-			ErrorMessage:    ticket.ErrorMessage,
-			OccurredAt:      now,
-		}
-
-	case report.Result.Status == runner.MergeStatusSucceeded:
-		mergedSHA := nonEmpty(report.Result.MergedCommitSHA, report.Result.LatestTargetSHA)
-		state.LatestTargetEpoch, state.LatestTargetSHA = domain.AdvanceLatestTarget(
-			state.LatestTargetEpoch, state.LatestTargetSHA, ticket.MergeEpoch, mergedSHA)
-		ticket.Status = TicketStatusCompleted
-		ticket.MergedCommitSHA = report.Result.MergedCommitSHA
-		ticket.LatestTargetSHA = nonEmpty(report.Result.LatestTargetSHA, state.LatestTargetSHA)
-		ticket.ErrorMessage = ""
-		ticket.UpdatedAt = now
-		state.History = append(state.History, ticket)
-
-		res := report.Result
-		if res.TargetBranch == "" {
-			res.TargetBranch = ticket.TargetBranch
-		}
-		if res.LatestTargetSHA == "" {
-			res.LatestTargetSHA = state.LatestTargetSHA
-		}
-		notice = &MergeCandidateNotification{
-			RequestID:       ticket.RequestID,
-			RunID:           ticket.RunID,
-			MergeNodeAddr:   ticket.MergeNodeAddr,
-			MergeEpoch:      ticket.MergeEpoch,
-			SourceNodeAddr:  ticket.SourceNodeAddr,
-			SourceEpoch:     ticket.SourceEpoch,
-			CandidateBranch: ticket.CandidateBranch,
-			TargetBranch:    nonEmpty(res.TargetBranch, ticket.TargetBranch),
-			Result:          res,
-			OccurredAt:      now,
-		}
-
-	case report.Result.Status == runner.MergeStatusReworkSource:
-		state.LatestTargetEpoch, state.LatestTargetSHA = domain.AdvanceLatestTarget(
-			state.LatestTargetEpoch, state.LatestTargetSHA, ticket.MergeEpoch,
-			strings.TrimSpace(report.Result.LatestTargetSHA))
-		ticket.Status = TicketStatusReworkRequired
-		ticket.LatestTargetSHA = nonEmpty(report.Result.LatestTargetSHA, state.LatestTargetSHA)
-		ticket.ErrorMessage = report.Result.FailureReport
-		ticket.UpdatedAt = now
-		state.History = append(state.History, ticket)
-
-		res := report.Result
-		if res.TargetBranch == "" {
-			res.TargetBranch = ticket.TargetBranch
-		}
-		if res.LatestTargetSHA == "" {
-			res.LatestTargetSHA = state.LatestTargetSHA
-		}
-		notice = &MergeCandidateNotification{
-			RequestID:       ticket.RequestID,
-			RunID:           ticket.RunID,
-			MergeNodeAddr:   ticket.MergeNodeAddr,
-			MergeEpoch:      ticket.MergeEpoch,
-			SourceNodeAddr:  ticket.SourceNodeAddr,
-			SourceEpoch:     ticket.SourceEpoch,
-			CandidateBranch: ticket.CandidateBranch,
-			TargetBranch:    nonEmpty(res.TargetBranch, ticket.TargetBranch),
-			Result:          res,
-			ErrorMessage:    report.Result.FailureReport,
-			OccurredAt:      now,
-		}
-
-	default:
-		ticket.Status = TicketStatusFailed
-		ticket.ErrorMessage = fmt.Sprintf("unexpected merge status %q", report.Result.Status)
-		ticket.UpdatedAt = now
-		state.History = append(state.History, ticket)
-		res := report.Result
-		if res.TargetBranch == "" {
-			res.TargetBranch = ticket.TargetBranch
-		}
-		if res.LatestTargetSHA == "" {
-			res.LatestTargetSHA = state.LatestTargetSHA
-		}
-		notice = &MergeCandidateNotification{
-			RequestID:       ticket.RequestID,
-			RunID:           ticket.RunID,
-			MergeNodeAddr:   ticket.MergeNodeAddr,
-			MergeEpoch:      ticket.MergeEpoch,
-			SourceNodeAddr:  ticket.SourceNodeAddr,
-			SourceEpoch:     ticket.SourceEpoch,
-			CandidateBranch: ticket.CandidateBranch,
-			TargetBranch:    nonEmpty(res.TargetBranch, ticket.TargetBranch),
-			Result:          res,
-			ErrorMessage:    ticket.ErrorMessage,
-			OccurredAt:      now,
-		}
-	}
-
+	notice := applyCandidateOutcome(&state, &ticket, report, a.clock())
 	if notice != nil {
 		appendPendingAckLocked(&state, *notice)
 	}
@@ -509,6 +396,145 @@ func (a *MergeActor) ReportCandidateResult(ctx context.Context, report *daemon.M
 	hasQueued := len(state.Queue) > 0
 	a.mu.Unlock()
 
+	a.applyCandidateSideEffects(ctx, notice, slotMgr, releaseLeaseID, releaseLeaseKey, hasQueued)
+
+	return &ReportCandidateResultResp{
+		Accepted:        !report.Aborted,
+		IgnoredStale:    report.Aborted,
+		Status:          ticket.Status,
+		LatestTargetSHA: latestSHA,
+	}, nil
+}
+
+func staleCandidateResponse(state persistedMergeState, report *daemon.MergeOutcomeReport) *ReportCandidateResultResp {
+	if state.InFlight == nil || state.InFlight.RequestID != report.RequestID {
+		return &ReportCandidateResultResp{
+			Accepted:        false,
+			IgnoredStale:    true,
+			LatestTargetSHA: state.LatestTargetSHA,
+		}
+	}
+	if state.InFlight.LeaseID != "" && report.LeaseID != "" && report.LeaseID != state.InFlight.LeaseID {
+		return &ReportCandidateResultResp{
+			Accepted:        false,
+			IgnoredStale:    true,
+			LatestTargetSHA: state.LatestTargetSHA,
+		}
+	}
+	return nil
+}
+
+func applyCandidateOutcome(
+	state *persistedMergeState,
+	ticket *CandidateTicket,
+	report *daemon.MergeOutcomeReport,
+	now time.Time,
+) *MergeCandidateNotification {
+	switch {
+	case report.Aborted:
+		applyAbortedCandidateOutcome(state, ticket, report, now)
+		return nil
+	case strings.TrimSpace(report.ErrMessage) != "":
+		return applyErroredCandidateOutcome(state, ticket, report, now)
+	case report.Result.Status == runner.MergeStatusSucceeded:
+		return applySucceededCandidateOutcome(state, ticket, report, now)
+	case report.Result.Status == runner.MergeStatusReworkSource:
+		return applyReworkCandidateOutcome(state, ticket, report, now)
+	default:
+		return applyUnexpectedCandidateOutcome(state, ticket, report, now)
+	}
+}
+
+func applyAbortedCandidateOutcome(state *persistedMergeState, ticket *CandidateTicket, report *daemon.MergeOutcomeReport, now time.Time) {
+	ticket.Status = TicketStatusCancelled
+	ticket.ErrorMessage = nonEmpty(report.ErrMessage, "merge candidate aborted")
+	ticket.UpdatedAt = now
+	state.History = append(state.History, *ticket)
+}
+
+func applyErroredCandidateOutcome(state *persistedMergeState, ticket *CandidateTicket, report *daemon.MergeOutcomeReport, now time.Time) *MergeCandidateNotification {
+	ticket.Status = TicketStatusFailed
+	ticket.ErrorMessage = strings.TrimSpace(report.ErrMessage)
+	ticket.UpdatedAt = now
+	state.History = append(state.History, *ticket)
+	res := normalizedReportResult(report.Result, *ticket, *state)
+	return newMergeCandidateNotification(*ticket, res, ticket.ErrorMessage, now)
+}
+
+func applySucceededCandidateOutcome(state *persistedMergeState, ticket *CandidateTicket, report *daemon.MergeOutcomeReport, now time.Time) *MergeCandidateNotification {
+	mergedSHA := nonEmpty(report.Result.MergedCommitSHA, report.Result.LatestTargetSHA)
+	state.LatestTargetEpoch, state.LatestTargetSHA = domain.AdvanceLatestTarget(
+		state.LatestTargetEpoch, state.LatestTargetSHA, ticket.MergeEpoch, mergedSHA)
+	ticket.Status = TicketStatusCompleted
+	ticket.MergedCommitSHA = report.Result.MergedCommitSHA
+	ticket.LatestTargetSHA = nonEmpty(report.Result.LatestTargetSHA, state.LatestTargetSHA)
+	ticket.ErrorMessage = ""
+	ticket.UpdatedAt = now
+	state.History = append(state.History, *ticket)
+	res := normalizedReportResult(report.Result, *ticket, *state)
+	return newMergeCandidateNotification(*ticket, res, "", now)
+}
+
+func applyReworkCandidateOutcome(state *persistedMergeState, ticket *CandidateTicket, report *daemon.MergeOutcomeReport, now time.Time) *MergeCandidateNotification {
+	state.LatestTargetEpoch, state.LatestTargetSHA = domain.AdvanceLatestTarget(
+		state.LatestTargetEpoch, state.LatestTargetSHA, ticket.MergeEpoch,
+		strings.TrimSpace(report.Result.LatestTargetSHA))
+	ticket.Status = TicketStatusReworkRequired
+	ticket.LatestTargetSHA = nonEmpty(report.Result.LatestTargetSHA, state.LatestTargetSHA)
+	ticket.ErrorMessage = report.Result.FailureReport
+	ticket.UpdatedAt = now
+	state.History = append(state.History, *ticket)
+	res := normalizedReportResult(report.Result, *ticket, *state)
+	return newMergeCandidateNotification(*ticket, res, report.Result.FailureReport, now)
+}
+
+func applyUnexpectedCandidateOutcome(state *persistedMergeState, ticket *CandidateTicket, report *daemon.MergeOutcomeReport, now time.Time) *MergeCandidateNotification {
+	ticket.Status = TicketStatusFailed
+	ticket.ErrorMessage = fmt.Sprintf("unexpected merge status %q", report.Result.Status)
+	ticket.UpdatedAt = now
+	state.History = append(state.History, *ticket)
+	res := normalizedReportResult(report.Result, *ticket, *state)
+	return newMergeCandidateNotification(*ticket, res, ticket.ErrorMessage, now)
+}
+
+func normalizedReportResult(res runner.MergeCandidateResult, ticket CandidateTicket, state persistedMergeState) runner.MergeCandidateResult {
+	if res.TargetBranch == "" {
+		res.TargetBranch = ticket.TargetBranch
+	}
+	if res.LatestTargetSHA == "" {
+		res.LatestTargetSHA = state.LatestTargetSHA
+	}
+	return res
+}
+
+func newMergeCandidateNotification(
+	ticket CandidateTicket,
+	res runner.MergeCandidateResult,
+	errorMessage string,
+	now time.Time,
+) *MergeCandidateNotification {
+	return &MergeCandidateNotification{
+		RequestID:       ticket.RequestID,
+		RunID:           ticket.RunID,
+		MergeNodeAddr:   ticket.MergeNodeAddr,
+		MergeEpoch:      ticket.MergeEpoch,
+		SourceNodeAddr:  ticket.SourceNodeAddr,
+		SourceEpoch:     ticket.SourceEpoch,
+		CandidateBranch: ticket.CandidateBranch,
+		TargetBranch:    nonEmpty(res.TargetBranch, ticket.TargetBranch),
+		Result:          res,
+		ErrorMessage:    errorMessage,
+		OccurredAt:      now,
+	}
+}
+
+func (a *MergeActor) applyCandidateSideEffects(
+	ctx context.Context,
+	notice *MergeCandidateNotification,
+	slotMgr SlotManager,
+	releaseLeaseID, releaseLeaseKey string,
+	hasQueued bool,
+) {
 	if (releaseLeaseID != "" || releaseLeaseKey != "") && slotMgr != nil {
 		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{
 			LeaseID:  releaseLeaseID,
@@ -522,19 +548,12 @@ func (a *MergeActor) ReportCandidateResult(ctx context.Context, report *daemon.M
 		if hasQueued {
 			a.wakeTryDispatchAsync(ctx, "candidate_done")
 		}
-	} else {
-		if notice != nil {
-			a.flushPendingAcks(ctx)
-		}
-		_ = a.tryDispatchNext(ctx, false)
+		return
 	}
-
-	return &ReportCandidateResultResp{
-		Accepted:        !report.Aborted,
-		IgnoredStale:    report.Aborted,
-		Status:          ticket.Status,
-		LatestTargetSHA: latestSHA,
-	}, nil
+	if notice != nil {
+		a.flushPendingAcks(ctx)
+	}
+	_ = a.tryDispatchNext(ctx, false)
 }
 
 // CancelByRun removes matching PENDING tickets, aborts and releases any matching IN_FLIGHT ticket,
@@ -543,25 +562,10 @@ func (a *MergeActor) CancelByRun(ctx context.Context, req *CancelByRunReq) (*Can
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if req == nil {
-		return nil, errors.New("merge: cancel by run request is nil")
+	input, err := parseCancelByRunRequest(req)
+	if err != nil {
+		return nil, err
 	}
-	runID := strings.TrimSpace(req.RunID)
-	if runID == "" {
-		return nil, errors.New("merge: run_id is required")
-	}
-	mergeAddr := strings.TrimSpace(req.MergeNodeAddr)
-	sourceAddr := strings.TrimSpace(req.SourceNodeAddr)
-	reason := nonEmpty(req.Reason, "cancelled by run")
-
-	var (
-		needAbort      bool
-		abortAppID     string
-		abortReqID     string
-		releaseLeaseID string
-		releaseKey     string
-		pendingKeys    []string
-	)
 
 	a.mu.Lock()
 	state, err := a.loadStateLocked(ctx)
@@ -569,90 +573,154 @@ func (a *MergeActor) CancelByRun(ctx context.Context, req *CancelByRunReq) (*Can
 		a.mu.Unlock()
 		return nil, err
 	}
-
-	now := a.clock()
-	effectiveActorID := a.effectiveActorID()
-	remaining := make([]CandidateTicket, 0, len(state.Queue))
-	cancelledPending := 0
-	for _, t := range state.Queue {
-		if matchesCancelFilter(t, runID, mergeAddr, sourceAddr) {
-			cancelledPending++
-			// The queued ticket's last attempt may still own a registry pending claim; release it
-			// so a cancelled head cannot keep denying capacity until the pending TTL expires.
-			pendingKeys = append(pendingKeys, mergePendingLeaseKey(effectiveActorID, t))
-			c := cloneCandidateTicket(t)
-			c.Status = TicketStatusCancelled
-			c.ErrorMessage = reason
-			c.UpdatedAt = now
-			state.History = append(state.History, c)
-			continue
-		}
-		remaining = append(remaining, t)
-	}
-	state.Queue = remaining
-
-	cancelledInFlight := false
-	if state.InFlight != nil && matchesCancelFilter(*state.InFlight, runID, mergeAddr, sourceAddr) {
-		cancelledInFlight = true
-		c := cloneCandidateTicket(*state.InFlight)
-		abortReqID = c.RequestID
-		abortAppID = c.WorkerAppID
-		releaseLeaseID = c.LeaseID
-		releaseKey = c.LeaseKey
-		if abortAppID != "" {
-			needAbort = true
-		}
-		c.Status = TicketStatusCancelled
-		c.ErrorMessage = reason
-		c.LeaseID = ""
-		c.LeaseKey = ""
-		c.WorkerProcessID = ""
-		c.WorkerAppID = ""
-		c.UpdatedAt = now
-		state.History = append(state.History, c)
-		state.InFlight = nil
-	}
-
-	if cancelledPending > 0 || cancelledInFlight {
-		if err := a.saveStateLocked(ctx, state); err != nil {
-			a.mu.Unlock()
-			return nil, err
-		}
+	plan, err := a.cancelTicketsLocked(ctx, &state, input)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
 	}
 	dispatcher := a.workerDispatcher
 	slotMgr := a.slotManager
 	a.mu.Unlock()
 
-	abortedWorker := false
-	if needAbort && dispatcher != nil {
-		abortResp, aErr := dispatcher.AbortMergeCandidate(ctx, abortAppID, daemon.AbortMergeRequest{
-			RequestID: abortReqID,
-		})
-		if aErr == nil && abortResp.Aborted {
-			abortedWorker = true
+	a.executeCancelByRun(ctx, &plan, dispatcher, slotMgr)
+	return &CancelByRunResp{
+		CancelledPending:  plan.cancelledPending,
+		CancelledInFlight: plan.cancelledInFlight,
+		AbortedWorker:     plan.abortedWorker,
+		InFlightRequestID: plan.abortReqID,
+	}, nil
+}
+
+type cancelByRunInput struct {
+	runID      string
+	mergeAddr  string
+	sourceAddr string
+	reason     string
+}
+
+type cancelByRunPlan struct {
+	cancelledPending  int
+	cancelledInFlight bool
+	needAbort         bool
+	abortedWorker     bool
+	abortAppID        string
+	abortReqID        string
+	releaseLeaseID    string
+	releaseKey        string
+	pendingKeys       []string
+	hasQueued         bool
+}
+
+func parseCancelByRunRequest(req *CancelByRunReq) (cancelByRunInput, error) {
+	if req == nil {
+		return cancelByRunInput{}, errors.New("merge: cancel by run request is nil")
+	}
+	runID := strings.TrimSpace(req.RunID)
+	if runID == "" {
+		return cancelByRunInput{}, errors.New("merge: run_id is required")
+	}
+	return cancelByRunInput{
+		runID:      runID,
+		mergeAddr:  strings.TrimSpace(req.MergeNodeAddr),
+		sourceAddr: strings.TrimSpace(req.SourceNodeAddr),
+		reason:     nonEmpty(req.Reason, "cancelled by run"),
+	}, nil
+}
+
+func (a *MergeActor) cancelTicketsLocked(ctx context.Context, state *persistedMergeState, input cancelByRunInput) (cancelByRunPlan, error) {
+	now := a.clock()
+	effectiveActorID := a.effectiveActorID()
+	remaining, pendingKeys, cancelledPending := filterCancelledQueue(state, input, now, effectiveActorID)
+	state.Queue = remaining
+
+	plan := cancelByRunPlan{
+		cancelledPending: cancelledPending,
+		pendingKeys:      pendingKeys,
+	}
+	if state.InFlight != nil && matchesCancelFilter(*state.InFlight, input.runID, input.mergeAddr, input.sourceAddr) {
+		applyCancelledInFlight(state, input, now, &plan)
+	}
+
+	if cancelledPending > 0 || plan.cancelledInFlight {
+		if err := a.saveStateLocked(ctx, *state); err != nil {
+			return plan, err
 		}
 	}
-	if releaseLeaseID != "" || releaseKey != "" {
-		a.releaseMergeClaim(ctx, slotMgr, releaseLeaseID, releaseKey)
+	plan.hasQueued = len(state.Queue) > 0
+	return plan, nil
+}
+
+func filterCancelledQueue(
+	state *persistedMergeState,
+	input cancelByRunInput,
+	now time.Time,
+	effectiveActorID string,
+) ([]CandidateTicket, []string, int) {
+	remaining := make([]CandidateTicket, 0, len(state.Queue))
+	var pendingKeys []string
+	cancelledPending := 0
+	for _, t := range state.Queue {
+		if !matchesCancelFilter(t, input.runID, input.mergeAddr, input.sourceAddr) {
+			remaining = append(remaining, t)
+			continue
+		}
+		cancelledPending++
+		// The queued ticket's last attempt may still own a registry pending claim; release it
+		// so a cancelled head cannot keep denying capacity until the pending TTL expires.
+		pendingKeys = append(pendingKeys, mergePendingLeaseKey(effectiveActorID, t))
+		c := cloneCandidateTicket(t)
+		c.Status = TicketStatusCancelled
+		c.ErrorMessage = input.reason
+		c.UpdatedAt = now
+		state.History = append(state.History, c)
 	}
-	for _, pendingKey := range pendingKeys {
+	return remaining, pendingKeys, cancelledPending
+}
+
+func applyCancelledInFlight(state *persistedMergeState, input cancelByRunInput, now time.Time, plan *cancelByRunPlan) {
+	c := cloneCandidateTicket(*state.InFlight)
+	plan.cancelledInFlight = true
+	plan.abortReqID = c.RequestID
+	plan.abortAppID = c.WorkerAppID
+	plan.releaseLeaseID = c.LeaseID
+	plan.releaseKey = c.LeaseKey
+	if plan.abortAppID != "" {
+		plan.needAbort = true
+	}
+	c.Status = TicketStatusCancelled
+	c.ErrorMessage = input.reason
+	c.LeaseID = ""
+	c.LeaseKey = ""
+	c.WorkerProcessID = ""
+	c.WorkerAppID = ""
+	c.UpdatedAt = now
+	state.History = append(state.History, c)
+	state.InFlight = nil
+}
+
+func (a *MergeActor) executeCancelByRun(ctx context.Context, plan *cancelByRunPlan, dispatcher MergeWorkerDispatcher, slotMgr SlotManager) {
+	if plan.needAbort && dispatcher != nil {
+		abortResp, err := dispatcher.AbortMergeCandidate(ctx, plan.abortAppID, daemon.AbortMergeRequest{
+			RequestID: plan.abortReqID,
+		})
+		if err == nil && abortResp.Aborted {
+			plan.abortedWorker = true
+		}
+	}
+	if plan.releaseLeaseID != "" || plan.releaseKey != "" {
+		a.releaseMergeClaim(ctx, slotMgr, plan.releaseLeaseID, plan.releaseKey)
+	}
+	for _, pendingKey := range plan.pendingKeys {
 		a.releaseMergeClaim(ctx, slotMgr, "", pendingKey)
 	}
 	if a.isAsyncMode() {
 		a.deliverPendingMergeAcks(ctx)
-		if cancelledInFlight && len(state.Queue) > 0 {
+		if plan.cancelledInFlight && plan.hasQueued {
 			a.wakeTryDispatchAsync(ctx, "cancel_by_run")
 		}
-	} else {
-		_ = a.tryDispatchNext(ctx, true)
+		return
 	}
-
-	return &CancelByRunResp{
-		CancelledPending:  cancelledPending,
-		CancelledInFlight: cancelledInFlight,
-		AbortedWorker:     abortedWorker,
-		InFlightRequestID: abortReqID,
-	}, nil
+	_ = a.tryDispatchNext(ctx, true)
 }
 
 // OnWorkerDead resets an active IN_FLIGHT ticket back to the front of Queue as PENDING when
@@ -808,94 +876,131 @@ func (a *MergeActor) scheduleSlotRetryWake(ctx context.Context) {
 // item is cleared or retained.
 func (a *MergeActor) flushPendingAcks(ctx context.Context) protocol.AckVerdict {
 	for {
-		a.mu.Lock()
-		state, err := a.loadStateLocked(ctx)
+		outgoing, notifier, ok, verdict := a.nextPendingAck(ctx)
+		if !ok {
+			return verdict
+		}
+
+		result, err := a.deliverPendingAck(ctx, notifier, outgoing)
 		if err != nil {
-			// A corrupt durable row is reported, never dropped: keep the retry timer armed so
-			// the next turn surfaces the same failure instead of parking the outbox.
-			a.mu.Unlock()
-			a.scheduleAckRetry(ctx)
 			return protocol.AckRetryableError
 		}
-		if len(state.PendingAcks) == 0 {
-			remSched := a.reminderScheduler
-			actorID := a.effectiveActorID()
-			a.mu.Unlock()
-			if remSched != nil && actorID != "" {
-				_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, DefaultAckRetryReminderName)
-			}
-			return protocol.AckAccepted
+		if result.empty {
+			unregisterAckRetry(ctx, result.remSched, result.actorID)
+		} else if result.ensureRetry {
+			a.scheduleAckRetry(ctx)
 		}
-		notice := state.PendingAcks[0]
-		// Stamp the authoritative target tip on the delivered copy. MergeActor owns
-		// state.LatestTargetSHA and RunActor must never call back into MergeActor (issue #16);
-		// the durable PendingAcks row stays untouched so RequestID clearing is unchanged.
-		outgoing := notice
-		if notice.Result.Status == runner.MergeStatusSucceeded &&
-			strings.TrimSpace(state.LatestTargetSHA) != "" &&
-			notice.MergeEpoch == state.LatestTargetEpoch {
-			// TrimSpace only decides whether the tip is blank; the authoritative SHA is
-			// delivered byte-for-byte so the consumer's verbatim-tip invariant holds.
-			outgoing.Result.LatestTargetSHA = state.LatestTargetSHA
+		if result.ensureRetry {
+			return result.verdict
 		}
-		notifier := a.runNotifier
+	}
+}
+
+// nextPendingAck loads and stamps the head notice. ok=false means the caller must return verdict.
+func (a *MergeActor) nextPendingAck(ctx context.Context) (MergeCandidateNotification, RunMergeNotifier, bool, protocol.AckVerdict) {
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		// A corrupt durable row is reported, never dropped: keep the retry timer armed so
+		// the next turn surfaces the same failure instead of parking the outbox.
 		a.mu.Unlock()
-
-		if notifier == nil {
-			a.scheduleAckRetry(ctx)
-			return protocol.AckRetryableError
-		}
-
-		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-		resp, notifyErr := notifier.OnMergeCandidateResult(stepCtx, outgoing)
-		cancel()
-		verdict := ClassifyMergeAck(resp, notifyErr)
-		directive := protocol.LookupOutboxTransition(
-			protocol.BoundaryMergeToRun,
-			protocol.OutboxPendingAck,
-			verdict,
-		)
-
-		a.mu.Lock()
-		current, loadErr := a.loadStateLocked(ctx)
-		if loadErr != nil {
-			a.mu.Unlock()
-			return protocol.AckRetryableError
-		}
-		changed := false
-		if directive.ClearOutboxItem {
-			filtered := current.PendingAcks[:0]
-			for _, pending := range current.PendingAcks {
-				if pending.RequestID == notice.RequestID {
-					changed = true
-					continue
-				}
-				filtered = append(filtered, pending)
-			}
-			current.PendingAcks = filtered
-		}
-		if changed {
-			if err := a.saveStateLocked(ctx, current); err != nil {
-				a.mu.Unlock()
-				return protocol.AckRetryableError
-			}
-		}
-		empty := len(current.PendingAcks) == 0
+		a.scheduleAckRetry(ctx)
+		return MergeCandidateNotification{}, nil, false, protocol.AckRetryableError
+	}
+	if len(state.PendingAcks) == 0 {
 		remSched := a.reminderScheduler
 		actorID := a.effectiveActorID()
 		a.mu.Unlock()
+		unregisterAckRetry(ctx, remSched, actorID)
+		return MergeCandidateNotification{}, nil, false, protocol.AckAccepted
+	}
+	outgoing := stampedPendingAck(state.PendingAcks[0], state)
+	notifier := a.runNotifier
+	a.mu.Unlock()
 
-		if empty {
-			if remSched != nil && actorID != "" {
-				_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, DefaultAckRetryReminderName)
+	if notifier == nil {
+		a.scheduleAckRetry(ctx)
+		return MergeCandidateNotification{}, nil, false, protocol.AckRetryableError
+	}
+	return outgoing, notifier, true, protocol.AckAccepted
+}
+
+func stampedPendingAck(notice MergeCandidateNotification, state persistedMergeState) MergeCandidateNotification {
+	// Stamp the authoritative target tip on the delivered copy. MergeActor owns
+	// state.LatestTargetSHA and RunActor must never call back into MergeActor (issue #16);
+	// the durable PendingAcks row stays untouched so RequestID clearing is unchanged.
+	outgoing := notice
+	if notice.Result.Status == runner.MergeStatusSucceeded &&
+		strings.TrimSpace(state.LatestTargetSHA) != "" &&
+		notice.MergeEpoch == state.LatestTargetEpoch {
+		// TrimSpace only decides whether the tip is blank; the authoritative SHA is
+		// delivered byte-for-byte so the consumer's verbatim-tip invariant holds.
+		outgoing.Result.LatestTargetSHA = state.LatestTargetSHA
+	}
+	return outgoing
+}
+
+type ackDeliveryResult struct {
+	verdict     protocol.AckVerdict
+	ensureRetry bool
+	empty       bool
+	remSched    ReminderScheduler
+	actorID     string
+}
+
+func (a *MergeActor) deliverPendingAck(
+	ctx context.Context,
+	notifier RunMergeNotifier,
+	outgoing MergeCandidateNotification,
+) (ackDeliveryResult, error) {
+	stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+	resp, notifyErr := notifier.OnMergeCandidateResult(stepCtx, outgoing)
+	cancel()
+	verdict := ClassifyMergeAck(resp, notifyErr)
+	directive := protocol.LookupOutboxTransition(
+		protocol.BoundaryMergeToRun,
+		protocol.OutboxPendingAck,
+		verdict,
+	)
+
+	a.mu.Lock()
+	current, loadErr := a.loadStateLocked(ctx)
+	if loadErr != nil {
+		a.mu.Unlock()
+		return ackDeliveryResult{}, loadErr
+	}
+	changed := false
+	if directive.ClearOutboxItem {
+		filtered := current.PendingAcks[:0]
+		for _, pending := range current.PendingAcks {
+			if pending.RequestID == outgoing.RequestID {
+				changed = true
+				continue
 			}
-		} else if directive.EnsureRetryTimer {
-			a.scheduleAckRetry(ctx)
+			filtered = append(filtered, pending)
 		}
+		current.PendingAcks = filtered
+	}
+	if changed {
+		if err := a.saveStateLocked(ctx, current); err != nil {
+			a.mu.Unlock()
+			return ackDeliveryResult{}, err
+		}
+	}
+	result := ackDeliveryResult{
+		verdict:     verdict,
+		ensureRetry: directive.EnsureRetryTimer,
+		empty:       len(current.PendingAcks) == 0,
+		remSched:    a.reminderScheduler,
+		actorID:     a.effectiveActorID(),
+	}
+	a.mu.Unlock()
+	return result, nil
+}
 
-		if directive.EnsureRetryTimer {
-			return verdict
-		}
+func unregisterAckRetry(ctx context.Context, remSched ReminderScheduler, actorID string) {
+	if remSched != nil && actorID != "" {
+		_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, DefaultAckRetryReminderName)
 	}
 }
 
@@ -926,6 +1031,31 @@ func (a *MergeActor) GetState(ctx context.Context, _ *GetMergeStateReq) (*GetMer
 	}, nil
 }
 
+type dispatchAction int
+
+const (
+	dispatchProceed dispatchAction = iota
+	dispatchContinue
+	dispatchStop
+)
+
+type dispatchTicket struct {
+	ticket             CandidateTicket
+	needRegisterBranch bool
+	latestSHA          string
+	latestEpoch        uint64
+	actorID            string
+	cfgResolver        ConfigResolver
+	slotMgr            SlotManager
+	dispatcher         MergeWorkerDispatcher
+	notifier           RunMergeNotifier
+	remSched           ReminderScheduler
+	retryInterval      time.Duration
+	remName            string
+	resolvedEnv        map[string]string
+	secretKeys         []string
+}
+
 func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) error {
 	a.mu.Lock()
 	if a.dispatching {
@@ -942,302 +1072,393 @@ func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) erro
 	a.flushPendingReleases(ctx, slotMgr)
 
 	for {
-		a.mu.Lock()
-		a.dispatchWake = false
-		state, err := a.loadStateLocked(ctx)
-		if err != nil {
-			a.dispatching = false
-			a.mu.Unlock()
+		dt, action, err := a.nextDispatchTicket(ctx)
+		if action == dispatchStop {
 			return err
 		}
-		if state.InFlight != nil {
-			a.dispatching = false
-			a.mu.Unlock()
-			return nil
+
+		resolvedEnv, secretKeys, cont := a.resolveDispatchEnv(ctx, dt, asyncNotify)
+		if !cont {
+			continue
 		}
-		if len(state.Queue) == 0 {
-			remSched := a.reminderScheduler
-			actorID := a.effectiveActorID()
-			remName := a.reminderName
-			a.dispatching = false
-			a.mu.Unlock()
-			if remSched != nil && actorID != "" {
-				_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, remName)
-			}
+		dt.resolvedEnv = resolvedEnv
+		dt.secretKeys = secretKeys
+
+		action, err = a.registerDispatchBranch(ctx, dt, asyncNotify)
+		if action == dispatchStop {
+			return err
+		}
+		if action == dispatchContinue {
+			continue
+		}
+
+		claim, action := a.claimDispatchSlot(ctx, dt, asyncNotify)
+		if action == dispatchContinue {
+			continue
+		}
+		if action == dispatchStop {
 			return nil
 		}
 
-		ticket := cloneCandidateTicket(state.Queue[0])
-		regKey := branchRegKey(ticket.RunID, ticket.MergeNodeAddr, ticket.MergeEpoch)
-		needRegisterBranch := !a.isAsyncMode() && !state.RegisteredMergeBranches[regKey]
-		latestSHA := state.LatestTargetSHA
-		latestEpoch := state.LatestTargetEpoch
-		actorID := a.effectiveActorID()
-		cfgResolver := a.configResolver
-		slotMgr := a.slotManager
-		dispatcher := a.workerDispatcher
-		notifier := a.runNotifier
+		committed, action, err := a.commitDispatchInFlight(ctx, dt, claim)
+		if action == dispatchStop {
+			return err
+		}
+		if action == dispatchContinue {
+			continue
+		}
+
+		action, err = a.runDispatchedCandidate(ctx, dt, committed, claim)
+		if action == dispatchStop {
+			return err
+		}
+	}
+}
+
+// nextDispatchTicket snapshots the queue head and all dependencies while holding the actor lock.
+func (a *MergeActor) nextDispatchTicket(ctx context.Context) (dispatchTicket, dispatchAction, error) {
+	a.mu.Lock()
+	a.dispatchWake = false
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.dispatching = false
+		a.mu.Unlock()
+		return dispatchTicket{}, dispatchStop, err
+	}
+	if state.InFlight != nil {
+		a.dispatching = false
+		a.mu.Unlock()
+		return dispatchTicket{}, dispatchStop, nil
+	}
+	if len(state.Queue) == 0 {
 		remSched := a.reminderScheduler
-		retryInterval := a.slotRetryInterval
+		actorID := a.effectiveActorID()
 		remName := a.reminderName
+		a.dispatching = false
 		a.mu.Unlock()
-
-		// Step 1: Resolve minimal managed env + Git credentials outside actor mutex.
-		keys := collectRequiredKeys(ticket)
-		var resolvedEnv map[string]string
-		var secretKeys []string
-		if len(keys) > 0 {
-			if cfgResolver == nil {
-				a.failHeadTicket(ctx, ticket.RequestID, "merge: config resolver unavailable for required keys", notifier, asyncNotify)
-				continue
-			}
-			resResp, resErr := cfgResolver.ResolveForNode(ctx, &config.ResolveForNodeReq{
-				RunID:        ticket.RunID,
-				Namespace:    ticket.Namespace,
-				RunOverrides: maps.Clone(ticket.RunOverrides),
-				Keys:         keys,
-			})
-			if resErr != nil {
-				a.failHeadTicket(ctx, ticket.RequestID, fmt.Sprintf("resolve merge credentials: %v", resErr), notifier, asyncNotify)
-				continue
-			}
-			if resResp == nil || len(resResp.MissingKeys) > 0 {
-				var missing []string
-				if resResp != nil {
-					missing = resResp.MissingKeys
-				}
-				a.failHeadTicket(ctx, ticket.RequestID, fmt.Sprintf("missing required managed env/secret keys: %s", strings.Join(missing, ", ")), notifier, asyncNotify)
-				continue
-			}
-			resolvedEnv = maps.Clone(resResp.Values)
-			secretKeys = slices.Clone(resResp.SecretKeys)
-		}
-
-		// Step 2: Register KindMergeBranch in the RunActor ledger BEFORE dispatching. Every merge
-		// node targets the Run-exclusive managed branch, so registration is unconditional.
-		if needRegisterBranch && notifier != nil {
-			pinBase := strings.TrimSpace(ticket.BaseSHA)
-			if pinBase == "" && (latestEpoch == 0 || latestEpoch == ticket.MergeEpoch) {
-				pinBase = latestSHA
-			}
-			if regErr := notifier.RegisterManagedBranch(ctx, RegisterManagedBranchReq{
-				RunID:    ticket.RunID,
-				NodeAddr: ticket.MergeNodeAddr,
-				Epoch:    ticket.MergeEpoch,
-				RepoURL:  ticket.RepoURL,
-				Branch:   ticket.TargetBranch,
-				BaseSHA:  pinBase,
-				Kind:     git.KindMergeBranch,
-			}); regErr != nil {
-				a.failHeadTicket(ctx, ticket.RequestID, fmt.Sprintf("register merge branch %q: %v", ticket.TargetBranch, regErr), notifier, asyncNotify)
-				continue
-			}
-
-			a.mu.Lock()
-			state, err = a.loadStateLocked(ctx)
-			if err != nil {
-				a.dispatching = false
-				a.mu.Unlock()
-				return err
-			}
-			state.RegisteredMergeBranches[regKey] = true
-			if err := a.saveStateLocked(ctx, state); err != nil {
-				a.dispatching = false
-				a.mu.Unlock()
-				return err
-			}
-			a.mu.Unlock()
-		}
-
-		// Step 3: Claim least-load worker slot outside actor mutex.
-		if slotMgr == nil {
-			a.failHeadTicket(ctx, ticket.RequestID, "merge: slot manager unavailable", notifier, asyncNotify)
-			continue
-		}
-		nextAttempt := ticket.Attempt + 1
-		leaseKey := mergePendingLeaseKey(actorID, ticket)
-		requireHostSandbox := strings.TrimSpace(ticket.Sandbox.Runtime) == sandboxspec.HostRuntime
-		requiredArch := ticket.RequiredArch
-		if requireHostSandbox {
-			// The merge runs directly on the worker machine, so the container platform arch does
-			// not constrain which worker may serve it.
-			requiredArch = ""
-		}
-		demand := mergeSandboxResourceDemand(ticket.Sandbox)
-		claimResp, claimErr := slotMgr.ClaimSlot(ctx, &registry.ClaimSlotReq{
-			LeaseKey:           leaseKey,
-			OwnerActorType:     ActorType,
-			OwnerActorID:       actorID,
-			RequiredArch:       requiredArch,
-			RequireHostSandbox: requireHostSandbox,
-			RunID:              ticket.RunID,
-			NodeAddr:           ticket.MergeNodeAddr,
-			MilliCPU:           demand.MilliCPU,
-			MemoryBytes:        demand.MemoryBytes,
-			RequestedDevices:   demand.Devices,
-			Constraints:        demand.Constraints,
-			Affinities:         demand.Affinities,
-		})
-		if claimErr != nil || claimResp == nil || !claimResp.Granted {
-			a.mu.Lock()
-			headChanged := false
-			stillQueued := true
-			if stCheck, sErr := a.loadStateLocked(ctx); sErr == nil {
-				stillQueued = mergeTicketQueued(stCheck, ticket.RequestID)
-				headChanged = len(stCheck.Queue) > 0 && stCheck.Queue[0].RequestID != ticket.RequestID
-			}
-			a.dispatchWake = false
-			a.mu.Unlock()
-			if !stillQueued {
-				// The ticket was cancelled while ClaimSlot was in flight, so the pending claim this
-				// call just created has no owner left to release it: release it here (FR-019).
-				// Dispatch ownership must be held until the loop exits: clearing `dispatching` here
-				// lets a second loop request the same idempotent claim key for the next ticket, and
-				// whichever loop loses then releases the lease the winner is actively using.
-				a.releaseMergeClaim(ctx, slotMgr, "", leaseKey)
-				continue
-			}
-			if remSched != nil && actorID != "" {
-				retryDelay := mergeSlotRetryDelay(claimResp, retryInterval)
-				_ = remSched.RegisterSlotRetryReminder(ctx, ActorType, actorID, remName, retryDelay, retryDelay)
-			}
-			if !headChanged {
-				a.mu.Lock()
-				a.dispatching = false
-				a.mu.Unlock()
-				return nil
-			}
-			continue
-		}
-
-		// Step 4: Commit IN_FLIGHT + LeaseID BEFORE calling RunMergeCandidate so immediate callbacks match.
-		a.mu.Lock()
-		state, err = a.loadStateLocked(ctx)
-		if err != nil {
-			a.dispatching = false
-			a.mu.Unlock()
-			_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
-			return err
-		}
-		if state.InFlight != nil {
-			a.dispatching = false
-			a.mu.Unlock()
-			_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
-			return nil
-		}
-		if len(state.Queue) == 0 || state.Queue[0].RequestID != ticket.RequestID {
-			a.mu.Unlock()
-			_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
-			continue
-		}
-
-		committed := cloneCandidateTicket(state.Queue[0])
-		state.Queue = state.Queue[1:]
-		committed.Status = TicketStatusInFlight
-		committed.Attempt = nextAttempt
-		committed.LeaseID = claimResp.LeaseID
-		committed.LeaseKey = claimResp.LeaseKey
-		committed.WorkerProcessID = claimResp.ProcessID
-		committed.WorkerAppID = claimResp.AppID
-		committed.AllocatedDevices = slices.Clone(claimResp.DeviceIDs)
-		committed.ErrorMessage = ""
-		committed.UpdatedAt = a.clock()
-		state.InFlight = &committed
-		if err := a.saveStateLocked(ctx, state); err != nil {
-			a.dispatching = false
-			a.mu.Unlock()
-			_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
-			return err
-		}
-		a.mu.Unlock()
-
-		if dispatcher == nil {
-			_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
-			var failedNotice *MergeCandidateNotification
-			a.mu.Lock()
-			if st, lerr := a.loadStateLocked(ctx); lerr == nil && st.InFlight != nil && st.InFlight.RequestID == committed.RequestID {
-				st.InFlight = nil
-				committed.Status = TicketStatusFailed
-				committed.ErrorMessage = "merge: worker dispatcher unavailable"
-				committed.UpdatedAt = a.clock()
-				st.History = append(st.History, committed)
-				failedNotice = &MergeCandidateNotification{
-					RequestID:       committed.RequestID,
-					RunID:           committed.RunID,
-					MergeNodeAddr:   committed.MergeNodeAddr,
-					MergeEpoch:      committed.MergeEpoch,
-					SourceNodeAddr:  committed.SourceNodeAddr,
-					SourceEpoch:     committed.SourceEpoch,
-					CandidateBranch: committed.CandidateBranch,
-					TargetBranch:    committed.TargetBranch,
-					ErrorMessage:    "merge: worker dispatcher unavailable",
-					OccurredAt:      a.clock(),
-				}
-				appendPendingAckLocked(&st, *failedNotice)
-				_ = a.saveStateLocked(ctx, st)
-			}
-			a.mu.Unlock()
-			if failedNotice != nil {
-				if a.isAsyncMode() {
-					a.deliverPendingMergeAcks(ctx)
-				} else {
-					a.flushPendingAcks(ctx)
-				}
-			}
-			continue
-		}
-
-		runReq := buildRunMergeCandidateRequest(actorID, committed, claimResp, resolvedEnv, secretKeys, a.presignedGetURLs(ctx, committed.PlanBlobKey))
-		runResp, runErr := dispatcher.RunMergeCandidate(ctx, claimResp.AppID, runReq)
-		if runErr != nil || !runResp.Accepted {
-			errMsg := "worker rejected run_merge_candidate"
-			if runErr != nil {
-				errMsg = runErr.Error()
-			}
-			_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
-			_, _ = slotMgr.ReportSuspect(ctx, &registry.ReportSuspectReq{ProcessID: claimResp.ProcessID, Reason: errMsg})
-
-			a.mu.Lock()
-			st, lerr := a.loadStateLocked(ctx)
-			if lerr == nil && st.InFlight != nil && st.InFlight.RequestID == committed.RequestID && st.InFlight.LeaseID == claimResp.LeaseID {
-				requeued := cloneCandidateTicket(*st.InFlight)
-				requeued.Status = TicketStatusPending
-				requeued.LeaseID = ""
-				requeued.LeaseKey = ""
-				requeued.WorkerProcessID = ""
-				requeued.WorkerAppID = ""
-				requeued.ErrorMessage = errMsg
-				requeued.UpdatedAt = a.clock()
-				st.InFlight = nil
-				st.Queue = append([]CandidateTicket{requeued}, st.Queue...)
-				_ = a.saveStateLocked(ctx, st)
-			}
-			a.mu.Unlock()
-
-			if remSched != nil && actorID != "" {
-				_ = remSched.RegisterSlotRetryReminder(ctx, ActorType, actorID, remName, retryInterval, retryInterval)
-			}
-			a.mu.Lock()
-			a.dispatchWake = false
-			a.dispatching = false
-			a.mu.Unlock()
-			return nil
-		}
-
 		if remSched != nil && actorID != "" {
 			_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, remName)
 		}
-
-		a.mu.Lock()
-		wake := a.dispatchWake
-		a.dispatchWake = false
-		if !wake {
-			a.dispatching = false
-			a.mu.Unlock()
-			return nil
-		}
-		a.mu.Unlock()
+		return dispatchTicket{}, dispatchStop, nil
 	}
+
+	ticket := cloneCandidateTicket(state.Queue[0])
+	regKey := branchRegKey(ticket.RunID, ticket.MergeNodeAddr, ticket.MergeEpoch)
+	dt := dispatchTicket{
+		ticket:             ticket,
+		needRegisterBranch: !a.isAsyncMode() && !state.RegisteredMergeBranches[regKey],
+		latestSHA:          state.LatestTargetSHA,
+		latestEpoch:        state.LatestTargetEpoch,
+		actorID:            a.effectiveActorID(),
+		cfgResolver:        a.configResolver,
+		slotMgr:            a.slotManager,
+		dispatcher:         a.workerDispatcher,
+		notifier:           a.runNotifier,
+		remSched:           a.reminderScheduler,
+		retryInterval:      a.slotRetryInterval,
+		remName:            a.reminderName,
+	}
+	a.mu.Unlock()
+	return dt, dispatchProceed, nil
+}
+
+// resolveDispatchEnv resolves the minimal managed env + credentials outside the actor mutex.
+func (a *MergeActor) resolveDispatchEnv(ctx context.Context, dt dispatchTicket, asyncNotify bool) (map[string]string, []string, bool) {
+	keys := collectRequiredKeys(dt.ticket)
+	if len(keys) == 0 {
+		return nil, nil, true
+	}
+	if dt.cfgResolver == nil {
+		a.failHeadTicket(ctx, dt.ticket.RequestID, "merge: config resolver unavailable for required keys", dt.notifier, asyncNotify)
+		return nil, nil, false
+	}
+	resResp, resErr := dt.cfgResolver.ResolveForNode(ctx, &config.ResolveForNodeReq{
+		RunID:        dt.ticket.RunID,
+		Namespace:    dt.ticket.Namespace,
+		RunOverrides: maps.Clone(dt.ticket.RunOverrides),
+		Keys:         keys,
+	})
+	if resErr != nil {
+		a.failHeadTicket(ctx, dt.ticket.RequestID, fmt.Sprintf("resolve merge credentials: %v", resErr), dt.notifier, asyncNotify)
+		return nil, nil, false
+	}
+	if resResp == nil || len(resResp.MissingKeys) > 0 {
+		var missing []string
+		if resResp != nil {
+			missing = resResp.MissingKeys
+		}
+		a.failHeadTicket(ctx, dt.ticket.RequestID, fmt.Sprintf("missing required managed env/secret keys: %s", strings.Join(missing, ", ")), dt.notifier, asyncNotify)
+		return nil, nil, false
+	}
+	return maps.Clone(resResp.Values), slices.Clone(resResp.SecretKeys), true
+}
+
+// registerDispatchBranch registers KindMergeBranch in the RunActor ledger BEFORE dispatching.
+func (a *MergeActor) registerDispatchBranch(ctx context.Context, dt dispatchTicket, asyncNotify bool) (dispatchAction, error) {
+	if !dt.needRegisterBranch || dt.notifier == nil {
+		return dispatchProceed, nil
+	}
+	pinBase := strings.TrimSpace(dt.ticket.BaseSHA)
+	if pinBase == "" && (dt.latestEpoch == 0 || dt.latestEpoch == dt.ticket.MergeEpoch) {
+		pinBase = dt.latestSHA
+	}
+	if regErr := dt.notifier.RegisterManagedBranch(ctx, RegisterManagedBranchReq{
+		RunID:    dt.ticket.RunID,
+		NodeAddr: dt.ticket.MergeNodeAddr,
+		Epoch:    dt.ticket.MergeEpoch,
+		RepoURL:  dt.ticket.RepoURL,
+		Branch:   dt.ticket.TargetBranch,
+		BaseSHA:  pinBase,
+		Kind:     git.KindMergeBranch,
+	}); regErr != nil {
+		a.failHeadTicket(ctx, dt.ticket.RequestID, fmt.Sprintf("register merge branch %q: %v", dt.ticket.TargetBranch, regErr), dt.notifier, asyncNotify)
+		return dispatchContinue, nil
+	}
+
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.dispatching = false
+		a.mu.Unlock()
+		return dispatchStop, err
+	}
+	state.RegisteredMergeBranches[branchRegKey(dt.ticket.RunID, dt.ticket.MergeNodeAddr, dt.ticket.MergeEpoch)] = true
+	if err := a.saveStateLocked(ctx, state); err != nil {
+		a.dispatching = false
+		a.mu.Unlock()
+		return dispatchStop, err
+	}
+	a.mu.Unlock()
+	return dispatchProceed, nil
+}
+
+func (a *MergeActor) claimDispatchSlot(ctx context.Context, dt dispatchTicket, asyncNotify bool) (*registry.ClaimSlotResp, dispatchAction) {
+	if dt.slotMgr == nil {
+		a.failHeadTicket(ctx, dt.ticket.RequestID, "merge: slot manager unavailable", dt.notifier, asyncNotify)
+		return nil, dispatchContinue
+	}
+	leaseKey := mergePendingLeaseKey(dt.actorID, dt.ticket)
+	claimResp, claimErr := dt.slotMgr.ClaimSlot(ctx, buildMergeClaimSlotRequest(dt, leaseKey))
+	if claimErr == nil && claimResp != nil && claimResp.Granted {
+		return claimResp, dispatchProceed
+	}
+
+	a.mu.Lock()
+	headChanged := false
+	stillQueued := true
+	if stCheck, err := a.loadStateLocked(ctx); err == nil {
+		stillQueued = mergeTicketQueued(stCheck, dt.ticket.RequestID)
+		headChanged = len(stCheck.Queue) > 0 && stCheck.Queue[0].RequestID != dt.ticket.RequestID
+	}
+	a.dispatchWake = false
+	a.mu.Unlock()
+	if !stillQueued {
+		// The ticket was cancelled while ClaimSlot was in flight, so the pending claim this
+		// call just created has no owner left to release it: release it here (FR-019).
+		// Dispatch ownership must be held until the loop exits: clearing `dispatching` here
+		// lets a second loop request the same idempotent claim key for the next ticket, and
+		// whichever loop loses then releases the lease the winner is actively using.
+		a.releaseMergeClaim(ctx, dt.slotMgr, "", leaseKey)
+		return nil, dispatchContinue
+	}
+	if dt.remSched != nil && dt.actorID != "" {
+		retryDelay := mergeSlotRetryDelay(claimResp, dt.retryInterval)
+		_ = dt.remSched.RegisterSlotRetryReminder(ctx, ActorType, dt.actorID, dt.remName, retryDelay, retryDelay)
+	}
+	if !headChanged {
+		a.mu.Lock()
+		a.dispatching = false
+		a.mu.Unlock()
+		return nil, dispatchStop
+	}
+	return nil, dispatchContinue
+}
+
+func buildMergeClaimSlotRequest(dt dispatchTicket, leaseKey string) *registry.ClaimSlotReq {
+	requireHostSandbox := strings.TrimSpace(dt.ticket.Sandbox.Runtime) == sandboxspec.HostRuntime
+	requiredArch := dt.ticket.RequiredArch
+	if requireHostSandbox {
+		// The merge runs directly on the worker machine, so the container platform arch does
+		// not constrain which worker may serve it.
+		requiredArch = ""
+	}
+	demand := mergeSandboxResourceDemand(dt.ticket.Sandbox)
+	return &registry.ClaimSlotReq{
+		LeaseKey:           leaseKey,
+		OwnerActorType:     ActorType,
+		OwnerActorID:       dt.actorID,
+		RequiredArch:       requiredArch,
+		RequireHostSandbox: requireHostSandbox,
+		RunID:              dt.ticket.RunID,
+		NodeAddr:           dt.ticket.MergeNodeAddr,
+		MilliCPU:           demand.MilliCPU,
+		MemoryBytes:        demand.MemoryBytes,
+		RequestedDevices:   demand.Devices,
+		Constraints:        demand.Constraints,
+		Affinities:         demand.Affinities,
+	}
+}
+
+// commitDispatchInFlight persists IN_FLIGHT + LeaseID BEFORE calling RunMergeCandidate so
+// immediate callbacks match.
+func (a *MergeActor) commitDispatchInFlight(
+	ctx context.Context,
+	dt dispatchTicket,
+	claimResp *registry.ClaimSlotResp,
+) (CandidateTicket, dispatchAction, error) {
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.dispatching = false
+		a.mu.Unlock()
+		releaseClaimSlots(ctx, dt.slotMgr, claimResp)
+		return CandidateTicket{}, dispatchStop, err
+	}
+	if state.InFlight != nil {
+		a.dispatching = false
+		a.mu.Unlock()
+		releaseClaimSlots(ctx, dt.slotMgr, claimResp)
+		return CandidateTicket{}, dispatchStop, nil
+	}
+	if len(state.Queue) == 0 || state.Queue[0].RequestID != dt.ticket.RequestID {
+		a.mu.Unlock()
+		releaseClaimSlots(ctx, dt.slotMgr, claimResp)
+		return CandidateTicket{}, dispatchContinue, nil
+	}
+
+	committed := cloneCandidateTicket(state.Queue[0])
+	state.Queue = state.Queue[1:]
+	committed.Status = TicketStatusInFlight
+	committed.Attempt = dt.ticket.Attempt + 1
+	committed.LeaseID = claimResp.LeaseID
+	committed.LeaseKey = claimResp.LeaseKey
+	committed.WorkerProcessID = claimResp.ProcessID
+	committed.WorkerAppID = claimResp.AppID
+	committed.AllocatedDevices = slices.Clone(claimResp.DeviceIDs)
+	committed.ErrorMessage = ""
+	committed.UpdatedAt = a.clock()
+	state.InFlight = &committed
+	if err := a.saveStateLocked(ctx, state); err != nil {
+		a.dispatching = false
+		a.mu.Unlock()
+		releaseClaimSlots(ctx, dt.slotMgr, claimResp)
+		return CandidateTicket{}, dispatchStop, err
+	}
+	a.mu.Unlock()
+	return committed, dispatchProceed, nil
+}
+
+func releaseClaimSlots(ctx context.Context, slotMgr SlotManager, claimResp *registry.ClaimSlotResp) {
+	_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
+}
+
+func (a *MergeActor) runDispatchedCandidate(
+	ctx context.Context,
+	dt dispatchTicket,
+	committed CandidateTicket,
+	claimResp *registry.ClaimSlotResp,
+) (dispatchAction, error) {
+	if dt.dispatcher == nil {
+		a.handleMissingDispatcher(ctx, dt, committed, claimResp)
+		return dispatchContinue, nil
+	}
+
+	runReq := buildRunMergeCandidateRequest(dt.actorID, committed, claimResp, dt.resolvedEnv, dt.secretKeys, a.presignedGetURLs(ctx, committed.PlanBlobKey))
+	runResp, runErr := dt.dispatcher.RunMergeCandidate(ctx, claimResp.AppID, runReq)
+	if runErr != nil || !runResp.Accepted {
+		a.handleRejectedDispatch(ctx, dt, committed, claimResp, runErr)
+		return dispatchStop, nil
+	}
+
+	if dt.remSched != nil && dt.actorID != "" {
+		_ = dt.remSched.UnregisterSlotRetryReminder(ctx, ActorType, dt.actorID, dt.remName)
+	}
+	a.mu.Lock()
+	wake := a.dispatchWake
+	a.dispatchWake = false
+	if !wake {
+		a.dispatching = false
+		a.mu.Unlock()
+		return dispatchStop, nil
+	}
+	a.mu.Unlock()
+	return dispatchContinue, nil
+}
+
+func (a *MergeActor) handleMissingDispatcher(ctx context.Context, dt dispatchTicket, committed CandidateTicket, claimResp *registry.ClaimSlotResp) {
+	releaseClaimSlots(ctx, dt.slotMgr, claimResp)
+	var failedNotice *MergeCandidateNotification
+	a.mu.Lock()
+	if st, lerr := a.loadStateLocked(ctx); lerr == nil && st.InFlight != nil && st.InFlight.RequestID == committed.RequestID {
+		st.InFlight = nil
+		committed.Status = TicketStatusFailed
+		committed.ErrorMessage = "merge: worker dispatcher unavailable"
+		committed.UpdatedAt = a.clock()
+		st.History = append(st.History, committed)
+		failedNotice = &MergeCandidateNotification{
+			RequestID:       committed.RequestID,
+			RunID:           committed.RunID,
+			MergeNodeAddr:   committed.MergeNodeAddr,
+			MergeEpoch:      committed.MergeEpoch,
+			SourceNodeAddr:  committed.SourceNodeAddr,
+			SourceEpoch:     committed.SourceEpoch,
+			CandidateBranch: committed.CandidateBranch,
+			TargetBranch:    committed.TargetBranch,
+			ErrorMessage:    "merge: worker dispatcher unavailable",
+			OccurredAt:      a.clock(),
+		}
+		appendPendingAckLocked(&st, *failedNotice)
+		_ = a.saveStateLocked(ctx, st)
+	}
+	a.mu.Unlock()
+	if failedNotice == nil {
+		return
+	}
+	if a.isAsyncMode() {
+		a.deliverPendingMergeAcks(ctx)
+	} else {
+		a.flushPendingAcks(ctx)
+	}
+}
+
+func (a *MergeActor) handleRejectedDispatch(
+	ctx context.Context,
+	dt dispatchTicket,
+	committed CandidateTicket,
+	claimResp *registry.ClaimSlotResp,
+	runErr error,
+) {
+	errMsg := "worker rejected run_merge_candidate"
+	if runErr != nil {
+		errMsg = runErr.Error()
+	}
+	_, _ = dt.slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
+	_, _ = dt.slotMgr.ReportSuspect(ctx, &registry.ReportSuspectReq{ProcessID: claimResp.ProcessID, Reason: errMsg})
+
+	a.mu.Lock()
+	st, lerr := a.loadStateLocked(ctx)
+	if lerr == nil && st.InFlight != nil && st.InFlight.RequestID == committed.RequestID && st.InFlight.LeaseID == claimResp.LeaseID {
+		requeued := cloneCandidateTicket(*st.InFlight)
+		requeued.Status = TicketStatusPending
+		requeued.LeaseID = ""
+		requeued.LeaseKey = ""
+		requeued.WorkerProcessID = ""
+		requeued.WorkerAppID = ""
+		requeued.ErrorMessage = errMsg
+		requeued.UpdatedAt = a.clock()
+		st.InFlight = nil
+		st.Queue = append([]CandidateTicket{requeued}, st.Queue...)
+		_ = a.saveStateLocked(ctx, st)
+	}
+	a.mu.Unlock()
+
+	if dt.remSched != nil && dt.actorID != "" {
+		_ = dt.remSched.RegisterSlotRetryReminder(ctx, ActorType, dt.actorID, dt.remName, dt.retryInterval, dt.retryInterval)
+	}
+	a.mu.Lock()
+	a.dispatchWake = false
+	a.dispatching = false
+	a.mu.Unlock()
 }
 
 func (a *MergeActor) failHeadTicket(ctx context.Context, expectedReqID, errMsg string, notifier RunMergeNotifier, asyncNotify bool) {

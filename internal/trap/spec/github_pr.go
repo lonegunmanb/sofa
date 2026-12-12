@@ -63,6 +63,49 @@ func decodeGitHubPRTrap(block *golden.HclBlock, baseCtx *hcl.EvalContext, cfg *T
 	quoted := trapQuotedScope(TypeGitHubPR, cfg.Name)
 	ctx := evalContextWithCaller(baseCtx)
 
+	if err := decodeGitHubPRSource(block, ctx, quoted, cfg); err != nil {
+		return err
+	}
+	if err := decodeGitHubPRNumber(block, ctx, quoted, cfg); err != nil {
+		return err
+	}
+
+	envRefs, err := decodeTrapEnvRefs(block, ctx, scope)
+	if err != nil {
+		return err
+	}
+	cfg.EnvRefs = envRefs
+
+	if err := decodePollTrapTolerations(block, ctx, scope, cfg); err != nil {
+		return err
+	}
+	if err := decodePollTrapInterval(block, baseCtx, scope, cfg); err != nil {
+		return err
+	}
+	if err := decodeGitHubPRFailFast(block, ctx, scope, cfg); err != nil {
+		return err
+	}
+
+	passOn, err := decodeTrapPassOn(block, ctx, quoted, scope)
+	if err != nil {
+		return err
+	}
+	for _, entry := range passOn {
+		if _, ok := githubPRPassOnOutcomes[entry]; !ok {
+			return fmt.Errorf("%s pass_on entry %q is not a valid github_pr outcome", scope, entry)
+		}
+	}
+	cfg.PassOn = passOn
+
+	reworks, err := decodeTrapReworks(block, ctx, TypeGitHubPR, scope, passOn, nil)
+	if err != nil {
+		return err
+	}
+	cfg.Reworks = reworks
+	return nil
+}
+
+func decodeGitHubPRSource(block *golden.HclBlock, ctx *hcl.EvalContext, quoted string, cfg *TrapConfig) error {
 	if _, ok := block.Attributes()["source"]; !ok {
 		return fmt.Errorf("%s requires the source argument", quoted)
 	}
@@ -78,7 +121,10 @@ func decodeGitHubPRTrap(block *golden.HclBlock, baseCtx *hcl.EvalContext, cfg *T
 	}
 	cfg.Source = source
 	cfg.SourceExpr = sourceAttr.ExprString()
+	return nil
+}
 
+func decodeGitHubPRNumber(block *golden.HclBlock, ctx *hcl.EvalContext, quoted string, cfg *TrapConfig) error {
 	if _, ok := block.Attributes()["pr_number"]; !ok {
 		return fmt.Errorf("%s requires the pr_number argument", quoted)
 	}
@@ -97,28 +143,10 @@ func decodeGitHubPRTrap(block *golden.HclBlock, baseCtx *hcl.EvalContext, cfg *T
 	}
 	cfg.PRNumber = prNumber
 	cfg.PRNumberExpr = prNumberAttr.ExprString()
+	return nil
+}
 
-	envRefs, err := decodeTrapEnvRefs(block, ctx, scope)
-	if err != nil {
-		return err
-	}
-	cfg.EnvRefs = envRefs
-
-	if err := decodePollTrapTolerations(block, ctx, scope, cfg); err != nil {
-		return err
-	}
-
-	interval := DefaultPollInterval
-	cfg.PollInterval = &interval
-	pollInterval, pollIntervalRaw, pollIntervalSet, err := optionalPositiveDuration(block, baseCtx, "poll_interval", scope)
-	if err != nil {
-		return err
-	}
-	if pollIntervalSet {
-		cfg.PollInterval = pollInterval
-		cfg.PollIntervalRaw = pollIntervalRaw
-	}
-
+func decodeGitHubPRFailFast(block *golden.HclBlock, ctx *hcl.EvalContext, scope string, cfg *TrapConfig) error {
 	cfg.ChecksFailFast = false
 	failFast, _, failFastSet, err := trapAttributeValue(block, ctx, "checks_fail_fast")
 	if err != nil {
@@ -130,25 +158,5 @@ func decodeGitHubPRTrap(block *golden.HclBlock, baseCtx *hcl.EvalContext, cfg *T
 		}
 		cfg.ChecksFailFast = failFast.True()
 	}
-
-	if _, ok := block.Attributes()["pass_on"]; !ok {
-		return fmt.Errorf("%s requires the pass_on argument", quoted)
-	}
-	passOn, _, err := decodeStringListAttribute(block, ctx, "pass_on", scope+" pass_on")
-	if err != nil {
-		return err
-	}
-	for _, entry := range passOn {
-		if _, ok := githubPRPassOnOutcomes[entry]; !ok {
-			return fmt.Errorf("%s pass_on entry %q is not a valid github_pr outcome", scope, entry)
-		}
-	}
-	cfg.PassOn = passOn
-
-	reworks, err := decodeTrapReworks(block, ctx, TypeGitHubPR, scope, passOn, nil)
-	if err != nil {
-		return err
-	}
-	cfg.Reworks = reworks
 	return nil
 }

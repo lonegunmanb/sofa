@@ -19,42 +19,19 @@ func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (Merg
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
+	expectedCandidateSHA, err := validateMergeCandidateRequest(ctx, req)
+	if err != nil {
 		return MergeCandidateResult{}, err
-	}
-	if strings.TrimSpace(req.RunID) == "" {
-		return MergeCandidateResult{}, errors.New("merge candidate: run_id is required")
-	}
-	if strings.TrimSpace(req.MergeNodeAddr) == "" {
-		return MergeCandidateResult{}, errors.New("merge candidate: merge_node_addr is required")
-	}
-	if req.Epoch == 0 {
-		return MergeCandidateResult{}, errors.New("merge candidate: epoch must be > 0")
-	}
-	if strings.TrimSpace(req.RepoURL) == "" {
-		return MergeCandidateResult{}, errors.New("merge candidate: repo_url is required")
-	}
-	if strings.TrimSpace(req.CandidateBranch) == "" {
-		return MergeCandidateResult{}, errors.New("merge candidate: candidate_branch is required")
-	}
-	expectedCandidateSHA := strings.TrimSpace(req.CandidateCommitSHA)
-	if expectedCandidateSHA != "" && !git.IsValidCommitSHA(expectedCandidateSHA) {
-		return MergeCandidateResult{}, fmt.Errorf("merge candidate: candidate_commit_sha %q is invalid", req.CandidateCommitSHA)
-	}
-	if req.GitAdapter == nil {
-		return MergeCandidateResult{}, errors.New("merge candidate: git_adapter is required")
 	}
 
 	// Every merge node targets the Run-exclusive managed branch (056b removed merge.target_branch).
 	targetBranch := git.WorkBranchName(req.RunID, req.MergeNodeAddr)
-
 	engine := req.SandboxEngine
 	if engine == nil {
 		engine = sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
 			GitAdapter: req.GitAdapter,
 		})
 	}
-
 	hostOS := strings.TrimSpace(req.HostOS)
 	if hostOS == "" {
 		hostOS = goruntime.GOOS
@@ -65,63 +42,14 @@ func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (Merg
 	if err != nil {
 		return MergeCandidateResult{}, fmt.Errorf("inspect target branch %q: %w", targetBranch, err)
 	}
+	resolver := &mergeBaseResolver{ctx: ctx, req: req, existingTip: existingTip, baseSHA: strings.TrimSpace(req.BaseSHA)}
 
-	baseSHA := strings.TrimSpace(req.BaseSHA)
-	resolveBaseSHA := func() (string, error) {
-		if baseSHA != "" {
-			return baseSHA, nil
-		}
-		if strings.TrimSpace(req.BasedSource) != "" {
-			resolved, rerr := req.GitAdapter.ResolveBranchSHA(ctx, req.RepoURL, req.BasedSource, req.Auth)
-			if rerr != nil {
-				return "", rerr
-			}
-			baseSHA = resolved
-			return baseSHA, nil
-		}
-		if existingTip != "" {
-			baseSHA = existingTip
-			return baseSHA, nil
-		}
-		return "", errors.New("merge candidate: base_sha or the resolved upstream ref is required to initialize target branch")
+	if err := ensureMergeTargetRegistered(ctx, req, targetBranch, resolver); err != nil {
+		return MergeCandidateResult{}, err
 	}
-
-	if req.Ledger != nil {
-		if ensureErr := req.Ledger.EnsureRegistered(req.RepoURL, targetBranch); ensureErr != nil {
-			if !errors.Is(ensureErr, git.ErrUnregisteredBranch) {
-				return MergeCandidateResult{}, ensureErr
-			}
-			pinBaseSHA, rerr := resolveBaseSHA()
-			if rerr != nil {
-				return MergeCandidateResult{}, rerr
-			}
-			if regErr := req.Ledger.Register(req.RepoURL, targetBranch, pinBaseSHA, git.KindMergeBranch, req.MergeNodeAddr, req.Epoch); regErr != nil {
-				return MergeCandidateResult{}, regErr
-			}
-		}
-	}
-
 	if existingTip == "" {
-		pinBaseSHA, rerr := resolveBaseSHA()
-		if rerr != nil {
-			return MergeCandidateResult{}, rerr
-		}
-		initDir, mkErr := os.MkdirTemp(req.TempRoot, "sofa-merge-init-*")
-		if mkErr != nil {
-			return MergeCandidateResult{}, fmt.Errorf("create merge init dir: %w", mkErr)
-		}
-		defer func() {
-			_ = os.RemoveAll(initDir)
-		}()
-		sourceBranch := strings.TrimSpace(req.BasedSource)
-		if sourceBranch == "" {
-			return MergeCandidateResult{}, errors.New("merge candidate: the resolved upstream ref is required to initialize missing target branch")
-		}
-		if err := req.GitAdapter.PrepareWorkspace(ctx, req.RepoURL, sourceBranch, pinBaseSHA, initDir, req.Auth); err != nil {
-			return MergeCandidateResult{}, fmt.Errorf("prepare initial target workspace: %w", err)
-		}
-		if err := req.GitAdapter.PushCommit(ctx, initDir, req.RepoURL, targetBranch, pinBaseSHA, "", req.Auth); err != nil {
-			return MergeCandidateResult{}, fmt.Errorf("initialize target branch %q: %w", targetBranch, err)
+		if err := initializeMergeTarget(ctx, req, targetBranch, resolver); err != nil {
+			return MergeCandidateResult{}, err
 		}
 	}
 
@@ -134,31 +62,9 @@ func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (Merg
 	}()
 
 	strategy := git.NormalizeMergeStrategy(req.Strategy)
-	var rebaseOut git.RebaseOutcome
-	var integrationErr error
-	if expectedCandidateSHA != "" {
-		if integrator, ok := req.GitAdapter.(git.ExpectedVersionIntegrator); ok {
-			rebaseOut, integrationErr = integrator.IntegrateCandidateAt(ctx, req.RepoURL, targetBranch, req.CandidateBranch, expectedCandidateSHA, strategy, tempWorkDir, req.Auth)
-		} else {
-			var head string
-			var contains bool
-			head, contains, integrationErr = req.GitAdapter.BranchContainsSHA(ctx, req.RepoURL, req.CandidateBranch, expectedCandidateSHA, req.Auth)
-			if integrationErr == nil && (!contains || !strings.EqualFold(head, expectedCandidateSHA)) {
-				return MergeCandidateResult{}, fmt.Errorf("merge candidate version mismatch: expected %s, actual %s", expectedCandidateSHA, head)
-			}
-			if integrationErr == nil {
-				rebaseOut, integrationErr = req.GitAdapter.IntegrateCandidate(ctx, req.RepoURL, targetBranch, req.CandidateBranch, expectedCandidateSHA, strategy, tempWorkDir, req.Auth)
-			}
-		}
-	} else {
-		rebaseOut, integrationErr = req.GitAdapter.IntegrateCandidate(ctx, req.RepoURL, targetBranch, req.CandidateBranch, req.CandidateCommitSHA, strategy, tempWorkDir, req.Auth)
-	}
-	if integrationErr != nil {
-		var mismatch *git.CandidateVersionMismatchError
-		if errors.As(integrationErr, &mismatch) {
-			return MergeCandidateResult{}, fmt.Errorf("merge candidate version mismatch: expected %s, actual %s", mismatch.Expected, mismatch.Actual)
-		}
-		return MergeCandidateResult{}, fmt.Errorf("integrate candidate %q onto %q with strategy %q: %w", req.CandidateBranch, targetBranch, strategy, integrationErr)
+	rebaseOut, err := integrateMergeCandidate(ctx, req, targetBranch, expectedCandidateSHA, strategy, tempWorkDir)
+	if err != nil {
+		return MergeCandidateResult{}, err
 	}
 	if rebaseOut.Conflicted {
 		return MergeCandidateResult{
@@ -171,25 +77,12 @@ func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (Merg
 	}
 
 	if len(req.Gatekeepers) > 0 {
-		gkFailure, gkErr := engine.RunGatekeepers(ctx, sandboxruntime.GatekeeperRunSpec{
-			Sandbox:          req.Sandbox,
-			HostWorkspaceDir: tempWorkDir,
-			BundleDir:        req.BundleDir,
-			ImportsDir:       req.ImportsDir,
-			HostOS:           hostOS,
-			AllocatedDevices: req.AllocatedDevices,
-		}, req.Gatekeepers)
-		if gkErr != nil {
-			return MergeCandidateResult{}, fmt.Errorf("run merge gatekeepers: %w", gkErr)
-		}
-		if gkFailure != nil {
-			return MergeCandidateResult{
-				Status:            MergeStatusReworkSource,
-				TargetBranch:      targetBranch,
-				LatestTargetSHA:   rebaseOut.TargetSHA,
-				GatekeeperFailure: gkFailure,
-				FailureReport:     formatGatekeeperFailurePrompt(gkFailure),
-			}, nil
+		outcome, err := runMergeGatekeepers(ctx, req, engine, hostOS, targetBranch, rebaseOut, tempWorkDir)
+		if err != nil || outcome != nil {
+			if outcome != nil {
+				return *outcome, nil
+			}
+			return MergeCandidateResult{}, err
 		}
 	}
 
@@ -202,5 +95,174 @@ func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (Merg
 		TargetBranch:    targetBranch,
 		LatestTargetSHA: rebaseOut.RebasedSHA,
 		MergedCommitSHA: rebaseOut.RebasedSHA,
+	}, nil
+}
+
+func validateMergeCandidateRequest(ctx context.Context, req MergeCandidateRequest) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(req.RunID) == "" {
+		return "", errors.New("merge candidate: run_id is required")
+	}
+	if strings.TrimSpace(req.MergeNodeAddr) == "" {
+		return "", errors.New("merge candidate: merge_node_addr is required")
+	}
+	if req.Epoch == 0 {
+		return "", errors.New("merge candidate: epoch must be > 0")
+	}
+	if strings.TrimSpace(req.RepoURL) == "" {
+		return "", errors.New("merge candidate: repo_url is required")
+	}
+	if strings.TrimSpace(req.CandidateBranch) == "" {
+		return "", errors.New("merge candidate: candidate_branch is required")
+	}
+	expectedCandidateSHA := strings.TrimSpace(req.CandidateCommitSHA)
+	if expectedCandidateSHA != "" && !git.IsValidCommitSHA(expectedCandidateSHA) {
+		return "", fmt.Errorf("merge candidate: candidate_commit_sha %q is invalid", req.CandidateCommitSHA)
+	}
+	if req.GitAdapter == nil {
+		return "", errors.New("merge candidate: git_adapter is required")
+	}
+	return expectedCandidateSHA, nil
+}
+
+type mergeBaseResolver struct {
+	ctx         context.Context
+	req         MergeCandidateRequest
+	existingTip string
+	baseSHA     string
+}
+
+func (r *mergeBaseResolver) resolve() (string, error) {
+	if r.baseSHA != "" {
+		return r.baseSHA, nil
+	}
+	if strings.TrimSpace(r.req.BasedSource) != "" {
+		resolved, err := r.req.GitAdapter.ResolveBranchSHA(r.ctx, r.req.RepoURL, r.req.BasedSource, r.req.Auth)
+		if err != nil {
+			return "", err
+		}
+		r.baseSHA = resolved
+		return r.baseSHA, nil
+	}
+	if r.existingTip != "" {
+		r.baseSHA = r.existingTip
+		return r.baseSHA, nil
+	}
+	return "", errors.New("merge candidate: base_sha or the resolved upstream ref is required to initialize target branch")
+}
+
+func ensureMergeTargetRegistered(ctx context.Context, req MergeCandidateRequest, targetBranch string, resolver *mergeBaseResolver) error {
+	if req.Ledger == nil {
+		return nil
+	}
+	ensureErr := req.Ledger.EnsureRegistered(req.RepoURL, targetBranch)
+	if ensureErr == nil {
+		return nil
+	}
+	if !errors.Is(ensureErr, git.ErrUnregisteredBranch) {
+		return ensureErr
+	}
+	pinBaseSHA, err := resolver.resolve()
+	if err != nil {
+		return err
+	}
+	return req.Ledger.Register(req.RepoURL, targetBranch, pinBaseSHA, git.KindMergeBranch, req.MergeNodeAddr, req.Epoch)
+}
+
+func initializeMergeTarget(ctx context.Context, req MergeCandidateRequest, targetBranch string, resolver *mergeBaseResolver) error {
+	pinBaseSHA, err := resolver.resolve()
+	if err != nil {
+		return err
+	}
+	sourceBranch := strings.TrimSpace(req.BasedSource)
+	if sourceBranch == "" {
+		return errors.New("merge candidate: the resolved upstream ref is required to initialize missing target branch")
+	}
+	initDir, err := os.MkdirTemp(req.TempRoot, "sofa-merge-init-*")
+	if err != nil {
+		return fmt.Errorf("create merge init dir: %w", err)
+	}
+	defer func() {
+		_ = os.RemoveAll(initDir)
+	}()
+	if err := req.GitAdapter.PrepareWorkspace(ctx, req.RepoURL, sourceBranch, pinBaseSHA, initDir, req.Auth); err != nil {
+		return fmt.Errorf("prepare initial target workspace: %w", err)
+	}
+	if err := req.GitAdapter.PushCommit(ctx, initDir, req.RepoURL, targetBranch, pinBaseSHA, "", req.Auth); err != nil {
+		return fmt.Errorf("initialize target branch %q: %w", targetBranch, err)
+	}
+	return nil
+}
+
+func integrateMergeCandidate(
+	ctx context.Context,
+	req MergeCandidateRequest,
+	targetBranch, expectedCandidateSHA string, strategy git.MergeStrategy, tempWorkDir string,
+) (git.RebaseOutcome, error) {
+	var rebaseOut git.RebaseOutcome
+	var err error
+	if expectedCandidateSHA != "" {
+		rebaseOut, err = integrateExpectedCandidate(ctx, req, targetBranch, expectedCandidateSHA, strategy, tempWorkDir)
+	} else {
+		rebaseOut, err = req.GitAdapter.IntegrateCandidate(ctx, req.RepoURL, targetBranch, req.CandidateBranch, req.CandidateCommitSHA, strategy, tempWorkDir, req.Auth)
+	}
+	if err != nil {
+		var mismatch *git.CandidateVersionMismatchError
+		if errors.As(err, &mismatch) {
+			return git.RebaseOutcome{}, fmt.Errorf("merge candidate version mismatch: expected %s, actual %s", mismatch.Expected, mismatch.Actual)
+		}
+		return git.RebaseOutcome{}, fmt.Errorf("integrate candidate %q onto %q with strategy %q: %w", req.CandidateBranch, targetBranch, strategy, err)
+	}
+	return rebaseOut, nil
+}
+
+func integrateExpectedCandidate(
+	ctx context.Context,
+	req MergeCandidateRequest,
+	targetBranch, expectedCandidateSHA string, strategy git.MergeStrategy, tempWorkDir string,
+) (git.RebaseOutcome, error) {
+	if integrator, ok := req.GitAdapter.(git.ExpectedVersionIntegrator); ok {
+		return integrator.IntegrateCandidateAt(ctx, req.RepoURL, targetBranch, req.CandidateBranch, expectedCandidateSHA, strategy, tempWorkDir, req.Auth)
+	}
+	head, contains, err := req.GitAdapter.BranchContainsSHA(ctx, req.RepoURL, req.CandidateBranch, expectedCandidateSHA, req.Auth)
+	if err != nil {
+		return git.RebaseOutcome{}, err
+	}
+	if !contains || !strings.EqualFold(head, expectedCandidateSHA) {
+		return git.RebaseOutcome{}, &git.CandidateVersionMismatchError{Expected: expectedCandidateSHA, Actual: head}
+	}
+	return req.GitAdapter.IntegrateCandidate(ctx, req.RepoURL, targetBranch, req.CandidateBranch, expectedCandidateSHA, strategy, tempWorkDir, req.Auth)
+}
+
+func runMergeGatekeepers(
+	ctx context.Context,
+	req MergeCandidateRequest,
+	engine sandboxruntime.Engine,
+	hostOS, targetBranch string,
+	rebaseOut git.RebaseOutcome,
+	tempWorkDir string,
+) (*MergeCandidateResult, error) {
+	gkFailure, err := engine.RunGatekeepers(ctx, sandboxruntime.GatekeeperRunSpec{
+		Sandbox:          req.Sandbox,
+		HostWorkspaceDir: tempWorkDir,
+		BundleDir:        req.BundleDir,
+		ImportsDir:       req.ImportsDir,
+		HostOS:           hostOS,
+		AllocatedDevices: req.AllocatedDevices,
+	}, req.Gatekeepers)
+	if err != nil {
+		return nil, fmt.Errorf("run merge gatekeepers: %w", err)
+	}
+	if gkFailure == nil {
+		return nil, nil
+	}
+	return &MergeCandidateResult{
+		Status:            MergeStatusReworkSource,
+		TargetBranch:      targetBranch,
+		LatestTargetSHA:   rebaseOut.TargetSHA,
+		GatekeeperFailure: gkFailure,
+		FailureReport:     formatGatekeeperFailurePrompt(gkFailure),
 	}, nil
 }

@@ -208,29 +208,8 @@ func (l *ContainerSessionLauncher) Launch(ctx context.Context, req SessionLaunch
 	}
 
 	layout := sessionMountLayoutFor(req, prepared)
-
-	if len(req.GoTools) > 0 {
-		comp := l.Compiler
-		if comp == nil {
-			comp = toolruntime.NewCompiler(toolruntime.CompilerOptions{
-				CacheDir:   l.ToolCacheDir,
-				TargetOS:   req.Platform.OS,
-				TargetArch: req.Platform.Arch,
-			})
-		}
-		compiled := make([]toolruntime.CompiledTool, 0, len(req.GoTools))
-		for _, toolSpec := range req.GoTools {
-			ct, err := comp.Compile(ctx, toolSpec)
-			if err != nil {
-				return nil, fmt.Errorf("compile go_tool %q: %w", toolSpec.ID, err)
-			}
-			compiled = append(compiled, ct)
-		}
-		if err := toolruntime.StageToolsDir(ctx, layout.ToolsDir, compiled); err != nil {
-			return nil, fmt.Errorf("stage tools dir: %w", err)
-		}
-	} else {
-		layout.ToolsDir = ""
+	if err := l.prepareLaunchTools(ctx, req, &layout); err != nil {
+		return nil, err
 	}
 
 	timeout := req.StartTimeout
@@ -238,47 +217,82 @@ func (l *ContainerSessionLauncher) Launch(ctx context.Context, req SessionLaunch
 		timeout = l.StartTimeout
 	}
 	if req.NodeContainer != nil {
-		// Slice 057: exec the role entrypoint into the shared node container. The container owns the
-		// mounts, so no per-session container is started and the plugin address is translated back
-		// from the container socket/TCP namespace.
-		// A caller that forwards sandbox.runtime verbatim must not turn the virtual runtime name
-		// ("katacontainer") into a container CLI binary.
-		rawBin := strings.TrimSpace(req.NodeContainer.RuntimeBin)
-		if strings.EqualFold(rawBin, strings.TrimSpace(req.Sandbox.Runtime)) {
-			rawBin = ""
-		}
-		backend, bErr := sandboxruntime.ResolveSandboxBackend(req.Sandbox, rawBin)
-		if bErr != nil {
-			return nil, bErr
-		}
-		runtimeBin := backend.CLIBin
-		// Each role listens on its own container port, so work/qc and both experts can run at the
-		// same time without colliding on 19500.
-		containerPort, roleHostPort, _ := req.NodeContainer.PluginPortForRole(req.NodeContainer.Role(req.Phase))
-		opener, execErr := newExecContainerOpener(harnessruntime.ExecRunnerSpec{
-			RuntimeBin:          runtimeBin,
-			HostOS:              req.NodeContainer.HostOS,
-			ContainerName:       req.NodeContainer.ContainerName,
-			Entrypoint:          layout.Entrypoint,
-			WorkingDir:          execContainerWorkingDir(layout),
-			PluginSocketDir:     req.NodeContainer.PluginSocketDir,
-			HostPluginPort:      roleHostPort,
-			ContainerPluginPort: containerPort,
-			UseTCPPlugin:        req.NodeContainer.UseTCPPlugin || backend.IsolatedKernel,
-		}, harnessruntime.OpenerOptions{
-			Logger:       req.PluginLogger,
-			SyncStderr:   req.PluginStderr,
-			RuntimeBin:   runtimeBin,
-			StartTimeout: timeout,
-		})
-		if execErr != nil {
-			return nil, fmt.Errorf("open node container harness %q: %w", req.Harness.Name, execErr)
-		}
-		return &containerSessionHandle{opener: opener}, nil
+		return openNodeContainerLauncher(req, layout, timeout)
 	}
-	backend, bErr := sandboxruntime.ResolveSandboxBackend(req.Sandbox, "")
-	if bErr != nil {
-		return nil, bErr
+	return openContainerLauncher(req, layout, timeout)
+}
+
+func (l *ContainerSessionLauncher) prepareLaunchTools(ctx context.Context, req SessionLaunchRequest, layout *sandboxruntime.SessionMountLayout) error {
+	if len(req.GoTools) == 0 {
+		layout.ToolsDir = ""
+		return nil
+	}
+	comp := l.Compiler
+	if comp == nil {
+		comp = toolruntime.NewCompiler(toolruntime.CompilerOptions{
+			CacheDir:   l.ToolCacheDir,
+			TargetOS:   req.Platform.OS,
+			TargetArch: req.Platform.Arch,
+		})
+	}
+	compiled := make([]toolruntime.CompiledTool, 0, len(req.GoTools))
+	for _, toolSpec := range req.GoTools {
+		ct, err := comp.Compile(ctx, toolSpec)
+		if err != nil {
+			return fmt.Errorf("compile go_tool %q: %w", toolSpec.ID, err)
+		}
+		compiled = append(compiled, ct)
+	}
+	if err := toolruntime.StageToolsDir(ctx, layout.ToolsDir, compiled); err != nil {
+		return fmt.Errorf("stage tools dir: %w", err)
+	}
+	return nil
+}
+
+func openNodeContainerLauncher(req SessionLaunchRequest, layout sandboxruntime.SessionMountLayout, timeout time.Duration) (SessionHandle, error) {
+	// Slice 057: exec the role entrypoint into the shared node container. The container owns the
+	// mounts, so no per-session container is started and the plugin address is translated back
+	// from the container socket/TCP namespace.
+	// A caller that forwards sandbox.runtime verbatim must not turn the virtual runtime name
+	// ("katacontainer") into a container CLI binary.
+	rawBin := strings.TrimSpace(req.NodeContainer.RuntimeBin)
+	if strings.EqualFold(rawBin, strings.TrimSpace(req.Sandbox.Runtime)) {
+		rawBin = ""
+	}
+	backend, err := sandboxruntime.ResolveSandboxBackend(req.Sandbox, rawBin)
+	if err != nil {
+		return nil, err
+	}
+	runtimeBin := backend.CLIBin
+	// Each role listens on its own container port, so work/qc and both experts can run at the
+	// same time without colliding on 19500.
+	containerPort, roleHostPort, _ := req.NodeContainer.PluginPortForRole(req.NodeContainer.Role(req.Phase))
+	opener, err := newExecContainerOpener(harnessruntime.ExecRunnerSpec{
+		RuntimeBin:          runtimeBin,
+		HostOS:              req.NodeContainer.HostOS,
+		ContainerName:       req.NodeContainer.ContainerName,
+		Entrypoint:          layout.Entrypoint,
+		WorkingDir:          execContainerWorkingDir(layout),
+		PluginSocketDir:     req.NodeContainer.PluginSocketDir,
+		HostPluginPort:      roleHostPort,
+		ContainerPluginPort: containerPort,
+		UseTCPPlugin:        req.NodeContainer.UseTCPPlugin || backend.IsolatedKernel,
+	}, harnessruntime.OpenerOptions{
+		Logger:       req.PluginLogger,
+		SyncStderr:   req.PluginStderr,
+		RuntimeBin:   runtimeBin,
+		StartTimeout: timeout,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("open node container harness %q: %w", req.Harness.Name, err)
+	}
+	return &containerSessionHandle{opener: opener}, nil
+}
+
+func openContainerLauncher(req SessionLaunchRequest, layout sandboxruntime.SessionMountLayout, timeout time.Duration) (SessionHandle, error) {
+	backend, err := sandboxruntime.ResolveSandboxBackend(req.Sandbox, "")
+	if err != nil {
+		return nil, err
 	}
 	opener, err := newContainerOpener(layout, harnessruntime.OpenerOptions{
 		Logger:       req.PluginLogger,

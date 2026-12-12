@@ -64,6 +64,44 @@ func decodeProbeTrap(block *golden.HclBlock, baseCtx *hcl.EvalContext, cfg *Trap
 	quoted := trapQuotedScope(TypeProbe, cfg.Name)
 	ctx := evalContextWithCaller(baseCtx)
 
+	if err := decodeProbeTool(block, ctx, scope, quoted, cfg); err != nil {
+		return err
+	}
+	if err := decodeProbeSandbox(block, ctx, quoted, cfg); err != nil {
+		return err
+	}
+	if err := decodeProbeInput(block, ctx, scope, cfg); err != nil {
+		return err
+	}
+
+	envRefs, err := decodeTrapEnvRefs(block, ctx, scope)
+	if err != nil {
+		return err
+	}
+	cfg.EnvRefs = envRefs
+
+	if err := decodePollTrapTolerations(block, ctx, scope, cfg); err != nil {
+		return err
+	}
+	if err := decodePollTrapInterval(block, baseCtx, scope, cfg); err != nil {
+		return err
+	}
+
+	passOn, err := decodeTrapPassOn(block, ctx, quoted, scope)
+	if err != nil {
+		return err
+	}
+	cfg.PassOn = passOn
+
+	reworks, err := decodeTrapReworks(block, ctx, TypeProbe, scope, passOn, nil)
+	if err != nil {
+		return err
+	}
+	cfg.Reworks = reworks
+	return nil
+}
+
+func decodeProbeTool(block *golden.HclBlock, ctx *hcl.EvalContext, scope, quoted string, cfg *TrapConfig) error {
 	if _, ok := block.Attributes()["tool"]; !ok {
 		return fmt.Errorf("%s requires the tool argument", quoted)
 	}
@@ -81,7 +119,10 @@ func decodeProbeTrap(block *golden.HclBlock, baseCtx *hcl.EvalContext, cfg *Trap
 		}
 		cfg.Tool = trimmed
 	}
+	return nil
+}
 
+func decodeProbeSandbox(block *golden.HclBlock, ctx *hcl.EvalContext, quoted string, cfg *TrapConfig) error {
 	cfg.Sandbox = cty.NullVal(cty.EmptyObject)
 	sandbox, _, sandboxSet, err := trapAttributeValue(block, ctx, "sandbox")
 	if err != nil {
@@ -93,7 +134,10 @@ func decodeProbeTrap(block *golden.HclBlock, baseCtx *hcl.EvalContext, cfg *Trap
 		}
 		cfg.Sandbox = sandbox
 	}
+	return nil
+}
 
+func decodeProbeInput(block *golden.HclBlock, ctx *hcl.EvalContext, scope string, cfg *TrapConfig) error {
 	cfg.Input = cty.NullVal(cty.EmptyObject)
 	input, inputAttr, inputSet, err := trapAttributeValue(block, ctx, "input")
 	if err != nil {
@@ -106,41 +150,5 @@ func decodeProbeTrap(block *golden.HclBlock, baseCtx *hcl.EvalContext, cfg *Trap
 		cfg.Input = input
 		cfg.InputExpr = inputAttr.ExprString()
 	}
-
-	envRefs, err := decodeTrapEnvRefs(block, ctx, scope)
-	if err != nil {
-		return err
-	}
-	cfg.EnvRefs = envRefs
-
-	if err := decodePollTrapTolerations(block, ctx, scope, cfg); err != nil {
-		return err
-	}
-
-	interval := DefaultPollInterval
-	cfg.PollInterval = &interval
-	pollInterval, pollIntervalRaw, pollIntervalSet, err := optionalPositiveDuration(block, baseCtx, "poll_interval", scope)
-	if err != nil {
-		return err
-	}
-	if pollIntervalSet {
-		cfg.PollInterval = pollInterval
-		cfg.PollIntervalRaw = pollIntervalRaw
-	}
-
-	if _, ok := block.Attributes()["pass_on"]; !ok {
-		return fmt.Errorf("%s requires the pass_on argument", quoted)
-	}
-	passOn, _, err := decodeStringListAttribute(block, ctx, "pass_on", scope+" pass_on")
-	if err != nil {
-		return err
-	}
-	cfg.PassOn = passOn
-
-	reworks, err := decodeTrapReworks(block, ctx, TypeProbe, scope, passOn, nil)
-	if err != nil {
-		return err
-	}
-	cfg.Reworks = reworks
 	return nil
 }

@@ -245,15 +245,11 @@ func (h *githubPRHandler) decodeConfig(ctx context.Context, req Request) (github
 	if config == cty.NilVal || !config.IsKnown() || config.IsNull() || !config.Type().IsObjectType() {
 		return githubPRConfig{}, errors.New("github_pr config is required")
 	}
-
-	for _, name := range sortedKeys(config.Type().AttributeTypes()) {
-		if _, ok := githubPRConfigAttributes[name]; !ok {
-			return githubPRConfig{}, fmt.Errorf("github_pr config: unsupported argument %q", name)
-		}
+	if err := validateGitHubPRConfigAttributes(config); err != nil {
+		return githubPRConfig{}, err
 	}
 
 	out := githubPRConfig{}
-
 	from, err := decodeGitHubPRFrom(config)
 	if err != nil {
 		return githubPRConfig{}, err
@@ -269,39 +265,8 @@ func (h *githubPRHandler) decodeConfig(ctx context.Context, req Request) (github
 	out.intoURL = into.url
 	out.intoAddress = into.address
 
-	headBranch, present, err := githubPROptionalBranch(config, "head_branch")
-	if err != nil {
+	if err := resolveGitHubPRBranches(&out, config, into.branch); err != nil {
 		return githubPRConfig{}, err
-	}
-	if !present {
-		headBranch = out.fromWorkBranch
-	}
-	if headBranch == "" {
-		return githubPRConfig{}, errors.New("github_pr config requires head_branch or from.work_branch")
-	}
-	if err := specpkg.ValidateBranchName(headBranch); err != nil {
-		return githubPRConfig{}, fmt.Errorf("github_pr config: head_branch %q is not a valid branch name: %w", headBranch, err)
-	}
-	out.headBranch = headBranch
-
-	baseBranch, present, err := githubPROptionalBranch(config, "base_branch")
-	if err != nil {
-		return githubPRConfig{}, err
-	}
-	if !present {
-		baseBranch = into.branch
-	}
-	if baseBranch == "" {
-		return githubPRConfig{}, errors.New("github_pr config requires base_branch or into.branch")
-	}
-	if err := specpkg.ValidateBranchName(baseBranch); err != nil {
-		return githubPRConfig{}, fmt.Errorf("github_pr config: base_branch %q is not a valid branch name: %w", baseBranch, err)
-	}
-	out.baseBranch = baseBranch
-
-	if out.headBranch == out.baseBranch {
-		return githubPRConfig{}, fmt.Errorf(
-			"github_pr config: head_branch %q must differ from base_branch %q", out.headBranch, out.baseBranch)
 	}
 
 	title, err := decodeGitHubPRTitle(config)
@@ -323,6 +288,64 @@ func (h *githubPRHandler) decodeConfig(ctx context.Context, req Request) (github
 	out.draft = draft
 
 	return out, nil
+}
+
+func validateGitHubPRConfigAttributes(config cty.Value) error {
+	for _, name := range sortedKeys(config.Type().AttributeTypes()) {
+		if _, ok := githubPRConfigAttributes[name]; !ok {
+			return fmt.Errorf("github_pr config: unsupported argument %q", name)
+		}
+	}
+	return nil
+}
+
+// resolveGitHubPRBranches fills head/base branch from explicit arguments or the
+// from/into sources and validates their names and distinctness.
+func resolveGitHubPRBranches(out *githubPRConfig, config cty.Value, intoBranch string) error {
+	headBranch, err := resolveGitHubPRBranch(config, "head_branch", out.fromWorkBranch)
+	if err != nil {
+		return err
+	}
+	if err := validateGitHubPRBranch(headBranch, "head_branch", "from.work_branch"); err != nil {
+		return err
+	}
+	out.headBranch = headBranch
+
+	baseBranch, err := resolveGitHubPRBranch(config, "base_branch", intoBranch)
+	if err != nil {
+		return err
+	}
+	if err := validateGitHubPRBranch(baseBranch, "base_branch", "into.branch"); err != nil {
+		return err
+	}
+	out.baseBranch = baseBranch
+
+	if out.headBranch == out.baseBranch {
+		return fmt.Errorf(
+			"github_pr config: head_branch %q must differ from base_branch %q", out.headBranch, out.baseBranch)
+	}
+	return nil
+}
+
+func resolveGitHubPRBranch(config cty.Value, name, fallback string) (string, error) {
+	branch, present, err := githubPROptionalBranch(config, name)
+	if err != nil {
+		return "", err
+	}
+	if !present {
+		branch = fallback
+	}
+	return branch, nil
+}
+
+func validateGitHubPRBranch(branch, name, fallback string) error {
+	if branch == "" {
+		return fmt.Errorf("github_pr config requires %s or %s", name, fallback)
+	}
+	if err := specpkg.ValidateBranchName(branch); err != nil {
+		return fmt.Errorf("github_pr config: %s %q is not a valid branch name: %w", name, branch, err)
+	}
+	return nil
 }
 
 type githubPRFrom struct {

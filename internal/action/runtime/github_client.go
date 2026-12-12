@@ -37,61 +37,14 @@ func ParseGitHubRepoURL(raw string) (GitHubRepo, error) {
 	}
 
 	var host, path string
+	var err error
 	if strings.Contains(trimmed, "://") {
-		parsed, err := url.Parse(trimmed)
-		if err != nil {
-			return GitHubRepo{}, githubPRURLf(trimmed, "invalid URL")
-		}
-		scheme := strings.ToLower(parsed.Scheme)
-		if scheme != "https" && scheme != "http" && scheme != "ssh" {
-			return GitHubRepo{}, githubPRURLf(trimmed, "unsupported URL scheme %q", parsed.Scheme)
-		}
-		if parsed.RawQuery != "" {
-			return GitHubRepo{}, githubPRURLf(trimmed, "query strings are not supported")
-		}
-		if parsed.Fragment != "" {
-			return GitHubRepo{}, githubPRURLf(trimmed, "URL fragments are not supported")
-		}
-		if scheme == "ssh" {
-			if parsed.User == nil {
-				return GitHubRepo{}, githubPRURLf(trimmed, "ssh remotes must use the git user")
-			}
-			if _, hasPassword := parsed.User.Password(); hasPassword {
-				return GitHubRepo{}, githubPRURLf(trimmed, "embedded credentials are not supported")
-			}
-			if user := parsed.User.Username(); user != "git" {
-				return GitHubRepo{}, githubPRURLf(trimmed, "ssh remote user %q is not supported; use git", user)
-			}
-		} else if parsed.User != nil {
-			return GitHubRepo{}, githubPRURLf(trimmed, "embedded credentials are not supported")
-		}
-		if parsed.Host == "" {
-			return GitHubRepo{}, githubPRURLf(trimmed, "URL host must not be empty")
-		}
-		host = parsed.Host
-		path = parsed.Path
+		host, path, err = parseGitHubRepoURLForm(trimmed)
 	} else {
-		at := strings.Index(trimmed, "@")
-		colon := strings.Index(trimmed, ":")
-		if at <= 0 || colon <= at {
-			return GitHubRepo{}, githubPRURLf(trimmed,
-				"URL must be absolute: https://<host>/<owner>/<repo>, ssh://git@<host>/<owner>/<repo> or git@<host>:<owner>/<repo>")
-		}
-		user := trimmed[:at]
-		if user != "git" {
-			return GitHubRepo{}, githubPRURLf(trimmed, "scp remote user %q is not supported; use git", user)
-		}
-		host = trimmed[at+1 : colon]
-		path = trimmed[colon+1:]
-		if strings.Contains(path, "?") {
-			return GitHubRepo{}, githubPRURLf(trimmed, "query strings are not supported")
-		}
-		if strings.Contains(path, "#") {
-			return GitHubRepo{}, githubPRURLf(trimmed, "URL fragments are not supported")
-		}
-		if host == "" {
-			return GitHubRepo{}, githubPRURLf(trimmed, "URL host must not be empty")
-		}
+		host, path, err = parseGitHubRepoSCPForm(trimmed)
+	}
+	if err != nil {
+		return GitHubRepo{}, err
 	}
 
 	path = strings.TrimPrefix(strings.TrimSuffix(path, "/"), "/")
@@ -116,6 +69,76 @@ func ParseGitHubRepoURL(raw string) (GitHubRepo, error) {
 		repo.APIBase = "https://" + host + "/api/v3"
 	}
 	return repo, nil
+}
+
+// parseGitHubRepoURLForm validates an absolute URL remote and returns host/path.
+func parseGitHubRepoURLForm(trimmed string) (string, string, error) {
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "", "", githubPRURLf(trimmed, "invalid URL")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "https" && scheme != "http" && scheme != "ssh" {
+		return "", "", githubPRURLf(trimmed, "unsupported URL scheme %q", parsed.Scheme)
+	}
+	if parsed.RawQuery != "" {
+		return "", "", githubPRURLf(trimmed, "query strings are not supported")
+	}
+	if parsed.Fragment != "" {
+		return "", "", githubPRURLf(trimmed, "URL fragments are not supported")
+	}
+	if err := validateGitHubRepoURLUser(trimmed, scheme, parsed); err != nil {
+		return "", "", err
+	}
+	if parsed.Host == "" {
+		return "", "", githubPRURLf(trimmed, "URL host must not be empty")
+	}
+	return parsed.Host, parsed.Path, nil
+}
+
+func validateGitHubRepoURLUser(trimmed, scheme string, parsed *url.URL) error {
+	if scheme == "ssh" {
+		if parsed.User == nil {
+			return githubPRURLf(trimmed, "ssh remotes must use the git user")
+		}
+		if _, hasPassword := parsed.User.Password(); hasPassword {
+			return githubPRURLf(trimmed, "embedded credentials are not supported")
+		}
+		if user := parsed.User.Username(); user != "git" {
+			return githubPRURLf(trimmed, "ssh remote user %q is not supported; use git", user)
+		}
+		return nil
+	}
+	if parsed.User != nil {
+		return githubPRURLf(trimmed, "embedded credentials are not supported")
+	}
+	return nil
+}
+
+// parseGitHubRepoSCPForm validates the scp-like git@host:owner/repo form.
+func parseGitHubRepoSCPForm(trimmed string) (string, string, error) {
+	at := strings.Index(trimmed, "@")
+	colon := strings.Index(trimmed, ":")
+	if at <= 0 || colon <= at {
+		return "", "", githubPRURLf(trimmed,
+			"URL must be absolute: https://<host>/<owner>/<repo>, ssh://git@<host>/<owner>/<repo> or git@<host>:<owner>/<repo>")
+	}
+	user := trimmed[:at]
+	if user != "git" {
+		return "", "", githubPRURLf(trimmed, "scp remote user %q is not supported; use git", user)
+	}
+	host := trimmed[at+1 : colon]
+	path := trimmed[colon+1:]
+	if strings.Contains(path, "?") {
+		return "", "", githubPRURLf(trimmed, "query strings are not supported")
+	}
+	if strings.Contains(path, "#") {
+		return "", "", githubPRURLf(trimmed, "URL fragments are not supported")
+	}
+	if host == "" {
+		return "", "", githubPRURLf(trimmed, "URL host must not be empty")
+	}
+	return host, path, nil
 }
 
 func githubPRURLf(raw, format string, args ...any) error {

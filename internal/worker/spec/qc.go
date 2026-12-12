@@ -105,182 +105,246 @@ func decodeQC(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool) (QCC
 		return QCConfig{}, err
 	}
 
+	criteria, hasCriteria, err := decodeQCCriteria(block, ctx, deferred)
+	if err != nil {
+		return QCConfig{}, err
+	}
+	result := QCConfig{
+		Criteria:      criteria,
+		Harness:       cty.NullVal(cty.EmptyObject),
+		ModelProvider: cty.NullVal(cty.EmptyObject),
+	}
+	if err := decodeQCRounds(block, ctx, &result); err != nil {
+		return QCConfig{}, err
+	}
+	if err := decodeQCArbitratorField(block, ctx, deferred, &result); err != nil {
+		return QCConfig{}, err
+	}
+	if err := decodeQCGatekeeperReworks(block, ctx, &result); err != nil {
+		return QCConfig{}, err
+	}
+	if err := decodeQCStringFields(block, ctx, &result); err != nil {
+		return QCConfig{}, err
+	}
+	if err := decodeQCToolSettings(block, ctx, &result); err != nil {
+		return QCConfig{}, err
+	}
+	if err := decodeQCBlockRefs(block, ctx, &result); err != nil {
+		return QCConfig{}, err
+	}
+	if err := decodeQCNestedSettings(block, ctx, deferred, hasCriteria, &result); err != nil {
+		return QCConfig{}, err
+	}
+	return result, nil
+}
+
+func decodeQCCriteria(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool) (cty.Value, bool, error) {
 	criteria := cty.MapValEmpty(cty.String)
-	hasCriteria := false
-	if criteriaAttr, ok := block.Attributes()["criteria"]; ok {
-		val, diags := criteriaAttr.Expr.Value(ctx)
-		if diags.HasErrors() {
-			return QCConfig{}, diags
+	criteriaAttr, ok := block.Attributes()["criteria"]
+	if !ok {
+		return criteria, false, nil
+	}
+	val, diags := criteriaAttr.Expr.Value(ctx)
+	if diags.HasErrors() {
+		return cty.NilVal, false, diags
+	}
+	unmarkedCriteria, _ := val.UnmarkDeep()
+	if unmarkedCriteria.IsNull() {
+		return criteria, false, nil
+	}
+	vt := unmarkedCriteria.Type()
+	if !unmarkedCriteria.IsKnown() {
+		if deferred == nil || (!vt.IsMapType() && !vt.IsObjectType() && vt != cty.DynamicPseudoType) {
+			return cty.NilVal, false, fail("qc criteria must be a known non-empty map(string)")
 		}
-		unmarkedCriteria, _ := val.UnmarkDeep()
-		if !unmarkedCriteria.IsNull() {
-			vt := unmarkedCriteria.Type()
-			if !unmarkedCriteria.IsKnown() {
-				if deferred == nil || (!vt.IsMapType() && !vt.IsObjectType() && vt != cty.DynamicPseudoType) {
-					return QCConfig{}, fail("qc criteria must be a known non-empty map(string)")
-				}
-				*deferred = true
-			} else {
-				if (!vt.IsMapType() && !vt.IsObjectType()) || unmarkedCriteria.LengthInt() == 0 {
-					return QCConfig{}, fail("qc criteria must be a known non-empty map(string)")
-				}
-				for iterator := unmarkedCriteria.ElementIterator(); iterator.Next(); {
-					key, value := iterator.Element()
-					if strings.TrimSpace(key.AsString()) == "" {
-						return QCConfig{}, fail("qc criteria keys and values must be non-empty strings")
-					}
-					if !value.IsKnown() {
-						if deferred == nil || (!value.Type().Equals(cty.String) && value.Type() != cty.DynamicPseudoType) {
-							return QCConfig{}, fail("qc criteria must be a known non-empty map(string)")
-						}
-						*deferred = true
-						continue
-					}
-					if value.IsNull() || !value.Type().Equals(cty.String) || strings.TrimSpace(value.AsString()) == "" {
-						return QCConfig{}, fail("qc criteria keys and values must be non-empty strings")
-					}
-				}
+		*deferred = true
+		return val, true, nil
+	}
+	if (!vt.IsMapType() && !vt.IsObjectType()) || unmarkedCriteria.LengthInt() == 0 {
+		return cty.NilVal, false, fail("qc criteria must be a known non-empty map(string)")
+	}
+	if err := validateQCCriteriaElements(unmarkedCriteria, deferred); err != nil {
+		return cty.NilVal, false, err
+	}
+	return val, true, nil
+}
+
+func validateQCCriteriaElements(criteria cty.Value, deferred *bool) error {
+	for iterator := criteria.ElementIterator(); iterator.Next(); {
+		key, value := iterator.Element()
+		if strings.TrimSpace(key.AsString()) == "" {
+			return fail("qc criteria keys and values must be non-empty strings")
+		}
+		if !value.IsKnown() {
+			if deferred == nil || (!value.Type().Equals(cty.String) && value.Type() != cty.DynamicPseudoType) {
+				return fail("qc criteria must be a known non-empty map(string)")
 			}
-			criteria = val
-			hasCriteria = true
+			*deferred = true
+			continue
+		}
+		if value.IsNull() || !value.Type().Equals(cty.String) || strings.TrimSpace(value.AsString()) == "" {
+			return fail("qc criteria keys and values must be non-empty strings")
 		}
 	}
+	return nil
+}
 
+func decodeQCRounds(block *golden.HclBlock, ctx *hcl.EvalContext, result *QCConfig) error {
 	maxRounds, err := optionalWholeInt(block, ctx, "max_qc_rounds", DefaultMaxQCRounds, "qc")
 	if err != nil {
-		return QCConfig{}, err
+		return err
 	}
 	if maxRounds <= 0 {
-		return QCConfig{}, fail("qc max_qc_rounds must be positive")
+		return fail("qc max_qc_rounds must be positive")
 	}
+	result.MaxQCRounds = maxRounds
 
-	maxNegotiationRounds := DefaultMaxQCNegotiationRounds
-	set := false
+	result.MaxQCNegotiationRounds = DefaultMaxQCNegotiationRounds
 	maxNegotiationPtr, negotiationSet, err := optionalWholeIntPtr(block, ctx, "max_qc_negotiation_rounds", "qc")
 	if err != nil {
-		return QCConfig{}, err
+		return err
 	}
 	if negotiationSet {
 		if *maxNegotiationPtr < 0 {
-			return QCConfig{}, fail("qc max_qc_negotiation_rounds must be non-negative")
+			return fail("qc max_qc_negotiation_rounds must be non-negative")
 		}
-		maxNegotiationRounds = *maxNegotiationPtr
-		set = true
+		result.MaxQCNegotiationRounds = *maxNegotiationPtr
+		result.MaxQCNegotiationRoundsSet = true
 	}
+	return nil
+}
 
+func decodeQCArbitratorField(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool, result *QCConfig) error {
 	arbitratorVal, arbitratorAddr, hasArbitrator, err := decodeQCArbitrator(block, ctx, deferred)
 	if err != nil {
-		return QCConfig{}, err
+		return err
 	}
+	result.Arbitrator = arbitratorVal
+	result.ArbitratorAddr = arbitratorAddr
+	if !hasArbitrator {
+		return nil
+	}
+	if snapshot, ok := LookupArbitratorConfig(ctx, arbitratorAddr); ok {
+		result.ArbitratorConfig = snapshot
+	} else {
+		result.ArbitratorConfig = &arbitratorspec.ArbitratorConfig{Address: arbitratorAddr}
+	}
+	return nil
+}
 
-	maxGKReworks := DefaultMaxGatekeeperReworks
+func decodeQCGatekeeperReworks(block *golden.HclBlock, ctx *hcl.EvalContext, result *QCConfig) error {
+	result.MaxGatekeeperReworks = DefaultMaxGatekeeperReworks
 	maxGKReworksPtr, maxGKReworksSet, err := optionalWholeIntPtr(block, ctx, "max_gatekeeper_reworks", "qc")
 	if err != nil {
-		return QCConfig{}, err
+		return err
 	}
 	if maxGKReworksSet {
 		if *maxGKReworksPtr < 0 {
-			return QCConfig{}, fail("qc max_gatekeeper_reworks must be non-negative")
+			return fail("qc max_gatekeeper_reworks must be non-negative")
 		}
-		maxGKReworks = *maxGKReworksPtr
+		result.MaxGatekeeperReworks = *maxGKReworksPtr
+		result.MaxGatekeeperReworksSet = true
 	}
+	return nil
+}
 
-	result := QCConfig{
-		Criteria:                  criteria,
-		Harness:                   cty.NullVal(cty.EmptyObject),
-		ModelProvider:             cty.NullVal(cty.EmptyObject),
-		MaxQCRounds:               maxRounds,
-		MaxQCNegotiationRounds:    maxNegotiationRounds,
-		MaxQCNegotiationRoundsSet: set,
-		MaxGatekeeperReworks:      maxGKReworks,
-		MaxGatekeeperReworksSet:   maxGKReworksSet,
-		Arbitrator:                arbitratorVal,
-		ArbitratorAddr:            arbitratorAddr,
-	}
-	if hasArbitrator {
-		if snapshot, ok := LookupArbitratorConfig(ctx, arbitratorAddr); ok {
-			result.ArbitratorConfig = snapshot
-		} else {
-			result.ArbitratorConfig = &arbitratorspec.ArbitratorConfig{Address: arbitratorAddr}
-		}
-	}
-
+func decodeQCStringFields(block *golden.HclBlock, ctx *hcl.EvalContext, result *QCConfig) error {
 	if model, set, err := optionalKnownString(block, ctx, "model", "qc"); err != nil {
-		return QCConfig{}, err
+		return err
 	} else if set {
 		if strings.TrimSpace(model) == "" {
-			return QCConfig{}, fail("qc model must not be empty")
+			return fail("qc model must not be empty")
 		}
 		result.Model = model
 	}
 	if profile, set, err := optionalKnownString(block, ctx, "profile", "qc"); err != nil {
-		return QCConfig{}, err
+		return err
 	} else if set {
 		if strings.TrimSpace(profile) == "" {
-			return QCConfig{}, fail("qc profile must not be empty")
+			return fail("qc profile must not be empty")
 		}
 		result.Profile = profile
 	}
 	if effort, set, err := optionalKnownString(block, ctx, "reasoning_effort", "qc"); err != nil {
-		return QCConfig{}, err
+		return err
 	} else if set {
 		if strings.TrimSpace(effort) == "" {
-			return QCConfig{}, fail("qc reasoning_effort must not be empty")
+			return fail("qc reasoning_effort must not be empty")
 		}
 		result.ReasoningEffort = effort
 	}
 	if perm, set, err := optionalKnownString(block, ctx, "permission", "qc"); err != nil {
-		return QCConfig{}, err
+		return err
 	} else if set {
 		if perm != "approve_all" {
-			return QCConfig{}, fail("qc permission must be approve_all")
+			return fail("qc permission must be approve_all")
 		}
 		result.Permission = perm
 	}
+	return nil
+}
 
+func decodeQCToolSettings(block *golden.HclBlock, ctx *hcl.EvalContext, result *QCConfig) error {
+	var err error
 	if result.ToolIDs, err = optionalKnownStringList(block, ctx, "tool_ids", "qc", true); err != nil {
-		return QCConfig{}, err
+		return err
 	}
 	if result.ToolCallQuota, err = optionalIntMap(block, ctx, "tool_call_quota", "qc"); err != nil {
-		return QCConfig{}, err
+		return err
 	}
 	if err := validateToolCallQuota(result.ToolCallQuota, result.ToolIDs, "qc"); err != nil {
-		return QCConfig{}, err
+		return err
 	}
 	if result.AllowedTools, err = optionalKnownStringList(block, ctx, "allowed_tools", "qc", true); err != nil {
-		return QCConfig{}, err
+		return err
 	}
 	if result.DisallowedTools, err = optionalKnownStringList(block, ctx, "disallowed_tools", "qc", true); err != nil {
-		return QCConfig{}, err
+		return err
 	}
 	if result.SkillDirectories, err = optionalKnownStringList(block, ctx, "skill_directories", "qc", true); err != nil {
-		return QCConfig{}, err
+		return err
 	}
 	if result.Skills, err = optionalKnownStringList(block, ctx, "skills", "qc", true); err != nil {
-		return QCConfig{}, err
+		return err
 	}
 	if result.DisabledSkills, err = optionalKnownStringList(block, ctx, "disabled_skills", "qc", true); err != nil {
-		return QCConfig{}, err
+		return err
 	}
+	return nil
+}
 
+func decodeQCBlockRefs(block *golden.HclBlock, ctx *hcl.EvalContext, result *QCConfig) error {
+	var err error
 	if result.Harness, err = optionalBlockReference(block, ctx, "harness", "harness", "qc"); err != nil {
-		return QCConfig{}, err
+		return err
 	}
-	if attr, ok := block.Attributes()["model_provider"]; ok {
-		result.ModelProviderSet = true
-		val, diags := attr.Expr.Value(ctx)
-		if diags.HasErrors() {
-			return QCConfig{}, diags
-		}
-		unmarked, _ := val.UnmarkDeep()
-		if !unmarked.IsNull() {
-			if err := validateBlockReference(val, "model_provider", "qc model_provider"); err != nil {
-				return QCConfig{}, err
-			}
-			result.ModelProvider = val
-		}
+	attr, ok := block.Attributes()["model_provider"]
+	if !ok {
+		return nil
 	}
+	result.ModelProviderSet = true
+	val, diags := attr.Expr.Value(ctx)
+	if diags.HasErrors() {
+		return diags
+	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked.IsNull() {
+		return nil
+	}
+	if err := validateBlockReference(val, "model_provider", "qc model_provider"); err != nil {
+		return err
+	}
+	result.ModelProvider = val
+	return nil
+}
 
+func decodeQCNestedSettings(
+	block *golden.HclBlock,
+	ctx *hcl.EvalContext,
+	deferred *bool,
+	hasCriteria bool,
+	result *QCConfig,
+) error {
 	var retryBlocks []*golden.HclBlock
 	gatekeeperNames := map[string]struct{}{}
 	for _, nested := range block.NestedBlocks() {
@@ -290,31 +354,32 @@ func decodeQC(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool) (QCC
 		case "gatekeeper":
 			gk, hasUnknown, err := decodeGatekeeper(nested, ctx, deferred != nil)
 			if err != nil {
-				return QCConfig{}, err
+				return err
 			}
 			if hasUnknown && deferred != nil {
 				*deferred = true
 			}
 			if _, exists := gatekeeperNames[gk.Name]; exists {
-				return QCConfig{}, fail("qc gatekeeper %q is declared more than once", gk.Name)
+				return fail("qc gatekeeper %q is declared more than once", gk.Name)
 			}
 			gatekeeperNames[gk.Name] = struct{}{}
 			result.Gatekeepers = append(result.Gatekeepers, gk)
 		}
 	}
 	if len(retryBlocks) > 1 {
-		return QCConfig{}, fail("qc supports at most one retry block")
+		return fail("qc supports at most one retry block")
 	}
 	if len(retryBlocks) == 1 {
-		result.Retry, err = decodeRetry(retryBlocks[0], ctx, "qc retry")
+		retry, err := decodeRetry(retryBlocks[0], ctx, "qc retry")
 		if err != nil {
-			return QCConfig{}, err
+			return err
 		}
+		result.Retry = retry
 	}
 	if !hasCriteria && len(result.Gatekeepers) == 0 {
-		return QCConfig{}, fail("qc block must declare at least one gatekeeper or non-empty criteria")
+		return fail("qc block must declare at least one gatekeeper or non-empty criteria")
 	}
-	return result, nil
+	return nil
 }
 
 // decodeQCArbitrator decodes the optional `arbitrator` reference from its already-evaluated

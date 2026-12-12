@@ -553,53 +553,70 @@ func validateStrictValueType(val cty.Value, expected cty.Type, path string) erro
 			return fail("%s must be a bool", path)
 		}
 	case expected.IsListType() || expected.IsSetType() || expected.IsTupleType():
-		if !val.Type().IsListType() && !val.Type().IsSetType() && !val.Type().IsTupleType() {
-			return fail("%s must be a collection", path)
-		}
-		if !expected.IsTupleType() {
-			for it := val.ElementIterator(); it.Next(); {
-				_, elem := it.Element()
-				if err := validateStrictValueType(elem, expected.ElementType(), path+"[]"); err != nil {
-					return err
-				}
-			}
-		}
+		return validateStrictCollection(val, expected, path)
 	case expected.IsMapType():
-		if !val.Type().IsMapType() && !val.Type().IsObjectType() {
-			return fail("%s must be a map", path)
-		}
-		for k, elem := range val.AsValueMap() {
-			if err := validateStrictValueType(elem, expected.ElementType(), path+"."+k); err != nil {
-				return err
-			}
-		}
+		return validateStrictMap(val, expected, path)
 	case expected.IsObjectType():
-		if !val.Type().IsObjectType() && !val.Type().IsMapType() {
-			return fail("%s must be an object", path)
-		}
-		for k := range val.AsValueMap() {
-			if !expected.HasAttribute(k) {
-				return fail("%s has undeclared attribute %q", path, k)
-			}
-		}
-		for k, attrType := range expected.AttributeTypes() {
-			elem, exists := val.AsValueMap()[k]
-			if !exists {
-				continue
-			}
-			if elem.IsNull() {
-				if !expected.AttributeOptional(k) {
-					return fail("%s.%s must not be null", path, k)
-				}
-				continue
-			}
-			if err := validateStrictValueType(elem, attrType, path+"."+k); err != nil {
-				return err
-			}
-		}
+		return validateStrictObject(val, expected, path)
 	default:
 		if _, err := convert.Convert(val, expected); err != nil {
 			return fail("%s does not match expected type: %v", path, err)
+		}
+	}
+	return nil
+}
+
+func validateStrictCollection(val cty.Value, expected cty.Type, path string) error {
+	if !val.Type().IsListType() && !val.Type().IsSetType() && !val.Type().IsTupleType() {
+		return fail("%s must be a collection", path)
+	}
+	if expected.IsTupleType() {
+		return nil
+	}
+	for it := val.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		if err := validateStrictValueType(elem, expected.ElementType(), path+"[]"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateStrictMap(val cty.Value, expected cty.Type, path string) error {
+	if !val.Type().IsMapType() && !val.Type().IsObjectType() {
+		return fail("%s must be a map", path)
+	}
+	for k, elem := range val.AsValueMap() {
+		if err := validateStrictValueType(elem, expected.ElementType(), path+"."+k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateStrictObject(val cty.Value, expected cty.Type, path string) error {
+	if !val.Type().IsObjectType() && !val.Type().IsMapType() {
+		return fail("%s must be an object", path)
+	}
+	values := val.AsValueMap()
+	for k := range values {
+		if !expected.HasAttribute(k) {
+			return fail("%s has undeclared attribute %q", path, k)
+		}
+	}
+	for k, attrType := range expected.AttributeTypes() {
+		elem, exists := values[k]
+		if !exists {
+			continue
+		}
+		if elem.IsNull() {
+			if !expected.AttributeOptional(k) {
+				return fail("%s.%s must not be null", path, k)
+			}
+			continue
+		}
+		if err := validateStrictValueType(elem, attrType, path+"."+k); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -613,107 +630,19 @@ func (w *WorkerBlock) resolveUpstreamSourceURL(reg ModuleRegistry) (string, erro
 	if !ok {
 		return "", nil
 	}
-	urls := map[string]struct{}{}
-	visitedLocals := map[string]struct{}{}
-
-	var inspectExpr func(hcl.Expression) error
-	inspectExpr = func(expr hcl.Expression) error {
-		if expr == nil {
-			return nil
-		}
-		for _, traversal := range expr.Variables() {
-			switch traversal.RootName() {
-			case "local":
-				if len(traversal) >= 2 {
-					if localAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-						if _, seen := visitedLocals[localAttr.Name]; seen {
-							continue
-						}
-						visitedLocals[localAttr.Name] = struct{}{}
-						if localExpr, exists := reg.ResolveLocalExpr(localAttr.Name); exists {
-							if err := inspectExpr(localExpr); err != nil {
-								return err
-							}
-						}
-					}
-				}
-			case "source":
-				if len(traversal) >= 2 {
-					if srcAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-						if u, exists := reg.LookupSourceURL(srcAttr.Name); exists && u != "" {
-							urls[u] = struct{}{}
-						}
-					}
-				}
-			case "worker":
-				if len(traversal) >= 2 {
-					if wAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-						addr := "worker." + wAttr.Name
-						if len(traversal) >= 3 {
-							if idx, ok := traversal[2].(hcl.TraverseIndex); ok {
-								k, _ := idx.Key.UnmarkDeep()
-								if k.IsKnown() && !k.IsNull() && (k.Type().Equals(cty.String) || k.Type().Equals(cty.Number)) {
-									addr = fmt.Sprintf("%s[%s]", addr, golden.CtyValueToString(k))
-								}
-							}
-						}
-						if workerURLs, exists := reg.LookupWorkerSourceURLs(addr); exists {
-							for _, u := range workerURLs {
-								if u != "" {
-									urls[u] = struct{}{}
-								}
-							}
-						}
-					}
-				}
-			case "dynamic_worker", "merge", "serialized_worker":
-				if len(traversal) >= 2 {
-					if uAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-						addr := traversal.RootName() + "." + uAttr.Name
-						if upstreamURLs, exists := reg.LookupWorkerSourceURLs(addr); exists {
-							for _, u := range upstreamURLs {
-								if u != "" {
-									urls[u] = struct{}{}
-								}
-							}
-						}
-					}
-				}
-			case "var":
-				if len(traversal) >= 2 {
-					if vAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-						if varURLs, exists := reg.LookupVariableSourceURLs(vAttr.Name); exists {
-							for _, u := range varURLs {
-								if u != "" {
-									urls[u] = struct{}{}
-								}
-							}
-						}
-					}
-				}
-			case "module":
-				if addr, outputName, ok := ParseModuleOutputTraversal(traversal); ok {
-					if modURLs, exists := reg.LookupModuleOutputSourceURLs(addr, outputName); exists {
-						for _, u := range modURLs {
-							if u != "" {
-								urls[u] = struct{}{}
-							}
-						}
-					}
-				}
-			}
-		}
-		return nil
+	resolver := &upstreamSourceResolver{
+		reg:           reg,
+		urls:          map[string]struct{}{},
+		visitedLocals: map[string]struct{}{},
 	}
-
-	if err := inspectExpr(attr.Expr); err != nil {
+	if err := resolver.inspectExpr(attr.Expr); err != nil {
 		return "", err
 	}
-	if len(urls) > 1 {
+	if len(resolver.urls) > 1 {
 		return "", fail("worker %q upstream references multiple distinct source repositories", w.Name())
 	}
-	if len(urls) == 1 {
-		for u := range urls {
+	if len(resolver.urls) == 1 {
+		for u := range resolver.urls {
 			return u, nil
 		}
 	}
@@ -726,6 +655,149 @@ func (w *WorkerBlock) resolveUpstreamSourceURL(reg ModuleRegistry) (string, erro
 		return singleURL, nil
 	default:
 		return "", fail("worker %q upstream does not identify a source repository and %d source blocks exist; reference upstream = source.<name> or upstream = worker.<name>", w.Name(), sourceCount)
+	}
+}
+
+type upstreamSourceResolver struct {
+	reg           ModuleRegistry
+	urls          map[string]struct{}
+	visitedLocals map[string]struct{}
+}
+
+func (r *upstreamSourceResolver) inspectExpr(expr hcl.Expression) error {
+	if expr == nil {
+		return nil
+	}
+	for _, traversal := range expr.Variables() {
+		if err := r.inspectTraversal(traversal); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *upstreamSourceResolver) inspectTraversal(traversal hcl.Traversal) error {
+	switch traversal.RootName() {
+	case "local":
+		return r.inspectLocal(traversal)
+	case "source":
+		r.inspectSource(traversal)
+	case "worker":
+		r.inspectWorker(traversal)
+	case "dynamic_worker", "merge", "serialized_worker":
+		r.inspectNamedWorkerUpstream(traversal)
+	case "var":
+		r.inspectVariable(traversal)
+	case "module":
+		r.inspectModule(traversal)
+	}
+	return nil
+}
+
+func (r *upstreamSourceResolver) inspectLocal(traversal hcl.Traversal) error {
+	if len(traversal) < 2 {
+		return nil
+	}
+	localAttr, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return nil
+	}
+	if _, seen := r.visitedLocals[localAttr.Name]; seen {
+		return nil
+	}
+	r.visitedLocals[localAttr.Name] = struct{}{}
+	if localExpr, exists := r.reg.ResolveLocalExpr(localAttr.Name); exists {
+		return r.inspectExpr(localExpr)
+	}
+	return nil
+}
+
+func (r *upstreamSourceResolver) inspectSource(traversal hcl.Traversal) {
+	if len(traversal) < 2 {
+		return
+	}
+	srcAttr, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return
+	}
+	if u, exists := r.reg.LookupSourceURL(srcAttr.Name); exists && u != "" {
+		r.urls[u] = struct{}{}
+	}
+}
+
+func (r *upstreamSourceResolver) inspectWorker(traversal hcl.Traversal) {
+	if len(traversal) < 2 {
+		return
+	}
+	wAttr, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return
+	}
+	addr := workerTraversalAddress("worker", wAttr.Name, traversal, 2)
+	r.collectWorkerSourceURLs(addr)
+}
+
+func (r *upstreamSourceResolver) inspectNamedWorkerUpstream(traversal hcl.Traversal) {
+	if len(traversal) < 2 {
+		return
+	}
+	uAttr, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return
+	}
+	r.collectWorkerSourceURLs(traversal.RootName() + "." + uAttr.Name)
+}
+
+func workerTraversalAddress(root, name string, traversal hcl.Traversal, idxPos int) string {
+	addr := root + "." + name
+	if len(traversal) < idxPos+1 {
+		return addr
+	}
+	idx, ok := traversal[idxPos].(hcl.TraverseIndex)
+	if !ok {
+		return addr
+	}
+	k, _ := idx.Key.UnmarkDeep()
+	if k.IsKnown() && !k.IsNull() && (k.Type().Equals(cty.String) || k.Type().Equals(cty.Number)) {
+		return fmt.Sprintf("%s[%s]", addr, golden.CtyValueToString(k))
+	}
+	return addr
+}
+
+func (r *upstreamSourceResolver) collectWorkerSourceURLs(addr string) {
+	if workerURLs, exists := r.reg.LookupWorkerSourceURLs(addr); exists {
+		r.addURLs(workerURLs)
+	}
+}
+
+func (r *upstreamSourceResolver) inspectVariable(traversal hcl.Traversal) {
+	if len(traversal) < 2 {
+		return
+	}
+	vAttr, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return
+	}
+	if varURLs, exists := r.reg.LookupVariableSourceURLs(vAttr.Name); exists {
+		r.addURLs(varURLs)
+	}
+}
+
+func (r *upstreamSourceResolver) inspectModule(traversal hcl.Traversal) {
+	addr, outputName, ok := ParseModuleOutputTraversal(traversal)
+	if !ok {
+		return
+	}
+	if modURLs, exists := r.reg.LookupModuleOutputSourceURLs(addr, outputName); exists {
+		r.addURLs(modURLs)
+	}
+}
+
+func (r *upstreamSourceResolver) addURLs(candidates []string) {
+	for _, u := range candidates {
+		if u != "" {
+			r.urls[u] = struct{}{}
+		}
 	}
 }
 
@@ -913,8 +985,22 @@ func findConflictingPath(existing map[string]string, candidate string) (string, 
 
 func (w *WorkerBlock) decodeCore(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool) error {
 	scope := fmt.Sprintf("worker %q", w.Name())
-	var err error
+	if err := w.decodeCoreUpstream(block, ctx, deferred, scope); err != nil {
+		return err
+	}
+	if err := w.decodeCoreReferences(block, ctx, scope); err != nil {
+		return err
+	}
+	if err := w.decodeCoreIdentity(block, ctx, deferred, scope); err != nil {
+		return err
+	}
+	if err := w.decodeCoreExecution(block, ctx, deferred, scope); err != nil {
+		return err
+	}
+	return w.decodeCoreTools(block, ctx, scope)
+}
 
+func (w *WorkerBlock) decodeCoreUpstream(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool, scope string) error {
 	upstreamAttr, ok := block.Attributes()["upstream"]
 	if !ok {
 		return fail("%s upstream is required", scope)
@@ -934,7 +1020,11 @@ func (w *WorkerBlock) decodeCore(block *golden.HclBlock, ctx *hcl.EvalContext, d
 	if deferredUpstream || (w.planned.UpstreamRef == "" && w.planned.UpstreamSHA == "") {
 		*deferred = true
 	}
+	return nil
+}
 
+func (w *WorkerBlock) decodeCoreReferences(block *golden.HclBlock, ctx *hcl.EvalContext, scope string) error {
+	var err error
 	if w.planned.Sandbox, err = requiredBlockReference(block, ctx, "sandbox", "sandbox", scope); err != nil {
 		return err
 	}
@@ -945,14 +1035,15 @@ func (w *WorkerBlock) decodeCore(block *golden.HclBlock, ctx *hcl.EvalContext, d
 	if w.planned.ModelProvider, err = optionalBlockReference(block, ctx, "model_provider", "model_provider", scope); err != nil {
 		return err
 	}
-	if w.planned.After, err = OptionalAfterList(block, ctx, scope); err != nil {
-		return err
-	}
+	w.planned.After, err = OptionalAfterList(block, ctx, scope)
+	return err
+}
 
+func (w *WorkerBlock) decodeCoreIdentity(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool, scope string) error {
+	var err error
 	if w.planned.Model, err = requiredKnownNonBlankString(block, ctx, "model", scope); err != nil {
 		return err
 	}
-
 	if profile, set, err := optionalKnownString(block, ctx, "profile", scope); err != nil {
 		return err
 	} else if set {
@@ -961,7 +1052,6 @@ func (w *WorkerBlock) decodeCore(block *golden.HclBlock, ctx *hcl.EvalContext, d
 		}
 		w.planned.Profile = profile
 	}
-
 	if effort, set, err := optionalKnownString(block, ctx, "reasoning_effort", scope); err != nil {
 		return err
 	} else if set {
@@ -970,7 +1060,6 @@ func (w *WorkerBlock) decodeCore(block *golden.HclBlock, ctx *hcl.EvalContext, d
 		}
 		w.planned.ReasoningEffort = effort
 	}
-
 	if w.planned.SystemPrompt, err = requiredStringAllowUnknown(block, ctx, "system_prompt", scope); err != nil {
 		return err
 	}
@@ -981,14 +1070,17 @@ func (w *WorkerBlock) decodeCore(block *golden.HclBlock, ctx *hcl.EvalContext, d
 	} else {
 		*deferred = true
 	}
-
 	if w.planned.Prompt, err = optionalStringAllowUnknown(block, ctx, "prompt", scope); err != nil {
 		return err
 	}
 	if w.planned.Prompt != cty.NilVal && !w.planned.Prompt.IsWhollyKnown() {
 		*deferred = true
 	}
+	return nil
+}
 
+func (w *WorkerBlock) decodeCoreExecution(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool, scope string) error {
+	var err error
 	if w.planned.WritablePaths, err = optionalKnownStringList(block, ctx, "writable_paths", scope, true); err != nil {
 		return err
 	}
@@ -997,76 +1089,95 @@ func (w *WorkerBlock) decodeCore(block *golden.HclBlock, ctx *hcl.EvalContext, d
 			return err
 		}
 	}
-
-	if tolAttr, ok := block.Attributes()["tolerations"]; ok {
-		tolVal, diags := tolAttr.Expr.Value(ctx)
-		if diags.HasErrors() {
-			return diags
-		}
-		tokens, known, tolErr := corespec.EvalTolerationsValue(tolVal, scope, true)
-		if tolErr != nil {
-			return tolErr
-		}
-		if !known {
-			// Upstream runtime output (for example worker.upstream.result) is only
-			// concrete at apply time; force DeferredExpression even when nothing else
-			// on this worker is deferred.
-			*deferred = true
-		} else {
-			w.planned.Tolerations = tokens
-		}
+	if err := w.decodeCoreTolerations(block, ctx, deferred, scope); err != nil {
+		return err
 	}
-
 	if w.planned.CheckpointRounds, err = optionalWholeInt(block, ctx, "checkpoint_every_rounds", DefaultCheckpointRounds, scope); err != nil {
 		return err
 	}
 	if w.planned.CheckpointRounds <= 0 {
 		return fail("%s checkpoint_every_rounds must be positive", scope)
 	}
-
 	if w.planned.CheckpointToolCalls, err = optionalWholeInt(block, ctx, "checkpoint_every_tool_calls", DefaultCheckpointToolCalls, scope); err != nil {
 		return err
 	}
 	if w.planned.CheckpointToolCalls <= 0 {
 		return fail("%s checkpoint_every_tool_calls must be positive", scope)
 	}
-
 	if w.planned.CheckpointInterval, err = optionalPositiveDuration(block, ctx, "checkpoint_interval", DefaultCheckpointInterval, scope); err != nil {
 		return err
 	}
-
-	if perm, set, err := optionalKnownString(block, ctx, "permission", scope); err != nil {
+	if err := w.decodeCorePermission(block, ctx, scope); err != nil {
 		return err
-	} else if set {
-		if perm != DefaultPermission {
-			return fail("%s permission must be %s", scope, DefaultPermission)
-		}
-		w.planned.Permission = perm
-	} else {
-		w.planned.Permission = DefaultPermission
 	}
-
 	if w.planned.MaxProtocolAttempts, err = optionalWholeInt(block, ctx, "max_protocol_attempts", DefaultMaxProtocolAttempts, scope); err != nil {
 		return err
 	}
 	if w.planned.MaxProtocolAttempts <= 0 {
 		return fail("%s max_protocol_attempts must be positive", scope)
 	}
+	return w.decodeCoreTimeout(block, ctx, scope)
+}
 
-	if timeoutRaw, set, err := optionalKnownString(block, ctx, "timeout", scope); err != nil {
-		return err
-	} else if set {
-		if strings.TrimSpace(timeoutRaw) == "" {
-			return fail("%s timeout must not be empty", scope)
-		}
-		parsed, err := time.ParseDuration(timeoutRaw)
-		if err != nil || parsed <= 0 {
-			return fail("%s timeout must be a positive duration", scope)
-		}
-		w.planned.Timeout = &parsed
-		w.planned.TimeoutRaw = timeoutRaw
+func (w *WorkerBlock) decodeCoreTolerations(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool, scope string) error {
+	tolAttr, ok := block.Attributes()["tolerations"]
+	if !ok {
+		return nil
 	}
+	tolVal, diags := tolAttr.Expr.Value(ctx)
+	if diags.HasErrors() {
+		return diags
+	}
+	tokens, known, tolErr := corespec.EvalTolerationsValue(tolVal, scope, true)
+	if tolErr != nil {
+		return tolErr
+	}
+	if !known {
+		// Upstream runtime output (for example worker.upstream.result) is only
+		// concrete at apply time; force DeferredExpression even when nothing else
+		// on this worker is deferred.
+		*deferred = true
+		return nil
+	}
+	w.planned.Tolerations = tokens
+	return nil
+}
 
+func (w *WorkerBlock) decodeCorePermission(block *golden.HclBlock, ctx *hcl.EvalContext, scope string) error {
+	perm, set, err := optionalKnownString(block, ctx, "permission", scope)
+	if err != nil {
+		return err
+	}
+	if !set {
+		w.planned.Permission = DefaultPermission
+		return nil
+	}
+	if perm != DefaultPermission {
+		return fail("%s permission must be %s", scope, DefaultPermission)
+	}
+	w.planned.Permission = perm
+	return nil
+}
+
+func (w *WorkerBlock) decodeCoreTimeout(block *golden.HclBlock, ctx *hcl.EvalContext, scope string) error {
+	timeoutRaw, set, err := optionalKnownString(block, ctx, "timeout", scope)
+	if err != nil || !set {
+		return err
+	}
+	if strings.TrimSpace(timeoutRaw) == "" {
+		return fail("%s timeout must not be empty", scope)
+	}
+	parsed, err := time.ParseDuration(timeoutRaw)
+	if err != nil || parsed <= 0 {
+		return fail("%s timeout must be a positive duration", scope)
+	}
+	w.planned.Timeout = &parsed
+	w.planned.TimeoutRaw = timeoutRaw
+	return nil
+}
+
+func (w *WorkerBlock) decodeCoreTools(block *golden.HclBlock, ctx *hcl.EvalContext, scope string) error {
+	var err error
 	if w.planned.ToolIDs, err = optionalKnownStringList(block, ctx, "tool_ids", scope, true); err != nil {
 		return err
 	}
@@ -1084,7 +1195,6 @@ func (w *WorkerBlock) decodeCore(block *golden.HclBlock, ctx *hcl.EvalContext, d
 		}
 		w.planned.TerminateToolID = terminateID
 	}
-
 	if w.planned.ToolCallQuota, err = optionalIntMap(block, ctx, "tool_call_quota", scope); err != nil {
 		return err
 	}
@@ -1100,11 +1210,8 @@ func (w *WorkerBlock) decodeCore(block *golden.HclBlock, ctx *hcl.EvalContext, d
 	if w.planned.Skills, err = optionalKnownStringList(block, ctx, "skills", scope, true); err != nil {
 		return err
 	}
-	if w.planned.DisabledSkills, err = optionalKnownStringList(block, ctx, "disabled_skills", scope, true); err != nil {
-		return err
-	}
-
-	return nil
+	w.planned.DisabledSkills, err = optionalKnownStringList(block, ctx, "disabled_skills", scope, true)
+	return err
 }
 
 func (w *WorkerBlock) decodeNestedExecution(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool) error {
@@ -1117,15 +1224,9 @@ func (w *WorkerBlock) decodeNestedExecution(block *golden.HclBlock, ctx *hcl.Eva
 	for _, nested := range block.NestedBlocks() {
 		switch nested.Type {
 		case "retry":
-			retryCount++
-			if retryCount > 1 {
-				return fail("worker %q supports at most one retry block", w.Name())
-			}
-			override, err := decodeRetry(nested, ctx, fmt.Sprintf("worker %q retry", w.Name()))
-			if err != nil {
+			if err := w.decodeNestedRetry(nested, ctx, &retryCount); err != nil {
 				return err
 			}
-			w.planned.Retry = override
 		case "qc":
 			if w.planned.QC != nil {
 				return fail("worker %q supports at most one qc block", w.Name())
@@ -1136,40 +1237,78 @@ func (w *WorkerBlock) decodeNestedExecution(block *golden.HclBlock, ctx *hcl.Eva
 			}
 			w.planned.QC = &qc
 		case "fallback":
-			fb, err := decodeFallback(nested, ctx, w.artifacts, w.hostSandbox)
-			if err != nil {
+			if err := w.decodeNestedFallback(nested, ctx, fallbackNames, triggerTargets); err != nil {
 				return err
 			}
-			if _, exists := fallbackNames[fb.Name]; exists {
-				return fail("fallback %q is declared more than once", fb.Name)
-			}
-			fallbackNames[fb.Name] = struct{}{}
-			for _, trigger := range fb.On {
-				if previous, exists := triggerTargets[trigger]; exists && previous != fb.Name {
-					return fail("fallback trigger %q is bound to both %q and %q", trigger, previous, fb.Name)
-				}
-				triggerTargets[trigger] = fb.Name
-			}
-			w.planned.Fallbacks = append(w.planned.Fallbacks, fb)
 		case "tool_use":
-			use, err := decodeToolUse(nested, ctx)
-			if err != nil {
+			if err := w.decodeNestedToolUse(nested, ctx, deferred, toolUseNames, toolUseToolIDs); err != nil {
 				return err
 			}
-			if _, exists := toolUseNames[use.Name]; exists {
-				return fail("tool_use %q is declared more than once", use.Name)
-			}
-			toolUseNames[use.Name] = struct{}{}
-			if _, exists := toolUseToolIDs[use.ToolID]; exists {
-				return fail("typed tool %q is used more than once in tool_use", use.ToolID)
-			}
-			toolUseToolIDs[use.ToolID] = struct{}{}
-			if use.Input != cty.NilVal && !use.Input.IsWhollyKnown() {
-				*deferred = true
-			}
-			w.planned.ToolUses = append(w.planned.ToolUses, use)
 		}
 	}
+	return nil
+}
+
+func (w *WorkerBlock) decodeNestedRetry(nested *golden.HclBlock, ctx *hcl.EvalContext, retryCount *int) error {
+	*retryCount++
+	if *retryCount > 1 {
+		return fail("worker %q supports at most one retry block", w.Name())
+	}
+	override, err := decodeRetry(nested, ctx, fmt.Sprintf("worker %q retry", w.Name()))
+	if err != nil {
+		return err
+	}
+	w.planned.Retry = override
+	return nil
+}
+
+func (w *WorkerBlock) decodeNestedFallback(
+	nested *golden.HclBlock,
+	ctx *hcl.EvalContext,
+	fallbackNames map[string]struct{},
+	triggerTargets map[string]string,
+) error {
+	fb, err := decodeFallback(nested, ctx, w.artifacts, w.hostSandbox)
+	if err != nil {
+		return err
+	}
+	if _, exists := fallbackNames[fb.Name]; exists {
+		return fail("fallback %q is declared more than once", fb.Name)
+	}
+	fallbackNames[fb.Name] = struct{}{}
+	for _, trigger := range fb.On {
+		if previous, exists := triggerTargets[trigger]; exists && previous != fb.Name {
+			return fail("fallback trigger %q is bound to both %q and %q", trigger, previous, fb.Name)
+		}
+		triggerTargets[trigger] = fb.Name
+	}
+	w.planned.Fallbacks = append(w.planned.Fallbacks, fb)
+	return nil
+}
+
+func (w *WorkerBlock) decodeNestedToolUse(
+	nested *golden.HclBlock,
+	ctx *hcl.EvalContext,
+	deferred *bool,
+	toolUseNames map[string]struct{},
+	toolUseToolIDs map[string]struct{},
+) error {
+	use, err := decodeToolUse(nested, ctx)
+	if err != nil {
+		return err
+	}
+	if _, exists := toolUseNames[use.Name]; exists {
+		return fail("tool_use %q is declared more than once", use.Name)
+	}
+	toolUseNames[use.Name] = struct{}{}
+	if _, exists := toolUseToolIDs[use.ToolID]; exists {
+		return fail("typed tool %q is used more than once in tool_use", use.ToolID)
+	}
+	toolUseToolIDs[use.ToolID] = struct{}{}
+	if use.Input != cty.NilVal && !use.Input.IsWhollyKnown() {
+		*deferred = true
+	}
+	w.planned.ToolUses = append(w.planned.ToolUses, use)
 	return nil
 }
 

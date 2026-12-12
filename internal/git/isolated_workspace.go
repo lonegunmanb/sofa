@@ -200,27 +200,9 @@ func (a *CLIAdapter) SyncWorktreeFiles(ctx context.Context, srcWorktree, dstWork
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	srcAbs, err := filepath.Abs(srcWorktree)
+	srcAbs, dstAbs, err := a.prepareWorktreeMirror(ctx, srcWorktree, dstWorktree)
 	if err != nil {
-		return fmt.Errorf("git worktree mirror: resolve source %q: %w", srcWorktree, err)
-	}
-	if info, statErr := os.Stat(srcAbs); statErr != nil || !info.IsDir() {
-		return fmt.Errorf("git worktree mirror: source worktree %q does not exist", srcWorktree)
-	}
-	// A container_nesting Work directory is hostile input: mirroring a 5 GB build output into the
-	// trusted repo before the checkpoint guard sees it would already have copied the bytes. The guard
-	// rejects the source worktree before the first file is written to the destination.
-	if limiter, ok := any(a).(WorkspaceLimiter); ok && limiter != nil {
-		if guardErr := limiter.ValidateWorkspaceLimits(ctx, srcAbs); guardErr != nil {
-			return fmt.Errorf("git worktree mirror: %w", guardErr)
-		}
-	}
-	dstAbs, err := filepath.Abs(dstWorktree)
-	if err != nil {
-		return fmt.Errorf("git worktree mirror: resolve destination %q: %w", dstWorktree, err)
-	}
-	if err := os.MkdirAll(dstAbs, 0o755); err != nil {
-		return fmt.Errorf("git worktree mirror: create destination %q: %w", dstWorktree, err)
+		return err
 	}
 
 	srcRoot, err := os.OpenRoot(srcAbs)
@@ -234,6 +216,44 @@ func (a *CLIAdapter) SyncWorktreeFiles(ctx context.Context, srcWorktree, dstWork
 	}
 	defer func() { _ = dstRoot.Close() }()
 
+	present, err := mirrorSourceWorktree(ctx, srcAbs, srcWorktree, dstWorktree, srcRoot, dstRoot)
+	if err != nil {
+		return err
+	}
+	return pruneMirrorDestination(srcWorktree, dstWorktree, dstRoot, present)
+}
+
+func (a *CLIAdapter) prepareWorktreeMirror(ctx context.Context, srcWorktree, dstWorktree string) (string, string, error) {
+	srcAbs, err := filepath.Abs(srcWorktree)
+	if err != nil {
+		return "", "", fmt.Errorf("git worktree mirror: resolve source %q: %w", srcWorktree, err)
+	}
+	if info, statErr := os.Stat(srcAbs); statErr != nil || !info.IsDir() {
+		return "", "", fmt.Errorf("git worktree mirror: source worktree %q does not exist", srcWorktree)
+	}
+	// A container_nesting Work directory is hostile input: mirroring a 5 GB build output into the
+	// trusted repo before the checkpoint guard sees it would already have copied the bytes. The guard
+	// rejects the source worktree before the first file is written to the destination.
+	if limiter, ok := any(a).(WorkspaceLimiter); ok && limiter != nil {
+		if guardErr := limiter.ValidateWorkspaceLimits(ctx, srcAbs); guardErr != nil {
+			return "", "", fmt.Errorf("git worktree mirror: %w", guardErr)
+		}
+	}
+	dstAbs, err := filepath.Abs(dstWorktree)
+	if err != nil {
+		return "", "", fmt.Errorf("git worktree mirror: resolve destination %q: %w", dstWorktree, err)
+	}
+	if err := os.MkdirAll(dstAbs, 0o755); err != nil {
+		return "", "", fmt.Errorf("git worktree mirror: create destination %q: %w", dstWorktree, err)
+	}
+	return srcAbs, dstAbs, nil
+}
+
+func mirrorSourceWorktree(
+	ctx context.Context,
+	srcAbs, srcWorktree, dstWorktree string,
+	srcRoot, dstRoot *os.Root,
+) (map[string]struct{}, error) {
 	present := make(map[string]struct{})
 	walkErr := fs.WalkDir(srcRoot.FS(), ".", func(p string, d fs.DirEntry, entryErr error) error {
 		if entryErr != nil {
@@ -273,9 +293,16 @@ func (a *CLIAdapter) SyncWorktreeFiles(ctx context.Context, srcWorktree, dstWork
 		}
 	})
 	if walkErr != nil {
-		return fmt.Errorf("git worktree mirror %q -> %q: %w", srcWorktree, dstWorktree, walkErr)
+		return nil, fmt.Errorf("git worktree mirror %q -> %q: %w", srcWorktree, dstWorktree, walkErr)
 	}
+	return present, nil
+}
 
+func pruneMirrorDestination(
+	srcWorktree, dstWorktree string,
+	dstRoot *os.Root,
+	present map[string]struct{},
+) error {
 	stale := make([]string, 0)
 	pruneErr := fs.WalkDir(dstRoot.FS(), ".", func(p string, d fs.DirEntry, entryErr error) error {
 		if entryErr != nil {

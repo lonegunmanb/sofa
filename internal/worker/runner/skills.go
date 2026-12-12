@@ -39,9 +39,51 @@ type preparedSessionSkills struct {
 }
 
 func prepareSessionSkills(in sessionSkillsInput) (preparedSessionSkills, error) {
-	disabledSet := make(map[string]struct{}, len(in.DisabledSkills))
-	normalizedDisabled := make([]string, 0, len(in.DisabledSkills))
-	for _, raw := range in.DisabledSkills {
+	disabledSet, normalizedDisabled := normalizeDisabledSkills(in.DisabledSkills)
+	relocatedDirs, err := relocateSkillDirectories(in)
+	if err != nil {
+		return preparedSessionSkills{}, err
+	}
+
+	hasHostRoot := strings.TrimSpace(in.WorkspaceDir) != "" ||
+		strings.TrimSpace(in.BundleDir) != "" ||
+		strings.TrimSpace(in.ImportsDir) != "" ||
+		len(in.SandboxMounts) > 0
+	state := &skillPreparationState{
+		enabledByEffective: make(map[string]string),
+		enabledByEntry:     make(map[string]string),
+	}
+	finalDirs := make([]string, len(relocatedDirs))
+	stagedAny := false
+	hasUnmappedDir := false
+
+	for i, containerDir := range relocatedDirs {
+		finalDir, staged, unmapped, err := prepareSkillDirectory(i, containerDir, in, disabledSet, state)
+		if err != nil {
+			return preparedSessionSkills{}, err
+		}
+		finalDirs[i] = finalDir
+		stagedAny = stagedAny || staged
+		hasUnmappedDir = hasUnmappedDir || unmapped
+	}
+
+	finalSkills := resolveFinalSkills(in.Skills, disabledSet, state, hasHostRoot, hasUnmappedDir)
+	hostSkillsDir := ""
+	if stagedAny {
+		hostSkillsDir = in.StageRootDir
+	}
+	return preparedSessionSkills{
+		SkillDirectories: finalDirs,
+		Skills:           finalSkills,
+		DisabledSkills:   normalizedDisabled,
+		HostSkillsDir:    hostSkillsDir,
+	}, nil
+}
+
+func normalizeDisabledSkills(rawSkills []string) (map[string]struct{}, []string) {
+	disabledSet := make(map[string]struct{}, len(rawSkills))
+	normalized := make([]string, 0, len(rawSkills))
+	for _, raw := range rawSkills {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
 			continue
@@ -50,9 +92,12 @@ func prepareSessionSkills(in sessionSkillsInput) (preparedSessionSkills, error) 
 			continue
 		}
 		disabledSet[trimmed] = struct{}{}
-		normalizedDisabled = append(normalizedDisabled, trimmed)
+		normalized = append(normalized, trimmed)
 	}
+	return disabledSet, normalized
+}
 
+func relocateSkillDirectories(in sessionSkillsInput) ([]string, error) {
 	relocatedDirs := make([]string, 0, len(in.SkillDirectories))
 	seenDirs := make(map[string]struct{}, len(in.SkillDirectories))
 	for _, raw := range in.SkillDirectories {
@@ -68,7 +113,7 @@ func prepareSessionSkills(in sessionSkillsInput) (preparedSessionSkills, error) 
 			relocated, err = relocateSkillDirectory(trimmed, in.BundleDir)
 		}
 		if err != nil {
-			return preparedSessionSkills{}, err
+			return nil, err
 		}
 		if _, dup := seenDirs[relocated]; dup {
 			continue
@@ -76,129 +121,169 @@ func prepareSessionSkills(in sessionSkillsInput) (preparedSessionSkills, error) 
 		seenDirs[relocated] = struct{}{}
 		relocatedDirs = append(relocatedDirs, relocated)
 	}
+	return relocatedDirs, nil
+}
 
-	hasHostRoot := strings.TrimSpace(in.WorkspaceDir) != "" ||
-		strings.TrimSpace(in.BundleDir) != "" ||
-		strings.TrimSpace(in.ImportsDir) != "" ||
-		len(in.SandboxMounts) > 0
+type skillPreparationState struct {
+	enabledByEffective map[string]string
+	enabledByEntry     map[string]string
+}
 
-	enabledByEffective := make(map[string]string)
-	enabledByEntry := make(map[string]string)
-	finalDirs := make([]string, len(relocatedDirs))
-	stagedAny := false
-	hasUnmappedDir := false
-
-	for i, containerDir := range relocatedDirs {
-		finalDirs[i] = containerDir
-
-		var hostDir string
-		var mapped bool
-		if in.HostMode {
-			hostDir, mapped = underHostSkillRoot(containerDir, in.BundleDir, in.WorkspaceDir, in.ImportsDir)
-		}
-		if !mapped {
-			hostDir, mapped = mapContainerSkillDirToHost(containerDir, in.BundleDir, in.WorkspaceDir, in.ImportsDir, in.SandboxMounts)
-		}
-		if !mapped {
-			// In host mode an absolute directory that escapes every permitted root (bundle,
-			// workspace, imports, sandbox mount sources) is a configuration error: it would
-			// otherwise be handed to the harness as an unvetted path outside the sandbox.
-			if in.HostMode && filepath.IsAbs(containerDir) {
-				return preparedSessionSkills{}, fmt.Errorf(
-					"worker runner: skill_directories entry %q is outside the permitted host roots (bundle, workspace, imports, or a sandbox mount source)", containerDir)
-			}
-			hasUnmappedDir = true
-			continue
-		}
-		if in.HostMode {
-			finalDirs[i] = hostDir
-			// The lexical root check above cannot see a symlinked ancestor that resolves outside
-			// every permitted root, so containment is re-checked on the resolved path before the
-			// directory is read or forwarded to the harness.
-			if err := verifyHostSkillContainment(containerDir, hostDir, hostSkillRoots(in)); err != nil {
-				return preparedSessionSkills{}, err
-			}
-		}
-		info, err := os.Lstat(hostDir)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			// Lenient mode: missing or non-directory skill paths never fail the session.
-			continue
-		}
-		entries, err := os.ReadDir(hostDir)
-		if err != nil {
-			return preparedSessionSkills{}, fmt.Errorf("read skill directory %q: %w", hostDir, err)
-		}
-
-		var enabledSubdirs []string
-		excludedAny := false
-		for _, ent := range entries {
-			if ent.Type()&os.ModeSymlink != 0 || !ent.IsDir() {
-				continue
-			}
-			entryName := ent.Name()
-			skillMDPath := filepath.Join(hostDir, entryName, "SKILL.md")
-			mdInfo, mdErr := os.Lstat(skillMDPath)
-			if mdErr != nil || mdInfo.Mode()&os.ModeSymlink != 0 || !mdInfo.Mode().IsRegular() {
-				continue
-			}
-			mdBytes, readErr := os.ReadFile(skillMDPath)
-			if readErr != nil {
-				return preparedSessionSkills{}, fmt.Errorf("read skill manifest %q: %w", skillMDPath, readErr)
-			}
-			effName := parseSkillFrontmatterName(string(mdBytes), entryName)
-			if _, dEff := disabledSet[effName]; dEff {
-				excludedAny = true
-				continue
-			}
-			if _, dEntry := disabledSet[entryName]; dEntry {
-				excludedAny = true
-				continue
-			}
-
-			enabledSubdirs = append(enabledSubdirs, entryName)
-			if _, exists := enabledByEffective[effName]; !exists {
-				enabledByEffective[effName] = effName
-			}
-			if _, exists := enabledByEntry[entryName]; !exists {
-				enabledByEntry[entryName] = effName
-			}
-		}
-
-		if len(disabledSet) > 0 && excludedAny {
-			if strings.TrimSpace(in.StageRootDir) == "" {
-				return preparedSessionSkills{}, fmt.Errorf("stage root directory is required to isolate disabled skills in %q", hostDir)
-			}
-			dirSlot := fmt.Sprintf("dir-%02d", i)
-			destRoot := filepath.Join(in.StageRootDir, dirSlot)
-			if err := os.RemoveAll(destRoot); err != nil {
-				return preparedSessionSkills{}, fmt.Errorf("reset skill stage dir %q: %w", destRoot, err)
-			}
-			if err := os.MkdirAll(destRoot, 0o755); err != nil {
-				return preparedSessionSkills{}, fmt.Errorf("create skill stage dir %q: %w", destRoot, err)
-			}
-			for _, sub := range enabledSubdirs {
-				srcSub := filepath.Join(hostDir, sub)
-				dstSub := filepath.Join(destRoot, sub)
-				if err := copyCleanSkillTree(srcSub, dstSub); err != nil {
-					return preparedSessionSkills{}, fmt.Errorf("stage enabled skill %q: %w", sub, err)
-				}
-			}
-			stagedAny = true
-			if in.HostMode {
-				finalDirs[i] = destRoot
-			} else {
-				root := sandboxruntime.ContainerSkillsDir
-				if trimmed := strings.TrimSpace(in.ContainerSkillsRoot); trimmed != "" {
-					root = strings.TrimRight(trimmed, "/")
-				}
-				finalDirs[i] = root + "/" + dirSlot
-			}
+func prepareSkillDirectory(
+	index int,
+	containerDir string,
+	in sessionSkillsInput,
+	disabledSet map[string]struct{},
+	state *skillPreparationState,
+) (string, bool, bool, error) {
+	finalDir := containerDir
+	hostDir, mapped, err := resolveHostSkillDir(in, containerDir)
+	if err != nil {
+		return "", false, false, err
+	}
+	if !mapped {
+		return finalDir, false, true, nil
+	}
+	if in.HostMode {
+		finalDir = hostDir
+		// The lexical root check above cannot see a symlinked ancestor that resolves outside
+		// every permitted root, so containment is re-checked on the resolved path before the
+		// directory is read or forwarded to the harness.
+		if err := verifyHostSkillContainment(containerDir, hostDir, hostSkillRoots(in)); err != nil {
+			return "", false, false, err
 		}
 	}
+	if !skillPathIsDirectory(hostDir) {
+		// Lenient mode: missing or non-directory skill paths never fail the session.
+		return finalDir, false, false, nil
+	}
+	entries, err := os.ReadDir(hostDir)
+	if err != nil {
+		return "", false, false, fmt.Errorf("read skill directory %q: %w", hostDir, err)
+	}
+	enabledSubdirs, excludedAny, err := scanSkillEntries(entries, hostDir, disabledSet, state)
+	if err != nil {
+		return "", false, false, err
+	}
+	if len(disabledSet) == 0 || !excludedAny {
+		return finalDir, false, false, nil
+	}
+	finalDir, err = stageEnabledSkills(index, hostDir, enabledSubdirs, in)
+	if err != nil {
+		return "", false, false, err
+	}
+	return finalDir, true, false, nil
+}
 
-	finalSkills := make([]string, 0, len(in.Skills))
-	seenSkills := make(map[string]struct{}, len(in.Skills))
-	for _, raw := range in.Skills {
+func skillPathIsDirectory(dir string) bool {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeSymlink == 0 && info.IsDir()
+}
+
+func resolveHostSkillDir(in sessionSkillsInput, containerDir string) (string, bool, error) {
+	var hostDir string
+	var mapped bool
+	if in.HostMode {
+		hostDir, mapped = underHostSkillRoot(containerDir, in.BundleDir, in.WorkspaceDir, in.ImportsDir)
+	}
+	if !mapped {
+		hostDir, mapped = mapContainerSkillDirToHost(containerDir, in.BundleDir, in.WorkspaceDir, in.ImportsDir, in.SandboxMounts)
+	}
+	if !mapped {
+		// In host mode an absolute directory that escapes every permitted root (bundle,
+		// workspace, imports, sandbox mount sources) is a configuration error: it would
+		// otherwise be handed to the harness as an unvetted path outside the sandbox.
+		if in.HostMode && filepath.IsAbs(containerDir) {
+			return "", false, fmt.Errorf(
+				"worker runner: skill_directories entry %q is outside the permitted host roots (bundle, workspace, imports, or a sandbox mount source)", containerDir)
+		}
+	}
+	return hostDir, mapped, nil
+}
+
+func scanSkillEntries(
+	entries []os.DirEntry,
+	hostDir string,
+	disabledSet map[string]struct{},
+	state *skillPreparationState,
+) ([]string, bool, error) {
+	var enabledSubdirs []string
+	excludedAny := false
+	for _, ent := range entries {
+		if ent.Type()&os.ModeSymlink != 0 || !ent.IsDir() {
+			continue
+		}
+		entryName := ent.Name()
+		skillMDPath := filepath.Join(hostDir, entryName, "SKILL.md")
+		mdInfo, mdErr := os.Lstat(skillMDPath)
+		if mdErr != nil || mdInfo.Mode()&os.ModeSymlink != 0 || !mdInfo.Mode().IsRegular() {
+			continue
+		}
+		mdBytes, readErr := os.ReadFile(skillMDPath)
+		if readErr != nil {
+			return nil, false, fmt.Errorf("read skill manifest %q: %w", skillMDPath, readErr)
+		}
+		effName := parseSkillFrontmatterName(string(mdBytes), entryName)
+		if _, disabled := disabledSet[effName]; disabled {
+			excludedAny = true
+			continue
+		}
+		if _, disabled := disabledSet[entryName]; disabled {
+			excludedAny = true
+			continue
+		}
+		enabledSubdirs = append(enabledSubdirs, entryName)
+		if _, exists := state.enabledByEffective[effName]; !exists {
+			state.enabledByEffective[effName] = effName
+		}
+		if _, exists := state.enabledByEntry[entryName]; !exists {
+			state.enabledByEntry[entryName] = effName
+		}
+	}
+	return enabledSubdirs, excludedAny, nil
+}
+
+func stageEnabledSkills(index int, hostDir string, enabledSubdirs []string, in sessionSkillsInput) (string, error) {
+	if strings.TrimSpace(in.StageRootDir) == "" {
+		return "", fmt.Errorf("stage root directory is required to isolate disabled skills in %q", hostDir)
+	}
+	dirSlot := fmt.Sprintf("dir-%02d", index)
+	destRoot := filepath.Join(in.StageRootDir, dirSlot)
+	if err := os.RemoveAll(destRoot); err != nil {
+		return "", fmt.Errorf("reset skill stage dir %q: %w", destRoot, err)
+	}
+	if err := os.MkdirAll(destRoot, 0o755); err != nil {
+		return "", fmt.Errorf("create skill stage dir %q: %w", destRoot, err)
+	}
+	for _, sub := range enabledSubdirs {
+		srcSub := filepath.Join(hostDir, sub)
+		dstSub := filepath.Join(destRoot, sub)
+		if err := copyCleanSkillTree(srcSub, dstSub); err != nil {
+			return "", fmt.Errorf("stage enabled skill %q: %w", sub, err)
+		}
+	}
+	if in.HostMode {
+		return destRoot, nil
+	}
+	root := sandboxruntime.ContainerSkillsDir
+	if trimmed := strings.TrimSpace(in.ContainerSkillsRoot); trimmed != "" {
+		root = strings.TrimRight(trimmed, "/")
+	}
+	return root + "/" + dirSlot, nil
+}
+
+func resolveFinalSkills(
+	skills []string,
+	disabledSet map[string]struct{},
+	state *skillPreparationState,
+	hasHostRoot, hasUnmappedDir bool,
+) []string {
+	finalSkills := make([]string, 0, len(skills))
+	seenSkills := make(map[string]struct{}, len(skills))
+	for _, raw := range skills {
 		reqName := strings.TrimSpace(raw)
 		if reqName == "" {
 			continue
@@ -206,12 +291,11 @@ func prepareSessionSkills(in sessionSkillsInput) (preparedSessionSkills, error) 
 		if _, isDisabled := disabledSet[reqName]; isDisabled {
 			continue
 		}
-
 		resolved := reqName
 		if hasHostRoot {
-			if matched, ok := enabledByEffective[reqName]; ok {
+			if matched, ok := state.enabledByEffective[reqName]; ok {
 				resolved = matched
-			} else if matched, ok := enabledByEntry[reqName]; ok {
+			} else if matched, ok := state.enabledByEntry[reqName]; ok {
 				resolved = matched
 			} else if !hasUnmappedDir {
 				// Lenient mode: missing requested skill is silently skipped when all dirs are host-mapped.
@@ -221,39 +305,19 @@ func prepareSessionSkills(in sessionSkillsInput) (preparedSessionSkills, error) 
 				continue
 			}
 		}
-
 		if _, dup := seenSkills[resolved]; dup {
 			continue
 		}
 		seenSkills[resolved] = struct{}{}
 		finalSkills = append(finalSkills, resolved)
 	}
-
-	hostSkillsDir := ""
-	if stagedAny {
-		hostSkillsDir = in.StageRootDir
-	}
-	return preparedSessionSkills{
-		SkillDirectories: finalDirs,
-		Skills:           finalSkills,
-		DisabledSkills:   normalizedDisabled,
-		HostSkillsDir:    hostSkillsDir,
-	}, nil
+	return finalSkills
 }
 
 func relocateSkillDirectory(raw, bundleDir string) (string, error) {
-	if strings.Contains(raw, `\`) {
-		return "", fmt.Errorf("worker runner: skill_directories entry %q must use '/' separators", raw)
+	if err := validateSkillDirectorySyntax(raw); err != nil {
+		return "", err
 	}
-	if len(raw) >= 2 && isASCIIAlphaByte(raw[0]) && raw[1] == ':' {
-		return "", fmt.Errorf("worker runner: skill_directories entry %q must not contain a drive prefix", raw)
-	}
-	for _, seg := range strings.Split(raw, "/") {
-		if seg == ".." {
-			return "", fmt.Errorf("worker runner: skill_directories entry %q must not contain '..'", raw)
-		}
-	}
-
 	if strings.HasPrefix(raw, "/") {
 		return path.Clean(raw), nil
 	}
@@ -263,28 +327,45 @@ func relocateSkillDirectory(raw, bundleDir string) (string, error) {
 	if cleaned == "" || cleaned == "." {
 		return sandboxruntime.DefaultContainerWorkingDir, nil
 	}
-
 	if isBundleSkillRelative(cleaned) {
-		trimmedBundle := strings.TrimSpace(bundleDir)
-		if trimmedBundle != "" {
-			direct := filepath.Join(trimmedBundle, filepath.FromSlash(cleaned))
-			if _, err := os.Stat(direct); err != nil {
-				if cleaned == "config" {
-					if info, bErr := os.Stat(trimmedBundle); bErr == nil && info.IsDir() {
-						return "/.sofa/bundle", nil
-					}
-				} else if strings.HasPrefix(cleaned, "config/") {
-					stripped := strings.TrimPrefix(cleaned, "config/")
-					if _, sErr := os.Stat(filepath.Join(trimmedBundle, filepath.FromSlash(stripped))); sErr == nil {
-						return "/.sofa/bundle/" + stripped, nil
-					}
+		return relocateContainerBundleSkill(cleaned, bundleDir), nil
+	}
+	return sandboxruntime.DefaultContainerWorkingDir + "/" + cleaned, nil
+}
+
+func validateSkillDirectorySyntax(raw string) error {
+	if strings.Contains(raw, `\`) {
+		return fmt.Errorf("worker runner: skill_directories entry %q must use '/' separators", raw)
+	}
+	if len(raw) >= 2 && isASCIIAlphaByte(raw[0]) && raw[1] == ':' {
+		return fmt.Errorf("worker runner: skill_directories entry %q must not contain a drive prefix", raw)
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return fmt.Errorf("worker runner: skill_directories entry %q must not contain '..'", raw)
+		}
+	}
+	return nil
+}
+
+func relocateContainerBundleSkill(cleaned, bundleDir string) string {
+	trimmedBundle := strings.TrimSpace(bundleDir)
+	if trimmedBundle != "" {
+		direct := filepath.Join(trimmedBundle, filepath.FromSlash(cleaned))
+		if _, err := os.Stat(direct); err != nil {
+			if cleaned == "config" {
+				if info, bErr := os.Stat(trimmedBundle); bErr == nil && info.IsDir() {
+					return "/.sofa/bundle"
+				}
+			} else if strings.HasPrefix(cleaned, "config/") {
+				stripped := strings.TrimPrefix(cleaned, "config/")
+				if _, sErr := os.Stat(filepath.Join(trimmedBundle, filepath.FromSlash(stripped))); sErr == nil {
+					return "/.sofa/bundle/" + stripped
 				}
 			}
 		}
-		return "/.sofa/bundle/" + cleaned, nil
 	}
-
-	return sandboxruntime.DefaultContainerWorkingDir + "/" + cleaned, nil
+	return "/.sofa/bundle/" + cleaned
 }
 
 // relocateSkillDirectoryForHost maps a skill_directories entry to an absolute host path.
@@ -303,16 +384,8 @@ func relocateSkillDirectoryForHost(raw, bundleDir, workspaceDir, importsDir stri
 		}
 		return filepath.Clean(raw), nil
 	}
-	if strings.Contains(raw, "\\") {
-		return "", fmt.Errorf("worker runner: skill_directories entry %q must use '/' separators", raw)
-	}
-	if len(raw) >= 2 && isASCIIAlphaByte(raw[0]) && raw[1] == ':' {
-		return "", fmt.Errorf("worker runner: skill_directories entry %q must not contain a drive prefix", raw)
-	}
-	for _, seg := range strings.Split(raw, "/") {
-		if seg == ".." {
-			return "", fmt.Errorf("worker runner: skill_directories entry %q must not contain '..'", raw)
-		}
+	if err := validateSkillDirectorySyntax(raw); err != nil {
+		return "", err
 	}
 	if strings.HasPrefix(raw, "/") {
 		return path.Clean(raw), nil
@@ -323,37 +396,42 @@ func relocateSkillDirectoryForHost(raw, bundleDir, workspaceDir, importsDir stri
 	if cleaned == "" || cleaned == "." {
 		return filepath.Clean(workspaceDir), nil
 	}
-
 	if cleaned == workerspec.HostImportsRoot || strings.HasPrefix(cleaned, workerspec.HostImportsRoot+"/") {
-		rel := strings.TrimPrefix(cleaned, workerspec.HostImportsRoot)
-		rel = strings.TrimPrefix(rel, "/")
-		base := filepath.Clean(importsDir)
-		if rel == "" {
-			return base, nil
-		}
-		return filepath.Join(base, filepath.FromSlash(rel)), nil
+		return relocateHostImportsSkill(cleaned, importsDir), nil
 	}
-
 	if isBundleSkillRelative(cleaned) {
-		base := filepath.Clean(bundleDir)
-		direct := filepath.Join(base, filepath.FromSlash(cleaned))
-		if _, err := os.Stat(direct); err == nil {
-			return direct, nil
-		}
-		if cleaned == "config" {
-			if info, statErr := os.Stat(base); statErr == nil && info.IsDir() {
-				return base, nil
-			}
-		} else if strings.HasPrefix(cleaned, "config/") {
-			stripped := strings.TrimPrefix(cleaned, "config/")
-			if _, statErr := os.Stat(filepath.Join(base, filepath.FromSlash(stripped))); statErr == nil {
-				return filepath.Join(base, filepath.FromSlash(stripped)), nil
-			}
-		}
-		return direct, nil
+		return relocateHostBundleSkill(cleaned, bundleDir), nil
 	}
-
 	return filepath.Join(filepath.Clean(workspaceDir), filepath.FromSlash(cleaned)), nil
+}
+
+func relocateHostImportsSkill(cleaned, importsDir string) string {
+	rel := strings.TrimPrefix(cleaned, workerspec.HostImportsRoot)
+	rel = strings.TrimPrefix(rel, "/")
+	base := filepath.Clean(importsDir)
+	if rel == "" {
+		return base
+	}
+	return filepath.Join(base, filepath.FromSlash(rel))
+}
+
+func relocateHostBundleSkill(cleaned, bundleDir string) string {
+	base := filepath.Clean(bundleDir)
+	direct := filepath.Join(base, filepath.FromSlash(cleaned))
+	if _, err := os.Stat(direct); err == nil {
+		return direct
+	}
+	if cleaned == "config" {
+		if info, statErr := os.Stat(base); statErr == nil && info.IsDir() {
+			return base
+		}
+	} else if strings.HasPrefix(cleaned, "config/") {
+		stripped := strings.TrimPrefix(cleaned, "config/")
+		if _, statErr := os.Stat(filepath.Join(base, filepath.FromSlash(stripped))); statErr == nil {
+			return filepath.Join(base, filepath.FromSlash(stripped))
+		}
+	}
+	return direct
 }
 
 func isBundleSkillRelative(cleaned string) bool {

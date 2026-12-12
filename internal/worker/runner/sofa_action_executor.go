@@ -30,7 +30,6 @@ func (e *SofaActionExecutor) ExecuteAction(
 	env nibexecutor.ExecutionEnv,
 ) (nibexecutor.ExecuteActionResult, error) {
 	want := actionruntime.ActionAddress{Type: req.Action.Type, Name: req.Action.Name, Key: req.Action.Key}
-
 	config, err := actionConfig(req.Config)
 	if err != nil {
 		return nibexecutor.ExecuteActionResult{}, fmt.Errorf("decode config: %w", err)
@@ -43,10 +42,59 @@ func (e *SofaActionExecutor) ExecuteAction(
 		}
 		caller = decoded
 	}
-
 	lookupEnv := env.Lookup
+	handlers := buildActionHandlers(want, req, env, lookupEnv)
+	executor := actionruntime.NewExecutor(actionruntime.ExecutorOptions{
+		Handlers:  handlers,
+		LookupEnv: lookupEnv,
+		Git:       env.GitAdapter,
+	})
 
-	handlers := []actionruntime.Handler{
+	result, err := executor.Run(ctx, actionruntime.Request{
+		Address:   want,
+		Type:      req.Action.Type,
+		Config:    config,
+		Caller:    caller,
+		EnvRefs:   req.EnvRefs,
+		Timeout:   actionTimeout(req.TimeoutNanos),
+		Retry:     toRetryOverride(req.Retry),
+		HasRetry:  req.HasRetry,
+		LookupEnv: lookupEnv,
+		Git:       env.GitAdapter,
+	})
+	if err != nil {
+		return nibexecutor.ExecuteActionResult{}, err
+	}
+	return actionResult(result), nil
+}
+
+func actionTimeout(nanos *int64) *time.Duration {
+	if nanos == nil {
+		return nil
+	}
+	value := time.Duration(*nanos)
+	return &value
+}
+
+func actionResult(result actionruntime.Result) nibexecutor.ExecuteActionResult {
+	updatedURL, updatedBranch, updatedSHA := actionUpdatedFields(result.Output)
+	return nibexecutor.ExecuteActionResult{
+		Output:        result.Output,
+		Attempts:      result.Attempts,
+		DurationNanos: result.Duration.Nanoseconds(),
+		UpdatedURL:    updatedURL,
+		UpdatedBranch: updatedBranch,
+		UpdatedSHA:    updatedSHA,
+	}
+}
+
+func buildActionHandlers(
+	want actionruntime.ActionAddress,
+	req nibexecutor.ExecuteActionRequest,
+	env nibexecutor.ExecutionEnv,
+	lookupEnv func(string) (string, bool),
+) []actionruntime.Handler {
+	return []actionruntime.Handler{
 		actionruntime.NewGitPushHandler(env.GitAdapter),
 		actionruntime.NewGitHubPRHandler(actionruntime.GitHubPRHandlerOptions{
 			Git: env.GitAdapter,
@@ -93,44 +141,6 @@ func (e *SofaActionExecutor) ExecuteAction(
 			AllowHost:    env.AllowHost,
 		}),
 	}
-
-	executor := actionruntime.NewExecutor(actionruntime.ExecutorOptions{
-		Handlers:  handlers,
-		LookupEnv: lookupEnv,
-		Git:       env.GitAdapter,
-	})
-
-	var timeout *time.Duration
-	if req.TimeoutNanos != nil {
-		value := time.Duration(*req.TimeoutNanos)
-		timeout = &value
-	}
-
-	result, err := executor.Run(ctx, actionruntime.Request{
-		Address:   want,
-		Type:      req.Action.Type,
-		Config:    config,
-		Caller:    caller,
-		EnvRefs:   req.EnvRefs,
-		Timeout:   timeout,
-		Retry:     toRetryOverride(req.Retry),
-		HasRetry:  req.HasRetry,
-		LookupEnv: lookupEnv,
-		Git:       env.GitAdapter,
-	})
-	if err != nil {
-		return nibexecutor.ExecuteActionResult{}, err
-	}
-
-	updatedURL, updatedBranch, updatedSHA := actionUpdatedFields(result.Output)
-	return nibexecutor.ExecuteActionResult{
-		Output:        result.Output,
-		Attempts:      result.Attempts,
-		DurationNanos: result.Duration.Nanoseconds(),
-		UpdatedURL:    updatedURL,
-		UpdatedBranch: updatedBranch,
-		UpdatedSHA:    updatedSHA,
-	}, nil
 }
 
 // actionConfig decodes the action configuration, defaulting an absent payload to the empty object

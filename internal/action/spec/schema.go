@@ -182,21 +182,41 @@ func validateActionSchema(block *golden.HclBlock, actionType string) error {
 }
 
 func decodeAction(block *golden.HclBlock, baseCtx *hcl.EvalContext, actionType string, out *ActionConfig) error {
+	expanded, name, err := prepareActionBlock(block, baseCtx, actionType)
+	if err != nil {
+		return err
+	}
+
+	cfg, err := decodeActionCommon(expanded, baseCtx, actionType, name)
+	if err != nil {
+		return err
+	}
+	if actionType == TypeTool {
+		if err := decodeToolActionConfig(expanded, baseCtx, &cfg); err != nil {
+			return err
+		}
+	}
+
+	*out = cfg
+	return nil
+}
+
+func prepareActionBlock(block *golden.HclBlock, baseCtx *hcl.EvalContext, actionType string) (*golden.HclBlock, string, error) {
 	if block == nil {
-		return fmt.Errorf("action block is missing")
+		return nil, "", fmt.Errorf("action block is missing")
 	}
 	if len(block.Labels) != 2 {
-		return fmt.Errorf("action block requires exactly one type label and one name label")
+		return nil, "", fmt.Errorf("action block requires exactly one type label and one name label")
 	}
 	if block.Labels[0] != actionType {
-		return fmt.Errorf("action block type %q is not handled by this action plugin", block.Labels[0])
+		return nil, "", fmt.Errorf("action block type %q is not handled by this action plugin", block.Labels[0])
 	}
 	if _, ok := Lookup(actionType); !ok {
-		return fmt.Errorf("unregistered action: %s", actionType)
+		return nil, "", fmt.Errorf("unregistered action: %s", actionType)
 	}
 	name := block.Labels[1]
 	if strings.TrimSpace(name) == "" {
-		return fmt.Errorf("action name must not be empty")
+		return nil, "", fmt.Errorf("action name must not be empty")
 	}
 
 	expanded := block
@@ -204,43 +224,46 @@ func decodeAction(block *golden.HclBlock, baseCtx *hcl.EvalContext, actionType s
 		var err error
 		expanded, err = block.ExpandDynamicBlocks(baseCtx)
 		if err != nil {
-			return err
+			return nil, "", err
 		}
 	}
 
 	if actionType != TypeTool {
 		for _, name := range forbiddenToolArguments {
 			if _, ok := expanded.Attributes()[name]; ok {
-				return fmt.Errorf("action type %q does not accept the %s argument", actionType, name)
+				return nil, "", fmt.Errorf("action type %q does not accept the %s argument", actionType, name)
 			}
 		}
 	}
 	if err := validateActionSchema(expanded, actionType); err != nil {
-		return err
+		return nil, "", err
 	}
+	return expanded, name, nil
+}
 
+func decodeActionCommon(expanded *golden.HclBlock, baseCtx *hcl.EvalContext, actionType, name string) (ActionConfig, error) {
 	timeout, timeoutRaw, err := decodeActionTimeout(expanded, baseCtx)
 	if err != nil {
-		return err
+		return ActionConfig{}, err
 	}
 	envRefs, err := decodeEnvRefs(expanded, baseCtx)
 	if err != nil {
-		return err
+		return ActionConfig{}, err
 	}
 	tolerations, tolerationsExpr, err := decodeActionTolerations(expanded, baseCtx, actionType, name)
 	if err != nil {
-		return err
+		return ActionConfig{}, err
 	}
 	retry, hasRetry, err := decodeRetryBlock(expanded, baseCtx)
 	if err != nil {
-		return err
+		return ActionConfig{}, err
 	}
 	configExpr, configType, hasConfig, err := decodeConfigBlock(expanded, baseCtx)
 	if err != nil {
-		return err
+		return ActionConfig{}, err
 	}
 
-	cfg := ActionConfig{
+	return ActionConfig{
 		Type:            actionType,
 		Name:            name,
 		Timeout:         timeout,
@@ -254,35 +277,33 @@ func decodeAction(block *golden.HclBlock, baseCtx *hcl.EvalContext, actionType s
 		HasConfig:       hasConfig,
 		Tolerations:     tolerations,
 		TolerationsExpr: tolerationsExpr,
-	}
+	}, nil
+}
 
-	if actionType == TypeTool {
-		if _, ok := expanded.Attributes()["tool"]; !ok {
-			return fmt.Errorf("action type %q requires the tool argument", actionType)
-		}
-		toolValue, err := requiredStringAllowUnknown(expanded, baseCtx, "tool", "action")
-		if err != nil {
-			return err
-		}
-		if toolValue.IsKnown() {
-			cfg.ToolID = toolValue.AsString()
-			if strings.TrimSpace(cfg.ToolID) == "" {
-				return fmt.Errorf("action tool must not be empty")
-			}
-		}
-		sandbox, set, err := optionalAttributeValue(expanded, baseCtx, "sandbox")
-		if err != nil {
-			return err
-		}
-		if set {
-			if err := workerspec.ValidateBlockReference(sandbox, "sandbox", "action sandbox"); err != nil {
-				return err
-			}
-			cfg.Sandbox = sandbox
+func decodeToolActionConfig(expanded *golden.HclBlock, baseCtx *hcl.EvalContext, cfg *ActionConfig) error {
+	if _, ok := expanded.Attributes()["tool"]; !ok {
+		return fmt.Errorf("action type %q requires the tool argument", TypeTool)
+	}
+	toolValue, err := requiredStringAllowUnknown(expanded, baseCtx, "tool", "action")
+	if err != nil {
+		return err
+	}
+	if toolValue.IsKnown() {
+		cfg.ToolID = toolValue.AsString()
+		if strings.TrimSpace(cfg.ToolID) == "" {
+			return fmt.Errorf("action tool must not be empty")
 		}
 	}
-
-	*out = cfg
+	sandbox, set, err := optionalAttributeValue(expanded, baseCtx, "sandbox")
+	if err != nil {
+		return err
+	}
+	if set {
+		if err := workerspec.ValidateBlockReference(sandbox, "sandbox", "action sandbox"); err != nil {
+			return err
+		}
+		cfg.Sandbox = sandbox
+	}
 	return nil
 }
 
