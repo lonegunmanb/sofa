@@ -20,11 +20,11 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
-	"github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/applyeval"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/planner"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
 	appcfg "github.com/lonegunmanb/sofa/nib/config"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/plan"

@@ -15,11 +15,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/actor/config"
-	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	"github.com/lonegunmanb/sofa/internal/server"
 	specpkg "github.com/lonegunmanb/sofa/internal/spec"
+	"github.com/lonegunmanb/sofa/nib/actor/config"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	appcfg "github.com/lonegunmanb/sofa/nib/config"
 	"github.com/lonegunmanb/sofa/nib/plan"

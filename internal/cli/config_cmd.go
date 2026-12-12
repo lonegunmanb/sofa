@@ -7,7 +7,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/actor/config"
+	"github.com/lonegunmanb/sofa/nib/actor/config"
 	"github.com/spf13/cobra"
 )
 

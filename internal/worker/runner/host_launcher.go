@@ -7,11 +7,11 @@ import (
 	goruntime "runtime"
 	"time"
 
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
 // defaultHostStartTimeout bounds how long the host subprocess opener waits for the plugin handshake.

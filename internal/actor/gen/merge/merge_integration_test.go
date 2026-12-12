@@ -24,13 +24,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/actor/config"
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
 	genregistry "github.com/lonegunmanb/sofa/internal/actor/gen/registry"
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	"github.com/lonegunmanb/sofa/nib/actor/config"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
 // itMergeDaprAvailable reports whether the actor host manager can start a real

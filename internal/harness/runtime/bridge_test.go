@@ -23,11 +23,11 @@ import (
 
 	"github.com/hashicorp/go-plugin/runner"
 	mcppkg "github.com/lonegunmanb/sofa/internal/mcp"
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
 	"github.com/lonegunmanb/sofa/nib/provider"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

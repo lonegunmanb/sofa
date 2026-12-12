@@ -15,18 +15,18 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/google/uuid"
 
-	"github.com/lonegunmanb/sofa/internal/actor/config"
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
 	mergedomain "github.com/lonegunmanb/sofa/internal/actor/merge/domain"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/actor/config"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/relay"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	"github.com/lonegunmanb/sofa/nib/protocol"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 )
 
 // claimReleaseRetryInterval paces the durable retained-release sweep, kept far

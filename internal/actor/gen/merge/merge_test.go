@@ -14,15 +14,15 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/actor/config"
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	"github.com/lonegunmanb/sofa/nib/actor/config"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
 	"github.com/lonegunmanb/sofa/nib/protocol"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 )
 
 const (

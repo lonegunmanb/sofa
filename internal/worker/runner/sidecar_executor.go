@@ -13,11 +13,11 @@ import (
 
 	"github.com/hashicorp/go-hclog"
 
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
 // SidecarReadOnlyPermissionMode is the harness permission mode of a read-only sidecar session.

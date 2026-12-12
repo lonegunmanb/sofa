@@ -17,13 +17,13 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/lonegunmanb/sofa/internal/actor/config"
-	"github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/cli"
 	"github.com/lonegunmanb/sofa/internal/server"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+	"github.com/lonegunmanb/sofa/nib/actor/config"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
 	"github.com/lonegunmanb/sofa/nib/plan"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

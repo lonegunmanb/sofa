@@ -9,9 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
 type sessionSkillsInput struct {

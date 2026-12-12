@@ -13,13 +13,13 @@ import (
 	"github.com/zclconf/go-cty/cty"
 
 	"github.com/lonegunmanb/sofa/internal/git"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	runner "github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
 // hostFakeGitAdapter layers the host workspace helpers onto fakeGitAdapter so the runner can take

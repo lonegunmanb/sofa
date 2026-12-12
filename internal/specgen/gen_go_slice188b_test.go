@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/specgen"
+	"github.com/lonegunmanb/sofa/nib/specgen"
 )
 
 // TestGenGo_Slice188bEffectDrivenDomainDecisionStaysLocked pins the invariant

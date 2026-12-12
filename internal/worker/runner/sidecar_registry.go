@@ -3,10 +3,10 @@ package runner
 import (
 	"strings"
 
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 
 // liveSessionRegistration bundles the launch inputs of one Work or QC phase so the session-open

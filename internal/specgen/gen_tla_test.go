@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/specgen"
+	"github.com/lonegunmanb/sofa/nib/specgen"
 )
 
 // generateTLA compiles one spec fixture and returns the generated module and

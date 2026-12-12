@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/lonegunmanb/sofa/internal/git"
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 
 // ExecuteMergeCandidate performs deterministic candidate integration onto targetBranch using the

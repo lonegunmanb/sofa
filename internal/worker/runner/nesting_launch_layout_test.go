@@ -3,8 +3,8 @@ package runner
 import (
 	"testing"
 
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/stretchr/testify/assert"
 )
 

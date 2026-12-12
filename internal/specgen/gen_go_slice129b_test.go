@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/specgen"
+	"github.com/lonegunmanb/sofa/nib/specgen"
 )
 
 // dispatchHarnessSource drives the slice-129b fixture: it declares the payload

@@ -14,11 +14,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/server"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 )
 
 const sessionDetailLogJSONL = `{"kind":"assistant_usage","session_role":"worker","round":1,"session_id":"work-sess-1","usage":{"input_tokens":10,"output_tokens":2,"reasoning_tokens":1,"cache_read_tokens":0}}

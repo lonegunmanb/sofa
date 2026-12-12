@@ -15,14 +15,14 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/zclconf/go-cty/cty"
 
-	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/gen/publication"
-	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/applyeval"
 	"github.com/lonegunmanb/sofa/internal/diverge"
 	"github.com/lonegunmanb/sofa/internal/git"
 	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	actorcfg "github.com/lonegunmanb/sofa/nib/actor/config"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
 	"github.com/lonegunmanb/sofa/nib/plan"
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )

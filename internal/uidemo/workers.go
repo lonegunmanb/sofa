@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/spec"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 )
 
 // DemoWorkers implements server.WorkerLister and server.WorkerTaintUpdater with a realistic

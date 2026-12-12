@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"sort"
 
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
 // plannedSandboxWorker is one planned worker-like unit whose sandbox is known at Plan time.

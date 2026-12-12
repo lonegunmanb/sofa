@@ -17,12 +17,12 @@ import (
 
 	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	"github.com/lonegunmanb/sofa/internal/git"
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/internal/session"
 	runner "github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 
 // duoPhaseScript builds the opener for the nth launch of a phase. Expert launches happen

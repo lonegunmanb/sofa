@@ -15,9 +15,9 @@ import (
 	"time"
 
 	runtimepb "github.com/dapr/dapr/pkg/proto/runtime/v1"
-	"github.com/lonegunmanb/sofa/internal/sysinfo"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
+	"github.com/lonegunmanb/sofa/nib/sysinfo"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

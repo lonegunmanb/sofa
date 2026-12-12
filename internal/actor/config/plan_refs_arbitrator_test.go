@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	configactor "github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/planner"
+	configactor "github.com/lonegunmanb/sofa/nib/actor/config"
 	"github.com/lonegunmanb/sofa/nib/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

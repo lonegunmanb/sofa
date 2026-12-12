@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

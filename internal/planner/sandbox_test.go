@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/nib/config"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	"github.com/stretchr/testify/require"
 )
 

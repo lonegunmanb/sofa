@@ -15,8 +15,8 @@ import (
 
 	"github.com/dapr/go-sdk/actor"
 	"github.com/lonegunmanb/golden"
-	configactor "github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/planner"
+	configactor "github.com/lonegunmanb/sofa/nib/actor/config"
 	"github.com/lonegunmanb/sofa/nib/config"
 	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/stretchr/testify/assert"

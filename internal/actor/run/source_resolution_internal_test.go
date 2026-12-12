@@ -8,11 +8,11 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/golden"
-	actorconfig "github.com/lonegunmanb/sofa/internal/actor/config"
-	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	"github.com/lonegunmanb/sofa/internal/project"
+	actorconfig "github.com/lonegunmanb/sofa/nib/actor/config"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
 	appcfg "github.com/lonegunmanb/sofa/nib/config"
 	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/stretchr/testify/assert"

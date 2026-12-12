@@ -3,8 +3,8 @@ package run_test
 import (
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

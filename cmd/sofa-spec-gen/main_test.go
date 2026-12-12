@@ -10,8 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/specgen"
 	"github.com/lonegunmanb/sofa/internal/tlcrunner"
+	"github.com/lonegunmanb/sofa/nib/specgen"
 )
 
 // validSupportSource is what a production package hand-writes next to the

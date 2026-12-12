@@ -14,8 +14,8 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/spec"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/stretchr/testify/require"
 )
 

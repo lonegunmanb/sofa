@@ -5,7 +5,7 @@ import (
 	goruntime "runtime"
 	"sort"
 
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
 // validateKataWindowsHostMounts fails Plan when a planned sandbox uses runtime "katacontainer" on

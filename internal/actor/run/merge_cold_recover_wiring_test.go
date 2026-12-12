@@ -6,8 +6,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/nib/actor/run"
 )
 
 // TestRecoverActiveRunsDrivesMergeRecoverForNonTerminalTracks pins Slice 2e's

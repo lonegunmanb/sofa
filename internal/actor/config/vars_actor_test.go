@@ -6,7 +6,7 @@ import (
 	"errors"
 	"testing"
 
-	configactor "github.com/lonegunmanb/sofa/internal/actor/config"
+	configactor "github.com/lonegunmanb/sofa/nib/actor/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

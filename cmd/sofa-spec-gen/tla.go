@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/specgen"
 	"github.com/lonegunmanb/sofa/internal/tlcrunner"
+	"github.com/lonegunmanb/sofa/nib/specgen"
 )
 
 // usageError marks a bad flag combination so run() can map it to exitUsage

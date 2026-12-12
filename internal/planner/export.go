@@ -19,7 +19,6 @@ import (
 	mcpspec "github.com/lonegunmanb/sofa/internal/mcp/spec"
 	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
 	modulespec "github.com/lonegunmanb/sofa/internal/module/spec"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	sourcespec "github.com/lonegunmanb/sofa/internal/source"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	toolspec "github.com/lonegunmanb/sofa/internal/tool/spec"
@@ -28,6 +27,7 @@ import (
 	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
 	"github.com/lonegunmanb/sofa/nib/plan"
 	providerspec "github.com/lonegunmanb/sofa/nib/provider"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 )

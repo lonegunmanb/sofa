@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/specgen"
+	"github.com/lonegunmanb/sofa/nib/specgen"
 )
 
 // composeFixturePath is the real M2b cluster declaration. Reading it instead of

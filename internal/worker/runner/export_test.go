@@ -4,8 +4,8 @@ import (
 	"context"
 
 	"github.com/lonegunmanb/sofa/internal/git"
-	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/internal/session"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 
 // FormatSquashCommitMessageForTest exposes the deterministic publication message helper to the

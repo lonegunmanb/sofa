@@ -5,11 +5,11 @@ import (
 	"strings"
 
 	"github.com/lonegunmanb/golden"
-	"github.com/lonegunmanb/sofa/internal/actor/node"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/actor/node"
 	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
 	"github.com/lonegunmanb/sofa/nib/provider"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	"github.com/zclconf/go-cty/cty"
 )
 

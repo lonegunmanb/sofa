@@ -16,11 +16,11 @@ import (
 	"github.com/lonegunmanb/sofa/internal/module"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	"github.com/lonegunmanb/sofa/internal/project"
-	"github.com/lonegunmanb/sofa/internal/sysinfo"
 	"github.com/lonegunmanb/sofa/internal/variableschema"
 	"github.com/lonegunmanb/sofa/internal/version"
 	"github.com/lonegunmanb/sofa/nib/config"
 	"github.com/lonegunmanb/sofa/nib/plan"
+	"github.com/lonegunmanb/sofa/nib/sysinfo"
 	"github.com/spf13/cobra"
 )
 
