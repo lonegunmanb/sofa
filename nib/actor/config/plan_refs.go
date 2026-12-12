@@ -8,7 +8,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
-	"github.com/lonegunmanb/sofa/internal/plan"
+	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/zclconf/go-cty/cty"
 )
 

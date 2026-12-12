@@ -250,14 +250,14 @@ func overrideEffectiveEnvKeys(planned *plan.Plan, canon string, original, effect
 			}
 		}
 	}
-	effectiveAddrs := actorcfg.WorkerConfigResourceAddresses(effective)
+	effectiveAddrs := actorcfg.WorkerConfigResourceAddresses(effective.ResourceRefs())
 	effectiveSet := make(map[string]struct{}, len(effectiveAddrs))
 	for _, addr := range effectiveAddrs {
 		effectiveSet[addr] = struct{}{}
 	}
 	// A resource the overlay replaced may only contribute the credentials it uniquely owned, so its
 	// refs are dropped before the effective refs are added back.
-	for _, addr := range actorcfg.WorkerConfigResourceAddresses(original) {
+	for _, addr := range actorcfg.WorkerConfigResourceAddresses(original.ResourceRefs()) {
 		if _, kept := effectiveSet[addr]; kept {
 			continue
 		}

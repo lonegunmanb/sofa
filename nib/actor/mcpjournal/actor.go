@@ -13,7 +13,7 @@ import (
 	"github.com/dapr/go-sdk/actor"
 	daprclient "github.com/dapr/go-sdk/client"
 
-	"github.com/lonegunmanb/sofa/internal/daprhost"
+	"github.com/lonegunmanb/sofa/nib/daprhost"
 )
 
 // JournalActor is the singleton bounded event ledger.
