@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

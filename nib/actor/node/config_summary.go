@@ -1,7 +1,7 @@
 package node
 
 import (
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
 // WorkerConfigSummary is the sanitized, read-only configuration projection of a worker node.

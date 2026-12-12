@@ -22,16 +22,16 @@ import (
 	"github.com/dapr/go-sdk/actor"
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/google/uuid"
-	"github.com/lonegunmanb/sofa/internal/actor/config"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/actor/relay"
-	"github.com/lonegunmanb/sofa/internal/blob"
-	"github.com/lonegunmanb/sofa/internal/checkpoint"
-	"github.com/lonegunmanb/sofa/internal/daprhost"
-	"github.com/lonegunmanb/sofa/internal/protocol"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-	"github.com/lonegunmanb/sofa/internal/session"
-	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+	"github.com/lonegunmanb/sofa/nib/actor/config"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/checkpoint"
+	"github.com/lonegunmanb/sofa/nib/daprhost"
+	"github.com/lonegunmanb/sofa/nib/protocol"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	"github.com/lonegunmanb/sofa/nib/session"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
@@ -319,10 +319,10 @@ func NewNodeActor(opts Options) *NodeActor {
 		domain:            opts.Domain,
 	}
 	if a.hooks == nil {
-		a.hooks = nilNodeHooks{}
+		a.hooks = NoopNodeHooks{}
 	}
 	if a.domain == nil {
-		a.domain = nilNodeDomain{}
+		a.domain = NoopNodeDomain{}
 	}
 	if opts.ClientProvider != nil {
 		if a.configResolver == nil {
@@ -1099,7 +1099,7 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 // one-shot arbitration flags; a real base change wipes checkpoints, the QC snapshot and the cached
 // base anchor. It returns whether anything changed and whether the baseline really moved, so the
 // idempotent ExpectedEpoch branch can persist explicit ClearCheckpoints without advancing state.
-func applyReworkBaselineLocked(state *persistedNodeState, req *AdvanceForReworkReq) (changed, baseChanged bool) {
+func applyReworkBaselineLocked(state *persistedNodeState, req *AdvanceForReworkReq, domain NodeDomain) (changed, baseChanged bool) {
 	if state.Dispatch == nil {
 		state.Dispatch = &DispatchSpec{
 			RunID:    state.RunID,
@@ -1147,7 +1147,7 @@ func applyReworkBaselineLocked(state *persistedNodeState, req *AdvanceForReworkR
 		state.Checkpoints = nil
 		state.QCLedgerSnapshot = nil
 	} else if len(state.QCLedgerSnapshot) > 0 {
-		cleared, err := session.ClearQCLedgerArbitrationState(state.QCLedgerSnapshot)
+		cleared, err := domain.ResetLedgerState(state.QCLedgerSnapshot)
 		if err == nil {
 			if !bytes.Equal(cleared, state.QCLedgerSnapshot) {
 				state.QCLedgerSnapshot = cleared
@@ -1188,7 +1188,7 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	if req.ExpectedEpoch > 0 && state.CurrentEpoch >= req.ExpectedEpoch {
 		changed := false
 		if state.CurrentEpoch == req.ExpectedEpoch && state.Status == StatusPending {
-			changed, _ = applyReworkBaselineLocked(&state, req)
+			changed, _ = applyReworkBaselineLocked(&state, req, a.domain)
 		}
 		if changed {
 			if err := a.saveStateLocked(ctx, state); err != nil {
@@ -1231,7 +1231,7 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	state.PendingArbitrationDirective = nil
 	state.ArbitrationCompleted = false
 
-	_, _ = applyReworkBaselineLocked(&state, req)
+	_, _ = applyReworkBaselineLocked(&state, req, a.domain)
 
 	if reason := strings.TrimSpace(req.Reason); reason != "" {
 		rec := appendInterjectionLocked(&state, "", "[Rework Required] "+reason, session.InterjectionTargetWorker, false, session.CallerSource{}, now)

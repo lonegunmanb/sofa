@@ -6,7 +6,7 @@ import (
 	"errors"
 	"strings"
 
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
 // RefKind classifies the lifecycle role of one managed reference. The substrate never
@@ -169,6 +169,11 @@ type NodeDomain interface {
 	ClassifyError(err error) string
 	// ValidateRefRegistration enforces protected-source and ownership invariants.
 	ValidateRefRegistration(ctx context.Context, reg RefRegistration) error
+	// ResetLedgerState validates one opaque domain ledger snapshot and rewinds the one-shot
+	// arbitration flags a same-base rework must clear while preserving history and monotonic
+	// sequencing. Returning an error means the snapshot is corrupt: the substrate keeps the
+	// original bytes byte-identical and never fails the rework RPC.
+	ResetLedgerState(raw []byte) ([]byte, error)
 	// WorkerPlanEmpty reports whether plan carries no effective worker configuration.
 	WorkerPlanEmpty(plan json.RawMessage) bool
 	// PromptSensitive reports whether the planned prompts carry sensitivity marks.
@@ -185,61 +190,63 @@ type NodeDomain interface {
 	SessionSummaries(dispatch *DispatchSpec) (*SessionConfigSummary, *SessionConfigSummary)
 }
 
-// nilNodeHooks is the hook-free default: the substrate runs with no domain vetting at all.
-type nilNodeHooks struct{}
+// NoopNodeHooks is the hook-free default: the substrate runs with no domain vetting at all.
+type NoopNodeHooks struct{}
 
-func (nilNodeHooks) ValidateStart(context.Context, StartNodeRequest) error { return nil }
+func (NoopNodeHooks) ValidateStart(context.Context, StartNodeRequest) error { return nil }
 
-func (nilNodeHooks) ValidateCheckpoint(context.Context, uint64, CheckpointRef) error {
+func (NoopNodeHooks) ValidateCheckpoint(context.Context, uint64, CheckpointRef) error {
 	return nil
 }
 
-func (nilNodeHooks) ValidatePublish(context.Context, uint64, PublishPayload) error {
+func (NoopNodeHooks) ValidatePublish(context.Context, uint64, PublishPayload) error {
 	return nil
 }
 
-func (nilNodeHooks) BuildStartDomainPayload(_ context.Context, state NodeState) (json.RawMessage, error) {
+func (NoopNodeHooks) BuildStartDomainPayload(_ context.Context, state NodeState) (json.RawMessage, error) {
 	return state.WorkerPlan, nil
 }
 
-// nilNodeDomain is the host-free default. It accepts every ref name and never projects a plan,
+// NoopNodeDomain is the host-free default. It accepts every ref name and never projects a plan,
 // so a bare substrate still persists opaque bytes without inventing host semantics.
-type nilNodeDomain struct{}
+type NoopNodeDomain struct{}
 
-func (nilNodeDomain) NormalizeRef(name string) (string, error) { return strings.TrimSpace(name), nil }
+func (NoopNodeDomain) NormalizeRef(name string) (string, error) { return strings.TrimSpace(name), nil }
 
-func (nilNodeDomain) ValidRevision(rev string) bool { return strings.TrimSpace(rev) != "" }
+func (NoopNodeDomain) ValidRevision(rev string) bool { return strings.TrimSpace(rev) != "" }
 
-func (nilNodeDomain) IsCandidateRef(string) bool { return false }
+func (NoopNodeDomain) IsCandidateRef(string) bool { return false }
 
-func (nilNodeDomain) OwnedRef(RefKind, string, string, uint64) (string, error) {
+func (NoopNodeDomain) OwnedRef(RefKind, string, string, uint64) (string, error) {
 	return "", errors.New("node: no ref domain is configured")
 }
 
-func (nilNodeDomain) NormalizeRepoURL(repoURL string) string { return strings.TrimSpace(repoURL) }
+func (NoopNodeDomain) NormalizeRepoURL(repoURL string) string { return strings.TrimSpace(repoURL) }
 
-func (nilNodeDomain) ClassifyError(error) string { return "" }
+func (NoopNodeDomain) ClassifyError(error) string { return "" }
 
-func (nilNodeDomain) ValidateRefRegistration(context.Context, RefRegistration) error { return nil }
+func (NoopNodeDomain) ValidateRefRegistration(context.Context, RefRegistration) error { return nil }
 
-func (nilNodeDomain) WorkerPlanEmpty(plan json.RawMessage) bool {
+func (NoopNodeDomain) ResetLedgerState(raw []byte) ([]byte, error) { return raw, nil }
+
+func (NoopNodeDomain) WorkerPlanEmpty(plan json.RawMessage) bool {
 	return len(strings.TrimSpace(string(plan))) == 0
 }
 
-func (nilNodeDomain) PromptSensitive(json.RawMessage) (bool, bool) { return false, false }
+func (NoopNodeDomain) PromptSensitive(json.RawMessage) (bool, bool) { return false, false }
 
-func (nilNodeDomain) RequiresHostSandbox(map[string]sandboxspec.SandboxConfig, json.RawMessage) bool {
+func (NoopNodeDomain) RequiresHostSandbox(map[string]sandboxspec.SandboxConfig, json.RawMessage) bool {
 	return false
 }
 
-func (nilNodeDomain) SandboxDemand(map[string]sandboxspec.SandboxConfig, json.RawMessage) sandboxspec.SchedulerDemand {
+func (NoopNodeDomain) SandboxDemand(map[string]sandboxspec.SandboxConfig, json.RawMessage) sandboxspec.SchedulerDemand {
 	return sandboxspec.SchedulerDemand{}
 }
 
-func (nilNodeDomain) Tolerations(json.RawMessage) []string { return nil }
+func (NoopNodeDomain) Tolerations(json.RawMessage) []string { return nil }
 
-func (nilNodeDomain) WorkerConfigSummary(*DispatchSpec) *WorkerConfigSummary { return nil }
+func (NoopNodeDomain) WorkerConfigSummary(*DispatchSpec) *WorkerConfigSummary { return nil }
 
-func (nilNodeDomain) SessionSummaries(*DispatchSpec) (*SessionConfigSummary, *SessionConfigSummary) {
+func (NoopNodeDomain) SessionSummaries(*DispatchSpec) (*SessionConfigSummary, *SessionConfigSummary) {
 	return nil, nil
 }

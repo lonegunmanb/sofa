@@ -7,9 +7,9 @@ import (
 	"strings"
 
 	daprclient "github.com/dapr/go-sdk/client"
-	"github.com/lonegunmanb/sofa/internal/blob"
-	"github.com/lonegunmanb/sofa/internal/checkpoint"
-	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/checkpoint"
+	"github.com/lonegunmanb/sofa/nib/session"
 	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
@@ -32,7 +32,7 @@ func NewRemoteNodeControlPlane(stub *ClientStub, epoch uint64) (*RemoteNodeContr
 	return &RemoteNodeControlPlane{
 		stub:   stub,
 		epoch:  epoch,
-		domain: nilNodeDomain{},
+		domain: NoopNodeDomain{},
 	}, nil
 }
 
@@ -47,7 +47,7 @@ func (c *RemoteNodeControlPlane) WithDomain(domain NodeDomain) *RemoteNodeContro
 
 func (c *RemoteNodeControlPlane) refDomain() NodeDomain {
 	if c == nil || c.domain == nil {
-		return nilNodeDomain{}
+		return NoopNodeDomain{}
 	}
 	return c.domain
 }
