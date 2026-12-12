@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"github.com/dapr/go-sdk/actor"
-	regtypes "github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/actorrt"
-	"github.com/lonegunmanb/sofa/internal/protocol"
+	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
 // ProcessRegistryActor is the generated Dapr actor state machine for spec "ProcessRegistry".

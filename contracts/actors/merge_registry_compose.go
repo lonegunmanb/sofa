@@ -1,8 +1,8 @@
 package actors
 
 import (
-	regtypes "github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actorspec"
+	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
 )
 
 // Compose declaration for the M2b cross-actor cluster. The file is not an actor

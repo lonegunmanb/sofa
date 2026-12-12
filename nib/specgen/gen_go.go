@@ -27,6 +27,12 @@ type GoGenOptions struct {
 	// import path, e.g. {"registry": "example.com/mod/registry"}. A qualifier
 	// is emitted only when the generated source references it.
 	Imports map[string]string
+	// ModuleImports overrides the import path of a module-provided qualifier the
+	// generated source may reference ("actorrt", "protocol" or "actor"). A
+	// package generated under nib/ passes the nib runtime paths here, because
+	// nib/ must never import internal/; omitting the override keeps the legacy
+	// internal/ paths every existing generated package already emits.
+	ModuleImports map[string]string
 }
 
 // GenerateGo renders the ActorSpecIR into the two files of the idiomatic Go
@@ -545,9 +551,13 @@ func goImportBlock(body string, opts GoGenOptions) string {
 		}
 	}
 	for _, spec := range goModuleImportSpecs {
-		if goQualifierUsed(body, spec.qualifier) && !seen[spec.path] {
-			seen[spec.path] = true
-			external = append(external, goImportLine(spec.qualifier, spec.path))
+		path := spec.path
+		if override := opts.ModuleImports[spec.qualifier]; override != "" {
+			path = override
+		}
+		if goQualifierUsed(body, spec.qualifier) && !seen[path] {
+			seen[path] = true
+			external = append(external, goImportLine(spec.qualifier, path))
 		}
 	}
 	qualifiers := make([]string, 0, len(opts.Imports))

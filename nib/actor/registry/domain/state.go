@@ -4,7 +4,7 @@
 // claim queue, the head-of-line drain reservation and the durable dead-owner
 // notice FIFO — and exposes total verdict transitions that never perform I/O.
 // The generated actor persists a State value as its domain payload and the
-// hand-written logic in internal/actor/gen/registry maps every verdict onto the
+// hand-written logic in nib/actor/gen/registry maps every verdict onto the
 // model-checked control projection.
 package domain
 
@@ -12,9 +12,9 @@ import (
 	"maps"
 	"slices"
 
-	regtypes "github.com/lonegunmanb/sofa/internal/actor/registry"
-	"github.com/lonegunmanb/sofa/internal/devicehealth"
-	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/devicehealth"
+	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 )
 
 const (

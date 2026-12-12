@@ -307,6 +307,19 @@ func buildGoBackends(root string, units []specUnit, dir string, supplied, drift 
 				return nil, err
 			}
 		}
+		if nibModuleImports(root, target) != nil {
+			// A package under nib/ must never import internal/, so its generated
+			// runtime imports resolve to the nib counterparts. The names are
+			// unchanged, which is why the resolution above ran on the default
+			// generation first.
+			files, err = specgen.GenerateGo(unit.ir, specgen.GoGenOptions{
+				Package:       unit.ir.Package,
+				ModuleImports: nibModuleImports(root, target),
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
 		if target != "" && drift {
 			// An explicitly supplied directory may be a fresh package, so absent
 			// files are tolerated there; a resolved package already ships the
@@ -325,6 +338,24 @@ func buildGoBackends(root string, units []specUnit, dir string, supplied, drift 
 			strings.Join(problems, "\n  "))
 	}
 	return outputs, nil
+}
+
+// nibModuleImports returns the module import overrides a generated package at
+// dir needs, or nil for a package that keeps the legacy internal/ imports. Only
+// a package under nib/ gets overrides, because nibboundary forbids nib/ from
+// importing internal/ at all.
+func nibModuleImports(root, dir string) map[string]string {
+	if dir == "" {
+		return nil
+	}
+	rel := filepath.ToSlash(repoRelative(root, dir))
+	if rel != "nib" && !strings.HasPrefix(rel, "nib/") {
+		return nil
+	}
+	return map[string]string{
+		"actorrt":  "github.com/lonegunmanb/sofa/nib/actorrt",
+		"protocol": "github.com/lonegunmanb/sofa/nib/protocol",
+	}
 }
 
 // resolveActorGoPackage finds the package that already ships this actor's
@@ -371,9 +402,10 @@ func generatedActorFileName(names []string) string {
 
 // scanGeneratedPackages lists every package directory that already holds one of
 // the generated files. The production cutover moved the wire actors to
-// internal/actor/gen/<name>, so the legacy internal/actor/<name> tree and the
-// post-cutover tree are scanned alike; a name present in both stays ambiguous
-// instead of silently preferring one.
+// internal/actor/gen/<name>, and the Stage 12 extraction moves the domain-agnostic
+// ones to nib/actor/gen/<name>, so the legacy internal/actor/<name> tree and both
+// generated trees are scanned alike; a name present in more than one stays
+// ambiguous instead of silently preferring one.
 //
 // A directory named after the spec's package always counts, so a package holding
 // only some generated files still fails the gate on the missing ones. A
@@ -384,6 +416,8 @@ func scanGeneratedPackages(root string, names []string, anchor, pkg string) ([]s
 	roots := []string{
 		filepath.Join(root, "internal", "actor"),
 		filepath.Join(root, "internal", "actor", "gen"),
+		filepath.Join(root, "nib", "actor"),
+		filepath.Join(root, "nib", "actor", "gen"),
 	}
 	var candidates []string
 	for _, actorRoot := range roots {
