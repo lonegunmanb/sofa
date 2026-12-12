@@ -98,7 +98,7 @@ func newDeviceDaemon(t *testing.T, captured chan<- daemon.NodeExecutionRequest, 
 	store, err := blob.NewLocalStore(t.TempDir())
 	require.NoError(t, err)
 
-	d, err := daemon.New(daemon.Options{
+	d, err := daemon.New(withDefaultExecutors(daemon.Options{
 		ProcessID:      "proc-dev-1",
 		AppID:          "sofa-worker-proc-dev-1",
 		MaxConcurrency: registry.DefaultWorkerMaxConcurrency,
@@ -115,7 +115,7 @@ func newDeviceDaemon(t *testing.T, captured chan<- daemon.NodeExecutionRequest, 
 				CommitSHA:  "abc",
 			}, nil
 		}),
-	})
+	}))
 	require.NoError(t, err)
 	return d
 }
@@ -140,7 +140,7 @@ func newDeviceDaemonWithOptions(t *testing.T, reporter *signallingReporter, exec
 	opts.NodeReporter = reporter
 	opts.NodeExecutor = funcNodeExecutor(exec)
 
-	d, err := daemon.New(opts)
+	d, err := daemon.New(withDefaultExecutors(opts))
 	require.NoError(t, err)
 	return d
 }

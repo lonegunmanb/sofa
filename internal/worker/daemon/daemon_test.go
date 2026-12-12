@@ -1792,9 +1792,21 @@ func (a *fakeActionGitAdapter) IntegrateCandidate(_ context.Context, _, _, _, _ 
 
 var _ git.Adapter = (*fakeActionGitAdapter)(nil)
 
+// withDefaultExecutors fills in the sofa action/trap adapters the daemon used to build itself, so
+// a test that only cares about one boundary still gets the production implementations.
+func withDefaultExecutors(opts daemon.Options) daemon.Options {
+	if opts.ActionExecutor == nil {
+		opts.ActionExecutor = runner.NewSofaActionExecutor()
+	}
+	if opts.TrapPoller == nil {
+		opts.TrapPoller = runner.NewSofaTrapPoller()
+	}
+	return opts
+}
+
 func newActionDaemon(t *testing.T, opts daemon.Options) (*daemon.WorkerDaemon, *fakeService) {
 	t.Helper()
-	d, err := daemon.New(opts)
+	d, err := daemon.New(withDefaultExecutors(opts))
 	require.NoError(t, err)
 	svc := &fakeService{}
 	require.NoError(t, d.RegisterHandlers(svc))

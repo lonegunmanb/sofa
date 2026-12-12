@@ -90,15 +90,15 @@ type PubSubPublisher interface {
 
 // NodeOutcomeReport delivers completed or failed node execution outcomes back to NodeActor.
 type NodeOutcomeReport struct {
-	RunID      string             `json:"run_id"`
-	NodeAddr   string             `json:"node_addr"`
-	Epoch      uint64             `json:"epoch"`
-	LeaseID    string             `json:"lease_id"`
-	LeaseKey   string             `json:"lease_key,omitempty"`
-	ProcessID  string             `json:"process_id"`
-	Aborted    bool               `json:"aborted,omitempty"`
+	RunID      string      `json:"run_id"`
+	NodeAddr   string      `json:"node_addr"`
+	Epoch      uint64      `json:"epoch"`
+	LeaseID    string      `json:"lease_id"`
+	LeaseKey   string      `json:"lease_key,omitempty"`
+	ProcessID  string      `json:"process_id"`
+	Aborted    bool        `json:"aborted,omitempty"`
 	Outcome    NodeOutcome `json:"outcome"`
-	ErrMessage string             `json:"err_message,omitempty"`
+	ErrMessage string      `json:"err_message,omitempty"`
 }
 
 // NodeResultReporter reports node completion back to the control plane.
@@ -108,18 +108,18 @@ type NodeResultReporter interface {
 
 // MergeOutcomeReport delivers completed or failed merge candidate outcomes back to MergeActor.
 type MergeOutcomeReport struct {
-	MergeActorID    string                      `json:"merge_actor_id,omitempty"`
-	RequestID       string                      `json:"request_id"`
-	RunID           string                      `json:"run_id"`
-	MergeNodeAddr   string                      `json:"merge_node_addr"`
-	Epoch           uint64                      `json:"epoch"`
-	CandidateBranch string                      `json:"candidate_branch"`
-	LeaseID         string                      `json:"lease_id"`
-	LeaseKey        string                      `json:"lease_key,omitempty"`
-	ProcessID       string                      `json:"process_id"`
-	Aborted         bool                        `json:"aborted,omitempty"`
+	MergeActorID    string               `json:"merge_actor_id,omitempty"`
+	RequestID       string               `json:"request_id"`
+	RunID           string               `json:"run_id"`
+	MergeNodeAddr   string               `json:"merge_node_addr"`
+	Epoch           uint64               `json:"epoch"`
+	CandidateBranch string               `json:"candidate_branch"`
+	LeaseID         string               `json:"lease_id"`
+	LeaseKey        string               `json:"lease_key,omitempty"`
+	ProcessID       string               `json:"process_id"`
+	Aborted         bool                 `json:"aborted,omitempty"`
 	Result          MergeCandidateResult `json:"result"`
-	ErrMessage      string                      `json:"err_message,omitempty"`
+	ErrMessage      string               `json:"err_message,omitempty"`
 }
 
 // MergeResultReporter reports merge candidate completion back to the control plane.
@@ -196,9 +196,9 @@ type RunMergeCandidateRequest struct {
 	Auth        AuthConfig        `json:"auth,omitempty"`
 	ResolvedEnv map[string]string `json:"resolved_env,omitempty"`
 	// SecretKeys marks which ResolvedEnv entries are credentials (slice 068 redaction).
-	SecretKeys  []string                      `json:"secret_keys,omitempty"`
-	Sandbox     sandboxspec.SandboxConfig     `json:"sandbox"`
-	Gatekeepers []GatekeeperConfig            `json:"gatekeepers,omitempty"`
+	SecretKeys  []string                  `json:"secret_keys,omitempty"`
+	Sandbox     sandboxspec.SandboxConfig `json:"sandbox"`
+	Gatekeepers []GatekeeperConfig        `json:"gatekeepers,omitempty"`
 	// AllocatedDevices carries the accelerator devices leased for this merge execution so merge
 	// gatekeeper containers emit the same per-device CDI flags as the node container (slice 065).
 	AllocatedDevices []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
@@ -300,16 +300,16 @@ type Options struct {
 	// every upload fails closed.
 	TaskBlobURLMinter func(ctx context.Context, runID, nodeAddr string, epoch uint64) (presigned.URLMinter, error)
 	// NewPresignedStore overrides the per-task store factory. Defaults to presigned.New.
-	NewPresignedStore      func(presigned.Options) (blob.Store, error)
-	GitAdapter             GitAdapter
-	SandboxEngine          sandboxruntime.Engine
-	NodeExecutor   NodeExecutor
-	MergeExecutor  MergeExecutor
-	ActionExecutor ActionExecutor
-	TrapPoller     TrapPoller
-	NodeReporter           NodeResultReporter
-	MergeReporter          MergeResultReporter
-	HeartbeatInterval      time.Duration
+	NewPresignedStore func(presigned.Options) (blob.Store, error)
+	GitAdapter        GitAdapter
+	SandboxEngine     sandboxruntime.Engine
+	NodeExecutor      NodeExecutor
+	MergeExecutor     MergeExecutor
+	ActionExecutor    ActionExecutor
+	TrapPoller        TrapPoller
+	NodeReporter      NodeResultReporter
+	MergeReporter     MergeResultReporter
+	HeartbeatInterval time.Duration
 	// OutcomeReportTimeout overrides the independent deadline for one outcome report.
 	OutcomeReportTimeout time.Duration
 	// OutcomeRetryInitialBackoff overrides the first acknowledgement retry delay.
@@ -2765,6 +2765,9 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 		RegisterProtected: d.opts.ActionRegisterProtected,
 	}
 
+	if d.opts.ActionExecutor == nil {
+		return ExecuteActionResponse{}, scrubError(reqRedactor, errors.New("daemon: action executor is not configured"))
+	}
 	result, err := d.opts.ActionExecutor.ExecuteAction(ctx, req, execEnv)
 	if err != nil {
 		return ExecuteActionResponse{}, scrubError(reqRedactor, err)
@@ -3103,7 +3106,6 @@ func defaultActionContainerExec(ctx context.Context, runtimeBin string, args []s
 	return stdout, stderr, -1, fmt.Errorf("run %s: %w", runtimeBin, runErr)
 }
 
-
 // PollTrapResponse carries one mapped poll outcome plus the fencing tokens echoed from the
 // request, so the RunActor can drop stale replies without a second round trip.
 type PollTrapResponse struct {
@@ -3338,6 +3340,9 @@ func (d *WorkerDaemon) pollTrapOnce(ctx context.Context, req PollTrapRequest, re
 		RegisterProtected: d.opts.ActionRegisterProtected,
 	}
 
+	if d.opts.TrapPoller == nil {
+		return PollTrapResponse{}, errors.New("daemon: trap poller is not configured")
+	}
 	res, err := d.opts.TrapPoller.PollTrap(ctx, req, execEnv)
 	if err != nil {
 		return PollTrapResponse{}, err
@@ -3397,7 +3402,6 @@ func positivePRNumber(value ActionWireValue) bool {
 	toInt := whole.Int64()
 	return toInt > 0 && int64(int(toInt)) == toInt
 }
-
 
 func (d *WorkerDaemon) handlePollTrapInvocation(ctx context.Context, in *common.InvocationEvent) (*common.Content, error) {
 	if in == nil || len(in.Data) == 0 {
