@@ -10,43 +10,13 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 )
 
 // DiaryInput captures the structured checkpoint diary submitted by the Agent via sofa_checkpoint.
-type DiaryInput struct {
-	Completed     []string `json:"completed"`
-	Hypotheses    []string `json:"hypotheses,omitempty"`
-	Decisions     []string `json:"decisions,omitempty"`
-	TestEvidence  []string `json:"test_evidence,omitempty"`
-	OpenQuestions []string `json:"open_questions,omitempty"`
-	NextSteps     []string `json:"next_steps"`
-}
-
-// Validate checks that DiaryInput satisfies protocol invariants.
-func (d DiaryInput) Validate() error {
-	if err := validateStringSlice("completed", d.Completed); err != nil {
-		return err
-	}
-	if err := validateStringSlice("hypotheses", d.Hypotheses); err != nil {
-		return err
-	}
-	if err := validateStringSlice("decisions", d.Decisions); err != nil {
-		return err
-	}
-	if err := validateStringSlice("test_evidence", d.TestEvidence); err != nil {
-		return err
-	}
-	if err := validateStringSlice("open_questions", d.OpenQuestions); err != nil {
-		return err
-	}
-	if err := validateStringSlice("next_steps", d.NextSteps); err != nil {
-		return err
-	}
-	if len(d.Completed) == 0 && len(d.NextSteps) == 0 {
-		return fmt.Errorf("diary must include at least one item in completed or next_steps")
-	}
-	return nil
-}
+// Deprecated: use nib/checkpoint.DiaryInput instead.
+type DiaryInput = nibcheckpoint.DiaryInput
 
 // CallerKind classifies who authored a board message or a decision response.
 type CallerKind string

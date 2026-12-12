@@ -16,6 +16,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/session"
+	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 )
 
 // ManagerConfig configures a checkpoint Manager for a single node execution identity.
@@ -40,14 +41,14 @@ type RecoveryResult struct {
 
 // Manager orchestrates epoch-scoped two-phase checkpoint persistence and aligned cross-machine recovery.
 type Manager struct {
-	runID       string
-	nodeAddr    string
-	repoURL     string
-	auth        git.AuthConfig
-	stateStore  NodeStateStore
-	gitAdapter  git.Adapter
-	blobStore   blob.Store
-	artifactSvc *artifact.Service
+	runID      string
+	nodeAddr   string
+	repoURL    string
+	auth       git.AuthConfig
+	stateStore NodeStateStore
+	gitAdapter git.Adapter
+	blobStore  blob.Store
+	snapshots  *nibcheckpoint.SnapshotStore
 
 	mu               sync.Mutex
 	registeredEpochs map[uint64]string
@@ -85,7 +86,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		stateStore:       cfg.StateStore,
 		gitAdapter:       cfg.GitAdapter,
 		blobStore:        cfg.BlobStore,
-		artifactSvc:      artSvc,
+		snapshots:        nibcheckpoint.NewSnapshotStoreWithService(artSvc),
 		registeredEpochs: make(map[uint64]string),
 	}, nil
 }
@@ -169,7 +170,7 @@ func (m *Manager) SaveCheckpoint(
 	var artifactsSnap *blob.ObjectMeta
 	if strings.TrimSpace(artifactsDir) != "" {
 		ckptBlobKey := m.checkpointBlobKey(seq, epoch)
-		artifactsSnap, err = m.artifactSvc.SnapshotStagingDir(ctx, ckptBlobKey, artifactsDir)
+		artifactsSnap, err = m.snapshots.Save(ctx, ckptBlobKey, artifactsDir)
 		if err != nil {
 			return CheckpointRecord{}, fmt.Errorf("checkpoint snapshot artifacts: %w", err)
 		}
@@ -277,7 +278,7 @@ func (m *Manager) RecoverLatestAligned(
 			if strings.TrimSpace(destArtifactsDir) == "" {
 				return RecoveryResult{}, errors.New("checkpoint: dest_artifacts_dir is required to restore snapshot")
 			}
-			if err := m.artifactSvc.RestoreStagingDir(ctx, *rec.ArtifactsSnapshot, destArtifactsDir); err != nil {
+			if err := m.snapshots.Restore(ctx, *rec.ArtifactsSnapshot, destArtifactsDir); err != nil {
 				return RecoveryResult{}, fmt.Errorf("recovery restore artifacts: %w", err)
 			}
 		}
@@ -367,7 +368,7 @@ func (m *Manager) RecoverCheckpointExact(
 		if err := resetStagingDir(destArtifactsDir); err != nil {
 			return RecoveryResult{}, err
 		}
-		if err := m.artifactSvc.RestoreStagingDir(ctx, *rec.ArtifactsSnapshot, destArtifactsDir); err != nil {
+		if err := m.snapshots.Restore(ctx, *rec.ArtifactsSnapshot, destArtifactsDir); err != nil {
 			return RecoveryResult{}, fmt.Errorf("recovery restore exact artifacts: %w", err)
 		}
 	} else if strings.TrimSpace(destArtifactsDir) != "" {
