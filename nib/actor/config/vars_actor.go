@@ -218,7 +218,7 @@ func normalizeVarValue(raw json.RawMessage) (json.RawMessage, error) {
 	}
 	var compacted bytes.Buffer
 	if err := json.Compact(&compacted, trimmed); err != nil {
-		return nil, fmt.Errorf("%w: %s", ErrInvalidVarValue, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidVarValue, err)
 	}
 	return json.RawMessage(append([]byte(nil), compacted.Bytes()...)), nil
 }

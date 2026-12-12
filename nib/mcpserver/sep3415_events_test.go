@@ -195,9 +195,10 @@ func TestEventIngestor_StateDiffBoardReplyAndCapacityCooldown(t *testing.T) {
 		case "sofa.decision.resolved":
 			resolved = data
 		case "sofa.node.attention_needed":
-			if data["reason"] == "failed" {
+			switch data["reason"] {
+			case "failed":
 				failedNode = data
-			} else if data["reason"] == "rework" {
+			case "rework":
 				reworkNode = data
 			}
 		case "sofa.node.board_replied":
@@ -255,7 +256,7 @@ func TestEventIngestor_StateDiffBoardReplyAndCapacityCooldown(t *testing.T) {
 
 func decodeMCPBody(t *testing.T, resp *http.Response) map[string]any {
 	t.Helper()
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	text := string(raw)

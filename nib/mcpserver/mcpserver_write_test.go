@@ -620,7 +620,7 @@ func TestMCPWriteTools_ForbiddenAndFuseAreTopLevelJSONRPCErrors(t *testing.T) {
 	t.Run("forbidden delete var", func(t *testing.T) {
 		svc := &writeFakeService{forbidden: mcpserver.NewForbiddenError("variable", "db_pass")}
 		session := newWriteMCPFixture(t, svc)
-		callToolExpectJSONRPC(t, session, "sofa_delete_var", map[string]any{
+		_ = callToolExpectJSONRPC(t, session, "sofa_delete_var", map[string]any{
 			"scope": "global",
 			"name":  "db_pass",
 		}, mcpserver.CodeForbidden)

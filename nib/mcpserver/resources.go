@@ -649,7 +649,7 @@ var errArtifactPayloadUnreadable = errors.New("artifact payload entry missing or
 func artifactPayload(raw []byte, relPath string) ([]byte, error) {
 	zr, err := openArtifactZip(raw)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s", errArtifactPayloadUnreadable, err)
+		return nil, fmt.Errorf("%w: %w", errArtifactPayloadUnreadable, err)
 	}
 	for _, f := range zr.File {
 		if f.Name != "payload" || f.Mode().IsDir() {
@@ -657,12 +657,12 @@ func artifactPayload(raw []byte, relPath string) ([]byte, error) {
 		}
 		rc, openErr := f.Open()
 		if openErr != nil {
-			return nil, fmt.Errorf("%w: %v", errArtifactPayloadUnreadable, openErr)
+			return nil, fmt.Errorf("%w: %w", errArtifactPayloadUnreadable, openErr)
 		}
 		defer func() { _ = rc.Close() }()
 		payload, readErr := io.ReadAll(io.LimitReader(rc, maxArtifactTextBytes+1))
 		if readErr != nil {
-			return nil, fmt.Errorf("%w: %v", errArtifactPayloadUnreadable, readErr)
+			return nil, fmt.Errorf("%w: %w", errArtifactPayloadUnreadable, readErr)
 		}
 		return payload, nil
 	}

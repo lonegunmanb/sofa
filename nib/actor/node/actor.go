@@ -2109,7 +2109,7 @@ func (a *NodeActor) BindMigrationStart(ctx context.Context, req *BindMigrationSt
 	}
 	cleanBranch, err := a.domain.NormalizeRef(req.Branch)
 	if err != nil {
-		return &BindMigrationStartResp{ErrorCode: errCodeInvalidInput, ErrorMessage: err.Error()}, nil
+		return &BindMigrationStartResp{ErrorCode: errCodeInvalidInput, ErrorMessage: err.Error()}, nil //nolint:nilerr // validation failures are encoded in the RPC response
 	}
 	if !a.domain.ValidRevision(req.BaseSHA) {
 		return &BindMigrationStartResp{ErrorCode: errCodeInvalidBaseSHA, ErrorMessage: req.BaseSHA}, nil
@@ -2147,7 +2147,7 @@ func (a *NodeActor) bindMigrationStartLocked(ctx context.Context, req *BindMigra
 	}
 	expectedBranch, err := a.domain.OwnedRef(RefKindCheckpoint, state.RunID, state.NodeAddr, req.Epoch)
 	if err != nil {
-		return &BindMigrationStartResp{
+		return &BindMigrationStartResp{ //nolint:nilerr // validation failures are encoded in the RPC response
 			OK:           false,
 			CurrentEpoch: state.CurrentEpoch,
 			ErrorCode:    errCodeInvalidInput,
@@ -4132,7 +4132,7 @@ func buildArbitrationResumeDirective(card DecisionCard, selected, answer string)
 		directive.HasArtifacts = arb.HasArtifacts
 		directive.ArtifactsSHA256 = arb.ArtifactsSHA256
 		if err := directive.ValidateApproveE2Fingerprint(); err != nil {
-			return nil, fmt.Errorf("%w: %w: arbitration card %q cannot approve e2: %v",
+			return nil, fmt.Errorf("%w: %w: arbitration card %q cannot approve e2: %w",
 				ErrInvalidInput, ErrInvalidDecision, card.CardID, err)
 		}
 	case nibexecutor.ArbitrationDirectiveAdoptExpert1:
@@ -4645,16 +4645,6 @@ func latestCompletedCheckpointSeq(state *persistedNodeState) uint64 {
 // on the timeline was written *for that record*, never because some entry happens to read alike.
 const conversationIdentityTag = "#int="
 
-// conversationEntryIdentity returns the queue identity a timeline entry mirrors, if any.
-func conversationEntryIdentity(entry session.ConversationEntry) (string, bool) {
-	idx := strings.Index(entry.ID, conversationIdentityTag)
-	if idx < 0 {
-		return "", false
-	}
-	identity := strings.TrimSpace(entry.ID[idx+len(conversationIdentityTag):])
-	return identity, identity != ""
-}
-
 // appendConversationEntryLocked appends one board conversation entry on the timeline. Only a
 // human_message increments the unreplied counter; host-generated instructions pass counted=false.
 func (a *NodeActor) appendConversationEntryLocked(state *persistedNodeState, kind session.ConversationKind, text string, counted bool, now time.Time) *session.ConversationEntry {
@@ -4748,17 +4738,6 @@ func pendingSubmitDecisionOnlyCardLocked(state *persistedNodeState) *DecisionCar
 		}
 	}
 	return nil
-}
-
-// latestAgentReplyLocked returns the newest non-archived agent reply text.
-func latestAgentReplyLocked(state *persistedNodeState) string {
-	for i := len(state.Conversation) - 1; i >= 0; i-- {
-		entry := state.Conversation[i]
-		if entry.Kind == session.ConversationKindAgentReply && !entry.Archived {
-			return entry.Text
-		}
-	}
-	return ""
 }
 
 // archiveConversationLocked marks every existing entry archived so the replay hides it without
@@ -4998,7 +4977,7 @@ func (a *NodeActor) MintScopedBlobURL(ctx context.Context, req *MintScopedBlobUR
 	}
 
 	if err := blob.ValidateKey(req.Key); err != nil {
-		return &MintScopedBlobURLResp{OK: false, ErrorCode: errCodeBlobInvalidKey, ErrorMessage: err.Error()}, nil
+		return &MintScopedBlobURLResp{OK: false, ErrorCode: errCodeBlobInvalidKey, ErrorMessage: err.Error()}, nil //nolint:nilerr // validation failures are encoded in the RPC response
 	}
 
 	presigner, ok := a.blobStore.(blob.Presigner)
@@ -5036,7 +5015,7 @@ func (a *NodeActor) MintScopedBlobURL(ctx context.Context, req *MintScopedBlobUR
 		}, nil
 	}
 	if err := mintScopedKeyAllowed(&state, req, method); err != nil {
-		return &MintScopedBlobURLResp{OK: false, ErrorCode: errCodeBlobInvalidKey, ErrorMessage: err.Error()}, nil
+		return &MintScopedBlobURLResp{OK: false, ErrorCode: errCodeBlobInvalidKey, ErrorMessage: err.Error()}, nil //nolint:nilerr // validation failures are encoded in the RPC response
 	}
 
 	// Clamp in seconds before converting to time.Duration: a huge positive

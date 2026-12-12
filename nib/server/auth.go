@@ -59,7 +59,7 @@ func isLoopbackListenAddr(addr string) bool {
 // and that InternalAddr (when set) always binds strictly to loopback.
 func ValidateListenSecurity(publicAddr, internalAddr, apiToken string, devMode bool) error {
 	if strings.TrimSpace(apiToken) == "" {
-		if !(devMode && isLoopbackListenAddr(publicAddr)) {
+		if !devMode || !isLoopbackListenAddr(publicAddr) {
 			return fmt.Errorf("%w: public_addr=%q dev_mode=%v", ErrInsecureListenAddr, publicAddr, devMode)
 		}
 	}

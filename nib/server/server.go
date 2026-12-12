@@ -415,7 +415,7 @@ func (s *Server) mcpHandler() http.Handler {
 // stop is still synchronous but only after the streams are already closed.
 func (s *Server) closeMCP() {
 	if s.mcp != nil {
-		s.mcp.Close()
+		_ = s.mcp.Close()
 	}
 	if s.stopCapacity != nil {
 		s.stopCapacity()
@@ -663,31 +663,40 @@ func (s *Server) VerifyPreviewTicket(ticket, runID, artifactID string) error {
 }
 
 // StartInternal begins serving only the internal Dapr callback server.
-func (s *Server) StartInternal(_ context.Context) error {
+func (s *Server) StartInternal(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.startInternalLocked()
+	return s.startInternalLocked(ctx)
 }
 
 // StartPublic begins serving only the public HTTP/WebSocket listener.
-func (s *Server) StartPublic(_ context.Context) error {
+func (s *Server) StartPublic(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.startPublicLocked()
+	return s.startPublicLocked(ctx)
 }
 
 // Start begins serving the public HTTP/WebSocket listener and, when configured, the internal Dapr callback server.
-func (s *Server) Start(_ context.Context) error {
+func (s *Server) Start(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.started || s.publicStarted || s.internalStarted {
 		return errors.New("server: already started")
 	}
 
-	if err := s.startPublicLocked(); err != nil {
+	if err := s.startPublicLocked(ctx); err != nil {
 		return err
 	}
-	if err := s.startInternalLocked(); err != nil {
+	if err := s.startInternalLocked(ctx); err != nil {
 		if s.publicHTTP != nil {
 			_ = s.publicHTTP.Close()
 		}
@@ -702,11 +711,12 @@ func (s *Server) Start(_ context.Context) error {
 	return nil
 }
 
-func (s *Server) startPublicLocked() error {
+func (s *Server) startPublicLocked(ctx context.Context) error {
 	if s.publicStarted {
 		return errors.New("server: public listener already started")
 	}
-	ln, err := net.Listen("tcp", s.cfg.PublicAddr)
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", s.cfg.PublicAddr)
 	if err != nil {
 		return fmt.Errorf("server: listen public %q: %w", s.cfg.PublicAddr, err)
 	}
@@ -732,7 +742,7 @@ func (s *Server) startPublicLocked() error {
 	return nil
 }
 
-func (s *Server) startInternalLocked() error {
+func (s *Server) startInternalLocked(ctx context.Context) error {
 	if s.internalStarted {
 		return errors.New("server: internal listener already started")
 	}
@@ -745,7 +755,7 @@ func (s *Server) startInternalLocked() error {
 			}
 			close(intErr)
 		}()
-		if err := waitTCPReady(s.internalAddr, 5*time.Second); err != nil {
+		if err := waitTCPReady(ctx, s.internalAddr, 5*time.Second); err != nil {
 			_ = s.internalSvc.Stop()
 			return fmt.Errorf("server: wait internal callback listener %q: %w", s.internalAddr, err)
 		}
@@ -864,7 +874,8 @@ func (s *Server) Stop(ctx context.Context) error {
 }
 
 func reserveLoopbackPort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		return 0, err
 	}
@@ -873,10 +884,11 @@ func reserveLoopbackPort() (int, error) {
 	return port, nil
 }
 
-func waitTCPReady(addr string, timeout time.Duration) error {
+func waitTCPReady(ctx context.Context, addr string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
-		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		dialer := net.Dialer{Timeout: 100 * time.Millisecond}
+		conn, err := dialer.DialContext(ctx, "tcp", addr)
 		if err == nil {
 			_ = conn.Close()
 			return nil

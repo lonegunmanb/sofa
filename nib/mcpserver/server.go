@@ -523,7 +523,7 @@ func (h *Handler) Close() error {
 // The wrapped handler is addressed directly so the shutting-down shim in ServeHTTP does not
 // turn the teardown into a 503.
 func (h *Handler) terminateSession(sessionID string) error {
-	req, err := http.NewRequest(http.MethodDelete, MCPEndpointPath, nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodDelete, MCPEndpointPath, nil)
 	if err != nil {
 		return err
 	}

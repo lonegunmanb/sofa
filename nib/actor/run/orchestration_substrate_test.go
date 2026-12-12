@@ -205,15 +205,15 @@ func TestSubstrateWaitingHumanPropagatesAndClears(t *testing.T) {
 	a := substrateActor()
 	loaded := &plan.LoadedArchive{Plan: p}
 
-	res, err := a.planReconcileActionsLocked(context.Background(), st, loaded)
+	_, err := a.planReconcileActionsLocked(context.Background(), st, loaded)
 	require.NoError(t, err)
 	st.Nodes["worker.first"].Status = node.StatusWaitingHuman
-	res, err = a.planReconcileActionsLocked(context.Background(), st, loaded)
+	_, err = a.planReconcileActionsLocked(context.Background(), st, loaded)
 	require.NoError(t, err)
 	assert.Equal(t, RunStatusWaitingHuman, st.Status)
 
 	st.Nodes["worker.first"].Status = node.StatusSucceeded
-	res, err = a.planReconcileActionsLocked(context.Background(), st, loaded)
+	res, err := a.planReconcileActionsLocked(context.Background(), st, loaded)
 	require.NoError(t, err)
 	assert.Equal(t, RunStatusRunning, st.Status)
 	require.Len(t, res.dispatches, 1)

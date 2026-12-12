@@ -702,7 +702,7 @@ func (h *Handler) cancelEventStream(sessionID, requestID string) bool {
 }
 
 func writeEventsRPCResult(w http.ResponseWriter, status int, id json.RawMessage, result any) {
-	writeJSONRaw(w, status, map[string]any{
+	_ = writeJSONRaw(w, status, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      json.RawMessage(idOrNull(id)),
 		"result":  result,
@@ -710,7 +710,7 @@ func writeEventsRPCResult(w http.ResponseWriter, status int, id json.RawMessage,
 }
 
 func writeEventsRPCError(w http.ResponseWriter, status int, id json.RawMessage, code int, message string) {
-	writeJSONRaw(w, status, map[string]any{
+	_ = writeJSONRaw(w, status, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      json.RawMessage(idOrNull(id)),
 		"error":   eventsRPCError{Code: code, Message: message},
@@ -733,20 +733,4 @@ func idOrNull(id json.RawMessage) json.RawMessage {
 		return json.RawMessage("null")
 	}
 	return id
-}
-
-func writeSSENotification(w http.ResponseWriter, flusher http.Flusher, method string, params map[string]any) error {
-	payload, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"method":  method,
-		"params":  params,
-	})
-	if err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(w, "event: message\ndata: %s\n\n", payload); err != nil {
-		return err
-	}
-	flusher.Flush()
-	return nil
 }
