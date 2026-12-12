@@ -282,110 +282,140 @@ func newSchemaCommand(opts Options) *cobra.Command {
 	return command
 }
 
+type planCommandFlags struct {
+	stateDir string
+	outPath  string
+	bindings []varBinding
+}
+
 func newPlanCommand(opts Options) *cobra.Command {
-	stateDir := ".sofa"
-	var outPath string
-	var bindings []varBinding
+	flags := &planCommandFlags{stateDir: ".sofa"}
 	command := &cobra.Command{
 		Use:   "plan",
 		Short: "Create an immutable workflow plan and optional .sofaplan archive",
 		Args:  usageArgs(cobra.NoArgs),
 		RunE: func(command *cobra.Command, _ []string) error {
-			ctx := command.Context()
-			resolvedStateDir, err := resolvePathFromWorkingDir(stateDir, opts.WorkingDir)
-			if err != nil {
-				return err
-			}
-			proj, err := project.OpenProject(resolvedStateDir)
-			if err != nil {
-				return err
-			}
-
-			lockFile, lockErr := harness.ReadLockFile(proj.StateDirectory)
-			if lockErr != nil {
-				if !errors.Is(lockErr, os.ErrNotExist) {
-					return lockErr
-				}
-				lockFile = harness.PluginLockFile{FormatVersion: harness.LockFormatVersion}
-			}
-
-			cliVars, err := buildCliFlagVariables(bindings, opts.WorkingDir, proj.ConfigDirectory)
-			if err != nil {
-				return err
-			}
-
-			loaded, diags, err := config.LoadDirectoryContext(ctx, proj.ConfigDirectory)
-			if err != nil {
-				return fmt.Errorf("load configuration %q: %w", proj.ConfigDirectory, err)
-			}
-			if diags.HasErrors() {
-				return diags
-			}
-
-			cfg := planner.NewSofaConfig(planner.ConfigArgs{
-				Context:                  ctx,
-				Directory:                proj.ConfigDirectory,
-				ModulesDirectory:         proj.ModulesDirectory,
-				BundlePath:               "config",
-				CliFlagAssignedVariables: cliVars,
-			})
-			if err := cfg.Init(loaded.Blocks); err != nil {
-				return err
-			}
-			if err := cfg.RunPlan(); err != nil {
-				return err
-			}
-			planned, err := cfg.ExportPlan(planner.ExportOptions{
-				PluginLock:        &lockFile,
-				RequirePluginLock: true,
-			})
-			if err != nil {
-				return err
-			}
-
-			displayText, err := plan.Display(planned)
-			if err != nil {
-				return fmt.Errorf("display plan: %w", err)
-			}
-			if _, err := io.WriteString(command.OutOrStdout(), displayText); err != nil {
-				return fmt.Errorf("write plan output: %w", err)
-			}
-
-			if strings.TrimSpace(outPath) != "" {
-				resolvedOut, err := resolvePathFromWorkingDir(outPath, opts.WorkingDir)
-				if err != nil {
-					return err
-				}
-				var rootSourceDir string
-				if src := filepath.FromSlash(proj.State.Configuration.Source); filepath.IsAbs(src) {
-					if info, statErr := os.Stat(src); statErr == nil && info.IsDir() {
-						rootSourceDir = src
-					}
-				}
-				if err := plan.SaveArchive(resolvedOut, planned, plan.ArchiveSource{
-					ConfigDir:     proj.ConfigDirectory,
-					ModulesDir:    proj.ModulesDirectory,
-					RootSourceDir: rootSourceDir,
-					PluginLock:    &lockFile,
-				}); err != nil {
-					return fmt.Errorf("save plan archive %q: %w", resolvedOut, err)
-				}
-				if plan.ContainsSensitiveValues(planned) {
-					_, _ = fmt.Fprintf(
-						command.ErrOrStderr(),
-						"warning: plan archive %q is unencrypted and contains sensitive values\n",
-						resolvedOut,
-					)
-				}
-			}
-			return nil
+			return runPlanCommand(command, opts, flags)
 		},
 	}
-	command.Flags().StringVar(&stateDir, "state-dir", stateDir, "path to the sofa state directory")
-	command.Flags().StringVar(&outPath, "out", "", "write self-contained .sofaplan archive to path")
-	command.Flags().Var(&orderedVarFlag{kind: varBindingLiteral, bindings: &bindings}, "var", "set a sofa input variable (name=value)")
-	command.Flags().Var(&orderedVarFlag{kind: varBindingFile, bindings: &bindings}, "var-file", "load sofa input variables from a file")
+	command.Flags().StringVar(&flags.stateDir, "state-dir", flags.stateDir, "path to the sofa state directory")
+	command.Flags().StringVar(&flags.outPath, "out", "", "write self-contained .sofaplan archive to path")
+	command.Flags().Var(&orderedVarFlag{kind: varBindingLiteral, bindings: &flags.bindings}, "var", "set a sofa input variable (name=value)")
+	command.Flags().Var(&orderedVarFlag{kind: varBindingFile, bindings: &flags.bindings}, "var-file", "load sofa input variables from a file")
 	return command
+}
+
+func runPlanCommand(command *cobra.Command, opts Options, flags *planCommandFlags) error {
+	resolvedStateDir, err := resolvePathFromWorkingDir(flags.stateDir, opts.WorkingDir)
+	if err != nil {
+		return err
+	}
+	proj, planned, lockFile, err := loadPlannedConfig(command.Context(), resolvedStateDir, flags.bindings, opts.WorkingDir)
+	if err != nil {
+		return err
+	}
+
+	displayText, err := plan.Display(planned)
+	if err != nil {
+		return fmt.Errorf("display plan: %w", err)
+	}
+	if _, err := io.WriteString(command.OutOrStdout(), displayText); err != nil {
+		return fmt.Errorf("write plan output: %w", err)
+	}
+	return writePlanArchive(command, planned, proj, lockFile, flags.outPath, opts.WorkingDir)
+}
+
+func loadPlannedConfig(
+	ctx context.Context,
+	stateDir string,
+	bindings []varBinding,
+	workingDir string,
+) (project.Project, *plan.Plan, harness.PluginLockFile, error) {
+	proj, err := project.OpenProject(stateDir)
+	if err != nil {
+		return project.Project{}, nil, harness.PluginLockFile{}, err
+	}
+
+	lockFile, lockErr := harness.ReadLockFile(proj.StateDirectory)
+	if lockErr != nil {
+		if !errors.Is(lockErr, os.ErrNotExist) {
+			return project.Project{}, nil, harness.PluginLockFile{}, lockErr
+		}
+		lockFile = harness.PluginLockFile{FormatVersion: harness.LockFormatVersion}
+	}
+
+	cliVars, err := buildCliFlagVariables(bindings, workingDir, proj.ConfigDirectory)
+	if err != nil {
+		return project.Project{}, nil, harness.PluginLockFile{}, err
+	}
+	loaded, diags, err := config.LoadDirectoryContext(ctx, proj.ConfigDirectory)
+	if err != nil {
+		return project.Project{}, nil, harness.PluginLockFile{}, fmt.Errorf("load configuration %q: %w", proj.ConfigDirectory, err)
+	}
+	if diags.HasErrors() {
+		return project.Project{}, nil, harness.PluginLockFile{}, diags
+	}
+
+	cfg := planner.NewSofaConfig(planner.ConfigArgs{
+		Context:                  ctx,
+		Directory:                proj.ConfigDirectory,
+		ModulesDirectory:         proj.ModulesDirectory,
+		BundlePath:               "config",
+		CliFlagAssignedVariables: cliVars,
+	})
+	if err := cfg.Init(loaded.Blocks); err != nil {
+		return project.Project{}, nil, harness.PluginLockFile{}, err
+	}
+	if err := cfg.RunPlan(); err != nil {
+		return project.Project{}, nil, harness.PluginLockFile{}, err
+	}
+	planned, err := cfg.ExportPlan(planner.ExportOptions{
+		PluginLock:        &lockFile,
+		RequirePluginLock: true,
+	})
+	if err != nil {
+		return project.Project{}, nil, harness.PluginLockFile{}, err
+	}
+	return proj, planned, lockFile, nil
+}
+
+func writePlanArchive(
+	command *cobra.Command,
+	planned *plan.Plan,
+	proj project.Project,
+	lockFile harness.PluginLockFile,
+	rawOutPath string,
+	workingDir string,
+) error {
+	if strings.TrimSpace(rawOutPath) == "" {
+		return nil
+	}
+	resolvedOut, err := resolvePathFromWorkingDir(rawOutPath, workingDir)
+	if err != nil {
+		return err
+	}
+	var rootSourceDir string
+	if src := filepath.FromSlash(proj.State.Configuration.Source); filepath.IsAbs(src) {
+		if info, statErr := os.Stat(src); statErr == nil && info.IsDir() {
+			rootSourceDir = src
+		}
+	}
+	if err := plan.SaveArchive(resolvedOut, planned, plan.ArchiveSource{
+		ConfigDir:     proj.ConfigDirectory,
+		ModulesDir:    proj.ModulesDirectory,
+		RootSourceDir: rootSourceDir,
+		PluginLock:    &lockFile,
+	}); err != nil {
+		return fmt.Errorf("save plan archive %q: %w", resolvedOut, err)
+	}
+	if plan.ContainsSensitiveValues(planned) {
+		_, _ = fmt.Fprintf(
+			command.ErrOrStderr(),
+			"warning: plan archive %q is unencrypted and contains sensitive values\n",
+			resolvedOut,
+		)
+	}
+	return nil
 }
 
 type varBindingKind uint8

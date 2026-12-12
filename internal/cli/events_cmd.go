@@ -339,65 +339,110 @@ func (c *eventStreamClient) consume(
 			return err
 		}
 		if !pollOnly {
-			stop, next, err := c.streamOnce(ctx, name, args, cursor, handlers)
-			// Adopt the cursor the transport reached before any decision: it is the last event the
-			// handler actually saw, and dropping it would replay delivered events or skip the ones
-			// queued during the disconnect.
-			if next != "" {
-				cursor = next
+			done, fallback, err := c.consumeStreamAttempt(ctx, name, args, &cursor, handlers)
+			if err != nil {
+				return err
 			}
-			if err == nil {
-				if stop {
-					return nil
-				}
-				// The stream closed cleanly. Reconnect from the last cursor so events published in
-				// the disconnect window are replayed exactly once.
-				if !sleepContext(ctx, 25*time.Millisecond) {
-					return ctx.Err()
-				}
+			if done {
+				return nil
+			}
+			if !fallback {
 				continue
 			}
-			var handlerFailure *handlerError
-			if errors.As(err, &handlerFailure) {
-				return handlerFailure.err
-			}
-			var refusal *eventProtocolError
-			if errors.As(err, &refusal) && refusal.Fatal {
-				// A malformed cursor or a mismatched MCP header fails identically on every retry, so
-				// report it instead of looping or silently degrading to polling.
-				return refusal
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			// The stream is unavailable or refused for a recoverable reason: keep the same cursor and
-			// finish the subscription on events/poll.
 			pollOnly = true
 		}
-		stop, next, hasMore, err := c.pollOnce(ctx, name, args, cursor, handlers)
-		if next != "" {
-			cursor = next
-		}
+		done, more, err := c.consumePollAttempt(ctx, name, args, &cursor, handlers)
 		if err != nil {
-			var handlerFailure *handlerError
-			if errors.As(err, &handlerFailure) {
-				return handlerFailure.err
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
 			return err
 		}
-		if stop {
+		if done {
 			return nil
 		}
-		if hasMore {
+		if more {
 			continue
 		}
 		if !sleepContext(ctx, pollInterval) {
 			return ctx.Err()
 		}
 	}
+}
+
+// consumeStreamAttempt returns done=true when the subscription settled. fallback=true means the
+// stream is unavailable for a recoverable reason and the same cursor must continue on events/poll.
+func (c *eventStreamClient) consumeStreamAttempt(
+	ctx context.Context,
+	name string,
+	args map[string]any,
+	cursor *string,
+	handlers eventHandlers,
+) (done bool, fallback bool, err error) {
+	stop, next, streamErr := c.streamOnce(ctx, name, args, *cursor, handlers)
+	// Adopt the cursor the transport reached before any decision: it is the last event the handler
+	// actually saw, and dropping it would replay delivered events or skip the ones queued during
+	// the disconnect.
+	if next != "" {
+		*cursor = next
+	}
+	if streamErr == nil {
+		if stop {
+			return true, false, nil
+		}
+		// The stream closed cleanly. Reconnect from the last cursor so events published in the
+		// disconnect window are replayed exactly once.
+		if !sleepContext(ctx, 25*time.Millisecond) {
+			return true, false, ctx.Err()
+		}
+		return false, false, nil
+	}
+	if terminal, fallback := classifyEventStreamError(ctx, streamErr); !fallback {
+		return true, false, terminal
+	}
+	return false, true, nil
+}
+
+func (c *eventStreamClient) consumePollAttempt(
+	ctx context.Context,
+	name string,
+	args map[string]any,
+	cursor *string,
+	handlers eventHandlers,
+) (done bool, more bool, err error) {
+	stop, next, hasMore, pollErr := c.pollOnce(ctx, name, args, *cursor, handlers)
+	if next != "" {
+		*cursor = next
+	}
+	if pollErr != nil {
+		return false, false, classifyEventPollError(ctx, pollErr)
+	}
+	return stop, hasMore, nil
+}
+
+func classifyEventStreamError(ctx context.Context, err error) (terminal error, fallback bool) {
+	var handlerFailure *handlerError
+	if errors.As(err, &handlerFailure) {
+		return handlerFailure.err, false
+	}
+	var refusal *eventProtocolError
+	if errors.As(err, &refusal) && refusal.Fatal {
+		// A malformed cursor or a mismatched MCP header fails identically on every retry, so report
+		// it instead of looping or silently degrading to polling.
+		return refusal, false
+	}
+	if ctx.Err() != nil {
+		return ctx.Err(), false
+	}
+	return nil, true
+}
+
+func classifyEventPollError(ctx context.Context, err error) error {
+	var handlerFailure *handlerError
+	if errors.As(err, &handlerFailure) {
+		return handlerFailure.err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 func (c *eventStreamClient) streamOnce(
@@ -433,79 +478,15 @@ func (c *eventStreamClient) streamOnce(
 		if payload == "" {
 			continue
 		}
-		var frame struct {
-			Method string          `json:"method"`
-			Params json.RawMessage `json:"params"`
-			Result json.RawMessage `json:"result"`
+		stop, updated, err := applyEventStreamPayload(payload, next, handlers)
+		if updated != "" {
+			next = updated
 		}
-		if err := json.Unmarshal([]byte(payload), &frame); err != nil {
-			continue
+		if err != nil {
+			return false, next, err
 		}
-		switch frame.Method {
-		case "notifications/events/event":
-			var occurrence eventOccurrence
-			if err := json.Unmarshal(frame.Params, &occurrence); err != nil {
-				continue
-			}
-			if occurrence.Cursor != "" {
-				next = occurrence.Cursor
-			}
-			if handlers.onEvent != nil {
-				stop, hErr := handlers.onEvent(occurrence)
-				if hErr != nil {
-					return false, next, wrapHandlerError(hErr)
-				}
-				if stop {
-					return true, next, nil
-				}
-			}
-		case "notifications/events/active", "notifications/events/heartbeat":
-			var progress struct {
-				Cursor    string `json:"cursor"`
-				Truncated bool   `json:"truncated"`
-			}
-			if err := json.Unmarshal(frame.Params, &progress); err != nil {
-				continue
-			}
-			if progress.Cursor != "" {
-				next = progress.Cursor
-			}
-			// The active frame only announces the resumed position, so it is not a reconciliation
-			// trigger by itself; a heartbeat or a truncation notice is (blueprint step 3).
-			isHeartbeat := frame.Method == "notifications/events/heartbeat"
-			if !isHeartbeat && !progress.Truncated {
-				continue
-			}
-			stop, hErr := handleProgress(handlers, next, progress.Truncated)
-			if hErr != nil {
-				return false, next, wrapHandlerError(hErr)
-			}
-			if stop {
-				return true, next, nil
-			}
-		default:
-			if len(frame.Result) == 0 {
-				continue
-			}
-			var final struct {
-				Cursor    string `json:"cursor"`
-				Truncated bool   `json:"truncated"`
-			}
-			if err := json.Unmarshal(frame.Result, &final); err != nil {
-				continue
-			}
-			if final.Cursor != "" {
-				next = final.Cursor
-			}
-			if final.Truncated {
-				stop, hErr := handleProgress(handlers, next, true)
-				if hErr != nil {
-					return false, next, wrapHandlerError(hErr)
-				}
-				if stop {
-					return true, next, nil
-				}
-			}
+		if stop {
+			return true, next, nil
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -515,6 +496,97 @@ func (c *eventStreamClient) streamOnce(
 		return false, next, err
 	}
 	return false, next, nil
+}
+
+type eventStreamFrame struct {
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
+	Result json.RawMessage `json:"result"`
+}
+
+func applyEventStreamPayload(payload, next string, handlers eventHandlers) (bool, string, error) {
+	var frame eventStreamFrame
+	if !decodeEventStreamJSON([]byte(payload), &frame) {
+		return false, next, nil
+	}
+	switch frame.Method {
+	case "notifications/events/event":
+		return applyEventNotification(frame.Params, next, handlers)
+	case "notifications/events/active", "notifications/events/heartbeat":
+		return applyEventProgress(frame.Method, frame.Params, next, handlers)
+	default:
+		return applyEventFinal(frame.Result, next, handlers)
+	}
+}
+
+func applyEventNotification(params json.RawMessage, next string, handlers eventHandlers) (bool, string, error) {
+	var occurrence eventOccurrence
+	if !decodeEventStreamJSON(params, &occurrence) {
+		return false, next, nil
+	}
+	if occurrence.Cursor != "" {
+		next = occurrence.Cursor
+	}
+	if handlers.onEvent == nil {
+		return false, next, nil
+	}
+	stop, err := handlers.onEvent(occurrence)
+	if err != nil {
+		return false, next, wrapHandlerError(err)
+	}
+	return stop, next, nil
+}
+
+func applyEventProgress(method string, params json.RawMessage, next string, handlers eventHandlers) (bool, string, error) {
+	var progress struct {
+		Cursor    string `json:"cursor"`
+		Truncated bool   `json:"truncated"`
+	}
+	if !decodeEventStreamJSON(params, &progress) {
+		return false, next, nil
+	}
+	if progress.Cursor != "" {
+		next = progress.Cursor
+	}
+	// The active frame only announces the resumed position, so it is not a reconciliation trigger
+	// by itself; a heartbeat or a truncation notice is (blueprint step 3).
+	isHeartbeat := method == "notifications/events/heartbeat"
+	if !isHeartbeat && !progress.Truncated {
+		return false, next, nil
+	}
+	stop, err := handleProgress(handlers, next, progress.Truncated)
+	if err != nil {
+		return false, next, wrapHandlerError(err)
+	}
+	return stop, next, nil
+}
+
+func applyEventFinal(result json.RawMessage, next string, handlers eventHandlers) (bool, string, error) {
+	if len(result) == 0 {
+		return false, next, nil
+	}
+	var final struct {
+		Cursor    string `json:"cursor"`
+		Truncated bool   `json:"truncated"`
+	}
+	if !decodeEventStreamJSON(result, &final) {
+		return false, next, nil
+	}
+	if final.Cursor != "" {
+		next = final.Cursor
+	}
+	if !final.Truncated {
+		return false, next, nil
+	}
+	stop, err := handleProgress(handlers, next, true)
+	if err != nil {
+		return false, next, wrapHandlerError(err)
+	}
+	return stop, next, nil
+}
+
+func decodeEventStreamJSON(data []byte, out any) bool {
+	return json.Unmarshal(data, out) == nil
 }
 
 func handleProgress(handlers eventHandlers, cursor string, truncated bool) (bool, error) {
@@ -682,12 +754,9 @@ func runRunsWait(
 	timeout time.Duration,
 	ignoreWaitingHuman bool,
 ) error {
-	output = strings.ToLower(strings.TrimSpace(output))
-	if output == "" {
-		output = "json"
-	}
-	if output != "json" && output != "outputs" {
-		return &usageError{err: fmt.Errorf("invalid --output %q (expected json or outputs)", output)}
+	output, err := normalizeRunWaitOutput(output)
+	if err != nil {
+		return err
 	}
 
 	client, err := newAPIClient(cf, opts)
@@ -705,15 +774,7 @@ func runRunsWait(
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	timeoutErr := func(err error) error {
-		if err == nil {
-			return nil
-		}
-		if timeout > 0 && (errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
-			return &timeoutError{err: fmt.Errorf("timed out after %s waiting for run %s", timeout, runID)}
-		}
-		return err
-	}
+	timeoutErr := newRunWaitTimeoutError(ctx, timeout, runID)
 
 	events := newEventStreamClient(client)
 	// A human intervention is announced twice - by the pending decision card and by the run status
@@ -744,95 +805,142 @@ func runRunsWait(
 		return settleRunWait(command.OutOrStdout(), output, runID, detail, false)
 	}
 
-	var terminal *server.RunDetailResponse
-	// deleted marks a run that was removed while waiting: the blueprint prints a compact
-	// {run_id,status} object for it instead of a full (all-zero) RunDetailResponse.
-	deleted := false
-	// observed holds the status reported by the settling event, used when the final read races with
-	// a projection that has not caught up yet.
-	var observed run.RunStatus
-
-	// checkSnapshot re-reads the run with no-cache: a mid-wait 404 means DeleteRun removed it, and a
-	// terminal or WAITING_HUMAN status settles the wait even when the settling event was lost.
-	checkSnapshot := func() (bool, error) {
-		current, err := fetchRunSnapshot(ctx, client, runID, reveal)
-		if err != nil {
-			if isAPINotFound(err) {
-				deleted = true
-				return true, nil
-			}
-			return false, err
-		}
-		if isTerminalRunStatus(current.Status) {
-			terminal = current
-			return true, nil
-		}
-		if current.Status == run.RunStatusWaitingHuman && !ignoreWaitingHuman {
-			terminal = current
-			return true, nil
-		}
-		return false, nil
+	tracker := &runWaitTracker{
+		ctx:                ctx,
+		client:             client,
+		runID:              runID,
+		reveal:             reveal,
+		ignoreWaitingHuman: ignoreWaitingHuman,
 	}
-
 	err = events.consume(ctx, subscriptionName, subscription, tail, eventHandlers{
-		onEvent: func(occurrence eventOccurrence) (bool, error) {
-			if occurrence.Name == eventDecisionRequested {
-				if ignoreWaitingHuman {
-					return false, nil
-				}
-				// The card is pending, but RunActor may not have published the status flip yet, so the
-				// run's own projection decides whether this is a human intervention to report.
-				return checkSnapshot()
-			}
-			var data struct {
-				Status run.RunStatus `json:"status"`
-			}
-			if json.Unmarshal(occurrence.Data, &data) != nil {
-				//nolint:nilerr // a malformed event payload cannot settle the wait and is ignored.
-				return false, nil
-			}
-			if !isTerminalRunStatus(data.Status) && data.Status != run.RunStatusWaitingHuman {
-				return false, nil
-			}
-			if data.Status == run.RunStatusWaitingHuman && ignoreWaitingHuman {
-				return false, nil
-			}
-			// The event settles the wait; the single final read below completes Outputs. Reading the
-			// snapshot here would issue a second GET and could not report a deadline as 124.
-			observed = data.Status
-			return true, nil
-		},
-		onProgress: func(string, bool) (bool, error) {
-			// A heartbeat or a truncation notice is a cheap excuse to re-read the run: it turns a
-			// missed terminal event into a bounded delay rather than an indefinite wait.
-			return checkSnapshot()
-		},
+		onEvent:    tracker.onEvent,
+		onProgress: tracker.onProgress,
 	})
 	if err != nil {
 		return timeoutErr(err)
 	}
-	if terminal == nil && !deleted {
-		if observed == "" {
-			return timeoutErr(context.DeadlineExceeded)
-		}
-		// Exactly one final no-cache read after the settling event, so Outputs are the settled ones.
-		final, readErr := fetchRunSnapshot(ctx, client, runID, reveal)
-		switch {
-		case readErr == nil:
-			if !isTerminalRunStatus(final.Status) {
-				// The projection has not caught up with the event that already settled the run; the
-				// event status is authoritative and no outputs exist to print yet.
-				final.Status = observed
-			}
-			terminal = final
-		case isAPINotFound(readErr):
-			deleted = true
-		default:
-			// A deadline here is still a wait timeout, not a generic failure: report it as 124.
-			return timeoutErr(readErr)
-		}
+	terminal, deleted, err := tracker.finalize()
+	if err != nil {
+		return timeoutErr(err)
 	}
 	return settleRunWait(command.OutOrStdout(), output, runID, terminal, deleted)
+}
+
+func normalizeRunWaitOutput(output string) (string, error) {
+	output = strings.ToLower(strings.TrimSpace(output))
+	if output == "" {
+		return "json", nil
+	}
+	if output != "json" && output != "outputs" {
+		return "", &usageError{err: fmt.Errorf("invalid --output %q (expected json or outputs)", output)}
+	}
+	return output, nil
+}
+
+func newRunWaitTimeoutError(ctx context.Context, timeout time.Duration, runID string) func(error) error {
+	return func(err error) error {
+		if err == nil {
+			return nil
+		}
+		if timeout > 0 && (errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+			return &timeoutError{err: fmt.Errorf("timed out after %s waiting for run %s", timeout, runID)}
+		}
+		return err
+	}
+}
+
+type runWaitTracker struct {
+	ctx                context.Context
+	client             *apiClient
+	runID              string
+	reveal             bool
+	ignoreWaitingHuman bool
+	// terminal holds the settled snapshot; deleted marks a run removed while waiting.
+	terminal *server.RunDetailResponse
+	deleted  bool
+	// observed holds the status reported by the settling event, used when the final read races with
+	// a projection that has not caught up yet.
+	observed run.RunStatus
+}
+
+// checkSnapshot re-reads the run with no-cache: a mid-wait 404 means DeleteRun removed it, and a
+// terminal or WAITING_HUMAN status settles the wait even when the settling event was lost.
+func (t *runWaitTracker) checkSnapshot() (bool, error) {
+	current, err := fetchRunSnapshot(t.ctx, t.client, t.runID, t.reveal)
+	if err != nil {
+		if isAPINotFound(err) {
+			t.deleted = true
+			return true, nil
+		}
+		return false, err
+	}
+	if isTerminalRunStatus(current.Status) {
+		t.terminal = current
+		return true, nil
+	}
+	if current.Status == run.RunStatusWaitingHuman && !t.ignoreWaitingHuman {
+		t.terminal = current
+		return true, nil
+	}
+	return false, nil
+}
+
+func (t *runWaitTracker) onEvent(occurrence eventOccurrence) (bool, error) {
+	if occurrence.Name == eventDecisionRequested {
+		if t.ignoreWaitingHuman {
+			return false, nil
+		}
+		// The card is pending, but RunActor may not have published the status flip yet, so the run's
+		// own projection decides whether this is a human intervention to report.
+		return t.checkSnapshot()
+	}
+	var data struct {
+		Status run.RunStatus `json:"status"`
+	}
+	if json.Unmarshal(occurrence.Data, &data) != nil {
+		//nolint:nilerr // a malformed event payload cannot settle the wait and is ignored.
+		return false, nil
+	}
+	if !isTerminalRunStatus(data.Status) && data.Status != run.RunStatusWaitingHuman {
+		return false, nil
+	}
+	if data.Status == run.RunStatusWaitingHuman && t.ignoreWaitingHuman {
+		return false, nil
+	}
+	// The event settles the wait; the single final read below completes Outputs. Reading the
+	// snapshot here would issue a second GET and could not report a deadline as 124.
+	t.observed = data.Status
+	return true, nil
+}
+
+func (t *runWaitTracker) onProgress(string, bool) (bool, error) {
+	// A heartbeat or a truncation notice is a cheap excuse to re-read the run: it turns a missed
+	// terminal event into a bounded delay rather than an indefinite wait.
+	return t.checkSnapshot()
+}
+
+func (t *runWaitTracker) finalize() (*server.RunDetailResponse, bool, error) {
+	if t.terminal != nil || t.deleted {
+		return t.terminal, t.deleted, nil
+	}
+	if t.observed == "" {
+		return nil, false, context.DeadlineExceeded
+	}
+	// Exactly one final no-cache read after the settling event, so Outputs are the settled ones.
+	final, readErr := fetchRunSnapshot(t.ctx, t.client, t.runID, t.reveal)
+	switch {
+	case readErr == nil:
+		if !isTerminalRunStatus(final.Status) {
+			// The projection has not caught up with the event that already settled the run; the
+			// event status is authoritative and no outputs exist to print yet.
+			final.Status = t.observed
+		}
+		return final, false, nil
+	case isAPINotFound(readErr):
+		return nil, true, nil
+	default:
+		return nil, false, readErr
+	}
 }
 
 // deletedRunWaitResult is the compact document for a run removed while waiting. A synthetic result

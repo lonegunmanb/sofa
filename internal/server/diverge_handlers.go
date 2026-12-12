@@ -335,18 +335,7 @@ func (s *Server) projectNodeHCL(ctx context.Context, runID, nodeAddr string) (*r
 	if !ok {
 		return nil, newNodeHCLFailure(errNodeHCLNodeMissing, "node %q is not part of the compiled plan", canon)
 	}
-	kind := planEditableKind(planned.Kind, canon)
-	shortName := planShortName(canon)
-	var dynamicItem *workerspec.NamedWorkerItem
-	if parent := strings.TrimSpace(summary.ParentDynamicAddr); parent != "" {
-		// An expanded shard is exported from its own declaration, so the editor shows the shard the
-		// operator selected instead of the whole fan-out block.
-		kind = "dynamic_worker"
-		shortName = planShortName(parent)
-		if item, itemOK := dynamicWorkerItem(scope, parents, planned, dynamicInstanceKey(canon)); itemOK {
-			dynamicItem = &item
-		}
-	}
+	kind, shortName, dynamicItem := resolveNodeHCLExportTarget(scope, parents, planned, canon, summary.ParentDynamicAddr)
 	if kind != "worker" && kind != "dynamic_worker" && kind != "merge" {
 		return nil, newNodeHCLFailure(errNodeHCLNotEditable, "node %q has kind %q and no editable HCL", canon, planned.Kind)
 	}
@@ -392,6 +381,28 @@ func (s *Server) projectNodeHCL(ctx context.Context, runID, nodeAddr string) (*r
 		BaseSHA:          strings.TrimSpace(summary.BaseSHA),
 		AvailableSymbols: exported.Symbols,
 	}, nil
+}
+
+func resolveNodeHCLExportTarget(
+	scope *plan.Plan,
+	parents []*plan.Plan,
+	planned plan.NodeSpec,
+	canon, parentDynamicAddr string,
+) (kind, shortName string, dynamicItem *workerspec.NamedWorkerItem) {
+	kind = planEditableKind(planned.Kind, canon)
+	shortName = planShortName(canon)
+	parent := strings.TrimSpace(parentDynamicAddr)
+	if parent == "" {
+		return kind, shortName, nil
+	}
+	// An expanded shard is exported from its own declaration, so the editor shows the shard the
+	// operator selected instead of the whole fan-out block.
+	kind = "dynamic_worker"
+	shortName = planShortName(parent)
+	if item, ok := dynamicWorkerItem(scope, parents, planned, dynamicInstanceKey(canon)); ok {
+		dynamicItem = &item
+	}
+	return kind, shortName, dynamicItem
 }
 
 // handleNodeHCL serves GET /api/v1/runs/{run_id}/nodes/{node_id}/hcl.
@@ -483,15 +494,97 @@ func (s *Server) handleDivergeRun(w http.ResponseWriter, r *http.Request) {
 // by the REST handler and the MCP `sofa_diverge_node` tool, so every admission guard, overlay preflight
 // and credential probe can never diverge between the two surfaces.
 func (s *Server) DivergeNode(ctx context.Context, in DivergeInput) (*run.DivergeRunResponse, *apiError) {
-	if s.cfg.Backend == nil || s.cfg.BlobStore == nil {
-		return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: errorPayload("server backend or blob store unavailable")}
-	}
 	runID := strings.TrimSpace(in.RunID)
 	nodeAddr := strings.TrimSpace(in.NodeAddr)
 	body := in.Body
 	caller := in.Caller.Normalize()
 	mcpCaller := caller.EffectiveKind() == session.CallerKindMCP
+	target, apiErr := s.loadDivergeTarget(ctx, in, runID, nodeAddr, mcpCaller)
+	if apiErr != nil {
+		return nil, apiErr
+	}
+	base, apiErr := s.resolveDivergeBase(ctx, in, target)
+	if apiErr != nil {
+		return nil, apiErr
+	}
+	overlaySet, preflight, apiErr := s.preflightDivergeRequest(target, body, base.overrideMode)
+	if apiErr != nil {
+		return nil, apiErr
+	}
 
+	// Guard 5: credentials. Only the target namespace, the global tier and this request's explicit
+	// Envs/Secrets may satisfy a required key: the source Run's override and secret scope is never
+	// copied, so a diverged Run cannot inherit a temporary credential.
+	targetNS, newRunID, credErr := s.resolveDivergeCredentials(ctx, target.state, body, preflight)
+	if credErr != nil {
+		return nil, credErr
+	}
+
+	// Configuration precondition, checked only after every request guard: an unconfigured anchorer is
+	// a server-side problem, so it must never mask a 404/409/422/403 that describes the request.
+	if s.cfg.BranchAnchorer == nil {
+		return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: errorPayload("branch anchoring is not configured on this server")}
+	}
+
+	sensitiveValues := append(sortedMapValues(body.Envs), sortedMapValues(body.Secrets)...)
+	clone, cloneErr := s.cloneDivergeRun(ctx, divergeCloneInput{
+		source:       target.state,
+		newRunID:     newRunID,
+		namespace:    targetNS,
+		targetAddr:   target.targetAddr,
+		resetSet:     overlaySet.resetSet,
+		overlays:     overlaySet.overlays,
+		merged:       preflight.merged,
+		baseMode:     base.baseMode,
+		overrideMode: base.overrideMode,
+		workHeadSHA:  base.workHeadSHA,
+		envs:         body.Envs,
+		secrets:      body.Secrets,
+		sensitive:    sensitiveValues,
+		caller:       caller,
+		lineageDepth: in.NextLineageDepth,
+	})
+	if cloneErr != nil {
+		return nil, &apiError{Status: http.StatusBadRequest, Payload: errorPayload(redactText(cloneErr.Error(), sensitiveValues))}
+	}
+	return &run.DivergeRunResponse{
+		RunID:            clone.runID,
+		ParentRunID:      runID,
+		DivergedFromNode: target.targetAddr,
+		BaseMode:         base.baseMode,
+		Namespace:        targetNS,
+		Status:           clone.status,
+	}, nil
+}
+
+type divergeTarget struct {
+	state      *run.GetRunStateResp
+	summary    *run.NodeRunSummary
+	targetAddr string
+	plan       *plan.Plan
+	targetKind string
+}
+
+type divergeBaseTarget struct {
+	baseMode     string
+	overrideMode diverge.OverrideMode
+	workHeadSHA  string
+}
+
+type divergeOverlaySet struct {
+	resetSet map[string]struct{}
+	overlays map[string]string
+}
+
+func (s *Server) loadDivergeTarget(
+	ctx context.Context,
+	in DivergeInput,
+	runID, nodeAddr string,
+	mcpCaller bool,
+) (*divergeTarget, *apiError) {
+	if s.cfg.Backend == nil || s.cfg.BlobStore == nil {
+		return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: errorPayload("server backend or blob store unavailable")}
+	}
 	state, err := s.cfg.Backend.GetRunState(ctx, runID)
 	if err != nil {
 		return nil, runBackendAPIError(err)
@@ -510,7 +603,6 @@ func (s *Server) DivergeNode(ctx context.Context, in DivergeInput) (*run.Diverge
 	if targetAddr == "" {
 		targetAddr = strings.TrimSpace(summary.Address)
 	}
-
 	loaded, err := s.loadPlanArchive(ctx, state)
 	if err != nil {
 		return nil, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(redactText(err.Error(), nil))}
@@ -525,67 +617,101 @@ func (s *Server) DivergeNode(ctx context.Context, in DivergeInput) (*run.Diverge
 		return nil, &apiError{Status: http.StatusUnprocessableEntity,
 			Payload: errorPayload(fmt.Sprintf("node %q has kind %q and cannot be diverged", targetAddr, targetNode.Kind))}
 	}
+	return &divergeTarget{state: state, summary: summary, targetAddr: targetAddr, plan: loaded.Plan, targetKind: targetKind}, nil
+}
 
+func (s *Server) resolveDivergeBase(ctx context.Context, in DivergeInput, target *divergeTarget) (*divergeBaseTarget, *apiError) {
 	// Guard 1: every transitive upstream must have succeeded, or the clone would seed a broken DAG.
-	upstream := transitiveUpstream(loaded.Plan, targetAddr)
-	if unfinished := unfinishedUpstreamNodes(state, upstream); len(unfinished) > 0 {
+	upstream := transitiveUpstream(target.plan, target.targetAddr)
+	if unfinished := unfinishedUpstreamNodes(target.state, upstream); len(unfinished) > 0 {
 		return nil, &apiError{Status: http.StatusConflict, Payload: errorPayload(fmt.Sprintf(
-			"cannot diverge %q: upstream node(s) %s have not succeeded", targetAddr, strings.Join(unfinished, ", ")))}
+			"cannot diverge %q: upstream node(s) %s have not succeeded", target.targetAddr, strings.Join(unfinished, ", ")))}
 	}
-	baseMode, baseErr := parseDivergeBaseMode(body.BaseMode)
+	baseMode, baseErr := parseDivergeBaseMode(in.Body.BaseMode)
 	if baseErr != nil {
 		return nil, &apiError{Status: http.StatusUnprocessableEntity, Payload: errorPayload(baseErr.Error())}
 	}
-	overrideMode, modeErr := parseDivergeOverrideMode(body.OverrideMode)
+	overrideMode, modeErr := parseDivergeOverrideMode(in.Body.OverrideMode)
 	if modeErr != nil {
 		return nil, &apiError{Status: http.StatusUnprocessableEntity, Payload: errorPayload(modeErr.Error())}
 	}
 	var targetNodeState *actornode.GetNodeStateResp
-	if ns, nsErr := s.cfg.Backend.GetNodeState(ctx, runID, targetAddr); nsErr == nil {
+	if ns, nsErr := s.cfg.Backend.GetNodeState(ctx, strings.TrimSpace(in.RunID), target.targetAddr); nsErr == nil {
 		targetNodeState = ns
 	}
-	workHeadSHA, hasWorkHead := divergeWorkHead(summary, targetNodeState)
+	workHeadSHA, hasWorkHead := divergeWorkHead(target.summary, targetNodeState)
 	if baseMode == run.DivergeBaseModeWorkHead && !hasWorkHead {
 		return nil, &apiError{Status: http.StatusConflict, Payload: errorPayload(fmt.Sprintf(
-			"cannot diverge %q from work_head: the node has not committed any work", targetAddr))}
+			"cannot diverge %q from work_head: the node has not committed any work", target.targetAddr))}
 	}
+	return &divergeBaseTarget{baseMode: baseMode, overrideMode: overrideMode, workHeadSHA: workHeadSHA}, nil
+}
 
+func (s *Server) preflightDivergeRequest(
+	target *divergeTarget,
+	body run.DivergeRunRequest,
+	overrideMode diverge.OverrideMode,
+) (*divergeOverlaySet, *divergePreflight, *apiError) {
 	// Guard 2: resolve the overlays of the diverged reset subgraph only.
-	resetSet := resolveResetSet(loaded.Plan, state, targetAddr)
-	overlays, overrideErr := collectDivergeOverlays(&body, targetAddr, resetSet)
+	resetSet := resolveResetSet(target.plan, target.state, target.targetAddr)
+	overlays, overrideErr := collectDivergeOverlays(&body, target.targetAddr, resetSet)
 	if overrideErr != nil {
-		return nil, &apiError{Status: http.StatusUnprocessableEntity, Payload: errorPayload(overrideErr.Error())}
+		return nil, nil, &apiError{Status: http.StatusUnprocessableEntity, Payload: errorPayload(overrideErr.Error())}
 	}
-
-	// Guard 3: preflight every overlay against the immutable origin source; the merger itself
-	// refuses a retarget of upstream / terminate_tool_id / artifact.
-	preflight, pfErr := s.preflightDivergeOverlays(loaded.Plan, resetSet, overlays, overrideMode)
+	// Guard 3: preflight every overlay against the immutable origin source; the merger itself refuses
+	// a retarget of upstream / terminate_tool_id / artifact.
+	preflight, pfErr := s.preflightDivergeOverlays(target.plan, resetSet, overlays, overrideMode)
 	if pfErr != nil {
 		var diagErr *divergeDiagnosticsError
 		if errors.As(pfErr, &diagErr) {
-			return nil, &apiError{Status: http.StatusUnprocessableEntity, Payload: map[string]any{
+			return nil, nil, &apiError{Status: http.StatusUnprocessableEntity, Payload: map[string]any{
 				"error":       diagErr.Error(),
 				"diagnostics": diagErr.Diagnostics,
 			}}
 		}
-		return nil, &apiError{Status: http.StatusUnprocessableEntity, Payload: errorPayload(redactText(pfErr.Error(), nil))}
+		return nil, nil, &apiError{Status: http.StatusUnprocessableEntity, Payload: errorPayload(redactText(pfErr.Error(), nil))}
 	}
-
-	// Guard 4: an override may not smuggle in host execution the control plane has not accepted.
-	// This is deliberately 403 (not the 422 handleForkRun uses) because the request is well formed
-	// and the operator is simply not allowed to run on the host here.
+	// Guard 4: an override may not smuggle in host execution the control plane has not accepted. This
+	// is deliberately 403 because the request is well formed but host execution is not allowed here.
 	if preflight.hasHostSandbox && !s.hostSandboxAllowed() {
-		return nil, &apiError{Status: http.StatusForbidden, Payload: errorPayload(hostSandboxRejection)}
+		return nil, nil, &apiError{Status: http.StatusForbidden, Payload: errorPayload(hostSandboxRejection)}
 	}
+	return &divergeOverlaySet{resetSet: resetSet, overlays: overlays}, preflight, nil
+}
 
-	// Guard 5: credentials. Only the target namespace, the global tier and this request's explicit
-	// Envs/Secrets may satisfy a required key: the source Run's override and secret scope is never
-	// copied, so a diverged Run cannot inherit a temporary credential.
-	targetNS := config.NormalizeNamespace(body.Namespace)
+func (s *Server) resolveDivergeCredentials(
+	ctx context.Context,
+	state *run.GetRunStateResp,
+	body run.DivergeRunRequest,
+	preflight *divergePreflight,
+) (targetNS, newRunID string, apiErrOut *apiError) {
+	targetNS = config.NormalizeNamespace(body.Namespace)
 	if strings.TrimSpace(body.Namespace) == "" {
 		targetNS = config.NormalizeNamespace(state.Namespace)
 	}
-	newRunID := "run-" + uuid.NewString()
+	newRunID = "run-" + uuid.NewString()
+	pending := divergePendingKeys(preflight.requiredEnvKeys, body)
+	if len(pending) == 0 {
+		return targetNS, newRunID, nil
+	}
+	pf, err := s.cfg.Backend.PreflightCheck(ctx, &config.PreflightCheckReq{
+		Namespace:    targetNS,
+		RunID:        newRunID,
+		RequiredKeys: pending,
+	})
+	if err != nil {
+		return "", "", varsBackendAPIError(err)
+	}
+	if pf != nil && (!pf.OK || len(pf.MissingKeys) > 0) {
+		return "", "", &apiError{Status: http.StatusUnprocessableEntity, Payload: map[string]any{
+			"error":        "missing required environment variables or secrets",
+			"missing_keys": pf.MissingKeys,
+		}}
+	}
+	return targetNS, newRunID, nil
+}
+
+func divergePendingKeys(required []string, body run.DivergeRunRequest) []string {
 	provided := make(map[string]struct{}, len(body.Envs)+len(body.Secrets))
 	for name := range body.Envs {
 		provided[name] = struct{}{}
@@ -593,64 +719,13 @@ func (s *Server) DivergeNode(ctx context.Context, in DivergeInput) (*run.Diverge
 	for name := range body.Secrets {
 		provided[name] = struct{}{}
 	}
-	pending := make([]string, 0, len(preflight.requiredEnvKeys))
-	for _, key := range preflight.requiredEnvKeys {
+	pending := make([]string, 0, len(required))
+	for _, key := range required {
 		if _, supplied := provided[key]; !supplied {
 			pending = append(pending, key)
 		}
 	}
-	if len(pending) > 0 {
-		pf, checkErr := s.cfg.Backend.PreflightCheck(ctx, &config.PreflightCheckReq{
-			Namespace:    targetNS,
-			RunID:        newRunID,
-			RequiredKeys: pending,
-		})
-		if checkErr != nil {
-			return nil, varsBackendAPIError(checkErr)
-		}
-		if pf != nil && (!pf.OK || len(pf.MissingKeys) > 0) {
-			return nil, &apiError{Status: http.StatusUnprocessableEntity, Payload: map[string]any{
-				"error":        "missing required environment variables or secrets",
-				"missing_keys": pf.MissingKeys,
-			}}
-		}
-	}
-
-	// Configuration precondition, checked only after every request guard: an unconfigured anchorer is
-	// a server-side problem, so it must never mask a 404/409/422/403 that describes the request.
-	if s.cfg.BranchAnchorer == nil {
-		return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: errorPayload("branch anchoring is not configured on this server")}
-	}
-
-	sensitiveValues := append(sortedMapValues(body.Envs), sortedMapValues(body.Secrets)...)
-	clone, cloneErr := s.cloneDivergeRun(ctx, divergeCloneInput{
-		source:       state,
-		newRunID:     newRunID,
-		namespace:    targetNS,
-		targetAddr:   targetAddr,
-		resetSet:     resetSet,
-		overlays:     overlays,
-		merged:       preflight.merged,
-		baseMode:     baseMode,
-		overrideMode: overrideMode,
-		workHeadSHA:  workHeadSHA,
-		envs:         body.Envs,
-		secrets:      body.Secrets,
-		sensitive:    sensitiveValues,
-		caller:       caller,
-		lineageDepth: in.NextLineageDepth,
-	})
-	if cloneErr != nil {
-		return nil, &apiError{Status: http.StatusBadRequest, Payload: errorPayload(redactText(cloneErr.Error(), sensitiveValues))}
-	}
-	return &run.DivergeRunResponse{
-		RunID:            clone.runID,
-		ParentRunID:      runID,
-		DivergedFromNode: targetAddr,
-		BaseMode:         baseMode,
-		Namespace:        targetNS,
-		Status:           clone.status,
-	}, nil
+	return pending
 }
 
 func sortedMapValues(in map[string]string) []string {
@@ -910,83 +985,100 @@ func (s *Server) preflightDivergeOverlays(root *plan.Plan, resetSet map[string]s
 			}
 		}
 		if !overridden {
-			if nodeRefs, err := config.ExtractNodeEnvRefs(root, blockAddr); err == nil {
-				for _, ref := range nodeRefs {
-					refs[ref] = struct{}{}
-				}
-			}
+			addExtractedEnvRefs(root, blockAddr, refs)
 			continue
 		}
-		planned, scope, parents, prefix, located := locatePlanNode(root, addr)
-		if !located {
-			return nil, &divergeDiagnosticsError{
-				message:     fmt.Sprintf("node %q is not part of the compiled plan", addr),
-				Diagnostics: []diverge.Diagnostic{{NodeAddr: addr, Summary: "unknown node"}},
-			}
-		}
-		evalCtx, err := scopeEvalContext(scope, parents)
+		applied, err := applyDivergeOverlay(root, addr, overlay, mode)
 		if err != nil {
 			return nil, err
 		}
-		applied := diverge.ApplyHCLOverride(diverge.ApplyHCLOverrideRequest{
-			NodeAddr:     addr,
-			Kind:         planEditableKind(planned.Kind, addr),
-			ShortName:    planShortName(addr),
-			ModulePrefix: prefix,
-			OriginalHCL:  planned.Origin.Source,
-			Override:     overlay,
-			Mode:         mode,
-			EvalCtx:      evalCtx,
-			Self:         cty.NilVal,
-			Inherited:    workerspec.ResolveInheritedWorkerDefaults(evalCtx),
-		})
-		if len(applied.Diagnostics) > 0 {
-			return nil, &divergeDiagnosticsError{
-				message:     fmt.Sprintf("node override for %q is invalid", addr),
-				Diagnostics: applied.Diagnostics,
-			}
-		}
 		result.merged[addr] = applied.MergedHCL
-		// A merge block keeps its (read-only) upstream and source credentials; only the sandbox is
-		// editable, so both halves are unioned.
-		if nodeRefs, err := config.ExtractNodeEnvRefs(root, blockAddr); err == nil {
-			for _, ref := range nodeRefs {
-				refs[ref] = struct{}{}
-			}
-		}
-		var effective []*workerspec.Config
-		var sandboxes []cty.Value
-		if applied.Worker != nil {
-			effective = append(effective, applied.Worker)
-		}
-		for i := range applied.DynamicWorkers {
-			effective = append(effective, &applied.DynamicWorkers[i].Config)
-		}
-		if applied.Merge != nil {
-			sandboxes = append(sandboxes, applied.Merge.Sandbox)
-		}
-		for _, cfg := range effective {
-			// The overlay may widen or narrow the credential set: recompute it from the effective
-			// configuration so a switched harness pulls its own refs.
-			for _, ref := range config.WorkerConfigResourceAddresses(cfg.ResourceRefs()) {
-				resourceRefs, err := config.ExtractNodeEnvRefs(root, ref)
-				if err != nil {
-					continue
-				}
-				for _, one := range resourceRefs {
-					refs[one] = struct{}{}
-				}
-			}
-			sandboxes = append(sandboxes, cfg.Sandbox)
-		}
-		for _, sandbox := range sandboxes {
-			if sandboxIsHost(root, sandbox) {
-				result.hasHostSandbox = true
-			}
+		if collectDivergeEffectiveRefs(root, blockAddr, applied, refs) {
+			result.hasHostSandbox = true
 		}
 	}
 	result.requiredEnvKeys = sortedSet(refs)
 	return result, nil
+}
+
+func applyDivergeOverlay(root *plan.Plan, addr, overlay string, mode diverge.OverrideMode) (diverge.ApplyHCLOverrideResult, error) {
+	planned, scope, parents, prefix, located := locatePlanNode(root, addr)
+	if !located {
+		return diverge.ApplyHCLOverrideResult{}, &divergeDiagnosticsError{
+			message:     fmt.Sprintf("node %q is not part of the compiled plan", addr),
+			Diagnostics: []diverge.Diagnostic{{NodeAddr: addr, Summary: "unknown node"}},
+		}
+	}
+	evalCtx, err := scopeEvalContext(scope, parents)
+	if err != nil {
+		return diverge.ApplyHCLOverrideResult{}, err
+	}
+	applied := diverge.ApplyHCLOverride(diverge.ApplyHCLOverrideRequest{
+		NodeAddr:     addr,
+		Kind:         planEditableKind(planned.Kind, addr),
+		ShortName:    planShortName(addr),
+		ModulePrefix: prefix,
+		OriginalHCL:  planned.Origin.Source,
+		Override:     overlay,
+		Mode:         mode,
+		EvalCtx:      evalCtx,
+		Self:         cty.NilVal,
+		Inherited:    workerspec.ResolveInheritedWorkerDefaults(evalCtx),
+	})
+	if len(applied.Diagnostics) > 0 {
+		return diverge.ApplyHCLOverrideResult{}, &divergeDiagnosticsError{
+			message:     fmt.Sprintf("node override for %q is invalid", addr),
+			Diagnostics: applied.Diagnostics,
+		}
+	}
+	return applied, nil
+}
+
+func addExtractedEnvRefs(root *plan.Plan, addr string, refs map[string]struct{}) {
+	nodeRefs, err := config.ExtractNodeEnvRefs(root, addr)
+	if err != nil {
+		return
+	}
+	for _, ref := range nodeRefs {
+		refs[ref] = struct{}{}
+	}
+}
+
+func collectDivergeEffectiveRefs(
+	root *plan.Plan,
+	blockAddr string,
+	applied diverge.ApplyHCLOverrideResult,
+	refs map[string]struct{},
+) bool {
+	// A merge block keeps its (read-only) upstream and source credentials; only the sandbox is
+	// editable, so both halves are unioned.
+	addExtractedEnvRefs(root, blockAddr, refs)
+	effective := make([]*workerspec.Config, 0, 1+len(applied.DynamicWorkers))
+	if applied.Worker != nil {
+		effective = append(effective, applied.Worker)
+	}
+	for i := range applied.DynamicWorkers {
+		effective = append(effective, &applied.DynamicWorkers[i].Config)
+	}
+	sandboxes := make([]cty.Value, 0, len(effective)+1)
+	if applied.Merge != nil {
+		sandboxes = append(sandboxes, applied.Merge.Sandbox)
+	}
+	hasHost := false
+	for _, cfg := range effective {
+		// The overlay may widen or narrow the credential set: recompute it from the effective
+		// configuration so a switched harness pulls its own refs.
+		for _, ref := range config.WorkerConfigResourceAddresses(cfg.ResourceRefs()) {
+			addExtractedEnvRefs(root, ref, refs)
+		}
+		sandboxes = append(sandboxes, cfg.Sandbox)
+	}
+	for _, sandbox := range sandboxes {
+		if sandboxIsHost(root, sandbox) {
+			hasHost = true
+		}
+	}
+	return hasHost
 }
 
 func copySet(in map[string]struct{}) map[string]struct{} {

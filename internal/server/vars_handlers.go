@@ -549,25 +549,12 @@ func (s *Server) handleForkRun(w http.ResponseWriter, r *http.Request) {
 // REST handler and the MCP `sofa_fork_run` tool, so variable sensitivity, compilation, preflight and
 // blob publication can never diverge between the two surfaces.
 func (s *Server) ForkRun(ctx context.Context, in ForkRunInput) (*ForkRunOutcome, *apiError) {
-	if s.cfg.Backend == nil || s.cfg.BlobStore == nil {
-		return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: errorPayload("server backend or blob store unavailable")}
-	}
 	caller := in.Caller.Normalize()
 	mcpCaller := caller.EffectiveKind() == session.CallerKindMCP
 	runID := strings.TrimSpace(in.RunID)
-
-	state, err := s.cfg.Backend.GetRunState(ctx, runID)
-	if err != nil {
-		return nil, runBackendAPIError(err)
-	}
-	if mcpCaller {
-		if quotaErr := s.CheckMCPRunQuota(ctx, int(in.NextLineageDepth)); quotaErr != nil {
-			return nil, &apiError{
-				Status:  http.StatusTooManyRequests,
-				Payload: mcpQuotaPayload(quotaErr),
-				Cause:   quotaErr,
-			}
-		}
+	state, apiErr := s.loadForkSource(ctx, in, runID, mcpCaller)
+	if apiErr != nil {
+		return nil, apiErr
 	}
 
 	body := in.Body
@@ -575,17 +562,13 @@ func (s *Server) ForkRun(ctx context.Context, in ForkRunInput) (*ForkRunOutcome,
 		body.PersistScope = ""
 		body.NewCustom = nil
 	}
-	targetNS := config.NormalizeNamespace(body.Namespace)
-	if in.LockNamespace || strings.TrimSpace(body.Namespace) == "" {
-		targetNS = config.NormalizeNamespace(state.Namespace)
-	}
+	targetNS := resolveForkNamespace(in, state)
 
-	entry, loaded, cleanup, err := s.extractPlanVars(ctx, state.PlanBlobKey, state.PlanSHA256, planCacheKey(state))
-	if err != nil {
-		return nil, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
+	entry, loaded, cleanup, apiErr := s.loadForkPlanVars(ctx, state)
+	if apiErr != nil {
+		return nil, apiErr
 	}
 	defer cleanup()
-	s.storePlanVars(entry)
 
 	persistScope, persistErr := parseForkPersistScope(body.PersistScope)
 	if persistErr != nil {
@@ -602,49 +585,93 @@ func (s *Server) ForkRun(ctx context.Context, in ForkRunInput) (*ForkRunOutcome,
 	// readable override. The classification above already covers the Plan schema, the compiled
 	// snapshot marks and both the global and namespace tiers.
 	if mcpCaller {
-		for _, name := range sortedRawMessageKeys(body.Vars) {
-			if sensitivity[name] {
-				return nil, &apiError{
-					Status:  http.StatusForbidden,
-					Payload: errorPayload(fmt.Sprintf("sensitive variable %q cannot be overridden over MCP", name)),
-					Cause:   &sensitiveVarWriteError{Name: name},
-				}
-			}
-		}
-		for _, input := range body.NewCustom {
-			if input.Sensitive {
-				return nil, &apiError{
-					Status:  http.StatusForbidden,
-					Payload: errorPayload(fmt.Sprintf("sensitive variable %q cannot be created over MCP", input.Name)),
-					Cause:   &sensitiveVarWriteError{Name: input.Name},
-				}
-			}
+		if sensitivityErr := rejectMCPForkSensitiveVars(body, sensitivity); sensitivityErr != nil {
+			return nil, sensitivityErr
 		}
 	}
 
-	if persistScope != "" {
-		entries := make([]config.VarInput, 0, len(body.Vars)+len(body.NewCustom))
-		for _, name := range sortedRawMessageKeys(body.Vars) {
-			entries = append(entries, config.VarInput{Name: name, Value: body.Vars[name], Sensitive: sensitivity[name]})
-		}
-		entries = append(entries, body.NewCustom...)
-		if len(entries) > 0 {
-			req := &config.UpsertVarsReq{Scope: persistScope, Entries: entries}
-			if persistScope == config.ScopeNamespace {
-				req.Namespace = targetNS
-			}
-			if _, err := s.cfg.Backend.UpsertVars(ctx, req); err != nil {
-				return nil, varsBackendAPIError(err)
-			}
-		}
+	if persistErr := s.persistForkVariables(ctx, targetNS, persistScope, body, sensitivity); persistErr != nil {
+		return nil, persistErr
 	}
 
-	for _, input := range body.NewCustom {
-		if err := config.ValidateKeyName(input.Name); err != nil {
-			return nil, &apiError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
-		}
+	if inputErr := validateForkCustomInputs(body.NewCustom); inputErr != nil {
+		return nil, inputErr
 	}
 
+	compiled, apiErr := s.compileForkRequest(ctx, loaded, entry, resolved, body, sensitivity)
+	if apiErr != nil {
+		return nil, apiErr
+	}
+
+	newRunID := "run-" + uuid.NewString()
+	if keyErr := validateForkPlanKey(newRunID); keyErr != nil {
+		return nil, keyErr
+	}
+	if preflightErr := s.preflightForkRun(ctx, targetNS, newRunID, compiled.planned); preflightErr != nil {
+		return nil, preflightErr
+	}
+	meta, putErr := s.storeForkPlan(ctx, newRunID, compiled.archivePath, compiled.sensitiveValues)
+	if putErr != nil {
+		return nil, putErr
+	}
+	startResp, startErr := s.startForkedRun(ctx, in, caller, newRunID, targetNS, meta, compiled.sensitiveValues)
+	if startErr != nil {
+		return nil, startErr
+	}
+	return &ForkRunOutcome{
+		RunID:      startResp.RunID,
+		Namespace:  targetNS,
+		Status:     startResp.Status,
+		PlanSHA256: meta.SHA256,
+	}, nil
+}
+
+func (s *Server) loadForkSource(ctx context.Context, in ForkRunInput, runID string, mcpCaller bool) (*run.GetRunStateResp, *apiError) {
+	if s.cfg.Backend == nil || s.cfg.BlobStore == nil {
+		return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: errorPayload("server backend or blob store unavailable")}
+	}
+	state, err := s.cfg.Backend.GetRunState(ctx, runID)
+	if err != nil {
+		return nil, runBackendAPIError(err)
+	}
+	if mcpCaller {
+		if quotaErr := s.CheckMCPRunQuota(ctx, int(in.NextLineageDepth)); quotaErr != nil {
+			return nil, &apiError{Status: http.StatusTooManyRequests, Payload: mcpQuotaPayload(quotaErr), Cause: quotaErr}
+		}
+	}
+	return state, nil
+}
+
+func resolveForkNamespace(in ForkRunInput, state *run.GetRunStateResp) string {
+	if in.LockNamespace || strings.TrimSpace(in.Body.Namespace) == "" {
+		return config.NormalizeNamespace(state.Namespace)
+	}
+	return config.NormalizeNamespace(in.Body.Namespace)
+}
+
+func (s *Server) loadForkPlanVars(ctx context.Context, state *run.GetRunStateResp) (*planVarsEntry, *plan.LoadedArchive, func(), *apiError) {
+	entry, loaded, cleanup, err := s.extractPlanVars(ctx, state.PlanBlobKey, state.PlanSHA256, planCacheKey(state))
+	if err != nil {
+		return nil, nil, nil, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
+	}
+	s.storePlanVars(entry)
+	return entry, loaded, cleanup, nil
+}
+
+type compiledForkRequest struct {
+	planned         *plan.Plan
+	archivePath     string
+	sensitiveValues []string
+}
+
+func (s *Server) compileForkRequest(
+	ctx context.Context,
+	loaded *plan.LoadedArchive,
+	entry *planVarsEntry,
+	resolved *config.ResolveVarsForPlanResp,
+	body ForkRunRequest,
+	sensitivity map[string]bool,
+) (*compiledForkRequest, *apiError) {
 	merged, err := mergeForkVariables(entry, resolved, body)
 	if err != nil {
 		return nil, &apiError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
@@ -657,40 +684,122 @@ func (s *Server) ForkRun(ctx context.Context, in ForkRunInput) (*ForkRunOutcome,
 	if !s.hostSandboxAllowed() && planHasHostSandbox(newPlanned) {
 		return nil, &apiError{Status: http.StatusUnprocessableEntity, Payload: errorPayload(hostSandboxRejection)}
 	}
+	return &compiledForkRequest{planned: newPlanned, archivePath: archivePath, sensitiveValues: sensitiveValues}, nil
+}
 
-	newRunID := "run-" + uuid.NewString()
-	if err := blob.ValidateKey(fmt.Sprintf("runs/%s/plan/plan.sofaplan", newRunID)); err != nil {
-		return nil, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
+func rejectMCPForkSensitiveVars(body ForkRunRequest, sensitivity map[string]bool) *apiError {
+	for _, name := range sortedRawMessageKeys(body.Vars) {
+		if sensitivity[name] {
+			return &apiError{
+				Status:  http.StatusForbidden,
+				Payload: errorPayload(fmt.Sprintf("sensitive variable %q cannot be overridden over MCP", name)),
+				Cause:   &sensitiveVarWriteError{Name: name},
+			}
+		}
 	}
+	for _, input := range body.NewCustom {
+		if input.Sensitive {
+			return &apiError{
+				Status:  http.StatusForbidden,
+				Payload: errorPayload(fmt.Sprintf("sensitive variable %q cannot be created over MCP", input.Name)),
+				Cause:   &sensitiveVarWriteError{Name: input.Name},
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) persistForkVariables(
+	ctx context.Context,
+	targetNS string,
+	persistScope config.Scope,
+	body ForkRunRequest,
+	sensitivity map[string]bool,
+) *apiError {
+	if persistScope == "" {
+		return nil
+	}
+	entries := make([]config.VarInput, 0, len(body.Vars)+len(body.NewCustom))
+	for _, name := range sortedRawMessageKeys(body.Vars) {
+		entries = append(entries, config.VarInput{Name: name, Value: body.Vars[name], Sensitive: sensitivity[name]})
+	}
+	entries = append(entries, body.NewCustom...)
+	if len(entries) == 0 {
+		return nil
+	}
+	req := &config.UpsertVarsReq{Scope: persistScope, Entries: entries}
+	if persistScope == config.ScopeNamespace {
+		req.Namespace = targetNS
+	}
+	if _, err := s.cfg.Backend.UpsertVars(ctx, req); err != nil {
+		return varsBackendAPIError(err)
+	}
+	return nil
+}
+
+func validateForkCustomInputs(inputs []config.VarInput) *apiError {
+	for _, input := range inputs {
+		if err := config.ValidateKeyName(input.Name); err != nil {
+			return &apiError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
+		}
+	}
+	return nil
+}
+
+func validateForkPlanKey(newRunID string) *apiError {
+	if err := blob.ValidateKey(fmt.Sprintf("runs/%s/plan/plan.sofaplan", newRunID)); err != nil {
+		return &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
+	}
+	return nil
+}
+
+func (s *Server) preflightForkRun(ctx context.Context, targetNS, newRunID string, planned *plan.Plan) *apiError {
 	pf, err := s.cfg.Backend.PreflightCheck(ctx, &config.PreflightCheckReq{
 		Namespace:    targetNS,
 		RunID:        newRunID,
-		RequiredKeys: config.ExtractPlanEnvRefs(newPlanned),
+		RequiredKeys: config.ExtractPlanEnvRefs(planned),
 	})
 	if err != nil {
-		return nil, varsBackendAPIError(err)
+		return varsBackendAPIError(err)
 	}
 	if pf != nil && (!pf.OK || len(pf.MissingKeys) > 0) {
-		return nil, &apiError{Status: http.StatusUnprocessableEntity, Payload: map[string]any{
+		return &apiError{Status: http.StatusUnprocessableEntity, Payload: map[string]any{
 			"error":        "missing required environment variables or secrets",
 			"missing_keys": pf.MissingKeys,
 		}}
 	}
+	return nil
+}
 
+func (s *Server) storeForkPlan(
+	ctx context.Context,
+	newRunID, archivePath string,
+	sensitiveValues []string,
+) (blob.ObjectMeta, *apiError) {
 	planSHA, err := sha256HexFile(archivePath)
 	if err != nil {
-		return nil, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(redactText(err.Error(), sensitiveValues))}
+		return blob.ObjectMeta{}, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(redactText(err.Error(), sensitiveValues))}
 	}
 	f, err := os.Open(archivePath)
 	if err != nil {
-		return nil, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(redactText(err.Error(), sensitiveValues))}
+		return blob.ObjectMeta{}, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(redactText(err.Error(), sensitiveValues))}
 	}
 	meta, putErr := s.cfg.BlobStore.Put(ctx, fmt.Sprintf("runs/%s/plan/plan.sofaplan", newRunID), f, planSHA)
 	_ = f.Close()
 	if putErr != nil {
-		return nil, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(redactText(putErr.Error(), sensitiveValues))}
+		return blob.ObjectMeta{}, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(redactText(putErr.Error(), sensitiveValues))}
 	}
+	return meta, nil
+}
 
+func (s *Server) startForkedRun(
+	ctx context.Context,
+	in ForkRunInput,
+	caller session.CallerSource,
+	newRunID, targetNS string,
+	meta blob.ObjectMeta,
+	sensitiveValues []string,
+) (*run.StartRunResp, *apiError) {
 	startResp, err := s.cfg.Backend.StartRun(ctx, &run.StartRunReq{
 		RunID:                 newRunID,
 		Namespace:             targetNS,
@@ -705,24 +814,18 @@ func (s *Server) ForkRun(ctx context.Context, in ForkRunInput) (*ForkRunOutcome,
 		CreatedBy:             caller,
 		MCPLineageDepth:       in.NextLineageDepth,
 	})
-	if err != nil || startResp == nil || !startResp.Accepted {
-		_ = s.cfg.BlobStore.Delete(ctx, meta.Key)
-		if err != nil {
-			return nil, &apiError{Status: http.StatusBadRequest, Payload: errorPayload(redactText(err.Error(), sensitiveValues))}
-		}
-		msg := "failed to start run"
-		if startResp != nil && startResp.ErrorMessage != "" {
-			msg = startResp.ErrorMessage
-		}
-		return nil, &apiError{Status: http.StatusBadRequest, Payload: errorPayload(redactText(msg, sensitiveValues))}
+	if err == nil && startResp != nil && startResp.Accepted {
+		return startResp, nil
 	}
-
-	return &ForkRunOutcome{
-		RunID:      startResp.RunID,
-		Namespace:  targetNS,
-		Status:     startResp.Status,
-		PlanSHA256: meta.SHA256,
-	}, nil
+	_ = s.cfg.BlobStore.Delete(ctx, meta.Key)
+	if err != nil {
+		return nil, &apiError{Status: http.StatusBadRequest, Payload: errorPayload(redactText(err.Error(), sensitiveValues))}
+	}
+	msg := "failed to start run"
+	if startResp != nil && startResp.ErrorMessage != "" {
+		msg = startResp.ErrorMessage
+	}
+	return nil, &apiError{Status: http.StatusBadRequest, Payload: errorPayload(redactText(msg, sensitiveValues))}
 }
 
 // parseForkPersistScope maps the optional deep-link/persist knob onto a ConfigActor scope. Only

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,7 +35,16 @@ func newRunsCommand(opts Options) *cobra.Command {
 	bindClientFlags(runsCmd, &cf)
 	runsCmd.Flags().StringVar(&namespace, "namespace", "", "filter by namespace")
 	runsCmd.Flags().StringVar(&status, "status", "", "filter by run status")
+	runsCmd.AddCommand(
+		newRunsListCommand(opts),
+		newRunsGetCommand(opts),
+		newRunsWaitCommand(opts),
+		newRunsAskCommand(opts),
+	)
+	return runsCmd
+}
 
+func newRunsListCommand(opts Options) *cobra.Command {
 	var listCF clientFlags
 	var listNS, listStatus string
 	listCmd := &cobra.Command{
@@ -48,7 +58,10 @@ func newRunsCommand(opts Options) *cobra.Command {
 	bindClientFlags(listCmd, &listCF)
 	listCmd.Flags().StringVar(&listNS, "namespace", "", "filter by namespace")
 	listCmd.Flags().StringVar(&listStatus, "status", "", "filter by run status")
+	return listCmd
+}
 
+func newRunsGetCommand(opts Options) *cobra.Command {
 	var getCF clientFlags
 	var reveal bool
 	getCmd := &cobra.Command{
@@ -56,34 +69,41 @@ func newRunsCommand(opts Options) *cobra.Command {
 		Short: "Inspect a run's status, nodes, and outputs",
 		Args:  usageArgs(cobra.ExactArgs(1)),
 		RunE: func(command *cobra.Command, args []string) error {
-			client, err := newAPIClient(getCF, opts)
-			if err != nil {
-				return err
-			}
-			path := "/api/v1/runs/" + url.PathEscape(args[0])
-			if reveal {
-				path += "?reveal_sensitive=true"
-			}
-			var detail server.RunDetailResponse
-			if err := client.doJSON(command.Context(), http.MethodGet, path, nil, &detail); err != nil {
-				return err
-			}
-			w := command.OutOrStdout()
-			_, _ = fmt.Fprintf(w, "Run: %s\nNamespace: %s\nStatus: %s\n", detail.RunID, detail.Namespace, detail.Status)
-			if detail.ErrorMessage != "" {
-				_, _ = fmt.Fprintf(w, "Error: %s\n", detail.ErrorMessage)
-			}
-			for _, n := range detail.Nodes {
-				_, _ = fmt.Fprintf(w, "  node %s\tstatus=%s\tepoch=%d\tbranch=%s\tsha=%s\n",
-					n.CanonicalAddress, n.Status, n.CurrentEpoch, n.WorkBranch, n.CommitSHA)
-			}
-			printRunOutputsSummary(w, detail.Outputs)
-			return nil
+			return runRunsGet(command, opts, getCF, reveal, args[0])
 		},
 	}
 	bindClientFlags(getCmd, &getCF)
 	getCmd.Flags().BoolVar(&reveal, "reveal-sensitive", false, "reveal sensitive output values")
+	return getCmd
+}
 
+func runRunsGet(command *cobra.Command, opts Options, cf clientFlags, reveal bool, runID string) error {
+	client, err := newAPIClient(cf, opts)
+	if err != nil {
+		return err
+	}
+	path := "/api/v1/runs/" + url.PathEscape(runID)
+	if reveal {
+		path += "?reveal_sensitive=true"
+	}
+	var detail server.RunDetailResponse
+	if err := client.doJSON(command.Context(), http.MethodGet, path, nil, &detail); err != nil {
+		return err
+	}
+	w := command.OutOrStdout()
+	_, _ = fmt.Fprintf(w, "Run: %s\nNamespace: %s\nStatus: %s\n", detail.RunID, detail.Namespace, detail.Status)
+	if detail.ErrorMessage != "" {
+		_, _ = fmt.Fprintf(w, "Error: %s\n", detail.ErrorMessage)
+	}
+	for _, n := range detail.Nodes {
+		_, _ = fmt.Fprintf(w, "  node %s\tstatus=%s\tepoch=%d\tbranch=%s\tsha=%s\n",
+			n.CanonicalAddress, n.Status, n.CurrentEpoch, n.WorkBranch, n.CommitSHA)
+	}
+	printRunOutputsSummary(w, detail.Outputs)
+	return nil
+}
+
+func newRunsWaitCommand(opts Options) *cobra.Command {
 	var waitCF clientFlags
 	var waitOutput string
 	var waitReveal bool
@@ -107,9 +127,7 @@ func newRunsCommand(opts Options) *cobra.Command {
 	waitCmd.Flags().DurationVar(&waitTimeout, "timeout", 0, "maximum time to wait for a terminal state (0 = no limit)")
 	waitCmd.Flags().BoolVar(&waitIgnoreWaitingHuman, "ignore-waiting-human", false,
 		"keep waiting past WAITING_HUMAN until a terminal state")
-
-	runsCmd.AddCommand(listCmd, getCmd, waitCmd, newRunsAskCommand(opts))
-	return runsCmd
+	return waitCmd
 }
 
 func listRuns(command *cobra.Command, opts Options, cf clientFlags, namespace, status string) error {
@@ -336,68 +354,7 @@ func newInterjectCommand(opts Options) *cobra.Command {
 		Short:   "Send a live human diary interjection to a running node",
 		Args:    usageArgs(cobra.ExactArgs(2)),
 		RunE: func(command *cobra.Command, args []string) error {
-			if strings.TrimSpace(message) == "" {
-				return &usageError{err: errors.New("-m / --message is required")}
-			}
-			// An unknown role is a usage error, so it exits 2 before any request is sent.
-			normalizedTarget, err := session.NormalizeInterjectionTarget(target)
-			if err != nil {
-				return &usageError{err: err}
-			}
-			client, err := newAPIClient(cf, opts)
-			if err != nil {
-				return err
-			}
-			// Whether this request woke the node is reported by the node actor itself, so no
-			// client-side snapshot comparison can ever disagree with what really happened.
-			type nodeProjection struct {
-				Status       node.NodeStatus `json:"status"`
-				CurrentEpoch uint64          `json:"current_epoch"`
-				ManualPaused bool            `json:"manual_paused"`
-			}
-			projectionPath := fmt.Sprintf("/api/v1/runs/%s/nodes/%s", url.PathEscape(args[0]), url.PathEscape(args[1]))
-
-			var resp node.EnqueueInterjectionResp
-			if err := client.doJSON(
-				command.Context(),
-				http.MethodPost,
-				fmt.Sprintf("/api/v1/runs/%s/nodes/%s/diary-messages", url.PathEscape(args[0]), url.PathEscape(args[1])),
-				node.EnqueueInterjectionReq{
-					Message:             message,
-					Target:              normalizedTarget,
-					WaitForConfirmation: wait,
-				},
-				&resp,
-			); err != nil {
-				return err
-			}
-
-			var detail nodeProjection
-			status := node.NodeStatus("")
-			epoch := resp.Epoch
-			projected := false
-			if err := client.doJSON(command.Context(), http.MethodGet, projectionPath, nil, &detail); err == nil {
-				projected = true
-				status = detail.Status
-				if detail.CurrentEpoch > 0 {
-					epoch = detail.CurrentEpoch
-				}
-			}
-			autoResumed := resp.AutoResumed
-			if projected {
-				_, _ = fmt.Fprintf(
-					command.OutOrStdout(),
-					"Enqueued interjection %s (status=%s, epoch=%d, auto_resumed=%v)\n",
-					resp.ID, status, epoch, autoResumed,
-				)
-			} else {
-				_, _ = fmt.Fprintf(
-					command.OutOrStdout(),
-					"Enqueued interjection %s (queue_status=%s, epoch=%d)\n",
-					resp.ID, resp.Status, epoch,
-				)
-			}
-			return nil
+			return runInterject(command, args, opts, cf, message, wait, target)
 		},
 	}
 	bindClientFlags(cmd, &cf)
@@ -410,6 +367,91 @@ func newInterjectCommand(opts Options) *cobra.Command {
 		"consuming session role: worker (default), qc, or both",
 	)
 	return cmd
+}
+
+type interjectNodeProjection struct {
+	Status       node.NodeStatus `json:"status"`
+	CurrentEpoch uint64          `json:"current_epoch"`
+	ManualPaused bool            `json:"manual_paused"`
+}
+
+func runInterject(command *cobra.Command, args []string, opts Options, cf clientFlags, message string, wait bool, target string) error {
+	if strings.TrimSpace(message) == "" {
+		return &usageError{err: errors.New("-m / --message is required")}
+	}
+	// An unknown role is a usage error, so it exits 2 before any request is sent.
+	normalizedTarget, err := session.NormalizeInterjectionTarget(target)
+	if err != nil {
+		return &usageError{err: err}
+	}
+	client, err := newAPIClient(cf, opts)
+	if err != nil {
+		return err
+	}
+	runID, nodeAddr := args[0], args[1]
+	resp, err := enqueueInterjection(command.Context(), client, runID, nodeAddr, message, normalizedTarget, wait)
+	if err != nil {
+		return err
+	}
+	epoch, projected, status := interjectProjection(command.Context(), client, runID, nodeAddr, resp.Epoch)
+	if projected {
+		_, _ = fmt.Fprintf(
+			command.OutOrStdout(),
+			"Enqueued interjection %s (status=%s, epoch=%d, auto_resumed=%v)\n",
+			resp.ID, status, epoch, resp.AutoResumed,
+		)
+		return nil
+	}
+	_, _ = fmt.Fprintf(
+		command.OutOrStdout(),
+		"Enqueued interjection %s (queue_status=%s, epoch=%d)\n",
+		resp.ID, resp.Status, epoch,
+	)
+	return nil
+}
+
+func enqueueInterjection(
+	ctx context.Context,
+	client *apiClient,
+	runID, nodeAddr, message, target string,
+	wait bool,
+) (*node.EnqueueInterjectionResp, error) {
+	var resp node.EnqueueInterjectionResp
+	err := client.doJSON(
+		ctx,
+		http.MethodPost,
+		fmt.Sprintf("/api/v1/runs/%s/nodes/%s/diary-messages", url.PathEscape(runID), url.PathEscape(nodeAddr)),
+		node.EnqueueInterjectionReq{
+			Message:             message,
+			Target:              target,
+			WaitForConfirmation: wait,
+		},
+		&resp,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// interjectProjection reads the node projection so the CLI reports the actor's own wake-up result.
+func interjectProjection(ctx context.Context, client *apiClient, runID, nodeAddr string, fallbackEpoch uint64) (uint64, bool, node.NodeStatus) {
+	var detail interjectNodeProjection
+	err := client.doJSON(
+		ctx,
+		http.MethodGet,
+		fmt.Sprintf("/api/v1/runs/%s/nodes/%s", url.PathEscape(runID), url.PathEscape(nodeAddr)),
+		nil,
+		&detail,
+	)
+	if err != nil {
+		return fallbackEpoch, false, node.NodeStatus("")
+	}
+	epoch := fallbackEpoch
+	if detail.CurrentEpoch > 0 {
+		epoch = detail.CurrentEpoch
+	}
+	return epoch, true, detail.Status
 }
 
 func newDecisionsCommand(opts Options) *cobra.Command {
@@ -456,79 +498,7 @@ func newDecisionsCommand(opts Options) *cobra.Command {
 		Short: "Respond to a pending decision or trap card",
 		Args:  usageArgs(cobra.ExactArgs(1)),
 		RunE: func(command *cobra.Command, args []string) error {
-			ctx := command.Context()
-			client, err := newAPIClient(respCF, opts)
-			if err != nil {
-				return err
-			}
-			cardID := args[0]
-
-			// Look up card metadata from GET /api/v1/decisions when run/node are omitted, so trap
-			// cards can be validated client-side before the request is sent.
-			var matchedCard *node.DecisionCard
-			if strings.TrimSpace(respRunID) == "" || strings.TrimSpace(respNodeAddr) == "" {
-				q := url.Values{}
-				if strings.TrimSpace(respRunID) != "" {
-					q.Set("run_id", strings.TrimSpace(respRunID))
-				}
-				path := "/api/v1/decisions"
-				if len(q) > 0 {
-					path += "?" + q.Encode()
-				}
-				var decResp struct {
-					Decisions []node.DecisionCard `json:"decisions"`
-				}
-				if err := client.doJSON(ctx, http.MethodGet, path, nil, &decResp); err == nil {
-					for i := range decResp.Decisions {
-						c := decResp.Decisions[i]
-						if c.CardID == cardID {
-							if matchedCard == nil || c.Status == node.DecisionStatusPending {
-								cp := c
-								matchedCard = &cp
-							}
-						}
-					}
-				}
-			}
-
-			if matchedCard != nil {
-				if strings.TrimSpace(respRunID) == "" {
-					respRunID = matchedCard.RunID
-				}
-				if strings.TrimSpace(respNodeAddr) == "" {
-					respNodeAddr = matchedCard.NodeAddr
-				}
-				if err := validateDecisionResponse(*matchedCard, choice, comment); err != nil {
-					return err
-				}
-			}
-
-			body := map[string]any{}
-			if strings.TrimSpace(respRunID) != "" {
-				body["run_id"] = strings.TrimSpace(respRunID)
-			}
-			if strings.TrimSpace(respNodeAddr) != "" {
-				body["node_addr"] = strings.TrimSpace(respNodeAddr)
-			}
-			if strings.TrimSpace(choice) != "" {
-				body["selected_option"] = strings.TrimSpace(choice)
-			}
-			if strings.TrimSpace(comment) != "" {
-				body["answer_text"] = comment
-			}
-
-			var resp node.SubmitDecisionResp
-			if err := client.doJSON(
-				ctx,
-				http.MethodPost,
-				fmt.Sprintf("/api/v1/decisions/%s/respond", url.PathEscape(cardID)),
-				body,
-				&resp,
-			); err != nil {
-				return err
-			}
-			_, _ = fmt.Fprintf(command.OutOrStdout(), "Decision %s accepted (status=%s, auto_resumed=%v)\n", cardID, resp.Status, resp.AutoResumed)
-			return nil
+			return runDecisionRespond(command, args[0], opts, respCF, respRunID, respNodeAddr, choice, comment)
 		},
 	}
 	bindClientFlags(respondCmd, &respCF)
@@ -539,6 +509,96 @@ func newDecisionsCommand(opts Options) *cobra.Command {
 
 	decisionsCmd.AddCommand(listCmd, respondCmd)
 	return decisionsCmd
+}
+
+func runDecisionRespond(
+	command *cobra.Command,
+	cardID string,
+	opts Options,
+	cf clientFlags,
+	runID, nodeAddr, choice, comment string,
+) error {
+	ctx := command.Context()
+	client, err := newAPIClient(cf, opts)
+	if err != nil {
+		return err
+	}
+	// Look up card metadata when run/node are omitted, so trap cards can be validated client-side
+	// before the request is sent.
+	matchedCard := lookupDecisionCard(ctx, client, runID, nodeAddr, cardID)
+	if matchedCard != nil {
+		if strings.TrimSpace(runID) == "" {
+			runID = matchedCard.RunID
+		}
+		if strings.TrimSpace(nodeAddr) == "" {
+			nodeAddr = matchedCard.NodeAddr
+		}
+		if err := validateDecisionResponse(*matchedCard, choice, comment); err != nil {
+			return err
+		}
+	}
+
+	var resp node.SubmitDecisionResp
+	if err := client.doJSON(
+		ctx,
+		http.MethodPost,
+		fmt.Sprintf("/api/v1/decisions/%s/respond", url.PathEscape(cardID)),
+		decisionResponseBody(runID, nodeAddr, choice, comment),
+		&resp,
+	); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(command.OutOrStdout(), "Decision %s accepted (status=%s, auto_resumed=%v)\n", cardID, resp.Status, resp.AutoResumed)
+	return nil
+}
+
+func lookupDecisionCard(ctx context.Context, client *apiClient, runID, nodeAddr, cardID string) *node.DecisionCard {
+	if strings.TrimSpace(runID) != "" && strings.TrimSpace(nodeAddr) != "" {
+		return nil
+	}
+	q := url.Values{}
+	if strings.TrimSpace(runID) != "" {
+		q.Set("run_id", strings.TrimSpace(runID))
+	}
+	path := "/api/v1/decisions"
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
+	var decResp struct {
+		Decisions []node.DecisionCard `json:"decisions"`
+	}
+	if err := client.doJSON(ctx, http.MethodGet, path, nil, &decResp); err != nil {
+		return nil
+	}
+	var matched *node.DecisionCard
+	for i := range decResp.Decisions {
+		c := decResp.Decisions[i]
+		if c.CardID != cardID {
+			continue
+		}
+		if matched == nil || c.Status == node.DecisionStatusPending {
+			cp := c
+			matched = &cp
+		}
+	}
+	return matched
+}
+
+func decisionResponseBody(runID, nodeAddr, choice, comment string) map[string]any {
+	body := map[string]any{}
+	if strings.TrimSpace(runID) != "" {
+		body["run_id"] = strings.TrimSpace(runID)
+	}
+	if strings.TrimSpace(nodeAddr) != "" {
+		body["node_addr"] = strings.TrimSpace(nodeAddr)
+	}
+	if strings.TrimSpace(choice) != "" {
+		body["selected_option"] = strings.TrimSpace(choice)
+	}
+	if strings.TrimSpace(comment) != "" {
+		body["answer_text"] = comment
+	}
+	return body
 }
 
 func listDecisions(command *cobra.Command, opts Options, cf clientFlags, runID, status string) error {

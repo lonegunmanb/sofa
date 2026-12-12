@@ -714,9 +714,47 @@ func waitWorkerIdleWithClient(
 		ctx, cancel = context.WithTimeout(ctx, wo.timeout)
 		defer cancel()
 	}
-	writer := command.OutOrStdout()
+	emit := workerWaitResultEmitter(command.OutOrStdout(), wo.timeout)
+	timeoutErr := workerWaitTimeoutError(ctx, wo, emit)
 
-	emit := func(result *workerWaitResult) error {
+	// Step 1: anchor the journal tail. tainted_only is deliberately absent: it would filter
+	// sofa.worker.taints_cleared out of the subscription and hide the abort edge.
+	subscription := map[string]any{
+		"process_id":  wo.processID,
+		"event_names": workerLifecycleEventNames(),
+	}
+	events := newEventStreamClient(client)
+	tail, err := events.tail(ctx, eventControlAggregate, subscription)
+	if err != nil {
+		return timeoutErr(err)
+	}
+
+	snapshot, err := fetchWorkersSnapshot(ctx, client, true)
+	if err != nil {
+		return timeoutErr(err)
+	}
+	if decision, result := classifyWorkerSnapshot(wo.processID, snapshot, wo.allowUntainted); decision != workerWaitContinue {
+		return emit(result)
+	}
+
+	// Step 3: block on the stream, reconciling against the snapshot on every settle/clear edge and
+	// on every heartbeat or truncation notice so a lost event becomes a bounded delay.
+	session := &workerWaitSession{ctx: ctx, client: client, wo: wo}
+	err = events.consume(ctx, eventControlAggregate, subscription, tail, eventHandlers{
+		onEvent:    session.onEvent,
+		onProgress: session.onProgress,
+	})
+	if err != nil {
+		return timeoutErr(err)
+	}
+	if session.terminal == nil {
+		return timeoutErr(context.DeadlineExceeded)
+	}
+	return emit(session.terminal)
+}
+
+func workerWaitResultEmitter(writer io.Writer, timeout time.Duration) func(*workerWaitResult) error {
+	return func(result *workerWaitResult) error {
 		encoded, err := json.Marshal(result)
 		if err != nil {
 			return fmt.Errorf("encode worker wait result: %w", err)
@@ -733,11 +771,18 @@ func waitWorkerIdleWithClient(
 			return &taintsClearedError{processID: result.ProcessID}
 		case "timeout":
 			return &timeoutError{err: fmt.Errorf(
-				"timed out after %s waiting for worker %s to drain", wo.timeout, result.ProcessID)}
+				"timed out after %s waiting for worker %s to drain", timeout, result.ProcessID)}
 		}
 		return nil
 	}
-	timeoutErr := func(err error) error {
+}
+
+func workerWaitTimeoutError(
+	ctx context.Context,
+	wo workerWaitOptions,
+	emit func(*workerWaitResult) error,
+) func(error) error {
+	return func(err error) error {
 		if wo.timeout > 0 &&
 			(errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
 			return emit(&workerWaitResult{ProcessID: wo.processID, AbortedReason: "timeout"})
@@ -747,96 +792,71 @@ func waitWorkerIdleWithClient(
 		}
 		return emit(&workerWaitResult{ProcessID: wo.processID, AbortedReason: "timeout"})
 	}
+}
 
-	// Step 1: anchor the journal tail. tainted_only is deliberately absent: it would filter
-	// sofa.worker.taints_cleared out of the subscription and hide the abort edge.
-	subscription := map[string]any{
-		"process_id":  wo.processID,
-		"event_names": workerLifecycleEventNames(),
-	}
-	events := newEventStreamClient(client)
-	tail, err := events.tail(ctx, eventControlAggregate, subscription)
+type workerWaitSession struct {
+	ctx      context.Context
+	client   *apiClient
+	wo       workerWaitOptions
+	terminal *workerWaitResult
+}
+
+func (s *workerWaitSession) review() (*workerWaitResult, bool, error) {
+	snapshot, err := fetchWorkersSnapshot(s.ctx, s.client, true)
 	if err != nil {
-		return timeoutErr(err)
+		return nil, false, err
 	}
+	decision, result := classifyWorkerSnapshot(s.wo.processID, snapshot, s.wo.allowUntainted)
+	if decision == workerWaitContinue {
+		return nil, false, nil
+	}
+	return result, true, nil
+}
 
-	// Step 2: review the authoritative snapshot before blocking on events.
-	review := func() (*workerWaitResult, bool, error) {
-		snapshot, err := fetchWorkersSnapshot(ctx, client, true)
-		if err != nil {
-			return nil, false, err
+func (s *workerWaitSession) onEvent(occurrence eventOccurrence) (bool, error) {
+	switch occurrence.Name {
+	case eventWorkerDrained, eventWorkerTaintsCleared:
+		result, done, reviewErr := s.review()
+		if reviewErr != nil {
+			return false, reviewErr
 		}
-		decision, result := classifyWorkerSnapshot(wo.processID, snapshot, wo.allowUntainted)
-		if decision == workerWaitContinue {
-			return nil, false, nil
+		if done {
+			s.terminal = result
+			return true, nil
 		}
-		return result, true, nil
-	}
-
-	snapshot, err := fetchWorkersSnapshot(ctx, client, true)
-	if err != nil {
-		return timeoutErr(err)
-	}
-	if decision, result := classifyWorkerSnapshot(wo.processID, snapshot, wo.allowUntainted); decision != workerWaitContinue {
-		return emit(result)
-	}
-
-	// Step 3: block on the stream, reconciling against the snapshot on every settle/clear edge and
-	// on every heartbeat or truncation notice so a lost event becomes a bounded delay.
-	var terminal *workerWaitResult
-	err = events.consume(ctx, eventControlAggregate, subscription, tail, eventHandlers{
-		onEvent: func(occurrence eventOccurrence) (bool, error) {
-			switch occurrence.Name {
-			case eventWorkerDrained, eventWorkerTaintsCleared:
-				result, done, reviewErr := review()
-				if reviewErr != nil {
-					return false, reviewErr
-				}
-				if done {
-					terminal = result
-					return true, nil
-				}
-				// A drained machine that a new tolerating task immediately re-occupied keeps the
-				// wait alive; only the snapshot decides.
-				return false, nil
-			case eventWorkerLivenessChanged:
-				var data struct {
-					Status string `json:"status"`
-				}
-				if json.Unmarshal(occurrence.Data, &data) != nil {
-					//nolint:nilerr // a malformed worker event payload cannot settle the wait and is ignored.
-					return false, nil
-				}
-				if !strings.EqualFold(strings.TrimSpace(data.Status), "DEAD") {
-					// SUSPECT (and any other transient liveness state) waits for self-healing.
-					return false, nil
-				}
-				terminal = &workerWaitResult{
-					ProcessID:     wo.processID,
-					Status:        "DEAD",
-					AbortedReason: "worker_dead",
-				}
-				return true, nil
-			}
+		// A drained machine that a new tolerating task immediately re-occupied keeps the wait alive;
+		// only the snapshot decides.
+		return false, nil
+	case eventWorkerLivenessChanged:
+		var data struct {
+			Status string `json:"status"`
+		}
+		if json.Unmarshal(occurrence.Data, &data) != nil {
+			//nolint:nilerr // a malformed worker event payload cannot settle the wait and is ignored.
 			return false, nil
-		},
-		onProgress: func(string, bool) (bool, error) {
-			result, done, reviewErr := review()
-			if reviewErr != nil {
-				return false, reviewErr
-			}
-			if done {
-				terminal = result
-				return true, nil
-			}
+		}
+		if !strings.EqualFold(strings.TrimSpace(data.Status), "DEAD") {
+			// SUSPECT (and any other transient liveness state) waits for self-healing.
 			return false, nil
-		},
-	})
+		}
+		s.terminal = &workerWaitResult{
+			ProcessID:     s.wo.processID,
+			Status:        "DEAD",
+			AbortedReason: "worker_dead",
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func (s *workerWaitSession) onProgress(string, bool) (bool, error) {
+	result, done, err := s.review()
 	if err != nil {
-		return timeoutErr(err)
+		return false, err
 	}
-	if terminal == nil {
-		return timeoutErr(context.DeadlineExceeded)
+	if done {
+		s.terminal = result
+		return true, nil
 	}
-	return emit(terminal)
+	return false, nil
 }

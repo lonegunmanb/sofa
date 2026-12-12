@@ -53,63 +53,16 @@ type stage12SliceSpec struct {
 }
 
 func makeStage12WorkerConfig(spec stage12SliceSpec) *node.WorkerConfigSummary {
-	harnessAddr := "harness." + spec.harness
-	harnessName := "sofa-harness-" + spec.harness
-	providerAddr := "model_provider.openai"
-	providerType := "openai"
-	providerURL := "https://api.openai.com/v1"
-	wireAPI := "responses"
-	model := "gpt-5-codex"
-	if spec.harness == "copilot" {
-		model = "claude-sonnet-4"
-	}
-
 	sandboxAddr := "sandbox." + spec.sandbox
-	cpus := "4"
-	memory := "8Gi"
-	if spec.sandbox == "katacontainer" {
-		cpus = "4"
-		memory = "8g"
-	}
-
-	upstreamRef := "refs/heads/main"
-	if len(spec.deps) > 0 {
-		upstreamRef = "sofa/work/" + RunIDStage12 + "/" + strings.ReplaceAll(spec.deps[len(spec.deps)-1], ".", "_")
-	}
-
 	return &node.WorkerConfigSummary{
-		Source:          "dispatch",
-		Model:           model,
-		Profile:         "stage12-extraction",
-		ReasoningEffort: "high",
-		Sandbox: &node.ResolvedSandboxSummary{
-			Address: sandboxAddr,
-			Runtime: spec.sandbox,
-			Image:   "ghcr.io/example-org/sofa-dev:go1.27-node22",
-			Network: "bridge",
-			Resources: &sandboxspec.ResourcesSpec{
-				CPUs:   cpus,
-				Memory: memory,
-			},
-			Mounts: []node.SandboxMountSummary{
-				{Source: "/var/cache/go-build", Target: "/root/.cache/go-build", ReadOnly: false},
-			},
-		},
-		Harness: &node.ResolvedHarnessSummary{
-			Address: harnessAddr,
-			Name:    harnessName,
-			Source:  "github.com/example-org/" + harnessName,
-			Version: "0.5.0",
-		},
-		ModelProvider: &node.ResolvedProviderSummary{
-			Address:   providerAddr,
-			Type:      providerType,
-			Endpoint:  providerURL,
-			WireAPI:   wireAPI,
-			Transport: "http",
-			APIKeyRef: "secret.WORK_MODEL_API_KEY",
-		},
-		UpstreamRef:         upstreamRef,
+		Source:              "dispatch",
+		Model:               stage12WorkerModel(spec.harness),
+		Profile:             "stage12-extraction",
+		ReasoningEffort:     "high",
+		Sandbox:             stage12SandboxSummary(spec),
+		Harness:             stage12HarnessSummary(spec),
+		ModelProvider:       stage12ProviderSummary(),
+		UpstreamRef:         stage12UpstreamRef(spec),
 		BaseSHA:             spec.baseSHA,
 		RequiredArch:        "linux/amd64",
 		Permission:          "workspace_write",
@@ -119,66 +72,153 @@ func makeStage12WorkerConfig(spec stage12SliceSpec) *node.WorkerConfigSummary {
 		CheckpointToolCalls: 25,
 		CheckpointInterval:  "5m",
 		MaxProtocolAttempts: 3,
-		Retry: &node.RetrySummary{
-			LifecycleRetries:  intPtr(2),
-			ModelCallRetries:  intPtr(4),
-			Interval:          "3s",
-			MaxInterval:       "30s",
-			ErrorMessageRegex: []string{"rate_limit_exceeded", "503 Service Unavailable"},
+		Retry:               stage12RetrySummary(),
+		AllowedTools:        []string{"read_file", "edit_file", "write_file", "run_command", "sofa_post_message"},
+		DisallowedTools:     []string{"git_push_force"},
+		Skills:              []string{"golang-refactoring", "golang-gopls"},
+		Artifacts:           []node.ArtifactDeclSummary{{Name: "summary", Type: "file"}},
+		SystemPrompt:        "Follow Stage 12 nib substrate extraction rules: keep nib/ free of internal/ imports, preserve real Go type-alias facades, and verify with go run ./scripts/check-go-quality.go.",
+		Prompt:              fmt.Sprintf("Implement Stage 12 Slice %s (`%s`) strictly following `docs/stage12/README.md`, `docs/stage12/nib-substrate-extraction-design.md`, and `docs/stage12/%s.md`.", strings.TrimPrefix(spec.addr, "worker.s"), spec.slug, spec.slug),
+		QC:                  stage12QCSummary(sandboxAddr),
+	}
+}
+
+func stage12WorkerModel(harness string) string {
+	if harness == "copilot" {
+		return "claude-sonnet-4"
+	}
+	return "gpt-5-codex"
+}
+
+func stage12UpstreamRef(spec stage12SliceSpec) string {
+	if len(spec.deps) == 0 {
+		return "refs/heads/main"
+	}
+	lastDep := spec.deps[len(spec.deps)-1]
+	return "sofa/work/" + RunIDStage12 + "/" + strings.ReplaceAll(lastDep, ".", "_")
+}
+
+func stage12SandboxSummary(spec stage12SliceSpec) *node.ResolvedSandboxSummary {
+	cpus := "4"
+	memory := "8Gi"
+	if spec.sandbox == "katacontainer" {
+		memory = "8g"
+	}
+	return &node.ResolvedSandboxSummary{
+		Address: "sandbox." + spec.sandbox,
+		Runtime: spec.sandbox,
+		Image:   "ghcr.io/example-org/sofa-dev:go1.27-node22",
+		Network: "bridge",
+		Resources: &sandboxspec.ResourcesSpec{
+			CPUs:   cpus,
+			Memory: memory,
 		},
-		AllowedTools:    []string{"read_file", "edit_file", "write_file", "run_command", "sofa_post_message"},
-		DisallowedTools: []string{"git_push_force"},
-		Skills:          []string{"golang-refactoring", "golang-gopls"},
-		Artifacts:       []node.ArtifactDeclSummary{{Name: "summary", Type: "file"}},
-		SystemPrompt:    "Follow Stage 12 nib substrate extraction rules: keep nib/ free of internal/ imports, preserve real Go type-alias facades, and verify with go run ./scripts/check-go-quality.go.",
-		Prompt:          fmt.Sprintf("Implement Stage 12 Slice %s (`%s`) strictly following `docs/stage12/README.md`, `docs/stage12/nib-substrate-extraction-design.md`, and `docs/stage12/%s.md`.", strings.TrimPrefix(spec.addr, "worker.s"), spec.slug, spec.slug),
-		QC: &node.WorkerQCSummary{
-			Model:                  "claude-opus-4",
-			Profile:                "stage12-qc-auditor",
-			ReasoningEffort:        "high",
-			ModelProvider:          "model_provider.anthropic",
-			Harness:                "harness.claude",
-			Sandbox:                sandboxAddr,
-			Permission:             "read_only",
-			MaxQCRounds:            3,
-			MaxQCNegotiationRounds: 2,
-			MaxGatekeeperReworks:   2,
-			Criteria: map[string]string{
-				"nib_boundary":     "No package under nib/ imports any internal/ package (nibboundary linter exits 0).",
-				"alias_facades":    "Legacy internal/ packages expose real Go type aliases so downstream callers compile with zero behavioral drift.",
-				"quality_gate":     "go run ./scripts/check-go-quality.go and targeted unit tests pass cleanly.",
-				"summary_artifact": "Publish summary.md documenting moved packages, facades, and verification evidence.",
-			},
-			Gatekeepers: []node.GatekeeperSummary{
-				{
-					Name:             "go_quality_and_nibboundary",
-					Command:          []string{"go", "run", "./scripts/check-go-quality.go"},
-					WorkingDir:       "/workspace",
-					Timeout:          "10m",
-					ExpectExitCode:   0,
-					RequireCleanTree: true,
-				},
-			},
-			AllowedTools: []string{"read_file", "run_command"},
+		Mounts: []node.SandboxMountSummary{
+			{Source: "/var/cache/go-build", Target: "/root/.cache/go-build", ReadOnly: false},
 		},
 	}
 }
 
-func stage12Slices(now time.Time) []stage12SliceSpec {
-	phase12All := []string{
+func stage12HarnessSummary(spec stage12SliceSpec) *node.ResolvedHarnessSummary {
+	harnessName := "sofa-harness-" + spec.harness
+	return &node.ResolvedHarnessSummary{
+		Address: "harness." + spec.harness,
+		Name:    harnessName,
+		Source:  "github.com/example-org/" + harnessName,
+		Version: "0.5.0",
+	}
+}
+
+func stage12ProviderSummary() *node.ResolvedProviderSummary {
+	return &node.ResolvedProviderSummary{
+		Address:   "model_provider.openai",
+		Type:      "openai",
+		Endpoint:  "https://api.openai.com/v1",
+		WireAPI:   "responses",
+		Transport: "http",
+		APIKeyRef: "secret.WORK_MODEL_API_KEY",
+	}
+}
+
+func stage12RetrySummary() *node.RetrySummary {
+	return &node.RetrySummary{
+		LifecycleRetries:  intPtr(2),
+		ModelCallRetries:  intPtr(4),
+		Interval:          "3s",
+		MaxInterval:       "30s",
+		ErrorMessageRegex: []string{"rate_limit_exceeded", "503 Service Unavailable"},
+	}
+}
+
+func stage12QCSummary(sandboxAddr string) *node.WorkerQCSummary {
+	return &node.WorkerQCSummary{
+		Model:                  "claude-opus-4",
+		Profile:                "stage12-qc-auditor",
+		ReasoningEffort:        "high",
+		ModelProvider:          "model_provider.anthropic",
+		Harness:                "harness.claude",
+		Sandbox:                sandboxAddr,
+		Permission:             "read_only",
+		MaxQCRounds:            3,
+		MaxQCNegotiationRounds: 2,
+		MaxGatekeeperReworks:   2,
+		Criteria: map[string]string{
+			"nib_boundary":     "No package under nib/ imports any internal/ package (nibboundary linter exits 0).",
+			"alias_facades":    "Legacy internal/ packages expose real Go type aliases so downstream callers compile with zero behavioral drift.",
+			"quality_gate":     "go run ./scripts/check-go-quality.go and targeted unit tests pass cleanly.",
+			"summary_artifact": "Publish summary.md documenting moved packages, facades, and verification evidence.",
+		},
+		Gatekeepers: []node.GatekeeperSummary{
+			{
+				Name:             "go_quality_and_nibboundary",
+				Command:          []string{"go", "run", "./scripts/check-go-quality.go"},
+				WorkingDir:       "/workspace",
+				Timeout:          "10m",
+				ExpectExitCode:   0,
+				RequireCleanTree: true,
+			},
+		},
+		AllowedTools: []string{"read_file", "run_command"},
+	}
+}
+
+func stage12Phase12All() []string {
+	return []string{
 		"worker.s175", "worker.s176", "worker.s177", "worker.s178",
 		"worker.s179", "worker.s180", "worker.s181", "worker.s182",
 	}
-	phase3Base := append([]string{"merge.phase2_join"}, phase12All...)
-	phase4Base := append([]string{"merge.phase2_join", "merge.phase3_join"}, append(append([]string{}, phase12All...), "worker.s183", "worker.s184", "worker.s185")...)
+}
 
-	withPrev := func(base []string, extra ...string) []string {
-		out := make([]string, 0, len(base)+len(extra))
-		out = append(out, base...)
-		out = append(out, extra...)
-		return out
-	}
+func stage12Phase3Base() []string {
+	return append([]string{"merge.phase2_join"}, stage12Phase12All()...)
+}
 
+func stage12Phase4Base() []string {
+	base := append([]string{}, stage12Phase12All()...)
+	base = append(base, "worker.s183", "worker.s184", "worker.s185")
+	return append([]string{"merge.phase2_join", "merge.phase3_join"}, base...)
+}
+
+func stage12WithPrev(base []string, extra ...string) []string {
+	out := make([]string, 0, len(base)+len(extra))
+	out = append(out, base...)
+	out = append(out, extra...)
+	return out
+}
+
+func stage12Slices(now time.Time) []stage12SliceSpec {
+	var out []stage12SliceSpec
+	out = append(out, stage12SlicesPart1(now)...)
+	out = append(out, stage12SlicesPart2(now)...)
+	out = append(out, stage12SlicesPart3(now)...)
+	out = append(out, stage12SlicesPart4(now)...)
+	out = append(out, stage12SlicesPart5(now)...)
+	out = append(out, stage12SlicesPart6(now)...)
+	out = append(out, stage12SlicesPart7(now)...)
+	return out
+}
+
+func stage12SlicesPart1(now time.Time) []stage12SliceSpec {
 	return []stage12SliceSpec{
 		{
 			addr:         "worker.s175",
@@ -247,6 +287,11 @@ func stage12Slices(now time.Time) []stage12SliceSpec {
 			},
 			summaryMD: "# Slice 176 — `nib/daprhost`, `nib/relay`, `nib/actorspec`, `nib/actorrt`, `nib/specgen`\n\n## Summary\nExtracted the actor runtime, outbox relay bus, Dapr host adapter, and model-driven spec generator into `nib/` with zero `internal/` imports.\n\n## Verification\n- `go test ./nib/daprhost/... ./nib/relay/... ./nib/actorrt/... ./nib/specgen/...`: PASS\n- `go run ./scripts/check-go-quality.go`: exit 0\n",
 		},
+	}
+}
+
+func stage12SlicesPart2(now time.Time) []stage12SliceSpec {
+	return []stage12SliceSpec{
 		{
 			addr:         "worker.s177",
 			slug:         "177-nib-sched-sysinfo-devicehealth-and-core-spec",
@@ -309,6 +354,11 @@ func stage12Slices(now time.Time) []stage12SliceSpec {
 			},
 			summaryMD: "# Slice 178 — `nib/hcl`, `nib/provider`, `nib/mcp`, `nib/tool/spec`\n\n## Summary\nExtracted HCL configuration decoding, module resolution, provider specs, MCP server definitions, and tool schema types into `nib/`.\n\n## Verification\n- `go run ./scripts/check-go-quality.go`: exit 0\n",
 		},
+	}
+}
+
+func stage12SlicesPart3(now time.Time) []stage12SliceSpec {
+	return []stage12SliceSpec{
 		{
 			addr:         "worker.s179",
 			slug:         "179-nib-sandbox-spec-harness-installer-and-plan",
@@ -360,6 +410,11 @@ func stage12Slices(now time.Time) []stage12SliceSpec {
 			},
 			summaryMD: "# Slice 180 — `nib/sandbox/runtime` Extraction\n\n## Summary\nDecoupled the multi-runtime container engine (`podman`, `docker`, `nerdctl`, `katacontainer`, `gvisor`) and RSA-4096 mTLS sidecar orchestration into `nib/sandbox/runtime`.\n\n## Verification\n- `go test ./nib/sandbox/...`: PASS\n- `go run ./scripts/check-go-quality.go`: exit 0\n",
 		},
+	}
+}
+
+func stage12SlicesPart4(now time.Time) []stage12SliceSpec {
+	return []stage12SliceSpec{
 		{
 			addr:         "worker.s181",
 			slug:         "181-nib-harness-runtime-and-tool-runtime",
@@ -421,6 +476,11 @@ func stage12Slices(now time.Time) []stage12SliceSpec {
 			},
 			summaryMD: "# Slice 182 — `nib/artifact` & `nib/checkpoint`\n\n## Summary\nExtracted artifact packaging/verification and structured checkpoint/diary records into `nib/`.\n\n## Verification\n- `go test ./nib/artifact/... ./nib/checkpoint/...`: PASS\n- `go run ./scripts/check-go-quality.go`: exit 0\n",
 		},
+	}
+}
+
+func stage12SlicesPart5(now time.Time) []stage12SliceSpec {
+	return []stage12SliceSpec{
 		{
 			addr:         "worker.s184",
 			slug:         "184-split-generic-nib-session-from-sofa-hooks",
@@ -431,7 +491,7 @@ func stage12Slices(now time.Time) []stage12SliceSpec {
 			epoch:        1,
 			commitSHA:    "18403a4b5c6d7e8f9a0b1c2d3e4f5061728394a5",
 			baseSHA:      "2000phase2join9a0b1c2d3e4f5061728394a5b6",
-			deps:         phase3Base,
+			deps:         stage12Phase3Base(),
 			completedMin: 26,
 			checkpoints: []checkpoint.CheckpointRecord{
 				{
@@ -452,7 +512,6 @@ func stage12Slices(now time.Time) []stage12SliceSpec {
 			},
 			summaryMD: "# Slice 184 — Split Generic `nib/session` from `sofa` Hooks\n\n## Summary\nExtracted the generic agent session runner, board conversation timeline, pause gate, and tool-gate kernel into `nib/session` while keeping concrete QC ledger and duo-review arbitration in `internal/session` behind a clean SPI.\n\n## Verification\n- `go test ./nib/session/... ./internal/session/...`: PASS\n- `go run ./scripts/check-go-quality.go`: exit 0\n",
 		},
-		// --- Actively RUNNING in parallel (Phase 3 midpoint) ---
 		{
 			addr:         Stage12RunningNodeA,
 			slug:         "183-nib-actor-registry-and-formal-alignment",
@@ -463,7 +522,7 @@ func stage12Slices(now time.Time) []stage12SliceSpec {
 			epoch:        2,
 			commitSHA:    "1830293a4b5c6d7e8f9a0b1c2d3e4f5061728394",
 			baseSHA:      "2000phase2join9a0b1c2d3e4f5061728394a5b6",
-			deps:         phase3Base,
+			deps:         stage12Phase3Base(),
 			completedMin: 0,
 			checkpoints: []checkpoint.CheckpointRecord{
 				{
@@ -491,6 +550,11 @@ func stage12Slices(now time.Time) []stage12SliceSpec {
 				{ID: "s183-a1", TimelineSeq: 5, Epoch: 2, Kind: session.ConversationKindAgentReply, Text: "Verified in epoch 2: `gen_tla_qualified_req_test.go` passes with both `nib/actor/registry` and `internal/actor/registry` alias bindings. Running QC audit now.", CreatedAt: now.Add(-5 * time.Minute)},
 			},
 		},
+	}
+}
+
+func stage12SlicesPart6(now time.Time) []stage12SliceSpec {
+	return []stage12SliceSpec{
 		{
 			addr:         Stage12RunningNodeB,
 			slug:         "185-extract-nib-worker-executor-spi",
@@ -501,7 +565,7 @@ func stage12Slices(now time.Time) []stage12SliceSpec {
 			epoch:        1,
 			commitSHA:    "18504b5c6d7e8f9a0b1c2d3e4f5061728394a5b6",
 			baseSHA:      "18403a4b5c6d7e8f9a0b1c2d3e4f5061728394a5",
-			deps:         withPrev(phase3Base, "worker.s184"),
+			deps:         stage12WithPrev(stage12Phase3Base(), "worker.s184"),
 			completedMin: 0,
 			checkpoints: []checkpoint.CheckpointRecord{
 				{
@@ -525,7 +589,6 @@ func stage12Slices(now time.Time) []stage12SliceSpec {
 				{ID: "s185-a1", TimelineSeq: 3, Epoch: 1, Kind: session.ConversationKindAgentReply, Text: "Integration build-tag vet is green. Finishing final executor SPI edge-case tests before invoking gatekeeper.", CreatedAt: now.Add(-3 * time.Minute)},
 			},
 		},
-		// --- Pending Phase 4 downstream slices ---
 		{
 			addr:    "worker.s186",
 			slug:    "186-move-nib-worker-daemon",
@@ -533,7 +596,7 @@ func stage12Slices(now time.Time) []stage12SliceSpec {
 			harness: "codex",
 			sandbox: "katacontainer",
 			status:  node.StatusPending,
-			deps:    phase4Base,
+			deps:    stage12Phase4Base(),
 		},
 		{
 			addr:    "worker.s187",
@@ -542,7 +605,7 @@ func stage12Slices(now time.Time) []stage12SliceSpec {
 			harness: "copilot",
 			sandbox: "podman",
 			status:  node.StatusPending,
-			deps:    withPrev(phase4Base, "worker.s186"),
+			deps:    stage12WithPrev(stage12Phase4Base(), "worker.s186"),
 		},
 		{
 			addr:    "worker.s188",
@@ -551,7 +614,7 @@ func stage12Slices(now time.Time) []stage12SliceSpec {
 			harness: "codex",
 			sandbox: "docker",
 			status:  node.StatusPending,
-			deps:    withPrev(phase4Base, "worker.s186", "worker.s187"),
+			deps:    stage12WithPrev(stage12Phase4Base(), "worker.s186", "worker.s187"),
 		},
 		{
 			addr:    "worker.s189",
@@ -560,8 +623,13 @@ func stage12Slices(now time.Time) []stage12SliceSpec {
 			harness: "copilot",
 			sandbox: "katacontainer",
 			status:  node.StatusPending,
-			deps:    withPrev(phase4Base, "worker.s186", "worker.s187", "worker.s188"),
+			deps:    stage12WithPrev(stage12Phase4Base(), "worker.s186", "worker.s187", "worker.s188"),
 		},
+	}
+}
+
+func stage12SlicesPart7(now time.Time) []stage12SliceSpec {
+	return []stage12SliceSpec{
 		{
 			addr:    "worker.s190",
 			slug:    "190-move-nib-actor-run-and-operator",
@@ -569,7 +637,7 @@ func stage12Slices(now time.Time) []stage12SliceSpec {
 			harness: "codex",
 			sandbox: "podman",
 			status:  node.StatusPending,
-			deps:    withPrev(phase4Base, "worker.s186", "worker.s187", "worker.s188", "worker.s189"),
+			deps:    stage12WithPrev(stage12Phase4Base(), "worker.s186", "worker.s187", "worker.s188", "worker.s189"),
 		},
 		{
 			addr:    "worker.s191",
@@ -578,7 +646,7 @@ func stage12Slices(now time.Time) []stage12SliceSpec {
 			harness: "copilot",
 			sandbox: "docker",
 			status:  node.StatusPending,
-			deps:    withPrev(phase4Base, "worker.s186", "worker.s187", "worker.s188", "worker.s189", "worker.s190"),
+			deps:    stage12WithPrev(stage12Phase4Base(), "worker.s186", "worker.s187", "worker.s188", "worker.s189", "worker.s190"),
 		},
 		{
 			addr:    "worker.s192",
@@ -587,7 +655,7 @@ func stage12Slices(now time.Time) []stage12SliceSpec {
 			harness: "codex",
 			sandbox: "katacontainer",
 			status:  node.StatusPending,
-			deps:    withPrev(phase4Base, "worker.s186", "worker.s187", "worker.s188", "worker.s189", "worker.s190", "worker.s191"),
+			deps:    stage12WithPrev(stage12Phase4Base(), "worker.s186", "worker.s187", "worker.s188", "worker.s189", "worker.s190", "worker.s191"),
 		},
 	}
 }
@@ -600,15 +668,7 @@ func seedStage12Run(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, no
 		return err
 	}
 
-	phase12All := []string{
-		"worker.s175", "worker.s176", "worker.s177", "worker.s178",
-		"worker.s179", "worker.s180", "worker.s181", "worker.s182",
-	}
-	phase3All := append([]string{"merge.phase2_join"}, append(append([]string{}, phase12All...), "worker.s183", "worker.s184", "worker.s185")...)
-	allUpstream := append([]string{"merge.phase2_join", "merge.phase3_join"}, append(append([]string{}, phase12All...),
-		"worker.s183", "worker.s184", "worker.s185", "worker.s186", "worker.s187",
-		"worker.s188", "worker.s189", "worker.s190", "worker.s191", "worker.s192")...)
-
+	phase12All, phase3All, allUpstream := stage12RunDependencies()
 	repoURL := "https://github.com/example-org/sofa.git"
 	publishedArts := make(map[string]artifact.PublishedArtifact)
 	runNodes := make([]run.NodeRunSummary, 0, len(slices)+3)
@@ -616,153 +676,21 @@ func seedStage12Run(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, no
 	// Add merge and preserve nodes matching the real Stage 12 DAG.
 	phase2Branch := "sofa/work/" + RunIDStage12 + "/merge_phase2_join"
 	phase2Commit := "2000phase2join9a0b1c2d3e4f5061728394a5b6"
-	runNodes = append(runNodes,
-		run.NodeRunSummary{
-			Address:          "merge.phase2_join",
-			CanonicalAddress: "merge.phase2_join",
-			Kind:             "merge",
-			Status:           node.StatusSucceeded,
-			CurrentEpoch:     0,
-			WorkBranch:       phase2Branch,
-			CommitSHA:        phase2Commit,
-			RepoURL:          repoURL,
-			BaseSHA:          "1750a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c",
-			DependsOn:        phase12All,
-		},
-		run.NodeRunSummary{
-			Address:          "merge.phase3_join",
-			CanonicalAddress: "merge.phase3_join",
-			Kind:             "merge",
-			Status:           node.StatusPending,
-			CurrentEpoch:     0,
-			RepoURL:          repoURL,
-			DependsOn:        phase3All,
-		},
-		run.NodeRunSummary{
-			Address:          "preserve.stage12_branch",
-			CanonicalAddress: "preserve.stage12_branch",
-			Kind:             "preserve",
-			Status:           node.StatusPending,
-			CurrentEpoch:     0,
-			DependsOn:        allUpstream,
-		},
-	)
+	runNodes = append(runNodes, stage12BaseRunNodes(phase12All, phase3All, allUpstream, repoURL, phase2Branch, phase2Commit)...)
 
-	// Seed logs for merge.phase2_join.
-	if err := seedLogShard(ctx, blobs, RunIDStage12, "merge.phase2_join", 0, []daemon.LogEvent{
-		{Timestamp: now.Add(-64 * time.Minute), RunID: RunIDStage12, NodeAddr: "merge.phase2_join", Epoch: 0, ProcessID: "worker-cpu-build-02", EventID: "m2-1", Kind: "system", Text: "Merging Phase 1-2 parallel branches (worker.s176, worker.s181, worker.s182) onto base 1750a1b2c3d4", SessionRole: "merge", Round: 1},
-		{Timestamp: now.Add(-63 * time.Minute), RunID: RunIDStage12, NodeAddr: "merge.phase2_join", Epoch: 0, ProcessID: "worker-cpu-build-02", EventID: "m2-2", Kind: "tool_call", ToolName: "run_command", Text: "go run ./scripts/check-go-quality.go", SessionRole: "gatekeeper", Round: 1},
-		{Timestamp: now.Add(-61 * time.Minute), RunID: RunIDStage12, NodeAddr: "merge.phase2_join", Epoch: 0, ProcessID: "worker-cpu-build-02", EventID: "m2-3", Kind: "tool_result", ToolName: "run_command", Text: "Gatekeeper go_quality_and_nibboundary exited 0 (0 boundary violations, all packages green)", SessionRole: "gatekeeper", Round: 1},
-		{Timestamp: now.Add(-60 * time.Minute), RunID: RunIDStage12, NodeAddr: "merge.phase2_join", Epoch: 0, ProcessID: "worker-cpu-build-02", EventID: "m2-4", Kind: "assistant_delta", Text: "Published integration branch " + phase2Branch + " at commit " + phase2Commit[:12], SessionRole: "merge", Round: 1},
-	}); err != nil {
+	if err := seedStage12MergeLogs(ctx, blobs, now, phase2Branch, phase2Commit); err != nil {
 		return err
 	}
 
 	// Build each worker node summary, NodeState, artifacts, and logs.
 	for idx, sp := range slices {
-		workBranch := ""
-		if sp.status != node.StatusPending {
-			workBranch = "sofa/work/" + RunIDStage12 + "/" + strings.ReplaceAll(sp.addr, ".", "_")
-		}
-
-		var nodeArts []artifact.PublishedArtifact
-		if sp.summaryMD != "" {
-			artID := fmt.Sprintf("art-stage12-%s-summary", strings.TrimPrefix(sp.addr, "worker."))
-			artKey := fmt.Sprintf("artifacts/%s/%s/summary.md", RunIDStage12, strings.ReplaceAll(sp.addr, ".", "_"))
-			pub, err := putArtifact(ctx, blobs, artID, "summary", "markdown", "summary.md", artKey, sp.summaryMD)
-			if err != nil {
-				return err
-			}
-			nodeArts = append(nodeArts, pub)
-			publishedArts[pub.ID] = pub
-		}
-
-		runNodes = append(runNodes, run.NodeRunSummary{
-			Address:          sp.addr,
-			CanonicalAddress: sp.addr,
-			Kind:             "worker",
-			Status:           sp.status,
-			CurrentEpoch:     sp.epoch,
-			WorkBranch:       workBranch,
-			CommitSHA:        sp.commitSHA,
-			Artifacts:        nodeArts,
-			RepoURL:          repoURL,
-			BaseSHA:          sp.baseSHA,
-			DependsOn:        sp.deps,
-		})
-
-		workerModel := "gpt-5-codex"
-		if sp.harness == "copilot" {
-			workerModel = "claude-sonnet-4"
-		}
-		procID := "worker-cpu-build-02"
-		if idx%2 == 0 {
-			procID = "worker-gpu-h100-01"
-		}
-
-		ns := &node.GetNodeStateResp{
-			RunID:        RunIDStage12,
-			NodeAddr:     sp.addr,
-			CurrentEpoch: sp.epoch,
-			Status:       sp.status,
-			WorkerConfig: makeStage12WorkerConfig(sp),
-			Checkpoints:  sp.checkpoints,
-			Conversation: sp.conversation,
-		}
-		if sp.status != node.StatusPending {
-			ns.WorkerProcessID = procID
-			ns.WorkerSession = &node.SessionConfigSummary{
-				Model:           workerModel,
-				ReasoningEffort: "high",
-				Harness:         sp.harness,
-				Sandbox:         sp.sandbox,
-				MaxQCRounds:     3,
-			}
-			ns.QCSession = &node.SessionConfigSummary{
-				Model:           "claude-opus-4",
-				Profile:         "stage12-qc-auditor",
-				ReasoningEffort: "high",
-				ModelProvider:   "model_provider.anthropic",
-				Harness:         "claude",
-				Sandbox:         sp.sandbox,
-				MaxQCRounds:     3,
-			}
-		}
-		b.nodes[nodeKey(RunIDStage12, sp.addr)] = ns
-
-		// Seed realistic log shards for completed & running workers.
-		switch sp.status {
-		case node.StatusSucceeded:
-			if err := seedStage12CompletedLogs(ctx, blobs, sp, procID, workerModel, now); err != nil {
-				return err
-			}
-		case node.StatusRunning:
-			if err := seedStage12RunningLogs(ctx, blobs, sp, procID, workerModel, now); err != nil {
-				return err
-			}
+		if err := b.seedStage12WorkerNode(ctx, blobs, sp, idx, repoURL, publishedArts, &runNodes, now); err != nil {
+			return err
 		}
 	}
 
 	// Register non-worker NodeState entries so every node in the DAG is queryable.
-	b.nodes[nodeKey(RunIDStage12, "merge.phase2_join")] = &node.GetNodeStateResp{
-		RunID:           RunIDStage12,
-		NodeAddr:        "merge.phase2_join",
-		CurrentEpoch:    0,
-		Status:          node.StatusSucceeded,
-		WorkerProcessID: "worker-cpu-build-02",
-	}
-	b.nodes[nodeKey(RunIDStage12, "merge.phase3_join")] = &node.GetNodeStateResp{
-		RunID:        RunIDStage12,
-		NodeAddr:     "merge.phase3_join",
-		CurrentEpoch: 0,
-		Status:       node.StatusPending,
-	}
-	b.nodes[nodeKey(RunIDStage12, "preserve.stage12_branch")] = &node.GetNodeStateResp{
-		RunID:        RunIDStage12,
-		NodeAddr:     "preserve.stage12_branch",
-		CurrentEpoch: 0,
-		Status:       node.StatusPending,
-	}
+	b.registerStage12NonWorkerNodes()
 
 	b.runs[RunIDStage12] = &run.GetRunStateResp{
 		RunID:       RunIDStage12,
@@ -785,6 +713,173 @@ func seedStage12Run(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, no
 	}
 	b.runOrder = append(b.runOrder, RunIDStage12)
 	return nil
+}
+
+func stage12RunDependencies() (phase12All, phase3All, allUpstream []string) {
+	phase12All = []string{
+		"worker.s175", "worker.s176", "worker.s177", "worker.s178",
+		"worker.s179", "worker.s180", "worker.s181", "worker.s182",
+	}
+	phase3All = append(append([]string{"merge.phase2_join"}, phase12All...), "worker.s183", "worker.s184", "worker.s185")
+	allUpstream = append(append([]string{"merge.phase2_join", "merge.phase3_join"}, phase12All...),
+		"worker.s183", "worker.s184", "worker.s185", "worker.s186", "worker.s187",
+		"worker.s188", "worker.s189", "worker.s190", "worker.s191", "worker.s192")
+	return phase12All, phase3All, allUpstream
+}
+
+func stage12BaseRunNodes(phase12All, phase3All, allUpstream []string, repoURL, phase2Branch, phase2Commit string) []run.NodeRunSummary {
+	return []run.NodeRunSummary{
+		{
+			Address:          "merge.phase2_join",
+			CanonicalAddress: "merge.phase2_join",
+			Kind:             "merge",
+			Status:           node.StatusSucceeded,
+			CurrentEpoch:     0,
+			WorkBranch:       phase2Branch,
+			CommitSHA:        phase2Commit,
+			RepoURL:          repoURL,
+			BaseSHA:          "1750a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c",
+			DependsOn:        phase12All,
+		},
+		{
+			Address:          "merge.phase3_join",
+			CanonicalAddress: "merge.phase3_join",
+			Kind:             "merge",
+			Status:           node.StatusPending,
+			CurrentEpoch:     0,
+			RepoURL:          repoURL,
+			DependsOn:        phase3All,
+		},
+		{
+			Address:          "preserve.stage12_branch",
+			CanonicalAddress: "preserve.stage12_branch",
+			Kind:             "preserve",
+			Status:           node.StatusPending,
+			CurrentEpoch:     0,
+			DependsOn:        allUpstream,
+		},
+	}
+}
+
+func seedStage12MergeLogs(ctx context.Context, blobs *MemBlobStore, now time.Time, phase2Branch, phase2Commit string) error {
+	return seedLogShard(ctx, blobs, RunIDStage12, "merge.phase2_join", 0, []daemon.LogEvent{
+		{Timestamp: now.Add(-64 * time.Minute), RunID: RunIDStage12, NodeAddr: "merge.phase2_join", Epoch: 0, ProcessID: "worker-cpu-build-02", EventID: "m2-1", Kind: "system", Text: "Merging Phase 1-2 parallel branches (worker.s176, worker.s181, worker.s182) onto base 1750a1b2c3d4", SessionRole: "merge", Round: 1},
+		{Timestamp: now.Add(-63 * time.Minute), RunID: RunIDStage12, NodeAddr: "merge.phase2_join", Epoch: 0, ProcessID: "worker-cpu-build-02", EventID: "m2-2", Kind: "tool_call", ToolName: "run_command", Text: "go run ./scripts/check-go-quality.go", SessionRole: "gatekeeper", Round: 1},
+		{Timestamp: now.Add(-61 * time.Minute), RunID: RunIDStage12, NodeAddr: "merge.phase2_join", Epoch: 0, ProcessID: "worker-cpu-build-02", EventID: "m2-3", Kind: "tool_result", ToolName: "run_command", Text: "Gatekeeper go_quality_and_nibboundary exited 0 (0 boundary violations, all packages green)", SessionRole: "gatekeeper", Round: 1},
+		{Timestamp: now.Add(-60 * time.Minute), RunID: RunIDStage12, NodeAddr: "merge.phase2_join", Epoch: 0, ProcessID: "worker-cpu-build-02", EventID: "m2-4", Kind: "assistant_delta", Text: "Published integration branch " + phase2Branch + " at commit " + phase2Commit[:12], SessionRole: "merge", Round: 1},
+	})
+}
+
+func (b *DemoBackend) seedStage12WorkerNode(ctx context.Context, blobs *MemBlobStore, sp stage12SliceSpec, idx int, repoURL string, publishedArts map[string]artifact.PublishedArtifact, runNodes *[]run.NodeRunSummary, now time.Time) error {
+	workBranch := ""
+	if sp.status != node.StatusPending {
+		workBranch = "sofa/work/" + RunIDStage12 + "/" + strings.ReplaceAll(sp.addr, ".", "_")
+	}
+	nodeArts, err := stage12NodeArtifacts(ctx, blobs, sp, publishedArts)
+	if err != nil {
+		return err
+	}
+	*runNodes = append(*runNodes, run.NodeRunSummary{
+		Address:          sp.addr,
+		CanonicalAddress: sp.addr,
+		Kind:             "worker",
+		Status:           sp.status,
+		CurrentEpoch:     sp.epoch,
+		WorkBranch:       workBranch,
+		CommitSHA:        sp.commitSHA,
+		Artifacts:        nodeArts,
+		RepoURL:          repoURL,
+		BaseSHA:          sp.baseSHA,
+		DependsOn:        sp.deps,
+	})
+
+	workerModel := "gpt-5-codex"
+	if sp.harness == "copilot" {
+		workerModel = "claude-sonnet-4"
+	}
+	procID := "worker-cpu-build-02"
+	if idx%2 == 0 {
+		procID = "worker-gpu-h100-01"
+	}
+	b.nodes[nodeKey(RunIDStage12, sp.addr)] = stage12NodeState(sp, workerModel, procID)
+
+	// Seed realistic log shards for completed & running workers.
+	switch sp.status {
+	case node.StatusSucceeded:
+		return seedStage12CompletedLogs(ctx, blobs, sp, procID, workerModel, now)
+	case node.StatusRunning:
+		return seedStage12RunningLogs(ctx, blobs, sp, procID, workerModel, now)
+	}
+	return nil
+}
+
+func stage12NodeArtifacts(ctx context.Context, blobs *MemBlobStore, sp stage12SliceSpec, publishedArts map[string]artifact.PublishedArtifact) ([]artifact.PublishedArtifact, error) {
+	if sp.summaryMD == "" {
+		return nil, nil
+	}
+	artID := fmt.Sprintf("art-stage12-%s-summary", strings.TrimPrefix(sp.addr, "worker."))
+	artKey := fmt.Sprintf("artifacts/%s/%s/summary.md", RunIDStage12, strings.ReplaceAll(sp.addr, ".", "_"))
+	pub, err := putArtifact(ctx, blobs, artID, "summary", "markdown", "summary.md", artKey, sp.summaryMD)
+	if err != nil {
+		return nil, err
+	}
+	publishedArts[pub.ID] = pub
+	return []artifact.PublishedArtifact{pub}, nil
+}
+
+func stage12NodeState(sp stage12SliceSpec, workerModel, procID string) *node.GetNodeStateResp {
+	ns := &node.GetNodeStateResp{
+		RunID:        RunIDStage12,
+		NodeAddr:     sp.addr,
+		CurrentEpoch: sp.epoch,
+		Status:       sp.status,
+		WorkerConfig: makeStage12WorkerConfig(sp),
+		Checkpoints:  sp.checkpoints,
+		Conversation: sp.conversation,
+	}
+	if sp.status == node.StatusPending {
+		return ns
+	}
+	ns.WorkerProcessID = procID
+	ns.WorkerSession = &node.SessionConfigSummary{
+		Model:           workerModel,
+		ReasoningEffort: "high",
+		Harness:         sp.harness,
+		Sandbox:         sp.sandbox,
+		MaxQCRounds:     3,
+	}
+	ns.QCSession = &node.SessionConfigSummary{
+		Model:           "claude-opus-4",
+		Profile:         "stage12-qc-auditor",
+		ReasoningEffort: "high",
+		ModelProvider:   "model_provider.anthropic",
+		Harness:         "claude",
+		Sandbox:         sp.sandbox,
+		MaxQCRounds:     3,
+	}
+	return ns
+}
+
+func (b *DemoBackend) registerStage12NonWorkerNodes() {
+	b.nodes[nodeKey(RunIDStage12, "merge.phase2_join")] = &node.GetNodeStateResp{
+		RunID:           RunIDStage12,
+		NodeAddr:        "merge.phase2_join",
+		CurrentEpoch:    0,
+		Status:          node.StatusSucceeded,
+		WorkerProcessID: "worker-cpu-build-02",
+	}
+	b.nodes[nodeKey(RunIDStage12, "merge.phase3_join")] = &node.GetNodeStateResp{
+		RunID:        RunIDStage12,
+		NodeAddr:     "merge.phase3_join",
+		CurrentEpoch: 0,
+		Status:       node.StatusPending,
+	}
+	b.nodes[nodeKey(RunIDStage12, "preserve.stage12_branch")] = &node.GetNodeStateResp{
+		RunID:        RunIDStage12,
+		NodeAddr:     "preserve.stage12_branch",
+		CurrentEpoch: 0,
+		Status:       node.StatusPending,
+	}
 }
 
 func seedStage12CompletedLogs(ctx context.Context, blobs *MemBlobStore, sp stage12SliceSpec, procID, workerModel string, now time.Time) error {
@@ -869,7 +964,31 @@ func buildStage12PlanArchive(ctx context.Context, store *MemBlobStore, blobKey s
 	}
 
 	var hclBuf strings.Builder
-	hclBuf.WriteString(`variable "repo_url" {
+	hclBuf.WriteString(stage12PlanHCLPreamble)
+	nodes, lineCursor := buildStage12WorkerSpecs(slices, &hclBuf)
+	nodes = append(nodes, buildStage12MergeSpecs(lineCursor, &hclBuf)...)
+
+	hclPath := filepath.Join(configDir, "main.sofa.hcl")
+	if err := os.WriteFile(hclPath, []byte(hclBuf.String()), 0o644); err != nil {
+		return blob.ObjectMeta{}, err
+	}
+
+	planned, err := plan.New(plan.Args{
+		Directory:  configDir,
+		BundlePath: "config",
+		Nodes:      nodes,
+		Context: map[string]cty.Value{
+			"var": stage12PlanVars(),
+		},
+	})
+	if err != nil {
+		return blob.ObjectMeta{}, fmt.Errorf("construct stage12 demo plan: %w", err)
+	}
+
+	return saveStage12PlanArchive(ctx, store, blobKey, tmpDir, configDir, planned)
+}
+
+const stage12PlanHCLPreamble = `variable "repo_url" {
   type        = string
   default     = "https://github.com/example-org/sofa.git"
   description = "Git repository URL for the Stage 12 nib substrate extraction pipeline."
@@ -916,17 +1035,19 @@ variable "qc_api_key" {
   sensitive   = true
   description = "Sensitive API key for QC model provider (masked in Variables drawer)."
 }
-`)
+`
 
+func buildStage12WorkerSpecs(slices []stage12SliceSpec, hclBuf *strings.Builder) ([]plan.NodeSpec, int) {
 	nodes := make([]plan.NodeSpec, 0, len(slices)+3)
 	lineCursor := 50
 	for _, sp := range slices {
 		name := strings.TrimPrefix(sp.addr, "worker.")
+		prompt := fmt.Sprintf("Implement Stage 12 Slice %s (%s).", strings.TrimPrefix(name, "s"), sp.slug)
 		src := fmt.Sprintf(`worker %q {
   harness = harness.%s
   sandbox = sandbox.%s
-  prompt  = "Implement Stage 12 Slice %s (%s)."
-}`, name, sp.harness, sp.sandbox, strings.TrimPrefix(name, "s"), sp.slug)
+  prompt  = %q
+}`, name, sp.harness, sp.sandbox, prompt)
 		hclBuf.WriteString("\n" + src + "\n")
 		nodes = append(nodes, plan.NodeSpec{
 			Address:          sp.addr,
@@ -934,7 +1055,7 @@ variable "qc_api_key" {
 			Kind:             "worker",
 			Dependencies:     sp.deps,
 			Config: cty.ObjectVal(map[string]cty.Value{
-				"prompt":  cty.StringVal(fmt.Sprintf("Implement Stage 12 Slice %s (%s).", strings.TrimPrefix(name, "s"), sp.slug)),
+				"prompt":  cty.StringVal(prompt),
 				"harness": cty.StringVal("harness." + sp.harness),
 				"sandbox": cty.StringVal("sandbox." + sp.sandbox),
 			}),
@@ -949,7 +1070,10 @@ variable "qc_api_key" {
 		})
 		lineCursor += 6
 	}
+	return nodes, lineCursor
+}
 
+func buildStage12MergeSpecs(lineCursor int, hclBuf *strings.Builder) []plan.NodeSpec {
 	phase2Src := `merge "phase2_join" {
   depends_on = [worker.s176, worker.s181, worker.s182]
 }`
@@ -961,8 +1085,8 @@ variable "qc_api_key" {
 }`
 	hclBuf.WriteString("\n" + phase2Src + "\n\n" + phase3Src + "\n\n" + preserveSrc + "\n")
 
-	nodes = append(nodes,
-		plan.NodeSpec{
+	return []plan.NodeSpec{
+		{
 			Address:          "merge.phase2_join",
 			CanonicalAddress: "merge.phase2_join",
 			Kind:             "merge",
@@ -970,7 +1094,7 @@ variable "qc_api_key" {
 			Config:           cty.EmptyObjectVal,
 			Origin:           plan.Origin{Filename: "main.sofa.hcl", StartLine: lineCursor, StartColumn: 1, EndLine: lineCursor + 2, EndColumn: 2, Source: phase2Src},
 		},
-		plan.NodeSpec{
+		{
 			Address:          "merge.phase3_join",
 			CanonicalAddress: "merge.phase3_join",
 			Kind:             "merge",
@@ -978,7 +1102,7 @@ variable "qc_api_key" {
 			Config:           cty.EmptyObjectVal,
 			Origin:           plan.Origin{Filename: "main.sofa.hcl", StartLine: lineCursor + 4, StartColumn: 1, EndLine: lineCursor + 6, EndColumn: 2, Source: phase3Src},
 		},
-		plan.NodeSpec{
+		{
 			Address:          "preserve.stage12_branch",
 			CanonicalAddress: "preserve.stage12_branch",
 			Kind:             "preserve",
@@ -986,14 +1110,11 @@ variable "qc_api_key" {
 			Config:           cty.EmptyObjectVal,
 			Origin:           plan.Origin{Filename: "main.sofa.hcl", StartLine: lineCursor + 8, StartColumn: 1, EndLine: lineCursor + 10, EndColumn: 2, Source: preserveSrc},
 		},
-	)
-
-	hclPath := filepath.Join(configDir, "main.sofa.hcl")
-	if err := os.WriteFile(hclPath, []byte(hclBuf.String()), 0o644); err != nil {
-		return blob.ObjectMeta{}, err
 	}
+}
 
-	varSnapshot := cty.ObjectVal(map[string]cty.Value{
+func stage12PlanVars() cty.Value {
+	return cty.ObjectVal(map[string]cty.Value{
 		"repo_url":           cty.StringVal("https://github.com/example-org/sofa.git"),
 		"base_branch":        cty.StringVal("main"),
 		"work_sandbox_image": cty.StringVal("ghcr.io/example-org/sofa-dev:go1.27-node22"),
@@ -1003,19 +1124,9 @@ variable "qc_api_key" {
 		"work_api_key":       cty.StringVal("demo-masked-work-key"),
 		"qc_api_key":         cty.StringVal("demo-masked-qc-key"),
 	})
+}
 
-	planned, err := plan.New(plan.Args{
-		Directory:  configDir,
-		BundlePath: "config",
-		Nodes:      nodes,
-		Context: map[string]cty.Value{
-			"var": varSnapshot,
-		},
-	})
-	if err != nil {
-		return blob.ObjectMeta{}, fmt.Errorf("construct stage12 demo plan: %w", err)
-	}
-
+func saveStage12PlanArchive(ctx context.Context, store *MemBlobStore, blobKey, tmpDir, configDir string, planned *plan.Plan) (blob.ObjectMeta, error) {
 	archivePath := filepath.Join(tmpDir, "stage12.sofaplan")
 	if err := plan.SaveArchive(archivePath, planned, plan.ArchiveSource{
 		ConfigDir:     configDir,

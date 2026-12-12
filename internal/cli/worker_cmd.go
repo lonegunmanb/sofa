@@ -35,311 +35,397 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func newWorkerCommand(opts Options) *cobra.Command {
-	var (
-		listen         string
-		appID          string
-		appAPIToken    string
-		daprGRPCPort   string
-		maxConcurrency int
-		pluginDir      string
-		stateDir       string
-		tempDir        string
-		runtimeBin     string
-		memoryReserve  string
-		cpuReserve     string
-		metaFlags      []string
-		ignoredGPUIDs  []string
-		disableGPU     bool
-		allowHost      bool
-		advertiseIP    string
-		nestedVirt     string
-		taintFlags     []string
-		bf             blobStoreFlags
-	)
+type workerCommandConfig struct {
+	listen         string
+	appID          string
+	appAPIToken    string
+	daprGRPCPort   string
+	maxConcurrency int
+	pluginDir      string
+	stateDir       string
+	tempDir        string
+	runtimeBin     string
+	memoryReserve  string
+	cpuReserve     string
+	metaFlags      []string
+	ignoredGPUIDs  []string
+	disableGPU     bool
+	allowHost      bool
+	advertiseIP    string
+	nestedVirt     string
+	taintFlags     []string
+	bf             blobStoreFlags
+}
 
+type workerStartup struct {
+	capacityFlags hostCapacityFlags
+	taints        []string
+	host          resolvedHostCapacity
+	listen        string
+	appID         string
+	appToken      string
+	grpcPort      string
+	daprAPIToken  string
+	toolCacheDir  string
+	tempDir       string
+}
+
+func newWorkerCommand(opts Options) *cobra.Command {
+	cfg := &workerCommandConfig{}
 	cmd := &cobra.Command{
 		Use:   "worker",
 		Short: "Run a standalone sofa compute worker daemon",
 		Args:  usageArgs(cobra.NoArgs),
 		RunE: func(command *cobra.Command, _ []string) error {
-			ctx := command.Context()
-			lookup := lookupEnvFunc(opts)
-
-			// An operator-supplied IP must fail as a usage error before any Dapr, blob store,
-			// or state-dir work; only auto-detection is allowed to degrade to a warning.
-			resolvedAdvertiseIP, advErr := ResolveWorkerAdvertiseIP(advertiseIP, lookup)
-			if advErr != nil {
-				return &usageError{err: advErr}
-			}
-
-			resolvedNestedVirt, nvErr := ResolveWorkerNestedVirt(nestedVirt, lookup)
-			if nvErr != nil {
-				return &usageError{err: nvErr}
-			}
-
-			// Startup taints are validated before Dapr, the BlobStore or the state dir are
-			// touched: an unset shell variable must never silently boot an untainted worker.
-			resolvedTaints, taintErr := ResolveWorkerTaints(taintFlags, command.Flags().Changed("taint"), lookup)
-			if taintErr != nil {
-				return &usageError{err: taintErr}
-			}
-
-			capacityFlags := hostCapacityFlags{
-				MemoryReserve:    memoryReserve,
-				CPUReserve:       cpuReserve,
-				Meta:             metaFlags,
-				IgnoredGPUIDs:    ignoredGPUIDs,
-				DisableGPU:       disableGPU,
-				AllowHostSandbox: allowHost,
-				AdvertiseIP:      resolvedAdvertiseIP,
-				NestedVirtMode:   resolvedNestedVirt,
-				Reader:           opts.HostReader,
-			}
-			// A standalone worker hard-fails on a missing NVIDIA CDI spec: a GPU worker that
-			// cannot start GPU containers is useless. `sofa server --dev` degrades instead.
-			resolvedHost, err := resolveHostCapacity(ctx, capacityFlags)
-			if err != nil {
-				return err
-			}
-			if resolvedHost.Warning != "" && command.ErrOrStderr() != nil {
-				_, _ = fmt.Fprintf(command.ErrOrStderr(), "sofa worker: warning: %s\n", resolvedHost.Warning)
-			}
-
-			resolvedListen := strings.TrimSpace(listen)
-			if resolvedListen == "" {
-				if port := envOrDefault(lookup, "APP_PORT", ""); port != "" {
-					resolvedListen = "127.0.0.1:" + port
-				} else {
-					resolvedListen = "127.0.0.1:50051"
-				}
-			}
-			resolvedAppID := strings.TrimSpace(appID)
-			if resolvedAppID == "" {
-				resolvedAppID = envOrDefault(lookup, "APP_ID", "")
-			}
-			resolvedAppToken := strings.TrimSpace(appAPIToken)
-			if resolvedAppToken == "" {
-				resolvedAppToken = envOrDefault(lookup, "APP_API_TOKEN", "")
-			}
-			resolvedGRPCPort := strings.TrimSpace(daprGRPCPort)
-			if resolvedGRPCPort == "" {
-				resolvedGRPCPort = envOrDefault(lookup, "DAPR_GRPC_PORT", "")
-			}
-			resolvedDaprAPIToken := envOrDefault(lookup, "DAPR_API_TOKEN", "")
-
-			toolCacheDir := ""
-			resolvedTempDir := strings.TrimSpace(tempDir)
-			if strings.TrimSpace(stateDir) != "" {
-				absState, err := filepath.Abs(stateDir)
-				if err != nil {
-					return fmt.Errorf("resolve state-dir: %w", err)
-				}
-				if err := os.MkdirAll(absState, 0o700); err != nil {
-					return fmt.Errorf("create state-dir %q: %w", absState, err)
-				}
-				toolCacheDir = filepath.Join(absState, "tool-cache")
-				if resolvedTempDir == "" {
-					resolvedTempDir = filepath.Join(absState, "worker-tmp")
-				}
-			}
-
-			// A global store exists only when the operator asked for one. --state-dir alone
-			// never implies <state-dir>/blobs: standalone workers default to zero-credential
-			// mode with one presigned store per task.
-			explicitBlobs, defaultBlobDir := resolveWorkerBlobFlags(bf, stateDir)
-			var blobStore blob.Store
-			if explicitBlobs {
-				opened, err := openBlobStore(ctx, bf, defaultBlobDir)
-				if err != nil {
-					return fmt.Errorf("initialize BlobStore: %w", err)
-				}
-				blobStore = opened
-			} else {
-				_, _ = fmt.Fprintln(command.OutOrStdout(),
-					"sofa worker: zero-credential mode — per-task presigned blob stores (pass --blob-dir or --s3-bucket to configure a global store)")
-			}
-
-			// dapr/go-sdk's internal client factory only reads the process environment,
-			// so export the resolved sidecar endpoint/token for the worker's lifetime.
-			restoreDaprEnv := setProcessEnv(daprProcessEnvOverrides(resolvedGRPCPort, resolvedDaprAPIToken))
-			defer restoreDaprEnv()
-
-			daprClient, err := connectExternalDaprClient(resolvedGRPCPort)
-			if err != nil {
-				return fmt.Errorf("connect external Dapr sidecar: %w", err)
-			}
-			defer daprClient.Close()
-
-			var cpClientRef atomic.Pointer[daprclient.Client]
-			cpClientRef.Store(&daprClient)
-			cpClientProvider := func() daprclient.Client {
-				c := cpClientRef.Load()
-				if c == nil {
-					return nil
-				}
-				return *c
-			}
-
-			if maxConcurrency <= 0 {
-				maxConcurrency = registry.DefaultWorkerMaxConcurrency
-			}
-			rtBin := strings.TrimSpace(runtimeBin)
-			containerEng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
-				RuntimeBin:  rtBin,
-				TLSTempRoot: resolvedTempDir,
-			})
-			eng := devSandboxEngine(containerEng)
-			platform := detectTargetPlatformBestEffort(ctx, containerEng)
-
-			adapter := &daprControlPlaneAdapter{provider: cpClientProvider}
-			wd, err := workerDaemonNew(daemon.Options{
-				AppID:                  resolvedAppID,
-				DevMode:                false,
-				AllowHostSandbox:       allowHost,
-				MaxConcurrency:         maxConcurrency,
-				Arch:                   platform.Key(),
-				InitialTaints:          resolvedTaints,
-				TotalMilliCPU:          resolvedHost.Capacity.TotalMilliCPU,
-				AllocatableMilliCPU:    resolvedHost.Capacity.AllocatableMilliCPU,
-				TotalMemoryBytes:       resolvedHost.Capacity.TotalMemoryBytes,
-				AllocatableMemoryBytes: resolvedHost.Capacity.AllocatableMemoryBytes,
-				Attributes:             resolvedHost.Attributes,
-				Devices:                resolvedHost.Devices,
-				DeviceProbe:            deviceHealthProbe(capacityFlags, resolvedHost.Devices),
-				Warnf:                  daemonWarnf(command, "sofa worker"),
-				Registry:               adapter,
-				PubSub:                 adapter,
-				BlobStore:              blobStore,
-				SandboxEngine:          eng,
-				NodeReporter:           adapter,
-				MergeReporter:          adapter,
-				TempDir:                resolvedTempDir,
-				PluginDir:              strings.TrimSpace(pluginDir),
-				TaskBlobURLMinter: func(ctx context.Context, runID, nodeAddr string, epoch uint64) (presigned.URLMinter, error) {
-					remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(cpClientProvider(), runID, nodeAddr, epoch)
-					if cpErr != nil {
-						return nil, cpErr
-					}
-					remoteCP.WithDomain(sofahooks.New())
-					return &nodeScopedURLMinter{cp: remoteCP, epoch: epoch}, nil
-				},
-				ActionExecutor: runner.NewSofaActionExecutor(),
-				TrapPoller:     runner.NewSofaTrapPoller(),
-				MergeExecutor:  runner.NewSofaMergeExecutor(),
-				SidecarOpener:  runner.NewSofaSidecarOpener(),
-				NodeExecutor: &runner.SofaNodeExecutor{
-					BlobStore: blobStore,
-					DepsProvider: func(ctx context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-						c := cpClientProvider()
-						remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
-						if cpErr != nil {
-							return runner.WorkerRunnerDeps{}, cpErr
-						}
-						remoteCP.WithDomain(sofahooks.New())
-						gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv})
-						nodeEng := sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
-							Host: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
-							Container: sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
-								RuntimeBin:  rtBin,
-								GitAdapter:  gitAdapter,
-								TLSTempRoot: resolvedTempDir,
-							}),
-						})
-						installer := harnessinstaller.NewInstaller()
-						taskStore := blobStore
-						if resolved, ok := daemon.TaskBlobStoreFromContext(ctx); ok {
-							taskStore = resolved
-						}
-						return runner.WorkerRunnerDeps{
-							ControlPlane:    remoteCP,
-							GitAdapter:      gitAdapter,
-							BlobStore:       taskStore,
-							ArtifactSvc:     artifact.NewService(taskStore, artifact.ServiceOptions{}),
-							SandboxEngine:   nodeEng,
-							SessionLauncher: devSessionLauncher(installer, toolCacheDir, 60*time.Second),
-							ToolExecFactory: func(containerID string) toolruntime.ContainerExecFunc {
-								return toolruntime.NewPodmanContainerExec(nodeEng, containerID)
-							},
-						}, nil
-					},
-				},
-			})
-			if err != nil {
-				return fmt.Errorf("create WorkerDaemon: %w", err)
-			}
-
-			mux := chi.NewRouter()
-			if resolvedAppToken != "" {
-				mux.Use(func(next http.Handler) http.Handler {
-					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						got := r.Header.Get(common.APITokenKey)
-						if subtle.ConstantTimeCompare([]byte(got), []byte(resolvedAppToken)) != 1 {
-							http.Error(w, "unauthorized dapr-api-token", http.StatusUnauthorized)
-							return
-						}
-						next.ServeHTTP(w, r)
-					})
-				})
-			}
-
-			svc := daprhttp.NewServiceWithMux(resolvedListen, mux)
-			if err := wd.RegisterHandlers(svc); err != nil {
-				return err
-			}
-
-			svcErrCh := make(chan error, 1)
-			go func() {
-				err := svc.Start()
-				if err != nil && !errors.Is(err, http.ErrServerClosed) {
-					svcErrCh <- err
-				}
-				close(svcErrCh)
-			}()
-
-			if err := wd.Start(ctx); err != nil {
-				_ = svc.Stop()
-				return fmt.Errorf("start WorkerDaemon: %w", err)
-			}
-
-			_, _ = fmt.Fprintf(command.OutOrStdout(), "sofa worker listening on %s (process_id=%s, app_id=%s, max_concurrency=%d)\n",
-				resolvedListen, wd.ProcessID(), wd.AppID(), maxConcurrency)
-
-			var runErr error
-			select {
-			case <-ctx.Done():
-			case err := <-svcErrCh:
-				if err != nil {
-					runErr = fmt.Errorf("worker callback server exited: %w", err)
-				}
-			}
-
-			shutCtx, shutCancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer shutCancel()
-			return errors.Join(runErr, wd.Stop(shutCtx), svc.Stop())
+			return runWorkerCommand(command, opts, cfg)
 		},
 	}
 
-	cmd.Flags().StringVar(&listen, "listen", "", "internal Dapr callback listen address (default 127.0.0.1:50051 or 127.0.0.1:$APP_PORT)")
-	cmd.Flags().StringVar(&appID, "app-id", "", "Dapr App ID (env: APP_ID; defaults to sofa-worker-<process_id>)")
-	cmd.Flags().StringVar(&appAPIToken, "app-api-token", "", "Dapr internal callback token (env: APP_API_TOKEN)")
-	cmd.Flags().StringVar(&daprGRPCPort, "dapr-grpc-port", "", "external Dapr sidecar gRPC port (env: DAPR_GRPC_PORT)")
-	cmd.Flags().IntVar(&maxConcurrency, "max-concurrency", registry.DefaultWorkerMaxConcurrency, "maximum concurrent node tasks")
-	cmd.Flags().StringVar(&pluginDir, "plugin-dir", "", "local harness plugin discovery directory")
-	cmd.Flags().StringVar(&stateDir, "state-dir", "", "optional worker state/cache directory")
-	cmd.Flags().StringVar(&tempDir, "temp-dir", "", "temporary workspace root")
-	cmd.Flags().StringVar(&runtimeBin, "runtime-bin", "", "explicit container runtime CLI binary override (defaults to dynamic dispatch per sandbox.runtime)")
-	cmd.Flags().StringVar(&memoryReserve, "memory-reserve", "", "memory reserved for the host; auto: min(1GiB, 10% of total RAM)")
-	cmd.Flags().StringVar(&cpuReserve, "cpu-reserve", "0", "cpu cores reserved for the host (decimal, e.g. 0.5)")
-	cmd.Flags().StringArrayVar(&metaFlags, "meta", nil, "node label key=value (repeatable)")
-	cmd.Flags().StringSliceVar(&ignoredGPUIDs, "ignored-gpu-ids", nil, "GPU device UUIDs to skip, comma-separated or repeated (case-insensitive)")
-	cmd.Flags().BoolVar(&disableGPU, "disable-gpu", false, "run as a CPU-only node: skip GPU probing and the NVIDIA CDI startup check")
-	cmd.Flags().BoolVar(&allowHost, "allow-host-sandbox", false, `accept "sandbox { runtime = \"host\" }" work on this machine (advertised as "host" in the runtime capability; the control plane must also allow it)`)
-	cmd.Flags().StringVar(&advertiseIP, "advertise-ip", "", "IP address advertised to the control plane and UI (overrides auto-detection; env SOFA_WORKER_ADVERTISE_IP)")
-	cmd.Flags().StringVar(&nestedVirt, "nested-virt", "", "Host nested virtualization capability override (auto, true, or false; env SOFA_WORKER_NESTED_VIRT)")
-	cmd.Flags().StringSliceVar(&taintFlags, "taint", nil, "startup taint for this worker (repeatable or comma-separated; env SOFA_WORKER_TAINTS)")
-	bindBlobStoreFlags(cmd, &bf)
+	cmd.Flags().StringVar(&cfg.listen, "listen", "", "internal Dapr callback listen address (default 127.0.0.1:50051 or 127.0.0.1:$APP_PORT)")
+	cmd.Flags().StringVar(&cfg.appID, "app-id", "", "Dapr App ID (env: APP_ID; defaults to sofa-worker-<process_id>)")
+	cmd.Flags().StringVar(&cfg.appAPIToken, "app-api-token", "", "Dapr internal callback token (env: APP_API_TOKEN)")
+	cmd.Flags().StringVar(&cfg.daprGRPCPort, "dapr-grpc-port", "", "external Dapr sidecar gRPC port (env: DAPR_GRPC_PORT)")
+	cmd.Flags().IntVar(&cfg.maxConcurrency, "max-concurrency", registry.DefaultWorkerMaxConcurrency, "maximum concurrent node tasks")
+	cmd.Flags().StringVar(&cfg.pluginDir, "plugin-dir", "", "local harness plugin discovery directory")
+	cmd.Flags().StringVar(&cfg.stateDir, "state-dir", "", "optional worker state/cache directory")
+	cmd.Flags().StringVar(&cfg.tempDir, "temp-dir", "", "temporary workspace root")
+	cmd.Flags().StringVar(&cfg.runtimeBin, "runtime-bin", "", "explicit container runtime CLI binary override (defaults to dynamic dispatch per sandbox.runtime)")
+	cmd.Flags().StringVar(&cfg.memoryReserve, "memory-reserve", "", "memory reserved for the host; auto: min(1GiB, 10% of total RAM)")
+	cmd.Flags().StringVar(&cfg.cpuReserve, "cpu-reserve", "0", "cpu cores reserved for the host (decimal, e.g. 0.5)")
+	cmd.Flags().StringArrayVar(&cfg.metaFlags, "meta", nil, "node label key=value (repeatable)")
+	cmd.Flags().StringSliceVar(&cfg.ignoredGPUIDs, "ignored-gpu-ids", nil, "GPU device UUIDs to skip, comma-separated or repeated (case-insensitive)")
+	cmd.Flags().BoolVar(&cfg.disableGPU, "disable-gpu", false, "run as a CPU-only node: skip GPU probing and the NVIDIA CDI startup check")
+	cmd.Flags().BoolVar(&cfg.allowHost, "allow-host-sandbox", false, `accept "sandbox { runtime = \"host\" }" work on this machine (advertised as "host" in the runtime capability; the control plane must also allow it)`)
+	cmd.Flags().StringVar(&cfg.advertiseIP, "advertise-ip", "", "IP address advertised to the control plane and UI (overrides auto-detection; env SOFA_WORKER_ADVERTISE_IP)")
+	cmd.Flags().StringVar(&cfg.nestedVirt, "nested-virt", "", "Host nested virtualization capability override (auto, true, or false; env SOFA_WORKER_NESTED_VIRT)")
+	cmd.Flags().StringSliceVar(&cfg.taintFlags, "taint", nil, "startup taint for this worker (repeatable or comma-separated; env SOFA_WORKER_TAINTS)")
+	bindBlobStoreFlags(cmd, &cfg.bf)
 	return cmd
+}
+
+func runWorkerCommand(command *cobra.Command, opts Options, cfg *workerCommandConfig) error {
+	ctx := command.Context()
+	startup, err := resolveWorkerStartup(ctx, command, opts, *cfg)
+	if err != nil {
+		return err
+	}
+	blobStore, err := openWorkerBlobStore(ctx, command, cfg.bf, cfg.stateDir)
+	if err != nil {
+		return err
+	}
+
+	// dapr/go-sdk's internal client factory only reads the process environment, so export the
+	// resolved sidecar endpoint/token for the worker's lifetime.
+	restoreDaprEnv := setProcessEnv(daprProcessEnvOverrides(startup.grpcPort, startup.daprAPIToken))
+	defer restoreDaprEnv()
+
+	daprClient, err := connectExternalDaprClient(startup.grpcPort)
+	if err != nil {
+		return fmt.Errorf("connect external Dapr sidecar: %w", err)
+	}
+	defer daprClient.Close()
+	return startStandaloneWorker(ctx, command, cfg, startup, blobStore, newWorkerCPClientProvider(&daprClient))
+}
+
+func newWorkerCPClientProvider(client *daprclient.Client) func() daprclient.Client {
+	var cpClientRef atomic.Pointer[daprclient.Client]
+	cpClientRef.Store(client)
+	return func() daprclient.Client {
+		c := cpClientRef.Load()
+		if c == nil {
+			return nil
+		}
+		return *c
+	}
+}
+
+func startStandaloneWorker(
+	ctx context.Context,
+	command *cobra.Command,
+	cfg *workerCommandConfig,
+	startup *workerStartup,
+	blobStore blob.Store,
+	cpClientProvider func() daprclient.Client,
+) error {
+	maxConcurrency := cfg.maxConcurrency
+	if maxConcurrency <= 0 {
+		maxConcurrency = registry.DefaultWorkerMaxConcurrency
+	}
+	rtBin := strings.TrimSpace(cfg.runtimeBin)
+	containerEng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
+		RuntimeBin:  rtBin,
+		TLSTempRoot: startup.tempDir,
+	})
+	eng := devSandboxEngine(containerEng)
+	platform := detectTargetPlatformBestEffort(ctx, containerEng)
+
+	adapter := &daprControlPlaneAdapter{provider: cpClientProvider}
+	wd, err := workerDaemonNew(daemon.Options{
+		AppID:                  startup.appID,
+		DevMode:                false,
+		AllowHostSandbox:       cfg.allowHost,
+		MaxConcurrency:         maxConcurrency,
+		Arch:                   platform.Key(),
+		InitialTaints:          startup.taints,
+		TotalMilliCPU:          startup.host.Capacity.TotalMilliCPU,
+		AllocatableMilliCPU:    startup.host.Capacity.AllocatableMilliCPU,
+		TotalMemoryBytes:       startup.host.Capacity.TotalMemoryBytes,
+		AllocatableMemoryBytes: startup.host.Capacity.AllocatableMemoryBytes,
+		Attributes:             startup.host.Attributes,
+		Devices:                startup.host.Devices,
+		DeviceProbe:            deviceHealthProbe(startup.capacityFlags, startup.host.Devices),
+		Warnf:                  daemonWarnf(command, "sofa worker"),
+		Registry:               adapter,
+		PubSub:                 adapter,
+		BlobStore:              blobStore,
+		SandboxEngine:          eng,
+		NodeReporter:           adapter,
+		MergeReporter:          adapter,
+		TempDir:                startup.tempDir,
+		PluginDir:              strings.TrimSpace(cfg.pluginDir),
+		TaskBlobURLMinter:      newWorkerTaskBlobURLMinter(cpClientProvider),
+		ActionExecutor:         runner.NewSofaActionExecutor(),
+		TrapPoller:             runner.NewSofaTrapPoller(),
+		MergeExecutor:          runner.NewSofaMergeExecutor(),
+		SidecarOpener:          runner.NewSofaSidecarOpener(),
+		NodeExecutor:           newWorkerNodeExecutor(cfg, startup, blobStore, cpClientProvider, rtBin),
+	})
+	if err != nil {
+		return fmt.Errorf("create WorkerDaemon: %w", err)
+	}
+	return serveStandaloneWorker(ctx, command, wd, startup.listen, startup.appToken, maxConcurrency)
+}
+
+func newWorkerTaskBlobURLMinter(cpClientProvider func() daprclient.Client) func(context.Context, string, string, uint64) (presigned.URLMinter, error) {
+	return func(ctx context.Context, runID, nodeAddr string, epoch uint64) (presigned.URLMinter, error) {
+		remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(cpClientProvider(), runID, nodeAddr, epoch)
+		if cpErr != nil {
+			return nil, cpErr
+		}
+		remoteCP.WithDomain(sofahooks.New())
+		return &nodeScopedURLMinter{cp: remoteCP, epoch: epoch}, nil
+	}
+}
+
+func newWorkerNodeExecutor(
+	cfg *workerCommandConfig,
+	startup *workerStartup,
+	blobStore blob.Store,
+	cpClientProvider func() daprclient.Client,
+	rtBin string,
+) *runner.SofaNodeExecutor {
+	return &runner.SofaNodeExecutor{
+		BlobStore: blobStore,
+		DepsProvider: func(ctx context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
+			remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(cpClientProvider(), req.RunID, req.NodeAddr, req.Epoch)
+			if cpErr != nil {
+				return runner.WorkerRunnerDeps{}, cpErr
+			}
+			remoteCP.WithDomain(sofahooks.New())
+			gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv})
+			nodeEng := sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
+				Host: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
+				Container: sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
+					RuntimeBin:  rtBin,
+					GitAdapter:  gitAdapter,
+					TLSTempRoot: startup.tempDir,
+				}),
+			})
+			installer := harnessinstaller.NewInstaller()
+			taskStore := blobStore
+			if resolved, ok := daemon.TaskBlobStoreFromContext(ctx); ok {
+				taskStore = resolved
+			}
+			return runner.WorkerRunnerDeps{
+				ControlPlane:    remoteCP,
+				GitAdapter:      gitAdapter,
+				BlobStore:       taskStore,
+				ArtifactSvc:     artifact.NewService(taskStore, artifact.ServiceOptions{}),
+				SandboxEngine:   nodeEng,
+				SessionLauncher: devSessionLauncher(installer, startup.toolCacheDir, 60*time.Second),
+				ToolExecFactory: func(containerID string) toolruntime.ContainerExecFunc {
+					return toolruntime.NewPodmanContainerExec(nodeEng, containerID)
+				},
+			}, nil
+		},
+	}
+}
+
+func serveStandaloneWorker(
+	ctx context.Context,
+	command *cobra.Command,
+	wd *daemon.WorkerDaemon,
+	listen, appToken string,
+	maxConcurrency int,
+) error {
+	mux := newWorkerCallbackMux(appToken)
+	svc := daprhttp.NewServiceWithMux(listen, mux)
+	if err := wd.RegisterHandlers(svc); err != nil {
+		return err
+	}
+
+	svcErrCh := make(chan error, 1)
+	go func() {
+		err := svc.Start()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			svcErrCh <- err
+		}
+		close(svcErrCh)
+	}()
+
+	if err := wd.Start(ctx); err != nil {
+		_ = svc.Stop()
+		return fmt.Errorf("start WorkerDaemon: %w", err)
+	}
+
+	_, _ = fmt.Fprintf(command.OutOrStdout(), "sofa worker listening on %s (process_id=%s, app_id=%s, max_concurrency=%d)\n",
+		listen, wd.ProcessID(), wd.AppID(), maxConcurrency)
+
+	var runErr error
+	select {
+	case <-ctx.Done():
+	case err := <-svcErrCh:
+		if err != nil {
+			runErr = fmt.Errorf("worker callback server exited: %w", err)
+		}
+	}
+
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer shutCancel()
+	return errors.Join(runErr, wd.Stop(shutCtx), svc.Stop())
+}
+
+func newWorkerCallbackMux(appToken string) *chi.Mux {
+	mux := chi.NewRouter()
+	if appToken == "" {
+		return mux
+	}
+	mux.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got := r.Header.Get(common.APITokenKey)
+			if subtle.ConstantTimeCompare([]byte(got), []byte(appToken)) != 1 {
+				http.Error(w, "unauthorized dapr-api-token", http.StatusUnauthorized)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	return mux
+}
+
+func resolveWorkerStartup(ctx context.Context, command *cobra.Command, opts Options, cfg workerCommandConfig) (*workerStartup, error) {
+	lookup := lookupEnvFunc(opts)
+	// An operator-supplied IP must fail as a usage error before any Dapr, blob store, or state-dir
+	// work; only auto-detection is allowed to degrade to a warning.
+	advertiseIP, err := ResolveWorkerAdvertiseIP(cfg.advertiseIP, lookup)
+	if err != nil {
+		return nil, &usageError{err: err}
+	}
+	nestedVirt, err := ResolveWorkerNestedVirt(cfg.nestedVirt, lookup)
+	if err != nil {
+		return nil, &usageError{err: err}
+	}
+	// Startup taints are validated before Dapr, the BlobStore or the state dir are touched: an unset
+	// shell variable must never silently boot an untainted worker.
+	taints, err := ResolveWorkerTaints(cfg.taintFlags, command.Flags().Changed("taint"), lookup)
+	if err != nil {
+		return nil, &usageError{err: err}
+	}
+	capacityFlags := hostCapacityFlags{
+		MemoryReserve:    cfg.memoryReserve,
+		CPUReserve:       cfg.cpuReserve,
+		Meta:             cfg.metaFlags,
+		IgnoredGPUIDs:    cfg.ignoredGPUIDs,
+		DisableGPU:       cfg.disableGPU,
+		AllowHostSandbox: cfg.allowHost,
+		AdvertiseIP:      advertiseIP,
+		NestedVirtMode:   nestedVirt,
+		Reader:           opts.HostReader,
+	}
+	host, err := resolveHostCapacity(ctx, capacityFlags)
+	if err != nil {
+		return nil, err
+	}
+	if host.Warning != "" && command.ErrOrStderr() != nil {
+		_, _ = fmt.Fprintf(command.ErrOrStderr(), "sofa worker: warning: %s\n", host.Warning)
+	}
+	listen, appID, appToken, grpcPort, daprAPIToken := resolveWorkerEndpoints(cfg, lookup)
+	toolCacheDir, tempDir, err := prepareWorkerDirs(cfg.stateDir, cfg.tempDir)
+	if err != nil {
+		return nil, err
+	}
+	return &workerStartup{
+		capacityFlags: capacityFlags,
+		taints:        taints,
+		host:          host,
+		listen:        listen,
+		appID:         appID,
+		appToken:      appToken,
+		grpcPort:      grpcPort,
+		daprAPIToken:  daprAPIToken,
+		toolCacheDir:  toolCacheDir,
+		tempDir:       tempDir,
+	}, nil
+}
+
+func resolveWorkerEndpoints(cfg workerCommandConfig, lookup func(string) (string, bool)) (listen, appID, appToken, grpcPort, daprAPIToken string) {
+	listen = strings.TrimSpace(cfg.listen)
+	if listen == "" {
+		if port := envOrDefault(lookup, "APP_PORT", ""); port != "" {
+			listen = "127.0.0.1:" + port
+		} else {
+			listen = "127.0.0.1:50051"
+		}
+	}
+	appID = strings.TrimSpace(cfg.appID)
+	if appID == "" {
+		appID = envOrDefault(lookup, "APP_ID", "")
+	}
+	appToken = strings.TrimSpace(cfg.appAPIToken)
+	if appToken == "" {
+		appToken = envOrDefault(lookup, "APP_API_TOKEN", "")
+	}
+	grpcPort = strings.TrimSpace(cfg.daprGRPCPort)
+	if grpcPort == "" {
+		grpcPort = envOrDefault(lookup, "DAPR_GRPC_PORT", "")
+	}
+	return listen, appID, appToken, grpcPort, envOrDefault(lookup, "DAPR_API_TOKEN", "")
+}
+
+func prepareWorkerDirs(stateDir, tempDir string) (toolCacheDir, resolvedTempDir string, err error) {
+	resolvedTempDir = strings.TrimSpace(tempDir)
+	if strings.TrimSpace(stateDir) == "" {
+		return "", resolvedTempDir, nil
+	}
+	absState, err := filepath.Abs(stateDir)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve state-dir: %w", err)
+	}
+	if err := os.MkdirAll(absState, 0o700); err != nil {
+		return "", "", fmt.Errorf("create state-dir %q: %w", absState, err)
+	}
+	toolCacheDir = filepath.Join(absState, "tool-cache")
+	if resolvedTempDir == "" {
+		resolvedTempDir = filepath.Join(absState, "worker-tmp")
+	}
+	return toolCacheDir, resolvedTempDir, nil
+}
+
+func openWorkerBlobStore(ctx context.Context, command *cobra.Command, bf blobStoreFlags, stateDir string) (blob.Store, error) {
+	// A global store exists only when the operator asked for one. --state-dir alone never implies
+	// <state-dir>/blobs: standalone workers default to zero-credential mode with one presigned
+	// store per task.
+	explicit, defaultDir := resolveWorkerBlobFlags(bf, stateDir)
+	if !explicit {
+		_, _ = fmt.Fprintln(command.OutOrStdout(),
+			"sofa worker: zero-credential mode — per-task presigned blob stores (pass --blob-dir or --s3-bucket to configure a global store)")
+		return nil, nil
+	}
+	opened, err := openBlobStore(ctx, bf, defaultDir)
+	if err != nil {
+		return nil, fmt.Errorf("initialize BlobStore: %w", err)
+	}
+	return opened, nil
 }
 
 // EnvWorkerAdvertiseIP is the environment twin of --advertise-ip.

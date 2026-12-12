@@ -132,38 +132,13 @@ func intPtr(v int) *int { return &v }
 
 func makeRichWorkerConfig(model, prompt, upstreamRef string, withQC bool) *node.WorkerConfigSummary {
 	cfg := &node.WorkerConfigSummary{
-		Source:          "dispatch",
-		Model:           model,
-		Profile:         "engineering-default",
-		ReasoningEffort: "high",
-		Sandbox: &node.ResolvedSandboxSummary{
-			Address: "sandbox.podman_ci",
-			Runtime: "podman",
-			Image:   "ghcr.io/lonegunmanb/sofa-dev:go1.24-node22",
-			Network: "bridge",
-			Resources: &sandboxspec.ResourcesSpec{
-				CPUs:   "4",
-				Memory: "8Gi",
-			},
-			Mounts: []node.SandboxMountSummary{
-				{Source: "/var/cache/go-build", Target: "/root/.cache/go-build", ReadOnly: false},
-				{Source: "/etc/ssl/certs", Target: "/etc/ssl/certs", ReadOnly: true},
-			},
-		},
-		Harness: &node.ResolvedHarnessSummary{
-			Address: "harness.copilot",
-			Name:    "sofa-harness-copilot",
-			Source:  "github.com/lonegunmanb/sofa-harness-copilot",
-			Version: "0.4.2",
-		},
-		ModelProvider: &node.ResolvedProviderSummary{
-			Address:   "model_provider.anthropic",
-			Type:      "anthropic",
-			Endpoint:  "https://api.anthropic.com",
-			WireAPI:   "messages",
-			Transport: "http",
-			APIKeyRef: "secret.ANTHROPIC_API_KEY",
-		},
+		Source:              "dispatch",
+		Model:               model,
+		Profile:             "engineering-default",
+		ReasoningEffort:     "high",
+		Sandbox:             makeRichSandboxSummary(),
+		Harness:             makeRichHarnessSummary(),
+		ModelProvider:       makeRichProviderSummary(),
 		UpstreamRef:         upstreamRef,
 		BaseSHA:             "7a9f2c1b88d04e11",
 		RequiredArch:        "linux/amd64",
@@ -174,64 +149,109 @@ func makeRichWorkerConfig(model, prompt, upstreamRef string, withQC bool) *node.
 		CheckpointToolCalls: 25,
 		CheckpointInterval:  "5m",
 		MaxProtocolAttempts: 3,
-		Retry: &node.RetrySummary{
-			LifecycleRetries:  intPtr(2),
-			ModelCallRetries:  intPtr(4),
-			Interval:          "3s",
-			MaxInterval:       "30s",
-			ErrorMessageRegex: []string{"rate_limit_exceeded", "503 Service Unavailable"},
-		},
-		AllowedTools:    []string{"read_file", "edit_file", "write_file", "run_command", "sofa_post_message"},
-		DisallowedTools: []string{"git_push_force"},
-		ToolCallQuota:   map[string]int{"run_command": 80, "edit_file": 120},
-		Skills:          []string{"speckit-implement", "vue-testing"},
-		Artifacts:       []node.ArtifactDeclSummary{{Name: "architecture-spec.md", Type: "markdown"}, {Name: "layout-benchmarks.json", Type: "json"}},
-		Imports:         []node.ImportArtifactSummary{{Name: "architecture-spec.md", Desc: "Approved DAG layout specification from upstream planner"}},
-		SystemPrompt:    "Follow AGENTS.md, keep changes TDD-verified, and post concise board updates before asking for human review.",
-		Prompt:          prompt,
+		Retry:               makeRichRetrySummary(),
+		AllowedTools:        []string{"read_file", "edit_file", "write_file", "run_command", "sofa_post_message"},
+		DisallowedTools:     []string{"git_push_force"},
+		ToolCallQuota:       map[string]int{"run_command": 80, "edit_file": 120},
+		Skills:              []string{"speckit-implement", "vue-testing"},
+		Artifacts:           []node.ArtifactDeclSummary{{Name: "architecture-spec.md", Type: "markdown"}, {Name: "layout-benchmarks.json", Type: "json"}},
+		Imports:             []node.ImportArtifactSummary{{Name: "architecture-spec.md", Desc: "Approved DAG layout specification from upstream planner"}},
+		SystemPrompt:        "Follow AGENTS.md, keep changes TDD-verified, and post concise board updates before asking for human review.",
+		Prompt:              prompt,
 		Fallbacks: []node.FallbackSummary{
 			{Name: "replan_on_qc_exhausted", On: []string{"qc_failed", "gatekeeper_failed"}, Target: "worker.plan_architecture", MaxReworks: 2, Artifacts: []string{"architecture-spec.md"}},
 		},
 	}
 	if withQC {
-		cfg.QC = &node.WorkerQCSummary{
-			Model:                  "claude-opus-4",
-			Profile:                "strict-reviewer",
-			ReasoningEffort:        "high",
-			ModelProvider:          "model_provider.anthropic",
-			Harness:                "harness.copilot",
-			Sandbox:                "sandbox.podman_ci",
-			Permission:             "read_only",
-			MaxQCRounds:            3,
-			MaxQCNegotiationRounds: 2,
-			MaxGatekeeperReworks:   2,
-			Criteria: map[string]string{
-				"layout_determinism": "DagLayout produces byte-identical coordinates across reloads and compound folds.",
-				"csp_isolation":      "Sandboxed HTML previews never relax connect-src 'none' or allow-same-origin.",
-				"test_coverage":      "All new components and composables ship with Vitest specs.",
-			},
-			Gatekeepers: []node.GatekeeperSummary{
-				{
-					Name:             "frontend_vitest",
-					Command:          []string{"npm", "--prefix", "web", "test", "--", "--run"},
-					WorkingDir:       "/workspace",
-					Timeout:          "5m",
-					ExpectExitCode:   0,
-					RequireCleanTree: false,
-				},
-				{
-					Name:             "go_vet_and_unit",
-					Command:          []string{"go", "test", "./internal/server/...", "-count=1"},
-					WorkingDir:       "/workspace",
-					Timeout:          "8m",
-					ExpectExitCode:   0,
-					RequireCleanTree: true,
-				},
-			},
-			AllowedTools: []string{"read_file", "run_command"},
-		}
+		cfg.QC = makeRichQCConfig()
 	}
 	return cfg
+}
+
+func makeRichSandboxSummary() *node.ResolvedSandboxSummary {
+	return &node.ResolvedSandboxSummary{
+		Address: "sandbox.podman_ci",
+		Runtime: "podman",
+		Image:   "ghcr.io/lonegunmanb/sofa-dev:go1.24-node22",
+		Network: "bridge",
+		Resources: &sandboxspec.ResourcesSpec{
+			CPUs:   "4",
+			Memory: "8Gi",
+		},
+		Mounts: []node.SandboxMountSummary{
+			{Source: "/var/cache/go-build", Target: "/root/.cache/go-build", ReadOnly: false},
+			{Source: "/etc/ssl/certs", Target: "/etc/ssl/certs", ReadOnly: true},
+		},
+	}
+}
+
+func makeRichHarnessSummary() *node.ResolvedHarnessSummary {
+	return &node.ResolvedHarnessSummary{
+		Address: "harness.copilot",
+		Name:    "sofa-harness-copilot",
+		Source:  "github.com/lonegunmanb/sofa-harness-copilot",
+		Version: "0.4.2",
+	}
+}
+
+func makeRichProviderSummary() *node.ResolvedProviderSummary {
+	return &node.ResolvedProviderSummary{
+		Address:   "model_provider.anthropic",
+		Type:      "anthropic",
+		Endpoint:  "https://api.anthropic.com",
+		WireAPI:   "messages",
+		Transport: "http",
+		APIKeyRef: "secret.ANTHROPIC_API_KEY",
+	}
+}
+
+func makeRichRetrySummary() *node.RetrySummary {
+	return &node.RetrySummary{
+		LifecycleRetries:  intPtr(2),
+		ModelCallRetries:  intPtr(4),
+		Interval:          "3s",
+		MaxInterval:       "30s",
+		ErrorMessageRegex: []string{"rate_limit_exceeded", "503 Service Unavailable"},
+	}
+}
+
+func makeRichQCConfig() *node.WorkerQCSummary {
+	return &node.WorkerQCSummary{
+		Model:                  "claude-opus-4",
+		Profile:                "strict-reviewer",
+		ReasoningEffort:        "high",
+		ModelProvider:          "model_provider.anthropic",
+		Harness:                "harness.copilot",
+		Sandbox:                "sandbox.podman_ci",
+		Permission:             "read_only",
+		MaxQCRounds:            3,
+		MaxQCNegotiationRounds: 2,
+		MaxGatekeeperReworks:   2,
+		Criteria: map[string]string{
+			"layout_determinism": "DagLayout produces byte-identical coordinates across reloads and compound folds.",
+			"csp_isolation":      "Sandboxed HTML previews never relax connect-src 'none' or allow-same-origin.",
+			"test_coverage":      "All new components and composables ship with Vitest specs.",
+		},
+		Gatekeepers: []node.GatekeeperSummary{
+			{
+				Name:             "frontend_vitest",
+				Command:          []string{"npm", "--prefix", "web", "test", "--", "--run"},
+				WorkingDir:       "/workspace",
+				Timeout:          "5m",
+				ExpectExitCode:   0,
+				RequireCleanTree: false,
+			},
+			{
+				Name:             "go_vet_and_unit",
+				Command:          []string{"go", "test", "./internal/server/...", "-count=1"},
+				WorkingDir:       "/workspace",
+				Timeout:          "8m",
+				ExpectExitCode:   0,
+				RequireCleanTree: true,
+			},
+		},
+		AllowedTools: []string{"read_file", "run_command"},
+	}
 }
 
 func makeDecisionRequestEntry(id string, seq uint64, card node.DecisionCard) session.ConversationEntry {
@@ -266,21 +286,35 @@ func makeEvaluatedOutput(name, desc string, val cty.Value, sensitive bool) run.E
 // --- Run 1: Interactive Full-Featured Run ---
 
 func seedInteractiveRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, planKey, planSHA string, now time.Time) error {
-	archMD, err := putArtifact(ctx, blobs, "art-arch-spec", "architecture-spec.md", "markdown", "docs/architecture-spec.md",
-		"artifacts/"+RunIDInteractive+"/architecture-spec.md",
-		"# DAG Canvas Architecture Spec\n\n## Goals\n- Zero-jitter pan & zoom at 60fps with 50+ nodes.\n- Deterministic rank layout with compound folding for >6 homogeneous completed slices.\n- Ticketed iframe sandbox preview (`sandbox allow-scripts`, zero egress).\n\n## Edge Routing\nPorts stay pinned at `PORT_OFFSET_Y = 44` so expanding an inline card never swings incoming or outgoing Bézier curves.\n")
+	arts, err := seedInteractiveArtifacts(ctx, blobs)
 	if err != nil {
 		return err
 	}
-	metricsJSON, err := putArtifact(ctx, blobs, "art-bench-json", "layout-benchmarks.json", "json", "reports/layout-benchmarks.json",
-		"artifacts/"+RunIDInteractive+"/layout-benchmarks.json",
-		`{"nodes":42,"edges":58,"layout_ms":1.84,"compound_groups":2,"dropped_frames":0,"memory_mb":14.2}`)
-	if err != nil {
+
+	if err := seedInteractiveNodeLogs(ctx, blobs, now); err != nil {
 		return err
 	}
-	secHTML, err := putArtifact(ctx, blobs, "art-csp-matrix", "csp-isolation-matrix.html", "html", "reports/csp-isolation-matrix.html",
-		"artifacts/"+RunIDInteractive+"/csp-isolation-matrix.html",
-		`<!doctype html><html><head><meta charset="utf-8"><style>
+
+	pendingSecCard := interactiveSecurityDecisionCard(now, arts)
+	answeredArchCard := interactiveArchDecisionCard(now)
+
+	b.runs[RunIDInteractive] = interactiveRunState(planKey, planSHA, now, arts)
+	b.runOrder = append(b.runOrder, RunIDInteractive)
+
+	b.seedInteractiveNodes(now, pendingSecCard, answeredArchCard)
+	return nil
+}
+
+type interactiveArtifacts struct {
+	archMD      artifact.PublishedArtifact
+	metricsJSON artifact.PublishedArtifact
+	secHTML     artifact.PublishedArtifact
+	secReportMD artifact.PublishedArtifact
+	widgetKey   string
+	widgetSHA   string
+}
+
+const interactiveCSPMatrixHTML = `<!doctype html><html><head><meta charset="utf-8"><style>
 body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:16px}
 h2{margin:0 0 12px;font-size:16px;color:#38bdf8}
 table{width:100%;border-collapse:collapse;font-size:13px}
@@ -295,19 +329,9 @@ th{background:#1e293b;color:#94a3b8}
 <tr><td>Decision Widget</td><td><code>sandbox allow-scripts; form-action 'none'</code></td><td>Blocked</td><td class="ok">VERIFIED</td></tr>
 <tr><td>Preview Ticket</td><td>HMAC-SHA256 scoped to (run_id, artifact_id)</td><td>5m TTL</td><td class="warn">REVIEW</td></tr>
 </table>
-</body></html>`)
-	if err != nil {
-		return err
-	}
-	secReportMD, err := putArtifact(ctx, blobs, "art-sec-report", "security-audit.md", "markdown", "reports/security-audit.md",
-		"artifacts/"+RunIDInteractive+"/security-audit.md",
-		"# Security Review Report\n\n- **Finding 1 (P0)**: Preview tickets are strictly bound to `(run_id, artifact_id)`.\n- **Finding 2 (P1)**: `connect-src 'none'` prevents exfiltration from untrusted agent-authored HTML.\n- **Recommendation**: Keep strict ticket-only mode for decision widgets.\n")
-	if err != nil {
-		return err
-	}
+</body></html>`
 
-	// Offloaded HTML decision widget stored in MemBlobStore.
-	widgetHTML := `<!doctype html><html><head><meta charset="utf-8"><style>
+const interactiveDecisionWidgetHTML = `<!doctype html><html><head><meta charset="utf-8"><style>
 body{font-family:system-ui,sans-serif;background:#0b1220;color:#e2e8f0;margin:0;padding:14px}
 .card{border:1px solid #334155;border-radius:10px;padding:12px;background:#111827}
 .row{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #1f2937;font-size:13px}
@@ -322,12 +346,66 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 <button onclick="document.getElementById('out').textContent='Interactive widget JS works inside sandbox!'">Test Sandbox JS</button>
 <div id="out" style="margin-top:8px;font-size:12px;color:#38bdf8"></div>
 </div></body></html>`
-	widgetMeta, err := blobs.Put(ctx, "widgets/"+RunIDInteractive+"/dec-sec-csp-01.html", bytes.NewReader([]byte(widgetHTML)), "")
+
+func seedInteractiveArtifacts(ctx context.Context, blobs *MemBlobStore) (*interactiveArtifacts, error) {
+	archMD, err := putArtifact(ctx, blobs, "art-arch-spec", "architecture-spec.md", "markdown", "docs/architecture-spec.md",
+		"artifacts/"+RunIDInteractive+"/architecture-spec.md",
+		"# DAG Canvas Architecture Spec\n\n## Goals\n- Zero-jitter pan & zoom at 60fps with 50+ nodes.\n- Deterministic rank layout with compound folding for >6 homogeneous completed slices.\n- Ticketed iframe sandbox preview (`sandbox allow-scripts`, zero egress).\n\n## Edge Routing\nPorts stay pinned at `PORT_OFFSET_Y = 44` so expanding an inline card never swings incoming or outgoing Bézier curves.\n")
 	if err != nil {
+		return nil, err
+	}
+	metricsJSON, err := putArtifact(ctx, blobs, "art-bench-json", "layout-benchmarks.json", "json", "reports/layout-benchmarks.json",
+		"artifacts/"+RunIDInteractive+"/layout-benchmarks.json",
+		`{"nodes":42,"edges":58,"layout_ms":1.84,"compound_groups":2,"dropped_frames":0,"memory_mb":14.2}`)
+	if err != nil {
+		return nil, err
+	}
+	secHTML, err := putArtifact(ctx, blobs, "art-csp-matrix", "csp-isolation-matrix.html", "html", "reports/csp-isolation-matrix.html",
+		"artifacts/"+RunIDInteractive+"/csp-isolation-matrix.html", interactiveCSPMatrixHTML)
+	if err != nil {
+		return nil, err
+	}
+	secReportMD, err := putArtifact(ctx, blobs, "art-sec-report", "security-audit.md", "markdown", "reports/security-audit.md",
+		"artifacts/"+RunIDInteractive+"/security-audit.md",
+		"# Security Review Report\n\n- **Finding 1 (P0)**: Preview tickets are strictly bound to `(run_id, artifact_id)`.\n- **Finding 2 (P1)**: `connect-src 'none'` prevents exfiltration from untrusted agent-authored HTML.\n- **Recommendation**: Keep strict ticket-only mode for decision widgets.\n")
+	if err != nil {
+		return nil, err
+	}
+	widgetMeta, err := blobs.Put(ctx, "widgets/"+RunIDInteractive+"/dec-sec-csp-01.html", bytes.NewReader([]byte(interactiveDecisionWidgetHTML)), "")
+	if err != nil {
+		return nil, err
+	}
+	return &interactiveArtifacts{
+		archMD:      archMD,
+		metricsJSON: metricsJSON,
+		secHTML:     secHTML,
+		secReportMD: secReportMD,
+		widgetKey:   widgetMeta.Key,
+		widgetSHA:   widgetMeta.SHA256,
+	}, nil
+}
+
+func seedInteractiveNodeLogs(ctx context.Context, blobs *MemBlobStore, now time.Time) error {
+	if err := seedLogShard(ctx, blobs, RunIDInteractive, InteractiveRunningNode, 1, interactiveEpoch1Logs(now)); err != nil {
 		return err
 	}
+	if err := seedLogShard(ctx, blobs, RunIDInteractive, InteractiveRunningNode, 2, interactiveEpoch2Logs(now)); err != nil {
+		return err
+	}
+	// Logs for plan_architecture and security_review_gate so no node has empty logs.
+	_ = seedLogShard(ctx, blobs, RunIDInteractive, "worker.plan_architecture", 1, []daemon.LogEvent{
+		{Timestamp: now.Add(-35 * time.Minute), RunID: RunIDInteractive, NodeAddr: "worker.plan_architecture", Epoch: 1, ProcessID: "worker-cpu-build-02", Kind: "system", Text: "Workspace initialized at commit 7a9f2c1b", SessionRole: "worker", Round: 1},
+		{Timestamp: now.Add(-32 * time.Minute), RunID: RunIDInteractive, NodeAddr: "worker.plan_architecture", Epoch: 1, ProcessID: "worker-cpu-build-02", Kind: "tool_call", ToolName: "write_file", Text: "Writing docs/architecture-spec.md and reports/layout-benchmarks.json", SessionRole: "worker", Round: 1},
+		{Timestamp: now.Add(-30 * time.Minute), RunID: RunIDInteractive, NodeAddr: "worker.plan_architecture", Epoch: 1, ProcessID: "worker-cpu-build-02", Kind: "assistant_delta", Text: "Published 2 artifacts and committed branch sofa/work/plan-architecture.", SessionRole: "worker", Round: 1},
+	})
+	_ = seedLogShard(ctx, blobs, RunIDInteractive, InteractiveWaitingNode, 1, []daemon.LogEvent{
+		{Timestamp: now.Add(-8 * time.Minute), RunID: RunIDInteractive, NodeAddr: InteractiveWaitingNode, Epoch: 1, ProcessID: "worker-cpu-build-02", Kind: "tool_call", ToolName: "run_command", Text: "Auditing Content-Security-Policy headers across /artifacts/*/content and /decisions/*/widget", SessionRole: "worker", Round: 1},
+		{Timestamp: now.Add(-6 * time.Minute), RunID: RunIDInteractive, NodeAddr: InteractiveWaitingNode, Epoch: 1, ProcessID: "worker-cpu-build-02", Kind: "assistant_delta", Text: "Raised decision card dec-sec-csp-01 with interactive CSP comparison widget; awaiting human decision.", SessionRole: "worker", Round: 1},
+	})
+	return nil
+}
 
-	// Multi-epoch logs for InteractiveRunningNode (Epoch 1: 120 lines; Epoch 2: 650 lines).
+func interactiveEpoch1Logs(now time.Time) []daemon.LogEvent {
 	ep1Logs := make([]daemon.LogEvent, 0, 120)
 	for i := 1; i <= 120; i++ {
 		kind := "assistant_delta"
@@ -361,10 +439,10 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 			Model:       "claude-sonnet-4",
 		})
 	}
-	if err := seedLogShard(ctx, blobs, RunIDInteractive, InteractiveRunningNode, 1, ep1Logs); err != nil {
-		return err
-	}
+	return ep1Logs
+}
 
+func interactiveEpoch2Logs(now time.Time) []daemon.LogEvent {
 	ep2Logs := make([]daemon.LogEvent, 0, 650)
 	for i := 1; i <= 650; i++ {
 		kind := "assistant_delta"
@@ -407,8 +485,12 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 			Model:       "claude-sonnet-4",
 		})
 	}
-	ep2Logs = append(ep2Logs,
-		daemon.LogEvent{
+	return append(ep2Logs, interactiveEpoch2Tail(now)...)
+}
+
+func interactiveEpoch2Tail(now time.Time) []daemon.LogEvent {
+	return []daemon.LogEvent{
+		{
 			Timestamp:   now.Add(-90 * time.Second),
 			RunID:       RunIDInteractive,
 			NodeAddr:    InteractiveRunningNode,
@@ -421,7 +503,7 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 			SessionRole: "gatekeeper",
 			Round:       1,
 		},
-		daemon.LogEvent{
+		{
 			Timestamp:   now.Add(-75 * time.Second),
 			RunID:       RunIDInteractive,
 			NodeAddr:    InteractiveRunningNode,
@@ -435,7 +517,7 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 			SessionID:   "sess-qc-dag-01",
 			Model:       "claude-opus-4",
 		},
-		daemon.LogEvent{
+		{
 			Timestamp:   now.Add(-70 * time.Second),
 			RunID:       RunIDInteractive,
 			NodeAddr:    InteractiveRunningNode,
@@ -449,7 +531,7 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 			SessionID:   "sess-qc-dag-01",
 			Model:       "claude-opus-4",
 		},
-		daemon.LogEvent{
+		{
 			Timestamp:   now.Add(-30 * time.Second),
 			RunID:       RunIDInteractive,
 			NodeAddr:    InteractiveRunningNode,
@@ -463,7 +545,7 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 			SessionID:   "sess-qc-dag-02",
 			Model:       "claude-opus-4",
 		},
-		daemon.LogEvent{
+		{
 			Timestamp:   now.Add(-25 * time.Second),
 			RunID:       RunIDInteractive,
 			NodeAddr:    InteractiveRunningNode,
@@ -477,24 +559,11 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 			SessionID:   "sess-qc-dag-02",
 			Model:       "claude-opus-4",
 		},
-	)
-	if err := seedLogShard(ctx, blobs, RunIDInteractive, InteractiveRunningNode, 2, ep2Logs); err != nil {
-		return err
 	}
+}
 
-	// Logs for plan_architecture and security_review_gate so no node has empty logs.
-	_ = seedLogShard(ctx, blobs, RunIDInteractive, "worker.plan_architecture", 1, []daemon.LogEvent{
-		{Timestamp: now.Add(-35 * time.Minute), RunID: RunIDInteractive, NodeAddr: "worker.plan_architecture", Epoch: 1, ProcessID: "worker-cpu-build-02", Kind: "system", Text: "Workspace initialized at commit 7a9f2c1b", SessionRole: "worker", Round: 1},
-		{Timestamp: now.Add(-32 * time.Minute), RunID: RunIDInteractive, NodeAddr: "worker.plan_architecture", Epoch: 1, ProcessID: "worker-cpu-build-02", Kind: "tool_call", ToolName: "write_file", Text: "Writing docs/architecture-spec.md and reports/layout-benchmarks.json", SessionRole: "worker", Round: 1},
-		{Timestamp: now.Add(-30 * time.Minute), RunID: RunIDInteractive, NodeAddr: "worker.plan_architecture", Epoch: 1, ProcessID: "worker-cpu-build-02", Kind: "assistant_delta", Text: "Published 2 artifacts and committed branch sofa/work/plan-architecture.", SessionRole: "worker", Round: 1},
-	})
-	_ = seedLogShard(ctx, blobs, RunIDInteractive, InteractiveWaitingNode, 1, []daemon.LogEvent{
-		{Timestamp: now.Add(-8 * time.Minute), RunID: RunIDInteractive, NodeAddr: InteractiveWaitingNode, Epoch: 1, ProcessID: "worker-cpu-build-02", Kind: "tool_call", ToolName: "run_command", Text: "Auditing Content-Security-Policy headers across /artifacts/*/content and /decisions/*/widget", SessionRole: "worker", Round: 1},
-		{Timestamp: now.Add(-6 * time.Minute), RunID: RunIDInteractive, NodeAddr: InteractiveWaitingNode, Epoch: 1, ProcessID: "worker-cpu-build-02", Kind: "assistant_delta", Text: "Raised decision card dec-sec-csp-01 with interactive CSP comparison widget; awaiting human decision.", SessionRole: "worker", Round: 1},
-	})
-
-	answeredAt := now.Add(-29 * time.Minute)
-	pendingSecCard := node.DecisionCard{
+func interactiveSecurityDecisionCard(now time.Time, arts *interactiveArtifacts) node.DecisionCard {
+	return node.DecisionCard{
 		CardID:            "dec-sec-csp-01",
 		RunID:             RunIDInteractive,
 		NodeAddr:          InteractiveWaitingNode,
@@ -514,11 +583,11 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 			"Disable HTML widget previews entirely":     "Falls back to plain text / markdown only.",
 		},
 		CommitSHA:     "c4e891a03f2b7d11223344556677889900aabbcc",
-		ArtifactIDs:   []string{secHTML.ID, secReportMD.ID},
-		Artifacts:     []artifact.PublishedArtifact{secHTML, secReportMD},
+		ArtifactIDs:   []string{arts.secHTML.ID, arts.secReportMD.ID},
+		Artifacts:     []artifact.PublishedArtifact{arts.secHTML, arts.secReportMD},
 		HasWidget:     true,
-		WidgetBlobKey: widgetMeta.Key,
-		WidgetSHA256:  widgetMeta.SHA256,
+		WidgetBlobKey: arts.widgetKey,
+		WidgetSHA256:  arts.widgetSHA,
 		Snapshot: &node.DecisionContextSnapshot{
 			NodeKind:           "worker",
 			WorkBranch:         "sofa/work/security-review-gate",
@@ -531,8 +600,11 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 		CreatedAt: now.Add(-6 * time.Minute),
 		UpdatedAt: now.Add(-6 * time.Minute),
 	}
+}
 
-	answeredArchCard := node.DecisionCard{
+func interactiveArchDecisionCard(now time.Time) node.DecisionCard {
+	answeredAt := now.Add(-29 * time.Minute)
+	return node.DecisionCard{
 		CardID:         "dec-arch-00",
 		RunID:          RunIDInteractive,
 		NodeAddr:       "worker.plan_architecture",
@@ -551,8 +623,10 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 		UpdatedAt:      answeredAt,
 		AnsweredAt:     &answeredAt,
 	}
+}
 
-	runState := &run.GetRunStateResp{
+func interactiveRunState(planKey, planSHA string, now time.Time, arts *interactiveArtifacts) *run.GetRunStateResp {
+	return &run.GetRunStateResp{
 		RunID:       RunIDInteractive,
 		Namespace:   "ui-demo",
 		Status:      run.RunStatusWaitingHuman,
@@ -560,63 +634,79 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 		PlanSHA256:  planSHA,
 		CreatedAt:   now.Add(-40 * time.Minute),
 		UpdatedAt:   now.Add(-1 * time.Minute),
-		Nodes: []run.NodeRunSummary{
-			{
-				Address:          "worker.plan_architecture",
-				CanonicalAddress: "worker.plan_architecture",
-				Kind:             "worker",
-				Status:           node.StatusSucceeded,
-				CurrentEpoch:     1,
-				WorkBranch:       "sofa/work/plan-architecture",
-				CommitSHA:        "7a9f2c1b88d04e11aa22bb33cc44dd55ee66ff77",
-				Artifacts:        []artifact.PublishedArtifact{archMD, metricsJSON},
-			},
-			{
-				Address:          InteractiveRunningNode,
-				CanonicalAddress: InteractiveRunningNode,
-				Kind:             "worker",
-				Status:           node.StatusRunning,
-				CurrentEpoch:     2,
-				WorkBranch:       "sofa/work/implement-dag-renderer",
-				CommitSHA:        "b21e44d901a35f889900aabbccddeeff11223344",
-				DependsOn:        []string{"worker.plan_architecture"},
-			},
-			{
-				Address:          InteractiveWaitingNode,
-				CanonicalAddress: InteractiveWaitingNode,
-				Kind:             "worker",
-				Status:           node.StatusWaitingHuman,
-				CurrentEpoch:     1,
-				WorkBranch:       "sofa/work/security-review-gate",
-				CommitSHA:        "c4e891a03f2b7d11223344556677889900aabbcc",
-				Artifacts:        []artifact.PublishedArtifact{secHTML, secReportMD},
-				DependsOn:        []string{InteractiveRunningNode},
-			},
-			{
-				Address:          "merge.release_integration",
-				CanonicalAddress: "merge.release_integration",
-				Kind:             "merge",
-				Status:           node.StatusPending,
-				CurrentEpoch:     0,
-				DependsOn:        []string{InteractiveWaitingNode},
-			},
-		},
+		Nodes:       interactiveRunNodes(arts),
 		Outputs: map[string]run.EvaluatedOutput{
 			"preview_url":          makeEvaluatedOutput("preview_url", "Staging dashboard preview endpoint.", cty.StringVal("https://staging.sofa.internal/preview/ui-demo"), false),
 			"signed_release_token": makeEvaluatedOutput("signed_release_token", "Sensitive output masked by the server.", cty.StringVal("tok_demo_secret"), true),
 		},
 		PublishedArtifacts: map[string]artifact.PublishedArtifact{
-			archMD.ID:      archMD,
-			metricsJSON.ID: metricsJSON,
-			secHTML.ID:     secHTML,
-			secReportMD.ID: secReportMD,
+			arts.archMD.ID:      arts.archMD,
+			arts.metricsJSON.ID: arts.metricsJSON,
+			arts.secHTML.ID:     arts.secHTML,
+			arts.secReportMD.ID: arts.secReportMD,
 		},
 	}
+}
 
-	b.runs[RunIDInteractive] = runState
-	b.runOrder = append(b.runOrder, RunIDInteractive)
+func interactiveRunNodes(arts *interactiveArtifacts) []run.NodeRunSummary {
+	return []run.NodeRunSummary{
+		{
+			Address:          "worker.plan_architecture",
+			CanonicalAddress: "worker.plan_architecture",
+			Kind:             "worker",
+			Status:           node.StatusSucceeded,
+			CurrentEpoch:     1,
+			WorkBranch:       "sofa/work/plan-architecture",
+			CommitSHA:        "7a9f2c1b88d04e11aa22bb33cc44dd55ee66ff77",
+			Artifacts:        []artifact.PublishedArtifact{arts.archMD, arts.metricsJSON},
+		},
+		{
+			Address:          InteractiveRunningNode,
+			CanonicalAddress: InteractiveRunningNode,
+			Kind:             "worker",
+			Status:           node.StatusRunning,
+			CurrentEpoch:     2,
+			WorkBranch:       "sofa/work/implement-dag-renderer",
+			CommitSHA:        "b21e44d901a35f889900aabbccddeeff11223344",
+			DependsOn:        []string{"worker.plan_architecture"},
+		},
+		{
+			Address:          InteractiveWaitingNode,
+			CanonicalAddress: InteractiveWaitingNode,
+			Kind:             "worker",
+			Status:           node.StatusWaitingHuman,
+			CurrentEpoch:     1,
+			WorkBranch:       "sofa/work/security-review-gate",
+			CommitSHA:        "c4e891a03f2b7d11223344556677889900aabbcc",
+			Artifacts:        []artifact.PublishedArtifact{arts.secHTML, arts.secReportMD},
+			DependsOn:        []string{InteractiveRunningNode},
+		},
+		{
+			Address:          "merge.release_integration",
+			CanonicalAddress: "merge.release_integration",
+			Kind:             "merge",
+			Status:           node.StatusPending,
+			CurrentEpoch:     0,
+			DependsOn:        []string{InteractiveWaitingNode},
+		},
+	}
+}
 
-	b.nodes[nodeKey(RunIDInteractive, "worker.plan_architecture")] = &node.GetNodeStateResp{
+func (b *DemoBackend) seedInteractiveNodes(now time.Time, pendingSecCard, answeredArchCard node.DecisionCard) {
+	b.nodes[nodeKey(RunIDInteractive, "worker.plan_architecture")] = interactivePlanNodeState(now, answeredArchCard)
+	b.nodes[nodeKey(RunIDInteractive, InteractiveRunningNode)] = interactiveRunningNodeState(now)
+	b.nodes[nodeKey(RunIDInteractive, InteractiveWaitingNode)] = interactiveWaitingNodeState(now, pendingSecCard)
+	b.nodes[nodeKey(RunIDInteractive, "merge.release_integration")] = &node.GetNodeStateResp{
+		RunID:        RunIDInteractive,
+		NodeAddr:     "merge.release_integration",
+		CurrentEpoch: 0,
+		Status:       node.StatusPending,
+	}
+}
+
+func interactivePlanNodeState(now time.Time, answeredArchCard node.DecisionCard) *node.GetNodeStateResp {
+	answeredAt := *answeredArchCard.AnsweredAt
+	return &node.GetNodeStateResp{
 		RunID:           RunIDInteractive,
 		NodeAddr:        "worker.plan_architecture",
 		CurrentEpoch:    1,
@@ -632,8 +722,10 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 			{ID: "c2", TimelineSeq: 3, Epoch: 1, Kind: session.ConversationKindDecisionResponse, CardID: answeredArchCard.CardID, SelectedOption: answeredArchCard.SelectedOption, Text: answeredArchCard.AnswerText, CreatedAt: answeredAt},
 		},
 	}
+}
 
-	b.nodes[nodeKey(RunIDInteractive, InteractiveRunningNode)] = &node.GetNodeStateResp{
+func interactiveRunningNodeState(now time.Time) *node.GetNodeStateResp {
+	return &node.GetNodeStateResp{
 		RunID:           RunIDInteractive,
 		NodeAddr:        InteractiveRunningNode,
 		CurrentEpoch:    2,
@@ -653,8 +745,10 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 			{ID: "m4", TimelineSeq: 6, Epoch: 2, Kind: session.ConversationKindAgentReply, Text: "Verified text-overflow ellipsis with title tooltip on header labels. Finishing final test pass.", CreatedAt: now.Add(-2 * time.Minute)},
 		},
 	}
+}
 
-	b.nodes[nodeKey(RunIDInteractive, InteractiveWaitingNode)] = &node.GetNodeStateResp{
+func interactiveWaitingNodeState(now time.Time, pendingSecCard node.DecisionCard) *node.GetNodeStateResp {
+	return &node.GetNodeStateResp{
 		RunID:           RunIDInteractive,
 		NodeAddr:        InteractiveWaitingNode,
 		CurrentEpoch:    1,
@@ -669,21 +763,64 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 			makeDecisionRequestEntry("s2", 2, pendingSecCard),
 		},
 	}
-
-	b.nodes[nodeKey(RunIDInteractive, "merge.release_integration")] = &node.GetNodeStateResp{
-		RunID:        RunIDInteractive,
-		NodeAddr:     "merge.release_integration",
-		CurrentEpoch: 0,
-		Status:       node.StatusPending,
-	}
-	return nil
 }
 
 // --- Run 2: Full-Spectrum Complex Topology ---
 
 func seedComplexRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, now time.Time) error {
 	deadline := now.Add(14 * time.Minute)
-	trapCard := node.DecisionCard{
+	trapCard := complexTrapCard(now)
+	multiQCard := complexMultiQCard(now)
+
+	nodes := complexRunNodes(deadline, trapCard)
+
+	b.runs[RunIDComplex] = &run.GetRunStateResp{
+		RunID:         RunIDComplex,
+		Namespace:     "prod-release",
+		Status:        run.RunStatusWaitingHuman,
+		CreatedAt:     now.Add(-55 * time.Minute),
+		UpdatedAt:     now.Add(-2 * time.Minute),
+		Nodes:         nodes,
+		TrapDecisions: []node.DecisionCard{trapCard},
+	}
+	b.runOrder = append(b.runOrder, RunIDComplex)
+
+	for _, n := range nodes {
+		b.seedComplexNode(ctx, blobs, n, multiQCard, now)
+	}
+	return nil
+}
+
+func (b *DemoBackend) seedComplexNode(ctx context.Context, blobs *MemBlobStore, n run.NodeRunSummary, multiQCard node.DecisionCard, now time.Time) {
+	ns := &node.GetNodeStateResp{
+		RunID:           RunIDComplex,
+		NodeAddr:        n.CanonicalAddress,
+		CurrentEpoch:    n.CurrentEpoch,
+		Status:          n.Status,
+		LastError:       n.ErrorMessage,
+		WorkerProcessID: "worker-gpu-h100-01",
+		WorkerSession:   &node.SessionConfigSummary{Model: "claude-sonnet-4", Harness: "copilot", Sandbox: "podman"},
+	}
+	if n.Kind == "worker" || n.Kind == "dynamic_worker" || n.Kind == "serialized_worker" {
+		ns.QCSession = &node.SessionConfigSummary{Model: "claude-opus-4", Profile: "strict-reviewer", ReasoningEffort: "high", ModelProvider: "model_provider.anthropic", Harness: "copilot", Sandbox: "podman", MaxQCRounds: 3}
+		ns.WorkerConfig = makeRichWorkerConfig("claude-sonnet-4", "Execute "+n.CanonicalAddress+" and satisfy all QC gatekeepers.", "refs/heads/main", true)
+	}
+	if n.CanonicalAddress == "module.backend.worker.schema_migration" {
+		ns.DecisionCards = []node.DecisionCard{multiQCard}
+		ns.Conversation = []session.ConversationEntry{
+			{ID: "mig-1", TimelineSeq: 1, Epoch: 2, Kind: session.ConversationKindAgentReply, Text: "Prepared v2 events table migration plan; need rollout confirmation before applying.", CreatedAt: now.Add(-12 * time.Minute)},
+			makeDecisionRequestEntry("mig-2", 2, multiQCard),
+		}
+	}
+	b.nodes[nodeKey(RunIDComplex, n.CanonicalAddress)] = ns
+	if n.CurrentEpoch > 0 {
+		_ = seedLogShard(ctx, blobs, RunIDComplex, n.CanonicalAddress, n.CurrentEpoch,
+			makeRuntimeLogEvents(RunIDComplex, n.CanonicalAddress, n.CurrentEpoch, "worker-gpu-h100-01", now, 2, n.ErrorMessage))
+	}
+}
+
+func complexTrapCard(now time.Time) node.DecisionCard {
+	return node.DecisionCard{
 		CardID:   "dec-trap-release-01",
 		RunID:    RunIDComplex,
 		NodeAddr: "merge.production_release",
@@ -705,8 +842,10 @@ func seedComplexRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, no
 		CreatedAt: now.Add(-4 * time.Minute),
 		UpdatedAt: now.Add(-4 * time.Minute),
 	}
+}
 
-	multiQCard := node.DecisionCard{
+func complexMultiQCard(now time.Time) node.DecisionCard {
+	return node.DecisionCard{
 		CardID:      "dec-multiq-api-02",
 		RunID:       RunIDComplex,
 		NodeAddr:    "module.backend.worker.schema_migration",
@@ -735,8 +874,18 @@ func seedComplexRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, no
 		CreatedAt: now.Add(-11 * time.Minute),
 		UpdatedAt: now.Add(-11 * time.Minute),
 	}
+}
 
-	nodes := []run.NodeRunSummary{
+func complexRunNodes(deadline time.Time, trapCard node.DecisionCard) []run.NodeRunSummary {
+	nodes := complexBaseNodes()
+	nodes = append(nodes, complexDynamicNodes()...)
+	nodes = append(nodes, complexSerializedNode())
+	nodes = append(nodes, complexMergeNode(deadline, trapCard))
+	return nodes
+}
+
+func complexBaseNodes() []run.NodeRunSummary {
+	return []run.NodeRunSummary{
 		{
 			Address:          "worker.bootstrap_spec",
 			CanonicalAddress: "worker.bootstrap_spec",
@@ -794,6 +943,11 @@ func seedComplexRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, no
 			ErrorMessage:     "Fallback triggered to worker.bootstrap_spec after contract mismatch",
 			DependsOn:        []string{"module.backend.worker.api_service"},
 		},
+	}
+}
+
+func complexDynamicNodes() []run.NodeRunSummary {
+	return []run.NodeRunSummary{
 		{
 			Address:          "dynamic_worker.frontend_widgets",
 			CanonicalAddress: "dynamic_worker.frontend_widgets",
@@ -839,110 +993,106 @@ func seedComplexRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, no
 			ParentDynamicAddr: "dynamic_worker.frontend_widgets",
 			DependsOn:         []string{"dynamic_worker.frontend_widgets"},
 		},
-		{
-			Address:          "serialized_worker.rolling_migrations",
-			CanonicalAddress: "serialized_worker.rolling_migrations",
-			Kind:             "serialized_worker",
-			Status:           node.StatusRunning,
-			CurrentEpoch:     1,
-			DynamicKeys:      []string{"step_01_indexes", "step_02_backfill", "step_03_drop_old"},
-			WorkBranches:     []string{"sofa/work/mig-01", "sofa/work/mig-02"},
-			Slices: []run.SerializedSliceSummary{
-				{Address: `serialized_worker.rolling_migrations["step_01_indexes"]`, Key: "step_01_indexes", Status: node.StatusSucceeded, WorkBranch: "sofa/work/mig-01", CommitSHA: "aa112233"},
-				{Address: `serialized_worker.rolling_migrations["step_02_backfill"]`, Key: "step_02_backfill", Status: node.StatusRunning, WorkBranch: "sofa/work/mig-02", BasedSource: "sofa/work/mig-01", BaseSHA: "aa112233"},
-				{Address: `serialized_worker.rolling_migrations["step_03_drop_old"]`, Key: "step_03_drop_old", Status: node.StatusPending},
-			},
-			DependsOn: []string{"module.backend.worker.schema_migration"},
-		},
-		{
-			Address:          "merge.production_release",
-			CanonicalAddress: "merge.production_release",
-			Kind:             "merge",
-			Status:           node.StatusWaitingHuman,
-			CurrentEpoch:     1,
-			DependsOn: []string{
-				"module.backend.worker.api_service",
-				"serialized_worker.rolling_migrations",
-				`dynamic_worker.frontend_widgets["dag_canvas"]`,
-				`dynamic_worker.frontend_widgets["log_table"]`,
-				"worker.bootstrap_spec", // intentional long cross-rank edge to test edge routing!
-			},
-			AfterSteps: []run.AfterStepRecord{
-				{Index: 0, Address: "action.run_smoke_suite", Kind: "action", Status: node.StatusSucceeded},
-				{Index: 1, Address: "trap.canary_bake_timer", Kind: "trap", TrapType: "timer", Status: node.StatusArmed, DeadlineAt: &deadline},
-				{Index: 2, Address: "trap.promote_canary", Kind: "trap", TrapType: "human", TrapCardID: trapCard.CardID, Status: node.StatusWaitingHuman},
-			},
-		},
 	}
+}
 
-	b.runs[RunIDComplex] = &run.GetRunStateResp{
-		RunID:         RunIDComplex,
-		Namespace:     "prod-release",
-		Status:        run.RunStatusWaitingHuman,
-		CreatedAt:     now.Add(-55 * time.Minute),
-		UpdatedAt:     now.Add(-2 * time.Minute),
-		Nodes:         nodes,
-		TrapDecisions: []node.DecisionCard{trapCard},
+func complexSerializedNode() run.NodeRunSummary {
+	return run.NodeRunSummary{
+		Address:          "serialized_worker.rolling_migrations",
+		CanonicalAddress: "serialized_worker.rolling_migrations",
+		Kind:             "serialized_worker",
+		Status:           node.StatusRunning,
+		CurrentEpoch:     1,
+		DynamicKeys:      []string{"step_01_indexes", "step_02_backfill", "step_03_drop_old"},
+		WorkBranches:     []string{"sofa/work/mig-01", "sofa/work/mig-02"},
+		Slices: []run.SerializedSliceSummary{
+			{Address: `serialized_worker.rolling_migrations["step_01_indexes"]`, Key: "step_01_indexes", Status: node.StatusSucceeded, WorkBranch: "sofa/work/mig-01", CommitSHA: "aa112233"},
+			{Address: `serialized_worker.rolling_migrations["step_02_backfill"]`, Key: "step_02_backfill", Status: node.StatusRunning, WorkBranch: "sofa/work/mig-02", BasedSource: "sofa/work/mig-01", BaseSHA: "aa112233"},
+			{Address: `serialized_worker.rolling_migrations["step_03_drop_old"]`, Key: "step_03_drop_old", Status: node.StatusPending},
+		},
+		DependsOn: []string{"module.backend.worker.schema_migration"},
 	}
-	b.runOrder = append(b.runOrder, RunIDComplex)
+}
 
-	for _, n := range nodes {
-		ns := &node.GetNodeStateResp{
-			RunID:           RunIDComplex,
-			NodeAddr:        n.CanonicalAddress,
-			CurrentEpoch:    n.CurrentEpoch,
-			Status:          n.Status,
-			LastError:       n.ErrorMessage,
-			WorkerProcessID: "worker-gpu-h100-01",
-			WorkerSession:   &node.SessionConfigSummary{Model: "claude-sonnet-4", Harness: "copilot", Sandbox: "podman"},
-		}
-		if n.Kind == "worker" || n.Kind == "dynamic_worker" || n.Kind == "serialized_worker" {
-			ns.QCSession = &node.SessionConfigSummary{Model: "claude-opus-4", Profile: "strict-reviewer", ReasoningEffort: "high", ModelProvider: "model_provider.anthropic", Harness: "copilot", Sandbox: "podman", MaxQCRounds: 3}
-			ns.WorkerConfig = makeRichWorkerConfig("claude-sonnet-4", "Execute "+n.CanonicalAddress+" and satisfy all QC gatekeepers.", "refs/heads/main", true)
-		}
-		if n.CanonicalAddress == "module.backend.worker.schema_migration" {
-			ns.DecisionCards = []node.DecisionCard{multiQCard}
-			ns.Conversation = []session.ConversationEntry{
-				{ID: "mig-1", TimelineSeq: 1, Epoch: 2, Kind: session.ConversationKindAgentReply, Text: "Prepared v2 events table migration plan; need rollout confirmation before applying.", CreatedAt: now.Add(-12 * time.Minute)},
-				makeDecisionRequestEntry("mig-2", 2, multiQCard),
-			}
-		}
-		b.nodes[nodeKey(RunIDComplex, n.CanonicalAddress)] = ns
-		if n.CurrentEpoch > 0 {
-			_ = seedLogShard(ctx, blobs, RunIDComplex, n.CanonicalAddress, n.CurrentEpoch,
-				makeRuntimeLogEvents(RunIDComplex, n.CanonicalAddress, n.CurrentEpoch, "worker-gpu-h100-01", now, 2, n.ErrorMessage))
-		}
+func complexMergeNode(deadline time.Time, trapCard node.DecisionCard) run.NodeRunSummary {
+	return run.NodeRunSummary{
+		Address:          "merge.production_release",
+		CanonicalAddress: "merge.production_release",
+		Kind:             "merge",
+		Status:           node.StatusWaitingHuman,
+		CurrentEpoch:     1,
+		DependsOn: []string{
+			"module.backend.worker.api_service",
+			"serialized_worker.rolling_migrations",
+			`dynamic_worker.frontend_widgets["dag_canvas"]`,
+			`dynamic_worker.frontend_widgets["log_table"]`,
+			"worker.bootstrap_spec", // intentional long cross-rank edge to test edge routing!
+		},
+		AfterSteps: []run.AfterStepRecord{
+			{Index: 0, Address: "action.run_smoke_suite", Kind: "action", Status: node.StatusSucceeded},
+			{Index: 1, Address: "trap.canary_bake_timer", Kind: "trap", TrapType: "timer", Status: node.StatusArmed, DeadlineAt: &deadline},
+			{Index: 2, Address: "trap.promote_canary", Kind: "trap", TrapType: "human", TrapCardID: trapCard.CardID, Status: node.StatusWaitingHuman},
+		},
 	}
-	return nil
 }
 
 // --- Run 3: High-Density 36+ Node Scale & Compound Folding Run ---
 
 func seedScaleRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, now time.Time) error {
-	var nodes []run.NodeRunSummary
+	nodes := scaleRunNodes()
 
-	nodes = append(nodes, run.NodeRunSummary{
-		Address:          "worker.plan_shards",
-		CanonicalAddress: "worker.plan_shards",
-		Kind:             "worker",
-		Status:           node.StatusSucceeded,
-		CurrentEpoch:     1,
-	})
+	b.runs[RunIDScale] = &run.GetRunStateResp{
+		RunID:     RunIDScale,
+		Namespace: "scale-test",
+		Status:    run.RunStatusRunning,
+		CreatedAt: now.Add(-20 * time.Minute),
+		UpdatedAt: now.Add(-30 * time.Second),
+		Nodes:     nodes,
+	}
+	b.runOrder = append(b.runOrder, RunIDScale)
 
-	// Dynamic group 1: 8 homogeneous SUCCEEDED slices (folded into compound group) + 4 anomalies (unfolded).
+	for _, n := range nodes {
+		b.seedScaleNode(ctx, blobs, n, now)
+	}
+	return nil
+}
+
+func scaleRunNodes() []run.NodeRunSummary {
+	nodes := []run.NodeRunSummary{
+		{
+			Address:          "worker.plan_shards",
+			CanonicalAddress: "worker.plan_shards",
+			Kind:             "worker",
+			Status:           node.StatusSucceeded,
+			CurrentEpoch:     1,
+		},
+	}
+	compileNodes, compileAddrs := scaleCompileNodes()
+	nodes = append(nodes, compileNodes...)
+	matrixNodes, matrixAddrs := scaleMatrixNodes()
+	nodes = append(nodes, matrixNodes...)
+	serviceNodes, serviceAddrs := scaleServiceNodes(compileAddrs, matrixAddrs)
+	nodes = append(nodes, serviceNodes...)
+	nodes = append(nodes, scaleTailNodes(serviceAddrs)...)
+	return nodes
+}
+
+func scaleCompileNodes() ([]run.NodeRunSummary, []string) {
 	shardKeys := make([]string, 0, 12)
 	for i := 1; i <= 12; i++ {
 		shardKeys = append(shardKeys, fmt.Sprintf("shard-%02d", i))
 	}
-	nodes = append(nodes, run.NodeRunSummary{
-		Address:          "dynamic_worker.compile_shards",
-		CanonicalAddress: "dynamic_worker.compile_shards",
-		Kind:             "dynamic_worker",
-		Status:           node.StatusRunning,
-		CurrentEpoch:     1,
-		DynamicKeys:      shardKeys,
-		DependsOn:        []string{"worker.plan_shards"},
-	})
+	nodes := []run.NodeRunSummary{
+		{
+			Address:          "dynamic_worker.compile_shards",
+			CanonicalAddress: "dynamic_worker.compile_shards",
+			Kind:             "dynamic_worker",
+			Status:           node.StatusRunning,
+			CurrentEpoch:     1,
+			DynamicKeys:      shardKeys,
+			DependsOn:        []string{"worker.plan_shards"},
+		},
+	}
 	shardAddrs := make([]string, 0, 12)
 	for i, key := range shardKeys {
 		addr := fmt.Sprintf(`dynamic_worker.compile_shards[%q]`, key)
@@ -971,21 +1121,25 @@ func seedScaleRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, now 
 			DependsOn:         []string{"dynamic_worker.compile_shards"},
 		})
 	}
+	return nodes, shardAddrs
+}
 
-	// Dynamic group 2: 10 homogeneous SUCCEEDED slices (second compound group).
+func scaleMatrixNodes() ([]run.NodeRunSummary, []string) {
 	matrixKeys := make([]string, 0, 10)
 	for i := 1; i <= 10; i++ {
 		matrixKeys = append(matrixKeys, fmt.Sprintf("matrix-%02d", i))
 	}
-	nodes = append(nodes, run.NodeRunSummary{
-		Address:          "dynamic_worker.integration_matrix",
-		CanonicalAddress: "dynamic_worker.integration_matrix",
-		Kind:             "dynamic_worker",
-		Status:           node.StatusSucceeded,
-		CurrentEpoch:     1,
-		DynamicKeys:      matrixKeys,
-		DependsOn:        []string{"worker.plan_shards"},
-	})
+	nodes := []run.NodeRunSummary{
+		{
+			Address:          "dynamic_worker.integration_matrix",
+			CanonicalAddress: "dynamic_worker.integration_matrix",
+			Kind:             "dynamic_worker",
+			Status:           node.StatusSucceeded,
+			CurrentEpoch:     1,
+			DynamicKeys:      matrixKeys,
+			DependsOn:        []string{"worker.plan_shards"},
+		},
+	}
 	matrixAddrs := make([]string, 0, 10)
 	for _, key := range matrixKeys {
 		addr := fmt.Sprintf(`dynamic_worker.integration_matrix[%q]`, key)
@@ -1000,9 +1154,12 @@ func seedScaleRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, now 
 			DependsOn:         []string{"dynamic_worker.integration_matrix"},
 		})
 	}
+	return nodes, matrixAddrs
+}
 
-	// 8 downstream service workers + 2 merge nodes + 1 final release node = 36 total nodes.
+func scaleServiceNodes(shardAddrs, matrixAddrs []string) ([]run.NodeRunSummary, []string) {
 	serviceNames := []string{"auth", "billing", "catalog", "dispatch", "events", "gateway", "indexer", "search"}
+	nodes := make([]run.NodeRunSummary, 0, len(serviceNames))
 	serviceAddrs := make([]string, 0, len(serviceNames))
 	for i, svc := range serviceNames {
 		addr := "module.services.worker." + svc
@@ -1024,9 +1181,12 @@ func seedScaleRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, now 
 			DependsOn:        deps,
 		})
 	}
+	return nodes, serviceAddrs
+}
 
-	nodes = append(nodes,
-		run.NodeRunSummary{
+func scaleTailNodes(serviceAddrs []string) []run.NodeRunSummary {
+	return []run.NodeRunSummary{
+		{
 			Address:          "merge.core_services",
 			CanonicalAddress: "merge.core_services",
 			Kind:             "merge",
@@ -1034,7 +1194,7 @@ func seedScaleRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, now 
 			CurrentEpoch:     1,
 			DependsOn:        serviceAddrs[:4],
 		},
-		run.NodeRunSummary{
+		{
 			Address:          "merge.edge_services",
 			CanonicalAddress: "merge.edge_services",
 			Kind:             "merge",
@@ -1042,7 +1202,7 @@ func seedScaleRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, now 
 			CurrentEpoch:     0,
 			DependsOn:        serviceAddrs[4:],
 		},
-		run.NodeRunSummary{
+		{
 			Address:          "worker.host_native_benchmark",
 			CanonicalAddress: "worker.host_native_benchmark",
 			Kind:             "worker",
@@ -1050,7 +1210,7 @@ func seedScaleRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, now 
 			CurrentEpoch:     1,
 			DependsOn:        []string{"merge.core_services"},
 		},
-		run.NodeRunSummary{
+		{
 			Address:          "worker.release_bundle",
 			CanonicalAddress: "worker.release_bundle",
 			Kind:             "worker",
@@ -1058,65 +1218,58 @@ func seedScaleRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, now 
 			CurrentEpoch:     0,
 			DependsOn:        []string{"merge.core_services", "merge.edge_services", "worker.host_native_benchmark"},
 		},
-	)
-
-	b.runs[RunIDScale] = &run.GetRunStateResp{
-		RunID:     RunIDScale,
-		Namespace: "scale-test",
-		Status:    run.RunStatusRunning,
-		CreatedAt: now.Add(-20 * time.Minute),
-		UpdatedAt: now.Add(-30 * time.Second),
-		Nodes:     nodes,
 	}
-	b.runOrder = append(b.runOrder, RunIDScale)
+}
 
-	for _, n := range nodes {
-		ns := &node.GetNodeStateResp{
-			RunID:           RunIDScale,
-			NodeAddr:        n.CanonicalAddress,
-			CurrentEpoch:    n.CurrentEpoch,
-			Status:          n.Status,
-			LastError:       n.ErrorMessage,
-			WorkerProcessID: "worker-cpu-build-02",
-			WorkerSession:   &node.SessionConfigSummary{Model: "claude-sonnet-4", Harness: "copilot", Sandbox: "podman"},
-		}
-		if n.Kind == "worker" || n.Kind == "dynamic_worker" {
-			ns.QCSession = &node.SessionConfigSummary{Model: "claude-opus-4", Profile: "strict-reviewer", Harness: "copilot", Sandbox: "podman", MaxQCRounds: 2}
-			ns.WorkerConfig = makeRichWorkerConfig("claude-sonnet-4", "Compile and validate "+n.CanonicalAddress+".", "refs/heads/main", true)
-		}
-		if n.Status == node.StatusWaitingHuman {
-			shardCard := node.DecisionCard{
-				CardID:      "dec-scale-shard-11",
-				RunID:       RunIDScale,
-				NodeAddr:    n.CanonicalAddress,
-				Epoch:       1,
-				Kind:        node.DecisionKindRequestDecision,
-				Status:      node.DecisionStatusPending,
-				Category:    session.DecisionCategoryEnvCompat,
-				Tags:        []string{"scale-shard", "abi-compat"},
-				Question:    "shard-11 detected a CGO dependency on libsqlite3. Switch to pure-Go modernc.org/sqlite or keep CGO disabled?",
-				Context:     "All other 11 shards build with CGO_ENABLED=0 for cross-arch container parity.",
-				Options:     []string{"Use pure-Go driver (Recommended)", "Enable CGO for shard-11 only"},
-				Recommended: "Use pure-Go driver (Recommended)",
-				CreatedAt:   now.Add(-5 * time.Minute),
-				UpdatedAt:   now.Add(-5 * time.Minute),
-			}
-			ns.DecisionCards = []node.DecisionCard{shardCard}
-			ns.Conversation = []session.ConversationEntry{
-				makeDecisionRequestEntry("scale-s11-req", 1, shardCard),
-			}
-		}
-		b.nodes[nodeKey(RunIDScale, n.CanonicalAddress)] = ns
-		if n.CurrentEpoch > 0 {
-			qcRounds := 1
-			if n.Status == node.StatusRunning || n.Status == node.StatusFailed {
-				qcRounds = 2
-			}
-			_ = seedLogShard(ctx, blobs, RunIDScale, n.CanonicalAddress, n.CurrentEpoch,
-				makeRuntimeLogEvents(RunIDScale, n.CanonicalAddress, n.CurrentEpoch, "worker-cpu-build-02", now, qcRounds, n.ErrorMessage))
+func (b *DemoBackend) seedScaleNode(ctx context.Context, blobs *MemBlobStore, n run.NodeRunSummary, now time.Time) {
+	ns := &node.GetNodeStateResp{
+		RunID:           RunIDScale,
+		NodeAddr:        n.CanonicalAddress,
+		CurrentEpoch:    n.CurrentEpoch,
+		Status:          n.Status,
+		LastError:       n.ErrorMessage,
+		WorkerProcessID: "worker-cpu-build-02",
+		WorkerSession:   &node.SessionConfigSummary{Model: "claude-sonnet-4", Harness: "copilot", Sandbox: "podman"},
+	}
+	if n.Kind == "worker" || n.Kind == "dynamic_worker" {
+		ns.QCSession = &node.SessionConfigSummary{Model: "claude-opus-4", Profile: "strict-reviewer", Harness: "copilot", Sandbox: "podman", MaxQCRounds: 2}
+		ns.WorkerConfig = makeRichWorkerConfig("claude-sonnet-4", "Compile and validate "+n.CanonicalAddress+".", "refs/heads/main", true)
+	}
+	if n.Status == node.StatusWaitingHuman {
+		shardCard := scaleShardCard(n.CanonicalAddress, now)
+		ns.DecisionCards = []node.DecisionCard{shardCard}
+		ns.Conversation = []session.ConversationEntry{
+			makeDecisionRequestEntry("scale-s11-req", 1, shardCard),
 		}
 	}
-	return nil
+	b.nodes[nodeKey(RunIDScale, n.CanonicalAddress)] = ns
+	if n.CurrentEpoch > 0 {
+		qcRounds := 1
+		if n.Status == node.StatusRunning || n.Status == node.StatusFailed {
+			qcRounds = 2
+		}
+		_ = seedLogShard(ctx, blobs, RunIDScale, n.CanonicalAddress, n.CurrentEpoch,
+			makeRuntimeLogEvents(RunIDScale, n.CanonicalAddress, n.CurrentEpoch, "worker-cpu-build-02", now, qcRounds, n.ErrorMessage))
+	}
+}
+
+func scaleShardCard(nodeAddr string, now time.Time) node.DecisionCard {
+	return node.DecisionCard{
+		CardID:      "dec-scale-shard-11",
+		RunID:       RunIDScale,
+		NodeAddr:    nodeAddr,
+		Epoch:       1,
+		Kind:        node.DecisionKindRequestDecision,
+		Status:      node.DecisionStatusPending,
+		Category:    session.DecisionCategoryEnvCompat,
+		Tags:        []string{"scale-shard", "abi-compat"},
+		Question:    "shard-11 detected a CGO dependency on libsqlite3. Switch to pure-Go modernc.org/sqlite or keep CGO disabled?",
+		Context:     "All other 11 shards build with CGO_ENABLED=0 for cross-arch container parity.",
+		Options:     []string{"Use pure-Go driver (Recommended)", "Enable CGO for shard-11 only"},
+		Recommended: "Use pure-Go driver (Recommended)",
+		CreatedAt:   now.Add(-5 * time.Minute),
+		UpdatedAt:   now.Add(-5 * time.Minute),
+	}
 }
 
 // --- Run 4: Diverged Hotfix Run (reused_from + overridden badges) ---
@@ -1126,7 +1279,19 @@ func seedDivergedRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, p
   model = "claude-opus-4"
   prompt = "Hotfix: tighten RANK_GAP_X and add fit-to-selection shortcut."
 }`
-	nodes := []run.NodeRunSummary{
+	nodes := divergedRunNodes()
+
+	b.runs[RunIDDiverged] = divergedRunState(planKey, planSHA, now, nodes, overrideHCL)
+	b.runOrder = append(b.runOrder, RunIDDiverged)
+
+	b.seedDivergedNodes()
+	_ = seedLogShard(ctx, blobs, RunIDDiverged, "worker.verify_override_patch", 1,
+		makeRuntimeLogEvents(RunIDDiverged, "worker.verify_override_patch", 1, "worker-arm64-mac-03", now, 1, ""))
+	return nil
+}
+
+func divergedRunNodes() []run.NodeRunSummary {
+	return []run.NodeRunSummary{
 		{
 			Address:          "worker.plan_architecture",
 			CanonicalAddress: "worker.plan_architecture",
@@ -1163,8 +1328,10 @@ func seedDivergedRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, p
 			DependsOn:        []string{"worker.verify_override_patch"},
 		},
 	}
+}
 
-	b.runs[RunIDDiverged] = &run.GetRunStateResp{
+func divergedRunState(planKey, planSHA string, now time.Time, nodes []run.NodeRunSummary, overrideHCL string) *run.GetRunStateResp {
+	return &run.GetRunStateResp{
 		RunID:       RunIDDiverged,
 		Namespace:   "ui-demo",
 		Status:      run.RunStatusRunning,
@@ -1186,8 +1353,9 @@ func seedDivergedRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, p
 			},
 		},
 	}
-	b.runOrder = append(b.runOrder, RunIDDiverged)
+}
 
+func (b *DemoBackend) seedDivergedNodes() {
 	b.nodes[nodeKey(RunIDDiverged, "worker.plan_architecture")] = &node.GetNodeStateResp{
 		RunID:        RunIDDiverged,
 		NodeAddr:     "worker.plan_architecture",
@@ -1221,9 +1389,6 @@ func seedDivergedRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, p
 		CurrentEpoch: 0,
 		Status:       node.StatusPending,
 	}
-	_ = seedLogShard(ctx, blobs, RunIDDiverged, "worker.verify_override_patch", 1,
-		makeRuntimeLogEvents(RunIDDiverged, "worker.verify_override_patch", 1, "worker-arm64-mac-03", now, 1, ""))
-	return nil
 }
 
 func makeRuntimeLogEvents(runID, nodeAddr string, epoch uint64, processID string, now time.Time, qcRounds int, errMsg string) []daemon.LogEvent {

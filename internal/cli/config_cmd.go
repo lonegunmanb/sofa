@@ -45,6 +45,11 @@ func scopeForNamespace(ns string) (string, string) {
 	return string(config.ScopeNamespace), trimmed
 }
 
+type configEntryItem struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
 func newConfigSetCmd(opts Options, isSecret bool) *cobra.Command {
 	var (
 		cf        clientFlags
@@ -71,36 +76,9 @@ func newConfigSetCmd(opts Options, isSecret bool) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			type entryItem struct {
-				Name  string `json:"name"`
-				Value string `json:"value"`
-			}
-			entries := make([]entryItem, 0, len(args))
-			if fromEnv {
-				if !isSecret {
-					return &usageError{err: errors.New("--from-env is only supported for sofa secret set")}
-				}
-				lookup := lookupEnvFunc(opts)
-				for _, rawKey := range args {
-					key := strings.TrimSpace(rawKey)
-					if key == "" {
-						return &usageError{err: errors.New("secret key name must not be empty")}
-					}
-					val, ok := lookup(key)
-					if !ok {
-						return fmt.Errorf("environment variable %q is not set in current process environment", key)
-					}
-					entries = append(entries, entryItem{Name: key, Value: val})
-				}
-			} else {
-				for _, raw := range args {
-					k, v, ok := strings.Cut(raw, "=")
-					k = strings.TrimSpace(k)
-					if !ok || k == "" {
-						return &usageError{err: fmt.Errorf("invalid %s assignment %q: expected KEY=VALUE", noun, raw)}
-					}
-					entries = append(entries, entryItem{Name: k, Value: v})
-				}
+			entries, err := parseConfigSetEntries(args, noun, isSecret, fromEnv, opts)
+			if err != nil {
+				return err
 			}
 
 			scope, ns := scopeForNamespace(namespace)
@@ -127,6 +105,42 @@ func newConfigSetCmd(opts Options, isSecret bool) *cobra.Command {
 		cmd.Flags().BoolVar(&fromEnv, "from-env", false, "read secret values from current environment variables by key name")
 	}
 	return cmd
+}
+
+func parseConfigSetEntries(args []string, noun string, isSecret, fromEnv bool, opts Options) ([]configEntryItem, error) {
+	entries := make([]configEntryItem, 0, len(args))
+	if fromEnv {
+		return parseConfigEnvEntries(args, isSecret, opts)
+	}
+	for _, raw := range args {
+		k, v, ok := strings.Cut(raw, "=")
+		k = strings.TrimSpace(k)
+		if !ok || k == "" {
+			return nil, &usageError{err: fmt.Errorf("invalid %s assignment %q: expected KEY=VALUE", noun, raw)}
+		}
+		entries = append(entries, configEntryItem{Name: k, Value: v})
+	}
+	return entries, nil
+}
+
+func parseConfigEnvEntries(args []string, isSecret bool, opts Options) ([]configEntryItem, error) {
+	if !isSecret {
+		return nil, &usageError{err: errors.New("--from-env is only supported for sofa secret set")}
+	}
+	lookup := lookupEnvFunc(opts)
+	entries := make([]configEntryItem, 0, len(args))
+	for _, rawKey := range args {
+		key := strings.TrimSpace(rawKey)
+		if key == "" {
+			return nil, &usageError{err: errors.New("secret key name must not be empty")}
+		}
+		val, ok := lookup(key)
+		if !ok {
+			return nil, fmt.Errorf("environment variable %q is not set in current process environment", key)
+		}
+		entries = append(entries, configEntryItem{Name: key, Value: val})
+	}
+	return entries, nil
 }
 
 func newConfigListCmd(opts Options, isSecret bool) *cobra.Command {

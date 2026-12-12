@@ -29,110 +29,124 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func newApplyCommand(opts Options) *cobra.Command {
-	var (
-		cf         clientFlags
-		namespace  string
-		envPairs   []string
-		secretEnvs []string
-		secretKVs  []string
-		bindings   []varBinding
-		detach     bool
-	)
+type applyFlags struct {
+	cf         clientFlags
+	namespace  string
+	envPairs   []string
+	secretEnvs []string
+	secretKVs  []string
+	bindings   []varBinding
+	detach     bool
+}
 
+func newApplyCommand(opts Options) *cobra.Command {
+	flags := &applyFlags{}
 	cmd := &cobra.Command{
 		Use:   "apply [path]",
 		Short: "Compile a local configuration or upload a .sofaplan archive and execute it on sofa server",
 		Args:  usageArgs(cobra.MaximumNArgs(1)),
 		RunE: func(command *cobra.Command, args []string) error {
-			ctx := command.Context()
-			client, err := newAPIClient(cf, opts)
-			if err != nil {
-				return err
-			}
-
-			envs, err := parseKeyValuePairs(envPairs, "--env")
-			if err != nil {
-				return err
-			}
-			secrets, err := parseKeyValuePairs(secretKVs, "--secret")
-			if err != nil {
-				return err
-			}
-			if len(secretEnvs) > 0 {
-				if secrets == nil {
-					secrets = make(map[string]string, len(secretEnvs))
-				}
-				lookup := lookupEnvFunc(opts)
-				for _, key := range secretEnvs {
-					trimmed := strings.TrimSpace(key)
-					if trimmed == "" {
-						return &usageError{err: errors.New("--secret-env key must not be empty")}
-					}
-					val, ok := lookup(trimmed)
-					if !ok {
-						return fmt.Errorf("environment variable %q for --secret-env is not set", trimmed)
-					}
-					secrets[trimmed] = val
-				}
-			}
-
-			target := "."
-			if len(args) == 1 {
-				target = args[0]
-			}
-			resolvedTarget, err := resolvePathFromWorkingDir(target, opts.WorkingDir)
-			if err != nil {
-				return err
-			}
-			info, err := os.Stat(resolvedTarget)
-			if err != nil {
-				return fmt.Errorf("inspect apply target %q: %w", resolvedTarget, err)
-			}
-
-			var planBytes []byte
-			if info.IsDir() {
-				planBytes, err = compileDirToSofaplanBytes(ctx, resolvedTarget, bindings, opts, command.ErrOrStderr())
-				if err != nil {
-					return err
-				}
-			} else {
-				if len(bindings) > 0 {
-					return &usageError{err: errors.New("-var and -var-file cannot be used when applying a prebuilt .sofaplan file")}
-				}
-				planBytes, err = os.ReadFile(resolvedTarget)
-				if err != nil {
-					return fmt.Errorf("read plan file %q: %w", resolvedTarget, err)
-				}
-			}
-
-			runID, effNS, status, err := client.postMultipartRun(ctx, namespace, envs, secrets, planBytes)
-			if err != nil {
-				var apiErr *APIError
-				if errors.As(err, &apiErr) && apiErr.StatusCode == 422 && len(apiErr.MissingKeys) > 0 {
-					return formatMissingKeysError(apiErr.MissingKeys, namespace)
-				}
-				return err
-			}
-
-			_, _ = fmt.Fprintf(command.OutOrStdout(), "Run created: %s (namespace=%s, status=%s)\n", runID, effNS, status)
-			if detach {
-				return nil
-			}
-
-			return followRunInForeground(ctx, client, runID, command.OutOrStdout(), command.ErrOrStderr())
+			return runApply(command, args, opts, flags)
 		},
 	}
 
-	bindClientFlags(cmd, &cf)
-	cmd.Flags().StringVar(&namespace, "namespace", "default", "target configuration namespace")
-	cmd.Flags().StringArrayVar(&envPairs, "env", nil, "set run-scoped env variable (KEY=VALUE)")
-	cmd.Flags().StringArrayVar(&secretEnvs, "secret-env", nil, "import run-scoped secret from client environment variable (KEY)")
-	cmd.Flags().StringArrayVar(&secretKVs, "secret", nil, "set run-scoped secret directly (KEY=VALUE)")
-	cmd.Flags().Var(&orderedVarFlag{kind: varBindingLiteral, bindings: &bindings}, "var", "set a sofa input variable (name=value)")
-	cmd.Flags().Var(&orderedVarFlag{kind: varBindingFile, bindings: &bindings}, "var-file", "load sofa input variables from a file")
-	cmd.Flags().BoolVarP(&detach, "detach", "d", false, "submit run and exit immediately without streaming logs")
+	bindClientFlags(cmd, &flags.cf)
+	cmd.Flags().StringVar(&flags.namespace, "namespace", "default", "target configuration namespace")
+	cmd.Flags().StringArrayVar(&flags.envPairs, "env", nil, "set run-scoped env variable (KEY=VALUE)")
+	cmd.Flags().StringArrayVar(&flags.secretEnvs, "secret-env", nil, "import run-scoped secret from client environment variable (KEY)")
+	cmd.Flags().StringArrayVar(&flags.secretKVs, "secret", nil, "set run-scoped secret directly (KEY=VALUE)")
+	cmd.Flags().Var(&orderedVarFlag{kind: varBindingLiteral, bindings: &flags.bindings}, "var", "set a sofa input variable (name=value)")
+	cmd.Flags().Var(&orderedVarFlag{kind: varBindingFile, bindings: &flags.bindings}, "var-file", "load sofa input variables from a file")
+	cmd.Flags().BoolVarP(&flags.detach, "detach", "d", false, "submit run and exit immediately without streaming logs")
 	return cmd
+}
+
+func runApply(command *cobra.Command, args []string, opts Options, flags *applyFlags) error {
+	ctx := command.Context()
+	client, err := newAPIClient(flags.cf, opts)
+	if err != nil {
+		return err
+	}
+
+	envs, secrets, err := resolveApplySecrets(opts, flags.envPairs, flags.secretKVs, flags.secretEnvs)
+	if err != nil {
+		return err
+	}
+	planBytes, err := loadApplyPlan(ctx, args, opts, flags.bindings, command.ErrOrStderr())
+	if err != nil {
+		return err
+	}
+
+	runID, effNS, status, err := client.postMultipartRun(ctx, flags.namespace, envs, secrets, planBytes)
+	if err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == 422 && len(apiErr.MissingKeys) > 0 {
+			return formatMissingKeysError(apiErr.MissingKeys, flags.namespace)
+		}
+		return err
+	}
+
+	_, _ = fmt.Fprintf(command.OutOrStdout(), "Run created: %s (namespace=%s, status=%s)\n", runID, effNS, status)
+	if flags.detach {
+		return nil
+	}
+	return followRunInForeground(ctx, client, runID, command.OutOrStdout(), command.ErrOrStderr())
+}
+
+func resolveApplySecrets(opts Options, envPairs, secretKVs, secretEnvs []string) (map[string]string, map[string]string, error) {
+	envs, err := parseKeyValuePairs(envPairs, "--env")
+	if err != nil {
+		return nil, nil, err
+	}
+	secrets, err := parseKeyValuePairs(secretKVs, "--secret")
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(secretEnvs) == 0 {
+		return envs, secrets, nil
+	}
+	if secrets == nil {
+		secrets = make(map[string]string, len(secretEnvs))
+	}
+	lookup := lookupEnvFunc(opts)
+	for _, key := range secretEnvs {
+		trimmed := strings.TrimSpace(key)
+		if trimmed == "" {
+			return nil, nil, &usageError{err: errors.New("--secret-env key must not be empty")}
+		}
+		val, ok := lookup(trimmed)
+		if !ok {
+			return nil, nil, fmt.Errorf("environment variable %q for --secret-env is not set", trimmed)
+		}
+		secrets[trimmed] = val
+	}
+	return envs, secrets, nil
+}
+
+func loadApplyPlan(ctx context.Context, args []string, opts Options, bindings []varBinding, stderr io.Writer) ([]byte, error) {
+	target := "."
+	if len(args) == 1 {
+		target = args[0]
+	}
+	resolvedTarget, err := resolvePathFromWorkingDir(target, opts.WorkingDir)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(resolvedTarget)
+	if err != nil {
+		return nil, fmt.Errorf("inspect apply target %q: %w", resolvedTarget, err)
+	}
+	if info.IsDir() {
+		return compileDirToSofaplanBytes(ctx, resolvedTarget, bindings, opts, stderr)
+	}
+	if len(bindings) > 0 {
+		return nil, &usageError{err: errors.New("-var and -var-file cannot be used when applying a prebuilt .sofaplan file")}
+	}
+	planBytes, err := os.ReadFile(resolvedTarget)
+	if err != nil {
+		return nil, fmt.Errorf("read plan file %q: %w", resolvedTarget, err)
+	}
+	return planBytes, nil
 }
 
 // compiledSofaplanArchive is a packaged `.sofaplan` produced from a configuration directory. Close
@@ -190,28 +204,50 @@ func compileDirToSofaplanArchive(
 	// Preserve existing plugins.lock.json when present in <dir>/.sofa or <workingDir>/.sofa.
 	seedExistingPluginLock(tmpStateDir, configDir, opts.WorkingDir)
 
+	proj, lockFile, err := initCompileProject(ctx, configDir, tmpStateDir, opts)
+	if err != nil {
+		return nil, err
+	}
+	planned, err := planConfigDirectory(ctx, proj, configDir, bindings, opts, lockFile)
+	if err != nil {
+		return nil, err
+	}
+	return writeCompiledArchive(planned, proj, configDir, lockFile, stderr)
+}
+
+func initCompileProject(ctx context.Context, configDir, tmpStateDir string, opts Options) (project.Project, harness.PluginLockFile, error) {
 	if err := project.Init(ctx, configDir, tmpStateDir, project.InitOptions{
 		Fetch:               opts.Fetch,
 		ReleaseFetcher:      opts.ReleaseFetcher,
 		AttestationVerifier: opts.AttestationVerifier,
 		LookupEnv:           opts.LookupEnv,
 	}); err != nil {
-		return nil, fmt.Errorf("initialize configuration %q: %w", configDir, err)
+		return project.Project{}, harness.PluginLockFile{}, fmt.Errorf("initialize configuration %q: %w", configDir, err)
 	}
 
 	proj, err := project.OpenProject(tmpStateDir)
 	if err != nil {
-		return nil, err
+		return project.Project{}, harness.PluginLockFile{}, err
 	}
 
 	lockFile, lockErr := harness.ReadLockFile(proj.StateDirectory)
 	if lockErr != nil {
 		if !errors.Is(lockErr, os.ErrNotExist) {
-			return nil, lockErr
+			return project.Project{}, harness.PluginLockFile{}, lockErr
 		}
 		lockFile = harness.PluginLockFile{FormatVersion: harness.LockFormatVersion}
 	}
+	return proj, lockFile, nil
+}
 
+func planConfigDirectory(
+	ctx context.Context,
+	proj project.Project,
+	configDir string,
+	bindings []varBinding,
+	opts Options,
+	lockFile harness.PluginLockFile,
+) (*plan.Plan, error) {
 	cliVars, err := buildCliFlagVariables(bindings, opts.WorkingDir, configDir)
 	if err != nil {
 		return nil, err
@@ -245,7 +281,16 @@ func compileDirToSofaplanArchive(
 	if err != nil {
 		return nil, err
 	}
+	return planned, nil
+}
 
+func writeCompiledArchive(
+	planned *plan.Plan,
+	proj project.Project,
+	configDir string,
+	lockFile harness.PluginLockFile,
+	stderr io.Writer,
+) (*compiledSofaplanArchive, error) {
 	tmpArchiveDir, err := os.MkdirTemp("", "sofa-apply-plan-*")
 	if err != nil {
 		return nil, fmt.Errorf("create temporary plan directory: %w", err)
@@ -322,14 +367,25 @@ func formatMissingKeysError(missingKeys []string, namespace string) error {
 	)
 }
 
+type wsReadResult struct {
+	ev  server.WSEvent
+	err error
+}
+
+type foregroundRunState struct {
+	client            *apiClient
+	runID             string
+	stdout            io.Writer
+	stderr            io.Writer
+	printedNodeStatus map[string]node.NodeStatus
+	printedDecisions  map[string]struct{}
+	lastRunStatus     run.RunStatus
+}
+
 func followRunInForeground(ctx context.Context, client *apiClient, runID string, stdout, stderr io.Writer) error {
 	wsCtx, wsCancel := context.WithCancel(ctx)
 	defer wsCancel()
 
-	type wsReadResult struct {
-		ev  server.WSEvent
-		err error
-	}
 	wsCh := make(chan wsReadResult, 32)
 	conn, wsErr := client.dialWS(wsCtx, "/api/v1/ws?run_id="+url.QueryEscape(runID))
 	if wsErr == nil {
@@ -352,117 +408,152 @@ func followRunInForeground(ctx context.Context, client *apiClient, runID string,
 		close(wsCh)
 	}
 
-	printedNodeStatus := make(map[string]node.NodeStatus)
-	printedDecisions := make(map[string]struct{})
-	lastRunStatus := run.RunStatus("")
-
-	checkState := func() (done bool, err error) {
-		var detail server.RunDetailResponse
-		if err := client.doJSON(ctx, http.MethodGet, "/api/v1/runs/"+url.PathEscape(runID), nil, &detail); err != nil {
-			if ctx.Err() != nil {
-				return false, ctx.Err()
-			}
-			return false, nil
-		}
-
-		for _, n := range detail.Nodes {
-			if prev, seen := printedNodeStatus[n.CanonicalAddress]; !seen || prev != n.Status {
-				printedNodeStatus[n.CanonicalAddress] = n.Status
-				_, _ = fmt.Fprintf(stdout, "[node] %s -> %s (epoch %d)\n", n.CanonicalAddress, n.Status, n.CurrentEpoch)
-			}
-		}
-
-		if detail.Status != lastRunStatus {
-			lastRunStatus = detail.Status
-			_, _ = fmt.Fprintf(stdout, "[run] %s -> %s\n", detail.RunID, detail.Status)
-		}
-
-		if detail.Status == run.RunStatusWaitingHuman {
-			var decResp struct {
-				Decisions []node.DecisionCard `json:"decisions"`
-			}
-			if dErr := client.doJSON(ctx, http.MethodGet, "/api/v1/decisions?status=PENDING&run_id="+url.QueryEscape(runID), nil, &decResp); dErr == nil {
-				for _, card := range decResp.Decisions {
-					if _, seen := printedDecisions[card.CardID]; seen {
-						continue
-					}
-					printedDecisions[card.CardID] = struct{}{}
-					printDecisionHint(stdout, card)
-				}
-			}
-		}
-
-		switch detail.Status {
-		case run.RunStatusSucceeded:
-			printRunOutputsSummary(stdout, detail.Outputs)
-			return true, nil
-		case run.RunStatusFailed:
-			msg := detail.ErrorMessage
-			if msg == "" {
-				msg = "run failed"
-			}
-			return true, fmt.Errorf("run %s failed: %s", runID, msg)
-		case run.RunStatusDeleted:
-			return true, fmt.Errorf("run %s was deleted", runID)
-		default:
-			return false, nil
-		}
+	state := &foregroundRunState{
+		client:            client,
+		runID:             runID,
+		stdout:            stdout,
+		stderr:            stderr,
+		printedNodeStatus: make(map[string]node.NodeStatus),
+		printedDecisions:  make(map[string]struct{}),
 	}
 
-	if finished, err := checkState(); finished {
+	if finished, err := state.checkState(ctx); finished {
 		return err
 	}
 
 	ticker := time.NewTicker(400 * time.Millisecond)
 	defer ticker.Stop()
+	return state.monitor(ctx, wsCh, ticker)
+}
 
-	wsOpen := wsErr == nil
+func (s *foregroundRunState) monitor(ctx context.Context, wsCh <-chan wsReadResult, ticker *time.Ticker) error {
 	for {
 		select {
 		case <-ctx.Done():
-			pauseCtx, pauseCancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer pauseCancel()
-			var pauseResp run.PauseRunResp
-			pErr := client.doJSON(
-				pauseCtx,
-				http.MethodPost,
-				"/api/v1/runs/"+url.PathEscape(runID)+"/pause",
-				map[string]any{},
-				&pauseResp,
-			)
-			if pErr != nil {
-				if stderr != nil {
-					_, _ = fmt.Fprintf(stderr, "warning: failed to pause run %s on interrupt: %v\n", runID, pErr)
-				}
-			} else {
-				_, _ = fmt.Fprintf(stdout, "\nInterrupted: pause requested for run %s (status=%s); it settles once active sessions hand in their work\n", runID, pauseResp.Status)
-			}
-			return fmt.Errorf("interrupted run %s: %w", runID, context.Canceled)
+			return s.pauseOnInterrupt()
 
 		case res, ok := <-wsCh:
 			if !ok {
-				wsOpen = false
 				wsCh = nil
 				continue
 			}
 			if res.err != nil {
-				wsOpen = false
 				wsCh = nil
 				continue
 			}
-			printWSEvent(stdout, res.ev)
+			printWSEvent(s.stdout, res.ev)
 			if res.ev.Topic == run.DefaultRunEventsTopic || strings.HasPrefix(res.ev.Type, "run_status:") {
-				if finished, err := checkState(); finished {
+				if finished, err := s.checkState(ctx); finished {
 					return err
 				}
 			}
 
 		case <-ticker.C:
-			_ = wsOpen
-			if finished, err := checkState(); finished {
+			if finished, err := s.checkState(ctx); finished {
 				return err
 			}
 		}
+	}
+}
+
+func (s *foregroundRunState) pauseOnInterrupt() error {
+	pauseCtx, pauseCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer pauseCancel()
+	var pauseResp run.PauseRunResp
+	pErr := s.client.doJSON(
+		pauseCtx,
+		http.MethodPost,
+		"/api/v1/runs/"+url.PathEscape(s.runID)+"/pause",
+		map[string]any{},
+		&pauseResp,
+	)
+	if pErr != nil {
+		if s.stderr != nil {
+			_, _ = fmt.Fprintf(s.stderr, "warning: failed to pause run %s on interrupt: %v\n", s.runID, pErr)
+		}
+	} else {
+		_, _ = fmt.Fprintf(
+			s.stdout,
+			"\nInterrupted: pause requested for run %s (status=%s); it settles once active sessions hand in their work\n",
+			s.runID, pauseResp.Status,
+		)
+	}
+	return fmt.Errorf("interrupted run %s: %w", s.runID, context.Canceled)
+}
+
+func (s *foregroundRunState) checkState(ctx context.Context) (done bool, err error) {
+	var detail server.RunDetailResponse
+	if err := s.client.doJSON(ctx, http.MethodGet, "/api/v1/runs/"+url.PathEscape(s.runID), nil, &detail); err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, nil
+	}
+
+	s.printNodeTransitions(detail.Nodes)
+	s.printRunTransition(&detail)
+	if detail.Status == run.RunStatusWaitingHuman {
+		s.printPendingDecisions(ctx)
+	}
+	return s.completion(&detail)
+}
+
+func (s *foregroundRunState) printNodeTransitions(nodes []run.NodeRunSummary) {
+	for _, n := range nodes {
+		prev, seen := s.printedNodeStatus[n.CanonicalAddress]
+		if seen && prev == n.Status {
+			continue
+		}
+		s.printedNodeStatus[n.CanonicalAddress] = n.Status
+		_, _ = fmt.Fprintf(s.stdout, "[node] %s -> %s (epoch %d)\n", n.CanonicalAddress, n.Status, n.CurrentEpoch)
+	}
+}
+
+func (s *foregroundRunState) printRunTransition(detail *server.RunDetailResponse) {
+	if detail.Status == s.lastRunStatus {
+		return
+	}
+	s.lastRunStatus = detail.Status
+	_, _ = fmt.Fprintf(s.stdout, "[run] %s -> %s\n", detail.RunID, detail.Status)
+}
+
+func (s *foregroundRunState) printPendingDecisions(ctx context.Context) {
+	var decResp struct {
+		Decisions []node.DecisionCard `json:"decisions"`
+	}
+	if err := s.client.doJSON(
+		ctx,
+		http.MethodGet,
+		"/api/v1/decisions?status=PENDING&run_id="+url.QueryEscape(s.runID),
+		nil,
+		&decResp,
+	); err != nil {
+		return
+	}
+	for _, card := range decResp.Decisions {
+		if _, seen := s.printedDecisions[card.CardID]; seen {
+			continue
+		}
+		s.printedDecisions[card.CardID] = struct{}{}
+		printDecisionHint(s.stdout, card)
+	}
+}
+
+func (s *foregroundRunState) completion(detail *server.RunDetailResponse) (bool, error) {
+	switch detail.Status {
+	case run.RunStatusSucceeded:
+		printRunOutputsSummary(s.stdout, detail.Outputs)
+		return true, nil
+	case run.RunStatusFailed:
+		msg := detail.ErrorMessage
+		if msg == "" {
+			msg = "run failed"
+		}
+		return true, fmt.Errorf("run %s failed: %s", s.runID, msg)
+	case run.RunStatusDeleted:
+		return true, fmt.Errorf("run %s was deleted", s.runID)
+	default:
+		return false, nil
 	}
 }
 

@@ -270,23 +270,44 @@ func (b *DemoBackend) RerunNode(ctx context.Context, runID string, req *run.Reru
 		b.mu.Unlock()
 		return nil, fmt.Errorf("%w: %s", run.ErrRunNotFound, runID)
 	}
-	idx := -1
-	canonical := req.NodeAddr
-	for i := range st.Nodes {
-		if st.Nodes[i].CanonicalAddress == req.NodeAddr || st.Nodes[i].Address == req.NodeAddr {
-			idx = i
-			if st.Nodes[i].CanonicalAddress != "" {
-				canonical = st.Nodes[i].CanonicalAddress
-			}
-			break
-		}
-	}
+	idx, canonical := rerunNodeIndex(st, req.NodeAddr)
 	if idx < 0 {
 		b.mu.Unlock()
 		return nil, fmt.Errorf("%w: %s", run.ErrNodeNotFound, req.NodeAddr)
 	}
 	now := b.now()
 	newEpoch := st.Nodes[idx].CurrentEpoch + 1
+	b.applyRerunToRunStateLocked(st, idx, now, newEpoch)
+	b.applyRerunToNodeStateLocked(runID, canonical, req, now, newEpoch)
+	runStatus := st.Status
+	b.mu.Unlock()
+
+	b.writeRerunLogShard(runID, canonical, req.Reason, now, newEpoch)
+
+	b.emitRunEvent(ctx, "node.rerun", runID, canonical, newEpoch, map[string]any{"status": node.StatusRunning})
+	return &run.RerunNodeResp{
+		Accepted:  true,
+		RunStatus: runStatus,
+	}, nil
+}
+
+// rerunNodeIndex locates nodeAddr in st.Nodes and returns its index plus canonical address
+// (empty canonical addresses fall back to the requested address).
+func rerunNodeIndex(st *run.GetRunStateResp, nodeAddr string) (int, string) {
+	for i := range st.Nodes {
+		if st.Nodes[i].CanonicalAddress != nodeAddr && st.Nodes[i].Address != nodeAddr {
+			continue
+		}
+		canonical := nodeAddr
+		if st.Nodes[i].CanonicalAddress != "" {
+			canonical = st.Nodes[i].CanonicalAddress
+		}
+		return i, canonical
+	}
+	return -1, nodeAddr
+}
+
+func (b *DemoBackend) applyRerunToRunStateLocked(st *run.GetRunStateResp, idx int, now time.Time, newEpoch uint64) {
 	st.Nodes[idx].CurrentEpoch = newEpoch
 	st.Nodes[idx].Status = node.StatusRunning
 	st.Nodes[idx].ErrorMessage = ""
@@ -294,7 +315,9 @@ func (b *DemoBackend) RerunNode(ctx context.Context, runID string, req *run.Reru
 		st.Status = b.recomputeRunStatusLocked(st)
 	}
 	st.UpdatedAt = now
+}
 
+func (b *DemoBackend) applyRerunToNodeStateLocked(runID, canonical string, req *run.RerunNodeReq, now time.Time, newEpoch uint64) {
 	ns, ok := b.nodes[nodeKey(runID, canonical)]
 	if !ok {
 		ns = &node.GetNodeStateResp{RunID: runID, NodeAddr: canonical}
@@ -306,44 +329,40 @@ func (b *DemoBackend) RerunNode(ctx context.Context, runID string, req *run.Reru
 	if req.ClearConversation {
 		ns.Conversation = nil
 		ns.PendingUnrepliedHumanCount = 0
-	} else {
-		b.nextMsgSeq++
-		ns.Conversation = append(ns.Conversation, session.ConversationEntry{
-			ID:          fmt.Sprintf("rerun-%d", b.nextMsgSeq),
-			TimelineSeq: nextTimelineSeq(ns.Conversation),
-			Epoch:       newEpoch,
-			Kind:        session.ConversationKindRerunDivider,
-			Text:        fmt.Sprintf("Operator triggered rerun (epoch %d): %s", newEpoch, strings.TrimSpace(req.Reason)),
-			CreatedAt:   now,
-		})
+		return
 	}
-	runStatus := st.Status
-	b.mu.Unlock()
+	b.nextMsgSeq++
+	ns.Conversation = append(ns.Conversation, session.ConversationEntry{
+		ID:          fmt.Sprintf("rerun-%d", b.nextMsgSeq),
+		TimelineSeq: nextTimelineSeq(ns.Conversation),
+		Epoch:       newEpoch,
+		Kind:        session.ConversationKindRerunDivider,
+		Text:        fmt.Sprintf("Operator triggered rerun (epoch %d): %s", newEpoch, strings.TrimSpace(req.Reason)),
+		CreatedAt:   now,
+	})
+}
 
-	// Write an initial log shard for the new epoch so cross-epoch log view shows the transition.
-	if b.blobs != nil {
-		ev := daemon.LogEvent{
-			Timestamp:   now,
-			RunID:       runID,
-			NodeAddr:    canonical,
-			Epoch:       newEpoch,
-			ProcessID:   "worker-gpu-h100-01",
-			EventID:     fmt.Sprintf("rerun-start-%d", newEpoch),
-			Kind:        "system",
-			Text:        fmt.Sprintf("Started rerun epoch %d (reason: %s)", newEpoch, strings.TrimSpace(req.Reason)),
-			SessionRole: "worker",
-			Round:       1,
-		}
-		if line, err := json.Marshal(ev); err == nil {
-			_ = b.blobs.AppendBytes(daemon.NodeLogBlobKey(runID, canonical, newEpoch), append(line, '\n'))
-		}
+// writeRerunLogShard writes an initial log shard for the new epoch so the cross-epoch log view
+// shows the transition.
+func (b *DemoBackend) writeRerunLogShard(runID, canonical, reason string, now time.Time, newEpoch uint64) {
+	if b.blobs == nil {
+		return
 	}
-
-	b.emitRunEvent(ctx, "node.rerun", runID, canonical, newEpoch, map[string]any{"status": node.StatusRunning})
-	return &run.RerunNodeResp{
-		Accepted:  true,
-		RunStatus: runStatus,
-	}, nil
+	ev := daemon.LogEvent{
+		Timestamp:   now,
+		RunID:       runID,
+		NodeAddr:    canonical,
+		Epoch:       newEpoch,
+		ProcessID:   "worker-gpu-h100-01",
+		EventID:     fmt.Sprintf("rerun-start-%d", newEpoch),
+		Kind:        "system",
+		Text:        fmt.Sprintf("Started rerun epoch %d (reason: %s)", newEpoch, strings.TrimSpace(reason)),
+		SessionRole: "worker",
+		Round:       1,
+	}
+	if line, err := json.Marshal(ev); err == nil {
+		_ = b.blobs.AppendBytes(daemon.NodeLogBlobKey(runID, canonical, newEpoch), append(line, '\n'))
+	}
 }
 
 func (b *DemoBackend) ListDecisions(_ context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {
@@ -579,81 +598,13 @@ func (b *DemoBackend) SubmitDecision(ctx context.Context, runID, nodeAddr string
 		return nil, fmt.Errorf("%w: %s", run.ErrRunNotFound, runID)
 	}
 	now := b.now()
-	var updated *node.DecisionCard
-	var epoch uint64 = 1
-	nextNodeStatus := node.StatusRunning
-
-	// 1. Check NodeActor-owned decision cards first.
-	if ns, ok := b.nodes[nodeKey(runID, nodeAddr)]; ok {
-		for i := range ns.DecisionCards {
-			c := &ns.DecisionCards[i]
-			if c.Status != node.DecisionStatusPending {
-				continue
-			}
-			if req.CardID != "" && c.CardID != req.CardID {
-				continue
-			}
-			c.Status = node.DecisionStatusAnswered
-			c.SelectedOption = req.SelectedOption
-			c.AnswerText = req.AnswerText
-			c.Answers = req.Answers
-			c.UpdatedAt = now
-			tCopy := now
-			c.AnsweredAt = &tCopy
-			updated, _ = cloneJSON(c)
-			epoch = ns.CurrentEpoch
-
-			// Record the answer in the board conversation too.
-			ns.Conversation = append(ns.Conversation, session.ConversationEntry{
-				ID:             fmt.Sprintf("dec-ans-%s", c.CardID),
-				TimelineSeq:    nextTimelineSeq(ns.Conversation),
-				Epoch:          ns.CurrentEpoch,
-				Kind:           session.ConversationKindDecisionResponse,
-				CardID:         c.CardID,
-				SelectedOption: req.SelectedOption,
-				Text:           req.AnswerText,
-				CreatedAt:      now,
-			})
-
-			if !hasPendingCard(ns.DecisionCards) && !req.RunPaused {
-				ns.Status = node.StatusRunning
-				nextNodeStatus = node.StatusRunning
-				b.setSummaryStatusLocked(st, nodeAddr, node.StatusRunning)
-			} else {
-				nextNodeStatus = ns.Status
-			}
-			break
-		}
+	// NodeActor-owned decision cards take precedence over RunActor-owned trap cards.
+	updated, epoch, nextNodeStatus, found := b.answerNodeDecisionLocked(st, runID, nodeAddr, req, now)
+	if !found {
+		updated, epoch, nextNodeStatus, found = b.answerTrapDecisionLocked(st, nodeAddr, req, now)
 	}
 
-	// 2. Check RunActor-owned trap cards (e.g. merge host trap_human).
-	if updated == nil {
-		for i := range st.TrapDecisions {
-			c := &st.TrapDecisions[i]
-			if c.Status != node.DecisionStatusPending {
-				continue
-			}
-			if req.CardID != "" && c.CardID != req.CardID {
-				continue
-			}
-			if nodeAddr != "" && c.NodeAddr != nodeAddr {
-				continue
-			}
-			c.Status = node.DecisionStatusAnswered
-			c.SelectedOption = req.SelectedOption
-			c.AnswerText = req.AnswerText
-			c.Answers = req.Answers
-			c.UpdatedAt = now
-			tCopy := now
-			c.AnsweredAt = &tCopy
-			updated, _ = cloneJSON(c)
-			nextNodeStatus = node.StatusSucceeded
-			b.setSummaryStatusLocked(st, c.NodeAddr, node.StatusSucceeded)
-			break
-		}
-	}
-
-	if updated == nil {
+	if !found {
 		b.mu.Unlock()
 		return nil, fmt.Errorf("%w: no matching pending decision card", node.ErrInvalidDecision)
 	}
@@ -674,6 +625,75 @@ func (b *DemoBackend) SubmitDecision(ctx context.Context, runID, nodeAddr string
 		Status:      nextNodeStatus,
 		AutoResumed: !req.RunPaused,
 	}, nil
+}
+
+func applyDecisionAnswer(c *node.DecisionCard, req *node.SubmitDecisionReq, now time.Time) {
+	c.Status = node.DecisionStatusAnswered
+	c.SelectedOption = req.SelectedOption
+	c.AnswerText = req.AnswerText
+	c.Answers = req.Answers
+	c.UpdatedAt = now
+	tCopy := now
+	c.AnsweredAt = &tCopy
+}
+
+func (b *DemoBackend) answerNodeDecisionLocked(st *run.GetRunStateResp, runID, nodeAddr string, req *node.SubmitDecisionReq, now time.Time) (*node.DecisionCard, uint64, node.NodeStatus, bool) {
+	ns, ok := b.nodes[nodeKey(runID, nodeAddr)]
+	if !ok {
+		return nil, 0, "", false
+	}
+	for i := range ns.DecisionCards {
+		c := &ns.DecisionCards[i]
+		if c.Status != node.DecisionStatusPending {
+			continue
+		}
+		if req.CardID != "" && c.CardID != req.CardID {
+			continue
+		}
+		applyDecisionAnswer(c, req, now)
+		updated, _ := cloneJSON(c)
+
+		// Record the answer in the board conversation too.
+		ns.Conversation = append(ns.Conversation, session.ConversationEntry{
+			ID:             fmt.Sprintf("dec-ans-%s", c.CardID),
+			TimelineSeq:    nextTimelineSeq(ns.Conversation),
+			Epoch:          ns.CurrentEpoch,
+			Kind:           session.ConversationKindDecisionResponse,
+			CardID:         c.CardID,
+			SelectedOption: req.SelectedOption,
+			Text:           req.AnswerText,
+			CreatedAt:      now,
+		})
+
+		nextNodeStatus := ns.Status
+		if !hasPendingCard(ns.DecisionCards) && !req.RunPaused {
+			ns.Status = node.StatusRunning
+			nextNodeStatus = node.StatusRunning
+			b.setSummaryStatusLocked(st, nodeAddr, node.StatusRunning)
+		}
+		return updated, ns.CurrentEpoch, nextNodeStatus, true
+	}
+	return nil, 0, "", false
+}
+
+func (b *DemoBackend) answerTrapDecisionLocked(st *run.GetRunStateResp, nodeAddr string, req *node.SubmitDecisionReq, now time.Time) (*node.DecisionCard, uint64, node.NodeStatus, bool) {
+	for i := range st.TrapDecisions {
+		c := &st.TrapDecisions[i]
+		if c.Status != node.DecisionStatusPending {
+			continue
+		}
+		if req.CardID != "" && c.CardID != req.CardID {
+			continue
+		}
+		if nodeAddr != "" && c.NodeAddr != nodeAddr {
+			continue
+		}
+		applyDecisionAnswer(c, req, now)
+		updated, _ := cloneJSON(c)
+		b.setSummaryStatusLocked(st, c.NodeAddr, node.StatusSucceeded)
+		return updated, 1, node.StatusSucceeded, true
+	}
+	return nil, 0, "", false
 }
 
 func (b *DemoBackend) setSummaryStatusLocked(st *run.GetRunStateResp, nodeAddr string, status node.NodeStatus) {

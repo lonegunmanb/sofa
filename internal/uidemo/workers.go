@@ -119,9 +119,33 @@ func sameDemoTaints(a, b []string) bool {
 
 func (w *DemoWorkers) ListProcesses(_ context.Context, _ *registry.ListProcessesReq) (*registry.ListProcessesResp, error) {
 	now := w.now()
-	gib := uint64(1 << 30)
+	gpuNode := demoGPUProcessRecord(now)
+	cpuNode := demoCPUProcessRecord(now)
+	suspectNode := demoSuspectProcessRecord(now)
+	leases := demoSlotLeases(now, gpuNode, cpuNode, suspectNode)
+	activeDrain := demoActiveDrain(now, gpuNode)
+	pendingQueue := demoPendingClaims(now, activeDrain)
 
-	gpuNode := registry.ProcessRecord{
+	resp := &registry.ListProcessesResp{
+		Processes:    []registry.ProcessRecord{gpuNode, cpuNode, suspectNode},
+		Leases:       leases,
+		PendingQueue: pendingQueue,
+		ActiveDrain:  activeDrain,
+	}
+	w.mu.Lock()
+	for i := range resp.Processes {
+		if tokens, ok := w.taints[resp.Processes[i].ProcessID]; ok {
+			resp.Processes[i].Taints = append([]string{}, tokens...)
+		}
+	}
+	w.mu.Unlock()
+	return resp, nil
+}
+
+const demoGiB = uint64(1 << 30)
+
+func demoGPUProcessRecord(now time.Time) registry.ProcessRecord {
+	return registry.ProcessRecord{
 		ProcessID:              "worker-gpu-h100-01",
 		AppID:                  "sofa-worker-gpu-01",
 		MaxConcurrency:         8,
@@ -129,8 +153,8 @@ func (w *DemoWorkers) ListProcesses(_ context.Context, _ *registry.ListProcesses
 		Arch:                   "linux/amd64",
 		TotalMilliCPU:          64000,
 		AllocatableMilliCPU:    60000,
-		TotalMemoryBytes:       256 * gib,
-		AllocatableMemoryBytes: 240 * gib,
+		TotalMemoryBytes:       256 * demoGiB,
+		AllocatableMemoryBytes: 240 * demoGiB,
 		Attributes: map[string]string{
 			"os":              "linux",
 			"arch":            "amd64",
@@ -169,8 +193,10 @@ func (w *DemoWorkers) ListProcesses(_ context.Context, _ *registry.ListProcesses
 		RegisteredAt:     now.Add(-6 * time.Hour),
 		LastHeartbeatAt:  now.Add(-2 * time.Second),
 	}
+}
 
-	cpuNode := registry.ProcessRecord{
+func demoCPUProcessRecord(now time.Time) registry.ProcessRecord {
+	return registry.ProcessRecord{
 		ProcessID:              "worker-cpu-build-02",
 		AppID:                  "sofa-worker-cpu-02",
 		MaxConcurrency:         12,
@@ -178,8 +204,8 @@ func (w *DemoWorkers) ListProcesses(_ context.Context, _ *registry.ListProcesses
 		Arch:                   "linux/amd64",
 		TotalMilliCPU:          32000,
 		AllocatableMilliCPU:    30000,
-		TotalMemoryBytes:       64 * gib,
-		AllocatableMemoryBytes: 60 * gib,
+		TotalMemoryBytes:       64 * demoGiB,
+		AllocatableMemoryBytes: 60 * demoGiB,
 		Attributes: map[string]string{
 			"os":              "linux",
 			"arch":            "amd64",
@@ -195,8 +221,10 @@ func (w *DemoWorkers) ListProcesses(_ context.Context, _ *registry.ListProcesses
 		RegisteredAt:     now.Add(-14 * time.Hour),
 		LastHeartbeatAt:  now.Add(-1 * time.Second),
 	}
+}
 
-	suspectNode := registry.ProcessRecord{
+func demoSuspectProcessRecord(now time.Time) registry.ProcessRecord {
+	return registry.ProcessRecord{
 		ProcessID:              "worker-arm64-mac-03",
 		AppID:                  "sofa-worker-mac-03",
 		MaxConcurrency:         4,
@@ -204,8 +232,8 @@ func (w *DemoWorkers) ListProcesses(_ context.Context, _ *registry.ListProcesses
 		Arch:                   "darwin/arm64",
 		TotalMilliCPU:          12000,
 		AllocatableMilliCPU:    10000,
-		TotalMemoryBytes:       36 * gib,
-		AllocatableMemoryBytes: 32 * gib,
+		TotalMemoryBytes:       36 * demoGiB,
+		AllocatableMemoryBytes: 32 * demoGiB,
 		Attributes: map[string]string{
 			"os":              "darwin",
 			"arch":            "arm64",
@@ -234,8 +262,10 @@ func (w *DemoWorkers) ListProcesses(_ context.Context, _ *registry.ListProcesses
 		ConsecutiveFailures: 2,
 		LastProbeError:      "context deadline exceeded (ping timeout 2s)",
 	}
+}
 
-	leases := []registry.SlotLease{
+func demoSlotLeases(now time.Time, gpuNode, cpuNode, suspectNode registry.ProcessRecord) []registry.SlotLease {
+	return []registry.SlotLease{
 		{
 			LeaseID:     "lease-001",
 			LeaseKey:    RunIDInteractive + "|" + InteractiveRunningNode + "|2",
@@ -244,7 +274,7 @@ func (w *DemoWorkers) ListProcesses(_ context.Context, _ *registry.ListProcesses
 			RunID:       RunIDInteractive,
 			NodeAddr:    InteractiveRunningNode,
 			MilliCPU:    8000,
-			MemoryBytes: 32 * gib,
+			MemoryBytes: 32 * demoGiB,
 			DeviceIDs:   []string{"GPU-9f41a2b0-h100-0"},
 			AcquiredAt:  now.Add(-4 * time.Minute),
 		},
@@ -256,7 +286,7 @@ func (w *DemoWorkers) ListProcesses(_ context.Context, _ *registry.ListProcesses
 			RunID:       RunIDComplex,
 			NodeAddr:    "module.backend.worker.api_service",
 			MilliCPU:    6000,
-			MemoryBytes: 16 * gib,
+			MemoryBytes: 16 * demoGiB,
 			DeviceIDs:   []string{"MIG-40gb-slice-0"},
 			AcquiredAt:  now.Add(-9 * time.Minute),
 		},
@@ -268,7 +298,7 @@ func (w *DemoWorkers) ListProcesses(_ context.Context, _ *registry.ListProcesses
 			RunID:       RunIDScale,
 			NodeAddr:    `dynamic_worker.compile_shards["shard-09"]`,
 			MilliCPU:    4000,
-			MemoryBytes: 8 * gib,
+			MemoryBytes: 8 * demoGiB,
 			AcquiredAt:  now.Add(-2 * time.Minute),
 		},
 		{
@@ -279,26 +309,30 @@ func (w *DemoWorkers) ListProcesses(_ context.Context, _ *registry.ListProcesses
 			RunID:       RunIDDiverged,
 			NodeAddr:    "worker.verify_override_patch",
 			MilliCPU:    4000,
-			MemoryBytes: 8 * gib,
+			MemoryBytes: 8 * demoGiB,
 			DeviceIDs:   []string{"APPLE-M3MAX-0"},
 			AcquiredAt:  now.Add(-6 * time.Minute),
 		},
 	}
+}
 
-	activeDrain := &registry.DrainReservation{
+func demoActiveDrain(now time.Time, gpuNode registry.ProcessRecord) *registry.DrainReservation {
+	return &registry.DrainReservation{
 		LeaseKey:        RunIDComplex + "|worker.train_eval_benchmark|1",
 		RunID:           RunIDComplex,
 		NodeAddr:        "worker.train_eval_benchmark",
 		TargetProcessID: gpuNode.ProcessID,
 		MilliCPU:        16000,
-		MemoryBytes:     96 * gib,
+		MemoryBytes:     96 * demoGiB,
 		RequestedDevices: []wontonsched.RequestedDevice{
 			{Name: "nvidia/gpu", Count: 2},
 		},
 		ReservedAt: now.Add(-12 * time.Second),
 	}
+}
 
-	pendingQueue := []registry.PendingClaim{
+func demoPendingClaims(now time.Time, activeDrain *registry.DrainReservation) []registry.PendingClaim {
+	return []registry.PendingClaim{
 		{
 			LeaseKey:       activeDrain.LeaseKey,
 			OwnerActorType: "NodeActor",
@@ -306,7 +340,7 @@ func (w *DemoWorkers) ListProcesses(_ context.Context, _ *registry.ListProcesses
 			RunID:          RunIDComplex,
 			NodeAddr:       "worker.train_eval_benchmark",
 			MilliCPU:       16000,
-			MemoryBytes:    96 * gib,
+			MemoryBytes:    96 * demoGiB,
 			RequestedDevices: []wontonsched.RequestedDevice{
 				{Name: "nvidia/gpu", Count: 2},
 			},
@@ -327,7 +361,7 @@ func (w *DemoWorkers) ListProcesses(_ context.Context, _ *registry.ListProcesses
 			RunID:              RunIDScale,
 			NodeAddr:           "worker.host_native_benchmark",
 			MilliCPU:           8000,
-			MemoryBytes:        16 * gib,
+			MemoryBytes:        16 * demoGiB,
 			RequiredArch:       "linux/amd64",
 			RequireHostSandbox: true,
 			RequestedAt:        now.Add(-9 * time.Second),
@@ -339,19 +373,4 @@ func (w *DemoWorkers) ListProcesses(_ context.Context, _ *registry.ListProcesses
 			},
 		},
 	}
-
-	resp := &registry.ListProcessesResp{
-		Processes:    []registry.ProcessRecord{gpuNode, cpuNode, suspectNode},
-		Leases:       leases,
-		PendingQueue: pendingQueue,
-		ActiveDrain:  activeDrain,
-	}
-	w.mu.Lock()
-	for i := range resp.Processes {
-		if tokens, ok := w.taints[resp.Processes[i].ProcessID]; ok {
-			resp.Processes[i].Taints = append([]string{}, tokens...)
-		}
-	}
-	w.mu.Unlock()
-	return resp, nil
 }
