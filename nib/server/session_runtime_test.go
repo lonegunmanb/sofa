@@ -11,8 +11,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/blob"
-	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 )
 
 const digestLogFixture = `

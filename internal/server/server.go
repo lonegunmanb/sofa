@@ -16,6 +16,8 @@ const (
 	DefaultStallTimeout = nibserver.DefaultStallTimeout
 	// DefaultWatchdogCheckInterval is how often the StallWatchdog samples session activity.
 	DefaultWatchdogCheckInterval = nibserver.DefaultWatchdogCheckInterval
+	// ArtifactPreviewCSP is the frozen zero-trust CSP of an agent-generated HTML preview.
+	ArtifactPreviewCSP = nibserver.ArtifactPreviewCSP
 )
 
 // The substrate shell owns every generic control-plane primitive. They are re-exported here as
@@ -81,6 +83,8 @@ type (
 	ForkRunOutcome = nibserver.ForkRunOutcome
 	// DivergeInput is one diverge request plus the trusted caller provenance.
 	DivergeInput = nibserver.DivergeInput
+	// PlacementRejectionsView always carries all seven scheduler funnel dimensions.
+	PlacementRejectionsView = nibserver.PlacementRejectionsView
 )
 
 // NewCachingBackend wraps inner with the shell's generation-fenced single-flight read cache.

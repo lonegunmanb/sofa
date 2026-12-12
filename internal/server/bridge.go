@@ -78,3 +78,6 @@ var (
 func callerSourceFromIdentity(identity mcpserver.CallerIdentity) session.CallerSource {
 	return nibserver.CallerSourceFromIdentity(identity)
 }
+
+// ErrInvalidUploadTicket re-exports the shell's upload-ticket rejection sentinel.
+var ErrInvalidUploadTicket = nibserver.ErrInvalidUploadTicket
