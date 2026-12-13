@@ -1,6 +1,6 @@
 # Tasks: Recover Stale Codex Tool Reservations
 
-**Input**: Design documents from `specs/200-fix-codex-inflight-reservation/`
+**Input**: Design documents from `specs/fix-issue74-codex-inflight-reservation/`
 
 ## Phase 1: Foundational
 
@@ -55,7 +55,7 @@ turn without tools.
 ## Phase 5: Polish & Verification
 
 - [x] T012 Run `gofmt`, targeted Red/Green tests, and package tests listed in
-  `specs/200-fix-codex-inflight-reservation/quickstart.md`.
+  `specs/fix-issue74-codex-inflight-reservation/quickstart.md`.
 - [x] T013 Run `go vet ./...`, `go run scripts/check-go-quality.go`, secret scanning, and
   `codeql_checker`; resolve all related findings.
 - [x] T014 Review the final diff and update completed task boxes in this file.
