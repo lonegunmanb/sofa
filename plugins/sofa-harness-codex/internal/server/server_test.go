@@ -217,8 +217,8 @@ func TestOpenSessionTrustsConfiguredHooksForEveryThreadLifecycle(t *testing.T) {
 			t.Fatalf("decode thread params %q: %v", line, err)
 		}
 		states, ok := frame.Params.Config["hooks.state"].(map[string]any)
-		if !ok || len(states) != 2 {
-			t.Fatalf("%s config = %+v, want two trusted hook states", frame.Method, frame.Params.Config)
+		if !ok || len(states) != 3 {
+			t.Fatalf("%s config = %+v, want three trusted hook states", frame.Method, frame.Params.Config)
 		}
 		for key, raw := range states {
 			state, ok := raw.(map[string]any)

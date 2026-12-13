@@ -93,21 +93,21 @@ func RunHookBridge(socket string, in io.Reader, out io.Writer) error {
 		if callErr != nil {
 			return callErr
 		}
-
-		func hookErrorText(raw json.RawMessage) string {
-			if len(raw) == 0 || string(raw) == "null" {
-				return ""
-			}
-			var text string
-			if err := json.Unmarshal(raw, &text); err == nil {
-				return text
-			}
-			return string(raw)
-		}
 		return writeJSONLine(out, map[string]any{})
 	default:
 		return writeJSONLine(out, map[string]any{})
 	}
+}
+
+func hookErrorText(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		return text
+	}
+	return string(raw)
 }
 
 func writeJSONLine(out io.Writer, value any) error {
