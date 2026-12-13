@@ -14,9 +14,22 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 SRC = Path(__file__).resolve().parents[1] / "src"
 
 from sofa_harness_claude.handshake import _generate_rsa4096_cert_pair
+
+
+def _build_bundle_module():
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "build_linux_bundle.py"
+    spec = importlib.util.spec_from_file_location("build_linux_bundle", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _bundle_subprocess_env(**overrides: str) -> dict[str, str]:
@@ -173,3 +186,75 @@ def test_provision_interpreter_cross_builds_via_uv_install_dir(tmp_path: Path, m
     cmd = recorded[0]
     assert cmd[:4] == ["uv", "python", "install", "--no-bin"]
     assert mod.uv_python_request(target_os, "arm64") in cmd
+
+
+def test_linux_entrypoints_stay_lf_only_under_windows_newline_translation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Path.write_text defaults to universal-newline translation. A Windows host
+    # would therefore emit "#!/bin/sh\r\n" and Linux rejects the launcher's
+    # shebang. Emulate that translation and require the bundler to opt out.
+    bundler = _build_bundle_module()
+    real_write_text = Path.write_text
+
+    def windows_write_text(self, data, encoding=None, errors=None, newline=None):
+        if newline is None:
+            data = data.replace("\n", "\r\n")
+            newline = ""
+        return real_write_text(self, data, encoding=encoding, errors=errors, newline=newline)
+
+    monkeypatch.setattr(Path, "write_text", windows_write_text)
+    bundler.write_entrypoints(tmp_path, "linux")
+
+    launcher = (tmp_path / "sofa-harness-claude").read_bytes()
+    runner = (tmp_path / "run_plugin.py").read_bytes()
+    assert launcher.startswith(b"#!/bin/sh\n")
+    assert b"\r" not in launcher
+    assert b"\r" not in runner
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX launcher cannot execute on a Windows host")
+def test_linux_launcher_falls_back_to_versioned_python_without_python3_symlink(tmp_path: Path) -> None:
+    bundler = _build_bundle_module()
+    bundler.write_entrypoints(tmp_path, "linux")
+
+    interpreter = tmp_path / "python" / "bin" / "python3.12"
+    interpreter.parent.mkdir(parents=True)
+    interpreter.write_text(
+        '#!/bin/sh\nprintf "interpreter=%s\\n" "$0"\nprintf "arg=%s\\n" "$@"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    interpreter.chmod(0o755)
+    assert not (interpreter.parent / "python3").exists()
+
+    proc = subprocess.run(
+        [str(tmp_path / "sofa-harness-claude"), "alpha", "beta"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert lines[0].startswith("interpreter=")
+    assert lines[0].endswith("python3.12")
+    assert "arg=-s" in lines
+    assert any(line.endswith("run_plugin.py") for line in lines)
+    assert "arg=alpha" in lines
+    assert "arg=beta" in lines
+
+
+def test_ensure_python3_entry_materialises_the_versioned_binary(tmp_path: Path) -> None:
+    bundler = _build_bundle_module()
+    source = tmp_path / "source"
+    (source / "bin").mkdir(parents=True)
+    (source / "bin" / "python3.12").write_bytes(b"standalone-python")
+
+    destination = tmp_path / "python"
+    bundler.copy_interpreter(source, destination)
+    assert not (destination / "bin" / "python3").exists()
+
+    entry = bundler.ensure_python3_entry(destination, "linux")
+    assert entry == destination / "bin" / "python3"
+    assert entry.read_bytes() == b"standalone-python"

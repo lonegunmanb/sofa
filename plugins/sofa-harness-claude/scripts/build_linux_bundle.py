@@ -75,7 +75,23 @@ if __name__ == "__main__":
 LAUNCHER_SOURCE = """#!/bin/sh
 set -eu
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-exec "$DIR/python/bin/python3" -s -B "$DIR/run_plugin.py" "$@"
+PY="$DIR/python/bin/python3"
+if [ ! -x "$PY" ]; then
+  PY="$DIR/python/bin/python3.12"
+fi
+if [ ! -x "$PY" ]; then
+  for candidate in "$DIR"/python/bin/python3.*; do
+    if [ -x "$candidate" ]; then
+      PY="$candidate"
+      break
+    fi
+  done
+fi
+if [ ! -x "$PY" ]; then
+  echo "sofa-harness-claude: no bundled python3 interpreter under $DIR/python/bin" >&2
+  exit 127
+fi
+exec "$PY" -s -B "$DIR/run_plugin.py" "$@"
 """
 
 LAUNCHER_CMD_SOURCE = """@echo off\r
@@ -253,6 +269,42 @@ def copy_interpreter(source: Path, destination: Path) -> None:
             shutil.copy2(path, target)
 
 
+def _versioned_python3_candidates(bin_dir: Path) -> list[Path]:
+    candidates = []
+    for path in bin_dir.glob("python3.*"):
+        version = path.name.removeprefix("python3.")
+        if (
+            path.is_file()
+            and not path.is_symlink()
+            and version
+            and all(part.isdigit() for part in version.split("."))
+        ):
+            candidates.append(path)
+    return sorted(candidates, reverse=True)
+
+
+def ensure_python3_entry(python_dir: Path, target_os: str = "linux") -> Path | None:
+    """Materialise ``bin/python3`` when a Windows host dropped the symlink.
+
+    Standalone Linux CPython ships ``bin/python3 -> bin/python3.12``. Windows
+    archive extraction (or a symlink-privilege failure) can silently skip that
+    link, leaving only the concrete ``python3.12`` binary. The POSIX launcher
+    then execs a missing path, so copy the concrete binary into place.
+    """
+    if target_os == "windows":
+        return None
+    bin_dir = python_dir / "bin"
+    python3 = bin_dir / "python3"
+    if python3.exists():
+        return python3
+    candidates = _versioned_python3_candidates(bin_dir)
+    if not candidates:
+        raise BundleError(f"standalone CPython under {python_dir} has no python3 interpreter")
+    shutil.copy2(candidates[0], python3)
+    python3.chmod(EXECUTABLE_MODE)
+    return python3
+
+
 def install_site_packages(out: Path, target_os: str, target_arch: str, include_sdk: bool) -> Path:
     site_packages = out / "lib" / "site-packages"
     if site_packages.exists():
@@ -322,6 +374,24 @@ def mark_executables(out: Path, target_os: str) -> None:
             path.chmod(EXECUTABLE_MODE)
 
 
+def write_entrypoints(out: Path, target_os: str) -> Path:
+    """Write the bundle entrypoints with LF line endings on every host OS.
+
+    ``Path.write_text`` defaults to universal-newline translation, so a Windows
+    build would turn the POSIX shebang into ``#!/bin/sh\\r`` and break exec in
+    Linux containers. Pass ``newline="\\n"`` explicitly for every generated file
+    (the Windows ``.cmd`` body already carries its own CRLF).
+    """
+    (out / "run_plugin.py").write_text(RUNNER_SOURCE, encoding="utf-8", newline="\n")
+    launcher = out / launcher_name(target_os)
+    if target_os == "windows":
+        launcher.write_text(LAUNCHER_CMD_SOURCE, encoding="utf-8", newline="\n")
+    else:
+        launcher.write_text(LAUNCHER_SOURCE, encoding="utf-8", newline="\n")
+        launcher.chmod(EXECUTABLE_MODE)
+    return launcher
+
+
 def build_bundle(
     out_parent: Path,
     *,
@@ -339,6 +409,7 @@ def build_bundle(
 
     interpreter = provision_interpreter(target_os, target_arch, python_root)
     copy_interpreter(interpreter, out / "python")
+    ensure_python3_entry(out / "python", target_os)
 
     site_packages = install_site_packages(out, target_os, target_arch, include_sdk)
     if include_sdk:
@@ -346,13 +417,7 @@ def build_bundle(
     else:
         enforce_bundled_claude(site_packages, target_os, require=False)
 
-    (out / "run_plugin.py").write_text(RUNNER_SOURCE, encoding="utf-8")
-    launcher = out / launcher_name(target_os)
-    if target_os == "windows":
-        launcher.write_text(LAUNCHER_CMD_SOURCE, encoding="utf-8")
-    else:
-        launcher.write_text(LAUNCHER_SOURCE, encoding="utf-8")
-        launcher.chmod(EXECUTABLE_MODE)
+    write_entrypoints(out, target_os)
 
     mark_executables(out, target_os)
     if zip_path is not None:
