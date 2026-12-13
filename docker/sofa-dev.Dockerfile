@@ -72,6 +72,10 @@ RUN set -eux; \
       "ruff"; \
     ln -sf /opt/sofa-pyvenv/bin/pytest /usr/local/bin/pytest; \
     ln -sf /opt/sofa-pyvenv/bin/ruff /usr/local/bin/ruff; \
+    ln -sf /usr/local/go/bin/go /usr/local/bin/go; \
+    ln -sf /usr/local/go/bin/gofmt /usr/local/bin/gofmt; \
+    ln -sf /go/bin/gopls /usr/local/bin/gopls; \
+    ln -sf /go/bin/golangci-lint /usr/local/bin/golangci-lint; \
     chmod -R a+rX /opt/sofa-pyvenv; \
     pytest --version; \
     ruff --version
