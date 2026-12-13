@@ -17,6 +17,7 @@ import (
 	"time"
 
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
+	ctyvalidator "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/lonegunmanb/sofa/nib/tool/gotool"
@@ -146,7 +147,7 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			results[idx], errs[idx] = compiler.Compile(t.Context(), spec)
+			results[idx], errs[idx] = compiler.Compile(t.Context(), spec.RuntimeDTO())
 		}(i)
 	}
 	wg.Wait()
@@ -164,7 +165,7 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 	assert.Equal(t, int32(1), buildInvocations.Load(), "concurrent compiles should invoke go build once")
 
 	// Sequential second Compile hits cache with zero go build calls.
-	cached, err := compiler.Compile(t.Context(), spec)
+	cached, err := compiler.Compile(t.Context(), spec.RuntimeDTO())
 	require.NoError(t, err)
 	assert.Equal(t, results[0].CacheKey, cached.CacheKey)
 	assert.Equal(t, int32(1), buildInvocations.Load(), "second Compile must hit cache")
@@ -247,7 +248,7 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 }
 `
 	spec := buildTestGoToolSpec(t, "tool_go_tool_proto_12345678-1234-8234-9234-123456789abc", "proto", source, nil, nil)
-	compiled, err := compiler.Compile(t.Context(), spec)
+	compiled, err := compiler.Compile(t.Context(), spec.RuntimeDTO())
 	require.NoError(t, err)
 
 	badStdinCases := []struct {
@@ -324,11 +325,11 @@ func TestExecutorToolUsePresetSchemaAndTamperProofMerge(t *testing.T) {
 
 	// Partial preset binding: "env" hidden from LLM schema and forcibly overwritten.
 	partialBinding := toolruntime.ToolBinding{
-		Spec:        spec,
+		Spec:        spec.RuntimeDTO(),
 		ExposedName: "deploy_prod",
-		PresetInput: cty.ObjectVal(map[string]cty.Value{
+		PresetInputJSON: presetJSON(t, cty.ObjectVal(map[string]cty.Value{
 			"env": cty.StringVal("production"),
-		}),
+		})),
 	}
 
 	hostSpec, err := toolruntime.HostToolSpec(partialBinding)
@@ -344,12 +345,12 @@ func TestExecutorToolUsePresetSchemaAndTamperProofMerge(t *testing.T) {
 
 	// All-preset binding: schema must collapse to empty properties object.
 	allPresetBinding := toolruntime.ToolBinding{
-		Spec:        spec,
+		Spec:        spec.RuntimeDTO(),
 		ExposedName: "deploy_fixed",
-		PresetInput: cty.ObjectVal(map[string]cty.Value{
+		PresetInputJSON: presetJSON(t, cty.ObjectVal(map[string]cty.Value{
 			"env":  cty.StringVal("staging"),
 			"name": cty.StringVal("api"),
-		}),
+		})),
 	}
 	allSpec, err := toolruntime.HostToolSpec(allPresetBinding)
 	require.NoError(t, err)
@@ -362,6 +363,7 @@ func TestExecutorToolUsePresetSchemaAndTamperProofMerge(t *testing.T) {
 
 	var capturedStdin []byte
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:    ctyvalidator.New(),
 		WorkspaceDir: t.TempDir(),
 		Exec: func(ctx context.Context, workDir string, command []string, env map[string]string, stdin []byte) (string, string, int, error) {
 			capturedStdin = append([]byte(nil), stdin...)
@@ -384,8 +386,8 @@ func TestExecutorToolUsePresetSchemaAndTamperProofMerge(t *testing.T) {
 	assert.True(t, res.Accepted)
 	assert.Empty(t, res.ToolOutput.HandlerError)
 	assert.Equal(t, harnessruntime.HostToolResultSuccess, res.ToolOutput.ResultType)
-	assert.Equal(t, "production", res.ValidatedInput.GetAttr("env").AsString())
-	assert.Equal(t, "production", res.ValidatedOutput.GetAttr("echo_env").AsString())
+	assert.Equal(t, "production", decodeJSONValue(t, res.ValidatedInput).GetAttr("env").AsString())
+	assert.Equal(t, "production", decodeJSONValue(t, res.ValidatedOutput).GetAttr("echo_env").AsString())
 	assert.Contains(t, string(capturedStdin), `"env":"production"`)
 
 	// LLM passes unknown field -> model-repairable invalid_input rejection (HandlerError == "").
@@ -457,10 +459,11 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 			},
 		},
 	)
-	compiled, err := compiler.Compile(t.Context(), spec)
+	compiled, err := compiler.Compile(t.Context(), spec.RuntimeDTO())
 	require.NoError(t, err)
 
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:    ctyvalidator.New(),
 		WorkspaceDir: ws,
 		Exec: func(ctx context.Context, workDir string, command []string, env map[string]string, stdin []byte) (string, string, int, error) {
 			assert.Equal(t, "/workspace", workDir)
@@ -469,7 +472,7 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 			return runNativeCompiledBinary(ctx, compiled.BinaryPath, stdin)
 		},
 	})
-	binding := toolruntime.ToolBinding{Spec: spec, Terminate: true}
+	binding := toolruntime.ToolBinding{Spec: spec.RuntimeDTO(), Terminate: true}
 
 	// 1. Accepted: true and postcondition passes.
 	resPass, err := exec.Invoke(t.Context(), binding, []byte(`{"action":"pass","min":3}`))
@@ -549,6 +552,7 @@ func TestExecutorQuotePathsVerification(t *testing.T) {
 
 	var cannedOutput string
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:    ctyvalidator.New(),
 		WorkspaceDir: ws,
 		ImportsDir:   importsDir,
 		BundleDir:    bundleDir,
@@ -556,7 +560,7 @@ func TestExecutorQuotePathsVerification(t *testing.T) {
 			return cannedOutput, "", 0, nil
 		},
 	})
-	binding := toolruntime.ToolBinding{Spec: spec}
+	binding := toolruntime.ToolBinding{Spec: spec.RuntimeDTO()}
 
 	// 1. Real quotes across workspace, /.sofa/imports/, and /.sofa/bundle/ pass.
 	cannedOutput = `{"accepted":true,"output":{"primary":{"path":"/workspace/src/main.go","exact_quote":"func Hello() string { return \"real-code\" }"},"items":[{"path":"/.sofa/imports/spec.md","exact_quote":"verify exact quotes."},{"path":"/.sofa/bundle/policy.txt","exact_quote":"Never hallucinate"}]}}`
@@ -637,6 +641,7 @@ func TestExecutorExternalToolEnvRefsAndRedaction(t *testing.T) {
 	var execExit int
 
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:    ctyvalidator.New(),
 		WorkspaceDir: t.TempDir(),
 		LookupEnv: func(key string) (string, bool) {
 			if key == "HOST_DB_TOKEN" {
@@ -652,7 +657,7 @@ func TestExecutorExternalToolEnvRefsAndRedaction(t *testing.T) {
 	})
 
 	binding := toolruntime.ToolBinding{
-		Spec:    spec,
+		Spec:    spec.RuntimeDTO(),
 		Env:     map[string]string{"STATIC_MODE": "readonly"},
 		EnvRefs: map[string]string{"DB_TOKEN": "HOST_DB_TOKEN"},
 		Timeout: 5 * time.Second,
@@ -759,6 +764,7 @@ func TestExecutorExternalToolRelocatesBundleProgram(t *testing.T) {
 
 	var recorded [][]string
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:    ctyvalidator.New(),
 		WorkspaceDir: ws,
 		BundleDir:    bundleDir,
 		Exec: func(_ context.Context, _ string, command []string, _ map[string]string, _ []byte) (string, string, int, error) {
@@ -799,7 +805,7 @@ func TestExecutorExternalToolRelocatesBundleProgram(t *testing.T) {
 			InputType:  inTypeBytes,
 			OutputType: outTypeBytes,
 		}
-		res, err := exec.Invoke(t.Context(), toolruntime.ToolBinding{Spec: spec}, []byte(`{"q":"hi"}`))
+		res, err := exec.Invoke(t.Context(), toolruntime.ToolBinding{Spec: spec.RuntimeDTO()}, []byte(`{"q":"hi"}`))
 		require.NoError(t, err, tc.name)
 		require.True(t, res.Accepted, tc.name)
 		assert.Equal(t, tc.want, recorded[i], tc.name)

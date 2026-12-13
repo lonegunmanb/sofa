@@ -21,12 +21,7 @@ import (
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
-	"github.com/hashicorp/hcl/v2"
-	"github.com/lonegunmanb/golden"
-	"github.com/lonegunmanb/sofa/nib/config"
 	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
-	"github.com/lonegunmanb/sofa/nib/module"
-	"github.com/zclconf/go-cty/cty"
 )
 
 const (
@@ -93,78 +88,6 @@ func NewDefaultReleaseFetcher() ReleaseFetcher {
 
 // LockPlugins scans <stateDir>/config and <stateDir>/modules/** for harness declarations,
 // verifies remote releases according to their signature policy, and atomically writes plugins.lock.json.
-func LockPlugins(ctx context.Context, stateDir string, opts LockOptions) (PluginLockFile, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	absState, err := filepath.Abs(stateDir)
-	if err != nil {
-		return PluginLockFile{}, fmt.Errorf("resolve state directory: %w", err)
-	}
-	absState = filepath.Clean(absState)
-
-	configs, err := collectHarnessConfigs(ctx, absState)
-	if err != nil {
-		return PluginLockFile{}, err
-	}
-
-	var existingCache map[string]PluginLockEntry
-	if !opts.Upgrade {
-		cached, cacheErr := ReadLockFile(absState)
-		if cacheErr == nil {
-			existingCache = make(map[string]PluginLockEntry, len(cached.Plugins))
-			for _, entry := range cached.Plugins {
-				existingCache[entry.Name] = entry
-			}
-		} else if !errors.Is(cacheErr, os.ErrNotExist) {
-			return PluginLockFile{}, cacheErr
-		}
-	}
-
-	fetcher := opts.ReleaseFetcher
-	if fetcher == nil {
-		fetcher = NewDefaultReleaseFetcher()
-	}
-	verifier := opts.AttestationVerifier
-	if verifier == nil {
-		verifier = &httpAttestationVerifier{client: &http.Client{Timeout: 30 * time.Second}}
-	}
-
-	lockFile := PluginLockFile{
-		FormatVersion: LockFormatVersion,
-		Plugins:       []PluginLockEntry{},
-	}
-
-	names := make([]string, 0, len(configs))
-	for name, cfg := range configs {
-		if cfg.Source == "" {
-			continue
-		}
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
-	for _, name := range names {
-		cfg := configs[name]
-		if !opts.Upgrade {
-			if cached, ok := existingCache[name]; ok && canReuseCachedEntry(cfg, cached) {
-				lockFile.Plugins = append(lockFile.Plugins, cloneLockEntry(cached))
-				continue
-			}
-		}
-		entry, err := resolveAndVerifyPlugin(ctx, cfg, fetcher, verifier, opts.LookupEnv)
-		if err != nil {
-			return PluginLockFile{}, err
-		}
-		lockFile.Plugins = append(lockFile.Plugins, entry)
-	}
-
-	if err := writeLockFile(filepath.Join(absState, LockFileName), lockFile); err != nil {
-		return PluginLockFile{}, err
-	}
-	return lockFile, nil
-}
-
 // ReadLockFile reads and validates <stateDir>/plugins.lock.json.
 func ReadLockFile(stateDir string) (PluginLockFile, error) {
 	lockPath := filepath.Join(stateDir, LockFileName)
@@ -318,216 +241,6 @@ func CanSatisfyHarnessLock(cfg harnessspec.HarnessConfig, lockFile PluginLockFil
 		return nil
 	}
 	return fmt.Errorf("harness %q (%s@%s) is not locked in plugins.lock.json; run sofa init --upgrade", cfg.Name, cfg.Source, cfg.Version)
-}
-
-func collectHarnessConfigs(ctx context.Context, stateDir string) (map[string]harnessspec.HarnessConfig, error) {
-	configDir := filepath.Join(stateDir, "config")
-	modulesDir := filepath.Join(stateDir, "modules")
-	merged := make(map[string]harnessspec.HarnessConfig)
-	visited := make(map[string]struct{})
-	if err := walkActiveModuleConfigs(ctx, configDir, modulesDir, "", visited, merged); err != nil {
-		return nil, err
-	}
-	return merged, nil
-}
-
-func walkActiveModuleConfigs(
-	ctx context.Context,
-	scanDir string,
-	modulesDir string,
-	addressPrefix string,
-	visited map[string]struct{},
-	merged map[string]harnessspec.HarnessConfig,
-) error {
-	cleanDir := filepath.Clean(scanDir)
-	if _, seen := visited[cleanDir]; seen {
-		return nil
-	}
-	visited[cleanDir] = struct{}{}
-
-	loaded, diags, err := config.LoadDirectoryContext(ctx, scanDir)
-	if err != nil {
-		return fmt.Errorf("load configuration %q for harness locking: %w", scanDir, err)
-	}
-	if diags.HasErrors() {
-		return diags
-	}
-
-	childLabels := make([]string, 0)
-	for _, block := range loaded.Blocks {
-		switch block.Type {
-		case "harness":
-			cfg, err := parseStaticHarnessConfig(block)
-			if err != nil {
-				return err
-			}
-			if existing, exists := merged[cfg.Name]; exists {
-				combined, err := mergeHarnessConfigs(existing, cfg)
-				if err != nil {
-					return err
-				}
-				merged[cfg.Name] = combined
-			} else {
-				merged[cfg.Name] = cfg
-			}
-		case "module":
-			label, ok := module.SingleLabel(block.Labels)
-			if !ok {
-				return fmt.Errorf("module block in %q must have exactly 1 label", scanDir)
-			}
-			childLabels = append(childLabels, label)
-		}
-	}
-
-	sort.Strings(childLabels)
-	for _, label := range childLabels {
-		address := "module." + label
-		if addressPrefix != "" {
-			address = addressPrefix + "." + address
-		}
-		childDir, err := module.Directory(modulesDir, address)
-		if err != nil {
-			return err
-		}
-		if err := walkActiveModuleConfigs(ctx, childDir, modulesDir, address, visited, merged); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func parseStaticHarnessConfig(block *golden.HclBlock) (harnessspec.HarnessConfig, error) {
-	name, ok := module.SingleLabel(block.Labels)
-	if !ok {
-		return harnessspec.HarnessConfig{}, fmt.Errorf("harness block must have exactly 1 label")
-	}
-
-	attrs := block.Attributes()
-	values := make(map[string]string, 4)
-	for _, attrName := range []string{"source", "version", "signature", "signing_key"} {
-		attr, exists := attrs[attrName]
-		if !exists {
-			continue
-		}
-		if len(attr.Expr.Variables()) != 0 {
-			return harnessspec.HarnessConfig{}, fmt.Errorf(
-				"harness %q %s must be a static literal without variable references during init",
-				name, attrName,
-			)
-		}
-		val, diags := attr.Expr.Value(&hcl.EvalContext{})
-		if diags.HasErrors() {
-			return harnessspec.HarnessConfig{}, diags
-		}
-		unmarked, _ := val.UnmarkDeep()
-		if unmarked.IsNull() {
-			continue
-		}
-		if !unmarked.IsWhollyKnown() || !unmarked.Type().Equals(cty.String) {
-			return harnessspec.HarnessConfig{}, fmt.Errorf("harness %q %s must be a known string or null", name, attrName)
-		}
-		s := unmarked.AsString()
-		if s == "" || (attrName == "signing_key" && strings.TrimSpace(s) == "") {
-			return harnessspec.HarnessConfig{}, fmt.Errorf("harness %q %s must not be empty", name, attrName)
-		}
-		values[attrName] = s
-	}
-
-	cfg := harnessspec.HarnessConfig{
-		Name:       name,
-		Source:     values["source"],
-		Version:    values["version"],
-		Signature:  harnessspec.SignatureMode(values["signature"]),
-		SigningKey: values["signing_key"],
-	}
-	if err := cfg.Validate(); err != nil {
-		return harnessspec.HarnessConfig{}, fmt.Errorf("harness %q: %w", name, err)
-	}
-	if strings.TrimSpace(cfg.SigningKey) != "" {
-		if _, err := primaryKeyFingerprint(cfg.SigningKey); err != nil {
-			return harnessspec.HarnessConfig{}, fmt.Errorf("harness %q signing_key: %w", name, err)
-		}
-	}
-	return cfg, nil
-}
-
-func mergeHarnessConfigs(existing, candidate harnessspec.HarnessConfig) (harnessspec.HarnessConfig, error) {
-	if (existing.Source == "") != (candidate.Source == "") {
-		return harnessspec.HarnessConfig{}, fmt.Errorf(
-			"harness %q has conflicting local and remote declarations",
-			existing.Name,
-		)
-	}
-	if existing.Source == "" {
-		return existing, nil
-	}
-	if existing.Source != candidate.Source || existing.Version != candidate.Version {
-		return harnessspec.HarnessConfig{}, fmt.Errorf(
-			"harness %q has conflicting source/version declarations (%s@%s vs %s@%s)",
-			existing.Name, existing.Source, existing.Version, candidate.Source, candidate.Version,
-		)
-	}
-
-	keyA := strings.TrimSpace(existing.SigningKey)
-	keyB := strings.TrimSpace(candidate.SigningKey)
-	mergedKey := keyA
-	if keyA != "" && keyB != "" && !signingKeysMatch(keyA, keyB) {
-		return harnessspec.HarnessConfig{}, fmt.Errorf("harness %q has conflicting signing_key declarations", existing.Name)
-	}
-	if mergedKey == "" {
-		mergedKey = keyB
-	}
-
-	sig, err := mergeSignatureModes(existing.Name, existing.Signature, candidate.Signature)
-	if err != nil {
-		return harnessspec.HarnessConfig{}, err
-	}
-	result := existing.Clone()
-	result.Signature = sig
-	if sig == harnessspec.SignatureModeAttestation || sig == harnessspec.SignatureModeNone {
-		result.SigningKey = ""
-	} else {
-		result.SigningKey = mergedKey
-	}
-	if err := result.Validate(); err != nil {
-		return harnessspec.HarnessConfig{}, fmt.Errorf("harness %q: %w", existing.Name, err)
-	}
-	return result, nil
-}
-
-func signingKeysMatch(a, b string) bool {
-	if a == b {
-		return true
-	}
-	fpA, errA := primaryKeyFingerprint(a)
-	fpB, errB := primaryKeyFingerprint(b)
-	return errA == nil && errB == nil && fpA == fpB
-}
-
-func mergeSignatureModes(name string, a, b harnessspec.SignatureMode) (harnessspec.SignatureMode, error) {
-	if a == b {
-		return a, nil
-	}
-	if (a == harnessspec.SignatureModeAttestation && b == harnessspec.SignatureModePGP) ||
-		(a == harnessspec.SignatureModePGP && b == harnessspec.SignatureModeAttestation) {
-		return "", fmt.Errorf("harness %q has incompatible signature policies %q and %q", name, a, b)
-	}
-	rank := func(m harnessspec.SignatureMode) int {
-		switch m {
-		case harnessspec.SignatureModeAttestation, harnessspec.SignatureModePGP:
-			return 3
-		case harnessspec.SignatureModeAuto:
-			return 2
-		case harnessspec.SignatureModeNone:
-			return 1
-		default:
-			return 0
-		}
-	}
-	if rank(a) >= rank(b) {
-		return a, nil
-	}
-	return b, nil
 }
 
 func canReuseCachedEntry(cfg harnessspec.HarnessConfig, entry PluginLockEntry) bool {
@@ -953,4 +666,40 @@ func redactTokenErr(err error, token string) error {
 		return err
 	}
 	return errors.New(strings.ReplaceAll(err.Error(), token, "<redacted>"))
+}
+
+// NewDefaultAttestationVerifier returns the default GitHub OIDC attestation verifier.
+func NewDefaultAttestationVerifier() AttestationVerifier {
+	return &httpAttestationVerifier{client: &http.Client{Timeout: 30 * time.Second}}
+}
+
+// CanReuseCachedEntry reports whether a cached lock entry satisfies cfg without re-fetching.
+func CanReuseCachedEntry(cfg harnessspec.HarnessConfig, entry PluginLockEntry) bool {
+	return canReuseCachedEntry(cfg, entry)
+}
+
+// CloneLockEntry deep-copies a lock entry.
+func CloneLockEntry(entry PluginLockEntry) PluginLockEntry {
+	return cloneLockEntry(entry)
+}
+
+// WriteLockFile atomically persists a lock file.
+func WriteLockFile(path string, lockFile PluginLockFile) error {
+	return writeLockFile(path, lockFile)
+}
+
+// ResolveAndVerifyPlugin resolves and verifies one remote harness release.
+func ResolveAndVerifyPlugin(
+	ctx context.Context,
+	cfg harnessspec.HarnessConfig,
+	fetcher ReleaseFetcher,
+	verifier AttestationVerifier,
+	lookupEnv func(string) (string, bool),
+) (PluginLockEntry, error) {
+	return resolveAndVerifyPlugin(ctx, cfg, fetcher, verifier, lookupEnv)
+}
+
+// PrimaryKeyFingerprint returns the fingerprint of an armored OpenPGP primary key.
+func PrimaryKeyFingerprint(armoredKey string) (string, error) {
+	return primaryKeyFingerprint(armoredKey)
 }

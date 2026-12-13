@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/lonegunmanb/sofa/nib/tool/gotool"
 )
 
@@ -267,7 +266,7 @@ func writeOutOfBandResult(resultPath string, resp any) {
 }
 
 // Compile compiles and caches a static executable for a go_tool specification.
-func (c *Compiler) Compile(ctx context.Context, spec plan.ToolSpec) (CompiledTool, error) {
+func (c *Compiler) Compile(ctx context.Context, spec ToolSpecDTO) (CompiledTool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -300,7 +299,7 @@ func (c *Compiler) Compile(ctx context.Context, spec plan.ToolSpec) (CompiledToo
 	return c.compiledTool(spec, cacheKey, finalBinPath, containerPath), nil
 }
 
-func validateGoToolCompileSpec(spec plan.ToolSpec) ([]string, error) {
+func validateGoToolCompileSpec(spec ToolSpecDTO) ([]string, error) {
 	if spec.Kind != "go" {
 		return nil, fmt.Errorf("tool %q has kind %q, expected \"go\"", spec.ID, spec.Kind)
 	}
@@ -320,7 +319,7 @@ func validateGoToolCompileSpec(spec plan.ToolSpec) ([]string, error) {
 	return sortedDeps, nil
 }
 
-func (c *Compiler) compiledTool(spec plan.ToolSpec, cacheKey, binaryPath, containerPath string) CompiledTool {
+func (c *Compiler) compiledTool(spec ToolSpecDTO, cacheKey, binaryPath, containerPath string) CompiledTool {
 	return CompiledTool{
 		ToolID:        spec.ID,
 		CacheKey:      cacheKey,
@@ -333,7 +332,7 @@ func (c *Compiler) compiledTool(spec plan.ToolSpec, cacheKey, binaryPath, contai
 
 func (c *Compiler) buildIntoCache(
 	ctx context.Context,
-	spec plan.ToolSpec,
+	spec ToolSpecDTO,
 	cacheKey string,
 	wrappedSource string,
 	sortedDeps []string,

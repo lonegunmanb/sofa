@@ -237,7 +237,7 @@ func (l *ContainerSessionLauncher) prepareLaunchTools(ctx context.Context, req S
 	}
 	compiled := make([]toolruntime.CompiledTool, 0, len(req.GoTools))
 	for _, toolSpec := range req.GoTools {
-		ct, err := comp.Compile(ctx, toolSpec)
+		ct, err := comp.Compile(ctx, toolSpec.RuntimeDTO())
 		if err != nil {
 			return fmt.Errorf("compile go_tool %q: %w", toolSpec.ID, err)
 		}

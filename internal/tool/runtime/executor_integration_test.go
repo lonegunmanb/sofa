@@ -11,6 +11,7 @@ import (
 	"time"
 
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
+	ctyvalidator "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/plan"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
@@ -135,13 +136,14 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 	assert.NotEqual(t, 0, goCheck.ExitCode, "alpine container must not have go installed")
 
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:    ctyvalidator.New(),
 		WorkspaceDir: ws,
 		ImportsDir:   importsDir,
 		Exec:         toolruntime.NewPodmanContainerExec(eng, cid),
 	})
 
 	// 1. go_tool reads /workspace/src.txt and /.sofa/imports/spec.md inside alpine and passes QuotePaths + postcondition.
-	goHandler := exec.Handler(toolruntime.ToolBinding{Spec: goSpec})
+	goHandler := exec.Handler(toolruntime.ToolBinding{Spec: goSpec.RuntimeDTO()})
 	okOut, err := goHandler(t.Context(), harnessruntime.ToolInvocation{
 		ToolCallID:    "tc-go-1",
 		ToolName:      goSpec.ID,
@@ -197,13 +199,13 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 	extSpec.Program = []string{"/bin/sh", "-c", `body=$(cat); printf '{"payload":%s,"env":"%s"}' "$body" "$EXT_MODE"`}
 
 	extRes, err := exec.Invoke(t.Context(), toolruntime.ToolBinding{
-		Spec: extSpec,
+		Spec: extSpec.RuntimeDTO(),
 		Env:  map[string]string{"EXT_MODE": "prod"},
 	}, []byte(`{"tag":"alpine-ok"}`))
 	require.NoError(t, err)
 	assert.True(t, extRes.Accepted)
 	assert.Empty(t, extRes.ToolOutput.HandlerError)
 	assert.Equal(t, harnessruntime.HostToolResultSuccess, extRes.ToolOutput.ResultType)
-	assert.Equal(t, "alpine-ok", extRes.ValidatedOutput.GetAttr("payload").GetAttr("tag").AsString())
-	assert.Equal(t, "prod", extRes.ValidatedOutput.GetAttr("env").AsString())
+	assert.Equal(t, "alpine-ok", decodeJSONValue(t, extRes.ValidatedOutput).GetAttr("payload").GetAttr("tag").AsString())
+	assert.Equal(t, "prod", decodeJSONValue(t, extRes.ValidatedOutput).GetAttr("env").AsString())
 }

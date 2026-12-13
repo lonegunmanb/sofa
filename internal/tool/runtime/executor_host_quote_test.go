@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"testing"
 
+	ctyvalidator "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator"
 	"github.com/lonegunmanb/sofa/nib/plan"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	"github.com/stretchr/testify/assert"
@@ -67,6 +68,7 @@ func newHostQuoteFixture(t *testing.T) *hostQuoteFixture {
 
 	canned := new(string)
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:    ctyvalidator.New(),
 		WorkspaceDir: ws,
 		ImportsDir:   importsDir,
 		BundleDir:    bundleDir,
@@ -78,7 +80,7 @@ func newHostQuoteFixture(t *testing.T) *hostQuoteFixture {
 	})
 	return &hostQuoteFixture{
 		exec:       exec,
-		binding:    toolruntime.ToolBinding{Spec: spec},
+		binding:    toolruntime.ToolBinding{Spec: spec.RuntimeDTO()},
 		canned:     canned,
 		workspace:  ws,
 		bundleDir:  bundleDir,
@@ -194,6 +196,7 @@ func TestExecutorContainerModeQuotePathsUnchanged(t *testing.T) {
 
 	var canned string
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:    ctyvalidator.New(),
 		WorkspaceDir: ws,
 		BundleDir:    bundleDir,
 		SkillDirs:    []string{bundleDir},
@@ -201,7 +204,7 @@ func TestExecutorContainerModeQuotePathsUnchanged(t *testing.T) {
 			return canned, "", 0, nil
 		},
 	})
-	binding := toolruntime.ToolBinding{Spec: spec}
+	binding := toolruntime.ToolBinding{Spec: spec.RuntimeDTO()}
 
 	// /workspace/ still resolves in container mode.
 	canned = `{"accepted":true,"output":{"primary":{"path":"/workspace/src/main.go","exact_quote":"package app"}}}`

@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
-	"github.com/lonegunmanb/sofa/nib/provider"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	"github.com/stretchr/testify/assert"
@@ -102,8 +101,8 @@ func TestPodmanContainerRunnerAutoMTLSAndZeroSecretEnv(t *testing.T) {
 		}
 	}
 
-	matProvider, err := runtime.MaterializeProviderConfig(provider.Config{
-		Type:      provider.TypeOpenAI,
+	matProvider, err := runtime.MaterializeProviderConfig(runtime.ProviderInput{
+		Type:      "openai",
 		Endpoint:  "https://api.example.invalid/v1",
 		APIKeyRef: &apiKeyRef,
 	}, "gpt-5", "gpt-5", lookupEnv)

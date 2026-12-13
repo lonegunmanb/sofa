@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/sofa/internal/session"
+	ctyvalidator "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/plan"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
@@ -171,6 +172,7 @@ func TestUnrepliedHumanMessage_HardGateBlocksCustomTerminateUntilBoardReply(t *t
 	}
 	board := &recordingBoardHooks{}
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator: ctyvalidator.New(),
 		Exec: func(_ context.Context, _ string, _ []string, _ map[string]string, _ []byte) (string, string, int, error) {
 			return `{"accepted":true,"output":{"verdict":"ok"}}`, "", 0, nil
 		},
@@ -181,7 +183,7 @@ func TestUnrepliedHumanMessage_HardGateBlocksCustomTerminateUntilBoardReply(t *t
 			Kind:       "go",
 			InputType:  []byte(`["object",{"note":"string"}]`),
 			OutputType: []byte(`["object",{"verdict":"string"}]`),
-		},
+		}.RuntimeDTO(),
 		ExposedName: "submit_result",
 		Terminate:   true,
 	}

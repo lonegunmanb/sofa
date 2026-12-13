@@ -17,13 +17,9 @@ import (
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-plugin"
 	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
-	"github.com/lonegunmanb/sofa/nib/provider"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/pkg/harnessplugin"
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
-	"github.com/zclconf/go-cty/cty"
-	"github.com/zclconf/go-cty/cty/convert"
-	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
 
 // OpenerOptions tunes plugin startup and logging behavior for GRPCClientOpener.
@@ -701,31 +697,28 @@ func (s *GRPCSession) Close(ctx context.Context) error {
 }
 
 // MaterializeProviderConfig resolves provider secret references in memory via lookupEnv
-// for delivery solely over AutoMTLS OpenSessionRequest.
+// for delivery solely over AutoMTLS OpenSessionRequest. Headers must already be
+// converted from cty by the internal/harness adapter.
 func MaterializeProviderConfig(
-	cfg provider.Config,
+	cfg ProviderInput,
 	wireModel, modelID string,
 	lookupEnv func(string) (string, bool),
 ) (ProviderConfig, error) {
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
 	}
-	headers, err := stringMapFromCty(cfg.Headers, "provider headers")
-	if err != nil {
-		return ProviderConfig{}, err
-	}
 	out := ProviderConfig{
-		Type:      string(cfg.Type),
+		Type:      cfg.Type,
 		BaseURL:   cfg.Endpoint,
-		Headers:   headers,
+		Headers:   maps.Clone(cfg.Headers),
 		ModelID:   modelID,
 		WireModel: wireModel,
 	}
 	if cfg.WireAPI != nil {
-		out.WireAPI = string(*cfg.WireAPI)
+		out.WireAPI = *cfg.WireAPI
 	}
 	if cfg.Transport != nil {
-		out.Transport = string(*cfg.Transport)
+		out.Transport = *cfg.Transport
 	}
 
 	switch {
@@ -831,47 +824,6 @@ func MaterializeHarnessEnv(envRefs map[string]string, lookupEnv func(string) (st
 			return nil, fmt.Errorf("harness env_refs[%q] (%q) is not set or empty", dstKey, srcEnv)
 		}
 		out[dstKey] = val
-	}
-	return out, nil
-}
-
-// MarshalHarnessOptions serializes a planned cty.Value options object/map to JSON bytes.
-func MarshalHarnessOptions(options cty.Value) ([]byte, error) {
-	if options == cty.NilVal {
-		return nil, nil
-	}
-	unmarked, _ := options.UnmarkDeep()
-	if unmarked.IsNull() {
-		return nil, nil
-	}
-	if !unmarked.IsWhollyKnown() {
-		return nil, errors.New("harness options must be wholly known")
-	}
-	return ctyjson.Marshal(unmarked, unmarked.Type())
-}
-
-func stringMapFromCty(val cty.Value, field string) (map[string]string, error) {
-	if val == cty.NilVal {
-		return nil, nil
-	}
-	unmarked, _ := val.UnmarkDeep()
-	if unmarked.IsNull() {
-		return nil, nil
-	}
-	if !unmarked.IsWhollyKnown() {
-		return nil, fmt.Errorf("%s must be wholly known", field)
-	}
-	converted, err := convert.Convert(unmarked, cty.Map(cty.String))
-	if err != nil {
-		return nil, fmt.Errorf("%s must be map(string): %w", field, err)
-	}
-	out := make(map[string]string, converted.LengthInt())
-	for it := converted.ElementIterator(); it.Next(); {
-		k, v := it.Element()
-		if v.IsNull() {
-			return nil, fmt.Errorf("%s[%q] must not be null", field, k.AsString())
-		}
-		out[k.AsString()] = v.AsString()
 	}
 	return out, nil
 }

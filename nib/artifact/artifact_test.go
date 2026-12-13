@@ -2,7 +2,6 @@ package artifact_test
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,7 +10,6 @@ import (
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/zclconf/go-cty/cty"
 )
 
 func TestArtifactSpecPathsAndAliases(t *testing.T) {
@@ -24,31 +22,8 @@ func TestArtifactSpecPathsAndAliases(t *testing.T) {
 	assert.Equal(t, ".sofa/artifacts/docs/plan.md", spec.ArtifactPath(true))
 	assert.Equal(t, "/.sofa/artifacts/docs/plan.md", spec.ArtifactPath(false))
 
-	imported := artifact.ImportSpec{Name: "bundle"}
-	assert.Equal(t, "/.sofa/imports/bundle", imported.ContainerPath())
-	assert.Equal(t, ".sofa/imports/bundle", imported.HostPath())
-	assert.Equal(t, "nested/tree", artifact.EffectiveImportRelPath(artifact.ImportSpec{Name: "x", Path: "nested/tree"}))
-
 	require.NoError(t, artifact.ValidateSafeLabel("safe", "artifact", true))
 	require.Error(t, artifact.ValidateSafeLabel("../escape", "artifact", true))
-}
-
-func TestImportSpecJSONRoundTripPreservesCtySources(t *testing.T) {
-	src := cty.ListVal([]cty.Value{cty.ObjectVal(map[string]cty.Value{
-		"id":   cty.StringVal("art_1"),
-		"name": cty.StringVal("plan"),
-		"kind": cty.StringVal("artifact"),
-	})})
-	in := artifact.ImportSpec{Name: "imported", Desc: "upstream", Path: "inputs", Sources: src}
-
-	data, err := json.Marshal(in)
-	require.NoError(t, err)
-	var out artifact.ImportSpec
-	require.NoError(t, json.Unmarshal(data, &out))
-	assert.Equal(t, in.Name, out.Name)
-	assert.Equal(t, in.Desc, out.Desc)
-	assert.Equal(t, in.Path, out.Path)
-	assert.True(t, in.Sources.RawEquals(out.Sources))
 }
 
 func TestArtifactValidateAndCrossMachineServiceRoundTrip(t *testing.T) {

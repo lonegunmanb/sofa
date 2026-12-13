@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"path"
 	"strings"
-
-	"github.com/zclconf/go-cty/cty"
 )
 
 const (
@@ -48,47 +46,6 @@ func (a ArtifactSpec) ArtifactPath(hostSandbox bool) string {
 		return a.HostPath()
 	}
 	return a.ContainerPath()
-}
-
-// ImportSpec is the portable, domain-agnostic declaration of one import_artifact block.
-type ImportSpec struct {
-	Name    string
-	Desc    string
-	Path    string
-	Sources cty.Value
-}
-
-// ImportArtifact is the historical name of ImportSpec kept as a real type alias.
-type ImportArtifact = ImportSpec
-
-// ContainerPath returns the import path inside a sandbox container.
-func (i ImportSpec) ContainerPath() string {
-	return path.Join(ContainerImportsRoot, effectiveImportRelPath(i))
-}
-
-// HostPath returns the workspace-relative import path resolved for host sandboxes.
-func (i ImportSpec) HostPath() string {
-	return path.Join(HostImportsRoot, effectiveImportRelPath(i))
-}
-
-// ImportPath resolves the import path for the bound sandbox runtime.
-func (i ImportSpec) ImportPath(hostSandbox bool) string {
-	if hostSandbox {
-		return i.HostPath()
-	}
-	return i.ContainerPath()
-}
-
-// EffectiveImportRelPath returns the cleaned container-relative sub-path for an ImportSpec.
-func EffectiveImportRelPath(imported ImportSpec) string {
-	return effectiveImportRelPath(imported)
-}
-
-func effectiveImportRelPath(imported ImportSpec) string {
-	if imported.Path != "" {
-		return path.Clean(imported.Path)
-	}
-	return imported.Name
 }
 
 // ValidateSafeLabel verifies that a block label is non-empty and, when requested, free of path

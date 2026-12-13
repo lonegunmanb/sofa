@@ -2,10 +2,13 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	ctyvalidator "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator"
 	"path/filepath"
 	"strings"
 
+	internalharness "github.com/lonegunmanb/sofa/internal/harness"
 	"github.com/lonegunmanb/sofa/internal/session"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
@@ -15,6 +18,8 @@ import (
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
+	"github.com/zclconf/go-cty/cty"
+	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
 
 func (s *runState) buildWorkTurn() (*workAttemptParams, error) {
@@ -243,6 +248,7 @@ func (r *WorkerRunner) workAttemptToolExecutor(ctx context.Context, p workAttemp
 		containerIPCDir = ""
 	}
 	return toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:           ctyvalidator.New(),
 		WorkspaceDir:        p.WorkspaceDir,
 		ImportsDir:          p.ImportsDir,
 		BundleDir:           p.Req.BundleDir,
@@ -370,7 +376,7 @@ func resolveQCRoundSettings(req NodeExecutionRequest, p qcRoundParams) (qcRoundS
 func materializeQCRoundSettings(settings qcRoundSettings, p qcRoundParams) (qcMaterializedSettings, error) {
 	var materialized qcMaterializedSettings
 	if settings.HasProvider {
-		mat, err := harnessruntime.MaterializeProviderConfig(settings.Provider, settings.Model, effectiveModelID(settings.Model, settings.Profile), p.LookupEnv)
+		mat, err := materializeHarnessProviderConfig(settings.Provider, settings.Model, effectiveModelID(settings.Model, settings.Profile), p.LookupEnv)
 		if err != nil {
 			return materialized, err
 		}
@@ -381,7 +387,7 @@ func materializeQCRoundSettings(settings qcRoundSettings, p qcRoundParams) (qcMa
 		return materialized, err
 	}
 	materialized.HarnessEnv = harnessEnv
-	harnessOpts, err := harnessruntime.MarshalHarnessOptions(settings.Harness.Options)
+	harnessOpts, err := internalharness.MarshalHarnessOptions(settings.Harness.Options)
 	if err != nil {
 		return materialized, err
 	}
@@ -444,6 +450,7 @@ func (r *WorkerRunner) qcRoundToolExecutor(ctx context.Context, req NodeExecutio
 		containerIPCDir = ""
 	}
 	return toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:           ctyvalidator.New(),
 		WorkspaceDir:        p.WorkspaceDir,
 		ImportsDir:          p.ImportsDir,
 		BundleDir:           req.BundleDir,
@@ -601,4 +608,30 @@ func (r *WorkerRunner) executeQCNegotiationTurn(ctx context.Context, p qcNegotia
 		return res, closeErr
 	}
 	return res, runErr
+}
+
+func materializeHarnessProviderConfig(
+	cfg provider.Config,
+	wireModel, modelID string,
+	lookupEnv func(string) (string, bool),
+) (harnessruntime.ProviderConfig, error) {
+	in, err := internalharness.ProviderInputFromConfig(cfg)
+	if err != nil {
+		return harnessruntime.ProviderConfig{}, err
+	}
+	return harnessruntime.MaterializeProviderConfig(in, wireModel, modelID, lookupEnv)
+}
+
+func marshalPresetInputJSON(preset cty.Value) (json.RawMessage, error) {
+	if preset == cty.NilVal {
+		return nil, nil
+	}
+	unmarked, _ := preset.UnmarkDeep()
+	if unmarked.IsNull() {
+		return nil, nil
+	}
+	if !unmarked.IsWhollyKnown() {
+		return nil, fmt.Errorf("preset input must be wholly known")
+	}
+	return ctyjson.Marshal(unmarked, unmarked.Type())
 }

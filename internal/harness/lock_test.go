@@ -18,7 +18,8 @@ import (
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
-	"github.com/lonegunmanb/sofa/nib/harness"
+	internalharness "github.com/lonegunmanb/sofa/internal/harness"
+	nibharness "github.com/lonegunmanb/sofa/nib/harness"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -70,18 +71,18 @@ harness "custom" {
 	fetcher := &fakeFetcher{err: errors.New("network should not be called")}
 	verifier := &fakeAttestationVerifier{err: errors.New("network should not be called")}
 
-	lockFile, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+	lockFile, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 		ReleaseFetcher:      fetcher,
 		AttestationVerifier: verifier,
 	})
 
 	require.NoError(t, err)
-	assert.Equal(t, harness.LockFormatVersion, lockFile.FormatVersion)
+	assert.Equal(t, nibharness.LockFormatVersion, lockFile.FormatVersion)
 	assert.Empty(t, lockFile.Plugins)
 	assert.Empty(t, fetcher.calls)
 	assert.Zero(t, verifier.calls)
 
-	persisted, err := harness.ReadLockFile(stateDir)
+	persisted, err := nibharness.ReadLockFile(stateDir)
 	require.NoError(t, err)
 	assert.Equal(t, lockFile, persisted)
 }
@@ -114,7 +115,7 @@ harness "antigravity" {
 		checksums := sampleChecksums("antigravity")
 		fetcher := &fakeFetcher{assets: map[string][]byte{"checksums.txt": checksums}}
 
-		lockFile, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+		lockFile, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 			ReleaseFetcher: fetcher,
 		})
 
@@ -146,7 +147,7 @@ harness "antigravity" {
 			}
 			writeHarnessFile(t, filepath.Join(stateDir, "config"), "main.sofa.hcl", body)
 
-			_, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+			_, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 				ReleaseFetcher: &fakeFetcher{},
 			})
 
@@ -174,7 +175,7 @@ harness "antigravity" {
 		fetcher := &fakeFetcher{assets: map[string][]byte{"checksums.txt": checksums}}
 		verifier := &fakeAttestationVerifier{err: nil}
 
-		lockFile, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+		lockFile, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 			ReleaseFetcher:      fetcher,
 			AttestationVerifier: verifier,
 		})
@@ -201,9 +202,9 @@ harness "antigravity" {
 			"checksums.txt":     checksums,
 			"checksums.txt.sig": armoredSig,
 		}}
-		verifier := &fakeAttestationVerifier{err: harness.ErrAttestationNotFound}
+		verifier := &fakeAttestationVerifier{err: nibharness.ErrAttestationNotFound}
 
-		lockFile, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+		lockFile, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 			ReleaseFetcher:      fetcher,
 			AttestationVerifier: verifier,
 		})
@@ -232,7 +233,7 @@ harness "antigravity" {
 		}}
 		verifier := &fakeAttestationVerifier{err: errors.New("forged attestation bundle")}
 
-		_, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+		_, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 			ReleaseFetcher:      fetcher,
 			AttestationVerifier: verifier,
 		})
@@ -252,15 +253,15 @@ harness "antigravity" {
 }
 `)
 		fetcher := &fakeFetcher{assets: map[string][]byte{"checksums.txt": checksums}}
-		verifier := &fakeAttestationVerifier{err: harness.ErrAttestationNotFound}
+		verifier := &fakeAttestationVerifier{err: nibharness.ErrAttestationNotFound}
 
-		_, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+		_, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 			ReleaseFetcher:      fetcher,
 			AttestationVerifier: verifier,
 		})
 
 		require.Error(t, err)
-		assert.ErrorIs(t, err, harness.ErrAttestationNotFound)
+		assert.ErrorIs(t, err, nibharness.ErrAttestationNotFound)
 	})
 
 	t.Run("attestation mode rejects ErrAttestationNotFound", func(t *testing.T) {
@@ -275,15 +276,15 @@ harness "antigravity" {
 }
 `)
 		fetcher := &fakeFetcher{assets: map[string][]byte{"checksums.txt": checksums}}
-		verifier := &fakeAttestationVerifier{err: harness.ErrAttestationNotFound}
+		verifier := &fakeAttestationVerifier{err: nibharness.ErrAttestationNotFound}
 
-		_, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+		_, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 			ReleaseFetcher:      fetcher,
 			AttestationVerifier: verifier,
 		})
 
 		require.Error(t, err)
-		assert.ErrorIs(t, err, harness.ErrAttestationNotFound)
+		assert.ErrorIs(t, err, nibharness.ErrAttestationNotFound)
 	})
 
 	t.Run("pgp accepts binary detached signature", func(t *testing.T) {
@@ -303,7 +304,7 @@ harness "antigravity" {
 			"checksums.txt.sig": binarySig,
 		}}
 
-		lockFile, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+		lockFile, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 			ReleaseFetcher: fetcher,
 		})
 
@@ -331,7 +332,7 @@ harness "antigravity" {
 			"checksums.txt.sig": armoredSig,
 		}}
 
-		_, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+		_, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 			ReleaseFetcher: fetcher,
 		})
 
@@ -354,7 +355,7 @@ harness "antigravity" {
 		fetcher := &fakeFetcher{assets: map[string][]byte{"checksums.txt": checksums}}
 		verifier := &fakeAttestationVerifier{err: nil}
 
-		_, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+		_, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 			ReleaseFetcher:      fetcher,
 			AttestationVerifier: verifier,
 		})
@@ -390,15 +391,15 @@ harness "antigravity" {
 }
 `)
 		fetcher := &fakeFetcher{assets: map[string][]byte{"checksums.txt": sampleChecksums("antigravity")}}
-		verifier := &fakeAttestationVerifier{err: harness.ErrAttestationNotFound}
+		verifier := &fakeAttestationVerifier{err: nibharness.ErrAttestationNotFound}
 
-		_, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+		_, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 			ReleaseFetcher:      fetcher,
 			AttestationVerifier: verifier,
 		})
 
 		require.Error(t, err)
-		assert.ErrorIs(t, err, harness.ErrAttestationNotFound)
+		assert.ErrorIs(t, err, nibharness.ErrAttestationNotFound)
 	})
 
 	t.Run("rejects version conflict", func(t *testing.T) {
@@ -420,7 +421,7 @@ harness "antigravity" {
 }
 `)
 
-		_, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{})
+		_, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{})
 
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "conflict")
@@ -442,7 +443,7 @@ harness "copilot" {
 }
 `)
 
-		_, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{})
+		_, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{})
 
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "conflict")
@@ -471,7 +472,7 @@ harness "antigravity" {
 }
 `, pubArmor))
 
-		_, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{})
+		_, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{})
 
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "incompatible")
@@ -509,7 +510,7 @@ harness "removed" {
 `)
 		fetcher := &fakeFetcher{assets: map[string][]byte{"checksums.txt": sampleChecksums("antigravity")}}
 
-		lockFile, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+		lockFile, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 			ReleaseFetcher: fetcher,
 		})
 
@@ -523,14 +524,14 @@ harness "removed" {
 		t.Parallel()
 
 		emptyState := t.TempDir()
-		_, err := harness.LockPlugins(t.Context(), emptyState, harness.LockOptions{})
+		_, err := internalharness.LockPlugins(t.Context(), emptyState, nibharness.LockOptions{})
 		require.Error(t, err)
 
 		stateDir := t.TempDir()
 		writeHarnessFile(t, filepath.Join(stateDir, "config"), "main.sofa.hcl", `
 module "missing" { source = "./missing" }
 `)
-		_, err = harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{})
+		_, err = internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{})
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "missing")
 	})
@@ -550,10 +551,10 @@ func TestResolveGitHubTokenAndNoPersistence(t *testing.T) {
 		return v, ok
 	}
 
-	assert.Equal(t, "ghe-host-token", harness.ResolveGitHubToken("ghe.example.com:8443", lookup))
-	assert.Equal(t, "github-specific-token", harness.ResolveGitHubToken("github.com", lookup))
-	assert.Equal(t, "fallback-token", harness.ResolveGitHubToken("empty.example.com", lookup))
-	assert.Equal(t, "fallback-token", harness.ResolveGitHubToken("other.example.org", lookup))
+	assert.Equal(t, "ghe-host-token", nibharness.ResolveGitHubToken("ghe.example.com:8443", lookup))
+	assert.Equal(t, "github-specific-token", nibharness.ResolveGitHubToken("github.com", lookup))
+	assert.Equal(t, "fallback-token", nibharness.ResolveGitHubToken("empty.example.com", lookup))
+	assert.Equal(t, "fallback-token", nibharness.ResolveGitHubToken("other.example.org", lookup))
 
 	stateDir := t.TempDir()
 	writeHarnessFile(t, filepath.Join(stateDir, "config"), "main.sofa.hcl", `
@@ -564,14 +565,14 @@ harness "copilot" {
 }
 `)
 	fetcher := &fakeFetcher{assets: map[string][]byte{"checksums.txt": sampleChecksums("copilot")}}
-	_, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+	_, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 		ReleaseFetcher: fetcher,
 		LookupEnv:      lookup,
 	})
 	require.NoError(t, err)
 	require.Equal(t, []string{"ghe-host-token"}, fetcher.tokens)
 
-	rawLock, err := os.ReadFile(filepath.Join(stateDir, harness.LockFileName))
+	rawLock, err := os.ReadFile(filepath.Join(stateDir, nibharness.LockFileName))
 	require.NoError(t, err)
 	assert.NotContains(t, string(rawLock), "ghe-host-token")
 	assert.NotContains(t, string(rawLock), "fallback-token")
@@ -605,7 +606,7 @@ harness "a_first" {
 			),
 		}}
 
-		lockFile, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+		lockFile, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 			ReleaseFetcher: fetcher,
 		})
 
@@ -636,7 +637,7 @@ harness "foo" {
 			),
 		}}
 
-		lockFile, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+		lockFile, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 			ReleaseFetcher: fetcher,
 		})
 
@@ -661,7 +662,7 @@ harness "copilot" {
 			"checksums.txt": []byte(strings.Repeat("a", 64) + "  sofa-harness-copilot_darwin_arm64.zip\n"),
 		}}
 
-		_, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+		_, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 			ReleaseFetcher: fetcher,
 		})
 
@@ -685,7 +686,7 @@ harness "copilot" {
 }
 `)
 			fetcher := &fakeFetcher{assets: map[string][]byte{"checksums.txt": []byte(content)}}
-			_, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{ReleaseFetcher: fetcher})
+			_, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{ReleaseFetcher: fetcher})
 			require.Error(t, err)
 		}
 	})
@@ -705,7 +706,7 @@ harness "antigravity" {
 	fetcher := &fakeFetcher{assets: map[string][]byte{"checksums.txt": sampleChecksums("antigravity")}}
 	verifier := &fakeAttestationVerifier{err: nil}
 
-	_, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+	_, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 		ReleaseFetcher:      fetcher,
 		AttestationVerifier: verifier,
 	})
@@ -714,7 +715,7 @@ harness "antigravity" {
 	assert.Equal(t, 1, verifier.calls)
 
 	// Upgrade=false reuses matching lockfile entry with zero network calls.
-	_, err = harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+	_, err = internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 		Upgrade:             false,
 		ReleaseFetcher:      &fakeFetcher{err: errors.New("should not fetch")},
 		AttestationVerifier: &fakeAttestationVerifier{err: errors.New("should not verify")},
@@ -724,7 +725,7 @@ harness "antigravity" {
 	// Upgrade=true re-fetches and re-verifies.
 	fetcher2 := &fakeFetcher{assets: map[string][]byte{"checksums.txt": sampleChecksums("antigravity")}}
 	verifier2 := &fakeAttestationVerifier{err: nil}
-	_, err = harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+	_, err = internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 		Upgrade:             true,
 		ReleaseFetcher:      fetcher2,
 		AttestationVerifier: verifier2,
@@ -741,7 +742,7 @@ harness "antigravity" {
   signature = "none"
 }
 `)
-	_, err = harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+	_, err = internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 		Upgrade:        true,
 		ReleaseFetcher: &fakeFetcher{assets: map[string][]byte{"checksums.txt": sampleChecksums("antigravity")}},
 	})
@@ -756,7 +757,7 @@ harness "antigravity" {
 `)
 	fetcher3 := &fakeFetcher{assets: map[string][]byte{"checksums.txt": sampleChecksums("antigravity")}}
 	verifier3 := &fakeAttestationVerifier{err: nil}
-	lockFile3, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+	lockFile3, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 		Upgrade:             false,
 		ReleaseFetcher:      fetcher3,
 		AttestationVerifier: verifier3,
@@ -865,7 +866,7 @@ harness "antigravity" {
   signature = "attestation"
 }
 `, serverURL))
-		lockFile, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{
+		lockFile, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{
 			LookupEnv: func(k string) (string, bool) {
 				if k == "GITHUB_TOKEN" {
 					return "secret-http-token", true
@@ -888,9 +889,9 @@ harness "antigravity" {
   signature = "attestation"
 }
 `, serverURL))
-		_, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{})
+		_, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{})
 		require.Error(t, err)
-		assert.ErrorIs(t, err, harness.ErrAttestationNotFound)
+		assert.ErrorIs(t, err, nibharness.ErrAttestationNotFound)
 	})
 
 	t.Run("default HTTP attestation digest mismatch fails without ErrAttestationNotFound", func(t *testing.T) {
@@ -903,9 +904,9 @@ harness "antigravity" {
   signature = "attestation"
 }
 `, serverURL))
-		_, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{})
+		_, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{})
 		require.Error(t, err)
-		assert.NotErrorIs(t, err, harness.ErrAttestationNotFound)
+		assert.NotErrorIs(t, err, nibharness.ErrAttestationNotFound)
 	})
 
 	for _, invalidMode := range []string{"bad-payload-type", "no-signatures"} {
@@ -919,9 +920,9 @@ harness "antigravity" {
   signature = "attestation"
 }
 `, serverURL))
-			_, err := harness.LockPlugins(t.Context(), stateDir, harness.LockOptions{})
+			_, err := internalharness.LockPlugins(t.Context(), stateDir, nibharness.LockOptions{})
 			require.Error(t, err)
-			assert.NotErrorIs(t, err, harness.ErrAttestationNotFound)
+			assert.NotErrorIs(t, err, nibharness.ErrAttestationNotFound)
 		})
 	}
 }
@@ -929,7 +930,7 @@ harness "antigravity" {
 func TestReadLockFileRejectsCorruptAndInvalidEntries(t *testing.T) {
 	t.Parallel()
 
-	validAsset := map[string]harness.PluginAsset{
+	validAsset := map[string]nibharness.PluginAsset{
 		"linux_amd64": {
 			Filename: "sofa-harness-antigravity_linux_amd64.zip",
 			SHA256:   strings.Repeat("a", 64),
@@ -938,13 +939,13 @@ func TestReadLockFileRejectsCorruptAndInvalidEntries(t *testing.T) {
 
 	tests := []struct {
 		name string
-		lock harness.PluginLockFile
+		lock nibharness.PluginLockFile
 	}{
 		{
 			name: "duplicate plugin names",
-			lock: harness.PluginLockFile{
+			lock: nibharness.PluginLockFile{
 				FormatVersion: 1,
-				Plugins: []harness.PluginLockEntry{
+				Plugins: []nibharness.PluginLockEntry{
 					{Name: "antigravity", Source: "github.com/org/a", Version: "0.1.0", VerifiedSignature: "none", Assets: validAsset},
 					{Name: "antigravity", Source: "github.com/org/a", Version: "0.1.0", VerifiedSignature: "none", Assets: validAsset},
 				},
@@ -952,39 +953,39 @@ func TestReadLockFileRejectsCorruptAndInvalidEntries(t *testing.T) {
 		},
 		{
 			name: "empty source",
-			lock: harness.PluginLockFile{
+			lock: nibharness.PluginLockFile{
 				FormatVersion: 1,
-				Plugins: []harness.PluginLockEntry{
+				Plugins: []nibharness.PluginLockEntry{
 					{Name: "antigravity", Source: "", Version: "0.1.0", VerifiedSignature: "none", Assets: validAsset},
 				},
 			},
 		},
 		{
 			name: "invalid verified_signature",
-			lock: harness.PluginLockFile{
+			lock: nibharness.PluginLockFile{
 				FormatVersion: 1,
-				Plugins: []harness.PluginLockEntry{
+				Plugins: []nibharness.PluginLockEntry{
 					{Name: "antigravity", Source: "github.com/org/a", Version: "0.1.0", VerifiedSignature: "auto", Assets: validAsset},
 				},
 			},
 		},
 		{
 			name: "pgp without fingerprint",
-			lock: harness.PluginLockFile{
+			lock: nibharness.PluginLockFile{
 				FormatVersion: 1,
-				Plugins: []harness.PluginLockEntry{
+				Plugins: []nibharness.PluginLockEntry{
 					{Name: "antigravity", Source: "github.com/org/a", Version: "0.1.0", VerifiedSignature: "pgp", Assets: validAsset},
 				},
 			},
 		},
 		{
 			name: "mismatched asset filename",
-			lock: harness.PluginLockFile{
+			lock: nibharness.PluginLockFile{
 				FormatVersion: 1,
-				Plugins: []harness.PluginLockEntry{
+				Plugins: []nibharness.PluginLockEntry{
 					{
 						Name: "antigravity", Source: "github.com/org/a", Version: "0.1.0", VerifiedSignature: "none",
-						Assets: map[string]harness.PluginAsset{
+						Assets: map[string]nibharness.PluginAsset{
 							"linux_amd64": {Filename: "wrong.zip", SHA256: strings.Repeat("a", 64)},
 						},
 					},
@@ -993,12 +994,12 @@ func TestReadLockFileRejectsCorruptAndInvalidEntries(t *testing.T) {
 		},
 		{
 			name: "uppercase sha256",
-			lock: harness.PluginLockFile{
+			lock: nibharness.PluginLockFile{
 				FormatVersion: 1,
-				Plugins: []harness.PluginLockEntry{
+				Plugins: []nibharness.PluginLockEntry{
 					{
 						Name: "antigravity", Source: "github.com/org/a", Version: "0.1.0", VerifiedSignature: "none",
-						Assets: map[string]harness.PluginAsset{
+						Assets: map[string]nibharness.PluginAsset{
 							"linux_amd64": {Filename: "sofa-harness-antigravity_linux_amd64.zip", SHA256: strings.Repeat("A", 64)},
 						},
 					},
@@ -1007,12 +1008,12 @@ func TestReadLockFileRejectsCorruptAndInvalidEntries(t *testing.T) {
 		},
 		{
 			name: "missing linux_amd64 and linux_arm64",
-			lock: harness.PluginLockFile{
+			lock: nibharness.PluginLockFile{
 				FormatVersion: 1,
-				Plugins: []harness.PluginLockEntry{
+				Plugins: []nibharness.PluginLockEntry{
 					{
 						Name: "antigravity", Source: "github.com/org/a", Version: "0.1.0", VerifiedSignature: "none",
-						Assets: map[string]harness.PluginAsset{
+						Assets: map[string]nibharness.PluginAsset{
 							"darwin_arm64": {Filename: "sofa-harness-antigravity_darwin_arm64.zip", SHA256: strings.Repeat("a", 64)},
 						},
 					},
@@ -1028,9 +1029,9 @@ func TestReadLockFileRejectsCorruptAndInvalidEntries(t *testing.T) {
 			stateDir := t.TempDir()
 			data, err := json.Marshal(tt.lock)
 			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(filepath.Join(stateDir, harness.LockFileName), data, 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(stateDir, nibharness.LockFileName), data, 0o600))
 
-			_, err = harness.ReadLockFile(stateDir)
+			_, err = nibharness.ReadLockFile(stateDir)
 			require.Error(t, err)
 		})
 	}

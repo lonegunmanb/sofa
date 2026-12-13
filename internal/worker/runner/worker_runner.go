@@ -1228,14 +1228,18 @@ func resolveToolBindings(
 		if envs != nil {
 			envCfg = envs[id]
 		}
+		presetJSON, err := marshalPresetInputJSON(preset)
+		if err != nil {
+			return err
+		}
 		bindings = append(bindings, toolruntime.ToolBinding{
-			Spec:        spec,
-			ExposedName: exposed,
-			PresetInput: preset,
-			Terminate:   terminate,
-			Env:         envCfg.Env,
-			EnvRefs:     envCfg.EnvRefs,
-			Timeout:     envCfg.Timeout,
+			Spec:            spec.RuntimeDTO(),
+			ExposedName:     exposed,
+			PresetInputJSON: presetJSON,
+			Terminate:       terminate,
+			Env:             envCfg.Env,
+			EnvRefs:         envCfg.EnvRefs,
+			Timeout:         envCfg.Timeout,
 		})
 		if spec.Kind == "go" {
 			if _, dup := seenGo[spec.ID]; !dup {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	ctyvalidator "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator"
 	"io"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git"
+	internalharness "github.com/lonegunmanb/sofa/internal/harness"
 	"github.com/lonegunmanb/sofa/internal/session"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/artifact"
@@ -419,7 +421,7 @@ func materializeDuoExpertRuntime(
 ) (*harnessruntime.ProviderConfig, map[string]string, []byte, error) {
 	var matProvider *harnessruntime.ProviderConfig
 	if expert.HasProvider {
-		mat, err := harnessruntime.MaterializeProviderConfig(expert.Provider, expert.Model, effectiveModelID(expert.Model, expert.Profile), p.LookupEnv)
+		mat, err := materializeHarnessProviderConfig(expert.Provider, expert.Model, effectiveModelID(expert.Model, expert.Profile), p.LookupEnv)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -429,7 +431,7 @@ func materializeDuoExpertRuntime(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	harnessOpts, err := harnessruntime.MarshalHarnessOptions(expert.Harness.Options)
+	harnessOpts, err := internalharness.MarshalHarnessOptions(expert.Harness.Options)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -481,6 +483,7 @@ func (r *WorkerRunner) buildDuoExpertToolExecutor(
 		containerIPCDir = sandboxruntime.NodeExpert2ToolIPCDir
 	}
 	return toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:           ctyvalidator.New(),
 		WorkspaceDir:        workspaceDir,
 		ImportsDir:          p.ImportsDir,
 		BundleDir:           p.Req.BundleDir,

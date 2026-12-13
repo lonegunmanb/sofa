@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	ctyvalidator "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator"
 	"io"
 	"os"
 	"path/filepath"
@@ -92,7 +93,7 @@ func (c *toolActionCompiler) TargetOS() string   { return c.targetOS }
 func (c *toolActionCompiler) TargetArch() string { return c.targetArch }
 
 func (c *toolActionCompiler) Compile(ctx context.Context, spec plan.ToolSpec) (toolruntime.CompiledTool, error) {
-	return c.compiler.Compile(ctx, spec)
+	return c.compiler.Compile(ctx, spec.RuntimeDTO())
 }
 
 // ToolHandlerOptions configures the shared `action "tool"` handler. One handler serves
@@ -277,6 +278,7 @@ func (h *toolActionHandler) invokeOnHost(
 	defer cleanupIPC()
 
 	executor := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:      ctyvalidator.New(),
 		WorkspaceDir:   req.WorkDir,
 		ImportsDir:     h.opts.ImportsDir,
 		BundleDir:      h.opts.BundleDir,
@@ -288,7 +290,7 @@ func (h *toolActionHandler) invokeOnHost(
 		SkillDirs:      h.opts.SkillDirs,
 	})
 	return executor.Invoke(ctx, toolruntime.ToolBinding{
-		Spec: toolSpec,
+		Spec: toolSpec.RuntimeDTO(),
 		Env:  toolActionCloneEnv(envVars),
 	}, configJSON)
 }
@@ -329,6 +331,7 @@ func (h *toolActionHandler) invokeInContainer(
 	defer cleanupIPC()
 
 	executor := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:           ctyvalidator.New(),
 		WorkspaceDir:        req.WorkDir,
 		ImportsDir:          h.opts.ImportsDir,
 		BundleDir:           h.opts.BundleDir,
@@ -338,7 +341,7 @@ func (h *toolActionHandler) invokeInContainer(
 		ContainerToolIPCDir: toolruntime.ContainerToolIPCDir,
 	})
 	return executor.Invoke(ctx, toolruntime.ToolBinding{
-		Spec: toolSpec,
+		Spec: toolSpec.RuntimeDTO(),
 		Env:  toolActionCloneEnv(envVars),
 	}, configJSON)
 }
@@ -612,8 +615,11 @@ func toolActionValidatedOutput(
 	if err != nil {
 		return cty.NilVal, toolActionInvalidOutputType(addr, toolSpec.ID)
 	}
-	output := invocation.ValidatedOutput
-	if output == cty.NilVal || output.IsNull() || !output.IsWhollyKnown() || !output.Type().Equals(outputType) {
+	if len(invocation.ValidatedOutput) == 0 {
+		return cty.NilVal, toolActionInvalidOutputType(addr, toolSpec.ID)
+	}
+	output, err := ctyjson.Unmarshal(invocation.ValidatedOutput, outputType)
+	if err != nil || output.IsNull() || !output.IsWhollyKnown() || !output.Type().Equals(outputType) {
 		return cty.NilVal, toolActionInvalidOutputType(addr, toolSpec.ID)
 	}
 	return output, nil

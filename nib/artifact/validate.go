@@ -8,11 +8,11 @@ import (
 	"path"
 	"strings"
 
-	corespec "github.com/lonegunmanb/sofa/nib/spec"
+	"github.com/lonegunmanb/sofa/nib/model"
 )
 
 // Issue describes a structured artifact validation issue aligned with internal/spec.Issue.
-type Issue = corespec.Issue
+type Issue = model.Issue
 
 // Validate verifies declared worker artifacts inside host artifactsDir (mounted at /.sofa/artifacts).
 // It confines traversal with os.OpenRoot, rejects any symlinks, and returns valid declarations

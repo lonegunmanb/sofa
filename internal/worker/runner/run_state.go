@@ -17,6 +17,7 @@ import (
 	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git"
+	internalharness "github.com/lonegunmanb/sofa/internal/harness"
 	"github.com/lonegunmanb/sofa/internal/session"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/artifact"
@@ -726,7 +727,7 @@ func (r *WorkerRunner) prepareRunToolBindings(st *runState) error {
 	st.workMCPServers = servers
 	st.workMCPResources = filterMCPResources(st.req.MCPResources, st.req.Worker.MCPResourceIDs)
 	if st.cfg.hasWorkProvider {
-		materialized, matErr := harnessruntime.MaterializeProviderConfig(st.cfg.workProvider, st.req.Worker.Model, effectiveModelID(st.req.Worker.Model, st.req.Worker.Profile), st.cfg.lookupEnv)
+		materialized, matErr := materializeHarnessProviderConfig(st.cfg.workProvider, st.req.Worker.Model, effectiveModelID(st.req.Worker.Model, st.req.Worker.Profile), st.cfg.lookupEnv)
 		if matErr != nil {
 			return matErr
 		}
@@ -737,7 +738,7 @@ func (r *WorkerRunner) prepareRunToolBindings(st *runState) error {
 		return err
 	}
 	st.matWorkHarnessEnv = harnessEnv
-	harnessOpts, err := harnessruntime.MarshalHarnessOptions(st.cfg.workHarness.Options)
+	harnessOpts, err := internalharness.MarshalHarnessOptions(st.cfg.workHarness.Options)
 	if err != nil {
 		return err
 	}

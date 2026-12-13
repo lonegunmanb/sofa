@@ -8,6 +8,7 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
+	internalartifact "github.com/lonegunmanb/sofa/internal/artifact"
 	nibartifact "github.com/lonegunmanb/sofa/nib/artifact"
 	nibspec "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/zclconf/go-cty/cty"
@@ -51,15 +52,15 @@ type Artifact = nibartifact.Artifact
 // Deprecated: use nib/artifact.ArtifactSpec instead.
 type ArtifactSpec = nibartifact.ArtifactSpec
 
-// ImportArtifact is a deprecated alias for nibartifact.ImportArtifact.
+// ImportArtifact is a deprecated alias for internal/artifact.ImportArtifact.
 //
-// Deprecated: use nib/artifact.ImportSpec instead.
-type ImportArtifact = nibartifact.ImportArtifact
+// Deprecated: use internal/artifact.ImportSpec instead.
+type ImportArtifact = internalartifact.ImportArtifact
 
-// ImportSpec is a deprecated alias for nibartifact.ImportSpec.
+// ImportSpec is a deprecated alias for internal/artifact.ImportSpec.
 //
-// Deprecated: use nib/artifact.ImportSpec instead.
-type ImportSpec = nibartifact.ImportSpec
+// Deprecated: use internal/artifact.ImportSpec instead.
+type ImportSpec = internalartifact.ImportSpec
 
 // SandboxRuntimeIsHost reports whether a planned sandbox value declares runtime "host".
 //
@@ -117,11 +118,11 @@ func validateWorkspaceRelativePath(value, label string, allowDot bool) error {
 
 // EffectiveImportRelPath returns the cleaned container-relative sub-path for an ImportArtifact.
 func EffectiveImportRelPath(imported ImportArtifact) string {
-	return nibartifact.EffectiveImportRelPath(imported)
+	return internalartifact.EffectiveImportRelPath(imported)
 }
 
 func effectiveImportRelPath(imported ImportArtifact) string {
-	return nibartifact.EffectiveImportRelPath(imported)
+	return internalartifact.EffectiveImportRelPath(imported)
 }
 
 func decodeArtifact(block *golden.HclBlock, ctx *hcl.EvalContext) (Artifact, error) {

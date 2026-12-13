@@ -174,14 +174,7 @@
     "github.com/lonegunmanb/sofa/nib/artifact": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/blob",
-        "github.com/lonegunmanb/sofa/nib/spec",
-        "github.com/zclconf/go-cty/cty",
-        "github.com/zclconf/go-cty/cty/json"
-      ],
-      "targets": [
-        "go_cty",
-        "golden",
-        "hcl"
+        "github.com/lonegunmanb/sofa/nib/model"
       ]
     },
     "github.com/lonegunmanb/sofa/nib/blob": {
@@ -204,11 +197,6 @@
       "imports": [
         "github.com/lonegunmanb/sofa/nib/artifact",
         "github.com/lonegunmanb/sofa/nib/blob"
-      ],
-      "targets": [
-        "go_cty",
-        "golden",
-        "hcl"
       ]
     },
     "github.com/lonegunmanb/sofa/nib/config": {
@@ -278,12 +266,7 @@
     },
     "github.com/lonegunmanb/sofa/nib/harness": {
       "imports": [
-        "github.com/hashicorp/hcl/v2",
-        "github.com/lonegunmanb/golden",
-        "github.com/lonegunmanb/sofa/nib/config",
-        "github.com/lonegunmanb/sofa/nib/harness/spec",
-        "github.com/lonegunmanb/sofa/nib/module",
-        "github.com/zclconf/go-cty/cty"
+        "github.com/lonegunmanb/sofa/nib/harness/spec"
       ],
       "targets": [
         "go_cty",
@@ -305,13 +288,9 @@
     "github.com/lonegunmanb/sofa/nib/harness/runtime": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/mcp",
-        "github.com/lonegunmanb/sofa/nib/provider",
         "github.com/lonegunmanb/sofa/nib/sandbox/runtime",
         "github.com/lonegunmanb/sofa/pkg/harnessplugin",
-        "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1",
-        "github.com/zclconf/go-cty/cty",
-        "github.com/zclconf/go-cty/cty/convert",
-        "github.com/zclconf/go-cty/cty/json"
+        "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
       ],
       "targets": [
         "go_cty",
@@ -413,6 +392,7 @@
         "github.com/lonegunmanb/sofa/nib/harness/spec",
         "github.com/lonegunmanb/sofa/nib/module",
         "github.com/lonegunmanb/sofa/nib/spec",
+        "github.com/lonegunmanb/sofa/nib/tool/runtime",
         "github.com/zclconf/go-cty/cty",
         "github.com/zclconf/go-cty/cty/json",
         "github.com/zclconf/go-cty/cty/msgpack"
@@ -519,8 +499,7 @@
       "targets": [
         "go_cty",
         "golden",
-        "hcl",
-        "nib_plan"
+        "hcl"
       ]
     },
     "github.com/lonegunmanb/sofa/nib/spec": {
@@ -557,23 +536,16 @@
     },
     "github.com/lonegunmanb/sofa/nib/tool/runtime": {
       "imports": [
-        "github.com/lonegunmanb/sofa/nib/config",
         "github.com/lonegunmanb/sofa/nib/harness/runtime",
-        "github.com/lonegunmanb/sofa/nib/plan",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/redact",
         "github.com/lonegunmanb/sofa/nib/sandbox/runtime",
-        "github.com/lonegunmanb/sofa/nib/spec",
-        "github.com/lonegunmanb/sofa/nib/tool/gotool",
-        "github.com/lonegunmanb/sofa/nib/tool/spec",
-        "github.com/zclconf/go-cty/cty",
-        "github.com/zclconf/go-cty/cty/function",
-        "github.com/zclconf/go-cty/cty/json"
+        "github.com/lonegunmanb/sofa/nib/tool/gotool"
       ],
       "targets": [
         "go_cty",
         "golden",
-        "hcl",
-        "nib_plan"
+        "hcl"
       ]
     },
     "github.com/lonegunmanb/sofa/nib/tool/spec": {
@@ -673,6 +645,7 @@
         "github.com/lonegunmanb/sofa/internal/action/spec",
         "github.com/lonegunmanb/sofa/internal/git",
         "github.com/lonegunmanb/sofa/internal/spec",
+        "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator",
         "github.com/lonegunmanb/sofa/nib/blob",
         "github.com/lonegunmanb/sofa/nib/plan",
         "github.com/lonegunmanb/sofa/nib/protocol",
@@ -822,7 +795,11 @@
       ]
     },
     "github.com/lonegunmanb/sofa/internal/artifact": {
-      "imports": []
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/artifact",
+        "github.com/zclconf/go-cty/cty",
+        "github.com/zclconf/go-cty/cty/json"
+      ]
     },
     "github.com/lonegunmanb/sofa/internal/checkpoint": {
       "imports": [
@@ -903,6 +880,21 @@
         "github.com/lonegunmanb/sofa/nib/worker/executor"
       ]
     },
+    "github.com/lonegunmanb/sofa/internal/harness": {
+      "imports": [
+        "github.com/hashicorp/hcl/v2",
+        "github.com/lonegunmanb/golden",
+        "github.com/lonegunmanb/sofa/nib/config",
+        "github.com/lonegunmanb/sofa/nib/harness",
+        "github.com/lonegunmanb/sofa/nib/harness/runtime",
+        "github.com/lonegunmanb/sofa/nib/harness/spec",
+        "github.com/lonegunmanb/sofa/nib/module",
+        "github.com/lonegunmanb/sofa/nib/provider",
+        "github.com/zclconf/go-cty/cty",
+        "github.com/zclconf/go-cty/cty/convert",
+        "github.com/zclconf/go-cty/cty/json"
+      ]
+    },
     "github.com/lonegunmanb/sofa/internal/merge/spec": {
       "imports": [
         "github.com/hashicorp/hcl/v2",
@@ -944,6 +936,7 @@
     },
     "github.com/lonegunmanb/sofa/internal/project": {
       "imports": [
+        "github.com/lonegunmanb/sofa/internal/harness",
         "github.com/lonegunmanb/sofa/nib/harness",
         "github.com/lonegunmanb/sofa/nib/module"
       ]
@@ -1005,6 +998,7 @@
       "imports": [
         "github.com/hashicorp/hcl/v2",
         "github.com/hashicorp/hcl/v2/hclsyntax",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/spec",
         "github.com/zclconf/go-cty/cty"
       ]
@@ -1014,6 +1008,17 @@
     },
     "github.com/lonegunmanb/sofa/internal/tlcrunner": {
       "imports": []
+    },
+    "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/internal/spec",
+        "github.com/lonegunmanb/sofa/nib/config",
+        "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/tool/runtime",
+        "github.com/lonegunmanb/sofa/nib/tool/spec",
+        "github.com/zclconf/go-cty/cty",
+        "github.com/zclconf/go-cty/cty/json"
+      ]
     },
     "github.com/lonegunmanb/sofa/internal/tool/gotool": {
       "imports": []
@@ -1085,8 +1090,10 @@
         "github.com/lonegunmanb/sofa/internal/arbitrator/spec",
         "github.com/lonegunmanb/sofa/internal/checkpoint",
         "github.com/lonegunmanb/sofa/internal/git",
+        "github.com/lonegunmanb/sofa/internal/harness",
         "github.com/lonegunmanb/sofa/internal/sandbox/runtime",
         "github.com/lonegunmanb/sofa/internal/session",
+        "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator",
         "github.com/lonegunmanb/sofa/internal/trap/runtime",
         "github.com/lonegunmanb/sofa/internal/trap/spec",
         "github.com/lonegunmanb/sofa/internal/worker/spec",
@@ -1103,7 +1110,8 @@
         "github.com/lonegunmanb/sofa/nib/sandbox/spec",
         "github.com/lonegunmanb/sofa/nib/tool/runtime",
         "github.com/lonegunmanb/sofa/nib/worker/executor",
-        "github.com/zclconf/go-cty/cty"
+        "github.com/zclconf/go-cty/cty",
+        "github.com/zclconf/go-cty/cty/json"
       ]
     },
     "github.com/lonegunmanb/sofa/internal/worker/spec": {
@@ -1113,6 +1121,7 @@
         "github.com/hashicorp/hcl/v2/hclwrite",
         "github.com/lonegunmanb/golden",
         "github.com/lonegunmanb/sofa/internal/arbitrator/spec",
+        "github.com/lonegunmanb/sofa/internal/artifact",
         "github.com/lonegunmanb/sofa/internal/spec",
         "github.com/lonegunmanb/sofa/nib/actor/config",
         "github.com/lonegunmanb/sofa/nib/artifact",
