@@ -3,7 +3,6 @@ package cli_test
 import (
 	"bytes"
 	"context"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -251,25 +250,45 @@ func awaitProcessEnv(t *testing.T, key, want string, done <-chan int, stderr *lo
 	}
 }
 
-func runDistributedServerForTest(t *testing.T, args []string, env map[string]string) (cancel context.CancelFunc, done <-chan int, stderr *lockedBuffer) {
+func awaitServerReady(t *testing.T, stdout *lockedBuffer, done <-chan int, stderr *lockedBuffer) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if strings.Contains(stdout.String(), "sofa server listening on http://") {
+			return
+		}
+		select {
+		case code := <-done:
+			t.Fatalf("distributed server exited before reporting readiness (code=%d): %s", code, stderr.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("distributed server did not report readiness: stdout=%q stderr=%q", stdout.String(), stderr.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func runDistributedServerForTest(t *testing.T, args []string, env map[string]string) (cancel context.CancelFunc, done <-chan int, stdout, stderr *lockedBuffer) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
+	stdout = &lockedBuffer{}
 	stderr = &lockedBuffer{}
 	result := make(chan int, 1)
 	go func() {
-		result <- cli.Run(ctx, args, strings.NewReader(""), io.Discard, stderr, cli.Options{
+		result <- cli.Run(ctx, args, strings.NewReader(""), stdout, stderr, cli.Options{
 			WorkingDir: t.TempDir(),
 			LookupEnv:  mapLookupEnv(env),
 		})
 	}()
-	return cancel, result, stderr
+	return cancel, result, stdout, stderr
 }
 
 func TestDistributedServerExportsDaprGRPCPortWhileRunning(t *testing.T) {
 	snapshotProcessEnv(t, "DAPR_GRPC_PORT")
 	port := startLoopbackGRPCServer(t)
 
-	cancel, done, stderr := runDistributedServerForTest(t, []string{
+	cancel, done, stdout, stderr := runDistributedServerForTest(t, []string{
 		"server",
 		"--dapr-grpc-port", port,
 		"--listen", "127.0.0.1:0",
@@ -280,6 +299,7 @@ func TestDistributedServerExportsDaprGRPCPortWhileRunning(t *testing.T) {
 	defer cancel()
 
 	awaitProcessEnv(t, "DAPR_GRPC_PORT", port, done, stderr)
+	awaitServerReady(t, stdout, done, stderr)
 	assert.Equal(t, port, os.Getenv("DAPR_GRPC_PORT"))
 
 	cancel()
@@ -298,7 +318,7 @@ func TestDistributedServerExportsDaprAPITokenFromLookupEnv(t *testing.T) {
 	snapshotProcessEnv(t, "DAPR_GRPC_PORT", "DAPR_API_TOKEN")
 	port := startLoopbackGRPCServer(t)
 
-	cancel, done, stderr := runDistributedServerForTest(t, []string{
+	cancel, done, stdout, stderr := runDistributedServerForTest(t, []string{
 		"server",
 		"--dapr-grpc-port", port,
 		"--listen", "127.0.0.1:0",
@@ -310,6 +330,7 @@ func TestDistributedServerExportsDaprAPITokenFromLookupEnv(t *testing.T) {
 
 	awaitProcessEnv(t, "DAPR_GRPC_PORT", port, done, stderr)
 	awaitProcessEnv(t, "DAPR_API_TOKEN", "token-from-lookup", done, stderr)
+	awaitServerReady(t, stdout, done, stderr)
 
 	cancel()
 	select {
@@ -333,7 +354,7 @@ func TestDistributedServerRestoresPreexistingDaprEnv(t *testing.T) {
 	})
 	port := startLoopbackGRPCServer(t)
 
-	cancel, done, stderr := runDistributedServerForTest(t, []string{
+	cancel, done, stdout, stderr := runDistributedServerForTest(t, []string{
 		"server",
 		"--dapr-grpc-port", port,
 		"--listen", "127.0.0.1:0",
@@ -344,6 +365,7 @@ func TestDistributedServerRestoresPreexistingDaprEnv(t *testing.T) {
 	defer cancel()
 
 	awaitProcessEnv(t, "DAPR_GRPC_PORT", port, done, stderr)
+	awaitServerReady(t, stdout, done, stderr)
 	assert.Equal(t, "original-token", os.Getenv("DAPR_API_TOKEN"),
 		"a blank resolved token must not clobber an ambient DAPR_API_TOKEN")
 
