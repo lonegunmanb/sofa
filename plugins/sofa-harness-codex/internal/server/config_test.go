@@ -155,7 +155,6 @@ func TestRenderConfigWiresBridgesHooksAndTrust(t *testing.T) {
 		`trust_level = "trusted"`,
 		"[[hooks.PreToolUse]]",
 		"[[hooks.PostToolUse]]",
-		"[[hooks.PostToolUseFailure]]",
 		`matcher = ".*"`,
 		`--hook-bridge --socket`,
 		`onFailure = "block"`,
@@ -195,9 +194,8 @@ func TestTrustedHookConfigMatchesCodex0174DeclarationHashes(t *testing.T) {
 		t.Fatal("missing hooks.state")
 	}
 	want := map[string]string{
-		"/home/sofa/config.toml:pre_tool_use:0:0":          "sha256:2886104a72bfbace86de208c86830c900edcbd772062e0ebb4ba7d1bca0802d1",
-		"/home/sofa/config.toml:post_tool_use:0:0":         "sha256:557d12b2256890ad688cf158c17db222922ff17ab2db4ff1aabecbee9ed412d2",
-		"/home/sofa/config.toml:post_tool_use_failure:0:0": "sha256:a00e043b55fdbe6fb8740ee2f7b886a173d96eb235d5501a0c7e6242982d2d92",
+		"/home/sofa/config.toml:pre_tool_use:0:0":  "sha256:2886104a72bfbace86de208c86830c900edcbd772062e0ebb4ba7d1bca0802d1",
+		"/home/sofa/config.toml:post_tool_use:0:0": "sha256:557d12b2256890ad688cf158c17db222922ff17ab2db4ff1aabecbee9ed412d2",
 	}
 	if len(states) != len(want) {
 		t.Fatalf("states = %+v", states)
