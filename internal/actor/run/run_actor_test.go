@@ -22,6 +22,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 	"github.com/lonegunmanb/sofa/nib/worker/daemon"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -3076,6 +3077,18 @@ worker "w1" {
 		t.Fatal("RerunNode invoked ResetForRerun before returning")
 	default:
 	}
+	stale, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID:    h.runID,
+		NodeAddr: "worker.w1",
+		Epoch:    1,
+		Status:   node.StatusFailed,
+		Outcome: &nibexecutor.NodeOutcome{
+			FailureReason: "late failure from the pre-rerun epoch",
+		},
+	})
+	require.NoError(t, err)
+	assert.True(t, stale.StaleEpoch, "pending recovery fences events from the pre-reset epoch")
+	assert.Equal(t, run.RunStatusRunning, afterChainState(t, h).Status)
 	wakes := pub.wakeSnapshot()
 	require.NotEmpty(t, wakes, "the durable cascade must be handed to a follow-up Reconcile turn")
 	assert.Equal(t, "Reconcile", wakes[len(wakes)-1].TargetMethod)

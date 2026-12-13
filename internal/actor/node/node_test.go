@@ -276,6 +276,7 @@ type fakeWorkerDispatcher struct {
 	mu          sync.Mutex
 	startCalls  []startNodeCall
 	abortCalls  []abortNodeCall
+	abortErrs   []error
 	pauseCalls  []pauseNodeCall
 	startErrs   []error
 	startResult *daemon.StartNodeResponse
@@ -316,6 +317,11 @@ func (f *fakeWorkerDispatcher) AbortNode(_ context.Context, appID string, req da
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.abortCalls = append(f.abortCalls, abortNodeCall{AppID: appID, Req: req})
+	if len(f.abortErrs) > 0 {
+		err := f.abortErrs[0]
+		f.abortErrs = f.abortErrs[1:]
+		return daemon.AbortNodeResponse{}, err
+	}
 	return daemon.AbortNodeResponse{Aborted: true}, nil
 }
 
@@ -1419,12 +1425,23 @@ func TestNodeActor_AdvanceForReworkExpectedEpochIsIdempotent(t *testing.T) {
 func TestNodeActor_ResetForRerunSequenceIsIdempotent(t *testing.T) {
 	t.Parallel()
 	rig := newTestRig(t, "run-reset-sequence", "worker.w1")
+	_, err := rig.actor.StartOrResume(context.Background(), baseStartReq("run-reset-sequence", "worker.w1"))
+	require.NoError(t, err)
+	rig.workers.mu.Lock()
+	rig.workers.abortErrs = []error{errors.New("transient abort failure")}
+	rig.workers.mu.Unlock()
+
+	_, err = rig.actor.ResetForRerun(context.Background(), &node.ResetForRerunReq{
+		Reason:        "operator rerun",
+		RerunSequence: 7,
+	})
+	require.Error(t, err, "an abort failure must leave the durable cleanup pending")
 
 	first, err := rig.actor.ResetForRerun(context.Background(), &node.ResetForRerunReq{
 		Reason:        "operator rerun",
 		RerunSequence: 7,
 	})
-	require.NoError(t, err)
+	require.NoError(t, err, "the fenced retry replays the outstanding abort")
 	require.Equal(t, uint64(2), first.Epoch)
 
 	replayed, err := rig.actor.ResetForRerun(context.Background(), &node.ResetForRerunReq{
@@ -1445,6 +1462,7 @@ func TestNodeActor_ResetForRerunSequenceIsIdempotent(t *testing.T) {
 	legacy, err := rig.actor.ResetForRerun(context.Background(), &node.ResetForRerunReq{Reason: "legacy caller"})
 	require.NoError(t, err)
 	assert.Equal(t, next.Epoch+1, legacy.Epoch, "zero sequence keeps the legacy unconditional behavior")
+	assert.Len(t, rig.workers.abortCalls, 2, "abort failure is retried without advancing the epoch")
 }
 
 func TestNodeActor_AdvanceForReworkExpectedEpochBehindCurrentIsNoOp(t *testing.T) {
