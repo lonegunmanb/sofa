@@ -2182,7 +2182,18 @@ func (a *RunActor) resumePendingRerun(ctx context.Context) (bool, *ReconcileResp
 		}
 		if !exists {
 			a.mu.Unlock()
-			return false, &ReconcileResp{RunID: a.runIDFallback(""), ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+			return true, &ReconcileResp{RunID: a.runIDFallback(""), ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+		}
+		if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
+			if st.PendingRerun != nil {
+				st.PendingRerun = nil
+				if saveErr := a.saveStateLocked(ctx, st); saveErr != nil {
+					a.mu.Unlock()
+					return true, nil, saveErr
+				}
+			}
+			a.mu.Unlock()
+			return true, &ReconcileResp{RunID: st.RunID, Status: st.Status}, nil
 		}
 		pending := st.PendingRerun
 		if pending == nil {
@@ -2326,7 +2337,21 @@ func (a *RunActor) pendingRerunRetry(
 	targetAddr string,
 	cause error,
 ) (bool, *ReconcileResp, error) {
-	a.wakeReconcileAsync(context.WithoutCancel(ctx), "rerun_retry:"+targetAddr)
+	if a.opts.ReminderScheduler != nil && a.ID() != "" {
+		reminderCtx, cancelReminder := protocol.NewStepContext(
+			context.WithoutCancel(ctx),
+			protocol.DefaultFastActorRPCTimeout,
+		)
+		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
+			reminderCtx,
+			RunActorType,
+			a.ID(),
+			a.opts.ReconcileReminder,
+			a.opts.ReconcileInterval,
+			a.opts.ReconcileInterval,
+		)
+		cancelReminder()
+	}
 	a.mu.Lock()
 	st, exists, loadErr := a.loadStateLocked(ctx)
 	a.mu.Unlock()
@@ -7286,6 +7311,16 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 			ErrorMessage: fmt.Sprintf("cannot rerun a node of a run in state %s", status),
 		}, nil
 	}
+	if st.PendingRerun != nil && a.isAsyncMode() {
+		status := st.Status
+		a.mu.Unlock()
+		return &RerunNodeResp{
+			Accepted:     false,
+			RunStatus:    status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: "a previous node rerun is still being recovered",
+		}, nil
+	}
 
 	loaded, reloaded, err := a.loadArchiveForRerunLocked(ctx, &st)
 	if err != nil {
@@ -7295,9 +7330,32 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 	if reloaded {
 		// loadArchiveForRerunLocked returns with a.mu held after the slow path.
 		st, exists, err = a.loadStateLocked(ctx)
-		if err != nil || !exists {
+		if err != nil {
 			a.mu.Unlock()
-			return &RerunNodeResp{Accepted: false, ErrorCode: ErrCodeNotFound}, nil //nolint:nilerr // a missing run after archive reload is surfaced as NotFound
+			return nil, err
+		}
+		if !exists {
+			a.mu.Unlock()
+			return &RerunNodeResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+		}
+		if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
+			status := st.Status
+			a.mu.Unlock()
+			return &RerunNodeResp{
+				Accepted:     false,
+				RunStatus:    status,
+				ErrorCode:    ErrCodeConflict,
+				ErrorMessage: fmt.Sprintf("cannot rerun a node of a run in state %s", status),
+			}, nil
+		}
+		if st.PendingRerun != nil && a.isAsyncMode() {
+			a.mu.Unlock()
+			return &RerunNodeResp{
+				Accepted:     false,
+				RunStatus:    st.Status,
+				ErrorCode:    ErrCodeConflict,
+				ErrorMessage: "a previous node rerun is still being recovered",
+			}, nil
 		}
 	}
 
@@ -7317,16 +7375,6 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 	if badResp != nil {
 		a.mu.Unlock()
 		return badResp, nil
-	}
-	if st.PendingRerun != nil && a.isAsyncMode() {
-		status := st.Status
-		a.mu.Unlock()
-		return &RerunNodeResp{
-			Accepted:     false,
-			RunStatus:    status,
-			ErrorCode:    ErrCodeConflict,
-			ErrorMessage: "a previous node rerun is still being recovered",
-		}, nil
 	}
 	// Re-open Run status for re-execution.
 	st.Status = RunStatusRunning
@@ -7865,6 +7913,7 @@ func (a *RunActor) DeleteRun(ctx context.Context, req *DeleteRunReq) (*DeleteRun
 	}
 
 	st.Status = RunStatusDeleting
+	st.PendingRerun = nil
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
 		return nil, err

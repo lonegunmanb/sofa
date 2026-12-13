@@ -1255,15 +1255,14 @@ func (a *NodeActor) finishAbortRelease(ctx context.Context, effects abortRelease
 	}
 	dispatcher := a.workerDispatcher
 	slotMgr := a.slotManager
+	var abortErr error
 	if effects.needAbort && dispatcher != nil {
-		if _, err := dispatcher.AbortNode(ctx, effects.abortAppID, effects.abortReq); err != nil {
-			return err
-		}
+		_, abortErr = dispatcher.AbortNode(ctx, effects.abortAppID, effects.abortReq)
 	}
 	if effects.releaseLease != "" || effects.releaseKey != "" {
 		a.releaseSlotClaim(ctx, slotMgr, effects.releaseLease, effects.releaseKey)
 	}
-	return nil
+	return abortErr
 }
 
 // AdvanceForRework fences prior epochs, aborts any active worker, updates BaseSHA/BasedSource,
@@ -1475,9 +1474,7 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 		cleanup := clonePendingRerunCleanup(state.PendingRerunCleanup, req.RerunSequence)
 		a.mu.Unlock()
 		if cleanup != nil {
-			if err := a.finishAbortRelease(ctx, cleanup.effects()); err != nil {
-				return nil, err
-			}
+			_ = a.finishAbortRelease(ctx, cleanup.effects())
 			if err := a.clearPendingRerunCleanup(ctx, cleanup.Sequence); err != nil {
 				return nil, err
 			}
@@ -1486,10 +1483,14 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 	}
 
 	effects := a.captureAbortReleaseLocked(&state)
+	persistCleanup := req.RerunSequence != 0 &&
+		(effects.needAbort || effects.releaseLease != "" || effects.releaseKey != "")
 	state.CurrentEpoch++
 	if req.RerunSequence != 0 {
 		state.LastRerunSequence = req.RerunSequence
-		state.PendingRerunCleanup = newPendingRerunCleanup(req.RerunSequence, effects)
+		if persistCleanup {
+			state.PendingRerunCleanup = newPendingRerunCleanup(req.RerunSequence, effects)
+		}
 	}
 	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
 	clearMigrationBindingLocked(&state)
@@ -1523,14 +1524,8 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 		AbortedWorker: effects.needAbort,
 	}
 	a.mu.Unlock()
-	if req.RerunSequence != 0 {
-		if err := a.finishAbortRelease(ctx, effects); err != nil {
-			return nil, err
-		}
-	} else {
-		_ = a.finishAbortRelease(ctx, effects)
-	}
-	if req.RerunSequence != 0 {
+	_ = a.finishAbortRelease(ctx, effects)
+	if persistCleanup {
 		if err := a.clearPendingRerunCleanup(ctx, req.RerunSequence); err != nil {
 			return nil, err
 		}
