@@ -1,6 +1,6 @@
 # Implementation Plan: Recover Stale Codex Tool Reservations
 
-**Feature Directory**: `specs/200-fix-codex-inflight-reservation/`
+**Feature Directory**: `specs/fix-issue74-codex-inflight-reservation/`
 
 ## Approach
 

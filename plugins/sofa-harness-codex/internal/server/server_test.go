@@ -583,6 +583,111 @@ func TestApprovedToolWithoutPostHookIsClosedAtTurnEnd(t *testing.T) {
 	}
 }
 
+// TestDeniedPreToolUseDoesNotGetTurnEndFallback pins FR-004: a call denied by
+// the host gate must not produce a synthesized PostToolUse at turn end.
+func TestDeniedPreToolUseDoesNotGetTurnEndFallback(t *testing.T) {
+	t.Setenv(fakeTurnEnv, "slow")
+	srv := newTestServer(t)
+	opened := openTestSession(t, srv, testProviderRequest(t))
+	if opened.GetError() != nil {
+		t.Fatalf("OpenSession: %v", opened.GetError())
+	}
+	sess := srv.session(opened.GetSessionId())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stream := newFakeStream(ctx)
+	stream.in <- &harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_StartTurn{
+		StartTurn: &harnessv1.StartTurnRequest{SessionId: opened.GetSessionId(), TurnId: "turn-1", Prompt: "run"},
+	}}
+	done := make(chan error, 1)
+	go func() { done <- srv.RunTurn(stream) }()
+	waitForTurnRouter(t, sess)
+
+	conn, err := net.Dial("unix", sess.broker.Path())
+	if err != nil {
+		t.Fatalf("dial control socket: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	request, _ := json.Marshal(map[string]any{
+		"op": "pre_tool_use", "tool": "Shell", "call_id": "call-denied", "hook_id": "hook-deny",
+		"args": map[string]any{"command": "rm -rf /"},
+	})
+	if _, err := conn.Write(append(request, '\n')); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	pre := stream.waitFrame(t, func(f *harnessv1.PluginTurnFrame) bool {
+		return f.GetPreToolUse() != nil
+	})
+	stream.in <- &harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_PreToolUseDecision{
+		PreToolUseDecision: &harnessv1.PreToolUseDecision{
+			HookCallId: pre.GetPreToolUse().GetHookCallId(),
+			Allow:      false,
+			DenyReason: "denied",
+		},
+	}}
+	if resp, err := readControl(conn); err != nil || resp.Allow {
+		t.Fatalf("pre response = %+v, err = %v, want denied", resp, err)
+	}
+
+	if err := <-done; err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	// Drain sent frames and assert no PostToolUse was ever emitted for the
+	// denied call.
+	for {
+		select {
+		case f := <-stream.sent:
+			if post := f.GetPostToolUse(); post != nil && post.GetToolCallId() == "call-denied" {
+				t.Fatalf("denied call must not emit a terminal PostToolUse, got %+v", post)
+			}
+		default:
+			return
+		}
+	}
+}
+
+// TestSuccessfulItemCompletedReportsPostToolUse pins the same-turn success
+// fallback: a completed commandExecution item whose hook never fired emits
+// PostToolUse(Succeeded=true) from handleItemCompleted.
+func TestSuccessfulItemCompletedReportsPostToolUse(t *testing.T) {
+	// Directly exercise handleItemCompleted for an approved call whose hook
+	// never fired: it must emit PostToolUse(Succeeded=true).
+	router := newTurnRouter()
+	defer router.close()
+	base := newFakeStream(context.Background())
+	stream := &immediateAckStream{fakeStream: base, router: router}
+	sess := &session{
+		stream:        stream,
+		router:        router,
+		turnCtx:       context.Background(),
+		toolNames:     map[string]string{},
+		hookPosted:    map[string]bool{},
+		hookDeclined:  map[string]bool{},
+		hookSeen:      map[string]bool{},
+		approvedTools: map[string]string{"item-1": "Shell"},
+	}
+	sess.server = newTestServer(t)
+
+	sess.handleItemCompleted(appserver.ThreadItem{
+		ID:      "item-1",
+		Type:    "commandExecution",
+		Command: json.RawMessage(`["ls"]`),
+		Status:  "completed",
+		Output:  json.RawMessage(`{"exitCode":0}`),
+	}, "Shell")
+
+	frame := base.waitFrame(t, func(f *harnessv1.PluginTurnFrame) bool {
+		p := f.GetPostToolUse()
+		return p != nil && p.GetToolCallId() == "item-1"
+	}).GetPostToolUse()
+	if !frame.GetSucceeded() {
+		t.Fatalf("post tool use = %+v, want succeeded for item-1", frame)
+	}
+	if frame.GetToolName() != "Shell" {
+		t.Fatalf("post tool name = %q, want Shell", frame.GetToolName())
+	}
+}
+
 func waitForTurnRouter(t *testing.T, sess *session) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)

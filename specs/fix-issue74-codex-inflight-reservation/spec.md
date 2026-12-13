@@ -1,6 +1,6 @@
 # Feature Specification: Recover Stale Codex Tool Reservations
 
-**Feature Branch**: `200-fix-codex-inflight-reservation`
+**Feature Branch**: `fix-issue74-codex-inflight-reservation`
 
 **Created**: 2026-12-13
 
