@@ -3112,6 +3112,15 @@ worker "w1" {
 	require.NoError(t, err)
 	assert.True(t, conflicting.StaleEpoch,
 		"the optimistic epoch remains fenced while its reset is still pending")
+	ahead, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID:    h.runID,
+		NodeAddr: "worker.w1",
+		Epoch:    3,
+		Status:   node.StatusFailed,
+	})
+	require.NoError(t, err)
+	assert.True(t, ahead.StaleEpoch,
+		"all independent advances remain fenced until the pending reset is checkpointed")
 	staleBranch := git.WorkBranchName(h.runID, "worker.w1")
 	registered, err := h.runActor.RegisterManagedBranch(h.ctx, &run.RegisterManagedBranchReq{
 		RunID:    h.runID,
