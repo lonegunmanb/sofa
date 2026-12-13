@@ -21,4 +21,4 @@ Each recovery invocation:
 
 ## Node Reset Fencing
 
-`ResetForRerun` accepts an optional expected epoch. When the NodeActor is already at or beyond that epoch, it returns the current epoch and pending status without resetting again. Calls that omit the expected epoch retain the prior unconditional reset behavior.
+`ResetForRerun` accepts an optional monotonic rerun sequence. When the NodeActor has already applied that sequence or a newer one, it returns the current state without resetting again. Calls that omit the sequence retain the prior unconditional reset behavior.

@@ -14,9 +14,9 @@
 
 ## Reset idempotency
 
-- Decision: Add an optional expected epoch fence to ResetForRerun.
-- Rationale: A crash can occur after a NodeActor commits a reset but before RunActor checkpoints the response. Replaying without a fence would increment the node epoch twice.
-- Alternatives considered: accepting duplicate increments was rejected because epoch inflation changes dispatch fencing and violates exact recovery semantics.
+- Decision: Add an optional monotonic rerun sequence fence to ResetForRerun.
+- Rationale: A crash can occur after a NodeActor commits a reset but before RunActor checkpoints the response. Replaying the same sequence without a fence would increment the node epoch twice, while an older delayed sequence must not reset a node after a newer acceptance.
+- Alternatives considered: an expected post-reset epoch fence was rejected because it can falsely no-op when the RunActor's mirrored epoch is behind the authoritative NodeActor.
 
 ## Cold-activation planning
 

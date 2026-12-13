@@ -13,7 +13,7 @@
 ## Phase 2: Foundational
 
 - [ ] T002 Add pending rerun cascade/action types to persisted state in `/home/runner/work/sofa/sofa/nib/actor/run/run_actor.go`, constrained by `data-model.md` → `Pending Rerun Cascade` and `Pending Rerun Action`
-- [ ] T003 Add expected-epoch fencing fields to reset input in `/home/runner/work/sofa/sofa/nib/actor/node/types.go`, constrained by `data-model.md` → `Pending Node Reset.expected post-reset epoch`
+- [ ] T003 Add rerun-sequence fencing fields to reset input in `/home/runner/work/sofa/sofa/nib/actor/node/types.go`, constrained by `data-model.md` → `Pending Node Reset.accepted monotonic rerun sequence`
 
 ## Phase 3: User Story 1 - Non-blocking acceptance (Priority: P1)
 
@@ -42,13 +42,13 @@
 
 - [ ] T009 [P] [US2] Add a cold-reconstruction pending-rerun recovery test in `/home/runner/work/sofa/sofa/internal/actor/run/run_actor_test.go`
 - [ ] T010 [P] [US2] Add a failed-reset retry and completed-reset checkpoint test in `/home/runner/work/sofa/sofa/internal/actor/run/run_actor_test.go`
-- [ ] T011 [P] [US2] Add ResetForRerun expected-epoch idempotency and legacy compatibility tests in `/home/runner/work/sofa/sofa/internal/actor/node/node_test.go`
+- [ ] T011 [P] [US2] Add ResetForRerun sequence idempotency and legacy compatibility tests in `/home/runner/work/sofa/sofa/internal/actor/node/node_test.go`
 
 ### Implementation
 
 - [ ] T012 [US2] Consume pending merge cancellations and node resets at the start of Reconcile in `/home/runner/work/sofa/sofa/nib/actor/run/run_actor.go`, applying `data-model.md` → `Pending Merge Cancellation` and `Pending Node Reset`
 - [ ] T013 [US2] Persist successful action removal after every response and schedule retries for failures in `/home/runner/work/sofa/sofa/nib/actor/run/run_actor.go`
-- [ ] T014 [US2] Fence ResetForRerun with expected epoch and return a no-op current state for replay in `/home/runner/work/sofa/sofa/nib/actor/node/actor.go`
+- [ ] T014 [US2] Fence ResetForRerun with rerun sequence and return a no-op current state for replay in `/home/runner/work/sofa/sofa/nib/actor/node/actor.go`
 - [ ] T015 [US2] Preserve target-only reset intent and clear after-step mirrors on completed action replay in `/home/runner/work/sofa/sofa/nib/actor/run/run_actor.go`
 
 ## Phase 5: User Story 3 - Validation and safety parity (Priority: P2)

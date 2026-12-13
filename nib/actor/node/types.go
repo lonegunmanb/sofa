@@ -606,6 +606,9 @@ type ResetForRerunReq struct {
 	ClearBaseSHA       bool   `json:"clear_base_sha,omitempty"`
 	ClearInterjections bool   `json:"clear_interjections,omitempty"`
 	Reason             string `json:"reason,omitempty"`
+	// RerunSequence fences recovery retries after the RunActor has already committed a reset.
+	// Zero preserves the legacy unconditional reset contract for direct callers.
+	RerunSequence uint64 `json:"rerun_sequence,omitempty"`
 	// ClearConversation archives the persisted board conversation and zeroes the unreplied counter
 	// before the rerun divider is appended. Cascaded sibling resets must never set it.
 	ClearConversation bool `json:"clear_conversation,omitempty"`
