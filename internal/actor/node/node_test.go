@@ -49,10 +49,11 @@ const (
 )
 
 type memoryStateManager struct {
-	mu        sync.Mutex
-	persisted map[string][]byte
-	staged    map[string]stagedEntry
-	saveCount int
+	mu         sync.Mutex
+	persisted  map[string][]byte
+	staged     map[string]stagedEntry
+	saveCount  int
+	failSaveAt int
 	// failReads makes every read fail, so the outbox retry path can be exercised under a
 	// transient state-store error.
 	failReads bool
@@ -151,6 +152,11 @@ func (m *memoryStateManager) Contains(_ context.Context, stateName string) (bool
 func (m *memoryStateManager) Save(_ context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.saveCount++
+	if m.failSaveAt != 0 && m.saveCount == m.failSaveAt {
+		m.failSaveAt = 0
+		return errors.New("transient state save failure")
+	}
 	for k, entry := range m.staged {
 		if entry.remove {
 			delete(m.persisted, k)
@@ -159,7 +165,6 @@ func (m *memoryStateManager) Save(_ context.Context) error {
 		}
 	}
 	m.staged = make(map[string]stagedEntry)
-	m.saveCount++
 	return nil
 }
 
@@ -1482,8 +1487,28 @@ func TestNodeActor_ResetForRerunRetainsFailedLeaseRelease(t *testing.T) {
 		errors.New("registry unavailable"),
 		errors.New("registry unavailable"),
 		errors.New("registry unavailable"),
+		errors.New("registry unavailable"),
+		errors.New("registry unavailable"),
+		errors.New("registry unavailable"),
 	}
 	rig.slots.mu.Unlock()
+	rig.sm.mu.Lock()
+	rig.sm.failSaveAt = rig.sm.saveCount + 2
+	rig.sm.mu.Unlock()
+
+	_, err = rig.actor.ResetForRerun(context.Background(), &node.ResetForRerunReq{
+		Reason:        "operator rerun",
+		RerunSequence: 4,
+	})
+	require.Error(t, err, "an undurable release fallback must leave cleanup retryable")
+
+	rig.sm.mu.Lock()
+	committedRaw := append([]byte(nil), rig.sm.persisted["node_actor_v1"]...)
+	rig.sm.mu.Unlock()
+	var committed map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(committedRaw, &committed))
+	assert.Contains(t, committed, "pending_rerun_cleanup",
+		"the reset cleanup marker must remain committed when retaining the lease key fails")
 
 	resp, err := rig.actor.ResetForRerun(context.Background(), &node.ResetForRerunReq{
 		Reason:        "operator rerun",
@@ -1493,7 +1518,16 @@ func TestNodeActor_ResetForRerunRetainsFailedLeaseRelease(t *testing.T) {
 	require.NotNil(t, resp)
 	state := readCommittedNodeState(t, rig)
 	assert.NotEmpty(t, state.PendingReleaseKeys,
-		"failed lease release must remain durable before the cleanup marker is discarded")
+		"the retry must durably retain a lease release that the registry still rejects")
+	rig.slots.mu.Lock()
+	assert.Len(t, rig.slots.releaseCalls, 6, "the retry must replay all three release attempts")
+	rig.slots.mu.Unlock()
+	rig.sm.mu.Lock()
+	finalRaw := append([]byte(nil), rig.sm.persisted["node_actor_v1"]...)
+	rig.sm.mu.Unlock()
+	committed = map[string]json.RawMessage{}
+	require.NoError(t, json.Unmarshal(finalRaw, &committed))
+	assert.NotContains(t, committed, "pending_rerun_cleanup")
 }
 
 func TestNodeActor_AdvanceForReworkExpectedEpochBehindCurrentIsNoOp(t *testing.T) {
