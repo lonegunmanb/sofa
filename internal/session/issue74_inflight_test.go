@@ -64,3 +64,49 @@ func TestIssue74DuplicatePreToolUseDoesNotReserveQuotaTwice(t *testing.T) {
 	assert.Equal(t, 2, remaining)
 	assert.Equal(t, 0, gates.ActiveToolCalls())
 }
+
+// TestIssue74EventFallbackThenFailedPostRollsBackQuota pins the PR #75
+// second-round finding: a TOOL_EXECUTION_COMPLETE event (ErrorMessage == "")
+// releases the reservation as a guessed success first, then the definitive
+// PostToolUse(Succeeded=false) arrives. The quota must still roll back exactly
+// once even though the reservation is already gone.
+func TestIssue74EventFallbackThenFailedPostRollsBackQuota(t *testing.T) {
+	ctx := context.Background()
+	quota, err := session.NewQuotaTracker(map[string]int{"bash": 1})
+	require.NoError(t, err)
+	gates := session.NewGateController(session.GateControllerConfig{Quota: quota})
+
+	pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{ToolCallID: "call-x", ToolName: "bash"})
+	require.NoError(t, err)
+	require.True(t, pre.Allow)
+	remaining, _ := quota.Remaining("bash")
+	assert.Equal(t, 0, remaining)
+
+	// Event fallback guesses success and releases the reservation.
+	require.NoError(t, gates.PostToolUse(ctx, runtime.PostToolUseInput{
+		ToolCallID: "call-x",
+		ToolName:   "bash",
+		Succeeded:  true,
+	}))
+	assert.Equal(t, 0, gates.ActiveToolCalls())
+	remaining, _ = quota.Remaining("bash")
+	assert.Equal(t, 0, remaining, "success consumes quota, no rollback yet")
+
+	// The definitive failed post arrives after the reservation is gone.
+	require.NoError(t, gates.PostToolUse(ctx, runtime.PostToolUseInput{
+		ToolCallID: "call-x",
+		ToolName:   "bash",
+		Succeeded:  false,
+	}))
+	remaining, _ = quota.Remaining("bash")
+	assert.Equal(t, 1, remaining, "failed definitive outcome must roll back quota once")
+
+	// A further duplicate failure must not roll back a second time.
+	require.NoError(t, gates.PostToolUse(ctx, runtime.PostToolUseInput{
+		ToolCallID: "call-x",
+		ToolName:   "bash",
+		Succeeded:  false,
+	}))
+	remaining, _ = quota.Remaining("bash")
+	assert.Equal(t, 1, remaining, "quota must not over-roll back")
+}

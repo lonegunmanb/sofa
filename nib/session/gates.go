@@ -134,6 +134,11 @@ type GateController struct {
 
 	inFlightNonHost map[string]nonHostReservation
 	anonByTool      map[string]int
+	// fallbackQuota tracks call IDs released this turn by the event fallback
+	// that had reserved quota. When the definitive PostToolUse(Succeeded=false)
+	// arrives afterwards (the reservation is already gone), the quota rollback
+	// is still applied exactly once.
+	fallbackQuotaByCall map[string]string
 }
 
 // NewGateController constructs a GateController with closed idle barrier and initialized activity timestamp.
@@ -177,6 +182,7 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		pauseRequested:         cfg.PauseRequested,
 		inFlightNonHost:        make(map[string]nonHostReservation),
 		anonByTool:             make(map[string]int),
+		fallbackQuotaByCall:    make(map[string]string),
 	}
 }
 
@@ -336,6 +342,9 @@ func (g *GateController) cleanupNonHostLocked(rollbackQuota bool) {
 	}
 	if len(g.anonByTool) > 0 {
 		clear(g.anonByTool)
+	}
+	if len(g.fallbackQuotaByCall) > 0 {
+		clear(g.fallbackQuotaByCall)
 	}
 }
 
@@ -702,6 +711,21 @@ func (g *GateController) PostToolUse(_ context.Context, input runtime.PostToolUs
 		res, found = g.inFlightNonHost[key]
 		if found {
 			delete(g.inFlightNonHost, key)
+			if res.quotaReserved {
+				// Remember the reservation so a later definitive
+				// PostToolUse(Succeeded=false) for the same call still rolls
+				// back quota even though the reservation is already released
+				// (e.g. an event fallback already reported it as succeeded).
+				g.fallbackQuotaByCall[key] = res.toolName
+			}
+		} else if fallbackTool, pending := g.fallbackQuotaByCall[key]; pending {
+			// The reservation was already released (event fallback), but the
+			// definitive outcome now reports failure: roll the quota back once.
+			delete(g.fallbackQuotaByCall, key)
+			if !input.Succeeded && g.quota != nil {
+				g.quota.Rollback(fallbackTool)
+			}
+			return nil
 		}
 	} else if cnt := g.anonByTool[input.ToolName]; cnt > 0 {
 		found = true

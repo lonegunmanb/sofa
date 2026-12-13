@@ -35,9 +35,9 @@ failed post-use frame and no frame is emitted for denied calls.
   `plugins/sofa-harness-codex/internal/server/server_test.go`.
 - [x] T007 [US2] Track approved Codex call IDs and terminal observations in
   `plugins/sofa-harness-codex/internal/server/server.go`.
-- [x] T008 [US2] Configure and handle `PostToolUseFailure` in
-  `plugins/sofa-harness-codex/internal/bridge/hook.go` and
-  `plugins/sofa-harness-codex/internal/server/config.go`.
+- [x] T008 [US2] Handle the defensive `PostToolUseFailure` payload in
+  `plugins/sofa-harness-codex/internal/bridge/hook.go` (config declaration was dropped because the
+  bundled Codex 0.174.0 binary does not implement that hook).
 - [x] T009 [US2] Synthesize failed post-use notifications for unresolved approved calls before
   returning a turn result in `plugins/sofa-harness-codex/internal/server/server.go`.
 
