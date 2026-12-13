@@ -211,6 +211,7 @@ type fakeSlotManager struct {
 	claimResponses []registry.ClaimSlotResp
 	claimCalls     []registry.ClaimSlotReq
 	releaseCalls   []registry.ReleaseSlotReq
+	releaseErrs    []error
 	suspectCalls   []registry.ReportSuspectReq
 	nextLeaseSeq   int
 	// claimHook runs after a claim has been recorded and before the response is returned, outside
@@ -247,6 +248,11 @@ func (f *fakeSlotManager) ReleaseSlot(_ context.Context, req *registry.ReleaseSl
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.releaseCalls = append(f.releaseCalls, *req)
+	if len(f.releaseErrs) > 0 {
+		err := f.releaseErrs[0]
+		f.releaseErrs = f.releaseErrs[1:]
+		return nil, err
+	}
 	return &registry.ReleaseSlotResp{Released: true}, nil
 }
 
@@ -1466,6 +1472,30 @@ func TestNodeActor_ResetForRerunSequenceIsIdempotent(t *testing.T) {
 	assert.Len(t, rig.workers.abortCalls, 1, "best-effort abort failure is not retried indefinitely")
 }
 
+func TestNodeActor_ResetForRerunRetainsFailedLeaseRelease(t *testing.T) {
+	t.Parallel()
+	rig := newTestRig(t, "run-reset-release-retry", "worker.w1")
+	_, err := rig.actor.StartOrResume(context.Background(), baseStartReq("run-reset-release-retry", "worker.w1"))
+	require.NoError(t, err)
+	rig.slots.mu.Lock()
+	rig.slots.releaseErrs = []error{
+		errors.New("registry unavailable"),
+		errors.New("registry unavailable"),
+		errors.New("registry unavailable"),
+	}
+	rig.slots.mu.Unlock()
+
+	resp, err := rig.actor.ResetForRerun(context.Background(), &node.ResetForRerunReq{
+		Reason:        "operator rerun",
+		RerunSequence: 4,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	state := readCommittedNodeState(t, rig)
+	assert.NotEmpty(t, state.PendingReleaseKeys,
+		"failed lease release must remain durable before the cleanup marker is discarded")
+}
+
 func TestNodeActor_AdvanceForReworkExpectedEpochBehindCurrentIsNoOp(t *testing.T) {
 	ctx := context.Background()
 	runID := "run-rework-ahead"
@@ -1804,6 +1834,7 @@ type committedNodeState struct {
 	QCLedgerSnapshot     []byte                        `json:"qc_ledger_snapshot,omitempty"`
 	PendingInterjections []session.HumanInterjection   `json:"pending_interjections,omitempty"`
 	PendingEventAcks     []node.NodeEventNotification  `json:"pending_event_acks,omitempty"`
+	PendingReleaseKeys   []string                      `json:"pending_release_keys,omitempty"`
 }
 
 // readCommittedNodeState decodes one snapshot of the committed (not staged) node_actor_v1 JSON, so
