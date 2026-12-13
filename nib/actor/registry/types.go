@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	"github.com/lonegunmanb/sofa/nib/model"
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 )
 
@@ -149,19 +149,19 @@ type ProcessRecord struct {
 
 // SlotLease tracks an allocated execution slot leased to a NodeActor or MergeActor.
 type SlotLease struct {
-	LeaseID          string                        `json:"lease_id"`
-	LeaseKey         string                        `json:"lease_key"`
-	ProcessID        string                        `json:"process_id"`
-	AppID            string                        `json:"app_id"`
-	OwnerActorType   string                        `json:"owner_actor_type"`
-	OwnerActorID     string                        `json:"owner_actor_id"`
-	RunID            string                        `json:"run_id,omitempty"`
-	NodeAddr         string                        `json:"node_addr,omitempty"`
-	MilliCPU         int64                         `json:"milli_cpu,omitempty"`
-	MemoryBytes      uint64                        `json:"memory_bytes,omitempty"`
-	DeviceIDs        []string                      `json:"device_ids,omitempty"`
-	AllocatedDevices []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
-	AcquiredAt       time.Time                     `json:"acquired_at"`
+	LeaseID          string                  `json:"lease_id"`
+	LeaseKey         string                  `json:"lease_key"`
+	ProcessID        string                  `json:"process_id"`
+	AppID            string                  `json:"app_id"`
+	OwnerActorType   string                  `json:"owner_actor_type"`
+	OwnerActorID     string                  `json:"owner_actor_id"`
+	RunID            string                  `json:"run_id,omitempty"`
+	NodeAddr         string                  `json:"node_addr,omitempty"`
+	MilliCPU         int64                   `json:"milli_cpu,omitempty"`
+	MemoryBytes      uint64                  `json:"memory_bytes,omitempty"`
+	DeviceIDs        []string                `json:"device_ids,omitempty"`
+	AllocatedDevices []model.AllocatedDevice `json:"allocated_devices,omitempty"`
+	AcquiredAt       time.Time               `json:"acquired_at"`
 }
 
 // WorkerDeadNotification is sent to each affected lease owner's OnWorkerDead Actor method.
@@ -321,22 +321,22 @@ type ClaimSlotReq struct {
 // ClaimSlotResp describes whether a slot was granted and which worker owns it. When no
 // worker fits, Pending is true and the response carries the rejection funnel plus retry hint.
 type ClaimSlotResp struct {
-	Granted          bool                          `json:"granted"`
-	LeaseID          string                        `json:"lease_id,omitempty"`
-	LeaseKey         string                        `json:"lease_key,omitempty"`
-	ProcessID        string                        `json:"process_id,omitempty"`
-	AppID            string                        `json:"app_id,omitempty"`
-	RunID            string                        `json:"run_id,omitempty"`
-	NodeAddr         string                        `json:"node_addr,omitempty"`
-	MilliCPU         int64                         `json:"milli_cpu,omitempty"`
-	MemoryBytes      uint64                        `json:"memory_bytes,omitempty"`
-	DeviceIDs        []string                      `json:"device_ids,omitempty"`
-	AllocatedDevices []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
-	Reason           string                        `json:"reason,omitempty"`
-	Pending          bool                          `json:"pending,omitempty"`
-	RetryAfter       time.Duration                 `json:"retry_after,omitempty"`
-	Rejections       PlacementRejections           `json:"rejections,omitempty"`
-	PendingQueueLen  int                           `json:"pending_queue_len,omitempty"`
+	Granted          bool                    `json:"granted"`
+	LeaseID          string                  `json:"lease_id,omitempty"`
+	LeaseKey         string                  `json:"lease_key,omitempty"`
+	ProcessID        string                  `json:"process_id,omitempty"`
+	AppID            string                  `json:"app_id,omitempty"`
+	RunID            string                  `json:"run_id,omitempty"`
+	NodeAddr         string                  `json:"node_addr,omitempty"`
+	MilliCPU         int64                   `json:"milli_cpu,omitempty"`
+	MemoryBytes      uint64                  `json:"memory_bytes,omitempty"`
+	DeviceIDs        []string                `json:"device_ids,omitempty"`
+	AllocatedDevices []model.AllocatedDevice `json:"allocated_devices,omitempty"`
+	Reason           string                  `json:"reason,omitempty"`
+	Pending          bool                    `json:"pending,omitempty"`
+	RetryAfter       time.Duration           `json:"retry_after,omitempty"`
+	Rejections       PlacementRejections     `json:"rejections,omitempty"`
+	PendingQueueLen  int                     `json:"pending_queue_len,omitempty"`
 }
 
 // PlacementRejections counts, per candidate worker, the FIRST failing placement dimension.

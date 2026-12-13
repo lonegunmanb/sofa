@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	"io"
 	"os"
 	"os/exec"
@@ -17,7 +16,9 @@ import (
 	"strings"
 	"time"
 
-	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
+
+	"github.com/lonegunmanb/sofa/nib/model"
 )
 
 // hostEnvStripKeys are the exact, case-insensitive environment keys removed before launching a
@@ -106,7 +107,7 @@ type HostEngine struct {
 	// allocatedDevices/deviceScoped carry the lease this engine executes under (see
 	// WithAllocatedDevices). They stay unexported so a scoped engine is only ever produced through
 	// the builder, which keeps value clones made by callers scoped too.
-	allocatedDevices []sandboxspec.AllocatedDevice
+	allocatedDevices []model.AllocatedDevice
 	deviceScoped     bool
 	DefaultTimeout   time.Duration
 }
@@ -116,12 +117,12 @@ type HostEngine struct {
 // leased), applied after both base-env sanitisation and the caller's env map, so neither an
 // inherited parent value nor a tool env_ref can widen or hide the device set. An unscoped engine
 // leaves the device view to its caller (the runner overlays host tool exec via WithHostDeviceEnv).
-func (e *HostEngine) WithAllocatedDevices(devices []sandboxspec.AllocatedDevice) *HostEngine {
+func (e *HostEngine) WithAllocatedDevices(devices []model.AllocatedDevice) *HostEngine {
 	if e == nil {
 		return nil
 	}
 	clone := *e
-	clone.allocatedDevices = append([]sandboxspec.AllocatedDevice(nil), devices...)
+	clone.allocatedDevices = append([]model.AllocatedDevice(nil), devices...)
 	clone.deviceScoped = true
 	return &clone
 }
@@ -312,7 +313,7 @@ func mergeHostEnv(base []string, overlay map[string]string) []string {
 // zero cards instead of every card on the machine (an absent CUDA_VISIBLE_DEVICES means "all").
 // Apple GPUs and any other vendor/type contribute no ids. Non-Linux hosts return nil so their
 // environment is untouched.
-func HostDeviceEnv(devices []sandboxspec.AllocatedDevice, hostOS string) map[string]string {
+func HostDeviceEnv(devices []model.AllocatedDevice, hostOS string) map[string]string {
 	if hostOS != "linux" {
 		return nil
 	}
@@ -329,7 +330,7 @@ func HostDeviceEnv(devices []sandboxspec.AllocatedDevice, hostOS string) map[str
 // WithHostDeviceEnv returns base with its inherited CUDA_VISIBLE_DEVICES replaced (never
 // duplicated) by HostDeviceEnv's derivation. The comparison is case-insensitive so a lowercase
 // parent entry cannot survive next to the injected one and leak the host GPU set.
-func WithHostDeviceEnv(base []string, devices []sandboxspec.AllocatedDevice, hostOS string) []string {
+func WithHostDeviceEnv(base []string, devices []model.AllocatedDevice, hostOS string) []string {
 	return mergeHostEnv(base, HostDeviceEnv(devices, hostOS))
 }
 

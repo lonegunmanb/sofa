@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	"io"
 	"net"
 	"os"
@@ -16,7 +15,10 @@ import (
 	"strconv"
 	"strings"
 
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
+
 	"github.com/lonegunmanb/sofa/nib/harness/installer"
+	"github.com/lonegunmanb/sofa/nib/model"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
@@ -131,7 +133,7 @@ type SessionMountLayout struct {
 	Env                  []string
 	// AllocatedDevices are the concrete devices leased to this execution. Empty preserves the
 	// unconstrained behaviour; each NVIDIA GPU becomes one CDI --device flag.
-	AllocatedDevices []sandboxspec.AllocatedDevice
+	AllocatedDevices []model.AllocatedDevice
 	// RoleMounts are additional non-role-scoped bind mounts rendered after the single-role
 	// system mounts and before the workspace mounts. The shared node container uses them to
 	// carry both the work and the qc harness/skills/tools/session-store trees at once.
@@ -170,7 +172,7 @@ type NodeContainerSpec struct {
 	PublishPluginPort    bool
 	Entrypoint           string
 	NestingStorageVolume string
-	AllocatedDevices     []sandboxspec.AllocatedDevice
+	AllocatedDevices     []model.AllocatedDevice
 	// The Expert1*/Expert2* fields describe the optional duo_review arbitration roles. Every field
 	// is optional: when all of them are empty the container argv is unchanged.
 	Expert1HarnessDir      string
@@ -220,7 +222,7 @@ type GatekeeperRunSpec struct {
 	ExistingContainerName string
 	// AllocatedDevices drives both the container CDI flags and the host CUDA_VISIBLE_DEVICES
 	// overlay, so a gatekeeper can never see a card the worker was not leased.
-	AllocatedDevices []sandboxspec.AllocatedDevice
+	AllocatedDevices []model.AllocatedDevice
 	// Results, when non-nil, receives one entry per gatekeeper that passed, carrying its trailing
 	// output. It is a pointer so the frozen RunGatekeepers signature stays unchanged.
 	Results *[]GatekeeperRunResult
@@ -890,7 +892,7 @@ var cdiDeviceIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]+$`)
 // allocation order. Apple GPUs (unified memory, no CDI vendor spec) and any other vendor/type are
 // skipped: emitting a flag for them would make the container fail to start. An id that does not
 // match cdiDeviceIDPattern aborts the whole arg list rather than silently widening the GPU view.
-func deviceRunArgs(devices []sandboxspec.AllocatedDevice) ([]string, error) {
+func deviceRunArgs(devices []model.AllocatedDevice) ([]string, error) {
 	if len(devices) == 0 {
 		return nil, nil
 	}

@@ -11,7 +11,7 @@ import (
 	"github.com/google/uuid"
 	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/devicehealth"
-	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	"github.com/lonegunmanb/sofa/nib/model"
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	corespec "github.com/lonegunmanb/sofa/nib/spec"
 )
@@ -819,22 +819,22 @@ func leaseResponse(lease regtypes.SlotLease) *regtypes.ClaimSlotResp {
 	}
 }
 
-func allocatedDevicesForLease(groups []wontonsched.NodeDeviceGroup, deviceIDs []string) []sandboxspec.AllocatedDevice {
+func allocatedDevicesForLease(groups []wontonsched.NodeDeviceGroup, deviceIDs []string) []model.AllocatedDevice {
 	if len(deviceIDs) == 0 {
 		return nil
 	}
-	byID := make(map[string]sandboxspec.AllocatedDevice, len(deviceIDs))
+	byID := make(map[string]model.AllocatedDevice, len(deviceIDs))
 	for _, g := range groups {
 		for _, inst := range g.Instances {
-			byID[inst.ID] = sandboxspec.AllocatedDevice{Vendor: g.Vendor, Type: g.Type, ID: inst.ID}
+			byID[inst.ID] = model.AllocatedDevice{Vendor: g.Vendor, Type: g.Type, ID: inst.ID}
 		}
 	}
-	out := make([]sandboxspec.AllocatedDevice, 0, len(deviceIDs))
+	out := make([]model.AllocatedDevice, 0, len(deviceIDs))
 	for _, id := range deviceIDs {
 		if dev, ok := byID[id]; ok {
 			out = append(out, dev)
 		} else {
-			out = append(out, sandboxspec.AllocatedDevice{ID: id})
+			out = append(out, model.AllocatedDevice{ID: id})
 		}
 	}
 	return out
