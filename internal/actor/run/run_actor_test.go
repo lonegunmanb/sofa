@@ -3103,9 +3103,42 @@ worker "w1" {
 	require.NoError(t, err)
 	assert.True(t, stale.StaleEpoch, "pending recovery fences events from the pre-reset epoch")
 	assert.Equal(t, run.RunStatusRunning, afterChainState(t, h).Status)
+	conflicting, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID:    h.runID,
+		NodeAddr: "worker.w1",
+		Epoch:    2,
+		Status:   node.StatusFailed,
+	})
+	require.NoError(t, err)
+	assert.True(t, conflicting.StaleEpoch,
+		"the optimistic epoch remains fenced while its reset is still pending")
+	staleBranch := git.WorkBranchName(h.runID, "worker.w1")
+	registered, err := h.runActor.RegisterManagedBranch(h.ctx, &run.RegisterManagedBranchReq{
+		RunID:    h.runID,
+		NodeAddr: "worker.w1",
+		Epoch:    2,
+		RepoURL:  "https://github.com/example/sofa.git",
+		Branch:   staleBranch,
+		BaseSHA:  shaW1,
+		Kind:     git.KindWorkBranch,
+	})
+	require.NoError(t, err)
+	require.True(t, registered.OK, "stale branch outbox delivery must be acknowledged")
+	state, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	assert.NotContains(t, loMapKeysByBranch(state.Ledger.Entries), staleBranch,
+		"the optimistic epoch must not contribute a branch before ResetForRerun")
 	wakes := pub.wakeSnapshot()
 	require.NotEmpty(t, wakes, "the durable cascade must be handed to a follow-up Reconcile turn")
 	assert.Equal(t, "Reconcile", wakes[len(wakes)-1].TargetMethod)
+}
+
+func loMapKeysByBranch(entries []git.BranchEntry) []string {
+	out := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		out = append(out, entry.Branch)
+	}
+	return out
 }
 
 func TestRunActor_RerunNodeColdActivationRecoversDurableReset(t *testing.T) {
