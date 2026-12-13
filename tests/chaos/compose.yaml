@@ -1,0 +1,230 @@
+# Stage 13 Slice 194 chaos topology.
+#
+# Physical isolation: cp-node, worker-1 and worker-2 live on three separate
+# bridge networks (cp_net / w1_net / w2_net). Toxiproxy is the ONLY container
+# attached to all three, so every cross-plane byte (registry heartbeat, reverse
+# service-invocation ping, actor placement, S3 presign traffic) must traverse it.
+#
+# Every node launches its own external daprd with an explicit
+# --dapr-internal-grpc-listen-address=0.0.0.0 and a distinct
+# --dapr-internal-grpc-port; sidecar network-mode overrides are never used so the
+# same file runs on Docker and Podman.
+#
+# SOFA_CHAOS_IMAGE must contain both `daprd` and the `sofa` binary. The worker
+# image additionally must NOT ship docker/podman CLIs so a pure host node skips
+# the NVIDIA CDI gate and uses the read-only nvidia-smi stub instead.
+name: sofa-chaos
+
+networks:
+  cp_net:
+    driver: bridge
+  w1_net:
+    driver: bridge
+  w2_net:
+    driver: bridge
+
+volumes:
+  vgw_data:
+  redis_data:
+  consul_data:
+  cp_state:
+  w1_state:
+  w2_state:
+
+services:
+  redis:
+    image: ${SOFA_CHAOS_REDIS_IMAGE:-redis:7-alpine}
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    networks:
+      - cp_net
+
+  consul:
+    image: ${SOFA_CHAOS_CONSUL_IMAGE:-hashicorp/consul:1.20}
+    command: ["agent", "-dev", "-client", "0.0.0.0", "-bind", "0.0.0.0"]
+    volumes:
+      - consul_data:/consul/data
+    networks:
+      - cp_net
+
+  dapr-placement:
+    image: ${SOFA_CHAOS_DAPR_IMAGE:-daprio/dapr:1.15.0}
+    command: ["/placement", "-port", "50005"]
+    networks:
+      - cp_net
+
+  versitygw:
+    image: ${SOFA_CHAOS_VERSITYGW_IMAGE:-ghcr.io/versity/versitygw:latest}
+    # POSIX backend with an explicit xattr sidecar directory; the metadata-disabling flag is
+    # forbidden because Sofa stores X-Amz-Meta-Sofa-Sha256 / -Size on objects.
+    command: ["--sidecar", "/data/sidecar"]
+    environment:
+      VGW_BACKEND: posix
+      VGW_PORT: ":7070"
+      VGW_HEALTH: /healthz
+      VGW_REGION: us-east-1
+      ROOT_ACCESS_KEY: ${SOFA_CHAOS_S3_ACCESS_KEY:-chaos-access}
+      ROOT_SECRET_KEY: ${SOFA_CHAOS_S3_SECRET_KEY:-chaos-secret}
+    volumes:
+      - vgw_data:/data
+    networks:
+      - cp_net
+
+  toxiproxy:
+    image: ${SOFA_CHAOS_TOXIPROXY_IMAGE:-ghcr.io/shopify/toxiproxy:2.11.0}
+    command: ["-host", "0.0.0.0", "-config", "/etc/toxiproxy/toxiproxy.json"]
+    volumes:
+      - ./config/toxiproxy/toxiproxy.json:/etc/toxiproxy/toxiproxy.json:ro
+    ports:
+      - "8474:8474"
+      - "17070:17070"
+    networks:
+      cp_net:
+        aliases:
+          - toxiproxy
+      w1_net:
+        aliases:
+          - toxiproxy
+      w2_net:
+        aliases:
+          - toxiproxy
+
+  cp-node:
+    image: ${SOFA_CHAOS_IMAGE:-ghcr.io/lonegunmanb/sofa:chaos-stage13}
+    depends_on:
+      - toxiproxy
+      - redis
+      - consul
+      - dapr-placement
+      - versitygw
+    environment:
+      DAPR_HOST_IP: toxiproxy
+      DAPR_PORT: "15000"
+      DAPR_HTTP_PORT: "3500"
+      DAPR_GRPC_PORT: "50001"
+      APP_API_TOKEN: ${SOFA_CHAOS_APP_API_TOKEN:-chaos-app-token}
+    ports:
+      - "18080:8080"
+      - "13500:3500"
+    volumes:
+      - ./config/dapr:/config:ro
+      - ./config/dapr/components:/components:ro
+      - cp_state:/var/lib/sofa
+    networks:
+      - cp_net
+    command:
+      - /bin/sh
+      - -c
+      - |
+        daprd \
+          --app-id cp-node \
+          --app-port 8080 \
+          --app-protocol http \
+          --app-token "${APP_API_TOKEN}" \
+          --dapr-http-port 3500 \
+          --dapr-grpc-port 50001 \
+          --dapr-listen-addresses 0.0.0.0 \
+          --dapr-internal-grpc-listen-address 0.0.0.0 \
+          --dapr-internal-grpc-port 15000 \
+          --placement-host-address toxiproxy:15005 \
+          --components-path /components \
+          --config /config/config.yaml &
+        exec /usr/local/bin/sofa server \
+          --listen 0.0.0.0:8080 \
+          --state-dir /var/lib/sofa \
+          --dapr-grpc-port 50001 \
+          --api-token chaos-api-token \
+          --app-api-token "${APP_API_TOKEN}" \
+          --s3-endpoint http://toxiproxy:17070 \
+          --s3-force-path-style \
+          --s3-bucket sofa-chaos \
+          --s3-region us-east-1
+
+  worker-1:
+    image: ${SOFA_CHAOS_IMAGE:-ghcr.io/lonegunmanb/sofa:chaos-stage13}
+    depends_on:
+      - toxiproxy
+      - cp-node
+    environment:
+      DAPR_HOST_IP: toxiproxy
+      DAPR_PORT: "15001"
+      DAPR_HTTP_PORT: "3500"
+      DAPR_GRPC_PORT: "50001"
+      APP_API_TOKEN: ${SOFA_CHAOS_APP_API_TOKEN:-chaos-app-token}
+      SOFA_WORKER_CONTINUOUS_COMPUTE: "1"
+    volumes:
+      - ./config/dapr:/config:ro
+      - ./config/dapr/components:/components:ro
+      - ./fixtures/nvidia-smi.sh:/usr/local/bin/nvidia-smi:ro
+      - w1_state:/var/lib/sofa-worker
+    networks:
+      - w1_net
+    command:
+      - /bin/sh
+      - -c
+      - |
+        daprd \
+          --app-id worker-1 \
+          --app-port 8081 \
+          --app-protocol http \
+          --app-token "${APP_API_TOKEN}" \
+          --dapr-http-port 3500 \
+          --dapr-grpc-port 50001 \
+          --dapr-listen-addresses 0.0.0.0 \
+          --dapr-internal-grpc-listen-address 0.0.0.0 \
+          --dapr-internal-grpc-port 15001 \
+          --placement-host-address toxiproxy:15005 \
+          --components-path /components \
+          --config /config/config.yaml &
+        exec /usr/local/bin/sofa worker \
+          --app-id worker-1 \
+          --listen 0.0.0.0:8081 \
+          --dapr-grpc-port 50001 \
+          --state-dir /var/lib/sofa-worker \
+          --max-concurrency 1 \
+          --app-api-token "${APP_API_TOKEN}"
+
+  worker-2:
+    image: ${SOFA_CHAOS_IMAGE:-ghcr.io/lonegunmanb/sofa:chaos-stage13}
+    depends_on:
+      - toxiproxy
+      - cp-node
+    environment:
+      DAPR_HOST_IP: toxiproxy
+      DAPR_PORT: "15002"
+      DAPR_HTTP_PORT: "3500"
+      DAPR_GRPC_PORT: "50001"
+      APP_API_TOKEN: ${SOFA_CHAOS_APP_API_TOKEN:-chaos-app-token}
+      SOFA_WORKER_CONTINUOUS_COMPUTE: "1"
+    volumes:
+      - ./config/dapr:/config:ro
+      - ./config/dapr/components:/components:ro
+      - ./fixtures/nvidia-smi.sh:/usr/local/bin/nvidia-smi:ro
+      - w2_state:/var/lib/sofa-worker
+    networks:
+      - w2_net
+    command:
+      - /bin/sh
+      - -c
+      - |
+        daprd \
+          --app-id worker-2 \
+          --app-port 8081 \
+          --app-protocol http \
+          --app-token "${APP_API_TOKEN}" \
+          --dapr-http-port 3500 \
+          --dapr-grpc-port 50001 \
+          --dapr-listen-addresses 0.0.0.0 \
+          --dapr-internal-grpc-listen-address 0.0.0.0 \
+          --dapr-internal-grpc-port 15002 \
+          --placement-host-address toxiproxy:15005 \
+          --components-path /components \
+          --config /config/config.yaml &
+        exec /usr/local/bin/sofa worker \
+          --app-id worker-2 \
+          --listen 0.0.0.0:8081 \
+          --dapr-grpc-port 50001 \
+          --state-dir /var/lib/sofa-worker \
+          --max-concurrency 1 \
+          --app-api-token "${APP_API_TOKEN}"

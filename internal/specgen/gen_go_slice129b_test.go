@@ -353,7 +353,8 @@ func main() {
 	default:
 		failf("unknown scenario %q", os.Args[1])
 	}
-}`
+}
+`
 
 // dispatchActorIR loads the slice-129b fixture through the real frontend.
 func dispatchActorIR(t testing.TB) *specgen.ActorSpecIR {

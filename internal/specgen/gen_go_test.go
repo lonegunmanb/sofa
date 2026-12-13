@@ -795,7 +795,8 @@ func main() {
 	default:
 		failf("unknown scenario %q", os.Args[1])
 	}
-}`
+}
+`
 
 var generatedBinary string
 

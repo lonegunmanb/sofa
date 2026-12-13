@@ -1,0 +1,17 @@
+# Official Dapr name-resolution component. Cross-subnet peers register with
+# DAPR_HOST_IP=toxiproxy and DAPR_PORT=<per-node internal gRPC port>, so every
+# resolved address is a Toxiproxy listener rather than a direct worker IP.
+apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: consul
+spec:
+  type: nameresolution.consul
+  version: v1
+  metadata:
+    - name: address
+      value: "http://toxiproxy:18500"
+    - name: scheme
+      value: "http"
+    - name: datacenter
+      value: "dc1"
