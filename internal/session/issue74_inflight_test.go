@@ -110,3 +110,51 @@ func TestIssue74EventFallbackThenFailedPostRollsBackQuota(t *testing.T) {
 	remaining, _ = quota.Remaining("bash")
 	assert.Equal(t, 1, remaining, "quota must not over-roll back")
 }
+
+// TestIssue74DuplicateFailedPostToolUseDoesNotOverRollbackQuota pins SC-004:
+// when the first PostToolUse already reports failure (e.g. an error-bearing
+// TOOL_EXECUTION_COMPLETE event) and a duplicate failed PostToolUse follows,
+// quota must roll back only once and never refund quota consumed by prior calls.
+func TestIssue74DuplicateFailedPostToolUseDoesNotOverRollbackQuota(t *testing.T) {
+	ctx := context.Background()
+	quota, err := session.NewQuotaTracker(map[string]int{"bash": 2})
+	require.NoError(t, err)
+	gates := session.NewGateController(session.GateControllerConfig{Quota: quota})
+
+	// Call 1 succeeds and consumes 1 quota (remaining: 2 -> 1).
+	pre1, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{ToolCallID: "call-1", ToolName: "bash"})
+	require.NoError(t, err)
+	require.True(t, pre1.Allow)
+	require.NoError(t, gates.PostToolUse(ctx, runtime.PostToolUseInput{
+		ToolCallID: "call-1",
+		ToolName:   "bash",
+		Succeeded:  true,
+	}))
+	remaining, _ := quota.Remaining("bash")
+	assert.Equal(t, 1, remaining)
+
+	// Call 2 reserves the last quota (remaining: 1 -> 0) and fails twice
+	// (e.g. error event fallback followed by explicit failed PostToolUse).
+	pre2, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{ToolCallID: "call-2", ToolName: "bash"})
+	require.NoError(t, err)
+	require.True(t, pre2.Allow)
+	remaining, _ = quota.Remaining("bash")
+	assert.Equal(t, 0, remaining)
+
+	require.NoError(t, gates.PostToolUse(ctx, runtime.PostToolUseInput{
+		ToolCallID: "call-2",
+		ToolName:   "bash",
+		Succeeded:  false,
+	}))
+	remaining, _ = quota.Remaining("bash")
+	assert.Equal(t, 1, remaining, "first failed post rolls back call-2 quota once")
+
+	require.NoError(t, gates.PostToolUse(ctx, runtime.PostToolUseInput{
+		ToolCallID: "call-2",
+		ToolName:   "bash",
+		Succeeded:  false,
+	}))
+	remaining, _ = quota.Remaining("bash")
+	assert.Equal(t, 1, remaining, "duplicate failed post must not refund call-1 quota")
+	assert.Equal(t, 0, gates.ActiveToolCalls())
+}
