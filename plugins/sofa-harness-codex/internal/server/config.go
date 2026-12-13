@@ -160,7 +160,7 @@ func (c codexConfig) writeProjectAndHooks(b *strings.Builder) {
 	}
 
 	hookCommand := c.hookCommand()
-	for _, event := range []string{"PreToolUse", "PostToolUse", "PostToolUseFailure"} {
+	for _, event := range []string{"PreToolUse", "PostToolUse"} {
 		b.WriteString("\n[[hooks.")
 		b.WriteString(event)
 		b.WriteString("]]\nmatcher = \".*\"\n")
@@ -211,8 +211,8 @@ func (c codexConfig) trustedHookConfig(home string, sessionFlags bool) map[strin
 		}
 		source = filepath.Join(resolvedHome, "config.toml")
 	}
-	states := make(map[string]any, 3)
-	for _, event := range []string{"pre_tool_use", "post_tool_use", "post_tool_use_failure"} {
+	states := make(map[string]any, 2)
+	for _, event := range []string{"pre_tool_use", "post_tool_use"} {
 		states[source+":"+event+":0:0"] = map[string]any{
 			"trusted_hash": hookTrustHash(event, c.hookCommand()),
 		}
@@ -367,7 +367,7 @@ func (c codexConfig) overrideArgs(rogueNames []string) []string {
 	}
 
 	hookCommand := c.hookCommand()
-	for _, event := range []string{"PreToolUse", "PostToolUse", "PostToolUseFailure"} {
+	for _, event := range []string{"PreToolUse", "PostToolUse"} {
 		table := "[{matcher=" + tomlString(".*") +
 			",hooks=[{type=" + tomlString("command") +
 			",command=" + tomlString(hookCommand) +

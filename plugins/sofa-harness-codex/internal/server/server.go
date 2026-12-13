@@ -477,7 +477,7 @@ func (s *Server) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) error {
 	}()
 
 	result := sess.runTurn(stream.Context(), start)
-	sess.closeOutstandingToolCalls()
+	sess.closeOutstandingToolCalls(stream.Context())
 	_ = sess.send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_TurnResult{TurnResult: result}})
 	return nil
 }
@@ -557,11 +557,12 @@ type session struct {
 	// pendingSystemPrompt is prepended to the first turn input of a native fork.
 	pendingSystemPrompt string
 
-	sendMu sync.Mutex
-	stream harnessv1.AgentHarness_RunTurnServer
-	router *turnRouter
-	turnID string
-	seq    int64
+	sendMu  sync.Mutex
+	stream  harnessv1.AgentHarness_RunTurnServer
+	router  *turnRouter
+	turnID  string
+	turnCtx context.Context
+	seq     int64
 
 	notes    chan appserver.Notification
 	turnDone chan appserver.TurnCompleted
@@ -587,6 +588,9 @@ func (s *session) beginTurn(stream harnessv1.AgentHarness_RunTurnServer, router 
 	s.sendMu.Lock()
 	s.stream = stream
 	s.sendMu.Unlock()
+	s.mu().Lock()
+	s.turnCtx = stream.Context()
+	s.mu().Unlock()
 	s.notes = make(chan appserver.Notification, eventBuffer)
 	s.turnDone = make(chan appserver.TurnCompleted, 1)
 	s.turnErrs = make(chan appserver.ErrorNotification, 8)
@@ -615,10 +619,20 @@ func (s *session) endTurn() {
 	s.mu().Lock()
 	s.router = nil
 	s.turnID = ""
+	s.turnCtx = nil
 	s.mu().Unlock()
 }
 
 func (s *session) mu() *sync.Mutex { return &s.stateMu }
+
+func (s *session) turnContext() context.Context {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.turnCtx != nil {
+		return s.turnCtx
+	}
+	return context.Background()
+}
 
 // send writes a frame to the host when a turn is active.
 func (s *session) send(frame *harnessv1.PluginTurnFrame) error {
@@ -924,7 +938,7 @@ func (s *session) handleItemCompleted(item appserver.ThreadItem, toolName string
 	})
 	if s.shouldReportCompletedTool(item.ID, failed) {
 		succeeded := !failed
-		s.afterToolAsync(controlRequest{
+		s.afterToolAsync(s.turnContext(), controlRequest{
 			Op:        opPostToolUse,
 			Tool:      toolName,
 			CallID:    item.ID,
@@ -1134,27 +1148,27 @@ func (s *session) gateTool(ctx context.Context, req controlRequest) controlRespo
 }
 
 // afterTool reports a completed tool execution to the host.
-func (s *session) afterTool(_ context.Context, req controlRequest) controlResponse {
+func (s *session) afterTool(ctx context.Context, req controlRequest) controlResponse {
 	router, waitCh, hookID, ok := s.beginAfterTool(req)
 	if !ok {
 		return controlResponse{OK: true}
 	}
 	defer router.dropAck(hookID)
-	s.waitPostToolAck(router, waitCh)
+	s.waitPostToolAck(ctx, router, waitCh)
 	return controlResponse{OK: true}
 }
 
 // afterToolAsync publishes the PostToolUse frame before returning, but waits
 // for the host acknowledgement in a goroutine so app-server notifications are
 // never held behind a slow host.
-func (s *session) afterToolAsync(req controlRequest) {
+func (s *session) afterToolAsync(ctx context.Context, req controlRequest) {
 	router, waitCh, hookID, ok := s.beginAfterTool(req)
 	if !ok {
 		return
 	}
 	go func() {
 		defer router.dropAck(hookID)
-		s.waitPostToolAck(router, waitCh)
+		s.waitPostToolAck(ctx, router, waitCh)
 	}()
 }
 
@@ -1179,7 +1193,7 @@ func (s *session) beginAfterTool(req controlRequest) (*turnRouter, chan struct{}
 		succeeded = *req.Succeeded
 	}
 	waitCh := router.registerAck(hookID)
-	_ = s.send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_PostToolUse{
+	if err := s.send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_PostToolUse{
 		PostToolUse: &harnessv1.PostToolUseRequest{
 			HookCallId:   hookID,
 			ToolCallId:   req.CallID,
@@ -1187,15 +1201,22 @@ func (s *session) beginAfterTool(req controlRequest) (*turnRouter, chan struct{}
 			Succeeded:    succeeded,
 			ErrorMessage: req.Error,
 		},
-	}})
+	}}); err != nil {
+		router.dropAck(hookID)
+		return nil, nil, "", false
+	}
 	return router, waitCh, hookID, true
 }
 
-func (s *session) waitPostToolAck(router *turnRouter, waitCh chan struct{}) {
+func (s *session) waitPostToolAck(ctx context.Context, router *turnRouter, waitCh chan struct{}) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	select {
 	case <-waitCh:
 	case <-time.After(30 * time.Second):
 	case <-router.closedCh():
+	case <-ctx.Done():
 	}
 }
 
@@ -1243,7 +1264,7 @@ func (s *session) recordGateDecision(callID, toolName string, allowed bool) {
 	s.approvedTools[callID] = toolName
 }
 
-func (s *session) closeOutstandingToolCalls() {
+func (s *session) closeOutstandingToolCalls(ctx context.Context) {
 	s.stateMu.Lock()
 	outstanding := make(map[string]string, len(s.approvedTools))
 	for callID, toolName := range s.approvedTools {
@@ -1261,7 +1282,7 @@ func (s *session) closeOutstandingToolCalls() {
 		if !s.toolCallOutstanding(callID) {
 			continue
 		}
-		s.afterTool(context.Background(), controlRequest{
+		s.afterTool(ctx, controlRequest{
 			Op:        opPostToolUse,
 			Tool:      outstanding[callID],
 			CallID:    callID,
