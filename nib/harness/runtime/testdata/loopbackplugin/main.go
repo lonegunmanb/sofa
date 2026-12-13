@@ -113,6 +113,8 @@ func (s *loopbackServer) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) er
 	switch startReq.Prompt {
 	case "prompt:hooks-and-parallel":
 		return s.runHooksAndParallel(stream, startReq)
+	case "prompt:event-complete-only":
+		return s.runEventCompleteOnly(stream, startReq)
 	case "prompt:block-until-abort":
 		return s.runBlockUntilAbort(stream, startReq, turn)
 	case "prompt:rate-limit":
@@ -195,9 +197,6 @@ func (s *loopbackServer) runSimple(stream harnessv1.AgentHarness_RunTurnServer, 
 }
 
 func (s *loopbackServer) runHooksAndParallel(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest) error {
-	if startReq.Prompt == "prompt:event-complete-only" {
-		return s.runEventCompleteOnly(stream, startReq)
-	}
 	if err := stream.Send(&harnessv1.PluginTurnFrame{
 		Payload: &harnessv1.PluginTurnFrame_Event{
 			Event: &harnessv1.SessionEvent{
@@ -362,10 +361,29 @@ func (s *loopbackServer) runEventCompleteOnly(stream harnessv1.AgentHarness_RunT
 	}); err != nil {
 		return err
 	}
+	if err := stream.Send(&harnessv1.PluginTurnFrame{
+		Payload: &harnessv1.PluginTurnFrame_PostToolUse{
+			PostToolUse: &harnessv1.PostToolUseRequest{
+				HookCallId: "hook-event-only-post",
+				ToolCallId: "tc-event-only",
+				ToolName:   "bash",
+				Succeeded:  true,
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	frame, err = stream.Recv()
+	if err != nil {
+		return err
+	}
+	if frame.GetPostToolUseAck() == nil {
+		return fmt.Errorf("expected PostToolUseAck")
+	}
 	return stream.Send(&harnessv1.PluginTurnFrame{
 		Payload: &harnessv1.PluginTurnFrame_TurnResult{
 			TurnResult: &harnessv1.TurnResult{
-				TurnId:      startReq.TurnId,
+				TurnId:       startReq.TurnId,
 				FinalContent: "event complete",
 			},
 		},

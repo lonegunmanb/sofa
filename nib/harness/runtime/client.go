@@ -330,6 +330,9 @@ type turnRunState struct {
 	sendMu sync.Mutex
 	wg     sync.WaitGroup
 
+	toolCompleteMu sync.Mutex
+	toolCompleted  map[string]bool
+
 	sendErrMu    sync.Mutex
 	firstSendErr error
 }
@@ -403,7 +406,7 @@ func (s *turnRunState) reconcileToolCompletionEvent(event *harnessv1.SessionEven
 		return
 	}
 	callID := strings.TrimSpace(event.GetToolCallId())
-	if callID == "" {
+	if callID == "" || !s.claimToolCompletion(callID) {
 		return
 	}
 	s.wg.Add(1)
@@ -417,6 +420,23 @@ func (s *turnRunState) reconcileToolCompletionEvent(event *harnessv1.SessionEven
 			ErrorMessage: event.GetErrorMessage(),
 		})
 	}()
+}
+
+func (s *turnRunState) claimToolCompletion(callID string) bool {
+	callID = strings.TrimSpace(callID)
+	if callID == "" {
+		return true
+	}
+	s.toolCompleteMu.Lock()
+	defer s.toolCompleteMu.Unlock()
+	if s.toolCompleted == nil {
+		s.toolCompleted = make(map[string]bool)
+	}
+	if s.toolCompleted[callID] {
+		return false
+	}
+	s.toolCompleted[callID] = true
+	return true
 }
 
 func (s *turnRunState) startPreToolUse(req *harnessv1.PreToolUseRequest) {
@@ -449,7 +469,9 @@ func (s *turnRunState) startPostToolUse(req *harnessv1.PostToolUseRequest) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.session.runPostToolUseHook(s.ctx, req)
+		if s.claimToolCompletion(req.GetToolCallId()) {
+			s.session.runPostToolUseHook(s.ctx, req)
+		}
 		err := s.send(&harnessv1.HostTurnFrame{
 			Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
 				PostToolUseAck: &harnessv1.PostToolUseAck{HookCallId: req.GetHookCallId()},

@@ -304,14 +304,17 @@ func TestLocalLoopbackBridgeAllRPCsAndSecurity(t *testing.T) {
 	require.NoError(t, err)
 	mu.Lock()
 	foundEventFallback := false
+	eventFallbackCount := 0
 	for _, input := range postHookInputs {
 		if input.ToolCallID == "tc-event-only" {
 			foundEventFallback = true
+			eventFallbackCount++
 			assert.True(t, input.Succeeded)
 		}
 	}
 	mu.Unlock()
 	assert.True(t, foundEventFallback, "tool_execution_complete must reach the post-tool hook")
+	assert.Equal(t, 1, eventFallbackCount, "event and explicit completion must be reconciled once")
 
 	// 10. RunTurn: Rate-limit error mapped to *HarnessError.
 	_, err = sess.RunTurn(t.Context(), "prompt:rate-limit", nil)

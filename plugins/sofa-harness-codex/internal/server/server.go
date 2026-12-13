@@ -1225,8 +1225,6 @@ func (s *session) shouldReportCompletedTool(callID string, failed bool) bool {
 	if !failed && s.approvedTools[callID] == "" {
 		return false
 	}
-	s.hookPosted[callID] = true
-	delete(s.approvedTools, callID)
 	return true
 }
 
