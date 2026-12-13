@@ -511,7 +511,7 @@ func (r *Runtime[TCtrl, TDom]) ackRetryPeriod() time.Duration {
 	if r.cfg.AckRetryPeriod > 0 {
 		return r.cfg.AckRetryPeriod
 	}
-	return protocol.DefaultOutboxRetryPeriod
+	return OutboxRetryBaseFromEnv()
 }
 
 // registerAckReminder arms the ack timer for the effective actor instance. An

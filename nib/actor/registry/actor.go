@@ -112,22 +112,7 @@ type ProcessRegistryActor struct {
 
 // NewProcessRegistryActor constructs a ProcessRegistryActor with defaults and optional test overrides.
 func NewProcessRegistryActor(opts Options) *ProcessRegistryActor {
-	hb := opts.HeartbeatInterval
-	if hb <= 0 {
-		hb = DefaultHeartbeatInterval
-	}
-	suspect := opts.SuspectTimeout
-	if suspect <= 0 {
-		suspect = DefaultSuspectTimeout
-	}
-	probe := opts.ProbeInterval
-	if probe <= 0 {
-		probe = DefaultProbeInterval
-	}
-	deadThresh := opts.DeadThreshold
-	if deadThresh <= 0 {
-		deadThresh = DefaultDeadThreshold
-	}
+	hb, suspect, probe, deadThresh := resolveLivenessOptions(opts)
 	pingTimeout := opts.PingTimeout
 	if pingTimeout <= 0 {
 		pingTimeout = 2 * time.Second
