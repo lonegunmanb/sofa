@@ -4,10 +4,10 @@
 
 ## Approach
 
-1. Add failing bridge tests for a `PostToolUseFailure` hook and a server test for approved tools left outstanding when a turn completes.
+1. Add a failing bridge test for the defensive `PostToolUseFailure` payload and a server test for approved tools left outstanding when a turn completes.
 2. Add a failing runtime bridge test where a pre-approved call produces only a `tool_execution_complete` event.
-3. Add the smallest Codex lifecycle accounting needed to record approved calls, synthesize missing completion notifications, and configure both normal and failure hooks.
-4. Reconcile tool completion events through the runtime post-use hook before forwarding them to consumers.
+3. Add the smallest Codex lifecycle accounting needed to record approved calls and synthesize missing completion notifications (the bundled Codex 0.174.0 only supports the `PreToolUse`/`PostToolUse` hooks).
+4. Reconcile tool completion events through the runtime post-use hook before forwarding them to consumers, without ever shadowing a real `PostToolUse` outcome (so quota rollback still applies).
 5. Extend the stale-concurrency handoff rejection with deterministic plain-text turn reset guidance.
 6. Run targeted package tests, formatting, vet, the repository quality script, and security checks.
 

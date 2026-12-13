@@ -24,16 +24,20 @@ the only local way to guarantee pairing for already-approved calls.
 **Alternatives considered**: Treating `item/started` as approval would reserve calls that never
 passed the host gate. Tracking by `hook_call_id` would not correlate pre and post events.
 
-## Decision: Add the existing Codex failure hook name
+## Decision: Do not configure a Codex failure hook
 
-`PostToolUseFailure` will share the hook bridge's post-use terminal path and report `succeeded=false`.
-The existing `PostToolUse` success path remains unchanged.
+The bundled Codex 0.174.0 binary only recognizes `PreToolUse` and `PostToolUse`; it has no
+`PostToolUseFailure` hook. The hook bridge retains defensive parsing of a `PostToolUseFailure`
+payload for forward compatibility, but `config.toml`, `overrideArgs`, and `hooks.state` only ever
+declare the two real hooks. Terminal coverage for failed/interrupted calls is instead guaranteed by
+`handleItemCompleted` and the turn-end `closeOutstandingToolCalls` fallback.
 
-**Rationale**: The Claude and Copilot harnesses already support an explicit failure hook, while Codex
-currently only installs the success hook.
+**Rationale**: Writing an unrecognized hook to `config.toml` is silently ignored by Codex 0.174.0 and
+breaks strict-config parsing; the authoritative completion signal already arrives via
+`item/completed` or the turn-end fallback.
 
-**Alternatives considered**: Relying only on item completion leaves the known hook failure path
-unhandled.
+**Alternatives considered**: Declaring `PostToolUseFailure` was rejected because the binary does not
+implement it.
 
 ## Decision: Keep denial recovery guidance in the gate message
 

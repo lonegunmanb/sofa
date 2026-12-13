@@ -405,9 +405,10 @@ func (s *turnRunState) handleFrame(frame *harnessv1.PluginTurnFrame) (TurnSummar
 // TOOL_EXECUTION_COMPLETE event but omit the PostToolUseRequest frame. A real
 // PostToolUseRequest always takes precedence: it is never shadowed by this
 // fallback, so the definitive Succeeded/ErrorMessage outcome still reaches the
-// host hook (and drives quota rollback) even when the event arrives first.
-// The hook runs synchronously on the Recv loop so the reservation is released
-// before any subsequent frame in the same turn is processed.
+// host hook even when the event arrives first (the gate applies any pending
+// quota rollback when that definitive failure arrives). The hook runs
+// synchronously on the Recv loop so the reservation is released before any
+// subsequent frame in the same turn is processed.
 func (s *turnRunState) reconcileToolCompletionEvent(event *harnessv1.SessionEvent) {
 	if event.GetKind() != harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE {
 		return
@@ -547,9 +548,12 @@ func (s *GRPCSession) decidePreToolUse(ctx context.Context, req *harnessv1.PreTo
 }
 
 // findToolHandler returns the host-managed handler for toolName, or nil when
-// toolName is a non-host tool.
+// toolName is a non-host tool. Codex/Claude namespace host tool events with the
+// "mcp__sofa__" prefix, so that prefix is stripped before the lookup.
 func (s *GRPCSession) findToolHandler(toolName string) ToolHandler {
-	return s.toolHandlers[strings.TrimSpace(toolName)]
+	name := strings.TrimSpace(toolName)
+	name = strings.TrimPrefix(name, "mcp__sofa__")
+	return s.toolHandlers[name]
 }
 
 func (s *GRPCSession) runPostToolUseHook(ctx context.Context, req *harnessv1.PostToolUseRequest) {
