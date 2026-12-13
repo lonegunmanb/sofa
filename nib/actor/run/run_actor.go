@@ -158,7 +158,10 @@ type nodeStateRecord struct {
 	DependsOn    []string        `json:"depends_on,omitempty"`
 	Status       node.NodeStatus `json:"status"`
 	CurrentEpoch uint64          `json:"current_epoch"`
-	MergeEpoch   uint64          `json:"merge_epoch,omitempty"`
+	// RerunEventFloor rejects late branch/event snapshots from an epoch superseded by an
+	// asynchronously accepted rerun, including after the reset action has been checkpointed.
+	RerunEventFloor uint64 `json:"rerun_event_floor,omitempty"`
+	MergeEpoch      uint64 `json:"merge_epoch,omitempty"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource string `json:"based_source,omitempty"`
 	BaseSHA     string `json:"base_sha,omitempty"`
@@ -2287,6 +2290,9 @@ func (a *RunActor) consumePendingRerunReset(
 	if rec := st.Nodes[action.NodeAddr]; rec != nil {
 		if resp.Epoch > rec.CurrentEpoch {
 			rec.CurrentEpoch = resp.Epoch
+		}
+		if rec.CurrentEpoch > rec.RerunEventFloor {
+			rec.RerunEventFloor = rec.CurrentEpoch
 		}
 		if resp.Status != "" {
 			rec.Status = resp.Status
@@ -5526,13 +5532,15 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 		a.mu.Unlock()
 		return notFoundResp, nil
 	}
-	// A stale event from a rerun's pre-reset epoch must not contribute branch registrations:
-	// async acceptance already fences the RunActor record before the NodeActor reset is dispatched.
-	if pendingRerunTargetsNode(&st, notice.NodeAddr) {
-		if staleResp, stale := nodeEventStaleResp(st, rec, notice); stale {
-			a.mu.Unlock()
-			return staleResp, nil
-		}
+	// A stale event from a rerun's superseded epoch must not contribute branch registrations,
+	// even after its durable reset action has already been checkpointed.
+	if notice.Epoch > 0 && notice.Epoch < rec.RerunEventFloor {
+		a.mu.Unlock()
+		return &OnNodeEventResp{
+			Accepted:   false,
+			StaleEpoch: true,
+			RunStatus:  st.Status,
+		}, nil
 	}
 	// Branch registrations travel with the node event snapshot (slice 108b). Merging them before the
 	// status reduction keeps the ledger consistent for every reduction branch below, and persisting
@@ -7433,17 +7441,9 @@ func advancePendingRerunEpochsLocked(st *persistedRunState, pending *pendingReru
 	for _, action := range pending.ResetNodes {
 		if rec := st.Nodes[action.NodeAddr]; rec != nil {
 			rec.CurrentEpoch++
+			rec.RerunEventFloor = rec.CurrentEpoch
 		}
 	}
-}
-
-func pendingRerunTargetsNode(st *persistedRunState, nodeAddr string) bool {
-	if st == nil || st.PendingRerun == nil {
-		return false
-	}
-	return slices.ContainsFunc(st.PendingRerun.ResetNodes, func(action pendingRerunReset) bool {
-		return action.NodeAddr == nodeAddr
-	})
 }
 
 // loadArchiveForRerunLocked attempts the no-RPC archive cache first and falls back to the loaded

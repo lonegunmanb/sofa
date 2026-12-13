@@ -3156,6 +3156,14 @@ worker "w1" {
 	require.NoError(t, err)
 	assert.Len(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").resetCalls, 1,
 		"the completed reset is checkpointed and not repeated")
+	late, err := fresh.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID:    h.runID,
+		NodeAddr: "worker.w1",
+		Epoch:    1,
+		Status:   node.StatusFailed,
+	})
+	require.NoError(t, err)
+	assert.True(t, late.StaleEpoch, "the rerun fence remains active after recovery is checkpointed")
 }
 
 // countingOperatorIndex records how often the global OperatorActor index is written.
