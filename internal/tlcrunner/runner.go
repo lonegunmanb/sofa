@@ -52,6 +52,9 @@ const (
 	// parent path (default <spec-dir>/states) and creates it eagerly, so the
 	// read-only model mount alone would fail before model checking starts.
 	MetaDirMountPath = "/tmp/tlc-meta"
+	// RuntimeEnv overrides runtime detection. Supported values are auto (the
+	// default), container, podman, docker, local, and java.
+	RuntimeEnv = "SOFA_TLC_RUNNER"
 )
 
 // distinctStatesRe extracts TLC's "N distinct states found" progress line.
@@ -125,23 +128,52 @@ func FindRepoRootFrom(start string) (string, error) {
 	}
 }
 
-// ContainerRuntime is a resolved container CLI.
+// ContainerRuntime is a resolved TLC runtime. Java runs directly on the host,
+// while podman and docker run TLC inside the pinned image.
 type ContainerRuntime struct {
 	Name string
 	Path string
+	// Local is true for a direct host java invocation.
+	Local bool
 }
 
-// DetectRuntime picks podman when available, otherwise docker.
+// IsLocal reports whether TLC runs directly through the host java launcher.
+func (r ContainerRuntime) IsLocal() bool {
+	return r.Local || r.Name == "java"
+}
+
+// DetectRuntime picks podman when available, otherwise docker, and finally
+// falls back to a direct host java when no container CLI is installed.
+// SOFA_TLC_RUNNER can force container, podman, docker, local, or java mode.
 func DetectRuntime(look func(string) (string, error)) (ContainerRuntime, error) {
 	if look == nil {
 		look = exec.LookPath
 	}
-	for _, name := range []string{"podman", "docker"} {
+	requested := strings.ToLower(strings.TrimSpace(os.Getenv(RuntimeEnv)))
+	switch requested {
+	case "", "auto":
+		return findRuntime(look, "podman", "docker", "java")
+	case "container":
+		return findRuntime(look, "podman", "docker")
+	case "podman", "docker", "java":
+		return findRuntime(look, requested)
+	case "local":
+		return findRuntime(look, "java")
+	default:
+		return ContainerRuntime{}, fmt.Errorf(
+			"tlcrunner: unsupported %s=%q (want auto, container, podman, docker, local, or java)",
+			RuntimeEnv, requested,
+		)
+	}
+}
+
+func findRuntime(look func(string) (string, error), names ...string) (ContainerRuntime, error) {
+	for _, name := range names {
 		if path, err := look(name); err == nil && path != "" {
-			return ContainerRuntime{Name: name, Path: path}, nil
+			return ContainerRuntime{Name: name, Path: path, Local: name == "java"}, nil
 		}
 	}
-	return ContainerRuntime{}, errors.New("tlcrunner: neither podman nor docker is available on PATH")
+	return ContainerRuntime{}, fmt.Errorf("tlcrunner: none of %s is available on PATH", strings.Join(names, ", "))
 }
 
 // Runner executes one model through a containerised tlc2.TLC.
@@ -194,18 +226,6 @@ func (r *Runner) Verify(ctx context.Context, model ModelArtifact) (Result, error
 	if cmd == nil {
 		cmd = OSRunner{}
 	}
-	image := r.Image
-	if image == "" {
-		image = DefaultImage
-	}
-	maxHeap := strings.TrimSpace(r.MaxHeap)
-	if maxHeap == "" {
-		maxHeap = DefaultMaxHeap
-	}
-	workers := strings.TrimSpace(r.Workers)
-	if workers == "" {
-		workers = DefaultWorkers
-	}
 	// TLC eagerly creates its metadata directory next to the spec, which is
 	// mounted read-only, so it needs an explicit writable -metadir. The host
 	// scratch directory is mounted at a fixed in-container path and removed
@@ -215,9 +235,53 @@ func (r *Runner) Verify(ctx context.Context, model ModelArtifact) (Result, error
 		return res, fmt.Errorf("tlcrunner: create TLC metadata scratch dir: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(metaDir) }()
+	args := r.verifyArgs(runtime, jar, workDir, metaDir, tlaPath, cfgPath)
+	stdout, stderr, code, runErr := cmd.Run(ctx, workDir, runtime.Path, args...)
+	res.ExitCode = code
+	res.Stdout = string(stdout)
+	res.Stderr = string(stderr)
+	res.DistinctStates = parseDistinctStates(res.Stdout + "\n" + res.Stderr)
+	res.Duration = time.Since(start)
+	if runErr != nil {
+		return res, fmt.Errorf("tlcrunner: run %s for model %s: %w", runtime.Name, model.Name, runErr)
+	}
+	return res, nil
+}
+
+func (r *Runner) verifyArgs(runtime ContainerRuntime, jar, workDir, metaDir, tlaPath, cfgPath string) []string {
+	maxHeap := strings.TrimSpace(r.MaxHeap)
+	if maxHeap == "" {
+		maxHeap = DefaultMaxHeap
+	}
+	workers := strings.TrimSpace(r.Workers)
+	if workers == "" {
+		workers = DefaultWorkers
+	}
+	if runtime.IsLocal() {
+		return localJavaArgs(jar, metaDir, cfgPath, tlaPath, maxHeap, workers)
+	}
+	image := r.Image
+	if image == "" {
+		image = DefaultImage
+	}
+	return containerJavaArgs(jar, workDir, metaDir, tlaPath, cfgPath, image, maxHeap, workers)
+}
+
+func localJavaArgs(jar, metaDir, cfgPath, tlaPath, maxHeap, workers string) []string {
+	return []string{
+		"-Xmx" + maxHeap, "-XX:+UseParallelGC", "-cp", jar, "tlc2.TLC",
+		"-workers", workers,
+		"-lncheck", "final",
+		"-metadir", metaDir,
+		"-config", cfgPath,
+		"-deadlock", tlaPath,
+	}
+}
+
+func containerJavaArgs(jar, workDir, metaDir, tlaPath, cfgPath, image, maxHeap, workers string) []string {
 	ctrCfgPath := path.Join(WorkDirMountPath, filepath.Base(cfgPath))
 	ctrTlaPath := path.Join(WorkDirMountPath, filepath.Base(tlaPath))
-	args := []string{
+	return []string{
 		"run", "--rm",
 		"-v", jar + ":" + JarMountPath + ":ro",
 		"-v", workDir + ":" + WorkDirMountPath + ":ro",
@@ -235,16 +299,6 @@ func (r *Runner) Verify(ctx context.Context, model ModelArtifact) (Result, error
 		"-deadlock",
 		ctrTlaPath,
 	}
-	stdout, stderr, code, runErr := cmd.Run(ctx, workDir, runtime.Path, args...)
-	res.ExitCode = code
-	res.Stdout = string(stdout)
-	res.Stderr = string(stderr)
-	res.DistinctStates = parseDistinctStates(res.Stdout + "\n" + res.Stderr)
-	res.Duration = time.Since(start)
-	if runErr != nil {
-		return res, fmt.Errorf("tlcrunner: run %s for model %s: %w", runtime.Name, model.Name, runErr)
-	}
-	return res, nil
 }
 
 func (r *Runner) lookPath() func(string) (string, error) {
