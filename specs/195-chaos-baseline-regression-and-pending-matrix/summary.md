@@ -17,6 +17,8 @@
     `DEAD` + purge + takeover; restoring the proxy re-registers the worker after self-fencing.
   - `TestBaselineRedisBlipRecovery` — `toxi_redis` disable/enable keeps `/healthz` serving and a
     retried claim succeeds after recovery.
+  - `TestBaselineZZStackResetForSiblingSuites` — `compose down --volumes` + `up` after the
+    restart-heavy gate so slice 194's app-id helpers never read a 24h-retained `DEAD` record first.
   - `TestBaselineFailoverTiming` — gated by `SOFA_CHAOS_FAST_CLOCK=1`; emits
     `CHAOS_BASELINE_TIMING failover=<d> restart=<d> heartbeat=… suspect=… probe=… dead_threshold=…`
     and asserts a 30 s regression ceiling for slice-216 calibration.
@@ -61,7 +63,7 @@
 | `go vet -tags=chaos ./tests/chaos/...` | pass |
 | `go test ./tests/chaos -count=1` | `ok` (daemon-free topology/fixtures/composeutil) |
 | `go test -tags=chaos ./tests/chaos -run TestPendingScenarioMatrixIsFullyBound -count=1 -v` | `PASS` |
-| `go test -tags=chaos -c -o /tmp/chaos195.test ./tests/chaos` | compiles (45 MB test binary) |
+| `go test -tags=chaos -c -o /tmp/chaos195.test ./tests/chaos` | compiles; re-verified after the final `TestBaselineZZStackResetForSiblingSuites` addition |
 | `go run ./scripts/check-go-quality.go` | exit 0: gofmt, `go vet ./...`, `nibboundary ./nib/...`, `golangci-lint` (`funlen<=80`, `gocognit<=30`, `errorlint`, `nilerr`, `noctx`, `bodyclose`, `durationcheck`, `nolintlint`) and `go test ./... -count=1 -p 1` all green |
 
 ## Host-side container verification status

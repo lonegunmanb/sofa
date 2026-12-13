@@ -891,3 +891,23 @@ func TestBaselineFailoverTiming(t *testing.T) {
 		t.Fatalf("fast-clock failover detection = %s, want <= 30s (design target ~2s)", failover)
 	}
 }
+
+// TestBaselineZZStackResetForSiblingSuites tears the project down (including volumes, therefore the
+// registry state) and brings it back up after the restart-heavy baseline gate. The legacy registry
+// retains DEAD process records for 24h; without this reset, slice 194's app-id-scoped helpers could
+// read a DEAD record first when the whole tagged suite runs in one binary. This keeps every sibling
+// suite running against a pristine registry, exactly as if it were the only test binary.
+func TestBaselineZZStackResetForSiblingSuites(t *testing.T) {
+	backend, dir := ensureStack(t)
+	composeFile := composeutil.File(dir)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer cancel()
+
+	if out, err := backend.Down(ctx, composeutil.SystemRunner(), dir, composeFile); err != nil {
+		t.Fatalf("reset stack down: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	if out, err := backend.Up(ctx, composeutil.SystemRunner(), dir, composeFile); err != nil {
+		t.Fatalf("reset stack up: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	settleChaosCluster(t, ctx)
+}

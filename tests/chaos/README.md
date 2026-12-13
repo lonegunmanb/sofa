@@ -87,7 +87,7 @@ the container uses the default.
 | `NIB_REGISTRY_SUSPECT_TIMEOUT` | `15s` | `1200ms` |
 | `NIB_REGISTRY_PROBE_INTERVAL` | `3s` | `400ms` |
 | `NIB_REGISTRY_DEAD_THRESHOLD` | `3` | `2` |
-| `NIB_OUTBOX_RETRY_BASE` | `sync` default | `200ms` |
+| `NIB_OUTBOX_RETRY_BASE` | `5s` | `200ms` |
 
 ```bash
 export NIB_REGISTRY_HEARTBEAT_INTERVAL=400ms
@@ -126,9 +126,15 @@ observable, production-faithful "card disappeared at probe time" path.
 | `TestBaselineBlackholeTakeover` | `toxi_w1_dapr`/`toxi_w2_dapr` blackhole produces `DEAD` + purge + takeover; restore re-registers the worker | baseline (complements slice 194) |
 | `TestBaselineRedisBlipRecovery` | `toxi_redis` disable/enable leaves `/healthz` up and a retried claim is granted | baseline |
 | `TestBaselineFailoverTiming` | Emits `CHAOS_BASELINE_TIMING` under `SOFA_CHAOS_FAST_CLOCK=1` | baseline → calibration for 216 |
+| `TestBaselineZZStackResetForSiblingSuites` | Tears the project down with volumes and brings it back up after the restart-heavy gate | baseline hygiene |
 
 Every baseline test releases its leases in `t.Cleanup`, including queued claims, so one failure
 cannot poison the next test.
+
+The legacy registry keeps `DEAD` process records for 24h, and a restarted worker rotates to a new
+process id. To keep slice 194's app-id-scoped live helpers unambiguous when the whole tagged suite
+runs in one binary, `TestBaselineZZStackResetForSiblingSuites` runs last among the baseline tests and
+does `compose down --volumes` + `up`, so every sibling suite starts from a pristine registry.
 
 ## Pending matrix (explicit, never silently skipped)
 
