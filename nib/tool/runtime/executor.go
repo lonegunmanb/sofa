@@ -9,28 +9,20 @@ import (
 	"io"
 	"maps"
 	"os"
-	"path"
 	"path/filepath"
 	goruntime "runtime"
 	"sort"
 	"strings"
 	"time"
-	"unicode/utf8"
 
-	"github.com/lonegunmanb/sofa/nib/config"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	"github.com/lonegunmanb/sofa/nib/plan"
+	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/redact"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
-	corespec "github.com/lonegunmanb/sofa/nib/spec"
-	toolspec "github.com/lonegunmanb/sofa/nib/tool/spec"
-	"github.com/zclconf/go-cty/cty"
-	"github.com/zclconf/go-cty/cty/function"
-	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
 
 // Issue aliases sofa's canonical structured validation issue.
-type Issue = corespec.Issue
+type Issue = model.Issue
 
 // ContainerExecFunc executes a command inside the active sandbox container with stdin JSON
 // and returns stdout, stderr, and the process exit code.
@@ -63,9 +55,8 @@ func NewPodmanContainerExec(engine sandboxruntime.Engine, containerName string) 
 // ToolBinding binds a planned ToolSpec with optional tool_use alias/preset input,
 // terminate semantics, external_tool env/env_refs, and execution timeout.
 type ToolBinding struct {
-	Spec            plan.ToolSpec
+	Spec            ToolSpecDTO
 	ExposedName     string
-	PresetInput     cty.Value
 	PresetInputJSON json.RawMessage
 	Terminate       bool
 	Env             map[string]string
@@ -87,8 +78,8 @@ type InvocationResult struct {
 	ToolOutput      harnessruntime.ToolOutput
 	Accepted        bool
 	Terminate       bool
-	ValidatedInput  cty.Value
-	ValidatedOutput cty.Value
+	ValidatedInput  json.RawMessage
+	ValidatedOutput json.RawMessage
 	OutputJSON      json.RawMessage
 	Issues          []Issue
 }
@@ -100,7 +91,9 @@ type ExecutorOptions struct {
 	BundleDir    string
 	Exec         ContainerExecFunc
 	LookupEnv    func(string) (string, bool)
-	Functions    map[string]function.Function
+	// Validator interprets cty input/output types and postconditions. When nil a
+	// structural JSON-only fallback is used.
+	Validator PayloadValidator
 
 	// HostMode executes go_tool/external_tool directly on the host instead of inside a container.
 	// Exec is still the injected ContainerExecFunc; wire it to sandboxruntime.HostEngine.Exec.
@@ -134,7 +127,7 @@ type Executor struct {
 	bundleDir         string
 	execFn            ContainerExecFunc
 	lookupEnv         func(string) (string, bool)
-	functions         map[string]function.Function
+	validator         PayloadValidator
 	hostMode          bool
 	hostToolsDir      string
 	containerToolsDir string
@@ -151,9 +144,9 @@ func NewExecutor(opts ExecutorOptions) *Executor {
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
 	}
-	funcs := opts.Functions
-	if funcs == nil {
-		funcs = config.Functions(opts.WorkspaceDir)
+	validator := opts.Validator
+	if validator == nil {
+		validator = defaultJSONValidator{}
 	}
 	return &Executor{
 		workspaceDir:      opts.WorkspaceDir,
@@ -161,7 +154,7 @@ func NewExecutor(opts ExecutorOptions) *Executor {
 		bundleDir:         opts.BundleDir,
 		execFn:            opts.Exec,
 		lookupEnv:         lookupEnv,
-		functions:         funcs,
+		validator:         validator,
 		hostMode:          opts.HostMode,
 		hostToolsDir:      opts.HostToolsDir,
 		containerToolsDir: opts.ContainerToolsDir,
@@ -175,35 +168,23 @@ func NewExecutor(opts ExecutorOptions) *Executor {
 
 // HostToolSpec builds the HostToolSpec exposed to the LLM, stripping any top-level
 // properties already locked by tool_use.input.
-func HostToolSpec(binding ToolBinding) (harnessruntime.HostToolSpec, error) {
+func HostToolSpec(binding ToolBinding, validators ...PayloadValidator) (harnessruntime.HostToolSpec, error) {
+	validator := HostToolValidator(validators...)
 	name := binding.EffectiveName()
 	if strings.TrimSpace(name) == "" {
 		return harnessruntime.HostToolSpec{}, errors.New("tool exposed name or id is required")
 	}
 
+	schemaBytesRaw, err := validatorInputSchema(binding, validator)
+	if err != nil {
+		return harnessruntime.HostToolSpec{}, fmt.Errorf("derive input_schema for %q: %w", name, err)
+	}
 	var schemaObj map[string]any
-	if len(bytes.TrimSpace(binding.Spec.InputSchema)) > 0 {
-		if err := json.Unmarshal(binding.Spec.InputSchema, &schemaObj); err != nil {
-			return harnessruntime.HostToolSpec{}, fmt.Errorf("parse input_schema for %q: %w", name, err)
-		}
-	} else if len(bytes.TrimSpace(binding.Spec.InputType)) > 0 {
-		inputType, err := ctyjson.UnmarshalType(binding.Spec.InputType)
-		if err != nil {
-			return harnessruntime.HostToolSpec{}, fmt.Errorf("unmarshal input_type for %q: %w", name, err)
-		}
-		schemaObj, err = toolspec.JSONSchema(inputType)
-		if err != nil {
-			return harnessruntime.HostToolSpec{}, fmt.Errorf("derive input_schema for %q: %w", name, err)
-		}
-	} else {
-		schemaObj = map[string]any{
-			"type":                 "object",
-			"properties":           map[string]any{},
-			"additionalProperties": false,
-		}
+	if err := json.Unmarshal(schemaBytesRaw, &schemaObj); err != nil {
+		return harnessruntime.HostToolSpec{}, fmt.Errorf("parse input_schema for %q: %w", name, err)
 	}
 
-	presetMap, err := resolvePresetInputMap(binding)
+	presetMap, err := validatorPresetFields(binding, validator)
 	if err != nil {
 		return harnessruntime.HostToolSpec{}, fmt.Errorf("resolve preset input for %q: %w", name, err)
 	}
@@ -279,7 +260,7 @@ func (e *Executor) Invoke(ctx context.Context, binding ToolBinding, argumentsJSO
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	prepared, earlyResult := prepareInvocation(binding, argumentsJSON)
+	prepared, earlyResult := e.prepareInvocation(binding, argumentsJSON)
 	if earlyResult != nil {
 		return *earlyResult, nil
 	}
@@ -308,10 +289,10 @@ func (e *Executor) Invoke(ctx context.Context, binding ToolBinding, argumentsJSO
 	if earlyResult != nil {
 		return *earlyResult, nil
 	}
-	if earlyResult = e.verifyInvocationOutput(binding, prepared.validatedInput, output.validated); earlyResult != nil {
+	if earlyResult = e.verifyInvocationOutput(binding, prepared.canonicalInputJSON, output.json); earlyResult != nil {
 		return *earlyResult, nil
 	}
-	result, earlyResult := buildInvocationResult(binding, prepared.validatedInput, output)
+	result, earlyResult := buildInvocationResult(binding, prepared.canonicalInputJSON, output)
 	if earlyResult != nil {
 		return *earlyResult, nil
 	}
@@ -319,9 +300,6 @@ func (e *Executor) Invoke(ctx context.Context, binding ToolBinding, argumentsJSO
 }
 
 type preparedInvocation struct {
-	inputType          cty.Type
-	outputType         cty.Type
-	validatedInput     cty.Value
 	canonicalInputJSON json.RawMessage
 }
 
@@ -336,72 +314,20 @@ type invocationRuntime struct {
 }
 
 type invocationOutput struct {
-	validated cty.Value
-	json      json.RawMessage
+	json json.RawMessage
 }
 
-func prepareInvocation(binding ToolBinding, argumentsJSON []byte) (preparedInvocation, *InvocationResult) {
-	inputType, err := ctyjson.UnmarshalType(binding.Spec.InputType)
+func (e *Executor) prepareInvocation(binding ToolBinding, argumentsJSON []byte) (preparedInvocation, *InvocationResult) {
+	canonical, issues, err := e.validator.PrepareInput(binding.Spec, binding.PresetInputJSON, argumentsJSON)
 	if err != nil {
-		result := failureResult(fmt.Sprintf("invalid tool input_type %q: %v", binding.EffectiveName(), err))
+		result := failureResult(fmt.Sprintf("prepare input for %q: %v", binding.EffectiveName(), err))
 		return preparedInvocation{}, &result
 	}
-	outputType, err := ctyjson.UnmarshalType(binding.Spec.OutputType)
-	if err != nil {
-		result := failureResult(fmt.Sprintf("invalid tool output_type %q: %v", binding.EffectiveName(), err))
+	if len(issues) > 0 {
+		result := modelRejectionResult(binding.Terminate, nil, issues)
 		return preparedInvocation{}, &result
 	}
-
-	llmArgs, err := parseStrictJSONObject(argumentsJSON)
-	if err != nil {
-		result := modelRejectionResult(binding.Terminate, cty.NilVal, []Issue{{
-			Code:    "invalid_input",
-			Message: err.Error(),
-		}})
-		return preparedInvocation{}, &result
-	}
-
-	presetMap, err := resolvePresetInputMap(binding)
-	if err != nil {
-		result := failureResult(fmt.Sprintf("invalid preset input for %q: %v", binding.EffectiveName(), err))
-		return preparedInvocation{}, &result
-	}
-	for k, v := range presetMap {
-		llmArgs[k] = v
-	}
-
-	mergedJSON, err := json.Marshal(llmArgs)
-	if err != nil {
-		result := failureResult(fmt.Sprintf("marshal merged input for %q: %v", binding.EffectiveName(), err))
-		return preparedInvocation{}, &result
-	}
-	rawInput, err := ctyjson.Unmarshal(mergedJSON, inputType)
-	if err != nil {
-		result := modelRejectionResult(binding.Terminate, cty.NilVal, []Issue{{
-			Code:    "invalid_input",
-			Message: fmt.Sprintf("input does not match schema: %v", err),
-		}})
-		return preparedInvocation{}, &result
-	}
-	validatedInput, err := toolspec.NewConstraint(inputType).Apply(rawInput)
-	if err != nil {
-		result := modelRejectionResult(binding.Terminate, cty.NilVal, []Issue{{
-			Code:    "invalid_input",
-			Message: fmt.Sprintf("input constraint validation failed: %v", err),
-		}})
-		return preparedInvocation{}, &result
-	}
-	canonicalInputJSON, err := ctyjson.Marshal(validatedInput, inputType)
-	if err != nil {
-		result := failureResult(fmt.Sprintf("marshal validated input for %q: %v", binding.EffectiveName(), err))
-		return preparedInvocation{}, &result
-	}
-	return preparedInvocation{
-		inputType:          inputType,
-		outputType:         outputType,
-		validatedInput:     validatedInput,
-		canonicalInputJSON: canonicalInputJSON,
-	}, nil
+	return preparedInvocation{canonicalInputJSON: canonical}, nil
 }
 
 func (e *Executor) prepareInvocationRuntime(ctx context.Context, binding ToolBinding) (invocationRuntime, *InvocationResult) {
@@ -488,26 +414,16 @@ func (e *Executor) invokeGoTool(runtimeState invocationRuntime, binding ToolBind
 		return invocationOutput{}, &result
 	}
 	if !*rawResp.Accepted {
-		result := modelRejectionResult(binding.Terminate, prepared.validatedInput, rawResp.Issues)
+		result := modelRejectionResult(binding.Terminate, prepared.canonicalInputJSON, rawResp.Issues)
 		return invocationOutput{}, &result
 	}
 
-	rawOut, err := ctyjson.Unmarshal(rawResp.Output, prepared.outputType)
+	outputJSON, err := e.validator.ValidateOutput(binding.Spec, rawResp.Output)
 	if err != nil {
-		result := failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s output type mismatch: %v", binding.EffectiveName(), err), runtimeState.secrets))
+		result := failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s %v", binding.EffectiveName(), err), runtimeState.secrets))
 		return invocationOutput{}, &result
 	}
-	validatedOutput, err := toolspec.NewConstraint(prepared.outputType).Apply(rawOut)
-	if err != nil {
-		result := failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s output constraint failed: %v", binding.EffectiveName(), err), runtimeState.secrets))
-		return invocationOutput{}, &result
-	}
-	outputJSON, err := ctyjson.Marshal(validatedOutput, prepared.outputType)
-	if err != nil {
-		result := failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s marshal output: %v", binding.EffectiveName(), err), runtimeState.secrets))
-		return invocationOutput{}, &result
-	}
-	return invocationOutput{validated: validatedOutput, json: outputJSON}, nil
+	return invocationOutput{json: outputJSON}, nil
 }
 
 func (e *Executor) invokeExternalTool(runtimeState invocationRuntime, binding ToolBinding, prepared preparedInvocation) (invocationOutput, *InvocationResult) {
@@ -563,56 +479,34 @@ func (e *Executor) invokeExternalTool(runtimeState invocationRuntime, binding To
 		result := failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s invalid JSON stdout: %v", binding.EffectiveName(), err), runtimeState.secrets))
 		return invocationOutput{}, &result
 	}
-	rawOut, err := ctyjson.Unmarshal(rawOutJSON, prepared.outputType)
+	outputJSON, err := e.validator.ValidateOutput(binding.Spec, rawOutJSON)
 	if err != nil {
-		result := failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s output type mismatch: %v", binding.EffectiveName(), err), runtimeState.secrets))
+		result := failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s %v", binding.EffectiveName(), err), runtimeState.secrets))
 		return invocationOutput{}, &result
 	}
-	validatedOutput, err := toolspec.NewConstraint(prepared.outputType).Apply(rawOut)
-	if err != nil {
-		result := failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s output constraint failed: %v", binding.EffectiveName(), err), runtimeState.secrets))
-		return invocationOutput{}, &result
-	}
-	outputJSON, err := ctyjson.Marshal(validatedOutput, prepared.outputType)
-	if err != nil {
-		result := failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s marshal output: %v", binding.EffectiveName(), err), runtimeState.secrets))
-		return invocationOutput{}, &result
-	}
-	return invocationOutput{validated: validatedOutput, json: outputJSON}, nil
+	return invocationOutput{json: outputJSON}, nil
 }
 
-func (e *Executor) verifyInvocationOutput(binding ToolBinding, validatedInput, validatedOutput cty.Value) *InvocationResult {
-	if binding.Spec.Kind == "go" && len(binding.Spec.QuotePaths) > 0 {
-		if issues := e.verifyQuotePaths(validatedOutput, binding.Spec.QuotePaths); len(issues) > 0 {
-			result := modelRejectionResult(binding.Terminate, validatedInput, issues)
-			return &result
-		}
+func (e *Executor) quoteContext() QuoteContext {
+	return QuoteContext{
+		WorkspaceDir: e.workspaceDir,
+		ImportsDir:   e.importsDir,
+		BundleDir:    e.bundleDir,
+		SkillDirs:    append([]string(nil), e.skillDirs...),
+		HostMode:     e.hostMode,
 	}
-
-	if len(binding.Spec.Postconditions) > 0 {
-		vars := map[string]cty.Value{
-			"input":  validatedInput,
-			"output": validatedOutput,
-		}
-		for _, cond := range binding.Spec.Postconditions {
-			known, evalErr := cond.Evaluate(vars, e.functions)
-			if !known || evalErr != nil {
-				msg := strings.TrimSpace(cond.ErrorMessage)
-				if msg == "" && evalErr != nil {
-					msg = evalErr.Error()
-				}
-				result := modelRejectionResult(binding.Terminate, validatedInput, []Issue{{
-					Code:    "postcondition_failed",
-					Message: msg,
-				}})
-				return &result
-			}
-		}
-	}
-	return nil
 }
 
-func buildInvocationResult(binding ToolBinding, validatedInput cty.Value, output invocationOutput) (InvocationResult, *InvocationResult) {
+func (e *Executor) verifyInvocationOutput(binding ToolBinding, validatedInput, validatedOutput json.RawMessage) *InvocationResult {
+	issues := e.validator.VerifyOutput(binding.Spec, e.quoteContext(), validatedInput, validatedOutput)
+	if len(issues) == 0 {
+		return nil
+	}
+	result := modelRejectionResult(binding.Terminate, validatedInput, issues)
+	return &result
+}
+
+func buildInvocationResult(binding ToolBinding, validatedInput json.RawMessage, output invocationOutput) (InvocationResult, *InvocationResult) {
 	var llmText string
 	if binding.Spec.Kind == "go" {
 		envelope, err := json.Marshal(struct {
@@ -639,7 +533,7 @@ func buildInvocationResult(binding ToolBinding, validatedInput cty.Value, output
 		Accepted:        true,
 		Terminate:       binding.Terminate,
 		ValidatedInput:  validatedInput,
-		ValidatedOutput: output.validated,
+		ValidatedOutput: output.json,
 		OutputJSON:      output.json,
 	}, nil
 }
@@ -728,25 +622,23 @@ func parseStrictJSONObject(raw []byte) (map[string]any, error) {
 	return obj, nil
 }
 
-func resolvePresetInputMap(binding ToolBinding) (map[string]any, error) {
-	if len(bytes.TrimSpace(binding.PresetInputJSON)) > 0 {
-		return parseStrictJSONObject(binding.PresetInputJSON)
-	}
-	if binding.PresetInput == cty.NilVal {
+func validatorInputSchema(binding ToolBinding, validator PayloadValidator) (json.RawMessage, error) {
+	return validator.InputSchema(binding.Spec)
+}
+
+func validatorPresetFields(binding ToolBinding, validator PayloadValidator) (map[string]any, error) {
+	if len(bytes.TrimSpace(binding.PresetInputJSON)) == 0 {
 		return nil, nil
 	}
-	unmarked, _ := binding.PresetInput.UnmarkDeep()
-	if unmarked.IsNull() {
-		return nil, nil
+	return validator.PresetFields(binding.Spec, binding.PresetInputJSON)
+}
+
+// HostToolValidator returns the first supplied validator or the JSON fallback.
+func HostToolValidator(validators ...PayloadValidator) PayloadValidator {
+	if len(validators) > 0 && validators[0] != nil {
+		return validators[0]
 	}
-	if !unmarked.IsWhollyKnown() {
-		return nil, errors.New("preset input must be wholly known")
-	}
-	raw, err := ctyjson.Marshal(unmarked, unmarked.Type())
-	if err != nil {
-		return nil, err
-	}
-	return parseStrictJSONObject(raw)
+	return defaultJSONValidator{}
 }
 
 func materializeExternalToolEnv(staticEnv, envRefs map[string]string, lookupEnv func(string) (string, bool)) (map[string]string, []string, error) {
@@ -849,313 +741,7 @@ func (e *Executor) resolveToolStdout(binding ToolBinding, channel *perCallResult
 	return stdout, nil
 }
 
-type extractedQuote struct {
-	Path       string
-	ExactQuote string
-}
-
-func (e *Executor) verifyQuotePaths(outputVal cty.Value, quotePaths [][]string) []Issue {
-	var quotes []extractedQuote
-	for _, qp := range quotePaths {
-		extracted, issue := collectQuotesAlongPath(outputVal, qp, strings.Join(qp, "."))
-		if issue != nil {
-			return []Issue{*issue}
-		}
-		quotes = append(quotes, extracted...)
-	}
-
-	for _, q := range quotes {
-		if err := e.verifySingleQuote(q); err != nil {
-			p := q.Path
-			return []Issue{{
-				Code:    "quote_verification_failed",
-				Message: err.Error(),
-				Path:    &p,
-			}}
-		}
-	}
-	return nil
-}
-
-func collectQuotesAlongPath(val cty.Value, steps []string, label string) ([]extractedQuote, *Issue) {
-	if val == cty.NilVal || val.IsNull() {
-		return nil, nil
-	}
-	if len(steps) == 0 {
-		return collectQuoteAtLeaf(val, label)
-	}
-
-	step := steps[0]
-	rest := steps[1:]
-	switch step {
-	case "[]":
-		return collectQuotesFromElements(val, rest, label)
-	case "*":
-		return collectQuotesFromMapValues(val, rest, label)
-	default:
-		return collectQuotesFromField(val, step, rest, label)
-	}
-}
-
-func collectQuoteAtLeaf(val cty.Value, label string) ([]extractedQuote, *Issue) {
-	valueType := val.Type()
-	if !valueType.IsObjectType() && !valueType.IsMapType() {
-		return nil, quoteIssue(label, "quote entry must be an object with path and exact_quote")
-	}
-	values := val.AsValueMap()
-	pathVal, hasPath := values["path"]
-	quoteVal, hasQuote := values["exact_quote"]
-	if !hasPath || !hasQuote || pathVal.IsNull() || quoteVal.IsNull() ||
-		!pathVal.Type().Equals(cty.String) || !quoteVal.Type().Equals(cty.String) {
-		return nil, quoteIssue(label, "quote entry must contain string 'path' and 'exact_quote'")
-	}
-	return []extractedQuote{{
-		Path:       pathVal.AsString(),
-		ExactQuote: quoteVal.AsString(),
-	}}, nil
-}
-
-func collectQuotesFromElements(val cty.Value, steps []string, label string) ([]extractedQuote, *Issue) {
-	valueType := val.Type()
-	if !valueType.IsListType() && !valueType.IsTupleType() && !valueType.IsSetType() {
-		return nil, quoteIssue(label, fmt.Sprintf("expected list/tuple/set at %s", label))
-	}
-	var out []extractedQuote
-	for iterator := val.ElementIterator(); iterator.Next(); {
-		_, element := iterator.Element()
-		sub, issue := collectQuotesAlongPath(element, steps, label)
-		if issue != nil {
-			return nil, issue
-		}
-		out = append(out, sub...)
-	}
-	return out, nil
-}
-
-func collectQuotesFromMapValues(val cty.Value, steps []string, label string) ([]extractedQuote, *Issue) {
-	valueType := val.Type()
-	if !valueType.IsMapType() && !valueType.IsObjectType() {
-		return nil, quoteIssue(label, fmt.Sprintf("expected map/object at %s", label))
-	}
-	values := val.AsValueMap()
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	var out []extractedQuote
-	for _, key := range keys {
-		sub, issue := collectQuotesAlongPath(values[key], steps, label)
-		if issue != nil {
-			return nil, issue
-		}
-		out = append(out, sub...)
-	}
-	return out, nil
-}
-
-func collectQuotesFromField(val cty.Value, field string, steps []string, label string) ([]extractedQuote, *Issue) {
-	valueType := val.Type()
-	if !valueType.IsObjectType() && !valueType.IsMapType() {
-		return nil, quoteIssue(label, fmt.Sprintf("expected object/map at %s", label))
-	}
-	child, exists := val.AsValueMap()[field]
-	if !exists || child.IsNull() {
-		return nil, nil
-	}
-	return collectQuotesAlongPath(child, steps, label)
-}
-
-func quoteIssue(quotePath, msg string) *Issue {
-	return &Issue{
-		Code:    "quote_verification_failed",
-		Message: msg,
-		Path:    &quotePath,
-	}
-}
-
-func (e *Executor) verifySingleQuote(q extractedQuote) error {
-	if q.ExactQuote == "" {
-		return fmt.Errorf("exact_quote for %q must not be empty", q.Path)
-	}
-	rootDir, relPath, err := e.resolveQuoteRootAndRel(q.Path)
-	if err != nil {
-		return err
-	}
-	if rootDir == "" {
-		return fmt.Errorf("host root directory is not configured for quote path %q", q.Path)
-	}
-
-	root, err := os.OpenRoot(rootDir)
-	if err != nil {
-		return fmt.Errorf("open root %q for quote %q: %w", rootDir, q.Path, err)
-	}
-	defer func() { _ = root.Close() }()
-
-	info, err := root.Lstat(relPath)
-	if err != nil {
-		return fmt.Errorf("quote file %q not accessible: %w", q.Path, err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("quote path %q must not be a symlink", q.Path)
-	}
-	if info.IsDir() {
-		return fmt.Errorf("quote path %q must be a regular file", q.Path)
-	}
-
-	f, err := root.Open(relPath)
-	if err != nil {
-		return fmt.Errorf("open quote file %q: %w", q.Path, err)
-	}
-	defer func() { _ = f.Close() }()
-
-	content, err := io.ReadAll(f)
-	if err != nil {
-		return fmt.Errorf("read quote file %q: %w", q.Path, err)
-	}
-	if !utf8.Valid(content) {
-		return fmt.Errorf("quote file %q is not valid UTF-8", q.Path)
-	}
-	if !strings.Contains(string(content), q.ExactQuote) {
-		return fmt.Errorf("exact_quote not found in %q", q.Path)
-	}
-	return nil
-}
-
-func (e *Executor) resolveQuoteRootAndRel(rawPath string) (string, string, error) {
-	trimmed := strings.TrimSpace(rawPath)
-	if trimmed == "" {
-		return "", "", errors.New("quote path must not be empty")
-	}
-	if strings.Contains(trimmed, `\`) {
-		return "", "", fmt.Errorf("quote path %q must use '/' separators", rawPath)
-	}
-
-	var hostRoot string
-	var relCandidate string
-	if e.hostMode {
-		hostRoot, relCandidate = e.resolveHostQuoteRoot(trimmed)
-		if hostRoot == "" && relCandidate == "" {
-			if hasContainerQuotePrefix(trimmed) {
-				return "", "", fmt.Errorf("quote path %q uses a container path, which is invalid in host mode", rawPath)
-			}
-			return "", "", fmt.Errorf("quote path %q is not inside the host bundle or a host skill directory", rawPath)
-		}
-	} else {
-		switch {
-		case strings.HasPrefix(trimmed, "/.sofa/imports/"):
-			hostRoot = e.importsDir
-			relCandidate = strings.TrimPrefix(trimmed, "/.sofa/imports/")
-		case strings.HasPrefix(trimmed, "/.sofa/bundle/"):
-			hostRoot = e.bundleDir
-			relCandidate = strings.TrimPrefix(trimmed, "/.sofa/bundle/")
-		case strings.HasPrefix(trimmed, "/workspace/"):
-			hostRoot = e.workspaceDir
-			relCandidate = strings.TrimPrefix(trimmed, "/workspace/")
-		case strings.HasPrefix(trimmed, "/"):
-			return "", "", fmt.Errorf("quote path %q is outside /workspace, /.sofa/imports, and /.sofa/bundle", rawPath)
-		default:
-			hostRoot = e.workspaceDir
-			relCandidate = trimmed
-		}
-	}
-
-	cleaned := path.Clean(relCandidate)
-	cleaned = strings.TrimPrefix(cleaned, "./")
-	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
-		return "", "", fmt.Errorf("invalid quote relative path %q", rawPath)
-	}
-	for _, seg := range strings.Split(cleaned, "/") {
-		if seg == ".git" || seg == ".." {
-			return "", "", fmt.Errorf("quote path %q references forbidden segment %q", rawPath, seg)
-		}
-	}
-	return hostRoot, cleaned, nil
-}
-
-// hasContainerQuotePrefix reports whether rawPath uses a container-only root that is meaningless on
-// the host.
-func hasContainerQuotePrefix(rawPath string) bool {
-	for _, prefix := range []string{"/workspace/", "/.sofa/imports/", "/.sofa/bundle/"} {
-		if strings.HasPrefix(rawPath, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-// resolveHostQuoteRoot maps a host-mode quote path to (rootDir, relCandidate). Both return values are
-// empty when the path is not inside the host workspace, bundle, or a skill directory.
-func (e *Executor) resolveHostQuoteRoot(trimmed string) (string, string) {
-	if isAbsoluteHostPath(trimmed) {
-		for _, root := range e.hostQuoteRoots() {
-			if root == "" {
-				continue
-			}
-			if rel, ok := containedQuoteRel(root, filepath.FromSlash(trimmed)); ok {
-				return root, filepath.ToSlash(rel)
-			}
-		}
-		return "", ""
-	}
-	switch {
-	case strings.HasPrefix(trimmed, ".sofa/imports/"):
-		return e.importsDir, strings.TrimPrefix(trimmed, ".sofa/imports/")
-	case trimmed == ".sofa/imports":
-		return "", ""
-	case strings.HasPrefix(trimmed, ".sofa/artifacts/"):
-		// Resolves workspace-relative to <WorkspaceDir>/.sofa/artifacts/<rel>, which *is* the host
-		// artifacts directory. Kept explicit so the intent is documented (see
-		// specs/040-.../contracts/quote-paths-host.md).
-		return e.workspaceDir, trimmed
-	case trimmed == ".sofa/artifacts":
-		return "", ""
-	default:
-		return e.workspaceDir, trimmed
-	}
-}
-
-func (e *Executor) hostQuoteRoots() []string {
-	roots := make([]string, 0, 2+len(e.skillDirs))
-	roots = append(roots, e.workspaceDir, e.bundleDir)
-	roots = append(roots, e.skillDirs...)
-	return roots
-}
-
-// isAbsoluteHostPath reports whether p is absolute on the host in a cross-platform deterministic
-// way: either a POSIX leading '/' or a Windows drive prefix ("C:").
-func isAbsoluteHostPath(p string) bool {
-	if strings.HasPrefix(p, "/") {
-		return true
-	}
-	return len(p) >= 2 && isASCIIAlpha(p[0]) && p[1] == ':'
-}
-
-func isASCIIAlpha(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-}
-
-// containedQuoteRel returns target relative to root when target is strictly inside root.
-func containedQuoteRel(root, target string) (string, bool) {
-	rootAbs, err := filepath.Abs(root)
-	if err != nil {
-		return "", false
-	}
-	targetAbs, err := filepath.Abs(target)
-	if err != nil {
-		return "", false
-	}
-	rel, err := filepath.Rel(rootAbs, targetAbs)
-	if err != nil {
-		return "", false
-	}
-	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", false
-	}
-	return rel, true
-}
-
-func modelRejectionResult(terminate bool, validatedInput cty.Value, issues []Issue) InvocationResult {
+func modelRejectionResult(terminate bool, validatedInput json.RawMessage, issues []Issue) InvocationResult {
 	envelope, _ := json.Marshal(struct {
 		Accepted bool    `json:"accepted"`
 		Issues   []Issue `json:"issues"`

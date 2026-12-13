@@ -8,6 +8,7 @@ import (
 	goruntime "runtime"
 	"testing"
 
+	ctyvalidator "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator"
 	"github.com/lonegunmanb/sofa/nib/plan"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
@@ -62,19 +63,20 @@ func TestSelfHostExampleSliceToolBehavior(t *testing.T) {
 		TargetOS:   goruntime.GOOS,
 		TargetArch: goruntime.GOARCH,
 	})
-	compiled, err := compiler.Compile(context.Background(), spec)
+	compiled, err := compiler.Compile(context.Background(), spec.RuntimeDTO())
 	require.NoError(t, err)
 
 	stageDir := filepath.Join(t.TempDir(), "tools")
 	require.NoError(t, toolruntime.StageToolsDir(context.Background(), stageDir, []toolruntime.CompiledTool{compiled}))
 
 	executor := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:    ctyvalidator.New(),
 		WorkspaceDir: t.TempDir(),
 		HostMode:     true,
 		HostToolsDir: stageDir,
 		Exec:         toolruntime.NewPodmanContainerExec(sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}), ""),
 	})
-	binding := toolruntime.ToolBinding{Spec: spec, Terminate: true}
+	binding := toolruntime.ToolBinding{Spec: spec.RuntimeDTO(), Terminate: true}
 
 	invoke := func(t *testing.T, args string) toolruntime.InvocationResult {
 		t.Helper()
@@ -102,7 +104,7 @@ func TestSelfHostExampleSliceToolBehavior(t *testing.T) {
 	requireRejected := func(t *testing.T, args, wantCode string) {
 		t.Helper()
 		result := invoke(t, args)
-		require.False(t, result.Accepted, "expected rejection with %s, got %+v", wantCode, result.ValidatedOutput.GoString())
+		require.False(t, result.Accepted, "expected rejection with %s, got %+v", wantCode, string(result.ValidatedOutput))
 		require.Len(t, result.Issues, 1)
 		assert.Equal(t, wantCode, result.Issues[0].Code)
 		assert.Empty(t, result.OutputJSON, "a rejected plan must not publish output")

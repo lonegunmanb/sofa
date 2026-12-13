@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/session"
+	ctyvalidator "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/plan"
@@ -481,6 +482,7 @@ func TestGate3_HandoffValidation_ConcurrentBarrier_TrailingTool_AndMaxAttempts(t
 			},
 		}
 		exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+			Validator: ctyvalidator.New(),
 			Exec: func(_ context.Context, _ string, _ []string, _ map[string]string, _ []byte) (string, string, int, error) {
 				return `{"accepted":true,"output":{"verdict":"ok"}}`, "", 0, nil
 			},
@@ -491,7 +493,7 @@ func TestGate3_HandoffValidation_ConcurrentBarrier_TrailingTool_AndMaxAttempts(t
 				Kind:       "go",
 				InputType:  []byte(`["object",{"note":"string"}]`),
 				OutputType: []byte(`["object",{"verdict":"string"}]`),
-			},
+			}.RuntimeDTO(),
 			ExposedName: "submit_result",
 			Terminate:   true,
 		}

@@ -51,8 +51,3 @@ func ValidateType(valueType cty.Type) error {
 func NormalizeTaintSet(tokens []string) ([]string, error) {
 	return nibspec.NormalizeTaintSet(tokens)
 }
-
-// EvalTolerationsValue decodes a `tolerations` value into a normalized token set.
-func EvalTolerationsValue(val cty.Value, scope string, allowUnknown bool) (tokens []string, known bool, err error) {
-	return nibspec.EvalTolerationsValue(val, scope, allowUnknown)
-}

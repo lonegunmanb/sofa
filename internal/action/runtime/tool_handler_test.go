@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"math/big"
@@ -837,7 +838,7 @@ func TestToolActionTypedOutput(t *testing.T) {
 	t.Run("mismatched validated output", func(t *testing.T) {
 		_, err := toolActionValidatedOutput("action.tool.list", tool, toolruntime.InvocationResult{
 			Accepted:        true,
-			ValidatedOutput: cty.StringVal("nope"),
+			ValidatedOutput: json.RawMessage(`"nope"`),
 		})
 		require.Error(t, err)
 		require.True(t, IsPermanent(err))
@@ -847,7 +848,7 @@ func TestToolActionTypedOutput(t *testing.T) {
 	t.Run("null validated output", func(t *testing.T) {
 		_, err := toolActionValidatedOutput("action.tool.list", tool, toolruntime.InvocationResult{
 			Accepted:        true,
-			ValidatedOutput: cty.NullVal(outputType),
+			ValidatedOutput: json.RawMessage(`null`),
 		})
 		require.Error(t, err)
 		require.True(t, IsPermanent(err))

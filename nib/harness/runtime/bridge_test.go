@@ -25,13 +25,13 @@ import (
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
 	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
-	"github.com/lonegunmanb/sofa/nib/provider"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
+	ctyjson "github.com/zclconf/go-cty/cty/json"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -92,17 +92,15 @@ func TestLocalLoopbackBridgeAllRPCsAndSecurity(t *testing.T) {
 			return "", false
 		}
 	}
-	wireAPI := provider.WireAPIResponses
-	transport := provider.TransportHTTP
+	wireAPI := "responses"
+	transport := "http"
 	apiKeyRef := "OPENAI_KEY"
-	matProvider, err := runtime.MaterializeProviderConfig(provider.Config{
-		Type:      provider.TypeOpenAI,
+	matProvider, err := runtime.MaterializeProviderConfig(runtime.ProviderInput{
+		Type:      "openai",
 		Endpoint:  "https://api.example.invalid/v1",
 		WireAPI:   &wireAPI,
 		Transport: &transport,
-		Headers: cty.MapVal(map[string]cty.Value{
-			"X-Custom": cty.StringVal("header-v1"),
-		}),
+		Headers:   map[string]string{"X-Custom": "header-v1"},
 		APIKeyRef: &apiKeyRef,
 	}, "gpt-5", "coder", lookupEnv)
 	require.NoError(t, err)
@@ -139,9 +137,9 @@ func TestLocalLoopbackBridgeAllRPCsAndSecurity(t *testing.T) {
 	matHarnessEnv, err := runtime.MaterializeHarnessEnv(map[string]string{"H_TOKEN": "HARNESS_SECRET"}, lookupEnv)
 	require.NoError(t, err)
 
-	optsJSON, err := runtime.MarshalHarnessOptions(cty.ObjectVal(map[string]cty.Value{
+	optsJSON, err := ctyjson.Marshal(cty.ObjectVal(map[string]cty.Value{
 		"max_steps": cty.NumberIntVal(12),
-	}))
+	}), cty.Object(map[string]cty.Type{"max_steps": cty.Number}))
 	require.NoError(t, err)
 
 	// 4. OpenSession error propagation (missing resume session & unsupported provider).
@@ -470,8 +468,8 @@ func TestMaterializeMissingSecretErrors(t *testing.T) {
 	missingLookup := func(string) (string, bool) { return "", false }
 
 	missingKey := "MISSING_OPENAI_KEY"
-	_, err := runtime.MaterializeProviderConfig(provider.Config{
-		Type:      provider.TypeOpenAI,
+	_, err := runtime.MaterializeProviderConfig(runtime.ProviderInput{
+		Type:      "openai",
 		Endpoint:  "https://api.example.invalid/v1",
 		APIKeyRef: &missingKey,
 	}, "gpt-5", "gpt-5", missingLookup)

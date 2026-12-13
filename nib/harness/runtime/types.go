@@ -286,3 +286,17 @@ func (e *HarnessError) Error() string {
 	}
 	return fmt.Sprintf("harness error (category=%d): %s", e.Category, e.Message)
 }
+
+// ProviderInput is the pure Go provider configuration accepted by
+// MaterializeProviderConfig. HCL/cty decoding happens in internal/harness.
+type ProviderInput struct {
+	Type           string
+	Endpoint       string
+	WireAPI        *string
+	Transport      *string
+	Headers        map[string]string
+	APIKey         *string
+	APIKeyRef      *string
+	BearerToken    *string
+	BearerTokenRef *string
+}

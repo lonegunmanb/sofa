@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	ctyvalidator "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator"
 	"github.com/lonegunmanb/sofa/nib/plan"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
@@ -74,7 +75,7 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 				TargetArch: "amd64",
 				BuildFunc:  fakeWindowsBuild(t),
 			})
-			compiled, err := compiler.Compile(t.Context(), spec)
+			compiled, err := compiler.Compile(t.Context(), spec.RuntimeDTO())
 			require.NoError(t, err)
 
 			assert.Equal(t, "/.sofa/tools/"+spec.ID+tc.wantSuffix, compiled.ContainerPath)
@@ -137,12 +138,13 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 		TargetOS:   goruntime.GOOS,
 		TargetArch: goruntime.GOARCH,
 	})
-	compiled, err := compiler.Compile(t.Context(), spec)
+	compiled, err := compiler.Compile(t.Context(), spec.RuntimeDTO())
 	require.NoError(t, err)
 	require.NoError(t, toolruntime.StageToolsDir(t.Context(), stageDir, []toolruntime.CompiledTool{compiled}))
 
 	hostEngine := sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{})
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:    ctyvalidator.New(),
 		WorkspaceDir: ws,
 		HostMode:     true,
 		HostToolsDir: stageDir,
@@ -156,7 +158,7 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 	})
 
 	binding := toolruntime.ToolBinding{
-		Spec:      spec,
+		Spec:      spec.RuntimeDTO(),
 		Terminate: true,
 		EnvRefs:   map[string]string{"TOOL_TOKEN": "HOST_TOOL_TOKEN"},
 	}
@@ -164,10 +166,10 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 	require.NoError(t, err)
 	require.True(t, res.Accepted, "issues: %+v err: %s", res.Issues, res.ToolOutput.TextResultForLLM)
 
-	assert.Equal(t, secretVal, res.ValidatedOutput.GetAttr("token").AsString())
-	assert.True(t, res.ValidatedOutput.GetAttr("has_path").True(), "host base env PATH must reach the tool")
-	assert.Equal(t, "", res.ValidatedOutput.GetAttr("leaked").AsString(), "APP_API_TOKEN must be stripped")
-	gotCwd, cwdErr := filepath.EvalSymlinks(res.ValidatedOutput.GetAttr("cwd").AsString())
+	assert.Equal(t, secretVal, decodeJSONValue(t, res.ValidatedOutput).GetAttr("token").AsString())
+	assert.True(t, decodeJSONValue(t, res.ValidatedOutput).GetAttr("has_path").True(), "host base env PATH must reach the tool")
+	assert.Equal(t, "", decodeJSONValue(t, res.ValidatedOutput).GetAttr("leaked").AsString(), "APP_API_TOKEN must be stripped")
+	gotCwd, cwdErr := filepath.EvalSymlinks(decodeJSONValue(t, res.ValidatedOutput).GetAttr("cwd").AsString())
 	require.NoError(t, cwdErr)
 	wantCwd, cwdErr := filepath.EvalSymlinks(ws)
 	require.NoError(t, cwdErr)
@@ -206,11 +208,12 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 		TargetOS:   goruntime.GOOS,
 		TargetArch: goruntime.GOARCH,
 	})
-	compiled, err := compiler.Compile(t.Context(), spec)
+	compiled, err := compiler.Compile(t.Context(), spec.RuntimeDTO())
 	require.NoError(t, err)
 	require.NoError(t, toolruntime.StageToolsDir(t.Context(), stageDir, []toolruntime.CompiledTool{compiled}))
 
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:    ctyvalidator.New(),
 		WorkspaceDir: t.TempDir(),
 		HostMode:     true,
 		HostToolsDir: stageDir,
@@ -224,7 +227,7 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 	})
 
 	res, err := exec.Invoke(t.Context(), toolruntime.ToolBinding{
-		Spec:    spec,
+		Spec:    spec.RuntimeDTO(),
 		EnvRefs: map[string]string{"TOOL_TOKEN": "HOST_TOOL_TOKEN"},
 	}, []byte(`{"name":"sofa"}`))
 	require.NoError(t, err)
@@ -255,6 +258,7 @@ func TestExecutorHostModeExternalToolRelocatesBundleAndRedacts(t *testing.T) {
 	var gotCmd []string
 	var gotEnv map[string]string
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:    ctyvalidator.New(),
 		WorkspaceDir: ws,
 		BundleDir:    bundleDir,
 		HostMode:     true,
@@ -282,7 +286,7 @@ func TestExecutorHostModeExternalToolRelocatesBundleAndRedacts(t *testing.T) {
 	spec := planExternalToolSpec(t, "host-reloc", []string{"sh", "config/host_tool.sh"}, "scripts", inTypeBytes, outTypeBytes)
 
 	res, err := exec.Invoke(t.Context(), toolruntime.ToolBinding{
-		Spec:    spec,
+		Spec:    spec.RuntimeDTO(),
 		EnvRefs: map[string]string{"EXTERNAL_TOKEN": "HOST_EXTERNAL_TOKEN"},
 	}, []byte(`{"q":"hi"}`))
 	require.NoError(t, err)
@@ -291,11 +295,12 @@ func TestExecutorHostModeExternalToolRelocatesBundleAndRedacts(t *testing.T) {
 	assert.Equal(t, filepath.Join(ws, "scripts"), filepath.Clean(gotWorkDir))
 	assert.Equal(t, []string{"sh", scriptPath}, gotCmd, "bundle args must relocate to host bundle paths")
 	assert.Equal(t, secretVal, gotEnv["EXTERNAL_TOKEN"])
-	assert.Equal(t, secretVal, res.ValidatedOutput.GetAttr("token").AsString())
+	assert.Equal(t, secretVal, decodeJSONValue(t, res.ValidatedOutput).GetAttr("token").AsString())
 
 	// Container mode keeps the /.sofa/bundle rewrite and must not be affected by host fields.
 	var containerCmd []string
 	containerExec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:    ctyvalidator.New(),
 		WorkspaceDir: ws,
 		BundleDir:    bundleDir,
 		HostMode:     false,
@@ -312,7 +317,7 @@ func TestExecutorHostModeExternalToolRelocatesBundleAndRedacts(t *testing.T) {
 		},
 	})
 	cres, err := containerExec.Invoke(t.Context(), toolruntime.ToolBinding{
-		Spec:    spec,
+		Spec:    spec.RuntimeDTO(),
 		EnvRefs: map[string]string{"EXTERNAL_TOKEN": "HOST_EXTERNAL_TOKEN"},
 	}, []byte(`{"q":"hi"}`))
 	require.NoError(t, err)
@@ -330,6 +335,7 @@ func TestExecutorHostModeExternalToolRedactsFailure(t *testing.T) {
 	outTypeBytes, _ := ctyjson.MarshalType(outType)
 
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:    ctyvalidator.New(),
 		WorkspaceDir: t.TempDir(),
 		HostMode:     true,
 		LookupEnv: func(key string) (string, bool) {
@@ -344,7 +350,7 @@ func TestExecutorHostModeExternalToolRedactsFailure(t *testing.T) {
 	})
 	spec := planExternalToolSpec(t, "host-redact", []string{"/usr/local/bin/host-db"}, "", inTypeBytes, outTypeBytes)
 	res, err := exec.Invoke(t.Context(), toolruntime.ToolBinding{
-		Spec:    spec,
+		Spec:    spec.RuntimeDTO(),
 		EnvRefs: map[string]string{"EXTERNAL_TOKEN": "HOST_EXTERNAL_TOKEN"},
 	}, []byte(`{"q":"hi"}`))
 	require.NoError(t, err)
@@ -357,6 +363,7 @@ func TestExecutorHostModeUsesSanitizedBaseEnvironment(t *testing.T) {
 	t.Setenv("APP_API_TOKEN", "leaked-app-token")
 	var gotEnv map[string]string
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:    ctyvalidator.New(),
 		WorkspaceDir: t.TempDir(),
 		HostMode:     true,
 		Exec: func(_ context.Context, _ string, _ []string, env map[string]string, _ []byte) (string, string, int, error) {
@@ -371,7 +378,7 @@ func TestExecutorHostModeUsesSanitizedBaseEnvironment(t *testing.T) {
 	spec := planExternalToolSpec(t, "host-base-env", []string{"/usr/local/bin/host-db"}, "", inTypeBytes, outTypeBytes)
 
 	res, err := exec.Invoke(t.Context(), toolruntime.ToolBinding{
-		Spec: spec,
+		Spec: spec.RuntimeDTO(),
 		Env:  map[string]string{"STATIC_MODE": "readonly"},
 	}, []byte(`{"q":"hi"}`))
 	require.NoError(t, err)

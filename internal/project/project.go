@@ -12,7 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lonegunmanb/sofa/nib/harness"
+	internalharness "github.com/lonegunmanb/sofa/internal/harness"
+	nibharness "github.com/lonegunmanb/sofa/nib/harness"
 	"github.com/lonegunmanb/sofa/nib/module"
 )
 
@@ -28,8 +29,8 @@ const (
 type InitOptions struct {
 	Upgrade             bool
 	Fetch               module.FetchFunc
-	ReleaseFetcher      harness.ReleaseFetcher
-	AttestationVerifier harness.AttestationVerifier
+	ReleaseFetcher      nibharness.ReleaseFetcher
+	AttestationVerifier nibharness.AttestationVerifier
 	LookupEnv           func(string) (string, bool)
 }
 
@@ -161,7 +162,7 @@ func writeInitializationMarker(staging, sourceKey string, initializedAt time.Tim
 }
 
 func lockProjectPlugins(ctx context.Context, state string, upgrade bool, options InitOptions) error {
-	_, err := harness.LockPlugins(ctx, state, harness.LockOptions{
+	_, err := internalharness.LockPlugins(ctx, state, nibharness.LockOptions{
 		Upgrade:             upgrade,
 		ReleaseFetcher:      options.ReleaseFetcher,
 		AttestationVerifier: options.AttestationVerifier,
@@ -238,7 +239,7 @@ func OpenProject(stateDirectory string) (Project, error) {
 		StateDirectory:   state,
 		ConfigDirectory:  config,
 		ModulesDirectory: modules,
-		LockFilePath:     filepath.Join(state, harness.LockFileName),
+		LockFilePath:     filepath.Join(state, nibharness.LockFileName),
 		State:            projectState,
 	}, nil
 }

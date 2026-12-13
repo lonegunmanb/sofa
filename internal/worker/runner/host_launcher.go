@@ -68,7 +68,7 @@ func (l *HostSessionLauncher) Launch(ctx context.Context, req SessionLaunchReque
 		}
 		compiled := make([]toolruntime.CompiledTool, 0, len(req.GoTools))
 		for _, toolSpec := range req.GoTools {
-			ct, err := comp.Compile(ctx, toolSpec)
+			ct, err := comp.Compile(ctx, toolSpec.RuntimeDTO())
 			if err != nil {
 				return nil, fmt.Errorf("compile go_tool %q: %w", toolSpec.ID, err)
 			}

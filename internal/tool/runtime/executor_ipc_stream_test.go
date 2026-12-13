@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	ctyvalidator "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/lonegunmanb/sofa/nib/redact"
@@ -45,6 +46,7 @@ func TestExecutorRejectsReservedToolEnvKeys(t *testing.T) {
 	spec := externalToolSpecForIPC(t)
 	var calls int
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:    ctyvalidator.New(),
 		WorkspaceDir: t.TempDir(),
 		LookupEnv:    func(string) (string, bool) { return "leaked-value", true },
 		Exec: func(context.Context, string, []string, map[string]string, []byte) (string, string, int, error) {
@@ -60,21 +62,21 @@ func TestExecutorRejectsReservedToolEnvKeys(t *testing.T) {
 		{
 			name: "static env exact",
 			binding: toolruntime.ToolBinding{
-				Spec: spec,
+				Spec: spec.RuntimeDTO(),
 				Env:  map[string]string{toolruntime.ToolResultPathEnv: "/tmp/hijack.json"},
 			},
 		},
 		{
 			name: "static env case insensitive",
 			binding: toolruntime.ToolBinding{
-				Spec: spec,
+				Spec: spec.RuntimeDTO(),
 				Env:  map[string]string{"sofa_tool_result_path": "/tmp/hijack.json"},
 			},
 		},
 		{
 			name: "env ref destination",
 			binding: toolruntime.ToolBinding{
-				Spec:    spec,
+				Spec:    spec.RuntimeDTO(),
 				EnvRefs: map[string]string{"Sofa_Tool_Debug": "HOST_TOKEN"},
 			},
 		},
@@ -98,6 +100,7 @@ func TestExecutorOutOfBandResultWinsOverStdout(t *testing.T) {
 	ipcRoot := t.TempDir()
 	var gotResultPath string
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:      ctyvalidator.New(),
 		WorkspaceDir:   t.TempDir(),
 		HostToolIPCDir: ipcRoot,
 		Exec: func(_ context.Context, _ string, _ []string, env map[string]string, _ []byte) (string, string, int, error) {
@@ -109,7 +112,7 @@ func TestExecutorOutOfBandResultWinsOverStdout(t *testing.T) {
 		},
 	})
 
-	res, err := exec.Invoke(t.Context(), toolruntime.ToolBinding{Spec: spec}, []byte(`{"query":"select 1"}`))
+	res, err := exec.Invoke(t.Context(), toolruntime.ToolBinding{Spec: spec.RuntimeDTO()}, []byte(`{"query":"select 1"}`))
 	require.NoError(t, err)
 	assert.True(t, res.Accepted, res.ToolOutput.HandlerError)
 	assert.Contains(t, res.ToolOutput.TextResultForLLM, "7")
@@ -127,6 +130,7 @@ func TestExecutorRejectsTruncatedStdoutWithoutOutOfBandResult(t *testing.T) {
 	spec := externalToolSpecForIPC(t)
 	huge := `{"rows": 1}` + strings.Repeat(" ", int(sandboxruntime.DefaultMaxCapturedStdioBytes)+1)
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:      ctyvalidator.New(),
 		WorkspaceDir:   t.TempDir(),
 		HostToolIPCDir: t.TempDir(),
 		Exec: func(context.Context, string, []string, map[string]string, []byte) (string, string, int, error) {
@@ -134,7 +138,7 @@ func TestExecutorRejectsTruncatedStdoutWithoutOutOfBandResult(t *testing.T) {
 		},
 	})
 
-	res, err := exec.Invoke(t.Context(), toolruntime.ToolBinding{Spec: spec}, []byte(`{"query":"select 1"}`))
+	res, err := exec.Invoke(t.Context(), toolruntime.ToolBinding{Spec: spec.RuntimeDTO()}, []byte(`{"query":"select 1"}`))
 	require.NoError(t, err)
 	assert.False(t, res.Accepted)
 	assert.Contains(t, res.ToolOutput.HandlerError, "stdout exceeds maximum captured size")
@@ -158,6 +162,7 @@ func TestExecutorStreamsToolOutputWithSplitSecretRedaction(t *testing.T) {
 	toolOutput := "starting\nleaked " + secret + " here\ndone\n"
 	splitAt := len("starting\nleaked ") + 9
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:      ctyvalidator.New(),
 		WorkspaceDir:   t.TempDir(),
 		HostToolIPCDir: ipcRoot,
 		Redactor:       redact.New([]string{secret}),
@@ -176,7 +181,7 @@ func TestExecutorStreamsToolOutputWithSplitSecretRedaction(t *testing.T) {
 	})
 
 	ctx := toolruntime.WithToolOutputObserver(t.Context(), "call-1", collect)
-	res, err := exec.Invoke(ctx, toolruntime.ToolBinding{Spec: spec}, []byte(`{"query":"select 1"}`))
+	res, err := exec.Invoke(ctx, toolruntime.ToolBinding{Spec: spec.RuntimeDTO()}, []byte(`{"query":"select 1"}`))
 	require.NoError(t, err)
 	assert.True(t, res.Accepted, res.ToolOutput.HandlerError)
 
@@ -201,6 +206,7 @@ func TestExecutorWithoutObserverKeepsBufferedExec(t *testing.T) {
 
 	spec := externalToolSpecForIPC(t)
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:      ctyvalidator.New(),
 		WorkspaceDir:   t.TempDir(),
 		HostToolIPCDir: t.TempDir(),
 		Exec: func(ctx context.Context, _ string, _ []string, _ map[string]string, _ []byte) (string, string, int, error) {
@@ -211,7 +217,7 @@ func TestExecutorWithoutObserverKeepsBufferedExec(t *testing.T) {
 		},
 	})
 
-	res, err := exec.Invoke(t.Context(), toolruntime.ToolBinding{Spec: spec}, []byte(`{"query":"select 1"}`))
+	res, err := exec.Invoke(t.Context(), toolruntime.ToolBinding{Spec: spec.RuntimeDTO()}, []byte(`{"query":"select 1"}`))
 	require.NoError(t, err)
 	assert.True(t, res.Accepted, res.ToolOutput.HandlerError)
 	assert.Equal(t, harnessruntime.HostToolResultSuccess, res.ToolOutput.ResultType)
@@ -224,6 +230,7 @@ func TestExecutorOutOfBandResultRejectsSymlinkPayload(t *testing.T) {
 	ipcRoot := t.TempDir()
 	target := t.TempDir()
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:      ctyvalidator.New(),
 		WorkspaceDir:   t.TempDir(),
 		HostToolIPCDir: ipcRoot,
 		Exec: func(_ context.Context, _ string, _ []string, env map[string]string, _ []byte) (string, string, int, error) {
@@ -236,7 +243,7 @@ func TestExecutorOutOfBandResultRejectsSymlinkPayload(t *testing.T) {
 		},
 	})
 
-	res, err := exec.Invoke(t.Context(), toolruntime.ToolBinding{Spec: spec}, []byte(`{"query":"select 1"}`))
+	res, err := exec.Invoke(t.Context(), toolruntime.ToolBinding{Spec: spec.RuntimeDTO()}, []byte(`{"query":"select 1"}`))
 	require.NoError(t, err)
 	assert.False(t, res.Accepted, "a symlinked payload must be refused")
 	assert.Contains(t, res.ToolOutput.HandlerError, "invalid out-of-band result: ")
@@ -249,6 +256,7 @@ func TestExecutorOutOfBandResultRejectsOversizedPayload(t *testing.T) {
 
 	spec := externalToolSpecForIPC(t)
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:          ctyvalidator.New(),
 		WorkspaceDir:       t.TempDir(),
 		HostToolIPCDir:     t.TempDir(),
 		MaxToolResultBytes: 64,
@@ -260,7 +268,7 @@ func TestExecutorOutOfBandResultRejectsOversizedPayload(t *testing.T) {
 		},
 	})
 
-	res, err := exec.Invoke(t.Context(), toolruntime.ToolBinding{Spec: spec}, []byte(`{"query":"select 1"}`))
+	res, err := exec.Invoke(t.Context(), toolruntime.ToolBinding{Spec: spec.RuntimeDTO()}, []byte(`{"query":"select 1"}`))
 	require.NoError(t, err)
 	assert.False(t, res.Accepted)
 	assert.Contains(t, res.ToolOutput.HandlerError, "invalid out-of-band result: ")
@@ -274,6 +282,7 @@ func TestExecutorStreamTimeoutStillFlushesPartialLine(t *testing.T) {
 	var mu sync.Mutex
 	var joined string
 	exec := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+		Validator:      ctyvalidator.New(),
 		WorkspaceDir:   t.TempDir(),
 		HostToolIPCDir: t.TempDir(),
 		Exec: func(ctx context.Context, _ string, _ []string, _ map[string]string, _ []byte) (string, string, int, error) {
@@ -289,7 +298,7 @@ func TestExecutorStreamTimeoutStillFlushesPartialLine(t *testing.T) {
 		defer mu.Unlock()
 		joined += chunk.Text
 	})
-	_, err := exec.Invoke(ctx, toolruntime.ToolBinding{Spec: spec, Timeout: time.Second}, []byte(`{"query":"select 1"}`))
+	_, err := exec.Invoke(ctx, toolruntime.ToolBinding{Spec: spec.RuntimeDTO(), Timeout: time.Second}, []byte(`{"query":"select 1"}`))
 	require.NoError(t, err)
 
 	mu.Lock()
