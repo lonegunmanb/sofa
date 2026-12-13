@@ -118,4 +118,7 @@ else
 fi
 
 echo "Running the formal TLC test suite"
-go test -tags formal ./internal/specgen/... -run TestFormal -count=1 -v
+# The publication model's own context allows up to 60 minutes because its
+# liveness graph is much larger than the other fixtures. Go's default 10-minute
+# test timeout would kill that legitimate run, especially on a slower local JVM.
+go test -tags formal ./internal/specgen/... -run TestFormal -count=1 -v -timeout 180m
