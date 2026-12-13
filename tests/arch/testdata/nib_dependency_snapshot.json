@@ -94,21 +94,16 @@
         "github.com/lonegunmanb/sofa/nib/actor/relay",
         "github.com/lonegunmanb/sofa/nib/daprhost",
         "github.com/lonegunmanb/sofa/nib/devicehealth",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/protocol",
-        "github.com/lonegunmanb/sofa/nib/sandbox/spec",
         "github.com/lonegunmanb/sofa/nib/sched"
-      ],
-      "targets": [
-        "go_cty",
-        "golden",
-        "hcl"
       ]
     },
     "github.com/lonegunmanb/sofa/nib/actor/registry/domain": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/actor/registry",
         "github.com/lonegunmanb/sofa/nib/devicehealth",
-        "github.com/lonegunmanb/sofa/nib/sandbox/spec",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/sched",
         "github.com/lonegunmanb/sofa/nib/spec"
       ],
@@ -374,6 +369,9 @@
         "nib_plan"
       ]
     },
+    "github.com/lonegunmanb/sofa/nib/model": {
+      "imports": []
+    },
     "github.com/lonegunmanb/sofa/nib/module": {
       "imports": [
         "github.com/hashicorp/hcl/v2",
@@ -427,6 +425,7 @@
       "imports": [
         "github.com/hashicorp/hcl/v2",
         "github.com/lonegunmanb/golden",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/spec",
         "github.com/zclconf/go-cty/cty",
         "github.com/zclconf/go-cty/cty/convert",
@@ -444,6 +443,7 @@
     "github.com/lonegunmanb/sofa/nib/sandbox/runtime": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/harness/installer",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/sandbox/spec",
         "github.com/lonegunmanb/sofa/nib/spec"
       ],
@@ -456,6 +456,7 @@
     "github.com/lonegunmanb/sofa/nib/sandbox/spec": {
       "imports": [
         "github.com/lonegunmanb/golden",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/sched",
         "github.com/zclconf/go-cty/cty"
       ],
@@ -523,6 +524,7 @@
         "github.com/hashicorp/hcl/v2",
         "github.com/hashicorp/hcl/v2/hclsyntax",
         "github.com/lonegunmanb/golden",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/sandbox/spec",
         "github.com/zclconf/go-cty/cty",
         "github.com/zclconf/go-cty/cty/function"
