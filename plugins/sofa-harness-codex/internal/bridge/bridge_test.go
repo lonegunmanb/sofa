@@ -382,6 +382,27 @@ func TestHookBridgePostToolUseReportsOutcome(t *testing.T) {
 	}
 }
 
+func TestHookBridgePostToolUseFailureReportsFailedOutcome(t *testing.T) {
+	t.Parallel()
+	socket, recorded := startControlServer(t, func(req serverproto.Request) serverproto.Response {
+		if req.Op != "post_tool_use" {
+			t.Errorf("op = %q, want post_tool_use", req.Op)
+		}
+		if req.Succeeded == nil || *req.Succeeded {
+			t.Errorf("succeeded = %v, want false", req.Succeeded)
+		}
+		return serverproto.Response{OK: true}
+	})
+
+	frame := runHook(t, socket, `{"hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"call-failed","tool_input":{"command":"false"},"error":"exit 1"}`)
+	if len(frame) != 0 {
+		t.Fatalf("post-tool failure frame = %+v, want empty object", frame)
+	}
+	if len(*recorded) != 1 || (*recorded)[0].CallID != "call-failed" {
+		t.Fatalf("recorded = %+v", *recorded)
+	}
+}
+
 func TestHookBridgeSkipsHostTools(t *testing.T) {
 	t.Parallel()
 	// A nonexistent socket proves no control round trip happens for host tools.

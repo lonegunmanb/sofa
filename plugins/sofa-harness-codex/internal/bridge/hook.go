@@ -14,6 +14,7 @@ type hookInput struct {
 	ToolUseID     string          `json:"tool_use_id"`
 	ToolInput     json.RawMessage `json:"tool_input"`
 	ToolResponse  json.RawMessage `json:"tool_response"`
+	Error         json.RawMessage `json:"error"`
 	SessionID     string          `json:"session_id"`
 }
 
@@ -79,17 +80,29 @@ func RunHookBridge(socket string, in io.Reader, out io.Writer) error {
 			}
 		}
 		return writeJSONLine(out, map[string]any{"hookSpecificOutput": specific})
-	case "PostToolUse":
-		succeeded := len(input.ToolResponse) > 0
+	case "PostToolUse", "PostToolUseFailure":
+		succeeded := event == "PostToolUse" && len(input.ToolResponse) > 0
 		_, callErr := call(socket, controlRequest{
 			Op:        "post_tool_use",
 			Tool:      input.ToolName,
 			CallID:    input.ToolUseID,
 			HookID:    input.ToolUseID,
 			Succeeded: &succeeded,
+			Error:     hookErrorText(input.Error),
 		})
 		if callErr != nil {
 			return callErr
+		}
+
+		func hookErrorText(raw json.RawMessage) string {
+			if len(raw) == 0 || string(raw) == "null" {
+				return ""
+			}
+			var text string
+			if err := json.Unmarshal(raw, &text); err == nil {
+				return text
+			}
+			return string(raw)
 		}
 		return writeJSONLine(out, map[string]any{})
 	default:

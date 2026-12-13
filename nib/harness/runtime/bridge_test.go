@@ -298,6 +298,21 @@ func TestLocalLoopbackBridgeAllRPCsAndSecurity(t *testing.T) {
 	assert.Equal(t, "command exited 1", postHookInputs[0].ErrorMessage)
 	mu.Unlock()
 
+	// 9b. A terminal execution event is an idempotent fallback when a plugin
+	// omits the dedicated PostToolUse frame.
+	_, err = sess.RunTurn(t.Context(), "prompt:event-complete-only", nil)
+	require.NoError(t, err)
+	mu.Lock()
+	foundEventFallback := false
+	for _, input := range postHookInputs {
+		if input.ToolCallID == "tc-event-only" {
+			foundEventFallback = true
+			assert.True(t, input.Succeeded)
+		}
+	}
+	mu.Unlock()
+	assert.True(t, foundEventFallback, "tool_execution_complete must reach the post-tool hook")
+
 	// 10. RunTurn: Rate-limit error mapped to *HarnessError.
 	_, err = sess.RunTurn(t.Context(), "prompt:rate-limit", nil)
 	require.ErrorAs(t, err, &hErr)

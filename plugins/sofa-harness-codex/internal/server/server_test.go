@@ -526,6 +526,63 @@ func TestUnsuccessfulShellReportsPostToolUseFailure(t *testing.T) {
 	}
 }
 
+func TestApprovedToolWithoutPostHookIsClosedAtTurnEnd(t *testing.T) {
+	t.Setenv(fakeTurnEnv, "slow")
+	srv := newTestServer(t)
+	opened := openTestSession(t, srv, testProviderRequest(t))
+	if opened.GetError() != nil {
+		t.Fatalf("OpenSession: %v", opened.GetError())
+	}
+	sess := srv.session(opened.GetSessionId())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stream := newFakeStream(ctx)
+	stream.in <- &harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_StartTurn{
+		StartTurn: &harnessv1.StartTurnRequest{SessionId: opened.GetSessionId(), TurnId: "turn-1", Prompt: "run"},
+	}}
+	done := make(chan error, 1)
+	go func() { done <- srv.RunTurn(stream) }()
+	waitForTurnRouter(t, sess)
+
+	conn, err := net.Dial("unix", sess.broker.Path())
+	if err != nil {
+		t.Fatalf("dial control socket: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	request, _ := json.Marshal(map[string]any{
+		"op": "pre_tool_use", "tool": "Shell", "call_id": "call-unclosed", "hook_id": "hook-pre",
+		"args": map[string]any{"command": "sleep 1"},
+	})
+	if _, err := conn.Write(append(request, '\n')); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	pre := stream.waitFrame(t, func(f *harnessv1.PluginTurnFrame) bool {
+		return f.GetPreToolUse() != nil
+	})
+	stream.in <- &harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_PreToolUseDecision{
+		PreToolUseDecision: &harnessv1.PreToolUseDecision{
+			HookCallId: pre.GetPreToolUse().GetHookCallId(),
+			Allow:      true,
+		},
+	}}
+	if resp, err := readControl(conn); err != nil || !resp.Allow {
+		t.Fatalf("pre response = %+v, err = %v", resp, err)
+	}
+
+	post := stream.waitFrame(t, func(f *harnessv1.PluginTurnFrame) bool {
+		return f.GetPostToolUse() != nil
+	}).GetPostToolUse()
+	if post.GetToolCallId() != "call-unclosed" || post.GetSucceeded() {
+		t.Fatalf("post tool use = %+v, want failed call-unclosed", post)
+	}
+	stream.in <- &harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
+		PostToolUseAck: &harnessv1.PostToolUseAck{HookCallId: post.GetHookCallId()},
+	}}
+	if err := <-done; err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+}
+
 func waitForTurnRouter(t *testing.T, sess *session) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)

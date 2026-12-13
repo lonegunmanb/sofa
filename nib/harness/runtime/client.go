@@ -379,8 +379,11 @@ func (s *turnRunState) receiveFailure(parentCtx context.Context, recvErr error) 
 func (s *turnRunState) handleFrame(frame *harnessv1.PluginTurnFrame) (TurnSummary, bool, error) {
 	switch p := frame.GetPayload().(type) {
 	case *harnessv1.PluginTurnFrame_Event:
-		if s.onEvent != nil && p.Event != nil {
-			s.onEvent(fromProtoEvent(p.Event))
+		if p.Event != nil {
+			s.reconcileToolCompletionEvent(p.Event)
+			if s.onEvent != nil {
+				s.onEvent(fromProtoEvent(p.Event))
+			}
 		}
 	case *harnessv1.PluginTurnFrame_PreToolUse:
 		s.startPreToolUse(p.PreToolUse)
@@ -393,6 +396,27 @@ func (s *turnRunState) handleFrame(frame *harnessv1.PluginTurnFrame) (TurnSummar
 		return summary, true, err
 	}
 	return TurnSummary{}, false, nil
+}
+
+func (s *turnRunState) reconcileToolCompletionEvent(event *harnessv1.SessionEvent) {
+	if event.GetKind() != harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE {
+		return
+	}
+	callID := strings.TrimSpace(event.GetToolCallId())
+	if callID == "" {
+		return
+	}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.session.runPostToolUseHook(s.ctx, &harnessv1.PostToolUseRequest{
+			HookCallId:   "event-" + callID,
+			ToolCallId:   callID,
+			ToolName:     event.GetToolName(),
+			Succeeded:    strings.TrimSpace(event.GetErrorMessage()) == "",
+			ErrorMessage: event.GetErrorMessage(),
+		})
+	}()
 }
 
 func (s *turnRunState) startPreToolUse(req *harnessv1.PreToolUseRequest) {
