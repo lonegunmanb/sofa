@@ -6,6 +6,8 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -13,6 +15,10 @@ import (
 
 	"github.com/lonegunmanb/sofa/tools/linters/nibboundary"
 )
+
+// nib002MessageFormat freezes the [NIB002] diagnostic format from design doc
+// Section 2.3. Tests compare the full rendered message, not a substring.
+const nib002MessageFormat = "[NIB002] nib package must remain HCL/DAG-agnostic and must not import %q | FIX: move HCL/cty schema or evaluation logic to sofa/internal/ and pass pure Go DTOs or json.RawMessage into nib/."
 
 type fakeImporter struct{}
 
@@ -170,6 +176,42 @@ func TestNibBoundary_AllowsValidImportsAndIgnoresNonNibPackages(t *testing.T) {
 			pkgName:    "nib",
 			importPath: "github.com/lonegunmanb/sofa/internal/git",
 		},
+		{
+			name:       "nib imports encoding json stdlib",
+			pkgPath:    "github.com/lonegunmanb/sofa/nib/blob",
+			pkgName:    "blob",
+			importPath: "encoding/json",
+		},
+		{
+			name:       "prefix boundary does not flag hclog",
+			pkgPath:    "github.com/lonegunmanb/sofa/nib/daprhost",
+			pkgName:    "daprhost",
+			importPath: "github.com/hashicorp/hclog",
+		},
+		{
+			name:       "prefix boundary does not flag golden pages module",
+			pkgPath:    "github.com/lonegunmanb/sofa/nib/daprhost",
+			pkgName:    "daprhost",
+			importPath: "github.com/lonegunmanb/goldenpages",
+		},
+		{
+			name:       "sofa internal package may import hcl",
+			pkgPath:    "github.com/lonegunmanb/sofa/internal/plan",
+			pkgName:    "plan",
+			importPath: "github.com/hashicorp/hcl/v2",
+		},
+		{
+			name:       "sofa internal package may import golden",
+			pkgPath:    "github.com/lonegunmanb/sofa/internal/plan",
+			pkgName:    "plan",
+			importPath: "github.com/lonegunmanb/golden",
+		},
+		{
+			name:       "sofa internal package may import cty",
+			pkgPath:    "github.com/lonegunmanb/sofa/internal/spec",
+			pkgName:    "spec",
+			importPath: "github.com/zclconf/go-cty/cty",
+		},
 	}
 
 	for _, tc := range cases {
@@ -178,6 +220,136 @@ func TestNibBoundary_AllowsValidImportsAndIgnoresNonNibPackages(t *testing.T) {
 			diags := runOnSource(t, tc.pkgPath, src)
 			if len(diags) != 0 {
 				t.Fatalf("expected 0 diagnostics, got %d: %v", len(diags), diags)
+			}
+		})
+	}
+}
+
+func TestNibBoundary_RejectsHCLDAGImports(t *testing.T) {
+	cases := []struct {
+		name       string
+		pkgPath    string
+		pkgName    string
+		importPath string
+	}{
+		{
+			name:       "nib imports golden",
+			pkgPath:    "github.com/lonegunmanb/sofa/nib/plan",
+			pkgName:    "plan",
+			importPath: "github.com/lonegunmanb/golden",
+		},
+		{
+			name:       "nib imports hcl v2",
+			pkgPath:    "github.com/lonegunmanb/sofa/nib/config",
+			pkgName:    "config",
+			importPath: "github.com/hashicorp/hcl/v2",
+		},
+		{
+			name:       "nib imports hcl parse subpackage",
+			pkgPath:    "github.com/lonegunmanb/sofa/nib/config",
+			pkgName:    "config",
+			importPath: "github.com/hashicorp/hcl/v2/hclparse",
+		},
+		{
+			name:       "nib imports cty",
+			pkgPath:    "github.com/lonegunmanb/sofa/nib/spec",
+			pkgName:    "spec",
+			importPath: "github.com/zclconf/go-cty/cty",
+		},
+		{
+			name:       "nib imports cty json subpackage",
+			pkgPath:    "github.com/lonegunmanb/sofa/nib/artifact",
+			pkgName:    "artifact",
+			importPath: "github.com/zclconf/go-cty/cty/json",
+		},
+		{
+			name:       "external test package in nib imports cty",
+			pkgPath:    "github.com/lonegunmanb/sofa/nib/harness/runtime_test",
+			pkgName:    "runtime_test",
+			importPath: "github.com/zclconf/go-cty/cty",
+		},
+		{
+			name:       "nib/internal subpackage imports golden",
+			pkgPath:    "github.com/lonegunmanb/sofa/nib/internal/loader",
+			pkgName:    "loader",
+			importPath: "github.com/lonegunmanb/golden",
+		},
+		{
+			name:       "root nib_test imports hcl",
+			pkgPath:    "github.com/lonegunmanb/sofa/nib_test",
+			pkgName:    "nib_test",
+			importPath: "github.com/hashicorp/hcl/v2",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := fmt.Sprintf("package %s\n\nimport _ %q\n", tc.pkgName, tc.importPath)
+			diags := runOnSource(t, tc.pkgPath, src)
+			want := fmt.Sprintf(nib002MessageFormat, tc.importPath)
+			if len(diags) != 1 || diags[0] != want {
+				t.Fatalf("expected exactly %q, got %v", want, diags)
+			}
+		})
+	}
+}
+
+func TestNibBoundary_ReportsNIB001AndNIB002Independently(t *testing.T) {
+	src := "package node\n\nimport (\n\t_ \"github.com/lonegunmanb/sofa/internal/plan\"\n\t_ \"github.com/hashicorp/hcl/v2\"\n)\n"
+	diags := runOnSource(t, "github.com/lonegunmanb/sofa/nib/actor/node", src)
+	if len(diags) != 2 {
+		t.Fatalf("expected 2 diagnostics, got %d: %v", len(diags), diags)
+	}
+	if !strings.Contains(diags[0], "[NIB001]") {
+		t.Fatalf("expected first diagnostic to be [NIB001], got %q", diags[0])
+	}
+	wantNIB002 := fmt.Sprintf(nib002MessageFormat, "github.com/hashicorp/hcl/v2")
+	if diags[1] != wantNIB002 {
+		t.Fatalf("expected second diagnostic %q, got %q", wantNIB002, diags[1])
+	}
+}
+
+func TestNibBoundary_NIB002TestdataFixtures(t *testing.T) {
+	cases := []struct {
+		name      string
+		pkgPath   string
+		fixture   string
+		wantDiags []string
+	}{
+		{
+			name:      "fixture imports hcl directly",
+			pkgPath:   "github.com/lonegunmanb/sofa/nib/fixture/hcldirect",
+			fixture:   filepath.Join("testdata", "src", "nib_hcl_direct", "imports.go.txt"),
+			wantDiags: []string{fmt.Sprintf(nib002MessageFormat, "github.com/hashicorp/hcl/v2")},
+		},
+		{
+			name:      "fixture imports cty json subpackage",
+			pkgPath:   "github.com/lonegunmanb/sofa/nib/fixture/ctyjson",
+			fixture:   filepath.Join("testdata", "src", "nib_cty_json", "imports.go.txt"),
+			wantDiags: []string{fmt.Sprintf(nib002MessageFormat, "github.com/zclconf/go-cty/cty/json")},
+		},
+		{
+			name:      "fixture imports only allowed packages",
+			pkgPath:   "github.com/lonegunmanb/sofa/nib/fixture/allowed",
+			fixture:   filepath.Join("testdata", "src", "nib_allowed", "imports.go.txt"),
+			wantDiags: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := os.ReadFile(tc.fixture)
+			if err != nil {
+				t.Fatalf("read fixture %s: %v", tc.fixture, err)
+			}
+			diags := runOnSource(t, tc.pkgPath, string(raw))
+			if len(diags) != len(tc.wantDiags) {
+				t.Fatalf("expected %d diagnostics, got %d: %v", len(tc.wantDiags), len(diags), diags)
+			}
+			for i, want := range tc.wantDiags {
+				if diags[i] != want {
+					t.Fatalf("diagnostic %d: expected %q, got %q", i, want, diags[i])
+				}
 			}
 		})
 	}

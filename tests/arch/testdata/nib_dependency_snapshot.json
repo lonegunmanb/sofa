@@ -2,6 +2,7 @@
   "schema_version": 1,
   "module": "github.com/lonegunmanb/sofa",
   "tracked_targets": {
+    "git": "github.com/go-git/go-git",
     "go_cty": "github.com/zclconf/go-cty",
     "golden": "github.com/lonegunmanb/golden",
     "hcl": "github.com/hashicorp/hcl",

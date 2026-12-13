@@ -30,8 +30,6 @@ import (
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/zclconf/go-cty/cty"
-	ctyjson "github.com/zclconf/go-cty/cty/json"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -137,9 +135,7 @@ func TestLocalLoopbackBridgeAllRPCsAndSecurity(t *testing.T) {
 	matHarnessEnv, err := runtime.MaterializeHarnessEnv(map[string]string{"H_TOKEN": "HARNESS_SECRET"}, lookupEnv)
 	require.NoError(t, err)
 
-	optsJSON, err := ctyjson.Marshal(cty.ObjectVal(map[string]cty.Value{
-		"max_steps": cty.NumberIntVal(12),
-	}), cty.Object(map[string]cty.Type{"max_steps": cty.Number}))
+	optsJSON, err := json.Marshal(map[string]int{"max_steps": 12})
 	require.NoError(t, err)
 
 	// 4. OpenSession error propagation (missing resume session & unsupported provider).

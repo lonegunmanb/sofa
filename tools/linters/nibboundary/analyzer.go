@@ -5,11 +5,16 @@
 //     nib/internal/..., and external _test packages) MUST NOT import
 //     sofa-private packages under internal/, cmd/, or tools/.
 //
+//   - Any package under github.com/lonegunmanb/sofa/nib MUST NOT import the
+//     HCL/DAG toolchain (golden, hashicorp/hcl, zclconf/go-cty) so the
+//     substrate stays a pure Go worker runtime.
+//
 // This guarantees nib/ remains cleanly extractable into a standalone Go module
 // and directly importable by downstream projects such as r42.
 package nibboundary
 
 import (
+	"go/ast"
 	"go/types"
 	"path/filepath"
 	"strconv"
@@ -21,13 +26,14 @@ import (
 const (
 	modulePrefix = "github.com/lonegunmanb/sofa/"
 	msgNIB001    = "[NIB001] nib package must not import sofa-private package %q | FIX: move shared types/helpers into nib/ or inject sofa-specific behavior via an interface."
+	msgNIB002    = "[NIB002] nib package must remain HCL/DAG-agnostic and must not import %q | FIX: move HCL/cty schema or evaluation logic to sofa/internal/ and pass pure Go DTOs or json.RawMessage into nib/."
 )
 
 // Analyzer reports NIB001 violations when any nib/... package imports a
 // sofa-private package (internal/..., cmd/..., or tools/...).
 var Analyzer = &analysis.Analyzer{
 	Name: "nibboundary",
-	Doc:  "checks that nib/... packages never import sofa/internal/..., sofa/cmd/..., or sofa/tools/... (NIB001)",
+	Doc:  "checks that nib/... packages never import sofa/internal/..., sofa/cmd/..., sofa/tools/... (NIB001), or HCL/DAG packages (NIB002)",
 	Run:  run,
 }
 
@@ -41,12 +47,22 @@ func run(pass *analysis.Pass) (any, error) {
 			if err != nil {
 				continue
 			}
-			if isForbiddenImport(importPath) {
-				pass.Reportf(spec.Pos(), msgNIB001, importPath)
-			}
+			reportImport(pass, spec, importPath)
 		}
 	}
 	return nil, nil
+}
+
+// reportImport applies each boundary rule independently so a file that mixes
+// sofa-private and HCL/DAG imports receives one diagnostic per violation.
+func reportImport(pass *analysis.Pass, spec *ast.ImportSpec, importPath string) {
+	if isForbiddenImport(importPath) {
+		pass.Reportf(spec.Pos(), msgNIB001, importPath)
+		return
+	}
+	if isHCLDAGImport(importPath) {
+		pass.Reportf(spec.Pos(), msgNIB002, importPath)
+	}
 }
 
 // isTargetNibPkg reports whether pkg lives under the top-level nib/ tree.
@@ -92,6 +108,27 @@ func isForbiddenImport(importPath string) bool {
 	}
 	for _, root := range forbiddenRoots {
 		if rel == root || strings.HasPrefix(rel, root+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// hclDAGRoots are the HCL/DAG toolchain roots that must never appear inside
+// nib/. Matching is anchored on path boundaries so modules such as
+// "github.com/hashicorp/hclog" are not mistaken for "github.com/hashicorp/hcl".
+var hclDAGRoots = []string{
+	"github.com/lonegunmanb/golden",
+	"github.com/hashicorp/hcl",
+	"github.com/zclconf/go-cty",
+}
+
+// isHCLDAGImport reports whether importPath is the HCL/DAG root itself or one of
+// its subpackages.
+func isHCLDAGImport(importPath string) bool {
+	p := filepath.ToSlash(importPath)
+	for _, root := range hclDAGRoots {
+		if p == root || strings.HasPrefix(p, root+"/") {
 			return true
 		}
 	}

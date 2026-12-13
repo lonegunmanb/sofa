@@ -45,14 +45,27 @@ type trackedTarget struct {
 	prefix string
 }
 
-var trackedTargets = []trackedTarget{
+// nib002Targets are the three import roots the fixed [NIB002] rule forbids inside nib/.
+var nib002Targets = []trackedTarget{
 	{label: "hcl", prefix: "github.com/hashicorp/hcl"},
 	{label: "go_cty", prefix: "github.com/zclconf/go-cty"},
 	{label: "golden", prefix: "github.com/lonegunmanb/golden"},
-	{label: "nib_plan", prefix: sofaModule + "/nib/plan"},
-	{label: "nib_actor_config", prefix: sofaModule + "/nib/actor/config"},
-	{label: "sofa_internal", prefix: sofaModule + "/internal"},
 }
+
+// gitCouplingTarget is tracked alongside [NIB002] as a Stage C architecture assertion: Slice 201
+// also requires nib to reach zero Git coupling, but that requirement is not one of the three
+// [NIB002] analyzer roots.
+var gitCouplingTarget = trackedTarget{label: "git", prefix: "github.com/go-git/go-git"}
+
+// externalCouplingTargets are all external modules the Stage C clean state must exclude. They are
+// tracked both as direct imports and as transitively reachable targets.
+var externalCouplingTargets = append([]trackedTarget{gitCouplingTarget}, nib002Targets...)
+
+var trackedTargets = append(externalCouplingTargets,
+	trackedTarget{label: "nib_plan", prefix: sofaModule + "/nib/plan"},
+	trackedTarget{label: "nib_actor_config", prefix: sofaModule + "/nib/actor/config"},
+	trackedTarget{label: "sofa_internal", prefix: sofaModule + "/internal"},
+)
 
 // listedPackage is the subset of `go list -json` the audit consumes.
 type listedPackage struct {
@@ -123,10 +136,29 @@ func TestNibImportsNoSofaInternal(t *testing.T) {
 	}
 }
 
-// TestNibHasZeroHCLAndLegacyCoupling is the Slice 200 acceptance gate: after
-// the business and legacy execution stack moved back to sofa/internal, no nib
-// package may transitively reach golden, HCL, cty, nib/plan, nib/actor/config,
-// or sofa/internal.
+// TestNibImportsNoHCLDAGOrGit enforces the [NIB002] direct-import rule at the
+// graph level (golden, HCL, cty) plus the Stage C zero-Git architecture assertion.
+func TestNibImportsNoHCLDAGOrGit(t *testing.T) {
+	snapshot := stage13Snapshot(t)
+
+	for path, pkg := range snapshot.NibPackages {
+		for _, importPath := range pkg.Imports {
+			for _, target := range nib002Targets {
+				if under(importPath, target.prefix) {
+					t.Errorf("%s imports %s; [NIB002] forbids nib -> %s", path, importPath, target.label)
+				}
+			}
+			if under(importPath, gitCouplingTarget.prefix) {
+				t.Errorf("%s imports %s; the Stage C architecture assertion forbids nib -> Git", path, importPath)
+			}
+		}
+	}
+}
+
+// TestNibHasZeroHCLAndLegacyCoupling is the Slice 200/201 acceptance gate:
+// after the business and legacy execution stack moved back to sofa/internal, no
+// nib package may transitively reach golden, HCL, cty, Git, nib/plan,
+// nib/actor/config, or sofa/internal.
 func TestNibHasZeroHCLAndLegacyCoupling(t *testing.T) {
 	snapshot := stage13Snapshot(t)
 
