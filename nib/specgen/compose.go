@@ -7,7 +7,6 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -43,19 +42,33 @@ type ComposeUnit struct {
 	// TicketClaims is the flat ticket/claim pairing the model needs to relate a
 	// dispatched ticket to the claim it leases.
 	TicketClaims []TicketClaimPair `json:"ticket_claims,omitempty"`
+	// Pattern selects the interaction skeleton. It is optional: a declaration
+	// without pattern= falls back to the module-name mapping so the original
+	// MergeRegistryCluster file keeps rendering unchanged.
+	Pattern string `json:"pattern,omitempty"`
+	// Clock is the optional discrete logical clock the pattern advances.
+	Clock *ComposeClock `json:"clock,omitempty"`
+	// Invariants and Properties are the cfg obligations. Empty means the
+	// selected pattern's defaults.
+	Invariants []string `json:"invariants,omitempty"`
+	Properties []string `json:"properties,omitempty"`
 }
 
-// ComposeWire is one synchronous cluster edge. CallerActor and CalleeActor are
-// the production Actor type names resolved from the wiring receiver/argument
-// expressions.
+// ComposeWire is one synchronous cluster edge. CallerActor and CalleeActor keep
+// the compose-function receiver identifiers, while CallerParticipant and
+// CalleeParticipant resolve those receivers to the declared //sofa:actor types.
 type ComposeWire struct {
 	// Op is the modelled RPC operator name, derived from the callee method by
 	// dropping its `On` handler prefix (`OnReleaseSlot` -> `ReleaseSlot`).
-	Op                  string `json:"op"`
-	Caller              string `json:"caller"`
+	Op     string `json:"op"`
+	Caller string `json:"caller"`
+	// CallerActor is the compose-function receiver identifier (`ctrl`, `task`).
+	// CallerParticipant is the declared //sofa:actor type it resolves to.
 	CallerActor         string `json:"caller_actor"`
+	CallerParticipant   string `json:"caller_participant"`
 	Callee              string `json:"callee"`
 	CalleeActor         string `json:"callee_actor"`
+	CalleeParticipant   string `json:"callee_participant"`
 	AllowTransientError bool   `json:"allow_transient_error"`
 }
 
@@ -153,6 +166,15 @@ func applyComposeDirective(p *parsedSpec, comment *ast.CommentGroup, unit *Compo
 	if raw, ok := directive(comment, "tla:wire_reply"); ok {
 		return false, parseWireReplyDecl(p, comment, unit, raw)
 	}
+	if raw, ok := directive(comment, "tla:logical_clock"); ok {
+		return false, parseLogicalClockDecl(p, comment, unit, raw)
+	}
+	if raw, ok := directive(comment, "tla:invariant"); ok {
+		return false, parseNamedObligation(p, comment, &unit.Invariants, raw, "tla:invariant")
+	}
+	if raw, ok := directive(comment, "tla:property"); ok {
+		return false, parseNamedObligation(p, comment, &unit.Properties, raw, "tla:property")
+	}
 	return false, nil
 }
 
@@ -162,6 +184,7 @@ func parseComposeDecl(p *parsedSpec, comment *ast.CommentGroup, unit *ComposeUni
 		return p.errorf(comment.List[0], "specgen: malformed //sofa:compose directive: %v", err)
 	}
 	unit.Name = strings.TrimSpace(kv["name"])
+	unit.Pattern = strings.TrimSpace(kv["pattern"])
 	for _, spec := range strings.Split(kv["specs"], ",") {
 		if spec = strings.TrimSpace(spec); spec != "" {
 			unit.Specs = append(unit.Specs, spec)
@@ -214,6 +237,33 @@ func parseWireReplyDecl(p *parsedSpec, comment *ast.CommentGroup, unit *ComposeU
 		return p.errorf(comment.List[0], "%s", err)
 	}
 	unit.ReplyDomains[op] = values
+	return nil
+}
+
+// parseLogicalClockDecl parses `//tla:logical_clock name=<var> max=<bound>`.
+func parseLogicalClockDecl(p *parsedSpec, comment *ast.CommentGroup, unit *ComposeUnit, raw string) error {
+	kv, err := parseKVList(raw)
+	if err != nil {
+		return p.errorf(comment.List[0], "specgen: malformed //tla:logical_clock directive: %v", err)
+	}
+	clock := &ComposeClock{Name: strings.TrimSpace(kv["name"]), Max: strings.TrimSpace(kv["max"])}
+	if clock.Name == "" {
+		return p.errorf(comment.List[0], "specgen: //tla:logical_clock requires name=")
+	}
+	if clock.Max == "" {
+		return p.errorf(comment.List[0], "specgen: //tla:logical_clock requires max=")
+	}
+	unit.Clock = clock
+	return nil
+}
+
+// parseNamedObligation appends one cfg obligation operator name.
+func parseNamedObligation(p *parsedSpec, comment *ast.CommentGroup, target *[]string, raw, directiveName string) error {
+	name := strings.TrimSpace(raw)
+	if name == "" || strings.ContainsAny(name, " \t") {
+		return p.errorf(comment.List[0], "specgen: //%s requires a single operator name", directiveName)
+	}
+	*target = append(*target, name)
 	return nil
 }
 
@@ -290,6 +340,7 @@ func (p *parsedSpec) collectComposeWiring(unit *ComposeUnit) error {
 		if !ok || fn.Body == nil {
 			continue
 		}
+		receivers := composeReceivers(fn.Type.Params, unit.Participants)
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			if walkErr != nil {
 				return false
@@ -304,7 +355,7 @@ func (p *parsedSpec) collectComposeWiring(unit *ComposeUnit) error {
 			}
 			switch selector.Sel.Name {
 			case "WireRPC":
-				wire, err := p.composeWire(call)
+				wire, err := p.composeWire(call, receivers)
 				if err != nil {
 					walkErr = err
 					return false
@@ -331,8 +382,36 @@ func (p *parsedSpec) collectComposeWiring(unit *ComposeUnit) error {
 	return walkErr
 }
 
+// composeReceivers maps each compose-function receiver identifier to the
+// //sofa:actor type of the participant in the matching specs= position. The
+// first parameter is the ClusterCtx and carries no participant identity.
+func composeReceivers(params *ast.FieldList, participants []ComposeParticipant) map[string]string {
+	receivers := map[string]string{}
+	if params == nil {
+		return receivers
+	}
+	index := 0
+	for _, field := range params.List {
+		count := len(field.Names)
+		if count == 0 {
+			count = 1
+		}
+		for i := 0; i < count; i++ {
+			name := ""
+			if i < len(field.Names) {
+				name = field.Names[i].Name
+			}
+			if index > 0 && name != "" && name != "_" && index-1 < len(participants) {
+				receivers[name] = participants[index-1].Actor
+			}
+			index++
+		}
+	}
+	return receivers
+}
+
 // composeWire decodes one `actorspec.WireRPC(c, caller, callee, opts...)` call.
-func (p *parsedSpec) composeWire(call *ast.CallExpr) (ComposeWire, error) {
+func (p *parsedSpec) composeWire(call *ast.CallExpr, receivers map[string]string) (ComposeWire, error) {
 	if len(call.Args) < 3 {
 		return ComposeWire{}, p.errorf(call, "specgen: actorspec.WireRPC requires a context, a caller method and a callee method")
 	}
@@ -344,12 +423,22 @@ func (p *parsedSpec) composeWire(call *ast.CallExpr) (ComposeWire, error) {
 	if err != nil {
 		return ComposeWire{}, p.errorf(call, "specgen: actorspec.WireRPC callee: %v", err)
 	}
+	callerActor, ok := receivers[caller.actor]
+	if !ok {
+		return ComposeWire{}, p.errorf(call, "specgen: actorspec.WireRPC caller receiver %q is not a declared participant", caller.actor)
+	}
+	calleeActor, ok := receivers[callee.actor]
+	if !ok {
+		return ComposeWire{}, p.errorf(call, "specgen: actorspec.WireRPC callee receiver %q is not a declared participant", callee.actor)
+	}
 	wire := ComposeWire{
-		Op:          strings.TrimPrefix(callee.name, "On"),
-		Caller:      caller.name,
-		CallerActor: caller.actor,
-		Callee:      callee.name,
-		CalleeActor: callee.actor,
+		Op:                strings.TrimPrefix(callee.name, "On"),
+		Caller:            caller.name,
+		CallerActor:       caller.actor,
+		CallerParticipant: callerActor,
+		Callee:            callee.name,
+		CalleeActor:       callee.actor,
+		CalleeParticipant: calleeActor,
 	}
 	if wire.Op == "" {
 		return ComposeWire{}, p.errorf(call, "specgen: actorspec.WireRPC callee %q has no modelled RPC operator", callee.name)
@@ -465,199 +554,16 @@ func stringLiteral(expr ast.Expr) (string, error) {
 	return strconv.Unquote(lit.Value)
 }
 
-// validate rejects a declaration the frozen cluster model cannot express. It
-// fails closed on every missing or drifted declaration instead of guessing.
+// validate projects the declaration into the generic topology and enforces the
+// selected pattern's contract. It fails closed on every missing or drifted
+// declaration instead of guessing.
 func (u *ComposeUnit) validate() error {
-	if err := u.validateHeader(); err != nil {
-		return err
-	}
-	if err := u.validateProjection(); err != nil {
-		return err
-	}
-	if err := u.validateTicketClaims(); err != nil {
-		return err
-	}
-	if err := u.validateWires(); err != nil {
-		return err
-	}
-	return u.validateOutbox()
-}
-
-func (u *ComposeUnit) validateHeader() error {
-	if u.Name == "" {
-		return fmt.Errorf("//sofa:compose is missing the name= field")
-	}
-	if len(u.Specs) == 0 {
-		return fmt.Errorf("//sofa:compose is missing the specs= field")
-	}
-	return nil
-}
-
-func (u *ComposeUnit) validateProjection() error {
-	for _, name := range []string{"Workers", "Tickets", "Claims"} {
-		if _, err := u.modelSet(name); err != nil {
-			return err
-		}
-	}
-	for _, name := range []string{"MaxQueue", "MaxOutbox", "MaxFaults"} {
-		if _, err := u.modelBound(name); err != nil {
-			return err
-		}
-	}
-	tickets, err := u.modelSet("Tickets")
+	topology, err := u.Topology()
 	if err != nil {
 		return err
 	}
-	maxQueue, err := u.modelBound("MaxQueue")
-	if err != nil {
-		return err
-	}
-	if maxQueue < len(tickets.Values) {
-		return fmt.Errorf("MaxQueue = %d cannot hold the %d declared tickets", maxQueue, len(tickets.Values))
-	}
-	return nil
-}
-
-func (u *ComposeUnit) validateTicketClaims() error {
-	tickets, err := u.modelSet("Tickets")
-	if err != nil {
-		return err
-	}
-	claims, err := u.modelSet("Claims")
-	if err != nil {
-		return err
-	}
-	if len(u.TicketClaims) == 0 {
-		return fmt.Errorf("actorspec.TicketClaim is missing, so the model cannot relate a ticket to its claim")
-	}
-	paired := map[string]bool{}
-	for _, pair := range u.TicketClaims {
-		if !tickets.Has(pair.Ticket) {
-			return fmt.Errorf("actorspec.TicketClaim names ticket %q which is not declared in //tla:model_set Tickets", pair.Ticket)
-		}
-		if !claims.Has(pair.Claim) {
-			return fmt.Errorf("actorspec.TicketClaim names claim %q which is not declared in //tla:model_set Claims", pair.Claim)
-		}
-		if paired[pair.Ticket] {
-			return fmt.Errorf("actorspec.TicketClaim pairs ticket %q more than once", pair.Ticket)
-		}
-		paired[pair.Ticket] = true
-	}
-	for _, ticket := range tickets.Values {
-		if !paired[ticket] {
-			return fmt.Errorf("actorspec.TicketClaim does not pair ticket %q", ticket)
-		}
-	}
-	return nil
-}
-
-func (u *ComposeUnit) validateWires() error {
-	wired := map[string]bool{}
-	for _, wire := range u.Wires {
-		if wired[wire.Op] {
-			return fmt.Errorf("actorspec.WireRPC declares the %s edge more than once", wire.Op)
-		}
-		wired[wire.Op] = true
-	}
-	for _, op := range composeRequiredOps {
-		if !wired[op] {
-			return fmt.Errorf("actorspec.WireRPC is missing the %s edge", op)
-		}
-		declared := u.ReplyDomains[op]
-		if len(declared) == 0 {
-			return fmt.Errorf("//tla:wire_reply is missing the %s reply domain", op)
-		}
-		for _, outcome := range composeRequiredReplyDomains[op] {
-			if !containsString(declared, outcome) {
-				return fmt.Errorf("//tla:wire_reply %s does not declare the %q reply the cluster model handles", op, outcome)
-			}
-		}
-	}
-	for op := range wired {
-		if !containsString(composeRequiredOps, op) {
-			return fmt.Errorf("actorspec.WireRPC declares the %s edge, which the cluster model does not describe", op)
-		}
-	}
-	return nil
-}
-
-func (u *ComposeUnit) validateOutbox() error {
-	if len(u.Outboxes) == 0 {
-		return fmt.Errorf("actorspec.WireOutbox is missing, so the cluster has no consuming outbox")
-	}
-	if len(u.Outboxes) > 1 {
-		return fmt.Errorf("the cluster model describes exactly one consuming outbox, got %d", len(u.Outboxes))
-	}
-	if u.Outboxes[0] != composeRequiredOutbox {
-		return fmt.Errorf("actorspec.WireOutbox must be {%s, %s, %s, %s}, got {%s, %s, %s, %s}",
-			composeRequiredOutbox.From, composeRequiredOutbox.Boundary, composeRequiredOutbox.To, composeRequiredOutbox.Handler,
-			u.Outboxes[0].From, u.Outboxes[0].Boundary, u.Outboxes[0].To, u.Outboxes[0].Handler)
-	}
-	return nil
-}
-
-// modelSet returns the declared model set with the given name.
-func (u *ComposeUnit) modelSet(name string) (ModelSetIR, error) {
-	for _, set := range u.ModelSets {
-		if set.Name == name {
-			return set, nil
-		}
-	}
-	return ModelSetIR{}, fmt.Errorf("//tla:model_set %s is required by the cluster model", name)
-}
-
-// modelBound returns the declared bound with the given name.
-func (u *ComposeUnit) modelBound(name string) (int, error) {
-	for _, bound := range u.ModelBounds {
-		if bound.Name == name {
-			return bound.Value, nil
-		}
-	}
-	return 0, fmt.Errorf("//tla:bound %s is required by the cluster model", name)
+	return topology.validate()
 }
 
 // Has reports whether the model set declares a value.
 func (s ModelSetIR) Has(value string) bool { return containsString(s.Values, value) }
-
-// replyValues is the union of every declared reply outcome plus the packet's
-// own "no reply yet" marker, sorted so the generated model is byte-stable.
-func (u *ComposeUnit) replyValues() []string {
-	seen := map[string]bool{"none": true}
-	values := []string{"none"}
-	for _, outcomes := range u.ReplyDomains {
-		for _, outcome := range outcomes {
-			if seen[outcome] {
-				continue
-			}
-			seen[outcome] = true
-			values = append(values, outcome)
-		}
-	}
-	sort.Strings(values)
-	return values
-}
-
-// ops returns the modelled RPC method set in declaration order, which is also
-// the order the generated model lists.
-func (u *ComposeUnit) ops() []string {
-	ops := append([]string(nil), composeRequiredOps...)
-	sort.Strings(ops)
-	return ops
-}
-
-// ticketClaimPairs returns the declared pairing in ticket model-set order.
-func (u *ComposeUnit) ticketClaimPairs() []TicketClaimPair {
-	tickets, err := u.modelSet("Tickets")
-	if err != nil {
-		return nil
-	}
-	byTicket := map[string]string{}
-	for _, pair := range u.TicketClaims {
-		byTicket[pair.Ticket] = pair.Claim
-	}
-	pairs := make([]TicketClaimPair, 0, len(tickets.Values))
-	for _, ticket := range tickets.Values {
-		pairs = append(pairs, TicketClaimPair{Ticket: ticket, Claim: byTicket[ticket]})
-	}
-	return pairs
-}
