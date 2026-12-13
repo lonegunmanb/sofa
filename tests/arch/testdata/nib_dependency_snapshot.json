@@ -94,21 +94,16 @@
         "github.com/lonegunmanb/sofa/nib/actor/relay",
         "github.com/lonegunmanb/sofa/nib/daprhost",
         "github.com/lonegunmanb/sofa/nib/devicehealth",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/protocol",
-        "github.com/lonegunmanb/sofa/nib/sandbox/spec",
         "github.com/lonegunmanb/sofa/nib/sched"
-      ],
-      "targets": [
-        "go_cty",
-        "golden",
-        "hcl"
       ]
     },
     "github.com/lonegunmanb/sofa/nib/actor/registry/domain": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/actor/registry",
         "github.com/lonegunmanb/sofa/nib/devicehealth",
-        "github.com/lonegunmanb/sofa/nib/sandbox/spec",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/sched",
         "github.com/lonegunmanb/sofa/nib/spec"
       ],
@@ -448,6 +443,7 @@
     "github.com/lonegunmanb/sofa/nib/sandbox/runtime": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/harness/installer",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/sandbox/spec",
         "github.com/lonegunmanb/sofa/nib/spec"
       ],

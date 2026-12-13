@@ -15,11 +15,10 @@ import (
 	"strconv"
 	"strings"
 
-	corespec "github.com/lonegunmanb/sofa/nib/spec"
-
 	"github.com/lonegunmanb/sofa/nib/harness/installer"
 	"github.com/lonegunmanb/sofa/nib/model"
 	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
 )
 
 const (

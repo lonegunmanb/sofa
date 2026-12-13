@@ -16,9 +16,8 @@ import (
 	"strings"
 	"time"
 
-	corespec "github.com/lonegunmanb/sofa/nib/spec"
-
 	"github.com/lonegunmanb/sofa/nib/model"
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
 )
 
 // hostEnvStripKeys are the exact, case-insensitive environment keys removed before launching a
