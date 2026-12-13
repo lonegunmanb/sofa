@@ -1,7 +1,7 @@
 package git
 
 import (
-	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
+	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 )
 
 // The Git boundary moved into the nib Worker executor SPI so the daemon can consume it without

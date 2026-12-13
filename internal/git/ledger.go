@@ -2,8 +2,8 @@
 package git
 
 import (
+	"github.com/lonegunmanb/sofa/internal/git/substrate"
 	"github.com/lonegunmanb/sofa/nib/brand"
-	"github.com/lonegunmanb/sofa/nib/gitx"
 )
 
 // The managed-branch naming scheme and the Run branch-ownership ledger are product-neutral

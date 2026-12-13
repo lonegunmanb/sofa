@@ -12,7 +12,7 @@ import (
 	"strings"
 	"sync"
 
-	nibspec "github.com/lonegunmanb/sofa/nib/spec"
+	nibspec "github.com/lonegunmanb/sofa/internal/spec"
 )
 
 const (

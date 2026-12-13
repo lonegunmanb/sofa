@@ -4,7 +4,7 @@ import (
 	"context"
 
 	"github.com/lonegunmanb/sofa/internal/git"
-	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
+	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 )
 
 // SofaMergeExecutor adapts ExecuteMergeCandidate to the substrate MergeExecutor SPI. It is the sofa

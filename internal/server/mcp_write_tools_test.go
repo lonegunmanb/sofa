@@ -16,13 +16,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/lonegunmanb/sofa/internal/actor/config"
+	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/legacy/node"
+	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/session"
-	"github.com/lonegunmanb/sofa/nib/actor/config"
-	"github.com/lonegunmanb/sofa/nib/actor/node"
-	"github.com/lonegunmanb/sofa/nib/actor/run"
-	"github.com/lonegunmanb/sofa/nib/mcpserver"
 )
 
 // --- slice 117: the eleven control-plane write tools ------------------------

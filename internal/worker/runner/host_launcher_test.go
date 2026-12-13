@@ -15,13 +15,14 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-hclog"
+	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/zclconf/go-cty/cty"
 )
 
 type recordingLauncher struct {
@@ -101,6 +102,32 @@ func TestDispatchSessionLauncherMissingSubLauncher(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.Equal(t, `worker runner: no session launcher configured for sandbox runtime "podman"`, err.Error())
+}
+
+func TestHostSessionLauncherValidatesHarnessOptionsBeforePluginLookup(t *testing.T) {
+	launcher := &HostSessionLauncher{}
+	handle, err := launcher.Launch(context.Background(), SessionLaunchRequest{
+		Phase:       "work",
+		Harness:     harnessspec.HarnessConfig{Name: "invalidoptions", Options: cty.StringVal("not-an-object")},
+		MountLayout: sandboxruntime.SessionMountLayout{HostWorkspaceDir: t.TempDir()},
+		ResolveOpts: harnessinstaller.ResolveOptions{PluginDir: t.TempDir()},
+	})
+	assert.Nil(t, handle)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "harness options must be an object or map")
+}
+
+func TestContainerSessionLauncherValidatesHarnessOptionsBeforePluginLookup(t *testing.T) {
+	launcher := &ContainerSessionLauncher{}
+	handle, err := launcher.Launch(context.Background(), SessionLaunchRequest{
+		Phase:       "work",
+		Harness:     harnessspec.HarnessConfig{Name: "invalidoptions", Options: cty.StringVal("not-an-object")},
+		Platform:    harnessinstaller.Platform{OS: "linux", Arch: "amd64"},
+		ResolveOpts: harnessinstaller.ResolveOptions{PluginDir: t.TempDir()},
+	})
+	assert.Nil(t, handle)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "harness options must be an object or map")
 }
 
 func TestNormalizeHostArch(t *testing.T) {

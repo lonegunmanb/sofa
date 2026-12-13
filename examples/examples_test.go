@@ -11,15 +11,15 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/golden"
+	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/applyeval"
+	"github.com/lonegunmanb/sofa/internal/config"
+	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	"github.com/lonegunmanb/sofa/internal/project"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
-	actorcfg "github.com/lonegunmanb/sofa/nib/actor/config"
-	"github.com/lonegunmanb/sofa/nib/config"
 	"github.com/lonegunmanb/sofa/nib/harness/installer"
-	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
-	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -216,7 +216,7 @@ func TestInstallLocalPluginsOutputLayoutMatchesHarnessInstaller(t *testing.T) {
 	platform := installer.Platform{OS: "linux", Arch: "amd64"}
 	opts := installer.ResolveOptions{PluginDir: pluginDir}
 
-	copilotPrepared, err := inst.Prepare(context.Background(), harnessspec.HarnessConfig{Name: "copilot"}, platform, opts)
+	copilotPrepared, err := inst.Prepare(context.Background(), harnessspec.HarnessConfig{Name: "copilot"}.Pure(), platform, opts)
 	require.NoError(t, err)
 	assert.Equal(t, "/.sofa/harness/sofa-harness-copilot", copilotPrepared.ContainerPath)
 
@@ -248,7 +248,7 @@ func TestInstallLocalPluginsOutputLayoutMatchesHarnessInstaller(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "#!/bin/sh\necho fake-copilot\n", string(replacedBytes))
 
-	agPrepared, err := inst.Prepare(context.Background(), harnessspec.HarnessConfig{Name: "agy"}, platform, opts)
+	agPrepared, err := inst.Prepare(context.Background(), harnessspec.HarnessConfig{Name: "agy"}.Pure(), platform, opts)
 	require.NoError(t, err)
 	assert.Equal(t, "/.sofa/harness/sofa-harness-agy", agPrepared.ContainerPath)
 
@@ -285,7 +285,7 @@ func TestInstallLocalPluginsDefaultBundlerModeWithSeededCache(t *testing.T) {
 	inst := installer.NewInstaller()
 	prepared, err := inst.Prepare(
 		context.Background(),
-		harnessspec.HarnessConfig{Name: "copilot"},
+		harnessspec.HarnessConfig{Name: "copilot"}.Pure(),
 		installer.Platform{OS: "linux", Arch: "amd64"},
 		installer.ResolveOptions{PluginDir: pluginDir},
 	)
@@ -331,7 +331,7 @@ func TestInstallLocalPluginsHostCopilotAcceptedByInstaller(t *testing.T) {
 	inst := installer.NewInstaller()
 	prepared, err := inst.Prepare(
 		context.Background(),
-		harnessspec.HarnessConfig{Name: "copilot"},
+		harnessspec.HarnessConfig{Name: "copilot"}.Pure(),
 		installer.Platform{OS: runtime.GOOS, Arch: runtime.GOARCH},
 		installer.ResolveOptions{PluginDir: pluginDir},
 	)

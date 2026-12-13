@@ -9,8 +9,8 @@ import (
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
 	internalartifact "github.com/lonegunmanb/sofa/internal/artifact"
+	nibspec "github.com/lonegunmanb/sofa/internal/spec"
 	nibartifact "github.com/lonegunmanb/sofa/nib/artifact"
-	nibspec "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/zclconf/go-cty/cty"
 )
 

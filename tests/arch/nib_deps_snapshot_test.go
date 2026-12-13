@@ -123,29 +123,17 @@ func TestNibImportsNoSofaInternal(t *testing.T) {
 	}
 }
 
-// TestNibTrackedCouplingIsRecorded proves the snapshot actually captures the
-// Stage 13 unwind targets instead of silently dropping them.
-func TestNibTrackedCouplingIsRecorded(t *testing.T) {
+// TestNibHasZeroHCLAndLegacyCoupling is the Slice 200 acceptance gate: after
+// the business and legacy execution stack moved back to sofa/internal, no nib
+// package may transitively reach golden, HCL, cty, nib/plan, nib/actor/config,
+// or sofa/internal.
+func TestNibHasZeroHCLAndLegacyCoupling(t *testing.T) {
 	snapshot := stage13Snapshot(t)
 
-	recorded := map[string][]string{}
 	for path, pkg := range snapshot.NibPackages {
 		for _, target := range pkg.Targets {
-			recorded[target] = append(recorded[target], path)
+			t.Errorf("%s still depends on %s after the Stage 13 relocation", path, target)
 		}
-	}
-	for _, target := range trackedTargets {
-		if target.label == "sofa_internal" {
-			if len(recorded[target.label]) != 0 {
-				t.Fatalf("nib unexpectedly depends on sofa/internal: %v", recorded[target.label])
-			}
-			continue
-		}
-		if len(recorded[target.label]) == 0 {
-			t.Fatalf("snapshot recorded no nib package depending on %s (%s)", target.label, target.prefix)
-		}
-		sort.Strings(recorded[target.label])
-		t.Logf("%s (%s): %v", target.label, target.prefix, recorded[target.label])
 	}
 }
 

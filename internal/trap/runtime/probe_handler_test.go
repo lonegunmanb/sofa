@@ -16,11 +16,11 @@ import (
 
 	actionruntime "github.com/lonegunmanb/sofa/internal/action/runtime"
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
+	"github.com/lonegunmanb/sofa/internal/plan"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
-	"github.com/lonegunmanb/sofa/nib/plan"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"

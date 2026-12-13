@@ -9,16 +9,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
+	"github.com/lonegunmanb/sofa/internal/legacy/node"
+	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	"github.com/lonegunmanb/sofa/internal/plan"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
-	"github.com/lonegunmanb/sofa/nib/actor/node"
-	"github.com/lonegunmanb/sofa/nib/actor/run"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	"github.com/lonegunmanb/sofa/nib/plan"
-	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
-	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 	"github.com/zclconf/go-cty/cty"
 )
 

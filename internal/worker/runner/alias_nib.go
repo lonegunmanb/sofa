@@ -1,7 +1,7 @@
 package runner
 
 import (
-	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
+	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 )
 
 // The Worker executor SPI moved into nib/worker/executor so the Worker daemon can consume it

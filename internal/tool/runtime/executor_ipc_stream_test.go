@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lonegunmanb/sofa/internal/plan"
 	ctyvalidator "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/lonegunmanb/sofa/nib/redact"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"

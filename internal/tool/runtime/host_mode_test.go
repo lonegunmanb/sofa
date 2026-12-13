@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lonegunmanb/sofa/internal/plan"
 	ctyvalidator "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator"
-	"github.com/lonegunmanb/sofa/nib/plan"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	"github.com/stretchr/testify/assert"

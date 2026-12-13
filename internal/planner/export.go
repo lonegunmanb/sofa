@@ -15,19 +15,19 @@ import (
 	"github.com/lonegunmanb/golden"
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
 	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
+	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	mcpspec "github.com/lonegunmanb/sofa/internal/mcp/spec"
 	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
+	modulespec "github.com/lonegunmanb/sofa/internal/module/spec"
+	"github.com/lonegunmanb/sofa/internal/plan"
+	providerspec "github.com/lonegunmanb/sofa/internal/provider"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	sourcespec "github.com/lonegunmanb/sofa/internal/source"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
+	toolspec "github.com/lonegunmanb/sofa/internal/tool/spec"
 	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/harness"
-	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
-	mcpspec "github.com/lonegunmanb/sofa/nib/mcp/spec"
-	modulespec "github.com/lonegunmanb/sofa/nib/module/spec"
-	"github.com/lonegunmanb/sofa/nib/plan"
-	providerspec "github.com/lonegunmanb/sofa/nib/provider"
-	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
-	toolspec "github.com/lonegunmanb/sofa/nib/tool/spec"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
@@ -182,7 +182,7 @@ func checkHarnessLock(opts ExportOptions, b *harnessspec.HarnessBlock, lockFile 
 	if !opts.RequirePluginLock {
 		return nil
 	}
-	return harness.CanSatisfyHarnessLock(b.HarnessConfig(), lockFile)
+	return harness.CanSatisfyHarnessLock(b.HarnessConfig().Pure(), lockFile)
 }
 
 func (c *SofaConfig) exportDependencyMap(exportedAddrs map[string]struct{}) (map[string][]string, error) {

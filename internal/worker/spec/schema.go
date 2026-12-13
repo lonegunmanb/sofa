@@ -13,16 +13,15 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
 	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
+	"github.com/lonegunmanb/sofa/internal/provider"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
-	"github.com/lonegunmanb/sofa/nib/provider"
-	nibspec "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
 	"github.com/zclconf/go-cty/cty/function"
 )
 
 const (
-	DefaultMaxProtocolAttempts = nibspec.DefaultMaxProtocolAttempts
+	DefaultMaxProtocolAttempts = corespec.DefaultMaxProtocolAttempts
 	DefaultCheckpointRounds    = 5
 	DefaultCheckpointToolCalls = 50
 	DefaultCheckpointInterval  = 20 * time.Minute
