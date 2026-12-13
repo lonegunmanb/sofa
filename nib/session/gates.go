@@ -711,11 +711,13 @@ func (g *GateController) PostToolUse(_ context.Context, input runtime.PostToolUs
 		res, found = g.inFlightNonHost[key]
 		if found {
 			delete(g.inFlightNonHost, key)
-			if res.quotaReserved {
+			if res.quotaReserved && input.Succeeded {
 				// Remember the reservation so a later definitive
 				// PostToolUse(Succeeded=false) for the same call still rolls
 				// back quota even though the reservation is already released
 				// (e.g. an event fallback already reported it as succeeded).
+				// When the first PostToolUse already reports failure, quota is
+				// rolled back immediately below and must not be refunded again.
 				g.fallbackQuotaByCall[key] = res.toolName
 			}
 		} else if fallbackTool, pending := g.fallbackQuotaByCall[key]; pending {
