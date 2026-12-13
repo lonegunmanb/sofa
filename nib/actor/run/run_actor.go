@@ -5557,7 +5557,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	}
 	// An unknown node is rejected before the ledger merge, exactly as before: a stray event must
 	// never mutate the authoritative branch ledger.
-	rec, notFoundResp := lookupNodeEventRecord(st, notice)
+	_, notFoundResp := lookupNodeEventRecord(st, notice)
 	if notFoundResp != nil {
 		a.mu.Unlock()
 		return notFoundResp, nil
@@ -5595,6 +5595,16 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	if stateErr != nil || gone {
 		a.mu.Unlock()
 		return &OnNodeEventResp{Accepted: false, ErrorCode: ErrCodeNotFound}, nil //nolint:nilerr // a missing run after archive reload is surfaced as NotFound
+	}
+	// The archive load releases a.mu. A concurrent RerunNode may have installed a durable fence
+	// before this state reload, so repeat the pre-ledger stale check against the latest state.
+	if rerunEventFenceRejects(&st, notice.NodeAddr, notice.Epoch) {
+		a.mu.Unlock()
+		return &OnNodeEventResp{
+			Accepted:   false,
+			StaleEpoch: true,
+			RunStatus:  st.Status,
+		}, nil
 	}
 	rec, earlyResp, handled, unlocked := a.checkNodeEventIntakeLocked(ctx, st, notice)
 	if handled {
@@ -5783,6 +5793,9 @@ func (a *RunActor) handleDuplicateNodeEventLocked(ctx context.Context, st persis
 
 // nodeEventStaleResp rejects a stale epoch or a superseded same-epoch progress event.
 func nodeEventStaleResp(st persistedRunState, rec *nodeStateRecord, notice *node.NodeEventNotification) (*OnNodeEventResp, bool) {
+	if rerunEventFenceRejects(&st, notice.NodeAddr, notice.Epoch) {
+		return &OnNodeEventResp{Accepted: false, StaleEpoch: true, RunStatus: st.Status}, true
+	}
 	if notice.Epoch > 0 && rec.CurrentEpoch > notice.Epoch {
 		return &OnNodeEventResp{Accepted: false, StaleEpoch: true, RunStatus: st.Status}, true
 	}

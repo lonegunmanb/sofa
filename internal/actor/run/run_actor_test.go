@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -3040,6 +3041,28 @@ func (c *failingResetNodeController) ResetForRerun(
 	return nil, c.err
 }
 
+type blockingFirstGetStore struct {
+	blob.Store
+	mu      sync.Mutex
+	blocked bool
+	started chan struct{}
+	release <-chan struct{}
+}
+
+func (s *blockingFirstGetStore) Get(ctx context.Context, key, expectedSHA256 string) (io.ReadCloser, blob.ObjectMeta, error) {
+	s.mu.Lock()
+	block := !s.blocked
+	if block {
+		s.blocked = true
+	}
+	s.mu.Unlock()
+	if block {
+		close(s.started)
+		<-s.release
+	}
+	return s.Store.Get(ctx, key, expectedSHA256)
+}
+
 func TestRunActor_RerunNodeAsyncReturnsBeforeResetRPC(t *testing.T) {
 	t.Parallel()
 	pub := &relayAsyncPublisher{}
@@ -3308,6 +3331,67 @@ worker "w1" {
 	assert.Equal(t, run.ErrCodeConflict, second.ErrorCode)
 	assert.Contains(t, second.ErrorMessage, "previous node rerun")
 	assert.Empty(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").resetCalls)
+}
+
+func TestRunActor_NodeEventReloadRechecksPendingRerunFence(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-rerun-event-reload", `
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+}
+`)
+	release := make(chan struct{})
+	blockingStore := &blockingFirstGetStore{
+		Store:   h.blobStore,
+		started: make(chan struct{}),
+		release: release,
+	}
+	fresh := run.NewRunActor(run.RunOptions{
+		Hooks:             sofahooks.SofaRunHooks{},
+		BlobStore:         blockingStore,
+		BundleCacheRoot:   t.TempDir(),
+		NodeController:    h.nodeCtrl,
+		MergeController:   h.mergeCtrl,
+		OperatorIndex:     &operatorAdapter{op: h.opActor},
+		ConfigManager:     h.cfgMgr,
+		EventPublisher:    h.events,
+		ReminderScheduler: h.remSched,
+		GitAdapter:        h.gitAdapter,
+		ProcessLister:     h.procLister,
+		ActionDispatcher:  h.actionDisp,
+		Clock:             h.clock.Now,
+		RelayPublisher:    &relayAsyncPublisher{},
+	})
+	fresh.SetID(h.runID)
+	fresh.SetStateManager(h.runSM)
+
+	eventDone := make(chan *run.OnNodeEventResp, 1)
+	go func() {
+		resp, _ := fresh.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+			RunID:    h.runID,
+			NodeAddr: "worker.w1",
+			Epoch:    1,
+			Status:   node.StatusFailed,
+		})
+		eventDone <- resp
+	}()
+	<-blockingStore.started
+
+	accepted, err := fresh.RerunNode(h.ctx, &run.RerunNodeReq{NodeAddr: "worker.w1"})
+	require.NoError(t, err)
+	require.True(t, accepted.Accepted)
+	close(release)
+
+	select {
+	case resp := <-eventDone:
+		require.NotNil(t, resp)
+		assert.True(t, resp.StaleEpoch,
+			"the post-archive-load state must reapply the rerun fence installed while the lock was released")
+	case <-time.After(time.Second):
+		t.Fatal("OnNodeEvent did not resume after archive load was released")
+	}
 }
 
 // countingOperatorIndex records how often the global OperatorActor index is written.
