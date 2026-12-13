@@ -3026,6 +3026,20 @@ func (c *blockingResetNodeController) ResetForRerun(
 	return c.NodeController.ResetForRerun(ctx, runID, canonicalNodeAddr, req)
 }
 
+type failingResetNodeController struct {
+	run.NodeController
+	err error
+}
+
+func (c *failingResetNodeController) ResetForRerun(
+	context.Context,
+	string,
+	string,
+	*node.ResetForRerunReq,
+) (*node.ResetForRerunResp, error) {
+	return nil, c.err
+}
+
 func TestRunActor_RerunNodeAsyncReturnsBeforeResetRPC(t *testing.T) {
 	t.Parallel()
 	pub := &relayAsyncPublisher{}
@@ -3164,6 +3178,94 @@ worker "w1" {
 	})
 	require.NoError(t, err)
 	assert.True(t, late.StaleEpoch, "the rerun fence remains active after recovery is checkpointed")
+}
+
+func TestRunActor_RerunNodeRetryUsesReminderWithoutImmediateWake(t *testing.T) {
+	t.Parallel()
+	pub := &relayAsyncPublisher{}
+	h := startAfterChainRunWithNodeControllerTuned(t, "run-rerun-retry-reminder", `
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+}
+`, func(inner *fakeNodeController) run.NodeController {
+		return &failingResetNodeController{
+			NodeController: inner,
+			err:            errors.New("node actor temporarily unavailable"),
+		}
+	}, func(opts *run.RunOptions) {
+		opts.RelayPublisher = pub
+	})
+
+	accepted, err := h.runClient.RerunNode(h.ctx, &run.RerunNodeReq{NodeAddr: "worker.w1"})
+	require.NoError(t, err)
+	require.True(t, accepted.Accepted)
+	wakesBefore := len(pub.wakeSnapshot())
+	h.remSched.mu.Lock()
+	remindersBefore := len(h.remSched.dueTimes)
+	h.remSched.mu.Unlock()
+
+	retry, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "rerun_retry_test"})
+	require.NoError(t, err)
+	require.NotNil(t, retry)
+	assert.Contains(t, retry.ErrorMessage, "temporarily unavailable")
+	assert.Len(t, pub.wakeSnapshot(), wakesBefore,
+		"a failed recovery action must not immediately republish its own wake")
+	h.remSched.mu.Lock()
+	assert.Greater(t, len(h.remSched.dueTimes), remindersBefore,
+		"the periodic reminder remains the retry source")
+	h.remSched.mu.Unlock()
+}
+
+func TestRunActor_DeleteRunCancelsPendingRerunRecovery(t *testing.T) {
+	t.Parallel()
+	pub := &relayAsyncPublisher{}
+	h := startAfterChainRunTuned(t, "run-rerun-delete", `
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+}
+`, func(opts *run.RunOptions) {
+		opts.RelayPublisher = pub
+	})
+
+	accepted, err := h.runClient.RerunNode(h.ctx, &run.RerunNodeReq{NodeAddr: "worker.w1"})
+	require.NoError(t, err)
+	require.True(t, accepted.Accepted)
+	require.Empty(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").resetCalls)
+
+	_, err = h.runActor.DeleteRun(h.ctx, &run.DeleteRunReq{NoWait: true})
+	require.NoError(t, err)
+	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "delete pending rerun"})
+	require.NoError(t, err)
+	assert.Empty(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").resetCalls,
+		"a deleting run must not execute its superseded rerun reset")
+}
+
+func TestRunActor_RerunNodeRejectsDuplicatePendingRecoveryBeforeWork(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRunTuned(t, "run-rerun-duplicate", `
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+}
+`, func(opts *run.RunOptions) {
+		opts.RelayPublisher = &relayAsyncPublisher{}
+	})
+
+	first, err := h.runClient.RerunNode(h.ctx, &run.RerunNodeReq{NodeAddr: "worker.w1"})
+	require.NoError(t, err)
+	require.True(t, first.Accepted)
+	second, err := h.runActor.RerunNode(h.ctx, &run.RerunNodeReq{NodeAddr: "worker.w1"})
+	require.NoError(t, err)
+	require.NotNil(t, second)
+	assert.False(t, second.Accepted)
+	assert.Equal(t, run.ErrCodeConflict, second.ErrorCode)
+	assert.Contains(t, second.ErrorMessage, "previous node rerun")
+	assert.Empty(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").resetCalls)
 }
 
 // countingOperatorIndex records how often the global OperatorActor index is written.

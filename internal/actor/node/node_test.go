@@ -1435,13 +1435,14 @@ func TestNodeActor_ResetForRerunSequenceIsIdempotent(t *testing.T) {
 		Reason:        "operator rerun",
 		RerunSequence: 7,
 	})
-	require.Error(t, err, "an abort failure must leave the durable cleanup pending")
+	require.NoError(t, err, "a lost worker must not block the fenced rerun")
+	require.Len(t, rig.slots.releaseCalls, 1, "slot release must run even when worker abort fails")
 
 	first, err := rig.actor.ResetForRerun(context.Background(), &node.ResetForRerunReq{
 		Reason:        "operator rerun",
 		RerunSequence: 7,
 	})
-	require.NoError(t, err, "the fenced retry replays the outstanding abort")
+	require.NoError(t, err, "the fenced retry completes idempotently")
 	require.Equal(t, uint64(2), first.Epoch)
 
 	replayed, err := rig.actor.ResetForRerun(context.Background(), &node.ResetForRerunReq{
@@ -1462,7 +1463,7 @@ func TestNodeActor_ResetForRerunSequenceIsIdempotent(t *testing.T) {
 	legacy, err := rig.actor.ResetForRerun(context.Background(), &node.ResetForRerunReq{Reason: "legacy caller"})
 	require.NoError(t, err)
 	assert.Equal(t, next.Epoch+1, legacy.Epoch, "zero sequence keeps the legacy unconditional behavior")
-	assert.Len(t, rig.workers.abortCalls, 2, "abort failure is retried without advancing the epoch")
+	assert.Len(t, rig.workers.abortCalls, 1, "best-effort abort failure is not retried indefinitely")
 }
 
 func TestNodeActor_AdvanceForReworkExpectedEpochBehindCurrentIsNoOp(t *testing.T) {
