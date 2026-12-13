@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/lonegunmanb/golden"
+	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/sched"
 
 	"github.com/zclconf/go-cty/cty"
@@ -101,11 +102,7 @@ type DeviceSpec struct {
 // AllocatedDevice is one concrete device the scheduler handed to a single lease. It is never
 // decoded from HCL: the scheduler produces it, and the sandbox adapters only render it as a CDI
 // device flag or a CUDA_VISIBLE_DEVICES entry.
-type AllocatedDevice struct {
-	Vendor string `json:"vendor"` // e.g. "nvidia", "apple"
-	Type   string `json:"type"`   // e.g. "gpu"
-	ID     string `json:"id"`     // CDI device id, e.g. "0", "GPU-<uuid>"
-}
+type AllocatedDevice = model.AllocatedDevice
 
 type ResourcesSpec struct {
 	CPUs    string       `json:"cpus"`
