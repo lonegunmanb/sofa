@@ -104,6 +104,13 @@ services:
       DAPR_HTTP_PORT: "3500"
       DAPR_GRPC_PORT: "50001"
       APP_API_TOKEN: ${SOFA_CHAOS_APP_API_TOKEN:-chaos-app-token}
+      # Slice 195 fast-clock passthrough: unset variables expand to empty and nib/
+      # falls back to the 4737adb production defaults.
+      NIB_REGISTRY_HEARTBEAT_INTERVAL: ${NIB_REGISTRY_HEARTBEAT_INTERVAL:-}
+      NIB_REGISTRY_SUSPECT_TIMEOUT: ${NIB_REGISTRY_SUSPECT_TIMEOUT:-}
+      NIB_REGISTRY_PROBE_INTERVAL: ${NIB_REGISTRY_PROBE_INTERVAL:-}
+      NIB_REGISTRY_DEAD_THRESHOLD: ${NIB_REGISTRY_DEAD_THRESHOLD:-}
+      NIB_OUTBOX_RETRY_BASE: ${NIB_OUTBOX_RETRY_BASE:-}
     ports:
       - "18080:8080"
       - "13500:3500"
@@ -114,12 +121,14 @@ services:
     networks:
       - cp_net
     command:
+      # daprd's app channel targets sofa server's internal Dapr callback listener
+      # (50050 in distributed mode); the public router answers 404 for /v1.0/actors/*.
       - /bin/sh
       - -c
       - |
         daprd \
           --app-id cp-node \
-          --app-port 8080 \
+          --app-port 50050 \
           --app-protocol http \
           --app-token "${APP_API_TOKEN}" \
           --dapr-http-port 3500 \
@@ -152,6 +161,13 @@ services:
       DAPR_HTTP_PORT: "3500"
       DAPR_GRPC_PORT: "50001"
       APP_API_TOKEN: ${SOFA_CHAOS_APP_API_TOKEN:-chaos-app-token}
+      # Slice 195 fast-clock passthrough: unset variables expand to empty and nib/
+      # falls back to the 4737adb production defaults.
+      NIB_REGISTRY_HEARTBEAT_INTERVAL: ${NIB_REGISTRY_HEARTBEAT_INTERVAL:-}
+      NIB_REGISTRY_SUSPECT_TIMEOUT: ${NIB_REGISTRY_SUSPECT_TIMEOUT:-}
+      NIB_REGISTRY_PROBE_INTERVAL: ${NIB_REGISTRY_PROBE_INTERVAL:-}
+      NIB_REGISTRY_DEAD_THRESHOLD: ${NIB_REGISTRY_DEAD_THRESHOLD:-}
+      NIB_OUTBOX_RETRY_BASE: ${NIB_OUTBOX_RETRY_BASE:-}
       SOFA_WORKER_CONTINUOUS_COMPUTE: "1"
     volumes:
       - ./config/dapr:/config:ro
@@ -196,6 +212,13 @@ services:
       DAPR_HTTP_PORT: "3500"
       DAPR_GRPC_PORT: "50001"
       APP_API_TOKEN: ${SOFA_CHAOS_APP_API_TOKEN:-chaos-app-token}
+      # Slice 195 fast-clock passthrough: unset variables expand to empty and nib/
+      # falls back to the 4737adb production defaults.
+      NIB_REGISTRY_HEARTBEAT_INTERVAL: ${NIB_REGISTRY_HEARTBEAT_INTERVAL:-}
+      NIB_REGISTRY_SUSPECT_TIMEOUT: ${NIB_REGISTRY_SUSPECT_TIMEOUT:-}
+      NIB_REGISTRY_PROBE_INTERVAL: ${NIB_REGISTRY_PROBE_INTERVAL:-}
+      NIB_REGISTRY_DEAD_THRESHOLD: ${NIB_REGISTRY_DEAD_THRESHOLD:-}
+      NIB_OUTBOX_RETRY_BASE: ${NIB_OUTBOX_RETRY_BASE:-}
       SOFA_WORKER_CONTINUOUS_COMPUTE: "1"
     volumes:
       - ./config/dapr:/config:ro
