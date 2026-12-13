@@ -1416,6 +1416,37 @@ func TestNodeActor_AdvanceForReworkExpectedEpochIsIdempotent(t *testing.T) {
 	assert.Equal(t, 1, reworkInterjections, "duplicate advancement must not append another rework interjection")
 }
 
+func TestNodeActor_ResetForRerunSequenceIsIdempotent(t *testing.T) {
+	t.Parallel()
+	rig := newTestRig(t, "run-reset-sequence", "worker.w1")
+
+	first, err := rig.actor.ResetForRerun(context.Background(), &node.ResetForRerunReq{
+		Reason:        "operator rerun",
+		RerunSequence: 7,
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), first.Epoch)
+
+	replayed, err := rig.actor.ResetForRerun(context.Background(), &node.ResetForRerunReq{
+		Reason:        "operator rerun",
+		RerunSequence: 7,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, first.Epoch, replayed.Epoch, "a response-losing retry must not increment twice")
+	assert.Equal(t, node.StatusPending, replayed.Status)
+
+	next, err := rig.actor.ResetForRerun(context.Background(), &node.ResetForRerunReq{
+		Reason:        "new operator rerun",
+		RerunSequence: 8,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, first.Epoch+1, next.Epoch)
+
+	legacy, err := rig.actor.ResetForRerun(context.Background(), &node.ResetForRerunReq{Reason: "legacy caller"})
+	require.NoError(t, err)
+	assert.Equal(t, next.Epoch+1, legacy.Epoch, "zero sequence keeps the legacy unconditional behavior")
+}
+
 func TestNodeActor_AdvanceForReworkExpectedEpochBehindCurrentIsNoOp(t *testing.T) {
 	ctx := context.Background()
 	runID := "run-rework-ahead"

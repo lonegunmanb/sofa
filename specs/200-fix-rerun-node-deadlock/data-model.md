@@ -26,9 +26,9 @@ The action is removed only after the controller call succeeds. No normal reconci
 
 - Canonical node address
 - Reset request snapshot
-- Expected post-reset epoch
+- Accepted monotonic rerun sequence
 
-The expected epoch makes a replay idempotent. A NodeActor whose epoch is already at least the expected value acknowledges without advancing again.
+A NodeActor that already recorded the same or a newer rerun sequence acknowledges without advancing again.
 
 ## State Transitions
 

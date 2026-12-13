@@ -61,6 +61,9 @@ type persistedNodeState struct {
 	LeaseKey        string `json:"lease_key,omitempty"`
 	WorkerProcessID string `json:"worker_process_id,omitempty"`
 	WorkerAppID     string `json:"worker_app_id,omitempty"`
+	// LastRerunSequence is the monotonic RunActor reset sequence already applied. It makes a
+	// response-losing retry idempotent without changing the legacy zero-sequence reset behavior.
+	LastRerunSequence uint64 `json:"last_rerun_sequence,omitempty"`
 	// AllocatedDevices records the device IDs the registry scheduler granted for the active
 	// lease, so the dispatch payload and post-mortem state agree on what was assigned.
 	AllocatedDevices []string      `json:"allocated_devices,omitempty"`
@@ -1452,9 +1455,20 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 		a.mu.Unlock()
 		return nil, err
 	}
+	if req.RerunSequence != 0 && req.RerunSequence <= state.LastRerunSequence {
+		resp := &ResetForRerunResp{
+			Epoch:  state.CurrentEpoch,
+			Status: state.Status,
+		}
+		a.mu.Unlock()
+		return resp, nil
+	}
 
 	effects := a.captureAbortReleaseLocked(&state)
 	state.CurrentEpoch++
+	if req.RerunSequence != 0 {
+		state.LastRerunSequence = req.RerunSequence
+	}
 	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
 	clearMigrationBindingLocked(&state)
 	clearLeaseLocked(&state)

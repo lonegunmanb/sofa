@@ -3006,6 +3006,145 @@ func (p *relayAsyncPublisher) wakeSnapshot() []protocol.WakeEnvelope {
 	return slices.Clone(p.wakes)
 }
 
+type blockingResetNodeController struct {
+	run.NodeController
+	started chan struct{}
+	release <-chan struct{}
+}
+
+func (c *blockingResetNodeController) ResetForRerun(
+	ctx context.Context,
+	runID, canonicalNodeAddr string,
+	req *node.ResetForRerunReq,
+) (*node.ResetForRerunResp, error) {
+	select {
+	case c.started <- struct{}{}:
+	default:
+	}
+	<-c.release
+	return c.NodeController.ResetForRerun(ctx, runID, canonicalNodeAddr, req)
+}
+
+func TestRunActor_RerunNodeAsyncReturnsBeforeResetRPC(t *testing.T) {
+	t.Parallel()
+	pub := &relayAsyncPublisher{}
+	release := make(chan struct{})
+	resetStarted := make(chan struct{}, 1)
+	h := startAfterChainRunWithNodeControllerTuned(t, "run-rerun-async-intake", `
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+}
+`, func(inner *fakeNodeController) run.NodeController {
+		return &blockingResetNodeController{
+			NodeController: inner,
+			started:        resetStarted,
+			release:        release,
+		}
+	}, func(opts *run.RunOptions) {
+		opts.RelayPublisher = pub
+	})
+
+	type result struct {
+		resp *run.RerunNodeResp
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		resp, err := h.runActor.RerunNode(h.ctx, &run.RerunNodeReq{
+			NodeAddr: "worker.w1",
+			Reason:   "operator retry",
+		})
+		done <- result{resp: resp, err: err}
+	}()
+
+	select {
+	case got := <-done:
+		require.NoError(t, got.err)
+		require.NotNil(t, got.resp)
+		assert.True(t, got.resp.Accepted)
+		assert.Equal(t, run.RunStatusRunning, got.resp.RunStatus)
+	case <-time.After(250 * time.Millisecond):
+		close(release)
+		t.Fatal("RerunNode waited for the NodeActor reset RPC on the accepting turn")
+	}
+	close(release)
+
+	select {
+	case <-resetStarted:
+		t.Fatal("RerunNode invoked ResetForRerun before returning")
+	default:
+	}
+	wakes := pub.wakeSnapshot()
+	require.NotEmpty(t, wakes, "the durable cascade must be handed to a follow-up Reconcile turn")
+	assert.Equal(t, "Reconcile", wakes[len(wakes)-1].TargetMethod)
+}
+
+func TestRunActor_RerunNodeColdActivationRecoversDurableReset(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-rerun-cold", `
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+}
+`)
+	pub := &relayAsyncPublisher{}
+	fresh := run.NewRunActor(run.RunOptions{
+		Hooks:             sofahooks.SofaRunHooks{},
+		BlobStore:         h.blobStore,
+		BundleCacheRoot:   t.TempDir(),
+		NodeController:    h.nodeCtrl,
+		MergeController:   h.mergeCtrl,
+		OperatorIndex:     &operatorAdapter{op: h.opActor},
+		ConfigManager:     h.cfgMgr,
+		EventPublisher:    h.events,
+		ReminderScheduler: h.remSched,
+		GitAdapter:        h.gitAdapter,
+		ProcessLister:     h.procLister,
+		ActionDispatcher:  h.actionDisp,
+		Clock:             h.clock.Now,
+		RelayPublisher:    pub,
+	})
+	fresh.SetID(h.runID)
+	fresh.SetStateManager(h.runSM)
+
+	type result struct {
+		resp *run.RerunNodeResp
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		resp, err := fresh.RerunNode(h.ctx, &run.RerunNodeReq{
+			NodeAddr: "worker.w1",
+			Reason:   "cold retry",
+		})
+		done <- result{resp: resp, err: err}
+	}()
+
+	select {
+	case got := <-done:
+		require.NoError(t, got.err)
+		require.True(t, got.resp.Accepted)
+	case <-time.After(time.Second):
+		t.Fatal("cold-activated RerunNode double-locked while loading the plan archive")
+	}
+	assert.Empty(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").resetCalls,
+		"acceptance persists the reset but must not execute it on the cold turn")
+
+	_, err := fresh.Reconcile(h.ctx, &run.ReconcileReq{Reason: "rerun_recovery"})
+	require.NoError(t, err)
+	resetCalls := h.nodeCtrl.snapshot(h.runID, "worker.w1").resetCalls
+	require.Len(t, resetCalls, 1)
+	assert.NotZero(t, resetCalls[0].RerunSequence)
+
+	_, err = fresh.Reconcile(h.ctx, &run.ReconcileReq{Reason: "redelivery"})
+	require.NoError(t, err)
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").resetCalls, 1,
+		"the completed reset is checkpointed and not repeated")
+}
+
 // countingOperatorIndex records how often the global OperatorActor index is written.
 type countingOperatorIndex struct {
 	inner   run.OperatorIndex

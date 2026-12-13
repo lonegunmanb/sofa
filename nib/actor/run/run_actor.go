@@ -128,6 +128,24 @@ type fallbackCancelMerge struct {
 	Request      mergeapi.CancelByRunReq `json:"request"`
 }
 
+type pendingRerunCancel struct {
+	RepoURL      string                  `json:"repo_url"`
+	TargetBranch string                  `json:"target_branch"`
+	Request      mergeapi.CancelByRunReq `json:"request"`
+}
+
+type pendingRerunReset struct {
+	NodeAddr string                `json:"node_addr"`
+	Request  node.ResetForRerunReq `json:"request"`
+}
+
+type pendingRerunCascade struct {
+	Sequence     uint64               `json:"sequence"`
+	TargetAddr   string               `json:"target_addr"`
+	CancelMerges []pendingRerunCancel `json:"cancel_merges,omitempty"`
+	ResetNodes   []pendingRerunReset  `json:"reset_nodes,omitempty"`
+}
+
 type nodeStateRecord struct {
 	Address           string `json:"address"`
 	CanonicalAddress  string `json:"canonical_address"`
@@ -300,6 +318,10 @@ type persistedRunState struct {
 	MCPLineageDepth uint32    `json:"mcp_lineage_depth,omitempty"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
+	// RerunSequence identifies the latest accepted durable rerun. NodeActors use the same
+	// sequence to discard a response-losing replay of an already-applied reset.
+	RerunSequence uint64               `json:"rerun_sequence,omitempty"`
+	PendingRerun  *pendingRerunCascade `json:"pending_rerun,omitempty"`
 }
 
 // trapTimerReminderRecord binds one per-step Dapr reminder to its suspended timer trap step.
@@ -2078,6 +2100,14 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 	}
 	defer a.exitReconcile(ctx, req)
 
+	blocked, resp, err := a.resumePendingRerun(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if blocked {
+		return resp, nil
+	}
+
 	var totals reconcileTotals
 	var lastSt persistedRunState
 
@@ -2131,6 +2161,181 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 		Status:          lastSt.Status,
 		DispatchedNodes: totals.dispatched,
 		EnqueuedMerges:  totals.enqueued,
+	}, nil
+}
+
+// resumePendingRerun completes the durable side-effect phase of RerunNode before normal planning.
+// Each successful action is checkpointed independently so a cold restart retries only unfinished
+// work. This method owns no acceptance turn lock: it is entered by a separate Reconcile wake.
+func (a *RunActor) resumePendingRerun(ctx context.Context) (bool, *ReconcileResp, error) {
+	for {
+		a.mu.Lock()
+		st, exists, err := a.loadStateLocked(ctx)
+		if err != nil {
+			a.mu.Unlock()
+			return true, nil, err
+		}
+		if !exists {
+			a.mu.Unlock()
+			return false, &ReconcileResp{RunID: a.runIDFallback(""), ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+		}
+		pending := st.PendingRerun
+		if pending == nil {
+			a.mu.Unlock()
+			return false, nil, nil
+		}
+		snapshot := *pending
+		snapshot.CancelMerges = slices.Clone(pending.CancelMerges)
+		snapshot.ResetNodes = slices.Clone(pending.ResetNodes)
+		a.mu.Unlock()
+
+		if len(snapshot.CancelMerges) > 0 {
+			action := snapshot.CancelMerges[0]
+			stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+			resp, cancelErr := a.opts.MergeController.CancelByRun(
+				stepCtx,
+				action.RepoURL,
+				action.TargetBranch,
+				&action.Request,
+			)
+			cancelStep()
+			if cancelErr != nil || resp == nil {
+				if cancelErr == nil {
+					cancelErr = errors.New("rerun merge cancellation returned no response")
+				}
+				return a.pendingRerunRetry(ctx, snapshot.TargetAddr, cancelErr)
+			}
+			if err := a.consumePendingRerunCancel(ctx, snapshot.Sequence); err != nil {
+				return true, nil, err
+			}
+			continue
+		}
+
+		if len(snapshot.ResetNodes) == 0 {
+			completed, err := a.finishPendingRerun(ctx, snapshot.Sequence)
+			if err != nil {
+				return true, nil, err
+			}
+			a.syncOperatorAndEvents(ctx, completed)
+			return false, nil, nil
+		}
+
+		action := snapshot.ResetNodes[0]
+		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		resp, resetErr := a.opts.NodeController.ResetForRerun(
+			stepCtx,
+			st.RunID,
+			action.NodeAddr,
+			&action.Request,
+		)
+		cancelStep()
+		if resetErr != nil || resp == nil {
+			if resetErr == nil {
+				resetErr = errors.New("rerun node reset returned no response")
+			}
+			return a.pendingRerunRetry(ctx, snapshot.TargetAddr, resetErr)
+		}
+		state, err := a.consumePendingRerunReset(ctx, snapshot.Sequence, action, resp)
+		if err != nil {
+			return true, nil, err
+		}
+		a.clearAfterStepsMirror(ctx, state, action.NodeAddr)
+	}
+}
+
+func (a *RunActor) consumePendingRerunCancel(ctx context.Context, sequence uint64) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		if err != nil {
+			return err
+		}
+		return nil
+	}
+	if st.PendingRerun == nil || st.PendingRerun.Sequence != sequence || len(st.PendingRerun.CancelMerges) == 0 {
+		return nil
+	}
+	st.PendingRerun.CancelMerges = slices.Delete(st.PendingRerun.CancelMerges, 0, 1)
+	return a.saveStateLocked(ctx, st)
+}
+
+func (a *RunActor) consumePendingRerunReset(
+	ctx context.Context,
+	sequence uint64,
+	action pendingRerunReset,
+	resp *node.ResetForRerunResp,
+) (persistedRunState, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return st, err
+	}
+	if !exists {
+		return st, nil
+	}
+	if st.PendingRerun == nil || st.PendingRerun.Sequence != sequence || len(st.PendingRerun.ResetNodes) == 0 {
+		return st, nil
+	}
+	current := st.PendingRerun.ResetNodes[0]
+	if current.NodeAddr != action.NodeAddr || current.Request.RerunSequence != action.Request.RerunSequence {
+		return st, nil
+	}
+	if rec := st.Nodes[action.NodeAddr]; rec != nil {
+		if resp.Epoch > rec.CurrentEpoch {
+			rec.CurrentEpoch = resp.Epoch
+		}
+		if resp.Status != "" {
+			rec.Status = resp.Status
+		} else {
+			rec.Status = node.StatusPending
+		}
+		rec.ErrorMessage = ""
+	}
+	st.PendingRerun.ResetNodes = slices.Delete(st.PendingRerun.ResetNodes, 0, 1)
+	return st, a.saveStateLocked(ctx, st)
+}
+
+func (a *RunActor) finishPendingRerun(ctx context.Context, sequence uint64) (persistedRunState, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		return st, err
+	}
+	if st.PendingRerun != nil && st.PendingRerun.Sequence == sequence {
+		st.PendingRerun = nil
+		if err := a.saveStateLocked(ctx, st); err != nil {
+			return st, err
+		}
+	}
+	return st, nil
+}
+
+func (a *RunActor) pendingRerunRetry(
+	ctx context.Context,
+	targetAddr string,
+	cause error,
+) (bool, *ReconcileResp, error) {
+	a.wakeReconcileAsync(context.WithoutCancel(ctx), "rerun_retry:"+targetAddr)
+	a.mu.Lock()
+	st, exists, loadErr := a.loadStateLocked(ctx)
+	a.mu.Unlock()
+	if loadErr != nil {
+		return true, nil, loadErr
+	}
+	if !exists {
+		return true, &ReconcileResp{RunID: a.runIDFallback(""), ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	slog.Warn("run: pending rerun action retry",
+		"run_id", st.RunID,
+		"target_node", targetAddr,
+		"error", cause)
+	return true, &ReconcileResp{
+		RunID:        st.RunID,
+		Status:       st.Status,
+		ErrorMessage: cause.Error(),
 	}, nil
 }
 
@@ -7069,7 +7274,7 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 		return nil, err
 	}
 	if reloaded {
-		a.mu.Lock()
+		// loadArchiveForRerunLocked returns with a.mu held after the slow path.
 		st, exists, err = a.loadStateLocked(ctx)
 		if err != nil || !exists {
 			a.mu.Unlock()
@@ -7094,17 +7299,46 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 		a.mu.Unlock()
 		return badResp, nil
 	}
+	if st.PendingRerun != nil && a.isAsyncMode() {
+		status := st.Status
+		a.mu.Unlock()
+		return &RerunNodeResp{
+			Accepted:     false,
+			RunStatus:    status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: "a previous node rerun is still being recovered",
+		}, nil
+	}
 	// Re-open Run status for re-execution.
 	st.Status = RunStatusRunning
 	st.ManualPaused = false
 	st.ErrorMessage = ""
 	st.Outputs = make(map[string]EvaluatedOutput)
+	if a.isAsyncMode() {
+		st.RerunSequence++
+		st.PendingRerun = buildPendingRerunCascade(
+			st.RerunSequence,
+			targetAddr,
+			req,
+			forceClearBase,
+			resetNodes,
+			cancelMerges,
+		)
+	}
 
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
 	a.mu.Unlock()
+
+	if a.isAsyncMode() {
+		a.wakeReconcileAsync(context.WithoutCancel(ctx), "rerun:"+targetAddr)
+		return &RerunNodeResp{
+			Accepted:  true,
+			RunStatus: RunStatusRunning,
+		}, nil
+	}
 
 	a.syncOperatorAndEvents(ctx, st)
 	a.applyRerunNodeResets(ctx, st, targetAddr, req, forceClearBase, resetNodes, cancelMerges)
@@ -7120,6 +7354,49 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 		Accepted:  true,
 		RunStatus: recResp.Status,
 	}, nil
+}
+
+func buildPendingRerunCascade(
+	sequence uint64,
+	targetAddr string,
+	req *RerunNodeReq,
+	forceClearBase map[string]bool,
+	resetNodes []string,
+	cancelMerges []cancelMergeAction,
+) *pendingRerunCascade {
+	pending := &pendingRerunCascade{
+		Sequence:   sequence,
+		TargetAddr: targetAddr,
+	}
+	for _, cm := range cancelMerges {
+		if cm.req == nil {
+			continue
+		}
+		pending.CancelMerges = append(pending.CancelMerges, pendingRerunCancel{
+			RepoURL:      cm.repoURL,
+			TargetBranch: cm.targetBranch,
+			Request:      *cm.req,
+		})
+	}
+	for _, addr := range resetNodes {
+		reason := ""
+		clearConversation := false
+		if addr == targetAddr {
+			reason = req.Reason
+			clearConversation = req.ClearConversation
+		}
+		pending.ResetNodes = append(pending.ResetNodes, pendingRerunReset{
+			NodeAddr: addr,
+			Request: node.ResetForRerunReq{
+				ClearBaseSHA:       addr != targetAddr || forceClearBase[addr],
+				ClearInterjections: true,
+				ClearConversation:  clearConversation,
+				Reason:             reason,
+				RerunSequence:      sequence,
+			},
+		})
+	}
+	return pending
 }
 
 // loadArchiveForRerunLocked attempts the no-RPC archive cache first and falls back to the loaded
