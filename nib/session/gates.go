@@ -552,6 +552,10 @@ func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUs
 		return *output, nil
 	}
 
+	if output := g.duplicatePreToolOutputLocked(input, additionalCtx); output != nil {
+		return *output, nil
+	}
+
 	// Gate 4: Quota enforcement.
 	if output, quotaReserved := g.reservePreToolQuotaLocked(input, additionalCtx); output != nil {
 		return *output, nil
@@ -563,6 +567,31 @@ func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUs
 		Allow:             true,
 		AdditionalContext: additionalCtx,
 	}, nil
+}
+
+func (g *GateController) duplicatePreToolOutputLocked(
+	input runtime.PreToolUseInput,
+	additionalCtx string,
+) *runtime.PreToolUseOutput {
+	key := correlationKey(input.ToolCallID)
+	if key == "" {
+		return nil
+	}
+	res, exists := g.inFlightNonHost[key]
+	if !exists {
+		return nil
+	}
+	if res.toolName != input.ToolName {
+		return &runtime.PreToolUseOutput{
+			Allow:             false,
+			DenyReason:        "tool call id is already in flight for a different tool",
+			AdditionalContext: additionalCtx,
+		}
+	}
+	return &runtime.PreToolUseOutput{
+		Allow:             true,
+		AdditionalContext: additionalCtx,
+	}
 }
 
 func (g *GateController) preToolRoundGateLocked(additionalCtx string) (*runtime.PreToolUseOutput, string) {

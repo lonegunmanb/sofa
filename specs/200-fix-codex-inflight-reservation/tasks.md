@@ -4,7 +4,7 @@
 
 ## Phase 1: Foundational
 
-- [ ] T001 Confirm the `Approved Tool Lifecycle.tool-call ID` and terminal-state rules from
+- [x] T001 Confirm the `Approved Tool Lifecycle.tool-call ID` and terminal-state rules from
   `data-model.md` are represented by existing runtime and Codex data structures; no schema change
   required.
 
@@ -15,11 +15,11 @@
 **Independent Test**: A pre-approved call followed only by a completion event leaves zero active
 tools and permits a handoff.
 
-- [ ] T002 [US1] Add a failing runtime bridge regression in `nib/harness/runtime/bridge_test.go`
+- [x] T002 [US1] Add a failing runtime bridge regression in `nib/harness/runtime/bridge_test.go`
   that emits `tool_execution_complete` without a post hook and observes terminal hook recovery.
-- [ ] T003 [US1] Reconcile `EventToolExecutionComplete` idempotently in
+- [x] T003 [US1] Reconcile `EventToolExecutionComplete` idempotently in
   `nib/harness/runtime/client.go` before forwarding the event.
-- [ ] T004 [US1] Verify the `Gate Reservation` identified-reservation transition from
+- [x] T004 [US1] Verify the `Gate Reservation` identified-reservation transition from
   `data-model.md` through `internal/session/issue74_inflight_test.go`.
 
 ## Phase 3: User Story 2 - Interrupted Codex tools are paired (Priority: P1)
@@ -29,16 +29,16 @@ tools and permits a handoff.
 **Independent Test**: A call allowed by the host but left outstanding at turn completion emits one
 failed post-use frame and no frame is emitted for denied calls.
 
-- [ ] T005 [P] [US2] Add a failing failure-hook bridge test in
+- [x] T005 [P] [US2] Add a failing failure-hook bridge test in
   `plugins/sofa-harness-codex/internal/bridge/bridge_test.go`.
-- [ ] T006 [P] [US2] Add a failing turn-end fallback test in
+- [x] T006 [P] [US2] Add a failing turn-end fallback test in
   `plugins/sofa-harness-codex/internal/server/server_test.go`.
-- [ ] T007 [US2] Track approved Codex call IDs and terminal observations in
+- [x] T007 [US2] Track approved Codex call IDs and terminal observations in
   `plugins/sofa-harness-codex/internal/server/server.go`.
-- [ ] T008 [US2] Configure and handle `PostToolUseFailure` in
+- [x] T008 [US2] Configure and handle `PostToolUseFailure` in
   `plugins/sofa-harness-codex/internal/bridge/hook.go` and
   `plugins/sofa-harness-codex/internal/server/config.go`.
-- [ ] T009 [US2] Synthesize failed post-use notifications for unresolved approved calls before
+- [x] T009 [US2] Synthesize failed post-use notifications for unresolved approved calls before
   returning a turn result in `plugins/sofa-harness-codex/internal/server/server.go`.
 
 ## Phase 4: User Story 3 - Stale-state recovery is explainable (Priority: P2)
@@ -48,17 +48,17 @@ failed post-use frame and no frame is emitted for denied calls.
 **Independent Test**: A stale reservation causes the handoff rejection to mention ending the current
 turn without tools.
 
-- [ ] T010 [US3] Add a failing stale-handoff rejection assertion in
+- [x] T010 [US3] Add a failing stale-handoff rejection assertion in
   `internal/session/issue74_inflight_test.go`.
-- [ ] T011 [US3] Extend the concurrency handoff rejection in `nib/session/gates.go`.
+- [x] T011 [US3] Extend the concurrency handoff rejection in `nib/session/gates.go`.
 
 ## Phase 5: Polish & Verification
 
-- [ ] T012 Run `gofmt`, targeted Red/Green tests, and package tests listed in
+- [x] T012 Run `gofmt`, targeted Red/Green tests, and package tests listed in
   `specs/200-fix-codex-inflight-reservation/quickstart.md`.
-- [ ] T013 Run `go vet ./...`, `go run scripts/check-go-quality.go`, secret scanning, and
+- [x] T013 Run `go vet ./...`, `go run scripts/check-go-quality.go`, secret scanning, and
   `codeql_checker`; resolve all related findings.
-- [ ] T014 Review the final diff and update completed task boxes in this file.
+- [x] T014 Review the final diff and update completed task boxes in this file.
 
 ## Dependencies & Execution Order
 
