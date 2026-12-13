@@ -1,0 +1,14 @@
+apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: redis-state
+spec:
+  type: state.redis
+  version: v1
+  metadata:
+    - name: redisHost
+      value: "toxiproxy:16379"
+    - name: redisPassword
+      value: ""
+    - name: actorStateStore
+      value: "true"

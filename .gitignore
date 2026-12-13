@@ -11,6 +11,9 @@
 # Test binary, built with `go test -c`
 *.test
 
+# Interrupted generated-code test harness scratch dirs (Go ignores `_*`)
+internal/specgen/testdata/_gen*/
+
 # Code coverage profiles and other test artifacts
 *.out
 coverage.html
