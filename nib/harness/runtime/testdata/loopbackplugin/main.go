@@ -113,8 +113,10 @@ func (s *loopbackServer) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) er
 	switch startReq.Prompt {
 	case "prompt:hooks-and-parallel":
 		return s.runHooksAndParallel(stream, startReq)
-	case "prompt:event-complete-only":
-		return s.runEventCompleteOnly(stream, startReq)
+	case "prompt:event-complete-only-no-post":
+		return s.runEventCompleteOnlyNoPost(stream, startReq)
+	case "prompt:event-complete-then-failed-post":
+		return s.runEventCompleteThenFailedPost(stream, startReq)
 	case "prompt:block-until-abort":
 		return s.runBlockUntilAbort(stream, startReq, turn)
 	case "prompt:rate-limit":
@@ -330,12 +332,14 @@ func (s *loopbackServer) runHooksAndParallel(stream harnessv1.AgentHarness_RunTu
 	})
 }
 
-func (s *loopbackServer) runEventCompleteOnly(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest) error {
+// sendEventOnlyPreTool sends an allow-gated PreToolUse for the given call and
+// awaits the decision.
+func (s *loopbackServer) sendEventOnlyPreTool(stream harnessv1.AgentHarness_RunTurnServer, callID string) error {
 	if err := stream.Send(&harnessv1.PluginTurnFrame{
 		Payload: &harnessv1.PluginTurnFrame_PreToolUse{
 			PreToolUse: &harnessv1.PreToolUseRequest{
-				HookCallId: "hook-event-only",
-				ToolCallId: "tc-event-only",
+				HookCallId: "hook-event-" + callID,
+				ToolCallId: callID,
 				ToolName:   "bash",
 			},
 		},
@@ -347,7 +351,16 @@ func (s *loopbackServer) runEventCompleteOnly(stream harnessv1.AgentHarness_RunT
 		return err
 	}
 	if decision := frame.GetPreToolUseDecision(); decision == nil || !decision.GetAllow() {
-		return fmt.Errorf("expected allow decision for event-only bash")
+		return fmt.Errorf("expected allow decision for %s", callID)
+	}
+	return nil
+}
+
+// runEventCompleteOnlyNoPost emits PreToolUse followed only by a
+// TOOL_EXECUTION_COMPLETE event, with no PostToolUseRequest frame at all.
+func (s *loopbackServer) runEventCompleteOnlyNoPost(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest) error {
+	if err := s.sendEventOnlyPreTool(stream, "tc-event-only"); err != nil {
+		return err
 	}
 	if err := stream.Send(&harnessv1.PluginTurnFrame{
 		Payload: &harnessv1.PluginTurnFrame_Event{
@@ -361,19 +374,49 @@ func (s *loopbackServer) runEventCompleteOnly(stream harnessv1.AgentHarness_RunT
 	}); err != nil {
 		return err
 	}
+	return stream.Send(&harnessv1.PluginTurnFrame{
+		Payload: &harnessv1.PluginTurnFrame_TurnResult{
+			TurnResult: &harnessv1.TurnResult{
+				TurnId:       startReq.TurnId,
+				FinalContent: "event complete",
+			},
+		},
+	})
+}
+
+// runEventCompleteThenFailedPost emits a TOOL_EXECUTION_COMPLETE event with an
+// empty ErrorMessage first, then a real PostToolUseRequest with
+// Succeeded=false, verifying the definitive outcome still reaches the hook.
+func (s *loopbackServer) runEventCompleteThenFailedPost(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest) error {
+	if err := s.sendEventOnlyPreTool(stream, "tc-event-fail"); err != nil {
+		return err
+	}
 	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_PostToolUse{
-			PostToolUse: &harnessv1.PostToolUseRequest{
-				HookCallId: "hook-event-only-post",
-				ToolCallId: "tc-event-only",
+		Payload: &harnessv1.PluginTurnFrame_Event{
+			Event: &harnessv1.SessionEvent{
+				EventId:    "event-complete-fail",
+				Kind:       harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE,
+				ToolCallId: "tc-event-fail",
 				ToolName:   "bash",
-				Succeeded:  true,
 			},
 		},
 	}); err != nil {
 		return err
 	}
-	frame, err = stream.Recv()
+	if err := stream.Send(&harnessv1.PluginTurnFrame{
+		Payload: &harnessv1.PluginTurnFrame_PostToolUse{
+			PostToolUse: &harnessv1.PostToolUseRequest{
+				HookCallId:   "hook-event-fail-post",
+				ToolCallId:   "tc-event-fail",
+				ToolName:     "bash",
+				Succeeded:    false,
+				ErrorMessage: "command exited 1",
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	frame, err := stream.Recv()
 	if err != nil {
 		return err
 	}
@@ -384,7 +427,7 @@ func (s *loopbackServer) runEventCompleteOnly(stream harnessv1.AgentHarness_RunT
 		Payload: &harnessv1.PluginTurnFrame_TurnResult{
 			TurnResult: &harnessv1.TurnResult{
 				TurnId:       startReq.TurnId,
-				FinalContent: "event complete",
+				FinalContent: "event then failed post",
 			},
 		},
 	})

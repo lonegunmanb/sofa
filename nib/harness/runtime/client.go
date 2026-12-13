@@ -331,7 +331,7 @@ type turnRunState struct {
 	wg     sync.WaitGroup
 
 	toolCompleteMu sync.Mutex
-	toolCompleted  map[string]chan struct{}
+	toolCompleted  map[string]bool
 
 	sendErrMu    sync.Mutex
 	firstSendErr error
@@ -401,6 +401,13 @@ func (s *turnRunState) handleFrame(frame *harnessv1.PluginTurnFrame) (TurnSummar
 	return TurnSummary{}, false, nil
 }
 
+// reconcileToolCompletionEvent is a fallback for plugins that emit a
+// TOOL_EXECUTION_COMPLETE event but omit the PostToolUseRequest frame. A real
+// PostToolUseRequest always takes precedence: it is never shadowed by this
+// fallback, so the definitive Succeeded/ErrorMessage outcome still reaches the
+// host hook (and drives quota rollback) even when the event arrives first.
+// The hook runs synchronously on the Recv loop so the reservation is released
+// before any subsequent frame in the same turn is processed.
 func (s *turnRunState) reconcileToolCompletionEvent(event *harnessv1.SessionEvent) {
 	if event.GetKind() != harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE {
 		return
@@ -409,39 +416,35 @@ func (s *turnRunState) reconcileToolCompletionEvent(event *harnessv1.SessionEven
 	if callID == "" {
 		return
 	}
-	done, first := s.beginToolCompletion(callID)
-	if !first {
-		<-done
+	if s.session.findToolHandler(event.GetToolName()) != nil {
+		// Host tools never traverse the PreToolUse/PostToolUse hooks.
 		return
 	}
-	func() {
-		defer close(done)
-		s.session.runPostToolUseHook(s.ctx, &harnessv1.PostToolUseRequest{
-			HookCallId:   "event-" + callID,
-			ToolCallId:   callID,
-			ToolName:     event.GetToolName(),
-			Succeeded:    strings.TrimSpace(event.GetErrorMessage()) == "",
-			ErrorMessage: event.GetErrorMessage(),
-		})
-	}()
+	if !s.claimEventFallback(callID) {
+		return
+	}
+	s.session.runPostToolUseHook(s.ctx, &harnessv1.PostToolUseRequest{
+		HookCallId:   "event-" + callID,
+		ToolCallId:   callID,
+		ToolName:     event.GetToolName(),
+		Succeeded:    strings.TrimSpace(event.GetErrorMessage()) == "",
+		ErrorMessage: event.GetErrorMessage(),
+	})
 }
 
-func (s *turnRunState) beginToolCompletion(callID string) (chan struct{}, bool) {
-	callID = strings.TrimSpace(callID)
-	if callID == "" {
-		return make(chan struct{}), true
-	}
+// claimEventFallback marks callID as handled by the event fallback. It returns
+// false when a real PostToolUseRequest already ran the hook for callID.
+func (s *turnRunState) claimEventFallback(callID string) bool {
 	s.toolCompleteMu.Lock()
 	defer s.toolCompleteMu.Unlock()
 	if s.toolCompleted == nil {
-		s.toolCompleted = make(map[string]chan struct{})
+		s.toolCompleted = make(map[string]bool)
 	}
-	if done, exists := s.toolCompleted[callID]; exists {
-		return done, false
+	if s.toolCompleted[callID] {
+		return false
 	}
-	done := make(chan struct{})
-	s.toolCompleted[callID] = done
-	return done, true
+	s.toolCompleted[callID] = true
+	return true
 }
 
 func (s *turnRunState) startPreToolUse(req *harnessv1.PreToolUseRequest) {
@@ -474,13 +477,15 @@ func (s *turnRunState) startPostToolUse(req *harnessv1.PostToolUseRequest) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		done, first := s.beginToolCompletion(req.GetToolCallId())
-		if first {
-			s.session.runPostToolUseHook(s.ctx, req)
-			close(done)
-		} else {
-			<-done
+		// The explicit PostToolUseRequest carries the definitive outcome and
+		// always runs the hook, even if the event fallback fired first.
+		s.session.runPostToolUseHook(s.ctx, req)
+		s.toolCompleteMu.Lock()
+		if s.toolCompleted == nil {
+			s.toolCompleted = make(map[string]bool)
 		}
+		s.toolCompleted[strings.TrimSpace(req.GetToolCallId())] = true
+		s.toolCompleteMu.Unlock()
 		err := s.send(&harnessv1.HostTurnFrame{
 			Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
 				PostToolUseAck: &harnessv1.PostToolUseAck{HookCallId: req.GetHookCallId()},
@@ -539,6 +544,12 @@ func (s *GRPCSession) decidePreToolUse(ctx context.Context, req *harnessv1.PreTo
 		return PreToolUseOutput{Allow: false, DenyReason: err.Error()}
 	}
 	return out
+}
+
+// findToolHandler returns the host-managed handler for toolName, or nil when
+// toolName is a non-host tool.
+func (s *GRPCSession) findToolHandler(toolName string) ToolHandler {
+	return s.toolHandlers[strings.TrimSpace(toolName)]
 }
 
 func (s *GRPCSession) runPostToolUseHook(ctx context.Context, req *harnessv1.PostToolUseRequest) {

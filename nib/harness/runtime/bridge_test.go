@@ -298,23 +298,43 @@ func TestLocalLoopbackBridgeAllRPCsAndSecurity(t *testing.T) {
 	assert.Equal(t, "command exited 1", postHookInputs[0].ErrorMessage)
 	mu.Unlock()
 
-	// 9b. A terminal execution event is an idempotent fallback when a plugin
-	// omits the dedicated PostToolUse frame.
-	_, err = sess.RunTurn(t.Context(), "prompt:event-complete-only", nil)
+	// 9b. A plugin that emits only TOOL_EXECUTION_COMPLETE (no PostToolUse
+	// frame) still releases the reservation via the event fallback.
+	mu.Lock()
+	baseCount := len(postHookInputs)
+	mu.Unlock()
+	_, err = sess.RunTurn(t.Context(), "prompt:event-complete-only-no-post", nil)
 	require.NoError(t, err)
 	mu.Lock()
 	foundEventFallback := false
-	eventFallbackCount := 0
-	for _, input := range postHookInputs {
+	for _, input := range postHookInputs[baseCount:] {
 		if input.ToolCallID == "tc-event-only" {
 			foundEventFallback = true
-			eventFallbackCount++
 			assert.True(t, input.Succeeded)
 		}
 	}
 	mu.Unlock()
-	assert.True(t, foundEventFallback, "tool_execution_complete must reach the post-tool hook")
-	assert.Equal(t, 1, eventFallbackCount, "event and explicit completion must be reconciled once")
+	assert.True(t, foundEventFallback, "tool_execution_complete must reach the post-tool hook even without a PostToolUse frame")
+
+	// 9c. When the event arrives first with an empty ErrorMessage and the real
+	// PostToolUseRequest(Succeeded=false) arrives later, the definitive failed
+	// outcome must still reach the hook (event must not shadow the real post).
+	mu.Lock()
+	baseCount = len(postHookInputs)
+	mu.Unlock()
+	_, err = sess.RunTurn(t.Context(), "prompt:event-complete-then-failed-post", nil)
+	require.NoError(t, err)
+	mu.Lock()
+	var failedPost *runtime.PostToolUseInput
+	for i := range postHookInputs[baseCount:] {
+		if postHookInputs[baseCount+i].ToolCallID == "tc-event-fail" && !postHookInputs[baseCount+i].Succeeded {
+			cp := postHookInputs[baseCount+i]
+			failedPost = &cp
+		}
+	}
+	mu.Unlock()
+	require.NotNil(t, failedPost, "the real failed PostToolUse must reach the hook even after a success-guessing event")
+	assert.Equal(t, "command exited 1", failedPost.ErrorMessage)
 
 	// 10. RunTurn: Rate-limit error mapped to *HarnessError.
 	_, err = sess.RunTurn(t.Context(), "prompt:rate-limit", nil)
