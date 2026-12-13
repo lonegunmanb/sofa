@@ -160,7 +160,7 @@ func (c codexConfig) writeProjectAndHooks(b *strings.Builder) {
 	}
 
 	hookCommand := c.hookCommand()
-	for _, event := range []string{"PreToolUse", "PostToolUse"} {
+	for _, event := range []string{"PreToolUse", "PostToolUse", "PostToolUseFailure"} {
 		b.WriteString("\n[[hooks.")
 		b.WriteString(event)
 		b.WriteString("]]\nmatcher = \".*\"\n")
@@ -191,7 +191,7 @@ func writeConfig(home string, cfg codexConfig) error {
 	return os.WriteFile(path, []byte(cfg.render()), 0o600)
 }
 
-// trustedHookConfig trusts only the two sofa-owned hooks for one codex thread.
+// trustedHookConfig trusts only the sofa-owned hooks for one codex thread.
 // Codex 0.174 discovers config.toml hooks correctly, but enabled user hooks do
 // not run until their declaration hash is persisted in hooks.state.
 func (c codexConfig) trustedHookConfig(home string, sessionFlags bool) map[string]any {
@@ -211,8 +211,8 @@ func (c codexConfig) trustedHookConfig(home string, sessionFlags bool) map[strin
 		}
 		source = filepath.Join(resolvedHome, "config.toml")
 	}
-	states := make(map[string]any, 2)
-	for _, event := range []string{"pre_tool_use", "post_tool_use"} {
+	states := make(map[string]any, 3)
+	for _, event := range []string{"pre_tool_use", "post_tool_use", "post_tool_use_failure"} {
 		states[source+":"+event+":0:0"] = map[string]any{
 			"trusted_hash": hookTrustHash(event, c.hookCommand()),
 		}
@@ -367,7 +367,7 @@ func (c codexConfig) overrideArgs(rogueNames []string) []string {
 	}
 
 	hookCommand := c.hookCommand()
-	for _, event := range []string{"PreToolUse", "PostToolUse"} {
+	for _, event := range []string{"PreToolUse", "PostToolUse", "PostToolUseFailure"} {
 		table := "[{matcher=" + tomlString(".*") +
 			",hooks=[{type=" + tomlString("command") +
 			",command=" + tomlString(hookCommand) +

@@ -477,6 +477,7 @@ func (s *Server) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) error {
 	}()
 
 	result := sess.runTurn(stream.Context(), start)
+	sess.closeOutstandingToolCalls()
 	_ = sess.send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_TurnResult{TurnResult: result}})
 	return nil
 }
@@ -575,6 +576,7 @@ type session struct {
 	hookConfig         map[string]any
 	hookPosted         map[string]bool
 	hookDeclined       map[string]bool
+	approvedTools      map[string]string
 	hookSeen           map[string]bool
 	hookMissingWarned  map[string]bool
 	stateMu            sync.Mutex
@@ -598,6 +600,7 @@ func (s *session) beginTurn(stream harnessv1.AgentHarness_RunTurnServer, router 
 	s.turnID = turnID
 	s.hookPosted = map[string]bool{}
 	s.hookDeclined = map[string]bool{}
+	s.approvedTools = map[string]string{}
 	s.hookSeen = map[string]bool{}
 	s.hookMissingWarned = map[string]bool{}
 	s.toolOutputStreamed = map[string]bool{}
@@ -919,8 +922,8 @@ func (s *session) handleItemCompleted(item appserver.ThreadItem, toolName string
 			e.ErrorMessage = s.scrubText(failure)
 		}
 	})
-	if failed && s.shouldReportFailedTool(item.ID) {
-		succeeded := false
+	if s.shouldReportCompletedTool(item.ID, failed) {
+		succeeded := !failed
 		s.afterToolAsync(controlRequest{
 			Op:        opPostToolUse,
 			Tool:      toolName,
@@ -1115,12 +1118,7 @@ func (s *session) gateTool(ctx context.Context, req controlRequest) controlRespo
 
 	select {
 	case decision := <-ch:
-		s.stateMu.Lock()
-		s.hookSeen[req.CallID] = true
-		if !decision.GetAllow() {
-			s.hookDeclined[req.CallID] = true
-		}
-		s.stateMu.Unlock()
+		s.recordGateDecision(req.CallID, name, decision.GetAllow())
 		return controlResponse{
 			Allow:       decision.GetAllow(),
 			Reason:      decision.GetDenyReason(),
@@ -1165,7 +1163,9 @@ func (s *session) beginAfterTool(req controlRequest) (*turnRouter, chan struct{}
 	if name == "" || isHostTool(name) || s.findHostTool(name) != nil {
 		return nil, nil, "", false
 	}
-	s.markHookPosted(req.CallID)
+	if !s.markHookPosted(req.CallID) {
+		return nil, nil, "", false
+	}
 	router := s.currentRouter()
 	if router == nil {
 		return nil, nil, "", false
@@ -1199,16 +1199,21 @@ func (s *session) waitPostToolAck(router *turnRouter, waitCh chan struct{}) {
 	}
 }
 
-func (s *session) markHookPosted(callID string) {
+func (s *session) markHookPosted(callID string) bool {
 	if callID == "" {
-		return
+		return true
 	}
 	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.hookPosted[callID] || s.hookDeclined[callID] {
+		return false
+	}
 	s.hookPosted[callID] = true
-	s.stateMu.Unlock()
+	delete(s.approvedTools, callID)
+	return true
 }
 
-func (s *session) shouldReportFailedTool(callID string) bool {
+func (s *session) shouldReportCompletedTool(callID string, failed bool) bool {
 	if callID == "" {
 		return false
 	}
@@ -1217,8 +1222,62 @@ func (s *session) shouldReportFailedTool(callID string) bool {
 	if s.hookPosted[callID] || s.hookDeclined[callID] {
 		return false
 	}
+	if !failed && s.approvedTools[callID] == "" {
+		return false
+	}
 	s.hookPosted[callID] = true
+	delete(s.approvedTools, callID)
 	return true
+}
+
+func (s *session) recordGateDecision(callID, toolName string, allowed bool) {
+	if callID == "" {
+		return
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.hookSeen[callID] = true
+	if !allowed {
+		s.hookDeclined[callID] = true
+		delete(s.approvedTools, callID)
+		return
+	}
+	s.approvedTools[callID] = toolName
+}
+
+func (s *session) closeOutstandingToolCalls() {
+	s.stateMu.Lock()
+	outstanding := make(map[string]string, len(s.approvedTools))
+	for callID, toolName := range s.approvedTools {
+		outstanding[callID] = toolName
+	}
+	s.stateMu.Unlock()
+
+	callIDs := make([]string, 0, len(outstanding))
+	for callID := range outstanding {
+		callIDs = append(callIDs, callID)
+	}
+	sort.Strings(callIDs)
+	succeeded := false
+	for _, callID := range callIDs {
+		if !s.toolCallOutstanding(callID) {
+			continue
+		}
+		s.afterTool(context.Background(), controlRequest{
+			Op:        opPostToolUse,
+			Tool:      outstanding[callID],
+			CallID:    callID,
+			HookID:    "turn-end-" + callID,
+			Succeeded: &succeeded,
+			Error:     "codex turn ended before the tool reported completion",
+		})
+	}
+}
+
+func (s *session) toolCallOutstanding(callID string) bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return !s.hookPosted[callID] && !s.hookDeclined[callID] && s.approvedTools[callID] != ""
 }
 
 func (s *session) warnIfHookMissing(toolName, callID string) {

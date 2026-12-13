@@ -195,6 +195,9 @@ func (s *loopbackServer) runSimple(stream harnessv1.AgentHarness_RunTurnServer, 
 }
 
 func (s *loopbackServer) runHooksAndParallel(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest) error {
+	if startReq.Prompt == "prompt:event-complete-only" {
+		return s.runEventCompleteOnly(stream, startReq)
+	}
 	if err := stream.Send(&harnessv1.PluginTurnFrame{
 		Payload: &harnessv1.PluginTurnFrame_Event{
 			Event: &harnessv1.SessionEvent{
@@ -323,6 +326,47 @@ func (s *loopbackServer) runHooksAndParallel(stream harnessv1.AgentHarness_RunTu
 				TurnId:             startReq.TurnId,
 				AssistantMessageId: "msg-hp",
 				FinalContent:       string(summaryBytes),
+			},
+		},
+	})
+}
+
+func (s *loopbackServer) runEventCompleteOnly(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest) error {
+	if err := stream.Send(&harnessv1.PluginTurnFrame{
+		Payload: &harnessv1.PluginTurnFrame_PreToolUse{
+			PreToolUse: &harnessv1.PreToolUseRequest{
+				HookCallId: "hook-event-only",
+				ToolCallId: "tc-event-only",
+				ToolName:   "bash",
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	frame, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	if decision := frame.GetPreToolUseDecision(); decision == nil || !decision.GetAllow() {
+		return fmt.Errorf("expected allow decision for event-only bash")
+	}
+	if err := stream.Send(&harnessv1.PluginTurnFrame{
+		Payload: &harnessv1.PluginTurnFrame_Event{
+			Event: &harnessv1.SessionEvent{
+				EventId:    "event-complete-only",
+				Kind:       harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE,
+				ToolCallId: "tc-event-only",
+				ToolName:   "bash",
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	return stream.Send(&harnessv1.PluginTurnFrame{
+		Payload: &harnessv1.PluginTurnFrame_TurnResult{
+			TurnResult: &harnessv1.TurnResult{
+				TurnId:      startReq.TurnId,
+				FinalContent: "event complete",
 			},
 		},
 	})

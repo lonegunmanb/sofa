@@ -855,7 +855,10 @@ func (g *GateController) hostToolCompletionGateLocked(kind HostToolKind, interje
 	// Gate 3 concurrent barrier includes this call in nonHostInFlightLocked.
 	if isHandoffKind(kind) && (g.activeHostTools+g.nonHostInFlightLocked()) > 1 {
 		g.turnRejectedHandoffs++
-		out := modelProtocolRejection(appendContext("cannot complete or hand off round while other tool calls are still in flight; wait for concurrent tools to finish first", interjectionCtx))
+		out := modelProtocolRejection(appendContext(
+			"cannot complete or hand off round while other tool calls are still in flight; wait for concurrent tools to finish first. If these are abnormal residual counts, finish the current turn without calling any more tools, then retry in the next turn",
+			interjectionCtx,
+		))
 		return &out
 	}
 	return nil
