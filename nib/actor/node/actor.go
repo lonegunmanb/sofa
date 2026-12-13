@@ -1255,14 +1255,15 @@ func (a *NodeActor) finishAbortRelease(ctx context.Context, effects abortRelease
 	}
 	dispatcher := a.workerDispatcher
 	slotMgr := a.slotManager
-	var abortErr error
 	if effects.needAbort && dispatcher != nil {
-		_, abortErr = dispatcher.AbortNode(ctx, effects.abortAppID, effects.abortReq)
+		_, _ = dispatcher.AbortNode(ctx, effects.abortAppID, effects.abortReq)
 	}
 	if effects.releaseLease != "" || effects.releaseKey != "" {
-		a.releaseSlotClaim(ctx, slotMgr, effects.releaseLease, effects.releaseKey)
+		if !a.releaseSlotClaim(ctx, slotMgr, effects.releaseLease, effects.releaseKey) {
+			return errors.New("node: lease release was not durably retained")
+		}
 	}
-	return abortErr
+	return nil
 }
 
 // AdvanceForRework fences prior epochs, aborts any active worker, updates BaseSHA/BasedSource,
@@ -1474,7 +1475,9 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 		cleanup := clonePendingRerunCleanup(state.PendingRerunCleanup, req.RerunSequence)
 		a.mu.Unlock()
 		if cleanup != nil {
-			_ = a.finishAbortRelease(ctx, cleanup.effects())
+			if err := a.finishAbortRelease(ctx, cleanup.effects()); err != nil {
+				return nil, err
+			}
 			if err := a.clearPendingRerunCleanup(ctx, cleanup.Sequence); err != nil {
 				return nil, err
 			}
@@ -1524,7 +1527,9 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 		AbortedWorker: effects.needAbort,
 	}
 	a.mu.Unlock()
-	_ = a.finishAbortRelease(ctx, effects)
+	if err := a.finishAbortRelease(ctx, effects); err != nil {
+		return nil, err
+	}
 	if persistCleanup {
 		if err := a.clearPendingRerunCleanup(ctx, req.RerunSequence); err != nil {
 			return nil, err
@@ -5160,8 +5165,7 @@ func (a *NodeActor) releaseSlotClaim(ctx context.Context, slotMgr SlotManager, l
 		return true
 	}
 	if slotMgr == nil {
-		a.retainPendingRelease(ctx, leaseKey)
-		return false
+		return a.retainPendingRelease(ctx, leaseKey)
 	}
 	var err error
 	for attempt := 0; attempt < releaseClaimAttempts; attempt++ {
@@ -5171,32 +5175,35 @@ func (a *NodeActor) releaseSlotClaim(ctx context.Context, slotMgr SlotManager, l
 			return true
 		}
 	}
-	a.retainPendingRelease(ctx, leaseKey)
-	return false
+	return a.retainPendingRelease(ctx, leaseKey)
 }
 
 // retainPendingRelease records a claim key whose release still failed so a later sweep retries it.
-func (a *NodeActor) retainPendingRelease(ctx context.Context, leaseKey string) {
+func (a *NodeActor) retainPendingRelease(ctx context.Context, leaseKey string) bool {
 	if leaseKey == "" {
-		return
+		return false
 	}
 	a.mu.Lock()
 	state, err := a.loadStateLocked(ctx)
 	if err != nil {
 		a.mu.Unlock()
-		return
+		return false
 	}
 	for _, existing := range state.PendingReleaseKeys {
 		if existing == leaseKey {
 			a.mu.Unlock()
 			a.scheduleClaimReleaseRetry(ctx)
-			return
+			return true
 		}
 	}
 	state.PendingReleaseKeys = append(state.PendingReleaseKeys, leaseKey)
-	_ = a.saveStateLocked(ctx, state)
+	if err := a.saveStateLocked(ctx, state); err != nil {
+		a.mu.Unlock()
+		return false
+	}
 	a.mu.Unlock()
 	a.scheduleClaimReleaseRetry(ctx)
+	return true
 }
 
 // scheduleClaimReleaseRetry arms the retained-release sweep. It is registered from the release
