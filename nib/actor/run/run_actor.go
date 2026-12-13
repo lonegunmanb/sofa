@@ -7507,15 +7507,12 @@ func rerunEventFenceRejects(st *persistedRunState, nodeAddr string, epoch uint64
 	if rec == nil || rec.RerunEventFloor == 0 {
 		return false
 	}
-	if epoch < rec.RerunEventFloor {
+	if st.PendingRerun != nil && slices.ContainsFunc(st.PendingRerun.ResetNodes, func(action pendingRerunReset) bool {
+		return action.NodeAddr == nodeAddr
+	}) {
 		return true
 	}
-	if epoch > rec.RerunEventFloor || st.PendingRerun == nil {
-		return false
-	}
-	return slices.ContainsFunc(st.PendingRerun.ResetNodes, func(action pendingRerunReset) bool {
-		return action.NodeAddr == nodeAddr
-	})
+	return epoch < rec.RerunEventFloor
 }
 
 // loadArchiveForRerunLocked attempts the no-RPC archive cache first and falls back to the loaded
