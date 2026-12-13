@@ -360,6 +360,12 @@ def build_claude_runtime(
     mcp_servers.update(_external_mcp_servers(params))
 
     selected = select_tools(params)
+    resume_id = resolve_source_session_id(params)
+    # Claude Code rejects `--session-id` combined with `--resume` unless the
+    # turn is forking: "--session-id with --continue or --resume also needs
+    # --fork-session." An ordinary resume must let the CLI keep the source id,
+    # so `session_id` is pinned only for fresh sessions and native forks.
+    pinned_session_id = session_id if (not resume_id or fork_session) else ""
     options = sdk.ClaudeAgentOptions(
         cwd=params.working_directory or None,
         model=resolve_wire_model(params) or None,
@@ -377,8 +383,8 @@ def build_claude_runtime(
         # session_id/resume/fork_session are first-class SDK fields; driving them
         # through extra_args would bypass the SDK's own validation and produce a
         # session the CLI cannot persist under the id the host recorded.
-        session_id=session_id or None,
-        resume=resolve_source_session_id(params) or None,
+        session_id=pinned_session_id or None,
+        resume=resume_id or None,
         fork_session=fork_session,
     )
     if selected is not None:
@@ -520,15 +526,24 @@ class ClaudeAgentBackend:
             self._scrubber.register(secret)
 
         fork_from = (params.fork_from_session_id or "").strip()
+        resume_from = (params.resume_session_id or "").strip()
         host_session_id = canonical_session_id(params.session_id)
         fork_source = canonical_session_id(fork_from) or fork_from
-        # A fork must never hand back the source id, so a host-supplied id that
-        # collides with the source (or is not a UUID at all) is replaced.
-        session_id = (
-            host_session_id
-            if host_session_id and host_session_id != fork_source
-            else str(uuid.uuid4())
-        )
+        resume_source = canonical_session_id(resume_from) or resume_from
+        if fork_from:
+            # A fork must never hand back the source id, so a host-supplied id
+            # that collides with the source (or is not a UUID at all) is replaced.
+            session_id = (
+                host_session_id
+                if host_session_id and host_session_id != fork_source
+                else str(uuid.uuid4())
+            )
+        elif resume_from:
+            # An ordinary resume keeps the CLI-owned source id; never allocate a
+            # fresh one or the host would address a session that does not exist.
+            session_id = resume_source or host_session_id
+        else:
+            session_id = host_session_id or str(uuid.uuid4())
 
         proxy: AuthProxy | None = None
         base_url = ""

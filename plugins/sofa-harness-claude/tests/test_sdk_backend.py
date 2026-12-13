@@ -787,6 +787,41 @@ async def test_main_session_uses_a_canonical_uuid_v4(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "host_session_id",
+    [SRC_SESSION_ID, ""],
+    ids=["host-supplied", "absent"],
+)
+async def test_ordinary_resume_omits_session_id_and_returns_the_resumed_id(
+    tmp_path, host_session_id
+):
+    """`--resume` must never also receive `--session-id` without `--fork-session`.
+
+    The CLI rejects that combination, so an ordinary resume lets the CLI keep
+    its own transcript id while the harness still reports that canonical id.
+    """
+    recorder = _ClientRecorder()
+    backend = _fork_backend(recorder, [])
+    params = open_params(
+        provider=provider_config(bearer="sk-ant-secret"),
+        session_store_directory=str(tmp_path / "store"),
+        session_id=host_session_id,
+        resume_session_id=SRC_SESSION_ID,
+    )
+
+    session_id, resumed, session = await backend.open_session(params)
+
+    assert resumed is True
+    assert session_id == SRC_SESSION_ID
+    assert recorder.options == [], "an ordinary resume must stay lazy"
+    options = session.runtime.options
+    assert options.resume == SRC_SESSION_ID
+    assert options.fork_session is False
+    assert options.session_id is None
+    assert not options.extra_args
+
+
+@pytest.mark.asyncio
 async def test_host_supplied_uuid_is_reused_and_a_non_uuid_is_replaced(tmp_path):
     recorder = _ClientRecorder()
     backend = _fork_backend(recorder, [])

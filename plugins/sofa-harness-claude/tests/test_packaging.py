@@ -8,6 +8,8 @@ way pytest's ``pythonpath`` does. Importing the package must therefore make
 
 from __future__ import annotations
 
+import os
+import site
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +17,26 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parents[1] / "src"
 
 from sofa_harness_claude.handshake import _generate_rsa4096_cert_pair
+
+
+def _bundle_subprocess_env(**overrides: str) -> dict[str, str]:
+    """Mirror the bundle's import roots without leaking pytest's injected paths.
+
+    An installed bundle keeps third-party wheels in the interpreter's
+    site-packages, while the generated protos live under
+    ``src/sofa_harness_claude/proto``. Carry the interpreter's real dependency
+    roots forward but replace ``PYTHONPATH`` with just ``SRC`` so pytest's
+    ``pythonpath`` injection cannot mask a broken package bootstrap. Dropping
+    ``HOME``/``VIRTUAL_ENV`` instead would hide user-site or venv wheels such as
+    protobuf and turn this check into a test of the ambient environment.
+    """
+    env = os.environ.copy()
+    dependency_roots = [*site.getsitepackages(), site.getusersitepackages()]
+    python_path = [str(SRC), *(root for root in dependency_roots if root and Path(root).is_dir())]
+    env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(python_path))
+    env.setdefault("PATH", "/usr/bin:/bin")
+    env.update(overrides)
+    return env
 
 
 def test_importing_the_package_exposes_the_generated_proto_modules() -> None:
@@ -32,7 +54,7 @@ def test_importing_the_package_exposes_the_generated_proto_modules() -> None:
             ),
         ],
         cwd=str(SRC),
-        env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
+        env=_bundle_subprocess_env(),
         capture_output=True,
         text=True,
         check=False,
@@ -57,16 +79,14 @@ def test_handshake_survives_the_ambient_env_scrub() -> None:
     proc = subprocess.Popen(
         [sys.executable, "-m", "sofa_harness_claude"],
         cwd=str(SRC),
-        env={
-            "PYTHONPATH": str(SRC),
-            "PATH": "/usr/bin:/bin",
-            "SOFA_HARNESS_PLUGIN": "sofa-harness-v1",
-            "PLUGIN_PROTOCOL_VERSIONS": "1",
-            "PLUGIN_CLIENT_CERT": client_cert_pem,
-            "PLUGIN_MIN_PORT": str(free_port),
-            "PLUGIN_MAX_PORT": str(free_port),
-            "ANTHROPIC_API_KEY": "sk-must-not-survive-the-scrub",
-        },
+        env=_bundle_subprocess_env(
+            SOFA_HARNESS_PLUGIN="sofa-harness-v1",
+            PLUGIN_PROTOCOL_VERSIONS="1",
+            PLUGIN_CLIENT_CERT=client_cert_pem,
+            PLUGIN_MIN_PORT=str(free_port),
+            PLUGIN_MAX_PORT=str(free_port),
+            ANTHROPIC_API_KEY="sk-must-not-survive-the-scrub",
+        ),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -76,15 +96,22 @@ def test_handshake_survives_the_ambient_env_scrub() -> None:
         reader = threading.Thread(target=lambda: line.append(proc.stdout.readline()), daemon=True)
         reader.start()
         reader.join(60)
-        stderr = ""
-        if not line:
-            stderr = proc.stderr.read() if proc.poll() is not None else ""
-        assert line, f"plugin never emitted a handshake line: {stderr.strip()}"
-        protocol, app_protocol, net_type = line[0].split("|")[:3]
+        if not line or not line[0].strip():
+            if proc.poll() is None:
+                proc.kill()
+            stdout_tail, stderr = proc.communicate(timeout=30)
+            diagnostics = stderr.strip() or stdout_tail.strip()
+            raise AssertionError(f"plugin never emitted a handshake line: {diagnostics}")
+        fields = [field.strip() for field in line[0].strip().split("|")]
+        assert len(fields) >= 6, line[0]
+        protocol, app_protocol, net_type, bound_addr, transport = fields[:5]
         assert (protocol, app_protocol, net_type) == ("1", "1", "tcp"), line[0]
-        assert "|grpc|" in line[0], line[0]
+        assert transport == "grpc", line[0]
+        assert bound_addr, line[0]
+        assert fields[5], f"handshake line is missing the server certificate: {line[0]}"
     finally:
-        proc.kill()
+        if proc.poll() is None:
+            proc.kill()
         proc.wait(timeout=30)
 
 
