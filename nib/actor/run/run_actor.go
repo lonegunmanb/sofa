@@ -751,13 +751,15 @@ func (a *RunActor) wakeReconcileAsync(ctx context.Context, reason string) {
 	wakeCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
 	defer cancel()
 	if a.opts.RelayPublisher != nil {
-		_ = a.opts.RelayPublisher.PublishWake(wakeCtx, protocol.WakeEnvelope{
+		err := a.opts.RelayPublisher.PublishWake(wakeCtx, protocol.WakeEnvelope{
 			TargetActorType: RunActorType,
 			TargetActorID:   runID,
 			TargetMethod:    "Reconcile",
 			Reason:          reason,
 		})
-		return
+		if err == nil {
+			return
+		}
 	}
 	if a.opts.ReminderScheduler != nil {
 		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
@@ -5519,9 +5521,18 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	}
 	// An unknown node is rejected before the ledger merge, exactly as before: a stray event must
 	// never mutate the authoritative branch ledger.
-	if _, notFoundResp := lookupNodeEventRecord(st, notice); notFoundResp != nil {
+	rec, notFoundResp := lookupNodeEventRecord(st, notice)
+	if notFoundResp != nil {
 		a.mu.Unlock()
 		return notFoundResp, nil
+	}
+	// A stale event from a rerun's pre-reset epoch must not contribute branch registrations:
+	// async acceptance already fences the RunActor record before the NodeActor reset is dispatched.
+	if pendingRerunTargetsNode(&st, notice.NodeAddr) {
+		if staleResp, stale := nodeEventStaleResp(st, rec, notice); stale {
+			a.mu.Unlock()
+			return staleResp, nil
+		}
 	}
 	// Branch registrations travel with the node event snapshot (slice 108b). Merging them before the
 	// status reduction keeps the ledger consistent for every reduction branch below, and persisting
@@ -7324,6 +7335,7 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 			resetNodes,
 			cancelMerges,
 		)
+		advancePendingRerunEpochsLocked(&st, st.PendingRerun)
 	}
 
 	if err := a.saveStateLocked(ctx, st); err != nil {
@@ -7333,6 +7345,21 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 	a.mu.Unlock()
 
 	if a.isAsyncMode() {
+		if a.opts.ReminderScheduler != nil && a.ID() != "" {
+			reminderCtx, cancelReminder := protocol.NewStepContext(
+				context.WithoutCancel(ctx),
+				protocol.DefaultFastActorRPCTimeout,
+			)
+			_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
+				reminderCtx,
+				RunActorType,
+				a.ID(),
+				a.opts.ReconcileReminder,
+				protocol.DefaultRelayWakeDelay,
+				a.opts.ReconcileInterval,
+			)
+			cancelReminder()
+		}
 		a.wakeReconcileAsync(context.WithoutCancel(ctx), "rerun:"+targetAddr)
 		return &RerunNodeResp{
 			Accepted:  true,
@@ -7397,6 +7424,26 @@ func buildPendingRerunCascade(
 		})
 	}
 	return pending
+}
+
+func advancePendingRerunEpochsLocked(st *persistedRunState, pending *pendingRerunCascade) {
+	if st == nil || pending == nil {
+		return
+	}
+	for _, action := range pending.ResetNodes {
+		if rec := st.Nodes[action.NodeAddr]; rec != nil {
+			rec.CurrentEpoch++
+		}
+	}
+}
+
+func pendingRerunTargetsNode(st *persistedRunState, nodeAddr string) bool {
+	if st == nil || st.PendingRerun == nil {
+		return false
+	}
+	return slices.ContainsFunc(st.PendingRerun.ResetNodes, func(action pendingRerunReset) bool {
+		return action.NodeAddr == nodeAddr
+	})
 }
 
 // loadArchiveForRerunLocked attempts the no-RPC archive cache first and falls back to the loaded

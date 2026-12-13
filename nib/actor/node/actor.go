@@ -64,6 +64,9 @@ type persistedNodeState struct {
 	// LastRerunSequence is the monotonic RunActor reset sequence already applied. It makes a
 	// response-losing retry idempotent without changing the legacy zero-sequence reset behavior.
 	LastRerunSequence uint64 `json:"last_rerun_sequence,omitempty"`
+	// PendingRerunCleanup preserves the external worker/slot effects of a sequenced reset until
+	// the reset turn finishes them. A replay can finish the cleanup without advancing the epoch.
+	PendingRerunCleanup *pendingRerunCleanup `json:"pending_rerun_cleanup,omitempty"`
 	// AllocatedDevices records the device IDs the registry scheduler granted for the active
 	// lease, so the dispatch payload and post-mortem state agree on what was assigned.
 	AllocatedDevices []string      `json:"allocated_devices,omitempty"`
@@ -107,6 +110,15 @@ type persistedNodeState struct {
 	PendingArbitrationDirective *nibexecutor.ArbitrationResumeDirective `json:"pending_arbitration_directive,omitempty"`
 	// ArbitrationCompleted records that the single duo_review arbitration already ran for this node.
 	ArbitrationCompleted bool `json:"arbitration_completed,omitempty"`
+}
+
+type pendingRerunCleanup struct {
+	Sequence       uint64                  `json:"sequence"`
+	NeedAbort      bool                    `json:"need_abort,omitempty"`
+	AbortAppID     string                  `json:"abort_app_id,omitempty"`
+	AbortRequest   daemon.AbortNodeRequest `json:"abort_request,omitempty"`
+	ReleaseLeaseID string                  `json:"release_lease,omitempty"`
+	ReleaseKey     string                  `json:"release_key,omitempty"`
 }
 
 func defaultNodeState(actorID string) persistedNodeState {
@@ -1234,7 +1246,7 @@ func (a *NodeActor) captureAbortReleaseLocked(state *persistedNodeState) abortRe
 	return effects
 }
 
-func (a *NodeActor) finishAbortRelease(ctx context.Context, effects abortReleaseEffects) {
+func (a *NodeActor) finishAbortRelease(ctx context.Context, effects abortReleaseEffects) error {
 	remSched := a.reminderScheduler
 	actorID := a.effectiveActorID()
 	remName := a.reminderName
@@ -1244,11 +1256,14 @@ func (a *NodeActor) finishAbortRelease(ctx context.Context, effects abortRelease
 	dispatcher := a.workerDispatcher
 	slotMgr := a.slotManager
 	if effects.needAbort && dispatcher != nil {
-		_, _ = dispatcher.AbortNode(ctx, effects.abortAppID, effects.abortReq)
+		if _, err := dispatcher.AbortNode(ctx, effects.abortAppID, effects.abortReq); err != nil {
+			return err
+		}
 	}
 	if effects.releaseLease != "" || effects.releaseKey != "" {
 		a.releaseSlotClaim(ctx, slotMgr, effects.releaseLease, effects.releaseKey)
 	}
+	return nil
 }
 
 // AdvanceForRework fences prior epochs, aborts any active worker, updates BaseSHA/BasedSource,
@@ -1315,7 +1330,7 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 		AbortedWorker: effects.needAbort,
 	}
 	a.mu.Unlock()
-	a.finishAbortRelease(ctx, effects)
+	_ = a.finishAbortRelease(ctx, effects)
 	return resp, nil
 }
 
@@ -1456,11 +1471,17 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 		return nil, err
 	}
 	if req.RerunSequence != 0 && req.RerunSequence <= state.LastRerunSequence {
-		resp := &ResetForRerunResp{
-			Epoch:  state.CurrentEpoch,
-			Status: state.Status,
-		}
+		resp := &ResetForRerunResp{Epoch: state.CurrentEpoch, Status: state.Status}
+		cleanup := clonePendingRerunCleanup(state.PendingRerunCleanup, req.RerunSequence)
 		a.mu.Unlock()
+		if cleanup != nil {
+			if err := a.finishAbortRelease(ctx, cleanup.effects()); err != nil {
+				return nil, err
+			}
+			if err := a.clearPendingRerunCleanup(ctx, cleanup.Sequence); err != nil {
+				return nil, err
+			}
+		}
 		return resp, nil
 	}
 
@@ -1468,6 +1489,7 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 	state.CurrentEpoch++
 	if req.RerunSequence != 0 {
 		state.LastRerunSequence = req.RerunSequence
+		state.PendingRerunCleanup = newPendingRerunCleanup(req.RerunSequence, effects)
 	}
 	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
 	clearMigrationBindingLocked(&state)
@@ -1501,8 +1523,62 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 		AbortedWorker: effects.needAbort,
 	}
 	a.mu.Unlock()
-	a.finishAbortRelease(ctx, effects)
+	if req.RerunSequence != 0 {
+		if err := a.finishAbortRelease(ctx, effects); err != nil {
+			return nil, err
+		}
+	} else {
+		_ = a.finishAbortRelease(ctx, effects)
+	}
+	if req.RerunSequence != 0 {
+		if err := a.clearPendingRerunCleanup(ctx, req.RerunSequence); err != nil {
+			return nil, err
+		}
+	}
 	return resp, nil
+}
+
+func newPendingRerunCleanup(sequence uint64, effects abortReleaseEffects) *pendingRerunCleanup {
+	return &pendingRerunCleanup{
+		Sequence:       sequence,
+		NeedAbort:      effects.needAbort,
+		AbortAppID:     effects.abortAppID,
+		AbortRequest:   effects.abortReq,
+		ReleaseLeaseID: effects.releaseLease,
+		ReleaseKey:     effects.releaseKey,
+	}
+}
+
+func clonePendingRerunCleanup(cleanup *pendingRerunCleanup, sequence uint64) *pendingRerunCleanup {
+	if cleanup == nil || cleanup.Sequence != sequence {
+		return nil
+	}
+	cp := *cleanup
+	return &cp
+}
+
+func (p *pendingRerunCleanup) effects() abortReleaseEffects {
+	return abortReleaseEffects{
+		needAbort:    p.NeedAbort,
+		abortAppID:   p.AbortAppID,
+		abortReq:     p.AbortRequest,
+		releaseLease: p.ReleaseLeaseID,
+		releaseKey:   p.ReleaseKey,
+	}
+}
+
+func (a *NodeActor) clearPendingRerunCleanup(ctx context.Context, sequence uint64) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return err
+	}
+	if state.PendingRerunCleanup == nil || state.PendingRerunCleanup.Sequence != sequence {
+		return nil
+	}
+	state.PendingRerunCleanup = nil
+	return a.saveStateLocked(ctx, state)
 }
 
 func applyRerunBaselineLocked(state *persistedNodeState, req *ResetForRerunReq) {
