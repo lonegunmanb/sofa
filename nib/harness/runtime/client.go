@@ -36,11 +36,17 @@ type OpenerOptions struct {
 	RuntimeBin   string
 }
 
+// defaultOpenSessionRPCTimeout bounds a single OpenSession RPC when the caller supplies no
+// deadline. A dead plugin TCP endpoint must never be able to pin the host indefinitely.
+const defaultOpenSessionRPCTimeout = 45 * time.Second
+
 // GRPCClientOpener implements Opener over a hashicorp/go-plugin AutoMTLS gRPC client.
 type GRPCClientOpener struct {
 	pluginClient *plugin.Client
 	addr         net.Addr
 	rpcClient    harnessv1.AgentHarnessClient
+	// OpenTimeout bounds OpenSession when ctx carries no deadline. Values <= 0 use a 45s default.
+	OpenTimeout time.Duration
 }
 
 var _ Opener = (*GRPCClientOpener)(nil)
@@ -264,7 +270,9 @@ func (o *GRPCClientOpener) Open(ctx context.Context, cfg SessionConfig) (Session
 		)
 	}
 	req := toProtoOpenSessionRequest(cfg)
-	resp, err := o.rpcClient.OpenSession(ctx, req)
+	callCtx, cancel := o.openCallContext(ctx)
+	defer cancel()
+	resp, err := o.rpcClient.OpenSession(callCtx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -288,6 +296,17 @@ func (o *GRPCClientOpener) Open(ctx context.Context, cfg SessionConfig) (Session
 		postToolUseHook: cfg.PostToolUseHook,
 		toolHandlers:    handlers,
 	}, nil
+}
+
+func (o *GRPCClientOpener) openCallContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	timeout := o.OpenTimeout
+	if timeout <= 0 {
+		timeout = defaultOpenSessionRPCTimeout
+	}
+	return context.WithTimeout(ctx, timeout)
 }
 
 // GRPCSession implements Session over AgentHarness gRPC.

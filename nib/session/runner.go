@@ -1218,7 +1218,7 @@ func newSessionReopener(
 		cfg := base
 		cfg.SessionID = ""
 		cfg.ResumeSessionID = resumeSessionID
-		fresh, _, err := retryExec.OpenWithRetry(ctx, opener, cfg, diarySummary)
+		fresh, _, err := retryExec.OpenWithRetryOnce(ctx, opener, cfg, diarySummary)
 		if err != nil {
 			return nil, err
 		}

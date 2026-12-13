@@ -56,15 +56,24 @@ type WatchdogTurnOptions struct {
 	// CloseSession closes the dead handle before reopening. Callers should bound it; nil uses a
 	// 2s bounded Close.
 	CloseSession func(runtime.Session)
+	// ReopenAttemptTimeout bounds each transport-disconnect reopen attempt (including the
+	// OpenSession RPC and any deadline-unaware opener). Values <= 0 use a 30s default.
+	ReopenAttemptTimeout time.Duration
+	// MaxReopenAttempts caps consecutive transport-reopen failures before giving up. Values <= 0
+	// use a 3-attempt default, still clamped by LifecycleRetries.
+	MaxReopenAttempts int
 }
 
 // RetryExecutor applies provider.RetryPolicy to Opener.Open and Session.RunTurn,
 // including SESSION_NOT_FOUND fresh-session diary replay fallback and StallWatchdog recovery.
 type RetryExecutor struct {
-	Policy  provider.RetryPolicy
-	Sleep   func(ctx context.Context, d time.Duration) error
-	Jitter  func(d time.Duration) time.Duration
-	regexes []*regexp.Regexp
+	Policy provider.RetryPolicy
+	Sleep  func(ctx context.Context, d time.Duration) error
+	Jitter func(d time.Duration) time.Duration
+	// OpenAttemptTimeout bounds each Opener.Open (OpenSession RPC) attempt. Values <= 0 use a
+	// 45s default so a dead transport cannot block initial opens or reopen internals forever.
+	OpenAttemptTimeout time.Duration
+	regexes            []*regexp.Regexp
 }
 
 // NewRetryExecutor compiles ErrorMessageRegex patterns and constructs a RetryExecutor.
@@ -105,7 +114,7 @@ func (r *RetryExecutor) OpenWithRetry(
 	attempt := 0
 
 	for {
-		sess, err := opener.Open(ctx, effectiveCfg)
+		sess, err := r.openBounded(ctx, opener, effectiveCfg)
 		if err == nil {
 			return sess, effectiveCfg, nil
 		}
@@ -131,6 +140,50 @@ func (r *RetryExecutor) OpenWithRetry(
 		}
 		attempt++
 	}
+}
+
+// OpenWithRetryOnce makes a single bounded OpenSession attempt plus the SESSION_NOT_FOUND fresh
+// fallback. Transport retries are owned by the caller (reopenDeadSession), so a dead endpoint is
+// never retried in a nested exponential-backoff storm.
+func (r *RetryExecutor) OpenWithRetryOnce(
+	ctx context.Context,
+	opener harnessruntimeOpener,
+	cfg runtime.SessionConfig,
+	diarySummary string,
+) (runtime.Session, runtime.SessionConfig, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if opener == nil {
+		return nil, cfg, errors.New("session opener is nil")
+	}
+
+	effectiveCfg := cfg
+	resumeFallbackUsed := false
+	for {
+		sess, err := r.openBounded(ctx, opener, effectiveCfg)
+		if err == nil {
+			return sess, effectiveCfg, nil
+		}
+		if ctx.Err() != nil {
+			return nil, effectiveCfg, ctx.Err()
+		}
+		if effectiveCfg.ResumeSessionID != "" && !resumeFallbackUsed && isCategory(err, runtime.ErrorCategorySessionNotFound) {
+			resumeFallbackUsed = true
+			effectiveCfg.ResumeSessionID = ""
+			if strings.TrimSpace(diarySummary) != "" {
+				effectiveCfg.SystemPrompt = appendContext(effectiveCfg.SystemPrompt, diarySummary)
+			}
+			continue
+		}
+		return nil, effectiveCfg, err
+	}
+}
+
+func (r *RetryExecutor) openBounded(ctx context.Context, opener harnessruntimeOpener, cfg runtime.SessionConfig) (runtime.Session, error) {
+	return boundedSessionOpen(ctx, r.OpenAttemptTimeout, func(callCtx context.Context) (runtime.Session, error) {
+		return opener.Open(callCtx, cfg)
+	})
 }
 
 type harnessruntimeOpener = runtime.Opener
@@ -514,22 +567,29 @@ func (r *RetryExecutor) reopenDeadSession(
 	if dead != nil {
 		resumeSessionID = dead.ID()
 	}
-	r.closeDeadSession(dead, opts)
-	r.emitTransportReopenWarning(opts, resumeSessionID, cause, *attempts)
+	limit := r.reopenAttemptLimit(opts)
+	r.closeDeadSession(ctx, dead, opts)
+	r.emitTransportReopenWarning(opts, resumeSessionID, cause, limit)
 
-	for {
+	timeout := resolveTimeout(opts.ReopenAttemptTimeout, defaultReopenAttemptTimeout)
+	for reopenTries := 0; ; reopenTries++ {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		if *attempts >= r.Policy.LifecycleRetries {
 			return nil, fmt.Errorf("reopen session after transient transport failure (%d/%d): %w", *attempts, r.Policy.LifecycleRetries, cause)
 		}
+		if reopenTries >= limit {
+			return nil, fmt.Errorf("reopen session after transient transport failure (%d/%d attempts): %w", reopenTries, limit, cause)
+		}
 		if sleepErr := r.sleepBackoff(ctx, *attempts); sleepErr != nil {
 			return nil, sleepErr
 		}
 		*attempts++
 
-		fresh, err := opts.Reopen(ctx, resumeSessionID)
+		fresh, err := boundedSessionOpen(ctx, timeout, func(callCtx context.Context) (runtime.Session, error) {
+			return opts.Reopen(callCtx, resumeSessionID)
+		})
 		if err == nil {
 			if fresh == nil {
 				return nil, errors.New("reopen session returned a nil session")
@@ -546,25 +606,38 @@ func (r *RetryExecutor) reopenDeadSession(
 	}
 }
 
-func (r *RetryExecutor) closeDeadSession(sess runtime.Session, opts WatchdogTurnOptions) {
+func (r *RetryExecutor) reopenAttemptLimit(opts WatchdogTurnOptions) int {
+	limit := opts.MaxReopenAttempts
+	if limit <= 0 {
+		limit = defaultMaxReopenAttempts
+	}
+	if r.Policy.LifecycleRetries > 0 && limit > r.Policy.LifecycleRetries {
+		limit = r.Policy.LifecycleRetries
+	}
+	return limit
+}
+
+func (r *RetryExecutor) closeDeadSession(ctx context.Context, sess runtime.Session, opts WatchdogTurnOptions) {
 	if sess == nil {
 		return
 	}
-	if opts.CloseSession != nil {
-		opts.CloseSession(sess)
-		return
-	}
-	closeSessionBounded(sess, transportCloseTimeout, opts.OnEvent, "", 0, "")
+	boundedClose(ctx, transportCloseTimeout, func() {
+		if opts.CloseSession != nil {
+			opts.CloseSession(sess)
+			return
+		}
+		closeSessionBounded(sess, transportCloseTimeout, opts.OnEvent, "", 0, "")
+	})
 }
 
-func (r *RetryExecutor) emitTransportReopenWarning(opts WatchdogTurnOptions, sessionID string, cause error, attempt int) {
+func (r *RetryExecutor) emitTransportReopenWarning(opts WatchdogTurnOptions, sessionID string, cause error, limit int) {
 	if opts.OnEvent == nil || cause == nil {
 		return
 	}
 	opts.OnEvent(runtime.Event{
 		Kind:         runtime.EventSessionWarning,
 		SessionID:    sessionID,
-		Text:         fmt.Sprintf("harness transport disconnected; reopening session to resume (attempt %d/%d): %v", attempt+1, r.Policy.LifecycleRetries, cause),
+		Text:         fmt.Sprintf("harness transport disconnected; reopening session to resume (attempt 1/%d): %v", limit, cause),
 		ErrorMessage: cause.Error(),
 	})
 }
