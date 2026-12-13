@@ -331,7 +331,7 @@ type turnRunState struct {
 	wg     sync.WaitGroup
 
 	toolCompleteMu sync.Mutex
-	toolCompleted  map[string]bool
+	toolCompleted  map[string]chan struct{}
 
 	sendErrMu    sync.Mutex
 	firstSendErr error
@@ -406,12 +406,16 @@ func (s *turnRunState) reconcileToolCompletionEvent(event *harnessv1.SessionEven
 		return
 	}
 	callID := strings.TrimSpace(event.GetToolCallId())
-	if callID == "" || !s.claimToolCompletion(callID) {
+	if callID == "" {
 		return
 	}
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
+	done, first := s.beginToolCompletion(callID)
+	if !first {
+		<-done
+		return
+	}
+	func() {
+		defer close(done)
 		s.session.runPostToolUseHook(s.ctx, &harnessv1.PostToolUseRequest{
 			HookCallId:   "event-" + callID,
 			ToolCallId:   callID,
@@ -422,21 +426,22 @@ func (s *turnRunState) reconcileToolCompletionEvent(event *harnessv1.SessionEven
 	}()
 }
 
-func (s *turnRunState) claimToolCompletion(callID string) bool {
+func (s *turnRunState) beginToolCompletion(callID string) (chan struct{}, bool) {
 	callID = strings.TrimSpace(callID)
 	if callID == "" {
-		return true
+		return make(chan struct{}), true
 	}
 	s.toolCompleteMu.Lock()
 	defer s.toolCompleteMu.Unlock()
 	if s.toolCompleted == nil {
-		s.toolCompleted = make(map[string]bool)
+		s.toolCompleted = make(map[string]chan struct{})
 	}
-	if s.toolCompleted[callID] {
-		return false
+	if done, exists := s.toolCompleted[callID]; exists {
+		return done, false
 	}
-	s.toolCompleted[callID] = true
-	return true
+	done := make(chan struct{})
+	s.toolCompleted[callID] = done
+	return done, true
 }
 
 func (s *turnRunState) startPreToolUse(req *harnessv1.PreToolUseRequest) {
@@ -469,8 +474,12 @@ func (s *turnRunState) startPostToolUse(req *harnessv1.PostToolUseRequest) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		if s.claimToolCompletion(req.GetToolCallId()) {
+		done, first := s.beginToolCompletion(req.GetToolCallId())
+		if first {
 			s.session.runPostToolUseHook(s.ctx, req)
+			close(done)
+		} else {
+			<-done
 		}
 		err := s.send(&harnessv1.HostTurnFrame{
 			Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
