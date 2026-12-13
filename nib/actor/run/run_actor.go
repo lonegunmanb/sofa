@@ -1921,6 +1921,11 @@ func (a *RunActor) RegisterManagedBranch(ctx context.Context, req *RegisterManag
 	if !exists {
 		return &RegisterManagedBranchResp{OK: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
 	}
+	if rerunEventFenceRejects(&st, req.NodeAddr, req.Epoch) {
+		// A reset-fenced outbox delivery is acknowledged but never merged into the authoritative
+		// ledger. The NodeActor can then discard it without reviving a branch from the old epoch.
+		return &RegisterManagedBranchResp{OK: true}, nil
+	}
 	ledger, lErr := restoreLedger(st.Ledger)
 	if lErr != nil {
 		return &RegisterManagedBranchResp{OK: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: lErr.Error()}, nil
@@ -5559,7 +5564,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	}
 	// A stale event from a rerun's superseded epoch must not contribute branch registrations,
 	// even after its durable reset action has already been checkpointed.
-	if notice.Epoch > 0 && notice.Epoch < rec.RerunEventFloor {
+	if rerunEventFenceRejects(&st, notice.NodeAddr, notice.Epoch) {
 		a.mu.Unlock()
 		return &OnNodeEventResp{
 			Accepted:   false,
@@ -7492,6 +7497,25 @@ func advancePendingRerunEpochsLocked(st *persistedRunState, pending *pendingReru
 			rec.RerunEventFloor = rec.CurrentEpoch
 		}
 	}
+}
+
+func rerunEventFenceRejects(st *persistedRunState, nodeAddr string, epoch uint64) bool {
+	if st == nil || epoch == 0 {
+		return false
+	}
+	rec := st.Nodes[nodeAddr]
+	if rec == nil || rec.RerunEventFloor == 0 {
+		return false
+	}
+	if epoch < rec.RerunEventFloor {
+		return true
+	}
+	if epoch > rec.RerunEventFloor || st.PendingRerun == nil {
+		return false
+	}
+	return slices.ContainsFunc(st.PendingRerun.ResetNodes, func(action pendingRerunReset) bool {
+		return action.NodeAddr == nodeAddr
+	})
 }
 
 // loadArchiveForRerunLocked attempts the no-RPC archive cache first and falls back to the loaded
