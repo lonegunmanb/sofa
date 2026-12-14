@@ -61,6 +61,7 @@ func resumeStatus(rec *TaskRecord, req *tasktypes.ResumeTaskReq, now time.Time) 
 	rec.Status = model.TaskStatusQueued
 	rec.PendingDecisionID = ""
 	rec.LeaseID, rec.LeaseKey = "", ""
+	rec.RequeueAfterRelease = false
 	rec.UpdatedAt = now.UTC()
 	return "", nil
 }
@@ -79,7 +80,15 @@ func Pause(st *State, req *tasktypes.PauseTaskReq, now time.Time) (PauseVerdict,
 	if rec.Generation != req.Generation {
 		return PauseRejected, &tasktypes.PauseTaskResp{Reason: "generation mismatch"}
 	}
-	if rec.Status == model.TaskStatusPaused || rec.Status == model.TaskStatusPausing {
+	if rec.Status == model.TaskStatusPausing {
+		rec.RequeueAfterRelease = false
+		if len(st.PendingReleases) == 0 {
+			rec.Status = model.TaskStatusPaused
+			rec.UpdatedAt = now.UTC()
+		}
+		return PausePaused, &tasktypes.PauseTaskResp{Accepted: true, Status: rec.Status}
+	}
+	if rec.Status == model.TaskStatusPaused {
 		return PausePaused, &tasktypes.PauseTaskResp{Accepted: true, Status: rec.Status}
 	}
 	if rec.Status.IsTerminal() {
@@ -94,6 +103,7 @@ func Pause(st *State, req *tasktypes.PauseTaskReq, now time.Time) (PauseVerdict,
 
 func applyPause(rec *TaskRecord, st *State, version uint64, now time.Time) {
 	rec.AppliedControlVersion = version
+	rec.RequeueAfterRelease = false
 	rec.UpdatedAt = now.UTC()
 	if isWaiting(rec.Status) || rec.LeaseID == "" {
 		rec.Status = model.TaskStatusPaused
@@ -151,6 +161,13 @@ func ConfirmRelease(st *State, req *tasktypes.ConfirmReleaseReq, now time.Time) 
 	}
 	st.PendingReleases = append(st.PendingReleases[:index], st.PendingReleases[index+1:]...)
 	if st.Task.Status == model.TaskStatusPausing && len(st.PendingReleases) == 0 {
+		if st.Task.RequeueAfterRelease {
+			st.Task.RequeueAfterRelease = false
+			st.Task.Status = model.TaskStatusQueued
+			st.Task.UpdatedAt = now.UTC()
+			return ReleaseRequeued, &tasktypes.ConfirmReleaseResp{Released: true, Status: model.TaskStatusQueued}
+		}
+		st.Task.RequeueAfterRelease = false
 		st.Task.Status = model.TaskStatusPaused
 		st.Task.UpdatedAt = now.UTC()
 		return ReleasePaused, &tasktypes.ConfirmReleaseResp{Released: true, Status: model.TaskStatusPaused}

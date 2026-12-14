@@ -1,0 +1,246 @@
+package server_test
+
+import (
+	"context"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/model"
+	"github.com/lonegunmanb/sofa/nib/server"
+)
+
+func TestSubmitGetTaskAndNotFound(t *testing.T) {
+	tasks := &fakeTaskClient{}
+	srv := newTestServer(t, server.Config{Tasks: tasks})
+	h := srv.PublicHandler()
+
+	submitReq := task.SubmitTaskReq{
+		Spec: model.TaskSpec{TaskID: "t1", Executor: "demo.exec", Generation: 2},
+	}
+	rec := doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks", testAPIToken, submitReq, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	resp := decodeResponse[task.SubmitTaskResp](t, rec)
+	require.True(t, resp.Accepted)
+	assert.Equal(t, "t1", resp.TaskID)
+	assert.Equal(t, uint64(2), resp.Generation)
+	assert.Equal(t, model.TaskStatusQueued, resp.Status)
+	require.Len(t, tasks.submits, 1)
+	assert.Equal(t, "t1", tasks.submits[0].Spec.TaskID)
+
+	tasks.getFn = func(_ context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
+		if req.TaskID == "t1" {
+			return &task.GetTaskResp{Found: true, Generation: req.Generation, Status: model.TaskStatusQueued}, nil
+		}
+		return &task.GetTaskResp{Found: false}, nil
+	}
+
+	rec = doJSONRequest(t, h, http.MethodGet, "/api/v1/tasks/t1?generation=2", testAPIToken, nil, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	got := decodeResponse[task.GetTaskResp](t, rec)
+	assert.True(t, got.Found)
+	assert.Equal(t, uint64(2), got.Generation)
+	require.Len(t, tasks.gets, 1)
+	assert.Equal(t, uint64(2), tasks.gets[0].Generation)
+
+	rec = doJSONRequest(t, h, http.MethodGet, "/api/v1/tasks/missing", testAPIToken, nil, nil)
+	require.Equal(t, http.StatusNotFound, rec.Code)
+	assert.Equal(t, "TASK_NOT_FOUND", decodeResponse[map[string]string](t, rec)["code"])
+
+	rec = doJSONRequest(t, h, http.MethodGet, "/api/v1/tasks/t1?generation=bad", testAPIToken, nil, nil)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestControlEndpointsAutoIncrementAndPreSubmit(t *testing.T) {
+	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	registryClient := &fakeRegistryClient{
+		listFn: func(context.Context, *registry.ListProcessesReq) (*registry.ListProcessesResp, error) {
+			return &registry.ListProcessesResp{Leases: []registry.SlotLease{{
+				LeaseID:        "lease-1",
+				LeaseKey:       "key-1",
+				ProcessID:      "proc-1",
+				AppID:          "app-1",
+				OwnerActorType: task.ActorType,
+				OwnerActorID:   "t1",
+			}}}, nil
+		},
+	}
+	workers := &fakeWorkerInvoker{}
+	tasks := &fakeTaskClient{}
+	tasks.getFn = func(_ context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
+		if req.TaskID == "t1" {
+			return &task.GetTaskResp{
+				Found:          true,
+				Generation:     3,
+				ControlVersion: 4,
+				Status:         model.TaskStatusQueued,
+				Attempt:        2,
+				LeaseID:        "lease-1",
+				LeaseKey:       "key-1",
+			}, nil
+		}
+		return &task.GetTaskResp{Found: false}, nil
+	}
+	srv := newTestServer(t, server.Config{
+		Tasks:    tasks,
+		Registry: registryClient,
+		Workers:  workers,
+		Clock:    fixedClock(now),
+	})
+	h := srv.PublicHandler()
+
+	rec := doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/t1/pause", testAPIToken, nil, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, tasks.pauses, 1)
+	assert.Equal(t, "t1", tasks.pauses[0].TaskID)
+	assert.Equal(t, uint64(3), tasks.pauses[0].Generation)
+	assert.Equal(t, uint64(5), tasks.pauses[0].ControlVersion)
+	require.Len(t, workers.pauses, 1)
+	assert.Equal(t, "app-1", workers.pauses[0].appID)
+	assert.Equal(t, "lease-1", workers.pauses[0].req.LeaseID)
+	assert.Equal(t, "proc-1", workers.pauses[0].req.ProcessID)
+	assert.Equal(t, uint64(2), workers.pauses[0].req.Attempt)
+
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/t1/pause", testAPIToken,
+		map[string]uint64{"generation": 3, "control_version": 9}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, tasks.pauses, 2)
+	assert.Equal(t, uint64(9), tasks.pauses[1].ControlVersion)
+
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/t1/cancel", testAPIToken, nil, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, tasks.cancels, 1)
+	assert.Equal(t, uint64(3), tasks.cancels[0].Generation)
+	assert.Equal(t, uint64(5), tasks.cancels[0].ControlVersion)
+	require.Len(t, workers.aborts, 1)
+	assert.Equal(t, "app-1", workers.aborts[0].appID)
+
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/pre/cancel", testAPIToken, nil, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, tasks.cancels, 2)
+	assert.Equal(t, "pre", tasks.cancels[1].TaskID)
+	assert.Equal(t, uint64(1), tasks.cancels[1].ControlVersion)
+
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/pre/pause", testAPIToken, nil, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, tasks.pauses, 3)
+	assert.Equal(t, "pre", tasks.pauses[2].TaskID)
+	assert.Equal(t, uint64(1), tasks.pauses[2].ControlVersion)
+
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/t1/ack", testAPIToken, nil, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, tasks.acks, 1)
+	assert.Equal(t, now, tasks.acks[0].AckedAt)
+}
+
+func TestControlEndpointRejectionAndServiceErrors(t *testing.T) {
+	tasks := &fakeTaskClient{}
+	tasks.pauseFn = func(context.Context, *task.PauseTaskReq) (*task.PauseTaskResp, error) {
+		return &task.PauseTaskResp{Accepted: false, Reason: "terminal task cannot pause"}, nil
+	}
+	tasks.cancelFn = func(context.Context, *task.CancelTaskReq) (*task.CancelTaskResp, error) {
+		return nil, assert.AnError
+	}
+	tasks.ackFn = func(context.Context, *task.AckTaskTerminalReq) (*task.AckTaskTerminalResp, error) {
+		return &task.AckTaskTerminalResp{Accepted: false, Reason: "not terminal"}, nil
+	}
+	srv := newTestServer(t, server.Config{Tasks: tasks})
+	h := srv.PublicHandler()
+
+	rec := doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/t1/pause", testAPIToken, nil, nil)
+	require.Equal(t, http.StatusConflict, rec.Code)
+	assert.Equal(t, "CONTROL_REJECTED", decodeResponse[map[string]string](t, rec)["code"])
+
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/t1/cancel", testAPIToken, nil, nil)
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	assert.Equal(t, "TASK_SERVICE_ERROR", decodeResponse[map[string]string](t, rec)["code"])
+
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/t1/ack", testAPIToken, nil, nil)
+	require.Equal(t, http.StatusConflict, rec.Code)
+	assert.Equal(t, "ACK_REJECTED", decodeResponse[map[string]string](t, rec)["code"])
+}
+
+func TestResumeDecisionAnsweredTwoKeyFence(t *testing.T) {
+	tasks := &fakeTaskClient{}
+	tasks.getFn = func(context.Context, *task.GetTaskReq) (*task.GetTaskResp, error) {
+		return &task.GetTaskResp{
+			Found:             true,
+			Generation:        2,
+			ControlVersion:    5,
+			Status:            model.TaskStatusDecisionAnswered,
+			PendingDecisionID: "dec-7",
+		}, nil
+	}
+	srv := newTestServer(t, server.Config{Tasks: tasks})
+	h := srv.PublicHandler()
+
+	rec := doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/t1/resume", testAPIToken,
+		map[string]any{"control_version": 6}, nil)
+	require.Equal(t, http.StatusConflict, rec.Code)
+	assert.Equal(t, "DECISION_ID_MISMATCH", decodeResponse[map[string]string](t, rec)["code"])
+	require.Empty(t, tasks.resumes)
+
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/t1/resume", testAPIToken,
+		map[string]any{"decision_id": "wrong", "control_version": 6}, nil)
+	require.Equal(t, http.StatusConflict, rec.Code)
+	assert.Equal(t, "DECISION_ID_MISMATCH", decodeResponse[map[string]string](t, rec)["code"])
+	require.Empty(t, tasks.resumes)
+
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/t1/resume", testAPIToken,
+		map[string]any{"decision_id": "dec-7", "control_version": 5}, nil)
+	require.Equal(t, http.StatusConflict, rec.Code)
+	assert.Equal(t, "CONTROL_VERSION_STALE", decodeResponse[map[string]string](t, rec)["code"])
+	require.Empty(t, tasks.resumes)
+
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/t1/resume", testAPIToken,
+		map[string]any{"generation": 2, "decision_id": "dec-7", "control_version": 6}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, tasks.resumes, 1)
+	assert.Equal(t, uint64(2), tasks.resumes[0].Generation)
+	assert.Equal(t, uint64(6), tasks.resumes[0].ControlVersion)
+	assert.Equal(t, "dec-7", tasks.resumes[0].DecisionID)
+	resp := decodeResponse[task.ResumeTaskResp](t, rec)
+	assert.True(t, resp.Accepted)
+	assert.Equal(t, model.TaskStatusQueued, resp.Status)
+
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/t1/resume", testAPIToken,
+		map[string]any{"decision_id": "dec-7"}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, tasks.resumes, 2)
+	assert.Equal(t, uint64(6), tasks.resumes[1].ControlVersion)
+	assert.Equal(t, uint64(2), tasks.resumes[1].Generation)
+}
+
+func TestResumePausedTaskAndMissingTask(t *testing.T) {
+	tasks := &fakeTaskClient{}
+	tasks.getFn = func(_ context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
+		if req.TaskID != "paused" {
+			return &task.GetTaskResp{Found: false}, nil
+		}
+		return &task.GetTaskResp{
+			Found:          true,
+			Generation:     1,
+			ControlVersion: 2,
+			Status:         model.TaskStatusPaused,
+		}, nil
+	}
+	srv := newTestServer(t, server.Config{Tasks: tasks})
+	h := srv.PublicHandler()
+
+	rec := doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/paused/resume", testAPIToken,
+		map[string]any{"control_version": 3}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, tasks.resumes, 1)
+	assert.Equal(t, uint64(1), tasks.resumes[0].Generation)
+	assert.Equal(t, uint64(3), tasks.resumes[0].ControlVersion)
+
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/missing/resume", testAPIToken,
+		map[string]any{"control_version": 3}, nil)
+	require.Equal(t, http.StatusNotFound, rec.Code)
+	assert.Equal(t, "TASK_NOT_FOUND", decodeResponse[map[string]string](t, rec)["code"])
+}

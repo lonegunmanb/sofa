@@ -1,0 +1,697 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/client"
+	"github.com/lonegunmanb/sofa/nib/sched"
+	"github.com/lonegunmanb/sofa/nib/worker"
+)
+
+const maxJSONBodyBytes = 4 << 20
+
+func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) requireTaskClient(w http.ResponseWriter) bool {
+	if s.cfg.Tasks == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "TASK_SERVICE_UNAVAILABLE", "task actor client is not configured")
+		return false
+	}
+	return true
+}
+
+func (s *Server) requireRegistryClient(w http.ResponseWriter) bool {
+	if s.cfg.Registry == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "REGISTRY_SERVICE_UNAVAILABLE", "process registry client is not configured")
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
+	if !s.requireTaskClient(w) {
+		return
+	}
+	var req task.SubmitTaskReq
+	if !decodeJSONBody(w, r, &req, maxJSONBodyBytes) {
+		return
+	}
+	resp, err := s.cfg.Tasks.SubmitTask(r.Context(), &req)
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+		return
+	}
+	if resp == nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", "task actor returned no response")
+		return
+	}
+	if !resp.Accepted {
+		writeAPIError(w, http.StatusConflict, "TASK_REJECTED", reasonOrDefault(resp.Reason, "task submission rejected"))
+		return
+	}
+	if s.cfg.Dispatcher != nil {
+		s.cfg.Dispatcher.TrackTask(resp.TaskID, resp.Generation)
+	}
+	s.publishTaskEvent("task_submitted", map[string]any{
+		"task_id":    resp.TaskID,
+		"generation": resp.Generation,
+		"status":     resp.Status,
+	})
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
+	if !s.requireTaskClient(w) {
+		return
+	}
+	taskID := strings.TrimSpace(chi.URLParam(r, "task_id"))
+	if taskID == "" {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_TASK_ID", "task_id is required")
+		return
+	}
+	generation, err := parseUintQuery(r, "generation")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "generation must be a non-negative integer")
+		return
+	}
+	resp, err := s.cfg.Tasks.GetTask(r.Context(), &task.GetTaskReq{TaskID: taskID, Generation: generation})
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+		return
+	}
+	if resp == nil || !resp.Found {
+		writeAPIError(w, http.StatusNotFound, "TASK_NOT_FOUND", "task not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handlePauseTask(w http.ResponseWriter, r *http.Request) {
+	if !s.requireTaskClient(w) {
+		return
+	}
+	var req task.PauseTaskReq
+	if !decodeOptionalJSONBody(w, r, &req, maxJSONBodyBytes) {
+		return
+	}
+	req.TaskID = strings.TrimSpace(chi.URLParam(r, "task_id"))
+	if req.TaskID == "" {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_TASK_ID", "task_id is required")
+		return
+	}
+	snap, ok := s.prepareControlSnapshot(r.Context(), w, req.TaskID, &req.Generation, &req.ControlVersion)
+	if !ok {
+		return
+	}
+	resp, err := s.cfg.Tasks.PauseTask(r.Context(), &req)
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+		return
+	}
+	if resp == nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", "task actor returned no response")
+		return
+	}
+	if !resp.Accepted {
+		writeAPIError(w, http.StatusConflict, "CONTROL_REJECTED", reasonOrDefault(resp.Reason, "pause rejected"))
+		return
+	}
+	s.forwardWorkerControl(r.Context(), req.TaskID, snap, false)
+	s.publishTaskEvent("task_paused", map[string]any{"task_id": req.TaskID, "generation": req.Generation, "status": resp.Status})
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
+	if !s.requireTaskClient(w) {
+		return
+	}
+	var req task.ResumeTaskReq
+	if !decodeOptionalJSONBody(w, r, &req, maxJSONBodyBytes) {
+		return
+	}
+	req.TaskID = strings.TrimSpace(chi.URLParam(r, "task_id"))
+	if req.TaskID == "" {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_TASK_ID", "task_id is required")
+		return
+	}
+	snap, ok := s.fetchTaskSnapshot(w, r.Context(), req.TaskID, req.Generation)
+	if !ok {
+		return
+	}
+	if req.Generation == 0 {
+		req.Generation = snap.Generation
+	}
+	if snap.Status == clientTaskStatusDecisionAnswered && (req.DecisionID == "" || req.DecisionID != snap.PendingDecisionID) {
+		writeAPIError(w, http.StatusConflict, "DECISION_ID_MISMATCH", "decision_id must match the pending decision answer")
+		return
+	}
+	if req.ControlVersion == 0 {
+		req.ControlVersion = snap.ControlVersion + 1
+	}
+	if req.ControlVersion <= snap.ControlVersion {
+		writeAPIError(w, http.StatusConflict, "CONTROL_VERSION_STALE", "control_version must strictly increase")
+		return
+	}
+	resp, err := s.cfg.Tasks.ResumeTask(r.Context(), &req)
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+		return
+	}
+	if resp == nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", "task actor returned no response")
+		return
+	}
+	if !resp.Accepted {
+		writeAPIError(w, http.StatusConflict, "RESUME_REJECTED", reasonOrDefault(resp.Reason, "resume rejected"))
+		return
+	}
+	if resp.Status == "QUEUED" && s.cfg.Dispatcher != nil {
+		s.cfg.Dispatcher.TrackTask(req.TaskID, req.Generation)
+	}
+	s.publishTaskEvent("task_resumed", map[string]any{"task_id": req.TaskID, "generation": req.Generation, "status": resp.Status})
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
+	if !s.requireTaskClient(w) {
+		return
+	}
+	var req task.CancelTaskReq
+	if !decodeOptionalJSONBody(w, r, &req, maxJSONBodyBytes) {
+		return
+	}
+	req.TaskID = strings.TrimSpace(chi.URLParam(r, "task_id"))
+	if req.TaskID == "" {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_TASK_ID", "task_id is required")
+		return
+	}
+	snap, ok := s.prepareControlSnapshot(r.Context(), w, req.TaskID, &req.Generation, &req.ControlVersion)
+	if !ok {
+		return
+	}
+	resp, err := s.cfg.Tasks.CancelTask(r.Context(), &req)
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+		return
+	}
+	if resp == nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", "task actor returned no response")
+		return
+	}
+	if !resp.Accepted {
+		writeAPIError(w, http.StatusConflict, "CONTROL_REJECTED", reasonOrDefault(resp.Reason, "cancel rejected"))
+		return
+	}
+	s.forwardWorkerControl(r.Context(), req.TaskID, snap, true)
+	s.publishTaskEvent("task_canceled", map[string]any{"task_id": req.TaskID, "generation": req.Generation, "status": resp.Status})
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleAckTask(w http.ResponseWriter, r *http.Request) {
+	if !s.requireTaskClient(w) {
+		return
+	}
+	var req task.AckTaskTerminalReq
+	if !decodeOptionalJSONBody(w, r, &req, maxJSONBodyBytes) {
+		return
+	}
+	req.TaskID = strings.TrimSpace(chi.URLParam(r, "task_id"))
+	if req.TaskID == "" {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_TASK_ID", "task_id is required")
+		return
+	}
+	if req.AckedAt.IsZero() {
+		req.AckedAt = s.now()
+	}
+	resp, err := s.cfg.Tasks.AckTaskTerminal(r.Context(), &req)
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+		return
+	}
+	if resp == nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", "task actor returned no response")
+		return
+	}
+	if !resp.Accepted {
+		writeAPIError(w, http.StatusConflict, "ACK_REJECTED", reasonOrDefault(resp.Reason, "ack rejected"))
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) prepareControlSnapshot(
+	ctx context.Context,
+	w http.ResponseWriter,
+	taskID string,
+	generation, controlVersion *uint64,
+) (*task.GetTaskResp, bool) {
+	snap, err := s.controlSnapshot(ctx, taskID, *generation)
+	if *controlVersion != 0 {
+		return snap, true
+	}
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+		return nil, false
+	}
+	if snap == nil {
+		*controlVersion = 1
+		return nil, true
+	}
+	if *generation == 0 {
+		*generation = snap.Generation
+	}
+	*controlVersion = snap.ControlVersion + 1
+	return snap, true
+}
+
+func (s *Server) controlSnapshot(ctx context.Context, taskID string, generation uint64) (*task.GetTaskResp, error) {
+	snap, err := s.cfg.Tasks.GetTask(ctx, &task.GetTaskReq{TaskID: taskID, Generation: generation})
+	if err != nil {
+		return nil, err
+	}
+	if snap == nil || !snap.Found {
+		return nil, nil
+	}
+	return snap, nil
+}
+
+func (s *Server) forwardWorkerControl(ctx context.Context, taskID string, snap *task.GetTaskResp, abort bool) {
+	if snap == nil || s.cfg.Workers == nil || s.cfg.Registry == nil {
+		return
+	}
+	if strings.TrimSpace(snap.LeaseID) == "" && strings.TrimSpace(snap.LeaseKey) == "" {
+		return
+	}
+	list, err := s.cfg.Registry.ListProcesses(ctx, &registry.ListProcessesReq{})
+	if err != nil || list == nil {
+		return
+	}
+	lease := findTaskLease(list.Leases, snap.LeaseID, snap.LeaseKey, taskID)
+	if lease == nil || strings.TrimSpace(lease.AppID) == "" {
+		return
+	}
+	req := &worker.ControlTaskReq{
+		TaskID:     taskID,
+		Generation: snap.Generation,
+		Attempt:    snap.Attempt,
+		LeaseID:    firstNonEmpty(snap.LeaseID, lease.LeaseID),
+		ProcessID:  lease.ProcessID,
+	}
+	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if abort {
+		_, _ = s.cfg.Workers.AbortTask(callCtx, lease.AppID, req)
+		return
+	}
+	_, _ = s.cfg.Workers.PauseTask(callCtx, lease.AppID, req)
+}
+
+func findTaskLease(leases []registry.SlotLease, leaseID, leaseKey, taskID string) *registry.SlotLease {
+	for index := range leases {
+		lease := leases[index]
+		if leaseID != "" && lease.LeaseID == leaseID {
+			return &lease
+		}
+	}
+	for index := range leases {
+		lease := leases[index]
+		if leaseKey == "" || lease.LeaseKey != leaseKey {
+			continue
+		}
+		if lease.OwnerActorID == "" || lease.OwnerActorID == taskID {
+			return &lease
+		}
+	}
+	return nil
+}
+
+func (s *Server) fetchTaskSnapshot(w http.ResponseWriter, ctx context.Context, taskID string, generation uint64) (*task.GetTaskResp, bool) {
+	snap, err := s.cfg.Tasks.GetTask(ctx, &task.GetTaskReq{TaskID: taskID, Generation: generation})
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+		return nil, false
+	}
+	if snap == nil || !snap.Found {
+		writeAPIError(w, http.StatusNotFound, "TASK_NOT_FOUND", "task not found")
+		return nil, false
+	}
+	return snap, true
+}
+
+const clientTaskStatusDecisionAnswered = "DECISION_ANSWERED"
+
+func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRegistryClient(w) {
+		return
+	}
+	includeDead, err := parseBoolQuery(r, "include_dead")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "include_dead must be a boolean")
+		return
+	}
+	resp, err := s.cfg.Registry.ListProcesses(r.Context(), &registry.ListProcessesReq{})
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "REGISTRY_SERVICE_ERROR", err.Error())
+		return
+	}
+	out := client.WorkersResponse{Workers: make([]client.WorkerView, 0)}
+	if resp != nil {
+		for _, proc := range resp.Processes {
+			if !includeDead && proc.Status == registry.StatusDead {
+				continue
+			}
+			out.Workers = append(out.Workers, workerViewFromRecord(proc))
+		}
+		out.PendingQueueDepth = len(resp.PendingQueue)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func workerViewFromRecord(proc registry.ProcessRecord) client.WorkerView {
+	return client.WorkerView{
+		ProcessID:              proc.ProcessID,
+		AppID:                  proc.AppID,
+		Status:                 string(proc.Status),
+		ActiveSlots:            proc.ActiveSlots,
+		MaxConcurrency:         proc.MaxConcurrency,
+		Arch:                   proc.Arch,
+		TotalMilliCPU:          proc.TotalMilliCPU,
+		AllocatableMilliCPU:    proc.AllocatableMilliCPU,
+		TotalMemoryBytes:       proc.TotalMemoryBytes,
+		AllocatableMemoryBytes: proc.AllocatableMemoryBytes,
+		Attributes:             cloneStringMap(proc.Attributes),
+		Devices:                append([]sched.NodeDeviceGroup(nil), proc.Devices...),
+		AllowHostSandbox:       proc.AllowHostSandbox,
+		SupportedExecutors:     append([]string(nil), proc.SupportedExecutors...),
+		Taints:                 append([]string(nil), proc.Taints...),
+		RegisteredAt:           proc.RegisteredAt,
+		LastHeartbeatAt:        proc.LastHeartbeatAt,
+	}
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
+}
+
+func (s *Server) handleUpdateWorkerTaints(w http.ResponseWriter, r *http.Request) {
+	if !s.requireRegistryClient(w) {
+		return
+	}
+	processID := strings.TrimSpace(chi.URLParam(r, "process_id"))
+	if processID == "" {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_WORKER_ID", "process_id is required")
+		return
+	}
+	var req client.UpdateWorkerTaintsRequest
+	if !decodeJSONBody(w, r, &req, maxJSONBodyBytes) {
+		return
+	}
+	mode := req.Mode
+	if mode == "" {
+		mode = registry.TaintUpdateModeSet
+		if r.Method == http.MethodPatch {
+			mode = registry.TaintUpdateModeAdd
+		}
+	}
+	resp, err := s.cfg.Registry.UpdateTaints(r.Context(), &registry.UpdateTaintsReq{
+		ProcessID: processID,
+		Mode:      mode,
+		Taints:    req.Taints,
+		Add:       req.Add,
+		Remove:    req.Remove,
+	})
+	if err != nil {
+		writeRegistryError(w, err)
+		return
+	}
+	if resp == nil {
+		writeAPIError(w, http.StatusNotFound, "WORKER_NOT_FOUND", "worker not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, client.WorkerTaintsResponse{
+		ProcessID: resp.ProcessID,
+		Taints:    resp.Taints,
+		Tainted:   resp.Tainted,
+		Updated:   resp.Updated,
+	})
+}
+
+func writeRegistryError(w http.ResponseWriter, err error) {
+	message := err.Error()
+	lower := strings.ToLower(message)
+	switch {
+	case errors.Is(err, registry.ErrWorkerNotFound) || strings.Contains(lower, "worker not found"):
+		writeAPIError(w, http.StatusNotFound, "WORKER_NOT_FOUND", "worker not found")
+	case errors.Is(err, registry.ErrWorkerDead) || strings.Contains(lower, "worker is dead"):
+		writeAPIError(w, http.StatusConflict, "WORKER_DEAD", "worker is DEAD")
+	case strings.Contains(lower, "taint") || strings.Contains(lower, "invalid"):
+		writeAPIError(w, http.StatusBadRequest, "INVALID_TAINT", message)
+	default:
+		writeAPIError(w, http.StatusBadGateway, "REGISTRY_SERVICE_ERROR", message)
+	}
+}
+
+func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
+	store := s.cfg.Decisions
+	if store == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "DECISION_STORE_UNAVAILABLE", "decision store is not configured")
+		return
+	}
+	items, err := store.List(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
+		return
+	}
+	if items == nil {
+		items = []client.Decision{}
+	}
+	writeJSON(w, http.StatusOK, client.ListDecisionsResponse{Decisions: items})
+}
+
+func (s *Server) handleAnswerDecision(w http.ResponseWriter, r *http.Request) {
+	store := s.cfg.Decisions
+	if store == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "DECISION_STORE_UNAVAILABLE", "decision store is not configured")
+		return
+	}
+	decisionID := strings.TrimSpace(chi.URLParam(r, "id"))
+	if decisionID == "" {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_DECISION_ID", "decision id is required")
+		return
+	}
+	var req client.AnswerDecisionRequest
+	if !decodeJSONBody(w, r, &req, maxJSONBodyBytes) {
+		return
+	}
+	if len(bytes.TrimSpace(req.Answer)) == 0 || !json.Valid(req.Answer) {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_ANSWER", "answer must be valid JSON")
+		return
+	}
+	existing, exists, err := store.Get(r.Context(), decisionID)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
+		return
+	}
+	if exists && existing.Status == DecisionStatusAnswered {
+		if decisionsEqualAnswer(existing.Answer, req.Answer) {
+			writeJSON(w, http.StatusOK, client.AnswerDecisionResponse{Accepted: true, Decision: existing})
+			return
+		}
+		writeAPIError(w, http.StatusConflict, "DECISION_ALREADY_ANSWERED", "decision has already been answered")
+		return
+	}
+	if !s.answerLinkedTask(w, r, decisionID, &req, existing, exists) {
+		return
+	}
+	saved := persistDecisionAnswer(store, r.Context(), w, decisionID, existing, exists, req, s.now())
+	if saved == nil {
+		return
+	}
+	s.publishTaskEvent("decision_answered", map[string]any{
+		"decision_id": decisionID,
+		"task_id":     saved.TaskID,
+		"generation":  saved.Generation,
+	})
+	writeJSON(w, http.StatusOK, client.AnswerDecisionResponse{Accepted: true, Decision: *saved})
+}
+
+func (s *Server) answerLinkedTask(
+	w http.ResponseWriter,
+	r *http.Request,
+	decisionID string,
+	req *client.AnswerDecisionRequest,
+	existing client.Decision,
+	exists bool,
+) bool {
+	taskID := firstNonEmpty(req.TaskID, existing.TaskID)
+	generation := req.Generation
+	if generation == 0 && exists {
+		generation = existing.Generation
+	}
+	if taskID == "" {
+		return true
+	}
+	if !s.requireTaskClient(w) {
+		return false
+	}
+	resp, err := s.cfg.Tasks.SubmitDecision(r.Context(), &task.SubmitDecisionReq{
+		TaskID:     taskID,
+		Generation: generation,
+		DecisionID: decisionID,
+		Answer:     append(json.RawMessage(nil), req.Answer...),
+		AnsweredAt: s.answeredAt(req.AnsweredAt),
+	})
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+		return false
+	}
+	if resp == nil || !resp.Accepted {
+		writeAPIError(w, http.StatusConflict, "DECISION_REJECTED", reasonOrDefault(reasonOf(resp), "decision rejected"))
+		return false
+	}
+	return true
+}
+
+func reasonOf(resp *task.SubmitDecisionResp) string {
+	if resp == nil {
+		return ""
+	}
+	return resp.Reason
+}
+
+func persistDecisionAnswer(
+	store DecisionStore,
+	ctx context.Context,
+	w http.ResponseWriter,
+	decisionID string,
+	existing client.Decision,
+	exists bool,
+	req client.AnswerDecisionRequest,
+	now time.Time,
+) *client.Decision {
+	saved := existing
+	if !exists {
+		saved = client.Decision{ID: decisionID, CreatedAt: now}
+	}
+	saved.ID = decisionID
+	saved.TaskID = firstNonEmpty(req.TaskID, existing.TaskID)
+	saved.Generation = req.Generation
+	if saved.Generation == 0 && exists {
+		saved.Generation = existing.Generation
+	}
+	saved.Status = DecisionStatusAnswered
+	saved.Answer = append(json.RawMessage(nil), req.Answer...)
+	saved.AnsweredAt = req.AnsweredAt
+	if saved.AnsweredAt.IsZero() {
+		saved.AnsweredAt = now
+	} else {
+		saved.AnsweredAt = saved.AnsweredAt.UTC()
+	}
+	if err := store.Save(ctx, saved); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
+		return nil
+	}
+	return &saved
+}
+
+func (s *Server) answeredAt(value time.Time) time.Time {
+	if value.IsZero() {
+		return s.now()
+	}
+	return value.UTC()
+}
+
+func (s *Server) publishTaskEvent(eventType string, payload any) {
+	if s.hub == nil {
+		return
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	s.hub.Publish(WSEvent{
+		Topic:     TopicTaskEvents,
+		Type:      eventType,
+		Timestamp: s.now(),
+		Payload:   raw,
+	})
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, limit int64) bool {
+	if r.Body == nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "request body is required")
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "invalid JSON body")
+		return false
+	}
+	return true
+}
+
+func decodeOptionalJSONBody(w http.ResponseWriter, r *http.Request, dst any, limit int64) bool {
+	if r.Body == nil {
+		return true
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	err := json.NewDecoder(r.Body).Decode(dst)
+	if err == nil || errors.Is(err, io.EOF) {
+		return true
+	}
+	writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "invalid JSON body")
+	return false
+}
+
+func parseUintQuery(r *http.Request, name string) (uint64, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	if raw == "" {
+		return 0, nil
+	}
+	return strconv.ParseUint(raw, 10, 64)
+}
+
+func parseBoolQuery(r *http.Request, name string) (bool, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	if raw == "" {
+		return false, nil
+	}
+	return strconv.ParseBool(raw)
+}
+
+func reasonOrDefault(reason, fallback string) string {
+	if strings.TrimSpace(reason) != "" {
+		return reason
+	}
+	return fallback
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}

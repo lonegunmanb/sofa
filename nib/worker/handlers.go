@@ -1,0 +1,272 @@
+package worker
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+
+	"github.com/dapr/go-sdk/service/common"
+	"github.com/go-chi/chi/v5"
+
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/worker/executor"
+)
+
+const maxControlBodyBytes = 4 << 20
+
+// Handler returns the Dapr service-invocation mux for this worker.
+func (w *TaskWorker) Handler() http.Handler {
+	return w.Mux()
+}
+
+// Mux returns the unauthenticated Dapr service-invocation router.
+func (w *TaskWorker) Mux() *chi.Mux {
+	return w.MuxWithAppToken("")
+}
+
+// MuxWithAppToken returns the worker router that requires the Dapr
+// app-api-token header when appToken is non-empty.
+func (w *TaskWorker) MuxWithAppToken(appToken string) *chi.Mux {
+	mux := chi.NewRouter()
+	if token := strings.TrimSpace(appToken); token != "" {
+		mux.Use(workerAppTokenMiddleware(token))
+	}
+	mux.Post("/ping", w.handlePing)
+	mux.Post("/start_task", w.handleStartTask)
+	mux.Post("/abort_task", w.handleAbortTask)
+	mux.Post("/pause_task", w.handlePauseTask)
+	return mux
+}
+
+func workerAppTokenMiddleware(expected string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got := r.Header.Get(common.APITokenKey)
+			if subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+				http.Error(w, "unauthorized dapr-api-token", http.StatusUnauthorized)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func (w *TaskWorker) handlePing(wr http.ResponseWriter, r *http.Request) {
+	var req registry.PingRequest
+	if !decodeOptionalJSON(wr, r, &req) {
+		return
+	}
+	pid := w.ProcessID()
+	if req.ProcessID != "" && req.ProcessID != pid {
+		writeError(wr, http.StatusConflict, "STALE_PROCESS", "process_id does not match")
+		return
+	}
+	writeJSON(wr, http.StatusOK, registry.PingResponse{
+		OK: true, ProcessID: pid, AppID: w.AppID(), ActiveTasks: w.ActiveTasks(),
+	})
+}
+
+func (w *TaskWorker) handleStartTask(wr http.ResponseWriter, r *http.Request) {
+	var req StartTaskReq
+	if !decodeJSON(wr, r, &req) {
+		return
+	}
+	if req.TaskID == "" {
+		req.TaskID = req.Spec.TaskID
+	}
+	key, duplicate, err := w.reserveTask(req)
+	if err != nil {
+		writeReserveError(wr, err)
+		return
+	}
+	if duplicate {
+		writeJSON(wr, http.StatusOK, StartTaskResp{Accepted: true, Duplicate: true, ProcessID: w.ProcessID()})
+		return
+	}
+	act := w.lookupActive(key)
+	if act == nil {
+		writeError(wr, http.StatusConflict, "TASK_NOT_ACTIVE", "task reservation disappeared")
+		return
+	}
+	go w.runTask(act)
+	writeJSON(wr, http.StatusOK, StartTaskResp{Accepted: true, ProcessID: w.ProcessID()})
+}
+
+func (w *TaskWorker) handleAbortTask(wr http.ResponseWriter, r *http.Request) {
+	var req ControlTaskReq
+	if !decodeJSON(wr, r, &req) {
+		return
+	}
+	if req.ProcessID != "" && req.ProcessID != w.ProcessID() {
+		writeError(wr, http.StatusConflict, "STALE_PROCESS", "process_id does not match")
+		return
+	}
+	found := w.controlActive(req, func(act *activeTask) {
+		act.aborted = true
+		act.cancel()
+	})
+	writeJSON(wr, http.StatusOK, ControlTaskResp{Accepted: true, Found: found, ProcessID: w.ProcessID()})
+}
+
+func (w *TaskWorker) handlePauseTask(wr http.ResponseWriter, r *http.Request) {
+	var req ControlTaskReq
+	if !decodeJSON(wr, r, &req) {
+		return
+	}
+	if req.ProcessID != "" && req.ProcessID != w.ProcessID() {
+		writeError(wr, http.StatusConflict, "STALE_PROCESS", "process_id does not match")
+		return
+	}
+	found := w.controlActive(req, func(act *activeTask) {
+		act.paused = true
+		act.pauseOnce.Do(func() { close(act.pauseCh) })
+	})
+	writeJSON(wr, http.StatusOK, ControlTaskResp{Accepted: true, Found: found, ProcessID: w.ProcessID()})
+}
+
+func (w *TaskWorker) reserveTask(req StartTaskReq) (string, bool, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if req.ProcessID != w.processID {
+		return "", false, ErrStaleProcess
+	}
+	if w.findDuplicateLocked(req) {
+		return activeKey(req.LeaseID, req.TaskID), true, nil
+	}
+	if len(w.active) >= w.opts.Capacity.MaxConcurrency {
+		return "", false, ErrWorkerCapacity
+	}
+	if _, ok := w.executors.Lookup(req.Spec.Executor); !ok {
+		return "", false, ErrUnsupportedExecutor
+	}
+	ctx, cancel := context.WithCancel(w.runCtx)
+	key := activeKey(req.LeaseID, req.TaskID)
+	w.active[key] = &activeTask{
+		ctx:     ctx,
+		assign:  assignedTaskFromReq(req, w.processID, w.appID),
+		cancel:  cancel,
+		pauseCh: make(chan struct{}),
+	}
+	return key, false, nil
+}
+
+func (w *TaskWorker) findDuplicateLocked(req StartTaskReq) bool {
+	if w.completed.matches(w.processID, req.LeaseID, attemptIdentityForStart(req)) {
+		return true
+	}
+	for _, act := range w.active {
+		if assignmentMatches(act.assign, req) {
+			return true
+		}
+	}
+	return false
+}
+
+func assignmentMatches(assign executor.AssignedTask, req StartTaskReq) bool {
+	if req.LeaseID != "" && assign.LeaseID == req.LeaseID {
+		return true
+	}
+	return assign.TaskID == req.TaskID && assign.Generation == req.Generation &&
+		assign.Attempt == req.Attempt
+}
+
+func assignedTaskFromReq(req StartTaskReq, processID, appID string) executor.AssignedTask {
+	return executor.AssignedTask{
+		TaskID:            req.TaskID,
+		Spec:              req.Spec,
+		Generation:        req.Generation,
+		Attempt:           req.Attempt,
+		LeaseID:           req.LeaseID,
+		LeaseKey:          req.LeaseKey,
+		ProcessID:         processID,
+		AppID:             appID,
+		CheckpointSeq:     req.CheckpointSeq,
+		CheckpointDigest:  req.CheckpointDigest,
+		CheckpointBlobKey: req.CheckpointBlobKey,
+		DecisionAnswer:    append(json.RawMessage(nil), req.DecisionAnswer...),
+	}
+}
+
+func activeKey(leaseID, taskID string) string {
+	if leaseID != "" {
+		return leaseID
+	}
+	return taskID
+}
+
+func (w *TaskWorker) lookupActive(key string) *activeTask {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.active[key]
+}
+
+func (w *TaskWorker) controlActive(req ControlTaskReq, apply func(*activeTask)) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for key, act := range w.active {
+		if req.LeaseID != "" && act.assign.LeaseID != req.LeaseID {
+			continue
+		}
+		if act.assign.TaskID != req.TaskID || act.assign.Generation != req.Generation {
+			continue
+		}
+		if req.Attempt != 0 && act.assign.Attempt != req.Attempt {
+			continue
+		}
+		apply(act)
+		if w.active[key] == act {
+			return true
+		}
+	}
+	return false
+}
+
+func writeReserveError(wr http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrStaleProcess):
+		writeError(wr, http.StatusConflict, "STALE_PROCESS", "process_id does not match")
+	case errors.Is(err, ErrWorkerCapacity):
+		writeError(wr, http.StatusConflict, "CAPACITY_EXHAUSTED", err.Error())
+	case errors.Is(err, ErrUnsupportedExecutor):
+		writeError(wr, http.StatusUnprocessableEntity, "UNSUPPORTED_EXECUTOR", err.Error())
+	default:
+		writeError(wr, http.StatusInternalServerError, "INTERNAL", err.Error())
+	}
+}
+
+func decodeJSON(wr http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(wr, r.Body, maxControlBodyBytes)
+	decoder := json.NewDecoder(r.Body)
+	if err := decoder.Decode(dst); err != nil {
+		writeError(wr, http.StatusBadRequest, "INVALID_INPUT", "invalid JSON body")
+		return false
+	}
+	return true
+}
+
+func decodeOptionalJSON(wr http.ResponseWriter, r *http.Request, dst any) bool {
+	if r.Body == nil {
+		return true
+	}
+	r.Body = http.MaxBytesReader(wr, r.Body, maxControlBodyBytes)
+	err := json.NewDecoder(r.Body).Decode(dst)
+	if err == nil || errors.Is(err, io.EOF) {
+		return true
+	}
+	writeError(wr, http.StatusBadRequest, "INVALID_INPUT", "invalid JSON body")
+	return false
+}
+
+func writeJSON(wr http.ResponseWriter, status int, body any) {
+	wr.Header().Set("Content-Type", "application/json")
+	wr.WriteHeader(status)
+	_ = json.NewEncoder(wr).Encode(body)
+}
+
+func writeError(wr http.ResponseWriter, status int, code, message string) {
+	writeJSON(wr, status, map[string]string{"code": code, "message": message})
+}

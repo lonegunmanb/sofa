@@ -78,6 +78,28 @@ func (l *TaskLogic) Checkpoint(_ TaskCtrl, dom TaskDomain, req *tasktypes.Checkp
 	}
 }
 
+// BindLease binds a registry-granted lease to the task's next attempt.
+func (l *TaskLogic) BindLease(_ TaskCtrl, dom TaskDomain, req *tasktypes.BindLeaseReq) (TaskDomain, BindOutcome, *tasktypes.BindLeaseResp, error) {
+	verdict, resp := taskdomain.BindLease(&dom, req, l.clock())
+	switch verdict {
+	case taskdomain.BindAccepted:
+		return dom, BindAccepted, resp, nil
+	case taskdomain.BindDuplicate:
+		return dom, BindDuplicate, resp, nil
+	default:
+		return dom, BindRejected, resp, nil
+	}
+}
+
+// WorkerDead requeues a task whose active worker lease was declared DEAD.
+func (l *TaskLogic) WorkerDead(_ TaskCtrl, dom TaskDomain, req *tasktypes.WorkerDeadReq) (TaskDomain, WorkerDeadOutcome, *tasktypes.WorkerDeadResp, error) {
+	verdict, resp := taskdomain.WorkerDead(&dom, req, l.clock())
+	if verdict == taskdomain.WorkerDeadRequeued {
+		return dom, WorkerDeadRequeued, resp, nil
+	}
+	return dom, WorkerDeadIgnored, resp, nil
+}
+
 // CompleteTask delegates to the terminal settlement decision.
 func (l *TaskLogic) CompleteTask(_ TaskCtrl, dom TaskDomain, req *tasktypes.CompleteTaskReq) (TaskDomain, CompleteOutcome, *tasktypes.CompleteTaskResp, error) {
 	verdict, resp, err := taskdomain.Complete(&dom, req, l.clock())

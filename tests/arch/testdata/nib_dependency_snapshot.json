@@ -28,6 +28,7 @@
         "github.com/lonegunmanb/sofa/nib/actor/task",
         "github.com/lonegunmanb/sofa/nib/actor/task/domain",
         "github.com/lonegunmanb/sofa/nib/actorrt",
+        "github.com/lonegunmanb/sofa/nib/daprhost",
         "github.com/lonegunmanb/sofa/nib/protocol"
       ]
     },
@@ -104,6 +105,14 @@
         "github.com/lonegunmanb/sofa/nib/blob"
       ]
     },
+    "github.com/lonegunmanb/sofa/nib/client": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actor/registry",
+        "github.com/lonegunmanb/sofa/nib/actor/task",
+        "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/sched"
+      ]
+    },
     "github.com/lonegunmanb/sofa/nib/daprhost": {
       "imports": []
     },
@@ -168,6 +177,23 @@
     "github.com/lonegunmanb/sofa/nib/sched": {
       "imports": []
     },
+    "github.com/lonegunmanb/sofa/nib/server": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actor/gen/registry",
+        "github.com/lonegunmanb/sofa/nib/actor/gen/task",
+        "github.com/lonegunmanb/sofa/nib/actor/registry",
+        "github.com/lonegunmanb/sofa/nib/actor/relay",
+        "github.com/lonegunmanb/sofa/nib/actor/task",
+        "github.com/lonegunmanb/sofa/nib/actorrt",
+        "github.com/lonegunmanb/sofa/nib/blob",
+        "github.com/lonegunmanb/sofa/nib/client",
+        "github.com/lonegunmanb/sofa/nib/daprhost",
+        "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/protocol",
+        "github.com/lonegunmanb/sofa/nib/sched",
+        "github.com/lonegunmanb/sofa/nib/worker"
+      ]
+    },
     "github.com/lonegunmanb/sofa/nib/session": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/checkpoint",
@@ -202,9 +228,26 @@
         "github.com/lonegunmanb/sofa/nib/tool/gotool"
       ]
     },
+    "github.com/lonegunmanb/sofa/nib/worker": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actor/registry",
+        "github.com/lonegunmanb/sofa/nib/actor/task",
+        "github.com/lonegunmanb/sofa/nib/blob",
+        "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/protocol",
+        "github.com/lonegunmanb/sofa/nib/sched",
+        "github.com/lonegunmanb/sofa/nib/worker/executor"
+      ]
+    },
     "github.com/lonegunmanb/sofa/nib/worker/daemon": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/blob"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/worker/executor": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/blob",
+        "github.com/lonegunmanb/sofa/nib/model"
       ]
     }
   },

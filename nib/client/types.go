@@ -1,0 +1,142 @@
+// Package client is the standard Go SDK for the standalone nib work plane.
+// It contains only pure DTOs and an HTTP/WebSocket transport; it never imports
+// server internals.
+package client
+
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/sched"
+)
+
+// APIError is the structured error returned by every non-2xx nib API response.
+type APIError struct {
+	StatusCode int    `json:"status_code"`
+	Code       string `json:"code,omitempty"`
+	Message    string `json:"message,omitempty"`
+}
+
+// Error implements error.
+func (e *APIError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Code != "" && e.Message != "" {
+		return fmt.Sprintf("nib api error %d (%s): %s", e.StatusCode, e.Code, e.Message)
+	}
+	if e.Message != "" {
+		return fmt.Sprintf("nib api error %d: %s", e.StatusCode, e.Message)
+	}
+	return fmt.Sprintf("nib api error %d", e.StatusCode)
+}
+
+// SubmitTaskOptions carries optional submission timestamps.
+type SubmitTaskOptions struct {
+	IssuedAt       time.Time `json:"issued_at,omitempty"`
+	SubmitDeadline time.Time `json:"submit_deadline,omitempty"`
+}
+
+// WorkerView is the public projection of one registered worker process.
+type WorkerView struct {
+	ProcessID              string                  `json:"process_id"`
+	AppID                  string                  `json:"app_id"`
+	Status                 string                  `json:"status"`
+	ActiveSlots            int                     `json:"active_slots"`
+	MaxConcurrency         int                     `json:"max_concurrency"`
+	Arch                   string                  `json:"arch,omitempty"`
+	TotalMilliCPU          int64                   `json:"total_milli_cpu"`
+	AllocatableMilliCPU    int64                   `json:"allocatable_milli_cpu"`
+	TotalMemoryBytes       uint64                  `json:"total_memory_bytes"`
+	AllocatableMemoryBytes uint64                  `json:"allocatable_memory_bytes"`
+	Attributes             map[string]string       `json:"attributes,omitempty"`
+	Devices                []sched.NodeDeviceGroup `json:"devices,omitempty"`
+	AllowHostSandbox       bool                    `json:"allow_host_sandbox"`
+	SupportedExecutors     []string                `json:"supported_executors"`
+	Taints                 []string                `json:"taints"`
+	RegisteredAt           time.Time               `json:"registered_at,omitempty"`
+	LastHeartbeatAt        time.Time               `json:"last_heartbeat_at,omitempty"`
+}
+
+// WorkersResponse is the GET /api/v1/workers payload.
+type WorkersResponse struct {
+	Workers           []WorkerView `json:"workers"`
+	PendingQueueDepth int          `json:"pending_queue_depth"`
+}
+
+// UpdateWorkerTaintsRequest is the PUT/PATCH /api/v1/workers/{id}/taints body.
+type UpdateWorkerTaintsRequest struct {
+	Mode   registry.TaintUpdateMode `json:"mode,omitempty"`
+	Taints []string                 `json:"taints,omitempty"`
+	Add    []string                 `json:"add,omitempty"`
+	Remove []string                 `json:"remove,omitempty"`
+}
+
+// WorkerTaintsResponse is the authoritative post-update taint snapshot.
+type WorkerTaintsResponse struct {
+	ProcessID string   `json:"process_id"`
+	Taints    []string `json:"taints"`
+	Tainted   bool     `json:"tainted"`
+	Updated   bool     `json:"updated"`
+}
+
+// Decision is one human decision exposed by the Decision Center.
+type Decision struct {
+	ID         string          `json:"id"`
+	TaskID     string          `json:"task_id,omitempty"`
+	Generation uint64          `json:"generation,omitempty"`
+	Status     string          `json:"status"`
+	Prompt     string          `json:"prompt,omitempty"`
+	Answer     json.RawMessage `json:"answer,omitempty"`
+	CreatedAt  time.Time       `json:"created_at,omitempty"`
+	AnsweredAt time.Time       `json:"answered_at,omitempty"`
+}
+
+// ListDecisionsResponse is the GET /api/v1/decisions payload.
+type ListDecisionsResponse struct {
+	Decisions []Decision `json:"decisions"`
+}
+
+// AnswerDecisionRequest is the POST /api/v1/decisions/{id}/answer body.
+type AnswerDecisionRequest struct {
+	TaskID     string          `json:"task_id,omitempty"`
+	Generation uint64          `json:"generation,omitempty"`
+	Answer     json.RawMessage `json:"answer"`
+	AnsweredAt time.Time       `json:"answered_at,omitempty"`
+}
+
+// AnswerDecisionResponse reports the persisted decision answer.
+type AnswerDecisionResponse struct {
+	Accepted bool     `json:"accepted"`
+	Decision Decision `json:"decision"`
+}
+
+// PresignBlobRequest is the POST /api/v1/blobs/presign body.
+type PresignBlobRequest struct {
+	Key       string        `json:"key"`
+	Method    string        `json:"method"`
+	SHA256    string        `json:"sha256,omitempty"`
+	SizeBytes int64         `json:"size_bytes,omitempty"`
+	TTL       time.Duration `json:"ttl,omitempty"`
+}
+
+// PresignBlobResponse is a short-lived capability URL.
+type PresignBlobResponse struct {
+	URL       string            `json:"url"`
+	Method    string            `json:"method"`
+	ExpiresAt time.Time         `json:"expires_at"`
+	Headers   map[string]string `json:"headers,omitempty"`
+}
+
+// WSEvent is the unified live event envelope streamed over /api/v1/ws.
+type WSEvent struct {
+	Topic     string          `json:"topic"`
+	Type      string          `json:"type,omitempty"`
+	RunID     string          `json:"run_id,omitempty"`
+	NodeAddr  string          `json:"node_addr,omitempty"`
+	Epoch     uint64          `json:"epoch,omitempty"`
+	Timestamp time.Time       `json:"timestamp"`
+	Payload   json.RawMessage `json:"payload"`
+}

@@ -50,6 +50,23 @@ const (
 	CompleteRejected  CompleteOutcome = "rejected"
 )
 
+// BindOutcome is the lease-binding verdict.
+type BindOutcome string
+
+const (
+	BindAccepted  BindOutcome = "accepted"
+	BindDuplicate BindOutcome = "duplicate"
+	BindRejected  BindOutcome = "rejected"
+)
+
+// WorkerDeadOutcome is the dead-worker notice verdict.
+type WorkerDeadOutcome string
+
+const (
+	WorkerDeadRequeued WorkerDeadOutcome = "requeued"
+	WorkerDeadIgnored  WorkerDeadOutcome = "ignored"
+)
+
 // DecisionOutcome is the human-answer verdict.
 type DecisionOutcome string
 
@@ -100,6 +117,7 @@ type TaskReleaseOutcome string
 const (
 	TaskReleaseCleared  TaskReleaseOutcome = "cleared"
 	TaskReleasePaused   TaskReleaseOutcome = "paused"
+	TaskReleaseRequeued TaskReleaseOutcome = "requeued"
 	TaskReleaseUnknown  TaskReleaseOutcome = "unknown"
 	TaskReleaseRejected TaskReleaseOutcome = "rejected"
 )
@@ -115,16 +133,17 @@ const (
 // TaskCtrl is the finite control projection. It keeps only the shape TLC can
 // exhaust; the rich receipt, tombstone and release records stay in TaskDomain.
 type TaskCtrl struct {
-	Status          string   `tla:"kind=Scalar, values={QUEUED,CLAIMING,LAUNCHING,RUNNING,WAITING_HUMAN,DECISION_ANSWERED,PAUSING,PAUSED,SUCCEEDED,FAILED,CANCELED}, desc=Closed task lifecycle" json:"status,omitempty"`
-	Attempt         uint64   `tla:"kind=Scalar, desc=Monotonic attempt generation" json:"attempt,omitempty"`
-	LeaseHeld       bool     `tla:"kind=Scalar, desc=Whether the active attempt holds a lease" json:"lease_held,omitempty"`
-	CheckpointSeq   uint64   `tla:"kind=Scalar, desc=Monotonic checkpoint sequence" json:"checkpoint_seq,omitempty"`
-	ControlVersion  uint64   `tla:"kind=Scalar, desc=Applied upper-layer control version" json:"control_version,omitempty"`
-	DecisionID      string   `tla:"kind=Scalar, values={none,d1}, desc=Pending human decision binding" json:"decision_id,omitempty"`
-	TerminalStatus  string   `tla:"kind=Scalar, values={none,SUCCEEDED,FAILED,CANCELED}, desc=Durable terminal receipt status" json:"terminal_status,omitempty"`
-	TerminalAcked   bool     `tla:"kind=Scalar, desc=Whether the terminal receipt was acknowledged" json:"terminal_acked,omitempty"`
-	ArtifactPinned  bool     `tla:"kind=Scalar, desc=Whether the nib.terminal artifact pin is held" json:"artifact_pinned,omitempty"`
-	PendingReleases []string `tla:"kind=Set, elem=Leases, desc=Lease releases awaiting ClosedClaims confirmation" json:"pending_releases,omitempty"`
+	Status              string   `tla:"kind=Scalar, values={QUEUED,CLAIMING,LAUNCHING,RUNNING,WAITING_HUMAN,DECISION_ANSWERED,PAUSING,PAUSED,SUCCEEDED,FAILED,CANCELED}, desc=Closed task lifecycle" json:"status,omitempty"`
+	Attempt             uint64   `tla:"kind=Scalar, desc=Monotonic attempt generation" json:"attempt,omitempty"`
+	LeaseHeld           bool     `tla:"kind=Scalar, desc=Whether the active attempt holds a lease" json:"lease_held,omitempty"`
+	CheckpointSeq       uint64   `tla:"kind=Scalar, desc=Monotonic checkpoint sequence" json:"checkpoint_seq,omitempty"`
+	ControlVersion      uint64   `tla:"kind=Scalar, desc=Applied upper-layer control version" json:"control_version,omitempty"`
+	DecisionID          string   `tla:"kind=Scalar, values={none,d1}, desc=Pending human decision binding" json:"decision_id,omitempty"`
+	TerminalStatus      string   `tla:"kind=Scalar, values={none,SUCCEEDED,FAILED,CANCELED}, desc=Durable terminal receipt status" json:"terminal_status,omitempty"`
+	TerminalAcked       bool     `tla:"kind=Scalar, desc=Whether the terminal receipt was acknowledged" json:"terminal_acked,omitempty"`
+	ArtifactPinned      bool     `tla:"kind=Scalar, desc=Whether the nib.terminal artifact pin is held" json:"artifact_pinned,omitempty"`
+	PendingReleases     []string `tla:"kind=Set, elem=Leases, desc=Lease releases awaiting ClosedClaims confirmation" json:"pending_releases,omitempty"`
+	RequeueAfterRelease bool     `tla:"kind=Scalar, desc=Whether a dead-worker release requeues the task" json:"requeue_after_release,omitempty"`
 }
 
 // TaskDomain is the pure decision core owned by nib/actor/task/domain.
@@ -132,6 +151,8 @@ type TaskDomain interface {
 	actorspec.Domain
 	SubmitTask(req *tasktypes.SubmitTaskReq) SubmitOutcome
 	Checkpoint(req *tasktypes.CheckpointReq) CheckpointOutcome
+	BindLease(req *tasktypes.BindLeaseReq) BindOutcome
+	WorkerDead(req *tasktypes.WorkerDeadReq) WorkerDeadOutcome
 	CompleteTask(req *tasktypes.CompleteTaskReq) CompleteOutcome
 	SubmitDecision(req *tasktypes.SubmitDecisionReq) DecisionOutcome
 	ResumeTask(req *tasktypes.ResumeTaskReq) ResumeOutcome
@@ -159,6 +180,7 @@ func OnSubmitTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 		ctrl.TerminalStatus = "none"
 		ctrl.TerminalAcked = false
 		ctrl.ArtifactPinned = false
+		ctrl.RequeueAfterRelease = false
 		actorspec.SetDel(&ctrl.PendingReleases, "l1")
 		actorspec.SetDel(&ctrl.PendingReleases, "l2")
 	case SubmitDuplicate:
@@ -186,6 +208,46 @@ func OnCheckpoint(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 	return actorspec.DomainResp[*tasktypes.CheckpointResp]()
 }
 
+// OnBindLease binds a registry-granted lease to the next attempt.
+//
+//sofa:rpc method=BindLease req=*tasktypes.BindLeaseReq resp=*tasktypes.BindLeaseResp
+func OnBindLease(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.BindLeaseReq) *tasktypes.BindLeaseResp {
+	outcome := actorspec.Eval[BindOutcome](dom.BindLease(req))
+	switch outcome {
+	case BindAccepted:
+		if ctrl.TerminalStatus == "none" && (ctrl.Status == "QUEUED" || ctrl.Status == "LAUNCHING") {
+			ctrl.Status = "LAUNCHING"
+			ctrl.LeaseHeld = true
+			if ctrl.Attempt == 0 {
+				ctrl.Attempt = 1
+			}
+			ctrl.RequeueAfterRelease = false
+		}
+	case BindDuplicate:
+	case BindRejected:
+	}
+	return actorspec.DomainResp[*tasktypes.BindLeaseResp]()
+}
+
+// HandleWorkerDead requeues a task whose worker lease was declared DEAD.
+//
+//sofa:rpc method=OnWorkerDead req=*tasktypes.WorkerDeadReq resp=*tasktypes.WorkerDeadResp
+func HandleWorkerDead(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.WorkerDeadReq) *tasktypes.WorkerDeadResp {
+	outcome := actorspec.Eval[WorkerDeadOutcome](dom.WorkerDead(req))
+	switch outcome {
+	case WorkerDeadRequeued:
+		if ctrl.TerminalStatus == "none" && ctrl.LeaseHeld {
+			ctrl.Status = "PAUSING"
+			ctrl.LeaseHeld = false
+			ctrl.Attempt = ctrl.Attempt + 1
+			actorspec.SetAdd(&ctrl.PendingReleases, "l1")
+			ctrl.RequeueAfterRelease = true
+		}
+	case WorkerDeadIgnored:
+	}
+	return actorspec.DomainResp[*tasktypes.WorkerDeadResp]()
+}
+
 // OnCompleteTask settles one active attempt into a terminal receipt.
 //
 //sofa:rpc method=CompleteTask req=*tasktypes.CompleteTaskReq resp=*tasktypes.CompleteTaskResp
@@ -199,6 +261,7 @@ func OnCompleteTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *taskt
 			ctrl.TerminalAcked = false
 			ctrl.ArtifactPinned = true
 			ctrl.LeaseHeld = false
+			ctrl.RequeueAfterRelease = false
 			actorspec.SetAdd(&ctrl.PendingReleases, "l1")
 		}
 	case CompleteDuplicate:
@@ -242,6 +305,7 @@ func OnResumeTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 			ctrl.ControlVersion = ctrl.ControlVersion + 1
 			ctrl.DecisionID = "none"
 			ctrl.LeaseHeld = false
+			ctrl.RequeueAfterRelease = false
 		}
 	case ResumeStale:
 	case ResumeRejected:
@@ -264,9 +328,14 @@ func OnPauseTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktype
 			} else {
 				ctrl.Status = "PAUSED"
 			}
+			ctrl.RequeueAfterRelease = false
 		}
 	case PausePaused:
 		ctrl.LeaseHeld = false
+		ctrl.RequeueAfterRelease = false
+		if actorspec.SetLen(ctrl.PendingReleases) == 0 {
+			ctrl.Status = "PAUSED"
+		}
 	case PauseRejected:
 	}
 	return actorspec.DomainResp[*tasktypes.PauseTaskResp]()
@@ -288,6 +357,7 @@ func OnCancelTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 				actorspec.SetAdd(&ctrl.PendingReleases, "l1")
 			}
 			ctrl.LeaseHeld = false
+			ctrl.RequeueAfterRelease = false
 		}
 	case CancelTerminal:
 		ctrl.Status = "CANCELED"
@@ -297,6 +367,7 @@ func OnCancelTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 			actorspec.SetAdd(&ctrl.PendingReleases, "l1")
 		}
 		ctrl.LeaseHeld = false
+		ctrl.RequeueAfterRelease = false
 	case CancelRejected:
 	}
 	return actorspec.DomainResp[*tasktypes.CancelTaskResp]()
@@ -332,10 +403,17 @@ func OnConfirmRelease(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tas
 	case TaskReleaseCleared:
 		actorspec.SetDel(&ctrl.PendingReleases, "l1")
 	case TaskReleasePaused:
+		s.BranchRequire(ctrl.Status == "PAUSING" && !ctrl.RequeueAfterRelease && actorspec.SetLen(ctrl.PendingReleases) == 1 && actorspec.SetHas(ctrl.PendingReleases, "l1"))
 		actorspec.SetDel(&ctrl.PendingReleases, "l1")
 		if ctrl.Status == "PAUSING" {
 			ctrl.Status = "PAUSED"
 		}
+		ctrl.RequeueAfterRelease = false
+	case TaskReleaseRequeued:
+		s.BranchRequire(ctrl.Status == "PAUSING" && ctrl.RequeueAfterRelease && actorspec.SetLen(ctrl.PendingReleases) == 1 && actorspec.SetHas(ctrl.PendingReleases, "l1"))
+		actorspec.SetDel(&ctrl.PendingReleases, "l1")
+		ctrl.Status = "QUEUED"
+		ctrl.RequeueAfterRelease = false
 	case TaskReleaseUnknown:
 	case TaskReleaseRejected:
 	}

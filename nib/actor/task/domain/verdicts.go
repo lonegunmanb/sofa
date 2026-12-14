@@ -28,6 +28,23 @@ const (
 	CompleteRejected  CompleteVerdict = "rejected"
 )
 
+// BindVerdict is the lease-binding verdict.
+type BindVerdict string
+
+const (
+	BindAccepted  BindVerdict = "accepted"
+	BindDuplicate BindVerdict = "duplicate"
+	BindRejected  BindVerdict = "rejected"
+)
+
+// WorkerDeadVerdict is the dead-worker notice verdict.
+type WorkerDeadVerdict string
+
+const (
+	WorkerDeadRequeued WorkerDeadVerdict = "requeued"
+	WorkerDeadIgnored  WorkerDeadVerdict = "ignored"
+)
+
 // DecisionVerdict is the human-answer verdict.
 type DecisionVerdict string
 
@@ -78,6 +95,7 @@ type ReleaseVerdict string
 const (
 	ReleaseCleared  ReleaseVerdict = "cleared"
 	ReleasePaused   ReleaseVerdict = "paused"
+	ReleaseRequeued ReleaseVerdict = "requeued"
 	ReleaseUnknown  ReleaseVerdict = "unknown"
 	ReleaseRejected ReleaseVerdict = "rejected"
 )

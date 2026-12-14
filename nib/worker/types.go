@@ -1,0 +1,150 @@
+// Package worker implements the lightweight standalone nib TaskWorker that
+// registers real executor capabilities, serves control endpoints, runs assigned
+// tasks, persists two-phase checkpoints, and settles terminal outcomes.
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/model"
+	"github.com/lonegunmanb/sofa/nib/sched"
+	"github.com/lonegunmanb/sofa/nib/worker/executor"
+)
+
+var (
+	// ErrNoRegistryClient reports a worker constructed without a registry boundary.
+	ErrNoRegistryClient = errors.New("nib worker: registry client is required")
+	// ErrNoTaskClient reports a worker constructed without a TaskActor boundary.
+	ErrNoTaskClient = errors.New("nib worker: task client is required")
+	// ErrStaleProcess rejects a control call addressed to a retired ProcessID.
+	ErrStaleProcess = errors.New("nib worker: stale process_id")
+	// ErrWorkerCapacity rejects a dispatch when the worker is at capacity.
+	ErrWorkerCapacity = errors.New("nib worker: capacity exhausted")
+	// ErrUnsupportedExecutor rejects a dispatch for an executor this worker does not serve.
+	ErrUnsupportedExecutor = errors.New("nib worker: unsupported executor")
+	// ErrCheckpointSequence rejects a non-monotonic checkpoint sequence.
+	ErrCheckpointSequence = errors.New("nib worker: checkpoint sequence must advance monotonically")
+	// ErrCheckpointRejected reports a TaskActor fence rejection.
+	ErrCheckpointRejected = errors.New("nib worker: checkpoint rejected")
+	// ErrNoBlobStore rejects a data-bearing checkpoint without a blob store.
+	ErrNoBlobStore = errors.New("nib worker: blob store is required to persist checkpoint data")
+)
+
+// RegistryClient is the worker-side boundary over ProcessRegistryActor.
+type RegistryClient interface {
+	RegisterProcess(ctx context.Context, req *registry.RegisterProcessReq) (*registry.RegisterProcessResp, error)
+	Heartbeat(ctx context.Context, req *registry.HeartbeatReq) (*registry.HeartbeatResp, error)
+	ReportSuspect(ctx context.Context, req *registry.ReportSuspectReq) (*registry.ReportSuspectResp, error)
+}
+
+// TaskClient is the worker-side boundary over TaskActor.
+type TaskClient interface {
+	BindLease(ctx context.Context, req *task.BindLeaseReq) (*task.BindLeaseResp, error)
+	Checkpoint(ctx context.Context, req *task.CheckpointReq) (*task.CheckpointResp, error)
+	CompleteTask(ctx context.Context, req *task.CompleteTaskReq) (*task.CompleteTaskResp, error)
+	GetTask(ctx context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error)
+}
+
+// Capacity is the host capacity advertised on worker registration.
+type Capacity struct {
+	MaxConcurrency         int
+	Arch                   string
+	TotalMilliCPU          int64
+	AllocatableMilliCPU    int64
+	TotalMemoryBytes       uint64
+	AllocatableMemoryBytes uint64
+	Attributes             map[string]string
+	Devices                []sched.NodeDeviceGroup
+	AllowHostSandbox       bool
+}
+
+// Options configures a TaskWorker.
+type Options struct {
+	ProcessID          string
+	AppID              string
+	Executors          *executor.BuiltinExecutor
+	Capacity           Capacity
+	Taints             []string
+	HeartbeatInterval  time.Duration
+	Registry           RegistryClient
+	Tasks              TaskClient
+	BlobStore          blob.Store
+	Clock              func() time.Time
+	OnProcessIDChanged func(oldID, newID string)
+}
+
+// StartTaskReq is the dispatch payload sent to a worker's start_task endpoint.
+type StartTaskReq struct {
+	TaskID            string          `json:"task_id"`
+	Spec              model.TaskSpec  `json:"spec"`
+	Generation        uint64          `json:"generation"`
+	Attempt           uint64          `json:"attempt"`
+	LeaseID           string          `json:"lease_id"`
+	LeaseKey          string          `json:"lease_key"`
+	ProcessID         string          `json:"process_id"`
+	CheckpointSeq     uint64          `json:"checkpoint_seq,omitempty"`
+	CheckpointDigest  string          `json:"checkpoint_digest,omitempty"`
+	CheckpointBlobKey string          `json:"checkpoint_blob_key,omitempty"`
+	DecisionAnswer    json.RawMessage `json:"decision_answer,omitempty"`
+}
+
+// StartTaskResp reports whether the worker accepted the dispatch.
+type StartTaskResp struct {
+	Accepted  bool   `json:"accepted"`
+	Duplicate bool   `json:"duplicate,omitempty"`
+	ProcessID string `json:"process_id"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// ControlTaskReq addresses one running task for abort or pause.
+type ControlTaskReq struct {
+	TaskID     string `json:"task_id"`
+	Generation uint64 `json:"generation"`
+	Attempt    uint64 `json:"attempt"`
+	LeaseID    string `json:"lease_id,omitempty"`
+	ProcessID  string `json:"process_id,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+// ControlTaskResp reports a control request outcome.
+type ControlTaskResp struct {
+	Accepted  bool   `json:"accepted"`
+	Found     bool   `json:"found"`
+	ProcessID string `json:"process_id"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+type activeTask struct {
+	ctx       context.Context
+	assign    executor.AssignedTask
+	cancel    context.CancelFunc
+	pauseCh   chan struct{}
+	pauseOnce sync.Once
+	paused    bool
+	aborted   bool
+	fenced    bool
+}
+
+// TaskWorker is the standalone work executor process.
+type TaskWorker struct {
+	mu        sync.Mutex
+	opts      Options
+	processID string
+	appID     string
+	taints    []string
+	executors *executor.BuiltinExecutor
+	active    map[string]*activeTask
+	completed *assignmentLedger
+	heartbeat time.Duration
+	runCtx    context.Context
+	cancelRun context.CancelFunc
+	stopCh    chan struct{}
+	stopOnce  sync.Once
+}

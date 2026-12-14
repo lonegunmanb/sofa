@@ -30,6 +30,7 @@ type TaskRecord struct {
 	ArtifactPin           tasktypes.ArtifactPin `json:"artifact_pin"`
 	TerminalStatus        model.TaskStatus      `json:"terminal_status,omitempty"`
 	ResultUnknown         bool                  `json:"result_unknown,omitempty"`
+	RequeueAfterRelease   bool                  `json:"requeue_after_release,omitempty"`
 }
 
 // State is the persisted TaskActor domain document.
@@ -68,6 +69,10 @@ func (s State) Clone() State {
 	if s.Terminal != nil {
 		receipt := *s.Terminal
 		receipt.ArtifactRefs = cloneRefs(s.Terminal.ArtifactRefs)
+		if s.Terminal.AckedAt != nil {
+			ackedAt := *s.Terminal.AckedAt
+			receipt.AckedAt = &ackedAt
+		}
 		out.Terminal = &receipt
 	}
 	out.PendingReleases = append([]tasktypes.PendingRelease(nil), s.PendingReleases...)
