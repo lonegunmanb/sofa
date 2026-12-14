@@ -2,6 +2,7 @@ package registry
 
 import (
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -190,6 +191,9 @@ func rejectRankedCandidate(outcome *placementOutcome, proc ProcessRecord, req *C
 	case req.RequireHostSandbox && !proc.AllowHostSandbox:
 		outcome.rejections.HostDisabled++
 		return true
+	case !supportsExecutorCapability(proc, req.Executor):
+		outcome.rejections.UnsupportedExecutor++
+		return true
 	}
 	if rankConstraintsFailed(proc, req, requiredArch, attrs) {
 		outcome.rejections.Constraint++
@@ -312,6 +316,9 @@ func (a *ProcessRegistryActor) hostsClaimOnEmpty(proc ProcessRecord, claim *Pend
 	if claim.RequireHostSandbox && !proc.AllowHostSandbox {
 		return false
 	}
+	if !supportsExecutorCapability(proc, claim.Executor) {
+		return false
+	}
 	if claim.RequiredArch != "" && !strings.EqualFold(strings.TrimSpace(proc.Arch), claim.RequiredArch) {
 		return false
 	}
@@ -381,7 +388,7 @@ func (a *ProcessRegistryActor) findDrainTarget(state *persistedRegistryState, cl
 
 // upsertPendingClaim queues or refreshes a claim in place, preserving its original arrival
 // time so FIFO ordering stays stable across retries.
-func upsertPendingClaim(state *persistedRegistryState, req *ClaimSlotReq, milliCPU int64, memoryBytes uint64, now time.Time, rejections PlacementRejections) *PendingClaim {
+func upsertPendingClaim(state *persistedRegistryState, req *ClaimSlotReq, milliCPU int64, memoryBytes uint64, issuedAt, deadline time.Time, now time.Time, rejections PlacementRejections) *PendingClaim {
 	key := strings.TrimSpace(req.LeaseKey)
 	var claim *PendingClaim
 	for i := range state.PendingQueue {
@@ -397,6 +404,12 @@ func upsertPendingClaim(state *persistedRegistryState, req *ClaimSlotReq, milliC
 		})
 		claim = &state.PendingQueue[len(state.PendingQueue)-1]
 	}
+	if claim.IssuedAt.IsZero() {
+		claim.IssuedAt = issuedAt
+	}
+	if claim.Deadline.IsZero() {
+		claim.Deadline = deadline
+	}
 	claim.OwnerActorType = strings.TrimSpace(req.OwnerActorType)
 	claim.OwnerActorID = strings.TrimSpace(req.OwnerActorID)
 	claim.RunID = req.RunID
@@ -408,6 +421,7 @@ func upsertPendingClaim(state *persistedRegistryState, req *ClaimSlotReq, milliC
 	claim.Affinities = cloneAffinities(req.Affinities)
 	claim.RequiredArch = strings.TrimSpace(req.RequiredArch)
 	claim.RequireHostSandbox = req.RequireHostSandbox
+	claim.Executor = strings.TrimSpace(req.Executor)
 	claim.LastAttemptAt = now
 	claim.Attempts++
 	claim.LastRejections = rejections
@@ -500,17 +514,10 @@ func removePendingClaim(state *persistedRegistryState, leaseKey string) {
 	}
 }
 
-// prunePendingClaims drops claims whose last attempt is older than the pending TTL, then
-// revalidates the reservation against the queue that actually survives.
+// prunePendingClaims revalidates the head-of-line reservation without dropping queued claims
+// by age. A claim that legally entered PendingQueue waits until it is granted or explicitly
+// released; the 30s retry cadence only renews the reservation.
 func (a *ProcessRegistryActor) prunePendingClaims(state *persistedRegistryState, now time.Time) {
-	kept := state.PendingQueue[:0]
-	for _, claim := range state.PendingQueue {
-		if now.Sub(claim.LastAttemptAt) > DefaultPendingClaimTTL {
-			continue
-		}
-		kept = append(kept, claim)
-	}
-	state.PendingQueue = kept
 	a.reconcileDrain(state, now)
 }
 
@@ -663,4 +670,33 @@ func cloneDrainReservation(in *DrainReservation) *DrainReservation {
 	copied := *in
 	copied.RequestedDevices = cloneRequestedDevices(in.RequestedDevices)
 	return &copied
+}
+
+// supportsExecutorCapability is the legacy-actor twin of the domain capability
+// helper: an empty requirement matches every worker, otherwise the worker must
+// have advertised the executor.
+func supportsExecutorCapability(proc ProcessRecord, executor string) bool {
+	if executor == "" {
+		return true
+	}
+	return slices.Contains(proc.SupportedExecutors, executor)
+}
+
+// normalizeSupportedExecutors trims, drops blanks, deduplicates and sorts the
+// executor capability set reported by a worker.
+func normalizeSupportedExecutors(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	cleaned := make([]string, 0, len(in))
+	for _, token := range in {
+		if trimmed := strings.TrimSpace(token); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	sort.Strings(cleaned)
+	return slices.Compact(cleaned)
 }

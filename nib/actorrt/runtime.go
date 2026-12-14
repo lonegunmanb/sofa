@@ -218,14 +218,26 @@ func (r *Runtime[TCtrl, TDom]) LoadEnvelope(ctx context.Context, sm actor.StateM
 	return LoadEnvelope[TCtrl, TDom](ctx, sm)
 }
 
-// LoadEnvelopeSeeded reads the bound actor's envelope, seeding absent state.
+// LoadEnvelopeSeeded reads the bound actor's envelope, seeding absent state. It records
+// the loaded envelope as the save baseline, so a turn that changes nothing (a stale claim
+// rejection, a NoQueue probe) skips the StateStore write even on the first request after a
+// restart, when the runtime otherwise has no baseline yet.
 func (r *Runtime[TCtrl, TDom]) LoadEnvelopeSeeded(
 	ctx context.Context,
 	sm actor.StateManagerContext,
 	initCtrl TCtrl,
 	initDom TDom,
 ) (PersistedEnvelope[TCtrl, TDom], error) {
-	return LoadEnvelopeSeeded[TCtrl, TDom](ctx, sm, initCtrl, initDom)
+	env, err := LoadEnvelopeSeeded[TCtrl, TDom](ctx, sm, initCtrl, initDom)
+	if err != nil {
+		return env, err
+	}
+	if encoded, marshalErr := json.Marshal(env); marshalErr == nil {
+		r.saveMu.Lock()
+		r.lastSave = encoded
+		r.saveMu.Unlock()
+	}
+	return env, nil
 }
 
 // SaveAtomic commits the envelope atomically for the bound actor identity.

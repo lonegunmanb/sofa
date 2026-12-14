@@ -1238,7 +1238,7 @@ func (a *MergeActor) claimDispatchSlot(ctx context.Context, dt dispatchTicket, a
 		return nil, dispatchContinue
 	}
 	leaseKey := mergePendingLeaseKey(dt.actorID, dt.ticket)
-	claimResp, claimErr := dt.slotMgr.ClaimSlot(ctx, buildMergeClaimSlotRequest(dt, leaseKey))
+	claimResp, claimErr := dt.slotMgr.ClaimSlot(ctx, buildMergeClaimSlotRequest(dt, leaseKey, a.clock()))
 	if claimErr == nil && claimResp != nil && claimResp.Granted {
 		return claimResp, dispatchProceed
 	}
@@ -1274,7 +1274,7 @@ func (a *MergeActor) claimDispatchSlot(ctx context.Context, dt dispatchTicket, a
 	return nil, dispatchContinue
 }
 
-func buildMergeClaimSlotRequest(dt dispatchTicket, leaseKey string) *registry.ClaimSlotReq {
+func buildMergeClaimSlotRequest(dt dispatchTicket, leaseKey string, issuedAt time.Time) *registry.ClaimSlotReq {
 	requireHostSandbox := strings.TrimSpace(dt.ticket.Sandbox.Runtime) == sandboxspec.HostRuntime
 	requiredArch := dt.ticket.RequiredArch
 	if requireHostSandbox {
@@ -1287,6 +1287,7 @@ func buildMergeClaimSlotRequest(dt dispatchTicket, leaseKey string) *registry.Cl
 		LeaseKey:           leaseKey,
 		OwnerActorType:     ActorType,
 		OwnerActorID:       dt.actorID,
+		IssuedAt:           issuedAt,
 		RequiredArch:       requiredArch,
 		RequireHostSandbox: requireHostSandbox,
 		RunID:              dt.ticket.RunID,

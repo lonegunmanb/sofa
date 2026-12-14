@@ -11,6 +11,7 @@ package domain
 import (
 	"maps"
 	"slices"
+	"time"
 
 	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/devicehealth"
@@ -65,8 +66,12 @@ const (
 
 // Release verdicts.
 const (
-	ReleaseFreed        Verdict = "freed"
-	ReleaseReservation  Verdict = "reservation"
+	ReleaseFreed       Verdict = "freed"
+	ReleaseReservation Verdict = "reservation"
+	// ReleaseClosed is the third closure path: the claim had neither a live lease nor a queued
+	// reservation, so the release still records the ClosedClaims tombstone and confirms the
+	// closure instead of silently forgetting it.
+	ReleaseClosed       Verdict = "closed"
 	ReleaseAlreadyEmpty Verdict = "already_empty"
 )
 
@@ -93,12 +98,27 @@ const (
 // State is the persisted registry domain: every booking is derivable from it,
 // so a restored actor never has to reconcile a second source of truth.
 type State struct {
-	Processes       map[string]regtypes.ProcessRecord `json:"processes,omitempty"`
-	Leases          map[string]regtypes.SlotLease     `json:"leases,omitempty"`
-	LeaseKeys       map[string]string                 `json:"lease_keys,omitempty"`
-	PendingQueue    []regtypes.PendingClaim           `json:"pending_queue,omitempty"`
-	ActiveDrain     *regtypes.DrainReservation        `json:"active_drain,omitempty"`
-	PendingDeadAcks []regtypes.PendingDeadNotice      `json:"pending_dead_acks,omitempty"`
+	Processes    map[string]regtypes.ProcessRecord `json:"processes,omitempty"`
+	Leases       map[string]regtypes.SlotLease     `json:"leases,omitempty"`
+	LeaseKeys    map[string]string                 `json:"lease_keys,omitempty"`
+	PendingQueue []regtypes.PendingClaim           `json:"pending_queue,omitempty"`
+	// ClosedClaims records the monotonic closure tombstone of every ClaimKey released through any
+	// of the three closure paths. A Claim hitting this map is rejected without allocating a slot;
+	// the tombstone is only collected after ClosedClaimTTL, by which point every legitimate
+	// retransmission has passed its ClaimDeadline.
+	ClosedClaims map[string]time.Time `json:"closed_claims,omitempty"`
+	// ClaimIssuances is the bounded immutable first-admission fence. It preserves the original
+	// IssuedAt/ClaimDeadline for retries while the claim is pending, leased or still inside its
+	// retention window. Entries are pruned once no live claim can rely on them; saturated caches
+	// refuse new admissions instead of evicting relevant evidence. A zero-IssuedAt admission from
+	// the legacy request format is marked LegacyIssuedAt and retained permanently in a separately
+	// bounded ledger, so collecting ordinary evidence can never re-admit an unchanged replay.
+	// ClaimIssuanceOrder records insertion order for deterministic diagnostics; pruning and
+	// saturation decisions read ClaimIssuances, never a positional eviction of this slice.
+	ClaimIssuances     map[string]regtypes.ClaimIssuanceFence `json:"claim_issuances,omitempty"`
+	ClaimIssuanceOrder []string                               `json:"claim_issuance_order,omitempty"`
+	ActiveDrain        *regtypes.DrainReservation             `json:"active_drain,omitempty"`
+	PendingDeadAcks    []regtypes.PendingDeadNotice           `json:"pending_dead_acks,omitempty"`
 	// PublishedDeadAcks records the notice ids already handed to the durable
 	// outbox, so the periodic liveness reminder never re-publishes a notice whose
 	// outbox row is still retrying head-of-line.
@@ -121,6 +141,8 @@ func NewState() State {
 		Processes:       make(map[string]regtypes.ProcessRecord),
 		Leases:          make(map[string]regtypes.SlotLease),
 		LeaseKeys:       make(map[string]string),
+		ClosedClaims:    make(map[string]time.Time),
+		ClaimIssuances:  make(map[string]regtypes.ClaimIssuanceFence),
 		PendingDeadAcks: make([]regtypes.PendingDeadNotice, 0),
 	}
 }
@@ -128,21 +150,25 @@ func NewState() State {
 // Clone deep-copies the state so a turn can never mutate persisted values.
 func (s State) Clone() State {
 	out := State{
-		Processes:         make(map[string]regtypes.ProcessRecord, len(s.Processes)),
-		Leases:            make(map[string]regtypes.SlotLease, len(s.Leases)),
-		LeaseKeys:         maps.Clone(s.LeaseKeys),
-		PendingQueue:      clonePendingQueue(s.PendingQueue),
-		ActiveDrain:       cloneDrainReservation(s.ActiveDrain),
-		PendingDeadAcks:   slices.Clone(s.PendingDeadAcks),
-		PublishedDeadAcks: slices.Clone(s.PublishedDeadAcks),
-		ProbeTargets:      slices.Clone(s.ProbeTargets),
-		NextEventSeq:      s.NextEventSeq,
-		PendingEvents:     slices.Clone(s.PendingEvents),
+		Processes:          make(map[string]regtypes.ProcessRecord, len(s.Processes)),
+		Leases:             make(map[string]regtypes.SlotLease, len(s.Leases)),
+		LeaseKeys:          maps.Clone(s.LeaseKeys),
+		ClosedClaims:       maps.Clone(s.ClosedClaims),
+		ClaimIssuances:     maps.Clone(s.ClaimIssuances),
+		ClaimIssuanceOrder: slices.Clone(s.ClaimIssuanceOrder),
+		PendingQueue:       clonePendingQueue(s.PendingQueue),
+		ActiveDrain:        cloneDrainReservation(s.ActiveDrain),
+		PendingDeadAcks:    slices.Clone(s.PendingDeadAcks),
+		PublishedDeadAcks:  slices.Clone(s.PublishedDeadAcks),
+		ProbeTargets:       slices.Clone(s.ProbeTargets),
+		NextEventSeq:       s.NextEventSeq,
+		PendingEvents:      slices.Clone(s.PendingEvents),
 	}
 	for id, proc := range s.Processes {
 		proc.Attributes = cloneAttributes(proc.Attributes)
 		proc.Devices = devicehealth.Clone(proc.Devices)
 		proc.Taints = cloneStrings(proc.Taints)
+		proc.SupportedExecutors = cloneStrings(proc.SupportedExecutors)
 		out.Processes[id] = proc
 	}
 	for id, lease := range s.Leases {
@@ -163,6 +189,12 @@ func ensureMaps(s *State) {
 	}
 	if s.LeaseKeys == nil {
 		s.LeaseKeys = make(map[string]string)
+	}
+	if s.ClosedClaims == nil {
+		s.ClosedClaims = make(map[string]time.Time)
+	}
+	if s.ClaimIssuances == nil {
+		s.ClaimIssuances = make(map[string]regtypes.ClaimIssuanceFence)
 	}
 }
 

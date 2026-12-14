@@ -56,11 +56,21 @@ type persistedNodeState struct {
 	// PausePending records that a cooperative pause request reached a RUNNING node which has not
 	// handed in yet. It deliberately does not set ManualPaused, so a pausing session keeps its
 	// lease, checkpoint and blob-URL rights until the worker reports nibexecutor.StatusPaused.
-	PausePending    bool   `json:"pause_pending,omitempty"`
-	LeaseID         string `json:"lease_id,omitempty"`
-	LeaseKey        string `json:"lease_key,omitempty"`
-	WorkerProcessID string `json:"worker_process_id,omitempty"`
-	WorkerAppID     string `json:"worker_app_id,omitempty"`
+	PausePending bool   `json:"pause_pending,omitempty"`
+	LeaseID      string `json:"lease_id,omitempty"`
+	LeaseKey     string `json:"lease_key,omitempty"`
+	// ClaimSeq distinguishes successive acquisitions of the same run/node/epoch. A
+	// release always retires its ClaimKey; an explicit StartNode rejection therefore
+	// retries with ClaimSeq+1 instead of replaying the tombstoned key.
+	ClaimSeq uint64 `json:"claim_seq,omitempty"`
+	// ClaimIssuedForKey and ClaimIssuedAt bind the registry's immutable first
+	// issuance to one acquisition key. They are persisted before ClaimSlot
+	// leaves the actor, so a dropped RPC, actor restart, or reminder retry of the
+	// same key reuses the original deadline instead of extending it.
+	ClaimIssuedForKey string    `json:"claim_issued_for_key,omitempty"`
+	ClaimIssuedAt     time.Time `json:"claim_issued_at,omitempty"`
+	WorkerProcessID   string    `json:"worker_process_id,omitempty"`
+	WorkerAppID       string    `json:"worker_app_id,omitempty"`
 	// AllocatedDevices records the device IDs the registry scheduler granted for the active
 	// lease, so the dispatch payload and post-mortem state agree on what was assigned.
 	AllocatedDevices []string      `json:"allocated_devices,omitempty"`
@@ -3304,9 +3314,15 @@ func (a *NodeActor) LoadQCLedgerSnapshot(ctx context.Context, _ *LoadQCLedgerSna
 }
 
 type dispatchPlan struct {
-	spec          *DispatchSpec
-	runID         string
-	nodeAddr      string
+	spec     *DispatchSpec
+	runID    string
+	nodeAddr string
+	claimSeq uint64
+	// leaseKey is the acquisition key this dispatch must claim. It is normally
+	// derived from run/node/epoch/ClaimSeq, but a QUEUED_SLOT node resumes the
+	// key it already persisted so an upgrade never renames a live reservation.
+	leaseKey      string
+	issuedAt      time.Time
 	actorID       string
 	cfgResolver   ConfigResolver
 	slotMgr       SlotManager
@@ -3314,6 +3330,50 @@ type dispatchPlan struct {
 	remSched      ReminderScheduler
 	retryInterval time.Duration
 	remName       string
+}
+
+func claimSeqOrFirst(seq uint64) uint64 {
+	if seq == 0 {
+		return 1
+	}
+	return seq
+}
+
+// queuedClaimKey returns the acquisition key of a persisted QUEUED_SLOT node
+// when it names this exact run/node/epoch. Pre-Slice-202 nodes persisted the
+// key without the /c<seq> suffix, so the key is matched by prefix instead of
+// assuming the current format. Reusing it lets the upgraded node consume the
+// pending claim and its drain reservation it already owns instead of creating
+// a second, orphaned key the old reservation will block forever.
+func queuedClaimKey(state persistedNodeState, runID, nodeAddr string, epoch uint64, fallbackSeq uint64) (string, uint64) {
+	if state.Status != StatusQueuedSlot || state.LeaseKey == "" {
+		return "", fallbackSeq
+	}
+	prefix := fmt.Sprintf("%s/%s/e%d", runID, nodeAddr, epoch)
+	if state.LeaseKey == prefix {
+		return state.LeaseKey, fallbackSeq
+	}
+	suffix, ok := strings.CutPrefix(state.LeaseKey, prefix+"/c")
+	if !ok || suffix == "" {
+		return "", fallbackSeq
+	}
+	seq, err := strconv.ParseUint(suffix, 10, 64)
+	if err != nil || seq == 0 {
+		return "", fallbackSeq
+	}
+	return state.LeaseKey, seq
+}
+
+// claimSeqForQueuedKey resolves the sequence the queued key encodes, falling
+// back to the next sequence for a legacy key that predates the /c<seq> suffix.
+func claimSeqForQueuedKey(state persistedNodeState, key string) uint64 {
+	prefix := fmt.Sprintf("%s/%s/e%d/c", state.RunID, state.NodeAddr, state.CurrentEpoch)
+	if suffix, ok := strings.CutPrefix(key, prefix); ok {
+		if seq, err := strconv.ParseUint(suffix, 10, 64); err == nil && seq > 0 {
+			return seq
+		}
+	}
+	return claimSeqOrFirst(state.ClaimSeq)
 }
 
 func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint64, notifyRun bool) (*StartOrResumeResp, error) {
@@ -3379,10 +3439,23 @@ func (a *NodeActor) prepareDispatchPlan(ctx context.Context, expectedEpoch uint6
 		a.mu.Unlock()
 		return dispatchPlan{}, resp, nil
 	}
+	claimSeq := claimSeqOrFirst(state.ClaimSeq)
+	leaseKey, claimSeq := queuedClaimKey(state, state.RunID, state.NodeAddr, expectedEpoch, claimSeq)
+	if leaseKey == "" {
+		leaseKey = fmt.Sprintf("%s/%s/e%d/c%d", state.RunID, state.NodeAddr, expectedEpoch, claimSeq)
+	}
+	issuedAt, issueErr := a.claimIssuanceLocked(ctx, &state, leaseKey)
+	if issueErr != nil {
+		a.mu.Unlock()
+		return dispatchPlan{}, nil, issueErr
+	}
 	plan := dispatchPlan{
 		spec:          cloneDispatchSpec(state.Dispatch),
 		runID:         state.RunID,
 		nodeAddr:      state.NodeAddr,
+		claimSeq:      claimSeq,
+		leaseKey:      leaseKey,
+		issuedAt:      issuedAt,
 		actorID:       a.effectiveActorID(),
 		cfgResolver:   a.configResolver,
 		slotMgr:       a.slotManager,
@@ -3393,6 +3466,22 @@ func (a *NodeActor) prepareDispatchPlan(ctx context.Context, expectedEpoch uint6
 	}
 	a.mu.Unlock()
 	return plan, nil, nil
+}
+
+// claimIssuanceLocked returns the immutable first IssuedAt of leaseKey. A brand
+// new acquisition key is stamped and persisted before the ClaimSlot RPC leaves
+// the actor, so a dropped request or an actor restart cannot mint a later
+// deadline for the same key. The caller must hold a.mu.
+func (a *NodeActor) claimIssuanceLocked(ctx context.Context, state *persistedNodeState, leaseKey string) (time.Time, error) {
+	if state.ClaimIssuedForKey == leaseKey && !state.ClaimIssuedAt.IsZero() {
+		return state.ClaimIssuedAt, nil
+	}
+	state.ClaimIssuedForKey = leaseKey
+	state.ClaimIssuedAt = a.clock()
+	if err := a.saveStateLocked(ctx, *state); err != nil {
+		return time.Time{}, err
+	}
+	return state.ClaimIssuedAt, nil
 }
 
 // resolveDispatchCredentials resolves the minimal managed env + Git credentials outside the actor mutex.
@@ -3444,7 +3533,10 @@ func (a *NodeActor) claimWorkerSlot(
 		resp, err := a.failDispatch(ctx, expectedEpoch, notifyRun, "node: slot manager unavailable")
 		return nil, resp, err
 	}
-	leaseKey := fmt.Sprintf("%s/%s/e%d", plan.runID, plan.nodeAddr, expectedEpoch)
+	// plan.leaseKey is derived once in prepareDispatchPlan: a resumed QUEUED_SLOT
+	// keeps the key it already persisted, so an upgrade never renames the claim
+	// that owns the queue position and drain reservation.
+	leaseKey := plan.leaseKey
 	requireHostSandbox := a.domain.RequiresHostSandbox(plan.spec.Sandboxes, plan.spec.Worker)
 	requiredArch := plan.spec.RequiredArch
 	if requireHostSandbox {
@@ -3457,6 +3549,7 @@ func (a *NodeActor) claimWorkerSlot(
 		LeaseKey:           leaseKey,
 		OwnerActorType:     ActorType,
 		OwnerActorID:       plan.actorID,
+		IssuedAt:           plan.issuedAt,
 		RequiredArch:       requiredArch,
 		RequireHostSandbox: requireHostSandbox,
 		RunID:              plan.runID,
@@ -3501,7 +3594,11 @@ func (a *NodeActor) commitRunningClaim(
 	state, err := a.loadStateLocked(ctx)
 	if err != nil {
 		a.mu.Unlock()
-		releaseClaimSlot(ctx, plan.slotMgr, claim)
+		// The grant is already live under this deterministic key. Releasing it here would
+		// tombstone the very key the persisted state still derives, so every retry would be
+		// refused. Keep the lease: the next dispatch reuses it idempotently once the state
+		// store recovers.
+		a.scheduleSlotRetry(ctx, plan)
 		return persistedNodeState{}, nil, err
 	}
 	if state.CurrentEpoch == expectedEpoch && state.PausePending && !isTerminalStatus(state.Status) {
@@ -3537,10 +3634,15 @@ func (a *NodeActor) commitRunningClaim(
 	state.Status = StatusRunning
 	state.LeaseID = claim.LeaseID
 	state.LeaseKey = claim.LeaseKey
+	state.ClaimSeq = plan.claimSeq
 	state.WorkerProcessID = claim.ProcessID
 	state.WorkerAppID = claim.AppID
 	state.AllocatedDevices = slices.Clone(claim.DeviceIDs)
 	state.LastError = ""
+	// The rollback must restore the PREVIOUS durable event list: upsertPendingEventAck stages
+	// a RUNNING notice for a worker StartNode never reached, and persisting that notice would
+	// tell RunActor about a start that did not happen.
+	prevAcks := cloneNodeEventNotifications(state.PendingEventAcks)
 	if notifyRun {
 		a.upsertPendingEventAck(&state, NodeEventNotification{
 			RunID:      plan.runID,
@@ -3551,12 +3653,50 @@ func (a *NodeActor) commitRunningClaim(
 		})
 	}
 	if err := a.saveStateLocked(ctx, state); err != nil {
+		retireErr := a.rollbackRunningClaim(ctx, &state, plan, prevAcks, err)
 		a.mu.Unlock()
-		releaseClaimSlot(ctx, plan.slotMgr, claim)
+		// Only close the granted key once the advanced ClaimSeq is durable. If the
+		// retirement write also failed, keeping the lease live makes the next retry
+		// idempotent instead of permanently fencing a key the persisted sequence
+		// will keep deriving.
+		if retireErr == nil {
+			// Retain the release obligation durably: a transient registry error must not
+			// strand the old lease while the replacement key takes over the worker.
+			a.releaseSlotClaim(ctx, plan.slotMgr, claim.LeaseID, claim.LeaseKey)
+		}
+		a.scheduleSlotRetry(ctx, plan)
+		if retireErr != nil {
+			return persistedNodeState{}, nil, errors.Join(err, retireErr)
+		}
 		return persistedNodeState{}, nil, err
 	}
 	a.mu.Unlock()
 	return state, nil, nil
+}
+
+// rollbackRunningClaim persists the retryable side of a failed RUNNING commit.
+// The granted key is about to be tombstoned by the caller's release, so the
+// durable state must advance ClaimSeq: otherwise the next reminder derives the
+// same closed key, re-queues it and livelocks forever. It is called with a.mu
+// held and leaves the node QUEUED_SLOT with no lease.
+func (a *NodeActor) rollbackRunningClaim(ctx context.Context, state *persistedNodeState, plan dispatchPlan, prevAcks []NodeEventNotification, cause error) error {
+	state.Status = StatusQueuedSlot
+	state.ClaimSeq = plan.claimSeq + 1
+	state.LastError = fmt.Sprintf("node: persist RUNNING: %v", cause)
+	// Discard the staged RUNNING notification: the worker never started, so the rollback
+	// snapshot must carry exactly the durable events the previous turn committed.
+	state.PendingEventAcks = cloneNodeEventNotifications(prevAcks)
+	clearLeaseLocked(state)
+	return a.saveStateLocked(ctx, *state)
+}
+
+// scheduleSlotRetry arms the reminder that recovers a node whose slot grant
+// could not be committed. A nil scheduler or anonymous actor is a no-op.
+func (a *NodeActor) scheduleSlotRetry(ctx context.Context, plan dispatchPlan) {
+	if plan.remSched == nil || plan.actorID == "" {
+		return
+	}
+	_ = plan.remSched.RegisterSlotRetryReminder(ctx, ActorType, plan.actorID, plan.remName, plan.retryInterval, plan.retryInterval)
 }
 
 func (a *NodeActor) startDispatchedWorker(
@@ -3587,6 +3727,9 @@ func (a *NodeActor) startDispatchedWorker(
 		if startErr != nil {
 			errMsg = startErr.Error()
 		}
+		// Even an explicit rejection closes the acquisition key. The fallback then advances
+		// ClaimSeq, so the reminder-driven retry is a fresh request rather than a replay of
+		// the tombstoned key.
 		releaseClaimSlot(ctx, plan.slotMgr, claim)
 		_, _ = plan.slotMgr.ReportSuspect(ctx, &registry.ReportSuspectReq{ProcessID: claim.ProcessID, Reason: errMsg})
 		return a.handleStartNodeFailure(ctx, startFailure{
@@ -3625,7 +3768,10 @@ func releaseClaimSlot(ctx context.Context, slotMgr SlotManager, claim *registry.
 	if slotMgr == nil || claim == nil {
 		return
 	}
-	_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claim.LeaseID, LeaseKey: claim.LeaseKey})
+	_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{
+		LeaseID:  claim.LeaseID,
+		LeaseKey: claim.LeaseKey,
+	})
 }
 
 // startFailure carries the already-released StartNode failure into the guarded fallback.
@@ -3744,6 +3890,7 @@ func (a *NodeActor) fallbackAfterStartFailureLocked(
 		state.CurrentEpoch++
 		prunePendingIntermediateEventsBelowEpoch(state, state.CurrentEpoch)
 	}
+	state.ClaimSeq = claimSeqOrFirst(state.ClaimSeq) + 1
 	clearLeaseLocked(state)
 	state.Status = StatusQueuedSlot
 	state.LastError = failure.errMsg
@@ -3826,6 +3973,7 @@ func (a *NodeActor) enterQueuedSlot(
 	// deny other work until the pending TTL expires.
 	clearLeaseLocked(&state)
 	state.LeaseKey = pendingKey
+	state.ClaimSeq = claimSeqForQueuedKey(state, pendingKey)
 	state.Status = StatusQueuedSlot
 	state.LastError = reason
 	if notifyRun {

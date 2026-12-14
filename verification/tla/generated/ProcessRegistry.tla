@@ -291,7 +291,7 @@ ClaimSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = "none"]], probes, reminders)
+     /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
@@ -311,13 +311,27 @@ ReleaseSlot ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
-     /\ state' = CanonicalizeState([state EXCEPT !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_holder = "none", !.drain_phase = "IDLE"], probes, reminders)
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.drain_active = FALSE, !.drain_epoch = ClampMaxDrainEpoch((state.drain_epoch + 1)), !.drain_holder = "none", !.drain_phase = "IDLE"], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
   \/ \E req_lease_key \in LeaseKeys :
+     /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE], !.claim_worker = [state.claim_worker EXCEPT ![req_lease_key] = "none"]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     /\ (req_lease_key # "")
      /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ \E req_lease_key \in LeaseKeys :
+     /\ ~((req_lease_key # ""))
+     /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox

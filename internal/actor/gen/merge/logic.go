@@ -150,6 +150,19 @@ func (l *MergeLogic) CommitClaimed(ctrl MergeCtrl, dom MergeDomain, req TryDispa
 	return next, &TryDispatchAck{Dispatched: true}, nil
 }
 
+// BeginClaim persists the first IssuedAt of the queue head's current
+// acquisition key before ClaimSlot crosses the actor boundary. A retried or
+// dropped claim then reuses that timestamp instead of extending the registry's
+// immutable first-admission deadline.
+func (l *MergeLogic) BeginClaim(ctrl MergeCtrl, dom MergeDomain, req TryDispatchRequest) (MergeDomain, *TryDispatchAck, error) {
+	ticketID, ok := headTicket(ctrl)
+	if !ok {
+		return dom, &TryDispatchAck{}, nil
+	}
+	next, _ := dom.BeginClaim(ticketID, strings.TrimSpace(ctrl.TicketClaims[ticketID]), l.clock())
+	return next, &TryDispatchAck{}, nil
+}
+
 // RequeueAfterLaunchReject returns the rejected ticket to the head of the queue
 // so the next dispatch claims it again.
 func (l *MergeLogic) RequeueAfterLaunchReject(ctrl MergeCtrl, dom MergeDomain, req LaunchClaimedRequest) (MergeDomain, *LaunchClaimedAck, error) {

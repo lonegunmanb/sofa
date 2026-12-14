@@ -299,5 +299,5 @@ func TestNodeActor_NoopHooksDomainAgnosticLifecycle(t *testing.T) {
 	assert.Equal(t, nibnode.StatusSucceeded, finalState.Status)
 	assert.NotEmpty(t, finalState.Conversation)
 	assert.Len(t, finalState.Checkpoints, 1)
-	assert.Equal(t, "lease-"+runID+"/"+nodeAddr+"/e1", start.LeaseID)
+	assert.Equal(t, "lease-"+runID+"/"+nodeAddr+"/e1/c1", start.LeaseID)
 }

@@ -53,6 +53,8 @@ type memoryStateManager struct {
 	persisted map[string][]byte
 	staged    map[string]stagedEntry
 	saveCount int
+	// failSaves injects that many transient Save failures before a write commits.
+	failSaves int
 	// failReads makes every read fail, so the outbox retry path can be exercised under a
 	// transient state-store error.
 	failReads bool
@@ -151,6 +153,10 @@ func (m *memoryStateManager) Contains(_ context.Context, stateName string) (bool
 func (m *memoryStateManager) Save(_ context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failSaves > 0 {
+		m.failSaves--
+		return errors.New("injected transient state save failure")
+	}
 	for k, entry := range m.staged {
 		if entry.remove {
 			delete(m.persisted, k)
@@ -213,6 +219,8 @@ type fakeSlotManager struct {
 	releaseCalls   []registry.ReleaseSlotReq
 	suspectCalls   []registry.ReportSuspectReq
 	nextLeaseSeq   int
+	// failReleases injects that many transient ReleaseSlot failures before a release commits.
+	failReleases int
 	// claimHook runs after a claim has been recorded and before the response is returned, outside
 	// the fake's mutex, so a test can inject an interleaved RPC into the dispatch window.
 	claimHook func()
@@ -247,6 +255,10 @@ func (f *fakeSlotManager) ReleaseSlot(_ context.Context, req *registry.ReleaseSl
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.releaseCalls = append(f.releaseCalls, *req)
+	if f.failReleases > 0 {
+		f.failReleases--
+		return nil, errors.New("injected transient registry release failure")
+	}
 	return &registry.ReleaseSlotResp{Released: true}, nil
 }
 
@@ -617,6 +629,7 @@ type testRig struct {
 	store     blob.Store
 	actor     *node.NodeActor
 	stub      *node.ClientStub
+	clock     func() time.Time
 }
 
 func newTestRig(t *testing.T, runID, nodeAddr string) *testRig {
@@ -627,6 +640,16 @@ func newTestRig(t *testing.T, runID, nodeAddr string) *testRig {
 // newTestRigWithStore builds a rig whose NodeActor gets the given blob store, so
 // dispatch presigning and scoped URL minting can be exercised with fakes.
 func newTestRigWithStore(t *testing.T, runID, nodeAddr string, store blob.Store) *testRig {
+	return newTestRigWithOptions(t, runID, nodeAddr, store, nil)
+}
+
+// newTestRigWithClock pins the actor clock so a test can advance time between a
+// queued claim and its reminder-driven retry.
+func newTestRigWithClock(t *testing.T, runID, nodeAddr string, clock func() time.Time) *testRig {
+	return newTestRigWithOptions(t, runID, nodeAddr, nil, clock)
+}
+
+func newTestRigWithOptions(t *testing.T, runID, nodeAddr string, store blob.Store, clock func() time.Time) *testRig {
 	t.Helper()
 	actorID, err := node.EncodeNodeActorID(runID, nodeAddr)
 	require.NoError(t, err)
@@ -649,6 +672,7 @@ func newTestRigWithStore(t *testing.T, runID, nodeAddr string, store blob.Store)
 			ReminderScheduler: reminders,
 			SlotRetryInterval: 50 * time.Millisecond,
 			BlobStore:         store,
+			Clock:             clock,
 		})
 		a.SetID(actorID)
 		a.SetStateManager(sm)
@@ -667,6 +691,7 @@ func newTestRigWithStore(t *testing.T, runID, nodeAddr string, store blob.Store)
 		store:     store,
 		actor:     a,
 		stub:      newDirectStub(actorID, a),
+		clock:     clock,
 	}
 }
 
@@ -683,6 +708,7 @@ func (r *testRig) freshActor() *node.NodeActor {
 		ReminderScheduler: r.reminders,
 		SlotRetryInterval: 50 * time.Millisecond,
 		BlobStore:         r.store,
+		Clock:             r.clock,
 	})
 	a.SetID(r.actorID)
 	a.SetStateManager(r.sm)
@@ -701,6 +727,7 @@ func (r *testRig) newDaprModeActor() *node.NodeActor {
 		ReminderScheduler: r.reminders,
 		SlotRetryInterval: 50 * time.Millisecond,
 		BlobStore:         r.store,
+		Clock:             r.clock,
 	})
 	a.SetID(r.actorID)
 	a.SetStateManager(r.sm)
@@ -899,6 +926,43 @@ func TestNodeActor_QueuedSlotReminderRetryAndExplicitPersistence(t *testing.T) {
 	require.Len(t, rig2.slots.releaseCalls, 1)
 	require.Len(t, rig2.slots.suspectCalls, 1)
 	assert.Equal(t, "proc-1", rig2.slots.suspectCalls[0].ProcessID)
+}
+
+// TestNodeActor_QueuedClaimRetryReusesFirstIssuance covers QC-029 for the
+// production node producer: a queued acquisition keeps the IssuedAt first
+// persisted before its ClaimSlot RPC, even across an actor restart and a clock
+// jump past the registry's admission deadline. Restamping here would let a
+// delayed retry extend the immutable first-issuance deadline.
+func TestNodeActor_QueuedClaimRetryReusesFirstIssuance(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-issued"
+	nodeAddr := "worker.issued"
+	var clockMu sync.Mutex
+	current := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	rig := newTestRigWithClock(t, runID, nodeAddr, func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return current
+	})
+	rig.slots.claimResponses = []registry.ClaimSlotResp{{Granted: false, Reason: "all workers full"}}
+
+	resp, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+	require.Equal(t, node.StatusQueuedSlot, resp.Status)
+	require.Len(t, rig.slots.claimCalls, 1)
+	first := rig.slots.claimCalls[0]
+	require.False(t, first.IssuedAt.IsZero())
+
+	clockMu.Lock()
+	current = current.Add(registry.MaxClaimLifetime + registry.MaxClockSkew + time.Second)
+	clockMu.Unlock()
+
+	// A fresh actor proves the issuance was persisted, not merely kept in memory.
+	rig.freshActor().ReminderCall(node.DefaultSlotRetryReminderName, nil, "", "")
+	require.Len(t, rig.slots.claimCalls, 2)
+	second := rig.slots.claimCalls[1]
+	assert.Equal(t, first.LeaseKey, second.LeaseKey, "the queued acquisition must keep its key")
+	assert.Equal(t, first.IssuedAt, second.IssuedAt, "the retry must reuse the first persisted issuance")
 }
 
 func TestNodeActor_OutboxRetriesNotifyNodeEventUntilRunActorAcks(t *testing.T) {

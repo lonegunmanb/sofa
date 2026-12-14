@@ -36,6 +36,7 @@ type afterStepDispatch struct {
 	stepIndex int
 	epoch     uint64
 	req       daemon.ExecuteActionRequest
+	issuedAt  time.Time
 	// tolerations is the evaluated toleration set of the step, forwarded to the worker slot claim.
 	tolerations []string
 }
@@ -1157,6 +1158,7 @@ func (a *RunActor) startAfterStepAttemptLocked(
 		stepIndex:   index,
 		epoch:       rec.CurrentEpoch,
 		req:         req,
+		issuedAt:    now,
 		tolerations: tolerations,
 	})
 	return nil

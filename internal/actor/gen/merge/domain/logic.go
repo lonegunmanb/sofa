@@ -76,6 +76,36 @@ func (s State) Claimed(ticketID string, claim Claim, occurredAt int64) (State, b
 	return next, true
 }
 
+// BeginClaim persists the first IssuedAt of the ticket's current acquisition
+// key. It runs before the producer sends ClaimSlot, so every retry of that key
+// - including one whose first RPC never reached the registry - reuses the same
+// immutable deadline. A later acquisition key starts from zero and mints its
+// own first issuance.
+func (s State) BeginClaim(ticketID, claimKey string, occurredAt int64) (State, bool) {
+	next := s.Clone()
+	ticket, ok := next.Tickets[ticketID]
+	if !ok {
+		return next, false
+	}
+	key := strings.TrimSpace(ticket.ClaimKey)
+	if key == "" {
+		key = strings.TrimSpace(claimKey)
+	}
+	if key == "" {
+		return next, false
+	}
+	if ticket.ClaimKey == "" {
+		ticket.ClaimKey = key
+	}
+	if ticket.ClaimIssuedAt != 0 {
+		next.Tickets[ticketID] = ticket
+		return next, false
+	}
+	ticket.ClaimIssuedAt = occurredAt
+	next.Tickets[ticketID] = ticket
+	return next, true
+}
+
 // PrepFailed records a preparation failure and returns the notice RunActor owes.
 // The ticket never owned a lease, so nothing has to be released.
 func (s State) PrepFailed(ticketID string, errMsg string, occurredAt int64) (State, bool) {
@@ -107,10 +137,11 @@ func (s State) fail(ticketID string, errMsg string, occurredAt int64, inFlight b
 }
 
 // RequeuedAfterLaunchReject returns the rejected ticket to the head of the queue
-// and clears the compensated lease. The deterministic claim key is kept: the
-// registry treats a re-claim under the same key idempotently, so a retry either
-// reuses the lease that is still held or takes a fresh one once the sweep
-// released it.
+// and clears the compensated lease. Slice 202 closes (tombstones) every released
+// registry key, so re-claiming the same key after the sweep would be refused.
+// The rejected attempt therefore retargets the ticket at a fresh deterministic
+// acquisition key before the next dispatch, while the released key stays fenced
+// across the sweep and any retransmission of the old claim key.
 func (s State) RequeuedAfterLaunchReject(ticketID string, claimKey string, errMsg string, occurredAt int64) (State, bool) {
 	next := s.Clone()
 	ticket, ok := next.Tickets[ticketID]
@@ -119,15 +150,26 @@ func (s State) RequeuedAfterLaunchReject(ticketID string, claimKey string, errMs
 	}
 	ticket.Candidate.Status = mergetypes.TicketStatusPending
 	ticket.Candidate.LeaseID = ""
-	ticket.Candidate.LeaseKey = ""
 	ticket.Candidate.WorkerProcessID = ""
 	ticket.Candidate.WorkerAppID = ""
 	ticket.Candidate.AllocatedDevices = nil
 	ticket.Candidate.ErrorMessage = errMsg
 	ticket.Candidate.UpdatedAt = fromUnixNano(occurredAt)
-	if strings.TrimSpace(claimKey) != "" {
-		ticket.ClaimKey = claimKey
+	current := strings.TrimSpace(ticket.ClaimKey)
+	if current == "" {
+		current = strings.TrimSpace(claimKey)
 	}
+	// Keep the granted key on the ticket until the sweep confirms its release.
+	// The retarget moves ClaimKey to the next attempt, so Candidate.LeaseKey is
+	// the only durable evidence of the lease that is still live when the
+	// process restarts before compensation.
+	if current != "" {
+		ticket.Candidate.LeaseKey = current
+	}
+	ticket.ClaimKey = RetryClaimKey(current)
+	// The retry is a genuinely new acquisition key, so it mints its own first
+	// issuance on the next BeginClaim instead of inheriting the rejected key's.
+	ticket.ClaimIssuedAt = 0
 	next.Tickets[ticketID] = ticket
 	if next.InFlight == ticketID {
 		next.InFlight = ""
@@ -135,6 +177,18 @@ func (s State) RequeuedAfterLaunchReject(ticketID string, claimKey string, errMs
 	next.Queue = slices.DeleteFunc(next.Queue, func(id string) bool { return id == ticketID })
 	next.Queue = append([]string{ticketID}, next.Queue...)
 	return next, true
+}
+
+// RetryClaimKey derives the next bounded acquisition key of one ticket from the
+// key its rejected attempt owned. A suffixed variant is deterministic across a
+// restart (the persisted ticket carries it) and can never collide with the key
+// Slice 202 just tombstoned, so the re-claim lands as a genuine new acquisition.
+func RetryClaimKey(key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return ""
+	}
+	return key + "/retry"
 }
 
 // Settled applies one worker outcome and returns the notice RunActor owes. A
@@ -147,7 +201,10 @@ func (s State) Settled(ticketID string, report Report, occurredAt int64) (State,
 	}
 	candidate := ticket.Candidate
 	candidate.LeaseID = ""
-	candidate.LeaseKey = ""
+	// Keep the exact granted LeaseKey on the terminal history row. Settlement
+	// removes the live ticket before the compensation sweep runs, so the history
+	// row is the durable evidence that lets a stale control-projection key
+	// resolve to the retry lease the registry actually handed out.
 	candidate.WorkerProcessID = ""
 	candidate.WorkerAppID = ""
 	candidate.AllocatedDevices = nil
@@ -209,7 +266,8 @@ func (s State) Cancelled(ticketID string, reason string, occurredAt int64) (Stat
 	candidate.Status = mergetypes.TicketStatusCancelled
 	candidate.ErrorMessage = defaultString(strings.TrimSpace(reason), "cancelled by run")
 	candidate.LeaseID = ""
-	candidate.LeaseKey = ""
+	// The compensation sweep runs after the ticket is gone; keep the exact key
+	// it must release on the terminal history row.
 	candidate.WorkerProcessID = ""
 	candidate.WorkerAppID = ""
 	candidate.UpdatedAt = fromUnixNano(occurredAt)

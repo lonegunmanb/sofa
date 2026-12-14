@@ -39,6 +39,12 @@ type Ticket struct {
 	// domain-side mirror of ctrl.TicketClaims, so losing the control projection
 	// can never lose the key a live lease has to be released under.
 	ClaimKey string
+	// ClaimIssuedAt is the first IssuedAt bound to ClaimKey. It is persisted by
+	// BeginClaim before the ClaimSlot RPC leaves the producer, so a dropped or
+	// retried request keeps the same immutable deadline and a restart cannot
+	// launder it into a fresh admission. RequeuedAfterLaunchReject clears it when
+	// the ticket moves to a genuinely new acquisition key.
+	ClaimIssuedAt int64
 }
 
 // Clone returns a deep copy so a chained turn can never alias a snapshot.

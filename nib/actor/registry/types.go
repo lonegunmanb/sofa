@@ -35,8 +35,9 @@ const (
 	// DefaultDrainReservationTTL bounds how long a head-of-line anti-starvation drain
 	// reservation may block new admissions on a single worker.
 	DefaultDrainReservationTTL = 30 * time.Second
-	// DefaultPendingClaimTTL bounds how long a queued claim keeps its queue position and
-	// the drain reservation it may own.
+	// DefaultPendingClaimTTL bounds how long a queued claim's head-of-line drain reservation
+	// may block new admissions before the caller must renew it. The queue entry and its FIFO
+	// position themselves are retained until the claim is granted or explicitly released.
 	DefaultPendingClaimTTL = 30 * time.Second
 	// DefaultDrainRenewalMargin is held back from DefaultPendingClaimTTL when advertising the
 	// retry latency, so a queued caller refreshes its reservation strictly INSIDE the expiry
@@ -47,11 +48,49 @@ const (
 	// DefaultClaimRetryInterval is the retry latency advertised to queued callers: the pending
 	// claim TTL minus the renewal margin.
 	DefaultClaimRetryInterval = DefaultPendingClaimTTL - DefaultDrainRenewalMargin
+
+	// MaxClaimLifetime is the first-admission RPC validity window of one ClaimKey. It is fixed
+	// when the claim is first issued and a retry never extends it.
+	MaxClaimLifetime = 2 * time.Minute
+	// MaxClockSkew is the tolerated clock difference between the caller and the registry when
+	// validating a first-admission IssuedAt / ClaimDeadline.
+	MaxClockSkew = 30 * time.Second
+	// ClosedClaimSafetyMargin keeps the closed-claim tombstone alive well past the point where
+	// every retransmission of the closed ClaimKey must have exceeded its ClaimDeadline.
+	ClosedClaimSafetyMargin = time.Minute
+	// ClosedClaimTTL bounds how long a ClosedClaims tombstone is retained. The invariant
+	// ClosedClaimTTL > MaxClaimLifetime + 2*MaxClockSkew + ClosedClaimSafetyMargin guarantees a
+	// late Claim(ClaimKey) is rejected by its deadline after the tombstone is collected.
+	ClosedClaimTTL = 10 * time.Minute
+
+	// Default-prefixed aliases keep the operator-visible knobs discoverable next to the other
+	// liveness defaults while the short names mirror the design document.
+	DefaultMaxClaimLifetime  = MaxClaimLifetime
+	DefaultMaxClockSkew      = MaxClockSkew
+	DefaultClosedClaimTTL    = ClosedClaimTTL
+	DefaultClosedClaimMargin = ClosedClaimSafetyMargin
 	// DeadRecordRetention is how long a DEAD process record stays queryable for late
 	// heartbeats (so they observe Status DEAD + FenceRequired).
 	DeadRecordRetention = 24 * time.Hour
 	// MaxDeadRecords caps the number of retained DEAD process records.
 	MaxDeadRecords = 32
+	// MaxClaimIssuanceFences bounds the first-issuance/closure evidence cache. The cache is
+	// what lets a retry that omits IssuedAt keep its original ClaimDeadline, and what keeps a
+	// retired key refused after its ClosedClaims tombstone has been collected. It never evicts
+	// a still-relevant entry: once the bound is reached, new first admissions are refused with
+	// a retryable reason instead of forgetting evidence for an already retired acquisition.
+	MaxClaimIssuanceFences = 4096
+	// MaxLegacyIssuanceFences bounds zero-IssuedAt first admissions, not every legacy witness.
+	// A legacy admission is permanently fingerprinted because, unlike a caller-supplied timestamp,
+	// it has no evidence the registry can revalidate after collection. Release-only early closures
+	// also record a permanent legacy fence (see closeClaim) and are outside this admission cap,
+	// because evicting that witness would reopen a post-collection regrant. Upgraded callers that
+	// send IssuedAt use the prunable cache above instead.
+	MaxLegacyIssuanceFences = 4096
+	// ClaimIssuanceRetention is how long a released fence outlives its ClosedClaims tombstone.
+	// It covers the tombstone TTL plus the whole first-admission window, so a late retransmission
+	// that lands just after collection is still refused by the durable closure witness.
+	ClaimIssuanceRetention = ClosedClaimTTL + MaxClaimLifetime + 2*MaxClockSkew + ClosedClaimSafetyMargin
 
 	// ScoringBinPack and ScoringSpread re-export the wontonsched strategy names so callers
 	// of this package never have to import the scheduler engine directly.
@@ -128,11 +167,16 @@ type ProcessRecord struct {
 	Attributes             map[string]string             `json:"attributes,omitempty"`
 	Devices                []wontonsched.NodeDeviceGroup `json:"devices,omitempty"`
 	AllowHostSandbox       bool                          `json:"allow_host_sandbox,omitempty"`
-	Status                 ProcessStatus                 `json:"status"`
-	RegisteredAt           time.Time                     `json:"registered_at"`
-	LastHeartbeatAt        time.Time                     `json:"last_heartbeat_at"`
-	ConsecutiveFailures    int                           `json:"consecutive_failures"`
-	LastProbeError         string                        `json:"last_probe_error,omitempty"`
+	// SupportedExecutors is the normalized, sorted, deduplicated set of executors this worker
+	// actually completed registration or sub-process handshake for. It is a first-class placement
+	// dimension: a claim naming an executor this set does not contain is rejected before resource
+	// accounting.
+	SupportedExecutors  []string      `json:"supported_executors,omitempty"`
+	Status              ProcessStatus `json:"status"`
+	RegisteredAt        time.Time     `json:"registered_at"`
+	LastHeartbeatAt     time.Time     `json:"last_heartbeat_at"`
+	ConsecutiveFailures int           `json:"consecutive_failures"`
+	LastProbeError      string        `json:"last_probe_error,omitempty"`
 	// ProbeNonce is the monotonic one-shot generation of the currently dispatched probe. It is
 	// bumped on every dispatch and on every accepted heartbeat, so an overlapping or retried
 	// probe report can never double-count a failure.
@@ -161,7 +205,11 @@ type SlotLease struct {
 	MemoryBytes      uint64                  `json:"memory_bytes,omitempty"`
 	DeviceIDs        []string                `json:"device_ids,omitempty"`
 	AllocatedDevices []model.AllocatedDevice `json:"allocated_devices,omitempty"`
-	AcquiredAt       time.Time               `json:"acquired_at"`
+	// ClaimIssuedAt and ClaimDeadline are the first-admission timestamps fixed when the claim was
+	// created. They are persisted for forensics and never extended by a retry.
+	ClaimIssuedAt time.Time `json:"claim_issued_at,omitempty"`
+	ClaimDeadline time.Time `json:"claim_deadline,omitempty"`
+	AcquiredAt    time.Time `json:"acquired_at"`
 }
 
 // WorkerDeadNotification is sent to each affected lease owner's OnWorkerDead Actor method.
@@ -244,6 +292,9 @@ type RegisterProcessReq struct {
 	Attributes             map[string]string             `json:"attributes,omitempty"`
 	Devices                []wontonsched.NodeDeviceGroup `json:"devices,omitempty"`
 	AllowHostSandbox       bool                          `json:"allow_host_sandbox,omitempty"`
+	// SupportedExecutors is only trusted when it reports executors that actually completed
+	// registration or handshake in this worker process.
+	SupportedExecutors []string `json:"supported_executors,omitempty"`
 	// Taints seeds the taint set of a NEW process record. A capacity refresh of a live
 	// process_id preserves the stored taints instead.
 	Taints []string `json:"taints,omitempty"`
@@ -298,6 +349,15 @@ type ClaimSlotReq struct {
 	// It never falls back to a container-only worker: an ineligible pool yields Granted=false so
 	// the caller keeps retrying instead of silently running on the wrong worker.
 	RequireHostSandbox bool `json:"require_host_sandbox,omitempty"`
+	// Executor names the executor the work must run on. Empty accepts any worker; a non-empty
+	// value rejects every worker whose SupportedExecutors set does not contain it.
+	Executor string `json:"executor,omitempty"`
+	// IssuedAt is the caller's immutable first-issuance timestamp. Supplying it is required for
+	// new production callers and gives the registry a prunable replay fence. A zero IssuedAt is
+	// still accepted from the pre-Slice-202 request format: the registry stamps it once, marks the
+	// fence LegacyIssuedAt, and retains that witness permanently so an unchanged replay can never
+	// be re-admitted as a brand-new claim.
+	IssuedAt time.Time `json:"issued_at,omitempty"`
 
 	// Multi-dimensional demand (slice 066). All fields are additive and optional: a zero
 	// MilliCPU/MemoryBytes resolves through the sandbox resources or the wontonsched floor.
@@ -340,21 +400,24 @@ type ClaimSlotResp struct {
 }
 
 // PlacementRejections counts, per candidate worker, the FIRST failing placement dimension.
-// The funnel is fixed at seven dimensions and is reported verbatim to callers.
+// The funnel is fixed at eight dimensions and is reported verbatim to callers.
 type PlacementRejections struct {
 	UnhealthyOrDead int `json:"unhealthy_or_dead,omitempty"`
 	HostDisabled    int `json:"host_disabled,omitempty"`
-	Tainted         int `json:"tainted,omitempty"`
-	Constraint      int `json:"constraint,omitempty"`
-	CPUMemory       int `json:"cpu_memory,omitempty"`
-	Device          int `json:"device,omitempty"`
-	ActiveDrain     int `json:"active_drain,omitempty"`
+	// UnsupportedExecutor counts workers rejected because the claim named an executor the worker
+	// did not advertise, before any CPU/memory/device accounting ran.
+	UnsupportedExecutor int `json:"unsupported_executor,omitempty"`
+	Tainted             int `json:"tainted,omitempty"`
+	Constraint          int `json:"constraint,omitempty"`
+	CPUMemory           int `json:"cpu_memory,omitempty"`
+	Device              int `json:"device,omitempty"`
+	ActiveDrain         int `json:"active_drain,omitempty"`
 }
 
 // Summary renders the compact funnel summary embedded in a queued claim's Reason.
 func (r PlacementRejections) Summary() string {
-	return fmt.Sprintf("unhealthy_or_dead=%d host_disabled=%d tainted=%d constraint=%d cpu_memory=%d device=%d active_drain=%d",
-		r.UnhealthyOrDead, r.HostDisabled, r.Tainted, r.Constraint, r.CPUMemory, r.Device, r.ActiveDrain)
+	return fmt.Sprintf("unhealthy_or_dead=%d host_disabled=%d unsupported_executor=%d tainted=%d constraint=%d cpu_memory=%d device=%d active_drain=%d",
+		r.UnhealthyOrDead, r.HostDisabled, r.UnsupportedExecutor, r.Tainted, r.Constraint, r.CPUMemory, r.Device, r.ActiveDrain)
 }
 
 // PendingClaim is a queued multi-dimensional claim awaiting cluster capacity.
@@ -371,12 +434,17 @@ type PendingClaim struct {
 	Affinities         []wontonsched.Affinity        `json:"affinities,omitempty"`
 	RequiredArch       string                        `json:"required_arch,omitempty"`
 	RequireHostSandbox bool                          `json:"require_host_sandbox,omitempty"`
+	Executor           string                        `json:"executor,omitempty"`
 	Tolerations        []string                      `json:"tolerations,omitempty"`
 	TaskKind           string                        `json:"task_kind,omitempty"`
-	RequestedAt        time.Time                     `json:"requested_at"`
-	LastAttemptAt      time.Time                     `json:"last_attempt_at"`
-	Attempts           int                           `json:"attempts"`
-	LastRejections     PlacementRejections           `json:"last_rejections,omitempty"`
+	// IssuedAt and Deadline are fixed at first admission. A queued claim keeps them unchanged
+	// across retries, which is why a long GPU wait never expires.
+	IssuedAt       time.Time           `json:"issued_at,omitempty"`
+	Deadline       time.Time           `json:"deadline,omitempty"`
+	RequestedAt    time.Time           `json:"requested_at"`
+	LastAttemptAt  time.Time           `json:"last_attempt_at"`
+	Attempts       int                 `json:"attempts"`
+	LastRejections PlacementRejections `json:"last_rejections,omitempty"`
 }
 
 // DrainReservation is the single head-of-line reservation that keeps one worker from
@@ -392,7 +460,26 @@ type DrainReservation struct {
 	ReservedAt       time.Time                     `json:"reserved_at"`
 }
 
+// ClaimIssuanceFence is the immutable first-admission timing of one ClaimKey plus the
+// durable closure witness. It survives lease release and ClosedClaims collection so a replay
+// can neither launder a fresh deadline nor resurrect a retired acquisition once the bounded
+// tombstone is gone.
+type ClaimIssuanceFence struct {
+	IssuedAt time.Time `json:"issued_at"`
+	Deadline time.Time `json:"deadline"`
+	// LegacyIssuedAt marks a server-stamped admission from the pre-Slice-202 zero-IssuedAt request
+	// format. Such a fence is retained after release because the request will omit the timestamp
+	// again on replay; upgraded callers that send IssuedAt remain prunable.
+	LegacyIssuedAt bool `json:"legacy_issued_at,omitempty"`
+	// ReleasedAt is the durable closure witness. A fence carrying it is never re-admitted,
+	// never evicted while it is still inside its retention window, and is only collected well
+	// after the ClosedClaims tombstone it outlives.
+	ReleasedAt time.Time `json:"released_at,omitempty"`
+}
+
 // ReleaseSlotReq idempotently releases a previously claimed slot by LeaseID or LeaseKey.
+// Every release closes the canonical ClaimKey: the task actor must retry with a fresh
+// claim sequence rather than replaying the retired key.
 type ReleaseSlotReq struct {
 	LeaseID  string `json:"lease_id,omitempty"`
 	LeaseKey string `json:"lease_key,omitempty"`
@@ -456,6 +543,10 @@ var (
 	ErrWorkerNotFound = errors.New("registry: worker not found")
 	// ErrWorkerDead reports an UpdateTaints targeting a retired process_id.
 	ErrWorkerDead = errors.New("registry: worker is DEAD")
+	// ErrLeaseIDMismatch fences a release whose LeaseID does not identify the live lease named
+	// by LeaseKey. Refusing the write keeps a stale identifier from tombstoning a key whose
+	// slot and resource charges are still owned by another caller.
+	ErrLeaseIDMismatch = errors.New("registry: lease_id does not match the live lease for lease_key")
 )
 
 // WorkerLifecycleEvent is the single bus payload published to DefaultWorkerEventsTopic. It is

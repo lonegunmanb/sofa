@@ -2,6 +2,19 @@
   "schema_version": 1,
   "tla2tools_sha256": "d532ba31aafe17afba1130f92410d9257454ff7393d1eb2fe032f0c07f352da5",
   "models": {
+    "ClaimLifecycleGC": {
+      "kind": "single",
+      "actors": [
+        "ClaimLifecycleGCActor"
+      ],
+      "source_specs": [
+        "contracts/actors/claim_gc_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/ClaimLifecycleGC.tla",
+      "cfg_file": "verification/tla/generated/ClaimLifecycleGC.cfg",
+      "artifact_sha256": "7155c521faee8837412dc3762c98f6e6061d52069cbb4592150f0d9e76ddb6a9",
+      "distinct_states": 183080
+    },
     "Merge": {
       "kind": "single",
       "actors": [
@@ -41,7 +54,7 @@
       ],
       "tla_file": "verification/tla/generated/ProcessRegistry.tla",
       "cfg_file": "verification/tla/generated/ProcessRegistry.cfg",
-      "artifact_sha256": "2de41010039fa3885493236def45c5c93f3334e2022af44c441aa01488091939",
+      "artifact_sha256": "72f9dcc28e8b31a84b629c44cef6017c922d5f675e16fec52cada48e1855481b",
       "distinct_states": 85140
     },
     "Publication": {

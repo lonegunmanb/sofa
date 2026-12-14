@@ -176,6 +176,19 @@ func MapGet[K cmp.Ordered, V any](m map[K]V, key K) V {
 	return m[key]
 }
 
+// MapDelete returns a copy of m without key. The absent value is the TLA+ model's total-function
+// stand-in for "not present"; at runtime a deleted key reads back as the Go zero value and
+// never survives in the persisted projection.
+func MapDelete[K cmp.Ordered, V any](m map[K]V, key K, absent V) map[K]V {
+	_ = absent
+	out := maps.Clone(m)
+	if out == nil {
+		return nil
+	}
+	delete(out, key)
+	return out
+}
+
 // MapSet returns a copy of m with key bound to val.
 func MapSet[K cmp.Ordered, V any](m map[K]V, key K, val V) map[K]V {
 	out := maps.Clone(m)

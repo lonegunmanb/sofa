@@ -265,6 +265,7 @@ func (d *DefaultTaskDispatcher) DispatchAfterStep(ctx context.Context, req After
 			stepIndex:   req.StepIndex,
 			epoch:       req.Epoch,
 			req:         req.Req,
+			issuedAt:    d.opts.Clock(),
 			tolerations: slices.Clone(req.Tolerations),
 		})
 		notice.RunID = nonEmptyString(req.RunID, notice.RunID)
@@ -738,6 +739,7 @@ func claimAfterTaskSlot(
 		OwnerActorID:   runID,
 		RunID:          runID,
 		NodeAddr:       hostCanon,
+		IssuedAt:       act.issuedAt,
 		TaskKind:       taskKind,
 		Tolerations:    slices.Clone(act.tolerations),
 		NoQueue:        noQueue,
@@ -798,7 +800,10 @@ func pollTrapOnce(
 	if slots != nil {
 		// A probe claims with NoQueue: a saturated or fully tainted pool must never queue a stale
 		// claim nor open a drain reservation on behalf of a poll that will simply retry.
-		act := afterStepDispatch{tolerations: tolerations, req: daemon.ExecuteActionRequest{Sandbox: req.Sandbox}}
+		act := afterStepDispatch{
+			issuedAt: token, tolerations: tolerations,
+			req: daemon.ExecuteActionRequest{Sandbox: req.Sandbox},
+		}
 		claimResp, claimErr := claimAfterTaskSlot(ctx, slots, afterTrapLeaseKey(
 			req.RunID, req.HostNodeAddr, req.Epoch, req.StepIndex, token,
 		), registry.TaskKindTrapPoll, req.RunID, req.HostNodeAddr, act, true)

@@ -248,6 +248,18 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 		return nil, actorrt.ErrGuardRejected
 	}
 	ticketID := actorrt.SeqHead(nextCtrl.Queue)
+	sfDomIn1, sfCloneErr1 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr1 != nil {
+		a.turnMu.Unlock()
+		return nil, sfCloneErr1
+	}
+	sfDom1, _, sfErr1 := a.logic.BeginClaim(prevCtrl, sfDomIn1, req)
+	if sfErr1 != nil {
+		a.turnMu.Unlock()
+		return nil, sfErr1
+	}
+	nextDom = sfDom1
+	dirty = true
 	claimKey := actorrt.MapGet(nextCtrl.TicketClaims, ticketID)
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -285,17 +297,17 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 			sfBool5 = actorrt.SeqHead(nextCtrl.Queue) == ticketID
 		}
 		if sfBool5 {
-			sfDomIn1, sfCloneErr1 := actorrt.CloneDomain(nextDom)
-			if sfCloneErr1 != nil {
+			sfDomIn2, sfCloneErr2 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr2 != nil {
 				a.turnMu.Unlock()
-				return nil, sfCloneErr1
+				return nil, sfCloneErr2
 			}
-			sfDom1, _, sfErr1 := a.logic.PrepFault(prevCtrl, sfDomIn1, req)
-			if sfErr1 != nil {
+			sfDom2, _, sfErr2 := a.logic.PrepFault(prevCtrl, sfDomIn2, req)
+			if sfErr2 != nil {
 				a.turnMu.Unlock()
-				return nil, sfErr1
+				return nil, sfErr2
 			}
-			nextDom = sfDom1
+			nextDom = sfDom2
 			dirty = true
 			nextCtrl.Queue = actorrt.SeqTail(nextCtrl.Queue)
 			dirty = true
@@ -500,17 +512,17 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 			sfBool16 = actorrt.SeqHead(nextCtrl.Queue) == ticketID
 		}
 		if sfBool16 {
-			sfDomIn2, sfCloneErr2 := actorrt.CloneDomain(nextDom)
-			if sfCloneErr2 != nil {
+			sfDomIn3, sfCloneErr3 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr3 != nil {
 				a.turnMu.Unlock()
-				return nil, sfCloneErr2
+				return nil, sfCloneErr3
 			}
-			sfDom2, _, sfErr2 := a.logic.CommitClaimed(prevCtrl, sfDomIn2, req)
-			if sfErr2 != nil {
+			sfDom3, _, sfErr3 := a.logic.CommitClaimed(prevCtrl, sfDomIn3, req)
+			if sfErr3 != nil {
 				a.turnMu.Unlock()
-				return nil, sfErr2
+				return nil, sfErr3
 			}
-			nextDom = sfDom2
+			nextDom = sfDom3
 			dirty = true
 			nextCtrl.Queue = actorrt.SeqTail(nextCtrl.Queue)
 			dirty = true
@@ -797,17 +809,17 @@ func (a *MergeActor) runLaunchClaimedOnce(ctx context.Context, req LaunchClaimed
 	case MergeLaunchRejected:
 		nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, claimKey)
 		dirty = true
-		sfDomIn3, sfCloneErr3 := actorrt.CloneDomain(nextDom)
-		if sfCloneErr3 != nil {
+		sfDomIn4, sfCloneErr4 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr4 != nil {
 			a.turnMu.Unlock()
-			return nil, sfCloneErr3
+			return nil, sfCloneErr4
 		}
-		sfDom3, _, sfErr3 := a.logic.RequeueAfterLaunchReject(prevCtrl, sfDomIn3, req)
-		if sfErr3 != nil {
+		sfDom4, _, sfErr4 := a.logic.RequeueAfterLaunchReject(prevCtrl, sfDomIn4, req)
+		if sfErr4 != nil {
 			a.turnMu.Unlock()
-			return nil, sfErr3
+			return nil, sfErr4
 		}
-		nextDom = sfDom3
+		nextDom = sfDom4
 		dirty = true
 		sfBool6 := prevCtrl.InFlight == ticketID
 		if sfBool6 {
@@ -902,17 +914,17 @@ func (a *MergeActor) runLaunchClaimedOnce(ctx context.Context, req LaunchClaimed
 	case MergeLaunchNoDispatcher:
 		nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, claimKey)
 		dirty = true
-		sfDomIn4, sfCloneErr4 := actorrt.CloneDomain(nextDom)
-		if sfCloneErr4 != nil {
+		sfDomIn5, sfCloneErr5 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr5 != nil {
 			a.turnMu.Unlock()
-			return nil, sfCloneErr4
+			return nil, sfCloneErr5
 		}
-		sfDom4, _, sfErr4 := a.logic.FailDispatcherUnavailable(prevCtrl, sfDomIn4, req)
-		if sfErr4 != nil {
+		sfDom5, _, sfErr5 := a.logic.FailDispatcherUnavailable(prevCtrl, sfDomIn5, req)
+		if sfErr5 != nil {
 			a.turnMu.Unlock()
-			return nil, sfErr4
+			return nil, sfErr5
 		}
-		nextDom = sfDom4
+		nextDom = sfDom5
 		dirty = true
 		sfBool10 := prevCtrl.InFlight == ticketID
 		if sfBool10 {
@@ -1260,19 +1272,19 @@ func (a *MergeActor) AdmitTicket(ctx context.Context, req AdmitTicketRequest) (*
 		a.turnMu.Unlock()
 		return nil, actorrt.ErrGuardRejected
 	}
-	sfDomIn5, sfCloneErr5 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr5 != nil {
+	sfDomIn6, sfCloneErr6 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr6 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr5
+		return nil, sfCloneErr6
 	}
-	sfDom5, sfOut5, _, sfErr5 := a.logic.ClassifyEnqueue(prevCtrl, sfDomIn5, req)
-	if sfErr5 != nil {
+	sfDom6, sfOut6, _, sfErr6 := a.logic.ClassifyEnqueue(prevCtrl, sfDomIn6, req)
+	if sfErr6 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr5
+		return nil, sfErr6
 	}
-	nextDom = sfDom5
+	nextDom = sfDom6
 	dirty = true
-	outcome := sfOut5
+	outcome := sfOut6
 	switch outcome {
 	case MergeEnqueueAccepted:
 		if !(!(actorrt.SeqHas(nextCtrl.Queue, req.TicketID))) {
@@ -1386,19 +1398,19 @@ func (a *MergeActor) ReportOutcome(ctx context.Context, req ReportOutcomeRequest
 		a.turnMu.Unlock()
 		return nil, actorrt.ErrGuardRejected
 	}
-	sfDomIn6, sfCloneErr6 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr6 != nil {
+	sfDomIn7, sfCloneErr7 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr7 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr6
+		return nil, sfCloneErr7
 	}
-	sfDom6, sfOut6, _, sfErr6 := a.logic.ClassifyReport(prevCtrl, sfDomIn6, req)
-	if sfErr6 != nil {
+	sfDom7, sfOut7, _, sfErr7 := a.logic.ClassifyReport(prevCtrl, sfDomIn7, req)
+	if sfErr7 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr6
+		return nil, sfErr7
 	}
-	nextDom = sfDom6
+	nextDom = sfDom7
 	dirty = true
-	outcome := sfOut6
+	outcome := sfOut7
 	switch outcome {
 	case MergeReportSettled:
 		if prevCtrl.InFlight == req.TicketID {
@@ -1571,19 +1583,19 @@ func (a *MergeActor) CancelTicket(ctx context.Context, req CancelTicketRequest) 
 		a.turnMu.Unlock()
 		return nil, actorrt.ErrGuardRejected
 	}
-	sfDomIn7, sfCloneErr7 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr7 != nil {
+	sfDomIn8, sfCloneErr8 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr8 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr7
+		return nil, sfCloneErr8
 	}
-	sfDom7, sfOut7, _, sfErr7 := a.logic.ClassifyCancel(prevCtrl, sfDomIn7, req)
-	if sfErr7 != nil {
+	sfDom8, sfOut8, _, sfErr8 := a.logic.ClassifyCancel(prevCtrl, sfDomIn8, req)
+	if sfErr8 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr7
+		return nil, sfErr8
 	}
-	nextDom = sfDom7
+	nextDom = sfDom8
 	dirty = true
-	outcome := sfOut7
+	outcome := sfOut8
 	switch outcome {
 	case MergeCancelQueued:
 		if actorrt.SeqHas(nextCtrl.Queue, req.TicketID) {
@@ -1849,19 +1861,19 @@ func (a *MergeActor) WorkerDeadTicket(ctx context.Context, req WorkerDeadTicketR
 		a.turnMu.Unlock()
 		return nil, actorrt.ErrGuardRejected
 	}
-	sfDomIn8, sfCloneErr8 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr8 != nil {
+	sfDomIn9, sfCloneErr9 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr9 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr8
+		return nil, sfCloneErr9
 	}
-	sfDom8, sfOut8, _, sfErr8 := a.logic.ClassifyWorkerDead(prevCtrl, sfDomIn8, req)
-	if sfErr8 != nil {
+	sfDom9, sfOut9, _, sfErr9 := a.logic.ClassifyWorkerDead(prevCtrl, sfDomIn9, req)
+	if sfErr9 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr8
+		return nil, sfErr9
 	}
-	nextDom = sfDom8
+	nextDom = sfDom9
 	dirty = true
-	outcome := sfOut8
+	outcome := sfOut9
 	switch outcome {
 	case MergeWorkerDeadRequeued:
 		if prevCtrl.InFlight == req.TicketID {

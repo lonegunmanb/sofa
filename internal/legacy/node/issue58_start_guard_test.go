@@ -26,12 +26,14 @@ type guardState struct {
 	PausePending                bool                          `json:"pause_pending,omitempty"`
 	LeaseID                     string                        `json:"lease_id,omitempty"`
 	LeaseKey                    string                        `json:"lease_key,omitempty"`
+	ClaimSeq                    uint64                        `json:"claim_seq,omitempty"`
 	NextCheckpointSeq           uint64                        `json:"next_checkpoint_seq"`
 	NextTimelineSeq             uint64                        `json:"next_timeline_seq,omitempty"`
 	Checkpoints                 []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
 	PreviousBaselineCheckpoints []checkpoint.CheckpointRecord `json:"previous_baseline_checkpoints,omitempty"`
 	PendingArbitrationDirective *runnerDirective              `json:"pending_arbitration_directive,omitempty"`
 	PendingEventAcks            []node.NodeEventNotification  `json:"pending_event_acks,omitempty"`
+	PendingReleaseKeys          []string                      `json:"pending_release_keys,omitempty"`
 }
 
 // runnerDirective is a local copy of the persisted directive so the tests avoid importing the
@@ -157,6 +159,7 @@ func TestStartNodeExplicitRejectionKeepsEpochAndDoesNotAbort(t *testing.T) {
 
 	state := readGuardState(t, rig)
 	assert.Equal(t, uint64(1), state.CurrentEpoch, "explicit rejection must not fence the epoch")
+	assert.Equal(t, uint64(2), state.ClaimSeq, "the retry must advance to a fresh claim sequence")
 	assert.Equal(t, node.StatusQueuedSlot, state.Status)
 	assert.Empty(t, state.LeaseID)
 	assert.Empty(t, state.LeaseKey)
@@ -165,8 +168,17 @@ func TestStartNodeExplicitRejectionKeepsEpochAndDoesNotAbort(t *testing.T) {
 	require.Len(t, starts, 1)
 	assert.Empty(t, aborts, "an explicit rejection has no possibly-running daemon to abort")
 	require.Len(t, rig.slots.suspectCalls, 1)
-	assert.NotEmpty(t, snapshotReleaseCalls(rig))
+	releases := snapshotReleaseCalls(rig)
+	require.NotEmpty(t, releases)
+	assert.Equal(t, runID+"/"+nodeAddr+"/e1/c1", releases[len(releases)-1].LeaseKey,
+		"the retired acquisition must be closed through the ordinary release path")
 	assert.Contains(t, rig.reminders.registeredNames, node.DefaultSlotRetryReminderName)
+
+	rig.workers.startResult = nil
+	rig.actor.ReminderCall(node.DefaultSlotRetryReminderName, nil, "", "")
+	require.Len(t, rig.slots.claimCalls, 2)
+	assert.Equal(t, runID+"/"+nodeAddr+"/e1/c2", rig.slots.claimCalls[1].LeaseKey,
+		"the legitimate retry must use a new ClaimSeq on the same epoch")
 }
 
 func TestStartNodeUnknownOutcomeIncrementsEpochAbortsAndPreservesDirective(t *testing.T) {
@@ -213,6 +225,10 @@ func TestStartNodeUnknownOutcomeIncrementsEpochAbortsAndPreservesDirective(t *te
 	assert.Equal(t, claimAppID, aborts[0].AppID)
 	assert.Equal(t, uint64(1), aborts[0].Req.Epoch)
 	assert.Equal(t, claimLease, startsLeaseID(rig, 0))
+	releases := snapshotReleaseCalls(rig)
+	require.NotEmpty(t, releases)
+	assert.Equal(t, runID+"/"+nodeAddr+"/e1/c1", releases[len(releases)-1].LeaseKey,
+		"an unknown StartNode outcome must close the old acquisition")
 
 	assert.Contains(t, rig.reminders.registeredNames, node.DefaultSlotRetryReminderName)
 	assert.Equal(t, uint64(1), state.NextCheckpointSeq)

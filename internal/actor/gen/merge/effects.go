@@ -85,7 +85,21 @@ func (e *mergeEffects) ClaimSlot(claimKey string) (MergeClaimOutcome, error) {
 	if !ok {
 		return MergeClaimPrepFault, nil
 	}
+	// The domain ticket is the authoritative owner of the current acquisition
+	// key. A launch rejection retargets it at a fresh key before the sweep
+	// closes the old one, so the control projection's pinned key can be one
+	// attempt behind; claiming under the ticket's key keeps both in lockstep.
+	if current := strings.TrimSpace(ticket.ClaimKey); current != "" && current != noneValue {
+		key = current
+	}
 	candidate := ticket.Candidate
+	// Reuse the timestamp BeginClaim persisted before the first attempt for this
+	// acquisition key. The registry's deadline is immutable across retries, so a
+	// fresh clock reading here would launder a stale request into a new admission.
+	issuedAt := e.clock()
+	if ticket.ClaimIssuedAt != 0 {
+		issuedAt = time.Unix(0, ticket.ClaimIssuedAt).UTC()
+	}
 
 	resolvedEnv, secretKeys, prepErr := e.resolveCredentials(ctx, candidate)
 	if prepErr != nil {
@@ -114,6 +128,7 @@ func (e *mergeEffects) ClaimSlot(claimKey string) (MergeClaimOutcome, error) {
 		LeaseKey:           key,
 		OwnerActorType:     ActorType,
 		OwnerActorID:       e.actorID(),
+		IssuedAt:           issuedAt,
 		RequiredArch:       requiredArch,
 		RequireHostSandbox: requireHostSandbox,
 		RunID:              candidate.RunID,
@@ -158,6 +173,7 @@ func (e *mergeEffects) ReleaseClaim(claimKey string) (MergeReleaseOutcome, error
 		return MergeReleaseRetained, nil
 	}
 	ctx := e.ctx()
+	key = e.releaseKey(ctx, key)
 	var releaseErr error
 	for attempt := 0; attempt < releaseAttempts; attempt++ {
 		if _, releaseErr = slots.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseKey: key}); releaseErr == nil {
@@ -166,6 +182,91 @@ func (e *mergeEffects) ReleaseClaim(claimKey string) (MergeReleaseOutcome, error
 		}
 	}
 	return MergeReleaseRetained, nil
+}
+
+// releaseKey resolves the key a retained release must target. The control
+// pending-release set pins the key the turn saw, which is stale for a retried
+// acquisition; the staged grant and the domain ticket both carry the key the
+// registry actually handed out, so releasing that key can never strand a live
+// lease under the ticket's newer key.
+func (e *mergeEffects) releaseKey(ctx context.Context, pinned string) string {
+	ctrl, dom, err := e.actor.snapshot(ctx)
+	if err != nil {
+		return pinned
+	}
+	ticketID := ticketByClaimKey(ctrl, dom, pinned)
+	if ticketID == "" {
+		ticketID = ticketByReleaseKey(dom, pinned)
+	}
+	if ticketID == "" {
+		if key := historyReleaseKey(dom, pinned); key != "" {
+			return key
+		}
+		return pinned
+	}
+	if claim, ok := e.held.peekClaim(ticketID); ok {
+		if key := strings.TrimSpace(claim.leaseKey); key != "" && key != noneValue {
+			return key
+		}
+	}
+	if ticket, ok := dom.Ticket(ticketID); ok {
+		// Candidate.LeaseKey is the key the registry actually granted for the
+		// ticket's most recent attempt; ClaimKey is the next attempt after a
+		// rejection. Releasing the granted key first can never strand a lease
+		// behind a newer, never-granted acquisition key.
+		if key := strings.TrimSpace(ticket.Candidate.LeaseKey); key != "" && key != noneValue {
+			return key
+		}
+		if key := strings.TrimSpace(ticket.ClaimKey); key != "" && key != noneValue {
+			return key
+		}
+	}
+	if key := historyReleaseKey(dom, pinned); key != "" {
+		return key
+	}
+	return pinned
+}
+
+// historyReleaseKey resolves a stale control-projection key against the durable
+// terminal history. Settlement and cancellation drop the live ticket before the
+// sweep runs, but the history row keeps the exact LeaseKey the registry granted
+// - including a /retry chain - so the compensation releases the live lease
+// instead of acknowledging the already-closed base key.
+func historyReleaseKey(dom MergeDomain, pinned string) string {
+	pinned = strings.TrimSpace(pinned)
+	if pinned == "" || pinned == noneValue {
+		return ""
+	}
+	for i := len(dom.History) - 1; i >= 0; i-- {
+		key := strings.TrimSpace(dom.History[i].LeaseKey)
+		if key == "" || key == noneValue {
+			continue
+		}
+		if key == pinned || strings.HasPrefix(key, pinned+"/retry") {
+			return key
+		}
+	}
+	return ""
+}
+
+// ticketByReleaseKey finds the ticket whose current or last-granted claim key
+// still names a live lease. A retained release can outlive the attempt that
+// pinned it, so a stale key must resolve back to the ticket by its retry chain
+// instead of being released blindly.
+func ticketByReleaseKey(dom MergeDomain, key string) string {
+	for ticketID, ticket := range dom.Tickets {
+		if strings.TrimSpace(ticket.Candidate.LeaseKey) == key {
+			return ticketID
+		}
+		current := strings.TrimSpace(ticket.ClaimKey)
+		if current == key {
+			return ticketID
+		}
+		if current != "" && strings.HasPrefix(current, key+"/retry") {
+			return ticketID
+		}
+	}
+	return ""
 }
 
 // ReportSuspect marks the worker that owned a ticket's lease as suspect.

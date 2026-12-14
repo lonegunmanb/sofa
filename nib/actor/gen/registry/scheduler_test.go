@@ -100,6 +100,9 @@ func (r *schedulerRig) claim(t *testing.T, req registry.ClaimSlotReq) *registry.
 	t.Helper()
 	req.OwnerActorType = defaultString(req.OwnerActorType, registry.ActorType)
 	req.OwnerActorID = defaultString(req.OwnerActorID, "run-test::node.a")
+	if req.IssuedAt.IsZero() {
+		req.IssuedAt = r.clock.Now()
+	}
 	resp, err := r.actor.ClaimSlot(context.Background(), &req)
 	require.NoError(t, err)
 	require.NotNil(t, resp)
@@ -1199,8 +1202,9 @@ func TestSchedulerRetryCadenceRenewsReservationInsideTTL(t *testing.T) {
 	assert.Equal(t, requestedAt, snapshot.PendingQueue[0].RequestedAt, "a retry must preserve FIFO age")
 	assert.Equal(t, 3, snapshot.PendingQueue[0].Attempts)
 
-	// A retry past the pending TTL forfeits the claim: the queue entry is pruned, the reservation
-	// expires, and a newcomer takes the freed capacity.
+	// A caller that stops retrying no longer forfeits its claim: the drain reservation expires,
+	// a newcomer may take spare capacity, but the queued head keeps its FIFO position until it is
+	// granted or explicitly released.
 	rig.clock.Advance(delayedRetryGap() + 2*time.Second)
 	taker := rig.claim(t, registry.ClaimSlotReq{
 		LeaseKey:         "run-1/n2/e1",
@@ -1208,9 +1212,10 @@ func TestSchedulerRetryCadenceRenewsReservationInsideTTL(t *testing.T) {
 		MemoryBytes:      testGiB,
 		RequestedDevices: gpuRequest(1),
 	})
-	require.True(t, taker.Granted, "capacity released after the pending TTL must be usable: %+v", taker)
+	require.True(t, taker.Granted, "spare capacity must remain usable after the reservation expires: %+v", taker)
 	snapshot = rig.list(t)
-	assert.Empty(t, snapshot.PendingQueue, "a claim idle past the pending TTL must be pruned")
+	require.Len(t, snapshot.PendingQueue, 2, "queued claims keep their positions past the reservation TTL")
+	assert.Equal(t, headKey, snapshot.PendingQueue[0].LeaseKey)
 	assert.Nil(t, snapshot.ActiveDrain)
 
 	for _, leaseID := range append(activeLeaseIDs, taker.LeaseID) {
@@ -1288,7 +1293,7 @@ func TestSchedulerPruneOnlySweepAndRestoreArePersisted(t *testing.T) {
 	})
 }
 
-// TestSchedulerFunnelCountsFirstFailureOncePerWorker proves the six-dimension funnel is ordered and
+// TestSchedulerFunnelCountsFirstFailureOncePerWorker proves the eight-dimension funnel is ordered and
 // that each worker contributes exactly ONE counter — its earliest failing dimension — even when it
 // fails several. Separate single-worker fixtures cannot detect a reordered funnel or double counting.
 func TestSchedulerFunnelCountsFirstFailureOncePerWorker(t *testing.T) {
@@ -1417,7 +1422,7 @@ func TestSchedulerFunnelCountsFirstFailureOncePerWorker(t *testing.T) {
 		ActiveDrain:     1,
 	}, probe.Rejections, "each worker must count exactly once, in funnel order")
 	assert.Contains(t, probe.Reason,
-		"unhealthy_or_dead=1 host_disabled=1 tainted=0 constraint=1 cpu_memory=1 device=1 active_drain=1",
+		"unhealthy_or_dead=1 host_disabled=1 unsupported_executor=0 tainted=0 constraint=1 cpu_memory=1 device=1 active_drain=1",
 		"the funnel summary must report the ordered counters: %s", probe.Reason)
 }
 
