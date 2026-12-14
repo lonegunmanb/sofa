@@ -49,12 +49,26 @@ var codexAssetSHA256 = map[string]string{
 	"windows/arm64": "302ec93988aedd061cba8b73892ecc52da0d09e7b22d9baf53e1add293960157",
 }
 
+// codexCodeModeHostSHA256 pins the exact SHA-256 of the companion
+// codex-code-mode-host binary for defaultCodexCLIVersion. Models with
+// tool_mode="code_mode_only" (such as gpt-6.3-astra and gpt-6.2-sol) fail
+// closed in Codex 0.174+ unless bin/codex-code-mode-host sits beside bin/codex.
+var codexCodeModeHostSHA256 = map[string]string{
+	"linux/amd64":   "9cdd310f36f72e7cab61856a9e21820512235bd41923eab1f86cf73623d11e74",
+	"linux/arm64":   "3aa036ef5704bd69b6a879a2cd660269fb34419423773fbbe0fe491109b25198",
+	"darwin/amd64":  "782174065dfcc0f995354207a3c2f164071754d9550f2ff83277bd9a01c9d7d6",
+	"darwin/arm64":  "d4d09c74f279325169f886aff4d0e0640a2131ce23d6d473be8fc9ea5409f058",
+	"windows/amd64": "42c83202493cc4d909d5291254bf89b9b595e3ff4fefe7926eb9ee5e377ba76c",
+	"windows/arm64": "dccb24f84940099cce51ad1e05826c30fa683f42c064584594459615625df256",
+}
+
 func main() {
 	outDir := flag.String("out", "./dist", "output parent directory (creates <out>/sofa-harness-codex)")
 	arch := flag.String("arch", "amd64", "target GOARCH (amd64 or arm64)")
 	targetOS := flag.String("os", "linux", "target GOOS (linux, darwin or windows)")
 	cliVersion := flag.String("cli-version", "", "override the pinned codex CLI release tag (requires -cli-sha256)")
 	cliSHA256 := flag.String("cli-sha256", "", "SHA-256 of the archive for -cli-version (required with -cli-version)")
+	codeModeHostSHA256 := flag.String("code-mode-host-sha256", "", "optional SHA-256 of codex-code-mode-host archive when overriding -cli-version")
 	codexBin := flag.String("codexbin", "", "path to a prebuilt codex binary copied into bin/codex (skips download)")
 	codexSrc := flag.String("codexsrc", "", "path to a Go package cross-compiled into bin/codex (skips download)")
 	flag.Parse()
@@ -74,6 +88,7 @@ func main() {
 	}
 	version := strings.TrimSpace(*cliVersion)
 	sum := strings.TrimSpace(*cliSHA256)
+	hostSum := strings.TrimSpace(*codeModeHostSHA256)
 	if version != "" && sum == "" {
 		fatalf("-cli-version %q requires an explicit -cli-sha256", version)
 	}
@@ -87,7 +102,7 @@ func main() {
 		return
 	}
 
-	if err := buildPinnedBundle(bundleRoot, *targetOS, *arch, version, sum); err != nil {
+	if err := buildPinnedBundle(bundleRoot, *targetOS, *arch, version, sum, hostSum); err != nil {
 		fatalf("%v", err)
 	}
 	fmt.Printf("Built self-contained pinned %s bundle at %s\n", *targetOS, bundleRoot)
@@ -107,6 +122,15 @@ func embeddedCLIName(targetOS string) string {
 		return "codex.exe"
 	}
 	return "codex"
+}
+
+// embeddedCodeModeHostName returns the bundled codex-code-mode-host binary name
+// for targetOS.
+func embeddedCodeModeHostName(targetOS string) string {
+	if targetOS == "windows" {
+		return "codex-code-mode-host.exe"
+	}
+	return "codex-code-mode-host"
 }
 
 func buildOverrideBundle(bundleRoot, targetOS, arch, codexBin, codexSrc string) error {
@@ -133,18 +157,14 @@ func buildOverrideBundle(bundleRoot, targetOS, arch, codexBin, codexSrc string) 
 	return nil
 }
 
-func buildPinnedBundle(bundleRoot, targetOS, arch, version, expectedSHA string) error {
+func buildPinnedBundle(bundleRoot, targetOS, arch, version, expectedSHA, expectedHostSHA string) error {
 	if version == "" {
 		version = defaultCodexCLIVersion
 		expectedSHA = codexAssetSHA256[targetOS+"/"+arch]
+		expectedHostSHA = codexCodeModeHostSHA256[targetOS+"/"+arch]
 	}
 	if expectedSHA == "" {
 		return fmt.Errorf("no pinned SHA-256 for %s/%s: pass -codexbin or -codexsrc for an offline build", targetOS, arch)
-	}
-
-	archive, err := codexAssetURL(targetOS, arch, version)
-	if err != nil {
-		return err
 	}
 
 	tmpDir, err := os.MkdirTemp("", "sofa-codex-bundler-*")
@@ -153,18 +173,20 @@ func buildPinnedBundle(bundleRoot, targetOS, arch, version, expectedSHA string) 
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
-	archivePath := filepath.Join(tmpDir, path.Base(archive))
-	if err := downloadVerified(archive, archivePath, expectedSHA); err != nil {
-		return err
-	}
-
 	binDir := filepath.Join(bundleRoot, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		return fmt.Errorf("create bundle directory %q: %w", binDir, err)
 	}
+
 	codexDest := filepath.Join(binDir, embeddedCLIName(targetOS))
-	if err := extractCodexBinary(archivePath, codexDest, targetOS, arch); err != nil {
+	if err := downloadAndExtractAsset(tmpDir, "codex", targetOS, arch, version, expectedSHA, codexDest); err != nil {
 		return err
+	}
+	if expectedHostSHA != "" {
+		hostDest := filepath.Join(binDir, embeddedCodeModeHostName(targetOS))
+		if err := downloadAndExtractAsset(tmpDir, "codex-code-mode-host", targetOS, arch, version, expectedHostSHA, hostDest); err != nil {
+			return err
+		}
 	}
 
 	pluginDest := filepath.Join(bundleRoot, bundleEntryName(targetOS))
@@ -174,9 +196,22 @@ func buildPinnedBundle(bundleRoot, targetOS, arch, version, expectedSHA string) 
 	return nil
 }
 
-// codexAssetURL maps a target to the official release asset name. Linux uses the
-// musl build so one archive runs on both Alpine and glibc distributions.
-func codexAssetURL(targetOS, arch, version string) (string, error) {
+func downloadAndExtractAsset(tmpDir, prefix, targetOS, arch, version, expectedSHA, dest string) error {
+	archive, err := codexReleaseAssetURL(prefix, targetOS, arch, version)
+	if err != nil {
+		return err
+	}
+	archivePath := filepath.Join(tmpDir, path.Base(archive))
+	if err := downloadVerified(archive, archivePath, expectedSHA); err != nil {
+		return err
+	}
+	return extractCodexBinary(archivePath, dest, targetOS, arch)
+}
+
+// codexReleaseAssetURL maps a release binary prefix and target to the official
+// release asset URL. Linux uses the musl build so one archive runs on both
+// Alpine and glibc distributions.
+func codexReleaseAssetURL(prefix, targetOS, arch, version string) (string, error) {
 	triple := map[string]string{
 		"linux/amd64":   "x86_64-unknown-linux-musl",
 		"linux/arm64":   "aarch64-unknown-linux-musl",
@@ -192,7 +227,7 @@ func codexAssetURL(targetOS, arch, version string) (string, error) {
 	if targetOS == "windows" {
 		ext = ".zip"
 	}
-	asset := "codex-" + triple + ext
+	asset := prefix + "-" + triple + ext
 	return "https://github.com/openai/codex/releases/download/" + version + "/" + asset, nil
 }
 

@@ -341,14 +341,9 @@ func TestWebSearchOptionRenderAndOverrides(t *testing.T) {
 	}
 	if body := cfg.render(); !strings.Contains(body, `web_search = "disabled"`) {
 		t.Fatalf("render() missing web_search = \"disabled\":\n%s", body)
-	} else if !strings.Contains(body, "code_mode = false") {
-		t.Fatalf("render() missing code_mode = false:\n%s", body)
 	}
 	joined := strings.Join(cfg.overrideArgs(nil), " ")
 	if !strings.Contains(joined, `web_search="disabled"`) {
 		t.Fatalf("overrideArgs() missing web_search=\"disabled\": %s", joined)
-	}
-	if !strings.Contains(joined, "features.code_mode=false") {
-		t.Fatalf("overrideArgs() missing features.code_mode=false: %s", joined)
 	}
 }
