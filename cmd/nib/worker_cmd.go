@@ -21,6 +21,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
+	checkpointfailover "github.com/lonegunmanb/sofa/nib/examples/checkpoint_failover"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/sysinfo"
@@ -321,10 +322,14 @@ func runExternalWorker(ctx context.Context, cmd *cobra.Command, cfg workerConfig
 }
 
 func newTaskWorker(cfg workerConfig, prep *workerPrepared, provider worker.DaprClientProvider) (*worker.TaskWorker, error) {
+	executors, err := buildWorkerExecutors()
+	if err != nil {
+		return nil, err
+	}
 	return worker.NewTaskWorker(worker.Options{
 		ProcessID:         prep.processID,
 		AppID:             prep.appID,
-		Executors:         executor.NewBuiltinExecutor(),
+		Executors:         executors,
 		Capacity:          prep.capacity,
 		Taints:            append([]string(nil), prep.taints...),
 		HeartbeatInterval: cfg.heartbeatInterval,
@@ -332,6 +337,14 @@ func newTaskWorker(cfg workerConfig, prep *workerPrepared, provider worker.DaprC
 		Tasks:             worker.DaprTaskClient{ClientProvider: provider},
 		BlobStore:         prep.blobStore,
 	})
+}
+
+func buildWorkerExecutors() (*executor.BuiltinExecutor, error) {
+	executors := executor.NewBuiltinExecutor()
+	if err := executors.Register(checkpointfailover.DemoExecutorName, checkpointfailover.NewDemoExecutor()); err != nil {
+		return nil, fmt.Errorf("register %s executor: %w", checkpointfailover.DemoExecutorName, err)
+	}
+	return executors, nil
 }
 
 func startWorkerCallback(ctx context.Context, listen string, w *worker.TaskWorker, appToken string) (common.Service, <-chan error, error) {

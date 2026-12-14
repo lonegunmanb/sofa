@@ -121,6 +121,20 @@
         "github.com/lonegunmanb/sofa/nib/sched"
       ]
     },
+    "github.com/lonegunmanb/sofa/nib/examples/checkpoint_failover": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/worker/executor"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/examples/checkpoint_failover/cmd/client": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actor/task",
+        "github.com/lonegunmanb/sofa/nib/client",
+        "github.com/lonegunmanb/sofa/nib/examples/checkpoint_failover",
+        "github.com/lonegunmanb/sofa/nib/model"
+      ]
+    },
     "github.com/lonegunmanb/sofa/nib/harness": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/harness/spec"
