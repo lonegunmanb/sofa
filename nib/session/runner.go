@@ -1055,6 +1055,9 @@ func nextTurnPromptAfterResult(
 	if pseudoTrigger != pseudoToolCallNone && acc.BusinessToolCalls == 0 && acc.CheckpointCalls == 0 {
 		nextPrompt = pseudoToolCallNudgePrompt(pseudoTrigger, p.NativeTerminalTool)
 	}
+	if len(acc.DeferredInterjections) > 0 {
+		nextPrompt = mergePreTurnInterjections(nextPrompt, acc.DeferredInterjections, p.Gates.MustPauseForHuman(), p.IsQC)
+	}
 	return nextPrompt, attempts, nil
 }
 

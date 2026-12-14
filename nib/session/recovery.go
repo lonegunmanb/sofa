@@ -12,6 +12,8 @@ import (
 const (
 	maxAutomaticSessionResetsPerEpoch = 2
 	sessionRecoveryHandoffNote        = "## Corrupted Session Handoff\n\nThe previous session was closed because its conversation history was rejected as corrupted. workspace edits from prior turns remain on disk. Inspect the current workspace before continuing; the previous conversation history is not available in this fresh session."
+	orphanedToolCallPattern           = "no tool output found for tool call"
+	orphanedFunctionCallPattern       = "no tool output found for function call"
 )
 
 var corruptedHistorySubstrings = []string{
@@ -21,6 +23,8 @@ var corruptedHistorySubstrings = []string{
 	"unexpected tool_use_id found in tool_result",
 	"assistant message with 'tool_calls' must be followed by tool messages",
 	"tool_use ids were found without tool_result",
+	orphanedToolCallPattern,
+	orphanedFunctionCallPattern,
 }
 
 // isCorruptedSessionHistoryError recognizes only the provider-history corruption messages that a
@@ -37,6 +41,9 @@ func isCorruptedSessionHistoryError(err error) bool {
 }
 
 func isCorruptedHistoryStatus(err *runtime.HarnessError) bool {
+	if isPermanentRecoveryCategory(err.Category) {
+		return false
+	}
 	if err.HTTPStatusCode == 400 {
 		return true
 	}
@@ -44,6 +51,33 @@ func isCorruptedHistoryStatus(err *runtime.HarnessError) bool {
 		return false
 	}
 	return err.Category == runtime.ErrorCategoryInternal || err.Category == runtime.ErrorCategoryUnspecified
+}
+
+func isPermanentRecoveryCategory(category runtime.ErrorCategory) bool {
+	switch category {
+	case runtime.ErrorCategoryAuthentication,
+		runtime.ErrorCategoryAuthorization,
+		runtime.ErrorCategoryQuota,
+		runtime.ErrorCategoryContextLimit,
+		runtime.ErrorCategoryUnsupportedCapability:
+		return true
+	default:
+		return false
+	}
+}
+
+func isOrphanedToolOutputMessage(message string) bool {
+	lower := strings.ToLower(message)
+	return strings.Contains(lower, orphanedToolCallPattern) ||
+		strings.Contains(lower, orphanedFunctionCallPattern)
+}
+
+func isOrphanedToolOutputError(err error) bool {
+	var harnessErr *runtime.HarnessError
+	if !errors.As(err, &harnessErr) || harnessErr == nil {
+		return false
+	}
+	return isOrphanedToolOutputMessage(harnessErr.Message)
 }
 
 func isCorruptedHistoryMessage(message string) bool {
@@ -104,7 +138,7 @@ func (r *sessionRecovery) recover(
 	if !isCorruptedSessionHistoryError(cause) {
 		return nil, false, nil
 	}
-	if completedTurns == 0 && !r.resumed {
+	if completedTurns == 0 && !r.resumed && !isOrphanedToolOutputError(cause) {
 		return nil, false, nil
 	}
 	if r.resets >= maxAutomaticSessionResetsPerEpoch {
@@ -129,16 +163,24 @@ func (r *sessionRecovery) recover(
 	if err != nil {
 		return nil, true, fmt.Errorf("open fresh session after corrupted history: %w", err)
 	}
+	if r.gates != nil {
+		r.gates.MarkRecoveryInterjectionsDelivered()
+	}
 	notifySessionOpened(ctx, r.opener, r.onSessionOpened, fresh.ID())
 	return fresh, true, nil
 }
 
 func (r *sessionRecovery) recoveryPrompt() string {
-	parts := make([]string, 0, 2)
+	parts := make([]string, 0, 3)
 	if diary := r.latestDiarySummary(); diary != "" {
 		parts = append(parts, diary)
 	}
 	parts = append(parts, sessionRecoveryHandoffNote)
+	if r.gates != nil {
+		if pending := r.gates.PendingTurnInterjections(); len(pending) > 0 {
+			parts = append(parts, "## Pending Interjections From Interrupted Turn\n\n"+formatInterjectionsContext(pending))
+		}
+	}
 	return strings.Join(parts, "\n\n")
 }
 

@@ -33,6 +33,9 @@ const (
 	pendingPostTimeout = 30 * time.Second
 	// eventBuffer bounds the per-turn notification queue.
 	eventBuffer = 8192
+	// turnInterruptSettleTimeout bounds how long a cancelled turn waits for the
+	// matching turn/completed before the next turn may start on the same thread.
+	turnInterruptSettleTimeout = 2 * time.Second
 )
 
 // Option customizes a Server for tests.
@@ -561,12 +564,15 @@ type session struct {
 	// pendingSystemPrompt is prepended to the first turn input of a native fork.
 	pendingSystemPrompt string
 
-	sendMu  sync.Mutex
-	stream  harnessv1.AgentHarness_RunTurnServer
-	router  *turnRouter
-	turnID  string
-	turnCtx context.Context
-	seq     int64
+	sendMu sync.Mutex
+	stream harnessv1.AgentHarness_RunTurnServer
+	router *turnRouter
+	turnID string
+	// codexTurnID is the app-server turn id returned by turn/start, distinct
+	// from the host turn id in turnID. It fences stale turn/completed events.
+	codexTurnID string
+	turnCtx     context.Context
+	seq         int64
 
 	notes    chan appserver.Notification
 	turnDone chan appserver.TurnCompleted
@@ -605,7 +611,9 @@ func (s *session) beginTurn(stream harnessv1.AgentHarness_RunTurnServer, router 
 	s.turnCtx = stream.Context()
 	s.mu().Unlock()
 	s.notes = make(chan appserver.Notification, eventBuffer)
-	s.turnDone = make(chan appserver.TurnCompleted, 1)
+	// Leave headroom for stale turn/completed notifications that arrive before
+	// turn/start returns the active app-server turn id.
+	s.turnDone = make(chan appserver.TurnCompleted, 8)
 	s.turnErrs = make(chan appserver.ErrorNotification, 8)
 	s.eventsMu.Lock()
 	s.finalText.Reset()
@@ -615,6 +623,7 @@ func (s *session) beginTurn(stream harnessv1.AgentHarness_RunTurnServer, router 
 	s.mu().Lock()
 	s.router = router
 	s.turnID = turnID
+	s.codexTurnID = ""
 	s.hookPosted = map[string]bool{}
 	s.hookDeclined = map[string]bool{}
 	s.approvedTools = map[string]string{}
@@ -633,6 +642,7 @@ func (s *session) endTurn() {
 	s.mu().Lock()
 	s.router = nil
 	s.turnID = ""
+	s.codexTurnID = ""
 	s.turnCtx = nil
 	s.mu().Unlock()
 }
@@ -682,6 +692,9 @@ func (s *session) onNotification(method string, params json.RawMessage) {
 	case "turn/completed":
 		var payload appserver.TurnCompleted
 		if err := json.Unmarshal(params, &payload); err != nil {
+			return
+		}
+		if !s.acceptsTurnCompletion(payload.Turn.ID) {
 			return
 		}
 		select {
@@ -755,17 +768,24 @@ func (s *session) runTurn(ctx context.Context, start *harnessv1.StartTurnRequest
 		result.Error = classifyCodexError(err)
 		return result
 	}
+	codexTurnID := strings.TrimSpace(started.Turn.ID)
+	s.mu().Lock()
+	s.codexTurnID = codexTurnID
+	s.mu().Unlock()
 
 	for {
 		select {
 		case <-ctx.Done():
-			_ = s.interrupt(context.Background())
-			result.Error = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 499, "turn cancelled")
 			result.FinalContent = s.collected()
+			s.settleInterruptedTurn(codexTurnID)
+			result.Error = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 499, "turn cancelled")
 			return result
 		case note := <-s.notes:
 			s.handleNotification(note)
 		case completed := <-s.turnDone:
+			if !turnCompletionMatches(codexTurnID, completed.Turn.ID) {
+				continue
+			}
 			// Notifications are queued strictly before turn/completed, so drain
 			// the remainder to keep every delta in the streamed transcript.
 			s.drainNotes()
@@ -777,6 +797,44 @@ func (s *session) runTurn(ctx context.Context, start *harnessv1.StartTurnRequest
 					e.Text = truncate(failure.Error.Message, 2000)
 				})
 			}
+		}
+	}
+}
+
+// acceptsTurnCompletion fences stale turn/completed notifications by the active
+// app-server turn id. A missing turn id remains accepted for compatibility.
+func (s *session) acceptsTurnCompletion(completedTurnID string) bool {
+	s.mu().Lock()
+	activeTurnID := s.codexTurnID
+	s.mu().Unlock()
+	return turnCompletionMatches(activeTurnID, completedTurnID)
+}
+
+func turnCompletionMatches(activeTurnID, completedTurnID string) bool {
+	activeTurnID = strings.TrimSpace(activeTurnID)
+	completedTurnID = strings.TrimSpace(completedTurnID)
+	if activeTurnID == "" || completedTurnID == "" {
+		return true
+	}
+	return activeTurnID == completedTurnID
+}
+
+// settleInterruptedTurn sends turn/interrupt and waits briefly for the matching
+// turn/completed so the cancelled turn cannot race the next turn on this thread.
+func (s *session) settleInterruptedTurn(activeTurnID string) {
+	settleCtx, cancel := context.WithTimeout(context.Background(), turnInterruptSettleTimeout)
+	defer cancel()
+	_ = s.interrupt(settleCtx)
+	for {
+		select {
+		case <-settleCtx.Done():
+			return
+		case completed := <-s.turnDone:
+			if turnCompletionMatches(activeTurnID, completed.Turn.ID) {
+				return
+			}
+		case <-s.notes:
+		case <-s.turnErrs:
 		}
 	}
 }
