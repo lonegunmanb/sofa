@@ -215,3 +215,148 @@ func TestProductionController_RestartConfirmsPublishedV2Once(t *testing.T) {
 	assert.Equal(t, uint64(1), state.DownstreamReleaseCount, "duplicate retries must not release downstream twice")
 	assert.True(t, strings.EqualFold(shaV2, resumed.ConfirmedSHA))
 }
+
+const (
+	shaV3  = "3333333333333333333333333333333333333333"
+	shaV4  = "4444444444444444444444444444444444444444"
+	shaV5  = "5555555555555555555555555555555555555555"
+	shaV10 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+)
+
+func publicationStateFor(t *testing.T, sm *actorrt.MemStateManager) *publication.PublicationStateResponse {
+	t.Helper()
+	a := publication.NewPublicationActor(publication.Options{})
+	a.SetStateManager(publication.ScopedStateManager(sm, "publication:worker.w1"))
+	state, err := a.GetPublicationState(context.Background(), publication.PublicationGetStateRequest{})
+	require.NoError(t, err)
+	return state
+}
+
+func expectedModelVersion(epoch uint64) string {
+	if epoch%2 == 1 {
+		return "v1"
+	}
+	return "v2"
+}
+
+func ensurePublished(t *testing.T, ctrl *publication.Controller, g *controllableGit, epoch uint64, sha string) publication.Result {
+	t.Helper()
+	cand := candidate(epoch, sha)
+	g.setTip(cand.RepoURL, cand.WorkBranch, sha)
+	res, err := ctrl.Ensure(context.Background(), cand)
+	require.NoError(t, err, "epoch %d must publish successfully", epoch)
+	require.False(t, errors.Is(err, publication.ErrUnsupportedEpoch))
+	require.True(t, res.Confirmed, "epoch %d must confirm", epoch)
+	require.Equal(t, sha, res.ConfirmedSHA)
+	require.True(t, res.MergeReleased, "epoch %d must release Merge", epoch)
+	require.True(t, res.DownstreamReleased, "epoch %d must release downstream", epoch)
+	return res
+}
+
+func TestProductionController_PublishesAtMonotonicEpochsBeyondModelBound(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	sm := actorrt.NewMemStateManager()
+	g := newControllableGit()
+	ctrl := newProductionController(t, sm, g)
+
+	for _, tc := range []struct {
+		epoch uint64
+		sha   string
+	}{
+		{epoch: 3, sha: shaV3},
+		{epoch: 4, sha: shaV4},
+		{epoch: 5, sha: shaV5},
+		{epoch: 10, sha: shaV10},
+	} {
+		ensurePublished(t, ctrl, g, tc.epoch, tc.sha)
+		state := publicationStateFor(t, sm)
+		assert.Equal(t, expectedModelVersion(tc.epoch), state.ConfirmedVersion,
+			"epoch %d must use the matching finite model slot", tc.epoch)
+		assert.Equal(t, uint64(1), state.MergeReleaseCount,
+			"each fresh generation must release Merge exactly once")
+		assert.Equal(t, uint64(1), state.DownstreamReleaseCount,
+			"each fresh generation must release downstream exactly once")
+	}
+
+	tip, _, err := g.BranchContainsSHA(ctx, candidate(1, shaV10).RepoURL,
+		candidate(1, shaV10).WorkBranch, shaV10, git.AuthConfig{})
+	require.NoError(t, err)
+	assert.Equal(t, shaV10, tip, "the shared branch must stay on the newest confirmed epoch")
+}
+
+func TestProductionController_RejectsStaleEpochAfterNewerPublication(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	sm := actorrt.NewMemStateManager()
+	g := newControllableGit()
+	ctrl := newProductionController(t, sm, g)
+
+	ensurePublished(t, ctrl, g, 3, shaV3)
+	ensurePublished(t, ctrl, g, 5, shaV5)
+
+	for _, staleEpoch := range []uint64{2, 3, 4} {
+		res, err := ctrl.Ensure(ctx, candidate(staleEpoch, shaV3))
+		require.Error(t, err, "epoch %d is older than the current epoch 5", staleEpoch)
+		assert.True(t, errors.Is(err, publication.ErrStaleCandidate))
+		assert.True(t, res.Stale)
+		assert.False(t, res.Confirmed)
+		assert.False(t, res.MergeReleased)
+		assert.False(t, res.DownstreamReleased)
+	}
+
+	state := publicationStateFor(t, sm)
+	assert.Equal(t, "v1", state.ConfirmedVersion, "the newer epoch 5 generation must stay confirmed")
+	assert.Equal(t, uint64(1), state.MergeReleaseCount)
+	assert.Equal(t, uint64(1), state.DownstreamReleaseCount)
+
+	tip, _, err := g.BranchContainsSHA(ctx, candidate(1, shaV5).RepoURL,
+		candidate(1, shaV5).WorkBranch, shaV5, git.AuthConfig{})
+	require.NoError(t, err)
+	assert.Equal(t, shaV5, tip, "a stale epoch must never rewind the confirmed branch tip")
+}
+
+func TestProductionController_IdempotentRetryAtEpochThree(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	sm := actorrt.NewMemStateManager()
+	g := newControllableGit()
+	ctrl := newProductionController(t, sm, g)
+
+	first := ensurePublished(t, ctrl, g, 3, shaV3)
+	for attempt := 0; attempt < 3; attempt++ {
+		again, err := ctrl.Ensure(ctx, candidate(3, shaV3))
+		require.NoError(t, err)
+		require.True(t, again.Confirmed)
+		assert.Equal(t, first.ConfirmedSHA, again.ConfirmedSHA)
+		assert.True(t, again.MergeReleased)
+		assert.True(t, again.DownstreamReleased)
+	}
+
+	restarted := newProductionController(t, sm, g)
+	resumed, err := restarted.Ensure(ctx, candidate(3, shaV3))
+	require.NoError(t, err, "a restart must resume epoch 3 without re-admitting a new generation")
+	require.True(t, resumed.Confirmed)
+	assert.Equal(t, shaV3, resumed.ConfirmedSHA)
+
+	state := publicationStateFor(t, sm)
+	assert.Equal(t, "v1", state.ConfirmedVersion)
+	assert.Equal(t, uint64(1), state.MergeReleaseCount, "idempotent retries must not double-release Merge")
+	assert.Equal(t, uint64(1), state.DownstreamReleaseCount, "idempotent retries must not double-release downstream")
+}
+
+func TestProductionController_SameEpochDifferentSHAIsStale(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	sm := actorrt.NewMemStateManager()
+	g := newControllableGit()
+	ctrl := newProductionController(t, sm, g)
+
+	ensurePublished(t, ctrl, g, 3, shaV3)
+
+	res, err := ctrl.Ensure(ctx, candidate(3, shaV4))
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, publication.ErrStaleCandidate))
+	assert.True(t, res.Stale)
+	assert.False(t, res.Confirmed)
+}
