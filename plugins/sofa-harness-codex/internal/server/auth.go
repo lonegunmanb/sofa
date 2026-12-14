@@ -43,6 +43,7 @@ type sessionOptions struct {
 	WireAPI        string `json:"wire_api"`
 	ModelCatalog   string `json:"model_catalog_url"`
 	NetworkAccess  *bool  `json:"network_access"`
+	WebSearch      string `json:"web_search"`
 }
 
 // parseOptions decodes and validates harness_options_json.
@@ -75,6 +76,12 @@ func parseOptions(raw []byte) (sessionOptions, *harnessv1.ErrorDetail) {
 		out.AuthMode = strings.ToLower(strings.TrimSpace(out.AuthMode))
 	default:
 		return out, invalidArgument("harness option auth_mode %q must be one of auto, host, provider", out.AuthMode)
+	}
+	switch ws := strings.ToLower(strings.TrimSpace(out.WebSearch)); ws {
+	case "", "disabled", "cached", "live":
+		out.WebSearch = ws
+	default:
+		return out, invalidArgument("harness option web_search %q must be one of disabled, cached, live", out.WebSearch)
 	}
 	return out, nil
 }

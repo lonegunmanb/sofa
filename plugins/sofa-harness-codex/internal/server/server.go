@@ -299,6 +299,7 @@ func (s *Server) startSessionClient(ctx context.Context, req *harnessv1.OpenSess
 		ProviderName:   st.auth.ProviderName,
 		Model:          req.GetModel(),
 		SandboxMode:    st.sandboxMode,
+		WebSearch:      st.opts.WebSearch,
 		TrustedProject: st.cwd,
 		MCPServers:     req.GetMcpServers(),
 	}

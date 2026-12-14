@@ -319,3 +319,31 @@ func TestHostCredentialEnvFlagsEveryDualPathKey(t *testing.T) {
 		t.Fatalf("found = %v, want none", got)
 	}
 }
+
+func TestWebSearchOptionRenderAndOverrides(t *testing.T) {
+	t.Parallel()
+	opts, errDetail := parseOptions([]byte(`{"auth_mode":"provider","web_search":"disabled"}`))
+	if errDetail != nil {
+		t.Fatalf("parseOptions valid web_search: %+v", errDetail)
+	}
+	if opts.WebSearch != "disabled" {
+		t.Fatalf("opts.WebSearch = %q, want disabled", opts.WebSearch)
+	}
+	if _, bad := parseOptions([]byte(`{"web_search":"bogus"}`)); bad == nil {
+		t.Fatalf("parseOptions accepted invalid web_search")
+	}
+
+	cfg := codexConfig{
+		Executable: "/opt/plugin",
+		SocketPath: "/run/c.sock",
+		Model:      "deepseek-v4.1-flash-1214",
+		WebSearch:  opts.WebSearch,
+	}
+	if body := cfg.render(); !strings.Contains(body, `web_search = "disabled"`) {
+		t.Fatalf("render() missing web_search = \"disabled\":\n%s", body)
+	}
+	joined := strings.Join(cfg.overrideArgs(nil), " ")
+	if !strings.Contains(joined, `web_search="disabled"`) {
+		t.Fatalf("overrideArgs() missing web_search=\"disabled\": %s", joined)
+	}
+}

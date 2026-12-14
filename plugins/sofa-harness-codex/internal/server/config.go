@@ -29,6 +29,8 @@ type codexConfig struct {
 	Model string
 	// SandboxMode is the codex sandbox_mode for the session.
 	SandboxMode string
+	// WebSearch optionally overrides codex's web_search mode ("disabled", "cached", "live").
+	WebSearch string
 	// TrustedProject marks the session working directory as trusted so codex
 	// never blocks on an interactive trust prompt.
 	TrustedProject string
@@ -113,6 +115,11 @@ func (c codexConfig) writeScalarConfig(b *strings.Builder) {
 	if c.SandboxMode != "" {
 		b.WriteString("sandbox_mode = ")
 		b.WriteString(tomlString(c.SandboxMode))
+		b.WriteString("\n")
+	}
+	if c.WebSearch != "" {
+		b.WriteString("web_search = ")
+		b.WriteString(tomlString(c.WebSearch))
 		b.WriteString("\n")
 	}
 }
@@ -341,6 +348,9 @@ func (c codexConfig) overrideArgs(rogueNames []string) []string {
 	}
 	if c.SandboxMode != "" {
 		override("sandbox_mode", tomlString(c.SandboxMode))
+	}
+	if c.WebSearch != "" {
+		override("web_search", tomlString(c.WebSearch))
 	}
 	override("approval_policy", `"never"`)
 	override("hide_agent_reasoning", "false")
