@@ -70,6 +70,9 @@ func classifyCodexError(err error) *harnessv1.ErrorDetail {
 // classifyMessage inspects a provider error message and HTTP status.
 func classifyMessage(message string, code int64) *harnessv1.ErrorDetail {
 	lower := strings.ToLower(message)
+	if isOrphanedToolOutputMessage(lower) {
+		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 400, "%s", truncate(message, 2000))
+	}
 	status := int32(0)
 	switch {
 	case strings.Contains(lower, "401"), strings.Contains(lower, "unauthorized"), strings.Contains(lower, "invalid api key"),
@@ -98,6 +101,16 @@ func classifyMessage(message string, code int64) *harnessv1.ErrorDetail {
 		status = int32(code)
 	}
 	return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, status, "%s", truncate(message, 2000))
+}
+
+// isOrphanedToolOutputMessage recognizes the Responses API rejecting a thread
+// whose provider history contains a function call without a matching output.
+// A fresh thread can repair this specific corruption, so it must classify as
+// HTTP 400 INTERNAL before generic numeric status heuristics can claim digits
+// embedded in the tool-call id as auth or transient failures.
+func isOrphanedToolOutputMessage(lowerMessage string) bool {
+	return strings.Contains(lowerMessage, "no tool output found for tool call") ||
+		strings.Contains(lowerMessage, "no tool output found for function call")
 }
 
 // truncate bounds an error message so a huge provider response body cannot

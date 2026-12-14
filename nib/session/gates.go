@@ -60,6 +60,9 @@ type TurnAccounting struct {
 	BusinessToolCalls int
 	CheckpointCalls   int
 	RejectedHandoffs  int
+	// DeferredInterjections were drained while another non-host tool was in
+	// flight and must be delivered at the next safe prompt boundary.
+	DeferredInterjections []HumanInterjection
 }
 
 // GateControllerConfig configures a GateController for a Work or QC session.
@@ -134,6 +137,11 @@ type GateController struct {
 
 	inFlightNonHost map[string]nonHostReservation
 	anonByTool      map[string]int
+	// pendingTurnInterjections holds every mid-turn interjection for fresh-session
+	// recovery context. deferredInterjections is the subset withheld from hook
+	// AdditionalContext and delivered in the next turn prompt.
+	pendingTurnInterjections []HumanInterjection
+	deferredInterjections    []HumanInterjection
 	// fallbackQuota tracks call IDs released this turn by the event fallback
 	// that had reserved quota. When the definitive PostToolUse(Succeeded=false)
 	// arrives afterwards (the reservation is already gone), the quota rollback
@@ -303,6 +311,20 @@ func (g *GateController) nonHostInFlightLocked() int {
 	return n
 }
 
+// nonHostInFlightExcludingLocked counts in-flight non-host tools other than
+// excludeKey. A duplicate PreToolUse for the current call must not consider its
+// own reservation as another concurrent tool.
+func (g *GateController) nonHostInFlightExcludingLocked(excludeKey string) int {
+	n := g.nonHostInFlightLocked()
+	if excludeKey == "" {
+		return n
+	}
+	if _, reserved := g.inFlightNonHost[excludeKey]; reserved {
+		n--
+	}
+	return n
+}
+
 func (g *GateController) enterHostToolCallLocked() {
 	if g.activeHostTools == 0 {
 		g.hostIdleCh = make(chan struct{})
@@ -372,10 +394,13 @@ func (g *GateController) EndTurn() TurnAccounting {
 	defer g.mu.Unlock()
 	g.cleanupNonHostLocked(false)
 	acc := TurnAccounting{
-		BusinessToolCalls: g.turnBusinessTools,
-		CheckpointCalls:   g.turnCheckpointCalls,
-		RejectedHandoffs:  g.turnRejectedHandoffs,
+		BusinessToolCalls:     g.turnBusinessTools,
+		CheckpointCalls:       g.turnCheckpointCalls,
+		RejectedHandoffs:      g.turnRejectedHandoffs,
+		DeferredInterjections: slices.Clone(g.deferredInterjections),
 	}
+	g.pendingTurnInterjections = nil
+	g.deferredInterjections = nil
 	if !g.roundComplete && g.turnBusinessTools > 0 {
 		g.roundsSinceCheckpoint++
 		if g.usesLegacyRoundThresholdLocked() && g.roundsSinceCheckpoint >= g.checkpointEveryRounds {
@@ -428,6 +453,24 @@ func (g *GateController) Diaries() []DiaryInput {
 	return slices.Clone(g.diaries)
 }
 
+// PendingTurnInterjections returns every mid-turn interjection drained during
+// the current turn (including deferred ones) so a fresh recovery session can
+// replay them in its system prompt.
+func (g *GateController) PendingTurnInterjections() []HumanInterjection {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.pendingTurnInterjections)
+}
+
+// MarkRecoveryInterjectionsDelivered clears the deferred-next-prompt buffer
+// once a fresh-session recovery prompt has replayed those interjections, while
+// retaining the pending-turn buffer for any further recovery attempt.
+func (g *GateController) MarkRecoveryInterjectionsDelivered() {
+	g.mu.Lock()
+	g.deferredInterjections = nil
+	g.mu.Unlock()
+}
+
 // DrainTurnInterjections drains human interjections prior to issuing a RunTurn and updates Gate 1 state.
 func (g *GateController) DrainTurnInterjections(ctx context.Context) ([]HumanInterjection, error) {
 	items, err := g.hooks.DrainInterjections(ctx)
@@ -462,6 +505,51 @@ func (g *GateController) recordInterjectionsLocked(items []HumanInterjection) []
 		events = append(events, runtime.Event{Kind: runtime.EventHumanInterjection, Text: item.Message})
 	}
 	return events
+}
+
+func (g *GateController) recordMidTurnInterjectionsLocked(items []HumanInterjection, deferred bool) {
+	if len(items) == 0 {
+		return
+	}
+	g.pendingTurnInterjections = append(g.pendingTurnInterjections, items...)
+	if deferred {
+		g.deferredInterjections = append(g.deferredInterjections, items...)
+	}
+}
+
+// drainPreToolInterjections records and emits interjections drained at a
+// non-host pre-tool boundary. It returns no AdditionalContext while another
+// non-host tool is in flight, deferring delivery to a safe prompt boundary.
+func (g *GateController) drainPreToolInterjections(ctx context.Context, toolCallID string) (string, error) {
+	items, err := g.hooks.DrainInterjections(ctx)
+	if err != nil {
+		return "", err
+	}
+	g.mu.Lock()
+	deferred := g.nonHostInFlightExcludingLocked(correlationKey(toolCallID)) > 0
+	events := g.recordInterjectionsLocked(items)
+	g.recordMidTurnInterjectionsLocked(items, deferred)
+	g.mu.Unlock()
+	g.emitEvents(events)
+	if deferred {
+		return "", nil
+	}
+	return formatInterjectionsContext(items), nil
+}
+
+// drainHostToolInterjections records and emits interjections drained by a host
+// tool wrapper, keeping them in the tool result and preserving them for recovery.
+func (g *GateController) drainHostToolInterjections(ctx context.Context) (string, error) {
+	items, err := g.hooks.DrainInterjections(ctx)
+	if err != nil {
+		return "", err
+	}
+	g.mu.Lock()
+	events := g.recordInterjectionsLocked(items)
+	g.recordMidTurnInterjectionsLocked(items, false)
+	g.mu.Unlock()
+	g.emitEvents(events)
+	return formatInterjectionsContext(items), nil
 }
 
 // emitEvents forwards already-recorded events outside the controller mutex.
@@ -522,7 +610,7 @@ func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUs
 		}, nil
 	}
 
-	items, err := g.hooks.DrainInterjections(ctx)
+	additionalCtx, err := g.drainPreToolInterjections(ctx, input.ToolCallID)
 	if err != nil {
 		return runtime.PreToolUseOutput{
 			Allow:      false,
@@ -531,14 +619,8 @@ func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUs
 	}
 
 	g.mu.Lock()
-	events := g.recordInterjectionsLocked(items)
-	g.mu.Unlock()
-	g.emitEvents(events)
-
-	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	additionalCtx := formatInterjectionsContext(items)
 	if output, ctx := g.preToolRoundGateLocked(additionalCtx); output != nil {
 		return *output, nil
 	} else {
@@ -863,17 +945,11 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 			}
 		}()
 
-		items, err := g.hooks.DrainInterjections(ctx)
+		interjectionCtx, err := g.drainHostToolInterjections(ctx)
 		if err != nil {
 			return gateDenyFailure(fmt.Sprintf("drain human interjections: %v", err)), nil
 		}
 
-		g.mu.Lock()
-		events := g.recordInterjectionsLocked(items)
-		g.mu.Unlock()
-		g.emitEvents(events)
-
-		interjectionCtx := formatInterjectionsContext(items)
 		denial, interjectionCtx, quotaReserved, admitted := g.admitHostToolCall(toolName, kind, quotaKey, interjectionCtx)
 		if !admitted {
 			return *denial, nil

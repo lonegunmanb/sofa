@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +22,22 @@ const fakeExecEnv = "SOFA_FAKE_APPSERVER"
 
 // fakeTurnEnv selects the scripted turn behaviour.
 const fakeTurnEnv = "SOFA_FAKE_TURN"
+
+// fakeIssue82Env selects an opt-in Issue #82 scripted session mode:
+//   - "recover-once": the initial session interrupts an in-flight turn, fails its
+//     next turn with the Responses API orphaned-tool-call error, and a fresh
+//     session succeeds.
+//   - "persistent-orphan": the initial session interrupts an in-flight turn and
+//     every subsequent fresh session also fails with the orphaned-tool-call error.
+const fakeIssue82Env = "SOFA_FAKE_ISSUE82"
+
+// fakeIssue82StateEnv points the fake app server at a file used to distinguish
+// the initial session process from fresh recovery session processes.
+const fakeIssue82StateEnv = "SOFA_FAKE_ISSUE82_STATE"
+
+// fakeEventLogEnv, when set, appends ordered lifecycle markers so tests can pin
+// interrupted-turn settlement ordering across separate app-server processes.
+const fakeEventLogEnv = "SOFA_FAKE_EVENT_LOG"
 
 // fakeArgvEnv, when set, dumps the child argv to that path so tests can pin the
 // -c override payload a session hands to codex.
@@ -44,6 +62,9 @@ const fakeForkEnv = "SOFA_FAKE_FORK_ERROR"
 // fakeTerminalStatusEnv selects a terminal commandExecution status.
 const fakeTerminalStatusEnv = "SOFA_FAKE_TERMINAL_STATUS"
 
+// issue82OrphanMessage is the exact provider error payload from GitHub Issue #82.
+const issue82OrphanMessage = `{"error":{"message":"No tool output found for tool call call_00_sMYpX45p2RgeiLpuxv4t1049.","type":"invalid_request_error","code":"invalid_request_error"}}`
+
 // TestMain lets the test binary double as a stand-in codex app server so the
 // harness can be exercised end to end without the real codex binary.
 func TestMain(m *testing.M) {
@@ -66,11 +87,16 @@ func runFakeAppServer() {
 	in := bufio.NewReader(os.Stdin)
 	out := bufio.NewWriter(os.Stdout)
 	defer func() { _ = out.Flush() }()
+	state := newFakeAppState()
+	defer state.close()
+	var writeMu sync.Mutex
 	writeFrame := func(v any) {
 		payload, err := json.Marshal(v)
 		if err != nil {
 			return
 		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
 		_, _ = out.Write(append(payload, '\n'))
 		_ = out.Flush()
 	}
@@ -107,8 +133,9 @@ func runFakeAppServer() {
 					writeFrame(map[string]any{"id": frame.ID, "result": map[string]any{"userAgent": "fake-codex/0"}})
 				case "thread/start":
 					recordThreadParams(frame.Method, frame.Params)
+					threadID := state.allocateThreadID()
 					writeFrame(map[string]any{"id": frame.ID, "result": map[string]any{
-						"thread":         map[string]any{"id": "thread-fake"},
+						"thread":         map[string]any{"id": threadID},
 						"model":          "fake-model",
 						"modelProvider":  "sofa",
 						"cwd":            "/tmp",
@@ -153,11 +180,23 @@ func runFakeAppServer() {
 							_ = fh.Close()
 						}
 					}
+					var params struct {
+						ThreadID string `json:"threadId"`
+					}
+					_ = json.Unmarshal(frame.Params, &params)
+					turn := state.beginTurn(params.ThreadID)
 					writeFrame(map[string]any{"id": frame.ID, "result": map[string]any{
-						"turn": map[string]any{"id": "turn-fake", "status": "inProgress"},
+						"turn": map[string]any{"id": turn.turnID, "status": "inProgress"},
 					}})
-					go scriptTurn(notify)
+					state.logEvent("turn/start:" + turn.threadID + ":" + turn.turnID)
+					go scriptTurn(notify, state, turn)
 				case "turn/interrupt":
+					var params struct {
+						ThreadID string `json:"threadId"`
+					}
+					_ = json.Unmarshal(frame.Params, &params)
+					state.logEvent("turn/interrupt:" + params.ThreadID)
+					state.interruptThread(params.ThreadID)
 					writeFrame(map[string]any{"id": frame.ID, "result": map[string]any{}})
 				default:
 					writeFrame(map[string]any{"id": frame.ID, "error": map[string]any{
@@ -171,15 +210,249 @@ func runFakeAppServer() {
 	}
 }
 
-// scriptTurn emits the notifications selected by SOFA_FAKE_TURN.
-func scriptTurn(notify func(string, any)) {
-	mode := os.Getenv(fakeTurnEnv)
+// fakeAppState is shared by the fake app server request loop and its scripted
+// turn goroutines.
+type fakeAppState struct {
+	issue82Mode string
+	turnMode    string
+	uniqueIDs   bool
+	isInitial   bool
+
+	mu            sync.Mutex
+	nextThread    int
+	nextTurn      int
+	turnsByThread map[string]int
+	active        map[string]*fakeTurn
+
+	logMu   sync.Mutex
+	logFile *os.File
+}
+
+// fakeTurn identifies one scripted turn and carries its interrupt signal.
+type fakeTurn struct {
+	threadID  string
+	turnID    string
+	number    int
+	interrupt chan struct{}
+	once      sync.Once
+}
+
+func (t *fakeTurn) signalInterrupt() {
+	t.once.Do(func() { close(t.interrupt) })
+}
+
+func newFakeAppState() *fakeAppState {
+	issue82 := strings.TrimSpace(os.Getenv(fakeIssue82Env))
+	turnMode := strings.TrimSpace(os.Getenv(fakeTurnEnv))
+	state := &fakeAppState{
+		issue82Mode:   issue82,
+		turnMode:      turnMode,
+		uniqueIDs:     issue82 != "" || turnMode == "interrupted-tool" || turnMode == "stale-completion",
+		turnsByThread: map[string]int{},
+		active:        map[string]*fakeTurn{},
+	}
+	if statePath := strings.TrimSpace(os.Getenv(fakeIssue82StateEnv)); statePath != "" && issue82 != "" {
+		file, err := os.OpenFile(statePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			state.isInitial = true
+			_, _ = fmt.Fprintf(file, "%d\n", os.Getpid())
+			_ = file.Close()
+		}
+	}
+	if logPath := strings.TrimSpace(os.Getenv(fakeEventLogEnv)); logPath != "" {
+		if file, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+			state.logFile = file
+		}
+	}
+	return state
+}
+
+func (s *fakeAppState) allocateThreadID() string {
+	if !s.uniqueIDs {
+		return "thread-fake"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextThread++
+	return fmt.Sprintf("thread-issue82-%d-%d", os.Getpid(), s.nextThread)
+}
+
+func (s *fakeAppState) beginTurn(threadID string) *fakeTurn {
+	if strings.TrimSpace(threadID) == "" {
+		threadID = "thread-fake"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextTurn++
+	s.turnsByThread[threadID]++
+	turnID := "turn-fake"
+	if s.uniqueIDs {
+		turnID = fmt.Sprintf("turn-issue82-%d-%d", os.Getpid(), s.nextTurn)
+	}
+	turn := &fakeTurn{
+		threadID:  threadID,
+		turnID:    turnID,
+		number:    s.turnsByThread[threadID],
+		interrupt: make(chan struct{}),
+	}
+	s.active[threadID] = turn
+	return turn
+}
+
+func (s *fakeAppState) finishTurn(turn *fakeTurn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active[turn.threadID] == turn {
+		delete(s.active, turn.threadID)
+	}
+}
+
+func (s *fakeAppState) interruptThread(threadID string) {
+	s.mu.Lock()
+	turn := s.active[threadID]
+	if turn == nil {
+		for _, candidate := range s.active {
+			turn = candidate
+			break
+		}
+	}
+	s.mu.Unlock()
+	if turn != nil {
+		turn.signalInterrupt()
+	}
+}
+
+func (s *fakeAppState) logEvent(event string) {
+	if s.logFile == nil {
+		return
+	}
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	_, _ = s.logFile.WriteString(event + "\n")
+	_ = s.logFile.Sync()
+}
+
+func (s *fakeAppState) close() {
+	if s.logFile != nil {
+		_ = s.logFile.Close()
+	}
+}
+
+// scriptTurn emits the notifications selected by SOFA_FAKE_TURN or SOFA_FAKE_ISSUE82.
+func scriptTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
+	defer state.finishTurn(turn)
+	if state.issue82Mode != "" {
+		scriptIssue82Turn(notify, state, turn)
+		return
+	}
+	switch state.turnMode {
+	case "interrupted-tool":
+		if turn.number == 1 {
+			scriptInterruptedToolTurn(notify, state, turn)
+			return
+		}
+		scriptNormalTurn(notify, state, turn)
+		return
+	case "stale-completion":
+		scriptStaleCompletionTurn(notify, state, turn)
+		return
+	default:
+		scriptClassicTurn(notify, state, turn)
+	}
+}
+
+func scriptIssue82Turn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
+	interruptFirst := state.isInitial && turn.number == 1
+	orphan := (state.isInitial && turn.number == 2) ||
+		(!state.isInitial && state.issue82Mode == "persistent-orphan")
+	switch {
+	case interruptFirst:
+		scriptInterruptedToolTurn(notify, state, turn)
+	case orphan:
+		scriptOrphanTurn(notify, state, turn)
+	default:
+		scriptNormalTurn(notify, state, turn)
+	}
+}
+
+func scriptInterruptedToolTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
+	notify("item/started", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID,
+		"item": map[string]any{
+			"id": "call_issue82_inflight", "type": "commandExecution",
+			"command": json.RawMessage(`["sleep","1"]`), "status": "inProgress",
+		},
+	})
+	state.logEvent("turn/in-flight:" + turn.turnID)
+	select {
+	case <-turn.interrupt:
+	case <-time.After(10 * time.Second):
+	}
+	// Simulate the in-flight tool completing shortly after the interrupt arrives.
+	time.Sleep(150 * time.Millisecond)
+	notify("item/completed", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID,
+		"item": map[string]any{
+			"id": "call_issue82_inflight", "type": "commandExecution",
+			"command": json.RawMessage(`["sleep","1"]`), "status": "completed",
+			"output": json.RawMessage(`{"exitCode":0}`),
+		},
+	})
+	state.logEvent("turn/settled:" + turn.turnID)
+	notify("turn/completed", map[string]any{
+		"threadId": turn.threadID,
+		"turn":     map[string]any{"id": turn.turnID, "status": "interrupted"},
+	})
+}
+
+func scriptOrphanTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
+	state.logEvent("turn/orphan:" + turn.threadID + ":" + turn.turnID)
+	notify("turn/completed", map[string]any{
+		"threadId": turn.threadID,
+		"turn": map[string]any{
+			"id": turn.turnID, "status": "failed",
+			"error": map[string]any{"message": issue82OrphanMessage},
+		},
+	})
+}
+
+func scriptNormalTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
+	state.logEvent("turn/normal:" + turn.threadID + ":" + turn.turnID)
+	notify("item/agentMessage/delta", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID, "itemId": "msg-1", "delta": "Hello",
+	})
+	notify("item/agentMessage/delta", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID, "itemId": "msg-1", "delta": " world",
+	})
+	notify("item/completed", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID,
+		"item": map[string]any{"id": "msg-1", "type": "agentMessage", "text": "Hello world"},
+	})
+	notify("turn/completed", map[string]any{
+		"threadId": turn.threadID,
+		"turn":     map[string]any{"id": turn.turnID, "status": "completed"},
+	})
+}
+
+func scriptStaleCompletionTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
+	time.Sleep(20 * time.Millisecond)
+	state.logEvent("turn/stale:" + turn.turnID)
+	notify("turn/completed", map[string]any{
+		"threadId": turn.threadID,
+		"turn":     map[string]any{"id": "turn-stale-" + turn.turnID, "status": "completed"},
+	})
+	time.Sleep(100 * time.Millisecond)
+	scriptNormalTurn(notify, state, turn)
+}
+
+func scriptClassicTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
+	mode := state.turnMode
 	switch mode {
 	case "error":
 		notify("turn/completed", map[string]any{
-			"threadId": "thread-fake",
+			"threadId": turn.threadID,
 			"turn": map[string]any{
-				"id": "turn-fake", "status": "failed",
+				"id": turn.turnID, "status": "failed",
 				"error": map[string]any{"message": "401 Unauthorized: invalid api key"},
 			},
 		})
@@ -187,8 +460,8 @@ func scriptTurn(notify func(string, any)) {
 	case "slow":
 		time.Sleep(1500 * time.Millisecond)
 		notify("turn/completed", map[string]any{
-			"threadId": "thread-fake",
-			"turn":     map[string]any{"id": "turn-fake", "status": "completed"},
+			"threadId": turn.threadID,
+			"turn":     map[string]any{"id": turn.turnID, "status": "completed"},
 		})
 		return
 	case "failed-shell":
@@ -197,51 +470,51 @@ func scriptTurn(notify func(string, any)) {
 			status = "failed"
 		}
 		notify("item/started", map[string]any{
-			"threadId": "thread-fake", "turnId": "turn-fake",
+			"threadId": turn.threadID, "turnId": turn.turnID,
 			"item": map[string]any{"id": "item-failed", "type": "commandExecution",
 				"command": json.RawMessage(`["false"]`), "status": "inProgress"},
 		})
 		notify("item/completed", map[string]any{
-			"threadId": "thread-fake", "turnId": "turn-fake",
+			"threadId": turn.threadID, "turnId": turn.turnID,
 			"item": map[string]any{"id": "item-failed", "type": "commandExecution",
 				"command": json.RawMessage(`["false"]`), "status": status,
 				"output": json.RawMessage(`{"exitCode":1}`)},
 		})
 		notify("turn/completed", map[string]any{
-			"threadId": "thread-fake",
-			"turn":     map[string]any{"id": "turn-fake", "status": "completed"},
+			"threadId": turn.threadID,
+			"turn":     map[string]any{"id": turn.turnID, "status": "completed"},
 		})
 		return
 	}
 	notify("item/started", map[string]any{
-		"threadId": "thread-fake", "turnId": "turn-fake",
+		"threadId": turn.threadID, "turnId": turn.turnID,
 		"item": map[string]any{"id": "item-1", "type": "commandExecution",
 			"command": json.RawMessage(`["ls","-la"]`), "status": "inProgress"},
 	})
 	notify("item/agentMessage/delta", map[string]any{
-		"threadId": "thread-fake", "turnId": "turn-fake", "itemId": "msg-1", "delta": "Hello",
+		"threadId": turn.threadID, "turnId": turn.turnID, "itemId": "msg-1", "delta": "Hello",
 	})
 	notify("item/agentMessage/delta", map[string]any{
-		"threadId": "thread-fake", "turnId": "turn-fake", "itemId": "msg-1", "delta": " world",
+		"threadId": turn.threadID, "turnId": turn.turnID, "itemId": "msg-1", "delta": " world",
 	})
 	notify("thread/tokenUsage/updated", map[string]any{
-		"threadId": "thread-fake", "turnId": "turn-fake",
+		"threadId": turn.threadID, "turnId": turn.turnID,
 		"tokenUsage": map[string]any{"last_token_usage": map[string]any{
 			"inputTokens": 11, "outputTokens": 2, "totalTokens": 13}},
 	})
 	notify("item/completed", map[string]any{
-		"threadId": "thread-fake", "turnId": "turn-fake",
+		"threadId": turn.threadID, "turnId": turn.turnID,
 		"item": map[string]any{"id": "msg-1", "type": "agentMessage", "text": "Hello world"},
 	})
 	notify("item/completed", map[string]any{
-		"threadId": "thread-fake", "turnId": "turn-fake",
+		"threadId": turn.threadID, "turnId": turn.turnID,
 		"item": map[string]any{"id": "item-1", "type": "commandExecution",
 			"command": json.RawMessage(`["ls","-la"]`), "status": "completed",
 			"output": json.RawMessage(`{"exitCode":0}`)},
 	})
 	notify("turn/completed", map[string]any{
-		"threadId": "thread-fake",
-		"turn":     map[string]any{"id": "turn-fake", "status": "completed"},
+		"threadId": turn.threadID,
+		"turn":     map[string]any{"id": turn.turnID, "status": "completed"},
 	})
 }
 
