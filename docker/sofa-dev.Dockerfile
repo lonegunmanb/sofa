@@ -87,3 +87,11 @@ RUN set -eux; \
     apt-get install -y --no-install-recommends podman; \
     rm -rf /var/lib/apt/lists/*; \
     podman --version
+
+# 6. Install OpenJDK 21 JRE headless so local Java TLC verification works out of the box.
+RUN set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends openjdk-21-jre-headless; \
+    rm -rf /var/lib/apt/lists/*; \
+    java -version
