@@ -79,3 +79,11 @@ RUN set -eux; \
     chmod -R a+rX /opt/sofa-pyvenv; \
     pytest --version; \
     ruff --version
+
+# 5. Install podman CLI (supports CONTAINER_HOST for container_nesting sidecars).
+RUN set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends podman; \
+    rm -rf /var/lib/apt/lists/*; \
+    podman --version
