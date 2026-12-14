@@ -5,10 +5,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -283,6 +285,7 @@ func BuildSidecarRunArgs(layout SessionMountLayout, sidecarName, sockVol, tmpVol
 		args = append(args, "--http-proxy=false")
 	}
 	args = append(args, "-e", "HOME=/tmp/sofa-home", "-e", "TMPDIR=/tmp")
+	args = appendSidecarNestingEnvArgs(args, layout)
 	args = appendSidecarPortArgs(args, layout)
 	args = appendSidecarSecurityArgs(args, cfg.nesting)
 	args = appendSidecarResourceArgs(args, cfg.nesting.Resources)
@@ -558,6 +561,7 @@ func BuildIsolatedSidecarRunArgs(layout SessionMountLayout, sidecarName, network
 		"--cap-add", "all",
 		"--security-opt", "seccomp=unconfined",
 	)
+	args = appendSidecarNestingEnvArgs(args, layout)
 	args = appendSidecarResourceArgs(args, cfg.nesting.Resources)
 	args = append(args,
 		"-v", BindMount{Source: cfg.absTLSServerDir, Target: ContainerNestingTLSServerDir, ReadOnly: true}.FlagValue(),
@@ -583,6 +587,25 @@ func BuildIsolatedSidecarRunArgs(layout SessionMountLayout, sidecarName, network
 	)
 	args = append(args, "--entrypoint", "/bin/sh", cfg.image, "-euc", script, "sh", cfg.mirror)
 	return args, nil
+}
+
+// appendSidecarNestingEnvArgs forwards the opt-in container_nesting env and the
+// dispatch-resolved env_refs values to the nesting Sidecar. Resolved entries win
+// over literal ones, and keys are sorted so the argv is deterministic.
+func appendSidecarNestingEnvArgs(args []string, layout SessionMountLayout) []string {
+	env := make(map[string]string)
+	if layout.Sandbox.ContainerNesting != nil {
+		for key, value := range layout.Sandbox.ContainerNesting.Env {
+			env[key] = value
+		}
+	}
+	for key, value := range layout.NestingEnv {
+		env[key] = value
+	}
+	for _, key := range slices.Sorted(maps.Keys(env)) {
+		args = append(args, "-e", key+"="+env[key])
+	}
+	return args
 }
 
 type isolatedSidecarRunConfig struct {

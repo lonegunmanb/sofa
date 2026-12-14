@@ -36,3 +36,16 @@ func TestNodeContainerLayoutCarriesPreviousEpochReference(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, prev, layout.PreviousEpochDir)
 }
+
+func TestNodeContainerLayoutCarriesSidecarOnlyNestingEnv(t *testing.T) {
+	layout, err := sandboxruntime.NodeContainerLayout(sandboxruntime.NodeContainerSpec{
+		Sandbox:          spec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+		HostOS:           "linux",
+		ContainerName:    "sofa-node-env-test",
+		HostWorkspaceDir: newFakeGitDir(t),
+		PluginSocketDir:  t.TempDir(),
+		NestingEnv:       map[string]string{"HTTPS_PROXY": "http://resolved-proxy.internal:3128"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"HTTPS_PROXY": "http://resolved-proxy.internal:3128"}, layout.NestingEnv)
+}

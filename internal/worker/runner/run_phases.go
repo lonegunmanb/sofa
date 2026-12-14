@@ -254,6 +254,10 @@ func (r *WorkerRunner) runGatekeeperPhase(ctx context.Context, st *runState) (No
 }
 
 func (r *WorkerRunner) executeGatekeepers(ctx context.Context, st *runState) ([]sandboxruntime.GatekeeperRunResult, *sandboxruntime.GatekeeperFailure, error, error) {
+	nestingEnv, envErr := materializeContainerNestingEnv(st.cfg.qcSandbox.ContainerNesting, st.cfg.lookupEnv)
+	if envErr != nil {
+		return nil, nil, nil, envErr
+	}
 	var gkFail *sandboxruntime.GatekeeperFailure
 	var gkErr error
 	var roundResults []sandboxruntime.GatekeeperRunResult
@@ -272,6 +276,7 @@ func (r *WorkerRunner) executeGatekeepers(ctx context.Context, st *runState) ([]
 			ArtifactsDir:          st.qcArtifactsDir,
 			HostOS:                st.cfg.hostOS,
 			NestingStorageVolume:  "",
+			NestingEnv:            nestingEnv,
 			ExistingContainerName: nodeContainerName(st.nodeContainer),
 			AllocatedDevices:      st.req.AllocatedDevices,
 			Results:               &roundResults,

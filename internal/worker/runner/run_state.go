@@ -822,11 +822,16 @@ func (r *WorkerRunner) startRunNodeContainer(ctx context.Context, st *runState, 
 	if st.cfg.workIsHost {
 		return nil
 	}
+	nestingEnv, envErr := materializeContainerNestingEnv(st.cfg.workSandbox.ContainerNesting, st.cfg.lookupEnv)
+	if envErr != nil {
+		return envErr
+	}
 	qcHarnessForNode, nodeHarnessErr := nodeQCHarnessForContainer(st.req, st.qcCriteria)
 	if nodeHarnessErr != nil {
 		return nodeHarnessErr
 	}
 	startParams := st.nodeContainerStartParams(qcHarnessForNode, expert1, expert2)
+	startParams.NestingEnv = nestingEnv
 	target, nodeErr := r.startNodeContainerForEpoch(ctx, startParams)
 	if nodeErr != nil {
 		return nodeErr

@@ -19,6 +19,8 @@ var (
 		"privileged":      cty.Bool,
 		"startup_timeout": cty.String,
 		"registry_mirror": cty.String,
+		"env":             cty.Map(cty.String),
+		"env_refs":        cty.Map(cty.String),
 		"resources":       testSandboxResourcesType,
 	})
 )
@@ -41,6 +43,12 @@ func TestDecodeSandboxFromPlanConfigContainerNesting(t *testing.T) {
 		"privileged":      cty.BoolVal(false),
 		"startup_timeout": cty.StringVal("1m"),
 		"registry_mirror": cty.StringVal("https://mirror.example.com"),
+		"env": cty.MapVal(map[string]cty.Value{
+			"HTTP_PROXY": cty.StringVal("http://proxy.internal:8080"),
+		}),
+		"env_refs": cty.MapVal(map[string]cty.Value{
+			"HTTPS_PROXY": cty.StringVal("HOST_HTTPS_PROXY"),
+		}),
 		"resources": cty.ObjectVal(map[string]cty.Value{
 			"cpus":   cty.StringVal("2"),
 			"memory": cty.StringVal("4g"),
@@ -55,9 +63,30 @@ func TestDecodeSandboxFromPlanConfigContainerNesting(t *testing.T) {
 	require.False(t, cfg.ContainerNesting.Privileged)
 	require.Equal(t, "1m", cfg.ContainerNesting.StartupTimeout)
 	require.Equal(t, "https://mirror.example.com", cfg.ContainerNesting.RegistryMirror)
+	require.Equal(t, map[string]string{"HTTP_PROXY": "http://proxy.internal:8080"}, cfg.ContainerNesting.Env)
+	require.Equal(t, map[string]string{"HTTPS_PROXY": "HOST_HTTPS_PROXY"}, cfg.ContainerNesting.EnvRefs)
 	require.NotNil(t, cfg.ContainerNesting.Resources)
 	require.Equal(t, "2", cfg.ContainerNesting.Resources.CPUs)
 	require.Equal(t, "4g", cfg.ContainerNesting.Resources.Memory)
+}
+
+func TestDecodeSandboxFromPlanConfigContainerNestingLegacyWithoutEnvMaps(t *testing.T) {
+	fields := plainSandboxPlanValue()
+	fields["container_nesting"] = cty.ObjectVal(map[string]cty.Value{
+		"runtime":         cty.StringVal("docker"),
+		"image":           cty.StringVal("docker:27-dind-rootless"),
+		"privileged":      cty.BoolVal(false),
+		"startup_timeout": cty.StringVal("1m"),
+		"registry_mirror": cty.StringVal("https://mirror.example.com"),
+		"resources":       cty.NullVal(testSandboxResourcesType),
+	})
+
+	cfg, err := decodeSandboxFromPlanConfig(cty.ObjectVal(fields))
+	require.NoError(t, err)
+	require.NotNil(t, cfg.ContainerNesting)
+	require.Equal(t, "docker", cfg.ContainerNesting.Runtime)
+	require.Empty(t, cfg.ContainerNesting.Env)
+	require.Empty(t, cfg.ContainerNesting.EnvRefs)
 }
 
 func TestDecodeSandboxFromPlanConfigContainerNestingNullStaysNil(t *testing.T) {

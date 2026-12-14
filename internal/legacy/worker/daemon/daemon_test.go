@@ -1670,6 +1670,8 @@ func TestDaemonPropagatesContainerNestingToNodeRequest(t *testing.T) {
 					Image:          sandboxspec.DefaultNestedPodmanImage,
 					Privileged:     true,
 					StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
+					Env:            map[string]string{"HTTP_PROXY": "http://proxy.internal:8080"},
+					EnvRefs:        map[string]string{"HTTPS_PROXY": "HOST_HTTPS_PROXY"},
 				},
 			},
 		},
@@ -1693,6 +1695,8 @@ func TestDaemonPropagatesContainerNestingToNodeRequest(t *testing.T) {
 		assert.Equal(t, sandboxspec.DefaultNestedPodmanImage, sb.ContainerNesting.Image)
 		assert.True(t, sb.ContainerNesting.Privileged)
 		assert.Equal(t, sandboxspec.DefaultNestingStartupTimeout, sb.ContainerNesting.StartupTimeout)
+		assert.Equal(t, map[string]string{"HTTP_PROXY": "http://proxy.internal:8080"}, sb.ContainerNesting.Env)
+		assert.Equal(t, map[string]string{"HTTPS_PROXY": "HOST_HTTPS_PROXY"}, sb.ContainerNesting.EnvRefs)
 	case <-time.After(5 * time.Second):
 		t.Fatal("node executor was never invoked")
 	}

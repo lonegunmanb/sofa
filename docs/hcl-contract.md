@@ -221,6 +221,13 @@ sandbox "go_env" {
     startup_timeout = "1m"                         # 可选：默认 "45s"，必须是 > 0 的 Go duration
     registry_mirror = "https://mirror.example.com" # 可选：必须是绝对 http(s) URL
 
+    env = {                                        # 可选：仅转发给嵌套引擎 Sidecar 的非敏感字面量环境变量
+      HTTP_PROXY = "http://proxy.internal:8080"
+    }
+    env_refs = {                                   # 可选：目标环境变量名 -> 宿主托管 secret/env 名称
+      HTTPS_PROXY = "HOST_HTTPS_PROXY"
+    }
+
     resources {
       cpus   = "2"
       memory = "4g"
@@ -262,8 +269,17 @@ sandbox "go_env" {
 | `startup_timeout` 无法解析或 `<= 0` | `sandbox container_nesting startup_timeout must be a positive duration` |
 | `registry_mirror` 非绝对 http(s) URL | `sandbox container_nesting registry_mirror must be a valid http(s) URL` |
 | `registry_mirror` 含 `user:pass@` 用户信息 | `sandbox container_nesting registry_mirror must not include credentials` |
+| `env` / `env_refs` 键不满足 `^[A-Za-z_][A-Za-z0-9_]*$` | `sandbox container_nesting env key %q is not a valid environment variable name` / `sandbox container_nesting env_refs key %q is not a valid environment variable name` |
+| `env` 值为空或仅空白 | `sandbox container_nesting env value for key %q must not be empty` |
+| `env` 值包含换行或 NUL | `sandbox container_nesting env value for key %q must not contain newlines or NUL bytes` |
+| `env_refs` 值为空或仅空白 | `sandbox container_nesting env_refs value for key %q must not be empty` |
+| `env_refs` 值非合法环境变量名 | `sandbox container_nesting env_refs value %q for key %q is not a valid environment variable name` |
+| 同一键同时出现在 `env` 与 `env_refs` | `sandbox container_nesting env and env_refs must not both set %q` |
+| `env` / `env_refs` 元素非字符串或为 null | `sandbox container_nesting env value for %q must be a string` / `must not be null`（`env_refs` 同形） |
 
 `registry_mirror` 约束：`net/url.Parse` 必须成功，`Scheme` 仅为 `http` 或 `https`，`Host` 非空，不含空白字符，且**严禁**出现 userinfo（永不支持在 HCL 中明文硬编码镜像仓密码；凭证必须走 `env_refs` 等宿主注入通道）。
+
+`env` / `env_refs` 语义：两者均省略时保持历史行为不变；`env` 是只属于嵌套引擎 Sidecar 的非敏感字面量，`env_refs` 沿用 `harness.env_refs` 约定（目标环境变量名 → 宿主托管秘密名）。`.sofaplan` 只保存 `env` 字面量与 `env_refs` 的名称映射，**永不**写入解析后的秘密值。`ExtractPlanEnvRefs` / `ExtractNodeEnvRefs` 为 `worker`（含 `dynamic_worker` / `serialized_worker`）与 `merge` 节点收集被引用的托管秘密名（不返回目标键名），派发期按请求范围解析并进入 `ResolvedEnv` / `SecretKeys`，由既有日志与报告脱敏链路清除秘密值。运行时将 `env` 字面量与解析后的 `env_refs` 合并（解析值覆盖同名项），按字典序以 `-e KEY=VALUE` 转发给 UDS 与隔离内核两条路径的 Sidecar 容器；外层 Podman 仍保持 `--http-proxy=false` 以防止 Podman 将宿主代理改写为不可达的网关地址。Worker / QC / Gatekeeper 主容器永不下发 `container_nesting` 的 `env` / `env_refs` 值；旧计划缺少这两个属性时解码为空映射。
 
 嵌套 `resources` 复用与外层 `resources` 完全一致的 `cpus` / `memory` 校验（`cpus` 为正有限浮点数，`memory` 匹配容器内存尺寸模式），报错文本同外层（`sandbox resources cpus must be a positive number` / `sandbox resources memory must use a container memory size`）。
 

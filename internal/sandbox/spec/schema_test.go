@@ -375,6 +375,148 @@ func TestSandboxBlockContainerNestingExplicitOverrides(t *testing.T) {
 	require.Equal(t, "4g", cfg.ContainerNesting.Resources.Memory)
 }
 
+func TestSandboxBlockContainerNestingEnvAndEnvRefs(t *testing.T) {
+	block, err := decodeSandboxBlock(t, `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    env = {
+      HTTP_PROXY   = "http://proxy.internal:8080"
+      NO_PROXY     = "localhost,127.0.0.1"
+      VALUE_SPACES = "value with spaces"
+    }
+
+    env_refs = {
+      HTTPS_PROXY = "HOST_HTTPS_PROXY"
+      ALL_PROXY   = "HOST_ALL_PROXY"
+    }
+  }
+}`)
+	require.NoError(t, err)
+
+	cfg := block.SandboxConfig()
+	require.NotNil(t, cfg.ContainerNesting)
+	require.Equal(t, map[string]string{
+		"HTTP_PROXY":   "http://proxy.internal:8080",
+		"NO_PROXY":     "localhost,127.0.0.1",
+		"VALUE_SPACES": "value with spaces",
+	}, cfg.ContainerNesting.Env)
+	require.Equal(t, map[string]string{
+		"HTTPS_PROXY": "HOST_HTTPS_PROXY",
+		"ALL_PROXY":   "HOST_ALL_PROXY",
+	}, cfg.ContainerNesting.EnvRefs)
+	require.Len(t, block.Value().Type().AttributeTypes(), 6,
+		"container_nesting env must not change sandbox.<name>.Value()'s six-attribute shape")
+}
+
+func TestSandboxBlockContainerNestingEnvOmittedCompatibility(t *testing.T) {
+	block, err := decodeSandboxBlock(t, `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {}
+}`)
+	require.NoError(t, err)
+	require.Empty(t, block.SandboxConfig().ContainerNesting.Env)
+	require.Empty(t, block.SandboxConfig().ContainerNesting.EnvRefs)
+}
+
+func TestSandboxBlockContainerNestingEnvRejections(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "invalid env key",
+			body: `env = { "1BAD" = "value" }`,
+			want: `sandbox container_nesting env key "1BAD" is not a valid environment variable name`,
+		},
+		{
+			name: "empty env key",
+			body: `env = { "" = "value" }`,
+			want: `sandbox container_nesting env key "" is not a valid environment variable name`,
+		},
+		{
+			name: "whitespace env key",
+			body: `env = { " BAD" = "value" }`,
+			want: `sandbox container_nesting env key " BAD" is not a valid environment variable name`,
+		},
+		{
+			name: "empty env value",
+			body: `env = { HTTP_PROXY = "" }`,
+			want: `sandbox container_nesting env value for key "HTTP_PROXY" must not be empty`,
+		},
+		{
+			name: "whitespace env value",
+			body: `env = { HTTP_PROXY = "   " }`,
+			want: `sandbox container_nesting env value for key "HTTP_PROXY" must not be empty`,
+		},
+		{
+			name: "newline env value",
+			body: `env = { HTTP_PROXY = "http://proxy\ninjected" }`,
+			want: `sandbox container_nesting env value for key "HTTP_PROXY" must not contain newlines or NUL bytes`,
+		},
+		{
+			name: "non-string env value",
+			body: `env = { HTTP_PROXY = 123 }`,
+			want: `sandbox container_nesting env value for "HTTP_PROXY" must be a string`,
+		},
+		{
+			name: "null env value",
+			body: `env = { HTTP_PROXY = null }`,
+			want: `sandbox container_nesting env value for "HTTP_PROXY" must not be null`,
+		},
+		{
+			name: "invalid env_refs key",
+			body: `env_refs = { "1BAD" = "HOST_PROXY" }`,
+			want: `sandbox container_nesting env_refs key "1BAD" is not a valid environment variable name`,
+		},
+		{
+			name: "empty env_refs value",
+			body: `env_refs = { HTTPS_PROXY = "" }`,
+			want: `sandbox container_nesting env_refs value for key "HTTPS_PROXY" must not be empty`,
+		},
+		{
+			name: "whitespace env_refs value",
+			body: `env_refs = { HTTPS_PROXY = "   " }`,
+			want: `sandbox container_nesting env_refs value for key "HTTPS_PROXY" must not be empty`,
+		},
+		{
+			name: "invalid env_refs value",
+			body: `env_refs = { HTTPS_PROXY = "HOST-PROXY" }`,
+			want: `sandbox container_nesting env_refs value "HOST-PROXY" for key "HTTPS_PROXY" is not a valid environment variable name`,
+		},
+		{
+			name: "non-string env_refs value",
+			body: `env_refs = { HTTPS_PROXY = 123 }`,
+			want: `sandbox container_nesting env_refs value for "HTTPS_PROXY" must be a string`,
+		},
+		{
+			name: "overlapping env and env_refs key",
+			body: `env = { HTTP_PROXY = "http://proxy.internal:8080" }
+    env_refs = { HTTP_PROXY = "HOST_HTTP_PROXY" }`,
+			want: `sandbox container_nesting env and env_refs must not both set "HTTP_PROXY"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := decodeSandboxBlock(t, fmt.Sprintf(`sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    %s
+  }
+}`, tt.body))
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tt.want)
+		})
+	}
+}
+
 func TestSandboxBlockContainerNestingAbsent(t *testing.T) {
 	block, err := decodeSandboxBlock(t, `sandbox "go_env" {
   runtime = "podman"
@@ -820,6 +962,8 @@ func TestCloneSandboxConfigDeepCopiesContainerNesting(t *testing.T) {
 			Privileged:     true,
 			StartupTimeout: DefaultNestingStartupTimeout,
 			RegistryMirror: "https://mirror.example.com",
+			Env:            map[string]string{"HTTP_PROXY": "http://proxy.internal:8080"},
+			EnvRefs:        map[string]string{"HTTPS_PROXY": "HOST_HTTPS_PROXY"},
 			Resources:      &ResourcesSpec{CPUs: "1", Memory: "2g"},
 		},
 	}
@@ -830,10 +974,14 @@ func TestCloneSandboxConfigDeepCopiesContainerNesting(t *testing.T) {
 
 	cloned.ContainerNesting.Runtime = "docker"
 	cloned.ContainerNesting.RegistryMirror = "https://other.example.com"
+	cloned.ContainerNesting.Env["HTTP_PROXY"] = "http://mutated:8080"
+	cloned.ContainerNesting.EnvRefs["HTTPS_PROXY"] = "MUTATED_REF"
 	cloned.ContainerNesting.Resources.CPUs = "8"
 
 	require.Equal(t, "podman", original.ContainerNesting.Runtime)
 	require.Equal(t, "https://mirror.example.com", original.ContainerNesting.RegistryMirror)
+	require.Equal(t, "http://proxy.internal:8080", original.ContainerNesting.Env["HTTP_PROXY"])
+	require.Equal(t, "HOST_HTTPS_PROXY", original.ContainerNesting.EnvRefs["HTTPS_PROXY"])
 	require.Equal(t, "1", original.ContainerNesting.Resources.CPUs)
 }
 

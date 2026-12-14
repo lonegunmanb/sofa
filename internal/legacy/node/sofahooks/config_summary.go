@@ -1,6 +1,7 @@
 package sofahooks
 
 import (
+	"maps"
 	"sort"
 	"strings"
 
@@ -161,6 +162,8 @@ func buildSandboxSummary(address string, sandboxes map[string]sandboxspec.Sandbo
 	}
 	if cfg.ContainerNesting != nil {
 		nesting := *cfg.ContainerNesting
+		nesting.Env = maps.Clone(cfg.ContainerNesting.Env)
+		nesting.EnvRefs = maps.Clone(cfg.ContainerNesting.EnvRefs)
 		if nesting.Resources != nil {
 			resources := *nesting.Resources
 			resources.Devices = append([]sandboxspec.DeviceSpec(nil), nesting.Resources.Devices...)

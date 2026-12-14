@@ -128,8 +128,11 @@ type SessionMountLayout struct {
 	// per-call result channel. It is deliberately excluded from ReadOnlyWorkspace handling.
 	ToolIPCDir           string
 	NestingStorageVolume string
-	HandshakeEnv         []string
-	Env                  []string
+	// NestingEnv carries the dispatch-resolved container_nesting env_refs values. It is
+	// forwarded only to the nesting Sidecar container, never to the primary container.
+	NestingEnv   map[string]string
+	HandshakeEnv []string
+	Env          []string
 	// AllocatedDevices are the concrete devices leased to this execution. Empty preserves the
 	// unconstrained behaviour; each NVIDIA GPU becomes one CDI --device flag.
 	AllocatedDevices []model.AllocatedDevice
@@ -171,7 +174,10 @@ type NodeContainerSpec struct {
 	PublishPluginPort    bool
 	Entrypoint           string
 	NestingStorageVolume string
-	AllocatedDevices     []model.AllocatedDevice
+	// NestingEnv carries the dispatch-resolved container_nesting env_refs values that are
+	// forwarded exclusively to the nesting Sidecar container.
+	NestingEnv       map[string]string
+	AllocatedDevices []model.AllocatedDevice
 	// The Expert1*/Expert2* fields describe the optional duo_review arbitration roles. Every field
 	// is optional: when all of them are empty the container argv is unchanged.
 	Expert1HarnessDir      string
@@ -215,6 +221,9 @@ type GatekeeperRunSpec struct {
 	ArtifactsDir         string
 	HostOS               string
 	NestingStorageVolume string
+	// NestingEnv carries the dispatch-resolved container_nesting env_refs values that are
+	// forwarded exclusively to a short-lived nesting Sidecar container.
+	NestingEnv map[string]string
 	// ExistingContainerName, when non-empty, makes RunGatekeepers execute every gatekeeper
 	// command inside the already-running node container instead of starting one short-lived
 	// container per gatekeeper.

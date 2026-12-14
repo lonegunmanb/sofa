@@ -763,6 +763,14 @@ sandbox "nesting_env" {
     startup_timeout = "1m"
     registry_mirror = "https://mirror.example.com"
 
+    env = {
+      HTTP_PROXY = "http://proxy.internal:8080"
+    }
+
+    env_refs = {
+      HTTPS_PROXY = "HOST_HTTPS_PROXY"
+    }
+
     resources {
       cpus   = "2"
       memory = "4g"
@@ -806,6 +814,8 @@ sandbox "nesting_env" {
 		"privileged":      cty.Bool,
 		"startup_timeout": cty.String,
 		"registry_mirror": cty.String,
+		"env":             cty.Map(cty.String),
+		"env_refs":        cty.Map(cty.String),
 		"resources":       cty.Object(map[string]cty.Type{"cpus": cty.String, "memory": cty.String}),
 	}), nesting.Type())
 	require.Equal(t, "docker", nesting.GetAttr("runtime").AsString())
@@ -813,6 +823,9 @@ sandbox "nesting_env" {
 	require.False(t, nesting.GetAttr("privileged").True())
 	require.Equal(t, "1m", nesting.GetAttr("startup_timeout").AsString())
 	require.Equal(t, "https://mirror.example.com", nesting.GetAttr("registry_mirror").AsString())
+	require.Equal(t, "http://proxy.internal:8080", nesting.GetAttr("env").Index(cty.StringVal("HTTP_PROXY")).AsString())
+	require.Equal(t, "HOST_HTTPS_PROXY", nesting.GetAttr("env_refs").Index(cty.StringVal("HTTPS_PROXY")).AsString(),
+		"the plan must carry the managed secret name, never a resolved secret value")
 	require.Equal(t, "2", nesting.GetAttr("resources").GetAttr("cpus").AsString())
 	require.Equal(t, "4g", nesting.GetAttr("resources").GetAttr("memory").AsString())
 }
@@ -852,6 +865,8 @@ sandbox "plain_env" {
 		require.True(t, nesting.IsNull())
 		require.True(t, nesting.Type().IsObjectType())
 		require.True(t, nesting.Type().HasAttribute("startup_timeout"))
+		require.True(t, nesting.Type().HasAttribute("env"))
+		require.True(t, nesting.Type().HasAttribute("env_refs"))
 	}
 }
 
