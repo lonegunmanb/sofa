@@ -83,7 +83,7 @@ func (c codexConfig) render() string {
 	b.WriteString("hide_agent_reasoning = false\n")
 	b.WriteString("\n")
 	b.WriteString(shellEnvironmentPolicy())
-	b.WriteString("\n[features]\nhooks = true\n")
+	b.WriteString("\n[features]\nhooks = true\ncode_mode = false\n")
 	if table := c.providerTable(); table != "" {
 		b.WriteString("\n")
 		b.WriteString(table)
@@ -355,6 +355,7 @@ func (c codexConfig) overrideArgs(rogueNames []string) []string {
 	override("approval_policy", `"never"`)
 	override("hide_agent_reasoning", "false")
 	override("features.hooks", "true")
+	override("features.code_mode", "false")
 	override("shell_environment_policy.inherit", tomlString(codexShellEnvInherit))
 	override("shell_environment_policy.ignore_default_excludes", "false")
 	override("shell_environment_policy.exclude", tomlStringArray(codexShellEnvExcludes))
