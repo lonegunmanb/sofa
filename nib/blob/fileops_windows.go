@@ -6,18 +6,8 @@ import (
 	"errors"
 	"os"
 	"syscall"
-	"time"
 
 	"golang.org/x/sys/windows"
-)
-
-// Bounded rename retry budget for transient Windows sharing violations raised by
-// handles opened outside this package (for example an antivirus scanner or a test
-// helper that used os.Open without FILE_SHARE_DELETE).
-const (
-	renameMaxAttempts    = 20
-	renameInitialBackoff = 2 * time.Millisecond
-	renameMaxBackoff     = 25 * time.Millisecond
 )
 
 // openBlobFile opens path for reading while allowing concurrent rename and
@@ -45,29 +35,11 @@ func openBlobFile(path string) (*os.File, error) {
 	return os.NewFile(uintptr(handle), path), nil
 }
 
-// renameFile atomically replaces newpath with oldpath, retrying briefly when
-// Windows reports a sharing violation from a handle that does not allow delete.
-func renameFile(oldpath, newpath string) error {
-	var err error
-	backoff := renameInitialBackoff
-	for attempt := 0; attempt < renameMaxAttempts; attempt++ {
-		err = os.Rename(oldpath, newpath)
-		if err == nil {
-			return nil
-		}
-		if !isTransientSharingError(err) || attempt == renameMaxAttempts-1 {
-			return err
-		}
-		time.Sleep(backoff)
-		backoff *= 2
-		if backoff > renameMaxBackoff {
-			backoff = renameMaxBackoff
-		}
-	}
-	return err
+func renameFilePlatform(oldpath, newpath string) error {
+	return os.Rename(oldpath, newpath)
 }
 
-func isTransientSharingError(err error) bool {
+func isTransientRenamePlatformError(err error) bool {
 	var errno syscall.Errno
 	if !errors.As(err, &errno) {
 		return false
