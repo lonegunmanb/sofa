@@ -207,6 +207,7 @@ func TestFindRepoRootFromWalksUpToGoMod(t *testing.T) {
 
 // TestDetectRuntimePrefersPodman pins the runtime preference order.
 func TestDetectRuntimePrefersPodman(t *testing.T) {
+	t.Setenv(tlcrunner.RuntimeEnv, "")
 	look := func(name string) (string, error) {
 		switch name {
 		case "podman":
@@ -244,6 +245,7 @@ func (r *recordingRunner) Run(_ context.Context, _ string, name string, args ...
 func (r *recordingRunner) LookPath(file string) (string, error) { return "/usr/bin/" + file, nil }
 
 func TestRunnerVerifyBuildsDeterministicContainerCommand(t *testing.T) {
+	t.Setenv(tlcrunner.RuntimeEnv, "")
 	root := t.TempDir()
 	genDir := filepath.Join(root, "verification", "tla", "generated")
 	if err := writeFile(filepath.Join(root, "tools", "tla", "tla2tools.jar"), "jar"); err != nil {

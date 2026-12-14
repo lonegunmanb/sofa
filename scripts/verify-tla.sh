@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# One-shot containerised TLC verification gate.
+# One-shot TLC verification gate. It uses podman or docker when available and
+# otherwise falls back to a direct host java launcher.
 #
 # Run it as `bash scripts/verify-tla.sh` (or `./scripts/verify-tla.sh` when the
 # executable bit is present). Every internal invocation goes through `bash`, so
@@ -78,8 +79,8 @@ if [ ! -f "tools/tla/tla2tools.jar" ]; then
   bash "${repo_root}/scripts/fetch-tla2tools.sh"
 fi
 
-if ! command -v podman >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
-  echo "ERROR: neither podman nor docker is available on PATH" >&2
+if ! command -v podman >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1 && ! command -v java >/dev/null 2>&1; then
+  echo "ERROR: none of podman, docker, or java is available on PATH" >&2
   exit 1
 fi
 
@@ -116,5 +117,8 @@ else
   go run ./cmd/sofa-spec-gen "${spec_args[@]}" "${args[@]}"
 fi
 
-echo "Running the containerised formal test suite"
-go test -tags formal ./internal/specgen/... -run TestFormal -count=1 -v
+echo "Running the formal TLC test suite"
+# The publication model's own context allows up to 60 minutes because its
+# liveness graph is much larger than the other fixtures. Go's default 10-minute
+# test timeout would kill that legitimate run, especially on a slower local JVM.
+go test -tags formal ./internal/specgen/... -run TestFormal -count=1 -v -timeout 180m
