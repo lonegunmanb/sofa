@@ -22,6 +22,15 @@
         "github.com/lonegunmanb/sofa/nib/sched"
       ]
     },
+    "github.com/lonegunmanb/sofa/nib/actor/gen/task": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actor/relay",
+        "github.com/lonegunmanb/sofa/nib/actor/task",
+        "github.com/lonegunmanb/sofa/nib/actor/task/domain",
+        "github.com/lonegunmanb/sofa/nib/actorrt",
+        "github.com/lonegunmanb/sofa/nib/protocol"
+      ]
+    },
     "github.com/lonegunmanb/sofa/nib/actor/registry": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/actor/relay",
@@ -43,6 +52,18 @@
     },
     "github.com/lonegunmanb/sofa/nib/actor/relay": {
       "imports": [
+        "github.com/lonegunmanb/sofa/nib/protocol"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/actor/task": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/model"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/actor/task/domain": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actor/task",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/protocol"
       ]
     },

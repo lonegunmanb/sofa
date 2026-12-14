@@ -1,0 +1,386 @@
+// Package actors holds the model-driven actor specifications consumed by
+// `sofa-spec-gen`. This file is the single source of truth for
+// nib/actor/gen/task and the TLA+ TaskActor model.
+//
+// The generated TaskActor owns the distributed protocol surface: the
+// (Generation, Attempt, LeaseID, CheckpointSeq) fence, the eleven-state task
+// lifecycle, the (ControlVersion, DecisionID) two-key resume handshake, the
+// terminal ArtifactPin/TerminalReceipt adoption protocol and the durable
+// PendingReleases obligation. The rich transitions live in
+// nib/actor/task/domain; every control projection below is total so a domain
+// verdict that disagrees can never fail a production turn.
+package actors
+
+import (
+	tasktypes "github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/actorspec"
+)
+
+//sofa:actor name=Task type=TaskActor package=task domain_type=TaskDomain constructor=manual
+//tla:model_set Leases = {l1, l2}
+//tla:bound MaxAttempt = 2
+//tla:bound MaxCheckpointSeq = 2
+//tla:bound MaxControlVersion = 2
+
+// SubmitOutcome is the total submission verdict.
+type SubmitOutcome string
+
+const (
+	SubmitAccepted  SubmitOutcome = "accepted"
+	SubmitDuplicate SubmitOutcome = "duplicate"
+	SubmitRejected  SubmitOutcome = "rejected"
+)
+
+// CheckpointOutcome is the total checkpoint fence verdict.
+type CheckpointOutcome string
+
+const (
+	CheckpointAccepted CheckpointOutcome = "accepted"
+	CheckpointStale    CheckpointOutcome = "stale"
+	CheckpointRejected CheckpointOutcome = "rejected"
+)
+
+// CompleteOutcome is the total terminal settlement verdict.
+type CompleteOutcome string
+
+const (
+	CompleteAccepted  CompleteOutcome = "accepted"
+	CompleteDuplicate CompleteOutcome = "duplicate"
+	CompleteStale     CompleteOutcome = "stale"
+	CompleteRejected  CompleteOutcome = "rejected"
+)
+
+// DecisionOutcome is the human-answer verdict.
+type DecisionOutcome string
+
+const (
+	DecisionAccepted DecisionOutcome = "accepted"
+	DecisionRejected DecisionOutcome = "rejected"
+)
+
+// ResumeOutcome is the two-key resume verdict.
+type ResumeOutcome string
+
+const (
+	ResumeAccepted ResumeOutcome = "accepted"
+	ResumeStale    ResumeOutcome = "stale"
+	ResumeRejected ResumeOutcome = "rejected"
+)
+
+// PauseOutcome is the pause convergence verdict.
+type PauseOutcome string
+
+const (
+	PauseAccepted PauseOutcome = "accepted"
+	PausePaused   PauseOutcome = "paused"
+	PauseRejected PauseOutcome = "rejected"
+)
+
+// CancelOutcome is the cancellation verdict.
+type CancelOutcome string
+
+const (
+	CancelAccepted CancelOutcome = "accepted"
+	CancelTerminal CancelOutcome = "already_terminal"
+	CancelRejected CancelOutcome = "rejected"
+)
+
+// TaskAckOutcome is the terminal adoption verdict.
+type TaskAckOutcome string
+
+const (
+	TaskAckAccepted TaskAckOutcome = "accepted"
+	TaskAckDeduped  TaskAckOutcome = "deduped"
+	TaskAckRejected TaskAckOutcome = "rejected"
+)
+
+// TaskReleaseOutcome is the ClosedClaims confirmation verdict.
+type TaskReleaseOutcome string
+
+const (
+	TaskReleaseCleared  TaskReleaseOutcome = "cleared"
+	TaskReleasePaused   TaskReleaseOutcome = "paused"
+	TaskReleaseUnknown  TaskReleaseOutcome = "unknown"
+	TaskReleaseRejected TaskReleaseOutcome = "rejected"
+)
+
+// TaskSweepOutcome is the retry reminder verdict.
+type TaskSweepOutcome string
+
+const (
+	TaskSweepApplied TaskSweepOutcome = "applied"
+	TaskSweepIdle    TaskSweepOutcome = "skipped"
+)
+
+// TaskCtrl is the finite control projection. It keeps only the shape TLC can
+// exhaust; the rich receipt, tombstone and release records stay in TaskDomain.
+type TaskCtrl struct {
+	Status          string   `tla:"kind=Scalar, values={QUEUED,CLAIMING,LAUNCHING,RUNNING,WAITING_HUMAN,DECISION_ANSWERED,PAUSING,PAUSED,SUCCEEDED,FAILED,CANCELED}, desc=Closed task lifecycle" json:"status,omitempty"`
+	Attempt         uint64   `tla:"kind=Scalar, desc=Monotonic attempt generation" json:"attempt,omitempty"`
+	LeaseHeld       bool     `tla:"kind=Scalar, desc=Whether the active attempt holds a lease" json:"lease_held,omitempty"`
+	CheckpointSeq   uint64   `tla:"kind=Scalar, desc=Monotonic checkpoint sequence" json:"checkpoint_seq,omitempty"`
+	ControlVersion  uint64   `tla:"kind=Scalar, desc=Applied upper-layer control version" json:"control_version,omitempty"`
+	DecisionID      string   `tla:"kind=Scalar, values={none,d1}, desc=Pending human decision binding" json:"decision_id,omitempty"`
+	TerminalStatus  string   `tla:"kind=Scalar, values={none,SUCCEEDED,FAILED,CANCELED}, desc=Durable terminal receipt status" json:"terminal_status,omitempty"`
+	TerminalAcked   bool     `tla:"kind=Scalar, desc=Whether the terminal receipt was acknowledged" json:"terminal_acked,omitempty"`
+	ArtifactPinned  bool     `tla:"kind=Scalar, desc=Whether the nib.terminal artifact pin is held" json:"artifact_pinned,omitempty"`
+	PendingReleases []string `tla:"kind=Set, elem=Leases, desc=Lease releases awaiting ClosedClaims confirmation" json:"pending_releases,omitempty"`
+}
+
+// TaskDomain is the pure decision core owned by nib/actor/task/domain.
+type TaskDomain interface {
+	actorspec.Domain
+	SubmitTask(req *tasktypes.SubmitTaskReq) SubmitOutcome
+	Checkpoint(req *tasktypes.CheckpointReq) CheckpointOutcome
+	CompleteTask(req *tasktypes.CompleteTaskReq) CompleteOutcome
+	SubmitDecision(req *tasktypes.SubmitDecisionReq) DecisionOutcome
+	ResumeTask(req *tasktypes.ResumeTaskReq) ResumeOutcome
+	PauseTask(req *tasktypes.PauseTaskReq) PauseOutcome
+	CancelTask(req *tasktypes.CancelTaskReq) CancelOutcome
+	AckTaskTerminal(req *tasktypes.AckTaskTerminalReq) TaskAckOutcome
+	ConfirmRelease(req *tasktypes.ConfirmReleaseReq) TaskReleaseOutcome
+	RetryQueues(req *tasktypes.RetryQueuesReq) TaskSweepOutcome
+	ProjectTask(req *tasktypes.GetTaskReq) *tasktypes.GetTaskResp
+}
+
+// OnSubmitTask creates a task or idempotently re-confirms it.
+//
+//sofa:rpc method=SubmitTask req=*tasktypes.SubmitTaskReq resp=*tasktypes.SubmitTaskResp
+func OnSubmitTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.SubmitTaskReq) *tasktypes.SubmitTaskResp {
+	outcome := actorspec.Eval[SubmitOutcome](dom.SubmitTask(req))
+	switch outcome {
+	case SubmitAccepted:
+		ctrl.Status = "QUEUED"
+		ctrl.Attempt = 0
+		ctrl.LeaseHeld = false
+		ctrl.CheckpointSeq = 0
+		ctrl.ControlVersion = 0
+		ctrl.DecisionID = "none"
+		ctrl.TerminalStatus = "none"
+		ctrl.TerminalAcked = false
+		ctrl.ArtifactPinned = false
+		actorspec.SetDel(&ctrl.PendingReleases, "l1")
+		actorspec.SetDel(&ctrl.PendingReleases, "l2")
+	case SubmitDuplicate:
+	case SubmitRejected:
+	}
+	return actorspec.DomainResp[*tasktypes.SubmitTaskResp]()
+}
+
+// OnCheckpoint commits one fenced checkpoint.
+//
+//sofa:rpc method=Checkpoint req=*tasktypes.CheckpointReq resp=*tasktypes.CheckpointResp
+func OnCheckpoint(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.CheckpointReq) *tasktypes.CheckpointResp {
+	outcome := actorspec.Eval[CheckpointOutcome](dom.Checkpoint(req))
+	switch outcome {
+	case CheckpointAccepted:
+		if ctrl.TerminalStatus == "none" && ctrl.Status != "PAUSING" && ctrl.Status != "PAUSED" &&
+			ctrl.Status != "WAITING_HUMAN" && ctrl.Status != "DECISION_ANSWERED" {
+			ctrl.Status = "RUNNING"
+			ctrl.LeaseHeld = true
+			ctrl.CheckpointSeq = ctrl.CheckpointSeq + 1
+		}
+	case CheckpointStale:
+	case CheckpointRejected:
+	}
+	return actorspec.DomainResp[*tasktypes.CheckpointResp]()
+}
+
+// OnCompleteTask settles one active attempt into a terminal receipt.
+//
+//sofa:rpc method=CompleteTask req=*tasktypes.CompleteTaskReq resp=*tasktypes.CompleteTaskResp
+func OnCompleteTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.CompleteTaskReq) *tasktypes.CompleteTaskResp {
+	outcome := actorspec.Eval[CompleteOutcome](dom.CompleteTask(req))
+	switch outcome {
+	case CompleteAccepted:
+		if ctrl.TerminalStatus == "none" {
+			ctrl.Status = "SUCCEEDED"
+			ctrl.TerminalStatus = "SUCCEEDED"
+			ctrl.TerminalAcked = false
+			ctrl.ArtifactPinned = true
+			ctrl.LeaseHeld = false
+			actorspec.SetAdd(&ctrl.PendingReleases, "l1")
+		}
+	case CompleteDuplicate:
+		ctrl.Status = "SUCCEEDED"
+		ctrl.TerminalStatus = "SUCCEEDED"
+		ctrl.ArtifactPinned = true
+		ctrl.LeaseHeld = false
+	case CompleteStale:
+	case CompleteRejected:
+	}
+	return actorspec.DomainResp[*tasktypes.CompleteTaskResp]()
+}
+
+// OnSubmitDecision records a human answer without enqueueing the task.
+//
+//sofa:rpc method=SubmitDecision req=*tasktypes.SubmitDecisionReq resp=*tasktypes.SubmitDecisionResp
+func OnSubmitDecision(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.SubmitDecisionReq) *tasktypes.SubmitDecisionResp {
+	outcome := actorspec.Eval[DecisionOutcome](dom.SubmitDecision(req))
+	switch outcome {
+	case DecisionAccepted:
+		if ctrl.TerminalStatus == "none" && ctrl.Status == "WAITING_HUMAN" {
+			ctrl.Status = "DECISION_ANSWERED"
+			ctrl.DecisionID = "d1"
+			ctrl.LeaseHeld = false
+		}
+	case DecisionRejected:
+	}
+	return actorspec.DomainResp[*tasktypes.SubmitDecisionResp]()
+}
+
+// OnResumeTask applies the two-key recovery fence and re-queues the task.
+//
+//sofa:rpc method=ResumeTask req=*tasktypes.ResumeTaskReq resp=*tasktypes.ResumeTaskResp
+func OnResumeTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.ResumeTaskReq) *tasktypes.ResumeTaskResp {
+	outcome := actorspec.Eval[ResumeOutcome](dom.ResumeTask(req))
+	switch outcome {
+	case ResumeAccepted:
+		if ctrl.TerminalStatus == "none" && (ctrl.Status == "DECISION_ANSWERED" || ctrl.Status == "PAUSED") {
+			ctrl.Status = "QUEUED"
+			ctrl.Attempt = ctrl.Attempt + 1
+			ctrl.ControlVersion = ctrl.ControlVersion + 1
+			ctrl.DecisionID = "none"
+			ctrl.LeaseHeld = false
+		}
+	case ResumeStale:
+	case ResumeRejected:
+	}
+	return actorspec.DomainResp[*tasktypes.ResumeTaskResp]()
+}
+
+// OnPauseTask converges the task to zero leases.
+//
+//sofa:rpc method=PauseTask req=*tasktypes.PauseTaskReq resp=*tasktypes.PauseTaskResp
+func OnPauseTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.PauseTaskReq) *tasktypes.PauseTaskResp {
+	outcome := actorspec.Eval[PauseOutcome](dom.PauseTask(req))
+	switch outcome {
+	case PauseAccepted:
+		if ctrl.TerminalStatus == "none" && ctrl.Status != "PAUSING" && ctrl.Status != "PAUSED" {
+			if ctrl.LeaseHeld {
+				ctrl.Status = "PAUSING"
+				actorspec.SetAdd(&ctrl.PendingReleases, "l1")
+				ctrl.LeaseHeld = false
+			} else {
+				ctrl.Status = "PAUSED"
+			}
+		}
+	case PausePaused:
+		ctrl.LeaseHeld = false
+	case PauseRejected:
+	}
+	return actorspec.DomainResp[*tasktypes.PauseTaskResp]()
+}
+
+// OnCancelTask cancels an active task or intercepts a pre-submit one.
+//
+//sofa:rpc method=CancelTask req=*tasktypes.CancelTaskReq resp=*tasktypes.CancelTaskResp
+func OnCancelTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.CancelTaskReq) *tasktypes.CancelTaskResp {
+	outcome := actorspec.Eval[CancelOutcome](dom.CancelTask(req))
+	switch outcome {
+	case CancelAccepted:
+		if ctrl.TerminalStatus == "none" {
+			ctrl.Status = "CANCELED"
+			ctrl.TerminalStatus = "CANCELED"
+			ctrl.TerminalAcked = false
+			ctrl.ArtifactPinned = true
+			if ctrl.LeaseHeld {
+				actorspec.SetAdd(&ctrl.PendingReleases, "l1")
+			}
+			ctrl.LeaseHeld = false
+		}
+	case CancelTerminal:
+		ctrl.Status = "CANCELED"
+		ctrl.TerminalStatus = "CANCELED"
+		ctrl.ArtifactPinned = true
+		if ctrl.LeaseHeld {
+			actorspec.SetAdd(&ctrl.PendingReleases, "l1")
+		}
+		ctrl.LeaseHeld = false
+	case CancelRejected:
+	}
+	return actorspec.DomainResp[*tasktypes.CancelTaskResp]()
+}
+
+// OnAckTaskTerminal adopts the terminal receipt and releases the pin.
+//
+//sofa:rpc method=AckTaskTerminal req=*tasktypes.AckTaskTerminalReq resp=*tasktypes.AckTaskTerminalResp
+func OnAckTaskTerminal(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.AckTaskTerminalReq) *tasktypes.AckTaskTerminalResp {
+	outcome := actorspec.Eval[TaskAckOutcome](dom.AckTaskTerminal(req))
+	switch outcome {
+	case TaskAckAccepted:
+		if ctrl.TerminalStatus != "none" {
+			ctrl.TerminalAcked = true
+			ctrl.ArtifactPinned = false
+		}
+	case TaskAckDeduped:
+		if ctrl.TerminalStatus != "none" {
+			ctrl.TerminalAcked = true
+			ctrl.ArtifactPinned = false
+		}
+	case TaskAckRejected:
+	}
+	return actorspec.DomainResp[*tasktypes.AckTaskTerminalResp]()
+}
+
+// OnConfirmRelease clears a release obligation only after ClosedClaims.
+//
+//sofa:rpc method=ConfirmRelease req=*tasktypes.ConfirmReleaseReq resp=*tasktypes.ConfirmReleaseResp
+func OnConfirmRelease(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.ConfirmReleaseReq) *tasktypes.ConfirmReleaseResp {
+	outcome := actorspec.Eval[TaskReleaseOutcome](dom.ConfirmRelease(req))
+	switch outcome {
+	case TaskReleaseCleared:
+		actorspec.SetDel(&ctrl.PendingReleases, "l1")
+	case TaskReleasePaused:
+		actorspec.SetDel(&ctrl.PendingReleases, "l1")
+		if ctrl.Status == "PAUSING" {
+			ctrl.Status = "PAUSED"
+		}
+	case TaskReleaseUnknown:
+	case TaskReleaseRejected:
+	}
+	return actorspec.DomainResp[*tasktypes.ConfirmReleaseResp]()
+}
+
+// OnRetryQueues is the durable reminder-driven flush turn.
+//
+//sofa:rpc method=RetryQueues req=*tasktypes.RetryQueuesReq resp=*tasktypes.RetryQueuesResp reminder=task-pending-retry
+func OnRetryQueues(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.RetryQueuesReq) *tasktypes.RetryQueuesResp {
+	outcome := actorspec.Eval[TaskSweepOutcome](dom.RetryQueues(req))
+	switch outcome {
+	case TaskSweepApplied:
+	case TaskSweepIdle:
+	}
+	return actorspec.DomainResp[*tasktypes.RetryQueuesResp]()
+}
+
+// Query_GetTask projects the durable task snapshot.
+//
+//sofa:rpc method=GetTask req=*tasktypes.GetTaskReq resp=*tasktypes.GetTaskResp
+func Query_GetTask(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.GetTaskReq) *tasktypes.GetTaskResp {
+	return dom.ProjectTask(req)
+}
+
+// Inv_TerminalZeroLease asserts every terminal state holds zero leases.
+func Inv_TerminalZeroLease(ctrl *TaskCtrl) bool {
+	return actorspec.Implies(ctrl.TerminalStatus != "none", !ctrl.LeaseHeld)
+}
+
+// Inv_WaitingZeroLease asserts waiting and paused states hold zero leases.
+func Inv_WaitingZeroLease(ctrl *TaskCtrl) bool {
+	return actorspec.Implies(ctrl.Status == "WAITING_HUMAN" || ctrl.Status == "DECISION_ANSWERED" ||
+		ctrl.Status == "PAUSED", !ctrl.LeaseHeld)
+}
+
+// Inv_PinnedUntilAck asserts an unacknowledged terminal receipt keeps its pin.
+func Inv_PinnedUntilAck(ctrl *TaskCtrl) bool {
+	return actorspec.Implies(ctrl.TerminalStatus != "none" && !ctrl.TerminalAcked, ctrl.ArtifactPinned)
+}
+
+// Inv_PendingReleaseConverging asserts a release obligation is only retained by
+// a convergence or terminal state.
+func Inv_PendingReleaseConverging(ctrl *TaskCtrl) bool {
+	return actorspec.Implies(actorspec.SetLen(ctrl.PendingReleases) > 0,
+		ctrl.Status == "PAUSING" || ctrl.Status == "SUCCEEDED" || ctrl.Status == "FAILED" ||
+			ctrl.Status == "CANCELED")
+}

@@ -68,6 +68,18 @@ type Config[TCtrl any, TDom any] struct {
 	// one, because both the in-memory and the Dapr state manager round-trip the
 	// envelope through JSON: only identical bytes reconstruct an identical state.
 	SkipUnchangedSave bool
+	// BeforeSave runs INSIDE the Actor turn lock immediately before every
+	// SaveAtomic. It is the write-ahead reminder hook: an actor that stages a
+	// durable outbox or release obligation registers the retry reminder here and
+	// returns any registration error, which aborts the save and leaves the prior
+	// committed state intact. The hook may append outbox rows that were staged in
+	// the domain document; those rows become durable in the same atomic save.
+	BeforeSave func(ctx context.Context, env *PersistedEnvelope[TCtrl, TDom]) error
+	// KeepReminder decides whether the retry reminder must stay armed after a
+	// flush drained the outbox. A nil hook preserves the historical behaviour
+	// (empty outbox => unregister). TaskActor overrides it so PendingReleases
+	// keep the reminder alive until ClosedClaims confirmation.
+	KeepReminder func(ctrl TCtrl, dom TDom) bool
 }
 
 // Runtime is the generated Actor's persistence, outbox and reminder adapter.
@@ -246,6 +258,14 @@ func (r *Runtime[TCtrl, TDom]) LoadEnvelopeSeeded(
 // committed one is not written at all: the turn changed nothing a reader could
 // observe, so the StateStore round-trip is pure overhead.
 func (r *Runtime[TCtrl, TDom]) SaveAtomic(ctx context.Context, sm actor.StateManagerContext, env PersistedEnvelope[TCtrl, TDom]) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if r.cfg.BeforeSave != nil {
+		if err := r.cfg.BeforeSave(ctx, &env); err != nil {
+			return err
+		}
+	}
 	if !r.cfg.SkipUnchangedSave {
 		return SaveAtomic(ctx, sm, r.cfg.ActorType, r.actorID, env)
 	}
@@ -317,8 +337,13 @@ func (r *Runtime[TCtrl, TDom]) FlushHeadOutbox(
 		return err
 	}
 	if len(env.Outbox) == 0 {
+		if !r.keepReminder(env.Control, env.Domain) {
+			// Unregister strictly inside the turn-lock critical section, where the
+			// empty queue was observed, so a concurrent turn can never lose the
+			// retry timer it just armed.
+			r.unregisterAckReminder(ctx, effectiveID)
+		}
 		mu.Unlock()
-		r.unregisterAckReminder(ctx, effectiveID)
 		// The turn committed and has nothing to deliver: this is still the point
 		// where post-commit side effects may run.
 		r.afterCommit(ctx)
@@ -423,10 +448,12 @@ func (r *Runtime[TCtrl, TDom]) AckOutbox(
 		}
 	}
 	empty := len(env.Outbox) == 0
+	if empty && !r.keepReminder(env.Control, env.Domain) {
+		r.unregisterAckReminder(ctx, effectiveID)
+	}
 	mu.Unlock()
 
 	if empty {
-		r.unregisterAckReminder(ctx, effectiveID)
 		return &protocol.AckOutboxResp{Cleared: cleared, Empty: true}, nil
 	}
 	if cleared && wasHead {
@@ -507,8 +534,10 @@ func (r *Runtime[TCtrl, TDom]) drainFallback(
 			return err
 		}
 		if len(remaining) == 0 {
+			if !r.keepReminder(env.Control, env.Domain) {
+				r.unregisterAckReminder(ctx, effectiveID)
+			}
 			mu.Unlock()
-			r.unregisterAckReminder(ctx, effectiveID)
 			return nil
 		}
 		head = remaining[0]
@@ -517,6 +546,13 @@ func (r *Runtime[TCtrl, TDom]) drainFallback(
 		}
 		mu.Unlock()
 	}
+}
+
+func (r *Runtime[TCtrl, TDom]) keepReminder(ctrl TCtrl, dom TDom) bool {
+	if r.cfg.KeepReminder == nil {
+		return false
+	}
+	return r.cfg.KeepReminder(ctrl, dom)
 }
 
 func (r *Runtime[TCtrl, TDom]) ackRetryPeriod() time.Duration {

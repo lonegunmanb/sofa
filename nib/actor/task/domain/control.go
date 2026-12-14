@@ -1,0 +1,171 @@
+package domain
+
+import (
+	"time"
+
+	tasktypes "github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/model"
+)
+
+// SubmitDecision records a human answer and parks the task in the static
+// DECISION_ANSWERED state. It never enqueues or acquires a slot.
+func SubmitDecision(st *State, req *tasktypes.SubmitDecisionReq, now time.Time) (DecisionVerdict, *tasktypes.SubmitDecisionResp) {
+	if st == nil || req == nil || st.Task == nil {
+		return DecisionRejected, &tasktypes.SubmitDecisionResp{Reason: "task does not exist"}
+	}
+	rec := st.Task
+	if rec.Generation != req.Generation || req.DecisionID == "" {
+		return DecisionRejected, &tasktypes.SubmitDecisionResp{Reason: "identity or decision_id mismatch"}
+	}
+	if rec.Status != model.TaskStatusWaitingHuman {
+		return DecisionRejected, &tasktypes.SubmitDecisionResp{Reason: "task is not waiting for a human decision"}
+	}
+	rec.Status = model.TaskStatusDecisionAnswered
+	rec.PendingDecisionID = req.DecisionID
+	rec.DecisionAnswer = cloneRaw(req.Answer)
+	rec.UpdatedAt = now.UTC()
+	return DecisionAccepted, &tasktypes.SubmitDecisionResp{Accepted: true}
+}
+
+// Resume applies the two-key recovery fence: ControlVersion must increase
+// strictly and a decision resume must name the exact pending DecisionID.
+func Resume(st *State, req *tasktypes.ResumeTaskReq, now time.Time) (ResumeVerdict, *tasktypes.ResumeTaskResp) {
+	if st == nil || req == nil || st.Task == nil {
+		return ResumeRejected, &tasktypes.ResumeTaskResp{Reason: "task does not exist"}
+	}
+	rec := st.Task
+	if rec.Generation != req.Generation {
+		return ResumeStale, &tasktypes.ResumeTaskResp{Status: rec.Status, Reason: "generation mismatch"}
+	}
+	if req.ControlVersion <= rec.AppliedControlVersion {
+		return ResumeStale, &tasktypes.ResumeTaskResp{Status: rec.Status, Reason: "control_version must strictly increase"}
+	}
+	if verdict, resp := resumeStatus(rec, req, now); verdict != "" {
+		return verdict, resp
+	}
+	return ResumeAccepted, &tasktypes.ResumeTaskResp{Accepted: true, Status: rec.Status}
+}
+
+func resumeStatus(rec *TaskRecord, req *tasktypes.ResumeTaskReq, now time.Time) (ResumeVerdict, *tasktypes.ResumeTaskResp) {
+	switch rec.Status {
+	case model.TaskStatusDecisionAnswered:
+		if req.DecisionID == "" || req.DecisionID != rec.PendingDecisionID {
+			return ResumeRejected, &tasktypes.ResumeTaskResp{Status: rec.Status, Reason: "decision_id does not match the pending answer"}
+		}
+	case model.TaskStatusPaused:
+	default:
+		return ResumeRejected, &tasktypes.ResumeTaskResp{Status: rec.Status, Reason: "task is not resumable"}
+	}
+	rec.AppliedControlVersion = req.ControlVersion
+	rec.Attempt++
+	rec.Status = model.TaskStatusQueued
+	rec.PendingDecisionID = ""
+	rec.LeaseID, rec.LeaseKey = "", ""
+	rec.UpdatedAt = now.UTC()
+	return "", nil
+}
+
+// Pause converges an active task to zero leases. A waiting task pauses
+// immediately; an executing task enters PAUSING until ClosedClaims confirmation.
+func Pause(st *State, req *tasktypes.PauseTaskReq, now time.Time) (PauseVerdict, *tasktypes.PauseTaskResp) {
+	if st == nil || req == nil {
+		return PauseRejected, &tasktypes.PauseTaskResp{Reason: "nil request or state"}
+	}
+	if st.Task == nil {
+		WriteTombstone(st, req.TaskID, req.Generation, "PAUSE", req.Reason, now)
+		return PausePaused, &tasktypes.PauseTaskResp{Accepted: true, Status: model.TaskStatusPaused}
+	}
+	rec := st.Task
+	if rec.Generation != req.Generation {
+		return PauseRejected, &tasktypes.PauseTaskResp{Reason: "generation mismatch"}
+	}
+	if rec.Status == model.TaskStatusPaused || rec.Status == model.TaskStatusPausing {
+		return PausePaused, &tasktypes.PauseTaskResp{Accepted: true, Status: rec.Status}
+	}
+	if rec.Status.IsTerminal() {
+		return PauseRejected, &tasktypes.PauseTaskResp{Status: rec.Status, Reason: "terminal task cannot pause"}
+	}
+	if req.ControlVersion <= rec.AppliedControlVersion {
+		return PauseRejected, &tasktypes.PauseTaskResp{Status: rec.Status, Reason: "control_version must strictly increase"}
+	}
+	applyPause(rec, st, req.ControlVersion, now)
+	return PauseAccepted, &tasktypes.PauseTaskResp{Accepted: true, Status: rec.Status}
+}
+
+func applyPause(rec *TaskRecord, st *State, version uint64, now time.Time) {
+	rec.AppliedControlVersion = version
+	rec.UpdatedAt = now.UTC()
+	if isWaiting(rec.Status) || rec.LeaseID == "" {
+		rec.Status = model.TaskStatusPaused
+		return
+	}
+	st.PendingReleases = append(st.PendingReleases, tasktypes.PendingRelease{
+		LeaseID: rec.LeaseID, LeaseKey: rec.LeaseKey, RequestedAt: now.UTC(),
+	})
+	rec.Status = model.TaskStatusPausing
+	rec.LeaseID, rec.LeaseKey = "", ""
+}
+
+// Cancel terminates an active task or writes a pre-submit interception record.
+func Cancel(st *State, req *tasktypes.CancelTaskReq, now time.Time) (CancelVerdict, *tasktypes.CancelTaskResp, error) {
+	if st == nil || req == nil {
+		return CancelRejected, &tasktypes.CancelTaskResp{Reason: "nil request or state"}, nil
+	}
+	if st.Task == nil {
+		WriteTombstone(st, req.TaskID, req.Generation, "CANCEL", req.Reason, now)
+		return CancelAccepted, &tasktypes.CancelTaskResp{Accepted: true, Status: model.TaskStatusCanceled}, nil
+	}
+	rec := st.Task
+	if rec.Generation != req.Generation {
+		return CancelRejected, &tasktypes.CancelTaskResp{Reason: "generation mismatch"}, nil
+	}
+	if rec.Status.IsTerminal() {
+		return CancelTerminal, &tasktypes.CancelTaskResp{Accepted: true, Status: rec.Status}, nil
+	}
+	if req.ControlVersion <= rec.AppliedControlVersion && rec.AppliedControlVersion != 0 {
+		return CancelRejected, &tasktypes.CancelTaskResp{Status: rec.Status, Reason: "control_version must strictly increase"}, nil
+	}
+	rec.AppliedControlVersion = req.ControlVersion
+	if _, err := finalizeTerminal(st, model.TaskStatusCanceled, "", nil, now, now); err != nil {
+		return CancelRejected, &tasktypes.CancelTaskResp{Reason: err.Error()}, err
+	}
+	return CancelAccepted, &tasktypes.CancelTaskResp{Accepted: true, Status: model.TaskStatusCanceled}, nil
+}
+
+// ConfirmRelease clears one PendingRelease obligation only after the registry
+// confirms the claim key reached ClosedClaims. PAUSING converges to PAUSED once
+// the last release is confirmed.
+func ConfirmRelease(st *State, req *tasktypes.ConfirmReleaseReq, now time.Time) (ReleaseVerdict, *tasktypes.ConfirmReleaseResp) {
+	if st == nil || req == nil || st.Task == nil {
+		return ReleaseUnknown, &tasktypes.ConfirmReleaseResp{Reason: "task does not exist"}
+	}
+	if st.Task.Generation != req.Generation {
+		return ReleaseRejected, &tasktypes.ConfirmReleaseResp{Status: st.Task.Status, Reason: "generation mismatch"}
+	}
+	if !req.Closed {
+		return ReleaseRejected, &tasktypes.ConfirmReleaseResp{Status: st.Task.Status, Reason: "registry has not confirmed ClosedClaims"}
+	}
+	index := releaseIndex(st.PendingReleases, req.LeaseID, req.LeaseKey)
+	if index < 0 {
+		return ReleaseUnknown, &tasktypes.ConfirmReleaseResp{Status: st.Task.Status, Reason: "release obligation not found"}
+	}
+	st.PendingReleases = append(st.PendingReleases[:index], st.PendingReleases[index+1:]...)
+	if st.Task.Status == model.TaskStatusPausing && len(st.PendingReleases) == 0 {
+		st.Task.Status = model.TaskStatusPaused
+		st.Task.UpdatedAt = now.UTC()
+		return ReleasePaused, &tasktypes.ConfirmReleaseResp{Released: true, Status: model.TaskStatusPaused}
+	}
+	return ReleaseCleared, &tasktypes.ConfirmReleaseResp{Released: true, Status: st.Task.Status}
+}
+
+func releaseIndex(releases []tasktypes.PendingRelease, leaseID, leaseKey string) int {
+	for i, release := range releases {
+		if leaseID != "" && release.LeaseID == leaseID {
+			return i
+		}
+		if leaseKey != "" && release.LeaseKey == leaseKey {
+			return i
+		}
+	}
+	return -1
+}

@@ -1,0 +1,194 @@
+package task
+
+import (
+	"time"
+
+	tasktypes "github.com/lonegunmanb/sofa/nib/actor/task"
+	taskdomain "github.com/lonegunmanb/sofa/nib/actor/task/domain"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
+)
+
+// TaskDomain is the rich persisted decision document of the generated actor.
+type TaskDomain = taskdomain.State
+
+// ActorType is the Dapr actor type served by the generated state machine.
+const ActorType = tasktypes.ActorType
+
+// Config is the runtime configuration specialised to this actor's states.
+type Config = actorrt.Config[TaskCtrl, TaskDomain]
+
+// NewTaskDomain returns an empty task domain.
+func NewTaskDomain() TaskDomain { return taskdomain.NewState() }
+
+// TaskLogic is the hand-written decision boundary of the generated actor.
+type TaskLogic struct {
+	now  func() time.Time
+	deps *taskDeps
+}
+
+var _ TaskDomainLogic = (*TaskLogic)(nil)
+
+// NewTaskLogic returns logic using the wall clock.
+func NewTaskLogic() *TaskLogic {
+	return NewTaskLogicWithClock(nil)
+}
+
+// NewTaskLogicWithClock returns logic with an injected clock for deterministic
+// tests.
+func NewTaskLogicWithClock(now func() time.Time) *TaskLogic {
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	return &TaskLogic{now: now}
+}
+
+// IsActorDomainLogic marks the type as generated-actor domain logic.
+func (l *TaskLogic) IsActorDomainLogic() {}
+
+func (l *TaskLogic) clock() time.Time {
+	if l == nil || l.now == nil {
+		return time.Time{}
+	}
+	return l.now()
+}
+
+// SubmitTask delegates to the pure submission decision.
+func (l *TaskLogic) SubmitTask(_ TaskCtrl, dom TaskDomain, req *tasktypes.SubmitTaskReq) (TaskDomain, SubmitOutcome, *tasktypes.SubmitTaskResp, error) {
+	verdict, resp := taskdomain.Submit(&dom, req, l.clock())
+	switch verdict {
+	case taskdomain.SubmitAccepted:
+		return dom, SubmitAccepted, resp, nil
+	case taskdomain.SubmitDuplicate:
+		return dom, SubmitDuplicate, resp, nil
+	default:
+		return dom, SubmitRejected, resp, nil
+	}
+}
+
+// Checkpoint delegates to the fenced checkpoint decision.
+func (l *TaskLogic) Checkpoint(_ TaskCtrl, dom TaskDomain, req *tasktypes.CheckpointReq) (TaskDomain, CheckpointOutcome, *tasktypes.CheckpointResp, error) {
+	verdict, resp := taskdomain.Checkpoint(&dom, req, l.clock())
+	switch verdict {
+	case taskdomain.CheckpointAccepted:
+		return dom, CheckpointAccepted, resp, nil
+	case taskdomain.CheckpointStale:
+		return dom, CheckpointStale, resp, nil
+	default:
+		return dom, CheckpointRejected, resp, nil
+	}
+}
+
+// CompleteTask delegates to the terminal settlement decision.
+func (l *TaskLogic) CompleteTask(_ TaskCtrl, dom TaskDomain, req *tasktypes.CompleteTaskReq) (TaskDomain, CompleteOutcome, *tasktypes.CompleteTaskResp, error) {
+	verdict, resp, err := taskdomain.Complete(&dom, req, l.clock())
+	if err != nil {
+		return dom, CompleteRejected, resp, err
+	}
+	switch verdict {
+	case taskdomain.CompleteAccepted:
+		return dom, CompleteAccepted, resp, nil
+	case taskdomain.CompleteDuplicate:
+		return dom, CompleteDuplicate, resp, nil
+	case taskdomain.CompleteStale:
+		return dom, CompleteStale, resp, nil
+	default:
+		return dom, CompleteRejected, resp, nil
+	}
+}
+
+// SubmitDecision records a human answer without queueing.
+func (l *TaskLogic) SubmitDecision(_ TaskCtrl, dom TaskDomain, req *tasktypes.SubmitDecisionReq) (TaskDomain, DecisionOutcome, *tasktypes.SubmitDecisionResp, error) {
+	verdict, resp := taskdomain.SubmitDecision(&dom, req, l.clock())
+	if verdict == taskdomain.DecisionAccepted {
+		return dom, DecisionAccepted, resp, nil
+	}
+	return dom, DecisionRejected, resp, nil
+}
+
+// ResumeTask applies the two-key recovery fence.
+func (l *TaskLogic) ResumeTask(_ TaskCtrl, dom TaskDomain, req *tasktypes.ResumeTaskReq) (TaskDomain, ResumeOutcome, *tasktypes.ResumeTaskResp, error) {
+	verdict, resp := taskdomain.Resume(&dom, req, l.clock())
+	switch verdict {
+	case taskdomain.ResumeAccepted:
+		return dom, ResumeAccepted, resp, nil
+	case taskdomain.ResumeStale:
+		return dom, ResumeStale, resp, nil
+	default:
+		return dom, ResumeRejected, resp, nil
+	}
+}
+
+// PauseTask converges the task to zero leases.
+func (l *TaskLogic) PauseTask(_ TaskCtrl, dom TaskDomain, req *tasktypes.PauseTaskReq) (TaskDomain, PauseOutcome, *tasktypes.PauseTaskResp, error) {
+	verdict, resp := taskdomain.Pause(&dom, req, l.clock())
+	switch verdict {
+	case taskdomain.PauseAccepted:
+		return dom, PauseAccepted, resp, nil
+	case taskdomain.PausePaused:
+		return dom, PausePaused, resp, nil
+	default:
+		return dom, PauseRejected, resp, nil
+	}
+}
+
+// CancelTask cancels or pre-submit-intercepts a task.
+func (l *TaskLogic) CancelTask(_ TaskCtrl, dom TaskDomain, req *tasktypes.CancelTaskReq) (TaskDomain, CancelOutcome, *tasktypes.CancelTaskResp, error) {
+	verdict, resp, err := taskdomain.Cancel(&dom, req, l.clock())
+	if err != nil {
+		return dom, CancelRejected, resp, err
+	}
+	switch verdict {
+	case taskdomain.CancelAccepted:
+		return dom, CancelAccepted, resp, nil
+	case taskdomain.CancelTerminal:
+		return dom, CancelTerminal, resp, nil
+	default:
+		return dom, CancelRejected, resp, nil
+	}
+}
+
+// AckTaskTerminal adopts the terminal receipt and releases the pin.
+func (l *TaskLogic) AckTaskTerminal(_ TaskCtrl, dom TaskDomain, req *tasktypes.AckTaskTerminalReq) (TaskDomain, TaskAckOutcome, *tasktypes.AckTaskTerminalResp, error) {
+	verdict, resp := taskdomain.AckTerminal(&dom, req, l.clock())
+	switch verdict {
+	case taskdomain.AckAccepted:
+		return dom, TaskAckAccepted, resp, nil
+	case taskdomain.AckDeduped:
+		return dom, TaskAckDeduped, resp, nil
+	default:
+		return dom, TaskAckRejected, resp, nil
+	}
+}
+
+// ConfirmRelease clears a release only after ClosedClaims confirmation.
+func (l *TaskLogic) ConfirmRelease(_ TaskCtrl, dom TaskDomain, req *tasktypes.ConfirmReleaseReq) (TaskDomain, TaskReleaseOutcome, *tasktypes.ConfirmReleaseResp, error) {
+	verdict, resp := taskdomain.ConfirmRelease(&dom, req, l.clock())
+	switch verdict {
+	case taskdomain.ReleaseCleared:
+		return dom, TaskReleaseCleared, resp, nil
+	case taskdomain.ReleasePaused:
+		return dom, TaskReleasePaused, resp, nil
+	case taskdomain.ReleaseUnknown:
+		return dom, TaskReleaseUnknown, resp, nil
+	default:
+		return dom, TaskReleaseRejected, resp, nil
+	}
+}
+
+// RetryQueues sweeps expired retention records on a reminder turn. The durable
+// PendingReleases retry is driven by the post-commit hook in actor.go: every
+// generated turn flushes after its commit, and AfterCommit then attempts every
+// outstanding registry release outside the turn lock.
+func (l *TaskLogic) RetryQueues(_ TaskCtrl, dom TaskDomain, _ *tasktypes.RetryQueuesReq) (TaskDomain, TaskSweepOutcome, *tasktypes.RetryQueuesResp, error) {
+	verdict := taskdomain.Sweep(&dom, l.clock())
+	resp := &tasktypes.RetryQueuesResp{Swept: verdict == taskdomain.SweepApplied}
+	if verdict == taskdomain.SweepApplied {
+		return dom, TaskSweepApplied, resp, nil
+	}
+	return dom, TaskSweepIdle, resp, nil
+}
+
+// QueryProjectTask projects the durable task snapshot.
+func (l *TaskLogic) QueryProjectTask(_ TaskCtrl, dom TaskDomain, req *tasktypes.GetTaskReq) (*tasktypes.GetTaskResp, error) {
+	return taskdomain.Project(dom, *req), nil
+}
