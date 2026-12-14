@@ -11,6 +11,11 @@ func openBlobFile(path string) (*os.File, error) {
 	return os.Open(path)
 }
 
-func renameFile(oldpath, newpath string) error {
+func renameFilePlatform(oldpath, newpath string) error {
 	return os.Rename(oldpath, newpath)
+}
+
+func isTransientRenamePlatformError(error) bool {
+	// os.ErrPermission already covers POSIX EACCES/EPERM.
+	return false
 }
