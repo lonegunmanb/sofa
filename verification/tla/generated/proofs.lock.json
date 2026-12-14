@@ -82,6 +82,19 @@
       "cfg_file": "verification/tla/generated/Publication.cfg",
       "artifact_sha256": "73c266435188b3091e8b4c1de6fd9a867dec6be9e23b7fa4627e2b18ab3850d3",
       "distinct_states": 1161057
+    },
+    "Task": {
+      "kind": "single",
+      "actors": [
+        "TaskActor"
+      ],
+      "source_specs": [
+        "contracts/actors/task_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/Task.tla",
+      "cfg_file": "verification/tla/generated/Task.cfg",
+      "artifact_sha256": "2ace5cb853432625590f30cfa7e9d6eaa5afaebba99ffdf85736b7697ea167f8",
+      "distinct_states": 148
     }
   }
 }

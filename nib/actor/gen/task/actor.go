@@ -1,0 +1,349 @@
+package task
+
+import (
+	"context"
+	"fmt"
+	"sync/atomic"
+	"time"
+
+	"github.com/dapr/go-sdk/actor"
+
+	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	tasktypes "github.com/lonegunmanb/sofa/nib/actor/task"
+	taskdomain "github.com/lonegunmanb/sofa/nib/actor/task/domain"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
+	"github.com/lonegunmanb/sofa/nib/protocol"
+)
+
+// Options configures the generated TaskActor boundaries.
+type Options struct {
+	ReminderScheduler actorrt.ReminderScheduler
+	Clock             func() time.Time
+	Pinner            tasktypes.ArtifactPinner
+	Releaser          tasktypes.ClaimReleaser
+	RelayPublisher    relay.Publisher
+	HasDaprClient     bool
+	Fallback          actorrt.FallbackHandler
+	BaseContext       func() context.Context
+}
+
+// taskDeps holds the per-instance boundaries of the generated actor. It lives
+// on the hand-written TaskLogic because a spec without Effects generates no fx
+// field on the actor struct.
+type taskDeps struct {
+	actor             *TaskActor
+	reminderScheduler actorrt.ReminderScheduler
+	pinner            tasktypes.ArtifactPinner
+	releaser          tasktypes.ClaimReleaser
+	clock             func() time.Time
+	baseContext       func() context.Context
+	releasing         atomic.Bool
+}
+
+var _ actor.ReminderCallee = (*TaskActor)(nil)
+
+func (d *taskDeps) ctx() context.Context {
+	if d != nil && d.baseContext != nil {
+		if ctx := d.baseContext(); ctx != nil {
+			return ctx
+		}
+	}
+	return context.Background()
+}
+
+// NewTaskActor constructs the generated TaskActor state machine.
+func NewTaskActor(opts Options) *TaskActor {
+	clock := opts.Clock
+	if clock == nil {
+		clock = func() time.Time { return time.Now().UTC() }
+	}
+	a := &TaskActor{}
+	deps := &taskDeps{
+		actor:             a,
+		reminderScheduler: opts.ReminderScheduler,
+		pinner:            opts.Pinner,
+		releaser:          opts.Releaser,
+		clock:             clock,
+		baseContext:       opts.BaseContext,
+	}
+	logic := NewTaskLogicWithClock(clock)
+	logic.deps = deps
+	a.logic = logic
+	a.rt = actorrt.NewRuntime[TaskCtrl, TaskDomain]("", actorrt.Config[TaskCtrl, TaskDomain]{
+		ActorType:         ActorType,
+		Boundary:          protocol.BoundaryWorkerToActor,
+		AckReminderName:   tasktypes.RetryReminderName,
+		AckRetryPeriod:    tasktypes.RetryPeriod,
+		ActorIDFunc:       a.ID,
+		ReminderScheduler: opts.ReminderScheduler,
+		RelayPublisher:    opts.RelayPublisher,
+		HasDaprClient:     opts.HasDaprClient,
+		Fallback:          opts.Fallback,
+		BeforeSave:        deps.beforeSave,
+		KeepReminder:      deps.keepReminder,
+		AfterCommit:       deps.afterCommit,
+	})
+	return a
+}
+
+// SetStateManager binds Dapr-backed persistence when a client is available and
+// otherwise keeps direct state-manager injection for unit tests.
+func (a *TaskActor) SetStateManager(sm actor.StateManagerContext) {
+	a.ServerImplBaseCtx.SetStateManager(sm)
+	ctx := a.baseContext()
+	a.ensureRetryReminder(ctx)
+	if deps := a.deps(); deps != nil {
+		deps.afterCommit(ctx)
+	}
+}
+
+func (a *TaskActor) baseContext() context.Context {
+	if deps := a.deps(); deps != nil {
+		return deps.ctx()
+	}
+	return context.Background()
+}
+
+func (a *TaskActor) deps() *taskDeps {
+	if a == nil {
+		return nil
+	}
+	logic, ok := a.logic.(*TaskLogic)
+	if !ok || logic == nil {
+		return nil
+	}
+	return logic.deps
+}
+
+// ensureRetryReminder re-arms the durable retry timer after activation. The
+// original save already registered it write-ahead, so a failure here is not a
+// state-safety violation; the next turn retries registration.
+func (a *TaskActor) ensureRetryReminder(ctx context.Context) {
+	deps := a.deps()
+	if deps == nil || deps.reminderScheduler == nil {
+		return
+	}
+	a.turnMu.Lock()
+	env, err := a.loadEnvelope(ctx)
+	a.turnMu.Unlock()
+	if err != nil || !deps.needsRetry(env) {
+		return
+	}
+	_ = deps.registerRetry(ctx)
+}
+
+func (d *taskDeps) beforeSave(ctx context.Context, env *actorrt.PersistedEnvelope[TaskCtrl, TaskDomain]) error {
+	if err := d.materializeOutbox(env); err != nil {
+		return err
+	}
+	if !d.needsRetry(*env) {
+		return nil
+	}
+	return d.registerRetry(ctx)
+}
+
+func (d *taskDeps) keepReminder(_ TaskCtrl, dom TaskDomain) bool {
+	return len(dom.PendingReleases) > 0
+}
+
+func (d *taskDeps) needsRetry(env actorrt.PersistedEnvelope[TaskCtrl, TaskDomain]) bool {
+	return len(env.Outbox) > 0 || len(env.Domain.PendingReleases) > 0
+}
+
+func (d *taskDeps) registerRetry(ctx context.Context) error {
+	if d == nil || d.reminderScheduler == nil {
+		return tasktypes.ErrNoReminderScheduler
+	}
+	actorID := ""
+	if d.actor != nil {
+		actorID = d.actor.ID()
+	}
+	if actorID == "" {
+		return tasktypes.ErrNoReminderScheduler
+	}
+	return d.reminderScheduler.RegisterReminder(
+		ctx, ActorType, actorID, tasktypes.RetryReminderName, tasktypes.RetryPeriod, tasktypes.RetryPeriod,
+	)
+}
+
+// unregisterRetry cancels the durable retry timer. Callers must hold the turn
+// lock and only invoke it once both the outbox and the release queue are empty.
+func (d *taskDeps) unregisterRetry(ctx context.Context) {
+	if d == nil || d.reminderScheduler == nil || d.actor == nil {
+		return
+	}
+	actorID := d.actor.ID()
+	if actorID == "" {
+		return
+	}
+	_ = d.reminderScheduler.UnregisterReminder(ctx, ActorType, actorID, tasktypes.RetryReminderName)
+}
+
+// afterCommit runs outside the turn lock after a committed turn. It attempts
+// every durable PendingRelease once; an unconfirmed release stays in state and
+// the retry reminder re-drives it on the next turn. The atomic guard makes a
+// nested post-commit call from the same actor a no-op.
+func (d *taskDeps) afterCommit(ctx context.Context) {
+	if d == nil || d.actor == nil || d.releaser == nil {
+		return
+	}
+	if d.actor.ID() == "" {
+		return
+	}
+	if !d.releasing.CompareAndSwap(false, true) {
+		return
+	}
+	defer d.releasing.Store(false)
+	for _, work := range d.actor.pendingReleaseWork(ctx) {
+		resp, err := d.releaser.ReleaseClaim(ctx, tasktypes.ReleaseClaimReq{
+			LeaseID: work.release.LeaseID, LeaseKey: work.release.LeaseKey,
+		})
+		if err != nil || !resp.Closed {
+			continue
+		}
+		d.actor.applyClosedRelease(ctx, work)
+	}
+}
+
+// pendingReleaseWork captures the owning task identity with each durable
+// release obligation so the clear turn can rebuild a complete confirmation.
+type pendingReleaseWork struct {
+	taskID     string
+	generation uint64
+	release    tasktypes.PendingRelease
+}
+
+func (a *TaskActor) pendingReleaseWork(ctx context.Context) []pendingReleaseWork {
+	a.turnMu.Lock()
+	defer a.turnMu.Unlock()
+	env, err := a.loadEnvelope(ctx)
+	if err != nil || env.Domain.Task == nil || len(env.Domain.PendingReleases) == 0 {
+		return nil
+	}
+	task := env.Domain.Task
+	works := make([]pendingReleaseWork, 0, len(env.Domain.PendingReleases))
+	for _, release := range env.Domain.PendingReleases {
+		works = append(works, pendingReleaseWork{
+			taskID: task.TaskID, generation: task.Generation, release: release,
+		})
+	}
+	return works
+}
+
+// applyClosedRelease commits one ClosedClaims confirmation. It mirrors the
+// generated ConfirmRelease control projection but never calls a public RPC turn,
+// so the enclosing outbox flush cannot re-enter delivery.
+func (a *TaskActor) applyClosedRelease(ctx context.Context, work pendingReleaseWork) {
+	deps := a.deps()
+	if deps == nil {
+		return
+	}
+	a.turnMu.Lock()
+	defer a.turnMu.Unlock()
+	sm := a.GetStateManager()
+	if sm == nil {
+		return
+	}
+	env, err := a.loadEnvelope(ctx)
+	if err != nil {
+		return
+	}
+	dom, cloneErr := actorrt.CloneDomain(env.Domain)
+	if cloneErr != nil {
+		return
+	}
+	now := deps.clock()
+	verdict, _ := taskdomain.ConfirmRelease(&dom, &tasktypes.ConfirmReleaseReq{
+		TaskID: work.taskID, Generation: work.generation,
+		LeaseID: work.release.LeaseID, LeaseKey: work.release.LeaseKey,
+		Closed: true, ConfirmedAt: now,
+	}, now)
+	if verdict != taskdomain.ReleaseCleared && verdict != taskdomain.ReleasePaused {
+		return
+	}
+	ctrl := cloneTaskCtrl(env.Control)
+	ctrl.PendingReleases = actorrt.SetRemove(ctrl.PendingReleases, "l1")
+	if verdict == taskdomain.ReleasePaused && ctrl.Status == "PAUSING" {
+		ctrl.Status = "PAUSED"
+	}
+	if saveErr := a.saveEnvelope(ctx, sm, ctrl, dom, env.Outbox, env.NextOutboxSeq); saveErr != nil {
+		return
+	}
+	if len(env.Outbox) == 0 && len(dom.PendingEvents) == 0 && !deps.keepReminder(ctrl, dom) {
+		deps.unregisterRetry(ctx)
+	}
+}
+
+// ReminderCall bridges Dapr's durable reminder delivery to the generated
+// DispatchReminder router. Dapr may deliver an empty payload, while RetryQueues
+// takes no inputs, so default it to an empty JSON object.
+func (a *TaskActor) ReminderCall(reminderName string, raw []byte, _, _ string) {
+	payload := raw
+	if len(payload) == 0 {
+		payload = []byte("{}")
+	}
+	_, _ = a.DispatchReminder(a.baseContext(), reminderName, payload)
+}
+
+// materializeOutbox converts staged domain events into the durable outbox of
+// the same atomic save. It enforces the cap before any row becomes visible.
+func (d *taskDeps) materializeOutbox(env *actorrt.PersistedEnvelope[TaskCtrl, TaskDomain]) error {
+	events := env.Domain.PendingEvents
+	if len(env.Outbox)+len(events) > tasktypes.MaxPendingOutboxEvents {
+		return tasktypes.ErrOutboxBackpressure
+	}
+	if len(env.Outbox) > tasktypes.MaxPendingOutboxEvents {
+		return tasktypes.ErrOutboxBackpressure
+	}
+	if len(events) == 0 {
+		return nil
+	}
+	actorID := ""
+	if d.actor != nil {
+		actorID = d.actor.ID()
+	}
+	for _, event := range events {
+		env.NextOutboxSeq++
+		env.Outbox = append(env.Outbox, protocol.OutboxEnvelope{
+			MessageID:       fmt.Sprintf("%s|%s|%d", ActorType, actorID, env.NextOutboxSeq),
+			Boundary:        protocol.HandoffBoundary(event.Boundary),
+			SenderActorType: ActorType,
+			SenderActorID:   actorID,
+			TargetActorType: event.TargetActorType,
+			TargetActorID:   event.TargetActorID,
+			TargetMethod:    event.TargetMethod,
+			Payload:         event.Payload,
+			CreatedAt:       event.CreatedAt,
+			CorrelationID:   event.EventID,
+		})
+	}
+	env.Domain.PendingEvents = nil
+	return nil
+}
+
+// MirrorTerminalPin mirrors the durable terminal pin into an external blob
+// store hook. It is idempotent and best-effort: the durable ArtifactPin record
+// is already committed with the terminal receipt.
+func (a *TaskActor) MirrorTerminalPin(ctx context.Context) error {
+	deps := a.deps()
+	if deps == nil || deps.pinner == nil {
+		return nil
+	}
+	env, err := a.rt.LoadEnvelope(ctx, a.GetStateManager())
+	if err != nil {
+		return err
+	}
+	if env.Domain.Terminal != nil && env.Domain.Task != nil && env.Domain.Task.ArtifactPin.Holder != "" {
+		return deps.pinner.PinArtifacts(ctx, env.Domain.Task.ArtifactPin)
+	}
+	return nil
+}
+
+// ReleaseTerminalPin releases the external mirror of a nib.terminal pin.
+func (a *TaskActor) ReleaseTerminalPin(ctx context.Context, holder string) error {
+	deps := a.deps()
+	if deps == nil || deps.pinner == nil {
+		return nil
+	}
+	return deps.pinner.UnpinArtifacts(ctx, holder)
+}

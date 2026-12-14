@@ -1,0 +1,91 @@
+package domain
+
+// SubmitVerdict is the total submission verdict.
+type SubmitVerdict string
+
+const (
+	SubmitAccepted  SubmitVerdict = "accepted"
+	SubmitDuplicate SubmitVerdict = "duplicate"
+	SubmitRejected  SubmitVerdict = "rejected"
+)
+
+// CheckpointVerdict is the total checkpoint fence verdict.
+type CheckpointVerdict string
+
+const (
+	CheckpointAccepted CheckpointVerdict = "accepted"
+	CheckpointStale    CheckpointVerdict = "stale"
+	CheckpointRejected CheckpointVerdict = "rejected"
+)
+
+// CompleteVerdict is the total terminal settlement verdict.
+type CompleteVerdict string
+
+const (
+	CompleteAccepted  CompleteVerdict = "accepted"
+	CompleteDuplicate CompleteVerdict = "duplicate"
+	CompleteStale     CompleteVerdict = "stale"
+	CompleteRejected  CompleteVerdict = "rejected"
+)
+
+// DecisionVerdict is the human-answer verdict.
+type DecisionVerdict string
+
+const (
+	DecisionAccepted DecisionVerdict = "accepted"
+	DecisionRejected DecisionVerdict = "rejected"
+)
+
+// ResumeVerdict is the two-key recovery verdict.
+type ResumeVerdict string
+
+const (
+	ResumeAccepted ResumeVerdict = "accepted"
+	ResumeStale    ResumeVerdict = "stale"
+	ResumeRejected ResumeVerdict = "rejected"
+)
+
+// PauseVerdict is the pause convergence verdict.
+type PauseVerdict string
+
+const (
+	PauseAccepted PauseVerdict = "accepted"
+	PausePaused   PauseVerdict = "paused"
+	PauseRejected PauseVerdict = "rejected"
+)
+
+// CancelVerdict is the cancellation verdict.
+type CancelVerdict string
+
+const (
+	CancelAccepted CancelVerdict = "accepted"
+	CancelTerminal CancelVerdict = "already_terminal"
+	CancelRejected CancelVerdict = "rejected"
+)
+
+// AckVerdict is the terminal adoption verdict.
+type AckVerdict string
+
+const (
+	AckAccepted AckVerdict = "accepted"
+	AckDeduped  AckVerdict = "deduped"
+	AckRejected AckVerdict = "rejected"
+)
+
+// ReleaseVerdict is the ClosedClaims confirmation verdict.
+type ReleaseVerdict string
+
+const (
+	ReleaseCleared  ReleaseVerdict = "cleared"
+	ReleasePaused   ReleaseVerdict = "paused"
+	ReleaseUnknown  ReleaseVerdict = "unknown"
+	ReleaseRejected ReleaseVerdict = "rejected"
+)
+
+// SweepVerdict is the reminder flush verdict.
+type SweepVerdict string
+
+const (
+	SweepApplied SweepVerdict = "applied"
+	SweepIdle    SweepVerdict = "idle"
+)
