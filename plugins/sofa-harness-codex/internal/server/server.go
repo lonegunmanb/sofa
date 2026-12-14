@@ -28,6 +28,9 @@ const (
 	hostToolTimeout = 30 * time.Minute
 	// hookTimeout bounds a blocked PreToolUse/PostToolUse round trip.
 	hookTimeout = 10 * time.Minute
+	// pendingPostTimeout bounds how long a host tool call waits for earlier
+	// PostToolUse frames to be acknowledged before it is forwarded.
+	pendingPostTimeout = 30 * time.Second
 	// eventBuffer bounds the per-turn notification queue.
 	eventBuffer = 8192
 )
@@ -578,9 +581,18 @@ type session struct {
 	hookPosted         map[string]bool
 	hookDeclined       map[string]bool
 	approvedTools      map[string]string
+	itemAlias          map[string]string
 	hookSeen           map[string]bool
 	hookMissingWarned  map[string]bool
 	stateMu            sync.Mutex
+
+	// postMu tracks PostToolUse frames that were sent but not yet acknowledged
+	// by the host. Host tool calls (notably sofa_complete_work) wait on this
+	// barrier so they cannot race ahead of a release the host still counts as
+	// an in-flight non-host reservation.
+	postMu      sync.Mutex
+	postPending int
+	postIdle    chan struct{}
 }
 
 // beginTurn installs the streaming state for one turn.
@@ -605,6 +617,7 @@ func (s *session) beginTurn(stream harnessv1.AgentHarness_RunTurnServer, router 
 	s.hookPosted = map[string]bool{}
 	s.hookDeclined = map[string]bool{}
 	s.approvedTools = map[string]string{}
+	s.itemAlias = map[string]string{}
 	s.hookSeen = map[string]bool{}
 	s.hookMissingWarned = map[string]bool{}
 	s.toolOutputStreamed = map[string]bool{}
@@ -849,8 +862,26 @@ func (s *session) handleNotification(note appserver.Notification) {
 }
 
 // handleItem converts a thread item lifecycle transition into sofa events.
+//
+// Codex does not guarantee that the app-server item id equals the hook
+// tool_use_id that created the host reservation, and several tool item types
+// (custom/dynamic tools, extensions) are not covered by itemToolName. Resolve
+// the item against live reservations first so a completed tool can never leave
+// a phantom reservation behind just because its type or id shape changed.
 func (s *session) handleItem(started bool, item appserver.ThreadItem) {
 	toolName := itemToolName(item)
+	// Bind only on item/started. Binding on item/completed could misattribute a
+	// completion whose PostToolUse hook already released a different call to an
+	// unrelated live reservation.
+	if toolName == "" {
+		if _, name, ok := s.reservationForItem(item.ID); ok {
+			toolName = name
+		} else if started && isToolItemType(item.Type) {
+			_, toolName, _ = s.bindItem(item.ID, "")
+		}
+	} else if started {
+		_, _, _ = s.bindItem(item.ID, toolName)
+	}
 	if toolName == "" {
 		s.handleAssistantMessage(started, item)
 		return
@@ -936,17 +967,39 @@ func (s *session) handleItemCompleted(item appserver.ThreadItem, toolName string
 			e.ErrorMessage = s.scrubText(failure)
 		}
 	})
-	if s.shouldReportCompletedTool(item.ID, failed) {
-		succeeded := !failed
-		s.afterToolAsync(s.turnContext(), controlRequest{
-			Op:        opPostToolUse,
-			Tool:      toolName,
-			CallID:    item.ID,
-			HookID:    item.ID,
-			Succeeded: &succeeded,
-			Error:     s.scrubText(failure),
-		})
+	s.reportCompletedTool(item.ID, toolName, failed, failure)
+}
+
+// reportCompletedTool releases the reservation that produced this completion.
+// The PostToolUse frame must carry the original pre-tool call id, because that
+// is the key the host reserved; sending the app-server item id instead would
+// leave inFlightNonHost permanently elevated for the turn.
+func (s *session) reportCompletedTool(itemID, toolName string, failed bool, failure string) {
+	callID, reservedName, reserved := s.resolveCompletionReservation(itemID, toolName)
+	reportID := itemID
+	if reserved {
+		reportID = callID
+		if reservedName != "" {
+			toolName = reservedName
+		}
+	} else if !failed || s.hasSameFamilyReservation(toolName) {
+		// A failed item with no reservation is reported only when no live
+		// same-family reservation exists; otherwise the terminal id is an
+		// alias of that reservation and must never be misattributed.
+		return
 	}
+	if !s.shouldReportCompletedTool(reportID, failed) {
+		return
+	}
+	succeeded := !failed
+	s.afterToolAsync(s.turnContext(), controlRequest{
+		Op:        opPostToolUse,
+		Tool:      toolName,
+		CallID:    reportID,
+		HookID:    reportID,
+		Succeeded: &succeeded,
+		Error:     s.scrubText(failure),
+	})
 }
 
 func toolCompletionText(item appserver.ThreadItem, failed bool, failure string) string {
@@ -1054,6 +1107,11 @@ func (s *session) callHostTool(req controlRequest) controlResponse {
 	if router == nil {
 		return controlResponse{Error: "no active turn for host tool " + name}
 	}
+	// Serialize a handoff/completion call behind every PostToolUse frame that
+	// has already been sent. The host dispatches PostToolUse and InvokeHostTool
+	// on independent goroutines, so without this barrier sofa_complete_work
+	// could observe the just-finished tool as still in flight.
+	s.waitForPendingPosts(router)
 	callID := strings.TrimSpace(req.CallID)
 	if callID == "" {
 		callID = newCallID("tool")
@@ -1129,6 +1187,11 @@ func (s *session) gateTool(ctx context.Context, req controlRequest) controlRespo
 	}}); err != nil {
 		return controlResponse{Error: "send pre-tool-use request: " + err.Error()}
 	}
+	// Reserve locally as soon as the host is asked to reserve. If the decision
+	// frame is lost or times out after the host already recorded the call, a
+	// later item completion can still release it instead of leaking until turn
+	// end.
+	s.noteGatePending(req.CallID, name)
 
 	select {
 	case decision := <-ch:
@@ -1153,7 +1216,10 @@ func (s *session) afterTool(ctx context.Context, req controlRequest) controlResp
 	if !ok {
 		return controlResponse{OK: true}
 	}
-	defer router.dropAck(hookID)
+	defer func() {
+		router.dropAck(hookID)
+		s.endPostPending()
+	}()
 	s.waitPostToolAck(ctx, router, waitCh)
 	return controlResponse{OK: true}
 }
@@ -1167,7 +1233,10 @@ func (s *session) afterToolAsync(ctx context.Context, req controlRequest) {
 		return
 	}
 	go func() {
-		defer router.dropAck(hookID)
+		defer func() {
+			router.dropAck(hookID)
+			s.endPostPending()
+		}()
 		s.waitPostToolAck(ctx, router, waitCh)
 	}()
 }
@@ -1192,6 +1261,9 @@ func (s *session) beginAfterTool(req controlRequest) (*turnRouter, chan struct{}
 	if req.Succeeded != nil {
 		succeeded = *req.Succeeded
 	}
+	// Register the pending barrier before Send so a concurrent host tool call
+	// cannot slip between the frame write and the counter increment.
+	s.beginPostPending()
 	waitCh := router.registerAck(hookID)
 	if err := s.send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_PostToolUse{
 		PostToolUse: &harnessv1.PostToolUseRequest{
@@ -1203,6 +1275,10 @@ func (s *session) beginAfterTool(req controlRequest) (*turnRouter, chan struct{}
 		},
 	}}); err != nil {
 		router.dropAck(hookID)
+		s.endPostPending()
+		// The release never reached the host; restore the reservation so the
+		// turn-end sweep can retry it instead of leaking it permanently.
+		s.unmarkHookPosted(req.CallID, name)
 		return nil, nil, "", false
 	}
 	return router, waitCh, hookID, true
@@ -1220,6 +1296,48 @@ func (s *session) waitPostToolAck(ctx context.Context, router *turnRouter, waitC
 	}
 }
 
+// beginPostPending registers an in-flight PostToolUse frame.
+func (s *session) beginPostPending() {
+	s.postMu.Lock()
+	defer s.postMu.Unlock()
+	if s.postPending == 0 {
+		s.postIdle = make(chan struct{})
+	}
+	s.postPending++
+}
+
+// endPostPending marks one PostToolUse frame as fully acknowledged.
+func (s *session) endPostPending() {
+	s.postMu.Lock()
+	defer s.postMu.Unlock()
+	if s.postPending <= 0 {
+		return
+	}
+	s.postPending--
+	if s.postPending == 0 && s.postIdle != nil {
+		close(s.postIdle)
+		s.postIdle = nil
+	}
+}
+
+// waitForPendingPosts blocks a host tool call until every PostToolUse frame
+// sent earlier has been acknowledged by the host, so the host gate has already
+// released those reservations before it evaluates the handoff barrier.
+func (s *session) waitForPendingPosts(router *turnRouter) {
+	s.postMu.Lock()
+	if s.postPending == 0 {
+		s.postMu.Unlock()
+		return
+	}
+	idle := s.postIdle
+	s.postMu.Unlock()
+	select {
+	case <-idle:
+	case <-time.After(pendingPostTimeout):
+	case <-router.closedCh():
+	}
+}
+
 func (s *session) markHookPosted(callID string) bool {
 	if callID == "" {
 		return true
@@ -1232,6 +1350,20 @@ func (s *session) markHookPosted(callID string) bool {
 	s.hookPosted[callID] = true
 	delete(s.approvedTools, callID)
 	return true
+}
+
+// unmarkHookPosted restores a reservation whose PostToolUse frame could not be
+// sent, so a later turn-end sweep can still release it on the host.
+func (s *session) unmarkHookPosted(callID, toolName string) {
+	if callID == "" || s.hookDeclined[callID] {
+		return
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	delete(s.hookPosted, callID)
+	if _, exists := s.approvedTools[callID]; !exists && toolName != "" {
+		s.approvedTools[callID] = toolName
+	}
 }
 
 func (s *session) shouldReportCompletedTool(callID string, failed bool) bool {
@@ -1249,6 +1381,19 @@ func (s *session) shouldReportCompletedTool(callID string, failed bool) bool {
 	return true
 }
 
+func (s *session) noteGatePending(callID, toolName string) {
+	if callID == "" {
+		return
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.hookPosted[callID] || s.hookDeclined[callID] {
+		return
+	}
+	s.hookSeen[callID] = true
+	s.approvedTools[callID] = toolName
+}
+
 func (s *session) recordGateDecision(callID, toolName string, allowed bool) {
 	if callID == "" {
 		return
@@ -1259,6 +1404,9 @@ func (s *session) recordGateDecision(callID, toolName string, allowed bool) {
 	if !allowed {
 		s.hookDeclined[callID] = true
 		delete(s.approvedTools, callID)
+		return
+	}
+	if s.hookPosted[callID] || s.hookDeclined[callID] {
 		return
 	}
 	s.approvedTools[callID] = toolName
@@ -1297,6 +1445,157 @@ func (s *session) toolCallOutstanding(callID string) bool {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	return !s.hookPosted[callID] && !s.hookDeclined[callID] && s.approvedTools[callID] != ""
+}
+
+// hasSameFamilyReservation reports whether a live reservation shares the
+// completed item's tool family, which means the item is an id alias rather than
+// an independent unreserved call.
+func (s *session) hasSameFamilyReservation(toolName string) bool {
+	family := toolFamily(toolName)
+	if family == "" {
+		return false
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	for callID, name := range s.approvedTools {
+		if s.hookPosted[callID] || s.hookDeclined[callID] {
+			continue
+		}
+		if toolFamily(name) == family {
+			return true
+		}
+	}
+	return false
+}
+
+// reservationForItem resolves an app-server item id to the live pre-tool
+// reservation that owns it. Exact ids are the common case; itemAlias covers
+// harnesses (or future codex versions) that report a different id from the
+// hook tool_use_id.
+func (s *session) reservationForItem(itemID string) (string, string, bool) {
+	if itemID == "" {
+		return "", "", false
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.reservationForItemLocked(itemID)
+}
+
+func (s *session) reservationForItemLocked(itemID string) (string, string, bool) {
+	if itemID == "" || s.approvedTools == nil {
+		return "", "", false
+	}
+	if alias, ok := s.itemAlias[itemID]; ok {
+		if name, live := s.approvedTools[alias]; live {
+			return alias, name, true
+		}
+		delete(s.itemAlias, itemID)
+	}
+	if name, live := s.approvedTools[itemID]; live {
+		return itemID, name, true
+	}
+	return "", "", false
+}
+
+// resolveCompletionReservation returns the reservation bound to a completed
+// item. It only trusts an exact id or an alias established on item/started:
+// binding at completion could steal an unrelated live reservation.
+func (s *session) resolveCompletionReservation(itemID, toolName string) (string, string, bool) {
+	if id, name, ok := s.reservationForItem(itemID); ok {
+		return id, name, true
+	}
+	return "", "", false
+}
+
+// bindItem associates an app-server item id with a live reservation. It is
+// idempotent and returns false when no compatible reservation exists.
+func (s *session) bindItem(itemID, toolName string) (string, string, bool) {
+	if itemID == "" {
+		return "", "", false
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.hookPosted[itemID] || s.hookDeclined[itemID] {
+		return "", "", false
+	}
+	if id, name, ok := s.reservationForItemLocked(itemID); ok {
+		return id, name, true
+	}
+	matches := s.unboundReservationsLocked(toolName)
+	if len(matches) == 0 {
+		return "", "", false
+	}
+	if s.itemAlias == nil {
+		s.itemAlias = map[string]string{}
+	}
+	s.itemAlias[itemID] = matches[0]
+	return matches[0], s.approvedTools[matches[0]], true
+}
+
+// unboundReservationsLocked returns the live reservations that are neither
+// posted nor already bound to another app-server item. When toolName is set,
+// same-family reservations take precedence; otherwise only a single overall
+// unbound reservation is accepted.
+func (s *session) unboundReservationsLocked(toolName string) []string {
+	bound := make(map[string]bool, len(s.itemAlias))
+	for _, callID := range s.itemAlias {
+		bound[callID] = true
+	}
+	family := toolFamily(toolName)
+	matches := make([]string, 0, len(s.approvedTools))
+	unbound := make([]string, 0, len(s.approvedTools))
+	for callID := range s.approvedTools {
+		if s.hookPosted[callID] || s.hookDeclined[callID] || bound[callID] {
+			continue
+		}
+		unbound = append(unbound, callID)
+		if family != "" && toolFamily(s.approvedTools[callID]) == family {
+			matches = append(matches, callID)
+		}
+	}
+	if family != "" {
+		if len(matches) == 0 {
+			return nil
+		}
+		// Bind started items in sorted order so two genuinely concurrent
+		// same-family calls each get a distinct reservation instead of both
+		// leaking when the harness reports ids that differ from the hooks.
+		sort.Strings(matches)
+		return matches
+	}
+	if len(unbound) == 1 {
+		return unbound
+	}
+	return nil
+}
+
+// toolFamily normalizes the names different codex versions use for one logical
+// tool so an item completion can be matched to a reservation by tool as well as
+// by call id.
+func toolFamily(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "bash", "shell", "exec_command", "unified_exec", "local_shell", "local_shell_call", "locallshellcall":
+		return "shell"
+	case "apply_patch", "applypatch", "filechange", "file_change", "patch":
+		return "apply_patch"
+	case "web_search", "websearch":
+		return "web_search"
+	default:
+		return strings.ToLower(strings.TrimSpace(name))
+	}
+}
+
+// isToolItemType reports whether an app-server item type can represent a tool
+// invocation. Assistant/reasoning/user items are excluded so they never consume
+// an unrelated reservation.
+func isToolItemType(itemType string) bool {
+	switch itemType {
+	case "", "agentMessage", "reasoning", "userMessage", "hookPrompt", "contextCompaction",
+		"enteredReviewMode", "exitedReviewMode", "subAgentActivity":
+		return false
+	default:
+		return true
+	}
 }
 
 func (s *session) warnIfHookMissing(toolName, callID string) {
@@ -1473,10 +1772,14 @@ func itemToolName(item appserver.ThreadItem) string {
 	case "fileChange":
 		return "apply_patch"
 	case "mcpToolCall":
-		if item.Server != "" && item.Tool != "" {
-			return hostToolPrefix + item.Tool
+		if item.Tool == "" {
+			return ""
 		}
-		return item.Tool
+		server := strings.TrimSpace(item.Server)
+		if server == "" {
+			server = "sofa"
+		}
+		return "mcp__" + server + "__" + item.Tool
 	case "webSearch":
 		return "web_search"
 	default:

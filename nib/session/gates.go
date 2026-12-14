@@ -137,8 +137,16 @@ type GateController struct {
 	// fallbackQuota tracks call IDs released this turn by the event fallback
 	// that had reserved quota. When the definitive PostToolUse(Succeeded=false)
 	// arrives afterwards (the reservation is already gone), the quota rollback
-	// is still applied exactly once.
-	fallbackQuotaByCall map[string]string
+	// is still applied exactly once. Aliases share one entry so a mismatched
+	// harness call id cannot trigger a second rollback.
+	fallbackQuotaByCall map[string]*fallbackQuotaReservation
+}
+
+// fallbackQuotaReservation records the one quota refund owed for a released
+// reservation, no matter how many aliases report the same terminal outcome.
+type fallbackQuotaReservation struct {
+	toolName   string
+	rolledBack bool
 }
 
 // NewGateController constructs a GateController with closed idle barrier and initialized activity timestamp.
@@ -182,7 +190,7 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		pauseRequested:         cfg.PauseRequested,
 		inFlightNonHost:        make(map[string]nonHostReservation),
 		anonByTool:             make(map[string]int),
-		fallbackQuotaByCall:    make(map[string]string),
+		fallbackQuotaByCall:    make(map[string]*fallbackQuotaReservation),
 	}
 }
 
@@ -698,6 +706,12 @@ func (g *GateController) recordAllowedPreToolLocked(input runtime.PreToolUseInpu
 }
 
 // PostToolUse completes active tool tracking and rolls back quota on tool execution failure.
+//
+// A harness may report the terminal outcome with an id that differs from the
+// pre-tool tool_use_id (for example an app-server item id). When the exact id
+// is not reserved, a unique same-tool reservation is released instead so a
+// completed tool can never leave a phantom inFlightNonHost entry blocking a
+// handoff in the same turn.
 func (g *GateController) PostToolUse(_ context.Context, input runtime.PostToolUseInput) error {
 	g.TouchActivity()
 
@@ -705,51 +719,119 @@ func (g *GateController) PostToolUse(_ context.Context, input runtime.PostToolUs
 	defer g.mu.Unlock()
 
 	key := correlationKey(input.ToolCallID)
-	var res nonHostReservation
-	found := false
-	if key != "" {
-		res, found = g.inFlightNonHost[key]
-		if found {
-			delete(g.inFlightNonHost, key)
-			if res.quotaReserved && input.Succeeded {
-				// Remember the reservation so a later definitive
-				// PostToolUse(Succeeded=false) for the same call still rolls
-				// back quota even though the reservation is already released
-				// (e.g. an event fallback already reported it as succeeded).
-				// When the first PostToolUse already reports failure, quota is
-				// rolled back immediately below and must not be refunded again.
-				g.fallbackQuotaByCall[key] = res.toolName
-			}
-		} else if fallbackTool, pending := g.fallbackQuotaByCall[key]; pending {
-			// The reservation was already released (event fallback), but the
-			// definitive outcome now reports failure: roll the quota back once.
-			delete(g.fallbackQuotaByCall, key)
-			if !input.Succeeded && g.quota != nil {
-				g.quota.Rollback(fallbackTool)
-			}
-			return nil
-		}
-	} else if cnt := g.anonByTool[input.ToolName]; cnt > 0 {
-		found = true
-		if cnt == 1 {
-			delete(g.anonByTool, input.ToolName)
-		} else {
-			g.anonByTool[input.ToolName] = cnt - 1
-		}
-		if g.quota != nil {
-			_, limited := g.quota.Remaining(input.ToolName)
-			res = nonHostReservation{toolName: input.ToolName, quotaReserved: limited}
-		}
-	}
-
-	if !found {
+	if key == "" {
+		g.releaseAnonymousToolLocked(input)
 		return nil
 	}
-
-	if !input.Succeeded && res.quotaReserved && g.quota != nil {
-		g.quota.Rollback(res.toolName)
+	if res, found := g.inFlightNonHost[key]; found {
+		delete(g.inFlightNonHost, key)
+		g.rememberReleasedQuotaLocked(key, res, input.Succeeded)
+		return nil
+	}
+	if entry, pending := g.fallbackQuotaByCall[key]; pending {
+		g.applyFallbackQuotaLocked(key, entry, input.Succeeded)
+		return nil
+	}
+	aliasKey, res, ok := g.uniqueReservationForToolLocked(input.ToolName)
+	if !ok {
+		return nil
+	}
+	delete(g.inFlightNonHost, aliasKey)
+	g.rememberReleasedQuotaLocked(key, res, input.Succeeded)
+	if entry, pending := g.fallbackQuotaByCall[key]; pending && aliasKey != key {
+		// Share the same reservation so the canonical id can also observe the
+		// definitive outcome without ever rolling quota back twice.
+		g.fallbackQuotaByCall[aliasKey] = entry
 	}
 	return nil
+}
+
+func (g *GateController) releaseAnonymousToolLocked(input runtime.PostToolUseInput) {
+	cnt := g.anonByTool[input.ToolName]
+	if cnt <= 0 {
+		return
+	}
+	if cnt == 1 {
+		delete(g.anonByTool, input.ToolName)
+	} else {
+		g.anonByTool[input.ToolName] = cnt - 1
+	}
+	if g.quota == nil {
+		return
+	}
+	_, limited := g.quota.Remaining(input.ToolName)
+	if !input.Succeeded && limited {
+		g.quota.Rollback(input.ToolName)
+	}
+}
+
+func (g *GateController) rememberReleasedQuotaLocked(key string, res nonHostReservation, succeeded bool) {
+	if !res.quotaReserved {
+		return
+	}
+	if succeeded {
+		g.fallbackQuotaByCall[key] = &fallbackQuotaReservation{toolName: res.toolName}
+		return
+	}
+	if g.quota != nil {
+		g.quota.Rollback(res.toolName)
+	}
+}
+
+func (g *GateController) applyFallbackQuotaLocked(key string, entry *fallbackQuotaReservation, succeeded bool) {
+	if entry == nil {
+		delete(g.fallbackQuotaByCall, key)
+		return
+	}
+	if succeeded {
+		delete(g.fallbackQuotaByCall, key)
+		return
+	}
+	if !entry.rolledBack && g.quota != nil {
+		entry.rolledBack = true
+		g.quota.Rollback(entry.toolName)
+	}
+}
+
+// uniqueReservationForToolLocked returns the only live reservation whose tool
+// family matches. Ambiguous same-tool concurrency is deliberately not guessed.
+func (g *GateController) uniqueReservationForToolLocked(toolName string) (string, nonHostReservation, bool) {
+	family := gateToolFamily(toolName)
+	if family == "" {
+		return "", nonHostReservation{}, false
+	}
+	var matchKey string
+	var match nonHostReservation
+	count := 0
+	for key, res := range g.inFlightNonHost {
+		if gateToolFamily(res.toolName) != family {
+			continue
+		}
+		count++
+		matchKey, match = key, res
+		if count > 1 {
+			return "", nonHostReservation{}, false
+		}
+	}
+	if count != 1 {
+		return "", nonHostReservation{}, false
+	}
+	return matchKey, match, true
+}
+
+// gateToolFamily normalizes the names different harnesses use for one logical
+// tool so a mismatched terminal id can still be matched to its reservation.
+func gateToolFamily(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "bash", "shell", "exec_command", "unified_exec", "local_shell", "local_shell_call", "locallshellcall":
+		return "shell"
+	case "apply_patch", "applypatch", "filechange", "file_change", "patch":
+		return "apply_patch"
+	case "web_search", "websearch":
+		return "web_search"
+	default:
+		return strings.ToLower(strings.TrimSpace(name))
+	}
 }
 
 // WrapHostTool wraps any host-managed tool (protocol, typed tool, or MCP resource reader)
