@@ -11,7 +11,7 @@ type MergeCtrl struct {
 	InFlight        string            `tla:"kind=Scalar, values={none,t1,t2}, desc=Ticket currently claimed or running" json:"in_flight,omitempty"`
 	InFlightClaim   string            `tla:"kind=Scalar, values={none,c1,c2}, desc=Claim key leased by InFlight" json:"in_flight_claim,omitempty"`
 	LatestEpoch     uint64            `tla:"kind=Scalar, desc=Monotonic target merge epoch" json:"latest_epoch,omitempty"`
-	PendingReleases []string          `tla:"kind=Set, elem=Claims, desc=Claims awaiting a compensated ReleaseSlot" json:"pending_releases,omitempty"`
+	PendingReleases []string          `tla:"kind=Set, elem=Tickets, desc=Ticket acquisitions awaiting a compensated ReleaseSlot" json:"pending_releases,omitempty"`
 }
 
 // defaultMergeCtrl returns the seeded control state of a fresh actor.

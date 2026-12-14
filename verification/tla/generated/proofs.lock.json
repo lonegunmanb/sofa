@@ -25,8 +25,21 @@
       ],
       "tla_file": "verification/tla/generated/Merge.tla",
       "cfg_file": "verification/tla/generated/Merge.cfg",
-      "artifact_sha256": "c905e9f99147ba05d3984469f97e4dab1cdb3a6f60a124d7bd9052e07ade725a",
-      "distinct_states": 86952
+      "artifact_sha256": "a1e9cadc7bed1e87d3fe5edd47d49498b1271e931be5b874883b11c491e20800",
+      "distinct_states": 100308
+    },
+    "MergeClaimTiming": {
+      "kind": "single",
+      "actors": [
+        "MergeClaimTimingActor"
+      ],
+      "source_specs": [
+        "contracts/actors/merge_claim_timing_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/MergeClaimTiming.tla",
+      "cfg_file": "verification/tla/generated/MergeClaimTiming.cfg",
+      "artifact_sha256": "2474e8ca4db56a35c2380b283e715b7acbbe21cc79888fe8953c897a49feb968",
+      "distinct_states": 1747
     },
     "MergeRegistryCluster": {
       "kind": "compose",

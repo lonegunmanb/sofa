@@ -94,9 +94,8 @@ func (a *MergeActor) repairRecoveredEnvelope(
 	nextSeq := env.NextOutboxSeq
 	resp := &mergetypes.RecoverResp{}
 
-	liveClaims := liveClaimSet(dom)
 	torn := tornTickets(oldCtrl, dom)
-	pending := pendingReleases(a.effectiveActorID(), oldCtrl, dom, torn, liveClaims)
+	pending := pendingReleases(oldCtrl, dom, torn)
 	newCtrl := rebuildRecoveredCtrl(a.effectiveActorID(), oldCtrl, dom, pending)
 	resp.ReleasedClaims = len(pending)
 	resp.RequeuedTickets = len(newCtrl.Queue)
@@ -117,16 +116,6 @@ func normalizeRecoveredDomain(dom MergeDomain) MergeDomain {
 		dom.Tickets = make(map[string]mergedomain.Ticket)
 	}
 	return dom
-}
-
-func liveClaimSet(dom MergeDomain) map[string]bool {
-	liveClaims := make(map[string]bool, len(dom.Tickets)+1)
-	for _, ticket := range dom.Tickets {
-		if key := strings.TrimSpace(ticket.ClaimKey); key != "" && key != noneValue {
-			liveClaims[key] = true
-		}
-	}
-	return liveClaims
 }
 
 func tornTickets(oldCtrl MergeCtrl, dom MergeDomain) map[string]bool {
@@ -158,34 +147,27 @@ func tornTickets(oldCtrl MergeCtrl, dom MergeDomain) map[string]bool {
 	return torn
 }
 
-func pendingReleases(actorID string, oldCtrl MergeCtrl, dom MergeDomain, torn, liveClaims map[string]bool) []string {
+func pendingReleases(oldCtrl MergeCtrl, dom MergeDomain, torn map[string]bool) []string {
 	pending := make([]string, 0, len(oldCtrl.PendingReleases)+len(torn))
 	seenPending := make(map[string]bool, cap(pending))
-	addPending := func(key string) {
-		key = strings.TrimSpace(key)
-		if key == "" || key == noneValue || seenPending[key] || liveClaims[key] {
+	addPending := func(ticketID string) {
+		ticketID = strings.TrimSpace(ticketID)
+		if ticketID == "" || ticketID == noneValue || seenPending[ticketID] {
 			return
 		}
-		seenPending[key] = true
-		pending = append(pending, key)
+		// PendingReleases names durable ticket ids: a live ticket that was
+		// requeued after a launch rejection still owes the release of its
+		// previous grant, so recovery must keep the obligation until the sweep
+		// confirms it. Dropping entries for live tickets here would leak the
+		// lease on every cold restart between rejection and compensation.
+		seenPending[ticketID] = true
+		pending = append(pending, ticketID)
 	}
-	for _, key := range oldCtrl.PendingReleases {
-		addPending(key)
+	for _, ticketID := range oldCtrl.PendingReleases {
+		addPending(ticketID)
 	}
 	for id := range torn {
-		if key := strings.TrimSpace(oldCtrl.TicketClaims[id]); activeValue(key) {
-			addPending(key)
-		}
-		if id == strings.TrimSpace(oldCtrl.InFlight) {
-			addPending(oldCtrl.InFlightClaim)
-		}
-		if history, ok := latestHistory(dom, id); ok {
-			key := strings.TrimSpace(history.LeaseKey)
-			if !activeValue(key) {
-				key = mergedomain.ClaimKey(nonEmpty(actorID, "merge"), id, history.Attempt)
-			}
-			addPending(key)
-		}
+		addPending(id)
 	}
 	slices.Sort(pending)
 	return pending

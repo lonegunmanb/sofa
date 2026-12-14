@@ -13,6 +13,7 @@ import (
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
 	mergedomain "github.com/lonegunmanb/sofa/internal/actor/gen/merge/domain"
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
+	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
@@ -357,4 +358,45 @@ func seedTornEnvelope(t *testing.T, rig *mergeTestRig, cancel bool) {
 	}
 	require.NoError(t, rig.sm.Set(ctx, actorrt.KeyActorEnvelope, env))
 	require.NoError(t, rig.sm.Save(ctx))
+}
+
+// TestRecoverRetainsPendingReleaseForRequeuedTicket proves recovery keeps the
+// release obligation of a live, requeued ticket. A launch rejection parks the
+// previous acquisition in PendingReleases while the ticket is already back at
+// the head of the queue; dropping that entry because the ticket is live would
+// leak the rejected worker's slot on the next cold restart.
+func TestRecoverRetainsPendingReleaseForRequeuedTicket(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	rig := newMergeTestRig(t, 1, nil)
+	rig.disp.SetOnStart(func(string, daemon.RunMergeCandidateRequest) (daemon.RunMergeCandidateResponse, error) {
+		return daemon.RunMergeCandidateResponse{Accepted: false}, nil
+	})
+	rig.slots.SetFailRelease(true)
+
+	_, err := rig.actor.EnqueueCandidate(ctx, enqueueReq("worker.w1", "sofa/work/run-1/w1"))
+	require.NoError(t, err)
+	require.Equal(t, 1, rig.slots.ActiveCount(), "the rejected acquisition still owns its slot")
+
+	torn := loadMergeEnvelope(t, rig)
+	require.Len(t, torn.Control.PendingReleases, 1)
+	ticketID := torn.Control.PendingReleases[0]
+	require.Contains(t, torn.Control.Queue, ticketID, "the rejected ticket is requeued")
+
+	restarted := rig.restart()
+	_, err = restarted.Recover(ctx, &mergetypes.RecoverReq{})
+	require.NoError(t, err)
+
+	healed := loadMergeEnvelope(t, rig)
+	assert.Equal(t, []string{ticketID}, healed.Control.PendingReleases,
+		"recovery must keep the live ticket's release obligation")
+	require.Equal(t, 1, rig.slots.ActiveCount(), "the release is still failing")
+
+	rig.slots.SetFailRelease(false)
+	restarted.ReminderCall(genmerge.DefaultClaimReleaseRetryReminderName, nil, "", "")
+
+	healed = loadMergeEnvelope(t, rig)
+	assert.Empty(t, healed.Control.PendingReleases)
+	assert.Zero(t, rig.slots.ActiveCount(), "the retained acquisition must be released")
 }

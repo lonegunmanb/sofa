@@ -337,6 +337,12 @@ func (m *fakeSlotManager) ReleaseCalls() []registry.ReleaseSlotReq {
 	return slices.Clone(m.releases)
 }
 
+func (m *fakeSlotManager) ClaimCalls() []registry.ClaimSlotReq {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.claims)
+}
+
 type dispatchedMergeCall struct {
 	AppID string
 	Req   daemon.RunMergeCandidateRequest
@@ -967,6 +973,88 @@ func TestGeneratedMergeActor_RealRegistryRetrySettlementReleasesLease(t *testing
 		assert.Zero(t, proc.ActiveSlots, "settled retry must return the worker slot %s", proc.ProcessID)
 	}
 	assert.Empty(t, processes.Leases, "settled retry must not leave a registry lease")
+}
+
+// TestGeneratedMergeActor_AdapterForwardsModeledClaimAndReleaseKeys proves the
+// effects adapter forwards the exact ClaimKey and IssuedAt the modeled domain
+// persisted: a lost/unacknowledged retry reuses the same pair, a launch
+// rejection allocates a genuinely new acquisition, and settlement releases the
+// exact granted retry key rather than a stale control token.
+func TestGeneratedMergeActor_AdapterForwardsModeledClaimAndReleaseKeys(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	rig := newMergeTestRig(t, 2, nil)
+	var launches int32
+	rig.disp.SetOnStart(func(_ string, _ daemon.RunMergeCandidateRequest) (daemon.RunMergeCandidateResponse, error) {
+		if atomic.AddInt32(&launches, 1) == 1 {
+			return daemon.RunMergeCandidateResponse{Accepted: false}, nil
+		}
+		return daemon.RunMergeCandidateResponse{Accepted: true}, nil
+	})
+
+	_, err := rig.actor.EnqueueCandidate(ctx, enqueueReq("worker.w1", "sofa/work/run-1/w1"))
+	require.NoError(t, err)
+
+	claims := rig.slots.ClaimCalls()
+	require.Len(t, claims, 1)
+	first := claims[0]
+	require.False(t, first.IssuedAt.IsZero(), "the first issuance must be persisted before ClaimSlot")
+
+	rig.actor.ReminderCall(genmerge.DefaultSlotRetryReminderName, nil, "", "")
+	claims = rig.slots.ClaimCalls()
+	require.Len(t, claims, 2, "the rejected launch must retry with a fresh acquisition")
+	retry := claims[1]
+	assert.Equal(t, first.LeaseKey+"/retry", retry.LeaseKey)
+	assert.True(t, retry.IssuedAt.After(first.IssuedAt),
+		"a genuinely new acquisition key must mint its own first issuance")
+
+	state, err := rig.actor.GetState(ctx, &mergetypes.GetMergeStateReq{})
+	require.NoError(t, err)
+	require.NotNil(t, state.InFlight)
+	ack, err := rig.actor.ReportCandidateResult(ctx, reportFor(*state.InFlight))
+	require.NoError(t, err)
+	require.True(t, ack.Accepted)
+
+	for i := 0; i < 4; i++ {
+		_, _ = rig.actor.SweepReleases(ctx, genmerge.SweepReleasesRequest{})
+	}
+	released := rig.slots.ReleaseCalls()
+	require.NotEmpty(t, released)
+	assert.Contains(t, released, registry.ReleaseSlotReq{LeaseKey: retry.LeaseKey},
+		"settlement must release the exact granted retry key")
+	assert.Zero(t, rig.slots.ActiveCount(), "no acquisition may leak its slot")
+}
+
+// TestGeneratedMergeActor_LostClaimSlotRetryReusesIssuedAt covers QC-029: when
+// the first ClaimSlot call never gets acknowledged, the durable slot retry must
+// re-send the exact same ClaimKey and IssuedAt. Sampling a fresh clock in the
+// effects adapter would move the registry's immutable first-admission deadline
+// and let a retry outlive the admission it belongs to.
+func TestGeneratedMergeActor_LostClaimSlotRetryReusesIssuedAt(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	rig := newMergeTestRig(t, 0, nil)
+
+	_, err := rig.actor.EnqueueCandidate(ctx, enqueueReq("worker.w1", "sofa/work/run-1/w1"))
+	require.NoError(t, err)
+
+	claims := rig.slots.ClaimCalls()
+	require.Len(t, claims, 1, "the first acquisition is saturated")
+	first := claims[0]
+	require.False(t, first.IssuedAt.IsZero(), "BeginClaim must persist the first issuance")
+
+	rig.slots.SetCapacity(1)
+	rig.actor.ReminderCall(genmerge.DefaultSlotRetryReminderName, nil, "", "")
+
+	claims = rig.slots.ClaimCalls()
+	require.Len(t, claims, 2, "the durable slot retry must re-send the claim")
+	retry := claims[1]
+	assert.Equal(t, first.LeaseKey, retry.LeaseKey,
+		"an unacknowledged claim must retry the same acquisition key")
+	assert.True(t, retry.IssuedAt.Equal(first.IssuedAt),
+		"an unacknowledged claim must retry the immutable first IssuedAt")
 }
 
 // TestGeneratedMergeActor_RealRegistryRetryCancellationReleasesLease covers the
