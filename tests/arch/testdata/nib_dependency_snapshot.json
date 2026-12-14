@@ -180,6 +180,11 @@
         "github.com/lonegunmanb/sofa/nib/sandbox/runtime",
         "github.com/lonegunmanb/sofa/nib/tool/gotool"
       ]
+    },
+    "github.com/lonegunmanb/sofa/nib/worker/daemon": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/blob"
+      ]
     }
   },
   "internal_packages": {
