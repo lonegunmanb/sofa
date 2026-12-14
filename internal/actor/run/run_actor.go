@@ -2174,94 +2174,144 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 	}, nil
 }
 
+type pendingRerunWork struct {
+	runID   string
+	cascade pendingRerunCascade
+}
+
+type pendingRerunStep struct {
+	blocked bool
+	resp    *ReconcileResp
+}
+
 // resumePendingRerun completes the durable side-effect phase of RerunNode before normal planning.
 // Each successful action is checkpointed independently so a cold restart retries only unfinished
 // work. This method owns no acceptance turn lock: it is entered by a separate Reconcile wake.
 func (a *RunActor) resumePendingRerun(ctx context.Context) (bool, *ReconcileResp, error) {
 	for {
-		a.mu.Lock()
-		st, exists, err := a.loadStateLocked(ctx)
-		if err != nil {
-			a.mu.Unlock()
-			return true, nil, err
-		}
-		if !exists {
-			a.mu.Unlock()
-			return true, &ReconcileResp{RunID: a.runIDFallback(""), ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
-		}
-		if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
-			if st.PendingRerun != nil {
-				st.PendingRerun = nil
-				if saveErr := a.saveStateLocked(ctx, st); saveErr != nil {
-					a.mu.Unlock()
-					return true, nil, saveErr
-				}
-			}
-			a.mu.Unlock()
-			return true, &ReconcileResp{RunID: st.RunID, Status: st.Status}, nil
-		}
-		pending := st.PendingRerun
-		if pending == nil {
-			a.mu.Unlock()
-			return false, nil, nil
-		}
-		snapshot := *pending
-		snapshot.CancelMerges = slices.Clone(pending.CancelMerges)
-		snapshot.ResetNodes = slices.Clone(pending.ResetNodes)
-		a.mu.Unlock()
-
-		if len(snapshot.CancelMerges) > 0 {
-			action := snapshot.CancelMerges[0]
-			stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-			resp, cancelErr := a.opts.MergeController.CancelByRun(
-				stepCtx,
-				action.RepoURL,
-				action.TargetBranch,
-				&action.Request,
-			)
-			cancelStep()
-			if cancelErr != nil || resp == nil {
-				if cancelErr == nil {
-					cancelErr = errors.New("rerun merge cancellation returned no response")
-				}
-				return a.pendingRerunRetry(ctx, snapshot.TargetAddr, cancelErr)
-			}
-			if err := a.consumePendingRerunCancel(ctx, snapshot.Sequence); err != nil {
-				return true, nil, err
-			}
-			continue
-		}
-
-		if len(snapshot.ResetNodes) == 0 {
-			completed, err := a.finishPendingRerun(ctx, snapshot.Sequence)
-			if err != nil {
-				return true, nil, err
-			}
-			a.syncOperatorAndEvents(ctx, completed)
-			return false, nil, nil
-		}
-
-		action := snapshot.ResetNodes[0]
-		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-		resp, resetErr := a.opts.NodeController.ResetForRerun(
-			stepCtx,
-			st.RunID,
-			action.NodeAddr,
-			&action.Request,
-		)
-		cancelStep()
-		if resetErr != nil || resp == nil {
-			if resetErr == nil {
-				resetErr = errors.New("rerun node reset returned no response")
-			}
-			return a.pendingRerunRetry(ctx, snapshot.TargetAddr, resetErr)
-		}
-		state, err := a.consumePendingRerunReset(ctx, snapshot.Sequence, action, resp)
+		work, step, err := a.loadPendingRerunWork(ctx)
 		if err != nil {
 			return true, nil, err
 		}
-		a.clearAfterStepsMirror(ctx, state, action.NodeAddr)
+		if step != nil {
+			return step.blocked, step.resp, nil
+		}
+		step, err = a.advancePendingRerun(ctx, work)
+		if err != nil {
+			return true, nil, err
+		}
+		if step != nil {
+			return step.blocked, step.resp, nil
+		}
 	}
+}
+
+// loadPendingRerunWork snapshots the next pending action while holding the actor lock.
+func (a *RunActor) loadPendingRerunWork(ctx context.Context) (*pendingRerunWork, *pendingRerunStep, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !exists {
+		return nil, &pendingRerunStep{
+			blocked: true,
+			resp:    &ReconcileResp{RunID: a.runIDFallback(""), ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"},
+		}, nil
+	}
+	if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
+		if st.PendingRerun != nil {
+			st.PendingRerun = nil
+			if saveErr := a.saveStateLocked(ctx, st); saveErr != nil {
+				return nil, nil, saveErr
+			}
+		}
+		return nil, &pendingRerunStep{
+			blocked: true,
+			resp:    &ReconcileResp{RunID: st.RunID, Status: st.Status},
+		}, nil
+	}
+	pending := st.PendingRerun
+	if pending == nil {
+		return nil, &pendingRerunStep{}, nil
+	}
+	work := &pendingRerunWork{runID: st.RunID, cascade: *pending}
+	work.cascade.CancelMerges = slices.Clone(pending.CancelMerges)
+	work.cascade.ResetNodes = slices.Clone(pending.ResetNodes)
+	return work, nil, nil
+}
+
+// advancePendingRerun applies exactly one durable action from the snapshot.
+func (a *RunActor) advancePendingRerun(ctx context.Context, work *pendingRerunWork) (*pendingRerunStep, error) {
+	switch {
+	case len(work.cascade.CancelMerges) > 0:
+		return a.cancelPendingRerunMerge(ctx, work)
+	case len(work.cascade.ResetNodes) == 0:
+		return a.finishPendingRerunWork(ctx, work)
+	default:
+		return a.resetPendingRerunNode(ctx, work)
+	}
+}
+
+func (a *RunActor) cancelPendingRerunMerge(ctx context.Context, work *pendingRerunWork) (*pendingRerunStep, error) {
+	action := work.cascade.CancelMerges[0]
+	stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+	resp, cancelErr := a.opts.MergeController.CancelByRun(
+		stepCtx,
+		action.RepoURL,
+		action.TargetBranch,
+		&action.Request,
+	)
+	cancelStep()
+	if cancelErr != nil || resp == nil {
+		if cancelErr == nil {
+			cancelErr = errors.New("rerun merge cancellation returned no response")
+		}
+		return a.pendingRerunRetryStep(ctx, work.cascade.TargetAddr, cancelErr)
+	}
+	if err := a.consumePendingRerunCancel(ctx, work.cascade.Sequence); err != nil {
+		return nil, err
+	}
+	return nil, nil
+}
+
+func (a *RunActor) finishPendingRerunWork(ctx context.Context, work *pendingRerunWork) (*pendingRerunStep, error) {
+	completed, err := a.finishPendingRerun(ctx, work.cascade.Sequence)
+	if err != nil {
+		return nil, err
+	}
+	a.syncOperatorAndEvents(ctx, completed)
+	return &pendingRerunStep{}, nil
+}
+
+func (a *RunActor) resetPendingRerunNode(ctx context.Context, work *pendingRerunWork) (*pendingRerunStep, error) {
+	action := work.cascade.ResetNodes[0]
+	stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+	resp, resetErr := a.opts.NodeController.ResetForRerun(
+		stepCtx,
+		work.runID,
+		action.NodeAddr,
+		&action.Request,
+	)
+	cancelStep()
+	if resetErr != nil || resp == nil {
+		if resetErr == nil {
+			resetErr = errors.New("rerun node reset returned no response")
+		}
+		return a.pendingRerunRetryStep(ctx, work.cascade.TargetAddr, resetErr)
+	}
+	state, err := a.consumePendingRerunReset(ctx, work.cascade.Sequence, action, resp)
+	if err != nil {
+		return nil, err
+	}
+	a.clearAfterStepsMirror(ctx, state, action.NodeAddr)
+	return nil, nil
+}
+
+func (a *RunActor) pendingRerunRetryStep(ctx context.Context, targetAddr string, cause error) (*pendingRerunStep, error) {
+	blocked, resp, err := a.pendingRerunRetry(ctx, targetAddr, cause)
+	return &pendingRerunStep{blocked: blocked, resp: resp}, err
 }
 
 func (a *RunActor) consumePendingRerunCancel(ctx context.Context, sequence uint64) error {
@@ -7310,71 +7360,14 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 	}
 
 	a.mu.Lock()
-	st, exists, err := a.loadStateLocked(ctx)
+	st, loaded, badResp, err := a.prepareRerunNodeLocked(ctx)
 	if err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
-	if !exists {
+	if badResp != nil {
 		a.mu.Unlock()
-		return &RerunNodeResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
-	}
-	if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
-		status := st.Status
-		a.mu.Unlock()
-		return &RerunNodeResp{
-			Accepted:     false,
-			RunStatus:    status,
-			ErrorCode:    ErrCodeConflict,
-			ErrorMessage: fmt.Sprintf("cannot rerun a node of a run in state %s", status),
-		}, nil
-	}
-	if st.PendingRerun != nil && a.isAsyncMode() {
-		status := st.Status
-		a.mu.Unlock()
-		return &RerunNodeResp{
-			Accepted:     false,
-			RunStatus:    status,
-			ErrorCode:    ErrCodeConflict,
-			ErrorMessage: "a previous node rerun is still being recovered",
-		}, nil
-	}
-
-	loaded, reloaded, err := a.loadArchiveForRerunLocked(ctx, &st)
-	if err != nil {
-		a.mu.Unlock()
-		return nil, err
-	}
-	if reloaded {
-		// loadArchiveForRerunLocked returns with a.mu held after the slow path.
-		st, exists, err = a.loadStateLocked(ctx)
-		if err != nil {
-			a.mu.Unlock()
-			return nil, err
-		}
-		if !exists {
-			a.mu.Unlock()
-			return &RerunNodeResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
-		}
-		if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
-			status := st.Status
-			a.mu.Unlock()
-			return &RerunNodeResp{
-				Accepted:     false,
-				RunStatus:    status,
-				ErrorCode:    ErrCodeConflict,
-				ErrorMessage: fmt.Sprintf("cannot rerun a node of a run in state %s", status),
-			}, nil
-		}
-		if st.PendingRerun != nil && a.isAsyncMode() {
-			a.mu.Unlock()
-			return &RerunNodeResp{
-				Accepted:     false,
-				RunStatus:    st.Status,
-				ErrorCode:    ErrCodeConflict,
-				ErrorMessage: "a previous node rerun is still being recovered",
-			}, nil
-		}
+		return badResp, nil
 	}
 
 	targetAddr := strings.TrimSpace(req.NodeAddr)
@@ -7394,23 +7387,7 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 		a.mu.Unlock()
 		return badResp, nil
 	}
-	// Re-open Run status for re-execution.
-	st.Status = RunStatusRunning
-	st.ManualPaused = false
-	st.ErrorMessage = ""
-	st.Outputs = make(map[string]EvaluatedOutput)
-	if a.isAsyncMode() {
-		st.RerunSequence++
-		st.PendingRerun = buildPendingRerunCascade(
-			st.RerunSequence,
-			targetAddr,
-			req,
-			forceClearBase,
-			resetNodes,
-			cancelMerges,
-		)
-		advancePendingRerunEpochsLocked(&st, st.PendingRerun)
-	}
+	a.prepareRerunStateLocked(&st, targetAddr, req, forceClearBase, resetNodes, cancelMerges)
 
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
@@ -7418,23 +7395,116 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 	}
 	a.mu.Unlock()
 
+	return a.finishRerunNode(ctx, st, targetAddr, req, forceClearBase, resetNodes, cancelMerges)
+}
+
+// prepareRerunNodeLocked validates and loads the run state needed to plan a rerun. The caller
+// holds a.mu on entry and still holds it on success; loadArchiveForRerunLocked may briefly drop it.
+func (a *RunActor) prepareRerunNodeLocked(ctx context.Context) (persistedRunState, *plan.LoadedArchive, *RerunNodeResp, error) {
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return st, nil, nil, err
+	}
+	if !exists {
+		return st, nil, rerunRunNotFoundResp(), nil
+	}
+	if badResp := rerunStateConflictResp(st.Status); badResp != nil {
+		return st, nil, badResp, nil
+	}
+	if badResp := a.pendingRerunConflictResp(st); badResp != nil {
+		return st, nil, badResp, nil
+	}
+	loaded, reloaded, err := a.loadArchiveForRerunLocked(ctx, &st)
+	if err != nil {
+		return st, nil, nil, err
+	}
+	if !reloaded {
+		return st, loaded, nil, nil
+	}
+	// loadArchiveForRerunLocked returns with a.mu held after the slow path.
+	st, exists, err = a.loadStateLocked(ctx)
+	if err != nil {
+		return st, nil, nil, err
+	}
+	if !exists {
+		return st, nil, rerunRunNotFoundResp(), nil
+	}
+	if badResp := rerunStateConflictResp(st.Status); badResp != nil {
+		return st, nil, badResp, nil
+	}
+	if badResp := a.pendingRerunConflictResp(st); badResp != nil {
+		return st, nil, badResp, nil
+	}
+	return st, loaded, nil, nil
+}
+
+func rerunRunNotFoundResp() *RerunNodeResp {
+	return &RerunNodeResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}
+}
+
+func rerunStateConflictResp(status RunStatus) *RerunNodeResp {
+	if status != RunStatusDeleting && status != RunStatusDeleted {
+		return nil
+	}
+	return &RerunNodeResp{
+		Accepted:     false,
+		RunStatus:    status,
+		ErrorCode:    ErrCodeConflict,
+		ErrorMessage: fmt.Sprintf("cannot rerun a node of a run in state %s", status),
+	}
+}
+
+func (a *RunActor) pendingRerunConflictResp(st persistedRunState) *RerunNodeResp {
+	if st.PendingRerun == nil || !a.isAsyncMode() {
+		return nil
+	}
+	return &RerunNodeResp{
+		Accepted:     false,
+		RunStatus:    st.Status,
+		ErrorCode:    ErrCodeConflict,
+		ErrorMessage: "a previous node rerun is still being recovered",
+	}
+}
+
+// prepareRerunStateLocked re-opens the run and, in async mode, records the durable cascade.
+func (a *RunActor) prepareRerunStateLocked(
+	st *persistedRunState,
+	targetAddr string,
+	req *RerunNodeReq,
+	forceClearBase map[string]bool,
+	resetNodes []string,
+	cancelMerges []cancelMergeAction,
+) {
+	st.Status = RunStatusRunning
+	st.ManualPaused = false
+	st.ErrorMessage = ""
+	st.Outputs = make(map[string]EvaluatedOutput)
+	if !a.isAsyncMode() {
+		return
+	}
+	st.RerunSequence++
+	st.PendingRerun = buildPendingRerunCascade(
+		st.RerunSequence,
+		targetAddr,
+		req,
+		forceClearBase,
+		resetNodes,
+		cancelMerges,
+	)
+	advancePendingRerunEpochsLocked(st, st.PendingRerun)
+}
+
+func (a *RunActor) finishRerunNode(
+	ctx context.Context,
+	st persistedRunState,
+	targetAddr string,
+	req *RerunNodeReq,
+	forceClearBase map[string]bool,
+	resetNodes []string,
+	cancelMerges []cancelMergeAction,
+) (*RerunNodeResp, error) {
 	if a.isAsyncMode() {
-		if a.opts.ReminderScheduler != nil && a.ID() != "" {
-			reminderCtx, cancelReminder := protocol.NewStepContext(
-				context.WithoutCancel(ctx),
-				protocol.DefaultFastActorRPCTimeout,
-			)
-			_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
-				reminderCtx,
-				RunActorType,
-				a.ID(),
-				a.opts.ReconcileReminder,
-				protocol.DefaultRelayWakeDelay,
-				a.opts.ReconcileInterval,
-			)
-			cancelReminder()
-		}
-		a.wakeReconcileAsync(context.WithoutCancel(ctx), "rerun:"+targetAddr)
+		a.scheduleAsyncRerun(ctx, targetAddr)
 		return &RerunNodeResp{
 			Accepted:  true,
 			RunStatus: RunStatusRunning,
@@ -7455,6 +7525,25 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 		Accepted:  true,
 		RunStatus: recResp.Status,
 	}, nil
+}
+
+func (a *RunActor) scheduleAsyncRerun(ctx context.Context, targetAddr string) {
+	if a.opts.ReminderScheduler != nil && a.ID() != "" {
+		reminderCtx, cancelReminder := protocol.NewStepContext(
+			context.WithoutCancel(ctx),
+			protocol.DefaultFastActorRPCTimeout,
+		)
+		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
+			reminderCtx,
+			RunActorType,
+			a.ID(),
+			a.opts.ReconcileReminder,
+			protocol.DefaultRelayWakeDelay,
+			a.opts.ReconcileInterval,
+		)
+		cancelReminder()
+	}
+	a.wakeReconcileAsync(context.WithoutCancel(ctx), "rerun:"+targetAddr)
 }
 
 func buildPendingRerunCascade(
