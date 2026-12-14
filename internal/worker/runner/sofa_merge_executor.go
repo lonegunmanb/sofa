@@ -50,5 +50,6 @@ func (e *SofaMergeExecutor) ExecuteMergeCandidate(
 		HostOS:             req.HostOS,
 		TempRoot:           req.TempRoot,
 		AllocatedDevices:   req.AllocatedDevices,
+		LookupEnv:          req.LookupEnv,
 	})
 }

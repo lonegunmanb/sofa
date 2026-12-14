@@ -839,6 +839,74 @@ func TestBuildSidecarRunArgsPodmanMatrix(t *testing.T) {
 	assert.Equal(t, "", args[len(args)-1], "no registry mirror argument when unset")
 }
 
+func TestBuildSidecarRunArgsForwardsContainerNestingEnv(t *testing.T) {
+	t.Parallel()
+
+	ws := newFakeGitDir(t)
+	cfg := nestingSandboxConfig("podman", "podman")
+	cfg.ContainerNesting.Env = map[string]string{
+		"NO_PROXY":   "localhost,127.0.0.1",
+		"HTTP_PROXY": "http://proxy.internal:8080",
+	}
+	layout := nestingLayout(cfg, ws, "sofa-worker-env")
+	layout.NestingEnv = map[string]string{
+		"HTTPS_PROXY": "http://resolved-proxy.internal:3128",
+	}
+
+	args, err := runtime.BuildSidecarRunArgs(layout, testNestingSidecar, testNestingSockVol, testNestingTmpVol)
+	require.NoError(t, err)
+
+	assert.Contains(t, args, "--http-proxy=false",
+		"outer podman must keep its default guard against unintended host loopback proxy injection")
+	envValues := collectFlagValues(args, "-e")
+	assert.Equal(t, []string{
+		"HOME=/tmp/sofa-home",
+		"TMPDIR=/tmp",
+		"HTTPS_PROXY=http://resolved-proxy.internal:3128",
+		"HTTP_PROXY=http://proxy.internal:8080",
+		"NO_PROXY=localhost,127.0.0.1",
+	}, envValues, "literal and resolved nesting env must be forwarded deterministically")
+
+	primaryArgs, err := runtime.BuildRunArgs(layout)
+	require.NoError(t, err)
+	for _, entry := range []string{
+		"HTTP_PROXY=http://proxy.internal:8080",
+		"HTTPS_PROXY=http://resolved-proxy.internal:3128",
+		"NO_PROXY=localhost,127.0.0.1",
+	} {
+		assert.NotContains(t, collectFlagValues(primaryArgs, "-e"), entry,
+			"container_nesting env must stay confined to the sidecar container")
+	}
+}
+
+func TestBuildIsolatedSidecarRunArgsForwardsContainerNestingEnv(t *testing.T) {
+	t.Parallel()
+
+	ws := newFakeGitDir(t)
+	cfg := nestingSandboxConfig(sandboxspec.KataRuntime, "docker")
+	cfg.ContainerNesting.Image = sandboxspec.DefaultNestedIsolatedDockerImg
+	cfg.ContainerNesting.Env = map[string]string{
+		"HTTP_PROXY": "http://proxy.internal:8080",
+	}
+	layout := nestingLayout(cfg, ws, "sofa-worker-iso-env")
+	layout.NestingEnv = map[string]string{
+		"HTTPS_PROXY": "http://resolved-proxy.internal:3128",
+	}
+
+	args, err := runtime.BuildIsolatedSidecarRunArgs(
+		layout, testNestingSidecar, "sofa-net-0123456789ab", testNestingTmpVol, t.TempDir(),
+	)
+	require.NoError(t, err)
+
+	envValues := collectFlagValues(args, "-e")
+	assert.Equal(t, []string{
+		"HOME=/tmp/sofa-home",
+		"TMPDIR=/tmp",
+		"HTTPS_PROXY=http://resolved-proxy.internal:3128",
+		"HTTP_PROXY=http://proxy.internal:8080",
+	}, envValues, "isolated-kernel sidecar must receive the same nesting env")
+}
+
 func TestBuildSidecarRunArgsUnprivilegedAndDocker(t *testing.T) {
 	t.Parallel()
 

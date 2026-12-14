@@ -2,10 +2,12 @@ package spec
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,7 +17,10 @@ import (
 	"github.com/lonegunmanb/sofa/nib/sched"
 )
 
-var memoryPattern = regexp.MustCompile(`(?i)^[1-9][0-9]*(b|k|m|g|kb|mb|gb|kib|mib|gib)?$`)
+var (
+	memoryPattern                  = regexp.MustCompile(`(?i)^[1-9][0-9]*(b|k|m|g|kb|mb|gb|kib|mib|gib)?$`)
+	containerNestingEnvNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+)
 
 // Container sandbox runtimes. katacontainer is driven through nerdctl by default, but the optional
 // `driver` attribute can select the Docker CLI instead; both keep its own scheduler-visible name.
@@ -111,12 +116,14 @@ type ResourcesSpec struct {
 // sandbox. Only the isolation sidecar may be privileged; the Worker, Gatekeeper
 // and QC main containers always stay unprivileged.
 type ContainerNestingSpec struct {
-	Runtime        string         `json:"runtime"`
-	Image          string         `json:"image"`
-	Privileged     bool           `json:"privileged"`
-	StartupTimeout string         `json:"startup_timeout"`
-	RegistryMirror string         `json:"registry_mirror,omitempty"`
-	Resources      *ResourcesSpec `json:"resources,omitempty"`
+	Runtime        string            `json:"runtime"`
+	Image          string            `json:"image"`
+	Privileged     bool              `json:"privileged"`
+	StartupTimeout string            `json:"startup_timeout"`
+	RegistryMirror string            `json:"registry_mirror,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
+	EnvRefs        map[string]string `json:"env_refs,omitempty"`
+	Resources      *ResourcesSpec    `json:"resources,omitempty"`
 }
 
 type SandboxConfig struct {
@@ -479,7 +486,60 @@ func (c SandboxConfig) validateContainerNesting() error {
 			return err
 		}
 	}
-	return validateResources(nesting.Resources)
+	if err := validateResources(nesting.Resources); err != nil {
+		return err
+	}
+	return validateContainerNestingEnv(nesting)
+}
+
+// validateContainerNestingEnv validates the opt-in sidecar environment maps. Literal
+// values must be non-empty and free of newlines/NUL bytes; env_refs maps container
+// variable names to managed environment variable names and must not overlap env.
+func validateContainerNestingEnv(nesting *ContainerNestingSpec) error {
+	if err := validateNestingEnvValues(nesting.Env); err != nil {
+		return err
+	}
+	if err := validateNestingEnvRefs(nesting.EnvRefs); err != nil {
+		return err
+	}
+	for _, key := range slices.Sorted(maps.Keys(nesting.Env)) {
+		if _, exists := nesting.EnvRefs[key]; exists {
+			return fmt.Errorf("sandbox container_nesting env and env_refs must not both set %q", key)
+		}
+	}
+	return nil
+}
+
+func validateNestingEnvValues(env map[string]string) error {
+	for _, key := range slices.Sorted(maps.Keys(env)) {
+		if !containerNestingEnvNamePattern.MatchString(key) {
+			return fmt.Errorf("sandbox container_nesting env key %q is not a valid environment variable name", key)
+		}
+		value := env[key]
+		if strings.TrimSpace(value) == "" {
+			return fmt.Errorf("sandbox container_nesting env value for key %q must not be empty", key)
+		}
+		if strings.ContainsAny(value, "\x00\r\n") {
+			return fmt.Errorf("sandbox container_nesting env value for key %q must not contain newlines or NUL bytes", key)
+		}
+	}
+	return nil
+}
+
+func validateNestingEnvRefs(envRefs map[string]string) error {
+	for _, key := range slices.Sorted(maps.Keys(envRefs)) {
+		if !containerNestingEnvNamePattern.MatchString(key) {
+			return fmt.Errorf("sandbox container_nesting env_refs key %q is not a valid environment variable name", key)
+		}
+		ref := envRefs[key]
+		if strings.TrimSpace(ref) == "" {
+			return fmt.Errorf("sandbox container_nesting env_refs value for key %q must not be empty", key)
+		}
+		if !containerNestingEnvNamePattern.MatchString(ref) {
+			return fmt.Errorf("sandbox container_nesting env_refs value %q for key %q is not a valid environment variable name", ref, key)
+		}
+	}
+	return nil
 }
 
 // validateRegistryMirror accepts only absolute http(s) URLs without plaintext

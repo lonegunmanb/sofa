@@ -10481,6 +10481,8 @@ func decodeSandboxFromPlanConfig(val cty.Value) (sandboxspec.SandboxConfig, erro
 			Image:          readCtyStringAttr(nestingVal, "image"),
 			StartupTimeout: readCtyStringAttr(nestingVal, "startup_timeout"),
 			RegistryMirror: readCtyStringAttr(nestingVal, "registry_mirror"),
+			Env:            readCtyStringMapAttr(nestingVal, "env"),
+			EnvRefs:        readCtyStringMapAttr(nestingVal, "env_refs"),
 		}
 		if priv := getCtyAttr(nestingVal, "privileged"); priv != cty.NilVal && !priv.IsNull() && priv.IsKnown() && priv.Type().Equals(cty.Bool) {
 			nesting.Privileged = priv.True()

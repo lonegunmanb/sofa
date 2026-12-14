@@ -2,6 +2,7 @@ package spec
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/lonegunmanb/golden"
@@ -51,6 +52,8 @@ type ContainerNestingBlock struct {
 	Privileged     *bool            `hcl:"privileged,optional"`
 	StartupTimeout *string          `hcl:"startup_timeout,optional"`
 	RegistryMirror *string          `hcl:"registry_mirror,optional"`
+	Env            cty.Value        `hcl:"env,optional"`
+	EnvRefs        cty.Value        `hcl:"env_refs,optional"`
 	ResourceBlocks []ResourcesBlock `hcl:"resources,block"`
 }
 
@@ -160,6 +163,16 @@ func containerNestingSpec(b *SandboxBlock) (*ContainerNestingSpec, error) {
 	if nesting.RegistryMirror != nil {
 		spec.RegistryMirror = *nesting.RegistryMirror
 	}
+	env, err := decodeNestingStringMap(nesting.Env, "env")
+	if err != nil {
+		return nil, err
+	}
+	envRefs, err := decodeNestingStringMap(nesting.EnvRefs, "env_refs")
+	if err != nil {
+		return nil, err
+	}
+	spec.Env = env
+	spec.EnvRefs = envRefs
 	if len(nesting.ResourceBlocks) == 1 {
 		if len(nesting.ResourceBlocks[0].DeviceBlocks) > 0 {
 			return nil, fmt.Errorf("sandbox container_nesting resources must not declare device blocks")
@@ -170,6 +183,37 @@ func containerNestingSpec(b *SandboxBlock) (*ContainerNestingSpec, error) {
 		}
 	}
 	return spec, nil
+}
+
+// decodeNestingStringMap decodes an optional map(string) attribute inside
+// container_nesting. An omitted or null attribute yields nil so callers keep the
+// historical empty-map behavior without changing planned values.
+func decodeNestingStringMap(value cty.Value, field string) (map[string]string, error) {
+	if value == cty.NilVal {
+		return nil, nil
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.IsNull() {
+		return nil, nil
+	}
+	if !unmarked.IsWhollyKnown() {
+		return nil, fmt.Errorf("sandbox container_nesting %s must be wholly known during plan", field)
+	}
+	if !unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType() {
+		return nil, fmt.Errorf("sandbox container_nesting %s must be map(string)", field)
+	}
+	result := make(map[string]string, unmarked.LengthInt())
+	for iterator := unmarked.ElementIterator(); iterator.Next(); {
+		key, element := iterator.Element()
+		if element.IsNull() {
+			return nil, fmt.Errorf("sandbox container_nesting %s value for %q must not be null", field, key.AsString())
+		}
+		if !element.Type().Equals(cty.String) {
+			return nil, fmt.Errorf("sandbox container_nesting %s value for %q must be a string", field, key.AsString())
+		}
+		result[key.AsString()] = element.AsString()
+	}
+	return result, nil
 }
 
 // operatorOrDefault resolves an optional operator attribute, defaulting to "=".
@@ -404,6 +448,8 @@ func cloneContainerNestingSpec(nesting *ContainerNestingSpec) *ContainerNestingS
 		return nil
 	}
 	cloned := *nesting
+	cloned.Env = maps.Clone(nesting.Env)
+	cloned.EnvRefs = maps.Clone(nesting.EnvRefs)
 	cloned.Resources = cloneResourcesSpec(nesting.Resources)
 	return &cloned
 }

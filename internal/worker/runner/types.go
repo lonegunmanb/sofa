@@ -416,6 +416,8 @@ type MergeCandidateRequest struct {
 	// AllocatedDevices carries the accelerator devices leased for this merge execution so merge
 	// gatekeeper containers emit the same per-device CDI flags as the node container (slice 065).
 	AllocatedDevices []sandboxspec.AllocatedDevice
+	// LookupEnv resolves container_nesting env_refs for the merge sandbox's nesting sidecar.
+	LookupEnv func(string) (string, bool)
 }
 
 // LocalNodeControlPlaneOptions configures a Stage 2 LocalNodeControlPlane.

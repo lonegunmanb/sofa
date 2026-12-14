@@ -1533,6 +1533,7 @@ func podmanGatekeeperLayout(
 		// A gatekeeper always runs against a fresh engine: a persistent Work image store supplied
 		// by the caller must never influence the gate.
 		NestingStorageVolume: "",
+		NestingEnv:           spec.NestingEnv,
 		AllocatedDevices:     spec.AllocatedDevices,
 	}
 	layout.Entrypoint = cmd[0]
@@ -2116,6 +2117,7 @@ func NodeContainerLayout(spec NodeContainerSpec) (SessionMountLayout, error) {
 		ForAgentSession:      publishPort,
 		Entrypoint:           entrypoint,
 		Args:                 []string{"-c", NodeContainerBlockingScript},
+		NestingEnv:           spec.NestingEnv,
 		HostWorkspaceDir:     spec.HostWorkspaceDir,
 		ReadOnlyWorkspace:    false,
 		WritablePaths:        spec.WritablePaths,

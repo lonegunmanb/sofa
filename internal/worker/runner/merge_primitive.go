@@ -244,12 +244,17 @@ func runMergeGatekeepers(
 	rebaseOut git.RebaseOutcome,
 	tempWorkDir string,
 ) (*MergeCandidateResult, error) {
+	nestingEnv, err := materializeContainerNestingEnv(req.Sandbox.ContainerNesting, req.LookupEnv)
+	if err != nil {
+		return nil, err
+	}
 	gkFailure, err := engine.RunGatekeepers(ctx, sandboxruntime.GatekeeperRunSpec{
 		Sandbox:          req.Sandbox,
 		HostWorkspaceDir: tempWorkDir,
 		BundleDir:        req.BundleDir,
 		ImportsDir:       req.ImportsDir,
 		HostOS:           hostOS,
+		NestingEnv:       nestingEnv,
 		AllocatedDevices: req.AllocatedDevices,
 	}, req.Gatekeepers)
 	if err != nil {

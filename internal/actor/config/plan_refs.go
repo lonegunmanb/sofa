@@ -205,7 +205,7 @@ func (idx *planIndex) collectNodeRefs(entry indexedNode, dst map[string]struct{}
 		// so the upstream source's env refs belong to this node as well.
 		idx.collectSourceRefsForNode(entry, node.Config, dst)
 	case "merge":
-		idx.collectSourceRefsForNode(entry, node.Config, dst)
+		idx.collectMergeRefs(entry, node.Config, dst)
 	case "action":
 		idx.collectActionRefs(entry, node.Config, dst)
 	case "arbitrator":
@@ -319,7 +319,7 @@ func (idx *planIndex) collectReferencedBlockRefs(target indexedNode, dst map[str
 		}
 		idx.collectSourceRefsForNode(target, target.node.Config, dst)
 	case "merge":
-		idx.collectSourceRefsForNode(target, target.node.Config, dst)
+		idx.collectMergeRefs(target, target.node.Config, dst)
 	case "action":
 		idx.collectActionRefs(target, target.node.Config, dst)
 	case "arbitrator":
@@ -362,6 +362,12 @@ func (idx *planIndex) collectWorkerPrimaryResourceRefs(entry indexedNode, worker
 	}
 	if mpObj, ok := ctyObjectAttr(workerCfg, "model_provider"); ok {
 		if addr, ok := ctyStringAttr(mpObj, "address"); ok {
+			hasExplicit = true
+			idx.collectAddressResourceRef(entry, addr, dst)
+		}
+	}
+	if sandboxObj, ok := ctyObjectAttr(workerCfg, "sandbox"); ok {
+		if addr, ok := ctyStringAttr(sandboxObj, "address"); ok {
 			hasExplicit = true
 			idx.collectAddressResourceRef(entry, addr, dst)
 		}
@@ -448,7 +454,7 @@ func (idx *planIndex) collectWorkerDependencyFallback(entry indexedNode, dst map
 	for _, depAddr := range entry.node.Dependencies {
 		if depEntry, ok := localMap[depAddr]; ok {
 			switch depEntry.node.Kind {
-			case "source", "model_provider", "harness", "mcp_server", "external_tool":
+			case "source", "model_provider", "harness", "mcp_server", "external_tool", "sandbox":
 				extractResourceNodeRefs(depEntry.node, dst)
 			}
 		}
@@ -458,6 +464,17 @@ func (idx *planIndex) collectWorkerDependencyFallback(entry indexedNode, dst map
 func (idx *planIndex) collectAddressResourceRef(entry indexedNode, addr string, dst map[string]struct{}) {
 	if target, exists := idx.resolveRefAddr(entry, addr); exists {
 		extractResourceNodeRefs(target.node, dst)
+	}
+}
+
+// collectMergeRefs surfaces the upstream source plus the merge sandbox's container
+// nesting env refs, because merge gatekeepers run against that sandbox.
+func (idx *planIndex) collectMergeRefs(entry indexedNode, cfg cty.Value, dst map[string]struct{}) {
+	idx.collectSourceRefsForNode(entry, cfg, dst)
+	if sandboxObj, ok := ctyObjectAttr(cfg, "sandbox"); ok {
+		if addr, ok := ctyStringAttr(sandboxObj, "address"); ok {
+			idx.collectAddressResourceRef(entry, addr, dst)
+		}
 	}
 }
 
@@ -692,6 +709,10 @@ func extractResourceNodeRefs(node plan.NodeSpec, dst map[string]struct{}) {
 		}
 	case "external_tool":
 		collectEnvRefsMapAttr(cfg, "env_refs", dst)
+	case "sandbox":
+		if nesting, ok := ctyObjectAttr(cfg, "container_nesting"); ok {
+			collectEnvRefsMapAttr(nesting, "env_refs", dst)
+		}
 	case "action":
 		collectEnvRefsMapAttr(cfg, "env_refs", dst)
 	}

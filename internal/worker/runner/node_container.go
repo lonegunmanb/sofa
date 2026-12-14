@@ -76,6 +76,9 @@ type nodeContainerStartParams struct {
 	QCHarness *harnessspec.HarnessConfig
 	// NestingStorageVolume is the caller-owned work image store handed to the nesting sidecar.
 	NestingStorageVolume string
+	// NestingEnv carries the dispatch-resolved container_nesting env_refs values for the
+	// nesting sidecar only.
+	NestingEnv map[string]string
 	// Expert1Harness and Expert2Harness configure the optional duo_review arbitration reviewers.
 	// They are nil unless the node runs an `arbitrator "duo_review"` block, and every Expert*Dir
 	// below is only mounted when it is non-empty.
@@ -233,6 +236,7 @@ func newNodeContainerSpec(
 		PreviousEpochDir:     p.PreviousEpochDir,
 		PublishPluginPort:    publishPluginPort,
 		NestingStorageVolume: p.NestingStorageVolume,
+		NestingEnv:           p.NestingEnv,
 		AllocatedDevices:     p.Req.AllocatedDevices,
 
 		Expert1HarnessDir:      expert1HarnessDir,

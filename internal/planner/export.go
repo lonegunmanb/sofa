@@ -533,6 +533,16 @@ var (
 		"cpus":   cty.String,
 		"memory": cty.String,
 	})
+	containerNestingPlanType = cty.Object(map[string]cty.Type{
+		"runtime":         cty.String,
+		"image":           cty.String,
+		"privileged":      cty.Bool,
+		"startup_timeout": cty.String,
+		"registry_mirror": cty.String,
+		"env":             cty.Map(cty.String),
+		"env_refs":        cty.Map(cty.String),
+		"resources":       nestedResourcesType,
+	})
 )
 
 func encodeConstraintSpecs(specs []sandboxspec.ConstraintSpec) cty.Value {
@@ -599,14 +609,7 @@ func encodeResourcesSpec(resources *sandboxspec.ResourcesSpec) cty.Value {
 // .sofaplan node config; a nil contract becomes a typed null.
 func encodeContainerNesting(nesting *sandboxspec.ContainerNestingSpec) cty.Value {
 	if nesting == nil {
-		return cty.NullVal(cty.Object(map[string]cty.Type{
-			"runtime":         cty.String,
-			"image":           cty.String,
-			"privileged":      cty.Bool,
-			"startup_timeout": cty.String,
-			"registry_mirror": cty.String,
-			"resources":       nestedResourcesType,
-		}))
+		return cty.NullVal(containerNestingPlanType)
 	}
 	resourcesVal := cty.NullVal(nestedResourcesType)
 	if nesting.Resources != nil {
@@ -621,6 +624,8 @@ func encodeContainerNesting(nesting *sandboxspec.ContainerNestingSpec) cty.Value
 		"privileged":      cty.BoolVal(nesting.Privileged),
 		"startup_timeout": cty.StringVal(nesting.StartupTimeout),
 		"registry_mirror": cty.StringVal(nesting.RegistryMirror),
+		"env":             stringMapVal(nesting.Env),
+		"env_refs":        stringMapVal(nesting.EnvRefs),
 		"resources":       resourcesVal,
 	})
 }
