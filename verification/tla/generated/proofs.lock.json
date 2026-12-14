@@ -15,6 +15,22 @@
       "artifact_sha256": "7155c521faee8837412dc3762c98f6e6061d52069cbb4592150f0d9e76ddb6a9",
       "distinct_states": 183080
     },
+    "ControllerTask": {
+      "kind": "compose",
+      "actors": [
+        "Controller",
+        "TaskActor"
+      ],
+      "source_specs": [
+        "contracts/actors/controller_participant.go",
+        "contracts/actors/controller_task_compose.go",
+        "contracts/actors/task_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/ControllerTask.tla",
+      "cfg_file": "verification/tla/generated/ControllerTask.cfg",
+      "artifact_sha256": "41fe3c5317760a88115f30b642b859d163b15dc6030ac9f52000c6a83aa45bbe",
+      "distinct_states": 13970
+    },
     "Merge": {
       "kind": "single",
       "actors": [
@@ -95,6 +111,22 @@
       "cfg_file": "verification/tla/generated/Task.cfg",
       "artifact_sha256": "2ace5cb853432625590f30cfa7e9d6eaa5afaebba99ffdf85736b7697ea167f8",
       "distinct_states": 148
+    },
+    "TaskRegistryCluster": {
+      "kind": "compose",
+      "actors": [
+        "ProcessRegistryActor",
+        "TaskActor"
+      ],
+      "source_specs": [
+        "contracts/actors/registry_spec.go",
+        "contracts/actors/task_registry_compose.go",
+        "contracts/actors/task_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/TaskRegistryCluster.tla",
+      "cfg_file": "verification/tla/generated/TaskRegistryCluster.cfg",
+      "artifact_sha256": "9eef5b974fc9d855e0fe685b3f5043271792c7d9e36ee7b56c9f55ee4a763770",
+      "distinct_states": 6084
     }
   }
 }

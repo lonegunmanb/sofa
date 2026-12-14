@@ -114,10 +114,15 @@ jobs:
       - name: Verify affected models
         run: >-
           go run ./cmd/sofa-spec-gen
+          --spec contracts/actors/claim_gc_spec.go
+          --spec contracts/actors/merge_claim_timing_spec.go
           --spec contracts/actors/merge_spec.go
           --spec contracts/actors/registry_spec.go
+          --spec contracts/actors/task_spec.go
           --spec contracts/actors/publication_spec.go
           --compose contracts/actors/merge_registry_compose.go
+          --compose contracts/actors/task_registry_compose.go
+          --compose contracts/actors/controller_task_compose.go
           --verify
           --tla-out verification/tla/generated
           --check-lock
@@ -126,4 +131,4 @@ jobs:
       # The cluster obligations are only worth committing if a defect actually
       # refutes them, so the negative controls run against the same pinned TLC.
       - name: Formal negative controls
-        run: go test -tags formal ./internal/specgen/... -run TestFormal -count=1 -v
+        run: go test -tags formal ./internal/specgen/... ./verification/tla/... -run TestFormal -count=1 -v
