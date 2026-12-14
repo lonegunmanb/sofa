@@ -934,3 +934,320 @@ func TestCompiledFakeCodexStubAnswersServerInitiatedRequests(t *testing.T) {
 		t.Fatalf("elicitation must be declined, final content = %q", got)
 	}
 }
+
+// newIssue74Session builds a minimal live-turn session for lifecycle tests.
+func newIssue74Session(t *testing.T, stream harnessv1.AgentHarness_RunTurnServer, router *turnRouter) *session {
+	t.Helper()
+	return &session{
+		server:             newTestServer(t),
+		id:                 "thread-issue74",
+		stream:             stream,
+		router:             router,
+		turnCtx:            context.Background(),
+		toolNames:          map[string]string{},
+		toolOutputStreamed: map[string]bool{},
+		hookSeen:           map[string]bool{},
+		hookMissingWarned:  map[string]bool{},
+		hookPosted:         map[string]bool{},
+		hookDeclined:       map[string]bool{},
+		approvedTools:      map[string]string{},
+		itemAlias:          map[string]string{},
+	}
+}
+
+// TestIssue74MismatchedHookAndItemIDsReleaseReservation pins the primary
+// recurrence: codex fired PreToolUse with one id and reported item/started and
+// item/completed with another, so the old fallback keyed by item.ID never
+// matched approvedTools[tool_use_id]. The same-turn completion must release the
+// original pre-tool reservation.
+func TestIssue74MismatchedHookAndItemIDsReleaseReservation(t *testing.T) {
+	router := newTurnRouter()
+	defer router.close()
+	base := newFakeStream(context.Background())
+	stream := &immediateAckStream{fakeStream: base, router: router}
+	sess := newIssue74Session(t, stream, router)
+	sess.approvedTools["hook-pre-7"] = "Bash"
+	sess.hookSeen["hook-pre-7"] = true
+
+	sess.handleItem(true, appserver.ThreadItem{
+		ID:      "item-99",
+		Type:    "commandExecution",
+		Command: json.RawMessage(`["make","test"]`),
+		Status:  "inProgress",
+	})
+	sess.handleItem(false, appserver.ThreadItem{
+		ID:       "item-99",
+		Type:     "commandExecution",
+		Command:  json.RawMessage(`["make","test"]`),
+		Status:   "completed",
+		ExitCode: intPtr(0),
+	})
+
+	post := base.waitFrame(t, func(f *harnessv1.PluginTurnFrame) bool {
+		return f.GetPostToolUse() != nil
+	}).GetPostToolUse()
+	if post.GetToolCallId() != "hook-pre-7" {
+		t.Fatalf("post tool call id = %q, want the pre-tool reservation id", post.GetToolCallId())
+	}
+	if !post.GetSucceeded() {
+		t.Fatalf("post tool use = %+v, want succeeded", post)
+	}
+	if post.GetToolName() != "Bash" {
+		t.Fatalf("post tool name = %q, want Bash", post.GetToolName())
+	}
+	if sess.toolCallOutstanding("hook-pre-7") {
+		t.Fatal("reservation must be released by the mismatched item completion")
+	}
+}
+
+// TestIssue74UnknownItemTypeReleasesExactReservation covers tool item types
+// (custom/dynamic tools, extensions) that itemToolName does not map. An exact
+// item id match must still release the reservation even without a PostToolUse
+// hook.
+func TestIssue74UnknownItemTypeReleasesExactReservation(t *testing.T) {
+	router := newTurnRouter()
+	defer router.close()
+	base := newFakeStream(context.Background())
+	stream := &immediateAckStream{fakeStream: base, router: router}
+	sess := newIssue74Session(t, stream, router)
+	sess.approvedTools["call-custom"] = "custom_bridge"
+	sess.hookSeen["call-custom"] = true
+
+	sess.handleItem(false, appserver.ThreadItem{
+		ID:     "call-custom",
+		Type:   "customToolCall",
+		Status: "completed",
+	})
+
+	post := base.waitFrame(t, func(f *harnessv1.PluginTurnFrame) bool {
+		return f.GetPostToolUse() != nil
+	}).GetPostToolUse()
+	if post.GetToolCallId() != "call-custom" || !post.GetSucceeded() {
+		t.Fatalf("post tool use = %+v, want succeeded call-custom", post)
+	}
+	if post.GetToolName() != "custom_bridge" {
+		t.Fatalf("post tool name = %q, want the reserved tool name", post.GetToolName())
+	}
+	if sess.toolCallOutstanding("call-custom") {
+		t.Fatal("reservation must be released for an unmapped item type")
+	}
+}
+
+// TestIssue74MismatchedMissingPostHookReleasesApplyPatch covers the apply_patch
+// family: no PostToolUse hook fired and the fileChange item used a different id
+// than the pre-tool reservation. A unique same-family candidate must be bound
+// and released.
+func TestIssue74MismatchedMissingPostHookReleasesApplyPatch(t *testing.T) {
+	router := newTurnRouter()
+	defer router.close()
+	base := newFakeStream(context.Background())
+	stream := &immediateAckStream{fakeStream: base, router: router}
+	sess := newIssue74Session(t, stream, router)
+	sess.approvedTools["hook-apply-1"] = "apply_patch"
+	sess.hookSeen["hook-apply-1"] = true
+
+	sess.handleItem(true, appserver.ThreadItem{
+		ID:      "item-apply-9",
+		Type:    "fileChange",
+		Status:  "inProgress",
+		Changes: json.RawMessage(`[{"path":"a.go","kind":"update"}]`),
+	})
+	sess.handleItem(false, appserver.ThreadItem{
+		ID:      "item-apply-9",
+		Type:    "fileChange",
+		Status:  "completed",
+		Changes: json.RawMessage(`[{"path":"a.go","kind":"update"}]`),
+	})
+
+	post := base.waitFrame(t, func(f *harnessv1.PluginTurnFrame) bool {
+		return f.GetPostToolUse() != nil
+	}).GetPostToolUse()
+	if post.GetToolCallId() != "hook-apply-1" || !post.GetSucceeded() {
+		t.Fatalf("post tool use = %+v, want succeeded hook-apply-1", post)
+	}
+	if sess.toolCallOutstanding("hook-apply-1") {
+		t.Fatal("apply_patch reservation must be released despite the id mismatch")
+	}
+}
+
+// TestIssue74CallHostToolWaitsForPendingPostToolUseAck pins the ordering race:
+// the host dispatches PostToolUse and InvokeHostTool on independent goroutines,
+// so a handoff forwarded before the PostToolUse ack would still observe the
+// just-finished tool as in flight. callHostTool must wait for the barrier.
+func TestIssue74CallHostToolWaitsForPendingPostToolUseAck(t *testing.T) {
+	router := newTurnRouter()
+	defer router.close()
+	base := newFakeStream(context.Background())
+	sess := newIssue74Session(t, base, router)
+	sess.hostTools = []*harnessv1.HostToolSpec{{Name: "sofa_complete_work"}}
+
+	sess.afterToolAsync(context.Background(), controlRequest{
+		Op: opPostToolUse, Tool: "Bash", CallID: "call-1", HookID: "call-1",
+	})
+	post := base.waitFrame(t, func(f *harnessv1.PluginTurnFrame) bool {
+		return f.GetPostToolUse() != nil
+	}).GetPostToolUse()
+
+	type result struct {
+		resp controlResponse
+	}
+	done := make(chan result, 1)
+	go func() {
+		done <- result{resp: sess.callHostTool(controlRequest{
+			Op: opCallTool, Tool: "sofa_complete_work", CallID: "complete-1",
+			Args: json.RawMessage(`{"summary":"done"}`),
+		})}
+	}()
+
+	select {
+	case frame := <-base.sent:
+		t.Fatalf("host tool was forwarded before the PostToolUse ack: %+v", frame)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	router.deliver(&harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
+		PostToolUseAck: &harnessv1.PostToolUseAck{HookCallId: post.GetHookCallId()},
+	}})
+
+	invoke := base.waitFrame(t, func(f *harnessv1.PluginTurnFrame) bool {
+		return f.GetInvokeHostTool() != nil
+	}).GetInvokeHostTool()
+	if invoke.GetToolName() != "sofa_complete_work" {
+		t.Fatalf("invoked tool = %q", invoke.GetToolName())
+	}
+	router.deliver(&harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_InvokeHostToolResponse{
+		InvokeHostToolResponse: &harnessv1.InvokeHostToolResponse{
+			ToolCallId:       invoke.GetToolCallId(),
+			ResultType:       harnessv1.HostToolResultType_HOST_TOOL_RESULT_TYPE_SUCCESS,
+			TextResultForLlm: `{"accepted":true}`,
+		},
+	}})
+	select {
+	case got := <-done:
+		if !got.resp.OK || got.resp.Error != "" {
+			t.Fatalf("callHostTool = %+v", got.resp)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("callHostTool did not return after the host response")
+	}
+}
+
+func intPtr(v int) *int { return &v }
+
+// TestIssue74PostedHookDoesNotReleaseConcurrentReservation proves the alias
+// recovery stays conservative: a completion for a call whose PostToolUse hook
+// already released it must not steal an unrelated live reservation of the same
+// tool family.
+func TestIssue74PostedHookDoesNotReleaseConcurrentReservation(t *testing.T) {
+	router := newTurnRouter()
+	defer router.close()
+	base := newFakeStream(context.Background())
+	stream := &immediateAckStream{fakeStream: base, router: router}
+	sess := newIssue74Session(t, stream, router)
+	sess.approvedTools["call-live"] = "Bash"
+	sess.hookPosted["call-done"] = true
+
+	sess.handleItem(false, appserver.ThreadItem{
+		ID:       "call-done",
+		Type:     "commandExecution",
+		Status:   "completed",
+		ExitCode: intPtr(0),
+	})
+
+	select {
+	case frame := <-base.sent:
+		if post := frame.GetPostToolUse(); post != nil {
+			t.Fatalf("posted call must not emit another PostToolUse: %+v", post)
+		}
+	case <-time.After(100 * time.Millisecond):
+	}
+	if !sess.toolCallOutstanding("call-live") {
+		t.Fatal("a genuinely live concurrent reservation must stay reserved")
+	}
+}
+
+// TestIssue74ParallelMismatchedIDsReleaseEveryReservation keeps the alias
+// recovery complete for two genuinely concurrent same-family calls: each start
+// binds a distinct reservation, so both completions release in the same turn
+// instead of leaking until turn end.
+func TestIssue74ParallelMismatchedIDsReleaseEveryReservation(t *testing.T) {
+	router := newTurnRouter()
+	defer router.close()
+	base := newFakeStream(context.Background())
+	stream := &immediateAckStream{fakeStream: base, router: router}
+	sess := newIssue74Session(t, stream, router)
+	sess.approvedTools["hook-a"] = "Bash"
+	sess.approvedTools["hook-b"] = "Bash"
+
+	for _, id := range []string{"item-a", "item-b"} {
+		sess.handleItem(true, appserver.ThreadItem{
+			ID: id, Type: "commandExecution", Status: "inProgress",
+			Command: json.RawMessage(`["true"]`),
+		})
+	}
+	for _, id := range []string{"item-a", "item-b"} {
+		sess.handleItem(false, appserver.ThreadItem{
+			ID: id, Type: "commandExecution", Status: "completed",
+			Command: json.RawMessage(`["true"]`), ExitCode: intPtr(0),
+		})
+	}
+
+	got := map[string]bool{}
+	for len(got) < 2 {
+		post := base.waitFrame(t, func(f *harnessv1.PluginTurnFrame) bool {
+			return f.GetPostToolUse() != nil
+		}).GetPostToolUse()
+		got[post.GetToolCallId()] = true
+	}
+	for _, want := range []string{"hook-a", "hook-b"} {
+		if !got[want] {
+			t.Fatalf("missing release for %s: %+v", want, got)
+		}
+		if sess.toolCallOutstanding(want) {
+			t.Fatalf("reservation %s still outstanding", want)
+		}
+	}
+}
+
+// TestIssue74ReservationRecordedBeforeGateDecision ensures the plugin mirrors
+// the host reservation at PreToolUse send time. If the decision frame is lost or
+// times out after the host recorded the call, a later completion must still be
+// able to release it.
+func TestIssue74ReservationRecordedBeforeGateDecision(t *testing.T) {
+	router := newTurnRouter()
+	defer router.close()
+	base := newFakeStream(context.Background())
+	sess := newIssue74Session(t, base, router)
+
+	resp := make(chan controlResponse, 1)
+	go func() {
+		resp <- sess.gateTool(context.Background(), controlRequest{
+			Op: opPreToolUse, Tool: "Bash", CallID: "call-pending", HookID: "hook-pending",
+			Args: json.RawMessage(`{"command":"ls"}`),
+		})
+	}()
+	pre := base.waitFrame(t, func(f *harnessv1.PluginTurnFrame) bool {
+		return f.GetPreToolUse() != nil
+	}).GetPreToolUse()
+	if !sess.toolCallOutstanding("call-pending") {
+		t.Fatal("reservation must exist as soon as PreToolUse is sent")
+	}
+
+	router.deliver(&harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_PreToolUseDecision{
+		PreToolUseDecision: &harnessv1.PreToolUseDecision{
+			HookCallId: pre.GetHookCallId(),
+			Allow:      true,
+		},
+	}})
+	select {
+	case got := <-resp:
+		if !got.Allow || !got.OK {
+			t.Fatalf("gate response = %+v", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("gateTool did not return")
+	}
+	if !sess.toolCallOutstanding("call-pending") {
+		t.Fatal("allowed reservation must remain outstanding until completion")
+	}
+}
