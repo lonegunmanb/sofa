@@ -30,6 +30,12 @@ type Policy struct {
 	SuspectTimeout time.Duration
 	DeadThreshold  int
 	PingTimeout    time.Duration
+	// MaxClaimLifetime and MaxClockSkew bound the first admission of an unknown ClaimKey.
+	MaxClaimLifetime time.Duration
+	MaxClockSkew     time.Duration
+	// ClosedClaimTTL is how long a ClosedClaims tombstone is retained. It must strictly
+	// exceed MaxClaimLifetime + 2*MaxClockSkew + ClosedClaimSafetyMargin.
+	ClosedClaimTTL time.Duration
 }
 
 // Normalized returns the policy with safe defaults applied.
@@ -42,6 +48,21 @@ func (p Policy) Normalized() Policy {
 	}
 	if p.PingTimeout <= 0 {
 		p.PingTimeout = 2 * time.Second
+	}
+	if p.MaxClaimLifetime <= 0 {
+		p.MaxClaimLifetime = regtypes.MaxClaimLifetime
+	}
+	if p.MaxClockSkew < 0 {
+		p.MaxClockSkew = 0
+	} else if p.MaxClockSkew == 0 {
+		p.MaxClockSkew = regtypes.MaxClockSkew
+	}
+	if p.ClosedClaimTTL <= 0 {
+		p.ClosedClaimTTL = regtypes.ClosedClaimTTL
+	}
+	minimum := p.MaxClaimLifetime + 2*p.MaxClockSkew + regtypes.ClosedClaimSafetyMargin
+	if p.ClosedClaimTTL <= minimum {
+		p.ClosedClaimTTL = minimum + time.Nanosecond
 	}
 	p.SchedulerAlg = NormalizeSchedulerAlg(p.SchedulerAlg)
 	return p
@@ -70,6 +91,7 @@ func Register(st *State, req *regtypes.RegisterProcessReq, now time.Time) (Verdi
 	if err != nil {
 		return RegisterDeadRejected, nil, fmt.Errorf("registry: invalid taint set: %w", err)
 	}
+	executors := normalizeExecutors(req.SupportedExecutors)
 
 	ensureMaps(st)
 	pruneDeadRecords(st, now)
@@ -92,6 +114,7 @@ func Register(st *State, req *regtypes.RegisterProcessReq, now time.Time) (Verdi
 		existing.Attributes = cloneAttributes(req.Attributes)
 		existing.Devices = devicehealth.Clone(req.Devices)
 		existing.AllowHostSandbox = req.AllowHostSandbox
+		existing.SupportedExecutors = executors
 		existing.Status = regtypes.StatusHealthy
 		existing.LastHeartbeatAt = now
 		existing.ConsecutiveFailures = 0
@@ -116,6 +139,7 @@ func Register(st *State, req *regtypes.RegisterProcessReq, now time.Time) (Verdi
 			Attributes:             cloneAttributes(req.Attributes),
 			Devices:                devicehealth.Clone(req.Devices),
 			AllowHostSandbox:       req.AllowHostSandbox,
+			SupportedExecutors:     executors,
 			Taints:                 taints,
 			Status:                 regtypes.StatusHealthy,
 			RegisteredAt:           now,
@@ -207,6 +231,58 @@ func Suspect(st *State, req *regtypes.ReportSuspectReq, now time.Time) (Verdict,
 // path: a stray blank token from a flag parse must degrade to "no taint" instead
 // of failing an otherwise valid registration, while a genuinely malformed token
 // is still rejected.
+// normalizeExecutors trims, drops blanks, deduplicates and sorts the executor
+// capability set so registration, placement and projection compare equal sets
+// byte-for-byte regardless of the order the worker happened to finish handshakes.
+func normalizeExecutors(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	cleaned := make([]string, 0, len(in))
+	for _, token := range in {
+		if trimmed := strings.TrimSpace(token); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	sort.Strings(cleaned)
+	cleaned = slices.Compact(cleaned)
+	return cleaned
+}
+
+// supportsExecutor reports whether a worker advertised the executor a claim needs.
+// An empty requirement matches every worker.
+func supportsExecutor(proc regtypes.ProcessRecord, executor string) bool {
+	if executor == "" {
+		return true
+	}
+	return slices.Contains(proc.SupportedExecutors, executor)
+}
+
+// pruneClosedClaims collects tombstones older than the safety TTL. The TTL is
+// strictly larger than MaxClaimLifetime + 2*MaxClockSkew, so every authorised
+// retransmission of a collected ClaimKey is already past its own deadline and is
+// refused by the first-admission gate. A queued claim can never be collected
+// here: it lives in PendingQueue, not in ClosedClaims.
+func pruneClosedClaims(st *State, now time.Time, ttl time.Duration) bool {
+	if len(st.ClosedClaims) == 0 {
+		return false
+	}
+	if ttl <= 0 {
+		ttl = regtypes.ClosedClaimTTL
+	}
+	pruned := false
+	for key, closedAt := range st.ClosedClaims {
+		if now.Sub(closedAt) > ttl {
+			delete(st.ClosedClaims, key)
+			pruned = true
+		}
+	}
+	return pruned
+}
+
 func normalizeTaintRequest(tokens []string) ([]string, error) {
 	if len(tokens) == 0 {
 		return nil, nil
@@ -359,7 +435,7 @@ func applyTaintUpdate(st *State, pol Policy, processID string, proc regtypes.Pro
 }
 
 // Claim idempotently returns an existing valid lease for LeaseKey or places the
-// claim on the best-scoring worker across the six-dimension funnel.
+// claim on the best-scoring worker across the eight-dimension funnel.
 func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Verdict, *regtypes.ClaimSlotResp, error) {
 	if req == nil {
 		return ClaimRejected, nil, errors.New("registry: claim slot request is nil")
@@ -371,17 +447,37 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 	}
 
 	ensureMaps(st)
-	pruneDeadRecords(st, now)
-	prunePendingClaims(st, now, pol.SchedulerAlg)
+	if closedAt, closed := st.ClosedClaims[leaseKey]; closed {
+		if now.Sub(closedAt) <= pol.ClosedClaimTTL {
+			return ClaimRejected, closedClaimResponse(leaseKey, closedAt), nil
+		}
+		pruneClosedClaims(st, now, pol.ClosedClaimTTL)
+	}
 
-	if verdict, resp, handled := reuseDomainLease(st, leaseKey, req); handled {
+	if verdict, resp, handled := reuseDomainLease(st, leaseKey, req, now); handled {
 		return verdict, resp, nil
 	}
+
+	issuedAt, deadline, legacy, reason := firstAdmissionTiming(st, req, leaseKey, now, pol)
+	if reason != "" {
+		// A stale first admission is a pure rejection: nothing is pruned, queued or saved.
+		return ClaimRejected, &regtypes.ClaimSlotResp{Granted: false, LeaseKey: leaseKey, Reason: reason}, nil
+	}
+
+	pruneDeadRecords(st, now)
+	prunePendingClaims(st, now, pol.SchedulerAlg)
+	pruneClosedClaims(st, now, pol.ClosedClaimTTL)
 
 	milliCPU, memoryBytes := resolveDemand(req.MilliCPU, req.MemoryBytes)
 	outcome := rankCandidates(st, pol.SchedulerAlg, req, milliCPU, memoryBytes, requiredArch)
 	if outcome.found {
-		verdict, lease := grantDomainClaim(st, req, leaseKey, ownerType, ownerID, now, milliCPU, memoryBytes, outcome)
+		if !rememberClaimIssuance(st, leaseKey, issuedAt, deadline, legacy, now) {
+			// The bounded evidence cache is full of still-relevant entries. Evicting one
+			// could resurrect a retired acquisition after its tombstone is collected, so a
+			// new first admission is refused with a retryable reason instead.
+			return ClaimRejected, claimEvidenceSaturatedResponse(leaseKey), nil
+		}
+		verdict, lease := grantDomainClaim(st, req, leaseKey, ownerType, ownerID, now, milliCPU, memoryBytes, issuedAt, deadline, outcome)
 		return verdict, leaseResponse(lease), nil
 	}
 
@@ -391,7 +487,10 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 		return ClaimNoFit, domainNoQueueResponse(req, leaseKey, milliCPU, memoryBytes, outcome), nil
 	}
 
-	_, reason := queueDomainClaim(st, pol, req, leaseKey, milliCPU, memoryBytes, now, outcome)
+	if !rememberClaimIssuance(st, leaseKey, issuedAt, deadline, legacy, now) {
+		return ClaimRejected, claimEvidenceSaturatedResponse(leaseKey), nil
+	}
+	_, reason = queueDomainClaim(st, pol, req, leaseKey, milliCPU, memoryBytes, issuedAt, deadline, now, outcome)
 	return ClaimQueued, &regtypes.ClaimSlotResp{
 		Granted:         false,
 		LeaseKey:        leaseKey,
@@ -405,6 +504,173 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 		PendingQueueLen: len(st.PendingQueue),
 		Reason:          reason,
 	}, nil
+}
+
+// claimEvidenceSaturatedResponse refuses a new first admission while the bounded
+// issuance/closure evidence cache is full of still-relevant entries. Unlike eviction it can
+// never resurrect a retired acquisition, and the refusal is retryable once the sweep collects
+// evidence that has outlived its retention window.
+func claimEvidenceSaturatedResponse(leaseKey string) *regtypes.ClaimSlotResp {
+	return &regtypes.ClaimSlotResp{
+		Granted:  false,
+		LeaseKey: leaseKey,
+		Reason:   "registry: claim issuance evidence cache is saturated with live closures; retry after the GC sweep",
+	}
+}
+
+// closedClaimResponse rejects a replay of a ClaimKey that was already closed.
+func closedClaimResponse(leaseKey string, closedAt time.Time) *regtypes.ClaimSlotResp {
+	return &regtypes.ClaimSlotResp{
+		Granted:  false,
+		LeaseKey: leaseKey,
+		Reason:   fmt.Sprintf("claim key closed at %s; retries are rejected until the tombstone expires", closedAt.UTC().Format(time.RFC3339)),
+	}
+}
+
+// firstAdmissionTiming resolves IssuedAt and ClaimDeadline the first time a
+// previously unknown ClaimKey reaches the registry. The immutable issuance fence
+// outlives both lease release and ClosedClaims collection, so a replay that omits
+// IssuedAt cannot mint a fresh deadline. A queued claim keeps its stored timing and
+// bypasses the deadline check entirely: waiting for GPU capacity is not an RPC
+// in-flight failure. A stranger whose deadline (plus clock skew) has already passed
+// is rejected without allocating or persisting anything.
+func firstAdmissionTiming(st *State, req *regtypes.ClaimSlotReq, leaseKey string, now time.Time, pol Policy) (time.Time, time.Time, bool, string) {
+	if pending := pendingClaimByKey(st, leaseKey); pending != nil && !pending.IssuedAt.IsZero() && !pending.Deadline.IsZero() {
+		// The timing was fixed at first admission. A queued retry is never subject
+		// to the deadline, and a later grant keeps the original IssuedAt/Deadline
+		// instead of laundering them to zero.
+		legacy := false
+		if fence, ok := st.ClaimIssuances[leaseKey]; ok {
+			legacy = fence.LegacyIssuedAt
+		}
+		return pending.IssuedAt, pending.Deadline, legacy, ""
+	}
+	fence, fenced := st.ClaimIssuances[leaseKey]
+	issuedAt := req.IssuedAt
+	if fenced {
+		issuedAt = fence.IssuedAt
+	}
+	if fenced && !fence.ReleasedAt.IsZero() {
+		// The durable closure witness outlives the ClosedClaims tombstone, so a replay that
+		// arrives after collection is still refused instead of being mistaken for a first
+		// admission and minting a fresh deadline.
+		return issuedAt, fence.Deadline, fence.LegacyIssuedAt, fmt.Sprintf("registry: claim key was closed at %s and can never be re-admitted",
+			fence.ReleasedAt.UTC().Format(time.RFC3339))
+	}
+	legacy := false
+	if issuedAt.IsZero() {
+		// Explicit compatibility path for the pre-Slice-202 request format. The server stamps a
+		// first-admission time, but marks the fence as legacy so it is retained after release:
+		// an unchanged zero-IssuedAt retransmission must remain distinguishable from a new key.
+		issuedAt = now
+		legacy = true
+	}
+	if issuedAt.After(now.Add(pol.MaxClockSkew)) {
+		return issuedAt, time.Time{}, legacy, fmt.Sprintf("registry: claim issued_at %s is beyond the %s clock skew window",
+			issuedAt.UTC().Format(time.RFC3339), pol.MaxClockSkew)
+	}
+	deadline := fence.Deadline
+	if !fenced || deadline.IsZero() {
+		deadline = issuedAt.Add(pol.MaxClaimLifetime)
+	}
+	if now.After(deadline.Add(pol.MaxClockSkew)) {
+		return issuedAt, deadline, legacy, fmt.Sprintf("registry: claim deadline %s exceeded for a previously unknown claim key",
+			deadline.UTC().Format(time.RFC3339))
+	}
+	return issuedAt, deadline, legacy, ""
+}
+
+// rememberClaimIssuance stores the immutable timing fence once. It never evicts a
+// still-relevant entry: the cache is what keeps a retired acquisition refused after its
+// ClosedClaims tombstone is collected, so forgetting evidence is unsafe. When the cache is
+// full the caller refuses the new first admission instead and the sweep later collects
+// evidence that has outlived its retention window.
+func rememberClaimIssuance(st *State, leaseKey string, issuedAt, deadline time.Time, legacy bool, now time.Time) bool {
+	if leaseKey == "" || issuedAt.IsZero() || deadline.IsZero() {
+		return true
+	}
+	if _, exists := st.ClaimIssuances[leaseKey]; exists {
+		return true
+	}
+	if claimIssuanceFull(st, now, legacy) {
+		return false
+	}
+	st.ClaimIssuances[leaseKey] = regtypes.ClaimIssuanceFence{
+		IssuedAt: issuedAt, Deadline: deadline, LegacyIssuedAt: legacy,
+	}
+	st.ClaimIssuanceOrder = append(st.ClaimIssuanceOrder, leaseKey)
+	return true
+}
+
+func claimIssuanceLegacy(st *State, leaseKey string) bool {
+	fence, ok := st.ClaimIssuances[leaseKey]
+	return ok && fence.LegacyIssuedAt
+}
+
+// claimIssuanceFull reports whether the bounded evidence cache holds
+// MaxClaimIssuanceFences still-relevant entries.
+func claimIssuanceFull(st *State, now time.Time, legacy bool) bool {
+	relevant, legacyCount := 0, 0
+	for _, fence := range st.ClaimIssuances {
+		if fence.LegacyIssuedAt {
+			if claimIssuanceRelevant(fence, now) {
+				legacyCount++
+			}
+			continue
+		}
+		if claimIssuanceRelevant(fence, now) {
+			relevant++
+		}
+	}
+	if legacy {
+		return legacyCount >= regtypes.MaxLegacyIssuanceFences
+	}
+	return relevant >= regtypes.MaxClaimIssuanceFences
+}
+
+// claimIssuanceRelevant reports whether a fence still carries replay evidence. A released
+// fence outlives its tombstone by ClaimIssuanceRetention; an unreleased one only protects the
+// first-admission window and is collectible once that window has certainly passed.
+func claimIssuanceRelevant(fence regtypes.ClaimIssuanceFence, now time.Time) bool {
+	if fence.LegacyIssuedAt {
+		// A zero-IssuedAt replay carries no timestamp the registry can revalidate. Its witness is
+		// therefore permanent until the compatibility ledger is explicitly drained at migration.
+		return true
+	}
+	if !fence.ReleasedAt.IsZero() {
+		return now.Sub(fence.ReleasedAt) <= regtypes.ClaimIssuanceRetention
+	}
+	if fence.Deadline.IsZero() {
+		return false
+	}
+	return !now.After(fence.Deadline.Add(regtypes.MaxClockSkew + regtypes.ClosedClaimSafetyMargin))
+}
+
+// pruneClaimIssuances collects evidence that has outlived its retention window. It never
+// removes a still-relevant release witness, so tombstone collection can happen first.
+func pruneClaimIssuances(st *State, now time.Time) bool {
+	if len(st.ClaimIssuances) == 0 {
+		return false
+	}
+	changed := false
+	for key, fence := range st.ClaimIssuances {
+		if claimIssuanceRelevant(fence, now) {
+			continue
+		}
+		delete(st.ClaimIssuances, key)
+		changed = true
+	}
+	if !changed {
+		return false
+	}
+	kept := st.ClaimIssuanceOrder[:0]
+	for _, key := range st.ClaimIssuanceOrder {
+		if _, ok := st.ClaimIssuances[key]; ok {
+			kept = append(kept, key)
+		}
+	}
+	st.ClaimIssuanceOrder = kept
+	return true
 }
 
 func validateDomainClaim(req *regtypes.ClaimSlotReq) (leaseKey, ownerType, ownerID, requiredArch string, err error) {
@@ -422,7 +688,7 @@ func validateDomainClaim(req *regtypes.ClaimSlotReq) (leaseKey, ownerType, owner
 
 // reuseDomainLease returns an existing live-owner lease for the same LeaseKey. The handled
 // flag reports whether the caller has its answer (including a fail-closed host denial).
-func reuseDomainLease(st *State, leaseKey string, req *regtypes.ClaimSlotReq) (Verdict, *regtypes.ClaimSlotResp, bool) {
+func reuseDomainLease(st *State, leaseKey string, req *regtypes.ClaimSlotReq, now time.Time) (Verdict, *regtypes.ClaimSlotResp, bool) {
 	existingLeaseID, ok := st.LeaseKeys[leaseKey]
 	if !ok {
 		return ClaimRejected, nil, false
@@ -447,12 +713,19 @@ func reuseDomainLease(st *State, leaseKey string, req *regtypes.ClaimSlotReq) (V
 		// task, so releasing or transferring the slot here would risk double execution.
 		return ClaimRejected, &regtypes.ClaimSlotResp{Granted: false, Reason: ErrHostSandboxDenied.Error()}, true
 	}
+	if !supportsExecutor(proc, strings.TrimSpace(req.Executor)) {
+		// Same fail-closed rule for a withdrawn executor capability: the existing lease
+		// keeps running, but a replay that now demands a different executor is refused.
+		return ClaimRejected, &regtypes.ClaimSlotResp{Granted: false, Reason: "worker no longer advertises the requested executor"}, true
+	}
+	_ = rememberClaimIssuance(st, leaseKey, existingLease.ClaimIssuedAt, existingLease.ClaimDeadline,
+		claimIssuanceLegacy(st, leaseKey), now)
 	clearDrainFor(st, existingLease.LeaseKey, "")
 	return ClaimIdempotent, leaseResponse(existingLease), true
 }
 
 // grantDomainClaim persists a new lease and returns the grant verdict and the new lease.
-func grantDomainClaim(st *State, req *regtypes.ClaimSlotReq, leaseKey, ownerType, ownerID string, now time.Time, milliCPU int64, memoryBytes uint64, outcome placementOutcome) (Verdict, regtypes.SlotLease) {
+func grantDomainClaim(st *State, req *regtypes.ClaimSlotReq, leaseKey, ownerType, ownerID string, now time.Time, milliCPU int64, memoryBytes uint64, issuedAt, deadline time.Time, outcome placementOutcome) (Verdict, regtypes.SlotLease) {
 	lease := regtypes.SlotLease{
 		LeaseID:          uuid.NewString(),
 		LeaseKey:         leaseKey,
@@ -466,6 +739,8 @@ func grantDomainClaim(st *State, req *regtypes.ClaimSlotReq, leaseKey, ownerType
 		MemoryBytes:      memoryBytes,
 		DeviceIDs:        cloneStrings(outcome.deviceIDs),
 		AllocatedDevices: allocatedDevicesForLease(outcome.process.Devices, outcome.deviceIDs),
+		ClaimIssuedAt:    issuedAt,
+		ClaimDeadline:    deadline,
 		AcquiredAt:       now,
 	}
 	selected := outcome.process
@@ -496,8 +771,8 @@ func domainNoQueueResponse(req *regtypes.ClaimSlotReq, leaseKey string, milliCPU
 	}
 }
 
-func queueDomainClaim(st *State, pol Policy, req *regtypes.ClaimSlotReq, leaseKey string, milliCPU int64, memoryBytes uint64, now time.Time, outcome placementOutcome) (*regtypes.PendingClaim, string) {
-	claim := upsertPendingClaim(st, req, milliCPU, memoryBytes, now, outcome.rejections)
+func queueDomainClaim(st *State, pol Policy, req *regtypes.ClaimSlotReq, leaseKey string, milliCPU int64, memoryBytes uint64, issuedAt, deadline time.Time, now time.Time, outcome placementOutcome) (*regtypes.PendingClaim, string) {
+	claim := upsertPendingClaim(st, req, milliCPU, memoryBytes, issuedAt, deadline, now, outcome.rejections)
 	ensureDrainReservation(st, drainEligibleClaim(st, pol.SchedulerAlg), now, pol.SchedulerAlg)
 
 	reason := "queued: no fit (" + outcome.rejections.Summary() + ")"
@@ -526,31 +801,88 @@ func Release(st *State, pol Policy, req *regtypes.ReleaseSlotReq, now time.Time)
 		leaseID = st.LeaseKeys[leaseKey]
 	}
 	if leaseID == "" {
-		// A caller may cancel a still-queued claim before it is granted: drop its
-		// queue entry and any head-of-line reservation it owns so it can never
-		// wedge the cluster.
-		if leaseKey != "" && pendingClaimExists(st, leaseKey) {
-			removePendingClaim(st, leaseKey)
-			clearDrainFor(st, leaseKey, "")
-			ensureDrainReservation(st, drainEligibleClaim(st, pol.SchedulerAlg), now, pol.SchedulerAlg)
-			return ReleaseReservation, &regtypes.ReleaseSlotResp{Released: true}, nil
+		return releaseQueuedOrClosed(st, pol, leaseKey, now)
+	}
+	released, exists := st.Leases[leaseID]
+	if !exists {
+		// A stale LeaseID must not tombstone a key whose live lease it does not
+		// name, and it must not leave a queued claim stranded. Fence the mismatch
+		// before any write; only a genuinely queued key keeps the cancellation path.
+		if leaseKey != "" {
+			if _, live := st.LeaseKeys[leaseKey]; live {
+				return ReleaseAlreadyEmpty, nil, regtypes.ErrLeaseIDMismatch
+			}
 		}
-		return ReleaseAlreadyEmpty, &regtypes.ReleaseSlotResp{Released: false}, nil
+		return releaseQueuedOrClosed(st, pol, leaseKey, now)
 	}
-	if _, exists := st.Leases[leaseID]; !exists {
-		return ReleaseAlreadyEmpty, &regtypes.ReleaseSlotResp{Released: false}, nil
+	if leaseKey != "" && released.LeaseKey != leaseKey {
+		return ReleaseAlreadyEmpty, nil, regtypes.ErrLeaseIDMismatch
 	}
-	released, hasOwner := st.Leases[leaseID]
+	// Expose the lease record's canonical key to the generated control projection. A release
+	// by LeaseID alone otherwise leaves req.LeaseKey empty, and the projection would clear an
+	// empty key instead of the closed claim's key.
+	req.LeaseKey = released.LeaseKey
 	removeLease(st, leaseID)
-	if hasOwner {
-		if proc, ok := st.Processes[released.ProcessID]; ok && proc.ActiveSlots == 0 {
-			// A worker that just finished its last task is drained: idle and
-			// awaiting operator action. A worker that turns DEAD never reaches this
-			// branch, so a crash can never be mistaken for a clean drain.
-			emitDrained(st, proc, regtypes.WorkerDrainReasonTasksCompleted, now)
-		}
-	}
+	closeClaim(st, pol, released.LeaseKey, now)
+	emitReleaseDrained(st, released, now)
 	return ReleaseFreed, &regtypes.ReleaseSlotResp{Released: true}, nil
+}
+
+// emitReleaseDrained announces the clean idle transition after the last slot of a
+// worker is released. A worker that turned DEAD never reaches this path.
+func emitReleaseDrained(st *State, lease regtypes.SlotLease, now time.Time) {
+	if proc, ok := st.Processes[lease.ProcessID]; ok && proc.ActiveSlots == 0 {
+		emitDrained(st, proc, regtypes.WorkerDrainReasonTasksCompleted, now)
+	}
+}
+
+// releaseQueuedOrClosed cancels a still-queued claim before it is granted, dropping
+// both its queue entry and any head-of-line reservation it owns, or records the
+// third closure path when no live lease or queued reservation matched.
+func releaseQueuedOrClosed(st *State, pol Policy, leaseKey string, now time.Time) (Verdict, *regtypes.ReleaseSlotResp, error) {
+	if leaseKey != "" && pendingClaimExists(st, leaseKey) {
+		removePendingClaim(st, leaseKey)
+		clearDrainFor(st, leaseKey, "")
+		ensureDrainReservation(st, drainEligibleClaim(st, pol.SchedulerAlg), now, pol.SchedulerAlg)
+		closeClaim(st, pol, leaseKey, now)
+		return ReleaseReservation, &regtypes.ReleaseSlotResp{Released: true}, nil
+	}
+	return releaseClosed(st, pol, leaseKey, now)
+}
+
+// releaseClosed records the third closure path: neither an active lease nor a queued
+// reservation matched, so the release still tombstones the ClaimKey and confirms the
+// closure. Without it a lost release would leave an un-tracked claim that could be
+// granted again by a late retransmission.
+func releaseClosed(st *State, pol Policy, leaseKey string, now time.Time) (Verdict, *regtypes.ReleaseSlotResp, error) {
+	if leaseKey == "" {
+		return ReleaseAlreadyEmpty, &regtypes.ReleaseSlotResp{Released: false}, nil
+	}
+	closeClaim(st, pol, leaseKey, now)
+	return ReleaseClosed, &regtypes.ReleaseSlotResp{Released: false}, nil
+}
+
+// closeClaim records the monotonic closure tombstone of one ClaimKey and the durable
+// release witness that outlives it. A key that was never admitted gets a fence anchored at
+// the closure time, so an early-closed claim cannot be re-admitted as a stranger once the
+// bounded tombstone is collected. That release-only fence is permanently retained and is
+// intentionally outside MaxLegacyIssuanceFences, which bounds zero-IssuedAt first
+// admissions: evicting it would reopen a post-collection regrant for the same key.
+func closeClaim(st *State, pol Policy, leaseKey string, now time.Time) {
+	if leaseKey == "" {
+		return
+	}
+	ensureMaps(st)
+	st.ClosedClaims[leaseKey] = now
+	fence, ok := st.ClaimIssuances[leaseKey]
+	if !ok {
+		fence = regtypes.ClaimIssuanceFence{
+			IssuedAt: now, Deadline: now.Add(pol.MaxClaimLifetime), LegacyIssuedAt: true,
+		}
+		st.ClaimIssuanceOrder = append(st.ClaimIssuanceOrder, leaseKey)
+	}
+	fence.ReleasedAt = now
+	st.ClaimIssuances[leaseKey] = fence
 }
 
 // AdjudicateProbe applies out-of-turn probe outcomes behind the freshness and
@@ -674,10 +1006,15 @@ func Sweep(st *State, pol Policy, epoch uint64, now time.Time) (Verdict, bool) {
 	sort.Slice(targets, func(i, j int) bool { return targets[i].ProcessID < targets[j].ProcessID })
 	st.ProbeTargets = targets
 
-	// The sweep is the authoritative expiry tick for queue entries and their
-	// reservation.
+	// The sweep is the authoritative expiry tick for the drain reservation and the
+	// ClosedClaims tombstones. Queued claims themselves never expire by time: a claim
+	// that legally entered PendingQueue waits as long as GPU capacity takes.
 	drainBefore := st.ActiveDrain != nil
 	prunePendingClaims(st, now, pol.SchedulerAlg)
+	pruneClosedClaims(st, now, pol.ClosedClaimTTL)
+	if pruneClaimIssuances(st, now) {
+		return SweepApplied, len(targets) > 0
+	}
 	if epoch != 0 && st.ActiveDrain != nil && st.ActiveDrain.ReservedAt.IsZero() {
 		// A reminder generation cannot outlive the reservation it was armed for.
 		clearDrainFor(st, st.ActiveDrain.LeaseKey, "")
@@ -697,7 +1034,9 @@ func Reconcile(st *State, pol Policy, now time.Time) bool {
 	dead := pruneDeadRecords(st, now)
 	before := len(st.PendingQueue)
 	prunePendingClaims(st, now, pol.SchedulerAlg)
-	return dead || len(st.PendingQueue) != before
+	closed := pruneClosedClaims(st, now, pol.ClosedClaimTTL)
+	evidenced := pruneClaimIssuances(st, now)
+	return dead || closed || evidenced || len(st.PendingQueue) != before
 }
 
 // Project reconciles a copy of the state and renders the operator projection.
@@ -707,12 +1046,15 @@ func Project(st *State, pol Policy, now time.Time) *regtypes.ListProcessesResp {
 	ensureMaps(&working)
 	pruneDeadRecords(&working, now)
 	prunePendingClaims(&working, now, pol.SchedulerAlg)
+	pruneClosedClaims(&working, now, pol.ClosedClaimTTL)
+	pruneClaimIssuances(&working, now)
 
 	procs := make([]regtypes.ProcessRecord, 0, len(working.Processes))
 	for _, p := range working.Processes {
 		p.Attributes = cloneAttributes(p.Attributes)
 		p.Devices = devicehealth.Clone(p.Devices)
 		p.Taints = cloneStrings(p.Taints)
+		p.SupportedExecutors = cloneStrings(p.SupportedExecutors)
 		procs = append(procs, p)
 	}
 	sort.Slice(procs, func(i, j int) bool { return procs[i].ProcessID < procs[j].ProcessID })

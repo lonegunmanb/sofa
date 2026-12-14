@@ -17,18 +17,18 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/hashicorp/hcl/v2"
+	"github.com/lonegunmanb/sofa/internal/actor/config"
+	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/applyeval"
 	"github.com/lonegunmanb/sofa/internal/diverge"
 	git "github.com/lonegunmanb/sofa/internal/git"
+	actornode "github.com/lonegunmanb/sofa/internal/legacy/node"
+	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	"github.com/lonegunmanb/sofa/internal/plan"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
-	"github.com/lonegunmanb/sofa/nib/actor/config"
-	actornode "github.com/lonegunmanb/sofa/nib/actor/node"
-	"github.com/lonegunmanb/sofa/nib/actor/run"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
-	"github.com/lonegunmanb/sofa/nib/plan"
 	"github.com/lonegunmanb/sofa/nib/session"
-	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 	"github.com/zclconf/go-cty/cty"
 	"golang.org/x/sync/errgroup"
 )
@@ -306,7 +306,7 @@ func newNodeHCLFailure(kind error, format string, args ...any) *nodeHCLFailure {
 // projectNodeHCL is the single HCL export projection shared by the REST node editor and the MCP
 // read-only tool: it resolves the run summary, the compiled plan node (including dynamic shards),
 // the effective operator override and the work-head, and reports export diagnostics verbatim.
-func (s *Server) projectNodeHCL(ctx context.Context, runID, nodeAddr string) (*run.NodeHCLResponse, error) {
+func (s *Server) projectNodeHCLFromPlan(ctx context.Context, runID, nodeAddr string) (*run.NodeHCLResponse, error) {
 	if s.cfg.Backend == nil || s.cfg.BlobStore == nil {
 		return nil, newNodeHCLFailure(errNodeHCLUnavailable, "server backend or blob store unavailable")
 	}
@@ -407,7 +407,7 @@ func resolveNodeHCLExportTarget(
 
 // handleNodeHCL serves GET /api/v1/runs/{run_id}/nodes/{node_id}/hcl.
 func (s *Server) handleNodeHCL(w http.ResponseWriter, r *http.Request) {
-	projection, err := s.projectNodeHCL(r.Context(), chi.URLParam(r, "run_id"), decodeNodeIDParam(r))
+	projection, err := s.projectNodeHCLFromPlan(r.Context(), chi.URLParam(r, "run_id"), decodeNodeIDParam(r))
 	if err != nil {
 		writeNodeHCLFailure(w, err)
 		return

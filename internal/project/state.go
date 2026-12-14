@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lonegunmanb/sofa/nib/module"
+	"github.com/lonegunmanb/sofa/internal/module"
 )
 
 const (

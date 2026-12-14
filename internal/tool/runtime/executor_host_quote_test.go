@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/lonegunmanb/sofa/internal/plan"
 	ctyvalidator "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator"
-	"github.com/lonegunmanb/sofa/nib/plan"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

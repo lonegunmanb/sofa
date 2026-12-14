@@ -7,8 +7,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/lonegunmanb/sofa/internal/provider"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	"github.com/lonegunmanb/sofa/nib/provider"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
 	ctyjson "github.com/zclconf/go-cty/cty/json"

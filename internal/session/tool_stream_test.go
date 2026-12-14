@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/session"
 	runtime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	"github.com/lonegunmanb/sofa/nib/plan"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	"github.com/stretchr/testify/assert"

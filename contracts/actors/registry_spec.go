@@ -100,8 +100,11 @@ type ReleaseOutcome string
 
 // ReleaseOutcome values.
 const (
-	ReleaseFreed        ReleaseOutcome = "freed"
-	ReleaseReservation  ReleaseOutcome = "reservation"
+	ReleaseFreed       ReleaseOutcome = "freed"
+	ReleaseReservation ReleaseOutcome = "reservation"
+	// ReleaseClosed is the third closure path: no live lease and no queued reservation
+	// matched, yet the release still records the ClosedClaims tombstone.
+	ReleaseClosed       ReleaseOutcome = "closed"
 	ReleaseAlreadyEmpty ReleaseOutcome = "already_empty"
 )
 
@@ -323,8 +326,9 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
 		}
 	case ClaimRejected:
-		actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, false)
-		actorspec.MapSet(&ctrl.ClaimWorker, req.LeaseKey, "none")
+		// A stale first admission or a replay of a tombstoned ClaimKey is a pure
+		// rejection. The domain owns the closure fence and already refused the
+		// claim, so this branch deliberately writes no durable control state.
 	case ClaimNoFit:
 		// Deliberately empty: a NoQueue probe must not touch the projection, the
 		// pending queue or the drain reservation, which is what keeps a
@@ -341,15 +345,28 @@ func OnReleaseSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req
 	outcome := actorspec.Eval[ReleaseOutcome](dom.ReleaseSlot(req))
 	switch outcome {
 	case ReleaseFreed:
-		actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, false)
-		actorspec.MapSet(&ctrl.ClaimWorker, req.LeaseKey, "none")
+		// A released key must not leave a permanent false/"none" row in the persisted
+		// control projection: the sparse runtime map is deleted while the TLA+ total
+		// function observes the same absent value.
+		actorspec.MapDelete(&ctrl.ClaimHeld, req.LeaseKey, false)
+		actorspec.MapDelete(&ctrl.ClaimWorker, req.LeaseKey, "none")
 	case ReleaseReservation:
 		ctrl.DrainPhase = "IDLE"
 		ctrl.DrainActive = false
 		ctrl.DrainHolder = "none"
 		ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+		actorspec.MapDelete(&ctrl.ClaimHeld, req.LeaseKey, false)
+	case ReleaseClosed:
+		// Early closure of a claim that never reached Leases or PendingQueue still
+		// tombstones the key, exactly like the other two paths.
+		actorspec.MapDelete(&ctrl.ClaimHeld, req.LeaseKey, false)
+		actorspec.MapDelete(&ctrl.ClaimWorker, req.LeaseKey, "none")
 	case ReleaseAlreadyEmpty:
-		actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, false)
+		// An unknown LeaseID with no LeaseKey has no canonical key to clear. Writing the
+		// empty string here would create a phantom persisted entry that no release form owns.
+		if req.LeaseKey != "" {
+			actorspec.MapDelete(&ctrl.ClaimHeld, req.LeaseKey, false)
+		}
 	}
 	return actorspec.DomainResp[*regtypes.ReleaseSlotResp]()
 }

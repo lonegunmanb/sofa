@@ -39,12 +39,12 @@ EXTENDS Naturals, Sequences, FiniteSets
 
 \* Declared reply domains: %REPLY_DOMAINS%
 
-VARIABLES queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
-          registry_outbox, worker_status, claim_held, claim_worker,
+VARIABLES queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
+          %REGISTRY_OUTBOX%, worker_status, claim_held, claim_worker,
           rpc_inflight, fault_budget, quiet
 
-vars == <<queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
-          registry_outbox, worker_status, claim_held, claim_worker,
+vars == <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
+          %REGISTRY_OUTBOX%, worker_status, claim_held, claim_worker,
           rpc_inflight, fault_budget, quiet>>
 
 NONE == "none"
@@ -57,8 +57,8 @@ TicketClaim(t) ==
 
 StatusOf(w) == IF w \in Workers THEN worker_status[w] ELSE NONE
 
-Notices == [op : {"OnWorkerDead"}, claim : Claims]
-Results == [op : {"MergeResult"}, ticket : Tickets]
+Notices == [op : {"%NOTICE_OP%"}, claim : Claims]
+Results == [op : {"%RESULT_OP%"}, ticket : Tickets]
 
 RPCRequestSet == [op : Ops, claim : Claims, worker : Workers, phase : {"REQ"}, res : {"none"}]
 RPCReplySet == [op : Ops, claim : Claims, worker : Workers, phase : {"RESP"}, res : ReplyValues]
@@ -81,10 +81,10 @@ TypeOK ==
     /\ in_flight \in Tickets \cup {NONE}
     /\ in_flight_claim \in Claims \cup {NONE}
     /\ pending_releases \in SUBSET Claims
-    /\ merge_outbox \in Seq(Results)
-    /\ Len(merge_outbox) <= MaxOutbox
-    /\ registry_outbox \in Seq(Notices)
-    /\ Len(registry_outbox) <= MaxOutbox
+    /\ %OWNER_OUTBOX% \in Seq(Results)
+    /\ Len(%OWNER_OUTBOX%) <= MaxOutbox
+    /\ %REGISTRY_OUTBOX% \in Seq(Notices)
+    /\ Len(%REGISTRY_OUTBOX%) <= MaxOutbox
     /\ worker_status \in [Workers -> {"HEALTHY", "SUSPECT", "DEAD"}]
     /\ claim_held \in [Claims -> BOOLEAN]
     /\ claim_worker \in [Claims -> Workers \cup {NONE}]
@@ -97,8 +97,8 @@ Init ==
     /\ in_flight = NONE
     /\ in_flight_claim = NONE
     /\ pending_releases = {}
-    /\ merge_outbox = <<>>
-    /\ registry_outbox = <<>>
+    /\ %OWNER_OUTBOX% = <<>>
+    /\ %REGISTRY_OUTBOX% = <<>>
     /\ worker_status = [w \in Workers |-> "HEALTHY"]
     /\ claim_held = [c \in Claims |-> FALSE]
     /\ claim_worker = [c \in Claims |-> NONE]
@@ -118,61 +118,61 @@ RegistryGrantClaim(c, w) ==
     /\ rpc_inflight' = (rpc_inflight \ {RPCRequest("ClaimSlot", c, w)}) \cup {RPCReply("ClaimSlot", c, w, "Granted")}
     /\ claim_held' = [claim_held EXCEPT ![c] = TRUE]
     /\ claim_worker' = [claim_worker EXCEPT ![c] = w]
-    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
-                   registry_outbox, worker_status, fault_budget, quiet>>
+    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
+                   %REGISTRY_OUTBOX%, worker_status, fault_budget, quiet>>
 
 RegistrySaturateClaim(c, w) ==
     /\ RPCRequest("ClaimSlot", c, w) \in rpc_inflight
     /\ claim_held[c] \/ worker_status[w] # "HEALTHY"
     /\ rpc_inflight' = (rpc_inflight \ {RPCRequest("ClaimSlot", c, w)}) \cup {RPCReply("ClaimSlot", c, w, "Saturated")}
-    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
-                   registry_outbox, worker_status, claim_held, claim_worker, fault_budget, quiet>>
+    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
+                   %REGISTRY_OUTBOX%, worker_status, claim_held, claim_worker, fault_budget, quiet>>
 
 RegistryServeRelease(c, w) ==
     /\ RPCRequest("ReleaseSlot", c, w) \in rpc_inflight
     /\ rpc_inflight' = (rpc_inflight \ {RPCRequest("ReleaseSlot", c, w)}) \cup {RPCReply("ReleaseSlot", c, w, "Freed")}
     /\ claim_held' = [claim_held EXCEPT ![c] = FALSE]
     /\ claim_worker' = [claim_worker EXCEPT ![c] = NONE]
-    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
-                   registry_outbox, worker_status, fault_budget, quiet>>
+    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
+                   %REGISTRY_OUTBOX%, worker_status, fault_budget, quiet>>
 
 RegistryFailRelease(c, w) ==
     /\ RPCRequest("ReleaseSlot", c, w) \in rpc_inflight
     /\ fault_budget > 0
     /\ rpc_inflight' = (rpc_inflight \ {RPCRequest("ReleaseSlot", c, w)}) \cup {RPCReply("ReleaseSlot", c, w, "Failed")}
     /\ fault_budget' = fault_budget - 1
-    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
-                   registry_outbox, worker_status, claim_held, claim_worker, quiet>>
+    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
+                   %REGISTRY_OUTBOX%, worker_status, claim_held, claim_worker, quiet>>
 
 RegistryServeSuspect(c, w) ==
     /\ RPCRequest("ReportSuspect", c, w) \in rpc_inflight
     /\ worker_status[w] = "HEALTHY"
     /\ rpc_inflight' = (rpc_inflight \ {RPCRequest("ReportSuspect", c, w)}) \cup {RPCReply("ReportSuspect", c, w, "Marked")}
     /\ worker_status' = [worker_status EXCEPT ![w] = "SUSPECT"]
-    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
-                   registry_outbox, claim_held, claim_worker, fault_budget, quiet>>
+    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
+                   %REGISTRY_OUTBOX%, claim_held, claim_worker, fault_budget, quiet>>
 
 RegistryAckSuspect(c, w) ==
     /\ RPCRequest("ReportSuspect", c, w) \in rpc_inflight
     /\ worker_status[w] # "HEALTHY"
     /\ rpc_inflight' = (rpc_inflight \ {RPCRequest("ReportSuspect", c, w)}) \cup {RPCReply("ReportSuspect", c, w, "Marked")}
-    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
-                   registry_outbox, worker_status, claim_held, claim_worker, fault_budget, quiet>>
+    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
+                   %REGISTRY_OUTBOX%, worker_status, claim_held, claim_worker, fault_budget, quiet>>
 
 RegistryRetireWorker(w) ==
     /\ worker_status[w] = "SUSPECT"
     /\ worker_status' = [worker_status EXCEPT ![w] = "DEAD"]
-    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
-                   registry_outbox, claim_held, claim_worker, rpc_inflight, fault_budget, quiet>>
+    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
+                   %REGISTRY_OUTBOX%, claim_held, claim_worker, rpc_inflight, fault_budget, quiet>>
 
 RegistryEnqueueNotice(c) ==
     /\ claim_held[c]
     /\ claim_worker[c] \in Workers
     /\ StatusOf(claim_worker[c]) = "DEAD"
-    /\ Len(registry_outbox) < MaxOutbox
-    /\ [op |-> "OnWorkerDead", claim |-> c] \notin { registry_outbox[i] : i \in DOMAIN registry_outbox }
-    /\ registry_outbox' = Append(registry_outbox, [op |-> "OnWorkerDead", claim |-> c])
-    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
+    /\ Len(%REGISTRY_OUTBOX%) < MaxOutbox
+    /\ [op |-> "%NOTICE_OP%", claim |-> c] \notin { %REGISTRY_OUTBOX%[i] : i \in DOMAIN %REGISTRY_OUTBOX% }
+    /\ %REGISTRY_OUTBOX%' = Append(%REGISTRY_OUTBOX%, [op |-> "%NOTICE_OP%", claim |-> c])
+    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
                    worker_status, claim_held, claim_worker, rpc_inflight, fault_budget, quiet>>
 
 \* ---------------------------------------------------------------------------
@@ -186,8 +186,8 @@ MergeTryDispatch(t, w) ==
     /\ in_flight = NONE
     /\ ClaimHandshakes = {}
     /\ rpc_inflight' = rpc_inflight \cup {RPCRequest("ClaimSlot", TicketClaim(t), w)}
-    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
-                   registry_outbox, worker_status, claim_held, claim_worker, fault_budget, quiet>>
+    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
+                   %REGISTRY_OUTBOX%, worker_status, claim_held, claim_worker, fault_budget, quiet>>
 
 MergeLaunchAccepted(t, w) ==
     /\ Len(queue) > 0
@@ -200,7 +200,7 @@ MergeLaunchAccepted(t, w) ==
     /\ queue' = Tail(queue)
     /\ in_flight' = t
     /\ in_flight_claim' = TicketClaim(t)
-    /\ UNCHANGED <<pending_releases, merge_outbox, registry_outbox, worker_status,
+    /\ UNCHANGED <<pending_releases, %OWNER_OUTBOX%, %REGISTRY_OUTBOX%, worker_status,
                    claim_held, claim_worker, fault_budget, quiet>>
 
 MergeLaunchRejected(t, w) ==
@@ -213,7 +213,7 @@ MergeLaunchRejected(t, w) ==
                        \cup {RPCRequest("ReleaseSlot", TicketClaim(t), w)}
                        \cup (IF worker_status[w] = "HEALTHY" THEN {} ELSE {RPCRequest("ReportSuspect", TicketClaim(t), w)})
     /\ pending_releases' = pending_releases \cup {TicketClaim(t)}
-    /\ UNCHANGED <<queue, in_flight, in_flight_claim, merge_outbox, registry_outbox,
+    /\ UNCHANGED <<queue, in_flight, in_flight_claim, %OWNER_OUTBOX%, %REGISTRY_OUTBOX%,
                    worker_status, claim_held, claim_worker, fault_budget, quiet>>
 
 MergeClaimSaturated(t, w) ==
@@ -222,8 +222,8 @@ MergeClaimSaturated(t, w) ==
     /\ in_flight = NONE
     /\ RPCReply("ClaimSlot", TicketClaim(t), w, "Saturated") \in rpc_inflight
     /\ rpc_inflight' = rpc_inflight \ {RPCReply("ClaimSlot", TicketClaim(t), w, "Saturated")}
-    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
-                   registry_outbox, worker_status, claim_held, claim_worker, fault_budget, quiet>>
+    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
+                   %REGISTRY_OUTBOX%, worker_status, claim_held, claim_worker, fault_budget, quiet>>
 
 MergeCompleteCandidate(t) ==
     /\ in_flight = t
@@ -231,66 +231,66 @@ MergeCompleteCandidate(t) ==
     /\ claim_held[in_flight_claim]
     /\ claim_worker[in_flight_claim] \in Workers
     /\ StatusOf(claim_worker[in_flight_claim]) = "HEALTHY"
-    /\ Len(merge_outbox) < MaxOutbox
+    /\ Len(%OWNER_OUTBOX%) < MaxOutbox
     /\ in_flight' = NONE
     /\ in_flight_claim' = NONE
     /\ pending_releases' = pending_releases \cup {in_flight_claim}
-    /\ merge_outbox' = Append(merge_outbox, [op |-> "MergeResult", ticket |-> t])
+    /\ %OWNER_OUTBOX%' = Append(%OWNER_OUTBOX%, [op |-> "%RESULT_OP%", ticket |-> t])
     /\ rpc_inflight' = rpc_inflight \cup {RPCRequest("ReleaseSlot", in_flight_claim, claim_worker[in_flight_claim])}
-    /\ UNCHANGED <<queue, registry_outbox, worker_status, claim_held, claim_worker, fault_budget, quiet>>
+    /\ UNCHANGED <<queue, %REGISTRY_OUTBOX%, worker_status, claim_held, claim_worker, fault_budget, quiet>>
 
 MergeReleaseResponse(c, w) ==
     /\ RPCReply("ReleaseSlot", c, w, "Freed") \in rpc_inflight
     /\ rpc_inflight' = rpc_inflight \ {RPCReply("ReleaseSlot", c, w, "Freed")}
     /\ pending_releases' = pending_releases \ {c}
-    /\ UNCHANGED <<queue, in_flight, in_flight_claim, merge_outbox, registry_outbox,
+    /\ UNCHANGED <<queue, in_flight, in_flight_claim, %OWNER_OUTBOX%, %REGISTRY_OUTBOX%,
                    worker_status, claim_held, claim_worker, fault_budget, quiet>>
 
 MergeReleaseFailed(c, w) ==
     /\ RPCReply("ReleaseSlot", c, w, "Failed") \in rpc_inflight
     /\ rpc_inflight' = rpc_inflight \ {RPCReply("ReleaseSlot", c, w, "Failed")}
-    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
-                   registry_outbox, worker_status, claim_held, claim_worker, fault_budget, quiet>>
+    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
+                   %REGISTRY_OUTBOX%, worker_status, claim_held, claim_worker, fault_budget, quiet>>
 
 MergeRetryPendingReleases(c, w) ==
     /\ c \in pending_releases
     /\ ReleasePackets(c) = {}
     /\ rpc_inflight' = rpc_inflight \cup {RPCRequest("ReleaseSlot", c, w)}
-    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
-                   registry_outbox, worker_status, claim_held, claim_worker, fault_budget, quiet>>
+    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
+                   %REGISTRY_OUTBOX%, worker_status, claim_held, claim_worker, fault_budget, quiet>>
 
 MergeSuspectResponse(c, w) ==
     /\ RPCReply("ReportSuspect", c, w, "Marked") \in rpc_inflight
     /\ rpc_inflight' = rpc_inflight \ {RPCReply("ReportSuspect", c, w, "Marked")}
-    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
-                   registry_outbox, worker_status, claim_held, claim_worker, fault_budget, quiet>>
+    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
+                   %REGISTRY_OUTBOX%, worker_status, claim_held, claim_worker, fault_budget, quiet>>
 
 MergeConsumeNotice(c) ==
-    /\ Len(registry_outbox) > 0
-    /\ Head(registry_outbox) = [op |-> "OnWorkerDead", claim |-> c]
+    /\ Len(%REGISTRY_OUTBOX%) > 0
+    /\ Head(%REGISTRY_OUTBOX%) = [op |-> "%NOTICE_OP%", claim |-> c]
     /\ in_flight_claim # c
-    /\ registry_outbox' = Tail(registry_outbox)
+    /\ %REGISTRY_OUTBOX%' = Tail(%REGISTRY_OUTBOX%)
     /\ pending_releases' = IF claim_held[c] THEN pending_releases \cup {c} ELSE pending_releases
-    /\ UNCHANGED <<queue, in_flight, in_flight_claim, merge_outbox, worker_status,
+    /\ UNCHANGED <<queue, in_flight, in_flight_claim, %OWNER_OUTBOX%, worker_status,
                    claim_held, claim_worker, rpc_inflight, fault_budget, quiet>>
 
 MergeConsumeNoticeInFlight(c) ==
-    /\ Len(registry_outbox) > 0
-    /\ Head(registry_outbox) = [op |-> "OnWorkerDead", claim |-> c]
+    /\ Len(%REGISTRY_OUTBOX%) > 0
+    /\ Head(%REGISTRY_OUTBOX%) = [op |-> "%NOTICE_OP%", claim |-> c]
     /\ in_flight_claim = c
     /\ in_flight \in Tickets
     /\ Len(queue) < MaxQueue
-    /\ registry_outbox' = Tail(registry_outbox)
+    /\ %REGISTRY_OUTBOX%' = Tail(%REGISTRY_OUTBOX%)
     /\ queue' = Append(queue, in_flight)
     /\ in_flight' = NONE
     /\ in_flight_claim' = NONE
     /\ pending_releases' = IF claim_held[c] THEN pending_releases \cup {c} ELSE pending_releases
-    /\ UNCHANGED <<merge_outbox, worker_status, claim_held, claim_worker, rpc_inflight, fault_budget, quiet>>
+    /\ UNCHANGED <<%OWNER_OUTBOX%, worker_status, claim_held, claim_worker, rpc_inflight, fault_budget, quiet>>
 
 MergeSettleAckOutbox ==
-    /\ Len(merge_outbox) > 0
-    /\ merge_outbox' = Tail(merge_outbox)
-    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, registry_outbox,
+    /\ Len(%OWNER_OUTBOX%) > 0
+    /\ %OWNER_OUTBOX%' = Tail(%OWNER_OUTBOX%)
+    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %REGISTRY_OUTBOX%,
                    worker_status, claim_held, claim_worker, rpc_inflight, fault_budget, quiet>>
 
 \* Quiesce marks the environment assumption "no new ticket is injected", which
@@ -298,8 +298,8 @@ MergeSettleAckOutbox ==
 Quiesce ==
     /\ quiet = FALSE
     /\ quiet' = TRUE
-    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
-                   registry_outbox, worker_status, claim_held, claim_worker,
+    /\ UNCHANGED <<queue, in_flight, in_flight_claim, pending_releases, %OWNER_OUTBOX%,
+                   %REGISTRY_OUTBOX%, worker_status, claim_held, claim_worker,
                    rpc_inflight, fault_budget>>
 
 Next ==
@@ -364,9 +364,592 @@ ClusterInv_InFlightClaimConsistent ==
 \* has a packet in flight while it is making progress.
 ClusterLive_NoLeakedClaimWhenIdle ==
     (quiet /\ in_flight = NONE /\ Len(queue) = 0
-           /\ Len(merge_outbox) = 0 /\ Len(registry_outbox) = 0
+           /\ Len(%OWNER_OUTBOX%) = 0 /\ Len(%REGISTRY_OUTBOX%) = 0
            /\ rpc_inflight = {})
         ~> (\A c \in Claims : claim_held[c] = FALSE)
+
+====
+`
+
+// taskRegistryModuleTemplate is the deterministic (clock-free) TaskActor x
+// ProcessRegistryActor pattern. pending is the task's local queue, reserved is
+// the registry's admitted-but-unaccepted reservation and lease_pool is the
+// accepted lease. Keeping those states distinct lets the model exercise normal
+// lease release, cancellation before any reservation, and early close of an
+// admitted reservation as three real closure traces.
+const taskRegistryModuleTemplate = `---- MODULE %MODULE% ----
+EXTENDS Naturals, FiniteSets
+
+%DIRECTIVES%
+
+\* Declared reply domains: %REPLY_DOMAINS%
+
+VARIABLES pending, canceled, closed, close_reason, reserved,
+          lease_pool, rpc_inflight, issued, release_acked
+
+vars == <<pending, canceled, closed, close_reason, reserved,
+          lease_pool, rpc_inflight, issued, release_acked>>
+
+NONE == "none"
+ClosedReasons == {"Freed", "Reservation", "Closed"}
+
+Ops == %OPS%
+ReplyValues == %REPLY_VALUES%
+
+LeaseRecords == [claim : Claims, worker : Workers]
+LeaseOf(c) == { l \in lease_pool : l.claim = c }
+Leased(c) == LeaseOf(c) # {}
+ReservedOf(c) == { r \in reserved : r.claim = c }
+HasReservation(c) == ReservedOf(c) # {}
+ReservedWorkers(c) ==
+    { w \in Workers : \E r \in reserved : r.claim = c /\ r.worker = w }
+
+Packet(op, c, phase, res) == [op |-> op, claim |-> c, phase |-> phase, res |-> res]
+ClaimRequest(c) == Packet("ClaimSlot", c, "REQ", NONE)
+ClaimReply(c, w, r) ==
+    [op |-> "ClaimSlot", claim |-> c, worker |-> w, phase |-> "RESP", res |-> r]
+ReleaseRequest(c) == Packet("ReleaseSlot", c, "REQ", NONE)
+ReleaseReply(c, r) == Packet("ReleaseSlot", c, "RESP", r)
+
+RPCRequestSet == { ClaimRequest(c) : c \in Claims } \cup { ReleaseRequest(c) : c \in Claims }
+RPCReplySet == { ClaimReply(c, w, r) : c \in Claims, w \in Workers, r \in ReplyValues }
+               \cup { ReleaseReply(c, r) : c \in Claims, r \in ReplyValues }
+RPCSet == RPCRequestSet \cup RPCReplySet
+
+TypeOK ==
+    /\ pending \in SUBSET Claims
+    /\ canceled \in SUBSET Claims
+    /\ closed \in SUBSET Claims
+    /\ close_reason \in [Claims -> {"none"} \cup ClosedReasons]
+    /\ reserved \in SUBSET LeaseRecords
+    /\ lease_pool \in SUBSET LeaseRecords
+    /\ rpc_inflight \in SUBSET RPCSet
+    /\ issued \in SUBSET Claims
+    /\ release_acked \in SUBSET Claims
+
+Init ==
+    /\ pending = {}
+    /\ canceled = {}
+    /\ closed = {}
+    /\ close_reason = [c \in Claims |-> "none"]
+    /\ reserved = {}
+    /\ lease_pool = {}
+    /\ rpc_inflight = {}
+    /\ issued = {}
+    /\ release_acked = {}
+
+\* ---------------------------------------------------------------------------
+\* TaskActor: enqueues locally, requests a registry reservation, accepts the
+\* granted lease, and releases either a held lease or a cancelled claim.
+\* ---------------------------------------------------------------------------
+
+TaskEnqueue(c) ==
+    /\ c \notin closed
+    /\ c \notin canceled
+    /\ c \notin release_acked
+    /\ c \notin pending
+    /\ ~HasReservation(c)
+    /\ LeaseOf(c) = {}
+    /\ pending' = pending \cup {c}
+    /\ UNCHANGED <<canceled, closed, close_reason, reserved,
+                   lease_pool, rpc_inflight, issued, release_acked>>
+
+TaskCancel(c) ==
+    /\ c \notin closed
+    /\ c \notin canceled
+    /\ (c \in pending \/ HasReservation(c) \/ Leased(c))
+    /\ canceled' = canceled \cup {c}
+    /\ UNCHANGED <<pending, closed, close_reason, reserved,
+                   lease_pool, rpc_inflight, issued, release_acked>>
+
+TaskRequestClaim(c) ==
+    /\ c \in pending
+    /\ ~HasReservation(c)
+    /\ c \notin canceled
+    /\ c \notin closed
+    /\ LeaseOf(c) = {}
+    /\ ClaimRequest(c) \notin rpc_inflight
+    /\ rpc_inflight' = rpc_inflight \cup {ClaimRequest(c)}
+    /\ issued' = issued \cup {c}
+    /\ UNCHANGED <<pending, canceled, closed, close_reason, reserved,
+                   lease_pool, release_acked>>
+
+TaskAcceptGrant(c, w) ==
+    /\ ClaimReply(c, w, "Granted") \in rpc_inflight
+    /\ [claim |-> c, worker |-> w] \in reserved
+    /\ c \notin canceled
+    /\ c \notin closed
+    /\ LeaseOf(c) = {}
+    /\ rpc_inflight' = rpc_inflight \ {ClaimReply(c, w, "Granted")}
+    /\ reserved' = reserved \ {[claim |-> c, worker |-> w]}
+    /\ pending' = pending \ {c}
+    /\ lease_pool' = lease_pool \cup {[claim |-> c, worker |-> w]}
+    /\ UNCHANGED <<canceled, closed, close_reason, issued, release_acked>>
+
+TaskRequestRelease(c) ==
+    /\ (c \in canceled \/ Leased(c))
+    /\ c \notin closed
+    /\ ReleaseRequest(c) \notin rpc_inflight
+    /\ rpc_inflight' = rpc_inflight \cup {ReleaseRequest(c)}
+    /\ UNCHANGED <<pending, canceled, closed, close_reason, reserved,
+                   lease_pool, issued, release_acked>>
+
+TaskAcceptFreed(c) ==
+    /\ ReleaseReply(c, "Freed") \in rpc_inflight
+    /\ rpc_inflight' = rpc_inflight \ {ReleaseReply(c, "Freed")}
+    /\ release_acked' = release_acked \cup {c}
+    /\ UNCHANGED <<pending, canceled, closed, close_reason, reserved,
+                   lease_pool, issued>>
+
+\* A retry of the original ClaimSlot can arrive after a normal lease release.
+\* The ClosedClaims tombstone must reject it; if the release path forgot to
+\* write that tombstone the duplicate re-reserves and re-leases the claim, and
+\* the closure invariants below witness the missing normal-release tombstone.
+NetworkReplayClaim(c) ==
+    /\ c \in issued
+    /\ c \in release_acked
+    /\ ~Leased(c)
+    /\ ~HasReservation(c)
+    /\ ClaimRequest(c) \notin rpc_inflight
+    /\ \A w \in Workers : ClaimReply(c, w, "Granted") \notin rpc_inflight
+    /\ rpc_inflight' = rpc_inflight \cup {ClaimRequest(c)}
+    /\ UNCHANGED <<pending, canceled, closed, close_reason, reserved,
+                   lease_pool, issued, release_acked>>
+
+\* A duplicate ClaimSlot retry is an ordinary network event. It can arrive
+\* while a reservation or its grant reply is still outstanding, so the registry
+\* may hold competing reservations for one claim on distinct workers. The
+\* single-live-lease guard lives in TaskAcceptGrant, not in the number of
+\* in-flight handshakes.
+NetworkDuplicateClaim(c) ==
+    /\ c \in issued
+    /\ c \notin canceled
+    /\ c \notin closed
+    /\ LeaseOf(c) = {}
+    /\ ReservedWorkers(c) # Workers
+    /\ ClaimRequest(c) \notin rpc_inflight
+    /\ rpc_inflight' = rpc_inflight \cup {ClaimRequest(c)}
+    /\ UNCHANGED <<pending, canceled, closed, close_reason, reserved,
+                   lease_pool, issued, release_acked>>
+
+\* ---------------------------------------------------------------------------
+\* ProcessRegistryActor: records an admitted reservation without touching the
+\* task's local queue, rejects a closed claim, and closes through the three
+\* distinct release traces.
+\* ---------------------------------------------------------------------------
+
+RegistryReserveClaim(c, w) ==
+    /\ ClaimRequest(c) \in rpc_inflight
+    /\ c \notin closed
+    /\ [claim |-> c, worker |-> w] \notin reserved
+    /\ LeaseOf(c) = {}
+    /\ rpc_inflight' = (rpc_inflight \ {ClaimRequest(c)}) \cup {ClaimReply(c, w, "Granted")}
+    /\ reserved' = reserved \cup {[claim |-> c, worker |-> w]}
+    /\ UNCHANGED <<pending, canceled, closed, close_reason, lease_pool, issued,
+                   release_acked>>
+
+RegistryRejectClosed(c) ==
+    /\ ClaimRequest(c) \in rpc_inflight
+    /\ c \in closed
+    /\ rpc_inflight' = rpc_inflight \ {ClaimRequest(c)}
+    /\ UNCHANGED <<pending, canceled, closed, close_reason, reserved,
+                   lease_pool, issued, release_acked>>
+
+RegistryCloseFreed(c) ==
+    /\ ReleaseRequest(c) \in rpc_inflight
+    /\ Leased(c)
+    /\ rpc_inflight' = (rpc_inflight \ {ReleaseRequest(c)}) \cup {ReleaseReply(c, "Freed")}
+    /\ lease_pool' = { l \in lease_pool : l.claim # c }
+    /\ reserved' = { r \in reserved : r.claim # c }
+    /\ pending' = pending \ {c}
+    /\ closed' = closed \cup {c}
+    /\ close_reason' = [close_reason EXCEPT ![c] = "Freed"]
+    /\ UNCHANGED <<canceled, issued, release_acked>>
+
+RegistryCloseReservation(c) ==
+    /\ ReleaseRequest(c) \in rpc_inflight
+    /\ HasReservation(c)
+    /\ ~Leased(c)
+    /\ rpc_inflight' = (rpc_inflight \ {ReleaseRequest(c)}) \cup {ReleaseReply(c, "Freed")}
+    /\ reserved' = { r \in reserved : r.claim # c }
+    /\ pending' = pending \ {c}
+    /\ closed' = closed \cup {c}
+    /\ close_reason' = [close_reason EXCEPT ![c] = "Reservation"]
+    /\ UNCHANGED <<canceled, lease_pool, issued, release_acked>>
+
+RegistryCloseUnreached(c) ==
+    /\ ReleaseRequest(c) \in rpc_inflight
+    /\ c \in pending
+    /\ ~HasReservation(c)
+    /\ ~Leased(c)
+    /\ rpc_inflight' = (rpc_inflight \ {ReleaseRequest(c)}) \cup {ReleaseReply(c, "Freed")}
+    /\ pending' = pending \ {c}
+    /\ closed' = closed \cup {c}
+    /\ close_reason' = [close_reason EXCEPT ![c] = "Closed"]
+    /\ UNCHANGED <<canceled, reserved, lease_pool, issued, release_acked>>
+
+Next ==
+    \/ \E c \in Claims : TaskEnqueue(c)
+    \/ \E c \in Claims : TaskCancel(c)
+    \/ \E c \in Claims : TaskRequestClaim(c)
+    \/ \E c \in Claims, w \in Workers : RegistryReserveClaim(c, w)
+    \/ \E c \in Claims : RegistryRejectClosed(c)
+    \/ \E c \in Claims, w \in Workers : TaskAcceptGrant(c, w)
+    \/ \E c \in Claims : TaskRequestRelease(c)
+    \/ \E c \in Claims : RegistryCloseFreed(c)
+    \/ \E c \in Claims : RegistryCloseReservation(c)
+    \/ \E c \in Claims : RegistryCloseUnreached(c)
+    \/ \E c \in Claims : TaskAcceptFreed(c)
+    \/ \E c \in Claims : NetworkReplayClaim(c)
+    \/ \E c \in Claims : NetworkDuplicateClaim(c)
+
+Spec == Init
+    /\ [][Next]_vars
+    /\ WF_vars(\E c \in Claims : TaskEnqueue(c))
+    /\ WF_vars(\E c \in Claims : TaskCancel(c))
+    /\ WF_vars(\E c \in Claims : TaskRequestClaim(c))
+    /\ WF_vars(\E c \in Claims, w \in Workers : RegistryReserveClaim(c, w))
+    /\ WF_vars(\E c \in Claims : RegistryRejectClosed(c))
+    /\ WF_vars(\E c \in Claims, w \in Workers : TaskAcceptGrant(c, w))
+    /\ WF_vars(\E c \in Claims : TaskRequestRelease(c))
+    /\ WF_vars(\E c \in Claims : RegistryCloseFreed(c))
+    /\ WF_vars(\E c \in Claims : RegistryCloseReservation(c))
+    /\ WF_vars(\E c \in Claims : RegistryCloseUnreached(c))
+    /\ WF_vars(\E c \in Claims : TaskAcceptFreed(c))
+
+\* Negative control: FaultyTaskAcceptGrant is the positive grant without the
+\* single-live-lease guard. It is reachable only under ClusterFaultySpec, where
+\* two competing reservations on distinct workers can both become leases and
+\* violate ClusterInv_UniqueLease. The verified Next never drops that guard.
+FaultyTaskAcceptGrant(c, w) ==
+    /\ ClaimReply(c, w, "Granted") \in rpc_inflight
+    /\ [claim |-> c, worker |-> w] \in reserved
+    /\ c \notin canceled
+    /\ c \notin closed
+    /\ rpc_inflight' = rpc_inflight \ {ClaimReply(c, w, "Granted")}
+    /\ reserved' = reserved \ {[claim |-> c, worker |-> w]}
+    /\ pending' = pending \ {c}
+    /\ lease_pool' = lease_pool \cup {[claim |-> c, worker |-> w]}
+    /\ UNCHANGED <<canceled, closed, close_reason, issued, release_acked>>
+
+ClusterFaultyNext ==
+    \/ Next
+    \/ \E c \in Claims, w \in Workers : FaultyTaskAcceptGrant(c, w)
+
+ClusterFaultySpec == Init /\ [][ClusterFaultyNext]_vars
+
+\* 1. A ClaimKey can never hold more than one valid lease at a time. Competing
+\*    reservations on distinct workers are reachable; TaskAcceptGrant's
+\*    LeaseOf(c) = {} guard is what keeps this check non-vacuous.
+ClusterInv_UniqueLease ==
+    \A c \in Claims : Cardinality(LeaseOf(c)) <= 1
+
+\* 2. A closed ClaimKey is never pending, reserved or leased again.
+ClusterInv_ClosedNeverReopened ==
+    \A c \in Claims : (c \in closed \/ c \in release_acked) =>
+        (LeaseOf(c) = {} /\ c \notin pending /\ ~HasReservation(c))
+
+\* 3. Freed, Reservation and Unreached closures share one post-state and a
+\*    recorded reason, so no close path can silently differ.
+ClusterInv_ReleaseConsistent ==
+    \A c \in Claims :
+        /\ (c \in closed => close_reason[c] \in ClosedReasons)
+        /\ (c \notin closed => close_reason[c] = "none")
+        /\ (c \in closed => LeaseOf(c) = {})
+        /\ (c \in closed => c \notin pending)
+        /\ (c \in closed => ~HasReservation(c))
+        /\ (c \in release_acked => c \in closed)
+        /\ (c \in release_acked => close_reason[c] \in ClosedReasons)
+        /\ (c \in release_acked => LeaseOf(c) = {})
+        /\ (c \in release_acked => c \notin pending)
+        /\ (c \in release_acked => ~HasReservation(c))
+
+\* 4. Every cancelled claim eventually reaches a zero-lease closed state.
+ClusterLive_NoLeaseAfterCancel ==
+    \A c \in Claims : (c \in canceled) ~> (c \in closed /\ LeaseOf(c) = {})
+
+====
+`
+
+// controllerTaskModuleTemplate is the clocked upper Controller x lower TaskActor
+// pattern. completion belongs to the lower task, adopted records the upper
+// controller's durable result, and ACK is enabled only after adoption. The
+// logical clock makes the first-admission SubmitDeadline and the 7-day
+// ResultHorizon explicit, while reauthorized distinguishes an explicit reissue
+// from a delayed original submission.
+const controllerTaskModuleTemplate = `---- MODULE %MODULE% ----
+EXTENDS Naturals, FiniteSets
+
+%DIRECTIVES%
+
+\* Declared reply domains: %REPLY_DOMAINS%
+
+VARIABLES %CLOCK_NAME%, phase, status, task_state, task_record, canceled, receipt,
+          adopted, acked, notice, executions, reauthorized
+
+vars == <<%CLOCK_NAME%, phase, status, task_state, task_record, canceled, receipt,
+          adopted, acked, notice, executions, reauthorized>>
+
+NONE == "none"
+Phases == {"UP", "CRASHED"}
+Statuses == {"IDLE", "SUBMITTED", "DONE", "CANCELED", "UNKNOWN", "RESULT_UNKNOWN"}
+TaskStates == {"IDLE", "SUBMITTED", "RUNNING", "DONE", "CANCELED"}
+Receipts == {"none", "SUCCEEDED"}
+Notices == {"none", "pending", "lost", "delivered"}
+
+Ops == %OPS%
+ReplyValues == %REPLY_VALUES%
+
+TypeOK ==
+    /\ %CLOCK_NAME% \in 0..%CLOCK_MAX%
+    /\ phase \in Phases
+    /\ status \in [Tasks -> Statuses]
+    /\ task_state \in [Tasks -> TaskStates]
+    /\ task_record \in [Tasks -> BOOLEAN]
+    /\ canceled \in SUBSET Tasks
+    /\ receipt \in [Tasks -> Receipts]
+    /\ adopted \in SUBSET Tasks
+    /\ acked \in SUBSET Tasks
+    /\ notice \in [Tasks -> Notices]
+    /\ executions \in [Tasks -> 0..MaxExecutions]
+    /\ reauthorized \in SUBSET Tasks
+
+Init ==
+    /\ %CLOCK_NAME% = 0
+    /\ phase = "UP"
+    /\ status = [t \in Tasks |-> "IDLE"]
+    /\ task_state = [t \in Tasks |-> "IDLE"]
+    /\ task_record = [t \in Tasks |-> FALSE]
+    /\ canceled = {}
+    /\ receipt = [t \in Tasks |-> "none"]
+    /\ adopted = {}
+    /\ acked = {}
+    /\ notice = [t \in Tasks |-> "none"]
+    /\ executions = [t \in Tasks |-> 0]
+    /\ reauthorized = {}
+
+\* ---------------------------------------------------------------------------
+\* Discrete logical time and the upper Controller.
+\* ---------------------------------------------------------------------------
+
+Tick ==
+    /\ %CLOCK_NAME% < %CLOCK_MAX%
+    /\ %CLOCK_NAME%' = %CLOCK_NAME% + 1
+    /\ UNCHANGED <<phase, status, task_state, task_record, canceled, receipt, adopted, acked, notice, executions, reauthorized>>
+
+ControllerSubmitTask(t) ==
+    /\ phase = "UP"
+    /\ status[t] = "IDLE"
+    /\ task_state[t] = "IDLE"
+    /\ t \notin canceled
+    /\ %CLOCK_NAME% < SubmitDeadline
+    /\ status' = [status EXCEPT ![t] = "SUBMITTED"]
+    /\ task_state' = [task_state EXCEPT ![t] = "SUBMITTED"]
+    /\ reauthorized' = reauthorized \ {t}
+    /\ UNCHANGED <<%CLOCK_NAME%, phase, task_record, canceled, receipt, adopted, acked, notice, executions>>
+
+ControllerCancelBeforeSubmit(t) ==
+    /\ phase = "UP"
+    /\ ~task_record[t]
+    /\ status[t] \in {"IDLE", "SUBMITTED"}
+    /\ task_state[t] \in {"IDLE", "SUBMITTED"}
+    /\ t \notin canceled
+    /\ receipt[t] = "none"
+    /\ status' = [status EXCEPT ![t] = "CANCELED"]
+    /\ task_state' = [task_state EXCEPT ![t] = "CANCELED"]
+    /\ canceled' = canceled \cup {t}
+    /\ UNCHANGED <<%CLOCK_NAME%, phase, task_record, receipt, adopted, acked, notice, executions, reauthorized>>
+
+ControllerExpirePendingSubmit(t) ==
+    /\ status[t] = "SUBMITTED"
+    /\ ~task_record[t]
+    /\ t \notin canceled
+    /\ t \notin reauthorized
+    /\ receipt[t] = "none"
+    /\ %CLOCK_NAME% >= SubmitDeadline
+    /\ status' = [status EXCEPT ![t] = IF %CLOCK_NAME% >= ResultHorizon THEN "RESULT_UNKNOWN" ELSE "UNKNOWN"]
+    /\ UNCHANGED <<%CLOCK_NAME%, phase, task_state, task_record, canceled, receipt, adopted, acked, notice, executions, reauthorized>>
+
+ControllerReauthorizeSubmit(t) ==
+    /\ phase = "UP"
+    /\ status[t] = "UNKNOWN"
+    /\ ~task_record[t]
+    /\ t \notin canceled
+    /\ receipt[t] = "none"
+    /\ %CLOCK_NAME% < ResultHorizon
+    /\ status' = [status EXCEPT ![t] = "SUBMITTED"]
+    /\ task_state' = [task_state EXCEPT ![t] = "SUBMITTED"]
+    /\ reauthorized' = reauthorized \cup {t}
+    /\ UNCHANGED <<%CLOCK_NAME%, phase, task_record, canceled, receipt, adopted, acked, notice, executions>>
+
+ControllerAckTerminal(t) ==
+    /\ phase = "UP"
+    /\ t \in adopted
+    /\ receipt[t] # "none"
+    /\ t \notin acked
+    /\ %CLOCK_NAME% < ResultHorizon
+    /\ acked' = acked \cup {t}
+    /\ UNCHANGED <<%CLOCK_NAME%, phase, status, task_state, task_record, canceled, receipt, adopted, notice, executions, reauthorized>>
+
+ControllerCollectAckedTerminal(t) ==
+    /\ phase = "UP"
+    /\ t \in acked
+    /\ receipt[t] # "none"
+    /\ status' = [status EXCEPT ![t] = "DONE"]
+    /\ receipt' = [receipt EXCEPT ![t] = "none"]
+    /\ adopted' = adopted \ {t}
+    /\ UNCHANGED <<%CLOCK_NAME%, phase, task_state, task_record, canceled, acked, notice, executions, reauthorized>>
+
+ControllerCrash ==
+    /\ phase = "UP"
+    /\ phase' = "CRASHED"
+    /\ UNCHANGED <<%CLOCK_NAME%, status, task_state, task_record, canceled, receipt, adopted, acked, notice, executions, reauthorized>>
+
+ControllerRecover ==
+    /\ phase = "CRASHED"
+    /\ phase' = "UP"
+\* Recovery performs the GetTask lookup against the retained terminal receipt:
+\* a receipt that is still present means the result is known and must never be
+\* reauthorized; a missing receipt before ResultHorizon is the documented
+\* NOT_FOUND window in which ReauthorizeSubmit is allowed.
+    /\ status' = [t \in Tasks |->
+          IF t \in adopted THEN "DONE"
+          ELSE IF receipt[t] = "SUCCEEDED" /\ %CLOCK_NAME% < ResultHorizon THEN "DONE"
+          ELSE IF status[t] = "SUBMITTED" /\ ~task_record[t] /\ receipt[t] = "none"
+                  /\ %CLOCK_NAME% >= SubmitDeadline
+              THEN IF %CLOCK_NAME% >= ResultHorizon THEN "RESULT_UNKNOWN" ELSE "UNKNOWN"
+          ELSE status[t]]
+    /\ notice' = [t \in Tasks |->
+          IF notice[t] = "lost" /\ receipt[t] = "SUCCEEDED" /\ %CLOCK_NAME% < ResultHorizon
+          THEN "pending" ELSE notice[t]]
+    /\ UNCHANGED <<%CLOCK_NAME%, task_state, task_record, canceled, receipt, adopted, acked, executions, reauthorized>>
+
+\* The 7-day path retires an unacked terminal receipt. The lower task record is
+\* already gone at completion, so this action is the receipt lookup turning
+\* NOT_FOUND. If the upper controller already adopted the result, that durable
+\* knowledge survives; otherwise the result is RESULT_UNKNOWN and cannot run.
+ControllerExpireLiveRecord(t) ==
+    /\ receipt[t] # "none"
+    /\ t \notin acked
+    /\ %CLOCK_NAME% >= ResultHorizon
+    /\ status' = [status EXCEPT ![t] = IF t \in adopted THEN "DONE" ELSE "RESULT_UNKNOWN"]
+    /\ receipt' = [receipt EXCEPT ![t] = "none"]
+    /\ notice' = [notice EXCEPT ![t] = "none"]
+    /\ UNCHANGED <<%CLOCK_NAME%, phase, task_state, task_record, canceled, adopted, acked, executions, reauthorized>>
+
+\* ---------------------------------------------------------------------------
+\* Lower TaskActor: creation, execution, completion and notice handling.
+\* ---------------------------------------------------------------------------
+
+TaskCreateRecord(t) ==
+    /\ status[t] = "SUBMITTED"
+    /\ task_state[t] = "SUBMITTED"
+    /\ ~task_record[t]
+    /\ t \notin canceled
+    /\ receipt[t] = "none"
+    /\ (t \in reauthorized => %CLOCK_NAME% < ResultHorizon)
+    /\ (t \notin reauthorized => %CLOCK_NAME% < SubmitDeadline)
+    /\ task_record' = [task_record EXCEPT ![t] = TRUE]
+    /\ UNCHANGED <<%CLOCK_NAME%, phase, status, task_state, canceled, receipt, adopted, acked, notice, executions, reauthorized>>
+
+TaskStartExecution(t) ==
+    /\ task_state[t] = "SUBMITTED"
+    /\ task_record[t]
+    /\ t \notin canceled
+    /\ receipt[t] = "none"
+    /\ executions[t] < MaxExecutions
+    /\ task_state' = [task_state EXCEPT ![t] = "RUNNING"]
+    /\ executions' = [executions EXCEPT ![t] = executions[t] + 1]
+    /\ UNCHANGED <<%CLOCK_NAME%, phase, status, task_record, canceled, receipt, adopted, acked, notice, reauthorized>>
+
+TaskCompleteTask(t) ==
+    /\ task_state[t] = "RUNNING"
+    /\ t \notin canceled
+    /\ receipt[t] = "none"
+    /\ task_state' = [task_state EXCEPT ![t] = "DONE"]
+    /\ task_record' = [task_record EXCEPT ![t] = FALSE]
+    /\ receipt' = [receipt EXCEPT ![t] = "SUCCEEDED"]
+    /\ notice' = [notice EXCEPT ![t] = "pending"]
+    /\ UNCHANGED <<%CLOCK_NAME%, phase, status, canceled, adopted, acked, executions, reauthorized>>
+
+TaskLoseCompletionNotice(t) ==
+    /\ notice[t] = "pending"
+    /\ notice' = [notice EXCEPT ![t] = "lost"]
+    /\ UNCHANGED <<%CLOCK_NAME%, phase, status, task_state, task_record, canceled, receipt, adopted, acked, executions, reauthorized>>
+
+ControllerDeliverCompletionNotice(t) ==
+    /\ phase = "UP"
+    /\ notice[t] = "pending"
+    /\ receipt[t] = "SUCCEEDED"
+    /\ %CLOCK_NAME% < ResultHorizon
+    /\ notice' = [notice EXCEPT ![t] = "delivered"]
+    /\ adopted' = adopted \cup {t}
+    /\ status' = [status EXCEPT ![t] = "DONE"]
+    /\ UNCHANGED <<%CLOCK_NAME%, phase, task_state, task_record, canceled, receipt, acked, executions, reauthorized>>
+
+TaskCancelTask(t) ==
+    /\ phase = "UP"
+    /\ t \notin canceled
+    /\ task_state[t] \notin {"DONE", "CANCELED"}
+    /\ receipt[t] = "none"
+    /\ status' = [status EXCEPT ![t] = "CANCELED"]
+    /\ task_state' = [task_state EXCEPT ![t] = "CANCELED"]
+    /\ canceled' = canceled \cup {t}
+    /\ UNCHANGED <<%CLOCK_NAME%, phase, task_record, receipt, adopted, acked, notice, executions, reauthorized>>
+
+Next ==
+    \/ Tick
+    \/ \E t \in Tasks : ControllerSubmitTask(t)
+    \/ \E t \in Tasks : TaskCreateRecord(t)
+    \/ \E t \in Tasks : ControllerCancelBeforeSubmit(t)
+    \/ \E t \in Tasks : ControllerExpirePendingSubmit(t)
+    \/ \E t \in Tasks : ControllerReauthorizeSubmit(t)
+    \/ \E t \in Tasks : TaskStartExecution(t)
+    \/ \E t \in Tasks : TaskCompleteTask(t)
+    \/ \E t \in Tasks : TaskLoseCompletionNotice(t)
+    \/ \E t \in Tasks : ControllerDeliverCompletionNotice(t)
+    \/ \E t \in Tasks : ControllerAckTerminal(t)
+    \/ \E t \in Tasks : ControllerCollectAckedTerminal(t)
+    \/ \E t \in Tasks : TaskCancelTask(t)
+    \/ ControllerCrash
+    \/ ControllerRecover
+    \/ \E t \in Tasks : ControllerExpireLiveRecord(t)
+
+Spec == Init /\ [][Next]_vars
+
+\* Negative control for the §4.3 retention mechanism. The verified Next never
+\* drops a completed task's retained TerminalReceipt inside the 7-day window.
+\* This fault action does exactly that, so ControllerFaultySpec can reach
+\* UNKNOWN, reauthorize the already completed task and violate
+\* ClusterInv_NoDuplicateExecutionOnReauthorization. It is deliberately absent
+\* from Next.
+ControllerLoseTerminalReceipt(t) ==
+    /\ phase = "UP"
+    /\ receipt[t] = "SUCCEEDED"
+    /\ task_state[t] = "DONE"
+    /\ t \notin adopted
+    /\ t \notin acked
+    /\ %CLOCK_NAME% < ResultHorizon
+    /\ receipt' = [receipt EXCEPT ![t] = "none"]
+    /\ UNCHANGED <<%CLOCK_NAME%, phase, status, task_state, task_record, canceled,
+                   adopted, acked, notice, executions, reauthorized>>
+
+ControllerFaultyNext ==
+    \/ Next
+    \/ \E t \in Tasks : ControllerLoseTerminalReceipt(t)
+
+ControllerFaultySpec == Init /\ [][ControllerFaultyNext]_vars
+
+\* Cancellation is sticky: no action can move a cancelled task back to a live
+\* state.
+ClusterInv_NoResurrectionAfterCancel ==
+    \A t \in Tasks : t \in canceled => (status[t] = "CANCELED" /\ task_state[t] = "CANCELED")
+
+\* The retained TerminalReceipt is what blocks ReauthorizeSubmit after a lost
+\* notice or crash. Removing that retention makes recovery record UNKNOWN and
+\* reauthorize an already completed task, so executions[t] exceeds one.
+ClusterInv_NoDuplicateExecutionOnReauthorization ==
+    \A t \in Tasks : executions[t] <= 1
 
 ====
 `

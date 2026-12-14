@@ -2358,6 +2358,11 @@ func (g *goActorGen) renderContainerWrite(field, op string, args []ExprIR, line 
 			return err
 		}
 		call = fmt.Sprintf("actorrt.MapSet(nextCtrl.%s, %s, %s)", field, render(0), render(1))
+	case OpMapDelete:
+		if err := arity(2); err != nil {
+			return err
+		}
+		call = fmt.Sprintf("actorrt.MapDelete(nextCtrl.%s, %s, %s)", field, render(0), render(1))
 	case OpSeqAppend:
 		if err := arity(1); err != nil {
 			return err
@@ -2976,6 +2981,8 @@ func containerOpOf(call ExprIR) (string, string, bool) {
 	switch name {
 	case "MapSet":
 		op = OpMapSet
+	case "MapDelete":
+		op = OpMapDelete
 	case "SeqAppend":
 		op = OpSeqAppend
 	case "SeqPrepend":

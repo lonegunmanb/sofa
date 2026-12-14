@@ -1537,7 +1537,7 @@ func (g *tlaGen) applyContainerOp(c *tlaCtrl, op string, args []ExprIR, sc *tlaS
 		return err
 	}
 	switch op {
-	case OpMapSet:
+	case OpMapSet, OpMapDelete:
 		return g.applyMapSet(c, cur, args, sc, p)
 	case OpSeqAppend, OpSeqPrepend:
 		return g.applySeqInsert(c, op, cur, args, sc, p)

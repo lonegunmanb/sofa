@@ -14,16 +14,15 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
+	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/legacy/node"
+	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	"github.com/lonegunmanb/sofa/nib/actor/node"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
-	"github.com/lonegunmanb/sofa/nib/actor/run"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/protocol"
-	"github.com/lonegunmanb/sofa/nib/worker/daemon"
-	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -3119,7 +3118,7 @@ worker "w1" {
 		NodeAddr: "worker.w1",
 		Epoch:    1,
 		Status:   node.StatusFailed,
-		Outcome: &nibexecutor.NodeOutcome{
+		Outcome: &runner.NodeOutcome{
 			FailureReason: "late failure from the pre-rerun epoch",
 		},
 	})

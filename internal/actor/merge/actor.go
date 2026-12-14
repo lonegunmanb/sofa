@@ -17,19 +17,19 @@ import (
 	"github.com/dapr/go-sdk/actor"
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/google/uuid"
+	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/merge/domain"
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
-	"github.com/lonegunmanb/sofa/nib/actor/config"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/relay"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	"github.com/lonegunmanb/sofa/nib/protocol"
-	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
-	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 )
 
 // mergeEnvelopeKey is the single state key MergeActor persists. The control
@@ -1238,7 +1238,7 @@ func (a *MergeActor) claimDispatchSlot(ctx context.Context, dt dispatchTicket, a
 		return nil, dispatchContinue
 	}
 	leaseKey := mergePendingLeaseKey(dt.actorID, dt.ticket)
-	claimResp, claimErr := dt.slotMgr.ClaimSlot(ctx, buildMergeClaimSlotRequest(dt, leaseKey))
+	claimResp, claimErr := dt.slotMgr.ClaimSlot(ctx, buildMergeClaimSlotRequest(dt, leaseKey, a.clock()))
 	if claimErr == nil && claimResp != nil && claimResp.Granted {
 		return claimResp, dispatchProceed
 	}
@@ -1274,7 +1274,7 @@ func (a *MergeActor) claimDispatchSlot(ctx context.Context, dt dispatchTicket, a
 	return nil, dispatchContinue
 }
 
-func buildMergeClaimSlotRequest(dt dispatchTicket, leaseKey string) *registry.ClaimSlotReq {
+func buildMergeClaimSlotRequest(dt dispatchTicket, leaseKey string, issuedAt time.Time) *registry.ClaimSlotReq {
 	requireHostSandbox := strings.TrimSpace(dt.ticket.Sandbox.Runtime) == sandboxspec.HostRuntime
 	requiredArch := dt.ticket.RequiredArch
 	if requireHostSandbox {
@@ -1287,6 +1287,7 @@ func buildMergeClaimSlotRequest(dt dispatchTicket, leaseKey string) *registry.Cl
 		LeaseKey:           leaseKey,
 		OwnerActorType:     ActorType,
 		OwnerActorID:       dt.actorID,
+		IssuedAt:           issuedAt,
 		RequiredArch:       requiredArch,
 		RequireHostSandbox: requireHostSandbox,
 		RunID:              dt.ticket.RunID,

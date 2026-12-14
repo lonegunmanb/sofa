@@ -1,7 +1,7 @@
 package spec
 
 import (
-	nibconfig "github.com/lonegunmanb/sofa/nib/actor/config"
+	nibconfig "github.com/lonegunmanb/sofa/internal/actor/config"
 )
 
 // ResourceRefs projects the worker configuration onto the domain-neutral description of the plan

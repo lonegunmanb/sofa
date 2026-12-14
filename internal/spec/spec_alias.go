@@ -11,8 +11,6 @@ package spec
 
 import (
 	nibspec "github.com/lonegunmanb/sofa/nib/spec"
-
-	"github.com/zclconf/go-cty/cty"
 )
 
 // MaxTaintsPerEntity bounds both a worker's taint set and a task's toleration set.
@@ -21,33 +19,45 @@ const MaxTaintsPerEntity = nibspec.MaxTaintsPerEntity
 // TaintTokenPattern is the frozen taint/toleration token grammar.
 var TaintTokenPattern = nibspec.TaintTokenPattern
 
+// DefaultMaxProtocolAttempts is the generic session protocol-attempt budget.
+const DefaultMaxProtocolAttempts = nibspec.DefaultMaxProtocolAttempts
+
+// Gitignore action names shared by host-side editors and protocol tools.
+const (
+	GitignoreActionRead   = nibspec.GitignoreActionRead
+	GitignoreActionAdd    = nibspec.GitignoreActionAdd
+	GitignoreActionRemove = nibspec.GitignoreActionRemove
+)
+
 type (
-	// Condition is a saved HCL assertion evaluated against explicit variable bindings.
-	Condition = nibspec.Condition
 	// Issue describes a structured validation failure returned by a tool invocation.
 	Issue = nibspec.Issue
 	// ToolResponse is the standard typed envelope returned by Go tool invocations.
 	ToolResponse[T any] = nibspec.ToolResponse[T]
+	// ChangedPath describes one changed entry reported by git status.
+	ChangedPath = nibspec.ChangedPath
+	// FallbackConfig is the resolved form of one worker fallback block.
+	FallbackConfig = nibspec.FallbackConfig
+	// GatekeeperConfig is the fully resolved form of one gatekeeper block.
+	GatekeeperConfig = nibspec.GatekeeperConfig
+	// GitignoreReadResult is the host-side view of a workspace .gitignore.
+	GitignoreReadResult = nibspec.GitignoreReadResult
+	// GitignoreUpdateResult describes one .gitignore mutation.
+	GitignoreUpdateResult = nibspec.GitignoreUpdateResult
 )
-
-// MarkSensitive marks a value using golden's canonical sensitivity marker.
-func MarkSensitive(value cty.Value) cty.Value {
-	return nibspec.MarkSensitive(value)
-}
-
-// IsSensitive reports whether a value or any nested value uses golden's
-// canonical sensitivity marker.
-func IsSensitive(value cty.Value) bool {
-	return nibspec.IsSensitive(value)
-}
-
-// ValidateType rejects types that cannot provide a deterministic sofa contract:
-// absent types, dynamic pseudo-types, and capsule types.
-func ValidateType(valueType cty.Type) error {
-	return nibspec.ValidateType(valueType)
-}
 
 // NormalizeTaintSet validates, dedupes, and sorts a taint/toleration set ascending.
 func NormalizeTaintSet(tokens []string) ([]string, error) {
 	return nibspec.NormalizeTaintSet(tokens)
+}
+
+// ValidateTaintToken validates one taint/toleration token.
+func ValidateTaintToken(raw string) error { return nibspec.ValidateTaintToken(raw) }
+
+// NormalizeTaints validates, dedupes, and sorts a taint set ascending.
+func NormalizeTaints(tokens []string) ([]string, error) { return nibspec.NormalizeTaints(tokens) }
+
+// ToleratesAll reports whether the worker taints are all tolerated.
+func ToleratesAll(taskTolerations, workerTaints []string) bool {
+	return nibspec.ToleratesAll(taskTolerations, workerTaints)
 }

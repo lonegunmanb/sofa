@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	nibspec "github.com/lonegunmanb/sofa/nib/spec"
+	nibspec "github.com/lonegunmanb/sofa/internal/spec"
 )
 
 // ChangedPath describes one changed entry reported by git status in a workspace.

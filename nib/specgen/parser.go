@@ -1491,6 +1491,7 @@ var containerOpNames = map[string]string{
 	"SetAdd":     OpSetAdd,
 	"SetDel":     OpSetDel,
 	"MapSet":     OpMapSet,
+	"MapDelete":  OpMapDelete,
 	"SeqAppend":  OpSeqAppend,
 	"SeqPrepend": OpSeqPrepend,
 	"SeqRemove":  OpSeqRemove,

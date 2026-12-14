@@ -14,10 +14,10 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
-	"github.com/lonegunmanb/sofa/nib/config"
+	"github.com/lonegunmanb/sofa/internal/config"
+	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	"github.com/lonegunmanb/sofa/internal/module"
 	nibharness "github.com/lonegunmanb/sofa/nib/harness"
-	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
-	"github.com/lonegunmanb/sofa/nib/module"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -75,12 +75,12 @@ func LockPlugins(ctx context.Context, stateDir string, opts nibharness.LockOptio
 	for _, name := range names {
 		cfg := configs[name]
 		if !opts.Upgrade {
-			if cached, ok := existingCache[name]; ok && nibharness.CanReuseCachedEntry(cfg, cached) {
+			if cached, ok := existingCache[name]; ok && nibharness.CanReuseCachedEntry(cfg.Pure(), cached) {
 				lockFile.Plugins = append(lockFile.Plugins, nibharness.CloneLockEntry(cached))
 				continue
 			}
 		}
-		entry, err := nibharness.ResolveAndVerifyPlugin(ctx, cfg, fetcher, verifier, opts.LookupEnv)
+		entry, err := nibharness.ResolveAndVerifyPlugin(ctx, cfg.Pure(), fetcher, verifier, opts.LookupEnv)
 		if err != nil {
 			return nibharness.PluginLockFile{}, err
 		}

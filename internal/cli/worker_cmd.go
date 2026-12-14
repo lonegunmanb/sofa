@@ -17,11 +17,12 @@ import (
 	daprhttp "github.com/dapr/go-sdk/service/http"
 	"github.com/go-chi/chi/v5"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
-	"github.com/lonegunmanb/sofa/internal/actor/node/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/legacy/node"
+	"github.com/lonegunmanb/sofa/internal/legacy/node/sofahooks"
+	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	"github.com/lonegunmanb/sofa/nib/actor/node"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
@@ -31,7 +32,6 @@ import (
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/sysinfo"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
-	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 	"github.com/spf13/cobra"
 )
 

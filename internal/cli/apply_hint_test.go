@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/nib/actor/node"
+	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/stretchr/testify/assert"
 )
 

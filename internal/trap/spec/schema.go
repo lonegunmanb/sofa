@@ -13,9 +13,9 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
+	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
-	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
 )

@@ -320,6 +320,7 @@ const (
 	OpSetAdd     = "set_add"
 	OpSetDel     = "set_del"
 	OpMapSet     = "map_set"
+	OpMapDelete  = "map_delete"
 	OpSeqAppend  = "seq_append"
 	OpSeqPrepend = "seq_prepend"
 	OpSeqRemove  = "seq_remove"

@@ -173,6 +173,12 @@ func MapGet[K cmp.Ordered, V any](m map[K]V, key K) V {
 	return zero
 }
 
+// MapDelete declares the removal of one map key. TLA+ functions are total over their model
+// set, so the generator lowers this to an assignment of the absent value there and to a real
+// Go map deletion at runtime. That keeps the persisted control projection sparse and bounded:
+// a released lease key never leaves a permanent false/"none" row behind.
+func MapDelete[K cmp.Ordered, V any](m *map[K]V, key K, absent V) {}
+
 // MapSet declares an in-place finite-domain map write. It is a compile-time
 // marker only: the generator rewrites it into the copy-returning
 // actorrt.MapSet so successive writes in one branch chain on nextCtrl instead

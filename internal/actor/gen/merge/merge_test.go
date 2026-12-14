@@ -8,21 +8,23 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/lonegunmanb/sofa/internal/actor/config"
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
+	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	"github.com/lonegunmanb/sofa/nib/actor/config"
+	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
 	"github.com/lonegunmanb/sofa/nib/protocol"
-	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
-	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 )
 
 const (
@@ -209,10 +211,12 @@ type fakeSlotManager struct {
 	seq         int
 	failRelease bool
 	onClaim     func(req registry.ClaimSlotReq)
+	tombstones  bool
+	closed      map[string]bool
 }
 
 func newFakeSlotManager(capacity int) *fakeSlotManager {
-	return &fakeSlotManager{capacity: capacity, active: make(map[string]registry.SlotLease)}
+	return &fakeSlotManager{capacity: capacity, active: make(map[string]registry.SlotLease), closed: make(map[string]bool)}
 }
 
 func (m *fakeSlotManager) ClaimSlot(_ context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
@@ -231,6 +235,11 @@ func (m *fakeSlotManager) ClaimSlot(_ context.Context, req *registry.ClaimSlotRe
 		if l.LeaseKey == req.LeaseKey {
 			return &registry.ClaimSlotResp{Granted: true, LeaseID: l.LeaseID, LeaseKey: l.LeaseKey, ProcessID: l.ProcessID, AppID: l.AppID}, nil
 		}
+	}
+	if m.tombstones && m.closed[req.LeaseKey] {
+		// Slice 202 closure: a released key stays fenced, so a re-claim under the
+		// same key must be refused instead of silently re-granted.
+		return &registry.ClaimSlotResp{Granted: false, Reason: "claim key closed"}, nil
 	}
 	if len(m.active) >= m.capacity {
 		return &registry.ClaimSlotResp{Granted: false, Reason: "no healthy worker with available capacity"}, nil
@@ -257,13 +266,15 @@ func (m *fakeSlotManager) ReleaseSlot(_ context.Context, req *registry.ReleaseSl
 	}
 	released := false
 	if req.LeaseID != "" {
-		if _, ok := m.active[req.LeaseID]; ok {
+		if lease, ok := m.active[req.LeaseID]; ok {
+			m.closeLocked(lease.LeaseKey)
 			delete(m.active, req.LeaseID)
 			released = true
 		}
 	} else if req.LeaseKey != "" {
 		for id, l := range m.active {
 			if l.LeaseKey == req.LeaseKey {
+				m.closeLocked(req.LeaseKey)
 				delete(m.active, id)
 				released = true
 				break
@@ -271,6 +282,14 @@ func (m *fakeSlotManager) ReleaseSlot(_ context.Context, req *registry.ReleaseSl
 		}
 	}
 	return &registry.ReleaseSlotResp{Released: released}, nil
+}
+
+// closeLocked fences a released key when tombstone semantics are enabled.
+func (m *fakeSlotManager) closeLocked(key string) {
+	if !m.tombstones || key == "" {
+		return
+	}
+	m.closed[key] = true
 }
 
 func (m *fakeSlotManager) ReportSuspect(_ context.Context, req *registry.ReportSuspectReq) (*registry.ReportSuspectResp, error) {
@@ -296,6 +315,14 @@ func (m *fakeSlotManager) SetCapacity(capacity int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.capacity = capacity
+}
+
+// SetCloseReleasedKeys turns on Slice 202 tombstone semantics so a released
+// claim key can never be granted again.
+func (m *fakeSlotManager) SetCloseReleasedKeys(closeKeys bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.tombstones = closeKeys
 }
 
 func (m *fakeSlotManager) SetOnClaim(fn func(req registry.ClaimSlotReq)) {
@@ -775,6 +802,328 @@ func TestGeneratedMergeActor_LaunchRejectedRetainsAndSweepsClaim(t *testing.T) {
 	assert.Nil(t, state.InFlight, "a rejected launch must not park the ticket in flight")
 
 	rig.assertRetainedClaimIsSweptAfterRestart(t, ctx)
+}
+
+// TestGeneratedMergeActor_LaunchRejectedRetriesWithFreshClaimKey covers QC-019:
+// Slice 202 closes every released claim key, so a rejected launch must retarget
+// the ticket at a fresh acquisition key. Re-claiming the tombstoned key would
+// leave the merge stalled and the healthy second worker idle forever.
+func TestGeneratedMergeActor_LaunchRejectedRetriesWithFreshClaimKey(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	rig := newMergeTestRig(t, 1, nil)
+	rig.slots.SetCloseReleasedKeys(true)
+	var launches int32
+	rig.disp.SetOnStart(func(_ string, _ daemon.RunMergeCandidateRequest) (daemon.RunMergeCandidateResponse, error) {
+		if atomic.AddInt32(&launches, 1) == 1 {
+			return daemon.RunMergeCandidateResponse{Accepted: false}, nil
+		}
+		return daemon.RunMergeCandidateResponse{Accepted: true}, nil
+	})
+
+	_, err := rig.actor.EnqueueCandidate(ctx, enqueueReq("worker.w1", "sofa/work/run-1/w1"))
+	require.NoError(t, err)
+
+	started := rig.disp.Started()
+	require.Len(t, started, 1, "the first worker rejects the launch")
+
+	// The durable slot retry re-dispatches the requeued ticket. It can only make
+	// progress if the rejection moved the ticket to a fresh acquisition key.
+	rig.actor.ReminderCall(genmerge.DefaultSlotRetryReminderName, nil, "", "")
+
+	started = rig.disp.Started()
+	require.Len(t, started, 2, "the retry must reach the healthy second worker")
+	assert.NotEqual(t, started[0].AppID, started[1].AppID, "the retry lands on a different worker")
+	assert.Equal(t, 1, rig.slots.ActiveCount(), "exactly one live lease after the retry")
+
+	state, err := rig.actor.GetState(ctx, &mergetypes.GetMergeStateReq{})
+	require.NoError(t, err)
+	require.NotNil(t, state.InFlight)
+	assert.NotEqual(t, started[0].Req.ProcessID, state.InFlight.WorkerProcessID)
+}
+
+// generatedRegistrySlots adapts the real generated ProcessRegistryActor to the
+// MergeActor slot boundary, so the retry test exercises the actual Slice 202
+// tombstone/closure semantics instead of a hand-written fake.
+type generatedRegistrySlots struct {
+	actor *genregistry.ProcessRegistryActor
+}
+
+func (m generatedRegistrySlots) ClaimSlot(ctx context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
+	return m.actor.ClaimSlot(ctx, req)
+}
+
+func (m generatedRegistrySlots) ReleaseSlot(ctx context.Context, req *registry.ReleaseSlotReq) (*registry.ReleaseSlotResp, error) {
+	return m.actor.ReleaseSlot(ctx, req)
+}
+
+func (m generatedRegistrySlots) ReportSuspect(ctx context.Context, req *registry.ReportSuspectReq) (*registry.ReportSuspectResp, error) {
+	return m.actor.ReportSuspect(ctx, req)
+}
+
+// TestGeneratedMergeActor_RealRegistryRetriesAfterLaunchReject drives the
+// generated MergeActor against the generated ProcessRegistryActor, exactly the
+// two-actor topology QC-019 audits. The registry closes the rejected key, so the
+// merge can only reach the healthy second worker by retargeting the ticket.
+func TestGeneratedMergeActor_RealRegistryRetriesAfterLaunchReject(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	registryActor := genregistry.NewProcessRegistryActor(genregistry.Options{})
+	registryActor.SetID(registry.GlobalActorID)
+	registryActor.SetStateManager(newMemoryStateManager())
+	for _, id := range []string{"w1", "w2"} {
+		_, err := registryActor.RegisterProcess(ctx, &registry.RegisterProcessReq{
+			ProcessID:              id,
+			AppID:                  "app-" + id,
+			MaxConcurrency:         1,
+			AllocatableMilliCPU:    8000,
+			AllocatableMemoryBytes: 8 << 30,
+		})
+		require.NoError(t, err)
+	}
+
+	rig := newMergeTestRig(t, 1, func(opts *genmerge.Options) {
+		opts.SlotManager = generatedRegistrySlots{actor: registryActor}
+	})
+	var launches int32
+	rig.disp.SetOnStart(func(_ string, _ daemon.RunMergeCandidateRequest) (daemon.RunMergeCandidateResponse, error) {
+		if atomic.AddInt32(&launches, 1) == 1 {
+			return daemon.RunMergeCandidateResponse{Accepted: false}, nil
+		}
+		return daemon.RunMergeCandidateResponse{Accepted: true}, nil
+	})
+
+	_, err := rig.actor.EnqueueCandidate(ctx, enqueueReq("worker.w1", "sofa/work/run-1/w1"))
+	require.NoError(t, err)
+	require.Len(t, rig.disp.Started(), 1)
+
+	rig.actor.ReminderCall(genmerge.DefaultSlotRetryReminderName, nil, "", "")
+
+	started := rig.disp.Started()
+	require.Len(t, started, 2, "the fresh acquisition key must reach the second worker")
+	assert.NotEqual(t, started[0].AppID, started[1].AppID)
+}
+
+// TestGeneratedMergeActor_RealRegistryRetrySettlementReleasesLease covers
+// QC-026: after a launch rejection the retry owns a fresh acquisition key, so
+// terminal settlement must release that exact lease. Releasing the stale
+// control-projection key would acknowledge the old attempt while the retry's
+// slot stayed charged forever.
+func TestGeneratedMergeActor_RealRegistryRetrySettlementReleasesLease(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	registryActor := genregistry.NewProcessRegistryActor(genregistry.Options{})
+	registryActor.SetID(registry.GlobalActorID)
+	registryActor.SetStateManager(newMemoryStateManager())
+	for _, id := range []string{"w1", "w2"} {
+		_, err := registryActor.RegisterProcess(ctx, &registry.RegisterProcessReq{
+			ProcessID:              id,
+			AppID:                  "app-" + id,
+			MaxConcurrency:         1,
+			AllocatableMilliCPU:    8000,
+			AllocatableMemoryBytes: 8 << 30,
+		})
+		require.NoError(t, err)
+	}
+
+	rig := newMergeTestRig(t, 1, func(opts *genmerge.Options) {
+		opts.SlotManager = generatedRegistrySlots{actor: registryActor}
+	})
+	var launches int32
+	rig.disp.SetOnStart(func(_ string, _ daemon.RunMergeCandidateRequest) (daemon.RunMergeCandidateResponse, error) {
+		if atomic.AddInt32(&launches, 1) == 1 {
+			return daemon.RunMergeCandidateResponse{Accepted: false}, nil
+		}
+		return daemon.RunMergeCandidateResponse{Accepted: true}, nil
+	})
+
+	_, err := rig.actor.EnqueueCandidate(ctx, enqueueReq("worker.w1", "sofa/work/run-1/w1"))
+	require.NoError(t, err)
+	require.Len(t, rig.disp.Started(), 1)
+
+	rig.actor.ReminderCall(genmerge.DefaultSlotRetryReminderName, nil, "", "")
+	require.Len(t, rig.disp.Started(), 2, "the retry must reach the second worker")
+
+	state, err := rig.actor.GetState(ctx, &mergetypes.GetMergeStateReq{})
+	require.NoError(t, err)
+	require.NotNil(t, state.InFlight)
+
+	ack, err := rig.actor.ReportCandidateResult(ctx, reportFor(*state.InFlight))
+	require.NoError(t, err)
+	require.True(t, ack.Accepted)
+
+	// The settlement cut enqueues one durable release and wakes the sweep. Drive
+	// the sweep explicitly so the assertion does not depend on wake delivery.
+	for i := 0; i < 4; i++ {
+		_, _ = rig.actor.SweepReleases(ctx, genmerge.SweepReleasesRequest{})
+	}
+
+	processes, err := registryActor.ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	for _, proc := range processes.Processes {
+		assert.Zero(t, proc.ActiveSlots, "settled retry must return the worker slot %s", proc.ProcessID)
+	}
+	assert.Empty(t, processes.Leases, "settled retry must not leave a registry lease")
+}
+
+// TestGeneratedMergeActor_RealRegistryRetryCancellationReleasesLease covers the
+// cancellation half of QC-026: a retried acquisition that is cancelled must
+// release the exact /retry lease recorded in terminal history, not the stale
+// control key from the rejected attempt.
+func TestGeneratedMergeActor_RealRegistryRetryCancellationReleasesLease(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	registryActor := genregistry.NewProcessRegistryActor(genregistry.Options{})
+	registryActor.SetID(registry.GlobalActorID)
+	registryActor.SetStateManager(newMemoryStateManager())
+	for _, id := range []string{"w1", "w2"} {
+		_, err := registryActor.RegisterProcess(ctx, &registry.RegisterProcessReq{
+			ProcessID:              id,
+			AppID:                  "app-" + id,
+			MaxConcurrency:         1,
+			AllocatableMilliCPU:    8000,
+			AllocatableMemoryBytes: 8 << 30,
+		})
+		require.NoError(t, err)
+	}
+
+	rig := newMergeTestRig(t, 1, func(opts *genmerge.Options) {
+		opts.SlotManager = generatedRegistrySlots{actor: registryActor}
+	})
+	var launches int32
+	rig.disp.SetOnStart(func(_ string, _ daemon.RunMergeCandidateRequest) (daemon.RunMergeCandidateResponse, error) {
+		if atomic.AddInt32(&launches, 1) == 1 {
+			return daemon.RunMergeCandidateResponse{Accepted: false}, nil
+		}
+		return daemon.RunMergeCandidateResponse{Accepted: true}, nil
+	})
+
+	_, err := rig.actor.EnqueueCandidate(ctx, enqueueReq("worker.w1", "sofa/work/run-1/w1"))
+	require.NoError(t, err)
+	require.Len(t, rig.disp.Started(), 1)
+
+	rig.actor.ReminderCall(genmerge.DefaultSlotRetryReminderName, nil, "", "")
+	require.Len(t, rig.disp.Started(), 2, "the retry must reach the second worker")
+
+	cancelled, err := rig.actor.CancelByRun(ctx, &mergetypes.CancelByRunReq{RunID: mergeTestRunID, Reason: "cancelled after retry"})
+	require.NoError(t, err)
+	require.True(t, cancelled.CancelledInFlight)
+
+	for i := 0; i < 4; i++ {
+		_, _ = rig.actor.SweepReleases(ctx, genmerge.SweepReleasesRequest{})
+	}
+
+	processes, err := registryActor.ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	for _, proc := range processes.Processes {
+		assert.Zero(t, proc.ActiveSlots, "cancelled retry must return the worker slot %s", proc.ProcessID)
+	}
+	assert.Empty(t, processes.Leases, "cancelled retry must not leave a registry lease")
+}
+
+// droppingRegistrySlots wraps the real generated registry and drops exactly one
+// ClaimSlot reply, modelling an RPC that never reached the peer.
+type droppingRegistrySlots struct {
+	actor    *genregistry.ProcessRegistryActor
+	mu       sync.Mutex
+	dropNext bool
+	claims   []registry.ClaimSlotReq
+}
+
+func (m *droppingRegistrySlots) ClaimSlot(ctx context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
+	m.mu.Lock()
+	m.claims = append(m.claims, *req)
+	drop := m.dropNext
+	m.dropNext = false
+	m.mu.Unlock()
+	if drop {
+		return nil, errors.New("claim slot rpc dropped before delivery")
+	}
+	return m.actor.ClaimSlot(ctx, req)
+}
+
+func (m *droppingRegistrySlots) ReleaseSlot(ctx context.Context, req *registry.ReleaseSlotReq) (*registry.ReleaseSlotResp, error) {
+	return m.actor.ReleaseSlot(ctx, req)
+}
+
+func (m *droppingRegistrySlots) ReportSuspect(ctx context.Context, req *registry.ReportSuspectReq) (*registry.ReportSuspectResp, error) {
+	return m.actor.ReportSuspect(ctx, req)
+}
+
+// Claims returns the requests the merge producer actually sent.
+func (m *droppingRegistrySlots) Claims() []registry.ClaimSlotReq {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.claims)
+}
+
+// TestGeneratedMergeActor_RetryReusesFirstIssuanceAfterDroppedClaim covers
+// QC-029: the first IssuedAt is bound to the acquisition key before the RPC
+// leaves the actor, so a dropped first attempt followed by a clock advance
+// cannot extend the immutable deadline on retry.
+func TestGeneratedMergeActor_RetryReusesFirstIssuanceAfterDroppedClaim(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	var clockMu sync.Mutex
+	current := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return current
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		current = current.Add(d)
+	}
+
+	registryActor := genregistry.NewProcessRegistryActor(genregistry.Options{Clock: clock, Now: clock})
+	registryActor.SetID(registry.GlobalActorID)
+	registryActor.SetStateManager(newMemoryStateManager())
+	_, err := registryActor.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:              "w1",
+		AppID:                  "app-w1",
+		MaxConcurrency:         1,
+		AllocatableMilliCPU:    8000,
+		AllocatableMemoryBytes: 8 << 30,
+	})
+	require.NoError(t, err)
+
+	slots := &droppingRegistrySlots{actor: registryActor, dropNext: true}
+	rig := newMergeTestRig(t, 1, func(opts *genmerge.Options) {
+		opts.Clock = clock
+		opts.SlotManager = slots
+	})
+	_, err = rig.actor.EnqueueCandidate(ctx, enqueueReq("worker.w1", "sofa/work/run-1/w1"))
+	require.NoError(t, err)
+
+	claims := slots.Claims()
+	require.Len(t, claims, 1, "the first claim is dropped before the registry sees it")
+	first := claims[0]
+	assert.False(t, first.IssuedAt.IsZero())
+
+	advance(registry.MaxClaimLifetime + registry.MaxClockSkew + time.Second)
+	rig.actor.ReminderCall(genmerge.DefaultSlotRetryReminderName, nil, "", "")
+
+	claims = slots.Claims()
+	require.Len(t, claims, 2)
+	assert.Equal(t, first.LeaseKey, claims[1].LeaseKey, "a retry must keep the same acquisition key")
+	assert.Equal(t, first.IssuedAt, claims[1].IssuedAt, "a retry must reuse the persisted first issuance")
+	assert.Empty(t, rig.disp.Started(), "an expired first issuance must be refused")
+
+	// A genuinely new acquisition key is a new admission and may carry now.
+	fresh := first
+	fresh.LeaseKey = first.LeaseKey + "/fresh"
+	fresh.IssuedAt = clock()
+	resp, err := registryActor.ClaimSlot(ctx, &fresh)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.True(t, resp.Granted, "a fresh acquisition key must still be admissible: %+v", resp)
 }
 
 // TestGeneratedMergeActor_NoDispatcherRetainsAndSweepsClaim covers the

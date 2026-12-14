@@ -11,12 +11,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 )
 
 // Node container lifecycle seams. They are package variables so Tier-1 tests can observe the
@@ -35,7 +35,7 @@ var (
 	// prepareNodeHarnessDir resolves the host plugin directory of one harness role. Tests substitute
 	// it because the real installer requires an installed (or downloadable) plugin bundle.
 	prepareNodeHarnessDir = func(ctx context.Context, cfg harnessspec.HarnessConfig, platform harnessinstaller.Platform, opts harnessinstaller.ResolveOptions) (string, error) {
-		prepared, err := harnessinstaller.NewInstaller().Prepare(ctx, cfg, platform, opts)
+		prepared, err := prepareHarnessPlugin(ctx, harnessinstaller.NewInstaller(), cfg, platform, opts)
 		if err != nil {
 			return "", fmt.Errorf("prepare harness %q: %w", cfg.Name, err)
 		}

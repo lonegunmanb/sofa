@@ -7,7 +7,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
-	nibspec "github.com/lonegunmanb/sofa/nib/spec"
+	nibspec "github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/zclconf/go-cty/cty"
 )
 

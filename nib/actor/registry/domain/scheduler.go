@@ -198,6 +198,12 @@ func rejectIneligibleCandidate(outcome *placementOutcome, proc regtypes.ProcessR
 	case req.RequireHostSandbox && !proc.AllowHostSandbox:
 		outcome.rejections.HostDisabled++
 		return true
+	case !supportsExecutor(proc, req.Executor):
+		// The executor capability is a hard filter that runs before any resource
+		// accounting: a worker that cannot run the named executor must never look
+		// like a capacity shortage.
+		outcome.rejections.UnsupportedExecutor++
+		return true
 	case !corespec.ToleratesAll(req.Tolerations, proc.Taints):
 		// The taint funnel sits between the capability firewall and every
 		// resource dimension, so an operator can fence a worker off the pool
@@ -322,6 +328,9 @@ func hostsClaimOnEmpty(proc regtypes.ProcessRecord, claim *regtypes.PendingClaim
 	if claim.RequireHostSandbox && !proc.AllowHostSandbox {
 		return false
 	}
+	if !supportsExecutor(proc, claim.Executor) {
+		return false
+	}
 	// A reservation only makes sense on a worker the queued claim could actually
 	// run on, so the tolerance relation is re-checked here as well.
 	if !corespec.ToleratesAll(claim.Tolerations, proc.Taints) {
@@ -391,7 +400,7 @@ func findDrainTarget(state *State, alg wontonsched.ScoringStrategy, claim *regty
 
 // upsertPendingClaim queues or refreshes a claim in place, preserving its
 // original arrival time so FIFO ordering stays stable across retries.
-func upsertPendingClaim(state *State, req *regtypes.ClaimSlotReq, milliCPU int64, memoryBytes uint64, now time.Time, rejections regtypes.PlacementRejections) *regtypes.PendingClaim {
+func upsertPendingClaim(state *State, req *regtypes.ClaimSlotReq, milliCPU int64, memoryBytes uint64, issuedAt, deadline time.Time, now time.Time, rejections regtypes.PlacementRejections) *regtypes.PendingClaim {
 	key := strings.TrimSpace(req.LeaseKey)
 	var claim *regtypes.PendingClaim
 	for i := range state.PendingQueue {
@@ -407,6 +416,12 @@ func upsertPendingClaim(state *State, req *regtypes.ClaimSlotReq, milliCPU int64
 		})
 		claim = &state.PendingQueue[len(state.PendingQueue)-1]
 	}
+	if claim.IssuedAt.IsZero() {
+		claim.IssuedAt = issuedAt
+	}
+	if claim.Deadline.IsZero() {
+		claim.Deadline = deadline
+	}
 	claim.OwnerActorType = strings.TrimSpace(req.OwnerActorType)
 	claim.OwnerActorID = strings.TrimSpace(req.OwnerActorID)
 	claim.RunID = req.RunID
@@ -418,6 +433,7 @@ func upsertPendingClaim(state *State, req *regtypes.ClaimSlotReq, milliCPU int64
 	claim.Affinities = cloneAffinities(req.Affinities)
 	claim.RequiredArch = strings.TrimSpace(req.RequiredArch)
 	claim.RequireHostSandbox = req.RequireHostSandbox
+	claim.Executor = strings.TrimSpace(req.Executor)
 	claim.Tolerations = cloneStrings(req.Tolerations)
 	claim.TaskKind = normalizeTaskKind(req.TaskKind)
 	claim.LastAttemptAt = now
@@ -504,17 +520,12 @@ func removePendingClaim(state *State, leaseKey string) {
 	}
 }
 
-// prunePendingClaims drops claims whose last attempt is older than the pending
-// TTL, then revalidates the reservation against the surviving queue.
+// prunePendingClaims revalidates the head-of-line reservation without dropping
+// queued claims by age. Once a claim legally entered PendingQueue, waiting for GPU
+// capacity is not an RPC-in-flight failure: only an explicit Release(ClaimKey) or a
+// successful grant removes it. The 30s retry cadence still renews the reservation,
+// but a slow caller no longer forfeits its FIFO position.
 func prunePendingClaims(state *State, now time.Time, alg wontonsched.ScoringStrategy) {
-	kept := state.PendingQueue[:0]
-	for _, claim := range state.PendingQueue {
-		if now.Sub(claim.LastAttemptAt) > regtypes.DefaultPendingClaimTTL {
-			continue
-		}
-		kept = append(kept, claim)
-	}
-	state.PendingQueue = kept
 	reconcileDrain(state, now, alg)
 }
 

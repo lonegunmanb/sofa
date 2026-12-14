@@ -1,0 +1,8 @@
+package allowed
+
+import (
+	_ "encoding/json"
+
+	_ "github.com/dapr/go-sdk/actor"
+	_ "github.com/lonegunmanb/sofa/nib/blob"
+)

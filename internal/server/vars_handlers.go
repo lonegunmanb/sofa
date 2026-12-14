@@ -14,15 +14,14 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/lonegunmanb/sofa/internal/actor/config"
+	"github.com/lonegunmanb/sofa/internal/actor/run"
+	hclconfig "github.com/lonegunmanb/sofa/internal/config"
+	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
-	"github.com/lonegunmanb/sofa/nib/actor/config"
-	"github.com/lonegunmanb/sofa/nib/actor/run"
+	specpkg "github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/nib/blob"
-	hclconfig "github.com/lonegunmanb/sofa/nib/config"
-	"github.com/lonegunmanb/sofa/nib/plan"
-	"github.com/lonegunmanb/sofa/nib/redact"
 	"github.com/lonegunmanb/sofa/nib/session"
-	specpkg "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
@@ -220,19 +219,6 @@ func (e *planVarsEntry) snapshotAttr(name string) (cty.Value, bool) {
 		return cty.NilVal, false
 	}
 	return value, true
-}
-
-func parseVarsScope(raw string) (config.Scope, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", string(config.ScopeNamespace):
-		return config.ScopeNamespace, nil
-	case string(config.ScopeGlobal):
-		return config.ScopeGlobal, nil
-	case string(config.ScopeRun):
-		return config.ScopeRun, nil
-	default:
-		return "", fmt.Errorf("%w: %q", config.ErrInvalidScope, raw)
-	}
 }
 
 func writeVarsBackendError(w http.ResponseWriter, err error) {
@@ -949,49 +935,6 @@ func forkSensitiveValues(entry *planVarsEntry, sensitivity map[string]bool, merg
 		}
 	}
 	return values
-}
-
-// collectStringLeaves flattens every known string leaf so nested sensitive structures are scrubbed.
-func collectStringLeaves(value cty.Value) []string {
-	if value == cty.NilVal || !value.IsKnown() || value.IsNull() {
-		return nil
-	}
-	unmarked, _ := value.UnmarkDeep()
-	if unmarked.Type() == cty.String {
-		if text := unmarked.AsString(); strings.TrimSpace(text) != "" {
-			return []string{text}
-		}
-		return nil
-	}
-	if !unmarked.CanIterateElements() {
-		return nil
-	}
-	var leaves []string
-	for _, element := range unmarked.AsValueSlice() {
-		leaves = append(leaves, collectStringLeaves(element)...)
-	}
-	return leaves
-}
-
-func redactText(text string, secrets []string) string {
-	if len(secrets) == 0 {
-		return text
-	}
-	return redact.New(secrets).Scrub(text)
-}
-
-func parseJSONValue(raw json.RawMessage) (cty.Value, error) {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" {
-		return cty.NilVal, errors.New("empty JSON value")
-	}
-	// ctyjson.Unmarshal with DynamicPseudoType only accepts JSON objects, so infer the concrete
-	// type first; scalars (strings, numbers, bools) are the common case for variable values.
-	valueType, err := ctyjson.ImpliedType([]byte(trimmed))
-	if err != nil {
-		return cty.NilVal, err
-	}
-	return ctyjson.Unmarshal([]byte(trimmed), valueType)
 }
 
 func sortedRawMessageKeys(values map[string]json.RawMessage) []string {

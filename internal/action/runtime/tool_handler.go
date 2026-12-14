@@ -14,9 +14,9 @@ import (
 	"strings"
 
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
-	"github.com/lonegunmanb/sofa/nib/plan"
+	"github.com/lonegunmanb/sofa/internal/plan"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"

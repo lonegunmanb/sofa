@@ -4,16 +4,16 @@ import (
 	"context"
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/actor/node/sofahooks"
+	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/applyeval"
+	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	actornode "github.com/lonegunmanb/sofa/internal/legacy/node"
+	"github.com/lonegunmanb/sofa/internal/legacy/node/sofahooks"
+	"github.com/lonegunmanb/sofa/internal/plan"
+	"github.com/lonegunmanb/sofa/internal/provider"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
-	actornode "github.com/lonegunmanb/sofa/nib/actor/node"
-	"github.com/lonegunmanb/sofa/nib/actor/run"
-	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
-	"github.com/lonegunmanb/sofa/nib/plan"
-	"github.com/lonegunmanb/sofa/nib/provider"
 	"github.com/lonegunmanb/sofa/nib/redact"
-	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	"github.com/zclconf/go-cty/cty"
 )
 

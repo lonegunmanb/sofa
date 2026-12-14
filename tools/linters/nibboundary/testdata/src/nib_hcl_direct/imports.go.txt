@@ -1,0 +1,5 @@
+package hcldirect
+
+import (
+	_ "github.com/hashicorp/hcl/v2"
+)

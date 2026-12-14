@@ -157,3 +157,26 @@ func TestPreviousEpochProtocolToolsAbsentWithoutReference(t *testing.T) {
 	assert.Empty(t, specs)
 	assert.Empty(t, handlers)
 }
+
+// TestWorkProtocolToolsMountsPreviousEpochExtension proves the sofa-side Work tool extension keeps
+// the previous-epoch tools wired into real Work sessions without any Git code in the substrate.
+func TestWorkProtocolToolsMountsPreviousEpochExtension(t *testing.T) {
+	workspace, baseSHA, finalSHA := buildPreviousEpochRepo(t)
+	ref := &session.PreviousEpochReference{
+		SourceBaseSHA:  baseSHA,
+		SourceFinalSHA: finalSHA,
+		WorkspaceDir:   workspace,
+	}
+	_, handlers := session.WorkProtocolTools(nil, session.WorkProtocolOptions{HasCustomTerminate: true, PreviousEpoch: ref})
+	for _, name := range []string{
+		session.ToolSofaPreviousChangedFiles,
+		session.ToolSofaPreviousFile,
+		session.ToolSofaPreviousDiff,
+		session.ToolSofaPreviousArtifact,
+	} {
+		assert.Contains(t, handlers, name)
+	}
+
+	_, absent := session.WorkProtocolTools(nil, session.WorkProtocolOptions{HasCustomTerminate: true})
+	assert.NotContains(t, absent, session.ToolSofaPreviousFile)
+}

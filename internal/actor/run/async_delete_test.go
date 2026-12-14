@@ -9,9 +9,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	run "github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/nib/actor/node"
-	run "github.com/lonegunmanb/sofa/nib/actor/run"
+	"github.com/lonegunmanb/sofa/internal/legacy/node"
 )
 
 // awaitCondition polls cond until it is true or the budget expires. Async deletion runs on a

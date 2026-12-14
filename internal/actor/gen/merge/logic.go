@@ -8,9 +8,9 @@ import (
 
 	mergedomain "github.com/lonegunmanb/sofa/internal/actor/gen/merge/domain"
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
+	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
-	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
-	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 )
 
 // MergeDomain is the rich persisted decision core of the generated actor. It is
@@ -148,6 +148,19 @@ func (l *MergeLogic) CommitClaimed(ctrl MergeCtrl, dom MergeDomain, req TryDispa
 		return next, &TryDispatchAck{}, nil
 	}
 	return next, &TryDispatchAck{Dispatched: true}, nil
+}
+
+// BeginClaim persists the first IssuedAt of the queue head's current
+// acquisition key before ClaimSlot crosses the actor boundary. A retried or
+// dropped claim then reuses that timestamp instead of extending the registry's
+// immutable first-admission deadline.
+func (l *MergeLogic) BeginClaim(ctrl MergeCtrl, dom MergeDomain, req TryDispatchRequest) (MergeDomain, *TryDispatchAck, error) {
+	ticketID, ok := headTicket(ctrl)
+	if !ok {
+		return dom, &TryDispatchAck{}, nil
+	}
+	next, _ := dom.BeginClaim(ticketID, strings.TrimSpace(ctrl.TicketClaims[ticketID]), l.clock())
+	return next, &TryDispatchAck{}, nil
 }
 
 // RequeueAfterLaunchReject returns the rejected ticket to the head of the queue

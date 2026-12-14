@@ -8,12 +8,12 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/git"
+	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	"github.com/lonegunmanb/sofa/internal/provider"
 	"github.com/lonegunmanb/sofa/internal/session"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
-	"github.com/lonegunmanb/sofa/nib/provider"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 

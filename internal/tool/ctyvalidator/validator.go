@@ -9,11 +9,11 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/lonegunmanb/sofa/internal/config"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
-	"github.com/lonegunmanb/sofa/nib/config"
+	toolspec "github.com/lonegunmanb/sofa/internal/tool/spec"
 	"github.com/lonegunmanb/sofa/nib/model"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
-	toolspec "github.com/lonegunmanb/sofa/nib/tool/spec"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 )

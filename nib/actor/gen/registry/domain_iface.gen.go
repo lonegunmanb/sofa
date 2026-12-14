@@ -83,6 +83,7 @@ type ReleaseOutcome string
 const (
 	ReleaseFreed        ReleaseOutcome = "freed"
 	ReleaseReservation  ReleaseOutcome = "reservation"
+	ReleaseClosed       ReleaseOutcome = "closed"
 	ReleaseAlreadyEmpty ReleaseOutcome = "already_empty"
 )
 

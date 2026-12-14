@@ -3,7 +3,7 @@ package runner
 import (
 	"context"
 
-	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
+	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 )
 
 // SofaSidecarOpener adapts *SidecarExecutor to the substrate SidecarOpener SPI. The daemon keeps

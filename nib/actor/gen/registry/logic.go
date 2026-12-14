@@ -194,6 +194,8 @@ func (l *RegistryLogic) ReleaseSlot(_ RegistryCtrl, dom RegistryDomain, req *reg
 		return dom, ReleaseFreed, resp, nil
 	case registrydomain.ReleaseReservation:
 		return dom, ReleaseReservation, resp, nil
+	case registrydomain.ReleaseClosed:
+		return dom, ReleaseClosed, resp, nil
 	default:
 		return dom, ReleaseAlreadyEmpty, resp, nil
 	}

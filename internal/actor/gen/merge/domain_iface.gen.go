@@ -96,6 +96,7 @@ const (
 type MergeDomainLogic interface {
 	IsActorDomainLogic()
 	ClassifyEnqueue(ctrl MergeCtrl, dom MergeDomain, req AdmitTicketRequest) (MergeDomain, MergeEnqueueOutcome, *AdmitTicketAck, error)
+	BeginClaim(ctrl MergeCtrl, dom MergeDomain, req TryDispatchRequest) (MergeDomain, *TryDispatchAck, error)
 	PrepFault(ctrl MergeCtrl, dom MergeDomain, req TryDispatchRequest) (MergeDomain, *TryDispatchAck, error)
 	CommitClaimed(ctrl MergeCtrl, dom MergeDomain, req TryDispatchRequest) (MergeDomain, *TryDispatchAck, error)
 	RequeueAfterLaunchReject(ctrl MergeCtrl, dom MergeDomain, req LaunchClaimedRequest) (MergeDomain, *LaunchClaimedAck, error)

@@ -474,10 +474,6 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.Clai
 			dirty = true
 		}
 	case ClaimRejected:
-		nextCtrl.ClaimHeld = actorrt.MapSet(nextCtrl.ClaimHeld, req.LeaseKey, false)
-		dirty = true
-		nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, req.LeaseKey, "none")
-		dirty = true
 	case ClaimNoFit:
 	}
 	if dirty {
@@ -527,9 +523,9 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 	outcome := sfOut5
 	switch outcome {
 	case ReleaseFreed:
-		nextCtrl.ClaimHeld = actorrt.MapSet(nextCtrl.ClaimHeld, req.LeaseKey, false)
+		nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, req.LeaseKey, false)
 		dirty = true
-		nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, req.LeaseKey, "none")
+		nextCtrl.ClaimWorker = actorrt.MapDelete(nextCtrl.ClaimWorker, req.LeaseKey, "none")
 		dirty = true
 	case ReleaseReservation:
 		nextCtrl.DrainPhase = "IDLE"
@@ -540,9 +536,18 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 		dirty = true
 		nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
 		dirty = true
-	case ReleaseAlreadyEmpty:
-		nextCtrl.ClaimHeld = actorrt.MapSet(nextCtrl.ClaimHeld, req.LeaseKey, false)
+		nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, req.LeaseKey, false)
 		dirty = true
+	case ReleaseClosed:
+		nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, req.LeaseKey, false)
+		dirty = true
+		nextCtrl.ClaimWorker = actorrt.MapDelete(nextCtrl.ClaimWorker, req.LeaseKey, "none")
+		dirty = true
+	case ReleaseAlreadyEmpty:
+		if req.LeaseKey != "" {
+			nextCtrl.ClaimHeld = actorrt.MapDelete(nextCtrl.ClaimHeld, req.LeaseKey, false)
+			dirty = true
+		}
 	}
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {

@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"strings"
 
+	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
 // SofaNodeExecutor adapts the Stage 2 WorkerRunner to the substrate NodeExecutor SPI. It is the

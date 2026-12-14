@@ -7,10 +7,10 @@ import (
 	goruntime "runtime"
 	"time"
 
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 )
 
@@ -52,7 +52,7 @@ func (l *HostSessionLauncher) Launch(ctx context.Context, req SessionLaunchReque
 	if inst == nil {
 		inst = harnessinstaller.NewInstaller()
 	}
-	prepared, err := inst.Prepare(ctx, req.Harness, platform, req.ResolveOpts)
+	prepared, err := prepareHarnessPlugin(ctx, inst, req.Harness, platform, req.ResolveOpts)
 	if err != nil {
 		return nil, fmt.Errorf("prepare harness %q: %w", req.Harness.Name, err)
 	}

@@ -3,9 +3,9 @@ package runner
 import (
 	"strings"
 
+	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 )
 

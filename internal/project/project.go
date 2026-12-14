@@ -13,8 +13,8 @@ import (
 	"time"
 
 	internalharness "github.com/lonegunmanb/sofa/internal/harness"
+	"github.com/lonegunmanb/sofa/internal/module"
 	nibharness "github.com/lonegunmanb/sofa/nib/harness"
-	"github.com/lonegunmanb/sofa/nib/module"
 )
 
 const (

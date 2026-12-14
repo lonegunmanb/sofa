@@ -228,6 +228,7 @@ type MergeCtrl struct {
 type MergeDomain interface {
 	actorspec.Domain
 	ClassifyEnqueue(req AdmitTicketRequest) MergeEnqueueOutcome
+	BeginClaim(ticketID string) MergeEnqueueOutcome
 	PrepFault(ticketID string) MergeEnqueueOutcome
 	CommitClaimed(ticketID string) MergeEnqueueOutcome
 	RequeueAfterLaunchReject(ticketID string) MergeEnqueueOutcome
@@ -261,6 +262,10 @@ func OnTryDispatch(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff Merge
 	// compensation branches park the sentinel in PendingReleases.
 	s.Require(actorspec.MapGet(ctrl.TicketClaims, actorspec.SeqHead(ctrl.Queue)) != "none")
 	ticketID := actorspec.PinID(actorspec.SeqHead(ctrl.Queue))
+	// Persist the first issuance timestamp for this acquisition key before the
+	// ClaimSlot effect crosses the process boundary. A dropped RPC then retries
+	// with the same immutable IssuedAt instead of minting a fresh deadline.
+	dom.BeginClaim(ticketID)
 	claimKey := actorspec.PinID(actorspec.MapGet(ctrl.TicketClaims, ticketID))
 	outcome := actorspec.Eval[MergeClaimOutcome](eff.ClaimSlot(claimKey))
 	switch outcome {

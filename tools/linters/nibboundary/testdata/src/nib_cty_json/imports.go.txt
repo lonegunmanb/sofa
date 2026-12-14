@@ -1,0 +1,5 @@
+package ctyjson
+
+import (
+	_ "github.com/zclconf/go-cty/cty/json"
+)

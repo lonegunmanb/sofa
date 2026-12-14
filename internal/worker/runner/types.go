@@ -21,18 +21,18 @@ import (
 	"github.com/hashicorp/go-hclog"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git"
+	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	"github.com/lonegunmanb/sofa/internal/plan"
+	"github.com/lonegunmanb/sofa/internal/provider"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
 	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
-	"github.com/lonegunmanb/sofa/nib/plan"
-	"github.com/lonegunmanb/sofa/nib/provider"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
-	sandboxspec "github.com/lonegunmanb/sofa/nib/sandbox/spec"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 )
 
@@ -202,7 +202,7 @@ func (l *ContainerSessionLauncher) Launch(ctx context.Context, req SessionLaunch
 	if inst == nil {
 		inst = harnessinstaller.NewInstaller()
 	}
-	prepared, err := inst.Prepare(ctx, req.Harness, req.Platform, req.ResolveOpts)
+	prepared, err := prepareHarnessPlugin(ctx, inst, req.Harness, req.Platform, req.ResolveOpts)
 	if err != nil {
 		return nil, fmt.Errorf("prepare harness %q: %w", req.Harness.Name, err)
 	}
