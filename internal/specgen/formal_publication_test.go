@@ -52,6 +52,32 @@ func verifyPublicationModel(t *testing.T, root, name string, tla, cfg []byte) tl
 	return result
 }
 
+// publicationProofMatchesLock reports whether the committed proofs.lock.json
+// already proves the exact in-memory Publication model under the pinned
+// tla2tools.jar, allowing TestFormal_PublicationModelPassesSafetyAndLiveness to
+// skip a redundant ~22-minute TLC run unless SOFA_TLA_FORCE=1 is set.
+func publicationProofMatchesLock(root, name string, tla, cfg []byte) (int64, bool) {
+	if os.Getenv("SOFA_TLA_FORCE") == "1" {
+		return 0, false
+	}
+	lock, err := tlcrunner.LoadLock(filepath.Join(root, filepath.FromSlash(tlcrunner.LockRelPath)))
+	if err != nil || lock == nil {
+		return 0, false
+	}
+	jarSHA, err := tlcrunner.FileSHA256(filepath.Join(root, filepath.FromSlash(tlcrunner.JarRelPath)))
+	if err != nil || jarSHA == "" || jarSHA != lock.TLA2ToolsSHA256 {
+		return 0, false
+	}
+	rec, ok := lock.Models[name]
+	if !ok || rec.DistinctStates <= 0 {
+		return 0, false
+	}
+	if rec.ArtifactSHA256 != tlcrunner.ComputeModelArtifactSHA256(tla, cfg) {
+		return 0, false
+	}
+	return rec.DistinctStates, true
+}
+
 // TestFormal_PublicationModelPassesSafetyAndLiveness proves the generated
 // publication module is accepted by the real containerised TLC with every
 // configured invariant and temporal property holding.
@@ -76,6 +102,11 @@ func TestFormal_PublicationModelPassesSafetyAndLiveness(t *testing.T) {
 		if !strings.Contains(string(cfg), "  "+obligation) {
 			t.Fatalf("publication config no longer checks %s:\n%s", obligation, cfg)
 		}
+	}
+
+	if states, ok := publicationProofMatchesLock(root, name, tla, cfg); ok {
+		t.Logf("%s: SKIP redundant TLC (matched %s, distinct_states=%d; set SOFA_TLA_FORCE=1 to rerun)", name, tlcrunner.LockRelPath, states)
+		return
 	}
 
 	result := verifyPublicationModel(t, root, name, tla, cfg)
