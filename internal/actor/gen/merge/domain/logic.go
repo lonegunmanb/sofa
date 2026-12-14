@@ -22,7 +22,7 @@ func (s State) Admit(ticketID string, candidate mergetypes.CandidateTicket, clai
 	}
 	candidate.RequestID = ticketID
 	candidate.Status = mergetypes.TicketStatusPending
-	next.Tickets[ticketID] = Ticket{Candidate: candidate, ClaimKey: claimKey}
+	next.Tickets[ticketID] = Ticket{Candidate: candidate, ClaimRoot: claimKey, ClaimKey: claimKey}
 	next.Queue = append(next.Queue, ticketID)
 	if next.RepoURL == "" {
 		next.RepoURL = candidate.RepoURL
@@ -67,7 +67,10 @@ func (s State) Claimed(ticketID string, claim Claim, occurredAt int64) (State, b
 	ticket.Candidate.AllocatedDevices = slices.Clone(claim.Devices)
 	ticket.Candidate.ErrorMessage = ""
 	ticket.Candidate.UpdatedAt = fromUnixNano(occurredAt)
-	ticket.ClaimKey = claim.LeaseKey
+	if key := strings.TrimSpace(claim.LeaseKey); key != "" {
+		ticket.ClaimKey = key
+		ticket.ClaimGrantedKey = key
+	}
 	next.Tickets[ticketID] = ticket
 	if idx := slices.Index(next.Queue, ticketID); idx >= 0 {
 		next.Queue = slices.Delete(next.Queue, idx, idx+1)
@@ -93,6 +96,9 @@ func (s State) BeginClaim(ticketID, claimKey string, occurredAt int64) (State, b
 	}
 	if key == "" {
 		return next, false
+	}
+	if ticket.ClaimRoot == "" {
+		ticket.ClaimRoot = key
 	}
 	if ticket.ClaimKey == "" {
 		ticket.ClaimKey = key
@@ -159,14 +165,19 @@ func (s State) RequeuedAfterLaunchReject(ticketID string, claimKey string, errMs
 	if current == "" {
 		current = strings.TrimSpace(claimKey)
 	}
+	if ticket.ClaimRoot == "" {
+		ticket.ClaimRoot = current
+	}
 	// Keep the granted key on the ticket until the sweep confirms its release.
 	// The retarget moves ClaimKey to the next attempt, so Candidate.LeaseKey is
 	// the only durable evidence of the lease that is still live when the
 	// process restarts before compensation.
 	if current != "" {
 		ticket.Candidate.LeaseKey = current
+		ticket.ClaimGrantedKey = current
 	}
 	ticket.ClaimKey = RetryClaimKey(current)
+	ticket.ClaimSeq++
 	// The retry is a genuinely new acquisition key, so it mints its own first
 	// issuance on the next BeginClaim instead of inheriting the rejected key's.
 	ticket.ClaimIssuedAt = 0
@@ -272,7 +283,7 @@ func (s State) Cancelled(ticketID string, reason string, occurredAt int64) (Stat
 	candidate.WorkerAppID = ""
 	candidate.UpdatedAt = fromUnixNano(occurredAt)
 	next.History = append(next.History, candidate)
-	claimKey := ticket.ClaimKey
+	claimKey := ticket.ReleaseKey()
 	next = next.dropTicket(ticketID)
 	if inFlight {
 		next.InFlight = ""
@@ -301,7 +312,7 @@ func (s State) WorkerDead(ticketID string, reason string, occurredAt int64) (Sta
 	next.InFlight = ""
 	next.Queue = slices.DeleteFunc(next.Queue, func(id string) bool { return id == ticketID })
 	next.Queue = append([]string{ticketID}, next.Queue...)
-	return next, ticket.ClaimKey, true
+	return next, ticket.ReleaseKey(), true
 }
 
 // Project builds the operator-facing snapshot of the merge domain.

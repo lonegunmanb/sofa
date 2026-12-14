@@ -8,11 +8,17 @@ package domain
 import (
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 )
+
+// noneValue is the control-projection sentinel for "unset". It must never be
+// shadowed by a real claim key, because the durable release queue treats it as a
+// no-op.
+const noneValue = "none"
 
 // Claim is the registry grant that turns a queued ticket into the in-flight one.
 type Claim struct {
@@ -25,6 +31,19 @@ type Claim struct {
 	OccurredAt int64
 }
 
+// ClaimIssuance is the durable identity of one acquisition attempt. Root is the
+// stable control token a ticket was admitted under; Key is the exact acquisition
+// key of the current attempt (Root plus any retry suffix), Seq is the bounded
+// retry sequence, and IssuedAt is the first issuance bound to Key. GrantedKey is
+// the exact key the registry granted for this attempt once it is committed.
+type ClaimIssuance struct {
+	Root       string
+	Key        string
+	Seq        uint64
+	IssuedAt   int64
+	GrantedKey string
+}
+
 // Report is the pure projection of one worker outcome report.
 type Report struct {
 	Aborted    bool
@@ -35,16 +54,69 @@ type Report struct {
 // Ticket is one candidate branch tracked by the merge domain.
 type Ticket struct {
 	Candidate mergetypes.CandidateTicket
-	// ClaimKey is the registry claim key the current attempt owns. It is the
-	// domain-side mirror of ctrl.TicketClaims, so losing the control projection
-	// can never lose the key a live lease has to be released under.
+	// ClaimRoot is the stable control token a ticket was admitted under. The
+	// control projection keeps this token in ctrl.TicketClaims so a lost or
+	// retried acquisition can always be found again from durable domain state.
+	ClaimRoot string
+	// ClaimKey is the exact registry claim key the current attempt owns. It is
+	// Root for the first attempt and Root+"/retry" (then a longer deterministic
+	// suffix) after a launch rejection. It is the only key ClaimSlot may send.
 	ClaimKey string
+	// ClaimSeq is the bounded retry sequence of the current acquisition. It is
+	// persisted with the key so a restart can never mistake a retry for the first
+	// attempt, and it advances only when a genuinely new key is allocated.
+	ClaimSeq uint64
 	// ClaimIssuedAt is the first IssuedAt bound to ClaimKey. It is persisted by
 	// BeginClaim before the ClaimSlot RPC leaves the producer, so a dropped or
 	// retried request keeps the same immutable deadline and a restart cannot
 	// launder it into a fresh admission. RequeuedAfterLaunchReject clears it when
 	// the ticket moves to a genuinely new acquisition key.
 	ClaimIssuedAt int64
+	// ClaimGrantedKey is the exact key the registry granted for the current or
+	// most recent attempt. Settlement and cancellation resolve their release
+	// through this field, so a stale control-projection token can never release a
+	// different retry lease.
+	ClaimGrantedKey string
+}
+
+// Issuance returns the durable claim identity of this ticket, if it has begun an
+// acquisition.
+func (t Ticket) Issuance() (ClaimIssuance, bool) {
+	root := t.ClaimRoot
+	if root == "" {
+		root = t.ClaimKey
+	}
+	key := t.ClaimKey
+	if key == "" {
+		key = root
+	}
+	if key == "" {
+		return ClaimIssuance{}, false
+	}
+	return ClaimIssuance{
+		Root:       root,
+		Key:        key,
+		Seq:        t.ClaimSeq,
+		IssuedAt:   t.ClaimIssuedAt,
+		GrantedKey: t.ClaimGrantedKey,
+	}, true
+}
+
+// ReleaseKey returns the exact key a settlement or cancellation has to release.
+// It prefers the granted key, falls back to the lease key recorded on the
+// candidate (which survives a restart before the grant is mirrored), and only
+// then to the current acquisition key.
+func (t Ticket) ReleaseKey() string {
+	if key := strings.TrimSpace(t.ClaimGrantedKey); key != "" && key != noneValue {
+		return key
+	}
+	if key := strings.TrimSpace(t.Candidate.LeaseKey); key != "" && key != noneValue {
+		return key
+	}
+	if key := strings.TrimSpace(t.ClaimKey); key != "" && key != noneValue {
+		return key
+	}
+	return strings.TrimSpace(t.ClaimRoot)
 }
 
 // Clone returns a deep copy so a chained turn can never alias a snapshot.
@@ -152,17 +224,52 @@ func (s State) Ticket(ticketID string) (Ticket, bool) {
 
 // TicketByClaimKey returns the tracked ticket that owns claimKey.
 func (s State) TicketByClaimKey(claimKey string) (Ticket, bool) {
+	claimKey = strings.TrimSpace(claimKey)
+	if claimKey == "" || claimKey == noneValue {
+		return Ticket{}, false
+	}
 	for _, id := range s.queueOrder() {
-		if t, ok := s.Tickets[id]; ok && t.ClaimKey == claimKey {
+		if t, ok := s.Tickets[id]; ok && t.ownsClaim(claimKey) {
 			return t, true
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(s.Tickets)) {
-		if t := s.Tickets[id]; t.ClaimKey == claimKey {
+		if t := s.Tickets[id]; t.ownsClaim(claimKey) {
 			return t, true
 		}
 	}
 	return Ticket{}, false
+}
+
+// ReleaseKeyForTicket resolves the exact registry key a release obligation for
+// ticketID must target. Live tickets prefer the acquired grant; terminal history
+// keeps the same LeaseKey after the ticket leaves the tracked map, so a retry
+// lease is never released under its stale base key.
+func (s State) ReleaseKeyForTicket(ticketID string) (string, bool) {
+	ticketID = strings.TrimSpace(ticketID)
+	if ticketID == "" || ticketID == noneValue {
+		return "", false
+	}
+	if t, ok := s.Tickets[ticketID]; ok {
+		if key := t.ReleaseKey(); key != "" {
+			return key, true
+		}
+	}
+	for i := len(s.History) - 1; i >= 0; i-- {
+		row := s.History[i]
+		if row.RequestID != ticketID {
+			continue
+		}
+		if key := strings.TrimSpace(row.LeaseKey); key != "" && key != noneValue {
+			return key, true
+		}
+		return "", false
+	}
+	return "", false
+}
+
+func (t Ticket) ownsClaim(key string) bool {
+	return t.ClaimKey == key || t.ClaimRoot == key || t.ClaimGrantedKey == key
 }
 
 // Notice returns the undelivered notice of one ticket, newest first.

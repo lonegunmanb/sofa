@@ -27,6 +27,15 @@ import (
 //tla:wire_reply ClaimSlot = {Granted, Saturated}
 //tla:wire_reply ReleaseSlot = {Freed, Failed}
 //tla:wire_reply ReportSuspect = {Marked}
+// The frozen merge_registry template defines exactly these two obligations.
+// Selecting them explicitly keeps the drained-outbox settlement guarantee (no
+// ActiveSlots/leased claim survives once terminal settlement has quiesced) tied
+// to this declaration instead of relying on an implicit pattern default. The
+// retry-key/IssuedAt half of Issue #78 is modelled by the focused
+// contracts/actors/merge_claim_timing_spec.go proof because the frozen
+// MergeRegistryCluster template cannot host new module-level operators.
+//tla:invariant ClusterInv_InFlightClaimConsistent
+//tla:property ClusterLive_NoLeakedClaimWhenIdle
 
 // RegistryActorBindings is the callee side of the cluster interaction graph.
 // Each method is a type-level anchor: the cluster generator resolves the
@@ -77,12 +86,14 @@ func ComposeMergeAndRegistry(c *actorspec.ClusterCtx, merge MergeEffects, reg Re
 }
 
 // ClusterInv_InFlightClaimConsistent asserts the owner never runs a ticket on a
-// claim that is neither held nor awaiting release.
+// claim that is neither held nor awaiting release. PendingReleases carries the
+// durable ticket ids whose exact granted key the domain will release, so the
+// in-flight ticket itself is the local projection of that obligation.
 func ClusterInv_InFlightClaimConsistent(merge MergeCtrl, reg RegistryCtrl) bool {
 	if merge.InFlight == "none" || merge.InFlightClaim == "none" {
 		return merge.InFlight == "none" && merge.InFlightClaim == "none"
 	}
-	return reg.ClaimHeld[merge.InFlightClaim] || actorspec.SetHas(merge.PendingReleases, merge.InFlightClaim)
+	return reg.ClaimHeld[merge.InFlightClaim] || actorspec.SetHas(merge.PendingReleases, merge.InFlight)
 }
 
 // ClusterLive_NoLeakedClaimWhenIdle asserts that once the cluster is quiet with
@@ -92,6 +103,9 @@ func ClusterInv_InFlightClaimConsistent(merge MergeCtrl, reg RegistryCtrl) bool 
 // compensation set to be empty would make the obligation vacuous on the states
 // it has to catch. The rendered model additionally requires both outboxes and
 // the in-flight RPC channel to be empty, which a ctrl projection cannot name.
+// The focused merge_claim_timing_spec.go model locks the same ActiveSlots == 0
+// guarantee across retry acquisitions and the immutable first IssuedAt that
+// prevents a lost ClaimSlot RPC from refreshing its deadline.
 func ClusterLive_NoLeakedClaimWhenIdle(merge MergeCtrl, reg RegistryCtrl, env ClusterEnv) bool {
 	idle := env.Quiet && merge.InFlight == "none" && len(merge.Queue) == 0
 	return actorspec.LeadsTo(idle, actorspec.AllClaimsReleased(reg.ClaimWorker))

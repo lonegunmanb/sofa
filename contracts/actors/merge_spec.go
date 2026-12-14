@@ -219,7 +219,7 @@ type MergeCtrl struct {
 	InFlight        string            `tla:"kind=Scalar, values={none,t1,t2}, desc=Ticket currently claimed or running" json:"in_flight,omitempty"`
 	InFlightClaim   string            `tla:"kind=Scalar, values={none,c1,c2}, desc=Claim key leased by InFlight" json:"in_flight_claim,omitempty"`
 	LatestEpoch     uint64            `tla:"kind=Scalar, desc=Monotonic target merge epoch" json:"latest_epoch,omitempty"`
-	PendingReleases []string          `tla:"kind=Set, elem=Claims, desc=Claims awaiting a compensated ReleaseSlot" json:"pending_releases,omitempty"`
+	PendingReleases []string          `tla:"kind=Set, elem=Tickets, desc=Ticket acquisitions awaiting a compensated ReleaseSlot" json:"pending_releases,omitempty"`
 }
 
 // MergeDomain is the pure decision core owned by
@@ -241,11 +241,13 @@ type MergeDomain interface {
 
 // MergeEffects is the cross-actor boundary surface. ClaimSlot, ReleaseClaim and
 // ReportSuspect keep the exact names contracts/actors/merge_registry_compose.go
-// wires to ProcessRegistryActor.
+// wires to ProcessRegistryActor. ClaimSlot and ReleaseClaim receive the durable
+// ticket id: the domain owns the exact acquisition ClaimKey and first-issuance
+// IssuedAt, so the adapter never derives a retry key or samples a fresh clock.
 type MergeEffects interface {
 	actorspec.Effects
-	ClaimSlot(claimKey string) (MergeClaimOutcome, error)
-	ReleaseClaim(claimKey string) (MergeReleaseOutcome, error)
+	ClaimSlot(ticketID string) (MergeClaimOutcome, error)
+	ReleaseClaim(ticketID string) (MergeReleaseOutcome, error)
 	ReportSuspect(ticketID string) (SuspectOutcome, error)
 	LaunchWorker(ticketID, claimKey string) (MergeLaunchOutcome, error)
 }
@@ -257,6 +259,12 @@ type MergeEffects interface {
 func OnTryDispatch(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeEffects, req *TryDispatchRequest) *TryDispatchAck {
 	s.SingleFlight()
 	s.Require(ctrl.DispatchPhase == "IDLE" && ctrl.InFlight == "none" && actorspec.SeqLen(ctrl.Queue) > 0)
+	// A ticket with an outstanding compensation must not acquire a second
+	// lease: the pending-release token identifies the acquisition that is still
+	// live, so re-dispatching before its sweep would overwrite that evidence and
+	// leak the first slot. The release reminder re-arms the dispatch wake once the
+	// set drains.
+	s.Require(!actorspec.SetHas(ctrl.PendingReleases, actorspec.SeqHead(ctrl.Queue)))
 	// The claim key must still be live when the turn starts: a CancelTicket or a
 	// ReportOutcome that landed first clears it, and pinning "none" would make the
 	// compensation branches park the sentinel in PendingReleases.
@@ -267,7 +275,7 @@ func OnTryDispatch(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff Merge
 	// with the same immutable IssuedAt instead of minting a fresh deadline.
 	dom.BeginClaim(ticketID)
 	claimKey := actorspec.PinID(actorspec.MapGet(ctrl.TicketClaims, ticketID))
-	outcome := actorspec.Eval[MergeClaimOutcome](eff.ClaimSlot(claimKey))
+	outcome := actorspec.Eval[MergeClaimOutcome](eff.ClaimSlot(ticketID))
 	switch outcome {
 	case MergeClaimPrepFault:
 		if ctrl.DispatchPhase == "IDLE" && actorspec.SeqLen(ctrl.Queue) > 0 && actorspec.SeqHead(ctrl.Queue) == ticketID {
@@ -282,7 +290,7 @@ func OnTryDispatch(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff Merge
 		}
 	case MergeClaimSaturated:
 		if !actorspec.SeqHas(ctrl.Queue, ticketID) {
-			actorspec.SetAdd(&ctrl.PendingReleases, claimKey)
+			actorspec.SetAdd(&ctrl.PendingReleases, ticketID)
 			s.ScheduleReminder("merge-claim-release-retry", time.Minute)
 			s.WakeSelf("SweepReleases", "cancelled_pending_claim")
 			if ctrl.DispatchPhase == "IDLE" && actorspec.SeqLen(ctrl.Queue) > 0 {
@@ -305,7 +313,7 @@ func OnTryDispatch(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff Merge
 			s.CancelReminder("merge-slot-retry")
 			s.WakeSelf("LaunchClaimed", "claimed")
 		} else {
-			actorspec.SetAdd(&ctrl.PendingReleases, claimKey)
+			actorspec.SetAdd(&ctrl.PendingReleases, ticketID)
 			s.ScheduleReminder("merge-claim-release-retry", time.Minute)
 			s.WakeSelf("SweepReleases", "stale_granted_claim")
 			if ctrl.DispatchPhase == "IDLE" && actorspec.SeqLen(ctrl.Queue) > 0 {
@@ -332,7 +340,7 @@ func OnLaunchClaimed(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff Mer
 			ctrl.DispatchPhase = "RUNNING"
 		}
 	case MergeLaunchRejected:
-		actorspec.SetAdd(&ctrl.PendingReleases, claimKey)
+		actorspec.SetAdd(&ctrl.PendingReleases, ticketID)
 		dom.RequeueAfterLaunchReject(ticketID)
 		if ctrl.InFlight == ticketID && ctrl.InFlightClaim == claimKey {
 			ctrl.DispatchPhase = "IDLE"
@@ -344,7 +352,7 @@ func OnLaunchClaimed(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff Mer
 		s.ScheduleReminder("merge-claim-release-retry", time.Minute)
 		s.WakeSelf("SweepReleases", "launch_rejected")
 	case MergeLaunchNoDispatcher:
-		actorspec.SetAdd(&ctrl.PendingReleases, claimKey)
+		actorspec.SetAdd(&ctrl.PendingReleases, ticketID)
 		dom.FailDispatcherUnavailable(ticketID)
 		if ctrl.InFlight == ticketID && ctrl.InFlightClaim == claimKey {
 			s.Emit("MERGE_TO_RUN", "RunActor", actorspec.MapGet(ctrl.TicketRuns, ticketID), "OnMergeCandidateResult", ticketID)
@@ -371,15 +379,23 @@ func OnLaunchClaimed(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff Mer
 func OnSweepReleases(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeEffects, req *SweepReleasesRequest) *SweepReleasesAck {
 	s.SingleFlight()
 	s.Require(actorspec.SetLen(ctrl.PendingReleases) > 0)
-	claimKey := actorspec.PinID(actorspec.SetPeek(ctrl.PendingReleases))
-	outcome := actorspec.Eval[MergeReleaseOutcome](eff.ReleaseClaim(claimKey))
+	ticketID := actorspec.PinID(actorspec.SetPeek(ctrl.PendingReleases))
+	outcome := actorspec.Eval[MergeReleaseOutcome](eff.ReleaseClaim(ticketID))
 	switch outcome {
 	case MergeReleaseFreed, MergeReleaseEmpty:
-		actorspec.SetDel(&ctrl.PendingReleases, claimKey)
+		actorspec.SetDel(&ctrl.PendingReleases, ticketID)
 		if actorspec.SetLen(ctrl.PendingReleases) > 0 {
 			s.WakeSelf("SweepReleases", "drain_next")
 		} else {
 			s.CancelReminder("merge-claim-release-retry")
+			// The pending set was the only reason the queue head could not be
+			// dispatched. Re-arm the durable slot retry once the last
+			// compensation is confirmed: a requeued ticket can then progress
+			// without waking TryDispatch inline, which would spin forever if the
+			// worker dispatcher rejected every launch.
+			if ctrl.DispatchPhase == "IDLE" && ctrl.InFlight == "none" && actorspec.SeqLen(ctrl.Queue) > 0 {
+				s.ScheduleReminder("merge-slot-retry", time.Minute)
+			}
 		}
 	case MergeReleaseRetained:
 		s.ScheduleReminder("merge-claim-release-retry", time.Minute)
@@ -429,7 +445,7 @@ func OnReportCandidateResult(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain,
 		// message and a full reminders bitmap.
 		if ctrl.InFlight == req.TicketID {
 			if actorspec.MapGet(ctrl.TicketClaims, req.TicketID) != "none" {
-				actorspec.SetAdd(&ctrl.PendingReleases, actorspec.MapGet(ctrl.TicketClaims, req.TicketID))
+				actorspec.SetAdd(&ctrl.PendingReleases, req.TicketID)
 				s.ScheduleReminder("merge-claim-release-retry", time.Minute)
 				s.WakeSelf("SweepReleases", "candidate_done")
 			}
@@ -462,7 +478,7 @@ func OnCancelByRun(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff Merge
 	case MergeCancelQueued:
 		if actorspec.SeqHas(ctrl.Queue, req.TicketID) {
 			if actorspec.MapGet(ctrl.TicketClaims, req.TicketID) != "none" {
-				actorspec.SetAdd(&ctrl.PendingReleases, actorspec.MapGet(ctrl.TicketClaims, req.TicketID))
+				actorspec.SetAdd(&ctrl.PendingReleases, req.TicketID)
 				s.ScheduleReminder("merge-claim-release-retry", time.Minute)
 				s.WakeSelf("SweepReleases", "cancel_by_run")
 			}
@@ -477,7 +493,7 @@ func OnCancelByRun(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff Merge
 	case MergeCancelInFlight:
 		if ctrl.InFlight == req.TicketID {
 			if actorspec.MapGet(ctrl.TicketClaims, req.TicketID) != "none" {
-				actorspec.SetAdd(&ctrl.PendingReleases, actorspec.MapGet(ctrl.TicketClaims, req.TicketID))
+				actorspec.SetAdd(&ctrl.PendingReleases, req.TicketID)
 				s.ScheduleReminder("merge-claim-release-retry", time.Minute)
 				s.WakeSelf("SweepReleases", "cancel_in_flight")
 			}
@@ -507,7 +523,7 @@ func OnWorkerDead(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeE
 	case MergeWorkerDeadRequeued:
 		if ctrl.InFlight == req.TicketID {
 			if actorspec.MapGet(ctrl.TicketClaims, req.TicketID) != "none" {
-				actorspec.SetAdd(&ctrl.PendingReleases, actorspec.MapGet(ctrl.TicketClaims, req.TicketID))
+				actorspec.SetAdd(&ctrl.PendingReleases, req.TicketID)
 				s.ScheduleReminder("merge-claim-release-retry", time.Minute)
 				s.WakeSelf("SweepReleases", "worker_dead")
 			}
