@@ -23,8 +23,12 @@ var ErrStaleCandidate = errors.New("publication: stale candidate")
 // modeled predecessor.
 var ErrRemoteConflict = errors.New("publication: shared branch moved to an unexpected commit")
 
-// ErrUnsupportedEpoch reports an epoch outside the bounded two-version model.
-var ErrUnsupportedEpoch = errors.New("publication: epoch outside the modeled [1,2] range")
+// ErrUnsupportedEpoch is retained for source compatibility.
+//
+// Production publication no longer rejects epochs above the TLA+ bound: every
+// positive monotonic epoch is mapped onto a fresh finite model generation. The
+// [1,2] bound remains confined to the generated formal model and its proofs.
+var ErrUnsupportedEpoch = errors.New("publication: unsupported epoch")
 
 // Candidate is one concrete worker branch publication request. The adapter
 // maps it onto the bounded v1/v2 model and stores the concrete commit SHA next
@@ -97,11 +101,18 @@ type candidateRecord struct {
 
 type publicationRecords struct {
 	Candidates       map[string]candidateRecord `json:"candidates,omitempty"`
-	RemoteTipVersion string                     `json:"remote_tip_version,omitempty"`
 	RemoteTipSHA     string                     `json:"remote_tip_sha,omitempty"`
 	RemoteGeneration uint64                     `json:"remote_generation,omitempty"`
 	ConfirmedVersion string                     `json:"confirmed_version,omitempty"`
 	ConfirmedSHA     string                     `json:"confirmed_sha,omitempty"`
+	// CurrentEpoch is the highest real publication epoch this node has ever
+	// admitted. It is the production-level monotonic fence: the finite model
+	// only knows two versions, so the real epoch lives here instead of in the
+	// generated control state.
+	CurrentEpoch uint64 `json:"current_epoch,omitempty"`
+	// CurrentSHA binds CurrentEpoch to the exact candidate commit. A retry of
+	// the same epoch must present the same SHA; a different SHA is stale.
+	CurrentSHA string `json:"current_sha,omitempty"`
 }
 
 // NewController constructs the production adapter around one generated actor.
@@ -178,15 +189,11 @@ func (c *Controller) Ensure(ctx context.Context, cand Candidate) (Result, error)
 	if err := validateCandidate(cand); err != nil {
 		return Result{}, err
 	}
-	model, err := modelForEpoch(cand.Epoch)
+	records, err := c.prepareEpoch(ctx, cand)
 	if err != nil {
-		return Result{}, err
+		return Result{Stale: errors.Is(err, ErrStaleCandidate)}, err
 	}
-
-	records, err := c.loadRecords(ctx)
-	if err != nil {
-		return Result{}, err
-	}
+	model := modelForEpoch(cand.Epoch)
 	record, exists := records.Candidates[model.version]
 	if exists && record.CandidateSHA != cand.CandidateSHA {
 		return Result{}, fmt.Errorf("publication: modeled version %s is already bound to %s, cannot rebind to %s",
@@ -198,7 +205,7 @@ func (c *Controller) Ensure(ctx context.Context, cand Candidate) (Result, error)
 			Epoch:        model.epoch,
 			Worker:       model.worker,
 			Lease:        model.lease,
-			OpID:         fmt.Sprintf("%s|%s|%d", cand.RunID, cand.Node, model.epoch),
+			OpID:         fmt.Sprintf("%s|%s|%d", cand.RunID, cand.Node, cand.Epoch),
 			CandidateSHA: cand.CandidateSHA,
 			BaseSHA:      cand.BaseSHA,
 			RepoURL:      cand.RepoURL,
@@ -251,6 +258,73 @@ func (c *Controller) Ensure(ctx context.Context, cand Candidate) (Result, error)
 		}
 	}
 	return c.drive(ctx, cand, model, record)
+}
+
+// prepareEpoch applies the production-level monotonic epoch fence and starts a
+// fresh finite model generation whenever the real publication epoch advances.
+//
+// The generated model deliberately models only v1/e1 and v2/e2 so TLC can
+// exhaustively check the publication races. Production epochs, however, grow
+// without bound across pause/resume, human decisions and reruns. A real epoch is
+// therefore a production-level generation: the adapter keeps the highest real
+// epoch in durable records, resets the finite actor envelope when that epoch
+// advances, and lets the ordinary model run against the fresh v1/v2 slots.
+func (c *Controller) prepareEpoch(ctx context.Context, cand Candidate) (publicationRecords, error) {
+	records, err := c.loadRecords(ctx)
+	if err != nil {
+		return publicationRecords{}, err
+	}
+	switch {
+	case cand.Epoch < records.CurrentEpoch:
+		return records, fmt.Errorf("%w: current epoch %d rejected epoch %d",
+			ErrStaleCandidate, records.CurrentEpoch, cand.Epoch)
+	case cand.Epoch == records.CurrentEpoch:
+		if records.CurrentSHA != "" && records.CurrentSHA != cand.CandidateSHA {
+			return records, fmt.Errorf("%w: epoch %d is already bound to %s, candidate is %s",
+				ErrStaleCandidate, cand.Epoch, records.CurrentSHA, cand.CandidateSHA)
+		}
+		if records.CurrentSHA == "" {
+			records.CurrentSHA = cand.CandidateSHA
+			if err := c.saveRecords(ctx, records); err != nil {
+				return publicationRecords{}, err
+			}
+		}
+		return records, nil
+	default:
+		return c.startEpoch(ctx, records, cand)
+	}
+}
+
+// startEpoch replaces the finite modeled generation for a newer real epoch. The
+// previous generation's candidate and confirmation records are dropped because
+// the generated actor is reset below; only the concrete remote tip that the
+// shared branch still carries survives as the CAS expectation for the next push.
+func (c *Controller) startEpoch(ctx context.Context, previous publicationRecords, cand Candidate) (publicationRecords, error) {
+	next := publicationRecords{
+		Candidates:   map[string]candidateRecord{},
+		CurrentEpoch: cand.Epoch,
+		CurrentSHA:   cand.CandidateSHA,
+		RemoteTipSHA: previous.RemoteTipSHA,
+	}
+	if err := c.resetGeneration(ctx, next); err != nil {
+		return publicationRecords{}, err
+	}
+	return next, nil
+}
+
+// resetGeneration commits the durable records together with the deletion of the
+// generated actor envelope in one Save, so a crash either keeps the old
+// generation intact or starts the new one cleanly.
+func (c *Controller) resetGeneration(ctx context.Context, records publicationRecords) error {
+	c.storeMu.Lock()
+	defer c.storeMu.Unlock()
+	if err := c.opts.StateManager.Remove(ctx, actorrt.KeyActorEnvelope); err != nil {
+		return err
+	}
+	if err := c.opts.StateManager.Set(ctx, publicationRecordsKey, records); err != nil {
+		return err
+	}
+	return c.opts.StateManager.Save(ctx)
 }
 
 func (c *Controller) drive(ctx context.Context, cand Candidate, model modelCoords, record candidateRecord) (Result, error) {
@@ -330,9 +404,7 @@ func (c *Controller) authorizePublish(
 	if err != nil {
 		return Result{}, true, err
 	}
-	if records.RemoteTipVersion == expectedVersion {
-		expectedOldSHA = records.RemoteTipSHA
-	}
+	expectedOldSHA = records.RemoteTipSHA
 	if expectedOldSHA == "" {
 		expectedOldSHA = cand.BaseSHA
 	}
@@ -379,7 +451,6 @@ func (c *Controller) stepIssued(ctx context.Context, cand Candidate, model model
 	if err != nil {
 		return Result{}, true, err
 	}
-	records.RemoteTipVersion = model.version
 	records.RemoteTipSHA = record.CandidateSHA
 	records.RemoteGeneration = state.RemoteGeneration + 1
 	if err := c.saveRecords(ctx, records); err != nil {
@@ -601,15 +672,15 @@ type modelCoords struct {
 	lease   string
 }
 
-func modelForEpoch(epoch uint64) (modelCoords, error) {
-	switch {
-	case epoch <= 1:
-		return modelCoords{version: "v1", epoch: 1, worker: "w1", lease: "l1"}, nil
-	case epoch == 2:
-		return modelCoords{version: "v2", epoch: 2, worker: "w2", lease: "l2"}, nil
-	default:
-		return modelCoords{}, fmt.Errorf("%w: epoch %d", ErrUnsupportedEpoch, epoch)
+// modelForEpoch maps an unbounded real epoch onto one of the two finite model
+// slots. The mapping is only a slot selector: monotonic fencing is enforced by
+// prepareEpoch against the durable real epoch, and every advancing epoch gets a
+// fresh actor envelope, so both slots are always admissible from a clean model.
+func modelForEpoch(epoch uint64) modelCoords {
+	if epoch%2 == 1 {
+		return modelCoords{version: "v1", epoch: 1, worker: "w1", lease: "l1"}
 	}
+	return modelCoords{version: "v2", epoch: 2, worker: "w2", lease: "l2"}
 }
 
 type gitEffects struct {
