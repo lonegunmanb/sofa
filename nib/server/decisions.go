@@ -3,11 +3,17 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/lonegunmanb/sofa/nib/client"
+	"github.com/lonegunmanb/sofa/nib/model"
 )
 
 const (
@@ -101,4 +107,65 @@ func cloneDecision(d client.Decision) client.Decision {
 
 func decisionsEqualAnswer(a, b json.RawMessage) bool {
 	return string(a) == string(b)
+}
+
+func newDecisionID() string {
+	return "dec-" + uuid.NewString()
+}
+
+func parseDecisionFilter(r *http.Request) client.DecisionFilter {
+	q := r.URL.Query()
+	return client.DecisionFilter{
+		OwnerNamespace: strings.TrimSpace(q.Get("owner_namespace")),
+		OwnerKind:      strings.TrimSpace(q.Get("owner_kind")),
+		OwnerID:        strings.TrimSpace(q.Get("owner_id")),
+		OwnerSubID:     strings.TrimSpace(q.Get("owner_sub_id")),
+		TaskID:         strings.TrimSpace(q.Get("task_id")),
+		Status:         strings.ToUpper(strings.TrimSpace(q.Get("status"))),
+	}
+}
+
+func filterDecisions(items []client.Decision, filter client.DecisionFilter) []client.Decision {
+	out := make([]client.Decision, 0, len(items))
+	for _, item := range items {
+		if matchesDecisionFilter(item, filter) {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func matchesDecisionFilter(item client.Decision, filter client.DecisionFilter) bool {
+	if filter.OwnerNamespace != "" && item.OwnerRef.Namespace != filter.OwnerNamespace {
+		return false
+	}
+	if filter.OwnerKind != "" && item.OwnerRef.Kind != filter.OwnerKind {
+		return false
+	}
+	if filter.OwnerID != "" && item.OwnerRef.ID != filter.OwnerID {
+		return false
+	}
+	if filter.OwnerSubID != "" && item.OwnerRef.SubID != filter.OwnerSubID {
+		return false
+	}
+	if filter.TaskID != "" && item.TaskID != filter.TaskID {
+		return false
+	}
+	if filter.Status != "" && !strings.EqualFold(item.Status, filter.Status) {
+		return false
+	}
+	return true
+}
+
+func validateAnswerConflict(existing client.Decision, req client.AnswerDecisionRequest) error {
+	if req.OwnerRef != nil && existing.OwnerRef != (model.OwnerRef{}) && *req.OwnerRef != existing.OwnerRef {
+		return errors.New("owner_ref does not match the stored decision")
+	}
+	if req.TaskID != "" && existing.TaskID != "" && req.TaskID != existing.TaskID {
+		return errors.New("task_id does not match the stored decision")
+	}
+	if req.Generation != 0 && existing.Generation != 0 && req.Generation != existing.Generation {
+		return errors.New("generation does not match the stored decision")
+	}
+	return nil
 }

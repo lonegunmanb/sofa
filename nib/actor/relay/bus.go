@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,7 @@ const (
 	DefaultInMemoryWorkers = 16
 
 	inMemoryQueueCapacity = 1024
+	defaultInboxCapacity  = 4096
 	deletedRunStatus      = "DELETED"
 	// wakeMaxRunsPerSlot bounds one busy period to the initial run plus exactly
 	// one coalesced rerun; later arrivals continue on a fresh slot.
@@ -251,28 +253,14 @@ func (b *RelayBus) dispatchOutbox(
 		return false, nil
 	}
 
-	// Target intake methods are pure reducers: a fast, caller-detached 5s bound.
-	stepCtx, cancel := protocol.NewStepContext(
-		context.WithoutCancel(ctx),
-		protocol.DefaultFastActorRPCTimeout,
-	)
-	rawResp, invokeErr := b.invoker.InvokeActor(
-		stepCtx,
-		env.TargetActorType,
-		env.TargetActorID,
-		env.TargetMethod,
-		env.Payload,
-	)
-	cancel()
-
-	verdict := b.classify(env.Boundary, rawResp, invokeErr)
+	verdict := b.invokeOutboxTarget(ctx, env)
 	directive := protocol.LookupOutboxTransition(
 		env.Boundary,
 		protocol.OutboxPendingAck,
 		verdict,
 	)
 	if directive.ClearOutboxItem && env.SenderActorType != "" && env.SenderActorID != "" {
-		b.settleOutbox(ctx, env, verdict)
+		_ = b.settleOutbox(ctx, env, verdict)
 	}
 
 	if verdict != protocol.AckRetryableError || !honorRetry {
@@ -283,14 +271,31 @@ func (b *RelayBus) dispatchOutbox(
 	return true, nil
 }
 
+func (b *RelayBus) invokeOutboxTarget(ctx context.Context, env protocol.OutboxEnvelope) protocol.AckVerdict {
+	// Target intake methods are pure reducers: a fast, caller-detached 5s bound.
+	stepCtx, cancel := protocol.NewStepContext(
+		context.WithoutCancel(ctx),
+		protocol.DefaultFastActorRPCTimeout,
+	)
+	defer cancel()
+	rawResp, invokeErr := b.invoker.InvokeActor(
+		stepCtx,
+		env.TargetActorType,
+		env.TargetActorID,
+		env.TargetMethod,
+		env.Payload,
+	)
+	return b.classify(env.Boundary, rawResp, invokeErr)
+}
+
 func (b *RelayBus) settleOutbox(
 	ctx context.Context,
 	env protocol.OutboxEnvelope,
 	verdict protocol.AckVerdict,
-) {
+) error {
 	body, err := json.Marshal(protocol.AckOutboxReq{MessageID: env.MessageID, Verdict: verdict})
 	if err != nil {
-		return
+		return fmt.Errorf("relay: encode ack outbox: %w", err)
 	}
 
 	ackCtx, cancel := protocol.NewStepContext(
@@ -298,13 +303,16 @@ func (b *RelayBus) settleOutbox(
 		protocol.DefaultFastActorRPCTimeout,
 	)
 	defer cancel()
-	_, _ = b.invoker.InvokeActor(
+	if _, err := b.invoker.InvokeActor(
 		ackCtx,
 		env.SenderActorType,
 		env.SenderActorID,
 		"AckOutbox",
 		body,
-	)
+	); err != nil {
+		return fmt.Errorf("relay: settle outbox %q: %w", env.MessageID, err)
+	}
+	return nil
 }
 
 // HandleWake runs one coalesced wake turn. Concurrent calls for the same target
@@ -423,6 +431,52 @@ type DaprRelayBus struct {
 
 	pubsub         string
 	clientProvider func() EventPublisher
+	inbox          *deliveryInbox
+	outbox         *outboxInbox
+}
+
+// deliveryInbox is a bounded FIFO set of recently seen CloudEvent delivery keys.
+// It makes Dapr Pub/Sub redelivery (including Redis Streams) a safe no-op without
+// retaining unbounded memory.
+type deliveryInbox struct {
+	mu       sync.Mutex
+	capacity int
+	seen     map[string]struct{}
+	order    []string
+	next     int
+}
+
+func newDeliveryInbox(capacity int) *deliveryInbox {
+	if capacity <= 0 {
+		capacity = defaultInboxCapacity
+	}
+	return &deliveryInbox{
+		capacity: capacity,
+		seen:     make(map[string]struct{}, capacity),
+		order:    make([]string, 0, capacity),
+	}
+}
+
+// markSeen records key and reports whether it was newly seen. Empty keys are
+// never deduplicated. Once capacity is reached the oldest key is evicted.
+func (i *deliveryInbox) markSeen(key string) bool {
+	if i == nil || key == "" {
+		return true
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if _, exists := i.seen[key]; exists {
+		return false
+	}
+	if len(i.order) < i.capacity {
+		i.order = append(i.order, key)
+	} else {
+		delete(i.seen, i.order[i.next])
+		i.order[i.next] = key
+		i.next = (i.next + 1) % i.capacity
+	}
+	i.seen[key] = struct{}{}
+	return true
 }
 
 // NewDaprRelayBus builds a Dapr-backed relay bus. A nil clientProvider keeps
@@ -440,6 +494,8 @@ func NewDaprRelayBus(
 		RelayBus:       core,
 		pubsub:         DefaultPubSubName,
 		clientProvider: clientProvider,
+		inbox:          newDeliveryInbox(defaultInboxCapacity),
+		outbox:         newOutboxInbox(defaultInboxCapacity),
 	}, nil
 }
 
@@ -486,8 +542,61 @@ func (b *DaprRelayBus) HandleOutboxEvent(
 	if err := event.Struct(&env); err != nil {
 		return false, nil //nolint:nilerr // malformed outbox deliveries are dropped deliberately
 	}
-	_, _ = b.dispatchOutbox(ctx, env, false)
+	b.deliverOutboxEvent(ctx, env)
 	return false, nil
+}
+
+func (b *DaprRelayBus) deliverOutboxEvent(ctx context.Context, env protocol.OutboxEnvelope) {
+	if b == nil || !validOutboxEnvelope(env) {
+		return
+	}
+	key := outboxInboxKey(env)
+	claim := b.outbox.claim(key)
+	switch claim.decision {
+	case outboxInboxSettleOnly:
+		b.retryOutboxSettlement(ctx, key, env, claim.verdict)
+	case outboxInboxDispatch:
+		b.dispatchOutboxWithSettlement(ctx, key, env)
+	}
+}
+
+func (b *DaprRelayBus) dispatchOutboxWithSettlement(
+	ctx context.Context,
+	key string,
+	env protocol.OutboxEnvelope,
+) {
+	verdict := b.invokeOutboxTarget(ctx, env)
+	directive := protocol.LookupOutboxTransition(
+		env.Boundary,
+		protocol.OutboxPendingAck,
+		verdict,
+	)
+	if !directive.ClearOutboxItem {
+		b.outbox.release(key)
+		return
+	}
+	if env.SenderActorType == "" || env.SenderActorID == "" {
+		b.outbox.markSettled(key)
+		return
+	}
+	if err := b.settleOutbox(ctx, env, verdict); err != nil {
+		b.outbox.markAccepted(key, verdict)
+		return
+	}
+	b.outbox.markSettled(key)
+}
+
+func (b *DaprRelayBus) retryOutboxSettlement(
+	ctx context.Context,
+	key string,
+	env protocol.OutboxEnvelope,
+	verdict protocol.AckVerdict,
+) {
+	if err := b.settleOutbox(ctx, env, verdict); err != nil {
+		b.outbox.markAccepted(key, verdict)
+		return
+	}
+	b.outbox.markSettled(key)
 }
 
 // HandleWakeEvent consumes TopicActorWake.
@@ -503,8 +612,27 @@ func (b *DaprRelayBus) HandleWakeEvent(
 	if err := event.Struct(&wake); err != nil {
 		return false, nil //nolint:nilerr // malformed wake deliveries are dropped deliberately
 	}
+	if !b.inbox.markSeen(wakeInboxKey(event)) {
+		return false, nil
+	}
 	_, _ = b.HandleWake(ctx, wake)
 	return false, nil
+}
+
+func outboxInboxKey(env protocol.OutboxEnvelope) string {
+	msgID := strings.TrimSpace(env.MessageID)
+	if msgID == "" {
+		return ""
+	}
+	return strings.TrimSpace(env.SenderActorType) + "\x00" +
+		strings.TrimSpace(env.SenderActorID) + "\x00" + msgID
+}
+
+func wakeInboxKey(event *common.TopicEvent) string {
+	if id := strings.TrimSpace(event.ID); id != "" {
+		return "wake:" + id
+	}
+	return ""
 }
 
 var (

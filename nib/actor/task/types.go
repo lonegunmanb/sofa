@@ -161,6 +161,22 @@ type SubmitDecisionResp struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
+// WaitHumanReq parks an active task into WAITING_HUMAN bound to DecisionID.
+// Repeating the same DecisionID is idempotent.
+type WaitHumanReq struct {
+	TaskID     string `json:"task_id"`
+	Generation uint64 `json:"generation"`
+	DecisionID string `json:"decision_id"`
+}
+
+// WaitHumanResp reports the human-wait transition verdict.
+type WaitHumanResp struct {
+	Accepted  bool             `json:"accepted"`
+	Duplicate bool             `json:"duplicate,omitempty"`
+	Status    model.TaskStatus `json:"status,omitempty"`
+	Reason    string           `json:"reason,omitempty"`
+}
+
 // ResumeTaskReq resumes a paused or decision-answered task. The two-key fence
 // requires ControlVersion to increase strictly and, from DECISION_ANSWERED, the
 // DecisionID to match exactly.

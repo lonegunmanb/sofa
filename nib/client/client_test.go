@@ -256,3 +256,55 @@ func publishTaskEventsUntil(ctx context.Context, srv *server.Server) {
 		}
 	}
 }
+
+func TestCreateDecisionAndListDecisionsFilters(t *testing.T) {
+	var mu sync.Mutex
+	var calls []recordedRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		calls = append(calls, recordedRequest{method: r.Method, path: r.URL.Path, query: r.URL.RawQuery, body: raw})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			_, _ = w.Write([]byte(`{"id":"dec-1","status":"PENDING","owner_ref":{"namespace":"sofa","kind":"sofa.node","id":"run-1","sub_id":"node-a"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"decisions":[{"id":"dec-1","status":"PENDING"}]}`))
+	}))
+	defer srv.Close()
+
+	c := client.New(srv.URL, "tok")
+	ctx := context.Background()
+	owner := model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-1", SubID: "node-a"}
+	created, err := c.CreateDecision(ctx, client.CreateDecisionRequest{
+		OwnerRef: owner, TaskID: "task-1", Generation: 2, Prompt: "pick",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "dec-1", created.ID)
+	assert.Equal(t, owner, created.OwnerRef)
+
+	list, err := c.ListDecisions(ctx, client.DecisionFilter{
+		OwnerNamespace: "sofa", OwnerKind: "sofa.node", OwnerID: "run-1",
+		OwnerSubID: "node-a", TaskID: "task-1", Status: "PENDING",
+	})
+	require.NoError(t, err)
+	require.Len(t, list.Decisions, 1)
+
+	mu.Lock()
+	got := append([]recordedRequest(nil), calls...)
+	mu.Unlock()
+	require.Len(t, got, 2)
+	assert.Equal(t, http.MethodPost, got[0].method)
+	assert.Equal(t, "/api/v1/decisions", got[0].path)
+	createReq := decodeJSONBody[client.CreateDecisionRequest](t, got[0].body)
+	assert.Equal(t, "task-1", createReq.TaskID)
+	assert.Equal(t, uint64(2), createReq.Generation)
+	assert.Equal(t, owner, createReq.OwnerRef)
+
+	assert.Equal(t, http.MethodGet, got[1].method)
+	assert.Equal(t, "/api/v1/decisions", got[1].path)
+	assert.Equal(t,
+		"owner_id=run-1&owner_kind=sofa.node&owner_namespace=sofa&owner_sub_id=node-a&status=PENDING&task_id=task-1",
+		got[1].query)
+}

@@ -173,6 +173,7 @@ func (s *Server) mountAuthedRoutes(api chi.Router) {
 		authed.Put("/workers/{process_id}/taints", s.handleUpdateWorkerTaints)
 		authed.Patch("/workers/{process_id}/taints", s.handleUpdateWorkerTaints)
 		authed.Get("/decisions", s.handleListDecisions)
+		authed.Post("/decisions", s.handleCreateDecision)
 		authed.Post("/decisions/{id}/answer", s.handleAnswerDecision)
 	})
 }
@@ -224,7 +225,9 @@ func (s *Server) registerActorHost(svc common.Service) error {
 	if s.cfg.ActorHost == nil {
 		return nil
 	}
-	bus, err := RegisterActors(svc, *s.cfg.ActorHost)
+	actorCfg := *s.cfg.ActorHost
+	actorCfg.TerminalNotifier = s.withTaskTerminalEvents(actorCfg.TerminalNotifier)
+	bus, err := RegisterActors(svc, actorCfg)
 	if err != nil {
 		return err
 	}

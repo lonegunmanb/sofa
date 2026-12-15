@@ -166,6 +166,114 @@ func TestDecisionAnsweredRequiresTwoKeyResume(t *testing.T) {
 	assert.Equal(t, uint64(1), st.Task.AppliedControlVersion)
 }
 
+func TestDecisionAnsweredPauseCannotBypassResumeFence(t *testing.T) {
+	st := NewState()
+	seedActiveTask(t, &st, 1)
+	st.Task.Status = model.TaskStatusWaitingHuman
+	st.Task.LeaseID, st.Task.LeaseKey = "", ""
+	st.Task.PendingDecisionID = "decision-a"
+
+	_, accepted := SubmitDecision(&st, &tasktypes.SubmitDecisionReq{
+		TaskID: st.Task.TaskID, Generation: 1, DecisionID: "decision-a", Answer: []byte(`"approve"`),
+	}, testNow())
+	require.True(t, accepted.Accepted)
+	require.Equal(t, model.TaskStatusDecisionAnswered, st.Task.Status)
+
+	pv, presp := Pause(&st, &tasktypes.PauseTaskReq{
+		TaskID: st.Task.TaskID, Generation: 1, ControlVersion: 1,
+	}, testNow())
+	assert.Equal(t, PauseRejected, pv)
+	assert.False(t, presp.Accepted)
+	assert.Equal(t, model.TaskStatusDecisionAnswered, st.Task.Status, "rejected pause must not change status")
+	assert.Equal(t, "decision-a", st.Task.PendingDecisionID)
+	assert.Equal(t, uint64(0), st.Task.AppliedControlVersion, "rejected pause must not consume a control version")
+
+	legacy := st.Clone()
+	legacy.Task.Status = model.TaskStatusPaused
+	for _, decisionID := range []string{"", "wrong"} {
+		rv, resp := Resume(&legacy, &tasktypes.ResumeTaskReq{
+			TaskID: legacy.Task.TaskID, Generation: 1, ControlVersion: 1, DecisionID: decisionID,
+		}, testNow())
+		assert.Equal(t, ResumeRejected, rv, "decision_id %q must not resume a pending answer", decisionID)
+		assert.False(t, resp.Accepted)
+		assert.Equal(t, model.TaskStatusPaused, legacy.Task.Status)
+	}
+	rv, resp := Resume(&legacy, &tasktypes.ResumeTaskReq{
+		TaskID: legacy.Task.TaskID, Generation: 1, ControlVersion: 1, DecisionID: "decision-a",
+	}, testNow())
+	require.Equal(t, ResumeAccepted, rv, "%+v", resp)
+	assert.Equal(t, model.TaskStatusQueued, legacy.Task.Status)
+
+	rv, _ = Resume(&st, &tasktypes.ResumeTaskReq{
+		TaskID: st.Task.TaskID, Generation: 1, ControlVersion: 0, DecisionID: "decision-a",
+	}, testNow())
+	assert.Equal(t, ResumeStale, rv)
+	rv, resp = Resume(&st, &tasktypes.ResumeTaskReq{
+		TaskID: st.Task.TaskID, Generation: 1, ControlVersion: 2, DecisionID: "decision-a",
+	}, testNow())
+	require.Equal(t, ResumeAccepted, rv, "%+v", resp)
+	assert.Equal(t, model.TaskStatusQueued, st.Task.Status)
+}
+
+func TestWaitHumanParksActiveTaskAndEnforcesDecisionFence(t *testing.T) {
+	st := NewState()
+	rec := seedActiveTask(t, &st, 1)
+
+	verdict, resp := WaitHuman(&st, &tasktypes.WaitHumanReq{
+		TaskID: rec.TaskID, Generation: 1, DecisionID: "dec-1",
+	}, testNow())
+	require.Equal(t, WaitHumanAccepted, verdict, "%+v", resp)
+	assert.Equal(t, model.TaskStatusWaitingHuman, rec.Status)
+	assert.Equal(t, "dec-1", rec.PendingDecisionID)
+	assert.Empty(t, rec.LeaseID)
+	assert.Empty(t, rec.LeaseKey)
+	require.Len(t, st.PendingReleases, 1, "a held lease must become a durable PendingRelease")
+
+	dup, dupResp := WaitHuman(&st, &tasktypes.WaitHumanReq{
+		TaskID: rec.TaskID, Generation: 1, DecisionID: "dec-1",
+	}, testNow())
+	assert.Equal(t, WaitHumanDuplicate, dup)
+	assert.True(t, dupResp.Accepted && dupResp.Duplicate)
+
+	other, _ := WaitHuman(&st, &tasktypes.WaitHumanReq{
+		TaskID: rec.TaskID, Generation: 1, DecisionID: "dec-other",
+	}, testNow())
+	assert.Equal(t, WaitHumanRejected, other)
+
+	_, wrong := SubmitDecision(&st, &tasktypes.SubmitDecisionReq{
+		TaskID: rec.TaskID, Generation: 1, DecisionID: "dec-other", Answer: []byte(`true`),
+	}, testNow())
+	assert.False(t, wrong.Accepted, "SubmitDecision must match the pending decision id")
+
+	accepted, acceptedResp := SubmitDecision(&st, &tasktypes.SubmitDecisionReq{
+		TaskID: rec.TaskID, Generation: 1, DecisionID: "dec-1", Answer: []byte(`true`),
+	}, testNow())
+	require.Equal(t, DecisionAccepted, accepted, "%+v", acceptedResp)
+	assert.Equal(t, model.TaskStatusDecisionAnswered, rec.Status)
+	assert.Equal(t, uint64(2), rec.Attempt, "answering must never auto-queue")
+
+	again, _ := WaitHuman(&st, &tasktypes.WaitHumanReq{
+		TaskID: rec.TaskID, Generation: 1, DecisionID: "dec-2",
+	}, testNow())
+	assert.Equal(t, WaitHumanRejected, again)
+}
+
+func TestWaitHumanRejectsTerminalAndPausedTasks(t *testing.T) {
+	st := NewState()
+	rec := seedActiveTask(t, &st, 1)
+	rec.Status = model.TaskStatusPaused
+	rec.LeaseID, rec.LeaseKey = "", ""
+	verdict, _ := WaitHuman(&st, &tasktypes.WaitHumanReq{TaskID: rec.TaskID, Generation: 1, DecisionID: "d"}, testNow())
+	assert.Equal(t, WaitHumanRejected, verdict)
+
+	rec.Status = model.TaskStatusSucceeded
+	verdict, _ = WaitHuman(&st, &tasktypes.WaitHumanReq{TaskID: rec.TaskID, Generation: 1, DecisionID: "d"}, testNow())
+	assert.Equal(t, WaitHumanRejected, verdict)
+
+	verdict, _ = WaitHuman(&st, &tasktypes.WaitHumanReq{TaskID: rec.TaskID, Generation: 1}, testNow())
+	assert.Equal(t, WaitHumanRejected, verdict)
+}
+
 func TestPauseConvergesToZeroLeaseOnlyAfterClosedClaims(t *testing.T) {
 	st := NewState()
 	seedActiveTask(t, &st, 1)

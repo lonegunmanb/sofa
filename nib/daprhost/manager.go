@@ -39,15 +39,16 @@ const (
 
 // Options configures a managed local Dapr runtime (scheduler + daprd).
 type Options struct {
-	StateDir              string // Required: persistent root directory
-	AppID                 string // Required: Dapr app ID (e.g. "sofa-dev" or "sofa-worker-<id>")
-	AppPort               int    // Local dapr/go-sdk callback port (127.0.0.1:<AppPort>)
-	AppAPIToken           string // Optional: auto-generated 32-byte random hex token when empty
-	DaprAPIToken          string // Optional: auto-generated 32-byte random hex token when empty
-	SchedulerBin          string // Optional explicit path to scheduler binary
-	DaprdBin              string // Optional explicit path to daprd binary
-	ExternalSchedulerAddr string // Optional external scheduler host:port; skips embedded scheduler launch when non-empty
-	NameResolutionDBPath  string // Optional SQLite DB path for nameresolution.sqlite across local daprd peers
+	StateDir              string        // Required: persistent root directory
+	AppID                 string        // Required: Dapr app ID (e.g. "sofa-dev" or "sofa-worker-<id>")
+	AppPort               int           // Local dapr/go-sdk callback port (127.0.0.1:<AppPort>)
+	AppAPIToken           string        // Optional: auto-generated 32-byte random hex token when empty
+	DaprAPIToken          string        // Optional: auto-generated 32-byte random hex token when empty
+	SchedulerBin          string        // Optional explicit path to scheduler binary
+	DaprdBin              string        // Optional explicit path to daprd binary
+	ExternalSchedulerAddr string        // Optional external scheduler host:port; skips embedded scheduler launch when non-empty
+	NameResolutionDBPath  string        // Optional SQLite DB path for nameresolution.sqlite across local daprd peers
+	PubSub                PubSubOptions // Optional cluster Pub/Sub component configuration
 }
 
 type managedProc struct {
@@ -71,6 +72,7 @@ type Manager struct {
 	daprdBin              string
 	externalSchedulerAddr string
 	nameResolutionDBPath  string
+	pubSub                PubSubOptions
 
 	started          bool
 	schedulerPort    int
@@ -113,6 +115,10 @@ func NewManager(opts Options) (*Manager, error) {
 	}
 
 	externalSched := strings.TrimSpace(opts.ExternalSchedulerAddr)
+	pubSub, err := opts.PubSub.normalized()
+	if err != nil {
+		return nil, err
+	}
 	var schedulerBin string
 	if externalSched == "" {
 		schedulerBin, err = resolveBinaryWithExecDir(opts.SchedulerBin, "scheduler", execDir, homeDir, exec.LookPath)
@@ -147,6 +153,7 @@ func NewManager(opts Options) (*Manager, error) {
 		daprdBin:              daprdBin,
 		externalSchedulerAddr: externalSched,
 		nameResolutionDBPath:  strings.TrimSpace(opts.NameResolutionDBPath),
+		pubSub:                pubSub,
 		httpProbeClient:       &http.Client{Timeout: 2 * time.Second},
 		readinessTimeout:      defaultReadinessTimeout,
 	}, nil
@@ -300,7 +307,7 @@ func (m *Manager) prepareComponents() (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	componentsDir, err := WriteComponents(m.stateDir, keyPath)
+	componentsDir, err := WriteComponentsWithOptions(m.stateDir, keyPath, ComponentsOptions{PubSub: m.pubSub})
 	if err != nil {
 		return "", "", err
 	}

@@ -51,6 +51,9 @@ type workerConfig struct {
 	memoryReserve     string
 	cpuReserve        string
 	metaFlags         []string
+	redisHost         string
+	redisPassword     string
+	redisTLS          bool
 	blob              blobFlags
 }
 
@@ -92,6 +95,9 @@ func newWorkerCommand() *cobra.Command {
 	cmd.Flags().StringVar(&cfg.memoryReserve, "memory-reserve", "", "memory reserved for the host")
 	cmd.Flags().StringVar(&cfg.cpuReserve, "cpu-reserve", "0", "cpu cores reserved for the host")
 	cmd.Flags().StringArrayVar(&cfg.metaFlags, "meta", nil, "node label key=value (repeatable)")
+	cmd.Flags().StringVar(&cfg.redisHost, "redis-host", envDefault("NIB_REDIS_HOST"), "Redis host:port for cluster pubsub.redis (env: NIB_REDIS_HOST; empty keeps pubsub.in-memory)")
+	cmd.Flags().StringVar(&cfg.redisPassword, "redis-password", envDefault("NIB_REDIS_PASSWORD"), "Redis password for cluster pubsub.redis (env: NIB_REDIS_PASSWORD)")
+	cmd.Flags().BoolVar(&cfg.redisTLS, "redis-tls", false, "enable TLS for cluster pubsub.redis")
 	bindBlobFlags(cmd, &cfg.blob)
 	return cmd
 }
@@ -258,6 +264,7 @@ func runManagedWorker(ctx context.Context, cmd *cobra.Command, cfg workerConfig,
 		DaprdBin:              cfg.daprdBin,
 		ExternalSchedulerAddr: cfg.externalScheduler,
 		NameResolutionDBPath:  prep.nameResolutionDB,
+		PubSub:                redisPubSubOptions(cfg.redisHost, cfg.redisPassword, cfg.redisTLS),
 	})
 	if err != nil {
 		return fmt.Errorf("create daprhost manager: %w", err)

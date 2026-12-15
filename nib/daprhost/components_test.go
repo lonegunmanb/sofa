@@ -397,3 +397,62 @@ func TestWriteNameResolutionConfig_AndManagerArgs(t *testing.T) {
 		assert.NotContains(t, a, "--config=")
 	}
 }
+
+func TestWriteComponentsWithOptions_RendersRedisPubSub(t *testing.T) {
+	t.Parallel()
+
+	stateDir := t.TempDir()
+	keyPath, err := EnsureMasterKey(stateDir)
+	require.NoError(t, err)
+
+	componentsDir, err := WriteComponentsWithOptions(stateDir, keyPath, ComponentsOptions{
+		PubSub: PubSubOptions{
+			RedisHost:     "redis.internal:6379",
+			RedisPassword: "s3cret",
+			EnableTLS:     true,
+		},
+	})
+	require.NoError(t, err)
+
+	raw, err := os.ReadFile(filepath.Join(componentsDir, "pubsub.yaml"))
+	require.NoError(t, err)
+	var comp testComponentManifest
+	require.NoError(t, yaml.Unmarshal(raw, &comp))
+	assert.Equal(t, PubSubComponentName, comp.Metadata.Name)
+	assert.Equal(t, PubSubTypeRedis, comp.Spec.Type)
+	assert.Equal(t, "v1", comp.Spec.Version)
+
+	metadata := make(map[string]string, len(comp.Spec.Metadata))
+	for _, item := range comp.Spec.Metadata {
+		metadata[item.Name] = item.Value
+	}
+	assert.Equal(t, "redis.internal:6379", metadata["redisHost"])
+	assert.Equal(t, "s3cret", metadata["redisPassword"])
+	assert.Equal(t, "true", metadata["enableTLS"])
+}
+
+func TestWriteComponentsWithOptions_RejectsInvalidPubSub(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		opts PubSubOptions
+	}{
+		{name: "redis without host", opts: PubSubOptions{Type: PubSubTypeRedis}},
+		{name: "in-memory with redis host", opts: PubSubOptions{Type: PubSubTypeInMemory, RedisHost: "redis:6379"}},
+		{name: "in-memory with password", opts: PubSubOptions{RedisPassword: "secret"}},
+		{name: "in-memory with tls", opts: PubSubOptions{EnableTLS: true}},
+		{name: "unsupported type", opts: PubSubOptions{Type: "pubsub.kafka", RedisHost: "kafka:9092"}},
+	}
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			stateDir := t.TempDir()
+			keyPath, err := EnsureMasterKey(stateDir)
+			require.NoError(t, err)
+			_, writeErr := WriteComponentsWithOptions(stateDir, keyPath, ComponentsOptions{PubSub: tt.opts})
+			require.Error(t, writeErr)
+		})
+	}
+}

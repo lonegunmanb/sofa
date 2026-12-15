@@ -1426,3 +1426,198 @@ func TestNewTurnLockedInvoker_HonorsContextCancellation(t *testing.T) {
 	impl := locked.(*turnLockedInvoker)
 	assert.Empty(t, impl.turns)
 }
+
+func TestDaprRelayBus_HandleOutboxEventDeduplicatesByDurableMessageIdentity(t *testing.T) {
+	t.Parallel()
+
+	invoker := &fakeInvoker{
+		handler: func(_ context.Context, _, _, method string, _ []byte) ([]byte, error) {
+			if method == "AckOutbox" {
+				return []byte(`{"cleared":true,"empty":true}`), nil
+			}
+			return []byte(`{"accepted":true}`), nil
+		},
+	}
+	bus, err := NewDaprRelayBus(nil, invoker)
+	require.NoError(t, err)
+	t.Cleanup(bus.Shutdown)
+
+	raw, err := json.Marshal(testOutboxEnvelope())
+	require.NoError(t, err)
+
+	for i := 0; i < 3; i++ {
+		retry, handleErr := bus.HandleOutboxEvent(context.Background(), &common.TopicEvent{
+			ID: fmt.Sprintf("evt-%d", i+1), RawData: raw,
+		})
+		require.NoError(t, handleErr)
+		assert.False(t, retry)
+	}
+	assert.Len(t, invoker.callsFor("OnNodeEvent"), 1, "the same durable message under new transport IDs must not re-invoke the target")
+	assert.Len(t, invoker.callsFor("AckOutbox"), 1, "duplicate deliveries must not settle twice")
+
+	distinct := testOutboxEnvelope()
+	distinct.MessageID = "msg-2"
+	distinctRaw, err := json.Marshal(distinct)
+	require.NoError(t, err)
+	retry, handleErr := bus.HandleOutboxEvent(context.Background(), &common.TopicEvent{ID: "evt-4", RawData: distinctRaw})
+	require.NoError(t, handleErr)
+	assert.False(t, retry)
+	assert.Len(t, invoker.callsFor("OnNodeEvent"), 2, "a distinct business message dispatches independently")
+
+	otherSender := testOutboxEnvelope()
+	otherSender.SenderActorID = "node-2"
+	otherRaw, err := json.Marshal(otherSender)
+	require.NoError(t, err)
+	_, handleErr = bus.HandleOutboxEvent(context.Background(), &common.TopicEvent{ID: "evt-5", RawData: otherRaw})
+	require.NoError(t, handleErr)
+	assert.Len(t, invoker.callsFor("OnNodeEvent"), 3, "durable identity includes the sender")
+}
+
+func TestDaprRelayBus_HandleOutboxEventFallsBackToMessageID(t *testing.T) {
+	t.Parallel()
+
+	invoker := &fakeInvoker{
+		handler: func(_ context.Context, _, _, method string, _ []byte) ([]byte, error) {
+			if method == "AckOutbox" {
+				return []byte(`{"cleared":true,"empty":true}`), nil
+			}
+			return []byte(`{"accepted":true}`), nil
+		},
+	}
+	bus, err := NewDaprRelayBus(nil, invoker)
+	require.NoError(t, err)
+	t.Cleanup(bus.Shutdown)
+
+	env := testOutboxEnvelope()
+	raw, err := json.Marshal(env)
+	require.NoError(t, err)
+	for i := 0; i < 2; i++ {
+		_, _ = bus.HandleOutboxEvent(context.Background(), &common.TopicEvent{RawData: raw})
+	}
+	assert.Len(t, invoker.callsFor("OnNodeEvent"), 1, "empty CloudEvent ID must fall back to MessageID")
+
+	env.MessageID = "msg-2"
+	raw, err = json.Marshal(env)
+	require.NoError(t, err)
+	_, _ = bus.HandleOutboxEvent(context.Background(), &common.TopicEvent{RawData: raw})
+	assert.Len(t, invoker.callsFor("OnNodeEvent"), 2)
+}
+
+func TestDaprRelayBus_InboxEvictsOldestAtCapacity(t *testing.T) {
+	t.Parallel()
+
+	invoker := &fakeInvoker{
+		handler: func(_ context.Context, _, _, method string, _ []byte) ([]byte, error) {
+			if method == "AckOutbox" {
+				return []byte(`{"cleared":true,"empty":true}`), nil
+			}
+			return []byte(`{"accepted":true}`), nil
+		},
+	}
+	bus, err := NewDaprRelayBus(nil, invoker)
+	require.NoError(t, err)
+	t.Cleanup(bus.Shutdown)
+	bus.outbox = newOutboxInbox(2)
+
+	send := func(msgID string) {
+		env := testOutboxEnvelope()
+		env.MessageID = msgID
+		raw, err := json.Marshal(env)
+		require.NoError(t, err)
+		_, _ = bus.HandleOutboxEvent(context.Background(), &common.TopicEvent{RawData: raw})
+	}
+	send("msg-a")
+	send("msg-b")
+	send("msg-a")
+	assert.Len(t, invoker.callsFor("OnNodeEvent"), 2)
+	send("msg-c")
+	send("msg-a")
+	assert.Len(t, invoker.callsFor("OnNodeEvent"), 4, "evicted messages must be accepted again")
+}
+
+func TestDaprRelayBus_HandleOutboxEventRetriesTransientTargetFailure(t *testing.T) {
+	t.Parallel()
+
+	var targetCalls atomic.Int32
+	invoker := &fakeInvoker{
+		handler: func(_ context.Context, _, _, method string, _ []byte) ([]byte, error) {
+			if method == "AckOutbox" {
+				return []byte(`{"cleared":true,"empty":true}`), nil
+			}
+			if targetCalls.Add(1) == 1 {
+				return nil, errors.New("temporary target failure")
+			}
+			return []byte(`{"accepted":true}`), nil
+		},
+	}
+	bus, err := NewDaprRelayBus(nil, invoker)
+	require.NoError(t, err)
+	t.Cleanup(bus.Shutdown)
+
+	raw, err := json.Marshal(testOutboxEnvelope())
+	require.NoError(t, err)
+	for i := 0; i < 3; i++ {
+		_, handleErr := bus.HandleOutboxEvent(context.Background(), &common.TopicEvent{RawData: raw})
+		require.NoError(t, handleErr)
+	}
+	assert.Equal(t, int32(2), targetCalls.Load(), "a transient target failure must allow redelivery to retry")
+	assert.Len(t, invoker.callsFor("AckOutbox"), 1, "the accepted retry must settle the sender")
+}
+
+func TestDaprRelayBus_HandleOutboxEventRetriesLostAckWithoutRedispatch(t *testing.T) {
+	t.Parallel()
+
+	var ackCalls atomic.Int32
+	invoker := &fakeInvoker{
+		handler: func(_ context.Context, _, _, method string, _ []byte) ([]byte, error) {
+			if method == "AckOutbox" {
+				if ackCalls.Add(1) == 1 {
+					return nil, errors.New("ack transport lost")
+				}
+				return []byte(`{"cleared":true,"empty":true}`), nil
+			}
+			return []byte(`{"accepted":true}`), nil
+		},
+	}
+	bus, err := NewDaprRelayBus(nil, invoker)
+	require.NoError(t, err)
+	t.Cleanup(bus.Shutdown)
+
+	raw, err := json.Marshal(testOutboxEnvelope())
+	require.NoError(t, err)
+	for i := 0; i < 3; i++ {
+		_, handleErr := bus.HandleOutboxEvent(context.Background(), &common.TopicEvent{
+			ID: fmt.Sprintf("evt-%d", i+1), RawData: raw,
+		})
+		require.NoError(t, handleErr)
+	}
+	assert.Len(t, invoker.callsFor("OnNodeEvent"), 1, "an accepted target must not run again after a lost ACK")
+	assert.Equal(t, int32(2), ackCalls.Load(), "settlement must retry until AckOutbox succeeds")
+}
+
+func TestDaprRelayBus_HandleWakeEventDeduplicatesByCloudEventID(t *testing.T) {
+	t.Parallel()
+
+	invoker := &fakeInvoker{}
+	bus, err := NewDaprRelayBus(nil, invoker)
+	require.NoError(t, err)
+	t.Cleanup(bus.Shutdown)
+
+	raw, err := json.Marshal(testWakeEnvelope("RunActor", "run-1"))
+	require.NoError(t, err)
+	event := &common.TopicEvent{ID: "wake-evt-1", RawData: raw}
+	_, _ = bus.HandleWakeEvent(context.Background(), event)
+	_, _ = bus.HandleWakeEvent(context.Background(), event)
+	assert.Len(t, invoker.callsFor("Reconcile"), 1)
+
+	_, _ = bus.HandleWakeEvent(context.Background(), &common.TopicEvent{ID: "wake-evt-2", RawData: raw})
+	assert.Len(t, invoker.callsFor("Reconcile"), 2)
+}
+
+func TestDeliveryInbox_EmptyKeyNeverDeduplicates(t *testing.T) {
+	t.Parallel()
+
+	inbox := newDeliveryInbox(2)
+	assert.True(t, inbox.markSeen(""))
+	assert.True(t, inbox.markSeen(""))
+}

@@ -125,6 +125,10 @@ func (s *Server) handlePauseTask(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if snap != nil && snap.Status == clientTaskStatusDecisionAnswered {
+		writeAPIError(w, http.StatusConflict, "CONTROL_REJECTED", "answered task cannot pause; resume or cancel instead")
+		return
+	}
 	resp, err := s.cfg.Tasks.PauseTask(r.Context(), &req)
 	if err != nil {
 		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
@@ -163,7 +167,8 @@ func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
 	if req.Generation == 0 {
 		req.Generation = snap.Generation
 	}
-	if snap.Status == clientTaskStatusDecisionAnswered && (req.DecisionID == "" || req.DecisionID != snap.PendingDecisionID) {
+	if (snap.Status == clientTaskStatusDecisionAnswered || snap.PendingDecisionID != "") &&
+		(req.DecisionID == "" || req.DecisionID != snap.PendingDecisionID) {
 		writeAPIError(w, http.StatusConflict, "DECISION_ID_MISMATCH", "decision_id must match the pending decision answer")
 		return
 	}
@@ -491,10 +496,108 @@ func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
 		return
 	}
+	items = filterDecisions(items, parseDecisionFilter(r))
 	if items == nil {
 		items = []client.Decision{}
 	}
 	writeJSON(w, http.StatusOK, client.ListDecisionsResponse{Decisions: items})
+}
+
+func (s *Server) handleCreateDecision(w http.ResponseWriter, r *http.Request) {
+	store := s.cfg.Decisions
+	if store == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "DECISION_STORE_UNAVAILABLE", "decision store is not configured")
+		return
+	}
+	var req client.CreateDecisionRequest
+	if !decodeJSONBody(w, r, &req, maxJSONBodyBytes) {
+		return
+	}
+	req.ID = strings.TrimSpace(req.ID)
+	req.TaskID = strings.TrimSpace(req.TaskID)
+	req.Prompt = strings.TrimSpace(req.Prompt)
+	if req.ID == "" {
+		req.ID = newDecisionID()
+	}
+	if _, exists, err := store.Get(r.Context(), req.ID); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
+		return
+	} else if exists {
+		writeAPIError(w, http.StatusConflict, "DECISION_ALREADY_EXISTS", "decision already exists")
+		return
+	}
+	if req.TaskID == "" {
+		if err := req.OwnerRef.Validate(); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "INVALID_OWNER", err.Error())
+			return
+		}
+	} else if !s.parkLinkedTask(w, r, &req) {
+		return
+	}
+	decision := client.Decision{
+		ID: req.ID, OwnerRef: req.OwnerRef, TaskID: req.TaskID, Generation: req.Generation,
+		Status: DecisionStatusPending, Prompt: req.Prompt, CreatedAt: s.now(),
+	}
+	if err := store.Save(r.Context(), decision); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
+		return
+	}
+	s.publishTaskEvent("decision_created", map[string]any{
+		"decision_id": decision.ID,
+		"owner_ref":   decision.OwnerRef,
+		"task_id":     decision.TaskID,
+		"generation":  decision.Generation,
+	})
+	writeJSON(w, http.StatusOK, decision)
+}
+
+func (s *Server) parkLinkedTask(w http.ResponseWriter, r *http.Request, req *client.CreateDecisionRequest) bool {
+	if !s.requireTaskClient(w) {
+		return false
+	}
+	if err := s.fillLinkedDecisionMetadata(r.Context(), req); err != nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+		return false
+	}
+	resp, err := s.cfg.Tasks.WaitHuman(r.Context(), &task.WaitHumanReq{
+		TaskID: req.TaskID, Generation: req.Generation, DecisionID: req.ID,
+	})
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+		return false
+	}
+	if resp == nil || !resp.Accepted {
+		writeAPIError(w, http.StatusConflict, "DECISION_REJECTED", reasonOrDefault(reasonOfWait(resp), "task cannot wait for a human decision"))
+		return false
+	}
+	return true
+}
+
+func (s *Server) fillLinkedDecisionMetadata(ctx context.Context, req *client.CreateDecisionRequest) error {
+	if req.Generation != 0 && req.OwnerRef.Validate() == nil {
+		return nil
+	}
+	snap, err := s.cfg.Tasks.GetTask(ctx, &task.GetTaskReq{TaskID: req.TaskID, Generation: req.Generation})
+	if err != nil {
+		return err
+	}
+	if snap == nil || !snap.Found {
+		return nil
+	}
+	if req.Generation == 0 {
+		req.Generation = snap.Generation
+	}
+	if req.OwnerRef.Validate() != nil {
+		req.OwnerRef = snap.Spec.Owner
+	}
+	return nil
+}
+
+func reasonOfWait(resp *task.WaitHumanResp) string {
+	if resp == nil {
+		return ""
+	}
+	return resp.Reason
 }
 
 func (s *Server) handleAnswerDecision(w http.ResponseWriter, r *http.Request) {
@@ -521,6 +624,12 @@ func (s *Server) handleAnswerDecision(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
 		return
 	}
+	if exists {
+		if conflictErr := validateAnswerConflict(existing, req); conflictErr != nil {
+			writeAPIError(w, http.StatusConflict, "DECISION_CONFLICT", conflictErr.Error())
+			return
+		}
+	}
 	if exists && existing.Status == DecisionStatusAnswered {
 		if decisionsEqualAnswer(existing.Answer, req.Answer) {
 			writeJSON(w, http.StatusOK, client.AnswerDecisionResponse{Accepted: true, Decision: existing})
@@ -538,6 +647,7 @@ func (s *Server) handleAnswerDecision(w http.ResponseWriter, r *http.Request) {
 	}
 	s.publishTaskEvent("decision_answered", map[string]any{
 		"decision_id": decisionID,
+		"owner_ref":   saved.OwnerRef,
 		"task_id":     saved.TaskID,
 		"generation":  saved.Generation,
 	})
@@ -603,10 +713,14 @@ func persistDecisionAnswer(
 		saved = client.Decision{ID: decisionID, CreatedAt: now}
 	}
 	saved.ID = decisionID
-	saved.TaskID = firstNonEmpty(req.TaskID, existing.TaskID)
-	saved.Generation = req.Generation
-	if saved.Generation == 0 && exists {
-		saved.Generation = existing.Generation
+	if req.OwnerRef != nil && saved.OwnerRef.Validate() != nil {
+		saved.OwnerRef = *req.OwnerRef
+	}
+	if saved.TaskID == "" {
+		saved.TaskID = strings.TrimSpace(req.TaskID)
+	}
+	if saved.Generation == 0 {
+		saved.Generation = req.Generation
 	}
 	saved.Status = DecisionStatusAnswered
 	saved.Answer = append(json.RawMessage(nil), req.Answer...)

@@ -17,6 +17,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/server"
 	"github.com/lonegunmanb/sofa/nib/worker"
 )
@@ -98,6 +99,7 @@ type fakeTaskClient struct {
 	cancelFn   func(context.Context, *task.CancelTaskReq) (*task.CancelTaskResp, error)
 	ackFn      func(context.Context, *task.AckTaskTerminalReq) (*task.AckTaskTerminalResp, error)
 	decisionFn func(context.Context, *task.SubmitDecisionReq) (*task.SubmitDecisionResp, error)
+	waitFn     func(context.Context, *task.WaitHumanReq) (*task.WaitHumanResp, error)
 	bindFn     func(context.Context, *task.BindLeaseReq) (*task.BindLeaseResp, error)
 
 	submits   []task.SubmitTaskReq
@@ -107,6 +109,7 @@ type fakeTaskClient struct {
 	cancels   []task.CancelTaskReq
 	acks      []task.AckTaskTerminalReq
 	decisions []task.SubmitDecisionReq
+	waits     []task.WaitHumanReq
 	binds     []task.BindLeaseReq
 }
 
@@ -190,6 +193,17 @@ func (f *fakeTaskClient) SubmitDecision(ctx context.Context, req *task.SubmitDec
 		return fn(ctx, req)
 	}
 	return &task.SubmitDecisionResp{Accepted: true}, nil
+}
+
+func (f *fakeTaskClient) WaitHuman(ctx context.Context, req *task.WaitHumanReq) (*task.WaitHumanResp, error) {
+	f.mu.Lock()
+	f.waits = append(f.waits, *req)
+	fn := f.waitFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
+	return &task.WaitHumanResp{Accepted: true, Status: model.TaskStatusWaitingHuman}, nil
 }
 
 func (f *fakeTaskClient) BindLease(ctx context.Context, req *task.BindLeaseReq) (*task.BindLeaseResp, error) {

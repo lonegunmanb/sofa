@@ -2,7 +2,9 @@ package task
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -14,8 +16,13 @@ import (
 	taskdomain "github.com/lonegunmanb/sofa/nib/actor/task/domain"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
+	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 )
+
+// TerminalNotifier observes one committed terminal receipt outside the turn
+// lock. It must not fail the committed turn.
+type TerminalNotifier func(receipt tasktypes.TerminalReceipt, owner model.OwnerRef)
 
 // Options configures the generated TaskActor boundaries.
 type Options struct {
@@ -25,6 +32,7 @@ type Options struct {
 	Pinner            tasktypes.ArtifactPinner
 	Releaser          tasktypes.ClaimReleaser
 	RelayPublisher    relay.Publisher
+	TerminalNotifier  TerminalNotifier
 	HasDaprClient     bool
 	Fallback          actorrt.FallbackHandler
 	BaseContext       func() context.Context
@@ -42,6 +50,14 @@ type taskDeps struct {
 	baseContext       func() context.Context
 	clientProvider    func() daprclient.Client
 	releasing         atomic.Bool
+	terminalNotifier  TerminalNotifier
+	mirroring         atomic.Bool
+	mirrorMu          sync.Mutex
+	lastPinnedKey     string
+	lastNotifiedKey   string
+	lastReleasedKey   string
+	pendingPin        tasktypes.ArtifactPin
+	hasPendingPin     bool
 }
 
 var _ actor.ReminderCallee = (*TaskActor)(nil)
@@ -70,6 +86,7 @@ func NewTaskActor(opts Options) *TaskActor {
 		clock:             clock,
 		baseContext:       opts.BaseContext,
 		clientProvider:    opts.ClientProvider,
+		terminalNotifier:  opts.TerminalNotifier,
 	}
 	logic := NewTaskLogicWithClock(clock)
 	logic.deps = deps
@@ -85,6 +102,7 @@ func NewTaskActor(opts Options) *TaskActor {
 		HasDaprClient:     opts.HasDaprClient || opts.ClientProvider != nil,
 		Fallback:          opts.Fallback,
 		BeforeSave:        deps.beforeSave,
+		AfterSaveError:    deps.afterSaveError,
 		KeepReminder:      deps.keepReminder,
 		AfterCommit:       deps.afterCommit,
 	})
@@ -149,13 +167,98 @@ func (a *TaskActor) ensureRetryReminder(ctx context.Context) {
 }
 
 func (d *taskDeps) beforeSave(ctx context.Context, env *actorrt.PersistedEnvelope[TaskCtrl, TaskDomain]) error {
+	d.clearPendingPin()
 	if err := d.materializeOutbox(env); err != nil {
+		return err
+	}
+	if err := d.ensureTerminalPin(ctx, env); err != nil {
 		return err
 	}
 	if !d.needsRetry(*env) {
 		return nil
 	}
 	return d.registerRetry(ctx)
+}
+
+func (d *taskDeps) ensureTerminalPin(
+	ctx context.Context,
+	env *actorrt.PersistedEnvelope[TaskCtrl, TaskDomain],
+) error {
+	dom := env.Domain
+	if d.pinner == nil || dom.Terminal == nil || dom.Terminal.AckedAt != nil || dom.Task == nil {
+		return nil
+	}
+	pin := dom.Task.ArtifactPin
+	if pin.Holder == "" {
+		return nil
+	}
+	newTerminal, err := d.isNewTerminal(ctx)
+	if err != nil {
+		return err
+	}
+	key := terminalPinKey(pin)
+	if !d.markOnce(&d.lastPinnedKey, key) {
+		return nil
+	}
+	if err := d.pinner.PinArtifacts(ctx, pin); err != nil {
+		d.clearMarker(&d.lastPinnedKey, key)
+		return fmt.Errorf("task actor: pin terminal artifacts: %w", err)
+	}
+	if newTerminal {
+		d.setPendingPin(pin)
+	}
+	return nil
+}
+
+func (d *taskDeps) isNewTerminal(ctx context.Context) (bool, error) {
+	if d.actor == nil {
+		return true, nil
+	}
+	prev, err := actorrt.LoadEnvelope[TaskCtrl, TaskDomain](ctx, d.actor.GetStateManager())
+	if err != nil {
+		return false, fmt.Errorf("task actor: load previous envelope: %w", err)
+	}
+	return !hasUnackedTerminal(prev.Domain), nil
+}
+
+func hasUnackedTerminal(dom TaskDomain) bool {
+	return dom.Terminal != nil && dom.Terminal.AckedAt == nil && dom.Task != nil && dom.Task.ArtifactPin.Holder != ""
+}
+
+func (d *taskDeps) afterSaveError(
+	ctx context.Context,
+	_ *actorrt.PersistedEnvelope[TaskCtrl, TaskDomain],
+	_ error,
+) {
+	d.mirrorMu.Lock()
+	hasPending := d.hasPendingPin
+	pin := d.pendingPin
+	d.pendingPin = tasktypes.ArtifactPin{}
+	d.hasPendingPin = false
+	d.mirrorMu.Unlock()
+	if !hasPending || d.pinner == nil || pin.Holder == "" {
+		return
+	}
+	_ = d.pinner.UnpinArtifacts(ctx, pin.Holder)
+	d.clearMarker(&d.lastPinnedKey, terminalPinKey(pin))
+}
+
+func terminalPinKey(pin tasktypes.ArtifactPin) string {
+	return fmt.Sprintf("%s|%d", pin.Holder, pin.Generation)
+}
+
+func (d *taskDeps) setPendingPin(pin tasktypes.ArtifactPin) {
+	d.mirrorMu.Lock()
+	defer d.mirrorMu.Unlock()
+	d.pendingPin = pin
+	d.hasPendingPin = true
+}
+
+func (d *taskDeps) clearPendingPin() {
+	d.mirrorMu.Lock()
+	defer d.mirrorMu.Unlock()
+	d.pendingPin = tasktypes.ArtifactPin{}
+	d.hasPendingPin = false
 }
 
 func (d *taskDeps) keepReminder(_ TaskCtrl, dom TaskDomain) bool {
@@ -200,13 +303,15 @@ func (d *taskDeps) unregisterRetry(ctx context.Context) {
 // the retry reminder re-drives it on the next turn. The atomic guard makes a
 // nested post-commit call from the same actor a no-op.
 func (d *taskDeps) afterCommit(ctx context.Context) {
-	if d == nil || d.actor == nil || d.releaser == nil {
+	if d == nil || d.actor == nil || d.actor.ID() == "" {
 		return
 	}
-	if d.actor.ID() == "" {
-		return
-	}
-	if !d.releasing.CompareAndSwap(false, true) {
+	d.processPendingReleases(ctx)
+	d.syncTerminalSideEffects(ctx)
+}
+
+func (d *taskDeps) processPendingReleases(ctx context.Context) {
+	if d.releaser == nil || !d.releasing.CompareAndSwap(false, true) {
 		return
 	}
 	defer d.releasing.Store(false)
@@ -218,6 +323,93 @@ func (d *taskDeps) afterCommit(ctx context.Context) {
 			continue
 		}
 		d.actor.applyClosedRelease(ctx, work)
+	}
+}
+
+func (d *taskDeps) syncTerminalSideEffects(ctx context.Context) {
+	if d.pinner == nil && d.terminalNotifier == nil {
+		return
+	}
+	if !d.mirroring.CompareAndSwap(false, true) {
+		return
+	}
+	defer d.mirroring.Store(false)
+	env, err := d.actor.loadEnvelopeOutsideTurn(ctx)
+	if err != nil || env.Domain.Terminal == nil {
+		return
+	}
+	receipt := *env.Domain.Terminal
+	d.mirrorTerminalPin(ctx, env, receipt)
+	d.notifyTerminal(receipt, env.Domain.Task)
+	d.releaseAdoptedPin(ctx, receipt)
+}
+
+func (d *taskDeps) mirrorTerminalPin(
+	ctx context.Context,
+	env actorrt.PersistedEnvelope[TaskCtrl, TaskDomain],
+	receipt tasktypes.TerminalReceipt,
+) {
+	if d.pinner == nil || receipt.AckedAt != nil || env.Domain.Task == nil {
+		return
+	}
+	pin := env.Domain.Task.ArtifactPin
+	if pin.Holder == "" {
+		return
+	}
+	key := terminalPinKey(pin)
+	if !d.markOnce(&d.lastPinnedKey, key) {
+		return
+	}
+	if err := d.pinner.PinArtifacts(ctx, pin); err != nil {
+		d.clearMarker(&d.lastPinnedKey, key)
+		return
+	}
+}
+
+func (d *taskDeps) notifyTerminal(receipt tasktypes.TerminalReceipt, task *taskdomain.TaskRecord) {
+	if d.terminalNotifier == nil {
+		return
+	}
+	key := fmt.Sprintf("%s|%d|%s|%s",
+		receipt.TaskID, receipt.Generation, receipt.Status, receipt.FinishedAt.UTC().Format(time.RFC3339Nano))
+	if !d.markOnce(&d.lastNotifiedKey, key) {
+		return
+	}
+	var owner model.OwnerRef
+	if task != nil {
+		owner = task.Spec.Owner
+	}
+	d.terminalNotifier(receipt, owner)
+}
+
+func (d *taskDeps) releaseAdoptedPin(ctx context.Context, receipt tasktypes.TerminalReceipt) {
+	if d.pinner == nil || receipt.AckedAt == nil {
+		return
+	}
+	holder := tasktypes.TerminalPinHolder(receipt.TaskID)
+	if !d.markOnce(&d.lastReleasedKey, holder) {
+		return
+	}
+	if err := d.pinner.UnpinArtifacts(ctx, holder); err != nil {
+		d.clearMarker(&d.lastReleasedKey, holder)
+	}
+}
+
+func (d *taskDeps) markOnce(slot *string, key string) bool {
+	d.mirrorMu.Lock()
+	defer d.mirrorMu.Unlock()
+	if *slot == key {
+		return false
+	}
+	*slot = key
+	return true
+}
+
+func (d *taskDeps) clearMarker(slot *string, key string) {
+	d.mirrorMu.Lock()
+	defer d.mirrorMu.Unlock()
+	if *slot == key {
+		*slot = ""
 	}
 }
 
@@ -310,6 +502,62 @@ func (a *TaskActor) ReminderCall(reminderName string, raw []byte, _, _ string) {
 	_, _ = a.DispatchReminder(a.baseContext(), reminderName, payload)
 }
 
+// WaitHuman parks the task into WAITING_HUMAN bound to DecisionID. It is
+// hand-written because the generated contract predates the generic Decision
+// Center, and it reuses the same turn lock, atomic save and outbox flush as
+// every generated turn so reminder invariants stay intact.
+func (a *TaskActor) WaitHuman(ctx context.Context, req *tasktypes.WaitHumanReq) (*tasktypes.WaitHumanResp, error) {
+	if req == nil {
+		return nil, errors.New("TaskActor: WaitHuman request is nil")
+	}
+	a.turnMu.Lock()
+	sm := a.GetStateManager()
+	env, err := a.loadEnvelope(ctx)
+	if err != nil {
+		a.turnMu.Unlock()
+		return nil, err
+	}
+	dom, cloneErr := actorrt.CloneDomain(env.Domain)
+	if cloneErr != nil {
+		a.turnMu.Unlock()
+		return nil, cloneErr
+	}
+	now := time.Now().UTC()
+	if deps := a.deps(); deps != nil {
+		now = deps.clock()
+	}
+	verdict, resp := taskdomain.WaitHuman(&dom, req, now)
+	if verdict != taskdomain.WaitHumanAccepted && verdict != taskdomain.WaitHumanDuplicate {
+		a.turnMu.Unlock()
+		return resp, nil
+	}
+	nextCtrl := projectWaitHumanCtrl(env.Control, dom)
+	if err := a.saveEnvelope(ctx, sm, nextCtrl, dom, env.Outbox, env.NextOutboxSeq); err != nil {
+		a.turnMu.Unlock()
+		return nil, err
+	}
+	a.turnMu.Unlock()
+	if err := a.flushOutbox(ctx, sm); err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+func projectWaitHumanCtrl(prev TaskCtrl, dom TaskDomain) TaskCtrl {
+	ctrl := cloneTaskCtrl(prev)
+	if dom.Task == nil {
+		return ctrl
+	}
+	ctrl.Status = string(dom.Task.Status)
+	ctrl.DecisionID = "d1"
+	ctrl.LeaseHeld = false
+	ctrl.RequeueAfterRelease = false
+	if len(dom.PendingReleases) > 0 && !actorrt.SetHas(ctrl.PendingReleases, "l1") {
+		ctrl.PendingReleases = actorrt.SetInsert(ctrl.PendingReleases, "l1")
+	}
+	return ctrl
+}
+
 // materializeOutbox converts staged domain events into the durable outbox of
 // the same atomic save. It enforces the cap before any row becomes visible.
 func (d *taskDeps) materializeOutbox(env *actorrt.PersistedEnvelope[TaskCtrl, TaskDomain]) error {
@@ -354,7 +602,7 @@ func (a *TaskActor) MirrorTerminalPin(ctx context.Context) error {
 	if deps == nil || deps.pinner == nil {
 		return nil
 	}
-	env, err := a.rt.LoadEnvelope(ctx, a.GetStateManager())
+	env, err := a.loadEnvelopeOutsideTurn(ctx)
 	if err != nil {
 		return err
 	}
@@ -371,4 +619,10 @@ func (a *TaskActor) ReleaseTerminalPin(ctx context.Context, holder string) error
 		return nil
 	}
 	return deps.pinner.UnpinArtifacts(ctx, holder)
+}
+
+func (a *TaskActor) loadEnvelopeOutsideTurn(ctx context.Context) (actorrt.PersistedEnvelope[TaskCtrl, TaskDomain], error) {
+	a.turnMu.Lock()
+	defer a.turnMu.Unlock()
+	return a.loadEnvelope(ctx)
 }

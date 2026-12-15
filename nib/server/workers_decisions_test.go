@@ -14,6 +14,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/client"
+	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/server"
 )
 
@@ -254,4 +255,174 @@ func TestDecisionAnswerLinkedTaskRejectionAndError(t *testing.T) {
 		client.AnswerDecisionRequest{Answer: json.RawMessage(`true`)}, nil)
 	require.Equal(t, http.StatusBadGateway, rec.Code)
 	assert.Equal(t, "TASK_SERVICE_ERROR", decodeResponse[map[string]string](t, rec)["code"])
+}
+
+func TestDecisionCreateTasklessHumanTrapAndFilter(t *testing.T) {
+	now := time.Date(2026, 4, 3, 8, 0, 0, 0, time.UTC)
+	store := server.NewMemoryDecisionStore(fixedClock(now))
+	tasks := &fakeTaskClient{}
+	srv := newTestServer(t, server.Config{Decisions: store, Tasks: tasks, Clock: fixedClock(now)})
+	h := srv.PublicHandler()
+	owner := model.OwnerRef{Namespace: "sofa", Kind: "sofa.run", ID: "run-1", SubID: "node-1"}
+
+	rec := doJSONRequest(t, h, http.MethodPost, "/api/v1/decisions", testAPIToken,
+		client.CreateDecisionRequest{OwnerRef: owner, Prompt: "approve?"}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	created := decodeResponse[client.Decision](t, rec)
+	assert.NotEmpty(t, created.ID)
+	assert.Equal(t, owner, created.OwnerRef)
+	assert.Equal(t, server.DecisionStatusPending, created.Status)
+	assert.Equal(t, "approve?", created.Prompt)
+	assert.Empty(t, created.TaskID)
+	assert.Equal(t, now, created.CreatedAt)
+	assert.Empty(t, tasks.waits)
+	assert.Empty(t, tasks.gets)
+	assert.Empty(t, tasks.decisions)
+	assert.Empty(t, tasks.resumes)
+	assert.Empty(t, tasks.submits)
+
+	otherOwner := model.OwnerRef{Namespace: "sofa", Kind: "sofa.merge", ID: "run-2"}
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/decisions", testAPIToken,
+		client.CreateDecisionRequest{ID: "dec-fixed", OwnerRef: otherOwner}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	rec = doJSONRequest(t, h, http.MethodGet,
+		"/api/v1/decisions?owner_namespace=sofa&owner_kind=sofa.run&owner_id=run-1&owner_sub_id=node-1&status=pending",
+		testAPIToken, nil, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	filtered := decodeResponse[client.ListDecisionsResponse](t, rec)
+	require.Len(t, filtered.Decisions, 1)
+	assert.Equal(t, created.ID, filtered.Decisions[0].ID)
+
+	rec = doJSONRequest(t, h, http.MethodGet, "/api/v1/decisions?task_id=missing", testAPIToken, nil, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	empty := decodeResponse[client.ListDecisionsResponse](t, rec)
+	require.NotNil(t, empty.Decisions)
+	assert.Empty(t, empty.Decisions)
+
+	answer := json.RawMessage(`{"approved":true}`)
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/decisions/"+created.ID+"/answer", testAPIToken,
+		client.AnswerDecisionRequest{Answer: answer, OwnerRef: &owner}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	answered := decodeResponse[client.AnswerDecisionResponse](t, rec)
+	assert.True(t, answered.Accepted)
+	assert.Equal(t, server.DecisionStatusAnswered, answered.Decision.Status)
+	assert.Equal(t, owner, answered.Decision.OwnerRef)
+	assert.Empty(t, tasks.decisions, "a taskless Human Trap must never call TaskActor")
+	assert.Empty(t, tasks.resumes)
+
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/decisions/"+created.ID+"/answer", testAPIToken,
+		client.AnswerDecisionRequest{Answer: answer, OwnerRef: &owner}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	rec = doJSONRequest(t, h, http.MethodGet, "/api/v1/decisions?status=ANSWERED", testAPIToken, nil, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	answeredList := decodeResponse[client.ListDecisionsResponse](t, rec)
+	require.Len(t, answeredList.Decisions, 1)
+	assert.Equal(t, created.ID, answeredList.Decisions[0].ID)
+}
+
+func TestDecisionCreateLinkedTaskParksViaWaitHumanOnly(t *testing.T) {
+	now := time.Date(2026, 4, 4, 8, 0, 0, 0, time.UTC)
+	store := server.NewMemoryDecisionStore(fixedClock(now))
+	tasks := &fakeTaskClient{}
+	srv := newTestServer(t, server.Config{Decisions: store, Tasks: tasks, Clock: fixedClock(now)})
+	h := srv.PublicHandler()
+	owner := model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-1", SubID: "node-1"}
+
+	rec := doJSONRequest(t, h, http.MethodPost, "/api/v1/decisions", testAPIToken,
+		client.CreateDecisionRequest{
+			OwnerRef: owner, TaskID: "task-1", Generation: 3, Prompt: "choose",
+		}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	created := decodeResponse[client.Decision](t, rec)
+	require.Len(t, tasks.waits, 1)
+	assert.Equal(t, "task-1", tasks.waits[0].TaskID)
+	assert.Equal(t, uint64(3), tasks.waits[0].Generation)
+	assert.Equal(t, created.ID, tasks.waits[0].DecisionID)
+	assert.Empty(t, tasks.gets, "complete identity skips the metadata snapshot")
+	assert.Empty(t, tasks.decisions)
+	assert.Empty(t, tasks.resumes)
+	assert.Empty(t, tasks.submits)
+
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/decisions/"+created.ID+"/answer", testAPIToken,
+		client.AnswerDecisionRequest{Answer: json.RawMessage(`"plan-a"`)}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, tasks.decisions, 1)
+	assert.Equal(t, "task-1", tasks.decisions[0].TaskID)
+	assert.Equal(t, uint64(3), tasks.decisions[0].Generation)
+	assert.Equal(t, created.ID, tasks.decisions[0].DecisionID)
+	assert.Empty(t, tasks.resumes, "answering must never resume or requeue a task")
+	assert.Empty(t, tasks.submits)
+
+	tasks.waitFn = func(context.Context, *task.WaitHumanReq) (*task.WaitHumanResp, error) {
+		return &task.WaitHumanResp{Accepted: false, Reason: "already waiting"}, nil
+	}
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/decisions", testAPIToken,
+		client.CreateDecisionRequest{OwnerRef: owner, TaskID: "task-1", Generation: 3}, nil)
+	require.Equal(t, http.StatusConflict, rec.Code)
+	assert.Equal(t, "DECISION_REJECTED", decodeResponse[map[string]string](t, rec)["code"])
+}
+
+func TestDecisionCreateLinkedTaskDerivesOwnerAndGeneration(t *testing.T) {
+	owner := model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-9", SubID: "node-9"}
+	tasks := &fakeTaskClient{}
+	tasks.getFn = func(context.Context, *task.GetTaskReq) (*task.GetTaskResp, error) {
+		return &task.GetTaskResp{Found: true, Generation: 5, Spec: model.TaskSpec{Owner: owner}}, nil
+	}
+	srv := newTestServer(t, server.Config{Tasks: tasks})
+	rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, "/api/v1/decisions", testAPIToken,
+		client.CreateDecisionRequest{TaskID: "task-9"}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	created := decodeResponse[client.Decision](t, rec)
+	assert.Equal(t, owner, created.OwnerRef)
+	assert.Equal(t, uint64(5), created.Generation)
+	require.Len(t, tasks.gets, 1)
+	require.Len(t, tasks.waits, 1)
+	assert.Equal(t, uint64(5), tasks.waits[0].Generation)
+}
+
+func TestDecisionCreateAndAnswerConflicts(t *testing.T) {
+	now := time.Date(2026, 4, 5, 8, 0, 0, 0, time.UTC)
+	owner := model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-1", SubID: "node-1"}
+	otherOwner := model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-2"}
+	store := server.NewMemoryDecisionStore(fixedClock(now))
+	store.Put(client.Decision{
+		ID: "dec-dup", OwnerRef: owner, Status: server.DecisionStatusPending,
+	})
+	store.Put(client.Decision{
+		ID: "dec-linked", OwnerRef: owner, TaskID: "task-1", Generation: 2,
+		Status: server.DecisionStatusPending,
+	})
+	tasks := &fakeTaskClient{}
+	srv := newTestServer(t, server.Config{Decisions: store, Tasks: tasks})
+	h := srv.PublicHandler()
+
+	rec := doJSONRequest(t, h, http.MethodPost, "/api/v1/decisions", testAPIToken,
+		client.CreateDecisionRequest{Prompt: "missing owner"}, nil)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, "INVALID_OWNER", decodeResponse[map[string]string](t, rec)["code"])
+
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/decisions", testAPIToken,
+		client.CreateDecisionRequest{ID: "dec-dup", OwnerRef: owner}, nil)
+	require.Equal(t, http.StatusConflict, rec.Code)
+	assert.Equal(t, "DECISION_ALREADY_EXISTS", decodeResponse[map[string]string](t, rec)["code"])
+
+	conflicts := []client.AnswerDecisionRequest{
+		{Answer: json.RawMessage(`true`), OwnerRef: &otherOwner},
+		{Answer: json.RawMessage(`true`), TaskID: "task-2"},
+		{Answer: json.RawMessage(`true`), Generation: 3},
+	}
+	for _, req := range conflicts {
+		rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/decisions/dec-linked/answer", testAPIToken, req, nil)
+		require.Equal(t, http.StatusConflict, rec.Code)
+		assert.Equal(t, "DECISION_CONFLICT", decodeResponse[map[string]string](t, rec)["code"])
+	}
+	assert.Empty(t, tasks.decisions)
+
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/decisions/dec-linked/answer", testAPIToken,
+		client.AnswerDecisionRequest{Answer: json.RawMessage(`true`), OwnerRef: &owner, TaskID: "task-1", Generation: 2}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, tasks.decisions, 1)
+	assert.Empty(t, tasks.resumes)
 }

@@ -345,6 +345,54 @@ func TestResumeDecisionAnsweredTwoKeyFence(t *testing.T) {
 	assert.Equal(t, uint64(2), tasks.resumes[1].Generation)
 }
 
+func TestPauseAnsweredTaskRejectedAndPausedDecisionFenceEnforced(t *testing.T) {
+	tasks := &fakeTaskClient{}
+	tasks.getFn = func(context.Context, *task.GetTaskReq) (*task.GetTaskResp, error) {
+		return &task.GetTaskResp{
+			Found:             true,
+			Generation:        2,
+			ControlVersion:    5,
+			Status:            model.TaskStatusDecisionAnswered,
+			PendingDecisionID: "dec-7",
+		}, nil
+	}
+	srv := newTestServer(t, server.Config{Tasks: tasks})
+	h := srv.PublicHandler()
+
+	rec := doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/t1/pause", testAPIToken,
+		map[string]any{"control_version": 6}, nil)
+	require.Equal(t, http.StatusConflict, rec.Code)
+	assert.Equal(t, "CONTROL_REJECTED", decodeResponse[map[string]string](t, rec)["code"])
+	require.Empty(t, tasks.pauses)
+
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/t1/resume", testAPIToken,
+		map[string]any{"control_version": 6}, nil)
+	require.Equal(t, http.StatusConflict, rec.Code)
+	assert.Equal(t, "DECISION_ID_MISMATCH", decodeResponse[map[string]string](t, rec)["code"])
+	require.Empty(t, tasks.resumes)
+
+	tasks.getFn = func(context.Context, *task.GetTaskReq) (*task.GetTaskResp, error) {
+		return &task.GetTaskResp{
+			Found:             true,
+			Generation:        2,
+			ControlVersion:    5,
+			Status:            model.TaskStatusPaused,
+			PendingDecisionID: "dec-7",
+		}, nil
+	}
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/t1/resume", testAPIToken,
+		map[string]any{"decision_id": "wrong", "control_version": 6}, nil)
+	require.Equal(t, http.StatusConflict, rec.Code)
+	assert.Equal(t, "DECISION_ID_MISMATCH", decodeResponse[map[string]string](t, rec)["code"])
+	require.Empty(t, tasks.resumes)
+
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/t1/resume", testAPIToken,
+		map[string]any{"decision_id": "dec-7", "control_version": 6}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, tasks.resumes, 1)
+	assert.Equal(t, "dec-7", tasks.resumes[0].DecisionID)
+}
+
 func TestResumePausedTaskAndMissingTask(t *testing.T) {
 	tasks := &fakeTaskClient{}
 	tasks.getFn = func(_ context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {

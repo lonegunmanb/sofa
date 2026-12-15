@@ -14,6 +14,7 @@ import (
 	"github.com/dapr/go-sdk/service/common"
 	"github.com/spf13/cobra"
 
+	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	"github.com/lonegunmanb/sofa/nib/sched"
@@ -37,6 +38,9 @@ type serverConfig struct {
 	blobSigningKey     string
 	blobPresignTTL     time.Duration
 	schedulerAlg       string
+	redisHost          string
+	redisPassword      string
+	redisTLS           bool
 	dev                bool
 	blob               blobFlags
 }
@@ -76,6 +80,9 @@ func newServerCommand() *cobra.Command {
 	cmd.Flags().StringVar(&cfg.blobSigningKey, "blob-signing-key", envDefault("NIB_BLOB_SIGNING_KEY"), "local blob capability signing key (env: NIB_BLOB_SIGNING_KEY)")
 	cmd.Flags().DurationVar(&cfg.blobPresignTTL, "blob-presign-ttl", blob.DefaultPresignTTL, "default blob presign TTL")
 	cmd.Flags().StringVar(&cfg.schedulerAlg, "scheduler-alg", "", "wontonsched placement strategy override")
+	cmd.Flags().StringVar(&cfg.redisHost, "redis-host", envDefault("NIB_REDIS_HOST"), "Redis host:port for cluster pubsub.redis (env: NIB_REDIS_HOST; empty keeps pubsub.in-memory)")
+	cmd.Flags().StringVar(&cfg.redisPassword, "redis-password", envDefault("NIB_REDIS_PASSWORD"), "Redis password for cluster pubsub.redis (env: NIB_REDIS_PASSWORD)")
+	cmd.Flags().BoolVar(&cfg.redisTLS, "redis-tls", false, "enable TLS for cluster pubsub.redis")
 	cmd.Flags().BoolVar(&cfg.dev, "dev", false, "allow tokenless loopback development mode")
 	bindBlobFlags(cmd, &cfg.blob)
 	return cmd
@@ -106,6 +113,14 @@ func runServerCommand(ctx context.Context, cmd *cobra.Command, cfg serverConfig)
 	return runManagedServer(ctx, cmd, cfg, base)
 }
 
+func redisPubSubOptions(host, password string, tls bool) daprhost.PubSubOptions {
+	return daprhost.PubSubOptions{
+		RedisHost:     strings.TrimSpace(host),
+		RedisPassword: strings.TrimSpace(password),
+		EnableTLS:     tls,
+	}
+}
+
 func runManagedServer(ctx context.Context, cmd *cobra.Command, cfg serverConfig, base serverBase) error {
 	internalAddr, err := ensureConcreteAddr(cfg.internalListen)
 	if err != nil {
@@ -125,6 +140,7 @@ func runManagedServer(ctx context.Context, cmd *cobra.Command, cfg serverConfig,
 		DaprdBin:              cfg.daprdBin,
 		ExternalSchedulerAddr: cfg.externalScheduler,
 		NameResolutionDBPath:  base.nameResolutionDB,
+		PubSub:                redisPubSubOptions(cfg.redisHost, cfg.redisPassword, cfg.redisTLS),
 	})
 	if err != nil {
 		return fmt.Errorf("create daprhost manager: %w", err)
@@ -196,6 +212,10 @@ func runExternalServer(ctx context.Context, cmd *cobra.Command, cfg serverConfig
 }
 
 func newServerBundle(cfg serverConfig, base serverBase, provider server.DaprClientProvider) (*server.Server, *server.Dispatcher, error) {
+	pinStore, err := artifact.NewFilePinStore(filepath.Join(base.stateDir, "artifact-pins.json"))
+	if err != nil {
+		return nil, nil, fmt.Errorf("initialize artifact pin store: %w", err)
+	}
 	dispatcher := &server.Dispatcher{Interval: cfg.dispatcherInterval, Clock: base.clock}
 	srv, err := server.New(server.Config{
 		PublicAddr:     cfg.listen,
@@ -211,7 +231,11 @@ func newServerBundle(cfg serverConfig, base serverBase, provider server.DaprClie
 		BlobSigningKey: base.blobSigningKey,
 		BlobPresignTTL: cfg.blobPresignTTL,
 		Clock:          base.clock,
-		ActorHost:      &server.ActorHostConfig{ClientProvider: provider, SchedulerAlg: sched.ScoringStrategy(cfg.schedulerAlg)},
+		ActorHost: &server.ActorHostConfig{
+			ClientProvider: provider,
+			SchedulerAlg:   sched.ScoringStrategy(cfg.schedulerAlg),
+			PinStore:       pinStore,
+		},
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("create nib server: %w", err)

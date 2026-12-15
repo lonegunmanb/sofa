@@ -162,6 +162,18 @@ func (c DaprTaskClient) SubmitDecision(ctx context.Context, req *task.SubmitDeci
 	return &resp, nil
 }
 
+// WaitHuman implements TaskClient.
+func (c DaprTaskClient) WaitHuman(ctx context.Context, req *task.WaitHumanReq) (*task.WaitHumanResp, error) {
+	if req == nil {
+		return nil, errors.New("nib server: WaitHuman request is nil")
+	}
+	var resp task.WaitHumanResp
+	if err := c.invoke(ctx, req.TaskID, "WaitHuman", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // BindLease implements TaskClient.
 func (c DaprTaskClient) BindLease(ctx context.Context, req *task.BindLeaseReq) (*task.BindLeaseResp, error) {
 	if req == nil {
