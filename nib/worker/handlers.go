@@ -108,6 +108,7 @@ func (w *TaskWorker) handleAbortTask(wr http.ResponseWriter, r *http.Request) {
 	}
 	found := w.controlActive(req, func(act *activeTask) {
 		act.aborted = true
+		act.revokeProxy()
 		act.cancel()
 	})
 	writeJSON(wr, http.StatusOK, ControlTaskResp{Accepted: true, Found: found, ProcessID: w.ProcessID()})
@@ -124,6 +125,7 @@ func (w *TaskWorker) handlePauseTask(wr http.ResponseWriter, r *http.Request) {
 	}
 	found := w.controlActive(req, func(act *activeTask) {
 		act.paused = true
+		act.revokeProxy()
 		act.pauseOnce.Do(func() { close(act.pauseCh) })
 	})
 	writeJSON(wr, http.StatusOK, ControlTaskResp{Accepted: true, Found: found, ProcessID: w.ProcessID()})
@@ -138,7 +140,14 @@ func (w *TaskWorker) reserveTask(ctx context.Context, req StartTaskReq) (string,
 	if err != nil {
 		return "", false, err
 	}
-	return w.commitReservation(req, key, resolved)
+	key, duplicate, err = w.commitReservation(req, key, resolved)
+	if err != nil || duplicate {
+		return key, duplicate, err
+	}
+	if err := w.attachLLMProxy(ctx, key, req); err != nil {
+		return "", false, err
+	}
+	return key, false, nil
 }
 
 func (w *TaskWorker) precheckReservation(req StartTaskReq) (string, bool, error) {

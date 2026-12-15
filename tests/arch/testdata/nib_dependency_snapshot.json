@@ -148,6 +148,7 @@
     },
     "github.com/lonegunmanb/sofa/nib/harness/runtime": {
       "imports": [
+        "github.com/lonegunmanb/sofa/nib/llmproxy",
         "github.com/lonegunmanb/sofa/nib/mcp",
         "github.com/lonegunmanb/sofa/nib/sandbox/runtime",
         "github.com/lonegunmanb/sofa/pkg/harnessplugin",
@@ -156,6 +157,12 @@
     },
     "github.com/lonegunmanb/sofa/nib/harness/spec": {
       "imports": []
+    },
+    "github.com/lonegunmanb/sofa/nib/llmproxy": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/worker/secrets"
+      ]
     },
     "github.com/lonegunmanb/sofa/nib/mcp": {
       "imports": []
@@ -247,6 +254,7 @@
         "github.com/lonegunmanb/sofa/nib/actor/registry",
         "github.com/lonegunmanb/sofa/nib/actor/task",
         "github.com/lonegunmanb/sofa/nib/blob",
+        "github.com/lonegunmanb/sofa/nib/llmproxy",
         "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/protocol",
         "github.com/lonegunmanb/sofa/nib/sched",

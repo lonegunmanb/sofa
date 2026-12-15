@@ -50,6 +50,10 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 	if opts.Clock == nil {
 		opts.Clock = func() time.Time { return time.Now().UTC() }
 	}
+	llmProxy, err := newLLMProxyManager(opts.SecretResolver, opts.LLMProxy)
+	if err != nil {
+		return nil, err
+	}
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	return &TaskWorker{
 		opts:      opts,
@@ -63,6 +67,7 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 		runCtx:    runCtx,
 		cancelRun: cancelRun,
 		stopCh:    make(chan struct{}),
+		llmProxy:  llmProxy,
 	}, nil
 }
 
@@ -161,10 +166,12 @@ func (w *TaskWorker) Start(ctx context.Context) error {
 		case <-ctx.Done():
 			timer.Stop()
 			w.stopActive(false)
+			w.closeLLMProxy()
 			return nil
 		case <-w.stopCh:
 			timer.Stop()
 			w.stopActive(false)
+			w.closeLLMProxy()
 			return nil
 		case <-timer.C:
 			if err := w.heartbeatOnce(ctx); err != nil {
@@ -180,6 +187,7 @@ func (w *TaskWorker) Stop() {
 		w.cancelRun()
 		close(w.stopCh)
 		w.stopActive(true)
+		w.closeLLMProxy()
 	})
 }
 
@@ -227,6 +235,7 @@ func (w *TaskWorker) selfFence(ctx context.Context, authoritativeTaints []string
 func (w *TaskWorker) fenceActiveLocked() {
 	for _, act := range w.active {
 		act.fenced = true
+		act.revokeProxy()
 		act.cancel()
 	}
 }
@@ -238,6 +247,7 @@ func (w *TaskWorker) stopActive(markAborted bool) {
 		if markAborted {
 			act.aborted = true
 		}
+		act.revokeProxy()
 		act.cancel()
 	}
 }

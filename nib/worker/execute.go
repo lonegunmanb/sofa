@@ -11,6 +11,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/llmproxy"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
@@ -20,6 +21,7 @@ import (
 func (w *TaskWorker) runTask(act *activeTask) {
 	defer w.removeActive(act)
 	defer act.clearSecrets()
+	defer act.closeProxy()
 	rt := newTaskRuntime(w, act)
 	defer rt.finalizeEvents()
 	outcome, execErr := w.executors.Execute(act.ctx, act.assign, rt)
@@ -126,6 +128,7 @@ type taskRuntime struct {
 	cp      *taskCheckpointStore
 	secrets *secrets.ResolvedSecrets
 	events  *scrubbingEventSink
+	proxy   *llmproxy.Attempt
 }
 
 func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
@@ -135,6 +138,7 @@ func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
 		pauseCh: act.pauseCh,
 		secrets: act.secrets,
 		events:  newScrubbingEventSink(w.opts.EventSink, act.secrets),
+		proxy:   act.proxy,
 	}
 	rt.cp = &taskCheckpointStore{
 		worker:  w,
@@ -145,8 +149,15 @@ func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
 	return rt
 }
 
-func (r *taskRuntime) Sandboxes() executor.SandboxManager    { return nil }
-func (r *taskRuntime) LLMProxy() executor.LLMProxyManager    { return nil }
+func (r *taskRuntime) Sandboxes() executor.SandboxManager { return nil }
+
+func (r *taskRuntime) LLMProxy() executor.LLMProxyManager {
+	if r.proxy == nil {
+		return nil
+	}
+	return r.proxy
+}
+
 func (r *taskRuntime) Sessions() executor.SessionManager     { return nil }
 func (r *taskRuntime) Decisions() executor.DecisionClient    { return nil }
 func (r *taskRuntime) PauseRequested() <-chan struct{}       { return r.pauseCh }

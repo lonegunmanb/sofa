@@ -13,6 +13,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/llmproxy"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
@@ -78,6 +79,7 @@ type Options struct {
 	Tasks              TaskClient
 	BlobStore          blob.Store
 	SecretResolver     secrets.SecretResolver
+	LLMProxy           *LLMProxyOptions
 	EventSink          executor.EventSink
 	Clock              func() time.Time
 	OnProcessIDChanged func(oldID, newID string)
@@ -134,6 +136,7 @@ type activeTask struct {
 	aborted   bool
 	fenced    bool
 	secrets   *secrets.ResolvedSecrets
+	proxy     *llmproxy.Attempt
 }
 
 func (a *activeTask) clearSecrets() {
@@ -157,4 +160,5 @@ type TaskWorker struct {
 	cancelRun context.CancelFunc
 	stopCh    chan struct{}
 	stopOnce  sync.Once
+	llmProxy  *llmproxy.Manager
 }

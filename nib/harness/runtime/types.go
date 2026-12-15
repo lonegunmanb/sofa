@@ -64,17 +64,20 @@ type SessionConfig struct {
 	PermissionMode        string
 	Provider              *ProviderConfig
 	HarnessEnv            map[string]string
-	HarnessOptionsJSON    []byte
-	HostTools             []HostToolSpec
-	AvailableTools        ToolFilter
-	ExcludedTools         ToolFilter
-	SkillDirectories      []string
-	Skills                []string
-	DisabledSkills        []string
-	MCPServers            []MCPServerConfig
-	PreToolUseHook        PreToolUseHook
-	PostToolUseHook       PostToolUseHook
-	ToolHandlers          map[string]ToolHandler
+	// LLMProxy, when non-nil, rewrites the provider and HarnessEnv so the plugin
+	// talks only to the host UDS gateway with the ephemeral virtual token.
+	LLMProxy           *LLMProxyEndpoint
+	HarnessOptionsJSON []byte
+	HostTools          []HostToolSpec
+	AvailableTools     ToolFilter
+	ExcludedTools      ToolFilter
+	SkillDirectories   []string
+	Skills             []string
+	DisabledSkills     []string
+	MCPServers         []MCPServerConfig
+	PreToolUseHook     PreToolUseHook
+	PostToolUseHook    PostToolUseHook
+	ToolHandlers       map[string]ToolHandler
 }
 
 // ProviderConfig carries orthogonal model provider settings and materialized auth secrets.
