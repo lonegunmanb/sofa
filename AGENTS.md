@@ -54,6 +54,10 @@ This repository implements **sofa (SOftware FActory)** (`github.com/lonegunmanb/
   - **Tier 2 — Real-Dependency Integration Tests (`//go:build integration`)**: Exercises thin adapter boundaries against real local Git bare/working repositories, Podman (or configured container runtime), filesystem mounts, and Dapr sidecar/Actor runtime. Do not mock CLI stdout/stderr for Git or container runtimes when testing adapters.
 - **Formal TLA+ / TLC Verification Cache (`scripts/verify-tla.sh` & `sofa-spec-gen --verify`)**:
   - **NEVER pass `--force` or set `SOFA_TLA_FORCE=1` by default** when running `bash scripts/verify-tla.sh` or `go run ./cmd/sofa-spec-gen --verify`. Always rely on `verification/tla/generated/proofs.lock.json` fingerprint caching so unchanged large models (such as the ~1.16M-state `Publication` model, which takes ~22 minutes per pass) are skipped automatically while any modified/affected model is verified by real TLC. Use `--force` / `SOFA_TLA_FORCE=1` ONLY when explicitly requested or when intentionally re-proving an unchanged model after a toolchain upgrade.
+- **Context-Budget Discipline During Exploration (Anti-Compaction-Loop Rule)**:
+  - **Prefer `go doc <pkg>.<Symbol>` or `gopls`** for inspecting Go types, interfaces, and function signatures (compact ~10-line output) instead of dumping hundreds of lines with `sed`/`grep` into context.
+  - **Read incrementally per task**: only read the 1–2 files directly needed for the task you are currently implementing; do NOT read 5+ modules into context upfront before writing any code.
+  - **Persist findings early**: write confirmed interfaces, file paths, and design decisions into `specs/<slice>/{spec,plan,research}.md` early so context compaction never forces re-exploring the codebase from scratch.
 
 ## 5. Tech Stack & Codebase Conventions
 
