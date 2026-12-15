@@ -45,12 +45,16 @@ export function formatLogPrefix(epoch: number, role?: string, round?: number, ki
   return `[e${epoch}${SEP}${role}${roundSuffix}${SEP}${kind}]`
 }
 
+function sessionKeyOf(ev: LogEvent): string {
+  return `${ev.epoch}|${ev.session_role ?? ''}|${ev.session_id ?? ''}`
+}
+
 function streamKeyOf(ev: LogEvent, kind: string): string {
-  return `${ev.epoch}|${ev.session_role ?? ''}|${ev.session_id ?? ''}|${kind}|${ev.tool_call_id ?? ''}`
+  return `${sessionKeyOf(ev)}|${kind}|${ev.tool_call_id ?? ''}`
 }
 
 function familyKeyOf(ev: LogEvent, family: 'message' | 'reasoning'): string {
-  return `${ev.epoch}|${ev.session_role ?? ''}|${ev.session_id ?? ''}|${family}`
+  return `${sessionKeyOf(ev)}|${family}`
 }
 
 function isBlankHousekeeping(kind: string, text: string): boolean {
@@ -65,6 +69,7 @@ interface OpenLine {
   line: LogLine
   index: number
   chunks: string[]
+  sessionKey: string
 }
 
 interface FamilyBuffer {
@@ -79,7 +84,6 @@ interface StreamState {
   open: Map<string, OpenLine>
   buffers: Map<string, FamilyBuffer>
   lastSnapshot: Map<string, string>
-  lastStreamKey: string | null
   /** Records that received chunks since the last flush; each is materialized once per push. */
   dirty: Set<OpenLine>
 }
@@ -91,8 +95,19 @@ function initialState(): StreamState {
     open: new Map(),
     buffers: new Map(),
     lastSnapshot: new Map(),
-    lastStreamKey: null,
     dirty: new Set()
+  }
+}
+
+function closeOpenForSession(
+  state: StreamState,
+  sessionKey: string,
+  exceptStreamKey?: string
+): void {
+  for (const [key, rec] of state.open) {
+    if (rec.sessionKey === sessionKey && key !== exceptStreamKey) {
+      state.open.delete(key)
+    }
   }
 }
 
@@ -122,6 +137,7 @@ function pushLine(
   ev: LogEvent,
   kind: string,
   streamKey: string,
+  sessionKey: string,
   text: string
 ): OpenLine {
   const role = ev.session_role || undefined
@@ -137,7 +153,7 @@ function pushLine(
     toolName: ev.tool_name
   }
   state.lines.push(line)
-  return { line, index: state.lines.length - 1, chunks: [text] }
+  return { line, index: state.lines.length - 1, chunks: [text], sessionKey }
 }
 
 // Snapshot rows are line-buffered exactly like deltas: the leading segment may extend the still
@@ -146,6 +162,7 @@ function emitSnapshotText(
   state: StreamState,
   ev: LogEvent,
   kind: string,
+  sessionKey: string,
   text: string,
   appendTarget: OpenLine | null
 ): void {
@@ -158,7 +175,7 @@ function emitSnapshotText(
       appendChunk(state, appendTarget, part)
       continue
     }
-    pushLine(state, ev, kind, streamKey, part)
+    pushLine(state, ev, kind, streamKey, sessionKey, part)
   }
 }
 
@@ -166,12 +183,14 @@ function processEvent(state: StreamState, ev: LogEvent): void {
   const kind = ev.kind || 'log'
   const text = ev.text ?? ev.error ?? ''
   const family = FAMILY_BY_KIND[kind]
+  const sessionKey = sessionKeyOf(ev)
 
   if (DELTA_KINDS.has(kind)) {
     const streamKey = streamKeyOf(ev, kind)
-    // Only directly contiguous chunks may coalesce: a different stream key always closes the run.
-    if (state.lastStreamKey !== streamKey) state.open.clear()
-    state.lastStreamKey = streamKey
+    // Close any other open stream belonging to this same session so intra-session transitions
+    // never reopen closed lines, while concurrent sessions (e.g. duo_review expert1/expert2)
+    // each keep their own open delta line.
+    closeOpenForSession(state, sessionKey, streamKey)
     if (!text) return
 
     let lastLine: OpenLine | null = null
@@ -185,7 +204,7 @@ function processEvent(state: StreamState, ev: LogEvent): void {
         appendChunk(state, current, part)
         lastLine = current
       } else {
-        const created = pushLine(state, ev, kind, streamKey, part)
+        const created = pushLine(state, ev, kind, streamKey, sessionKey, part)
         state.open.set(streamKey, created)
         lastLine = created
       }
@@ -207,10 +226,9 @@ function processEvent(state: StreamState, ev: LogEvent): void {
     // event or by a newline must never be reopened, which would reorder the rendered stream.
     const lineStillOpen =
       !!buffered && !!buffered.open && state.open.get(buffered.streamKey) === buffered.open
-    // Clear all open streams so an interleaved snapshot from another family/session can never
-    // leave a prior stream open and cause subsequent deltas to append out of chronological order.
-    state.open.clear()
-    state.lastStreamKey = null
+    // Close open streams for this session so an interleaved snapshot from another family within
+    // the same session cannot leave a prior stream open, while concurrent sessions keep theirs.
+    closeOpenForSession(state, sessionKey)
     // A snapshot always terminates its family, even when it carries no text: chunks on either
     // side of an empty snapshot must never merge into one paragraph.
     if (!text) return
@@ -226,27 +244,32 @@ function processEvent(state: StreamState, ev: LogEvent): void {
         state.lastSnapshot.set(fk, text)
         return
       }
-      emitSnapshotText(state, ev, kind, suffix, lineStillOpen ? buffered.open : null)
+      emitSnapshotText(state, ev, kind, sessionKey, suffix, lineStillOpen ? buffered.open : null)
       state.lastSnapshot.set(fk, text)
       return
     }
 
-    emitSnapshotText(state, ev, kind, text, null)
+    emitSnapshotText(state, ev, kind, sessionKey, text, null)
     state.lastSnapshot.set(fk, text)
     return
   }
 
   if (isBlankHousekeeping(kind, text)) return
-  // Any non-coalescable event closes open delta lines so later deltas start a fresh line.
-  state.open.clear()
-  state.lastStreamKey = null
+  // Any non-coalescable event closes open delta lines for its session (or all open lines when
+  // the event is an untagged epoch-level event with neither session_role nor session_id) so
+  // later deltas start a fresh line.
+  if (!ev.session_role && !ev.session_id) {
+    state.open.clear()
+  } else {
+    closeOpenForSession(state, sessionKey)
+  }
   const streamKey = streamKeyOf(ev, kind)
   if (!text) {
-    pushLine(state, ev, kind, streamKey, '')
+    pushLine(state, ev, kind, streamKey, sessionKey, '')
   } else {
     for (const part of text.split('\n')) {
       if (!part) continue
-      pushLine(state, ev, kind, streamKey, part)
+      pushLine(state, ev, kind, streamKey, sessionKey, part)
     }
   }
 }

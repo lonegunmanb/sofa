@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, shallowReactive, shallowRef, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowReactive, shallowRef, toRaw, watch } from 'vue'
 import {
   apiRequest,
   getNode,
@@ -194,10 +194,10 @@ function publishLogs() {
     logs.splice(0, publishedEngine - engineCount)
     publishedEngine = engineCount
   }
-  let i = Math.min(publishedEngine, engineCount) - 1
-  while (i >= 0 && logs[i] !== engine[i]) {
-    logs[i] = engine[i]
-    i -= 1
+  const shared = Math.min(publishedEngine, engineCount)
+  const rawLogs = toRaw(logs)
+  for (let i = 0; i < shared; i += 1) {
+    if (rawLogs[i] !== engine[i]) logs[i] = engine[i]
   }
   if (engineCount > publishedEngine) {
     const additions = engine.slice(publishedEngine)

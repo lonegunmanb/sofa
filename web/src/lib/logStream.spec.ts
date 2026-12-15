@@ -192,3 +192,95 @@ describe('buildLogLines backwards compatibility', () => {
     expect(first.map((l) => l.text)).toEqual(['ab', 'tool'])
   })
 })
+
+describe('concurrent duo_review sessions (Issue #86)', () => {
+  const e1 = (partial: Partial<LogEvent>): LogEvent =>
+    ev({
+      epoch: 2,
+      round: 2,
+      session_role: 'expert1',
+      session_id: 'sess-e1',
+      kind: 'assistant_message_delta',
+      ...partial
+    })
+
+  const e2 = (partial: Partial<LogEvent>): LogEvent =>
+    ev({
+      epoch: 2,
+      round: 2,
+      session_role: 'expert2',
+      session_id: 'sess-e2',
+      kind: 'assistant_message_delta',
+      ...partial
+    })
+
+  it('coalesces interleaved expert1 and expert2 deltas, snapshots, and session_idle without shattering', () => {
+    const events: LogEvent[] = [
+      e1({ text: 'Expert 1: ' }),
+      e2({ text: 'Expert 2: ' }),
+      e1({ text: 'code looks ' }),
+      e2({ text: 'found a race ' }),
+      e1({ text: 'clean.' }),
+      e1({ kind: 'assistant_message', text: 'Expert 1: code looks clean.' }),
+      e1({ kind: 'session_idle', text: '' }),
+      e2({ text: 'in merge.' }),
+      e2({ kind: 'assistant_message', text: 'Expert 2: found a race in merge. Please fix.' }),
+      e2({ kind: 'session_idle', text: '' })
+    ]
+
+    // Verify both one-shot buildLogLines and frame-by-frame incremental streaming.
+    const oneShot = buildLogLines(events)
+    const acc = createLogStreamAccumulator()
+    for (let i = 1; i <= events.length; i += 1) {
+      acc.push(events.slice(0, i))
+    }
+    const streamed = acc.lines()
+
+    for (const lines of [oneShot, streamed]) {
+      expect(lines.map((l) => ({ role: l.role, kind: l.kind, text: l.text }))).toEqual([
+        { role: 'expert1', kind: 'assistant_message_delta', text: 'Expert 1: code looks clean.' },
+        {
+          role: 'expert2',
+          kind: 'assistant_message_delta',
+          text: 'Expert 2: found a race in merge. Please fix.'
+        },
+        { role: 'expert1', kind: 'session_idle', text: '' },
+        { role: 'expert2', kind: 'session_idle', text: '' }
+      ])
+    }
+  })
+
+  it('closes only the same session open delta on tool_execution_start while keeping concurrent sessions open', () => {
+    const lines = buildLogLines([
+      e1({ text: 'Checking ' }),
+      e2({ text: 'Reviewing ' }),
+      e1({ kind: 'tool_execution_start', text: 'read_file', tool_name: 'read_file' }),
+      e1({ text: 'after tool' }),
+      e2({ text: 'diff' })
+    ])
+
+    expect(lines.map((l) => ({ role: l.role, kind: l.kind, text: l.text }))).toEqual([
+      { role: 'expert1', kind: 'assistant_message_delta', text: 'Checking ' },
+      { role: 'expert2', kind: 'assistant_message_delta', text: 'Reviewing diff' },
+      { role: 'expert1', kind: 'tool_execution_start', text: 'read_file' },
+      { role: 'expert1', kind: 'assistant_message_delta', text: 'after tool' }
+    ])
+  })
+
+  it('keeps concurrent open line indices consistent across maxLines truncation', () => {
+    const acc = createLogStreamAccumulator({ maxLines: 2 })
+    const batch1 = [e1({ text: 'e1-a' }), e2({ text: 'e2-1\ne2-2\ne2-3' })]
+    acc.push(batch1)
+    // Truncated to the last 2 lines: e1-a was evicted and orphaned; e2-3 remains open at index 1.
+    expect(acc.lines().map((l) => l.text)).toEqual(['e2-2', 'e2-3'])
+
+    const batch2 = [...batch1, e1({ text: 'e1-b' })]
+    acc.push(batch2)
+    // e1-b starts fresh at index 1; e2-3 shifts to index 0 and remains open.
+    expect(acc.lines().map((l) => l.text)).toEqual(['e2-3', 'e1-b'])
+
+    const batch3 = [...batch2, e2({ text: '-tail' })]
+    acc.push(batch3)
+    expect(acc.lines().map((l) => l.text)).toEqual(['e2-3-tail', 'e1-b'])
+  })
+})
