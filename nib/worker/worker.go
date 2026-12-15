@@ -11,6 +11,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 )
 
 // NewTaskWorker validates options and builds a worker with an empty active set.
@@ -23,6 +24,9 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 	}
 	if opts.Executors == nil {
 		opts.Executors = executor.NewBuiltinExecutor()
+	}
+	if opts.SecretResolver == nil {
+		opts.SecretResolver = secrets.NewHostResolver(secrets.HostResolverOptions{})
 	}
 	taints, err := model.NormalizeTaints(opts.Taints)
 	if err != nil {

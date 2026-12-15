@@ -250,7 +250,8 @@
         "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/protocol",
         "github.com/lonegunmanb/sofa/nib/sched",
-        "github.com/lonegunmanb/sofa/nib/worker/executor"
+        "github.com/lonegunmanb/sofa/nib/worker/executor",
+        "github.com/lonegunmanb/sofa/nib/worker/secrets"
       ]
     },
     "github.com/lonegunmanb/sofa/nib/worker/daemon": {
@@ -262,6 +263,12 @@
       "imports": [
         "github.com/lonegunmanb/sofa/nib/blob",
         "github.com/lonegunmanb/sofa/nib/model"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/worker/secrets": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/redact"
       ]
     }
   },

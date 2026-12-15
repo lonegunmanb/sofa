@@ -50,6 +50,10 @@ func (s *Server) handleSubmitTask(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &req, maxJSONBodyBytes) {
 		return
 	}
+	if err := validateTaskSecretRefs(req.Spec.SecretRefs); err != nil {
+		writeAPIError(w, http.StatusUnprocessableEntity, "INVALID_SECRET_REF", "task secret_refs are invalid")
+		return
+	}
 	resp, err := s.cfg.Tasks.SubmitTask(r.Context(), &req)
 	if err != nil {
 		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
@@ -95,6 +99,10 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if resp == nil || !resp.Found {
 		writeAPIError(w, http.StatusNotFound, "TASK_NOT_FOUND", "task not found")
+		return
+	}
+	if err := validateTaskSecretRefs(resp.Spec.SecretRefs); err != nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_STATE_INVALID", "task state contains invalid secret_refs")
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)

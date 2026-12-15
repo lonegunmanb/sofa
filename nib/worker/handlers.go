@@ -14,6 +14,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 )
 
 const maxControlBodyBytes = 4 << 20
@@ -78,7 +79,7 @@ func (w *TaskWorker) handleStartTask(wr http.ResponseWriter, r *http.Request) {
 	if req.TaskID == "" {
 		req.TaskID = req.Spec.TaskID
 	}
-	key, duplicate, err := w.reserveTask(req)
+	key, duplicate, err := w.reserveTask(r.Context(), req)
 	if err != nil {
 		writeReserveError(wr, err)
 		return
@@ -128,7 +129,19 @@ func (w *TaskWorker) handlePauseTask(wr http.ResponseWriter, r *http.Request) {
 	writeJSON(wr, http.StatusOK, ControlTaskResp{Accepted: true, Found: found, ProcessID: w.ProcessID()})
 }
 
-func (w *TaskWorker) reserveTask(req StartTaskReq) (string, bool, error) {
+func (w *TaskWorker) reserveTask(ctx context.Context, req StartTaskReq) (string, bool, error) {
+	key, duplicate, err := w.precheckReservation(req)
+	if err != nil || duplicate {
+		return key, duplicate, err
+	}
+	resolved, err := w.resolveSecrets(ctx, req)
+	if err != nil {
+		return "", false, err
+	}
+	return w.commitReservation(req, key, resolved)
+}
+
+func (w *TaskWorker) precheckReservation(req StartTaskReq) (string, bool, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if req.ProcessID != w.processID {
@@ -143,13 +156,50 @@ func (w *TaskWorker) reserveTask(req StartTaskReq) (string, bool, error) {
 	if _, ok := w.executors.Lookup(req.Spec.Executor); !ok {
 		return "", false, ErrUnsupportedExecutor
 	}
+	return activeKey(req.LeaseID, req.TaskID), false, nil
+}
+
+func (w *TaskWorker) resolveSecrets(ctx context.Context, req StartTaskReq) (*secrets.ResolvedSecrets, error) {
+	resolved, err := w.opts.SecretResolver.Resolve(ctx, req.Spec.Owner, req.Spec.SecretRefs)
+	if err == nil {
+		if resolved == nil {
+			return secrets.NewEmpty(), nil
+		}
+		return resolved, nil
+	}
+	var resolveErr *secrets.ResolveError
+	if errors.As(err, &resolveErr) {
+		return nil, resolveErr
+	}
+	return nil, &secrets.ResolveError{Code: secrets.CodeResolutionFailed, Reason: "secret resolution failed"}
+}
+
+func (w *TaskWorker) commitReservation(req StartTaskReq, key string, resolved *secrets.ResolvedSecrets) (string, bool, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if req.ProcessID != w.processID {
+		resolved.Clear()
+		return "", false, ErrStaleProcess
+	}
+	if w.findDuplicateLocked(req) {
+		resolved.Clear()
+		return key, true, nil
+	}
+	if len(w.active) >= w.opts.Capacity.MaxConcurrency {
+		resolved.Clear()
+		return "", false, ErrWorkerCapacity
+	}
+	if _, ok := w.executors.Lookup(req.Spec.Executor); !ok {
+		resolved.Clear()
+		return "", false, ErrUnsupportedExecutor
+	}
 	ctx, cancel := context.WithCancel(w.runCtx)
-	key := activeKey(req.LeaseID, req.TaskID)
 	w.active[key] = &activeTask{
 		ctx:     ctx,
 		assign:  assignedTaskFromReq(req, w.processID, w.appID),
 		cancel:  cancel,
 		pauseCh: make(chan struct{}),
+		secrets: resolved,
 	}
 	return key, false, nil
 }
@@ -226,6 +276,11 @@ func (w *TaskWorker) controlActive(req ControlTaskReq, apply func(*activeTask)) 
 }
 
 func writeReserveError(wr http.ResponseWriter, err error) {
+	var resolveErr *secrets.ResolveError
+	if errors.As(err, &resolveErr) {
+		writeResolveError(wr, resolveErr)
+		return
+	}
 	switch {
 	case errors.Is(err, ErrStaleProcess):
 		writeError(wr, http.StatusConflict, "STALE_PROCESS", "process_id does not match")
@@ -235,6 +290,21 @@ func writeReserveError(wr http.ResponseWriter, err error) {
 		writeError(wr, http.StatusUnprocessableEntity, "UNSUPPORTED_EXECUTOR", err.Error())
 	default:
 		writeError(wr, http.StatusInternalServerError, "INTERNAL", err.Error())
+	}
+}
+
+func writeResolveError(wr http.ResponseWriter, err *secrets.ResolveError) {
+	writeError(wr, secretErrorStatus(err.Code), string(err.Code), err.Error())
+}
+
+func secretErrorStatus(code secrets.ErrorCode) int {
+	switch code {
+	case secrets.CodeInvalidOwner, secrets.CodeOwnerUnauthorized, secrets.CodeScopeUnauthorized:
+		return http.StatusForbidden
+	case secrets.CodeInvalidRef, secrets.CodeSourceMissing, secrets.CodeSourceEmpty:
+		return http.StatusUnprocessableEntity
+	default:
+		return http.StatusInternalServerError
 	}
 }
 

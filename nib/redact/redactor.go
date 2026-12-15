@@ -21,8 +21,9 @@ const minSecretBytes = 4
 
 // Redactor applies a pre-computed set of patterns to strings.
 type Redactor struct {
-	replacer *strings.Replacer
-	patterns []string
+	replacer        *strings.Replacer
+	patterns        []string
+	patternsByFirst map[byte][]string
 	// maxPatternLen is the byte length of the longest registered pattern. It bounds how many
 	// trailing bytes a streaming caller must hold back before it can be sure no pattern is
 	// split across the boundary.
@@ -64,13 +65,18 @@ func newRedactorFromPatterns(patterns []string) *Redactor {
 	})
 
 	pairs := make([]string, 0, 2*len(patterns))
+	byFirst := make(map[byte][]string)
 	for _, pattern := range patterns {
 		pairs = append(pairs, pattern, Placeholder)
+		if pattern != "" {
+			byFirst[pattern[0]] = append(byFirst[pattern[0]], pattern)
+		}
 	}
 	return &Redactor{
-		replacer:      strings.NewReplacer(pairs...),
-		patterns:      patterns,
-		maxPatternLen: len(patterns[0]),
+		replacer:        strings.NewReplacer(pairs...),
+		patterns:        patterns,
+		patternsByFirst: byFirst,
+		maxPatternLen:   len(patterns[0]),
 	}
 }
 
@@ -160,6 +166,103 @@ func (r *Redactor) ScrubStreamChunk(raw []byte, maxHoldback int) (string, []byte
 		}
 	}
 	return leftScrubbed, append([]byte(nil), right...)
+}
+
+// ScrubStreamPrefix applies split-secret protection while emitting unrelated text immediately.
+// It returns the scrubbed prefix of raw that cannot begin a registered pattern and retains only a
+// trailing raw suffix that could still complete into one. The held suffix is bounded by
+// min(MaxPatternLen()-1, maxHoldback); patterns longer than the window fall back to
+// ScrubStreamChunk's fixed holdback.
+func (r *Redactor) ScrubStreamPrefix(raw []byte, maxHoldback int) (string, []byte) {
+	if len(raw) == 0 {
+		return "", raw
+	}
+	if r == nil || len(r.patterns) == 0 || maxHoldback <= 0 {
+		return r.Scrub(string(raw)), raw[len(raw):]
+	}
+	if r.maxPatternLen-1 > maxHoldback {
+		return r.ScrubStreamChunk(raw, maxHoldback)
+	}
+	cut := r.streamPrefixCut(string(raw))
+	return r.scrubStreamPrefix(raw, cut)
+}
+
+func (r *Redactor) streamPrefixCut(text string) int {
+	cut := 0
+	for cut < len(text) {
+		next := r.streamTokenNext(text, cut)
+		if next < 0 {
+			return cut
+		}
+		cut = next
+	}
+	return cut
+}
+
+// streamTokenNext returns the end of the longest pattern match starting at index, or -1 when the
+// remaining bytes are a prefix of a longer pattern and must be held for the next chunk.
+func (r *Redactor) streamTokenNext(text string, index int) int {
+	candidates := r.patternsByFirst[text[index]]
+	if len(candidates) == 0 {
+		return index + 1
+	}
+	remaining := text[index:]
+	for _, pattern := range candidates {
+		if len(pattern) > len(remaining) {
+			if strings.HasPrefix(pattern, remaining) {
+				return -1
+			}
+			continue
+		}
+		if strings.HasPrefix(remaining, pattern) {
+			return index + len(pattern)
+		}
+	}
+	return index + 1
+}
+
+func (r *Redactor) scrubStreamPrefix(raw []byte, cut int) (string, []byte) {
+	for steps := 0; steps < 3; steps++ {
+		if cut <= 0 {
+			return "", append([]byte(nil), raw...)
+		}
+		emitted := r.Scrub(string(raw[:cut]))
+		trim := invalidUTF8TailLen(emitted)
+		if trim == 0 {
+			return emitted, append([]byte(nil), raw[cut:]...)
+		}
+		if trim > cut {
+			trim = cut
+		}
+		cut -= trim
+	}
+	if cut <= 0 {
+		return "", append([]byte(nil), raw...)
+	}
+	return r.Scrub(string(raw[:cut])), append([]byte(nil), raw[cut:]...)
+}
+
+// invalidUTF8TailLen reports how many trailing bytes of s are an incomplete or orphaned UTF-8
+// sequence, bounded to a three-byte lookback so binary noise always makes forward progress.
+func invalidUTF8TailLen(s string) int {
+	n := len(s)
+	if n == 0 || s[n-1] < utf8.RuneSelf {
+		return 0
+	}
+	start := n - 1
+	for start > 0 && n-start <= 3 && s[start]&0xC0 == 0x80 {
+		start--
+	}
+	if s[start] < utf8.RuneSelf {
+		return n - 1 - start
+	}
+	if s[start]&0xC0 == 0x80 {
+		return min(3, n)
+	}
+	if utf8.FullRuneInString(s[start:]) {
+		return 0
+	}
+	return n - start
 }
 
 // utf8SafeCutBefore lowers limit until it no longer sits inside a multi-byte rune, so the emitted

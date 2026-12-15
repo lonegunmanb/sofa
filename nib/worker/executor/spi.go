@@ -18,6 +18,31 @@ type TaskExecutor interface {
 	Execute(ctx context.Context, task AssignedTask, rt Runtime) (Outcome, error)
 }
 
+// Secret scopes authorize the trusted host components that may consume a
+// resolved secret value. redact_only values are registered for redaction only
+// and are never returned by ValuesForScope.
+const (
+	SecretScopeLLMProxy      = model.SecretScopeLLMProxy
+	SecretScopeGitCredHelper = model.SecretScopeGitCredHelper
+	SecretScopeRedactOnly    = model.SecretScopeRedactOnly
+)
+
+// SecretAccess is the task-scoped in-memory secret capability granted to
+// trusted host components. Raw values never enter sandbox environments,
+// events, checkpoints, or persisted state.
+type SecretAccess interface {
+	ValuesForScope(scope string) map[string]string
+	Scrub(value string) string
+	ScrubStreamChunk(raw []byte) (string, []byte)
+}
+
+// SecretRuntime is optionally implemented by a trusted in-process Runtime.
+// The plugin-facing Runtime interface deliberately omits Secrets so external
+// executor processes never receive raw secret values.
+type SecretRuntime interface {
+	Secrets() SecretAccess
+}
+
 // SandboxManager is the opaque execution-sandbox capability handle exposed to
 // executors. Later stages define its concrete surface.
 type SandboxManager interface{}

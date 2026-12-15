@@ -16,6 +16,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 )
 
 var (
@@ -76,6 +77,8 @@ type Options struct {
 	Registry           RegistryClient
 	Tasks              TaskClient
 	BlobStore          blob.Store
+	SecretResolver     secrets.SecretResolver
+	EventSink          executor.EventSink
 	Clock              func() time.Time
 	OnProcessIDChanged func(oldID, newID string)
 }
@@ -130,6 +133,13 @@ type activeTask struct {
 	paused    bool
 	aborted   bool
 	fenced    bool
+	secrets   *secrets.ResolvedSecrets
+}
+
+func (a *activeTask) clearSecrets() {
+	if a != nil && a.secrets != nil {
+		a.secrets.Clear()
+	}
 }
 
 // TaskWorker is the standalone work executor process.

@@ -5,13 +5,26 @@
 package model
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
+)
+
+// SecretRef scopes authorize the only trusted host components permitted to
+// consume a resolved secret value. redact_only is never exposed as a value.
+const (
+	SecretScopeLLMProxy      = "llm_proxy"
+	SecretScopeGitCredHelper = "git_cred_helper"
+	SecretScopeRedactOnly    = "redact_only"
+
+	maxSecretRefFieldBytes = 128
+	minSecretSourceBytes   = 3
 )
 
 // OwnerRef identifies the upper control-plane object that owns a task.
@@ -45,18 +58,138 @@ type SecretRef struct {
 	Scope  string `json:"scope"`
 }
 
+// UnmarshalJSON rejects unknown fields so inline plaintext fields such as
+// value, plaintext, secret, or token can never be accepted on any entry path.
+func (s *SecretRef) UnmarshalJSON(data []byte) error {
+	type secretRefWire struct {
+		Name   string `json:"name"`
+		Source string `json:"source"`
+		Scope  string `json:"scope"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var wire secretRefWire
+	if err := decoder.Decode(&wire); err != nil {
+		return fmt.Errorf("secret ref: %w", err)
+	}
+	if err := ensureJSONDocumentEnd(decoder); err != nil {
+		return fmt.Errorf("secret ref: %w", err)
+	}
+	s.Name, s.Source, s.Scope = wire.Name, wire.Source, wire.Scope
+	return nil
+}
+
+func ensureJSONDocumentEnd(decoder *json.Decoder) error {
+	var extra any
+	err := decoder.Decode(&extra)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("unexpected trailing JSON")
+}
+
 // Validate checks that a secret reference can be resolved within a trusted host.
 func (s SecretRef) Validate() error {
-	if strings.TrimSpace(s.Name) == "" {
+	if err := validateSecretRefName(s.Name); err != nil {
+		return err
+	}
+	if err := validateSecretRefSource(s.Source); err != nil {
+		return err
+	}
+	return validateSecretRefScope(s.Scope)
+}
+
+func validateSecretRefName(name string) error {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
 		return fmt.Errorf("secret ref name is required")
 	}
-	if strings.TrimSpace(s.Source) == "" {
-		return fmt.Errorf("secret ref source is required")
+	if trimmed != name {
+		return fmt.Errorf("secret ref name must not contain surrounding whitespace")
 	}
-	if strings.TrimSpace(s.Scope) == "" {
-		return fmt.Errorf("secret ref scope is required")
+	if len(name) > maxSecretRefFieldBytes {
+		return fmt.Errorf("secret ref name is too long")
+	}
+	if looksLikeInlineSecret(name) {
+		return fmt.Errorf("secret ref name must not contain inline plaintext")
+	}
+	for index := 0; index < len(name); index++ {
+		if !isSecretRefNameByte(name[index]) {
+			return fmt.Errorf("secret ref name must be a logical identifier")
+		}
+	}
+	if !isASCIIAlphaNumeric(name[0]) {
+		return fmt.Errorf("secret ref name must start with a letter or digit")
 	}
 	return nil
+}
+
+func validateSecretRefSource(source string) error {
+	trimmed := strings.TrimSpace(source)
+	if trimmed == "" {
+		return fmt.Errorf("secret ref source is required")
+	}
+	if trimmed != source || len(source) < minSecretSourceBytes || len(source) > maxSecretRefFieldBytes {
+		return fmt.Errorf("secret ref source must be an uppercase host key name")
+	}
+	if looksLikeInlineSecret(source) {
+		return fmt.Errorf("secret ref source must not contain inline plaintext")
+	}
+	for index := 0; index < len(source); index++ {
+		if !isHostKeyByte(source[index]) {
+			return fmt.Errorf("secret ref source must be an uppercase host key name")
+		}
+	}
+	return nil
+}
+
+func validateSecretRefScope(scope string) error {
+	switch scope {
+	case SecretScopeLLMProxy, SecretScopeGitCredHelper, SecretScopeRedactOnly:
+		return nil
+	case "":
+		return fmt.Errorf("secret ref scope is required")
+	default:
+		return fmt.Errorf("secret ref scope is not supported")
+	}
+}
+
+func isSecretRefNameByte(value byte) bool {
+	return isASCIIAlphaNumeric(value) || value == '.' || value == '_' || value == '-' || value == ':'
+}
+
+func isHostKeyByte(value byte) bool {
+	return (value >= 'A' && value <= 'Z') || (value >= '0' && value <= '9') || value == '_'
+}
+
+func isASCIIAlphaNumeric(value byte) bool {
+	return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z') || (value >= '0' && value <= '9')
+}
+
+func looksLikeInlineSecret(value string) bool {
+	for index := 0; index < len(value); index++ {
+		if value[index] <= ' ' || value[index] == 0x7f {
+			return true
+		}
+	}
+	lower := strings.ToLower(value)
+	if strings.Contains(lower, "-----begin") || strings.Contains(lower, "private key") {
+		return true
+	}
+	for _, prefix := range inlineSecretPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+var inlineSecretPrefixes = []string{
+	"sk-", "sk_", "pk-", "pk_", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_",
+	"xoxb-", "xoxp-", "xoxa-", "xoxr-", "akia", "asia", "aiza", "bearer ", "basic ",
 }
 
 // Affinity is one weighted soft scheduling preference.

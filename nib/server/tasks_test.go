@@ -2,15 +2,19 @@ package server_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/server"
 )
@@ -54,6 +58,131 @@ func TestSubmitGetTaskAndNotFound(t *testing.T) {
 
 	rec = doJSONRequest(t, h, http.MethodGet, "/api/v1/tasks/t1?generation=bad", testAPIToken, nil, nil)
 	require.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestSubmitTaskRejectsInlinePlaintextAndInvalidSecretRefs(t *testing.T) {
+	tasks := &fakeTaskClient{}
+	srv := newTestServer(t, server.Config{Tasks: tasks})
+	h := srv.PublicHandler()
+
+	inlineBody := map[string]any{
+		"spec": map[string]any{
+			"task_id":    "t-inline",
+			"executor":   "demo.exec",
+			"generation": 1,
+			"secret_refs": []map[string]any{{
+				"name":    "llm",
+				"source":  "SOFA_LLM_KEY",
+				"scope":   "llm_proxy",
+				"value":   "sk-live-inline-secret-123456",
+				"payload": "secret inline field",
+			}},
+		},
+	}
+	rec := doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks", testAPIToken, inlineBody, nil)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, "INVALID_INPUT", decodeResponse[map[string]string](t, rec)["code"])
+	assert.NotContains(t, rec.Body.String(), "sk-live-inline-secret-123456")
+	assert.Empty(t, tasks.submits)
+
+	cases := []struct {
+		name string
+		ref  model.SecretRef
+	}{
+		{name: "unsupported scope", ref: model.SecretRef{Name: "llm", Source: "SOFA_LLM_KEY", Scope: "admin"}},
+		{name: "inline plaintext source", ref: model.SecretRef{Name: "llm", Source: "sk-live-plaintext-0123456789", Scope: "llm_proxy"}},
+		{name: "inline plaintext name", ref: model.SecretRef{Name: "ghp_rawsecret123456", Source: "SOFA_LLM_KEY", Scope: "llm_proxy"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			submitReq := task.SubmitTaskReq{Spec: model.TaskSpec{
+				TaskID: "t1", Executor: "demo.exec", Generation: 1, SecretRefs: []model.SecretRef{tc.ref},
+			}}
+			rec := doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks", testAPIToken, submitReq, nil)
+			require.Equal(t, http.StatusUnprocessableEntity, rec.Code)
+			assert.Equal(t, "INVALID_SECRET_REF", decodeResponse[map[string]string](t, rec)["code"])
+			assert.NotContains(t, rec.Body.String(), "sk-live-plaintext")
+			assert.NotContains(t, rec.Body.String(), "ghp_rawsecret")
+		})
+	}
+	assert.Empty(t, tasks.submits, "invalid secret refs must be rejected before the TaskActor")
+
+	valid := task.SubmitTaskReq{Spec: model.TaskSpec{
+		TaskID: "t-valid", Executor: "demo.exec", Generation: 1,
+		SecretRefs: []model.SecretRef{{Name: "llm", Source: "SOFA_LLM_KEY", Scope: "llm_proxy"}},
+	}}
+	rec = doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks", testAPIToken, valid, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, tasks.submits, 1)
+	assert.Equal(t, valid.Spec.SecretRefs, tasks.submits[0].Spec.SecretRefs)
+}
+
+func TestGetTaskNeverEchoesPlaintextSecretRefs(t *testing.T) {
+	tasks := &fakeTaskClient{}
+	tasks.getFn = func(context.Context, *task.GetTaskReq) (*task.GetTaskResp, error) {
+		return &task.GetTaskResp{
+			Found: true, Generation: 1, Status: model.TaskStatusQueued,
+			Spec: model.TaskSpec{
+				TaskID: "t1", Executor: "demo.exec", Generation: 1,
+				SecretRefs: []model.SecretRef{{Name: "llm", Source: "SOFA_LLM_KEY", Scope: "llm_proxy"}},
+			},
+		}, nil
+	}
+	srv := newTestServer(t, server.Config{Tasks: tasks})
+	h := srv.PublicHandler()
+
+	rec := doJSONRequest(t, h, http.MethodGet, "/api/v1/tasks/t1?generation=1", testAPIToken, nil, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), "SOFA_LLM_KEY")
+	assert.Contains(t, rec.Body.String(), "llm_proxy")
+	assert.NotContains(t, rec.Body.String(), "sk-live-resolved-secret-123456")
+
+	tasks.getFn = func(context.Context, *task.GetTaskReq) (*task.GetTaskResp, error) {
+		return &task.GetTaskResp{
+			Found: true, Generation: 1, Status: model.TaskStatusQueued,
+			Spec: model.TaskSpec{
+				TaskID: "t1", Executor: "demo.exec", Generation: 1,
+				SecretRefs: []model.SecretRef{{
+					Name: "llm", Source: "sk-live-corrupted-secret-123456", Scope: "llm_proxy",
+				}},
+			},
+		}, nil
+	}
+	rec = doJSONRequest(t, h, http.MethodGet, "/api/v1/tasks/t1?generation=1", testAPIToken, nil, nil)
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	assert.Equal(t, "TASK_STATE_INVALID", decodeResponse[map[string]string](t, rec)["code"])
+	assert.NotContains(t, rec.Body.String(), "sk-live-corrupted-secret-123456")
+}
+
+func TestTaskWebSocketEventsNeverExposeSecretRefs(t *testing.T) {
+	tasks := &fakeTaskClient{}
+	srv := newTestServer(t, server.Config{Tasks: tasks})
+	ts := httptest.NewServer(srv.PublicHandler())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, wsEndpoint(ts)+"?topics="+server.TopicTaskEvents, &websocket.DialOptions{
+		HTTPHeader:   http.Header{"Authorization": {"Bearer " + testAPIToken}},
+		Subprotocols: []string{server.WebSocketSubprotocol},
+	})
+	require.NoError(t, err)
+	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "done") }()
+
+	submitReq := task.SubmitTaskReq{Spec: model.TaskSpec{
+		TaskID: "t-ws", Executor: "demo.exec", Generation: 1,
+		SecretRefs: []model.SecretRef{{Name: "llm", Source: "SOFA_LLM_KEY", Scope: "llm_proxy"}},
+	}}
+	rec := doJSONRequest(t, srv.PublicHandler(), http.MethodPost, "/api/v1/tasks", testAPIToken, submitReq, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	_, raw, err := conn.Read(ctx)
+	require.NoError(t, err)
+	var event client.WSEvent
+	require.NoError(t, json.Unmarshal(raw, &event))
+	assert.Equal(t, "task_submitted", event.Type)
+	assert.NotContains(t, string(raw), "secret_refs")
+	assert.NotContains(t, string(raw), "SOFA_LLM_KEY")
 }
 
 func TestControlEndpointsAutoIncrementAndPreSubmit(t *testing.T) {

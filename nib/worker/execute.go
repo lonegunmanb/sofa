@@ -14,23 +14,27 @@ import (
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 )
 
 func (w *TaskWorker) runTask(act *activeTask) {
 	defer w.removeActive(act)
+	defer act.clearSecrets()
 	rt := newTaskRuntime(w, act)
+	defer rt.finalizeEvents()
 	outcome, execErr := w.executors.Execute(act.ctx, act.assign, rt)
+	rt.finalizeEvents()
 	if w.skipCompletion(act) {
 		return
 	}
-	outcome = normalizeOutcome(outcome, execErr, w.opts.Clock())
+	outcome = normalizeOutcome(outcome, execErr, w.opts.Clock(), act.secrets)
 	if !isTerminal(outcome.Status) {
 		return
 	}
 	w.settleTask(act, outcome)
 }
 
-func normalizeOutcome(outcome executor.Outcome, execErr error, now time.Time) executor.Outcome {
+func normalizeOutcome(outcome executor.Outcome, execErr error, now time.Time, sec *secrets.ResolvedSecrets) executor.Outcome {
 	if isTerminal(outcome.Status) {
 		if outcome.FinishedAt.IsZero() {
 			outcome.FinishedAt = now.UTC()
@@ -40,7 +44,11 @@ func normalizeOutcome(outcome executor.Outcome, execErr error, now time.Time) ex
 	if execErr == nil {
 		return outcome
 	}
-	sum := sha256.Sum256([]byte(execErr.Error()))
+	message := execErr.Error()
+	if sec != nil {
+		message = sec.Scrub(message)
+	}
+	sum := sha256.Sum256([]byte(message))
 	digest := hex.EncodeToString(sum[:])
 	return executor.Outcome{Status: model.TaskStatusFailed, OutcomeDigest: digest, FinishedAt: now.UTC()}
 }
@@ -60,6 +68,7 @@ func (w *TaskWorker) skipCompletion(act *activeTask) bool {
 }
 
 func (w *TaskWorker) settleTask(act *activeTask, outcome executor.Outcome) {
+	outcome = scrubOutcome(outcome, act.secrets)
 	ctx, cancel := protocol.NewStepContext(context.Background(), protocol.DefaultStepRPCTimeout)
 	defer cancel()
 	_, _ = w.opts.Tasks.CompleteTask(ctx, &task.CompleteTaskReq{
@@ -72,6 +81,25 @@ func (w *TaskWorker) settleTask(act *activeTask, outcome executor.Outcome) {
 		ArtifactRefs:  append([]model.ArtifactRef(nil), outcome.ArtifactRefs...),
 		FinishedAt:    outcome.FinishedAt,
 	})
+}
+
+func scrubOutcome(outcome executor.Outcome, sec *secrets.ResolvedSecrets) executor.Outcome {
+	if sec == nil {
+		return outcome
+	}
+	outcome.OutcomeDigest = sec.Scrub(outcome.OutcomeDigest)
+	if len(outcome.ArtifactRefs) == 0 {
+		return outcome
+	}
+	refs := make([]model.ArtifactRef, len(outcome.ArtifactRefs))
+	for index, ref := range outcome.ArtifactRefs {
+		ref.Name = sec.Scrub(ref.Name)
+		ref.BlobKey = sec.Scrub(ref.BlobKey)
+		ref.Digest = sec.Scrub(ref.Digest)
+		refs[index] = ref
+	}
+	outcome.ArtifactRefs = refs
+	return outcome
 }
 
 func (w *TaskWorker) removeActive(act *activeTask) {
@@ -96,21 +124,56 @@ type taskRuntime struct {
 	assign  executor.AssignedTask
 	pauseCh <-chan struct{}
 	cp      *taskCheckpointStore
+	secrets *secrets.ResolvedSecrets
+	events  *scrubbingEventSink
 }
 
 func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
-	rt := &taskRuntime{worker: w, assign: act.assign, pauseCh: act.pauseCh}
-	rt.cp = &taskCheckpointStore{worker: w, assign: act.assign, lastSeq: act.assign.CheckpointSeq}
+	rt := &taskRuntime{
+		worker:  w,
+		assign:  act.assign,
+		pauseCh: act.pauseCh,
+		secrets: act.secrets,
+		events:  newScrubbingEventSink(w.opts.EventSink, act.secrets),
+	}
+	rt.cp = &taskCheckpointStore{
+		worker:  w,
+		assign:  act.assign,
+		lastSeq: act.assign.CheckpointSeq,
+		secrets: act.secrets,
+	}
 	return rt
 }
 
 func (r *taskRuntime) Sandboxes() executor.SandboxManager    { return nil }
 func (r *taskRuntime) LLMProxy() executor.LLMProxyManager    { return nil }
 func (r *taskRuntime) Sessions() executor.SessionManager     { return nil }
-func (r *taskRuntime) Events() executor.EventSink            { return nil }
 func (r *taskRuntime) Decisions() executor.DecisionClient    { return nil }
 func (r *taskRuntime) PauseRequested() <-chan struct{}       { return r.pauseCh }
 func (r *taskRuntime) Checkpoints() executor.CheckpointStore { return r.cp }
+
+func (r *taskRuntime) Events() executor.EventSink {
+	if r.events == nil {
+		return nil
+	}
+	return r.events
+}
+
+func (r *taskRuntime) finalizeEvents() {
+	if r.events == nil {
+		return
+	}
+	ctx, cancel := protocol.NewStepContext(context.Background(), protocol.DefaultStepRPCTimeout)
+	defer cancel()
+	_ = r.events.Finalize(ctx)
+}
+
+func (r *taskRuntime) Secrets() executor.SecretAccess {
+	if r.secrets == nil {
+		return nil
+	}
+	return r.secrets
+}
 
 func (r *taskRuntime) Artifacts() executor.ArtifactStore {
 	if r.worker.opts.BlobStore == nil {
@@ -128,6 +191,7 @@ type taskCheckpointStore struct {
 	assign  executor.AssignedTask
 	mu      sync.Mutex
 	lastSeq uint64
+	secrets *secrets.ResolvedSecrets
 }
 
 func (s *taskCheckpointStore) Save(ctx context.Context, cp executor.Checkpoint) (uint64, error) {
@@ -137,6 +201,7 @@ func (s *taskCheckpointStore) Save(ctx context.Context, cp executor.Checkpoint) 
 	if cp.Seq != 0 && cp.Seq != nextSeq {
 		return 0, fmt.Errorf("%w: got %d, want %d", ErrCheckpointSequence, cp.Seq, nextSeq)
 	}
+	cp = s.scrubCheckpoint(cp)
 	key, digest, err := s.persistBlob(ctx, cp, nextSeq)
 	if err != nil {
 		return 0, err
@@ -169,14 +234,22 @@ func (s *taskCheckpointStore) Save(ctx context.Context, cp executor.Checkpoint) 
 	return nextSeq, nil
 }
 
-func (s *taskCheckpointStore) persistBlob(ctx context.Context, cp executor.Checkpoint, seq uint64) (string, string, error) {
-	key, digest := cp.BlobKey, cp.OutcomeDigest
-	if len(cp.Data) == 0 {
-		return key, digest, nil
+func (s *taskCheckpointStore) scrubCheckpoint(cp executor.Checkpoint) executor.Checkpoint {
+	if s == nil || s.secrets == nil {
+		return cp
 	}
-	if digest == "" {
-		sum := sha256.Sum256(cp.Data)
-		digest = hex.EncodeToString(sum[:])
+	cp.OutcomeDigest = s.secrets.Scrub(cp.OutcomeDigest)
+	cp.BlobKey = s.secrets.Scrub(cp.BlobKey)
+	if len(cp.Data) > 0 {
+		cp.Data = s.secrets.ScrubJSON(cp.Data)
+	}
+	return cp
+}
+
+func (s *taskCheckpointStore) persistBlob(ctx context.Context, cp executor.Checkpoint, seq uint64) (string, string, error) {
+	key := cp.BlobKey
+	if len(cp.Data) == 0 {
+		return key, cp.OutcomeDigest, nil
 	}
 	if s.worker.opts.BlobStore == nil {
 		return "", "", ErrNoBlobStore
@@ -184,6 +257,8 @@ func (s *taskCheckpointStore) persistBlob(ctx context.Context, cp executor.Check
 	if key == "" {
 		key = fmt.Sprintf("%s/g%d-a%d/checkpoints/%d.json", s.assign.TaskID, s.assign.Generation, s.assign.Attempt, seq)
 	}
+	sum := sha256.Sum256(cp.Data)
+	digest := hex.EncodeToString(sum[:])
 	meta, err := s.worker.opts.BlobStore.Put(ctx, key, bytes.NewReader(cp.Data), digest)
 	if err != nil {
 		return "", "", err
