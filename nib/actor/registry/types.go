@@ -20,6 +20,8 @@ const (
 	DefaultWorkerMaxConcurrency = 10
 	// DefaultDevMaxConcurrency is the default concurrent slot capacity for co-located sofa server --dev mode.
 	DefaultDevMaxConcurrency = 2
+	// DefaultSafetyMaxLeases is the hard upper bound on live leases per worker.
+	DefaultSafetyMaxLeases = 256
 
 	// DefaultHeartbeatInterval is the default worker heartbeat interval.
 	DefaultHeartbeatInterval = 5 * time.Second
@@ -117,6 +119,16 @@ const (
 	TaskKindAction   = "action"
 	TaskKindTrapPoll = "trap_poll"
 )
+
+// EffectiveMaxConcurrency resolves a requested per-worker concurrency limit to
+// the safety-guarded bound. Non-positive limits mean resource-driven mode and
+// resolve to DefaultSafetyMaxLeases; larger explicit limits are clamped to it.
+func EffectiveMaxConcurrency(value int) int {
+	if value <= 0 || value > DefaultSafetyMaxLeases {
+		return DefaultSafetyMaxLeases
+	}
+	return value
+}
 
 // Worker lifecycle event kinds published to DefaultWorkerEventsTopic.
 const (

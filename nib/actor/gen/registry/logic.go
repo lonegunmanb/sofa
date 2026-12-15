@@ -115,6 +115,9 @@ func (l *RegistryLogic) clock() time.Time {
 
 // RegisterProcess admits or refreshes a worker record.
 func (l *RegistryLogic) RegisterProcess(_ RegistryCtrl, dom RegistryDomain, req *regtypes.RegisterProcessReq) (RegistryDomain, RegisterOutcome, *regtypes.RegisterProcessResp, error) {
+	if req != nil {
+		req.MaxConcurrency = regtypes.EffectiveMaxConcurrency(req.MaxConcurrency)
+	}
 	verdict, resp, err := registrydomain.Register(&dom, req, l.clock())
 	if err != nil {
 		return dom, RegisterDeadRejected, nil, err

@@ -11,14 +11,43 @@ import (
 )
 
 func TestDefaultFloors(t *testing.T) {
-	if DefaultFloorMilliCPU != 500 {
-		t.Fatalf("DefaultFloorMilliCPU = %d, want 500", DefaultFloorMilliCPU)
+	if DefaultFloorMilliCPU != 50 {
+		t.Fatalf("DefaultFloorMilliCPU = %d, want 50", DefaultFloorMilliCPU)
 	}
-	if DefaultFloorMemoryBytes != 1024*1024*1024 {
-		t.Fatalf("DefaultFloorMemoryBytes = %d, want %d", DefaultFloorMemoryBytes, 1024*1024*1024)
+	if DefaultFloorMemoryBytes != 64*1024*1024 {
+		t.Fatalf("DefaultFloorMemoryBytes = %d, want %d", DefaultFloorMemoryBytes, 64*1024*1024)
 	}
-	if DefaultFloorMemoryBytes != 1<<30 {
-		t.Fatalf("DefaultFloorMemoryBytes = %d, want 1 GiB", DefaultFloorMemoryBytes)
+	if DefaultFloorMemoryBytes != 64<<20 {
+		t.Fatalf("DefaultFloorMemoryBytes = %d, want 64 MiB", DefaultFloorMemoryBytes)
+	}
+}
+
+func TestApplyBillingFloor(t *testing.T) {
+	tests := []struct {
+		name       string
+		milliCPU   int64
+		memory     uint64
+		wantCPU    int64
+		wantMemory uint64
+	}{
+		{"undeclared demand takes both floors", 0, 0, DefaultFloorMilliCPU, uint64(DefaultFloorMemoryBytes)},
+		{"negative cpu takes floor", -1, 0, DefaultFloorMilliCPU, uint64(DefaultFloorMemoryBytes)},
+		{"negative cpu keeps explicit memory", -100, 128 << 20, DefaultFloorMilliCPU, 128 << 20},
+		{"tiny demand is raised to both floors", 1, 1, DefaultFloorMilliCPU, uint64(DefaultFloorMemoryBytes)},
+		{"just below floor is raised", DefaultFloorMilliCPU - 1, uint64(DefaultFloorMemoryBytes - 1), DefaultFloorMilliCPU, uint64(DefaultFloorMemoryBytes)},
+		{"exact floor is preserved", DefaultFloorMilliCPU, uint64(DefaultFloorMemoryBytes), DefaultFloorMilliCPU, uint64(DefaultFloorMemoryBytes)},
+		{"above floor is preserved", 250, 256 << 20, 250, 256 << 20},
+		{"one dimension below floor only raises that dimension", 1000, 1, 1000, uint64(DefaultFloorMemoryBytes)},
+		{"one dimension above floor keeps both explicit", 1, 128 << 20, DefaultFloorMilliCPU, 128 << 20},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotCPU, gotMemory := ApplyBillingFloor(tc.milliCPU, tc.memory)
+			if gotCPU != tc.wantCPU || gotMemory != tc.wantMemory {
+				t.Fatalf("ApplyBillingFloor(%d, %d) = (%d, %d), want (%d, %d)",
+					tc.milliCPU, tc.memory, gotCPU, gotMemory, tc.wantCPU, tc.wantMemory)
+			}
+		})
 	}
 }
 

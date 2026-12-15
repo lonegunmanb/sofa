@@ -11,6 +11,14 @@ import (
 	corespec "github.com/lonegunmanb/sofa/nib/spec"
 )
 
+const (
+	// DefaultSafetyMaxLeases is the hard per-node live-lease guard.
+	DefaultSafetyMaxLeases = regtypes.DefaultSafetyMaxLeases
+	// DefaultFallbackCapacityUnits decouples a worker's fallback capacity from
+	// the safety guard so missing hardware reports stay at ten floor-sized units.
+	DefaultFallbackCapacityUnits = 10
+)
+
 // NormalizeSchedulerAlg maps an unset or unknown strategy onto the package
 // default so a stale embedder config can never wedge placement.
 func NormalizeSchedulerAlg(alg wontonsched.ScoringStrategy) wontonsched.ScoringStrategy {
@@ -22,33 +30,22 @@ func NormalizeSchedulerAlg(alg wontonsched.ScoringStrategy) wontonsched.ScoringS
 	}
 }
 
-// resolveDemand applies the wontonsched floor to a claim whose caller reported
-// no demand.
+// resolveDemand applies the wontonsched billing floor to a claim's demand.
 func resolveDemand(milliCPU int64, memoryBytes uint64) (int64, uint64) {
-	if milliCPU <= 0 {
-		milliCPU = wontonsched.DefaultFloorMilliCPU
-	}
-	if memoryBytes == 0 {
-		memoryBytes = uint64(wontonsched.DefaultFloorMemoryBytes)
-	}
-	return milliCPU, memoryBytes
+	return wontonsched.ApplyBillingFloor(milliCPU, memoryBytes)
 }
 
 // processCapacity resolves a worker's schedulable capacity. A worker that
-// reports no allocatable capacity still gets one floor-sized unit per
-// concurrency slot so it stays schedulable.
+// reports no allocatable capacity still gets DefaultFallbackCapacityUnits
+// floor-sized units so it stays schedulable without scaling by the safety guard.
 func processCapacity(proc regtypes.ProcessRecord) wontonsched.ResourceTuple {
-	maxConc := proc.MaxConcurrency
-	if maxConc <= 0 {
-		maxConc = WorkerMaxConcurrency
-	}
 	cpu := proc.AllocatableMilliCPU
 	if cpu <= 0 {
-		cpu = int64(maxConc) * wontonsched.DefaultFloorMilliCPU
+		cpu = int64(DefaultFallbackCapacityUnits) * wontonsched.DefaultFloorMilliCPU
 	}
 	memory := proc.AllocatableMemoryBytes
 	if memory == 0 {
-		memory = uint64(maxConc) * uint64(wontonsched.DefaultFloorMemoryBytes)
+		memory = uint64(DefaultFallbackCapacityUnits) * uint64(wontonsched.DefaultFloorMemoryBytes)
 	}
 	return wontonsched.ResourceTuple{MilliCPU: cpu, MemoryBytes: toInt64Clamped(memory)}
 }
@@ -62,10 +59,7 @@ func toInt64Clamped(value uint64) int64 {
 
 // effectiveMaxConcurrency resolves the slot ceiling of one worker.
 func effectiveMaxConcurrency(proc regtypes.ProcessRecord) int {
-	if proc.MaxConcurrency <= 0 {
-		return WorkerMaxConcurrency
-	}
-	return proc.MaxConcurrency
+	return regtypes.EffectiveMaxConcurrency(proc.MaxConcurrency)
 }
 
 // leaseUsage derives a process's live CPU, memory and device usage by summing
@@ -344,9 +338,6 @@ func hostsClaimOnEmpty(proc regtypes.ProcessRecord, claim *regtypes.PendingClaim
 		if !c.Evaluate(attrs) {
 			return false
 		}
-	}
-	if proc.MaxConcurrency <= 0 {
-		return false
 	}
 	return satisfiableOnEmpty(proc, claim.MilliCPU, claim.MemoryBytes, claim.RequestedDevices)
 }
