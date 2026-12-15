@@ -76,6 +76,13 @@ type GateControllerConfig struct {
 	WritablePaths         []string
 	OnActivity            func()
 	NegotiationOnly       bool
+	// SessionRole identifies the session phase ("worker", "qc", "expert1", "expert2", ...).
+	// Read-only roles are exempt from the no-change checkpoint watchdog.
+	SessionRole string
+	// NoChangeCheckpointSoftThreshold and NoChangeCheckpointHardThreshold configure the consecutive
+	// no-change checkpoint watchdog. Values <= 0 use the package defaults.
+	NoChangeCheckpointSoftThreshold int
+	NoChangeCheckpointHardThreshold int
 	// InitialUnrepliedHumanCount seeds the unreplied board-message hard gate when a restarted epoch
 	// resumes a conversation that already contains unanswered human messages.
 	InitialUnrepliedHumanCount int
@@ -112,24 +119,29 @@ type GateController struct {
 	boardHooks             BoardMessageHooks
 	suppressHumanBoardGate bool
 	pauseRequested         func() bool
+	sessionRole            string
+	noChangeSoftThreshold  int
+	noChangeHardThreshold  int
 
-	mu                            sync.Mutex
-	activeHostTools               int
-	hostIdleCh                    chan struct{}
-	lastActivityUnixNano          int64
-	mustPauseForHuman             bool
-	checkpointPending             bool
-	roundsSinceCheckpoint         int
-	businessToolsSinceCheckpoint  int
-	lastCheckpointAt              time.Time
-	consecutiveRemediableFailures int
-	remediationGraceRemaining     int
-	remediationExhausted          bool
-	roundComplete                 bool
-	unrepliedHumanMessages        int
-	hasOutcome                    bool
-	outcome                       PhaseOutcome
-	diaries                       []DiaryInput
+	mu                             sync.Mutex
+	activeHostTools                int
+	hostIdleCh                     chan struct{}
+	lastActivityUnixNano           int64
+	mustPauseForHuman              bool
+	checkpointPending              bool
+	roundsSinceCheckpoint          int
+	businessToolsSinceCheckpoint   int
+	lastCheckpointAt               time.Time
+	consecutiveRemediableFailures  int
+	remediationGraceRemaining      int
+	remediationExhausted           bool
+	consecutiveNoChangeCheckpoints int
+	lastCheckpointCommitSHA        string
+	roundComplete                  bool
+	unrepliedHumanMessages         int
+	hasOutcome                     bool
+	outcome                        PhaseOutcome
+	diaries                        []DiaryInput
 
 	turnBusinessTools    int
 	turnCheckpointCalls  int
@@ -178,6 +190,10 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 	initialNow := now()
 	idle := make(chan struct{})
 	close(idle)
+	softThreshold, hardThreshold := resolveNoChangeThresholds(
+		cfg.NoChangeCheckpointSoftThreshold,
+		cfg.NoChangeCheckpointHardThreshold,
+	)
 	return &GateController{
 		hooks:                  hooks,
 		quota:                  cfg.Quota,
@@ -196,6 +212,9 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		unrepliedHumanMessages: cfg.InitialUnrepliedHumanCount,
 		suppressHumanBoardGate: cfg.SuppressHumanBoardGate,
 		pauseRequested:         cfg.PauseRequested,
+		sessionRole:            cfg.SessionRole,
+		noChangeSoftThreshold:  softThreshold,
+		noChangeHardThreshold:  hardThreshold,
 		inFlightNonHost:        make(map[string]nonHostReservation),
 		anonByTool:             make(map[string]int),
 		fallbackQuotaByCall:    make(map[string]*fallbackQuotaReservation),
@@ -214,6 +233,26 @@ func (g *GateController) NegotiationOnly() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.negotiationOnly
+}
+
+// SetSessionRole updates the role used by read-only watchdog exemptions.
+func (g *GateController) SetSessionRole(role string) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.sessionRole = role
+	g.mu.Unlock()
+}
+
+// ConsecutiveNoChangeCheckpoints returns the current consecutive no-change checkpoint count.
+func (g *GateController) ConsecutiveNoChangeCheckpoints() int {
+	if g == nil {
+		return 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.consecutiveNoChangeCheckpoints
 }
 
 // TouchActivity refreshes the activity timestamp and triggers optional watchdog heartbeat callback.
@@ -1122,13 +1161,15 @@ func (g *GateController) recordRejectedHandoff() {
 	g.mu.Unlock()
 }
 
-func (g *GateController) completeCheckpoint(diary DiaryInput) {
+func (g *GateController) completeCheckpoint(diary DiaryInput, result CheckpointResult) checkpointWatchdogReport {
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	g.consecutiveRemediableFailures = 0
 	g.remediationGraceRemaining = 0
 	g.remediationExhausted = false
 	g.resetCheckpointCountersLocked(diary)
-	g.mu.Unlock()
+	g.updateNoChangeWatchdogLocked(result)
+	return g.noChangeWatchdogReportLocked()
 }
 
 // resetCheckpointCountersLocked clears the periodic checkpoint accounting after a diary has been

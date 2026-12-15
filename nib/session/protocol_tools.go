@@ -179,6 +179,9 @@ func isRemediableWorkspaceFailure(err error) bool {
 
 // WorkProtocolTools builds HostToolSpecs and gated ToolHandlers for a Work session.
 func WorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
+	if gates != nil && strings.TrimSpace(opts.SessionRole) != "" {
+		gates.SetSessionRole(opts.SessionRole)
+	}
 	specs := make([]runtime.HostToolSpec, 0, 10)
 	handlers := make(map[string]runtime.ToolHandler, 10)
 
@@ -494,7 +497,8 @@ func checkpointHandler(gates *GateController, writablePaths []string) runtime.To
 			return modelProtocolRejection(appendRemediationGuidance(formatUnauthorizedPathsMsg(unauth, writablePaths), guidance)), nil
 		}
 
-		if err := gates.hooks.OnCheckpointRequested(ctx, diary); err != nil {
+		result, err := requestCheckpoint(ctx, gates.hooks, diary)
+		if err != nil {
 			// A push/repository failure is not fixable from inside the workspace, so only a typed
 			// workspace-limit rejection raised through this path earns the remediation budget.
 			guidance := gates.RecordRemediableWorkspaceFailure(isRemediableWorkspaceFailure(err)).Guidance()
@@ -505,8 +509,8 @@ func checkpointHandler(gates *GateController, writablePaths []string) runtime.To
 			}, nil
 		}
 
-		gates.completeCheckpoint(diary)
-		return modelAcceptedJSON(map[string]any{"accepted": true}), nil
+		report := gates.completeCheckpoint(diary, result)
+		return modelAcceptedJSON(checkpointAcceptedPayload(report)), nil
 	}
 }
 
@@ -547,7 +551,7 @@ func pauseHandler(gates *GateController, writablePaths []string) runtime.ToolHan
 			return modelProtocolRejection(appendRemediationGuidance(formatUnauthorizedPathsMsg(unauth, writablePaths), guidance)), nil
 		}
 
-		if err := gates.hooks.OnCheckpointRequested(ctx, diary); err != nil {
+		if _, err := requestCheckpoint(ctx, gates.hooks, diary); err != nil {
 			guidance := gates.RecordRemediableWorkspaceFailure(isRemediableWorkspaceFailure(err)).Guidance()
 			return runtime.ToolOutput{
 				ResultType:       runtime.HostToolResultFailure,
