@@ -668,7 +668,9 @@ func sortStrings(values []string) {
 var workspaceGitDiffRunner = runWorkspaceGitDiff
 
 func runWorkspaceGitDiff(ctx context.Context, workspaceDir, baseSHA, headSHA string, limit int) (string, bool, error) {
-	cmd := exec.CommandContext(ctx, "git", "-C", workspaceDir, "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", baseSHA, headSHA, "--")
+	diffCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(diffCtx, "git", "-C", workspaceDir, "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", baseSHA, headSHA, "--")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return "", false, err
@@ -679,6 +681,10 @@ func runWorkspaceGitDiff(ctx context.Context, workspaceDir, baseSHA, headSHA str
 		return "", false, err
 	}
 	raw, readErr := io.ReadAll(io.LimitReader(stdout, int64(limit+1)))
+	if len(raw) > limit || readErr != nil {
+		_ = stdout.Close()
+		cancel()
+	}
 	waitErr := cmd.Wait()
 	if readErr != nil {
 		return "", false, readErr
