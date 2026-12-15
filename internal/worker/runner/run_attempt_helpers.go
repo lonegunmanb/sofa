@@ -167,10 +167,7 @@ func (s *runState) workAttemptParams(turnPrompt string, layout sandboxruntime.Se
 		ToolIPCDir:                 s.roots.workToolIPCDir,
 		ExecRoot:                   s.roots.execRoot,
 		Round:                      s.workAttempt,
-		CheckpointFn: func(cctx context.Context, d session.DiaryInput) error {
-			_, saveErr := s.saveCheckpoint(cctx, d)
-			return saveErr
-		},
+		CheckpointFn:               s.saveCheckpoint,
 		OnSessionOpened: func(sessionID string, _ harnessruntime.Capabilities) {
 			if sessionID != "" {
 				s.lastWorkSessionID = sessionID

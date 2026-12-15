@@ -274,7 +274,7 @@ type workAttemptParams struct {
 	// ExecRoot is the node execution root, used for sidecar-local derived directories.
 	ExecRoot     string
 	Round        int
-	CheckpointFn func(context.Context, session.DiaryInput) error
+	CheckpointFn func(context.Context, session.DiaryInput) (checkpoint.CheckpointRecord, error)
 	// OnSessionOpened persists a replacement session ID before the phase returns.
 	OnSessionOpened func(string, harnessruntime.Capabilities)
 }
@@ -844,7 +844,7 @@ type workerControlHooks struct {
 	workspaceDir      string
 	writablePaths     []string
 	forbiddenPrefixes []string
-	onCheckpoint      func(context.Context, session.DiaryInput) error
+	onCheckpoint      func(context.Context, session.DiaryInput) (checkpoint.CheckpointRecord, error)
 	// syncVerdictState mirrors the untrusted Work worktree into workspaceDir before a verdict is
 	// derived. It is nil when the trusted-repo dual-directory layout is inactive.
 	syncVerdictState func(context.Context) error
@@ -879,7 +879,22 @@ func (h *workerControlHooks) OnCheckpointRequested(ctx context.Context, diary se
 	if h.onCheckpoint == nil {
 		return nil
 	}
-	return h.onCheckpoint(ctx, diary)
+	_, err := h.onCheckpoint(ctx, diary)
+	return err
+}
+
+func (h *workerControlHooks) OnCheckpointRequestedWithProgress(
+	ctx context.Context,
+	diary session.DiaryInput,
+) (bool, string, error) {
+	if h.onCheckpoint == nil {
+		return false, "", nil
+	}
+	rec, err := h.onCheckpoint(ctx, diary)
+	if err != nil {
+		return false, "", err
+	}
+	return rec.InitialSHA != "" && rec.InitialSHA == rec.FinalSHA, rec.FinalSHA, nil
 }
 
 func (h *workerControlHooks) ValidateWorkspaceForHandoff(ctx context.Context) ([]string, error) {

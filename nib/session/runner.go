@@ -46,15 +46,19 @@ type WorkSessionConfig struct {
 	CheckpointEveryRounds int
 	CheckpointToolCalls   int
 	CheckpointInterval    time.Duration
-	Now                   func() time.Time
-	MaxProtocolAttempts   int
-	MaxTurns              int
-	ToolCallQuota         map[string]int
-	Fallbacks             []nibspec.FallbackConfig
-	RetryPolicy           provider.RetryPolicy
-	StallTimeout          time.Duration
-	WatchdogCheckInterval time.Duration
-	Hooks                 ControlHooks
+	// NoChangeCheckpointSoftThreshold and NoChangeCheckpointHardThreshold configure the consecutive
+	// no-change checkpoint watchdog. Values <= 0 use the package defaults.
+	NoChangeCheckpointSoftThreshold int
+	NoChangeCheckpointHardThreshold int
+	Now                             func() time.Time
+	MaxProtocolAttempts             int
+	MaxTurns                        int
+	ToolCallQuota                   map[string]int
+	Fallbacks                       []nibspec.FallbackConfig
+	RetryPolicy                     provider.RetryPolicy
+	StallTimeout                    time.Duration
+	WatchdogCheckInterval           time.Duration
+	Hooks                           ControlHooks
 	// BoardHooks persists Agent replies posted with sofa_post_message. When nil the session falls
 	// back to Hooks (if it implements BoardMessageHooks) and then to a no-op implementation.
 	BoardHooks BoardMessageHooks
@@ -322,17 +326,20 @@ func prepareWorkPhase(cfg WorkSessionConfig, holder *sessionHolder) (*workPhaseS
 	}
 	relay := &eventRelay{}
 	gates := NewGateController(GateControllerConfig{
-		Hooks:                      cfg.Hooks,
-		Quota:                      quota,
-		CheckpointEveryRounds:      cfg.CheckpointEveryRounds,
-		CheckpointToolCalls:        cfg.CheckpointToolCalls,
-		CheckpointInterval:         cfg.CheckpointInterval,
-		Now:                        cfg.Now,
-		WritablePaths:              cfg.WritablePaths,
-		InitialUnrepliedHumanCount: cfg.InitialUnrepliedHumanCount,
-		BoardHooks:                 cfg.BoardHooks,
-		PauseRequested:             cfg.PauseRequested,
-		OnEvent:                    relay.forward,
+		Hooks:                           cfg.Hooks,
+		Quota:                           quota,
+		CheckpointEveryRounds:           cfg.CheckpointEveryRounds,
+		CheckpointToolCalls:             cfg.CheckpointToolCalls,
+		CheckpointInterval:              cfg.CheckpointInterval,
+		NoChangeCheckpointSoftThreshold: cfg.NoChangeCheckpointSoftThreshold,
+		NoChangeCheckpointHardThreshold: cfg.NoChangeCheckpointHardThreshold,
+		Now:                             cfg.Now,
+		WritablePaths:                   cfg.WritablePaths,
+		SessionRole:                     cfg.SessionRole,
+		InitialUnrepliedHumanCount:      cfg.InitialUnrepliedHumanCount,
+		BoardHooks:                      cfg.BoardHooks,
+		PauseRequested:                  cfg.PauseRequested,
+		OnEvent:                         relay.forward,
 	})
 	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
 	if err != nil {
@@ -499,6 +506,7 @@ func prepareQCPhase(cfg QCSessionConfig, holder *sessionHolder) (*qcPhaseSetup, 
 		Now:                    cfg.Now,
 		OnEvent:                relay.forward,
 		SuppressHumanBoardGate: true,
+		SessionRole:            cfg.SessionRole,
 	})
 	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
 	if err != nil {
@@ -676,6 +684,7 @@ func prepareArbitratorPhase(cfg ArbitratorSessionConfig, holder *sessionHolder) 
 		Now:                    cfg.Now,
 		OnEvent:                relay.forward,
 		SuppressHumanBoardGate: true,
+		SessionRole:            cfg.SessionRole,
 	})
 	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
 	if err != nil {
