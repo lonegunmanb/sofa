@@ -27,9 +27,15 @@ import (
 	"github.com/lonegunmanb/sofa/nib/sysinfo"
 	"github.com/lonegunmanb/sofa/nib/worker"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	processexecutor "github.com/lonegunmanb/sofa/nib/worker/executor/process"
 )
 
-const envWorkerTaints = "SOFA_WORKER_TAINTS"
+const (
+	envWorkerTaints          = "SOFA_WORKER_TAINTS"
+	envWorkerExecutorPlugins = "SOFA_WORKER_EXECUTOR_PLUGINS"
+	defaultExecutorHandshake = 5 * time.Second
+	executorCloseTimeout     = 5 * time.Second
+)
 
 type workerConfig struct {
 	id                string
@@ -51,6 +57,9 @@ type workerConfig struct {
 	memoryReserve     string
 	cpuReserve        string
 	metaFlags         []string
+	executorPlugins   []string
+	executorSocketDir string
+	executorHandshake time.Duration
 	blob              blobFlags
 }
 
@@ -92,6 +101,12 @@ func newWorkerCommand() *cobra.Command {
 	cmd.Flags().StringVar(&cfg.memoryReserve, "memory-reserve", "", "memory reserved for the host")
 	cmd.Flags().StringVar(&cfg.cpuReserve, "cpu-reserve", "0", "cpu cores reserved for the host")
 	cmd.Flags().StringArrayVar(&cfg.metaFlags, "meta", nil, "node label key=value (repeatable)")
+	cmd.Flags().StringSliceVar(&cfg.executorPlugins, "executor-plugin", nil,
+		"executor plugin binary path (repeatable or comma-separated; env: SOFA_WORKER_EXECUTOR_PLUGINS)")
+	cmd.Flags().StringVar(&cfg.executorSocketDir, "executor-socket-dir", "",
+		"directory for host-local executor UDS endpoints (default short temp dir)")
+	cmd.Flags().DurationVar(&cfg.executorHandshake, "executor-handshake-timeout", defaultExecutorHandshake,
+		"timeout for external executor plugin handshakes")
 	bindBlobFlags(cmd, &cfg.blob)
 	return cmd
 }
@@ -266,16 +281,18 @@ func runManagedWorker(ctx context.Context, cmd *cobra.Command, cfg workerConfig,
 	defer restoreAppToken()
 	var clientRef atomic.Pointer[daprclient.Client]
 	provider := clientProvider(&clientRef)
-	w, err := newTaskWorker(cfg, prep, provider)
+	w, err := newTaskWorker(ctx, cmd, cfg, prep, provider)
 	if err != nil {
 		return err
 	}
 	svc, svcErr, err := startWorkerCallback(ctx, listen, w, mgr.AppAPIToken())
 	if err != nil {
+		w.Stop()
 		return err
 	}
 	client, err := mgr.Start(ctx)
 	if err != nil {
+		w.Stop()
 		return errors.Join(fmt.Errorf("start daprhost: %w", err), svc.Stop())
 	}
 	clientRef.Store(&client)
@@ -305,13 +322,14 @@ func runExternalWorker(ctx context.Context, cmd *cobra.Command, cfg workerConfig
 	}
 	var clientRef atomic.Pointer[daprclient.Client]
 	clientRef.Store(&client)
-	w, err := newTaskWorker(cfg, prep, clientProvider(&clientRef))
+	w, err := newTaskWorker(ctx, cmd, cfg, prep, clientProvider(&clientRef))
 	if err != nil {
 		client.Close()
 		return err
 	}
 	svc, svcErr, err := startWorkerCallback(ctx, listen, w, cfg.appAPIToken)
 	if err != nil {
+		w.Stop()
 		client.Close()
 		return err
 	}
@@ -321,12 +339,18 @@ func runExternalWorker(ctx context.Context, cmd *cobra.Command, cfg workerConfig
 	return errors.Join(runErr, svc.Stop())
 }
 
-func newTaskWorker(cfg workerConfig, prep *workerPrepared, provider worker.DaprClientProvider) (*worker.TaskWorker, error) {
-	executors, err := buildWorkerExecutors()
+func newTaskWorker(
+	ctx context.Context,
+	cmd *cobra.Command,
+	cfg workerConfig,
+	prep *workerPrepared,
+	provider worker.DaprClientProvider,
+) (*worker.TaskWorker, error) {
+	executors, err := buildWorkerExecutors(ctx, cmd, cfg, prep)
 	if err != nil {
 		return nil, err
 	}
-	return worker.NewTaskWorker(worker.Options{
+	w, err := worker.NewTaskWorker(worker.Options{
 		ProcessID:         prep.processID,
 		AppID:             prep.appID,
 		Executors:         executors,
@@ -337,14 +361,103 @@ func newTaskWorker(cfg workerConfig, prep *workerPrepared, provider worker.DaprC
 		Tasks:             worker.DaprTaskClient{ClientProvider: provider},
 		BlobStore:         prep.blobStore,
 	})
+	if err != nil {
+		closeWorkerExecutors(executors)
+		return nil, err
+	}
+	return w, nil
 }
 
-func buildWorkerExecutors() (*executor.BuiltinExecutor, error) {
-	executors := executor.NewBuiltinExecutor()
-	if err := executors.Register(checkpointfailover.DemoExecutorName, checkpointfailover.NewDemoExecutor()); err != nil {
+func buildWorkerExecutors(
+	ctx context.Context,
+	cmd *cobra.Command,
+	cfg workerConfig,
+	prep *workerPrepared,
+) (executor.ExecutorRegistry, error) {
+	builtin := executor.NewBuiltinExecutor()
+	if err := builtin.Register(checkpointfailover.DemoExecutorName, checkpointfailover.NewDemoExecutor()); err != nil {
 		return nil, fmt.Errorf("register %s executor: %w", checkpointfailover.DemoExecutorName, err)
 	}
-	return executors, nil
+	paths, err := resolveWorkerExecutorPlugins(cfg.executorPlugins, cmd.Flags().Changed("executor-plugin"))
+	if err != nil {
+		return nil, err
+	}
+	if len(paths) == 0 {
+		return builtin, nil
+	}
+	process, err := processexecutor.New(processexecutor.Config{
+		Plugins:          buildExecutorPluginConfigs(paths, cfg.executorHandshake),
+		SocketDir:        cfg.executorSocketDir,
+		HandshakeTimeout: cfg.executorHandshake,
+		HostName:         workerHostName(prep),
+		HostVersion:      "stage13",
+	})
+	if err != nil {
+		return nil, err
+	}
+	if startErr := process.Start(ctx); startErr != nil {
+		warnWorker(cmd, "executor plugin startup: %v", startErr)
+	}
+	return executor.NewCompositeExecutor(builtin, process), nil
+}
+
+func resolveWorkerExecutorPlugins(flagValues []string, flagChanged bool) ([]string, error) {
+	if flagChanged {
+		return parseExecutorPlugins(flagValues, "--executor-plugin")
+	}
+	raw, ok := os.LookupEnv(envWorkerExecutorPlugins)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	return parseExecutorPlugins([]string{raw}, envWorkerExecutorPlugins)
+}
+
+func parseExecutorPlugins(values []string, source string) ([]string, error) {
+	plugins := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		for _, part := range strings.Split(value, ",") {
+			path := strings.TrimSpace(part)
+			if path == "" {
+				return nil, fmt.Errorf("%s contains an empty executor plugin path", source)
+			}
+			if _, duplicate := seen[path]; duplicate {
+				continue
+			}
+			seen[path] = struct{}{}
+			plugins = append(plugins, path)
+		}
+	}
+	return plugins, nil
+}
+
+func buildExecutorPluginConfigs(paths []string, handshakeTimeout time.Duration) []processexecutor.PluginConfig {
+	configs := make([]processexecutor.PluginConfig, 0, len(paths))
+	for _, path := range paths {
+		configs = append(configs, processexecutor.PluginConfig{
+			Name:             filepath.Base(path),
+			Command:          path,
+			HandshakeTimeout: handshakeTimeout,
+		})
+	}
+	return configs
+}
+
+func workerHostName(prep *workerPrepared) string {
+	if prep != nil && strings.TrimSpace(prep.appID) != "" {
+		return prep.appID
+	}
+	return "nib-worker"
+}
+
+func closeWorkerExecutors(executors executor.ExecutorRegistry) {
+	closer, ok := executors.(executor.ExecutorCloser)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), executorCloseTimeout)
+	defer cancel()
+	_ = closer.Close(ctx)
 }
 
 func startWorkerCallback(ctx context.Context, listen string, w *worker.TaskWorker, appToken string) (common.Service, <-chan error, error) {

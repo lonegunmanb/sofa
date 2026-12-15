@@ -1,0 +1,261 @@
+syntax = "proto3";
+
+package nib.executor.v1;
+
+option go_package = "github.com/lonegunmanb/sofa/pkg/nibexecutor/v1;nibexecutorv1";
+
+// ExecutorPlugin is implemented by a local executor plugin process and called
+// by a nib worker over a host-owned local endpoint. Endpoint addresses use the
+// form "unix:///absolute/path.sock" or "tcp://127.0.0.1:port"; the host passes
+// its endpoint to the plugin through the NIB_EXECUTOR_ENDPOINT environment
+// variable.
+service ExecutorPlugin {
+  // Handshake proves the plugin process is alive and returns the exact
+  // executor identifiers it can serve right now. The worker advertises only
+  // identifiers returned by a successful handshake.
+  rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
+
+  // Execute runs one assigned task and streams heartbeat/progress events until
+  // the plugin emits a terminal Outcome.
+  rpc Execute(ExecuteRequest) returns (stream ExecuteEvent);
+
+  // Cancel asks the plugin to abort an in-flight execution.
+  rpc Cancel(CancelRequest) returns (CancelResponse);
+
+  // Pause asks the plugin to pause an in-flight execution cooperatively.
+  rpc Pause(PauseRequest) returns (PauseResponse);
+}
+
+// RuntimeService is the reverse capability service exposed by the nib worker
+// host on a per-execution local endpoint. Plugin subprocesses never receive
+// raw resolved secret values; AssignedTask carries only logical SecretRef
+// entries, and every privileged capability is mediated by the host.
+service RuntimeService {
+  // Describe reports which runtime capabilities are available for this
+  // execution and exposes non-secret capability descriptors (such as the
+  // ephemeral per-attempt LLM proxy endpoint and virtual token).
+  rpc Describe(DescribeRuntimeRequest) returns (DescribeRuntimeResponse);
+
+  // SaveCheckpoint persists one two-phase progress marker through the host's
+  // fenced, blob-first checkpoint path.
+  rpc SaveCheckpoint(SaveCheckpointRequest) returns (SaveCheckpointResponse);
+
+  // EmitEvent forwards one opaque event to the worker's task event stream.
+  rpc EmitEvent(EmitEventRequest) returns (EmitEventResponse);
+
+  // PutArtifact streams artifact bytes into the host's artifact store. The
+  // first message carries the key and optional expected SHA-256; later messages
+  // carry chunks.
+  rpc PutArtifact(stream PutArtifactRequest) returns (PutArtifactResponse);
+
+  // GetArtifact streams verified artifact bytes back to the plugin.
+  rpc GetArtifact(GetArtifactRequest) returns (stream GetArtifactResponse);
+
+  // AnswerDecision relays one human decision answer through the host.
+  rpc AnswerDecision(AnswerDecisionRequest) returns (AnswerDecisionResponse);
+
+  // WatchPause streams a pause notification when the host requests a
+  // cooperative pause for this execution.
+  rpc WatchPause(WatchPauseRequest) returns (stream PauseEvent);
+}
+
+message HandshakeRequest {
+  uint32 protocol_version = 1;
+  string host_name = 2;
+  string host_version = 3;
+}
+
+message HandshakeResponse {
+  string plugin_name = 1;
+  string plugin_version = 2;
+  uint32 protocol_version = 3;
+  repeated string supported_executors = 4;
+}
+
+// AssignedTask carries the immutable assignment identity plus the opaque JSON
+// encoding of nib/model.TaskSpec. SecretRefs remain logical references only.
+message AssignedTask {
+  string task_id = 1;
+  bytes spec_json = 2;
+  uint64 generation = 3;
+  uint64 attempt = 4;
+  string lease_id = 5;
+  string lease_key = 6;
+  string process_id = 7;
+  string app_id = 8;
+  uint64 checkpoint_seq = 9;
+  string checkpoint_digest = 10;
+  string checkpoint_blob_key = 11;
+  bytes decision_answer_json = 12;
+}
+
+message ExecuteRequest {
+  AssignedTask task = 1;
+  // Host reverse RuntimeService endpoint (unix:// or tcp:// form).
+  string runtime_endpoint = 2;
+}
+
+message ArtifactRef {
+  string name = 1;
+  string blob_key = 2;
+  string digest = 3;
+  int64 size_bytes = 4;
+}
+
+message Outcome {
+  string status = 1;
+  string outcome_digest = 2;
+  repeated ArtifactRef artifact_refs = 3;
+  int64 finished_at_unix_nano = 4;
+}
+
+message Heartbeat {
+  string task_id = 1;
+  uint64 generation = 2;
+  uint64 attempt = 3;
+  string message = 4;
+}
+
+message Progress {
+  string task_id = 1;
+  uint64 checkpoint_seq = 2;
+  string message = 3;
+}
+
+message ExecuteEvent {
+  oneof kind {
+    Heartbeat heartbeat = 1;
+    Progress progress = 2;
+    Outcome outcome = 3;
+  }
+}
+
+message CancelRequest {
+  string task_id = 1;
+  string lease_id = 2;
+  string reason = 3;
+}
+
+message CancelResponse {
+  bool accepted = 1;
+  string reason = 2;
+}
+
+message PauseRequest {
+  string task_id = 1;
+  string lease_id = 2;
+  string reason = 3;
+}
+
+message PauseResponse {
+  bool accepted = 1;
+  string reason = 2;
+}
+
+message DescribeRuntimeRequest {}
+
+message SandboxCapability {
+  bool available = 1;
+  string endpoint = 2;
+}
+
+message LLMProxyCapability {
+  bool available = 1;
+  string socket_path = 2;
+  string container_socket_path = 3;
+  // Ephemeral single-attempt virtual token, never a real provider API key.
+  string virtual_token = 4;
+  string primary_upstream_host = 5;
+  repeated string env = 6;
+}
+
+message SessionCapability {
+  bool available = 1;
+  string endpoint = 2;
+}
+
+message RuntimeCapabilities {
+  SandboxCapability sandboxes = 1;
+  LLMProxyCapability llm_proxy = 2;
+  SessionCapability sessions = 3;
+  bool artifacts = 4;
+  bool checkpoints = 5;
+  bool events = 6;
+  bool decisions = 7;
+  bool pause = 8;
+}
+
+message DescribeRuntimeResponse {
+  string task_id = 1;
+  string lease_id = 2;
+  RuntimeCapabilities capabilities = 3;
+}
+
+message SaveCheckpointRequest {
+  uint64 seq = 1;
+  string outcome_digest = 2;
+  string blob_key = 3;
+  bytes data = 4;
+  int64 saved_at_unix_nano = 5;
+}
+
+message SaveCheckpointResponse {
+  uint64 seq = 1;
+}
+
+message EmitEventRequest {
+  string type = 1;
+  bytes payload = 2;
+  int64 created_at_unix_nano = 3;
+}
+
+message EmitEventResponse {}
+
+message PutArtifactRequest {
+  string key = 1;
+  string expected_sha256 = 2;
+  int64 size_bytes = 3;
+  bytes chunk = 4;
+}
+
+message PutArtifactResponse {
+  string key = 1;
+  string sha256 = 2;
+  int64 size_bytes = 3;
+}
+
+message GetArtifactRequest {
+  string key = 1;
+  string expected_sha256 = 2;
+}
+
+message ArtifactMeta {
+  string key = 1;
+  string sha256 = 2;
+  int64 size_bytes = 3;
+}
+
+message GetArtifactResponse {
+  oneof kind {
+    ArtifactMeta meta = 1;
+    bytes chunk = 2;
+  }
+}
+
+message AnswerDecisionRequest {
+  string id = 1;
+  string prompt = 2;
+  bytes answer_json = 3;
+}
+
+message AnswerDecisionResponse {}
+
+message WatchPauseRequest {
+  string task_id = 1;
+  string lease_id = 2;
+}
+
+message PauseEvent {
+  bool paused = 1;
+  string reason = 2;
+}

@@ -273,6 +273,13 @@
         "github.com/lonegunmanb/sofa/nib/model"
       ]
     },
+    "github.com/lonegunmanb/sofa/nib/worker/executor/process": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/worker/executor",
+        "github.com/lonegunmanb/sofa/pkg/nibexecutor/v1"
+      ]
+    },
     "github.com/lonegunmanb/sofa/nib/worker/secrets": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/model",

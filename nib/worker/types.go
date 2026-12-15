@@ -71,7 +71,7 @@ type Capacity struct {
 type Options struct {
 	ProcessID          string
 	AppID              string
-	Executors          *executor.BuiltinExecutor
+	Executors          executor.ExecutorRegistry
 	Capacity           Capacity
 	Taints             []string
 	HeartbeatInterval  time.Duration
@@ -147,18 +147,20 @@ func (a *activeTask) clearSecrets() {
 
 // TaskWorker is the standalone work executor process.
 type TaskWorker struct {
-	mu        sync.Mutex
-	opts      Options
-	processID string
-	appID     string
-	taints    []string
-	executors *executor.BuiltinExecutor
-	active    map[string]*activeTask
-	completed *assignmentLedger
-	heartbeat time.Duration
-	runCtx    context.Context
-	cancelRun context.CancelFunc
-	stopCh    chan struct{}
-	stopOnce  sync.Once
-	llmProxy  *llmproxy.Manager
+	mu                  sync.Mutex
+	opts                Options
+	processID           string
+	appID               string
+	taints              []string
+	executors           executor.ExecutorRegistry
+	advertisedExecutors []string
+	active              map[string]*activeTask
+	completed           *assignmentLedger
+	heartbeat           time.Duration
+	runCtx              context.Context
+	cancelRun           context.CancelFunc
+	stopCh              chan struct{}
+	stopOnce            sync.Once
+	closeExecOnce       sync.Once
+	llmProxy            *llmproxy.Manager
 }

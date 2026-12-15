@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -71,6 +72,8 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 	}, nil
 }
 
+const executorCloseTimeout = 10 * time.Second
+
 func cloneMap(in map[string]string) map[string]string {
 	if in == nil {
 		return nil
@@ -94,7 +97,8 @@ func (w *TaskWorker) AppID() string {
 	return w.appID
 }
 
-// SupportedExecutors returns exactly the executors that completed in-process registration.
+// SupportedExecutors returns the live executors proven by in-process
+// registration or successful plugin handshakes.
 func (w *TaskWorker) SupportedExecutors() []string {
 	return w.executors.SupportedExecutors()
 }
@@ -124,16 +128,18 @@ func (w *TaskWorker) HeartbeatInterval() time.Duration {
 func (w *TaskWorker) RegisterOnce(ctx context.Context) (*registry.RegisterProcessResp, error) {
 	w.mu.Lock()
 	req := w.registerRequestLocked()
+	advertised := append([]string(nil), req.SupportedExecutors...)
 	w.mu.Unlock()
 	resp, err := w.opts.Registry.RegisterProcess(ctx, req)
 	if err != nil {
 		return nil, err
 	}
+	w.mu.Lock()
+	w.advertisedExecutors = advertised
 	if resp != nil && resp.HeartbeatIntervalMs > 0 {
-		w.mu.Lock()
 		w.heartbeat = time.Duration(resp.HeartbeatIntervalMs) * time.Millisecond
-		w.mu.Unlock()
 	}
+	w.mu.Unlock()
 	return resp, nil
 }
 
@@ -158,6 +164,7 @@ func (w *TaskWorker) registerRequestLocked() *registry.RegisterProcessReq {
 // Start registers the worker and runs its heartbeat loop until ctx is cancelled.
 func (w *TaskWorker) Start(ctx context.Context) error {
 	if _, err := w.RegisterOnce(ctx); err != nil {
+		w.closeExecutors()
 		return err
 	}
 	for {
@@ -167,11 +174,13 @@ func (w *TaskWorker) Start(ctx context.Context) error {
 			timer.Stop()
 			w.stopActive(false)
 			w.closeLLMProxy()
+			w.closeExecutors()
 			return nil
 		case <-w.stopCh:
 			timer.Stop()
 			w.stopActive(false)
 			w.closeLLMProxy()
+			w.closeExecutors()
 			return nil
 		case <-timer.C:
 			if err := w.heartbeatOnce(ctx); err != nil {
@@ -188,18 +197,29 @@ func (w *TaskWorker) Stop() {
 		close(w.stopCh)
 		w.stopActive(true)
 		w.closeLLMProxy()
+		w.closeExecutors()
 	})
 }
 
 func (w *TaskWorker) heartbeatOnce(ctx context.Context) error {
-	pid := w.ProcessID()
 	resp, err := w.opts.Registry.Heartbeat(ctx, &registry.HeartbeatReq{
-		ProcessID:   pid,
+		ProcessID:   w.ProcessID(),
 		ActiveTasks: w.ActiveTasks(),
 	})
 	if err != nil {
 		return err
 	}
+	if err := w.applyHeartbeatResponse(ctx, resp); err != nil {
+		return err
+	}
+	if !w.executorSetChanged() {
+		return nil
+	}
+	_, err = w.RegisterOnce(ctx)
+	return err
+}
+
+func (w *TaskWorker) applyHeartbeatResponse(ctx context.Context, resp *registry.HeartbeatResp) error {
 	if resp == nil {
 		return nil
 	}
@@ -212,6 +232,25 @@ func (w *TaskWorker) heartbeatOnce(ctx context.Context) error {
 		w.mu.Unlock()
 	}
 	return nil
+}
+
+func (w *TaskWorker) executorSetChanged() bool {
+	current := w.executors.SupportedExecutors()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return !slices.Equal(current, w.advertisedExecutors)
+}
+
+func (w *TaskWorker) closeExecutors() {
+	w.closeExecOnce.Do(func() {
+		closer, ok := w.executors.(executor.ExecutorCloser)
+		if !ok {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), executorCloseTimeout)
+		defer cancel()
+		_ = closer.Close(ctx)
+	})
 }
 
 func (w *TaskWorker) selfFence(ctx context.Context, authoritativeTaints []string, known bool) error {
