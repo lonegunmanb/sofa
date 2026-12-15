@@ -92,6 +92,7 @@ func (s *runState) absorbWorkResult(workRes session.WorkResult) {
 	if len(workRes.Diaries) > 0 {
 		d := workRes.Diaries[len(workRes.Diaries)-1]
 		s.lastDiary = &d
+		s.absorbRecentDiaryInputs(workRes.Diaries)
 	}
 	if len(workRes.Outcome.ResultJSON) > 0 {
 		s.resultJSON = append([]byte(nil), workRes.Outcome.ResultJSON...)

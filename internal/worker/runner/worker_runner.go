@@ -243,6 +243,8 @@ type workAttemptParams struct {
 	BaseSession  harnessruntime.SessionConfig
 	Prompt       string
 	DiarySummary string
+	// InitialRecentDiaries seeds the Work session's bounded latest-two diary window.
+	InitialRecentDiaries []session.TimelineCheckpoint
 	// InitialUnrepliedHumanCount seeds the unreplied board-message hard gate from the bootstrap.
 	InitialUnrepliedHumanCount int
 	// ControlPlane persists sofa_post_message replies as agent conversation entries.

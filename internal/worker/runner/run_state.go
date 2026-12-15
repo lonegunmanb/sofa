@@ -168,6 +168,8 @@ type runState struct {
 	restoredCheckpointSeq uint64
 	diaryContext          string
 	recoveredQCPrompt     string
+	recentDiaries         []session.TimelineCheckpoint
+	recentDiarySeq        uint64
 
 	arbitrationExecuted         bool
 	forceFreshNextQC            bool
@@ -573,6 +575,7 @@ func (r *WorkerRunner) recoverRunCheckpoint(ctx context.Context, req NodeExecuti
 	case recErr == nil:
 		st.restoredCheckpointSeq = recRes.Record.Seq
 		st.diaryContext = recRes.DiaryPromptContext
+		st.seedRecentDiariesFromRecords(recRes.ChronologicalDiaries)
 	case errors.Is(recErr, checkpoint.ErrNoAlignedCheckpoint):
 		if st.baseSHA == "" {
 			var err error
@@ -653,6 +656,7 @@ func (r *WorkerRunner) loadBootstrapTimeline(ctx context.Context, req NodeExecut
 		); timeline != "" {
 			st.diaryContext = timeline
 		}
+		st.seedRecentDiariesFromBootstrap(bootstrap.Checkpoints, st.restoredCheckpointSeq)
 	}
 	st.bootstrapConversation = bootstrap.Conversation
 	st.bootstrapUnreplied = bootstrap.UnrepliedHumanCount

@@ -79,6 +79,9 @@ type GateControllerConfig struct {
 	// SessionRole identifies the session phase ("worker", "qc", "expert1", "expert2", ...).
 	// Read-only roles are exempt from the no-change checkpoint watchdog.
 	SessionRole string
+	// InitialRecentDiaries seeds the bounded recent-checkpoint diary window restored from persisted
+	// checkpoint records. It is ignored for read-only roles.
+	InitialRecentDiaries []TimelineCheckpoint
 	// NoChangeCheckpointSoftThreshold and NoChangeCheckpointHardThreshold configure the consecutive
 	// no-change checkpoint watchdog. Values <= 0 use the package defaults.
 	NoChangeCheckpointSoftThreshold int
@@ -142,6 +145,8 @@ type GateController struct {
 	hasOutcome                     bool
 	outcome                        PhaseOutcome
 	diaries                        []DiaryInput
+	recentDiaries                  []CheckpointDiary
+	recentDiarySeq                 uint64
 
 	turnBusinessTools    int
 	turnCheckpointCalls  int
@@ -194,7 +199,7 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		cfg.NoChangeCheckpointSoftThreshold,
 		cfg.NoChangeCheckpointHardThreshold,
 	)
-	return &GateController{
+	controller := &GateController{
 		hooks:                  hooks,
 		quota:                  cfg.Quota,
 		checkpointEveryRounds:  cfg.CheckpointEveryRounds,
@@ -219,6 +224,10 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		anonByTool:             make(map[string]int),
 		fallbackQuotaByCall:    make(map[string]*fallbackQuotaReservation),
 	}
+	if !isReadOnlyCheckpointRole(cfg.SessionRole) {
+		controller.recentDiaries, controller.recentDiarySeq = seedRecentDiaryWindow(cfg.InitialRecentDiaries)
+	}
+	return controller
 }
 
 // SetNegotiationOnly enables or disables the strict Worker negotiation tool lock.
@@ -242,6 +251,9 @@ func (g *GateController) SetSessionRole(role string) {
 	}
 	g.mu.Lock()
 	g.sessionRole = role
+	if isReadOnlyCheckpointRole(role) {
+		g.recentDiaries = nil
+	}
 	g.mu.Unlock()
 }
 
@@ -490,6 +502,44 @@ func (g *GateController) Diaries() []DiaryInput {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return slices.Clone(g.diaries)
+}
+
+// RecentDiaries returns a copy of the bounded latest-two checkpoint diary window. Read-only roles
+// always receive nil.
+func (g *GateController) RecentDiaries() []CheckpointDiary {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.recentDiaryEntriesLocked()
+}
+
+// RecentDiarySummary formats the bounded recent diary window for Work prompts. Read-only roles and
+// sessions without diaries receive an empty string.
+func (g *GateController) RecentDiarySummary() string {
+	if g == nil {
+		return ""
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return FormatRecentDiarySummary(g.recentDiaryEntriesLocked())
+}
+
+func (g *GateController) recentDiaryEntriesLocked() []CheckpointDiary {
+	if g == nil || isReadOnlyCheckpointRole(g.sessionRole) {
+		return nil
+	}
+	return cloneCheckpointDiaries(g.recentDiaries)
+}
+
+func (g *GateController) isReadOnlyRole() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return isReadOnlyCheckpointRole(g.sessionRole)
 }
 
 // PendingTurnInterjections returns every mid-turn interjection drained during
@@ -1169,7 +1219,13 @@ func (g *GateController) completeCheckpoint(diary DiaryInput, result CheckpointR
 	g.remediationExhausted = false
 	g.resetCheckpointCountersLocked(diary)
 	g.updateNoChangeWatchdogLocked(result)
-	return g.noChangeWatchdogReportLocked()
+	report := g.noChangeWatchdogReportLocked()
+	if report.Guidance != "" {
+		if summary := FormatRecentDiarySummary(g.recentDiaryEntriesLocked()); summary != "" {
+			report.Guidance = appendPromptSection(report.Guidance, summary)
+		}
+	}
+	return report
 }
 
 // resetCheckpointCountersLocked clears the periodic checkpoint accounting after a diary has been
@@ -1183,6 +1239,14 @@ func (g *GateController) resetCheckpointCountersLocked(diary DiaryInput) {
 	g.turnBusinessTools = 0
 	g.turnCheckpointCalls++
 	g.diaries = append(g.diaries, diary)
+	if isReadOnlyCheckpointRole(g.sessionRole) {
+		return
+	}
+	g.recentDiarySeq++
+	g.recentDiaries = append(g.recentDiaries, CheckpointDiaryFromInput(g.recentDiarySeq, diary))
+	if len(g.recentDiaries) > DefaultRecentDiaryMaxEntries {
+		g.recentDiaries = g.recentDiaries[len(g.recentDiaries)-DefaultRecentDiaryMaxEntries:]
+	}
 }
 
 // completePause ends the Work session after the Agent answered a controller pause request with

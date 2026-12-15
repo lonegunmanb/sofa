@@ -275,7 +275,7 @@ func (r *RetryExecutor) recoverStalledTurn(
 		return true, fmt.Errorf("resume stalled session: %w", err)
 	}
 	state.session = resumed
-	state.prompt = state.continuationPrompt
+	state.prompt = appendGateRecentDiarySummary(state.continuationPrompt, opts.Gates)
 	return false, nil
 }
 
@@ -323,7 +323,7 @@ func (r *RetryExecutor) reopenTurnAfterTransportFailure(
 	}
 	state.session = reopened
 	state.modelAttempt++
-	state.prompt = state.continuationPrompt
+	state.prompt = appendGateRecentDiarySummary(state.continuationPrompt, opts.Gates)
 	return false, nil
 }
 

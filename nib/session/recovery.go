@@ -98,6 +98,7 @@ type sessionRecovery struct {
 	opener          runtime.Opener
 	cleanConfig     runtime.SessionConfig
 	diarySummary    string
+	sessionRole     string
 	retryExec       *RetryExecutor
 	gates           *GateController
 	resumed         bool
@@ -185,10 +186,12 @@ func (r *sessionRecovery) recoveryPrompt() string {
 }
 
 func (r *sessionRecovery) latestDiarySummary() string {
+	if isReadOnlyCheckpointRole(r.sessionRole) || r.gates.isReadOnlyRole() {
+		return ""
+	}
 	if r.gates != nil {
-		diaries := r.gates.Diaries()
-		if len(diaries) > 0 {
-			return FormatDiarySummary(diaries[len(diaries)-1:])
+		if summary := r.gates.RecentDiarySummary(); summary != "" {
+			return summary
 		}
 	}
 	return strings.TrimSpace(r.diarySummary)

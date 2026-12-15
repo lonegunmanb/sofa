@@ -22,14 +22,17 @@ const (
 
 // WorkSessionConfig configures a single Work session execution loop.
 type WorkSessionConfig struct {
-	Opener        runtime.Opener
-	BaseSession   runtime.SessionConfig
-	Prompt        string
-	DiarySummary  string
-	ToolExecutor  *toolruntime.Executor
-	ToolBindings  []toolruntime.ToolBinding
-	MCPResources  []toolruntime.MCPResourceSpec
-	WritablePaths []string
+	Opener       runtime.Opener
+	BaseSession  runtime.SessionConfig
+	Prompt       string
+	DiarySummary string
+	// InitialRecentDiaries seeds the bounded recent checkpoint diary window restored from persisted
+	// checkpoints. It is ignored for read-only session roles.
+	InitialRecentDiaries []TimelineCheckpoint
+	ToolExecutor         *toolruntime.Executor
+	ToolBindings         []toolruntime.ToolBinding
+	MCPResources         []toolruntime.MCPResourceSpec
+	WritablePaths        []string
 	// HostWorkspaceDir is the host-side Git workspace used by the Windows-only sofa_git_chmod tool.
 	// It is empty for container sessions, which disables the tool.
 	HostWorkspaceDir string
@@ -261,14 +264,15 @@ type workPhaseSetup struct {
 }
 
 type openedPhaseSession struct {
-	session      runtime.Session
-	emit         func(runtime.Event)
-	closeCurrent func(runtime.Session)
-	recover      func(context.Context, runtime.Session, error, int) (runtime.Session, bool, error)
-	reopen       func(context.Context, string) (runtime.Session, error)
-	maxProtocol  int
-	maxTurns     int
-	terminalTool string
+	session                    runtime.Session
+	emit                       func(runtime.Event)
+	closeCurrent               func(runtime.Session)
+	recover                    func(context.Context, runtime.Session, error, int) (runtime.Session, bool, error)
+	reopen                     func(context.Context, string) (runtime.Session, error)
+	maxProtocol                int
+	maxTurns                   int
+	terminalTool               string
+	diarySummaryInSystemPrompt bool
 }
 
 func resolvePhaseTurnLimits(maxProtocol, maxTurns int) (int, int) {
@@ -299,22 +303,23 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 	}
 	defer func() { opened.closeCurrent(holder.current()) }()
 	outcome, err := driveTurnLoop(ctx, turnLoopParams{
-		Session:             opened.session,
-		RecoverSession:      opened.recover,
-		ReopenSession:       opened.reopen,
-		CloseSession:        opened.closeCurrent,
-		Gates:               setup.gates,
-		RetryExec:           setup.retryExec,
-		InitialPrompt:       cfg.Prompt,
-		MaxProtocolAttempts: opened.maxProtocol,
-		MaxTurns:            opened.maxTurns,
-		StallTimeout:        cfg.StallTimeout,
-		CheckInterval:       cfg.WatchdogCheckInterval,
-		OnEvent:             opened.emit,
-		AllowHumanPause:     true,
-		HasCustomTerminate:  setup.hasTerminate,
-		IsQC:                false,
-		NativeTerminalTool:  opened.terminalTool,
+		Session:                    opened.session,
+		RecoverSession:             opened.recover,
+		ReopenSession:              opened.reopen,
+		CloseSession:               opened.closeCurrent,
+		Gates:                      setup.gates,
+		RetryExec:                  setup.retryExec,
+		InitialPrompt:              cfg.Prompt,
+		MaxProtocolAttempts:        opened.maxProtocol,
+		MaxTurns:                   opened.maxTurns,
+		StallTimeout:               cfg.StallTimeout,
+		CheckInterval:              cfg.WatchdogCheckInterval,
+		OnEvent:                    opened.emit,
+		AllowHumanPause:            true,
+		HasCustomTerminate:         setup.hasTerminate,
+		IsQC:                       false,
+		NativeTerminalTool:         opened.terminalTool,
+		DiarySummaryInSystemPrompt: opened.diarySummaryInSystemPrompt,
 	})
 	return workPhaseResult(holder, setup, outcome, err)
 }
@@ -336,6 +341,7 @@ func prepareWorkPhase(cfg WorkSessionConfig, holder *sessionHolder) (*workPhaseS
 		Now:                             cfg.Now,
 		WritablePaths:                   cfg.WritablePaths,
 		SessionRole:                     cfg.SessionRole,
+		InitialRecentDiaries:            cfg.InitialRecentDiaries,
 		InitialUnrepliedHumanCount:      cfg.InitialUnrepliedHumanCount,
 		BoardHooks:                      cfg.BoardHooks,
 		PauseRequested:                  cfg.PauseRequested,
@@ -380,10 +386,12 @@ func openWorkPhaseSession(
 	setup *workPhaseSetup,
 	holder *sessionHolder,
 ) (*openedPhaseSession, error) {
-	sess, _, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, setup.sessionCfg, cfg.DiarySummary)
+	initialDiarySummary := effectiveWorkDiarySummary(setup.gates, cfg.SessionRole, cfg.DiarySummary)
+	sess, effectiveCfg, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, setup.sessionCfg, initialDiarySummary)
 	if err != nil {
 		return nil, err
 	}
+	diaryInSystemPrompt := initialDiarySummary != "" && strings.Contains(effectiveCfg.SystemPrompt, initialDiarySummary)
 	holder.set(sess)
 	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, sess.ID())
 	emit := func(ev runtime.Event) {
@@ -396,9 +404,10 @@ func openWorkPhaseSession(
 		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
 	}
 	recovery := newSessionRecovery(
-		cfg.Opener, setup.sessionCfg, cfg.DiarySummary, setup.retryExec, setup.gates,
+		cfg.Opener, setup.sessionCfg, initialDiarySummary, setup.retryExec, setup.gates,
 		strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "", emit, cfg.OnSessionOpened,
 	)
+	recovery.sessionRole = cfg.SessionRole
 	recoverSession := func(rctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error) {
 		fresh, recovered, recoverErr := recovery.recover(rctx, current, cause, completedTurns, closeCurrent)
 		if recovered {
@@ -406,8 +415,10 @@ func openWorkPhaseSession(
 		}
 		return fresh, recovered, recoverErr
 	}
-	reopenSession := newSessionReopener(
-		setup.retryExec, cfg.Opener, setup.sessionCfg, cfg.DiarySummary, cfg.OnSessionOpened, holder.set,
+	reopenSession := newSessionReopenerWithSummary(
+		setup.retryExec, cfg.Opener, setup.sessionCfg,
+		func() string { return effectiveWorkDiarySummary(setup.gates, cfg.SessionRole, cfg.DiarySummary) },
+		cfg.OnSessionOpened, holder.set,
 	)
 	maxProto, maxTurns := resolvePhaseTurnLimits(cfg.MaxProtocolAttempts, cfg.MaxTurns)
 	terminalTool := ToolSofaCompleteWork
@@ -415,15 +426,28 @@ func openWorkPhaseSession(
 		terminalTool = customTerminateToolName(cfg.ToolBindings)
 	}
 	return &openedPhaseSession{
-		session:      sess,
-		emit:         emit,
-		closeCurrent: closeCurrent,
-		recover:      recoverSession,
-		reopen:       reopenSession,
-		maxProtocol:  maxProto,
-		maxTurns:     maxTurns,
-		terminalTool: terminalTool,
+		session:                    sess,
+		emit:                       emit,
+		closeCurrent:               closeCurrent,
+		recover:                    recoverSession,
+		reopen:                     reopenSession,
+		maxProtocol:                maxProto,
+		maxTurns:                   maxTurns,
+		terminalTool:               terminalTool,
+		diarySummaryInSystemPrompt: diaryInSystemPrompt,
 	}, nil
+}
+
+func effectiveWorkDiarySummary(gates *GateController, role, fallback string) string {
+	if isReadOnlyCheckpointRole(role) || gates.isReadOnlyRole() {
+		return ""
+	}
+	if gates != nil {
+		if summary := gates.RecentDiarySummary(); summary != "" {
+			return summary
+		}
+	}
+	return strings.TrimSpace(fallback)
 }
 
 func workPhaseResult(holder *sessionHolder, setup *workPhaseSetup, outcome PhaseOutcome, err error) (WorkResult, error) {
@@ -550,6 +574,7 @@ func openQCPhaseSession(
 		cfg.Opener, setup.sessionCfg, "", setup.retryExec, setup.gates,
 		strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "", emit, cfg.OnSessionOpened,
 	)
+	recovery.sessionRole = "qc"
 	recoverSession := func(rctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error) {
 		fresh, recovered, recoverErr := recovery.recover(rctx, current, cause, completedTurns, closeCurrent)
 		if recovered {
@@ -949,6 +974,10 @@ type turnLoopParams struct {
 	HasCustomTerminate  bool
 	IsQC                bool
 	ProtocolReminder    string
+	// DiarySummaryInSystemPrompt records that the first opened session already received the recent
+	// diary summary in its SystemPrompt (SESSION_NOT_FOUND fallback), so the first turn must not
+	// append it again.
+	DiarySummaryInSystemPrompt bool
 	// NativeTerminalTool names the phase's native terminal tool so the
 	// pseudo-XML corrective nudge can point at the real call.
 	NativeTerminalTool string
@@ -1046,6 +1075,9 @@ func firstTurnPrompt(ctx context.Context, p turnLoopParams) (string, error) {
 	if p.Gates.PauseRequested() {
 		prompt = appendPromptSection(prompt, pauseReminderPrompt)
 	}
+	if !p.IsQC && !p.DiarySummaryInSystemPrompt {
+		prompt = appendGateRecentDiarySummary(prompt, p.Gates)
+	}
 	return prompt, nil
 }
 
@@ -1087,7 +1119,11 @@ func continuationPromptForGateState(
 		if before.checkpointPending && acc.CheckpointCalls == 0 {
 			protocolAttempts++
 		}
-		return checkpointReminderPrompt(), protocolAttempts
+		prompt := checkpointReminderPrompt()
+		if !p.IsQC {
+			prompt = appendGateRecentDiarySummary(prompt, p.Gates)
+		}
+		return prompt, protocolAttempts
 	case p.Gates.MustPauseForHuman():
 		if before.mustPause && acc.BusinessToolCalls == 0 && acc.CheckpointCalls == 0 {
 			protocolAttempts++
@@ -1108,7 +1144,7 @@ func defaultContinuationPromptForTurn(p turnLoopParams, acc TurnAccounting) stri
 	if p.IsQC {
 		return qcProtocolReminderPrompt()
 	}
-	return workContinuationPrompt(p.HasCustomTerminate, acc.RejectedHandoffs > 0)
+	return appendGateRecentDiarySummary(workContinuationPrompt(p.HasCustomTerminate, acc.RejectedHandoffs > 0), p.Gates)
 }
 
 func assembleNegotiationSessionConfig(
@@ -1226,11 +1262,30 @@ func newSessionReopener(
 	onSessionOpened func(sessionID string, caps runtime.Capabilities),
 	setActive func(runtime.Session),
 ) func(ctx context.Context, resumeSessionID string) (runtime.Session, error) {
+	return newSessionReopenerWithSummary(
+		retryExec, opener, base,
+		func() string { return diarySummary },
+		onSessionOpened, setActive,
+	)
+}
+
+func newSessionReopenerWithSummary(
+	retryExec *RetryExecutor,
+	opener runtime.Opener,
+	base runtime.SessionConfig,
+	diarySummary func() string,
+	onSessionOpened func(sessionID string, caps runtime.Capabilities),
+	setActive func(runtime.Session),
+) func(ctx context.Context, resumeSessionID string) (runtime.Session, error) {
 	return func(ctx context.Context, resumeSessionID string) (runtime.Session, error) {
 		cfg := base
 		cfg.SessionID = ""
 		cfg.ResumeSessionID = resumeSessionID
-		fresh, _, err := retryExec.OpenWithRetryOnce(ctx, opener, cfg, diarySummary)
+		summary := ""
+		if diarySummary != nil {
+			summary = diarySummary()
+		}
+		fresh, _, err := retryExec.OpenWithRetryOnce(ctx, opener, cfg, summary)
 		if err != nil {
 			return nil, err
 		}
