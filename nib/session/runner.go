@@ -283,6 +283,7 @@ type openedPhaseSession struct {
 	closeCurrent               func(runtime.Session)
 	recover                    func(context.Context, runtime.Session, error, int) (runtime.Session, bool, error)
 	reopen                     func(context.Context, string) (runtime.Session, error)
+	holder                     *sessionHolder
 	maxProtocol                int
 	maxTurns                   int
 	terminalTool               string
@@ -316,7 +317,27 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 		return WorkResult{}, err
 	}
 	defer func() { opened.closeCurrent(holder.current()) }()
-	outcome, err := driveTurnLoop(ctx, turnLoopParams{
+	return workPhaseResultFromDrive(ctx, cfg, setup, opened, holder)
+}
+
+func workPhaseResultFromDrive(
+	ctx context.Context,
+	cfg WorkSessionConfig,
+	setup *workPhaseSetup,
+	opened *openedPhaseSession,
+	holder *sessionHolder,
+) (WorkResult, error) {
+	outcome, err := driveWorkPhase(ctx, cfg, setup, opened)
+	return workPhaseResult(holder, setup, outcome, err)
+}
+
+func driveWorkPhase(
+	ctx context.Context,
+	cfg WorkSessionConfig,
+	setup *workPhaseSetup,
+	opened *openedPhaseSession,
+) (PhaseOutcome, error) {
+	return driveTurnLoop(ctx, turnLoopParams{
 		Session:                    opened.session,
 		RecoverSession:             opened.recover,
 		ReopenSession:              opened.reopen,
@@ -334,8 +355,10 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 		IsQC:                       false,
 		NativeTerminalTool:         opened.terminalTool,
 		DiarySummaryInSystemPrompt: opened.diarySummaryInSystemPrompt,
+		RotateForContextHandoff: func(rctx context.Context) (runtime.Session, func(runtime.Event), string, error) {
+			return rotateSessionForContextHandoff(rctx, cfg, setup, opened)
+		},
 	})
-	return workPhaseResult(holder, setup, outcome, err)
 }
 
 func prepareWorkPhase(cfg WorkSessionConfig, holder *sessionHolder) (*workPhaseSetup, error) {
@@ -408,26 +431,26 @@ func openWorkPhaseSession(
 	holder *sessionHolder,
 ) (*openedPhaseSession, error) {
 	initialDiarySummary := effectiveWorkDiarySummary(setup.gates, cfg.SessionRole, cfg.DiarySummary)
+	if caps, capsErr := cfg.Opener.Capabilities(ctx); capsErr == nil {
+		setup.gates.SetCapabilities(caps)
+	}
 	sess, effectiveCfg, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, setup.sessionCfg, initialDiarySummary)
 	if err != nil {
 		return nil, err
 	}
 	diaryInSystemPrompt := initialDiarySummary != "" && strings.Contains(effectiveCfg.SystemPrompt, initialDiarySummary)
 	holder.set(sess)
-	emit := func(ev runtime.Event) {
-		if stamped := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, holder.sessionID(), cfg.Model); stamped != nil {
-			stamped(ev)
-		}
-	}
+	emit := newWorkSessionEmitter(cfg, setup, holder, setup.gates.SessionGeneration())
 	setup.relay.set(emit)
 	setup.gates.SeedWorkspaceBaseline(ctx)
 	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, sess.ID())
+	relayEmit := setup.relay.forward
 	closeCurrent := func(current runtime.Session) {
-		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
+		closeSessionBounded(current, cfg.SessionCloseTimeout, relayEmit, cfg.SessionRole, cfg.Round, cfg.Model)
 	}
 	recovery := newSessionRecovery(
 		cfg.Opener, setup.sessionCfg, initialDiarySummary, setup.retryExec, setup.gates,
-		strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "", emit, cfg.OnSessionOpened,
+		strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "", relayEmit, cfg.OnSessionOpened,
 	)
 	recovery.sessionRole = cfg.SessionRole
 	recoverSession := func(rctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error) {
@@ -453,11 +476,152 @@ func openWorkPhaseSession(
 		closeCurrent:               closeCurrent,
 		recover:                    recoverSession,
 		reopen:                     reopenSession,
+		holder:                     holder,
 		maxProtocol:                maxProto,
 		maxTurns:                   maxTurns,
 		terminalTool:               terminalTool,
 		diarySummaryInSystemPrompt: diaryInSystemPrompt,
 	}, nil
+}
+
+func newWorkSessionEmitter(
+	cfg WorkSessionConfig,
+	setup *workPhaseSetup,
+	holder *sessionHolder,
+	gen uint64,
+) func(runtime.Event) {
+	return func(ev runtime.Event) {
+		if setup.gates != nil && setup.gates.ObserveSessionEvent(gen, ev) {
+			setup.gates.EnqueueCompactionRecoverySnapshot()
+		}
+		if stamped := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, holder.sessionID(), cfg.Model); stamped != nil {
+			stamped(ev)
+		}
+	}
+}
+
+func rotateSessionForContextHandoff(
+	ctx context.Context,
+	cfg WorkSessionConfig,
+	setup *workPhaseSetup,
+	opened *openedPhaseSession,
+) (runtime.Session, func(runtime.Event), string, error) {
+	if opened.holder == nil || opened.holder.current() == nil {
+		return nil, nil, "", errors.New("context handoff rotation requires an active session holder")
+	}
+	opened.closeCurrent(opened.holder.current())
+	setup.gates.AdvanceGeneration()
+	nextEmit := newWorkSessionEmitter(cfg, setup, opened.holder, setup.gates.SessionGeneration())
+	setup.relay.set(nextEmit)
+	snap := setup.gates.SampleHandoffWorkspaceSnapshot(ctx)
+	fresh, err := openFreshHandoffSession(ctx, cfg, setup)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	opened.holder.set(fresh)
+	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, fresh.ID())
+	prompt := buildWatermarkHandoffPrompt(cfg.Prompt, setup.gates, snap)
+	opened.session = fresh
+	opened.emit = nextEmit
+	return fresh, nextEmit, prompt, nil
+}
+
+func openFreshHandoffSession(
+	ctx context.Context,
+	cfg WorkSessionConfig,
+	setup *workPhaseSetup,
+) (runtime.Session, error) {
+	freshCfg := setup.sessionCfg
+	freshCfg.SessionID = ""
+	freshCfg.ResumeSessionID = ""
+	fresh, _, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, freshCfg, "")
+	if err != nil {
+		return nil, fmt.Errorf("open fresh session after context handoff: %w", err)
+	}
+	return fresh, nil
+}
+
+func buildWatermarkHandoffPrompt(initialPrompt string, gates *GateController, snap WorkspaceSnapshot) string {
+	sections := make([]string, 0, 5)
+	sections = append(sections,
+		"[HARNESS CONTEXT HANDOFF]\nA fresh 0%-load session continues after the 80% context watermark checkpoint. Use the persisted facts below before re-reading files.",
+		"## 1. Original Task Goal\n"+strings.TrimSpace(initialPrompt),
+		"## 2. Persisted Handoff Facts\n"+handoffFactsSection(gates),
+		"## 3. Workspace Diff & Recent Commits\n"+handoffWorkspaceChangesSection(snap),
+		"## 4. Workspace Status & Pending Human Messages\n"+handoffStatusSection(gates, snap),
+	)
+	return strings.Join(sections, "\n\n")
+}
+
+func handoffFactsSection(gates *GateController) string {
+	if gates == nil {
+		return "(no persisted facts available)"
+	}
+	if diary := strings.TrimSpace(FormatHandoffDiarySummary(gates.RecentDiaries())); diary != "" {
+		return diary
+	}
+	if ledger := strings.TrimSpace(gates.FactLedgerSnapshot()); ledger != "" {
+		return ledger
+	}
+	return "(no diary or fact ledger recorded; inspect only targeted files as needed)"
+}
+
+func handoffWorkspaceChangesSection(snap WorkspaceSnapshot) string {
+	var b strings.Builder
+	if diff := strings.TrimSpace(snap.DiffStat); diff != "" {
+		b.WriteString("### DiffStat\n")
+		b.WriteString(diff)
+		b.WriteString("\n")
+	}
+	if commits := strings.TrimSpace(snap.RecentCommits); commits != "" {
+		b.WriteString("### Recent Commits\n")
+		b.WriteString(commits)
+		b.WriteString("\n")
+	}
+	if b.Len() == 0 {
+		return "(workspace diff and recent commits unavailable)"
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func handoffStatusSection(gates *GateController, snap WorkspaceSnapshot) string {
+	var b strings.Builder
+	status := strings.TrimSpace(snap.StatusShort)
+	if status == "" {
+		b.WriteString("(working tree clean or status unavailable)")
+	} else {
+		b.WriteString("```\n")
+		b.WriteString(status)
+		b.WriteString("\n```")
+	}
+	if gates != nil {
+		if pending := gates.PendingTurnInterjections(); len(pending) > 0 {
+			b.WriteString("\n\n")
+			b.WriteString(formatInterjectionsContext(pending))
+		}
+		gates.MarkRecoveryInterjectionsDelivered()
+	}
+	return b.String()
+}
+
+func buildBlindDenyFeedbackPrompt(reasons []string) string {
+	var b strings.Builder
+	b.WriteString("[HARNESS GATE FEEDBACK]\n")
+	b.WriteString("The host interrupted the previous turn because PreToolUse deny reasons cannot be surfaced inline. Apply these gate decisions in the next turn:")
+	seen := make(map[string]struct{}, len(reasons))
+	for _, reason := range reasons {
+		reason = strings.TrimSpace(reason)
+		if reason == "" {
+			continue
+		}
+		if _, ok := seen[reason]; ok {
+			continue
+		}
+		seen[reason] = struct{}{}
+		b.WriteString("\n- ")
+		b.WriteString(reason)
+	}
+	return b.String()
 }
 
 func effectiveWorkDiarySummary(gates *GateController, role, fallback string) string {
@@ -1025,6 +1189,9 @@ type turnLoopParams struct {
 	// NativeTerminalTool names the phase's native terminal tool so the
 	// pseudo-XML corrective nudge can point at the real call.
 	NativeTerminalTool string
+	// RotateForContextHandoff is set by Work phases to perform the serialized
+	// CloseSession -> AdvanceGeneration -> WorkspaceProbe -> OpenFreshSession handoff.
+	RotateForContextHandoff func(ctx context.Context) (runtime.Session, func(runtime.Event), string, error)
 }
 
 func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) {
@@ -1037,17 +1204,6 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 	// XML (or mentions ToolSearch) instead of calling a native tool can be nudged
 	// before it burns the whole max_protocol_attempts budget.
 	var turnText strings.Builder
-	forwardEvent := p.OnEvent
-	p.OnEvent = func(ev runtime.Event) {
-		switch ev.Kind {
-		case runtime.EventAssistantMessage, runtime.EventAssistantMessageDelta:
-			turnText.WriteString(ev.Text)
-		}
-		if forwardEvent != nil {
-			forwardEvent(ev)
-		}
-	}
-
 	for turns < p.MaxTurns {
 		// Pre-turn interjections are merged into the single first prompt so a human message before the
 		// first turn never consumes a dedicated turn nor causes InitialPrompt to be sent twice.
@@ -1065,28 +1221,35 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 			mustPause:         p.Gates.MustPauseForHuman(),
 			pauseRequested:    p.Gates.PauseRequested(),
 		}
-
 		turnText.Reset()
-		summary, err := runOneTurn(ctx, p, nextPrompt)
+		observer := turnEventObserver(&turnText, p.OnEvent)
+		summary, preemptReason, err := runOneTurn(ctx, p, nextPrompt, observer)
+		if out, ok := p.Gates.Outcome(); ok {
+			return out, nil
+		}
 		if err != nil {
-			if p.RecoverSession != nil {
-				next, recovered, recoverErr := p.RecoverSession(ctx, p.Session, err, turns)
-				if recoverErr != nil {
-					return PhaseOutcome{}, recoverErr
-				}
-				if recovered {
-					p.Session = next
-					continue
-				}
+			next, recovered, recoverErr := recoverTurnAfterError(ctx, p, turns, err)
+			if recoverErr != nil {
+				return PhaseOutcome{}, recoverErr
+			}
+			if recovered {
+				p.Session = next
+				continue
 			}
 			return PhaseOutcome{}, err
 		}
 		turns++
-
-		if out, ok := p.Gates.Outcome(); ok {
-			return out, nil
+		if preemptReason != TurnPreemptNone {
+			handled, prompt, preemptErr := handleTurnPreemption(ctx, &p, preemptReason)
+			if preemptErr != nil {
+				return PhaseOutcome{}, preemptErr
+			}
+			if handled {
+				nextPrompt = prompt
+				scheduledSent = true
+				continue
+			}
 		}
-
 		nextPrompt, protocolAttempts, err = nextTurnPromptAfterResult(p, summary, turnText.String(), before, protocolAttempts)
 		if err != nil {
 			return PhaseOutcome{}, err
@@ -1097,6 +1260,46 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 	}
 
 	return PhaseOutcome{}, fmt.Errorf("%w: exceeded max turn safety ceiling (%d)", ErrProtocolAttemptsExhausted, p.MaxTurns)
+}
+
+func recoverTurnAfterError(
+	ctx context.Context,
+	p turnLoopParams,
+	turns int,
+	turnErr error,
+) (runtime.Session, bool, error) {
+	if p.RecoverSession == nil {
+		return nil, false, nil
+	}
+	next, recovered, recoverErr := p.RecoverSession(ctx, p.Session, turnErr, turns)
+	if recoverErr != nil {
+		return nil, false, recoverErr
+	}
+	return next, recovered, nil
+}
+
+func handleTurnPreemption(
+	ctx context.Context,
+	p *turnLoopParams,
+	reason TurnPreemptReason,
+) (bool, string, error) {
+	switch reason {
+	case TurnPreemptContextHandoff:
+		if p.RotateForContextHandoff == nil {
+			return false, "", errors.New("context handoff preemption has no rotation handler")
+		}
+		fresh, freshEmit, prompt, err := p.RotateForContextHandoff(ctx)
+		if err != nil {
+			return false, "", err
+		}
+		p.Session = fresh
+		p.OnEvent = freshEmit
+		return true, prompt, nil
+	case TurnPreemptBlindGateDeny:
+		return true, buildBlindDenyFeedbackPrompt(p.Gates.DrainBlindDenyReasons()), nil
+	default:
+		return false, "", nil
+	}
 }
 
 type turnGateFlags struct {
@@ -1284,16 +1487,40 @@ func emitSessionWarning(onEvent func(runtime.Event), role string, round int, mod
 	})
 }
 
-func runOneTurn(ctx context.Context, p turnLoopParams, prompt string) (runtime.TurnSummary, error) {
-	p.Gates.BeginTurn()
-	return p.RetryExec.RunTurnWithRetryAndWatchdog(ctx, p.Session, prompt, WatchdogTurnOptions{
+func runOneTurn(
+	ctx context.Context,
+	p turnLoopParams,
+	prompt string,
+	onEvent func(runtime.Event),
+) (runtime.TurnSummary, TurnPreemptReason, error) {
+	if p.Gates != nil {
+		p.Gates.BeginTurn()
+	}
+	var preemptCh <-chan TurnPreemptReason
+	if p.Gates != nil {
+		preemptCh = p.Gates.PreemptCh()
+	}
+	return p.RetryExec.RunTurnWithPreemption(ctx, p.Session, prompt, WatchdogTurnOptions{
 		Gates:         p.Gates,
 		StallTimeout:  p.StallTimeout,
 		CheckInterval: p.CheckInterval,
-		OnEvent:       p.OnEvent,
+		OnEvent:       onEvent,
 		Reopen:        p.ReopenSession,
 		CloseSession:  p.CloseSession,
+		PreemptCh:     preemptCh,
 	})
+}
+
+func turnEventObserver(turnText *strings.Builder, emitter func(runtime.Event)) func(runtime.Event) {
+	return func(ev runtime.Event) {
+		switch ev.Kind {
+		case runtime.EventAssistantMessage, runtime.EventAssistantMessageDelta:
+			turnText.WriteString(ev.Text)
+		}
+		if emitter != nil {
+			emitter(ev)
+		}
+	}
 }
 
 // newSessionReopener reopens a dead harness session through the phase Opener. The latest session ID

@@ -12,6 +12,8 @@ import (
 type inFlightReadRecord struct {
 	canonicalReadKey string
 	commandPreview   string
+	category         runtime.ToolCategory
+	argsJSON         []byte
 }
 
 const eventFallbackHookPrefix = "event-"
@@ -97,6 +99,10 @@ func (g *GateController) resolveWorkspaceSnapshotLocked(sampled sampledWorkspace
 	if sampled.seq > g.lastWorkspaceProbeSeq {
 		g.lastWorkspaceProbeSeq = sampled.seq
 		g.lastWorkspaceDigest = sampled.snapshot.Digest
+		if g.factLedger != nil {
+			g.factLedger.ObserveSnapshot(g.lastChangedFiles, sampled.snapshot)
+		}
+		g.lastChangedFiles = append([]string(nil), sampled.snapshot.ChangedFiles...)
 		return sampled.snapshot.Digest, false
 	}
 	if sampled.snapshot.Digest != g.lastWorkspaceDigest {
@@ -163,6 +169,8 @@ func (g *GateController) rememberReadMetaLocked(input runtime.PreToolUseInput) {
 	record := inFlightReadRecord{
 		canonicalReadKey: readKey,
 		commandPreview:   input.CommandPreview,
+		category:         input.Category,
+		argsJSON:         append([]byte(nil), input.ArgumentsJSON...),
 	}
 	key := correlationKey(input.ToolCallID)
 	if key == "" {
@@ -239,6 +247,10 @@ func (g *GateController) PostToolUseContext(
 		sampled,
 		eventFallback,
 	)
+	handoffPreempt := false
+	if !isExemptProtocolTool(input.ToolName) {
+		handoffPreempt = g.finishHandoffAfterToolLocked()
+	}
 	supportsContext := g.supportsPostToolContext
 	if eventFallback {
 		entryAdvisory := ""
@@ -251,6 +263,9 @@ func (g *GateController) PostToolUseContext(
 		g.queuePendingAdvisoryLocked(advisory)
 	}
 	g.mu.Unlock()
+	if handoffPreempt {
+		g.signalPreempt(TurnPreemptContextHandoff)
+	}
 	if advisory == "" || !supportsContext {
 		return runtime.PostToolUseOutput{}, nil
 	}
@@ -424,6 +439,25 @@ func (g *GateController) settleNonHostReadBudgetLocked(
 	if g.readDedup != nil && meta.canonicalReadKey != "" {
 		parts = appendAdvisory(parts, g.readDedup.RecordAfter(meta.canonicalReadKey))
 	}
+	if !isProtocol && g.factLedger != nil {
+		commandPreview := meta.commandPreview
+		if commandPreview == "" {
+			commandPreview = input.CommandPreview
+		}
+		category := meta.category
+		if category == runtime.ToolCategoryUnspecified && isKnownWriteTool(input.ToolName) {
+			category = runtime.ToolCategoryWrite
+		}
+		g.factLedger.RecordAction(
+			category,
+			input.ToolName,
+			meta.argsJSON,
+			commandPreview,
+			input.Succeeded,
+			input.HasExitCode,
+			input.ExitCode,
+		)
+	}
 	stallAdvisory := ""
 	if !isProtocol {
 		stallAdvisory = g.postCommitStallAdvisoryLocked()
@@ -561,6 +595,9 @@ func (g *GateController) settleHostReadBudgetLocked(
 	}
 	if digest != "" && g.readDedup != nil {
 		g.readDedup.OnDigestChanged(digest)
+	}
+	if kind == HostToolReadOnly && succeeded && g.factLedger != nil {
+		g.factLedger.RecordRead(toolName, argsJSON, "")
 	}
 	var parts []string
 	if g.readBucket != nil {

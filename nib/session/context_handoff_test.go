@@ -317,7 +317,8 @@ func runWorkPhaseWithGates(ctx context.Context, cfg WorkSessionConfig) (WorkResu
 	}
 	defer func() { opened.closeCurrent(holder.current()) }()
 	outcome, err := driveWorkPhase(ctx, cfg, setup, opened)
-	return workPhaseResult(holder, setup, outcome, err), setup.gates, err
+	res, resErr := workPhaseResult(holder, setup, outcome, err)
+	return res, setup.gates, resErr
 }
 
 func TestWatermarkHandoff_80PercentDrainsToCheckpointAndOpensFreshSession(t *testing.T) {

@@ -72,6 +72,16 @@ func (g *ContextGovernor) HandoffRotations() int {
 	return g.handoffRotations
 }
 
+// HandoffCheckpointReady reports whether the draining cycle has persisted its handoff checkpoint.
+func (g *ContextGovernor) HandoffCheckpointReady() bool {
+	return g.handoffCheckpointReady
+}
+
+// HandoffGraceRemaining reports how many non-read tool calls remain in the draining grace window.
+func (g *ContextGovernor) HandoffGraceRemaining() int {
+	return g.handoffGraceRemaining
+}
+
 // ForcedLedgerHandoff reports whether the five-call grace expired without a checkpoint.
 func (g *ContextGovernor) ForcedLedgerHandoff() bool {
 	return g.forcedLedgerHandoff
@@ -88,6 +98,8 @@ func (g *ContextGovernor) AdvanceGeneration() {
 	g.generation++
 	g.handoffDraining = false
 	g.handoffGraceRemaining = 0
+	g.handoffCheckpointReady = false
+	g.forcedLedgerHandoff = false
 	g.lastPressure = runtime.ContextPressure{}
 	g.highWaterTokens = 0
 	g.reinjectedAtSample = 0
@@ -142,6 +154,8 @@ func (g *ContextGovernor) ObserveCompactionCompleted(gen uint64) bool {
 	}
 	g.handoffDraining = false
 	g.handoffGraceRemaining = 0
+	g.handoffCheckpointReady = false
+	g.forcedLedgerHandoff = false
 	if g.reinjectedRecorded && g.reinjectedAtSample == g.sampleSeq {
 		g.highWaterTokens = 0
 		return false
@@ -159,6 +173,7 @@ func (g *ContextGovernor) MarkHandoffCheckpointReady() bool {
 	}
 	g.handoffRotations++
 	g.handoffCheckpointReady = true
+	g.forcedLedgerHandoff = false
 	return true
 }
 
@@ -178,6 +193,7 @@ func (g *ContextGovernor) MaybeForceLedgerHandoff() bool {
 		return false
 	}
 	g.forcedLedgerHandoff = true
+	g.handoffRotations++
 	return true
 }
 
@@ -259,6 +275,8 @@ func (g *ContextGovernor) observeSample(curr, floor int64) bool {
 		g.highWaterTokens = curr
 		g.handoffDraining = false
 		g.handoffGraceRemaining = 0
+		g.handoffCheckpointReady = false
+		g.forcedLedgerHandoff = false
 		return true
 	}
 	if curr > g.highWaterTokens {
