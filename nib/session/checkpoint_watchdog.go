@@ -13,6 +13,12 @@ const (
 	// DefaultNoChangeCheckpointHardThreshold is the number of consecutive no-change
 	// checkpoints before the Work session escalates to a hard progress-or-decision warning.
 	DefaultNoChangeCheckpointHardThreshold = 8
+	// DefaultPostCommitStallSoftThreshold is the number of consecutive tool calls without
+	// any workspace file change before the post-commit stall soft warning is raised.
+	DefaultPostCommitStallSoftThreshold = 45
+	// DefaultPostCommitStallHardThreshold is the number of consecutive tool calls without
+	// any workspace file change before the post-commit stall hard warning is raised.
+	DefaultPostCommitStallHardThreshold = 60
 )
 
 // CheckpointResult reports the workspace outcome of a persisted checkpoint. NoChanges is the
@@ -38,9 +44,10 @@ type CheckpointProgressHooks interface {
 }
 
 type checkpointWatchdogReport struct {
-	Count    int
-	Warning  string
-	Guidance string
+	Count                  int
+	CallsSinceLastMutation int
+	Warning                string
+	Guidance               string
 }
 
 func requestCheckpoint(
@@ -83,7 +90,23 @@ func resolveNoChangeThresholds(soft, hard int) (int, int) {
 	return soft, hard
 }
 
+func resolvePostCommitStallThresholds(soft, hard int) (int, int) {
+	if soft <= 0 {
+		soft = DefaultPostCommitStallSoftThreshold
+	}
+	if hard <= 0 {
+		hard = DefaultPostCommitStallHardThreshold
+	}
+	if hard < soft {
+		hard = soft
+	}
+	return soft, hard
+}
+
 func (g *GateController) updateNoChangeWatchdogLocked(result CheckpointResult) {
+	if g.handoffDraining {
+		return
+	}
 	if isReadOnlyCheckpointRole(g.sessionRole) {
 		g.consecutiveNoChangeCheckpoints = 0
 		return
@@ -125,21 +148,30 @@ func (g *GateController) recordLegacyCheckpointLocked(commitSHA string) {
 
 func (g *GateController) noChangeWatchdogReportLocked() checkpointWatchdogReport {
 	count := g.consecutiveNoChangeCheckpoints
-	if count < g.noChangeSoftThreshold {
-		return checkpointWatchdogReport{Count: count}
+	callsStalled := g.callsSinceLastMutationLocked()
+	softStall, hardStall := g.resolvedPostCommitStallThresholdsLocked()
+	report := checkpointWatchdogReport{Count: count, CallsSinceLastMutation: callsStalled}
+	switch {
+	case callsStalled >= hardStall:
+		report.Warning = postCommitStallHardWarning(callsStalled)
+		report.Guidance = g.noChangeGuidance(postCommitStallHardGuidance())
+	case count >= g.noChangeHardThreshold:
+		report.Warning = noChangeHardWarning(count)
+		report.Guidance = g.noChangeGuidance(noChangeHardGuidance())
+	case callsStalled >= softStall:
+		report.Warning = postCommitStallSoftWarning(callsStalled)
+		report.Guidance = g.noChangeGuidance(postCommitStallSoftGuidance())
+	case count >= g.noChangeSoftThreshold:
+		report.Warning = noChangeSoftWarning(count)
+		report.Guidance = g.noChangeGuidance(noChangeSoftGuidance())
+	default:
+		return report
 	}
-	if count >= g.noChangeHardThreshold {
-		return checkpointWatchdogReport{
-			Count:    count,
-			Warning:  noChangeHardWarning(count),
-			Guidance: g.noChangeGuidance(noChangeHardGuidance()),
-		}
-	}
-	return checkpointWatchdogReport{
-		Count:    count,
-		Warning:  noChangeSoftWarning(count),
-		Guidance: g.noChangeGuidance(noChangeSoftGuidance()),
-	}
+	return report
+}
+
+func (g *GateController) resolvedPostCommitStallThresholdsLocked() (int, int) {
+	return resolvePostCommitStallThresholds(g.postCommitStallSoftThreshold, g.postCommitStallHardThreshold)
 }
 
 func (g *GateController) noChangeGuidance(base string) string {
@@ -175,10 +207,40 @@ func noChangeHardGuidance() string {
 	)
 }
 
+func postCommitStallSoftWarning(calls int) string {
+	return fmt.Sprintf(
+		"post-commit stall detected (%d consecutive tool calls with no workspace file changes): stop re-reading files, edit workspace files or run a verification test, then call %s",
+		calls,
+		ToolSofaCheckpoint,
+	)
+}
+
+func postCommitStallSoftGuidance() string {
+	return "Stop read-only looping. Persist a concrete file change or run a verification command, then call " + ToolSofaCheckpoint + "."
+}
+
+func postCommitStallHardWarning(calls int) string {
+	return fmt.Sprintf(
+		"post-commit stall loop detected (%d consecutive tool calls with no workspace file changes): make concrete file progress immediately or call %s",
+		calls,
+		ToolSofaRequestDecision,
+	)
+}
+
+func postCommitStallHardGuidance() string {
+	return fmt.Sprintf(
+		"You have crossed the post-commit stall threshold without changing any workspace file. Make concrete file progress immediately or call %s to report what is blocking you instead of looping.",
+		ToolSofaRequestDecision,
+	)
+}
+
 func checkpointAcceptedPayload(report checkpointWatchdogReport) map[string]any {
 	payload := map[string]any{"accepted": true}
 	if report.Count > 0 {
 		payload["consecutive_no_change_checkpoints"] = report.Count
+	}
+	if report.CallsSinceLastMutation > 0 {
+		payload["calls_since_last_mutation"] = report.CallsSinceLastMutation
 	}
 	if report.Warning != "" {
 		payload["warning"] = report.Warning

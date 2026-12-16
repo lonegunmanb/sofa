@@ -1,0 +1,28 @@
+# Tasks — Slice 221
+
+- [x] T001 Create Spec-First artifacts (`spec.md`, `plan.md`, `tasks.md`) for slice 221.
+- [x] T002 Red: add `nib/session/gates_read_budget_test.go` covering dual-channel admission/settlement, post-commit stall blocking and warnings, continuous artifact edits with zero false positives, concurrent single-shot pending advisory delivery, and host read-only/protocol tool behavior; run and confirm expected failure.
+- [x] T003 Implement `nib/session/gates_read_budget.go` with lock-free workspace sampling, baseline seeding, read admission guards, bucket/dedup settlement, atomic pending-advisory buffering, and stall advisory formatting.
+- [x] T004 Modify `nib/session/gates.go` to add config/state fields, initialize the read budget, hook `PreToolUse`, add `PostToolUseContext`, and align `WrapHostTool` admission/finish paths.
+- [x] T005 Modify `nib/session/checkpoint_watchdog.go` with post-commit stall thresholds, handoff-draining exemption, call-count-aware warnings, and `calls_since_last_mutation` payload reporting.
+- [x] T006 Modify `nib/session/runner.go` to propagate probe/quota/stall config, bind `PostToolUseContextHook`, and seed the Work workspace baseline.
+- [x] T007 Add checkpoint watchdog tests for post-commit soft/hard stall detection, continuous document edits with zero stall false positives, and handoff-draining exemption.
+- [x] T008 Green: run `go test ./nib/session/... -count=1` and fix failures until all slice and existing tests pass.
+- [x] T009 Refactor: confirm `gofmt`, `funlen <= 80`, `gocognit <= 30`, no `//nolint`, and `TestProductionFilesNeverInvokeGit` pass.
+- [x] T010 Verify: run `go test ./nib/session/... ./internal/session/... -count=1`, `go run ./cmd/hookspurity ./nib/...`, and `go run ./scripts/check-go-quality.go`.
+- [x] T011 Write the factual implementation and verification summary to `specs/221-nib-session-gates-advisory-and-stall-watchdog/summary.md` and `/.sofa/artifacts/summary.md`.
+- [x] T012 QC-001: bind `gates.PostToolUseContext` alongside `gates.PostToolUse` in `assembleSessionConfig` for Work/QC/Arbitrator phases; add regression test exercising runtime hook precedence from an assembled Work config.
+- [x] T013 QC-002: correlate non-host settlement with the admitted invocation and settle once across event-fallback, definitive, and alias reports while preserving definitive failure quota rollback; add event-first and alias regression tests.
+- [x] T014 QC-003: guarantee read-only gate contexts for QC and arbitrator phases independent of optional role/permission inputs while keeping duplicate-read checks active; add distinct/repeated read tests for both phase defaults.
+- [x] T015 QC-004: consume pending advisories under the mutex on every inline final `PreToolUse` allow/denial, including drain-error denials and same-ID retry allows; add both regression tests.
+- [x] T016 QC-005: preserve anonymous read metadata separately from named calls and reconcile anonymous completions without borrowing named metadata; add sequential anonymous dedup tests for writable and exempt read-only sessions.
+- [x] T017 QC-006: clear per-call read metadata and settlement markers in shared turn cleanup (`EndTurn` / `AbortTurnCleanup`); add aborted-turn and late-completion regression tests.
+- [x] T018 QC-007: order quota reservation before read-budget admission on both non-host and host channels, rolling quota back on read-guard denial so quota denials never spend probation passes; add both-channel regression tests.
+- [x] T019 QC-008: install the Work event relay before seeding the workspace baseline; add a regression test proving a failed initial snapshot reaches `WorkSessionConfig.OnEvent` while the session completes.
+- [x] T020 QC-009: retain event-fallback advisories for the definitive PostToolUseAck (or next PreToolUse allow/denial when no ack arrives) while preserving one-shot budget/dedup settlement; add event-first with-definitive and event-only allow/deny regression tests.
+- [x] T021 QC-010: track provisional verifier refills from event-first successes and reverse them on definitive failure without double-charging or undoing later physical progress; add exhausted-bucket and later-progress regression tests.
+- [x] T022 QC-011: transfer undelivered event advisories into the session pending buffer before clearing `pendingPostCompletions` during turn cleanup; add event-only cleanup and no-duplicate-definitive regression tests.
+- [x] T023 QC-012: recompute and replace the provisional post-commit stall advisory after failed verifier reconciliation in both synchronous and buffered delivery modes; add threshold-crossing regression tests.
+- [x] T024 QC-013: assign monotonic probe ordering before sampling and reject stale snapshot digests in both non-host and host settlement paths; add delayed-probe regression tests proving no token refill or duplicate-read reset.
+- [x] T025 QC-014: give `prepareQCNegotiation` an inherently read-only `GateController` context while retaining same-snapshot duplicate-read checks; add assembled-hook regression tests proving more than 35 distinct reads are admitted and the third identical read is denied.
+- [x] T026 QC-015: distinguish known obsolete snapshots from missing probes and scope completion accounting, verifier credit, and duplicate-read recording to the sampled snapshot on both channels while preserving unchanged-snapshot concurrency; add delayed-verifier and delayed-read regression tests.

@@ -33,6 +33,14 @@ type WorkSessionConfig struct {
 	ToolBindings         []toolruntime.ToolBinding
 	MCPResources         []toolruntime.MCPResourceSpec
 	WritablePaths        []string
+	// WorkspaceProbe supplies physical workspace fingerprints for read-budget settlement.
+	WorkspaceProbe WorkspaceProbe
+	// ReadOnlyCallCap bounds read-only exploration without a workspace change.
+	ReadOnlyCallCap int
+	// PostCommitStallSoftThreshold and PostCommitStallHardThreshold configure the post-commit
+	// stall watchdog. Values <= 0 use the package defaults.
+	PostCommitStallSoftThreshold int
+	PostCommitStallHardThreshold int
 	// HostWorkspaceDir is the host-side Git workspace used by the Windows-only sofa_git_chmod tool.
 	// It is empty for container sessions, which disables the tool.
 	HostWorkspaceDir string
@@ -102,14 +110,16 @@ type WorkResult struct {
 
 // QCSessionConfig configures a single QC audit session execution loop.
 type QCSessionConfig struct {
-	Opener                runtime.Opener
-	BaseSession           runtime.SessionConfig
-	Prompt                string
-	Ledger                QCLedger
-	Criteria              map[string]string
-	ToolExecutor          *toolruntime.Executor
-	ToolBindings          []toolruntime.ToolBinding
-	MCPResources          []toolruntime.MCPResourceSpec
+	Opener       runtime.Opener
+	BaseSession  runtime.SessionConfig
+	Prompt       string
+	Ledger       QCLedger
+	Criteria     map[string]string
+	ToolExecutor *toolruntime.Executor
+	ToolBindings []toolruntime.ToolBinding
+	MCPResources []toolruntime.MCPResourceSpec
+	// WorkspaceProbe supplies an optional read-only physical fingerprint for snapshot dedup.
+	WorkspaceProbe        WorkspaceProbe
 	MaxProtocolAttempts   int
 	MaxTurns              int
 	ToolCallQuota         map[string]int
@@ -342,6 +352,11 @@ func prepareWorkPhase(cfg WorkSessionConfig, holder *sessionHolder) (*workPhaseS
 		CheckpointInterval:              cfg.CheckpointInterval,
 		NoChangeCheckpointSoftThreshold: cfg.NoChangeCheckpointSoftThreshold,
 		NoChangeCheckpointHardThreshold: cfg.NoChangeCheckpointHardThreshold,
+		WorkspaceProbe:                  cfg.WorkspaceProbe,
+		PermissionMode:                  cfg.BaseSession.PermissionMode,
+		ReadOnlyCallCap:                 cfg.ReadOnlyCallCap,
+		PostCommitStallSoftThreshold:    cfg.PostCommitStallSoftThreshold,
+		PostCommitStallHardThreshold:    cfg.PostCommitStallHardThreshold,
 		Now:                             cfg.Now,
 		WritablePaths:                   cfg.WritablePaths,
 		SessionRole:                     cfg.SessionRole,
@@ -399,13 +414,14 @@ func openWorkPhaseSession(
 	}
 	diaryInSystemPrompt := initialDiarySummary != "" && strings.Contains(effectiveCfg.SystemPrompt, initialDiarySummary)
 	holder.set(sess)
-	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, sess.ID())
 	emit := func(ev runtime.Event) {
 		if stamped := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, holder.sessionID(), cfg.Model); stamped != nil {
 			stamped(ev)
 		}
 	}
 	setup.relay.set(emit)
+	setup.gates.SeedWorkspaceBaseline(ctx)
+	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, sess.ID())
 	closeCurrent := func(current runtime.Session) {
 		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
 	}
@@ -530,13 +546,19 @@ func prepareQCPhase(cfg QCSessionConfig, holder *sessionHolder) (*qcPhaseSetup, 
 		return nil, err
 	}
 	relay := &eventRelay{}
+	gateRole := cfg.SessionRole
+	if !isReadOnlyCheckpointRole(gateRole) {
+		gateRole = "qc"
+	}
 	gates := NewGateController(GateControllerConfig{
 		Hooks:                  cfg.Hooks,
 		Quota:                  quota,
 		Now:                    cfg.Now,
 		OnEvent:                relay.forward,
 		SuppressHumanBoardGate: true,
-		SessionRole:            cfg.SessionRole,
+		SessionRole:            gateRole,
+		WorkspaceProbe:         cfg.WorkspaceProbe,
+		PermissionMode:         readOnlyPermissionMode,
 	})
 	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
 	if err != nil {
@@ -626,10 +648,12 @@ type ArbitratorSessionConfig struct {
 	Criteria    map[string]string
 	// ExpertRole is the host-assigned role ("expert1" or "expert2"); it always overrides the
 	// model-reported expert_role and defaults to "arbitrator" when empty.
-	ExpertRole            string
-	ToolExecutor          *toolruntime.Executor
-	ToolBindings          []toolruntime.ToolBinding
-	MCPResources          []toolruntime.MCPResourceSpec
+	ExpertRole   string
+	ToolExecutor *toolruntime.Executor
+	ToolBindings []toolruntime.ToolBinding
+	MCPResources []toolruntime.MCPResourceSpec
+	// WorkspaceProbe supplies an optional read-only physical fingerprint for snapshot dedup.
+	WorkspaceProbe        WorkspaceProbe
 	MaxProtocolAttempts   int
 	MaxTurns              int
 	ToolCallQuota         map[string]int
@@ -709,21 +733,27 @@ func prepareArbitratorPhase(cfg ArbitratorSessionConfig, holder *sessionHolder) 
 		return nil, err
 	}
 	relay := &eventRelay{}
+	role := cfg.ExpertRole
+	if role == "" {
+		role = "arbitrator"
+	}
+	gateRole := cfg.SessionRole
+	if !isReadOnlyCheckpointRole(gateRole) {
+		gateRole = role
+	}
 	gates := NewGateController(GateControllerConfig{
 		Hooks:                  cfg.Hooks,
 		Quota:                  quota,
 		Now:                    cfg.Now,
 		OnEvent:                relay.forward,
 		SuppressHumanBoardGate: true,
-		SessionRole:            cfg.SessionRole,
+		SessionRole:            gateRole,
+		WorkspaceProbe:         cfg.WorkspaceProbe,
+		PermissionMode:         readOnlyPermissionMode,
 	})
 	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
 	if err != nil {
 		return nil, err
-	}
-	role := cfg.ExpertRole
-	if role == "" {
-		role = "arbitrator"
 	}
 	_, customSpecs, customHandlers, err := buildCustomAndMCPTools(
 		gates, cfg.ToolExecutor, cfg.ToolBindings, cfg.MCPResources, cfg.ToolCallQuota, nil, holder.readMCP,
@@ -920,7 +950,15 @@ func prepareWorkNegotiation(cfg WorkNegotiationConfig) (*negotiationPhaseSetup, 
 }
 
 func prepareQCNegotiation(cfg QCNegotiationConfig) (*negotiationPhaseSetup, error) {
-	gates := NewGateController(GateControllerConfig{Hooks: cfg.Hooks})
+	gateRole := cfg.SessionRole
+	if !isReadOnlyCheckpointRole(gateRole) && !strings.EqualFold(strings.TrimSpace(gateRole), "qc-negotiation") {
+		gateRole = "qc-negotiation"
+	}
+	gates := NewGateController(GateControllerConfig{
+		Hooks:          cfg.Hooks,
+		SessionRole:    gateRole,
+		PermissionMode: readOnlyPermissionMode,
+	})
 	specs, handlers, state := QCNegotiationProtocolTools(gates, cfg.Ledger, cfg.DisputedIssueIDs, cfg.NegotiationRound)
 	sessionCfg := assembleNegotiationSessionConfig(cfg.BaseSession, gates, specs, handlers)
 	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
@@ -1167,6 +1205,7 @@ func assembleNegotiationSessionConfig(
 	}
 	cfg.PreToolUseHook = gates.PreToolUse
 	cfg.PostToolUseHook = gates.PostToolUse
+	cfg.PostToolUseContextHook = gates.PostToolUseContext
 	return cfg
 }
 
@@ -1409,6 +1448,7 @@ func assembleSessionConfig(
 
 	cfg.PreToolUseHook = gates.PreToolUse
 	cfg.PostToolUseHook = gates.PostToolUse
+	cfg.PostToolUseContextHook = gates.PostToolUseContext
 	return cfg
 }
 

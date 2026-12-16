@@ -15,6 +15,7 @@ const (
 	DefaultVerifierRefillTokens     = 15
 	DefaultReadOnlySoftWarnTokens   = 10
 	DefaultProbationPassesPerDigest = 2
+	readOnlyPermissionMode          = "read_only"
 )
 
 // CappedReadOnlyBucket bounds explicit read-only exploration for writable sessions until
@@ -88,7 +89,7 @@ func isExemptSessionRole(role, permissionMode string) bool {
 	if strings.EqualFold(strings.TrimSpace(role), "qc-negotiation") {
 		return true
 	}
-	return strings.EqualFold(strings.TrimSpace(permissionMode), "read_only")
+	return strings.EqualFold(strings.TrimSpace(permissionMode), readOnlyPermissionMode)
 }
 
 // IsExemptProtocolTool reports whether toolName is a protocol control tool that must never

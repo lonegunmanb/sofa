@@ -293,3 +293,120 @@ func TestCheckpointWatchdogHonorsConfiguredThresholds(t *testing.T) {
 	warning, guidance = watchdogGuidance(hard)
 	assert.Contains(t, strings.ToLower(warning+" "+guidance), ToolSofaRequestDecision)
 }
+
+func watchdogCallsSinceLastMutation(t *testing.T, payload map[string]any) int {
+	t.Helper()
+	raw, ok := payload["calls_since_last_mutation"]
+	if !ok {
+		return 0
+	}
+	value, ok := raw.(float64)
+	require.True(t, ok, "calls_since_last_mutation must be numeric")
+	return int(value)
+}
+
+func TestCheckpointWatchdogPostCommitStallAfterChangedCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	probe := &stubWorkspaceProbe{digest: "sha-1"}
+	hooks := &watchdogResultHooks{results: []CheckpointResult{
+		{NoChanges: false, CommitSHA: "sha-2"},
+		{NoChanges: true, CommitSHA: "sha-2"},
+		{NoChanges: true, CommitSHA: "sha-2"},
+	}}
+	gates := NewGateController(GateControllerConfig{
+		Hooks:                   hooks,
+		WorkspaceProbe:          probe,
+		ReadOnlyCallCap:         100,
+		SupportsPostToolContext: true,
+	})
+	gates.SeedWorkspaceBaseline(ctx)
+	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{HasCustomTerminate: true})
+	checkpoint := handlers[ToolSofaCheckpoint]
+	require.NotNil(t, checkpoint)
+
+	progress := invokeWatchdogCheckpoint(t, checkpoint, "ckpt-progress")
+	warning, _ := watchdogGuidance(progress)
+	require.Empty(t, warning, "the checkpoint that persisted changes must not warn")
+
+	for i := 1; i <= 45; i++ {
+		pre, post := runReadToolViaGates(t, gates, fmt.Sprintf("stall-read-%d", i),
+			fmt.Sprintf("sed -n %d,10p docs/stall%d.md", i, i))
+		require.True(t, pre.Allow)
+		if i < DefaultPostCommitStallSoftThreshold {
+			require.NotContains(t, post.AdditionalContext, "post-commit stall")
+		} else {
+			require.Contains(t, post.AdditionalContext, "post-commit stall")
+		}
+	}
+
+	soft := invokeWatchdogCheckpoint(t, checkpoint, "ckpt-soft")
+	assert.Equal(t, 1, watchdogCount(t, soft))
+	assert.Equal(t, 45, watchdogCallsSinceLastMutation(t, soft))
+	softWarning, softGuidance := watchdogGuidance(soft)
+	combinedSoft := strings.ToLower(softWarning + " " + softGuidance)
+	assert.Contains(t, combinedSoft, "stall")
+	assert.Contains(t, combinedSoft, "no workspace file changes")
+	assert.NotContains(t, combinedSoft, ToolSofaRequestDecision)
+
+	for i := 46; i <= 60; i++ {
+		pre, _ := runReadToolViaGates(t, gates, fmt.Sprintf("stall-read-%d", i),
+			fmt.Sprintf("sed -n %d,10p docs/stall%d.md", i, i))
+		require.True(t, pre.Allow)
+	}
+
+	hard := invokeWatchdogCheckpoint(t, checkpoint, "ckpt-hard")
+	assert.Equal(t, 2, watchdogCount(t, hard))
+	assert.Equal(t, 60, watchdogCallsSinceLastMutation(t, hard))
+	hardWarning, hardGuidance := watchdogGuidance(hard)
+	combinedHard := strings.ToLower(hardWarning + " " + hardGuidance)
+	assert.Contains(t, combinedHard, "stall")
+	assert.Contains(t, combinedHard, "concrete file progress")
+	assert.Contains(t, combinedHard, ToolSofaRequestDecision)
+}
+
+func TestGateController_ContinuousMarkdownOrArtifactEditsZeroFalsePositive(t *testing.T) {
+	ctx := context.Background()
+	probe := &stubWorkspaceProbe{digest: "doc-0"}
+	gates := NewGateController(GateControllerConfig{
+		WorkspaceProbe:          probe,
+		SupportsPostToolContext: true,
+	})
+	gates.SeedWorkspaceBaseline(ctx)
+
+	for step := 1; step <= 80; step++ {
+		reads := 5 + (step % 6)
+		for read := 0; read < reads; read++ {
+			command := fmt.Sprintf("sed -n %d,20p docs/artifact-%d.md", read*20+1, step)
+			pre, post := runReadToolViaGates(t, gates, fmt.Sprintf("doc-%d-read-%d", step, read), command)
+			require.True(t, pre.Allow, "step %d read %d must be allowed: %s", step, read, pre.DenyReason)
+			assert.NotContains(t, post.AdditionalContext, "[HARNESS BUDGET]")
+			assert.NotContains(t, strings.ToLower(post.AdditionalContext), "stall")
+		}
+		runWriteToolViaGates(t, gates, probe, fmt.Sprintf("doc-%d-write", step), fmt.Sprintf("doc-%d", step))
+		assert.Equal(t, 0, gates.readBucket.CallsSinceLastMutation())
+	}
+}
+
+func TestCheckpointWatchdogHandoffDrainingSkipsNoChangeIncrement(t *testing.T) {
+	ctx := context.Background()
+	hooks := &watchdogResultHooks{results: []CheckpointResult{{NoChanges: true}}}
+	gates := NewGateController(GateControllerConfig{
+		Hooks:                   hooks,
+		WorkspaceProbe:          &stubWorkspaceProbe{digest: "handoff-snap"},
+		SupportsPostToolContext: true,
+	})
+	gates.SeedWorkspaceBaseline(ctx)
+	gates.mu.Lock()
+	gates.handoffDraining = true
+	gates.mu.Unlock()
+
+	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{HasCustomTerminate: true})
+	checkpoint := handlers[ToolSofaCheckpoint]
+	require.NotNil(t, checkpoint)
+	for i := 1; i <= 9; i++ {
+		payload := invokeWatchdogCheckpoint(t, checkpoint, fmt.Sprintf("handoff-ckpt-%d", i))
+		_, hasCounter := payload["consecutive_no_change_checkpoints"]
+		assert.False(t, hasCounter, "handoff checkpoints must not increment the no-change streak")
+		assertNoWatchdogWarning(t, payload)
+	}
+}

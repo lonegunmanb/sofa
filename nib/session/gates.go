@@ -100,6 +100,23 @@ type GateControllerConfig struct {
 	// PauseRequested is the pull-based cooperative-pause signal. The controller asks it before every
 	// tool call, so the run controller never has to push a signal into an in-flight session.
 	PauseRequested func() bool
+	// WorkspaceProbe supplies opaque physical workspace fingerprints after each tool call. Nil
+	// disables physical progress detection while keeping the read budget active.
+	WorkspaceProbe WorkspaceProbe
+	// PermissionMode marks read-only sessions ("read_only") exempt from the read budget cap.
+	PermissionMode string
+	// ReadOnlyCallCap bounds read-only exploration without a workspace change. Values <= 0 use
+	// DefaultReadOnlyCallCap.
+	ReadOnlyCallCap int
+	// PostCommitStallSoftThreshold and PostCommitStallHardThreshold bound consecutive tool calls
+	// without any workspace file change. Values <= 0 use the package defaults.
+	PostCommitStallSoftThreshold int
+	PostCommitStallHardThreshold int
+	// SupportsPostToolContext controls whether advisories are returned synchronously from
+	// PostToolUseContext or buffered for the next PreToolUse/host-tool result.
+	SupportsPostToolContext bool
+	// DenyFeedbackMode controls whether pending advisories can be attached to PreToolUse deny output.
+	DenyFeedbackMode runtime.DenyFeedbackMode
 }
 
 type nonHostReservation struct {
@@ -123,9 +140,13 @@ type GateController struct {
 	suppressHumanBoardGate bool
 	pauseRequested         func() bool
 	sessionRole            string
+	permissionMode         string
 	qcListIssuesAvailable  bool
 	noChangeSoftThreshold  int
 	noChangeHardThreshold  int
+	workspaceProbe         WorkspaceProbe
+	readBucket             *CappedReadOnlyBucket
+	readDedup              *SnapshotReadDedup
 
 	mu                             sync.Mutex
 	activeHostTools                int
@@ -141,6 +162,20 @@ type GateController struct {
 	remediationExhausted           bool
 	consecutiveNoChangeCheckpoints int
 	lastCheckpointCommitSHA        string
+	inFlightReadMeta               map[string]inFlightReadRecord
+	anonReadMeta                   map[string][]inFlightReadRecord
+	settledReadCalls               map[string]struct{}
+	pendingPostCompletions         map[string]*pendingPostCompletion
+	nextPostCompletionSeq          uint64
+	nextWorkspaceProbeSeq          uint64
+	lastWorkspaceProbeSeq          uint64
+	lastWorkspaceDigest            string
+	pendingAdvisoryContext         string
+	supportsPostToolContext        bool
+	denyFeedbackMode               runtime.DenyFeedbackMode
+	postCommitStallSoftThreshold   int
+	postCommitStallHardThreshold   int
+	handoffDraining                bool
 	roundComplete                  bool
 	unrepliedHumanMessages         int
 	hasOutcome                     bool
@@ -200,30 +235,46 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		cfg.NoChangeCheckpointSoftThreshold,
 		cfg.NoChangeCheckpointHardThreshold,
 	)
+	postCommitSoft, postCommitHard := resolvePostCommitStallThresholds(
+		cfg.PostCommitStallSoftThreshold,
+		cfg.PostCommitStallHardThreshold,
+	)
 	controller := &GateController{
-		hooks:                  hooks,
-		quota:                  cfg.Quota,
-		checkpointEveryRounds:  cfg.CheckpointEveryRounds,
-		checkpointToolCalls:    cfg.CheckpointToolCalls,
-		checkpointInterval:     cfg.CheckpointInterval,
-		now:                    now,
-		writablePaths:          slices.Clone(cfg.WritablePaths),
-		onActivity:             cfg.OnActivity,
-		negotiationOnly:        cfg.NegotiationOnly,
-		onEvent:                cfg.OnEvent,
-		boardHooks:             boardHooks,
-		hostIdleCh:             idle,
-		lastActivityUnixNano:   initialNow.UnixNano(),
-		lastCheckpointAt:       initialNow,
-		unrepliedHumanMessages: cfg.InitialUnrepliedHumanCount,
-		suppressHumanBoardGate: cfg.SuppressHumanBoardGate,
-		pauseRequested:         cfg.PauseRequested,
-		sessionRole:            cfg.SessionRole,
-		noChangeSoftThreshold:  softThreshold,
-		noChangeHardThreshold:  hardThreshold,
-		inFlightNonHost:        make(map[string]nonHostReservation),
-		anonByTool:             make(map[string]int),
-		fallbackQuotaByCall:    make(map[string]*fallbackQuotaReservation),
+		hooks:                        hooks,
+		quota:                        cfg.Quota,
+		checkpointEveryRounds:        cfg.CheckpointEveryRounds,
+		checkpointToolCalls:          cfg.CheckpointToolCalls,
+		checkpointInterval:           cfg.CheckpointInterval,
+		now:                          now,
+		writablePaths:                slices.Clone(cfg.WritablePaths),
+		onActivity:                   cfg.OnActivity,
+		negotiationOnly:              cfg.NegotiationOnly,
+		onEvent:                      cfg.OnEvent,
+		boardHooks:                   boardHooks,
+		hostIdleCh:                   idle,
+		lastActivityUnixNano:         initialNow.UnixNano(),
+		lastCheckpointAt:             initialNow,
+		unrepliedHumanMessages:       cfg.InitialUnrepliedHumanCount,
+		suppressHumanBoardGate:       cfg.SuppressHumanBoardGate,
+		pauseRequested:               cfg.PauseRequested,
+		sessionRole:                  cfg.SessionRole,
+		permissionMode:               cfg.PermissionMode,
+		noChangeSoftThreshold:        softThreshold,
+		noChangeHardThreshold:        hardThreshold,
+		workspaceProbe:               cfg.WorkspaceProbe,
+		readBucket:                   NewCappedReadOnlyBucket(cfg.ReadOnlyCallCap, cfg.SessionRole, cfg.PermissionMode),
+		readDedup:                    &SnapshotReadDedup{},
+		inFlightNonHost:              make(map[string]nonHostReservation),
+		anonByTool:                   make(map[string]int),
+		fallbackQuotaByCall:          make(map[string]*fallbackQuotaReservation),
+		inFlightReadMeta:             make(map[string]inFlightReadRecord),
+		anonReadMeta:                 make(map[string][]inFlightReadRecord),
+		settledReadCalls:             make(map[string]struct{}),
+		pendingPostCompletions:       make(map[string]*pendingPostCompletion),
+		supportsPostToolContext:      cfg.SupportsPostToolContext,
+		denyFeedbackMode:             cfg.DenyFeedbackMode,
+		postCommitStallSoftThreshold: postCommitSoft,
+		postCommitStallHardThreshold: postCommitHard,
 	}
 	if !isReadOnlyCheckpointRole(cfg.SessionRole) {
 		controller.recentDiaries, controller.recentDiarySeq = seedRecentDiaryWindow(cfg.InitialRecentDiaries)
@@ -252,6 +303,9 @@ func (g *GateController) SetSessionRole(role string) {
 	}
 	g.mu.Lock()
 	g.sessionRole = role
+	if g.readBucket != nil {
+		g.readBucket.SetSessionContext(role, g.permissionMode)
+	}
 	if isReadOnlyCheckpointRole(role) {
 		g.recentDiaries = nil
 	}
@@ -438,6 +492,19 @@ func (g *GateController) cleanupNonHostLocked(rollbackQuota bool) {
 	}
 	if len(g.fallbackQuotaByCall) > 0 {
 		clear(g.fallbackQuotaByCall)
+	}
+	if len(g.inFlightReadMeta) > 0 {
+		clear(g.inFlightReadMeta)
+	}
+	if len(g.anonReadMeta) > 0 {
+		clear(g.anonReadMeta)
+	}
+	if len(g.settledReadCalls) > 0 {
+		clear(g.settledReadCalls)
+	}
+	if len(g.pendingPostCompletions) > 0 {
+		g.drainPendingEventAdvisoriesLocked()
+		clear(g.pendingPostCompletions)
 	}
 }
 
@@ -701,26 +768,35 @@ func (g *GateController) acceptBoardReply(ack int) {
 }
 
 // PreToolUse enforces Gates 1-4 on non-host built-in and MCP tools.
-func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUseInput) (runtime.PreToolUseOutput, error) {
+func (g *GateController) PreToolUse(
+	ctx context.Context,
+	input runtime.PreToolUseInput,
+) (out runtime.PreToolUseOutput, err error) {
 	g.TouchActivity()
 
 	if g.NegotiationOnly() {
-		return runtime.PreToolUseOutput{
-			Allow:      false,
-			DenyReason: NegotiationToolLockDenialReason,
-		}, nil
+		return g.preToolNegotiationDenial(), nil
 	}
 
 	additionalCtx, err := g.drainPreToolInterjections(ctx, input.ToolCallID)
 	if err != nil {
+		reason := fmt.Sprintf("drain human interjections: %v", err)
+		g.mu.Lock()
+		reason = g.attachPendingAdvisoryOnDenyLocked(reason)
+		g.mu.Unlock()
 		return runtime.PreToolUseOutput{
 			Allow:      false,
-			DenyReason: fmt.Sprintf("drain human interjections: %v", err),
+			DenyReason: reason,
 		}, nil
 	}
 
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	defer func() {
+		if !out.Allow && err == nil {
+			out.DenyReason = g.attachPendingAdvisoryOnDenyLocked(out.DenyReason)
+		}
+		g.mu.Unlock()
+	}()
 
 	if output, ctx := g.preToolRoundGateLocked(additionalCtx); output != nil {
 		return *output, nil
@@ -756,13 +832,20 @@ func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUs
 		return *output, nil
 	}
 
-	// Gate 4: Quota enforcement.
+	// Gate 4: Quota enforcement runs before the read-only bucket so a quota-denied
+	// call cannot spend a probation pass without executing.
 	if output, quotaReserved := g.reservePreToolQuotaLocked(input, additionalCtx); output != nil {
 		return *output, nil
+	} else if denyOut := g.preToolReadGuardLocked(input, additionalCtx); denyOut != nil {
+		if quotaReserved {
+			g.quota.Rollback(input.ToolName)
+		}
+		return *denyOut, nil
 	} else {
 		g.recordAllowedPreToolLocked(input, quotaReserved)
 	}
 
+	additionalCtx = g.consumePendingForAllowLocked(additionalCtx)
 	return runtime.PreToolUseOutput{
 		Allow:             true,
 		AdditionalContext: additionalCtx,
@@ -790,7 +873,7 @@ func (g *GateController) duplicatePreToolOutputLocked(
 	}
 	return &runtime.PreToolUseOutput{
 		Allow:             true,
-		AdditionalContext: additionalCtx,
+		AdditionalContext: g.consumePendingForAllowLocked(additionalCtx),
 	}
 }
 
@@ -884,6 +967,7 @@ func (g *GateController) recordAllowedPreToolLocked(input runtime.PreToolUseInpu
 	} else {
 		g.anonByTool[input.ToolName]++
 	}
+	g.rememberReadMetaLocked(input)
 	g.lastActivityUnixNano = g.now().UnixNano()
 	g.recordBusinessToolCallLocked()
 }
@@ -900,25 +984,42 @@ func (g *GateController) PostToolUse(_ context.Context, input runtime.PostToolUs
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.releaseNonHostCompletionLocked(input)
+	return nil
+}
 
+// completionRelease reports the live non-host admission consumed by one terminal tool report.
+// settle is true only for the first report completing that admission, so fallback events,
+// definitive PostToolUse requests, and mismatched alias IDs charge the read budget exactly once.
+type completionRelease struct {
+	settle bool
+	meta   inFlightReadRecord
+	keys   []string
+}
+
+func (g *GateController) releaseNonHostCompletionLocked(input runtime.PostToolUseInput) completionRelease {
 	key := correlationKey(input.ToolCallID)
 	if key == "" {
-		g.releaseAnonymousToolLocked(input)
-		return nil
+		return g.releaseAnonymousCompletionLocked(input)
 	}
 	if res, found := g.inFlightNonHost[key]; found {
+		meta := g.takeNamedReadMetaLocked(key)
 		delete(g.inFlightNonHost, key)
 		g.rememberReleasedQuotaLocked(key, res, input.Succeeded)
-		return nil
+		return completionRelease{settle: true, meta: meta, keys: []string{key}}
 	}
 	if entry, pending := g.fallbackQuotaByCall[key]; pending {
 		g.applyFallbackQuotaLocked(key, entry, input.Succeeded)
-		return nil
+		return completionRelease{keys: []string{key}}
+	}
+	if _, settled := g.settledReadCalls[key]; settled {
+		return completionRelease{keys: []string{key}}
 	}
 	aliasKey, res, ok := g.uniqueReservationForToolLocked(input.ToolName)
 	if !ok {
-		return nil
+		return completionRelease{}
 	}
+	meta := g.takeNamedReadMetaLocked(aliasKey)
 	delete(g.inFlightNonHost, aliasKey)
 	g.rememberReleasedQuotaLocked(key, res, input.Succeeded)
 	if entry, pending := g.fallbackQuotaByCall[key]; pending && aliasKey != key {
@@ -926,25 +1027,41 @@ func (g *GateController) PostToolUse(_ context.Context, input runtime.PostToolUs
 		// definitive outcome without ever rolling quota back twice.
 		g.fallbackQuotaByCall[aliasKey] = entry
 	}
-	return nil
+	return completionRelease{settle: true, meta: meta, keys: []string{key, aliasKey}}
 }
 
-func (g *GateController) releaseAnonymousToolLocked(input runtime.PostToolUseInput) {
+func (g *GateController) releaseAnonymousCompletionLocked(input runtime.PostToolUseInput) completionRelease {
 	cnt := g.anonByTool[input.ToolName]
 	if cnt <= 0 {
-		return
+		return completionRelease{}
 	}
 	if cnt == 1 {
 		delete(g.anonByTool, input.ToolName)
 	} else {
 		g.anonByTool[input.ToolName] = cnt - 1
 	}
-	if g.quota == nil {
+	if g.quota != nil && !input.Succeeded {
+		if _, limited := g.quota.Remaining(input.ToolName); limited {
+			g.quota.Rollback(input.ToolName)
+		}
+	}
+	return completionRelease{
+		settle: true,
+		meta:   g.popAnonymousReadMetaLocked(input.ToolName, input.CommandPreview),
+	}
+}
+
+func (g *GateController) markReadSettledLocked(keys []string) {
+	if len(keys) == 0 {
 		return
 	}
-	_, limited := g.quota.Remaining(input.ToolName)
-	if !input.Succeeded && limited {
-		g.quota.Rollback(input.ToolName)
+	if g.settledReadCalls == nil {
+		g.settledReadCalls = make(map[string]struct{})
+	}
+	for _, key := range keys {
+		if key != "" {
+			g.settledReadCalls[key] = struct{}{}
+		}
 	}
 }
 
@@ -1051,19 +1168,25 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 			return gateDenyFailure(fmt.Sprintf("drain human interjections: %v", err)), nil
 		}
 
-		denial, interjectionCtx, quotaReserved, admitted := g.admitHostToolCall(toolName, kind, quotaKey, interjectionCtx)
+		denial, interjectionCtx, quotaReserved, admitted := g.admitHostToolCall(
+			toolName, call.ArgumentsJSON, kind, quotaKey, interjectionCtx,
+		)
 		if !admitted {
+			g.appendPendingAdvisoryToToolOutput(denial)
 			return *denial, nil
 		}
 
 		out, callErr := handler(ctx, call)
-		g.finishHostToolCall(kind, quotaKey, quotaReserved, interjectionCtx, &out, callErr)
+		g.finishHostToolCall(
+			ctx, toolName, call.ArgumentsJSON, kind, quotaKey, quotaReserved, interjectionCtx, &out, callErr,
+		)
 		return out, callErr
 	}
 }
 
 func (g *GateController) admitHostToolCall(
 	toolName string,
+	argsJSON []byte,
 	kind HostToolKind,
 	quotaKey, interjectionCtx string,
 ) (*runtime.ToolOutput, string, bool, bool) {
@@ -1094,6 +1217,11 @@ func (g *GateController) admitHostToolCall(
 		return out, interjectionCtx, false, false
 	}
 	if out, reserved := g.reserveHostToolQuotaLocked(quotaKey, interjectionCtx); out != nil {
+		return out, interjectionCtx, false, false
+	} else if out := g.hostToolReadGuardLocked(toolName, argsJSON, kind, interjectionCtx); out != nil {
+		if reserved {
+			g.quota.Rollback(quotaKey)
+		}
 		return out, interjectionCtx, false, false
 	} else {
 		return nil, interjectionCtx, reserved, true
@@ -1191,6 +1319,9 @@ func (g *GateController) reserveHostToolQuotaLocked(quotaKey, interjectionCtx st
 }
 
 func (g *GateController) finishHostToolCall(
+	ctx context.Context,
+	toolName string,
+	argsJSON []byte,
 	kind HostToolKind,
 	quotaKey string,
 	quotaReserved bool,
@@ -1198,22 +1329,34 @@ func (g *GateController) finishHostToolCall(
 	out *runtime.ToolOutput,
 	callErr error,
 ) {
-	if callErr != nil || out.HandlerError != "" {
+	succeeded := callErr == nil && out.HandlerError == ""
+	_, nonProtocol := hostToolReadCategory(kind)
+	var sampled sampledWorkspaceSnapshot
+	if nonProtocol {
+		sampled = g.sampleWorkspaceSnapshot(ctx)
+	}
+
+	g.mu.Lock()
+	if !succeeded {
 		if quotaReserved && g.quota != nil {
 			g.quota.Rollback(quotaKey)
 		}
-		if interjectionCtx != "" {
-			out.TextResultForLLM = appendContext(out.TextResultForLLM, interjectionCtx)
-		}
-		return
-	}
-	if kind == HostToolBusiness || kind == HostToolReadOnly || kind == HostToolBoardReply {
-		g.mu.Lock()
+	} else if kind == HostToolBusiness || kind == HostToolReadOnly || kind == HostToolBoardReply {
 		g.recordBusinessToolCallLocked()
-		g.mu.Unlock()
 	}
+	advisory := ""
+	if nonProtocol {
+		advisory = g.settleHostReadBudgetLocked(toolName, argsJSON, kind, succeeded, sampled)
+	}
+	pending := g.consumePendingAdvisoryLocked()
+	g.mu.Unlock()
+
 	if interjectionCtx != "" {
 		out.TextResultForLLM = appendContext(out.TextResultForLLM, interjectionCtx)
+	}
+	advisory = appendContext(advisory, pending)
+	if strings.TrimSpace(advisory) != "" {
+		out.TextResultForLLM = appendContext(out.TextResultForLLM, advisory)
 	}
 }
 
