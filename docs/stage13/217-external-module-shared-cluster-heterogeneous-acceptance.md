@@ -2,7 +2,8 @@
 
 > **上位规范**：执行本分片前必须完整通读 [README.md](./README.md) 与 [nib-standalone-scheduler-decoupling-design.md](./nib-standalone-scheduler-decoupling-design.md)。
 > **所属阶段**：阶段 H（删除旧实现、全套混沌转绿与跨仓接入总验收）
-> **前置依赖**：`216`。
+> **前置依赖**：`216b`。
+> **工作量预算**：`C=3, B=3, L=0 (全新独立验收模块), S=2, G=2 => SWU=10`（上限 `<=12`；单文件行子能力 `<=2`；禁止 `*.go` 通配）
 
 ---
 

@@ -21,7 +21,7 @@
 
 ---
 
-## 保姆级微切片开发顺序与索引（`193`–`218`，共 26 个独立闭环切片）
+## 保姆级微切片开发顺序与索引（`193`–`218`，含 `213a`–`216b` 细化拆分，共 33 个独立闭环切片）
 
 ### 阶段 A：现有系统测试、依赖图盘点与混沌脚手架基线（`193`–`195`）
 
@@ -72,19 +72,26 @@
 | **`210`** | [210-resource-driven-scheduling-floor-guard-and-property-tests.md](./210-resource-driven-scheduling-floor-guard-and-property-tests.md) | 纯资源驱动调度改革：`--max-concurrency=0`、`50m / 64 MiB` 最小计费地板、`DefaultSafetyMaxLeases = 256`、`DefaultFallbackCapacityUnits = 10` 与 `scheduler_prop_test.go` 10,000+ 随机序列属性测试 | `206` |
 | **`211`** | [211-host-uds-llm-proxy-gateway-and-network-none-verification.md](./211-host-uds-llm-proxy-gateway-and-network-none-verification.md) | 新建 `nib/llmproxy` 宿主机 UDS 模型出口网关（`/.nib/llm-proxy.sock`、单次 Attempt 虚拟令牌、白名单出口），完成 `--network=none` 容器沙箱 Harness 适配验证 | `208` |
 
-### 阶段 G：`sofa` 双模式全面接入（内嵌 `--dev` 与外置 `--nib-endpoint`）（`212`–`214`）
+### 阶段 G：`sofa` 双模式全面接入（内嵌 `--dev` 与外置 `--nib-endpoint`）（`212`–`214b`）
 
 | 切片编号 | 蓝图文档 | 核心交付范围（严格单领域闭环） | 前置依赖 |
 | :---: | :--- | :--- | :---: |
 | **`212`** | [212-sofa-worker-and-merge-executors-on-task-executor-spi.md](./212-sofa-worker-and-merge-executors-on-task-executor-spi.md) | 在 `sofa/internal/worker/runner` 实现基于新 `TaskExecutor` + `Runtime` 的 `sofa.worker.v1`（双维分支 `g{Gen}-a{Attempt}`、内部 Gatekeeper 循环、留言排空、Sidecar Ask）与 `sofa.merge.v1` | `209`, `211` |
-| **`213`** | [213-sofa-run-and-merge-actors-via-nib-client-and-zero-slot-traps.md](./213-sofa-run-and-merge-actors-via-nib-client-and-zero-slot-traps.md) | 改造 `sofa.RunActor` 与 `MergeActor` 全面经 `nib/client` 驱动（先挂自有 Pin → 落盘终态 → 发 `AckTaskTerminal`，移除 `OnWorkerDead` 自发重派、`MergeActor` 直连 Registry 及旧占槽 `TrapPoller`） | `207`, `212` |
-| **`214`** | [214-sofa-server-dual-mode-embedded-dev-and-external-nib-endpoint.md](./214-sofa-server-dual-mode-embedded-dev-and-external-nib-endpoint.md) | 改造 `sofa/internal/cli/server_cmd.go` 切换双模式：`--dev` 内嵌共置新 `nib` + `BuiltinExecutor`（走 `nib/client`）；`--nib-endpoint` 外置连接独立 `nib server` + `nib worker`（`ProcessExecutor` + `sofa-executor`） | `210`, `213` |
+| **`213a`** | [213a-merge-actor-via-nib-client-and-tla-regen.md](./213a-merge-actor-via-nib-client-and-tla-regen.md) | `MergeActor` 移除直连 `ProcessRegistryActor`，改经 `nib/client` 驱动 `sofa.merge.v1` + `contracts/actors/merge_spec.go` 再生与 `verify-tla.sh` 锁校验（SWU=11） | `207`, `212` |
+| **`213b`** | [213b-run-actor-nib-client-dispatch-and-control.md](./213b-run-actor-nib-client-dispatch-and-control.md) | `RunActor` 任务提交/暂停/双键恢复/取消经 `nib/client` 桥接（`nib_task_bridge.go`），移除 `OnWorkerDead` 自发重派（SWU=10） | `207`, `212` |
+| **`213c`** | [213c-run-actor-terminal-ack-reauthorize-and-diverge.md](./213c-run-actor-terminal-ack-reauthorize-and-diverge.md) | `RunActor` 终态三步 `AckTaskTerminal` 铁律、7 天超期 `RESULT_UNKNOWN` / `ReauthorizeSubmit`、返工 `Gen+1` 与 `Diverge` 多候选并行（SWU=9） | `213b` |
+| **`213d`** | [213d-run-actor-zero-slot-webhook-and-human-traps.md](./213d-run-actor-zero-slot-webhook-and-human-traps.md) | `RunActor` 0 槽位 Trap 收敛：移除旧占槽 `TrapPoller` / `after_slot_manager.go`，落地 Webhook Trap 与无空 Task Decision Center Human Trap（SWU=9） | `213a`, `213c` |
+| **`214a`** | [214a-server-nib-client-proxy-and-state-aggregation.md](./214a-server-nib-client-proxy-and-state-aggregation.md) | `internal/server` 控制面 Workers/Decisions/Task 状态查询与写操作统一经 `nib/client` 代理聚合（`nib_proxy.go`）（SWU=8） | `213d` |
+| **`214b`** | [214b-server-cmd-dual-mode-wiring-and-e2e.md](./214b-server-cmd-dual-mode-wiring-and-e2e.md) | `internal/cli/server_cmd.go` 切换双模式（`--dev` 内嵌共置 + `--nib-endpoint` 外置集群）及双模式真实 Run E2E 集成测试（SWU=11） | `210`, `214a` |
 
-### 阶段 H：删除旧实现、全套混沌转绿与跨仓接入总验收（`215`–`218`）
+### 阶段 H：删除旧实现、全套混沌转绿与跨仓接入总验收（`215a`–`218`）
 
 | 切片编号 | 蓝图文档 | 核心交付范围（严格单领域闭环） | 前置依赖 |
 | :---: | :--- | :--- | :---: |
-| **`215`** | [215-delete-legacy-node-and-worker-stack-after-parity-audit.md](./215-delete-legacy-node-and-worker-stack-after-parity-audit.md) | 对照 2.4 节存量职责核对表逐项确认无遗漏后，彻底删除 `sofa/internal/legacy/{node,worker}` 旧栈及全部过渡兼容代码 | `214` |
-| **`216`** | [216-chaos-suite-full-green-and-latency-calibration.md](./216-chaos-suite-full-green-and-latency-calibration.md) | 取消阶段 A 混沌套件中所有 `Pending` 标记，在双维围栏、`ClosedClaims`、`AckTaskTerminal` 与写前预挂 Outbox 全量生效下执行完整混沌故障注入验收并标定快测耗时 | `195`, `215` |
-| **`217`** | [217-external-module-shared-cluster-heterogeneous-acceptance.md](./217-external-module-shared-cluster-heterogeneous-acceptance.md) | 外部模块跨仓共享集群验收（独立 Go Module 仅 import `sofa/nib/...` 与 `sofa/pkg/...` 编译外部 executor 挂载至同一套 `nib worker`，与 `sofa` 混合并发派单验证 `SupportedExecutors` 与 GPU 异构隔离） | `216` |
-| **`218`** | [218-stage13-architecture-docs-and-final-quality-formal-chaos-gate.md](./218-stage13-architecture-docs-and-final-quality-formal-chaos-gate.md) | 更新 `AGENTS.md`、`nib/README.md` 与 `docs/stage13/README.md` 架构索引文档，执行全仓最终质量、形式化与混沌总门禁 | `217` |
+| **`215a`** | [215a-legacy-parity-audit-and-test-gap-closure.md](./215a-legacy-parity-audit-and-test-gap-closure.md) | 逐项核对 2.4 节全部 8 项存量职责迁移归属，补齐新路径缺口测试并固化核对证据表（不删代码）（SWU=7） | `214b` |
+| **`215b`** | [215b-decouple-callers-from-internal-legacy-types.md](./215b-decouple-callers-from-internal-legacy-types.md) | 纯结构解耦：将共享 DTO 迁出 `internal/legacy`，清零 `server`/`mcpserver`/`cli`/`uidemo`/`examples`/`worker/runner`/`actor` 的 `internal/legacy` 引用（SWU=9） | `215a` |
+| **`215c`** | [215c-delete-internal-legacy-stack-and-aliases.md](./215c-delete-internal-legacy-stack-and-aliases.md) | 彻底删除 `internal/legacy/{node,worker}` 旧栈及残留过渡 `alias_nib.go`，验证全仓零引用与全量门禁全绿（SWU=7） | `215b` |
+| **`216a`** | [216a-chaos-new-topology-and-dataplane-lease-green.md](./216a-chaos-new-topology-and-dataplane-lease-green.md) | `tests/chaos/compose.yaml` 切换至新外置集群拓扑；断网五项自检、虚拟 GPU 掉卡与数据面/租约 3 项 `Pending` 混沌用例转绿（SWU=11） | `195`, `215c` |
+| **`216b`** | [216b-chaos-controlplane-outbox-ack-green-and-latency-calibration.md](./216b-chaos-controlplane-outbox-ack-green-and-latency-calibration.md) | 控制面可靠性剩余 4 项 `Pending` 混沌用例全绿（0 `Pending`），完成快钟耗时标定（≤ 60s / ~2s 接管）并冻结 `tests/chaos/README.md`（SWU=11） | `216a` |
+| **`217`** | [217-external-module-shared-cluster-heterogeneous-acceptance.md](./217-external-module-shared-cluster-heterogeneous-acceptance.md) | 外部模块跨仓共享集群验收（独立 Go Module 仅 import `sofa/nib/...` 与 `sofa/pkg/...` 编译外部 executor 挂载至同一套 `nib worker`，与 `sofa` 混合并发派单验证 `SupportedExecutors` 与 GPU 异构隔离）（SWU=10） | `216b` |
+| **`218`** | [218-stage13-architecture-docs-and-final-quality-formal-chaos-gate.md](./218-stage13-architecture-docs-and-final-quality-formal-chaos-gate.md) | 更新 `AGENTS.md`、`nib/README.md` 与 `docs/stage13/README.md` 架构索引文档，执行全仓最终质量、形式化与混沌总门禁（SWU=5） | `217` |
