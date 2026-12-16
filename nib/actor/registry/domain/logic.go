@@ -82,10 +82,7 @@ func Register(st *State, req *regtypes.RegisterProcessReq, now time.Time) (Verdi
 	if appID == "" {
 		return RegisterDeadRejected, nil, errors.New("registry: app_id is required")
 	}
-	maxConc := req.MaxConcurrency
-	if maxConc <= 0 {
-		maxConc = WorkerMaxConcurrency
-	}
+	maxConc := regtypes.EffectiveMaxConcurrency(req.MaxConcurrency)
 	arch := strings.TrimSpace(req.Arch)
 	taints, err := normalizeTaintRequest(req.Taints)
 	if err != nil {

@@ -259,10 +259,7 @@ func validateRegisterProcess(req *RegisterProcessReq) (processID, appID string, 
 	if appID == "" {
 		return "", "", 0, "", errors.New("registry: app_id is required")
 	}
-	maxConc = req.MaxConcurrency
-	if maxConc <= 0 {
-		maxConc = DefaultWorkerMaxConcurrency
-	}
+	maxConc = EffectiveMaxConcurrency(req.MaxConcurrency)
 	return processID, appID, maxConc, strings.TrimSpace(req.Arch), nil
 }
 

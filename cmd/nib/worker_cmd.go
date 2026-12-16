@@ -95,7 +95,7 @@ func newWorkerCommand() *cobra.Command {
 	cmd.Flags().StringVar(&cfg.externalScheduler, "external-scheduler", envDefault("DAPR_SCHEDULER_ADDR"), "external Dapr scheduler host:port (env: DAPR_SCHEDULER_ADDR)")
 	cmd.Flags().StringVar(&cfg.nameResolutionDB, "name-resolution-db", "", "name resolution SQLite DB path (default <state-dir>/nameresolution.db)")
 	cmd.Flags().StringSliceVar(&cfg.taintFlags, "taint", nil, "startup taint (repeatable or comma-separated; env: SOFA_WORKER_TAINTS)")
-	cmd.Flags().IntVar(&cfg.maxConcurrency, "max-concurrency", registry.DefaultWorkerMaxConcurrency, "maximum concurrent task slots")
+	cmd.Flags().IntVar(&cfg.maxConcurrency, "max-concurrency", 0, "maximum concurrent task slots (0 = resource-driven with 256 safety guard)")
 	cmd.Flags().DurationVar(&cfg.heartbeatInterval, "heartbeat-interval", 0, "heartbeat interval override (default registry value)")
 	cmd.Flags().StringVar(&cfg.arch, "arch", runtime.GOARCH, "advertised CPU architecture")
 	cmd.Flags().BoolVar(&cfg.allowHostSandbox, "allow-host-sandbox", false, "advertise host sandbox capability")
@@ -211,14 +211,11 @@ func parseWorkerTaints(values []string, source string) ([]string, error) {
 
 func buildWorkerCapacity(cfg workerConfig, info sysinfo.HostInfo, opts sysinfo.ReserveOptions, probeErr error) (worker.Capacity, error) {
 	capacity := worker.Capacity{
-		MaxConcurrency:   cfg.maxConcurrency,
+		MaxConcurrency:   registry.EffectiveMaxConcurrency(cfg.maxConcurrency),
 		Arch:             strings.TrimSpace(cfg.arch),
 		TotalMilliCPU:    info.TotalMilliCPU,
 		Attributes:       info.Attributes,
 		AllowHostSandbox: cfg.allowHostSandbox,
-	}
-	if capacity.MaxConcurrency <= 0 {
-		capacity.MaxConcurrency = registry.DefaultWorkerMaxConcurrency
 	}
 	if capacity.Arch == "" {
 		capacity.Arch = runtime.GOARCH

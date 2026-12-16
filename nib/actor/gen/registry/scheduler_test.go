@@ -1725,14 +1725,12 @@ func TestSchedulerLegacyLeasesChargeAccountingFloors(t *testing.T) {
 		ProcessID:              "legacy-node",
 		MaxConcurrency:         3,
 		Arch:                   "linux/amd64",
-		AllocatableMilliCPU:    1000,
-		AllocatableMemoryBytes: 2 * testGiB,
+		AllocatableMilliCPU:    2 * wontonsched.DefaultFloorMilliCPU,
+		AllocatableMemoryBytes: 2 * uint64(wontonsched.DefaultFloorMemoryBytes),
 	})
 	for i := 0; i < 2; i++ {
 		lease := rig.claim(t, registry.ClaimSlotReq{
-			LeaseKey:    fmt.Sprintf("run-legacy/old/e%d", i),
-			MilliCPU:    500,
-			MemoryBytes: testGiB,
+			LeaseKey: fmt.Sprintf("run-legacy/old/e%d", i),
 		})
 		require.True(t, lease.Granted, "%+v", lease)
 	}
@@ -1749,7 +1747,7 @@ func TestSchedulerLegacyLeasesChargeAccountingFloors(t *testing.T) {
 		assert.Zero(t, lease.MemoryBytes)
 	}
 
-	// The two legacy leases already saturate 1000m / 2 GiB once each is charged its floor.
+	// The two legacy leases already saturate the node once each is charged its floor.
 	third, err := reopened.ClaimSlot(context.Background(), &registry.ClaimSlotReq{
 		LeaseKey:       "run-legacy/new/e1",
 		OwnerActorType: registry.ActorType,

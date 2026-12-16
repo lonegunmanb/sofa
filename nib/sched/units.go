@@ -14,11 +14,23 @@ import (
 
 // Default bookkeeping floors applied to every lease by the registry scheduler.
 const (
-	// DefaultFloorMilliCPU is the minimum CPU (half a core) deducted per lease.
-	DefaultFloorMilliCPU int64 = 500
-	// DefaultFloorMemoryBytes is the minimum memory (1 GiB) deducted per lease.
-	DefaultFloorMemoryBytes int64 = 1024 * 1024 * 1024
+	// DefaultFloorMilliCPU is the minimum CPU (50 millicores) deducted per lease.
+	DefaultFloorMilliCPU int64 = 50
+	// DefaultFloorMemoryBytes is the minimum memory (64 MiB) deducted per lease.
+	DefaultFloorMemoryBytes int64 = 64 * 1024 * 1024
 )
+
+// ApplyBillingFloor raises each resource dimension to its minimum explicit
+// billing floor. Explicit values at or above the floor are preserved.
+func ApplyBillingFloor(milliCPU int64, memoryBytes uint64) (int64, uint64) {
+	if milliCPU < DefaultFloorMilliCPU {
+		milliCPU = DefaultFloorMilliCPU
+	}
+	if memoryBytes < uint64(DefaultFloorMemoryBytes) {
+		memoryBytes = uint64(DefaultFloorMemoryBytes)
+	}
+	return milliCPU, memoryBytes
+}
 
 // decimal is a sign-less decomposition of a strict decimal literal.
 type decimal struct {

@@ -22,32 +22,25 @@ func normalizeSchedulerAlg(alg wontonsched.ScoringStrategy) wontonsched.ScoringS
 	}
 }
 
-// resolveDemand applies the wontonsched floor to a claim whose caller reported no demand.
+// defaultFallbackCapacityUnits decouples fallback capacity from the safety guard.
+const defaultFallbackCapacityUnits = 10
+
+// resolveDemand applies the wontonsched billing floor to a claim's demand.
 func resolveDemand(milliCPU int64, memoryBytes uint64) (int64, uint64) {
-	if milliCPU <= 0 {
-		milliCPU = wontonsched.DefaultFloorMilliCPU
-	}
-	if memoryBytes == 0 {
-		memoryBytes = uint64(wontonsched.DefaultFloorMemoryBytes)
-	}
-	return milliCPU, memoryBytes
+	return wontonsched.ApplyBillingFloor(milliCPU, memoryBytes)
 }
 
 // processCapacity resolves a worker's schedulable capacity. A worker that reports no
-// allocatable capacity (stub or legacy registration) still gets one floor-sized unit per
-// concurrency slot so it stays schedulable.
+// allocatable capacity (stub or legacy registration) gets defaultFallbackCapacityUnits
+// floor-sized units so it stays schedulable without scaling by the safety guard.
 func processCapacity(proc ProcessRecord) wontonsched.ResourceTuple {
-	maxConc := proc.MaxConcurrency
-	if maxConc <= 0 {
-		maxConc = DefaultWorkerMaxConcurrency
-	}
 	cpu := proc.AllocatableMilliCPU
 	if cpu <= 0 {
-		cpu = int64(maxConc) * wontonsched.DefaultFloorMilliCPU
+		cpu = int64(defaultFallbackCapacityUnits) * wontonsched.DefaultFloorMilliCPU
 	}
 	memory := proc.AllocatableMemoryBytes
 	if memory == 0 {
-		memory = uint64(maxConc) * uint64(wontonsched.DefaultFloorMemoryBytes)
+		memory = uint64(defaultFallbackCapacityUnits) * uint64(wontonsched.DefaultFloorMemoryBytes)
 	}
 	return wontonsched.ResourceTuple{MilliCPU: cpu, MemoryBytes: toInt64Clamped(memory)}
 }
@@ -143,10 +136,7 @@ func (a *ProcessRegistryActor) rankCandidates(state *persistedRegistryState, req
 			continue
 		}
 
-		maxConc := proc.MaxConcurrency
-		if maxConc <= 0 {
-			maxConc = DefaultWorkerMaxConcurrency
-		}
+		maxConc := EffectiveMaxConcurrency(proc.MaxConcurrency)
 		capacity := processCapacity(proc)
 		used, allocatedIDs := leaseUsage(state, proc.ProcessID)
 		if proc.ActiveSlots >= maxConc || !wontonsched.AllocsFit(capacity, used, demand) {
@@ -262,10 +252,7 @@ func (a *ProcessRegistryActor) drainBlocks(state *persistedRegistryState, proc P
 	if reservation.LeaseKey == strings.TrimSpace(req.LeaseKey) {
 		return false
 	}
-	maxConc := proc.MaxConcurrency
-	if maxConc <= 0 {
-		maxConc = DefaultWorkerMaxConcurrency
-	}
+	maxConc := EffectiveMaxConcurrency(proc.MaxConcurrency)
 	if proc.ActiveSlots+1 >= maxConc {
 		return true
 	}
@@ -327,11 +314,6 @@ func (a *ProcessRegistryActor) hostsClaimOnEmpty(proc ProcessRecord, claim *Pend
 		if !c.Evaluate(attrs) {
 			return false
 		}
-	}
-	if proc.MaxConcurrency <= 0 {
-		// Capacity still resolves through processCapacity; the slot guard only rejects
-		// pathological negative values.
-		return false
 	}
 	return satisfiableOnEmpty(proc, claim.MilliCPU, claim.MemoryBytes, claim.RequestedDevices)
 }
