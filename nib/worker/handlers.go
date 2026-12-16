@@ -123,12 +123,85 @@ func (w *TaskWorker) handlePauseTask(wr http.ResponseWriter, r *http.Request) {
 		writeError(wr, http.StatusConflict, "STALE_PROCESS", "process_id does not match")
 		return
 	}
+	if result, ok := w.retainedPauseHandoff(req); ok {
+		writePauseHandoffResponse(wr, result, w.ProcessID())
+		return
+	}
+	var target *activeTask
 	found := w.controlActive(req, func(act *activeTask) {
-		act.paused = true
-		act.revokeProxy()
-		act.pauseOnce.Do(func() { close(act.pauseCh) })
+		w.markPauseRequestedLocked(act)
+		target = act
 	})
-	writeJSON(wr, http.StatusOK, ControlTaskResp{Accepted: true, Found: found, ProcessID: w.ProcessID()})
+	if !found || target == nil {
+		writeJSON(wr, http.StatusOK, ControlTaskResp{Accepted: true, Found: false, ProcessID: w.ProcessID()})
+		return
+	}
+	if !waitForActiveDone(r.Context(), target) {
+		writeJSON(wr, http.StatusGatewayTimeout, ControlTaskResp{
+			Accepted:  false,
+			Found:     true,
+			ProcessID: w.ProcessID(),
+			Reason:    "pause checkpoint handoff did not complete before the request deadline",
+		})
+		return
+	}
+	result, ok := w.pauseHandoffForAssign(target.assign)
+	if !ok {
+		writeJSON(wr, http.StatusGatewayTimeout, ControlTaskResp{
+			Accepted:  false,
+			Found:     true,
+			ProcessID: w.ProcessID(),
+			Reason:    "pause checkpoint handoff was not confirmed",
+		})
+		return
+	}
+	writePauseHandoffResponse(wr, result, w.ProcessID())
+}
+
+func (w *TaskWorker) markPauseRequestedLocked(act *activeTask) {
+	if act == nil || act.paused {
+		return
+	}
+	act.paused = true
+	act.pauseEpoch++
+	act.pauseAccepted = false
+	act.pauseErr = nil
+	act.pauseOnce.Do(func() { close(act.pauseCh) })
+}
+
+func (w *TaskWorker) retainedPauseHandoff(req ControlTaskReq) (pauseHandoffResult, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	key := pauseHandoffKeyForControl(req, w.processID)
+	return w.pauseHandoffs.lookup(key)
+}
+
+func (w *TaskWorker) pauseHandoffForAssign(assign executor.AssignedTask) (pauseHandoffResult, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	key := pauseHandoffKeyForAssign(assign, w.processID)
+	return w.pauseHandoffs.lookup(key)
+}
+
+func writePauseHandoffResponse(wr http.ResponseWriter, result pauseHandoffResult, processID string) {
+	writeJSON(wr, result.httpStatus(), result.response(processID))
+}
+
+func waitForActiveDone(ctx context.Context, act *activeTask) bool {
+	if act == nil || act.done == nil {
+		return true
+	}
+	select {
+	case <-act.done:
+		return true
+	case <-ctx.Done():
+		select {
+		case <-act.done:
+			return true
+		default:
+			return false
+		}
+	}
 }
 
 func (w *TaskWorker) reserveTask(ctx context.Context, req StartTaskReq) (string, bool, error) {
@@ -203,12 +276,16 @@ func (w *TaskWorker) commitReservation(req StartTaskReq, key string, resolved *s
 		return "", false, ErrUnsupportedExecutor
 	}
 	ctx, cancel := context.WithCancel(w.runCtx)
+	assign := assignedTaskFromReq(req, w.processID, w.appID)
+	w.pauseHandoffs.remove(pauseHandoffKeyForAssign(assign, w.processID))
 	w.active[key] = &activeTask{
-		ctx:     ctx,
-		assign:  assignedTaskFromReq(req, w.processID, w.appID),
-		cancel:  cancel,
-		pauseCh: make(chan struct{}),
-		secrets: resolved,
+		ctx:      ctx,
+		assign:   assign,
+		cancel:   cancel,
+		done:     make(chan struct{}),
+		pauseCh:  make(chan struct{}),
+		secrets:  resolved,
+		sessions: executor.NewSessionRegistry(),
 	}
 	return key, false, nil
 }

@@ -1,0 +1,40 @@
+# Tasks — Slice 212
+
+- [x] T001 Define attempt scope `g{Gen}-a{Attempt}` helpers and fence validation for `AssignedTask`.
+- [x] T002 Define opaque Sofa worker and merge payload DTOs and decoders.
+- [x] T003 Implement Runtime capability adapters (artifacts, blob store, LLM proxy, pause, events, secrets, sessions/decisions).
+- [x] T004 Implement `sofa.worker.v1` executor with attempt isolation, Gatekeeper loop, interjection drain, Sidecar Ask, and pause checkpointing.
+- [x] T005 Implement `sofa.merge.v1` executor with `(Generation, Attempt, LeaseID)` fencing and attempt-isolated branches/artifacts.
+- [x] T006 Add `BuiltinExecutor` registration factory for both executors.
+- [x] T007 Add plugin-side gRPC RuntimeService client and real handlers in `cmd/sofa-executor`.
+- [x] T008 Add unit/integration tests in `internal/worker/runner/sofa_executors_test.go` covering attempt prefixes, Gatekeeper loop, interjection drain, pause checkpointing, merge behavior, and Builtin registration.
+- [x] T009 Add/update `cmd/sofa-executor` tests for real handler dispatch and runtime client.
+- [x] T010 Run formatting, targeted tests, build, and `go run ./scripts/check-go-quality.go`; fix all failures.
+- [x] T011 Write `/.sofa/artifacts/summary.md` with factual implementation and verification evidence.
+- [x] T012 QC-001: bind payload stable submission identity to trusted assignment lease/attempt fence and test pre-grant/reassignment payloads.
+- [x] T013 QC-002: fail closed on missing/incomplete LLM proxy descriptors for referenced model credentials.
+- [x] T014 QC-003: recursively reject sensitive-marked cty payload inputs before JSON persistence.
+- [x] T015 QC-004: implement resumable `WAITING_HUMAN` TaskActor handoff and worker settlement; verify decision/control-version fence and terminal cancellation.
+- [x] T016 QC-005: load and verify assigned checkpoint via `Runtime.Artifacts`, import recovery state, and scope new writes.
+- [x] T017 QC-006: add `DrainDecisions` runtime capability/RPC and wire regular session drains in both modes.
+- [x] T018 QC-007: add `RegisterSession` runtime capability/RPC and connect live Work/QC registrations for Sidecar Ask discovery.
+- [x] T019 QC-008: add host-mediated Git credential helper capability/RPC and wire Git CLI auth in worker and merge executors.
+- [x] T020 QC-009: reject cross-generation/cross-attempt writes while keeping prior attempt reads available.
+- [x] T021 QC-010: bridge accepted Pause RPC into the executing handler and persist pause checkpoint before TaskActor lease release.
+- [x] T022 QC-011: register attempt-scoped merge target with pinned base SHA before creation/push.
+- [x] T023 QC-012: preserve host vs container session launcher routing in the default worker factory.
+- [x] T024 Run gofmt, targeted tests, build, `go run ./scripts/check-go-quality.go`, and update summary.
+- [x] T025 QC-013: genericize the nib host credential capability and move Git-specific helper implementation/execution outside `nib/**`; preserve external executor reference mediation.
+- [x] T026 QC-014: replace inline SSH key temp-file staging with in-memory SSH agent handling and verify no resolved secret is written to disk.
+- [x] T027 QC-015: reject zero execution attempt in the shared Sofa worker/merge fence and cover pre-grant regression cases.
+- [x] T028 QC-016: require assigned checkpoint recovery to restore the verified sequence; cover missing/unaligned backing data while keeping fresh starts without an assigned checkpoint.
+- [x] T029 QC-017: make cooperative pause release depend on successful worker checkpoint acknowledgment; cover timeout/failure without clearing the active fence.
+- [x] T030 QC-018: retry failed human handoff idempotently until acknowledged or superseded; verify duplicate start does not rerun work.
+- [x] T031 QC-019: correct summary.md legacy observer/retention accounting.
+- [x] T032 Run full quality gate, targeted formal/chaos compilation checks, update `/.sofa/artifacts/summary.md`, and verify all tasks ticked.
+- [x] T033 QC-020: retain exact-assignment pause handoff results, require actor-accepted checkpoints before acknowledgment, and keep the TaskActor lease intact on failed checkpoint retries.
+- [x] T034 QC-021: check task snapshot errors before explicit control versions while preserving confirmed-absent pause handling.
+- [x] T035 QC-022: isolate Git token approval from inherited persistent credential helpers and verify with real Git that no token is persisted to disk.
+- [x] T036 QC-023: keep the per-attempt LLM proxy live through cooperative pause turns while revoking on exit, abort, and fencing.
+- [x] T037 QC-024: allow idempotent same-generation/same-version applied pause replays without worker re-signaling and retain stale active-control rejection.
+- [x] T038 Re-run affected unit/race tests, full `go run ./scripts/check-go-quality.go`, builds, `nibboundary`, and formal/chaos tagged compilation; update `summary.md`.

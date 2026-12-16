@@ -237,6 +237,10 @@ func (c *dispatchTaskClient) CompleteTask(_ context.Context, req *task.CompleteT
 	return &task.CompleteTaskResp{Accepted: true, Terminal: true}, nil
 }
 
+func (c *dispatchTaskClient) WaitForHuman(context.Context, *task.WaitForHumanReq) (*task.WaitForHumanResp, error) {
+	return &task.WaitForHumanResp{Accepted: true, Status: model.TaskStatusWaitingHuman}, nil
+}
+
 type httpWorkerInvoker struct {
 	mu       sync.Mutex
 	appB     string

@@ -23,36 +23,16 @@ func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (Merg
 	if err != nil {
 		return MergeCandidateResult{}, err
 	}
-
 	// Every merge node targets the Run-exclusive managed branch (056b removed merge.target_branch).
-	targetBranch := git.WorkBranchName(req.RunID, req.MergeNodeAddr)
-	engine := req.SandboxEngine
-	if engine == nil {
-		engine = sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
-			GitAdapter: req.GitAdapter,
-		})
-	}
-	hostOS := strings.TrimSpace(req.HostOS)
-	if hostOS == "" {
-		hostOS = goruntime.GOOS
-	}
-
-	// Probe whether targetBranch already exists on remote without relying on error string parsing.
-	existingTip, _, err := req.GitAdapter.BranchContainsSHA(ctx, req.RepoURL, targetBranch, strings.Repeat("0", 40), req.Auth)
+	targetBranch, err := scopedMergeTargetBranch(req)
 	if err != nil {
-		return MergeCandidateResult{}, fmt.Errorf("inspect target branch %q: %w", targetBranch, err)
-	}
-	resolver := &mergeBaseResolver{ctx: ctx, req: req, existingTip: existingTip, baseSHA: strings.TrimSpace(req.BaseSHA)}
-
-	if err := ensureMergeTargetRegistered(ctx, req, targetBranch, resolver); err != nil {
 		return MergeCandidateResult{}, err
 	}
-	if existingTip == "" {
-		if err := initializeMergeTarget(ctx, req, targetBranch, resolver); err != nil {
-			return MergeCandidateResult{}, err
-		}
+	if err := prepareMergeTarget(ctx, req, targetBranch); err != nil {
+		return MergeCandidateResult{}, err
 	}
-
+	engine := mergeSandboxEngine(req)
+	hostOS := mergeHostOS(req)
 	tempWorkDir, err := os.MkdirTemp(req.TempRoot, "sofa-merge-work-*")
 	if err != nil {
 		return MergeCandidateResult{}, fmt.Errorf("create merge work dir: %w", err)
@@ -96,6 +76,44 @@ func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (Merg
 		LatestTargetSHA: rebaseOut.RebasedSHA,
 		MergedCommitSHA: rebaseOut.RebasedSHA,
 	}, nil
+}
+
+func scopedMergeTargetBranch(req MergeCandidateRequest) (string, error) {
+	targetBranch := git.WorkBranchName(req.RunID, req.MergeNodeAddr)
+	if req.AttemptScope == nil {
+		return targetBranch, nil
+	}
+	return req.AttemptScope.scopeBranchWrite(targetBranch)
+}
+
+func prepareMergeTarget(ctx context.Context, req MergeCandidateRequest, targetBranch string) error {
+	// Probe whether targetBranch already exists on remote without relying on error string parsing.
+	existingTip, _, err := req.GitAdapter.BranchContainsSHA(ctx, req.RepoURL, targetBranch, strings.Repeat("0", 40), req.Auth)
+	if err != nil {
+		return fmt.Errorf("inspect target branch %q: %w", targetBranch, err)
+	}
+	resolver := &mergeBaseResolver{ctx: ctx, req: req, existingTip: existingTip, baseSHA: strings.TrimSpace(req.BaseSHA)}
+	if err := ensureMergeTargetRegistered(ctx, req, targetBranch, resolver); err != nil {
+		return err
+	}
+	if existingTip == "" {
+		return initializeMergeTarget(ctx, req, targetBranch, resolver)
+	}
+	return nil
+}
+
+func mergeSandboxEngine(req MergeCandidateRequest) sandboxruntime.Engine {
+	if req.SandboxEngine != nil {
+		return req.SandboxEngine
+	}
+	return sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{GitAdapter: req.GitAdapter})
+}
+
+func mergeHostOS(req MergeCandidateRequest) string {
+	if hostOS := strings.TrimSpace(req.HostOS); hostOS != "" {
+		return hostOS
+	}
+	return goruntime.GOOS
 }
 
 func validateMergeCandidateRequest(ctx context.Context, req MergeCandidateRequest) (string, error) {
@@ -157,17 +175,12 @@ func ensureMergeTargetRegistered(ctx context.Context, req MergeCandidateRequest,
 	if req.Ledger == nil {
 		return nil
 	}
-	ensureErr := req.Ledger.EnsureRegistered(req.RepoURL, targetBranch)
-	if ensureErr == nil {
-		return nil
-	}
-	if !errors.Is(ensureErr, git.ErrUnregisteredBranch) {
-		return ensureErr
-	}
 	pinBaseSHA, err := resolver.resolve()
 	if err != nil {
 		return err
 	}
+	// Always pass through Register so an existing conflicting ownership or
+	// pinned base is rejected before any target branch is created or advanced.
 	return req.Ledger.Register(req.RepoURL, targetBranch, pinBaseSHA, git.KindMergeBranch, req.MergeNodeAddr, req.Epoch)
 }
 

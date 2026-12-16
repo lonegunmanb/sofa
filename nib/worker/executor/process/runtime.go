@@ -99,6 +99,9 @@ func (h *runtimeHandler) capabilities() *nibexecutorv1.RuntimeCapabilities {
 	caps.Events = h.rt.Events() != nil
 	caps.Decisions = h.rt.Decisions() != nil
 	caps.Pause = h.rt.PauseRequested() != nil
+	if _, ok := h.rt.(executor.HostHelperRuntime); ok {
+		caps.HostHelper = true
+	}
 	return caps
 }
 
@@ -315,6 +318,89 @@ func (h *runtimeHandler) AnswerDecision(ctx context.Context, req *nibexecutorv1.
 		return nil, status.Errorf(codes.Internal, "answer decision: %v", err)
 	}
 	return &nibexecutorv1.AnswerDecisionResponse{}, nil
+}
+
+func (h *runtimeHandler) DrainDecisions(ctx context.Context, _ *nibexecutorv1.DrainDecisionsRequest) (*nibexecutorv1.DrainDecisionsResponse, error) {
+	if h.rt == nil || h.rt.Decisions() == nil {
+		return nil, unavailable("decision client")
+	}
+	drainer, ok := h.rt.Decisions().(executor.DecisionDrainer)
+	if !ok {
+		return &nibexecutorv1.DrainDecisionsResponse{}, nil
+	}
+	decisions, err := drainer.DrainDecisions(ctx)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "drain decisions: %v", err)
+	}
+	out := make([]*nibexecutorv1.Decision, 0, len(decisions))
+	for _, decision := range decisions {
+		out = append(out, &nibexecutorv1.Decision{
+			Id:         decision.ID,
+			Prompt:     decision.Prompt,
+			AnswerJson: append([]byte(nil), decision.Answer...),
+			Target:     decision.Target,
+		})
+	}
+	return &nibexecutorv1.DrainDecisionsResponse{Decisions: out}, nil
+}
+
+func (h *runtimeHandler) RegisterSession(ctx context.Context, req *nibexecutorv1.RegisterSessionRequest) (*nibexecutorv1.RegisterSessionResponse, error) {
+	if h.rt == nil || h.rt.Sessions() == nil {
+		return nil, unavailable("session manager")
+	}
+	registrar, ok := h.rt.Sessions().(executor.SessionRegistrar)
+	if !ok {
+		return &nibexecutorv1.RegisterSessionResponse{
+			Accepted: false,
+			Reason:   "runtime session manager does not accept registrations",
+		}, nil
+	}
+	session := req.GetSession()
+	registration := executor.SessionRegistration{
+		Role:                session.GetRole(),
+		SessionID:           session.GetSessionId(),
+		SupportsSessionFork: session.GetSupportsSessionFork(),
+		HarnessName:         session.GetHarnessName(),
+		RecordJSON:          append([]byte(nil), session.GetRecordJson()...),
+	}
+	if err := registrar.RegisterSession(ctx, registration); err != nil {
+		return nil, status.Errorf(codes.Internal, "register session: %v", err)
+	}
+	return &nibexecutorv1.RegisterSessionResponse{Accepted: true}, nil
+}
+
+func (h *runtimeHandler) PrepareHostHelper(
+	ctx context.Context,
+	req *nibexecutorv1.PrepareHostHelperRequest,
+) (*nibexecutorv1.PrepareHostHelperResponse, error) {
+	if h.rt == nil {
+		return nil, unavailable("host helper runtime")
+	}
+	helperRuntime, ok := h.rt.(executor.HostHelperRuntime)
+	if !ok {
+		return nil, unavailable("host helper runtime")
+	}
+	result, err := helperRuntime.PrepareHostHelper(ctx, executor.HostHelperRequest{
+		Helper:      req.GetHelper(),
+		SecretName:  req.GetSecretName(),
+		SecretScope: req.GetSecretScope(),
+		Parameters:  cloneStringMap(req.GetParameters()),
+	})
+	if err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "prepare host helper: %v", err)
+	}
+	return &nibexecutorv1.PrepareHostHelperResponse{Env: append([]string(nil), result.Env...)}, nil
+}
+
+func cloneStringMap(input map[string]string) map[string]string {
+	if len(input) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(input))
+	for key, value := range input {
+		out[key] = value
+	}
+	return out
 }
 
 func (h *runtimeHandler) WatchPause(_ *nibexecutorv1.WatchPauseRequest, stream nibexecutorv1.RuntimeService_WatchPauseServer) error {

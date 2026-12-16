@@ -120,6 +120,24 @@ func (c DaprTaskClient) CompleteTask(ctx context.Context, req *task.CompleteTask
 	return &resp, nil
 }
 
+// WaitForHuman implements TaskClient.
+func (c DaprTaskClient) WaitForHuman(ctx context.Context, req *task.WaitForHumanReq) (*task.WaitForHumanResp, error) {
+	var resp task.WaitForHumanResp
+	if err := c.invoke(ctx, req.TaskID, "WaitForHuman", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// SubmitDecision implements TaskClient.
+func (c DaprTaskClient) SubmitDecision(ctx context.Context, req *task.SubmitDecisionReq) (*task.SubmitDecisionResp, error) {
+	var resp task.SubmitDecisionResp
+	if err := c.invoke(ctx, req.TaskID, "SubmitDecision", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // GetTask implements TaskClient.
 func (c DaprTaskClient) GetTask(ctx context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
 	var resp task.GetTaskResp

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/client"
+	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/worker"
 )
@@ -125,6 +127,21 @@ func (s *Server) handlePauseTask(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	replay := isPauseReplay(&req, snap)
+	if snap != nil && !replay && req.ControlVersion <= snap.ControlVersion {
+		writeAPIError(w, http.StatusConflict, "CONTROL_VERSION_STALE", "control_version must strictly increase")
+		return
+	}
+	if snap != nil && !replay {
+		if err := s.forwardWorkerPause(r.Context(), req.TaskID, snap); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				writeAPIError(w, http.StatusGatewayTimeout, "WORKER_PAUSE_TIMEOUT", err.Error())
+			} else {
+				writeAPIError(w, http.StatusBadGateway, "WORKER_PAUSE_FAILED", err.Error())
+			}
+			return
+		}
+	}
 	resp, err := s.cfg.Tasks.PauseTask(r.Context(), &req)
 	if err != nil {
 		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
@@ -138,9 +155,18 @@ func (s *Server) handlePauseTask(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusConflict, "CONTROL_REJECTED", reasonOrDefault(resp.Reason, "pause rejected"))
 		return
 	}
-	s.forwardWorkerControl(r.Context(), req.TaskID, snap, false)
 	s.publishTaskEvent("task_paused", map[string]any{"task_id": req.TaskID, "generation": req.Generation, "status": resp.Status})
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func isPauseReplay(req *task.PauseTaskReq, snap *task.GetTaskResp) bool {
+	if req == nil || snap == nil {
+		return false
+	}
+	if req.Generation != snap.Generation || req.ControlVersion != snap.ControlVersion {
+		return false
+	}
+	return snap.Status == model.TaskStatusPausing || snap.Status == model.TaskStatusPaused
 }
 
 func (s *Server) handleResumeTask(w http.ResponseWriter, r *http.Request) {
@@ -224,7 +250,7 @@ func (s *Server) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusConflict, "CONTROL_REJECTED", reasonOrDefault(resp.Reason, "cancel rejected"))
 		return
 	}
-	s.forwardWorkerControl(r.Context(), req.TaskID, snap, true)
+	s.forwardWorkerAbort(r.Context(), req.TaskID, snap)
 	s.publishTaskEvent("task_canceled", map[string]any{"task_id": req.TaskID, "generation": req.Generation, "status": resp.Status})
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -268,12 +294,15 @@ func (s *Server) prepareControlSnapshot(
 	generation, controlVersion *uint64,
 ) (*task.GetTaskResp, bool) {
 	snap, err := s.controlSnapshot(ctx, taskID, *generation)
-	if *controlVersion != 0 {
-		return snap, true
-	}
 	if err != nil {
 		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
 		return nil, false
+	}
+	if *controlVersion != 0 {
+		if snap != nil && *generation == 0 {
+			*generation = snap.Generation
+		}
+		return snap, true
 	}
 	if snap == nil {
 		*controlVersion = 1
@@ -297,20 +326,27 @@ func (s *Server) controlSnapshot(ctx context.Context, taskID string, generation 
 	return snap, nil
 }
 
-func (s *Server) forwardWorkerControl(ctx context.Context, taskID string, snap *task.GetTaskResp, abort bool) {
-	if snap == nil || s.cfg.Workers == nil || s.cfg.Registry == nil {
-		return
+func (s *Server) workerControlTarget(
+	ctx context.Context,
+	taskID string,
+	snap *task.GetTaskResp,
+) (*worker.ControlTaskReq, string, error) {
+	if snap == nil || (strings.TrimSpace(snap.LeaseID) == "" && strings.TrimSpace(snap.LeaseKey) == "") {
+		return nil, "", nil
 	}
-	if strings.TrimSpace(snap.LeaseID) == "" && strings.TrimSpace(snap.LeaseKey) == "" {
-		return
+	if s.cfg.Workers == nil || s.cfg.Registry == nil {
+		return nil, "", errors.New("worker control is unavailable for an active lease")
 	}
 	list, err := s.cfg.Registry.ListProcesses(ctx, &registry.ListProcessesReq{})
-	if err != nil || list == nil {
-		return
+	if err != nil {
+		return nil, "", fmt.Errorf("list worker leases: %w", err)
+	}
+	if list == nil {
+		return nil, "", errors.New("worker registry returned no leases")
 	}
 	lease := findTaskLease(list.Leases, snap.LeaseID, snap.LeaseKey, taskID)
 	if lease == nil || strings.TrimSpace(lease.AppID) == "" {
-		return
+		return nil, "", nil
 	}
 	req := &worker.ControlTaskReq{
 		TaskID:     taskID,
@@ -319,13 +355,40 @@ func (s *Server) forwardWorkerControl(ctx context.Context, taskID string, snap *
 		LeaseID:    firstNonEmpty(snap.LeaseID, lease.LeaseID),
 		ProcessID:  lease.ProcessID,
 	}
-	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	return req, lease.AppID, nil
+}
+
+func (s *Server) forwardWorkerPause(ctx context.Context, taskID string, snap *task.GetTaskResp) error {
+	req, appID, err := s.workerControlTarget(ctx, taskID, snap)
+	if err != nil || req == nil {
+		return err
+	}
+	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if abort {
-		_, _ = s.cfg.Workers.AbortTask(callCtx, lease.AppID, req)
+	resp, err := s.cfg.Workers.PauseTask(callCtx, appID, req)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("worker pause timed out: %w", context.DeadlineExceeded)
+		}
+		return fmt.Errorf("worker pause failed: %w", err)
+	}
+	if resp == nil {
+		return errors.New("worker pause returned no response")
+	}
+	if !resp.Accepted {
+		return fmt.Errorf("worker pause rejected: %s", reasonOrDefault(resp.Reason, "not accepted"))
+	}
+	return nil
+}
+
+func (s *Server) forwardWorkerAbort(ctx context.Context, taskID string, snap *task.GetTaskResp) {
+	req, appID, err := s.workerControlTarget(ctx, taskID, snap)
+	if err != nil || req == nil {
 		return
 	}
-	_, _ = s.cfg.Workers.PauseTask(callCtx, lease.AppID, req)
+	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	_, _ = s.cfg.Workers.AbortTask(callCtx, appID, req)
 }
 
 func findTaskLease(leases []registry.SlotLease, leaseID, leaseKey, taskID string) *registry.SlotLease {

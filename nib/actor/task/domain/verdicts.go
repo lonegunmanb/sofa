@@ -71,6 +71,15 @@ const (
 	PauseRejected PauseVerdict = "rejected"
 )
 
+// WaitHumanVerdict is the human-wait handoff verdict.
+type WaitHumanVerdict string
+
+const (
+	WaitHumanAccepted  WaitHumanVerdict = "accepted"
+	WaitHumanDuplicate WaitHumanVerdict = "duplicate"
+	WaitHumanRejected  WaitHumanVerdict = "rejected"
+)
+
 // CancelVerdict is the cancellation verdict.
 type CancelVerdict string
 
@@ -93,11 +102,12 @@ const (
 type ReleaseVerdict string
 
 const (
-	ReleaseCleared  ReleaseVerdict = "cleared"
-	ReleasePaused   ReleaseVerdict = "paused"
-	ReleaseRequeued ReleaseVerdict = "requeued"
-	ReleaseUnknown  ReleaseVerdict = "unknown"
-	ReleaseRejected ReleaseVerdict = "rejected"
+	ReleaseCleared      ReleaseVerdict = "cleared"
+	ReleasePaused       ReleaseVerdict = "paused"
+	ReleaseRequeued     ReleaseVerdict = "requeued"
+	ReleaseWaitingHuman ReleaseVerdict = "waiting_human"
+	ReleaseUnknown      ReleaseVerdict = "unknown"
+	ReleaseRejected     ReleaseVerdict = "rejected"
 )
 
 // SweepVerdict is the reminder flush verdict.

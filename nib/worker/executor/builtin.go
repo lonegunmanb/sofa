@@ -108,12 +108,13 @@ func (b *BuiltinExecutor) Execute(ctx context.Context, task AssignedTask, rt Run
 	return exec.Execute(ctx, task, rt)
 }
 
-// ValidateOutcome checks that an executor produced a terminal outcome.
+// ValidateOutcome checks that an executor produced a terminal outcome or the
+// resumable WAITING_HUMAN handoff.
 func ValidateOutcome(outcome Outcome) error {
 	switch outcome.Status {
-	case model.TaskStatusSucceeded, model.TaskStatusFailed, model.TaskStatusCanceled:
+	case model.TaskStatusSucceeded, model.TaskStatusFailed, model.TaskStatusCanceled, model.TaskStatusWaitingHuman:
 		return nil
 	default:
-		return fmt.Errorf("executor: outcome status %q is not terminal", outcome.Status)
+		return fmt.Errorf("executor: outcome status %q is not a terminal or handoff status", outcome.Status)
 	}
 }

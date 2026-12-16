@@ -51,6 +51,8 @@ type TaskClient interface {
 	BindLease(ctx context.Context, req *task.BindLeaseReq) (*task.BindLeaseResp, error)
 	Checkpoint(ctx context.Context, req *task.CheckpointReq) (*task.CheckpointResp, error)
 	CompleteTask(ctx context.Context, req *task.CompleteTaskReq) (*task.CompleteTaskResp, error)
+	WaitForHuman(ctx context.Context, req *task.WaitForHumanReq) (*task.WaitForHumanResp, error)
+	SubmitDecision(ctx context.Context, req *task.SubmitDecisionReq) (*task.SubmitDecisionResp, error)
 	GetTask(ctx context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error)
 }
 
@@ -79,6 +81,7 @@ type Options struct {
 	Tasks              TaskClient
 	BlobStore          blob.Store
 	SecretResolver     secrets.SecretResolver
+	HostHelpers        map[string]HostHelperRegistration
 	LLMProxy           *LLMProxyOptions
 	EventSink          executor.EventSink
 	Clock              func() time.Time
@@ -127,16 +130,47 @@ type ControlTaskResp struct {
 }
 
 type activeTask struct {
-	ctx       context.Context
-	assign    executor.AssignedTask
-	cancel    context.CancelFunc
-	pauseCh   chan struct{}
-	pauseOnce sync.Once
-	paused    bool
-	aborted   bool
-	fenced    bool
-	secrets   *secrets.ResolvedSecrets
-	proxy     *llmproxy.Attempt
+	ctx                context.Context
+	assign             executor.AssignedTask
+	cancel             context.CancelFunc
+	done               chan struct{}
+	pauseCh            chan struct{}
+	pauseOnce          sync.Once
+	paused             bool
+	pauseEpoch         uint64
+	pauseAccepted      bool
+	pauseErr           error
+	aborted            bool
+	fenced             bool
+	suppressCompletion bool
+	secrets            *secrets.ResolvedSecrets
+	proxy              *llmproxy.Attempt
+	sessions           *executor.SessionRegistry
+
+	decisionsMu sync.Mutex
+	decisions   []executor.Decision
+}
+
+func (a *activeTask) enqueueDecision(decision executor.Decision) {
+	if a == nil {
+		return
+	}
+	stored := decision
+	stored.Answer = append(json.RawMessage(nil), decision.Answer...)
+	a.decisionsMu.Lock()
+	a.decisions = append(a.decisions, stored)
+	a.decisionsMu.Unlock()
+}
+
+func (a *activeTask) drainDecisions() []executor.Decision {
+	if a == nil {
+		return nil
+	}
+	a.decisionsMu.Lock()
+	defer a.decisionsMu.Unlock()
+	out := append([]executor.Decision(nil), a.decisions...)
+	a.decisions = nil
+	return out
 }
 
 func (a *activeTask) clearSecrets() {
@@ -156,6 +190,7 @@ type TaskWorker struct {
 	advertisedExecutors []string
 	active              map[string]*activeTask
 	completed           *assignmentLedger
+	pauseHandoffs       *pauseHandoffLedger
 	heartbeat           time.Duration
 	runCtx              context.Context
 	cancelRun           context.CancelFunc

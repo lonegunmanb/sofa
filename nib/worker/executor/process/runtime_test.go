@@ -29,6 +29,13 @@ type fakeSandboxCapability struct {
 
 func (f fakeSandboxCapability) Endpoint() string { return f.endpoint }
 
+type fakeSessionCapability struct {
+	*executor.SessionRegistry
+	endpoint string
+}
+
+func (f fakeSessionCapability) Endpoint() string { return f.endpoint }
+
 type fakeLLMProxyCapability struct {
 	socket          string
 	containerSocket string
@@ -128,6 +135,7 @@ func (s *fakeEventSink) snapshots() []executor.Event {
 type fakeDecisionClient struct {
 	mu        sync.Mutex
 	decisions []executor.Decision
+	drain     []executor.Decision
 }
 
 func (c *fakeDecisionClient) Answer(_ context.Context, decision executor.Decision) error {
@@ -137,6 +145,14 @@ func (c *fakeDecisionClient) Answer(_ context.Context, decision executor.Decisio
 	c.decisions = append(c.decisions, copied)
 	c.mu.Unlock()
 	return nil
+}
+
+func (c *fakeDecisionClient) DrainDecisions(_ context.Context) ([]executor.Decision, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := append([]executor.Decision(nil), c.drain...)
+	c.drain = nil
+	return out, nil
 }
 
 func (c *fakeDecisionClient) snapshots() []executor.Decision {
@@ -219,12 +235,18 @@ func TestRuntimeServiceDescribeAndReverseOperations(t *testing.T) {
 	pause := make(chan struct{})
 	checkpoints := &fakeCheckpointStore{}
 	events := &fakeEventSink{}
-	decisions := &fakeDecisionClient{}
+	decisions := &fakeDecisionClient{drain: []executor.Decision{{
+		ID:     "decision-late",
+		Prompt: "late interjection",
+		Answer: json.RawMessage(`"keep going"`),
+		Target: "qc",
+	}}}
 	artifacts := newFakeArtifactStore()
+	sessions := fakeSessionCapability{SessionRegistry: executor.NewSessionRegistry(), endpoint: "unix:///tmp/session.sock"}
 	rt := &fakeRuntime{
 		sandboxes:   fakeSandboxCapability{endpoint: "unix:///tmp/sandbox.sock"},
 		proxy:       fakeLLMProxyCapability{socket: "/tmp/llm-proxy.sock", containerSocket: "/.nib/llm-proxy.sock", virtualToken: "vir-ephemeral", upstream: "api.openai.com", env: []string{"LLM_PROXY=/.nib/llm-proxy.sock"}},
-		sessions:    fakeSandboxCapability{endpoint: "unix:///tmp/session.sock"},
+		sessions:    sessions,
 		artifacts:   artifacts,
 		checkpoints: checkpoints,
 		events:      events,
@@ -256,6 +278,7 @@ func TestRuntimeServiceDescribeAndReverseOperations(t *testing.T) {
 	assert.Equal(t, "api.openai.com", capabilities.GetLlmProxy().GetPrimaryUpstreamHost())
 	assert.Equal(t, []string{"LLM_PROXY=/.nib/llm-proxy.sock"}, capabilities.GetLlmProxy().GetEnv())
 	assert.True(t, capabilities.GetSessions().GetAvailable())
+	assert.Equal(t, "unix:///tmp/session.sock", capabilities.GetSessions().GetEndpoint())
 	assert.True(t, capabilities.GetArtifacts())
 	assert.True(t, capabilities.GetCheckpoints())
 	assert.True(t, capabilities.GetEvents())
@@ -336,6 +359,25 @@ func TestRuntimeServiceDescribeAndReverseOperations(t *testing.T) {
 	assert.Equal(t, "decision-1", answered[0].ID)
 	assert.JSONEq(t, `{"choice":"yes"}`, string(answered[0].Answer))
 
+	drained, err := client.DrainDecisions(ctx, &nibexecutorv1.DrainDecisionsRequest{})
+	require.NoError(t, err)
+	require.Len(t, drained.GetDecisions(), 1)
+	assert.Equal(t, "decision-late", drained.GetDecisions()[0].GetId())
+	assert.Equal(t, "qc", drained.GetDecisions()[0].GetTarget())
+	assert.JSONEq(t, `"keep going"`, string(drained.GetDecisions()[0].GetAnswerJson()))
+
+	registerResp, err := client.RegisterSession(ctx, &nibexecutorv1.RegisterSessionRequest{
+		Session: &nibexecutorv1.SessionRecord{
+			Role: "work", SessionId: "rt-work-session", SupportsSessionFork: true, HarnessName: "codex",
+		},
+	})
+	require.NoError(t, err)
+	assert.True(t, registerResp.GetAccepted())
+	registered, err := sessions.Resolve("work")
+	require.NoError(t, err)
+	assert.Equal(t, "rt-work-session", registered.SessionID)
+	assert.True(t, registered.SupportsSessionFork)
+
 	watchStream, err := client.WatchPause(ctx, &nibexecutorv1.WatchPauseRequest{TaskId: "task-runtime", LeaseId: "lease-runtime"})
 	require.NoError(t, err)
 	close(pause)
@@ -403,4 +445,98 @@ func TestRuntimeServiceRejectsArtifactSizeMismatch(t *testing.T) {
 	_, err = upload.CloseAndRecv()
 	require.Error(t, err)
 	assert.Equal(t, codes.Internal, status.Code(err))
+}
+
+type fakeHostHelperRuntime struct {
+	*fakeRuntime
+	mu       sync.Mutex
+	requests []executor.HostHelperRequest
+	env      []string
+	err      error
+}
+
+func (f *fakeHostHelperRuntime) PrepareHostHelper(
+	_ context.Context,
+	req executor.HostHelperRequest,
+) (executor.HostHelperResult, error) {
+	f.mu.Lock()
+	stored := req
+	stored.Parameters = cloneStringMap(req.Parameters)
+	f.requests = append(f.requests, stored)
+	f.mu.Unlock()
+	if f.err != nil {
+		return executor.HostHelperResult{}, f.err
+	}
+	return executor.HostHelperResult{Env: append([]string(nil), f.env...)}, nil
+}
+
+func TestRuntimeServicePrepareHostHelperMediatesHostCredentials(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rt := &fakeHostHelperRuntime{
+		fakeRuntime: &fakeRuntime{rawSecret: "host-only-token-0123456789"},
+		env: []string{
+			"GIT_TERMINAL_PROMPT=0",
+			"GIT_CONFIG_VALUE_1=cache --socket=/host/cred.sock",
+		},
+	}
+	server, err := startRuntimeServer(ctx, runtimeTestTask(), rt, t.TempDir())
+	require.NoError(t, err)
+	defer server.stop()
+
+	conn, err := dialProtoEndpoint(server.endpoint)
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	client := nibexecutorv1.NewRuntimeServiceClient(conn)
+
+	describe, err := client.Describe(ctx, &nibexecutorv1.DescribeRuntimeRequest{})
+	require.NoError(t, err)
+	assert.True(t, describe.GetCapabilities().GetHostHelper())
+	assert.NotContains(t, describe.String(), "host-only-token-0123456789")
+
+	response, err := client.PrepareHostHelper(ctx, &nibexecutorv1.PrepareHostHelperRequest{
+		Helper:      "opaque-helper",
+		SecretName:  "secret_ref",
+		SecretScope: "git_cred_helper",
+		Parameters:  map[string]string{"target": "example"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, rt.env, response.GetEnv())
+	assert.NotContains(t, response.String(), "host-only-token-0123456789")
+
+	rt.mu.Lock()
+	require.Len(t, rt.requests, 1)
+	assert.Equal(t, "opaque-helper", rt.requests[0].Helper)
+	assert.Equal(t, "secret_ref", rt.requests[0].SecretName)
+	assert.Equal(t, "git_cred_helper", rt.requests[0].SecretScope)
+	assert.Equal(t, map[string]string{"target": "example"}, rt.requests[0].Parameters)
+	rt.mu.Unlock()
+
+	rt.err = errors.New("host helper failed")
+	_, err = client.PrepareHostHelper(ctx, &nibexecutorv1.PrepareHostHelperRequest{
+		Helper: "opaque-helper", SecretName: "secret_ref", SecretScope: "git_cred_helper",
+	})
+	require.Error(t, err)
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+}
+
+func TestRuntimeServicePrepareHostHelperUnavailableWithoutCapability(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	server, err := startRuntimeServer(ctx, runtimeTestTask(), &fakeRuntime{}, t.TempDir())
+	require.NoError(t, err)
+	defer server.stop()
+
+	conn, err := dialProtoEndpoint(server.endpoint)
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	client := nibexecutorv1.NewRuntimeServiceClient(conn)
+
+	describe, err := client.Describe(ctx, &nibexecutorv1.DescribeRuntimeRequest{})
+	require.NoError(t, err)
+	assert.False(t, describe.GetCapabilities().GetHostHelper())
+	_, err = client.PrepareHostHelper(ctx, &nibexecutorv1.PrepareHostHelperRequest{
+		Helper: "opaque-helper", SecretName: "secret_ref", SecretScope: "git_cred_helper",
+	})
+	assert.Equal(t, codes.Unavailable, status.Code(err))
 }

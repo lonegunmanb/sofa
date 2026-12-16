@@ -1008,6 +1008,7 @@
     },
     "github.com/lonegunmanb/sofa/internal/worker/runner": {
       "imports": [
+        "github.com/lonegunmanb/golden",
         "github.com/lonegunmanb/sofa/internal/action/runtime",
         "github.com/lonegunmanb/sofa/internal/arbitrator/spec",
         "github.com/lonegunmanb/sofa/internal/checkpoint",
@@ -1026,12 +1027,17 @@
         "github.com/lonegunmanb/sofa/internal/worker/spec",
         "github.com/lonegunmanb/sofa/nib/artifact",
         "github.com/lonegunmanb/sofa/nib/blob",
+        "github.com/lonegunmanb/sofa/nib/harness",
         "github.com/lonegunmanb/sofa/nib/harness/installer",
         "github.com/lonegunmanb/sofa/nib/harness/runtime",
         "github.com/lonegunmanb/sofa/nib/mcp",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/redact",
         "github.com/lonegunmanb/sofa/nib/sandbox/runtime",
+        "github.com/lonegunmanb/sofa/nib/spec",
         "github.com/lonegunmanb/sofa/nib/tool/runtime",
+        "github.com/lonegunmanb/sofa/nib/worker/executor",
+        "github.com/lonegunmanb/sofa/pkg/hosthelper/git",
         "github.com/zclconf/go-cty/cty",
         "github.com/zclconf/go-cty/cty/json"
       ]

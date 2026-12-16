@@ -14,9 +14,11 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
+	taskdomain "github.com/lonegunmanb/sofa/nib/actor/task/domain"
 	"github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/server"
+	"github.com/lonegunmanb/sofa/nib/worker"
 )
 
 func TestSubmitGetTaskAndNotFound(t *testing.T) {
@@ -265,6 +267,155 @@ func TestControlEndpointsAutoIncrementAndPreSubmit(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Len(t, tasks.acks, 1)
 	assert.Equal(t, now, tasks.acks[0].AckedAt)
+}
+
+func TestPauseTaskForwardsWorkerCheckpointBeforeLeaseRelease(t *testing.T) {
+	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	owner := model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-1", SubID: "node.a"}
+	spec := model.TaskSpec{
+		TaskID: model.TaskID(owner, 1), Owner: owner, Executor: "sofa.worker.v1", Generation: 1,
+	}
+	state := taskdomain.NewState()
+	verdict, resp := taskdomain.Submit(&state, &task.SubmitTaskReq{
+		Spec: spec, IssuedAt: now.Add(-time.Minute), SubmitDeadline: now.Add(10 * time.Minute),
+	}, now)
+	require.Equal(t, taskdomain.SubmitAccepted, verdict, "%+v", resp)
+	bindVerdict, bindResp := taskdomain.BindLease(&state, &task.BindLeaseReq{
+		TaskID: spec.TaskID, Generation: 1, LeaseID: "lease-1", LeaseKey: "key-1",
+	}, now)
+	require.Equal(t, taskdomain.BindAccepted, bindVerdict, "%+v", bindResp)
+
+	var order []string
+	checkpointVerdict := taskdomain.CheckpointStale
+	tasks := &fakeTaskClient{}
+	tasks.getFn = func(context.Context, *task.GetTaskReq) (*task.GetTaskResp, error) {
+		return &task.GetTaskResp{
+			Found: true, Generation: state.Task.Generation,
+			ControlVersion: state.Task.AppliedControlVersion, Status: state.Task.Status,
+			Attempt: state.Task.Attempt, LeaseID: state.Task.LeaseID, LeaseKey: state.Task.LeaseKey,
+		}, nil
+	}
+	workers := &fakeWorkerInvoker{}
+	workers.pauseFn = func(_ context.Context, _ string, req *worker.ControlTaskReq) (*worker.ControlTaskResp, error) {
+		order = append(order, "worker-pause")
+		checkpointVerdict, _ = taskdomain.Checkpoint(&state, &task.CheckpointReq{
+			TaskID: spec.TaskID, Generation: 1, Attempt: state.Task.Attempt, LeaseID: "lease-1",
+			CheckpointSeq: 1, OutcomeDigest: "sha-ckpt", BlobKey: "g1-a1/ckpt.json",
+		}, now)
+		return &worker.ControlTaskResp{Accepted: true, ProcessID: req.ProcessID}, nil
+	}
+	tasks.pauseFn = func(_ context.Context, req *task.PauseTaskReq) (*task.PauseTaskResp, error) {
+		order = append(order, "task-pause")
+		_, pauseResp := taskdomain.Pause(&state, req, now)
+		return pauseResp, nil
+	}
+	registryClient := &fakeRegistryClient{
+		listFn: func(context.Context, *registry.ListProcessesReq) (*registry.ListProcessesResp, error) {
+			return &registry.ListProcessesResp{Leases: []registry.SlotLease{{
+				LeaseID: "lease-1", LeaseKey: "key-1", ProcessID: "proc-1", AppID: "app-1",
+			}}}, nil
+		},
+	}
+	srv := newTestServer(t, server.Config{
+		Tasks: tasks, Registry: registryClient, Workers: workers, Clock: fixedClock(now),
+	})
+	h := srv.PublicHandler()
+	rec := doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/"+spec.TaskID+"/pause", testAPIToken, nil, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, []string{"worker-pause", "task-pause"}, order)
+	assert.Equal(t, taskdomain.CheckpointAccepted, checkpointVerdict,
+		"checkpoint must be accepted under the active lease before release")
+	assert.Equal(t, model.TaskStatusPausing, state.Task.Status)
+	require.Len(t, state.PendingReleases, 1, "lease release must follow the accepted checkpoint")
+
+	rv, releaseResp := taskdomain.ConfirmRelease(&state, &task.ConfirmReleaseReq{
+		TaskID: spec.TaskID, Generation: 1, LeaseID: "lease-1", Closed: true,
+	}, now)
+	require.Equal(t, taskdomain.ReleasePaused, rv, "%+v", releaseResp)
+	assert.Equal(t, model.TaskStatusPaused, state.Task.Status)
+}
+
+func TestPauseTaskKeepsLeaseWhenWorkerAckFailsOrTimesOut(t *testing.T) {
+	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	owner := model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-1", SubID: "node.a"}
+	spec := model.TaskSpec{
+		TaskID: model.TaskID(owner, 1), Owner: owner, Executor: "sofa.worker.v1", Generation: 1,
+	}
+	cases := []struct {
+		name       string
+		workerErr  error
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "worker timeout",
+			workerErr:  context.DeadlineExceeded,
+			wantStatus: http.StatusGatewayTimeout,
+			wantCode:   "WORKER_PAUSE_TIMEOUT",
+		},
+		{
+			name:       "worker failure",
+			workerErr:  assert.AnError,
+			wantStatus: http.StatusBadGateway,
+			wantCode:   "WORKER_PAUSE_FAILED",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			state := taskdomain.NewState()
+			verdict, submitResp := taskdomain.Submit(&state, &task.SubmitTaskReq{
+				Spec: spec, IssuedAt: now.Add(-time.Minute), SubmitDeadline: now.Add(10 * time.Minute),
+			}, now)
+			require.Equal(t, taskdomain.SubmitAccepted, verdict, "%+v", submitResp)
+			bindVerdict, bindResp := taskdomain.BindLease(&state, &task.BindLeaseReq{
+				TaskID: spec.TaskID, Generation: 1, LeaseID: "lease-1", LeaseKey: "key-1",
+			}, now)
+			require.Equal(t, taskdomain.BindAccepted, bindVerdict, "%+v", bindResp)
+
+			tasks := &fakeTaskClient{}
+			tasks.getFn = func(context.Context, *task.GetTaskReq) (*task.GetTaskResp, error) {
+				return &task.GetTaskResp{
+					Found: true, Generation: state.Task.Generation,
+					ControlVersion: state.Task.AppliedControlVersion, Status: state.Task.Status,
+					Attempt: state.Task.Attempt, LeaseID: state.Task.LeaseID, LeaseKey: state.Task.LeaseKey,
+				}, nil
+			}
+			tasks.pauseFn = func(_ context.Context, req *task.PauseTaskReq) (*task.PauseTaskResp, error) {
+				_, pauseResp := taskdomain.Pause(&state, req, now)
+				return pauseResp, nil
+			}
+			workers := &fakeWorkerInvoker{}
+			workers.pauseFn = func(context.Context, string, *worker.ControlTaskReq) (*worker.ControlTaskResp, error) {
+				return nil, tc.workerErr
+			}
+			registryClient := &fakeRegistryClient{
+				listFn: func(context.Context, *registry.ListProcessesReq) (*registry.ListProcessesResp, error) {
+					return &registry.ListProcessesResp{Leases: []registry.SlotLease{{
+						LeaseID: "lease-1", LeaseKey: "key-1", ProcessID: "proc-1", AppID: "app-1",
+					}}}, nil
+				},
+			}
+			srv := newTestServer(t, server.Config{
+				Tasks: tasks, Registry: registryClient, Workers: workers, Clock: fixedClock(now),
+			})
+			h := srv.PublicHandler()
+
+			rec := doJSONRequest(t, h, http.MethodPost, "/api/v1/tasks/"+spec.TaskID+"/pause", testAPIToken, nil, nil)
+			require.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
+			assert.Equal(t, tc.wantCode, decodeResponse[map[string]string](t, rec)["code"])
+			assert.Empty(t, tasks.pauses, "task actor pause must wait for successful worker acknowledgment")
+			assert.Equal(t, model.TaskStatusLaunching, state.Task.Status)
+			assert.Equal(t, "lease-1", state.Task.LeaseID)
+			assert.Equal(t, "key-1", state.Task.LeaseKey)
+
+			ckVerdict, ckResp := taskdomain.Checkpoint(&state, &task.CheckpointReq{
+				TaskID: spec.TaskID, Generation: 1, Attempt: 1, LeaseID: "lease-1",
+				CheckpointSeq: 1, OutcomeDigest: "sha-ckpt", BlobKey: "g1-a1/ckpt.json",
+			}, now)
+			require.Equal(t, taskdomain.CheckpointAccepted, ckVerdict, "%+v", ckResp)
+			assert.Equal(t, model.TaskStatusRunning, state.Task.Status)
+		})
+	}
 }
 
 func TestControlEndpointRejectionAndServiceErrors(t *testing.T) {

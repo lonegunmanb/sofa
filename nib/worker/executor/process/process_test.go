@@ -14,8 +14,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
@@ -212,11 +210,13 @@ func TestProcessExecutorReverseRuntimeRoundTripAndSecretIsolation(t *testing.T) 
 	checkpoints := &fakeCheckpointStore{}
 	decisions := &fakeDecisionClient{}
 	artifacts := newFakeArtifactStore()
+	sessions := executor.NewSessionRegistry()
 	rt := &fakeRuntime{
 		checkpoints: checkpoints,
 		events:      events,
 		decisions:   decisions,
 		artifacts:   artifacts,
+		sessions:    sessions,
 		pause:       make(chan struct{}),
 		rawSecret:   rawSecret,
 	}
@@ -233,6 +233,7 @@ func TestProcessExecutorReverseRuntimeRoundTripAndSecretIsolation(t *testing.T) 
 		ArtifactData:   "artifact-body",
 		DecisionID:     "decision-1",
 		DecisionAnswer: `{"approved":true}`,
+		SessionID:      "helper-work-session",
 	}
 	task := helperTask(payload, "sofa.worker.v1")
 	task.Spec.SecretRefs = []model.SecretRef{{
@@ -251,6 +252,11 @@ func TestProcessExecutorReverseRuntimeRoundTripAndSecretIsolation(t *testing.T) 
 	require.Len(t, answered, 1)
 	assert.JSONEq(t, `{"approved":true}`, string(answered[0].Answer))
 	assert.Equal(t, []byte("artifact-body"), artifacts.objects["artifacts/result.bin"])
+	registered, err := sessions.Resolve("work")
+	require.NoError(t, err, "host must resolve the external plugin's registered session")
+	assert.Equal(t, "helper-work-session", registered.SessionID)
+	assert.Equal(t, "helper", registered.HarnessName)
+	assert.True(t, registered.SupportsSessionFork)
 
 	var specPayload, envPayload string
 	for _, event := range events.snapshots() {
@@ -377,7 +383,7 @@ func TestProcessExecutorExecuteErrorsAndCrash(t *testing.T) {
 	})
 }
 
-func TestSofaExecutorBinaryHandshakeAndSkeletonDispatch(t *testing.T) {
+func TestSofaExecutorBinaryHandshakeAndRealDispatch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	root := repositoryRoot(t)
@@ -429,10 +435,10 @@ func assertSofaExecutorBinary(t *testing.T, ctx context.Context, binary, socketD
 		_, ok := pe.Lookup(name)
 		assert.True(t, ok, "expected %s to be routable", name)
 
-		_, execErr := pe.Execute(ctx, helperTask(helperPayload{Mode: "ok"}, name), nil)
-		require.Error(t, execErr)
-		assertGRPCError(t, execErr, codes.Unimplemented)
-		assert.Contains(t, execErr.Error(), "slice 212")
+		outcome, execErr := pe.Execute(ctx, helperTask(helperPayload{Mode: "ok"}, name), nil)
+		require.NoError(t, execErr, "the real %s handler must run instead of the 209 skeleton", name)
+		assert.Equal(t, model.TaskStatusFailed, outcome.Status,
+			"a non-Sofa helper payload must settle as a terminal failed outcome")
 	}
 	_, err = pe.Execute(ctx, helperTask(helperPayload{Mode: "ok"}, "unknown.executor"), nil)
 	require.Error(t, err)
@@ -445,19 +451,6 @@ func startTestProcessExecutor(t *testing.T, plugin PluginConfig) *ProcessExecuto
 	require.NoError(t, err)
 	require.NoError(t, pe.Start(context.Background()))
 	return pe
-}
-
-func assertGRPCError(t *testing.T, err error, want codes.Code) {
-	t.Helper()
-	code := status.Code(err)
-	if code == want {
-		return
-	}
-	var grpcStatus interface{ GRPCStatus() *status.Status }
-	if errors.As(err, &grpcStatus) {
-		code = grpcStatus.GRPCStatus().Code()
-	}
-	assert.Equal(t, want, code, "unexpected gRPC status for %v", err)
 }
 
 func assertSocketDirEmpty(t *testing.T, dir string) {

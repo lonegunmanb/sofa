@@ -1,0 +1,2262 @@
+package runner
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lonegunmanb/golden"
+	"github.com/zclconf/go-cty/cty"
+
+	"github.com/lonegunmanb/sofa/internal/checkpoint"
+	"github.com/lonegunmanb/sofa/internal/git"
+	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	"github.com/lonegunmanb/sofa/internal/plan"
+	"github.com/lonegunmanb/sofa/internal/provider"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	"github.com/lonegunmanb/sofa/internal/session"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	nibharness "github.com/lonegunmanb/sofa/nib/harness"
+	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
+	"github.com/lonegunmanb/sofa/nib/model"
+	"github.com/lonegunmanb/sofa/nib/redact"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
+	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
+	nibworker "github.com/lonegunmanb/sofa/nib/worker/executor"
+	githosthelper "github.com/lonegunmanb/sofa/pkg/hosthelper/git"
+)
+
+const (
+	// SofaWorkerExecutorName is the stable executor name of sofa work nodes.
+	SofaWorkerExecutorName = "sofa.worker.v1"
+	// SofaMergeExecutorName is the stable executor name of sofa merge nodes.
+	SofaMergeExecutorName = "sofa.merge.v1"
+
+	maxAssignedCheckpointBytes = 16 << 20
+)
+
+// attemptScope is the physical two-dimensional isolation identity of one attempt.
+type attemptScope struct {
+	generation uint64
+	attempt    uint64
+}
+
+func newAttemptScope(generation, attempt uint64) attemptScope {
+	return attemptScope{generation: generation, attempt: attempt}
+}
+
+func (s attemptScope) segment() string {
+	return fmt.Sprintf("g%d-a%d", s.generation, s.attempt)
+}
+
+func (s attemptScope) scopeBranch(branch string) string {
+	trimmed := strings.TrimSpace(branch)
+	if !isManagedSofaBranch(trimmed) {
+		return trimmed
+	}
+	segments := strings.Split(trimmed, "/")
+	if len(segments) <= 4 {
+		if len(segments) < 4 {
+			return trimmed
+		}
+		return trimmed + "/" + s.segment()
+	}
+	if isAttemptScopeSegment(segments[4]) {
+		return trimmed
+	}
+	scoped := make([]string, 0, len(segments)+1)
+	scoped = append(scoped, segments[:4]...)
+	scoped = append(scoped, s.segment())
+	scoped = append(scoped, segments[4:]...)
+	return strings.Join(scoped, "/")
+}
+
+// scopeBranchWrite enforces that a managed branch written by this execution
+// belongs to the active attempt. Existing attempt-scoped inputs remain valid
+// for reads through scopeBranch, but a stale execution cannot overwrite a newer
+// generation or attempt destination.
+func (s attemptScope) scopeBranchWrite(branch string) (string, error) {
+	trimmed := strings.TrimSpace(branch)
+	if !isManagedSofaBranch(trimmed) {
+		return trimmed, nil
+	}
+	segments := strings.Split(trimmed, "/")
+	if len(segments) > 4 && isAttemptScopeSegment(segments[4]) {
+		if segments[4] != s.segment() {
+			return "", fmt.Errorf("sofa executor: branch %q belongs to %s, active attempt is %s", trimmed, segments[4], s.segment())
+		}
+		return trimmed, nil
+	}
+	scoped := make([]string, 0, len(segments)+1)
+	if len(segments) < 4 {
+		return trimmed, nil
+	}
+	scoped = append(scoped, segments[:4]...)
+	scoped = append(scoped, s.segment())
+	scoped = append(scoped, segments[4:]...)
+	return strings.Join(scoped, "/"), nil
+}
+
+func (s attemptScope) scopeBlobKey(key string) string {
+	clean := strings.TrimPrefix(strings.TrimSpace(key), "/")
+	if clean == "" {
+		return s.segment()
+	}
+	segments := strings.Split(clean, "/")
+	if isAttemptScopeSegment(segments[0]) {
+		return clean
+	}
+	return s.segment() + "/" + clean
+}
+
+// scopeBlobKeyWrite forces writes into the active attempt scope and rejects
+// explicit keys that name a different generation or attempt.
+func (s attemptScope) scopeBlobKeyWrite(key string) (string, error) {
+	clean := strings.TrimPrefix(strings.TrimSpace(key), "/")
+	if clean == "" {
+		return s.segment(), nil
+	}
+	segments := strings.Split(clean, "/")
+	if isAttemptScopeSegment(segments[0]) {
+		if segments[0] != s.segment() {
+			return "", fmt.Errorf("sofa executor: blob key %q belongs to %s, active attempt is %s", clean, segments[0], s.segment())
+		}
+		return clean, nil
+	}
+	return s.segment() + "/" + clean, nil
+}
+
+func isManagedSofaBranch(branch string) bool {
+	return strings.HasPrefix(branch, "sofa/") && strings.Count(branch, "/") >= 3
+}
+
+func isAttemptScopeSegment(segment string) bool {
+	if !strings.HasPrefix(segment, "g") {
+		return false
+	}
+	generation, attempt, ok := strings.Cut(strings.TrimPrefix(segment, "g"), "-a")
+	if !ok || generation == "" || attempt == "" {
+		return false
+	}
+	return allDigits(generation) && allDigits(attempt)
+}
+
+func allDigits(value string) bool {
+	for index := 0; index < len(value); index++ {
+		if value[index] < '0' || value[index] > '9' {
+			return false
+		}
+	}
+	return value != ""
+}
+
+// taskFence is the stable submission identity every Sofa executor validates before any side effect.
+// The active lease and attempt are supplied by the trusted assignment/runtime, never by the stored payload.
+type taskFence struct {
+	TaskID     string `json:"task_id"`
+	Generation uint64 `json:"generation"`
+}
+
+func fenceForTask(task nibworker.AssignedTask) taskFence {
+	taskID := strings.TrimSpace(task.TaskID)
+	if taskID == "" {
+		taskID = strings.TrimSpace(task.Spec.TaskID)
+	}
+	generation := task.Generation
+	if generation == 0 {
+		generation = task.Spec.Generation
+	}
+	return taskFence{
+		TaskID:     taskID,
+		Generation: generation,
+	}
+}
+
+func validateTaskFence(task nibworker.AssignedTask, fence taskFence) error {
+	if strings.TrimSpace(task.TaskID) == "" || strings.TrimSpace(fence.TaskID) == "" {
+		return errors.New("sofa executor: task_id fence is required")
+	}
+	if strings.TrimSpace(task.LeaseID) == "" {
+		return errors.New("sofa executor: lease_id fence is required")
+	}
+	if task.Attempt == 0 {
+		return errors.New("sofa executor: attempt fence is required")
+	}
+	if task.TaskID != fence.TaskID || task.Generation != fence.Generation {
+		return fmt.Errorf("sofa executor: assignment fence mismatch for task %q", task.TaskID)
+	}
+	if specID := strings.TrimSpace(task.Spec.TaskID); specID != "" && specID != task.TaskID {
+		return fmt.Errorf("sofa executor: task spec task_id %q does not match assignment %q", specID, task.TaskID)
+	}
+	if task.Spec.Generation != 0 && task.Spec.Generation != task.Generation {
+		return fmt.Errorf("sofa executor: task spec generation %d does not match assignment %d", task.Spec.Generation, task.Generation)
+	}
+	return nil
+}
+
+// SofaPluginResolvePayload carries the serializable harness-plugin resolution options.
+type SofaPluginResolvePayload struct {
+	PluginDir          string                    `json:"plugin_dir,omitempty"`
+	WorkingDir         string                    `json:"working_dir,omitempty"`
+	UserHomeDir        string                    `json:"user_home_dir,omitempty"`
+	CacheRoot          string                    `json:"cache_root,omitempty"`
+	LockFile           nibharness.PluginLockFile `json:"lock_file,omitempty"`
+	MaxSingleFileBytes int64                     `json:"max_single_file_bytes,omitempty"`
+	MaxTotalBytes      int64                     `json:"max_total_bytes,omitempty"`
+	MaxEntries         int                       `json:"max_entries,omitempty"`
+}
+
+func pluginResolvePayloadFrom(opts harnessinstaller.ResolveOptions) SofaPluginResolvePayload {
+	return SofaPluginResolvePayload{
+		PluginDir:          opts.PluginDir,
+		WorkingDir:         opts.WorkingDir,
+		UserHomeDir:        opts.UserHomeDir,
+		CacheRoot:          opts.CacheRoot,
+		LockFile:           opts.LockFile,
+		MaxSingleFileBytes: opts.MaxSingleFileBytes,
+		MaxTotalBytes:      opts.MaxTotalBytes,
+		MaxEntries:         opts.MaxEntries,
+	}
+}
+
+func (p SofaPluginResolvePayload) resolveOptions(lookup func(string) (string, bool)) harnessinstaller.ResolveOptions {
+	return harnessinstaller.ResolveOptions{
+		PluginDir:          p.PluginDir,
+		WorkingDir:         p.WorkingDir,
+		UserHomeDir:        p.UserHomeDir,
+		CacheRoot:          p.CacheRoot,
+		LockFile:           p.LockFile,
+		LookupEnv:          lookup,
+		MaxSingleFileBytes: p.MaxSingleFileBytes,
+		MaxTotalBytes:      p.MaxTotalBytes,
+		MaxEntries:         p.MaxEntries,
+	}
+}
+
+// SofaWorkerTaskPayload is the opaque sofa work payload carried in TaskSpec.Payload.
+type SofaWorkerTaskPayload struct {
+	Fence taskFence `json:"fence"`
+
+	RunID       string         `json:"run_id"`
+	NodeAddr    string         `json:"node_addr"`
+	Epoch       uint64         `json:"epoch"`
+	RepoURL     string         `json:"repo_url"`
+	BasedSource string         `json:"based_source,omitempty"`
+	BaseSHA     string         `json:"base_sha,omitempty"`
+	Auth        git.AuthConfig `json:"auth"`
+
+	Worker       workerspec.Config `json:"worker"`
+	SystemPrompt string            `json:"system_prompt,omitempty"`
+	Prompt       string            `json:"prompt,omitempty"`
+	QCPrompt     string            `json:"qc_prompt,omitempty"`
+
+	Sandboxes      map[string]sandboxspec.SandboxConfig `json:"sandboxes,omitempty"`
+	Harnesses      map[string]harnessspec.HarnessConfig `json:"harnesses,omitempty"`
+	ModelProviders map[string]provider.Config           `json:"model_providers,omitempty"`
+	MCPServers     []mcppkg.Config                      `json:"mcp_servers,omitempty"`
+	MCPResources   []toolruntime.MCPResourceSpec        `json:"mcp_resources,omitempty"`
+	Tools          map[string]plan.ToolSpec             `json:"tools,omitempty"`
+	ToolEnvs       map[string]ExternalToolEnvConfig     `json:"tool_envs,omitempty"`
+	Imports        []artifact.ImportRequest             `json:"imports,omitempty"`
+
+	BundleDir             string                        `json:"bundle_dir,omitempty"`
+	TempRoot              string                        `json:"temp_root,omitempty"`
+	HostOS                string                        `json:"host_os,omitempty"`
+	TargetPlatform        *harnessinstaller.Platform    `json:"target_platform,omitempty"`
+	PluginResolve         SofaPluginResolvePayload      `json:"plugin_resolve"`
+	MaxGatekeeperReworks  int                           `json:"max_gatekeeper_reworks,omitempty"`
+	MaxArtifactReworks    int                           `json:"max_artifact_reworks,omitempty"`
+	StallTimeout          time.Duration                 `json:"stall_timeout,omitempty"`
+	WatchdogCheckInterval time.Duration                 `json:"watchdog_check_interval,omitempty"`
+	AllocatedDevices      []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
+
+	ArbitrationDirective        *ArbitrationResumeDirective   `json:"arbitration_directive,omitempty"`
+	ArbitrationCompleted        bool                          `json:"arbitration_completed,omitempty"`
+	PreviousBaselineCheckpoints []checkpoint.CheckpointRecord `json:"previous_baseline_checkpoints,omitempty"`
+}
+
+// NewSofaWorkerTaskPayload copies the serializable fields of req into an attempt payload.
+func NewSofaWorkerTaskPayload(task nibworker.AssignedTask, req NodeExecutionRequest) SofaWorkerTaskPayload {
+	return SofaWorkerTaskPayload{
+		Fence:                       fenceForTask(task),
+		RunID:                       req.RunID,
+		NodeAddr:                    req.NodeAddr,
+		Epoch:                       req.Epoch,
+		RepoURL:                     req.RepoURL,
+		BasedSource:                 req.BasedSource,
+		BaseSHA:                     req.BaseSHA,
+		Auth:                        req.Auth,
+		Worker:                      req.Worker,
+		SystemPrompt:                req.SystemPrompt,
+		Prompt:                      req.Prompt,
+		QCPrompt:                    req.QCPrompt,
+		Sandboxes:                   req.Sandboxes,
+		Harnesses:                   req.Harnesses,
+		ModelProviders:              req.ModelProviders,
+		MCPServers:                  req.MCPServers,
+		MCPResources:                req.MCPResources,
+		Tools:                       req.Tools,
+		ToolEnvs:                    req.ToolEnvs,
+		Imports:                     req.Imports,
+		BundleDir:                   req.BundleDir,
+		TempRoot:                    req.TempRoot,
+		HostOS:                      req.HostOS,
+		TargetPlatform:              req.TargetPlatform,
+		PluginResolve:               pluginResolvePayloadFrom(req.PluginResolveOpts),
+		MaxGatekeeperReworks:        req.MaxGatekeeperReworks,
+		MaxArtifactReworks:          req.MaxArtifactReworks,
+		StallTimeout:                req.StallTimeout,
+		WatchdogCheckInterval:       req.WatchdogCheckInterval,
+		AllocatedDevices:            req.AllocatedDevices,
+		ArbitrationDirective:        req.ArbitrationDirective,
+		ArbitrationCompleted:        req.ArbitrationCompleted,
+		PreviousBaselineCheckpoints: req.PreviousBaselineCheckpoints,
+	}
+}
+
+// EncodeSofaWorkerTaskPayload strips inline secrets and serializes the payload.
+func EncodeSofaWorkerTaskPayload(payload SofaWorkerTaskPayload) ([]byte, error) {
+	sanitized := sanitizeWorkerPayload(payload)
+	if containsSensitiveCtyMark(reflect.ValueOf(sanitized)) {
+		return nil, errors.New("encode sofa worker payload: sensitive-marked input must be replaced with an authorized reference")
+	}
+	data, err := json.Marshal(sanitized)
+	if err != nil {
+		return nil, fmt.Errorf("encode sofa worker payload: %w", err)
+	}
+	return data, nil
+}
+
+// DecodeSofaWorkerTaskPayload decodes an opaque sofa work payload.
+func DecodeSofaWorkerTaskPayload(raw []byte) (SofaWorkerTaskPayload, error) {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return SofaWorkerTaskPayload{}, errors.New("sofa worker payload is required")
+	}
+	var payload SofaWorkerTaskPayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return SofaWorkerTaskPayload{}, fmt.Errorf("decode sofa worker payload: %w", err)
+	}
+	return payload, nil
+}
+
+func sanitizeWorkerPayload(payload SofaWorkerTaskPayload) SofaWorkerTaskPayload {
+	out := payload
+	out.ModelProviders = sanitizeProviders(payload.ModelProviders)
+	out.MCPServers = sanitizeMCPServers(payload.MCPServers)
+	out.ToolEnvs = sanitizeToolEnvs(payload.ToolEnvs)
+	return out
+}
+
+func containsSensitiveCtyMark(value reflect.Value) bool {
+	if !value.IsValid() {
+		return false
+	}
+	if value.Type() == reflect.TypeOf(cty.Value{}) {
+		if !value.CanInterface() {
+			return false
+		}
+		return ctyValueHasSensitiveMark(value.Interface().(cty.Value))
+	}
+	return containsSensitiveCtyMarkInKind(value)
+}
+
+func containsSensitiveCtyMarkInKind(value reflect.Value) bool {
+	switch value.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		return !value.IsNil() && containsSensitiveCtyMark(value.Elem())
+	case reflect.Struct:
+		for index := 0; index < value.NumField(); index++ {
+			if value.Type().Field(index).PkgPath != "" {
+				continue
+			}
+			if containsSensitiveCtyMark(value.Field(index)) {
+				return true
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		for index := 0; index < value.Len(); index++ {
+			if containsSensitiveCtyMark(value.Index(index)) {
+				return true
+			}
+		}
+	case reflect.Map:
+		iterator := value.MapRange()
+		for iterator.Next() {
+			if containsSensitiveCtyMark(iterator.Key()) || containsSensitiveCtyMark(iterator.Value()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func ctyValueHasSensitiveMark(value cty.Value) bool {
+	if value == cty.NilVal {
+		return false
+	}
+	_, pathMarks := value.UnmarkDeepWithPaths()
+	for _, pathMark := range pathMarks {
+		if _, sensitive := pathMark.Marks[golden.SensitiveMark]; sensitive {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeProviders(input map[string]provider.Config) map[string]provider.Config {
+	if input == nil {
+		return nil
+	}
+	out := make(map[string]provider.Config, len(input))
+	for name, cfg := range input {
+		cloned := cfg.Clone()
+		cloned.APIKey = nil
+		cloned.BearerToken = nil
+		cloned.Headers = sanitizeProviderHeaders(cloned.Headers)
+		out[name] = cloned
+	}
+	return out
+}
+
+func sanitizeProviderHeaders(headers cty.Value) cty.Value {
+	if headers == cty.NilVal {
+		return cty.NilVal
+	}
+	normalized, err := provider.NormalizeHeaders(headers)
+	if err != nil || normalized == cty.NilVal || normalized.IsNull() {
+		return cty.NilVal
+	}
+	unmarked, pathMarks := normalized.UnmarkDeepWithPaths()
+	sensitiveKeys, dropAll := sensitiveHeaderKeys(pathMarks)
+	if dropAll {
+		return cty.NilVal
+	}
+	filtered := make(map[string]cty.Value)
+	iterator := unmarked.ElementIterator()
+	for iterator.Next() {
+		key, value := iterator.Element()
+		name := key.AsString()
+		if sensitiveKeys[name] {
+			continue
+		}
+		if isSensitiveHeaderName(name) || looksLikeCredentialHeaderValue(value.AsString()) {
+			continue
+		}
+		filtered[name] = value
+	}
+	if len(filtered) == 0 {
+		return cty.NilVal
+	}
+	return cty.MapVal(filtered)
+}
+
+func sensitiveHeaderKeys(pathMarks []cty.PathValueMarks) (map[string]bool, bool) {
+	keys := make(map[string]bool)
+	for _, pathMark := range pathMarks {
+		if _, sensitive := pathMark.Marks[golden.SensitiveMark]; !sensitive {
+			continue
+		}
+		if len(pathMark.Path) == 0 {
+			return nil, true
+		}
+		step, ok := pathMark.Path[0].(cty.IndexStep)
+		if !ok || step.Key.Type() != cty.String {
+			continue
+		}
+		keys[step.Key.AsString()] = true
+	}
+	return keys, false
+}
+
+func isSensitiveHeaderName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "authorization", "proxy-authorization", "cookie", "set-cookie",
+		"x-api-key", "api-key", "x-goog-api-key", "x-auth-token", "x-sofa-llm-proxy-token":
+		return true
+	default:
+		return false
+	}
+}
+
+func looksLikeCredentialHeaderValue(value string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(value))
+	for _, prefix := range []string{"bearer ", "basic ", "token ", "digest "} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeHeaderMap(input map[string]string) map[string]string {
+	if input == nil {
+		return nil
+	}
+	out := make(map[string]string, len(input))
+	for name, value := range input {
+		if isSensitiveHeaderName(name) || looksLikeCredentialHeaderValue(value) {
+			continue
+		}
+		out[name] = value
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func sanitizeMCPServers(input []mcppkg.Config) []mcppkg.Config {
+	if input == nil {
+		return nil
+	}
+	out := make([]mcppkg.Config, len(input))
+	for index, server := range input {
+		cloned := server.Clone()
+		if cloned.HTTP != nil {
+			cloned.HTTP.BearerToken = nil
+			cloned.HTTP.Headers = sanitizeHeaderMap(cloned.HTTP.Headers)
+		}
+		if cloned.Stdio != nil {
+			cloned.Stdio.Env = nil
+		}
+		out[index] = cloned
+	}
+	return out
+}
+
+func sanitizeToolEnvs(input map[string]ExternalToolEnvConfig) map[string]ExternalToolEnvConfig {
+	if input == nil {
+		return nil
+	}
+	out := make(map[string]ExternalToolEnvConfig, len(input))
+	for name, cfg := range input {
+		cfg.Env = nil
+		out[name] = cfg
+	}
+	return out
+}
+
+// attemptScopedBlobStore prefixes unscoped writes and reads with the current attempt scope.
+type attemptScopedBlobStore struct {
+	inner blob.Store
+	scope attemptScope
+}
+
+func (s *attemptScopedBlobStore) Put(ctx context.Context, key string, r io.Reader, expectedSHA256 string) (blob.ObjectMeta, error) {
+	scopedKey, err := s.scope.scopeBlobKeyWrite(key)
+	if err != nil {
+		return blob.ObjectMeta{}, err
+	}
+	if err := blob.ValidateKey(scopedKey); err != nil {
+		return blob.ObjectMeta{}, err
+	}
+	return s.inner.Put(ctx, scopedKey, r, expectedSHA256)
+}
+
+func (s *attemptScopedBlobStore) Get(ctx context.Context, key, expectedSHA256 string) (io.ReadCloser, blob.ObjectMeta, error) {
+	scopedKey := s.scope.scopeBlobKey(key)
+	return s.inner.Get(ctx, scopedKey, expectedSHA256)
+}
+
+func (s *attemptScopedBlobStore) Stat(ctx context.Context, key string) (blob.ObjectMeta, error) {
+	scopedKey := s.scope.scopeBlobKey(key)
+	return s.inner.Stat(ctx, scopedKey)
+}
+
+func (s *attemptScopedBlobStore) Delete(context.Context, string) error {
+	return blob.ErrUnsupportedOperation
+}
+
+func (s *attemptScopedBlobStore) DeletePrefix(context.Context, string) error {
+	return blob.ErrUnsupportedOperation
+}
+
+// runtimeBlobStore adapts the executor ArtifactStore capability to blob.Store.
+type runtimeBlobStore struct {
+	artifacts nibworker.ArtifactStore
+}
+
+func (s runtimeBlobStore) Put(ctx context.Context, key string, r io.Reader, expectedSHA256 string) (blob.ObjectMeta, error) {
+	meta, err := s.artifacts.Put(ctx, key, r, expectedSHA256)
+	if err != nil {
+		return blob.ObjectMeta{}, err
+	}
+	return blob.ObjectMeta{Key: meta.Key, SHA256: meta.SHA256, SizeBytes: meta.SizeBytes}, nil
+}
+
+func (s runtimeBlobStore) Get(ctx context.Context, key, expectedSHA256 string) (io.ReadCloser, blob.ObjectMeta, error) {
+	return s.artifacts.Get(ctx, key, expectedSHA256)
+}
+
+func (s runtimeBlobStore) Stat(ctx context.Context, key string) (blob.ObjectMeta, error) {
+	reader, meta, err := s.artifacts.Get(ctx, key, "")
+	if err != nil {
+		return blob.ObjectMeta{}, err
+	}
+	_ = reader.Close()
+	return meta, nil
+}
+
+func (s runtimeBlobStore) Delete(context.Context, string) error {
+	return blob.ErrUnsupportedOperation
+}
+
+func (s runtimeBlobStore) DeletePrefix(context.Context, string) error {
+	return blob.ErrUnsupportedOperation
+}
+
+// llmProxyInfo is the resolved LLM proxy descriptor exposed by the Runtime.
+type llmProxyInfo struct {
+	socketPath          string
+	containerSocketPath string
+	virtualToken        string
+	upstreamHost        string
+}
+
+type llmProxyDescriptor interface {
+	SocketPath() string
+	ContainerSocketPath() string
+	VirtualToken() string
+	PrimaryUpstreamHost() string
+	ContainerEnv() []string
+}
+
+func describeLLMProxy(manager nibworker.LLMProxyManager) *llmProxyInfo {
+	if manager == nil {
+		return nil
+	}
+	descriptor, ok := manager.(llmProxyDescriptor)
+	if !ok {
+		return nil
+	}
+	info := &llmProxyInfo{
+		socketPath:          strings.TrimSpace(descriptor.SocketPath()),
+		containerSocketPath: strings.TrimSpace(descriptor.ContainerSocketPath()),
+		virtualToken:        strings.TrimSpace(descriptor.VirtualToken()),
+		upstreamHost:        strings.TrimSpace(descriptor.PrimaryUpstreamHost()),
+	}
+	if info.socketPath == "" || info.virtualToken == "" || info.upstreamHost == "" {
+		return nil
+	}
+	return info
+}
+
+func (p *llmProxyInfo) endpoint(hostMode bool) *harnessruntime.LLMProxyEndpoint {
+	if p == nil || p.socketPath == "" || p.virtualToken == "" || p.upstreamHost == "" {
+		return nil
+	}
+	socketPath := p.containerSocketPath
+	if hostMode {
+		socketPath = p.socketPath
+	}
+	if socketPath == "" {
+		if hostMode {
+			return nil
+		}
+		socketPath = harnessruntime.DefaultContainerLLMProxySocket
+	}
+	return &harnessruntime.LLMProxyEndpoint{
+		SocketPath:   socketPath,
+		VirtualToken: p.virtualToken,
+		UpstreamHost: p.upstreamHost,
+	}
+}
+
+func (p *llmProxyInfo) mountTriple() (string, string, string) {
+	if p == nil || p.socketPath == "" || p.virtualToken == "" || p.upstreamHost == "" {
+		return "", "", ""
+	}
+	return p.socketPath, p.virtualToken, p.upstreamHost
+}
+
+func applyLLMProxyToLayout(layout *sandboxruntime.SessionMountLayout, proxy *llmProxyInfo) {
+	if layout == nil || proxy == nil {
+		return
+	}
+	layout.LLMProxySocketPath, layout.LLMProxyToken, layout.LLMProxyUpstreamHost = proxy.mountTriple()
+}
+
+func applyLLMProxyToNodeContainer(spec *sandboxruntime.NodeContainerSpec, proxy *llmProxyInfo) {
+	if spec == nil || proxy == nil {
+		return
+	}
+	spec.LLMProxySocketPath, spec.LLMProxyToken, spec.LLMProxyUpstreamHost = proxy.mountTriple()
+}
+
+// llmProxySandboxEngine injects the per-attempt proxy triple into node container specs.
+type llmProxySandboxEngine struct {
+	sandboxruntime.Engine
+	proxy *llmProxyInfo
+}
+
+func (e *llmProxySandboxEngine) StartNodeContainer(ctx context.Context, spec sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+	applyLLMProxyToNodeContainer(&spec, e.proxy)
+	return e.Engine.StartNodeContainer(ctx, spec)
+}
+
+func (e *llmProxySandboxEngine) ExecStream(ctx context.Context, containerName, workDir string, command []string, env map[string]string, stdin io.Reader, stdout, stderr io.Writer) (sandboxruntime.ExecResult, error) {
+	if streaming, ok := e.Engine.(sandboxruntime.StreamingEngine); ok {
+		return streaming.ExecStream(ctx, containerName, workDir, command, env, stdin, stdout, stderr)
+	}
+	return e.Exec(ctx, containerName, workDir, command, env, stdin)
+}
+
+func (e *llmProxySandboxEngine) CreateVolume(ctx context.Context, sandbox sandboxspec.SandboxConfig, name string) error {
+	manager, ok := e.Engine.(sandboxruntime.VolumeManager)
+	if !ok {
+		return fmt.Errorf("sofa executor: sandbox engine %T does not support volumes", e.Engine)
+	}
+	return manager.CreateVolume(ctx, sandbox, name)
+}
+
+func (e *llmProxySandboxEngine) RemoveVolume(ctx context.Context, sandbox sandboxspec.SandboxConfig, name string) error {
+	manager, ok := e.Engine.(sandboxruntime.VolumeManager)
+	if !ok {
+		return fmt.Errorf("sofa executor: sandbox engine %T does not support volumes", e.Engine)
+	}
+	return manager.RemoveVolume(ctx, sandbox, name)
+}
+
+// llmProxySessionLauncher injects the proxy triple into session launch layouts and openers.
+type llmProxySessionLauncher struct {
+	inner SessionLauncher
+	proxy *llmProxyInfo
+}
+
+func (l *llmProxySessionLauncher) Launch(ctx context.Context, req SessionLaunchRequest) (SessionHandle, error) {
+	applyLLMProxyToLayout(&req.MountLayout, l.proxy)
+	handle, err := l.inner.Launch(ctx, req)
+	if err != nil || handle == nil || l.proxy == nil {
+		return handle, err
+	}
+	return &llmProxySessionHandle{
+		SessionHandle: handle,
+		proxy:         l.proxy,
+		hostMode:      req.Sandbox.Runtime == sandboxspec.HostRuntime,
+	}, nil
+}
+
+type llmProxySessionHandle struct {
+	SessionHandle
+	proxy    *llmProxyInfo
+	hostMode bool
+}
+
+func (h *llmProxySessionHandle) Opener() harnessruntime.Opener {
+	return &llmProxyOpener{Opener: h.SessionHandle.Opener(), proxy: h.proxy, hostMode: h.hostMode}
+}
+
+type llmProxyOpener struct {
+	harnessruntime.Opener
+	proxy    *llmProxyInfo
+	hostMode bool
+}
+
+func (o *llmProxyOpener) Open(ctx context.Context, cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+	if cfg.LLMProxy == nil {
+		cfg.LLMProxy = o.proxy.endpoint(o.hostMode)
+	}
+	return o.Opener.Open(ctx, cfg)
+}
+
+// executorSecretLookup resolves scoped secrets without exposing raw provider credentials.
+type executorSecretLookup struct {
+	secrets      nibworker.SecretAccess
+	virtualToken string
+	providerRefs map[string]struct{}
+	override     func(string) (string, bool)
+}
+
+func (l *executorSecretLookup) gitLookup(name string) (string, bool) {
+	name = strings.TrimSpace(name)
+	if l == nil || name == "" {
+		return "", false
+	}
+	if l.override != nil {
+		if value, ok := l.override(name); ok {
+			return value, true
+		}
+	}
+	if l.secrets != nil {
+		if value, ok := l.secrets.ValuesForScope(nibworker.SecretScopeGitCredHelper)[name]; ok {
+			return value, true
+		}
+	}
+	return "", false
+}
+
+func (l *executorSecretLookup) runtimeLookup(name string) (string, bool) {
+	name = strings.TrimSpace(name)
+	if l == nil || name == "" {
+		return "", false
+	}
+	if _, providerRef := l.providerRefs[name]; providerRef {
+		if l.virtualToken != "" {
+			return l.virtualToken, true
+		}
+		return "", false
+	}
+	if l.override != nil {
+		if value, ok := l.override(name); ok {
+			return value, true
+		}
+	}
+	return "", false
+}
+
+func (l *executorSecretLookup) pluginLookup(name string) (string, bool) {
+	if value, ok := l.runtimeLookup(name); ok {
+		return value, true
+	}
+	return l.gitLookup(name)
+}
+
+func collectProviderSecretRefs(providers map[string]provider.Config) map[string]struct{} {
+	refs := make(map[string]struct{})
+	for _, cfg := range providers {
+		addSecretRef(refs, cfg.APIKeyRef)
+		addSecretRef(refs, cfg.BearerTokenRef)
+	}
+	return refs
+}
+
+func addSecretRef(refs map[string]struct{}, ref *string) {
+	if ref == nil {
+		return
+	}
+	if name := strings.TrimSpace(*ref); name != "" {
+		refs[name] = struct{}{}
+	}
+}
+
+func collectSecretValues(secrets nibworker.SecretAccess, proxy *llmProxyInfo) []string {
+	var values []string
+	if secrets != nil {
+		for _, scope := range []string{nibworker.SecretScopeLLMProxy, nibworker.SecretScopeGitCredHelper} {
+			for _, value := range secrets.ValuesForScope(scope) {
+				if strings.TrimSpace(value) != "" {
+					values = append(values, value)
+				}
+			}
+		}
+	}
+	if token := proxyToken(proxy); token != "" {
+		values = append(values, token)
+	}
+	return values
+}
+
+func withExecutorRedactor(ctx context.Context, secrets nibworker.SecretAccess, proxy *llmProxyInfo) context.Context {
+	values := collectSecretValues(secrets, proxy)
+	if len(values) == 0 {
+		return ctx
+	}
+	redactor := SecretRedactorFromContext(ctx).Merge(values)
+	if redactor == nil {
+		return ctx
+	}
+	return WithSecretRedactor(ctx, redactor)
+}
+
+type proxyScrubbingSecrets struct {
+	base          nibworker.SecretAccess
+	proxyRedactor *redact.Redactor
+}
+
+func wrapSecretAccessWithProxy(base nibworker.SecretAccess, proxy *llmProxyInfo) nibworker.SecretAccess {
+	token := proxyToken(proxy)
+	if token == "" {
+		return base
+	}
+	proxyRedactor := redact.New([]string{token})
+	if proxyRedactor == nil {
+		return base
+	}
+	return &proxyScrubbingSecrets{base: base, proxyRedactor: proxyRedactor}
+}
+
+func (s *proxyScrubbingSecrets) ValuesForScope(scope string) map[string]string {
+	if s == nil || s.base == nil {
+		return nil
+	}
+	return s.base.ValuesForScope(scope)
+}
+
+func (s *proxyScrubbingSecrets) Scrub(value string) string {
+	if s == nil {
+		return value
+	}
+	if s.base != nil {
+		value = s.base.Scrub(value)
+	}
+	return s.proxyRedactor.Scrub(value)
+}
+
+func (s *proxyScrubbingSecrets) ScrubStreamChunk(raw []byte) (string, []byte) {
+	if s == nil {
+		return string(raw), raw[len(raw):]
+	}
+	baseOut, baseRest := string(raw), raw[len(raw):]
+	if s.base != nil {
+		baseOut, baseRest = s.base.ScrubStreamChunk(raw)
+	}
+	scrubbed, held := s.proxyRedactor.ScrubStreamPrefix([]byte(baseOut), s.proxyRedactor.MaxPatternLen())
+	if len(held) == 0 {
+		return scrubbed, baseRest
+	}
+	combined := make([]byte, 0, len(held)+len(baseRest))
+	combined = append(combined, held...)
+	combined = append(combined, baseRest...)
+	return scrubbed, combined
+}
+
+func pauseFlag(channel <-chan struct{}) func() bool {
+	if channel == nil {
+		return nil
+	}
+	return func() bool {
+		select {
+		case <-channel:
+			return true
+		default:
+			return false
+		}
+	}
+}
+
+func runtimeLiveSessions(ctx context.Context, manager nibworker.SessionManager) *LiveSessionRegistry {
+	if manager == nil {
+		return NewLiveSessionRegistry()
+	}
+	if registry, ok := manager.(*LiveSessionRegistry); ok && registry != nil {
+		return registry
+	}
+	if provider, ok := manager.(interface{ LiveSessions() *LiveSessionRegistry }); ok {
+		if registry := provider.LiveSessions(); registry != nil {
+			return registry
+		}
+	}
+	if provider, ok := manager.(interface{ Registry() *LiveSessionRegistry }); ok {
+		if registry := provider.Registry(); registry != nil {
+			return registry
+		}
+	}
+	local := NewLiveSessionRegistry()
+	if registrar, ok := manager.(nibworker.SessionRegistrar); ok {
+		local.SetObserver(func(record LiveSessionRecord) {
+			_ = registrar.RegisterSession(ctx, sessionRegistrationFor(record))
+		})
+	}
+	return local
+}
+
+// attemptScopedGitAdapter rewrites every managed branch to the current attempt scope.
+type attemptScopedGitAdapter struct {
+	inner git.Adapter
+	scope attemptScope
+}
+
+var (
+	_ git.Adapter                     = (*attemptScopedGitAdapter)(nil)
+	_ git.ExpectedVersionIntegrator   = (*attemptScopedGitAdapter)(nil)
+	_ git.QCWorkspaceRestorer         = (*attemptScopedGitAdapter)(nil)
+	_ git.MigrationStarter            = (*attemptScopedGitAdapter)(nil)
+	_ git.WorkspaceLimiter            = (*attemptScopedGitAdapter)(nil)
+	_ session.GitExecutableModeSetter = (*attemptScopedGitAdapter)(nil)
+	_ session.GitignoreHost           = (*attemptScopedGitAdapter)(nil)
+	_ hostWorkspaceGit                = (*attemptScopedGitAdapter)(nil)
+	_ nestingRepoGit                  = (*attemptScopedGitAdapter)(nil)
+)
+
+func (a *attemptScopedGitAdapter) ResolveBranchSHA(ctx context.Context, repoURL, branch string, auth git.AuthConfig) (string, error) {
+	return a.inner.ResolveBranchSHA(ctx, repoURL, a.scope.scopeBranch(branch), auth)
+}
+
+func (a *attemptScopedGitAdapter) PrepareWorkspace(ctx context.Context, repoURL, fetchBranch, pinSHA, destDir string, auth git.AuthConfig) error {
+	return a.inner.PrepareWorkspace(ctx, repoURL, a.scope.scopeBranch(fetchBranch), pinSHA, destDir, auth)
+}
+
+func (a *attemptScopedGitAdapter) HeadSHA(ctx context.Context, workspaceDir string) (string, error) {
+	return a.inner.HeadSHA(ctx, workspaceDir)
+}
+
+func (a *attemptScopedGitAdapter) StatusPaths(ctx context.Context, workspaceDir string) ([]corespec.ChangedPath, error) {
+	return a.inner.StatusPaths(ctx, workspaceDir)
+}
+
+func (a *attemptScopedGitAdapter) RevertPaths(ctx context.Context, workspaceDir string, paths []string) error {
+	return a.inner.RevertPaths(ctx, workspaceDir, paths)
+}
+
+func (a *attemptScopedGitAdapter) CommitAllAndPush(ctx context.Context, workspaceDir, repoURL, remoteBranch, message string, auth git.AuthConfig) (string, bool, error) {
+	branch, err := a.scope.scopeBranchWrite(remoteBranch)
+	if err != nil {
+		return "", false, err
+	}
+	return a.inner.CommitAllAndPush(ctx, workspaceDir, repoURL, branch, message, auth)
+}
+
+func (a *attemptScopedGitAdapter) PushCommit(ctx context.Context, workspaceDir, repoURL, remoteBranch, commitSHA, expectedOldRemoteSHA string, auth git.AuthConfig) error {
+	branch, err := a.scope.scopeBranchWrite(remoteBranch)
+	if err != nil {
+		return err
+	}
+	return a.inner.PushCommit(ctx, workspaceDir, repoURL, branch, commitSHA, expectedOldRemoteSHA, auth)
+}
+
+func (a *attemptScopedGitAdapter) BranchContainsSHA(ctx context.Context, repoURL, remoteBranch, targetSHA string, auth git.AuthConfig) (string, bool, error) {
+	return a.inner.BranchContainsSHA(ctx, repoURL, a.scope.scopeBranch(remoteBranch), targetSHA, auth)
+}
+
+func (a *attemptScopedGitAdapter) SquashCommitsSinceBase(ctx context.Context, workspaceDir, baseSHA, headSHA, message string) (string, bool, error) {
+	return a.inner.SquashCommitsSinceBase(ctx, workspaceDir, baseSHA, headSHA, message)
+}
+
+func (a *attemptScopedGitAdapter) DeleteRemoteBranch(ctx context.Context, repoURL, remoteBranch string, auth git.AuthConfig) error {
+	branch, err := a.scope.scopeBranchWrite(remoteBranch)
+	if err != nil {
+		return err
+	}
+	return a.inner.DeleteRemoteBranch(ctx, repoURL, branch, auth)
+}
+
+func (a *attemptScopedGitAdapter) RebaseCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, workDir string, auth git.AuthConfig) (git.RebaseOutcome, error) {
+	return a.inner.RebaseCandidate(ctx, repoURL, a.scope.scopeBranch(targetBranch), a.scope.scopeBranch(candidateBranch), workDir, auth)
+}
+
+func (a *attemptScopedGitAdapter) IntegrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, candidateCommitSHA string, strategy git.MergeStrategy, workDir string, auth git.AuthConfig) (git.RebaseOutcome, error) {
+	target, err := a.scope.scopeBranchWrite(targetBranch)
+	if err != nil {
+		return git.RebaseOutcome{}, err
+	}
+	return a.inner.IntegrateCandidate(ctx, repoURL, target, a.scope.scopeBranch(candidateBranch), candidateCommitSHA, strategy, workDir, auth)
+}
+
+func (a *attemptScopedGitAdapter) IntegrateCandidateAt(ctx context.Context, repoURL, targetBranch, candidateBranch, expectedCandidateSHA string, strategy git.MergeStrategy, workDir string, auth git.AuthConfig) (git.RebaseOutcome, error) {
+	target, err := a.scope.scopeBranchWrite(targetBranch)
+	if err != nil {
+		return git.RebaseOutcome{}, err
+	}
+	if integrator, ok := a.inner.(git.ExpectedVersionIntegrator); ok {
+		return integrator.IntegrateCandidateAt(ctx, repoURL, target, a.scope.scopeBranch(candidateBranch), expectedCandidateSHA, strategy, workDir, auth)
+	}
+	head, contains, err := a.BranchContainsSHA(ctx, repoURL, candidateBranch, expectedCandidateSHA, auth)
+	if err != nil {
+		return git.RebaseOutcome{}, err
+	}
+	if !contains || !strings.EqualFold(head, expectedCandidateSHA) {
+		return git.RebaseOutcome{}, &git.CandidateVersionMismatchError{Expected: expectedCandidateSHA, Actual: head}
+	}
+	return a.IntegrateCandidate(ctx, repoURL, target, candidateBranch, expectedCandidateSHA, strategy, workDir, auth)
+}
+
+func (a *attemptScopedGitAdapter) CommitQCBoundary(ctx context.Context, workspaceDir string, round int) (git.QCBoundary, error) {
+	restorer, ok := a.inner.(git.QCWorkspaceRestorer)
+	if !ok {
+		return git.QCBoundary{}, a.unsupported("qc workspace restore")
+	}
+	return restorer.CommitQCBoundary(ctx, workspaceDir, round)
+}
+
+func (a *attemptScopedGitAdapter) RestoreWorkspaceToCommit(ctx context.Context, workspaceDir string, boundary git.QCBoundary) ([]string, error) {
+	restorer, ok := a.inner.(git.QCWorkspaceRestorer)
+	if !ok {
+		return nil, a.unsupported("qc workspace restore")
+	}
+	return restorer.RestoreWorkspaceToCommit(ctx, workspaceDir, boundary)
+}
+
+func (a *attemptScopedGitAdapter) ValidateWorkspaceLimits(ctx context.Context, workspaceDir string) error {
+	limiter, ok := a.inner.(git.WorkspaceLimiter)
+	if !ok {
+		return nil
+	}
+	return limiter.ValidateWorkspaceLimits(ctx, workspaceDir)
+}
+
+func (a *attemptScopedGitAdapter) BuildMigrationStart(ctx context.Context, workspaceDir string, req git.MigrationStartRequest) (git.MigrationStartResult, error) {
+	starter, ok := a.inner.(git.MigrationStarter)
+	if !ok {
+		return git.MigrationStartResult{}, a.unsupported("migration start")
+	}
+	req.SourceBranch = a.scope.scopeBranch(req.SourceBranch)
+	return starter.BuildMigrationStart(ctx, workspaceDir, req)
+}
+
+func (a *attemptScopedGitAdapter) CheckoutCommit(ctx context.Context, workspaceDir, commitSHA string) error {
+	starter, ok := a.inner.(git.MigrationStarter)
+	if !ok {
+		return a.unsupported("migration checkout")
+	}
+	return starter.CheckoutCommit(ctx, workspaceDir, commitSHA)
+}
+
+func (a *attemptScopedGitAdapter) EnsureMigrationCommit(ctx context.Context, workspaceDir, repoURL, fetchBranch, commitSHA string, auth git.AuthConfig) (bool, error) {
+	starter, ok := a.inner.(git.MigrationStarter)
+	if !ok {
+		return false, a.unsupported("migration commit")
+	}
+	return starter.EnsureMigrationCommit(ctx, workspaceDir, repoURL, a.scope.scopeBranch(fetchBranch), commitSHA, auth)
+}
+
+func (a *attemptScopedGitAdapter) SetExecutableMode(ctx context.Context, workspaceDir string, paths []string, executable bool) error {
+	setter, ok := a.inner.(session.GitExecutableModeSetter)
+	if !ok {
+		return a.unsupported("git executable mode")
+	}
+	return setter.SetExecutableMode(ctx, workspaceDir, paths, executable)
+}
+
+func (a *attemptScopedGitAdapter) ReadGitignore(ctx context.Context, workspaceDir string) (corespec.GitignoreReadResult, error) {
+	host, ok := a.inner.(session.GitignoreHost)
+	if !ok {
+		return corespec.GitignoreReadResult{}, a.unsupported("gitignore read")
+	}
+	return host.ReadGitignore(ctx, workspaceDir)
+}
+
+func (a *attemptScopedGitAdapter) UpdateGitignore(ctx context.Context, workspaceDir, action string, patterns []string) (corespec.GitignoreUpdateResult, error) {
+	host, ok := a.inner.(session.GitignoreHost)
+	if !ok {
+		return corespec.GitignoreUpdateResult{}, a.unsupported("gitignore update")
+	}
+	return host.UpdateGitignore(ctx, workspaceDir, action, patterns)
+}
+
+func (a *attemptScopedGitAdapter) EnsureSofaExclude(ctx context.Context, workspaceDir string) error {
+	if inner, ok := a.inner.(interface {
+		EnsureSofaExclude(context.Context, string) error
+	}); ok {
+		return inner.EnsureSofaExclude(ctx, workspaceDir)
+	}
+	return ErrHostWorkspaceGitUnsupported
+}
+
+func (a *attemptScopedGitAdapter) CloneShallowSnapshot(ctx context.Context, srcWorkspaceDir, destDir string) error {
+	inner, ok := a.inner.(hostWorkspaceGit)
+	if !ok {
+		return ErrHostWorkspaceGitUnsupported
+	}
+	return inner.CloneShallowSnapshot(ctx, srcWorkspaceDir, destDir)
+}
+
+func (a *attemptScopedGitAdapter) SyncWorktreeChanges(ctx context.Context, srcDir, destDir string) error {
+	inner, ok := a.inner.(hostWorkspaceGit)
+	if !ok {
+		return ErrHostWorkspaceGitUnsupported
+	}
+	return inner.SyncWorktreeChanges(ctx, srcDir, destDir)
+}
+
+func (a *attemptScopedGitAdapter) CloneLocalIsolated(ctx context.Context, srcRepoDir, dstDir string) error {
+	inner, ok := a.inner.(nestingRepoGit)
+	if !ok {
+		return a.unsupported("isolated clone")
+	}
+	return inner.CloneLocalIsolated(ctx, srcRepoDir, dstDir)
+}
+
+func (a *attemptScopedGitAdapter) SyncWorktreeFiles(ctx context.Context, srcWorktree, dstWorktree string) error {
+	inner, ok := a.inner.(nestingRepoGit)
+	if !ok {
+		return a.unsupported("worktree sync")
+	}
+	return inner.SyncWorktreeFiles(ctx, srcWorktree, dstWorktree)
+}
+
+func (a *attemptScopedGitAdapter) FastForwardWorktree(ctx context.Context, repoDir, srcRepoDir string) error {
+	inner, ok := a.inner.(nestingRepoGit)
+	if !ok {
+		return a.unsupported("fast-forward worktree")
+	}
+	return inner.FastForwardWorktree(ctx, repoDir, srcRepoDir)
+}
+
+func (a *attemptScopedGitAdapter) ResetHardClean(ctx context.Context, repoDir string) error {
+	inner, ok := a.inner.(nestingRepoGit)
+	if !ok {
+		return a.unsupported("reset worktree")
+	}
+	return inner.ResetHardClean(ctx, repoDir)
+}
+
+func (a *attemptScopedGitAdapter) unsupported(operation string) error {
+	return fmt.Errorf("sofa executor: git adapter %T does not support %s", a.inner, operation)
+}
+
+// attemptScopedControlPlane scopes branch records and mirrors completed checkpoints to the Runtime.
+type attemptScopedControlPlane struct {
+	NodeControlPlane
+	scope       attemptScope
+	runID       string
+	nodeAddr    string
+	taskID      string
+	decisions   nibworker.DecisionClient
+	checkpoints nibworker.CheckpointStore
+	secrets     nibworker.SecretAccess
+	mu          sync.Mutex
+	completed   uint64
+}
+
+func (c *attemptScopedControlPlane) RegisterCheckpointBranch(ctx context.Context, epoch uint64, repoURL, branch, baseSHA string) error {
+	scoped, err := c.scope.scopeBranchWrite(branch)
+	if err != nil {
+		return err
+	}
+	return c.NodeControlPlane.RegisterCheckpointBranch(ctx, epoch, repoURL, scoped, baseSHA)
+}
+
+func (c *attemptScopedControlPlane) BeginCheckpoint(ctx context.Context, reqEpoch uint64, branch, initialSHA string, diary session.DiaryInput) (uint64, error) {
+	diary = scrubDiary(c.secrets, diary)
+	scoped, err := c.scope.scopeBranchWrite(branch)
+	if err != nil {
+		return 0, err
+	}
+	return c.NodeControlPlane.BeginCheckpoint(ctx, reqEpoch, scoped, initialSHA, diary)
+}
+
+func (c *attemptScopedControlPlane) RegisterWorkBranch(ctx context.Context, epoch uint64, repoURL, branch, baseSHA string) error {
+	scoped, err := c.scope.scopeBranchWrite(branch)
+	if err != nil {
+		return err
+	}
+	return c.NodeControlPlane.RegisterWorkBranch(ctx, epoch, repoURL, scoped, baseSHA)
+}
+
+func (c *attemptScopedControlPlane) DrainInterjections(ctx context.Context) ([]session.HumanInterjection, error) {
+	if err := drainRuntimeDecisions(ctx, c.decisions, c.NodeControlPlane, c.taskID, session.InterjectionTargetWorker); err != nil {
+		return nil, err
+	}
+	return c.NodeControlPlane.DrainInterjections(ctx)
+}
+
+func (c *attemptScopedControlPlane) DrainInterjectionsForRole(ctx context.Context, role string) ([]session.HumanInterjection, error) {
+	target, err := session.NormalizeInterjectionTarget(role)
+	if err != nil {
+		return nil, err
+	}
+	if target == session.InterjectionTargetBoth {
+		target = session.InterjectionTargetWorker
+	}
+	if err := drainRuntimeDecisions(ctx, c.decisions, c.NodeControlPlane, c.taskID, target); err != nil {
+		return nil, err
+	}
+	return c.NodeControlPlane.DrainInterjectionsForRole(ctx, role)
+}
+
+func (c *attemptScopedControlPlane) ListCheckpoints(ctx context.Context) ([]checkpoint.CheckpointRecord, error) {
+	records, err := c.NodeControlPlane.ListCheckpoints(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for index := range records {
+		records[index].Branch = c.scope.scopeBranch(records[index].Branch)
+	}
+	return records, nil
+}
+
+func (c *attemptScopedControlPlane) BootstrapSessionContext(ctx context.Context, epoch uint64) (SessionBootstrap, error) {
+	bootstrap, err := c.NodeControlPlane.BootstrapSessionContext(ctx, epoch)
+	if err != nil {
+		return SessionBootstrap{}, err
+	}
+	for index := range bootstrap.Checkpoints {
+		bootstrap.Checkpoints[index].Branch = c.scope.scopeBranch(bootstrap.Checkpoints[index].Branch)
+	}
+	return bootstrap, nil
+}
+
+func (c *attemptScopedControlPlane) CompleteCheckpoint(ctx context.Context, reqEpoch, seq uint64, finalSHA string, artifactsSnap *blob.ObjectMeta) error {
+	if err := c.NodeControlPlane.CompleteCheckpoint(ctx, reqEpoch, seq, finalSHA, artifactsSnap); err != nil {
+		return err
+	}
+	return c.mirrorCheckpoint(ctx, seq)
+}
+
+func (c *attemptScopedControlPlane) PostBoardMessage(ctx context.Context, text string) (BoardPostResult, error) {
+	if c.secrets != nil {
+		text = c.secrets.Scrub(text)
+	}
+	return c.NodeControlPlane.PostBoardMessage(ctx, text)
+}
+
+func (c *attemptScopedControlPlane) BindMigrationStart(ctx context.Context, epoch uint64, repoURL, branch, baseSHA string) (string, error) {
+	binder, ok := c.NodeControlPlane.(MigrationStartBinder)
+	if !ok {
+		return "", errors.New("sofa executor: control plane does not support migration bindings")
+	}
+	scoped, err := c.scope.scopeBranchWrite(branch)
+	if err != nil {
+		return "", err
+	}
+	return binder.BindMigrationStart(ctx, epoch, repoURL, scoped, baseSHA)
+}
+
+func (c *attemptScopedControlPlane) GetMigrationStart(ctx context.Context, epoch uint64) (string, bool, error) {
+	binder, ok := c.NodeControlPlane.(MigrationStartBinder)
+	if !ok {
+		return "", false, nil
+	}
+	return binder.GetMigrationStart(ctx, epoch)
+}
+
+func (c *attemptScopedControlPlane) completedCount() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.completed
+}
+
+func (c *attemptScopedControlPlane) mirrorCheckpoint(ctx context.Context, seq uint64) error {
+	if c.checkpoints == nil {
+		return nil
+	}
+	records, err := c.NodeControlPlane.ListCheckpoints(ctx)
+	if err != nil {
+		return fmt.Errorf("sofa executor: list checkpoints for mirror: %w", err)
+	}
+	record, ok := findCheckpointRecord(records, seq)
+	if !ok {
+		return fmt.Errorf("sofa executor: checkpoint %d missing after completion", seq)
+	}
+	record.Branch = c.scope.scopeBranch(record.Branch)
+	record = scrubCheckpointRecord(c.secrets, record)
+	if record.ArtifactsSnapshot != nil {
+		snapshot := *record.ArtifactsSnapshot
+		snapshot.Key = c.scope.scopeBlobKey(snapshot.Key)
+		if c.secrets != nil {
+			snapshot.Key = c.secrets.Scrub(snapshot.Key)
+		}
+		record.ArtifactsSnapshot = &snapshot
+	}
+	data, err := json.Marshal(record)
+	if err != nil {
+		return fmt.Errorf("sofa executor: encode checkpoint %d: %w", seq, err)
+	}
+	if _, err := c.checkpoints.Save(ctx, nibworker.Checkpoint{
+		Seq:           0,
+		OutcomeDigest: sha256Hex(data),
+		BlobKey:       c.checkpointBlobKey(seq),
+		Data:          data,
+		SavedAt:       time.Now().UTC(),
+	}); err != nil {
+		return fmt.Errorf("sofa executor: mirror checkpoint %d: %w", seq, err)
+	}
+	c.mu.Lock()
+	c.completed++
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *attemptScopedControlPlane) checkpointBlobKey(seq uint64) string {
+	runSegment := sanitizePathSegment(c.runID, "run")
+	nodeSegment := sanitizePathSegment(c.nodeAddr, "node")
+	key := fmt.Sprintf("runs/%s/checkpoints/%s/seq-%06d.json", runSegment, nodeSegment, seq)
+	scoped, err := c.scope.scopeBlobKeyWrite(key)
+	if err != nil {
+		return c.scope.scopeBlobKey(key)
+	}
+	return scoped
+}
+
+func findCheckpointRecord(records []checkpoint.CheckpointRecord, seq uint64) (checkpoint.CheckpointRecord, bool) {
+	for _, record := range records {
+		if record.Seq == seq {
+			return record, true
+		}
+	}
+	return checkpoint.CheckpointRecord{}, false
+}
+
+func scrubCheckpointRecord(secrets nibworker.SecretAccess, record checkpoint.CheckpointRecord) checkpoint.CheckpointRecord {
+	if secrets == nil {
+		return record
+	}
+	record.Branch = secrets.Scrub(record.Branch)
+	record.BaseSHA = secrets.Scrub(record.BaseSHA)
+	record.InitialSHA = secrets.Scrub(record.InitialSHA)
+	record.FinalSHA = secrets.Scrub(record.FinalSHA)
+	record.Diary = scrubDiary(secrets, record.Diary)
+	if record.ArtifactsSnapshot != nil {
+		snapshot := *record.ArtifactsSnapshot
+		snapshot.Key = secrets.Scrub(snapshot.Key)
+		record.ArtifactsSnapshot = &snapshot
+	}
+	return record
+}
+
+func scrubDiary(secrets nibworker.SecretAccess, diary session.DiaryInput) session.DiaryInput {
+	return session.DiaryInput{
+		Completed:     scrubStrings(secrets, diary.Completed),
+		Hypotheses:    scrubStrings(secrets, diary.Hypotheses),
+		Decisions:     scrubStrings(secrets, diary.Decisions),
+		TestEvidence:  scrubStrings(secrets, diary.TestEvidence),
+		OpenQuestions: scrubStrings(secrets, diary.OpenQuestions),
+		NextSteps:     scrubStrings(secrets, diary.NextSteps),
+	}
+}
+
+func scrubStrings(secrets nibworker.SecretAccess, values []string) []string {
+	if len(values) == 0 || secrets == nil {
+		return values
+	}
+	out := make([]string, len(values))
+	for index, value := range values {
+		out[index] = secrets.Scrub(value)
+	}
+	return out
+}
+
+func enqueueDecisionAnswer(cp NodeControlPlane, raw json.RawMessage, id, target string) error {
+	message := decisionAnswerMessage(raw)
+	if message == "" {
+		return nil
+	}
+	enqueuer, ok := cp.(interface {
+		EnqueueInterjection(session.HumanInterjection) error
+	})
+	if !ok {
+		return nil
+	}
+	if target == "" {
+		target = session.InterjectionTargetWorker
+	}
+	return enqueuer.EnqueueInterjection(session.HumanInterjection{
+		ID:      id,
+		Message: message,
+		Target:  target,
+	})
+}
+
+func drainRuntimeDecisions(ctx context.Context, client nibworker.DecisionClient, cp NodeControlPlane, taskID, target string) error {
+	if client == nil {
+		return nil
+	}
+	var drain func(context.Context) ([]nibworker.Decision, error)
+	switch typed := client.(type) {
+	case interface {
+		DrainDecisions(context.Context) ([]nibworker.Decision, error)
+	}:
+		drain = typed.DrainDecisions
+	case interface {
+		Drain(context.Context) ([]nibworker.Decision, error)
+	}:
+		drain = typed.Drain
+	default:
+		return nil
+	}
+	decisions, err := drain(ctx)
+	if err != nil {
+		return fmt.Errorf("sofa executor: drain runtime decisions: %w", err)
+	}
+	for _, decision := range decisions {
+		if len(decision.Answer) == 0 {
+			continue
+		}
+		id := strings.TrimSpace(decision.ID)
+		if id == "" {
+			id = taskID
+		}
+		decisionTarget := strings.TrimSpace(decision.Target)
+		if decisionTarget == "" {
+			decisionTarget = target
+		}
+		if err := enqueueDecisionAnswer(cp, decision.Answer, "decision-"+id, decisionTarget); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func decisionAnswerMessage(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var direct string
+	if err := json.Unmarshal(raw, &direct); err == nil {
+		return strings.TrimSpace(direct)
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return trimmed
+	}
+	if answers, ok := payload["answers"]; ok {
+		if rendered := renderDecisionValue(answers); rendered != "" {
+			return rendered
+		}
+	}
+	keys := []string{
+		"selected_option", "SelectedOption", "answer_text", "AnswerText",
+		"answer", "text", "message", "selected_options", "SelectedOptions",
+	}
+	for _, key := range keys {
+		if value, ok := payload[key]; ok {
+			if rendered := renderDecisionValue(value); rendered != "" {
+				return rendered
+			}
+		}
+	}
+	return trimmed
+}
+
+func renderDecisionValue(raw json.RawMessage) string {
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		return strings.TrimSpace(text)
+	}
+	var list []string
+	if err := json.Unmarshal(raw, &list); err == nil {
+		return strings.Join(list, "\n")
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &object); err == nil {
+		keys := make([]string, 0, len(object))
+		for key := range object {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		lines := make([]string, 0, len(keys))
+		for _, key := range keys {
+			lines = append(lines, key+": "+renderDecisionValue(object[key]))
+		}
+		return strings.Join(lines, "\n")
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+// SofaWorkerExecutor implements sofa.worker.v1 on the TaskExecutor SPI.
+type SofaWorkerExecutor struct {
+	GitAdapter      git.Adapter
+	SandboxEngine   sandboxruntime.Engine
+	SessionLauncher SessionLauncher
+	ControlPlane    NodeControlPlane
+	BlobStore       blob.Store
+	LookupEnv       func(string) (string, bool)
+}
+
+type workerRunBundle struct {
+	payload      SofaWorkerTaskPayload
+	scope        attemptScope
+	deps         WorkerRunnerDeps
+	request      NodeExecutionRequest
+	controlPlane *attemptScopedControlPlane
+	secrets      nibworker.SecretAccess
+	proxy        *llmProxyInfo
+}
+
+// Execute runs one sofa.worker.v1 assignment.
+func (e *SofaWorkerExecutor) Execute(ctx context.Context, task nibworker.AssignedTask, rt nibworker.Runtime) (nibworker.Outcome, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	payload, err := DecodeSofaWorkerTaskPayload(task.Spec.Payload)
+	if err != nil {
+		return failedExecutorOutcome("sofa worker payload", err)
+	}
+	if err := validateTaskFence(task, payload.Fence); err != nil {
+		return failedExecutorOutcome("sofa worker fence", err)
+	}
+	if rt == nil {
+		return failedExecutorOutcome("sofa worker runtime", errors.New("runtime is required"))
+	}
+	bundle, err := e.prepareRun(ctx, task, payload, rt, newAttemptScope(task.Generation, task.Attempt))
+	if err != nil {
+		return failedExecutorOutcome("sofa worker prepare", err)
+	}
+	workerRunner, err := NewWorkerRunner(bundle.deps)
+	if err != nil {
+		return failedExecutorOutcome("sofa worker runner", err)
+	}
+	runCtx := withExecutorRedactor(ctx, bundle.secrets, bundle.proxy)
+	outcome, runErr := workerRunner.Run(runCtx, bundle.request)
+	return e.settleRun(ctx, task, rt, bundle, outcome, runErr)
+}
+
+func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.AssignedTask, payload SofaWorkerTaskPayload, rt nibworker.Runtime, scope attemptScope) (*workerRunBundle, error) {
+	secrets, _ := rt.(nibworker.SecretRuntime)
+	var secretAccess nibworker.SecretAccess
+	if secrets != nil {
+		secretAccess = secrets.Secrets()
+	}
+	proxy := describeLLMProxy(rt.LLMProxy())
+	providerRefs := collectProviderSecretRefs(payload.ModelProviders)
+	if len(providerRefs) > 0 && proxyToken(proxy) == "" {
+		return nil, errors.New("sofa executor: model credential references require a complete llm_proxy descriptor")
+	}
+	secretAccess = wrapSecretAccessWithProxy(secretAccess, proxy)
+	lookup := &executorSecretLookup{
+		secrets:      secretAccess,
+		virtualToken: proxyToken(proxy),
+		providerRefs: providerRefs,
+		override:     e.LookupEnv,
+	}
+	blobStore, err := e.resolveBlobStore(payload, rt, scope)
+	if err != nil {
+		return nil, err
+	}
+	gitAdapter := e.resolveGitAdapter(lookup.gitLookup, scope, runtimePrepareGitAuth(rt))
+	baseEngine := e.baseSandboxEngine(gitAdapter)
+	sandboxEngine := e.resolveSandboxEngine(baseEngine, proxy)
+	launcher := e.resolveSessionLauncher(proxy)
+	controlPlane, err := e.resolveControlPlane(ctx, task, payload, rt, scope, secretAccess)
+	if err != nil {
+		return nil, err
+	}
+	request := buildNodeExecutionRequest(ctx, payload, lookup.runtimeLookup, lookup.pluginLookup, rt)
+	request.RequiredCheckpointSeq = task.CheckpointSeq
+	request.OnEvent = forwardHarnessEvents(ctx, rt.Events(), secretAccess)
+	return &workerRunBundle{
+		payload:      payload,
+		scope:        scope,
+		request:      request,
+		secrets:      secretAccess,
+		proxy:        proxy,
+		controlPlane: controlPlane,
+		deps: WorkerRunnerDeps{
+			ControlPlane:    controlPlane,
+			GitAdapter:      gitAdapter,
+			BlobStore:       blobStore,
+			SandboxEngine:   sandboxEngine,
+			SessionLauncher: launcher,
+			ToolExecFactory: toolExecFactoryFor(baseEngine, sandboxEngine),
+		},
+	}, nil
+}
+
+func proxyToken(proxy *llmProxyInfo) string {
+	if proxy == nil {
+		return ""
+	}
+	return proxy.virtualToken
+}
+
+func (e *SofaWorkerExecutor) resolveBlobStore(payload SofaWorkerTaskPayload, rt nibworker.Runtime, scope attemptScope) (blob.Store, error) {
+	base := e.BlobStore
+	if base == nil && rt.Artifacts() != nil {
+		base = runtimeBlobStore{artifacts: rt.Artifacts()}
+	}
+	if base == nil {
+		return nil, errors.New("sofa executor: runtime artifact store or injected blob store is required")
+	}
+	return &attemptScopedBlobStore{inner: base, scope: scope}, nil
+}
+
+func (e *SofaWorkerExecutor) resolveGitAdapter(
+	lookup func(string) (string, bool),
+	scope attemptScope,
+	prepareAuth func(context.Context, string, git.AuthConfig) ([]string, error),
+) git.Adapter {
+	base := e.GitAdapter
+	if base == nil {
+		base = git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: lookup, PrepareAuth: prepareAuth})
+	}
+	return &attemptScopedGitAdapter{inner: base, scope: scope}
+}
+
+func runtimePrepareGitAuth(rt nibworker.Runtime) func(context.Context, string, git.AuthConfig) ([]string, error) {
+	helperRuntime, ok := rt.(nibworker.HostHelperRuntime)
+	if !ok || helperRuntime == nil {
+		return nil
+	}
+	return func(ctx context.Context, repoURL string, auth git.AuthConfig) ([]string, error) {
+		req, err := gitHostHelperRequest(repoURL, auth)
+		if err != nil {
+			return nil, err
+		}
+		result, err := helperRuntime.PrepareHostHelper(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		return append([]string(nil), result.Env...), nil
+	}
+}
+
+func gitHostHelperRequest(repoURL string, auth git.AuthConfig) (nibworker.HostHelperRequest, error) {
+	if auth.TokenRef != nil && auth.SSHKeyRef != nil {
+		return nibworker.HostHelperRequest{}, errors.New("token_ref and ssh_key_ref are mutually exclusive")
+	}
+	req := nibworker.HostHelperRequest{
+		Helper:      githosthelper.HelperName,
+		SecretScope: model.SecretScopeGitCredHelper,
+		Parameters: map[string]string{
+			githosthelper.ParameterRemoteURL: repoURL,
+		},
+	}
+	switch {
+	case auth.TokenRef != nil:
+		req.SecretName = strings.TrimSpace(*auth.TokenRef)
+		req.Parameters[githosthelper.ParameterKind] = githosthelper.KindToken
+	case auth.SSHKeyRef != nil:
+		req.SecretName = strings.TrimSpace(*auth.SSHKeyRef)
+		req.Parameters[githosthelper.ParameterKind] = githosthelper.KindSSH
+	default:
+		return nibworker.HostHelperRequest{}, errors.New("git credential reference is required")
+	}
+	if req.SecretName == "" {
+		return nibworker.HostHelperRequest{}, errors.New("git credential reference must not be empty")
+	}
+	return req, nil
+}
+
+func (e *SofaWorkerExecutor) baseSandboxEngine(gitAdapter git.Adapter) sandboxruntime.Engine {
+	if e.SandboxEngine != nil {
+		return e.SandboxEngine
+	}
+	container := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{GitAdapter: gitAdapter})
+	host := sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter})
+	return sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{Host: host, Container: container})
+}
+
+func (e *SofaWorkerExecutor) resolveSandboxEngine(engine sandboxruntime.Engine, proxy *llmProxyInfo) sandboxruntime.Engine {
+	if proxy == nil {
+		return engine
+	}
+	return &llmProxySandboxEngine{Engine: engine, proxy: proxy}
+}
+
+func toolExecFactoryFor(base, resolved sandboxruntime.Engine) func(string) toolruntime.ContainerExecFunc {
+	return func(containerID string) toolruntime.ContainerExecFunc {
+		if strings.TrimSpace(containerID) == "" {
+			if _, ok := base.(*sandboxruntime.DispatchEngine); !ok {
+				return nil
+			}
+			return toolruntime.NewPodmanContainerExec(base, "")
+		}
+		return toolruntime.NewPodmanContainerExec(resolved, containerID)
+	}
+}
+
+func (e *SofaWorkerExecutor) resolveSessionLauncher(proxy *llmProxyInfo) SessionLauncher {
+	launcher := e.SessionLauncher
+	if launcher == nil {
+		installer := harnessinstaller.NewInstaller()
+		launcher = &DispatchSessionLauncher{
+			Host:      &HostSessionLauncher{Installer: installer},
+			Container: &ContainerSessionLauncher{Installer: installer},
+		}
+	}
+	return &llmProxySessionLauncher{inner: launcher, proxy: proxy}
+}
+
+func (e *SofaWorkerExecutor) resolveControlPlane(ctx context.Context, task nibworker.AssignedTask, payload SofaWorkerTaskPayload, rt nibworker.Runtime, scope attemptScope, secrets nibworker.SecretAccess) (*attemptScopedControlPlane, error) {
+	base := e.ControlPlane
+	if base == nil {
+		cp, err := NewLocalNodeControlPlane(LocalNodeControlPlaneOptions{
+			InitialEpoch: payload.Epoch,
+			OwnerNode:    payload.NodeAddr,
+		})
+		if err != nil {
+			return nil, err
+		}
+		base = cp
+	}
+	if err := importAssignedCheckpoint(ctx, task, rt, base); err != nil {
+		return nil, err
+	}
+	if err := enqueueDecisionAnswer(base, task.DecisionAnswer, "decision-"+task.TaskID, session.InterjectionTargetWorker); err != nil {
+		return nil, err
+	}
+	if err := drainRuntimeDecisions(ctx, rt.Decisions(), base, task.TaskID, session.InterjectionTargetWorker); err != nil {
+		return nil, err
+	}
+	return &attemptScopedControlPlane{
+		NodeControlPlane: base,
+		scope:            scope,
+		runID:            payload.RunID,
+		nodeAddr:         payload.NodeAddr,
+		taskID:           task.TaskID,
+		decisions:        rt.Decisions(),
+		checkpoints:      rt.Checkpoints(),
+		secrets:          secrets,
+	}, nil
+}
+
+func importAssignedCheckpoint(ctx context.Context, task nibworker.AssignedTask, rt nibworker.Runtime, base NodeControlPlane) error {
+	record, err := loadAssignedCheckpoint(ctx, task, rt)
+	if err != nil || record == nil {
+		return err
+	}
+	importer, ok := base.(interface {
+		ImportCheckpoint(context.Context, checkpoint.CheckpointRecord) error
+	})
+	if !ok {
+		return errors.New("sofa executor: control plane cannot import the assigned resume checkpoint")
+	}
+	if err := importer.ImportCheckpoint(ctx, *record); err != nil {
+		return fmt.Errorf("sofa executor: import assigned checkpoint %d: %w", record.Seq, err)
+	}
+	return nil
+}
+
+func loadAssignedCheckpoint(ctx context.Context, task nibworker.AssignedTask, rt nibworker.Runtime) (*checkpoint.CheckpointRecord, error) {
+	if task.CheckpointSeq == 0 {
+		return nil, nil
+	}
+	key := strings.TrimSpace(task.CheckpointBlobKey)
+	digest := strings.TrimSpace(task.CheckpointDigest)
+	if key == "" || digest == "" {
+		return nil, fmt.Errorf("sofa executor: assigned checkpoint %d requires checkpoint_blob_key and checkpoint_digest", task.CheckpointSeq)
+	}
+	if rt == nil || rt.Artifacts() == nil {
+		return nil, fmt.Errorf("sofa executor: assigned checkpoint %d requires runtime artifact store", task.CheckpointSeq)
+	}
+	reader, meta, err := rt.Artifacts().Get(ctx, key, digest)
+	if err != nil {
+		return nil, fmt.Errorf("sofa executor: load assigned checkpoint %d: %w", task.CheckpointSeq, err)
+	}
+	defer func() { _ = reader.Close() }()
+	data, err := io.ReadAll(io.LimitReader(reader, maxAssignedCheckpointBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("sofa executor: read assigned checkpoint %d: %w", task.CheckpointSeq, err)
+	}
+	if len(data) > maxAssignedCheckpointBytes {
+		return nil, fmt.Errorf("sofa executor: assigned checkpoint %d exceeds %d bytes", task.CheckpointSeq, maxAssignedCheckpointBytes)
+	}
+	actual := sha256Hex(data)
+	if !strings.EqualFold(actual, digest) || (meta.SHA256 != "" && !strings.EqualFold(meta.SHA256, actual)) {
+		return nil, fmt.Errorf("sofa executor: assigned checkpoint %d digest mismatch", task.CheckpointSeq)
+	}
+	var record checkpoint.CheckpointRecord
+	if err := json.Unmarshal(data, &record); err != nil {
+		return nil, fmt.Errorf("sofa executor: decode assigned checkpoint %d: %w", task.CheckpointSeq, err)
+	}
+	if record.Seq != task.CheckpointSeq {
+		return nil, fmt.Errorf("sofa executor: assigned checkpoint seq %d does not match record seq %d", task.CheckpointSeq, record.Seq)
+	}
+	if record.Status != checkpoint.StatusComplete {
+		return nil, fmt.Errorf("sofa executor: assigned checkpoint %d is %s, expected %s", task.CheckpointSeq, record.Status, checkpoint.StatusComplete)
+	}
+	return &record, nil
+}
+
+func buildNodeExecutionRequest(
+	ctx context.Context,
+	payload SofaWorkerTaskPayload,
+	lookupEnv func(string) (string, bool),
+	pluginLookup func(string) (string, bool),
+	rt nibworker.Runtime,
+) NodeExecutionRequest {
+	return NodeExecutionRequest{
+		RunID:                       payload.RunID,
+		NodeAddr:                    payload.NodeAddr,
+		Epoch:                       payload.Epoch,
+		RepoURL:                     payload.RepoURL,
+		BasedSource:                 payload.BasedSource,
+		BaseSHA:                     payload.BaseSHA,
+		Auth:                        payload.Auth,
+		Worker:                      payload.Worker,
+		SystemPrompt:                payload.SystemPrompt,
+		Prompt:                      payload.Prompt,
+		QCPrompt:                    payload.QCPrompt,
+		Sandboxes:                   payload.Sandboxes,
+		Harnesses:                   payload.Harnesses,
+		ModelProviders:              payload.ModelProviders,
+		MCPServers:                  payload.MCPServers,
+		MCPResources:                payload.MCPResources,
+		Tools:                       payload.Tools,
+		ToolEnvs:                    payload.ToolEnvs,
+		Imports:                     payload.Imports,
+		BundleDir:                   payload.BundleDir,
+		TempRoot:                    payload.TempRoot,
+		HostOS:                      payload.HostOS,
+		TargetPlatform:              payload.TargetPlatform,
+		PluginResolveOpts:           payload.PluginResolve.resolveOptions(pluginLookup),
+		LookupEnv:                   lookupEnv,
+		MaxGatekeeperReworks:        payload.MaxGatekeeperReworks,
+		MaxArtifactReworks:          payload.MaxArtifactReworks,
+		StallTimeout:                payload.StallTimeout,
+		WatchdogCheckInterval:       payload.WatchdogCheckInterval,
+		PauseRequested:              pauseFlag(rt.PauseRequested()),
+		LiveSessions:                runtimeLiveSessions(ctx, rt.Sessions()),
+		AllocatedDevices:            payload.AllocatedDevices,
+		ArbitrationDirective:        payload.ArbitrationDirective,
+		ArbitrationCompleted:        payload.ArbitrationCompleted,
+		PreviousBaselineCheckpoints: payload.PreviousBaselineCheckpoints,
+	}
+}
+
+func (e *SofaWorkerExecutor) settleRun(ctx context.Context, task nibworker.AssignedTask, rt nibworker.Runtime, bundle *workerRunBundle, outcome NodeOutcome, runErr error) (nibworker.Outcome, error) {
+	if ctx.Err() != nil {
+		return nibworker.Outcome{}, ctx.Err()
+	}
+	status := mapWorkerOutcomeStatus(outcome, runErr)
+	if outcome.Status == StatusPaused {
+		if err := ensurePauseCheckpoint(ctx, rt.Checkpoints(), bundle.payload, bundle.scope, bundle.controlPlane); err != nil {
+			return failedExecutorOutcome("sofa worker pause checkpoint", err)
+		}
+	}
+	refs := mapWorkerArtifacts(bundle.scope, outcome.Artifacts, outcome.FallbackArtifacts)
+	digest := workerOutcomeDigest(bundle.payload, bundle.scope, outcome, refs, bundle.secrets)
+	result := nibworker.Outcome{
+		Status:        status,
+		OutcomeDigest: digest,
+		ArtifactRefs:  refs,
+		FinishedAt:    time.Now().UTC(),
+	}
+	emitWorkerOutcome(ctx, rt.Events(), bundle, outcome, status, digest, refs)
+	if runErr != nil && status == model.TaskStatusFailed {
+		return result, runErr
+	}
+	return result, nil
+}
+
+func mapWorkerOutcomeStatus(outcome NodeOutcome, runErr error) model.TaskStatus {
+	switch outcome.Status {
+	case StatusSucceeded:
+		return model.TaskStatusSucceeded
+	case StatusWaitingHuman:
+		return model.TaskStatusWaitingHuman
+	case StatusPaused:
+		return model.TaskStatusCanceled
+	case StatusFallbackTriggered, StatusFailed:
+		return model.TaskStatusFailed
+	default:
+		if runErr != nil {
+			return model.TaskStatusFailed
+		}
+		return model.TaskStatusFailed
+	}
+}
+
+func mapWorkerArtifacts(scope attemptScope, primary, fallback []artifact.PublishedArtifact) []model.ArtifactRef {
+	if len(primary) == 0 && len(fallback) == 0 {
+		return nil
+	}
+	refs := make([]model.ArtifactRef, 0, len(primary)+len(fallback))
+	refs = appendPublicationRefs(refs, scope, primary)
+	refs = appendPublicationRefs(refs, scope, fallback)
+	seen := make(map[string]struct{}, len(refs))
+	out := make([]model.ArtifactRef, 0, len(refs))
+	for _, ref := range refs {
+		key := ref.Name + "\x00" + ref.BlobKey
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, ref)
+	}
+	return out
+}
+
+func appendPublicationRefs(refs []model.ArtifactRef, scope attemptScope, items []artifact.PublishedArtifact) []model.ArtifactRef {
+	for _, item := range items {
+		refs = append(refs, model.ArtifactRef{
+			Name:      item.Name,
+			BlobKey:   scope.scopeBlobKey(item.BlobKey),
+			Digest:    item.SHA256,
+			SizeBytes: item.SizeBytes,
+		})
+	}
+	return refs
+}
+
+type workerDigestInput struct {
+	Kind            string                   `json:"kind"`
+	TaskID          string                   `json:"task_id"`
+	Generation      uint64                   `json:"generation"`
+	Attempt         uint64                   `json:"attempt"`
+	Status          string                   `json:"status"`
+	WorkBranch      string                   `json:"work_branch,omitempty"`
+	CommitSHA       string                   `json:"commit_sha,omitempty"`
+	ResultJSON      json.RawMessage          `json:"result_json,omitempty"`
+	Artifacts       []model.ArtifactRef      `json:"artifacts,omitempty"`
+	FallbackName    string                   `json:"fallback_name,omitempty"`
+	FallbackTarget  string                   `json:"fallback_target,omitempty"`
+	FallbackReason  string                   `json:"fallback_reason,omitempty"`
+	PauseReason     string                   `json:"pause_reason,omitempty"`
+	FailureReason   string                   `json:"failure_reason,omitempty"`
+	DecisionRequest *session.DecisionRequest `json:"decision_request,omitempty"`
+}
+
+func workerOutcomeDigest(payload SofaWorkerTaskPayload, scope attemptScope, outcome NodeOutcome, refs []model.ArtifactRef, secrets nibworker.SecretAccess) string {
+	input := workerDigestInput{
+		Kind:            "sofa.worker.outcome",
+		TaskID:          payload.Fence.TaskID,
+		Generation:      scope.generation,
+		Attempt:         scope.attempt,
+		Status:          string(outcome.Status),
+		WorkBranch:      scopeBranchIfManaged(scope, outcome.WorkBranch),
+		CommitSHA:       outcome.CommitSHA,
+		ResultJSON:      scrubRawMessage(secrets, outcome.ResultJSON),
+		Artifacts:       refs,
+		FallbackName:    outcome.FallbackName,
+		FallbackTarget:  outcome.FallbackTarget,
+		FallbackReason:  outcome.FallbackReason,
+		PauseReason:     outcome.PauseReason,
+		FailureReason:   outcome.FailureReason,
+		DecisionRequest: outcome.DecisionRequest,
+	}
+	data, err := json.Marshal(input)
+	if err != nil {
+		data = []byte(fmt.Sprintf("%s|%s|%s", outcome.Status, outcome.FailureReason, outcome.CommitSHA))
+	}
+	if secrets != nil {
+		data = []byte(secrets.Scrub(string(data)))
+	}
+	return sha256Hex(data)
+}
+
+func scopeBranchIfManaged(scope attemptScope, branch string) string {
+	if strings.TrimSpace(branch) == "" {
+		return ""
+	}
+	return scope.scopeBranch(branch)
+}
+
+type workerOutcomeEvent struct {
+	Kind            string                   `json:"kind"`
+	Status          model.TaskStatus         `json:"status"`
+	OutcomeStatus   string                   `json:"outcome_status"`
+	TaskID          string                   `json:"task_id"`
+	Generation      uint64                   `json:"generation"`
+	Attempt         uint64                   `json:"attempt"`
+	WorkBranch      string                   `json:"work_branch,omitempty"`
+	CommitSHA       string                   `json:"commit_sha,omitempty"`
+	ResultJSON      json.RawMessage          `json:"result_json,omitempty"`
+	Artifacts       []model.ArtifactRef      `json:"artifacts,omitempty"`
+	FallbackName    string                   `json:"fallback_name,omitempty"`
+	FallbackTarget  string                   `json:"fallback_target,omitempty"`
+	FallbackReason  string                   `json:"fallback_reason,omitempty"`
+	PauseReason     string                   `json:"pause_reason,omitempty"`
+	FailureReason   string                   `json:"failure_reason,omitempty"`
+	DecisionRequest *session.DecisionRequest `json:"decision_request,omitempty"`
+	OutcomeDigest   string                   `json:"outcome_digest"`
+	FinishedAt      time.Time                `json:"finished_at"`
+}
+
+func emitWorkerOutcome(ctx context.Context, sink nibworker.EventSink, bundle *workerRunBundle, outcome NodeOutcome, status model.TaskStatus, digest string, refs []model.ArtifactRef) {
+	if sink == nil {
+		return
+	}
+	event := workerOutcomeEvent{
+		Kind:            "sofa.worker.outcome",
+		Status:          status,
+		OutcomeStatus:   string(outcome.Status),
+		TaskID:          bundle.payload.Fence.TaskID,
+		Generation:      bundle.scope.generation,
+		Attempt:         bundle.scope.attempt,
+		WorkBranch:      scopeBranchIfManaged(bundle.scope, outcome.WorkBranch),
+		CommitSHA:       outcome.CommitSHA,
+		ResultJSON:      scrubRawMessage(bundle.secrets, outcome.ResultJSON),
+		Artifacts:       refs,
+		FallbackName:    outcome.FallbackName,
+		FallbackTarget:  outcome.FallbackTarget,
+		FallbackReason:  outcome.FallbackReason,
+		PauseReason:     outcome.PauseReason,
+		FailureReason:   outcome.FailureReason,
+		DecisionRequest: outcome.DecisionRequest,
+		OutcomeDigest:   digest,
+		FinishedAt:      time.Now().UTC(),
+	}
+	data, err := json.Marshal(event)
+	if err != nil {
+		return
+	}
+	if bundle.secrets != nil {
+		data = []byte(bundle.secrets.Scrub(string(data)))
+	}
+	_ = sink.Emit(ctx, nibworker.Event{Type: "sofa.worker.outcome", Payload: data, CreatedAt: time.Now().UTC()})
+}
+
+func ensurePauseCheckpoint(ctx context.Context, store nibworker.CheckpointStore, payload SofaWorkerTaskPayload, scope attemptScope, controlPlane *attemptScopedControlPlane) error {
+	if store == nil || (controlPlane != nil && controlPlane.completedCount() > 0) {
+		return nil
+	}
+	summary := map[string]any{
+		"kind":       "sofa.worker.pause",
+		"run_id":     payload.RunID,
+		"node_addr":  payload.NodeAddr,
+		"epoch":      payload.Epoch,
+		"generation": scope.generation,
+		"attempt":    scope.attempt,
+	}
+	data, err := json.Marshal(summary)
+	if err != nil {
+		return fmt.Errorf("sofa executor: encode pause checkpoint: %w", err)
+	}
+	runSegment := sanitizePathSegment(payload.RunID, "run")
+	nodeSegment := sanitizePathSegment(payload.NodeAddr, "node")
+	blobKey := scope.scopeBlobKey(fmt.Sprintf("runs/%s/checkpoints/%s/pause.json", runSegment, nodeSegment))
+	if _, err := store.Save(ctx, nibworker.Checkpoint{
+		Seq:           0,
+		OutcomeDigest: sha256Hex(data),
+		BlobKey:       blobKey,
+		Data:          data,
+		SavedAt:       time.Now().UTC(),
+	}); err != nil {
+		return fmt.Errorf("sofa executor: save pause checkpoint: %w", err)
+	}
+	return nil
+}
+
+func forwardHarnessEvents(ctx context.Context, sink nibworker.EventSink, secrets nibworker.SecretAccess) func(harnessruntime.Event) {
+	if sink == nil {
+		return nil
+	}
+	return func(event harnessruntime.Event) {
+		payload, err := json.Marshal(harnessEventPayloadFor(event, secrets))
+		if err != nil {
+			return
+		}
+		_ = sink.Emit(ctx, nibworker.Event{
+			Type:      "harness." + harnessEventKindName(event.Kind),
+			Payload:   payload,
+			CreatedAt: time.Now().UTC(),
+		})
+	}
+}
+
+type harnessEventPayload struct {
+	EventID      string          `json:"event_id,omitempty"`
+	Kind         string          `json:"kind"`
+	MessageID    string          `json:"message_id,omitempty"`
+	ToolCallID   string          `json:"tool_call_id,omitempty"`
+	ToolName     string          `json:"tool_name,omitempty"`
+	SubagentName string          `json:"subagent_name,omitempty"`
+	Text         string          `json:"text,omitempty"`
+	Arguments    json.RawMessage `json:"arguments,omitempty"`
+	Result       json.RawMessage `json:"result,omitempty"`
+	Error        string          `json:"error,omitempty"`
+	SessionRole  string          `json:"session_role,omitempty"`
+	Round        int             `json:"round,omitempty"`
+}
+
+func harnessEventPayloadFor(event harnessruntime.Event, secrets nibworker.SecretAccess) harnessEventPayload {
+	scrub := func(value string) string {
+		if secrets == nil {
+			return value
+		}
+		return secrets.Scrub(value)
+	}
+	return harnessEventPayload{
+		EventID:      scrub(event.EventID),
+		Kind:         harnessEventKindName(event.Kind),
+		MessageID:    scrub(event.MessageID),
+		ToolCallID:   scrub(event.ToolCallID),
+		ToolName:     scrub(event.ToolName),
+		SubagentName: scrub(event.SubagentName),
+		Text:         scrub(event.Text),
+		Arguments:    scrubRawMessage(secrets, event.ArgumentsJSON),
+		Result:       scrubRawMessage(secrets, event.ResultJSON),
+		Error:        scrub(event.ErrorMessage),
+		SessionRole:  scrub(event.SessionRole),
+		Round:        event.Round,
+	}
+}
+
+func scrubRawMessage(secrets nibworker.SecretAccess, raw []byte) json.RawMessage {
+	if len(raw) == 0 {
+		return nil
+	}
+	if secrets == nil {
+		return json.RawMessage(append([]byte(nil), raw...))
+	}
+	scrubbed := secrets.Scrub(string(raw))
+	if json.Valid([]byte(scrubbed)) {
+		return json.RawMessage(scrubbed)
+	}
+	encoded, err := json.Marshal(scrubbed)
+	if err != nil {
+		return json.RawMessage(`""`)
+	}
+	return json.RawMessage(encoded)
+}
+
+func harnessEventKindName(kind harnessruntime.EventKind) string {
+	switch kind {
+	case harnessruntime.EventAssistantMessageDelta:
+		return "assistant_message_delta"
+	case harnessruntime.EventAssistantMessage:
+		return "assistant_message"
+	case harnessruntime.EventAssistantReasoningDelta:
+		return "assistant_reasoning_delta"
+	case harnessruntime.EventAssistantReasoning:
+		return "assistant_reasoning"
+	case harnessruntime.EventAssistantUsage:
+		return "assistant_usage"
+	case harnessruntime.EventAssistantToolCallDelta:
+		return "assistant_tool_call_delta"
+	case harnessruntime.EventToolExecutionStart:
+		return "tool_execution_start"
+	case harnessruntime.EventToolExecutionProgress:
+		return "tool_execution_progress"
+	case harnessruntime.EventToolShellOutput:
+		return "tool_shell_output"
+	case harnessruntime.EventToolExecutionComplete:
+		return "tool_execution_complete"
+	case harnessruntime.EventSubagentStarted:
+		return "subagent_started"
+	case harnessruntime.EventSubagentCompleted:
+		return "subagent_completed"
+	case harnessruntime.EventSubagentFailed:
+		return "subagent_failed"
+	case harnessruntime.EventSessionWarning:
+		return "session_warning"
+	case harnessruntime.EventSessionIdle:
+		return "session_idle"
+	case harnessruntime.EventGatekeeperStart:
+		return "gatekeeper_start"
+	case harnessruntime.EventGatekeeperFailure:
+		return "gatekeeper_failure"
+	case harnessruntime.EventGatekeeperResult:
+		return "gatekeeper_result"
+	case harnessruntime.EventHumanInterjection:
+		return "human_interjection"
+	default:
+		return "unspecified"
+	}
+}
+
+func failedExecutorOutcome(operation string, err error) (nibworker.Outcome, error) {
+	if err == nil {
+		err = errors.New(operation)
+	}
+	message := operation + ": " + err.Error()
+	return nibworker.Outcome{
+		Status:        model.TaskStatusFailed,
+		OutcomeDigest: sha256Hex([]byte(message)),
+		FinishedAt:    time.Now().UTC(),
+	}, fmt.Errorf("%s: %w", operation, err)
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// NewSofaBuiltinExecutors registers the real Sofa executors for in-process --dev workers.
+func NewSofaBuiltinExecutors() (*nibworker.BuiltinExecutor, error) {
+	return NewSofaBuiltinExecutorsWith(&SofaWorkerExecutor{}, &SofaMergeTaskExecutor{})
+}
+
+// NewSofaBuiltinExecutorsWith registers the supplied Sofa executors in a BuiltinExecutor.
+func NewSofaBuiltinExecutorsWith(worker *SofaWorkerExecutor, merge *SofaMergeTaskExecutor) (*nibworker.BuiltinExecutor, error) {
+	if worker == nil {
+		worker = &SofaWorkerExecutor{}
+	}
+	if merge == nil {
+		merge = &SofaMergeTaskExecutor{}
+	}
+	registry := nibworker.NewBuiltinExecutor()
+	if err := registry.Register(SofaWorkerExecutorName, worker); err != nil {
+		return nil, err
+	}
+	if err := registry.Register(SofaMergeExecutorName, merge); err != nil {
+		return nil, err
+	}
+	return registry, nil
+}

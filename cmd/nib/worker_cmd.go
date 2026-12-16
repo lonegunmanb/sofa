@@ -28,6 +28,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/worker"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
 	processexecutor "github.com/lonegunmanb/sofa/nib/worker/executor/process"
+	githosthelper "github.com/lonegunmanb/sofa/pkg/hosthelper/git"
 )
 
 const (
@@ -360,6 +361,12 @@ func newTaskWorker(
 		Registry:          worker.DaprRegistryClient{ClientProvider: provider},
 		Tasks:             worker.DaprTaskClient{ClientProvider: provider},
 		BlobStore:         prep.blobStore,
+		HostHelpers: map[string]worker.HostHelperRegistration{
+			githosthelper.HelperName: {
+				Scopes: []string{model.SecretScopeGitCredHelper},
+				Helper: githosthelper.New(),
+			},
+		},
 	})
 	if err != nil {
 		closeWorkerExecutors(executors)

@@ -8,17 +8,18 @@ import (
 
 // TaskCtrl is the generated control state persisted for TaskActor.
 type TaskCtrl struct {
-	Status              string   `tla:"kind=Scalar, values={QUEUED,CLAIMING,LAUNCHING,RUNNING,WAITING_HUMAN,DECISION_ANSWERED,PAUSING,PAUSED,SUCCEEDED,FAILED,CANCELED}, desc=Closed task lifecycle" json:"status,omitempty"`
-	Attempt             uint64   `tla:"kind=Scalar, desc=Monotonic attempt generation" json:"attempt,omitempty"`
-	LeaseHeld           bool     `tla:"kind=Scalar, desc=Whether the active attempt holds a lease" json:"lease_held,omitempty"`
-	CheckpointSeq       uint64   `tla:"kind=Scalar, desc=Monotonic checkpoint sequence" json:"checkpoint_seq,omitempty"`
-	ControlVersion      uint64   `tla:"kind=Scalar, desc=Applied upper-layer control version" json:"control_version,omitempty"`
-	DecisionID          string   `tla:"kind=Scalar, values={none,d1}, desc=Pending human decision binding" json:"decision_id,omitempty"`
-	TerminalStatus      string   `tla:"kind=Scalar, values={none,SUCCEEDED,FAILED,CANCELED}, desc=Durable terminal receipt status" json:"terminal_status,omitempty"`
-	TerminalAcked       bool     `tla:"kind=Scalar, desc=Whether the terminal receipt was acknowledged" json:"terminal_acked,omitempty"`
-	ArtifactPinned      bool     `tla:"kind=Scalar, desc=Whether the nib.terminal artifact pin is held" json:"artifact_pinned,omitempty"`
-	PendingReleases     []string `tla:"kind=Set, elem=Leases, desc=Lease releases awaiting ClosedClaims confirmation" json:"pending_releases,omitempty"`
-	RequeueAfterRelease bool     `tla:"kind=Scalar, desc=Whether a dead-worker release requeues the task" json:"requeue_after_release,omitempty"`
+	Status                   string   `tla:"kind=Scalar, values={QUEUED,CLAIMING,LAUNCHING,RUNNING,WAITING_HUMAN,DECISION_ANSWERED,PAUSING,PAUSED,SUCCEEDED,FAILED,CANCELED}, desc=Closed task lifecycle" json:"status,omitempty"`
+	Attempt                  uint64   `tla:"kind=Scalar, desc=Monotonic attempt generation" json:"attempt,omitempty"`
+	LeaseHeld                bool     `tla:"kind=Scalar, desc=Whether the active attempt holds a lease" json:"lease_held,omitempty"`
+	CheckpointSeq            uint64   `tla:"kind=Scalar, desc=Monotonic checkpoint sequence" json:"checkpoint_seq,omitempty"`
+	ControlVersion           uint64   `tla:"kind=Scalar, desc=Applied upper-layer control version" json:"control_version,omitempty"`
+	DecisionID               string   `tla:"kind=Scalar, values={none,d1}, desc=Pending human decision binding" json:"decision_id,omitempty"`
+	TerminalStatus           string   `tla:"kind=Scalar, values={none,SUCCEEDED,FAILED,CANCELED}, desc=Durable terminal receipt status" json:"terminal_status,omitempty"`
+	TerminalAcked            bool     `tla:"kind=Scalar, desc=Whether the terminal receipt was acknowledged" json:"terminal_acked,omitempty"`
+	ArtifactPinned           bool     `tla:"kind=Scalar, desc=Whether the nib.terminal artifact pin is held" json:"artifact_pinned,omitempty"`
+	PendingReleases          []string `tla:"kind=Set, elem=Leases, desc=Lease releases awaiting ClosedClaims confirmation" json:"pending_releases,omitempty"`
+	RequeueAfterRelease      bool     `tla:"kind=Scalar, desc=Whether a dead-worker release requeues the task" json:"requeue_after_release,omitempty"`
+	WaitForHumanAfterRelease bool     `tla:"kind=Scalar, desc=Whether a confirmed release parks the task in WAITING_HUMAN" json:"wait_for_human_after_release,omitempty"`
 }
 
 // defaultTaskCtrl returns the seeded control state of a fresh actor.
@@ -102,6 +103,15 @@ const (
 	PauseRejected PauseOutcome = "rejected"
 )
 
+// WaitHumanOutcome is the generated spec-local outcome enum.
+type WaitHumanOutcome string
+
+const (
+	WaitHumanAccepted  WaitHumanOutcome = "accepted"
+	WaitHumanDuplicate WaitHumanOutcome = "duplicate"
+	WaitHumanRejected  WaitHumanOutcome = "rejected"
+)
+
 // CancelOutcome is the generated spec-local outcome enum.
 type CancelOutcome string
 
@@ -124,11 +134,12 @@ const (
 type TaskReleaseOutcome string
 
 const (
-	TaskReleaseCleared  TaskReleaseOutcome = "cleared"
-	TaskReleasePaused   TaskReleaseOutcome = "paused"
-	TaskReleaseRequeued TaskReleaseOutcome = "requeued"
-	TaskReleaseUnknown  TaskReleaseOutcome = "unknown"
-	TaskReleaseRejected TaskReleaseOutcome = "rejected"
+	TaskReleaseCleared      TaskReleaseOutcome = "cleared"
+	TaskReleasePaused       TaskReleaseOutcome = "paused"
+	TaskReleaseRequeued     TaskReleaseOutcome = "requeued"
+	TaskReleaseWaitingHuman TaskReleaseOutcome = "waiting_human"
+	TaskReleaseUnknown      TaskReleaseOutcome = "unknown"
+	TaskReleaseRejected     TaskReleaseOutcome = "rejected"
 )
 
 // TaskSweepOutcome is the generated spec-local outcome enum.
@@ -154,6 +165,7 @@ type TaskDomainLogic interface {
 	CompleteTask(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.CompleteTaskReq) (TaskDomain, CompleteOutcome, *tasktypes.CompleteTaskResp, error)
 	SubmitDecision(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.SubmitDecisionReq) (TaskDomain, DecisionOutcome, *tasktypes.SubmitDecisionResp, error)
 	ResumeTask(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.ResumeTaskReq) (TaskDomain, ResumeOutcome, *tasktypes.ResumeTaskResp, error)
+	WaitForHuman(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.WaitForHumanReq) (TaskDomain, WaitHumanOutcome, *tasktypes.WaitForHumanResp, error)
 	PauseTask(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.PauseTaskReq) (TaskDomain, PauseOutcome, *tasktypes.PauseTaskResp, error)
 	CancelTask(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.CancelTaskReq) (TaskDomain, CancelOutcome, *tasktypes.CancelTaskResp, error)
 	AckTaskTerminal(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.AckTaskTerminalReq) (TaskDomain, TaskAckOutcome, *tasktypes.AckTaskTerminalResp, error)

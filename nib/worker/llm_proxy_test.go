@@ -460,6 +460,76 @@ func TestWorkerAbortTaskRevokesActiveLLMProxyToken(t *testing.T) {
 	assert.ErrorIs(t, socketErr, os.ErrNotExist)
 }
 
+func TestWorkerCooperativePauseKeepsLLMProxyLiveUntilCheckpointExit(t *testing.T) {
+	var upstreamCalls atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+workerLLMProxyRealSecret {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		upstreamCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true,"id":"pause-proxy"}`)
+	}))
+	t.Cleanup(upstream.Close)
+
+	hostWorkspace := t.TempDir()
+	ready := make(chan workerLLMProxyRun, 1)
+	probeCh := make(chan workerLLMProxyProbe, 1)
+	exec := testExec(func(ctx context.Context, _ executor.AssignedTask, rt executor.Runtime) (executor.Outcome, error) {
+		raw := rt.LLMProxy()
+		attempt, ok := raw.(*llmproxy.Attempt)
+		if !ok || attempt == nil {
+			return executor.Outcome{}, errors.New("runtime LLMProxy missing")
+		}
+		ready <- workerLLMProxyRun{attempt: attempt, token: attempt.VirtualToken()}
+		select {
+		case <-rt.PauseRequested():
+		case <-ctx.Done():
+			return executor.Outcome{Status: model.TaskStatusCanceled}, ctx.Err()
+		}
+		evidence, probeErr := exerciseWorkerLLMProxy(ctx, rt, hostWorkspace)
+		probeCh <- workerLLMProxyProbe{evidence: evidence, err: probeErr}
+		if probeErr != nil {
+			return executor.Outcome{}, probeErr
+		}
+		if _, saveErr := rt.Checkpoints().Save(ctx, executor.Checkpoint{OutcomeDigest: "pause-proxy"}); saveErr != nil {
+			return executor.Outcome{}, saveErr
+		}
+		return executor.Outcome{Status: model.TaskStatusCanceled}, nil
+	})
+	upstreams := []llmproxy.Upstream{{
+		Host:         workerLLMProxyUpstream,
+		BaseURL:      upstream.URL,
+		SecretName:   "llm",
+		AuthHeader:   "Authorization",
+		AuthScheme:   "Bearer",
+		AllowPrivate: true,
+	}}
+	w, tasks := newWorkerLLMProxyTestWorker(t, exec, upstreams, shortWorkerLLMProxySocketRoot(t), 1)
+
+	startRec := postJSON(t, w.Handler(), "/start_task", workerLLMProxyStartRequest("task-pause-proxy", "lease-pause-proxy", 1))
+	require.Equal(t, http.StatusOK, startRec.Code, startRec.Body.String())
+	run := awaitWorkerLLMProxyValue(t, ready)
+	require.NotEmpty(t, run.token)
+
+	pauseRec := postJSON(t, w.Handler(), "/pause_task", ControlTaskReq{
+		TaskID: "task-pause-proxy", Generation: 1, Attempt: 1,
+		LeaseID: "lease-pause-proxy", ProcessID: "proc-1",
+	})
+	require.Equal(t, http.StatusOK, pauseRec.Code, pauseRec.Body.String())
+
+	probe := awaitWorkerLLMProxyValue(t, probeCh)
+	require.NoError(t, probe.err)
+	assert.Equal(t, int64(1), upstreamCalls.Load(), "the model proxy must stay usable for the cooperative pause turn")
+	assert.Contains(t, probe.evidence.body, `"ok":true`)
+	assert.Empty(t, run.attempt.VirtualToken(), "task exit must revoke the proxy token")
+	_, socketErr := os.Stat(run.attempt.SocketPath())
+	assert.ErrorIs(t, socketErr, os.ErrNotExist)
+	require.Eventually(t, func() bool { return w.ActiveTasks() == 0 }, 3*time.Second, 10*time.Millisecond)
+	assert.Zero(t, tasks.completeCount())
+}
+
 func TestWorkerLLMProxyStartFailureRollsBackReservation(t *testing.T) {
 	upstreams := []llmproxy.Upstream{{
 		Host:       workerLLMProxyUpstream,

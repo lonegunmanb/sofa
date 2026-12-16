@@ -45,6 +45,7 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 		opts.Capacity.MaxConcurrency = registry.DefaultWorkerMaxConcurrency
 	}
 	opts.Capacity.Attributes = cloneMap(opts.Capacity.Attributes)
+	opts.HostHelpers = cloneHostHelperRegistrations(opts.HostHelpers)
 	if opts.HeartbeatInterval <= 0 {
 		opts.HeartbeatInterval = registry.DefaultHeartbeatInterval
 	}
@@ -57,18 +58,19 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 	}
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	return &TaskWorker{
-		opts:      opts,
-		processID: processID,
-		appID:     appID,
-		taints:    taints,
-		executors: opts.Executors,
-		active:    make(map[string]*activeTask),
-		completed: newAssignmentLedger(defaultAssignmentLedgerLimit),
-		heartbeat: opts.HeartbeatInterval,
-		runCtx:    runCtx,
-		cancelRun: cancelRun,
-		stopCh:    make(chan struct{}),
-		llmProxy:  llmProxy,
+		opts:          opts,
+		processID:     processID,
+		appID:         appID,
+		taints:        taints,
+		executors:     opts.Executors,
+		active:        make(map[string]*activeTask),
+		completed:     newAssignmentLedger(defaultAssignmentLedgerLimit),
+		pauseHandoffs: newPauseHandoffLedger(defaultPauseHandoffLedgerLimit),
+		heartbeat:     opts.HeartbeatInterval,
+		runCtx:        runCtx,
+		cancelRun:     cancelRun,
+		stopCh:        make(chan struct{}),
+		llmProxy:      llmProxy,
 	}, nil
 }
 
@@ -258,6 +260,7 @@ func (w *TaskWorker) selfFence(ctx context.Context, authoritativeTaints []string
 	oldID := w.processID
 	w.fenceActiveLocked()
 	w.completed.reset()
+	w.pauseHandoffs.reset()
 	w.processID = uuid.NewString()
 	newID := w.processID
 	if known {

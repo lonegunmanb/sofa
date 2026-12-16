@@ -35,6 +35,7 @@ func BindLease(st *State, req *tasktypes.BindLeaseReq, now time.Time) (BindVerdi
 	rec.LeaseKey = req.LeaseKey
 	rec.Status = model.TaskStatusLaunching
 	rec.RequeueAfterRelease = false
+	rec.WaitForHumanAfterRelease = false
 	rec.UpdatedAt = now.UTC()
 	return BindAccepted, &tasktypes.BindLeaseResp{Accepted: true, Attempt: expected}
 }
@@ -82,6 +83,7 @@ func WorkerDead(st *State, req *tasktypes.WorkerDeadReq, now time.Time) (WorkerD
 	rec.Status = model.TaskStatusPausing
 	rec.Attempt++
 	rec.RequeueAfterRelease = true
+	rec.WaitForHumanAfterRelease = false
 	rec.UpdatedAt = now.UTC()
 	return WorkerDeadRequeued, &tasktypes.WorkerDeadResp{Accepted: true, Requeued: true, Reason: req.Reason}
 }

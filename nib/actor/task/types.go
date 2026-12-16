@@ -194,6 +194,25 @@ type PauseTaskResp struct {
 	Reason   string           `json:"reason,omitempty"`
 }
 
+// WaitForHumanReq parks an actively executing attempt for a human decision.
+// The transition is fenced by the exact active (Generation, Attempt, LeaseID)
+// triple so a stale worker can never overwrite a newer attempt.
+type WaitForHumanReq struct {
+	TaskID     string    `json:"task_id"`
+	Generation uint64    `json:"generation"`
+	Attempt    uint64    `json:"attempt"`
+	LeaseID    string    `json:"lease_id"`
+	Reason     string    `json:"reason,omitempty"`
+	ParkedAt   time.Time `json:"parked_at"`
+}
+
+// WaitForHumanResp reports the human-wait handoff verdict.
+type WaitForHumanResp struct {
+	Accepted bool             `json:"accepted"`
+	Status   model.TaskStatus `json:"status"`
+	Reason   string           `json:"reason,omitempty"`
+}
+
 // CancelTaskReq cancels an active task, or intercepts a not-yet-submitted one.
 type CancelTaskReq struct {
 	TaskID         string `json:"task_id"`

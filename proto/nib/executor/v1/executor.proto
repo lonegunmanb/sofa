@@ -54,6 +54,21 @@ service RuntimeService {
   // AnswerDecision relays one human decision answer through the host.
   rpc AnswerDecision(AnswerDecisionRequest) returns (AnswerDecisionResponse);
 
+  // DrainDecisions returns any pending runtime decisions/interjections for the
+  // executing session. The executor drains this between turns so messages that
+  // arrive after setup reach the next session prompt.
+  rpc DrainDecisions(DrainDecisionsRequest) returns (DrainDecisionsResponse);
+
+  // RegisterSession publishes a live Work/QC harness session record through the
+  // host so Sidecar Ask can discover and natively fork it from outside the
+  // executing plugin.
+  rpc RegisterSession(RegisterSessionRequest) returns (RegisterSessionResponse);
+
+  // PrepareHostHelper asks the host runtime to invoke an operator-configured
+  // helper for an authorized logical SecretRef. The request is opaque to nib,
+  // and only non-secret helper configuration crosses this gRPC boundary.
+  rpc PrepareHostHelper(PrepareHostHelperRequest) returns (PrepareHostHelperResponse);
+
   // WatchPause streams a pause notification when the host requests a
   // cooperative pause for this execution.
   rpc WatchPause(WatchPauseRequest) returns (stream PauseEvent);
@@ -174,6 +189,23 @@ message SessionCapability {
   string endpoint = 2;
 }
 
+message SessionRecord {
+  string role = 1;
+  string session_id = 2;
+  bool supports_session_fork = 3;
+  string harness_name = 4;
+  bytes record_json = 5;
+}
+
+message RegisterSessionRequest {
+  SessionRecord session = 1;
+}
+
+message RegisterSessionResponse {
+  bool accepted = 1;
+  string reason = 2;
+}
+
 message RuntimeCapabilities {
   SandboxCapability sandboxes = 1;
   LLMProxyCapability llm_proxy = 2;
@@ -183,6 +215,7 @@ message RuntimeCapabilities {
   bool events = 6;
   bool decisions = 7;
   bool pause = 8;
+  bool host_helper = 9;
 }
 
 message DescribeRuntimeResponse {
@@ -250,6 +283,19 @@ message AnswerDecisionRequest {
 
 message AnswerDecisionResponse {}
 
+message Decision {
+  string id = 1;
+  string prompt = 2;
+  bytes answer_json = 3;
+  string target = 4;
+}
+
+message DrainDecisionsRequest {}
+
+message DrainDecisionsResponse {
+  repeated Decision decisions = 1;
+}
+
 message WatchPauseRequest {
   string task_id = 1;
   string lease_id = 2;
@@ -258,4 +304,15 @@ message WatchPauseRequest {
 message PauseEvent {
   bool paused = 1;
   string reason = 2;
+}
+
+message PrepareHostHelperRequest {
+  string helper = 1;
+  string secret_name = 2;
+  string secret_scope = 3;
+  map<string, string> parameters = 4;
+}
+
+message PrepareHostHelperResponse {
+  repeated string env = 1;
 }

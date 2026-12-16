@@ -49,6 +49,7 @@ type helperPayload struct {
 	ArtifactData    string              `json:"artifact_data"`
 	DecisionID      string              `json:"decision_id"`
 	DecisionAnswer  string              `json:"decision_answer"`
+	SessionID       string              `json:"session_id"`
 	ArtifactRefs    []model.ArtifactRef `json:"artifact_refs"`
 }
 
@@ -442,12 +443,24 @@ func runHelperReverse(
 			return status.Errorf(codes.Internal, "emit env event: %v", err)
 		}
 	}
+	if capabilities.GetSessions().GetAvailable() && payload.SessionID != "" {
+		if _, err := execution.rtClient.RegisterSession(ctx, &nibexecutorv1.RegisterSessionRequest{
+			Session: &nibexecutorv1.SessionRecord{
+				Role:                "work",
+				SessionId:           payload.SessionID,
+				SupportsSessionFork: true,
+				HarnessName:         "helper",
+			},
+		}); err != nil {
+			return status.Errorf(codes.Internal, "register session: %v", err)
+		}
+	}
 	if capabilities.GetArtifacts() {
 		if err := helperArtifactRoundTrip(ctx, execution.rtClient, payload); err != nil {
 			return status.Errorf(codes.Internal, "artifact roundtrip: %v", err)
 		}
 	}
-	if capabilities.GetDecisions() {
+	if capabilities.GetDecisions() && payload.DecisionID != "" {
 		if _, err := execution.rtClient.AnswerDecision(ctx, &nibexecutorv1.AnswerDecisionRequest{
 			Id:         payload.DecisionID,
 			Prompt:     "helper decision",

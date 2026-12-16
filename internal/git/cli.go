@@ -21,15 +21,17 @@ import (
 type CLIAdapterOptions struct {
 	GitBin      string
 	LookupEnv   func(string) (string, bool)
+	PrepareAuth func(ctx context.Context, repoURL string, auth AuthConfig) ([]string, error)
 	Ledger      *Ledger
 	RemoteRetry RemoteRetryOptions
 }
 
 // CLIAdapter implements Adapter by invoking the host git CLI without persisting credentials.
 type CLIAdapter struct {
-	GitBin    string
-	LookupEnv func(string) (string, bool)
-	Ledger    *Ledger
+	GitBin      string
+	LookupEnv   func(string) (string, bool)
+	PrepareAuth func(ctx context.Context, repoURL string, auth AuthConfig) ([]string, error)
+	Ledger      *Ledger
 	// remoteRetry bounds retries for remote-network operations (ls-remote, fetch, push).
 	remoteRetry RemoteRetryOptions
 	// runGitHook is a package-internal test seam: when set it observes/replaces every git
@@ -50,6 +52,7 @@ func NewCLIAdapter(opts CLIAdapterOptions) *CLIAdapter {
 	return &CLIAdapter{
 		GitBin:      gitBin,
 		LookupEnv:   lookup,
+		PrepareAuth: opts.PrepareAuth,
 		Ledger:      opts.Ledger,
 		remoteRetry: opts.RemoteRetry,
 	}
@@ -69,6 +72,30 @@ func (a *CLIAdapter) lookupEnvFunc() func(string) (string, bool) {
 		return a.LookupEnv
 	}
 	return os.LookupEnv
+}
+
+func (a *CLIAdapter) buildAuthEnvCtx(ctx context.Context, repoURL string, auth AuthConfig) ([]string, []string, func(), error) {
+	noop := func() {}
+	if auth.TokenRef != nil && auth.SSHKeyRef != nil {
+		return nil, nil, noop, errors.New("token_ref and ssh_key_ref are mutually exclusive")
+	}
+	if a != nil && a.PrepareAuth != nil && (auth.TokenRef != nil || auth.SSHKeyRef != nil) {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		helperEnv, err := a.PrepareAuth(ctx, repoURL, auth)
+		if err != nil {
+			return nil, nil, noop, err
+		}
+		if len(helperEnv) == 0 {
+			return nil, nil, noop, errors.New("git authentication runtime returned no helper configuration")
+		}
+		env := sanitizedGitBaseEnv(os.Environ())
+		env = append(env, "GIT_TERMINAL_PROMPT=0")
+		env = append(env, helperEnv...)
+		return env, nil, noop, nil
+	}
+	return a.buildAuthEnv(auth)
 }
 
 func (a *CLIAdapter) buildAuthEnv(auth AuthConfig) ([]string, []string, func(), error) {
@@ -404,7 +431,7 @@ func (a *CLIAdapter) ResolveBranchSHA(ctx context.Context, repoURL, branch strin
 	if err != nil {
 		return "", err
 	}
-	env, secrets, cleanup, err := a.buildAuthEnv(auth)
+	env, secrets, cleanup, err := a.buildAuthEnvCtx(ctx, cleanURL, auth)
 	if err != nil {
 		return "", err
 	}
@@ -438,7 +465,7 @@ func (a *CLIAdapter) PrepareWorkspace(ctx context.Context, repoURL, fetchBranch,
 		return errors.New("destination workspace directory is required")
 	}
 
-	env, secrets, cleanup, err := a.buildAuthEnv(auth)
+	env, secrets, cleanup, err := a.buildAuthEnvCtx(ctx, cleanURL, auth)
 	if err != nil {
 		return err
 	}
@@ -1022,7 +1049,7 @@ func (a *CLIAdapter) CommitAllAndPush(ctx context.Context, workspaceDir, repoURL
 		}
 	}
 
-	env, secrets, cleanup, err := a.buildAuthEnv(auth)
+	env, secrets, cleanup, err := a.buildAuthEnvCtx(ctx, cleanURL, auth)
 	if err != nil {
 		return "", false, err
 	}
@@ -1093,7 +1120,7 @@ func (a *CLIAdapter) PushCommit(ctx context.Context, workspaceDir, repoURL, remo
 		}
 	}
 
-	env, secrets, cleanup, err := a.buildAuthEnv(auth)
+	env, secrets, cleanup, err := a.buildAuthEnvCtx(ctx, cleanURL, auth)
 	if err != nil {
 		return err
 	}
@@ -1163,7 +1190,7 @@ func (a *CLIAdapter) AnchorBranchesAtCommits(ctx context.Context, repoURL string
 		}
 	}
 
-	env, secrets, cleanup, err := a.buildAuthEnv(auth)
+	env, secrets, cleanup, err := a.buildAuthEnvCtx(ctx, cleanURL, auth)
 	if err != nil {
 		return err
 	}
@@ -1360,7 +1387,7 @@ func (a *CLIAdapter) BranchContainsSHA(ctx context.Context, repoURL, remoteBranc
 		return "", false, fmt.Errorf("%w: %q", ErrInvalidBaseSHA, targetSHA)
 	}
 
-	env, secrets, cleanup, err := a.buildAuthEnv(auth)
+	env, secrets, cleanup, err := a.buildAuthEnvCtx(ctx, cleanURL, auth)
 	if err != nil {
 		return "", false, err
 	}
@@ -1440,7 +1467,7 @@ func (a *CLIAdapter) SquashCommitsSinceBase(
 	if !IsValidCommitSHA(headSHA) {
 		return "", false, fmt.Errorf("%w: commit_sha %q", ErrInvalidBaseSHA, headSHA)
 	}
-	env, secrets, cleanup, err := a.buildAuthEnv(AuthConfig{})
+	env, secrets, cleanup, err := a.buildAuthEnvCtx(ctx, "", AuthConfig{})
 	if err != nil {
 		return "", false, err
 	}
@@ -1522,7 +1549,7 @@ func (a *CLIAdapter) DeleteRemoteBranch(ctx context.Context, repoURL, remoteBran
 		}
 	}
 
-	env, secrets, cleanup, err := a.buildAuthEnv(auth)
+	env, secrets, cleanup, err := a.buildAuthEnvCtx(ctx, cleanURL, auth)
 	if err != nil {
 		return err
 	}
@@ -1593,7 +1620,7 @@ func (a *CLIAdapter) integrateCandidate(ctx context.Context, repoURL, targetBran
 		return RebaseOutcome{}, fmt.Errorf("unsupported merge strategy %q", strategy)
 	}
 
-	env, secrets, cleanup, err := a.buildAuthEnv(auth)
+	env, secrets, cleanup, err := a.buildAuthEnvCtx(ctx, cleanURL, auth)
 	if err != nil {
 		return RebaseOutcome{}, err
 	}

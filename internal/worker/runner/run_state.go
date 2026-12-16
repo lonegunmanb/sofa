@@ -569,6 +569,14 @@ func (r *WorkerRunner) recoverRunCheckpoint(ctx context.Context, req NodeExecuti
 				recRes.Record.Seq, st.directive.CheckpointSeq)
 		}
 	}
+	if req.RequiredCheckpointSeq > 0 {
+		if recErr != nil {
+			return fmt.Errorf("worker runner: assigned checkpoint %d is not restorable: %w", req.RequiredCheckpointSeq, recErr)
+		}
+		if recRes.Record.Seq != req.RequiredCheckpointSeq {
+			return fmt.Errorf("worker runner: assigned checkpoint %d restored as sequence %d", req.RequiredCheckpointSeq, recRes.Record.Seq)
+		}
+	}
 	switch {
 	case recErr == nil:
 		st.restoredCheckpointSeq = recRes.Record.Seq

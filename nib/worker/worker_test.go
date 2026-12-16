@@ -62,8 +62,11 @@ type fakeTasks struct {
 	mu           sync.Mutex
 	checkpoints  []*task.CheckpointReq
 	completes    []*task.CompleteTaskReq
+	waits        []*task.WaitForHumanReq
 	binds        []*task.BindLeaseReq
+	decisions    []*task.SubmitDecisionReq
 	checkpointFn func(*task.CheckpointReq) (*task.CheckpointResp, error)
+	waitFn       func(context.Context, *task.WaitForHumanReq) (*task.WaitForHumanResp, error)
 }
 
 func (f *fakeTasks) BindLease(_ context.Context, req *task.BindLeaseReq) (*task.BindLeaseResp, error) {
@@ -91,6 +94,24 @@ func (f *fakeTasks) CompleteTask(_ context.Context, req *task.CompleteTaskReq) (
 	return &task.CompleteTaskResp{Accepted: true, Terminal: true}, nil
 }
 
+func (f *fakeTasks) WaitForHuman(ctx context.Context, req *task.WaitForHumanReq) (*task.WaitForHumanResp, error) {
+	f.mu.Lock()
+	f.waits = append(f.waits, req)
+	hook := f.waitFn
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, req)
+	}
+	return &task.WaitForHumanResp{Accepted: true, Status: model.TaskStatusWaitingHuman}, nil
+}
+
+func (f *fakeTasks) SubmitDecision(_ context.Context, req *task.SubmitDecisionReq) (*task.SubmitDecisionResp, error) {
+	f.mu.Lock()
+	f.decisions = append(f.decisions, req)
+	f.mu.Unlock()
+	return &task.SubmitDecisionResp{Accepted: true}, nil
+}
+
 func (f *fakeTasks) GetTask(context.Context, *task.GetTaskReq) (*task.GetTaskResp, error) {
 	return &task.GetTaskResp{Found: true}, nil
 }
@@ -99,6 +120,12 @@ func (f *fakeTasks) completeCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.completes)
+}
+
+func (f *fakeTasks) waitCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.waits)
 }
 
 type testExec func(ctx context.Context, task executor.AssignedTask, rt executor.Runtime) (executor.Outcome, error)
@@ -155,6 +182,47 @@ func startTaskRequest(pid, taskID, leaseID string) StartTaskReq {
 		TaskID: taskID, Generation: 1, Attempt: 1, LeaseID: leaseID, LeaseKey: "claim-" + leaseID,
 		ProcessID: pid, Spec: model.TaskSpec{TaskID: taskID, Executor: "test.exec", Generation: 1},
 	}
+}
+
+func TestWorkerExposesLiveSessionRegistryWhileExecuting(t *testing.T) {
+	registered := make(chan struct{})
+	release := make(chan struct{})
+	exec := testExec(func(ctx context.Context, _ executor.AssignedTask, rt executor.Runtime) (executor.Outcome, error) {
+		registrar, ok := rt.Sessions().(executor.SessionRegistrar)
+		if !ok {
+			return executor.Outcome{Status: model.TaskStatusFailed}, errors.New("runtime does not expose a session registrar")
+		}
+		if err := registrar.RegisterSession(ctx, executor.SessionRegistration{
+			Role: "work", SessionID: "real-work-session", SupportsSessionFork: true, HarnessName: "codex",
+		}); err != nil {
+			return executor.Outcome{Status: model.TaskStatusFailed}, err
+		}
+		close(registered)
+		select {
+		case <-release:
+			return executor.Outcome{Status: model.TaskStatusSucceeded}, nil
+		case <-ctx.Done():
+			return executor.Outcome{Status: model.TaskStatusCanceled}, ctx.Err()
+		}
+	})
+	w := newTestWorker(t, &fakeRegistry{}, &fakeTasks{}, exec)
+	defer w.Stop()
+	rec := postJSON(t, w.Handler(), "/start_task", startTaskRequest("proc-1", "task-live", "lease-live"))
+	require.Equal(t, http.StatusOK, rec.Code)
+	select {
+	case <-registered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("executor did not register its live session")
+	}
+
+	sessions := w.SessionsForTask("task-live")
+	require.NotNil(t, sessions, "the host must be able to resolve the task's live session registry")
+	record, err := sessions.Resolve("work")
+	require.NoError(t, err)
+	assert.Equal(t, "real-work-session", record.SessionID)
+	assert.Equal(t, "codex", record.HarnessName)
+	assert.True(t, record.SupportsSessionFork)
+	close(release)
 }
 
 func TestWorkerRegistersOnlyRealBuiltinExecutorsAndAdoptsHeartbeatInterval(t *testing.T) {
@@ -232,7 +300,10 @@ func TestControlEndpointsValidateProcessIDCapacityDedupeAndPause(t *testing.T) {
 	exec := testExec(func(ctx context.Context, _ executor.AssignedTask, rt executor.Runtime) (executor.Outcome, error) {
 		close(pauseStarted)
 		<-rt.PauseRequested()
-		return executor.Outcome{Status: model.TaskStatusSucceeded}, nil
+		if _, err := rt.Checkpoints().Save(ctx, executor.Checkpoint{OutcomeDigest: "pause-ack"}); err != nil {
+			return executor.Outcome{}, err
+		}
+		return executor.Outcome{Status: model.TaskStatusCanceled}, nil
 	})
 	w := newTestWorker(t, &fakeRegistry{}, tasks, exec)
 	h := w.Handler()
@@ -436,6 +507,284 @@ func TestWorkerCompletesOnlyTerminalOutcomes(t *testing.T) {
 	tasks.mu.Lock()
 	assert.Equal(t, model.TaskStatusFailed, tasks.completes[0].Status)
 	tasks.mu.Unlock()
+}
+
+func TestWorkerWaitingHumanParksThroughHumanWaitWithoutCompleting(t *testing.T) {
+	tasks := &fakeTasks{}
+	exec := testExec(func(context.Context, executor.AssignedTask, executor.Runtime) (executor.Outcome, error) {
+		return executor.Outcome{Status: model.TaskStatusWaitingHuman}, nil
+	})
+	w := newTestWorker(t, &fakeRegistry{}, tasks, exec)
+	rec := postJSON(t, w.Handler(), "/start_task", startTaskRequest("proc-1", "task-wait", "lease-wait"))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Eventually(t, func() bool { return tasks.waitCount() == 1 }, time.Second, 10*time.Millisecond)
+	assert.Zero(t, tasks.completeCount(), "a human handoff must never be settled as a terminal receipt")
+	tasks.mu.Lock()
+	defer tasks.mu.Unlock()
+	assert.Equal(t, "task-wait", tasks.waits[0].TaskID)
+	assert.Equal(t, uint64(1), tasks.waits[0].Generation)
+	assert.Equal(t, uint64(1), tasks.waits[0].Attempt)
+	assert.Equal(t, "lease-wait", tasks.waits[0].LeaseID)
+}
+
+func TestWorkerPauseEndpointWaitsForCheckpointBeforeReturning(t *testing.T) {
+	tasks := &fakeTasks{}
+	pauseRequestBody, err := json.Marshal(ControlTaskReq{
+		TaskID: "task-coop", Generation: 1, Attempt: 1, LeaseID: "lease-coop", ProcessID: "proc-1",
+	})
+	require.NoError(t, err)
+	pauseSeen := make(chan struct{})
+	checkpointSaved := make(chan struct{})
+	finish := make(chan struct{})
+	exec := testExec(func(ctx context.Context, _ executor.AssignedTask, rt executor.Runtime) (executor.Outcome, error) {
+		close(pauseSeen)
+		select {
+		case <-rt.PauseRequested():
+		case <-ctx.Done():
+			return executor.Outcome{Status: model.TaskStatusCanceled}, ctx.Err()
+		}
+		if _, saveErr := rt.Checkpoints().Save(ctx, executor.Checkpoint{Data: []byte(`{"pause":true}`)}); saveErr != nil {
+			return executor.Outcome{}, saveErr
+		}
+		close(checkpointSaved)
+		select {
+		case <-finish:
+		case <-ctx.Done():
+			return executor.Outcome{Status: model.TaskStatusCanceled}, ctx.Err()
+		}
+		return executor.Outcome{Status: model.TaskStatusCanceled}, nil
+	})
+	w := newTestWorker(t, &fakeRegistry{}, tasks, exec)
+	store, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+	w.opts.BlobStore = store
+	h := w.Handler()
+	rec := postJSON(t, h, "/start_task", startTaskRequest("proc-1", "task-coop", "lease-coop"))
+	require.Equal(t, http.StatusOK, rec.Code)
+	<-pauseSeen
+
+	sendPause := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/pause_task", bytes.NewReader(pauseRequestBody))
+		recorder := httptest.NewRecorder()
+		h.ServeHTTP(recorder, req)
+		return recorder
+	}
+	pauseDone := make(chan *httptest.ResponseRecorder, 2)
+	go func() { pauseDone <- sendPause() }()
+	<-checkpointSaved
+	go func() { pauseDone <- sendPause() }()
+	select {
+	case <-pauseDone:
+		t.Fatal("pause endpoint returned before the executing task finished its checkpoint")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(finish)
+	for i := 0; i < 2; i++ {
+		select {
+		case resp := <-pauseDone:
+			require.Equal(t, http.StatusOK, resp.Code)
+		case <-time.After(2 * time.Second):
+			t.Fatal("pause endpoint did not return after execution completed")
+		}
+	}
+	require.Eventually(t, func() bool { return w.ActiveTasks() == 0 }, time.Second, 10*time.Millisecond)
+	assert.Zero(t, tasks.completeCount(), "a cooperatively paused task must not be completed as a running task")
+	tasks.mu.Lock()
+	require.Len(t, tasks.checkpoints, 1)
+	assert.Equal(t, "lease-coop", tasks.checkpoints[0].LeaseID)
+	assert.Equal(t, uint64(1), tasks.checkpoints[0].CheckpointSeq)
+	tasks.mu.Unlock()
+}
+
+func TestWorkerPauseEndpointReportsTimeoutWithoutReleasingTask(t *testing.T) {
+	tasks := &fakeTasks{}
+	pauseSeen := make(chan struct{})
+	finish := make(chan struct{})
+	exec := testExec(func(ctx context.Context, _ executor.AssignedTask, rt executor.Runtime) (executor.Outcome, error) {
+		select {
+		case <-rt.PauseRequested():
+			close(pauseSeen)
+		case <-ctx.Done():
+			return executor.Outcome{Status: model.TaskStatusCanceled}, ctx.Err()
+		}
+		select {
+		case <-finish:
+		case <-ctx.Done():
+			return executor.Outcome{Status: model.TaskStatusCanceled}, ctx.Err()
+		}
+		return executor.Outcome{Status: model.TaskStatusCanceled}, nil
+	})
+	w := newTestWorker(t, &fakeRegistry{}, tasks, exec)
+	h := w.Handler()
+	rec := postJSON(t, h, "/start_task", startTaskRequest("proc-1", "task-timeout", "lease-timeout"))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	body, err := json.Marshal(ControlTaskReq{
+		TaskID: "task-timeout", Generation: 1, Attempt: 1, LeaseID: "lease-timeout", ProcessID: "proc-1",
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodPost, "/pause_task", bytes.NewReader(body)).WithContext(ctx)
+	pauseRec := httptest.NewRecorder()
+	h.ServeHTTP(pauseRec, req)
+
+	require.Equal(t, http.StatusGatewayTimeout, pauseRec.Code, pauseRec.Body.String())
+	var pauseResp ControlTaskResp
+	require.NoError(t, json.Unmarshal(pauseRec.Body.Bytes(), &pauseResp))
+	assert.False(t, pauseResp.Accepted)
+	assert.True(t, pauseResp.Found)
+	<-pauseSeen
+	assert.Equal(t, 1, w.ActiveTasks(), "timed-out pause must leave the active task in place")
+	assert.Zero(t, tasks.completeCount())
+
+	close(finish)
+	require.Eventually(t, func() bool { return w.ActiveTasks() == 0 }, time.Second, 10*time.Millisecond)
+	assert.Zero(t, tasks.completeCount(), "a cooperatively paused task must not settle")
+}
+
+func TestWorkerPauseCheckpointFailureIsRetainedAndNotAcknowledged(t *testing.T) {
+	tasks := &fakeTasks{}
+	tasks.checkpointFn = func(*task.CheckpointReq) (*task.CheckpointResp, error) {
+		return nil, context.DeadlineExceeded
+	}
+	exec := testExec(func(ctx context.Context, _ executor.AssignedTask, rt executor.Runtime) (executor.Outcome, error) {
+		select {
+		case <-rt.PauseRequested():
+		case <-ctx.Done():
+			return executor.Outcome{Status: model.TaskStatusCanceled}, ctx.Err()
+		}
+		_, saveErr := rt.Checkpoints().Save(ctx, executor.Checkpoint{Data: []byte(`{"pause":true}`)})
+		return executor.Outcome{Status: model.TaskStatusFailed}, saveErr
+	})
+	w := newTestWorker(t, &fakeRegistry{}, tasks, exec)
+	store, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+	w.opts.BlobStore = store
+	h := w.Handler()
+	rec := postJSON(t, h, "/start_task", startTaskRequest("proc-1", "task-pause-fail", "lease-pause-fail"))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	pauseBody := ControlTaskReq{
+		TaskID: "task-pause-fail", Generation: 1, Attempt: 1,
+		LeaseID: "lease-pause-fail", ProcessID: "proc-1",
+	}
+	first := postJSON(t, h, "/pause_task", pauseBody)
+	require.Equal(t, http.StatusGatewayTimeout, first.Code, first.Body.String())
+	var firstResp ControlTaskResp
+	require.NoError(t, json.Unmarshal(first.Body.Bytes(), &firstResp))
+	assert.False(t, firstResp.Accepted)
+	assert.True(t, firstResp.Found)
+
+	require.Eventually(t, func() bool { return w.ActiveTasks() == 0 }, time.Second, 10*time.Millisecond)
+	retry := postJSON(t, h, "/pause_task", pauseBody)
+	require.Equal(t, http.StatusGatewayTimeout, retry.Code, retry.Body.String())
+	var retryResp ControlTaskResp
+	require.NoError(t, json.Unmarshal(retry.Body.Bytes(), &retryResp))
+	assert.False(t, retryResp.Accepted, "a failed checkpoint handoff must stay rejected across retries")
+	assert.True(t, retryResp.Found)
+
+	withoutAttempt := pauseBody
+	withoutAttempt.Attempt = 0
+	retryNoAttempt := postJSON(t, h, "/pause_task", withoutAttempt)
+	require.Equal(t, http.StatusGatewayTimeout, retryNoAttempt.Code, retryNoAttempt.Body.String())
+	var noAttemptResp ControlTaskResp
+	require.NoError(t, json.Unmarshal(retryNoAttempt.Body.Bytes(), &noAttemptResp))
+	assert.False(t, noAttemptResp.Accepted)
+	assert.True(t, noAttemptResp.Found)
+
+	withoutLease := pauseBody
+	withoutLease.LeaseID = ""
+	retryNoLease := postJSON(t, h, "/pause_task", withoutLease)
+	require.Equal(t, http.StatusGatewayTimeout, retryNoLease.Code, retryNoLease.Body.String())
+	var noLeaseResp ControlTaskResp
+	require.NoError(t, json.Unmarshal(retryNoLease.Body.Bytes(), &noLeaseResp))
+	assert.False(t, noLeaseResp.Accepted)
+	assert.True(t, noLeaseResp.Found)
+
+	assert.Zero(t, tasks.completeCount())
+	tasks.mu.Lock()
+	assert.Len(t, tasks.checkpoints, 1)
+	tasks.mu.Unlock()
+}
+
+func TestPauseHandoffLedgerMatchesExactFenceAndRemovesStaleResult(t *testing.T) {
+	ledger := newPauseHandoffLedger(2)
+	key := pauseHandoffKey{
+		processID: "proc-1", leaseID: "lease-1", taskID: "task-1", generation: 1, attempt: 1,
+	}
+	ledger.record(key, pauseHandoffResult{status: http.StatusGatewayTimeout, reason: "denied"})
+
+	result, ok := ledger.lookup(key)
+	require.True(t, ok)
+	assert.Equal(t, http.StatusGatewayTimeout, result.status)
+
+	withoutAttempt := key
+	withoutAttempt.attempt = 0
+	_, ok = ledger.lookup(withoutAttempt)
+	assert.True(t, ok, "lease-scoped retry without attempt must retain the handoff result")
+
+	withoutLease := key
+	withoutLease.leaseID = ""
+	_, ok = ledger.lookup(withoutLease)
+	assert.True(t, ok, "attempt-scoped retry without lease must retain the handoff result")
+
+	otherLease := key
+	otherLease.leaseID = "lease-2"
+	_, ok = ledger.lookup(otherLease)
+	assert.False(t, ok, "a different lease must not inherit another assignment's result")
+
+	otherAttempt := key
+	otherAttempt.attempt = 2
+	_, ok = ledger.lookup(otherAttempt)
+	assert.False(t, ok, "a different attempt must not inherit another assignment's result")
+
+	ledger.remove(key)
+	_, ok = ledger.lookup(key)
+	assert.False(t, ok)
+}
+
+func TestWorkerPauseWithoutCheckpointIsNotAcknowledged(t *testing.T) {
+	tasks := &fakeTasks{}
+	exec := testExec(func(ctx context.Context, _ executor.AssignedTask, rt executor.Runtime) (executor.Outcome, error) {
+		select {
+		case <-rt.PauseRequested():
+		case <-ctx.Done():
+			return executor.Outcome{Status: model.TaskStatusCanceled}, ctx.Err()
+		}
+		return executor.Outcome{Status: model.TaskStatusCanceled}, nil
+	})
+	w := newTestWorker(t, &fakeRegistry{}, tasks, exec)
+	h := w.Handler()
+	rec := postJSON(t, h, "/start_task", startTaskRequest("proc-1", "task-pause-none", "lease-pause-none"))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	pauseBody := ControlTaskReq{
+		TaskID: "task-pause-none", Generation: 1, Attempt: 1,
+		LeaseID: "lease-pause-none", ProcessID: "proc-1",
+	}
+	first := postJSON(t, h, "/pause_task", pauseBody)
+	require.Equal(t, http.StatusBadGateway, first.Code, first.Body.String())
+	var firstResp ControlTaskResp
+	require.NoError(t, json.Unmarshal(first.Body.Bytes(), &firstResp))
+	assert.False(t, firstResp.Accepted)
+	assert.True(t, firstResp.Found)
+
+	require.Eventually(t, func() bool { return w.ActiveTasks() == 0 }, time.Second, 10*time.Millisecond)
+	retry := postJSON(t, h, "/pause_task", pauseBody)
+	require.Equal(t, http.StatusBadGateway, retry.Code, retry.Body.String())
+	var retryResp ControlTaskResp
+	require.NoError(t, json.Unmarshal(retry.Body.Bytes(), &retryResp))
+	assert.False(t, retryResp.Accepted)
+	assert.True(t, retryResp.Found)
+	assert.Zero(t, tasks.completeCount())
+
+	w.mu.Lock()
+	recorded := w.completed.matches(w.processID, "lease-pause-none", attemptIdentity{
+		taskID: "task-pause-none", generation: 1, attempt: 1,
+	})
+	w.mu.Unlock()
+	assert.False(t, recorded, "an unconfirmed pause handoff must stay recoverable")
 }
 
 func TestWorkerMuxWithAppTokenRequiresDaprToken(t *testing.T) {

@@ -75,6 +75,30 @@ type CheckpointStore interface {
 	Save(ctx context.Context, checkpoint Checkpoint) (uint64, error)
 }
 
+// HostHelperRequest asks a trusted host runtime to invoke an operator-configured
+// helper for one authorized logical SecretRef. The helper name and parameters
+// are opaque to nib; raw secret values never cross the executor boundary.
+type HostHelperRequest struct {
+	Helper      string            `json:"helper"`
+	SecretName  string            `json:"secret_name"`
+	SecretScope string            `json:"secret_scope"`
+	Parameters  map[string]string `json:"parameters,omitempty"`
+}
+
+// HostHelperResult carries only non-secret host-helper configuration (for
+// example environment entries that point at a host-owned socket) to an
+// executor. Raw secret values are never returned.
+type HostHelperResult struct {
+	Env []string `json:"env,omitempty"`
+}
+
+// HostHelperRuntime is optionally implemented by a Runtime that mediates
+// operator-configured host helpers without exposing raw secret values to the
+// executor or sandbox.
+type HostHelperRuntime interface {
+	PrepareHostHelper(ctx context.Context, req HostHelperRequest) (HostHelperResult, error)
+}
+
 // Event is one opaque executor event emitted to the work-plane event stream.
 type Event struct {
 	Type      string          `json:"type"`
@@ -92,11 +116,18 @@ type Decision struct {
 	ID     string          `json:"id"`
 	Prompt string          `json:"prompt,omitempty"`
 	Answer json.RawMessage `json:"answer,omitempty"`
+	Target string          `json:"target,omitempty"`
 }
 
 // DecisionClient is the executor-facing decision boundary.
 type DecisionClient interface {
 	Answer(ctx context.Context, decision Decision) error
+}
+
+// DecisionDrainer is the optional capability that returns pending runtime
+// decisions or human interjections for injection into the next session turn.
+type DecisionDrainer interface {
+	DrainDecisions(ctx context.Context) ([]Decision, error)
 }
 
 // Runtime is the capability surface handed to a TaskExecutor for one assigned

@@ -140,6 +140,19 @@ func (l *TaskLogic) ResumeTask(_ TaskCtrl, dom TaskDomain, req *tasktypes.Resume
 	}
 }
 
+// WaitForHuman parks an active attempt for a human decision.
+func (l *TaskLogic) WaitForHuman(_ TaskCtrl, dom TaskDomain, req *tasktypes.WaitForHumanReq) (TaskDomain, WaitHumanOutcome, *tasktypes.WaitForHumanResp, error) {
+	verdict, resp := taskdomain.WaitForHuman(&dom, req, l.clock())
+	switch verdict {
+	case taskdomain.WaitHumanAccepted:
+		return dom, WaitHumanAccepted, resp, nil
+	case taskdomain.WaitHumanDuplicate:
+		return dom, WaitHumanDuplicate, resp, nil
+	default:
+		return dom, WaitHumanRejected, resp, nil
+	}
+}
+
 // PauseTask converges the task to zero leases.
 func (l *TaskLogic) PauseTask(_ TaskCtrl, dom TaskDomain, req *tasktypes.PauseTaskReq) (TaskDomain, PauseOutcome, *tasktypes.PauseTaskResp, error) {
 	verdict, resp := taskdomain.Pause(&dom, req, l.clock())
@@ -190,6 +203,10 @@ func (l *TaskLogic) ConfirmRelease(_ TaskCtrl, dom TaskDomain, req *tasktypes.Co
 		return dom, TaskReleaseCleared, resp, nil
 	case taskdomain.ReleasePaused:
 		return dom, TaskReleasePaused, resp, nil
+	case taskdomain.ReleaseRequeued:
+		return dom, TaskReleaseRequeued, resp, nil
+	case taskdomain.ReleaseWaitingHuman:
+		return dom, TaskReleaseWaitingHuman, resp, nil
 	case taskdomain.ReleaseUnknown:
 		return dom, TaskReleaseUnknown, resp, nil
 	default:

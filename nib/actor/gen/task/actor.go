@@ -274,19 +274,28 @@ func (a *TaskActor) applyClosedRelease(ctx context.Context, work pendingReleaseW
 		LeaseID: work.release.LeaseID, LeaseKey: work.release.LeaseKey,
 		Closed: true, ConfirmedAt: now,
 	}, now)
-	if verdict != taskdomain.ReleaseCleared && verdict != taskdomain.ReleasePaused && verdict != taskdomain.ReleaseRequeued {
+	if verdict != taskdomain.ReleaseCleared && verdict != taskdomain.ReleasePaused &&
+		verdict != taskdomain.ReleaseRequeued && verdict != taskdomain.ReleaseWaitingHuman {
 		return
 	}
 	ctrl := cloneTaskCtrl(env.Control)
 	ctrl.PendingReleases = actorrt.SetRemove(ctrl.PendingReleases, "l1")
 	switch verdict {
+	case taskdomain.ReleaseWaitingHuman:
+		ctrl.RequeueAfterRelease = false
+		ctrl.WaitForHumanAfterRelease = false
+		if ctrl.Status == "PAUSING" {
+			ctrl.Status = "WAITING_HUMAN"
+		}
 	case taskdomain.ReleasePaused:
 		ctrl.RequeueAfterRelease = false
+		ctrl.WaitForHumanAfterRelease = false
 		if ctrl.Status == "PAUSING" {
 			ctrl.Status = "PAUSED"
 		}
 	case taskdomain.ReleaseRequeued:
 		ctrl.RequeueAfterRelease = false
+		ctrl.WaitForHumanAfterRelease = false
 		if ctrl.Status == "PAUSING" {
 			ctrl.Status = "QUEUED"
 		}
