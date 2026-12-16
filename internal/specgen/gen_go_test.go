@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/lonegunmanb/sofa/nib/specgen"
@@ -808,20 +809,35 @@ func TestMain(m *testing.M) {
 	}
 	generatedBinary = filepath.Join(dir, "harness")
 	code := m.Run()
+	cleanupDispatchHarness()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)
 }
 
+var (
+	ticketIROnce   sync.Once
+	ticketIRCached *specgen.ActorSpecIR
+	ticketIRErr    error
+)
+
 func ticketActorIR(t testing.TB) *specgen.ActorSpecIR {
 	t.Helper()
-	ir, issues, err := specgen.Check(filepath.Join("testdata", "ticketactor"))
-	if err != nil {
-		t.Fatalf("specgen.Check: %v", err)
+	ticketIROnce.Do(func() {
+		ir, issues, err := specgen.Check(filepath.Join("testdata", "ticketactor"))
+		if err != nil {
+			ticketIRErr = fmt.Errorf("specgen.Check: %w", err)
+			return
+		}
+		if len(issues) != 0 {
+			ticketIRErr = fmt.Errorf("fixture must be finding-free, got %v", issues)
+			return
+		}
+		ticketIRCached = ir
+	})
+	if ticketIRErr != nil {
+		t.Fatal(ticketIRErr)
 	}
-	if len(issues) != 0 {
-		t.Fatalf("fixture must be finding-free, got %v", issues)
-	}
-	return ir
+	return ticketIRCached
 }
 
 // buildGeneratedHarness writes the two generated files plus the hand-written

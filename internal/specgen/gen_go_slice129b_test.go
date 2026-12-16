@@ -1,10 +1,13 @@
 package specgen_test
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/lonegunmanb/sofa/nib/specgen"
@@ -356,68 +359,117 @@ func main() {
 }
 `
 
-// dispatchActorIR loads the slice-129b fixture through the real frontend.
-func dispatchActorIR(t testing.TB) *specgen.ActorSpecIR {
-	t.Helper()
-	ir, issues, err := specgen.Check(filepath.Join("testdata", "dispatchactor"))
-	if err != nil {
-		t.Fatalf("specgen.Check: %v", err)
+var (
+	dispatchIROnce    sync.Once
+	dispatchIRCached  *specgen.ActorSpecIR
+	dispatchIRErr     error
+	dispatchGenOnce   sync.Once
+	dispatchGenCached map[string][]byte
+	dispatchGenErr    error
+
+	dispatchHarnessOnce sync.Once
+	dispatchHarnessDir  string
+	dispatchHarnessBin  string
+	dispatchHarnessErr  error
+)
+
+func cleanupDispatchHarness() {
+	if dispatchHarnessDir != "" {
+		_ = os.RemoveAll(dispatchHarnessDir)
 	}
-	if len(issues) != 0 {
-		t.Fatalf("the dispatchactor fixture must be finding-free, got %v", issues)
-	}
-	return ir
+}
+
+func loadDispatchActorIR() (*specgen.ActorSpecIR, error) {
+	dispatchIROnce.Do(func() {
+		ir, issues, err := specgen.Check(filepath.Join("testdata", "dispatchactor"))
+		if err != nil {
+			dispatchIRErr = fmt.Errorf("specgen.Check: %w", err)
+			return
+		}
+		if len(issues) != 0 {
+			dispatchIRErr = fmt.Errorf("the dispatchactor fixture must be finding-free, got %v", issues)
+			return
+		}
+		dispatchIRCached = ir
+	})
+	return dispatchIRCached, dispatchIRErr
 }
 
 // dispatchGenerated renders the fixture once for the source assertions below.
 func dispatchGenerated(t testing.TB) map[string][]byte {
 	t.Helper()
-	files, err := specgen.GenerateGo(dispatchActorIR(t), specgen.GoGenOptions{Package: "dispatchactor"})
-	if err != nil {
-		t.Fatalf("GenerateGo: %v", err)
+	dispatchGenOnce.Do(func() {
+		ir, err := loadDispatchActorIR()
+		if err != nil {
+			dispatchGenErr = err
+			return
+		}
+		files, err := specgen.GenerateGo(ir, specgen.GoGenOptions{Package: "dispatchactor"})
+		if err != nil {
+			dispatchGenErr = fmt.Errorf("GenerateGo: %w", err)
+			return
+		}
+		dispatchGenCached = files
+	})
+	if dispatchGenErr != nil {
+		t.Fatal(dispatchGenErr)
 	}
-	return files
+	return dispatchGenCached
 }
 
-// buildDispatchHarness compiles the generated files plus the scenario driver, so
-// every runtime assertion runs against compiling Go source.
+// buildDispatchHarness compiles the generated files plus the scenario driver
+// once per test binary invocation, so every runtime assertion runs against
+// compiling Go source without rebuilding the same binary per scenario.
 func buildDispatchHarness(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("testdata", "_gen129b")
-	if err != nil {
-		t.Fatalf("temp dir: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	ir, issues, err := specgen.Check(filepath.Join("testdata", "dispatchactor"))
-	if err != nil {
-		t.Fatalf("specgen.Check: %v", err)
-	}
-	if len(issues) != 0 {
-		t.Fatalf("fixture findings: %v", issues)
-	}
-	files, err := specgen.GenerateGo(ir, specgen.GoGenOptions{Package: "main"})
-	if err != nil {
-		t.Fatalf("specgen.GenerateGo: %v", err)
-	}
-	for name, src := range files {
-		if err := os.WriteFile(filepath.Join(dir, name), src, 0o644); err != nil {
-			t.Fatalf("write %s: %v", name, err)
+	dispatchHarnessOnce.Do(func() {
+		ir, err := loadDispatchActorIR()
+		if err != nil {
+			dispatchHarnessErr = err
+			return
 		}
+		dir, err := os.MkdirTemp("testdata", "_gen129b")
+		if err != nil {
+			dispatchHarnessErr = fmt.Errorf("temp dir: %w", err)
+			return
+		}
+		dispatchHarnessDir = dir
+		files, err := specgen.GenerateGo(ir, specgen.GoGenOptions{Package: "main"})
+		if err != nil {
+			dispatchHarnessErr = fmt.Errorf("specgen.GenerateGo: %w", err)
+			return
+		}
+		for name, src := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), src, 0o644); err != nil {
+				dispatchHarnessErr = fmt.Errorf("write %s: %w", name, err)
+				return
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, "harness.go"), []byte(dispatchHarnessSource), 0o644); err != nil {
+			dispatchHarnessErr = fmt.Errorf("write harness: %w", err)
+			return
+		}
+		binName := "harness"
+		if runtime.GOOS == "windows" {
+			binName += ".exe"
+		}
+		args := []string{"build"}
+		if raceInstrumented {
+			args = append(args, "-race")
+		}
+		args = append(args, "-o", binName, ".")
+		cmd := exec.Command("go", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			dispatchHarnessErr = fmt.Errorf("generated dispatch harness does not compile: %w\n%s", err, out)
+			return
+		}
+		dispatchHarnessBin = filepath.Join(dir, binName)
+	})
+	if dispatchHarnessErr != nil {
+		t.Fatal(dispatchHarnessErr)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "harness.go"), []byte(dispatchHarnessSource), 0o644); err != nil {
-		t.Fatalf("write harness: %v", err)
-	}
-	args := []string{"build"}
-	if raceInstrumented {
-		args = append(args, "-race")
-	}
-	args = append(args, "-o", "harness", ".")
-	cmd := exec.Command("go", args...)
-	cmd.Dir = dir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("generated dispatch harness does not compile: %v\n%s", err, out)
-	}
-	return filepath.Join(dir, "harness")
+	return dispatchHarnessBin
 }
 
 // runDispatchScenario builds the harness and runs one scenario in it.
@@ -434,6 +486,7 @@ func runDispatchScenario(t *testing.T, scenario string) string {
 // TestGenGo_Slice129bNilRequestGuard proves a pointer request the spec
 // dereferences without its own nil check is rejected by the generated turn.
 func TestGenGo_Slice129bNilRequestGuard(t *testing.T) {
+	t.Parallel()
 	actor := string(dispatchGenerated(t)["dispatch_actor.gen.go"])
 	if !strings.Contains(actor, `errors.New("DispatchActor: Notify request is nil")`) {
 		t.Fatalf("Notify dereferences req without a nil guard:\n%s", actor)
@@ -450,6 +503,7 @@ func TestGenGo_Slice129bNilRequestGuard(t *testing.T) {
 // TestGenGo_Slice129bMonotonicOutboxSequence proves the message id comes from the
 // persisted sequence rather than the outbox slice length.
 func TestGenGo_Slice129bMonotonicOutboxSequence(t *testing.T) {
+	t.Parallel()
 	actor := string(dispatchGenerated(t)["dispatch_actor.gen.go"])
 	if !strings.Contains(actor, "nextOutboxSeq := env0.NextOutboxSeq") {
 		t.Fatalf("the turn must seed the outbox sequence from the envelope:\n%s", actor)
@@ -469,6 +523,7 @@ func TestGenGo_Slice129bMonotonicOutboxSequence(t *testing.T) {
 // TestGenGo_Slice129bDomainRespForward proves actorspec.DomainResp forwards the
 // rich response of the preceding Domain mutation.
 func TestGenGo_Slice129bDomainRespForward(t *testing.T) {
+	t.Parallel()
 	actor := string(dispatchGenerated(t)["dispatch_actor.gen.go"])
 	if !strings.Contains(actor, "return sfResp1, nil") {
 		t.Fatalf("the turn must return the Domain response sink:\n%s", actor)
@@ -482,6 +537,7 @@ func TestGenGo_Slice129bDomainRespForward(t *testing.T) {
 // TestGenGo_Slice129bEvalEffectsCutPoint proves actorspec.Eval lowers an Effects
 // call at its own cut point and keeps the exhaustive switch.
 func TestGenGo_Slice129bEvalEffectsCutPoint(t *testing.T) {
+	t.Parallel()
 	actor := string(dispatchGenerated(t)["dispatch_actor.gen.go"])
 	if !strings.Contains(actor, "sfEval1, sfEvalErr1 := a.fx.Attempt(") {
 		t.Fatalf("the Eval-wrapped Effects call must bind one temp per result:\n%s", actor)
@@ -498,6 +554,7 @@ func TestGenGo_Slice129bEvalEffectsCutPoint(t *testing.T) {
 // TestGenGo_Slice129bDispatchReminderRouter proves the generated router decodes
 // the payload and fails closed on an unbound reminder name.
 func TestGenGo_Slice129bDispatchReminderRouter(t *testing.T) {
+	t.Parallel()
 	actor := string(dispatchGenerated(t)["dispatch_actor.gen.go"])
 	if !strings.Contains(actor, "func (a *DispatchActor) DispatchReminder(ctx context.Context, reminderName string, raw []byte) (bool, error)") {
 		t.Fatalf("the reminder router is missing:\n%s", actor)
@@ -517,6 +574,7 @@ func TestGenGo_Slice129bDispatchReminderRouter(t *testing.T) {
 // TestGenGo_Slice129bCrossMethodWakeSelfLoopback proves a cross-method WakeSelf
 // survives a runtime with no relay publisher.
 func TestGenGo_Slice129bCrossMethodWakeSelfLoopback(t *testing.T) {
+	t.Parallel()
 	actor := string(dispatchGenerated(t)["dispatch_actor.gen.go"])
 	if !strings.Contains(actor, "sfLoop_Drain bool") {
 		t.Fatalf("the loopback flag must be declared:\n%s", actor)
@@ -536,6 +594,7 @@ func TestGenGo_Slice129bCrossMethodWakeSelfLoopback(t *testing.T) {
 // TestGenGo_Slice129bExportedAckOutboxAndLazyActorID proves the actor exposes the
 // runtime ack adapter and resolves its Dapr id lazily.
 func TestGenGo_Slice129bExportedAckOutboxAndLazyActorID(t *testing.T) {
+	t.Parallel()
 	actor := string(dispatchGenerated(t)["dispatch_actor.gen.go"])
 	if !strings.Contains(actor, "func (a *DispatchActor) AckOutbox(ctx context.Context, req *protocol.AckOutboxReq) (*protocol.AckOutboxResp, error)") {
 		t.Fatalf("the exported AckOutbox adapter is missing:\n%s", actor)

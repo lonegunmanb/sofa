@@ -187,48 +187,90 @@ func hasGoFiles(dir string) (bool, error) {
 	return found, err
 }
 
-func runGolangCILint(env []string) error {
+func findGolangCILint() (string, bool) {
 	if _, err := os.Stat(".golangci.yml"); err != nil {
-		return nil
+		return "", false
 	}
 	lintBin, err := exec.LookPath("golangci-lint")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "check-go-quality: golangci-lint not found on PATH; skipping lint check\n")
-		return nil
+		return "", false
 	}
+	return lintBin, true
+}
+
+func golangCILintChecks(lintBin string, env []string) []func() error {
 	targets := []struct {
 		dir  string
 		args []string
 	}{
 		{
 			dir:  ".",
-			args: []string{"run", "./nib/...", "./cmd/...", "./internal/...", "./pkg/...", "./scripts/...", "./tools/...", "./verification/..."},
+			args: []string{"run", "--allow-parallel-runners", "./nib/...", "./cmd/...", "./internal/...", "./pkg/...", "./scripts/...", "./tools/...", "./verification/..."},
 		},
 		{
 			dir:  filepath.Join("plugins", "sofa-harness-codex"),
-			args: []string{"run", "-c", "../../.golangci.yml", "./..."},
+			args: []string{"run", "--allow-parallel-runners", "-c", "../../.golangci.yml", "./..."},
 		},
 		{
 			dir:  filepath.Join("plugins", "sofa-harness-copilot"),
-			args: []string{"run", "-c", "../../.golangci.yml", "./..."},
+			args: []string{"run", "--allow-parallel-runners", "-c", "../../.golangci.yml", "./..."},
 		},
 	}
+	var checks []func() error
 	for _, target := range targets {
 		if target.dir != "." {
 			if _, statErr := os.Stat(target.dir); statErr != nil {
 				continue
 			}
 		}
-		cmd := exec.Command(lintBin, target.args...)
-		cmd.Dir = target.dir
-		cmd.Env = env
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if runErr := cmd.Run(); runErr != nil {
-			return fmt.Errorf("golangci-lint (%s): %w", target.dir, runErr)
-		}
+		dir := target.dir
+		args := target.args
+		checks = append(checks, func() error {
+			cmd := exec.Command(lintBin, args...)
+			cmd.Dir = dir
+			cmd.Env = env
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			if runErr := cmd.Run(); runErr != nil {
+				return fmt.Errorf("golangci-lint (%s): %w", dir, runErr)
+			}
+			return nil
+		})
+	}
+	return checks
+}
+
+func runGoVet(env []string, pkgs []string) error {
+	if len(pkgs) == 0 {
+		return nil
+	}
+	args := append([]string{"vet"}, pkgs...)
+	vetCmd := exec.Command("go", args...)
+	vetCmd.Env = env
+	vetCmd.Stdout = os.Stdout
+	vetCmd.Stderr = os.Stderr
+	if err := vetCmd.Run(); err != nil {
+		return fmt.Errorf("go vet %s: %w", strings.Join(pkgs, " "), err)
 	}
 	return nil
+}
+
+func vetUncoveredPackages() ([]string, error) {
+	// .golangci.yml enables default: standard (which includes govet) on
+	// ./nib/..., ./cmd/..., ./internal/..., ./pkg/..., ./scripts/..., ./tools/...,
+	// and ./verification/...; only vet the remaining top-level Go trees.
+	var pkgs []string
+	for _, dir := range []string{"examples", "tests"} {
+		ok, err := hasGoFiles(dir)
+		if err != nil {
+			return nil, fmt.Errorf("inspect %s directory: %w", dir, err)
+		}
+		if ok {
+			pkgs = append(pkgs, "./"+dir+"/...")
+		}
+	}
+	return pkgs, nil
 }
 
 func testParallelism() int {
@@ -243,28 +285,18 @@ func testParallelism() int {
 }
 
 func runStaticChecks(env []string) error {
-	type checkFn struct {
-		name string
-		fn   func() error
-	}
-	checks := []checkFn{
-		{
-			name: "go vet ./...",
-			fn: func() error {
-				vetCmd := exec.Command("go", "vet", "./...")
-				vetCmd.Env = env
-				vetCmd.Stdout = os.Stdout
-				vetCmd.Stderr = os.Stderr
-				if err := vetCmd.Run(); err != nil {
-					return fmt.Errorf("go vet ./...: %w", err)
-				}
-				return nil
-			},
-		},
-		{
-			name: "golangci-lint",
-			fn:   func() error { return runGolangCILint(env) },
-		},
+	var checks []func() error
+	if lintBin, ok := findGolangCILint(); ok {
+		checks = append(checks, golangCILintChecks(lintBin, env)...)
+		vetPkgs, err := vetUncoveredPackages()
+		if err != nil {
+			return err
+		}
+		if len(vetPkgs) > 0 {
+			checks = append(checks, func() error { return runGoVet(env, vetPkgs) })
+		}
+	} else {
+		checks = append(checks, func() error { return runGoVet(env, []string{"./..."}) })
 	}
 
 	hasNib, err := hasGoFiles("nib")
@@ -272,29 +304,26 @@ func runStaticChecks(env []string) error {
 		return fmt.Errorf("inspect nib directory: %w", err)
 	}
 	if hasNib {
-		checks = append(checks, checkFn{
-			name: "nibboundary",
-			fn: func() error {
-				nibCmd := exec.Command("go", "run", "./cmd/nibboundary", "./nib/...")
-				nibCmd.Env = env
-				nibCmd.Stdout = os.Stdout
-				nibCmd.Stderr = os.Stderr
-				if err := nibCmd.Run(); err != nil {
-					return fmt.Errorf("nibboundary ./nib/...: %w", err)
-				}
-				return nil
-			},
+		checks = append(checks, func() error {
+			nibCmd := exec.Command("go", "run", "./cmd/nibboundary", "./nib/...")
+			nibCmd.Env = env
+			nibCmd.Stdout = os.Stdout
+			nibCmd.Stderr = os.Stderr
+			if err := nibCmd.Run(); err != nil {
+				return fmt.Errorf("nibboundary ./nib/...: %w", err)
+			}
+			return nil
 		})
 	}
 
 	errs := make([]error, len(checks))
 	var wg sync.WaitGroup
-	for i, c := range checks {
+	for i, runCheck := range checks {
 		wg.Add(1)
-		go func(idx int, runCheck func() error) {
+		go func(idx int, fn func() error) {
 			defer wg.Done()
-			errs[idx] = runCheck()
-		}(i, c.fn)
+			errs[idx] = fn()
+		}(i, runCheck)
 	}
 	wg.Wait()
 	for _, checkErr := range errs {
