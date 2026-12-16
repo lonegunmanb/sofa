@@ -1,0 +1,559 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/dapr/go-sdk/service/common"
+	daprhttp "github.com/dapr/go-sdk/service/http"
+	"github.com/go-chi/chi/v5"
+
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/daprhost"
+	"github.com/lonegunmanb/sofa/nib/protocol"
+)
+
+// RelaySubscriber consumes the actor outbox and wake topics on the internal
+// Dapr callback listener.
+type RelaySubscriber interface {
+	HandleOutboxEvent(ctx context.Context, event *common.TopicEvent) (bool, error)
+	HandleWakeEvent(ctx context.Context, event *common.TopicEvent) (bool, error)
+}
+
+// Config configures the standalone nib work-plane HTTP/WebSocket server.
+type Config struct {
+	PublicAddr          string
+	InternalAddr        string
+	APIToken            string
+	AppAPIToken         string
+	AppAPITokenProvider func() string
+	DevMode             bool
+	Tasks               TaskClient
+	Registry            RegistryClient
+	Workers             WorkerInvoker
+	Dispatcher          *Dispatcher
+	BlobStore           blob.Store
+	BlobSigningKey      []byte
+	BlobPresignTTL      time.Duration
+	Decisions           DecisionStore
+	Clock               func() time.Time
+	RegisterInternal    func(common.Service) error
+	RelayBus            RelaySubscriber
+	ActorHost           *ActorHostConfig
+}
+
+// Server manages isolated public REST/WebSocket and internal Dapr callback listeners.
+type Server struct {
+	cfg           Config
+	hub           *WSHub
+	blobSigner    *blobCapabilitySigner
+	actorBus      *relay.DaprRelayBus
+	publicRouter  *chi.Mux
+	internalMux   *chi.Mux
+	internalSvc   common.Service
+	appTokenValue atomic.Value
+
+	mu              sync.Mutex
+	started         bool
+	publicStarted   bool
+	internalStarted bool
+	publicLn        net.Listener
+	publicHTTP      *http.Server
+	publicAddr      string
+	internalAddr    string
+	internalErr     chan error
+	publicErr       chan error
+}
+
+// New validates security invariants and builds the dual-listener server without binding sockets.
+func New(cfg Config) (*Server, error) {
+	applyServerDefaults(&cfg)
+	if err := ValidateListenSecurity(cfg.PublicAddr, cfg.InternalAddr, cfg.APIToken, cfg.DevMode); err != nil {
+		return nil, err
+	}
+	signer, err := newBlobCapabilitySigner(cfg.BlobSigningKey, cfg.APIToken, cfg.Clock)
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{
+		cfg:          cfg,
+		hub:          NewWSHub(0),
+		blobSigner:   signer,
+		internalAddr: strings.TrimSpace(cfg.InternalAddr),
+	}
+	s.appTokenValue.Store(cfg.AppAPIToken)
+	s.wireDispatcher()
+	s.publicRouter = s.buildPublicRouter()
+	if err := s.initInternalService(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func applyServerDefaults(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	if strings.TrimSpace(cfg.PublicAddr) == "" {
+		cfg.PublicAddr = "127.0.0.1:8080"
+	}
+	if strings.TrimSpace(cfg.InternalAddr) == "" {
+		cfg.InternalAddr = "127.0.0.1:0"
+	}
+	if cfg.Clock == nil {
+		cfg.Clock = func() time.Time { return time.Now().UTC() }
+	}
+	if cfg.BlobPresignTTL <= 0 {
+		cfg.BlobPresignTTL = blob.DefaultPresignTTL
+	}
+	if cfg.Decisions == nil {
+		cfg.Decisions = NewMemoryDecisionStore(cfg.Clock)
+	}
+}
+
+func (s *Server) wireDispatcher() {
+	d := s.cfg.Dispatcher
+	if d == nil {
+		return
+	}
+	if d.Tasks == nil {
+		d.Tasks = s.cfg.Tasks
+	}
+	if d.Registry == nil {
+		d.Registry = s.cfg.Registry
+	}
+	if d.Workers == nil {
+		d.Workers = s.cfg.Workers
+	}
+	if d.Clock == nil {
+		d.Clock = s.cfg.Clock
+	}
+	if d.Hub == nil {
+		d.Hub = s.hub
+	}
+}
+
+func (s *Server) buildPublicRouter() *chi.Mux {
+	r := chi.NewRouter()
+	r.Get("/healthz", s.handleHealthz)
+	r.HandleFunc("/actors/*", http.NotFound)
+	r.HandleFunc("/dapr/*", http.NotFound)
+	r.Route("/api/v1", func(api chi.Router) {
+		api.Use(originAntiCSRFMiddleware())
+		api.Get("/ws", s.handleWebSocket)
+		api.HandleFunc("/blobs/*", s.handleBlobPath)
+		s.mountAuthedRoutes(api)
+	})
+	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+		writeAPIError(w, http.StatusNotFound, "NOT_FOUND", "not found")
+	})
+	return r
+}
+
+func (s *Server) mountAuthedRoutes(api chi.Router) {
+	api.Group(func(authed chi.Router) {
+		authed.Use(bearerAuthMiddleware(s.cfg.APIToken))
+		authed.Post("/tasks", s.handleSubmitTask)
+		authed.Get("/tasks/{task_id}", s.handleGetTask)
+		authed.Post("/tasks/{task_id}/pause", s.handlePauseTask)
+		authed.Post("/tasks/{task_id}/resume", s.handleResumeTask)
+		authed.Post("/tasks/{task_id}/cancel", s.handleCancelTask)
+		authed.Post("/tasks/{task_id}/ack", s.handleAckTask)
+		authed.Get("/workers", s.handleListWorkers)
+		authed.Put("/workers/{process_id}/taints", s.handleUpdateWorkerTaints)
+		authed.Patch("/workers/{process_id}/taints", s.handleUpdateWorkerTaints)
+		authed.Get("/decisions", s.handleListDecisions)
+		authed.Post("/decisions/{id}/answer", s.handleAnswerDecision)
+	})
+}
+
+func (s *Server) initInternalService() error {
+	internalMux := chi.NewRouter()
+	internalMux.Use(internalAppTokenMiddleware(s.appToken))
+	addr, err := concreteInternalAddr(s.internalAddr)
+	if err != nil {
+		return err
+	}
+	svc := daprhttp.NewServiceWithMux(addr, internalMux)
+	if err := s.registerActorHost(svc); err != nil {
+		return err
+	}
+	if err := s.registerPubSubHandlers(svc); err != nil {
+		return err
+	}
+	if s.cfg.RegisterInternal != nil {
+		if err := s.cfg.RegisterInternal(svc); err != nil {
+			return fmt.Errorf("nib server: register internal handlers: %w", err)
+		}
+	}
+	s.internalMux = internalMux
+	s.internalSvc = svc
+	s.internalAddr = addr
+	return nil
+}
+
+func concreteInternalAddr(addr string) (string, error) {
+	if strings.TrimSpace(addr) == "" {
+		addr = "127.0.0.1:0"
+	}
+	if !strings.HasSuffix(addr, ":0") {
+		return addr, nil
+	}
+	port, err := reserveLoopbackPort()
+	if err != nil {
+		return "", fmt.Errorf("nib server: reserve internal callback port: %w", err)
+	}
+	host, _, splitErr := net.SplitHostPort(addr)
+	if splitErr != nil {
+		return "", fmt.Errorf("nib server: parse internal callback addr %q: %w", addr, splitErr)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
+}
+
+func (s *Server) registerActorHost(svc common.Service) error {
+	if s.cfg.ActorHost == nil {
+		return nil
+	}
+	bus, err := RegisterActors(svc, *s.cfg.ActorHost)
+	if err != nil {
+		return err
+	}
+	s.actorBus = bus
+	if s.cfg.RelayBus == nil {
+		s.cfg.RelayBus = bus
+	}
+	return nil
+}
+
+type pubSubSubscription struct {
+	topic  string
+	route  string
+	handle common.TopicEventHandler
+}
+
+func (s *Server) registerPubSubHandlers(svc common.Service) error {
+	for _, sub := range s.pubSubSubscriptions() {
+		handler := sub.handle
+		err := svc.AddTopicEventHandler(&common.Subscription{
+			PubsubName: daprhost.PubSubComponentName,
+			Topic:      sub.topic,
+			Route:      sub.route,
+		}, func(ctx context.Context, event *common.TopicEvent) (bool, error) {
+			if event == nil {
+				return false, nil
+			}
+			return handler(ctx, event)
+		})
+		if err != nil {
+			return fmt.Errorf("nib server: subscribe topic %q: %w", sub.topic, err)
+		}
+	}
+	return nil
+}
+
+func (s *Server) pubSubSubscriptions() []pubSubSubscription {
+	subs := []pubSubSubscription{{
+		topic: registry.DefaultWorkerEventsTopic,
+		route: "/pubsub/sofa-worker-events",
+		handle: func(_ context.Context, event *common.TopicEvent) (bool, error) {
+			return false, s.hub.HandleWorkerLifecycle(registry.DefaultWorkerEventsTopic, event.RawData)
+		},
+	}}
+	if s.cfg.RelayBus != nil {
+		subs = append(subs,
+			pubSubSubscription{topic: protocol.TopicActorBus, route: "/pubsub/sofa-actor-bus", handle: s.cfg.RelayBus.HandleOutboxEvent},
+			pubSubSubscription{topic: protocol.TopicActorWake, route: "/pubsub/sofa-actor-wake", handle: s.cfg.RelayBus.HandleWakeEvent},
+		)
+	}
+	return subs
+}
+
+// SetAppAPIToken updates the expected dapr-api-token on the internal callback listener.
+func (s *Server) SetAppAPIToken(token string) {
+	s.appTokenValue.Store(token)
+}
+
+func (s *Server) appToken() string {
+	if s.cfg.AppAPITokenProvider != nil {
+		if token := s.cfg.AppAPITokenProvider(); token != "" {
+			return token
+		}
+	}
+	token, _ := s.appTokenValue.Load().(string)
+	return token
+}
+
+func (s *Server) now() time.Time {
+	if s.cfg.Clock != nil {
+		return s.cfg.Clock().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Server) authorizeBearer(r *http.Request) bool {
+	if s.cfg.APIToken == "" {
+		return true
+	}
+	token, ok := extractBearerToken(r)
+	return ok && constantTimeEqual(token, s.cfg.APIToken)
+}
+
+// PublicHandler returns the public HTTP/WebSocket router.
+func (s *Server) PublicHandler() http.Handler { return s.publicRouter }
+
+// InternalHandler returns the APP_API_TOKEN-protected Dapr callback router.
+func (s *Server) InternalHandler() http.Handler { return s.internalMux }
+
+// InternalService returns the Dapr callback service after construction.
+func (s *Server) InternalService() common.Service { return s.internalSvc }
+
+// Hub returns the live WebSocket event hub.
+func (s *Server) Hub() *WSHub { return s.hub }
+
+// RelayBus returns the actor relay bus created by the actor host, if any.
+func (s *Server) RelayBus() *relay.DaprRelayBus { return s.actorBus }
+
+// PublicAddr returns the bound public listener address after StartPublic.
+func (s *Server) PublicAddr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.publicAddr != "" {
+		return s.publicAddr
+	}
+	return s.cfg.PublicAddr
+}
+
+// InternalAddr returns the concrete internal Dapr callback address.
+func (s *Server) InternalAddr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.internalAddr
+}
+
+// StartInternal begins serving only the internal Dapr callback listener.
+func (s *Server) StartInternal(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.startInternalLocked(ctx)
+}
+
+// StartPublic begins serving only the public HTTP/WebSocket listener.
+func (s *Server) StartPublic(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.startPublicLocked(ctx)
+}
+
+// Start begins serving both the public and internal listeners.
+func (s *Server) Start(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started || s.publicStarted || s.internalStarted {
+		return errors.New("nib server: already started")
+	}
+	if err := s.startPublicLocked(ctx); err != nil {
+		return err
+	}
+	if err := s.startInternalLocked(ctx); err != nil {
+		if s.publicHTTP != nil {
+			_ = s.publicHTTP.Close()
+		}
+		s.publicStarted = false
+		s.started = false
+		s.publicLn = nil
+		s.publicHTTP = nil
+		return err
+	}
+	s.started = true
+	return nil
+}
+
+func (s *Server) startPublicLocked(ctx context.Context) error {
+	if s.publicStarted {
+		return errors.New("nib server: public listener already started")
+	}
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", s.cfg.PublicAddr)
+	if err != nil {
+		return fmt.Errorf("nib server: listen public %q: %w", s.cfg.PublicAddr, err)
+	}
+	pubHTTP := &http.Server{Handler: s.publicRouter, ReadHeaderTimeout: 10 * time.Second}
+	pubErr := make(chan error, 1)
+	go func() {
+		serveErr := pubHTTP.Serve(ln)
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			pubErr <- serveErr
+		}
+		close(pubErr)
+	}()
+	s.publicLn = ln
+	s.publicHTTP = pubHTTP
+	s.publicAddr = ln.Addr().String()
+	s.publicErr = pubErr
+	s.publicStarted = true
+	s.started = true
+	return nil
+}
+
+func (s *Server) startInternalLocked(ctx context.Context) error {
+	if s.internalStarted {
+		return errors.New("nib server: internal listener already started")
+	}
+	if s.internalAddr == "" || s.internalSvc == nil {
+		return nil
+	}
+	intErr := make(chan error, 1)
+	go func() {
+		serveErr := s.internalSvc.Start()
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			intErr <- serveErr
+		}
+		close(intErr)
+	}()
+	if err := waitTCPReady(ctx, s.internalAddr, 5*time.Second); err != nil {
+		_ = s.internalSvc.Stop()
+		return fmt.Errorf("nib server: wait internal callback listener %q: %w", s.internalAddr, err)
+	}
+	s.internalErr = intErr
+	s.internalStarted = true
+	s.started = true
+	return nil
+}
+
+// StopPublic gracefully closes the public listener and its subscribers.
+func (s *Server) StopPublic(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	pubHTTP := s.publicHTTP
+	pubErr := s.publicErr
+	s.publicHTTP = nil
+	s.publicLn = nil
+	s.publicErr = nil
+	s.publicStarted = false
+	if !s.internalStarted {
+		s.started = false
+	}
+	s.mu.Unlock()
+
+	s.hub.Close()
+	var errs []error
+	if pubHTTP != nil {
+		errs = append(errs, shutdownPublicHTTP(ctx, pubHTTP, pubErr)...)
+	}
+	return errors.Join(errs...)
+}
+
+func shutdownPublicHTTP(ctx context.Context, srv *http.Server, errCh chan error) []error {
+	var errs []error
+	shutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	if err := srv.Shutdown(shutCtx); err != nil {
+		errs = append(errs, fmt.Errorf("shutdown public server: %w", err))
+	}
+	cancel()
+	if errCh == nil {
+		return errs
+	}
+	select {
+	case err := <-errCh:
+		if err != nil {
+			errs = append(errs, err)
+		}
+	case <-time.After(2 * time.Second):
+	}
+	return errs
+}
+
+// Stop gracefully closes WebSocket subscribers, both listeners, and the actor relay bus.
+func (s *Server) Stop(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	notStarted := !s.started && !s.publicStarted && !s.internalStarted
+	pubHTTP := s.publicHTTP
+	pubErr := s.publicErr
+	internalSvc := s.internalSvc
+	intErr := s.internalErr
+	hasInternal := s.internalStarted && s.internalAddr != ""
+	s.started = false
+	s.publicStarted = false
+	s.internalStarted = false
+	s.publicLn = nil
+	s.publicHTTP = nil
+	s.publicErr = nil
+	s.mu.Unlock()
+
+	s.hub.Close()
+	var errs []error
+	if !notStarted {
+		if pubHTTP != nil {
+			errs = append(errs, shutdownPublicHTTP(ctx, pubHTTP, pubErr)...)
+		}
+		if hasInternal && internalSvc != nil {
+			if err := internalSvc.Stop(); err != nil {
+				errs = append(errs, fmt.Errorf("stop internal dapr service: %w", err))
+			}
+			if intErr != nil {
+				select {
+				case err := <-intErr:
+					if err != nil {
+						errs = append(errs, err)
+					}
+				case <-time.After(2 * time.Second):
+				}
+			}
+		}
+	}
+	if s.actorBus != nil {
+		s.actorBus.Shutdown()
+	}
+	return errors.Join(errs...)
+}
+
+func reserveLoopbackPort() (int, error) {
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port, nil
+}
+
+func waitTCPReady(ctx context.Context, addr string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		dialer := net.Dialer{Timeout: 100 * time.Millisecond}
+		conn, err := dialer.DialContext(ctx, "tcp", addr)
+		if err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}

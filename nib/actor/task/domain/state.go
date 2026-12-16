@@ -10,26 +10,28 @@ import (
 
 // TaskRecord is the rich, persisted task document owned by the pure domain.
 type TaskRecord struct {
-	TaskID                string                `json:"task_id"`
-	Spec                  model.TaskSpec        `json:"spec"`
-	Generation            uint64                `json:"generation"`
-	Attempt               uint64                `json:"attempt"`
-	LeaseID               string                `json:"lease_id,omitempty"`
-	LeaseKey              string                `json:"lease_key,omitempty"`
-	CheckpointSeq         uint64                `json:"checkpoint_seq,omitempty"`
-	CheckpointDigest      string                `json:"checkpoint_digest,omitempty"`
-	CheckpointBlobKey     string                `json:"checkpoint_blob_key,omitempty"`
-	Status                model.TaskStatus      `json:"status"`
-	AppliedControlVersion uint64                `json:"applied_control_version,omitempty"`
-	PendingDecisionID     string                `json:"pending_decision_id,omitempty"`
-	DecisionAnswer        json.RawMessage       `json:"decision_answer,omitempty"`
-	IssuedAt              time.Time             `json:"issued_at"`
-	SubmitDeadline        time.Time             `json:"submit_deadline"`
-	UpdatedAt             time.Time             `json:"updated_at"`
-	FinishedAt            time.Time             `json:"finished_at,omitempty"`
-	ArtifactPin           tasktypes.ArtifactPin `json:"artifact_pin"`
-	TerminalStatus        model.TaskStatus      `json:"terminal_status,omitempty"`
-	ResultUnknown         bool                  `json:"result_unknown,omitempty"`
+	TaskID                   string                `json:"task_id"`
+	Spec                     model.TaskSpec        `json:"spec"`
+	Generation               uint64                `json:"generation"`
+	Attempt                  uint64                `json:"attempt"`
+	LeaseID                  string                `json:"lease_id,omitempty"`
+	LeaseKey                 string                `json:"lease_key,omitempty"`
+	CheckpointSeq            uint64                `json:"checkpoint_seq,omitempty"`
+	CheckpointDigest         string                `json:"checkpoint_digest,omitempty"`
+	CheckpointBlobKey        string                `json:"checkpoint_blob_key,omitempty"`
+	Status                   model.TaskStatus      `json:"status"`
+	AppliedControlVersion    uint64                `json:"applied_control_version,omitempty"`
+	PendingDecisionID        string                `json:"pending_decision_id,omitempty"`
+	DecisionAnswer           json.RawMessage       `json:"decision_answer,omitempty"`
+	IssuedAt                 time.Time             `json:"issued_at"`
+	SubmitDeadline           time.Time             `json:"submit_deadline"`
+	UpdatedAt                time.Time             `json:"updated_at"`
+	FinishedAt               time.Time             `json:"finished_at,omitempty"`
+	ArtifactPin              tasktypes.ArtifactPin `json:"artifact_pin"`
+	TerminalStatus           model.TaskStatus      `json:"terminal_status,omitempty"`
+	ResultUnknown            bool                  `json:"result_unknown,omitempty"`
+	RequeueAfterRelease      bool                  `json:"requeue_after_release,omitempty"`
+	WaitForHumanAfterRelease bool                  `json:"wait_for_human_after_release,omitempty"`
 }
 
 // State is the persisted TaskActor domain document.
@@ -68,6 +70,10 @@ func (s State) Clone() State {
 	if s.Terminal != nil {
 		receipt := *s.Terminal
 		receipt.ArtifactRefs = cloneRefs(s.Terminal.ArtifactRefs)
+		if s.Terminal.AckedAt != nil {
+			ackedAt := *s.Terminal.AckedAt
+			receipt.AckedAt = &ackedAt
+		}
 		out.Terminal = &receipt
 	}
 	out.PendingReleases = append([]tasktypes.PendingRelease(nil), s.PendingReleases...)

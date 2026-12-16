@@ -84,6 +84,46 @@ type CheckpointResp struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
+// BindLeaseReq binds a ProcessRegistryActor lease to the task's next attempt
+// before the worker is told to start. The actor is the single authority for
+// the attempt number carried by the (Generation, Attempt, LeaseID,
+// CheckpointSeq) fence.
+type BindLeaseReq struct {
+	TaskID     string `json:"task_id"`
+	Generation uint64 `json:"generation"`
+	Attempt    uint64 `json:"attempt"`
+	LeaseID    string `json:"lease_id"`
+	LeaseKey   string `json:"lease_key"`
+	ProcessID  string `json:"process_id,omitempty"`
+	AppID      string `json:"app_id,omitempty"`
+}
+
+// BindLeaseResp reports the lease binding verdict. Attempt is the authoritative
+// attempt number the worker must use on every checkpoint and settlement.
+type BindLeaseResp struct {
+	Accepted bool   `json:"accepted"`
+	Attempt  uint64 `json:"attempt"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// WorkerDeadReq is delivered by ProcessRegistryActor when the worker holding
+// a lease transitions to DEAD. Matching the active lease requeues the task;
+// stale or unrelated notices are accepted and ignored.
+type WorkerDeadReq struct {
+	LeaseID   string `json:"lease_id"`
+	LeaseKey  string `json:"lease_key"`
+	ProcessID string `json:"process_id,omitempty"`
+	AppID     string `json:"app_id,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// WorkerDeadResp reports whether the dead-worker notice requeued the task.
+type WorkerDeadResp struct {
+	Accepted bool   `json:"accepted"`
+	Requeued bool   `json:"requeued"`
+	Reason   string `json:"reason,omitempty"`
+}
+
 // CompleteTaskReq settles one task attempt. Only the current
 // (Generation, Attempt, LeaseID) quadruple may produce a terminal receipt.
 type CompleteTaskReq struct {
@@ -154,6 +194,25 @@ type PauseTaskResp struct {
 	Reason   string           `json:"reason,omitempty"`
 }
 
+// WaitForHumanReq parks an actively executing attempt for a human decision.
+// The transition is fenced by the exact active (Generation, Attempt, LeaseID)
+// triple so a stale worker can never overwrite a newer attempt.
+type WaitForHumanReq struct {
+	TaskID     string    `json:"task_id"`
+	Generation uint64    `json:"generation"`
+	Attempt    uint64    `json:"attempt"`
+	LeaseID    string    `json:"lease_id"`
+	Reason     string    `json:"reason,omitempty"`
+	ParkedAt   time.Time `json:"parked_at"`
+}
+
+// WaitForHumanResp reports the human-wait handoff verdict.
+type WaitForHumanResp struct {
+	Accepted bool             `json:"accepted"`
+	Status   model.TaskStatus `json:"status"`
+	Reason   string           `json:"reason,omitempty"`
+}
+
 // CancelTaskReq cancels an active task, or intercepts a not-yet-submitted one.
 type CancelTaskReq struct {
 	TaskID         string `json:"task_id"`
@@ -216,13 +275,21 @@ type GetTaskReq struct {
 
 // GetTaskResp reports the durable task snapshot.
 type GetTaskResp struct {
-	Found         bool             `json:"found"`
-	Status        model.TaskStatus `json:"status,omitempty"`
-	Generation    uint64           `json:"generation,omitempty"`
-	Attempt       uint64           `json:"attempt,omitempty"`
-	CheckpointSeq uint64           `json:"checkpoint_seq,omitempty"`
-	Terminal      *TerminalReceipt `json:"terminal,omitempty"`
-	Reason        string           `json:"reason,omitempty"`
+	Found             bool             `json:"found"`
+	Spec              model.TaskSpec   `json:"spec,omitempty"`
+	Status            model.TaskStatus `json:"status,omitempty"`
+	Generation        uint64           `json:"generation,omitempty"`
+	Attempt           uint64           `json:"attempt,omitempty"`
+	LeaseID           string           `json:"lease_id,omitempty"`
+	LeaseKey          string           `json:"lease_key,omitempty"`
+	CheckpointSeq     uint64           `json:"checkpoint_seq,omitempty"`
+	CheckpointDigest  string           `json:"checkpoint_digest,omitempty"`
+	CheckpointBlobKey string           `json:"checkpoint_blob_key,omitempty"`
+	ControlVersion    uint64           `json:"control_version,omitempty"`
+	PendingDecisionID string           `json:"pending_decision_id,omitempty"`
+	DecisionAnswer    json.RawMessage  `json:"decision_answer,omitempty"`
+	Terminal          *TerminalReceipt `json:"terminal,omitempty"`
+	Reason            string           `json:"reason,omitempty"`
 }
 
 // TerminalReceipt is the hundred-byte terminal adoption record. It survives

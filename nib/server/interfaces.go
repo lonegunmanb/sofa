@@ -1,0 +1,46 @@
+// Package server implements the standalone nib work-plane HTTP/WebSocket API
+// and the Actor host assembly for TaskActor and ProcessRegistryActor.
+package server
+
+import (
+	"context"
+
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/worker"
+)
+
+// TaskClient is the consumer-side boundary over TaskActor.
+type TaskClient interface {
+	SubmitTask(ctx context.Context, req *task.SubmitTaskReq) (*task.SubmitTaskResp, error)
+	GetTask(ctx context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error)
+	PauseTask(ctx context.Context, req *task.PauseTaskReq) (*task.PauseTaskResp, error)
+	ResumeTask(ctx context.Context, req *task.ResumeTaskReq) (*task.ResumeTaskResp, error)
+	CancelTask(ctx context.Context, req *task.CancelTaskReq) (*task.CancelTaskResp, error)
+	AckTaskTerminal(ctx context.Context, req *task.AckTaskTerminalReq) (*task.AckTaskTerminalResp, error)
+	SubmitDecision(ctx context.Context, req *task.SubmitDecisionReq) (*task.SubmitDecisionResp, error)
+	BindLease(ctx context.Context, req *task.BindLeaseReq) (*task.BindLeaseResp, error)
+}
+
+// RegistryClient is the consumer-side boundary over ProcessRegistryActor.
+type RegistryClient interface {
+	ClaimSlot(ctx context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error)
+	ReleaseSlot(ctx context.Context, req *registry.ReleaseSlotReq) (*registry.ReleaseSlotResp, error)
+	ReportSuspect(ctx context.Context, req *registry.ReportSuspectReq) (*registry.ReportSuspectResp, error)
+	ListProcesses(ctx context.Context, req *registry.ListProcessesReq) (*registry.ListProcessesResp, error)
+	UpdateTaints(ctx context.Context, req *registry.UpdateTaintsReq) (*registry.UpdateTaintsResp, error)
+}
+
+// WorkerInvoker delivers task dispatch and best-effort control requests to a
+// registered worker process through Dapr service invocation.
+type WorkerInvoker interface {
+	StartTask(ctx context.Context, appID string, req *worker.StartTaskReq) (*worker.StartTaskResp, error)
+	PauseTask(ctx context.Context, appID string, req *worker.ControlTaskReq) (*worker.ControlTaskResp, error)
+	AbortTask(ctx context.Context, appID string, req *worker.ControlTaskReq) (*worker.ControlTaskResp, error)
+}
+
+// TaskTracker receives task ids that became claimable so a dispatcher can
+// drive placement. It must be non-blocking.
+type TaskTracker interface {
+	TrackTask(taskID string, generation uint64)
+}

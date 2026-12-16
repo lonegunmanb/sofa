@@ -61,8 +61,46 @@ func resumeStatus(rec *TaskRecord, req *tasktypes.ResumeTaskReq, now time.Time) 
 	rec.Status = model.TaskStatusQueued
 	rec.PendingDecisionID = ""
 	rec.LeaseID, rec.LeaseKey = "", ""
+	rec.RequeueAfterRelease = false
+	rec.WaitForHumanAfterRelease = false
 	rec.UpdatedAt = now.UTC()
 	return "", nil
+}
+
+// WaitForHuman parks an active attempt for a human decision. The worker first
+// saves its resumable checkpoint under the active lease, then calls this
+// transition. Lease release is confirmed asynchronously; only then does the
+// task converge to WAITING_HUMAN and accept SubmitDecision.
+func WaitForHuman(st *State, req *tasktypes.WaitForHumanReq, now time.Time) (WaitHumanVerdict, *tasktypes.WaitForHumanResp) {
+	if st == nil || req == nil || st.Task == nil {
+		return WaitHumanRejected, &tasktypes.WaitForHumanResp{Reason: "task does not exist"}
+	}
+	rec := st.Task
+	if rec.TaskID != req.TaskID || rec.Generation != req.Generation {
+		return WaitHumanRejected, &tasktypes.WaitForHumanResp{Status: rec.Status, Reason: "task identity mismatch"}
+	}
+	if rec.Status == model.TaskStatusWaitingHuman ||
+		(rec.Status == model.TaskStatusPausing && rec.WaitForHumanAfterRelease) {
+		if req.Attempt != 0 && req.Attempt != rec.Attempt {
+			return WaitHumanRejected, &tasktypes.WaitForHumanResp{Status: rec.Status, Reason: "attempt is not active"}
+		}
+		return WaitHumanDuplicate, &tasktypes.WaitForHumanResp{Accepted: true, Status: rec.Status, Reason: "human wait already requested"}
+	}
+	if verdict, reason := requireActiveFence(rec, req.Generation, req.Attempt, req.LeaseID); verdict != "" {
+		return WaitHumanRejected, &tasktypes.WaitForHumanResp{Status: rec.Status, Reason: reason}
+	}
+	if rec.Status.IsTerminal() || rec.Status == model.TaskStatusPausing || rec.Status == model.TaskStatusPaused || isWaiting(rec.Status) {
+		return WaitHumanRejected, &tasktypes.WaitForHumanResp{Status: rec.Status, Reason: "task is not actively executing"}
+	}
+	st.PendingReleases = append(st.PendingReleases, tasktypes.PendingRelease{
+		LeaseID: rec.LeaseID, LeaseKey: rec.LeaseKey, RequestedAt: now.UTC(),
+	})
+	rec.LeaseID, rec.LeaseKey = "", ""
+	rec.Status = model.TaskStatusPausing
+	rec.RequeueAfterRelease = false
+	rec.WaitForHumanAfterRelease = true
+	rec.UpdatedAt = now.UTC()
+	return WaitHumanAccepted, &tasktypes.WaitForHumanResp{Accepted: true, Status: rec.Status}
 }
 
 // Pause converges an active task to zero leases. A waiting task pauses
@@ -79,7 +117,16 @@ func Pause(st *State, req *tasktypes.PauseTaskReq, now time.Time) (PauseVerdict,
 	if rec.Generation != req.Generation {
 		return PauseRejected, &tasktypes.PauseTaskResp{Reason: "generation mismatch"}
 	}
-	if rec.Status == model.TaskStatusPaused || rec.Status == model.TaskStatusPausing {
+	if rec.Status == model.TaskStatusPausing {
+		rec.RequeueAfterRelease = false
+		rec.WaitForHumanAfterRelease = false
+		if len(st.PendingReleases) == 0 {
+			rec.Status = model.TaskStatusPaused
+			rec.UpdatedAt = now.UTC()
+		}
+		return PausePaused, &tasktypes.PauseTaskResp{Accepted: true, Status: rec.Status}
+	}
+	if rec.Status == model.TaskStatusPaused {
 		return PausePaused, &tasktypes.PauseTaskResp{Accepted: true, Status: rec.Status}
 	}
 	if rec.Status.IsTerminal() {
@@ -94,6 +141,8 @@ func Pause(st *State, req *tasktypes.PauseTaskReq, now time.Time) (PauseVerdict,
 
 func applyPause(rec *TaskRecord, st *State, version uint64, now time.Time) {
 	rec.AppliedControlVersion = version
+	rec.RequeueAfterRelease = false
+	rec.WaitForHumanAfterRelease = false
 	rec.UpdatedAt = now.UTC()
 	if isWaiting(rec.Status) || rec.LeaseID == "" {
 		rec.Status = model.TaskStatusPaused
@@ -151,6 +200,20 @@ func ConfirmRelease(st *State, req *tasktypes.ConfirmReleaseReq, now time.Time) 
 	}
 	st.PendingReleases = append(st.PendingReleases[:index], st.PendingReleases[index+1:]...)
 	if st.Task.Status == model.TaskStatusPausing && len(st.PendingReleases) == 0 {
+		if st.Task.WaitForHumanAfterRelease {
+			st.Task.WaitForHumanAfterRelease = false
+			st.Task.RequeueAfterRelease = false
+			st.Task.Status = model.TaskStatusWaitingHuman
+			st.Task.UpdatedAt = now.UTC()
+			return ReleaseWaitingHuman, &tasktypes.ConfirmReleaseResp{Released: true, Status: model.TaskStatusWaitingHuman}
+		}
+		if st.Task.RequeueAfterRelease {
+			st.Task.RequeueAfterRelease = false
+			st.Task.Status = model.TaskStatusQueued
+			st.Task.UpdatedAt = now.UTC()
+			return ReleaseRequeued, &tasktypes.ConfirmReleaseResp{Released: true, Status: model.TaskStatusQueued}
+		}
+		st.Task.RequeueAfterRelease = false
 		st.Task.Status = model.TaskStatusPaused
 		st.Task.UpdatedAt = now.UTC()
 		return ReleasePaused, &tasktypes.ConfirmReleaseResp{Released: true, Status: model.TaskStatusPaused}

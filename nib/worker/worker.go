@@ -1,0 +1,295 @@
+package worker
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/model"
+	"github.com/lonegunmanb/sofa/nib/sched"
+	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/lonegunmanb/sofa/nib/worker/secrets"
+)
+
+// NewTaskWorker validates options and builds a worker with an empty active set.
+func NewTaskWorker(opts Options) (*TaskWorker, error) {
+	if opts.Registry == nil {
+		return nil, ErrNoRegistryClient
+	}
+	if opts.Tasks == nil {
+		return nil, ErrNoTaskClient
+	}
+	if opts.Executors == nil {
+		opts.Executors = executor.NewBuiltinExecutor()
+	}
+	if opts.SecretResolver == nil {
+		opts.SecretResolver = secrets.NewHostResolver(secrets.HostResolverOptions{})
+	}
+	taints, err := model.NormalizeTaints(opts.Taints)
+	if err != nil {
+		return nil, err
+	}
+	processID := strings.TrimSpace(opts.ProcessID)
+	if processID == "" {
+		processID = uuid.NewString()
+	}
+	appID := strings.TrimSpace(opts.AppID)
+	if appID == "" {
+		appID = "nib-worker-" + processID
+	}
+	if opts.Capacity.MaxConcurrency <= 0 {
+		opts.Capacity.MaxConcurrency = registry.DefaultWorkerMaxConcurrency
+	}
+	opts.Capacity.Attributes = cloneMap(opts.Capacity.Attributes)
+	opts.HostHelpers = cloneHostHelperRegistrations(opts.HostHelpers)
+	if opts.HeartbeatInterval <= 0 {
+		opts.HeartbeatInterval = registry.DefaultHeartbeatInterval
+	}
+	if opts.Clock == nil {
+		opts.Clock = func() time.Time { return time.Now().UTC() }
+	}
+	llmProxy, err := newLLMProxyManager(opts.SecretResolver, opts.LLMProxy)
+	if err != nil {
+		return nil, err
+	}
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	return &TaskWorker{
+		opts:          opts,
+		processID:     processID,
+		appID:         appID,
+		taints:        taints,
+		executors:     opts.Executors,
+		active:        make(map[string]*activeTask),
+		completed:     newAssignmentLedger(defaultAssignmentLedgerLimit),
+		pauseHandoffs: newPauseHandoffLedger(defaultPauseHandoffLedgerLimit),
+		heartbeat:     opts.HeartbeatInterval,
+		runCtx:        runCtx,
+		cancelRun:     cancelRun,
+		stopCh:        make(chan struct{}),
+		llmProxy:      llmProxy,
+	}, nil
+}
+
+const executorCloseTimeout = 10 * time.Second
+
+func cloneMap(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
+}
+
+// ProcessID returns the current fencing identity.
+func (w *TaskWorker) ProcessID() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.processID
+}
+
+// AppID returns the stable Dapr application identity.
+func (w *TaskWorker) AppID() string {
+	return w.appID
+}
+
+// SupportedExecutors returns the live executors proven by in-process
+// registration or successful plugin handshakes.
+func (w *TaskWorker) SupportedExecutors() []string {
+	return w.executors.SupportedExecutors()
+}
+
+// ActiveTasks returns the number of currently running tasks.
+func (w *TaskWorker) ActiveTasks() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.active)
+}
+
+// Taints returns a copy of the current taint set.
+func (w *TaskWorker) Taints() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]string(nil), w.taints...)
+}
+
+// HeartbeatInterval returns the active heartbeat cadence.
+func (w *TaskWorker) HeartbeatInterval() time.Duration {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.heartbeat
+}
+
+// RegisterOnce registers this worker with ProcessRegistryActor.
+func (w *TaskWorker) RegisterOnce(ctx context.Context) (*registry.RegisterProcessResp, error) {
+	w.mu.Lock()
+	req := w.registerRequestLocked()
+	advertised := append([]string(nil), req.SupportedExecutors...)
+	w.mu.Unlock()
+	resp, err := w.opts.Registry.RegisterProcess(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	w.mu.Lock()
+	w.advertisedExecutors = advertised
+	if resp != nil && resp.HeartbeatIntervalMs > 0 {
+		w.heartbeat = time.Duration(resp.HeartbeatIntervalMs) * time.Millisecond
+	}
+	w.mu.Unlock()
+	return resp, nil
+}
+
+func (w *TaskWorker) registerRequestLocked() *registry.RegisterProcessReq {
+	return &registry.RegisterProcessReq{
+		ProcessID:              w.processID,
+		AppID:                  w.appID,
+		MaxConcurrency:         w.opts.Capacity.MaxConcurrency,
+		Arch:                   w.opts.Capacity.Arch,
+		TotalMilliCPU:          w.opts.Capacity.TotalMilliCPU,
+		AllocatableMilliCPU:    w.opts.Capacity.AllocatableMilliCPU,
+		TotalMemoryBytes:       w.opts.Capacity.TotalMemoryBytes,
+		AllocatableMemoryBytes: w.opts.Capacity.AllocatableMemoryBytes,
+		Attributes:             cloneMap(w.opts.Capacity.Attributes),
+		Devices:                append([]sched.NodeDeviceGroup(nil), w.opts.Capacity.Devices...),
+		AllowHostSandbox:       w.opts.Capacity.AllowHostSandbox,
+		SupportedExecutors:     w.executors.SupportedExecutors(),
+		Taints:                 append([]string(nil), w.taints...),
+	}
+}
+
+// Start registers the worker and runs its heartbeat loop until ctx is cancelled.
+func (w *TaskWorker) Start(ctx context.Context) error {
+	if _, err := w.RegisterOnce(ctx); err != nil {
+		w.closeExecutors()
+		return err
+	}
+	for {
+		timer := time.NewTimer(w.HeartbeatInterval())
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			w.stopActive(false)
+			w.closeLLMProxy()
+			w.closeExecutors()
+			return nil
+		case <-w.stopCh:
+			timer.Stop()
+			w.stopActive(false)
+			w.closeLLMProxy()
+			w.closeExecutors()
+			return nil
+		case <-timer.C:
+			if err := w.heartbeatOnce(ctx); err != nil {
+				continue
+			}
+		}
+	}
+}
+
+// Stop cancels the worker and aborts all in-flight tasks without completing them.
+func (w *TaskWorker) Stop() {
+	w.stopOnce.Do(func() {
+		w.cancelRun()
+		close(w.stopCh)
+		w.stopActive(true)
+		w.closeLLMProxy()
+		w.closeExecutors()
+	})
+}
+
+func (w *TaskWorker) heartbeatOnce(ctx context.Context) error {
+	resp, err := w.opts.Registry.Heartbeat(ctx, &registry.HeartbeatReq{
+		ProcessID:   w.ProcessID(),
+		ActiveTasks: w.ActiveTasks(),
+	})
+	if err != nil {
+		return err
+	}
+	if err := w.applyHeartbeatResponse(ctx, resp); err != nil {
+		return err
+	}
+	if !w.executorSetChanged() {
+		return nil
+	}
+	_, err = w.RegisterOnce(ctx)
+	return err
+}
+
+func (w *TaskWorker) applyHeartbeatResponse(ctx context.Context, resp *registry.HeartbeatResp) error {
+	if resp == nil {
+		return nil
+	}
+	if resp.FenceRequired || resp.Status == registry.StatusDead {
+		return w.selfFence(ctx, resp.Taints, resp.TaintsKnown)
+	}
+	if resp.TaintsKnown {
+		w.mu.Lock()
+		w.taints = append([]string(nil), resp.Taints...)
+		w.mu.Unlock()
+	}
+	return nil
+}
+
+func (w *TaskWorker) executorSetChanged() bool {
+	current := w.executors.SupportedExecutors()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return !slices.Equal(current, w.advertisedExecutors)
+}
+
+func (w *TaskWorker) closeExecutors() {
+	w.closeExecOnce.Do(func() {
+		closer, ok := w.executors.(executor.ExecutorCloser)
+		if !ok {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), executorCloseTimeout)
+		defer cancel()
+		_ = closer.Close(ctx)
+	})
+}
+
+func (w *TaskWorker) selfFence(ctx context.Context, authoritativeTaints []string, known bool) error {
+	w.mu.Lock()
+	oldID := w.processID
+	w.fenceActiveLocked()
+	w.completed.reset()
+	w.pauseHandoffs.reset()
+	w.processID = uuid.NewString()
+	newID := w.processID
+	if known {
+		w.taints = append([]string(nil), authoritativeTaints...)
+	}
+	w.mu.Unlock()
+	if w.opts.OnProcessIDChanged != nil {
+		w.opts.OnProcessIDChanged(oldID, newID)
+	}
+	_, err := w.RegisterOnce(ctx)
+	return err
+}
+
+func (w *TaskWorker) fenceActiveLocked() {
+	for _, act := range w.active {
+		act.fenced = true
+		act.revokeProxy()
+		act.cancel()
+	}
+}
+
+func (w *TaskWorker) stopActive(markAborted bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, act := range w.active {
+		if markAborted {
+			act.aborted = true
+		}
+		act.revokeProxy()
+		act.cancel()
+	}
+}

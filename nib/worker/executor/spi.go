@@ -1,0 +1,168 @@
+// Package executor defines the unified task execution SPI shared by standalone
+// nib workers and later external executor plugins.
+package executor
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"time"
+
+	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/model"
+)
+
+// TaskExecutor is the single execution entry point implemented by every
+// built-in or externally hosted executor.
+type TaskExecutor interface {
+	Execute(ctx context.Context, task AssignedTask, rt Runtime) (Outcome, error)
+}
+
+// Secret scopes authorize the trusted host components that may consume a
+// resolved secret value. redact_only values are registered for redaction only
+// and are never returned by ValuesForScope.
+const (
+	SecretScopeLLMProxy      = model.SecretScopeLLMProxy
+	SecretScopeGitCredHelper = model.SecretScopeGitCredHelper
+	SecretScopeRedactOnly    = model.SecretScopeRedactOnly
+)
+
+// SecretAccess is the task-scoped in-memory secret capability granted to
+// trusted host components. Raw values never enter sandbox environments,
+// events, checkpoints, or persisted state.
+type SecretAccess interface {
+	ValuesForScope(scope string) map[string]string
+	Scrub(value string) string
+	ScrubStreamChunk(raw []byte) (string, []byte)
+}
+
+// SecretRuntime is optionally implemented by a trusted in-process Runtime.
+// The plugin-facing Runtime interface deliberately omits Secrets so external
+// executor processes never receive raw secret values.
+type SecretRuntime interface {
+	Secrets() SecretAccess
+}
+
+// SandboxManager is the opaque execution-sandbox capability handle exposed to
+// executors. Later stages define its concrete surface.
+type SandboxManager interface{}
+
+// LLMProxyManager is the opaque model-proxy capability handle exposed to
+// executors.
+type LLMProxyManager interface{}
+
+// SessionManager is the opaque session capability handle exposed to executors.
+type SessionManager interface{}
+
+// ArtifactStore is the blob capability exposed to executors.
+type ArtifactStore interface {
+	Put(ctx context.Context, key string, r io.Reader, expectedSHA256 string) (blob.ObjectMeta, error)
+	Get(ctx context.Context, key string, expectedSHA256 string) (io.ReadCloser, blob.ObjectMeta, error)
+}
+
+// Checkpoint is one two-phase progress marker produced by an executor.
+type Checkpoint struct {
+	Seq           uint64    `json:"seq"`
+	OutcomeDigest string    `json:"outcome_digest,omitempty"`
+	BlobKey       string    `json:"blob_key,omitempty"`
+	Data          []byte    `json:"data,omitempty"`
+	SavedAt       time.Time `json:"saved_at"`
+}
+
+// CheckpointStore persists a checkpoint through the runtime's fenced,
+// blob-first path and returns the accepted sequence number.
+type CheckpointStore interface {
+	Save(ctx context.Context, checkpoint Checkpoint) (uint64, error)
+}
+
+// HostHelperRequest asks a trusted host runtime to invoke an operator-configured
+// helper for one authorized logical SecretRef. The helper name and parameters
+// are opaque to nib; raw secret values never cross the executor boundary.
+type HostHelperRequest struct {
+	Helper      string            `json:"helper"`
+	SecretName  string            `json:"secret_name"`
+	SecretScope string            `json:"secret_scope"`
+	Parameters  map[string]string `json:"parameters,omitempty"`
+}
+
+// HostHelperResult carries only non-secret host-helper configuration (for
+// example environment entries that point at a host-owned socket) to an
+// executor. Raw secret values are never returned.
+type HostHelperResult struct {
+	Env []string `json:"env,omitempty"`
+}
+
+// HostHelperRuntime is optionally implemented by a Runtime that mediates
+// operator-configured host helpers without exposing raw secret values to the
+// executor or sandbox.
+type HostHelperRuntime interface {
+	PrepareHostHelper(ctx context.Context, req HostHelperRequest) (HostHelperResult, error)
+}
+
+// Event is one opaque executor event emitted to the work-plane event stream.
+type Event struct {
+	Type      string          `json:"type"`
+	Payload   json.RawMessage `json:"payload,omitempty"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
+// EventSink accepts executor events.
+type EventSink interface {
+	Emit(ctx context.Context, event Event) error
+}
+
+// Decision describes one human decision request or response.
+type Decision struct {
+	ID     string          `json:"id"`
+	Prompt string          `json:"prompt,omitempty"`
+	Answer json.RawMessage `json:"answer,omitempty"`
+	Target string          `json:"target,omitempty"`
+}
+
+// DecisionClient is the executor-facing decision boundary.
+type DecisionClient interface {
+	Answer(ctx context.Context, decision Decision) error
+}
+
+// DecisionDrainer is the optional capability that returns pending runtime
+// decisions or human interjections for injection into the next session turn.
+type DecisionDrainer interface {
+	DrainDecisions(ctx context.Context) ([]Decision, error)
+}
+
+// Runtime is the capability surface handed to a TaskExecutor for one assigned
+// task. PauseRequested closes when a cooperative pause is requested.
+type Runtime interface {
+	Sandboxes() SandboxManager
+	LLMProxy() LLMProxyManager
+	Sessions() SessionManager
+	Artifacts() ArtifactStore
+	Checkpoints() CheckpointStore
+	Events() EventSink
+	Decisions() DecisionClient
+	PauseRequested() <-chan struct{}
+}
+
+// AssignedTask is the immutable task assignment delivered to an executor.
+type AssignedTask struct {
+	TaskID            string          `json:"task_id"`
+	Spec              model.TaskSpec  `json:"spec"`
+	Generation        uint64          `json:"generation"`
+	Attempt           uint64          `json:"attempt"`
+	LeaseID           string          `json:"lease_id"`
+	LeaseKey          string          `json:"lease_key"`
+	ProcessID         string          `json:"process_id,omitempty"`
+	AppID             string          `json:"app_id,omitempty"`
+	CheckpointSeq     uint64          `json:"checkpoint_seq,omitempty"`
+	CheckpointDigest  string          `json:"checkpoint_digest,omitempty"`
+	CheckpointBlobKey string          `json:"checkpoint_blob_key,omitempty"`
+	DecisionAnswer    json.RawMessage `json:"decision_answer,omitempty"`
+}
+
+// Outcome is the terminal settlement produced by an executor.
+type Outcome struct {
+	Status        model.TaskStatus    `json:"status"`
+	OutcomeDigest string              `json:"outcome_digest,omitempty"`
+	ArtifactRefs  []model.ArtifactRef `json:"artifact_refs,omitempty"`
+	FinishedAt    time.Time           `json:"finished_at,omitempty"`
+}

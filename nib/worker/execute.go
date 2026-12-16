@@ -1,0 +1,521 @@
+package worker
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/blob"
+	"github.com/lonegunmanb/sofa/nib/llmproxy"
+	"github.com/lonegunmanb/sofa/nib/model"
+	"github.com/lonegunmanb/sofa/nib/protocol"
+	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/lonegunmanb/sofa/nib/worker/secrets"
+)
+
+func (w *TaskWorker) runTask(act *activeTask) {
+	defer close(act.done)
+	defer w.removeActive(act)
+	defer act.clearSecrets()
+	defer act.closeProxy()
+	defer w.finalizePauseHandoff(act)
+	rt := newTaskRuntime(w, act)
+	defer rt.closeHostHelper()
+	defer rt.finalizeEvents()
+	outcome, execErr := w.executors.Execute(act.ctx, act.assign, rt)
+	rt.finalizeEvents()
+	if w.skipCompletion(act) {
+		return
+	}
+	outcome = normalizeOutcome(outcome, execErr, w.opts.Clock(), act.secrets)
+	if outcome.Status == model.TaskStatusWaitingHuman {
+		if !w.waitForHuman(act) {
+			w.suppressCompletion(act)
+		}
+		return
+	}
+	if !isTerminal(outcome.Status) {
+		return
+	}
+	w.settleTask(act, outcome)
+}
+
+func normalizeOutcome(outcome executor.Outcome, execErr error, now time.Time, sec *secrets.ResolvedSecrets) executor.Outcome {
+	if isTerminal(outcome.Status) {
+		if outcome.FinishedAt.IsZero() {
+			outcome.FinishedAt = now.UTC()
+		}
+		return outcome
+	}
+	if execErr == nil {
+		return outcome
+	}
+	message := execErr.Error()
+	if sec != nil {
+		message = sec.Scrub(message)
+	}
+	sum := sha256.Sum256([]byte(message))
+	digest := hex.EncodeToString(sum[:])
+	return executor.Outcome{Status: model.TaskStatusFailed, OutcomeDigest: digest, FinishedAt: now.UTC()}
+}
+
+func isTerminal(status model.TaskStatus) bool {
+	return status == model.TaskStatusSucceeded || status == model.TaskStatusFailed || status == model.TaskStatusCanceled
+}
+
+// SessionsForTask returns the live session registry of an actively executing task so a host-side
+// Sidecar Ask handler can resolve Work/QC sessions from outside the executor.
+func (w *TaskWorker) SessionsForTask(taskID string) *executor.SessionRegistry {
+	if w == nil || strings.TrimSpace(taskID) == "" {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, act := range w.active {
+		if act.assign.TaskID == taskID {
+			return act.sessions
+		}
+	}
+	return nil
+}
+
+func (w *TaskWorker) skipCompletion(act *activeTask) bool {
+	w.mu.Lock()
+	skip := act.paused || act.aborted || act.fenced
+	w.mu.Unlock()
+	if skip {
+		return true
+	}
+	return act.ctx.Err() != nil
+}
+
+func (w *TaskWorker) settleTask(act *activeTask, outcome executor.Outcome) {
+	outcome = scrubOutcome(outcome, act.secrets)
+	ctx, cancel := protocol.NewStepContext(context.Background(), protocol.DefaultStepRPCTimeout)
+	defer cancel()
+	_, _ = w.opts.Tasks.CompleteTask(ctx, &task.CompleteTaskReq{
+		TaskID:        act.assign.TaskID,
+		Generation:    act.assign.Generation,
+		Attempt:       act.assign.Attempt,
+		LeaseID:       act.assign.LeaseID,
+		Status:        outcome.Status,
+		OutcomeDigest: outcome.OutcomeDigest,
+		ArtifactRefs:  append([]model.ArtifactRef(nil), outcome.ArtifactRefs...),
+		FinishedAt:    outcome.FinishedAt,
+	})
+}
+
+const (
+	humanHandoffRetryInitial = 10 * time.Millisecond
+	humanHandoffRetryMax     = time.Second
+)
+
+func (w *TaskWorker) waitForHuman(act *activeTask) bool {
+	if w.opts.Tasks == nil {
+		return false
+	}
+	for attempt := 0; ; attempt++ {
+		if w.handoffInterrupted(act) {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(act.ctx, protocol.DefaultStepRPCTimeout)
+		resp, err := w.opts.Tasks.WaitForHuman(ctx, &task.WaitForHumanReq{
+			TaskID:     act.assign.TaskID,
+			Generation: act.assign.Generation,
+			Attempt:    act.assign.Attempt,
+			LeaseID:    act.assign.LeaseID,
+			Reason:     "executor requested a human decision",
+			ParkedAt:   w.opts.Clock().UTC(),
+		})
+		cancel()
+		if err == nil && resp != nil {
+			return resp.Accepted
+		}
+		delay := protocol.NextBackoff(attempt, humanHandoffRetryInitial, humanHandoffRetryMax)
+		if !w.waitHumanHandoffRetry(act, delay) {
+			return false
+		}
+	}
+}
+
+func (w *TaskWorker) handoffInterrupted(act *activeTask) bool {
+	if act == nil || act.ctx == nil || act.ctx.Err() != nil {
+		return true
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return act.paused || act.aborted || act.fenced
+}
+
+func (w *TaskWorker) waitHumanHandoffRetry(act *activeTask, delay time.Duration) bool {
+	if w.handoffInterrupted(act) {
+		return false
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-act.ctx.Done():
+		return false
+	case <-act.pauseCh:
+		return false
+	case <-timer.C:
+		return !w.handoffInterrupted(act)
+	}
+}
+
+func (w *TaskWorker) suppressCompletion(act *activeTask) {
+	w.mu.Lock()
+	act.suppressCompletion = true
+	w.mu.Unlock()
+}
+
+func scrubOutcome(outcome executor.Outcome, sec *secrets.ResolvedSecrets) executor.Outcome {
+	if sec == nil {
+		return outcome
+	}
+	outcome.OutcomeDigest = sec.Scrub(outcome.OutcomeDigest)
+	if len(outcome.ArtifactRefs) == 0 {
+		return outcome
+	}
+	refs := make([]model.ArtifactRef, len(outcome.ArtifactRefs))
+	for index, ref := range outcome.ArtifactRefs {
+		ref.Name = sec.Scrub(ref.Name)
+		ref.BlobKey = sec.Scrub(ref.BlobKey)
+		ref.Digest = sec.Scrub(ref.Digest)
+		refs[index] = ref
+	}
+	outcome.ArtifactRefs = refs
+	return outcome
+}
+
+func (w *TaskWorker) removeActive(act *activeTask) {
+	w.mu.Lock()
+	removed := false
+	for key, candidate := range w.active {
+		if candidate == act {
+			delete(w.active, key)
+			removed = true
+			break
+		}
+	}
+	if removed && !act.fenced && !act.suppressCompletion {
+		w.completed.record(w.processID, act.assign)
+	}
+	w.mu.Unlock()
+	act.cancel()
+}
+
+func (w *TaskWorker) pauseEpochFor(act *activeTask) uint64 {
+	if act == nil {
+		return 0
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if act.fenced || act.aborted {
+		return 0
+	}
+	return act.pauseEpoch
+}
+
+func (w *TaskWorker) recordPauseCheckpoint(act *activeTask, epoch uint64, err error) {
+	if act == nil || epoch == 0 {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if act.pauseEpoch != epoch || !act.paused || act.fenced || act.aborted {
+		return
+	}
+	if err == nil {
+		act.pauseAccepted = true
+		act.pauseErr = nil
+		return
+	}
+	if !act.pauseAccepted {
+		act.pauseErr = err
+	}
+}
+
+func (w *TaskWorker) finalizePauseHandoff(act *activeTask) {
+	if act == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if act.pauseEpoch == 0 || act.fenced {
+		return
+	}
+	key := pauseHandoffKeyForAssign(act.assign, w.processID)
+	if act.aborted {
+		w.pauseHandoffs.record(key, pauseHandoffResult{
+			status: http.StatusConflict,
+			reason: "pause checkpoint handoff was interrupted by abort",
+		})
+		return
+	}
+	if act.pauseAccepted {
+		w.pauseHandoffs.record(key, pauseHandoffResult{accepted: true, status: http.StatusOK})
+		return
+	}
+	result := pauseHandoffFailure(act.pauseErr)
+	if act.secrets != nil {
+		result.reason = act.secrets.Scrub(result.reason)
+	}
+	act.suppressCompletion = true
+	w.pauseHandoffs.record(key, result)
+}
+
+type taskRuntime struct {
+	worker     *TaskWorker
+	assign     executor.AssignedTask
+	pauseCh    <-chan struct{}
+	cp         *taskCheckpointStore
+	secrets    *secrets.ResolvedSecrets
+	events     *scrubbingEventSink
+	proxy      *llmproxy.Attempt
+	sessions   *executor.SessionRegistry
+	hostHelper *hostHelperState
+}
+
+func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
+	rt := &taskRuntime{
+		worker:     w,
+		assign:     act.assign,
+		pauseCh:    act.pauseCh,
+		secrets:    act.secrets,
+		events:     newScrubbingEventSink(w.opts.EventSink, act.secrets),
+		proxy:      act.proxy,
+		sessions:   act.sessions,
+		hostHelper: newHostHelperState(),
+	}
+	rt.cp = &taskCheckpointStore{
+		worker:  w,
+		act:     act,
+		assign:  act.assign,
+		lastSeq: act.assign.CheckpointSeq,
+		secrets: act.secrets,
+	}
+	return rt
+}
+
+func (r *taskRuntime) Sandboxes() executor.SandboxManager { return nil }
+
+func (r *taskRuntime) LLMProxy() executor.LLMProxyManager {
+	if r.proxy == nil {
+		return nil
+	}
+	return r.proxy
+}
+
+func (r *taskRuntime) Sessions() executor.SessionManager {
+	if r == nil {
+		return nil
+	}
+	return r.sessions
+}
+func (r *taskRuntime) Decisions() executor.DecisionClient {
+	if r == nil || r.worker == nil {
+		return nil
+	}
+	return &taskDecisionRuntime{worker: r.worker, assign: r.assign}
+}
+func (r *taskRuntime) PauseRequested() <-chan struct{}       { return r.pauseCh }
+func (r *taskRuntime) Checkpoints() executor.CheckpointStore { return r.cp }
+
+type taskDecisionRuntime struct {
+	worker *TaskWorker
+	assign executor.AssignedTask
+}
+
+func (r *taskDecisionRuntime) Answer(ctx context.Context, decision executor.Decision) error {
+	if r == nil || r.worker == nil || r.worker.opts.Tasks == nil {
+		return errors.New("nib worker: task client is unavailable")
+	}
+	if strings.TrimSpace(decision.ID) == "" {
+		return errors.New("nib worker: decision_id is required")
+	}
+	resp, err := r.worker.opts.Tasks.SubmitDecision(ctx, &task.SubmitDecisionReq{
+		TaskID:     r.assign.TaskID,
+		Generation: r.assign.Generation,
+		DecisionID: decision.ID,
+		Answer:     append(json.RawMessage(nil), decision.Answer...),
+		AnsweredAt: r.worker.opts.Clock().UTC(),
+	})
+	if err != nil {
+		return err
+	}
+	if resp == nil || !resp.Accepted {
+		reason := "decision rejected"
+		if resp != nil && strings.TrimSpace(resp.Reason) != "" {
+			reason = resp.Reason
+		}
+		return errors.New(reason)
+	}
+	return nil
+}
+
+func (r *taskDecisionRuntime) DrainDecisions(ctx context.Context) ([]executor.Decision, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return r.worker.drainDecisionsForTask(r.assign.TaskID), nil
+}
+
+// EnqueueDecision queues one runtime decision/interjection for an active task.
+// It reports whether a matching execution was found.
+func (w *TaskWorker) EnqueueDecision(taskID string, decision executor.Decision) bool {
+	if w == nil || strings.TrimSpace(taskID) == "" {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, act := range w.active {
+		if act != nil && act.assign.TaskID == taskID {
+			act.enqueueDecision(decision)
+			return true
+		}
+	}
+	return false
+}
+
+func (w *TaskWorker) drainDecisionsForTask(taskID string) []executor.Decision {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, act := range w.active {
+		if act != nil && act.assign.TaskID == taskID {
+			return act.drainDecisions()
+		}
+	}
+	return nil
+}
+
+func (r *taskRuntime) Events() executor.EventSink {
+	if r.events == nil {
+		return nil
+	}
+	return r.events
+}
+
+func (r *taskRuntime) finalizeEvents() {
+	if r.events == nil {
+		return
+	}
+	ctx, cancel := protocol.NewStepContext(context.Background(), protocol.DefaultStepRPCTimeout)
+	defer cancel()
+	_ = r.events.Finalize(ctx)
+}
+
+func (r *taskRuntime) Secrets() executor.SecretAccess {
+	if r.secrets == nil {
+		return nil
+	}
+	return r.secrets
+}
+
+func (r *taskRuntime) Artifacts() executor.ArtifactStore {
+	if r.worker.opts.BlobStore == nil {
+		return nil
+	}
+	return blobArtifactStore{Store: r.worker.opts.BlobStore}
+}
+
+type blobArtifactStore struct {
+	blob.Store
+}
+
+type taskCheckpointStore struct {
+	worker  *TaskWorker
+	act     *activeTask
+	assign  executor.AssignedTask
+	mu      sync.Mutex
+	lastSeq uint64
+	secrets *secrets.ResolvedSecrets
+}
+
+func (s *taskCheckpointStore) Save(ctx context.Context, cp executor.Checkpoint) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	epoch := s.worker.pauseEpochFor(s.act)
+	seq, err := s.saveLocked(ctx, cp)
+	s.worker.recordPauseCheckpoint(s.act, epoch, err)
+	return seq, err
+}
+
+func (s *taskCheckpointStore) saveLocked(ctx context.Context, cp executor.Checkpoint) (uint64, error) {
+	nextSeq := s.lastSeq + 1
+	if cp.Seq != 0 && cp.Seq != nextSeq {
+		return 0, fmt.Errorf("%w: got %d, want %d", ErrCheckpointSequence, cp.Seq, nextSeq)
+	}
+	cp = s.scrubCheckpoint(cp)
+	key, digest, err := s.persistBlob(ctx, cp, nextSeq)
+	if err != nil {
+		return 0, err
+	}
+	savedAt := cp.SavedAt
+	if savedAt.IsZero() {
+		savedAt = s.worker.opts.Clock()
+	}
+	resp, err := s.worker.opts.Tasks.Checkpoint(ctx, &task.CheckpointReq{
+		TaskID:        s.assign.TaskID,
+		Generation:    s.assign.Generation,
+		Attempt:       s.assign.Attempt,
+		LeaseID:       s.assign.LeaseID,
+		CheckpointSeq: nextSeq,
+		OutcomeDigest: digest,
+		BlobKey:       key,
+		SavedAt:       savedAt.UTC(),
+	})
+	if err != nil {
+		return 0, err
+	}
+	if resp == nil || !resp.Accepted {
+		reason := "task actor rejected checkpoint"
+		if resp != nil && resp.Reason != "" {
+			reason = resp.Reason
+		}
+		return 0, fmt.Errorf("%w: %s", ErrCheckpointRejected, reason)
+	}
+	s.lastSeq = nextSeq
+	return nextSeq, nil
+}
+
+func (s *taskCheckpointStore) scrubCheckpoint(cp executor.Checkpoint) executor.Checkpoint {
+	if s == nil || s.secrets == nil {
+		return cp
+	}
+	cp.OutcomeDigest = s.secrets.Scrub(cp.OutcomeDigest)
+	cp.BlobKey = s.secrets.Scrub(cp.BlobKey)
+	if len(cp.Data) > 0 {
+		cp.Data = s.secrets.ScrubJSON(cp.Data)
+	}
+	return cp
+}
+
+func (s *taskCheckpointStore) persistBlob(ctx context.Context, cp executor.Checkpoint, seq uint64) (string, string, error) {
+	key := cp.BlobKey
+	if len(cp.Data) == 0 {
+		return key, cp.OutcomeDigest, nil
+	}
+	if s.worker.opts.BlobStore == nil {
+		return "", "", ErrNoBlobStore
+	}
+	if key == "" {
+		key = fmt.Sprintf("%s/g%d-a%d/checkpoints/%d.json", s.assign.TaskID, s.assign.Generation, s.assign.Attempt, seq)
+	}
+	sum := sha256.Sum256(cp.Data)
+	digest := hex.EncodeToString(sum[:])
+	meta, err := s.worker.opts.BlobStore.Put(ctx, key, bytes.NewReader(cp.Data), digest)
+	if err != nil {
+		return "", "", err
+	}
+	return meta.Key, meta.SHA256, nil
+}

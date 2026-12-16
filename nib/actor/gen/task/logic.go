@@ -78,6 +78,28 @@ func (l *TaskLogic) Checkpoint(_ TaskCtrl, dom TaskDomain, req *tasktypes.Checkp
 	}
 }
 
+// BindLease binds a registry-granted lease to the task's next attempt.
+func (l *TaskLogic) BindLease(_ TaskCtrl, dom TaskDomain, req *tasktypes.BindLeaseReq) (TaskDomain, BindOutcome, *tasktypes.BindLeaseResp, error) {
+	verdict, resp := taskdomain.BindLease(&dom, req, l.clock())
+	switch verdict {
+	case taskdomain.BindAccepted:
+		return dom, BindAccepted, resp, nil
+	case taskdomain.BindDuplicate:
+		return dom, BindDuplicate, resp, nil
+	default:
+		return dom, BindRejected, resp, nil
+	}
+}
+
+// WorkerDead requeues a task whose active worker lease was declared DEAD.
+func (l *TaskLogic) WorkerDead(_ TaskCtrl, dom TaskDomain, req *tasktypes.WorkerDeadReq) (TaskDomain, WorkerDeadOutcome, *tasktypes.WorkerDeadResp, error) {
+	verdict, resp := taskdomain.WorkerDead(&dom, req, l.clock())
+	if verdict == taskdomain.WorkerDeadRequeued {
+		return dom, WorkerDeadRequeued, resp, nil
+	}
+	return dom, WorkerDeadIgnored, resp, nil
+}
+
 // CompleteTask delegates to the terminal settlement decision.
 func (l *TaskLogic) CompleteTask(_ TaskCtrl, dom TaskDomain, req *tasktypes.CompleteTaskReq) (TaskDomain, CompleteOutcome, *tasktypes.CompleteTaskResp, error) {
 	verdict, resp, err := taskdomain.Complete(&dom, req, l.clock())
@@ -115,6 +137,19 @@ func (l *TaskLogic) ResumeTask(_ TaskCtrl, dom TaskDomain, req *tasktypes.Resume
 		return dom, ResumeStale, resp, nil
 	default:
 		return dom, ResumeRejected, resp, nil
+	}
+}
+
+// WaitForHuman parks an active attempt for a human decision.
+func (l *TaskLogic) WaitForHuman(_ TaskCtrl, dom TaskDomain, req *tasktypes.WaitForHumanReq) (TaskDomain, WaitHumanOutcome, *tasktypes.WaitForHumanResp, error) {
+	verdict, resp := taskdomain.WaitForHuman(&dom, req, l.clock())
+	switch verdict {
+	case taskdomain.WaitHumanAccepted:
+		return dom, WaitHumanAccepted, resp, nil
+	case taskdomain.WaitHumanDuplicate:
+		return dom, WaitHumanDuplicate, resp, nil
+	default:
+		return dom, WaitHumanRejected, resp, nil
 	}
 }
 
@@ -168,6 +203,10 @@ func (l *TaskLogic) ConfirmRelease(_ TaskCtrl, dom TaskDomain, req *tasktypes.Co
 		return dom, TaskReleaseCleared, resp, nil
 	case taskdomain.ReleasePaused:
 		return dom, TaskReleasePaused, resp, nil
+	case taskdomain.ReleaseRequeued:
+		return dom, TaskReleaseRequeued, resp, nil
+	case taskdomain.ReleaseWaitingHuman:
+		return dom, TaskReleaseWaitingHuman, resp, nil
 	case taskdomain.ReleaseUnknown:
 		return dom, TaskReleaseUnknown, resp, nil
 	default:

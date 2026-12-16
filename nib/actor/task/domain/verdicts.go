@@ -28,6 +28,23 @@ const (
 	CompleteRejected  CompleteVerdict = "rejected"
 )
 
+// BindVerdict is the lease-binding verdict.
+type BindVerdict string
+
+const (
+	BindAccepted  BindVerdict = "accepted"
+	BindDuplicate BindVerdict = "duplicate"
+	BindRejected  BindVerdict = "rejected"
+)
+
+// WorkerDeadVerdict is the dead-worker notice verdict.
+type WorkerDeadVerdict string
+
+const (
+	WorkerDeadRequeued WorkerDeadVerdict = "requeued"
+	WorkerDeadIgnored  WorkerDeadVerdict = "ignored"
+)
+
 // DecisionVerdict is the human-answer verdict.
 type DecisionVerdict string
 
@@ -54,6 +71,15 @@ const (
 	PauseRejected PauseVerdict = "rejected"
 )
 
+// WaitHumanVerdict is the human-wait handoff verdict.
+type WaitHumanVerdict string
+
+const (
+	WaitHumanAccepted  WaitHumanVerdict = "accepted"
+	WaitHumanDuplicate WaitHumanVerdict = "duplicate"
+	WaitHumanRejected  WaitHumanVerdict = "rejected"
+)
+
 // CancelVerdict is the cancellation verdict.
 type CancelVerdict string
 
@@ -76,10 +102,12 @@ const (
 type ReleaseVerdict string
 
 const (
-	ReleaseCleared  ReleaseVerdict = "cleared"
-	ReleasePaused   ReleaseVerdict = "paused"
-	ReleaseUnknown  ReleaseVerdict = "unknown"
-	ReleaseRejected ReleaseVerdict = "rejected"
+	ReleaseCleared      ReleaseVerdict = "cleared"
+	ReleasePaused       ReleaseVerdict = "paused"
+	ReleaseRequeued     ReleaseVerdict = "requeued"
+	ReleaseWaitingHuman ReleaseVerdict = "waiting_human"
+	ReleaseUnknown      ReleaseVerdict = "unknown"
+	ReleaseRejected     ReleaseVerdict = "rejected"
 )
 
 // SweepVerdict is the reminder flush verdict.

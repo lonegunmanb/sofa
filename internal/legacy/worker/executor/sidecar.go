@@ -126,9 +126,10 @@ func (r LiveSessionRecord) Clone() LiveSessionRecord {
 // read-only sidecar ask can fork from them. It is safe for concurrent use and never stores a live
 // Session, Opener or container handle.
 type LiveSessionRegistry struct {
-	mu      sync.RWMutex
-	records map[string]LiveSessionRecord
-	active  string
+	mu         sync.RWMutex
+	records    map[string]LiveSessionRecord
+	active     string
+	onRegister func(LiveSessionRecord)
 }
 
 // NewLiveSessionRegistry returns an empty registry.
@@ -148,13 +149,28 @@ func (r *LiveSessionRegistry) Register(rec LiveSessionRecord) bool {
 	stored.Role = role
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.records == nil {
 		r.records = make(map[string]LiveSessionRecord, 2)
 	}
 	r.records[role] = stored
 	r.active = role
+	observer := r.onRegister
+	r.mu.Unlock()
+	if observer != nil {
+		observer(stored.Clone())
+	}
 	return true
+}
+
+// SetObserver installs a callback invoked after each successful registration. The runtime bridge
+// uses it to mirror live sessions into a host-visible session manager without changing callers.
+func (r *LiveSessionRegistry) SetObserver(observer func(LiveSessionRecord)) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.onRegister = observer
+	r.mu.Unlock()
 }
 
 // ActiveRole returns the role of the most recently registered session, or "" when nothing has been

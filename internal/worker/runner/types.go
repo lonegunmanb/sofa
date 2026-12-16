@@ -365,6 +365,9 @@ type NodeExecutionRequest struct {
 	// PreviousEpochReference is filled by Run after extraction so every Work session can mount the
 	// read-only previous-baseline protocol tools. It is nil when no candidate could be restored.
 	PreviousEpochReference *session.PreviousEpochReference
+	// RequiredCheckpointSeq pins the sequence nib assigned for resume. When non-zero, recovery
+	// must restore that exact verified checkpoint instead of falling back to a fresh workspace.
+	RequiredCheckpointSeq uint64
 
 	// PauseRequested is the pull-based cooperative-pause signal handed to the Work session. It is nil
 	// when the controller has no pause channel, and it is never serialized because functions cannot be.
@@ -402,12 +405,16 @@ type MergeCandidateRequest struct {
 	// integration work happens and integrates that exact object.
 	CandidateCommitSHA string
 	// Strategy selects the integration strategy (rebase, merge, squash); empty normalizes to rebase.
-	Strategy      string
-	Auth          git.AuthConfig
-	Sandbox       sandboxspec.SandboxConfig
-	Gatekeepers   []workerspec.GatekeeperConfig
-	GitAdapter    git.Adapter
-	Ledger        *git.Ledger
+	Strategy    string
+	Auth        git.AuthConfig
+	Sandbox     sandboxspec.SandboxConfig
+	Gatekeepers []workerspec.GatekeeperConfig
+	GitAdapter  git.Adapter
+	Ledger      *git.Ledger
+	// AttemptScope, when set, derives the physical g{generation}-a{attempt}
+	// target branch before ownership registration so the ledger pins the exact
+	// branch that will be created and pushed.
+	AttemptScope  *attemptScope
 	SandboxEngine sandboxruntime.Engine
 	BundleDir     string
 	ImportsDir    string

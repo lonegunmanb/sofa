@@ -265,6 +265,13 @@ func (o *GRPCClientOpener) Open(ctx context.Context, cfg SessionConfig) (Session
 			cfg.ForkFromSessionID, cfg.ResumeSessionID,
 		)
 	}
+	if cfg.LLMProxy != nil {
+		adapted, err := ApplyLLMProxyToSession(cfg, *cfg.LLMProxy)
+		if err != nil {
+			return nil, err
+		}
+		cfg = adapted
+	}
 	req := toProtoOpenSessionRequest(cfg)
 	callCtx, cancel := o.openCallContext(ctx)
 	defer cancel()

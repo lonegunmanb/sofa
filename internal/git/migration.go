@@ -68,7 +68,7 @@ func (a *CLIAdapter) BuildMigrationStart(ctx context.Context, workspaceDir strin
 		return MigrationStartResult{}, err
 	}
 
-	env, secrets, cleanup, err := a.buildAuthEnv(req.Auth)
+	env, secrets, cleanup, err := a.buildAuthEnvCtx(ctx, req.RepoURL, req.Auth)
 	if err != nil {
 		return MigrationStartResult{}, err
 	}
@@ -313,7 +313,7 @@ func (a *CLIAdapter) CheckoutCommit(ctx context.Context, workspaceDir, commitSHA
 	if !IsValidCommitSHA(commitSHA) {
 		return fmt.Errorf("%w: %q", ErrInvalidBaseSHA, commitSHA)
 	}
-	env, secrets, cleanup, err := a.buildAuthEnv(AuthConfig{})
+	env, secrets, cleanup, err := a.buildAuthEnvCtx(ctx, "", AuthConfig{})
 	if err != nil {
 		return err
 	}
@@ -340,7 +340,7 @@ func (a *CLIAdapter) EnsureMigrationCommit(ctx context.Context, workspaceDir, re
 	if !IsValidCommitSHA(commitSHA) {
 		return false, fmt.Errorf("%w: %q", ErrInvalidBaseSHA, commitSHA)
 	}
-	env, secrets, cleanup, err := a.buildAuthEnv(auth)
+	env, secrets, cleanup, err := a.buildAuthEnvCtx(ctx, repoURL, auth)
 	if err != nil {
 		return false, err
 	}

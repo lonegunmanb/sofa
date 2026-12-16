@@ -166,6 +166,94 @@ func TestDecisionAnsweredRequiresTwoKeyResume(t *testing.T) {
 	assert.Equal(t, uint64(1), st.Task.AppliedControlVersion)
 }
 
+func TestWaitForHumanParksUntilReleaseThenAcceptsDecisionResume(t *testing.T) {
+	st := NewState()
+	seedActiveTask(t, &st, 1)
+
+	for _, req := range []*tasktypes.WaitForHumanReq{
+		{TaskID: st.Task.TaskID, Generation: 1, Attempt: 1, LeaseID: "lease-1"},
+		{TaskID: st.Task.TaskID, Generation: 1, Attempt: 2, LeaseID: "lease-old"},
+		{TaskID: st.Task.TaskID, Generation: 2, Attempt: 2, LeaseID: "lease-1"},
+	} {
+		verdict, resp := WaitForHuman(&st, req, testNow())
+		assert.Equal(t, WaitHumanRejected, verdict, "%+v", resp)
+		assert.Equal(t, model.TaskStatusRunning, st.Task.Status)
+		assert.Equal(t, "lease-1", st.Task.LeaseID)
+		assert.Empty(t, st.PendingReleases)
+	}
+
+	verdict, resp := WaitForHuman(&st, &tasktypes.WaitForHumanReq{
+		TaskID: st.Task.TaskID, Generation: 1, Attempt: 2, LeaseID: "lease-1",
+		Reason: "which database?", ParkedAt: testNow(),
+	}, testNow())
+	require.Equal(t, WaitHumanAccepted, verdict, "%+v", resp)
+	assert.Equal(t, model.TaskStatusPausing, st.Task.Status)
+	assert.True(t, st.Task.WaitForHumanAfterRelease)
+	assert.Empty(t, st.Task.LeaseID)
+	require.Len(t, st.PendingReleases, 1)
+
+	dup, dupResp := WaitForHuman(&st, &tasktypes.WaitForHumanReq{
+		TaskID: st.Task.TaskID, Generation: 1, Attempt: 2, LeaseID: "lease-1",
+	}, testNow())
+	assert.Equal(t, WaitHumanDuplicate, dup, "%+v", dupResp)
+	assert.Len(t, st.PendingReleases, 1)
+
+	rv, _ := ConfirmRelease(&st, &tasktypes.ConfirmReleaseReq{
+		TaskID: st.Task.TaskID, Generation: 1, LeaseID: "lease-1", Closed: false,
+	}, testNow())
+	assert.Equal(t, ReleaseRejected, rv)
+	assert.Equal(t, model.TaskStatusPausing, st.Task.Status)
+
+	rv, releaseResp := ConfirmRelease(&st, &tasktypes.ConfirmReleaseReq{
+		TaskID: st.Task.TaskID, Generation: 1, LeaseID: "lease-1", Closed: true,
+	}, testNow())
+	require.Equal(t, ReleaseWaitingHuman, rv, "%+v", releaseResp)
+	assert.Equal(t, model.TaskStatusWaitingHuman, st.Task.Status)
+	assert.Empty(t, st.PendingReleases)
+
+	bad, badResp := SubmitDecision(&st, &tasktypes.SubmitDecisionReq{
+		TaskID: st.Task.TaskID, Generation: 2, DecisionID: "d1",
+	}, testNow())
+	assert.Equal(t, DecisionRejected, bad, "%+v", badResp)
+	accepted, accResp := SubmitDecision(&st, &tasktypes.SubmitDecisionReq{
+		TaskID: st.Task.TaskID, Generation: 1, DecisionID: "d1", Answer: []byte(`"postgres"`),
+	}, testNow())
+	require.Equal(t, DecisionAccepted, accepted, "%+v", accResp)
+	assert.Equal(t, model.TaskStatusDecisionAnswered, st.Task.Status)
+
+	resumeVerdict, _ := Resume(&st, &tasktypes.ResumeTaskReq{TaskID: st.Task.TaskID, Generation: 1, ControlVersion: 1}, testNow())
+	assert.Equal(t, ResumeRejected, resumeVerdict)
+	resumeVerdict, resumeResp := Resume(&st, &tasktypes.ResumeTaskReq{
+		TaskID: st.Task.TaskID, Generation: 1, ControlVersion: 1, DecisionID: "d1",
+	}, testNow())
+	require.Equal(t, ResumeAccepted, resumeVerdict, "%+v", resumeResp)
+	assert.Equal(t, model.TaskStatusQueued, st.Task.Status)
+	assert.Equal(t, uint64(3), st.Task.Attempt)
+}
+
+func TestCancellationDuringWaitForHumanStaysTerminal(t *testing.T) {
+	st := NewState()
+	seedActiveTask(t, &st, 1)
+	verdict, resp := WaitForHuman(&st, &tasktypes.WaitForHumanReq{
+		TaskID: st.Task.TaskID, Generation: 1, Attempt: 2, LeaseID: "lease-1",
+	}, testNow())
+	require.Equal(t, WaitHumanAccepted, verdict, "%+v", resp)
+
+	cv, cresp, err := Cancel(&st, &tasktypes.CancelTaskReq{
+		TaskID: st.Task.TaskID, Generation: 1, ControlVersion: 1, Reason: "operator canceled",
+	}, testNow())
+	require.NoError(t, err)
+	require.Equal(t, CancelAccepted, cv, "%+v", cresp)
+	assert.Equal(t, model.TaskStatusCanceled, st.Task.Status)
+	assert.False(t, st.Task.WaitForHumanAfterRelease)
+
+	rv, _ := ConfirmRelease(&st, &tasktypes.ConfirmReleaseReq{
+		TaskID: st.Task.TaskID, Generation: 1, LeaseID: "lease-1", Closed: true,
+	}, testNow())
+	assert.Equal(t, ReleaseCleared, rv)
+	assert.Equal(t, model.TaskStatusCanceled, st.Task.Status, "cancellation must never converge to WAITING_HUMAN")
+}
+
 func TestPauseConvergesToZeroLeaseOnlyAfterClosedClaims(t *testing.T) {
 	st := NewState()
 	seedActiveTask(t, &st, 1)

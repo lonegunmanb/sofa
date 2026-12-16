@@ -713,3 +713,80 @@ func TestAnchorBranchesAtCommitsFirstPublicationIsCreateOnly(t *testing.T) {
 	require.NotNil(t, push)
 	require.Contains(t, push, "--force-with-lease=refs/heads/"+absent+":")
 }
+
+func TestBuildAuthEnvCtxUsesRuntimePreparedHelper(t *testing.T) {
+	tokenRef := "SOFA_RUNTIME_GIT_TOKEN"
+	sshRef := "SOFA_RUNTIME_GIT_SSH_KEY"
+	repoURL := "https://github.com/acme/repo.git"
+
+	var (
+		calledRepo  string
+		calledToken string
+		calledSSH   string
+	)
+	adapter := NewCLIAdapter(CLIAdapterOptions{
+		LookupEnv: func(string) (string, bool) { return "", false },
+		PrepareAuth: func(_ context.Context, repoURL string, auth AuthConfig) ([]string, error) {
+			calledRepo = repoURL
+			if auth.TokenRef != nil {
+				calledToken = *auth.TokenRef
+			}
+			if auth.SSHKeyRef != nil {
+				calledSSH = *auth.SSHKeyRef
+			}
+			return []string{
+				"GIT_TERMINAL_PROMPT=0",
+				"GIT_CONFIG_COUNT=2",
+				"GIT_CONFIG_KEY_0=credential.helper",
+				"GIT_CONFIG_VALUE_0=",
+				"GIT_CONFIG_KEY_1=credential.helper",
+				"GIT_CONFIG_VALUE_1=cache --socket=/host/cred.sock",
+			}, nil
+		},
+	})
+
+	// Mutual exclusion is rejected before consulting the host helper.
+	_, _, _, err := adapter.buildAuthEnvCtx(context.Background(), repoURL, AuthConfig{TokenRef: &tokenRef, SSHKeyRef: &sshRef})
+	require.Error(t, err)
+	require.Empty(t, calledRepo)
+
+	env, secrets, cleanup, err := adapter.buildAuthEnvCtx(context.Background(), repoURL, AuthConfig{TokenRef: &tokenRef})
+	require.NoError(t, err)
+	defer cleanup()
+	require.Equal(t, repoURL, calledRepo)
+	require.Equal(t, tokenRef, calledToken)
+	require.Empty(t, calledSSH)
+	require.Empty(t, secrets, "host-mediated auth must not resolve raw secret values into the plugin")
+	require.Contains(t, env, "GIT_TERMINAL_PROMPT=0")
+	require.Contains(t, env, "GIT_CONFIG_VALUE_1=cache --socket=/host/cred.sock")
+
+	// The prepared env must reach the actual Git invocation.
+	var observedEnv []string
+	adapter.runGitHook = func(_ context.Context, _ string, workDirEnv, _ []string, args ...string) (string, string, int, error) {
+		observedEnv = append([]string(nil), workDirEnv...)
+		return "0123456789abcdef0123456789abcdef01234567\trefs/heads/main\n", "", 0, nil
+	}
+	var authEnv []string
+	adapter.PrepareAuth = func(_ context.Context, _ string, _ AuthConfig) ([]string, error) {
+		authEnv = []string{"GIT_CONFIG_VALUE_1=cache --socket=/host/cred.sock"}
+		return authEnv, nil
+	}
+	sha, err := adapter.ResolveBranchSHA(context.Background(), repoURL, "main", AuthConfig{SSHKeyRef: &sshRef})
+	require.NoError(t, err)
+	require.Equal(t, "0123456789abcdef0123456789abcdef01234567", sha)
+	require.Contains(t, observedEnv, "GIT_CONFIG_VALUE_1=cache --socket=/host/cred.sock")
+
+	// A host refusal fails closed.
+	adapter.PrepareAuth = func(context.Context, string, AuthConfig) ([]string, error) {
+		return nil, fmt.Errorf("git credential mediaton refused")
+	}
+	_, err = adapter.ResolveBranchSHA(context.Background(), repoURL, "main", AuthConfig{TokenRef: &tokenRef})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "refused")
+
+	// A host helper that returns no configuration for a referenced credential also fails closed.
+	adapter.PrepareAuth = func(context.Context, string, AuthConfig) ([]string, error) { return nil, nil }
+	_, _, _, err = adapter.buildAuthEnvCtx(context.Background(), repoURL, AuthConfig{TokenRef: &tokenRef})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "no helper configuration")
+}

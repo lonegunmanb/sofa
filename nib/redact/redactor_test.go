@@ -303,3 +303,111 @@ func TestScrubStreamChunkWithoutPatternsEmitsEverything(t *testing.T) {
 	assert.Equal(t, string(raw), emitted)
 	assert.Empty(t, remaining)
 }
+
+func TestScrubStreamPrefixEmitsUnrelatedTextWithoutHoldback(t *testing.T) {
+	t.Parallel()
+
+	r := redact.New([]string{"sk-live-0123456789abcdef"})
+	emitted, remaining := r.ScrubStreamPrefix([]byte("status ok\n"), 8192)
+	assert.Equal(t, "status ok\n", emitted)
+	assert.Empty(t, remaining)
+}
+
+func TestScrubStreamPrefixHoldsOnlyPartialSecretTail(t *testing.T) {
+	t.Parallel()
+
+	const secret = "sk-live-0123456789abcdef"
+	r := redact.New([]string{secret})
+
+	emitted, remaining := r.ScrubStreamPrefix([]byte("status "+secret[:10]), 8192)
+	assert.Equal(t, "status ", emitted)
+	assert.Equal(t, secret[:10], string(remaining))
+
+	next, rest := r.ScrubStreamPrefix(append(remaining, []byte(secret[10:]+" done")...), 8192)
+	combined := next + r.Scrub(string(rest))
+	assert.Equal(t, "[redacted] done", combined)
+	assert.NotContains(t, combined, secret)
+}
+
+func TestScrubStreamPrefixDoesNotPrematurelyRedactPrefixOverlappingPattern(t *testing.T) {
+	t.Parallel()
+
+	r := redact.New([]string{"abcd", "abcdefgh"})
+
+	emitted, remaining := r.ScrubStreamPrefix([]byte("abcd"), 8192)
+	assert.Empty(t, emitted, "a shorter pattern that is a prefix of a longer one must be held")
+	assert.Equal(t, "abcd", string(remaining))
+
+	next, rest := r.ScrubStreamPrefix(append(remaining, []byte("efgh")...), 8192)
+	assert.Equal(t, "[redacted]", next)
+	assert.Empty(t, rest)
+
+	emitted, remaining = r.ScrubStreamPrefix([]byte("abcd"), 8192)
+	require.Empty(t, emitted)
+	next, rest = r.ScrubStreamPrefix(append(remaining, []byte("xy")...), 8192)
+	assert.Equal(t, "[redacted]xy", next)
+	assert.Empty(t, rest)
+}
+
+func TestScrubStreamPrefixHandles8KiBBoundary(t *testing.T) {
+	t.Parallel()
+
+	const secret = "sk-live-boundary-0123456789ABCDEFGHIJ"
+	r := redact.New([]string{secret})
+	prefix := strings.Repeat("x", 8192-len(secret)/2)
+	stream := prefix + secret + "\ntail\n"
+	chunks := []string{stream[:8192], stream[8192:8195], stream[8195:]}
+
+	var emitted strings.Builder
+	remaining := []byte{}
+	for _, chunk := range chunks {
+		out, rest := r.ScrubStreamPrefix(append(append([]byte(nil), remaining...), []byte(chunk)...), 8192)
+		assert.NotContains(t, out, secret[:12])
+		emitted.WriteString(out)
+		remaining = rest
+	}
+	emitted.WriteString(r.Scrub(string(remaining)))
+
+	out := emitted.String()
+	assert.NotContains(t, out, secret)
+	assert.NotContains(t, out, secret[:12])
+	assert.Equal(t, 1, strings.Count(out, "[redacted]"))
+	assert.True(t, strings.HasSuffix(out, "\ntail\n"))
+}
+
+func TestScrubStreamPrefixMatchesScrubAcrossArbitraryChunkings(t *testing.T) {
+	t.Parallel()
+
+	const (
+		llmSecret = "sk-live-0123456789abcdef"
+		gitSecret = "ghp_abcdefgh12345678"
+	)
+	r := redact.New([]string{llmSecret, gitSecret, "prefix-secret-overlap"})
+	stream := "log1 " + llmSecret + " log2 " + gitSecret + " log3 prefix-secret-overlap end"
+	want := r.Scrub(stream)
+
+	for _, size := range []int{1, 2, 3, 5, 7, 13, 64, 8192} {
+		var emitted strings.Builder
+		remaining := []byte{}
+		for start := 0; start < len(stream); start += size {
+			end := min(start+size, len(stream))
+			chunk := append(append([]byte(nil), remaining...), []byte(stream[start:end])...)
+			out, rest := r.ScrubStreamPrefix(chunk, 8192)
+			emitted.WriteString(out)
+			remaining = rest
+		}
+		emitted.WriteString(r.Scrub(string(remaining)))
+		assert.Equal(t, want, emitted.String(), "chunk size %d", size)
+	}
+}
+
+func TestScrubStreamPrefixBinaryNoiseAdvancesBounded(t *testing.T) {
+	t.Parallel()
+
+	r := redact.New([]string{"0123456789"})
+	raw := bytes.Repeat([]byte{0x80}, 24576)
+	emitted, remaining := r.ScrubStreamPrefix(raw, 8192)
+	assert.Equal(t, len(raw), len(emitted)+len(remaining))
+	assert.Greater(t, len(emitted), 16384)
+	assert.LessOrEqual(t, len(remaining), 16)
+}

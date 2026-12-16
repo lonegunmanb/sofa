@@ -1,0 +1,473 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/model"
+	"github.com/lonegunmanb/sofa/nib/sched"
+	"github.com/lonegunmanb/sofa/nib/worker"
+)
+
+const defaultDispatcherInterval = 200 * time.Millisecond
+
+var (
+	errDispatcherNoTasks    = errors.New("nib server: dispatcher task client is nil")
+	errDispatcherNoRegistry = errors.New("nib server: dispatcher registry client is nil")
+)
+
+// Dispatcher drives placement for queued tasks: it claims a worker slot,
+// binds the lease to the task attempt, starts execution, and compensates a
+// rejected bind or failed dispatch by releasing the claim.
+type Dispatcher struct {
+	Tasks    TaskClient
+	Registry RegistryClient
+	Workers  WorkerInvoker
+	Hub      *WSHub
+	Clock    func() time.Time
+	Interval time.Duration
+
+	mu      sync.Mutex
+	tracked map[string]*trackedTask
+	stepMu  sync.Mutex
+}
+
+type trackedTask struct {
+	taskID       string
+	generation   uint64
+	claimSeq     uint64
+	leaseKey     string
+	issuedAt     time.Time
+	pending      bool
+	nextEligible time.Time
+}
+
+func (d *Dispatcher) clock() time.Time {
+	if d != nil && d.Clock != nil {
+		return d.Clock().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (d *Dispatcher) interval() time.Duration {
+	if d != nil && d.Interval > 0 {
+		return d.Interval
+	}
+	return defaultDispatcherInterval
+}
+
+// TrackTask registers a task id for placement. Repeated calls with the same
+// generation are idempotent; a new generation resets the claim sequence.
+func (d *Dispatcher) TrackTask(taskID string, generation uint64) {
+	if d == nil {
+		return
+	}
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tracked == nil {
+		d.tracked = make(map[string]*trackedTask)
+	}
+	existing, ok := d.tracked[taskID]
+	if !ok {
+		d.tracked[taskID] = &trackedTask{
+			taskID:     taskID,
+			generation: generation,
+			claimSeq:   1,
+		}
+		return
+	}
+	if existing.generation == generation {
+		return
+	}
+	existing.generation = generation
+	existing.claimSeq = 1
+	existing.leaseKey = ""
+	existing.issuedAt = time.Time{}
+	existing.pending = false
+	existing.nextEligible = time.Time{}
+}
+
+// Run polls tracked tasks until ctx is cancelled.
+func (d *Dispatcher) Run(ctx context.Context) {
+	if d == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ticker := time.NewTicker(d.interval())
+	defer ticker.Stop()
+	_ = d.Step(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_ = d.Step(ctx)
+		}
+	}
+}
+
+// Step runs one placement pass over all tracked tasks.
+func (d *Dispatcher) Step(ctx context.Context) error {
+	if d == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if d.Tasks == nil {
+		return errDispatcherNoTasks
+	}
+	if d.Registry == nil {
+		return errDispatcherNoRegistry
+	}
+	d.stepMu.Lock()
+	defer d.stepMu.Unlock()
+	var errs []error
+	for _, taskID := range d.trackedIDs() {
+		if err := d.stepTask(ctx, taskID); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (d *Dispatcher) trackedIDs() []string {
+	d.mu.Lock()
+	ids := make([]string, 0, len(d.tracked))
+	for id := range d.tracked {
+		ids = append(ids, id)
+	}
+	d.mu.Unlock()
+	sort.Strings(ids)
+	return ids
+}
+
+func (d *Dispatcher) stepTask(ctx context.Context, taskID string) error {
+	snap, ok := d.dueSnapshot(taskID)
+	if !ok {
+		return nil
+	}
+	taskResp, err := d.Tasks.GetTask(ctx, &task.GetTaskReq{TaskID: taskID, Generation: snap.generation})
+	if err != nil {
+		d.deferTask(taskID, d.interval())
+		return fmt.Errorf("nib server: dispatcher GetTask %q: %w", taskID, err)
+	}
+	if !d.isDispatchable(taskID, snap.generation, taskResp) {
+		return nil
+	}
+	snap = d.beginClaim(taskID, taskResp.Attempt)
+	claimReq := buildClaimRequest(snap, taskResp)
+	claimResp, err := d.Registry.ClaimSlot(ctx, claimReq)
+	if err != nil {
+		d.deferTask(taskID, d.interval())
+		return fmt.Errorf("nib server: dispatcher ClaimSlot %q: %w", taskID, err)
+	}
+	return d.handleClaim(ctx, snap, taskResp, claimReq, claimResp)
+}
+
+func (d *Dispatcher) isDispatchable(taskID string, generation uint64, resp *task.GetTaskResp) bool {
+	if resp == nil || !resp.Found {
+		d.deferTask(taskID, d.interval())
+		return false
+	}
+	if resp.Status.IsTerminal() {
+		d.dropTask(taskID, generation)
+		return false
+	}
+	if resp.Status != model.TaskStatusQueued || strings.TrimSpace(resp.Spec.Executor) == "" {
+		d.deferTask(taskID, d.interval())
+		return false
+	}
+	return true
+}
+
+func buildClaimRequest(snap trackedTask, resp *task.GetTaskResp) *registry.ClaimSlotReq {
+	spec := resp.Spec
+	req := &registry.ClaimSlotReq{
+		LeaseKey:           snap.leaseKey,
+		OwnerActorType:     task.ActorType,
+		OwnerActorID:       snap.taskID,
+		RequiredArch:       spec.Resources.Architecture,
+		RequireHostSandbox: spec.Resources.HostOnly,
+		Executor:           spec.Executor,
+		IssuedAt:           snap.issuedAt,
+		RunID:              spec.Owner.ID,
+		NodeAddr:           spec.Owner.SubID,
+		MilliCPU:           spec.Resources.MilliCPU,
+		MemoryBytes:        nonNegativeUint64(spec.Resources.MemoryBytes),
+		Tolerations:        append([]string(nil), spec.Resources.Tolerations...),
+		TaskKind:           registry.TaskKindWorker,
+	}
+	if spec.Resources.GPUCount > 0 {
+		req.RequestedDevices = []sched.RequestedDevice{{Name: "gpu", Count: spec.Resources.GPUCount}}
+	}
+	req.Affinities = taskAffinities(spec.Resources.Affinities)
+	return req
+}
+
+func nonNegativeUint64(value int64) uint64 {
+	if value <= 0 {
+		return 0
+	}
+	return uint64(value)
+}
+
+func taskAffinities(in []model.Affinity) []sched.Affinity {
+	var out []sched.Affinity
+	for _, affinity := range in {
+		if affinity.Weight == 0 {
+			continue
+		}
+		operand := "="
+		if strings.TrimSpace(affinity.Value) == "" {
+			operand = "is_set"
+		}
+		out = append(out, sched.Affinity{
+			Constraint: sched.Constraint{LTarget: affinity.Attribute, Operand: operand, RTarget: affinity.Value},
+			Weight:     affinity.Weight,
+		})
+	}
+	return out
+}
+
+func (d *Dispatcher) handleClaim(
+	ctx context.Context,
+	snap trackedTask,
+	taskResp *task.GetTaskResp,
+	claimReq *registry.ClaimSlotReq,
+	claimResp *registry.ClaimSlotResp,
+) error {
+	if claimResp == nil {
+		d.deferTask(snap.taskID, d.interval())
+		return nil
+	}
+	if claimResp.Granted {
+		return d.dispatchGranted(ctx, snap, taskResp, claimReq, claimResp)
+	}
+	if claimResp.Pending {
+		delay := claimResp.RetryAfter
+		if delay <= 0 {
+			delay = d.interval()
+		}
+		d.deferTask(snap.taskID, delay)
+		return nil
+	}
+	d.rotateClaim(snap.taskID, d.interval())
+	return nil
+}
+
+func (d *Dispatcher) dispatchGranted(
+	ctx context.Context,
+	snap trackedTask,
+	taskResp *task.GetTaskResp,
+	claimReq *registry.ClaimSlotReq,
+	claimResp *registry.ClaimSlotResp,
+) error {
+	bindResp, bindErr := d.Tasks.BindLease(ctx, &task.BindLeaseReq{
+		TaskID:     snap.taskID,
+		Generation: snap.generation,
+		Attempt:    taskResp.Attempt,
+		LeaseID:    claimResp.LeaseID,
+		LeaseKey:   claimReq.LeaseKey,
+		ProcessID:  claimResp.ProcessID,
+		AppID:      claimResp.AppID,
+	})
+	if bindErr != nil || bindResp == nil || !bindResp.Accepted {
+		releaseErr := d.releaseLease(ctx, claimResp.LeaseID, claimReq.LeaseKey)
+		d.rotateClaim(snap.taskID, d.interval())
+		return errors.Join(describeBindFailure(bindErr, bindResp), releaseErr)
+	}
+	startReq := buildStartTaskReq(snap, taskResp, claimReq, claimResp, bindResp.Attempt)
+	startResp, startErr := d.startTask(ctx, claimResp.AppID, startReq)
+	if startErr != nil || startResp == nil || !startResp.Accepted {
+		failure := describeStartFailure(startErr, startResp)
+		suspectErr := d.reportSuspect(ctx, claimResp.ProcessID, failure)
+		releaseErr := d.releaseLease(ctx, claimResp.LeaseID, claimReq.LeaseKey)
+		d.rotateClaim(snap.taskID, d.interval())
+		return errors.Join(describeStartError(startErr, failure), suspectErr, releaseErr)
+	}
+	d.rotateClaim(snap.taskID, 0)
+	d.publishDispatched(snap, taskResp, claimResp, claimReq.LeaseKey, bindResp.Attempt)
+	return nil
+}
+
+func buildStartTaskReq(
+	snap trackedTask,
+	taskResp *task.GetTaskResp,
+	claimReq *registry.ClaimSlotReq,
+	claimResp *registry.ClaimSlotResp,
+	attempt uint64,
+) *worker.StartTaskReq {
+	return &worker.StartTaskReq{
+		TaskID:            snap.taskID,
+		Spec:              taskResp.Spec,
+		Generation:        snap.generation,
+		Attempt:           attempt,
+		LeaseID:           claimResp.LeaseID,
+		LeaseKey:          claimReq.LeaseKey,
+		ProcessID:         claimResp.ProcessID,
+		CheckpointSeq:     taskResp.CheckpointSeq,
+		CheckpointDigest:  taskResp.CheckpointDigest,
+		CheckpointBlobKey: taskResp.CheckpointBlobKey,
+		DecisionAnswer:    append(json.RawMessage(nil), taskResp.DecisionAnswer...),
+	}
+}
+
+func (d *Dispatcher) startTask(ctx context.Context, appID string, req *worker.StartTaskReq) (*worker.StartTaskResp, error) {
+	if d.Workers == nil {
+		return nil, errors.New("nib server: dispatcher worker invoker is nil")
+	}
+	return d.Workers.StartTask(ctx, appID, req)
+}
+
+func (d *Dispatcher) releaseLease(ctx context.Context, leaseID, leaseKey string) error {
+	_, err := d.Registry.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: leaseID, LeaseKey: leaseKey})
+	if err != nil {
+		return fmt.Errorf("nib server: dispatcher ReleaseSlot: %w", err)
+	}
+	return nil
+}
+
+func (d *Dispatcher) reportSuspect(ctx context.Context, processID, reason string) error {
+	_, err := d.Registry.ReportSuspect(ctx, &registry.ReportSuspectReq{ProcessID: processID, Reason: reason})
+	if err != nil {
+		return fmt.Errorf("nib server: dispatcher ReportSuspect: %w", err)
+	}
+	return nil
+}
+
+func describeBindFailure(err error, resp *task.BindLeaseResp) error {
+	if err != nil {
+		return fmt.Errorf("nib server: dispatcher BindLease: %w", err)
+	}
+	reason := "lease bind rejected"
+	if resp != nil && resp.Reason != "" {
+		reason = resp.Reason
+	}
+	return errors.New("nib server: dispatcher BindLease: " + reason)
+}
+
+func describeStartFailure(err error, resp *worker.StartTaskResp) string {
+	if err != nil {
+		return err.Error()
+	}
+	if resp != nil && resp.Reason != "" {
+		return resp.Reason
+	}
+	return "worker rejected start_task"
+}
+
+func describeStartError(err error, reason string) error {
+	if err != nil {
+		return fmt.Errorf("nib server: dispatcher StartTask: %w", err)
+	}
+	return errors.New("nib server: dispatcher StartTask: " + reason)
+}
+
+func (d *Dispatcher) publishDispatched(
+	snap trackedTask,
+	taskResp *task.GetTaskResp,
+	claimResp *registry.ClaimSlotResp,
+	leaseKey string,
+	attempt uint64,
+) {
+	if d.Hub == nil {
+		return
+	}
+	payload, err := json.Marshal(map[string]any{
+		"task_id":    snap.taskID,
+		"generation": snap.generation,
+		"attempt":    attempt,
+		"process_id": claimResp.ProcessID,
+		"app_id":     claimResp.AppID,
+		"lease_id":   claimResp.LeaseID,
+		"lease_key":  leaseKey,
+	})
+	if err != nil {
+		return
+	}
+	d.Hub.Publish(WSEvent{
+		Topic:     TopicTaskEvents,
+		Type:      "task_dispatched",
+		RunID:     taskResp.Spec.Owner.ID,
+		Timestamp: d.clock(),
+		Payload:   payload,
+	})
+}
+
+func (d *Dispatcher) dueSnapshot(taskID string) (trackedTask, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	task, ok := d.tracked[taskID]
+	if !ok {
+		return trackedTask{}, false
+	}
+	if !task.nextEligible.IsZero() && d.clock().Before(task.nextEligible) {
+		return trackedTask{}, false
+	}
+	return *task, true
+}
+
+func (d *Dispatcher) beginClaim(taskID string, attempt uint64) trackedTask {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	tracked, ok := d.tracked[taskID]
+	if !ok {
+		return trackedTask{taskID: taskID}
+	}
+	if !tracked.pending || tracked.leaseKey == "" {
+		tracked.pending = true
+		tracked.leaseKey = fmt.Sprintf("%s|g%d|a%d|c%d", tracked.taskID, tracked.generation, attempt, tracked.claimSeq)
+		tracked.issuedAt = d.clock()
+	}
+	return *tracked
+}
+
+func (d *Dispatcher) deferTask(taskID string, delay time.Duration) {
+	if delay <= 0 {
+		delay = d.interval()
+	}
+	d.mu.Lock()
+	if tracked, ok := d.tracked[taskID]; ok {
+		tracked.nextEligible = d.clock().Add(delay)
+	}
+	d.mu.Unlock()
+}
+
+func (d *Dispatcher) rotateClaim(taskID string, delay time.Duration) {
+	d.mu.Lock()
+	if tracked, ok := d.tracked[taskID]; ok {
+		tracked.claimSeq++
+		tracked.pending = false
+		tracked.leaseKey = ""
+		tracked.issuedAt = time.Time{}
+		if delay > 0 {
+			tracked.nextEligible = d.clock().Add(delay)
+		} else {
+			tracked.nextEligible = time.Time{}
+		}
+	}
+	d.mu.Unlock()
+}
+
+func (d *Dispatcher) dropTask(taskID string, generation uint64) {
+	d.mu.Lock()
+	if tracked, ok := d.tracked[taskID]; ok && tracked.generation == generation {
+		delete(d.tracked, taskID)
+	}
+	d.mu.Unlock()
+}

@@ -28,6 +28,7 @@
         "github.com/lonegunmanb/sofa/nib/actor/task",
         "github.com/lonegunmanb/sofa/nib/actor/task/domain",
         "github.com/lonegunmanb/sofa/nib/actorrt",
+        "github.com/lonegunmanb/sofa/nib/daprhost",
         "github.com/lonegunmanb/sofa/nib/protocol"
       ]
     },
@@ -104,12 +105,34 @@
         "github.com/lonegunmanb/sofa/nib/blob"
       ]
     },
+    "github.com/lonegunmanb/sofa/nib/client": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actor/registry",
+        "github.com/lonegunmanb/sofa/nib/actor/task",
+        "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/sched"
+      ]
+    },
     "github.com/lonegunmanb/sofa/nib/daprhost": {
       "imports": []
     },
     "github.com/lonegunmanb/sofa/nib/devicehealth": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/sched"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/examples/checkpoint_failover": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/worker/executor"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/examples/checkpoint_failover/cmd/client": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actor/task",
+        "github.com/lonegunmanb/sofa/nib/client",
+        "github.com/lonegunmanb/sofa/nib/examples/checkpoint_failover",
+        "github.com/lonegunmanb/sofa/nib/model"
       ]
     },
     "github.com/lonegunmanb/sofa/nib/harness": {
@@ -125,6 +148,7 @@
     },
     "github.com/lonegunmanb/sofa/nib/harness/runtime": {
       "imports": [
+        "github.com/lonegunmanb/sofa/nib/llmproxy",
         "github.com/lonegunmanb/sofa/nib/mcp",
         "github.com/lonegunmanb/sofa/nib/sandbox/runtime",
         "github.com/lonegunmanb/sofa/pkg/harnessplugin",
@@ -133,6 +157,12 @@
     },
     "github.com/lonegunmanb/sofa/nib/harness/spec": {
       "imports": []
+    },
+    "github.com/lonegunmanb/sofa/nib/llmproxy": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/worker/secrets"
+      ]
     },
     "github.com/lonegunmanb/sofa/nib/mcp": {
       "imports": []
@@ -168,6 +198,23 @@
     "github.com/lonegunmanb/sofa/nib/sched": {
       "imports": []
     },
+    "github.com/lonegunmanb/sofa/nib/server": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actor/gen/registry",
+        "github.com/lonegunmanb/sofa/nib/actor/gen/task",
+        "github.com/lonegunmanb/sofa/nib/actor/registry",
+        "github.com/lonegunmanb/sofa/nib/actor/relay",
+        "github.com/lonegunmanb/sofa/nib/actor/task",
+        "github.com/lonegunmanb/sofa/nib/actorrt",
+        "github.com/lonegunmanb/sofa/nib/blob",
+        "github.com/lonegunmanb/sofa/nib/client",
+        "github.com/lonegunmanb/sofa/nib/daprhost",
+        "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/protocol",
+        "github.com/lonegunmanb/sofa/nib/sched",
+        "github.com/lonegunmanb/sofa/nib/worker"
+      ]
+    },
     "github.com/lonegunmanb/sofa/nib/session": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/checkpoint",
@@ -202,9 +249,41 @@
         "github.com/lonegunmanb/sofa/nib/tool/gotool"
       ]
     },
+    "github.com/lonegunmanb/sofa/nib/worker": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/actor/registry",
+        "github.com/lonegunmanb/sofa/nib/actor/task",
+        "github.com/lonegunmanb/sofa/nib/blob",
+        "github.com/lonegunmanb/sofa/nib/llmproxy",
+        "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/protocol",
+        "github.com/lonegunmanb/sofa/nib/sched",
+        "github.com/lonegunmanb/sofa/nib/worker/executor",
+        "github.com/lonegunmanb/sofa/nib/worker/secrets"
+      ]
+    },
     "github.com/lonegunmanb/sofa/nib/worker/daemon": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/blob"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/worker/executor": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/blob",
+        "github.com/lonegunmanb/sofa/nib/model"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/worker/executor/process": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/worker/executor",
+        "github.com/lonegunmanb/sofa/pkg/nibexecutor/v1"
+      ]
+    },
+    "github.com/lonegunmanb/sofa/nib/worker/secrets": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/redact"
       ]
     }
   },
@@ -929,6 +1008,7 @@
     },
     "github.com/lonegunmanb/sofa/internal/worker/runner": {
       "imports": [
+        "github.com/lonegunmanb/golden",
         "github.com/lonegunmanb/sofa/internal/action/runtime",
         "github.com/lonegunmanb/sofa/internal/arbitrator/spec",
         "github.com/lonegunmanb/sofa/internal/checkpoint",
@@ -947,12 +1027,17 @@
         "github.com/lonegunmanb/sofa/internal/worker/spec",
         "github.com/lonegunmanb/sofa/nib/artifact",
         "github.com/lonegunmanb/sofa/nib/blob",
+        "github.com/lonegunmanb/sofa/nib/harness",
         "github.com/lonegunmanb/sofa/nib/harness/installer",
         "github.com/lonegunmanb/sofa/nib/harness/runtime",
         "github.com/lonegunmanb/sofa/nib/mcp",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/redact",
         "github.com/lonegunmanb/sofa/nib/sandbox/runtime",
+        "github.com/lonegunmanb/sofa/nib/spec",
         "github.com/lonegunmanb/sofa/nib/tool/runtime",
+        "github.com/lonegunmanb/sofa/nib/worker/executor",
+        "github.com/lonegunmanb/sofa/pkg/hosthelper/git",
         "github.com/zclconf/go-cty/cty",
         "github.com/zclconf/go-cty/cty/json"
       ]

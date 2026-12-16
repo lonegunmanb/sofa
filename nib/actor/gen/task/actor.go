@@ -7,16 +7,19 @@ import (
 	"time"
 
 	"github.com/dapr/go-sdk/actor"
+	daprclient "github.com/dapr/go-sdk/client"
 
 	"github.com/lonegunmanb/sofa/nib/actor/relay"
 	tasktypes "github.com/lonegunmanb/sofa/nib/actor/task"
 	taskdomain "github.com/lonegunmanb/sofa/nib/actor/task/domain"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
+	"github.com/lonegunmanb/sofa/nib/daprhost"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
 // Options configures the generated TaskActor boundaries.
 type Options struct {
+	ClientProvider    func() daprclient.Client
 	ReminderScheduler actorrt.ReminderScheduler
 	Clock             func() time.Time
 	Pinner            tasktypes.ArtifactPinner
@@ -37,6 +40,7 @@ type taskDeps struct {
 	releaser          tasktypes.ClaimReleaser
 	clock             func() time.Time
 	baseContext       func() context.Context
+	clientProvider    func() daprclient.Client
 	releasing         atomic.Bool
 }
 
@@ -65,6 +69,7 @@ func NewTaskActor(opts Options) *TaskActor {
 		releaser:          opts.Releaser,
 		clock:             clock,
 		baseContext:       opts.BaseContext,
+		clientProvider:    opts.ClientProvider,
 	}
 	logic := NewTaskLogicWithClock(clock)
 	logic.deps = deps
@@ -77,7 +82,7 @@ func NewTaskActor(opts Options) *TaskActor {
 		ActorIDFunc:       a.ID,
 		ReminderScheduler: opts.ReminderScheduler,
 		RelayPublisher:    opts.RelayPublisher,
-		HasDaprClient:     opts.HasDaprClient,
+		HasDaprClient:     opts.HasDaprClient || opts.ClientProvider != nil,
 		Fallback:          opts.Fallback,
 		BeforeSave:        deps.beforeSave,
 		KeepReminder:      deps.keepReminder,
@@ -89,6 +94,17 @@ func NewTaskActor(opts Options) *TaskActor {
 // SetStateManager binds Dapr-backed persistence when a client is available and
 // otherwise keeps direct state-manager injection for unit tests.
 func (a *TaskActor) SetStateManager(sm actor.StateManagerContext) {
+	if deps := a.deps(); deps != nil && deps.clientProvider != nil {
+		if c := deps.clientProvider(); c != nil {
+			if bound := daprhost.NewActorStateManager(a.Type(), a.ID(), c); bound != nil {
+				a.ServerImplBaseCtx.SetStateManager(bound)
+				ctx := a.baseContext()
+				a.ensureRetryReminder(ctx)
+				deps.afterCommit(ctx)
+				return
+			}
+		}
+	}
 	a.ServerImplBaseCtx.SetStateManager(sm)
 	ctx := a.baseContext()
 	a.ensureRetryReminder(ctx)
@@ -258,13 +274,31 @@ func (a *TaskActor) applyClosedRelease(ctx context.Context, work pendingReleaseW
 		LeaseID: work.release.LeaseID, LeaseKey: work.release.LeaseKey,
 		Closed: true, ConfirmedAt: now,
 	}, now)
-	if verdict != taskdomain.ReleaseCleared && verdict != taskdomain.ReleasePaused {
+	if verdict != taskdomain.ReleaseCleared && verdict != taskdomain.ReleasePaused &&
+		verdict != taskdomain.ReleaseRequeued && verdict != taskdomain.ReleaseWaitingHuman {
 		return
 	}
 	ctrl := cloneTaskCtrl(env.Control)
 	ctrl.PendingReleases = actorrt.SetRemove(ctrl.PendingReleases, "l1")
-	if verdict == taskdomain.ReleasePaused && ctrl.Status == "PAUSING" {
-		ctrl.Status = "PAUSED"
+	switch verdict {
+	case taskdomain.ReleaseWaitingHuman:
+		ctrl.RequeueAfterRelease = false
+		ctrl.WaitForHumanAfterRelease = false
+		if ctrl.Status == "PAUSING" {
+			ctrl.Status = "WAITING_HUMAN"
+		}
+	case taskdomain.ReleasePaused:
+		ctrl.RequeueAfterRelease = false
+		ctrl.WaitForHumanAfterRelease = false
+		if ctrl.Status == "PAUSING" {
+			ctrl.Status = "PAUSED"
+		}
+	case taskdomain.ReleaseRequeued:
+		ctrl.RequeueAfterRelease = false
+		ctrl.WaitForHumanAfterRelease = false
+		if ctrl.Status == "PAUSING" {
+			ctrl.Status = "QUEUED"
+		}
 	}
 	if saveErr := a.saveEnvelope(ctx, sm, ctrl, dom, env.Outbox, env.NextOutboxSeq); saveErr != nil {
 		return

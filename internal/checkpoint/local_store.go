@@ -216,7 +216,7 @@ func (s *LocalNodeStateStore) BeginCheckpoint(ctx context.Context, reqEpoch uint
 		return 0, ErrStaleEpoch
 	}
 
-	seq := uint64(len(s.records) + 1)
+	seq := nextCheckpointSeq(s.records)
 	rec := CheckpointRecord{
 		Seq:        seq,
 		Epoch:      reqEpoch,
@@ -343,6 +343,89 @@ func (s *LocalNodeStateStore) ListCheckpoints(ctx context.Context) ([]Checkpoint
 		return out[i].Seq > out[j].Seq
 	})
 	return out, nil
+}
+
+// ImportCheckpoint seeds a verified complete checkpoint loaded from the
+// runtime artifact store so a resumed attempt can recover through the normal
+// latest-aligned checkpoint path.
+func (s *LocalNodeStateStore) ImportCheckpoint(ctx context.Context, rec CheckpointRecord) error {
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	if err := validateImportedCheckpoint(rec); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rec.Epoch == 0 || rec.Epoch > s.epoch {
+		return fmt.Errorf("%w: imported checkpoint epoch %d, node is at %d", ErrStaleEpoch, rec.Epoch, s.epoch)
+	}
+	for _, existing := range s.records {
+		if existing.Seq != rec.Seq {
+			continue
+		}
+		if sameImportedCheckpoint(existing, rec) {
+			return nil
+		}
+		return fmt.Errorf("checkpoint seq %d already exists with different content", rec.Seq)
+	}
+
+	nextRecords := append(cloneRecordSlice(s.records), rec.Clone())
+	sort.Slice(nextRecords, func(i, j int) bool { return nextRecords[i].Seq < nextRecords[j].Seq })
+	if err := persistStoreState(s.statePath, persistedState{
+		Epoch:              s.epoch,
+		Records:            nextRecords,
+		RegisteredBranches: s.registeredBranches,
+	}); err != nil {
+		return err
+	}
+	s.records = nextRecords
+	return nil
+}
+
+func validateImportedCheckpoint(rec CheckpointRecord) error {
+	if rec.Seq == 0 {
+		return errors.New("imported checkpoint seq must be greater than 0")
+	}
+	if rec.Status != StatusComplete {
+		return fmt.Errorf("imported checkpoint seq %d is %s, expected %s", rec.Seq, rec.Status, StatusComplete)
+	}
+	if strings.TrimSpace(rec.Branch) == "" {
+		return errors.New("imported checkpoint branch is required")
+	}
+	if _, err := git.NormalizeBranchName(rec.Branch); err != nil {
+		return fmt.Errorf("imported checkpoint branch: %w", err)
+	}
+	if !git.IsValidCommitSHA(rec.FinalSHA) {
+		return fmt.Errorf("%w: imported checkpoint final_sha %q", git.ErrInvalidBaseSHA, rec.FinalSHA)
+	}
+	if rec.ArtifactsSnapshot == nil {
+		return nil
+	}
+	if err := blob.ValidateKey(rec.ArtifactsSnapshot.Key); err != nil {
+		return err
+	}
+	if !blob.IsValidSHA256Hex(rec.ArtifactsSnapshot.SHA256) {
+		return fmt.Errorf("%w: invalid imported snapshot sha256 %q", blob.ErrDigestMismatch, rec.ArtifactsSnapshot.SHA256)
+	}
+	return nil
+}
+
+func sameImportedCheckpoint(existing, imported CheckpointRecord) bool {
+	return existing.Seq == imported.Seq && existing.Epoch == imported.Epoch &&
+		existing.Branch == imported.Branch && existing.FinalSHA == imported.FinalSHA &&
+		existing.Status == imported.Status
+}
+
+func nextCheckpointSeq(records []CheckpointRecord) uint64 {
+	var highest uint64
+	for _, rec := range records {
+		if rec.Seq > highest {
+			highest = rec.Seq
+		}
+	}
+	return highest + 1
 }
 
 func branchRegistrationKey(repoURL, cleanBranch string) string {

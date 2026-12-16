@@ -2127,6 +2127,9 @@ func NodeContainerLayout(spec NodeContainerSpec) (SessionMountLayout, error) {
 		ReadOnlyArtifacts:    false,
 		PreviousEpochDir:     spec.PreviousEpochDir,
 		NestingStorageVolume: spec.NestingStorageVolume,
+		LLMProxySocketPath:   spec.LLMProxySocketPath,
+		LLMProxyToken:        spec.LLMProxyToken,
+		LLMProxyUpstreamHost: spec.LLMProxyUpstreamHost,
 		RoleMounts:           BuildNodeContainerMounts(spec),
 		AllocatedDevices:     spec.AllocatedDevices,
 	}

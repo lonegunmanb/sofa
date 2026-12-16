@@ -57,6 +57,50 @@ func TestSecretRefJSONHasNoPlaintextValueField(t *testing.T) {
 	require.Contains(t, encoded, "scope")
 }
 
+func TestSecretRefUnmarshalRejectsUnknownInlinePlaintextFields(t *testing.T) {
+	for _, field := range []string{"value", "plaintext", "secret", "token", "credential"} {
+		t.Run(field, func(t *testing.T) {
+			raw := []byte(`{"name":"llm","source":"SOFA_LLM_KEY","scope":"llm_proxy","` + field + `":"sk-live-inline"}`)
+			var ref model.SecretRef
+			require.Error(t, json.Unmarshal(raw, &ref))
+		})
+	}
+}
+
+func TestSecretRefValidateRejectsInlinePlaintextAndInvalidScopes(t *testing.T) {
+	valid := model.SecretRef{Name: "llm", Source: "SOFA_LLM_KEY", Scope: model.SecretScopeLLMProxy}
+	require.NoError(t, valid.Validate())
+
+	cases := map[string]func(*model.SecretRef){
+		"raw token in name":       func(s *model.SecretRef) { s.Name = "ghp_rawsecret123456" },
+		"whitespace in name":      func(s *model.SecretRef) { s.Name = "llm key" },
+		"raw token in source":     func(s *model.SecretRef) { s.Source = "sk-live-0123456789" },
+		"lowercase source":        func(s *model.SecretRef) { s.Source = "sofa_llm_key" },
+		"whitespace source":       func(s *model.SecretRef) { s.Source = "SOFA LLM KEY" },
+		"unsupported scope":       func(s *model.SecretRef) { s.Scope = "admin" },
+		"empty scope":             func(s *model.SecretRef) { s.Scope = "" },
+		"pem marker in source":    func(s *model.SecretRef) { s.Source = "-----BEGIN" },
+		"overlong logical name":   func(s *model.SecretRef) { s.Name = string(make([]byte, 300)) },
+		"duplicate inline prefix": func(s *model.SecretRef) { s.Name = "sk-live-0123456789" },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			ref := valid
+			mutate(&ref)
+			err := ref.Validate()
+			require.Error(t, err)
+			require.NotContains(t, err.Error(), "sk-live-0123456789")
+			require.NotContains(t, err.Error(), "ghp_rawsecret123456")
+		})
+	}
+}
+
+func TestTaskSpecValidateRejectsUnknownSecretScope(t *testing.T) {
+	spec := validTaskSpec()
+	spec.SecretRefs[0].Scope = "repository_admin"
+	require.Error(t, spec.Validate())
+}
+
 func TestTaskStatusClosedEnum(t *testing.T) {
 	statuses := []model.TaskStatus{
 		model.TaskStatusQueued,

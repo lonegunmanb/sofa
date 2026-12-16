@@ -94,8 +94,9 @@ func (m BindMount) FlagValue() string {
 
 // SessionMountLayout describes all non-secret container runtime flags and bind mounts.
 // By design it never derives environment from the host process and exposes no arbitrary
-// secret env map: only fixed non-sensitive variables, validated HandshakeEnv entries, and
-// explicitly supplied Env (KEY=VALUE) entries for non-secret runtime plumbing are forwarded.
+// secret env map: only fixed non-sensitive variables, the validated ephemeral LLM proxy
+// token, validated HandshakeEnv entries, and explicitly supplied Env (KEY=VALUE) entries
+// for non-secret runtime plumbing are forwarded.
 type SessionMountLayout struct {
 	Sandbox           sandboxspec.SandboxConfig
 	HostOS            string
@@ -121,6 +122,12 @@ type SessionMountLayout struct {
 	HarnessDir        string
 	SessionStoreDir   string
 	PluginSocketDir   string
+	// LLMProxySocketPath, LLMProxyToken, and LLMProxyUpstreamHost configure the optional
+	// per-Attempt host UDS model egress gateway. All three are set together or all three
+	// are empty; the socket is mounted read-only at ContainerLLMProxySocketPath.
+	LLMProxySocketPath   string
+	LLMProxyToken        string
+	LLMProxyUpstreamHost string
 	// PreviousEpochDir is the host root of the read-only previous-baseline reference. It is mounted
 	// at ContainerPreviousEpochDir when non-empty.
 	PreviousEpochDir string
@@ -178,6 +185,11 @@ type NodeContainerSpec struct {
 	// forwarded exclusively to the nesting Sidecar container.
 	NestingEnv       map[string]string
 	AllocatedDevices []model.AllocatedDevice
+	// LLMProxySocketPath, LLMProxyToken, and LLMProxyUpstreamHost configure the optional
+	// per-Attempt host UDS model egress gateway for every role in the node container.
+	LLMProxySocketPath   string
+	LLMProxyToken        string
+	LLMProxyUpstreamHost string
 	// The Expert1*/Expert2* fields describe the optional duo_review arbitration roles. Every field
 	// is optional: when all of them are empty the container argv is unchanged.
 	Expert1HarnessDir      string
@@ -516,6 +528,7 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 	if err != nil {
 		return nil, err
 	}
+	args = appendLLMProxyEnvironmentArgs(args, layout)
 	args, err = appendHandshakeEnvironmentArgs(args, layout.HandshakeEnv)
 	if err != nil {
 		return nil, err
@@ -531,6 +544,10 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 		return nil, err
 	}
 	args, err = appendSystemMountArgs(args, layout)
+	if err != nil {
+		return nil, err
+	}
+	args, err = appendLLMProxyMountArgs(args, layout)
 	if err != nil {
 		return nil, err
 	}
@@ -561,6 +578,9 @@ func prepareRunArgsContext(
 	iso *isolatedNestingAttach,
 ) (ContainerBackend, string, []BindMount, error) {
 	if err := layout.Sandbox.Validate(); err != nil {
+		return ContainerBackend{}, "", nil, err
+	}
+	if err := validateLLMProxyConfig(layout); err != nil {
 		return ContainerBackend{}, "", nil, err
 	}
 	sidecarName = strings.TrimSpace(sidecarName)

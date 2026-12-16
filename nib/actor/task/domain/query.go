@@ -17,9 +17,22 @@ func Project(st State, req tasktypes.GetTaskReq) *tasktypes.GetTaskResp {
 	resp := &tasktypes.GetTaskResp{
 		Found: true, Status: rec.Status, Generation: rec.Generation,
 		Attempt: rec.Attempt, CheckpointSeq: rec.CheckpointSeq,
+		Spec:              cloneSpec(rec.Spec),
+		LeaseID:           rec.LeaseID,
+		LeaseKey:          rec.LeaseKey,
+		CheckpointDigest:  rec.CheckpointDigest,
+		CheckpointBlobKey: rec.CheckpointBlobKey,
+		ControlVersion:    rec.AppliedControlVersion,
+		PendingDecisionID: rec.PendingDecisionID,
+		DecisionAnswer:    cloneRaw(rec.DecisionAnswer),
 	}
 	if st.Terminal != nil {
 		receipt := *st.Terminal
+		receipt.ArtifactRefs = cloneRefs(st.Terminal.ArtifactRefs)
+		if st.Terminal.AckedAt != nil {
+			ackedAt := *st.Terminal.AckedAt
+			receipt.AckedAt = &ackedAt
+		}
 		resp.Terminal = &receipt
 	}
 	if rec.TerminalStatus != "" {
