@@ -1034,6 +1034,7 @@
         "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/redact",
         "github.com/lonegunmanb/sofa/nib/sandbox/runtime",
+        "github.com/lonegunmanb/sofa/nib/session",
         "github.com/lonegunmanb/sofa/nib/spec",
         "github.com/lonegunmanb/sofa/nib/tool/runtime",
         "github.com/lonegunmanb/sofa/nib/worker/executor",

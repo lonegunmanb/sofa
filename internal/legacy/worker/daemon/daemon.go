@@ -1773,12 +1773,18 @@ type logPipelineConfig struct {
 
 type nodeLogPipeline struct {
 	cfg logPipelineConfig
+	// reasoningGate coalesces high-volume reasoning deltas and caps them to an independent
+	// sub-quota so tool calls, shell output, and assistant messages keep the majority of the
+	// primary log buffer.
+	reasoningGate *session.ReasoningLogGate
 
-	mu           sync.Mutex
-	file         *os.File
-	filePath     string
-	writtenBytes int64
-	closed       bool
+	mu            sync.Mutex
+	file          *os.File
+	filePath      string
+	primaryBytes  int64
+	metadataBytes int64
+	writtenBytes  int64
+	closed        bool
 	// uploadErr records the first archive failure so callers can fail closed instead of
 	// losing the log silently.
 	uploadErr error
@@ -1804,6 +1810,11 @@ type nodeLogPipeline struct {
 
 func newNodeLogPipeline(cfg logPipelineConfig) *nodeLogPipeline {
 	p := &nodeLogPipeline{cfg: cfg}
+	p.reasoningGate = session.NewReasoningLogGate(session.ReasoningLogGateConfig{
+		PrimaryMax:   cfg.MaxBytes,
+		EncodedSize:  p.encodedEventBytes,
+		EmitMetadata: p.emitMetadata,
+	})
 	if cfg.BlobStore != nil {
 		if strings.TrimSpace(cfg.TempDir) != "" {
 			_ = os.MkdirAll(cfg.TempDir, 0o755)
@@ -1840,6 +1851,9 @@ func (p *nodeLogPipeline) startPeriodicFlush() {
 			case <-p.stopCh:
 				return
 			case <-ticker.C:
+				if p.reasoningGate != nil {
+					p.reasoningGate.Flush(p.emitRaw)
+				}
 				p.mu.Lock()
 				if !p.closed {
 					p.uploadIfDirtyLocked()
@@ -1851,11 +1865,94 @@ func (p *nodeLogPipeline) startPeriodicFlush() {
 }
 
 func (p *nodeLogPipeline) Emit(ev harnessruntime.Event) {
+	if p.reasoningGate == nil {
+		p.emitRaw(ev)
+		return
+	}
+	p.reasoningGate.Process(ev, p.emitRaw)
+}
+
+func (p *nodeLogPipeline) emitRaw(ev harnessruntime.Event) {
+	p.emitRawMode(ev, false)
+}
+
+// emitMetadata writes a structural reasoning record that overflowed the primary reasoning
+// sub-quota directly into the separate bounded metadata allowance, preserving the reserved 75%
+// primary pool for tool calls, outputs, and assistant messages.
+func (p *nodeLogPipeline) emitMetadata(ev harnessruntime.Event) {
+	p.emitRawMode(ev, true)
+}
+
+func (p *nodeLogPipeline) emitRawMode(ev harnessruntime.Event, metadataOnly bool) {
+	logEv := p.buildLogEvent(ev)
+
+	if p.cfg.PubSub != nil {
+		pubCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = p.cfg.PubSub.PublishEvent(pubCtx, p.cfg.PubSubName, p.cfg.Topic, logEv)
+		cancel()
+	}
+
+	line, err := encodeLogEventLine(logEv)
+	if err != nil {
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.file == nil {
+		return
+	}
+
+	if !p.writeEventLineLocked(ev, line, metadataOnly) {
+		p.droppedEvents++
+		p.writeTruncationMarkerLocked()
+	}
+
+	transition := p.observeAttributionLocked(ev)
+	switch {
+	case ev.Kind == harnessruntime.EventToolExecutionComplete && ev.ToolName == "sofa_checkpoint":
+		p.uploadLocked()
+	case transition:
+		p.uploadIfDirtyLocked()
+	}
+}
+
+func (p *nodeLogPipeline) writeEventLineLocked(ev harnessruntime.Event, line []byte, metadataOnly bool) bool {
+	if metadataOnly {
+		return p.writeMetadataLineLocked(line)
+	}
+	if p.writeLineLocked(line, logEventIsStructural(ev)) {
+		return true
+	}
+	p.preserveRejectedReasoningUsageLocked(ev)
+	return false
+}
+
+// preserveRejectedReasoningUsageLocked keeps the first reasoning delta's TokenUsage when its
+// coalesced text line cannot fit the spool, writing at most one attributed usage-only record.
+func (p *nodeLogPipeline) preserveRejectedReasoningUsageLocked(ev harnessruntime.Event) {
+	if ev.Kind != harnessruntime.EventAssistantReasoningDelta || ev.Usage == nil || ev.Text == "" {
+		return
+	}
+	usageEv := ev
+	usageEv.Text = ""
+	usageEv.ArgumentsJSON = nil
+	usageEv.ResultJSON = nil
+	usageEv.RawSDKEventJSON = nil
+	usageEv.ContextPressure = nil
+	line, err := encodeLogEventLine(p.buildLogEvent(usageEv))
+	if err != nil {
+		return
+	}
+	_ = p.writeLineLocked(line, true)
+}
+
+func (p *nodeLogPipeline) buildLogEvent(ev harnessruntime.Event) LogEvent {
 	ts := time.Now().UTC()
 	if ev.TimestampUnixNano > 0 {
 		ts = time.Unix(0, ev.TimestampUnixNano).UTC()
 	}
-	logEv := LogEvent{
+	return LogEvent{
 		Timestamp:   ts,
 		RunID:       p.cfg.RunID,
 		NodeAddr:    p.cfg.NodeAddr,
@@ -1873,37 +1970,30 @@ func (p *nodeLogPipeline) Emit(ev harnessruntime.Event) {
 		SessionID:   ev.SessionID,
 		Model:       ev.Model,
 	}
+}
 
-	if p.cfg.PubSub != nil {
-		pubCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = p.cfg.PubSub.PublishEvent(pubCtx, p.cfg.PubSubName, p.cfg.Topic, logEv)
-		cancel()
-	}
-
+func encodeLogEventLine(logEv LogEvent) ([]byte, error) {
 	line, err := json.Marshal(logEv)
 	if err != nil {
-		return
+		return nil, err
 	}
-	line = append(line, '\n')
+	return append(line, '\n'), nil
+}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed || p.file == nil {
-		return
-	}
+// maxEncodedTimestamp probes the longest RFC3339Nano UTC representation so encodedEventBytes
+// never underestimates a zero-timestamp event's JSONL line length.
+var maxEncodedTimestamp = time.Date(2006, 1, 2, 15, 4, 5, 123456789, time.UTC)
 
-	if !p.writeLineLocked(line, logEventIsStructural(ev)) {
-		p.droppedEvents++
-		p.writeTruncationMarkerLocked()
+func (p *nodeLogPipeline) encodedEventBytes(ev harnessruntime.Event) int64 {
+	logEv := p.buildLogEvent(ev)
+	if ev.TimestampUnixNano == 0 {
+		logEv.Timestamp = maxEncodedTimestamp
 	}
-
-	transition := p.observeAttributionLocked(ev)
-	switch {
-	case ev.Kind == harnessruntime.EventToolExecutionComplete && ev.ToolName == "sofa_checkpoint":
-		p.uploadLocked()
-	case transition:
-		p.uploadIfDirtyLocked()
+	line, err := encodeLogEventLine(logEv)
+	if err != nil {
+		return int64(len(ev.Text))
 	}
+	return int64(len(line))
 }
 
 // writeLineLocked appends one JSONL line under the configured caps and reports whether the line
@@ -1914,13 +2004,27 @@ func (p *nodeLogPipeline) writeLineLocked(line []byte, structural bool) bool {
 	if maxBytes <= 0 {
 		return p.appendLineLocked(line)
 	}
-	total := p.writtenBytes + int64(len(line))
-	if total <= maxBytes {
+	n := int64(len(line))
+	if p.primaryBytes+n <= maxBytes {
+		p.primaryBytes += n
 		return p.appendLineLocked(line)
 	}
-	if !structural || total-maxBytes > p.metadataAllowance() {
+	if !structural || p.metadataBytes+n > p.metadataAllowance() {
 		return false
 	}
+	p.metadataBytes += n
+	return p.appendLineLocked(line)
+}
+
+func (p *nodeLogPipeline) writeMetadataLineLocked(line []byte) bool {
+	if p.cfg.MaxBytes <= 0 {
+		return p.appendLineLocked(line)
+	}
+	n := int64(len(line))
+	if p.metadataBytes+n > p.metadataAllowance() {
+		return false
+	}
+	p.metadataBytes += n
 	return p.appendLineLocked(line)
 }
 
@@ -2000,6 +2104,9 @@ func (p *nodeLogPipeline) observeAttributionLocked(ev harnessruntime.Event) bool
 
 func (p *nodeLogPipeline) FlushAndClose() {
 	p.stopTicker()
+	if p.reasoningGate != nil {
+		p.reasoningGate.Flush(p.emitRaw)
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
@@ -2087,6 +2194,7 @@ func logEventIsStructural(ev harnessruntime.Event) bool {
 		harnessruntime.EventGatekeeperStart,
 		harnessruntime.EventGatekeeperFailure,
 		harnessruntime.EventGatekeeperResult,
+		harnessruntime.EventCompactionCompleted,
 		harnessruntime.EventSessionWarning,
 		harnessruntime.EventSessionIdle,
 		harnessruntime.EventSubagentStarted,
@@ -2157,6 +2265,10 @@ func eventKindLabel(k harnessruntime.EventKind) string {
 		return "human_interjection"
 	case harnessruntime.EventBoardMessage:
 		return "board_message"
+	case harnessruntime.EventContextPressure:
+		return "context_pressure"
+	case harnessruntime.EventCompactionCompleted:
+		return "compaction_completed"
 	default:
 		return "unspecified"
 	}

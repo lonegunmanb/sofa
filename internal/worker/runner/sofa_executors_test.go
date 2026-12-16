@@ -1198,6 +1198,167 @@ func TestSofaWorkerExecutorLLMProxyPropagationAndRedaction(t *testing.T) {
 	assert.Contains(t, fmt.Sprint(harnessEvents[0]["text"]), redact.Placeholder)
 }
 
+func sofaExecEventSessionLauncher(t *testing.T, sessionID string, events []harnessruntime.Event) *scriptedSessionLauncher {
+	t.Helper()
+	return &scriptedSessionLauncher{openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
+		func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+			return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+				baseSession := &scriptedSession{
+					id:  sessionID,
+					cfg: cfg,
+					onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+						invokeToolMustOK(t, cfg, session.ToolSofaCompleteWork, map[string]any{"summary": "done"})
+						return harnessruntime.TurnSummary{FinalContent: "done"}, nil
+					},
+				}
+				return &sofaExecEventSession{scriptedSession: baseSession, events: events}, nil
+			}}
+		},
+	}}
+}
+
+func TestSofaWorkerExecutorReasoningCoalescingAndSubQuota(t *testing.T) {
+	const (
+		cycles         = 100
+		deltasPerCycle = 400
+	)
+	reasoningText := strings.Repeat("r", 550)
+	shellText := strings.Repeat("o", 4*1024)
+	messageText := strings.Repeat("m", 2*1024)
+	events := make([]harnessruntime.Event, 0, cycles*(deltasPerCycle+4))
+	for cycle := 0; cycle < cycles; cycle++ {
+		for i := 0; i < deltasPerCycle; i++ {
+			events = append(events, harnessruntime.Event{
+				EventID:   fmt.Sprintf("reason-%d-%d", cycle, i),
+				Kind:      harnessruntime.EventAssistantReasoningDelta,
+				MessageID: "reasoning-message-1",
+				Text:      reasoningText,
+			})
+		}
+		events = append(events,
+			harnessruntime.Event{
+				EventID:    fmt.Sprintf("tool-start-%d", cycle),
+				Kind:       harnessruntime.EventToolExecutionStart,
+				ToolCallID: fmt.Sprintf("call-%d", cycle),
+				ToolName:   "shell",
+			},
+			harnessruntime.Event{
+				EventID:    fmt.Sprintf("tool-output-%d", cycle),
+				Kind:       harnessruntime.EventToolShellOutput,
+				ToolCallID: fmt.Sprintf("call-%d", cycle),
+				Text:       shellText,
+			},
+			harnessruntime.Event{
+				EventID:    fmt.Sprintf("tool-complete-%d", cycle),
+				Kind:       harnessruntime.EventToolExecutionComplete,
+				ToolCallID: fmt.Sprintf("call-%d", cycle),
+				ToolName:   "shell",
+			},
+			harnessruntime.Event{
+				EventID: fmt.Sprintf("assistant-message-%d", cycle),
+				Kind:    harnessruntime.EventAssistantMessage,
+				Text:    messageText,
+			},
+		)
+	}
+
+	launcher := sofaExecEventSessionLauncher(t, "work-reasoning-subquota", events)
+	rig := newSofaExecRig(t, launcher)
+	req := newSofaExecWorkerRequest(t, "run-reasoning-executor", "worker.reasoning.executor")
+	task := newSofaExecWorkerTask(t, req, "task-reasoning", 1, 1, "lease-reasoning")
+	outcome, err := rig.executor.Execute(context.Background(), task, rig.runtime)
+	require.NoError(t, err)
+	assert.Equal(t, model.TaskStatusSucceeded, outcome.Status)
+
+	var (
+		reasoningEvents int
+		reasoningBytes  int64
+		warnings        int
+		toolStarts      int
+		shellOutputs    int
+		toolCompletes   int
+		assistantMsgs   int
+		lastHarnessType string
+		sawOutcome      bool
+	)
+	for _, event := range rig.events.snapshot() {
+		if sawOutcome {
+			assert.False(t, strings.HasPrefix(event.Type, "harness."), "harness events must flush before the executor outcome")
+		}
+		if event.Type == "sofa.worker.outcome" {
+			sawOutcome = true
+			continue
+		}
+		if !strings.HasPrefix(event.Type, "harness.") {
+			continue
+		}
+		lastHarnessType = event.Type
+		payload := sofaExecDecodeMap(t, event.Payload)
+		text, _ := payload["text"].(string)
+		switch event.Type {
+		case "harness.assistant_reasoning_delta":
+			reasoningEvents++
+			reasoningBytes += int64(len(text))
+		case "harness.session_warning":
+			if strings.HasPrefix(text, "reasoning_log_truncated:") {
+				warnings++
+			}
+		case "harness.tool_execution_start":
+			toolStarts++
+		case "harness.tool_shell_output":
+			shellOutputs++
+		case "harness.tool_execution_complete":
+			toolCompletes++
+		case "harness.assistant_message":
+			assistantMsgs++
+		}
+	}
+
+	assert.True(t, sawOutcome, "the executor must publish a worker outcome event")
+	assert.LessOrEqual(t, reasoningEvents, 1100, "4 KiB coalescing must compress 40k reasoning deltas")
+	assert.LessOrEqual(t, reasoningBytes, int64(4*1024*1024), "reasoning text must stay within the 4 MiB sub-quota")
+	assert.Equal(t, 1, warnings, "exactly one reasoning_log_truncated warning must be forwarded")
+	assert.Equal(t, cycles, toolStarts, "every tool start must survive")
+	assert.Equal(t, cycles, shellOutputs, "every shell output must survive")
+	assert.Equal(t, cycles, toolCompletes, "every tool completion must survive")
+	assert.Equal(t, cycles, assistantMsgs, "every assistant message must survive")
+	assert.Equal(t, "harness.assistant_message", lastHarnessType, "trailing tool/message events must flush before the outcome")
+}
+
+func TestSofaWorkerExecutorFlushesTrailingReasoningBeforeOutcome(t *testing.T) {
+	events := []harnessruntime.Event{{
+		EventID:   "trailing-reasoning",
+		Kind:      harnessruntime.EventAssistantReasoningDelta,
+		MessageID: "trailing-message-1",
+		Text:      "trailing reasoning tail",
+	}}
+	launcher := sofaExecEventSessionLauncher(t, "work-trailing-reasoning", events)
+	rig := newSofaExecRig(t, launcher)
+	req := newSofaExecWorkerRequest(t, "run-trailing-reasoning", "worker.trailing.reasoning")
+	task := newSofaExecWorkerTask(t, req, "task-trailing-reasoning", 1, 1, "lease-trailing-reasoning")
+	outcome, err := rig.executor.Execute(context.Background(), task, rig.runtime)
+	require.NoError(t, err)
+	assert.Equal(t, model.TaskStatusSucceeded, outcome.Status)
+
+	reasoningIndex, outcomeIndex := -1, -1
+	for i, event := range rig.events.snapshot() {
+		switch event.Type {
+		case "harness.assistant_reasoning_delta":
+			payload := sofaExecDecodeMap(t, event.Payload)
+			if payload["text"] == "trailing reasoning tail" {
+				reasoningIndex = i
+			}
+		case "sofa.worker.outcome":
+			if outcomeIndex == -1 {
+				outcomeIndex = i
+			}
+		}
+	}
+	require.NotEqual(t, -1, reasoningIndex, "the trailing reasoning buffer must flush at execution end")
+	require.NotEqual(t, -1, outcomeIndex)
+	assert.Less(t, reasoningIndex, outcomeIndex, "trailing reasoning must precede the executor outcome event")
+}
+
 func TestSofaWorkerExecutorFailsClosedWhenModelCredentialProxyUnavailable(t *testing.T) {
 	const rawSecret = "proxy-backed-model-secret-0123456789"
 	keyRef := "openai_key"
