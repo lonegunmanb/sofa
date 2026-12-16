@@ -13,6 +13,9 @@ const (
 	DefaultRecentDiaryMaxEntries = 2
 	// DefaultRecentDiaryMaxBytes caps every formatted recent diary summary to 4 KiB.
 	DefaultRecentDiaryMaxBytes = 4096
+	// DefaultHandoffDiaryMaxBytes caps controlled-handoff diary summaries to 16 KiB so dense
+	// file:line:symbol coordinates survive without truncation.
+	DefaultHandoffDiaryMaxBytes = 16 * 1024
 
 	recentDiaryHeader          = "## Recent Checkpoint Diaries"
 	recentDiaryTruncatedSuffix = "\n... [truncated]"
@@ -58,6 +61,12 @@ func CheckpointDiaryFromRecord(record nibcheckpoint.CheckpointRecord) Checkpoint
 // FormatRecentDiarySummary formats the latest two checkpoint diaries within the default 4 KiB budget.
 func FormatRecentDiarySummary(diaries []CheckpointDiary) string {
 	return FormatRecentDiarySummaryWithLimit(diaries, DefaultRecentDiaryMaxEntries, DefaultRecentDiaryMaxBytes)
+}
+
+// FormatHandoffDiarySummary formats the latest two checkpoint diaries within an expanded 16 KiB
+// budget for controlled 80%-watermark session handoffs so exact file:line:symbol coordinates survive.
+func FormatHandoffDiarySummary(diaries []CheckpointDiary) string {
+	return FormatRecentDiarySummaryWithLimit(diaries, DefaultRecentDiaryMaxEntries, DefaultHandoffDiaryMaxBytes)
 }
 
 // FormatRecentDiarySummaryWithLimit formats the latest maxEntries checkpoint diaries in

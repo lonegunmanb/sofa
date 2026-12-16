@@ -1,0 +1,21 @@
+# Slice 222 Tasks
+
+- [x] T001 Write failing tests in `nib/session/fact_ledger_test.go` for structured/shell read extraction, modified-file invalidation, recent three actions with exit codes, and 6 KiB UTF-8-safe cap.
+- [x] T002 Write failing test in `nib/session/recent_diary_test.go` proving a 12 KiB coordinate diary is truncated by `FormatRecentDiarySummary` but preserved intact by `FormatHandoffDiarySummary`.
+- [x] T003 Write failing test in `nib/session/preempt_turn_test.go` proving controlled preemption calls `Abort`, drains in-flight host tools, swallows the 499 cancellation error, returns `TurnPreemptContextHandoff`, and invokes `RunTurn` exactly once.
+- [x] T004 Run `go test ./nib/session/... -count=1` and confirm the new tests fail for the intended reasons (Red).
+- [x] T005 Implement `nib/session/fact_ledger.go` with `ExecutionFactLedger`, read/action/snapshot recorders, modification invalidation, and 6 KiB Markdown rendering.
+- [x] T006 Extend `nib/session/recent_diary.go` with `DefaultHandoffDiaryMaxBytes` and `FormatHandoffDiarySummary`.
+- [x] T007 Extend `nib/session/watchdog.go` with `TurnPreemptReason`, `PreemptCh`, `RunTurnWithPreemption`, and the zero-retry preemption return path while preserving stall/transient retry behavior.
+- [x] T008 Green: run `go test ./nib/session/... -count=1` and fix failures until all slice and existing tests pass.
+- [x] T009 Refactor: confirm `gofmt`, `funlen <= 80`, `gocognit <= 30`, no unjustified `//nolint`, and `TestProductionFilesNeverInvokeGit` pass.
+- [x] T010 Verify: run `go test ./nib/session/... -count=1`, `go run ./cmd/hookspurity ./nib/...`, and `go run ./scripts/check-go-quality.go`.
+- [x] T011 Write factual implementation and verification summary to `specs/222-nib-session-fact-ledger-and-controlled-preemption/summary.md` and `/.sofa/artifacts/summary.md`.
+- [x] T012 Add QC regression tests for partial reread stale-range invalidation, mixed digest/path invalidation, overlapping stall/preemption single-Abort behavior, and a snapshot input that truly exceeds 6 KiB.
+- [x] T013 Fix `ExecutionFactLedger.recordReadLocked` so only the exact reread `(Target, RangeOrQuery)` is refreshed; unread ranges of the same file stay invalidated.
+- [x] T014 Fix `ExecutionFactLedger.ObserveSnapshot` to conservatively invalidate all previous and current dirty paths whenever the aggregate digest changes.
+- [x] T015 Fix `stallWatchdog` abort ownership under `abortMu` so preemption and stall share one `Abort` and a recorded preemption prevents the stall path from marking the turn stalled.
+- [x] T016 Re-run `go test ./nib/session/... -count=1`, `go test -race ./nib/session/... -count=1`, `golangci-lint run ./nib/session/...`, `go run ./cmd/hookspurity ./nib/...`, and `go run ./scripts/check-go-quality.go` after QC rework.
+- [x] T017 Fix QC-005: `ExecutionFactLedger.recordReadLocked` deduplicates reads only on exact `Target` and `RangeOrQuery` equality while keeping suffix path matching for write and snapshot invalidation.
+- [x] T018 Add QC-005 regressions proving `src/config.go` and `config.go` at the same range remain distinct reads, and rereading `config.go` after editing `src/config.go` preserves the modification warning until the exact target is reread.
+- [x] T019 Re-run the Slice 222 session tests, race tests, `golangci-lint`, `hookspurity`, and `scripts/check-go-quality.go` after the QC-005 rework.
