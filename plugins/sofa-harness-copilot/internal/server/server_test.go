@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -9,9 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	sdk "github.com/github/copilot-sdk/go"
 	"github.com/github/copilot-sdk/go/rpc"
@@ -61,6 +64,9 @@ func TestGetCapabilities(t *testing.T) {
 	assert.True(t, caps.GetSupportsMcpServers())
 	assert.True(t, caps.GetSupportsMcpResources())
 	assert.True(t, caps.GetSupportsSkills())
+	assert.Equal(t, harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE, caps.GetDenyFeedbackMode())
+	assert.True(t, caps.GetSupportsPostToolContext())
+	assert.False(t, caps.GetSupportsSessionFork())
 }
 
 func TestCLIPathDiscoveryPrecedenceAndHarnessEnvIsolation(t *testing.T) {
@@ -716,7 +722,7 @@ func TestRunTurnHooksAntiDoubleInterceptionAndStreaming(t *testing.T) {
 	assert.Equal(t, `{"accepted":true}`, ckptToolResult.TextResultForLLM)
 	mu.Unlock()
 
-	require.Len(t, events, 10)
+	require.Len(t, events, 11)
 	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_REASONING_DELTA, events[0].GetKind())
 	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA, events[1].GetKind())
 	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE, events[2].GetKind())
@@ -727,13 +733,16 @@ func TestRunTurnHooksAntiDoubleInterceptionAndStreaming(t *testing.T) {
 	assert.Equal(t, int64(5), events[2].GetUsage().GetCacheWriteTokens())
 	assert.Equal(t, "call-api-1", events[2].GetUsage().GetApiCallId())
 	assert.NotEmpty(t, events[2].GetRawSdkEventJson())
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START, events[3].GetKind())
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT, events[4].GetKind())
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE, events[5].GetKind())
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_SUBAGENT_STARTED, events[6].GetKind())
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_SUBAGENT_COMPLETED, events[7].GetKind())
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING, events[8].GetKind())
-	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_IDLE, events[9].GetKind())
+	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE, events[3].GetKind())
+	assert.False(t, events[3].GetContextPressure().GetKnown())
+	assert.Equal(t, int64(145), events[3].GetContextPressure().GetCurrentContextTokens())
+	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START, events[4].GetKind())
+	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT, events[5].GetKind())
+	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE, events[6].GetKind())
+	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_SUBAGENT_STARTED, events[7].GetKind())
+	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_SUBAGENT_COMPLETED, events[8].GetKind())
+	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING, events[9].GetKind())
+	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_IDLE, events[10].GetKind())
 }
 
 func TestAbortTurnCancelsBlockedSendAndWaitConcurrently(t *testing.T) {
@@ -1704,4 +1713,653 @@ func TestOpenSessionRejectsForkWhenUnsupported(t *testing.T) {
 	sessionCount := len(srv.sessions)
 	srv.mu.RUnlock()
 	assert.Zero(t, sessionCount, "unsupported fork must not create a session")
+}
+
+func newCopilotTestClient(t *testing.T, session sdkSession) harnessv1.AgentHarnessClient {
+	t.Helper()
+	fc := &fakeSDKClient{session: session}
+	srv := New(
+		WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
+		WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
+	)
+	return startTestGRPCServer(t, srv)
+}
+
+func openCopilotTestSession(t *testing.T, client harnessv1.AgentHarnessClient, req *harnessv1.OpenSessionRequest) {
+	t.Helper()
+	resp, err := client.OpenSession(t.Context(), req)
+	require.NoError(t, err)
+	require.Nil(t, resp.GetError())
+}
+
+func startTestTurn(t *testing.T, client harnessv1.AgentHarnessClient, sessionID, turnID, prompt string) harnessv1.AgentHarness_RunTurnClient {
+	t.Helper()
+	stream, err := client.RunTurn(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, stream.Send(&harnessv1.HostTurnFrame{
+		Payload: &harnessv1.HostTurnFrame_StartTurn{
+			StartTurn: &harnessv1.StartTurnRequest{SessionId: sessionID, TurnId: turnID, Prompt: prompt},
+		},
+	}))
+	return stream
+}
+
+func collectPluginFrames(t *testing.T, stream harnessv1.AgentHarness_RunTurnClient, onFrame func(*harnessv1.PluginTurnFrame) error) ([]*harnessv1.PluginTurnFrame, *harnessv1.TurnResult) {
+	t.Helper()
+	var frames []*harnessv1.PluginTurnFrame
+	var result *harnessv1.TurnResult
+	for {
+		frame, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		require.NoError(t, err)
+		frames = append(frames, frame)
+		if onFrame != nil {
+			require.NoError(t, onFrame(frame))
+		}
+		if p, ok := frame.GetPayload().(*harnessv1.PluginTurnFrame_TurnResult); ok {
+			result = p.TurnResult
+		}
+	}
+	return frames, result
+}
+
+func sessionEventsByKind(frames []*harnessv1.PluginTurnFrame, kind harnessv1.SessionEventKind) []*harnessv1.SessionEvent {
+	var events []*harnessv1.SessionEvent
+	for _, frame := range frames {
+		ev := frame.GetEvent()
+		if ev != nil && ev.GetKind() == kind {
+			events = append(events, ev)
+		}
+	}
+	return events
+}
+
+func TestCopilotServer_ContextPressureFiltersSubagentUsage(t *testing.T) {
+	t.Parallel()
+
+	t.Run("main usage pressure and subagent suppression", func(t *testing.T) {
+		t.Parallel()
+		fs := &fakeSDKSession{
+			id: "sess-cp-main",
+			onSend: func(_ context.Context, _ *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+				emit(sdk.SessionEvent{ID: "e-usage-info", Data: &sdk.SessionUsageInfoData{CurrentTokens: 160000, TokenLimit: 200000}})
+				emit(sdk.SessionEvent{ID: "e-sub-start", Data: &sdk.SubagentStartedData{ToolCallID: "tc-sub", AgentName: "helper"}})
+				subInput := int64(10000)
+				emit(sdk.SessionEvent{ID: "e-sub-usage", Data: &sdk.AssistantUsageData{Model: "gpt-5", InputTokens: &subInput}})
+				emit(sdk.SessionEvent{ID: "e-sub-done", Data: &sdk.SubagentCompletedData{ToolCallID: "tc-sub", AgentName: "helper"}})
+				emit(sdk.SessionEvent{ID: "e-idle", Data: &sdk.SessionIdleData{}})
+				return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+			},
+		}
+		client := newCopilotTestClient(t, fs)
+		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-cp-main", Model: "gpt-5"})
+
+		frames, result := collectPluginFrames(t, startTestTurn(t, client, "sess-cp-main", "turn-1", "work"), nil)
+		require.NotNil(t, result)
+		assert.Nil(t, result.GetError())
+
+		pressures := sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE)
+		require.Len(t, pressures, 1)
+		pressure := pressures[0].GetContextPressure()
+		require.NotNil(t, pressure)
+		assert.True(t, pressure.GetKnown())
+		assert.Equal(t, int64(160000), pressure.GetCurrentContextTokens())
+		assert.Equal(t, int64(200000), pressure.GetReportedWindowTokens())
+		assert.Equal(t, int64(200000), pressure.GetEffectiveAutoCompactLimit())
+		assert.InDelta(t, 0.80, pressure.GetFillRatio(), 1e-9)
+
+		usages := sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE)
+		require.Len(t, usages, 1)
+		assert.Equal(t, int64(10000), usages[0].GetUsage().GetInputTokens())
+		for _, ev := range pressures {
+			assert.NotEqual(t, int64(10000), ev.GetContextPressure().GetCurrentContextTokens(),
+				"sub-agent usage must never emit CONTEXT_PRESSURE")
+		}
+	})
+
+	t.Run("configured auto compact limit overrides usage info token limit", func(t *testing.T) {
+		t.Parallel()
+		fs := &fakeSDKSession{
+			id: "sess-cp-override",
+			onSend: func(_ context.Context, _ *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+				emit(sdk.SessionEvent{ID: "e-usage-info", Data: &sdk.SessionUsageInfoData{CurrentTokens: 80000, TokenLimit: 200000}})
+				emit(sdk.SessionEvent{ID: "e-idle", Data: &sdk.SessionIdleData{}})
+				return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+			},
+		}
+		client := newCopilotTestClient(t, fs)
+		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{
+			SessionId:             "sess-cp-override",
+			Model:                 "gpt-5",
+			ContextWindowTokens:   128000,
+			AutoCompactTokenLimit: 100000,
+		})
+
+		frames, result := collectPluginFrames(t, startTestTurn(t, client, "sess-cp-override", "turn-1", "work"), nil)
+		require.NotNil(t, result)
+		pressures := sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE)
+		require.Len(t, pressures, 1)
+		pressure := pressures[0].GetContextPressure()
+		assert.Equal(t, int64(128000), pressure.GetReportedWindowTokens())
+		assert.Equal(t, int64(100000), pressure.GetEffectiveAutoCompactLimit())
+		assert.InDelta(t, 0.80, pressure.GetFillRatio(), 1e-9)
+	})
+
+	t.Run("assistant usage fallback with configured limits", func(t *testing.T) {
+		t.Parallel()
+		fs := &fakeSDKSession{
+			id: "sess-cp-fallback",
+			onSend: func(_ context.Context, _ *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+				input, cacheRead, cacheWrite := int64(100000), int64(50000), int64(10000)
+				emit(sdk.SessionEvent{ID: "e-usage", Data: &sdk.AssistantUsageData{
+					Model: "gpt-5", InputTokens: &input, CacheReadTokens: &cacheRead, CacheWriteTokens: &cacheWrite,
+				}})
+				emit(sdk.SessionEvent{ID: "e-idle", Data: &sdk.SessionIdleData{}})
+				return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+			},
+		}
+		client := newCopilotTestClient(t, fs)
+		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{
+			SessionId:             "sess-cp-fallback",
+			Model:                 "gpt-5",
+			ContextWindowTokens:   200000,
+			AutoCompactTokenLimit: 160000,
+		})
+
+		frames, _ := collectPluginFrames(t, startTestTurn(t, client, "sess-cp-fallback", "turn-1", "work"), nil)
+		pressures := sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE)
+		require.Len(t, pressures, 1)
+		pressure := pressures[0].GetContextPressure()
+		assert.True(t, pressure.GetKnown())
+		assert.Equal(t, int64(160000), pressure.GetCurrentContextTokens())
+		assert.Equal(t, int64(200000), pressure.GetReportedWindowTokens())
+		assert.Equal(t, int64(160000), pressure.GetEffectiveAutoCompactLimit())
+		assert.InDelta(t, 1.0, pressure.GetFillRatio(), 1e-9)
+	})
+
+	t.Run("assistant usage fallback without configured limits is unknown", func(t *testing.T) {
+		t.Parallel()
+		fs := &fakeSDKSession{
+			id: "sess-cp-unknown",
+			onSend: func(_ context.Context, _ *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+				input, cacheRead, cacheWrite := int64(100), int64(40), int64(5)
+				emit(sdk.SessionEvent{ID: "e-usage", Data: &sdk.AssistantUsageData{
+					Model: "gpt-5", InputTokens: &input, CacheReadTokens: &cacheRead, CacheWriteTokens: &cacheWrite,
+				}})
+				emit(sdk.SessionEvent{ID: "e-idle", Data: &sdk.SessionIdleData{}})
+				return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+			},
+		}
+		client := newCopilotTestClient(t, fs)
+		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-cp-unknown", Model: "gpt-5"})
+
+		frames, _ := collectPluginFrames(t, startTestTurn(t, client, "sess-cp-unknown", "turn-1", "work"), nil)
+		pressures := sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE)
+		require.Len(t, pressures, 1)
+		pressure := pressures[0].GetContextPressure()
+		assert.False(t, pressure.GetKnown())
+		assert.Equal(t, int64(145), pressure.GetCurrentContextTokens())
+		assert.Zero(t, pressure.GetEffectiveAutoCompactLimit())
+	})
+
+	t.Run("parent tool call id suppresses assistant usage pressure", func(t *testing.T) {
+		t.Parallel()
+		fs := &fakeSDKSession{
+			id: "sess-cp-parent",
+			onSend: func(_ context.Context, _ *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+				input := int64(5000)
+				parent := "tc-parent"
+				emit(sdk.SessionEvent{ID: "e-usage", Data: &sdk.AssistantUsageData{
+					Model: "gpt-5", InputTokens: &input, ParentToolCallID: &parent,
+				}})
+				emit(sdk.SessionEvent{ID: "e-idle", Data: &sdk.SessionIdleData{}})
+				return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+			},
+		}
+		client := newCopilotTestClient(t, fs)
+		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-cp-parent", Model: "gpt-5"})
+
+		frames, _ := collectPluginFrames(t, startTestTurn(t, client, "sess-cp-parent", "turn-1", "work"), nil)
+		assert.Empty(t, sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE))
+		assert.Len(t, sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE), 1)
+	})
+
+	t.Run("session usage info suppresses assistant usage fallback", func(t *testing.T) {
+		t.Parallel()
+		fs := &fakeSDKSession{
+			id: "sess-cp-precedence",
+			onSend: func(_ context.Context, _ *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+				emit(sdk.SessionEvent{ID: "e-usage-info", Data: &sdk.SessionUsageInfoData{CurrentTokens: 160000, TokenLimit: 200000}})
+				input := int64(10000)
+				emit(sdk.SessionEvent{ID: "e-usage", Data: &sdk.AssistantUsageData{Model: "gpt-5", InputTokens: &input}})
+				emit(sdk.SessionEvent{ID: "e-idle", Data: &sdk.SessionIdleData{}})
+				return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+			},
+		}
+		client := newCopilotTestClient(t, fs)
+		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-cp-precedence", Model: "gpt-5"})
+
+		frames, _ := collectPluginFrames(t, startTestTurn(t, client, "sess-cp-precedence", "turn-1", "work"), nil)
+		pressures := sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE)
+		require.Len(t, pressures, 1)
+		assert.Equal(t, int64(160000), pressures[0].GetContextPressure().GetCurrentContextTokens())
+	})
+}
+
+func TestCopilotServer_CompactionCompleteArrivingAfterSessionIdleNotLost(t *testing.T) {
+	t.Parallel()
+
+	t.Run("late compaction between turns is replayed first on next turn", func(t *testing.T) {
+		t.Parallel()
+		var mu sync.Mutex
+		sends := 0
+		fs := &fakeSDKSession{
+			id: "sess-compaction-late",
+			onSend: func(_ context.Context, _ *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+				mu.Lock()
+				sends++
+				turn := sends
+				mu.Unlock()
+				emit(sdk.SessionEvent{ID: "idle", Data: &sdk.SessionIdleData{}})
+				if turn == 1 {
+					return &sdk.SessionEvent{ID: "final-1", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "first"}}, nil
+				}
+				return &sdk.SessionEvent{ID: "final-2", Data: &sdk.AssistantMessageData{MessageID: "m-2", Content: "second"}}, nil
+			},
+		}
+		client := newCopilotTestClient(t, fs)
+		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-compaction-late", Model: "gpt-5"})
+
+		firstFrames, firstResult := collectPluginFrames(t, startTestTurn(t, client, "sess-compaction-late", "turn-1", "first"), nil)
+		require.NotNil(t, firstResult)
+		assert.Equal(t, "first", firstResult.GetFinalContent())
+		assert.Empty(t, sessionEventsByKind(firstFrames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED))
+
+		emitted := make(chan struct{})
+		go func() {
+			time.Sleep(5 * time.Millisecond)
+			fs.emit(sdk.SessionEvent{ID: "e-compact-late", Data: &sdk.SessionCompactionCompleteData{Success: true}})
+			close(emitted)
+		}()
+		select {
+		case <-emitted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for delayed compaction event")
+		}
+
+		secondFrames, secondResult := collectPluginFrames(t, startTestTurn(t, client, "sess-compaction-late", "turn-2", "second"), nil)
+		require.NotNil(t, secondResult)
+		assert.Equal(t, "second", secondResult.GetFinalContent())
+		require.NotEmpty(t, secondFrames)
+		firstEvent := secondFrames[0].GetEvent()
+		require.NotNil(t, firstEvent, "first frame of turn 2 must be an event frame")
+		assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED, firstEvent.GetKind(),
+			"pending compaction completion must be replayed as the first event of the next turn")
+	})
+
+	t.Run("tail compaction in same batch as session idle is forwarded", func(t *testing.T) {
+		t.Parallel()
+		fs := &fakeSDKSession{
+			id: "sess-compaction-same-batch",
+			onSend: func(_ context.Context, _ *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+				emit(sdk.SessionEvent{ID: "idle", Data: &sdk.SessionIdleData{}})
+				emit(sdk.SessionEvent{ID: "compact", Data: &sdk.SessionCompactionCompleteData{Success: true}})
+				return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+			},
+		}
+		client := newCopilotTestClient(t, fs)
+		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-compaction-same-batch", Model: "gpt-5"})
+
+		frames, result := collectPluginFrames(t, startTestTurn(t, client, "sess-compaction-same-batch", "turn-1", "work"), nil)
+		require.NotNil(t, result)
+		assert.Nil(t, result.GetError())
+		compactions := sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED)
+		require.Len(t, compactions, 1)
+	})
+}
+
+func TestCopilotServer_CompactionCompleteOverlappingNextTurnStart(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	sends := 0
+	fs := &fakeSDKSession{
+		id: "sess-compaction-overlap",
+		onSend: func(_ context.Context, _ *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+			mu.Lock()
+			sends++
+			turn := sends
+			mu.Unlock()
+			emit(sdk.SessionEvent{ID: fmt.Sprintf("idle-%d", turn), Data: &sdk.SessionIdleData{}})
+			return &sdk.SessionEvent{
+				ID:   fmt.Sprintf("final-%d", turn),
+				Data: &sdk.AssistantMessageData{MessageID: fmt.Sprintf("m-%d", turn), Content: fmt.Sprintf("turn-%d", turn)},
+			}, nil
+		},
+	}
+	fc := &fakeSDKClient{session: fs}
+	srv := New(
+		WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
+		WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
+	)
+	client := startTestGRPCServer(t, srv)
+	openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-compaction-overlap", Model: "gpt-5"})
+
+	_, firstResult := collectPluginFrames(t, startTestTurn(t, client, "sess-compaction-overlap", "turn-1", "first"), nil)
+	require.NotNil(t, firstResult)
+
+	managed, ok := srv.getSession("sess-compaction-overlap")
+	require.True(t, ok)
+
+	hookEntered := make(chan struct{})
+	releaseHook := make(chan struct{})
+	var hookOnce sync.Once
+	managed.interTurnEventHook = func() {
+		hookOnce.Do(func() { close(hookEntered) })
+		<-releaseHook
+	}
+
+	emitDone := make(chan struct{})
+	go func() {
+		fs.emit(sdk.SessionEvent{ID: "e-compact-overlap", Data: &sdk.SessionCompactionCompleteData{Success: true}})
+		close(emitDone)
+	}()
+	select {
+	case <-hookEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for inter-turn compaction callback")
+	}
+
+	secondStream := startTestTurn(t, client, "sess-compaction-overlap", "turn-2", "second")
+	time.Sleep(50 * time.Millisecond)
+	close(releaseHook)
+	select {
+	case <-emitDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for inter-turn compaction callback to finish")
+	}
+
+	secondFrames, secondResult := collectPluginFrames(t, secondStream, nil)
+	require.NotNil(t, secondResult)
+	assert.Equal(t, "turn-2", secondResult.GetFinalContent())
+	require.NotEmpty(t, secondFrames)
+	firstEvent := secondFrames[0].GetEvent()
+	require.NotNil(t, firstEvent, "first frame of turn 2 must be an event frame")
+	assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED, firstEvent.GetKind(),
+		"compaction callback overlapping turn 2 startup must replay before any turn-2 event")
+}
+
+func TestCopilotServer_ChildCompactionAttribution(t *testing.T) {
+	t.Parallel()
+
+	t.Run("child compaction during turn is ignored while root compaction is preserved", func(t *testing.T) {
+		t.Parallel()
+		childID := "child"
+		fs := &fakeSDKSession{
+			id: "sess-child-compact-turn",
+			onSend: func(_ context.Context, _ *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+				emit(sdk.SessionEvent{ID: "sub-start", Data: &sdk.SubagentStartedData{ToolCallID: "tc-child", AgentName: "helper"}})
+				emit(sdk.SessionEvent{ID: "child-compact-active", AgentID: &childID, Data: &sdk.SessionCompactionCompleteData{Success: true}})
+				emit(sdk.SessionEvent{ID: "root-compact-active-child", Data: &sdk.SessionCompactionCompleteData{Success: true}})
+				emit(sdk.SessionEvent{ID: "sub-done", Data: &sdk.SubagentCompletedData{ToolCallID: "tc-child", AgentName: "helper"}})
+				emit(sdk.SessionEvent{ID: "child-compact-after", AgentID: &childID, Data: &sdk.SessionCompactionCompleteData{Success: true}})
+				emit(sdk.SessionEvent{ID: "idle", Data: &sdk.SessionIdleData{}})
+				return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+			},
+		}
+		client := newCopilotTestClient(t, fs)
+		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-child-compact-turn", Model: "gpt-5"})
+
+		frames, result := collectPluginFrames(t, startTestTurn(t, client, "sess-child-compact-turn", "turn-1", "work"), nil)
+		require.NotNil(t, result)
+		compactions := sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED)
+		require.Len(t, compactions, 1)
+		assert.Equal(t, "root-compact-active-child", compactions[0].GetEventId())
+	})
+
+	t.Run("child compaction between turns does not become pending root notice", func(t *testing.T) {
+		t.Parallel()
+		childID := "child"
+		var mu sync.Mutex
+		sends := 0
+		fs := &fakeSDKSession{
+			id: "sess-child-compact-between",
+			onSend: func(_ context.Context, _ *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+				mu.Lock()
+				sends++
+				turn := sends
+				mu.Unlock()
+				emit(sdk.SessionEvent{ID: fmt.Sprintf("idle-%d", turn), Data: &sdk.SessionIdleData{}})
+				return &sdk.SessionEvent{
+					ID:   fmt.Sprintf("final-%d", turn),
+					Data: &sdk.AssistantMessageData{MessageID: fmt.Sprintf("m-%d", turn), Content: "done"},
+				}, nil
+			},
+		}
+		client := newCopilotTestClient(t, fs)
+		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-child-compact-between", Model: "gpt-5"})
+
+		_, firstResult := collectPluginFrames(t, startTestTurn(t, client, "sess-child-compact-between", "turn-1", "first"), nil)
+		require.NotNil(t, firstResult)
+		fs.emit(sdk.SessionEvent{ID: "child-compact-between", AgentID: &childID, Data: &sdk.SessionCompactionCompleteData{Success: true}})
+
+		secondFrames, secondResult := collectPluginFrames(t, startTestTurn(t, client, "sess-child-compact-between", "turn-2", "second"), nil)
+		require.NotNil(t, secondResult)
+		assert.Empty(t, sessionEventsByKind(secondFrames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED))
+	})
+
+	t.Run("root compaction between turns is preserved while child is active", func(t *testing.T) {
+		t.Parallel()
+		var mu sync.Mutex
+		sends := 0
+		fs := &fakeSDKSession{
+			id: "sess-root-compact-between",
+			onSend: func(_ context.Context, _ *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+				mu.Lock()
+				sends++
+				turn := sends
+				mu.Unlock()
+				emit(sdk.SessionEvent{ID: fmt.Sprintf("idle-%d", turn), Data: &sdk.SessionIdleData{}})
+				return &sdk.SessionEvent{
+					ID:   fmt.Sprintf("final-%d", turn),
+					Data: &sdk.AssistantMessageData{MessageID: fmt.Sprintf("m-%d", turn), Content: "done"},
+				}, nil
+			},
+		}
+		client := newCopilotTestClient(t, fs)
+		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-root-compact-between", Model: "gpt-5"})
+
+		_, firstResult := collectPluginFrames(t, startTestTurn(t, client, "sess-root-compact-between", "turn-1", "first"), nil)
+		require.NotNil(t, firstResult)
+		fs.emit(sdk.SessionEvent{ID: "sub-start-between", Data: &sdk.SubagentStartedData{ToolCallID: "tc-child", AgentName: "helper"}})
+		fs.emit(sdk.SessionEvent{ID: "root-compact-between", Data: &sdk.SessionCompactionCompleteData{Success: true}})
+
+		secondFrames, secondResult := collectPluginFrames(t, startTestTurn(t, client, "sess-root-compact-between", "turn-2", "second"), nil)
+		require.NotNil(t, secondResult)
+		require.NotEmpty(t, secondFrames)
+		firstEvent := secondFrames[0].GetEvent()
+		require.NotNil(t, firstEvent, "first frame of turn 2 must be an event frame")
+		assert.Equal(t, harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED, firstEvent.GetKind(),
+			"root compaction must be preserved while a sub-agent is active")
+	})
+}
+
+func TestCopilotServer_PostToolUseAdditionalContextAndToolCategory(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu      sync.Mutex
+		preOut  *sdk.PreToolUseHookOutput
+		postOut *sdk.PostToolUseHookOutput
+		failOut *sdk.PostToolUseFailureHookOutput
+	)
+	fs := &fakeSDKSession{
+		id: "sess-hooks-cat",
+		onSend: func(ctx context.Context, cfg *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+			pre, err := cfg.Hooks.OnPreToolUse(sdk.PreToolUseHookInput{
+				SessionID: "sess-hooks-cat",
+				ToolName:  "bash",
+				ToolArgs:  map[string]any{"command": "go test ./..."},
+			}, sdk.HookInvocation{SessionID: "sess-hooks-cat"})
+			if err != nil {
+				return nil, err
+			}
+			post, err := cfg.Hooks.OnPostToolUse(sdk.PostToolUseHookInput{
+				SessionID: "sess-hooks-cat",
+				ToolName:  "bash",
+			}, sdk.HookInvocation{SessionID: "sess-hooks-cat"})
+			if err != nil {
+				return nil, err
+			}
+			failure, err := cfg.Hooks.OnPostToolUseFailure(sdk.PostToolUseFailureHookInput{
+				SessionID: "sess-hooks-cat",
+				ToolName:  "bash",
+				Error:     "exit status 1",
+			}, sdk.HookInvocation{SessionID: "sess-hooks-cat"})
+			if err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			preOut, postOut, failOut = pre, post, failure
+			mu.Unlock()
+			emit(sdk.SessionEvent{ID: "idle", Data: &sdk.SessionIdleData{}})
+			return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+		},
+	}
+	client := newCopilotTestClient(t, fs)
+	openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: "sess-hooks-cat", Model: "gpt-5"})
+
+	var preReqs []*harnessv1.PreToolUseRequest
+	var postReqs []*harnessv1.PostToolUseRequest
+	stream := startTestTurn(t, client, "sess-hooks-cat", "turn-1", "work")
+	frames, result := collectPluginFrames(t, stream, func(frame *harnessv1.PluginTurnFrame) error {
+		switch p := frame.GetPayload().(type) {
+		case *harnessv1.PluginTurnFrame_PreToolUse:
+			preReqs = append(preReqs, p.PreToolUse)
+			return stream.Send(&harnessv1.HostTurnFrame{
+				Payload: &harnessv1.HostTurnFrame_PreToolUseDecision{
+					PreToolUseDecision: &harnessv1.PreToolUseDecision{
+						HookCallId: p.PreToolUse.GetHookCallId(),
+						Allow:      true,
+					},
+				},
+			})
+		case *harnessv1.PluginTurnFrame_PostToolUse:
+			postReqs = append(postReqs, p.PostToolUse)
+			return stream.Send(&harnessv1.HostTurnFrame{
+				Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
+					PostToolUseAck: &harnessv1.PostToolUseAck{
+						HookCallId:        p.PostToolUse.GetHookCallId(),
+						AdditionalContext: fmt.Sprintf("tail-%t", p.PostToolUse.GetSucceeded()),
+					},
+				},
+			})
+		}
+		return nil
+	})
+	require.NotNil(t, result)
+	assert.Nil(t, result.GetError())
+	assert.NotEmpty(t, frames)
+
+	require.Len(t, preReqs, 1)
+	assert.Equal(t, "bash", preReqs[0].GetToolName())
+	assert.Equal(t, harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, preReqs[0].GetToolCategory())
+	assert.Equal(t, "go test ./...", preReqs[0].GetCommandPreview())
+
+	require.Len(t, postReqs, 2)
+	assert.True(t, postReqs[0].GetSucceeded())
+	assert.False(t, postReqs[1].GetSucceeded())
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.NotNil(t, preOut)
+	assert.Equal(t, "allow", preOut.PermissionDecision)
+	require.NotNil(t, postOut)
+	assert.Equal(t, "tail-true", postOut.AdditionalContext)
+	require.NotNil(t, failOut)
+	assert.Equal(t, "tail-false", failOut.AdditionalContext)
+}
+
+func TestClassifyCopilotTool(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		toolName    string
+		argsJSON    string
+		wantCat     harnessv1.ToolCategory
+		wantPreview string
+	}{
+		{name: "view is read", toolName: " View ", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "glob is read", toolName: "glob", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "edit is write", toolName: "Edit", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_WRITE},
+		{name: "apply patch is write", toolName: "apply_patch", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_WRITE},
+		{name: "bash extracts command", toolName: "bash", argsJSON: `{"command":"go test ./..."}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "go test ./..."},
+		{name: "shell cmd fallback", toolName: "shell", argsJSON: `{"cmd":"go vet ./..."}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "go vet ./..."},
+		{name: "powershell script fallback", toolName: "powershell", argsJSON: `{"command":"","script":"Get-ChildItem"}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "Get-ChildItem"},
+		{name: "unknown is unspecified", toolName: "mcp__foo__bar", argsJSON: `{"command":"x"}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_UNSPECIFIED},
+		{name: "invalid json exec preview empty", toolName: "bash", argsJSON: `{invalid`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			category, preview := classifyCopilotTool(tc.toolName, []byte(tc.argsJSON))
+			assert.Equal(t, tc.wantCat, category)
+			assert.Equal(t, tc.wantPreview, preview)
+		})
+	}
+
+	longCommand := strings.Repeat("a", 5000)
+	args, err := json.Marshal(map[string]string{"command": longCommand})
+	require.NoError(t, err)
+	category, preview := classifyCopilotTool("bash", args)
+	assert.Equal(t, harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, category)
+	assert.Len(t, preview, 4096)
+	assert.Equal(t, longCommand[:4096], preview)
+
+	multiByteCommand := strings.Repeat("界", 2000)
+	multiByteArgs, err := json.Marshal(map[string]string{"command": multiByteCommand})
+	require.NoError(t, err)
+	category, preview = classifyCopilotTool("bash", multiByteArgs)
+	assert.Equal(t, harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, category)
+	assert.LessOrEqual(t, len(preview), 4096)
+	assert.True(t, utf8.ValidString(preview))
+}
+
+func TestAwaitPreToolUseDecisionAppendsAdditionalContextOnDeny(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		reason string
+		extra  string
+		want   string
+	}{
+		{name: "appends missing context", reason: "blocked by quota", extra: "call sofa_checkpoint", want: "blocked by quota\n\ncall sofa_checkpoint"},
+		{name: "does not duplicate contained context", reason: "call sofa_checkpoint first", extra: "call sofa_checkpoint", want: "call sofa_checkpoint first"},
+		{name: "uses context when reason empty", reason: "", extra: "read-only cap reached", want: "read-only cap reached"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			turn := newActiveTurn(t.Context(), "turn-deny", nil)
+			t.Cleanup(turn.cancel)
+			respCh := make(chan *harnessv1.HostTurnFrame, 1)
+			respCh <- &harnessv1.HostTurnFrame{
+				Payload: &harnessv1.HostTurnFrame_PreToolUseDecision{
+					PreToolUseDecision: &harnessv1.PreToolUseDecision{
+						Allow:             false,
+						DenyReason:        tc.reason,
+						AdditionalContext: tc.extra,
+					},
+				},
+			}
+			out, err := awaitPreToolUseDecision(turn, respCh, "bash", "tc-1")
+			require.NoError(t, err)
+			assert.Equal(t, "deny", out.PermissionDecision)
+			assert.Equal(t, tc.want, out.PermissionDecisionReason)
+		})
+	}
 }
