@@ -347,3 +347,111 @@ func TestWebSearchOptionRenderAndOverrides(t *testing.T) {
 		t.Fatalf("overrideArgs() missing web_search=\"disabled\": %s", joined)
 	}
 }
+
+func TestCodexConfig_ContextWindowAndAutoCompactLimitRenderAndOverrideArgs(t *testing.T) {
+	t.Parallel()
+	cfg := codexConfig{
+		Executable:                 "/opt/plugin",
+		SocketPath:                 "/run/c.sock",
+		Model:                      "deepseek-v4.1-flash-1214",
+		ModelContextWindow:         128000,
+		ModelAutoCompactTokenLimit: 115200,
+	}
+	body := cfg.render()
+	for _, want := range []string{
+		"model_context_window = 128000",
+		"model_auto_compact_token_limit = 115200",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("render() missing %q:\n%s", want, body)
+		}
+	}
+	joined := strings.Join(cfg.overrideArgs(nil), " ")
+	for _, want := range []string{
+		"model_context_window=128000",
+		"model_auto_compact_token_limit=115200",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("overrideArgs() missing %q: %s", want, joined)
+		}
+	}
+
+	zero := codexConfig{Executable: "/opt/plugin", SocketPath: "/run/c.sock"}
+	if strings.Contains(zero.render(), "model_context_window") || strings.Contains(zero.render(), "model_auto_compact_token_limit") {
+		t.Fatalf("unset window limits must not render:\n%s", zero.render())
+	}
+	zeroArgs := strings.Join(zero.overrideArgs(nil), " ")
+	if strings.Contains(zeroArgs, "model_context_window") || strings.Contains(zeroArgs, "model_auto_compact_token_limit") {
+		t.Fatalf("unset window limits must not appear in overrideArgs: %s", zeroArgs)
+	}
+}
+
+func TestResolveContextWindowOptionsPriority(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		req        *harnessv1.OpenSessionRequest
+		wantWindow int64
+		wantAuto   int64
+		wantErr    bool
+	}{
+		{
+			name: "request fields take precedence over harness options",
+			req: &harnessv1.OpenSessionRequest{
+				ContextWindowTokens:   128000,
+				AutoCompactTokenLimit: 115200,
+				HarnessOptionsJson:    []byte(`{"model_context_window":64000,"model_auto_compact_token_limit":50000}`),
+			},
+			wantWindow: 128000,
+			wantAuto:   115200,
+		},
+		{
+			name: "harness option integers",
+			req: &harnessv1.OpenSessionRequest{
+				HarnessOptionsJson: []byte(`{"model_context_window":128000,"model_auto_compact_token_limit":115200}`),
+			},
+			wantWindow: 128000,
+			wantAuto:   115200,
+		},
+		{
+			name: "harness option numeric strings",
+			req: &harnessv1.OpenSessionRequest{
+				HarnessOptionsJson: []byte(`{"model_context_window":"128000","model_auto_compact_token_limit":"115200"}`),
+			},
+			wantWindow: 128000,
+			wantAuto:   115200,
+		},
+		{
+			name: "non-numeric string is rejected",
+			req: &harnessv1.OpenSessionRequest{
+				HarnessOptionsJson: []byte(`{"model_context_window":"not-a-number"}`),
+			},
+			wantErr: true,
+		},
+		{
+			name: "negative value is rejected",
+			req: &harnessv1.OpenSessionRequest{
+				HarnessOptionsJson: []byte(`{"model_auto_compact_token_limit":-1}`),
+			},
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			window, auto, detail := resolveContextWindowOptions(tc.req)
+			if tc.wantErr {
+				if detail == nil {
+					t.Fatal("expected an invalid-argument error")
+				}
+				return
+			}
+			if detail != nil {
+				t.Fatalf("resolveContextWindowOptions: %+v", detail)
+			}
+			if window != tc.wantWindow || auto != tc.wantAuto {
+				t.Fatalf("window/auto = %d/%d, want %d/%d", window, auto, tc.wantWindow, tc.wantAuto)
+			}
+		})
+	}
+}

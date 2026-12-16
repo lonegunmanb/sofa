@@ -51,6 +51,15 @@ const fakeTurnInputEnv = "SOFA_FAKE_TURN_INPUT"
 // thread/fork payloads so tests can pin codex's hook trust configuration.
 const fakeThreadParamsEnv = "SOFA_FAKE_THREAD_PARAMS"
 
+// fakeInitParamsEnv, when set, dumps the initialize request payload so tests
+// can assert client capabilities such as optOutNotificationMethods.
+const fakeInitParamsEnv = "SOFA_FAKE_INIT_PARAMS"
+
+// fakeCompactionGateEnv, when set, blocks the scripted contextCompaction turn
+// after item/started until the gate file exists so tests can inspect the
+// in-flight compaction fence deterministically.
+const fakeCompactionGateEnv = "SOFA_FAKE_COMPACTION_GATE"
+
 // fakeEnvDumpEnv, when set, dumps the child process environment to that path so
 // tests can pin the variables a session forwards to codex.
 const fakeEnvDumpEnv = "SOFA_FAKE_ENV_DUMP"
@@ -130,6 +139,9 @@ func runFakeAppServer() {
 			if json.Unmarshal([]byte(trimmed), &frame) == nil {
 				switch frame.Method {
 				case "initialize":
+					if path := os.Getenv(fakeInitParamsEnv); path != "" {
+						_ = os.WriteFile(path, frame.Params, 0o600)
+					}
 					writeFrame(map[string]any{"id": frame.ID, "result": map[string]any{"userAgent": "fake-codex/0"}})
 				case "thread/start":
 					recordThreadParams(frame.Method, frame.Params)
@@ -197,6 +209,13 @@ func runFakeAppServer() {
 					_ = json.Unmarshal(frame.Params, &params)
 					state.logEvent("turn/interrupt:" + params.ThreadID)
 					state.interruptThread(params.ThreadID)
+					writeFrame(map[string]any{"id": frame.ID, "result": map[string]any{}})
+				case "turn/steer":
+					var params struct {
+						ThreadID string `json:"threadId"`
+					}
+					_ = json.Unmarshal(frame.Params, &params)
+					state.logEvent("turn/steer:" + params.ThreadID)
 					writeFrame(map[string]any{"id": frame.ID, "result": map[string]any{}})
 				default:
 					writeFrame(map[string]any{"id": frame.ID, "error": map[string]any{
@@ -485,6 +504,9 @@ func scriptClassicTurn(notify func(string, any), state *fakeAppState, turn *fake
 			"turn":     map[string]any{"id": turn.turnID, "status": "completed"},
 		})
 		return
+	case "compaction":
+		scriptCompactionTurn(notify, state, turn)
+		return
 	}
 	notify("item/started", map[string]any{
 		"threadId": turn.threadID, "turnId": turn.turnID,
@@ -516,6 +538,36 @@ func scriptClassicTurn(notify func(string, any), state *fakeAppState, turn *fake
 		"threadId": turn.threadID,
 		"turn":     map[string]any{"id": turn.turnID, "status": "completed"},
 	})
+}
+
+func scriptCompactionTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
+	item := map[string]any{"id": "compact-1", "type": "contextCompaction"}
+	notify("item/started", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID, "item": item,
+	})
+	state.logEvent("turn/compaction-started:" + turn.turnID)
+	waitForFakeGate(os.Getenv(fakeCompactionGateEnv))
+	notify("item/completed", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID, "item": item,
+	})
+	state.logEvent("turn/compaction-completed:" + turn.turnID)
+	notify("turn/completed", map[string]any{
+		"threadId": turn.threadID,
+		"turn":     map[string]any{"id": turn.turnID, "status": "completed"},
+	})
+}
+
+func waitForFakeGate(path string) {
+	if strings.TrimSpace(path) == "" {
+		return
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // fakeStream implements the bidirectional RunTurn stream for tests.

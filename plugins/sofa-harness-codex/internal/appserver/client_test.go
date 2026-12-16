@@ -388,3 +388,50 @@ func TestCallSurfacesChildStderrWhenTheServerDies(t *testing.T) {
 	}
 	t.Fatalf("error never carried the child stderr tail, last error = %v", lastErr)
 }
+
+func TestCallLockedAdmissionRunsUnderWriterLock(t *testing.T) {
+	t.Parallel()
+	sc := startFakeClient(t)
+	sc.client.write.Lock()
+
+	var fence sync.Mutex
+	gateCalled := make(chan struct{}, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- sc.client.CallLocked(context.Background(), "thread/start", map[string]any{}, nil, &fence, func() bool {
+			gateCalled <- struct{}{}
+			return false
+		})
+	}()
+
+	ranEarly := false
+	select {
+	case <-gateCalled:
+		ranEarly = true
+	case <-time.After(150 * time.Millisecond):
+	}
+	sc.client.write.Unlock()
+	if ranEarly {
+		t.Fatal("CallLocked admission gate ran before the writer lock was available")
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrCallSuppressed) {
+			t.Fatalf("CallLocked err = %v, want ErrCallSuppressed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CallLocked did not return after writer lock release")
+	}
+}
+
+func TestCallLockedWritesWhenAllowed(t *testing.T) {
+	t.Parallel()
+	sc := startFakeClient(t)
+	var fence sync.Mutex
+	err := sc.client.CallLocked(context.Background(), "thread/start", map[string]any{}, nil, &fence, func() bool {
+		return true
+	})
+	if err != nil {
+		t.Fatalf("CallLocked(thread/start): %v", err)
+	}
+}

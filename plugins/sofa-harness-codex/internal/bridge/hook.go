@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
+
+	"github.com/lonegunmanb/sofa-harness-codex/internal/serverproto"
 )
 
 // hookInput is the codex hook payload delivered on stdin.
@@ -47,13 +50,7 @@ func RunHookBridge(socket string, in io.Reader, out io.Writer) error {
 
 	switch event {
 	case "PreToolUse":
-		resp, callErr := call(socket, controlRequest{
-			Op:     "pre_tool_use",
-			Tool:   input.ToolName,
-			CallID: input.ToolUseID,
-			HookID: input.ToolUseID,
-			Args:   input.ToolInput,
-		})
+		resp, callErr := call(socket, preToolControlRequest(input))
 		if callErr != nil {
 			return callErr
 		}
@@ -81,22 +78,156 @@ func RunHookBridge(socket string, in io.Reader, out io.Writer) error {
 		}
 		return writeJSONLine(out, map[string]any{"hookSpecificOutput": specific})
 	case "PostToolUse", "PostToolUseFailure":
-		succeeded := event == "PostToolUse" && len(input.ToolResponse) > 0
-		_, callErr := call(socket, controlRequest{
-			Op:        "post_tool_use",
-			Tool:      input.ToolName,
-			CallID:    input.ToolUseID,
-			HookID:    input.ToolUseID,
-			Succeeded: &succeeded,
-			Error:     hookErrorText(input.Error),
-		})
+		resp, callErr := call(socket, postToolControlRequest(input, event))
 		if callErr != nil {
 			return callErr
+		}
+		if resp.Context != "" {
+			return writePostToolContext(out, resp.Context)
 		}
 		return writeJSONLine(out, map[string]any{})
 	default:
 		return writeJSONLine(out, map[string]any{})
 	}
+}
+
+func preToolControlRequest(input hookInput) controlRequest {
+	category := hookToolCategory(input.ToolName)
+	preview := ""
+	if category == serverproto.ToolCategoryExec {
+		preview = commandPreview(input.ToolInput)
+	}
+	return controlRequest{
+		Op:             "pre_tool_use",
+		Tool:           input.ToolName,
+		CallID:         input.ToolUseID,
+		HookID:         input.ToolUseID,
+		Args:           input.ToolInput,
+		Category:       category,
+		CommandPreview: preview,
+	}
+}
+
+func postToolControlRequest(input hookInput, event string) controlRequest {
+	succeeded := event == "PostToolUse" && len(input.ToolResponse) > 0
+	exitCode, hasExitCode := exitCodeFromToolResponse(input.ToolResponse)
+	category := hookToolCategory(input.ToolName)
+	preview := ""
+	if category == serverproto.ToolCategoryExec {
+		preview = commandPreview(input.ToolInput)
+	}
+	return controlRequest{
+		Op:             "post_tool_use",
+		Tool:           input.ToolName,
+		CallID:         input.ToolUseID,
+		HookID:         input.ToolUseID,
+		Succeeded:      &succeeded,
+		Error:          hookErrorText(input.Error),
+		Category:       category,
+		CommandPreview: preview,
+		ExitCode:       exitCode,
+		HasExitCode:    hasExitCode,
+	}
+}
+
+func writePostToolContext(out io.Writer, context string) error {
+	return writeJSONLine(out, map[string]any{
+		"hookSpecificOutput": map[string]any{
+			"hookEventName":     "PostToolUse",
+			"additionalContext": context,
+		},
+	})
+}
+
+func hookToolCategory(toolName string) string {
+	switch hookToolFamily(toolName) {
+	case "apply_patch":
+		return serverproto.ToolCategoryWrite
+	case "shell":
+		return serverproto.ToolCategoryExec
+	case "read", "read_file", "view_file", "view_image", "glob", "grep", "list_dir", "list_files", "search", "find", "ls":
+		return serverproto.ToolCategoryRead
+	default:
+		return ""
+	}
+}
+
+func hookToolFamily(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "bash", "shell", "commandexecution", "command_execution", "exec_command", "unified_exec", "local_shell", "local_shell_call", "locallshellcall":
+		return "shell"
+	case "apply_patch", "applypatch", "filechange", "file_change", "patch":
+		return "apply_patch"
+	default:
+		return strings.ToLower(strings.TrimSpace(name))
+	}
+}
+
+func commandPreview(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var payload struct {
+		Command json.RawMessage `json:"command"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return ""
+	}
+	return commandText(payload.Command)
+}
+
+func commandText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var single string
+	if err := json.Unmarshal(raw, &single); err == nil {
+		return strings.TrimSpace(single)
+	}
+	var parts []string
+	if err := json.Unmarshal(raw, &parts); err == nil {
+		return strings.TrimSpace(strings.Join(parts, " "))
+	}
+	return ""
+}
+
+func exitCodeFromToolResponse(raw json.RawMessage) (int32, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return 0, false
+	}
+	for _, key := range []string{"exit_code", "exitCode"} {
+		value, ok := fields[key]
+		if !ok {
+			continue
+		}
+		if code, ok := parseJSONInt32(value); ok {
+			return code, true
+		}
+	}
+	return 0, false
+}
+
+func parseJSONInt32(raw json.RawMessage) (int32, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return 0, false
+	}
+	var number int32
+	if err := json.Unmarshal([]byte(trimmed), &number); err == nil {
+		return number, true
+	}
+	var text string
+	if err := json.Unmarshal([]byte(trimmed), &text); err == nil {
+		parsed, err := strconv.ParseInt(strings.TrimSpace(text), 10, 32)
+		if err == nil {
+			return int32(parsed), true
+		}
+	}
+	return 0, false
 }
 
 func hookErrorText(raw json.RawMessage) string {

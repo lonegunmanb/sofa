@@ -403,6 +403,72 @@ func TestHookBridgePostToolUseFailureReportsFailedOutcome(t *testing.T) {
 	}
 }
 
+func TestCodexHookBridge_PostToolUseAdditionalContextAndCleanPreToolAllow(t *testing.T) {
+	t.Parallel()
+	socket, recorded := startControlServer(t, func(req serverproto.Request) serverproto.Response {
+		switch req.Op {
+		case "pre_tool_use":
+			return serverproto.Response{Allow: true, OK: true}
+		case "post_tool_use":
+			if req.CallID == "call-exec" {
+				return serverproto.Response{OK: true, Context: "advisory context from host"}
+			}
+			return serverproto.Response{OK: true}
+		default:
+			return serverproto.Response{}
+		}
+	})
+
+	pre := runHook(t, socket, `{"hook_event_name":"PreToolUse","tool_name":"shell","tool_use_id":"call-exec","tool_input":{"command":["sh","-c","go test ./..."]}}`)
+	specific, _ := pre["hookSpecificOutput"].(map[string]any)
+	for _, key := range []string{"permissionDecision", "permissionDecisionReason", "updatedInput"} {
+		if _, ok := specific[key]; ok {
+			t.Fatalf("clean PreToolUse allow unexpectedly contained %s: %+v", key, specific)
+		}
+	}
+
+	post := runHook(t, socket, `{"hook_event_name":"PostToolUse","tool_name":"shell","tool_use_id":"call-exec","tool_input":{"command":"go test ./..."},"tool_response":{"exit_code":0}}`)
+	postSpecific, _ := post["hookSpecificOutput"].(map[string]any)
+	if postSpecific["hookEventName"] != "PostToolUse" {
+		t.Fatalf("PostToolUse hookEventName = %v", postSpecific["hookEventName"])
+	}
+	if postSpecific["additionalContext"] != "advisory context from host" {
+		t.Fatalf("PostToolUse additionalContext = %v", postSpecific["additionalContext"])
+	}
+
+	empty := runHook(t, socket, `{"hook_event_name":"PostToolUse","tool_name":"shell","tool_use_id":"call-noctx","tool_input":{"command":"go test ./..."},"tool_response":{"exit_code":0}}`)
+	if len(empty) != 0 {
+		t.Fatalf("PostToolUse without context = %+v, want empty object", empty)
+	}
+
+	write := runHook(t, socket, `{"hook_event_name":"PreToolUse","tool_name":"apply_patch","tool_use_id":"call-write","tool_input":{}}`)
+	writeSpecific, _ := write["hookSpecificOutput"].(map[string]any)
+	if _, ok := writeSpecific["permissionDecision"]; ok {
+		t.Fatalf("clean PreToolUse write allow unexpectedly contained permissionDecision: %+v", writeSpecific)
+	}
+
+	if len(*recorded) != 4 {
+		t.Fatalf("control requests = %d, want 4: %+v", len(*recorded), *recorded)
+	}
+	preReq := (*recorded)[0]
+	if preReq.Category != serverproto.ToolCategoryExec {
+		t.Fatalf("pre category = %q, want %q", preReq.Category, serverproto.ToolCategoryExec)
+	}
+	if preReq.CommandPreview != "sh -c go test ./..." {
+		t.Fatalf("pre command preview = %q, want %q", preReq.CommandPreview, "sh -c go test ./...")
+	}
+	postReq := (*recorded)[1]
+	if postReq.Category != serverproto.ToolCategoryExec || postReq.CommandPreview != "go test ./..." {
+		t.Fatalf("post exec metadata = %+v", postReq)
+	}
+	if !postReq.HasExitCode || postReq.ExitCode != 0 {
+		t.Fatalf("post exit code = %d (has=%v), want 0 (has=true)", postReq.ExitCode, postReq.HasExitCode)
+	}
+	if (*recorded)[3].Category != serverproto.ToolCategoryWrite {
+		t.Fatalf("write category = %q, want %q", (*recorded)[3].Category, serverproto.ToolCategoryWrite)
+	}
+}
+
 func TestHookBridgeSkipsHostTools(t *testing.T) {
 	t.Parallel()
 	// A nonexistent socket proves no control round trip happens for host tools.
@@ -410,6 +476,33 @@ func TestHookBridgeSkipsHostTools(t *testing.T) {
 		`{"hook_event_name":"PreToolUse","tool_name":"mcp__sofa__sofa_complete_work","tool_use_id":"call-4","tool_input":{}}`)
 	if len(frame) != 0 {
 		t.Fatalf("frame = %+v, want empty object (anti-double-interception)", frame)
+	}
+}
+
+func TestExitCodeFromToolResponseTreatsNullAsAbsent(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		raw     string
+		want    int32
+		hasCode bool
+	}{
+		{name: "snake null", raw: `{"exit_code":null}`},
+		{name: "camel null", raw: `{"exitCode":null}`},
+		{name: "snake zero", raw: `{"exit_code":0}`, want: 0, hasCode: true},
+		{name: "camel zero", raw: `{"exitCode":0}`, want: 0, hasCode: true},
+		{name: "snake non-zero", raw: `{"exit_code":1}`, want: 1, hasCode: true},
+		{name: "camel numeric string", raw: `{"exitCode":"0"}`, want: 0, hasCode: true},
+		{name: "null snake falls through to camel", raw: `{"exit_code":null,"exitCode":0}`, want: 0, hasCode: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			code, ok := exitCodeFromToolResponse(json.RawMessage(tc.raw))
+			if code != tc.want || ok != tc.hasCode {
+				t.Fatalf("exitCodeFromToolResponse(%s) = (%d, %v), want (%d, %v)", tc.raw, code, ok, tc.want, tc.hasCode)
+			}
+		})
 	}
 }
 
