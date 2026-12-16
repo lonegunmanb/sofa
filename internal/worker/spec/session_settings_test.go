@@ -160,3 +160,55 @@ func TestEffectiveQCSettings_UnknownReferencesAreNotOverrides(t *testing.T) {
 	assert.False(t, got.HarnessOverridden)
 	assert.Equal(t, "sandbox.work", got.Sandbox)
 }
+
+func TestEffectiveQCSettings_HeterogeneousModelDoesNotInheritWorkerContextWindow(t *testing.T) {
+	base := Config{
+		Model:                 "deepseek-v4.1-flash-1214",
+		ContextWindow:         128000,
+		AutoCompactTokenLimit: 115200,
+		Harness:               sessionRef("harness", "copilot"),
+		Sandbox:               sessionRef("sandbox", "work"),
+	}
+
+	withoutQC := EffectiveQCSettings(base)
+	assert.Equal(t, int64(128000), withoutQC.ContextWindow)
+	assert.Equal(t, int64(115200), withoutQC.AutoCompactTokenLimit)
+
+	blankQC := base
+	blankQC.QC = &QCConfig{MaxQCRounds: 1}
+	gotBlank := EffectiveQCSettings(blankQC)
+	assert.Equal(t, int64(128000), gotBlank.ContextWindow)
+	assert.Equal(t, int64(115200), gotBlank.AutoCompactTokenLimit)
+
+	sameModel := base
+	sameModel.QC = &QCConfig{Model: "  deepseek-v4.1-flash-1214  ", MaxQCRounds: 1}
+	gotSame := EffectiveQCSettings(sameModel)
+	assert.Equal(t, int64(128000), gotSame.ContextWindow)
+	assert.Equal(t, int64(115200), gotSame.AutoCompactTokenLimit)
+
+	hetero := base
+	hetero.QC = &QCConfig{Model: "gpt-6.3-astra", MaxQCRounds: 1}
+	gotHetero := EffectiveQCSettings(hetero)
+	assert.Equal(t, "gpt-6.3-astra", gotHetero.Model)
+	assert.Zero(t, gotHetero.ContextWindow)
+	assert.Zero(t, gotHetero.AutoCompactTokenLimit)
+
+	explicit := base
+	explicit.QC = &QCConfig{
+		Model:                    "gpt-6.3-astra",
+		ContextWindow:            400000,
+		ContextWindowSet:         true,
+		AutoCompactTokenLimit:    360000,
+		AutoCompactTokenLimitSet: true,
+		MaxQCRounds:              1,
+	}
+	gotExplicit := EffectiveQCSettings(explicit)
+	assert.Equal(t, int64(400000), gotExplicit.ContextWindow)
+	assert.Equal(t, int64(360000), gotExplicit.AutoCompactTokenLimit)
+
+	lowered := base
+	lowered.QC = &QCConfig{ContextWindow: 64000, ContextWindowSet: true, MaxQCRounds: 1}
+	gotLowered := EffectiveQCSettings(lowered)
+	assert.Equal(t, int64(64000), gotLowered.ContextWindow)
+	assert.Zero(t, gotLowered.AutoCompactTokenLimit, "inherited auto-compaction limit must be cleared when QC lowers the window without setting its own limit")
+}

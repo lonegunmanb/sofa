@@ -1090,6 +1090,9 @@ func fillWorkerSelf(attrs map[string]cty.Value, cfg *workerspec.Config, name str
 	attrs["disabled_skills"] = stringListValue(cfg.DisabledSkills)
 	attrs["checkpoint_every_rounds"] = cty.NumberIntVal(int64(cfg.CheckpointRounds))
 	attrs["checkpoint_every_tool_calls"] = cty.NumberIntVal(int64(cfg.CheckpointToolCalls))
+	attrs["context_window"] = cty.NumberIntVal(cfg.ContextWindow)
+	attrs["auto_compact_token_limit"] = cty.NumberIntVal(cfg.AutoCompactTokenLimit)
+	attrs["read_only_call_cap"] = cty.NumberIntVal(int64(cfg.ReadOnlyCallCap))
 	attrs["checkpoint_interval"] = cty.StringVal(cfg.CheckpointInterval.String())
 	attrs["max_protocol_attempts"] = cty.NumberIntVal(int64(cfg.MaxProtocolAttempts))
 	attrs["timeout"] = cty.StringVal(cfg.TimeoutRaw)
@@ -1207,6 +1210,8 @@ func qcSelfValue(qc *workerspec.QCConfig) cty.Value {
 		"profile":                   cty.StringVal(qc.Profile),
 		"reasoning_effort":          cty.StringVal(qc.ReasoningEffort),
 		"permission":                cty.StringVal(qc.Permission),
+		"context_window":            cty.NumberIntVal(qc.ContextWindow),
+		"auto_compact_token_limit":  cty.NumberIntVal(qc.AutoCompactTokenLimit),
 		"max_qc_rounds":             cty.NumberIntVal(int64(qc.MaxQCRounds)),
 		"max_qc_negotiation_rounds": cty.NumberIntVal(int64(qc.MaxQCNegotiationRounds)),
 		"max_gatekeeper_reworks":    cty.NumberIntVal(int64(qc.MaxGatekeeperReworks)),

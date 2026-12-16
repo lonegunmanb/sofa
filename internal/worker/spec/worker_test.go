@@ -2338,3 +2338,115 @@ func TestWorkerTolerationsDeferUpstreamRuntimeResult(t *testing.T) {
 	_, err = decodeWorkerHCL(t, badSrc, nil)
 	require.ErrorContains(t, err, "invalid taint/toleration token")
 }
+
+func TestWorkerSpec_ContextWindowAndReadQuotaValidation(t *testing.T) {
+	defaults, err := decodeWorkerHCL(t, fmt.Sprintf(`worker "w" { %s
+}`, validWorkerAttrs()), nil)
+	require.NoError(t, err)
+	defaultCfg := defaults.WorkerConfig()
+	require.Zero(t, defaultCfg.ContextWindow)
+	require.Zero(t, defaultCfg.AutoCompactTokenLimit)
+	require.Zero(t, defaultCfg.ReadOnlyCallCap)
+
+	nulls, err := decodeWorkerHCL(t, fmt.Sprintf(`worker "w" { %s
+  context_window = null
+  auto_compact_token_limit = null
+  read_only_call_cap = null
+  qc {
+    criteria = { correctness = "ok" }
+    context_window = null
+    auto_compact_token_limit = null
+  }
+}`, validWorkerAttrs()), nil)
+	require.NoError(t, err)
+	nullCfg := nulls.WorkerConfig()
+	require.Zero(t, nullCfg.ContextWindow)
+	require.Zero(t, nullCfg.AutoCompactTokenLimit)
+	require.Zero(t, nullCfg.ReadOnlyCallCap)
+	require.NotNil(t, nullCfg.QC)
+	require.Zero(t, nullCfg.QC.ContextWindow)
+	require.False(t, nullCfg.QC.ContextWindowSet)
+	require.Zero(t, nullCfg.QC.AutoCompactTokenLimit)
+	require.False(t, nullCfg.QC.AutoCompactTokenLimitSet)
+
+	configured, err := decodeWorkerHCL(t, fmt.Sprintf(`worker "w" { %s
+  context_window = 128000
+  auto_compact_token_limit = 115200
+  read_only_call_cap = 40
+  qc {
+    criteria = { correctness = "ok" }
+    context_window = 400000
+    auto_compact_token_limit = 360000
+  }
+}`, validWorkerAttrs()), nil)
+	require.NoError(t, err)
+	cfg := configured.WorkerConfig()
+	require.Equal(t, int64(128000), cfg.ContextWindow)
+	require.Equal(t, int64(115200), cfg.AutoCompactTokenLimit)
+	require.Equal(t, 40, cfg.ReadOnlyCallCap)
+	require.NotNil(t, cfg.QC)
+	require.Equal(t, int64(400000), cfg.QC.ContextWindow)
+	require.True(t, cfg.QC.ContextWindowSet)
+	require.Equal(t, int64(360000), cfg.QC.AutoCompactTokenLimit)
+	require.True(t, cfg.QC.AutoCompactTokenLimitSet)
+
+	encoded, err := json.Marshal(cfg)
+	require.NoError(t, err)
+	var decoded Config
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	require.Equal(t, cfg.ContextWindow, decoded.ContextWindow)
+	require.Equal(t, cfg.AutoCompactTokenLimit, decoded.AutoCompactTokenLimit)
+	require.Equal(t, cfg.ReadOnlyCallCap, decoded.ReadOnlyCallCap)
+	require.NotNil(t, decoded.QC)
+	require.Equal(t, cfg.QC.ContextWindow, decoded.QC.ContextWindow)
+	require.True(t, decoded.QC.ContextWindowSet)
+	require.Equal(t, cfg.QC.AutoCompactTokenLimit, decoded.QC.AutoCompactTokenLimit)
+	require.True(t, decoded.QC.AutoCompactTokenLimitSet)
+
+	invalidWorker := []struct {
+		name     string
+		attrs    string
+		wantPart string
+	}{
+		{name: "zero context window", attrs: "context_window = 0", wantPart: "context_window must be a positive integer"},
+		{name: "negative context window", attrs: "context_window = -1", wantPart: "context_window must be a positive integer"},
+		{name: "fractional context window", attrs: "context_window = 128.5", wantPart: "context_window must be a positive integer"},
+		{name: "zero auto compact", attrs: "auto_compact_token_limit = 0", wantPart: "auto_compact_token_limit must be a positive integer"},
+		{name: "negative auto compact", attrs: "auto_compact_token_limit = -1", wantPart: "auto_compact_token_limit must be a positive integer"},
+		{name: "zero read only cap", attrs: "read_only_call_cap = 0", wantPart: "read_only_call_cap must be a positive integer"},
+		{name: "negative read only cap", attrs: "read_only_call_cap = -1", wantPart: "read_only_call_cap must be a positive integer"},
+		{name: "fractional read only cap", attrs: "read_only_call_cap = 1.5", wantPart: "read_only_call_cap must be a positive integer"},
+		{name: "compact exceeds window", attrs: "context_window = 128000\n  auto_compact_token_limit = 130000", wantPart: "auto_compact_token_limit (130000) must not exceed context_window (128000)"},
+	}
+	for _, tt := range invalidWorker {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := decodeWorkerHCL(t, fmt.Sprintf("worker \"w\" { %s\n  %s\n}", validWorkerAttrs(), tt.attrs), nil)
+			require.ErrorContains(t, err, tt.wantPart)
+		})
+	}
+
+	invalidQC := []struct {
+		name     string
+		attrs    string
+		wantPart string
+	}{
+		{name: "zero context window", attrs: "context_window = 0", wantPart: "context_window must be a positive integer"},
+		{name: "negative auto compact", attrs: "auto_compact_token_limit = -1", wantPart: "auto_compact_token_limit must be a positive integer"},
+		{name: "compact exceeds window", attrs: "context_window = 400000\n    auto_compact_token_limit = 410000", wantPart: "auto_compact_token_limit (410000) must not exceed context_window (400000)"},
+	}
+	for _, tt := range invalidQC {
+		t.Run("qc "+tt.name, func(t *testing.T) {
+			hcl := fmt.Sprintf("worker \"w\" { %s\n  qc {\n    criteria = { correctness = \"ok\" }\n    %s\n  }\n}", validWorkerAttrs(), tt.attrs)
+			_, err := decodeWorkerHCL(t, hcl, nil)
+			require.ErrorContains(t, err, tt.wantPart)
+		})
+	}
+
+	_, err = decodeWorkerHCL(t, fmt.Sprintf(`worker "w" { %s
+  qc {
+    criteria = { correctness = "ok" }
+    read_only_call_cap = 10
+  }
+}`, validWorkerAttrs()), nil)
+	require.ErrorContains(t, err, `unsupported argument "read_only_call_cap" in qc block`)
+}

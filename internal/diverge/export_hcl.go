@@ -41,6 +41,9 @@ var exportAttributeOrder = []string{
 	"disabled_skills",
 	"checkpoint_every_rounds",
 	"checkpoint_every_tool_calls",
+	"context_window",
+	"auto_compact_token_limit",
+	"read_only_call_cap",
 	"checkpoint_interval",
 	"max_protocol_attempts",
 	"timeout",
@@ -56,6 +59,8 @@ var qcExportAttributeOrder = []string{
 	"profile",
 	"reasoning_effort",
 	"permission",
+	"context_window",
+	"auto_compact_token_limit",
 	"max_qc_rounds",
 	"max_qc_negotiation_rounds",
 	"max_gatekeeper_reworks",
@@ -428,6 +433,21 @@ func shardScalarAttribute(attribute string, cfg *workerspec.Config) (string, boo
 		return fmt.Sprintf("%d", cfg.CheckpointRounds), true
 	case "checkpoint_every_tool_calls":
 		return fmt.Sprintf("%d", cfg.CheckpointToolCalls), true
+	case "context_window":
+		if cfg.ContextWindow <= 0 {
+			return "", false
+		}
+		return fmt.Sprintf("%d", cfg.ContextWindow), true
+	case "auto_compact_token_limit":
+		if cfg.AutoCompactTokenLimit <= 0 {
+			return "", false
+		}
+		return fmt.Sprintf("%d", cfg.AutoCompactTokenLimit), true
+	case "read_only_call_cap":
+		if cfg.ReadOnlyCallCap <= 0 {
+			return "", false
+		}
+		return fmt.Sprintf("%d", cfg.ReadOnlyCallCap), true
 	case "checkpoint_interval":
 		return strconv.Quote(cfg.CheckpointInterval.String()), true
 	case "max_protocol_attempts":
@@ -625,11 +645,17 @@ func writeShardQC(body *strings.Builder, cfg *workerspec.Config, presence *itemP
 			expression, ok = stringListExpression(qc.Skills, true)
 		case "disabled_skills":
 			expression, ok = stringListExpression(qc.DisabledSkills, true)
+		default:
+			expression, ok = qcWindowExpression(attribute, qc)
 		}
 		if ok {
 			fmt.Fprintf(body, "    %s = %s\n", attribute, expression)
 		}
 	}
+	writeShardQCSuffix(body, qc, presence)
+}
+
+func writeShardQCSuffix(body *strings.Builder, qc *workerspec.QCConfig, presence *itemPresence) {
 	if presence.gatekeepers || presence.all {
 		for _, gatekeeper := range qc.Gatekeepers {
 			writeShardGatekeeper(body, gatekeeper)
@@ -639,6 +665,23 @@ func writeShardQC(body *strings.Builder, cfg *workerspec.Config, presence *itemP
 		writeShardRetryBlock(body, "    ", qc.Retry)
 	}
 	body.WriteString("  }\n")
+}
+
+func qcWindowExpression(attribute string, qc *workerspec.QCConfig) (string, bool) {
+	switch attribute {
+	case "context_window":
+		if qc.ContextWindow <= 0 {
+			return "", false
+		}
+		return fmt.Sprintf("%d", qc.ContextWindow), true
+	case "auto_compact_token_limit":
+		if qc.AutoCompactTokenLimit <= 0 {
+			return "", false
+		}
+		return fmt.Sprintf("%d", qc.AutoCompactTokenLimit), true
+	default:
+		return "", false
+	}
 }
 
 func qcAttributeSensitive(attribute string, cfg *workerspec.Config, presence *itemPresence) bool {

@@ -29,6 +29,8 @@ var (
 		"profile":                   {},
 		"reasoning_effort":          {},
 		"permission":                {},
+		"context_window":            {},
+		"auto_compact_token_limit":  {},
 		"max_qc_rounds":             {},
 		"max_qc_negotiation_rounds": {},
 		"max_gatekeeper_reworks":    {},
@@ -55,6 +57,10 @@ type QCConfig struct {
 	Profile                   string
 	ReasoningEffort           string
 	Permission                string
+	ContextWindow             int64
+	ContextWindowSet          bool
+	AutoCompactTokenLimit     int64
+	AutoCompactTokenLimitSet  bool
 	MaxQCRounds               int
 	MaxQCNegotiationRounds    int
 	MaxQCNegotiationRoundsSet bool
@@ -115,6 +121,9 @@ func decodeQC(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool) (QCC
 		ModelProvider: cty.NullVal(cty.EmptyObject),
 	}
 	if err := decodeQCRounds(block, ctx, &result); err != nil {
+		return QCConfig{}, err
+	}
+	if err := decodeQCContextWindow(block, ctx, &result); err != nil {
 		return QCConfig{}, err
 	}
 	if err := decodeQCArbitratorField(block, ctx, deferred, &result); err != nil {
@@ -212,6 +221,26 @@ func decodeQCRounds(block *golden.HclBlock, ctx *hcl.EvalContext, result *QCConf
 		result.MaxQCNegotiationRoundsSet = true
 	}
 	return nil
+}
+
+func decodeQCContextWindow(block *golden.HclBlock, ctx *hcl.EvalContext, result *QCConfig) error {
+	contextWindow, contextSet, err := optionalPositiveInt64Attr(block, ctx, "context_window", "qc")
+	if err != nil {
+		return err
+	}
+	autoCompact, autoSet, err := optionalPositiveInt64Attr(block, ctx, "auto_compact_token_limit", "qc")
+	if err != nil {
+		return err
+	}
+	if contextSet {
+		result.ContextWindow = contextWindow
+		result.ContextWindowSet = true
+	}
+	if autoSet {
+		result.AutoCompactTokenLimit = autoCompact
+		result.AutoCompactTokenLimitSet = true
+	}
+	return validateAutoCompactLimit(result.ContextWindow, result.AutoCompactTokenLimit, "qc")
 }
 
 func decodeQCArbitratorField(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool, result *QCConfig) error {

@@ -60,47 +60,50 @@ func (u ToolUse) Clone() ToolUse {
 }
 
 type Config struct {
-	Upstream            cty.Value
-	UpstreamExpr        string
-	UpstreamURL         string
-	UpstreamRef         string
-	UpstreamSHA         string
-	SourceURL           string
-	Sandbox             cty.Value
-	Harness             cty.Value
-	ModelProvider       cty.Value
-	Model               string
-	Profile             string
-	ReasoningEffort     string
-	SystemPrompt        cty.Value
-	Prompt              cty.Value
-	WritablePaths       []string
-	Tolerations         []string
-	CheckpointRounds    int
-	CheckpointToolCalls int
-	CheckpointInterval  time.Duration
-	Permission          string
-	MaxProtocolAttempts int
-	Timeout             *time.Duration
-	TimeoutRaw          string
-	Retry               provider.RetryOverride
-	ToolIDs             []string
-	MCPToolIDs          []string
-	MCPResourceIDs      []string
-	TerminateToolID     string
-	ToolCallQuota       map[string]int
-	AllowedTools        []string
-	DisallowedTools     []string
-	SkillDirectories    []string
-	Skills              []string
-	DisabledSkills      []string
-	ToolUses            []ToolUse
-	Artifacts           map[string]Artifact
-	Imports             map[string]ImportArtifact
-	QC                  *QCConfig
-	Fallbacks           []FallbackConfig
-	DeferredExpression  string
-	After               cty.Value
+	Upstream              cty.Value
+	UpstreamExpr          string
+	UpstreamURL           string
+	UpstreamRef           string
+	UpstreamSHA           string
+	SourceURL             string
+	Sandbox               cty.Value
+	Harness               cty.Value
+	ModelProvider         cty.Value
+	Model                 string
+	Profile               string
+	ReasoningEffort       string
+	SystemPrompt          cty.Value
+	Prompt                cty.Value
+	WritablePaths         []string
+	Tolerations           []string
+	ContextWindow         int64
+	AutoCompactTokenLimit int64
+	ReadOnlyCallCap       int
+	CheckpointRounds      int
+	CheckpointToolCalls   int
+	CheckpointInterval    time.Duration
+	Permission            string
+	MaxProtocolAttempts   int
+	Timeout               *time.Duration
+	TimeoutRaw            string
+	Retry                 provider.RetryOverride
+	ToolIDs               []string
+	MCPToolIDs            []string
+	MCPResourceIDs        []string
+	TerminateToolID       string
+	ToolCallQuota         map[string]int
+	AllowedTools          []string
+	DisallowedTools       []string
+	SkillDirectories      []string
+	Skills                []string
+	DisabledSkills        []string
+	ToolUses              []ToolUse
+	Artifacts             map[string]Artifact
+	Imports               map[string]ImportArtifact
+	QC                    *QCConfig
+	Fallbacks             []FallbackConfig
+	DeferredExpression    string
+	After                 cty.Value
 }
 
 func (c Config) Clone() Config {
@@ -165,6 +168,9 @@ var (
 		"prompt":                      {},
 		"writable_paths":              {},
 		"tolerations":                 {},
+		"context_window":              {},
+		"auto_compact_token_limit":    {},
+		"read_only_call_cap":          {},
 		"checkpoint_every_rounds":     {},
 		"checkpoint_every_tool_calls": {},
 		"checkpoint_interval":         {},
@@ -1091,6 +1097,9 @@ func (w *WorkerBlock) decodeCoreExecution(block *golden.HclBlock, ctx *hcl.EvalC
 	if err := w.decodeCoreTolerations(block, ctx, deferred, scope); err != nil {
 		return err
 	}
+	if err := decodeContextAndReadQuotaAttrs(block, ctx, &w.planned, scope); err != nil {
+		return err
+	}
 	if w.planned.CheckpointRounds, err = optionalWholeInt(block, ctx, "checkpoint_every_rounds", DefaultCheckpointRounds, scope); err != nil {
 		return err
 	}
@@ -1116,6 +1125,81 @@ func (w *WorkerBlock) decodeCoreExecution(block *golden.HclBlock, ctx *hcl.EvalC
 		return fail("%s max_protocol_attempts must be positive", scope)
 	}
 	return w.decodeCoreTimeout(block, ctx, scope)
+}
+
+func decodeContextAndReadQuotaAttrs(block *golden.HclBlock, ctx *hcl.EvalContext, cfg *Config, scope string) error {
+	cfg.ContextWindow, cfg.AutoCompactTokenLimit, cfg.ReadOnlyCallCap = 0, 0, 0
+	contextWindow, contextSet, err := optionalPositiveInt64Attr(block, ctx, "context_window", scope)
+	if err != nil {
+		return err
+	}
+	autoCompact, autoSet, err := optionalPositiveInt64Attr(block, ctx, "auto_compact_token_limit", scope)
+	if err != nil {
+		return err
+	}
+	readOnly, readOnlySet, err := optionalPositiveIntAttr(block, ctx, "read_only_call_cap", scope)
+	if err != nil {
+		return err
+	}
+	if contextSet {
+		cfg.ContextWindow = contextWindow
+	}
+	if autoSet {
+		cfg.AutoCompactTokenLimit = autoCompact
+	}
+	if readOnlySet {
+		cfg.ReadOnlyCallCap = readOnly
+	}
+	return validateAutoCompactLimit(cfg.ContextWindow, cfg.AutoCompactTokenLimit, scope)
+}
+
+func optionalPositiveInt64Attr(block *golden.HclBlock, ctx *hcl.EvalContext, name, scope string) (int64, bool, error) {
+	attr, ok := block.Attributes()[name]
+	if !ok {
+		return 0, false, nil
+	}
+	value, diags := attr.Expr.Value(ctx)
+	if diags.HasErrors() {
+		return 0, false, diags
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked.IsNull() {
+		return 0, false, nil
+	}
+	return positiveWholeInt64(unmarked, scope+" "+name)
+}
+
+func optionalPositiveIntAttr(block *golden.HclBlock, ctx *hcl.EvalContext, name, scope string) (int, bool, error) {
+	value, set, err := optionalPositiveInt64Attr(block, ctx, name, scope)
+	if err != nil || !set {
+		return 0, set, err
+	}
+	if value > int64(math.MaxInt) {
+		return 0, false, fail("%s %s must be a positive integer", scope, name)
+	}
+	return int(value), true, nil
+}
+
+func positiveWholeInt64(value cty.Value, field string) (int64, bool, error) {
+	if !value.IsKnown() || !value.Type().Equals(cty.Number) {
+		return 0, false, fail("%s must be a positive integer", field)
+	}
+	bf := value.AsBigFloat()
+	if bf.IsInf() || !bf.IsInt() {
+		return 0, false, fail("%s must be a positive integer", field)
+	}
+	i64, acc := bf.Int64()
+	if acc != big.Exact || i64 <= 0 {
+		return 0, false, fail("%s must be a positive integer", field)
+	}
+	return i64, true, nil
+}
+
+func validateAutoCompactLimit(contextWindow, autoCompact int64, scope string) error {
+	if contextWindow > 0 && autoCompact > 0 && autoCompact > contextWindow {
+		return fail("%s auto_compact_token_limit (%d) must not exceed context_window (%d)", scope, autoCompact, contextWindow)
+	}
+	return nil
 }
 
 func (w *WorkerBlock) decodeCoreTolerations(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool, scope string) error {
