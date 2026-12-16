@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -108,13 +109,33 @@ func checkGofmt(root string) ([]string, error) {
 	return unformatted, err
 }
 
+func setEnvVar(env []string, key, value string) []string {
+	out := make([]string, 0, len(env)+1)
+	replaced := false
+	for _, kv := range env {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok && strings.EqualFold(k, key) {
+			if !replaced {
+				out = append(out, key+"="+value)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, kv)
+	}
+	if !replaced {
+		out = append(out, key+"="+value)
+	}
+	return out
+}
+
 // resolveModuleEnv picks the environment for the vet/test children by actually
-// downloading the module graph with each candidate in turn. A probe alone cannot
-// be trusted: an endpoint may answer a health request and still stall on module
-// zips, which would otherwise resurface as a gate failure that looks like a code
-// defect. When no candidate can download, the original env is returned so the
-// real `go` error surfaces instead of being masked.
+// downloading the module graph with each candidate in turn. When GOMODCACHE
+// already satisfies the module graph offline, we skip network probes entirely.
 func resolveModuleEnv(env []string) []string {
+	if err := warmModules(setEnvVar(env, "GOPROXY", "off")); err == nil {
+		return env
+	}
 	configured := gatequality.EffectiveProxy(env, func() (string, error) {
 		cmd := exec.Command("go", "env", "GOPROXY")
 		cmd.Env = env
@@ -334,6 +355,195 @@ func runStaticChecks(env []string) error {
 	return nil
 }
 
+func readModulePath() string {
+	data, err := os.ReadFile("go.mod")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "module" {
+			return fields[1]
+		}
+	}
+	return ""
+}
+
+func collectChangedFiles() ([]string, bool) {
+	seen := make(map[string]struct{})
+	addPath := func(p string) {
+		p = strings.TrimSpace(strings.Trim(p, `"`))
+		if p == "" {
+			return
+		}
+		seen[filepath.ToSlash(p)] = struct{}{}
+	}
+
+	statusOut, err := exec.Command("git", "status", "--porcelain").Output()
+	if err != nil {
+		return nil, false
+	}
+	for _, line := range strings.Split(string(statusOut), "\n") {
+		if len(line) < 4 {
+			continue
+		}
+		entry := strings.TrimSpace(line[3:])
+		if _, after, ok := strings.Cut(entry, " -> "); ok {
+			addPath(after)
+			continue
+		}
+		addPath(entry)
+	}
+
+	if diffOut, diffErr := exec.Command("git", "diff", "--name-only", "HEAD~1..HEAD").Output(); diffErr == nil {
+		for _, line := range strings.Split(string(diffOut), "\n") {
+			addPath(line)
+		}
+	}
+
+	files := make([]string, 0, len(seen))
+	for p := range seen {
+		files = append(files, p)
+	}
+	sort.Strings(files)
+	return files, true
+}
+
+func nearestGoPackageDir(relPath string) (string, bool) {
+	dir := filepath.ToSlash(filepath.Dir(relPath))
+	for {
+		if dir == "" || dir == "." {
+			return "", false
+		}
+		if strings.HasPrefix(dir, "plugins/") || dir == "plugins" {
+			return "", false
+		}
+		entries, err := os.ReadDir(filepath.FromSlash(dir))
+		if err == nil {
+			for _, e := range entries {
+				if !e.IsDir() && strings.HasSuffix(e.Name(), ".go") {
+					return dir, true
+				}
+			}
+		}
+		parent := filepath.ToSlash(filepath.Dir(dir))
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+}
+
+func affectedUncachedPackages(changedFiles []string) (pkgs []string, fullUncached bool) {
+	pkgSet := make(map[string]struct{})
+	addDir := func(dir string) {
+		if info, err := os.Stat(filepath.FromSlash(dir)); err == nil && info.IsDir() {
+			pkgSet[dir] = struct{}{}
+		}
+	}
+	for _, f := range changedFiles {
+		switch {
+		case f == "go.mod" || f == "go.sum":
+			return nil, true
+		case strings.HasPrefix(f, "plugins/") || strings.HasPrefix(f, "scripts/"):
+			addDir("examples")
+			addDir("scripts")
+		case strings.HasPrefix(f, "contracts/"):
+			addDir("internal/specgen")
+			addDir("cmd/sofa-spec-gen")
+			addDir("nib/specgen")
+		}
+		if dir, ok := nearestGoPackageDir(f); ok {
+			pkgSet[dir] = struct{}{}
+		}
+	}
+	pkgs = make([]string, 0, len(pkgSet))
+	for d := range pkgSet {
+		pkgs = append(pkgs, d)
+	}
+	sort.Strings(pkgs)
+	return pkgs, false
+}
+
+func parseCachedPackages(testOutput string) map[string]struct{} {
+	cached := make(map[string]struct{})
+	for _, line := range strings.Split(testOutput, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && fields[0] == "ok" && fields[2] == "(cached)" {
+			cached[fields[1]] = struct{}{}
+		}
+	}
+	return cached
+}
+
+func runGoTests(env []string) error {
+	pFlag := fmt.Sprintf("%d", testParallelism())
+	forceFull := os.Getenv("SOFA_NO_TEST_CACHE") == "1" || strings.EqualFold(os.Getenv("SOFA_NO_TEST_CACHE"), "true")
+
+	var uncachedDirs []string
+	if !forceFull {
+		if changed, ok := collectChangedFiles(); ok {
+			var full bool
+			uncachedDirs, full = affectedUncachedPackages(changed)
+			forceFull = full
+		} else {
+			forceFull = true
+		}
+	}
+
+	if forceFull {
+		cmd := exec.Command("go", "test", "./...", "-count=1", "-p", pFlag)
+		cmd.Env = env
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("go test ./... -count=1: %w", err)
+		}
+		return nil
+	}
+
+	// Phase 1: run the full suite with Go's content-addressed test cache so
+	// modified packages and all transitive dependents re-run while untouched
+	// packages reuse cached results.
+	var outBuf bytes.Buffer
+	cmd := exec.Command("go", "test", "./...", "-p", pFlag)
+	cmd.Env = env
+	cmd.Stdout = io.MultiWriter(os.Stdout, &outBuf)
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("go test ./...: %w", err)
+	}
+
+	// Phase 2: force -count=1 only on changed/cross-module packages that Phase 1
+	// served from cache (catching subprocess blind spots and flaky tests without
+	// double-running packages that Phase 1 already executed fresh).
+	modPath := readModulePath()
+	cachedSet := parseCachedPackages(outBuf.String())
+	var needFresh []string
+	for _, dir := range uncachedDirs {
+		importPath := dir
+		if modPath != "" {
+			importPath = modPath + "/" + dir
+		}
+		if _, wasCached := cachedSet[importPath]; wasCached {
+			needFresh = append(needFresh, "./"+dir)
+		}
+	}
+	if len(needFresh) == 0 {
+		return nil
+	}
+	fmt.Fprintf(os.Stderr, "check-go-quality: forcing uncached re-run (-count=1) for changed packages: %s\n", strings.Join(needFresh, " "))
+	freshArgs := append([]string{"test", "-count=1", "-p", pFlag}, needFresh...)
+	freshCmd := exec.Command("go", freshArgs...)
+	freshCmd.Env = env
+	freshCmd.Stdout = os.Stdout
+	freshCmd.Stderr = os.Stderr
+	if err := freshCmd.Run(); err != nil {
+		return fmt.Errorf("go test -count=1 %s: %w", strings.Join(needFresh, " "), err)
+	}
+	return nil
+}
+
 func run() error {
 	env := resolveModuleEnv(sanitizedEnv())
 
@@ -350,14 +560,5 @@ func run() error {
 		return err
 	}
 
-	// Cap package parallelism to avoid starving container CPU budgets while still
-	// compiling and executing the 120+ packages concurrently.
-	testCmd := exec.Command("go", "test", "./...", "-count=1", "-p", fmt.Sprintf("%d", testParallelism()))
-	testCmd.Env = env
-	testCmd.Stdout = os.Stdout
-	testCmd.Stderr = os.Stderr
-	if err := testCmd.Run(); err != nil {
-		return fmt.Errorf("go test ./... -count=1: %w", err)
-	}
-	return nil
+	return runGoTests(env)
 }
