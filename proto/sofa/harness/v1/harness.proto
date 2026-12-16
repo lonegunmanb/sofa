@@ -30,6 +30,21 @@ service AgentHarness {
 
 message GetCapabilitiesRequest {}
 
+// 标识插件在 PreToolUse 返回 allow=false 时能否把 deny_reason 原文直接喂给当前轮次的模型。
+// 0 (UNSPECIFIED) 在宿主侧按 INLINE 处理，保持对既有单测桩与旧插件的 100% 向后兼容。
+enum DenyFeedbackMode {
+  DENY_FEEDBACK_MODE_UNSPECIFIED = 0;
+  DENY_FEEDBACK_MODE_INLINE = 1; // deny_reason 直接作为工具拒绝结果进入当前 Turn 上下文
+  DENY_FEEDBACK_MODE_BLIND = 2;  // 底层协议仅点“拒绝”（如裸 ACP 弹窗），不向当前 Turn 传递 deny_reason 文本
+}
+
+enum ToolCategory {
+  TOOL_CATEGORY_UNSPECIFIED = 0;
+  TOOL_CATEGORY_READ = 1;  // 纯读取内置工具（如 Read/Glob/Grep/view_file）
+  TOOL_CATEGORY_WRITE = 2; // 结构化写文件内置工具（如 Edit/Write/apply_patch/fileChange）
+  TOOL_CATEGORY_EXEC = 3;  // 通用命令执行工具（如 Bash/commandExecution/run_command）
+}
+
 message GetCapabilitiesResponse {
   string harness_name = 1;
   string harness_version = 2;
@@ -43,6 +58,8 @@ message GetCapabilitiesResponse {
   // When false, OpenSession MUST reject a non-empty fork_from_session_id with
   // ERROR_CATEGORY_UNSUPPORTED_CAPABILITY (HTTP 422) instead of degrading to transcript replay.
   bool supports_session_fork = 9;
+  DenyFeedbackMode deny_feedback_mode = 10;
+  bool supports_post_tool_context = 11; // PostToolUseAck.additional_context 能否同步附加进模型可见上下文
 }
 
 // ---------------------------------------------------------------------------
@@ -86,6 +103,9 @@ message OpenSessionRequest {
   // Optional source session ID to fork natively. Mutually exclusive with resume_session_id;
   // when both are non-empty the host and plugin MUST reject the request as a parameter error.
   string fork_from_session_id = 20;
+
+  int64 context_window_tokens = 21;    // 0 表示未显式覆盖，由插件读取底层上报或 options 回退
+  int64 auto_compact_token_limit = 22; // 0 表示未显式覆盖，由插件按 context_window_tokens 与平台系数折算
 }
 
 message ProviderConfig {
@@ -218,6 +238,7 @@ message PreToolUseDecision {
 
 message PostToolUseAck {
   string hook_call_id = 1;
+  string additional_context = 2; // 可选：追加到本次工具结果尾部的预算/重复读客观提示
 }
 
 enum HostToolResultType {
@@ -251,6 +272,8 @@ message PreToolUseRequest {
   string tool_call_id = 2;
   string tool_name = 3;
   bytes arguments_json = 4;
+  ToolCategory tool_category = 5;
+  string command_preview = 6; // 当 tool_category == TOOL_CATEGORY_EXEC 时填入原始命令文本供纯读快拒分析
 }
 
 message PostToolUseRequest {
@@ -259,6 +282,9 @@ message PostToolUseRequest {
   string tool_name = 3;
   bool succeeded = 4;         // When false, host triggers quota.rollback(tool_name) (1:1 with r42 OnPostToolUseFailure)
   string error_message = 5;
+  string command_preview = 6; // 可选：供 ExecutionFactLedger 记录最近命令摘要
+  int32 exit_code = 7;        // 可选：命令真实退出码
+  bool has_exit_code = 8;     // 区分 exit_code=0 与未上报退出码
 }
 
 message InvokeHostToolRequest {
@@ -284,6 +310,8 @@ enum SessionEventKind {
   SESSION_EVENT_KIND_SUBAGENT_FAILED = 13;
   SESSION_EVENT_KIND_SESSION_WARNING = 14;
   SESSION_EVENT_KIND_SESSION_IDLE = 15;
+  SESSION_EVENT_KIND_CONTEXT_PRESSURE = 16;
+  SESSION_EVENT_KIND_COMPACTION_COMPLETED = 17;
 }
 
 message TokenUsage {
@@ -294,6 +322,14 @@ message TokenUsage {
   int64 reasoning_tokens = 5;
   int64 cache_read_tokens = 6;
   int64 cache_write_tokens = 7;
+}
+
+message ContextPressure {
+  bool known = 1;                        // 是否成功解析出有效分母（未知野模型为 false）
+  int64 current_context_tokens = 2;      // 最新单次请求实际占用的上下文 Token 数（严禁填多轮累加计费值）
+  int64 reported_window_tokens = 3;      // 底层原始上报或配置覆盖的物理窗口大小
+  int64 effective_auto_compact_limit = 4;// 折算平台提前压缩系数或显式覆盖后的真实自动压缩触发线
+  double fill_ratio = 5;                 // current_context_tokens / effective_auto_compact_limit
 }
 
 message SessionEvent {
@@ -310,6 +346,7 @@ message SessionEvent {
   string error_message = 11;   // tool or subagent failure reason
   TokenUsage usage = 12;       // token stats on ASSISTANT_USAGE
   bytes raw_sdk_event_json = 13; // Optional: raw underlying SDK event JSON (archived in BlobStore debug logs)
+  ContextPressure context_pressure = 14; // kind == SESSION_EVENT_KIND_CONTEXT_PRESSURE 时填充
 }
 
 message TurnResult {

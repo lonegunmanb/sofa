@@ -94,6 +94,21 @@ service AgentHarness {
 
 message GetCapabilitiesRequest {}
 
+// 标识插件在 PreToolUse 返回 allow=false 时能否把 deny_reason 原文直接喂给当前轮次的模型。
+// 0 (UNSPECIFIED) 在宿主侧按 INLINE 处理，保持对既有单测桩与旧插件的 100% 向后兼容。
+enum DenyFeedbackMode {
+  DENY_FEEDBACK_MODE_UNSPECIFIED = 0;
+  DENY_FEEDBACK_MODE_INLINE = 1; // deny_reason 直接作为工具拒绝结果进入当前 Turn 上下文
+  DENY_FEEDBACK_MODE_BLIND = 2;  // 底层协议仅点“拒绝”（如裸 ACP 弹窗），不向当前 Turn 传递 deny_reason 文本
+}
+
+enum ToolCategory {
+  TOOL_CATEGORY_UNSPECIFIED = 0;
+  TOOL_CATEGORY_READ = 1;  // 纯读取内置工具（如 Read/Glob/Grep/view_file）
+  TOOL_CATEGORY_WRITE = 2; // 结构化写文件内置工具（如 Edit/Write/apply_patch/fileChange）
+  TOOL_CATEGORY_EXEC = 3;  // 通用命令执行工具（如 Bash/commandExecution/run_command）
+}
+
 message GetCapabilitiesResponse {
   string harness_name = 1;
   string harness_version = 2;
@@ -107,6 +122,8 @@ message GetCapabilitiesResponse {
   // 原生存出只读子会话；false 表示插件必须对非空 fork_from_session_id 返回
   // ERROR_CATEGORY_UNSUPPORTED_CAPABILITY（HTTP 422），绝不允许降级为"重放对话历史"的伪 fork。
   bool supports_session_fork = 9;
+  DenyFeedbackMode deny_feedback_mode = 10;
+  bool supports_post_tool_context = 11; // PostToolUseAck.additional_context 能否同步附加进模型可见上下文
 }
 
 // ---------------------------------------------------------------------------
@@ -150,6 +167,9 @@ message OpenSessionRequest {
   // 原生会话 fork 来源（Stage 11）：非空时从该底层会话 ID 原生存出子会话，且与 resume_session_id
   // 互斥——宿主机在发起 RPC 之前即拒绝同时设置两者的配置。插件端不自行猜测优先级。
   string fork_from_session_id = 20;
+
+  int64 context_window_tokens = 21;    // 0 表示未显式覆盖，由插件读取底层上报或 options 回退
+  int64 auto_compact_token_limit = 22; // 0 表示未显式覆盖，由插件按 context_window_tokens 与平台系数折算
 }
 
 message ProviderConfig {
@@ -282,6 +302,7 @@ message PreToolUseDecision {
 
 message PostToolUseAck {
   string hook_call_id = 1;
+  string additional_context = 2; // 可选：追加到本次工具结果尾部的预算/重复读客观提示
 }
 
 enum HostToolResultType {
@@ -315,6 +336,8 @@ message PreToolUseRequest {
   string tool_call_id = 2;
   string tool_name = 3;
   bytes arguments_json = 4;
+  ToolCategory tool_category = 5;
+  string command_preview = 6; // 当 tool_category == TOOL_CATEGORY_EXEC 时填入原始命令文本供纯读快拒分析
 }
 
 message PostToolUseRequest {
@@ -323,6 +346,9 @@ message PostToolUseRequest {
   string tool_name = 3;
   bool succeeded = 4;         // false 时宿主机触发 quota.rollback(tool_name)，1:1 对齐 r42 OnPostToolUseFailure
   string error_message = 5;
+  string command_preview = 6; // 可选：供 ExecutionFactLedger 记录最近命令摘要
+  int32 exit_code = 7;        // 可选：命令真实退出码
+  bool has_exit_code = 8;     // 区分 exit_code=0 与未上报退出码
 }
 
 message InvokeHostToolRequest {
@@ -348,6 +374,8 @@ enum SessionEventKind {
   SESSION_EVENT_KIND_SUBAGENT_FAILED = 13;
   SESSION_EVENT_KIND_SESSION_WARNING = 14;
   SESSION_EVENT_KIND_SESSION_IDLE = 15;
+  SESSION_EVENT_KIND_CONTEXT_PRESSURE = 16;
+  SESSION_EVENT_KIND_COMPACTION_COMPLETED = 17;
 }
 
 message TokenUsage {
@@ -358,6 +386,14 @@ message TokenUsage {
   int64 reasoning_tokens = 5;
   int64 cache_read_tokens = 6;
   int64 cache_write_tokens = 7;
+}
+
+message ContextPressure {
+  bool known = 1;                        // 是否成功解析出有效分母（未知野模型为 false）
+  int64 current_context_tokens = 2;      // 最新单次请求实际占用的上下文 Token 数（严禁填多轮累加计费值）
+  int64 reported_window_tokens = 3;      // 底层原始上报或配置覆盖的物理窗口大小
+  int64 effective_auto_compact_limit = 4;// 折算平台提前压缩系数或显式覆盖后的真实自动压缩触发线
+  double fill_ratio = 5;                 // current_context_tokens / effective_auto_compact_limit
 }
 
 message SessionEvent {
@@ -374,6 +410,7 @@ message SessionEvent {
   string error_message = 11;   // 工具或子 Agent 失败原因
   TokenUsage usage = 12;       // ASSISTANT_USAGE 时的 Token 统计
   bytes raw_sdk_event_json = 13; // 可选：底层 SDK 原始事件 JSON（供 BlobStore 调试日志存档）
+  ContextPressure context_pressure = 14; // kind == SESSION_EVENT_KIND_CONTEXT_PRESSURE 时填充
 }
 
 message TurnResult {
@@ -406,6 +443,25 @@ message ErrorDetail {
   string message = 3;
 }
 ```
+
+### 3.1 Stage 12b 上下文压力、工具分类与钩子尾注兼容契约
+
+本组字段全部为可选增量扩展，不改变既有 RPC 方法签名，也不要求旧插件立即上报：
+
+1. **`DenyFeedbackMode`**：`DENY_FEEDBACK_MODE_UNSPECIFIED = 0` 在宿主机侧按 `INLINE` 处理
+   （`DenyFeedbackMode.EffectiveInline() == true`），只有显式 `BLIND = 2` 才启用“单轮失明防撞墙”。
+2. **`ToolCategory` 与 `command_preview`**：`TOOL_CATEGORY_UNSPECIFIED = 0` 继续按旧行为处理；
+   `READ` / `WRITE` / `EXEC` 用于宿主机只读配额与 80% 水位门禁，`command_preview` 仅在 `EXEC` 时填写。
+3. **`PostToolUseAck.additional_context`**：仅当插件声明 `supports_post_tool_context = true` 时，插件才把
+   该字段追加到模型可见的工具结果尾部；宿主机侧 `PostToolUseContextHook` 优先于既有 `PostToolUseHook`，
+   未设置 `PostToolUseContextHook` 时旧 `PostToolUseHook` 签名与行为保持 100% 不变。
+4. **窗口配置**：`OpenSessionRequest.context_window_tokens` 与 `auto_compact_token_limit` 为 0 表示不覆盖；
+   `GRPCClientOpener.Open` 在两者均 > 0 且 `auto_compact_token_limit > context_window_tokens` 时于 RPC 前
+   直接返回参数校验错误。`EffectiveAutoCompactLimit` 优先级为显式 `auto_compact_token_limit` >
+   `(显式 context_window_tokens 或底层窗口) × 平台系数` > 未知模型降级（`ContextPressure.known = false`）。
+5. **事件扩展**：`SESSION_EVENT_KIND_CONTEXT_PRESSURE = 16` 携带非空 `SessionEvent.context_pressure`；
+   `SESSION_EVENT_KIND_COMPACTION_COMPLETED = 17` 表示底层明确完成一次压缩。插件只负责上报遥测，
+   严禁在插件内部自行调用 `thread/start` 或重建底层会话；换新会话统一由宿主机 `nib/session` 收口。
 
 ---
 
@@ -464,6 +520,9 @@ type ToolHandler func(ctx context.Context, call ToolInvocation) (ToolOutput, err
 
 type PreToolUseHook func(ctx context.Context, input PreToolUseInput) (PreToolUseOutput, error)
 type PostToolUseHook func(ctx context.Context, input PostToolUseInput) error
+
+// 可选扩展：设置后优先于 PostToolUseHook，并通过 PostToolUseAck.AdditionalContext 回传尾注上下文。
+type PostToolUseContextHook func(ctx context.Context, input PostToolUseInput) (PostToolUseOutput, error)
 
 type Session interface {
     ID() string

@@ -2,17 +2,20 @@ package runtime_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/go-hclog"
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
+	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -144,6 +147,213 @@ func TestNewHostSubprocessOpenerRejectsEmptyBinary(t *testing.T) {
 	_, err := runtime.NewHostSubprocessOpener("  ", t.TempDir(), nil, runtime.OpenerOptions{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "path")
+}
+
+func TestCapabilitiesDenyFeedbackAndPostToolContextMapping(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name             string
+		protoMode        harnessv1.DenyFeedbackMode
+		wantMode         runtime.DenyFeedbackMode
+		wantInline       bool
+		supportsPostTool bool
+	}{
+		{
+			name:             "unspecified defaults to inline for backward compatibility",
+			protoMode:        harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_UNSPECIFIED,
+			wantMode:         runtime.DenyFeedbackUnspecified,
+			wantInline:       true,
+			supportsPostTool: false,
+		},
+		{
+			name:             "inline mode reports inline feedback",
+			protoMode:        harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE,
+			wantMode:         runtime.DenyFeedbackInline,
+			wantInline:       true,
+			supportsPostTool: true,
+		},
+		{
+			name:             "blind mode does not report inline feedback",
+			protoMode:        harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_BLIND,
+			wantMode:         runtime.DenyFeedbackBlind,
+			wantInline:       false,
+			supportsPostTool: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			opener := runtime.NewGRPCClientOpener(&fakeHarnessClient{caps: &harnessv1.GetCapabilitiesResponse{
+				DenyFeedbackMode:        tt.protoMode,
+				SupportsPostToolContext: tt.supportsPostTool,
+			}})
+			caps, err := opener.Capabilities(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantMode, caps.DenyFeedbackMode)
+			assert.Equal(t, tt.wantInline, caps.DenyFeedbackMode.EffectiveInline())
+			assert.Equal(t, tt.supportsPostTool, caps.SupportsPostToolContext)
+		})
+	}
+}
+
+func TestOpenSessionContextWindowValidationAndForwarding(t *testing.T) {
+	t.Parallel()
+
+	t.Run("forwards explicit context window and auto compact limit", func(t *testing.T) {
+		t.Parallel()
+		client := &fakeHarnessClient{}
+		opener := runtime.NewGRPCClientOpener(client)
+
+		sess, err := opener.Open(t.Context(), runtime.SessionConfig{
+			SessionID:             "ctx-window-session",
+			Model:                 "loopback-model",
+			ContextWindowTokens:   128000,
+			AutoCompactTokenLimit: 115200,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, sess)
+		assert.Equal(t, 1, client.openCalls)
+		require.NotNil(t, client.lastOpenReq)
+		assert.Equal(t, int64(128000), client.lastOpenReq.GetContextWindowTokens())
+		assert.Equal(t, int64(115200), client.lastOpenReq.GetAutoCompactTokenLimit())
+	})
+
+	t.Run("rejects auto compact limit above context window before RPC", func(t *testing.T) {
+		t.Parallel()
+		client := &fakeHarnessClient{}
+		opener := runtime.NewGRPCClientOpener(client)
+
+		_, err := opener.Open(t.Context(), runtime.SessionConfig{
+			SessionID:             "ctx-window-invalid",
+			Model:                 "loopback-model",
+			ContextWindowTokens:   128000,
+			AutoCompactTokenLimit: 128001,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "auto_compact_token_limit")
+		assert.Zero(t, client.openCalls)
+	})
+}
+
+func TestRunTurnContextPressureCompactionAndPostToolContextRoundTrip(t *testing.T) {
+	pluginBin := buildLocalLoopbackPlugin(t)
+	opener, err := runtime.NewLocalSubprocessOpener(pluginBin)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = opener.Close() })
+
+	t.Run("context hook takes precedence and round-trips all new fields", func(t *testing.T) {
+		var (
+			mu                sync.Mutex
+			preInputs         []runtime.PreToolUseInput
+			postContextInputs []runtime.PostToolUseInput
+			legacyPostInputs  []runtime.PostToolUseInput
+		)
+		sess, err := opener.Open(t.Context(), runtime.SessionConfig{
+			SessionID:             "ctx-roundtrip-primary",
+			Model:                 "loopback-model",
+			ContextWindowTokens:   128000,
+			AutoCompactTokenLimit: 115200,
+			PreToolUseHook: func(_ context.Context, input runtime.PreToolUseInput) (runtime.PreToolUseOutput, error) {
+				mu.Lock()
+				preInputs = append(preInputs, input)
+				mu.Unlock()
+				return runtime.PreToolUseOutput{Allow: true}, nil
+			},
+			PostToolUseContextHook: func(_ context.Context, input runtime.PostToolUseInput) (runtime.PostToolUseOutput, error) {
+				mu.Lock()
+				postContextInputs = append(postContextInputs, input)
+				mu.Unlock()
+				return runtime.PostToolUseOutput{AdditionalContext: "budget tail"}, nil
+			},
+			PostToolUseHook: func(_ context.Context, input runtime.PostToolUseInput) error {
+				mu.Lock()
+				legacyPostInputs = append(legacyPostInputs, input)
+				mu.Unlock()
+				return nil
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sess.Close(context.Background()) })
+
+		var events []runtime.Event
+		summary, err := sess.RunTurn(t.Context(), "prompt:context-pressure-and-post-tool-context", func(ev runtime.Event) {
+			events = append(events, ev)
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "budget tail", summary.FinalContent)
+
+		var pressure *runtime.ContextPressure
+		sawCompaction := false
+		for _, ev := range events {
+			switch ev.Kind {
+			case runtime.EventContextPressure:
+				pressure = ev.ContextPressure
+			case runtime.EventCompactionCompleted:
+				sawCompaction = true
+			}
+		}
+		require.NotNil(t, pressure, "context pressure event must carry a non-nil payload")
+		assert.True(t, pressure.Known)
+		assert.Equal(t, int64(96000), pressure.CurrentContextTokens)
+		assert.Equal(t, int64(128000), pressure.ReportedWindowTokens)
+		assert.Equal(t, int64(115200), pressure.EffectiveAutoCompactLimit)
+		assert.InDelta(t, 0.833333, pressure.FillRatio, 0.0001)
+		assert.True(t, sawCompaction)
+
+		mu.Lock()
+		require.Len(t, preInputs, 1)
+		assert.Equal(t, runtime.ToolCategoryExec, preInputs[0].Category)
+		assert.Equal(t, "go test ./...", preInputs[0].CommandPreview)
+		require.Len(t, postContextInputs, 1)
+		assert.Equal(t, "go test ./...", postContextInputs[0].CommandPreview)
+		assert.True(t, postContextInputs[0].HasExitCode)
+		assert.Equal(t, int32(0), postContextInputs[0].ExitCode)
+		assert.Empty(t, legacyPostInputs, "context hook must take precedence over the legacy hook")
+		mu.Unlock()
+
+		res, err := sess.ReadMCPResource(t.Context(), "loopback", "loopback://session")
+		require.NoError(t, err)
+		require.Len(t, res, 1)
+		var snapshot map[string]any
+		require.NoError(t, json.Unmarshal([]byte(res[0].Text), &snapshot))
+		assert.Equal(t, float64(128000), snapshot["context_window_tokens"])
+		assert.Equal(t, float64(115200), snapshot["auto_compact_token_limit"])
+	})
+
+	t.Run("legacy post-tool hook still works when context hook is unset", func(t *testing.T) {
+		var (
+			mu               sync.Mutex
+			legacyPostInputs []runtime.PostToolUseInput
+		)
+		sess, err := opener.Open(t.Context(), runtime.SessionConfig{
+			SessionID: "ctx-roundtrip-legacy",
+			Model:     "loopback-model",
+			PreToolUseHook: func(_ context.Context, _ runtime.PreToolUseInput) (runtime.PreToolUseOutput, error) {
+				return runtime.PreToolUseOutput{Allow: true}, nil
+			},
+			PostToolUseHook: func(_ context.Context, input runtime.PostToolUseInput) error {
+				mu.Lock()
+				legacyPostInputs = append(legacyPostInputs, input)
+				mu.Unlock()
+				return nil
+			},
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sess.Close(context.Background()) })
+
+		summary, err := sess.RunTurn(t.Context(), "prompt:context-pressure-and-post-tool-context", nil)
+		require.NoError(t, err)
+		assert.Empty(t, summary.FinalContent)
+
+		mu.Lock()
+		require.Len(t, legacyPostInputs, 1)
+		assert.Equal(t, "go test ./...", legacyPostInputs[0].CommandPreview)
+		assert.True(t, legacyPostInputs[0].HasExitCode)
+		assert.Equal(t, int32(0), legacyPostInputs[0].ExitCode)
+		mu.Unlock()
+	})
 }
 
 func TestBaseClientConfigWiresLoggerAndSyncStderr(t *testing.T) {
