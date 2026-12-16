@@ -45,7 +45,11 @@ type WorkSessionConfig struct {
 	// GitignoreWorkspaceDir is the host-side workspace whose .gitignore may be edited.
 	GitignoreWorkspaceDir string
 	// PreviousEpoch mounts the read-only previous-baseline inspection tools when non-nil.
-	PreviousEpoch         *PreviousEpochReference
+	PreviousEpoch *PreviousEpochReference
+	// Ledger mounts the read-only sofa_qc_list_issues tool when non-nil.
+	Ledger QCLedger
+	// StripRepairHints omits repair_hint from sofa_qc_list_issues during post-arbitration rework.
+	StripRepairHints      bool
 	CheckpointEveryRounds int
 	CheckpointToolCalls   int
 	CheckpointInterval    time.Duration
@@ -368,6 +372,8 @@ func prepareWorkPhase(cfg WorkSessionConfig, holder *sessionHolder) (*workPhaseS
 		GitignoreHost:           cfg.GitignoreHost,
 		GitignoreWorkspaceDir:   cfg.GitignoreWorkspaceDir,
 		PreviousEpoch:           cfg.PreviousEpoch,
+		Ledger:                  cfg.Ledger,
+		StripRepairHints:        cfg.StripRepairHints,
 	})
 	sessionCfg := assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)
 	return &workPhaseSetup{

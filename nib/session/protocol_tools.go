@@ -26,6 +26,7 @@ const (
 	ToolSofaPostMessage     = "sofa_post_message"
 
 	ToolSofaQCOpenIssues      = "sofa_qc_open_issues"
+	ToolSofaQCListIssues      = "sofa_qc_list_issues"
 	ToolSofaQCResolveIssues   = "sofa_qc_resolve_issues"
 	ToolSofaQCSubmitVerdict   = "sofa_qc_submit_verdict"
 	ToolSofaQCRespondReview   = "sofa_qc_respond_review"
@@ -109,6 +110,10 @@ type WorkProtocolOptions struct {
 	// PreviousEpoch is the read-only previous-baseline descriptor. The sofa host extension mounts
 	// the inspection tools when it is non-nil; the substrate itself stays Git-agnostic.
 	PreviousEpoch *PreviousEpochReference
+	// Ledger mounts the read-only sofa_qc_list_issues host tool when non-nil.
+	Ledger QCLedger
+	// StripRepairHints omits repair_hint from sofa_qc_list_issues output during post-arbitration rework.
+	StripRepairHints bool
 }
 
 // GitExecutableModeSetter records a Git executable bit without touching `.git`
@@ -246,6 +251,18 @@ func WorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runti
 		}
 	}
 
+	if opts.Ledger != nil {
+		specs = append(specs, qcListIssuesToolSpec())
+		handlers[ToolSofaQCListIssues] = wrapReadOnlyHostTool(
+			gates,
+			ToolSofaQCListIssues,
+			qcListIssuesHandler(opts.Ledger, opts.StripRepairHints),
+		)
+	}
+	if gates != nil {
+		gates.SetQCListIssuesAvailable(opts.Ledger != nil)
+	}
+
 	return specs, handlers
 }
 
@@ -272,6 +289,10 @@ func QCProtocolTools(gates *GateController, ledger QCLedger) ([]runtime.HostTool
 		ToolSofaQCOpenIssues:    gates.WrapHostTool(ToolSofaQCOpenIssues, HostToolBusiness, "", qcOpenIssuesHandler(ledger)),
 		ToolSofaQCResolveIssues: gates.WrapHostTool(ToolSofaQCResolveIssues, HostToolBusiness, "", qcResolveIssuesHandler(ledger)),
 		ToolSofaQCSubmitVerdict: gates.WrapHostTool(ToolSofaQCSubmitVerdict, HostToolHandoff, "", qcSubmitVerdictHandler(gates, ledger)),
+	}
+	if ledger != nil {
+		specs = append(specs, qcListIssuesToolSpec())
+		handlers[ToolSofaQCListIssues] = wrapReadOnlyHostTool(gates, ToolSofaQCListIssues, qcListIssuesHandler(ledger, false))
 	}
 	return specs, handlers
 }
@@ -749,6 +770,148 @@ func qcOpenIssuesHandler(ledger QCLedger) runtime.ToolHandler {
 			"issues":   opened,
 		}), nil
 	}
+}
+
+type qcListIssuesPayload struct {
+	OpenCount int                 `json:"open_count"`
+	Issues    []qcListIssuesEntry `json:"issues"`
+}
+
+type qcListIssuesEntry struct {
+	ID            string  `json:"id"`
+	Criterion     string  `json:"criterion"`
+	Code          string  `json:"code"`
+	Severity      string  `json:"severity"`
+	Status        string  `json:"status"`
+	Path          string  `json:"path"`
+	Message       string  `json:"message"`
+	Evidence      string  `json:"evidence"`
+	RepairHint    *string `json:"repair_hint,omitempty"`
+	OpenedRound   int     `json:"opened_round"`
+	ResolvedRound int     `json:"resolved_round"`
+}
+
+func wrapReadOnlyHostTool(gates *GateController, toolName string, handler runtime.ToolHandler) runtime.ToolHandler {
+	if gates == nil {
+		return handler
+	}
+	return gates.WrapHostTool(toolName, HostToolReadOnly, "", handler)
+}
+
+func qcListIssuesToolSpec() runtime.HostToolSpec {
+	return runtime.HostToolSpec{
+		Name:                 ToolSofaQCListIssues,
+		Description:          "Read-only query of the host-owned QC issue ledger. status defaults to \"open\" (unresolved issues); use \"all\" to include resolved issues. Returns open_count and the current issues without modifying the ledger or workspace.",
+		ParametersJSONSchema: qcListIssuesSchemaJSON(),
+	}
+}
+
+func qcListIssuesHandler(ledger QCLedger, stripRepairHints bool) runtime.ToolHandler {
+	return func(_ context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
+		if ledger == nil {
+			msg := "qc ledger is not configured"
+			return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: msg, HandlerError: msg}, nil
+		}
+		statusFilter, rejection := parseQCListIssuesStatus(call.ArgumentsJSON)
+		if rejection != nil {
+			return *rejection, nil
+		}
+		source, openCount := qcListIssuesSource(ledger, statusFilter)
+		issues := make([]qcListIssuesEntry, 0, len(source))
+		for _, issue := range source {
+			issues = append(issues, projectQCListIssue(issue, stripRepairHints))
+		}
+		return modelAcceptedJSON(qcListIssuesPayload{OpenCount: openCount, Issues: issues}), nil
+	}
+}
+
+func parseQCListIssuesStatus(raw []byte) (string, *runtime.ToolOutput) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "open", nil
+	}
+	var fields map[string]json.RawMessage
+	if err := decodeStrictJSONObject(trimmed, &fields); err != nil {
+		out := qcListIssuesArgumentRejection(err.Error())
+		return "", &out
+	}
+	statusRaw, hasStatus := fields["status"]
+	if len(fields) > 1 || (len(fields) == 1 && !hasStatus) {
+		out := qcListIssuesArgumentRejection(`unknown field: only the exact property "status" is allowed`)
+		return "", &out
+	}
+	if !hasStatus {
+		return "open", nil
+	}
+	status, rejection := parseQCListIssuesStatusValue(statusRaw)
+	if rejection != nil {
+		return "", rejection
+	}
+	return status, nil
+}
+
+func parseQCListIssuesStatusValue(raw json.RawMessage) (string, *runtime.ToolOutput) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		out := qcListIssuesArgumentRejection("status must be a JSON string")
+		return "", &out
+	}
+	var status string
+	if err := json.Unmarshal(trimmed, &status); err != nil {
+		out := qcListIssuesArgumentRejection("status must be a JSON string")
+		return "", &out
+	}
+	switch status {
+	case "open":
+		return "open", nil
+	case "all":
+		return "all", nil
+	default:
+		out := modelProtocolRejection(fmt.Sprintf("invalid %s status %q: must be \"open\" or \"all\"", ToolSofaQCListIssues, status))
+		return "", &out
+	}
+}
+
+func qcListIssuesArgumentRejection(reason string) runtime.ToolOutput {
+	return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %s", ToolSofaQCListIssues, reason))
+}
+
+func qcListIssuesSource(ledger QCLedger, statusFilter string) ([]QCIssue, int) {
+	if statusFilter != "all" {
+		open := ledger.OpenIssuesSnapshot()
+		return open, len(open)
+	}
+	all := ledger.AllIssues()
+	openCount := 0
+	for _, issue := range all {
+		if !issue.Resolved {
+			openCount++
+		}
+	}
+	return all, openCount
+}
+
+func projectQCListIssue(issue QCIssue, stripRepairHints bool) qcListIssuesEntry {
+	status := "open"
+	if issue.Resolved {
+		status = "resolved"
+	}
+	entry := qcListIssuesEntry{
+		ID:          issue.ID,
+		Criterion:   issue.Criterion,
+		Code:        issue.Code,
+		Severity:    issue.Severity,
+		Status:      status,
+		Path:        issue.Path,
+		Message:     issue.Message,
+		Evidence:    issue.Evidence,
+		OpenedRound: issue.OpenedRound,
+	}
+	if !stripRepairHints && issue.ResolutionEvidence != QCSupersededByArbitrationReason {
+		hint := issue.RepairHint
+		entry.RepairHint = &hint
+	}
+	return entry
 }
 
 func qcResolveIssuesHandler(ledger QCLedger) runtime.ToolHandler {
@@ -1334,6 +1497,21 @@ func qcOpenIssuesSchemaJSON() []byte {
 			},
 		},
 		"required":             []string{"issues"},
+		"additionalProperties": false,
+	})
+}
+
+func qcListIssuesSchemaJSON() []byte {
+	return mustMarshalSchema(map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"status": map[string]any{
+				"type":        "string",
+				"enum":        []string{"open", "all"},
+				"default":     "open",
+				"description": "Filter issues by status: \"open\" (default) returns unresolved issues only; \"all\" returns both open and resolved issues.",
+			},
+		},
 		"additionalProperties": false,
 	})
 }

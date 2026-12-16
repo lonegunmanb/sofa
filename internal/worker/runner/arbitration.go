@@ -813,7 +813,7 @@ func formatArbitrationResumeWorkPrompt(
 	if directive.Action == ArbitrationDirectiveClarifyAndRework {
 		clarification = plan
 	}
-	return session.FormatArbitrationReworkPrompt(session.ArbitrationReworkPromptInput{
+	return appendQCListIssuesRecoveryHint(session.FormatArbitrationReworkPrompt(session.ArbitrationReworkPromptInput{
 		SpecPrompt:         req.QCPrompt,
 		Criteria:           criteria,
 		UnmetIssues:        unmet,
@@ -821,7 +821,7 @@ func formatArbitrationResumeWorkPrompt(
 		Expert2:            expert2,
 		HumanDecision:      decision,
 		HumanClarification: clarification,
-	})
+	}))
 }
 
 // verifyApproveE2Checkpoint locates the exact record the card fingerprinted and enforces the

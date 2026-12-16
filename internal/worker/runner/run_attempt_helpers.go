@@ -67,6 +67,7 @@ func (s *runState) workTurnPrompts() (string, string) {
 		Fallbacks:        s.req.Worker.Fallbacks,
 		ContainerNesting: s.cfg.workSandbox.ContainerNesting,
 		QCLedger:         s.qcLedger,
+		StripRepairHints: s.stripRepairHints,
 	}))
 	return effectiveSysPrompt, turnPrompt
 }
@@ -148,6 +149,8 @@ func (s *runState) workAttemptParams(turnPrompt string, layout sandboxruntime.Se
 		Prompt:                     turnPrompt,
 		DiarySummary:               "",
 		InitialRecentDiaries:       s.copyRecentDiaries(),
+		Ledger:                     s.qcLedger,
+		StripRepairHints:           s.stripRepairHints,
 		InitialUnrepliedHumanCount: s.boardUnreplied,
 		ControlPlane:               s.runner.deps.ControlPlane,
 		ToolBindings:               s.workBindings,
@@ -263,7 +266,7 @@ func (r *WorkerRunner) workAttemptToolExecutor(ctx context.Context, p workAttemp
 }
 
 func workAttemptPhaseConfig(r *WorkerRunner, p workAttemptParams, verdictDir, hostGitWorkspaceDir string, handle SessionHandle, toolExec *toolruntime.Executor, liveReg func(string, harnessruntime.Capabilities)) session.WorkSessionConfig {
-	return session.WorkSessionConfig{
+	cfg := session.WorkSessionConfig{
 		Opener:                handle.Opener(),
 		BaseSession:           p.BaseSession,
 		Prompt:                p.Prompt,
@@ -278,6 +281,7 @@ func workAttemptPhaseConfig(r *WorkerRunner, p workAttemptParams, verdictDir, ho
 		GitignoreHost:         gitignoreEditorFor(r.deps.GitAdapter),
 		GitignoreWorkspaceDir: hostGitWorkspaceDir,
 		PreviousEpoch:         p.Req.PreviousEpochReference,
+		StripRepairHints:      p.StripRepairHints,
 		CheckpointEveryRounds: p.Req.Worker.CheckpointRounds,
 		CheckpointToolCalls:   checkpointToolCallsOrDefault(p.Req.Worker.CheckpointToolCalls),
 		CheckpointInterval:    checkpointIntervalOrDefault(p.Req.Worker.CheckpointInterval),
@@ -315,6 +319,10 @@ func workAttemptPhaseConfig(r *WorkerRunner, p workAttemptParams, verdictDir, ho
 			onCheckpoint:        p.CheckpointFn,
 		},
 	}
+	if p.Ledger != nil {
+		cfg.Ledger = p.Ledger
+	}
+	return cfg
 }
 
 type qcRoundSettings struct {
@@ -484,6 +492,7 @@ func qcRoundBaseSession(req NodeExecutionRequest, p qcRoundParams, qc *workerspe
 			WorkingDir:        p.WorkspaceDir,
 			Artifacts:         req.Worker.Artifacts,
 			ContainerNesting:  p.QCSandbox.ContainerNesting,
+			QCLedger:          p.Ledger,
 			BoardConversation: session.FilterConversationForRole(p.BoardConversation, session.InterjectionTargetQC),
 		}),
 		WorkingDirectory:      qcWorkingDir,
@@ -501,11 +510,10 @@ func qcRoundBaseSession(req NodeExecutionRequest, p qcRoundParams, qc *workerspe
 }
 
 func qcRoundPhaseConfig(r *WorkerRunner, req NodeExecutionRequest, p qcRoundParams, qc *workerspec.QCConfig, settings qcRoundSettings, handle SessionHandle, bindings []toolruntime.ToolBinding, toolExec *toolruntime.Executor, base harnessruntime.SessionConfig, prompt string, liveReg func(string, harnessruntime.Capabilities)) session.QCSessionConfig {
-	return session.QCSessionConfig{
+	cfg := session.QCSessionConfig{
 		Opener:                handle.Opener(),
 		BaseSession:           base,
 		Prompt:                prompt,
-		Ledger:                p.Ledger,
 		Criteria:              p.Criteria,
 		ToolExecutor:          toolExec,
 		ToolBindings:          bindings,
@@ -530,6 +538,10 @@ func qcRoundPhaseConfig(r *WorkerRunner, req NodeExecutionRequest, p qcRoundPara
 		Jitter:      req.Jitter,
 		Hooks:       qcControlHooks{cp: r.deps.ControlPlane},
 	}
+	if p.Ledger != nil {
+		cfg.Ledger = p.Ledger
+	}
+	return cfg
 }
 
 func qcNegotiationMountLayout(p qcNegotiationParams) sandboxruntime.SessionMountLayout {
@@ -580,11 +592,10 @@ func (r *WorkerRunner) executeQCNegotiationTurn(ctx context.Context, p qcNegotia
 	base.SessionID = p.SessionID
 	base.ResumeSessionID = p.SessionID
 	base.SystemPrompt = buildQCNegotiationSystemPrompt(base.SystemPrompt, p.Ledger)
-	res, runErr := session.RunQCNegotiationTurn(ctx, session.QCNegotiationConfig{
+	negotiationCfg := session.QCNegotiationConfig{
 		Opener:                handle.Opener(),
 		BaseSession:           base,
 		Prompt:                p.Prompt,
-		Ledger:                p.Ledger,
 		DisputedIssueIDs:      p.DisputedIDs,
 		NegotiationRound:      p.NegotiationRound,
 		MaxProtocolAttempts:   p.Req.Worker.MaxProtocolAttempts,
@@ -596,7 +607,11 @@ func (r *WorkerRunner) executeQCNegotiationTurn(ctx context.Context, p qcNegotia
 		Model:                 p.BaseSession.Model,
 		Sleep:                 p.Req.Sleep,
 		Jitter:                p.Req.Jitter,
-	})
+	}
+	if p.Ledger != nil {
+		negotiationCfg.Ledger = p.Ledger
+	}
+	res, runErr := session.RunQCNegotiationTurn(ctx, negotiationCfg)
 	closed = true
 	closeErr := handle.Close()
 	_ = sink.Close()

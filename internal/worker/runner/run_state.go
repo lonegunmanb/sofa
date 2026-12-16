@@ -211,6 +211,7 @@ type runState struct {
 	lastDiary         *session.DiaryInput
 	resultJSON        json.RawMessage
 	reworkPrompt      string
+	stripRepairHints  bool
 	gatekeeperResults []sandboxruntime.GatekeeperRunResult
 	artifactReworks   int
 	gatekeeperReworks int
@@ -489,6 +490,7 @@ func (r *WorkerRunner) prepareRunState(ctx context.Context, req NodeExecutionReq
 	if err := r.applyResumeDirective(ctx, req, st); err != nil {
 		return nil, err
 	}
+	st.initRecoveredQCPrompt()
 	if err := r.loadBootstrapTimeline(ctx, req, st); err != nil {
 		return nil, err
 	}
@@ -608,20 +610,19 @@ func (r *WorkerRunner) restoreQCLedgerSnapshot(ctx context.Context, st *runState
 	if restErr := st.qcLedger.Restore(snapBytes); restErr != nil {
 		return restErr
 	}
-	if len(st.qcLedger.OpenBlockerIssuesSnapshot()) > 0 {
-		st.recoveredQCPrompt = formatRecoveredQCPrompt(st.qcLedger)
-	}
 	return nil
 }
 
 func (r *WorkerRunner) applyResumeDirective(ctx context.Context, req NodeExecutionRequest, st *runState) error {
 	st.arbitrationExecuted = req.ArbitrationCompleted || st.directive != nil || (st.qcLedger != nil && st.qcLedger.ArbitrationExecuted())
 	st.forceFreshNextQC = st.qcLedger != nil && st.qcLedger.PendingFreshQC()
+	st.stripRepairHints = shouldStripRepairHintsOnRestore(st)
 	if st.directive == nil || st.approveE2 {
 		return nil
 	}
 	st.resumeRound = st.directive.TriggerRound
 	st.resumeArbitrationWorkPrompt = formatArbitrationResumeWorkPrompt(req, st.qcCriteria, st.qcLedger, st.directive)
+	st.stripRepairHints = true
 	st.freshQCHumanDecision, st.freshQCHumanPlan = arbitrationFreshQCHumanNotice(st.directive)
 	if st.cfg.duo != nil {
 		st.forceFreshNextQC = st.cfg.duo.FreshQCAfterArbitration
@@ -631,6 +632,42 @@ func (r *WorkerRunner) applyResumeDirective(ctx context.Context, req NodeExecuti
 	}
 	st.qcLedger.MarkArbitrationExecuted(st.forceFreshNextQC)
 	return r.persistQCLedger(ctx, req.Epoch, st.qcLedger)
+}
+
+func (s *runState) initRecoveredQCPrompt() {
+	if s.qcLedger == nil || len(s.qcLedger.OpenBlockerIssuesSnapshot()) == 0 {
+		return
+	}
+	s.recoveredQCPrompt = formatRecoveredQCPrompt(s.qcLedger, s.stripRepairHints)
+}
+
+func shouldStripRepairHintsOnRestore(s *runState) bool {
+	if s.qcLedger == nil {
+		return false
+	}
+	if s.qcLedger.PendingFreshQC() {
+		return true
+	}
+	if !s.qcLedger.ArbitrationExecuted() {
+		return false
+	}
+	triggerRound := 0
+	if s.cfg.duo != nil {
+		triggerRound = s.cfg.duo.TriggerAfterRound
+	}
+	return !qcLedgerAdvancedPastArbitration(s.qcLedger, triggerRound)
+}
+
+func qcLedgerAdvancedPastArbitration(ledger *session.QCLedger, triggerRound int) bool {
+	for _, issue := range ledger.AllIssues() {
+		if issue.ResolutionEvidence == session.QCSupersededByArbitrationReason {
+			return true
+		}
+		if triggerRound > 0 && issue.OpenedRound > triggerRound {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *WorkerRunner) loadBootstrapTimeline(ctx context.Context, req NodeExecutionRequest, st *runState) error {

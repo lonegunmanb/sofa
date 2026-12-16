@@ -33,6 +33,8 @@ import (
 	"github.com/zclconf/go-cty/cty"
 )
 
+const toolSofaQCListIssues = "sofa_qc_list_issues"
+
 // WithSecretRedactor attaches the execution redactor to ctx. A nil redactor leaves ctx untouched.
 // The context key lives in nib/worker/executor so the daemon and the runner share exactly one.
 func WithSecretRedactor(ctx context.Context, r *redact.Redactor) context.Context {
@@ -245,6 +247,10 @@ type workAttemptParams struct {
 	DiarySummary string
 	// InitialRecentDiaries seeds the Work session's bounded latest-two diary window.
 	InitialRecentDiaries []session.TimelineCheckpoint
+	// Ledger mounts the read-only sofa_qc_list_issues host tool in this Work session.
+	Ledger *session.QCLedger
+	// StripRepairHints omits repair_hint from sofa_qc_list_issues during post-arbitration rework.
+	StripRepairHints bool
 	// InitialUnrepliedHumanCount seeds the unreplied board-message hard gate from the bootstrap.
 	InitialUnrepliedHumanCount int
 	// ControlPlane persists sofa_post_message replies as agent conversation entries.
@@ -498,11 +504,10 @@ func (r *WorkerRunner) runWorkNegotiationAttempt(ctx context.Context, p workNego
 	base.SessionID = p.SessionID
 	base.ResumeSessionID = p.SessionID
 	base.SystemPrompt = buildWorkNegotiationSystemPrompt(base.SystemPrompt, p.Ledger)
-	res, runErr := session.RunWorkNegotiationTurn(ctx, session.WorkNegotiationConfig{
+	negotiationCfg := session.WorkNegotiationConfig{
 		Opener:                handle.Opener(),
 		BaseSession:           base,
 		Prompt:                p.Prompt,
-		Ledger:                p.Ledger,
 		PendingIssueIDs:       p.PendingIssueIDs,
 		NegotiationRound:      p.NegotiationRound,
 		MaxProtocolAttempts:   p.Req.Worker.MaxProtocolAttempts,
@@ -514,7 +519,11 @@ func (r *WorkerRunner) runWorkNegotiationAttempt(ctx context.Context, p workNego
 		Model:                 p.Req.Worker.Model,
 		Sleep:                 p.Req.Sleep,
 		Jitter:                p.Req.Jitter,
-	})
+	}
+	if p.Ledger != nil {
+		negotiationCfg.Ledger = p.Ledger
+	}
+	res, runErr := session.RunWorkNegotiationTurn(ctx, negotiationCfg)
 
 	closed = true
 	closeErr := handle.Close()
@@ -1489,16 +1498,30 @@ func formatQCRevisePrompt(verdict session.QCVerdict, openIssues []session.QCIssu
 		}
 		b.WriteByte('\n')
 	}
+	fmt.Fprintf(&b, "\nIf context compaction or session resume has dropped this list, call `%s` to re-fetch the current QC ledger instead of re-reading files.", toolSofaQCListIssues)
 	return strings.TrimSpace(b.String())
 }
 
-func formatRecoveredQCPrompt(ledger *session.QCLedger) string {
+func appendQCListIssuesRecoveryHint(prompt string) string {
+	hint := fmt.Sprintf("If context compaction or session resume has dropped the open QC issue list, call `%s` to re-fetch the current QC ledger.", toolSofaQCListIssues)
+	if strings.TrimSpace(prompt) == "" {
+		return hint
+	}
+	return prompt + "\n\n" + hint
+}
+
+func formatRecoveredQCPrompt(ledger *session.QCLedger, stripRepairHints bool) string {
 	open := ledger.OpenIssuesSnapshot()
+	if stripRepairHints {
+		for i := range open {
+			open[i].RepairHint = ""
+		}
+	}
 	base := formatQCRevisePrompt(session.QCVerdict{
 		Decision: "revise",
 		Summary:  "Unresolved blocker issues were recovered from a previous epoch.",
 	}, open)
-	return appendPromptSection(base, ledger.FormatHistoryForPrompt())
+	return appendPromptSection(base, formatQCLedgerHistoryForPrompt(ledger, stripRepairHints))
 }
 
 func buildQCPrompt(explicit string, round int, criteria map[string]string, ledger *session.QCLedger) string {
@@ -1525,6 +1548,7 @@ func buildQCPrompt(explicit string, round int, criteria map[string]string, ledge
 			}
 		}
 	}
-	b.WriteString("\nInspect frozen /workspace and /.sofa/artifacts, use sofa_qc_open_issues / sofa_qc_resolve_issues as needed, and finish with sofa_qc_submit_verdict.")
+	fmt.Fprintf(&b, "\nInspect frozen /workspace and /.sofa/artifacts, use %s to inspect the ledger, %s / %s as needed, and finish with %s.",
+		toolSofaQCListIssues, session.ToolSofaQCOpenIssues, session.ToolSofaQCResolveIssues, session.ToolSofaQCSubmitVerdict)
 	return strings.TrimSpace(b.String())
 }

@@ -467,6 +467,7 @@ func (r *WorkerRunner) handleQCRevise(ctx context.Context, st *runState, qcRes s
 	if st.qcRound >= st.req.Worker.QC.MaxQCRounds {
 		return r.exhaustQC(ctx, st, qcRes)
 	}
+	st.stripRepairHints = false
 	if st.cfg.duo == nil && st.req.Worker.QC.MaxQCNegotiationRounds > 0 {
 		return r.runNegotiationRework(ctx, st)
 	}
@@ -513,6 +514,7 @@ func (r *WorkerRunner) maybeRunArbitration(ctx context.Context, st *runState, qc
 			return outcome, loopReturn, true, failErr
 		}
 		st.lastQCSessionID = ""
+		st.stripRepairHints = false
 		return NodeOutcome{}, loopNext, true, nil
 	case session.ArbitrationActionProceedE3:
 		st.qcLedger.MarkArbitrationExecuted(duo.FreshQCAfterArbitration)
@@ -522,13 +524,14 @@ func (r *WorkerRunner) maybeRunArbitration(ctx context.Context, st *runState, qc
 		}
 		st.forceFreshNextQC = duo.FreshQCAfterArbitration
 		st.lastQCSessionID = ""
-		st.reworkPrompt = session.FormatArbitrationReworkPrompt(session.ArbitrationReworkPromptInput{
+		st.stripRepairHints = true
+		st.reworkPrompt = appendQCListIssuesRecoveryHint(session.FormatArbitrationReworkPrompt(session.ArbitrationReworkPromptInput{
 			SpecPrompt:  st.req.QCPrompt,
 			Criteria:    st.qcCriteria,
 			UnmetIssues: qcRes.OpenIssues,
 			Expert1:     &arbRes.Expert1,
 			Expert2:     &arbRes.Expert2,
-		})
+		}))
 		return NodeOutcome{}, loopContinue, true, nil
 	default:
 		outcome, err := r.pauseForArbitration(ctx, st, arbRes)
@@ -537,6 +540,7 @@ func (r *WorkerRunner) maybeRunArbitration(ctx context.Context, st *runState, qc
 }
 
 func (r *WorkerRunner) pauseForArbitration(ctx context.Context, st *runState, arbRes *duoReviewArbitrationResult) (NodeOutcome, error) {
+	st.stripRepairHints = false
 	st.qcLedger.MarkArbitrationExecuted(false)
 	if persistErr := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); persistErr != nil {
 		outcome, failErr := failedOutcome(persistErr)
@@ -622,6 +626,7 @@ func (r *WorkerRunner) runNegotiationRework(ctx context.Context, st *runState) (
 	if directPass {
 		return NodeOutcome{}, loopNext, nil
 	}
+	st.stripRepairHints = false
 	st.reworkPrompt = negotiatedRework
 	return NodeOutcome{}, loopContinue, nil
 }

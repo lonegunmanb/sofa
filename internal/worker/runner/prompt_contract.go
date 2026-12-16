@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"encoding/json"
 	"fmt"
 	"path"
 	"sort"
@@ -114,6 +115,8 @@ type workRuntimeContractInput struct {
 	Fallbacks        []workerspec.FallbackConfig
 	ContainerNesting *sandboxspec.ContainerNestingSpec
 	QCLedger         *session.QCLedger
+	// StripRepairHints omits QC repair hints during post-arbitration rework prompts.
+	StripRepairHints bool
 	// BoardConversation is the node board conversation rendered read-only so an audit cannot
 	// contradict a decision the human already made.
 	BoardConversation []session.ConversationEntry
@@ -126,6 +129,7 @@ type qcRuntimeContractInput struct {
 	WorkingDir       string
 	Artifacts        map[string]workerspec.Artifact
 	ContainerNesting *sandboxspec.ContainerNestingSpec
+	QCLedger         *session.QCLedger
 	// BoardConversation is the node board conversation rendered read-only so an audit cannot
 	// contradict a decision the human already made.
 	BoardConversation []session.ConversationEntry
@@ -189,7 +193,7 @@ func buildWorkRuntimeContractPrompt(in workRuntimeContractInput) string {
 		}
 	}
 
-	if section := criticalQCReworkContract(in.QCLedger); section != "" {
+	if section := criticalQCReworkContract(in.QCLedger, in.StripRepairHints); section != "" {
 		b.WriteString("\n")
 		b.WriteString(section)
 	}
@@ -201,6 +205,10 @@ func buildWorkRuntimeContractPrompt(in workRuntimeContractInput) string {
 		"to end the turn. Never stop with plain text only.\n", terminateTool)
 	fmt.Fprintf(&b, "- Call `%s` only when blocked on requirement ambiguity or human sign-off.\n",
 		session.ToolSofaRequestDecision)
+	if in.QCLedger != nil {
+		fmt.Fprintf(&b, "- Call `%s` at any time to re-fetch the current QC issues read-only after context compaction or session resume.\n",
+			toolSofaQCListIssues)
+	}
 	if fallbacks := agentEscalatedFallbackNames(in.Fallbacks); len(fallbacks) > 0 {
 		fmt.Fprintf(&b, "- Escalation fallbacks: %s. Call `%s` with the chosen fallback name when the task exceeds your scope.\n",
 			formatQuotedList(fallbacks), session.ToolSofaEscalate)
@@ -376,17 +384,71 @@ func buildQCNegotiationPrompt(disputed []session.QCIssue, ledger *session.QCLedg
 	return strings.TrimSpace(b.String())
 }
 
-func criticalQCReworkContract(ledger *session.QCLedger) string {
+func criticalQCReworkContract(ledger *session.QCLedger, stripRepairHints bool) string {
 	if ledger == nil || len(ledger.OpenBlockerIssuesSnapshot()) == 0 {
 		return ""
 	}
-	return strings.TrimSpace(`### Critical QC rework review
+	contract := strings.TrimSpace(`### Critical QC rework review
 
 - Do not blindly comply with QC. Before editing, verify each blocker against the original blueprint, frozen contracts, source, and the complete historical review ledger.
 - Cross-check duplicate findings and self-contradictory QC requirements across rounds. Do not implement mutually inconsistent requests.
 - Repair genuine engineering defects. If a requirement is contradictory or evidence disproves a finding, escalate the conflict through the available Work protocol instead of silently degrading the design.
+- If context compaction drops the rework list, call ` + "`" + toolSofaQCListIssues + "`" + ` to re-fetch the current QC ledger instead of re-reading files.`)
+	history := formatQCLedgerHistoryForPrompt(ledger, stripRepairHints)
+	if history == "" {
+		return contract
+	}
+	return strings.TrimSpace(contract + "\n\n" + history)
+}
 
-` + ledger.FormatHistoryForPrompt())
+type qcLedgerPromptSnapshot struct {
+	Criteria            map[string]string `json:"criteria"`
+	NextSeq             int               `json:"next_seq"`
+	History             []session.QCIssue `json:"history"`
+	ArbitrationExecuted bool              `json:"arbitration_executed,omitempty"`
+	PendingFreshQC      bool              `json:"pending_fresh_qc,omitempty"`
+}
+
+// formatQCLedgerHistoryForPrompt renders the ledger history for a prompt while keeping withheld
+// repair hints suppressed. It projects through the snapshot API so the live ledger is never mutated.
+func formatQCLedgerHistoryForPrompt(ledger *session.QCLedger, stripRepairHints bool) string {
+	if ledger == nil {
+		return ""
+	}
+	if !stripRepairHints && !qcLedgerHasSupersededIssue(ledger) {
+		return ledger.FormatHistoryForPrompt()
+	}
+	raw, err := ledger.Snapshot()
+	if err != nil {
+		return ""
+	}
+	var snap qcLedgerPromptSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return ""
+	}
+	for i := range snap.History {
+		if stripRepairHints || snap.History[i].ResolutionEvidence == session.QCSupersededByArbitrationReason {
+			snap.History[i].RepairHint = ""
+		}
+	}
+	filtered, err := json.Marshal(snap)
+	if err != nil {
+		return ""
+	}
+	var projected session.QCLedger
+	if err := projected.Restore(filtered); err != nil {
+		return ""
+	}
+	return projected.FormatHistoryForPrompt()
+}
+
+func qcLedgerHasSupersededIssue(ledger *session.QCLedger) bool {
+	for _, issue := range ledger.AllIssues() {
+		if issue.ResolutionEvidence == session.QCSupersededByArbitrationReason {
+			return true
+		}
+	}
+	return false
 }
 
 // buildQCSystemPrompt composes the full QC system prompt: the layout-aware lead
@@ -435,6 +497,10 @@ func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 	fmt.Fprintf(&b, "- Re-check repaired problems with `%s`.\n", session.ToolSofaQCResolveIssues)
 	fmt.Fprintf(&b, "- You MUST call `%s` to end the round: `pass` requires zero open issues; "+
 		"`revise` requires at least one open issue.\n", session.ToolSofaQCSubmitVerdict)
+	if in.QCLedger != nil {
+		fmt.Fprintf(&b, "- Inspect the current QC issue ledger read-only with `%s` (`status` defaults to `open`; use `all` to include resolved issues).\n",
+			toolSofaQCListIssues)
+	}
 
 	return strings.TrimRight(b.String(), "\n")
 }

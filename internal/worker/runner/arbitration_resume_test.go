@@ -35,6 +35,17 @@ const (
 // together with the QC ledger snapshot that carries the open blocker (and its RepairHint).
 func seededDuoResumeCheckpoint(t *testing.T, ctx context.Context) (*runner.LocalNodeControlPlane, *hostFakeGitAdapter, *blob.LocalStore) {
 	t.Helper()
+	return seededDuoResumeCheckpointWithLedger(t, ctx, nil)
+}
+
+// seededDuoResumeCheckpointWithLedger is seededDuoResumeCheckpoint with an optional mutation hook
+// applied after the blocker (with its RepairHint) is opened and before the ledger snapshot is saved.
+func seededDuoResumeCheckpointWithLedger(
+	t *testing.T,
+	ctx context.Context,
+	configureLedger func(*session.QCLedger),
+) (*runner.LocalNodeControlPlane, *hostFakeGitAdapter, *blob.LocalStore) {
+	t.Helper()
 	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
 		InitialEpoch: 1,
 		Ledger:       git.NewLedger(git.SourceRef{URL: resumeRepoURL, Branch: "main"}),
@@ -86,6 +97,9 @@ func seededDuoResumeCheckpoint(t *testing.T, ctx context.Context) (*runner.Local
 		Severity:   session.QCSeverityBlocker,
 	}})
 	require.NoError(t, err)
+	if configureLedger != nil {
+		configureLedger(ledger)
+	}
 	snapshot, err := ledger.Snapshot()
 	require.NoError(t, err)
 	require.NoError(t, cp.SaveQCLedgerSnapshot(ctx, 1, snapshot))

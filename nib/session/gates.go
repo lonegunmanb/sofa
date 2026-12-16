@@ -123,6 +123,7 @@ type GateController struct {
 	suppressHumanBoardGate bool
 	pauseRequested         func() bool
 	sessionRole            string
+	qcListIssuesAvailable  bool
 	noChangeSoftThreshold  int
 	noChangeHardThreshold  int
 
@@ -254,6 +255,17 @@ func (g *GateController) SetSessionRole(role string) {
 	if isReadOnlyCheckpointRole(role) {
 		g.recentDiaries = nil
 	}
+	g.mu.Unlock()
+}
+
+// SetQCListIssuesAvailable records whether sofa_qc_list_issues is mounted so no-change guidance can
+// mention it.
+func (g *GateController) SetQCListIssuesAvailable(available bool) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.qcListIssuesAvailable = available
 	g.mu.Unlock()
 }
 
