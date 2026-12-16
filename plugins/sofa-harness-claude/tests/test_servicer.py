@@ -39,7 +39,13 @@ async def _single_frame_requests(*frames):
         yield frame
 
 
-async def _drive_turn(servicer: AgentHarnessServicer, start_frame, *, host_text='{"ok":true}'):
+async def _drive_turn(
+    servicer: AgentHarnessServicer,
+    start_frame,
+    *,
+    host_text='{"ok":true}',
+    post_context: str = "",
+):
     """Run one turn while answering every host callback the servicer emits.
 
     The host frame iterator is fed from the plugin outbound stream, which is the
@@ -64,7 +70,8 @@ async def _drive_turn(servicer: AgentHarnessServicer, start_frame, *, host_text=
             elif which == "post_tool_use":
                 yield harness_pb2.HostTurnFrame(
                     post_tool_use_ack=harness_pb2.PostToolUseAck(
-                        hook_call_id=frame.post_tool_use.hook_call_id
+                        hook_call_id=frame.post_tool_use.hook_call_id,
+                        additional_context=post_context,
                     )
                 )
             elif which == "invoke_host_tool":
@@ -103,6 +110,8 @@ async def test_capabilities_declare_anthropic_and_no_mcp_resources():
     assert caps.supports_mcp_servers is True
     assert caps.supports_mcp_resources is False
     assert caps.supports_skills is True
+    assert caps.deny_feedback_mode == harness_pb2.DENY_FEEDBACK_MODE_INLINE
+    assert caps.supports_post_tool_context is True
 
 
 @pytest.mark.asyncio
@@ -145,6 +154,8 @@ async def test_open_session_forwards_every_option_field_to_the_backend():
         provider=harness_pb2.ProviderConfig(
             type="anthropic", base_url="https://anthropic.test.local", wire_model="wire-x"
         ),
+        context_window_tokens=1000000,
+        auto_compact_token_limit=800000,
     )
 
     await servicer.OpenSession(request, None)
@@ -164,6 +175,8 @@ async def test_open_session_forwards_every_option_field_to_the_backend():
     assert [server.name for server in params.mcp_servers] == ["ext"]
     assert params.provider is not None and params.provider.wire_model == "wire-x"
     assert params.is_read_only is True
+    assert params.context_window_tokens == 1000000
+    assert params.auto_compact_token_limit == 800000
 
 
 @pytest.mark.asyncio
@@ -246,6 +259,126 @@ async def test_run_turn_round_trips_host_tool_and_pre_post_hooks():
     host_call = next(f.invoke_host_tool for f in frames if f.WhichOneof("payload") == "invoke_host_tool")
     assert host_call.tool_name == "sofa_complete_work"
     assert _result_of(frames).error.category == harness_pb2.ERROR_CATEGORY_UNSPECIFIED
+
+
+class _HookEchoSession:
+    """Minimal session that exercises PreToolUse metadata and PostToolUse ack round-trips."""
+
+    def __init__(self, session_id: str = "sess-hooks") -> None:
+        self.session_id = session_id
+        self.pre_decision: harness_pb2.PreToolUseDecision | None = None
+        self.post_ack_context = ""
+
+    async def run_turn(self, turn_id, prompt, callbacks):
+        self.pre_decision = await callbacks.pre_tool_use(
+            "toolu_bash",
+            "Bash",
+            b'{"command":"ls -la"}',
+            tool_category=harness_pb2.TOOL_CATEGORY_EXEC,
+            command_preview="ls -la",
+        )
+        self.post_ack_context = await callbacks.post_tool_use(
+            "toolu_bash", "Bash", True, ""
+        )
+        return TurnOutcome(assistant_message_id="msg-hooks", final_content="done")
+
+    async def resume(self) -> None:
+        return None
+
+    async def read_mcp_resource(self, server_name, uri):
+        return []
+
+    async def close(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_run_turn_forwards_pre_tool_category_and_post_tool_context():
+    session = _HookEchoSession()
+    servicer = _servicer_with(session)
+
+    frames = await _drive_turn(
+        servicer,
+        _start_frame(session.session_id),
+        post_context="stay within the read quota",
+    )
+
+    pre_frames = [f.pre_tool_use for f in frames if f.WhichOneof("payload") == "pre_tool_use"]
+    assert len(pre_frames) == 1
+    assert pre_frames[0].tool_name == "Bash"
+    assert pre_frames[0].tool_category == harness_pb2.TOOL_CATEGORY_EXEC
+    assert pre_frames[0].command_preview == "ls -la"
+    assert session.pre_decision is not None and session.pre_decision.allow is True
+    assert session.post_ack_context == "stay within the read quota"
+    assert _result_of(frames).error.category == harness_pb2.ERROR_CATEGORY_UNSPECIFIED
+
+
+class _ClaudePostToolHookSession:
+    """Runs the real Claude post-tool hook across the RunTurn stream."""
+
+    def __init__(self, session_id: str = "sess-claude-post-hook") -> None:
+        from types import SimpleNamespace
+
+        from conftest import open_params
+
+        from sofa_harness_claude.scrub import Scrubber
+        from sofa_harness_claude.sdk_backend import ClaudeAgentSession
+
+        self.session_id = session_id
+        self._claude = ClaudeAgentSession(
+            session_id,
+            open_params(session_id=session_id),
+            SimpleNamespace(host_tool_names={}, bridge=None),
+            scrubber=Scrubber(),
+        )
+        self.hook_output: dict | None = None
+
+    async def run_turn(self, turn_id, prompt, callbacks):
+        self._claude._callbacks = callbacks
+        try:
+            self.hook_output = await self._claude._on_post_tool_use(
+                {"tool_name": "Read", "tool_response": "ok"}, "toolu-order", None
+            )
+        finally:
+            self._claude._callbacks = None
+        return TurnOutcome(assistant_message_id="msg-claude-hook", final_content="done")
+
+    async def resume(self) -> None:
+        return None
+
+    async def read_mcp_resource(self, server_name, uri):
+        return []
+
+    async def close(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_run_turn_awaits_post_tool_ack_before_publishing_completion_event():
+    session = _ClaudePostToolHookSession()
+    servicer = _servicer_with(session)
+
+    frames = await _drive_turn(
+        servicer,
+        _start_frame(session.session_id),
+        post_context="budget tail",
+    )
+
+    payloads = [frame.WhichOneof("payload") for frame in frames]
+    ack_index = payloads.index("post_tool_use")
+    complete_index = next(
+        index
+        for index, frame in enumerate(frames)
+        if frame.WhichOneof("payload") == "event"
+        and frame.event.kind == harness_pb2.SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE
+    )
+    assert ack_index < complete_index
+    assert session.hook_output == {
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "additionalContext": "budget tail",
+        }
+    }
 
 
 @pytest.mark.asyncio

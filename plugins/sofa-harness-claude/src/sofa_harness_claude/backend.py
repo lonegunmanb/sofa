@@ -35,6 +35,8 @@ class SessionOpenParams:
     mcp_servers: list[harness_pb2.MCPServerConfig]
     provider: harness_pb2.ProviderConfig | None = None
     fork_from_session_id: str = ""
+    context_window_tokens: int = 0
+    auto_compact_token_limit: int = 0
 
     @property
     def is_read_only(self) -> bool:
@@ -59,12 +61,18 @@ class TurnCallbacks(Protocol):
     ) -> harness_pb2.InvokeHostToolResponse: ...
 
     async def pre_tool_use(
-        self, tool_call_id: str, tool_name: str, arguments_json: bytes
+        self,
+        tool_call_id: str,
+        tool_name: str,
+        arguments_json: bytes,
+        *,
+        tool_category: int = harness_pb2.TOOL_CATEGORY_UNSPECIFIED,
+        command_preview: str = "",
     ) -> harness_pb2.PreToolUseDecision: ...
 
     async def post_tool_use(
         self, tool_call_id: str, tool_name: str, succeeded: bool, error_message: str
-    ) -> None: ...
+    ) -> str: ...
 
 
 class AgentSession(Protocol):

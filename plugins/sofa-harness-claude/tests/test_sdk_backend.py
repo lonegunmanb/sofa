@@ -19,6 +19,9 @@ from sofa_harness_claude.sdk_backend import (
     ClaudeAgentSession,
     _schema_from_spec,
     build_claude_runtime,
+    classify_claude_tool,
+    extract_single_step_context_tokens,
+    resolve_claude_compact_limits,
     restore_host_tool_name,
     select_disallowed_tools,
     select_tools,
@@ -333,6 +336,344 @@ def _events(callbacks, kind: int):
 KIND_TOOL_START = harness_pb2.SESSION_EVENT_KIND_TOOL_EXECUTION_START
 KIND_TOOL_COMPLETE = harness_pb2.SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE
 KIND_SHELL_OUTPUT = harness_pb2.SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT
+KIND_CONTEXT_PRESSURE = harness_pb2.SESSION_EVENT_KIND_CONTEXT_PRESSURE
+KIND_COMPACTION_COMPLETED = harness_pb2.SESSION_EVENT_KIND_COMPACTION_COMPLETED
+
+
+def _assistant_with_usage(*, usage, parent_tool_use_id=None):
+    import claude_agent_sdk as sdk
+
+    return sdk.AssistantMessage(
+        content=[],
+        model="claude-test",
+        parent_tool_use_id=parent_tool_use_id,
+        usage=usage,
+    )
+
+
+def _result_message(*, usage):
+    import claude_agent_sdk as sdk
+
+    return sdk.ResultMessage(
+        subtype="success",
+        duration_ms=1,
+        duration_api_ms=1,
+        is_error=False,
+        num_turns=3,
+        session_id="sess-tool",
+        usage=usage,
+    )
+
+
+@pytest.mark.asyncio
+async def test_single_step_context_pressure_ignores_result_message_cumulative_sum():
+    params, runtime = _runtime(
+        context_window_tokens=1000000,
+        auto_compact_token_limit=800000,
+    )
+    session = ClaudeAgentSession("sess-pressure", params, runtime)
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+
+    step_usage = {"input_tokens": 5000, "cache_read_input_tokens": 90000}
+    cumulative_usage = {"input_tokens": 15000, "cache_read_input_tokens": 270000}
+    await session._consume(
+        _StreamClient(
+            _assistant_with_usage(usage=step_usage),
+            _assistant_with_usage(usage=step_usage),
+            _assistant_with_usage(usage=step_usage),
+            _result_message(usage=cumulative_usage),
+        ),
+        callbacks,
+    )
+
+    pressures = _events(callbacks, KIND_CONTEXT_PRESSURE)
+    assert [event.context_pressure.current_context_tokens for event in pressures] == [
+        95000,
+        95000,
+        95000,
+    ]
+    assert max(event.context_pressure.current_context_tokens for event in pressures) == 95000
+    assert all(event.context_pressure.current_context_tokens != 275000 for event in pressures)
+    assert pressures[0].context_pressure.known is True
+    assert pressures[0].context_pressure.reported_window_tokens == 1000000
+    assert pressures[0].context_pressure.effective_auto_compact_limit == 800000
+    assert pressures[0].context_pressure.fill_ratio == pytest.approx(95000 / 800000)
+
+    usage_events = _events(callbacks, harness_pb2.SESSION_EVENT_KIND_ASSISTANT_USAGE)
+    assert len(usage_events) == 1
+    assert usage_events[0].usage.cache_read_tokens == 270000
+
+
+@pytest.mark.asyncio
+async def test_subagent_parent_tool_use_id_filtered_from_context_pressure():
+    params, runtime = _runtime(
+        context_window_tokens=1000000,
+        auto_compact_token_limit=800000,
+    )
+    session = ClaudeAgentSession("sess-subagent", params, runtime)
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+
+    await session._consume(
+        _StreamClient(
+            _assistant_with_usage(
+                usage={"input_tokens": 80000, "cache_read_input_tokens": 100000}
+            ),
+            _assistant_with_usage(
+                parent_tool_use_id="toolu_sub1",
+                usage={"input_tokens": 2000, "cache_read_input_tokens": 10000},
+            ),
+        ),
+        callbacks,
+    )
+
+    pressures = _events(callbacks, KIND_CONTEXT_PRESSURE)
+    assert [event.context_pressure.current_context_tokens for event in pressures] == [180000]
+
+
+def test_auto_compact_window_env_injected():
+    params, runtime = _runtime(
+        context_window_tokens=1000000,
+        auto_compact_token_limit=800000,
+    )
+    assert runtime.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "800000"
+    assert runtime.options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "800000"
+    assert runtime.reported_window_tokens == 1000000
+    assert runtime.effective_auto_compact_limit == 800000
+
+    _, window_only = _runtime(context_window_tokens=1000000)
+    assert window_only.options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "1000000"
+    assert window_only.effective_auto_compact_limit == 950000
+
+    _, options_fallback = _runtime(
+        harness_options={"context_window": 500000, "auto_compact_token_limit": 400000}
+    )
+    assert options_fallback.options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "400000"
+    assert options_fallback.effective_auto_compact_limit == 400000
+
+    _, env_fallback = _runtime(harness_env={"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "300000"})
+    assert env_fallback.effective_auto_compact_limit == 300000
+    assert env_fallback.reported_window_tokens == 300000
+
+    _, unknown = _runtime()
+    assert unknown.effective_auto_compact_limit == 0
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in unknown.options.env
+
+
+def test_resolve_claude_compact_limits_precedence():
+    params = open_params(
+        context_window_tokens=1000000,
+        auto_compact_token_limit=800000,
+        harness_options={"context_window": 500000, "auto_compact_token_limit": 400000},
+        harness_env={"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "300000"},
+    )
+    window, effective, env = resolve_claude_compact_limits(params)
+    assert window == 1000000
+    assert effective == 800000
+    assert env == {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "800000"}
+
+
+def test_extract_single_step_context_tokens_supports_dict_and_objects():
+    assert extract_single_step_context_tokens(None) == 0
+    assert (
+        extract_single_step_context_tokens(
+            {
+                "input_tokens": 1,
+                "cache_creation_input_tokens": 2,
+                "cache_read_input_tokens": 3,
+            }
+        )
+        == 6
+    )
+
+    class Usage:
+        input_tokens = 4
+        cache_creation_input_tokens = 5
+        cache_read_input_tokens = 6
+
+    assert extract_single_step_context_tokens(Usage()) == 15
+
+
+@pytest.mark.asyncio
+async def test_post_compact_emits_compaction_completed_once():
+    import claude_agent_sdk as sdk
+
+    session = _tool_session()
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+    compact_boundary = sdk.SystemMessage(subtype="compact_boundary", data={})
+
+    await session._consume(_StreamClient(compact_boundary), callbacks)
+    await session._on_post_compact({}, None, None)
+
+    events = _events(callbacks, KIND_COMPACTION_COMPLETED)
+    assert len(events) == 1
+    assert events[0].text == "claude context compaction completed"
+
+    session_hook_first = _tool_session()
+    callbacks_hook_first = RecordingCallbacks()
+    session_hook_first._callbacks = callbacks_hook_first
+    await session_hook_first._on_post_compact({}, None, None)
+    await session_hook_first._consume(_StreamClient(compact_boundary), callbacks_hook_first)
+    assert len(_events(callbacks_hook_first, KIND_COMPACTION_COMPLETED)) == 1
+
+    client = session_hook_first._client_options()
+    assert "PostCompact" in client.options.hooks
+
+
+def test_tool_category_classification_and_command_preview():
+    for tool_name in ("Read", "NotebookRead", "Glob", "Grep", "LS"):
+        assert classify_claude_tool(tool_name, {}) == (harness_pb2.TOOL_CATEGORY_READ, "")
+    for tool_name in ("Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookWrite"):
+        assert classify_claude_tool(tool_name, {}) == (harness_pb2.TOOL_CATEGORY_WRITE, "")
+    assert classify_claude_tool("Bash", {"command": "ls -la"}) == (
+        harness_pb2.TOOL_CATEGORY_EXEC,
+        "ls -la",
+    )
+    category, preview = classify_claude_tool("Bash", {"command": "x" * 5000})
+    assert category == harness_pb2.TOOL_CATEGORY_EXEC
+    assert len(preview) == 4096
+    assert classify_claude_tool("Bash", None) == (harness_pb2.TOOL_CATEGORY_EXEC, "")
+    assert classify_claude_tool("mcp__external__tool", {}) == (
+        harness_pb2.TOOL_CATEGORY_UNSPECIFIED,
+        "",
+    )
+
+
+@pytest.mark.asyncio
+async def test_tool_category_and_post_tool_additional_context():
+    session = _tool_session()
+    callbacks = RecordingCallbacks(post_context="respect the read quota")
+    session._callbacks = callbacks
+
+    bash_hook = await session._on_pre_tool_use(
+        {"tool_name": "Bash", "tool_input": {"command": "ls -la"}}, "toolu_bash", None
+    )
+    edit_hook = await session._on_pre_tool_use(
+        {"tool_name": "Edit", "tool_input": {"file_path": "/tmp/a.py"}}, "toolu_edit", None
+    )
+    read_hook = await session._on_pre_tool_use(
+        {"tool_name": "Read", "tool_input": {"file_path": "/tmp/a.py"}}, "toolu_read", None
+    )
+    assert bash_hook["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert edit_hook["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert read_hook["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert callbacks.pre_meta_calls == [
+        (harness_pb2.TOOL_CATEGORY_EXEC, "ls -la"),
+        (harness_pb2.TOOL_CATEGORY_WRITE, ""),
+        (harness_pb2.TOOL_CATEGORY_READ, ""),
+    ]
+
+    post_hook = await session._on_post_tool_use(
+        {
+            "tool_name": "Bash",
+            "tool_input": {"command": "ls -la"},
+            "tool_response": {"stdout": "ok"},
+        },
+        "toolu_bash",
+        None,
+    )
+    assert post_hook == {
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "additionalContext": "respect the read quota",
+        }
+    }
+
+    callbacks._post_context = ""
+    assert await session._on_post_tool_use(
+        {"tool_name": "Read", "tool_response": "ok"}, "toolu_read", None
+    ) == {}
+
+    callbacks._post_context = "read quota low"
+    assert await session._on_post_tool_use_failure(
+        {"tool_name": "Bash", "error": "exit status 1"}, "toolu_bash_fail", None
+    ) == {
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUseFailure",
+            "additionalContext": "read quota low",
+        }
+    }
+
+    callbacks._post_context = ""
+    assert await session._on_post_tool_use_failure(
+        {"tool_name": "Read", "error": "boom"}, "toolu_read_fail", None
+    ) == {}
+
+
+class _HostReconcileCallbacks(RecordingCallbacks):
+    """Mimics the host turn loop's post-tool hook reconciliation.
+
+    The host runs its post-tool hook from a TOOL_EXECUTION_COMPLETE event only
+    when no explicit PostToolUseRequest has completed that call yet, and it
+    discards the context returned by that fallback. An explicit request marks
+    the call completed before delivering its acknowledgement.
+    """
+
+    def __init__(self, advisories: dict[str, str] | None = None) -> None:
+        super().__init__()
+        self.order: list[tuple[str, str]] = []
+        self._completed: set[str] = set()
+        self._advisories = dict(advisories or {})
+
+    async def post_tool_use(self, tool_call_id, tool_name, succeeded, error_message):
+        self.order.append(("post_ack", tool_call_id))
+        self.post_calls.append((tool_name, succeeded, error_message))
+        self._completed.add(tool_call_id)
+        return self._advisories.pop(tool_call_id, "")
+
+    async def emit_event(self, event):
+        await super().emit_event(event)
+        if event.kind != KIND_TOOL_COMPLETE:
+            return
+        self.order.append(("complete", event.tool_call_id))
+        if event.tool_call_id in self._completed:
+            return
+        self._completed.add(event.tool_call_id)
+        self._advisories.pop(event.tool_call_id, "")
+
+
+@pytest.mark.asyncio
+async def test_post_tool_ack_precedes_complete_event_and_preserves_one_time_advisory():
+    session = _tool_session()
+    callbacks = _HostReconcileCallbacks({"toolu_read": "budget tail"})
+    session._callbacks = callbacks
+
+    hook = await session._on_post_tool_use(
+        {"tool_name": "Read", "tool_response": "contents"}, "toolu_read", None
+    )
+
+    assert hook == {
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "additionalContext": "budget tail",
+        }
+    }
+    assert callbacks.order == [("post_ack", "toolu_read"), ("complete", "toolu_read")]
+    assert callbacks.post_calls == [("Read", True, "")]
+
+
+@pytest.mark.asyncio
+async def test_failed_post_tool_ack_precedes_complete_event_and_returns_context():
+    session = _tool_session()
+    callbacks = _HostReconcileCallbacks(
+        {"toolu_fail": "read quota low sk-ant-api03-REALSECRETVALUE00"}
+    )
+    session._callbacks = callbacks
+
+    hook = await session._on_post_tool_use_failure(
+        {"tool_name": "Bash", "error": "exit status 1"}, "toolu_fail", None
+    )
+
+    assert hook == {
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUseFailure",
+            "additionalContext": "read quota low [REDACTED]",
+        }
+    }
+    assert callbacks.order == [("post_ack", "toolu_fail"), ("complete", "toolu_fail")]
+    assert callbacks.post_calls == [("Bash", False, "exit status 1")]
 
 
 @pytest.mark.asyncio
