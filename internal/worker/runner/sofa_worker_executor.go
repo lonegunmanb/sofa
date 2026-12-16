@@ -34,6 +34,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/redact"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	nibsession "github.com/lonegunmanb/sofa/nib/session"
 	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 	nibworker "github.com/lonegunmanb/sofa/nib/worker/executor"
@@ -1556,6 +1557,7 @@ type workerRunBundle struct {
 	controlPlane *attemptScopedControlPlane
 	secrets      nibworker.SecretAccess
 	proxy        *llmProxyInfo
+	flushEvents  func()
 }
 
 // Execute runs one sofa.worker.v1 assignment.
@@ -1583,7 +1585,14 @@ func (e *SofaWorkerExecutor) Execute(ctx context.Context, task nibworker.Assigne
 	}
 	runCtx := withExecutorRedactor(ctx, bundle.secrets, bundle.proxy)
 	outcome, runErr := workerRunner.Run(runCtx, bundle.request)
+	bundle.flushEventStream()
 	return e.settleRun(ctx, task, rt, bundle, outcome, runErr)
+}
+
+func (b *workerRunBundle) flushEventStream() {
+	if b != nil && b.flushEvents != nil {
+		b.flushEvents()
+	}
 }
 
 func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.AssignedTask, payload SofaWorkerTaskPayload, rt nibworker.Runtime, scope attemptScope) (*workerRunBundle, error) {
@@ -1618,13 +1627,15 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 	}
 	request := buildNodeExecutionRequest(ctx, payload, lookup.runtimeLookup, lookup.pluginLookup, rt)
 	request.RequiredCheckpointSeq = task.CheckpointSeq
-	request.OnEvent = forwardHarnessEvents(ctx, rt.Events(), secretAccess)
+	emitEvent, flushEvents := forwardHarnessEvents(ctx, rt.Events(), secretAccess)
+	request.OnEvent = emitEvent
 	return &workerRunBundle{
 		payload:      payload,
 		scope:        scope,
 		request:      request,
 		secrets:      secretAccess,
 		proxy:        proxy,
+		flushEvents:  flushEvents,
 		controlPlane: controlPlane,
 		deps: WorkerRunnerDeps{
 			ControlPlane:    controlPlane,
@@ -2103,11 +2114,12 @@ func ensurePauseCheckpoint(ctx context.Context, store nibworker.CheckpointStore,
 	return nil
 }
 
-func forwardHarnessEvents(ctx context.Context, sink nibworker.EventSink, secrets nibworker.SecretAccess) func(harnessruntime.Event) {
+func forwardHarnessEvents(ctx context.Context, sink nibworker.EventSink, secrets nibworker.SecretAccess) (func(harnessruntime.Event), func()) {
 	if sink == nil {
-		return nil
+		return nil, func() {}
 	}
-	return func(event harnessruntime.Event) {
+	gate := nibsession.NewReasoningLogGate(nibsession.ReasoningLogGateConfig{})
+	emit := func(event harnessruntime.Event) {
 		payload, err := json.Marshal(harnessEventPayloadFor(event, secrets))
 		if err != nil {
 			return
@@ -2118,6 +2130,12 @@ func forwardHarnessEvents(ctx context.Context, sink nibworker.EventSink, secrets
 			CreatedAt: time.Now().UTC(),
 		})
 	}
+	flush := func() {
+		gate.Flush(emit)
+	}
+	return func(event harnessruntime.Event) {
+		gate.Process(event, emit)
+	}, flush
 }
 
 type harnessEventPayload struct {
@@ -2216,6 +2234,10 @@ func harnessEventKindName(kind harnessruntime.EventKind) string {
 		return "gatekeeper_result"
 	case harnessruntime.EventHumanInterjection:
 		return "human_interjection"
+	case harnessruntime.EventContextPressure:
+		return "context_pressure"
+	case harnessruntime.EventCompactionCompleted:
+		return "compaction_completed"
 	default:
 		return "unspecified"
 	}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
@@ -31,6 +32,11 @@ type codexConfig struct {
 	SandboxMode string
 	// WebSearch optionally overrides codex's web_search mode ("disabled", "cached", "live").
 	WebSearch string
+	// ModelContextWindow overrides codex's default context window (272000 for
+	// third-party providers) so context-pressure math uses the real window.
+	ModelContextWindow int64
+	// ModelAutoCompactTokenLimit overrides codex's automatic compaction trigger line.
+	ModelAutoCompactTokenLimit int64
 	// TrustedProject marks the session working directory as trusted so codex
 	// never blocks on an interactive trust prompt.
 	TrustedProject string
@@ -120,6 +126,16 @@ func (c codexConfig) writeScalarConfig(b *strings.Builder) {
 	if c.WebSearch != "" {
 		b.WriteString("web_search = ")
 		b.WriteString(tomlString(c.WebSearch))
+		b.WriteString("\n")
+	}
+	if c.ModelContextWindow > 0 {
+		b.WriteString("model_context_window = ")
+		b.WriteString(itoa64(c.ModelContextWindow))
+		b.WriteString("\n")
+	}
+	if c.ModelAutoCompactTokenLimit > 0 {
+		b.WriteString("model_auto_compact_token_limit = ")
+		b.WriteString(itoa64(c.ModelAutoCompactTokenLimit))
 		b.WriteString("\n")
 	}
 }
@@ -294,6 +310,10 @@ func itoa(n int) string {
 	return string(buf[i:])
 }
 
+func itoa64(n int64) string {
+	return strconv.FormatInt(n, 10)
+}
+
 // rogueMCPNames lists pre-existing [mcp_servers.<name>] tables in a host
 // CODEX_HOME config so they can be disabled without rewriting the file.
 func rogueMCPNames(configPath string) []string {
@@ -351,6 +371,12 @@ func (c codexConfig) overrideArgs(rogueNames []string) []string {
 	}
 	if c.WebSearch != "" {
 		override("web_search", tomlString(c.WebSearch))
+	}
+	if c.ModelContextWindow > 0 {
+		override("model_context_window", itoa64(c.ModelContextWindow))
+	}
+	if c.ModelAutoCompactTokenLimit > 0 {
+		override("model_auto_compact_token_limit", itoa64(c.ModelAutoCompactTokenLimit))
 	}
 	override("approval_policy", `"never"`)
 	override("hide_agent_reasoning", "false")
@@ -425,4 +451,91 @@ func appendRogueServerOverrides(override func(string, string), rogueNames []stri
 		}
 		override("mcp_servers."+tomlKey(strings.TrimSpace(name))+".enabled", "false")
 	}
+}
+
+// resolveContextWindowOptions prefers OpenSessionRequest fields over harness
+// options, accepting integer or numeric-string option values.
+func resolveContextWindowOptions(req *harnessv1.OpenSessionRequest) (int64, int64, *harnessv1.ErrorDetail) {
+	raw := req.GetHarnessOptionsJson()
+	window, detail := resolveWindowOption(req.GetContextWindowTokens(), raw, "model_context_window")
+	if detail != nil {
+		return 0, 0, detail
+	}
+	autoCompact, detail := resolveWindowOption(req.GetAutoCompactTokenLimit(), raw, "model_auto_compact_token_limit")
+	if detail != nil {
+		return 0, 0, detail
+	}
+	if window < 0 {
+		return 0, 0, invalidArgument("context_window_tokens must be >= 0")
+	}
+	if autoCompact < 0 {
+		return 0, 0, invalidArgument("auto_compact_token_limit must be >= 0")
+	}
+	return window, autoCompact, nil
+}
+
+func resolveWindowOption(explicit int64, raw []byte, key string) (int64, *harnessv1.ErrorDetail) {
+	if explicit != 0 {
+		return explicit, nil
+	}
+	value, ok, err := optionInt64(raw, key)
+	if err != nil {
+		return 0, invalidArgument("%v", err)
+	}
+	if !ok {
+		return 0, nil
+	}
+	return value, nil
+}
+
+func optionInt64(raw []byte, key string) (int64, bool, error) {
+	if len(raw) == 0 {
+		return 0, false, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return 0, false, fmt.Errorf("harness_options_json is not a JSON object: %w", err)
+	}
+	value, ok := fields[key]
+	if !ok || strings.TrimSpace(string(value)) == "null" {
+		return 0, false, nil
+	}
+	var number int64
+	if err := json.Unmarshal(value, &number); err == nil {
+		return number, true, nil
+	}
+	var text string
+	if err := json.Unmarshal(value, &text); err != nil {
+		return 0, false, fmt.Errorf("harness option %q must be an integer or numeric string", key)
+	}
+	parsed, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64)
+	if err != nil {
+		return 0, false, fmt.Errorf("harness option %q must be an integer or numeric string", key)
+	}
+	return parsed, true, nil
+}
+
+// streamRawReasoningDeltas reports whether the operator explicitly opted into
+// raw per-token reasoning notifications.
+func streamRawReasoningDeltas(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return false
+	}
+	value, ok := fields["stream_raw_reasoning_deltas"]
+	if !ok {
+		return false
+	}
+	var text string
+	if err := json.Unmarshal(value, &text); err == nil {
+		return strings.EqualFold(strings.TrimSpace(text), "true")
+	}
+	var enabled bool
+	if err := json.Unmarshal(value, &enabled); err == nil {
+		return enabled
+	}
+	return false
 }

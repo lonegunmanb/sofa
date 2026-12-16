@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -13,6 +14,7 @@ from typing import Any
 from sofa.harness.v1 import harness_pb2, harness_pb2_grpc
 
 from sofa_harness_agy import __version__
+from sofa_harness_agy.acp_backend import is_isolated_home_env, resolve_window_settings
 from sofa_harness_agy.backend import (
     AgentBackend,
     AgentSession,
@@ -73,7 +75,12 @@ class _StreamTurnCallbacks:
             self._turn.pending_tools.pop(call_id, None)
 
     async def pre_tool_use(
-        self, tool_call_id: str, tool_name: str, arguments_json: bytes
+        self,
+        tool_call_id: str,
+        tool_name: str,
+        arguments_json: bytes,
+        tool_category: int = harness_pb2.TOOL_CATEGORY_UNSPECIFIED,
+        command_preview: str = "",
     ) -> harness_pb2.PreToolUseDecision:
         hook_id = f"hk-pre-{uuid.uuid4().hex[:12]}"
         fut: asyncio.Future[harness_pb2.HostTurnFrame] = self._loop.create_future()
@@ -86,6 +93,8 @@ class _StreamTurnCallbacks:
                         tool_call_id=tool_call_id,
                         tool_name=tool_name,
                         arguments_json=arguments_json,
+                        tool_category=tool_category,
+                        command_preview=command_preview,
                     )
                 )
             )
@@ -95,8 +104,14 @@ class _StreamTurnCallbacks:
             self._turn.pending_hooks.pop(hook_id, None)
 
     async def post_tool_use(
-        self, tool_call_id: str, tool_name: str, succeeded: bool, error_message: str
-    ) -> None:
+        self,
+        tool_call_id: str,
+        tool_name: str,
+        succeeded: bool,
+        error_message: str,
+        command_preview: str = "",
+        exit_code: int | None = None,
+    ) -> str:
         hook_id = f"hk-post-{uuid.uuid4().hex[:12]}"
         fut: asyncio.Future[harness_pb2.HostTurnFrame] = self._loop.create_future()
         self._turn.pending_hooks[hook_id] = fut
@@ -109,10 +124,16 @@ class _StreamTurnCallbacks:
                         tool_name=tool_name,
                         succeeded=succeeded,
                         error_message=error_message,
+                        command_preview=command_preview,
+                        exit_code=exit_code if exit_code is not None else 0,
+                        has_exit_code=exit_code is not None,
                     )
                 )
             )
-            await fut
+            frame = await fut
+            if frame.WhichOneof("payload") != "post_tool_use_ack":
+                return ""
+            return frame.post_tool_use_ack.additional_context
         finally:
             self._turn.pending_hooks.pop(hook_id, None)
 
@@ -128,6 +149,12 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
     async def GetCapabilities(
         self, request: harness_pb2.GetCapabilitiesRequest, context: Any
     ) -> harness_pb2.GetCapabilitiesResponse:
+        isolated = is_isolated_home_env(dict(os.environ))
+        deny_feedback_mode = (
+            harness_pb2.DENY_FEEDBACK_MODE_INLINE
+            if isolated
+            else harness_pb2.DENY_FEEDBACK_MODE_BLIND
+        )
         return harness_pb2.GetCapabilitiesResponse(
             harness_name="agy",
             harness_version=self._version,
@@ -138,6 +165,8 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
             supports_mcp_resources=False,
             supports_skills=True,
             supports_session_fork=False,
+            deny_feedback_mode=deny_feedback_mode,
+            supports_post_tool_context=isolated,
         )
 
     async def OpenSession(
@@ -175,6 +204,11 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
                     )
                 )
 
+        context_window_tokens, auto_compact_token_limit = resolve_window_settings(
+            request.context_window_tokens,
+            request.auto_compact_token_limit,
+            harness_options,
+        )
         params = SessionOpenParams(
             session_id=request.session_id,
             resume_session_id=request.resume_session_id,
@@ -196,6 +230,8 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
             skills=list(request.skills),
             disabled_skills=list(request.disabled_skills),
             mcp_servers=list(request.mcp_servers),
+            context_window_tokens=context_window_tokens,
+            auto_compact_token_limit=auto_compact_token_limit,
         )
 
         try:

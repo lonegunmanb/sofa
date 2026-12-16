@@ -73,7 +73,13 @@ class _StreamTurnCallbacks:
             self._turn.pending_tools.pop(call_id, None)
 
     async def pre_tool_use(
-        self, tool_call_id: str, tool_name: str, arguments_json: bytes
+        self,
+        tool_call_id: str,
+        tool_name: str,
+        arguments_json: bytes,
+        *,
+        tool_category: int = harness_pb2.TOOL_CATEGORY_UNSPECIFIED,
+        command_preview: str = "",
     ) -> harness_pb2.PreToolUseDecision:
         hook_id = f"hk-pre-{uuid.uuid4().hex[:12]}"
         fut: asyncio.Future[harness_pb2.HostTurnFrame] = self._loop.create_future()
@@ -86,6 +92,8 @@ class _StreamTurnCallbacks:
                         tool_call_id=tool_call_id,
                         tool_name=tool_name,
                         arguments_json=arguments_json,
+                        tool_category=tool_category,
+                        command_preview=command_preview,
                     )
                 )
             )
@@ -96,7 +104,7 @@ class _StreamTurnCallbacks:
 
     async def post_tool_use(
         self, tool_call_id: str, tool_name: str, succeeded: bool, error_message: str
-    ) -> None:
+    ) -> str:
         hook_id = f"hk-post-{uuid.uuid4().hex[:12]}"
         fut: asyncio.Future[harness_pb2.HostTurnFrame] = self._loop.create_future()
         self._turn.pending_hooks[hook_id] = fut
@@ -112,7 +120,8 @@ class _StreamTurnCallbacks:
                     )
                 )
             )
-            await fut
+            frame = await fut
+            return frame.post_tool_use_ack.additional_context
         finally:
             self._turn.pending_hooks.pop(hook_id, None)
 
@@ -160,6 +169,8 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
             supports_mcp_servers=True,
             supports_mcp_resources=False,
             supports_skills=True,
+            deny_feedback_mode=harness_pb2.DENY_FEEDBACK_MODE_INLINE,
+            supports_post_tool_context=True,
         )
 
     async def OpenSession(
@@ -217,6 +228,8 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
             disabled_skills=list(request.disabled_skills),
             mcp_servers=list(request.mcp_servers),
             provider=request.provider if request.HasField("provider") else None,
+            context_window_tokens=request.context_window_tokens,
+            auto_compact_token_limit=request.auto_compact_token_limit,
         )
 
         try:

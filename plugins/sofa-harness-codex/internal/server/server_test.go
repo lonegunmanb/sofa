@@ -3,11 +3,13 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,6 +82,12 @@ func TestGetCapabilities(t *testing.T) {
 	}
 	if resp.GetSupportsMcpResources() {
 		t.Fatal("codex cannot serve MCP resources; capability must stay false")
+	}
+	if resp.GetDenyFeedbackMode() != harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE {
+		t.Fatalf("deny feedback mode = %v, want INLINE", resp.GetDenyFeedbackMode())
+	}
+	if !resp.GetSupportsPostToolContext() {
+		t.Fatal("codex must advertise supports_post_tool_context")
 	}
 	got := strings.Join(resp.GetSupportedProviderTypes(), ",")
 	if got != "openai,azure" {
@@ -686,6 +694,372 @@ func TestSuccessfulItemCompletedReportsPostToolUse(t *testing.T) {
 	if frame.GetToolName() != "Shell" {
 		t.Fatalf("post tool name = %q, want Shell", frame.GetToolName())
 	}
+	if frame.GetCommandPreview() != "ls" {
+		t.Fatalf("post command preview = %q, want ls", frame.GetCommandPreview())
+	}
+	if !frame.GetHasExitCode() || frame.GetExitCode() != 0 {
+		t.Fatalf("post exit code = %d (has=%v), want 0 (has=true)", frame.GetExitCode(), frame.GetHasExitCode())
+	}
+}
+
+func TestCodexServer_ContextPressureUsesLastNotTotalAndApplies090Factor(t *testing.T) {
+	t.Run("camelCase uses last not total and configured window", func(t *testing.T) {
+		srv := newTestServer(t)
+		req := testProviderRequest(t)
+		req.ContextWindowTokens = 128000
+		opened := openTestSession(t, srv, req)
+		if opened.GetError() != nil {
+			t.Fatalf("OpenSession: %v", opened.GetError())
+		}
+		sess := srv.session(opened.GetSessionId())
+		stream := newFakeStream(context.Background())
+		sess.beginTurn(stream, nil, "turn-pressure")
+		defer sess.endTurn()
+
+		payload := `{"threadId":"` + sess.id + `","turnId":"turn-pressure","tokenUsage":{
+			"last":{"inputTokens":90000,"outputTokens":2160,"cachedInputTokens":50000,"totalTokens":92160},
+			"total":{"totalTokens":1500000},
+			"modelContextWindow":272000}}`
+		sess.handleNotification(appserver.Notification{Method: "thread/tokenUsage/updated", Params: json.RawMessage(payload)})
+		frames := drainPluginFrames(stream)
+		pressure := findContextPressure(t, frames)
+		assertPressure(t, pressure, true, 92160, 128000, 115200, 0.80)
+		if !hasUsageEvent(frames, 90000, 2160, 50000) {
+			t.Fatalf("missing ASSISTANT_USAGE with last breakdown: %+v", frames)
+		}
+	})
+
+	t.Run("snake_case falls back to input plus output without cached double count", func(t *testing.T) {
+		srv := newTestServer(t)
+		req := testProviderRequest(t)
+		opened := openTestSession(t, srv, req)
+		if opened.GetError() != nil {
+			t.Fatalf("OpenSession: %v", opened.GetError())
+		}
+		sess := srv.session(opened.GetSessionId())
+		stream := newFakeStream(context.Background())
+		sess.beginTurn(stream, nil, "turn-pressure")
+		defer sess.endTurn()
+
+		payload := `{"threadId":"` + sess.id + `","turnId":"turn-pressure","tokenUsage":{
+			"last_token_usage":{"inputTokens":90000,"outputTokens":2160,"cachedInputTokens":50000,"totalTokens":0},
+			"total_token_usage":{"totalTokens":1500000},
+			"model_context_window":128000}}`
+		sess.handleNotification(appserver.Notification{Method: "thread/tokenUsage/updated", Params: json.RawMessage(payload)})
+		pressure := findContextPressure(t, drainPluginFrames(stream))
+		assertPressure(t, pressure, true, 92160, 128000, 115200, 0.80)
+	})
+
+	t.Run("non-main thread notifications are ignored", func(t *testing.T) {
+		srv := newTestServer(t)
+		req := testProviderRequest(t)
+		req.ContextWindowTokens = 128000
+		opened := openTestSession(t, srv, req)
+		if opened.GetError() != nil {
+			t.Fatalf("OpenSession: %v", opened.GetError())
+		}
+		sess := srv.session(opened.GetSessionId())
+		stream := newFakeStream(context.Background())
+		sess.beginTurn(stream, nil, "turn-pressure")
+		defer sess.endTurn()
+
+		payload := `{"threadId":"thread-child","turnId":"turn-child","tokenUsage":{
+			"last":{"totalTokens":92160},"modelContextWindow":128000}}`
+		sess.handleNotification(appserver.Notification{Method: "thread/tokenUsage/updated", Params: json.RawMessage(payload)})
+		if frames := drainPluginFrames(stream); len(frames) != 0 {
+			t.Fatalf("non-main thread usage must be ignored, got frames: %+v", frames)
+		}
+	})
+
+	t.Run("third-party fake 272K default is unknown", func(t *testing.T) {
+		srv := newTestServer(t)
+		opened := openTestSession(t, srv, testProviderRequest(t))
+		if opened.GetError() != nil {
+			t.Fatalf("OpenSession: %v", opened.GetError())
+		}
+		sess := srv.session(opened.GetSessionId())
+		stream := newFakeStream(context.Background())
+		sess.beginTurn(stream, nil, "turn-pressure")
+		defer sess.endTurn()
+
+		payload := `{"threadId":"` + sess.id + `","tokenUsage":{
+			"last":{"totalTokens":30000},"modelContextWindow":272000}}`
+		sess.handleNotification(appserver.Notification{Method: "thread/tokenUsage/updated", Params: json.RawMessage(payload)})
+		pressure := findContextPressure(t, drainPluginFrames(stream))
+		assertPressure(t, pressure, false, 30000, 272000, 0, 0)
+	})
+}
+
+func TestCodexServer_ContextCompactionFenceStartedVsCompleted(t *testing.T) {
+	gate := filepath.Join(t.TempDir(), "compaction.gate")
+	t.Setenv(fakeTurnEnv, "compaction")
+	t.Setenv(fakeCompactionGateEnv, gate)
+	srv := newTestServer(t)
+	opened := openTestSession(t, srv, testProviderRequest(t))
+	if opened.GetError() != nil {
+		t.Fatalf("OpenSession: %v", opened.GetError())
+	}
+	sess := srv.session(opened.GetSessionId())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stream := newFakeStream(ctx)
+	stream.in <- &harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_StartTurn{
+		StartTurn: &harnessv1.StartTurnRequest{SessionId: opened.GetSessionId(), TurnId: "turn-compact", Prompt: "compact"},
+	}}
+	done := make(chan error, 1)
+	go func() { done <- srv.RunTurn(stream) }()
+
+	waitForCondition(t, 15*time.Second, sess.isCompacting, "session to enter compacting state")
+	select {
+	case frame := <-stream.sent:
+		if event := frame.GetEvent(); event != nil && event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED {
+			t.Fatal("COMPACTION_COMPLETED emitted before item/completed(contextCompaction)")
+		}
+	case <-time.After(150 * time.Millisecond):
+	}
+	if err := os.WriteFile(gate, []byte("go"), 0o600); err != nil {
+		t.Fatalf("release compaction gate: %v", err)
+	}
+
+	completions := 0
+	completionText := ""
+	compactingAtCompletion := true
+	resultSeen := false
+	deadline := time.After(30 * time.Second)
+	for !resultSeen {
+		select {
+		case frame := <-stream.sent:
+			if result := frame.GetTurnResult(); result != nil {
+				if result.GetError() != nil {
+					t.Fatalf("turn error: %v", result.GetError())
+				}
+				resultSeen = true
+				continue
+			}
+			if event := frame.GetEvent(); event != nil && event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED {
+				completions++
+				completionText = event.GetText()
+				compactingAtCompletion = sess.isCompacting()
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for compaction turn result")
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if completions != 1 {
+		t.Fatalf("COMPACTION_COMPLETED events = %d, want 1", completions)
+	}
+	if completionText != "codex context compaction completed" {
+		t.Fatalf("compaction event text = %q", completionText)
+	}
+	if compactingAtCompletion {
+		t.Fatal("session still reported compacting when COMPACTION_COMPLETED was emitted")
+	}
+	if sess.isCompacting() {
+		t.Fatal("session remained compacting after compaction completed")
+	}
+}
+
+func TestCodexServer_InitializeOptsOutRawReasoningDeltas(t *testing.T) {
+	cases := []struct {
+		name       string
+		options    string
+		wantOptOut bool
+	}{
+		{name: "default opts out of raw text deltas", wantOptOut: true},
+		{name: "explicit string true keeps raw deltas", options: `{"stream_raw_reasoning_deltas":"true"}`, wantOptOut: false},
+		{name: "explicit bool true keeps raw deltas", options: `{"stream_raw_reasoning_deltas":true}`, wantOptOut: false},
+		{name: "explicit false still opts out", options: `{"stream_raw_reasoning_deltas":"false"}`, wantOptOut: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			initPath := filepath.Join(t.TempDir(), "initialize.json")
+			t.Setenv(fakeInitParamsEnv, initPath)
+			srv := newTestServer(t)
+			req := testProviderRequest(t)
+			if tc.options != "" {
+				req.HarnessOptionsJson = []byte(tc.options)
+			}
+			opened := openTestSession(t, srv, req)
+			if opened.GetError() != nil {
+				t.Fatalf("OpenSession: %v", opened.GetError())
+			}
+			payload, err := os.ReadFile(initPath)
+			if err != nil {
+				t.Fatalf("read initialize params: %v", err)
+			}
+			var params struct {
+				Capabilities struct {
+					OptOutNotificationMethods []string `json:"optOutNotificationMethods"`
+				} `json:"capabilities"`
+			}
+			if err := json.Unmarshal(payload, &params); err != nil {
+				t.Fatalf("decode initialize params %s: %v", payload, err)
+			}
+			gotOptOut := false
+			for _, method := range params.Capabilities.OptOutNotificationMethods {
+				if method == "item/reasoning/textDelta" {
+					gotOptOut = true
+				}
+			}
+			if gotOptOut != tc.wantOptOut {
+				t.Fatalf("optOutNotificationMethods = %v, want item/reasoning/textDelta present=%v",
+					params.Capabilities.OptOutNotificationMethods, tc.wantOptOut)
+			}
+		})
+	}
+}
+
+func TestCodexServer_SteerTurnSuppressedWhileCompacting(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "events.log")
+	t.Setenv(fakeEventLogEnv, logPath)
+	srv := newTestServer(t)
+	opened := openTestSession(t, srv, testProviderRequest(t))
+	if opened.GetError() != nil {
+		t.Fatalf("OpenSession: %v", opened.GetError())
+	}
+	sess := srv.session(opened.GetSessionId())
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	sess.mu().Lock()
+	sess.compacting = true
+	sess.mu().Unlock()
+	if err := sess.steerTurn(ctx, "suppressed while compacting"); err != nil {
+		t.Fatalf("steerTurn during compaction: %v", err)
+	}
+	if events := readEventLog(t, logPath); strings.Contains(events, "turn/steer:") {
+		t.Fatalf("turn/steer must be suppressed while compacting; events:\n%s", events)
+	}
+
+	sess.mu().Lock()
+	sess.compacting = false
+	sess.mu().Unlock()
+	if err := sess.steerTurn(ctx, "allowed after compaction"); err != nil {
+		t.Fatalf("steerTurn after compaction: %v", err)
+	}
+	if events := readEventLog(t, logPath); !strings.Contains(events, "turn/steer:"+sess.id) {
+		t.Fatalf("turn/steer was not sent after compaction completed; events:\n%s", events)
+	}
+}
+
+func readEventLog(t *testing.T, path string) string {
+	t.Helper()
+	payload, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read event log: %v", err)
+	}
+	return string(payload)
+}
+
+func TestCodexServer_ReasoningSummaryAndCompletedItemMapping(t *testing.T) {
+	srv := newTestServer(t)
+	opened := openTestSession(t, srv, testProviderRequest(t))
+	if opened.GetError() != nil {
+		t.Fatalf("OpenSession: %v", opened.GetError())
+	}
+	sess := srv.session(opened.GetSessionId())
+	stream := newFakeStream(context.Background())
+	sess.beginTurn(stream, nil, "turn-reasoning")
+	defer sess.endTurn()
+
+	sess.handleNotification(appserver.Notification{
+		Method: "item/reasoning/summaryTextDelta",
+		Params: json.RawMessage(`{"threadId":"` + sess.id + `","turnId":"turn-reasoning","itemId":"reason-1","delta":"summary part"}`),
+	})
+	sess.handleNotification(appserver.Notification{
+		Method: "item/completed",
+		Params: json.RawMessage(`{"threadId":"` + sess.id + `","turnId":"turn-reasoning","item":{"id":"reason-1","type":"reasoning","text":"full reasoning"}}`),
+	})
+
+	var sawSummary, sawReasoning bool
+	for _, frame := range drainPluginFrames(stream) {
+		event := frame.GetEvent()
+		if event == nil {
+			continue
+		}
+		switch event.GetKind() {
+		case harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_REASONING_DELTA:
+			sawSummary = sawSummary || (event.GetMessageId() == "reason-1" && event.GetText() == "summary part")
+		case harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_REASONING:
+			sawReasoning = sawReasoning || (event.GetMessageId() == "reason-1" && event.GetText() == "full reasoning")
+		}
+	}
+	if !sawSummary || !sawReasoning {
+		t.Fatalf("reasoning events missing: summary=%v completed=%v", sawSummary, sawReasoning)
+	}
+}
+
+func drainPluginFrames(stream *fakeStream) []*harnessv1.PluginTurnFrame {
+	var frames []*harnessv1.PluginTurnFrame
+	for {
+		select {
+		case frame := <-stream.sent:
+			frames = append(frames, frame)
+		default:
+			return frames
+		}
+	}
+}
+
+func findContextPressure(t *testing.T, frames []*harnessv1.PluginTurnFrame) *harnessv1.ContextPressure {
+	t.Helper()
+	for _, frame := range frames {
+		event := frame.GetEvent()
+		if event != nil && event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE {
+			if event.GetContextPressure() == nil {
+				t.Fatalf("CONTEXT_PRESSURE event missing payload: %+v", event)
+			}
+			return event.GetContextPressure()
+		}
+	}
+	t.Fatalf("missing CONTEXT_PRESSURE event in frames: %+v", frames)
+	return nil
+}
+
+func assertPressure(t *testing.T, pressure *harnessv1.ContextPressure, known bool, current, reported, limit int64, ratio float64) {
+	t.Helper()
+	if pressure.GetKnown() != known {
+		t.Fatalf("Known = %v, want %v (%+v)", pressure.GetKnown(), known, pressure)
+	}
+	if pressure.GetCurrentContextTokens() != current {
+		t.Fatalf("CurrentContextTokens = %d, want %d", pressure.GetCurrentContextTokens(), current)
+	}
+	if pressure.GetReportedWindowTokens() != reported {
+		t.Fatalf("ReportedWindowTokens = %d, want %d", pressure.GetReportedWindowTokens(), reported)
+	}
+	if pressure.GetEffectiveAutoCompactLimit() != limit {
+		t.Fatalf("EffectiveAutoCompactLimit = %d, want %d", pressure.GetEffectiveAutoCompactLimit(), limit)
+	}
+	if math.Abs(pressure.GetFillRatio()-ratio) > 1e-9 {
+		t.Fatalf("FillRatio = %v, want %v", pressure.GetFillRatio(), ratio)
+	}
+}
+
+func hasUsageEvent(frames []*harnessv1.PluginTurnFrame, input, output, cacheRead int64) bool {
+	for _, frame := range frames {
+		event := frame.GetEvent()
+		usage := event.GetUsage()
+		if event != nil && event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE && usage != nil &&
+			usage.GetInputTokens() == input && usage.GetOutputTokens() == output && usage.GetCacheReadTokens() == cacheRead {
+			return true
+		}
+	}
+	return false
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, fn func() bool, description string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", description)
 }
 
 func waitForTurnRouter(t *testing.T, sess *session) {
@@ -1249,5 +1623,351 @@ func TestIssue74ReservationRecordedBeforeGateDecision(t *testing.T) {
 	}
 	if !sess.toolCallOutstanding("call-pending") {
 		t.Fatal("allowed reservation must remain outstanding until completion")
+	}
+}
+
+func TestCodexServer_ReasoningCompletedWireShape(t *testing.T) {
+	cases := []struct {
+		name string
+		item string
+		want string
+	}{
+		{
+			name: "pinned summary array",
+			item: `{"id":"r-summary","type":"reasoning","summary":["Reviewing files"],"content":[]}`,
+			want: "Reviewing files",
+		},
+		{
+			name: "pinned content array",
+			item: `{"id":"r-content","type":"reasoning","summary":[],"content":["Inspecting the handler","Tracing the race"]}`,
+			want: "Inspecting the handler\nTracing the race",
+		},
+		{
+			name: "legacy text preserved",
+			item: `{"id":"r-text","type":"reasoning","text":"legacy reasoning"}`,
+			want: "legacy reasoning",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newTestServer(t)
+			opened := openTestSession(t, srv, testProviderRequest(t))
+			if opened.GetError() != nil {
+				t.Fatalf("OpenSession: %v", opened.GetError())
+			}
+			sess := srv.session(opened.GetSessionId())
+			stream := newFakeStream(context.Background())
+			sess.beginTurn(stream, nil, "turn-reasoning-wire")
+			defer sess.endTurn()
+
+			params := json.RawMessage(`{"threadId":"` + sess.id + `","turnId":"turn-reasoning-wire","item":` + tc.item + `}`)
+			sess.handleNotification(appserver.Notification{Method: "item/completed", Params: params})
+
+			var got string
+			for _, frame := range drainPluginFrames(stream) {
+				event := frame.GetEvent()
+				if event != nil && event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_REASONING {
+					got = event.GetText()
+				}
+			}
+			if got != tc.want {
+				t.Fatalf("ASSISTANT_REASONING text = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCodexServer_CompactionIgnoresChildThread(t *testing.T) {
+	srv := newTestServer(t)
+	opened := openTestSession(t, srv, testProviderRequest(t))
+	if opened.GetError() != nil {
+		t.Fatalf("OpenSession: %v", opened.GetError())
+	}
+	sess := srv.session(opened.GetSessionId())
+	stream := newFakeStream(context.Background())
+	sess.beginTurn(stream, nil, "turn-compaction-thread")
+	defer sess.endTurn()
+
+	sess.handleNotification(appserver.Notification{
+		Method: "item/started",
+		Params: json.RawMessage(`{"threadId":"` + sess.id + `","turnId":"turn-compaction-thread","item":{"id":"main-compact","type":"contextCompaction"}}`),
+	})
+	if !sess.isCompacting() {
+		t.Fatal("main compaction start did not enter compacting state")
+	}
+
+	sess.handleNotification(appserver.Notification{
+		Method: "item/started",
+		Params: json.RawMessage(`{"threadId":"child-thread","turnId":"child-turn","item":{"id":"child-compact","type":"contextCompaction"}}`),
+	})
+	sess.handleNotification(appserver.Notification{
+		Method: "item/completed",
+		Params: json.RawMessage(`{"threadId":"child-thread","turnId":"child-turn","item":{"id":"child-compact","type":"contextCompaction"}}`),
+	})
+	if !sess.isCompacting() {
+		t.Fatal("child compaction notifications cleared the main-thread compaction fence")
+	}
+	for _, frame := range drainPluginFrames(stream) {
+		if event := frame.GetEvent(); event != nil && event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED {
+			t.Fatalf("child compaction emitted COMPACTION_COMPLETED: %+v", event)
+		}
+	}
+
+	// Absent thread ids remain compatible with the main thread.
+	sess.handleNotification(appserver.Notification{
+		Method: "item/completed",
+		Params: json.RawMessage(`{"item":{"id":"main-compact","type":"contextCompaction"}}`),
+	})
+	if sess.isCompacting() {
+		t.Fatal("main compaction completion did not clear the fence")
+	}
+	completions := 0
+	for _, frame := range drainPluginFrames(stream) {
+		if event := frame.GetEvent(); event != nil && event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED {
+			completions++
+		}
+	}
+	if completions != 1 {
+		t.Fatalf("COMPACTION_COMPLETED events = %d, want 1", completions)
+	}
+}
+
+func TestCodexServer_PostToolContextSharedWithHookAfterItemCompletion(t *testing.T) {
+	t.Run("received item-first context is delivered once to the hook", func(t *testing.T) {
+		router := newTurnRouter()
+		defer router.close()
+		base := newFakeStream(context.Background())
+		sess := newIssue74Session(t, base, router)
+		sess.approvedTools["call-c"] = "Bash"
+		sess.hookSeen["call-c"] = true
+
+		completeShellItem(t, sess, "item-c")
+		post := base.waitFrame(t, func(f *harnessv1.PluginTurnFrame) bool {
+			return f.GetPostToolUse() != nil
+		}).GetPostToolUse()
+		router.deliver(&harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
+			PostToolUseAck: &harnessv1.PostToolUseAck{HookCallId: post.GetHookCallId(), AdditionalContext: "remember"},
+		}})
+		waitForCondition(t, 2*time.Second, func() bool {
+			sess.postMu.Lock()
+			defer sess.postMu.Unlock()
+			return sess.postPending == 0
+		}, "item-first PostToolUse ack to complete")
+
+		resp := sess.afterTool(context.Background(), controlRequest{
+			Op: opPostToolUse, Tool: "Bash", CallID: "call-c", HookID: "call-c",
+		})
+		if !resp.OK || resp.Context != "remember" {
+			t.Fatalf("afterTool = %+v, want shared additional context", resp)
+		}
+		again := sess.afterTool(context.Background(), controlRequest{
+			Op: opPostToolUse, Tool: "Bash", CallID: "call-c", HookID: "call-c",
+		})
+		if again.Context != "" {
+			t.Fatalf("additional context delivered twice: %q", again.Context)
+		}
+		assertNoMorePostToolUse(t, base)
+	})
+
+	t.Run("hook waits for a pending item-first ack", func(t *testing.T) {
+		router := newTurnRouter()
+		defer router.close()
+		base := newFakeStream(context.Background())
+		sess := newIssue74Session(t, base, router)
+		sess.approvedTools["call-c"] = "Bash"
+		sess.hookSeen["call-c"] = true
+
+		completeShellItem(t, sess, "item-c")
+		post := base.waitFrame(t, func(f *harnessv1.PluginTurnFrame) bool {
+			return f.GetPostToolUse() != nil
+		}).GetPostToolUse()
+
+		hookDone := make(chan controlResponse, 1)
+		go func() {
+			hookDone <- sess.afterTool(context.Background(), controlRequest{
+				Op: opPostToolUse, Tool: "Bash", CallID: "call-c", HookID: "call-c",
+			})
+		}()
+		select {
+		case resp := <-hookDone:
+			t.Fatalf("hook returned before the item-first ack arrived: %+v", resp)
+		case <-time.After(100 * time.Millisecond):
+		}
+		router.deliver(&harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
+			PostToolUseAck: &harnessv1.PostToolUseAck{HookCallId: post.GetHookCallId(), AdditionalContext: "remember"},
+		}})
+		select {
+		case resp := <-hookDone:
+			if !resp.OK || resp.Context != "remember" {
+				t.Fatalf("afterTool = %+v, want pending additional context", resp)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("hook did not receive the pending PostToolUse context")
+		}
+		assertNoMorePostToolUse(t, base)
+	})
+
+	t.Run("hook-first keeps a single host post", func(t *testing.T) {
+		router := newTurnRouter()
+		defer router.close()
+		base := newFakeStream(context.Background())
+		sess := newIssue74Session(t, base, router)
+		sess.approvedTools["call-c"] = "Bash"
+		sess.hookSeen["call-c"] = true
+
+		hookDone := make(chan controlResponse, 1)
+		go func() {
+			hookDone <- sess.afterTool(context.Background(), controlRequest{
+				Op: opPostToolUse, Tool: "Bash", CallID: "call-c", HookID: "call-c",
+			})
+		}()
+		post := base.waitFrame(t, func(f *harnessv1.PluginTurnFrame) bool {
+			return f.GetPostToolUse() != nil
+		}).GetPostToolUse()
+
+		completeShellItem(t, sess, "item-c")
+		router.deliver(&harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
+			PostToolUseAck: &harnessv1.PostToolUseAck{HookCallId: post.GetHookCallId(), AdditionalContext: "remember"},
+		}})
+		select {
+		case resp := <-hookDone:
+			if !resp.OK || resp.Context != "remember" {
+				t.Fatalf("hook-first afterTool = %+v, want additional context", resp)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("hook-first afterTool did not return")
+		}
+		assertNoMorePostToolUse(t, base)
+	})
+}
+
+func completeShellItem(t *testing.T, sess *session, itemID string) {
+	t.Helper()
+	sess.handleItem(true, appserver.ThreadItem{
+		ID:      itemID,
+		Type:    "commandExecution",
+		Command: json.RawMessage(`["echo","hi"]`),
+		Status:  "inProgress",
+	})
+	sess.handleItem(false, appserver.ThreadItem{
+		ID:       itemID,
+		Type:     "commandExecution",
+		Command:  json.RawMessage(`["echo","hi"]`),
+		Status:   "completed",
+		ExitCode: intPtr(0),
+	})
+}
+
+func assertNoMorePostToolUse(t *testing.T, stream *fakeStream) {
+	t.Helper()
+	deadline := time.After(150 * time.Millisecond)
+	for {
+		select {
+		case frame := <-stream.sent:
+			if post := frame.GetPostToolUse(); post != nil {
+				t.Fatalf("unexpected duplicate PostToolUse: %+v", post)
+			}
+		case <-deadline:
+			return
+		}
+	}
+}
+
+type blockingSteerClient struct {
+	entered chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	steers  []string
+}
+
+func (c *blockingSteerClient) Call(_ context.Context, method string, _ any, _ any) error {
+	c.signalEntered()
+	<-c.release
+	c.record(method)
+	return nil
+}
+
+func (c *blockingSteerClient) CallLocked(_ context.Context, method string, _ any, _ any, lock sync.Locker, allowed func() bool) error {
+	c.signalEntered()
+	<-c.release
+	if lock == nil || allowed == nil {
+		return appserver.ErrCallSuppressed
+	}
+	lock.Lock()
+	defer lock.Unlock()
+	if !allowed() {
+		return appserver.ErrCallSuppressed
+	}
+	c.record(method)
+	return nil
+}
+
+func (c *blockingSteerClient) signalEntered() {
+	select {
+	case c.entered <- struct{}{}:
+	default:
+	}
+}
+
+func (c *blockingSteerClient) record(method string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.steers = append(c.steers, method)
+}
+
+func (c *blockingSteerClient) SteerMethods() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.steers...)
+}
+
+func (c *blockingSteerClient) Close() error   { return nil }
+func (c *blockingSteerClient) Stderr() string { return "" }
+func (c *blockingSteerClient) Alive() bool    { return true }
+
+func TestCodexServer_SteerFenceSerializesQueuedSendWithCompaction(t *testing.T) {
+	router := newTurnRouter()
+	defer router.close()
+	stream := newFakeStream(context.Background())
+	sess := newIssue74Session(t, stream, router)
+	client := &blockingSteerClient{
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	sess.client = client
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	steerDone := make(chan error, 1)
+	go func() { steerDone <- sess.steerTurn(ctx, "queued steer") }()
+	select {
+	case <-client.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("steerTurn did not reach the app-server client")
+	}
+
+	compactionDone := make(chan struct{})
+	go func() {
+		sess.handleNotification(appserver.Notification{
+			Method: "item/started",
+			Params: json.RawMessage(`{"threadId":"` + sess.id + `","item":{"id":"compact","type":"contextCompaction"}}`),
+		})
+		close(compactionDone)
+	}()
+	select {
+	case <-compactionDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("compaction transition blocked behind the pending steer")
+	}
+	if !sess.isCompacting() {
+		t.Fatal("compaction start did not set the fence before the queued steer resumed")
+	}
+
+	close(client.release)
+	if err := <-steerDone; err != nil {
+		t.Fatalf("steerTurn: %v", err)
+	}
+	if methods := client.SteerMethods(); len(methods) != 0 {
+		t.Fatalf("queued turn/steer crossed the compaction fence: %v", methods)
 	}
 }

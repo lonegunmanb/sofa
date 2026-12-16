@@ -3,7 +3,10 @@
 // streaming notifications, and server-initiated approval requests.
 package appserver
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // RPCError is a JSON-RPC error object returned by the app server.
 type RPCError struct {
@@ -49,7 +52,8 @@ type InitializeParams struct {
 
 // InitializeCapabilities declares optional client capabilities.
 type InitializeCapabilities struct {
-	ExperimentalAPI bool `json:"experimentalApi"`
+	ExperimentalAPI           bool     `json:"experimentalApi"`
+	OptOutNotificationMethods []string `json:"optOutNotificationMethods,omitempty"`
 }
 
 // TextUserInput is a single text input item for turn/start.
@@ -132,6 +136,14 @@ type TurnInterruptParams struct {
 	TurnID   string `json:"turnId,omitempty"`
 }
 
+// TurnSteerParams is the turn/steer request payload used to append user-visible
+// input to an in-flight turn without replacing its thread or history.
+type TurnSteerParams struct {
+	ThreadID       string          `json:"threadId"`
+	Input          []TextUserInput `json:"input"`
+	ExpectedTurnID string          `json:"expectedTurnId,omitempty"`
+}
+
 // ThreadRef is the thread object returned by thread/start and thread/resume.
 type ThreadRef struct {
 	ID string `json:"id"`
@@ -177,6 +189,8 @@ type ThreadItem struct {
 	ID               string          `json:"id"`
 	Type             string          `json:"type"`
 	Text             string          `json:"text,omitempty"`
+	Summary          []string        `json:"summary,omitempty"`
+	Content          []string        `json:"content,omitempty"`
 	Command          json.RawMessage `json:"command,omitempty"`
 	Cwd              string          `json:"cwd,omitempty"`
 	Changes          json.RawMessage `json:"changes,omitempty"`
@@ -190,6 +204,28 @@ type ThreadItem struct {
 	ErrMsg           string          `json:"errMsg,omitempty"`
 	Error            json.RawMessage `json:"error,omitempty"`
 	Query            string          `json:"query,omitempty"`
+}
+
+// ReasoningText returns the completed reasoning text from the pinned app-server
+// wire shape, falling back to the legacy text field.
+func (i ThreadItem) ReasoningText() string {
+	if text := strings.TrimSpace(i.Text); text != "" {
+		return text
+	}
+	if text := joinNonEmptyStrings(i.Content); text != "" {
+		return text
+	}
+	return joinNonEmptyStrings(i.Summary)
+}
+
+func joinNonEmptyStrings(parts []string) string {
+	trimmed := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part = strings.TrimSpace(part); part != "" {
+			trimmed = append(trimmed, part)
+		}
+	}
+	return strings.Join(trimmed, "\n")
 }
 
 // ToolOutputDelta is the item/{commandExecution,fileChange}/outputDelta
@@ -253,18 +289,62 @@ type ErrorNotification struct {
 	WillRetry bool       `json:"willRetry"`
 }
 
+// TokenUsageBreakdown is one single-request token accounting breakdown.
+type TokenUsageBreakdown struct {
+	InputTokens           int64 `json:"inputTokens"`
+	OutputTokens          int64 `json:"outputTokens"`
+	ReasoningOutputTokens int64 `json:"reasoningOutputTokens"`
+	CachedInputTokens     int64 `json:"cachedInputTokens"`
+	TotalTokens           int64 `json:"totalTokens"`
+}
+
+// CurrentWindowTokens returns the single-request context occupancy. It never
+// adds CachedInputTokens because Codex already includes cached tokens in
+// InputTokens, and it must never be fed a multi-turn cumulative total.
+func (b TokenUsageBreakdown) CurrentWindowTokens() int64 {
+	if b.TotalTokens > 0 {
+		return b.TotalTokens
+	}
+	return b.InputTokens + b.OutputTokens
+}
+
+// TokenUsageState accepts both current camelCase and legacy snake_case labels.
+type TokenUsageState struct {
+	Last                    *TokenUsageBreakdown `json:"last,omitempty"`
+	LastSnake               *TokenUsageBreakdown `json:"last_token_usage,omitempty"`
+	Total                   *TokenUsageBreakdown `json:"total,omitempty"`
+	TotalSnake              *TokenUsageBreakdown `json:"total_token_usage,omitempty"`
+	ModelContextWindow      *int64               `json:"modelContextWindow,omitempty"`
+	ModelContextWindowSnake *int64               `json:"model_context_window,omitempty"`
+}
+
+// EffectiveLast prefers the camelCase last breakdown and falls back to the
+// legacy snake_case label.
+func (u TokenUsageState) EffectiveLast() TokenUsageBreakdown {
+	if u.Last != nil {
+		return *u.Last
+	}
+	if u.LastSnake != nil {
+		return *u.LastSnake
+	}
+	return TokenUsageBreakdown{}
+}
+
+// EffectiveModelContextWindow prefers the camelCase window and falls back to
+// the legacy snake_case label.
+func (u TokenUsageState) EffectiveModelContextWindow() (int64, bool) {
+	if u.ModelContextWindow != nil {
+		return *u.ModelContextWindow, true
+	}
+	if u.ModelContextWindowSnake != nil {
+		return *u.ModelContextWindowSnake, true
+	}
+	return 0, false
+}
+
 // TokenUsageNotification is the thread/tokenUsage/updated payload subset.
 type TokenUsageNotification struct {
-	ThreadID   string `json:"threadId"`
-	TurnID     string `json:"turnId"`
-	TokenUsage struct {
-		LastTokenUsage struct {
-			InputTokens           int64 `json:"inputTokens"`
-			OutputTokens          int64 `json:"outputTokens"`
-			ReasoningOutputTokens int64 `json:"reasoningOutputTokens"`
-			CachedInputTokens     int64 `json:"cachedInputTokens"`
-			TotalTokens           int64 `json:"totalTokens"`
-		} `json:"last_token_usage"`
-		ModelContextWindow *int64 `json:"model_context_window"`
-	} `json:"tokenUsage"`
+	ThreadID   string          `json:"threadId"`
+	TurnID     string          `json:"turnId"`
+	TokenUsage TokenUsageState `json:"tokenUsage"`
 }

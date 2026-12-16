@@ -22,6 +22,10 @@ const maxStderrBytes = 64 << 10
 // ErrClosed is returned when the app server process has exited.
 var ErrClosed = errors.New("appserver: connection closed")
 
+// ErrCallSuppressed is returned by CallLocked when its admission check
+// declines to write the request.
+var ErrCallSuppressed = errors.New("appserver: call suppressed")
+
 // NotificationHandler receives server notifications.
 type NotificationHandler func(method string, params json.RawMessage)
 
@@ -223,12 +227,25 @@ func (c *Client) handleServerRequest(env envelope) {
 }
 
 func (c *Client) writeJSON(v any) error {
+	return c.writeJSONGated(v, nil)
+}
+
+func (c *Client) writeJSONGated(v any, gate func(func() error) error) error {
 	payload, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("appserver: encode: %w", err)
 	}
 	c.write.Lock()
 	defer c.write.Unlock()
+	if gate == nil {
+		return c.writePayloadLocked(payload)
+	}
+	return gate(func() error {
+		return c.writePayloadLocked(payload)
+	})
+}
+
+func (c *Client) writePayloadLocked(payload []byte) error {
 	c.mu.Lock()
 	closed := c.closed
 	c.mu.Unlock()
@@ -262,6 +279,27 @@ func (c *Client) fail(err error) {
 
 // Call performs a request and decodes the result into out when non-nil.
 func (c *Client) Call(ctx context.Context, method string, params, out any) error {
+	return c.call(ctx, method, params, out, nil)
+}
+
+// CallLocked behaves like Call, but holds lock while consulting allowed and
+// writing the request, after the client writer lock has been acquired. When
+// allowed returns false, no frame is written and ErrCallSuppressed is returned.
+func (c *Client) CallLocked(ctx context.Context, method string, params, out any, lock sync.Locker, allowed func() bool) error {
+	if lock == nil || allowed == nil {
+		return errors.New("appserver: CallLocked requires a lock and admission check")
+	}
+	return c.call(ctx, method, params, out, func(write func() error) error {
+		lock.Lock()
+		defer lock.Unlock()
+		if !allowed() {
+			return ErrCallSuppressed
+		}
+		return write()
+	})
+}
+
+func (c *Client) call(ctx context.Context, method string, params, out any, gate func(func() error) error) error {
 	id := c.nextID.Add(1)
 	ch := make(chan envelope, 1)
 	c.mu.Lock()
@@ -277,7 +315,7 @@ func (c *Client) Call(ctx context.Context, method string, params, out any) error
 	if params != nil {
 		frame["params"] = params
 	}
-	if err := c.writeJSON(frame); err != nil {
+	if err := c.writeJSONGated(frame, gate); err != nil {
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()

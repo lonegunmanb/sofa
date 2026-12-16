@@ -8,7 +8,7 @@ import json
 import os
 import re
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -69,6 +69,10 @@ READ_ONLY_DENIED_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", 
 # from the model's context.
 ALWAYS_DENIED_TOOLS = ("ToolSearch",)
 WRITE_TOOL_NAMES = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookWrite"})
+READ_TOOL_NAMES = frozenset({"Read", "NotebookRead", "Glob", "Grep", "LS"})
+AUTO_COMPACT_WINDOW_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+CLAUDE_WINDOW_ONLY_COMPACT_RATIO = 0.95
+COMMAND_PREVIEW_MAX_CHARS = 4096
 
 # Tool-observability budgets: the host projects only SessionEvent.text into its log stream, so
 # summaries must stay readable without letting a large tool argument or result blow up the log.
@@ -96,6 +100,8 @@ class ClaudeRuntime:
     host_tool_names: dict[str, str] = field(default_factory=dict)
     permission_mode: str = PERMISSION_MODE_DEFAULT
     bridge: HostToolBridge | None = None
+    reported_window_tokens: int = 0
+    effective_auto_compact_limit: int = 0
 
 
 def select_tools(params: SessionOpenParams) -> list[str] | None:
@@ -332,6 +338,74 @@ def _transcript_cwd(transcript: Path) -> str:
     return ""
 
 
+def _positive_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if parsed > 0 else 0
+
+
+def resolve_claude_compact_limits(
+    params: SessionOpenParams,
+) -> tuple[int, int, dict[str, str]]:
+    """Resolve (reported_window, effective_auto_compact_limit, env_overrides) for Claude."""
+    options = params.harness_options or {}
+    window = _positive_int(params.context_window_tokens) or _positive_int(
+        options.get("context_window")
+    )
+    compact_limit = _positive_int(params.auto_compact_token_limit) or _positive_int(
+        options.get("auto_compact_token_limit")
+    )
+    env: dict[str, str] = {}
+    if compact_limit > 0:
+        effective_limit = compact_limit
+        env[AUTO_COMPACT_WINDOW_ENV] = str(compact_limit)
+    elif window > 0:
+        effective_limit = int(window * CLAUDE_WINDOW_ONLY_COMPACT_RATIO)
+        env[AUTO_COMPACT_WINDOW_ENV] = str(window)
+    else:
+        configured = _positive_int((params.harness_env or {}).get(AUTO_COMPACT_WINDOW_ENV))
+        effective_limit = configured
+        window = configured
+        if configured > 0:
+            env[AUTO_COMPACT_WINDOW_ENV] = str(configured)
+    reported_window = window if window > 0 else effective_limit
+    return reported_window, effective_limit, env
+
+
+def classify_claude_tool(tool_name: str, tool_input: Any) -> tuple[int, str]:
+    """Map Claude built-in tool names to host ToolCategory plus Bash command preview."""
+    if tool_name in READ_TOOL_NAMES:
+        return harness_pb2.TOOL_CATEGORY_READ, ""
+    if tool_name in WRITE_TOOL_NAMES:
+        return harness_pb2.TOOL_CATEGORY_WRITE, ""
+    if tool_name == "Bash":
+        command = ""
+        if isinstance(tool_input, dict):
+            command = str(tool_input.get("command") or "")
+        return harness_pb2.TOOL_CATEGORY_EXEC, command[:COMMAND_PREVIEW_MAX_CHARS]
+    return harness_pb2.TOOL_CATEGORY_UNSPECIFIED, ""
+
+
+def extract_single_step_context_tokens(usage: Any) -> int:
+    """Return one API step's input + cache creation + cache read tokens."""
+    if usage is None:
+        return 0
+
+    def field(name: str) -> int:
+        value = usage.get(name, 0) if isinstance(usage, Mapping) else getattr(usage, name, 0)
+        return int(value or 0)
+
+    return (
+        field("input_tokens")
+        + field("cache_creation_input_tokens")
+        + field("cache_read_input_tokens")
+    )
+
+
 def build_claude_runtime(
     params: SessionOpenParams,
     resolution: AuthResolution,
@@ -346,6 +420,8 @@ def build_claude_runtime(
 
     env = child_env_with_proxy(resolution, proxy_base_url) if resolution.proxy is not None else dict(resolution.child_env)
     env["CLAUDE_CONFIG_DIR"] = resolution.claude_config_dir
+    reported_window, effective_limit, compact_env = resolve_claude_compact_limits(params)
+    env.update(compact_env)
 
     host_tools = list(params.host_tools)
     host_tool_map = {f"{HOST_TOOL_PREFIX}{spec.name}": spec.name for spec in host_tools}
@@ -390,7 +466,12 @@ def build_claude_runtime(
     if selected is not None:
         options.tools = selected
     return ClaudeRuntime(
-        options=options, env=env, host_tool_names=host_tool_map, bridge=bridge
+        options=options,
+        env=env,
+        host_tool_names=host_tool_map,
+        bridge=bridge,
+        reported_window_tokens=reported_window,
+        effective_auto_compact_limit=effective_limit,
     )
 
 
@@ -626,6 +707,7 @@ class ClaudeAgentSession:
         self._tool_names_by_id: dict[str, str] = {}
         self._pending_tool_use_ids: list[tuple[str, str]] = []
         self._last_tool_use_id_by_name: dict[str, str] = {}
+        self._compaction_emitted = False
 
     # ---- hooks -----------------------------------------------------------
     async def _on_pre_tool_use(self, input_data: dict[str, Any], tool_use_id: str | None, _context: Any) -> dict[str, Any]:
@@ -640,11 +722,19 @@ class ClaudeAgentSession:
         if callbacks is None:
             return {}
 
-        arguments = json.dumps(input_data.get("tool_input") or {}).encode("utf-8")
-        decision = await callbacks.pre_tool_use(tool_use_id or "", restore_host_tool_name(tool_name), arguments)
+        tool_input = input_data.get("tool_input") or {}
+        tool_category, command_preview = classify_claude_tool(tool_name, tool_input)
+        arguments = json.dumps(tool_input).encode("utf-8")
+        decision = await callbacks.pre_tool_use(
+            tool_use_id or "",
+            restore_host_tool_name(tool_name),
+            arguments,
+            tool_category=tool_category,
+            command_preview=command_preview,
+        )
         if decision.allow:
             self._remember_registered_tool_call(tool_name, tool_use_id or "")
-            await self._emit_tool_start(tool_use_id or "", tool_name, input_data.get("tool_input"))
+            await self._emit_tool_start(tool_use_id or "", tool_name, tool_input)
         specific: dict[str, Any] = {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny" if not decision.allow else "allow",
@@ -665,11 +755,13 @@ class ClaudeAgentSession:
         if self._should_skip_hook(tool_name):
             return {}
         self._forget_registered_tool_call(tool_name, tool_use_id or "")
+        additional_context = await self._report_tool_use(
+            tool_name, tool_use_id, succeeded=True, error_message=""
+        )
         await self._emit_tool_complete(
             tool_use_id or "", tool_name, input_data.get("tool_response"), succeeded=True
         )
-        await self._report_tool_use(tool_name, tool_use_id, succeeded=True, error_message="")
-        return {}
+        return _post_tool_context_hook(self._scrubber.scrub(additional_context))
 
     async def _on_post_tool_use_failure(self, input_data: dict[str, Any], tool_use_id: str | None, _context: Any) -> dict[str, Any]:
         tool_name = str(input_data.get("tool_name") or "")
@@ -677,11 +769,35 @@ class ClaudeAgentSession:
             return {}
         self._forget_registered_tool_call(tool_name, tool_use_id or "")
         error = str(input_data.get("error") or input_data.get("tool_response") or "tool failed")
+        additional_context = await self._report_tool_use(
+            tool_name, tool_use_id, succeeded=False, error_message=error
+        )
         await self._emit_tool_complete(
             tool_use_id or "", tool_name, None, succeeded=False, error_message=error
         )
-        await self._report_tool_use(tool_name, tool_use_id, succeeded=False, error_message=error)
+        return _post_tool_context_hook(
+            self._scrubber.scrub(additional_context), hook_event_name="PostToolUseFailure"
+        )
+
+    async def _on_post_compact(
+        self, _input_data: dict[str, Any], _tool_use_id: str | None, _context: Any
+    ) -> dict[str, Any]:
+        await self._emit_compaction_completed()
         return {}
+
+    async def _emit_compaction_completed(self) -> None:
+        if self._compaction_emitted:
+            return
+        callbacks = self._callbacks
+        if callbacks is None:
+            return
+        self._compaction_emitted = True
+        await callbacks.emit_event(
+            _event(
+                harness_pb2.SESSION_EVENT_KIND_COMPACTION_COMPLETED,
+                text="claude context compaction completed",
+            )
+        )
 
     def _remember_registered_tool_call(self, tool_name: str, tool_use_id: str) -> None:
         self._registered_tool_calls.setdefault(tool_name, []).append(tool_use_id)
@@ -714,13 +830,14 @@ class ClaudeAgentSession:
 
     async def _report_tool_use(
         self, tool_name: str, tool_use_id: str | None, *, succeeded: bool, error_message: str
-    ) -> None:
+    ) -> str:
         callbacks = self._callbacks
         if callbacks is None:
-            return
-        await callbacks.post_tool_use(
+            return ""
+        result = await callbacks.post_tool_use(
             tool_use_id or "", restore_host_tool_name(tool_name), succeeded, self._scrubber.scrub(error_message)
         )
+        return str(result or "")
 
     # ---- tool observability ------------------------------------------------
     def _reset_tool_observability(self) -> None:
@@ -730,6 +847,7 @@ class ClaudeAgentSession:
         self._tool_names_by_id.clear()
         self._pending_tool_use_ids.clear()
         self._last_tool_use_id_by_name.clear()
+        self._compaction_emitted = False
 
     def _remember_pending_tool_use(self, tool_use_id: str, tool_name: str) -> None:
         if tool_use_id and tool_name:
@@ -888,6 +1006,7 @@ class ClaudeAgentSession:
             "PreToolUse": [sdk.HookMatcher(matcher=None, hooks=[self._on_pre_tool_use])],
             "PostToolUse": [sdk.HookMatcher(matcher=None, hooks=[self._on_post_tool_use])],
             "PostToolUseFailure": [sdk.HookMatcher(matcher=None, hooks=[self._on_post_tool_use_failure])],
+            "PostCompact": [sdk.HookMatcher(matcher=None, hooks=[self._on_post_compact])],
         }
         options.hooks = hooks
         options.can_use_tool = self._allow_after_pre_hook
@@ -955,6 +1074,8 @@ class ClaudeAgentSession:
                         )
                 if getattr(message, "usage", None):
                     usage = message.usage
+                if getattr(message, "parent_tool_use_id", None) is None:
+                    await self._maybe_emit_context_pressure(message, message_id, callbacks)
             elif _is_sdk_instance(message, sdk, "UserMessage"):
                 await self._consume_user_message(message)
             elif isinstance(message, sdk.ResultMessage):
@@ -962,12 +1083,37 @@ class ClaudeAgentSession:
                     usage = message.usage
                 if getattr(message, "result", None):
                     text_parts = [message.result]
-            elif name == "SystemMessage":
-                pass
+            elif _is_sdk_instance(message, sdk, "SystemMessage") or name == "SystemMessage":
+                if getattr(message, "subtype", "") == "compact_boundary":
+                    await self._emit_compaction_completed()
         if usage is not None:
             await callbacks.emit_event(_usage_event(self._scrubber, usage))
         final = self._scrubber.scrub("".join(text_parts))
         return TurnOutcome(assistant_message_id=message_id, final_content=final)
+
+    async def _maybe_emit_context_pressure(
+        self, message: Any, message_id: str, callbacks: TurnCallbacks
+    ) -> None:
+        current = extract_single_step_context_tokens(getattr(message, "usage", None))
+        if current <= 0:
+            return
+        effective = self.runtime.effective_auto_compact_limit
+        known = effective > 0
+        pressure = harness_pb2.ContextPressure(
+            known=known,
+            current_context_tokens=current,
+            reported_window_tokens=self.runtime.reported_window_tokens,
+            effective_auto_compact_limit=effective,
+            fill_ratio=(current / effective) if known else 0.0,
+        )
+        await callbacks.emit_event(
+            _event(
+                harness_pb2.SESSION_EVENT_KIND_CONTEXT_PRESSURE,
+                message_id=message_id,
+                text="claude context pressure",
+                context_pressure=pressure,
+            )
+        )
 
     async def _consume_user_message(self, message: Any) -> None:
         sdk = _load_sdk()
@@ -1064,13 +1210,36 @@ def _deny_hook(tool_name: str, reason: str) -> dict[str, Any]:
     }
 
 
-def _event(kind: int, *, message_id: str = "", text: str = "") -> harness_pb2.SessionEvent:
-    return harness_pb2.SessionEvent(
+def _event(
+    kind: int,
+    *,
+    message_id: str = "",
+    text: str = "",
+    context_pressure: harness_pb2.ContextPressure | None = None,
+) -> harness_pb2.SessionEvent:
+    event = harness_pb2.SessionEvent(
         event_id=f"evt-{uuid.uuid4().hex[:16]}",
         kind=kind,
         message_id=message_id,
         text=text,
     )
+    if context_pressure is not None:
+        event.context_pressure.CopyFrom(context_pressure)
+    return event
+
+
+def _post_tool_context_hook(
+    additional_context: str, *, hook_event_name: str = "PostToolUse"
+) -> dict[str, Any]:
+    text = additional_context or ""
+    if not text.strip():
+        return {}
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": hook_event_name,
+            "additionalContext": text,
+        }
+    }
 
 
 def _tool_event(

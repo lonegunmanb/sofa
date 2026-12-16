@@ -13,6 +13,7 @@ import (
 	"time"
 
 	serverproto "github.com/lonegunmanb/sofa-harness-codex/internal/serverproto"
+	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 )
 
 // Control-socket opcodes shared by the MCP stdio bridge and the hook bridge.
@@ -189,4 +190,17 @@ const hostToolPrefix = "mcp__sofa__"
 // MCP bridge. Host tools bypass PreToolUse/PostToolUse by contract.
 func isHostTool(toolName string) bool {
 	return strings.HasPrefix(toolName, hostToolPrefix)
+}
+
+func toolCategoryFromControl(raw string) harnessv1.ToolCategory {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case serverproto.ToolCategoryRead:
+		return harnessv1.ToolCategory_TOOL_CATEGORY_READ
+	case serverproto.ToolCategoryWrite:
+		return harnessv1.ToolCategory_TOOL_CATEGORY_WRITE
+	case serverproto.ToolCategoryExec:
+		return harnessv1.ToolCategory_TOOL_CATEGORY_EXEC
+	default:
+		return harnessv1.ToolCategory_TOOL_CATEGORY_UNSPECIFIED
+	}
 }

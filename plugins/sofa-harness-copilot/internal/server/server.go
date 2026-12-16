@@ -125,10 +125,20 @@ type managedSession struct {
 	sdk           sdkSession
 	resumeCfg     *sdk.ResumeSessionConfig
 	hostToolNames map[string]struct{}
+	telemetry     *copilotTelemetry
 
 	turnMu   sync.Mutex
 	activeMu sync.RWMutex
 	active   *activeTurn
+	// eventMu serializes SDK event routing with turn activation and completion so a pending
+	// compaction notice is always sent before callbacks can observe or forward to the next turn.
+	eventMu sync.Mutex
+
+	interTurnEventHook func()
+
+	listenerMu      sync.Mutex
+	listenerSession sdkSession
+	listenerUnsub   func()
 }
 
 func (m *managedSession) currentSDK() sdkSession {
@@ -138,9 +148,42 @@ func (m *managedSession) currentSDK() sdkSession {
 }
 
 func (m *managedSession) replaceSDK(next sdkSession) {
+	m.detachSDKListener()
 	m.sdkMu.Lock()
 	m.sdk = next
 	m.sdkMu.Unlock()
+	if next != nil {
+		m.attachSDKListener(next)
+	}
+}
+
+func (m *managedSession) attachSDKListener(sdkSess sdkSession) {
+	if sdkSess == nil {
+		return
+	}
+	m.listenerMu.Lock()
+	defer m.listenerMu.Unlock()
+	if m.listenerSession == sdkSess && m.listenerUnsub != nil {
+		return
+	}
+	if m.listenerUnsub != nil {
+		m.listenerUnsub()
+		m.listenerUnsub = nil
+	}
+	m.listenerSession = sdkSess
+	m.listenerUnsub = sdkSess.On(func(ev sdk.SessionEvent) {
+		m.handleSDKEvent(ev)
+	})
+}
+
+func (m *managedSession) detachSDKListener() {
+	m.listenerMu.Lock()
+	defer m.listenerMu.Unlock()
+	if m.listenerUnsub != nil {
+		m.listenerUnsub()
+		m.listenerUnsub = nil
+	}
+	m.listenerSession = nil
 }
 
 func (m *managedSession) currentClient() sdkClient {
@@ -168,6 +211,8 @@ func (m *managedSession) setActiveTurn(t *activeTurn) {
 }
 
 func (m *managedSession) clearActiveTurn(t *activeTurn) {
+	m.eventMu.Lock()
+	defer m.eventMu.Unlock()
 	m.activeMu.Lock()
 	if m.active == t {
 		m.active = nil
@@ -175,13 +220,30 @@ func (m *managedSession) clearActiveTurn(t *activeTurn) {
 	m.activeMu.Unlock()
 }
 
+func (m *managedSession) activateTurn(turn *activeTurn) error {
+	m.eventMu.Lock()
+	defer m.eventMu.Unlock()
+	if m.telemetry.consumePendingCompaction() {
+		if err := turn.sendFrame(&harnessv1.PluginTurnFrame{
+			Payload: &harnessv1.PluginTurnFrame_Event{Event: pendingCompactionSessionEvent()},
+		}); err != nil {
+			m.telemetry.markPendingCompaction()
+			return err
+		}
+	}
+	m.setActiveTurn(turn)
+	return nil
+}
+
 type activeTurn struct {
 	turnID string
 	ctx    context.Context
 	cancel context.CancelFunc
 	stream harnessv1.AgentHarness_RunTurnServer
+	state  *turnStreamState
 
-	sendMu sync.Mutex
+	sendMu    sync.Mutex
+	completed bool
 
 	pendingMu          sync.Mutex
 	pendingHooks       map[string]chan *harnessv1.HostTurnFrame
@@ -207,6 +269,22 @@ func newActiveTurn(ctx context.Context, turnID string, stream harnessv1.AgentHar
 func (t *activeTurn) sendFrame(frame *harnessv1.PluginTurnFrame) error {
 	t.sendMu.Lock()
 	defer t.sendMu.Unlock()
+	return t.stream.Send(frame)
+}
+
+func (t *activeTurn) sendEventFrame(frame *harnessv1.PluginTurnFrame) (bool, error) {
+	t.sendMu.Lock()
+	defer t.sendMu.Unlock()
+	if t.completed {
+		return false, nil
+	}
+	return true, t.stream.Send(frame)
+}
+
+func (t *activeTurn) finishWithFrame(frame *harnessv1.PluginTurnFrame) error {
+	t.sendMu.Lock()
+	defer t.sendMu.Unlock()
+	t.completed = true
 	return t.stream.Send(frame)
 }
 
@@ -311,15 +389,17 @@ func (t *activeTurn) dequeueHookToolCall(toolName string) string {
 // GetCapabilities returns Copilot harness metadata and supported feature matrix.
 func (s *Server) GetCapabilities(_ context.Context, _ *harnessv1.GetCapabilitiesRequest) (*harnessv1.GetCapabilitiesResponse, error) {
 	return &harnessv1.GetCapabilitiesResponse{
-		HarnessName:            "copilot",
-		HarnessVersion:         s.version,
-		ProtocolVersion:        1,
-		SupportedProviderTypes: []string{"openai", "azure", "anthropic"},
-		SupportsSessionResume:  true,
-		SupportsMcpServers:     true,
-		SupportsMcpResources:   true,
-		SupportsSkills:         true,
-		SupportsSessionFork:    false,
+		HarnessName:             "copilot",
+		HarnessVersion:          s.version,
+		ProtocolVersion:         1,
+		SupportedProviderTypes:  []string{"openai", "azure", "anthropic"},
+		SupportsSessionResume:   true,
+		SupportsMcpServers:      true,
+		SupportsMcpResources:    true,
+		SupportsSkills:          true,
+		SupportsSessionFork:     false,
+		DenyFeedbackMode:        harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE,
+		SupportsPostToolContext: true,
 	}, nil
 }
 
@@ -414,6 +494,7 @@ func newManagedCopilotSession(req *harnessv1.OpenSessionRequest, client sdkClien
 		cliPath:       cliPath,
 		childEnv:      slices.Clone(childEnv),
 		hostToolNames: hostToolNames,
+		telemetry:     newCopilotTelemetry(req.GetContextWindowTokens(), req.GetAutoCompactTokenLimit()),
 	}
 	sdkTools, err := buildHostSDKTools(req.GetHostTools(), managed)
 	if err != nil {
@@ -474,7 +555,7 @@ func (s *Server) startCopilotSession(ctx context.Context, req *harnessv1.OpenSes
 			_ = managed.client.Stop()
 			return &harnessv1.OpenSessionResponse{Error: classifyError(resumeErr)}, nil
 		}
-		managed.sdk = sess
+		managed.replaceSDK(sess)
 		s.storeSession(managed)
 		return &harnessv1.OpenSessionResponse{
 			SessionId: req.GetResumeSessionId(),
@@ -487,7 +568,7 @@ func (s *Server) startCopilotSession(ctx context.Context, req *harnessv1.OpenSes
 		_ = managed.client.Stop()
 		return &harnessv1.OpenSessionResponse{Error: classifyError(createErr)}, nil
 	}
-	managed.sdk = sess
+	managed.replaceSDK(sess)
 	s.storeSession(managed)
 	return &harnessv1.OpenSessionResponse{
 		SessionId: managed.id,
@@ -557,32 +638,29 @@ func (s *Server) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) error {
 	}
 
 	turn := newActiveTurn(stream.Context(), startReq.GetTurnId(), stream)
-	managed.setActiveTurn(turn)
+	turn.state = &turnStreamState{telemetry: managed.telemetry}
 	defer func() {
 		turn.cancel()
 		managed.clearActiveTurn(turn)
 	}()
+	if err := managed.activateTurn(turn); err != nil {
+		return err
+	}
 
 	// Background stream reader routes hook decisions/acks and host tool responses
 	// concurrently while SendAndWait drives the turn.
 	go readTurnFrames(stream, turn)
 
-	var state turnStreamState
-	unsubscribe := sdkSess.On(func(ev sdk.SessionEvent) {
-		state.forward(ev, turn)
-	})
-
 	waitCtx, cancelWait := ensureTurnDeadline(turn.ctx)
 	finalEv, sendErr := sdkSess.SendAndWait(waitCtx, sdk.MessageOptions{Prompt: startReq.GetPrompt()})
 	cancelWait()
-	unsubscribe()
 
 	if sendErr != nil {
-		return turn.sendFrame(turnErrorFrame(startReq.GetTurnId(), state.classifyTurnError(sendErr)))
+		return turn.finishWithFrame(turnErrorFrame(startReq.GetTurnId(), turn.state.classifyTurnError(sendErr)))
 	}
 
-	msgID, content := state.finalMessage(finalEv)
-	return turn.sendFrame(turnSuccessFrame(startReq.GetTurnId(), msgID, content))
+	msgID, content := turn.state.finalMessage(finalEv)
+	return turn.finishWithFrame(turnSuccessFrame(startReq.GetTurnId(), msgID, content))
 }
 
 func readStartTurnRequest(stream harnessv1.AgentHarness_RunTurnServer) (*harnessv1.StartTurnRequest, error) {
@@ -646,6 +724,7 @@ func turnSuccessFrame(turnID, messageID, content string) *harnessv1.PluginTurnFr
 
 type turnStreamState struct {
 	mu               sync.Mutex
+	telemetry        *copilotTelemetry
 	lastMessageID    string
 	lastContent      string
 	lastSessionError *sdk.SessionErrorData
@@ -674,14 +753,24 @@ func (st *turnStreamState) observe(ev sdk.SessionEvent) {
 
 func (st *turnStreamState) forward(ev sdk.SessionEvent, turn *activeTurn) {
 	st.observe(ev)
-	protoEv := toProtoSessionEvent(ev, turn)
-	if protoEv == nil {
-		return
-	}
-	if sendErr := turn.sendFrame(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_Event{Event: protoEv},
-	}); sendErr != nil {
-		turn.cancel()
+	for _, protoEv := range toProtoSessionEvents(ev, turn, st.telemetry) {
+		isCompaction := protoEv.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED
+		sent, sendErr := turn.sendEventFrame(&harnessv1.PluginTurnFrame{
+			Payload: &harnessv1.PluginTurnFrame_Event{Event: protoEv},
+		})
+		if !sent {
+			if isCompaction {
+				st.telemetry.markPendingCompaction()
+			}
+			continue
+		}
+		if sendErr != nil {
+			if isCompaction {
+				st.telemetry.markPendingCompaction()
+			}
+			turn.cancel()
+			return
+		}
 	}
 }
 
@@ -772,6 +861,7 @@ func (s *Server) ResumeSession(ctx context.Context, req *harnessv1.ResumeSession
 	}
 
 	if cur := managed.currentSDK(); cur != nil {
+		managed.detachSDKListener()
 		if err := boundedSDKCall("disconnect", s.sdkStopTimeout(), cur.Disconnect); err != nil {
 			log.Printf("copilot harness: warning: disconnect of session %q during resume failed (ignored): %v", managed.id, err)
 		}
@@ -898,6 +988,7 @@ func cleanupManagedSession(managed *managedSession, timeout time.Duration) error
 	if turn := managed.currentTurn(); turn != nil {
 		turn.cancel()
 	}
+	managed.detachSDKListener()
 	if timeout <= 0 {
 		timeout = defaultSDKStopTimeout
 	}
@@ -1451,13 +1542,16 @@ func marshalHookArgs(toolName string, args any) ([]byte, error) {
 }
 
 func sendPreToolUseRequest(turn *activeTurn, hookCallID, toolCallID, toolName string, argsBytes []byte) error {
+	category, commandPreview := classifyCopilotTool(toolName, argsBytes)
 	return turn.sendFrame(&harnessv1.PluginTurnFrame{
 		Payload: &harnessv1.PluginTurnFrame_PreToolUse{
 			PreToolUse: &harnessv1.PreToolUseRequest{
-				HookCallId:    hookCallID,
-				ToolCallId:    toolCallID,
-				ToolName:      toolName,
-				ArgumentsJson: argsBytes,
+				HookCallId:     hookCallID,
+				ToolCallId:     toolCallID,
+				ToolName:       toolName,
+				ArgumentsJson:  argsBytes,
+				ToolCategory:   category,
+				CommandPreview: commandPreview,
 			},
 		},
 	})
@@ -1473,7 +1567,7 @@ func awaitPreToolUseDecision(turn *activeTurn, respCh chan *harnessv1.HostTurnFr
 		if !dec.GetAllow() {
 			return &sdk.PreToolUseHookOutput{
 				PermissionDecision:       "deny",
-				PermissionDecisionReason: dec.GetDenyReason(),
+				PermissionDecisionReason: denyReasonWithContext(dec),
 			}, nil
 		}
 		turn.enqueueHookToolCall(toolName, toolCallID)
@@ -1494,30 +1588,44 @@ func awaitPreToolUseDecision(turn *activeTurn, respCh chan *harnessv1.HostTurnFr
 	}
 }
 
+func denyReasonWithContext(dec *harnessv1.PreToolUseDecision) string {
+	reason := dec.GetDenyReason()
+	additional := dec.GetAdditionalContext()
+	if additional == "" || strings.Contains(reason, additional) {
+		return reason
+	}
+	if reason == "" {
+		return additional
+	}
+	return reason + "\n\n" + additional
+}
+
 func (m *managedSession) handlePostToolUse(input sdk.PostToolUseHookInput) (*sdk.PostToolUseHookOutput, error) {
 	if _, isHost := m.hostToolNames[input.ToolName]; isHost {
 		return &sdk.PostToolUseHookOutput{}, nil
 	}
-	if err := m.sendPostToolUse(input.ToolName, true, ""); err != nil {
+	additionalContext, err := m.sendPostToolUse(input.ToolName, true, "")
+	if err != nil {
 		return nil, err
 	}
-	return &sdk.PostToolUseHookOutput{}, nil
+	return &sdk.PostToolUseHookOutput{AdditionalContext: additionalContext}, nil
 }
 
 func (m *managedSession) handlePostToolUseFailure(input sdk.PostToolUseFailureHookInput) (*sdk.PostToolUseFailureHookOutput, error) {
 	if _, isHost := m.hostToolNames[input.ToolName]; isHost {
 		return &sdk.PostToolUseFailureHookOutput{}, nil
 	}
-	if err := m.sendPostToolUse(input.ToolName, false, input.Error); err != nil {
+	additionalContext, err := m.sendPostToolUse(input.ToolName, false, input.Error)
+	if err != nil {
 		return nil, err
 	}
-	return &sdk.PostToolUseFailureHookOutput{}, nil
+	return &sdk.PostToolUseFailureHookOutput{AdditionalContext: additionalContext}, nil
 }
 
-func (m *managedSession) sendPostToolUse(toolName string, succeeded bool, errorMsg string) error {
+func (m *managedSession) sendPostToolUse(toolName string, succeeded bool, errorMsg string) (string, error) {
 	turn := m.currentTurn()
 	if turn == nil {
-		return nil
+		return "", nil
 	}
 	hookCallID := "post-" + uuid.NewString()
 	toolCallID := turn.dequeueHookToolCall(toolName)
@@ -1535,17 +1643,18 @@ func (m *managedSession) sendPostToolUse(toolName string, succeeded bool, errorM
 			},
 		},
 	}); err != nil {
-		return err
+		return "", err
 	}
 
 	select {
 	case frame := <-respCh:
-		if frame.GetPostToolUseAck() == nil {
-			return errors.New("expected PostToolUseAck frame")
+		ack := frame.GetPostToolUseAck()
+		if ack == nil {
+			return "", errors.New("expected PostToolUseAck frame")
 		}
-		return nil
+		return ack.GetAdditionalContext(), nil
 	case <-turn.ctx.Done():
-		return turn.ctx.Err()
+		return "", turn.ctx.Err()
 	}
 }
 
@@ -1624,7 +1733,7 @@ func cloneMCPServers(src map[string]sdk.MCPServerConfig) map[string]sdk.MCPServe
 	return out
 }
 
-func toProtoSessionEvent(ev sdk.SessionEvent, turn *activeTurn) *harnessv1.SessionEvent {
+func toProtoSessionEvents(ev sdk.SessionEvent, turn *activeTurn, tel *copilotTelemetry) []*harnessv1.SessionEvent {
 	if ev.Data == nil {
 		return nil
 	}
@@ -1636,10 +1745,7 @@ func toProtoSessionEvent(ev sdk.SessionEvent, turn *activeTurn) *harnessv1.Sessi
 	if raw, err := json.Marshal(ev); err == nil {
 		out.RawSdkEventJson = raw
 	}
-	if !fillProtoSessionEvent(out, ev.Data, turn) {
-		return nil
-	}
-	return out
+	return fillProtoSessionEvent(out, ev, turn, tel)
 }
 
 func sessionEventTimestamp(ev sdk.SessionEvent) int64 {
@@ -1650,8 +1756,24 @@ func sessionEventTimestamp(ev sdk.SessionEvent) int64 {
 	return ts
 }
 
-func fillProtoSessionEvent(out *harnessv1.SessionEvent, data sdk.SessionEventData, turn *activeTurn) bool {
-	switch d := data.(type) {
+func fillProtoSessionEvent(out *harnessv1.SessionEvent, ev sdk.SessionEvent, turn *activeTurn, tel *copilotTelemetry) []*harnessv1.SessionEvent {
+	isSubagent := tel.observeEvent(ev, out.GetRawSdkEventJson())
+	if fillCoreSessionEvent(out, ev, turn) {
+		if pressure := tel.assistantUsageContextPressure(ev, isSubagent); pressure != nil {
+			return []*harnessv1.SessionEvent{out, derivedContextPressureEvent(out, pressure)}
+		}
+		return []*harnessv1.SessionEvent{out}
+	}
+	if pressure := tel.sessionUsageContextPressure(ev, isSubagent); pressure != nil {
+		out.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE
+		out.ContextPressure = pressure
+		return []*harnessv1.SessionEvent{out}
+	}
+	return nil
+}
+
+func fillCoreSessionEvent(out *harnessv1.SessionEvent, ev sdk.SessionEvent, turn *activeTurn) bool {
+	switch d := ev.Data.(type) {
 	case *sdk.AssistantMessageDeltaData:
 		fillAssistantText(out, harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA, d.MessageID, d.DeltaContent)
 	case *sdk.AssistantMessageData:
@@ -1685,6 +1807,11 @@ func fillProtoSessionEvent(out *harnessv1.SessionEvent, data sdk.SessionEventDat
 		out.Text = d.Message
 	case *sdk.SessionIdleData:
 		out.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_IDLE
+	case *sdk.SessionCompactionCompleteData:
+		if isExplicitSubagentEvent(ev) {
+			return false
+		}
+		out.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED
 	default:
 		return false
 	}
