@@ -17,6 +17,15 @@ type PreToolUseHook func(ctx context.Context, input PreToolUseInput) (PreToolUse
 // PostToolUseHook observes non-host tool completion or failure for quota rollback and progress tracking.
 type PostToolUseHook func(ctx context.Context, input PostToolUseInput) error
 
+// PostToolUseOutput carries optional context appended by the host after a non-host tool completes.
+type PostToolUseOutput struct {
+	AdditionalContext string
+}
+
+// PostToolUseContextHook extends PostToolUseHook with trailing additional-context injection.
+// When SessionConfig.PostToolUseContextHook is non-nil, it takes precedence over PostToolUseHook.
+type PostToolUseContextHook func(ctx context.Context, input PostToolUseInput) (PostToolUseOutput, error)
+
 // Session represents an open AgentHarness conversation session.
 type Session interface {
 	ID() string
@@ -33,6 +42,30 @@ type Opener interface {
 	Open(ctx context.Context, cfg SessionConfig) (Session, error)
 }
 
+// DenyFeedbackMode reports whether PreToolUse deny_reason reaches the active LLM turn inline.
+type DenyFeedbackMode int
+
+const (
+	DenyFeedbackUnspecified DenyFeedbackMode = iota // Treated as Inline on the host for backward compatibility
+	DenyFeedbackInline
+	DenyFeedbackBlind
+)
+
+// EffectiveInline reports whether the harness delivers PreToolUse deny_reason inline in the active turn.
+func (m DenyFeedbackMode) EffectiveInline() bool {
+	return m != DenyFeedbackBlind
+}
+
+// ToolCategory classifies a non-host tool invocation at the PreToolUse boundary.
+type ToolCategory int
+
+const (
+	ToolCategoryUnspecified ToolCategory = iota
+	ToolCategoryRead
+	ToolCategoryWrite
+	ToolCategoryExec
+)
+
 // Capabilities describes the feature matrix reported by a harness plugin.
 type Capabilities struct {
 	HarnessName            string
@@ -46,6 +79,10 @@ type Capabilities struct {
 	// SupportsSessionFork reports native session fork capability. False means OpenSession must
 	// reject a non-empty ForkFromSessionID instead of degrading to transcript replay.
 	SupportsSessionFork bool
+	DenyFeedbackMode    DenyFeedbackMode
+	// SupportsPostToolContext reports whether PostToolUseAck.AdditionalContext can be appended
+	// synchronously to the model-visible tool result.
+	SupportsPostToolContext bool
 }
 
 // SessionConfig configures an OpenSession call with materialized credentials and host hooks.
@@ -62,22 +99,25 @@ type SessionConfig struct {
 	WorkingDirectory      string
 	SessionStoreDirectory string
 	PermissionMode        string
+	ContextWindowTokens   int64
+	AutoCompactTokenLimit int64
 	Provider              *ProviderConfig
 	HarnessEnv            map[string]string
 	// LLMProxy, when non-nil, rewrites the provider and HarnessEnv so the plugin
 	// talks only to the host UDS gateway with the ephemeral virtual token.
-	LLMProxy           *LLMProxyEndpoint
-	HarnessOptionsJSON []byte
-	HostTools          []HostToolSpec
-	AvailableTools     ToolFilter
-	ExcludedTools      ToolFilter
-	SkillDirectories   []string
-	Skills             []string
-	DisabledSkills     []string
-	MCPServers         []MCPServerConfig
-	PreToolUseHook     PreToolUseHook
-	PostToolUseHook    PostToolUseHook
-	ToolHandlers       map[string]ToolHandler
+	LLMProxy               *LLMProxyEndpoint
+	HarnessOptionsJSON     []byte
+	HostTools              []HostToolSpec
+	AvailableTools         ToolFilter
+	ExcludedTools          ToolFilter
+	SkillDirectories       []string
+	Skills                 []string
+	DisabledSkills         []string
+	MCPServers             []MCPServerConfig
+	PreToolUseHook         PreToolUseHook
+	PostToolUseHook        PostToolUseHook
+	PostToolUseContextHook PostToolUseContextHook
+	ToolHandlers           map[string]ToolHandler
 }
 
 // ProviderConfig carries orthogonal model provider settings and materialized auth secrets.
@@ -154,10 +194,12 @@ type ToolOutput struct {
 
 // PreToolUseInput carries a non-host tool pre-execution hook request.
 type PreToolUseInput struct {
-	HookCallID    string
-	ToolCallID    string
-	ToolName      string
-	ArgumentsJSON []byte
+	HookCallID     string
+	ToolCallID     string
+	ToolName       string
+	ArgumentsJSON  []byte
+	Category       ToolCategory
+	CommandPreview string
 }
 
 // PreToolUseOutput carries the host gate decision for a non-host tool call.
@@ -170,11 +212,14 @@ type PreToolUseOutput struct {
 
 // PostToolUseInput carries a non-host tool completion/failure notification.
 type PostToolUseInput struct {
-	HookCallID   string
-	ToolCallID   string
-	ToolName     string
-	Succeeded    bool
-	ErrorMessage string
+	HookCallID     string
+	ToolCallID     string
+	ToolName       string
+	Succeeded      bool
+	ErrorMessage   string
+	CommandPreview string
+	ExitCode       int32
+	HasExitCode    bool
 }
 
 // EventKind identifies streaming session event types emitted during RunTurn.
@@ -202,6 +247,8 @@ const (
 	EventGatekeeperResult
 	EventHumanInterjection
 	EventBoardMessage
+	EventContextPressure
+	EventCompactionCompleted
 )
 
 // TokenUsage reports model token accounting metrics.
@@ -213,6 +260,15 @@ type TokenUsage struct {
 	ReasoningTokens  int64  `json:"reasoning_tokens,omitempty"`
 	CacheReadTokens  int64  `json:"cache_read_tokens,omitempty"`
 	CacheWriteTokens int64  `json:"cache_write_tokens,omitempty"`
+}
+
+// ContextPressure reports normalized single-request context window pressure from a harness plugin.
+type ContextPressure struct {
+	Known                     bool    `json:"known"`
+	CurrentContextTokens      int64   `json:"current_context_tokens"`
+	ReportedWindowTokens      int64   `json:"reported_window_tokens"`
+	EffectiveAutoCompactLimit int64   `json:"effective_auto_compact_limit"`
+	FillRatio                 float64 `json:"fill_ratio"`
 }
 
 // Event represents a single streaming event from a RunTurn execution.
@@ -230,6 +286,7 @@ type Event struct {
 	ErrorMessage      string
 	Usage             *TokenUsage
 	RawSDKEventJSON   []byte
+	ContextPressure   *ContextPressure
 
 	// Host-only session attribution. These fields never cross the gRPC harness plugin boundary:
 	// events are converted host-side and forwarded to the daemon log pipeline. Zero values keep

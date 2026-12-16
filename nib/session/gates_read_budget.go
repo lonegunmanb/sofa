@@ -1,0 +1,705 @@
+package session
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/lonegunmanb/sofa/nib/harness/runtime"
+)
+
+type inFlightReadRecord struct {
+	canonicalReadKey string
+	commandPreview   string
+}
+
+const eventFallbackHookPrefix = "event-"
+
+// provisionalVerifierRefill captures the minimal state needed to reverse a
+// verifier refill awarded by an event fallback if the definitive PostToolUse
+// later reports failure.
+type provisionalVerifierRefill struct {
+	digest             string
+	tokensAdded        int
+	probationBefore    int
+	verifierUsedBefore string
+	reconciled         bool
+}
+
+// sampledWorkspaceSnapshot pairs a probe result with the ordering slot assigned
+// before sampling so an older probe can never overwrite a newer digest.
+type sampledWorkspaceSnapshot struct {
+	snapshot WorkspaceSnapshot
+	seq      uint64
+}
+
+// pendingPostCompletion correlates an event-first settlement with the
+// definitive PostToolUse report for the same non-host tool call.
+type pendingPostCompletion struct {
+	keys          []string
+	advisory      string
+	stallAdvisory string
+	verifier      *provisionalVerifierRefill
+	seq           uint64
+}
+
+// SeedWorkspaceBaseline samples the initial workspace fingerprint and seeds the read-only
+// bucket and duplicate-read lock with that baseline. It must run before the first tool call.
+func (g *GateController) SeedWorkspaceBaseline(ctx context.Context) {
+	sampled := g.sampleWorkspaceSnapshot(ctx)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	digest, obsolete := g.resolveWorkspaceSnapshotLocked(sampled)
+	if obsolete || digest == "" {
+		return
+	}
+	if g.readBucket != nil {
+		g.readBucket.SeedInitialDigest(digest)
+	}
+	if g.readDedup != nil {
+		g.readDedup.OnDigestChanged(digest)
+	}
+}
+
+func (g *GateController) sampleWorkspaceSnapshot(ctx context.Context) sampledWorkspaceSnapshot {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	g.mu.Lock()
+	probe := g.workspaceProbe
+	if probe == nil {
+		g.mu.Unlock()
+		return sampledWorkspaceSnapshot{}
+	}
+	g.nextWorkspaceProbeSeq++
+	seq := g.nextWorkspaceProbeSeq
+	g.mu.Unlock()
+	snap, err := probe.Snapshot(ctx, WorkspaceProbeRequest{})
+	if err != nil {
+		g.emitEvents([]runtime.Event{{
+			Kind:         runtime.EventSessionWarning,
+			Text:         fmt.Sprintf("workspace probe failed; continuing without physical fingerprint: %v", err),
+			ErrorMessage: err.Error(),
+		}})
+		return sampledWorkspaceSnapshot{seq: seq}
+	}
+	return sampledWorkspaceSnapshot{snapshot: snap, seq: seq}
+}
+
+// resolveWorkspaceSnapshotLocked accepts a newer probe and identifies an older probe from a
+// different snapshot. Missing probes return an empty digest so callers still charge the current
+// snapshot, while older probes matching the current digest remain valid concurrent completions.
+func (g *GateController) resolveWorkspaceSnapshotLocked(sampled sampledWorkspaceSnapshot) (digest string, obsolete bool) {
+	if sampled.seq == 0 || sampled.snapshot.Digest == "" {
+		return "", false
+	}
+	if sampled.seq > g.lastWorkspaceProbeSeq {
+		g.lastWorkspaceProbeSeq = sampled.seq
+		g.lastWorkspaceDigest = sampled.snapshot.Digest
+		return sampled.snapshot.Digest, false
+	}
+	if sampled.snapshot.Digest != g.lastWorkspaceDigest {
+		return "", true
+	}
+	return sampled.snapshot.Digest, false
+}
+
+func (g *GateController) preToolReadGuardLocked(
+	input runtime.PreToolUseInput,
+	additionalCtx string,
+) *runtime.PreToolUseOutput {
+	if isExemptProtocolTool(input.ToolName) {
+		return nil
+	}
+	readKey, isPureRead := BuildCanonicalReadKey(
+		input.Category,
+		input.ToolName,
+		input.ArgumentsJSON,
+		input.CommandPreview,
+	)
+	if isPureRead && g.readDedup != nil {
+		if allow, reason := g.readDedup.CheckBefore(readKey); !allow {
+			return g.preToolReadDenyLocked(reason, additionalCtx)
+		}
+	}
+	if g.readBucket != nil {
+		if allow, reason, _ := g.readBucket.Admit(
+			input.Category,
+			input.ToolName,
+			input.CommandPreview,
+		); !allow {
+			return g.preToolReadDenyLocked(reason, additionalCtx)
+		}
+	}
+	return nil
+}
+
+func (g *GateController) preToolReadDenyLocked(reason, additionalCtx string) *runtime.PreToolUseOutput {
+	out := runtime.PreToolUseOutput{
+		Allow:             false,
+		DenyReason:        g.attachPendingAdvisoryOnDenyLocked(reason),
+		AdditionalContext: additionalCtx,
+	}
+	return &out
+}
+
+func (g *GateController) preToolNegotiationDenial() runtime.PreToolUseOutput {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return runtime.PreToolUseOutput{
+		Allow:      false,
+		DenyReason: g.attachPendingAdvisoryOnDenyLocked(NegotiationToolLockDenialReason),
+	}
+}
+
+func (g *GateController) rememberReadMetaLocked(input runtime.PreToolUseInput) {
+	readKey, _ := BuildCanonicalReadKey(
+		input.Category,
+		input.ToolName,
+		input.ArgumentsJSON,
+		input.CommandPreview,
+	)
+	record := inFlightReadRecord{
+		canonicalReadKey: readKey,
+		commandPreview:   input.CommandPreview,
+	}
+	key := correlationKey(input.ToolCallID)
+	if key == "" {
+		if g.anonReadMeta == nil {
+			g.anonReadMeta = make(map[string][]inFlightReadRecord)
+		}
+		g.anonReadMeta[input.ToolName] = append(g.anonReadMeta[input.ToolName], record)
+		return
+	}
+	if g.inFlightReadMeta == nil {
+		g.inFlightReadMeta = make(map[string]inFlightReadRecord)
+	}
+	g.inFlightReadMeta[key] = record
+	delete(g.settledReadCalls, key)
+}
+
+func (g *GateController) takeNamedReadMetaLocked(key string) inFlightReadRecord {
+	rec := g.inFlightReadMeta[key]
+	delete(g.inFlightReadMeta, key)
+	return rec
+}
+
+func (g *GateController) popAnonymousReadMetaLocked(toolName, preview string) inFlightReadRecord {
+	queue := g.anonReadMeta[toolName]
+	if len(queue) == 0 {
+		return inFlightReadRecord{commandPreview: preview}
+	}
+	index := 0
+	if strings.TrimSpace(preview) != "" {
+		for i, rec := range queue {
+			if rec.commandPreview == preview {
+				index = i
+				break
+			}
+		}
+	}
+	rec := queue[index]
+	queue = append(queue[:index], queue[index+1:]...)
+	if len(queue) == 0 {
+		delete(g.anonReadMeta, toolName)
+	} else {
+		g.anonReadMeta[toolName] = queue
+	}
+	return rec
+}
+
+// PostToolUseContext releases post-tool reservations, settles the read-only budget against a
+// fresh workspace snapshot, and delivers advisories either synchronously or through the pending
+// buffer when the harness cannot inject PostToolUse context.
+func (g *GateController) PostToolUseContext(
+	ctx context.Context,
+	input runtime.PostToolUseInput,
+) (runtime.PostToolUseOutput, error) {
+	g.TouchActivity()
+	eventFallback := isEventFallbackPostInput(input)
+	g.mu.Lock()
+	release := g.releaseNonHostCompletionLocked(input)
+	if release.settle {
+		g.markReadSettledLocked(release.keys)
+	}
+	g.mu.Unlock()
+	if !release.settle {
+		g.mu.Lock()
+		advisory := g.reconcilePostCompletionLocked(input, release.keys)
+		g.mu.Unlock()
+		return runtime.PostToolUseOutput{AdditionalContext: advisory}, nil
+	}
+
+	sampled := g.sampleWorkspaceSnapshot(ctx)
+	g.mu.Lock()
+	advisory, stallAdvisory, refill := g.settleNonHostReadBudgetLocked(
+		input,
+		release.meta,
+		sampled,
+		eventFallback,
+	)
+	supportsContext := g.supportsPostToolContext
+	if eventFallback {
+		entryAdvisory := ""
+		if supportsContext {
+			entryAdvisory = advisory
+		}
+		g.rememberPendingPostCompletionLocked(release.keys, entryAdvisory, stallAdvisory, refill)
+	}
+	if advisory != "" && !supportsContext {
+		g.queuePendingAdvisoryLocked(advisory)
+	}
+	g.mu.Unlock()
+	if advisory == "" || !supportsContext {
+		return runtime.PostToolUseOutput{}, nil
+	}
+	return runtime.PostToolUseOutput{AdditionalContext: advisory}, nil
+}
+
+func isEventFallbackPostInput(input runtime.PostToolUseInput) bool {
+	callID := strings.TrimSpace(input.ToolCallID)
+	if callID == "" {
+		return false
+	}
+	return strings.TrimSpace(input.HookCallID) == eventFallbackHookPrefix+callID
+}
+
+func (g *GateController) reconcilePostCompletionLocked(
+	input runtime.PostToolUseInput,
+	releaseKeys []string,
+) string {
+	keys := releaseKeys
+	if len(keys) == 0 {
+		if key := correlationKey(input.ToolCallID); key != "" {
+			keys = []string{key}
+		}
+	}
+	entry := g.takePendingPostCompletionLocked(keys)
+	if entry == nil {
+		return ""
+	}
+	reconciled := entry.verifier != nil && !input.Succeeded && g.readBucket != nil
+	reconcileAdvisory := ""
+	updatedStall := ""
+	if reconciled {
+		reconcileAdvisory = g.readBucket.reconcileFailedVerifierLocked(entry.verifier)
+		updatedStall = g.postCommitStallAdvisoryLocked()
+	}
+	if !g.supportsPostToolContext {
+		if reconciled {
+			g.replacePendingAdvisoryPartLocked(entry.stallAdvisory, updatedStall)
+		}
+		g.queuePendingAdvisoryLocked(reconcileAdvisory)
+		return ""
+	}
+	advisory := entry.advisory
+	if reconciled {
+		advisory = replaceAdvisoryPart(advisory, entry.stallAdvisory, updatedStall)
+	}
+	if reconcileAdvisory != "" && !strings.Contains(advisory, reconcileAdvisory) {
+		advisory = appendContext(advisory, reconcileAdvisory)
+	}
+	return advisory
+}
+
+func (g *GateController) rememberPendingPostCompletionLocked(
+	keys []string,
+	advisory string,
+	stallAdvisory string,
+	refill *provisionalVerifierRefill,
+) {
+	advisory = strings.TrimSpace(advisory)
+	stallAdvisory = strings.TrimSpace(stallAdvisory)
+	if len(keys) == 0 || (advisory == "" && refill == nil) {
+		return
+	}
+	if g.pendingPostCompletions == nil {
+		g.pendingPostCompletions = make(map[string]*pendingPostCompletion)
+	}
+	g.nextPostCompletionSeq++
+	entry := &pendingPostCompletion{
+		keys:          append([]string(nil), keys...),
+		advisory:      advisory,
+		stallAdvisory: stallAdvisory,
+		verifier:      refill,
+		seq:           g.nextPostCompletionSeq,
+	}
+	for _, key := range entry.keys {
+		if key != "" {
+			g.pendingPostCompletions[key] = entry
+		}
+	}
+}
+
+func (g *GateController) takePendingPostCompletionLocked(keys []string) *pendingPostCompletion {
+	for _, key := range keys {
+		if key == "" {
+			continue
+		}
+		if entry := g.pendingPostCompletions[key]; entry != nil {
+			g.deletePendingPostCompletionLocked(entry)
+			return entry
+		}
+	}
+	return nil
+}
+
+func (g *GateController) deletePendingPostCompletionLocked(entry *pendingPostCompletion) {
+	if entry == nil {
+		return
+	}
+	for _, key := range entry.keys {
+		if g.pendingPostCompletions[key] == entry {
+			delete(g.pendingPostCompletions, key)
+		}
+	}
+}
+
+func (g *GateController) drainPendingEventAdvisoriesLocked() {
+	if len(g.pendingPostCompletions) == 0 {
+		return
+	}
+	entries := make([]*pendingPostCompletion, 0, len(g.pendingPostCompletions))
+	seen := make(map[*pendingPostCompletion]struct{}, len(g.pendingPostCompletions))
+	for _, entry := range g.pendingPostCompletions {
+		if entry == nil || entry.advisory == "" {
+			continue
+		}
+		if _, ok := seen[entry]; ok {
+			continue
+		}
+		seen[entry] = struct{}{}
+		entries = append(entries, entry)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].seq < entries[j].seq })
+	for _, entry := range entries {
+		g.queuePendingAdvisoryLocked(entry.advisory)
+		entry.advisory = ""
+		if entry.verifier == nil {
+			g.deletePendingPostCompletionLocked(entry)
+		}
+	}
+}
+
+func (g *GateController) settleNonHostReadBudgetLocked(
+	input runtime.PostToolUseInput,
+	meta inFlightReadRecord,
+	sampled sampledWorkspaceSnapshot,
+	provisional bool,
+) (string, string, *provisionalVerifierRefill) {
+	isProtocol := isExemptProtocolTool(input.ToolName)
+	digest, obsolete := g.resolveWorkspaceSnapshotLocked(sampled)
+	if obsolete {
+		return "", "", nil
+	}
+	if digest != "" && g.readDedup != nil {
+		g.readDedup.OnDigestChanged(digest)
+	}
+	var parts []string
+	var refill *provisionalVerifierRefill
+	if g.readBucket != nil {
+		commandPreview := meta.commandPreview
+		if commandPreview == "" {
+			commandPreview = input.CommandPreview
+		}
+		var bucketAdvisory string
+		if provisional {
+			bucketAdvisory, refill = g.readBucket.settleTracked(
+				input.Succeeded,
+				digest,
+				commandPreview,
+				isProtocol,
+			)
+		} else {
+			bucketAdvisory, _ = g.readBucket.Settle(
+				input.Succeeded,
+				digest,
+				commandPreview,
+				isProtocol,
+			)
+		}
+		parts = appendAdvisory(parts, bucketAdvisory)
+	}
+	if g.readDedup != nil && meta.canonicalReadKey != "" {
+		parts = appendAdvisory(parts, g.readDedup.RecordAfter(meta.canonicalReadKey))
+	}
+	stallAdvisory := ""
+	if !isProtocol {
+		stallAdvisory = g.postCommitStallAdvisoryLocked()
+		parts = appendAdvisory(parts, stallAdvisory)
+	}
+	return strings.Join(parts, "\n"), stallAdvisory, refill
+}
+
+func (b *CappedReadOnlyBucket) settleTracked(
+	succeeded bool,
+	newDigest, commandPreview string,
+	isProtocol bool,
+) (string, *provisionalVerifierRefill) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.ensureDefaultsLocked()
+	if isProtocol || isExemptSessionRole(b.sessionRole, b.permissionMode) {
+		return "", nil
+	}
+	if b.applyDigestMutationLocked(newDigest) {
+		return "", nil
+	}
+	if refill := b.recordProvisionalVerifierRefillLocked(succeeded, commandPreview); refill != nil {
+		return "", refill
+	}
+	advisory, _ := b.settleNoProgressLocked()
+	return advisory, nil
+}
+
+func (b *CappedReadOnlyBucket) recordProvisionalVerifierRefillLocked(
+	succeeded bool,
+	commandPreview string,
+) *provisionalVerifierRefill {
+	if !succeeded || b.currentDigest == "" || b.verifierUsedAtDigest == b.currentDigest {
+		return nil
+	}
+	if ClassifyShellCommand(commandPreview) != ShellCommandVerifier {
+		return nil
+	}
+	beforeTokens := b.tokens
+	refill := &provisionalVerifierRefill{
+		digest:             b.currentDigest,
+		probationBefore:    b.probationUsed,
+		verifierUsedBefore: b.verifierUsedAtDigest,
+	}
+	if !b.applyFreshVerifierRefillLocked(succeeded, commandPreview) {
+		return nil
+	}
+	refill.tokensAdded = b.tokens - beforeTokens
+	return refill
+}
+
+func (b *CappedReadOnlyBucket) reconcileFailedVerifierLocked(refill *provisionalVerifierRefill) string {
+	if refill == nil {
+		return ""
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if refill.reconciled {
+		return ""
+	}
+	refill.reconciled = true
+	if b.currentDigest != refill.digest {
+		return ""
+	}
+	if refill.tokensAdded > 0 {
+		if b.tokens >= refill.tokensAdded {
+			b.tokens -= refill.tokensAdded
+		} else {
+			b.tokens = 0
+		}
+	}
+	if b.probationUsed == 0 {
+		b.probationUsed = refill.probationBefore
+	}
+	if b.verifierUsedAtDigest == refill.digest {
+		b.verifierUsedAtDigest = refill.verifierUsedBefore
+	}
+	advisory, _ := b.settleNoProgressLocked()
+	return advisory
+}
+
+func (g *GateController) hostToolReadGuardLocked(
+	toolName string,
+	argsJSON []byte,
+	kind HostToolKind,
+	interjectionCtx string,
+) *runtime.ToolOutput {
+	cat, ok := hostToolReadCategory(kind)
+	if !ok {
+		return nil
+	}
+	readKey, isPureRead := BuildCanonicalReadKey(cat, toolName, argsJSON, "")
+	if isPureRead && g.readDedup != nil {
+		if allow, reason := g.readDedup.CheckBefore(readKey); !allow {
+			out := gateDenyFailure(appendContext(reason, interjectionCtx))
+			return &out
+		}
+	}
+	if g.readBucket != nil {
+		if allow, reason, _ := g.readBucket.Admit(cat, toolName, ""); !allow {
+			out := gateDenyFailure(appendContext(reason, interjectionCtx))
+			return &out
+		}
+	}
+	return nil
+}
+
+func hostToolReadCategory(kind HostToolKind) (runtime.ToolCategory, bool) {
+	switch kind {
+	case HostToolReadOnly:
+		return runtime.ToolCategoryRead, true
+	case HostToolBusiness:
+		return runtime.ToolCategoryUnspecified, true
+	default:
+		return runtime.ToolCategoryUnspecified, false
+	}
+}
+
+func (g *GateController) settleHostReadBudgetLocked(
+	toolName string,
+	argsJSON []byte,
+	kind HostToolKind,
+	succeeded bool,
+	sampled sampledWorkspaceSnapshot,
+) string {
+	cat, nonProtocol := hostToolReadCategory(kind)
+	if !nonProtocol {
+		return ""
+	}
+	readKey, _ := BuildCanonicalReadKey(cat, toolName, argsJSON, "")
+	digest, obsolete := g.resolveWorkspaceSnapshotLocked(sampled)
+	if obsolete {
+		return ""
+	}
+	if digest != "" && g.readDedup != nil {
+		g.readDedup.OnDigestChanged(digest)
+	}
+	var parts []string
+	if g.readBucket != nil {
+		advisory, _ := g.readBucket.Settle(succeeded, digest, "", false)
+		parts = appendAdvisory(parts, advisory)
+	}
+	if g.readDedup != nil && readKey != "" {
+		parts = appendAdvisory(parts, g.readDedup.RecordAfter(readKey))
+	}
+	parts = appendAdvisory(parts, g.postCommitStallAdvisoryLocked())
+	return strings.Join(parts, "\n")
+}
+
+func (g *GateController) postCommitStallAdvisoryLocked() string {
+	calls := g.callsSinceLastMutationLocked()
+	soft, hard := g.resolvedPostCommitStallThresholdsLocked()
+	if calls >= hard {
+		return postCommitStallHardWarning(calls)
+	}
+	if calls >= soft {
+		return postCommitStallSoftWarning(calls)
+	}
+	return ""
+}
+
+func (g *GateController) callsSinceLastMutationLocked() int {
+	if g.readBucket == nil {
+		return 0
+	}
+	return g.readBucket.CallsSinceLastMutation()
+}
+
+func (g *GateController) queuePendingAdvisoryLocked(advisory string) {
+	advisory = strings.TrimSpace(advisory)
+	if advisory == "" {
+		return
+	}
+	if g.pendingAdvisoryContext == "" {
+		g.pendingAdvisoryContext = advisory
+		return
+	}
+	if strings.Contains(g.pendingAdvisoryContext, advisory) {
+		return
+	}
+	g.pendingAdvisoryContext = appendContext(g.pendingAdvisoryContext, advisory)
+}
+
+func (g *GateController) replacePendingAdvisoryPartLocked(oldPart, newPart string) {
+	oldPart = strings.TrimSpace(oldPart)
+	newPart = strings.TrimSpace(newPart)
+	if oldPart == newPart {
+		return
+	}
+	if oldPart != "" {
+		g.pendingAdvisoryContext = removeAdvisoryPart(g.pendingAdvisoryContext, oldPart)
+	}
+	g.queuePendingAdvisoryLocked(newPart)
+}
+
+func replaceAdvisoryPart(advisory, oldPart, newPart string) string {
+	advisory = strings.TrimSpace(advisory)
+	oldPart = strings.TrimSpace(oldPart)
+	newPart = strings.TrimSpace(newPart)
+	if oldPart != "" && strings.Contains(advisory, oldPart) {
+		return strings.TrimSpace(strings.Replace(advisory, oldPart, newPart, 1))
+	}
+	if newPart != "" && !strings.Contains(advisory, newPart) {
+		return appendContext(advisory, newPart)
+	}
+	return advisory
+}
+
+func removeAdvisoryPart(existing, target string) string {
+	existing = strings.TrimSpace(existing)
+	target = strings.TrimSpace(target)
+	if existing == "" || target == "" {
+		return existing
+	}
+	blocks := strings.Split(existing, "\n\n")
+	kept := make([]string, 0, len(blocks))
+	for _, block := range blocks {
+		block = strings.TrimSpace(block)
+		if block == target {
+			continue
+		}
+		if strings.Contains(block, target) {
+			block = strings.TrimSpace(strings.Replace(block, target, "", 1))
+			for strings.Contains(block, "\n\n") {
+				block = strings.ReplaceAll(block, "\n\n", "\n")
+			}
+		}
+		if block != "" {
+			kept = append(kept, block)
+		}
+	}
+	return strings.Join(kept, "\n\n")
+}
+
+func (g *GateController) consumePendingAdvisoryLocked() string {
+	g.drainPendingEventAdvisoriesLocked()
+	pending := g.pendingAdvisoryContext
+	g.pendingAdvisoryContext = ""
+	return pending
+}
+
+func (g *GateController) attachPendingAdvisoryOnDenyLocked(reason string) string {
+	if !g.denyFeedbackMode.EffectiveInline() {
+		return reason
+	}
+	pending := strings.TrimSpace(g.consumePendingAdvisoryLocked())
+	if pending == "" {
+		return reason
+	}
+	return appendContext(reason, pending)
+}
+
+func (g *GateController) consumePendingForAllowLocked(additionalCtx string) string {
+	if !g.denyFeedbackMode.EffectiveInline() {
+		return additionalCtx
+	}
+	return appendContext(additionalCtx, g.consumePendingAdvisoryLocked())
+}
+
+func (g *GateController) appendPendingAdvisoryToToolOutput(out *runtime.ToolOutput) {
+	if out == nil {
+		return
+	}
+	g.mu.Lock()
+	pending := strings.TrimSpace(g.consumePendingAdvisoryLocked())
+	g.mu.Unlock()
+	if pending != "" {
+		out.TextResultForLLM = appendContext(out.TextResultForLLM, pending)
+	}
+}
+
+func appendAdvisory(parts []string, advisory string) []string {
+	advisory = strings.TrimSpace(advisory)
+	if advisory == "" {
+		return parts
+	}
+	return append(parts, advisory)
+}

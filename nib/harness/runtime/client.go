@@ -242,15 +242,17 @@ func (o *GRPCClientOpener) Capabilities(ctx context.Context) (Capabilities, erro
 		return Capabilities{}, err
 	}
 	return Capabilities{
-		HarnessName:            resp.GetHarnessName(),
-		HarnessVersion:         resp.GetHarnessVersion(),
-		ProtocolVersion:        resp.GetProtocolVersion(),
-		SupportedProviderTypes: append([]string(nil), resp.GetSupportedProviderTypes()...),
-		SupportsSessionResume:  resp.GetSupportsSessionResume(),
-		SupportsMCPServers:     resp.GetSupportsMcpServers(),
-		SupportsMCPResources:   resp.GetSupportsMcpResources(),
-		SupportsSkills:         resp.GetSupportsSkills(),
-		SupportsSessionFork:    resp.GetSupportsSessionFork(),
+		HarnessName:             resp.GetHarnessName(),
+		HarnessVersion:          resp.GetHarnessVersion(),
+		ProtocolVersion:         resp.GetProtocolVersion(),
+		SupportedProviderTypes:  append([]string(nil), resp.GetSupportedProviderTypes()...),
+		SupportsSessionResume:   resp.GetSupportsSessionResume(),
+		SupportsMCPServers:      resp.GetSupportsMcpServers(),
+		SupportsMCPResources:    resp.GetSupportsMcpResources(),
+		SupportsSkills:          resp.GetSupportsSkills(),
+		SupportsSessionFork:     resp.GetSupportsSessionFork(),
+		DenyFeedbackMode:        fromProtoDenyFeedbackMode(resp.GetDenyFeedbackMode()),
+		SupportsPostToolContext: resp.GetSupportsPostToolContext(),
 	}, nil
 }
 
@@ -264,6 +266,9 @@ func (o *GRPCClientOpener) Open(ctx context.Context, cfg SessionConfig) (Session
 			"fork_from_session_id %q is mutually exclusive with resume_session_id %q",
 			cfg.ForkFromSessionID, cfg.ResumeSessionID,
 		)
+	}
+	if err := validateContextWindowConfig(cfg); err != nil {
+		return nil, err
 	}
 	if cfg.LLMProxy != nil {
 		adapted, err := ApplyLLMProxyToSession(cfg, *cfg.LLMProxy)
@@ -293,12 +298,24 @@ func (o *GRPCClientOpener) Open(ctx context.Context, cfg SessionConfig) (Session
 	}
 
 	return &GRPCSession{
-		id:              sessionID,
-		client:          o.rpcClient,
-		preToolUseHook:  cfg.PreToolUseHook,
-		postToolUseHook: cfg.PostToolUseHook,
-		toolHandlers:    handlers,
+		id:                     sessionID,
+		client:                 o.rpcClient,
+		preToolUseHook:         cfg.PreToolUseHook,
+		postToolUseHook:        cfg.PostToolUseHook,
+		postToolUseContextHook: cfg.PostToolUseContextHook,
+		toolHandlers:           handlers,
 	}, nil
+}
+
+func validateContextWindowConfig(cfg SessionConfig) error {
+	if cfg.ContextWindowTokens > 0 && cfg.AutoCompactTokenLimit > 0 &&
+		cfg.AutoCompactTokenLimit > cfg.ContextWindowTokens {
+		return fmt.Errorf(
+			"auto_compact_token_limit (%d) must not exceed context_window_tokens (%d)",
+			cfg.AutoCompactTokenLimit, cfg.ContextWindowTokens,
+		)
+	}
+	return nil
 }
 
 func (o *GRPCClientOpener) openCallContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -314,11 +331,12 @@ func (o *GRPCClientOpener) openCallContext(ctx context.Context) (context.Context
 
 // GRPCSession implements Session over AgentHarness gRPC.
 type GRPCSession struct {
-	id              string
-	client          harnessv1.AgentHarnessClient
-	preToolUseHook  PreToolUseHook
-	postToolUseHook PostToolUseHook
-	toolHandlers    map[string]ToolHandler
+	id                     string
+	client                 harnessv1.AgentHarnessClient
+	preToolUseHook         PreToolUseHook
+	postToolUseHook        PostToolUseHook
+	postToolUseContextHook PostToolUseContextHook
+	toolHandlers           map[string]ToolHandler
 
 	turnMu       sync.Mutex
 	activeTurnMu sync.Mutex
@@ -431,7 +449,7 @@ func (s *turnRunState) reconcileToolCompletionEvent(event *harnessv1.SessionEven
 	if !s.claimEventFallback(callID) {
 		return
 	}
-	s.session.runPostToolUseHook(s.ctx, &harnessv1.PostToolUseRequest{
+	_, _ = s.session.invokePostToolHook(s.ctx, &harnessv1.PostToolUseRequest{
 		HookCallId:   "event-" + callID,
 		ToolCallId:   callID,
 		ToolName:     event.GetToolName(),
@@ -487,7 +505,7 @@ func (s *turnRunState) startPostToolUse(req *harnessv1.PostToolUseRequest) {
 		defer s.wg.Done()
 		// The explicit PostToolUseRequest carries the definitive outcome and
 		// always runs the hook, even if the event fallback fired first.
-		s.session.runPostToolUseHook(s.ctx, req)
+		additionalContext, _ := s.session.invokePostToolHook(s.ctx, req)
 		s.toolCompleteMu.Lock()
 		if s.toolCompleted == nil {
 			s.toolCompleted = make(map[string]bool)
@@ -496,7 +514,10 @@ func (s *turnRunState) startPostToolUse(req *harnessv1.PostToolUseRequest) {
 		s.toolCompleteMu.Unlock()
 		err := s.send(&harnessv1.HostTurnFrame{
 			Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
-				PostToolUseAck: &harnessv1.PostToolUseAck{HookCallId: req.GetHookCallId()},
+				PostToolUseAck: &harnessv1.PostToolUseAck{
+					HookCallId:        req.GetHookCallId(),
+					AdditionalContext: additionalContext,
+				},
 			},
 		})
 		s.recordSendErr(err)
@@ -543,10 +564,12 @@ func (s *GRPCSession) decidePreToolUse(ctx context.Context, req *harnessv1.PreTo
 		return PreToolUseOutput{Allow: true}
 	}
 	out, err := s.preToolUseHook(ctx, PreToolUseInput{
-		HookCallID:    req.GetHookCallId(),
-		ToolCallID:    req.GetToolCallId(),
-		ToolName:      req.GetToolName(),
-		ArgumentsJSON: append([]byte(nil), req.GetArgumentsJson()...),
+		HookCallID:     req.GetHookCallId(),
+		ToolCallID:     req.GetToolCallId(),
+		ToolName:       req.GetToolName(),
+		ArgumentsJSON:  append([]byte(nil), req.GetArgumentsJson()...),
+		Category:       fromProtoToolCategory(req.GetToolCategory()),
+		CommandPreview: req.GetCommandPreview(),
 	})
 	if err != nil {
 		return PreToolUseOutput{Allow: false, DenyReason: err.Error()}
@@ -563,17 +586,28 @@ func (s *GRPCSession) findToolHandler(toolName string) ToolHandler {
 	return s.toolHandlers[name]
 }
 
-func (s *GRPCSession) runPostToolUseHook(ctx context.Context, req *harnessv1.PostToolUseRequest) {
-	if s.postToolUseHook == nil {
-		return
+func (s *GRPCSession) invokePostToolHook(ctx context.Context, req *harnessv1.PostToolUseRequest) (string, error) {
+	input := PostToolUseInput{
+		HookCallID:     req.GetHookCallId(),
+		ToolCallID:     req.GetToolCallId(),
+		ToolName:       req.GetToolName(),
+		Succeeded:      req.GetSucceeded(),
+		ErrorMessage:   req.GetErrorMessage(),
+		CommandPreview: req.GetCommandPreview(),
+		ExitCode:       req.GetExitCode(),
+		HasExitCode:    req.GetHasExitCode(),
 	}
-	_ = s.postToolUseHook(ctx, PostToolUseInput{
-		HookCallID:   req.GetHookCallId(),
-		ToolCallID:   req.GetToolCallId(),
-		ToolName:     req.GetToolName(),
-		Succeeded:    req.GetSucceeded(),
-		ErrorMessage: req.GetErrorMessage(),
-	})
+	if s.postToolUseContextHook != nil {
+		out, err := s.postToolUseContextHook(ctx, input)
+		if err != nil {
+			return "", err
+		}
+		return sandboxruntime.SanitizeProcessOutput(out.AdditionalContext), nil
+	}
+	if s.postToolUseHook != nil {
+		return "", s.postToolUseHook(ctx, input)
+	}
+	return "", nil
 }
 
 // ID returns the effective session identifier.
@@ -917,6 +951,8 @@ func toProtoOpenSessionRequest(cfg SessionConfig) *harnessv1.OpenSessionRequest 
 		WorkingDirectory:      cfg.WorkingDirectory,
 		SessionStoreDirectory: cfg.SessionStoreDirectory,
 		PermissionMode:        cfg.PermissionMode,
+		ContextWindowTokens:   cfg.ContextWindowTokens,
+		AutoCompactTokenLimit: cfg.AutoCompactTokenLimit,
 		HarnessEnv:            maps.Clone(cfg.HarnessEnv),
 		HarnessOptionsJson:    append([]byte(nil), cfg.HarnessOptionsJSON...),
 		SkillDirectories:      append([]string(nil), cfg.SkillDirectories...),
@@ -1030,6 +1066,7 @@ func fromProtoEvent(ev *harnessv1.SessionEvent) Event {
 		ResultJSON:        append([]byte(nil), ev.GetResultJson()...),
 		ErrorMessage:      ev.GetErrorMessage(),
 		RawSDKEventJSON:   append([]byte(nil), ev.GetRawSdkEventJson()...),
+		ContextPressure:   fromProtoContextPressure(ev.GetContextPressure()),
 	}
 	if u := ev.GetUsage(); u != nil {
 		out.Usage = &TokenUsage{
@@ -1043,6 +1080,43 @@ func fromProtoEvent(ev *harnessv1.SessionEvent) Event {
 		}
 	}
 	return out
+}
+
+func fromProtoDenyFeedbackMode(m harnessv1.DenyFeedbackMode) DenyFeedbackMode {
+	switch m {
+	case harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE:
+		return DenyFeedbackInline
+	case harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_BLIND:
+		return DenyFeedbackBlind
+	default:
+		return DenyFeedbackUnspecified
+	}
+}
+
+func fromProtoToolCategory(c harnessv1.ToolCategory) ToolCategory {
+	switch c {
+	case harnessv1.ToolCategory_TOOL_CATEGORY_READ:
+		return ToolCategoryRead
+	case harnessv1.ToolCategory_TOOL_CATEGORY_WRITE:
+		return ToolCategoryWrite
+	case harnessv1.ToolCategory_TOOL_CATEGORY_EXEC:
+		return ToolCategoryExec
+	default:
+		return ToolCategoryUnspecified
+	}
+}
+
+func fromProtoContextPressure(p *harnessv1.ContextPressure) *ContextPressure {
+	if p == nil {
+		return nil
+	}
+	return &ContextPressure{
+		Known:                     p.GetKnown(),
+		CurrentContextTokens:      p.GetCurrentContextTokens(),
+		ReportedWindowTokens:      p.GetReportedWindowTokens(),
+		EffectiveAutoCompactLimit: p.GetEffectiveAutoCompactLimit(),
+		FillRatio:                 p.GetFillRatio(),
+	}
 }
 
 func fromProtoEventKind(k harnessv1.SessionEventKind) EventKind {
@@ -1077,6 +1151,10 @@ func fromProtoEventKind(k harnessv1.SessionEventKind) EventKind {
 		return EventSessionWarning
 	case harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_IDLE:
 		return EventSessionIdle
+	case harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE:
+		return EventContextPressure
+	case harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED:
+		return EventCompactionCompleted
 	default:
 		return EventUnspecified
 	}

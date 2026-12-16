@@ -40,14 +40,16 @@ func newLoopbackServer() *loopbackServer {
 
 func (s *loopbackServer) GetCapabilities(_ context.Context, _ *harnessv1.GetCapabilitiesRequest) (*harnessv1.GetCapabilitiesResponse, error) {
 	return &harnessv1.GetCapabilitiesResponse{
-		HarnessName:            "loopback",
-		HarnessVersion:         "0.1.0",
-		ProtocolVersion:        1,
-		SupportedProviderTypes: []string{"openai", "azure", "anthropic"},
-		SupportsSessionResume:  true,
-		SupportsMcpServers:     true,
-		SupportsMcpResources:   true,
-		SupportsSkills:         true,
+		HarnessName:             "loopback",
+		HarnessVersion:          "0.1.0",
+		ProtocolVersion:         1,
+		SupportedProviderTypes:  []string{"openai", "azure", "anthropic"},
+		SupportsSessionResume:   true,
+		SupportsMcpServers:      true,
+		SupportsMcpResources:    true,
+		SupportsSkills:          true,
+		DenyFeedbackMode:        harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE,
+		SupportsPostToolContext: true,
 	}, nil
 }
 
@@ -117,6 +119,8 @@ func (s *loopbackServer) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) er
 		return s.runEventCompleteOnlyNoPost(stream, startReq)
 	case "prompt:event-complete-then-failed-post":
 		return s.runEventCompleteThenFailedPost(stream, startReq)
+	case "prompt:context-pressure-and-post-tool-context":
+		return s.runContextPressureAndPostToolContext(stream, startReq)
 	case "prompt:block-until-abort":
 		return s.runBlockUntilAbort(stream, startReq, turn)
 	case "prompt:rate-limit":
@@ -332,6 +336,100 @@ func (s *loopbackServer) runHooksAndParallel(stream harnessv1.AgentHarness_RunTu
 	})
 }
 
+func (s *loopbackServer) sendContextPressureEvents(stream harnessv1.AgentHarness_RunTurnServer) error {
+	events := []*harnessv1.SessionEvent{
+		{
+			EventId:   "ev-ctx-pressure-1",
+			MessageId: "msg-ctx-1",
+			Kind:      harnessv1.SessionEventKind_SESSION_EVENT_KIND_CONTEXT_PRESSURE,
+			ContextPressure: &harnessv1.ContextPressure{
+				Known:                     true,
+				CurrentContextTokens:      96000,
+				ReportedWindowTokens:      128000,
+				EffectiveAutoCompactLimit: 115200,
+				FillRatio:                 0.833333,
+			},
+		},
+		{
+			EventId: "ev-compaction-1",
+			Kind:    harnessv1.SessionEventKind_SESSION_EVENT_KIND_COMPACTION_COMPLETED,
+		},
+	}
+	for _, ev := range events {
+		if err := stream.Send(&harnessv1.PluginTurnFrame{
+			Payload: &harnessv1.PluginTurnFrame_Event{Event: ev},
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *loopbackServer) runContextPressureAndPostToolContext(
+	stream harnessv1.AgentHarness_RunTurnServer,
+	startReq *harnessv1.StartTurnRequest,
+) error {
+	if err := s.sendContextPressureEvents(stream); err != nil {
+		return err
+	}
+	if err := stream.Send(&harnessv1.PluginTurnFrame{
+		Payload: &harnessv1.PluginTurnFrame_PreToolUse{
+			PreToolUse: &harnessv1.PreToolUseRequest{
+				HookCallId:     "hook-ctx-pre-1",
+				ToolCallId:     "tc-ctx-exec-1",
+				ToolName:       "bash",
+				ArgumentsJson:  []byte(`{"cmd":"go test ./..."}`),
+				ToolCategory:   harnessv1.ToolCategory_TOOL_CATEGORY_EXEC,
+				CommandPreview: "go test ./...",
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	preFrame, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	if dec := preFrame.GetPreToolUseDecision(); dec == nil || !dec.GetAllow() {
+		return fmt.Errorf("expected allow decision for context pressure pre-tool use")
+	}
+	if err := stream.Send(&harnessv1.PluginTurnFrame{
+		Payload: &harnessv1.PluginTurnFrame_PostToolUse{
+			PostToolUse: &harnessv1.PostToolUseRequest{
+				HookCallId:     "hook-ctx-post-1",
+				ToolCallId:     "tc-ctx-exec-1",
+				ToolName:       "bash",
+				Succeeded:      true,
+				CommandPreview: "go test ./...",
+				ExitCode:       0,
+				HasExitCode:    true,
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	postFrame, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	ack := postFrame.GetPostToolUseAck()
+	if ack == nil {
+		return fmt.Errorf("expected PostToolUseAck in context pressure turn")
+	}
+	if ack.GetHookCallId() != "hook-ctx-post-1" {
+		return fmt.Errorf("unexpected PostToolUseAck hook_call_id %q", ack.GetHookCallId())
+	}
+	return stream.Send(&harnessv1.PluginTurnFrame{
+		Payload: &harnessv1.PluginTurnFrame_TurnResult{
+			TurnResult: &harnessv1.TurnResult{
+				TurnId:             startReq.TurnId,
+				AssistantMessageId: "msg-ctx-pressure",
+				FinalContent:       ack.GetAdditionalContext(),
+			},
+		},
+	})
+}
+
 // sendEventOnlyPreTool sends an allow-gated PreToolUse for the given call and
 // awaits the decision.
 func (s *loopbackServer) sendEventOnlyPreTool(stream harnessv1.AgentHarness_RunTurnServer, callID string) error {
@@ -527,15 +625,17 @@ func (s *loopbackServer) ReadMCPResource(_ context.Context, req *harnessv1.ReadM
 			}, nil
 		}
 		snapshot := map[string]any{
-			"session_id":           sess.SessionId,
-			"model":                sess.Model,
-			"profile":              sess.Profile,
-			"harness_env":          sess.HarnessEnv,
-			"harness_options_json": string(sess.HarnessOptionsJson),
-			"available_tools":      sess.AvailableTools,
-			"excluded_tools":       sess.ExcludedTools,
-			"provider":             sess.Provider,
-			"mcp_servers":          sess.McpServers,
+			"session_id":               sess.SessionId,
+			"model":                    sess.Model,
+			"profile":                  sess.Profile,
+			"harness_env":              sess.HarnessEnv,
+			"harness_options_json":     string(sess.HarnessOptionsJson),
+			"available_tools":          sess.AvailableTools,
+			"excluded_tools":           sess.ExcludedTools,
+			"provider":                 sess.Provider,
+			"mcp_servers":              sess.McpServers,
+			"context_window_tokens":    sess.ContextWindowTokens,
+			"auto_compact_token_limit": sess.AutoCompactTokenLimit,
 		}
 		raw, _ := json.Marshal(snapshot)
 		return &harnessv1.ReadMCPResourceResponse{
