@@ -679,8 +679,7 @@ func TestPassiveCompaction_ExplicitAndTokenDropIdempotentDedupAndSubagentFilter(
 
 		subCompaction := runtime.Event{Kind: runtime.EventCompactionCompleted, SubagentName: "explore-subagent"}
 		require.False(t, gates.ObserveSessionEvent(gen, subCompaction))
-		assert.Equal(t, gates.governor.reinjectedAtSample, gates.governor.reinjectedAtSample)
-		assert.Zero(t, gates.governor.sampleSeq-2, "subagent events must not advance main-session samples")
+		assert.Equal(t, uint64(2), gates.governor.sampleSeq, "subagent events must not advance main-session samples")
 	})
 
 	t.Run("assistant usage L1 fallback detects silent compaction", func(t *testing.T) {
@@ -706,36 +705,8 @@ func TestBlindDenyFeedback_TwoStrikesPreemptsTurnAndDeliversDeduplicatedPrompt(t
 		_ string,
 		_ func(runtime.Event),
 	) (runtime.TurnSummary, error) {
-		pre, err := handoffInvokePreTool(tctx, cfg, "blind-read-0", "shell", runtime.ToolCategoryExec, "rg alpha")
-		if err != nil {
-			return runtime.TurnSummary{}, err
-		}
-		if !pre.Allow {
-			return runtime.TurnSummary{}, handoffTestFailure("first read should spend the single token: %s", pre.DenyReason)
-		}
-		if _, err := handoffInvokePostTool(tctx, cfg, "blind-read-0", "shell", true, "rg alpha"); err != nil {
-			return runtime.TurnSummary{}, err
-		}
-		for i := 1; i <= 2; i++ {
-			denied, err := handoffInvokePreTool(tctx, cfg, fmt.Sprintf("blind-read-%d", i), "shell", runtime.ToolCategoryExec, "rg beta")
-			if err != nil {
-				return runtime.TurnSummary{}, err
-			}
-			if denied.Allow {
-				return runtime.TurnSummary{}, handoffTestFailure("read %d must be denied after tokens reach zero", i)
-			}
-		}
-		return s.waitAborted(tctx)
-	})
-	sess.turn = func(
-		tctx context.Context,
-		s *handoffTestSession,
-		cfg runtime.SessionConfig,
-		prompt string,
-		onEvent func(runtime.Event),
-	) (runtime.TurnSummary, error) {
 		if s.turns() == 1 {
-			return runBlindFirstTurn(tctx, s, cfg, onEvent)
+			return runBlindFirstTurn(tctx, s, cfg)
 		}
 		out, err := handoffInvokeHost(tctx, cfg, "blind-complete", ToolSofaCompleteWork, map[string]any{
 			"summary": "completed after blind feedback",
@@ -747,7 +718,7 @@ func TestBlindDenyFeedback_TwoStrikesPreemptsTurnAndDeliversDeduplicatedPrompt(t
 			return runtime.TurnSummary{}, handoffTestFailure("complete work failed: %s", out.TextResultForLLM)
 		}
 		return runtime.TurnSummary{TurnID: "blind-turn-2", FinalContent: "done"}, nil
-	}
+	})
 	opener := &handoffTestOpener{
 		caps: runtime.Capabilities{
 			HarnessName:      "blind-test",
@@ -778,7 +749,6 @@ func runBlindFirstTurn(
 	ctx context.Context,
 	s *handoffTestSession,
 	cfg runtime.SessionConfig,
-	_ func(runtime.Event),
 ) (runtime.TurnSummary, error) {
 	pre, err := handoffInvokePreTool(ctx, cfg, "blind-read-0", "shell", runtime.ToolCategoryExec, "rg alpha")
 	if err != nil {
