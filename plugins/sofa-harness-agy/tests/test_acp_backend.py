@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -12,11 +13,12 @@ import pytest
 from google.antigravity import types as ag_types
 from sofa.harness.v1 import harness_pb2
 
-from sofa_harness_agy.acp_backend import AgyACPBackend
+from sofa_harness_agy.acp_backend import AgyACPBackend, AgyACPSession
 from sofa_harness_agy.backend import (
     GoogleAntigravityBackend,
     HybridBackend,
     SessionOpenParams,
+    classify_agy_tool,
 )
 
 
@@ -264,6 +266,8 @@ async def test_agy_acp_backend_end_to_end_qc_tools_hooks_resume_and_cancel(
     log_path = tmp_path / "agy_log.json"
     work_dir = tmp_path / "workspace"
     store_dir = tmp_path / "session-store"
+    monkeypatch.setenv("HOME", str(tmp_path / "isolated-home"))
+    monkeypatch.delenv("SOFA_ISOLATED_HOME", raising=False)
     work_dir.mkdir()
     store_dir.mkdir()
     _write_mock_agy_script(mock_script)
@@ -291,7 +295,12 @@ async def test_agy_acp_backend_end_to_end_qc_tools_hooks_resume_and_cancel(
             )
 
         async def pre_tool_use(
-            self, tool_call_id: str, tool_name: str, arguments_json: bytes
+            self,
+            tool_call_id: str,
+            tool_name: str,
+            arguments_json: bytes,
+            tool_category: int = harness_pb2.TOOL_CATEGORY_UNSPECIFIED,
+            command_preview: str = "",
         ) -> harness_pb2.PreToolUseDecision:
             pre_calls.append((tool_call_id, tool_name))
             if tool_call_id == "tc-hang":
@@ -300,9 +309,16 @@ async def test_agy_acp_backend_end_to_end_qc_tools_hooks_resume_and_cancel(
             return harness_pb2.PreToolUseDecision(hook_call_id="h1", allow=True)
 
         async def post_tool_use(
-            self, tool_call_id: str, tool_name: str, succeeded: bool, error_message: str
-        ) -> None:
+            self,
+            tool_call_id: str,
+            tool_name: str,
+            succeeded: bool,
+            error_message: str,
+            command_preview: str = "",
+            exit_code: int | None = None,
+        ) -> str:
             post_calls.append((tool_call_id, tool_name, succeeded))
+            return ""
 
     backend = AgyACPBackend()
     open_params = _make_params(
@@ -376,3 +392,643 @@ async def test_agy_acp_backend_end_to_end_qc_tools_hooks_resume_and_cancel(
     logged2 = json.loads(log_path.read_text(encoding="utf-8"))
     assert any(e.get("method") == "session/resume" and e["params"]["sessionId"] == "acp-conv-999" for e in logged2)
     assert any(e.get("method") == "session/cancel" or "cancel" in e for e in logged2)
+
+
+def test_classify_agy_tool_and_command_preview() -> None:
+    assert classify_agy_tool("read_file", {"Path": "x"}, "read") == (
+        harness_pb2.TOOL_CATEGORY_READ,
+        "",
+    )
+    assert classify_agy_tool("view_file", {}, "")[0] == harness_pb2.TOOL_CATEGORY_READ
+    assert classify_agy_tool("grep_search", {}, "")[0] == harness_pb2.TOOL_CATEGORY_READ
+    assert classify_agy_tool("find_by_name", {}, "")[0] == harness_pb2.TOOL_CATEGORY_READ
+    assert classify_agy_tool("list_dir", {}, "")[0] == harness_pb2.TOOL_CATEGORY_READ
+    assert classify_agy_tool("write_file", {"Path": "x"}, "")[0] == harness_pb2.TOOL_CATEGORY_WRITE
+    assert classify_agy_tool("edit_file", {"Path": "x"}, "")[0] == harness_pb2.TOOL_CATEGORY_WRITE
+    assert classify_agy_tool("create_file", {}, "")[0] == harness_pb2.TOOL_CATEGORY_WRITE
+    assert classify_agy_tool("delete_file", {}, "")[0] == harness_pb2.TOOL_CATEGORY_WRITE
+    assert classify_agy_tool("custom", {}, "edit")[0] == harness_pb2.TOOL_CATEGORY_WRITE
+    assert classify_agy_tool("custom", {}, "delete")[0] == harness_pb2.TOOL_CATEGORY_WRITE
+    assert classify_agy_tool("custom", {}, "move")[0] == harness_pb2.TOOL_CATEGORY_WRITE
+    assert classify_agy_tool("run_command", {"CommandLine": "go test ./..."}, "execute") == (
+        harness_pb2.TOOL_CATEGORY_EXEC,
+        "go test ./...",
+    )
+    assert classify_agy_tool("bash", {"command": "ls -la"}, "") == (
+        harness_pb2.TOOL_CATEGORY_EXEC,
+        "ls -la",
+    )
+    assert classify_agy_tool("sh", {"command": "pwd"}, "") == (
+        harness_pb2.TOOL_CATEGORY_EXEC,
+        "pwd",
+    )
+    assert classify_agy_tool("custom", {"command": "echo hi"}, "execute") == (
+        harness_pb2.TOOL_CATEGORY_EXEC,
+        "echo hi",
+    )
+    assert classify_agy_tool("unknown_tool", {}, "") == (
+        harness_pb2.TOOL_CATEGORY_UNSPECIFIED,
+        "",
+    )
+
+
+def test_compute_agy_context_pressure_caps_1m_and_respects_explicit_overrides() -> None:
+    from sofa_harness_agy.acp_backend import compute_agy_context_pressure
+
+    params = _make_params()
+    capped = compute_agy_context_pressure({"used": 409600, "size": 1048576}, params)
+    assert capped is not None
+    assert capped.known is True
+    assert capped.current_context_tokens == 409600
+    assert capped.reported_window_tokens == 1048576
+    assert capped.effective_auto_compact_limit == 512000
+    assert capped.fill_ratio == pytest.approx(0.80)
+
+    compact = compute_agy_context_pressure(
+        {"used": 350000, "size": 1048576},
+        _make_params(auto_compact_token_limit=700000),
+    )
+    assert compact is not None
+    assert compact.effective_auto_compact_limit == 700000
+
+    window = compute_agy_context_pressure(
+        {"used": 400000, "size": 1048576},
+        _make_params(context_window_tokens=800000),
+    )
+    assert window is not None
+    assert window.effective_auto_compact_limit == 800000
+    assert window.reported_window_tokens == 800000
+
+    from_options = compute_agy_context_pressure(
+        {"used": 300000, "size": 1048576},
+        _make_params(harness_options={"context_window": 600000}),
+    )
+    assert from_options is not None
+    assert from_options.effective_auto_compact_limit == 600000
+
+    small = compute_agy_context_pressure(
+        {"used": 40000, "size": 200000},
+        _make_params(),
+    )
+    assert small is not None
+    assert small.effective_auto_compact_limit == 200000
+    assert small.fill_ratio == pytest.approx(0.20)
+
+    unknown = compute_agy_context_pressure({"used": 100, "size": 0}, _make_params())
+    assert unknown is not None
+    assert unknown.known is False
+    assert unknown.current_context_tokens == 100
+
+
+async def test_acp_usage_update_caps_1m_at_512k_and_filters_other_session_id() -> None:
+    emitted: list[harness_pb2.SessionEvent] = []
+
+    class _CollectCallbacks:
+        async def emit_event(self, event: harness_pb2.SessionEvent) -> None:
+            emitted.append(event)
+
+    params = _make_params(permission_mode="approve_all")
+    sess = AgyACPSession(AgyACPBackend(), "sess-usage", params)
+    sess._acp_session_id = "main-conv"
+    sess._callbacks = _CollectCallbacks()  # type: ignore[assignment]
+
+    await sess._handle_session_update(
+        {
+            "sessionId": "main-conv",
+            "update": {"sessionUpdate": "usage_update", "used": 409600, "size": 1048576},
+        }
+    )
+    pressure_events = [
+        e for e in emitted if e.kind == harness_pb2.SESSION_EVENT_KIND_CONTEXT_PRESSURE
+    ]
+    assert len(pressure_events) == 1
+    cp = pressure_events[0].context_pressure
+    assert cp.known is True
+    assert cp.current_context_tokens == 409600
+    assert cp.reported_window_tokens == 1048576
+    assert cp.effective_auto_compact_limit == 512000
+    assert cp.fill_ratio == pytest.approx(0.80)
+
+    emitted.clear()
+    await sess._handle_session_update(
+        {
+            "sessionId": "sub-conv-2",
+            "update": {"sessionUpdate": "usage_update", "used": 12000, "size": 1048576},
+        }
+    )
+    assert [
+        e for e in emitted if e.kind == harness_pb2.SESSION_EVENT_KIND_CONTEXT_PRESSURE
+    ] == []
+
+    emitted.clear()
+    await sess._handle_session_update(
+        {
+            "sessionId": "main-conv",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 12000,
+                "size": 1048576,
+                "conversationId": "sub-conv-2",
+            },
+        }
+    )
+    assert [
+        e for e in emitted if e.kind == harness_pb2.SESSION_EVENT_KIND_CONTEXT_PRESSURE
+    ] == []
+
+
+async def test_permission_request_forwards_tool_category_and_command_preview(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    params = _make_params(permission_mode="approve_all")
+    sess = AgyACPSession(AgyACPBackend(), "sess-cat", params)
+    sess._acp_session_id = "main-conv"
+    seen: list[tuple[str, int, str]] = []
+
+    class _Callbacks:
+        async def emit_event(self, event: harness_pb2.SessionEvent) -> None:
+            return None
+
+        async def pre_tool_use(
+            self,
+            tool_call_id: str,
+            tool_name: str,
+            arguments_json: bytes,
+            tool_category: int = harness_pb2.TOOL_CATEGORY_UNSPECIFIED,
+            command_preview: str = "",
+        ) -> harness_pb2.PreToolUseDecision:
+            seen.append((tool_name, tool_category, command_preview))
+            return harness_pb2.PreToolUseDecision(hook_call_id="h", allow=True)
+
+    sess._callbacks = _Callbacks()  # type: ignore[assignment]
+    sent: list[dict[str, Any]] = []
+
+    async def _send(payload: dict[str, Any]) -> None:
+        sent.append(payload)
+
+    monkeypatch.setattr(sess, "_send_json", _send)
+    await sess._handle_permission_request(
+        7,
+        {
+            "toolCall": {
+                "toolCallId": "tc-run",
+                "name": "run_command",
+                "kind": "execute",
+                "rawInput": {"CommandLine": "go test ./..."},
+            },
+            "options": [
+                {"optionId": "allow-once", "kind": "allow_once"},
+                {"optionId": "reject-once", "kind": "reject_once"},
+            ],
+        },
+    )
+    assert seen == [("run_command", harness_pb2.TOOL_CATEGORY_EXEC, "go test ./...")]
+    assert sent[0]["result"]["outcome"]["optionId"] == "allow-once"
+
+
+async def test_parallel_tool_calls_single_deny_does_not_abort_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    params = _make_params(permission_mode="approve_all")
+    sess = AgyACPSession(AgyACPBackend(), "sess-parallel", params)
+    sess._acp_session_id = "main-conv"
+    seen: list[tuple[str, str]] = []
+
+    class _Callbacks:
+        async def emit_event(self, event: harness_pb2.SessionEvent) -> None:
+            return None
+
+        async def pre_tool_use(
+            self,
+            tool_call_id: str,
+            tool_name: str,
+            arguments_json: bytes,
+            tool_category: int = harness_pb2.TOOL_CATEGORY_UNSPECIFIED,
+            command_preview: str = "",
+        ) -> harness_pb2.PreToolUseDecision:
+            seen.append((tool_call_id, tool_name))
+            await asyncio.sleep(0.01)
+            if tool_call_id == "tc-read-deny":
+                return harness_pb2.PreToolUseDecision(
+                    hook_call_id="h-read",
+                    allow=False,
+                    deny_reason="read quota exhausted",
+                )
+            return harness_pb2.PreToolUseDecision(hook_call_id="h-edit", allow=True)
+
+    sess._callbacks = _Callbacks()  # type: ignore[assignment]
+    aborts = 0
+
+    async def _abort() -> None:
+        nonlocal aborts
+        aborts += 1
+
+    monkeypatch.setattr(sess, "abort_turn", _abort)
+    sent: list[dict[str, Any]] = []
+
+    async def _send(payload: dict[str, Any]) -> None:
+        sent.append(payload)
+
+    monkeypatch.setattr(sess, "_send_json", _send)
+    options = [
+        {"optionId": "allow-once", "kind": "allow_once"},
+        {"optionId": "reject-once", "kind": "reject_once"},
+    ]
+    read_params = {
+        "toolCall": {
+            "toolCallId": "tc-read-deny",
+            "name": "read_file",
+            "kind": "read",
+            "rawInput": {"Path": "a.go"},
+        },
+        "options": options,
+    }
+    edit_params = {
+        "toolCall": {
+            "toolCallId": "tc-edit-allow",
+            "name": "edit_file",
+            "kind": "edit",
+            "rawInput": {"Path": "b.go"},
+        },
+        "options": options,
+    }
+    await asyncio.gather(
+        sess._handle_permission_request(11, read_params),
+        sess._handle_permission_request(12, edit_params),
+    )
+    outcomes = {frame["id"]: frame["result"]["outcome"]["optionId"] for frame in sent}
+    assert outcomes == {11: "reject-once", 12: "allow-once"}
+    assert aborts == 0
+    assert sorted(seen) == sorted(
+        [("tc-read-deny", "read_file"), ("tc-edit-allow", "edit_file")]
+    )
+
+
+async def test_managed_hooks_installed_only_in_isolated_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sofa_harness_agy import acp_backend
+    from sofa_harness_agy.acp_backend import install_managed_hooks, is_isolated_home_env
+
+    isolated_home = tmp_path / "iso-home"
+    work_dir = tmp_path / "workspace"
+    isolated_home.mkdir()
+    work_dir.mkdir()
+    monkeypatch.setattr(acp_backend, "_container_markers_present", lambda: True)
+    assert is_isolated_home_env({"HOME": str(isolated_home)}) is True
+
+    paths = install_managed_hooks(
+        {"HOME": str(isolated_home)},
+        working_directory=str(work_dir),
+        python_executable=sys.executable,
+    )
+    expected = [
+        isolated_home / ".gemini" / "antigravity" / "hooks.json",
+        isolated_home / ".gemini" / "config" / "hooks.json",
+    ]
+    assert sorted(paths) == sorted(expected)
+    for hook_path in expected:
+        assert hook_path.is_file()
+        data = json.loads(hook_path.read_text(encoding="utf-8"))
+        managed = data["sofa-managed-gate"]
+        assert managed["enabled"] is True
+        for event in ("PreToolUse", "PostToolUse"):
+            assert managed[event][0]["matcher"] == "*"
+            hook = managed[event][0]["hooks"][0]
+            assert hook["type"] == "command"
+            assert "sofa_harness_agy.hook_bridge" in hook["command"]
+    assert not (work_dir / ".agents" / "hooks.json").exists()
+    assert not list(work_dir.rglob("*"))
+
+    # Refuse to write hooks into a HOME located inside the git workspace.
+    inside_paths = install_managed_hooks(
+        {"HOME": str(work_dir)},
+        working_directory=str(work_dir),
+        python_executable=sys.executable,
+    )
+    assert inside_paths == []
+    assert not (work_dir / ".gemini").exists()
+
+    # Host-mode detection is false when no container marker/env isolation exists.
+    monkeypatch.setattr(acp_backend, "_container_markers_present", lambda: False)
+    assert is_isolated_home_env({"HOME": str(isolated_home)}) is False
+    assert is_isolated_home_env({"HOME": "/tmp/sofa-home"}) is True
+    assert is_isolated_home_env({"HOME": "/home/operator", "SOFA_ISOLATED_HOME": "1"}) is True
+
+
+async def _bridge_request(port: int, payload: dict[str, Any]) -> dict[str, Any]:
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write((json.dumps(payload) + "\n").encode("utf-8"))
+        await writer.drain()
+        line = await reader.readline()
+        return json.loads(line.decode("utf-8"))
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except OSError:
+            pass
+
+
+async def test_acp_managed_hooks_dual_stack_dedup(monkeypatch: pytest.MonkeyPatch) -> None:
+    params = _make_params(permission_mode="approve_all")
+    sess = AgyACPSession(AgyACPBackend(), "sess-dedup", params)
+    sess._acp_session_id = "main-conv"
+    pre_calls: list[str] = []
+    post_calls: list[str] = []
+
+    class _Callbacks:
+        async def emit_event(self, event: harness_pb2.SessionEvent) -> None:
+            return None
+
+        async def pre_tool_use(
+            self,
+            tool_call_id: str,
+            tool_name: str,
+            arguments_json: bytes,
+            tool_category: int = harness_pb2.TOOL_CATEGORY_UNSPECIFIED,
+            command_preview: str = "",
+        ) -> harness_pb2.PreToolUseDecision:
+            pre_calls.append(tool_call_id)
+            return harness_pb2.PreToolUseDecision(
+                hook_call_id="h",
+                allow=False,
+                deny_reason="denied once",
+            )
+
+        async def post_tool_use(
+            self,
+            tool_call_id: str,
+            tool_name: str,
+            succeeded: bool,
+            error_message: str,
+            command_preview: str = "",
+            exit_code: int | None = None,
+        ) -> str:
+            post_calls.append(tool_call_id)
+            return "tail context"
+
+    sess._callbacks = _Callbacks()  # type: ignore[assignment]
+    await sess._start_host_tool_bridge()
+    try:
+        assert sess._bridge_server is not None
+        resp = await _bridge_request(
+            sess._bridge_port,
+            {
+                "token": sess._bridge_token,
+                "op": "pre_tool_use",
+                "tool_call_id": "tc-dedup-1",
+                "tool_name": "read_file",
+                "arguments": {"Path": "a.go"},
+                "tool_kind": "read",
+            },
+        )
+        assert resp["allow"] is False
+        assert resp["reason"] == "denied once"
+
+        sent: list[dict[str, Any]] = []
+
+        async def _send(payload: dict[str, Any]) -> None:
+            sent.append(payload)
+
+        monkeypatch.setattr(sess, "_send_json", _send)
+        await sess._handle_permission_request(
+            1,
+            {
+                "toolCall": {
+                    "toolCallId": "tc-dedup-1",
+                    "name": "read_file",
+                    "kind": "read",
+                    "rawInput": {"Path": "a.go"},
+                },
+                "options": [
+                    {"optionId": "allow-once", "kind": "allow_once"},
+                    {"optionId": "reject-once", "kind": "reject_once"},
+                ],
+            },
+        )
+        assert sent[0]["result"]["outcome"]["optionId"] == "reject-once"
+        assert pre_calls == ["tc-dedup-1"]
+
+        presp = await _bridge_request(
+            sess._bridge_port,
+            {
+                "token": sess._bridge_token,
+                "op": "post_tool_use",
+                "tool_call_id": "tc-dedup-1",
+                "tool_name": "read_file",
+                "succeeded": True,
+                "error_message": "",
+                "command_preview": "",
+            },
+        )
+        assert presp["additional_context"] == "tail context"
+        await sess._handle_session_update(
+            {
+                "sessionId": "main-conv",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-dedup-1",
+                    "name": "read_file",
+                    "status": "completed",
+                },
+            }
+        )
+        assert post_calls == ["tc-dedup-1"]
+    finally:
+        sess._bridge_server.close()
+        await sess._bridge_server.wait_closed()
+
+
+async def test_acp_managed_hooks_signature_dedup_with_different_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    params = _make_params(permission_mode="approve_all")
+    sess = AgyACPSession(AgyACPBackend(), "sess-sig-dedup", params)
+    sess._acp_session_id = "main-conv"
+    pre_calls: list[str] = []
+
+    class _Callbacks:
+        async def emit_event(self, event: harness_pb2.SessionEvent) -> None:
+            return None
+
+        async def pre_tool_use(
+            self,
+            tool_call_id: str,
+            tool_name: str,
+            arguments_json: bytes,
+            tool_category: int = harness_pb2.TOOL_CATEGORY_UNSPECIFIED,
+            command_preview: str = "",
+        ) -> harness_pb2.PreToolUseDecision:
+            pre_calls.append(tool_call_id)
+            return harness_pb2.PreToolUseDecision(hook_call_id="h", allow=True)
+
+    sess._callbacks = _Callbacks()  # type: ignore[assignment]
+    await sess._start_host_tool_bridge()
+    sent: list[dict[str, Any]] = []
+
+    async def _send(payload: dict[str, Any]) -> None:
+        sent.append(payload)
+
+    monkeypatch.setattr(sess, "_send_json", _send)
+    options = [
+        {"optionId": "allow-once", "kind": "allow_once"},
+        {"optionId": "reject-once", "kind": "reject_once"},
+    ]
+    try:
+        resp = await _bridge_request(
+            sess._bridge_port,
+            {
+                "token": sess._bridge_token,
+                "op": "pre_tool_use",
+                "tool_call_id": "hook-diff-1",
+                "tool_name": "read_file",
+                "arguments": {"Path": "a.go"},
+                "tool_kind": "read",
+            },
+        )
+        assert resp["allow"] is True
+
+        await sess._handle_permission_request(
+            1,
+            {
+                "toolCall": {
+                    "toolCallId": "acp-diff-1",
+                    "name": "read_file",
+                    "kind": "read",
+                    "rawInput": {"Path": "a.go"},
+                },
+                "options": options,
+            },
+        )
+        assert sent[0]["result"]["outcome"]["optionId"] == "allow-once"
+        assert pre_calls == ["hook-diff-1"]
+
+        # A separate identical later invocation must still consume host quota.
+        await sess._handle_permission_request(
+            2,
+            {
+                "toolCall": {
+                    "toolCallId": "acp-diff-2",
+                    "name": "read_file",
+                    "kind": "read",
+                    "rawInput": {"Path": "a.go"},
+                },
+                "options": options,
+            },
+        )
+        assert len(pre_calls) == 2
+    finally:
+        sess._bridge_server.close()
+        await sess._bridge_server.wait_closed()
+
+
+def _write_minimal_mock_agy(script_path: Path) -> None:
+    script_path.write_text(
+        '''import json, os, sys
+log_path = sys.argv[1]
+with open(log_path, "w", encoding="utf-8") as fh:
+    json.dump({
+        k: os.environ.get(k, "")
+        for k in [
+            "HOME",
+            "AGY_CLI_AUTO_COMPACT_OVERRIDE",
+            "SOFA_MCP_BRIDGE_PORT",
+            "SOFA_MCP_BRIDGE_TOKEN",
+        ]
+    }, fh)
+sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1, "agentCapabilities": {}}}) + "\\n")
+sys.stdout.flush()
+session_id = "acp-minimal-1"
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "session/new":
+        res = {"sessionId": session_id}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\\n")
+    sys.stdout.flush()
+''',
+        encoding="utf-8",
+    )
+
+
+async def test_acp_start_injects_window_override_bridge_env_and_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sofa_harness_agy import acp_backend
+
+    monkeypatch.setattr(acp_backend, "_container_markers_present", lambda: True)
+    isolated_home = tmp_path / "iso-home"
+    work_dir = tmp_path / "workspace"
+    isolated_home.mkdir()
+    work_dir.mkdir()
+    env_log = tmp_path / "env.json"
+    mock_script = tmp_path / "mock_agy_minimal.py"
+    _write_minimal_mock_agy(mock_script)
+
+    backend = AgyACPBackend()
+    params = _make_params(
+        session_id="sess-start-env",
+        permission_mode="approve_all",
+        working_directory=str(work_dir),
+        context_window_tokens=900000,
+        auto_compact_token_limit=700000,
+        harness_env={"HOME": str(isolated_home)},
+        harness_options={"cli_path": sys.executable, "cli_args": [str(mock_script), str(env_log)]},
+    )
+    sid, resumed, sess = await backend.open_session(params)
+    try:
+        assert sid == "sess-start-env"
+        assert resumed is False
+        logged = json.loads(env_log.read_text(encoding="utf-8"))
+        assert logged["HOME"] == str(isolated_home)
+        assert logged["AGY_CLI_AUTO_COMPACT_OVERRIDE"] == "700000"
+        assert logged["SOFA_MCP_BRIDGE_PORT"]
+        assert logged["SOFA_MCP_BRIDGE_TOKEN"]
+        assert (
+            isolated_home / ".gemini" / "antigravity" / "hooks.json"
+        ).is_file()
+        assert (isolated_home / ".gemini" / "config" / "hooks.json").is_file()
+        assert not (work_dir / ".agents").exists()
+    finally:
+        await sess.close()
+
+
+async def test_acp_host_mode_start_never_touches_gemini_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sofa_harness_agy import acp_backend
+
+    monkeypatch.setattr(acp_backend, "_container_markers_present", lambda: False)
+    monkeypatch.setenv("HOME", str(tmp_path / "host-home"))
+    monkeypatch.delenv("SOFA_ISOLATED_HOME", raising=False)
+    host_home = tmp_path / "host-home"
+    work_dir = tmp_path / "workspace"
+    host_home.mkdir()
+    work_dir.mkdir()
+    env_log = tmp_path / "env.json"
+    mock_script = tmp_path / "mock_agy_host_mode.py"
+    _write_minimal_mock_agy(mock_script)
+
+    backend = AgyACPBackend()
+    params = _make_params(
+        session_id="sess-host-mode",
+        permission_mode="approve_all",
+        working_directory=str(work_dir),
+        harness_options={"cli_path": sys.executable, "cli_args": [str(mock_script), str(env_log)]},
+    )
+    sid, resumed, sess = await backend.open_session(params)
+    try:
+        assert sid == "sess-host-mode"
+        assert resumed is False
+        assert getattr(sess, "_managed_hooks_active", None) is False
+        assert not (host_home / ".gemini").exists()
+        assert not (work_dir / ".agents").exists()
+        logged = json.loads(env_log.read_text(encoding="utf-8"))
+        assert logged["HOME"] == str(host_home)
+    finally:
+        await sess.close()

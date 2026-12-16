@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import sys
 from typing import Any
 
 import grpc
@@ -853,3 +855,191 @@ async def test_mutual_exclusion_proto_round_trip() -> None:
     parsed = harness_pb2.OpenSessionRequest.FromString(req.SerializeToString())
     assert parsed.fork_from_session_id == "f"
     assert parsed.resume_session_id == "r"
+
+
+async def test_host_mode_never_writes_gemini_hooks_and_reports_blind_mode(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sofa_harness_agy import acp_backend
+    from sofa_harness_agy.acp_backend import install_managed_hooks
+
+    host_home = tmp_path / "host-home"
+    host_home.mkdir()
+    monkeypatch.setattr(acp_backend, "_container_markers_present", lambda: False)
+    monkeypatch.setenv("HOME", str(host_home))
+    monkeypatch.delenv("SOFA_ISOLATED_HOME", raising=False)
+
+    servicer = AgentHarnessServicer()
+    resp = await servicer.GetCapabilities(harness_pb2.GetCapabilitiesRequest(), _DummyContext())
+    assert resp.deny_feedback_mode == harness_pb2.DENY_FEEDBACK_MODE_BLIND
+    assert resp.supports_post_tool_context is False
+
+    paths = install_managed_hooks(
+        dict(os.environ),
+        working_directory=str(tmp_path / "workspace"),
+        python_executable=sys.executable,
+    )
+    assert paths == []
+    assert not (host_home / ".gemini").exists()
+    assert not list(host_home.rglob("*"))
+
+
+async def test_get_capabilities_reports_inline_mode_in_isolated_home(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sofa_harness_agy import acp_backend
+
+    isolated_home = tmp_path / "iso-home"
+    isolated_home.mkdir()
+    monkeypatch.setattr(acp_backend, "_container_markers_present", lambda: True)
+    monkeypatch.setenv("HOME", str(isolated_home))
+
+    servicer = AgentHarnessServicer()
+    resp = await servicer.GetCapabilities(harness_pb2.GetCapabilitiesRequest(), _DummyContext())
+    assert resp.deny_feedback_mode == harness_pb2.DENY_FEEDBACK_MODE_INLINE
+    assert resp.supports_post_tool_context is True
+
+
+async def test_open_session_forwards_window_tokens_from_request_and_options() -> None:
+    backend = _MockBackend()
+    servicer = AgentHarnessServicer(backend=backend)
+
+    resp = await servicer.OpenSession(
+        harness_pb2.OpenSessionRequest(
+            session_id="sess-window-1",
+            model="gemini-2.5-pro",
+            context_window_tokens=1000000,
+            auto_compact_token_limit=800000,
+        ),
+        _DummyContext(),
+    )
+    assert resp.error.category == harness_pb2.ERROR_CATEGORY_UNSPECIFIED
+    params1 = backend.sessions["sess-window-1"].params
+    assert params1.context_window_tokens == 1000000
+    assert params1.auto_compact_token_limit == 800000
+
+    resp2 = await servicer.OpenSession(
+        harness_pb2.OpenSessionRequest(
+            session_id="sess-window-2",
+            model="gemini-2.5-pro",
+            harness_options_json=json.dumps(
+                {
+                    "context_window": 750000,
+                    "auto_compact_token_limit": 650000,
+                }
+            ).encode("utf-8"),
+        ),
+        _DummyContext(),
+    )
+    assert resp2.error.category == harness_pb2.ERROR_CATEGORY_UNSPECIFIED
+    params2 = backend.sessions["sess-window-2"].params
+    assert params2.context_window_tokens == 750000
+    assert params2.auto_compact_token_limit == 650000
+
+
+class _HookDetailSession(AgentSession):
+    def __init__(self, params: SessionOpenParams) -> None:
+        self.params = params
+        self.pre_seen: list[tuple[int, str]] = []
+        self.post_returned: list[str] = []
+
+    async def run_turn(self, turn_id: str, prompt: str, callbacks: TurnCallbacks) -> TurnOutcome:
+        dec = await callbacks.pre_tool_use(
+            "tc-run-1",
+            "run_command",
+            b'{"CommandLine":"go test ./..."}',
+            harness_pb2.TOOL_CATEGORY_EXEC,
+            "go test ./...",
+        )
+        self.pre_seen.append((dec.allow, dec.deny_reason))
+        if dec.allow:
+            ctx = await callbacks.post_tool_use(
+                "tc-run-1",
+                "run_command",
+                True,
+                "",
+                "go test ./...",
+                0,
+            )
+            self.post_returned.append(ctx)
+        await callbacks.emit_event(
+            harness_pb2.SessionEvent(kind=harness_pb2.SESSION_EVENT_KIND_SESSION_IDLE)
+        )
+        return TurnOutcome(assistant_message_id="msg-1", final_content="done")
+
+    async def resume(self) -> None:
+        return None
+
+    async def read_mcp_resource(self, server_name: str, uri: str):
+        return []
+
+    async def close(self) -> None:
+        return None
+
+
+async def test_run_turn_forwards_tool_category_preview_and_post_tool_additional_context() -> None:
+    backend = _MockBackend(session_cls=_HookDetailSession)
+    server, channel, stub = await _start_inproc_servicer(backend)
+    try:
+        open_resp = await stub.OpenSession(
+            harness_pb2.OpenSessionRequest(
+                session_id="sess-hook-detail",
+                model="gemini-2.5-pro",
+            )
+        )
+        assert open_resp.error.category == harness_pb2.ERROR_CATEGORY_UNSPECIFIED
+
+        seen_pre: list[harness_pb2.PreToolUseRequest] = []
+        seen_post: list[harness_pb2.PostToolUseRequest] = []
+        stream = stub.RunTurn()
+        await stream.write(
+            harness_pb2.HostTurnFrame(
+                start_turn=harness_pb2.StartTurnRequest(
+                    session_id="sess-hook-detail",
+                    turn_id="turn-hook-detail",
+                    prompt="run tests",
+                )
+            )
+        )
+        async for frame in stream:
+            which = frame.WhichOneof("payload")
+            if which == "pre_tool_use":
+                pre = frame.pre_tool_use
+                seen_pre.append(pre)
+                await stream.write(
+                    harness_pb2.HostTurnFrame(
+                        pre_tool_use_decision=harness_pb2.PreToolUseDecision(
+                            hook_call_id=pre.hook_call_id,
+                            allow=True,
+                        )
+                    )
+                )
+            elif which == "post_tool_use":
+                post = frame.post_tool_use
+                seen_post.append(post)
+                await stream.write(
+                    harness_pb2.HostTurnFrame(
+                        post_tool_use_ack=harness_pb2.PostToolUseAck(
+                            hook_call_id=post.hook_call_id,
+                            additional_context="read-only quota low",
+                        )
+                    )
+                )
+            elif which == "turn_result":
+                break
+        await stream.done_writing()
+
+        assert len(seen_pre) == 1
+        assert seen_pre[0].tool_category == harness_pb2.TOOL_CATEGORY_EXEC
+        assert seen_pre[0].command_preview == "go test ./..."
+        assert len(seen_post) == 1
+        assert seen_post[0].command_preview == "go test ./..."
+        assert seen_post[0].has_exit_code is True
+        assert seen_post[0].exit_code == 0
+
+        sess = backend.sessions["sess-hook-detail"]
+        assert sess.pre_seen == [(True, "")]
+        assert sess.post_returned == ["read-only quota low"]
+    finally:
+        await channel.close()
+        await server.stop(grace=0.5)

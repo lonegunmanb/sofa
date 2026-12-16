@@ -42,6 +42,8 @@ class SessionOpenParams:
     skills: list[str]
     disabled_skills: list[str]
     mcp_servers: list[harness_pb2.MCPServerConfig]
+    context_window_tokens: int = 0
+    auto_compact_token_limit: int = 0
 
 
 @dataclass(slots=True)
@@ -62,12 +64,23 @@ class TurnCallbacks(Protocol):
     ) -> harness_pb2.InvokeHostToolResponse: ...
 
     async def pre_tool_use(
-        self, tool_call_id: str, tool_name: str, arguments_json: bytes
+        self,
+        tool_call_id: str,
+        tool_name: str,
+        arguments_json: bytes,
+        tool_category: int = harness_pb2.TOOL_CATEGORY_UNSPECIFIED,
+        command_preview: str = "",
     ) -> harness_pb2.PreToolUseDecision: ...
 
     async def post_tool_use(
-        self, tool_call_id: str, tool_name: str, succeeded: bool, error_message: str
-    ) -> None: ...
+        self,
+        tool_call_id: str,
+        tool_name: str,
+        succeeded: bool,
+        error_message: str,
+        command_preview: str = "",
+        exit_code: int | None = None,
+    ) -> str: ...
 
 
 class AgentSession(Protocol):
@@ -88,6 +101,42 @@ class AgentBackend(Protocol):
     """Factory protocol for opening or resuming AgentSessions."""
 
     async def open_session(self, params: SessionOpenParams) -> tuple[str, bool, AgentSession]: ...
+
+
+_AGY_READ_TOOL_NAMES = frozenset(
+    {"view_file", "read_file", "grep_search", "find_by_name", "list_dir"}
+)
+_AGY_WRITE_TOOL_NAMES = frozenset(
+    {"write_file", "edit_file", "create_file", "delete_file"}
+)
+_AGY_WRITE_TOOL_KINDS = frozenset({"edit", "delete", "move"})
+_AGY_EXEC_TOOL_NAMES = frozenset({"run_command", "bash", "sh"})
+_COMMAND_PREVIEW_MAX_CHARS = 4096
+
+
+def _extract_command_preview(raw_input: Any) -> str:
+    if not isinstance(raw_input, dict):
+        return ""
+    for key in ("CommandLine", "command", "commandLine", "cmd"):
+        value = raw_input.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:_COMMAND_PREVIEW_MAX_CHARS]
+    return ""
+
+
+def classify_agy_tool(
+    tool_name: str, raw_input: Any, tool_kind: str = ""
+) -> tuple[int, str]:
+    """Map AGY built-in tools / ACP kinds to host ToolCategory and preview."""
+    name = (tool_name or "").strip()
+    kind = (tool_kind or "").strip().lower()
+    if name in _AGY_READ_TOOL_NAMES:
+        return harness_pb2.TOOL_CATEGORY_READ, ""
+    if name in _AGY_WRITE_TOOL_NAMES or kind in _AGY_WRITE_TOOL_KINDS:
+        return harness_pb2.TOOL_CATEGORY_WRITE, ""
+    if name in _AGY_EXEC_TOOL_NAMES or kind == "execute":
+        return harness_pb2.TOOL_CATEGORY_EXEC, _extract_command_preview(raw_input)
+    return harness_pb2.TOOL_CATEGORY_UNSPECIFIED, ""
 
 
 def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_pb2.ErrorDetail:
@@ -433,7 +482,10 @@ class GoogleAntigravitySession:
             call_id = call.id or f"tc-{uuid.uuid4().hex[:12]}"
             self._tool_call_names[call_id] = name
             args_bytes = json.dumps(call.args or {}).encode("utf-8")
-            decision = await cb.pre_tool_use(call_id, name, args_bytes)
+            tool_category, command_preview = classify_agy_tool(name, call.args)
+            decision = await cb.pre_tool_use(
+                call_id, name, args_bytes, tool_category, command_preview
+            )
             if not decision.allow:
                 return ag_types.HookResult(
                     allow=False,
