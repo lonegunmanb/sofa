@@ -317,16 +317,6 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 		return WorkResult{}, err
 	}
 	defer func() { opened.closeCurrent(holder.current()) }()
-	return workPhaseResultFromDrive(ctx, cfg, setup, opened, holder)
-}
-
-func workPhaseResultFromDrive(
-	ctx context.Context,
-	cfg WorkSessionConfig,
-	setup *workPhaseSetup,
-	opened *openedPhaseSession,
-	holder *sessionHolder,
-) (WorkResult, error) {
 	outcome, err := driveWorkPhase(ctx, cfg, setup, opened)
 	return workPhaseResult(holder, setup, outcome, err)
 }
