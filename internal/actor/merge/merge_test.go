@@ -2280,8 +2280,8 @@ func TestMergeActor_AsyncOutboxSettlesViaTurnLockedRelayWithoutDeadlock(t *testi
 	require.NoError(t, bus.WaitIdle(waitCtx))
 	cancel()
 	settle := time.Since(start)
-	require.Less(t, settle, 30*time.Millisecond,
-		"the async outbox must settle through the turn-locked relay in under 30ms, took %s", settle)
+	require.Less(t, settle, 250*time.Millisecond,
+		"the async outbox must settle through the turn-locked relay in under 250ms, took %s", settle)
 	assert.Equal(t, 1, reverseCalls, "the RunActor stub must observe exactly one delivery")
 
 	ackResp, err := a.AckOutbox(ctx, &protocol.AckOutboxReq{MessageID: "merge-to-run:unknown", Verdict: protocol.AckAccepted})

@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/lonegunmanb/golden"
@@ -23,6 +24,48 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+var (
+	installPluginsBinOnce sync.Once
+	installPluginsBinDir  string
+	installPluginsBinPath string
+	installPluginsBinErr  error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if installPluginsBinDir != "" {
+		_ = os.RemoveAll(installPluginsBinDir)
+	}
+	os.Exit(code)
+}
+
+func installLocalPluginsBin(t *testing.T, root string) string {
+	t.Helper()
+	installPluginsBinOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "sofa-install-local-plugins-*")
+		if err != nil {
+			installPluginsBinErr = err
+			return
+		}
+		installPluginsBinDir = dir
+		binName := "install-local-plugins"
+		if runtime.GOOS == "windows" {
+			binName += ".exe"
+		}
+		binPath := filepath.Join(dir, binName)
+		cmd := exec.Command("go", "build", "-mod=readonly", "-o", binPath, "./scripts/install-local-plugins.go")
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			installPluginsBinErr = err
+			_ = os.WriteFile(filepath.Join(dir, "build.log"), out, 0o644)
+			return
+		}
+		installPluginsBinPath = binPath
+	})
+	require.NoError(t, installPluginsBinErr, "build ./scripts/install-local-plugins.go")
+	return installPluginsBinPath
+}
 
 func repoRootDir(t *testing.T) string {
 	t.Helper()
@@ -196,7 +239,7 @@ func TestInstallLocalPluginsOutputLayoutMatchesHarnessInstaller(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(stubDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644))
 
 	cmd := exec.Command(
-		"go", "run", "./scripts/install-local-plugins.go",
+		installLocalPluginsBin(t, root),
 		"-only", "copilot",
 		"-arch", "amd64",
 		"-plugin-dir", pluginDir,
@@ -234,7 +277,7 @@ func TestInstallLocalPluginsOutputLayoutMatchesHarnessInstaller(t *testing.T) {
 	fakeLinuxBin := filepath.Join(t.TempDir(), "copilot-linux-amd64")
 	require.NoError(t, os.WriteFile(fakeLinuxBin, []byte("#!/bin/sh\necho fake-copilot\n"), 0o755))
 	cmd2 := exec.Command(
-		"go", "run", "./scripts/install-local-plugins.go",
+		installLocalPluginsBin(t, root),
 		"-only", "copilot",
 		"-arch", "amd64",
 		"-plugin-dir", pluginDir,
@@ -272,7 +315,7 @@ func TestInstallLocalPluginsDefaultBundlerModeWithSeededCache(t *testing.T) {
 	))
 
 	cmd := exec.Command(
-		"go", "run", "./scripts/install-local-plugins.go",
+		installLocalPluginsBin(t, root),
 		"-only", "copilot",
 		"-arch", "amd64",
 		"-plugin-dir", pluginDir,
@@ -318,7 +361,7 @@ func TestInstallLocalPluginsHostCopilotAcceptedByInstaller(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(stubDir, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o644))
 
 	cmd := exec.Command(
-		"go", "run", "./scripts/install-local-plugins.go",
+		installLocalPluginsBin(t, root),
 		"-host",
 		"-only", "copilot",
 		"-plugin-dir", pluginDir,
@@ -360,7 +403,7 @@ func TestInstallLocalPluginsRejectsCrossOSBundleWhenBundlerLacksOSFlag(t *testin
 
 	pluginDir := filepath.Join(t.TempDir(), "plugins")
 	cmd := exec.Command(
-		"go", "run", "./scripts/install-local-plugins.go",
+		installLocalPluginsBin(t, root),
 		"-only", "copilot",
 		"-os", "darwin",
 		"-arch", "arm64",
@@ -399,12 +442,13 @@ func TestInstallLocalPluginsTargetPrecedence(t *testing.T) {
 		{"host plus both overrides", []string{"-host", "-os", "darwin", "-arch", "arm64"}, "darwin/arm64 (host mode: true)"},
 		{"explicit os without host", []string{"-os", "windows", "-arch", "amd64"}, "windows/amd64 (host mode: false)"},
 	}
+	installerBin := installLocalPluginsBin(t, root)
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			args := append([]string{"run", "-mod=readonly", "./scripts/install-local-plugins.go", "-print-target"}, tc.args...)
-			cmd := exec.Command("go", args...)
+			args := append([]string{"-print-target"}, tc.args...)
+			cmd := exec.Command(installerBin, args...)
 			cmd.Dir = root
 			out, err := cmd.CombinedOutput()
 			require.NoError(t, err, "install-local-plugins.go %v failed: %s", tc.args, string(out))
@@ -440,12 +484,13 @@ func TestInstallLocalPluginsTargetPrecedenceRejectsInvalidValues(t *testing.T) {
 		{"invalid os", []string{"-host", "-os", "freebsd"}, "unsupported -os \"freebsd\": expected linux, darwin or windows"},
 		{"invalid arch", []string{"-host", "-arch", "386"}, "unsupported -arch \"386\": expected amd64 or arm64"},
 	}
+	installerBin := installLocalPluginsBin(t, root)
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			args := append([]string{"run", "-mod=readonly", "./scripts/install-local-plugins.go", "-print-target"}, tc.args...)
-			cmd := exec.Command("go", args...)
+			args := append([]string{"-print-target"}, tc.args...)
+			cmd := exec.Command(installerBin, args...)
 			cmd.Dir = root
 			out, err := cmd.CombinedOutput()
 			require.Error(t, err)
@@ -503,9 +548,19 @@ func TestBuildBundleOSFlagOutputNaming(t *testing.T) {
 
 	pluginDir := buildDeliveredBundlerModule(t)
 
+	bundlerName := "build-bundle"
+	if runtime.GOOS == "windows" {
+		bundlerName += ".exe"
+	}
+	bundlerBin := filepath.Join(t.TempDir(), bundlerName)
+	buildCmd := exec.Command("go", "build", "-mod=mod", "-o", bundlerBin, "./scripts/build-bundle.go")
+	buildCmd.Dir = pluginDir
+	buildOut, buildErr := buildCmd.CombinedOutput()
+	require.NoError(t, buildErr, "build ./scripts/build-bundle.go failed: %s", string(buildOut))
+
 	runBundler := func(t *testing.T, args ...string) (string, error) {
 		t.Helper()
-		cmd := exec.Command("go", append([]string{"run", "-mod=mod", "./scripts/build-bundle.go"}, args...)...)
+		cmd := exec.Command(bundlerBin, args...)
 		cmd.Dir = pluginDir
 		out, err := cmd.CombinedOutput()
 		return string(out), err

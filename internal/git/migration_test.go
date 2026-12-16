@@ -106,6 +106,7 @@ func migrationRequestWithWritable(repo migrationRepo, writable []string) Migrati
 }
 
 func TestBuildMigrationStartDeterministicSingleCommit(t *testing.T) {
+	t.Parallel()
 	repo := newMigrationRepo(t,
 		func(seed string) {
 			require.NoError(t, os.WriteFile(filepath.Join(seed, "allowed", "feature.txt"), []byte("feature\n"), 0o644))
@@ -143,6 +144,7 @@ func TestBuildMigrationStartDeterministicSingleCommit(t *testing.T) {
 }
 
 func TestBuildMigrationStartConflictLeavesCleanTarget(t *testing.T) {
+	t.Parallel()
 	repo := newMigrationRepo(t,
 		func(seed string) {
 			require.NoError(t, os.WriteFile(filepath.Join(seed, "shared.txt"), []byte("line1-source\nline2-base\n"), 0o644))
@@ -169,6 +171,7 @@ func TestBuildMigrationStartConflictLeavesCleanTarget(t *testing.T) {
 }
 
 func TestBuildMigrationStartEmptyFilteredDiffUsesTarget(t *testing.T) {
+	t.Parallel()
 	repo := newMigrationRepo(t,
 		func(seed string) {
 			require.NoError(t, os.MkdirAll(filepath.Join(seed, "blocked"), 0o755))
@@ -188,6 +191,7 @@ func TestBuildMigrationStartEmptyFilteredDiffUsesTarget(t *testing.T) {
 }
 
 func TestBuildMigrationStartFiltersBothRenameEndsAndForbiddenPrefixes(t *testing.T) {
+	t.Parallel()
 	repo := newMigrationRepo(t,
 		func(seed string) {
 			require.NoError(t, os.WriteFile(filepath.Join(seed, "allowed", "base.txt"), []byte("source\n"), 0o644))

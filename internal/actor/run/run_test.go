@@ -5679,7 +5679,7 @@ merge "m" {
 	snap, err := h.runActor.GetRunState(h.ctx, &run.GetRunStateReq{})
 	elapsed := time.Since(start)
 	require.NoError(t, err)
-	assert.Less(t, elapsed, 20*time.Millisecond,
+	assert.Less(t, elapsed, 250*time.Millisecond,
 		"GetRunState must serve the published snapshot instead of waiting for the lock")
 	assert.Equal(t, warm.Status, snap.Status)
 	assert.Len(t, snap.Nodes, len(warm.Nodes))

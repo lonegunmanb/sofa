@@ -332,7 +332,7 @@ func TestHeterogeneousWorkersRouteByHandshakeSupportedExecutors(t *testing.T) {
 	assert.Empty(t, workers.apps, "r42-only worker must not receive a sofa.worker.v1 start_task")
 
 	plugin := helperPluginConfig(t, "heterogeneous-plugin", nil)
-	pe, err := New(Config{Plugins: []PluginConfig{plugin}, SocketDir: filepath.Join(t.TempDir(), "sockets")})
+	pe, err := New(Config{Plugins: []PluginConfig{plugin}, SocketDir: filepath.Join(t.TempDir(), "sockets"), ShutdownTimeout: 250 * time.Millisecond})
 	require.NoError(t, err)
 	require.NoError(t, pe.Start(ctx))
 	defer func() { _ = pe.Close(context.Background()) }()
@@ -393,6 +393,7 @@ func (staticTestExecutor) Execute(context.Context, executor.AssignedTask, execut
 }
 
 func TestTaskWorkerFencesDeadIdentityWhenPluginDisappears(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	clock := &mutableTestClock{now: time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)}
@@ -405,7 +406,7 @@ func TestTaskWorkerFencesDeadIdentityWhenPluginDisappears(t *testing.T) {
 	builtin := executor.NewBuiltinExecutor()
 	require.NoError(t, builtin.Register("r42.demo.v1", staticTestExecutor{}))
 	plugin := helperPluginConfig(t, "retire-plugin", nil)
-	pe, err := New(Config{Plugins: []PluginConfig{plugin}, SocketDir: filepath.Join(t.TempDir(), "sockets")})
+	pe, err := New(Config{Plugins: []PluginConfig{plugin}, SocketDir: filepath.Join(t.TempDir(), "sockets"), ShutdownTimeout: 250 * time.Millisecond})
 	require.NoError(t, err)
 	require.NoError(t, pe.Start(ctx))
 	executors := executor.NewCompositeExecutor(builtin, pe)

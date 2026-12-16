@@ -20,6 +20,7 @@ import (
 )
 
 func TestProcessExecutorHandshakeRoutesExecutionsAndCleansUp(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	socketDir := filepath.Join(t.TempDir(), "sockets")
@@ -28,7 +29,7 @@ func TestProcessExecutorHandshakeRoutesExecutionsAndCleansUp(t *testing.T) {
 		helperExecutorsEnv: " z.exec, a.exec,z.exec, ",
 		helperPIDFileEnv:   pidFile,
 	})
-	pe, err := New(Config{Plugins: []PluginConfig{plugin}, SocketDir: socketDir})
+	pe, err := New(Config{Plugins: []PluginConfig{plugin}, SocketDir: socketDir, ShutdownTimeout: 250 * time.Millisecond})
 	require.NoError(t, err)
 	require.NoError(t, pe.Start(ctx))
 
@@ -53,6 +54,7 @@ func TestProcessExecutorHandshakeRoutesExecutionsAndCleansUp(t *testing.T) {
 }
 
 func TestProcessExecutorKeepsSurvivingPluginsWhenOneFails(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	pidFile := filepath.Join(t.TempDir(), "survivor.pid")
@@ -62,7 +64,7 @@ func TestProcessExecutorKeepsSurvivingPluginsWhenOneFails(t *testing.T) {
 		HandshakeTimeout: 200 * time.Millisecond,
 	}
 	survivor := helperPluginConfig(t, "survivor", map[string]string{helperPIDFileEnv: pidFile})
-	pe, err := New(Config{Plugins: []PluginConfig{missing, survivor}})
+	pe, err := New(Config{Plugins: []PluginConfig{missing, survivor}, ShutdownTimeout: 250 * time.Millisecond})
 	require.NoError(t, err)
 	defer func() { _ = pe.Close(context.Background()) }()
 
@@ -416,7 +418,8 @@ func assertSofaExecutorBinary(t *testing.T, ctx context.Context, binary, socketD
 			Command:          binary,
 			HandshakeTimeout: 5 * time.Second,
 		}},
-		SocketDir: socketDir,
+		SocketDir:       socketDir,
+		ShutdownTimeout: 250 * time.Millisecond,
 	})
 	require.NoError(t, err)
 	require.NoError(t, pe.Start(ctx))
@@ -447,7 +450,7 @@ func assertSofaExecutorBinary(t *testing.T, ctx context.Context, binary, socketD
 
 func startTestProcessExecutor(t *testing.T, plugin PluginConfig) *ProcessExecutor {
 	t.Helper()
-	pe, err := New(Config{Plugins: []PluginConfig{plugin}, SocketDir: filepath.Join(t.TempDir(), "sockets")})
+	pe, err := New(Config{Plugins: []PluginConfig{plugin}, SocketDir: filepath.Join(t.TempDir(), "sockets"), ShutdownTimeout: 250 * time.Millisecond})
 	require.NoError(t, err)
 	require.NoError(t, pe.Start(context.Background()))
 	return pe

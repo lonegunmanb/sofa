@@ -22,7 +22,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/gatequality"
@@ -229,6 +231,80 @@ func runGolangCILint(env []string) error {
 	return nil
 }
 
+func testParallelism() int {
+	n := runtime.GOMAXPROCS(0)
+	if n < 1 {
+		return 1
+	}
+	if n > 8 {
+		return 8
+	}
+	return n
+}
+
+func runStaticChecks(env []string) error {
+	type checkFn struct {
+		name string
+		fn   func() error
+	}
+	checks := []checkFn{
+		{
+			name: "go vet ./...",
+			fn: func() error {
+				vetCmd := exec.Command("go", "vet", "./...")
+				vetCmd.Env = env
+				vetCmd.Stdout = os.Stdout
+				vetCmd.Stderr = os.Stderr
+				if err := vetCmd.Run(); err != nil {
+					return fmt.Errorf("go vet ./...: %w", err)
+				}
+				return nil
+			},
+		},
+		{
+			name: "golangci-lint",
+			fn:   func() error { return runGolangCILint(env) },
+		},
+	}
+
+	hasNib, err := hasGoFiles("nib")
+	if err != nil {
+		return fmt.Errorf("inspect nib directory: %w", err)
+	}
+	if hasNib {
+		checks = append(checks, checkFn{
+			name: "nibboundary",
+			fn: func() error {
+				nibCmd := exec.Command("go", "run", "./cmd/nibboundary", "./nib/...")
+				nibCmd.Env = env
+				nibCmd.Stdout = os.Stdout
+				nibCmd.Stderr = os.Stderr
+				if err := nibCmd.Run(); err != nil {
+					return fmt.Errorf("nibboundary ./nib/...: %w", err)
+				}
+				return nil
+			},
+		})
+	}
+
+	errs := make([]error, len(checks))
+	var wg sync.WaitGroup
+	for i, c := range checks {
+		wg.Add(1)
+		go func(idx int, runCheck func() error) {
+			defer wg.Done()
+			errs[idx] = runCheck()
+		}(i, c.fn)
+	}
+	wg.Wait()
+	for _, checkErr := range errs {
+		if checkErr != nil {
+			return checkErr
+		}
+	}
+	return nil
+}
+
 func run() error {
 	env := resolveModuleEnv(sanitizedEnv())
 
@@ -241,36 +317,13 @@ func run() error {
 		return fmt.Errorf("gofmt check failed")
 	}
 
-	vetCmd := exec.Command("go", "vet", "./...")
-	vetCmd.Env = env
-	vetCmd.Stdout = os.Stdout
-	vetCmd.Stderr = os.Stderr
-	if err := vetCmd.Run(); err != nil {
-		return fmt.Errorf("go vet ./...: %w", err)
-	}
-
-	hasNib, err := hasGoFiles("nib")
-	if err != nil {
-		return fmt.Errorf("inspect nib directory: %w", err)
-	}
-	if hasNib {
-		nibCmd := exec.Command("go", "run", "./cmd/nibboundary", "./nib/...")
-		nibCmd.Env = env
-		nibCmd.Stdout = os.Stdout
-		nibCmd.Stderr = os.Stderr
-		if err := nibCmd.Run(); err != nil {
-			return fmt.Errorf("nibboundary ./nib/...: %w", err)
-		}
-	}
-
-	if err := runGolangCILint(env); err != nil {
+	if err := runStaticChecks(env); err != nil {
 		return err
 	}
 
-	// -p 1 stops packages competing for CPU: the actor intake latency budgets
-	// (for example merge's 15ms cancel path) are wall-clock assertions that a
-	// parallel `go test ./...` across 60 packages can starve.
-	testCmd := exec.Command("go", "test", "./...", "-count=1", "-p", "1")
+	// Cap package parallelism to avoid starving container CPU budgets while still
+	// compiling and executing the 120+ packages concurrently.
+	testCmd := exec.Command("go", "test", "./...", "-count=1", "-p", fmt.Sprintf("%d", testParallelism()))
 	testCmd.Env = env
 	testCmd.Stdout = os.Stdout
 	testCmd.Stderr = os.Stderr
