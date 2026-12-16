@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -598,4 +599,110 @@ func stringSlice(val cty.Value) []string {
 		out = append(out, elem.AsString())
 	}
 	return out
+}
+
+func TestApplyEvalAndDiverge_ContextWindowRoundTrip(t *testing.T) {
+	out := mergeWorkerForTest(t, validWorkerHCL, `
+context_window           = 128000
+auto_compact_token_limit = 115200
+read_only_call_cap       = 40
+qc {
+  context_window           = 400000
+  auto_compact_token_limit = 360000
+}
+`)
+	require.Empty(t, out.Diagnostics)
+	require.NotNil(t, out.Worker)
+	require.Equal(t, int64(128000), out.Worker.ContextWindow)
+	require.Equal(t, int64(115200), out.Worker.AutoCompactTokenLimit)
+	require.Equal(t, 40, out.Worker.ReadOnlyCallCap)
+	require.NotNil(t, out.Worker.QC)
+	require.Equal(t, int64(400000), out.Worker.QC.ContextWindow)
+	require.True(t, out.Worker.QC.ContextWindowSet)
+	require.Equal(t, int64(360000), out.Worker.QC.AutoCompactTokenLimit)
+	require.True(t, out.Worker.QC.AutoCompactTokenLimitSet)
+
+	invalid := mergeWorkerForTest(t, validWorkerHCL, `
+context_window           = 128000
+auto_compact_token_limit = 130000
+`)
+	require.NotEmpty(t, invalid.Diagnostics)
+	require.Nil(t, invalid.Worker)
+
+	withWindow := mergeWorkerForTest(t, validWorkerHCL, `context_window = 128000`)
+	require.Empty(t, withWindow.Diagnostics)
+	selfOverride := mergeWorkerForTest(t, withWindow.MergedHCL, `context_window = self.context_window + 1000`)
+	require.Empty(t, selfOverride.Diagnostics)
+	require.NotNil(t, selfOverride.Worker)
+	require.Equal(t, int64(129000), selfOverride.Worker.ContextWindow)
+
+	positiveItem := workerspec.NamedWorkerItem{
+		Name: "shard-1",
+		Config: workerspec.Config{
+			Model:                 "gpt-5",
+			ContextWindow:         128000,
+			AutoCompactTokenLimit: 115200,
+			ReadOnlyCallCap:       40,
+		},
+		Value: cty.NilVal,
+	}
+	exported := ExportNodeHCL(ExportNodeHCLRequest{
+		NodeAddr:    `dynamic_worker.fanout["shard-1"]`,
+		Kind:        "dynamic_worker",
+		ShortName:   "shard-1",
+		DynamicItem: &positiveItem,
+	})
+	require.Empty(t, exported.Diagnostics)
+	require.Contains(t, exported.HCL, "context_window")
+	require.Contains(t, exported.HCL, "128000")
+	require.Contains(t, exported.HCL, "auto_compact_token_limit")
+	require.Contains(t, exported.HCL, "115200")
+	require.Contains(t, exported.HCL, "read_only_call_cap")
+	require.Contains(t, exported.HCL, "40")
+
+	positiveQC := workerspec.NamedWorkerItem{
+		Name: "shard-1",
+		Config: workerspec.Config{
+			Model: "gpt-5",
+			QC: &workerspec.QCConfig{
+				ContextWindow:            400000,
+				ContextWindowSet:         true,
+				AutoCompactTokenLimit:    360000,
+				AutoCompactTokenLimitSet: true,
+			},
+		},
+		Value: cty.ObjectVal(map[string]cty.Value{
+			"qc": cty.ObjectVal(map[string]cty.Value{
+				"context_window":           cty.NumberIntVal(400000),
+				"auto_compact_token_limit": cty.NumberIntVal(360000),
+			}),
+		}),
+	}
+	exportedQC := ExportNodeHCL(ExportNodeHCLRequest{
+		NodeAddr:    `dynamic_worker.fanout["shard-1"]`,
+		Kind:        "dynamic_worker",
+		ShortName:   "shard-1",
+		DynamicItem: &positiveQC,
+	})
+	require.Empty(t, exportedQC.Diagnostics)
+	require.Contains(t, exportedQC.HCL, "context_window")
+	require.Contains(t, exportedQC.HCL, "400000")
+	require.Contains(t, exportedQC.HCL, "auto_compact_token_limit")
+	require.Contains(t, exportedQC.HCL, "360000")
+
+	zeroItem := workerspec.NamedWorkerItem{
+		Name:   "shard-0",
+		Config: workerspec.Config{Model: "gpt-5"},
+		Value:  cty.NilVal,
+	}
+	exportedZero := ExportNodeHCL(ExportNodeHCLRequest{
+		NodeAddr:    `dynamic_worker.fanout["shard-0"]`,
+		Kind:        "dynamic_worker",
+		ShortName:   "shard-0",
+		DynamicItem: &zeroItem,
+	})
+	require.Empty(t, exportedZero.Diagnostics)
+	require.NotContains(t, exportedZero.HCL, "context_window")
+	require.NotContains(t, exportedZero.HCL, "auto_compact_token_limit")
+	require.NotContains(t, exportedZero.HCL, "read_only_call_cap")
 }

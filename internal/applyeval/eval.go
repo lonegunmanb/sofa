@@ -1155,6 +1155,9 @@ func decodeWorkerConfigFromPlanVal(val cty.Value, scope string) (workerspec.Conf
 	if cfg.Fallbacks, err = decodeFallbacksFromPlanList(attrOrNil(val, "fallbacks")); err != nil {
 		return workerspec.Config{}, fmt.Errorf("%s: %w", scope, err)
 	}
+	if err := applyPlanContextAndReadQuota(&cfg, val, scope); err != nil {
+		return workerspec.Config{}, err
+	}
 	return cfg, nil
 }
 
@@ -1171,6 +1174,9 @@ func decodeWorkerConfigFromDeferredObject(val cty.Value, planned workerspec.Conf
 		return workerspec.Config{}, err
 	}
 	if err := applyDeferredCheckpointSettings(&cfg, val, scope); err != nil {
+		return workerspec.Config{}, err
+	}
+	if err := applyDeferredContextAndReadQuota(&cfg, val, scope); err != nil {
 		return workerspec.Config{}, err
 	}
 	if err := applyDeferredToolConfig(&cfg, val, planned, scope); err != nil {
@@ -1735,6 +1741,10 @@ func decodeQCFromPlanVal(val cty.Value, plannedQC *workerspec.QCConfig, scope st
 	if err != nil {
 		return nil, err
 	}
+	contextWindow, contextWindowSet, autoCompact, autoCompactSet, err := decodeQCContextWindowAttrs(val, scope)
+	if err != nil {
+		return nil, err
+	}
 	maxGKReworks, maxGKReworksSet, err := decodeQCGatekeeperReworks(val, scope)
 	if err != nil {
 		return nil, err
@@ -1767,6 +1777,10 @@ func decodeQCFromPlanVal(val cty.Value, plannedQC *workerspec.QCConfig, scope st
 		Profile:                   readStringAttr(val, "profile"),
 		ReasoningEffort:           readStringAttr(val, "reasoning_effort"),
 		Permission:                readStringAttr(val, "permission"),
+		ContextWindow:             contextWindow,
+		ContextWindowSet:          contextWindowSet,
+		AutoCompactTokenLimit:     autoCompact,
+		AutoCompactTokenLimitSet:  autoCompactSet,
 		MaxQCRounds:               maxRounds,
 		MaxQCNegotiationRounds:    maxNegotiationRounds,
 		MaxQCNegotiationRoundsSet: negotiationSet,
@@ -1785,6 +1799,106 @@ func decodeQCFromPlanVal(val cty.Value, plannedQC *workerspec.QCConfig, scope st
 		DisabledSkills:            readStringSliceAttr(val, "disabled_skills"),
 		Retry:                     decodeRetryOverrideFromPlanConfig(attrOrNil(val, "retry")),
 	}, nil
+}
+
+func applyPlanContextAndReadQuota(cfg *workerspec.Config, val cty.Value, scope string) error {
+	if n, ok := readOptionalInt64Attr(val, "context_window"); ok && n > 0 {
+		cfg.ContextWindow = n
+	}
+	if n, ok := readOptionalInt64Attr(val, "auto_compact_token_limit"); ok && n > 0 {
+		cfg.AutoCompactTokenLimit = n
+	}
+	if n, ok := readOptionalIntAttr(val, "read_only_call_cap"); ok && n > 0 {
+		cfg.ReadOnlyCallCap = n
+	}
+	return validateContextWindowConfig(cfg.ContextWindow, cfg.AutoCompactTokenLimit, scope)
+}
+
+func applyDeferredContextAndReadQuota(cfg *workerspec.Config, val cty.Value, scope string) error {
+	contextWindow, contextSet, err := optionalPositiveInt64Val(attrOrNil(val, "context_window"), scope+" context_window")
+	if err != nil {
+		return err
+	}
+	autoCompact, autoSet, err := optionalPositiveInt64Val(attrOrNil(val, "auto_compact_token_limit"), scope+" auto_compact_token_limit")
+	if err != nil {
+		return err
+	}
+	readOnly, readOnlySet, err := optionalPositiveIntVal(attrOrNil(val, "read_only_call_cap"), scope+" read_only_call_cap")
+	if err != nil {
+		return err
+	}
+	if contextSet {
+		cfg.ContextWindow = contextWindow
+	}
+	if autoSet {
+		cfg.AutoCompactTokenLimit = autoCompact
+	}
+	if readOnlySet {
+		cfg.ReadOnlyCallCap = readOnly
+	}
+	return validateContextWindowConfig(cfg.ContextWindow, cfg.AutoCompactTokenLimit, scope)
+}
+
+func validateContextWindowConfig(contextWindow, autoCompact int64, scope string) error {
+	if contextWindow > 0 && autoCompact > 0 && autoCompact > contextWindow {
+		return fmt.Errorf("%s auto_compact_token_limit (%d) must not exceed context_window (%d)", scope, autoCompact, contextWindow)
+	}
+	return nil
+}
+
+func optionalPositiveInt64Val(val cty.Value, scope string) (int64, bool, error) {
+	if val == cty.NilVal {
+		return 0, false, nil
+	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked.IsNull() {
+		return 0, false, nil
+	}
+	if !unmarked.IsWhollyKnown() || !unmarked.Type().Equals(cty.Number) {
+		return 0, false, fmt.Errorf("%s must be a positive integer", scope)
+	}
+	bf := unmarked.AsBigFloat()
+	if bf.IsInf() || !bf.IsInt() {
+		return 0, false, fmt.Errorf("%s must be a positive integer", scope)
+	}
+	i64, acc := bf.Int64()
+	if acc != big.Exact || i64 <= 0 {
+		return 0, false, fmt.Errorf("%s must be a positive integer", scope)
+	}
+	return i64, true, nil
+}
+
+func optionalPositiveIntVal(val cty.Value, scope string) (int, bool, error) {
+	i64, set, err := optionalPositiveInt64Val(val, scope)
+	if err != nil || !set {
+		return 0, set, err
+	}
+	if i64 > int64(math.MaxInt) {
+		return 0, false, fmt.Errorf("%s must be a positive integer", scope)
+	}
+	return int(i64), true, nil
+}
+
+func decodeQCContextWindowAttrs(val cty.Value, scope string) (int64, bool, int64, bool, error) {
+	contextWindow, contextSet, err := decodeOptionalPositiveInt64Attr(val, "context_window", "context_window_set", scope+" qc context_window")
+	if err != nil {
+		return 0, false, 0, false, err
+	}
+	autoCompact, autoSet, err := decodeOptionalPositiveInt64Attr(val, "auto_compact_token_limit", "auto_compact_token_limit_set", scope+" qc auto_compact_token_limit")
+	if err != nil {
+		return 0, false, 0, false, err
+	}
+	if err := validateContextWindowConfig(contextWindow, autoCompact, scope+" qc"); err != nil {
+		return 0, false, 0, false, err
+	}
+	return contextWindow, contextSet, autoCompact, autoSet, nil
+}
+
+func decodeOptionalPositiveInt64Attr(val cty.Value, attr, setAttr, scope string) (int64, bool, error) {
+	if hasAttr(val, setAttr) && !readBoolAttr(val, setAttr, false) {
+		return 0, false, nil
+	}
+	return optionalPositiveInt64Val(attrOrNil(val, attr), scope)
 }
 
 func decodeQCNegotiationRounds(val cty.Value, scope string) (int, error) {

@@ -3109,3 +3109,219 @@ serialized_worker "serial" {
 	require.Len(t, serialized.Workers, 1)
 	assert.Equal(t, []string{"canary"}, serialized.Workers[0].Config.Tolerations)
 }
+
+func TestContextWindowAndReadQuotaSurvivePlanArchiveLoad(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	archivePath := filepath.Join(t.TempDir(), "context-window.sofaplan")
+	extractDir := t.TempDir()
+	writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "local" {}
+
+worker "context" {
+  upstream                  = source.project
+  model                     = "deepseek-v4.1-flash-1214"
+  system_prompt             = "Keep context."
+  context_window            = 128000
+  auto_compact_token_limit  = 115200
+  read_only_call_cap        = 40
+  qc {
+    criteria                 = { correctness = "ok" }
+    model                    = "gpt-6.3-astra"
+    context_window           = 400000
+    auto_compact_token_limit = 360000
+  }
+}
+`)
+
+	planned := compileTestPlan(t, rootDir)
+	require.NoError(t, plan.SaveArchive(archivePath, planned, plan.ArchiveSource{ConfigDir: rootDir}))
+	loaded, err := plan.LoadArchive(archivePath, extractDir, plan.LoadArchiveOptions{})
+	require.NoError(t, err)
+
+	cfg, err := applyeval.EvalReadyWorker(
+		&hcl.EvalContext{},
+		nodeByAddress(t, loaded.Plan, "worker.context"),
+		applyeval.WithPlan(loaded.Plan),
+	)
+	require.NoError(t, err)
+	require.Equal(t, int64(128000), cfg.ContextWindow)
+	require.Equal(t, int64(115200), cfg.AutoCompactTokenLimit)
+	require.Equal(t, 40, cfg.ReadOnlyCallCap)
+	require.NotNil(t, cfg.QC)
+	require.Equal(t, int64(400000), cfg.QC.ContextWindow)
+	require.True(t, cfg.QC.ContextWindowSet)
+	require.Equal(t, int64(360000), cfg.QC.AutoCompactTokenLimit)
+	require.True(t, cfg.QC.AutoCompactTokenLimitSet)
+}
+
+func TestDelayedDynamicWorkerContextWindowAndReadQuotaValidation(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "local" {}
+
+worker "seed" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Seed"
+}
+
+dynamic_worker "fanout" {
+  workers = [
+    for item in jsondecodewithtype(worker.seed.work_branch, list(object({ name = string, window = number, compact = number, cap = number }))) : {
+      name                     = item.name
+      upstream                 = worker.seed
+      model                    = "gpt-5"
+      system_prompt            = "Delayed item"
+      context_window           = item.window
+      auto_compact_token_limit = item.compact
+      read_only_call_cap       = item.cap
+    }
+  ]
+}
+`)
+
+	planned := compileTestPlan(t, rootDir)
+	tests := []struct {
+		name        string
+		workBranch  string
+		wantErrPart string
+	}{
+		{name: "valid", workBranch: `[{"name":"item-a","window":128000,"compact":115200,"cap":40}]`},
+		{name: "zero context window", workBranch: `[{"name":"item-a","window":0,"compact":0,"cap":40}]`, wantErrPart: "context_window must be a positive integer"},
+		{name: "negative read cap", workBranch: `[{"name":"item-a","window":128000,"compact":115200,"cap":-1}]`, wantErrPart: "read_only_call_cap must be a positive integer"},
+		{name: "fractional read cap", workBranch: `[{"name":"item-a","window":128000,"compact":115200,"cap":1.5}]`, wantErrPart: "read_only_call_cap must be a positive integer"},
+		{name: "compact exceeds window", workBranch: `[{"name":"item-a","window":128000,"compact":130000,"cap":40}]`, wantErrPart: "auto_compact_token_limit (130000) must not exceed context_window (128000)"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			state := applyeval.RuntimeState{
+				Workers: map[string]applyeval.WorkerRuntimeResult{
+					"worker.seed": {
+						WorkBranch: tc.workBranch,
+						CommitSHA:  "1111111111111111111111111111111111111111",
+					},
+				},
+			}
+			ctx, err := applyeval.BuildEvalContext(planned, state)
+			require.NoError(t, err)
+
+			items, err := applyeval.EvalDynamicWorkerList(
+				ctx,
+				nodeByAddress(t, planned, "dynamic_worker.fanout"),
+				workerspec.ResolveInheritedWorkerDefaults(ctx),
+				applyeval.WithPlan(planned),
+			)
+			if tc.wantErrPart != "" {
+				require.ErrorContains(t, err, tc.wantErrPart)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, items, 1)
+			require.Equal(t, int64(128000), items[0].Config.ContextWindow)
+			require.Equal(t, int64(115200), items[0].Config.AutoCompactTokenLimit)
+			require.Equal(t, 40, items[0].Config.ReadOnlyCallCap)
+		})
+	}
+}
+
+func TestDeferredWorkerAndQCContextWindowValidation(t *testing.T) {
+	t.Parallel()
+
+	makeValue := func(workerAttrs, qcAttrs map[string]cty.Value) cty.Value {
+		attrs := map[string]cty.Value{
+			"context_window":           cty.NumberIntVal(128000),
+			"auto_compact_token_limit": cty.NumberIntVal(115200),
+			"read_only_call_cap":       cty.NumberIntVal(40),
+		}
+		for key, value := range workerAttrs {
+			attrs[key] = value
+		}
+		if qcAttrs != nil {
+			attrs["qc"] = cty.ObjectVal(qcAttrs)
+		}
+		return cty.ObjectVal(attrs)
+	}
+
+	planned := workerspec.Config{}
+	valid := makeValue(nil, map[string]cty.Value{
+		"context_window":           cty.NumberIntVal(400000),
+		"auto_compact_token_limit": cty.NumberIntVal(360000),
+	})
+	cfg, err := applyeval.DecodeWorkerConfigFromDeferredObjectForTest(valid, planned, "dynamic_worker.fanout[item-a]")
+	require.NoError(t, err)
+	require.Equal(t, int64(128000), cfg.ContextWindow)
+	require.Equal(t, int64(115200), cfg.AutoCompactTokenLimit)
+	require.Equal(t, 40, cfg.ReadOnlyCallCap)
+	require.NotNil(t, cfg.QC)
+	require.Equal(t, int64(400000), cfg.QC.ContextWindow)
+	require.True(t, cfg.QC.ContextWindowSet)
+	require.Equal(t, int64(360000), cfg.QC.AutoCompactTokenLimit)
+	require.True(t, cfg.QC.AutoCompactTokenLimitSet)
+
+	tests := []struct {
+		name        string
+		workerAttrs map[string]cty.Value
+		qcAttrs     map[string]cty.Value
+		wantErrPart string
+	}{
+		{
+			name:        "zero worker window",
+			workerAttrs: map[string]cty.Value{"context_window": cty.NumberIntVal(0)},
+			wantErrPart: "context_window must be a positive integer",
+		},
+		{
+			name:        "fractional worker read cap",
+			workerAttrs: map[string]cty.Value{"read_only_call_cap": cty.NumberFloatVal(1.5)},
+			wantErrPart: "read_only_call_cap must be a positive integer",
+		},
+		{
+			name:        "worker compact exceeds window",
+			workerAttrs: map[string]cty.Value{"auto_compact_token_limit": cty.NumberIntVal(130000)},
+			wantErrPart: "auto_compact_token_limit (130000) must not exceed context_window (128000)",
+		},
+		{
+			name:        "zero qc window",
+			qcAttrs:     map[string]cty.Value{"context_window": cty.NumberIntVal(0)},
+			wantErrPart: "context_window must be a positive integer",
+		},
+		{
+			name: "qc compact exceeds window",
+			qcAttrs: map[string]cty.Value{
+				"context_window":           cty.NumberIntVal(400000),
+				"auto_compact_token_limit": cty.NumberIntVal(410000),
+			},
+			wantErrPart: "auto_compact_token_limit (410000) must not exceed context_window (400000)",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			value := makeValue(tc.workerAttrs, tc.qcAttrs)
+			_, err := applyeval.DecodeWorkerConfigFromDeferredObjectForTest(value, planned, "dynamic_worker.fanout[item-a]")
+			require.ErrorContains(t, err, tc.wantErrPart)
+		})
+	}
+}

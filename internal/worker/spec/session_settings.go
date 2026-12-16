@@ -12,6 +12,9 @@ type EffectiveSessionSettings struct {
 	Model           string
 	Profile         string
 	ReasoningEffort string
+	// ContextWindow and AutoCompactTokenLimit mirror the effective session window settings.
+	ContextWindow         int64
+	AutoCompactTokenLimit int64
 	// ModelProvider is the effective model_provider block address, empty when the QC round
 	// runs without any provider.
 	ModelProvider string
@@ -32,18 +35,21 @@ type EffectiveSessionSettings struct {
 // worker settings are returned unchanged.
 func EffectiveQCSettings(worker Config) EffectiveSessionSettings {
 	effective := EffectiveSessionSettings{
-		Model:           worker.Model,
-		Profile:         worker.Profile,
-		ReasoningEffort: worker.ReasoningEffort,
-		ModelProvider:   BlockAddress(worker.ModelProvider),
-		Harness:         BlockAddress(worker.Harness),
-		Sandbox:         BlockAddress(worker.Sandbox),
+		Model:                 worker.Model,
+		Profile:               worker.Profile,
+		ReasoningEffort:       worker.ReasoningEffort,
+		ModelProvider:         BlockAddress(worker.ModelProvider),
+		Harness:               BlockAddress(worker.Harness),
+		Sandbox:               BlockAddress(worker.Sandbox),
+		ContextWindow:         worker.ContextWindow,
+		AutoCompactTokenLimit: worker.AutoCompactTokenLimit,
 	}
 	qc := worker.QC
 	if qc == nil {
 		return effective
 	}
 
+	applyQCContextWindow(&effective, worker, qc)
 	if strings.TrimSpace(qc.Model) != "" {
 		effective.Model = qc.Model
 	}
@@ -62,6 +68,23 @@ func EffectiveQCSettings(worker Config) EffectiveSessionSettings {
 		effective.HarnessOverridden = true
 	}
 	return effective
+}
+
+func applyQCContextWindow(effective *EffectiveSessionSettings, worker Config, qc *QCConfig) {
+	sameModel := strings.TrimSpace(qc.Model) == "" || strings.TrimSpace(qc.Model) == strings.TrimSpace(worker.Model)
+	if !sameModel {
+		effective.ContextWindow = 0
+		effective.AutoCompactTokenLimit = 0
+	}
+	if qc.ContextWindowSet {
+		effective.ContextWindow = qc.ContextWindow
+		if qc.ContextWindow > 0 && effective.AutoCompactTokenLimit > qc.ContextWindow && !qc.AutoCompactTokenLimitSet {
+			effective.AutoCompactTokenLimit = 0
+		}
+	}
+	if qc.AutoCompactTokenLimitSet {
+		effective.AutoCompactTokenLimit = qc.AutoCompactTokenLimit
+	}
 }
 
 // BlockAddress extracts the address attribute of a lowered block reference. It returns an
