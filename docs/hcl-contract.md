@@ -404,6 +404,9 @@ worker "implement" {
   checkpoint_every_tool_calls = 50
   checkpoint_interval         = "20m"
   checkpoint_every_rounds     = 5 # 旧字段保留兼容；新阈值任一启用时不再主导触发
+  context_window             = 128000 # 可选：会话物理上下文窗口 Token 数（正整数；省略/null 表示 0 并交由运行时默认策略）
+  auto_compact_token_limit   = 115200 # 可选：显式自动压缩触发线 Token 数（正整数，且不得大于 context_window）
+  read_only_call_cap         = 35     # 可选：Work 阶段单快照只读探索额度（正整数；省略/null 表示 0 并取运行时默认 35）
 
   tool_ids          = [go_tool.verify_task_done.id]
   mcp_tool_ids      = []
@@ -448,6 +451,8 @@ worker "implement" {
     max_qc_rounds          = 3
     max_qc_negotiation_rounds = 10 # 可选：整数 >= 0，默认 10；0 表示禁用协商直通既有返工流
     max_gatekeeper_reworks = 3 # 可选：整数 >= 0，默认 3（独立于 max_qc_rounds 计数）
+    context_window         = 400000 # 可选：QC 会话物理上下文窗口 Token 数（正整数；异构模型继承规则见下文）
+    auto_compact_token_limit = 360000 # 可选：QC 显式自动压缩触发线 Token 数（正整数，且不得大于 context_window）
 
     # 确定性守门员：在 QC 沙箱内先于 LLM QC 执行命令，校验真实退出码与干净工作树（支持 dynamic "gatekeeper"）
     gatekeeper "unit_test" {
@@ -474,6 +479,14 @@ worker "implement" {
 ```
 
 `checkpoint_every_tool_calls` 是跨回合累计的业务工具调用阈值，默认 `50`，必须是正整数；`checkpoint_interval` 是距上次成功 `sofa_checkpoint` 的墙钟时间阈值，默认 `"20m"`，必须是正时长。两者先到先得，任一触发后锁住非 `sofa_checkpoint` 工具；成功写入日记后两个阈值同时重置。`checkpoint_every_rounds` 仅为存量配置向后兼容保留：仅当上述两个新阈值都为零时，才回退到旧的回合/单回合工具调用逻辑。
+
+`worker`（含 `dynamic_worker` / `serialized_worker` 元素对象，字段与顶层 `worker` 1:1 对齐）新增三个可选的上下文窗口与只读预算属性；三项均须为正整数，省略或显式 `null` 时计划值为 `0`（表示未显式覆盖、由运行时按平台默认策略决定），显式 `0`、负数、小数或非数字在 Plan/Apply 解码期报错 `<attr> must be a positive integer`：
+
+- `context_window`（`int64 > 0`）：当前会话模型的物理上下文窗口 Token 数（例如 `128000`）。`0` 表示由运行时/插件使用底层上报窗口或平台默认值。
+- `auto_compact_token_limit`（`int64 > 0`）：显式自动压缩触发阈值 Token 数（例如 Codex `context_window = 128000` 时的 `115200`）。当它与 `context_window` 同时为正值时必须满足 `auto_compact_token_limit <= context_window`，否则报错 `auto_compact_token_limit (%d) must not exceed context_window (%d)`；`0` 表示由运行时按平台提前压缩系数折算。
+- `read_only_call_cap`（`int > 0`）：可写 `worker` Work 阶段单快照封顶只读探索额度（令牌桶容量），`0` 表示运行时默认 `35`。该上限仅作用于承担写职责的 `worker` 会话（含 `deny_feedback_mode = "blind"` 的宿主侧可控中断）；纯只读角色 `qc`、`expert1`/`expert2`、`qc-negotiation` 及 `permission_mode == "read_only"` 的 Sidecar Ask / 只读调研会话自动豁免只读总额上限，仅保留同快照完全等价查询的 3 次重复死循环防呆。因此 `qc` 块不接受 `read_only_call_cap`，声明将在 Plan/Apply 解码期报错 `unsupported argument "read_only_call_cap" in qc block`。
+
+`qc` 块新增两个可选正整数属性：`context_window` 与 `auto_compact_token_limit`（语义与校验规则同上）。QC 的窗口继承执行**异构模型安全规则**：当 `qc.model` 为空（未覆盖）或与父 `worker.model` 相同（忽略首尾空白）时，未显式声明的 `qc.context_window` / `qc.auto_compact_token_limit` 继承父 `worker` 值；当 `qc.model` 切换到与父 `worker` 不同的模型时，默认不继承父窗口（初始置 `0`，再应用 `qc` 显式声明），避免 Work 小窗口（如 128K DeepSeek）误锁 QC 大窗口模型（如 400K GPT）；显式 `qc.context_window` / `qc.auto_compact_token_limit` 始终优先，且显式将窗口降到低于继承的压缩阈值时会自动清零未显式设置的压缩阈值。上述属性在 `.sofaplan`、`dynamic_worker` / `serialized_worker` Apply 期展开与 `sofa diverge` 覆盖导出中无损往返。
 
 `qc` 块不允许声明 `sandbox`：QC 与 Gatekeeper **始终**在所属 worker 的 `sandbox` 中执行（`worker` 块内的 `qc {}`、`dynamic_worker` / `serialized_worker` 元素的对象式 `qc = { ... }` 皆同）。声明 `sandbox`（包括 `sandbox = null` 与 `sandbox = sandbox.<name>`）在 Plan/Apply 解码期报错 `unsupported argument "sandbox" in qc block`。`.sofaplan` 导出的 `qc` 对象同样不含 `sandbox` 键。
 
