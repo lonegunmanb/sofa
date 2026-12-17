@@ -21,6 +21,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/protocol"
+	corespec "github.com/lonegunmanb/sofa/nib/spec"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
@@ -36,8 +37,8 @@ type afterStepDispatch struct {
 	stepIndex int
 	epoch     uint64
 	req       daemon.ExecuteActionRequest
-	issuedAt  time.Time
-	// tolerations is the evaluated toleration set of the step, forwarded to the worker slot claim.
+	// tolerations is the dynamically evaluated toleration set of the step. Zero-slot worker
+	// selection still enforces the taint subset contract even though no scheduler lease is held.
 	tolerations []string
 }
 
@@ -99,7 +100,7 @@ func newMergeTrapDecisionCard(
 		TrapName:    req.TrapName,
 		TrapOptions: req.TrapOptions,
 		Status:      node.DecisionStatusPending,
-		Epoch:       rec.CurrentEpoch,
+		Epoch:       trapExecutionEpoch(rec),
 		CreatedAt:   time.Now().UTC(),
 	}
 }
@@ -354,7 +355,7 @@ func (a *RunActor) buildAfterStepRequest(
 	req := daemon.ExecuteActionRequest{
 		RunID:        st.RunID,
 		HostNodeAddr: rec.CanonicalAddress,
-		Epoch:        rec.CurrentEpoch,
+		Epoch:        trapExecutionEpoch(rec),
 		StepIndex:    step.Index,
 		Action: daemon.ActionNodeAddress{
 			Type: actionAddr.Type,
@@ -679,12 +680,20 @@ func afterStepOutputOf(out daemon.ActionWireValue) *WireValue {
 	return &WireValue{TypeJSON: out.TypeJSON, ValueJSON: out.ValueJSON, Unknown: out.Unknown}
 }
 
-// selectHealthyWorker picks the least loaded healthy worker process.
-func selectHealthyWorker(procs []registry.ProcessRecord) (registry.ProcessRecord, bool) {
+// selectHealthyWorker picks the least loaded healthy worker process whose taints are tolerated by
+// the step and that satisfies the sandbox execution requirement. Selection is read-only: the after
+// chain never claims or releases a registry slot.
+func selectHealthyWorker(procs []registry.ProcessRecord, tolerations []string, requireHostSandbox bool) (registry.ProcessRecord, bool) {
 	var best registry.ProcessRecord
 	found := false
 	for _, proc := range procs {
 		if proc.Status != registry.StatusHealthy || strings.TrimSpace(proc.AppID) == "" {
+			continue
+		}
+		if requireHostSandbox && !proc.AllowHostSandbox {
+			continue
+		}
+		if !corespec.ToleratesAll(tolerations, proc.Taints) {
 			continue
 		}
 		if !found || proc.ActiveSlots < best.ActiveSlots || (proc.ActiveSlots == best.ActiveSlots && proc.AppID < best.AppID) {
@@ -789,17 +798,8 @@ func (a *RunActor) OnAfterStepResult(ctx context.Context, notice *AfterStepResul
 	hostPrevStatus := rec.Status
 	hostPrevErr := rec.ErrorMessage
 
-	// A refused claim parks the step instead of failing it. The park is recorded here rather than
-	// re-planned: re-entering Reconcile from this callback would spin on a tainted pool.
-	if notice.SlotQueued {
-		return a.parkAfterStepSlot(ctx, st, rec, step, notice, hostPrevStatus, hostPrevErr)
-	}
-
 	step.DispatchInFlight = false
 	step.DispatchStartedAt = time.Time{}
-	step.NextSlotRetryAt = time.Time{}
-	a.untrackAfterSlotLeaseLocked(&st, step.SlotLeaseKey)
-	step.SlotLeaseKey = ""
 	applyAfterStepOutcome(&st, rec, step, notice)
 
 	if st.Status == RunStatusFailed {
@@ -822,7 +822,7 @@ func validateAfterStepNoticeLocked(st persistedRunState, notice *AfterStepResult
 	if rec == nil {
 		return &OnAfterStepResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: fmt.Sprintf("host node %q not found", notice.HostNodeAddr), RunStatus: st.Status}
 	}
-	if notice.Epoch > 0 && rec.CurrentEpoch > notice.Epoch {
+	if notice.Epoch > 0 && trapExecutionEpoch(rec) > notice.Epoch {
 		return &OnAfterStepResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}
 	}
 	if notice.StepIndex < 0 || notice.StepIndex >= len(rec.AfterSteps) {
@@ -833,40 +833,6 @@ func validateAfterStepNoticeLocked(st persistedRunState, notice *AfterStepResult
 		return &OnAfterStepResultResp{Accepted: false, Duplicate: true, RunStatus: st.Status}
 	}
 	return nil
-}
-
-// parkAfterStepSlot records a refused claim as QUEUED_SLOT, then unlocks and publishes.
-func (a *RunActor) parkAfterStepSlot(
-	ctx context.Context,
-	st persistedRunState,
-	rec *nodeStateRecord,
-	step *AfterStepRecord,
-	notice *AfterStepResultNotification,
-	hostPrevStatus node.NodeStatus,
-	hostPrevErr string,
-) (*OnAfterStepResultResp, error) {
-	wasQueued := step.Status == node.StatusQueuedSlot
-	step.Status = node.StatusQueuedSlot
-	step.DispatchInFlight = false
-	step.DispatchStartedAt = time.Time{}
-	step.NextSlotRetryAt = a.opts.Clock().Add(clampAfterSlotRetry(notice.RetryAfter))
-	step.ErrorMessage = notice.RetryReason
-	a.trackAfterSlotLeaseLocked(&st, step.SlotLeaseKey)
-	hostRecCopy := snapshotNodeState(rec)
-	mirrorReq := afterStepsMirrorOf(rec)
-	if err := a.saveStateLocked(ctx, st); err != nil {
-		a.mu.Unlock()
-		return nil, err
-	}
-	a.mu.Unlock()
-	a.recordAfterStepsMirror(ctx, st.RunID, hostRecCopy.CanonicalAddress, mirrorReq)
-	a.publishRunProjectionEvent(ctx, st)
-	if !wasQueued {
-		// Only the transition into QUEUED_SLOT is news; a repeated refusal of the same parked
-		// step must not amplify the node state topic.
-		a.publishNodeStateEvent(ctx, st.RunID, hostRecCopy, hostRecCopy.Status, hostPrevStatus, hostPrevErr, hostRecCopy.ErrorMessage)
-	}
-	return &OnAfterStepResultResp{Accepted: true, RunStatus: st.Status}, nil
 }
 
 // applyAfterStepOutcome folds one succeeded/failed step result into the run state.
@@ -1089,10 +1055,9 @@ func (a *RunActor) planAfterStepsForHostLocked(
 		case node.StatusPending:
 			return a.startAfterStepLocked(st, loaded, canon, rec, i, res)
 		case node.StatusQueuedSlot:
-			// A parked step re-claims only once its retry deadline elapsed and no earlier attempt
-			// is still outstanding: taints are cleared out of band, so polling them on every pass
-			// would turn a tainted pool into a hot registry loop.
-			if a.afterDispatchStillInFlight(rec.AfterSteps[i], now) || now.Before(rec.AfterSteps[i].NextSlotRetryAt) {
+			// A legacy persisted QUEUED_SLOT step retries directly. Zero-slot after chains never
+			// request a slot reservation, so no retry deadline applies.
+			if a.afterDispatchStillInFlight(rec.AfterSteps[i], now) {
 				return nil
 			}
 			return a.startAfterStepAttemptLocked(st, loaded, canon, rec, i, res, true)
@@ -1116,9 +1081,8 @@ func (a *RunActor) startAfterStepLocked(
 	return a.startAfterStepAttemptLocked(st, loaded, canon, rec, index, res, false)
 }
 
-// startAfterStepAttemptLocked dispatches an action step. A retry after a QUEUED_SLOT miss keeps the
-// step's parked status until the registry answers, so a refused claim can never look like a fresh
-// start or a regression from RUNNING back to PENDING.
+// startAfterStepAttemptLocked dispatches an action step. A legacy retry keeps the parked status
+// until the attempt starts so it can never regress from RUNNING back to PENDING.
 func (a *RunActor) startAfterStepAttemptLocked(
 	st *persistedRunState,
 	loaded *plan.LoadedArchive,
@@ -1146,8 +1110,6 @@ func (a *RunActor) startAfterStepAttemptLocked(
 		return err
 	}
 	now := a.opts.Clock()
-	leaseKey := afterActionLeaseKey(st.RunID, canon, rec.CurrentEpoch, index)
-	rec.AfterSteps[index].SlotLeaseKey = leaseKey
 	rec.AfterSteps[index].DispatchInFlight = true
 	rec.AfterSteps[index].DispatchStartedAt = now
 	if !retry {
@@ -1156,62 +1118,11 @@ func (a *RunActor) startAfterStepAttemptLocked(
 	res.afterDispatches = append(res.afterDispatches, afterStepDispatch{
 		hostCanon:   canon,
 		stepIndex:   index,
-		epoch:       rec.CurrentEpoch,
+		epoch:       trapExecutionEpoch(rec),
 		req:         req,
-		issuedAt:    now,
 		tolerations: tolerations,
 	})
 	return nil
-}
-
-// afterActionLeaseKey is the deterministic registry lease key of one after action step. Encoding
-// (run, host, epoch, step) keeps a retry of the same attempt idempotent and lets a stale claim be
-// released without any extra persisted Dapr key.
-func afterActionLeaseKey(runID, hostCanon string, epoch uint64, stepIndex int) string {
-	return fmt.Sprintf("after-action/%s/%s/e%d/s%d", runID, hostCanon, epoch, stepIndex)
-}
-
-// afterTrapLeaseKey is the deterministic registry lease key of one polling trap attempt. The token
-// makes every attempt a distinct short-lived probe that never outlives the poll it serves.
-func afterTrapLeaseKey(runID, hostCanon string, epoch uint64, stepIndex int, token time.Time) string {
-	return fmt.Sprintf("after-trap/%s/%s/e%d/s%d/t%d", runID, hostCanon, epoch, stepIndex, token.UnixNano())
-}
-
-// trackAfterSlotLeaseLocked records a lease key the chain parked so a cancellation can release it.
-// Only a refused claim is tracked: a granted lease lives exactly as long as the call that holds it.
-func (a *RunActor) trackAfterSlotLeaseLocked(st *persistedRunState, leaseKey string) {
-	if leaseKey == "" || slices.Contains(st.AfterSlotLeases, leaseKey) {
-		return
-	}
-	st.AfterSlotLeases = append(st.AfterSlotLeases, leaseKey)
-}
-
-// untrackAfterSlotLeaseLocked drops a parked key whose step settled or was re-granted, so the
-// release sweep can never fire a second, meaningless release for it.
-func (a *RunActor) untrackAfterSlotLeaseLocked(st *persistedRunState, leaseKey string) {
-	if leaseKey == "" || len(st.AfterSlotLeases) == 0 {
-		return
-	}
-	kept := st.AfterSlotLeases[:0]
-	for _, key := range st.AfterSlotLeases {
-		if key == leaseKey {
-			continue
-		}
-		kept = append(kept, key)
-	}
-	st.AfterSlotLeases = kept
-}
-
-// clampAfterSlotRetry bounds the registry's suggested retry delay so a parked after step neither
-// hot-loops on a zero delay nor waits longer than the registry's own claim retry interval.
-func clampAfterSlotRetry(d time.Duration) time.Duration {
-	if d < time.Second {
-		return time.Second
-	}
-	if d > registry.DefaultClaimRetryInterval {
-		return registry.DefaultClaimRetryInterval
-	}
-	return d
 }
 
 // afterDispatchGrace bounds how long a dispatched step may stay unanswered before the planner
@@ -1228,89 +1139,6 @@ func (a *RunActor) afterDispatchStillInFlight(step AfterStepRecord, now time.Tim
 		return true
 	}
 	return now.Sub(step.DispatchStartedAt) <= afterDispatchGrace
-}
-
-// reconcileAfterSlotLeasesLocked gives back the queued worker slots whose owning step is no longer
-// parked. The ledger is the only place a queued key outlives a reset, rerun, pause or delete, so
-// reconciling it is what keeps a stale reservation from holding capacity on a tainted pool.
-func (a *RunActor) reconcileAfterSlotLeasesLocked(st *persistedRunState, res *reconcilePlanResult) {
-	if len(st.AfterSlotLeases) == 0 {
-		return
-	}
-	live := make(map[string]struct{}, len(st.AfterSlotLeases))
-	// A paused, pausing or deleting run dispatches nothing, so every parked entry it holds is
-	// dead weight on the pool: releasing them all is what makes PauseRun(immediate)/DeleteRun
-	// give back a queued item instead of leaking it until the run is resumed or deleted.
-	if st.Status == RunStatusRunning {
-		for _, rec := range st.Nodes {
-			if rec == nil {
-				continue
-			}
-			for i := range rec.AfterSteps {
-				if rec.AfterSteps[i].Status != node.StatusQueuedSlot {
-					continue
-				}
-				if key := strings.TrimSpace(rec.AfterSteps[i].SlotLeaseKey); key != "" {
-					live[key] = struct{}{}
-				}
-			}
-		}
-	}
-	kept := make([]string, 0, len(st.AfterSlotLeases))
-	for _, key := range st.AfterSlotLeases {
-		if _, ok := live[key]; ok {
-			kept = append(kept, key)
-			continue
-		}
-		res.afterSlotReleases = append(res.afterSlotReleases, key)
-	}
-	if len(kept) == len(st.AfterSlotLeases) {
-		return
-	}
-	st.AfterSlotLeases = kept
-	res.persist = true
-}
-
-// releaseStaleAfterSlotLeases runs the release ledger of a pass that may not plan at all (a paused
-// or terminal run). The registry call stays outside the actor lock.
-func (a *RunActor) releaseStaleAfterSlotLeases(ctx context.Context) {
-	if a.opts.SlotManager == nil {
-		return
-	}
-	a.mu.Lock()
-	st, exists, err := a.loadStateLocked(ctx)
-	if err != nil || !exists || len(st.AfterSlotLeases) == 0 {
-		a.mu.Unlock()
-		return
-	}
-	var res reconcilePlanResult
-	a.reconcileAfterSlotLeasesLocked(&st, &res)
-	var saveErr error
-	if len(res.afterSlotReleases) > 0 {
-		saveErr = a.saveStateLocked(ctx, st)
-	}
-	a.mu.Unlock()
-	if saveErr != nil {
-		return
-	}
-	a.releaseAfterSlotLeases(ctx, res.afterSlotReleases)
-}
-
-// releaseAfterSlotLeases releases queued after-chain slot reservations. It is best effort: a
-// registry hiccup must never fail a run, and the ledger retries the release on the next pass.
-func (a *RunActor) releaseAfterSlotLeases(ctx context.Context, keys []string) {
-	if a.opts.SlotManager == nil || len(keys) == 0 {
-		return
-	}
-	for _, key := range keys {
-		key = strings.TrimSpace(key)
-		if key == "" {
-			continue
-		}
-		releaseCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultStepRPCTimeout)
-		_, _ = a.opts.SlotManager.ReleaseSlot(releaseCtx, &registry.ReleaseSlotReq{LeaseKey: key})
-		cancel()
-	}
 }
 
 // suspendOnTrapStepLocked parks a trap step in a zero-slot suspension:
@@ -1386,9 +1214,22 @@ func (a *RunActor) armTrapHumanStepLocked(
 	if err != nil {
 		return err
 	}
+	if a.opts.DecisionClient != nil {
+		// The nib Decision Center is shared across runs, so its deterministic id must be
+		// scoped by run id as well as the host/node address.
+		req.CardID = nibTrapDecisionIDForAttempt(st.RunID, canon, index, trapExecutionEpoch(rec), rec.AfterSteps[index].TrapCardAttempt)
+	}
 	step := &rec.AfterSteps[index]
 	step.Status = node.StatusWaitingHuman
 	step.TrapCardID = req.CardID
+	if a.opts.DecisionClient != nil {
+		upsertNibTrapCardMetadata(st, buildNibTrapMetadataCard(st, canon, rec, req, a.opts.Clock().UTC()))
+		res.nibDecisions = append(res.nibDecisions, nibDecisionCreateAction{
+			owner: nibTrapDecisionOwner(st.RunID, canon, index, trapExecutionEpoch(rec)),
+			req:   req,
+		})
+		return nil
+	}
 	if rec.Kind == "merge" {
 		// A merge host has no NodeActor, so the RunActor owns the card.
 		st.TrapDecisions = append(st.TrapDecisions, newMergeTrapDecisionCard(st, canon, rec, req))
@@ -1410,6 +1251,19 @@ func (a *RunActor) ensureTrapHumanCardLocked(
 	step := rec.AfterSteps[index]
 	if step.TrapCardID == "" {
 		return a.armTrapHumanStepLocked(st, loaded, canon, rec, index, res)
+	}
+	if a.opts.DecisionClient != nil {
+		req, err := a.buildTrapHumanCardRequest(st, loaded, canon, rec, index)
+		if err != nil {
+			return err
+		}
+		req.CardID = step.TrapCardID
+		upsertNibTrapCardMetadata(st, buildNibTrapMetadataCard(st, canon, rec, req, a.opts.Clock().UTC()))
+		res.nibDecisions = append(res.nibDecisions, nibDecisionCreateAction{
+			owner: nibTrapDecisionOwner(st.RunID, canon, index, trapExecutionEpoch(rec)),
+			req:   req,
+		})
+		return nil
 	}
 	if rec.Kind == "merge" {
 		return nil
@@ -1466,7 +1320,7 @@ func (a *RunActor) buildTrapHumanCardRequest(
 	return &node.RaiseTrapDecisionReq{
 		RunID:       st.RunID,
 		NodeAddr:    canon,
-		CardID:      trapHumanCardID(canon, index, rec.CurrentEpoch),
+		CardID:      trapHumanCardID(canon, index, trapExecutionEpoch(rec)),
 		Prompt:      prompt,
 		TrapType:    "human",
 		TrapName:    readCtyStringAttr(trapNode.Config, "name"),
@@ -1538,6 +1392,9 @@ func (a *RunActor) expireTrapTimerStepLocked(
 
 // applyTrapSuspensionActions performs the trap side effects that must not run under the lock.
 func (a *RunActor) applyTrapSuspensionActions(ctx context.Context, st persistedRunState, res reconcilePlanResult) {
+	for _, decision := range res.nibDecisions {
+		a.ensureNibTrapDecision(ctx, decision)
+	}
 	for _, card := range res.trapCards {
 		if a.opts.NodeController == nil {
 			continue
@@ -1577,7 +1434,6 @@ func (a *RunActor) applyTrapSuspensionActions(ctx context.Context, st persistedR
 	for _, act := range res.trapPolls {
 		if a.opts.TaskDispatcher != nil {
 			a.opts.TaskDispatcher.DispatchTrapPoll(ctx, TrapPollTaskRequest{
-				Tolerations:  act.tolerations,
 				RunID:        st.RunID,
 				HostNodeAddr: act.hostCanon,
 				Epoch:        act.epoch,
@@ -1585,6 +1441,7 @@ func (a *RunActor) applyTrapSuspensionActions(ctx context.Context, st persistedR
 				Token:        act.token,
 				Reason:       act.reason,
 				Req:          act.req,
+				Tolerations:  act.tolerations,
 			})
 			continue
 		}
@@ -1747,7 +1604,7 @@ func (a *RunActor) dispatchAfterStep(ctx context.Context, act afterStepDispatch)
 	if rec != nil && act.stepIndex >= 0 && act.stepIndex < len(rec.AfterSteps) {
 		status = rec.AfterSteps[act.stepIndex].Status
 	}
-	if rec == nil || rec.CurrentEpoch != act.epoch || st.ManualPaused || isTerminalRunStatus(st.Status) ||
+	if rec == nil || trapExecutionEpoch(rec) != act.epoch || st.ManualPaused || isTerminalRunStatus(st.Status) ||
 		status != node.StatusRunning && status != node.StatusQueuedSlot {
 		a.mu.Unlock()
 		return
@@ -1761,5 +1618,5 @@ func (a *RunActor) dispatchAfterStep(ctx context.Context, act afterStepDispatch)
 // executeAfterStep delegates to the shared executor so the in-process and the dispatched path run
 // exactly the same selection and invocation logic.
 func (a *RunActor) executeAfterStep(ctx context.Context, act afterStepDispatch) *AfterStepResultNotification {
-	return executeAfterStepTask(ctx, a.opts.ActionDispatcher, a.opts.ProcessLister, a.opts.SlotManager, act)
+	return executeAfterStepTask(ctx, a.opts.ActionDispatcher, a.opts.ProcessLister, act)
 }

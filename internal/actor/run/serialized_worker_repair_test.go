@@ -406,6 +406,7 @@ serialized_worker "impl" {
 	h.completeNode(t, serializedAddr("slice-0"), git.WorkBranchName(h.runID, serializedAddr("slice-0")), shaW1, nil)
 	awaitPolls(t, h, 1)
 	awaitAfterStepStatus(t, h, serializedAddr("slice-0"), 0, node.StatusArmed)
+	awaitAfterStepSettled(t, h, serializedAddr("slice-0"), 0)
 
 	require.Never(t, func() bool {
 		return h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1")).startCalls > 0

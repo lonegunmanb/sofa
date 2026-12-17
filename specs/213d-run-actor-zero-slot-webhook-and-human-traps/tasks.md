@@ -1,0 +1,24 @@
+# Tasks: 213d
+
+- [x] T001 Audit current after-chain trap and slot-holder paths; confirm nib Decision Center client methods.
+- [x] T002 Add tests for zero-slot webhook traps and taskless nib Decision Center human traps.
+- [x] T003 Remove `AfterSlotManager` slot-lease behavior and all `ClaimSlot`/`ReleaseSlot` calls from the after chain and task dispatcher.
+- [x] T004 Converge webhook-class traps (`probe`/`github_pr`) to zero-slot control-plane state advancement with read-only worker selection.
+- [x] T005 Wire human traps through nib Decision Center (`CreateDecision`/`ListDecisions`) without empty Tasks, including `ListDecisions` projection and Reconcile answer completion.
+- [x] T006 Update `after_taints_test.go` and `self_host_pipeline_test.go` for the new zero-slot and zero-empty-Task contracts.
+- [x] T007 Run `go test ./internal/actor/run/...` and `go run ./scripts/check-go-quality.go`.
+- [x] T008 Write `summary.md` and finalize artifacts.
+- [x] T009 QC-001: Skip legacy `NodeController` fan-out in `ListDecisions` when absent; cover scoped and unscoped nib-only listings.
+- [x] T010 QC-002: Complete nib-only trap rework by advancing epoch/generation and re-dispatching without `AdvanceForRework`; cover fresh gate and replay idempotence.
+- [x] T011 QC-003: Persist and project evaluated human-trap card metadata (options, labels, required-feedback flags, trap identity, commit SHA and snapshot).
+- [x] T012 QC-004: Derive trap routing from one declared human choice and enforce required feedback; cover conflicting-outcome and outcome-only payloads.
+- [x] T013 QC-005: Rotate invalid nib human-trap answers to a fresh taskless card id so correction succeeds without replaying the rejected answer.
+- [x] T014 QC-006: Enforce worker taint/toleration eligibility in zero-slot action and polling-trap selection; cover mixed and no-eligible worker pools.
+- [x] T015 QC-007: Add RunActor control-plane `OnWebhookTrapObservation` transition and test zero-slot advancement without a worker poll or placeholder task.
+- [x] T016 QC-008: Clarify the self-host slot assertion as residual-lease verification; re-run unit tests and the quality gate.
+- [x] T017 QC-009: Make PR_CLOSED `continue_rework` advance epoch/generation locally in nib-only mode without arming a legacy fallback guard; cover fresh dispatch and replay idempotence with a nil `NodeController`.
+- [x] T018 QC-010: Reject PR_CLOSED for non-`github_pr` traps before mutating step or reminder state on both webhook and poll-reply paths; preserve ARMED/reminder/no-card state and subsequent PASS.
+- [x] T019 QC-011: Add one authoritative `trapExecutionEpoch` helper (`MergeEpoch` for merge hosts, `CurrentEpoch` otherwise) and apply it to taskless human-trap card IDs, owner correlation, metadata, answer matching and rotations; cover merge epoch-1 approval, rerun to epoch 2 with a different commit, and distinct epoch-2 card issuance.
+- [x] T020 QC-012: Apply `trapExecutionEpoch` consistently to poll reminders, poll actions/replies, webhook request validation and response fencing; cover stale epoch-1 PASS replay after merge rerun and valid epoch-2 advancement.
+- [x] T021 QC-013: Pass host-sandbox requirements into the read-only zero-slot worker selector for actions and probes, filtering out `AllowHostSandbox=false` workers before load ranking; cover mixed host eligibility with zero slot claims.
+- [x] T022 QC-014: Sync the worker trap epoch with fresh nib-only rerun generations when `NodeController == nil`, fence stale webhook observations, and require a fresh pending human decision after rerun; cover fresh card issuance, stale PASS rejection, and fresh epoch-2 observation.

@@ -464,7 +464,7 @@ func TestNibTerminalAckPRClosedReworkAdvancesGeneration(t *testing.T) {
 	rec := st.Nodes["worker.w1"]
 	card := &node.DecisionCard{CardID: "card-1", Epoch: 1, TrapName: "pr:check"}
 	step := &AfterStepRecord{Address: "worker.w1::after[pr]", Status: node.StatusWaitingHuman}
-	applyPRClosedContinueRework(st, rec, card, step, "42")
+	applyPRClosedContinueRework(st, rec, card, step, "42", false)
 	assert.Equal(t, uint64(2), rec.Generation)
 	assert.Empty(t, rec.TaskID)
 	assert.Zero(t, rec.TerminalAdoptedGen)
