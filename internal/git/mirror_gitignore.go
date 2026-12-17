@@ -148,7 +148,7 @@ func readMirrorGitignore(root *os.Root, rel string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, nil
 	}
-	f, err := root.Open(rel)
+	f, err := openMirrorRegularFile(root, rel)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
