@@ -204,6 +204,15 @@ func (s *domainTaskStore) SubmitDecision(context.Context, *task.SubmitDecisionRe
 	return &task.SubmitDecisionResp{Accepted: true}, nil
 }
 
+func (s *domainTaskStore) WaitHuman(_ context.Context, req *task.WaitHumanReq) (*task.WaitHumanResp, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.states[req.TaskID]
+	_, resp := taskdomain.WaitHuman(&state, req, s.now())
+	s.states[req.TaskID] = state
+	return resp, nil
+}
+
 func (s *domainTaskStore) BindLease(_ context.Context, req *task.BindLeaseReq) (*task.BindLeaseResp, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
