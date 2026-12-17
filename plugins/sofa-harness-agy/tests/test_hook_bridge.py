@@ -137,8 +137,8 @@ async def test_hook_bridge_always_exits_zero_and_fails_closed_on_socket_error() 
     assert received[0]["tool_call_id"] == "tc-1"
 
 
-async def test_hook_bridge_allow_deny_host_tool_bypass_and_post_tool_context() -> None:
-    # 1. Allowed PreToolUse forwards additionalContext and overwrite arguments.
+async def test_hook_bridge_allow_deny_host_tool_bypass_and_strict_post_tool_output() -> None:
+    # 1. Allowed PreToolUse emits strict allow only (additionalContext is dropped by agy).
     server, port, _ = await _one_shot_bridge(
         {
             "allow": True,
@@ -160,9 +160,7 @@ async def test_hook_bridge_allow_deny_host_tool_bypass_and_post_tool_context() -
         await server.wait_closed()
     assert rc == 0
     data = json.loads(out)
-    assert data["decision"] == "allow"
-    assert data["additionalContext"] == "read-only quota low"
-    assert data["overwrite"] == {"Path": "safe.md"}
+    assert data == {"decision": "allow"}
 
     # 2. Host tools bypass the bridge entirely even when the port is closed.
     for tool_name in ("mcp_sofa_sofa_checkpoint", "sofa_checkpoint"):
@@ -184,7 +182,7 @@ async def test_hook_bridge_allow_deny_host_tool_bypass_and_post_tool_context() -
     assert rc == 0
     assert json.loads(out) == {"decision": "allow"}
 
-    # 4. PostToolUse appends additionalContext to the existing tool output.
+    # 4. PostToolUse strictly emits {} and never erases tool output or adds illegal fields.
     server, port, received = await _one_shot_bridge({"additional_context": "Budget 10/35"})
     try:
         payload = json.dumps(
@@ -211,14 +209,11 @@ async def test_hook_bridge_allow_deny_host_tool_bypass_and_post_tool_context() -
         await server.wait_closed()
     assert rc == 0
     data = json.loads(out)
-    assert data["decision"] == "allow"
-    assert data["additionalContext"] == "Budget 10/35"
-    assert "package main" in data["overwriteResult"]
-    assert "Budget 10/35" in data["overwriteResult"]
+    assert data == {}
     assert received[0]["op"] == "post_tool_use"
     assert received[0]["tool_call_id"] == "tc-post-1"
 
-    # 5. PostToolUse without additional context leaves output unchanged.
+    # 5. PostToolUse without additional context still strictly emits {}.
     server, port, _ = await _one_shot_bridge({"additional_context": ""})
     try:
         rc, out, _ = await _run_hook(
@@ -233,11 +228,10 @@ async def test_hook_bridge_allow_deny_host_tool_bypass_and_post_tool_context() -
         await server.wait_closed()
     assert rc == 0
     data = json.loads(out)
-    assert data["decision"] == "allow"
-    assert "overwriteResult" not in data
+    assert data == {}
 
 
-async def test_hook_bridge_post_tool_socket_error_exits_zero_and_fails_closed() -> None:
+async def test_hook_bridge_post_tool_use_strict_empty_on_all_paths() -> None:
     payload = json.dumps(
         {
             "hookEventName": "PostToolUse",
@@ -245,6 +239,8 @@ async def test_hook_bridge_post_tool_socket_error_exits_zero_and_fails_closed() 
             "result": "ok",
         }
     )
+
+    # 1. Bridge error -> exit 0 and strict {} (no illegal decision/additionalContext).
     rc, out, _ = await _run_hook(
         payload,
         {
@@ -254,9 +250,38 @@ async def test_hook_bridge_post_tool_socket_error_exits_zero_and_fails_closed() 
         },
     )
     assert rc == 0
-    data = json.loads(out)
-    assert data["decision"] == "deny"
-    assert data["reason"]
+    assert json.loads(out) == {}
+
+    # 2. Host-tool short-circuit on PostToolUse -> strict {}.
+    host_payload = json.dumps(
+        {
+            "hookEventName": "PostToolUse",
+            "toolCall": {"id": "tc-host-post", "name": "mcp_sofa_sofa_checkpoint", "args": {}},
+            "result": "done",
+        }
+    )
+    rc, out, _ = await _run_hook(
+        host_payload,
+        {"SOFA_HOOK_BRIDGE_PORT": str(_closed_port())},
+    )
+    assert rc == 0
+    assert json.loads(out) == {}
+
+    # 3. Bridge success with context still returns strict {}.
+    server, port, _ = await _one_shot_bridge({"additional_context": "must be ignored"})
+    try:
+        rc, out, _ = await _run_hook(
+            payload,
+            {
+                "SOFA_HOOK_BRIDGE_PORT": str(port),
+                "SOFA_MCP_BRIDGE_TOKEN": "tok",
+            },
+        )
+    finally:
+        server.close()
+        await server.wait_closed()
+    assert rc == 0
+    assert json.loads(out) == {}
 
 
 async def test_hook_bridge_timeout_exits_zero_and_fails_closed() -> None:

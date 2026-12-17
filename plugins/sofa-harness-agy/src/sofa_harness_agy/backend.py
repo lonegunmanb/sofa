@@ -104,14 +104,67 @@ class AgentBackend(Protocol):
 
 
 _AGY_READ_TOOL_NAMES = frozenset(
-    {"view_file", "read_file", "grep_search", "find_by_name", "list_dir"}
+    {
+        "view_file",
+        "read_file",
+        "grep_search",
+        "find_by_name",
+        "list_dir",
+        "list_directory",
+        "search_directory",
+        "find_file",
+        "view_file_outline",
+        "view_code_item",
+        "view_content_chunk",
+        "command_status",
+        "read_terminal",
+        "read_notebook",
+        "read_url_content",
+        "search_web",
+        "list_resources",
+        "read_resource",
+        "tool_search",
+        "skill_lookup",
+    }
 )
+_AGY_READ_TOOL_KINDS = frozenset({"read", "search", "fetch"})
 _AGY_WRITE_TOOL_NAMES = frozenset(
-    {"write_file", "edit_file", "create_file", "delete_file"}
+    {
+        "write_file",
+        "edit_file",
+        "create_file",
+        "delete_file",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "client_create_file",
+        "edit_notebook",
+        "notebook_edit",
+        "delete_directory",
+        "move",
+    }
 )
 _AGY_WRITE_TOOL_KINDS = frozenset({"edit", "delete", "move"})
-_AGY_EXEC_TOOL_NAMES = frozenset({"run_command", "bash", "sh"})
+_AGY_EXEC_TOOL_NAMES = frozenset(
+    {
+        "run_command",
+        "bash",
+        "sh",
+        "send_command_input",
+        "shell_exec",
+        "execute_notebook",
+        "notebook_execution",
+    }
+)
 _COMMAND_PREVIEW_MAX_CHARS = 4096
+
+
+def strip_agy_tool_prefix(tool_name: str) -> str:
+    """Normalize optional AGY ``default_api:`` tool-name prefixes."""
+    name = (tool_name or "").strip()
+    while name.lower().startswith("default_api:"):
+        name = name[len("default_api:") :].strip()
+    return name
 
 
 def _extract_command_preview(raw_input: Any) -> str:
@@ -128,13 +181,19 @@ def classify_agy_tool(
     tool_name: str, raw_input: Any, tool_kind: str = ""
 ) -> tuple[int, str]:
     """Map AGY built-in tools / ACP kinds to host ToolCategory and preview."""
-    name = (tool_name or "").strip()
+    name = strip_agy_tool_prefix(tool_name)
     kind = (tool_kind or "").strip().lower()
     if name in _AGY_READ_TOOL_NAMES:
         return harness_pb2.TOOL_CATEGORY_READ, ""
-    if name in _AGY_WRITE_TOOL_NAMES or kind in _AGY_WRITE_TOOL_KINDS:
+    if name in _AGY_WRITE_TOOL_NAMES:
         return harness_pb2.TOOL_CATEGORY_WRITE, ""
-    if name in _AGY_EXEC_TOOL_NAMES or kind == "execute":
+    if name in _AGY_EXEC_TOOL_NAMES:
+        return harness_pb2.TOOL_CATEGORY_EXEC, _extract_command_preview(raw_input)
+    if kind in _AGY_READ_TOOL_KINDS:
+        return harness_pb2.TOOL_CATEGORY_READ, ""
+    if kind in _AGY_WRITE_TOOL_KINDS:
+        return harness_pb2.TOOL_CATEGORY_WRITE, ""
+    if kind == "execute":
         return harness_pb2.TOOL_CATEGORY_EXEC, _extract_command_preview(raw_input)
     return harness_pb2.TOOL_CATEGORY_UNSPECIFIED, ""
 
@@ -416,6 +475,10 @@ class GoogleAntigravitySession:
         self._agent: Any = None
         self._entered = False
         self._tool_call_names: dict[str, str] = {}
+        self._tool_command_previews: dict[str, str] = {}
+        self._active_tool_calls: list[tuple[str, str, bool]] = []
+        self._last_tool_call_id = ""
+        self._last_command_preview = ""
         self._temp_stage_root: str | None = None
 
     async def start(self) -> None:
@@ -479,10 +542,15 @@ class GoogleAntigravitySession:
             cb = self._callbacks
             if cb is None:
                 return ag_types.HookResult(allow=True)
-            call_id = call.id or f"tc-{uuid.uuid4().hex[:12]}"
+            explicit_call_id = call.id or ""
+            call_id = explicit_call_id or f"tc-{uuid.uuid4().hex[:12]}"
             self._tool_call_names[call_id] = name
             args_bytes = json.dumps(call.args or {}).encode("utf-8")
             tool_category, command_preview = classify_agy_tool(name, call.args)
+            self._tool_command_previews[call_id] = command_preview
+            self._active_tool_calls.append((call_id, name, bool(explicit_call_id)))
+            self._last_tool_call_id = call_id
+            self._last_command_preview = command_preview
             decision = await cb.pre_tool_use(
                 call_id, name, args_bytes, tool_category, command_preview
             )
@@ -513,10 +581,35 @@ class GoogleAntigravitySession:
             cb = self._callbacks
             if cb is None:
                 return
-            call_id = result.id or f"tc-{uuid.uuid4().hex[:12]}"
+            result_call_id = result.id or ""
+            call_id = result_call_id
+            active_index = next(
+                (
+                    idx
+                    for idx, (active_id, active_name, _) in enumerate(self._active_tool_calls)
+                    if (result_call_id and active_id == result_call_id)
+                    or active_name == name
+                ),
+                None,
+            )
+            active_id = ""
+            if active_index is not None:
+                active_id, _, had_explicit_id = self._active_tool_calls.pop(active_index)
+                if not had_explicit_id or not result_call_id:
+                    call_id = active_id
+            if not call_id:
+                call_id = self._last_tool_call_id or f"tc-{uuid.uuid4().hex[:12]}"
+            command_preview = self._tool_command_previews.pop(call_id, "")
+            if not command_preview and active_id and active_id != call_id:
+                command_preview = self._tool_command_previews.pop(active_id, "")
+            if not command_preview:
+                command_preview = self._last_command_preview
+            if call_id == self._last_tool_call_id:
+                self._last_tool_call_id = ""
+                self._last_command_preview = ""
             err_msg = result.error or (str(result.exception) if result.exception else "")
             succeeded = result.error is None and result.exception is None
-            await cb.post_tool_use(call_id, name, succeeded, err_msg)
+            await cb.post_tool_use(call_id, name, succeeded, err_msg, command_preview)
 
         @ag_hooks.on_tool_error
         async def _on_tool_error(exc: Exception) -> str | None:
@@ -531,6 +624,10 @@ class GoogleAntigravitySession:
             await self.start()
 
         self._callbacks = callbacks
+        self._active_tool_calls.clear()
+        self._tool_command_previews.clear()
+        self._last_tool_call_id = ""
+        self._last_command_preview = ""
         message_id = f"msg-{turn_id}"
         text_parts: list[str] = []
         response = None

@@ -897,7 +897,7 @@ async def test_get_capabilities_reports_inline_mode_in_isolated_home(
     servicer = AgentHarnessServicer()
     resp = await servicer.GetCapabilities(harness_pb2.GetCapabilitiesRequest(), _DummyContext())
     assert resp.deny_feedback_mode == harness_pb2.DENY_FEEDBACK_MODE_INLINE
-    assert resp.supports_post_tool_context is True
+    assert resp.supports_post_tool_context is False
 
 
 async def test_open_session_forwards_window_tokens_from_request_and_options() -> None:

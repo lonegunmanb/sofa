@@ -93,24 +93,6 @@ def _extract_tool_call(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _extract_result_text(payload: dict[str, Any]) -> str:
-    for key in ("result", "toolResult", "tool_result", "output"):
-        value = payload.get(key)
-        if isinstance(value, str):
-            return value
-    response = payload.get("tool_response")
-    if response is None:
-        response = payload.get("toolResponse")
-    if isinstance(response, str):
-        return response
-    if isinstance(response, dict):
-        for key in ("output", "stdout", "text", "result"):
-            value = response.get(key)
-            if isinstance(value, str):
-                return value
-    return ""
-
-
 def _extract_exit_code(payload: dict[str, Any]) -> int | None:
     for source in (
         payload,
@@ -128,6 +110,9 @@ def _extract_exit_code(payload: dict[str, Any]) -> int | None:
 
 
 def _is_sofa_host_tool(name: str, args: dict[str, Any]) -> bool:
+    name = name.strip()
+    while name.lower().startswith("default_api:"):
+        name = name[len("default_api:") :].strip()
     if not name:
         return False
     configured = os.environ.get("SOFA_HOST_TOOL_NAMES", "")
@@ -187,42 +172,28 @@ def _bridge_rpc(payload: dict[str, Any]) -> dict[str, Any]:
     return response
 
 
-def _append_context(result_text: str, additional: str) -> str:
-    additional = additional.strip()
-    if not additional:
-        return result_text
-    if not result_text:
-        return additional
-    return f"{result_text}\n\n{additional}"
-
-
 def _dispatch_post_tool_use(payload: dict[str, Any], tool: dict[str, Any]) -> dict[str, Any]:
     error = _first_str(payload.get("error"), payload.get("error_message"))
     succeeded = not bool(error) and payload.get("succeeded", True) is not False
     exit_code = _extract_exit_code(payload)
-    response = _bridge_rpc(
-        {
-            "op": "post_tool_use",
-            "tool_call_id": tool["id"],
-            "tool_name": tool["name"],
-            "tool_kind": tool["kind"],
-            "arguments": tool["args"],
-            "succeeded": succeeded,
-            "error_message": error,
-            "command_preview": _first_str(payload.get("command_preview")),
-            "exit_code": exit_code,
-            "has_exit_code": exit_code is not None,
-        }
-    )
-    additional = _first_str(
-        response.get("additional_context"),
-        response.get("additionalContext"),
-    )
-    out: dict[str, Any] = {"decision": "allow"}
-    if additional:
-        out["additionalContext"] = additional
-        out["overwriteResult"] = _append_context(_extract_result_text(payload), additional)
-    return out
+    try:
+        _bridge_rpc(
+            {
+                "op": "post_tool_use",
+                "tool_call_id": tool["id"],
+                "tool_name": tool["name"],
+                "tool_kind": tool["kind"],
+                "arguments": tool["args"],
+                "succeeded": succeeded,
+                "error_message": error,
+                "command_preview": _first_str(payload.get("command_preview")),
+                "exit_code": exit_code,
+                "has_exit_code": exit_code is not None,
+            }
+        )
+    except BaseException:  # noqa: BLE001 - post-tool hooks are advisory; never break protojson
+        pass
+    return {}
 
 
 def _dispatch_pre_tool_use(tool: dict[str, Any]) -> dict[str, Any]:
@@ -241,23 +212,15 @@ def _dispatch_pre_tool_use(tool: dict[str, Any]) -> dict[str, Any]:
             response.get("deny_reason"),
         ) or "blocked by sofa gate"
         return {"decision": "deny", "reason": reason}
-    out: dict[str, Any] = {"decision": "allow"}
-    context = _first_str(
-        response.get("additional_context"),
-        response.get("additionalContext"),
-    )
-    if context:
-        out["additionalContext"] = context
-    modified = response.get("modified_arguments")
-    if isinstance(modified, dict) and modified:
-        out["overwrite"] = modified
-    return out
+    return {"decision": "allow"}
 
 
 def _dispatch_hook(payload: dict[str, Any]) -> dict[str, Any]:
     event = _extract_event(payload)
     tool = _extract_tool_call(payload)
     if _is_sofa_host_tool(tool["name"], tool["args"]):
+        if event == "post_tool_use":
+            return {}
         return {"decision": "allow"}
     if event == "post_tool_use":
         return _dispatch_post_tool_use(payload, tool)
