@@ -45,6 +45,7 @@ BUILTIN_TOOL_NAMES = (
     "Bash",
     "BashOutput",
     "KillBash",
+    "KillShell",
     "Glob",
     "Grep",
     "LS",
@@ -54,24 +55,66 @@ BUILTIN_TOOL_NAMES = (
     "MultiEdit",
     "Write",
     "NotebookEdit",
+    "NotebookWrite",
     "WebFetch",
     "WebSearch",
     "TodoWrite",
     "SlashCommand",
     "ExitPlanMode",
+    "EnterPlanMode",
+    "EnterWorktree",
+    "ExitWorktree",
+    "Workflow",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "ScheduleWakeup",
+    "Monitor",
+    "PowerShell",
+    "TaskCreate",
+    "TaskUpdate",
+    "TaskList",
+    "TaskGet",
+    "TaskStop",
+    "TaskOutput",
+    "ListAgents",
+    "Skill",
+    "AskUserQuestion",
+    "ListMcpResourcesTool",
+    "ReadMcpResourceTool",
 )
 # Tools force-denied for read-only (QC) sessions; Agent/Task are included so a
 # sub-agent can never regain write access behind the parent's back.
-READ_ONLY_DENIED_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "Agent", "Task")
+READ_ONLY_DENIED_TOOLS = (
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "NotebookEdit",
+    "NotebookWrite",
+    "Bash",
+    "PowerShell",
+    "Agent",
+    "Task",
+    "EnterWorktree",
+    "ExitWorktree",
+    "Workflow",
+    "CronCreate",
+    "CronDelete",
+    "ScheduleWakeup",
+    "Monitor",
+)
 # Host tools are always eagerly loaded, so the CLI's synthetic tool-discovery
 # helper must never be offered: models that see it sometimes answer with raw
 # <tool_use> XML instead of a structured tool call. Denying it also removes it
 # from the model's context.
 ALWAYS_DENIED_TOOLS = ("ToolSearch",)
 WRITE_TOOL_NAMES = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookWrite"})
-READ_TOOL_NAMES = frozenset({"Read", "NotebookRead", "Glob", "Grep", "LS"})
+READ_TOOL_NAMES = frozenset(
+    {"Read", "NotebookRead", "Glob", "Grep", "LS", "WebFetch", "WebSearch"}
+)
 AUTO_COMPACT_WINDOW_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
 CLAUDE_WINDOW_ONLY_COMPACT_RATIO = 0.95
+CONTEXT_USAGE_PROBE_TIMEOUT_SECONDS = 5.0
 COMMAND_PREVIEW_MAX_CHARS = 4096
 
 # Tool-observability budgets: the host projects only SessionEvent.text into its log stream, so
@@ -376,13 +419,33 @@ def resolve_claude_compact_limits(
     return reported_window, effective_limit, env
 
 
+def _configured_context_window(params: SessionOpenParams) -> int:
+    options = params.harness_options or {}
+    return _positive_int(params.context_window_tokens) or _positive_int(
+        options.get("context_window")
+    )
+
+
+def _configured_auto_compact_limit(params: SessionOpenParams) -> int:
+    options = params.harness_options or {}
+    return _positive_int(params.auto_compact_token_limit) or _positive_int(
+        options.get("auto_compact_token_limit")
+    )
+
+
+def _context_usage_field(usage: Any, key: str) -> Any:
+    if isinstance(usage, Mapping):
+        return usage.get(key)
+    return getattr(usage, key, None)
+
+
 def classify_claude_tool(tool_name: str, tool_input: Any) -> tuple[int, str]:
     """Map Claude built-in tool names to host ToolCategory plus Bash command preview."""
     if tool_name in READ_TOOL_NAMES:
         return harness_pb2.TOOL_CATEGORY_READ, ""
     if tool_name in WRITE_TOOL_NAMES:
         return harness_pb2.TOOL_CATEGORY_WRITE, ""
-    if tool_name == "Bash":
+    if tool_name in ("Bash", "PowerShell"):
         command = ""
         if isinstance(tool_input, dict):
             command = str(tool_input.get("command") or "")
@@ -707,7 +770,10 @@ class ClaudeAgentSession:
         self._tool_names_by_id: dict[str, str] = {}
         self._pending_tool_use_ids: list[tuple[str, str]] = []
         self._last_tool_use_id_by_name: dict[str, str] = {}
+        self._skipped_subagent_read_tool_ids: set[str] = set()
         self._compaction_emitted = False
+        self._context_usage_probed = False
+        self._context_usage: Any = None
 
     # ---- hooks -----------------------------------------------------------
     async def _on_pre_tool_use(self, input_data: dict[str, Any], tool_use_id: str | None, _context: Any) -> dict[str, Any]:
@@ -717,6 +783,11 @@ class ClaudeAgentSession:
 
         if self._params.is_read_only and self._blocks_read_only(tool_name):
             return _deny_hook(tool_name, "read-only QC session blocks write and sub-agent tools")
+
+        if bool(input_data.get("agent_id")) and tool_name in READ_TOOL_NAMES:
+            if tool_use_id:
+                self._skipped_subagent_read_tool_ids.add(tool_use_id)
+            return _allow_hook()
 
         callbacks = self._callbacks
         if callbacks is None:
@@ -754,6 +825,8 @@ class ClaudeAgentSession:
         tool_name = str(input_data.get("tool_name") or "")
         if self._should_skip_hook(tool_name):
             return {}
+        if bool(input_data.get("agent_id")) and tool_name in READ_TOOL_NAMES:
+            return {}
         self._forget_registered_tool_call(tool_name, tool_use_id or "")
         additional_context = await self._report_tool_use(
             tool_name, tool_use_id, succeeded=True, error_message=""
@@ -766,6 +839,8 @@ class ClaudeAgentSession:
     async def _on_post_tool_use_failure(self, input_data: dict[str, Any], tool_use_id: str | None, _context: Any) -> dict[str, Any]:
         tool_name = str(input_data.get("tool_name") or "")
         if self._should_skip_hook(tool_name):
+            return {}
+        if bool(input_data.get("agent_id")) and tool_name in READ_TOOL_NAMES:
             return {}
         self._forget_registered_tool_call(tool_name, tool_use_id or "")
         error = str(input_data.get("error") or input_data.get("tool_response") or "tool failed")
@@ -847,6 +922,7 @@ class ClaudeAgentSession:
         self._tool_names_by_id.clear()
         self._pending_tool_use_ids.clear()
         self._last_tool_use_id_by_name.clear()
+        self._skipped_subagent_read_tool_ids.clear()
         self._compaction_emitted = False
 
     def _remember_pending_tool_use(self, tool_use_id: str, tool_name: str) -> None:
@@ -1024,6 +1100,55 @@ class ClaudeAgentSession:
             await client.__aenter__()
         return client
 
+    async def _probe_context_usage_once(self, client: Any) -> None:
+        if self._context_usage_probed:
+            return
+        self._context_usage_probed = True
+        get_context_usage = getattr(client, "get_context_usage", None)
+        if not callable(get_context_usage):
+            return
+        try:
+            usage = await asyncio.wait_for(
+                get_context_usage(), timeout=CONTEXT_USAGE_PROBE_TIMEOUT_SECONDS
+            )
+        except Exception:
+            return
+        if usage is None:
+            return
+        self._context_usage = usage
+        self._apply_discovered_context_usage(usage)
+
+    def _apply_discovered_context_usage(self, usage: Any) -> None:
+        raw_window = _positive_int(_context_usage_field(usage, "rawMaxTokens"))
+        max_tokens = _positive_int(_context_usage_field(usage, "maxTokens"))
+        discovered_window = raw_window or max_tokens
+        discovered_threshold = _positive_int(
+            _context_usage_field(usage, "autoCompactThreshold")
+        )
+        if discovered_window <= 0 and discovered_threshold <= 0:
+            return
+        configured_window = _configured_context_window(self._params)
+        configured_compact = _configured_auto_compact_limit(self._params)
+        if configured_window <= 0:
+            if discovered_window > 0:
+                self.runtime.reported_window_tokens = discovered_window
+            elif self.runtime.reported_window_tokens <= 0 and discovered_threshold > 0:
+                self.runtime.reported_window_tokens = discovered_threshold
+            if configured_compact <= 0:
+                if discovered_threshold > 0:
+                    self.runtime.effective_auto_compact_limit = discovered_threshold
+                elif (
+                    discovered_window > 0
+                    and self.runtime.effective_auto_compact_limit <= 0
+                ):
+                    self.runtime.effective_auto_compact_limit = int(
+                        discovered_window * CLAUDE_WINDOW_ONLY_COMPACT_RATIO
+                    )
+        if configured_compact > 0 and discovered_threshold > 0:
+            self.runtime.effective_auto_compact_limit = min(
+                configured_compact, discovered_threshold
+            )
+
     async def run_turn(self, turn_id: str, prompt: str, callbacks: TurnCallbacks) -> TurnOutcome:
         if self._closed:
             raise RuntimeError("session is closed")
@@ -1034,6 +1159,7 @@ class ClaudeAgentSession:
                 self._bridge.bind(callbacks)
             try:
                 client = await self._ensure_client()
+                await self._probe_context_usage_once(client)
                 await client.query(prompt)
                 return await self._consume(client, callbacks)
             finally:
@@ -1054,6 +1180,7 @@ class ClaudeAgentSession:
                 await self._emit_stream_event(message, callbacks)
             elif isinstance(message, sdk.AssistantMessage):
                 message_id = message_id or f"msg-{uuid.uuid4().hex[:12]}"
+                is_subagent = getattr(message, "parent_tool_use_id", None) is not None
                 for block in message.content:
                     if isinstance(block, sdk.TextBlock):
                         text_parts.append(block.text)
@@ -1068,6 +1195,8 @@ class ClaudeAgentSession:
                     elif _is_sdk_instance(block, sdk, "ToolUseBlock"):
                         block_id = str(getattr(block, "id", "") or "")
                         block_name = str(getattr(block, "name", "") or "")
+                        if is_subagent and block_name in READ_TOOL_NAMES and block_id:
+                            self._skipped_subagent_read_tool_ids.add(block_id)
                         self._remember_pending_tool_use(block_id, restore_host_tool_name(block_name))
                         await self._emit_tool_start(
                             block_id, block_name, getattr(block, "input", {}) or {}
@@ -1121,10 +1250,18 @@ class ClaudeAgentSession:
         content = getattr(message, "content", None)
         if tool_result_cls is None or not isinstance(content, (list, tuple)):
             return
+        is_subagent = getattr(message, "parent_tool_use_id", None) is not None
         for block in content:
             if not isinstance(block, tool_result_cls):
                 continue
             tool_use_id = str(getattr(block, "tool_use_id", "") or "")
+            tool_name = self._tool_names_by_id.get(tool_use_id, "")
+            if tool_use_id in self._skipped_subagent_read_tool_ids or (
+                is_subagent and tool_name in READ_TOOL_NAMES
+            ):
+                self._skipped_subagent_read_tool_ids.discard(tool_use_id)
+                self._drop_pending_tool_use(tool_use_id)
+                continue
             value = getattr(block, "content", None)
             if getattr(block, "is_error", False):
                 await self._emit_tool_complete(
@@ -1206,6 +1343,15 @@ def _deny_hook(tool_name: str, reason: str) -> dict[str, Any]:
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
             "permissionDecisionReason": reason,
+        }
+    }
+
+
+def _allow_hook() -> dict[str, Any]:
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
         }
     }
 

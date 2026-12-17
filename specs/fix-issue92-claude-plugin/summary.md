@@ -1,0 +1,7 @@
+# Issue #92 Parts A & C — Claude Plugin Fix Summary
+
+- Updated `plugins/sofa-harness-claude/src/sofa_harness_claude/sdk_backend.py` with the Claude Code 2.1.x built-in inventory, `PowerShell` EXEC classification and command preview, expanded QC read-only denials (`PowerShell`, `NotebookWrite`, `EnterWorktree`, `ExitWorktree`, `Workflow`, `CronCreate`, `CronDelete`, `ScheduleWakeup`, `Monitor`), and static read classification for `WebFetch`/`WebSearch` only.
+- Added a cached first-turn `get_context_usage()` probe (5s timeout, silent failure/non-positive handling). It populates `reported_window_tokens` and `effective_auto_compact_limit` when no HCL context window is configured, and applies `min(configured_limit, autoCompactThreshold)` when HCL `auto_compact_token_limit` is configured. `resolve_claude_compact_limits()` remains unchanged.
+- Added sub-agent (`agent_id`) read isolation: read-only tool calls bypass host pre/post callbacks and sub-agent read completions are suppressed in the event consumer, while read-only denials and sub-agent WRITE/EXEC/UNSPECIFIED host gating remain intact.
+- Added unit coverage in `plugins/sofa-harness-claude/tests/test_sdk_backend.py` for tool inventory/classification/QC denials, context discovery/timeout/min-threshold behavior, and sub-agent read isolation.
+- Verification: `cd plugins/sofa-harness-claude && UV_PROJECT_ENVIRONMENT=/tmp/uv-venv uv run pytest -q` -> `153 passed in 10.57s`.
