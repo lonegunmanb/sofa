@@ -59,12 +59,18 @@ type NibTaskClient interface {
 	CancelTask(ctx context.Context, req task.CancelTaskReq) (*task.CancelTaskResp, error)
 }
 
+// nibTerminalAckClient is the optional terminal-ack extension satisfied by *nibclient.Client.
+type nibTerminalAckClient interface {
+	AckTaskTerminal(ctx context.Context, req task.AckTaskTerminalReq) (*task.AckTaskTerminalResp, error)
+}
+
 // NibTaskRequest carries the pure inputs needed to build one model.TaskSpec.
 // Secret values must never be placed in this struct; only logical references.
 type NibTaskRequest struct {
 	RunID           string
 	NodeAddr        string
 	Role            NibTaskRole
+	CandidateID     string
 	Namespace       string
 	Generation      uint64
 	Priority        int32
@@ -116,6 +122,32 @@ func nibTaskOwner(runID, nodeAddr string, role NibTaskRole) model.OwnerRef {
 		ID:        strings.TrimSpace(runID),
 		SubID:     subID,
 	}
+}
+
+// nibDivergeCandidateOwner isolates one diverged candidate under its own deterministic SubID.
+func nibDivergeCandidateOwner(runID, nodeAddr, candidateID string) model.OwnerRef {
+	subID := strings.TrimSpace(nodeAddr)
+	suffix := ":diverge:" + strings.TrimSpace(candidateID)
+	if !strings.HasSuffix(subID, suffix) {
+		subID += suffix
+	}
+	return model.OwnerRef{
+		Namespace: nibTaskNamespace,
+		Kind:      nibTaskOwnerKind,
+		ID:        strings.TrimSpace(runID),
+		SubID:     subID,
+	}
+}
+
+func nibTaskOwnerForRequest(req NibTaskRequest) model.OwnerRef {
+	if candidateID := strings.TrimSpace(req.CandidateID); candidateID != "" {
+		return nibDivergeCandidateOwner(req.RunID, req.NodeAddr, candidateID)
+	}
+	role := req.Role
+	if role == "" {
+		role = NibTaskRoleWorker
+	}
+	return nibTaskOwner(req.RunID, req.NodeAddr, role)
 }
 
 // nibTaskID returns the deterministic task identifier for a node role and generation.
@@ -214,11 +246,7 @@ func isNibPreSubmitInterception(err error) bool {
 
 // BuildTaskSpec builds a deterministic, secret-reference-only TaskSpec.
 func (b *NibTaskBridge) BuildTaskSpec(req NibTaskRequest) (model.TaskSpec, error) {
-	role := req.Role
-	if role == "" {
-		role = NibTaskRoleWorker
-	}
-	owner := nibTaskOwner(req.RunID, req.NodeAddr, role)
+	owner := nibTaskOwnerForRequest(req)
 	payload := req.Payload
 	if len(payload) == 0 {
 		payload = json.RawMessage(`{}`)
@@ -251,17 +279,43 @@ func (b *NibTaskBridge) BuildTaskSpec(req NibTaskRequest) (model.TaskSpec, error
 // The payload is the opaque sofa.worker.v1 attempt payload with its fence bound
 // to the deterministic TaskID and generation.
 func (b *NibTaskBridge) BuildWorkerTaskSpec(generation, epoch uint64, req *node.StartOrResumeReq) (model.TaskSpec, error) {
+	return b.buildWorkerTaskSpec(generation, epoch, req, "")
+}
+
+// buildWorkerTaskSpec builds a worker TaskSpec optionally bound to one Diverge candidate identity.
+func (b *NibTaskBridge) buildWorkerTaskSpec(
+	generation, epoch uint64,
+	req *node.StartOrResumeReq,
+	candidateID string,
+) (model.TaskSpec, error) {
+	nibReq, err := b.buildWorkerNibRequest(generation, epoch, req, candidateID)
+	if err != nil {
+		return model.TaskSpec{}, err
+	}
+	return b.BuildTaskSpec(nibReq)
+}
+
+// buildWorkerNibRequest maps a legacy node dispatch request onto the pure NibTaskRequest used by
+// both single-node dispatch and Diverge candidate submission.
+func (b *NibTaskBridge) buildWorkerNibRequest(
+	generation, epoch uint64,
+	req *node.StartOrResumeReq,
+	candidateID string,
+) (NibTaskRequest, error) {
 	if req == nil {
-		return model.TaskSpec{}, errors.New("run: node dispatch request is nil")
+		return NibTaskRequest{}, errors.New("run: node dispatch request is nil")
 	}
 	if generation == 0 {
 		generation = 1
 	}
 	execReq, err := nibNodeExecutionRequest(req, epoch)
 	if err != nil {
-		return model.TaskSpec{}, err
+		return NibTaskRequest{}, err
 	}
-	taskID := nibTaskID(req.RunID, req.NodeAddr, NibTaskRoleWorker, generation)
+	owner := nibTaskOwnerForRequest(NibTaskRequest{
+		RunID: req.RunID, NodeAddr: req.NodeAddr, Role: NibTaskRoleWorker, CandidateID: candidateID,
+	})
+	taskID := model.TaskID(owner, generation)
 	assigned := nibworker.AssignedTask{
 		TaskID:     taskID,
 		Generation: generation,
@@ -269,15 +323,16 @@ func (b *NibTaskBridge) BuildWorkerTaskSpec(generation, epoch uint64, req *node.
 	}
 	payload, err := runner.EncodeSofaWorkerTaskPayload(runner.NewSofaWorkerTaskPayload(assigned, execReq))
 	if err != nil {
-		return model.TaskSpec{}, fmt.Errorf("run: encode nib worker payload: %w", err)
+		return NibTaskRequest{}, fmt.Errorf("run: encode nib worker payload: %w", err)
 	}
 	sensitiveValues := workerSensitiveValues(req)
 	tokenRef, sshKeyRef := nibCredentialRefs(req)
 	providerRefs := collectNibProviderRefs(req.ModelProviders, execReq.Worker)
-	return b.BuildTaskSpec(NibTaskRequest{
+	return NibTaskRequest{
 		RunID:           req.RunID,
 		NodeAddr:        req.NodeAddr,
 		Role:            NibTaskRoleWorker,
+		CandidateID:     candidateID,
 		Namespace:       req.Namespace,
 		Generation:      generation,
 		Resources:       nibResourceRequest(req.RequiredArch, execReq.Worker, req.Sandboxes),
@@ -288,7 +343,7 @@ func (b *NibTaskBridge) BuildWorkerTaskSpec(generation, epoch uint64, req *node.
 		ProviderRefs:    providerRefs,
 		RequiredEnvKeys: req.RequiredEnvKeys,
 		SensitiveValues: sensitiveValues,
-	})
+	}, nil
 }
 
 // nibPlanArchiveInputs exposes the stored plan archive as a verifiable read-only task input.
@@ -648,6 +703,25 @@ func (b *NibTaskBridge) DispatchWorker(ctx context.Context, generation, epoch ui
 	return resp, spec.TaskID, nil
 }
 
+// DispatchDivergeWorker builds and submits one isolated Diverge candidate task.
+func (b *NibTaskBridge) DispatchDivergeWorker(
+	ctx context.Context,
+	generation, epoch uint64,
+	req *node.StartOrResumeReq,
+	candidateID string,
+) (*task.SubmitTaskResp, string, error) {
+	spec, err := b.buildWorkerTaskSpec(generation, epoch, req, candidateID)
+	if err != nil {
+		return nil, "", err
+	}
+	issuedAt := b.clock()
+	resp, err := b.Submit(ctx, spec, nibclient.SubmitTaskOptions{IssuedAt: issuedAt})
+	if err != nil {
+		return nil, spec.TaskID, err
+	}
+	return resp, spec.TaskID, nil
+}
+
 // Submit sends a constructed TaskSpec through nib/client.
 func (b *NibTaskBridge) Submit(ctx context.Context, spec model.TaskSpec, opts nibclient.SubmitTaskOptions) (*task.SubmitTaskResp, error) {
 	if b == nil || b.client == nil {
@@ -662,6 +736,35 @@ func (b *NibTaskBridge) GetTask(ctx context.Context, taskID string, generation u
 		return nil, ErrNibTaskClientMissing
 	}
 	return b.client.GetTask(ctx, taskID, generation)
+}
+
+// AckTaskTerminal confirms adoption of a terminal nib receipt. Callers must only invoke this
+// after sofa-owned artifact pins and the upper terminal state have been durably persisted.
+func (b *NibTaskBridge) AckTaskTerminal(ctx context.Context, taskID string, generation uint64, ackedAt time.Time) (*task.AckTaskTerminalResp, error) {
+	if b == nil || b.client == nil {
+		return nil, ErrNibTaskClientMissing
+	}
+	ackClient, ok := b.client.(nibTerminalAckClient)
+	if !ok {
+		return nil, fmt.Errorf("%w: task client does not implement AckTaskTerminal", ErrNibTaskClientMissing)
+	}
+	if ackedAt.IsZero() {
+		ackedAt = b.clock()
+	}
+	return ackClient.AckTaskTerminal(ctx, task.AckTaskTerminalReq{
+		TaskID: taskID, Generation: generation, AckedAt: ackedAt.UTC(),
+	})
+}
+
+// ReauthorizeSubmit resubmits the same deterministic task identity with a fresh issuance window
+// after GetTask proved the previous submission absent inside the 7-day retention horizon.
+func (b *NibTaskBridge) ReauthorizeSubmit(ctx context.Context, spec model.TaskSpec, issuedAt time.Time) (*task.SubmitTaskResp, error) {
+	if issuedAt.IsZero() {
+		issuedAt = b.clock()
+	}
+	return b.Submit(ctx, spec, nibclient.SubmitTaskOptions{
+		IssuedAt: issuedAt.UTC(), SubmitDeadline: issuedAt.UTC().Add(task.MaxSubmitLifetime),
+	})
 }
 
 // Pause requests a cooperative pause for a task generation.

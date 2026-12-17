@@ -478,6 +478,10 @@ type StartRunReq struct {
 	WatchdogCheckInterval time.Duration              `json:"watchdog_check_interval,omitempty"`
 	// Lineage records the parent Run a diverged Run was cloned from.
 	Lineage *DivergeLineage `json:"lineage,omitempty"`
+	// DivergeCandidates requests independent candidate task execution for one or more worker
+	// nodes. Each candidate receives its own nib OwnerRef.SubID and TaskSpec; the best succeeded
+	// candidate commit is promoted to the node's shared work ref.
+	DivergeCandidates []DivergeCandidateSpec `json:"diverge_candidates,omitempty"`
 	// SeededNodes carries the reused upstream subgraph cloned from the parent Run. Keys are
 	// canonical node addresses, including already expanded dynamic_worker child instances.
 	SeededNodes map[string]SeededNodeSpec `json:"seeded_nodes,omitempty"`
@@ -508,6 +512,19 @@ type DivergeLineage struct {
 	DivergedFromNode string `json:"diverged_from_node"`
 	// BaseMode is "base" for the original pinned base or "work_head" for the parent's head.
 	BaseMode string `json:"base_mode"`
+}
+
+// DivergeCandidateSpec describes one independently submitted candidate branch of a node.
+type DivergeCandidateSpec struct {
+	NodeAddr    string `json:"node_addr"`
+	CandidateID string `json:"candidate_id"`
+	Priority    int32  `json:"priority,omitempty"`
+}
+
+// DivergeGroupState persists the configured candidates of one Diverge parent node.
+type DivergeGroupState struct {
+	ParentAddr string                 `json:"parent_addr"`
+	Candidates []DivergeCandidateSpec `json:"candidates,omitempty"`
 }
 
 // SeededNodeSpec is the cloned snapshot of one reused node from the parent Run.

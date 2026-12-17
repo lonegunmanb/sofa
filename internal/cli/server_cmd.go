@@ -85,6 +85,21 @@ func openBlobStore(ctx context.Context, bf blobStoreFlags, defaultDir string) (b
 	return blob.NewLocalStore(dir)
 }
 
+// openRunArtifactPinner builds the durable sofa-owned terminal artifact pin boundary shared by
+// the embedded nib server and the control-plane RunActor. A configured state directory persists
+// pins across restarts; the no-state-directory distributed mode keeps an in-process registry.
+func openRunArtifactPinner(stateDir string) (run.RunArtifactPinner, error) {
+	trimmed := strings.TrimSpace(stateDir)
+	if trimmed == "" {
+		return run.NewRunArtifactPinner(artifact.NewMemoryPinStore()), nil
+	}
+	store, err := artifact.NewFilePinStore(filepath.Join(trimmed, "artifact-pins.json"))
+	if err != nil {
+		return nil, err
+	}
+	return run.NewRunArtifactPinner(store), nil
+}
+
 type serverCommandConfig struct {
 	dev            bool
 	listen         string
@@ -474,13 +489,14 @@ type devServerConfig struct {
 }
 
 type devEnvironment struct {
-	absStateDir string
-	blobStore   blob.Store
-	maxConc     int
-	runtimeBin  string
-	tempDir     string
-	eng         sandboxruntime.Engine
-	platform    harnessinstaller.Platform
+	absStateDir    string
+	blobStore      blob.Store
+	artifactPinner run.RunArtifactPinner
+	maxConc        int
+	runtimeBin     string
+	tempDir        string
+	eng            sandboxruntime.Engine
+	platform       harnessinstaller.Platform
 }
 
 func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg devServerConfig) error {
@@ -506,6 +522,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		relayPublisher:  relayBus,
 		taskDispatcher:  taskDispatcher,
 		probeDispatcher: probeDispatcher.dispatch,
+		artifactPinner:  env.artifactPinner,
 	}
 	wd, err := newDevWorkerDaemon(cmd, cfg, env, cpClientProvider, adapter, wiring)
 	if err != nil {
@@ -565,13 +582,18 @@ func prepareDevEnvironment(ctx context.Context, cfg devServerConfig) (*devEnviro
 		RuntimeBin:  runtimeBin,
 		TLSTempRoot: tempDir,
 	})
+	artifactPinner, err := openRunArtifactPinner(absStateDir)
+	if err != nil {
+		return nil, fmt.Errorf("initialize artifact pin store: %w", err)
+	}
 	return &devEnvironment{
-		absStateDir: absStateDir,
-		blobStore:   blobStore,
-		maxConc:     maxConc,
-		runtimeBin:  runtimeBin,
-		tempDir:     tempDir,
-		eng:         devSandboxEngine(containerEng),
+		absStateDir:    absStateDir,
+		blobStore:      blobStore,
+		artifactPinner: artifactPinner,
+		maxConc:        maxConc,
+		runtimeBin:     runtimeBin,
+		tempDir:        tempDir,
+		eng:            devSandboxEngine(containerEng),
 		// Prefer the container runtime's platform (unchanged container behaviour); fall back to the
 		// real host platform so host-only dev workflows never require Podman.
 		platform: detectTargetPlatformBestEffort(ctx, containerEng),
@@ -846,6 +868,7 @@ type distributedServerConfig struct {
 
 type distributedEnvironment struct {
 	blobStore       blob.Store
+	artifactPinner  run.RunArtifactPinner
 	bundleCacheRoot string
 	runtimeBin      string
 	eng             sandboxruntime.Engine
@@ -878,6 +901,7 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 		relayPublisher:  relayBus,
 		taskDispatcher:  taskDispatcher,
 		probeDispatcher: probeDispatcher.dispatch,
+		artifactPinner:  env.artifactPinner,
 	}
 	srv, err := newDistributedServer(cfg, opts, env, cpClientProvider, gitAdapter, relayBus, wiring)
 	if err != nil {
@@ -916,8 +940,13 @@ func prepareDistributedEnvironment(ctx context.Context, cfg distributedServerCon
 		RuntimeBin:  runtimeBin,
 		TLSTempRoot: tlsTempRoot,
 	})
+	artifactPinner, err := openRunArtifactPinner(cfg.StateDir)
+	if err != nil {
+		return nil, fmt.Errorf("initialize artifact pin store: %w", err)
+	}
 	return &distributedEnvironment{
 		blobStore:       blobStore,
+		artifactPinner:  artifactPinner,
 		bundleCacheRoot: bundleCacheRoot,
 		runtimeBin:      runtimeBin,
 		eng:             eng,
@@ -1094,6 +1123,7 @@ type controlPlaneWiring struct {
 	relayPublisher  relay.Publisher
 	taskDispatcher  run.TaskDispatcher
 	probeDispatcher func([]registry.ProbeTargetSnapshot)
+	artifactPinner  run.RunArtifactPinner
 }
 
 func registerControlPlaneActors(
@@ -1147,17 +1177,30 @@ func registerControlPlaneActors(
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-		return run.NewRunActor(run.RunOptions{
-			ClientProvider:     cpClientProvider,
-			RelayPublisher:     wiring.relayPublisher,
-			BlobStore:          blobStore,
-			BundleCacheRoot:    bundleCacheRoot,
-			GitAdapter:         gitAdapter,
-			TaskDispatcher:     wiring.taskDispatcher,
-			PublicationFactory: runsofahooks.NewPublicationControllerFactory(gitAdapter),
-			Hooks:              runsofahooks.SofaRunHooks{},
-		})
+		return run.NewRunActor(newControlPlaneRunActorOptions(
+			cpClientProvider, blobStore, bundleCacheRoot, gitAdapter, wiring,
+		))
 	})
+}
+
+func newControlPlaneRunActorOptions(
+	cpClientProvider func() daprclient.Client,
+	blobStore blob.Store,
+	bundleCacheRoot string,
+	gitAdapter git.Adapter,
+	wiring controlPlaneWiring,
+) run.RunOptions {
+	return run.RunOptions{
+		ClientProvider:     cpClientProvider,
+		RelayPublisher:     wiring.relayPublisher,
+		BlobStore:          blobStore,
+		BundleCacheRoot:    bundleCacheRoot,
+		GitAdapter:         gitAdapter,
+		TaskDispatcher:     wiring.taskDispatcher,
+		ArtifactPinner:     wiring.artifactPinner,
+		PublicationFactory: runsofahooks.NewPublicationControllerFactory(gitAdapter),
+		Hooks:              runsofahooks.SofaRunHooks{},
+	}
 }
 
 func resolveUIHandler(override http.Handler) http.Handler {

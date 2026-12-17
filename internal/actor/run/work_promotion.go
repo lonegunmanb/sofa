@@ -11,7 +11,11 @@ import (
 	"github.com/lonegunmanb/sofa/internal/git/substrate"
 	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
+	"github.com/lonegunmanb/sofa/nib/actor/task"
+	nibclient "github.com/lonegunmanb/sofa/nib/client"
+	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/protocol"
+	"golang.org/x/sync/errgroup"
 )
 
 // Work promotion Git operations. They are separate from the base-anchor op because their durable
@@ -392,4 +396,464 @@ func (a *RunActor) foldWorkPromotionReconcile(ctx context.Context, repoURL, targ
 	}
 	a.reconcileWake = true
 	return nil
+}
+
+// DivergeCandidateSubmission is one independently submitted diverge candidate TaskSpec.
+type DivergeCandidateSubmission struct {
+	CandidateID string
+	Spec        model.TaskSpec
+	Resp        *task.SubmitTaskResp
+	Err         error
+}
+
+// DivergeCandidateResult is the terminal outcome used to pick the best candidate to promote.
+type DivergeCandidateResult struct {
+	CandidateID string
+	Owner       model.OwnerRef
+	TaskID      string
+	Generation  uint64
+	Priority    int32
+	Status      model.TaskStatus
+	CommitSHA   string
+	FinishedAt  time.Time
+}
+
+// BuildDivergeCandidateTaskSpec builds one isolated TaskSpec for a diverged candidate branch.
+func (b *NibTaskBridge) BuildDivergeCandidateTaskSpec(req NibTaskRequest) (model.TaskSpec, error) {
+	if strings.TrimSpace(req.CandidateID) == "" {
+		return model.TaskSpec{}, fmt.Errorf("run: diverge candidate id is required")
+	}
+	return b.BuildTaskSpec(req)
+}
+
+// DispatchDivergeCandidates submits every candidate concurrently with its own OwnerRef.SubID.
+func (b *NibTaskBridge) DispatchDivergeCandidates(
+	ctx context.Context,
+	requests []NibTaskRequest,
+) ([]DivergeCandidateSubmission, error) {
+	if len(requests) == 0 {
+		return nil, nil
+	}
+	specs, err := buildDivergeCandidateSpecs(b, requests)
+	if err != nil {
+		return nil, err
+	}
+	submissions := make([]DivergeCandidateSubmission, len(requests))
+	var group errgroup.Group
+	group.SetLimit(len(requests))
+	for i := range requests {
+		idx := i
+		group.Go(func() error {
+			issuedAt := b.clock().UTC()
+			resp, submitErr := b.Submit(ctx, specs[idx], nibclient.SubmitTaskOptions{
+				IssuedAt: issuedAt, SubmitDeadline: issuedAt.Add(task.MaxSubmitLifetime),
+			})
+			submissions[idx] = DivergeCandidateSubmission{
+				CandidateID: strings.TrimSpace(requests[idx].CandidateID),
+				Spec:        specs[idx], Resp: resp, Err: submitErr,
+			}
+			return nil
+		})
+	}
+	_ = group.Wait()
+	for _, submission := range submissions {
+		if submission.Err != nil {
+			return submissions, submission.Err
+		}
+	}
+	return submissions, nil
+}
+
+func buildDivergeCandidateSpecs(b *NibTaskBridge, requests []NibTaskRequest) ([]model.TaskSpec, error) {
+	seen := make(map[string]struct{}, len(requests))
+	specs := make([]model.TaskSpec, len(requests))
+	for i, req := range requests {
+		candidateID := strings.TrimSpace(req.CandidateID)
+		if candidateID == "" {
+			return nil, fmt.Errorf("run: diverge candidate %d is missing candidate id", i)
+		}
+		if _, duplicate := seen[candidateID]; duplicate {
+			return nil, fmt.Errorf("run: duplicate diverge candidate id %q", candidateID)
+		}
+		seen[candidateID] = struct{}{}
+		spec, err := b.BuildDivergeCandidateTaskSpec(req)
+		if err != nil {
+			return nil, err
+		}
+		specs[i] = spec
+	}
+	return specs, nil
+}
+
+// SelectBestDivergeCandidate picks the succeeded candidate with the highest generation/priority.
+func SelectBestDivergeCandidate(results []DivergeCandidateResult) (DivergeCandidateResult, bool) {
+	var best DivergeCandidateResult
+	found := false
+	for _, result := range results {
+		if result.Status != model.TaskStatusSucceeded || strings.TrimSpace(result.CommitSHA) == "" {
+			continue
+		}
+		if !found || divergeCandidateBetter(result, best) {
+			best = result
+			found = true
+		}
+	}
+	return best, found
+}
+
+func divergeCandidateBetter(candidate, current DivergeCandidateResult) bool {
+	if candidate.Generation != current.Generation {
+		return candidate.Generation > current.Generation
+	}
+	if candidate.Priority != current.Priority {
+		return candidate.Priority > current.Priority
+	}
+	return candidate.CandidateID < current.CandidateID
+}
+
+// ApplyBestDivergePromotion feeds the winning candidate commit into the work promotion record.
+func ApplyBestDivergePromotion(
+	st *persistedRunState,
+	rec *nodeStateRecord,
+	results []DivergeCandidateResult,
+) (workPromotionRecord, bool) {
+	best, ok := SelectBestDivergeCandidate(results)
+	if !ok || st == nil || rec == nil {
+		return workPromotionRecord{}, false
+	}
+	repoURL := strings.TrimSpace(rec.RepoURL)
+	targetRef := workPromotionRef(st, rec)
+	if repoURL == "" || targetRef == "" {
+		return workPromotionRecord{}, false
+	}
+	if st.WorkPromotions == nil {
+		st.WorkPromotions = make(map[string]workPromotionRecord)
+	}
+	key := workPromotionKey(repoURL, targetRef)
+	promo, exists := st.WorkPromotions[key]
+	if !exists {
+		promo = workPromotionRecord{RepoURL: repoURL, TargetRef: targetRef}
+	}
+	promo.RepoURL = repoURL
+	promo.TargetRef = targetRef
+	promo.DesiredSHA = strings.TrimSpace(best.CommitSHA)
+	promo.LastError = ""
+	st.WorkPromotions[key] = promo
+	return promo, true
+}
+
+const divergeCandidateKind = "diverge_candidate"
+
+func isDivergeCandidateRecord(rec *nodeStateRecord) bool {
+	return rec != nil && rec.Kind == divergeCandidateKind
+}
+
+func divergeCandidateAddr(parentAddr, candidateID string) string {
+	return strings.TrimSpace(parentAddr) + ":diverge:" + strings.TrimSpace(candidateID)
+}
+
+// applyDivergeCandidates validates and persists the configured multi-candidate fan-out groups.
+func applyDivergeCandidates(st *persistedRunState, candidates []DivergeCandidateSpec) error {
+	if st == nil {
+		return fmt.Errorf("run: persisted state is nil")
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	if st.DivergeGroups == nil {
+		st.DivergeGroups = make(map[string]DivergeGroupState)
+	}
+	for index, raw := range candidates {
+		parentAddr := strings.TrimSpace(raw.NodeAddr)
+		candidateID := strings.TrimSpace(raw.CandidateID)
+		if parentAddr == "" {
+			return fmt.Errorf("run: diverge candidate %d is missing node_addr", index)
+		}
+		if candidateID == "" {
+			return fmt.Errorf("run: diverge candidate %d is missing candidate_id", index)
+		}
+		parent := st.Nodes[parentAddr]
+		if parent == nil {
+			return fmt.Errorf("run: diverge node %q not found", parentAddr)
+		}
+		if parent.Kind != "worker" {
+			return fmt.Errorf("run: diverge node %q must be a worker, got %q", parentAddr, parent.Kind)
+		}
+		parentCanon := strings.TrimSpace(parent.CanonicalAddress)
+		if parentCanon == "" {
+			parentCanon = parentAddr
+		}
+		group := st.DivergeGroups[parentCanon]
+		group.ParentAddr = parentCanon
+		for _, existing := range group.Candidates {
+			if strings.TrimSpace(existing.CandidateID) == candidateID {
+				return fmt.Errorf("run: duplicate diverge candidate %q for node %q", candidateID, parentCanon)
+			}
+		}
+		group.Candidates = append(group.Candidates, DivergeCandidateSpec{
+			NodeAddr: parentCanon, CandidateID: candidateID, Priority: raw.Priority,
+		})
+		st.DivergeGroups[parentCanon] = group
+		ensureDivergeCandidateRecord(st, parent, DivergeCandidateSpec{
+			NodeAddr: parentCanon, CandidateID: candidateID, Priority: raw.Priority,
+		})
+	}
+	return nil
+}
+
+// ensureDivergeCandidateRecord returns the isolated record for one candidate branch.
+func ensureDivergeCandidateRecord(
+	st *persistedRunState,
+	parent *nodeStateRecord,
+	candidate DivergeCandidateSpec,
+) *nodeStateRecord {
+	if st == nil || parent == nil {
+		return nil
+	}
+	parentCanon := strings.TrimSpace(parent.CanonicalAddress)
+	if parentCanon == "" {
+		parentCanon = strings.TrimSpace(parent.Address)
+	}
+	addr := divergeCandidateAddr(parentCanon, candidate.CandidateID)
+	if existing := st.Nodes[addr]; existing != nil {
+		return existing
+	}
+	epoch := parent.CurrentEpoch
+	if epoch == 0 {
+		epoch = 1
+	}
+	rec := &nodeStateRecord{
+		Address:          addr,
+		CanonicalAddress: addr,
+		Kind:             divergeCandidateKind,
+		Status:           node.StatusPending,
+		CurrentEpoch:     epoch,
+		RepoURL:          parent.RepoURL,
+		BasedSource:      parent.BasedSource,
+		BaseSHA:          parent.BaseSHA,
+		WorkBranch:       gitx.WorkBranchName(runBranchNamespaces, st.RunID, addr),
+	}
+	st.Nodes[addr] = rec
+	return rec
+}
+
+// copyDivergeParentResolution copies the baseline/anchor resolution computed on the probe record.
+func copyDivergeParentResolution(dst, src *nodeStateRecord) {
+	if dst == nil || src == nil {
+		return
+	}
+	dst.RepoURL = src.RepoURL
+	dst.BasedSource = src.BasedSource
+	dst.BaseSHA = src.BaseSHA
+	dst.WorkBranch = src.WorkBranch
+	dst.CurrentEpoch = src.CurrentEpoch
+	dst.BaseAnchorRef = src.BaseAnchorRef
+	dst.BaseAnchorSHA = src.BaseAnchorSHA
+	dst.BaseAnchorPublished = src.BaseAnchorPublished
+	dst.BaseAnchorExpectedOldSHA = src.BaseAnchorExpectedOldSHA
+	dst.BasePairPinned = src.BasePairPinned
+	dst.PendingGitOp = src.PendingGitOp
+}
+
+// divergeCandidateAction builds one isolated candidate dispatch from the prepared parent action.
+func (a *RunActor) divergeCandidateAction(
+	st *persistedRunState,
+	parent *nodeStateRecord,
+	candRec *nodeStateRecord,
+	spec DivergeCandidateSpec,
+	base dispatchNodeAction,
+) dispatchNodeAction {
+	reqCopy := *base.req
+	reqCopy.NodeAddr = candRec.CanonicalAddress
+	reqCopy.ProtectedSources = slices.Clone(base.req.ProtectedSources)
+	generation := nibNodeGeneration(candRec)
+	parentCanon := strings.TrimSpace(parent.CanonicalAddress)
+	if parentCanon == "" {
+		parentCanon = strings.TrimSpace(parent.Address)
+	}
+	taskID := model.TaskID(nibDivergeCandidateOwner(st.RunID, parentCanon, spec.CandidateID), generation)
+	prepareNibWorkerIdentity(candRec, taskID, generation, a.nibClock())
+	action := dispatchNodeAction{
+		canonAddr:      candRec.CanonicalAddress,
+		taskID:         taskID,
+		candidateID:    strings.TrimSpace(spec.CandidateID),
+		req:            &reqCopy,
+		generation:     generation,
+		controlVersion: candRec.ControlVersion,
+		epoch:          candRec.CurrentEpoch,
+		reauthorize:    !candRec.ReauthorizedAt.IsZero(),
+	}
+	if prepareNibWorkerResume(candRec, &action) {
+		return action
+	}
+	candRec.SubmitUnconfirmed = true
+	return action
+}
+
+// reconcileDivergeGroupsLocked settles every Diverge group whose candidates are terminal.
+func (a *RunActor) reconcileDivergeGroupsLocked(st *persistedRunState, res *reconcilePlanResult) {
+	if st == nil || res == nil || len(st.DivergeGroups) == 0 {
+		return
+	}
+	parents := make([]string, 0, len(st.DivergeGroups))
+	for parent := range st.DivergeGroups {
+		parents = append(parents, parent)
+	}
+	slices.Sort(parents)
+	for _, parentAddr := range parents {
+		group := st.DivergeGroups[parentAddr]
+		parent := st.Nodes[parentAddr]
+		if parent == nil || parent.Status == node.StatusSucceeded || parent.Status == node.StatusFailed {
+			continue
+		}
+		results, settled := collectDivergeResults(st, group)
+		if !settled || len(results) == 0 {
+			continue
+		}
+		a.finishDivergeGroupLocked(st, parent, group, results)
+		res.mutated = true
+	}
+}
+
+func collectDivergeResults(st *persistedRunState, group DivergeGroupState) ([]DivergeCandidateResult, bool) {
+	results := make([]DivergeCandidateResult, 0, len(group.Candidates))
+	for _, spec := range group.Candidates {
+		rec := st.Nodes[divergeCandidateAddr(group.ParentAddr, spec.CandidateID)]
+		if !divergeCandidateSettled(rec) {
+			return nil, false
+		}
+		results = append(results, DivergeCandidateResult{
+			CandidateID: strings.TrimSpace(spec.CandidateID),
+			Owner:       nibDivergeCandidateOwner(st.RunID, group.ParentAddr, spec.CandidateID),
+			TaskID:      rec.TaskID,
+			Generation:  nibNodeGeneration(rec),
+			Priority:    spec.Priority,
+			Status:      divergeCandidateTaskStatus(rec),
+			CommitSHA:   strings.TrimSpace(rec.CommitSHA),
+			FinishedAt:  rec.TerminalFinishedAt,
+		})
+	}
+	return results, true
+}
+
+func divergeCandidateSettled(rec *nodeStateRecord) bool {
+	if rec == nil {
+		return false
+	}
+	if rec.ResultUnknown {
+		return true
+	}
+	generation := nibNodeGeneration(rec)
+	if rec.TerminalAdoptedGen != generation || rec.TerminalAckPending {
+		return false
+	}
+	switch rec.Status {
+	case node.StatusFailed:
+		return true
+	case node.StatusSucceeded:
+		return strings.TrimSpace(rec.CommitSHA) != ""
+	default:
+		return false
+	}
+}
+
+func divergeCandidateTaskStatus(rec *nodeStateRecord) model.TaskStatus {
+	if rec != nil && rec.Status == node.StatusSucceeded {
+		return model.TaskStatusSucceeded
+	}
+	return model.TaskStatusFailed
+}
+
+func (a *RunActor) finishDivergeGroupLocked(
+	st *persistedRunState,
+	parent *nodeStateRecord,
+	group DivergeGroupState,
+	results []DivergeCandidateResult,
+) {
+	best, ok := SelectBestDivergeCandidate(results)
+	if !ok {
+		a.markDivergeGroupFailedLocked(st, parent, group)
+		return
+	}
+	winner := st.Nodes[divergeCandidateAddr(group.ParentAddr, best.CandidateID)]
+	applyDivergeWinnerLocked(parent, best, winner)
+	ApplyBestDivergePromotion(st, parent, results)
+	_ = a.armPublicationForSuccess(st, parent)
+}
+
+func applyDivergeWinnerLocked(parent *nodeStateRecord, best DivergeCandidateResult, winner *nodeStateRecord) {
+	if parent == nil {
+		return
+	}
+	parent.Status = node.StatusSucceeded
+	parent.ErrorMessage = ""
+	parent.CommitSHA = strings.TrimSpace(best.CommitSHA)
+	if winner == nil {
+		return
+	}
+	if winner.Result != nil {
+		result := *winner.Result
+		parent.Result = &result
+	}
+	parent.Artifacts = slices.Clone(winner.Artifacts)
+	parent.CandidateBranch = winner.CandidateBranch
+}
+
+func (a *RunActor) markDivergeGroupFailedLocked(
+	st *persistedRunState,
+	parent *nodeStateRecord,
+	group DivergeGroupState,
+) {
+	if st == nil || parent == nil {
+		return
+	}
+	reason := divergeGroupFailureReason(st, group)
+	parent.Status = node.StatusFailed
+	parent.ErrorMessage = reason
+	if !st.ManualPaused && st.Status == RunStatusRunning {
+		st.Status = RunStatusFailed
+		st.ErrorMessage = fmt.Sprintf("node %s failed: %s", parent.CanonicalAddress, reason)
+	}
+}
+
+func divergeGroupFailureReason(st *persistedRunState, group DivergeGroupState) string {
+	reasons := make([]string, 0, len(group.Candidates))
+	for _, spec := range group.Candidates {
+		rec := st.Nodes[divergeCandidateAddr(group.ParentAddr, spec.CandidateID)]
+		if rec == nil {
+			continue
+		}
+		message := strings.TrimSpace(rec.ErrorMessage)
+		if message == "" {
+			message = "produced no committable result"
+		}
+		reasons = append(reasons, spec.CandidateID+": "+message)
+	}
+	if len(reasons) == 0 {
+		return "all diverge candidates failed"
+	}
+	return "all diverge candidates failed: " + strings.Join(reasons, "; ")
+}
+
+func resetDivergeParentForRedispatchLocked(st *persistedRunState, candidate *nodeStateRecord) {
+	if st == nil || candidate == nil {
+		return
+	}
+	for parentAddr, group := range st.DivergeGroups {
+		for _, spec := range group.Candidates {
+			if divergeCandidateAddr(parentAddr, spec.CandidateID) != candidate.CanonicalAddress {
+				continue
+			}
+			parent := st.Nodes[parentAddr]
+			if parent != nil && parent.Status == node.StatusFailed {
+				parent.Status = node.StatusPending
+				parent.ErrorMessage = ""
+			}
+			if !st.ManualPaused && st.Status == RunStatusFailed {
+				st.Status = RunStatusRunning
+				st.ErrorMessage = ""
+			}
+			return
+		}
+	}
 }
