@@ -36,6 +36,7 @@ func testArbitratorVariables(trigger int, harness1, model1, harness2, model2 str
 		"type":                              cty.StringVal("duo_review"),
 		"name":                              cty.StringVal("default"),
 		"trigger_after_round":               cty.NumberIntVal(int64(trigger)),
+		"max_arbitrations":                  cty.NumberIntVal(int64(DefaultMaxArbitrations)),
 		"fresh_qc_after_arbitration":        cty.BoolVal(true),
 		"require_human_confirm_on_override": cty.BoolVal(false),
 		"expert1":                           testArbitratorExpert(harness1, model1),
@@ -88,9 +89,38 @@ func TestDecodeQCArbitratorOmittedNegotiationRoundsResolvesToZero(t *testing.T) 
 	require.Equal(t, "arbitrator.duo_review.default", qc.ArbitratorAddr)
 	require.NotNil(t, qc.ArbitratorConfig)
 	require.Equal(t, 2, qc.ArbitratorConfig.DuoReview.TriggerAfterRound)
+	require.Equal(t, DefaultMaxArbitrations, qc.ArbitratorConfig.DuoReview.MaxArbitrations)
 	require.False(t, qc.MaxQCNegotiationRoundsSet)
 	require.NoError(t, ValidateQCArbitrator("worker w", "local", "gpt-5", qc))
 	require.Zero(t, qc.MaxQCNegotiationRounds)
+}
+
+func TestDecodeArbitratorConfigValueMaxArbitrations(t *testing.T) {
+	base := testArbitratorVariables(2, "claude", "claude-opus", "codex", "gpt-5-codex")["arbitrator"].GetAttr("duo_review").GetAttr("default")
+	attrs := base.AsValueMap()
+
+	delete(attrs, "max_arbitrations")
+	omitted, err := DecodeArbitratorConfigValue("test", cty.ObjectVal(attrs))
+	require.NoError(t, err)
+	require.NotNil(t, omitted.DuoReview)
+	require.Equal(t, DefaultMaxArbitrations, omitted.DuoReview.MaxArbitrations)
+
+	attrs["max_arbitrations"] = cty.NumberIntVal(5)
+	explicit, err := DecodeArbitratorConfigValue("test", cty.ObjectVal(attrs))
+	require.NoError(t, err)
+	require.Equal(t, 5, explicit.DuoReview.MaxArbitrations)
+
+	attrs["max_arbitrations"] = cty.NumberIntVal(0)
+	zero, err := DecodeArbitratorConfigValue("test", cty.ObjectVal(attrs))
+	require.NoError(t, err)
+	require.Zero(t, zero.DuoReview.MaxArbitrations)
+	qc := &QCConfig{
+		Criteria:         cty.MapVal(map[string]cty.Value{"correctness": cty.StringVal("ok")}),
+		MaxQCRounds:      DefaultMaxQCRounds,
+		ArbitratorConfig: zero,
+	}
+	err = ValidateQCArbitrator("worker w", "local", "gpt-5", qc)
+	require.ErrorContains(t, err, "max_arbitrations must be a positive integer")
 }
 
 func TestDecodeQCArbitratorExplicitNegotiationRounds(t *testing.T) {

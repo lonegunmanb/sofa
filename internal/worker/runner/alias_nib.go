@@ -50,6 +50,8 @@ const (
 	ArbitrationDirectiveAdoptExpert2 = nibexecutor.ArbitrationDirectiveAdoptExpert2
 	// Deprecated: use nibexecutor.ArbitrationDirectiveClarifyAndRework instead.
 	ArbitrationDirectiveClarifyAndRework = nibexecutor.ArbitrationDirectiveClarifyAndRework
+	// Deprecated: use nibexecutor.ArbitrationDirectiveFail instead.
+	ArbitrationDirectiveFail = nibexecutor.ArbitrationDirectiveFail
 )
 
 // ArbitrationResumeDirective is a deprecated alias for nibexecutor.ArbitrationResumeDirective.

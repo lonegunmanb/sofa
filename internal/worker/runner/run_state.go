@@ -625,7 +625,7 @@ func (r *WorkerRunner) applyResumeDirective(ctx context.Context, req NodeExecuti
 	st.arbitrationExecuted = req.ArbitrationCompleted || st.directive != nil || (st.qcLedger != nil && st.qcLedger.ArbitrationExecuted())
 	st.forceFreshNextQC = st.qcLedger != nil && st.qcLedger.PendingFreshQC()
 	st.stripRepairHints = shouldStripRepairHintsOnRestore(st)
-	if st.directive == nil || st.approveE2 {
+	if st.directive == nil || st.approveE2 || st.directive.Action == ArbitrationDirectiveFail {
 		return nil
 	}
 	st.resumeRound = st.directive.TriggerRound

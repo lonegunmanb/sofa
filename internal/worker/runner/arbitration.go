@@ -65,6 +65,56 @@ func duoReviewConfig(qc *workerspec.QCConfig) *arbitratorspec.DuoReviewConfig {
 	return qc.ArbitratorConfig.DuoReview
 }
 
+func effectiveMaxArbitrations(duo *arbitratorspec.DuoReviewConfig) int {
+	if duo == nil || duo.MaxArbitrations < 1 {
+		return arbitratorspec.DefaultMaxArbitrations
+	}
+	return duo.MaxArbitrations
+}
+
+func qcLedgerArbitrationsUsed(ledger *session.QCLedger) int {
+	if ledger == nil {
+		return 0
+	}
+	return ledger.ArbitrationsUsed()
+}
+
+func buildExhaustionArbitrationPayload(
+	round int,
+	qcRes session.QCResult,
+	resultJSON json.RawMessage,
+	used, maxArbitrations int,
+) *ArbitrationDecisionPayload {
+	return &ArbitrationDecisionPayload{
+		TriggerRound:      round,
+		RouteReason:       fmt.Sprintf("duo_review arbitration budget exhausted after %d of %d consultations", used, maxArbitrations),
+		IsBudgetExhausted: true,
+		ArbitrationsUsed:  used,
+		MaxArbitrations:   maxArbitrations,
+		FailedCriteria:    openIssueCriteria(qcRes.OpenIssues),
+		QCSummary:         qcRes.Verdict.Summary,
+		ResultJSON:        append(json.RawMessage(nil), resultJSON...),
+	}
+}
+
+func openIssueCriteria(issues []session.QCIssue) []string {
+	seen := make(map[string]struct{}, len(issues))
+	out := make([]string, 0, len(issues))
+	for _, issue := range issues {
+		criterion := strings.TrimSpace(issue.Criterion)
+		if criterion == "" {
+			continue
+		}
+		if _, ok := seen[criterion]; ok {
+			continue
+		}
+		seen[criterion] = struct{}{}
+		out = append(out, criterion)
+	}
+	sortStrings(out)
+	return out
+}
+
 // duoReviewArbitrationParams is the complete, caller-assembled input of one concurrent expert
 // consultation. The helper never reads mutable Run state directly, so it stays independently
 // testable and cannot accidentally trigger twice.

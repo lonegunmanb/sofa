@@ -192,6 +192,9 @@ type ArbitrationDecisionContext struct {
 	Expert1           *session.ArbitratorOpinion `json:"expert1,omitempty"`
 	Expert2           *session.ArbitratorOpinion `json:"expert2,omitempty"`
 	IsOverrideConfirm bool                       `json:"is_override_confirm,omitempty"`
+	IsBudgetExhausted bool                       `json:"is_budget_exhausted,omitempty"`
+	ArbitrationsUsed  int                        `json:"arbitrations_used,omitempty"`
+	MaxArbitrations   int                        `json:"max_arbitrations,omitempty"`
 	ResultJSON        json.RawMessage            `json:"result_json,omitempty"`
 	// The exact arbitration pause checkpoint fingerprint carried into approve_e2.
 	CheckpointSeq   uint64 `json:"checkpoint_seq,omitempty"`

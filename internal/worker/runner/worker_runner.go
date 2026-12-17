@@ -162,6 +162,12 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	if st.approveE2 {
 		return r.publishApprovedE2Outcome(ctx, st)
 	}
+	if st.directive != nil && st.directive.Action == ArbitrationDirectiveFail {
+		return NodeOutcome{
+			Status:        StatusFailed,
+			FailureReason: "duo_review arbitration budget exhausted: human operator chose fail",
+		}, nil
+	}
 	if err := r.prepareRunWorkspace(ctx, req, st, &cleanup); err != nil {
 		return failedOutcome(err)
 	}

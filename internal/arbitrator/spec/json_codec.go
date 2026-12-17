@@ -287,7 +287,7 @@ func (c *ArbitratorConfig) UnmarshalJSON(data []byte) error {
 // normalizeMaxArbitrations keeps pre-Issue-90 JSON snapshots (which omit the field) on the
 // documented default while preserving every valid explicit budget.
 func normalizeMaxArbitrations(value int) int {
-	if value <= 0 {
+	if value == 0 {
 		return DefaultMaxArbitrations
 	}
 	return value
