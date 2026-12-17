@@ -47,19 +47,27 @@ func (r mirrorIgnoreRule) matches(rel string, isDir bool) bool {
 	return matchMirrorSegments(r.segments, strings.Split(rel, "/"))
 }
 
+// mirrorTrackedIndex is the trusted destination's tracked-path view. files holds the paths tracked
+// by the destination repository, while protected also includes every ancestor directory so
+// .gitignore rules can never hide tracked edits or deletions.
+type mirrorTrackedIndex struct {
+	files     map[string]struct{}
+	protected map[string]struct{}
+}
+
 // mirrorIgnoreMatcher evaluates the hierarchical .gitignore files of a source worktree using
 // plain-text reads through srcRoot. Protected paths are never reported as skippable.
 type mirrorIgnoreMatcher struct {
-	srcRoot   *os.Root
-	protected map[string]struct{}
-	rules     map[string][]mirrorIgnoreRule
+	srcRoot *os.Root
+	tracked mirrorTrackedIndex
+	rules   map[string][]mirrorIgnoreRule
 }
 
-func newMirrorIgnoreMatcher(srcRoot *os.Root, protected map[string]struct{}) *mirrorIgnoreMatcher {
+func newMirrorIgnoreMatcher(srcRoot *os.Root, tracked mirrorTrackedIndex) *mirrorIgnoreMatcher {
 	return &mirrorIgnoreMatcher{
-		srcRoot:   srcRoot,
-		protected: protected,
-		rules:     make(map[string][]mirrorIgnoreRule),
+		srcRoot: srcRoot,
+		tracked: tracked,
+		rules:   make(map[string][]mirrorIgnoreRule),
 	}
 }
 
@@ -68,7 +76,7 @@ func (m *mirrorIgnoreMatcher) shouldSkip(rel string, isDir bool) (bool, error) {
 	if m == nil {
 		return false, nil
 	}
-	if _, protected := m.protected[rel]; protected {
+	if _, protected := m.tracked.protected[rel]; protected {
 		return false, nil
 	}
 	return m.isIgnored(rel, isDir)
@@ -386,24 +394,33 @@ func writeMirrorClassRune(builder *strings.Builder, r rune, escaped bool) {
 }
 
 // mirrorTrackedPaths reads the tracked paths of the trusted destination repository and returns
-// every tracked path plus its ancestor directories. A destination without its own .git entry has
-// no tracked paths; a destination with .git fails closed when git cannot list its index.
-func (a *CLIAdapter) mirrorTrackedPaths(ctx context.Context, dstAbs string) (map[string]struct{}, error) {
-	protected := make(map[string]struct{})
+// the tracked file set plus every tracked path and ancestor directory. A destination without its
+// own .git entry has no tracked paths; a destination with .git fails closed when git cannot list
+// its index.
+func (a *CLIAdapter) mirrorTrackedPaths(ctx context.Context, dstAbs string) (mirrorTrackedIndex, error) {
+	tracked := mirrorTrackedIndex{
+		files:     make(map[string]struct{}),
+		protected: make(map[string]struct{}),
+	}
 	if _, err := os.Lstat(filepath.Join(dstAbs, ".git")); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return protected, nil
+			return tracked, nil
 		}
-		return nil, fmt.Errorf("git worktree mirror: inspect destination repository %q: %w", dstAbs, err)
+		return mirrorTrackedIndex{}, fmt.Errorf("git worktree mirror: inspect destination repository %q: %w", dstAbs, err)
 	}
 	stdout, _, _, err := a.runGit(ctx, dstAbs, nil, nil, "-c", "core.quotepath=false", "ls-files", "--cached", "-z")
 	if err != nil {
-		return nil, fmt.Errorf("git worktree mirror: list tracked paths in destination %q: %w", dstAbs, err)
+		return mirrorTrackedIndex{}, fmt.Errorf("git worktree mirror: list tracked paths in destination %q: %w", dstAbs, err)
 	}
-	for _, rel := range strings.Split(stdout, "\x00") {
-		addMirrorProtectedPath(protected, rel)
+	for _, raw := range strings.Split(stdout, "\x00") {
+		rel := path.Clean(raw)
+		if rel == "" || rel == "." || rel == "/" || strings.HasPrefix(rel, "../") {
+			continue
+		}
+		tracked.files[rel] = struct{}{}
+		addMirrorProtectedPath(tracked.protected, rel)
 	}
-	return protected, nil
+	return tracked, nil
 }
 
 func addMirrorProtectedPath(protected map[string]struct{}, raw string) {

@@ -1,6 +1,7 @@
 package git
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -214,26 +216,40 @@ func (a *CLIAdapter) SyncWorktreeFiles(ctx context.Context, srcWorktree, dstWork
 	}
 	defer func() { _ = srcRoot.Close() }()
 
-	protected, err := a.mirrorTrackedPaths(ctx, dstAbs)
+	tracked, err := a.mirrorTrackedPaths(ctx, dstAbs)
 	if err != nil {
 		return err
 	}
-	ignorer := newMirrorIgnoreMatcher(srcRoot, protected)
+	ignorer := newMirrorIgnoreMatcher(srcRoot, tracked)
+	var dstRoot *os.Root
+	if len(tracked.files) > 0 {
+		dstRoot, err = os.OpenRoot(dstAbs)
+		if err != nil {
+			return fmt.Errorf("git worktree mirror: open destination %q: %w", dstWorktree, err)
+		}
+	}
+	defer func() {
+		if dstRoot != nil {
+			_ = dstRoot.Close()
+		}
+	}()
 	// A container_nesting Work directory is hostile input: mirroring a 5 GB build output into the
 	// trusted repo before the checkpoint guard sees it would already have copied the bytes. The
 	// preflight walks the source through srcRoot with the same ignore and tracked-path decisions as
-	// the mirror, without invoking Git in the untrusted worktree.
-	if guardErr := validateMirrorSourceLimits(ctx, srcRoot, ignorer); guardErr != nil {
+	// the mirror, compares tracked entries against the trusted destination, and never invokes Git
+	// in the untrusted worktree.
+	if guardErr := validateMirrorSourceLimits(ctx, srcRoot, dstRoot, ignorer); guardErr != nil {
 		return fmt.Errorf("git worktree mirror: %w", guardErr)
 	}
 	if err := os.MkdirAll(dstAbs, 0o755); err != nil {
 		return fmt.Errorf("git worktree mirror: create destination %q: %w", dstWorktree, err)
 	}
-	dstRoot, err := os.OpenRoot(dstAbs)
-	if err != nil {
-		return fmt.Errorf("git worktree mirror: open destination %q: %w", dstWorktree, err)
+	if dstRoot == nil {
+		dstRoot, err = os.OpenRoot(dstAbs)
+		if err != nil {
+			return fmt.Errorf("git worktree mirror: open destination %q: %w", dstWorktree, err)
+		}
 	}
-	defer func() { _ = dstRoot.Close() }()
 
 	present, err := mirrorSourceWorktree(ctx, srcAbs, srcWorktree, dstWorktree, srcRoot, dstRoot, ignorer)
 	if err != nil {
@@ -258,11 +274,14 @@ func resolveMirrorWorktreePaths(srcWorktree, dstWorktree string) (string, string
 }
 
 // validateMirrorSourceLimits enforces the pre-copy size and count limits using only the source
-// filesystem and the mirror's ignore/tracked decisions. It never spawns Git in the source worktree.
-func validateMirrorSourceLimits(ctx context.Context, srcRoot *os.Root, ignorer *mirrorIgnoreMatcher) error {
-	staged := make([]ChangedPath, 0)
-	var oversized []OversizedWorkspaceFile
-	oversizedCount := 0
+// filesystem and the mirror's ignore/tracked decisions. Like ValidateWorkspaceLimits, the limits
+// apply only to untracked or modified paths: tracked entries identical to the trusted destination
+// are excluded from both checks. It never spawns Git in the source worktree.
+func validateMirrorSourceLimits(ctx context.Context, srcRoot, dstRoot *os.Root, ignorer *mirrorIgnoreMatcher) error {
+	tracker := &mirrorLimitTracker{
+		staged:         make([]ChangedPath, 0),
+		visitedTracked: make(map[string]struct{}),
+	}
 	walkErr := fs.WalkDir(srcRoot.FS(), ".", func(p string, d fs.DirEntry, entryErr error) error {
 		if entryErr != nil {
 			return entryErr
@@ -283,45 +302,189 @@ func validateMirrorSourceLimits(ctx context.Context, srcRoot *os.Root, ignorer *
 		if d.IsDir() {
 			return nil
 		}
-		staged = append(staged, ChangedPath{Path: p})
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		if info.Size() <= MaxStagedFileBytes {
-			return nil
-		}
-		oversizedCount++
-		if len(oversized) < maxReportedOversizedFiles {
-			oversized = append(oversized, OversizedWorkspaceFile{Path: p, Size: info.Size()})
-		}
-		return nil
+		return tracker.observeSourceEntry(srcRoot, dstRoot, ignorer, p, d)
 	})
 	if walkErr != nil {
 		return fmt.Errorf("validate source worktree: %w", walkErr)
 	}
-	if len(staged) > MaxStagedFiles {
-		return &WorkspaceLimitError{
-			ChangedFiles:   len(staged),
-			FileLimit:      MaxStagedFiles,
-			MaxFileBytes:   MaxStagedFileBytes,
-			TopDirectories: summarizeWorkspaceDirectories(staged),
-			SamplePaths:    sampleWorkspacePaths(staged),
+	tracker.observeDeletedTracked(ignorer)
+	return tracker.limitError()
+}
+
+// mirrorLimitTracker accumulates the pre-copy workspace limits while the source is walked.
+type mirrorLimitTracker struct {
+	staged         []ChangedPath
+	oversized      []OversizedWorkspaceFile
+	oversizedCount int
+	visitedTracked map[string]struct{}
+}
+
+func (t *mirrorLimitTracker) observeSourceEntry(
+	srcRoot, dstRoot *os.Root,
+	ignorer *mirrorIgnoreMatcher,
+	p string,
+	d fs.DirEntry,
+) error {
+	if _, tracked := ignorer.tracked.files[p]; tracked {
+		t.visitedTracked[p] = struct{}{}
+		unchanged, err := mirrorTrackedEntryUnchanged(srcRoot, dstRoot, p, d)
+		if err != nil {
+			return err
+		}
+		if unchanged {
+			return nil
 		}
 	}
-	if oversizedCount > 0 {
+	t.staged = append(t.staged, ChangedPath{Path: p})
+	if !d.Type().IsRegular() {
+		return nil
+	}
+	info, err := d.Info()
+	if err != nil {
+		return err
+	}
+	if info.Size() <= MaxStagedFileBytes {
+		return nil
+	}
+	t.oversizedCount++
+	if len(t.oversized) < maxReportedOversizedFiles {
+		t.oversized = append(t.oversized, OversizedWorkspaceFile{Path: p, Size: info.Size()})
+	}
+	return nil
+}
+
+func (t *mirrorLimitTracker) observeDeletedTracked(ignorer *mirrorIgnoreMatcher) {
+	for rel := range ignorer.tracked.files {
+		if guardedWorkspaceSkipPath(rel) {
+			continue
+		}
+		if _, seen := t.visitedTracked[rel]; seen {
+			continue
+		}
+		t.staged = append(t.staged, ChangedPath{Path: rel})
+	}
+}
+
+func (t *mirrorLimitTracker) limitError() error {
+	if len(t.staged) > MaxStagedFiles {
 		return &WorkspaceLimitError{
-			ChangedFiles:   len(staged),
+			ChangedFiles:   len(t.staged),
 			FileLimit:      MaxStagedFiles,
 			MaxFileBytes:   MaxStagedFileBytes,
-			OversizedCount: oversizedCount,
-			OversizedFiles: oversized,
+			TopDirectories: summarizeWorkspaceDirectories(t.staged),
+			SamplePaths:    sampleWorkspacePaths(t.staged),
+		}
+	}
+	if t.oversizedCount > 0 {
+		return &WorkspaceLimitError{
+			ChangedFiles:   len(t.staged),
+			FileLimit:      MaxStagedFiles,
+			MaxFileBytes:   MaxStagedFileBytes,
+			OversizedCount: t.oversizedCount,
+			OversizedFiles: t.oversized,
 		}
 	}
 	return nil
+}
+
+// mirrorTrackedEntryUnchanged reports whether a tracked source entry matches the trusted
+// destination checkout at the same path. Type, Git-relevant executable mode, and content must
+// match; a missing or differently typed destination entry is treated as changed.
+func mirrorTrackedEntryUnchanged(srcRoot, dstRoot *os.Root, p string, d fs.DirEntry) (bool, error) {
+	if dstRoot == nil {
+		return false, nil
+	}
+	rel := filepath.FromSlash(p)
+	dstInfo, err := dstRoot.Lstat(rel)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("git worktree mirror: stat destination %q: %w", p, err)
+	}
+	srcInfo, err := d.Info()
+	if err != nil {
+		return false, fmt.Errorf("git worktree mirror: stat source %q: %w", p, err)
+	}
+	if srcInfo.Mode()&fs.ModeSymlink != 0 {
+		return mirrorSymlinkUnchanged(srcRoot, dstRoot, p, rel, dstInfo)
+	}
+	if !srcInfo.Mode().IsRegular() {
+		return false, nil
+	}
+	if !dstInfo.Mode().IsRegular() || !mirrorModesMatch(srcInfo.Mode(), dstInfo.Mode()) {
+		return false, nil
+	}
+	if srcInfo.Size() != dstInfo.Size() {
+		return false, nil
+	}
+	return mirrorFileContentsEqual(srcRoot, dstRoot, filepath.FromSlash(p), rel)
+}
+
+func mirrorSymlinkUnchanged(srcRoot, dstRoot *os.Root, p, rel string, dstInfo fs.FileInfo) (bool, error) {
+	if dstInfo.Mode()&fs.ModeSymlink == 0 {
+		return false, nil
+	}
+	srcTarget, err := srcRoot.Readlink(filepath.FromSlash(p))
+	if err != nil {
+		return false, fmt.Errorf("git worktree mirror: read source symlink %q: %w", p, err)
+	}
+	dstTarget, err := dstRoot.Readlink(rel)
+	if err != nil {
+		return false, fmt.Errorf("git worktree mirror: read destination symlink %q: %w", p, err)
+	}
+	return srcTarget == dstTarget, nil
+}
+
+// mirrorModesMatch compares the Git executable bit on hosts that report it. Windows defaults to
+// core.filemode=false, so type and content alone determine whether a tracked file changed there.
+func mirrorModesMatch(srcMode, dstMode fs.FileMode) bool {
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return (srcMode.Perm()&0o100 != 0) == (dstMode.Perm()&0o100 != 0)
+}
+
+const mirrorCompareBufferBytes = 32 * 1024
+
+func mirrorFileContentsEqual(srcRoot, dstRoot *os.Root, srcRel, dstRel string) (bool, error) {
+	srcFile, err := srcRoot.Open(srcRel)
+	if err != nil {
+		return false, fmt.Errorf("git worktree mirror: open source %q: %w", srcRel, err)
+	}
+	defer func() { _ = srcFile.Close() }()
+	dstFile, err := dstRoot.Open(dstRel)
+	if err != nil {
+		return false, fmt.Errorf("git worktree mirror: open destination %q: %w", dstRel, err)
+	}
+	defer func() { _ = dstFile.Close() }()
+	return mirrorReadersEqual(srcFile, dstFile)
+}
+
+func mirrorReadersEqual(a, b io.Reader) (bool, error) {
+	bufA := make([]byte, mirrorCompareBufferBytes)
+	bufB := make([]byte, mirrorCompareBufferBytes)
+	for {
+		na, errA := io.ReadFull(a, bufA)
+		nb, errB := io.ReadFull(b, bufB)
+		if na != nb || !bytes.Equal(bufA[:na], bufB[:nb]) {
+			return false, nil
+		}
+		doneA, doneB := mirrorReadComplete(errA), mirrorReadComplete(errB)
+		if errA != nil && !doneA {
+			return false, errA
+		}
+		if errB != nil && !doneB {
+			return false, errB
+		}
+		if doneA || doneB {
+			return doneA && doneB, nil
+		}
+	}
+}
+
+func mirrorReadComplete(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 func mirrorSourceWorktree(

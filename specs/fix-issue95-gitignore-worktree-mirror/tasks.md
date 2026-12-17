@@ -35,3 +35,10 @@
 - [x] T020 Replace the source-side `ValidateWorkspaceLimits` call with `validateMirrorSourceLimits` walking `srcRoot` with the mirror's ignore and tracked-path decisions (QC-003).
 - [x] T021 Strip the UTF-8 BOM per ignore file and translate literal/edge hyphens and leading `]` in bracket classes (QC-004).
 - [x] T022 Run `go test ./internal/git/...`, `-race`, focused integration tests, Windows/macOS cross-compilation, and `go run ./scripts/check-go-quality.go` (all green).
+
+## Phase 5: QC Rework (QC-005)
+
+- [x] T023 Add success regressions proving a small edit reaches the destination alongside 5,000 byte-identical unchanged tracked files and alongside an unchanged tracked file over 50 MiB.
+- [x] T024 Add rejection regressions for a genuinely modified oversized tracked file and for more than 5,000 changed tracked paths, asserting the destination remains untouched before mirroring writes.
+- [x] T025 Split tracked files from protected ancestors in `mirrorTrackedIndex` and compare tracked source entries against the trusted destination checkout (type, Git-relevant executable mode, and streamed content) so unchanged tracked entries are excluded from both limits and error samples while tracked protection stays independent of limit accounting.
+- [x] T026 Run targeted `go test ./internal/git`, `go test -race ./internal/git`, focused integration tests, Windows/macOS cross-compilation, and `golangci-lint run ./internal/git` (all green).

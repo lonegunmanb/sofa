@@ -3,6 +3,7 @@ package git
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -430,6 +431,181 @@ func TestSyncWorktreeFilesPreflightRejectsExcessiveNonIgnoredFileCount(t *testin
 	require.Equal(t, MaxStagedFiles+1, limitErr.ChangedFiles)
 	require.Equal(t, []string{".git"}, readDirNames(t, dst),
 		"rejection must happen before mirroring writes files")
+}
+
+func writeSparseMirrorTestFile(t *testing.T, root, rel string, size int64) {
+	t.Helper()
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o755))
+	require.NoError(t, os.WriteFile(full, nil, 0o644))
+	require.NoError(t, os.Truncate(full, size))
+}
+
+func TestSyncWorktreeFilesPreflightExcludesUnchangedTrackedFilesFromCount(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	require.NoError(t, os.MkdirAll(filepath.Join(dst, ".git"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "unchanged"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(dst, "unchanged"), 0o755))
+
+	tracked := make([]string, 0, MaxStagedFiles+1)
+	for i := 0; i < MaxStagedFiles; i++ {
+		rel := "unchanged/f" + itoa(i) + ".txt"
+		tracked = append(tracked, rel)
+		body := []byte("same-" + itoa(i))
+		require.NoError(t, os.WriteFile(filepath.Join(src, filepath.FromSlash(rel)), body, 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dst, filepath.FromSlash(rel)), body, 0o644))
+	}
+	tracked = append(tracked, "edit.txt")
+	writeMirrorTestFile(t, dst, "edit.txt", "old\n")
+	writeMirrorTestFile(t, src, "edit.txt", "new\n")
+
+	var calls []mirrorGitCall
+	adapter := NewCLIAdapter(CLIAdapterOptions{})
+	adapter.runGitHook = mirrorGitHook(tracked, &calls)
+	require.NoError(t, adapter.SyncWorktreeFiles(ctx, src, dst))
+
+	body, err := os.ReadFile(filepath.Join(dst, "edit.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "new\n", string(body), "the small edit must reach the destination")
+	for _, call := range calls {
+		require.NotEqual(t, src, call.workDir, "preflight must not run git in the untrusted source")
+		require.False(t, containsArg(call.args, "status"), "preflight must not run git status")
+	}
+}
+
+func TestSyncWorktreeFilesPreflightExcludesUnchangedOversizedTrackedFile(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	require.NoError(t, os.MkdirAll(filepath.Join(dst, ".git"), 0o755))
+
+	writeSparseMirrorTestFile(t, src, "unchanged-0", MaxStagedFileBytes+1)
+	writeSparseMirrorTestFile(t, dst, "unchanged-0", MaxStagedFileBytes+1)
+	writeMirrorTestFile(t, dst, "edit.txt", "old\n")
+	writeMirrorTestFile(t, src, "edit.txt", "new\n")
+
+	adapter := NewCLIAdapter(CLIAdapterOptions{})
+	adapter.runGitHook = mirrorGitHook([]string{"unchanged-0", "edit.txt"}, nil)
+	require.NoError(t, adapter.SyncWorktreeFiles(ctx, src, dst))
+
+	body, err := os.ReadFile(filepath.Join(dst, "edit.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "new\n", string(body), "the small edit must reach the destination")
+	info, err := os.Stat(filepath.Join(dst, "unchanged-0"))
+	require.NoError(t, err)
+	require.Equal(t, MaxStagedFileBytes+1, info.Size())
+}
+
+func TestSyncWorktreeFilesPreflightRejectsModifiedOversizedTrackedFile(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	require.NoError(t, os.MkdirAll(filepath.Join(dst, ".git"), 0o755))
+
+	writeSparseMirrorTestFile(t, src, "unchanged-0", MaxStagedFileBytes+1)
+	writeSparseMirrorTestFile(t, dst, "unchanged-0", MaxStagedFileBytes+1)
+	f, err := os.OpenFile(filepath.Join(src, "unchanged-0"), os.O_WRONLY, 0o644)
+	require.NoError(t, err)
+	_, err = f.WriteAt([]byte("changed"), 0)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	writeMirrorTestFile(t, src, "keep.txt", "must not be copied\n")
+
+	adapter := NewCLIAdapter(CLIAdapterOptions{})
+	adapter.runGitHook = mirrorGitHook([]string{"unchanged-0"}, nil)
+	err = adapter.SyncWorktreeFiles(ctx, src, dst)
+	require.Error(t, err)
+	var limitErr *WorkspaceLimitError
+	require.True(t, errors.As(err, &limitErr), "expected a typed WorkspaceLimitError, got %T", err)
+	require.Equal(t, 2, limitErr.ChangedFiles)
+	require.Equal(t, 1, limitErr.OversizedCount)
+	require.Len(t, limitErr.OversizedFiles, 1)
+	require.Equal(t, "unchanged-0", limitErr.OversizedFiles[0].Path)
+	require.Equal(t, []string{".git", "unchanged-0"}, readDirNames(t, dst),
+		"rejection must happen before mirroring writes any file")
+	head := make([]byte, 8)
+	dstFile, err := os.Open(filepath.Join(dst, "unchanged-0"))
+	require.NoError(t, err)
+	_, err = io.ReadFull(dstFile, head)
+	require.NoError(t, err)
+	require.NoError(t, dstFile.Close())
+	require.Equal(t, make([]byte, 8), head, "the destination tracked baseline must stay untouched")
+}
+
+func TestSyncWorktreeFilesPreflightRejectsExcessiveTrackedChanges(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	require.NoError(t, os.MkdirAll(filepath.Join(dst, ".git"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "tracked"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(dst, "tracked"), 0o755))
+
+	tracked := make([]string, 0, MaxStagedFiles+1)
+	for i := 0; i <= MaxStagedFiles; i++ {
+		rel := "tracked/f" + itoa(i) + ".txt"
+		tracked = append(tracked, rel)
+		require.NoError(t, os.WriteFile(filepath.Join(src, filepath.FromSlash(rel)), []byte("new"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dst, filepath.FromSlash(rel)), []byte("old"), 0o644))
+	}
+
+	adapter := NewCLIAdapter(CLIAdapterOptions{})
+	adapter.runGitHook = mirrorGitHook(tracked, nil)
+	err := adapter.SyncWorktreeFiles(ctx, src, dst)
+	require.Error(t, err)
+	var limitErr *WorkspaceLimitError
+	require.True(t, errors.As(err, &limitErr), "expected a typed WorkspaceLimitError, got %T", err)
+	require.Equal(t, MaxStagedFiles+1, limitErr.ChangedFiles)
+	require.Equal(t, []string{".git", "tracked"}, readDirNames(t, dst),
+		"rejection must happen before mirroring writes files")
+	body, readErr := os.ReadFile(filepath.Join(dst, "tracked", "f0.txt"))
+	require.NoError(t, readErr)
+	require.Equal(t, "old", string(body), "destination must stay untouched after preflight rejection")
+}
+
+func TestSyncWorktreeFilesPreflightErrorSamplesExcludeUnchangedTracked(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	require.NoError(t, os.MkdirAll(filepath.Join(dst, ".git"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "unchanged"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(dst, "unchanged"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "gen"), 0o755))
+
+	tracked := make([]string, 0, 25)
+	for i := 0; i < 25; i++ {
+		rel := "unchanged/f" + itoa(i) + ".txt"
+		tracked = append(tracked, rel)
+		require.NoError(t, os.WriteFile(filepath.Join(src, filepath.FromSlash(rel)), []byte("same"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dst, filepath.FromSlash(rel)), []byte("same"), 0o644))
+	}
+	for i := 0; i <= MaxStagedFiles; i++ {
+		name := filepath.Join(src, "gen", "f"+itoa(i))
+		require.NoError(t, os.WriteFile(name, []byte("x"), 0o644))
+	}
+
+	adapter := NewCLIAdapter(CLIAdapterOptions{})
+	adapter.runGitHook = mirrorGitHook(tracked, nil)
+	err := adapter.SyncWorktreeFiles(ctx, src, dst)
+	require.Error(t, err)
+	var limitErr *WorkspaceLimitError
+	require.True(t, errors.As(err, &limitErr), "expected a typed WorkspaceLimitError, got %T", err)
+	require.Equal(t, MaxStagedFiles+1, limitErr.ChangedFiles)
+	require.Equal(t, []WorkspaceDirCount{{Dir: "gen", Files: MaxStagedFiles + 1}}, limitErr.TopDirectories)
+	for _, sample := range limitErr.SamplePaths {
+		require.NotContains(t, sample, "unchanged/", "unchanged tracked paths must not appear in error samples")
+	}
 }
 
 func readDirNames(t *testing.T, dir string) []string {
