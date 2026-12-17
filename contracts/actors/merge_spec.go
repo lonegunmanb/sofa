@@ -4,26 +4,23 @@
 // internal/actor/gen/merge/*_actor.gen.go and the TLA+ model under
 // verification/tla/generated/Merge.
 //
-// Stage 9 slice 129c removes the slice-127 `//sofa:compose_only` provisional
-// status and turns MergeActor into a real top-level single-cut state machine.
-// The old hand-written internal/actor/merge package stays in place as the
-// shared protocol DTO anchor; this specification owns the production state
-// machine that internal/actor/gen/merge hard-wires into every host.
+// Stage 13 slice 213a decouples MergeActor from ProcessRegistryActor. Merge
+// work is submitted to nib through the standard client boundary as opaque
+// `sofa.merge.v1` tasks. The generated state machine tracks the task snapshot
+// through GetTask, adopts a terminal result only after an upper-layer artifact
+// pin is established and the adopted result is persisted, and acknowledges the
+// nib terminal receipt last through AckTaskTerminal.
 //
-// The background orchestration is split into three top-level actions that each
-// contain exactly one domain/effects cut point, so the frozen TLA+ extractor
-// only ever has to reason about a single-stack-frame transition:
+// The orchestration is split into single-cut actions so the frozen TLA+
+// extractor only ever reasons about a single-stack-frame transition:
 //
-//	TryDispatch   : claims one registry slot for the queue head, then hands the
-//	                claimed ticket to the launch stage.
-//	LaunchClaimed : pushes the claimed ticket to the worker dispatcher.
-//	SweepReleases : compensates every retained claim release, one at a time.
-//
-// Every dispatch-rollback path that fails after the registry granted a slot
-// retains the claim in ctrl.PendingReleases and arms the durable
-// "merge-claim-release-retry" reminder instead of dropping the release error,
-// which is what removes the six swallowed ReleaseSlot errors of the legacy
-// hand-written loop.
+//	TryDispatch      : moves the queue head into the durable SUBMITTING slot.
+//	SubmitTask       : submits the deterministic model.TaskSpec via nib/client.
+//	TrackTask        : polls GetTask and moves terminal snapshots to ADOPTING.
+//	AdoptTerminal    : pins artifacts, persists adoption, then wakes AckTerminal.
+//	AckTerminal      : acknowledges the adopted nib terminal receipt last.
+//	CancelQueued     : removes a never-submitted queue entry locally.
+//	CancelInFlight   : cancels an active nib task and waits for adoption/ACK.
 package actors
 
 import (
@@ -33,10 +30,7 @@ import (
 )
 
 //sofa:actor name=Merge type=MergeActor package=merge domain_type=MergeDomain constructor=manual
-//tla:model_set Workers = {w1}
 //tla:model_set Tickets = {t1, t2}
-//tla:model_set Claims = {c1, c2}
-//tla:model_set ClaimKeys = {c1, c2}
 //tla:model_set Runs = {r1}
 //tla:bound MaxQueue = 2
 //tla:bound MaxOutbox = 1
@@ -45,12 +39,15 @@ import (
 //tla:bound MaxFaults = 1
 
 // AdmitTicketRequest asks the state machine to append one freshly minted ticket
-// to the dispatch queue.
+// to the dispatch queue. TaskID and TaskGeneration are the deterministic nib
+// task identity derived from the actor and ticket; they are persisted with the
+// ticket so retries and recovery never mint a second execution.
 type AdmitTicketRequest struct {
-	TicketID string
-	RunID    string
-	ClaimKey string
-	Reason   string
+	TicketID       string
+	RunID          string
+	TaskID         string
+	TaskGeneration uint64
+	Reason         string
 }
 
 // AdmitTicketAck reports whether the ticket was queued.
@@ -58,16 +55,48 @@ type AdmitTicketAck struct {
 	Queued bool
 }
 
-// ReportOutcomeRequest asks the state machine to apply one worker outcome for
-// the named ticket.
-type ReportOutcomeRequest struct {
-	TicketID string
-	RunID    string
+// TryDispatchRequest drives the transition that promotes the queue head into
+// the durable SUBMITTING slot before the nib SubmitTask RPC crosses the process
+// boundary.
+type TryDispatchRequest struct{}
+
+// TryDispatchAck acknowledges one dispatch promotion.
+type TryDispatchAck struct {
+	Dispatched bool
 }
 
-// ReportOutcomeAck reports whether the outcome settled the in-flight ticket.
-type ReportOutcomeAck struct {
-	Accepted bool
+// SubmitTaskRequest drives the single nib/client SubmitTask cut for the
+// in-flight ticket.
+type SubmitTaskRequest struct{}
+
+// SubmitTaskAck acknowledges one submission attempt.
+type SubmitTaskAck struct{}
+
+// TrackTaskRequest drives one nib/client GetTask poll for the in-flight task.
+type TrackTaskRequest struct{}
+
+// TrackTaskAck reports whether a terminal snapshot reached adoption.
+type TrackTaskAck struct {
+	Terminal bool
+}
+
+// AdoptTerminalRequest drives the artifact-pin and durable terminal-adoption
+// turn. The effect pins any consumed artifacts before the generated state
+// machine persists the adopted result.
+type AdoptTerminalRequest struct{}
+
+// AdoptTerminalAck reports whether the terminal result was adopted locally.
+type AdoptTerminalAck struct {
+	Adopted bool
+}
+
+// AckTerminalRequest drives one nib/client AckTaskTerminal cut for the head of
+// the durable pending-ack obligation set.
+type AckTerminalRequest struct{}
+
+// AckTerminalAck reports whether one terminal receipt was acknowledged.
+type AckTerminalAck struct {
+	Acked bool
 }
 
 // CancelTicketRequest asks the state machine to cancel one queued or in-flight
@@ -84,57 +113,18 @@ type CancelTicketAck struct {
 	CancelledInFlight bool
 }
 
-// WorkerDeadTicketRequest asks the state machine to requeue the in-flight
-// ticket whose worker was reported dead.
-type WorkerDeadTicketRequest struct {
-	TicketID string
-}
-
-// WorkerDeadTicketAck reports whether a ticket was requeued.
-type WorkerDeadTicketAck struct {
-	Requeued bool
-}
-
-// TryDispatchRequest drives one claim attempt for the queue head. It carries no
-// payload: the durable slot-retry reminder and the relay wake both deliver an
-// empty envelope, and the state machine reads everything from its control
-// projection.
-type TryDispatchRequest struct{}
-
-// TryDispatchAck acknowledges one dispatch attempt.
-type TryDispatchAck struct {
-	Dispatched bool
-}
-
-// LaunchClaimedRequest drives the second dispatch stage for the claimed ticket.
-type LaunchClaimedRequest struct{}
-
-// LaunchClaimedAck acknowledges one launch attempt.
-type LaunchClaimedAck struct {
-	Launched bool
-}
-
-// SweepReleasesRequest drives one compensation step for the pending release set.
-type SweepReleasesRequest struct{}
-
-// SweepReleasesAck acknowledges one compensation step.
-type SweepReleasesAck struct {
-	Released bool
-}
-
 // GetStateRequest asks for the merge control projection.
 type GetStateRequest struct{}
 
-// GetStateResponse reports the control projection an operator can inspect. The
-// rich ticket view is produced by the hand-written Dapr adapter, which owns the
-// persisted domain state.
+// GetStateResponse reports the task-backed control projection an operator can
+// inspect. The rich ticket view is produced by the hand-written facade, which
+// owns the persisted domain state.
 type GetStateResponse struct {
-	QueuedTickets   []string
-	InFlight        string
-	InFlightClaim   string
-	DispatchPhase   string
-	PendingReleases []string
-	LatestEpoch     uint64
+	QueuedTickets []string
+	InFlight      string
+	DispatchPhase string
+	PendingAcks   []string
+	LatestEpoch   uint64
 }
 
 // MergeEnqueueOutcome is the total admission verdict enum.
@@ -146,80 +136,81 @@ const (
 	MergeEnqueueRejected MergeEnqueueOutcome = "rejected"
 )
 
-// MergeClaimOutcome is the total verdict of the first dispatch stage. It stays
-// merge-local instead of extending the shared registry ClaimOutcome because the
-// ProcessRegistry specification switches exhaustively over that frozen enum.
-type MergeClaimOutcome string
+// MergeSubmitOutcome is the total verdict of one nib SubmitTask attempt.
+type MergeSubmitOutcome string
 
-// MergeClaimOutcome values.
+// MergeSubmitOutcome values.
 const (
-	MergeClaimGranted   MergeClaimOutcome = "granted"
-	MergeClaimSaturated MergeClaimOutcome = "saturated"
-	MergeClaimPrepFault MergeClaimOutcome = "prep_fault"
+	MergeSubmitAccepted  MergeSubmitOutcome = "accepted"
+	MergeSubmitDuplicate MergeSubmitOutcome = "duplicate"
+	MergeSubmitRetry     MergeSubmitOutcome = "retry"
+	MergeSubmitRejected  MergeSubmitOutcome = "rejected"
 )
 
-// MergeLaunchOutcome is the total verdict of the second dispatch stage.
-type MergeLaunchOutcome string
+// MergePollOutcome is the total verdict of one nib GetTask poll.
+type MergePollOutcome string
 
-// MergeLaunchOutcome values.
+// MergePollOutcome values.
 const (
-	MergeLaunchAccepted     MergeLaunchOutcome = "accepted"
-	MergeLaunchRejected     MergeLaunchOutcome = "rejected"
-	MergeLaunchNoDispatcher MergeLaunchOutcome = "no_dispatcher"
+	MergePollPending  MergePollOutcome = "pending"
+	MergePollTerminal MergePollOutcome = "terminal"
+	MergePollMissing  MergePollOutcome = "missing"
+	MergePollUnknown  MergePollOutcome = "unknown"
+	MergePollRetry    MergePollOutcome = "retry"
 )
 
-// MergeReleaseOutcome is the total verdict of one compensated claim release.
-// A retained value means the registry did not confirm the release, so the claim
-// must stay in ctrl.PendingReleases for the next retry pass.
-type MergeReleaseOutcome string
+// MergeAdoptOutcome is the total verdict of one terminal adoption attempt.
+type MergeAdoptOutcome string
 
-// MergeReleaseOutcome values.
+// MergeAdoptOutcome values.
 const (
-	MergeReleaseFreed    MergeReleaseOutcome = "freed"
-	MergeReleaseEmpty    MergeReleaseOutcome = "already_empty"
-	MergeReleaseRetained MergeReleaseOutcome = "retained"
+	MergeAdoptCompleted MergeAdoptOutcome = "completed"
+	MergeAdoptCancelled MergeAdoptOutcome = "cancelled"
+	MergeAdoptRetry     MergeAdoptOutcome = "retry"
 )
 
-// MergeReportOutcome is the total verdict of one worker outcome report.
-type MergeReportOutcome string
+// MergeAckOutcome is the total verdict of one AckTaskTerminal attempt.
+type MergeAckOutcome string
 
-// MergeReportOutcome values.
+// MergeAckOutcome values.
 const (
-	MergeReportSettled MergeReportOutcome = "settled"
-	MergeReportStale   MergeReportOutcome = "stale"
+	MergeAckAccepted MergeAckOutcome = "accepted"
+	MergeAckRetry    MergeAckOutcome = "retry"
+	MergeAckAbsent   MergeAckOutcome = "absent"
 )
 
-// MergeCancelOutcome is the total verdict of one ticket cancellation.
-type MergeCancelOutcome string
+// MergeCancelTaskOutcome is the total verdict of one nib CancelTask attempt.
+type MergeCancelTaskOutcome string
 
-// MergeCancelOutcome values.
+// MergeCancelTaskOutcome values.
 const (
-	MergeCancelQueued   MergeCancelOutcome = "queued"
-	MergeCancelInFlight MergeCancelOutcome = "in_flight"
-	MergeCancelAbsent   MergeCancelOutcome = "absent"
+	MergeCancelTaskRequested MergeCancelTaskOutcome = "requested"
+	MergeCancelTaskUnknown   MergeCancelTaskOutcome = "unknown"
+	MergeCancelTaskRetry     MergeCancelTaskOutcome = "retry"
+	MergeCancelTaskMissing   MergeCancelTaskOutcome = "missing"
 )
 
-// MergeWorkerDeadOutcome is the total verdict of one dead-worker notice.
-type MergeWorkerDeadOutcome string
+// MergeCancelIntentOutcome is the total verdict of recording an in-flight
+// cancellation intent durably before the nib CancelTask cut.
+type MergeCancelIntentOutcome string
 
-// MergeWorkerDeadOutcome values.
+// MergeCancelIntentOutcome values.
 const (
-	MergeWorkerDeadRequeued MergeWorkerDeadOutcome = "requeued"
-	MergeWorkerDeadIgnored  MergeWorkerDeadOutcome = "ignored"
+	MergeCancelIntentRecorded MergeCancelIntentOutcome = "recorded"
+	MergeCancelIntentRejected MergeCancelIntentOutcome = "rejected"
 )
 
 // MergeCtrl is the orthogonal control-state projection. It keeps only the
-// finite shape the TLA+ model can exhaust; every rich ticket field lives in
-// MergeDomain so the model stays small enough for TLC.
+// finite shape the TLA+ model can exhaust; every rich ticket, task identity and
+// terminal receipt lives in MergeDomain so the model stays small enough for TLC.
 type MergeCtrl struct {
-	Queue           []string          `tla:"kind=Seq, elem=Tickets, desc=Pending FIFO dispatch queue" json:"queue,omitempty"`
-	TicketClaims    map[string]string `tla:"kind=Map, elem=Tickets, values={none,c1,c2}, desc=Deterministic claim key per queued or in-flight ticket" json:"ticket_claims,omitempty"`
-	TicketRuns      map[string]string `tla:"kind=Map, elem=Tickets, values={none,r1}, desc=Owning run per ticket" json:"ticket_runs,omitempty"`
-	DispatchPhase   string            `tla:"kind=Scalar, values={IDLE,CLAIMED,RUNNING}, desc=Two-stage single-cut dispatch phase" json:"dispatch_phase,omitempty"`
-	InFlight        string            `tla:"kind=Scalar, values={none,t1,t2}, desc=Ticket currently claimed or running" json:"in_flight,omitempty"`
-	InFlightClaim   string            `tla:"kind=Scalar, values={none,c1,c2}, desc=Claim key leased by InFlight" json:"in_flight_claim,omitempty"`
-	LatestEpoch     uint64            `tla:"kind=Scalar, desc=Monotonic target merge epoch" json:"latest_epoch,omitempty"`
-	PendingReleases []string          `tla:"kind=Set, elem=Tickets, desc=Ticket acquisitions awaiting a compensated ReleaseSlot" json:"pending_releases,omitempty"`
+	Queue         []string          `tla:"kind=Seq, elem=Tickets, desc=Pending FIFO dispatch queue" json:"queue,omitempty"`
+	TicketRuns    map[string]string `tla:"kind=Map, elem=Tickets, values={none,r1}, desc=Owning run per ticket" json:"ticket_runs,omitempty"`
+	DispatchPhase string            `tla:"kind=Scalar, values={IDLE,SUBMITTING,RUNNING,ADOPTING,CANCELING}, desc=Task-backed single-flight dispatch phase" json:"dispatch_phase,omitempty"`
+	CancelPending bool              `tla:"kind=Scalar, desc=Durable intent to invoke nib CancelTask for the in-flight ticket" json:"cancel_pending,omitempty"`
+	InFlight      string            `tla:"kind=Scalar, values={none,t1,t2}, desc=Ticket currently tracked by nib" json:"in_flight,omitempty"`
+	PendingAcks   []string          `tla:"kind=Set, elem=Tickets, desc=Adopted terminal receipts awaiting AckTaskTerminal" json:"pending_acks,omitempty"`
+	LatestEpoch   uint64            `tla:"kind=Scalar, desc=Monotonic target merge epoch" json:"latest_epoch,omitempty"`
 }
 
 // MergeDomain is the pure decision core owned by
@@ -228,197 +219,303 @@ type MergeCtrl struct {
 type MergeDomain interface {
 	actorspec.Domain
 	ClassifyEnqueue(req AdmitTicketRequest) MergeEnqueueOutcome
-	BeginClaim(ticketID string) MergeEnqueueOutcome
-	PrepFault(ticketID string) MergeEnqueueOutcome
-	CommitClaimed(ticketID string) MergeEnqueueOutcome
-	RequeueAfterLaunchReject(ticketID string) MergeEnqueueOutcome
-	FailDispatcherUnavailable(ticketID string) MergeEnqueueOutcome
-	ClassifyReport(ticketID string) MergeReportOutcome
-	ClassifyCancel(ticketID string) MergeCancelOutcome
-	ClassifyWorkerDead(ticketID string) MergeWorkerDeadOutcome
+	BeginSubmit(ticketID string) MergeSubmitOutcome
+	SubmitAccepted(ticketID string) MergeSubmitOutcome
+	SubmitRetry(ticketID string) MergeSubmitOutcome
+	SubmitRejected(ticketID string) MergeSubmitOutcome
+	TaskPending(ticketID string) MergePollOutcome
+	TaskTerminal(ticketID string) MergePollOutcome
+	TaskMissing(ticketID string) MergePollOutcome
+	TaskRetry(ticketID string) MergePollOutcome
+	AdoptCompleted(ticketID string) MergeAdoptOutcome
+	AdoptCancelled(ticketID string) MergeAdoptOutcome
+	AdoptRetry(ticketID string) MergeAdoptOutcome
+	AckAccepted(ticketID string) MergeAckOutcome
+	AckRetry(ticketID string) MergeAckOutcome
+	AckAbsent(ticketID string) MergeAckOutcome
+	CancelledPending(ticketID string) MergeEnqueueOutcome
+	CancelIntent(ticketID string) MergeCancelIntentOutcome
+	CancelRequested(ticketID string) MergeCancelTaskOutcome
+	CancelRetry(ticketID string) MergeCancelTaskOutcome
+	CancelMissing(ticketID string) MergeCancelTaskOutcome
+	TaskCancelMissing(ticketID string) MergePollOutcome
 	ProjectState(req GetStateRequest) GetStateResponse
 }
 
-// MergeEffects is the cross-actor boundary surface. ClaimSlot, ReleaseClaim and
-// ReportSuspect keep the exact names contracts/actors/merge_registry_compose.go
-// wires to ProcessRegistryActor. ClaimSlot and ReleaseClaim receive the durable
-// ticket id: the domain owns the exact acquisition ClaimKey and first-issuance
-// IssuedAt, so the adapter never derives a retry key or samples a fresh clock.
+// MergeEffects is the nib/client task boundary surface. Every method receives
+// the durable ticket id; the adapter resolves the persisted deterministic task
+// identity and never derives a fresh task id or samples a fresh clock.
 type MergeEffects interface {
 	actorspec.Effects
-	ClaimSlot(ticketID string) (MergeClaimOutcome, error)
-	ReleaseClaim(ticketID string) (MergeReleaseOutcome, error)
-	ReportSuspect(ticketID string) (SuspectOutcome, error)
-	LaunchWorker(ticketID, claimKey string) (MergeLaunchOutcome, error)
+	SubmitTask(ticketID string) (MergeSubmitOutcome, error)
+	TrackTask(ticketID string) (MergePollOutcome, error)
+	AdoptTerminal(ticketID string) (MergeAdoptOutcome, error)
+	AckTaskTerminal(ticketID string) (MergeAckOutcome, error)
+	CancelTask(ticketID string) (MergeCancelTaskOutcome, error)
 }
 
-// OnTryDispatch is dispatch stage one: it claims one registry slot for the
-// queue head and hands the claimed ticket to the launch stage.
+// OnTryDispatch promotes the queue head into the durable SUBMITTING slot. The
+// domain persists the deterministic TaskID/Generation and first IssuedAt before
+// the SubmitTask RPC leaves the actor, so a lost RPC retries idempotently.
 //
-//sofa:rpc method=TryDispatch req=TryDispatchRequest resp=*TryDispatchAck coalesced_resp=coalescedTryDispatchResp retry_reminder=merge-slot-retry
+//sofa:rpc method=TryDispatch req=TryDispatchRequest resp=*TryDispatchAck coalesced_resp=coalescedTryDispatchResp
 func OnTryDispatch(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeEffects, req *TryDispatchRequest) *TryDispatchAck {
 	s.SingleFlight()
 	s.Require(ctrl.DispatchPhase == "IDLE" && ctrl.InFlight == "none" && actorspec.SeqLen(ctrl.Queue) > 0)
-	// A ticket with an outstanding compensation must not acquire a second
-	// lease: the pending-release token identifies the acquisition that is still
-	// live, so re-dispatching before its sweep would overwrite that evidence and
-	// leak the first slot. The release reminder re-arms the dispatch wake once the
-	// set drains.
-	s.Require(!actorspec.SetHas(ctrl.PendingReleases, actorspec.SeqHead(ctrl.Queue)))
-	// The claim key must still be live when the turn starts: a CancelTicket or a
-	// ReportOutcome that landed first clears it, and pinning "none" would make the
-	// compensation branches park the sentinel in PendingReleases.
-	s.Require(actorspec.MapGet(ctrl.TicketClaims, actorspec.SeqHead(ctrl.Queue)) != "none")
 	ticketID := actorspec.PinID(actorspec.SeqHead(ctrl.Queue))
-	// Persist the first issuance timestamp for this acquisition key before the
-	// ClaimSlot effect crosses the process boundary. A dropped RPC then retries
-	// with the same immutable IssuedAt instead of minting a fresh deadline.
-	dom.BeginClaim(ticketID)
-	claimKey := actorspec.PinID(actorspec.MapGet(ctrl.TicketClaims, ticketID))
-	outcome := actorspec.Eval[MergeClaimOutcome](eff.ClaimSlot(ticketID))
-	switch outcome {
-	case MergeClaimPrepFault:
-		if ctrl.DispatchPhase == "IDLE" && actorspec.SeqLen(ctrl.Queue) > 0 && actorspec.SeqHead(ctrl.Queue) == ticketID {
-			dom.PrepFault(ticketID)
-			ctrl.Queue = actorspec.SeqTail(ctrl.Queue)
-			actorspec.MapSet(&ctrl.TicketClaims, ticketID, "none")
-			s.Emit("MERGE_TO_RUN", "RunActor", actorspec.MapGet(ctrl.TicketRuns, ticketID), "OnMergeCandidateResult", ticketID)
-			actorspec.MapSet(&ctrl.TicketRuns, ticketID, "none")
-		}
-		if actorspec.SeqLen(ctrl.Queue) > 0 {
-			s.WakeSelf("TryDispatch", "after_prep_fault")
-		}
-	case MergeClaimSaturated:
-		if !actorspec.SeqHas(ctrl.Queue, ticketID) {
-			actorspec.SetAdd(&ctrl.PendingReleases, ticketID)
-			s.ScheduleReminder("merge-claim-release-retry", time.Minute)
-			s.WakeSelf("SweepReleases", "cancelled_pending_claim")
-			if ctrl.DispatchPhase == "IDLE" && actorspec.SeqLen(ctrl.Queue) > 0 {
-				s.WakeSelf("TryDispatch", "cancelled_claim_advance")
-			}
-		} else {
-			if actorspec.SeqLen(ctrl.Queue) > 0 && actorspec.SeqHead(ctrl.Queue) == ticketID {
-				s.ScheduleReminder("merge-slot-retry", time.Minute)
-			} else {
-				s.WakeSelf("TryDispatch", "head_changed")
-			}
-		}
-	case MergeClaimGranted:
-		if ctrl.DispatchPhase == "IDLE" && ctrl.InFlight == "none" && actorspec.SeqLen(ctrl.Queue) > 0 && actorspec.SeqHead(ctrl.Queue) == ticketID {
-			dom.CommitClaimed(ticketID)
-			ctrl.Queue = actorspec.SeqTail(ctrl.Queue)
-			ctrl.DispatchPhase = "CLAIMED"
-			ctrl.InFlight = ticketID
-			ctrl.InFlightClaim = claimKey
-			s.CancelReminder("merge-slot-retry")
-			s.WakeSelf("LaunchClaimed", "claimed")
-		} else {
-			actorspec.SetAdd(&ctrl.PendingReleases, ticketID)
-			s.ScheduleReminder("merge-claim-release-retry", time.Minute)
-			s.WakeSelf("SweepReleases", "stale_granted_claim")
-			if ctrl.DispatchPhase == "IDLE" && actorspec.SeqLen(ctrl.Queue) > 0 {
-				s.WakeSelf("TryDispatch", "stale_claim_advance")
-			}
-		}
+	s.Require(!actorspec.SetHas(ctrl.PendingAcks, ticketID))
+	dom.BeginSubmit(ticketID)
+	ctrl.Queue = actorspec.SeqRemove(ctrl.Queue, ticketID)
+	ctrl.DispatchPhase = "SUBMITTING"
+	ctrl.InFlight = ticketID
+	ctrl.CancelPending = false
+	if actorspec.SeqLen(ctrl.Queue) == 0 {
+		s.CancelReminder("merge-slot-retry")
 	}
-	return &TryDispatchAck{}
+	s.WakeSelf("SubmitTask", "dispatch_started")
+	return &TryDispatchAck{Dispatched: true}
 }
 
-// OnLaunchClaimed is dispatch stage two: it pushes the claimed ticket to a
-// worker and either marks the ticket RUNNING or compensates the claim.
+// OnSubmitTask is the single nib/client SubmitTask cut. A duplicate response is
+// success because the deterministic task identity already exists in nib.
 //
-//sofa:rpc method=LaunchClaimed req=LaunchClaimedRequest resp=*LaunchClaimedAck coalesced_resp=coalescedLaunchClaimedResp
-func OnLaunchClaimed(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeEffects, req *LaunchClaimedRequest) *LaunchClaimedAck {
+//sofa:rpc method=SubmitTask req=SubmitTaskRequest resp=*SubmitTaskAck coalesced_resp=coalescedSubmitTaskResp retry_reminder=merge-task-submit-retry
+func OnMergeSubmitTask(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeEffects, req *SubmitTaskRequest) *SubmitTaskAck {
 	s.SingleFlight()
-	s.Require(ctrl.DispatchPhase == "CLAIMED" && ctrl.InFlight != "none" && ctrl.InFlightClaim != "none")
+	s.Require(ctrl.DispatchPhase == "SUBMITTING" && ctrl.InFlight != "none")
 	ticketID := actorspec.PinID(ctrl.InFlight)
-	claimKey := actorspec.PinID(ctrl.InFlightClaim)
-	outcome := actorspec.Eval[MergeLaunchOutcome](eff.LaunchWorker(ticketID, claimKey))
+	outcome := actorspec.Eval[MergeSubmitOutcome](eff.SubmitTask(ticketID))
 	switch outcome {
-	case MergeLaunchAccepted:
-		if ctrl.DispatchPhase == "CLAIMED" && ctrl.InFlight == ticketID && ctrl.InFlightClaim == claimKey {
+	case MergeSubmitAccepted:
+		if ctrl.DispatchPhase == "SUBMITTING" && ctrl.InFlight == ticketID {
+			dom.SubmitAccepted(ticketID)
 			ctrl.DispatchPhase = "RUNNING"
+			s.CancelReminder("merge-task-submit-retry")
+			s.WakeSelf("TrackTask", "submitted")
 		}
-	case MergeLaunchRejected:
-		actorspec.SetAdd(&ctrl.PendingReleases, ticketID)
-		dom.RequeueAfterLaunchReject(ticketID)
-		if ctrl.InFlight == ticketID && ctrl.InFlightClaim == claimKey {
+	case MergeSubmitDuplicate:
+		if ctrl.DispatchPhase == "SUBMITTING" && ctrl.InFlight == ticketID {
+			dom.SubmitAccepted(ticketID)
+			ctrl.DispatchPhase = "RUNNING"
+			s.CancelReminder("merge-task-submit-retry")
+			s.WakeSelf("TrackTask", "submitted_duplicate")
+		}
+	case MergeSubmitRetry:
+		if ctrl.DispatchPhase == "SUBMITTING" && ctrl.InFlight == ticketID {
+			dom.SubmitRetry(ticketID)
+			s.ScheduleReminder("merge-task-submit-retry", time.Minute)
+		}
+	case MergeSubmitRejected:
+		if ctrl.DispatchPhase == "SUBMITTING" && ctrl.InFlight == ticketID {
+			dom.SubmitRejected(ticketID)
+			ctrl.CancelPending = false
 			ctrl.DispatchPhase = "IDLE"
 			ctrl.InFlight = "none"
-			ctrl.InFlightClaim = "none"
-			ctrl.Queue = actorspec.SeqPrepend(ticketID, ctrl.Queue)
-		}
-		s.ScheduleReminder("merge-slot-retry", time.Minute)
-		s.ScheduleReminder("merge-claim-release-retry", time.Minute)
-		s.WakeSelf("SweepReleases", "launch_rejected")
-	case MergeLaunchNoDispatcher:
-		actorspec.SetAdd(&ctrl.PendingReleases, ticketID)
-		dom.FailDispatcherUnavailable(ticketID)
-		if ctrl.InFlight == ticketID && ctrl.InFlightClaim == claimKey {
 			s.Emit("MERGE_TO_RUN", "RunActor", actorspec.MapGet(ctrl.TicketRuns, ticketID), "OnMergeCandidateResult", ticketID)
 			actorspec.MapSet(&ctrl.TicketRuns, ticketID, "none")
-			actorspec.MapSet(&ctrl.TicketClaims, ticketID, "none")
-			ctrl.DispatchPhase = "IDLE"
-			ctrl.InFlight = "none"
-			ctrl.InFlightClaim = "none"
-		}
-		s.ScheduleReminder("merge-claim-release-retry", time.Minute)
-		s.WakeSelf("SweepReleases", "dispatcher_unavailable")
-		if actorspec.SeqLen(ctrl.Queue) > 0 {
-			s.WakeSelf("TryDispatch", "after_dispatcher_unavailable")
-		}
-	}
-	return &LaunchClaimedAck{}
-}
-
-// OnSweepReleases compensates one retained claim release per turn. A release
-// the registry does not confirm stays in the pending set, so the durable
-// reminder keeps retrying it until the lease is gone.
-//
-//sofa:rpc method=SweepReleases req=SweepReleasesRequest resp=*SweepReleasesAck coalesced_resp=coalescedSweepReleasesResp retry_reminder=merge-claim-release-retry
-func OnSweepReleases(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeEffects, req *SweepReleasesRequest) *SweepReleasesAck {
-	s.SingleFlight()
-	s.Require(actorspec.SetLen(ctrl.PendingReleases) > 0)
-	ticketID := actorspec.PinID(actorspec.SetPeek(ctrl.PendingReleases))
-	outcome := actorspec.Eval[MergeReleaseOutcome](eff.ReleaseClaim(ticketID))
-	switch outcome {
-	case MergeReleaseFreed, MergeReleaseEmpty:
-		actorspec.SetDel(&ctrl.PendingReleases, ticketID)
-		if actorspec.SetLen(ctrl.PendingReleases) > 0 {
-			s.WakeSelf("SweepReleases", "drain_next")
-		} else {
-			s.CancelReminder("merge-claim-release-retry")
-			// The pending set was the only reason the queue head could not be
-			// dispatched. Re-arm the durable slot retry once the last
-			// compensation is confirmed: a requeued ticket can then progress
-			// without waking TryDispatch inline, which would spin forever if the
-			// worker dispatcher rejected every launch.
-			if ctrl.DispatchPhase == "IDLE" && ctrl.InFlight == "none" && actorspec.SeqLen(ctrl.Queue) > 0 {
-				s.ScheduleReminder("merge-slot-retry", time.Minute)
+			s.CancelReminder("merge-task-submit-retry")
+			if actorspec.SeqLen(ctrl.Queue) > 0 {
+				s.WakeSelf("TryDispatch", "after_submit_reject")
 			}
 		}
-	case MergeReleaseRetained:
-		s.ScheduleReminder("merge-claim-release-retry", time.Minute)
 	}
-	return &SweepReleasesAck{}
+	return &SubmitTaskAck{}
+}
+
+// OnTrackTask polls nib for the in-flight task snapshot. A terminal snapshot is
+// recorded durably and moved to ADOPTING; adoption runs in its own turn so the
+// artifact pin and persisted result strictly precede AckTaskTerminal.
+//
+//sofa:rpc method=TrackTask req=TrackTaskRequest resp=*TrackTaskAck coalesced_resp=coalescedTrackTaskResp retry_reminder=merge-task-poll
+func OnTrackTask(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeEffects, req *TrackTaskRequest) *TrackTaskAck {
+	s.SingleFlight()
+	s.Require(ctrl.InFlight != "none" &&
+		(ctrl.DispatchPhase == "RUNNING" || (ctrl.DispatchPhase == "CANCELING" && !ctrl.CancelPending)))
+	ticketID := actorspec.PinID(ctrl.InFlight)
+	outcome := actorspec.Eval[MergePollOutcome](eff.TrackTask(ticketID))
+	switch outcome {
+	case MergePollPending:
+		if ctrl.InFlight == ticketID && ctrl.DispatchPhase != "IDLE" && ctrl.DispatchPhase != "ADOPTING" {
+			dom.TaskPending(ticketID)
+			s.ScheduleReminder("merge-task-poll", time.Minute)
+		}
+	case MergePollTerminal:
+		if ctrl.InFlight == ticketID && ctrl.DispatchPhase != "IDLE" && ctrl.DispatchPhase != "ADOPTING" {
+			dom.TaskTerminal(ticketID)
+			ctrl.CancelPending = false
+			ctrl.DispatchPhase = "ADOPTING"
+			s.CancelReminder("merge-cancel-retry")
+			s.CancelReminder("merge-task-poll")
+			s.WakeSelf("AdoptTerminal", "terminal_received")
+		}
+	case MergePollMissing:
+		if ctrl.DispatchPhase == "CANCELING" && ctrl.InFlight == ticketID {
+			dom.TaskCancelMissing(ticketID)
+			ctrl.CancelPending = false
+			ctrl.DispatchPhase = "IDLE"
+			ctrl.InFlight = "none"
+			actorspec.MapSet(&ctrl.TicketRuns, ticketID, "none")
+			s.CancelReminder("merge-cancel-retry")
+			s.CancelReminder("merge-task-poll")
+			if actorspec.SeqLen(ctrl.Queue) > 0 {
+				s.WakeSelf("TryDispatch", "cancel_missing")
+			}
+		}
+		if ctrl.DispatchPhase == "RUNNING" && ctrl.InFlight == ticketID {
+			dom.TaskMissing(ticketID)
+			ctrl.CancelPending = false
+			ctrl.DispatchPhase = "IDLE"
+			ctrl.InFlight = "none"
+			s.Emit("MERGE_TO_RUN", "RunActor", actorspec.MapGet(ctrl.TicketRuns, ticketID), "OnMergeCandidateResult", ticketID)
+			actorspec.MapSet(&ctrl.TicketRuns, ticketID, "none")
+			s.CancelReminder("merge-cancel-retry")
+			s.CancelReminder("merge-task-poll")
+			if actorspec.SeqLen(ctrl.Queue) > 0 {
+				s.WakeSelf("TryDispatch", "task_missing")
+			}
+		}
+	case MergePollUnknown:
+		if ctrl.DispatchPhase == "CANCELING" && ctrl.InFlight == ticketID {
+			dom.TaskCancelMissing(ticketID)
+			ctrl.CancelPending = false
+			ctrl.DispatchPhase = "IDLE"
+			ctrl.InFlight = "none"
+			s.Emit("MERGE_TO_RUN", "RunActor", actorspec.MapGet(ctrl.TicketRuns, ticketID), "OnMergeCandidateResult", ticketID)
+			actorspec.MapSet(&ctrl.TicketRuns, ticketID, "none")
+			s.CancelReminder("merge-cancel-retry")
+			s.CancelReminder("merge-task-poll")
+			if actorspec.SeqLen(ctrl.Queue) > 0 {
+				s.WakeSelf("TryDispatch", "cancel_result_unknown")
+			}
+		}
+		if ctrl.DispatchPhase == "RUNNING" && ctrl.InFlight == ticketID {
+			dom.TaskMissing(ticketID)
+			ctrl.CancelPending = false
+			ctrl.DispatchPhase = "IDLE"
+			ctrl.InFlight = "none"
+			s.Emit("MERGE_TO_RUN", "RunActor", actorspec.MapGet(ctrl.TicketRuns, ticketID), "OnMergeCandidateResult", ticketID)
+			actorspec.MapSet(&ctrl.TicketRuns, ticketID, "none")
+			s.CancelReminder("merge-cancel-retry")
+			s.CancelReminder("merge-task-poll")
+			if actorspec.SeqLen(ctrl.Queue) > 0 {
+				s.WakeSelf("TryDispatch", "task_result_unknown")
+			}
+		}
+	case MergePollRetry:
+		if ctrl.InFlight == ticketID && ctrl.DispatchPhase != "IDLE" && ctrl.DispatchPhase != "ADOPTING" {
+			dom.TaskRetry(ticketID)
+			s.ScheduleReminder("merge-task-poll", time.Minute)
+		}
+	}
+	return &TrackTaskAck{}
+}
+
+// OnAdoptTerminal pins any consumed output artifacts, persists the adopted
+// terminal result, adds the ticket to PendingAcks, and only then wakes
+// AckTerminal. A failed adoption remains retryable without resubmitting.
+//
+//sofa:rpc method=AdoptTerminal req=AdoptTerminalRequest resp=*AdoptTerminalAck coalesced_resp=coalescedAdoptTerminalResp retry_reminder=merge-adopt-retry
+func OnAdoptTerminal(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeEffects, req *AdoptTerminalRequest) *AdoptTerminalAck {
+	s.SingleFlight()
+	s.Require(ctrl.DispatchPhase == "ADOPTING" && ctrl.InFlight != "none")
+	ticketID := actorspec.PinID(ctrl.InFlight)
+	outcome := actorspec.Eval[MergeAdoptOutcome](eff.AdoptTerminal(ticketID))
+	switch outcome {
+	case MergeAdoptRetry:
+		if ctrl.DispatchPhase == "ADOPTING" && ctrl.InFlight == ticketID {
+			dom.AdoptRetry(ticketID)
+			s.ScheduleReminder("merge-adopt-retry", time.Minute)
+		}
+	case MergeAdoptCompleted:
+		if ctrl.DispatchPhase == "ADOPTING" && ctrl.InFlight == ticketID {
+			dom.AdoptCompleted(ticketID)
+			ctrl.CancelPending = false
+			s.Emit("MERGE_TO_RUN", "RunActor", actorspec.MapGet(ctrl.TicketRuns, ticketID), "OnMergeCandidateResult", ticketID)
+			actorspec.SetAdd(&ctrl.PendingAcks, ticketID)
+			actorspec.MapSet(&ctrl.TicketRuns, ticketID, "none")
+			ctrl.DispatchPhase = "IDLE"
+			ctrl.InFlight = "none"
+			s.CancelReminder("merge-adopt-retry")
+			s.CancelReminder("merge-task-poll")
+			s.WakeSelf("AckTerminal", "terminal_adopted")
+			if actorspec.SeqLen(ctrl.Queue) > 0 {
+				s.WakeSelf("TryDispatch", "terminal_adopted")
+			}
+		}
+	case MergeAdoptCancelled:
+		if ctrl.DispatchPhase == "ADOPTING" && ctrl.InFlight == ticketID {
+			dom.AdoptCancelled(ticketID)
+			ctrl.CancelPending = false
+			actorspec.SetAdd(&ctrl.PendingAcks, ticketID)
+			actorspec.MapSet(&ctrl.TicketRuns, ticketID, "none")
+			ctrl.DispatchPhase = "IDLE"
+			ctrl.InFlight = "none"
+			s.CancelReminder("merge-adopt-retry")
+			s.CancelReminder("merge-task-poll")
+			s.WakeSelf("AckTerminal", "terminal_adopted_cancelled")
+			if actorspec.SeqLen(ctrl.Queue) > 0 {
+				s.WakeSelf("TryDispatch", "terminal_adopted_cancelled")
+			}
+		}
+	}
+	return &AdoptTerminalAck{}
+}
+
+// OnAckTerminal acknowledges the oldest adopted terminal receipt through
+// nib/client.AckTaskTerminal. An unacknowledged receipt stays in PendingAcks and
+// is retried by its durable reminder; it is never resubmitted.
+//
+//sofa:rpc method=AckTerminal req=AckTerminalRequest resp=*AckTerminalAck coalesced_resp=coalescedAckTerminalResp retry_reminder=merge-task-ack-retry
+func OnAckTerminal(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeEffects, req *AckTerminalRequest) *AckTerminalAck {
+	s.SingleFlight()
+	s.Require(actorspec.SetLen(ctrl.PendingAcks) > 0)
+	ticketID := actorspec.PinID(actorspec.SetPeek(ctrl.PendingAcks))
+	outcome := actorspec.Eval[MergeAckOutcome](eff.AckTaskTerminal(ticketID))
+	switch outcome {
+	case MergeAckAccepted:
+		if actorspec.SetHas(ctrl.PendingAcks, ticketID) {
+			dom.AckAccepted(ticketID)
+			actorspec.SetDel(&ctrl.PendingAcks, ticketID)
+			if actorspec.SetLen(ctrl.PendingAcks) > 0 {
+				s.WakeSelf("AckTerminal", "drain_next")
+			} else {
+				s.CancelReminder("merge-task-ack-retry")
+				if ctrl.DispatchPhase == "IDLE" && ctrl.InFlight == "none" && actorspec.SeqLen(ctrl.Queue) > 0 {
+					s.WakeSelf("TryDispatch", "ack_drained")
+				}
+			}
+		}
+	case MergeAckRetry:
+		dom.AckRetry(ticketID)
+		s.ScheduleReminder("merge-task-ack-retry", time.Minute)
+	case MergeAckAbsent:
+		if actorspec.SetHas(ctrl.PendingAcks, ticketID) {
+			dom.AckAbsent(ticketID)
+			actorspec.SetDel(&ctrl.PendingAcks, ticketID)
+			if actorspec.SetLen(ctrl.PendingAcks) > 0 {
+				s.WakeSelf("AckTerminal", "drain_next")
+			} else {
+				s.CancelReminder("merge-task-ack-retry")
+				if ctrl.DispatchPhase == "IDLE" && ctrl.InFlight == "none" && actorspec.SeqLen(ctrl.Queue) > 0 {
+					s.WakeSelf("TryDispatch", "ack_drained")
+				}
+			}
+		}
+	}
+	return &AckTerminalAck{}
 }
 
 // OnAdmitTicket appends one minted ticket to the dispatch queue.
 //
 //sofa:rpc method=AdmitTicket req=AdmitTicketRequest resp=*AdmitTicketAck
 func OnAdmitTicket(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeEffects, req *AdmitTicketRequest) *AdmitTicketAck {
-	s.Require(req.TicketID != "" && req.ClaimKey != "" && req.RunID != "")
+	s.Require(req.TicketID != "" && req.RunID != "")
 	outcome := actorspec.Eval[MergeEnqueueOutcome](dom.ClassifyEnqueue(*req))
 	switch outcome {
 	case MergeEnqueueAccepted:
 		s.BranchRequire(!actorspec.SeqHas(ctrl.Queue, req.TicketID))
-		// ClassifyEnqueue is nondeterministic in the TLA projection, so the
-		// verdict can name a ticket that already left the queue for the launch
-		// stage. Re-appending it would inject a phantom queue entry whose claim
-		// was never granted, so the append is gated on it not being in flight.
-		if ctrl.InFlight != req.TicketID {
+		if ctrl.InFlight != req.TicketID && !actorspec.SetHas(ctrl.PendingAcks, req.TicketID) {
 			ctrl.Queue = actorspec.SeqAppend(ctrl.Queue, req.TicketID)
-			actorspec.MapSet(&ctrl.TicketClaims, req.TicketID, req.ClaimKey)
 			actorspec.MapSet(&ctrl.TicketRuns, req.TicketID, req.RunID)
 			s.WakeSelf("TryDispatch", "ticket_admitted")
 		}
@@ -430,114 +527,99 @@ func OnAdmitTicket(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff Merge
 	return &AdmitTicketAck{}
 }
 
-// OnReportCandidateResult applies one worker outcome for the named ticket.
+// OnCancelQueuedTicket cancels a never-submitted queue entry locally. Queued
+// tickets have not yet crossed into nib, so no task exists to cancel.
 //
-//sofa:rpc method=ReportOutcome req=ReportOutcomeRequest resp=*ReportOutcomeAck
-func OnReportCandidateResult(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeEffects, req *ReportOutcomeRequest) *ReportOutcomeAck {
-	s.Require(req.TicketID != "")
-	outcome := actorspec.Eval[MergeReportOutcome](dom.ClassifyReport(req.TicketID))
-	switch outcome {
-	case MergeReportSettled:
-		// ClassifyReport is nondeterministic in the TLA projection, so only the
-		// ticket that is genuinely in flight may settle. Gating every side effect
-		// -- claim release, queue removal, run notification and wake-ups -- on
-		// that condition keeps a phantom result from minting a ghost outbox
-		// message and a full reminders bitmap.
-		if ctrl.InFlight == req.TicketID {
-			if actorspec.MapGet(ctrl.TicketClaims, req.TicketID) != "none" {
-				actorspec.SetAdd(&ctrl.PendingReleases, req.TicketID)
-				s.ScheduleReminder("merge-claim-release-retry", time.Minute)
-				s.WakeSelf("SweepReleases", "candidate_done")
-			}
-			ctrl.Queue = actorspec.SeqRemove(ctrl.Queue, req.TicketID)
-			ctrl.DispatchPhase = "IDLE"
-			ctrl.InFlight = "none"
-			ctrl.InFlightClaim = "none"
-			actorspec.MapSet(&ctrl.TicketClaims, req.TicketID, "none")
-			s.Emit("MERGE_TO_RUN", "RunActor", actorspec.MapGet(ctrl.TicketRuns, req.TicketID), "OnMergeCandidateResult", req.TicketID)
-			actorspec.MapSet(&ctrl.TicketRuns, req.TicketID, "none")
-			if actorspec.SeqLen(ctrl.Queue) > 0 {
-				s.WakeSelf("TryDispatch", "candidate_done")
-			}
-		}
-		return &ReportOutcomeAck{Accepted: true}
-	case MergeReportStale:
-		return &ReportOutcomeAck{Accepted: false}
+//sofa:rpc method=CancelQueuedTicket req=CancelTicketRequest resp=*CancelTicketAck
+func OnCancelQueuedTicket(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeEffects, req *CancelTicketRequest) *CancelTicketAck {
+	s.Require(req.TicketID != "" && actorspec.SeqHas(ctrl.Queue, req.TicketID))
+	dom.CancelledPending(req.TicketID)
+	ctrl.Queue = actorspec.SeqRemove(ctrl.Queue, req.TicketID)
+	actorspec.MapSet(&ctrl.TicketRuns, req.TicketID, "none")
+	if actorspec.SeqLen(ctrl.Queue) == 0 {
+		s.CancelReminder("merge-slot-retry")
 	}
-	return &ReportOutcomeAck{}
+	if ctrl.DispatchPhase == "IDLE" && actorspec.SeqLen(ctrl.Queue) > 0 {
+		s.WakeSelf("TryDispatch", "cancel_advance")
+	}
+	return &CancelTicketAck{CancelledPending: true}
 }
 
-// OnCancelByRun cancels one queued or in-flight ticket of a run and retains its
-// claim for the compensation sweep.
+// OnRequestCancelInFlight records the durable cancellation intent for the
+// active nib merge task and wakes the single-flight CancelInFlightTask cut.
+// Recording the intent before the effect lets recovery re-arm a crash between
+// the RPC and the nib CancelTask call without minting a second task.
 //
-//sofa:rpc method=CancelTicket req=CancelTicketRequest resp=*CancelTicketAck
-func OnCancelByRun(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeEffects, req *CancelTicketRequest) *CancelTicketAck {
-	s.Require(req.TicketID != "")
-	outcome := actorspec.Eval[MergeCancelOutcome](dom.ClassifyCancel(req.TicketID))
+//sofa:rpc method=RequestCancelInFlight req=CancelTicketRequest resp=*CancelTicketAck
+func OnRequestCancelInFlight(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeEffects, req *CancelTicketRequest) *CancelTicketAck {
+	s.Require(req.TicketID != "" && ctrl.InFlight == req.TicketID &&
+		(ctrl.DispatchPhase == "SUBMITTING" || ctrl.DispatchPhase == "RUNNING" || ctrl.DispatchPhase == "CANCELING"))
+	outcome := actorspec.Eval[MergeCancelIntentOutcome](dom.CancelIntent(req.TicketID))
 	switch outcome {
-	case MergeCancelQueued:
-		if actorspec.SeqHas(ctrl.Queue, req.TicketID) {
-			if actorspec.MapGet(ctrl.TicketClaims, req.TicketID) != "none" {
-				actorspec.SetAdd(&ctrl.PendingReleases, req.TicketID)
-				s.ScheduleReminder("merge-claim-release-retry", time.Minute)
-				s.WakeSelf("SweepReleases", "cancel_by_run")
-			}
-			ctrl.Queue = actorspec.SeqRemove(ctrl.Queue, req.TicketID)
-			actorspec.MapSet(&ctrl.TicketClaims, req.TicketID, "none")
-			actorspec.MapSet(&ctrl.TicketRuns, req.TicketID, "none")
-			if ctrl.DispatchPhase == "IDLE" && actorspec.SeqLen(ctrl.Queue) > 0 {
-				s.WakeSelf("TryDispatch", "cancel_advance")
-			}
-		}
-		return &CancelTicketAck{CancelledPending: true}
-	case MergeCancelInFlight:
-		if ctrl.InFlight == req.TicketID {
-			if actorspec.MapGet(ctrl.TicketClaims, req.TicketID) != "none" {
-				actorspec.SetAdd(&ctrl.PendingReleases, req.TicketID)
-				s.ScheduleReminder("merge-claim-release-retry", time.Minute)
-				s.WakeSelf("SweepReleases", "cancel_in_flight")
-			}
-			actorspec.MapSet(&ctrl.TicketClaims, req.TicketID, "none")
-			actorspec.MapSet(&ctrl.TicketRuns, req.TicketID, "none")
-			ctrl.DispatchPhase = "IDLE"
-			ctrl.InFlight = "none"
-			ctrl.InFlightClaim = "none"
-			if actorspec.SeqLen(ctrl.Queue) > 0 {
-				s.WakeSelf("TryDispatch", "cancel_advance")
-			}
-		}
-		return &CancelTicketAck{CancelledInFlight: true}
-	case MergeCancelAbsent:
-		return &CancelTicketAck{}
+	case MergeCancelIntentRecorded:
+		ctrl.CancelPending = true
+		ctrl.DispatchPhase = "CANCELING"
+		s.WakeSelf("CancelInFlightTask", "cancel_requested")
+	case MergeCancelIntentRejected:
 	}
-	return &CancelTicketAck{}
+	return &CancelTicketAck{CancelledInFlight: true}
 }
 
-// OnWorkerDead requeues the in-flight ticket whose worker was reported dead.
+// OnCancelInFlightTask cancels the active nib merge task through
+// nib/client.CancelTask. A requested or retried cancellation converges by
+// polling the task snapshot, adopting the CANCELED receipt, and acknowledging it
+// through the same three-step terminal protocol.
 //
-//sofa:rpc method=WorkerDeadTicket req=WorkerDeadTicketRequest resp=*WorkerDeadTicketAck
-func OnWorkerDead(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeEffects, req *WorkerDeadTicketRequest) *WorkerDeadTicketAck {
-	s.Require(req.TicketID != "")
-	outcome := actorspec.Eval[MergeWorkerDeadOutcome](dom.ClassifyWorkerDead(req.TicketID))
+//sofa:rpc method=CancelInFlightTask req=CancelTicketRequest resp=*CancelTicketAck coalesced_resp=coalescedCancelInFlightTaskResp retry_reminder=merge-cancel-retry
+func OnCancelInFlightTask(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeEffects, req *CancelTicketRequest) *CancelTicketAck {
+	s.SingleFlight()
+	s.Require(ctrl.CancelPending && ctrl.InFlight != "none" && ctrl.DispatchPhase == "CANCELING")
+	ticketID := actorspec.PinID(ctrl.InFlight)
+	outcome := actorspec.Eval[MergeCancelTaskOutcome](eff.CancelTask(ticketID))
 	switch outcome {
-	case MergeWorkerDeadRequeued:
-		if ctrl.InFlight == req.TicketID {
-			if actorspec.MapGet(ctrl.TicketClaims, req.TicketID) != "none" {
-				actorspec.SetAdd(&ctrl.PendingReleases, req.TicketID)
-				s.ScheduleReminder("merge-claim-release-retry", time.Minute)
-				s.WakeSelf("SweepReleases", "worker_dead")
-			}
+	case MergeCancelTaskRequested:
+		if ctrl.InFlight == ticketID && ctrl.DispatchPhase == "CANCELING" && ctrl.CancelPending {
+			dom.CancelRequested(ticketID)
+			ctrl.CancelPending = false
+			s.CancelReminder("merge-cancel-retry")
+			s.ScheduleReminder("merge-task-poll", time.Minute)
+			s.WakeSelf("TrackTask", "cancel_requested")
+		}
+	case MergeCancelTaskRetry:
+		if ctrl.InFlight == ticketID && ctrl.DispatchPhase == "CANCELING" && ctrl.CancelPending {
+			dom.CancelRetry(ticketID)
+			ctrl.CancelPending = true
+			s.ScheduleReminder("merge-cancel-retry", time.Minute)
+		}
+	case MergeCancelTaskMissing:
+		if ctrl.InFlight == ticketID && ctrl.DispatchPhase == "CANCELING" && ctrl.CancelPending {
+			dom.CancelMissing(ticketID)
+			ctrl.CancelPending = false
 			ctrl.DispatchPhase = "IDLE"
 			ctrl.InFlight = "none"
-			ctrl.InFlightClaim = "none"
-			ctrl.Queue = actorspec.SeqPrepend(req.TicketID, ctrl.Queue)
-			s.WakeSelf("TryDispatch", "worker_dead")
+			actorspec.MapSet(&ctrl.TicketRuns, ticketID, "none")
+			s.CancelReminder("merge-cancel-retry")
+			s.CancelReminder("merge-task-poll")
+			if actorspec.SeqLen(ctrl.Queue) > 0 {
+				s.WakeSelf("TryDispatch", "cancel_missing")
+			}
 		}
-		return &WorkerDeadTicketAck{Requeued: true}
-	case MergeWorkerDeadIgnored:
-		return &WorkerDeadTicketAck{}
+	case MergeCancelTaskUnknown:
+		if ctrl.InFlight == ticketID && ctrl.DispatchPhase == "CANCELING" && ctrl.CancelPending {
+			dom.CancelMissing(ticketID)
+			ctrl.CancelPending = false
+			ctrl.DispatchPhase = "IDLE"
+			ctrl.InFlight = "none"
+			s.Emit("MERGE_TO_RUN", "RunActor", actorspec.MapGet(ctrl.TicketRuns, ticketID), "OnMergeCandidateResult", ticketID)
+			actorspec.MapSet(&ctrl.TicketRuns, ticketID, "none")
+			s.CancelReminder("merge-cancel-retry")
+			s.CancelReminder("merge-task-poll")
+			if actorspec.SeqLen(ctrl.Queue) > 0 {
+				s.WakeSelf("TryDispatch", "cancel_result_unknown")
+			}
+		}
 	}
-	return &WorkerDeadTicketAck{}
+	return &CancelTicketAck{CancelledInFlight: true}
 }
 
 // Query_GetState projects the merge control state.

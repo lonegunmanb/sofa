@@ -41,8 +41,8 @@
       ],
       "tla_file": "verification/tla/generated/Merge.tla",
       "cfg_file": "verification/tla/generated/Merge.cfg",
-      "artifact_sha256": "a1e9cadc7bed1e87d3fe5edd47d49498b1271e931be5b874883b11c491e20800",
-      "distinct_states": 100308
+      "artifact_sha256": "9aea1e5110632263d3275ba4f0981352723d71123a58abff28530050536db343",
+      "distinct_states": 185500
     },
     "MergeClaimTiming": {
       "kind": "single",

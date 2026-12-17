@@ -6,12 +6,15 @@ package merge
 // — and production code never imports the contracts package.
 
 // AdmitTicketRequest asks the state machine to append one freshly minted ticket
-// to the dispatch queue.
+// to the dispatch queue. TaskID and TaskGeneration are the deterministic nib
+// task identity derived from the actor and ticket; they are persisted with the
+// ticket so retries and recovery never mint a second execution.
 type AdmitTicketRequest struct {
-	TicketID string `json:"ticket_id"`
-	RunID    string `json:"run_id"`
-	ClaimKey string `json:"claim_key"`
-	Reason   string `json:"reason,omitempty"`
+	TicketID       string `json:"ticket_id"`
+	RunID          string `json:"run_id"`
+	TaskID         string `json:"task_id"`
+	TaskGeneration uint64 `json:"task_generation"`
+	Reason         string `json:"reason,omitempty"`
 }
 
 // AdmitTicketAck reports whether the ticket was queued.
@@ -19,16 +22,48 @@ type AdmitTicketAck struct {
 	Queued bool `json:"queued"`
 }
 
-// ReportOutcomeRequest asks the state machine to apply one worker outcome for
-// the named ticket.
-type ReportOutcomeRequest struct {
-	TicketID string `json:"ticket_id"`
-	RunID    string `json:"run_id"`
+// TryDispatchRequest drives the transition that promotes the queue head into
+// the durable SUBMITTING slot before the nib SubmitTask RPC crosses the process
+// boundary.
+type TryDispatchRequest struct{}
+
+// TryDispatchAck acknowledges one dispatch promotion.
+type TryDispatchAck struct {
+	Dispatched bool `json:"dispatched"`
 }
 
-// ReportOutcomeAck reports whether the outcome settled the in-flight ticket.
-type ReportOutcomeAck struct {
-	Accepted bool `json:"accepted"`
+// SubmitTaskRequest drives the single nib/client SubmitTask cut for the
+// in-flight ticket.
+type SubmitTaskRequest struct{}
+
+// SubmitTaskAck acknowledges one submission attempt.
+type SubmitTaskAck struct{}
+
+// TrackTaskRequest drives one nib/client GetTask poll for the in-flight task.
+type TrackTaskRequest struct{}
+
+// TrackTaskAck reports whether a terminal snapshot reached adoption.
+type TrackTaskAck struct {
+	Terminal bool `json:"terminal"`
+}
+
+// AdoptTerminalRequest drives the artifact-pin and durable terminal-adoption
+// turn. The effect pins any consumed artifacts before the generated state
+// machine persists the adopted result.
+type AdoptTerminalRequest struct{}
+
+// AdoptTerminalAck reports whether the terminal result was adopted locally.
+type AdoptTerminalAck struct {
+	Adopted bool `json:"adopted"`
+}
+
+// AckTerminalRequest drives one nib/client AckTaskTerminal cut for the head of
+// the durable pending-ack obligation set.
+type AckTerminalRequest struct{}
+
+// AckTerminalAck reports whether one terminal receipt was acknowledged.
+type AckTerminalAck struct {
+	Acked bool `json:"acked"`
 }
 
 // CancelTicketRequest asks the state machine to cancel one queued or in-flight
@@ -45,64 +80,16 @@ type CancelTicketAck struct {
 	CancelledInFlight bool `json:"cancelled_in_flight"`
 }
 
-// WorkerDeadTicketRequest asks the state machine to requeue the in-flight
-// ticket whose worker was reported dead.
-type WorkerDeadTicketRequest struct {
-	TicketID string `json:"ticket_id"`
-}
-
-// WorkerDeadTicketAck reports whether a ticket was requeued.
-type WorkerDeadTicketAck struct {
-	Requeued bool `json:"requeued"`
-}
-
-// TryDispatchRequest drives one claim attempt for the queue head. It carries no
-// payload: the durable slot-retry reminder and the relay wake both deliver an
-// empty envelope, and the state machine reads everything from its control
-// projection.
-type TryDispatchRequest struct{}
-
-// TryDispatchAck acknowledges one dispatch attempt.
-type TryDispatchAck struct {
-	Dispatched bool `json:"dispatched"`
-}
-
-// LaunchClaimedRequest drives the second dispatch stage for the claimed ticket.
-type LaunchClaimedRequest struct{}
-
-// LaunchClaimedAck acknowledges one launch attempt.
-type LaunchClaimedAck struct {
-	Launched bool `json:"launched"`
-}
-
-// SweepReleasesRequest drives one compensation step for the pending release set.
-type SweepReleasesRequest struct{}
-
-// SweepReleasesAck acknowledges one compensation step.
-type SweepReleasesAck struct {
-	Released bool `json:"released"`
-}
-
 // GetStateRequest asks for the merge control projection.
 type GetStateRequest struct{}
 
-// GetStateResponse reports the control projection an operator can inspect. The
-// rich ticket view is produced by the facade, which owns the persisted domain
-// state.
+// GetStateResponse reports the task-backed control projection an operator can
+// inspect. The rich ticket view is produced by the hand-written facade, which
+// owns the persisted domain state.
 type GetStateResponse struct {
-	QueuedTickets   []string `json:"queued_tickets,omitempty"`
-	InFlight        string   `json:"in_flight,omitempty"`
-	InFlightClaim   string   `json:"in_flight_claim,omitempty"`
-	DispatchPhase   string   `json:"dispatch_phase,omitempty"`
-	PendingReleases []string `json:"pending_releases,omitempty"`
-	LatestEpoch     uint64   `json:"latest_epoch,omitempty"`
+	QueuedTickets []string `json:"queued_tickets,omitempty"`
+	InFlight      string   `json:"in_flight,omitempty"`
+	DispatchPhase string   `json:"dispatch_phase,omitempty"`
+	PendingAcks   []string `json:"pending_acks,omitempty"`
+	LatestEpoch   uint64   `json:"latest_epoch,omitempty"`
 }
-
-// SuspectOutcome is the total suspect verdict shared with ProcessRegistryActor.
-type SuspectOutcome string
-
-// SuspectOutcome values.
-const (
-	SuspectMarked  SuspectOutcome = "marked"
-	SuspectIgnored SuspectOutcome = "ignored"
-)

@@ -13,116 +13,138 @@ import (
 
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	"github.com/lonegunmanb/sofa/nib/model"
 )
 
-// noneValue is the control-projection sentinel for "unset". It must never be
-// shadowed by a real claim key, because the durable release queue treats it as a
-// no-op.
+// noneValue is the control-projection sentinel for "unset".
 const noneValue = "none"
 
-// Claim is the registry grant that turns a queued ticket into the in-flight one.
-type Claim struct {
-	LeaseID    string
-	LeaseKey   string
-	ProcessID  string
-	AppID      string
-	Devices    []string
-	Attempt    uint64
-	OccurredAt int64
+// SubmissionState is the durable lifecycle of one merge ticket's nib task.
+type SubmissionState string
+
+// Durable task submission states persisted with a ticket.
+const (
+	SubmissionPending    SubmissionState = "PENDING"
+	SubmissionSubmitting SubmissionState = "SUBMITTING"
+	SubmissionSubmitted  SubmissionState = "SUBMITTED"
+	SubmissionAdopted    SubmissionState = "ADOPTED"
+	SubmissionRejected   SubmissionState = "REJECTED"
+	SubmissionCancelled  SubmissionState = "CANCELLED"
+)
+
+// ArtifactPin is the merge actor's own durable artifact lock. It is persisted
+// with the adopted terminal result before AckTaskTerminal is sent to nib.
+type ArtifactPin struct {
+	Holder     string              `json:"holder"`
+	TaskID     string              `json:"task_id"`
+	Generation uint64              `json:"generation"`
+	Refs       []model.ArtifactRef `json:"refs,omitempty"`
+	PinnedAt   int64               `json:"pinned_at,omitempty"`
 }
 
-// ClaimIssuance is the durable identity of one acquisition attempt. Root is the
-// stable control token a ticket was admitted under; Key is the exact acquisition
-// key of the current attempt (Root plus any retry suffix), Seq is the bounded
-// retry sequence, and IssuedAt is the first issuance bound to Key. GrantedKey is
-// the exact key the registry granted for this attempt once it is committed.
-type ClaimIssuance struct {
-	Root       string
-	Key        string
-	Seq        uint64
-	IssuedAt   int64
-	GrantedKey string
+// Clone returns a deep copy of the pin.
+func (p ArtifactPin) Clone() ArtifactPin {
+	p.Refs = slices.Clone(p.Refs)
+	return p
 }
 
-// Report is the pure projection of one worker outcome report.
-type Report struct {
-	Aborted    bool
-	ErrMessage string
-	Result     runner.MergeCandidateResult
+func cloneArtifactPin(pin *ArtifactPin) *ArtifactPin {
+	if pin == nil {
+		return nil
+	}
+	out := pin.Clone()
+	return &out
+}
+
+// TerminalResult is the adopted merge task result. It is reconstructed from the
+// nib terminal receipt and the merge checkpoint blob.
+type TerminalResult struct {
+	TaskID             string           `json:"task_id,omitempty"`
+	Generation         uint64           `json:"generation,omitempty"`
+	Status             model.TaskStatus `json:"status,omitempty"`
+	OutcomeDigest      string           `json:"outcome_digest,omitempty"`
+	MergeStatus        string           `json:"merge_status,omitempty"`
+	TargetBranch       string           `json:"target_branch,omitempty"`
+	LatestTargetSHA    string           `json:"latest_target_sha,omitempty"`
+	MergedCommitSHA    string           `json:"merged_commit_sha,omitempty"`
+	CandidateBranch    string           `json:"candidate_branch,omitempty"`
+	CandidateCommitSHA string           `json:"candidate_commit_sha,omitempty"`
+	ConflictFiles      []string         `json:"conflict_files,omitempty"`
+	GatekeeperFailure  string           `json:"gatekeeper_failure,omitempty"`
+	FailureReport      string           `json:"failure_report,omitempty"`
+	Error              string           `json:"error,omitempty"`
+	FinishedAt         int64            `json:"finished_at,omitempty"`
+	AdoptedAt          int64            `json:"adopted_at,omitempty"`
+}
+
+// Clone returns a deep copy of the terminal result.
+func (r TerminalResult) Clone() TerminalResult {
+	r.ConflictFiles = slices.Clone(r.ConflictFiles)
+	return r
+}
+
+func cloneTerminalResult(r *TerminalResult) *TerminalResult {
+	if r == nil {
+		return nil
+	}
+	out := r.Clone()
+	return &out
+}
+
+// AckObligation is one adopted terminal receipt still owed an AckTaskTerminal.
+// It survives after the ticket leaves the active map so a crash between adoption
+// and acknowledgement retries the ACK without ever re-submitting the task.
+type AckObligation struct {
+	TicketID      string           `json:"ticket_id"`
+	RunID         string           `json:"run_id"`
+	TaskID        string           `json:"task_id"`
+	Generation    uint64           `json:"generation"`
+	Status        model.TaskStatus `json:"status"`
+	AdoptedAt     int64            `json:"adopted_at,omitempty"`
+	LastAttemptAt int64            `json:"last_attempt_at,omitempty"`
+	Attempts      uint64           `json:"attempts,omitempty"`
+	LastError     string           `json:"last_error,omitempty"`
+}
+
+// Adoption is the rich result an effect stages for one terminal adoption.
+type Adoption struct {
+	TaskID            string
+	Generation        uint64
+	CheckpointBlobKey string
+	Terminal          *TerminalResult
+	ArtifactPin       *ArtifactPin
+	Cancelled         bool
 }
 
 // Ticket is one candidate branch tracked by the merge domain.
 type Ticket struct {
-	Candidate mergetypes.CandidateTicket
-	// ClaimRoot is the stable control token a ticket was admitted under. The
-	// control projection keeps this token in ctrl.TicketClaims so a lost or
-	// retried acquisition can always be found again from durable domain state.
-	ClaimRoot string
-	// ClaimKey is the exact registry claim key the current attempt owns. It is
-	// Root for the first attempt and Root+"/retry" (then a longer deterministic
-	// suffix) after a launch rejection. It is the only key ClaimSlot may send.
-	ClaimKey string
-	// ClaimSeq is the bounded retry sequence of the current acquisition. It is
-	// persisted with the key so a restart can never mistake a retry for the first
-	// attempt, and it advances only when a genuinely new key is allocated.
-	ClaimSeq uint64
-	// ClaimIssuedAt is the first IssuedAt bound to ClaimKey. It is persisted by
-	// BeginClaim before the ClaimSlot RPC leaves the producer, so a dropped or
-	// retried request keeps the same immutable deadline and a restart cannot
-	// launder it into a fresh admission. RequeuedAfterLaunchReject clears it when
-	// the ticket moves to a genuinely new acquisition key.
-	ClaimIssuedAt int64
-	// ClaimGrantedKey is the exact key the registry granted for the current or
-	// most recent attempt. Settlement and cancellation resolve their release
-	// through this field, so a stale control-projection token can never release a
-	// different retry lease.
-	ClaimGrantedKey string
-}
-
-// Issuance returns the durable claim identity of this ticket, if it has begun an
-// acquisition.
-func (t Ticket) Issuance() (ClaimIssuance, bool) {
-	root := t.ClaimRoot
-	if root == "" {
-		root = t.ClaimKey
-	}
-	key := t.ClaimKey
-	if key == "" {
-		key = root
-	}
-	if key == "" {
-		return ClaimIssuance{}, false
-	}
-	return ClaimIssuance{
-		Root:       root,
-		Key:        key,
-		Seq:        t.ClaimSeq,
-		IssuedAt:   t.ClaimIssuedAt,
-		GrantedKey: t.ClaimGrantedKey,
-	}, true
-}
-
-// ReleaseKey returns the exact key a settlement or cancellation has to release.
-// It prefers the granted key, falls back to the lease key recorded on the
-// candidate (which survives a restart before the grant is mirrored), and only
-// then to the current acquisition key.
-func (t Ticket) ReleaseKey() string {
-	if key := strings.TrimSpace(t.ClaimGrantedKey); key != "" && key != noneValue {
-		return key
-	}
-	if key := strings.TrimSpace(t.Candidate.LeaseKey); key != "" && key != noneValue {
-		return key
-	}
-	if key := strings.TrimSpace(t.ClaimKey); key != "" && key != noneValue {
-		return key
-	}
-	return strings.TrimSpace(t.ClaimRoot)
+	Candidate          mergetypes.CandidateTicket `json:"candidate"`
+	TaskID             string                     `json:"task_id,omitempty"`
+	TaskGeneration     uint64                     `json:"task_generation,omitempty"`
+	TaskIssuedAt       int64                      `json:"task_issued_at,omitempty"`
+	TaskControlVersion uint64                     `json:"task_control_version,omitempty"`
+	SubmissionState    SubmissionState            `json:"submission_state,omitempty"`
+	TaskStatus         model.TaskStatus           `json:"task_status,omitempty"`
+	CheckpointBlobKey  string                     `json:"checkpoint_blob_key,omitempty"`
+	Terminal           *TerminalResult            `json:"terminal,omitempty"`
+	ArtifactPin        *ArtifactPin               `json:"artifact_pin,omitempty"`
+	Acked              bool                       `json:"acked,omitempty"`
+	CancelPending      bool                       `json:"cancel_pending,omitempty"`
+	CancelRequested    bool                       `json:"cancel_requested,omitempty"`
+	CancelReason       string                     `json:"cancel_reason,omitempty"`
+	SubmitAttempts     uint64                     `json:"submit_attempts,omitempty"`
+	PollAttempts       uint64                     `json:"poll_attempts,omitempty"`
+	AdoptAttempts      uint64                     `json:"adopt_attempts,omitempty"`
+	CancelAttempts     uint64                     `json:"cancel_attempts,omitempty"`
+	LastError          string                     `json:"last_error,omitempty"`
 }
 
 // Clone returns a deep copy so a chained turn can never alias a snapshot.
 func (t Ticket) Clone() Ticket {
 	out := t
 	out.Candidate = cloneCandidate(t.Candidate)
+	out.Terminal = cloneTerminalResult(t.Terminal)
+	out.ArtifactPin = cloneArtifactPin(t.ArtifactPin)
 	return out
 }
 
@@ -143,37 +165,31 @@ type Notice struct {
 
 // Notification renders the wire notice, refreshed with the authoritative target
 // tip of the given epoch. MergeActor owns LatestTargetSHA, so a notice published
-// later still carries the tip the consumer must check out.
+// later still carries the newest same-epoch tip.
 func (n Notice) Notification(latestTargetSHA string, latestTargetEpoch uint64) mergetypes.MergeCandidateNotification {
-	result := n.Result
-	if n.TargetBranch != "" {
-		result.TargetBranch = n.TargetBranch
-	}
-	if result.Status == runner.MergeStatusSucceeded && n.MergeEpoch == latestTargetEpoch && latestTargetSHA != "" {
-		result.LatestTargetSHA = latestTargetSHA
-	}
-	return mergetypes.MergeCandidateNotification{
+	notice := mergetypes.MergeCandidateNotification{
 		RequestID:       n.RequestID,
 		RunID:           n.RunID,
 		MergeNodeAddr:   n.MergeNodeAddr,
-		MergeEpoch:      n.MergeEpoch,
 		SourceNodeAddr:  n.SourceNodeAddr,
-		SourceEpoch:     n.SourceEpoch,
 		CandidateBranch: n.CandidateBranch,
-		TargetBranch:    result.TargetBranch,
-		Result:          result,
+		TargetBranch:    n.TargetBranch,
+		MergeEpoch:      n.MergeEpoch,
+		SourceEpoch:     n.SourceEpoch,
+		Result:          n.Result,
 		ErrorMessage:    n.ErrorMessage,
-		OccurredAt:      time.Unix(0, n.OccurredAt).UTC(),
 	}
+	if n.OccurredAt != 0 {
+		notice.OccurredAt = time.Unix(0, n.OccurredAt).UTC()
+	}
+	if notice.Result.Status == runner.MergeStatusSucceeded &&
+		strings.TrimSpace(latestTargetSHA) != "" && notice.MergeEpoch == latestTargetEpoch {
+		notice.Result.LatestTargetSHA = latestTargetSHA
+	}
+	return notice
 }
 
-// maxRetainedNotices bounds the undelivered notice ring. Durable outbox rows are
-// acknowledged in publication order, so a notice older than this window can only
-// belong to a row that was already settled.
-const maxRetainedNotices = 64
-
-// State is the persisted merge domain: the rich tickets, the delivered-target
-// tip and the durable notices still owed to RunActor.
+// State is the rich persisted merge domain.
 type State struct {
 	RepoURL                 string                       `json:"repo_url,omitempty"`
 	TargetBranch            string                       `json:"target_branch,omitempty"`
@@ -185,6 +201,8 @@ type State struct {
 	History                 []mergetypes.CandidateTicket `json:"history,omitempty"`
 	Notices                 []Notice                     `json:"notices,omitempty"`
 	RegisteredMergeBranches map[string]bool              `json:"registered_merge_branches,omitempty"`
+	AckObligations          map[string]AckObligation     `json:"ack_obligations,omitempty"`
+	ArtifactPins            map[string]ArtifactPin       `json:"artifact_pins,omitempty"`
 }
 
 // NewState returns an empty merge domain.
@@ -193,6 +211,8 @@ func NewState() State {
 		Tickets:                 make(map[string]Ticket),
 		Queue:                   make([]string, 0),
 		RegisteredMergeBranches: make(map[string]bool),
+		AckObligations:          make(map[string]AckObligation),
+		ArtifactPins:            make(map[string]ArtifactPin),
 	}
 }
 
@@ -213,6 +233,16 @@ func (s State) Clone() State {
 	if out.RegisteredMergeBranches == nil {
 		out.RegisteredMergeBranches = make(map[string]bool)
 	}
+	out.AckObligations = maps.Clone(s.AckObligations)
+	if out.AckObligations == nil {
+		out.AckObligations = make(map[string]AckObligation)
+	}
+	out.ArtifactPins = make(map[string]ArtifactPin, len(s.ArtifactPins))
+	for k, v := range s.ArtifactPins {
+		pin := v
+		pin.Refs = slices.Clone(v.Refs)
+		out.ArtifactPins[k] = pin
+	}
 	return out
 }
 
@@ -220,56 +250,6 @@ func (s State) Clone() State {
 func (s State) Ticket(ticketID string) (Ticket, bool) {
 	t, ok := s.Tickets[ticketID]
 	return t, ok
-}
-
-// TicketByClaimKey returns the tracked ticket that owns claimKey.
-func (s State) TicketByClaimKey(claimKey string) (Ticket, bool) {
-	claimKey = strings.TrimSpace(claimKey)
-	if claimKey == "" || claimKey == noneValue {
-		return Ticket{}, false
-	}
-	for _, id := range s.queueOrder() {
-		if t, ok := s.Tickets[id]; ok && t.ownsClaim(claimKey) {
-			return t, true
-		}
-	}
-	for _, id := range slices.Sorted(maps.Keys(s.Tickets)) {
-		if t := s.Tickets[id]; t.ownsClaim(claimKey) {
-			return t, true
-		}
-	}
-	return Ticket{}, false
-}
-
-// ReleaseKeyForTicket resolves the exact registry key a release obligation for
-// ticketID must target. Live tickets prefer the acquired grant; terminal history
-// keeps the same LeaseKey after the ticket leaves the tracked map, so a retry
-// lease is never released under its stale base key.
-func (s State) ReleaseKeyForTicket(ticketID string) (string, bool) {
-	ticketID = strings.TrimSpace(ticketID)
-	if ticketID == "" || ticketID == noneValue {
-		return "", false
-	}
-	if t, ok := s.Tickets[ticketID]; ok {
-		if key := t.ReleaseKey(); key != "" {
-			return key, true
-		}
-	}
-	for i := len(s.History) - 1; i >= 0; i-- {
-		row := s.History[i]
-		if row.RequestID != ticketID {
-			continue
-		}
-		if key := strings.TrimSpace(row.LeaseKey); key != "" && key != noneValue {
-			return key, true
-		}
-		return "", false
-	}
-	return "", false
-}
-
-func (t Ticket) ownsClaim(key string) bool {
-	return t.ClaimKey == key || t.ClaimRoot == key || t.ClaimGrantedKey == key
 }
 
 // Notice returns the undelivered notice of one ticket, newest first.
@@ -320,16 +300,111 @@ func (s State) EnsureNotice(ticketID string) (State, bool) {
 		return s, false
 	}
 	next := s.Clone()
-	next.appendNoticeValue(notice)
+	next = next.appendNoticeValue(notice)
 	return next, true
 }
 
-func (s State) queueOrder() []string {
-	out := make([]string, 0, len(s.Queue)+1)
-	if s.InFlight != "" {
-		out = append(out, s.InFlight)
+// PendingCount reports how many tickets are still queued or in flight.
+func (s State) PendingCount() int {
+	return len(s.Queue) + boolToInt(strings.TrimSpace(s.InFlight) != "" && s.InFlight != noneValue)
+}
+
+// Project builds the operator-facing snapshot of the merge domain.
+func (s State) Project() mergetypes.GetMergeStateResp {
+	resp := mergetypes.GetMergeStateResp{
+		RepoURL:         s.RepoURL,
+		TargetBranch:    s.TargetBranch,
+		LatestTargetSHA: s.LatestTargetSHA,
 	}
-	return append(out, s.Queue...)
+	if inFlight, ok := s.Tickets[s.InFlight]; ok {
+		candidate := cloneCandidate(inFlight.Candidate)
+		resp.InFlight = &candidate
+	}
+	for _, id := range s.Queue {
+		if ticket, ok := s.Tickets[id]; ok {
+			resp.Queue = append(resp.Queue, cloneCandidate(ticket.Candidate))
+		}
+	}
+	for _, h := range s.History {
+		resp.History = append(resp.History, cloneCandidate(h))
+	}
+	return resp
+}
+
+// PendingAckTicketIDs returns the durable ack obligations in deterministic
+// order so recovery rebuilds the generated PendingAcks set exactly.
+func (s State) PendingAckTicketIDs() []string {
+	ids := make([]string, 0, len(s.AckObligations))
+	for id := range s.AckObligations {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// LatestEpoch returns the newest merge epoch proven by either the domain or the
+// control projection.
+func (s State) LatestEpoch(ctrlEpoch uint64) uint64 {
+	if s.LatestTargetEpoch > ctrlEpoch {
+		return s.LatestTargetEpoch
+	}
+	return ctrlEpoch
+}
+
+func (s State) appendNotice(candidate mergetypes.CandidateTicket, errMsg string, occurredAt int64) State {
+	return s.appendNoticeValue(noticeForCandidate(candidate, errMsg, occurredAt))
+}
+
+func (s State) appendNoticeValue(notice Notice) State {
+	for i := range s.Notices {
+		if s.Notices[i].RequestID == notice.RequestID {
+			s.Notices[i] = notice
+			return s
+		}
+	}
+	s.Notices = append(s.Notices, notice)
+	if len(s.Notices) > maxRetainedNotices {
+		s.Notices = s.Notices[len(s.Notices)-maxRetainedNotices:]
+	}
+	return s
+}
+
+func noticeForCandidate(candidate mergetypes.CandidateTicket, errMsg string, occurredAt int64) Notice {
+	return Notice{
+		RequestID:       candidate.RequestID,
+		RunID:           candidate.RunID,
+		MergeNodeAddr:   candidate.MergeNodeAddr,
+		SourceNodeAddr:  candidate.SourceNodeAddr,
+		CandidateBranch: candidate.CandidateBranch,
+		TargetBranch:    candidate.TargetBranch,
+		MergeEpoch:      candidate.MergeEpoch,
+		SourceEpoch:     candidate.SourceEpoch,
+		Result:          resultOf(candidate, errMsg),
+		ErrorMessage:    errMsg,
+		OccurredAt:      occurredAt,
+	}
+}
+
+func resultOf(candidate mergetypes.CandidateTicket, errMsg string) runner.MergeCandidateResult {
+	status := runner.MergeStatusSucceeded
+	if errMsg != "" || candidate.Status == mergetypes.TicketStatusFailed {
+		status = ""
+	}
+	if candidate.Status == mergetypes.TicketStatusReworkRequired {
+		status = runner.MergeStatusReworkSource
+	}
+	return runner.MergeCandidateResult{
+		Status:          status,
+		TargetBranch:    candidate.TargetBranch,
+		LatestTargetSHA: candidate.LatestTargetSHA,
+		MergedCommitSHA: candidate.MergedCommitSHA,
+		FailureReport:   errMsg,
+	}
+}
+
+// BranchRegKey identifies one registered (run, merge node, epoch) managed branch.
+func BranchRegKey(runID, mergeNodeAddr string, epoch uint64) string {
+	return runID + "|" + mergeNodeAddr + "|" + utoa(epoch)
 }
 
 func cloneCandidate(t mergetypes.CandidateTicket) mergetypes.CandidateTicket {
@@ -352,4 +427,22 @@ func clonePtr(p *string) *string {
 	}
 	v := *p
 	return &v
+}
+
+func fromUnixNano(nanos int64) time.Time {
+	return time.Unix(0, nanos).UTC()
+}
+
+func defaultString(value, fallback string) string {
+	if value != "" {
+		return value
+	}
+	return fallback
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
 }

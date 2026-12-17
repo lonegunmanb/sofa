@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"slices"
 	"sort"
 	"strings"
@@ -16,12 +17,12 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
+	gendomain "github.com/lonegunmanb/sofa/internal/actor/gen/merge/domain"
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
 	mergedomain "github.com/lonegunmanb/sofa/internal/actor/merge/domain"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
-	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/relay"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
 	"github.com/lonegunmanb/sofa/nib/blob"
@@ -29,20 +30,19 @@ import (
 	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
-// claimReleaseRetryInterval paces the durable retained-release sweep, kept far
-// shorter than the registry pending-claim TTL and far longer than the immediate
-// release burst inside one sweep step.
-const claimReleaseRetryInterval = 2 * time.Second
-
-// Options carries the injected boundaries of the generated MergeActor.
-//
-// The names and types intentionally match the legacy internal/actor/merge.Options
-// so every existing host can be cut over by changing only the constructor.
+// Options carries the injected boundaries of the generated MergeActor. The
+// task-oriented fields drive production; the legacy slot/dispatcher fields are
+// retained only so existing hosts and build-tagged integration tests compile.
 type Options struct {
+	TaskClient        mergetypes.MergeTaskClient
+	ArtifactPinner    mergetypes.ArtifactPinner
+	TaskEndpoint      string
+	TaskToken         string
+	HTTPClient        *http.Client
 	ClientProvider    func() daprclient.Client
 	ConfigResolver    mergetypes.ConfigResolver
-	SlotManager       mergetypes.SlotManager
-	WorkerDispatcher  mergetypes.MergeWorkerDispatcher
+	SlotManager       any
+	WorkerDispatcher  any
 	RunNotifier       mergetypes.RunMergeNotifier
 	ReminderScheduler mergetypes.ReminderScheduler
 	BlobStore         blob.Store
@@ -50,15 +50,15 @@ type Options struct {
 	SlotRetryInterval time.Duration
 	ReminderName      string
 	RelayPublisher    relay.Publisher
-	// BaseContext supplies the context the effect boundary runs under. The frozen
-	// generated effect signatures carry no context, so hosts that need request
-	// scoping (cancellation, deadlines, tracing) inject one here.
-	BaseContext func() context.Context
+	BaseContext       func() context.Context
 }
 
-// NewMergeActor constructs the generated MergeActor state machine with the same
-// defaults and optional boundary overrides the legacy actor accepted.
+// NewMergeActor constructs the generated MergeActor state machine.
 func NewMergeActor(opts Options) *MergeActor {
+	clock := opts.Clock
+	if clock == nil {
+		clock = func() time.Time { return time.Now().UTC() }
+	}
 	interval := opts.SlotRetryInterval
 	if interval <= 0 {
 		interval = DefaultSlotRetryInterval
@@ -67,19 +67,17 @@ func NewMergeActor(opts Options) *MergeActor {
 	if remName == "" {
 		remName = DefaultSlotRetryReminderName
 	}
-	clock := opts.Clock
-	if clock == nil {
-		clock = func() time.Time { return time.Now().UTC() }
+	taskClient := opts.TaskClient
+	if taskClient == nil && strings.TrimSpace(opts.TaskEndpoint) != "" {
+		taskClient = mergetypes.NewNibTaskClient(opts.TaskEndpoint, opts.TaskToken, opts.HTTPClient)
 	}
-
 	a := &MergeActor{}
 	deps := &mergeEffects{
 		actor:             a,
 		held:              newStaging(),
-		clientProvider:    opts.ClientProvider,
+		taskClient:        taskClient,
+		artifactPinner:    opts.ArtifactPinner,
 		configResolver:    opts.ConfigResolver,
-		slotManager:       opts.SlotManager,
-		workerDispatcher:  opts.WorkerDispatcher,
 		runNotifier:       opts.RunNotifier,
 		reminderScheduler: opts.ReminderScheduler,
 		blobStore:         opts.BlobStore,
@@ -89,27 +87,9 @@ func NewMergeActor(opts Options) *MergeActor {
 		relayPublisher:    opts.RelayPublisher,
 		baseContext:       opts.BaseContext,
 	}
-	if deps.clientProvider != nil {
-		if deps.configResolver == nil {
-			deps.configResolver = &daprConfigResolver{clientProvider: deps.clientProvider}
-		}
-		if deps.slotManager == nil {
-			deps.slotManager = &daprSlotManager{clientProvider: deps.clientProvider}
-		}
-		if deps.workerDispatcher == nil {
-			deps.workerDispatcher = &daprMergeWorkerDispatcher{clientProvider: deps.clientProvider}
-		}
-		if deps.runNotifier == nil {
-			deps.runNotifier = &daprRunMergeNotifier{clientProvider: deps.clientProvider}
-		}
-		if deps.reminderScheduler == nil {
-			deps.reminderScheduler = &daprReminderScheduler{clientProvider: deps.clientProvider}
-		}
-	}
-
+	wireDaprAdapters(deps, opts.ClientProvider)
 	a.logic = NewMergeLogicWithClock(deps.held, func() int64 { return clock().UnixNano() })
 	a.fx = deps
-
 	cfg := Config{
 		ActorType:         ActorType,
 		Boundary:          protocol.BoundaryMergeToRun,
@@ -120,12 +100,29 @@ func NewMergeActor(opts Options) *MergeActor {
 		HasDaprClient:     deps.clientProvider != nil,
 		TransformOutgoing: deps.transformOutgoing,
 		Fallback:          actorrt.FallbackHandler{DeliverOutbox: deps.deliverOutbox},
+		BeforeSave:        deps.beforeSave,
 	}
 	if deps.reminderScheduler != nil {
 		cfg.ReminderScheduler = &reminderAdapter{deps: deps, inner: deps.reminderScheduler}
 	}
 	a.rt = actorrt.NewRuntime[MergeCtrl, MergeDomain]("", cfg)
 	return a
+}
+
+func wireDaprAdapters(deps *mergeEffects, provider func() daprclient.Client) {
+	if provider == nil {
+		return
+	}
+	deps.clientProvider = provider
+	if deps.configResolver == nil {
+		deps.configResolver = &daprConfigResolver{clientProvider: provider}
+	}
+	if deps.runNotifier == nil {
+		deps.runNotifier = &daprRunMergeNotifier{clientProvider: provider}
+	}
+	if deps.reminderScheduler == nil {
+		deps.reminderScheduler = &daprReminderScheduler{clientProvider: provider}
+	}
 }
 
 // SetStateManager binds state persistence to daprhost.NewActorStateManager when a
@@ -143,9 +140,6 @@ func (a *MergeActor) SetStateManager(sm actor.StateManagerContext) {
 	a.ServerImplBaseCtx.SetStateManager(sm)
 }
 
-// deps exposes the injected boundary of this instance. It is what lets the
-// hand-written facades live next to the generated state machine without touching
-// the generated struct.
 func (a *MergeActor) deps() *mergeEffects {
 	if a == nil {
 		return nil
@@ -181,7 +175,6 @@ func (a *MergeActor) baseContext() context.Context {
 	return context.Background()
 }
 
-// snapshot reads the persisted control projection and a deep copy of the domain.
 func (a *MergeActor) snapshot(ctx context.Context) (MergeCtrl, MergeDomain, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -198,14 +191,31 @@ func (a *MergeActor) snapshot(ctx context.Context) (MergeCtrl, MergeDomain, erro
 	if cloneErr != nil {
 		return MergeCtrl{}, MergeDomain{}, cloneErr
 	}
-	if dom.Tickets == nil {
-		dom = NewMergeDomain()
-	}
+	dom = normalizeDomainMaps(dom)
 	return ctrl, dom, nil
 }
 
-// EnqueueCandidate idempotently enqueues a candidate branch by (run, merge node,
-// source node, source epoch) and returns as soon as the ticket is durable.
+func normalizeDomainMaps(dom MergeDomain) MergeDomain {
+	if dom.Tickets == nil {
+		dom.Tickets = make(map[string]gendomain.Ticket)
+	}
+	if dom.Queue == nil {
+		dom.Queue = make([]string, 0)
+	}
+	if dom.RegisteredMergeBranches == nil {
+		dom.RegisteredMergeBranches = make(map[string]bool)
+	}
+	if dom.AckObligations == nil {
+		dom.AckObligations = make(map[string]gendomain.AckObligation)
+	}
+	if dom.ArtifactPins == nil {
+		dom.ArtifactPins = make(map[string]gendomain.ArtifactPin)
+	}
+	return dom
+}
+
+// EnqueueCandidate idempotently enqueues a candidate branch and mints the
+// deterministic nib task identity that every retry and recovery reuses.
 func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *mergetypes.EnqueueCandidateReq) (*mergetypes.EnqueueCandidateResp, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -225,27 +235,22 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *mergetypes.Enque
 	if existing, ok := findActiveOrTerminalTicket(dom, params.runID, params.mergeAddr, params.mergeEpoch, params.sourceAddr, req.SourceEpoch); ok {
 		return &mergetypes.EnqueueCandidateResp{Accepted: true, Deduplicated: true, Ticket: existing}, nil
 	}
-
 	ticket := newCandidateTicket(params, req, deps.clock())
-	actorID := a.effectiveActorID()
-	claimKey := mergedomain.ClaimKey(nonEmpty(actorID, "merge"), ticket.RequestID, 0)
+	taskID, generation := mergetypes.MergeTaskIdentity(a.effectiveActorID(), ticket.RequestID, ticket)
 	deps.held.stageAdmit(ticket.RequestID, ticket, req.BranchPreRegistered)
-	if _, err := a.AdmitTicket(ctx, AdmitTicketRequest{
-		TicketID: ticket.RequestID,
-		RunID:    params.runID,
-		ClaimKey: claimKey,
-		Reason:   "enqueue_candidate",
-	}); err != nil {
+	_, err = a.AdmitTicket(ctx, AdmitTicketRequest{
+		TicketID:       ticket.RequestID,
+		RunID:          params.runID,
+		TaskID:         taskID,
+		TaskGeneration: generation,
+		Reason:         "enqueue_candidate",
+	})
+	if err != nil {
 		return nil, err
 	}
-	// The AdmitTicket turn already fans out the dispatch phase: it publishes a
-	// wake in async mode and runs the coalesced TryDispatch loop synchronously
-	// otherwise. Enqueueing must never depend on that dispatch succeeding - the
-	// candidate is durably queued either way.
 	return &mergetypes.EnqueueCandidateResp{Accepted: true, Ticket: ticket}, nil
 }
 
-// enqueueCandidateParams is the validated, normalized form of an enqueue request.
 type enqueueCandidateParams struct {
 	runID              string
 	mergeAddr          string
@@ -291,8 +296,6 @@ func (a *MergeActor) normalizeEnqueueCandidate(req *mergetypes.EnqueueCandidateR
 		return params, err
 	}
 	params.targetBranch = targetBranch
-	// In async mode RunActor owns branch registration before enqueue, so the
-	// generated dispatch turn must never call back upward.
 	if a.isAsyncMode() && !req.BranchPreRegistered {
 		return params, fmt.Errorf("%w: candidate branch must be pre-registered", mergetypes.ErrInvalidTarget)
 	}
@@ -357,69 +360,7 @@ func newCandidateTicket(params enqueueCandidateParams, req *mergetypes.EnqueueCa
 	}
 }
 
-// ReportCandidateResult applies one worker outcome for the in-flight ticket.
-func (a *MergeActor) ReportCandidateResult(ctx context.Context, report *daemon.MergeOutcomeReport) (*mergetypes.ReportCandidateResultResp, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if report == nil {
-		return nil, errors.New("merge: candidate result report is nil")
-	}
-	deps := a.deps()
-	if deps == nil {
-		return nil, errors.New("merge: actor is not initialised")
-	}
-	ctrl, dom, err := a.snapshot(ctx)
-	if err != nil {
-		return nil, err
-	}
-	ticket, ok := dom.Ticket(report.RequestID)
-	if !ok || ctrl.InFlight != report.RequestID || ctrl.DispatchPhase != "RUNNING" {
-		return &mergetypes.ReportCandidateResultResp{IgnoredStale: true, LatestTargetSHA: dom.LatestTargetSHA}, nil
-	}
-	if ticket.Candidate.LeaseID != "" && strings.TrimSpace(report.LeaseID) != "" &&
-		strings.TrimSpace(report.LeaseID) != ticket.Candidate.LeaseID {
-		return &mergetypes.ReportCandidateResultResp{IgnoredStale: true, LatestTargetSHA: dom.LatestTargetSHA}, nil
-	}
-
-	if report.Aborted {
-		// An aborted candidate is a cancellation: the ticket leaves the queue, its
-		// claim is parked for compensation and RunActor receives no merge notice.
-		if _, cancelErr := a.CancelTicket(ctx, CancelTicketRequest{
-			TicketID: report.RequestID,
-			RunID:    report.RunID,
-			Reason:   nonEmpty(report.ErrMessage, "merge candidate aborted"),
-		}); cancelErr != nil {
-			return nil, cancelErr
-		}
-		return &mergetypes.ReportCandidateResultResp{
-			IgnoredStale:    true,
-			Status:          mergetypes.TicketStatusCancelled,
-			LatestTargetSHA: dom.LatestTargetSHA,
-		}, nil
-	}
-
-	deps.held.stageReport(*report)
-	ack, err := a.ReportOutcome(ctx, ReportOutcomeRequest{TicketID: report.RequestID, RunID: report.RunID})
-	if err != nil {
-		return nil, err
-	}
-	if ack == nil || !ack.Accepted {
-		return &mergetypes.ReportCandidateResultResp{IgnoredStale: true, LatestTargetSHA: dom.LatestTargetSHA}, nil
-	}
-	_, after, err := a.snapshot(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &mergetypes.ReportCandidateResultResp{
-		Accepted:        true,
-		Status:          settledStatus(after, report.RequestID),
-		LatestTargetSHA: after.LatestTargetSHA,
-	}, nil
-}
-
-// CancelByRun cancels every ticket the filter matches and aborts the worker that
-// owns the matching in-flight candidate.
+// CancelByRun cancels matching queued or in-flight merge tickets through nib.
 func (a *MergeActor) CancelByRun(ctx context.Context, req *mergetypes.CancelByRunReq) (*mergetypes.CancelByRunResp, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -431,87 +372,66 @@ func (a *MergeActor) CancelByRun(ctx context.Context, req *mergetypes.CancelByRu
 	if runID == "" {
 		return nil, errors.New("merge: run_id is required")
 	}
-	mergeAddr := strings.TrimSpace(req.MergeNodeAddr)
-	sourceAddr := strings.TrimSpace(req.SourceNodeAddr)
-	reason := nonEmpty(req.Reason, "cancelled by run")
-
 	ctrl, dom, err := a.snapshot(ctx)
 	if err != nil {
 		return nil, err
 	}
-
 	resp := &mergetypes.CancelByRunResp{}
-	var abortAppID, abortReqID string
-	if inFlight, ok := dom.Ticket(ctrl.InFlight); ok && matchesCancelFilter(inFlight.Candidate, runID, mergeAddr, sourceAddr) {
-		abortReqID = inFlight.Candidate.RequestID
-		abortAppID = strings.TrimSpace(inFlight.Candidate.WorkerAppID)
-	}
+	mergeAddr := strings.TrimSpace(req.MergeNodeAddr)
+	sourceAddr := strings.TrimSpace(req.SourceNodeAddr)
+	reason := defaultMessage(req.Reason, "cancelled by run")
 	for _, ticketID := range candidateTicketIDs(ctrl, dom) {
-		ticket, ok := dom.Ticket(ticketID)
-		if !ok || !matchesCancelFilter(ticket.Candidate, runID, mergeAddr, sourceAddr) {
-			continue
-		}
-		ack, cancelErr := a.CancelTicket(ctx, CancelTicketRequest{TicketID: ticketID, RunID: runID, Reason: reason})
+		pending, inFlight, cancelErr := a.cancelOne(ctx, ticketID, runID, mergeAddr, sourceAddr, reason)
 		if cancelErr != nil {
 			return nil, cancelErr
 		}
-		switch {
-		case ack != nil && ack.CancelledInFlight:
-			resp.CancelledInFlight = true
-		case ack != nil && ack.CancelledPending:
+		if pending {
 			resp.CancelledPending++
 		}
-	}
-
-	deps := a.deps()
-	if abortAppID != "" && deps != nil && deps.workerDispatcher != nil {
-		if abortResp, abortErr := deps.workerDispatcher.AbortMergeCandidate(ctx, abortAppID, daemon.AbortMergeRequest{RequestID: abortReqID}); abortErr == nil && abortResp.Aborted {
-			resp.AbortedWorker = true
+		if inFlight {
+			resp.CancelledInFlight = true
+			resp.InFlightRequestID = ticketID
 		}
 	}
-	resp.InFlightRequestID = abortReqID
 	return resp, nil
 }
 
-// OnWorkerDead requeues the in-flight ticket when the notification names the
-// lease or the process the ticket is running under.
-func (a *MergeActor) OnWorkerDead(ctx context.Context, notice *registry.WorkerDeadNotification) (*mergetypes.OnWorkerDeadResp, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if notice == nil {
-		return nil, errors.New("merge: worker dead notification is nil")
-	}
-	deps := a.deps()
-	if deps == nil {
-		return nil, errors.New("merge: actor is not initialised")
-	}
+func (a *MergeActor) cancelOne(
+	ctx context.Context,
+	ticketID, runID, mergeAddr, sourceAddr, reason string,
+) (pending bool, inFlight bool, err error) {
 	ctrl, dom, err := a.snapshot(ctx)
 	if err != nil {
-		return nil, err
+		return false, false, err
 	}
-	inFlight, ok := dom.Ticket(ctrl.InFlight)
-	if !ok {
-		return &mergetypes.OnWorkerDeadResp{}, nil
+	ticket, ok := dom.Ticket(ticketID)
+	if !ok || !matchesCancelFilter(ticket.Candidate, runID, mergeAddr, sourceAddr) {
+		return false, false, nil
 	}
-	matchesLease := (strings.TrimSpace(notice.LeaseID) != "" && notice.LeaseID == inFlight.Candidate.LeaseID) ||
-		(strings.TrimSpace(notice.LeaseID) == "" && strings.TrimSpace(notice.ProcessID) != "" && notice.ProcessID == inFlight.Candidate.WorkerProcessID)
-	if !matchesLease {
-		return &mergetypes.OnWorkerDeadResp{RequestID: inFlight.Candidate.RequestID}, nil
+	if activeValue(ctrl.InFlight) && ctrl.InFlight == ticketID {
+		switch ctrl.DispatchPhase {
+		case "SUBMITTING", "RUNNING":
+			a.deps().rememberCancelReason(ticketID, reason)
+			ack, cancelErr := a.RequestCancelInFlight(ctx, CancelTicketRequest{TicketID: ticketID, RunID: runID, Reason: reason})
+			return false, ack != nil && ack.CancelledInFlight, cancelErr
+		case "CANCELING":
+			if ctrl.CancelPending {
+				a.deps().rememberCancelReason(ticketID, reason)
+				ack, cancelErr := a.RequestCancelInFlight(ctx, CancelTicketRequest{TicketID: ticketID, RunID: runID, Reason: reason})
+				return false, ack != nil && ack.CancelledInFlight, cancelErr
+			}
+			return false, true, nil
+		}
 	}
-	deps.held.stageWorkerDead(inFlight.Candidate.RequestID, notice.Reason)
-	ack, err := a.WorkerDeadTicket(ctx, WorkerDeadTicketRequest{TicketID: inFlight.Candidate.RequestID})
-	if err != nil {
-		return nil, err
+	if slices.Contains(ctrl.Queue, ticketID) {
+		ack, cancelErr := a.CancelQueuedTicket(ctx, CancelTicketRequest{TicketID: ticketID, RunID: runID, Reason: reason})
+		return ack != nil && ack.CancelledPending, false, cancelErr
 	}
-	if ack == nil || !ack.Requeued {
-		return &mergetypes.OnWorkerDeadResp{}, nil
-	}
-	return &mergetypes.OnWorkerDeadResp{Handled: true, RequestID: inFlight.Candidate.RequestID}, nil
+	return false, false, nil
 }
 
-// GetState returns a defensive snapshot of the merge queue, the in-flight ticket
-// and the delivered target tip.
+// GetState returns a defensive snapshot of the merge queue, in-flight ticket,
+// and delivered target tip.
 func (a *MergeActor) GetState(ctx context.Context, _ *mergetypes.GetMergeStateReq) (*mergetypes.GetMergeStateResp, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -535,81 +455,78 @@ func (a *MergeActor) ReminderCall(reminderName string, _ []byte, _ string, _ str
 	case DefaultAckRetryReminderName:
 		_ = a.flushOutbox(ctx, a.GetStateManager())
 		return
-	case DefaultClaimReleaseRetryReminderName:
-		_, _ = a.SweepReleases(ctx, SweepReleasesRequest{})
+	case TaskAckRetryReminderName:
+		_, _ = a.AckTerminal(ctx, AckTerminalRequest{})
+		return
+	case SubmitRetryReminderName:
+		_, _ = a.SubmitTask(ctx, SubmitTaskRequest{})
+		return
+	case PollReminderName:
+		_, _ = a.TrackTask(ctx, TrackTaskRequest{})
+		return
+	case AdoptRetryReminderName:
+		_, _ = a.AdoptTerminal(ctx, AdoptTerminalRequest{})
+		return
+	case CancelRetryReminderName:
+		a.resumeInFlightCancel(ctx)
 		return
 	}
-	if reminderName != deps.slotReminderName && reminderName != DefaultSlotRetryReminderName {
+	if reminderName == deps.slotReminderName || reminderName == DefaultSlotRetryReminderName {
+		a.resumeTaskFlow(ctx)
+	}
+}
+
+func (a *MergeActor) resumeTaskFlow(ctx context.Context) {
+	ctrl, _, err := a.snapshot(ctx)
+	if err != nil {
 		return
 	}
-	// A turn that parked on a granted claim but never dispatched it (process exit
-	// between the commit and the launch) is resumed here; the guard inside the
-	// generated action makes this a no-op for every other phase.
-	_, _ = a.LaunchClaimed(ctx, LaunchClaimedRequest{})
+	switch ctrl.DispatchPhase {
+	case "SUBMITTING":
+		_, _ = a.SubmitTask(ctx, SubmitTaskRequest{})
+	case "RUNNING":
+		_, _ = a.TrackTask(ctx, TrackTaskRequest{})
+	case "ADOPTING":
+		_, _ = a.AdoptTerminal(ctx, AdoptTerminalRequest{})
+	case "CANCELING":
+		a.resumeInFlightCancel(ctx)
+	default:
+		a.resumeIdleFlow(ctx, ctrl)
+	}
+}
+
+func (a *MergeActor) resumeInFlightCancel(ctx context.Context) {
 	ctrl, dom, err := a.snapshot(ctx)
-	if err != nil {
+	if err != nil || !activeValue(ctrl.InFlight) {
 		return
 	}
-	if ctrl.InFlight != "none" && ctrl.InFlight != "" {
-		return
-	}
-	if len(ctrl.Queue) == 0 || dom.PendingCount() == 0 {
-		// Releasing the reminder needs exactly one durable turn; leaving it armed
-		// after the queue drained would keep firing forever.
-		_, _ = a.SweepReleases(ctx, SweepReleasesRequest{})
-		return
-	}
-	_, _ = a.TryDispatch(ctx, TryDispatchRequest{})
-}
-
-// transformOutgoing rebuilds the payload of the outgoing head from the freshest
-// domain, so a retried notice still carries the authoritative target tip and the
-// row the producer persisted stays byte-identical.
-func (e *mergeEffects) transformOutgoing(ctrl MergeCtrl, dom MergeDomain, env protocol.OutboxEnvelope) protocol.OutboxEnvelope {
-	if len(env.Payload) > 0 {
-		return env
-	}
-	notice, ok := dom.Notice(env.CorrelationID)
+	ticket, ok := dom.Ticket(ctrl.InFlight)
 	if !ok {
-		return env
+		return
 	}
-	raw, err := json.Marshal(notice.Notification(dom.LatestTargetSHA, dom.LatestTargetEpoch))
-	if err != nil {
-		return env
+	if ctrl.CancelPending {
+		_, _ = a.CancelInFlightTask(ctx, CancelTicketRequest{
+			TicketID: ctrl.InFlight,
+			RunID:    ticket.Candidate.RunID,
+			Reason:   defaultMessage(ticket.CancelReason, "cancelled by run"),
+		})
+		return
 	}
-	env.Payload = raw
-	if env.TargetActorID == "" || env.TargetActorID == noneValue {
-		env.TargetActorID = notice.RunID
-	}
-	env.SenderActorType = ActorType
-	env.SenderActorID = e.actorID()
-	env.TargetActorType = "RunActor"
-	env.TargetMethod = "OnMergeCandidateResult"
-	return env
+	_, _ = a.TrackTask(ctx, TrackTaskRequest{})
 }
 
-// deliverOutbox is the in-process loopback used when no relay publisher and no
-// Dapr client are configured. It runs outside the turn mutex, so it never holds
-// up another turn while RunActor answers.
-func (e *mergeEffects) deliverOutbox(ctx context.Context, env protocol.OutboxEnvelope) protocol.AckVerdict {
-	if e.runNotifier == nil {
-		return protocol.AckRetryableError
+func (a *MergeActor) resumeIdleFlow(ctx context.Context, ctrl MergeCtrl) {
+	if len(ctrl.Queue) > 0 {
+		_, _ = a.TryDispatch(ctx, TryDispatchRequest{})
+		return
 	}
-	var notice mergetypes.MergeCandidateNotification
-	if len(env.Payload) == 0 {
-		return protocol.AckRetryableError
+	if len(ctrl.PendingAcks) > 0 {
+		_, _ = a.AckTerminal(ctx, AckTerminalRequest{})
+		return
 	}
-	if err := json.Unmarshal(env.Payload, &notice); err != nil {
-		return protocol.AckRetryableError
-	}
-	stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-	resp, err := e.runNotifier.OnMergeCandidateResult(stepCtx, notice)
-	cancel()
-	return mergetypes.ClassifyMergeAck(resp, err)
+	_ = a.flushOutbox(ctx, a.GetStateManager())
 }
 
-// reminderAdapter maps the generated runtime's reminder contract onto the legacy
-// MergeActor reminder boundary while keeping the configured intervals.
 type reminderAdapter struct {
 	deps  *mergeEffects
 	inner mergetypes.ReminderScheduler
@@ -621,32 +538,60 @@ func (r *reminderAdapter) RegisterReminder(ctx context.Context, actorType, actor
 }
 
 func (r *reminderAdapter) UnregisterReminder(ctx context.Context, actorType, actorID, reminderName string) error {
+	if r.deps == nil || r.deps.actor == nil || reminderName == DefaultAckRetryReminderName {
+		return r.inner.UnregisterSlotRetryReminder(ctx, actorType, actorID, reminderName)
+	}
+	a := r.deps.actor
+	a.turnMu.Lock()
+	defer a.turnMu.Unlock()
+	sm := a.GetStateManager()
+	if sm == nil {
+		return nil
+	}
+	env, err := a.rt.LoadEnvelope(ctx, sm)
+	if err != nil {
+		return err
+	}
+	if mergeReminderRequired(env.Control, env.Domain, len(env.Outbox) > 0, reminderName) {
+		return nil
+	}
 	return r.inner.UnregisterSlotRetryReminder(ctx, actorType, actorID, reminderName)
 }
 
 func (r *reminderAdapter) periods(reminderName string, dueTime, period time.Duration) (time.Duration, time.Duration) {
-	switch reminderName {
-	case DefaultClaimReleaseRetryReminderName:
-		return claimReleaseRetryInterval, claimReleaseRetryInterval
-	case DefaultSlotRetryReminderName:
-		if r.deps != nil && r.deps.slotRetryInterval > 0 {
-			return r.deps.slotRetryInterval, r.deps.slotRetryInterval
-		}
+	if reminderName == DefaultSlotRetryReminderName && r.deps != nil && r.deps.slotRetryInterval > 0 {
+		return r.deps.slotRetryInterval, r.deps.slotRetryInterval
 	}
 	return dueTime, period
 }
 
-// ---------------------------------------------------------------------------
-// shared helpers
-// ---------------------------------------------------------------------------
-
-func settledStatus(dom MergeDomain, ticketID string) mergetypes.TicketStatus {
-	for i := len(dom.History) - 1; i >= 0; i-- {
-		if dom.History[i].RequestID == ticketID {
-			return dom.History[i].Status
+func candidateTicketIDs(ctrl MergeCtrl, dom MergeDomain) []string {
+	seen := make(map[string]struct{}, len(ctrl.Queue)+len(dom.Tickets)+1)
+	out := make([]string, 0, len(ctrl.Queue)+len(dom.Tickets)+1)
+	add := func(id string) {
+		if !activeValue(id) {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	for _, id := range ctrl.Queue {
+		add(id)
+	}
+	add(ctrl.InFlight)
+	for id, runID := range ctrl.TicketRuns {
+		if activeValue(runID) {
+			add(id)
 		}
 	}
-	return ""
+	for id := range dom.Tickets {
+		add(id)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func findActiveOrTerminalTicket(dom MergeDomain, runID, mergeAddr string, mergeEpoch uint64, sourceAddr string, sourceEpoch uint64) (mergetypes.CandidateTicket, bool) {
@@ -693,32 +638,9 @@ func ticketKeyOf(t mergetypes.CandidateTicket) mergedomain.TicketKey {
 	}
 }
 
-func collectRequiredKeys(t mergetypes.CandidateTicket) []string {
-	seen := make(map[string]struct{}, len(t.RequiredEnvKeys)+2)
-	for _, k := range t.RequiredEnvKeys {
-		if trimmed := strings.TrimSpace(k); trimmed != "" {
-			seen[trimmed] = struct{}{}
-		}
-	}
-	if t.TokenRef != nil {
-		if trimmed := strings.TrimSpace(*t.TokenRef); trimmed != "" {
-			seen[trimmed] = struct{}{}
-		}
-	}
-	if t.SSHKeyRef != nil {
-		if trimmed := strings.TrimSpace(*t.SSHKeyRef); trimmed != "" {
-			seen[trimmed] = struct{}{}
-		}
-	}
-	if len(seen) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(seen))
-	for k := range seen {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
+func activeValue(value string) bool {
+	trimmed := strings.TrimSpace(value)
+	return trimmed != "" && trimmed != noneValue
 }
 
 func nonEmpty(a, b string) string {
@@ -762,59 +684,6 @@ func cloneCandidateTicket(t mergetypes.CandidateTicket) mergetypes.CandidateTick
 	return cp
 }
 
-// buildRunMergeCandidateRequest renders the worker dispatch payload of one claim.
-func buildRunMergeCandidateRequest(actorID string, t mergetypes.CandidateTicket, claim registryClaim, resolvedEnv map[string]string, secretKeys []string, presignedGetURLs map[string]string) daemon.RunMergeCandidateRequest {
-	return daemon.RunMergeCandidateRequest{
-		ProcessID:          claim.processID,
-		MergeActorID:       actorID,
-		RequestID:          t.RequestID,
-		LeaseID:            claim.leaseID,
-		LeaseKey:           claim.leaseKey,
-		RunID:              t.RunID,
-		MergeNodeAddr:      t.MergeNodeAddr,
-		Epoch:              t.MergeEpoch,
-		RepoURL:            t.RepoURL,
-		BasedSource:        t.BasedSource,
-		BaseSHA:            t.BaseSHA,
-		CandidateBranch:    t.CandidateBranch,
-		CandidateCommitSHA: t.CandidateCommitSHA,
-		Strategy:           string(git.NormalizeMergeStrategy(t.Strategy)),
-		Auth: git.AuthConfig{
-			TokenRef:  cloneStrPtr(t.TokenRef),
-			SSHKeyRef: cloneStrPtr(t.SSHKeyRef),
-		},
-		ResolvedEnv:      maps.Clone(resolvedEnv),
-		SecretKeys:       slices.Clone(secretKeys),
-		Sandbox:          t.Sandbox,
-		Gatekeepers:      cloneGatekeepers(t.Gatekeepers),
-		AllocatedDevices: slices.Clone(claim.allocatedDevices),
-		PlanBlobKey:      t.PlanBlobKey,
-		PlanSHA256:       t.PlanSHA256,
-		BundlePath:       t.BundlePath,
-		ImportsDir:       t.ImportsDir,
-		PresignedGetURLs: presignedGetURLs,
-	}
-}
-
-// presignedGetURLs mints a read URL for the plan artifact when the blob store
-// supports presigning. Errors are ignored so a non-presigning store never blocks
-// a dispatch.
-func (e *mergeEffects) presignedGetURLs(ctx context.Context, planBlobKey string) map[string]string {
-	presigner, ok := e.blobStore.(blob.Presigner)
-	if !ok || strings.TrimSpace(planBlobKey) == "" {
-		return nil
-	}
-	out, err := presigner.PresignGet(ctx, planBlobKey, blob.DefaultPresignTTL)
-	if err != nil || out.URL == "" {
-		return nil
-	}
-	return map[string]string{planBlobKey: out.URL}
-}
-
-// ---------------------------------------------------------------------------
-// Dapr production boundary implementations
-// ---------------------------------------------------------------------------
-
 type daprConfigResolver struct {
 	clientProvider func() daprclient.Client
 }
@@ -825,84 +694,6 @@ func (r *daprConfigResolver) ResolveForNode(ctx context.Context, req *config.Res
 		return nil, errors.New("merge: dapr client unavailable for ConfigActor")
 	}
 	return config.NewClientStub(c).ResolveForNode(ctx, req)
-}
-
-type daprSlotManager struct {
-	clientProvider func() daprclient.Client
-}
-
-func (m *daprSlotManager) ClaimSlot(ctx context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
-	c := m.clientProvider()
-	if c == nil {
-		return nil, errors.New("merge: dapr client unavailable for ProcessRegistryActor")
-	}
-	return registry.NewClientStub(c).ClaimSlot(ctx, req)
-}
-
-func (m *daprSlotManager) ReleaseSlot(ctx context.Context, req *registry.ReleaseSlotReq) (*registry.ReleaseSlotResp, error) {
-	c := m.clientProvider()
-	if c == nil {
-		return nil, errors.New("merge: dapr client unavailable for ProcessRegistryActor")
-	}
-	return registry.NewClientStub(c).ReleaseSlot(ctx, req)
-}
-
-func (m *daprSlotManager) ReportSuspect(ctx context.Context, req *registry.ReportSuspectReq) (*registry.ReportSuspectResp, error) {
-	c := m.clientProvider()
-	if c == nil {
-		return nil, errors.New("merge: dapr client unavailable for ProcessRegistryActor")
-	}
-	return registry.NewClientStub(c).ReportSuspect(ctx, req)
-}
-
-type daprMergeWorkerDispatcher struct {
-	clientProvider func() daprclient.Client
-}
-
-func (d *daprMergeWorkerDispatcher) RunMergeCandidate(ctx context.Context, appID string, req daemon.RunMergeCandidateRequest) (daemon.RunMergeCandidateResponse, error) {
-	c := d.clientProvider()
-	if c == nil {
-		return daemon.RunMergeCandidateResponse{}, errors.New("merge: dapr client unavailable for Worker run_merge_candidate")
-	}
-	payload, err := json.Marshal(req)
-	if err != nil {
-		return daemon.RunMergeCandidateResponse{}, err
-	}
-	raw, err := c.InvokeMethodWithContent(ctx, appID, "run_merge_candidate", "POST", &daprclient.DataContent{
-		ContentType: "application/json",
-		Data:        payload,
-	})
-	if err != nil {
-		return daemon.RunMergeCandidateResponse{}, err
-	}
-	var resp daemon.RunMergeCandidateResponse
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return daemon.RunMergeCandidateResponse{}, fmt.Errorf("decode run_merge_candidate response: %w", err)
-	}
-	return resp, nil
-}
-
-func (d *daprMergeWorkerDispatcher) AbortMergeCandidate(ctx context.Context, appID string, req daemon.AbortMergeRequest) (daemon.AbortMergeResponse, error) {
-	c := d.clientProvider()
-	if c == nil {
-		return daemon.AbortMergeResponse{}, errors.New("merge: dapr client unavailable for Worker abort_merge")
-	}
-	payload, err := json.Marshal(req)
-	if err != nil {
-		return daemon.AbortMergeResponse{}, err
-	}
-	raw, err := c.InvokeMethodWithContent(ctx, appID, "abort_merge", "POST", &daprclient.DataContent{
-		ContentType: "application/json",
-		Data:        payload,
-	})
-	if err != nil {
-		return daemon.AbortMergeResponse{}, err
-	}
-	var resp daemon.AbortMergeResponse
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return daemon.AbortMergeResponse{}, fmt.Errorf("decode abort_merge response: %w", err)
-	}
-	return resp, nil
 }
 
 type daprRunMergeNotifier struct {
@@ -989,7 +780,6 @@ type ClientStub struct {
 	EnqueueCandidate      func(context.Context, *mergetypes.EnqueueCandidateReq) (*mergetypes.EnqueueCandidateResp, error)
 	ReportCandidateResult func(context.Context, *daemon.MergeOutcomeReport) (*mergetypes.ReportCandidateResultResp, error)
 	CancelByRun           func(context.Context, *mergetypes.CancelByRunReq) (*mergetypes.CancelByRunResp, error)
-	OnWorkerDead          func(context.Context, *registry.WorkerDeadNotification) (*mergetypes.OnWorkerDeadResp, error)
 	GetState              func(context.Context, *mergetypes.GetMergeStateReq) (*mergetypes.GetMergeStateResp, error)
 	Recover               func(context.Context, *mergetypes.RecoverReq) (*mergetypes.RecoverResp, error)
 }
@@ -1027,9 +817,4 @@ func ActorIDForTarget(repoURL, effectiveTargetBranch string) (string, error) {
 // TargetBranchForNode resolves the managed target branch of a merge node.
 func TargetBranchForNode(runID, mergeNodeCanonicalAddr string) (string, error) {
 	return mergetypes.EffectiveTargetBranch(runID, mergeNodeCanonicalAddr)
-}
-
-// ClaimKey exposes the deterministic registry claim key of one merge attempt.
-func ClaimKey(actorID, ticketID string, attempt uint64) string {
-	return mergedomain.ClaimKey(actorID, ticketID, attempt)
 }

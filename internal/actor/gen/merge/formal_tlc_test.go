@@ -59,16 +59,25 @@ func TestFormal_MergeModelsAreGeneratedFromSpecs(t *testing.T) {
 }
 
 // TestFormal_MergePassesSafetyAndLiveness runs the real containerised TLC over
-// Merge.tla: every safety invariant must hold and the three progress properties
-// must not be violated.
+// Merge.tla: every safety invariant must hold and the task-backed progress
+// properties must not be violated.
 func TestFormal_MergePassesSafetyAndLiveness(t *testing.T) {
 	root, ok := requireMergeFormalRuntime(t)
 	if !ok {
 		return
 	}
 	model := renderMergeModel(t)
-	if !strings.Contains(string(model.cfg), "Live_SweepReleasesProgress") {
-		t.Fatalf("Merge.cfg no longer checks the release-sweep liveness property:\n%s", model.cfg)
+	for _, property := range []string{
+		"Live_TryDispatchProgress",
+		"Live_SubmitTaskProgress",
+		"Live_TrackTaskProgress",
+		"Live_AdoptTerminalProgress",
+		"Live_AckTerminalProgress",
+		"Live_CancelInFlightTaskProgress",
+	} {
+		if !strings.Contains(string(model.cfg), property) {
+			t.Fatalf("Merge.cfg no longer checks the %s liveness property:\n%s", property, model.cfg)
+		}
 	}
 	result := verifyMergeModel(t, root, "Merge", model)
 	combined := result.Stdout + result.Stderr

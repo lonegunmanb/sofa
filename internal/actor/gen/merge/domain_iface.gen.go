@@ -4,26 +4,23 @@ package merge
 
 // MergeCtrl is the generated control state persisted for MergeActor.
 type MergeCtrl struct {
-	Queue           []string          `tla:"kind=Seq, elem=Tickets, desc=Pending FIFO dispatch queue" json:"queue,omitempty"`
-	TicketClaims    map[string]string `tla:"kind=Map, elem=Tickets, values={none,c1,c2}, desc=Deterministic claim key per queued or in-flight ticket" json:"ticket_claims,omitempty"`
-	TicketRuns      map[string]string `tla:"kind=Map, elem=Tickets, values={none,r1}, desc=Owning run per ticket" json:"ticket_runs,omitempty"`
-	DispatchPhase   string            `tla:"kind=Scalar, values={IDLE,CLAIMED,RUNNING}, desc=Two-stage single-cut dispatch phase" json:"dispatch_phase,omitempty"`
-	InFlight        string            `tla:"kind=Scalar, values={none,t1,t2}, desc=Ticket currently claimed or running" json:"in_flight,omitempty"`
-	InFlightClaim   string            `tla:"kind=Scalar, values={none,c1,c2}, desc=Claim key leased by InFlight" json:"in_flight_claim,omitempty"`
-	LatestEpoch     uint64            `tla:"kind=Scalar, desc=Monotonic target merge epoch" json:"latest_epoch,omitempty"`
-	PendingReleases []string          `tla:"kind=Set, elem=Tickets, desc=Ticket acquisitions awaiting a compensated ReleaseSlot" json:"pending_releases,omitempty"`
+	Queue         []string          `tla:"kind=Seq, elem=Tickets, desc=Pending FIFO dispatch queue" json:"queue,omitempty"`
+	TicketRuns    map[string]string `tla:"kind=Map, elem=Tickets, values={none,r1}, desc=Owning run per ticket" json:"ticket_runs,omitempty"`
+	DispatchPhase string            `tla:"kind=Scalar, values={IDLE,SUBMITTING,RUNNING,ADOPTING,CANCELING}, desc=Task-backed single-flight dispatch phase" json:"dispatch_phase,omitempty"`
+	CancelPending bool              `tla:"kind=Scalar, desc=Durable intent to invoke nib CancelTask for the in-flight ticket" json:"cancel_pending,omitempty"`
+	InFlight      string            `tla:"kind=Scalar, values={none,t1,t2}, desc=Ticket currently tracked by nib" json:"in_flight,omitempty"`
+	PendingAcks   []string          `tla:"kind=Set, elem=Tickets, desc=Adopted terminal receipts awaiting AckTaskTerminal" json:"pending_acks,omitempty"`
+	LatestEpoch   uint64            `tla:"kind=Scalar, desc=Monotonic target merge epoch" json:"latest_epoch,omitempty"`
 }
 
 // defaultMergeCtrl returns the seeded control state of a fresh actor.
 func defaultMergeCtrl() MergeCtrl {
 	out := MergeCtrl{}
 	out.Queue = make([]string, 0)
-	out.TicketClaims = make(map[string]string)
 	out.TicketRuns = make(map[string]string)
 	out.DispatchPhase = "IDLE"
 	out.InFlight = "none"
-	out.InFlightClaim = "none"
-	out.PendingReleases = make([]string, 0)
+	out.PendingAcks = make([]string, 0)
 	return out
 }
 
@@ -35,56 +32,61 @@ const (
 	MergeEnqueueRejected MergeEnqueueOutcome = "rejected"
 )
 
-// MergeClaimOutcome is the generated spec-local outcome enum.
-type MergeClaimOutcome string
+// MergeSubmitOutcome is the generated spec-local outcome enum.
+type MergeSubmitOutcome string
 
 const (
-	MergeClaimGranted   MergeClaimOutcome = "granted"
-	MergeClaimSaturated MergeClaimOutcome = "saturated"
-	MergeClaimPrepFault MergeClaimOutcome = "prep_fault"
+	MergeSubmitAccepted  MergeSubmitOutcome = "accepted"
+	MergeSubmitDuplicate MergeSubmitOutcome = "duplicate"
+	MergeSubmitRetry     MergeSubmitOutcome = "retry"
+	MergeSubmitRejected  MergeSubmitOutcome = "rejected"
 )
 
-// MergeLaunchOutcome is the generated spec-local outcome enum.
-type MergeLaunchOutcome string
+// MergePollOutcome is the generated spec-local outcome enum.
+type MergePollOutcome string
 
 const (
-	MergeLaunchAccepted     MergeLaunchOutcome = "accepted"
-	MergeLaunchRejected     MergeLaunchOutcome = "rejected"
-	MergeLaunchNoDispatcher MergeLaunchOutcome = "no_dispatcher"
+	MergePollPending  MergePollOutcome = "pending"
+	MergePollTerminal MergePollOutcome = "terminal"
+	MergePollMissing  MergePollOutcome = "missing"
+	MergePollUnknown  MergePollOutcome = "unknown"
+	MergePollRetry    MergePollOutcome = "retry"
 )
 
-// MergeReleaseOutcome is the generated spec-local outcome enum.
-type MergeReleaseOutcome string
+// MergeAdoptOutcome is the generated spec-local outcome enum.
+type MergeAdoptOutcome string
 
 const (
-	MergeReleaseFreed    MergeReleaseOutcome = "freed"
-	MergeReleaseEmpty    MergeReleaseOutcome = "already_empty"
-	MergeReleaseRetained MergeReleaseOutcome = "retained"
+	MergeAdoptCompleted MergeAdoptOutcome = "completed"
+	MergeAdoptCancelled MergeAdoptOutcome = "cancelled"
+	MergeAdoptRetry     MergeAdoptOutcome = "retry"
 )
 
-// MergeReportOutcome is the generated spec-local outcome enum.
-type MergeReportOutcome string
+// MergeAckOutcome is the generated spec-local outcome enum.
+type MergeAckOutcome string
 
 const (
-	MergeReportSettled MergeReportOutcome = "settled"
-	MergeReportStale   MergeReportOutcome = "stale"
+	MergeAckAccepted MergeAckOutcome = "accepted"
+	MergeAckRetry    MergeAckOutcome = "retry"
+	MergeAckAbsent   MergeAckOutcome = "absent"
 )
 
-// MergeCancelOutcome is the generated spec-local outcome enum.
-type MergeCancelOutcome string
+// MergeCancelTaskOutcome is the generated spec-local outcome enum.
+type MergeCancelTaskOutcome string
 
 const (
-	MergeCancelQueued   MergeCancelOutcome = "queued"
-	MergeCancelInFlight MergeCancelOutcome = "in_flight"
-	MergeCancelAbsent   MergeCancelOutcome = "absent"
+	MergeCancelTaskRequested MergeCancelTaskOutcome = "requested"
+	MergeCancelTaskUnknown   MergeCancelTaskOutcome = "unknown"
+	MergeCancelTaskRetry     MergeCancelTaskOutcome = "retry"
+	MergeCancelTaskMissing   MergeCancelTaskOutcome = "missing"
 )
 
-// MergeWorkerDeadOutcome is the generated spec-local outcome enum.
-type MergeWorkerDeadOutcome string
+// MergeCancelIntentOutcome is the generated spec-local outcome enum.
+type MergeCancelIntentOutcome string
 
 const (
-	MergeWorkerDeadRequeued MergeWorkerDeadOutcome = "requeued"
-	MergeWorkerDeadIgnored  MergeWorkerDeadOutcome = "ignored"
+	MergeCancelIntentRecorded MergeCancelIntentOutcome = "recorded"
+	MergeCancelIntentRejected MergeCancelIntentOutcome = "rejected"
 )
 
 // MergeDomainLogic is the production decision boundary MergeActor calls at a
@@ -96,14 +98,26 @@ const (
 type MergeDomainLogic interface {
 	IsActorDomainLogic()
 	ClassifyEnqueue(ctrl MergeCtrl, dom MergeDomain, req AdmitTicketRequest) (MergeDomain, MergeEnqueueOutcome, *AdmitTicketAck, error)
-	BeginClaim(ctrl MergeCtrl, dom MergeDomain, req TryDispatchRequest) (MergeDomain, *TryDispatchAck, error)
-	PrepFault(ctrl MergeCtrl, dom MergeDomain, req TryDispatchRequest) (MergeDomain, *TryDispatchAck, error)
-	CommitClaimed(ctrl MergeCtrl, dom MergeDomain, req TryDispatchRequest) (MergeDomain, *TryDispatchAck, error)
-	RequeueAfterLaunchReject(ctrl MergeCtrl, dom MergeDomain, req LaunchClaimedRequest) (MergeDomain, *LaunchClaimedAck, error)
-	FailDispatcherUnavailable(ctrl MergeCtrl, dom MergeDomain, req LaunchClaimedRequest) (MergeDomain, *LaunchClaimedAck, error)
-	ClassifyReport(ctrl MergeCtrl, dom MergeDomain, req ReportOutcomeRequest) (MergeDomain, MergeReportOutcome, *ReportOutcomeAck, error)
-	ClassifyCancel(ctrl MergeCtrl, dom MergeDomain, req CancelTicketRequest) (MergeDomain, MergeCancelOutcome, *CancelTicketAck, error)
-	ClassifyWorkerDead(ctrl MergeCtrl, dom MergeDomain, req WorkerDeadTicketRequest) (MergeDomain, MergeWorkerDeadOutcome, *WorkerDeadTicketAck, error)
+	BeginSubmit(ctrl MergeCtrl, dom MergeDomain, req TryDispatchRequest) (MergeDomain, *TryDispatchAck, error)
+	SubmitAccepted(ctrl MergeCtrl, dom MergeDomain, req SubmitTaskRequest) (MergeDomain, *SubmitTaskAck, error)
+	SubmitRetry(ctrl MergeCtrl, dom MergeDomain, req SubmitTaskRequest) (MergeDomain, *SubmitTaskAck, error)
+	SubmitRejected(ctrl MergeCtrl, dom MergeDomain, req SubmitTaskRequest) (MergeDomain, *SubmitTaskAck, error)
+	TaskPending(ctrl MergeCtrl, dom MergeDomain, req TrackTaskRequest) (MergeDomain, *TrackTaskAck, error)
+	TaskTerminal(ctrl MergeCtrl, dom MergeDomain, req TrackTaskRequest) (MergeDomain, *TrackTaskAck, error)
+	TaskMissing(ctrl MergeCtrl, dom MergeDomain, req TrackTaskRequest) (MergeDomain, *TrackTaskAck, error)
+	TaskRetry(ctrl MergeCtrl, dom MergeDomain, req TrackTaskRequest) (MergeDomain, *TrackTaskAck, error)
+	AdoptCompleted(ctrl MergeCtrl, dom MergeDomain, req AdoptTerminalRequest) (MergeDomain, *AdoptTerminalAck, error)
+	AdoptCancelled(ctrl MergeCtrl, dom MergeDomain, req AdoptTerminalRequest) (MergeDomain, *AdoptTerminalAck, error)
+	AdoptRetry(ctrl MergeCtrl, dom MergeDomain, req AdoptTerminalRequest) (MergeDomain, *AdoptTerminalAck, error)
+	AckAccepted(ctrl MergeCtrl, dom MergeDomain, req AckTerminalRequest) (MergeDomain, *AckTerminalAck, error)
+	AckRetry(ctrl MergeCtrl, dom MergeDomain, req AckTerminalRequest) (MergeDomain, *AckTerminalAck, error)
+	AckAbsent(ctrl MergeCtrl, dom MergeDomain, req AckTerminalRequest) (MergeDomain, *AckTerminalAck, error)
+	CancelledPending(ctrl MergeCtrl, dom MergeDomain, req CancelTicketRequest) (MergeDomain, *CancelTicketAck, error)
+	CancelIntent(ctrl MergeCtrl, dom MergeDomain, req CancelTicketRequest) (MergeDomain, MergeCancelIntentOutcome, *CancelTicketAck, error)
+	CancelRequested(ctrl MergeCtrl, dom MergeDomain, req CancelTicketRequest) (MergeDomain, *CancelTicketAck, error)
+	CancelRetry(ctrl MergeCtrl, dom MergeDomain, req CancelTicketRequest) (MergeDomain, *CancelTicketAck, error)
+	CancelMissing(ctrl MergeCtrl, dom MergeDomain, req CancelTicketRequest) (MergeDomain, *CancelTicketAck, error)
+	TaskCancelMissing(ctrl MergeCtrl, dom MergeDomain, req TrackTaskRequest) (MergeDomain, *TrackTaskAck, error)
 	QueryProjectState(ctrl MergeCtrl, dom MergeDomain, req GetStateRequest) (GetStateResponse, error)
 }
 
@@ -111,8 +125,9 @@ type MergeDomainLogic interface {
 // calls it only after releasing its turn lock, at a single-stack-frame cut point.
 type MergeEffects interface {
 	IsActorEffects()
-	ClaimSlot(p0 string) (MergeClaimOutcome, error)
-	ReleaseClaim(p0 string) (MergeReleaseOutcome, error)
-	ReportSuspect(p0 string) (SuspectOutcome, error)
-	LaunchWorker(p0 string, p1 string) (MergeLaunchOutcome, error)
+	SubmitTask(p0 string) (MergeSubmitOutcome, error)
+	TrackTask(p0 string) (MergePollOutcome, error)
+	AdoptTerminal(p0 string) (MergeAdoptOutcome, error)
+	AckTaskTerminal(p0 string) (MergeAckOutcome, error)
+	CancelTask(p0 string) (MergeCancelTaskOutcome, error)
 }

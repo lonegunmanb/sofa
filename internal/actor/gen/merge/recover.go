@@ -9,20 +9,16 @@ import (
 	"strings"
 	"time"
 
-	mergedomain "github.com/lonegunmanb/sofa/internal/actor/gen/merge/domain"
+	gendomain "github.com/lonegunmanb/sofa/internal/actor/gen/merge/domain"
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
+	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
-// Recover reconciles a cold actor snapshot with its rich domain state. It is the
-// startup self-heal of Issue #57: a process may die after the domain settled a
-// ticket but before the control projection, the release obligation or the
-// acknowledgement outbox caught up, and no reminder, enqueue or worker report
-// will ever arrive again.
-//
-// The turn is idempotent. Every repair is derived from durable domain/history
-// state, so calling Recover twice never duplicates an acknowledgement.
+// Recover reconciles a cold actor snapshot with its rich, task-backed domain
+// state. All repairs are derived from durable domain/history state, so calling
+// Recover twice never duplicates a notice or an acknowledgement.
 func (a *MergeActor) Recover(ctx context.Context, _ *mergetypes.RecoverReq) (*mergetypes.RecoverResp, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -37,7 +33,7 @@ func (a *MergeActor) Recover(ctx context.Context, _ *mergetypes.RecoverReq) (*me
 		a.turnMu.Unlock()
 		return nil, err
 	}
-	ctrl, dom, outbox, nextSeq, resp, changed := a.repairRecoveredEnvelope(env)
+	ctrl, dom, outbox, nextSeq, resp, changed := a.repairTaskEnvelope(env)
 	if changed {
 		if err := a.saveEnvelope(ctx, a.GetStateManager(), ctrl, dom, outbox, nextSeq); err != nil {
 			a.turnMu.Unlock()
@@ -46,238 +42,298 @@ func (a *MergeActor) Recover(ctx context.Context, _ *mergetypes.RecoverReq) (*me
 	}
 	a.turnMu.Unlock()
 
-	// A torn settlement parks the old claim in PendingReleases. The generated
-	// sweep owns the registry release, its durable retry reminder and the final
-	// outbox flush, so recovery reuses it instead of duplicating that logic.
-	swept := len(ctrl.PendingReleases) > 0
-	if swept {
-		if _, sweepErr := a.SweepReleases(ctx, SweepReleasesRequest{}); sweepErr != nil {
-			return resp, sweepErr
-		}
-	}
-
-	finalCtrl, finalDom, err := a.snapshot(ctx)
+	finalCtrl, _, err := a.snapshot(ctx)
 	if err != nil {
 		return resp, err
 	}
-
-	if len(finalCtrl.PendingReleases) > 0 {
-		_ = a.armReminder(ctx, DefaultClaimReleaseRetryReminderName, claimReleaseRetryInterval)
+	if err := a.recoverTaskObligations(ctx, deps, finalCtrl); err != nil {
+		return resp, err
 	}
-	switch {
-	case finalCtrl.DispatchPhase == "CLAIMED" && finalCtrl.InFlight != "" && finalCtrl.InFlight != noneValue:
-		_ = a.armReminder(ctx, deps.slotReminderName, deps.slotRetryInterval)
-		a.publishWake(ctx, "LaunchClaimed", "cold_recover")
-	case finalCtrl.InFlight != "" && finalCtrl.InFlight != noneValue:
-		_ = a.armReminder(ctx, deps.slotReminderName, deps.slotRetryInterval)
-	case len(finalCtrl.Queue) > 0 || finalDom.PendingCount() > 0:
-		_ = a.armReminder(ctx, deps.slotReminderName, deps.slotRetryInterval)
-		a.publishWake(ctx, "TryDispatch", "cold_recover")
-	}
-
-	if !swept {
-		if err := a.flushOutbox(ctx, a.GetStateManager()); err != nil {
-			return resp, err
-		}
+	if err := a.flushOutbox(ctx, a.GetStateManager()); err != nil {
+		return resp, err
 	}
 	return resp, nil
 }
 
-// repairRecoveredEnvelope rebuilds the control projection from the domain and
-// restores only the obligations the torn snapshot can still prove are owed.
-func (a *MergeActor) repairRecoveredEnvelope(
+func (a *MergeActor) recoverTaskObligations(ctx context.Context, deps *mergeEffects, ctrl MergeCtrl) error {
+	for range len(ctrl.PendingAcks) + 1 {
+		if len(ctrl.PendingAcks) == 0 {
+			break
+		}
+		before := len(ctrl.PendingAcks)
+		_, _ = a.AckTerminal(ctx, AckTerminalRequest{})
+		var err error
+		ctrl, _, err = a.snapshot(ctx)
+		if err != nil {
+			return err
+		}
+		if len(ctrl.PendingAcks) >= before {
+			break
+		}
+	}
+	interval := intervalOrDefault(deps.retryInterval())
+	if len(ctrl.PendingAcks) > 0 {
+		if err := a.armReminder(ctx, TaskAckRetryReminderName, interval); err != nil {
+			return err
+		}
+	}
+	if activeValue(ctrl.InFlight) {
+		a.resumeTaskFlow(ctx)
+		var err error
+		ctrl, _, err = a.snapshot(ctx)
+		if err != nil {
+			return err
+		}
+		if activeValue(ctrl.InFlight) {
+			if err := a.armReminder(ctx, phaseReminder(ctrl.DispatchPhase), interval); err != nil {
+				return err
+			}
+		}
+		return a.reconcileQueueReminder(ctx, ctrl, interval)
+	}
+	if len(ctrl.Queue) > 0 {
+		_, _ = a.TryDispatch(ctx, TryDispatchRequest{})
+		var err error
+		ctrl, _, err = a.snapshot(ctx)
+		if err != nil {
+			return err
+		}
+		if len(ctrl.Queue) == 0 {
+			return nil
+		}
+		if err := a.armReminder(ctx, DefaultSlotRetryReminderName, interval); err != nil {
+			return err
+		}
+		return nil
+	}
+	return a.cancelReminder(ctx, DefaultSlotRetryReminderName)
+}
+
+func (a *MergeActor) reconcileQueueReminder(ctx context.Context, ctrl MergeCtrl, interval time.Duration) error {
+	if len(ctrl.Queue) > 0 {
+		return a.armReminder(ctx, DefaultSlotRetryReminderName, interval)
+	}
+	return a.cancelReminder(ctx, DefaultSlotRetryReminderName)
+}
+
+// ReportCandidateResult is a pre-task compatibility shim. Terminal merge
+// outcomes now come exclusively from nib task receipts, so a legacy worker
+// report can never mutate task-backed state; it only reports whether the ticket
+// already reached a terminal history row.
+func (a *MergeActor) ReportCandidateResult(
+	ctx context.Context,
+	report *daemon.MergeOutcomeReport,
+) (*mergetypes.ReportCandidateResultResp, error) {
+	if report == nil || strings.TrimSpace(report.RequestID) == "" {
+		return &mergetypes.ReportCandidateResultResp{Accepted: false, IgnoredStale: true}, nil
+	}
+	_, dom, err := a.snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := len(dom.History) - 1; i >= 0; i-- {
+		history := dom.History[i]
+		if history.RequestID != report.RequestID {
+			continue
+		}
+		return &mergetypes.ReportCandidateResultResp{
+			Accepted:        true,
+			Status:          history.Status,
+			LatestTargetSHA: history.LatestTargetSHA,
+		}, nil
+	}
+	if ticket, ok := dom.Ticket(report.RequestID); ok {
+		return &mergetypes.ReportCandidateResultResp{
+			Accepted:     false,
+			IgnoredStale: true,
+			Status:       ticket.Candidate.Status,
+		}, nil
+	}
+	return &mergetypes.ReportCandidateResultResp{Accepted: false, IgnoredStale: true}, nil
+}
+
+func (e *mergeEffects) retryInterval() time.Duration {
+	if e.slotRetryInterval > 0 {
+		return e.slotRetryInterval
+	}
+	return DefaultSlotRetryInterval
+}
+
+func intervalOrDefault(interval time.Duration) time.Duration {
+	if interval > 0 {
+		return interval
+	}
+	return DefaultSlotRetryInterval
+}
+
+func phaseReminder(phase string) string {
+	switch phase {
+	case "SUBMITTING":
+		return SubmitRetryReminderName
+	case "ADOPTING":
+		return AdoptRetryReminderName
+	case "CANCELING":
+		return CancelRetryReminderName
+	default:
+		return PollReminderName
+	}
+}
+
+func (a *MergeActor) repairTaskEnvelope(
 	env actorrt.PersistedEnvelope[MergeCtrl, MergeDomain],
 ) (MergeCtrl, MergeDomain, []protocol.OutboxEnvelope, uint64, *mergetypes.RecoverResp, bool) {
 	oldCtrl := env.Control
-	dom := normalizeRecoveredDomain(env.Domain)
+	if oldCtrl.DispatchPhase == "" {
+		oldCtrl = defaultMergeCtrl()
+	}
+	dom := normalizeDomainMaps(env.Domain)
 	outbox := slices.Clone(env.Outbox)
 	nextSeq := env.NextOutboxSeq
 	resp := &mergetypes.RecoverResp{}
 
-	torn := tornTickets(oldCtrl, dom)
-	pending := pendingReleases(oldCtrl, dom, torn)
-	newCtrl := rebuildRecoveredCtrl(a.effectiveActorID(), oldCtrl, dom, pending)
-	resp.ReleasedClaims = len(pending)
+	newCtrl := rebuildTaskCtrl(oldCtrl, dom)
 	resp.RequeuedTickets = len(newCtrl.Queue)
-	changed := !mergeCtrlEqual(oldCtrl, newCtrl)
+	changed := !taskCtrlEqual(oldCtrl, newCtrl)
 
-	dom, outbox, nextSeq, restored, noticesChanged := restoreTornNotices(a, dom, outbox, nextSeq, torn, oldCtrl)
+	dom, outbox, nextSeq, restored, noticesChanged := restoreTerminalNotices(a, dom, outbox, nextSeq, oldCtrl)
 	resp.RestoredNotices += restored
 	changed = changed || noticesChanged
 	resp.Repaired = changed
 	return newCtrl, dom, outbox, nextSeq, resp, changed
 }
 
-func normalizeRecoveredDomain(dom MergeDomain) MergeDomain {
-	if dom.Tickets == nil {
-		// An empty ticket map is omitted by the JSON encoding, so a nil map is
-		// normal after a restart. Preserve History/Notices: they are the durable
-		// evidence a cold recovery repairs from.
-		dom.Tickets = make(map[string]mergedomain.Ticket)
+func rebuildTaskCtrl(oldCtrl MergeCtrl, dom MergeDomain) MergeCtrl {
+	newCtrl := MergeCtrl{
+		Queue:       append([]string(nil), dom.Queue...),
+		TicketRuns:  make(map[string]string, len(dom.Tickets)+1),
+		InFlight:    noneValue,
+		PendingAcks: dom.PendingAckTicketIDs(),
+		LatestEpoch: dom.LatestEpoch(oldCtrl.LatestEpoch),
 	}
-	return dom
-}
-
-func tornTickets(oldCtrl MergeCtrl, dom MergeDomain) map[string]bool {
-	// Torn tickets are the ones the control projection still marks active while
-	// the domain no longer tracks them. Terminal history rows alone are not
-	// enough: a settled ticket whose acknowledgement was already acknowledged is
-	// still in History, and must never be notified twice.
-	torn := make(map[string]bool)
-	if id := strings.TrimSpace(oldCtrl.InFlight); id != "" && id != noneValue {
-		if _, ok := dom.Ticket(id); !ok {
-			torn[id] = true
+	for _, id := range newCtrl.Queue {
+		if ticket, ok := dom.Ticket(id); ok {
+			newCtrl.TicketRuns[id] = ticket.Candidate.RunID
 		}
 	}
-	for id, key := range oldCtrl.TicketClaims {
-		if _, ok := dom.Ticket(id); !ok && activeValue(key) {
-			torn[id] = true
-		}
-	}
-	for id, runID := range oldCtrl.TicketRuns {
-		if _, ok := dom.Ticket(id); !ok && activeValue(runID) {
-			torn[id] = true
-		}
-	}
-	for _, id := range oldCtrl.Queue {
-		if _, ok := dom.Ticket(id); !ok && strings.TrimSpace(id) != "" {
-			torn[id] = true
-		}
-	}
-	return torn
-}
-
-func pendingReleases(oldCtrl MergeCtrl, dom MergeDomain, torn map[string]bool) []string {
-	pending := make([]string, 0, len(oldCtrl.PendingReleases)+len(torn))
-	seenPending := make(map[string]bool, cap(pending))
-	addPending := func(ticketID string) {
-		ticketID = strings.TrimSpace(ticketID)
-		if ticketID == "" || ticketID == noneValue || seenPending[ticketID] {
-			return
-		}
-		// PendingReleases names durable ticket ids: a live ticket that was
-		// requeued after a launch rejection still owes the release of its
-		// previous grant, so recovery must keep the obligation until the sweep
-		// confirms it. Dropping entries for live tickets here would leak the
-		// lease on every cold restart between rejection and compensation.
-		seenPending[ticketID] = true
-		pending = append(pending, ticketID)
-	}
-	for _, ticketID := range oldCtrl.PendingReleases {
-		addPending(ticketID)
-	}
-	for id := range torn {
-		addPending(id)
-	}
-	slices.Sort(pending)
-	return pending
-}
-
-func rebuildRecoveredCtrl(actorID string, oldCtrl MergeCtrl, dom MergeDomain, pending []string) MergeCtrl {
-	newCtrl := cloneMergeCtrl(oldCtrl)
-	newCtrl.Queue = make([]string, 0, len(dom.Queue))
-	newCtrl.TicketClaims = make(map[string]string, len(dom.Tickets)+1)
-	newCtrl.TicketRuns = make(map[string]string, len(dom.Tickets)+1)
-	for _, id := range dom.Queue {
-		ticket, ok := dom.Ticket(id)
-		if !ok {
-			continue
-		}
-		newCtrl.Queue = append(newCtrl.Queue, id)
-		newCtrl.TicketClaims[id] = recoveredClaimKey(actorID, id, ticket, oldCtrl)
-		newCtrl.TicketRuns[id] = ticket.Candidate.RunID
-	}
-	newCtrl.InFlight = noneValue
-	newCtrl.InFlightClaim = noneValue
-	newCtrl.DispatchPhase = "IDLE"
-	if id := strings.TrimSpace(dom.InFlight); id != "" {
+	if id := strings.TrimSpace(dom.InFlight); activeValue(id) {
 		if ticket, ok := dom.Ticket(id); ok {
 			newCtrl.InFlight = id
-			newCtrl.InFlightClaim = recoveredClaimKey(actorID, id, ticket, oldCtrl)
-			newCtrl.TicketClaims[id] = newCtrl.InFlightClaim
 			newCtrl.TicketRuns[id] = ticket.Candidate.RunID
-			switch {
-			case oldCtrl.InFlight == id && oldCtrl.DispatchPhase == "CLAIMED" &&
-				(oldCtrl.InFlightClaim == "" || oldCtrl.InFlightClaim == noneValue || oldCtrl.InFlightClaim == newCtrl.InFlightClaim):
-				newCtrl.DispatchPhase = "CLAIMED"
-			case oldCtrl.InFlight == id && oldCtrl.DispatchPhase == "RUNNING":
-				newCtrl.DispatchPhase = "RUNNING"
-			default:
-				// The domain promoted the ticket, so the launch cut is still owed.
-				newCtrl.DispatchPhase = "CLAIMED"
-			}
+			newCtrl.CancelPending = ticket.CancelPending
 		}
 	}
-	newCtrl.PendingReleases = pending
-	if dom.LatestTargetEpoch > newCtrl.LatestEpoch {
-		newCtrl.LatestEpoch = dom.LatestTargetEpoch
-	}
+	newCtrl.DispatchPhase = dispatchPhaseOf(dom, newCtrl.InFlight)
 	return newCtrl
 }
 
-func restoreTornNotices(
+func dispatchPhaseOf(dom MergeDomain, inFlight string) string {
+	if !activeValue(inFlight) {
+		return "IDLE"
+	}
+	ticket, ok := dom.Ticket(inFlight)
+	if !ok {
+		return "IDLE"
+	}
+	switch {
+	case ticket.CancelPending || ticket.CancelRequested || ticket.SubmissionState == gendomain.SubmissionCancelled:
+		return "CANCELING"
+	case ticket.SubmissionState == gendomain.SubmissionAdopted:
+		return "ADOPTING"
+	case ticket.SubmissionState == gendomain.SubmissionSubmitted:
+		return "RUNNING"
+	case ticket.SubmissionState == gendomain.SubmissionSubmitting:
+		return "SUBMITTING"
+	case ticket.TaskStatus.IsTerminal():
+		return "ADOPTING"
+	default:
+		return "SUBMITTING"
+	}
+}
+
+func restoreTerminalNotices(
 	a *MergeActor,
 	dom MergeDomain,
 	outbox []protocol.OutboxEnvelope,
 	nextSeq uint64,
-	torn map[string]bool,
 	oldCtrl MergeCtrl,
 ) (MergeDomain, []protocol.OutboxEnvelope, uint64, int, bool) {
 	restored := 0
 	changed := false
-	for id := range torn {
-		history, ok := latestHistory(dom, id)
-		if !ok || history.Status == mergetypes.TicketStatusCancelled {
+	for _, ticketID := range tornTaskTickets(oldCtrl, dom) {
+		history, ok := latestTaskHistory(dom, ticketID)
+		if !ok {
 			continue
 		}
-		if ensured, noticeChanged := dom.EnsureNotice(id); noticeChanged {
+		if history.Status != mergetypes.TicketStatusCompleted &&
+			history.Status != mergetypes.TicketStatusReworkRequired &&
+			history.Status != mergetypes.TicketStatusFailed {
+			continue
+		}
+		restoredHere := false
+		if ensured, noticeChanged := dom.EnsureNotice(history.RequestID); noticeChanged {
 			dom = ensured
-			restored++
+			restoredHere = true
 			changed = true
 		}
-		if hasNoticeOutbox(outbox, id) {
-			continue
+		if !hasNoticeOutbox(outbox, history.RequestID) {
+			nextSeq++
+			outbox = append(outbox, protocol.OutboxEnvelope{
+				MessageID:       fmt.Sprintf("%s|%s|%d", a.Type(), a.ID(), nextSeq),
+				Boundary:        protocol.BoundaryMergeToRun,
+				SenderActorType: a.Type(),
+				SenderActorID:   a.ID(),
+				TargetActorType: "RunActor",
+				TargetActorID:   nonEmpty(history.RunID, oldCtrl.TicketRuns[history.RequestID]),
+				TargetMethod:    "OnMergeCandidateResult",
+				CorrelationID:   history.RequestID,
+				CreatedAt:       time.Now().UTC(),
+			})
+			restoredHere = true
+			changed = true
 		}
-		nextSeq++
-		outbox = append(outbox, protocol.OutboxEnvelope{
-			MessageID:       fmt.Sprintf("%s|%s|%d", a.Type(), a.ID(), nextSeq),
-			Boundary:        protocol.BoundaryMergeToRun,
-			SenderActorType: a.Type(),
-			SenderActorID:   a.ID(),
-			TargetActorType: "RunActor",
-			TargetActorID:   nonEmpty(strings.TrimSpace(history.RunID), strings.TrimSpace(oldCtrl.TicketRuns[id])),
-			TargetMethod:    "OnMergeCandidateResult",
-			CorrelationID:   id,
-			CreatedAt:       time.Now().UTC(),
-		})
-		restored++
-		changed = true
+		if restoredHere {
+			restored++
+		}
 	}
 	return dom, outbox, nextSeq, restored, changed
 }
 
-func activeValue(value string) bool {
-	trimmed := strings.TrimSpace(value)
-	return trimmed != "" && trimmed != noneValue
+func tornTaskTickets(oldCtrl MergeCtrl, dom MergeDomain) []string {
+	seen := make(map[string]bool)
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if !activeValue(id) || seen[id] {
+			return
+		}
+		if _, ok := dom.Ticket(id); ok {
+			return
+		}
+		seen[id] = true
+	}
+	add(oldCtrl.InFlight)
+	for _, id := range oldCtrl.Queue {
+		add(id)
+	}
+	for id, runID := range oldCtrl.TicketRuns {
+		if activeValue(runID) {
+			add(id)
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for id := range seen {
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out
 }
 
-func latestHistory(dom MergeDomain, ticketID string) (mergetypes.CandidateTicket, bool) {
+func latestTaskHistory(dom MergeDomain, ticketID string) (mergetypes.CandidateTicket, bool) {
 	for i := len(dom.History) - 1; i >= 0; i-- {
 		if dom.History[i].RequestID == ticketID {
 			return dom.History[i], true
 		}
 	}
 	return mergetypes.CandidateTicket{}, false
-}
-
-func recoveredClaimKey(actorID, ticketID string, ticket mergedomain.Ticket, oldCtrl MergeCtrl) string {
-	if key := strings.TrimSpace(ticket.ClaimKey); activeValue(key) {
-		return key
-	}
-	if key := strings.TrimSpace(oldCtrl.TicketClaims[ticketID]); activeValue(key) {
-		return key
-	}
-	return mergedomain.ClaimKey(nonEmpty(actorID, "merge"), ticketID, ticket.Candidate.Attempt)
 }
 
 func hasNoticeOutbox(outbox []protocol.OutboxEnvelope, ticketID string) bool {
@@ -292,13 +348,12 @@ func hasNoticeOutbox(outbox []protocol.OutboxEnvelope, ticketID string) bool {
 	return false
 }
 
-func mergeCtrlEqual(a, b MergeCtrl) bool {
+func taskCtrlEqual(a, b MergeCtrl) bool {
 	return slices.Equal(a.Queue, b.Queue) &&
-		maps.Equal(a.TicketClaims, b.TicketClaims) &&
 		maps.Equal(a.TicketRuns, b.TicketRuns) &&
 		a.DispatchPhase == b.DispatchPhase &&
+		a.CancelPending == b.CancelPending &&
 		a.InFlight == b.InFlight &&
-		a.InFlightClaim == b.InFlightClaim &&
-		a.LatestEpoch == b.LatestEpoch &&
-		slices.Equal(a.PendingReleases, b.PendingReleases)
+		slices.Equal(a.PendingAcks, b.PendingAcks) &&
+		a.LatestEpoch == b.LatestEpoch
 }

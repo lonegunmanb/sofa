@@ -8,14 +8,13 @@ import (
 
 	mergedomain "github.com/lonegunmanb/sofa/internal/actor/gen/merge/domain"
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
+	"github.com/lonegunmanb/sofa/nib/model"
 )
 
 // MergeDomain is the rich persisted decision core of the generated actor. It is
 // the same value the pure internal/actor/gen/merge/domain package reasons about,
-// so the generated turn never has to know about tickets or leases.
+// so the generated turn never has to know about tickets or tasks.
 type MergeDomain = mergedomain.State
 
 // ActorType is the Dapr actor type served by the generated state machine. It has
@@ -26,13 +25,15 @@ const ActorType = "MergeActor"
 // Reminder names. They have to match the reminder clauses of the specification:
 // a reminder named differently here would never resume its action.
 const (
-	DefaultSlotRetryReminderName         = "merge-slot-retry"
-	DefaultAckRetryReminderName          = "merge-ack-retry"
-	DefaultClaimReleaseRetryReminderName = "merge-claim-release-retry"
+	DefaultSlotRetryReminderName = "merge-slot-retry"
+	DefaultAckRetryReminderName  = "merge-ack-retry"
+	SubmitRetryReminderName      = "merge-task-submit-retry"
+	PollReminderName             = "merge-task-poll"
+	AdoptRetryReminderName       = "merge-adopt-retry"
+	TaskAckRetryReminderName     = "merge-task-ack-retry"
+	CancelRetryReminderName      = "merge-cancel-retry"
+	DefaultSlotRetryInterval     = time.Second
 )
-
-// DefaultSlotRetryInterval paces a saturated worker slot retry.
-const DefaultSlotRetryInterval = time.Second
 
 // noneValue is the sentinel the control projection uses for "unset". It must
 // never enter a durable set or map value.
@@ -55,14 +56,182 @@ var (
 	ErrStagedTicketMissing = errors.New("merge: staged ticket missing for AdmitTicket")
 )
 
+type stagedAdmit struct {
+	candidate     mergetypes.CandidateTicket
+	preRegistered bool
+}
+
+type stagedSubmit struct {
+	outcome    MergeSubmitOutcome
+	taskStatus model.TaskStatus
+	errMsg     string
+}
+
+type stagedPoll struct {
+	outcome           MergePollOutcome
+	taskStatus        model.TaskStatus
+	checkpointBlobKey string
+	errMsg            string
+}
+
+type stagedAdopt struct {
+	outcome  MergeAdoptOutcome
+	adoption mergedomain.Adoption
+	errMsg   string
+}
+
+type stagedAck struct {
+	ticketID string
+	outcome  MergeAckOutcome
+	errMsg   string
+}
+
+type stagedCancel struct {
+	outcome        MergeCancelTaskOutcome
+	controlVersion uint64
+	reason         string
+	errMsg         string
+}
+
+// staging carries the rich values the frozen request DTOs cannot: their fields
+// are part of the TLA+ model, so a candidate or a terminal receipt is staged by
+// the facade/effects and consumed inside the very same turn. Entries are keyed
+// by ticket id so a slow effect for one ticket can never clobber another.
+type staging struct {
+	mu      sync.Mutex
+	admits  map[string]stagedAdmit
+	submits map[string]stagedSubmit
+	polls   map[string]stagedPoll
+	adopts  map[string]stagedAdopt
+	acks    map[string]stagedAck
+	cancels map[string]stagedCancel
+}
+
+func newStaging() *staging {
+	return &staging{
+		admits:  make(map[string]stagedAdmit),
+		submits: make(map[string]stagedSubmit),
+		polls:   make(map[string]stagedPoll),
+		adopts:  make(map[string]stagedAdopt),
+		acks:    make(map[string]stagedAck),
+		cancels: make(map[string]stagedCancel),
+	}
+}
+
+func (s *staging) stageAdmit(ticketID string, candidate mergetypes.CandidateTicket, preRegistered bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.admits[ticketID] = stagedAdmit{candidate: candidate, preRegistered: preRegistered}
+}
+
+func (s *staging) takeAdmit(ticketID string) (stagedAdmit, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.admits[ticketID]
+	delete(s.admits, ticketID)
+	return v, ok
+}
+
+func (s *staging) stageSubmit(ticketID string, value stagedSubmit) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.submits[ticketID] = value
+}
+
+func (s *staging) takeSubmit(ticketID string) stagedSubmit {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := s.submits[ticketID]
+	delete(s.submits, ticketID)
+	return v
+}
+
+func (s *staging) stagePoll(ticketID string, value stagedPoll) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.polls[ticketID] = value
+}
+
+func (s *staging) takePoll(ticketID string) stagedPoll {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := s.polls[ticketID]
+	delete(s.polls, ticketID)
+	return v
+}
+
+func (s *staging) stageAdopt(ticketID string, value stagedAdopt) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.adopts[ticketID] = value
+}
+
+func (s *staging) takeAdopt(ticketID string) stagedAdopt {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := s.adopts[ticketID]
+	delete(s.adopts, ticketID)
+	return v
+}
+
+func (s *staging) stageAck(ticketID string, value stagedAck) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value.ticketID = ticketID
+	s.acks[ticketID] = value
+}
+
+func (s *staging) takeAnyAck() (stagedAck, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.acks) == 0 {
+		return stagedAck{}, false
+	}
+	for ticketID, value := range s.acks {
+		delete(s.acks, ticketID)
+		return value, true
+	}
+	return stagedAck{}, false
+}
+
+// clearAcks drops any leftover ACK outcome from a previous aborted turn so the
+// next AckTaskTerminal effect can only ever consume its own pinned ticket.
+func (s *staging) clearAcks() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	clear(s.acks)
+}
+
+func (s *staging) takeAckIn(ctrl MergeCtrl) (stagedAck, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for ticketID, value := range s.acks {
+		if actorrt.SetHas(ctrl.PendingAcks, ticketID) {
+			delete(s.acks, ticketID)
+			return value, true
+		}
+	}
+	return stagedAck{}, false
+}
+
+func (s *staging) stageCancel(ticketID string, value stagedCancel) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cancels[ticketID] = value
+}
+
+func (s *staging) takeCancel(ticketID string) stagedCancel {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := s.cancels[ticketID]
+	delete(s.cancels, ticketID)
+	return v
+}
+
 // MergeLogic is the hand-written decision boundary of the generated actor. Every
 // mutation delegates the real bookkeeping to the pure domain package and then
 // maps the domain verdict onto the generated outcome enum, which is what makes
 // the TLA+ model and production share one semantics.
-//
-// The staging table carries the values the frozen request DTOs cannot: their
-// fields are part of the TLA+ model, so a rich CandidateTicket or a worker report
-// is staged there by the facade and consumed inside the very same turn.
 type MergeLogic struct {
 	now  func() int64
 	held *staging
@@ -103,154 +272,260 @@ func (l *MergeLogic) ClassifyEnqueue(ctrl MergeCtrl, dom MergeDomain, req AdmitT
 	if !ok {
 		return dom, MergeEnqueueAccepted, nil, ErrStagedTicketMissing
 	}
-	next, admitted := dom.Admit(req.TicketID, stage.candidate, req.ClaimKey, stage.preRegistered)
+	next, admitted := dom.Admit(req.TicketID, req.RunID, req.TaskID, req.TaskGeneration, stage.candidate, stage.preRegistered, l.clock())
 	if !admitted {
 		return next, MergeEnqueueRejected, &AdmitTicketAck{Queued: false}, nil
 	}
 	return next, MergeEnqueueAccepted, &AdmitTicketAck{Queued: true}, nil
 }
 
-// PrepFault records the claim-preparation failure of the queue head.
-func (l *MergeLogic) PrepFault(ctrl MergeCtrl, dom MergeDomain, req TryDispatchRequest) (MergeDomain, *TryDispatchAck, error) {
-	ticketID, ok := headTicket(ctrl)
+// BeginSubmit persists the deterministic task issuance before SubmitTask runs.
+func (l *MergeLogic) BeginSubmit(ctrl MergeCtrl, dom MergeDomain, _ TryDispatchRequest) (MergeDomain, *TryDispatchAck, error) {
+	ticketID, ok := queueHead(ctrl)
 	if !ok {
 		return dom, &TryDispatchAck{}, nil
 	}
-	errMsg := l.held.takePrepFault(ticketID)
-	next, _ := dom.PrepFailed(ticketID, errMsg, l.clock())
-	return next, &TryDispatchAck{}, nil
-}
-
-// CommitClaimed stores the granted lease on the queue head and promotes it to the
-// in-flight ticket.
-func (l *MergeLogic) CommitClaimed(ctrl MergeCtrl, dom MergeDomain, req TryDispatchRequest) (MergeDomain, *TryDispatchAck, error) {
-	ticketID, ok := headTicket(ctrl)
-	if !ok {
-		return dom, &TryDispatchAck{}, nil
-	}
-	staged, ok := l.held.peekClaim(ticketID)
-	claim := mergedomain.Claim{
-		LeaseID:   staged.leaseID,
-		LeaseKey:  staged.leaseKey,
-		ProcessID: staged.processID,
-		AppID:     staged.appID,
-		Devices:   staged.devices,
-		Attempt:   staged.attempt,
-	}
-	if !ok {
-		// A restart between the grant and the commit loses only the in-memory
-		// grant: the deterministic lease key still names the lease the registry
-		// handed out, so the ticket is committed under that key.
-		claim.LeaseKey = strings.TrimSpace(ctrl.TicketClaims[ticketID])
-	}
-	next, committed := dom.Claimed(ticketID, claim, l.clock())
-	if !committed {
-		return next, &TryDispatchAck{}, nil
-	}
+	next, _ := dom.BeginSubmit(ticketID, l.clock())
 	return next, &TryDispatchAck{Dispatched: true}, nil
 }
 
-// BeginClaim persists the first IssuedAt of the queue head's current
-// acquisition key before ClaimSlot crosses the actor boundary. A retried or
-// dropped claim then reuses that timestamp instead of extending the registry's
-// immutable first-admission deadline.
-func (l *MergeLogic) BeginClaim(ctrl MergeCtrl, dom MergeDomain, req TryDispatchRequest) (MergeDomain, *TryDispatchAck, error) {
-	ticketID, ok := headTicket(ctrl)
-	if !ok {
-		return dom, &TryDispatchAck{}, nil
-	}
-	next, _ := dom.BeginClaim(ticketID, strings.TrimSpace(ctrl.TicketClaims[ticketID]), l.clock())
-	return next, &TryDispatchAck{}, nil
-}
-
-// RequeueAfterLaunchReject returns the rejected ticket to the head of the queue
-// so the next dispatch claims it again.
-func (l *MergeLogic) RequeueAfterLaunchReject(ctrl MergeCtrl, dom MergeDomain, req LaunchClaimedRequest) (MergeDomain, *LaunchClaimedAck, error) {
+// SubmitAccepted records an accepted deterministic nib submission.
+func (l *MergeLogic) SubmitAccepted(ctrl MergeCtrl, dom MergeDomain, _ SubmitTaskRequest) (MergeDomain, *SubmitTaskAck, error) {
 	ticketID := inFlightTicket(ctrl)
 	if ticketID == "" {
-		return dom, &LaunchClaimedAck{}, nil
+		return dom, &SubmitTaskAck{}, nil
 	}
-	errMsg := l.held.takeLaunchFault(ticketID)
-	next, _ := dom.RequeuedAfterLaunchReject(ticketID, strings.TrimSpace(ctrl.InFlightClaim), errMsg, l.clock())
-	return next, &LaunchClaimedAck{Launched: false}, nil
+	stage := l.held.takeSubmit(ticketID)
+	next, _ := dom.SubmitAccepted(ticketID, stage.taskStatus, l.clock())
+	return next, &SubmitTaskAck{}, nil
 }
 
-// FailDispatcherUnavailable records a launch that found no worker dispatcher.
-func (l *MergeLogic) FailDispatcherUnavailable(ctrl MergeCtrl, dom MergeDomain, req LaunchClaimedRequest) (MergeDomain, *LaunchClaimedAck, error) {
+// SubmitRetry records a transient submission failure.
+func (l *MergeLogic) SubmitRetry(ctrl MergeCtrl, dom MergeDomain, _ SubmitTaskRequest) (MergeDomain, *SubmitTaskAck, error) {
 	ticketID := inFlightTicket(ctrl)
 	if ticketID == "" {
-		return dom, &LaunchClaimedAck{}, nil
+		return dom, &SubmitTaskAck{}, nil
 	}
-	next, _ := dom.FailDispatcherUnavailable(ticketID, l.clock())
-	return next, &LaunchClaimedAck{Launched: false}, nil
+	stage := l.held.takeSubmit(ticketID)
+	next, _ := dom.SubmitRetry(ticketID, stage.errMsg, l.clock())
+	return next, &SubmitTaskAck{}, nil
 }
 
-// ClassifyReport applies one worker outcome and reports whether it settled the
-// in-flight ticket.
-func (l *MergeLogic) ClassifyReport(ctrl MergeCtrl, dom MergeDomain, req ReportOutcomeRequest) (MergeDomain, MergeReportOutcome, *ReportOutcomeAck, error) {
-	report, ok := l.held.takeReport(req.TicketID)
-	if !ok {
-		return dom, MergeReportStale, &ReportOutcomeAck{Accepted: false}, nil
+// SubmitRejected fails the ticket whose submission was permanently rejected.
+func (l *MergeLogic) SubmitRejected(ctrl MergeCtrl, dom MergeDomain, _ SubmitTaskRequest) (MergeDomain, *SubmitTaskAck, error) {
+	ticketID := inFlightTicket(ctrl)
+	if ticketID == "" {
+		return dom, &SubmitTaskAck{}, nil
 	}
-	next, settled := dom.Settled(req.TicketID, mergedomain.Report{
-		Aborted:    report.Aborted,
-		ErrMessage: report.ErrMessage,
-		Result:     report.Result,
-	}, l.clock())
-	if !settled {
-		return next, MergeReportStale, &ReportOutcomeAck{Accepted: false}, nil
-	}
-	l.held.forget(req.TicketID)
-	return next, MergeReportSettled, &ReportOutcomeAck{Accepted: !report.Aborted}, nil
+	stage := l.held.takeSubmit(ticketID)
+	next, _ := dom.SubmitRejected(ticketID, stage.errMsg, l.clock())
+	return next, &SubmitTaskAck{}, nil
 }
 
-// ClassifyCancel cancels one queued or in-flight ticket.
-func (l *MergeLogic) ClassifyCancel(ctrl MergeCtrl, dom MergeDomain, req CancelTicketRequest) (MergeDomain, MergeCancelOutcome, *CancelTicketAck, error) {
-	next, _, inFlight, ok := dom.Cancelled(req.TicketID, req.Reason, l.clock())
-	switch {
-	case !ok:
-		return next, MergeCancelAbsent, &CancelTicketAck{}, nil
-	case inFlight:
-		l.held.forget(req.TicketID)
-		return next, MergeCancelInFlight, &CancelTicketAck{CancelledInFlight: true}, nil
-	default:
-		l.held.forget(req.TicketID)
-		return next, MergeCancelQueued, &CancelTicketAck{CancelledPending: true}, nil
+// TaskPending records one non-terminal nib snapshot.
+func (l *MergeLogic) TaskPending(ctrl MergeCtrl, dom MergeDomain, _ TrackTaskRequest) (MergeDomain, *TrackTaskAck, error) {
+	ticketID := inFlightTicket(ctrl)
+	if ticketID == "" {
+		return dom, &TrackTaskAck{}, nil
 	}
+	stage := l.held.takePoll(ticketID)
+	next, _ := dom.TaskPending(ticketID, stage.taskStatus, l.clock())
+	return next, &TrackTaskAck{}, nil
 }
 
-// ClassifyWorkerDead requeues the in-flight ticket whose worker was reported dead.
-func (l *MergeLogic) ClassifyWorkerDead(ctrl MergeCtrl, dom MergeDomain, req WorkerDeadTicketRequest) (MergeDomain, MergeWorkerDeadOutcome, *WorkerDeadTicketAck, error) {
-	next, _, requeued := dom.WorkerDead(req.TicketID, l.held.takeWorkerDead(req.TicketID), l.clock())
-	if !requeued {
-		return next, MergeWorkerDeadIgnored, &WorkerDeadTicketAck{}, nil
+// TaskTerminal records a terminal nib snapshot for the adoption turn.
+func (l *MergeLogic) TaskTerminal(ctrl MergeCtrl, dom MergeDomain, _ TrackTaskRequest) (MergeDomain, *TrackTaskAck, error) {
+	ticketID := inFlightTicket(ctrl)
+	if ticketID == "" {
+		return dom, &TrackTaskAck{}, nil
 	}
-	l.held.forget(req.TicketID)
-	return next, MergeWorkerDeadRequeued, &WorkerDeadTicketAck{Requeued: true}, nil
+	stage := l.held.takePoll(ticketID)
+	next, _ := dom.TaskTerminal(ticketID, stage.taskStatus, stage.checkpointBlobKey, l.clock())
+	return next, &TrackTaskAck{Terminal: true}, nil
 }
 
-// QueryProjectState projects the persisted merge state for operators.
-func (l *MergeLogic) QueryProjectState(ctrl MergeCtrl, dom MergeDomain, req GetStateRequest) (GetStateResponse, error) {
-	resp := GetStateResponse{
-		QueuedTickets:   append([]string(nil), ctrl.Queue...),
-		InFlight:        ctrl.InFlight,
-		InFlightClaim:   ctrl.InFlightClaim,
-		DispatchPhase:   ctrl.DispatchPhase,
-		PendingReleases: append([]string(nil), ctrl.PendingReleases...),
-		LatestEpoch:     ctrl.LatestEpoch,
+// TaskMissing fails a running ticket whose nib task disappeared.
+func (l *MergeLogic) TaskMissing(ctrl MergeCtrl, dom MergeDomain, _ TrackTaskRequest) (MergeDomain, *TrackTaskAck, error) {
+	ticketID := inFlightTicket(ctrl)
+	if ticketID == "" {
+		return dom, &TrackTaskAck{}, nil
 	}
-	return resp, nil
+	next, _ := dom.TaskMissing(ticketID, l.clock())
+	return next, &TrackTaskAck{}, nil
 }
 
-func headTicket(ctrl MergeCtrl) (string, bool) {
+// TaskRetry records a transient GetTask failure.
+func (l *MergeLogic) TaskRetry(ctrl MergeCtrl, dom MergeDomain, _ TrackTaskRequest) (MergeDomain, *TrackTaskAck, error) {
+	ticketID := inFlightTicket(ctrl)
+	if ticketID == "" {
+		return dom, &TrackTaskAck{}, nil
+	}
+	stage := l.held.takePoll(ticketID)
+	next, _ := dom.TaskRetry(ticketID, stage.errMsg, l.clock())
+	return next, &TrackTaskAck{}, nil
+}
+
+// TaskCancelMissing drops a cancelling ticket whose nib task does not exist.
+func (l *MergeLogic) TaskCancelMissing(ctrl MergeCtrl, dom MergeDomain, _ TrackTaskRequest) (MergeDomain, *TrackTaskAck, error) {
+	ticketID := inFlightTicket(ctrl)
+	if ticketID == "" {
+		return dom, &TrackTaskAck{}, nil
+	}
+	next, _ := dom.TaskCancelMissing(ticketID, l.clock())
+	return next, &TrackTaskAck{}, nil
+}
+
+// AdoptCompleted persists the adopted terminal result and its artifact pin.
+func (l *MergeLogic) AdoptCompleted(ctrl MergeCtrl, dom MergeDomain, _ AdoptTerminalRequest) (MergeDomain, *AdoptTerminalAck, error) {
+	ticketID := inFlightTicket(ctrl)
+	if ticketID == "" {
+		return dom, &AdoptTerminalAck{}, nil
+	}
+	stage := l.held.takeAdopt(ticketID)
+	next, _ := dom.AdoptCompleted(ticketID, stage.adoption, l.clock())
+	return next, &AdoptTerminalAck{Adopted: true}, nil
+}
+
+// AdoptCancelled persists an adopted CANCELED terminal receipt.
+func (l *MergeLogic) AdoptCancelled(ctrl MergeCtrl, dom MergeDomain, _ AdoptTerminalRequest) (MergeDomain, *AdoptTerminalAck, error) {
+	ticketID := inFlightTicket(ctrl)
+	if ticketID == "" {
+		return dom, &AdoptTerminalAck{}, nil
+	}
+	stage := l.held.takeAdopt(ticketID)
+	next, _ := dom.AdoptCancelled(ticketID, stage.adoption, l.clock())
+	return next, &AdoptTerminalAck{Adopted: true}, nil
+}
+
+// AdoptRetry records a transient adoption failure.
+func (l *MergeLogic) AdoptRetry(ctrl MergeCtrl, dom MergeDomain, _ AdoptTerminalRequest) (MergeDomain, *AdoptTerminalAck, error) {
+	ticketID := inFlightTicket(ctrl)
+	if ticketID == "" {
+		return dom, &AdoptTerminalAck{}, nil
+	}
+	stage := l.held.takeAdopt(ticketID)
+	next, _ := dom.AdoptRetry(ticketID, stage.errMsg, l.clock())
+	return next, &AdoptTerminalAck{}, nil
+}
+
+// AckAccepted clears one acknowledged terminal obligation.
+func (l *MergeLogic) AckAccepted(ctrl MergeCtrl, dom MergeDomain, _ AckTerminalRequest) (MergeDomain, *AckTerminalAck, error) {
+	ticketID, _ := l.takeStagedAck(ctrl)
+	if ticketID == "" {
+		return dom, &AckTerminalAck{}, nil
+	}
+	next, _ := dom.AckAccepted(ticketID, l.clock())
+	return next, &AckTerminalAck{Acked: true}, nil
+}
+
+// AckRetry records a transient AckTaskTerminal failure.
+func (l *MergeLogic) AckRetry(ctrl MergeCtrl, dom MergeDomain, _ AckTerminalRequest) (MergeDomain, *AckTerminalAck, error) {
+	ticketID, stage := l.takeStagedAck(ctrl)
+	if ticketID == "" {
+		return dom, &AckTerminalAck{}, nil
+	}
+	next, _ := dom.AckRetry(ticketID, stage.errMsg, l.clock())
+	return next, &AckTerminalAck{}, nil
+}
+
+// AckAbsent clears an obligation whose terminal receipt no longer exists.
+func (l *MergeLogic) AckAbsent(ctrl MergeCtrl, dom MergeDomain, _ AckTerminalRequest) (MergeDomain, *AckTerminalAck, error) {
+	ticketID, _ := l.takeStagedAck(ctrl)
+	if ticketID == "" {
+		return dom, &AckTerminalAck{}, nil
+	}
+	next, _ := dom.AckAbsent(ticketID, l.clock())
+	return next, &AckTerminalAck{Acked: true}, nil
+}
+
+func (l *MergeLogic) takeStagedAck(ctrl MergeCtrl) (string, stagedAck) {
+	if l != nil && l.held != nil {
+		if stage, ok := l.held.takeAckIn(ctrl); ok {
+			if ticketID := strings.TrimSpace(stage.ticketID); ticketID != "" {
+				return ticketID, stage
+			}
+		}
+		if stage, ok := l.held.takeAnyAck(); ok {
+			if ticketID := strings.TrimSpace(stage.ticketID); ticketID != "" {
+				return ticketID, stage
+			}
+		}
+	}
+	return "", stagedAck{}
+}
+
+// CancelledPending removes a never-submitted queued ticket locally.
+func (l *MergeLogic) CancelledPending(_ MergeCtrl, dom MergeDomain, req CancelTicketRequest) (MergeDomain, *CancelTicketAck, error) {
+	if strings.TrimSpace(req.TicketID) == "" {
+		return dom, &CancelTicketAck{}, nil
+	}
+	next, _ := dom.CancelledPending(req.TicketID, req.Reason, l.clock())
+	return next, &CancelTicketAck{CancelledPending: true}, nil
+}
+
+// CancelRequested records an accepted CancelTask request.
+// CancelIntent durably records the cancellation intent before the CancelTask
+// effect runs so recovery can re-arm the single-flight cut after a crash.
+func (l *MergeLogic) CancelIntent(ctrl MergeCtrl, dom MergeDomain, _ CancelTicketRequest) (MergeDomain, MergeCancelIntentOutcome, *CancelTicketAck, error) {
+	ticketID := inFlightTicket(ctrl)
+	if ticketID == "" {
+		return dom, MergeCancelIntentRejected, &CancelTicketAck{CancelledInFlight: true}, nil
+	}
+	next, recorded := dom.CancelIntent(ticketID, l.clock())
+	if !recorded {
+		return next, MergeCancelIntentRejected, &CancelTicketAck{CancelledInFlight: true}, nil
+	}
+	return next, MergeCancelIntentRecorded, &CancelTicketAck{CancelledInFlight: true}, nil
+}
+
+func (l *MergeLogic) CancelRequested(ctrl MergeCtrl, dom MergeDomain, req CancelTicketRequest) (MergeDomain, *CancelTicketAck, error) {
+	ticketID := inFlightTicket(ctrl)
+	if ticketID == "" {
+		return dom, &CancelTicketAck{}, nil
+	}
+	stage := l.held.takeCancel(ticketID)
+	next, _ := dom.CancelRequested(ticketID, stage.controlVersion, defaultText(req.Reason, stage.reason), l.clock())
+	return next, &CancelTicketAck{CancelledInFlight: true}, nil
+}
+
+// CancelRetry records a transient CancelTask failure.
+func (l *MergeLogic) CancelRetry(ctrl MergeCtrl, dom MergeDomain, _ CancelTicketRequest) (MergeDomain, *CancelTicketAck, error) {
+	ticketID := inFlightTicket(ctrl)
+	if ticketID == "" {
+		return dom, &CancelTicketAck{}, nil
+	}
+	stage := l.held.takeCancel(ticketID)
+	next, _ := dom.CancelRetry(ticketID, stage.controlVersion, stage.errMsg, l.clock())
+	return next, &CancelTicketAck{CancelledInFlight: true}, nil
+}
+
+// CancelMissing drops a cancelling ticket whose nib task does not exist.
+func (l *MergeLogic) CancelMissing(ctrl MergeCtrl, dom MergeDomain, req CancelTicketRequest) (MergeDomain, *CancelTicketAck, error) {
+	ticketID := inFlightTicket(ctrl)
+	if ticketID == "" {
+		return dom, &CancelTicketAck{}, nil
+	}
+	next, _ := dom.CancelMissing(ticketID, req.Reason, l.clock())
+	return next, &CancelTicketAck{CancelledInFlight: true}, nil
+}
+
+// QueryProjectState projects the merge control state.
+func (l *MergeLogic) QueryProjectState(ctrl MergeCtrl, dom MergeDomain, _ GetStateRequest) (GetStateResponse, error) {
+	return GetStateResponse{
+		QueuedTickets: append([]string(nil), ctrl.Queue...),
+		InFlight:      ctrl.InFlight,
+		DispatchPhase: ctrl.DispatchPhase,
+		PendingAcks:   append([]string(nil), ctrl.PendingAcks...),
+		LatestEpoch:   dom.LatestEpoch(ctrl.LatestEpoch),
+	}, nil
+}
+
+func queueHead(ctrl MergeCtrl) (string, bool) {
 	if len(ctrl.Queue) == 0 {
 		return "", false
 	}
-	id := strings.TrimSpace(ctrl.Queue[0])
-	if id == "" || id == noneValue {
-		return "", false
-	}
-	return id, true
+	head := strings.TrimSpace(ctrl.Queue[0])
+	return head, head != ""
 }
 
 func inFlightTicket(ctrl MergeCtrl) string {
@@ -261,163 +536,9 @@ func inFlightTicket(ctrl MergeCtrl) string {
 	return id
 }
 
-// ---------------------------------------------------------------------------
-// staging
-// ---------------------------------------------------------------------------
-
-// staging is the concurrency-safe transient hand-off table between the facades,
-// the effects adapter and the pure domain logic. It deliberately lives in this
-// outer package: the domain stays lock-free and value-only, which is exactly what
-// cmd/hookspurity enforces.
-type staging struct {
-	mu sync.Mutex
-
-	admits   map[string]admitStage
-	claims   map[string]registryClaim
-	prepFail map[string]string
-	launch   map[string]string
-	reports  map[string]daemon.MergeOutcomeReport
-	dead     map[string]string
-}
-
-// registryClaim is one granted registry lease plus everything the launch stage
-// needs to rebuild the worker request.
-type registryClaim struct {
-	leaseID          string
-	leaseKey         string
-	processID        string
-	appID            string
-	devices          []string
-	allocatedDevices []sandboxspec.AllocatedDevice
-	attempt          uint64
-	resolvedEnv      map[string]string
-	secretKeys       []string
-}
-
-func newStaging() *staging {
-	return &staging{
-		admits:   make(map[string]admitStage),
-		claims:   make(map[string]registryClaim),
-		prepFail: make(map[string]string),
-		launch:   make(map[string]string),
-		reports:  make(map[string]daemon.MergeOutcomeReport),
-		dead:     make(map[string]string),
+func defaultText(value, fallback string) string {
+	if strings.TrimSpace(value) != "" {
+		return value
 	}
-}
-
-// admitStage is the rich ticket handed to AdmitTicket plus the branch ownership
-// fact the frozen request DTO cannot carry.
-type admitStage struct {
-	candidate     mergetypes.CandidateTicket
-	preRegistered bool
-}
-
-func (s *staging) stageAdmit(ticketID string, candidate mergetypes.CandidateTicket, preRegistered bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.admits[ticketID] = admitStage{candidate: candidate, preRegistered: preRegistered}
-}
-
-func (s *staging) takeAdmit(ticketID string) (admitStage, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	stage, ok := s.admits[ticketID]
-	delete(s.admits, ticketID)
-	return stage, ok
-}
-
-func (s *staging) stageClaim(ticketID string, claim registryClaim) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.claims[ticketID] = claim
-}
-
-func (s *staging) peekClaim(ticketID string) (registryClaim, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	claim, ok := s.claims[ticketID]
-	return claim, ok
-}
-
-func (s *staging) forgetByLeaseKey(leaseKey string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for ticketID, claim := range s.claims {
-		if claim.leaseKey == leaseKey {
-			delete(s.claims, ticketID)
-		}
-	}
-}
-
-// forget drops every transient record of a ticket that no longer needs one.
-func (s *staging) forget(ticketID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.claims, ticketID)
-	delete(s.prepFail, ticketID)
-	delete(s.launch, ticketID)
-	delete(s.reports, ticketID)
-	delete(s.dead, ticketID)
-}
-
-func (s *staging) stagePrepFault(ticketID, errMsg string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.prepFail[ticketID] = errMsg
-}
-
-func (s *staging) takePrepFault(ticketID string) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	errMsg, ok := s.prepFail[ticketID]
-	if ok {
-		delete(s.prepFail, ticketID)
-	}
-	return errMsg
-}
-
-func (s *staging) stageLaunchFault(ticketID, errMsg string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.launch[ticketID] = errMsg
-}
-
-func (s *staging) takeLaunchFault(ticketID string) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	errMsg, ok := s.launch[ticketID]
-	if ok {
-		delete(s.launch, ticketID)
-	}
-	return errMsg
-}
-
-func (s *staging) stageReport(report daemon.MergeOutcomeReport) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.reports[report.RequestID] = report
-}
-
-func (s *staging) takeReport(ticketID string) (daemon.MergeOutcomeReport, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	report, ok := s.reports[ticketID]
-	delete(s.reports, ticketID)
-	return report, ok
-}
-
-func (s *staging) stageWorkerDead(ticketID, reason string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.dead[ticketID] = reason
-}
-
-func (s *staging) takeWorkerDead(ticketID string) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	reason, ok := s.dead[ticketID]
-	if ok {
-		delete(s.dead, ticketID)
-	}
-	return reason
+	return fallback
 }
