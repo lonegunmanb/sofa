@@ -321,7 +321,7 @@ func rebindDeleteGitAdapterAndController(
 	t *testing.T, h *runHarness, adapter git.Adapter, ctrl run.NodeController,
 ) {
 	t.Helper()
-	fresh := run.NewRunActor(run.RunOptions{
+	fresh := run.NewRunActor(withCompatNibClient(run.RunOptions{
 		Hooks:             sofahooks.SofaRunHooks{},
 		BlobStore:         h.blobStore,
 		BundleCacheRoot:   filepath.Join(t.TempDir(), "delete-rebound-bundles"),
@@ -335,7 +335,7 @@ func rebindDeleteGitAdapterAndController(
 		ProcessLister:     h.procLister,
 		ActionDispatcher:  h.actionDisp,
 		Clock:             h.clock.Now,
-	})
+	}))
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
 	h.runActor = fresh
