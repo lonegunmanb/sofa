@@ -11,3 +11,6 @@
 - [x] T009 Refactor for `funlen <= 80` and `gocognit <= 30`; run `gofmt`, `go vet`, `go run ./cmd/hookspurity ./nib/...`, and verify NIB/Git-free guards.
 - [x] T010 Verify with `go run ./scripts/check-go-quality.go` and record exact results.
 - [x] T011 Write a concise factual summary to the slice `summary.md` and `/.sofa/artifacts/summary.md`.
+- [x] T012 Add QC regression tests for forced-ledger handoff over older diaries, fast checkpoint turn-end rotation, blind-deny burst coalescing/fencing, stale handoff advisory removal on explicit/inferred compaction, grace-window drain across concurrent host/non-host writes (including denied host calls), native-pressure telemetry precedence, and early PreToolUse blind-denial accounting.
+- [x] T013 Implement the QC-001 through QC-007 repairs in `context_governor.go`, `gates.go`, `gates_read_budget.go`, and `runner.go`, including generation/turn-fenced checkpoint timers and host-wrapper settlement checks.
+- [x] T014 Re-run the targeted race regressions, full session race suites, `hookspurity`, `golangci-lint`, and `go run ./scripts/check-go-quality.go`; record exact results in `summary.md`.
