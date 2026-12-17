@@ -612,7 +612,7 @@ worker "w1" {
 // newRunActorWithPublisher builds a RunActor on the harness dependencies with a custom publisher.
 func newRunActorWithPublisher(t *testing.T, h *runHarness, pub run.EventPublisher) *run.RunActor {
 	t.Helper()
-	actor := run.NewRunActor(run.RunOptions{
+	actor := run.NewRunActor(withCompatNibClient(run.RunOptions{
 		Hooks:             sofahooks.SofaRunHooks{},
 		BlobStore:         h.blobStore,
 		BundleCacheRoot:   t.TempDir(),
@@ -625,7 +625,7 @@ func newRunActorWithPublisher(t *testing.T, h *runHarness, pub run.EventPublishe
 		ProcessLister:     h.procLister,
 		ActionDispatcher:  h.actionDisp,
 		Clock:             h.clock.Now,
-	})
+	}))
 	actor.SetID(h.runID)
 	actor.SetStateManager(h.runSM)
 	return actor

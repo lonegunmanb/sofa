@@ -3,7 +3,6 @@ package minimaldomain
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
@@ -47,15 +46,15 @@ func (miniHooks) EvalReadyWorker(_ context.Context, req run.EvalWorkerRequest) (
 		Topic:    configString(req.Node.Config, "topic"),
 		Question: configString(req.Node.Config, "question"),
 	}
-	raw, err := json.Marshal(cfg)
-	if err != nil {
-		return run.WorkerConfig{}, fmt.Errorf("encode mini node config: %w", err)
-	}
 	return run.WorkerConfig{
-		Raw:         raw,
-		SourceURL:   miniRepoURL,
-		UpstreamRef: "main",
-		UpstreamSHA: miniBaseSHA,
+		// The nib worker bridge carries the standard worker-config JSON; the example's own
+		// values ride in the standard prompt fields so they survive the bridge unchanged.
+		Raw:          json.RawMessage(`{}`),
+		SourceURL:    miniRepoURL,
+		UpstreamRef:  "main",
+		UpstreamSHA:  miniBaseSHA,
+		SystemPrompt: cty.StringVal(cfg.Question),
+		Prompt:       cty.StringVal(cfg.Topic),
 	}, nil
 }
 

@@ -25,6 +25,7 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/lonegunmanb/golden"
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/mergeapi"
 	"github.com/lonegunmanb/sofa/internal/git/substrate"
@@ -43,6 +44,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
+	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 	"github.com/lonegunmanb/sofa/nib/session"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
@@ -89,6 +91,11 @@ type RunOptions struct {
 	// PublicationFactory, when set, routes worker branch publication through the generated
 	// Publication state machine. A nil factory keeps the legacy immediate-release behaviour.
 	PublicationFactory PublicationControllerFactory
+	// NibClient, when set, routes every node task submission and lifecycle control call through the
+	// standard nib/client task API instead of the legacy NodeController.
+	NibClient NibTaskClient
+	// NibBridge optionally overrides the bridge built from NibClient.
+	NibBridge *NibTaskBridge
 }
 
 type sourceRecord struct {
@@ -161,6 +168,24 @@ type nodeStateRecord struct {
 	DependsOn    []string        `json:"depends_on,omitempty"`
 	Status       node.NodeStatus `json:"status"`
 	CurrentEpoch uint64          `json:"current_epoch"`
+	// Nib task tracking (slice 213b): deterministic TaskID, business Generation, last applied
+	// ControlVersion, and the DecisionID required to resume a decision-answered task.
+	TaskID            string `json:"task_id,omitempty"`
+	Generation        uint64 `json:"generation,omitempty"`
+	ControlVersion    uint64 `json:"control_version,omitempty"`
+	PendingDecisionID string `json:"pending_decision_id,omitempty"`
+	// DecisionAnswered distinguishes a card answered in the Decision Center from the pending
+	// card of the same ID. The ID is retained until an accepted nib ResumeTask consumes it.
+	DecisionAnswered bool `json:"decision_answered,omitempty"`
+	// SubmitUnconfirmed is true while a deterministic submit identity may still be in flight or
+	// its outcome is ambiguous. Pause/cancel must keep fencing it until nib confirms or stops it.
+	SubmitUnconfirmed bool `json:"submit_unconfirmed,omitempty"`
+	// ResumeInFlight is true after a ResumeTask intent reserved ControlVersion and before its
+	// reply is folded. A newer stop must fence that higher version instead of missing the node.
+	ResumeInFlight bool `json:"resume_in_flight,omitempty"`
+	// NibPaused is true while nib holds this generation in PAUSED. A dispatch of a rewound node
+	// must ResumeTask the parked identity instead of issuing an idempotent SubmitTask.
+	NibPaused bool `json:"nib_paused,omitempty"`
 	// RerunEventFloor rejects late branch/event snapshots from an epoch superseded by an
 	// asynchronously accepted rerun, including after the reset action has been checkpointed.
 	RerunEventFloor uint64 `json:"rerun_event_floor,omitempty"`
@@ -258,7 +283,11 @@ type persistedRunState struct {
 	Status             RunStatus `json:"status"`
 	ManualPaused       bool      `json:"manual_paused"`
 	PauseGraceDeadline time.Time `json:"pause_grace_deadline,omitempty"`
-	PausedAt           time.Time `json:"paused_at,omitempty"`
+	// ForcePause records an immediate or grace-expired cancellation intent until every
+	// in-flight nod task is confirmed canceled. It keeps the run reconcilable after a
+	// failed cancellation RPC instead of settling prematurely into PAUSED.
+	ForcePause bool      `json:"force_pause,omitempty"`
+	PausedAt   time.Time `json:"paused_at,omitempty"`
 	// ResumeQueued records a ResumeRun that arrived while the run was still PAUSING. The resume is
 	// applied by the reconcile turn that observes the settle into PAUSED, so a cooperative hand-in
 	// is never raced by an immediate restart.
@@ -413,7 +442,21 @@ func NewRunActor(opts RunOptions) *RunActor {
 	if opts.WorkerCleaner == nil && opts.ClientProvider != nil {
 		opts.WorkerCleaner = NewDaprWorkerBundleCleaner(opts.ClientProvider)
 	}
+	if opts.NibBridge == nil && opts.NibClient != nil {
+		opts.NibBridge = NewNibTaskBridge(opts.NibClient, opts.Clock)
+	}
 	return &RunActor{opts: opts}
+}
+
+// nibBridge returns the configured nib task bridge, or nil when RunActor is in legacy mode.
+func (a *RunActor) nibBridge() *NibTaskBridge {
+	if a.opts.NibBridge != nil {
+		return a.opts.NibBridge
+	}
+	if a.opts.NibClient != nil {
+		return NewNibTaskBridge(a.opts.NibClient, a.opts.Clock)
+	}
+	return nil
 }
 
 // Type implements actor.ServerContext.
@@ -2020,8 +2063,13 @@ func mergeBranchEntriesIntoLedgerLocked(st *persistedRunState, entries []node.Re
 }
 
 type dispatchNodeAction struct {
-	canonAddr string
-	req       *node.StartOrResumeReq
+	canonAddr      string
+	taskID         string
+	req            *node.StartOrResumeReq
+	generation     uint64
+	controlVersion uint64
+	epoch          uint64
+	resume         *NibResumeRequest
 }
 
 // anchorCapableGit is the narrow consumer-boundary surface a RunActor needs to publish the durable
@@ -2519,7 +2567,10 @@ func (a *RunActor) runReconcileIteration(ctx context.Context, req *ReconcileReq,
 	a.recoverMergeTargets(ctx, req, state.st, planResult)
 	a.releaseAfterSlotLeases(ctx, planResult.afterSlotReleases)
 	if tick := planResult.pausingTick; tick.force || len(tick.resendNodes) > 0 {
-		state.st = a.executePausingTickActions(ctx, state.st, tick)
+		state.st, err = a.executePausingTickActions(ctx, state.st, tick)
+		if err != nil {
+			return reconcileIteration{}, err
+		}
 	}
 	a.dispatchReconcileSideEffects(ctx, state.st, planResult)
 	a.publishReconcileProjections(ctx, req, state.st, state.prevStatus, planResult)
@@ -2527,7 +2578,10 @@ func (a *RunActor) runReconcileIteration(ctx context.Context, req *ReconcileReq,
 		return reconcileIteration{done: resp}, err
 	}
 
-	dispatched, failed := a.applyReconcileDispatches(ctx, state.st.RunID, &state.st, planResult)
+	dispatched, failed, err := a.applyReconcileDispatches(ctx, state.st.RunID, &state.st, planResult)
+	if err != nil {
+		return reconcileIteration{}, err
+	}
 	totals.dispatched += dispatched
 	// Base always enters the enqueue phase, even after a terminal dispatch failure: it runs the
 	// first enqueue iteration and only then stops. Preserve that observable RPC ordering.
@@ -2582,7 +2636,9 @@ func (a *RunActor) applyQueuedResume(ctx context.Context) error {
 		return sErr
 	}
 	a.mu.Unlock()
-	a.wakeAnsweredWaitingWorkers(ctx, cur.RunID, waitingWorkers)
+	if wErr := a.wakeAnsweredWaitingWorkers(ctx, cur.RunID, waitingWorkers); wErr != nil {
+		return wErr
+	}
 
 	a.mu.Lock()
 	if latest, latestOK, latestErr := a.loadStateLocked(ctx); latestErr == nil && latestOK {
@@ -2840,11 +2896,13 @@ func (a *RunActor) publishReconcileAnchors(ctx context.Context, p *reconcilePass
 
 // dispatchFoldResult captures the state change folded back from one dispatch RPC.
 type dispatchFoldResult struct {
-	changed     *nodeStateRecord
-	priorStatus node.NodeStatus
-	priorErr    string
-	dispatched  bool
-	failedRun   bool
+	changed          *nodeStateRecord
+	priorStatus      node.NodeStatus
+	priorErr         string
+	dispatched       bool
+	failedRun        bool
+	invalidated      bool
+	supersededResume bool
 }
 
 // foldDispatchOutcomeLocked folds one StartOrResume result into the persisted run.
@@ -2853,28 +2911,65 @@ func foldDispatchOutcomeLocked(cur *persistedRunState, act dispatchNodeAction, o
 	if !exists {
 		return dispatchFoldResult{}
 	}
+	// A pre-submit tombstone is authoritative proof that nib never created this generation.
+	// It can arrive after a pause already advanced ControlVersion, so handle it before the
+	// generic stale-version fence: preserving the stopped state while abandoning the identity
+	// lets an explicit resume submit a fresh generation instead of resuming a nonexistent task.
+	if rec.TaskID == act.taskID && nibNodeGeneration(rec) == act.generation &&
+		isNibPreSubmitInterception(out.err) {
+		res := dispatchFoldResult{priorStatus: rec.Status, priorErr: rec.ErrorMessage}
+		invalidateNibTaskIdentityLocked(rec, act.generation)
+		rec.ErrorMessage = ""
+		res.invalidated = true
+		if res.priorStatus != rec.Status || res.priorErr != rec.ErrorMessage {
+			res.changed = snapshotNodeState(rec)
+		}
+		return res
+	}
+	// A resume RPC may be delayed in transit across a newer pause. Nib's pause of an already
+	// paused task returns PAUSED without advancing AppliedControlVersion, so the delayed resume
+	// can still queue the task after the pause settled locally. Treat that accepted reply as a
+	// superseded resume and issue a fresh stop with a higher version before reconciling again.
+	if act.resume != nil && out.err == nil && out.resp != nil && out.resp.Accepted &&
+		rec.TaskID == act.taskID && nibNodeGeneration(rec) == act.generation && cur.ManualPaused {
+		res := dispatchFoldResult{
+			priorStatus: rec.Status, priorErr: rec.ErrorMessage, supersededResume: true,
+		}
+		rec.Status = node.StatusRunning
+		rec.SubmitUnconfirmed = false
+		rec.ResumeInFlight = false
+		rec.NibPaused = false
+		cur.Status = RunStatusPausing
+		if res.priorStatus != rec.Status || res.priorErr != rec.ErrorMessage {
+			res.changed = snapshotNodeState(rec)
+		}
+		return res
+	}
+	// Fence the entire fold against the persisted dispatch intent before touching identity,
+	// decision state, status or error: a stop/resume that advanced the generation or control
+	// version owns the node now and this late reply is stale.
+	if rec.TaskID != act.taskID || nibNodeGeneration(rec) != act.generation ||
+		rec.ControlVersion != act.controlVersion {
+		return dispatchFoldResult{}
+	}
+	if out.taskID != "" && out.taskID != act.taskID {
+		return dispatchFoldResult{}
+	}
 	res := dispatchFoldResult{priorStatus: rec.Status, priorErr: rec.ErrorMessage}
 	switch {
 	case out.err == nil && out.resp != nil && out.resp.Status == node.StatusFailed:
+		rec.SubmitUnconfirmed = false
+		rec.ResumeInFlight = false
+		rec.NibPaused = false
 		rec.Status = node.StatusFailed
 		rec.ErrorMessage = out.resp.ErrorMessage
 		cur.Status = RunStatusFailed
 		cur.ErrorMessage = fmt.Sprintf("node %s failed: %s", act.canonAddr, rec.ErrorMessage)
 		res.failedRun = true
 	case out.err != nil || out.resp == nil || !out.resp.Accepted:
-		if rec.Status == node.StatusQueuedSlot {
-			rec.Status = node.StatusPending
-		}
-		if out.err != nil {
-			rec.ErrorMessage = out.err.Error()
-		} else if out.resp != nil && out.resp.ErrorMessage != "" {
-			rec.ErrorMessage = out.resp.ErrorMessage
-		}
+		res.invalidated = foldDispatchFailureLocked(rec, act, out)
 	default:
-		// Monotonic write-back: a node that already reported progress through OnNodeEvent
-		// while the RPC was in flight must never regress.
-		applyDispatchStatusLocked(rec, out.resp)
-		rec.ErrorMessage = ""
+		foldDispatchAcceptedLocked(rec, act, out)
 		res.dispatched = true
 	}
 	if res.priorStatus != rec.Status || res.priorErr != rec.ErrorMessage {
@@ -2883,8 +2978,70 @@ func foldDispatchOutcomeLocked(cur *persistedRunState, act dispatchNodeAction, o
 	return res
 }
 
+// foldDispatchFailureLocked records a rejected or failed dispatch outcome. A confirmed pre-submit
+// interception or a missing resume target clears the unusable identity so a later pass submits a
+// fresh generation instead of retrying a tombstoned task forever.
+func foldDispatchFailureLocked(rec *nodeStateRecord, act dispatchNodeAction, out dispatchCallOutcome) bool {
+	if isNibPreSubmitInterception(out.err) || (act.resume != nil && isNibTaskNotFound(out.err)) {
+		invalidateNibTaskIdentityLocked(rec, act.generation)
+		rec.ErrorMessage = ""
+		return true
+	}
+	if out.err == nil && out.resp != nil {
+		rec.SubmitUnconfirmed = false
+	}
+	if act.resume != nil && out.err == nil {
+		rec.ResumeInFlight = false
+	}
+	if rec.Status == node.StatusQueuedSlot {
+		rec.Status = node.StatusPending
+	}
+	if out.err != nil {
+		rec.ErrorMessage = out.err.Error()
+	} else if out.resp != nil && out.resp.ErrorMessage != "" {
+		rec.ErrorMessage = out.resp.ErrorMessage
+	}
+	return false
+}
+
+// foldDispatchAcceptedLocked applies an accepted SubmitTask or ResumeTask verdict.
+func foldDispatchAcceptedLocked(rec *nodeStateRecord, act dispatchNodeAction, out dispatchCallOutcome) {
+	rec.SubmitUnconfirmed = false
+	rec.ResumeInFlight = false
+	rec.NibPaused = false
+	if act.resume != nil && act.resume.RequireDecision {
+		rec.PendingDecisionID = ""
+		rec.DecisionAnswered = false
+	}
+	// Monotonic write-back: a node that already reported progress through OnNodeEvent
+	// while the RPC was in flight must never regress.
+	applyDispatchStatusLocked(rec, out.resp)
+	rec.ErrorMessage = ""
+}
+
+// invalidateNibTaskIdentityLocked abandons a nib identity nib confirmed was never created.
+func invalidateNibTaskIdentityLocked(rec *nodeStateRecord, generation uint64) {
+	if rec == nil {
+		return
+	}
+	if generation == 0 {
+		generation = nibNodeGeneration(rec)
+	}
+	rec.TaskID = ""
+	rec.Generation = generation + 1
+	rec.ControlVersion = 0
+	rec.PendingDecisionID = ""
+	rec.DecisionAnswered = false
+	rec.SubmitUnconfirmed = false
+	rec.ResumeInFlight = false
+	rec.NibPaused = false
+	if rec.Status == node.StatusQueuedSlot {
+		rec.Status = node.StatusPending
+	}
+}
+
 // applyReconcileDispatches fans out the pass' dispatches and folds the results in plan order.
-func (a *RunActor) applyReconcileDispatches(ctx context.Context, runID string, st *persistedRunState, plan reconcilePlanResult) (int, bool) {
+func (a *RunActor) applyReconcileDispatches(ctx context.Context, runID string, st *persistedRunState, plan reconcilePlanResult) (int, bool, error) {
 	dispatchedNow := 0
 	outcomes := a.dispatchNodes(ctx, runID, plan.dispatches)
 	// The calls ran concurrently, but the write-back is serialized in plan order: every node is
@@ -2898,6 +3055,11 @@ func (a *RunActor) applyReconcileDispatches(ctx context.Context, runID string, s
 		if lErr == nil && ok {
 			cur = loaded
 			res = foldDispatchOutcomeLocked(&cur, act, outcomes[i])
+			if res.invalidated && cur.Status == RunStatusRunning && !cur.ManualPaused {
+				// A confirmed tombstone/404 abandoned the dispatch identity. Re-plan once so an
+				// explicit resume submits the fresh generation in this same reconcile turn.
+				a.reconcileWake = true
+			}
 			if res.failedRun {
 				*st = cur
 			}
@@ -2913,10 +3075,15 @@ func (a *RunActor) applyReconcileDispatches(ctx context.Context, runID string, s
 			dispatchedNow++
 		}
 		if res.failedRun {
-			return dispatchedNow, true
+			return dispatchedNow, true, nil
+		}
+		if res.supersededResume {
+			if err := a.pauseSupersededResume(ctx, plan.dispatches[i].canonAddr); err != nil {
+				return dispatchedNow, false, err
+			}
 		}
 	}
-	return dispatchedNow, false
+	return dispatchedNow, false, nil
 }
 
 // applyReconcileEnqueues submits every queued merge candidate and folds the tickets back.
@@ -3234,7 +3401,7 @@ func (a *RunActor) reconcileLoopShouldContinue(ctx context.Context, plan reconci
 // neighbours' dispatches.
 func (a *RunActor) dispatchNodes(ctx context.Context, runID string, actions []dispatchNodeAction) []dispatchCallOutcome {
 	outs := make([]dispatchCallOutcome, len(actions))
-	if len(actions) == 0 || a.opts.NodeController == nil {
+	if len(actions) == 0 {
 		return outs
 	}
 	limit := defaultConcurrentDispatchLimit
@@ -3258,8 +3425,28 @@ func (a *RunActor) dispatchNodes(ctx context.Context, runID string, actions []di
 func (a *RunActor) startOrResumeNode(ctx context.Context, runID string, act dispatchNodeAction) dispatchCallOutcome {
 	stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultFastActorRPCTimeout)
 	defer cancelStep()
-	resp, err := a.opts.NodeController.StartOrResume(stepCtx, runID, act.canonAddr, act.req)
-	return dispatchCallOutcome{resp: resp, err: err}
+	_ = runID
+	bridge := a.nibBridge()
+	if bridge == nil {
+		return dispatchCallOutcome{err: ErrNibTaskClientMissing, taskID: act.taskID}
+	}
+	return startNibTaskNode(stepCtx, bridge, act)
+}
+
+// startNibTaskNode submits one node dispatch through nib/client and adapts the verdict.
+func startNibTaskNode(ctx context.Context, bridge *NibTaskBridge, act dispatchNodeAction) dispatchCallOutcome {
+	if act.resume != nil {
+		resp, err := bridge.Resume(ctx, *act.resume)
+		if err != nil {
+			return dispatchCallOutcome{err: err, taskID: act.taskID}
+		}
+		return dispatchCallOutcome{resp: nibResumeRespToStartResp(resp, act.epoch), taskID: act.taskID}
+	}
+	resp, taskID, err := bridge.DispatchWorker(ctx, act.generation, act.epoch, act.req)
+	if err != nil {
+		return dispatchCallOutcome{err: err, taskID: taskID}
+	}
+	return dispatchCallOutcome{resp: nibSubmitRespToStartResp(resp, act.epoch), taskID: taskID}
 }
 
 type reconcilePlanResult struct {
@@ -3466,8 +3653,10 @@ func (a *RunActor) planPausedReconcileLocked(
 			return res, nil
 		}
 	}
-	if !hasInFlightExecution(st) && st.Status != RunStatusPaused {
+	if st.Status != RunStatusPaused && pauseSettled(st) {
 		st.Status = RunStatusPaused
+		st.PauseGraceDeadline = time.Time{}
+		st.ForcePause = false
 		res.mutated = true
 		res.statusChanged = true
 	}
@@ -5379,7 +5568,7 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	rec.BaseSHA = baseSHA
 	rec.WorkBranch = gitx.WorkBranchName(runBranchNamespaces, st.RunID, rec.CanonicalAddress)
 
-	sysPrompt, promptStr, err := workerPrompts(mat, rec)
+	sysPrompt, promptStr, sysSensitive, promptSensitive, err := workerPrompts(mat, rec)
 	if err != nil {
 		return false, err
 	}
@@ -5428,6 +5617,7 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	}
 
 	*out = append(*out, a.newWorkerDispatchAction(st, currentPlan, rec, matJSON, sysPrompt, promptStr,
+		sysSensitive, promptSensitive,
 		repoURL, basedSource, baseSHA, tokenRef, sshKeyRef, envKeys, sensitiveVarValues,
 		sandboxes, harnesses, providers, mcpServers, mcpResources, toolsMap, toolEnvs, imports))
 	_ = evalScope
@@ -5435,16 +5625,39 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	return true, nil
 }
 
-func workerPrompts(mat WorkerConfig, rec *nodeStateRecord) (string, string, error) {
+func workerPrompts(mat WorkerConfig, rec *nodeStateRecord) (string, string, bool, bool, error) {
+	sysSensitive := ctyValueHasSensitiveMark(mat.SystemPrompt)
+	promptSensitive := ctyValueHasSensitiveMark(mat.Prompt)
 	sysPrompt, err := optionalCtyString(mat.SystemPrompt, rec.CanonicalAddress+".system_prompt")
 	if err != nil {
-		return "", "", err
+		return "", "", false, false, err
 	}
 	promptStr, err := optionalCtyString(mat.Prompt, rec.CanonicalAddress+".prompt")
 	if err != nil {
-		return "", "", err
+		return "", "", false, false, err
 	}
-	return sysPrompt, promptStr, nil
+	return sysPrompt, promptStr, sysSensitive, promptSensitive, nil
+}
+
+// ctyValueHasSensitiveMark reports whether a planned prompt carries a sensitivity mark, before the
+// shared JSON codec unmarks it for transport.
+func ctyValueHasSensitiveMark(val cty.Value) bool {
+	if val == cty.NilVal {
+		return false
+	}
+	if val.HasMark(golden.SensitiveMark) || val.HasMark("sensitive") {
+		return true
+	}
+	_, pathMarks := val.UnmarkDeepWithPaths()
+	for _, pathMark := range pathMarks {
+		if _, ok := pathMark.Marks[golden.SensitiveMark]; ok {
+			return true
+		}
+		if _, ok := pathMark.Marks["sensitive"]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func encodeWorkerConfig(mat WorkerConfig) ([]byte, error) {
@@ -5546,7 +5759,9 @@ func (a *RunActor) newWorkerDispatchAction(
 	currentPlan *plan.Plan,
 	rec *nodeStateRecord,
 	matJSON []byte,
-	sysPrompt, promptStr, repoURL, basedSource, baseSHA string,
+	sysPrompt, promptStr string,
+	sysSensitive, promptSensitive bool,
+	repoURL, basedSource, baseSHA string,
 	tokenRef, sshKeyRef *string,
 	envKeys, sensitiveVarValues []string,
 	sandboxes map[string]sandboxspec.SandboxConfig,
@@ -5561,8 +5776,15 @@ func (a *RunActor) newWorkerDispatchAction(
 	// The node fences branch registrations locally (slice 108b), so it needs the same protected
 	// source set the run ledger enforces. The set is read from the authoritative ledger snapshot.
 	protectedSources := slices.Clone(st.Ledger.ProtectedSources)
-	return dispatchNodeAction{
-		canonAddr: rec.CanonicalAddress,
+	generation := nibNodeGeneration(rec)
+	taskID := nibTaskID(st.RunID, rec.CanonicalAddress, NibTaskRoleWorker, generation)
+	prepareNibWorkerIdentity(rec, taskID, generation)
+	action := dispatchNodeAction{
+		canonAddr:      rec.CanonicalAddress,
+		taskID:         taskID,
+		generation:     generation,
+		controlVersion: rec.ControlVersion,
+		epoch:          rec.CurrentEpoch,
 		req: &node.StartOrResumeReq{
 			RunID:                 st.RunID,
 			NodeAddr:              rec.CanonicalAddress,
@@ -5582,6 +5804,8 @@ func (a *RunActor) newWorkerDispatchAction(
 			Worker:                matJSON,
 			SystemPrompt:          sysPrompt,
 			Prompt:                promptStr,
+			SystemPromptSensitive: sysSensitive,
+			PromptSensitive:       promptSensitive,
 			QCPrompt:              "",
 			Sandboxes:             sandboxes,
 			Harnesses:             harnesses,
@@ -5601,6 +5825,44 @@ func (a *RunActor) newWorkerDispatchAction(
 			WatchdogCheckInterval: st.WatchdogCheckInterval,
 		},
 	}
+	if prepareNibWorkerResume(rec, &action) {
+		return action
+	}
+	rec.SubmitUnconfirmed = true
+	return action
+}
+
+// prepareNibWorkerIdentity persists the deterministic dispatch identity before the turn unlocks
+// so a stop racing the SubmitTask HTTP call can fence this generation. A new generation starts at
+// ControlVersion 0 and never inherits a prior decision key.
+func prepareNibWorkerIdentity(rec *nodeStateRecord, taskID string, generation uint64) {
+	if rec.TaskID == taskID {
+		return
+	}
+	rec.TaskID = taskID
+	rec.Generation = generation
+	rec.ControlVersion = 0
+	rec.PendingDecisionID = ""
+	rec.DecisionAnswered = false
+	rec.NibPaused = false
+}
+
+// prepareNibWorkerResume reserves the next ControlVersion for a parked nib task before the
+// dispatch leaves the actor lock.
+func prepareNibWorkerResume(rec *nodeStateRecord, action *dispatchNodeAction) bool {
+	if !rec.NibPaused {
+		return false
+	}
+	req, ok := nibResumeRequestForNode(rec)
+	if !ok {
+		return false
+	}
+	rec.ControlVersion = req.ControlVersion
+	rec.ResumeInFlight = true
+	rec.SubmitUnconfirmed = false
+	action.controlVersion = req.ControlVersion
+	action.resume = &req
+	return true
 }
 
 // OnNodeEvent handles NodeActor lifecycle transitions and fallback rework cascades.
@@ -5730,6 +5992,7 @@ func (a *RunActor) reduceNodeEventLocked(st *persistedRunState, loaded *plan.Loa
 	if notice.Epoch > rec.CurrentEpoch {
 		rec.CurrentEpoch = notice.Epoch
 	}
+	applyNodeDecisionCardLocked(rec, notice.DecisionCard)
 	prevStatus := st.Status
 	nodePrevStatus := rec.Status
 	nodePrevErr := rec.ErrorMessage
@@ -5764,6 +6027,31 @@ func (a *RunActor) reduceNodeEventLocked(st *persistedRunState, loaded *plan.Loa
 	}
 	delta.topologyTouched = rec.ParentDynamicAddr != "" || len(effects.resetActs) > 0 || effects.advance != nil || len(effects.cancelMerges) > 0
 	return effects, delta, nil, nil
+}
+
+// applyNodeDecisionCardLocked tracks the authoritative decision key and its answered readiness
+// separately. An answered card keeps its exact CardID until an accepted nib ResumeTask consumes it.
+func applyNodeDecisionCardLocked(rec *nodeStateRecord, card *node.DecisionCard) {
+	if rec == nil || card == nil {
+		return
+	}
+	cardID := strings.TrimSpace(card.CardID)
+	if cardID == "" {
+		return
+	}
+	switch card.Status {
+	case node.DecisionStatusPending:
+		// A late redelivery of the same pending card must not downgrade an already recorded answer.
+		if rec.PendingDecisionID != cardID {
+			rec.PendingDecisionID = cardID
+			rec.DecisionAnswered = false
+		}
+	case node.DecisionStatusAnswered:
+		if rec.PendingDecisionID == "" || rec.PendingDecisionID == cardID {
+			rec.PendingDecisionID = cardID
+			rec.DecisionAnswered = true
+		}
+	}
 }
 
 // finishNodeEvent publishes the projection and runs the outside-the-lock RPCs.
@@ -5927,6 +6215,7 @@ func (a *RunActor) applyNodeStatusEventLocked(st *persistedRunState, loaded *pla
 	switch notice.Status {
 	case node.StatusQueuedSlot, node.StatusRunning:
 		rec.Status = notice.Status
+		rec.NibPaused = false
 		if notice.Status == node.StatusRunning {
 			rec.ErrorMessage = ""
 		}
@@ -5942,9 +6231,11 @@ func (a *RunActor) applyNodeStatusEventLocked(st *persistedRunState, loaded *pla
 			effects.shouldReconcile = true
 		}
 	case node.StatusWaitingHuman:
+		rec.NibPaused = false
 		applyNodeWaitingHumanEventLocked(st, rec)
 	case node.StatusPaused:
 		rec.Status = node.StatusPaused
+		rec.NibPaused = true
 		if (st.ManualPaused || st.Status == RunStatusPausing) && !hasInFlightExecution(st) {
 			st.Status = RunStatusPaused
 		}
@@ -5952,10 +6243,12 @@ func (a *RunActor) applyNodeStatusEventLocked(st *persistedRunState, loaded *pla
 		// PAUSED state and apply the resume instead of leaving the run parked.
 		effects.shouldReconcile = !st.ManualPaused || (st.Status == RunStatusPaused && st.ResumeQueued)
 	case node.StatusSucceeded:
+		rec.NibPaused = false
 		a.applyNodeSucceededEventLocked(st, loaded, rec, notice)
 		effects.shouldReconcile = true
 	case node.StatusFailed:
 		rec.Status = node.StatusFailed
+		rec.NibPaused = false
 		rec.ErrorMessage = notice.ErrorMessage
 		if notice.ErrorMessage == "" && notice.Outcome != nil {
 			rec.ErrorMessage = notice.Outcome.FailureReason
@@ -6218,11 +6511,29 @@ func (a *RunActor) executeNodeEventActions(ctx context.Context, st persistedRunS
 }
 
 func isDuplicateAckedNodeEvent(rec *nodeStateRecord, notice *node.NodeEventNotification) bool {
-	return rec != nil &&
-		notice != nil &&
-		rec.LastAckedEventEpoch != 0 &&
-		rec.LastAckedEventEpoch == notice.Epoch &&
-		rec.LastAckedEventStatus == notice.Status
+	if rec == nil || notice == nil || rec.LastAckedEventEpoch == 0 ||
+		rec.LastAckedEventEpoch != notice.Epoch || rec.LastAckedEventStatus != notice.Status {
+		return false
+	}
+	return duplicateDecisionCardTracked(rec, notice.DecisionCard)
+}
+
+// duplicateDecisionCardTracked reports whether an already acknowledged event's decision card
+// carries no new decision state. An ANSWERED card on a paused node keeps the same epoch and status
+// as the earlier PENDING card, so status equality alone must not swallow it.
+func duplicateDecisionCardTracked(rec *nodeStateRecord, card *node.DecisionCard) bool {
+	if card == nil {
+		return true
+	}
+	cardID := strings.TrimSpace(card.CardID)
+	switch card.Status {
+	case node.DecisionStatusPending:
+		return rec.PendingDecisionID == cardID
+	case node.DecisionStatusAnswered:
+		return rec.PendingDecisionID == cardID && rec.DecisionAnswered
+	default:
+		return false
+	}
 }
 
 // isSupersededSameEpochProgressEvent reports whether a plain progress notification for the same
@@ -6869,9 +7180,16 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 	}
 	a.mu.Unlock()
 
-	a.pauseWorkers(ctx, st.RunID, toPause, force, req.Reason)
+	pauseErr := a.pauseWorkers(ctx, st.RunID, toPause, force, req.Reason)
 	if force {
 		a.forcePauseMerges(ctx, toCancel)
+	}
+	if pauseErr != nil && force {
+		if cur, ok, _ := a.loadStateLocked(ctx); ok {
+			st = cur
+		}
+		a.syncOperatorAndEvents(ctx, st)
+		return nil, pauseErr
 	}
 
 	// Re-read the authoritative state: NodeActor.PauseNode settles QUEUED_SLOT/PENDING nodes without
@@ -6881,7 +7199,7 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 	a.mu.Lock()
 	cur, ok, _ := a.loadStateLocked(ctx)
 	if ok {
-		needWake = a.settlePausedRunLocked(ctx, &cur, force)
+		needWake = a.settlePausedRunLocked(ctx, &cur)
 		st = cur
 	}
 	a.mu.Unlock()
@@ -6959,6 +7277,9 @@ func (a *RunActor) applyPauseIntentLocked(st *persistedRunState, req *PauseRunRe
 	// deadline, a re-entrant pause keeps it unless the caller supplies a new value, and the forced
 	// path never leaves a deadline behind.
 	applyPauseGraceDeadline(a, st, req, force, prev)
+	if force {
+		st.ForcePause = true
+	}
 	if prev != RunStatusPausing && prev != RunStatusPaused {
 		st.PausedAt = a.opts.Clock()
 	}
@@ -6968,7 +7289,7 @@ func (a *RunActor) applyPauseIntentLocked(st *persistedRunState, req *PauseRunRe
 	for canon, rec := range st.Nodes {
 		// A host whose own work already finished is only projected as RUNNING because its `after`
 		// chain is outstanding; it holds no worker execution, so pausing it is meaningless.
-		if rec.Kind == "worker" && isNodeSlotActive(rec.Status) && !hasIncompleteAfterChain(rec) {
+		if nibWorkerNeedsStop(rec) {
 			toPause = append(toPause, canon)
 		}
 		if force && rec.Kind == "merge" && rec.RepoURL != "" && rec.TargetBranch != "" {
@@ -6985,10 +7306,13 @@ func (a *RunActor) applyPauseIntentLocked(st *persistedRunState, req *PauseRunRe
 	}
 	sort.Strings(toPause)
 
-	if force || !hasInFlightExecution(st) {
-		st.Status = RunStatusPaused
-	} else {
+	if hasInFlightExecution(st) {
 		st.Status = RunStatusPausing
+		return toPause, toCancel
+	}
+	st.Status = RunStatusPaused
+	if force {
+		st.ForcePause = false
 	}
 	return toPause, toCancel
 }
@@ -7005,18 +7329,35 @@ func applyPauseGraceDeadline(a *RunActor, st *persistedRunState, req *PauseRunRe
 }
 
 // settlePausedRunLocked converges PAUSING to PAUSED after the node RPCs and reports a queued resume.
-func (a *RunActor) settlePausedRunLocked(ctx context.Context, st *persistedRunState, force bool) bool {
-	switch {
-	case force:
+func (a *RunActor) settlePausedRunLocked(ctx context.Context, st *persistedRunState) bool {
+	if st.Status == RunStatusPausing && pauseSettled(st) {
 		st.Status = RunStatusPaused
 		st.PauseGraceDeadline = time.Time{}
+		st.ForcePause = false
 		_ = a.saveStateLocked(ctx, *st)
-	case st.Status == RunStatusPausing && !hasInFlightExecution(st):
-		st.Status = RunStatusPaused
-		st.PauseGraceDeadline = time.Time{}
-		_ = a.saveStateLocked(ctx, *st)
+		if st.ResumeQueued {
+			a.reconcileWake = true
+		}
 	}
 	return st.Status == RunStatusPaused && st.ResumeQueued
+}
+
+// pauseSettled reports whether a pause can converge without leaving runnable nib work behind.
+// A forced pause only waits for active worker tasks that still need cancellation; running
+// after-chain steps are not pausable and must not keep the run in PAUSING forever.
+func pauseSettled(st *persistedRunState) bool {
+	if st == nil {
+		return true
+	}
+	if st.ForcePause {
+		for _, rec := range st.Nodes {
+			if nibWorkerNeedsStop(rec) {
+				return false
+			}
+		}
+		return true
+	}
+	return !hasInFlightExecution(st)
 }
 
 // pausingTickActionsLocked computes the PAUSING tick intents. It is a pure calculation that issues
@@ -7032,11 +7373,17 @@ func (a *RunActor) pausingTickActionsLocked(st *persistedRunState) pausingTickAc
 	for canon, rec := range st.Nodes {
 		// A host whose own work already finished and is only projected as RUNNING because its
 		// `after` chain is outstanding holds no worker execution: never re-ask or kill it.
-		if rec.Kind == "worker" && isNodeSlotActive(rec.Status) && !hasIncompleteAfterChain(rec) {
+		if nibWorkerNeedsStop(rec) {
 			active = append(active, canon)
 		}
 	}
 	sort.Strings(active)
+	if st.ForcePause {
+		tick.force = true
+		tick.forceNodes = active
+		tick.forceMerges = pauseForceMergeActions(st, "pause:force")
+		return tick
+	}
 
 	expired := !st.PauseGraceDeadline.IsZero() && !a.opts.Clock().Before(st.PauseGraceDeadline)
 	if !expired {
@@ -7046,64 +7393,279 @@ func (a *RunActor) pausingTickActionsLocked(st *persistedRunState) pausingTickAc
 
 	tick.force = true
 	tick.forceNodes = active
-	for canon, rec := range st.Nodes {
-		// Queued merge tickets are never cancelled by a cooperative pause (design D10); only the
-		// forced grace-expiry path reproduces the Pause Immediate cancellation.
-		if rec.Kind == "merge" && rec.RepoURL != "" && rec.TargetBranch != "" {
-			tick.forceMerges = append(tick.forceMerges, cancelMergeAction{
-				repoURL:      rec.RepoURL,
-				targetBranch: rec.TargetBranch,
-				req: &mergeapi.CancelByRunReq{
-					RunID:         st.RunID,
-					MergeNodeAddr: canon,
-					Reason:        "pause:grace_expired",
-				},
-			})
-		}
-	}
+	tick.forceMerges = pauseForceMergeActions(st, "pause:grace_expired")
+	st.ForcePause = true
 	st.PauseGraceDeadline = time.Time{}
-	st.Status = RunStatusPaused
 	return tick
+}
+
+// pauseForceMergeActions returns the queued merge tickets a forced pause must cancel.
+func pauseForceMergeActions(st *persistedRunState, reason string) []cancelMergeAction {
+	var actions []cancelMergeAction
+	for canon, rec := range st.Nodes {
+		if rec.Kind != "merge" || rec.RepoURL == "" || rec.TargetBranch == "" {
+			continue
+		}
+		actions = append(actions, cancelMergeAction{
+			repoURL:      rec.RepoURL,
+			targetBranch: rec.TargetBranch,
+			req: &mergeapi.CancelByRunReq{
+				RunID:         st.RunID,
+				MergeNodeAddr: canon,
+				Reason:        reason,
+			},
+		})
+	}
+	return actions
 }
 
 // executePausingTickActions runs the tick outside a.mu. A forced tick reloads the state it just
 // mutated: updateNodeEpochFromRPC writes storage only, so the planner snapshot would otherwise
 // publish a PAUSED run whose node records still look alive.
-func (a *RunActor) executePausingTickActions(ctx context.Context, st persistedRunState, tick pausingTickActions) persistedRunState {
+func (a *RunActor) executePausingTickActions(ctx context.Context, st persistedRunState, tick pausingTickActions) (persistedRunState, error) {
 	if tick.force {
-		a.pauseWorkers(ctx, st.RunID, tick.forceNodes, true, "pause_grace_expired")
+		pauseErr := a.pauseWorkers(ctx, st.RunID, tick.forceNodes, true, "pause_grace_expired")
 		if len(tick.forceMerges) > 0 && a.opts.MergeController != nil {
 			a.forcePauseMerges(ctx, tick.forceMerges)
 		}
 		a.mu.Lock()
 		cur, ok, err := a.loadStateLocked(ctx)
+		if err == nil && ok {
+			a.settlePausedRunLocked(ctx, &cur)
+		}
 		a.mu.Unlock()
-		if err != nil || !ok {
-			return st
+		if err != nil {
+			return st, err
+		}
+		if !ok {
+			return st, pauseErr
 		}
 		a.syncOperatorAndEvents(ctx, cur)
-		return cur
+		return cur, pauseErr
 	}
-	a.pauseWorkers(ctx, st.RunID, tick.resendNodes, false, "pause_resend")
-	return st
+	return st, a.pauseWorkers(ctx, st.RunID, tick.resendNodes, false, "pause_resend")
 }
 
 // pauseWorkers asks every collected worker host to hand in its work. The RPC is idempotent, so a
-// repeated pause re-sends it, and a forced pause aborts the container instead. Node-side errors are
-// deliberately ignored: the run state already carries the pause intent and reconcile re-drives it.
-func (a *RunActor) pauseWorkers(ctx context.Context, runID string, toPause []string, force bool, reason string) {
-	if a.opts.NodeController == nil {
-		return
+// repeated pause re-sends it, and a forced pause aborts the container instead.
+func (a *RunActor) pauseWorkers(ctx context.Context, runID string, toPause []string, force bool, reason string) error {
+	_ = runID
+	bridge := a.nibBridge()
+	if bridge == nil {
+		if len(toPause) > 0 {
+			return ErrNibTaskClientMissing
+		}
+		return nil
 	}
-	for _, canon := range toPause {
-		resp, pErr := a.opts.NodeController.PauseNode(ctx, runID, canon, &node.PauseNodeReq{
-			Force:  force,
-			Reason: reason,
-		})
-		if pErr == nil && resp != nil {
-			a.updateNodeEpochFromRPC(ctx, canon, resp.Epoch, resp.Status)
+	return a.pauseNibTasks(ctx, bridge, toPause, force, reason)
+}
+
+// pauseNibTasks advances each task's ControlVersion and issues PauseTask/CancelTask through nib,
+// folding every accepted outcome into the matching node record.
+func (a *RunActor) pauseNibTasks(ctx context.Context, bridge *NibTaskBridge, toPause []string, force bool, reason string) error {
+	targets, err := a.advanceNibControlTargets(ctx, toPause)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, target := range targets {
+		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultFastActorRPCTimeout)
+		var status model.TaskStatus
+		var accepted bool
+		var callErr error
+		if force {
+			resp, cErr := bridge.Cancel(stepCtx, target.taskID, target.generation, target.controlVersion, reason)
+			callErr = cErr
+			if resp != nil {
+				status, accepted = resp.Status, resp.Accepted
+			}
+		} else {
+			resp, pErr := bridge.Pause(stepCtx, target.taskID, target.generation, target.controlVersion, reason)
+			callErr = pErr
+			if resp != nil {
+				status, accepted = resp.Status, resp.Accepted
+			}
+		}
+		cancelStep()
+		if callErr != nil {
+			if firstErr == nil {
+				firstErr = callErr
+			}
+			continue
+		}
+		if !accepted {
+			continue
+		}
+		if fErr := a.foldNibPauseOutcome(ctx, target, status, force); fErr != nil && firstErr == nil {
+			firstErr = fErr
 		}
 	}
+	return firstErr
+}
+
+// pauseSupersededResume fences an accepted resume that raced a newer pause. The stop reuses the
+// run's current force intent and bumps ControlVersion past the accepted resume so nib cannot stay
+// queued behind a locally settled PAUSED run.
+func (a *RunActor) pauseSupersededResume(ctx context.Context, canon string) error {
+	bridge := a.nibBridge()
+	if bridge == nil {
+		return ErrNibTaskClientMissing
+	}
+	a.mu.Lock()
+	cur, ok, loadErr := a.loadStateLocked(ctx)
+	rec := cur.Nodes[canon]
+	manualPaused := ok && cur.ManualPaused
+	force := cur.ForcePause
+	var taskID string
+	var generation uint64
+	if rec != nil {
+		taskID = strings.TrimSpace(rec.TaskID)
+		generation = nibNodeGeneration(rec)
+	}
+	a.mu.Unlock()
+	if loadErr != nil || !manualPaused || taskID == "" {
+		return loadErr
+	}
+	stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultFastActorRPCTimeout)
+	snapshot, getErr := bridge.GetTask(stepCtx, taskID, generation)
+	cancelStep()
+	if getErr != nil && !isNibTaskNotFound(getErr) {
+		return getErr
+	}
+	if getErr == nil && snapshot != nil && snapshot.Found && snapshot.Status == model.TaskStatusPausing {
+		return a.markSupersededResumePausing(ctx, canon, taskID, generation)
+	}
+	if getErr == nil && snapshot != nil && snapshot.Found &&
+		snapshot.Status != model.TaskStatusPaused && !snapshot.Status.IsTerminal() {
+		return a.pauseNibTasks(ctx, bridge, []string{canon}, force, "superseded_resume")
+	}
+	return a.foldSupersededResumePaused(ctx, canon, taskID, generation)
+}
+
+// markSupersededResumePausing keeps the node active when nib is already converging a lease release.
+func (a *RunActor) markSupersededResumePausing(ctx context.Context, canon, taskID string, generation uint64) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, ok, err := a.loadStateLocked(ctx)
+	if err != nil || !ok || !cur.ManualPaused {
+		return err
+	}
+	rec := cur.Nodes[canon]
+	if rec == nil || rec.TaskID != taskID || nibNodeGeneration(rec) != generation {
+		return nil
+	}
+	rec.Status = node.StatusRunning
+	rec.ResumeInFlight = false
+	rec.SubmitUnconfirmed = false
+	cur.Status = RunStatusPausing
+	a.reconcileWake = true
+	return a.saveStateLocked(ctx, cur)
+}
+
+// foldSupersededResumePaused restores the locally parked state after nib confirms the delayed
+// resume did not leave runnable work behind.
+func (a *RunActor) foldSupersededResumePaused(ctx context.Context, canon, taskID string, generation uint64) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, ok, err := a.loadStateLocked(ctx)
+	if err != nil || !ok {
+		return err
+	}
+	rec := cur.Nodes[canon]
+	if rec == nil || rec.TaskID != taskID || nibNodeGeneration(rec) != generation {
+		return nil
+	}
+	rec.Status = node.StatusPaused
+	rec.ResumeInFlight = false
+	rec.SubmitUnconfirmed = false
+	rec.NibPaused = true
+	rec.ErrorMessage = ""
+	if cur.ManualPaused {
+		a.settlePausedRunLocked(ctx, &cur)
+	}
+	return a.saveStateLocked(ctx, cur)
+}
+
+// foldNibPauseOutcome CAS-applies an accepted pause/cancel verdict to the matching generation.
+func (a *RunActor) foldNibPauseOutcome(ctx context.Context, target nibControlTarget, status model.TaskStatus, force bool) error {
+	if !force && status != model.TaskStatusPaused && status != model.TaskStatusPausing {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, ok, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	rec := cur.Nodes[target.canon]
+	if rec == nil || strings.TrimSpace(rec.TaskID) != target.taskID ||
+		nibNodeGeneration(rec) != target.generation || rec.ControlVersion > target.controlVersion {
+		return nil
+	}
+	switch {
+	case status == model.TaskStatusPausing:
+		// Nib has accepted the stop but still holds an execution lease. Keep the node active
+		// even when the pre-pause status was PENDING (an unconfirmed submit or resume), so the
+		// run stays PAUSING and reconcile continues until nib confirms PAUSED.
+		rec.Status = node.StatusRunning
+		if cur.ManualPaused && cur.Status == RunStatusPaused {
+			cur.Status = RunStatusPausing
+		}
+		rec.NibPaused = false
+		rec.ControlVersion = target.controlVersion
+	case status == model.TaskStatusPaused && !force:
+		rec.Status = node.StatusPaused
+		rec.ErrorMessage = ""
+		rec.SubmitUnconfirmed = false
+		rec.ResumeInFlight = false
+		rec.NibPaused = true
+		rec.ControlVersion = target.controlVersion
+		if cur.ManualPaused {
+			a.settlePausedRunLocked(ctx, &cur)
+		}
+	case status == model.TaskStatusCanceled && force:
+		// CANCELED is terminal in nib: the next resume must submit a fresh generation.
+		rec.Status = node.StatusPaused
+		rec.Generation = target.generation + 1
+		rec.CurrentEpoch++
+		rec.TaskID = ""
+		rec.ControlVersion = 0
+		rec.PendingDecisionID = ""
+		rec.DecisionAnswered = false
+		rec.SubmitUnconfirmed = false
+		rec.ResumeInFlight = false
+		rec.NibPaused = false
+		rec.ErrorMessage = ""
+		if cur.ManualPaused {
+			a.settlePausedRunLocked(ctx, &cur)
+		}
+	default:
+		return nil
+	}
+	return a.saveStateLocked(ctx, cur)
+}
+
+// cancelNibTasksForDelete cancels every owned nib task generation and reports failure before cleanup.
+func (a *RunActor) cancelNibTasksForDelete(ctx context.Context, bridge *NibTaskBridge, toCancel []string) error {
+	targets, err := a.advanceNibControlTargets(ctx, toCancel)
+	if err != nil {
+		return err
+	}
+	for _, target := range targets {
+		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultFastActorRPCTimeout)
+		resp, cErr := bridge.Cancel(stepCtx, target.taskID, target.generation, target.controlVersion, "delete_run")
+		cancelStep()
+		if cErr != nil {
+			return fmt.Errorf("run: cancel nib task %s: %w", target.taskID, cErr)
+		}
+		if resp == nil || !resp.Accepted {
+			return fmt.Errorf("run: cancel nib task %s was not accepted", target.taskID)
+		}
+	}
+	return nil
 }
 
 // forcePauseMerges reproduces the forced-termination half of a pause for merge hosts: it cancels
@@ -7170,7 +7732,9 @@ func (a *RunActor) ResumeRun(ctx context.Context, _ *ResumeRunReq) (*ResumeRunRe
 	}
 	a.mu.Unlock()
 
-	a.wakeAnsweredWaitingWorkers(ctx, st.RunID, waitingWorkers)
+	if wErr := a.wakeAnsweredWaitingWorkers(ctx, st.RunID, waitingWorkers); wErr != nil {
+		return nil, wErr
+	}
 	a.mu.Lock()
 	if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok {
 		st = cur
@@ -7225,6 +7789,7 @@ func (a *RunActor) applyResumeReducerLocked(st *persistedRunState) []string {
 	st.ErrorMessage = ""
 	st.ResumeQueued = false
 	st.PauseGraceDeadline = time.Time{}
+	st.ForcePause = false
 
 	var waitingWorkers []string
 	for canon, rec := range st.Nodes {
@@ -7303,56 +7868,320 @@ func resumeNodeRecord(st *persistedRunState, canon string, rec *nodeStateRecord)
 // wakeAnsweredWaitingWorkers hands the WAITING_HUMAN workers of a resume whose cards were already
 // answered back to the scheduler. Clearing the pause flag alone would strand them forever, because
 // nothing else re-drives a parked worker that has no pending human input left.
-func (a *RunActor) wakeAnsweredWaitingWorkers(ctx context.Context, runID string, waitingWorkers []string) {
-	if a.opts.NodeController == nil || len(waitingWorkers) == 0 {
-		return
-	}
-	var answeredWaiting []string
-	for _, canon := range waitingWorkers {
-		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultFastActorRPCTimeout)
-		ns, gErr := a.opts.NodeController.GetNodeState(stepCtx, runID, canon)
-		cancelStep()
-		if gErr != nil || ns == nil {
-			continue
+func (a *RunActor) wakeAnsweredWaitingWorkers(ctx context.Context, runID string, waitingWorkers []string) error {
+	_ = runID
+	bridge := a.nibBridge()
+	if bridge == nil {
+		if len(waitingWorkers) > 0 {
+			return ErrNibTaskClientMissing
 		}
-		hasPending := false
-		for i := range ns.DecisionCards {
-			if ns.DecisionCards[i].Status == node.DecisionStatusPending {
-				hasPending = true
-				break
-			}
-		}
-		if !hasPending {
-			answeredWaiting = append(answeredWaiting, canon)
+		return nil
+	}
+	return a.resumeNibTasks(ctx, bridge)
+}
+
+// nibResumeTarget pairs one canonical node address with its validated resume fence.
+type nibResumeTarget struct {
+	canon string
+	req   NibResumeRequest
+}
+
+// resumeNibTasks resumes every nib task that a run resume parked or an answered human decision
+// released, enforcing the two-key fence before any HTTP call so a stale ControlVersion or
+// mismatched DecisionID never reaches nib.
+func (a *RunActor) resumeNibTasks(ctx context.Context, bridge *NibTaskBridge) error {
+	targets, err := a.reserveNibResumeTargets(ctx)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, target := range targets {
+		if err := a.resumeOneNibTask(ctx, bridge, target); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
-	if len(answeredWaiting) == 0 {
-		return
+	return firstErr
+}
+
+// resumeOneNibTask issues one reserved ResumeTask and folds its outcome into the exact target.
+func (a *RunActor) resumeOneNibTask(ctx context.Context, bridge *NibTaskBridge, target nibResumeTarget) error {
+	stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultFastActorRPCTimeout)
+	resp, rErr := bridge.Resume(stepCtx, target.req)
+	cancelStep()
+	switch {
+	case errors.Is(rErr, ErrNibResumeFenceInvalid):
+		return a.releaseNibResumeReservation(ctx, target.canon, target.req)
+	case isNibTaskNotFound(rErr):
+		return a.invalidateMissingNibTask(ctx, target.canon, target.req)
+	case rErr != nil:
+		if pErr := a.reconcileSupersededResumeAfterError(ctx, target.canon, target.req); pErr != nil {
+			return errors.Join(rErr, pErr)
+		}
+		return rErr
+	case resp == nil || !resp.Accepted:
+		return a.releaseNibResumeReservation(ctx, target.canon, target.req)
+	default:
+		superseded, err := a.recordNibTaskResumedOutcome(ctx, target.canon, target.req, resp.Status)
+		if err != nil || !superseded {
+			return err
+		}
+		return a.pauseSupersededResume(ctx, target.canon)
 	}
+}
+
+// reconcileSupersededResumeAfterError handles an ambiguous resume RPC failure: nib may have
+// accepted the resume before the reply was lost while a newer manual pause already parked the
+// run. Querying and re-stopping the matching task prevents queued work from surviving the stop.
+func (a *RunActor) reconcileSupersededResumeAfterError(ctx context.Context, canon string, req NibResumeRequest) error {
+	a.mu.Lock()
+	cur, ok, err := a.loadStateLocked(ctx)
+	if err != nil || !ok {
+		a.mu.Unlock()
+		return err
+	}
+	rec := cur.Nodes[canon]
+	manualPaused := cur.ManualPaused
+	matches := rec != nil && rec.TaskID == req.TaskID && nibNodeGeneration(rec) == req.Generation
+	a.mu.Unlock()
+	if !manualPaused || !matches {
+		return nil
+	}
+	return a.pauseSupersededResume(ctx, canon)
+}
+
+// reserveNibResumeTargets snapshots every node eligible for a nib ResumeTask and durably
+// reserves its next ControlVersion before any HTTP call. A pause or cancel that arrives while
+// the resume RPC is in flight therefore advances past the reserved version and fences nib.
+func (a *RunActor) reserveNibResumeTargets(ctx context.Context) ([]nibResumeTarget, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	cur, ok, lErr := a.loadStateLocked(ctx)
-	if lErr != nil || !ok || cur.ManualPaused {
-		return
+	if lErr != nil {
+		return nil, lErr
 	}
-	mutated := false
-	for _, canon := range answeredWaiting {
+	if !ok || cur.ManualPaused {
+		return nil, nil
+	}
+	canons := make([]string, 0, len(cur.Nodes))
+	for canon := range cur.Nodes {
+		canons = append(canons, canon)
+	}
+	sort.Strings(canons)
+	dynActive := dynamicSiblingActiveCounts(cur.Nodes)
+	targets := make([]nibResumeTarget, 0, len(canons))
+	for _, canon := range canons {
 		rec := cur.Nodes[canon]
-		if rec == nil || rec.Status != node.StatusWaitingHuman {
+		req, eligible := nibResumeRequestForNode(rec)
+		if !eligible {
 			continue
 		}
-		rec.Status = node.StatusPending
-		rec.ErrorMessage = ""
-		mutated = true
-		if rec.ParentDynamicAddr != "" {
-			if parent := cur.Nodes[rec.ParentDynamicAddr]; parent != nil && parent.DynamicExpanded && parent.Status != node.StatusSucceeded {
-				updateDynamicAggregateStatus(&cur, parent)
-			}
+		if !dynamicResumeSlotAvailable(cur.Nodes, rec, dynActive) {
+			continue
+		}
+		if fErr := validateNibResumeFence(req); fErr != nil {
+			continue
+		}
+		cur.Nodes[canon].ControlVersion = req.ControlVersion
+		cur.Nodes[canon].ResumeInFlight = true
+		targets = append(targets, nibResumeTarget{canon: canon, req: req})
+	}
+	if len(targets) > 0 {
+		if sErr := a.saveStateLocked(ctx, cur); sErr != nil {
+			return nil, sErr
 		}
 	}
-	if mutated {
-		_ = a.saveStateLocked(ctx, cur)
+	return targets, nil
+}
+
+// dynamicSiblingActiveCounts returns the active instance count per dynamic_worker parent.
+func dynamicSiblingActiveCounts(nodes map[string]*nodeStateRecord) map[string]int {
+	active := make(map[string]int)
+	for _, rec := range nodes {
+		if rec == nil || rec.ParentDynamicAddr == "" || !isDynamicSiblingActive(rec.Status) {
+			continue
+		}
+		active[rec.ParentDynamicAddr]++
 	}
+	return active
+}
+
+// dynamicResumeSlotAvailable defers a parked PENDING dynamic instance when both parallelism slots
+// are occupied. A WAITING_HUMAN sibling already owns its slot, so resuming its answer never
+// increases the active count.
+func dynamicResumeSlotAvailable(nodes map[string]*nodeStateRecord, rec *nodeStateRecord, active map[string]int) bool {
+	if rec == nil || rec.ParentDynamicAddr == "" {
+		return true
+	}
+	parent := nodes[rec.ParentDynamicAddr]
+	if parent == nil || parent.Parallelism == nil || *parent.Parallelism < 1 {
+		return true
+	}
+	if rec.Status == node.StatusWaitingHuman {
+		return true
+	}
+	if active[rec.ParentDynamicAddr] >= *parent.Parallelism {
+		return false
+	}
+	active[rec.ParentDynamicAddr]++
+	return true
+}
+
+// nibResumeRequestForNode builds the two-key resume fence for one node. A WAITING_HUMAN node is
+// only resumable once its authoritative card was answered; an unanswered pending key is never
+// copied onto both sides of the comparison.
+func nibResumeRequestForNode(rec *nodeStateRecord) (NibResumeRequest, bool) {
+	if rec == nil || strings.TrimSpace(rec.TaskID) == "" || rec.ControlVersion == ^uint64(0) {
+		return NibResumeRequest{}, false
+	}
+	requireDecision := false
+	switch rec.Status {
+	case node.StatusPending:
+		// A paused node that already had its card answered stays PENDING after the resume
+		// rewind; its exact key must still fence the ResumeTask that leaves PAUSED/DECISION_ANSWERED.
+		if rec.DecisionAnswered {
+			if strings.TrimSpace(rec.PendingDecisionID) == "" {
+				return NibResumeRequest{}, false
+			}
+			requireDecision = true
+		} else if strings.TrimSpace(rec.PendingDecisionID) != "" {
+			return NibResumeRequest{}, false
+		}
+	case node.StatusWaitingHuman:
+		if !rec.DecisionAnswered || strings.TrimSpace(rec.PendingDecisionID) == "" {
+			return NibResumeRequest{}, false
+		}
+		requireDecision = true
+	default:
+		return NibResumeRequest{}, false
+	}
+	decisionID := ""
+	if requireDecision {
+		decisionID = strings.TrimSpace(rec.PendingDecisionID)
+	}
+	return NibResumeRequest{
+		TaskID:                rec.TaskID,
+		Generation:            nibNodeGeneration(rec),
+		AppliedControlVersion: rec.ControlVersion,
+		ControlVersion:        rec.ControlVersion + 1,
+		RequireDecision:       requireDecision,
+		PendingDecisionID:     decisionID,
+		DecisionID:            decisionID,
+	}, true
+}
+
+// recordNibTaskResumed CAS-applies an accepted resume reply. A reply that lost the race to a newer
+// generation, control version, pause intent or decision key is discarded instead of rolling back.
+func (a *RunActor) recordNibTaskResumed(ctx context.Context, canon string, req NibResumeRequest, status model.TaskStatus) error {
+	_, err := a.recordNibTaskResumedOutcome(ctx, canon, req, status)
+	return err
+}
+
+func (a *RunActor) recordNibTaskResumedOutcome(ctx context.Context, canon string, req NibResumeRequest, status model.TaskStatus) (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, ok, lErr := a.loadStateLocked(ctx)
+	if lErr != nil {
+		return false, lErr
+	}
+	if !ok {
+		return false, nil
+	}
+	rec := cur.Nodes[canon]
+	if rec == nil || rec.TaskID != req.TaskID || nibNodeGeneration(rec) != req.Generation {
+		return false, nil
+	}
+	if cur.ManualPaused {
+		rec.Status = node.StatusRunning
+		rec.SubmitUnconfirmed = false
+		rec.ResumeInFlight = false
+		rec.NibPaused = false
+		cur.Status = RunStatusPausing
+		return true, a.saveStateLocked(ctx, cur)
+	}
+	if !nibResumeReplyStillApplies(rec, req) {
+		return false, nil
+	}
+	rec.ResumeInFlight = false
+	rec.NibPaused = false
+	rec.ControlVersion = req.ControlVersion
+	rec.PendingDecisionID = ""
+	rec.DecisionAnswered = false
+	rec.Status = node.StatusQueuedSlot
+	if mapped := nibTaskStatusToNodeStatus(status); mapped == node.StatusQueuedSlot || mapped == node.StatusRunning {
+		rec.Status = mapped
+	}
+	rec.ErrorMessage = ""
+	return false, a.saveStateLocked(ctx, cur)
+}
+
+// nibResumeReplyStillApplies validates task identity, generation, prior control version, the
+// decision key and the node's current intent under the lock before a reply may be written back.
+func nibResumeReplyStillApplies(rec *nodeStateRecord, req NibResumeRequest) bool {
+	if rec == nil || !rec.ResumeInFlight || rec.TaskID != req.TaskID ||
+		nibNodeGeneration(rec) != req.Generation || rec.ControlVersion != req.ControlVersion {
+		return false
+	}
+	if req.RequireDecision {
+		if !rec.DecisionAnswered ||
+			strings.TrimSpace(rec.PendingDecisionID) != strings.TrimSpace(req.PendingDecisionID) {
+			return false
+		}
+		return rec.Status == node.StatusWaitingHuman || rec.Status == node.StatusPending
+	}
+	return rec.Status == node.StatusPending && !rec.DecisionAnswered &&
+		strings.TrimSpace(rec.PendingDecisionID) == ""
+}
+
+// releaseNibResumeReservation clears the in-flight marker after nib rejects a resume, without
+// rolling back the reserved ControlVersion that a replayed attempt must advance past.
+func (a *RunActor) releaseNibResumeReservation(ctx context.Context, canon string, req NibResumeRequest) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, ok, lErr := a.loadStateLocked(ctx)
+	if lErr != nil {
+		return lErr
+	}
+	if !ok || cur.ManualPaused {
+		return nil
+	}
+	rec := cur.Nodes[canon]
+	if rec == nil || !rec.ResumeInFlight || rec.TaskID != req.TaskID ||
+		nibNodeGeneration(rec) != req.Generation || rec.ControlVersion != req.ControlVersion {
+		return nil
+	}
+	rec.ResumeInFlight = false
+	return a.saveStateLocked(ctx, cur)
+}
+
+// invalidateMissingNibTask clears a parked identity that nib confirms never existed (for example
+// a pre-submit pause tombstone intercepted the submission). The next reconcile submits a fresh
+// generation instead of retrying ResumeTask against the tombstoned identity.
+func (a *RunActor) invalidateMissingNibTask(ctx context.Context, canon string, req NibResumeRequest) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, ok, lErr := a.loadStateLocked(ctx)
+	if lErr != nil {
+		return lErr
+	}
+	if !ok || cur.ManualPaused {
+		return nil
+	}
+	rec := cur.Nodes[canon]
+	if rec == nil || !rec.ResumeInFlight || rec.TaskID != req.TaskID ||
+		nibNodeGeneration(rec) != req.Generation || rec.ControlVersion != req.ControlVersion {
+		return nil
+	}
+	rec.Status = node.StatusPending
+	rec.TaskID = ""
+	rec.Generation = req.Generation + 1
+	rec.ControlVersion = 0
+	rec.PendingDecisionID = ""
+	rec.DecisionAnswered = false
+	rec.SubmitUnconfirmed = false
+	rec.ResumeInFlight = false
+	rec.NibPaused = false
+	rec.ErrorMessage = ""
+	return a.saveStateLocked(ctx, cur)
 }
 
 // RerunNode cascades epoch++ resets across NodeAddr and its transitive downstream subgraph.
@@ -8132,7 +8961,10 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 	// Phase 2 (unlocked): collect the branches the nodes registered locally but never delivered.
 	// Pausing a RUNNING node returns its snapshot directly; a finished node is read through
 	// GetNodeState. Both happen outside the lock so no node turn can deadlock on this run turn.
-	collected := a.collectDeleteRegisteredBranches(ctx, inputs)
+	collected, collectErr := a.collectDeleteRegisteredBranches(ctx, inputs)
+	if collectErr != nil {
+		return nil, collectErr
+	}
 
 	// Phase 3 (re-locked): fold the collected branches into the authoritative ledger BEFORE cleanup
 	// is planned, so no branch a node created can be orphaned by the deletion.
@@ -8175,6 +9007,7 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 type deleteCleanupInputs struct {
 	toPause          []string
 	toSyncState      []string
+	toCancelNib      []string
 	toCancel         []cancelMergeAction
 	sources          []gitx.SourceRef
 	preserves        []gitx.PreserveRef
@@ -8195,6 +9028,9 @@ func (a *RunActor) collectDeletePhaseInputs(st *persistedRunState, loaded *plan.
 		extractDir:       st.BundleExtractDir,
 	}
 	for canon, rec := range st.Nodes {
+		if nibTaskCancelableOnDelete(rec) {
+			inputs.toCancelNib = append(inputs.toCancelNib, canon)
+		}
 		if rec.Kind == "worker" && isNodeSlotActive(rec.Status) {
 			inputs.toPause = append(inputs.toPause, canon)
 			continue
@@ -8217,6 +9053,7 @@ func (a *RunActor) collectDeletePhaseInputs(st *persistedRunState, loaded *plan.
 	}
 	sort.Strings(inputs.toPause)
 	sort.Strings(inputs.toSyncState)
+	sort.Strings(inputs.toCancelNib)
 
 	if loaded != nil && loaded.Plan != nil {
 		if evalCtx, eErr := a.buildScopeEvalContext(st, loaded.Plan, nil, ""); eErr == nil {
@@ -8234,18 +9071,33 @@ func (a *RunActor) collectDeletePhaseInputs(st *persistedRunState, loaded *plan.
 	return inputs
 }
 
+// nibTaskCancelableOnDelete selects every owned nonterminal nib task independently of legacy slot
+// activity, so parked PAUSED and WAITING_HUMAN tasks are canceled before the run disappears.
+func nibTaskCancelableOnDelete(rec *nodeStateRecord) bool {
+	if rec == nil || rec.Kind != "worker" ||
+		rec.Status == node.StatusSucceeded || rec.Status == node.StatusFailed {
+		return false
+	}
+	return strings.TrimSpace(rec.TaskID) != "" || nibNodeHasOutstandingDispatch(rec)
+}
+
 // collectDeleteRegisteredBranches gathers the branches nodes registered locally but never
 // delivered, outside the actor lock.
-func (a *RunActor) collectDeleteRegisteredBranches(ctx context.Context, inputs *deleteCleanupInputs) []node.RefEntry {
+func (a *RunActor) collectDeleteRegisteredBranches(ctx context.Context, inputs *deleteCleanupInputs) ([]node.RefEntry, error) {
 	collected := make([]node.RefEntry, 0)
+	bridge := a.nibBridge()
+	if bridge != nil {
+		if err := a.cancelNibTasksForDelete(ctx, bridge, inputs.toCancelNib); err != nil {
+			return nil, err
+		}
+	} else if len(inputs.toCancelNib) > 0 {
+		return nil, ErrNibTaskClientMissing
+	}
 	if a.opts.NodeController != nil {
 		for _, canon := range inputs.toPause {
-			pResp, pauseErr := a.opts.NodeController.PauseNode(ctx, inputs.runID, canon, &node.PauseNodeReq{
-				Force:  true,
-				Reason: "delete_run",
-			})
-			if pauseErr == nil && pResp != nil {
-				collected = append(collected, pResp.RegisteredBranches...)
+			nsResp, nsErr := a.opts.NodeController.GetNodeState(ctx, inputs.runID, canon)
+			if nsErr == nil && nsResp != nil {
+				collected = append(collected, nsResp.RegisteredBranches...)
 			}
 		}
 		for _, canon := range inputs.toSyncState {
@@ -8258,7 +9110,7 @@ func (a *RunActor) collectDeleteRegisteredBranches(ctx context.Context, inputs *
 	for _, cm := range inputs.toCancel {
 		_, _ = a.opts.MergeController.CancelByRun(ctx, cm.repoURL, cm.targetBranch, cm.req)
 	}
-	return collected
+	return collected, nil
 }
 
 // foldDeleteBranchesLocked records the collected branches and computes the cleanup targets.
@@ -8457,6 +9309,9 @@ func buildRunStateRespLocked(st *persistedRunState) *GetRunStateResp {
 			ModulePath:        rec.ModulePath,
 			Status:            rec.Status,
 			CurrentEpoch:      rec.CurrentEpoch,
+			TaskID:            rec.TaskID,
+			Generation:        rec.Generation,
+			ControlVersion:    rec.ControlVersion,
 			WorkBranch:        rec.WorkBranch,
 			CommitSHA:         rec.CommitSHA,
 			Artifacts:         slices.Clone(rec.Artifacts),
@@ -9635,7 +10490,7 @@ func hasInFlightExecution(st *persistedRunState) bool {
 			// A host whose worker execution finished and is only RUNNING because its after
 			// chain is incomplete is not executing worker work any more; the chain steps
 			// themselves are covered by hasActiveAfterStep above.
-			if isNodeSlotActive(rec.Status) && !hasIncompleteAfterChain(rec) {
+			if nibWorkerNeedsStop(rec) {
 				return true
 			}
 		case "serialized_worker":
@@ -9690,6 +10545,16 @@ func isMergeCandidateKind(kind string) bool {
 
 func isNodeSlotActive(s node.NodeStatus) bool {
 	return s == node.StatusQueuedSlot || s == node.StatusRunning
+}
+
+// nibWorkerNeedsStop reports whether a worker host has execution or an outstanding task
+// intent that a pause/cancel must still fence. A worker whose own work finished and is only
+// projected as RUNNING for its after chain holds no task and is skipped.
+func nibWorkerNeedsStop(rec *nodeStateRecord) bool {
+	if rec == nil || rec.Kind != "worker" || hasIncompleteAfterChain(rec) {
+		return false
+	}
+	return isNodeSlotActive(rec.Status) || rec.SubmitUnconfirmed || rec.ResumeInFlight
 }
 
 // isDynamicSiblingActive counts expanded dynamic_worker instances occupying a

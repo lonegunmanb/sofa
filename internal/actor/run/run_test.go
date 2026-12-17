@@ -33,8 +33,11 @@ import (
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	nibclient "github.com/lonegunmanb/sofa/nib/client"
+	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -417,6 +420,219 @@ func (f *fakeNodeController) snapshot(runID, addr string) fakeNodeRecord {
 	cp.afterSteps = slices.Clone(rec.afterSteps)
 	cp.cards = slices.Clone(rec.cards)
 	return cp
+}
+
+// fakeNibTaskClient is a test-boundary adapter that keeps the legacy behavior tests meaningful
+// after RunActor routes every task control through nib/client. It translates TaskSpecs back to
+// the fake NodeController surface instead of reintroducing a production legacy switch.
+type fakeNibTaskClient struct {
+	ctrl run.NodeController
+	mu   sync.Mutex
+	reqs map[string]*node.StartOrResumeReq
+	stat map[string]model.TaskStatus
+}
+
+var compatNibClients sync.Map
+
+func newCompatNibClient(ctrl run.NodeController) run.NibTaskClient {
+	if ctrl == nil {
+		return &fakeNibTaskClient{reqs: make(map[string]*node.StartOrResumeReq), stat: make(map[string]model.TaskStatus)}
+	}
+	client := &fakeNibTaskClient{ctrl: ctrl, reqs: make(map[string]*node.StartOrResumeReq), stat: make(map[string]model.TaskStatus)}
+	actual, _ := compatNibClients.LoadOrStore(ctrl, client)
+	return actual.(*fakeNibTaskClient)
+}
+
+func withCompatNibClient(opts run.RunOptions) run.RunOptions {
+	if opts.NibClient == nil && opts.NibBridge == nil && opts.NodeController != nil {
+		opts.NibClient = newCompatNibClient(opts.NodeController)
+	}
+	return opts
+}
+
+func (f *fakeNibTaskClient) SubmitTask(ctx context.Context, spec model.TaskSpec, _ nibclient.SubmitTaskOptions) (*task.SubmitTaskResp, error) {
+	req, err := startReqFromTaskSpec(spec)
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	f.reqs[spec.TaskID] = req
+	f.mu.Unlock()
+	resp, err := f.ctrl.StartOrResume(ctx, req.RunID, req.NodeAddr, req)
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, nil
+	}
+	respTask := &task.SubmitTaskResp{
+		Accepted:   resp.Accepted,
+		TaskID:     spec.TaskID,
+		Generation: spec.Generation,
+		Status:     taskStatusFromNode(resp.Status),
+		Reason:     resp.ErrorMessage,
+	}
+	f.mu.Lock()
+	f.stat[spec.TaskID] = respTask.Status
+	f.mu.Unlock()
+	return respTask, nil
+}
+
+func (f *fakeNibTaskClient) GetTask(_ context.Context, taskID string, generation uint64) (*task.GetTaskResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	status, ok := f.stat[taskID]
+	if !ok {
+		return &task.GetTaskResp{Found: false, Reason: "NOT_FOUND"}, nil
+	}
+	return &task.GetTaskResp{Found: true, Generation: generation, Status: status}, nil
+}
+
+func (f *fakeNibTaskClient) PauseTask(ctx context.Context, req task.PauseTaskReq) (*task.PauseTaskResp, error) {
+	startReq, ok := f.lookupReq(req.TaskID)
+	if !ok {
+		return &task.PauseTaskResp{Accepted: true, Status: model.TaskStatusPaused}, nil
+	}
+	resp, err := f.ctrl.PauseNode(ctx, startReq.RunID, startReq.NodeAddr, &node.PauseNodeReq{
+		Reason: req.Reason,
+		Force:  false,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return &task.PauseTaskResp{Accepted: true, Status: model.TaskStatusPaused}, nil
+	}
+	status := taskStatusFromNode(resp.Status)
+	if resp.PausePending {
+		status = model.TaskStatusPausing
+	} else if resp.Paused {
+		status = model.TaskStatusPaused
+	}
+	f.mu.Lock()
+	f.stat[req.TaskID] = status
+	f.mu.Unlock()
+	return &task.PauseTaskResp{Accepted: true, Status: status}, nil
+}
+
+func (f *fakeNibTaskClient) ResumeTask(ctx context.Context, req task.ResumeTaskReq) (*task.ResumeTaskResp, error) {
+	startReq, ok := f.lookupReq(req.TaskID)
+	if !ok {
+		return &task.ResumeTaskResp{Accepted: false, Status: model.TaskStatusPaused, Reason: "task not found"}, nil
+	}
+	resp, err := f.ctrl.StartOrResume(ctx, startReq.RunID, startReq.NodeAddr, startReq)
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return &task.ResumeTaskResp{Accepted: false}, nil
+	}
+	resumeResp := &task.ResumeTaskResp{
+		Accepted: resp.Accepted,
+		Status:   taskStatusFromNode(resp.Status),
+		Reason:   resp.ErrorMessage,
+	}
+	f.mu.Lock()
+	f.stat[req.TaskID] = resumeResp.Status
+	f.mu.Unlock()
+	return resumeResp, nil
+}
+
+func (f *fakeNibTaskClient) CancelTask(ctx context.Context, req task.CancelTaskReq) (*task.CancelTaskResp, error) {
+	startReq, ok := f.lookupReq(req.TaskID)
+	if !ok {
+		return &task.CancelTaskResp{Accepted: true, Status: model.TaskStatusCanceled}, nil
+	}
+	_, err := f.ctrl.PauseNode(ctx, startReq.RunID, startReq.NodeAddr, &node.PauseNodeReq{
+		Reason: req.Reason,
+		Force:  true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	f.stat[req.TaskID] = model.TaskStatusCanceled
+	f.mu.Unlock()
+	return &task.CancelTaskResp{Accepted: true, Status: model.TaskStatusCanceled}, nil
+}
+
+func (f *fakeNibTaskClient) lookupReq(taskID string) (*node.StartOrResumeReq, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	req, ok := f.reqs[taskID]
+	return req, ok
+}
+
+func startReqFromTaskSpec(spec model.TaskSpec) (*node.StartOrResumeReq, error) {
+	payload, err := runner.DecodeSofaWorkerTaskPayload(spec.Payload)
+	if err != nil {
+		return nil, err
+	}
+	workerRaw, err := json.Marshal(payload.Worker)
+	if err != nil {
+		return nil, err
+	}
+	envKeys := make([]string, 0, len(spec.SecretRefs))
+	for _, ref := range spec.SecretRefs {
+		envKeys = append(envKeys, ref.Name)
+	}
+	planKey, planSHA := taskSpecPlanArchive(spec.Inputs)
+	return &node.StartOrResumeReq{
+		RunID:           payload.RunID,
+		NodeAddr:        payload.NodeAddr,
+		RequiredEnvKeys: envKeys,
+		Auth: git.AuthConfig{
+			TokenRef:  payload.Auth.TokenRef,
+			SSHKeyRef: payload.Auth.SSHKeyRef,
+		},
+		RepoURL:        payload.RepoURL,
+		BasedSource:    payload.BasedSource,
+		BaseAnchorRef:  git.BaseBranchName(payload.RunID, payload.NodeAddr),
+		BaseSHA:        payload.BaseSHA,
+		Worker:         workerRaw,
+		SystemPrompt:   payload.SystemPrompt,
+		Prompt:         payload.Prompt,
+		QCPrompt:       payload.QCPrompt,
+		Sandboxes:      payload.Sandboxes,
+		Harnesses:      payload.Harnesses,
+		ModelProviders: payload.ModelProviders,
+		MCPServers:     payload.MCPServers,
+		MCPResources:   payload.MCPResources,
+		Tools:          payload.Tools,
+		ToolEnvs:       payload.ToolEnvs,
+		Imports:        payload.Imports,
+		PlanBlobKey:    planKey,
+		PlanSHA256:     planSHA,
+		BundlePath:     payload.BundleDir,
+	}, nil
+}
+
+func taskSpecPlanArchive(inputs []model.ArtifactRef) (string, string) {
+	for _, input := range inputs {
+		if strings.TrimSpace(input.Name) == "plan" {
+			return strings.TrimSpace(input.BlobKey), strings.TrimSpace(input.Digest)
+		}
+	}
+	return "", ""
+}
+
+func taskStatusFromNode(status node.NodeStatus) model.TaskStatus {
+	switch status {
+	case node.StatusQueuedSlot:
+		return model.TaskStatusQueued
+	case node.StatusRunning:
+		return model.TaskStatusRunning
+	case node.StatusPaused:
+		return model.TaskStatusPaused
+	case node.StatusWaitingHuman:
+		return model.TaskStatusWaitingHuman
+	case node.StatusSucceeded:
+		return model.TaskStatusSucceeded
+	case node.StatusFailed:
+		return model.TaskStatusFailed
+	default:
+		return model.TaskStatusQueued
+	}
 }
 
 type fakeMergeController struct {
@@ -1225,6 +1441,9 @@ func newRunHarnessTunedWithDeps(t *testing.T, runID string, deps *sharedRunDeps,
 	if tune != nil {
 		tune(&runOpts)
 	}
+	if runOpts.NibClient == nil && runOpts.NibBridge == nil && runOpts.NodeController != nil {
+		runOpts.NibClient = newCompatNibClient(runOpts.NodeController)
+	}
 	runActor := run.NewRunActor(runOpts)
 	runActor.SetID(runID)
 	runActor.SetStateManager(runSM)
@@ -1263,7 +1482,7 @@ func (f *funcReconciler) Reconcile(ctx context.Context, runID string, req *run.R
 func (h *runHarness) rebuildColdRunActor(t *testing.T) {
 	t.Helper()
 	// Simulate cold actor activation using the exact same persisted Actor state & BlobStore (new BundleCacheRoot!).
-	fresh := run.NewRunActor(run.RunOptions{
+	fresh := run.NewRunActor(withCompatNibClient(run.RunOptions{
 		BlobStore:          h.blobStore,
 		BundleCacheRoot:    filepath.Join(t.TempDir(), "cold-bundles"),
 		NodeController:     h.nodeCtrl,
@@ -1279,7 +1498,7 @@ func (h *runHarness) rebuildColdRunActor(t *testing.T) {
 		Clock:              h.clock.Now,
 		PublicationFactory: h.publicationFactory,
 		Hooks:              sofahooks.SofaRunHooks{},
-	})
+	}))
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
 	h.runActor = fresh
@@ -1304,7 +1523,7 @@ func (h *runHarness) pumpReconcile(t *testing.T) {
 
 func (h *runHarness) useDaprRelayMode(t *testing.T) {
 	t.Helper()
-	fresh := run.NewRunActor(run.RunOptions{
+	fresh := run.NewRunActor(withCompatNibClient(run.RunOptions{
 		ClientProvider:     func() daprclient.Client { return nil },
 		BlobStore:          h.blobStore,
 		BundleCacheRoot:    filepath.Join(t.TempDir(), "dapr-relay-bundles"),
@@ -1320,7 +1539,7 @@ func (h *runHarness) useDaprRelayMode(t *testing.T) {
 		Clock:              h.clock.Now,
 		PublicationFactory: h.publicationFactory,
 		Hooks:              sofahooks.SofaRunHooks{},
-	})
+	}))
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
 	h.runActor = fresh
@@ -2877,7 +3096,7 @@ func TestRunActor_DispatchDecoupledAndDeleteRunCleansWorkerBundles(t *testing.T)
 	}
 
 	cpBundleRoot := filepath.Join(t.TempDir(), "cp-bundles")
-	h.runActor = run.NewRunActor(run.RunOptions{
+	h.runActor = run.NewRunActor(withCompatNibClient(run.RunOptions{
 		Hooks:                sofahooks.SofaRunHooks{},
 		BlobStore:            h.blobStore,
 		BundleCacheRoot:      cpBundleRoot,
@@ -2891,7 +3110,7 @@ func TestRunActor_DispatchDecoupledAndDeleteRunCleansWorkerBundles(t *testing.T)
 		ProcessLister:        procLister,
 		WorkerCleaner:        workerCleaner,
 		WorkerCleanupTimeout: 80 * time.Millisecond,
-	})
+	}))
 	h.runActor.SetID(h.runID)
 	h.runActor.SetStateManager(h.runSM)
 	h.runClient = run.NewDirectRunClient(h.runActor)
@@ -2963,18 +3182,18 @@ output "child_branch" {
 
 	w1Req := h.nodeCtrl.snapshot(h.runID, "worker.w1").lastReq
 	require.NotNil(t, w1Req)
+	assert.Equal(t, "config", w1Req.BundlePath)
 	assert.Equal(t, meta.Key, w1Req.PlanBlobKey)
 	assert.Equal(t, meta.SHA256, w1Req.PlanSHA256)
-	assert.Equal(t, "config", w1Req.BundlePath)
 
 	w1Branch := git.WorkBranchName(h.runID, "worker.w1")
 	h.completeNode(t, "worker.w1", w1Branch, shaW1, nil)
 
 	childReq := h.nodeCtrl.snapshot(h.runID, "module.sub.worker.child").lastReq
 	require.NotNil(t, childReq)
+	assert.Equal(t, "modules/sub", childReq.BundlePath)
 	assert.Equal(t, meta.Key, childReq.PlanBlobKey)
 	assert.Equal(t, meta.SHA256, childReq.PlanSHA256)
-	assert.Equal(t, "modules/sub", childReq.BundlePath)
 
 	childBranch := git.WorkBranchName(h.runID, "module.sub.worker.child")
 	h.completeNode(t, "module.sub.worker.child", childBranch, shaW2, nil)
@@ -3020,7 +3239,7 @@ output "child_branch" {
 func TestRunActor_SyncStartOrResumeFailedTransitionsRunToFailed(t *testing.T) {
 	t.Parallel()
 	h := newRunHarness(t, "run-sync-fail-001")
-	h.runActor = run.NewRunActor(run.RunOptions{
+	h.runActor = run.NewRunActor(withCompatNibClient(run.RunOptions{
 		Hooks:             sofahooks.SofaRunHooks{},
 		BlobStore:         h.blobStore,
 		BundleCacheRoot:   t.TempDir(),
@@ -3033,7 +3252,7 @@ func TestRunActor_SyncStartOrResumeFailedTransitionsRunToFailed(t *testing.T) {
 		GitAdapter:        h.gitAdapter,
 		ProcessLister:     h.procLister,
 		ActionDispatcher:  h.actionDisp,
-	})
+	}))
 	h.runActor.SetID(h.runID)
 	h.runActor.SetStateManager(h.runSM)
 	h.runClient = run.NewDirectRunClient(h.runActor)
@@ -5024,7 +5243,7 @@ func (b *blockingGitAdapter) ResolveBranchSHA(ctx context.Context, repoURL, bran
 // rebindGitAdapter swaps the RunActor's GitAdapter while keeping the same Actor state and blobs.
 func (h *runHarness) rebindGitAdapter(t *testing.T, adapter git.Adapter) {
 	t.Helper()
-	fresh := run.NewRunActor(run.RunOptions{
+	fresh := run.NewRunActor(withCompatNibClient(run.RunOptions{
 		BlobStore:          h.blobStore,
 		BundleCacheRoot:    filepath.Join(t.TempDir(), "rebound-bundles"),
 		NodeController:     h.nodeCtrl,
@@ -5039,7 +5258,7 @@ func (h *runHarness) rebindGitAdapter(t *testing.T, adapter git.Adapter) {
 		Clock:              h.clock.Now,
 		PublicationFactory: h.publicationFactory,
 		Hooks:              sofahooks.SofaRunHooks{},
-	})
+	}))
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
 	h.runActor = fresh
@@ -7282,34 +7501,43 @@ worker "still_pending" {
 	require.NoError(t, err)
 	require.True(t, startResp.Accepted)
 
-	// Both workers park in WAITING_HUMAN.
-	for _, addr := range []string{"worker.answered", "worker.still_pending"} {
-		_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
-			RunID:    h.runID,
-			NodeAddr: addr,
-			Epoch:    1,
-			Status:   node.StatusWaitingHuman,
-		})
-		require.NoError(t, err)
-	}
+	// Both workers park in WAITING_HUMAN with a PENDING decision card.
+	h.nodeCtrl.mu.Lock()
+	h.nodeCtrl.getOrInit(h.runID, "worker.answered").status = node.StatusWaitingHuman
+	h.nodeCtrl.getOrInit(h.runID, "worker.still_pending").status = node.StatusWaitingHuman
+	h.nodeCtrl.mu.Unlock()
+	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID:        h.runID,
+		NodeAddr:     "worker.answered",
+		Epoch:        1,
+		Status:       node.StatusWaitingHuman,
+		DecisionCard: &node.DecisionCard{CardID: "card-1", Status: node.DecisionStatusPending},
+	})
+	require.NoError(t, err)
+	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID:        h.runID,
+		NodeAddr:     "worker.still_pending",
+		Epoch:        1,
+		Status:       node.StatusWaitingHuman,
+		DecisionCard: &node.DecisionCard{CardID: "card-2", Status: node.DecisionStatusPending},
+	})
+	require.NoError(t, err)
 
 	// Pause the run.
 	pauseResp, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Immediate: true, Reason: "reboot"})
 	require.NoError(t, err)
 	require.Equal(t, run.RunStatusPaused, pauseResp.Status)
 
-	// Simulate operator answering worker.answered's decision card while paused (no auto-resume),
+	// Simulate the operator answering worker.answered's decision card while paused (no auto-resume),
 	// while worker.still_pending still has a PENDING card.
-	h.nodeCtrl.mu.Lock()
-	h.nodeCtrl.getOrInit(h.runID, "worker.answered").status = node.StatusWaitingHuman
-	h.nodeCtrl.getOrInit(h.runID, "worker.answered").cards = []node.DecisionCard{
-		{CardID: "card-1", Status: node.DecisionStatusAnswered},
-	}
-	h.nodeCtrl.getOrInit(h.runID, "worker.still_pending").status = node.StatusWaitingHuman
-	h.nodeCtrl.getOrInit(h.runID, "worker.still_pending").cards = []node.DecisionCard{
-		{CardID: "card-2", Status: node.DecisionStatusPending},
-	}
-	h.nodeCtrl.mu.Unlock()
+	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID:        h.runID,
+		NodeAddr:     "worker.answered",
+		Epoch:        1,
+		Status:       node.StatusWaitingHuman,
+		DecisionCard: &node.DecisionCard{CardID: "card-1", Status: node.DecisionStatusAnswered},
+	})
+	require.NoError(t, err)
 
 	// ResumeRun must dispatch worker.answered (all cards answered) and keep worker.still_pending parked.
 	resumeResp, err := h.runClient.ResumeRun(h.ctx, &run.ResumeRunReq{})

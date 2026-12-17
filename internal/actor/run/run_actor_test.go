@@ -582,6 +582,9 @@ func newRunHarnessWithNodeControllerTuned(t *testing.T, runID string, wrap func(
 	if tune != nil {
 		tune(&runOpts)
 	}
+	if runOpts.NibClient == nil && runOpts.NibBridge == nil && runOpts.NodeController != nil {
+		runOpts.NibClient = newCompatNibClient(runOpts.NodeController)
+	}
 	runActor := run.NewRunActor(runOpts)
 	runActor.SetID(runID)
 	runActor.SetStateManager(runSM)
@@ -3182,7 +3185,7 @@ worker "w1" {
 }
 `)
 	pub := &relayAsyncPublisher{}
-	fresh := run.NewRunActor(run.RunOptions{
+	fresh := run.NewRunActor(withCompatNibClient(run.RunOptions{
 		Hooks:             sofahooks.SofaRunHooks{},
 		BlobStore:         h.blobStore,
 		BundleCacheRoot:   t.TempDir(),
@@ -3197,7 +3200,7 @@ worker "w1" {
 		ActionDispatcher:  h.actionDisp,
 		Clock:             h.clock.Now,
 		RelayPublisher:    pub,
-	})
+	}))
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
 
@@ -3347,7 +3350,7 @@ worker "w1" {
 		started: make(chan struct{}),
 		release: release,
 	}
-	fresh := run.NewRunActor(run.RunOptions{
+	fresh := run.NewRunActor(withCompatNibClient(run.RunOptions{
 		Hooks:             sofahooks.SofaRunHooks{},
 		BlobStore:         blockingStore,
 		BundleCacheRoot:   t.TempDir(),
@@ -3362,7 +3365,7 @@ worker "w1" {
 		ActionDispatcher:  h.actionDisp,
 		Clock:             h.clock.Now,
 		RelayPublisher:    &relayAsyncPublisher{},
-	})
+	}))
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
 
@@ -3450,7 +3453,7 @@ func (h *runHarness) useRelayAsyncMode(t *testing.T, pub *relayAsyncPublisher, n
 	if index == nil {
 		index = &operatorAdapter{op: h.opActor}
 	}
-	fresh := run.NewRunActor(run.RunOptions{
+	fresh := run.NewRunActor(withCompatNibClient(run.RunOptions{
 		Hooks:             sofahooks.SofaRunHooks{},
 		RelayPublisher:    pub,
 		BlobStore:         h.blobStore,
@@ -3465,7 +3468,7 @@ func (h *runHarness) useRelayAsyncMode(t *testing.T, pub *relayAsyncPublisher, n
 		ProcessLister:     h.procLister,
 		ActionDispatcher:  h.actionDisp,
 		Clock:             h.clock.Now,
-	})
+	}))
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
 	h.runActor = fresh
@@ -4145,7 +4148,7 @@ func (h *runHarness) useRelayAsyncModeWithEvents(t *testing.T, pub *relayAsyncPu
 	if events == nil {
 		events = h.events
 	}
-	fresh := run.NewRunActor(run.RunOptions{
+	fresh := run.NewRunActor(withCompatNibClient(run.RunOptions{
 		Hooks:             sofahooks.SofaRunHooks{},
 		RelayPublisher:    pub,
 		BlobStore:         h.blobStore,
@@ -4160,7 +4163,7 @@ func (h *runHarness) useRelayAsyncModeWithEvents(t *testing.T, pub *relayAsyncPu
 		ProcessLister:     h.procLister,
 		ActionDispatcher:  h.actionDisp,
 		Clock:             h.clock.Now,
-	})
+	}))
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
 	h.runActor = fresh
@@ -5202,7 +5205,7 @@ worker "w1" {
 // so `isAsyncMode` is false and the inline `applyTrapAnswerActions` loop is the one under test.
 func (h *runHarness) useLegacyMode(t *testing.T) {
 	t.Helper()
-	fresh := run.NewRunActor(run.RunOptions{
+	fresh := run.NewRunActor(withCompatNibClient(run.RunOptions{
 		Hooks:             sofahooks.SofaRunHooks{},
 		BlobStore:         h.blobStore,
 		BundleCacheRoot:   filepath.Join(t.TempDir(), "legacy-bundles"),
@@ -5216,7 +5219,7 @@ func (h *runHarness) useLegacyMode(t *testing.T) {
 		ProcessLister:     h.procLister,
 		ActionDispatcher:  h.actionDisp,
 		Clock:             h.clock.Now,
-	})
+	}))
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
 	h.runActor = fresh

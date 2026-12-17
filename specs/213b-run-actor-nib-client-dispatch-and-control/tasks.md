@@ -1,0 +1,31 @@
+# Tasks — Slice 213b
+
+- [x] T001 Add failing tests in `internal/actor/run/nib_task_bridge_test.go` for deterministic `TaskSpec` construction for worker and independent QC, deterministic `TaskID`, `sofa.worker.v1` executor, `SecretRefs` without plaintext, and resource/payload fidelity.
+- [x] T002 Add failing tests for the `ResumeTask` two-key fence: matching `(ControlVersion, DecisionID)` succeeds; stale control version or mismatched/missing decision id is rejected before any HTTP call.
+- [x] T003 Add a regression test proving worker-death handling does not trigger an upper-layer task re-submit and that RunActor exposes no `OnWorkerDead` redispatch path.
+- [x] T004 Implement `internal/actor/run/nib_task_bridge.go` with the narrow client interface, deterministic `TaskSpec` builders, and submit/pause/resume/cancel helpers.
+- [x] T005 Extend `RunOptions` and node state tracking in `internal/actor/run/types.go` and `run_actor.go` with `TaskID`, `Generation`, and `ControlVersion`, and wire dispatcher/pause/cancel/resume calls through the bridge.
+- [x] T006 Run targeted tests and the full `internal/actor/run` suite; fix regressions without touching sibling-owned files.
+- [x] T007 Run `gofmt`, `go vet`, and `go run ./scripts/check-go-quality.go` until green.
+- [x] T008 Write factual evidence to `/.sofa/artifacts/summary.md` and tick every task complete.
+- [x] T009 QC-001: fail closed on sensitive values in serialized worker/QC payloads (`SensitiveVarValues`, marked prompts) before HTTP; add marked-prompt JSON-codec regression.
+- [x] T010 QC-002: emit logical-name `SecretRefs` with `git_cred_helper` scope for token/SSH refs, `llm_proxy` scope for provider refs, and `redact_only` only for remaining keys; exercise consumer lookup contracts.
+- [x] T011 QC-003: map sandbox resources through `workerspec.BlockAddress`, including host gate, CPU, memory, GPU counts (`nvidia/gpu`, etc.), tolerations, and equality affinities.
+- [x] T012 QC-004: preserve accepted `QUEUED`/`CLAIMING`/`LAUNCHING` tasks as active `QUEUED_SLOT`; verify a second reconcile does not resubmit and public pause/resume settles correctly.
+- [x] T013 QC-005: fold accepted nib pause/cancel outcomes into node state, distinguish `PAUSING` from `PAUSED`, propagate pausing-tick failures, and cover immediate and grace-expired stop + resume.
+- [x] T014 QC-006: track answered readiness separately, retain the exact decision key until accepted resume, reject missing/stale keys, and allow same-epoch/status answered card updates through event intake.
+- [x] T015 QC-007: select all owned nonterminal nib tasks for delete cancellation independently of legacy slot activity and fail delete on cancellation errors.
+- [x] T016 QC-008: CAS resume writeback against task identity, generation, prior control version, decision state, and pause intent; propagate save errors.
+- [x] T017 QC-009/QC-016: remove silent legacy fallback and the production `legacyTaskControl` switch; fail closed without nib while keeping `NodeController` for unrelated operations and moving test/example compatibility behind an explicit nib client.
+- [x] T018 QC-010: persist/reconstruct deterministic task identity for outstanding pre-submit dispatches, propagate control-version save errors, and cover blocked SubmitTask racing public pause/delete.
+- [x] T019 Re-run `gofmt`, `go vet`, `golangci-lint`, targeted/full tests, `go test ./internal/examples/minimal_domain`, and `go run ./scripts/check-go-quality.go`; refresh summary artifacts.
+- [x] T020 QC-011: fence the entire `foldDispatchOutcomeLocked` against persisted task identity, generation, and control version before mutating TaskID, generation, decisions, status, or errors; add a real nib/server + task-domain delayed-SubmitTask-after-force-cancel regression verifying resume submits generation N+1.
+- [x] T021 QC-012: treat confirmed pre-submit PAUSE tombstones as authoritative invalidation of the matching generation even after a pause advanced ControlVersion; preserve PAUSED and rebuild a fresh generation on explicit resume, verified against real nib tombstone behavior.
+- [x] T022 QC-013: reserve and persist `ControlVersion` plus `ResumeInFlight` before ResumeTask HTTP, so a newer PauseRun targets that version; add a real nib/server regression holding the accepted ResumeTask reply and verifying both RunActor and nib are stopped.
+- [x] T023 QC-014: keep ambiguous/lost SubmitTask replies (`SubmitUnconfirmed`) eligible for stop in `nibWorkerNeedsStop`; add a real nib/server lost-reply regression verifying PauseRun stops the queued task.
+- [x] T024 QC-015: derive `llm_proxy` provider credential refs only from effective worker, QC, and applicable expert selections; add a real two-provider HCL regression verifying the unrelated credential is absent.
+- [x] T025 QC-016: remove the production `legacyTaskControl` switch and wire `internal/examples/minimal_domain` to an explicit in-process nib client; verify the example end-to-end test and no production legacy task-control branches remain.
+- [x] T026 QC-017: reconcile a delayed, lost-reply, or superseded accepted resume against the newer pause with a higher-version stop; cover delivered/lost before-delivery and after-acceptance holds against the real nib task domain.
+- [x] T027 QC-018: retain active state through a `PAUSING` pause outcome from `PENDING` with unconfirmed submit/resume, and verify release-confirmed convergence through public `PauseRun` and reconcile.
+- [x] T028 QC-019: persist a retryable `ForcePause` intent for immediate and grace-expired cancellations, keep failed runs `PAUSING`, propagate errors, and retry to completion on reconcile.
+- [x] T029 QC-020: preserve plan archive blob key, SHA-256, and root/module relative bundle paths in submitted `TaskSpec.Inputs`, restore real submitted-task assertions for root and module workers, and verify executor shared-namespace archive fetch/digest/extraction through the attempt-scoped wrapper.

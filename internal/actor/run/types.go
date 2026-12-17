@@ -107,18 +107,22 @@ type RunSummary struct {
 
 // NodeRunSummary provides an authoritative snapshot of one Run DAG node for REST/UI queries.
 type NodeRunSummary struct {
-	Address          string                       `json:"address"`
-	CanonicalAddress string                       `json:"canonical_address"`
-	Kind             string                       `json:"kind"`
-	ModulePath       string                       `json:"module_path,omitempty"`
-	Status           node.NodeStatus              `json:"status"`
-	CurrentEpoch     uint64                       `json:"current_epoch"`
-	WorkBranch       string                       `json:"work_branch,omitempty"`
-	CommitSHA        string                       `json:"commit_sha,omitempty"`
-	Artifacts        []artifact.PublishedArtifact `json:"artifacts,omitempty"`
-	DynamicKeys      []string                     `json:"dynamic_keys,omitempty"`
-	ErrorMessage     string                       `json:"error_message,omitempty"`
-	AfterSteps       []AfterStepRecord            `json:"after_steps,omitempty"`
+	Address          string          `json:"address"`
+	CanonicalAddress string          `json:"canonical_address"`
+	Kind             string          `json:"kind"`
+	ModulePath       string          `json:"module_path,omitempty"`
+	Status           node.NodeStatus `json:"status"`
+	CurrentEpoch     uint64          `json:"current_epoch"`
+	// TaskID/Generation/ControlVersion expose the nib task correlation owned by this node.
+	TaskID         string                       `json:"task_id,omitempty"`
+	Generation     uint64                       `json:"generation,omitempty"`
+	ControlVersion uint64                       `json:"control_version,omitempty"`
+	WorkBranch     string                       `json:"work_branch,omitempty"`
+	CommitSHA      string                       `json:"commit_sha,omitempty"`
+	Artifacts      []artifact.PublishedArtifact `json:"artifacts,omitempty"`
+	DynamicKeys    []string                     `json:"dynamic_keys,omitempty"`
+	ErrorMessage   string                       `json:"error_message,omitempty"`
+	AfterSteps     []AfterStepRecord            `json:"after_steps,omitempty"`
 	// InitialRepoURL/InitialRef/InitialBaseSHA expose the pinned upstream triple a
 	// serialized_worker chain always re-derives slice 0 from.
 	InitialRepoURL string `json:"initial_repo_url,omitempty"`

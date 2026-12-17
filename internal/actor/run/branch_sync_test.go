@@ -52,7 +52,7 @@ func (c *branchReportingNodeController) GetNodeState(ctx context.Context, runID,
 // persisted state manager so the run survives the swap (the same technique useDaprRelayMode uses).
 func (h *runHarness) withNodeController(t *testing.T, ctrl run.NodeController) *run.RunActor {
 	t.Helper()
-	fresh := run.NewRunActor(run.RunOptions{
+	fresh := run.NewRunActor(withCompatNibClient(run.RunOptions{
 		Hooks:             sofahooks.SofaRunHooks{},
 		BlobStore:         h.blobStore,
 		BundleCacheRoot:   filepath.Join(t.TempDir(), "branches-bundles"),
@@ -66,7 +66,7 @@ func (h *runHarness) withNodeController(t *testing.T, ctrl run.NodeController) *
 		ProcessLister:     h.procLister,
 		ActionDispatcher:  h.actionDisp,
 		Clock:             h.clock.Now,
-	})
+	}))
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
 	h.runActor = fresh

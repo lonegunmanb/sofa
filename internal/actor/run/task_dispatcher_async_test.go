@@ -26,7 +26,7 @@ func (h *runHarness) useAsyncTaskDispatcher(t *testing.T, pub *relayAsyncPublish
 	if nodeCtrl == nil {
 		nodeCtrl = h.nodeCtrl
 	}
-	fresh := run.NewRunActor(run.RunOptions{
+	fresh := run.NewRunActor(withCompatNibClient(run.RunOptions{
 		Hooks:             sofahooks.SofaRunHooks{},
 		RelayPublisher:    pub,
 		TaskDispatcher:    disp,
@@ -42,7 +42,7 @@ func (h *runHarness) useAsyncTaskDispatcher(t *testing.T, pub *relayAsyncPublish
 		ProcessLister:     h.procLister,
 		ActionDispatcher:  h.actionDisp,
 		Clock:             h.clock.Now,
-	})
+	}))
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
 	h.runActor = fresh

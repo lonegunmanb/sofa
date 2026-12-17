@@ -415,6 +415,8 @@ func (d *DefaultTaskDispatcher) resolveGitAuth(ctx context.Context, req GitTaskR
 type dispatchCallOutcome struct {
 	resp *node.StartOrResumeResp
 	err  error
+	// taskID is the deterministic nib TaskID produced by a nib-backed dispatch.
+	taskID string
 }
 
 // queueGitTaskLocked records (or reuses) the single outstanding Git operation of a node and queues
