@@ -821,6 +821,13 @@ func removeAdvisoryPart(existing, target string) string {
 	if existing == "" || target == "" {
 		return existing
 	}
+	if strings.Contains(target, "\n\n") && strings.Contains(existing, target) {
+		trimmed := strings.TrimSpace(strings.Replace(existing, target, "", 1))
+		for strings.Contains(trimmed, "\n\n\n") {
+			trimmed = strings.ReplaceAll(trimmed, "\n\n\n", "\n\n")
+		}
+		return trimmed
+	}
 	blocks := strings.Split(existing, "\n\n")
 	kept := make([]string, 0, len(blocks))
 	for _, block := range blocks {
@@ -843,8 +850,12 @@ func removeAdvisoryPart(existing, target string) string {
 
 func (g *GateController) consumePendingAdvisoryLocked() string {
 	g.drainPendingEventAdvisoriesLocked()
+	g.refreshPendingCompactionRecoveryLocked()
 	pending := g.pendingAdvisoryContext
 	g.pendingAdvisoryContext = ""
+	g.pendingCompactionRecovery = false
+	g.pendingCompactionFactBlock = ""
+	g.pendingCompactionDiaryBlock = ""
 	return pending
 }
 

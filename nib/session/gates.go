@@ -183,6 +183,9 @@ type GateController struct {
 	lastChangedFiles               []string
 	factMutationEpoch              uint64
 	pendingAdvisoryContext         string
+	pendingCompactionRecovery      bool
+	pendingCompactionFactBlock     string
+	pendingCompactionDiaryBlock    string
 	supportsPostToolContext        bool
 	denyFeedbackMode               runtime.DenyFeedbackMode
 	postCommitStallSoftThreshold   int
@@ -715,6 +718,7 @@ func (g *GateController) AdvanceGeneration() {
 	g.handoffPreemptSignaled = false
 	g.handoffCheckpointDelayElapsed = false
 	g.removePendingHandoffAdvisoryLocked()
+	g.clearPendingCompactionRecoveryLocked()
 	g.turnActive = false
 	g.mu.Unlock()
 	g.drainPreemptCh()
@@ -785,17 +789,44 @@ func (g *GateController) observeContextPressureLocked(
 }
 
 // EnqueueCompactionRecoverySnapshot queues the physical fact ledger and recent diary summary for
-// the next tool boundary after a passive compaction.
+// the next tool boundary after a passive compaction. The queued blocks are refreshed from the live
+// ledger at atomic delivery time so in-flight edits or verifier settlements are never shadowed by
+// a stale snapshot.
 func (g *GateController) EnqueueCompactionRecoverySnapshot() {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.factLedger != nil {
-		g.queuePendingAdvisoryLocked(g.factLedger.FormatSnapshot())
+	g.pendingCompactionRecovery = true
+	g.refreshPendingCompactionRecoveryLocked()
+}
+
+func (g *GateController) refreshPendingCompactionRecoveryLocked() {
+	if !g.pendingCompactionRecovery {
+		return
 	}
-	g.queuePendingAdvisoryLocked(FormatRecentDiarySummary(g.recentDiaryEntriesLocked()))
+	nextFact := ""
+	if g.factLedger != nil {
+		nextFact = g.factLedger.FormatSnapshot()
+	}
+	nextDiary := FormatRecentDiarySummary(g.recentDiaryEntriesLocked())
+	g.replacePendingAdvisoryPartLocked(g.pendingCompactionFactBlock, nextFact)
+	g.replacePendingAdvisoryPartLocked(g.pendingCompactionDiaryBlock, nextDiary)
+	g.pendingCompactionFactBlock = nextFact
+	g.pendingCompactionDiaryBlock = nextDiary
+}
+
+func (g *GateController) clearPendingCompactionRecoveryLocked() {
+	if g.pendingCompactionFactBlock != "" {
+		g.removePendingAdvisoryLocked(g.pendingCompactionFactBlock)
+		g.pendingCompactionFactBlock = ""
+	}
+	if g.pendingCompactionDiaryBlock != "" {
+		g.removePendingAdvisoryLocked(g.pendingCompactionDiaryBlock)
+		g.pendingCompactionDiaryBlock = ""
+	}
+	g.pendingCompactionRecovery = false
 }
 
 // FactLedgerSnapshot renders the current physical execution fact snapshot.

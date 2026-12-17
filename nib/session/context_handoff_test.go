@@ -1428,3 +1428,152 @@ func TestBlindDenyFeedback_EarlyPreToolDenialIsAccounted(t *testing.T) {
 		require.NotEmpty(t, gates.DrainBlindDenyReasons())
 	})
 }
+
+func TestPassiveCompaction_QueuedRecoveryRefreshesAtDelivery(t *testing.T) {
+	t.Run("compaction before edit settlement delivers updated modified warning", func(t *testing.T) {
+		probe := &handoffWorkspaceProbe{snapshot: WorkspaceSnapshot{Digest: "snap-1"}}
+		gates := NewGateController(GateControllerConfig{
+			SessionRole:    "worker",
+			WorkspaceProbe: probe,
+		})
+		gates.BeginTurn()
+		gen := gates.SessionGeneration()
+
+		// Read a.txt lines 1-10 and settle it cleanly.
+		readOut, err := gates.PreToolUse(context.Background(), runtime.PreToolUseInput{
+			HookCallID:     "hook-pre-read-1",
+			ToolCallID:     "read-1",
+			ToolName:       "read_file",
+			Category:       runtime.ToolCategoryRead,
+			CommandPreview: "a.txt",
+			ArgumentsJSON:  []byte(`{"path":"a.txt","start_line":1,"end_line":10}`),
+		})
+		require.NoError(t, err)
+		require.True(t, readOut.Allow)
+		_, err = gates.PostToolUseContext(context.Background(), runtime.PostToolUseInput{
+			HookCallID: "hook-post-read-1",
+			ToolCallID: "read-1",
+			ToolName:   "read_file",
+			Succeeded:  true,
+		})
+		require.NoError(t, err)
+
+		// Admit edit_file on a.txt, then observe explicit compaction BEFORE edit settles.
+		editOut, err := gates.PreToolUse(context.Background(), runtime.PreToolUseInput{
+			HookCallID:     "hook-pre-edit-1",
+			ToolCallID:     "edit-1",
+			ToolName:       "edit_file",
+			Category:       runtime.ToolCategoryWrite,
+			CommandPreview: "a.txt",
+			ArgumentsJSON:  []byte(`{"path":"a.txt"}`),
+		})
+		require.NoError(t, err)
+		require.True(t, editOut.Allow)
+
+		require.False(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(160000, 200000, 0.80)))
+		require.True(t, gates.ObserveSessionEvent(gen, runtime.Event{Kind: runtime.EventCompactionCompleted}))
+		gates.queuePendingAdvisoryLocked("[UNRELATED ADVISORY] keep me")
+		gates.EnqueueCompactionRecoverySnapshot()
+
+		// Now the edit settles with updated digest and ChangedFiles=[a.txt].
+		probe.mu.Lock()
+		probe.snapshot = WorkspaceSnapshot{Digest: "snap-2", ChangedFiles: []string{"a.txt"}}
+		probe.mu.Unlock()
+		_, err = gates.PostToolUseContext(context.Background(), runtime.PostToolUseInput{
+			HookCallID:     "hook-post-edit-1",
+			ToolCallID:     "edit-1",
+			ToolName:       "edit_file",
+			CommandPreview: "a.txt",
+			Succeeded:      true,
+		})
+		require.NoError(t, err)
+
+		// Next allowed PreToolUse must deliver refreshed facts reflecting modified a.txt and preserve unrelated advisory.
+		nextOut, err := gates.PreToolUse(context.Background(), runtime.PreToolUseInput{
+			HookCallID:     "hook-pre-read-2",
+			ToolCallID:     "read-2",
+			ToolName:       "read_file",
+			Category:       runtime.ToolCategoryRead,
+			CommandPreview: "b.txt",
+			ArgumentsJSON:  []byte(`{"path":"b.txt","start_line":1,"end_line":5}`),
+		})
+		require.NoError(t, err)
+		require.True(t, nextOut.Allow)
+		assert.Contains(t, nextOut.AdditionalContext, "[UNRELATED ADVISORY] keep me")
+		assert.Contains(t, nextOut.AdditionalContext, "a.txt")
+		assert.Contains(t, nextOut.AdditionalContext, "MODIFIED SINCE LAST READ")
+
+		// Strictly one-time consumption: subsequent PreToolUse must not re-deliver compaction facts.
+		thirdOut, err := gates.PreToolUse(context.Background(), runtime.PreToolUseInput{
+			HookCallID:     "hook-pre-read-3",
+			ToolCallID:     "read-3",
+			ToolName:       "read_file",
+			Category:       runtime.ToolCategoryRead,
+			CommandPreview: "c.txt",
+			ArgumentsJSON:  []byte(`{"path":"c.txt","start_line":1,"end_line":5}`),
+		})
+		require.NoError(t, err)
+		require.True(t, thirdOut.Allow)
+		assert.NotContains(t, thirdOut.AdditionalContext, "## Physical Execution Fact Snapshot")
+	})
+
+	t.Run("compaction between event success and hook verifier failure delivers failed result", func(t *testing.T) {
+		gates := NewGateController(GateControllerConfig{
+			SessionRole:    "worker",
+			WorkspaceProbe: &handoffWorkspaceProbe{snapshot: WorkspaceSnapshot{Digest: "snap-1"}},
+		})
+		gates.BeginTurn()
+		gen := gates.SessionGeneration()
+
+		execOut, err := gates.PreToolUse(context.Background(), runtime.PreToolUseInput{
+			HookCallID:     "hook-pre-test-1",
+			ToolCallID:     "test-1",
+			ToolName:       "shell",
+			Category:       runtime.ToolCategoryExec,
+			CommandPreview: "go test ./pkg",
+			ArgumentsJSON:  []byte(`{"command":"go test ./pkg"}`),
+		})
+		require.NoError(t, err)
+		require.True(t, execOut.Allow)
+
+		// Event-only completion arrives first with optimistic success, then compaction fires.
+		_, err = gates.PostToolUseContext(context.Background(), runtime.PostToolUseInput{
+			HookCallID:     eventFallbackHookPrefix + "test-1",
+			ToolCallID:     "test-1",
+			ToolName:       "shell",
+			CommandPreview: "go test ./pkg",
+			Succeeded:      true,
+		})
+		require.NoError(t, err)
+		require.False(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(160000, 200000, 0.80)))
+		require.True(t, gates.ObserveSessionEvent(gen, runtime.Event{Kind: runtime.EventCompactionCompleted}))
+		gates.EnqueueCompactionRecoverySnapshot()
+
+		// Definitive PostToolUseContext reports failure before the queued recovery snapshot is delivered.
+		_, err = gates.PostToolUseContext(context.Background(), runtime.PostToolUseInput{
+			HookCallID:     "hook-post-test-1",
+			ToolCallID:     "test-1",
+			ToolName:       "shell",
+			CommandPreview: "go test ./pkg",
+			Succeeded:      false,
+			ErrorMessage:   "exit status 1",
+			ExitCode:       1,
+			HasExitCode:    true,
+		})
+		require.NoError(t, err)
+
+		nextOut, err := gates.PreToolUse(context.Background(), runtime.PreToolUseInput{
+			HookCallID:     "hook-pre-read-after-fail",
+			ToolCallID:     "read-after-fail",
+			ToolName:       "read_file",
+			Category:       runtime.ToolCategoryRead,
+			CommandPreview: "pkg/foo.go",
+			ArgumentsJSON:  []byte(`{"path":"pkg/foo.go","start_line":1,"end_line":20}`),
+		})
+		require.NoError(t, err)
+		require.True(t, nextOut.Allow)
+		assert.Contains(t, nextOut.AdditionalContext, "## Physical Execution Fact Snapshot")
+		assert.Contains(t, nextOut.AdditionalContext, "failed")
+		assert.NotContains(t, nextOut.AdditionalContext, "go test ./pkg: succeeded")
+	})
+}
