@@ -1,7 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
+	"math"
+	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,33 +41,145 @@ func newCopilotTelemetry(contextWindowTokens, autoCompactTokenLimit int64) *copi
 func classifyCopilotTool(toolName string, argsBytes []byte) (harnessv1.ToolCategory, string) {
 	name := strings.ToLower(strings.TrimSpace(toolName))
 	switch name {
-	case "view", "read", "read_file", "glob", "grep", "ls", "list_dir":
+	case "view", "read", "read_file", "glob", "grep", "ls", "list_dir",
+		"view_image", "view_file_chunked", "web_fetch", "fetch", "web_search",
+		"read_agent", "list_agents", "list_bash", "list_powershell":
 		return harnessv1.ToolCategory_TOOL_CATEGORY_READ, ""
-	case "edit", "create", "write", "write_file", "multi_edit", "apply_patch", "patch":
+	case "str_replace_editor":
+		if args, ok := decodedToolArgs(argsBytes); ok {
+			if command, ok := args["command"].(string); ok && command == "view" {
+				return harnessv1.ToolCategory_TOOL_CATEGORY_READ, ""
+			}
+		}
 		return harnessv1.ToolCategory_TOOL_CATEGORY_WRITE, ""
-	case "bash", "sh", "shell", "powershell", "pwsh", "cmd", "run_command":
+	case "edit", "create", "write", "write_file", "multi_edit", "apply_patch", "patch", "insert", "str_replace":
+		return harnessv1.ToolCategory_TOOL_CATEGORY_WRITE, ""
+	case "bash", "sh", "shell", "powershell", "pwsh", "cmd", "run_command", "local_shell":
 		return harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, extractCommandPreview(argsBytes)
 	default:
 		return harnessv1.ToolCategory_TOOL_CATEGORY_UNSPECIFIED, ""
 	}
 }
 
+func decodedToolArgs(argsBytes []byte) (map[string]any, bool) {
+	value, ok := decodeJSONValue(argsBytes)
+	if !ok {
+		return nil, false
+	}
+	args, ok := value.(map[string]any)
+	return args, ok
+}
+
+func decodeJSONValue(argsBytes []byte) (any, bool) {
+	if len(bytes.TrimSpace(argsBytes)) == 0 {
+		return nil, false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(argsBytes))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, false
+	}
+	return value, true
+}
+
 func extractCommandPreview(argsBytes []byte) string {
 	if len(argsBytes) == 0 {
 		return ""
 	}
-	var args map[string]any
-	if err := json.Unmarshal(argsBytes, &args); err != nil {
+	value, ok := decodeJSONValue(argsBytes)
+	if !ok {
 		return ""
 	}
+	if preview := previewFromCommandValue(value); preview != "" {
+		return preview
+	}
+	args, ok := value.(map[string]any)
+	if !ok {
+		return ""
+	}
+	if preview := previewFromCommandKeys(args); preview != "" {
+		return preview
+	}
+	action, ok := args["action"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	return previewFromCommandKeys(action)
+}
+
+func previewFromCommandKeys(args map[string]any) string {
 	for _, key := range []string{"command", "cmd", "script"} {
-		value, ok := args[key].(string)
-		if !ok || strings.TrimSpace(value) == "" {
-			continue
+		if preview := previewFromCommandValue(args[key]); preview != "" {
+			return preview
 		}
-		return truncateCommandPreview(value)
 	}
 	return ""
+}
+
+func previewFromCommandValue(value any) string {
+	switch v := value.(type) {
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return ""
+		}
+		return truncateCommandPreview(v)
+	case []any:
+		parts := make([]string, 0, len(v))
+		for _, item := range v {
+			part, ok := item.(string)
+			if !ok {
+				return ""
+			}
+			parts = append(parts, part)
+		}
+		return previewFromCommandParts(parts)
+	case []string:
+		return previewFromCommandParts(v)
+	default:
+		return ""
+	}
+}
+
+func previewFromCommandParts(parts []string) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	if script, ok := shellWrapperScript(parts); ok {
+		if strings.TrimSpace(script) == "" {
+			return ""
+		}
+		return truncateCommandPreview(script)
+	}
+	joined := strings.TrimSpace(strings.Join(parts, " "))
+	if joined == "" {
+		return ""
+	}
+	return truncateCommandPreview(joined)
+}
+
+func shellWrapperScript(parts []string) (string, bool) {
+	if len(parts) < 3 || !isShellExecutable(parts[0]) {
+		return "", false
+	}
+	switch strings.ToLower(strings.TrimSpace(parts[1])) {
+	case "-c", "-lc", "--command", "-command":
+		return parts[2], true
+	default:
+		return "", false
+	}
+}
+
+func isShellExecutable(command string) bool {
+	normalized := strings.ReplaceAll(strings.TrimSpace(command), "\\", "/")
+	base := strings.ToLower(path.Base(normalized))
+	base = strings.TrimSuffix(base, ".exe")
+	switch base {
+	case "sh", "bash", "zsh", "dash", "ksh", "ash", "powershell", "pwsh":
+		return true
+	default:
+		return false
+	}
 }
 
 func truncateCommandPreview(preview string) string {
@@ -75,6 +191,119 @@ func truncateCommandPreview(preview string) string {
 		truncated = truncated[:len(truncated)-1]
 	}
 	return truncated
+}
+
+func canonicalToolArgs(args any) string {
+	if args == nil {
+		return ""
+	}
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return ""
+	}
+	return canonicalJSONString(raw)
+}
+
+func canonicalJSONString(raw []byte) string {
+	value, ok := decodeJSONValue(raw)
+	if !ok || value == nil {
+		return ""
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return ""
+	}
+	if string(encoded) == "null" {
+		return ""
+	}
+	return string(encoded)
+}
+
+func isUnambiguouslyReadOnlyCopilotTool(toolName string) bool {
+	category, _ := classifyCopilotTool(toolName, nil)
+	return category == harnessv1.ToolCategory_TOOL_CATEGORY_READ
+}
+
+func extractToolExitCode(result any) (int32, bool) {
+	if result == nil {
+		return 0, false
+	}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return 0, false
+	}
+	value, ok := decodeJSONValue(raw)
+	if !ok {
+		return 0, false
+	}
+	root, ok := value.(map[string]any)
+	if !ok {
+		return 0, false
+	}
+	if code, ok := exitCodeFromContents(root); ok {
+		return code, true
+	}
+	return exitCodeFromTelemetry(root)
+}
+
+func exitCodeFromContents(root map[string]any) (int32, bool) {
+	contents, ok := root["contents"].([]any)
+	if !ok {
+		return 0, false
+	}
+	for _, item := range contents {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if code, ok := numericExitCode(entry["exitCode"]); ok {
+			return code, true
+		}
+	}
+	return 0, false
+}
+
+func exitCodeFromTelemetry(root map[string]any) (int32, bool) {
+	telemetry, ok := root["toolTelemetry"].(map[string]any)
+	if !ok {
+		return 0, false
+	}
+	metrics, ok := telemetry["metrics"].(map[string]any)
+	if !ok {
+		return 0, false
+	}
+	return numericExitCode(metrics["exit_code"])
+}
+
+func numericExitCode(value any) (int32, bool) {
+	switch v := value.(type) {
+	case json.Number:
+		if code, err := v.Int64(); err == nil {
+			return int32(code), true
+		}
+		if f, err := v.Float64(); err == nil && f == math.Trunc(f) {
+			return int32(f), true
+		}
+	case float64:
+		if v == math.Trunc(v) {
+			return int32(v), true
+		}
+	case float32:
+		if float64(v) == math.Trunc(float64(v)) {
+			return int32(v), true
+		}
+	case int:
+		return int32(v), true
+	case int32:
+		return v, true
+	case int64:
+		return int32(v), true
+	case string:
+		if code, err := strconv.ParseInt(strings.TrimSpace(v), 10, 32); err == nil {
+			return int32(code), true
+		}
+	}
+	return 0, false
 }
 
 func (t *copilotTelemetry) observeEvent(ev sdk.SessionEvent, raw []byte) bool {
@@ -339,4 +568,22 @@ func (m *managedSession) observeInterTurnEvent(ev sdk.SessionEvent) {
 
 func isExplicitSubagentEvent(ev sdk.SessionEvent) bool {
 	return ev.AgentID != nil && strings.TrimSpace(*ev.AgentID) != ""
+}
+
+func isSubagentToolEvent(ev sdk.SessionEvent) bool {
+	if isExplicitSubagentEvent(ev) {
+		return true
+	}
+	switch d := ev.Data.(type) {
+	case *sdk.ToolExecutionStartData:
+		return d != nil && hasNonEmptyStringPointer(d.ParentToolCallID)
+	case *sdk.ToolExecutionCompleteData:
+		return d != nil && hasNonEmptyStringPointer(d.ParentToolCallID)
+	default:
+		return false
+	}
+}
+
+func hasNonEmptyStringPointer(value *string) bool {
+	return value != nil && strings.TrimSpace(*value) != ""
 }

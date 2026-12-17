@@ -235,6 +235,20 @@ func (m *managedSession) activateTurn(turn *activeTurn) error {
 	return nil
 }
 
+const fallbackHookToolCallIDPrefix = "hook-tc-"
+
+type startedToolCall struct {
+	toolCallID    string
+	toolName      string
+	canonicalArgs string
+}
+
+type inflightToolCall struct {
+	toolCallID    string
+	toolName      string
+	canonicalArgs []string
+}
+
 type activeTurn struct {
 	turnID string
 	ctx    context.Context
@@ -245,24 +259,28 @@ type activeTurn struct {
 	sendMu    sync.Mutex
 	completed bool
 
-	pendingMu          sync.Mutex
-	pendingHooks       map[string]chan *harnessv1.HostTurnFrame
-	pendingTools       map[string]chan *harnessv1.InvokeHostToolResponse
-	hookToolCallQueues map[string][]string
-	toolNames          map[string]string
+	pendingMu            sync.Mutex
+	pendingHooks         map[string]chan *harnessv1.HostTurnFrame
+	pendingTools         map[string]chan *harnessv1.InvokeHostToolResponse
+	pendingStarts        []startedToolCall
+	inflightTools        []inflightToolCall
+	skippedSubagentIDs   map[string]struct{}
+	skippedSubagentReads map[string]int
+	toolNames            map[string]string
 }
 
 func newActiveTurn(ctx context.Context, turnID string, stream harnessv1.AgentHarness_RunTurnServer) *activeTurn {
 	turnCtx, cancel := context.WithCancel(ctx)
 	return &activeTurn{
-		turnID:             turnID,
-		ctx:                turnCtx,
-		cancel:             cancel,
-		stream:             stream,
-		pendingHooks:       make(map[string]chan *harnessv1.HostTurnFrame),
-		pendingTools:       make(map[string]chan *harnessv1.InvokeHostToolResponse),
-		hookToolCallQueues: make(map[string][]string),
-		toolNames:          make(map[string]string),
+		turnID:               turnID,
+		ctx:                  turnCtx,
+		cancel:               cancel,
+		stream:               stream,
+		pendingHooks:         make(map[string]chan *harnessv1.HostTurnFrame),
+		pendingTools:         make(map[string]chan *harnessv1.InvokeHostToolResponse),
+		skippedSubagentIDs:   make(map[string]struct{}),
+		skippedSubagentReads: make(map[string]int),
+		toolNames:            make(map[string]string),
 	}
 }
 
@@ -358,32 +376,243 @@ func (t *activeTurn) lookupToolName(toolCallID string) string {
 	return name
 }
 
-func (t *activeTurn) enqueueHookToolCall(toolName, toolCallID string) {
-	if toolName == "" || toolCallID == "" {
+func normalizeToolName(toolName string) string {
+	return strings.ToLower(strings.TrimSpace(toolName))
+}
+
+func fallbackHookToolCallID() string {
+	return fallbackHookToolCallIDPrefix + uuid.NewString()
+}
+
+func isFallbackToolCallID(toolCallID string) bool {
+	return strings.HasPrefix(toolCallID, fallbackHookToolCallIDPrefix)
+}
+
+func uniqueCanonicalArgKeys(args, modifiedArgs any) []string {
+	keys := []string{canonicalToolArgs(args)}
+	if modifiedArgs == nil {
+		return keys
+	}
+	modified := canonicalToolArgs(modifiedArgs)
+	if modified != keys[0] {
+		keys = append(keys, modified)
+	}
+	return keys
+}
+
+func (t *activeTurn) registerToolStart(toolCallID, toolName string, args any) {
+	id := strings.TrimSpace(toolCallID)
+	name := normalizeToolName(toolName)
+	if id == "" || name == "" {
+		return
+	}
+	canonicalArgs := canonicalToolArgs(args)
+	t.pendingMu.Lock()
+	defer t.pendingMu.Unlock()
+	for _, start := range t.pendingStarts {
+		if start.toolCallID == id {
+			return
+		}
+	}
+	for _, inflight := range t.inflightTools {
+		if inflight.toolCallID == id {
+			return
+		}
+		if isFallbackToolCallID(inflight.toolCallID) && inflight.toolName == name && slices.Contains(inflight.canonicalArgs, canonicalArgs) {
+			return
+		}
+	}
+	t.pendingStarts = append(t.pendingStarts, startedToolCall{
+		toolCallID:    id,
+		toolName:      name,
+		canonicalArgs: canonicalArgs,
+	})
+}
+
+func (t *activeTurn) claimToolCallID(toolName string, args any) string {
+	name := normalizeToolName(toolName)
+	if name == "" {
+		return ""
+	}
+	canonicalArgs := canonicalToolArgs(args)
+	t.pendingMu.Lock()
+	defer t.pendingMu.Unlock()
+	for i, start := range t.pendingStarts {
+		if start.toolName != name || start.canonicalArgs != canonicalArgs {
+			continue
+		}
+		t.pendingStarts = slices.Delete(t.pendingStarts, i, i+1)
+		return start.toolCallID
+	}
+	return ""
+}
+
+func (t *activeTurn) hasPendingStartFor(toolName string, args any) bool {
+	name := normalizeToolName(toolName)
+	if name == "" {
+		return false
+	}
+	canonicalArgs := canonicalToolArgs(args)
+	t.pendingMu.Lock()
+	defer t.pendingMu.Unlock()
+	for _, start := range t.pendingStarts {
+		if start.toolName == name && start.canonicalArgs == canonicalArgs {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *activeTurn) enqueueHookToolCall(toolName, toolCallID string, args, modifiedArgs any) {
+	name := normalizeToolName(toolName)
+	id := strings.TrimSpace(toolCallID)
+	if name == "" || id == "" {
 		return
 	}
 	t.pendingMu.Lock()
-	t.hookToolCallQueues[toolName] = append(t.hookToolCallQueues[toolName], toolCallID)
+	t.inflightTools = append(t.inflightTools, inflightToolCall{
+		toolCallID:    id,
+		toolName:      name,
+		canonicalArgs: uniqueCanonicalArgKeys(args, modifiedArgs),
+	})
 	t.pendingMu.Unlock()
 }
 
-func (t *activeTurn) dequeueHookToolCall(toolName string) string {
-	if toolName == "" {
+func (t *activeTurn) dequeueHookToolCall(toolName string, args any) string {
+	name := normalizeToolName(toolName)
+	if name == "" {
 		return ""
 	}
+	canonicalArgs := canonicalToolArgs(args)
 	t.pendingMu.Lock()
 	defer t.pendingMu.Unlock()
-	q := t.hookToolCallQueues[toolName]
-	if len(q) == 0 {
+	if canonicalArgs != "" {
+		for i, call := range t.inflightTools {
+			if call.toolName == name && slices.Contains(call.canonicalArgs, canonicalArgs) {
+				return removeInflightTool(&t.inflightTools, i)
+			}
+		}
 		return ""
 	}
-	id := q[0]
-	if len(q) == 1 {
-		delete(t.hookToolCallQueues, toolName)
-	} else {
-		t.hookToolCallQueues[toolName] = q[1:]
+	for i, call := range t.inflightTools {
+		if call.toolName == name {
+			return removeInflightTool(&t.inflightTools, i)
+		}
 	}
+	return ""
+}
+
+func removeInflightTool(calls *[]inflightToolCall, index int) string {
+	id := (*calls)[index].toolCallID
+	*calls = slices.Delete(*calls, index, index+1)
 	return id
+}
+
+func skippedSubagentReadKey(toolName string, args any) string {
+	return normalizeToolName(toolName) + "\x00" + canonicalToolArgs(args)
+}
+
+func (t *activeTurn) markSkippedSubagentRead(toolName string, args any) {
+	if normalizeToolName(toolName) == "" {
+		return
+	}
+	key := skippedSubagentReadKey(toolName, args)
+	t.pendingMu.Lock()
+	t.skippedSubagentReads[key]++
+	t.pendingMu.Unlock()
+}
+
+func (t *activeTurn) consumeSkippedSubagentRead(toolName string, args any) bool {
+	if normalizeToolName(toolName) == "" {
+		return false
+	}
+	key := skippedSubagentReadKey(toolName, args)
+	t.pendingMu.Lock()
+	defer t.pendingMu.Unlock()
+	return decrementSkippedReadLocked(t.skippedSubagentReads, key)
+}
+
+func (t *activeTurn) hasSkippedSubagentRead(toolName string, args any) bool {
+	key := skippedSubagentReadKey(toolName, args)
+	t.pendingMu.Lock()
+	defer t.pendingMu.Unlock()
+	return t.skippedSubagentReads[key] > 0
+}
+
+func (t *activeTurn) hasSkippedSubagentReadForTool(toolName string) bool {
+	name := normalizeToolName(toolName)
+	if name == "" {
+		return false
+	}
+	prefix := name + "\x00"
+	t.pendingMu.Lock()
+	defer t.pendingMu.Unlock()
+	for key, count := range t.skippedSubagentReads {
+		if count > 0 && strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *activeTurn) markSkippedSubagentStart(toolCallID string) {
+	id := strings.TrimSpace(toolCallID)
+	if id == "" {
+		return
+	}
+	t.pendingMu.Lock()
+	t.skippedSubagentIDs[id] = struct{}{}
+	t.pendingMu.Unlock()
+}
+
+func (t *activeTurn) consumeSkippedSubagentCall(toolCallID string, subagent bool, toolName string) bool {
+	id := strings.TrimSpace(toolCallID)
+	t.pendingMu.Lock()
+	defer t.pendingMu.Unlock()
+	if toolName == "" && id != "" {
+		toolName = t.toolNames[id]
+	}
+	if id != "" {
+		if _, ok := t.skippedSubagentIDs[id]; ok {
+			delete(t.skippedSubagentIDs, id)
+			consumeSkippedReadForToolLocked(t.skippedSubagentReads, toolName)
+			return true
+		}
+	}
+	if !subagent {
+		return false
+	}
+	if isUnambiguouslyReadOnlyCopilotTool(toolName) {
+		return true
+	}
+	return consumeSkippedReadForToolLocked(t.skippedSubagentReads, toolName)
+}
+
+func decrementSkippedReadLocked(counts map[string]int, key string) bool {
+	count := counts[key]
+	if count <= 0 {
+		return false
+	}
+	if count == 1 {
+		delete(counts, key)
+	} else {
+		counts[key] = count - 1
+	}
+	return true
+}
+
+func consumeSkippedReadForToolLocked(counts map[string]int, toolName string) bool {
+	name := normalizeToolName(toolName)
+	if name == "" {
+		return false
+	}
+	prefix := name + "\x00"
+	for key, count := range counts {
+		if count > 0 && strings.HasPrefix(key, prefix) {
+			return decrementSkippedReadLocked(counts, key)
+		}
+	}
+	return false
 }
 
 // GetCapabilities returns Copilot harness metadata and supported feature matrix.
@@ -1514,11 +1743,22 @@ func (m *managedSession) handlePreToolUse(input sdk.PreToolUseHookInput) (*sdk.P
 		return &sdk.PreToolUseHookOutput{PermissionDecision: "allow"}, nil
 	}
 
-	hookCallID := "pre-" + uuid.NewString()
-	toolCallID := "hook-tc-" + uuid.NewString()
 	argsBytes, err := marshalHookArgs(input.ToolName, input.ToolArgs)
 	if err != nil {
 		return nil, err
+	}
+	category, _ := classifyCopilotTool(input.ToolName, argsBytes)
+	if m.isSubagentHook(input.SessionID) && category == harnessv1.ToolCategory_TOOL_CATEGORY_READ {
+		if !turn.hasPendingStartFor(input.ToolName, input.ToolArgs) {
+			turn.markSkippedSubagentRead(input.ToolName, input.ToolArgs)
+		}
+		return &sdk.PreToolUseHookOutput{PermissionDecision: "allow"}, nil
+	}
+
+	hookCallID := "pre-" + uuid.NewString()
+	toolCallID := turn.claimToolCallID(input.ToolName, input.ToolArgs)
+	if toolCallID == "" {
+		toolCallID = fallbackHookToolCallID()
 	}
 
 	respCh := turn.registerHook(hookCallID)
@@ -1527,7 +1767,32 @@ func (m *managedSession) handlePreToolUse(input sdk.PreToolUseHookInput) (*sdk.P
 	if err := sendPreToolUseRequest(turn, hookCallID, toolCallID, input.ToolName, argsBytes); err != nil {
 		return nil, err
 	}
-	return awaitPreToolUseDecision(turn, respCh, input.ToolName, toolCallID)
+	return awaitPreToolUseDecision(turn, respCh, input.ToolName, toolCallID, input.ToolArgs)
+}
+
+func (m *managedSession) isSubagentHook(sessionID string) bool {
+	trimmed := strings.TrimSpace(sessionID)
+	return trimmed != "" && trimmed != m.id
+}
+
+func (m *managedSession) shouldSkipSubagentReadHook(sessionID, toolName string, args any) bool {
+	if !m.isSubagentHook(sessionID) {
+		return false
+	}
+	if argsBytes, err := marshalHookArgs(toolName, args); err == nil {
+		category, _ := classifyCopilotTool(toolName, argsBytes)
+		if category == harnessv1.ToolCategory_TOOL_CATEGORY_READ {
+			return true
+		}
+	}
+	turn := m.currentTurn()
+	if turn == nil {
+		return false
+	}
+	if canonicalToolArgs(args) == "" {
+		return turn.hasSkippedSubagentReadForTool(toolName)
+	}
+	return turn.hasSkippedSubagentRead(toolName, args)
 }
 
 func marshalHookArgs(toolName string, args any) ([]byte, error) {
@@ -1557,7 +1822,7 @@ func sendPreToolUseRequest(turn *activeTurn, hookCallID, toolCallID, toolName st
 	})
 }
 
-func awaitPreToolUseDecision(turn *activeTurn, respCh chan *harnessv1.HostTurnFrame, toolName, toolCallID string) (*sdk.PreToolUseHookOutput, error) {
+func awaitPreToolUseDecision(turn *activeTurn, respCh chan *harnessv1.HostTurnFrame, toolName, toolCallID string, args any) (*sdk.PreToolUseHookOutput, error) {
 	select {
 	case frame := <-respCh:
 		dec := frame.GetPreToolUseDecision()
@@ -1570,17 +1835,19 @@ func awaitPreToolUseDecision(turn *activeTurn, respCh chan *harnessv1.HostTurnFr
 				PermissionDecisionReason: denyReasonWithContext(dec),
 			}, nil
 		}
-		turn.enqueueHookToolCall(toolName, toolCallID)
+		var modifiedArgs any
+		if len(dec.GetModifiedArgumentsJson()) > 0 {
+			if err := json.Unmarshal(dec.GetModifiedArgumentsJson(), &modifiedArgs); err != nil {
+				return nil, fmt.Errorf("unmarshal modified_arguments_json: %w", err)
+			}
+		}
+		turn.enqueueHookToolCall(toolName, toolCallID, args, modifiedArgs)
 		out := &sdk.PreToolUseHookOutput{
 			PermissionDecision: "allow",
 			AdditionalContext:  dec.GetAdditionalContext(),
 		}
-		if len(dec.GetModifiedArgumentsJson()) > 0 {
-			var mod any
-			if err := json.Unmarshal(dec.GetModifiedArgumentsJson(), &mod); err != nil {
-				return nil, fmt.Errorf("unmarshal modified_arguments_json: %w", err)
-			}
-			out.ModifiedArgs = mod
+		if modifiedArgs != nil {
+			out.ModifiedArgs = modifiedArgs
 		}
 		return out, nil
 	case <-turn.ctx.Done():
@@ -1604,7 +1871,20 @@ func (m *managedSession) handlePostToolUse(input sdk.PostToolUseHookInput) (*sdk
 	if _, isHost := m.hostToolNames[input.ToolName]; isHost {
 		return &sdk.PostToolUseHookOutput{}, nil
 	}
-	additionalContext, err := m.sendPostToolUse(input.ToolName, true, "")
+	if m.shouldSkipSubagentReadHook(input.SessionID, input.ToolName, input.ToolArgs) {
+		return &sdk.PostToolUseHookOutput{}, nil
+	}
+	hookInput := postToolUseHookInput{
+		toolName:  input.ToolName,
+		toolArgs:  input.ToolArgs,
+		succeeded: true,
+	}
+	if exitCode, ok := extractToolExitCode(input.ToolResult); ok {
+		hookInput.exitCode = exitCode
+		hookInput.hasExitCode = true
+		hookInput.succeeded = exitCode == 0
+	}
+	additionalContext, err := m.sendPostToolUse(hookInput)
 	if err != nil {
 		return nil, err
 	}
@@ -1615,31 +1895,56 @@ func (m *managedSession) handlePostToolUseFailure(input sdk.PostToolUseFailureHo
 	if _, isHost := m.hostToolNames[input.ToolName]; isHost {
 		return &sdk.PostToolUseFailureHookOutput{}, nil
 	}
-	additionalContext, err := m.sendPostToolUse(input.ToolName, false, input.Error)
+	if m.shouldSkipSubagentReadHook(input.SessionID, input.ToolName, input.ToolArgs) {
+		return &sdk.PostToolUseFailureHookOutput{}, nil
+	}
+	additionalContext, err := m.sendPostToolUse(postToolUseHookInput{
+		toolName:  input.ToolName,
+		toolArgs:  input.ToolArgs,
+		succeeded: false,
+		errorMsg:  input.Error,
+	})
 	if err != nil {
 		return nil, err
 	}
 	return &sdk.PostToolUseFailureHookOutput{AdditionalContext: additionalContext}, nil
 }
 
-func (m *managedSession) sendPostToolUse(toolName string, succeeded bool, errorMsg string) (string, error) {
+type postToolUseHookInput struct {
+	toolName    string
+	toolArgs    any
+	succeeded   bool
+	errorMsg    string
+	exitCode    int32
+	hasExitCode bool
+}
+
+func (m *managedSession) sendPostToolUse(input postToolUseHookInput) (string, error) {
 	turn := m.currentTurn()
 	if turn == nil {
 		return "", nil
 	}
 	hookCallID := "post-" + uuid.NewString()
-	toolCallID := turn.dequeueHookToolCall(toolName)
+	toolCallID := turn.dequeueHookToolCall(input.toolName, input.toolArgs)
+	argsBytes, err := marshalHookArgs(input.toolName, input.toolArgs)
+	if err != nil {
+		return "", err
+	}
+	_, commandPreview := classifyCopilotTool(input.toolName, argsBytes)
 	respCh := turn.registerHook(hookCallID)
 	defer turn.unregisterHook(hookCallID)
 
 	if err := turn.sendFrame(&harnessv1.PluginTurnFrame{
 		Payload: &harnessv1.PluginTurnFrame_PostToolUse{
 			PostToolUse: &harnessv1.PostToolUseRequest{
-				HookCallId:   hookCallID,
-				ToolCallId:   toolCallID,
-				ToolName:     toolName,
-				Succeeded:    succeeded,
-				ErrorMessage: errorMsg,
+				HookCallId:     hookCallID,
+				ToolCallId:     toolCallID,
+				ToolName:       input.toolName,
+				Succeeded:      input.succeeded,
+				ErrorMessage:   input.errorMsg,
+				CommandPreview: commandPreview,
+				ExitCode:       input.exitCode,
+				HasExitCode:    input.hasExitCode,
 			},
 		},
 	}); err != nil {
@@ -1787,7 +2092,7 @@ func fillCoreSessionEvent(out *harnessv1.SessionEvent, ev sdk.SessionEvent, turn
 	case *sdk.AssistantToolCallDeltaData:
 		fillAssistantToolCallDelta(out, d, turn)
 	case *sdk.ToolExecutionStartData:
-		fillToolExecutionStart(out, d, turn)
+		fillToolExecutionStart(out, d, turn, isSubagentToolEvent(ev))
 	case *sdk.ToolExecutionProgressData:
 		fillToolText(out, harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_PROGRESS, d.ToolCallID, d.ProgressMessage, turn)
 	case *sdk.ToolShellOutputData:
@@ -1795,6 +2100,9 @@ func fillCoreSessionEvent(out *harnessv1.SessionEvent, ev sdk.SessionEvent, turn
 	case *sdk.ToolExecutionPartialResultData:
 		fillToolText(out, harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT, d.ToolCallID, d.PartialOutput, turn)
 	case *sdk.ToolExecutionCompleteData:
+		if turn != nil && turn.consumeSkippedSubagentCall(d.ToolCallID, isSubagentToolEvent(ev), turn.lookupToolName(d.ToolCallID)) {
+			return false
+		}
 		fillToolExecutionComplete(out, d, turn)
 	case *sdk.SubagentStartedData:
 		fillSubagent(out, harnessv1.SessionEventKind_SESSION_EVENT_KIND_SUBAGENT_STARTED, d.ToolCallID, firstNonEmpty(d.AgentName, d.AgentDisplayName), "")
@@ -1849,14 +2157,33 @@ func fillAssistantToolCallDelta(out *harnessv1.SessionEvent, d *sdk.AssistantToo
 	}
 }
 
-func fillToolExecutionStart(out *harnessv1.SessionEvent, d *sdk.ToolExecutionStartData, turn *activeTurn) {
+func fillToolExecutionStart(out *harnessv1.SessionEvent, d *sdk.ToolExecutionStartData, turn *activeTurn, subagent bool) {
 	out.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
 	out.ToolCallId = d.ToolCallID
 	out.ToolName = d.ToolName
-	turn.recordToolName(d.ToolCallID, d.ToolName)
 	if d.Arguments != nil {
-		out.ArgumentsJson, _ = json.Marshal(d.Arguments)
+		if argsJSON, err := json.Marshal(d.Arguments); err == nil {
+			out.ArgumentsJson = argsJSON
+		}
 	}
+	if turn == nil {
+		return
+	}
+	turn.recordToolName(d.ToolCallID, d.ToolName)
+	category, _ := classifyCopilotTool(d.ToolName, out.ArgumentsJson)
+	if shouldSkipSubagentReadStart(category, subagent, turn, d) {
+		turn.markSkippedSubagentStart(d.ToolCallID)
+		return
+	}
+	turn.registerToolStart(d.ToolCallID, d.ToolName, d.Arguments)
+}
+
+func shouldSkipSubagentReadStart(category harnessv1.ToolCategory, subagent bool, turn *activeTurn, d *sdk.ToolExecutionStartData) bool {
+	if category != harnessv1.ToolCategory_TOOL_CATEGORY_READ {
+		return false
+	}
+	matchedHook := turn.consumeSkippedSubagentRead(d.ToolName, d.Arguments)
+	return subagent || matchedHook
 }
 
 func fillToolText(out *harnessv1.SessionEvent, kind harnessv1.SessionEventKind, toolCallID, text string, turn *activeTurn) {
