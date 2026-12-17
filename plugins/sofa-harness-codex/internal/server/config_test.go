@@ -193,9 +193,14 @@ func TestTrustedHookConfigMatchesCodex0174DeclarationHashes(t *testing.T) {
 	if !ok {
 		t.Fatal("missing hooks.state")
 	}
+	absHome, err := filepath.Abs(home)
+	if err != nil {
+		t.Fatalf("abs home: %v", err)
+	}
+	configPath := filepath.Join(absHome, "config.toml")
 	want := map[string]string{
-		"/home/sofa/config.toml:pre_tool_use:0:0":  "sha256:2886104a72bfbace86de208c86830c900edcbd772062e0ebb4ba7d1bca0802d1",
-		"/home/sofa/config.toml:post_tool_use:0:0": "sha256:557d12b2256890ad688cf158c17db222922ff17ab2db4ff1aabecbee9ed412d2",
+		configPath + ":pre_tool_use:0:0":  "sha256:2886104a72bfbace86de208c86830c900edcbd772062e0ebb4ba7d1bca0802d1",
+		configPath + ":post_tool_use:0:0": "sha256:557d12b2256890ad688cf158c17db222922ff17ab2db4ff1aabecbee9ed412d2",
 	}
 	if len(states) != len(want) {
 		t.Fatalf("states = %+v", states)
@@ -260,8 +265,10 @@ func TestWriteConfigIsPrivate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat config: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("config mode = %o, want 600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("config mode = %o, want 600", perm)
+		}
 	}
 	body, err := os.ReadFile(path)
 	if err != nil {

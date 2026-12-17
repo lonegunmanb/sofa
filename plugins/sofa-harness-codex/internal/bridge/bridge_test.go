@@ -293,8 +293,8 @@ func TestHookBridgePreToolUseAllowsWithHostVerdict(t *testing.T) {
 	if specific["permissionDecisionReason"] != "gate 1 allows read-only commands" {
 		t.Fatalf("reason = %v", specific["permissionDecisionReason"])
 	}
-	if specific["additionalContext"] != "remember the constitution" {
-		t.Fatalf("context = %v", specific["additionalContext"])
+	if _, ok := specific["additionalContext"]; ok {
+		t.Fatalf("PreToolUse allow must not emit additionalContext (breaks Codex 0.174.0 Responses API): %+v", specific)
 	}
 	updated, _ := specific["updatedInput"].(map[string]any)
 	if updated["command"] != "ls -la" {
@@ -332,11 +332,11 @@ func TestHookBridgePreToolUseDeniesWithEmptyReasonFallback(t *testing.T) {
 	if specific["permissionDecision"] != "deny" {
 		t.Fatalf("permissionDecision = %v, want deny", specific["permissionDecision"])
 	}
-	if specific["permissionDecisionReason"] != "denied by sofa gate" {
+	if specific["permissionDecisionReason"] != "denied by sofa gate\n\npause required" {
 		t.Fatalf("permissionDecisionReason = %v", specific["permissionDecisionReason"])
 	}
-	if specific["additionalContext"] != "pause required" {
-		t.Fatalf("additionalContext = %v", specific["additionalContext"])
+	if _, ok := specific["additionalContext"]; ok {
+		t.Fatalf("PreToolUse deny must fold context into permissionDecisionReason instead of additionalContext: %+v", specific)
 	}
 	if _, ok := specific["updatedInput"]; ok {
 		t.Fatalf("deny unexpectedly supplied updatedInput: %+v", specific)
@@ -356,8 +356,8 @@ func TestHookBridgePreToolUseAllowsWithoutDecisionOrRewrite(t *testing.T) {
 			t.Fatalf("ordinary allow unexpectedly supplied %s: %+v", key, specific)
 		}
 	}
-	if specific["additionalContext"] != "remember" {
-		t.Fatalf("additionalContext = %v", specific["additionalContext"])
+	if _, ok := specific["additionalContext"]; ok {
+		t.Fatalf("ordinary allow must not emit additionalContext: %+v", specific)
 	}
 }
 

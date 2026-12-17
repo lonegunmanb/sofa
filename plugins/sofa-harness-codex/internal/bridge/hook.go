@@ -55,13 +55,20 @@ func RunHookBridge(socket string, in io.Reader, out io.Writer) error {
 			return callErr
 		}
 		specific := map[string]any{"hookEventName": "PreToolUse"}
-		if resp.Context != "" {
-			specific["additionalContext"] = resp.Context
-		}
+		// Never emit hookSpecificOutput.additionalContext in Codex 0.174.0:
+		// Codex injects additionalContext as an out-of-band message while
+		// function_call items are still awaiting function_call_output, which
+		// causes strict Responses API providers (e.g. DeepSeek) to reject the
+		// turn with 400 "No tool output found for tool call". On deny, fold any
+		// host context into permissionDecisionReason so it travels inside the
+		// tool's own function_call_output.
 		if !resp.Allow {
 			reason := strings.TrimSpace(resp.Reason)
 			if reason == "" {
 				reason = "denied by sofa gate"
+			}
+			if extra := strings.TrimSpace(resp.Context); extra != "" && !strings.Contains(reason, extra) {
+				reason = reason + "\n\n" + extra
 			}
 			specific["permissionDecision"] = "deny"
 			specific["permissionDecisionReason"] = reason

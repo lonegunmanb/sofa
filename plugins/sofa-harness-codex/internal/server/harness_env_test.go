@@ -3,6 +3,7 @@ package server
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -191,8 +192,17 @@ func TestOpenSessionForwardsProxyHarnessEnvToCodexChild(t *testing.T) {
 		"no_proxy":                "127.0.0.1,localhost",
 		"CUSTOM_TOOLCHAIN_MIRROR": "https://mirror.example.test/goproxy",
 	} {
-		if env[key] != want {
-			t.Fatalf("child env %s = %q, want %q", key, env[key], want)
+		got := env[key]
+		if got == "" && runtime.GOOS == "windows" {
+			for k, v := range env {
+				if strings.EqualFold(k, key) {
+					got = v
+					break
+				}
+			}
+		}
+		if got != want {
+			t.Fatalf("child env %s = %q, want %q", key, got, want)
 		}
 	}
 	for _, blocked := range []string{

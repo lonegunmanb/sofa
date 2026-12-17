@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -58,12 +59,18 @@ func newTestServer(t *testing.T) *Server {
 	)
 }
 
-// openTestSession opens a session against the fake app server.
+// openTestSession opens a session against the fake app server and ensures
+// the child process is closed before t.TempDir cleanup runs (required on Windows).
 func openTestSession(t *testing.T, srv *Server, req *harnessv1.OpenSessionRequest) *harnessv1.OpenSessionResponse {
 	t.Helper()
 	resp, err := srv.OpenSession(context.Background(), req)
 	if err != nil {
 		t.Fatalf("OpenSession transport error: %v", err)
+	}
+	if id := resp.GetSessionId(); id != "" {
+		t.Cleanup(func() {
+			_, _ = srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: id})
+		})
 	}
 	return resp
 }
@@ -167,10 +174,11 @@ func TestOpenSessionResumeExistingThread(t *testing.T) {
 	if first.GetError() != nil {
 		t.Fatalf("create session: %v", first.GetError())
 	}
+	srv2 := newTestServer(t)
 	resume := testProviderRequest(t)
 	resume.SessionStoreDirectory = req.SessionStoreDirectory
 	resume.ResumeSessionId = first.GetSessionId()
-	second := openTestSession(t, srv, resume)
+	second := openTestSession(t, srv2, resume)
 	if second.GetError() != nil {
 		t.Fatalf("resume session: %v", second.GetError())
 	}
@@ -192,10 +200,11 @@ func TestOpenSessionTrustsConfiguredHooksForEveryThreadLifecycle(t *testing.T) {
 		t.Fatalf("create session: %v", first.GetError())
 	}
 
+	srv2 := newTestServer(t)
 	resume := testProviderRequest(t)
 	resume.SessionStoreDirectory = req.SessionStoreDirectory
 	resume.ResumeSessionId = first.GetSessionId()
-	if resp := openTestSession(t, srv, resume); resp.GetError() != nil {
+	if resp := openTestSession(t, srv2, resume); resp.GetError() != nil {
 		t.Fatalf("resume session: %v", resp.GetError())
 	}
 
@@ -1207,7 +1216,11 @@ var _ = filepath.Join
 // in-process re-exec fake.
 func buildFakeCodexStub(t *testing.T) string {
 	t.Helper()
-	binary := filepath.Join(t.TempDir(), "codex")
+	name := "codex"
+	if runtime.GOOS == "windows" {
+		name = "codex.exe"
+	}
+	binary := filepath.Join(t.TempDir(), name)
 	cmd := exec.Command("go", "build", "-o", binary, "./scripts/testdata/fakecodex")
 	cmd.Dir = "../.."
 	if output, err := cmd.CombinedOutput(); err != nil {
