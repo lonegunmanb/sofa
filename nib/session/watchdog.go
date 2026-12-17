@@ -28,6 +28,16 @@ var (
 
 const defaultContinuationPrompt = "Your previous turn stalled and the session was resumed. Inspect current workspace and continue from where you left off."
 
+// TurnPreemptReason identifies why the host intentionally ended a turn through the controlled
+// preemption channel. Controlled preemption is not a failure and must never be retried in place.
+type TurnPreemptReason int
+
+const (
+	TurnPreemptNone TurnPreemptReason = iota
+	TurnPreemptContextHandoff
+	TurnPreemptBlindGateDeny
+)
+
 const (
 	// defaultAbortGracePeriod is how long a stalled plugin gets to flush its tail and
 	// return after Abort before the host cancels the single-turn context.
@@ -62,6 +72,8 @@ type WatchdogTurnOptions struct {
 	// MaxReopenAttempts caps consecutive transport-reopen failures before giving up. Values <= 0
 	// use a 3-attempt default, still clamped by LifecycleRetries.
 	MaxReopenAttempts int
+	// PreemptCh delivers host-controlled preemption signals. Nil disables controlled preemption.
+	PreemptCh <-chan TurnPreemptReason
 }
 
 // RetryExecutor applies provider.RetryPolicy to Opener.Open and Session.RunTurn,
@@ -195,11 +207,25 @@ func (r *RetryExecutor) RunTurnWithRetryAndWatchdog(
 	prompt string,
 	opts WatchdogTurnOptions,
 ) (runtime.TurnSummary, error) {
+	summary, _, err := r.RunTurnWithPreemption(ctx, sess, prompt, opts)
+	return summary, err
+}
+
+// RunTurnWithPreemption executes a session turn protected by StallWatchdog, RetryPolicy, and
+// optional controlled preemption from opts.PreemptCh. A controlled preemption returns the turn
+// summary and reason with a nil error after in-flight host tools drain, without retrying the old
+// session or consuming retry budgets.
+func (r *RetryExecutor) RunTurnWithPreemption(
+	ctx context.Context,
+	sess runtime.Session,
+	prompt string,
+	opts WatchdogTurnOptions,
+) (runtime.TurnSummary, TurnPreemptReason, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if sess == nil {
-		return runtime.TurnSummary{}, errors.New("session is nil")
+		return runtime.TurnSummary{}, TurnPreemptNone, errors.New("session is nil")
 	}
 
 	contPrompt := strings.TrimSpace(opts.ContinuationPrompt)
@@ -228,30 +254,47 @@ func (r *RetryExecutor) runTurnRetryLoop(
 	ctx context.Context,
 	opts WatchdogTurnOptions,
 	state *turnRetryState,
-) (runtime.TurnSummary, error) {
+) (runtime.TurnSummary, TurnPreemptReason, error) {
 	for {
-		summary, stalled, turnErr := r.runSingleTurnWithWatchdog(ctx, state.session, state.prompt, opts)
+		summary, stalled, preemptReason, turnErr := r.runSingleTurnWithWatchdog(ctx, state.session, state.prompt, opts)
 		if opts.Gates != nil {
-			opts.Gates.AbortTurnCleanup(stalled || turnErr != nil)
+			opts.Gates.AbortTurnCleanup(stalled || preemptReason != TurnPreemptNone || turnErr != nil)
 		}
 		if ctx.Err() != nil {
-			return runtime.TurnSummary{}, ctx.Err()
+			return runtime.TurnSummary{}, TurnPreemptNone, ctx.Err()
+		}
+		if preemptReason != TurnPreemptNone {
+			return r.finishPreemptedTurn(ctx, opts, summary, preemptReason)
 		}
 		if stalled {
 			terminal, stopErr := r.recoverStalledTurn(ctx, opts, state, turnErr)
 			if terminal {
-				return runtime.TurnSummary{}, stopErr
+				return runtime.TurnSummary{}, TurnPreemptNone, stopErr
 			}
 			continue
 		}
 		if turnErr == nil {
-			return summary, nil
+			return summary, TurnPreemptNone, nil
 		}
 		terminal, stopErr := r.retryTurnFailure(ctx, opts, state, turnErr)
 		if terminal {
-			return runtime.TurnSummary{}, stopErr
+			return runtime.TurnSummary{}, TurnPreemptNone, stopErr
 		}
 	}
+}
+
+func (r *RetryExecutor) finishPreemptedTurn(
+	ctx context.Context,
+	opts WatchdogTurnOptions,
+	summary runtime.TurnSummary,
+	reason TurnPreemptReason,
+) (runtime.TurnSummary, TurnPreemptReason, error) {
+	if opts.Gates != nil {
+		if waitErr := opts.Gates.WaitForZeroActiveTools(ctx); waitErr != nil {
+			return runtime.TurnSummary{}, TurnPreemptNone, waitErr
+		}
+	}
+	return summary, reason, nil
 }
 
 func (r *RetryExecutor) recoverStalledTurn(
@@ -332,30 +375,18 @@ func (r *RetryExecutor) runSingleTurnWithWatchdog(
 	sess runtime.Session,
 	prompt string,
 	opts WatchdogTurnOptions,
-) (runtime.TurnSummary, bool, error) {
+) (runtime.TurnSummary, bool, TurnPreemptReason, error) {
 	var lastActivity atomic.Int64
 	lastActivity.Store(time.Now().UnixNano())
-
-	wrappedEvent := func(ev runtime.Event) {
-		lastActivity.Store(time.Now().UnixNano())
-		if opts.Gates != nil {
-			opts.Gates.TouchActivity()
-		}
-		if opts.OnEvent != nil {
-			opts.OnEvent(ev)
-		}
-	}
+	wrappedEvent := buildActivityEventWrapper(&lastActivity, opts)
 
 	var stalled atomic.Bool
+	var preemptReason atomic.Int32
 	var turnFinished atomic.Bool
 	var abortMu sync.Mutex
 	stopWatch := make(chan struct{})
 	var watchWg sync.WaitGroup
-
-	abortGrace := opts.AbortGracePeriod
-	if abortGrace <= 0 {
-		abortGrace = defaultAbortGracePeriod
-	}
+	abortGrace := resolveAbortGrace(opts.AbortGracePeriod)
 
 	// The turn runs on its own child context so the watchdog can break a gRPC stream that
 	// never returns. Cancelling it must stay invisible to the caller: the outer loop only
@@ -364,31 +395,111 @@ func (r *RetryExecutor) runSingleTurnWithWatchdog(
 	defer cancelTurn()
 	turnFinishedCh := make(chan struct{})
 
-	if opts.StallTimeout > 0 {
-		watch := stallWatchdog{
-			ctx:            ctx,
-			sess:           sess,
-			opts:           opts,
-			lastActivity:   &lastActivity,
-			stalled:        &stalled,
-			turnFinished:   &turnFinished,
-			abortMu:        &abortMu,
-			cancelTurn:     cancelTurn,
-			stopWatch:      stopWatch,
-			turnFinishedCh: turnFinishedCh,
-			abortGrace:     abortGrace,
+	startTurnWatchdogs(turnWatchConfig{
+		ctx:            ctx,
+		sess:           sess,
+		opts:           opts,
+		lastActivity:   &lastActivity,
+		stalled:        &stalled,
+		preemptReason:  &preemptReason,
+		turnFinished:   &turnFinished,
+		abortMu:        &abortMu,
+		cancelTurn:     cancelTurn,
+		stopWatch:      stopWatch,
+		turnFinishedCh: turnFinishedCh,
+		abortGrace:     abortGrace,
+		wg:             &watchWg,
+	})
+	res := runSessionTurn(turnCtx, sess, prompt, wrappedEvent, &turnFinished, &abortMu, turnFinishedCh)
+	close(stopWatch)
+	watchWg.Wait()
+
+	return res.summary, stalled.Load(), TurnPreemptReason(preemptReason.Load()), res.err
+}
+
+type turnResult struct {
+	summary runtime.TurnSummary
+	err     error
+}
+
+func buildActivityEventWrapper(lastActivity *atomic.Int64, opts WatchdogTurnOptions) func(runtime.Event) {
+	return func(ev runtime.Event) {
+		lastActivity.Store(time.Now().UnixNano())
+		if opts.Gates != nil {
+			opts.Gates.TouchActivity()
 		}
-		watchWg.Add(1)
+		if opts.OnEvent != nil {
+			opts.OnEvent(ev)
+		}
+	}
+}
+
+func resolveAbortGrace(grace time.Duration) time.Duration {
+	if grace <= 0 {
+		return defaultAbortGracePeriod
+	}
+	return grace
+}
+
+type turnWatchConfig struct {
+	ctx            context.Context
+	sess           runtime.Session
+	opts           WatchdogTurnOptions
+	lastActivity   *atomic.Int64
+	stalled        *atomic.Bool
+	preemptReason  *atomic.Int32
+	turnFinished   *atomic.Bool
+	abortMu        *sync.Mutex
+	cancelTurn     context.CancelFunc
+	stopWatch      <-chan struct{}
+	turnFinishedCh <-chan struct{}
+	abortGrace     time.Duration
+	wg             *sync.WaitGroup
+}
+
+func startTurnWatchdogs(cfg turnWatchConfig) {
+	if cfg.opts.StallTimeout <= 0 && cfg.opts.PreemptCh == nil {
+		return
+	}
+	watch := stallWatchdog{
+		ctx:            cfg.ctx,
+		sess:           cfg.sess,
+		opts:           cfg.opts,
+		lastActivity:   cfg.lastActivity,
+		stalled:        cfg.stalled,
+		preemptReason:  cfg.preemptReason,
+		turnFinished:   cfg.turnFinished,
+		abortMu:        cfg.abortMu,
+		cancelTurn:     cfg.cancelTurn,
+		stopWatch:      cfg.stopWatch,
+		turnFinishedCh: cfg.turnFinishedCh,
+		abortGrace:     cfg.abortGrace,
+	}
+	if cfg.opts.StallTimeout > 0 {
+		cfg.wg.Add(1)
 		go func() {
-			defer watchWg.Done()
+			defer cfg.wg.Done()
 			runStallWatchdog(watch)
 		}()
 	}
-
-	type turnResult struct {
-		summary runtime.TurnSummary
-		err     error
+	if cfg.opts.PreemptCh != nil {
+		cfg.wg.Add(1)
+		go func() {
+			defer cfg.wg.Done()
+			runPreemptionWatchdog(watch, cfg.opts.PreemptCh)
+		}()
 	}
+}
+
+func runSessionTurn(
+	turnCtx context.Context,
+	sess runtime.Session,
+	prompt string,
+	wrappedEvent func(runtime.Event),
+	turnFinished *atomic.Bool,
+	abortMu *sync.Mutex,
+	turnFinishedCh chan struct{},
+) turnResult {
 	doneCh := make(chan turnResult, 1)
 	go func() {
 		sum, err := sess.RunTurn(turnCtx, prompt, wrappedEvent)
@@ -398,12 +509,7 @@ func (r *RetryExecutor) runSingleTurnWithWatchdog(
 		abortMu.Unlock()
 		doneCh <- turnResult{summary: sum, err: err}
 	}()
-
-	res := <-doneCh
-	close(stopWatch)
-	watchWg.Wait()
-
-	return res.summary, stalled.Load(), res.err
+	return <-doneCh
 }
 
 type stallWatchdog struct {
@@ -412,6 +518,7 @@ type stallWatchdog struct {
 	opts           WatchdogTurnOptions
 	lastActivity   *atomic.Int64
 	stalled        *atomic.Bool
+	preemptReason  *atomic.Int32
 	turnFinished   *atomic.Bool
 	abortMu        *sync.Mutex
 	cancelTurn     context.CancelFunc
@@ -433,6 +540,26 @@ func runStallWatchdog(watch stallWatchdog) {
 			if watch.handleTick() {
 				return
 			}
+		}
+	}
+}
+
+func runPreemptionWatchdog(watch stallWatchdog, preemptCh <-chan TurnPreemptReason) {
+	for {
+		select {
+		case <-watch.stopWatch:
+			return
+		case <-watch.ctx.Done():
+			return
+		case reason, ok := <-preemptCh:
+			if !ok {
+				return
+			}
+			if reason == TurnPreemptNone {
+				continue
+			}
+			watch.triggerPreempt(reason)
+			return
 		}
 	}
 }
@@ -470,13 +597,45 @@ func (watch stallWatchdog) handleTick() bool {
 }
 
 func (watch stallWatchdog) triggerStall() {
-	stallStart := time.Now()
+	watch.abortAndWait(func() bool {
+		if watch.preemptRecordedLocked() || watch.stalled.Load() {
+			return false
+		}
+		watch.stalled.Store(true)
+		return true
+	})
+}
+
+func (watch stallWatchdog) triggerPreempt(reason TurnPreemptReason) {
+	watch.abortAndWait(func() bool {
+		if watch.preemptRecordedLocked() {
+			return false
+		}
+		stallInFlight := watch.stalled.Load()
+		if watch.preemptReason != nil {
+			watch.preemptReason.Store(int32(reason))
+		}
+		if stallInFlight {
+			watch.stalled.Store(false)
+			return false
+		}
+		return true
+	})
+}
+
+func (watch stallWatchdog) preemptRecordedLocked() bool {
+	return watch.preemptReason != nil && watch.preemptReason.Load() != int32(TurnPreemptNone)
+}
+
+// abortAndWait runs claim under abortMu so preemption and stall cannot both own the turn's single
+// Abort RPC. A false claim leaves the existing owner in charge of graceful wait and hard cancel.
+func (watch stallWatchdog) abortAndWait(claim func() bool) {
+	start := time.Now()
 	watch.abortMu.Lock()
-	if watch.turnFinished.Load() {
+	if watch.turnFinished.Load() || !claim() {
 		watch.abortMu.Unlock()
 		return
 	}
-	watch.stalled.Store(true)
 	// Prefer a graceful stop: a healthy plugin flushes its tail on Abort. The RPC gets at most
 	// min(maxAbortTimeout, abortGrace), charged to the same post-stall budget.
 	abortTimeout := maxAbortTimeout
@@ -487,9 +646,12 @@ func (watch stallWatchdog) triggerStall() {
 	_ = watch.sess.Abort(abortCtx)
 	cancelAbort()
 	watch.abortMu.Unlock()
+	watch.waitForTurnCompletion(start)
+}
 
+func (watch stallWatchdog) waitForTurnCompletion(start time.Time) {
 	// Wait outside abortMu so the turn goroutine can publish completion.
-	graceLeft := watch.abortGrace - time.Since(stallStart)
+	graceLeft := watch.abortGrace - time.Since(start)
 	if graceLeft < 0 {
 		graceLeft = 0
 	}

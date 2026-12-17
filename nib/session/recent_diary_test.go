@@ -104,6 +104,33 @@ func TestFormatRecentDiarySummaryEnforcesUTF8ByteBudget(t *testing.T) {
 	assert.Equal(t, out, FormatRecentDiarySummaryWithLimit(entries, DefaultRecentDiaryMaxEntries, DefaultRecentDiaryMaxBytes))
 }
 
+func TestFormatHandoffDiarySummary_Preserves12KiBCoordinates(t *testing.T) {
+	items := make([]string, 0, 100)
+	for i := 0; i < 100; i++ {
+		items = append(items, fmt.Sprintf(
+			"nib/session/fact_ledger.go:%04d:func (l *ExecutionFactLedger) coordinate_%03d(argsJSON []byte, commandPreview string) error",
+			i+100, i,
+		))
+	}
+	lastCoordinate := items[len(items)-1]
+	require.Greater(t, len(strings.Join(items, " ")), 12*1024)
+	entries := []CheckpointDiary{{Seq: 9, NextSteps: items}}
+
+	regular := FormatRecentDiarySummary(entries)
+	assert.LessOrEqual(t, len(regular), DefaultRecentDiaryMaxBytes)
+	assert.Contains(t, regular, "[truncated]")
+	assert.NotContains(t, regular, lastCoordinate)
+
+	handoff := FormatHandoffDiarySummary(entries)
+	assert.Greater(t, len(handoff), 12*1024)
+	assert.LessOrEqual(t, len(handoff), DefaultHandoffDiaryMaxBytes)
+	assert.True(t, utf8.ValidString(handoff))
+	assert.Contains(t, handoff, "## Recent Checkpoint Diaries")
+	assert.Contains(t, handoff, items[0])
+	assert.Contains(t, handoff, lastCoordinate)
+	assert.NotContains(t, handoff, "[truncated]")
+}
+
 func TestCheckpointDiaryConversionsMapExistingDiaryFields(t *testing.T) {
 	input := DiaryInput{
 		Completed:     []string{"done"},

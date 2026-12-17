@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -12,6 +13,10 @@ import (
 type inFlightReadRecord struct {
 	canonicalReadKey string
 	commandPreview   string
+	toolName         string
+	category         runtime.ToolCategory
+	argsJSON         []byte
+	recordFactRead   bool
 }
 
 const eventFallbackHookPrefix = "event-"
@@ -41,7 +46,20 @@ type pendingPostCompletion struct {
 	advisory      string
 	stallAdvisory string
 	verifier      *provisionalVerifierRefill
+	factRead      *pendingFactRead
+	actionID      uint64
 	seq           uint64
+}
+
+// pendingFactRead retains admission metadata from an event-fallback completion until the
+// definitive PostToolUse arrives. The ledger is refreshed only when either the definitive report
+// succeeds or a normal turn boundary confirms that no definitive failure followed.
+type pendingFactRead struct {
+	toolName       string
+	argsJSON       []byte
+	commandPreview string
+	provisionalOK  bool
+	mutationEpoch  uint64
 }
 
 // SeedWorkspaceBaseline samples the initial workspace fingerprint and seeds the read-only
@@ -95,14 +113,30 @@ func (g *GateController) resolveWorkspaceSnapshotLocked(sampled sampledWorkspace
 		return "", false
 	}
 	if sampled.seq > g.lastWorkspaceProbeSeq {
+		previousDigest := g.lastWorkspaceDigest
+		previousChanged := g.lastChangedFiles
 		g.lastWorkspaceProbeSeq = sampled.seq
 		g.lastWorkspaceDigest = sampled.snapshot.Digest
+		if g.factLedger != nil {
+			g.factLedger.ObserveSnapshot(previousChanged, sampled.snapshot)
+		}
+		g.lastChangedFiles = append([]string(nil), sampled.snapshot.ChangedFiles...)
+		if workspaceSnapshotMutated(previousDigest, sampled.snapshot.Digest, previousChanged, sampled.snapshot.ChangedFiles) {
+			g.factMutationEpoch++
+		}
 		return sampled.snapshot.Digest, false
 	}
 	if sampled.snapshot.Digest != g.lastWorkspaceDigest {
 		return "", true
 	}
 	return sampled.snapshot.Digest, false
+}
+
+func workspaceSnapshotMutated(prevDigest, nextDigest string, prevChanged, nextChanged []string) bool {
+	if prevDigest != "" && prevDigest != nextDigest {
+		return true
+	}
+	return nextDigest != "" && !slices.Equal(prevChanged, nextChanged)
 }
 
 func (g *GateController) preToolReadGuardLocked(
@@ -145,12 +179,7 @@ func (g *GateController) preToolReadDenyLocked(reason, additionalCtx string) *ru
 }
 
 func (g *GateController) preToolNegotiationDenial() runtime.PreToolUseOutput {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return runtime.PreToolUseOutput{
-		Allow:      false,
-		DenyReason: g.attachPendingAdvisoryOnDenyLocked(NegotiationToolLockDenialReason),
-	}
+	return g.denyPreToolUse(NegotiationToolLockDenialReason, "")
 }
 
 func (g *GateController) rememberReadMetaLocked(input runtime.PreToolUseInput) {
@@ -163,6 +192,10 @@ func (g *GateController) rememberReadMetaLocked(input runtime.PreToolUseInput) {
 	record := inFlightReadRecord{
 		canonicalReadKey: readKey,
 		commandPreview:   input.CommandPreview,
+		toolName:         input.ToolName,
+		category:         input.Category,
+		argsJSON:         append([]byte(nil), input.ArgumentsJSON...),
+		recordFactRead:   !isExemptProtocolTool(input.ToolName) && isFactReadCandidate(input),
 	}
 	key := correlationKey(input.ToolCallID)
 	if key == "" {
@@ -222,7 +255,9 @@ func (g *GateController) PostToolUseContext(
 	release := g.releaseNonHostCompletionLocked(input)
 	if release.settle {
 		g.markReadSettledLocked(release.keys)
+		g.settlingNonHost++
 	}
+	g.syncToolsIdleLocked()
 	g.mu.Unlock()
 	if !release.settle {
 		g.mu.Lock()
@@ -233,7 +268,7 @@ func (g *GateController) PostToolUseContext(
 
 	sampled := g.sampleWorkspaceSnapshot(ctx)
 	g.mu.Lock()
-	advisory, stallAdvisory, refill := g.settleNonHostReadBudgetLocked(
+	advisory, stallAdvisory, refill, factRead, actionID := g.settleNonHostReadBudgetLocked(
 		input,
 		release.meta,
 		sampled,
@@ -245,11 +280,17 @@ func (g *GateController) PostToolUseContext(
 		if supportsContext {
 			entryAdvisory = advisory
 		}
-		g.rememberPendingPostCompletionLocked(release.keys, entryAdvisory, stallAdvisory, refill)
+		g.rememberPendingPostCompletionLocked(release.keys, entryAdvisory, stallAdvisory, refill, factRead, actionID)
 	}
 	if advisory != "" && !supportsContext {
 		g.queuePendingAdvisoryLocked(advisory)
 	}
+	g.settlingNonHost--
+	handoffPreempt := g.finishHandoffAfterToolLocked(false)
+	if handoffPreempt {
+		g.signalPreempt(TurnPreemptContextHandoff)
+	}
+	g.syncToolsIdleLocked()
 	g.mu.Unlock()
 	if advisory == "" || !supportsContext {
 		return runtime.PostToolUseOutput{}, nil
@@ -278,6 +319,12 @@ func (g *GateController) reconcilePostCompletionLocked(
 	entry := g.takePendingPostCompletionLocked(keys)
 	if entry == nil {
 		return ""
+	}
+	if entry.factRead != nil && input.Succeeded {
+		g.recordPendingFactReadLocked(entry.factRead)
+	}
+	if entry.actionID != 0 && g.factLedger != nil {
+		g.factLedger.reconcileTrackedAction(entry.actionID, input.Succeeded, input.HasExitCode, input.ExitCode)
 	}
 	reconciled := entry.verifier != nil && !input.Succeeded && g.readBucket != nil
 	reconcileAdvisory := ""
@@ -308,10 +355,12 @@ func (g *GateController) rememberPendingPostCompletionLocked(
 	advisory string,
 	stallAdvisory string,
 	refill *provisionalVerifierRefill,
+	factRead *pendingFactRead,
+	actionID uint64,
 ) {
 	advisory = strings.TrimSpace(advisory)
 	stallAdvisory = strings.TrimSpace(stallAdvisory)
-	if len(keys) == 0 || (advisory == "" && refill == nil) {
+	if len(keys) == 0 || (advisory == "" && refill == nil && factRead == nil && actionID == 0) {
 		return
 	}
 	if g.pendingPostCompletions == nil {
@@ -323,6 +372,8 @@ func (g *GateController) rememberPendingPostCompletionLocked(
 		advisory:      advisory,
 		stallAdvisory: stallAdvisory,
 		verifier:      refill,
+		factRead:      factRead,
+		actionID:      actionID,
 		seq:           g.nextPostCompletionSeq,
 	}
 	for _, key := range entry.keys {
@@ -376,10 +427,38 @@ func (g *GateController) drainPendingEventAdvisoriesLocked() {
 	for _, entry := range entries {
 		g.queuePendingAdvisoryLocked(entry.advisory)
 		entry.advisory = ""
-		if entry.verifier == nil {
+		if entry.verifier == nil && entry.factRead == nil && entry.actionID == 0 {
 			g.deletePendingPostCompletionLocked(entry)
 		}
 	}
+}
+
+func (g *GateController) flushProvisionalFactReadsLocked() {
+	if g.factLedger == nil || len(g.pendingPostCompletions) == 0 {
+		return
+	}
+	seen := make(map[*pendingPostCompletion]struct{}, len(g.pendingPostCompletions))
+	for _, entry := range g.pendingPostCompletions {
+		if entry == nil || entry.factRead == nil || !entry.factRead.provisionalOK {
+			continue
+		}
+		if _, ok := seen[entry]; ok {
+			continue
+		}
+		seen[entry] = struct{}{}
+		g.recordPendingFactReadLocked(entry.factRead)
+	}
+}
+
+func (g *GateController) recordPendingFactReadLocked(factRead *pendingFactRead) {
+	if factRead == nil || g.factLedger == nil {
+		return
+	}
+	if factRead.mutationEpoch == g.factMutationEpoch {
+		g.factLedger.RecordRead(factRead.toolName, factRead.argsJSON, factRead.commandPreview)
+		return
+	}
+	g.factLedger.recordStaleRead(factRead.toolName, factRead.argsJSON, factRead.commandPreview)
 }
 
 func (g *GateController) settleNonHostReadBudgetLocked(
@@ -387,11 +466,11 @@ func (g *GateController) settleNonHostReadBudgetLocked(
 	meta inFlightReadRecord,
 	sampled sampledWorkspaceSnapshot,
 	provisional bool,
-) (string, string, *provisionalVerifierRefill) {
+) (string, string, *provisionalVerifierRefill, *pendingFactRead, uint64) {
 	isProtocol := isExemptProtocolTool(input.ToolName)
 	digest, obsolete := g.resolveWorkspaceSnapshotLocked(sampled)
 	if obsolete {
-		return "", "", nil
+		return "", "", nil, nil, 0
 	}
 	if digest != "" && g.readDedup != nil {
 		g.readDedup.OnDigestChanged(digest)
@@ -424,12 +503,98 @@ func (g *GateController) settleNonHostReadBudgetLocked(
 	if g.readDedup != nil && meta.canonicalReadKey != "" {
 		parts = appendAdvisory(parts, g.readDedup.RecordAfter(meta.canonicalReadKey))
 	}
+	factRead := g.settleFactReadLocked(input, meta, provisional)
+	actionID := g.recordFactActionLocked(input, meta, provisional)
 	stallAdvisory := ""
 	if !isProtocol {
 		stallAdvisory = g.postCommitStallAdvisoryLocked()
 		parts = appendAdvisory(parts, stallAdvisory)
 	}
-	return strings.Join(parts, "\n"), stallAdvisory, refill
+	return strings.Join(parts, "\n"), stallAdvisory, refill, factRead, actionID
+}
+
+func (m inFlightReadRecord) factReadIdentity(input runtime.PostToolUseInput) (string, string) {
+	toolName := m.toolName
+	if toolName == "" {
+		toolName = input.ToolName
+	}
+	commandPreview := m.commandPreview
+	if commandPreview == "" {
+		commandPreview = input.CommandPreview
+	}
+	return toolName, commandPreview
+}
+
+func (g *GateController) recordCompletedFactReadLocked(input runtime.PostToolUseInput, meta inFlightReadRecord) {
+	if g.factLedger == nil || !input.Succeeded || !meta.recordFactRead {
+		return
+	}
+	toolName, commandPreview := meta.factReadIdentity(input)
+	g.factLedger.RecordRead(toolName, meta.argsJSON, commandPreview)
+}
+
+func (g *GateController) settleFactReadLocked(
+	input runtime.PostToolUseInput,
+	meta inFlightReadRecord,
+	provisional bool,
+) *pendingFactRead {
+	if g.factLedger == nil || !meta.recordFactRead {
+		return nil
+	}
+	if !provisional {
+		g.recordCompletedFactReadLocked(input, meta)
+		return nil
+	}
+	toolName, commandPreview := meta.factReadIdentity(input)
+	return &pendingFactRead{
+		toolName:       toolName,
+		argsJSON:       append([]byte(nil), meta.argsJSON...),
+		commandPreview: commandPreview,
+		provisionalOK:  input.Succeeded,
+		mutationEpoch:  g.factMutationEpoch,
+	}
+}
+
+func (g *GateController) recordFactActionLocked(
+	input runtime.PostToolUseInput,
+	meta inFlightReadRecord,
+	provisional bool,
+) uint64 {
+	if isExemptProtocolTool(input.ToolName) || g.factLedger == nil {
+		return 0
+	}
+	commandPreview := meta.commandPreview
+	if commandPreview == "" {
+		commandPreview = input.CommandPreview
+	}
+	category := meta.category
+	if category == runtime.ToolCategoryUnspecified && isKnownWriteTool(input.ToolName) {
+		category = runtime.ToolCategoryWrite
+	}
+	if category == runtime.ToolCategoryWrite {
+		g.factMutationEpoch++
+	}
+	if provisional {
+		return g.factLedger.recordTrackedAction(
+			category,
+			input.ToolName,
+			meta.argsJSON,
+			commandPreview,
+			input.Succeeded,
+			input.HasExitCode,
+			input.ExitCode,
+		)
+	}
+	g.factLedger.RecordAction(
+		category,
+		input.ToolName,
+		meta.argsJSON,
+		commandPreview,
+		input.Succeeded,
+		input.HasExitCode,
+		input.ExitCode,
+	)
+	return 0
 }
 
 func (b *CappedReadOnlyBucket) settleTracked(
@@ -562,6 +727,9 @@ func (g *GateController) settleHostReadBudgetLocked(
 	if digest != "" && g.readDedup != nil {
 		g.readDedup.OnDigestChanged(digest)
 	}
+	if kind == HostToolReadOnly && succeeded && g.factLedger != nil {
+		g.factLedger.RecordRead(toolName, argsJSON, "")
+	}
 	var parts []string
 	if g.readBucket != nil {
 		advisory, _ := g.readBucket.Settle(succeeded, digest, "", false)
@@ -606,6 +774,20 @@ func (g *GateController) queuePendingAdvisoryLocked(advisory string) {
 		return
 	}
 	g.pendingAdvisoryContext = appendContext(g.pendingAdvisoryContext, advisory)
+}
+
+func (g *GateController) removePendingAdvisoryLocked(advisory string) {
+	g.pendingAdvisoryContext = removeAdvisoryPart(g.pendingAdvisoryContext, advisory)
+}
+
+func (g *GateController) removePendingHandoffAdvisoryLocked() {
+	g.removePendingAdvisoryLocked(handoffDrainingAdvisory)
+	for _, entry := range g.pendingPostCompletions {
+		if entry == nil || entry.advisory == "" {
+			continue
+		}
+		entry.advisory = removeAdvisoryPart(entry.advisory, handoffDrainingAdvisory)
+	}
 }
 
 func (g *GateController) replacePendingAdvisoryPartLocked(oldPart, newPart string) {

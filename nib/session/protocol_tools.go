@@ -531,6 +531,7 @@ func checkpointHandler(gates *GateController, writablePaths []string) runtime.To
 		}
 
 		report := gates.completeCheckpoint(diary, result)
+		gates.OnCheckpointPersisted()
 		return modelAcceptedJSON(checkpointAcceptedPayload(report)), nil
 	}
 }

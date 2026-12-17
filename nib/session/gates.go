@@ -55,6 +55,11 @@ const unansweredHumanBoardMessageRejection = "unanswered human board message(s) 
 
 const NegotiationToolLockDenialReason = "Denied by preToolUse hook: negotiation phase active — all workspace/shell tools are locked; call sofa_qc_respond_review to accept or dispute each open blocker."
 
+const (
+	handoffReadOnlyDenyReason       = "HANDOFF_DRAINING: read-only exploration is locked at the 80% context watermark; save pending edits and call sofa_checkpoint now with exact file:line:function coordinates, verified hypotheses, and the next edit."
+	handoffGraceExhaustedDenyReason = "HANDOFF_DRAINING: the non-read tool grace window is exhausted; call sofa_checkpoint now with exact file:line:function coordinates, verified hypotheses, and the next edit."
+)
+
 // TurnAccounting summarizes tool activity observed during a single RunTurn.
 type TurnAccounting struct {
 	BusinessToolCalls int
@@ -147,10 +152,15 @@ type GateController struct {
 	workspaceProbe         WorkspaceProbe
 	readBucket             *CappedReadOnlyBucket
 	readDedup              *SnapshotReadDedup
+	governor               *ContextGovernor
+	factLedger             *ExecutionFactLedger
+	preemptCh              chan TurnPreemptReason
 
 	mu                             sync.Mutex
 	activeHostTools                int
 	hostIdleCh                     chan struct{}
+	toolsIdleCh                    chan struct{}
+	toolsIdle                      bool
 	lastActivityUnixNano           int64
 	mustPauseForHuman              bool
 	checkpointPending              bool
@@ -170,12 +180,18 @@ type GateController struct {
 	nextWorkspaceProbeSeq          uint64
 	lastWorkspaceProbeSeq          uint64
 	lastWorkspaceDigest            string
+	lastChangedFiles               []string
+	factMutationEpoch              uint64
 	pendingAdvisoryContext         string
 	supportsPostToolContext        bool
 	denyFeedbackMode               runtime.DenyFeedbackMode
 	postCommitStallSoftThreshold   int
 	postCommitStallHardThreshold   int
 	handoffDraining                bool
+	handoffPreemptSignaled         bool
+	handoffCheckpointDelayElapsed  bool
+	turnSeq                        uint64
+	turnActive                     bool
 	roundComplete                  bool
 	unrepliedHumanMessages         int
 	hasOutcome                     bool
@@ -190,6 +206,10 @@ type GateController struct {
 
 	inFlightNonHost map[string]nonHostReservation
 	anonByTool      map[string]int
+	// settlingNonHost tracks non-host PostToolUseContext callbacks from reservation
+	// release through workspace probing and fact-ledger/budget settlement. These
+	// callbacks remain active work for idle and forced-handoff barriers.
+	settlingNonHost int
 	// pendingTurnInterjections holds every mid-turn interjection for fresh-session
 	// recovery context. deferredInterjections is the subset withheld from hook
 	// AdditionalContext and delivered in the next turn prompt.
@@ -231,6 +251,8 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 	initialNow := now()
 	idle := make(chan struct{})
 	close(idle)
+	toolsIdle := make(chan struct{})
+	close(toolsIdle)
 	softThreshold, hardThreshold := resolveNoChangeThresholds(
 		cfg.NoChangeCheckpointSoftThreshold,
 		cfg.NoChangeCheckpointHardThreshold,
@@ -239,6 +261,8 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		cfg.PostCommitStallSoftThreshold,
 		cfg.PostCommitStallHardThreshold,
 	)
+	governor := NewContextGovernor()
+	governor.SetExemptReadOnly(IsExemptSession(cfg.SessionRole, cfg.PermissionMode))
 	controller := &GateController{
 		hooks:                        hooks,
 		quota:                        cfg.Quota,
@@ -252,6 +276,8 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		onEvent:                      cfg.OnEvent,
 		boardHooks:                   boardHooks,
 		hostIdleCh:                   idle,
+		toolsIdleCh:                  toolsIdle,
+		toolsIdle:                    true,
 		lastActivityUnixNano:         initialNow.UnixNano(),
 		lastCheckpointAt:             initialNow,
 		unrepliedHumanMessages:       cfg.InitialUnrepliedHumanCount,
@@ -264,6 +290,9 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		workspaceProbe:               cfg.WorkspaceProbe,
 		readBucket:                   NewCappedReadOnlyBucket(cfg.ReadOnlyCallCap, cfg.SessionRole, cfg.PermissionMode),
 		readDedup:                    &SnapshotReadDedup{},
+		governor:                     governor,
+		factLedger:                   NewExecutionFactLedger(),
+		preemptCh:                    make(chan TurnPreemptReason, 4),
 		inFlightNonHost:              make(map[string]nonHostReservation),
 		anonByTool:                   make(map[string]int),
 		fallbackQuotaByCall:          make(map[string]*fallbackQuotaReservation),
@@ -305,6 +334,9 @@ func (g *GateController) SetSessionRole(role string) {
 	g.sessionRole = role
 	if g.readBucket != nil {
 		g.readBucket.SetSessionContext(role, g.permissionMode)
+	}
+	if g.governor != nil {
+		g.governor.SetExemptReadOnly(IsExemptSession(role, g.permissionMode))
 	}
 	if isReadOnlyCheckpointRole(role) {
 		g.recentDiaries = nil
@@ -398,18 +430,19 @@ func (g *GateController) IdleCh() <-chan struct{} {
 	return ch
 }
 
-// WaitForZeroActiveTools blocks until all in-flight host tool calls have completed or ctx is cancelled.
+// WaitForZeroActiveTools blocks until all in-flight host and non-host tool calls have completed or
+// ctx is cancelled.
 func (g *GateController) WaitForZeroActiveTools(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	for {
 		g.mu.Lock()
-		if g.activeHostTools == 0 {
+		if g.activeHostTools+g.nonHostInFlightLocked() == 0 {
 			g.mu.Unlock()
 			return nil
 		}
-		ch := g.hostIdleCh
+		ch := g.toolsIdleCh
 		g.mu.Unlock()
 
 		select {
@@ -421,7 +454,7 @@ func (g *GateController) WaitForZeroActiveTools(ctx context.Context) error {
 }
 
 func (g *GateController) nonHostInFlightLocked() int {
-	n := len(g.inFlightNonHost)
+	n := len(g.inFlightNonHost) + g.settlingNonHost
 	for _, cnt := range g.anonByTool {
 		n += cnt
 	}
@@ -447,6 +480,7 @@ func (g *GateController) enterHostToolCallLocked() {
 		g.hostIdleCh = make(chan struct{})
 	}
 	g.activeHostTools++
+	g.syncToolsIdleLocked()
 	g.lastActivityUnixNano = g.now().UnixNano()
 }
 
@@ -458,6 +492,20 @@ func (g *GateController) leaveHostToolCallLocked() {
 	g.lastActivityUnixNano = g.now().UnixNano()
 	if g.activeHostTools == 0 {
 		close(g.hostIdleCh)
+	}
+	g.syncToolsIdleLocked()
+}
+
+func (g *GateController) syncToolsIdleLocked() {
+	idle := g.activeHostTools == 0 && g.nonHostInFlightLocked() == 0
+	if idle && !g.toolsIdle {
+		close(g.toolsIdleCh)
+		g.toolsIdle = true
+		return
+	}
+	if !idle && g.toolsIdle {
+		g.toolsIdleCh = make(chan struct{})
+		g.toolsIdle = false
 	}
 }
 
@@ -503,19 +551,41 @@ func (g *GateController) cleanupNonHostLocked(rollbackQuota bool) {
 		clear(g.settledReadCalls)
 	}
 	if len(g.pendingPostCompletions) > 0 {
+		if !rollbackQuota {
+			g.flushProvisionalFactReadsLocked()
+		}
 		g.drainPendingEventAdvisoriesLocked()
 		clear(g.pendingPostCompletions)
 	}
+	g.syncToolsIdleLocked()
 }
 
 // BeginTurn resets per-turn counters before issuing a RunTurn.
 func (g *GateController) BeginTurn() {
 	g.mu.Lock()
+	g.turnSeq++
+	g.turnActive = true
 	g.turnBusinessTools = 0
 	g.turnCheckpointCalls = 0
 	g.turnRejectedHandoffs = 0
+	if g.governor != nil {
+		g.governor.ResetTurnBlindDenies()
+	}
 	g.lastActivityUnixNano = g.now().UnixNano()
 	g.mu.Unlock()
+	g.drainPreemptCh()
+}
+
+// FinishTurnWatch fences asynchronous preemption timers once RunTurn has returned. Any pending
+// handoff or blind-feedback state must be handled explicitly at the completed-turn boundary.
+func (g *GateController) FinishTurnWatch() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.turnActive = false
+	g.mu.Unlock()
+	g.drainPreemptCh()
 }
 
 // EndTurn finalizes round accounting after a RunTurn returns.
@@ -574,6 +644,402 @@ func (g *GateController) Outcome() (PhaseOutcome, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.outcome, g.hasOutcome
+}
+
+// SetCapabilities applies the Harness capability flags that affect gate feedback behavior.
+func (g *GateController) SetCapabilities(caps runtime.Capabilities) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.supportsPostToolContext = caps.SupportsPostToolContext
+	g.denyFeedbackMode = caps.DenyFeedbackMode
+	g.mu.Unlock()
+}
+
+// PreemptCh returns the buffered controlled-preemption channel consumed by the watchdog.
+func (g *GateController) PreemptCh() <-chan TurnPreemptReason {
+	if g == nil || g.preemptCh == nil {
+		return nil
+	}
+	return g.preemptCh
+}
+
+// SessionGeneration reports the current session generation fence.
+func (g *GateController) SessionGeneration() uint64 {
+	if g == nil {
+		return 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.governor == nil {
+		return 0
+	}
+	return g.governor.Generation()
+}
+
+// HandoffRotations reports how many active watermark handoffs have been armed.
+func (g *GateController) HandoffRotations() int {
+	if g == nil {
+		return 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.governor == nil {
+		return 0
+	}
+	return g.governor.HandoffRotations()
+}
+
+// HandoffDraining reports whether the active 80% watermark drain is in progress.
+func (g *GateController) HandoffDraining() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.handoffDrainingLocked()
+}
+
+// AdvanceGeneration increments the session generation fence and clears per-session state.
+func (g *GateController) AdvanceGeneration() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.governor != nil {
+		g.governor.AdvanceGeneration()
+		g.governor.ResetHandoffCycle()
+	}
+	g.handoffDraining = false
+	g.handoffPreemptSignaled = false
+	g.handoffCheckpointDelayElapsed = false
+	g.removePendingHandoffAdvisoryLocked()
+	g.turnActive = false
+	g.mu.Unlock()
+	g.drainPreemptCh()
+}
+
+// ObserveSessionEvent feeds one session event into the generation-fenced context governor.
+// It returns true when a passive-compaction recovery snapshot must be enqueued by the caller.
+func (g *GateController) ObserveSessionEvent(gen uint64, ev runtime.Event) bool {
+	if g == nil || ev.SubagentName != "" {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.governor == nil {
+		return false
+	}
+	switch ev.Kind {
+	case runtime.EventContextPressure:
+		return g.observeContextPressureLocked(gen, ev.ContextPressure)
+	case runtime.EventCompactionCompleted:
+		if gen != g.governor.Generation() {
+			return false
+		}
+		should := g.governor.ObserveCompactionCompleted(gen)
+		g.handoffDraining = g.governor.HandoffDraining()
+		g.handoffPreemptSignaled = false
+		g.handoffCheckpointDelayElapsed = false
+		g.removePendingAdvisoryLocked(handoffDrainingAdvisory)
+		return should
+	case runtime.EventAssistantUsage:
+		if ev.Usage == nil {
+			return false
+		}
+		curr := ev.Usage.InputTokens + ev.Usage.CacheReadTokens + ev.Usage.CacheWriteTokens
+		should := g.governor.ObserveRawInputTokens(gen, curr)
+		if should {
+			g.handoffDraining = g.governor.HandoffDraining()
+		}
+		return should
+	default:
+		return false
+	}
+}
+
+func (g *GateController) observeContextPressureLocked(
+	gen uint64,
+	pressure *runtime.ContextPressure,
+) bool {
+	if pressure == nil {
+		return false
+	}
+	entered, inferred := g.governor.ObserveContextPressure(gen, *pressure)
+	if entered {
+		g.handoffDraining = true
+		g.handoffPreemptSignaled = false
+		g.handoffCheckpointDelayElapsed = false
+		g.queuePendingAdvisoryLocked(handoffDrainingAdvisory)
+		return false
+	}
+	if inferred {
+		g.handoffDraining = false
+		g.handoffPreemptSignaled = false
+		g.handoffCheckpointDelayElapsed = false
+		g.removePendingAdvisoryLocked(handoffDrainingAdvisory)
+		return true
+	}
+	return false
+}
+
+// EnqueueCompactionRecoverySnapshot queues the physical fact ledger and recent diary summary for
+// the next tool boundary after a passive compaction.
+func (g *GateController) EnqueueCompactionRecoverySnapshot() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.factLedger != nil {
+		g.queuePendingAdvisoryLocked(g.factLedger.FormatSnapshot())
+	}
+	g.queuePendingAdvisoryLocked(FormatRecentDiarySummary(g.recentDiaryEntriesLocked()))
+}
+
+// FactLedgerSnapshot renders the current physical execution fact snapshot.
+func (g *GateController) FactLedgerSnapshot() string {
+	if g == nil || g.factLedger == nil {
+		return ""
+	}
+	return g.factLedger.FormatSnapshot()
+}
+
+// SampleHandoffWorkspaceSnapshot samples the workspace with expensive handoff details unlocked.
+func (g *GateController) SampleHandoffWorkspaceSnapshot(ctx context.Context) WorkspaceSnapshot {
+	if g == nil {
+		return WorkspaceSnapshot{}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	g.mu.Lock()
+	probe := g.workspaceProbe
+	g.nextWorkspaceProbeSeq++
+	seq := g.nextWorkspaceProbeSeq
+	g.mu.Unlock()
+	if probe == nil {
+		return WorkspaceSnapshot{}
+	}
+	snap, err := probe.Snapshot(ctx, WorkspaceProbeRequest{IncludeHandoffDetails: true})
+	if err != nil {
+		g.emitEvents([]runtime.Event{{
+			Kind:         runtime.EventSessionWarning,
+			Text:         fmt.Sprintf("handoff workspace probe failed; continuing without handoff details: %v", err),
+			ErrorMessage: err.Error(),
+		}})
+		return WorkspaceSnapshot{}
+	}
+	g.recordHandoffSnapshot(seq, snap)
+	return snap
+}
+
+func (g *GateController) recordHandoffSnapshot(seq uint64, snap WorkspaceSnapshot) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if seq <= g.lastWorkspaceProbeSeq {
+		return
+	}
+	g.lastWorkspaceProbeSeq = seq
+	if snap.Digest == "" {
+		return
+	}
+	g.lastWorkspaceDigest = snap.Digest
+	if g.factLedger != nil {
+		g.factLedger.ObserveSnapshot(g.lastChangedFiles, snap)
+	}
+	g.lastChangedFiles = append([]string(nil), snap.ChangedFiles...)
+}
+
+// OnCheckpointPersisted schedules a controlled context handoff after a draining checkpoint.
+func (g *GateController) OnCheckpointPersisted() {
+	if g == nil || g.governor == nil {
+		return
+	}
+	g.mu.Lock()
+	if !g.handoffDrainingLocked() {
+		g.mu.Unlock()
+		return
+	}
+	if !g.governor.MarkHandoffCheckpointReady() {
+		g.mu.Unlock()
+		return
+	}
+	g.handoffDraining = true
+	g.handoffPreemptSignaled = false
+	g.handoffCheckpointDelayElapsed = false
+	gen := g.governor.Generation()
+	turn := g.turnSeq
+	active := g.turnActive
+	g.mu.Unlock()
+	if !active {
+		return
+	}
+	time.AfterFunc(10*time.Millisecond, func() {
+		g.completeCheckpointHandoffDelay(gen, turn)
+	})
+}
+
+func (g *GateController) completeCheckpointHandoffDelay(gen, turn uint64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.governor == nil ||
+		g.governor.Generation() != gen ||
+		!g.governor.HandoffDraining() ||
+		!g.governor.HandoffCheckpointReady() {
+		return
+	}
+	g.handoffCheckpointDelayElapsed = true
+	if g.roundComplete || g.hasOutcome || g.handoffPreemptSignaled {
+		return
+	}
+	if !g.turnActive || g.turnSeq != turn {
+		return
+	}
+	if g.activeHostTools+g.nonHostInFlightLocked() != 0 {
+		return
+	}
+	g.handoffPreemptSignaled = true
+	g.signalPreempt(TurnPreemptContextHandoff)
+}
+
+// ForcedLedgerHandoff reports whether the five-call grace expired without a checkpoint.
+func (g *GateController) ForcedLedgerHandoff() bool {
+	if g == nil || g.governor == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.governor.ForcedLedgerHandoff()
+}
+
+// DrainBlindDenyReasons returns the ordered deduplicated blind-deny reasons and clears them.
+func (g *GateController) DrainBlindDenyReasons() []string {
+	if g == nil || g.governor == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.governor.DrainBlindDenyReasons()
+}
+
+func (g *GateController) finishHandoffAfterToolLocked(currentIsHost bool) bool {
+	if !g.handoffDrainingLocked() || g.roundComplete || g.hasOutcome || g.governor == nil || g.handoffPreemptSignaled {
+		return false
+	}
+	if !g.onlyCurrentToolActiveLocked(currentIsHost) {
+		return false
+	}
+	if g.governor.HandoffCheckpointReady() {
+		if !g.handoffCheckpointDelayElapsed {
+			return false
+		}
+		g.handoffPreemptSignaled = true
+		return true
+	}
+	if g.governor.ForcedLedgerHandoff() {
+		g.handoffPreemptSignaled = true
+		return true
+	}
+	if g.governor.MaybeForceLedgerHandoff() {
+		g.handoffPreemptSignaled = true
+		return true
+	}
+	return false
+}
+
+func (g *GateController) onlyCurrentToolActiveLocked(currentIsHost bool) bool {
+	active := g.activeHostTools + g.nonHostInFlightLocked()
+	if currentIsHost {
+		if g.activeHostTools <= 0 {
+			return false
+		}
+		active--
+	}
+	return active == 0
+}
+
+// PendingTurnPreempt reports a handoff or blind-feedback preemption that became ready after the
+// active turn's watchdog stopped, so the completed-turn boundary can honor it before a new turn.
+func (g *GateController) PendingTurnPreempt() TurnPreemptReason {
+	if g == nil || g.governor == nil {
+		return TurnPreemptNone
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.roundComplete || g.hasOutcome {
+		return TurnPreemptNone
+	}
+	if g.governor.HandoffDraining() &&
+		(g.governor.HandoffCheckpointReady() || g.governor.ForcedLedgerHandoff()) {
+		return TurnPreemptContextHandoff
+	}
+	if g.governor.PendingBlindDenyFeedback() {
+		return TurnPreemptBlindGateDeny
+	}
+	return TurnPreemptNone
+}
+
+func (g *GateController) handoffDrainingLocked() bool {
+	draining := g.handoffDraining
+	if g.governor != nil && g.governor.HandoffDraining() {
+		draining = true
+	}
+	return draining
+}
+
+func (g *GateController) signalPreempt(reason TurnPreemptReason) {
+	if g == nil || g.preemptCh == nil || reason == TurnPreemptNone {
+		return
+	}
+	select {
+	case g.preemptCh <- reason:
+	default:
+	}
+}
+
+func (g *GateController) drainPreemptCh() {
+	if g == nil || g.preemptCh == nil {
+		return
+	}
+	for {
+		select {
+		case <-g.preemptCh:
+		default:
+			return
+		}
+	}
+}
+
+func (g *GateController) recordBlindDenyLocked(reason string) TurnPreemptReason {
+	if g.denyFeedbackMode.EffectiveInline() || g.governor == nil {
+		return TurnPreemptNone
+	}
+	g.governor.RecordBlindDeny(blindDenyKey(reason), reason)
+	tokensZero := g.readBucket != nil && g.readBucket.Tokens() == 0
+	if g.governor.ShouldPreemptBlind(tokensZero) {
+		return TurnPreemptBlindGateDeny
+	}
+	return TurnPreemptNone
+}
+
+func blindDenyKey(reason string) string {
+	lower := strings.ToLower(reason)
+	switch {
+	case strings.Contains(lower, "read-only exploration quota exhausted"):
+		return "read_quota"
+	case strings.Contains(lower, "handoff") || strings.Contains(lower, "watermark"):
+		return "handoff"
+	case strings.Contains(lower, "duplicate read"):
+		return "dup_read"
+	case strings.Contains(lower, "checkpoint"):
+		return "checkpoint"
+	case strings.Contains(lower, "pause"):
+		return "pause"
+	default:
+		return "gate"
+	}
 }
 
 // Diaries returns a copy of all DiaryInput entries committed during this session.
@@ -773,37 +1239,84 @@ func (g *GateController) PreToolUse(
 	input runtime.PreToolUseInput,
 ) (out runtime.PreToolUseOutput, err error) {
 	g.TouchActivity()
-
 	if g.NegotiationOnly() {
 		return g.preToolNegotiationDenial(), nil
 	}
-
 	additionalCtx, err := g.drainPreToolInterjections(ctx, input.ToolCallID)
 	if err != nil {
-		reason := fmt.Sprintf("drain human interjections: %v", err)
-		g.mu.Lock()
-		reason = g.attachPendingAdvisoryOnDenyLocked(reason)
-		g.mu.Unlock()
-		return runtime.PreToolUseOutput{
-			Allow:      false,
-			DenyReason: reason,
-		}, nil
+		return g.preToolInterjectionFailure(err), nil
 	}
 
 	g.mu.Lock()
+	preempt := TurnPreemptNone
 	defer func() {
 		if !out.Allow && err == nil {
 			out.DenyReason = g.attachPendingAdvisoryOnDenyLocked(out.DenyReason)
+			preempt = g.recordBlindDenyLocked(out.DenyReason)
 		}
 		g.mu.Unlock()
+		if preempt != TurnPreemptNone {
+			g.signalPreempt(preempt)
+		}
 	}()
 
-	if output, ctx := g.preToolRoundGateLocked(additionalCtx); output != nil {
+	if output, nextCtx := g.preToolRoundGateLocked(additionalCtx); output != nil {
 		return *output, nil
 	} else {
-		additionalCtx = ctx
+		additionalCtx = nextCtx
 	}
+	var handoffGrace bool
+	if output, nextCtx, consume := g.preToolHandoffGateLocked(input, additionalCtx); output != nil {
+		return *output, nil
+	} else {
+		additionalCtx, handoffGrace = nextCtx, consume
+	}
+	if output, nextCtx := g.preToolRemainingGatesLocked(input, additionalCtx); output != nil {
+		return *output, nil
+	} else {
+		additionalCtx = nextCtx
+	}
+	output, quotaReserved := g.reservePreToolQuotaLocked(input, additionalCtx)
+	if output != nil {
+		return *output, nil
+	}
+	if denyOut := g.preToolReadGuardLocked(input, additionalCtx); denyOut != nil {
+		if quotaReserved {
+			g.quota.Rollback(input.ToolName)
+		}
+		return *denyOut, nil
+	}
+	if handoffGrace && g.governor != nil {
+		g.governor.ConsumeHandoffGrace()
+	}
+	g.recordAllowedPreToolLocked(input, quotaReserved)
+	additionalCtx = g.consumePendingForAllowLocked(additionalCtx)
+	return runtime.PreToolUseOutput{Allow: true, AdditionalContext: additionalCtx}, nil
+}
 
+func (g *GateController) preToolInterjectionFailure(err error) runtime.PreToolUseOutput {
+	return g.denyPreToolUse(fmt.Sprintf("drain human interjections: %v", err), "")
+}
+
+func (g *GateController) denyPreToolUse(reason, additionalCtx string) runtime.PreToolUseOutput {
+	g.mu.Lock()
+	reason = g.attachPendingAdvisoryOnDenyLocked(reason)
+	preempt := g.recordBlindDenyLocked(reason)
+	g.mu.Unlock()
+	if preempt != TurnPreemptNone {
+		g.signalPreempt(preempt)
+	}
+	return runtime.PreToolUseOutput{
+		Allow:             false,
+		DenyReason:        reason,
+		AdditionalContext: additionalCtx,
+	}
+}
+
+func (g *GateController) preToolRemainingGatesLocked(
+	input runtime.PreToolUseInput,
+	additionalCtx string,
+) (*runtime.PreToolUseOutput, string) {
 	// Gate 2: checkpointPending locks all non-checkpoint tools, except human-escalation tools so a
 	// stuck checkpoint can still reach the human operator instead of dead-looping, and except the
 	// bounded remediation grace budget granted after a remediable workspace rejection. Gate 2 is
@@ -811,45 +1324,51 @@ func (g *GateController) PreToolUse(
 	// sofa_checkpoint Gate 2 asks for and the two gates would chase each other.
 	g.checkCheckpointDueLocked(g.now())
 	if output, ctx := g.preToolCheckpointGateLocked(input, additionalCtx); output != nil {
-		return *output, nil
+		return output, ctx
 	} else {
 		additionalCtx = ctx
 	}
-
 	// Gate 2b: a requested pause locks every tool except sofa_pause and the human-escalation tools.
 	if output, ctx := g.preToolPauseGateLocked(input, additionalCtx); output != nil {
-		return *output, nil
+		return output, ctx
 	} else {
 		additionalCtx = ctx
 	}
-
 	// Gate 1: mustPauseForHuman locks mutating tools until sofa_pause_for_human is called.
 	if output := g.preToolHumanGateLocked(input, additionalCtx); output != nil {
-		return *output, nil
+		return output, additionalCtx
 	}
-
 	if output := g.duplicatePreToolOutputLocked(input, additionalCtx); output != nil {
-		return *output, nil
+		return output, additionalCtx
 	}
+	return nil, additionalCtx
+}
 
-	// Gate 4: Quota enforcement runs before the read-only bucket so a quota-denied
-	// call cannot spend a probation pass without executing.
-	if output, quotaReserved := g.reservePreToolQuotaLocked(input, additionalCtx); output != nil {
-		return *output, nil
-	} else if denyOut := g.preToolReadGuardLocked(input, additionalCtx); denyOut != nil {
-		if quotaReserved {
-			g.quota.Rollback(input.ToolName)
-		}
-		return *denyOut, nil
-	} else {
-		g.recordAllowedPreToolLocked(input, quotaReserved)
+func (g *GateController) preToolHandoffGateLocked(
+	input runtime.PreToolUseInput,
+	additionalCtx string,
+) (*runtime.PreToolUseOutput, string, bool) {
+	if !g.handoffDrainingLocked() || isExemptProtocolTool(input.ToolName) {
+		return nil, additionalCtx, false
 	}
+	if g.governor == nil {
+		return nil, additionalCtx, false
+	}
+	if isHandoffReadOnlyInput(input) {
+		return g.preToolReadDenyLocked(handoffReadOnlyDenyReason, additionalCtx), additionalCtx, false
+	}
+	if g.governor.HandoffGraceRemaining() <= 0 {
+		return g.preToolReadDenyLocked(handoffGraceExhaustedDenyReason, additionalCtx), additionalCtx, false
+	}
+	return nil, additionalCtx, true
+}
 
-	additionalCtx = g.consumePendingForAllowLocked(additionalCtx)
-	return runtime.PreToolUseOutput{
-		Allow:             true,
-		AdditionalContext: additionalCtx,
-	}, nil
+func isHandoffReadOnlyInput(input runtime.PreToolUseInput) bool {
+	if input.Category == runtime.ToolCategoryRead || isReadOnlyBuiltInTool(input.ToolName) {
+		return true
+	}
+	return input.Category == runtime.ToolCategoryExec &&
+		ClassifyShellCommand(input.CommandPreview) == ShellCommandPureRead
 }
 
 func (g *GateController) duplicatePreToolOutputLocked(
@@ -968,8 +1487,19 @@ func (g *GateController) recordAllowedPreToolLocked(input runtime.PreToolUseInpu
 		g.anonByTool[input.ToolName]++
 	}
 	g.rememberReadMetaLocked(input)
+	g.syncToolsIdleLocked()
 	g.lastActivityUnixNano = g.now().UnixNano()
 	g.recordBusinessToolCallLocked()
+}
+
+func isFactReadCandidate(input runtime.PreToolUseInput) bool {
+	if input.Category == runtime.ToolCategoryRead || isReadOnlyBuiltInTool(input.ToolName) {
+		return true
+	}
+	if input.Category == runtime.ToolCategoryWrite {
+		return false
+	}
+	return ClassifyShellCommand(input.CommandPreview) == ShellCommandPureRead
 }
 
 // PostToolUse completes active tool tracking and rolls back quota on tool execution failure.
@@ -983,8 +1513,19 @@ func (g *GateController) PostToolUse(_ context.Context, input runtime.PostToolUs
 	g.TouchActivity()
 
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.releaseNonHostCompletionLocked(input)
+	release := g.releaseNonHostCompletionLocked(input)
+	g.syncToolsIdleLocked()
+	handoffPreempt := false
+	if release.settle {
+		if !isEventFallbackPostInput(input) {
+			g.recordCompletedFactReadLocked(input, release.meta)
+		}
+		handoffPreempt = g.finishHandoffAfterToolLocked(false)
+	}
+	g.mu.Unlock()
+	if handoffPreempt {
+		g.signalPreempt(TurnPreemptContextHandoff)
+	}
 	return nil
 }
 
@@ -1157,7 +1698,11 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 		defer func() {
 			g.mu.Lock()
 			g.leaveHostToolCallLocked()
+			handoffPreempt := g.finishHandoffAfterToolLocked(false)
 			g.mu.Unlock()
+			if handoffPreempt {
+				g.signalPreempt(TurnPreemptContextHandoff)
+			}
 			if g.onActivity != nil {
 				g.onActivity()
 			}
@@ -1198,6 +1743,11 @@ func (g *GateController) admitHostToolCall(
 	} else {
 		interjectionCtx = ctx
 	}
+	handoffOut, handoffCtx, consumeGrace := g.hostToolHandoffGateLocked(toolName, kind, interjectionCtx)
+	if handoffOut != nil {
+		return handoffOut, handoffCtx, false, false
+	}
+	interjectionCtx = handoffCtx
 	// Gate 2 is pre-empted by a requested pause so the pause gate is the only gate that fires.
 	g.checkCheckpointDueLocked(g.now())
 	if out, ctx := g.hostToolCheckpointGateLocked(toolName, kind, interjectionCtx); out != nil {
@@ -1216,15 +1766,56 @@ func (g *GateController) admitHostToolCall(
 	if out := g.hostToolCompletionGateLocked(kind, interjectionCtx); out != nil {
 		return out, interjectionCtx, false, false
 	}
-	if out, reserved := g.reserveHostToolQuotaLocked(quotaKey, interjectionCtx); out != nil {
+	reserved := false
+	if out, quotaReserved := g.reserveHostToolQuotaLocked(quotaKey, interjectionCtx); out != nil {
 		return out, interjectionCtx, false, false
-	} else if out := g.hostToolReadGuardLocked(toolName, argsJSON, kind, interjectionCtx); out != nil {
+	} else {
+		reserved = quotaReserved
+	}
+	if out := g.hostToolReadGuardLocked(toolName, argsJSON, kind, interjectionCtx); out != nil {
 		if reserved {
 			g.quota.Rollback(quotaKey)
 		}
 		return out, interjectionCtx, false, false
-	} else {
-		return nil, interjectionCtx, reserved, true
+	}
+	if consumeGrace && g.governor != nil {
+		g.governor.ConsumeHandoffGrace()
+	}
+	return nil, interjectionCtx, reserved, true
+}
+
+func (g *GateController) hostToolHandoffGateLocked(
+	toolName string,
+	kind HostToolKind,
+	interjectionCtx string,
+) (*runtime.ToolOutput, string, bool) {
+	if !g.handoffDrainingLocked() || isHostToolExemptFromHandoff(toolName, kind) {
+		return nil, interjectionCtx, false
+	}
+	if g.governor == nil {
+		return nil, interjectionCtx, false
+	}
+	if kind == HostToolReadOnly {
+		out := gateDenyFailure(appendContext(handoffReadOnlyDenyReason, interjectionCtx))
+		return &out, interjectionCtx, false
+	}
+	if g.governor.HandoffGraceRemaining() <= 0 {
+		out := gateDenyFailure(appendContext(handoffGraceExhaustedDenyReason, interjectionCtx))
+		return &out, interjectionCtx, false
+	}
+	return nil, interjectionCtx, true
+}
+
+func isHostToolExemptFromHandoff(toolName string, kind HostToolKind) bool {
+	if isExemptProtocolTool(toolName) {
+		return true
+	}
+	switch kind {
+	case HostToolCheckpoint, HostToolHandoff, HostToolCompleteWork, HostToolCustomTerminate,
+		HostToolBoardReply, HostToolNegotiation:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1345,11 +1936,18 @@ func (g *GateController) finishHostToolCall(
 		g.recordBusinessToolCallLocked()
 	}
 	advisory := ""
+	handoffPreempt := false
 	if nonProtocol {
 		advisory = g.settleHostReadBudgetLocked(toolName, argsJSON, kind, succeeded, sampled)
 	}
+	if kind != HostToolCheckpoint {
+		handoffPreempt = g.finishHandoffAfterToolLocked(true)
+	}
 	pending := g.consumePendingAdvisoryLocked()
 	g.mu.Unlock()
+	if handoffPreempt {
+		g.signalPreempt(TurnPreemptContextHandoff)
+	}
 
 	if interjectionCtx != "" {
 		out.TextResultForLLM = appendContext(out.TextResultForLLM, interjectionCtx)
