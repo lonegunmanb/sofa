@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/sched"
 )
 
@@ -85,6 +86,7 @@ type WorkerTaintsResponse struct {
 // Decision is one human decision exposed by the Decision Center.
 type Decision struct {
 	ID         string          `json:"id"`
+	OwnerRef   model.OwnerRef  `json:"owner_ref"`
 	TaskID     string          `json:"task_id,omitempty"`
 	Generation uint64          `json:"generation,omitempty"`
 	Status     string          `json:"status"`
@@ -94,6 +96,27 @@ type Decision struct {
 	AnsweredAt time.Time       `json:"answered_at,omitempty"`
 }
 
+// CreateDecisionRequest is the POST /api/v1/decisions body. When TaskID is
+// empty the decision is a pure control-plane Human Trap and OwnerRef must be
+// valid.
+type CreateDecisionRequest struct {
+	ID         string         `json:"id,omitempty"`
+	OwnerRef   model.OwnerRef `json:"owner_ref"`
+	TaskID     string         `json:"task_id,omitempty"`
+	Generation uint64         `json:"generation,omitempty"`
+	Prompt     string         `json:"prompt,omitempty"`
+}
+
+// DecisionFilter narrows GET /api/v1/decisions. Empty fields are ignored.
+type DecisionFilter struct {
+	OwnerNamespace string
+	OwnerKind      string
+	OwnerID        string
+	OwnerSubID     string
+	TaskID         string
+	Status         string
+}
+
 // ListDecisionsResponse is the GET /api/v1/decisions payload.
 type ListDecisionsResponse struct {
 	Decisions []Decision `json:"decisions"`
@@ -101,6 +124,7 @@ type ListDecisionsResponse struct {
 
 // AnswerDecisionRequest is the POST /api/v1/decisions/{id}/answer body.
 type AnswerDecisionRequest struct {
+	OwnerRef   *model.OwnerRef `json:"owner_ref,omitempty"`
 	TaskID     string          `json:"task_id,omitempty"`
 	Generation uint64          `json:"generation,omitempty"`
 	Answer     json.RawMessage `json:"answer"`

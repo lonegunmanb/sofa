@@ -148,22 +148,53 @@ is daemon-free and fails if an entry is missing, duplicated, or unbound.
 | `TestPendingClosedClaimsThreePathClose` | `202` | `ReleaseFreed`, `ReleaseReservation`, `ReleaseClosed` all write `ClosedClaims`; every replayed `ClaimKey` is denied |
 | `TestPendingOutOfOrderClaimRelease` | `202` | A delayed claim after its close never resurrects a lease |
 | `TestPendingAckTaskTerminalPreventsRerun` | `203` + `207` | `TerminalReceipt` survives a control-plane crash; ACK is idempotent; re-submit never reruns |
-| `TestPendingOutboxFirstCrashRecovery` | `203` + `207` | A crash right after the first Outbox `SaveState` recovers through the pre-armed Reminder with no duplicate execution |
-| `TestPendingOutboxSurvivesRedisFlash` | `207` | An Outbox event survives a `toxi_redis` flash with exactly-once terminal delivery |
 | `TestPendingDecisionDoubleKeyResume` | `204` | A wrong `DecisionID` or non-increasing `ControlVersion` is rejected; the exact pair queues `Attempt+1` |
 
 Activation rule: do not delete or comment out a `Pending` entry. When its transition slice lands,
 remove the `t.Skip` line only; slice `216` is the final all-green gate.
+
+## Activated Outbox scenarios (slice 207)
+
+Slice 207 moved these two scenarios out of the `Pending` matrix into the live passing set:
+
+| Test | Slice | Assertion |
+| :--- | :--- | :--- |
+| `TestPendingOutboxFirstCrashRecovery` | `207` | A typed deterministic `nib.demo.v1` submission accepted by `TaskActor` is never lost by a `cp-node` crash; replay is idempotent and delivery settles once |
+| `TestPendingOutboxSurvivesRedisFlash` | `207` | A typed `nib.demo.v1` task reaches `RUNNING`, crosses a `toxi_redis` flash, and adopts exactly one `TerminalReceipt` |
+
+Both live scenarios call `requireChaosTaskActorStack` first: they probe `TaskActor.GetTask` and
+require a `HEALTHY` worker advertising `nib.demo.v1`. They submit through the public
+`POST /api/v1/tasks` contract (typed `SubmitTaskReq` with deterministic
+`model.TaskID(owner, generation)`) so the server both verifies `TaskActor` acceptance and
+tracks the task with its Dispatcher. A missing task after the fault is a hard failure; the
+crash scenario never accepts an empty recovery.
+
+The Stage-A compose topology still runs the legacy `sofa server` / `sofa worker` binaries,
+which do not register `nib` `TaskActor` or `nib.demo.v1`. Slice `216` switches the live compose
+topology to the `nib server` / `nib worker` stack; until then the preflight fails clearly instead
+of allowing the scenarios to pass without exercising `TaskActor`.
+
+The daemon-free contract suite in `outbox_contract_test.go` runs under plain
+`go test ./tests/chaos`. It drives a real generated `TaskActor` over its Dapr actor HTTP shape
+and proves:
+
+- the legacy flat `task_id` / `chaos.probe.v1` payload is rejected and persists nothing;
+- a typed deterministic `nib.demo.v1` `SubmitTaskReq` is accepted as `QUEUED`;
+- a crash immediately after the first durable save recovers through the pre-armed Reminder and
+  delivers the terminal Outbox row once;
+- repeated retryable delivery failures keep the durable Outbox row until settlement; and
+- a recovered task that is missing (`found=false` / not served) is a hard failure.
 
 ## Host-side verification
 
 A sandbox without a Docker/Podman daemon can still verify everything except live execution:
 
 ```bash
-go test ./tests/chaos -count=1                 # daemon-free topology/fixtures/composeutil
-go test -tags=chaos -c -o /tmp/chaos195.test ./tests/chaos   # live suite compiles
+go test ./tests/chaos -count=1                 # daemon-free topology/fixtures/composeutil + Outbox contract
+go test -tags=chaos -c -o /tmp/chaos207.test ./tests/chaos   # live suite compiles
 go test -tags=chaos ./tests/chaos -count=1 -run TestPendingScenarioMatrixIsFullyBound
 ```
 
-Live `-tags=chaos` execution must be run on a host with a container daemon; the slice summary
-records that status explicitly.
+Live `-tags=chaos` execution must be run on a host with a container daemon against a
+`TaskActor`-serving `nib` stack (slice `216` topology); the slice summary records that status
+explicitly.

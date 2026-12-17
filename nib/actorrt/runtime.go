@@ -80,6 +80,10 @@ type Config[TCtrl any, TDom any] struct {
 	// (empty outbox => unregister). TaskActor overrides it so PendingReleases
 	// keep the reminder alive until ClosedClaims confirmation.
 	KeepReminder func(ctrl TCtrl, dom TDom) bool
+	// AfterSaveError runs when BeforeSave or the state store write fails. It
+	// lets an actor roll back external side effects that were staged for a save
+	// that never became durable.
+	AfterSaveError func(ctx context.Context, env *PersistedEnvelope[TCtrl, TDom], err error)
 }
 
 // Runtime is the generated Actor's persistence, outbox and reminder adapter.
@@ -263,28 +267,49 @@ func (r *Runtime[TCtrl, TDom]) SaveAtomic(ctx context.Context, sm actor.StateMan
 	}
 	if r.cfg.BeforeSave != nil {
 		if err := r.cfg.BeforeSave(ctx, &env); err != nil {
+			r.afterSaveError(ctx, &env, err)
 			return err
 		}
 	}
 	if !r.cfg.SkipUnchangedSave {
-		return SaveAtomic(ctx, sm, r.cfg.ActorType, r.actorID, env)
+		if err := SaveAtomic(ctx, sm, r.cfg.ActorType, r.actorID, env); err != nil {
+			r.afterSaveError(ctx, &env, err)
+			return err
+		}
+		return nil
 	}
 	encoded, err := json.Marshal(env)
 	if err != nil {
 		// An envelope that cannot be encoded is exactly the case the real save
 		// must report, so it is not short-circuited here.
-		return SaveAtomic(ctx, sm, r.cfg.ActorType, r.actorID, env)
+		if saveErr := SaveAtomic(ctx, sm, r.cfg.ActorType, r.actorID, env); saveErr != nil {
+			r.afterSaveError(ctx, &env, saveErr)
+			return saveErr
+		}
+		return nil
 	}
 	if r.savedEnvelopeEqual(encoded) {
 		return nil
 	}
 	if err := SaveAtomic(ctx, sm, r.cfg.ActorType, r.actorID, env); err != nil {
+		r.afterSaveError(ctx, &env, err)
 		return err
 	}
 	r.saveMu.Lock()
 	r.lastSave = encoded
 	r.saveMu.Unlock()
 	return nil
+}
+
+func (r *Runtime[TCtrl, TDom]) afterSaveError(
+	ctx context.Context,
+	env *PersistedEnvelope[TCtrl, TDom],
+	saveErr error,
+) {
+	if r.cfg.AfterSaveError == nil {
+		return
+	}
+	r.cfg.AfterSaveError(ctx, env, saveErr)
 }
 
 // savedEnvelopeEqual reports whether encoded is byte-identical to the last

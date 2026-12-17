@@ -19,6 +19,7 @@ type TaskClient interface {
 	CancelTask(ctx context.Context, req *task.CancelTaskReq) (*task.CancelTaskResp, error)
 	AckTaskTerminal(ctx context.Context, req *task.AckTaskTerminalReq) (*task.AckTaskTerminalResp, error)
 	SubmitDecision(ctx context.Context, req *task.SubmitDecisionReq) (*task.SubmitDecisionResp, error)
+	WaitHuman(ctx context.Context, req *task.WaitHumanReq) (*task.WaitHumanResp, error)
 	BindLease(ctx context.Context, req *task.BindLeaseReq) (*task.BindLeaseResp, error)
 }
 

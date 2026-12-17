@@ -53,6 +53,15 @@ const (
 	DecisionRejected DecisionVerdict = "rejected"
 )
 
+// WaitHumanVerdict is the WaitHuman transition verdict.
+type WaitHumanVerdict string
+
+const (
+	WaitHumanAccepted  WaitHumanVerdict = "accepted"
+	WaitHumanDuplicate WaitHumanVerdict = "duplicate"
+	WaitHumanRejected  WaitHumanVerdict = "rejected"
+)
+
 // ResumeVerdict is the two-key recovery verdict.
 type ResumeVerdict string
 

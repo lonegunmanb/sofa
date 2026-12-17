@@ -178,21 +178,21 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusUnauthorized, "UNAUTHORIZED", "unauthorized")
 		return
 	}
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: subprotocols})
-	if err != nil {
-		return
-	}
-	defer func() { _ = conn.CloseNow() }()
-
 	connCtx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	topics := parseWSTopics(r.URL.Query().Get("topics"))
 	sub, ch, subscribed := s.hub.subscribe(topics, cancel)
 	if !subscribed {
-		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+		writeAPIError(w, http.StatusServiceUnavailable, "SERVER_SHUTTING_DOWN", "server shutting down")
 		return
 	}
 	defer s.hub.unsubscribe(sub)
+
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: subprotocols})
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.CloseNow() }()
 
 	go drainWebSocket(conn, connCtx, cancel)
 	writeWebSocketLoop(conn, connCtx, ch)

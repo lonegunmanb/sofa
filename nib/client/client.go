@@ -149,13 +149,45 @@ func (c *Client) UpdateWorkerTaints(ctx context.Context, processID string, req U
 	return &resp, nil
 }
 
-// ListDecisions returns the Decision Center records.
-func (c *Client) ListDecisions(ctx context.Context) (*ListDecisionsResponse, error) {
-	var resp ListDecisionsResponse
-	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/decisions", nil, &resp); err != nil {
+// CreateDecision creates one Decision Center record and parks a linked task in
+// WAITING_HUMAN. It never resumes or dispatches a task.
+func (c *Client) CreateDecision(ctx context.Context, req CreateDecisionRequest) (*Decision, error) {
+	var resp Decision
+	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/decisions", &req, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
+}
+
+// ListDecisions returns the Decision Center records, optionally filtered.
+func (c *Client) ListDecisions(ctx context.Context, filters ...DecisionFilter) (*ListDecisionsResponse, error) {
+	path := "/api/v1/decisions"
+	if len(filters) > 0 {
+		if encoded := filters[0].values().Encode(); encoded != "" {
+			path += "?" + encoded
+		}
+	}
+	var resp ListDecisionsResponse
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (f DecisionFilter) values() url.Values {
+	q := url.Values{}
+	setNonEmpty := func(key, value string) {
+		if value = strings.TrimSpace(value); value != "" {
+			q.Set(key, value)
+		}
+	}
+	setNonEmpty("owner_namespace", f.OwnerNamespace)
+	setNonEmpty("owner_kind", f.OwnerKind)
+	setNonEmpty("owner_id", f.OwnerID)
+	setNonEmpty("owner_sub_id", f.OwnerSubID)
+	setNonEmpty("task_id", f.TaskID)
+	setNonEmpty("status", f.Status)
+	return q
 }
 
 // AnswerDecision persists one human answer.

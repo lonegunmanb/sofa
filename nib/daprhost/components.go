@@ -21,8 +21,53 @@ const (
 	// PubSubComponentName is the Dapr in-memory pubsub component name.
 	PubSubComponentName = "sofa-pubsub"
 
+	// PubSubTypeInMemory is the local single-process Dapr Pub/Sub component.
+	PubSubTypeInMemory = "pubsub.in-memory"
+	// PubSubTypeRedis is the cluster-mode Dapr Pub/Sub component backed by Redis Streams.
+	PubSubTypeRedis = "pubsub.redis"
+
 	masterKeyJSONField = "masterEncryptionKey"
 )
+
+// PubSubOptions configures the Dapr Pub/Sub component rendered into components/pubsub.yaml.
+// The zero value keeps the local pubsub.in-memory default.
+type PubSubOptions struct {
+	Type          string
+	RedisHost     string
+	RedisPassword string
+	EnableTLS     bool
+}
+
+func (o PubSubOptions) normalized() (PubSubOptions, error) {
+	o.Type = strings.TrimSpace(o.Type)
+	o.RedisHost = strings.TrimSpace(o.RedisHost)
+	o.RedisPassword = strings.TrimSpace(o.RedisPassword)
+	if o.Type == "" {
+		if o.RedisHost != "" {
+			o.Type = PubSubTypeRedis
+		} else {
+			o.Type = PubSubTypeInMemory
+		}
+	}
+	switch o.Type {
+	case PubSubTypeInMemory:
+		if o.RedisHost != "" || o.RedisPassword != "" || o.EnableTLS {
+			return o, errors.New("daprhost: Redis options require PubSubTypeRedis")
+		}
+	case PubSubTypeRedis:
+		if o.RedisHost == "" {
+			return o, errors.New("daprhost: RedisHost is required for pubsub.redis")
+		}
+	default:
+		return o, fmt.Errorf("daprhost: unsupported pubsub type %q", o.Type)
+	}
+	return o, nil
+}
+
+// ComponentsOptions configures the Dapr component manifests rendered under <stateDir>/components.
+type ComponentsOptions struct {
+	PubSub PubSubOptions
+}
 
 type componentManifest struct {
 	APIVersion string             `yaml:"apiVersion"`
@@ -119,6 +164,16 @@ func EnsureMasterKey(stateDir string) (string, error) {
 // WriteComponents renders local-secrets.yaml, statestore.yaml, and pubsub.yaml
 // into <stateDir>/components and returns that directory path.
 func WriteComponents(stateDir, keyFilePath string) (string, error) {
+	return WriteComponentsWithOptions(stateDir, keyFilePath, ComponentsOptions{})
+}
+
+// WriteComponentsWithOptions renders the local-secret, SQLite state-store and
+// configured Pub/Sub component manifests into <stateDir>/components.
+func WriteComponentsWithOptions(stateDir, keyFilePath string, opts ComponentsOptions) (string, error) {
+	pubSub, err := opts.PubSub.normalized()
+	if err != nil {
+		return "", err
+	}
 	absStateDir, err := filepath.Abs(stateDir)
 	if err != nil {
 		return "", fmt.Errorf("resolve state dir: %w", err)
@@ -134,7 +189,7 @@ func WriteComponents(stateDir, keyFilePath string) (string, error) {
 	}
 
 	dbURI := "file:" + filepath.ToSlash(filepath.Join(absStateDir, "actor-state.db"))
-	if err := writeComponentManifests(componentsDir, componentManifests(absKeyFile, dbURI)); err != nil {
+	if err := writeComponentManifests(componentsDir, componentManifests(absKeyFile, dbURI, pubSub)); err != nil {
 		return "", err
 	}
 	return componentsDir, nil
@@ -145,11 +200,11 @@ type componentFile struct {
 	doc      componentManifest
 }
 
-func componentManifests(keyFilePath, dbURI string) []componentFile {
+func componentManifests(keyFilePath, dbURI string, pubSub PubSubOptions) []componentFile {
 	return []componentFile{
 		{fileName: "local-secrets.yaml", doc: localSecretsManifest(keyFilePath)},
 		{fileName: "statestore.yaml", doc: stateStoreManifest(dbURI)},
-		{fileName: "pubsub.yaml", doc: pubSubManifest()},
+		{fileName: "pubsub.yaml", doc: pubSubManifest(pubSub)},
 	}
 }
 
@@ -194,8 +249,8 @@ func stateStoreManifest(dbURI string) componentManifest {
 	}
 }
 
-func pubSubManifest() componentManifest {
-	return componentManifest{
+func pubSubManifest(opts PubSubOptions) componentManifest {
+	doc := componentManifest{
 		APIVersion: "dapr.io/v1alpha1",
 		Kind:       "Component",
 		Metadata:   componentMeta{Name: PubSubComponentName},
@@ -204,6 +259,17 @@ func pubSubManifest() componentManifest {
 			Version: "v1",
 		},
 	}
+	if opts.Type == PubSubTypeRedis {
+		doc.Spec.Type = PubSubTypeRedis
+		doc.Spec.Metadata = append(doc.Spec.Metadata, componentMetaItem{Name: "redisHost", Value: opts.RedisHost})
+		if opts.RedisPassword != "" {
+			doc.Spec.Metadata = append(doc.Spec.Metadata, componentMetaItem{Name: "redisPassword", Value: opts.RedisPassword})
+		}
+		if opts.EnableTLS {
+			doc.Spec.Metadata = append(doc.Spec.Metadata, componentMetaItem{Name: "enableTLS", Value: "true"})
+		}
+	}
+	return doc
 }
 
 func writeComponentManifests(componentsDir string, manifests []componentFile) error {

@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -312,6 +313,56 @@ func (s *LocalStore) DeletePrefix(ctx context.Context, prefix string) error {
 		return fmt.Errorf("delete metadata prefix %q: %w", prefix, err)
 	}
 	return nil
+}
+
+// List returns every stored key whose name starts with prefix, sorted ascending.
+func (s *LocalStore) List(ctx context.Context, prefix string) ([]string, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := ValidatePrefix(prefix); err != nil {
+		return nil, err
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	keys := make([]string, 0)
+	err := filepath.WalkDir(s.metaDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		if p == s.metaDir {
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, relErr := filepath.Rel(s.metaDir, p)
+		if relErr != nil {
+			return relErr
+		}
+		slashRel := filepath.ToSlash(rel)
+		if !strings.HasSuffix(slashRel, metaSuffix) {
+			return nil
+		}
+		key := strings.TrimSuffix(slashRel, metaSuffix)
+		if prefix != "" && !strings.HasPrefix(key, prefix) {
+			return nil
+		}
+		if ValidateKey(key) == nil {
+			keys = append(keys, key)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list blob metadata: %w", err)
+	}
+	sort.Strings(keys)
+	return keys, nil
 }
 
 func deletePrefixInTree(baseDir, suffix, prefix string) error {

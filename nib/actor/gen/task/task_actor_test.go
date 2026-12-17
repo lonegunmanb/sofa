@@ -1,9 +1,11 @@
 package task_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +16,8 @@ import (
 	gentask "github.com/lonegunmanb/sofa/nib/actor/gen/task"
 	tasktypes "github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
+	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 )
@@ -501,4 +505,374 @@ func TestInvokerClaimReleaserFailsClosedOnTransportError(t *testing.T) {
 func TestInvokerClaimReleaserRequiresInvoker(t *testing.T) {
 	_, err := gentask.InvokerClaimReleaser{}.ReleaseClaim(context.Background(), tasktypes.ReleaseClaimReq{LeaseID: "lease-1"})
 	assert.ErrorIs(t, err, gentask.ErrNoReleaseInvoker)
+}
+
+func TestWaitHumanParksTaskAndReleasesHeldLease(t *testing.T) {
+	ctx := context.Background()
+	sink := &logSink{}
+	sm := actorrt.NewMemStateManager()
+	releaser := &closedClaimsReleaser{}
+	a := newTaskActorWithReleaser(t, sm, recordingScheduler{sink: sink}, releaser)
+	_, err := a.SubmitTask(ctx, submitReq(1))
+	require.NoError(t, err)
+	seedActive(t, sm, 1)
+	taskID := submitSpec(1).TaskID
+
+	resp, err := a.WaitHuman(ctx, &tasktypes.WaitHumanReq{TaskID: taskID, Generation: 1, DecisionID: "dec-7"})
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	assert.Equal(t, model.TaskStatusWaitingHuman, resp.Status)
+
+	env, loadErr := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+	require.NoError(t, loadErr)
+	assert.Equal(t, model.TaskStatusWaitingHuman, env.Domain.Task.Status)
+	assert.Equal(t, "dec-7", env.Domain.Task.PendingDecisionID)
+	assert.Empty(t, env.Domain.Task.LeaseID)
+	assert.Empty(t, env.Domain.PendingReleases, "releaser confirms ClosedClaims outside the turn lock")
+	assert.True(t, releaser.closedKeys()["run-1/node.a/g1/a2"])
+
+	snap, err := a.GetTask(ctx, &tasktypes.GetTaskReq{TaskID: taskID, Generation: 1})
+	require.NoError(t, err)
+	require.True(t, snap.Found)
+	assert.Equal(t, model.TaskStatusWaitingHuman, snap.Status)
+	assert.Equal(t, "dec-7", snap.PendingDecisionID)
+
+	rejected, err := a.SubmitDecision(ctx, &tasktypes.SubmitDecisionReq{
+		TaskID: taskID, Generation: 1, DecisionID: "dec-other", Answer: []byte(`true`),
+	})
+	require.NoError(t, err)
+	assert.False(t, rejected.Accepted)
+
+	accepted, err := a.SubmitDecision(ctx, &tasktypes.SubmitDecisionReq{
+		TaskID: taskID, Generation: 1, DecisionID: "dec-7", Answer: []byte(`true`),
+	})
+	require.NoError(t, err)
+	assert.True(t, accepted.Accepted)
+
+	snap, err = a.GetTask(ctx, &tasktypes.GetTaskReq{TaskID: taskID, Generation: 1})
+	require.NoError(t, err)
+	assert.Equal(t, model.TaskStatusDecisionAnswered, snap.Status, "answering must never auto-enqueue")
+
+	resumed, err := a.ResumeTask(ctx, &tasktypes.ResumeTaskReq{
+		TaskID: taskID, Generation: 1, ControlVersion: 1, DecisionID: "dec-7",
+	})
+	require.NoError(t, err)
+	assert.True(t, resumed.Accepted)
+	assert.Equal(t, model.TaskStatusQueued, resumed.Status)
+}
+
+func TestWaitHumanKeepsDurableReminderWithoutReleaser(t *testing.T) {
+	ctx := context.Background()
+	sink := &logSink{}
+	sm := actorrt.NewMemStateManager()
+	a := newTaskActor(t, sm, recordingScheduler{sink: sink})
+	_, err := a.SubmitTask(ctx, submitReq(1))
+	require.NoError(t, err)
+	seedActive(t, sm, 1)
+	taskID := submitSpec(1).TaskID
+
+	resp, err := a.WaitHuman(ctx, &tasktypes.WaitHumanReq{TaskID: taskID, Generation: 1, DecisionID: "dec-9"})
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+
+	env, loadErr := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+	require.NoError(t, loadErr)
+	require.Len(t, env.Domain.PendingReleases, 1)
+	assert.True(t, sink.regs[tasktypes.RetryReminderName], "write-ahead reminder must cover the durable release")
+}
+
+type recordingPinner struct {
+	mu       sync.Mutex
+	pinCalls []tasktypes.ArtifactPin
+	unpins   []string
+	failPins int
+}
+
+func (p *recordingPinner) PinArtifacts(_ context.Context, pin tasktypes.ArtifactPin) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pinCalls = append(p.pinCalls, pin)
+	if p.failPins > 0 {
+		p.failPins--
+		return errors.New("pin store unavailable")
+	}
+	return nil
+}
+
+func (p *recordingPinner) UnpinArtifacts(_ context.Context, holder string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.unpins = append(p.unpins, holder)
+	return nil
+}
+
+func (p *recordingPinner) snapshot() ([]tasktypes.ArtifactPin, []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]tasktypes.ArtifactPin(nil), p.pinCalls...), append([]string(nil), p.unpins...)
+}
+
+func newTaskActorWithPinHooks(
+	t *testing.T,
+	sm *actorrt.MemStateManager,
+	sched actorrt.ReminderScheduler,
+	releaser tasktypes.ClaimReleaser,
+	pinner tasktypes.ArtifactPinner,
+	notifier gentask.TerminalNotifier,
+) *gentask.TaskActor {
+	t.Helper()
+	a := gentask.NewTaskActor(gentask.Options{
+		ReminderScheduler: sched,
+		Clock:             func() time.Time { return testNow },
+		Releaser:          releaser,
+		Pinner:            pinner,
+		TerminalNotifier:  notifier,
+	})
+	a.SetID(testActorID)
+	a.SetStateManager(sm)
+	return a
+}
+
+func TestTerminalPinMirrorAndReleaseAfterAck(t *testing.T) {
+	ctx := context.Background()
+	sm := actorrt.NewMemStateManager()
+	pinner := &recordingPinner{}
+	var notified []tasktypes.TerminalReceipt
+	var owners []model.OwnerRef
+	a := newTaskActorWithPinHooks(t, sm, recordingScheduler{sink: &logSink{}}, &closedClaimsReleaser{}, pinner,
+		func(receipt tasktypes.TerminalReceipt, owner model.OwnerRef) {
+			notified = append(notified, receipt)
+			owners = append(owners, owner)
+		})
+	_, err := a.SubmitTask(ctx, submitReq(1))
+	require.NoError(t, err)
+	seedActive(t, sm, 1)
+	taskID := submitSpec(1).TaskID
+	req := completeReq(1)
+	req.ArtifactRefs = []model.ArtifactRef{{Name: "out", BlobKey: "runs/r1/artifacts/out.zip"}}
+	_, err = a.CompleteTask(ctx, req)
+	require.NoError(t, err)
+
+	pins, unpins := pinner.snapshot()
+	require.Len(t, pins, 1)
+	assert.Equal(t, tasktypes.TerminalPinHolder(taskID), pins[0].Holder)
+	require.Len(t, pins[0].Refs, 1)
+	assert.Equal(t, "runs/r1/artifacts/out.zip", pins[0].Refs[0].BlobKey)
+	assert.Empty(t, unpins)
+	require.Len(t, notified, 1)
+	assert.Equal(t, model.TaskStatusSucceeded, notified[0].Status)
+	assert.Equal(t, submitSpec(1).Owner, owners[0])
+
+	// Another committed turn must not duplicate pinning or terminal notification.
+	_, err = a.CompleteTask(ctx, req)
+	require.NoError(t, err)
+	pins, unpins = pinner.snapshot()
+	assert.Len(t, pins, 1)
+	assert.Empty(t, unpins)
+	assert.Len(t, notified, 1)
+
+	_, err = a.AckTaskTerminal(ctx, &tasktypes.AckTaskTerminalReq{TaskID: taskID, Generation: 1, AckedAt: testNow})
+	require.NoError(t, err)
+	pins, unpins = pinner.snapshot()
+	assert.Len(t, pins, 1)
+	assert.Equal(t, []string{tasktypes.TerminalPinHolder(taskID)}, unpins)
+	assert.Len(t, notified, 1, "ack must not re-notify terminal")
+
+	_, err = a.CompleteTask(ctx, req)
+	require.NoError(t, err)
+	_, unpins = pinner.snapshot()
+	assert.Len(t, unpins, 1, "ack release is applied once")
+}
+
+func TestTerminalPinFailureAbortsCommitAndRetries(t *testing.T) {
+	ctx := context.Background()
+	sm := actorrt.NewMemStateManager()
+	pinner := &recordingPinner{failPins: 1}
+	notified := 0
+	a := newTaskActorWithPinHooks(t, sm, recordingScheduler{sink: &logSink{}}, &closedClaimsReleaser{}, pinner,
+		func(tasktypes.TerminalReceipt, model.OwnerRef) { notified++ })
+	_, err := a.SubmitTask(ctx, submitReq(1))
+	require.NoError(t, err)
+	seedActive(t, sm, 1)
+	req := completeReq(1)
+	req.ArtifactRefs = []model.ArtifactRef{{Name: "out", BlobKey: "runs/r1/artifacts/out.zip"}}
+	_, err = a.CompleteTask(ctx, req)
+	require.Error(t, err, "a failed terminal pin must abort the terminal commit")
+	pins, _ := pinner.snapshot()
+	require.Len(t, pins, 1, "first pin attempt failed")
+	assert.Equal(t, 0, notified, "an uncommitted terminal must not notify")
+	env, loadErr := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+	require.NoError(t, loadErr)
+	assert.Nil(t, env.Domain.Terminal, "terminal receipt must not commit before its pin is visible")
+
+	_, err = a.CompleteTask(ctx, req)
+	require.NoError(t, err)
+	pins, _ = pinner.snapshot()
+	assert.Len(t, pins, 2, "the retry must re-attempt pinning and commit")
+	assert.Equal(t, 1, notified)
+}
+
+type artifactTaskPinner struct {
+	store artifact.PinStore
+}
+
+func (p artifactTaskPinner) PinArtifacts(ctx context.Context, pin tasktypes.ArtifactPin) error {
+	keys := make([]string, 0, len(pin.Refs))
+	for _, ref := range pin.Refs {
+		if ref.BlobKey != "" {
+			keys = append(keys, ref.BlobKey)
+		}
+	}
+	return p.store.Pin(ctx, artifact.Pin{
+		Holder: pin.Holder, Scope: artifact.PinScopeSystem, TaskID: pin.TaskID,
+		Generation: pin.Generation, BlobKeys: keys, CreatedAt: pin.PinnedAt,
+	})
+}
+
+func (p artifactTaskPinner) UnpinArtifacts(ctx context.Context, holder string) error {
+	return p.store.Unpin(ctx, holder)
+}
+
+type blockingReleaser struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (r *blockingReleaser) ReleaseClaim(ctx context.Context, _ tasktypes.ReleaseClaimReq) (tasktypes.ReleaseClaimResp, error) {
+	r.once.Do(func() { close(r.started) })
+	select {
+	case <-r.release:
+		return tasktypes.ReleaseClaimResp{Closed: true}, nil
+	case <-ctx.Done():
+		return tasktypes.ReleaseClaimResp{}, ctx.Err()
+	}
+}
+
+type failingSaveStateManager struct {
+	*actorrt.MemStateManager
+	err error
+}
+
+func (m failingSaveStateManager) Save(ctx context.Context) error {
+	if m.err != nil {
+		return m.err
+	}
+	return m.MemStateManager.Save(ctx)
+}
+
+func TestTerminalPinVisibleBeforeCommitDuringBlockedRelease(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	blobStore, err := blob.NewLocalStore(filepath.Join(root, "blobs"))
+	require.NoError(t, err)
+	const blobKey = "runs/r1/artifacts/out.zip"
+	_, err = blobStore.Put(ctx, blobKey, bytes.NewReader([]byte("artifact")), "")
+	require.NoError(t, err)
+	pins := artifact.NewMemoryPinStore()
+	collector, err := blob.NewGC(blobStore, pins)
+	require.NoError(t, err)
+
+	sm := actorrt.NewMemStateManager()
+	releaser := &blockingReleaser{started: make(chan struct{}), release: make(chan struct{})}
+	a := gentask.NewTaskActor(gentask.Options{
+		ReminderScheduler: recordingScheduler{sink: &logSink{}},
+		Clock:             func() time.Time { return testNow },
+		Releaser:          releaser,
+		Pinner:            artifactTaskPinner{store: pins},
+	})
+	a.SetID(testActorID)
+	a.SetStateManager(sm)
+	_, err = a.SubmitTask(ctx, submitReq(1))
+	require.NoError(t, err)
+	seedActive(t, sm, 1)
+	req := completeReq(1)
+	req.ArtifactRefs = []model.ArtifactRef{{Name: "out", BlobKey: blobKey}}
+
+	done := make(chan error, 1)
+	go func() {
+		_, completeErr := a.CompleteTask(ctx, req)
+		done <- completeErr
+	}()
+	select {
+	case <-releaser.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CompleteTask never reached ReleaseClaim")
+	}
+
+	env, err := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+	require.NoError(t, err)
+	require.NotNil(t, env.Domain.Terminal)
+	assert.Equal(t, model.TaskStatusSucceeded, env.Domain.Terminal.Status)
+	assert.Equal(t, tasktypes.TerminalPinHolder(submitSpec(1).TaskID), env.Domain.Task.ArtifactPin.Holder)
+	assert.True(t, pins.IsProtected(blobKey), "GC must see terminal protection as soon as the receipt commits")
+
+	result, err := collector.Sweep(ctx, []string{blobKey})
+	require.NoError(t, err)
+	assert.Equal(t, blob.GCResult{Scanned: 1, Protected: 1}, result)
+	_, err = blobStore.Stat(ctx, blobKey)
+	require.NoError(t, err)
+
+	close(releaser.release)
+	require.NoError(t, <-done)
+	assert.True(t, pins.IsProtected(blobKey))
+	_, err = blobStore.Stat(ctx, blobKey)
+	require.NoError(t, err)
+}
+
+func TestTerminalPinRollsBackWhenTerminalSaveFails(t *testing.T) {
+	ctx := context.Background()
+	sm := actorrt.NewMemStateManager()
+	pins := artifact.NewMemoryPinStore()
+	const blobKey = "runs/r1/artifacts/fail.zip"
+	a := newTaskActorWithPinHooks(t, sm, recordingScheduler{sink: &logSink{}}, &closedClaimsReleaser{},
+		artifactTaskPinner{store: pins}, nil)
+	_, err := a.SubmitTask(ctx, submitReq(1))
+	require.NoError(t, err)
+	seedActive(t, sm, 1)
+
+	saveErr := errors.New("state store down")
+	a.SetStateManager(failingSaveStateManager{MemStateManager: sm, err: saveErr})
+	req := completeReq(1)
+	req.ArtifactRefs = []model.ArtifactRef{{Name: "out", BlobKey: blobKey}}
+	_, err = a.CompleteTask(ctx, req)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, saveErr)
+	assert.False(t, pins.IsProtected(blobKey), "a failed terminal save must roll back the new external pin")
+	env, loadErr := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+	require.NoError(t, loadErr)
+	assert.Nil(t, env.Domain.Terminal)
+
+	a.SetStateManager(sm)
+	_, err = a.CompleteTask(ctx, req)
+	require.NoError(t, err)
+	assert.True(t, pins.IsProtected(blobKey))
+}
+
+func TestTerminalPinRestartRepairsExternalMirror(t *testing.T) {
+	ctx := context.Background()
+	sm := actorrt.NewMemStateManager()
+	firstPinner := &recordingPinner{}
+	first := newTaskActorWithPinHooks(t, sm, recordingScheduler{sink: &logSink{}}, &closedClaimsReleaser{}, firstPinner, nil)
+	_, err := first.SubmitTask(ctx, submitReq(1))
+	require.NoError(t, err)
+	seedActive(t, sm, 1)
+	req := completeReq(1)
+	req.ArtifactRefs = []model.ArtifactRef{{Name: "out", BlobKey: "runs/r1/artifacts/out.zip"}}
+	_, err = first.CompleteTask(ctx, req)
+	require.NoError(t, err)
+
+	restartPinner := &recordingPinner{}
+	notified := 0
+	_ = newTaskActorWithPinHooks(t, sm, recordingScheduler{sink: &logSink{}}, &closedClaimsReleaser{}, restartPinner,
+		func(tasktypes.TerminalReceipt, model.OwnerRef) { notified++ })
+	pins, _ := restartPinner.snapshot()
+	require.Len(t, pins, 1, "activation must repair an unmirrored terminal pin")
+	assert.Equal(t, 1, notified)
+
+	restarted := newTaskActorWithPinHooks(t, sm, recordingScheduler{sink: &logSink{}}, &closedClaimsReleaser{}, restartPinner, nil)
+	_, err = restarted.AckTaskTerminal(ctx, &tasktypes.AckTaskTerminalReq{TaskID: submitSpec(1).TaskID, Generation: 1, AckedAt: testNow})
+	require.NoError(t, err)
+	_, unpins := restartPinner.snapshot()
+	assert.Contains(t, unpins, tasktypes.TerminalPinHolder(submitSpec(1).TaskID))
 }

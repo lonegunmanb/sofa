@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"strings"
 	"time"
 
 	tasktypes "github.com/lonegunmanb/sofa/nib/actor/task"
@@ -20,11 +21,62 @@ func SubmitDecision(st *State, req *tasktypes.SubmitDecisionReq, now time.Time) 
 	if rec.Status != model.TaskStatusWaitingHuman {
 		return DecisionRejected, &tasktypes.SubmitDecisionResp{Reason: "task is not waiting for a human decision"}
 	}
+	if rec.PendingDecisionID != "" && req.DecisionID != rec.PendingDecisionID {
+		return DecisionRejected, &tasktypes.SubmitDecisionResp{Reason: "decision_id does not match the pending decision"}
+	}
 	rec.Status = model.TaskStatusDecisionAnswered
 	rec.PendingDecisionID = req.DecisionID
 	rec.DecisionAnswer = cloneRaw(req.Answer)
 	rec.UpdatedAt = now.UTC()
 	return DecisionAccepted, &tasktypes.SubmitDecisionResp{Accepted: true}
+}
+
+// WaitHuman parks an active task into WAITING_HUMAN with zero leases. If the
+// task still held a lease, a durable PendingRelease is queued so the claim key
+// is closed by ProcessRegistryActor. It never enqueues or dispatches.
+func WaitHuman(st *State, req *tasktypes.WaitHumanReq, now time.Time) (WaitHumanVerdict, *tasktypes.WaitHumanResp) {
+	if st == nil || req == nil || st.Task == nil {
+		return WaitHumanRejected, &tasktypes.WaitHumanResp{Reason: "task does not exist"}
+	}
+	rec := st.Task
+	if rec.Generation != req.Generation || strings.TrimSpace(req.DecisionID) == "" {
+		return WaitHumanRejected, &tasktypes.WaitHumanResp{Status: rec.Status, Reason: "identity or decision_id mismatch"}
+	}
+	if rec.Status.IsTerminal() || rec.Status == model.TaskStatusPausing || rec.Status == model.TaskStatusPaused {
+		return WaitHumanRejected, &tasktypes.WaitHumanResp{Status: rec.Status, Reason: "task cannot wait for a human decision from its current status"}
+	}
+	if rec.Status == model.TaskStatusWaitingHuman {
+		if rec.PendingDecisionID == req.DecisionID {
+			return WaitHumanDuplicate, &tasktypes.WaitHumanResp{Accepted: true, Duplicate: true, Status: rec.Status}
+		}
+		return WaitHumanRejected, &tasktypes.WaitHumanResp{Status: rec.Status, Reason: "task is already waiting on a different decision"}
+	}
+	if rec.Status == model.TaskStatusDecisionAnswered {
+		return WaitHumanRejected, &tasktypes.WaitHumanResp{Status: rec.Status, Reason: "task already has an answered decision"}
+	}
+	if !isActiveTaskStatus(rec.Status) {
+		return WaitHumanRejected, &tasktypes.WaitHumanResp{Status: rec.Status, Reason: "task is not active"}
+	}
+	if rec.LeaseID != "" || rec.LeaseKey != "" {
+		st.PendingReleases = append(st.PendingReleases, tasktypes.PendingRelease{
+			LeaseID: rec.LeaseID, LeaseKey: rec.LeaseKey, RequestedAt: now.UTC(),
+		})
+		rec.LeaseID, rec.LeaseKey = "", ""
+	}
+	rec.Status = model.TaskStatusWaitingHuman
+	rec.PendingDecisionID = req.DecisionID
+	rec.RequeueAfterRelease = false
+	rec.UpdatedAt = now.UTC()
+	return WaitHumanAccepted, &tasktypes.WaitHumanResp{Accepted: true, Status: rec.Status}
+}
+
+func isActiveTaskStatus(status model.TaskStatus) bool {
+	switch status {
+	case model.TaskStatusQueued, model.TaskStatusClaiming, model.TaskStatusLaunching, model.TaskStatusRunning:
+		return true
+	default:
+		return false
+	}
 }
 
 // Resume applies the two-key recovery fence: ControlVersion must increase
@@ -48,13 +100,13 @@ func Resume(st *State, req *tasktypes.ResumeTaskReq, now time.Time) (ResumeVerdi
 
 func resumeStatus(rec *TaskRecord, req *tasktypes.ResumeTaskReq, now time.Time) (ResumeVerdict, *tasktypes.ResumeTaskResp) {
 	switch rec.Status {
-	case model.TaskStatusDecisionAnswered:
-		if req.DecisionID == "" || req.DecisionID != rec.PendingDecisionID {
-			return ResumeRejected, &tasktypes.ResumeTaskResp{Status: rec.Status, Reason: "decision_id does not match the pending answer"}
-		}
-	case model.TaskStatusPaused:
+	case model.TaskStatusDecisionAnswered, model.TaskStatusPaused:
 	default:
 		return ResumeRejected, &tasktypes.ResumeTaskResp{Status: rec.Status, Reason: "task is not resumable"}
+	}
+	needsDecision := rec.Status == model.TaskStatusDecisionAnswered || rec.PendingDecisionID != ""
+	if needsDecision && (req.DecisionID == "" || req.DecisionID != rec.PendingDecisionID) {
+		return ResumeRejected, &tasktypes.ResumeTaskResp{Status: rec.Status, Reason: "decision_id does not match the pending answer"}
 	}
 	rec.AppliedControlVersion = req.ControlVersion
 	rec.Attempt++
@@ -131,6 +183,9 @@ func Pause(st *State, req *tasktypes.PauseTaskReq, now time.Time) (PauseVerdict,
 	}
 	if rec.Status.IsTerminal() {
 		return PauseRejected, &tasktypes.PauseTaskResp{Status: rec.Status, Reason: "terminal task cannot pause"}
+	}
+	if rec.Status == model.TaskStatusDecisionAnswered {
+		return PauseRejected, &tasktypes.PauseTaskResp{Status: rec.Status, Reason: "answered task cannot pause; resume or cancel instead"}
 	}
 	if req.ControlVersion <= rec.AppliedControlVersion {
 		return PauseRejected, &tasktypes.PauseTaskResp{Status: rec.Status, Reason: "control_version must strictly increase"}

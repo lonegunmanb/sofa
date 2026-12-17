@@ -12,6 +12,8 @@ import (
 	gentask "github.com/lonegunmanb/sofa/nib/actor/gen/task"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	tasktypes "github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	"github.com/lonegunmanb/sofa/nib/sched"
 )
@@ -19,9 +21,11 @@ import (
 // ActorHostConfig configures the generated TaskActor and ProcessRegistryActor
 // registration on the internal Dapr callback service.
 type ActorHostConfig struct {
-	ClientProvider DaprClientProvider
-	BaseContext    func() context.Context
-	SchedulerAlg   sched.ScoringStrategy
+	ClientProvider   DaprClientProvider
+	BaseContext      func() context.Context
+	SchedulerAlg     sched.ScoringStrategy
+	PinStore         artifact.PinStore
+	TerminalNotifier gentask.TerminalNotifier
 }
 
 // RegisterActors mounts TaskActor and ProcessRegistryActor on svc and returns the
@@ -37,6 +41,10 @@ func RegisterActors(svc common.Service, cfg ActorHostConfig) (*relay.DaprRelayBu
 		return nil, fmt.Errorf("nib server: create relay bus: %w", err)
 	}
 	reminders := &DaprReminderScheduler{ClientProvider: cfg.ClientProvider}
+	var pinner tasktypes.ArtifactPinner
+	if cfg.PinStore != nil {
+		pinner = taskPinAdapter{store: cfg.PinStore}
+	}
 	beat, suspect, probe, deadThreshold := registry.LivenessDefaultsFromEnv()
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return genregistry.NewProcessRegistryActor(genregistry.Options{
@@ -58,8 +66,10 @@ func RegisterActors(svc common.Service, cfg ActorHostConfig) (*relay.DaprRelayBu
 		return gentask.NewTaskActor(gentask.Options{
 			ClientProvider:    cfg.ClientProvider,
 			ReminderScheduler: reminders,
+			Pinner:            pinner,
 			Releaser:          gentask.InvokerClaimReleaser{Invoker: invoker},
 			RelayPublisher:    bus,
+			TerminalNotifier:  cfg.TerminalNotifier,
 			HasDaprClient:     cfg.ClientProvider != nil,
 			BaseContext:       cfg.BaseContext,
 		})
