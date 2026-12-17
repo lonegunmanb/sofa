@@ -44,6 +44,7 @@ func (s *runState) buildWorkTurn() (*workAttemptParams, error) {
 	base := s.workBaseSession(effectiveSysPrompt, skills)
 	s.lastWorkBase = base
 	params := s.workAttemptParams(turnPrompt, layout, base, skills)
+	params.Req.BaseSHA = s.baseSHA
 	return &params, nil
 }
 
@@ -124,6 +125,8 @@ func (s *runState) workBaseSession(effectiveSysPrompt string, skills preparedSes
 		WorkingDirectory:      workingDir,
 		SessionStoreDirectory: sessionStoreDir,
 		PermissionMode:        effectivePermission(s.req.Worker.Permission),
+		ContextWindowTokens:   s.req.Worker.ContextWindow,
+		AutoCompactTokenLimit: s.req.Worker.AutoCompactTokenLimit,
 		Provider:              s.matWorkProvider,
 		HarnessEnv:            s.matWorkHarnessEnv,
 		HarnessOptionsJSON:    s.workHarnessOpts,
@@ -276,6 +279,8 @@ func workAttemptPhaseConfig(r *WorkerRunner, p workAttemptParams, verdictDir, ho
 		ToolBindings:          p.ToolBindings,
 		MCPResources:          p.MCPResources,
 		WritablePaths:         p.Req.Worker.WritablePaths,
+		WorkspaceProbe:        newWorkWorkspaceProbe(p),
+		ReadOnlyCallCap:       p.Req.Worker.ReadOnlyCallCap,
 		HostWorkspaceDir:      hostGitWorkspaceDir,
 		GitExecutableMode:     gitExecutableModeSetterFor(r.deps.GitAdapter),
 		GitignoreHost:         gitignoreEditorFor(r.deps.GitAdapter),
@@ -326,14 +331,16 @@ func workAttemptPhaseConfig(r *WorkerRunner, p workAttemptParams, verdictDir, ho
 }
 
 type qcRoundSettings struct {
-	Harness     harnessspec.HarnessConfig
-	Provider    provider.Config
-	HasProvider bool
-	Retry       provider.RetryPolicy
-	Model       string
-	Profile     string
-	Effort      string
-	Permission  string
+	Harness               harnessspec.HarnessConfig
+	Provider              provider.Config
+	HasProvider           bool
+	Retry                 provider.RetryPolicy
+	Model                 string
+	Profile               string
+	Effort                string
+	Permission            string
+	ContextWindow         int64
+	AutoCompactTokenLimit int64
 }
 
 type qcMaterializedSettings struct {
@@ -346,13 +353,15 @@ func resolveQCRoundSettings(req NodeExecutionRequest, p qcRoundParams) (qcRoundS
 	qc := req.Worker.QC
 	effective := workerspec.EffectiveQCSettings(req.Worker)
 	settings := qcRoundSettings{
-		Harness:     p.WorkHarness,
-		Provider:    p.WorkProvider,
-		HasProvider: p.HasWorkProvider,
-		Model:       effective.Model,
-		Profile:     effective.Profile,
-		Effort:      effective.ReasoningEffort,
-		Permission:  qc.Permission,
+		Harness:               p.WorkHarness,
+		Provider:              p.WorkProvider,
+		HasProvider:           p.HasWorkProvider,
+		Model:                 effective.Model,
+		Profile:               effective.Profile,
+		Effort:                effective.ReasoningEffort,
+		Permission:            qc.Permission,
+		ContextWindow:         effective.ContextWindow,
+		AutoCompactTokenLimit: effective.AutoCompactTokenLimit,
 	}
 	if effective.HarnessOverridden {
 		harness, err := lookupHarness(req.Harnesses, qc.Harness, "qc harness")
@@ -498,6 +507,8 @@ func qcRoundBaseSession(req NodeExecutionRequest, p qcRoundParams, qc *workerspe
 		WorkingDirectory:      qcWorkingDir,
 		SessionStoreDirectory: qcSessionStoreDir,
 		PermissionMode:        settings.Permission,
+		ContextWindowTokens:   settings.ContextWindow,
+		AutoCompactTokenLimit: settings.AutoCompactTokenLimit,
 		Provider:              materialized.Provider,
 		HarnessEnv:            materialized.HarnessEnv,
 		HarnessOptionsJSON:    materialized.HarnessOptions,
@@ -517,6 +528,7 @@ func qcRoundPhaseConfig(r *WorkerRunner, req NodeExecutionRequest, p qcRoundPara
 		Criteria:              p.Criteria,
 		ToolExecutor:          toolExec,
 		ToolBindings:          bindings,
+		WorkspaceProbe:        newQCWorkspaceProbe(req, p),
 		MaxProtocolAttempts:   req.Worker.MaxProtocolAttempts,
 		ToolCallQuota:         qc.ToolCallQuota,
 		RetryPolicy:           settings.Retry,
