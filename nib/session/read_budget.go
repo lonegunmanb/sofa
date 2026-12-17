@@ -139,12 +139,20 @@ func (b *CappedReadOnlyBucket) admitAtZeroLocked(cat runtime.ToolCategory, toolN
 	if cat == runtime.ToolCategoryRead || isReadOnlyBuiltInTool(toolName) {
 		return false, formatQuotaExhaustedDeny(b.cap), false
 	}
-	if cat == runtime.ToolCategoryExec && ClassifyShellCommand(commandPreview) == ShellCommandPureRead {
-		return false, formatQuotaExhaustedDeny(b.cap), false
+	isExec := cat == runtime.ToolCategoryExec
+	var shellClass ShellCommandClass
+	if isExec {
+		shellClass = ClassifyShellCommand(commandPreview)
+		if shellClass == ShellCommandPureRead {
+			return false, formatQuotaExhaustedDeny(b.cap), false
+		}
 	}
 	if b.probationUsed < DefaultProbationPassesPerDigest {
 		b.probationUsed++
 		return true, "", true
+	}
+	if isExec && shellClass == ShellCommandVerifier && b.currentDigest != "" && b.verifierUsedAtDigest != b.currentDigest {
+		return true, "", false
 	}
 	return false, formatProbationLockedDeny(b.cap), false
 }
@@ -284,7 +292,9 @@ func formatQuotaExhaustedDeny(cap int) string {
 func formatProbationLockedDeny(cap int) string {
 	return fmt.Sprintf(
 		"BLOCKED: Read-only exploration quota exhausted (0/%d) and all %d probation passes are spent "+
-			"at this unchanged workspace snapshot. Edit workspace files or call a protocol tool such as %s or %s.",
+			"at this unchanged workspace snapshot. Explicit file-writing shell commands "+
+			"(apply_patch <<'EOF', cat <<'EOF' > file, mkdir, tee file, sed -i, gofmt -w) remain ALLOWED — "+
+			"execute a concrete file write now to advance the workspace snapshot, or call a protocol tool such as %s or %s.",
 		cap,
 		DefaultProbationPassesPerDigest,
 		ToolSofaCheckpoint,

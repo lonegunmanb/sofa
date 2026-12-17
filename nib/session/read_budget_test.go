@@ -185,11 +185,15 @@ func TestCappedReadOnlyBucket_PythonReadBypassLockedAfterTwoProbationPasses(t *t
 		}
 	}
 
-	for _, preview := range []string{pythonRead, "go test ./...", "rg foo ."} {
+	for _, preview := range []string{pythonRead, "rg foo .", "grep foo bar 2>/dev/null"} {
 		allow, deny, consumed := bucket.Admit(runtime.ToolCategoryExec, "shell", preview)
 		if allow || !strings.Contains(deny, "BLOCKED") || consumed {
 			t.Fatalf("preview %q: expected probation lock, got allow=%v deny=%q consumed=%v", preview, allow, deny, consumed)
 		}
+	}
+	// A fresh verifier on this digest still has the one-shot escape hatch.
+	if allow, deny, consumed := bucket.Admit(runtime.ToolCategoryExec, "shell", "go test ./..."); !allow || deny != "" || consumed {
+		t.Fatalf("fresh verifier under probation lock must be allowed: allow=%v deny=%q consumed=%v", allow, deny, consumed)
 	}
 	if allow, deny, _ := bucket.Admit(runtime.ToolCategoryWrite, "apply_patch", ""); !allow || deny != "" {
 		t.Fatalf("write must remain allowed under probation lock, got allow=%v deny=%q", allow, deny)
@@ -531,6 +535,11 @@ func TestClassifyShellCommand(t *testing.T) {
 		{name: "npm test", raw: "npm test", want: ShellCommandVerifier},
 		{name: "tsc", raw: "tsc --noEmit", want: ShellCommandVerifier},
 		{name: "verifier precedence", raw: "go test ./... && ls", want: ShellCommandVerifier},
+		{name: "pure read with stderr devnull", raw: "grep foo bar 2>/dev/null", want: ShellCommandPureRead},
+		{name: "pure read with stderr merge", raw: "rg bar . 2>&1 | head -n 20", want: ShellCommandPureRead},
+		{name: "bash -lc verifier", raw: `/bin/bash -lc "go test ./..."`, want: ShellCommandVerifier},
+		{name: "bash -lc pure read", raw: `/bin/bash -lc "rg foo . 2>/dev/null"`, want: ShellCommandPureRead},
+		{name: "verifier with stderr merge", raw: "go test ./... 2>&1 | tail -n 20", want: ShellCommandVerifier},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -588,13 +597,35 @@ func TestCappedReadOnlyBucket_ExplicitShellWritesAllowedUnderProbationLock(t *te
 		"cat a.go >/dev/null",
 		"cat a.go | tee /dev/null",
 		pythonRead,
-		"go test ./...",
 	}
 	for _, cmd := range blockedNonWrites {
 		allow, deny, consumed := bucket.Admit(runtime.ToolCategoryExec, "shell", cmd)
 		if allow || !strings.Contains(deny, "BLOCKED") || consumed {
 			t.Fatalf("non-write %q must stay blocked under probation lock: allow=%v deny=%q consumed=%v", cmd, allow, deny, consumed)
 		}
+		if cmd == pythonRead && !strings.Contains(deny, "Explicit file-writing shell commands") {
+			t.Fatalf("probation lock deny must explicitly tell model shell writes remain allowed, got %q", deny)
+		}
+	}
+
+	// First fresh verifier at unchanged digest is allowed even under probation lock,
+	// refills +15 on success, and once spent a second verifier under probation lock is blocked.
+	allow, deny, consumed := bucket.Admit(runtime.ToolCategoryExec, "shell", `/bin/bash -lc "go test ./..."`)
+	if !allow || deny != "" || consumed {
+		t.Fatalf("fresh wrapped verifier must be allowed under probation lock: allow=%v deny=%q consumed=%v", allow, deny, consumed)
+	}
+	bucket.Settle(true, "snap-1", `/bin/bash -lc "go test ./..."`, false)
+	if got := bucket.Tokens(); got != DefaultVerifierRefillTokens {
+		t.Fatalf("expected verifier refill to %d, got %d", DefaultVerifierRefillTokens, got)
+	}
+	for i := 0; i < DefaultVerifierRefillTokens; i++ {
+		admitAndSettle(t, bucket, runtime.ToolCategoryExec, "shell", "snap-1", "rg foo .")
+	}
+	for pass := 1; pass <= DefaultProbationPassesPerDigest; pass++ {
+		admitAndSettle(t, bucket, runtime.ToolCategoryExec, "shell", "snap-1", pythonRead)
+	}
+	if allow, deny, _ := bucket.Admit(runtime.ToolCategoryExec, "shell", "go test ./..."); allow || !strings.Contains(deny, "BLOCKED") {
+		t.Fatalf("second verifier after refill spent must be blocked under probation lock: allow=%v deny=%q", allow, deny)
 	}
 
 	// Once a shell write physically mutates the workspace digest, tokens refill to full cap.

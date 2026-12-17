@@ -62,6 +62,10 @@ var verifierToolNames = []string{
 // ClassifyShellCommand classifies a possibly compound shell command as a pure read,
 // verification command, or general unknown command.
 func ClassifyShellCommand(raw string) ShellCommandClass {
+	return classifyShellCommandDepth(raw, 0)
+}
+
+func classifyShellCommandDepth(raw string, depth int) ShellCommandClass {
 	hasEffective := false
 	hasDirectoryChange := false
 	allPureRead := true
@@ -87,6 +91,16 @@ func ClassifyShellCommand(raw string) ShellCommandClass {
 			return ShellCommandUnknown
 		}
 		hasEffective = true
+		if unwrapped, ok := unwrapShellDashC(commandWords, depth); ok {
+			inner := classifyShellCommandDepth(unwrapped, depth+1)
+			if inner != ShellCommandPureRead {
+				allPureRead = false
+			}
+			if inner == ShellCommandVerifier {
+				hasVerifier = true
+			}
+			continue
+		}
 		if !isPureReadWords(commandWords) {
 			allPureRead = false
 		}
@@ -104,6 +118,17 @@ func ClassifyShellCommand(raw string) ShellCommandClass {
 		return ShellCommandPureRead
 	}
 	return ShellCommandUnknown
+}
+
+func unwrapShellDashC(words []shellWord, depth int) (string, bool) {
+	if depth > 0 || len(words) < 3 {
+		return "", false
+	}
+	first := strings.ToLower(commandBaseName(words[0].value))
+	if first != "sh" && first != "bash" {
+		return "", false
+	}
+	return extractShellDashCScript(wordValues(words[1:]))
 }
 
 type shellScanState struct {
@@ -313,10 +338,8 @@ func commandBaseName(value string) string {
 }
 
 func hasWriteRedirect(words []shellWord) bool {
-	for _, word := range words {
-		if word.hasUnquotedGT {
-			return true
-		}
+	if hasNonNullFileRedirect(words) {
+		return true
 	}
 	commandWords := stripLeadingEnvWords(words)
 	if len(commandWords) > 0 {

@@ -168,11 +168,15 @@ func commandPreview(raw json.RawMessage) string {
 	}
 	var payload struct {
 		Command json.RawMessage `json:"command"`
+		Cmd     json.RawMessage `json:"cmd"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return ""
 	}
-	return commandText(payload.Command)
+	if text := commandText(payload.Command); text != "" {
+		return text
+	}
+	return commandText(payload.Cmd)
 }
 
 func commandText(raw json.RawMessage) string {
@@ -185,9 +189,37 @@ func commandText(raw json.RawMessage) string {
 	}
 	var parts []string
 	if err := json.Unmarshal(raw, &parts); err == nil {
+		if script, ok := extractWrappedShellScript(parts); ok {
+			return strings.TrimSpace(script)
+		}
 		return strings.TrimSpace(strings.Join(parts, " "))
 	}
 	return ""
+}
+
+func extractWrappedShellScript(parts []string) (string, bool) {
+	if len(parts) < 3 {
+		return "", false
+	}
+	bin := strings.TrimSpace(parts[0])
+	if idx := strings.LastIndexAny(bin, "/\\"); idx >= 0 && idx+1 < len(bin) {
+		bin = bin[idx+1:]
+	}
+	switch strings.ToLower(bin) {
+	case "sh", "bash":
+	default:
+		return "", false
+	}
+	for i := 1; i < len(parts)-1; i++ {
+		arg := parts[i]
+		if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") {
+			return "", false
+		}
+		if strings.ContainsRune(arg[1:], 'c') {
+			return parts[i+1], true
+		}
+	}
+	return "", false
 }
 
 func exitCodeFromToolResponse(raw json.RawMessage) (int32, bool) {

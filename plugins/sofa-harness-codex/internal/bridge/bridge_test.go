@@ -450,8 +450,8 @@ func TestCodexHookBridge_PostToolUseAdditionalContextAndCleanPreToolAllow(t *tes
 	if preReq.Category != serverproto.ToolCategoryExec {
 		t.Fatalf("pre category = %q, want %q", preReq.Category, serverproto.ToolCategoryExec)
 	}
-	if preReq.CommandPreview != "sh -c go test ./..." {
-		t.Fatalf("pre command preview = %q, want %q", preReq.CommandPreview, "sh -c go test ./...")
+	if preReq.CommandPreview != "go test ./..." {
+		t.Fatalf("pre command preview = %q, want %q", preReq.CommandPreview, "go test ./...")
 	}
 	postReq := (*recorded)[1]
 	if postReq.Category != serverproto.ToolCategoryExec || postReq.CommandPreview != "go test ./..." {
@@ -538,5 +538,47 @@ func TestRunDispatchesBridgeModes(t *testing.T) {
 	}
 	if err := Run(Invocation{Mode: ModeHook, Socket: "/nonexistent"}); err == nil {
 		t.Fatal("expected the hook bridge to fail closed on malformed stdin")
+	}
+}
+
+func TestCommandPreviewExtractsCmdAndWrappedBashScript(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "command string",
+			raw:  `{"command":"go test ./..."}`,
+			want: "go test ./...",
+		},
+		{
+			name: "cmd string",
+			raw:  `{"cmd":"apply_patch <<'EOF'\n*** Begin Patch\n*** End Patch\nEOF"}`,
+			want: "apply_patch <<'EOF'\n*** Begin Patch\n*** End Patch\nEOF",
+		},
+		{
+			name: "wrapped bash -lc array preserves multiline script verbatim",
+			raw:  `{"command":["/bin/bash","-lc","apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: a.go\n*** End Patch\nEOF"]}`,
+			want: "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: a.go\n*** End Patch\nEOF",
+		},
+		{
+			name: "wrapped sh -c in cmd array",
+			raw:  `{"cmd":["sh","-c","grep foo bar 2>/dev/null"]}`,
+			want: "grep foo bar 2>/dev/null",
+		},
+		{
+			name: "non-shell array joins tokens",
+			raw:  `{"command":["go","test","./..."]}`,
+			want: "go test ./...",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := commandPreview(json.RawMessage(tc.raw)); got != tc.want {
+				t.Fatalf("commandPreview(%s) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
 	}
 }
