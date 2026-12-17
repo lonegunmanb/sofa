@@ -661,3 +661,363 @@ func admitAndSettle(
 	}
 	bucket.Settle(true, digest, preview, false)
 }
+func TestCommandBaseName_WindowsSeparatorsAndExe(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "unix path", raw: "/usr/bin/env", want: "env"},
+		{name: "windows backslash", raw: `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, want: "powershell"},
+		{name: "windows mixed separators", raw: `C:/Tools\bin/PWSH.EXE`, want: "PWSH"},
+		{name: "bare exe upper", raw: "GIT.EXE", want: "GIT"},
+		{name: "non exe suffix", raw: `C:\tools\foo.exe.bak`, want: "foo.exe.bak"},
+		{name: "trim spaces", raw: "  pwsh.exe  ", want: "pwsh"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := commandBaseName(tc.raw); got != tc.want {
+				t.Fatalf("commandBaseName(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNullSinkTargets(t *testing.T) {
+	nullTargets := []string{"", "/dev/null", "$null", "$NULL", "$Null", "nul", "NUL", "NuL", "&1", "&2", "&-"}
+	for _, target := range nullTargets {
+		if !isNullOrFDRedirectTarget(target) {
+			t.Fatalf("isNullOrFDRedirectTarget(%q) = false, want true", target)
+		}
+	}
+	nonNullTargets := []string{"out.txt", "null-file", "/dev/NULL", "&x", "&", "nul.txt", "$null.log"}
+	for _, target := range nonNullTargets {
+		if isNullOrFDRedirectTarget(target) {
+			t.Fatalf("isNullOrFDRedirectTarget(%q) = true, want false", target)
+		}
+	}
+	checkTee := func(args []string, want bool) {
+		t.Helper()
+		if got := hasNonNullTeeTarget(args); got != want {
+			t.Fatalf("hasNonNullTeeTarget(%v) = %v, want %v", args, got, want)
+		}
+	}
+	checkTee([]string{"/dev/null"}, false)
+	checkTee([]string{"$null"}, false)
+	checkTee([]string{"$NULL"}, false)
+	checkTee([]string{"nul"}, false)
+	checkTee([]string{"NUL"}, false)
+	checkTee([]string{"-a", "$null", "nul"}, false)
+	checkTee([]string{"out.txt"}, true)
+	checkTee([]string{"-a", "out.txt"}, true)
+	checkTee([]string{"/dev/null", "out.txt"}, true)
+}
+
+func TestExtractShellDashCScript(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want string
+		ok   bool
+	}{
+		{name: "bash -c", args: []string{"-c", "go test ./..."}, want: "go test ./...", ok: true},
+		{name: "bash combined -lc", args: []string{"-lc", "rg foo ."}, want: "rg foo .", ok: true},
+		{name: "bash skip login options", args: []string{"--login", "--noprofile", "--norc", "-c", "go test ./..."}, want: "go test ./...", ok: true},
+		{name: "bash skip -o value", args: []string{"-o", "pipefail", "-c", "go test ./..."}, want: "go test ./...", ok: true},
+		{name: "bash all options", args: []string{"--login", "-o", "pipefail", "--noprofile", "--norc", "-lc", "rg foo ."}, want: "rg foo .", ok: true},
+		{name: "powershell -Command", args: []string{"-Command", "Set-Content a.txt hi"}, want: "Set-Content a.txt hi", ok: true},
+		{name: "powershell -command lower", args: []string{"-command", "Get-Content foo.go 2>$null"}, want: "Get-Content foo.go 2>$null", ok: true},
+		{name: "powershell -c", args: []string{"-c", "Get-Content foo.go"}, want: "Get-Content foo.go", ok: true},
+		{name: "powershell -C", args: []string{"-C", "Get-Content foo.go"}, want: "Get-Content foo.go", ok: true},
+		{name: "powershell skip no profile flag", args: []string{"-NoProfile", "-Command", "Get-Content foo.go"}, want: "Get-Content foo.go", ok: true},
+		{name: "cmd /c", args: []string{"/c", "dir"}, want: "dir", ok: true},
+		{name: "cmd /C", args: []string{"/C", "type foo.go 2>nul"}, want: "type foo.go 2>nul", ok: true},
+		{name: "cmd leading switches", args: []string{"/d", "/s", "/c", "type foo.go"}, want: "type foo.go", ok: true},
+		{name: "missing script", args: []string{"-o", "pipefail"}, ok: false},
+		{name: "script path blocks -c", args: []string{"script.sh", "-c", "go test ./..."}, ok: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := extractShellDashCScript(tc.args)
+			if ok != tc.ok || got != tc.want {
+				t.Fatalf("extractShellDashCScript(%v) = (%q, %v), want (%q, %v)", tc.args, got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+func TestStripLeadingEnvWords(t *testing.T) {
+	tests := []struct {
+		name  string
+		words []string
+		want  []string
+	}{
+		{name: "env assignment then command", words: []string{"env", "FOO=1", "go", "test", "./..."}, want: []string{"go", "test", "./..."}},
+		{name: "usr bin env multiple assignments", words: []string{"/usr/bin/env", "FOO=1", "BAR=2", "rg", "foo", "."}, want: []string{"rg", "foo", "."}},
+		{name: "timeout then command", words: []string{"timeout", "60s", "go", "test", "./..."}, want: []string{"go", "test", "./..."}},
+		{name: "assignment timeout env assignment", words: []string{"FOO=1", "timeout", "60s", "env", "BAR=2", "go", "test", "./..."}, want: []string{"go", "test", "./..."}},
+		{name: "env timeout read", words: []string{"env", "CGO_ENABLED=0", "timeout", "30s", "rg", "foo", "."}, want: []string{"rg", "foo", "."}},
+		{name: "timeout without duration unchanged", words: []string{"timeout"}, want: []string{"timeout"}},
+		{name: "env only", words: []string{"env"}, want: nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			words := make([]shellWord, len(tc.words))
+			for i, value := range tc.words {
+				words[i] = shellWord{value: value, raw: value}
+			}
+			got := wordValues(stripLeadingEnvWords(words))
+			if len(got) != len(tc.want) {
+				t.Fatalf("stripLeadingEnvWords(%v) = %v, want %v", tc.words, got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("stripLeadingEnvWords(%v) = %v, want %v", tc.words, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestClassifyShellCommand_WindowsPowerShellAndNullSinks(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want ShellCommandClass
+	}{
+		{name: "rg null redirect", raw: "rg foo 2>$null", want: ShellCommandPureRead},
+		{name: "rg uppercase null redirect", raw: "rg foo 2>$NULL", want: ShellCommandPureRead},
+		{name: "rg nul redirect", raw: "rg foo 2>nul", want: ShellCommandPureRead},
+		{name: "rg NUL redirect", raw: "rg foo 2>NUL", want: ShellCommandPureRead},
+		{name: "go test null redirect", raw: "go test ./... 2>$null", want: ShellCommandVerifier},
+		{name: "go test nul redirect", raw: "go test ./... 2>nul", want: ShellCommandVerifier},
+		{name: "get-content null redirect", raw: "Get-Content foo.go 2>$null", want: ShellCommandPureRead},
+		{name: "get-content nul redirect", raw: "Get-Content foo.go 2>NUL", want: ShellCommandPureRead},
+		{name: "powershell get-content null redirect", raw: `powershell -Command "Get-Content foo.go 2>$null"`, want: ShellCommandPureRead},
+		{name: "powershell.exe get-content null redirect", raw: `powershell.exe -Command "Get-Content foo.go 2>$null"`, want: ShellCommandPureRead},
+		{name: "pwsh -c get-content", raw: `pwsh -c "Get-Content foo.go 2>$null"`, want: ShellCommandPureRead},
+		{name: "pwsh -COMMAND verifier", raw: `pwsh -COMMAND "go test ./... 2>$null"`, want: ShellCommandVerifier},
+		{name: "cmd /c verifier", raw: `cmd /c "go test ./... 2>nul"`, want: ShellCommandVerifier},
+		{name: "cmd.exe /C read", raw: `cmd.exe /C "type foo.go 2>NUL"`, want: ShellCommandPureRead},
+		{name: "powershell set-content unknown", raw: `powershell -Command "Set-Content a.txt hi"`, want: ShellCommandUnknown},
+		{name: "tee null remains conservative unknown", raw: "cat a | tee $null", want: ShellCommandUnknown},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyShellCommand(tc.raw); got != tc.want {
+				t.Fatalf("ClassifyShellCommand(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClassifyShellCommand_PowerShellCmdlets(t *testing.T) {
+	reads := []string{
+		"Get-Content foo.go", "gc foo.go", "type foo.go", "Get-ChildItem .", "gci .",
+		"Select-String foo *.go", "sls foo *.go", "Get-Item foo.go", "gi foo.go",
+		"Test-Path foo.go", "Get-Location", "gl",
+	}
+	for _, raw := range reads {
+		if got := ClassifyShellCommand(raw); got != ShellCommandPureRead {
+			t.Fatalf("ClassifyShellCommand(%q) = %v, want PureRead", raw, got)
+		}
+	}
+	writes := []string{
+		"Set-Content a.txt hi", "sc a.txt hi", "Add-Content a.txt hi", "ac a.txt hi",
+		"Out-File a.txt", "New-Item a.txt", "ni a.txt", "Copy-Item a b", "Move-Item a b",
+		"Remove-Item a", "ri a", "del a", "Clear-Content a", "Rename-Item a b",
+	}
+	for _, raw := range writes {
+		if got := ClassifyShellCommand(raw); got == ShellCommandPureRead || got == ShellCommandVerifier {
+			t.Fatalf("ClassifyShellCommand(%q) = %v, want Unknown", raw, got)
+		}
+		if !isExplicitShellWrite(raw) {
+			t.Fatalf("isExplicitShellWrite(%q) = false, want true", raw)
+		}
+	}
+}
+
+func TestClassifyShellCommand_ShellUnwrappingAndPrefixes(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want ShellCommandClass
+	}{
+		{name: "bash o pipefail verifier", raw: `bash -o pipefail -c "go test ./..."`, want: ShellCommandVerifier},
+		{name: "bash login noprofile norc", raw: `bash --login --noprofile --norc -c "go test ./..."`, want: ShellCommandVerifier},
+		{name: "bash lc null read", raw: `bash -lc "rg foo . 2>$null"`, want: ShellCommandPureRead},
+		{name: "sh login verifier", raw: `sh --login -c "go test ./..."`, want: ShellCommandVerifier},
+		{name: "pwsh noninteractive command", raw: `pwsh -NonInteractive -Command "go test ./..."`, want: ShellCommandVerifier},
+		{name: "powershell set-content unknown", raw: `powershell -Command "Set-Content a.txt hi"`, want: ShellCommandUnknown},
+		{name: "powershell get-content read", raw: `powershell -Command "Get-Content foo.go 2>$null"`, want: ShellCommandPureRead},
+		{name: "cmd delete unknown", raw: `cmd /c "del a.txt"`, want: ShellCommandUnknown},
+		{name: "env go test", raw: "env FOO=1 go test ./...", want: ShellCommandVerifier},
+		{name: "usr bin env go test", raw: "/usr/bin/env FOO=1 BAR=2 go test ./...", want: ShellCommandVerifier},
+		{name: "timeout go test", raw: "timeout 60s go test ./...", want: ShellCommandVerifier},
+		{name: "env cgo timeout go test", raw: "env CGO_ENABLED=0 timeout 60s go test ./...", want: ShellCommandVerifier},
+		{name: "timeout rg", raw: "timeout 30s rg foo .", want: ShellCommandPureRead},
+		{name: "env wrapped powershell read", raw: `env FOO=1 powershell -Command "Get-Content foo.go 2>$null"`, want: ShellCommandPureRead},
+		{name: "timeout wrapped powershell read", raw: `timeout 30s pwsh -c "Get-Content foo.go 2>$null"`, want: ShellCommandPureRead},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyShellCommand(tc.raw); got != tc.want {
+				t.Fatalf("ClassifyShellCommand(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClassifyShellCommand_VerifierForms(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want ShellCommandClass
+	}{
+		{name: "uv run directory pytest", raw: "uv run --directory plugins/demo pytest -q", want: ShellCommandVerifier},
+		{name: "uv run project frozen no-sync pytest", raw: "uv run --project . --frozen --no-sync pytest", want: ShellCommandVerifier},
+		{name: "uv run python -m pytest", raw: "uv run python -m pytest", want: ShellCommandVerifier},
+		{name: "uv run python3 flags -m pytest", raw: "uv run --directory sub python3 -B -u -I -m pytest", want: ShellCommandVerifier},
+		{name: "python flags -m pytest", raw: "python -B -u -I -m pytest", want: ShellCommandVerifier},
+		{name: "python3 flags -m pytest", raw: "python3 -I -u -B -m pytest", want: ShellCommandVerifier},
+		{name: "python -B -c not verifier", raw: `python -B -c "print(1)"`, want: ShellCommandUnknown},
+		{name: "go -C test", raw: "go -C dir test ./...", want: ShellCommandVerifier},
+		{name: "go -C vet", raw: "go -C dir vet ./...", want: ShellCommandVerifier},
+		{name: "go -C run tags", raw: "go -C dir run -tags formal ./scripts/check-go-quality.go", want: ShellCommandVerifier},
+		{name: "go run tags", raw: "go run -tags formal ./scripts/check-go-quality.go", want: ShellCommandVerifier},
+		{name: "go run exec C", raw: "go run -exec runner -C dir ./cmd/hookspurity ./nib/...", want: ShellCommandVerifier},
+		{name: "go run tags equals", raw: "go run -tags=formal ./cmd/nibboundary ./nib/...", want: ShellCommandVerifier},
+		{name: "go run non-verifier target", raw: "go run -tags formal ./internal/foo", want: ShellCommandUnknown},
+		{name: "npm run test", raw: "npm run test", want: ShellCommandVerifier},
+		{name: "npm run lint", raw: "npm run lint", want: ShellCommandVerifier},
+		{name: "npm run typecheck", raw: "npm run typecheck", want: ShellCommandVerifier},
+		{name: "npm run check", raw: "npm run check", want: ShellCommandVerifier},
+		{name: "pnpm run test", raw: "pnpm run test", want: ShellCommandVerifier},
+		{name: "pnpm run lint", raw: "pnpm run lint", want: ShellCommandVerifier},
+		{name: "pnpm run typecheck", raw: "pnpm run typecheck", want: ShellCommandVerifier},
+		{name: "pnpm run check", raw: "pnpm run check", want: ShellCommandVerifier},
+		{name: "pnpm -C web test", raw: "pnpm -C web test", want: ShellCommandVerifier},
+		{name: "npm run build unknown", raw: "npm run build", want: ShellCommandUnknown},
+		{name: "npx vue-tsc noEmit", raw: "npx vue-tsc --noEmit", want: ShellCommandVerifier},
+		{name: "npx vue-tsc no flag unknown", raw: "npx vue-tsc", want: ShellCommandUnknown},
+		{name: "cargo clippy", raw: "cargo clippy -- -D warnings", want: ShellCommandVerifier},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyShellCommand(tc.raw); got != tc.want {
+				t.Fatalf("ClassifyShellCommand(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClassifyShellCommand_AwkRedirection(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want ShellCommandClass
+	}{
+		{name: "awk comparison if", raw: `awk '{if ($1 > 10) print}'`, want: ShellCommandPureRead},
+		{name: "awk comparison if print field", raw: `awk '{if ($1 > 10) print $2}' data.txt`, want: ShellCommandPureRead},
+		{name: "awk comparison in parenthesized print", raw: `awk '{print ($1 > 10 ? $1 : 0)}' data.txt`, want: ShellCommandPureRead},
+		{name: "awk comparison string", raw: `awk '{print "a > b"}' data.txt`, want: ShellCommandPureRead},
+		{name: "awk stderr devnull", raw: `awk '{print $1}' data.txt 2>/dev/null`, want: ShellCommandPureRead},
+		{name: "awk stderr null", raw: `awk '{print $1}' data.txt 2>$null`, want: ShellCommandPureRead},
+		{name: "awk print redirect file", raw: `awk '{print $1 > "out.txt"}' data.txt`, want: ShellCommandUnknown},
+		{name: "awk printf redirect file", raw: `awk '{printf "%s", $1 > "out.txt"}' data.txt`, want: ShellCommandUnknown},
+		{name: "awk append redirect file", raw: `awk '{print $1 >> "out.txt"}' data.txt`, want: ShellCommandUnknown},
+		{name: "awk system call", raw: `awk '{system("rm x")}'`, want: ShellCommandUnknown},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyShellCommand(tc.raw); got != tc.want {
+				t.Fatalf("ClassifyShellCommand(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsExplicitShellWrite_NullSinksAndShellWrappers(t *testing.T) {
+	writes := []string{
+		`powershell -Command "Set-Content a.txt hi"`,
+		`powershell.exe -Command "New-Item a.txt"`,
+		`pwsh -c "Remove-Item a.txt"`,
+		`pwsh -NoProfile -Command "Add-Content a.txt hi"`,
+		`cmd /c "del a.txt"`,
+		`cmd.exe /C "Set-Content a.txt hi"`,
+		`cmd /c "echo hi > a.txt"`,
+		`bash -o pipefail -c "echo hi > a.txt"`,
+		`env FOO=1 powershell -Command "Set-Content a.txt hi"`,
+		`timeout 30s pwsh -c "Out-File a.txt"`,
+		"cat a | tee out.txt",
+		"rg foo 2>out.txt",
+	}
+	for _, raw := range writes {
+		if !isExplicitShellWrite(raw) {
+			t.Fatalf("isExplicitShellWrite(%q) = false, want true", raw)
+		}
+	}
+	nonWrites := []string{
+		"rg foo 2>$null",
+		"rg foo 2>nul",
+		"rg foo 2>NUL",
+		"go test ./... 2>$null",
+		"cat a | tee $null",
+		"cat a | tee nul",
+		"Get-Content foo.go 2>$null",
+		`powershell -Command "Get-Content foo.go 2>$null"`,
+		`pwsh -c "Get-Content foo.go 2>NUL"`,
+		`cmd /c "type foo.go 2>nul"`,
+		`bash -lc "rg foo . 2>$null"`,
+		"env FOO=1 go test ./...",
+		"timeout 30s go test ./...",
+	}
+	for _, raw := range nonWrites {
+		if isExplicitShellWrite(raw) {
+			t.Fatalf("isExplicitShellWrite(%q) = true, want false", raw)
+		}
+	}
+}
+
+func TestCappedReadOnlyBucket_NullSinkReadsAndWrappedWrites(t *testing.T) {
+	bucket := NewCappedReadOnlyBucket(DefaultReadOnlyCallCap, "worker", "")
+	bucket.SeedInitialDigest("snap-1")
+	drainReadOnlyTokens(t, bucket, "snap-1")
+
+	for _, cmd := range []string{
+		"rg foo 2>$null",
+		"Get-Content foo.go 2>$null",
+		`powershell -Command "Get-Content foo.go 2>$null"`,
+	} {
+		allow, deny, consumed := bucket.Admit(runtime.ToolCategoryExec, "shell", cmd)
+		if allow || !strings.Contains(deny, "BLOCKED") || consumed {
+			t.Fatalf("null-sink pure read %q must fast-block: allow=%v deny=%q consumed=%v", cmd, allow, deny, consumed)
+		}
+		if got := bucket.ProbationUsed(); got != 0 {
+			t.Fatalf("null-sink pure read %q must not spend probation, got %d", cmd, got)
+		}
+	}
+
+	verifier := "go test ./... 2>$null"
+	allow, deny, _ := bucket.Admit(runtime.ToolCategoryExec, "shell", verifier)
+	if !allow || deny != "" {
+		t.Fatalf("null-sink verifier must be admitted: allow=%v deny=%q", allow, deny)
+	}
+	bucket.Settle(true, "snap-1", verifier, false)
+	if got := bucket.Tokens(); got != DefaultVerifierRefillTokens {
+		t.Fatalf("null-sink verifier must refill to %d tokens, got %d", DefaultVerifierRefillTokens, got)
+	}
+
+	for bucket.Tokens() > 0 {
+		admitAndSettle(t, bucket, runtime.ToolCategoryExec, "shell", "snap-1", "rg foo .")
+	}
+	for _, cmd := range []string{
+		`powershell -Command "Set-Content a.txt hi"`,
+		`cmd /c "del a.txt"`,
+	} {
+		allow, deny, consumed := bucket.Admit(runtime.ToolCategoryExec, "shell", cmd)
+		if !allow || deny != "" || consumed {
+			t.Fatalf("wrapped explicit write %q must bypass probation lock: allow=%v deny=%q consumed=%v", cmd, allow, deny, consumed)
+		}
+	}
+}

@@ -43,11 +43,17 @@ var pureReadCommands = map[string]struct{}{
 	"wc": {}, "ls": {}, "dir": {}, "tree": {}, "pwd": {}, "which": {},
 	"whereis": {}, "stat": {}, "file": {}, "rg": {}, "grep": {}, "egrep": {},
 	"fgrep": {}, "find": {}, "fd": {}, "jq": {},
+	"get-content": {}, "gc": {}, "type": {}, "get-childitem": {}, "gci": {},
+	"select-string": {}, "sls": {}, "get-item": {}, "gi": {},
+	"test-path": {}, "get-location": {}, "gl": {},
 }
 
 var explicitWriteCommands = map[string]struct{}{
 	"apply_patch": {}, "patch": {}, "mkdir": {}, "touch": {}, "mv": {},
 	"cp": {}, "rm": {}, "ln": {}, "chmod": {}, "truncate": {}, "install": {},
+	"set-content": {}, "sc": {}, "add-content": {}, "ac": {}, "out-file": {},
+	"new-item": {}, "ni": {}, "copy-item": {}, "move-item": {},
+	"remove-item": {}, "ri": {}, "del": {}, "clear-content": {}, "rename-item": {},
 }
 
 var versionControlReadSubcommands = map[string]struct{}{
@@ -125,10 +131,19 @@ func unwrapShellDashC(words []shellWord, depth int) (string, bool) {
 		return "", false
 	}
 	first := strings.ToLower(commandBaseName(words[0].value))
-	if first != "sh" && first != "bash" {
+	if !isUnwrappableShell(first) {
 		return "", false
 	}
 	return extractShellDashCScript(wordValues(words[1:]))
+}
+
+func isUnwrappableShell(command string) bool {
+	switch command {
+	case "sh", "bash", "powershell", "pwsh", "cmd":
+		return true
+	default:
+		return false
+	}
 }
 
 type shellScanState struct {
@@ -293,11 +308,25 @@ func wordValues(words []shellWord) []string {
 }
 
 func stripLeadingEnvWords(words []shellWord) []shellWord {
-	index := 0
-	for index < len(words) && isEnvAssignment(words[index].value) {
-		index++
+	for len(words) > 0 {
+		first := words[0].value
+		if isEnvAssignment(first) {
+			words = words[1:]
+			continue
+		}
+		switch strings.ToLower(commandBaseName(first)) {
+		case "env":
+			words = words[1:]
+		case "timeout":
+			if len(words) < 2 {
+				return words
+			}
+			words = words[2:]
+		default:
+			return words
+		}
 	}
-	return words[index:]
+	return words
 }
 
 func stripLeadingEnvAndCdWords(words []shellWord) ([]shellWord, bool) {
@@ -331,8 +360,12 @@ func isEnvAssignment(word string) bool {
 
 func commandBaseName(value string) string {
 	value = strings.TrimSpace(value)
-	if index := strings.LastIndex(value, "/"); index >= 0 && index+1 < len(value) {
-		return value[index+1:]
+	if index := strings.LastIndexAny(value, "/\\"); index >= 0 && index+1 < len(value) {
+		value = value[index+1:]
+	}
+	const exeSuffix = ".exe"
+	if len(value) >= len(exeSuffix) && strings.EqualFold(value[len(value)-len(exeSuffix):], exeSuffix) {
+		value = value[:len(value)-len(exeSuffix)]
 	}
 	return value
 }
@@ -411,7 +444,7 @@ func isExplicitWriteCommandWords(words []shellWord, depth int) bool {
 	if strings.HasPrefix(first+" ", versionControlCommandPrefix) {
 		return isVersionControlWriteWords(words[1:])
 	}
-	if depth == 0 && (first == "sh" || first == "bash") {
+	if depth == 0 && isUnwrappableShell(first) {
 		if script, ok := extractShellDashCScript(args); ok {
 			return isExplicitShellWriteDepth(script, depth+1)
 		}
@@ -444,7 +477,7 @@ func hasNonNullFileRedirect(words []shellWord) bool {
 }
 
 func isNullOrFDRedirectTarget(target string) bool {
-	if target == "" || target == "/dev/null" {
+	if target == "" || target == "/dev/null" || isWindowsNullDevice(target) {
 		return true
 	}
 	if !strings.HasPrefix(target, "&") {
@@ -465,12 +498,16 @@ func isNullOrFDRedirectTarget(target string) bool {
 	return true
 }
 
+func isWindowsNullDevice(target string) bool {
+	return strings.EqualFold(target, "$null") || strings.EqualFold(target, "nul")
+}
+
 func hasNonNullTeeTarget(args []string) bool {
 	for _, arg := range args {
 		if arg == "" || strings.HasPrefix(arg, "-") {
 			continue
 		}
-		if arg != "/dev/null" {
+		if arg != "/dev/null" && !isWindowsNullDevice(arg) {
 			return true
 		}
 	}
@@ -498,16 +535,45 @@ func isVersionControlWriteWords(args []shellWord) bool {
 }
 
 func extractShellDashCScript(args []string) (string, bool) {
-	for i := 0; i < len(args)-1; i++ {
-		arg := args[i]
+	for index := 0; index < len(args)-1; index++ {
+		arg := args[index]
+		lower := strings.ToLower(arg)
+		switch lower {
+		case "--login", "--noprofile", "--norc":
+			continue
+		case "-o":
+			index++
+			continue
+		case "-command", "-c", "/c":
+			return args[index+1], true
+		}
+		if isCmdSwitch(arg) {
+			continue
+		}
 		if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") {
 			return "", false
 		}
-		if strings.ContainsRune(arg[1:], 'c') {
-			return args[i+1], true
+		if isPosixShortFlag(arg) && strings.ContainsRune(lower[1:], 'c') {
+			return args[index+1], true
 		}
 	}
 	return "", false
+}
+
+func isCmdSwitch(arg string) bool {
+	return len(arg) >= 2 && arg[0] == '/' && !strings.ContainsRune(arg[1:], '/')
+}
+
+func isPosixShortFlag(arg string) bool {
+	if len(arg) < 2 || arg[0] != '-' {
+		return false
+	}
+	for _, r := range arg[1:] {
+		if r < 'a' || r > 'z' {
+			return false
+		}
+	}
+	return true
 }
 
 func hasWriteCommandFlag(command string, args []string) bool {
@@ -571,11 +637,119 @@ func isPureReadWords(words []shellWord) bool {
 
 func isPureReadAwk(words []shellWord) bool {
 	for _, word := range words[1:] {
-		if strings.Contains(word.value, "system(") || strings.ContainsRune(word.value, '>') {
+		if word.hasUnquotedGT {
+			continue
+		}
+		if strings.Contains(word.value, "system(") || hasAwkFileOutput(word.value) {
 			return false
 		}
 	}
 	return true
+}
+
+type awkOutputState struct {
+	quote   rune
+	escaped bool
+	depth   int
+	inPrint bool
+}
+
+func hasAwkFileOutput(program string) bool {
+	runes := []rune(program)
+	state := awkOutputState{}
+	for index := 0; index < len(runes); {
+		if state.quote != 0 {
+			state.quote, state.escaped = consumeAwkQuoted(runes[index], state.quote, state.escaped)
+			index++
+			continue
+		}
+		next, output := state.consumeUnquoted(runes, index)
+		if output {
+			return true
+		}
+		index = next
+	}
+	return false
+}
+
+func consumeAwkQuoted(r rune, quote rune, escaped bool) (rune, bool) {
+	if escaped {
+		return quote, false
+	}
+	if r == '\\' {
+		return quote, true
+	}
+	if r == quote {
+		return 0, false
+	}
+	return quote, false
+}
+
+func (s *awkOutputState) consumeUnquoted(runes []rune, index int) (int, bool) {
+	r := runes[index]
+	switch {
+	case r == '"':
+		s.quote = r
+	case r == '#':
+		return skipAwkComment(runes, index+1), false
+	case r == '(':
+		if s.inPrint {
+			s.depth++
+		}
+	case r == ')':
+		if s.inPrint && s.depth > 0 {
+			s.depth--
+		}
+	case r == '>':
+		if s.isRedirect(runes, index) {
+			return index, true
+		}
+	case r == ';' || r == '\n' || r == '{' || r == '}':
+		s.inPrint = false
+		s.depth = 0
+	case isAwkIdentStart(r):
+		return s.consumeIdentifier(runes, index), false
+	}
+	return index + 1, false
+}
+
+func (s *awkOutputState) isRedirect(runes []rune, index int) bool {
+	if index+1 < len(runes) && runes[index+1] == '>' {
+		return true
+	}
+	return s.inPrint && s.depth == 0
+}
+
+func (s *awkOutputState) consumeIdentifier(runes []rune, index int) int {
+	end := awkIdentEnd(runes, index)
+	if ident := string(runes[index:end]); ident == "print" || ident == "printf" {
+		s.inPrint = true
+		s.depth = 0
+	}
+	return end
+}
+
+func skipAwkComment(runes []rune, index int) int {
+	for index < len(runes) && runes[index] != '\n' {
+		index++
+	}
+	return index
+}
+
+func isAwkIdentStart(r rune) bool {
+	return r == '_' || unicode.IsLetter(r)
+}
+
+func isAwkIdentPart(r rune) bool {
+	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func awkIdentEnd(runes []rune, start int) int {
+	end := start + 1
+	for end < len(runes) && isAwkIdentPart(runes[end]) {
+		end++
+	}
+	return end
 }
 
 func isPureReadGoplsSubcommand(subcommand string) bool {
@@ -638,15 +812,15 @@ func isVerifierInvocation(words []shellWord) bool {
 	case "go":
 		return isGoVerifierInvocation(args)
 	case "cargo":
-		return hasFirstArg(args, "test", "check")
+		return hasFirstArg(args, "test", "check", "clippy")
 	case "npm", "pnpm":
-		return hasFirstArg(args, "test")
+		return isNodePackageVerifierInvocation(args)
 	case "tsc":
 		return hasAnyFlagFold(args, "--noEmit")
 	case "uv":
-		return hasFirstArgs(args, "run", "pytest")
+		return isUVVerifierInvocation(args)
 	case "python", "python3":
-		return hasFirstArgs(args, "-m", "pytest")
+		return isPythonVerifierArgs(args)
 	case "npx":
 		return isNpxVerifierInvocation(args)
 	default:
@@ -655,27 +829,120 @@ func isVerifierInvocation(words []shellWord) bool {
 }
 
 func isGoVerifierInvocation(args []string) bool {
-	if len(args) == 0 {
+	index := 0
+	for index+1 < len(args) && args[index] == "-C" {
+		index += 2
+	}
+	if index >= len(args) {
 		return false
 	}
-	switch args[0] {
+	switch args[index] {
 	case "test", "vet", "build":
 		return true
 	case "run":
-		return isGoRunVerifierTarget(args[1:])
+		return isGoRunVerifierTarget(args[index+1:])
 	default:
 		return false
 	}
 }
 
 func isGoRunVerifierTarget(args []string) bool {
-	for _, arg := range args {
+	for index := 0; index < len(args); index++ {
+		arg := args[index]
+		if arg == "-tags" || arg == "-exec" || arg == "-C" {
+			index++
+			continue
+		}
 		if strings.HasPrefix(arg, "-") {
 			continue
 		}
 		return containsVerifierToolName(strings.ToLower(commandBaseName(arg)))
 	}
 	return false
+}
+
+func isNodePackageVerifierInvocation(args []string) bool {
+	for len(args) >= 2 && (args[0] == "-C" || args[0] == "--dir" || args[0] == "--prefix") {
+		args = args[2:]
+	}
+	if len(args) == 0 {
+		return false
+	}
+	switch strings.ToLower(args[0]) {
+	case "test":
+		return true
+	case "run":
+		return len(args) >= 2 && isNodeVerifierScript(args[1])
+	default:
+		return false
+	}
+}
+
+func isNodeVerifierScript(script string) bool {
+	switch strings.ToLower(script) {
+	case "test", "lint", "typecheck", "check":
+		return true
+	default:
+		return false
+	}
+}
+
+func isUVVerifierInvocation(args []string) bool {
+	target := uvRunTarget(args)
+	if len(target) == 0 {
+		return false
+	}
+	switch command := strings.ToLower(commandBaseName(target[0])); command {
+	case "pytest":
+		return true
+	case "python", "python3":
+		return isPythonVerifierArgs(target[1:])
+	default:
+		return false
+	}
+}
+
+func uvRunTarget(args []string) []string {
+	if len(args) == 0 || !strings.EqualFold(args[0], "run") {
+		return nil
+	}
+	index := 1
+	for index < len(args) {
+		arg := args[index]
+		switch {
+		case arg == "--frozen" || arg == "--no-sync":
+			index++
+		case arg == "--directory" || arg == "--project":
+			index += 2
+		case strings.HasPrefix(arg, "--directory=") || strings.HasPrefix(arg, "--project="):
+			index++
+		default:
+			return args[index:]
+		}
+	}
+	return nil
+}
+
+func isPythonVerifierArgs(args []string) bool {
+	index := 0
+	for index < len(args) && isPythonShortFlag(args[index]) {
+		index++
+	}
+	return index+1 < len(args) &&
+		strings.EqualFold(args[index], "-m") &&
+		strings.EqualFold(commandBaseName(args[index+1]), "pytest")
+}
+
+func isPythonShortFlag(arg string) bool {
+	if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
+		return false
+	}
+	for _, r := range arg[1:] {
+		if r != 'B' && r != 'u' && r != 'I' {
+			return false
+		}
+	}
+	return true
 }
 
 func isNpxVerifierInvocation(args []string) bool {
@@ -686,7 +953,7 @@ func isNpxVerifierInvocation(args []string) bool {
 	switch command {
 	case "vitest":
 		return true
-	case "tsc":
+	case "tsc", "vue-tsc":
 		return hasAnyFlagFold(args[1:], "--noEmit")
 	default:
 		return containsVerifierToolName(command)
@@ -713,12 +980,6 @@ func hasFirstArg(args []string, wanted ...string) bool {
 		}
 	}
 	return false
-}
-
-func hasFirstArgs(args []string, first, second string) bool {
-	return len(args) >= 2 &&
-		strings.EqualFold(args[0], first) &&
-		strings.EqualFold(args[1], second)
 }
 
 func hasAnyFlagFold(args []string, flag string) bool {
