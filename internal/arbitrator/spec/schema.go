@@ -71,6 +71,7 @@ func (e ExpertConfig) Clone() ExpertConfig {
 // DuoReviewConfig is the planned configuration of a `duo_review` arbitrator.
 type DuoReviewConfig struct {
 	TriggerAfterRound             int
+	MaxArbitrations               int
 	FreshQCAfterArbitration       bool
 	RequireHumanConfirmOnOverride bool
 	Expert1                       ExpertConfig
@@ -81,6 +82,7 @@ type DuoReviewConfig struct {
 func (d DuoReviewConfig) Clone() DuoReviewConfig {
 	return DuoReviewConfig{
 		TriggerAfterRound:             d.TriggerAfterRound,
+		MaxArbitrations:               d.MaxArbitrations,
 		FreshQCAfterArbitration:       d.FreshQCAfterArbitration,
 		RequireHumanConfirmOnOverride: d.RequireHumanConfirmOnOverride,
 		Expert1:                       d.Expert1.Clone(),
@@ -201,6 +203,7 @@ func (b *ArbitratorBlock) Values() map[string]cty.Value {
 var (
 	arbitratorAttributes = map[string]struct{}{
 		"trigger_after_round":               {},
+		"max_arbitrations":                  {},
 		"fresh_qc_after_arbitration":        {},
 		"require_human_confirm_on_override": {},
 	}
@@ -305,6 +308,7 @@ func validateArbitratorSurface(block *golden.HclBlock) error {
 func decodeDuoReview(block *golden.HclBlock, ctx *hcl.EvalContext, quoted string) (DuoReviewConfig, error) {
 	cfg := DuoReviewConfig{
 		TriggerAfterRound:             DefaultTriggerAfterRound,
+		MaxArbitrations:               DefaultMaxArbitrations,
 		FreshQCAfterArbitration:       DefaultFreshQCAfterArbitration,
 		RequireHumanConfirmOnOverride: DefaultRequireHumanOnOverride,
 	}
@@ -318,6 +322,17 @@ func decodeDuoReview(block *golden.HclBlock, ctx *hcl.EvalContext, quoted string
 			return cfg, fail("%s trigger_after_round must be a positive integer", quoted)
 		}
 		cfg.TriggerAfterRound = *trigger
+	}
+
+	maxArbitrations, maxSet, err := optionalWholeIntPtr(block, ctx, "max_arbitrations", quoted)
+	if err != nil {
+		return cfg, fail("%s max_arbitrations must be a positive integer", quoted)
+	}
+	if maxSet {
+		if *maxArbitrations < 1 {
+			return cfg, fail("%s max_arbitrations must be a positive integer", quoted)
+		}
+		cfg.MaxArbitrations = *maxArbitrations
 	}
 
 	if cfg.FreshQCAfterArbitration, err = optionalBool(block, ctx, "fresh_qc_after_arbitration", DefaultFreshQCAfterArbitration, quoted); err != nil {

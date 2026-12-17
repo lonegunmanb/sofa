@@ -51,6 +51,7 @@ type qcLedgerSnapshot struct {
 	NextSeq             int               `json:"next_seq"`
 	History             []QCIssue         `json:"history"`
 	ArbitrationExecuted bool              `json:"arbitration_executed,omitempty"`
+	ArbitrationsUsed    int               `json:"arbitrations_used,omitempty"`
 	PendingFreshQC      bool              `json:"pending_fresh_qc,omitempty"`
 }
 
@@ -65,6 +66,7 @@ type QCLedger struct {
 	currentRound int
 
 	arbitrationExecuted bool
+	arbitrationsUsed    int
 	pendingFreshQC      bool
 }
 
@@ -208,13 +210,28 @@ func (l *QCLedger) ResolveIssues(ids []string, resolutionEvidence string) ([]QCI
 }
 
 // MarkArbitrationExecuted records that duo-review arbitration already ran for this node and
-// whether the next QC session must be a stateless fresh one. The lock survives checkpoints so a
-// resumed epoch never runs the experts twice.
+// whether the next QC session must be a stateless fresh one. It is the backward-compatible marker
+// for resuming an already-run arbitration and counts as one used arbitration when no counter has
+// been recorded yet.
 func (l *QCLedger) MarkArbitrationExecuted(pendingFreshQC bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.ensureInit()
 	l.arbitrationExecuted = true
+	if l.arbitrationsUsed == 0 {
+		l.arbitrationsUsed = 1
+	}
+	l.pendingFreshQC = pendingFreshQC
+}
+
+// RecordArbitrationRun records one completed duo-review arbitration and whether the next QC
+// session must be a stateless fresh one. It increments the persisted arbitration budget counter.
+func (l *QCLedger) RecordArbitrationRun(pendingFreshQC bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ensureInit()
+	l.arbitrationExecuted = true
+	l.arbitrationsUsed++
 	l.pendingFreshQC = pendingFreshQC
 }
 
@@ -224,6 +241,14 @@ func (l *QCLedger) ArbitrationExecuted() bool {
 	defer l.mu.Unlock()
 	l.ensureInit()
 	return l.arbitrationExecuted
+}
+
+// ArbitrationsUsed reports how many duo-review arbitrations have completed for this node.
+func (l *QCLedger) ArbitrationsUsed() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ensureInit()
+	return l.arbitrationsUsed
 }
 
 // PendingFreshQC reports whether the next QC session must be a stateless fresh one.
@@ -475,6 +500,7 @@ func (l *QCLedger) Snapshot() ([]byte, error) {
 		NextSeq:             l.nextSeq,
 		History:             cloneQCIssues(l.history),
 		ArbitrationExecuted: l.arbitrationExecuted,
+		ArbitrationsUsed:    l.arbitrationsUsed,
 		PendingFreshQC:      l.pendingFreshQC,
 	}
 	return json.Marshal(snap)
@@ -496,6 +522,12 @@ func (l *QCLedger) Restore(data []byte) error {
 	}
 	if snap.NextSeq < 1 {
 		snap.NextSeq = len(snap.History) + 1
+	}
+	if snap.ArbitrationsUsed < 0 {
+		return fmt.Errorf("qc ledger snapshot has negative arbitrations_used %d", snap.ArbitrationsUsed)
+	}
+	if snap.ArbitrationsUsed == 0 && snap.ArbitrationExecuted {
+		snap.ArbitrationsUsed = 1
 	}
 
 	normalizedHistory := make([]QCIssue, len(snap.History))
@@ -529,14 +561,15 @@ func (l *QCLedger) Restore(data []byte) error {
 	l.byID = byID
 	l.openIDs = openIDs
 	l.arbitrationExecuted = snap.ArbitrationExecuted
+	l.arbitrationsUsed = snap.ArbitrationsUsed
 	l.pendingFreshQC = snap.PendingFreshQC
 	return nil
 }
 
 // ClearQCLedgerArbitrationState validates a persisted snapshot with Restore and returns the same
-// ledger with only the one-shot arbitration flags reset. Issue history and next_seq are preserved,
-// so a same-base rework keeps prior blockers and the monotonic QC-### sequence intact. The raw
-// bytes are never mutated; callers keep the original snapshot when validation fails.
+// ledger with only the arbitration flags and budget counter reset. Issue history and next_seq are
+// preserved, so a same-base rework keeps prior blockers and the monotonic QC-### sequence intact.
+// The raw bytes are never mutated; callers keep the original snapshot when validation fails.
 func ClearQCLedgerArbitrationState(raw []byte) ([]byte, error) {
 	if len(raw) == 0 {
 		return raw, nil
@@ -550,6 +583,7 @@ func ClearQCLedgerArbitrationState(raw []byte) ([]byte, error) {
 		return nil, fmt.Errorf("unmarshal qc ledger snapshot: %w", err)
 	}
 	snap.ArbitrationExecuted = false
+	snap.ArbitrationsUsed = 0
 	snap.PendingFreshQC = false
 	cleared, err := json.Marshal(snap)
 	if err != nil {

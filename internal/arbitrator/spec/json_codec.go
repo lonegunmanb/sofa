@@ -171,6 +171,7 @@ func (e *ExpertConfig) UnmarshalJSON(data []byte) error {
 
 type wireDuoReviewConfig struct {
 	TriggerAfterRound             int              `json:"trigger_after_round"`
+	MaxArbitrations               int              `json:"max_arbitrations,omitempty"`
 	FreshQCAfterArbitration       bool             `json:"fresh_qc_after_arbitration"`
 	RequireHumanConfirmOnOverride bool             `json:"require_human_confirm_on_override"`
 	Expert1                       wireExpertConfig `json:"expert1"`
@@ -189,6 +190,7 @@ func (d DuoReviewConfig) MarshalJSON() ([]byte, error) {
 	}
 	return json.Marshal(wireDuoReviewConfig{
 		TriggerAfterRound:             d.TriggerAfterRound,
+		MaxArbitrations:               d.MaxArbitrations,
 		FreshQCAfterArbitration:       d.FreshQCAfterArbitration,
 		RequireHumanConfirmOnOverride: d.RequireHumanConfirmOnOverride,
 		Expert1:                       expert1,
@@ -212,6 +214,7 @@ func (d *DuoReviewConfig) UnmarshalJSON(data []byte) error {
 	}
 	*d = DuoReviewConfig{
 		TriggerAfterRound:             wire.TriggerAfterRound,
+		MaxArbitrations:               normalizeMaxArbitrations(wire.MaxArbitrations),
 		FreshQCAfterArbitration:       wire.FreshQCAfterArbitration,
 		RequireHumanConfirmOnOverride: wire.RequireHumanConfirmOnOverride,
 		Expert1:                       expert1,
@@ -242,6 +245,7 @@ func (c ArbitratorConfig) MarshalJSON() ([]byte, error) {
 		}
 		wire.DuoReview = &wireDuoReviewConfig{
 			TriggerAfterRound:             c.DuoReview.TriggerAfterRound,
+			MaxArbitrations:               c.DuoReview.MaxArbitrations,
 			FreshQCAfterArbitration:       c.DuoReview.FreshQCAfterArbitration,
 			RequireHumanConfirmOnOverride: c.DuoReview.RequireHumanConfirmOnOverride,
 			Expert1:                       expert1,
@@ -269,6 +273,7 @@ func (c *ArbitratorConfig) UnmarshalJSON(data []byte) error {
 		}
 		result.DuoReview = &DuoReviewConfig{
 			TriggerAfterRound:             wire.DuoReview.TriggerAfterRound,
+			MaxArbitrations:               normalizeMaxArbitrations(wire.DuoReview.MaxArbitrations),
 			FreshQCAfterArbitration:       wire.DuoReview.FreshQCAfterArbitration,
 			RequireHumanConfirmOnOverride: wire.DuoReview.RequireHumanConfirmOnOverride,
 			Expert1:                       expert1,
@@ -277,6 +282,15 @@ func (c *ArbitratorConfig) UnmarshalJSON(data []byte) error {
 	}
 	*c = result
 	return nil
+}
+
+// normalizeMaxArbitrations keeps pre-Issue-90 JSON snapshots (which omit the field) on the
+// documented default while preserving every valid explicit budget.
+func normalizeMaxArbitrations(value int) int {
+	if value <= 0 {
+		return DefaultMaxArbitrations
+	}
+	return value
 }
 
 func expertWire(expert ExpertConfig) (wireExpertConfig, error) {
