@@ -188,8 +188,10 @@ func objectFileInfos(objectsDir string) (map[string]os.FileInfo, error) {
 // destination is type-reconciled before each write, so a destination symlink is never followed
 // (a tracked `alias -> .git` cannot be used to write through into `.git`). Ordinary entry-type
 // transitions on the source side (file <-> directory <-> symlink) are mirrored.
-// A symlink whose resolved target leaves the source worktree is rejected; a contained absolute
-// target is re-expressed as a relative link so the copy stays self-contained.
+// Untracked entries matched by the source worktree's hierarchical .gitignore files are skipped,
+// while paths tracked in the trusted destination repository and their ancestor directories are
+// never skipped. A symlink whose resolved target leaves the source worktree is rejected; a
+// contained absolute target is re-expressed as a relative link so the copy stays self-contained.
 func (a *CLIAdapter) SyncWorktreeFiles(ctx context.Context, srcWorktree, dstWorktree string) error {
 	if strings.TrimSpace(srcWorktree) == "" || strings.TrimSpace(dstWorktree) == "" {
 		return errors.New("git worktree mirror: source and destination directories are required")
@@ -216,11 +218,16 @@ func (a *CLIAdapter) SyncWorktreeFiles(ctx context.Context, srcWorktree, dstWork
 	}
 	defer func() { _ = dstRoot.Close() }()
 
-	present, err := mirrorSourceWorktree(ctx, srcAbs, srcWorktree, dstWorktree, srcRoot, dstRoot)
+	protected, err := a.mirrorTrackedPaths(ctx, dstAbs)
 	if err != nil {
 		return err
 	}
-	return pruneMirrorDestination(srcWorktree, dstWorktree, dstRoot, present)
+	ignorer := newMirrorIgnoreMatcher(srcRoot, protected)
+	present, err := mirrorSourceWorktree(ctx, srcAbs, srcWorktree, dstWorktree, srcRoot, dstRoot, ignorer)
+	if err != nil {
+		return err
+	}
+	return pruneMirrorDestination(srcWorktree, dstWorktree, dstRoot, present, ignorer)
 }
 
 func (a *CLIAdapter) prepareWorktreeMirror(ctx context.Context, srcWorktree, dstWorktree string) (string, string, error) {
@@ -253,6 +260,7 @@ func mirrorSourceWorktree(
 	ctx context.Context,
 	srcAbs, srcWorktree, dstWorktree string,
 	srcRoot, dstRoot *os.Root,
+	ignorer *mirrorIgnoreMatcher,
 ) (map[string]struct{}, error) {
 	present := make(map[string]struct{})
 	walkErr := fs.WalkDir(srcRoot.FS(), ".", func(p string, d fs.DirEntry, entryErr error) error {
@@ -265,11 +273,12 @@ func mirrorSourceWorktree(
 		if p == "." {
 			return nil
 		}
-		if skipMirrorRoot(p) {
-			if d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
+		skip, skipErr := shouldSkipMirrorEntry(ignorer, p, d)
+		if skipErr != nil {
+			return skipErr
+		}
+		if skip {
+			return skipMirrorEntryResult(d)
 		}
 		present[p] = struct{}{}
 		rel := filepath.FromSlash(p)
@@ -302,6 +311,7 @@ func pruneMirrorDestination(
 	srcWorktree, dstWorktree string,
 	dstRoot *os.Root,
 	present map[string]struct{},
+	ignorer *mirrorIgnoreMatcher,
 ) error {
 	stale := make([]string, 0)
 	pruneErr := fs.WalkDir(dstRoot.FS(), ".", func(p string, d fs.DirEntry, entryErr error) error {
@@ -311,11 +321,12 @@ func pruneMirrorDestination(
 		if p == "." {
 			return nil
 		}
-		if skipMirrorRoot(p) {
-			if d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
+		skip, skipErr := shouldSkipMirrorEntry(ignorer, p, d)
+		if skipErr != nil {
+			return skipErr
+		}
+		if skip {
+			return skipMirrorEntryResult(d)
 		}
 		if _, ok := present[p]; !ok {
 			stale = append(stale, p)
@@ -331,6 +342,25 @@ func pruneMirrorDestination(
 		if err := dstRoot.RemoveAll(filepath.FromSlash(p)); err != nil {
 			return fmt.Errorf("git worktree mirror %q -> %q: remove %q: %w", srcWorktree, dstWorktree, p, err)
 		}
+	}
+	return nil
+}
+
+// shouldSkipMirrorEntry reports whether a walk entry is excluded from mirroring and pruning. The
+// hardcoded roots are always skipped; other entries are skipped only when ignored by the source
+// .gitignore hierarchy and not protected by a tracked destination path.
+func shouldSkipMirrorEntry(ignorer *mirrorIgnoreMatcher, p string, d fs.DirEntry) (bool, error) {
+	if skipMirrorRoot(p) {
+		return true, nil
+	}
+	return ignorer.shouldSkip(p, d.IsDir())
+}
+
+// skipMirrorEntryResult stops descending into skipped directories before their children can
+// encounter irregular entries or unreadable contents.
+func skipMirrorEntryResult(d fs.DirEntry) error {
+	if d.IsDir() {
+		return fs.SkipDir
 	}
 	return nil
 }
