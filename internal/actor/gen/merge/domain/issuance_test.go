@@ -4,76 +4,177 @@ import (
 	"testing"
 
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	"github.com/lonegunmanb/sofa/nib/model"
 )
 
-// TestTicketIssuanceBindsKeyAndFirstIssuedAt locks the modeled identity of one
-// acquisition: retries of the same key preserve the first IssuedAt verbatim,
-// while a launch rejection allocates a new key, sequence and issuance.
-func TestTicketIssuanceBindsKeyAndFirstIssuedAt(t *testing.T) {
+func TestTaskBackedLifecycleIsDeterministicAndPure(t *testing.T) {
 	state := NewState()
-	state, admitted := state.Admit("t1", mergetypes.CandidateTicket{RequestID: "t1"}, "merge/a/t1/a0", false)
+	candidate := mergetypes.CandidateTicket{
+		RequestID:     "t1",
+		RunID:         "r1",
+		MergeNodeAddr: "merge.int",
+		MergeEpoch:    2,
+		TargetBranch:  "sofa/work/r1/merge.int",
+	}
+	state, admitted := state.Admit("t1", "r1", "task-1", 7, candidate, false, 100)
 	if !admitted {
 		t.Fatal("ticket was not admitted")
 	}
-
-	state, changed := state.BeginClaim("t1", "", 100)
-	if !changed {
-		t.Fatal("first BeginClaim must persist the issuance")
+	state, ok := state.BeginSubmit("t1", 110)
+	if !ok || state.InFlight != "t1" {
+		t.Fatalf("BeginSubmit failed: ok=%v in_flight=%q", ok, state.InFlight)
 	}
-	ticket, ok := state.Ticket("t1")
+	state, _ = state.BeginSubmit("t1", 999)
+	if state.InFlight == "" {
+		t.Fatal("ticket lost its in-flight slot")
+	}
+	ticket, _ := state.Ticket("t1")
+	if ticket.TaskID != "task-1" || ticket.TaskGeneration != 7 || ticket.TaskIssuedAt != 110 {
+		t.Fatalf("ticket identity drifted: %+v", ticket)
+	}
+	state, _ = state.SubmitAccepted("t1", model.TaskStatusQueued, 120)
+	state, _ = state.TaskPending("t1", model.TaskStatusRunning, 130)
+	state, _ = state.TaskTerminal("t1", model.TaskStatusSucceeded, "ckpt/key", 140)
+	adoption := Adoption{
+		TaskID:            "task-1",
+		Generation:        7,
+		CheckpointBlobKey: "ckpt/key",
+		Terminal: &TerminalResult{
+			TaskID:          "task-1",
+			Generation:      7,
+			Status:          model.TaskStatusSucceeded,
+			MergeStatus:     "succeeded",
+			TargetBranch:    candidate.TargetBranch,
+			LatestTargetSHA: "sha-merged",
+			MergedCommitSHA: "sha-merged",
+		},
+		ArtifactPin: &ArtifactPin{Holder: "merge.terminal:t1", TaskID: "task-1", Generation: 7},
+	}
+	state, ok = state.AdoptCompleted("t1", adoption, 150)
 	if !ok {
-		t.Fatal("ticket missing after BeginClaim")
+		t.Fatal("AdoptCompleted failed")
 	}
-	issuance, ok := ticket.Issuance()
-	if !ok || issuance.Key != "merge/a/t1/a0" || issuance.IssuedAt != 100 || issuance.Seq != 0 {
-		t.Fatalf("first issuance = %+v, ok=%v", issuance, ok)
+	if _, exists := state.Ticket("t1"); exists {
+		t.Fatal("adopted ticket must leave the active map")
 	}
+	if len(state.AckObligations) != 1 || state.AckObligations["t1"].TaskID != "task-1" {
+		t.Fatalf("ack obligation missing: %+v", state.AckObligations)
+	}
+	if state.ArtifactPins["t1"].Holder != "merge.terminal:t1" {
+		t.Fatalf("artifact pin missing: %+v", state.ArtifactPins)
+	}
+	if state.LatestTargetSHA != "sha-merged" {
+		t.Fatalf("latest target not advanced: %q", state.LatestTargetSHA)
+	}
+	state, ok = state.AckAccepted("t1", 160)
+	if !ok || len(state.AckObligations) != 0 {
+		t.Fatalf("AckAccepted failed: ok=%v obligations=%d", ok, len(state.AckObligations))
+	}
+}
 
-	state, changed = state.BeginClaim("t1", "", 200)
-	if changed {
-		t.Fatal("a retry of the same acquisition must not mint a new issuance")
+func admittedState(t *testing.T) (State, mergetypes.CandidateTicket) {
+	t.Helper()
+	candidate := mergetypes.CandidateTicket{
+		RequestID:     "t1",
+		RunID:         "r1",
+		MergeNodeAddr: "merge.int",
+		MergeEpoch:    2,
+		TargetBranch:  "sofa/work/r1/merge.int",
 	}
-	ticket, _ = state.Ticket("t1")
-	if ticket.ClaimIssuedAt != 100 {
-		t.Fatalf("retry IssuedAt = %d, want 100", ticket.ClaimIssuedAt)
+	state, admitted := NewState().Admit("t1", "r1", "task-1", 7, candidate, false, 100)
+	if !admitted {
+		t.Fatal("ticket was not admitted")
 	}
+	state, _ = state.BeginSubmit("t1", 110)
+	return state, candidate
+}
 
-	state, rejected := state.RequeuedAfterLaunchReject("t1", "", "worker rejected", 300)
-	if !rejected {
-		t.Fatal("launch rejection was not applied")
+func TestAdoptReworkAdvancesTargetTipAndNotice(t *testing.T) {
+	state, _ := admittedState(t)
+	state, ok := state.AdoptCompleted("t1", Adoption{
+		TaskID:     "task-1",
+		Generation: 7,
+		Terminal: &TerminalResult{
+			TaskID:          "task-1",
+			Generation:      7,
+			Status:          model.TaskStatusFailed,
+			MergeStatus:     string(runner.MergeStatusReworkSource),
+			LatestTargetSHA: "sha-rework",
+			FailureReport:   "conflict",
+		},
+	}, 150)
+	if !ok {
+		t.Fatal("AdoptCompleted failed")
 	}
-	ticket, _ = state.Ticket("t1")
-	if ticket.ClaimKey != "merge/a/t1/a0/retry" || ticket.ClaimSeq != 1 || ticket.ClaimIssuedAt != 0 {
-		t.Fatalf("retry identity = key=%q seq=%d issued=%d", ticket.ClaimKey, ticket.ClaimSeq, ticket.ClaimIssuedAt)
+	if state.LatestTargetSHA != "sha-rework" {
+		t.Fatalf("latest target tip = %q, want sha-rework", state.LatestTargetSHA)
 	}
-	if ticket.ClaimGrantedKey != "merge/a/t1/a0" {
-		t.Fatalf("rejected granted key = %q, want base key", ticket.ClaimGrantedKey)
+	if len(state.History) != 1 || state.History[0].LatestTargetSHA != "sha-rework" {
+		t.Fatalf("history target tip = %+v", state.History)
 	}
+	notice, ok := state.Notice("t1")
+	if !ok || notice.Result.LatestTargetSHA != "sha-rework" {
+		t.Fatalf("notice target tip = %+v (ok=%v)", notice, ok)
+	}
+}
 
-	state, changed = state.BeginClaim("t1", "", 400)
+func TestAdoptSuccessFallsBackToMergedCommitSHA(t *testing.T) {
+	state, _ := admittedState(t)
+	state, ok := state.AdoptCompleted("t1", Adoption{
+		TaskID:     "task-1",
+		Generation: 7,
+		Terminal: &TerminalResult{
+			TaskID:          "task-1",
+			Generation:      7,
+			Status:          model.TaskStatusSucceeded,
+			MergeStatus:     "succeeded",
+			MergedCommitSHA: "sha-merged-only",
+		},
+	}, 150)
+	if !ok {
+		t.Fatal("AdoptCompleted failed")
+	}
+	if state.LatestTargetSHA != "sha-merged-only" {
+		t.Fatalf("latest target tip = %q, want sha-merged-only", state.LatestTargetSHA)
+	}
+	if len(state.History) != 1 || state.History[0].LatestTargetSHA != "sha-merged-only" {
+		t.Fatalf("history target tip = %+v", state.History)
+	}
+}
+
+func TestEnsureNoticeReconstructsEvictedNotice(t *testing.T) {
+	state, _ := admittedState(t)
+	state, ok := state.AdoptCompleted("t1", Adoption{
+		TaskID:     "task-1",
+		Generation: 7,
+		Terminal: &TerminalResult{
+			TaskID:          "task-1",
+			Generation:      7,
+			Status:          model.TaskStatusSucceeded,
+			MergeStatus:     "succeeded",
+			LatestTargetSHA: "sha-target",
+		},
+	}, 150)
+	if !ok {
+		t.Fatal("AdoptCompleted failed")
+	}
+	state.Notices = nil
+	state, changed := state.EnsureNotice("t1")
 	if !changed {
-		t.Fatal("a new acquisition key must mint its own first issuance")
+		t.Fatal("EnsureNotice did not record reconstructed notice")
 	}
-	ticket, _ = state.Ticket("t1")
-	if ticket.ClaimIssuedAt != 400 {
-		t.Fatalf("retry IssuedAt = %d, want 400", ticket.ClaimIssuedAt)
+	notice, ok := state.Notice("t1")
+	if !ok || notice.Result.LatestTargetSHA != "sha-target" {
+		t.Fatalf("reconstructed notice = %+v (ok=%v)", notice, ok)
 	}
-
-	state, claimed := state.Claimed("t1", Claim{LeaseKey: "merge/a/t1/a0/retry", LeaseID: "lease-retry"}, 500)
-	if !claimed {
-		t.Fatal("grant was not committed")
+	state, changed = state.EnsureNotice("t1")
+	if changed {
+		t.Fatal("EnsureNotice must be idempotent")
 	}
-	key, ok := state.ReleaseKeyForTicket("t1")
-	if !ok || key != "merge/a/t1/a0/retry" {
-		t.Fatalf("live release key = %q, ok=%v, want exact retry key", key, ok)
-	}
-
-	state, settled := state.Settled("t1", Report{}, 600)
-	if !settled {
-		t.Fatal("settlement was not applied")
-	}
-	key, ok = state.ReleaseKeyForTicket("t1")
-	if !ok || key != "merge/a/t1/a0/retry" {
-		t.Fatalf("settled release key = %q, ok=%v, want exact retry key from history", key, ok)
+	state.Notices = nil
+	notice, ok = state.NoticeFor("t1")
+	if !ok || notice.Result.LatestTargetSHA != "sha-target" {
+		t.Fatalf("history reconstruction = %+v (ok=%v)", notice, ok)
 	}
 }

@@ -31,19 +31,28 @@ type MergeActor struct {
 
 	turnMu sync.Mutex
 
-	sfMu                    sync.Mutex
-	sfRunning_TryDispatch   bool
-	sfWake_TryDispatch      bool
-	sfRunning_LaunchClaimed bool
-	sfWake_LaunchClaimed    bool
-	sfRunning_SweepReleases bool
-	sfWake_SweepReleases    bool
+	sfMu                         sync.Mutex
+	sfRunning_TryDispatch        bool
+	sfWake_TryDispatch           bool
+	sfRunning_SubmitTask         bool
+	sfWake_SubmitTask            bool
+	sfRunning_TrackTask          bool
+	sfWake_TrackTask             bool
+	sfRunning_AdoptTerminal      bool
+	sfWake_AdoptTerminal         bool
+	sfRunning_AckTerminal        bool
+	sfWake_AckTerminal           bool
+	sfRunning_CancelInFlightTask bool
+	sfWake_CancelInFlightTask    bool
 
 	// loopMu guards the standalone loopback of a cross-method WakeSelf.
-	loopMu               sync.Mutex
-	sfLoop_LaunchClaimed bool
-	sfLoop_SweepReleases bool
-	sfLoop_TryDispatch   bool
+	loopMu                    sync.Mutex
+	sfLoop_AckTerminal        bool
+	sfLoop_AdoptTerminal      bool
+	sfLoop_CancelInFlightTask bool
+	sfLoop_SubmitTask         bool
+	sfLoop_TrackTask          bool
+	sfLoop_TryDispatch        bool
 }
 
 var _ actor.ServerContext = (*MergeActor)(nil)
@@ -53,9 +62,8 @@ var _ actor.ServerContext = (*MergeActor)(nil)
 func cloneMergeCtrl(in MergeCtrl) MergeCtrl {
 	out := in
 	out.Queue = slices.Clone(in.Queue)
-	out.TicketClaims = maps.Clone(in.TicketClaims)
 	out.TicketRuns = maps.Clone(in.TicketRuns)
-	out.PendingReleases = slices.Clone(in.PendingReleases)
+	out.PendingAcks = slices.Clone(in.PendingAcks)
 	return out
 }
 
@@ -120,18 +128,39 @@ func (a *MergeActor) AckOutbox(ctx context.Context, req *protocol.AckOutboxReq) 
 // publisher was available, so a standalone runtime never loses a wake.
 func (a *MergeActor) drainWakeLoop(ctx context.Context) {
 	a.loopMu.Lock()
-	loopLaunchClaimed := a.sfLoop_LaunchClaimed
-	a.sfLoop_LaunchClaimed = false
+	loopAckTerminal := a.sfLoop_AckTerminal
+	a.sfLoop_AckTerminal = false
 	a.loopMu.Unlock()
-	if loopLaunchClaimed {
-		_, _ = a.LaunchClaimed(ctx, *new(LaunchClaimedRequest))
+	if loopAckTerminal {
+		_, _ = a.AckTerminal(ctx, *new(AckTerminalRequest))
 	}
 	a.loopMu.Lock()
-	loopSweepReleases := a.sfLoop_SweepReleases
-	a.sfLoop_SweepReleases = false
+	loopAdoptTerminal := a.sfLoop_AdoptTerminal
+	a.sfLoop_AdoptTerminal = false
 	a.loopMu.Unlock()
-	if loopSweepReleases {
-		_, _ = a.SweepReleases(ctx, *new(SweepReleasesRequest))
+	if loopAdoptTerminal {
+		_, _ = a.AdoptTerminal(ctx, *new(AdoptTerminalRequest))
+	}
+	a.loopMu.Lock()
+	loopCancelInFlightTask := a.sfLoop_CancelInFlightTask
+	a.sfLoop_CancelInFlightTask = false
+	a.loopMu.Unlock()
+	if loopCancelInFlightTask {
+		_, _ = a.CancelInFlightTask(ctx, *new(CancelTicketRequest))
+	}
+	a.loopMu.Lock()
+	loopSubmitTask := a.sfLoop_SubmitTask
+	a.sfLoop_SubmitTask = false
+	a.loopMu.Unlock()
+	if loopSubmitTask {
+		_, _ = a.SubmitTask(ctx, *new(SubmitTaskRequest))
+	}
+	a.loopMu.Lock()
+	loopTrackTask := a.sfLoop_TrackTask
+	a.sfLoop_TrackTask = false
+	a.loopMu.Unlock()
+	if loopTrackTask {
+		_, _ = a.TrackTask(ctx, *new(TrackTaskRequest))
 	}
 	a.loopMu.Lock()
 	loopTryDispatch := a.sfLoop_TryDispatch
@@ -153,16 +182,34 @@ func coalescedTryDispatchResp() *TryDispatchAck {
 	return &TryDispatchAck{Dispatched: true}
 }
 
-// coalescedLaunchClaimedResp answers a re-entrant LaunchClaimed call: the running turn already owns
+// coalescedSubmitTaskResp answers a re-entrant SubmitTask call: the running turn already owns
 // the request, so this caller observes the request as accepted.
-func coalescedLaunchClaimedResp() *LaunchClaimedAck {
-	return &LaunchClaimedAck{Launched: true}
+func coalescedSubmitTaskResp() *SubmitTaskAck {
+	return &SubmitTaskAck{}
 }
 
-// coalescedSweepReleasesResp answers a re-entrant SweepReleases call: the running turn already owns
+// coalescedTrackTaskResp answers a re-entrant TrackTask call: the running turn already owns
 // the request, so this caller observes the request as accepted.
-func coalescedSweepReleasesResp() *SweepReleasesAck {
-	return &SweepReleasesAck{Released: true}
+func coalescedTrackTaskResp() *TrackTaskAck {
+	return &TrackTaskAck{Terminal: true}
+}
+
+// coalescedAdoptTerminalResp answers a re-entrant AdoptTerminal call: the running turn already owns
+// the request, so this caller observes the request as accepted.
+func coalescedAdoptTerminalResp() *AdoptTerminalAck {
+	return &AdoptTerminalAck{Adopted: true}
+}
+
+// coalescedAckTerminalResp answers a re-entrant AckTerminal call: the running turn already owns
+// the request, so this caller observes the request as accepted.
+func coalescedAckTerminalResp() *AckTerminalAck {
+	return &AckTerminalAck{Acked: true}
+}
+
+// coalescedCancelInFlightTaskResp answers a re-entrant CancelInFlightTask call: the running turn already owns
+// the request, so this caller observes the request as accepted.
+func coalescedCancelInFlightTaskResp() *CancelTicketAck {
+	return &CancelTicketAck{}
 }
 
 // TryDispatch coalesces re-entrant calls onto the running stack frame, then hands
@@ -243,28 +290,56 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 		a.turnMu.Unlock()
 		return nil, actorrt.ErrGuardRejected
 	}
-	if !(!(actorrt.SetHas(nextCtrl.PendingReleases, actorrt.SeqHead(nextCtrl.Queue)))) {
-		a.turnMu.Unlock()
-		return nil, actorrt.ErrGuardRejected
-	}
-	if !(actorrt.MapGet(nextCtrl.TicketClaims, actorrt.SeqHead(nextCtrl.Queue)) != "none") {
-		a.turnMu.Unlock()
-		return nil, actorrt.ErrGuardRejected
-	}
 	ticketID := actorrt.SeqHead(nextCtrl.Queue)
+	if !(!(actorrt.SetHas(nextCtrl.PendingAcks, ticketID))) {
+		a.turnMu.Unlock()
+		return nil, actorrt.ErrGuardRejected
+	}
 	sfDomIn1, sfCloneErr1 := actorrt.CloneDomain(nextDom)
 	if sfCloneErr1 != nil {
 		a.turnMu.Unlock()
 		return nil, sfCloneErr1
 	}
-	sfDom1, _, sfErr1 := a.logic.BeginClaim(prevCtrl, sfDomIn1, req)
+	sfDom1, _, sfErr1 := a.logic.BeginSubmit(prevCtrl, sfDomIn1, req)
 	if sfErr1 != nil {
 		a.turnMu.Unlock()
 		return nil, sfErr1
 	}
 	nextDom = sfDom1
 	dirty = true
-	claimKey := actorrt.MapGet(nextCtrl.TicketClaims, ticketID)
+	nextCtrl.Queue = actorrt.SeqRemove(nextCtrl.Queue, ticketID)
+	dirty = true
+	nextCtrl.DispatchPhase = "SUBMITTING"
+	dirty = true
+	nextCtrl.InFlight = ticketID
+	dirty = true
+	nextCtrl.CancelPending = false
+	dirty = true
+	if actorrt.SeqLen(nextCtrl.Queue) == 0 {
+		if dirty {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			dirty = false
+		}
+		a.turnMu.Unlock()
+		if reminderErr := a.cancelReminder(ctx, "merge-slot-retry"); reminderErr != nil {
+			return nil, reminderErr
+		}
+		a.turnMu.Lock()
+		env3, err := a.loadEnvelope(ctx)
+		if err != nil {
+			a.turnMu.Unlock()
+			return nil, err
+		}
+		prevCtrl = env3.Control
+		nextCtrl = cloneMergeCtrl(prevCtrl)
+		nextDom = env3.Domain
+		nextOutbox = env3.Outbox
+		nextOutboxSeq = env3.NextOutboxSeq
+		dirty = false
+	}
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 			a.turnMu.Unlock()
@@ -273,67 +348,163 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 		dirty = false
 	}
 	a.turnMu.Unlock()
-	sfEval1, sfEvalErr1 := a.fx.ClaimSlot(ticketID)
-	if sfEvalErr1 != nil {
-		return nil, sfEvalErr1
+	if a.rt.Config().RelayPublisher != nil {
+		a.publishWake(ctx, "SubmitTask", "dispatch_started")
+	} else {
+		a.loopMu.Lock()
+		a.sfLoop_SubmitTask = true
+		a.loopMu.Unlock()
 	}
+	a.sfMu.Lock()
+	a.sfWake_TryDispatch = true
+	a.sfMu.Unlock()
 	a.turnMu.Lock()
-	env3, err := a.loadEnvelope(ctx)
+	env4, err := a.loadEnvelope(ctx)
 	if err != nil {
 		a.turnMu.Unlock()
 		return nil, err
 	}
-	prevCtrl = env3.Control
+	prevCtrl = env4.Control
 	nextCtrl = cloneMergeCtrl(prevCtrl)
-	nextDom = env3.Domain
-	nextOutbox = env3.Outbox
-	nextOutboxSeq = env3.NextOutboxSeq
+	nextDom = env4.Domain
+	nextOutbox = env4.Outbox
+	nextOutboxSeq = env4.NextOutboxSeq
+	dirty = false
+	if dirty {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+			a.turnMu.Unlock()
+			return nil, err
+		}
+		dirty = false
+	}
+	a.turnMu.Unlock()
+	if err := a.flushOutbox(ctx, sm); err != nil {
+		return nil, err
+	}
+	return &TryDispatchAck{Dispatched: true}, nil
+}
+
+// SubmitTask coalesces re-entrant calls onto the running stack frame, then hands
+// control to a fresh turn in the same stack frame while a wake is pending.
+func (a *MergeActor) SubmitTask(ctx context.Context, req SubmitTaskRequest) (*SubmitTaskAck, error) {
+	defer a.drainWakeLoop(ctx)
+	a.sfMu.Lock()
+	if a.sfRunning_SubmitTask {
+		// A turn is already running: coalesce instead of queueing a nested turn
+		// and ask the running frame to re-read the state once more.
+		a.sfWake_SubmitTask = true
+		a.sfMu.Unlock()
+		return coalescedSubmitTaskResp(), nil
+	}
+	a.sfRunning_SubmitTask = true
+	a.sfMu.Unlock()
+
+	var lastResp *SubmitTaskAck
+	var hasLastResp bool
+	for {
+		a.sfMu.Lock()
+		a.sfWake_SubmitTask = false
+		a.sfMu.Unlock()
+
+		resp, err := a.runSubmitTaskOnce(ctx, req)
+		if err != nil {
+			a.sfMu.Lock()
+			a.sfRunning_SubmitTask = false
+			a.sfMu.Unlock()
+			if hasLastResp && errors.Is(err, actorrt.ErrGuardRejected) {
+				// A wake raised by the previous turn asked for one more pass, but the
+				// guard now reports that turn as already satisfied. The state it wanted
+				// to advance is durably committed, so this frame keeps the response it
+				// already produced instead of failing a turn that succeeded.
+				return lastResp, nil
+			}
+			return nil, err
+		}
+		lastResp = resp
+		hasLastResp = true
+
+		a.sfMu.Lock()
+		woken := a.sfWake_SubmitTask
+		if !woken {
+			a.sfRunning_SubmitTask = false
+		}
+		a.sfMu.Unlock()
+		if !woken {
+			return resp, nil
+		}
+	}
+}
+
+// runSubmitTaskOnce executes exactly one SubmitTask turn on this stack frame.
+func (a *MergeActor) runSubmitTaskOnce(ctx context.Context, req SubmitTaskRequest) (*SubmitTaskAck, error) {
+	a.turnMu.Lock()
+	sm := a.GetStateManager()
+	env0, err := a.loadEnvelope(ctx)
+	if err != nil {
+		a.turnMu.Unlock()
+		return nil, err
+	}
+	prevCtrl := env0.Control
+	nextCtrl := cloneMergeCtrl(prevCtrl)
+	nextDom := env0.Domain
+	nextOutbox := env0.Outbox
+	nextOutboxSeq := env0.NextOutboxSeq
+	dirty := false
+	sfBool1 := prevCtrl.DispatchPhase == "SUBMITTING"
+	if sfBool1 {
+		sfBool1 = prevCtrl.InFlight != "none"
+	}
+	if !(sfBool1) {
+		a.turnMu.Unlock()
+		return nil, actorrt.ErrGuardRejected
+	}
+	ticketID := prevCtrl.InFlight
+	if dirty {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+			a.turnMu.Unlock()
+			return nil, err
+		}
+		dirty = false
+	}
+	a.turnMu.Unlock()
+	sfEval1, sfEvalErr1 := a.fx.SubmitTask(ticketID)
+	if sfEvalErr1 != nil {
+		return nil, sfEvalErr1
+	}
+	a.turnMu.Lock()
+	env2, err := a.loadEnvelope(ctx)
+	if err != nil {
+		a.turnMu.Unlock()
+		return nil, err
+	}
+	prevCtrl = env2.Control
+	nextCtrl = cloneMergeCtrl(prevCtrl)
+	nextDom = env2.Domain
+	nextOutbox = env2.Outbox
+	nextOutboxSeq = env2.NextOutboxSeq
 	dirty = false
 	outcome := sfEval1
 	switch outcome {
-	case MergeClaimPrepFault:
-		sfBool4 := prevCtrl.DispatchPhase == "IDLE"
-		if sfBool4 {
-			sfBool4 = actorrt.SeqLen(nextCtrl.Queue) > 0
+	case MergeSubmitAccepted:
+		sfBool3 := prevCtrl.DispatchPhase == "SUBMITTING"
+		if sfBool3 {
+			sfBool3 = prevCtrl.InFlight == ticketID
 		}
-		sfBool5 := sfBool4
-		if sfBool5 {
-			sfBool5 = actorrt.SeqHead(nextCtrl.Queue) == ticketID
-		}
-		if sfBool5 {
+		if sfBool3 {
 			sfDomIn2, sfCloneErr2 := actorrt.CloneDomain(nextDom)
 			if sfCloneErr2 != nil {
 				a.turnMu.Unlock()
 				return nil, sfCloneErr2
 			}
-			sfDom2, _, sfErr2 := a.logic.PrepFault(prevCtrl, sfDomIn2, req)
+			sfDom2, _, sfErr2 := a.logic.SubmitAccepted(prevCtrl, sfDomIn2, req)
 			if sfErr2 != nil {
 				a.turnMu.Unlock()
 				return nil, sfErr2
 			}
 			nextDom = sfDom2
 			dirty = true
-			nextCtrl.Queue = actorrt.SeqTail(nextCtrl.Queue)
+			nextCtrl.DispatchPhase = "RUNNING"
 			dirty = true
-			nextCtrl.TicketClaims = actorrt.MapSet(nextCtrl.TicketClaims, ticketID, "none")
-			dirty = true
-			nextOutboxSeq++
-			nextOutbox = append(nextOutbox, protocol.OutboxEnvelope{
-				MessageID:       fmt.Sprintf("%s|%s|%d", a.Type(), a.ID(), nextOutboxSeq),
-				Boundary:        protocol.HandoffBoundary("MERGE_TO_RUN"),
-				SenderActorType: a.Type(),
-				SenderActorID:   a.ID(),
-				TargetActorType: "RunActor",
-				TargetActorID:   actorrt.MapGet(nextCtrl.TicketRuns, ticketID),
-				TargetMethod:    "OnMergeCandidateResult",
-				CorrelationID:   ticketID,
-				CreatedAt:       time.Now().UTC(),
-			})
-			dirty = true
-			nextCtrl.TicketRuns = actorrt.MapSet(nextCtrl.TicketRuns, ticketID, "none")
-			dirty = true
-		}
-		if actorrt.SeqLen(nextCtrl.Queue) > 0 {
 			if dirty {
 				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 					a.turnMu.Unlock()
@@ -342,26 +513,71 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 				dirty = false
 			}
 			a.turnMu.Unlock()
-			a.publishWake(ctx, "TryDispatch", "after_prep_fault")
-			a.sfMu.Lock()
-			a.sfWake_TryDispatch = true
-			a.sfMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-task-submit-retry"); reminderErr != nil {
+				return nil, reminderErr
+			}
 			a.turnMu.Lock()
-			env6, err := a.loadEnvelope(ctx)
+			env4, err := a.loadEnvelope(ctx)
 			if err != nil {
 				a.turnMu.Unlock()
 				return nil, err
 			}
-			prevCtrl = env6.Control
+			prevCtrl = env4.Control
 			nextCtrl = cloneMergeCtrl(prevCtrl)
-			nextDom = env6.Domain
-			nextOutbox = env6.Outbox
-			nextOutboxSeq = env6.NextOutboxSeq
+			nextDom = env4.Domain
+			nextOutbox = env4.Outbox
+			nextOutboxSeq = env4.NextOutboxSeq
+			dirty = false
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if a.rt.Config().RelayPublisher != nil {
+				a.publishWake(ctx, "TrackTask", "submitted")
+			} else {
+				a.loopMu.Lock()
+				a.sfLoop_TrackTask = true
+				a.loopMu.Unlock()
+			}
+			a.sfMu.Lock()
+			a.sfWake_SubmitTask = true
+			a.sfMu.Unlock()
+			a.turnMu.Lock()
+			env5, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env5.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env5.Domain
+			nextOutbox = env5.Outbox
+			nextOutboxSeq = env5.NextOutboxSeq
 			dirty = false
 		}
-	case MergeClaimSaturated:
-		if !(actorrt.SeqHas(nextCtrl.Queue, ticketID)) {
-			nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, ticketID)
+	case MergeSubmitDuplicate:
+		sfBool6 := prevCtrl.DispatchPhase == "SUBMITTING"
+		if sfBool6 {
+			sfBool6 = prevCtrl.InFlight == ticketID
+		}
+		if sfBool6 {
+			sfDomIn3, sfCloneErr3 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr3 != nil {
+				a.turnMu.Unlock()
+				return nil, sfCloneErr3
+			}
+			sfDom3, _, sfErr3 := a.logic.SubmitAccepted(prevCtrl, sfDomIn3, req)
+			if sfErr3 != nil {
+				a.turnMu.Unlock()
+				return nil, sfErr3
+			}
+			nextDom = sfDom3
+			dirty = true
+			nextCtrl.DispatchPhase = "RUNNING"
 			dirty = true
 			if dirty {
 				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -371,7 +587,7 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 				dirty = false
 			}
 			a.turnMu.Unlock()
-			if reminderErr := a.armReminder(ctx, "merge-claim-release-retry", time.Minute); reminderErr != nil {
+			if reminderErr := a.cancelReminder(ctx, "merge-task-submit-retry"); reminderErr != nil {
 				return nil, reminderErr
 			}
 			a.turnMu.Lock()
@@ -395,14 +611,14 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 			}
 			a.turnMu.Unlock()
 			if a.rt.Config().RelayPublisher != nil {
-				a.publishWake(ctx, "SweepReleases", "cancelled_pending_claim")
+				a.publishWake(ctx, "TrackTask", "submitted_duplicate")
 			} else {
 				a.loopMu.Lock()
-				a.sfLoop_SweepReleases = true
+				a.sfLoop_TrackTask = true
 				a.loopMu.Unlock()
 			}
 			a.sfMu.Lock()
-			a.sfWake_TryDispatch = true
+			a.sfWake_SubmitTask = true
 			a.sfMu.Unlock()
 			a.turnMu.Lock()
 			env8, err := a.loadEnvelope(ctx)
@@ -416,125 +632,24 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 			nextOutbox = env8.Outbox
 			nextOutboxSeq = env8.NextOutboxSeq
 			dirty = false
-			sfBool9 := prevCtrl.DispatchPhase == "IDLE"
-			if sfBool9 {
-				sfBool9 = actorrt.SeqLen(nextCtrl.Queue) > 0
-			}
-			if sfBool9 {
-				if dirty {
-					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					dirty = false
-				}
-				a.turnMu.Unlock()
-				a.publishWake(ctx, "TryDispatch", "cancelled_claim_advance")
-				a.sfMu.Lock()
-				a.sfWake_TryDispatch = true
-				a.sfMu.Unlock()
-				a.turnMu.Lock()
-				env10, err := a.loadEnvelope(ctx)
-				if err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				prevCtrl = env10.Control
-				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env10.Domain
-				nextOutbox = env10.Outbox
-				nextOutboxSeq = env10.NextOutboxSeq
-				dirty = false
-			}
-		} else {
-			sfBool11 := actorrt.SeqLen(nextCtrl.Queue) > 0
-			if sfBool11 {
-				sfBool11 = actorrt.SeqHead(nextCtrl.Queue) == ticketID
-			}
-			if sfBool11 {
-				if dirty {
-					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					dirty = false
-				}
-				a.turnMu.Unlock()
-				if reminderErr := a.armReminder(ctx, "merge-slot-retry", time.Minute); reminderErr != nil {
-					return nil, reminderErr
-				}
-				a.turnMu.Lock()
-				env12, err := a.loadEnvelope(ctx)
-				if err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				prevCtrl = env12.Control
-				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env12.Domain
-				nextOutbox = env12.Outbox
-				nextOutboxSeq = env12.NextOutboxSeq
-				dirty = false
-			} else {
-				if dirty {
-					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					dirty = false
-				}
-				a.turnMu.Unlock()
-				a.publishWake(ctx, "TryDispatch", "head_changed")
-				a.sfMu.Lock()
-				a.sfWake_TryDispatch = true
-				a.sfMu.Unlock()
-				a.turnMu.Lock()
-				env13, err := a.loadEnvelope(ctx)
-				if err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				prevCtrl = env13.Control
-				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env13.Domain
-				nextOutbox = env13.Outbox
-				nextOutboxSeq = env13.NextOutboxSeq
-				dirty = false
-			}
 		}
-	case MergeClaimGranted:
-		sfBool14 := prevCtrl.DispatchPhase == "IDLE"
-		if sfBool14 {
-			sfBool14 = prevCtrl.InFlight == "none"
+	case MergeSubmitRetry:
+		sfBool9 := prevCtrl.DispatchPhase == "SUBMITTING"
+		if sfBool9 {
+			sfBool9 = prevCtrl.InFlight == ticketID
 		}
-		sfBool15 := sfBool14
-		if sfBool15 {
-			sfBool15 = actorrt.SeqLen(nextCtrl.Queue) > 0
-		}
-		sfBool16 := sfBool15
-		if sfBool16 {
-			sfBool16 = actorrt.SeqHead(nextCtrl.Queue) == ticketID
-		}
-		if sfBool16 {
-			sfDomIn3, sfCloneErr3 := actorrt.CloneDomain(nextDom)
-			if sfCloneErr3 != nil {
+		if sfBool9 {
+			sfDomIn4, sfCloneErr4 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr4 != nil {
 				a.turnMu.Unlock()
-				return nil, sfCloneErr3
+				return nil, sfCloneErr4
 			}
-			sfDom3, _, sfErr3 := a.logic.CommitClaimed(prevCtrl, sfDomIn3, req)
-			if sfErr3 != nil {
+			sfDom4, _, sfErr4 := a.logic.SubmitRetry(prevCtrl, sfDomIn4, req)
+			if sfErr4 != nil {
 				a.turnMu.Unlock()
-				return nil, sfErr3
+				return nil, sfErr4
 			}
-			nextDom = sfDom3
-			dirty = true
-			nextCtrl.Queue = actorrt.SeqTail(nextCtrl.Queue)
-			dirty = true
-			nextCtrl.DispatchPhase = "CLAIMED"
-			dirty = true
-			nextCtrl.InFlight = ticketID
-			dirty = true
-			nextCtrl.InFlightClaim = claimKey
+			nextDom = sfDom4
 			dirty = true
 			if dirty {
 				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -544,397 +659,46 @@ func (a *MergeActor) runTryDispatchOnce(ctx context.Context, req TryDispatchRequ
 				dirty = false
 			}
 			a.turnMu.Unlock()
-			if reminderErr := a.cancelReminder(ctx, "merge-slot-retry"); reminderErr != nil {
+			if reminderErr := a.armReminder(ctx, "merge-task-submit-retry", time.Minute); reminderErr != nil {
 				return nil, reminderErr
 			}
 			a.turnMu.Lock()
-			env17, err := a.loadEnvelope(ctx)
+			env10, err := a.loadEnvelope(ctx)
 			if err != nil {
 				a.turnMu.Unlock()
 				return nil, err
 			}
-			prevCtrl = env17.Control
+			prevCtrl = env10.Control
 			nextCtrl = cloneMergeCtrl(prevCtrl)
-			nextDom = env17.Domain
-			nextOutbox = env17.Outbox
-			nextOutboxSeq = env17.NextOutboxSeq
+			nextDom = env10.Domain
+			nextOutbox = env10.Outbox
+			nextOutboxSeq = env10.NextOutboxSeq
 			dirty = false
-			if dirty {
-				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				dirty = false
-			}
-			a.turnMu.Unlock()
-			if a.rt.Config().RelayPublisher != nil {
-				a.publishWake(ctx, "LaunchClaimed", "claimed")
-			} else {
-				a.loopMu.Lock()
-				a.sfLoop_LaunchClaimed = true
-				a.loopMu.Unlock()
-			}
-			a.sfMu.Lock()
-			a.sfWake_TryDispatch = true
-			a.sfMu.Unlock()
-			a.turnMu.Lock()
-			env18, err := a.loadEnvelope(ctx)
-			if err != nil {
+		}
+	case MergeSubmitRejected:
+		sfBool11 := prevCtrl.DispatchPhase == "SUBMITTING"
+		if sfBool11 {
+			sfBool11 = prevCtrl.InFlight == ticketID
+		}
+		if sfBool11 {
+			sfDomIn5, sfCloneErr5 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr5 != nil {
 				a.turnMu.Unlock()
-				return nil, err
+				return nil, sfCloneErr5
 			}
-			prevCtrl = env18.Control
-			nextCtrl = cloneMergeCtrl(prevCtrl)
-			nextDom = env18.Domain
-			nextOutbox = env18.Outbox
-			nextOutboxSeq = env18.NextOutboxSeq
-			dirty = false
-		} else {
-			nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, ticketID)
+			sfDom5, _, sfErr5 := a.logic.SubmitRejected(prevCtrl, sfDomIn5, req)
+			if sfErr5 != nil {
+				a.turnMu.Unlock()
+				return nil, sfErr5
+			}
+			nextDom = sfDom5
 			dirty = true
-			if dirty {
-				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				dirty = false
-			}
-			a.turnMu.Unlock()
-			if reminderErr := a.armReminder(ctx, "merge-claim-release-retry", time.Minute); reminderErr != nil {
-				return nil, reminderErr
-			}
-			a.turnMu.Lock()
-			env19, err := a.loadEnvelope(ctx)
-			if err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			prevCtrl = env19.Control
-			nextCtrl = cloneMergeCtrl(prevCtrl)
-			nextDom = env19.Domain
-			nextOutbox = env19.Outbox
-			nextOutboxSeq = env19.NextOutboxSeq
-			dirty = false
-			if dirty {
-				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				dirty = false
-			}
-			a.turnMu.Unlock()
-			if a.rt.Config().RelayPublisher != nil {
-				a.publishWake(ctx, "SweepReleases", "stale_granted_claim")
-			} else {
-				a.loopMu.Lock()
-				a.sfLoop_SweepReleases = true
-				a.loopMu.Unlock()
-			}
-			a.sfMu.Lock()
-			a.sfWake_TryDispatch = true
-			a.sfMu.Unlock()
-			a.turnMu.Lock()
-			env20, err := a.loadEnvelope(ctx)
-			if err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			prevCtrl = env20.Control
-			nextCtrl = cloneMergeCtrl(prevCtrl)
-			nextDom = env20.Domain
-			nextOutbox = env20.Outbox
-			nextOutboxSeq = env20.NextOutboxSeq
-			dirty = false
-			sfBool21 := prevCtrl.DispatchPhase == "IDLE"
-			if sfBool21 {
-				sfBool21 = actorrt.SeqLen(nextCtrl.Queue) > 0
-			}
-			if sfBool21 {
-				if dirty {
-					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					dirty = false
-				}
-				a.turnMu.Unlock()
-				a.publishWake(ctx, "TryDispatch", "stale_claim_advance")
-				a.sfMu.Lock()
-				a.sfWake_TryDispatch = true
-				a.sfMu.Unlock()
-				a.turnMu.Lock()
-				env22, err := a.loadEnvelope(ctx)
-				if err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				prevCtrl = env22.Control
-				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env22.Domain
-				nextOutbox = env22.Outbox
-				nextOutboxSeq = env22.NextOutboxSeq
-				dirty = false
-			}
-		}
-	}
-	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-			a.turnMu.Unlock()
-			return nil, err
-		}
-		dirty = false
-	}
-	a.turnMu.Unlock()
-	if err := a.flushOutbox(ctx, sm); err != nil {
-		return nil, err
-	}
-	return &TryDispatchAck{}, nil
-}
-
-// LaunchClaimed coalesces re-entrant calls onto the running stack frame, then hands
-// control to a fresh turn in the same stack frame while a wake is pending.
-func (a *MergeActor) LaunchClaimed(ctx context.Context, req LaunchClaimedRequest) (*LaunchClaimedAck, error) {
-	defer a.drainWakeLoop(ctx)
-	a.sfMu.Lock()
-	if a.sfRunning_LaunchClaimed {
-		// A turn is already running: coalesce instead of queueing a nested turn
-		// and ask the running frame to re-read the state once more.
-		a.sfWake_LaunchClaimed = true
-		a.sfMu.Unlock()
-		return coalescedLaunchClaimedResp(), nil
-	}
-	a.sfRunning_LaunchClaimed = true
-	a.sfMu.Unlock()
-
-	var lastResp *LaunchClaimedAck
-	var hasLastResp bool
-	for {
-		a.sfMu.Lock()
-		a.sfWake_LaunchClaimed = false
-		a.sfMu.Unlock()
-
-		resp, err := a.runLaunchClaimedOnce(ctx, req)
-		if err != nil {
-			a.sfMu.Lock()
-			a.sfRunning_LaunchClaimed = false
-			a.sfMu.Unlock()
-			if hasLastResp && errors.Is(err, actorrt.ErrGuardRejected) {
-				// A wake raised by the previous turn asked for one more pass, but the
-				// guard now reports that turn as already satisfied. The state it wanted
-				// to advance is durably committed, so this frame keeps the response it
-				// already produced instead of failing a turn that succeeded.
-				return lastResp, nil
-			}
-			return nil, err
-		}
-		lastResp = resp
-		hasLastResp = true
-
-		a.sfMu.Lock()
-		woken := a.sfWake_LaunchClaimed
-		if !woken {
-			a.sfRunning_LaunchClaimed = false
-		}
-		a.sfMu.Unlock()
-		if !woken {
-			return resp, nil
-		}
-	}
-}
-
-// runLaunchClaimedOnce executes exactly one LaunchClaimed turn on this stack frame.
-func (a *MergeActor) runLaunchClaimedOnce(ctx context.Context, req LaunchClaimedRequest) (*LaunchClaimedAck, error) {
-	a.turnMu.Lock()
-	sm := a.GetStateManager()
-	env0, err := a.loadEnvelope(ctx)
-	if err != nil {
-		a.turnMu.Unlock()
-		return nil, err
-	}
-	prevCtrl := env0.Control
-	nextCtrl := cloneMergeCtrl(prevCtrl)
-	nextDom := env0.Domain
-	nextOutbox := env0.Outbox
-	nextOutboxSeq := env0.NextOutboxSeq
-	dirty := false
-	sfBool1 := prevCtrl.DispatchPhase == "CLAIMED"
-	if sfBool1 {
-		sfBool1 = prevCtrl.InFlight != "none"
-	}
-	sfBool2 := sfBool1
-	if sfBool2 {
-		sfBool2 = prevCtrl.InFlightClaim != "none"
-	}
-	if !(sfBool2) {
-		a.turnMu.Unlock()
-		return nil, actorrt.ErrGuardRejected
-	}
-	ticketID := prevCtrl.InFlight
-	claimKey := prevCtrl.InFlightClaim
-	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-			a.turnMu.Unlock()
-			return nil, err
-		}
-		dirty = false
-	}
-	a.turnMu.Unlock()
-	sfEval1, sfEvalErr1 := a.fx.LaunchWorker(ticketID, claimKey)
-	if sfEvalErr1 != nil {
-		return nil, sfEvalErr1
-	}
-	a.turnMu.Lock()
-	env3, err := a.loadEnvelope(ctx)
-	if err != nil {
-		a.turnMu.Unlock()
-		return nil, err
-	}
-	prevCtrl = env3.Control
-	nextCtrl = cloneMergeCtrl(prevCtrl)
-	nextDom = env3.Domain
-	nextOutbox = env3.Outbox
-	nextOutboxSeq = env3.NextOutboxSeq
-	dirty = false
-	outcome := sfEval1
-	switch outcome {
-	case MergeLaunchAccepted:
-		sfBool4 := prevCtrl.DispatchPhase == "CLAIMED"
-		if sfBool4 {
-			sfBool4 = prevCtrl.InFlight == ticketID
-		}
-		sfBool5 := sfBool4
-		if sfBool5 {
-			sfBool5 = prevCtrl.InFlightClaim == claimKey
-		}
-		if sfBool5 {
-			nextCtrl.DispatchPhase = "RUNNING"
+			nextCtrl.CancelPending = false
 			dirty = true
-		}
-	case MergeLaunchRejected:
-		nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, ticketID)
-		dirty = true
-		sfDomIn4, sfCloneErr4 := actorrt.CloneDomain(nextDom)
-		if sfCloneErr4 != nil {
-			a.turnMu.Unlock()
-			return nil, sfCloneErr4
-		}
-		sfDom4, _, sfErr4 := a.logic.RequeueAfterLaunchReject(prevCtrl, sfDomIn4, req)
-		if sfErr4 != nil {
-			a.turnMu.Unlock()
-			return nil, sfErr4
-		}
-		nextDom = sfDom4
-		dirty = true
-		sfBool6 := prevCtrl.InFlight == ticketID
-		if sfBool6 {
-			sfBool6 = prevCtrl.InFlightClaim == claimKey
-		}
-		if sfBool6 {
 			nextCtrl.DispatchPhase = "IDLE"
 			dirty = true
 			nextCtrl.InFlight = "none"
 			dirty = true
-			nextCtrl.InFlightClaim = "none"
-			dirty = true
-			nextCtrl.Queue = actorrt.SeqPrepend(ticketID, nextCtrl.Queue)
-			dirty = true
-		}
-		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			dirty = false
-		}
-		a.turnMu.Unlock()
-		if reminderErr := a.armReminder(ctx, "merge-slot-retry", time.Minute); reminderErr != nil {
-			return nil, reminderErr
-		}
-		a.turnMu.Lock()
-		env7, err := a.loadEnvelope(ctx)
-		if err != nil {
-			a.turnMu.Unlock()
-			return nil, err
-		}
-		prevCtrl = env7.Control
-		nextCtrl = cloneMergeCtrl(prevCtrl)
-		nextDom = env7.Domain
-		nextOutbox = env7.Outbox
-		nextOutboxSeq = env7.NextOutboxSeq
-		dirty = false
-		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			dirty = false
-		}
-		a.turnMu.Unlock()
-		if reminderErr := a.armReminder(ctx, "merge-claim-release-retry", time.Minute); reminderErr != nil {
-			return nil, reminderErr
-		}
-		a.turnMu.Lock()
-		env8, err := a.loadEnvelope(ctx)
-		if err != nil {
-			a.turnMu.Unlock()
-			return nil, err
-		}
-		prevCtrl = env8.Control
-		nextCtrl = cloneMergeCtrl(prevCtrl)
-		nextDom = env8.Domain
-		nextOutbox = env8.Outbox
-		nextOutboxSeq = env8.NextOutboxSeq
-		dirty = false
-		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			dirty = false
-		}
-		a.turnMu.Unlock()
-		if a.rt.Config().RelayPublisher != nil {
-			a.publishWake(ctx, "SweepReleases", "launch_rejected")
-		} else {
-			a.loopMu.Lock()
-			a.sfLoop_SweepReleases = true
-			a.loopMu.Unlock()
-		}
-		a.sfMu.Lock()
-		a.sfWake_LaunchClaimed = true
-		a.sfMu.Unlock()
-		a.turnMu.Lock()
-		env9, err := a.loadEnvelope(ctx)
-		if err != nil {
-			a.turnMu.Unlock()
-			return nil, err
-		}
-		prevCtrl = env9.Control
-		nextCtrl = cloneMergeCtrl(prevCtrl)
-		nextDom = env9.Domain
-		nextOutbox = env9.Outbox
-		nextOutboxSeq = env9.NextOutboxSeq
-		dirty = false
-	case MergeLaunchNoDispatcher:
-		nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, ticketID)
-		dirty = true
-		sfDomIn5, sfCloneErr5 := actorrt.CloneDomain(nextDom)
-		if sfCloneErr5 != nil {
-			a.turnMu.Unlock()
-			return nil, sfCloneErr5
-		}
-		sfDom5, _, sfErr5 := a.logic.FailDispatcherUnavailable(prevCtrl, sfDomIn5, req)
-		if sfErr5 != nil {
-			a.turnMu.Unlock()
-			return nil, sfErr5
-		}
-		nextDom = sfDom5
-		dirty = true
-		sfBool10 := prevCtrl.InFlight == ticketID
-		if sfBool10 {
-			sfBool10 = prevCtrl.InFlightClaim == claimKey
-		}
-		if sfBool10 {
 			nextOutboxSeq++
 			nextOutbox = append(nextOutbox, protocol.OutboxEnvelope{
 				MessageID:       fmt.Sprintf("%s|%s|%d", a.Type(), a.ID(), nextOutboxSeq),
@@ -950,69 +714,6 @@ func (a *MergeActor) runLaunchClaimedOnce(ctx context.Context, req LaunchClaimed
 			dirty = true
 			nextCtrl.TicketRuns = actorrt.MapSet(nextCtrl.TicketRuns, ticketID, "none")
 			dirty = true
-			nextCtrl.TicketClaims = actorrt.MapSet(nextCtrl.TicketClaims, ticketID, "none")
-			dirty = true
-			nextCtrl.DispatchPhase = "IDLE"
-			dirty = true
-			nextCtrl.InFlight = "none"
-			dirty = true
-			nextCtrl.InFlightClaim = "none"
-			dirty = true
-		}
-		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			dirty = false
-		}
-		a.turnMu.Unlock()
-		if reminderErr := a.armReminder(ctx, "merge-claim-release-retry", time.Minute); reminderErr != nil {
-			return nil, reminderErr
-		}
-		a.turnMu.Lock()
-		env11, err := a.loadEnvelope(ctx)
-		if err != nil {
-			a.turnMu.Unlock()
-			return nil, err
-		}
-		prevCtrl = env11.Control
-		nextCtrl = cloneMergeCtrl(prevCtrl)
-		nextDom = env11.Domain
-		nextOutbox = env11.Outbox
-		nextOutboxSeq = env11.NextOutboxSeq
-		dirty = false
-		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			dirty = false
-		}
-		a.turnMu.Unlock()
-		if a.rt.Config().RelayPublisher != nil {
-			a.publishWake(ctx, "SweepReleases", "dispatcher_unavailable")
-		} else {
-			a.loopMu.Lock()
-			a.sfLoop_SweepReleases = true
-			a.loopMu.Unlock()
-		}
-		a.sfMu.Lock()
-		a.sfWake_LaunchClaimed = true
-		a.sfMu.Unlock()
-		a.turnMu.Lock()
-		env12, err := a.loadEnvelope(ctx)
-		if err != nil {
-			a.turnMu.Unlock()
-			return nil, err
-		}
-		prevCtrl = env12.Control
-		nextCtrl = cloneMergeCtrl(prevCtrl)
-		nextDom = env12.Domain
-		nextOutbox = env12.Outbox
-		nextOutboxSeq = env12.NextOutboxSeq
-		dirty = false
-		if actorrt.SeqLen(nextCtrl.Queue) > 0 {
 			if dirty {
 				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 					a.turnMu.Unlock()
@@ -1021,28 +722,53 @@ func (a *MergeActor) runLaunchClaimedOnce(ctx context.Context, req LaunchClaimed
 				dirty = false
 			}
 			a.turnMu.Unlock()
-			if a.rt.Config().RelayPublisher != nil {
-				a.publishWake(ctx, "TryDispatch", "after_dispatcher_unavailable")
-			} else {
-				a.loopMu.Lock()
-				a.sfLoop_TryDispatch = true
-				a.loopMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-task-submit-retry"); reminderErr != nil {
+				return nil, reminderErr
 			}
-			a.sfMu.Lock()
-			a.sfWake_LaunchClaimed = true
-			a.sfMu.Unlock()
 			a.turnMu.Lock()
-			env13, err := a.loadEnvelope(ctx)
+			env12, err := a.loadEnvelope(ctx)
 			if err != nil {
 				a.turnMu.Unlock()
 				return nil, err
 			}
-			prevCtrl = env13.Control
+			prevCtrl = env12.Control
 			nextCtrl = cloneMergeCtrl(prevCtrl)
-			nextDom = env13.Domain
-			nextOutbox = env13.Outbox
-			nextOutboxSeq = env13.NextOutboxSeq
+			nextDom = env12.Domain
+			nextOutbox = env12.Outbox
+			nextOutboxSeq = env12.NextOutboxSeq
 			dirty = false
+			if actorrt.SeqLen(nextCtrl.Queue) > 0 {
+				if dirty {
+					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+						a.turnMu.Unlock()
+						return nil, err
+					}
+					dirty = false
+				}
+				a.turnMu.Unlock()
+				if a.rt.Config().RelayPublisher != nil {
+					a.publishWake(ctx, "TryDispatch", "after_submit_reject")
+				} else {
+					a.loopMu.Lock()
+					a.sfLoop_TryDispatch = true
+					a.loopMu.Unlock()
+				}
+				a.sfMu.Lock()
+				a.sfWake_SubmitTask = true
+				a.sfMu.Unlock()
+				a.turnMu.Lock()
+				env13, err := a.loadEnvelope(ctx)
+				if err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				prevCtrl = env13.Control
+				nextCtrl = cloneMergeCtrl(prevCtrl)
+				nextDom = env13.Domain
+				nextOutbox = env13.Outbox
+				nextOutboxSeq = env13.NextOutboxSeq
+				dirty = false
+			}
 		}
 	}
 	if dirty {
@@ -1056,35 +782,35 @@ func (a *MergeActor) runLaunchClaimedOnce(ctx context.Context, req LaunchClaimed
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return &LaunchClaimedAck{}, nil
+	return &SubmitTaskAck{}, nil
 }
 
-// SweepReleases coalesces re-entrant calls onto the running stack frame, then hands
+// TrackTask coalesces re-entrant calls onto the running stack frame, then hands
 // control to a fresh turn in the same stack frame while a wake is pending.
-func (a *MergeActor) SweepReleases(ctx context.Context, req SweepReleasesRequest) (*SweepReleasesAck, error) {
+func (a *MergeActor) TrackTask(ctx context.Context, req TrackTaskRequest) (*TrackTaskAck, error) {
 	defer a.drainWakeLoop(ctx)
 	a.sfMu.Lock()
-	if a.sfRunning_SweepReleases {
+	if a.sfRunning_TrackTask {
 		// A turn is already running: coalesce instead of queueing a nested turn
 		// and ask the running frame to re-read the state once more.
-		a.sfWake_SweepReleases = true
+		a.sfWake_TrackTask = true
 		a.sfMu.Unlock()
-		return coalescedSweepReleasesResp(), nil
+		return coalescedTrackTaskResp(), nil
 	}
-	a.sfRunning_SweepReleases = true
+	a.sfRunning_TrackTask = true
 	a.sfMu.Unlock()
 
-	var lastResp *SweepReleasesAck
+	var lastResp *TrackTaskAck
 	var hasLastResp bool
 	for {
 		a.sfMu.Lock()
-		a.sfWake_SweepReleases = false
+		a.sfWake_TrackTask = false
 		a.sfMu.Unlock()
 
-		resp, err := a.runSweepReleasesOnce(ctx, req)
+		resp, err := a.runTrackTaskOnce(ctx, req)
 		if err != nil {
 			a.sfMu.Lock()
-			a.sfRunning_SweepReleases = false
+			a.sfRunning_TrackTask = false
 			a.sfMu.Unlock()
 			if hasLastResp && errors.Is(err, actorrt.ErrGuardRejected) {
 				// A wake raised by the previous turn asked for one more pass, but the
@@ -1099,9 +825,9 @@ func (a *MergeActor) SweepReleases(ctx context.Context, req SweepReleasesRequest
 		hasLastResp = true
 
 		a.sfMu.Lock()
-		woken := a.sfWake_SweepReleases
+		woken := a.sfWake_TrackTask
 		if !woken {
-			a.sfRunning_SweepReleases = false
+			a.sfRunning_TrackTask = false
 		}
 		a.sfMu.Unlock()
 		if !woken {
@@ -1110,8 +836,8 @@ func (a *MergeActor) SweepReleases(ctx context.Context, req SweepReleasesRequest
 	}
 }
 
-// runSweepReleasesOnce executes exactly one SweepReleases turn on this stack frame.
-func (a *MergeActor) runSweepReleasesOnce(ctx context.Context, req SweepReleasesRequest) (*SweepReleasesAck, error) {
+// runTrackTaskOnce executes exactly one TrackTask turn on this stack frame.
+func (a *MergeActor) runTrackTaskOnce(ctx context.Context, req TrackTaskRequest) (*TrackTaskAck, error) {
 	a.turnMu.Lock()
 	sm := a.GetStateManager()
 	env0, err := a.loadEnvelope(ctx)
@@ -1125,11 +851,23 @@ func (a *MergeActor) runSweepReleasesOnce(ctx context.Context, req SweepReleases
 	nextOutbox := env0.Outbox
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	if !(actorrt.SetLen(nextCtrl.PendingReleases) > 0) {
+	sfBool1 := prevCtrl.InFlight != "none"
+	if sfBool1 {
+		sfBool2 := prevCtrl.DispatchPhase == "RUNNING"
+		if !sfBool2 {
+			sfBool3 := prevCtrl.DispatchPhase == "CANCELING"
+			if sfBool3 {
+				sfBool3 = !(prevCtrl.CancelPending)
+			}
+			sfBool2 = sfBool3
+		}
+		sfBool1 = sfBool2
+	}
+	if !(sfBool1) {
 		a.turnMu.Unlock()
 		return nil, actorrt.ErrGuardRejected
 	}
-	ticketID := actorrt.SetPeek(nextCtrl.PendingReleases)
+	ticketID := prevCtrl.InFlight
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 			a.turnMu.Unlock()
@@ -1138,7 +876,1216 @@ func (a *MergeActor) runSweepReleasesOnce(ctx context.Context, req SweepReleases
 		dirty = false
 	}
 	a.turnMu.Unlock()
-	sfEval1, sfEvalErr1 := a.fx.ReleaseClaim(ticketID)
+	sfEval1, sfEvalErr1 := a.fx.TrackTask(ticketID)
+	if sfEvalErr1 != nil {
+		return nil, sfEvalErr1
+	}
+	a.turnMu.Lock()
+	env4, err := a.loadEnvelope(ctx)
+	if err != nil {
+		a.turnMu.Unlock()
+		return nil, err
+	}
+	prevCtrl = env4.Control
+	nextCtrl = cloneMergeCtrl(prevCtrl)
+	nextDom = env4.Domain
+	nextOutbox = env4.Outbox
+	nextOutboxSeq = env4.NextOutboxSeq
+	dirty = false
+	outcome := sfEval1
+	switch outcome {
+	case MergePollPending:
+		sfBool5 := prevCtrl.InFlight == ticketID
+		if sfBool5 {
+			sfBool5 = prevCtrl.DispatchPhase != "IDLE"
+		}
+		sfBool6 := sfBool5
+		if sfBool6 {
+			sfBool6 = prevCtrl.DispatchPhase != "ADOPTING"
+		}
+		if sfBool6 {
+			sfDomIn6, sfCloneErr6 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr6 != nil {
+				a.turnMu.Unlock()
+				return nil, sfCloneErr6
+			}
+			sfDom6, _, sfErr6 := a.logic.TaskPending(prevCtrl, sfDomIn6, req)
+			if sfErr6 != nil {
+				a.turnMu.Unlock()
+				return nil, sfErr6
+			}
+			nextDom = sfDom6
+			dirty = true
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.armReminder(ctx, "merge-task-poll", time.Minute); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env7, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env7.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env7.Domain
+			nextOutbox = env7.Outbox
+			nextOutboxSeq = env7.NextOutboxSeq
+			dirty = false
+		}
+	case MergePollTerminal:
+		sfBool8 := prevCtrl.InFlight == ticketID
+		if sfBool8 {
+			sfBool8 = prevCtrl.DispatchPhase != "IDLE"
+		}
+		sfBool9 := sfBool8
+		if sfBool9 {
+			sfBool9 = prevCtrl.DispatchPhase != "ADOPTING"
+		}
+		if sfBool9 {
+			sfDomIn7, sfCloneErr7 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr7 != nil {
+				a.turnMu.Unlock()
+				return nil, sfCloneErr7
+			}
+			sfDom7, _, sfErr7 := a.logic.TaskTerminal(prevCtrl, sfDomIn7, req)
+			if sfErr7 != nil {
+				a.turnMu.Unlock()
+				return nil, sfErr7
+			}
+			nextDom = sfDom7
+			dirty = true
+			nextCtrl.CancelPending = false
+			dirty = true
+			nextCtrl.DispatchPhase = "ADOPTING"
+			dirty = true
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-cancel-retry"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env10, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env10.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env10.Domain
+			nextOutbox = env10.Outbox
+			nextOutboxSeq = env10.NextOutboxSeq
+			dirty = false
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-task-poll"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env11, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env11.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env11.Domain
+			nextOutbox = env11.Outbox
+			nextOutboxSeq = env11.NextOutboxSeq
+			dirty = false
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if a.rt.Config().RelayPublisher != nil {
+				a.publishWake(ctx, "AdoptTerminal", "terminal_received")
+			} else {
+				a.loopMu.Lock()
+				a.sfLoop_AdoptTerminal = true
+				a.loopMu.Unlock()
+			}
+			a.sfMu.Lock()
+			a.sfWake_TrackTask = true
+			a.sfMu.Unlock()
+			a.turnMu.Lock()
+			env12, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env12.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env12.Domain
+			nextOutbox = env12.Outbox
+			nextOutboxSeq = env12.NextOutboxSeq
+			dirty = false
+		}
+	case MergePollMissing:
+		sfBool13 := prevCtrl.DispatchPhase == "CANCELING"
+		if sfBool13 {
+			sfBool13 = prevCtrl.InFlight == ticketID
+		}
+		if sfBool13 {
+			sfDomIn8, sfCloneErr8 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr8 != nil {
+				a.turnMu.Unlock()
+				return nil, sfCloneErr8
+			}
+			sfDom8, _, sfErr8 := a.logic.TaskCancelMissing(prevCtrl, sfDomIn8, req)
+			if sfErr8 != nil {
+				a.turnMu.Unlock()
+				return nil, sfErr8
+			}
+			nextDom = sfDom8
+			dirty = true
+			nextCtrl.CancelPending = false
+			dirty = true
+			nextCtrl.DispatchPhase = "IDLE"
+			dirty = true
+			nextCtrl.InFlight = "none"
+			dirty = true
+			nextCtrl.TicketRuns = actorrt.MapSet(nextCtrl.TicketRuns, ticketID, "none")
+			dirty = true
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-cancel-retry"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env14, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env14.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env14.Domain
+			nextOutbox = env14.Outbox
+			nextOutboxSeq = env14.NextOutboxSeq
+			dirty = false
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-task-poll"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env15, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env15.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env15.Domain
+			nextOutbox = env15.Outbox
+			nextOutboxSeq = env15.NextOutboxSeq
+			dirty = false
+			if actorrt.SeqLen(nextCtrl.Queue) > 0 {
+				if dirty {
+					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+						a.turnMu.Unlock()
+						return nil, err
+					}
+					dirty = false
+				}
+				a.turnMu.Unlock()
+				if a.rt.Config().RelayPublisher != nil {
+					a.publishWake(ctx, "TryDispatch", "cancel_missing")
+				} else {
+					a.loopMu.Lock()
+					a.sfLoop_TryDispatch = true
+					a.loopMu.Unlock()
+				}
+				a.sfMu.Lock()
+				a.sfWake_TrackTask = true
+				a.sfMu.Unlock()
+				a.turnMu.Lock()
+				env16, err := a.loadEnvelope(ctx)
+				if err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				prevCtrl = env16.Control
+				nextCtrl = cloneMergeCtrl(prevCtrl)
+				nextDom = env16.Domain
+				nextOutbox = env16.Outbox
+				nextOutboxSeq = env16.NextOutboxSeq
+				dirty = false
+			}
+		}
+		sfBool17 := prevCtrl.DispatchPhase == "RUNNING"
+		if sfBool17 {
+			sfBool17 = prevCtrl.InFlight == ticketID
+		}
+		if sfBool17 {
+			sfDomIn9, sfCloneErr9 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr9 != nil {
+				a.turnMu.Unlock()
+				return nil, sfCloneErr9
+			}
+			sfDom9, _, sfErr9 := a.logic.TaskMissing(prevCtrl, sfDomIn9, req)
+			if sfErr9 != nil {
+				a.turnMu.Unlock()
+				return nil, sfErr9
+			}
+			nextDom = sfDom9
+			dirty = true
+			nextCtrl.CancelPending = false
+			dirty = true
+			nextCtrl.DispatchPhase = "IDLE"
+			dirty = true
+			nextCtrl.InFlight = "none"
+			dirty = true
+			nextOutboxSeq++
+			nextOutbox = append(nextOutbox, protocol.OutboxEnvelope{
+				MessageID:       fmt.Sprintf("%s|%s|%d", a.Type(), a.ID(), nextOutboxSeq),
+				Boundary:        protocol.HandoffBoundary("MERGE_TO_RUN"),
+				SenderActorType: a.Type(),
+				SenderActorID:   a.ID(),
+				TargetActorType: "RunActor",
+				TargetActorID:   actorrt.MapGet(nextCtrl.TicketRuns, ticketID),
+				TargetMethod:    "OnMergeCandidateResult",
+				CorrelationID:   ticketID,
+				CreatedAt:       time.Now().UTC(),
+			})
+			dirty = true
+			nextCtrl.TicketRuns = actorrt.MapSet(nextCtrl.TicketRuns, ticketID, "none")
+			dirty = true
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-cancel-retry"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env18, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env18.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env18.Domain
+			nextOutbox = env18.Outbox
+			nextOutboxSeq = env18.NextOutboxSeq
+			dirty = false
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-task-poll"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env19, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env19.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env19.Domain
+			nextOutbox = env19.Outbox
+			nextOutboxSeq = env19.NextOutboxSeq
+			dirty = false
+			if actorrt.SeqLen(nextCtrl.Queue) > 0 {
+				if dirty {
+					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+						a.turnMu.Unlock()
+						return nil, err
+					}
+					dirty = false
+				}
+				a.turnMu.Unlock()
+				if a.rt.Config().RelayPublisher != nil {
+					a.publishWake(ctx, "TryDispatch", "task_missing")
+				} else {
+					a.loopMu.Lock()
+					a.sfLoop_TryDispatch = true
+					a.loopMu.Unlock()
+				}
+				a.sfMu.Lock()
+				a.sfWake_TrackTask = true
+				a.sfMu.Unlock()
+				a.turnMu.Lock()
+				env20, err := a.loadEnvelope(ctx)
+				if err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				prevCtrl = env20.Control
+				nextCtrl = cloneMergeCtrl(prevCtrl)
+				nextDom = env20.Domain
+				nextOutbox = env20.Outbox
+				nextOutboxSeq = env20.NextOutboxSeq
+				dirty = false
+			}
+		}
+	case MergePollUnknown:
+		sfBool21 := prevCtrl.DispatchPhase == "CANCELING"
+		if sfBool21 {
+			sfBool21 = prevCtrl.InFlight == ticketID
+		}
+		if sfBool21 {
+			sfDomIn10, sfCloneErr10 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr10 != nil {
+				a.turnMu.Unlock()
+				return nil, sfCloneErr10
+			}
+			sfDom10, _, sfErr10 := a.logic.TaskCancelMissing(prevCtrl, sfDomIn10, req)
+			if sfErr10 != nil {
+				a.turnMu.Unlock()
+				return nil, sfErr10
+			}
+			nextDom = sfDom10
+			dirty = true
+			nextCtrl.CancelPending = false
+			dirty = true
+			nextCtrl.DispatchPhase = "IDLE"
+			dirty = true
+			nextCtrl.InFlight = "none"
+			dirty = true
+			nextOutboxSeq++
+			nextOutbox = append(nextOutbox, protocol.OutboxEnvelope{
+				MessageID:       fmt.Sprintf("%s|%s|%d", a.Type(), a.ID(), nextOutboxSeq),
+				Boundary:        protocol.HandoffBoundary("MERGE_TO_RUN"),
+				SenderActorType: a.Type(),
+				SenderActorID:   a.ID(),
+				TargetActorType: "RunActor",
+				TargetActorID:   actorrt.MapGet(nextCtrl.TicketRuns, ticketID),
+				TargetMethod:    "OnMergeCandidateResult",
+				CorrelationID:   ticketID,
+				CreatedAt:       time.Now().UTC(),
+			})
+			dirty = true
+			nextCtrl.TicketRuns = actorrt.MapSet(nextCtrl.TicketRuns, ticketID, "none")
+			dirty = true
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-cancel-retry"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env22, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env22.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env22.Domain
+			nextOutbox = env22.Outbox
+			nextOutboxSeq = env22.NextOutboxSeq
+			dirty = false
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-task-poll"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env23, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env23.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env23.Domain
+			nextOutbox = env23.Outbox
+			nextOutboxSeq = env23.NextOutboxSeq
+			dirty = false
+			if actorrt.SeqLen(nextCtrl.Queue) > 0 {
+				if dirty {
+					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+						a.turnMu.Unlock()
+						return nil, err
+					}
+					dirty = false
+				}
+				a.turnMu.Unlock()
+				if a.rt.Config().RelayPublisher != nil {
+					a.publishWake(ctx, "TryDispatch", "cancel_result_unknown")
+				} else {
+					a.loopMu.Lock()
+					a.sfLoop_TryDispatch = true
+					a.loopMu.Unlock()
+				}
+				a.sfMu.Lock()
+				a.sfWake_TrackTask = true
+				a.sfMu.Unlock()
+				a.turnMu.Lock()
+				env24, err := a.loadEnvelope(ctx)
+				if err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				prevCtrl = env24.Control
+				nextCtrl = cloneMergeCtrl(prevCtrl)
+				nextDom = env24.Domain
+				nextOutbox = env24.Outbox
+				nextOutboxSeq = env24.NextOutboxSeq
+				dirty = false
+			}
+		}
+		sfBool25 := prevCtrl.DispatchPhase == "RUNNING"
+		if sfBool25 {
+			sfBool25 = prevCtrl.InFlight == ticketID
+		}
+		if sfBool25 {
+			sfDomIn11, sfCloneErr11 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr11 != nil {
+				a.turnMu.Unlock()
+				return nil, sfCloneErr11
+			}
+			sfDom11, _, sfErr11 := a.logic.TaskMissing(prevCtrl, sfDomIn11, req)
+			if sfErr11 != nil {
+				a.turnMu.Unlock()
+				return nil, sfErr11
+			}
+			nextDom = sfDom11
+			dirty = true
+			nextCtrl.CancelPending = false
+			dirty = true
+			nextCtrl.DispatchPhase = "IDLE"
+			dirty = true
+			nextCtrl.InFlight = "none"
+			dirty = true
+			nextOutboxSeq++
+			nextOutbox = append(nextOutbox, protocol.OutboxEnvelope{
+				MessageID:       fmt.Sprintf("%s|%s|%d", a.Type(), a.ID(), nextOutboxSeq),
+				Boundary:        protocol.HandoffBoundary("MERGE_TO_RUN"),
+				SenderActorType: a.Type(),
+				SenderActorID:   a.ID(),
+				TargetActorType: "RunActor",
+				TargetActorID:   actorrt.MapGet(nextCtrl.TicketRuns, ticketID),
+				TargetMethod:    "OnMergeCandidateResult",
+				CorrelationID:   ticketID,
+				CreatedAt:       time.Now().UTC(),
+			})
+			dirty = true
+			nextCtrl.TicketRuns = actorrt.MapSet(nextCtrl.TicketRuns, ticketID, "none")
+			dirty = true
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-cancel-retry"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env26, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env26.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env26.Domain
+			nextOutbox = env26.Outbox
+			nextOutboxSeq = env26.NextOutboxSeq
+			dirty = false
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-task-poll"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env27, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env27.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env27.Domain
+			nextOutbox = env27.Outbox
+			nextOutboxSeq = env27.NextOutboxSeq
+			dirty = false
+			if actorrt.SeqLen(nextCtrl.Queue) > 0 {
+				if dirty {
+					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+						a.turnMu.Unlock()
+						return nil, err
+					}
+					dirty = false
+				}
+				a.turnMu.Unlock()
+				if a.rt.Config().RelayPublisher != nil {
+					a.publishWake(ctx, "TryDispatch", "task_result_unknown")
+				} else {
+					a.loopMu.Lock()
+					a.sfLoop_TryDispatch = true
+					a.loopMu.Unlock()
+				}
+				a.sfMu.Lock()
+				a.sfWake_TrackTask = true
+				a.sfMu.Unlock()
+				a.turnMu.Lock()
+				env28, err := a.loadEnvelope(ctx)
+				if err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				prevCtrl = env28.Control
+				nextCtrl = cloneMergeCtrl(prevCtrl)
+				nextDom = env28.Domain
+				nextOutbox = env28.Outbox
+				nextOutboxSeq = env28.NextOutboxSeq
+				dirty = false
+			}
+		}
+	case MergePollRetry:
+		sfBool29 := prevCtrl.InFlight == ticketID
+		if sfBool29 {
+			sfBool29 = prevCtrl.DispatchPhase != "IDLE"
+		}
+		sfBool30 := sfBool29
+		if sfBool30 {
+			sfBool30 = prevCtrl.DispatchPhase != "ADOPTING"
+		}
+		if sfBool30 {
+			sfDomIn12, sfCloneErr12 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr12 != nil {
+				a.turnMu.Unlock()
+				return nil, sfCloneErr12
+			}
+			sfDom12, _, sfErr12 := a.logic.TaskRetry(prevCtrl, sfDomIn12, req)
+			if sfErr12 != nil {
+				a.turnMu.Unlock()
+				return nil, sfErr12
+			}
+			nextDom = sfDom12
+			dirty = true
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.armReminder(ctx, "merge-task-poll", time.Minute); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env31, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env31.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env31.Domain
+			nextOutbox = env31.Outbox
+			nextOutboxSeq = env31.NextOutboxSeq
+			dirty = false
+		}
+	}
+	if dirty {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+			a.turnMu.Unlock()
+			return nil, err
+		}
+		dirty = false
+	}
+	a.turnMu.Unlock()
+	if err := a.flushOutbox(ctx, sm); err != nil {
+		return nil, err
+	}
+	return &TrackTaskAck{}, nil
+}
+
+// AdoptTerminal coalesces re-entrant calls onto the running stack frame, then hands
+// control to a fresh turn in the same stack frame while a wake is pending.
+func (a *MergeActor) AdoptTerminal(ctx context.Context, req AdoptTerminalRequest) (*AdoptTerminalAck, error) {
+	defer a.drainWakeLoop(ctx)
+	a.sfMu.Lock()
+	if a.sfRunning_AdoptTerminal {
+		// A turn is already running: coalesce instead of queueing a nested turn
+		// and ask the running frame to re-read the state once more.
+		a.sfWake_AdoptTerminal = true
+		a.sfMu.Unlock()
+		return coalescedAdoptTerminalResp(), nil
+	}
+	a.sfRunning_AdoptTerminal = true
+	a.sfMu.Unlock()
+
+	var lastResp *AdoptTerminalAck
+	var hasLastResp bool
+	for {
+		a.sfMu.Lock()
+		a.sfWake_AdoptTerminal = false
+		a.sfMu.Unlock()
+
+		resp, err := a.runAdoptTerminalOnce(ctx, req)
+		if err != nil {
+			a.sfMu.Lock()
+			a.sfRunning_AdoptTerminal = false
+			a.sfMu.Unlock()
+			if hasLastResp && errors.Is(err, actorrt.ErrGuardRejected) {
+				// A wake raised by the previous turn asked for one more pass, but the
+				// guard now reports that turn as already satisfied. The state it wanted
+				// to advance is durably committed, so this frame keeps the response it
+				// already produced instead of failing a turn that succeeded.
+				return lastResp, nil
+			}
+			return nil, err
+		}
+		lastResp = resp
+		hasLastResp = true
+
+		a.sfMu.Lock()
+		woken := a.sfWake_AdoptTerminal
+		if !woken {
+			a.sfRunning_AdoptTerminal = false
+		}
+		a.sfMu.Unlock()
+		if !woken {
+			return resp, nil
+		}
+	}
+}
+
+// runAdoptTerminalOnce executes exactly one AdoptTerminal turn on this stack frame.
+func (a *MergeActor) runAdoptTerminalOnce(ctx context.Context, req AdoptTerminalRequest) (*AdoptTerminalAck, error) {
+	a.turnMu.Lock()
+	sm := a.GetStateManager()
+	env0, err := a.loadEnvelope(ctx)
+	if err != nil {
+		a.turnMu.Unlock()
+		return nil, err
+	}
+	prevCtrl := env0.Control
+	nextCtrl := cloneMergeCtrl(prevCtrl)
+	nextDom := env0.Domain
+	nextOutbox := env0.Outbox
+	nextOutboxSeq := env0.NextOutboxSeq
+	dirty := false
+	sfBool1 := prevCtrl.DispatchPhase == "ADOPTING"
+	if sfBool1 {
+		sfBool1 = prevCtrl.InFlight != "none"
+	}
+	if !(sfBool1) {
+		a.turnMu.Unlock()
+		return nil, actorrt.ErrGuardRejected
+	}
+	ticketID := prevCtrl.InFlight
+	if dirty {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+			a.turnMu.Unlock()
+			return nil, err
+		}
+		dirty = false
+	}
+	a.turnMu.Unlock()
+	sfEval1, sfEvalErr1 := a.fx.AdoptTerminal(ticketID)
+	if sfEvalErr1 != nil {
+		return nil, sfEvalErr1
+	}
+	a.turnMu.Lock()
+	env2, err := a.loadEnvelope(ctx)
+	if err != nil {
+		a.turnMu.Unlock()
+		return nil, err
+	}
+	prevCtrl = env2.Control
+	nextCtrl = cloneMergeCtrl(prevCtrl)
+	nextDom = env2.Domain
+	nextOutbox = env2.Outbox
+	nextOutboxSeq = env2.NextOutboxSeq
+	dirty = false
+	outcome := sfEval1
+	switch outcome {
+	case MergeAdoptRetry:
+		sfBool3 := prevCtrl.DispatchPhase == "ADOPTING"
+		if sfBool3 {
+			sfBool3 = prevCtrl.InFlight == ticketID
+		}
+		if sfBool3 {
+			sfDomIn13, sfCloneErr13 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr13 != nil {
+				a.turnMu.Unlock()
+				return nil, sfCloneErr13
+			}
+			sfDom13, _, sfErr13 := a.logic.AdoptRetry(prevCtrl, sfDomIn13, req)
+			if sfErr13 != nil {
+				a.turnMu.Unlock()
+				return nil, sfErr13
+			}
+			nextDom = sfDom13
+			dirty = true
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.armReminder(ctx, "merge-adopt-retry", time.Minute); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env4, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env4.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env4.Domain
+			nextOutbox = env4.Outbox
+			nextOutboxSeq = env4.NextOutboxSeq
+			dirty = false
+		}
+	case MergeAdoptCompleted:
+		sfBool5 := prevCtrl.DispatchPhase == "ADOPTING"
+		if sfBool5 {
+			sfBool5 = prevCtrl.InFlight == ticketID
+		}
+		if sfBool5 {
+			sfDomIn14, sfCloneErr14 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr14 != nil {
+				a.turnMu.Unlock()
+				return nil, sfCloneErr14
+			}
+			sfDom14, _, sfErr14 := a.logic.AdoptCompleted(prevCtrl, sfDomIn14, req)
+			if sfErr14 != nil {
+				a.turnMu.Unlock()
+				return nil, sfErr14
+			}
+			nextDom = sfDom14
+			dirty = true
+			nextCtrl.CancelPending = false
+			dirty = true
+			nextOutboxSeq++
+			nextOutbox = append(nextOutbox, protocol.OutboxEnvelope{
+				MessageID:       fmt.Sprintf("%s|%s|%d", a.Type(), a.ID(), nextOutboxSeq),
+				Boundary:        protocol.HandoffBoundary("MERGE_TO_RUN"),
+				SenderActorType: a.Type(),
+				SenderActorID:   a.ID(),
+				TargetActorType: "RunActor",
+				TargetActorID:   actorrt.MapGet(nextCtrl.TicketRuns, ticketID),
+				TargetMethod:    "OnMergeCandidateResult",
+				CorrelationID:   ticketID,
+				CreatedAt:       time.Now().UTC(),
+			})
+			dirty = true
+			nextCtrl.PendingAcks = actorrt.SetInsert(nextCtrl.PendingAcks, ticketID)
+			dirty = true
+			nextCtrl.TicketRuns = actorrt.MapSet(nextCtrl.TicketRuns, ticketID, "none")
+			dirty = true
+			nextCtrl.DispatchPhase = "IDLE"
+			dirty = true
+			nextCtrl.InFlight = "none"
+			dirty = true
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-adopt-retry"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env6, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env6.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env6.Domain
+			nextOutbox = env6.Outbox
+			nextOutboxSeq = env6.NextOutboxSeq
+			dirty = false
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-task-poll"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env7, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env7.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env7.Domain
+			nextOutbox = env7.Outbox
+			nextOutboxSeq = env7.NextOutboxSeq
+			dirty = false
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if a.rt.Config().RelayPublisher != nil {
+				a.publishWake(ctx, "AckTerminal", "terminal_adopted")
+			} else {
+				a.loopMu.Lock()
+				a.sfLoop_AckTerminal = true
+				a.loopMu.Unlock()
+			}
+			a.sfMu.Lock()
+			a.sfWake_AdoptTerminal = true
+			a.sfMu.Unlock()
+			a.turnMu.Lock()
+			env8, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env8.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env8.Domain
+			nextOutbox = env8.Outbox
+			nextOutboxSeq = env8.NextOutboxSeq
+			dirty = false
+			if actorrt.SeqLen(nextCtrl.Queue) > 0 {
+				if dirty {
+					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+						a.turnMu.Unlock()
+						return nil, err
+					}
+					dirty = false
+				}
+				a.turnMu.Unlock()
+				if a.rt.Config().RelayPublisher != nil {
+					a.publishWake(ctx, "TryDispatch", "terminal_adopted")
+				} else {
+					a.loopMu.Lock()
+					a.sfLoop_TryDispatch = true
+					a.loopMu.Unlock()
+				}
+				a.sfMu.Lock()
+				a.sfWake_AdoptTerminal = true
+				a.sfMu.Unlock()
+				a.turnMu.Lock()
+				env9, err := a.loadEnvelope(ctx)
+				if err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				prevCtrl = env9.Control
+				nextCtrl = cloneMergeCtrl(prevCtrl)
+				nextDom = env9.Domain
+				nextOutbox = env9.Outbox
+				nextOutboxSeq = env9.NextOutboxSeq
+				dirty = false
+			}
+		}
+	case MergeAdoptCancelled:
+		sfBool10 := prevCtrl.DispatchPhase == "ADOPTING"
+		if sfBool10 {
+			sfBool10 = prevCtrl.InFlight == ticketID
+		}
+		if sfBool10 {
+			sfDomIn15, sfCloneErr15 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr15 != nil {
+				a.turnMu.Unlock()
+				return nil, sfCloneErr15
+			}
+			sfDom15, _, sfErr15 := a.logic.AdoptCancelled(prevCtrl, sfDomIn15, req)
+			if sfErr15 != nil {
+				a.turnMu.Unlock()
+				return nil, sfErr15
+			}
+			nextDom = sfDom15
+			dirty = true
+			nextCtrl.CancelPending = false
+			dirty = true
+			nextCtrl.PendingAcks = actorrt.SetInsert(nextCtrl.PendingAcks, ticketID)
+			dirty = true
+			nextCtrl.TicketRuns = actorrt.MapSet(nextCtrl.TicketRuns, ticketID, "none")
+			dirty = true
+			nextCtrl.DispatchPhase = "IDLE"
+			dirty = true
+			nextCtrl.InFlight = "none"
+			dirty = true
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-adopt-retry"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env11, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env11.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env11.Domain
+			nextOutbox = env11.Outbox
+			nextOutboxSeq = env11.NextOutboxSeq
+			dirty = false
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-task-poll"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env12, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env12.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env12.Domain
+			nextOutbox = env12.Outbox
+			nextOutboxSeq = env12.NextOutboxSeq
+			dirty = false
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if a.rt.Config().RelayPublisher != nil {
+				a.publishWake(ctx, "AckTerminal", "terminal_adopted_cancelled")
+			} else {
+				a.loopMu.Lock()
+				a.sfLoop_AckTerminal = true
+				a.loopMu.Unlock()
+			}
+			a.sfMu.Lock()
+			a.sfWake_AdoptTerminal = true
+			a.sfMu.Unlock()
+			a.turnMu.Lock()
+			env13, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env13.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env13.Domain
+			nextOutbox = env13.Outbox
+			nextOutboxSeq = env13.NextOutboxSeq
+			dirty = false
+			if actorrt.SeqLen(nextCtrl.Queue) > 0 {
+				if dirty {
+					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+						a.turnMu.Unlock()
+						return nil, err
+					}
+					dirty = false
+				}
+				a.turnMu.Unlock()
+				if a.rt.Config().RelayPublisher != nil {
+					a.publishWake(ctx, "TryDispatch", "terminal_adopted_cancelled")
+				} else {
+					a.loopMu.Lock()
+					a.sfLoop_TryDispatch = true
+					a.loopMu.Unlock()
+				}
+				a.sfMu.Lock()
+				a.sfWake_AdoptTerminal = true
+				a.sfMu.Unlock()
+				a.turnMu.Lock()
+				env14, err := a.loadEnvelope(ctx)
+				if err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				prevCtrl = env14.Control
+				nextCtrl = cloneMergeCtrl(prevCtrl)
+				nextDom = env14.Domain
+				nextOutbox = env14.Outbox
+				nextOutboxSeq = env14.NextOutboxSeq
+				dirty = false
+			}
+		}
+	}
+	if dirty {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+			a.turnMu.Unlock()
+			return nil, err
+		}
+		dirty = false
+	}
+	a.turnMu.Unlock()
+	if err := a.flushOutbox(ctx, sm); err != nil {
+		return nil, err
+	}
+	return &AdoptTerminalAck{}, nil
+}
+
+// AckTerminal coalesces re-entrant calls onto the running stack frame, then hands
+// control to a fresh turn in the same stack frame while a wake is pending.
+func (a *MergeActor) AckTerminal(ctx context.Context, req AckTerminalRequest) (*AckTerminalAck, error) {
+	defer a.drainWakeLoop(ctx)
+	a.sfMu.Lock()
+	if a.sfRunning_AckTerminal {
+		// A turn is already running: coalesce instead of queueing a nested turn
+		// and ask the running frame to re-read the state once more.
+		a.sfWake_AckTerminal = true
+		a.sfMu.Unlock()
+		return coalescedAckTerminalResp(), nil
+	}
+	a.sfRunning_AckTerminal = true
+	a.sfMu.Unlock()
+
+	var lastResp *AckTerminalAck
+	var hasLastResp bool
+	for {
+		a.sfMu.Lock()
+		a.sfWake_AckTerminal = false
+		a.sfMu.Unlock()
+
+		resp, err := a.runAckTerminalOnce(ctx, req)
+		if err != nil {
+			a.sfMu.Lock()
+			a.sfRunning_AckTerminal = false
+			a.sfMu.Unlock()
+			if hasLastResp && errors.Is(err, actorrt.ErrGuardRejected) {
+				// A wake raised by the previous turn asked for one more pass, but the
+				// guard now reports that turn as already satisfied. The state it wanted
+				// to advance is durably committed, so this frame keeps the response it
+				// already produced instead of failing a turn that succeeded.
+				return lastResp, nil
+			}
+			return nil, err
+		}
+		lastResp = resp
+		hasLastResp = true
+
+		a.sfMu.Lock()
+		woken := a.sfWake_AckTerminal
+		if !woken {
+			a.sfRunning_AckTerminal = false
+		}
+		a.sfMu.Unlock()
+		if !woken {
+			return resp, nil
+		}
+	}
+}
+
+// runAckTerminalOnce executes exactly one AckTerminal turn on this stack frame.
+func (a *MergeActor) runAckTerminalOnce(ctx context.Context, req AckTerminalRequest) (*AckTerminalAck, error) {
+	a.turnMu.Lock()
+	sm := a.GetStateManager()
+	env0, err := a.loadEnvelope(ctx)
+	if err != nil {
+		a.turnMu.Unlock()
+		return nil, err
+	}
+	prevCtrl := env0.Control
+	nextCtrl := cloneMergeCtrl(prevCtrl)
+	nextDom := env0.Domain
+	nextOutbox := env0.Outbox
+	nextOutboxSeq := env0.NextOutboxSeq
+	dirty := false
+	if !(actorrt.SetLen(nextCtrl.PendingAcks) > 0) {
+		a.turnMu.Unlock()
+		return nil, actorrt.ErrGuardRejected
+	}
+	ticketID := actorrt.SetPeek(nextCtrl.PendingAcks)
+	if dirty {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+			a.turnMu.Unlock()
+			return nil, err
+		}
+		dirty = false
+	}
+	a.turnMu.Unlock()
+	sfEval1, sfEvalErr1 := a.fx.AckTaskTerminal(ticketID)
 	if sfEvalErr1 != nil {
 		return nil, sfEvalErr1
 	}
@@ -1156,67 +2103,23 @@ func (a *MergeActor) runSweepReleasesOnce(ctx context.Context, req SweepReleases
 	dirty = false
 	outcome := sfEval1
 	switch outcome {
-	case MergeReleaseFreed, MergeReleaseEmpty:
-		nextCtrl.PendingReleases = actorrt.SetRemove(nextCtrl.PendingReleases, ticketID)
-		dirty = true
-		if actorrt.SetLen(nextCtrl.PendingReleases) > 0 {
-			if dirty {
-				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				dirty = false
-			}
-			a.turnMu.Unlock()
-			a.publishWake(ctx, "SweepReleases", "drain_next")
-			a.sfMu.Lock()
-			a.sfWake_SweepReleases = true
-			a.sfMu.Unlock()
-			a.turnMu.Lock()
-			env2, err := a.loadEnvelope(ctx)
-			if err != nil {
+	case MergeAckAccepted:
+		if actorrt.SetHas(nextCtrl.PendingAcks, ticketID) {
+			sfDomIn16, sfCloneErr16 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr16 != nil {
 				a.turnMu.Unlock()
-				return nil, err
+				return nil, sfCloneErr16
 			}
-			prevCtrl = env2.Control
-			nextCtrl = cloneMergeCtrl(prevCtrl)
-			nextDom = env2.Domain
-			nextOutbox = env2.Outbox
-			nextOutboxSeq = env2.NextOutboxSeq
-			dirty = false
-		} else {
-			if dirty {
-				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				dirty = false
-			}
-			a.turnMu.Unlock()
-			if reminderErr := a.cancelReminder(ctx, "merge-claim-release-retry"); reminderErr != nil {
-				return nil, reminderErr
-			}
-			a.turnMu.Lock()
-			env3, err := a.loadEnvelope(ctx)
-			if err != nil {
+			sfDom16, _, sfErr16 := a.logic.AckAccepted(prevCtrl, sfDomIn16, req)
+			if sfErr16 != nil {
 				a.turnMu.Unlock()
-				return nil, err
+				return nil, sfErr16
 			}
-			prevCtrl = env3.Control
-			nextCtrl = cloneMergeCtrl(prevCtrl)
-			nextDom = env3.Domain
-			nextOutbox = env3.Outbox
-			nextOutboxSeq = env3.NextOutboxSeq
-			dirty = false
-			sfBool4 := prevCtrl.DispatchPhase == "IDLE"
-			if sfBool4 {
-				sfBool4 = prevCtrl.InFlight == "none"
-			}
-			sfBool5 := sfBool4
-			if sfBool5 {
-				sfBool5 = actorrt.SeqLen(nextCtrl.Queue) > 0
-			}
-			if sfBool5 {
+			nextDom = sfDom16
+			dirty = true
+			nextCtrl.PendingAcks = actorrt.SetRemove(nextCtrl.PendingAcks, ticketID)
+			dirty = true
+			if actorrt.SetLen(nextCtrl.PendingAcks) > 0 {
 				if dirty {
 					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 						a.turnMu.Unlock()
@@ -1225,24 +2128,101 @@ func (a *MergeActor) runSweepReleasesOnce(ctx context.Context, req SweepReleases
 					dirty = false
 				}
 				a.turnMu.Unlock()
-				if reminderErr := a.armReminder(ctx, "merge-slot-retry", time.Minute); reminderErr != nil {
-					return nil, reminderErr
-				}
+				a.publishWake(ctx, "AckTerminal", "drain_next")
+				a.sfMu.Lock()
+				a.sfWake_AckTerminal = true
+				a.sfMu.Unlock()
 				a.turnMu.Lock()
-				env6, err := a.loadEnvelope(ctx)
+				env2, err := a.loadEnvelope(ctx)
 				if err != nil {
 					a.turnMu.Unlock()
 					return nil, err
 				}
-				prevCtrl = env6.Control
+				prevCtrl = env2.Control
 				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env6.Domain
-				nextOutbox = env6.Outbox
-				nextOutboxSeq = env6.NextOutboxSeq
+				nextDom = env2.Domain
+				nextOutbox = env2.Outbox
+				nextOutboxSeq = env2.NextOutboxSeq
 				dirty = false
+			} else {
+				if dirty {
+					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+						a.turnMu.Unlock()
+						return nil, err
+					}
+					dirty = false
+				}
+				a.turnMu.Unlock()
+				if reminderErr := a.cancelReminder(ctx, "merge-task-ack-retry"); reminderErr != nil {
+					return nil, reminderErr
+				}
+				a.turnMu.Lock()
+				env3, err := a.loadEnvelope(ctx)
+				if err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				prevCtrl = env3.Control
+				nextCtrl = cloneMergeCtrl(prevCtrl)
+				nextDom = env3.Domain
+				nextOutbox = env3.Outbox
+				nextOutboxSeq = env3.NextOutboxSeq
+				dirty = false
+				sfBool4 := prevCtrl.DispatchPhase == "IDLE"
+				if sfBool4 {
+					sfBool4 = prevCtrl.InFlight == "none"
+				}
+				sfBool5 := sfBool4
+				if sfBool5 {
+					sfBool5 = actorrt.SeqLen(nextCtrl.Queue) > 0
+				}
+				if sfBool5 {
+					if dirty {
+						if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+							a.turnMu.Unlock()
+							return nil, err
+						}
+						dirty = false
+					}
+					a.turnMu.Unlock()
+					if a.rt.Config().RelayPublisher != nil {
+						a.publishWake(ctx, "TryDispatch", "ack_drained")
+					} else {
+						a.loopMu.Lock()
+						a.sfLoop_TryDispatch = true
+						a.loopMu.Unlock()
+					}
+					a.sfMu.Lock()
+					a.sfWake_AckTerminal = true
+					a.sfMu.Unlock()
+					a.turnMu.Lock()
+					env6, err := a.loadEnvelope(ctx)
+					if err != nil {
+						a.turnMu.Unlock()
+						return nil, err
+					}
+					prevCtrl = env6.Control
+					nextCtrl = cloneMergeCtrl(prevCtrl)
+					nextDom = env6.Domain
+					nextOutbox = env6.Outbox
+					nextOutboxSeq = env6.NextOutboxSeq
+					dirty = false
+				}
 			}
 		}
-	case MergeReleaseRetained:
+	case MergeAckRetry:
+		sfDomIn17, sfCloneErr17 := actorrt.CloneDomain(nextDom)
+		if sfCloneErr17 != nil {
+			a.turnMu.Unlock()
+			return nil, sfCloneErr17
+		}
+		sfDom17, _, sfErr17 := a.logic.AckRetry(prevCtrl, sfDomIn17, req)
+		if sfErr17 != nil {
+			a.turnMu.Unlock()
+			return nil, sfErr17
+		}
+		nextDom = sfDom17
+		dirty = true
 		if dirty {
 			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
@@ -1251,7 +2231,7 @@ func (a *MergeActor) runSweepReleasesOnce(ctx context.Context, req SweepReleases
 			dirty = false
 		}
 		a.turnMu.Unlock()
-		if reminderErr := a.armReminder(ctx, "merge-claim-release-retry", time.Minute); reminderErr != nil {
+		if reminderErr := a.armReminder(ctx, "merge-task-ack-retry", time.Minute); reminderErr != nil {
 			return nil, reminderErr
 		}
 		a.turnMu.Lock()
@@ -1266,6 +2246,113 @@ func (a *MergeActor) runSweepReleasesOnce(ctx context.Context, req SweepReleases
 		nextOutbox = env7.Outbox
 		nextOutboxSeq = env7.NextOutboxSeq
 		dirty = false
+	case MergeAckAbsent:
+		if actorrt.SetHas(nextCtrl.PendingAcks, ticketID) {
+			sfDomIn18, sfCloneErr18 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr18 != nil {
+				a.turnMu.Unlock()
+				return nil, sfCloneErr18
+			}
+			sfDom18, _, sfErr18 := a.logic.AckAbsent(prevCtrl, sfDomIn18, req)
+			if sfErr18 != nil {
+				a.turnMu.Unlock()
+				return nil, sfErr18
+			}
+			nextDom = sfDom18
+			dirty = true
+			nextCtrl.PendingAcks = actorrt.SetRemove(nextCtrl.PendingAcks, ticketID)
+			dirty = true
+			if actorrt.SetLen(nextCtrl.PendingAcks) > 0 {
+				if dirty {
+					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+						a.turnMu.Unlock()
+						return nil, err
+					}
+					dirty = false
+				}
+				a.turnMu.Unlock()
+				a.publishWake(ctx, "AckTerminal", "drain_next")
+				a.sfMu.Lock()
+				a.sfWake_AckTerminal = true
+				a.sfMu.Unlock()
+				a.turnMu.Lock()
+				env8, err := a.loadEnvelope(ctx)
+				if err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				prevCtrl = env8.Control
+				nextCtrl = cloneMergeCtrl(prevCtrl)
+				nextDom = env8.Domain
+				nextOutbox = env8.Outbox
+				nextOutboxSeq = env8.NextOutboxSeq
+				dirty = false
+			} else {
+				if dirty {
+					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+						a.turnMu.Unlock()
+						return nil, err
+					}
+					dirty = false
+				}
+				a.turnMu.Unlock()
+				if reminderErr := a.cancelReminder(ctx, "merge-task-ack-retry"); reminderErr != nil {
+					return nil, reminderErr
+				}
+				a.turnMu.Lock()
+				env9, err := a.loadEnvelope(ctx)
+				if err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				prevCtrl = env9.Control
+				nextCtrl = cloneMergeCtrl(prevCtrl)
+				nextDom = env9.Domain
+				nextOutbox = env9.Outbox
+				nextOutboxSeq = env9.NextOutboxSeq
+				dirty = false
+				sfBool10 := prevCtrl.DispatchPhase == "IDLE"
+				if sfBool10 {
+					sfBool10 = prevCtrl.InFlight == "none"
+				}
+				sfBool11 := sfBool10
+				if sfBool11 {
+					sfBool11 = actorrt.SeqLen(nextCtrl.Queue) > 0
+				}
+				if sfBool11 {
+					if dirty {
+						if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+							a.turnMu.Unlock()
+							return nil, err
+						}
+						dirty = false
+					}
+					a.turnMu.Unlock()
+					if a.rt.Config().RelayPublisher != nil {
+						a.publishWake(ctx, "TryDispatch", "ack_drained")
+					} else {
+						a.loopMu.Lock()
+						a.sfLoop_TryDispatch = true
+						a.loopMu.Unlock()
+					}
+					a.sfMu.Lock()
+					a.sfWake_AckTerminal = true
+					a.sfMu.Unlock()
+					a.turnMu.Lock()
+					env12, err := a.loadEnvelope(ctx)
+					if err != nil {
+						a.turnMu.Unlock()
+						return nil, err
+					}
+					prevCtrl = env12.Control
+					nextCtrl = cloneMergeCtrl(prevCtrl)
+					nextDom = env12.Domain
+					nextOutbox = env12.Outbox
+					nextOutboxSeq = env12.NextOutboxSeq
+					dirty = false
+				}
+			}
+		}
 	}
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -1278,7 +2365,7 @@ func (a *MergeActor) runSweepReleasesOnce(ctx context.Context, req SweepReleases
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return &SweepReleasesAck{}, nil
+	return &AckTerminalAck{}, nil
 }
 
 // AdmitTicket handles one AdmitTicket turn on this actor instance.
@@ -1299,29 +2386,25 @@ func (a *MergeActor) AdmitTicket(ctx context.Context, req AdmitTicketRequest) (*
 	dirty := false
 	sfBool1 := req.TicketID != ""
 	if sfBool1 {
-		sfBool1 = req.ClaimKey != ""
+		sfBool1 = req.RunID != ""
 	}
-	sfBool2 := sfBool1
-	if sfBool2 {
-		sfBool2 = req.RunID != ""
-	}
-	if !(sfBool2) {
+	if !(sfBool1) {
 		a.turnMu.Unlock()
 		return nil, actorrt.ErrGuardRejected
 	}
-	sfDomIn6, sfCloneErr6 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr6 != nil {
+	sfDomIn19, sfCloneErr19 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr19 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr6
+		return nil, sfCloneErr19
 	}
-	sfDom6, sfOut6, _, sfErr6 := a.logic.ClassifyEnqueue(prevCtrl, sfDomIn6, req)
-	if sfErr6 != nil {
+	sfDom19, sfOut19, _, sfErr19 := a.logic.ClassifyEnqueue(prevCtrl, sfDomIn19, req)
+	if sfErr19 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr6
+		return nil, sfErr19
 	}
-	nextDom = sfDom6
+	nextDom = sfDom19
 	dirty = true
-	outcome := sfOut6
+	outcome := sfOut19
 	switch outcome {
 	case MergeEnqueueAccepted:
 		if !(!(actorrt.SeqHas(nextCtrl.Queue, req.TicketID))) {
@@ -1330,10 +2413,12 @@ func (a *MergeActor) AdmitTicket(ctx context.Context, req AdmitTicketRequest) (*
 			sm.Flush(ctx)
 			return nil, actorrt.ErrBranchContractViolation
 		}
-		if prevCtrl.InFlight != req.TicketID {
+		sfBool2 := prevCtrl.InFlight != req.TicketID
+		if sfBool2 {
+			sfBool2 = !(actorrt.SetHas(nextCtrl.PendingAcks, req.TicketID))
+		}
+		if sfBool2 {
 			nextCtrl.Queue = actorrt.SeqAppend(nextCtrl.Queue, req.TicketID)
-			dirty = true
-			nextCtrl.TicketClaims = actorrt.MapSet(nextCtrl.TicketClaims, req.TicketID, req.ClaimKey)
 			dirty = true
 			nextCtrl.TicketRuns = actorrt.MapSet(nextCtrl.TicketRuns, req.TicketID, req.RunID)
 			dirty = true
@@ -1415,8 +2500,8 @@ func (a *MergeActor) AdmitTicket(ctx context.Context, req AdmitTicketRequest) (*
 	return &AdmitTicketAck{}, nil
 }
 
-// ReportOutcome handles one ReportOutcome turn on this actor instance.
-func (a *MergeActor) ReportOutcome(ctx context.Context, req ReportOutcomeRequest) (*ReportOutcomeAck, error) {
+// CancelQueuedTicket handles one CancelQueuedTicket turn on this actor instance.
+func (a *MergeActor) CancelQueuedTicket(ctx context.Context, req CancelTicketRequest) (*CancelTicketAck, error) {
 	defer a.drainWakeLoop(ctx)
 	a.turnMu.Lock()
 	sm := a.GetStateManager()
@@ -1431,135 +2516,31 @@ func (a *MergeActor) ReportOutcome(ctx context.Context, req ReportOutcomeRequest
 	nextOutbox := env0.Outbox
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	if !(req.TicketID != "") {
+	sfBool1 := req.TicketID != ""
+	if sfBool1 {
+		sfBool1 = actorrt.SeqHas(nextCtrl.Queue, req.TicketID)
+	}
+	if !(sfBool1) {
 		a.turnMu.Unlock()
 		return nil, actorrt.ErrGuardRejected
 	}
-	sfDomIn7, sfCloneErr7 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr7 != nil {
+	sfDomIn20, sfCloneErr20 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr20 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr7
+		return nil, sfCloneErr20
 	}
-	sfDom7, sfOut7, _, sfErr7 := a.logic.ClassifyReport(prevCtrl, sfDomIn7, req)
-	if sfErr7 != nil {
+	sfDom20, _, sfErr20 := a.logic.CancelledPending(prevCtrl, sfDomIn20, req)
+	if sfErr20 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr7
+		return nil, sfErr20
 	}
-	nextDom = sfDom7
+	nextDom = sfDom20
 	dirty = true
-	outcome := sfOut7
-	switch outcome {
-	case MergeReportSettled:
-		if prevCtrl.InFlight == req.TicketID {
-			if actorrt.MapGet(nextCtrl.TicketClaims, req.TicketID) != "none" {
-				nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, req.TicketID)
-				dirty = true
-				if dirty {
-					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					dirty = false
-				}
-				a.turnMu.Unlock()
-				if reminderErr := a.armReminder(ctx, "merge-claim-release-retry", time.Minute); reminderErr != nil {
-					return nil, reminderErr
-				}
-				a.turnMu.Lock()
-				env1, err := a.loadEnvelope(ctx)
-				if err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				prevCtrl = env1.Control
-				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env1.Domain
-				nextOutbox = env1.Outbox
-				nextOutboxSeq = env1.NextOutboxSeq
-				dirty = false
-				if dirty {
-					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					dirty = false
-				}
-				a.turnMu.Unlock()
-				if a.rt.Config().RelayPublisher != nil {
-					a.publishWake(ctx, "SweepReleases", "candidate_done")
-				} else {
-					a.loopMu.Lock()
-					a.sfLoop_SweepReleases = true
-					a.loopMu.Unlock()
-				}
-				a.turnMu.Lock()
-				env2, err := a.loadEnvelope(ctx)
-				if err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				prevCtrl = env2.Control
-				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env2.Domain
-				nextOutbox = env2.Outbox
-				nextOutboxSeq = env2.NextOutboxSeq
-				dirty = false
-			}
-			nextCtrl.Queue = actorrt.SeqRemove(nextCtrl.Queue, req.TicketID)
-			dirty = true
-			nextCtrl.DispatchPhase = "IDLE"
-			dirty = true
-			nextCtrl.InFlight = "none"
-			dirty = true
-			nextCtrl.InFlightClaim = "none"
-			dirty = true
-			nextCtrl.TicketClaims = actorrt.MapSet(nextCtrl.TicketClaims, req.TicketID, "none")
-			dirty = true
-			nextOutboxSeq++
-			nextOutbox = append(nextOutbox, protocol.OutboxEnvelope{
-				MessageID:       fmt.Sprintf("%s|%s|%d", a.Type(), a.ID(), nextOutboxSeq),
-				Boundary:        protocol.HandoffBoundary("MERGE_TO_RUN"),
-				SenderActorType: a.Type(),
-				SenderActorID:   a.ID(),
-				TargetActorType: "RunActor",
-				TargetActorID:   actorrt.MapGet(nextCtrl.TicketRuns, req.TicketID),
-				TargetMethod:    "OnMergeCandidateResult",
-				CorrelationID:   req.TicketID,
-				CreatedAt:       time.Now().UTC(),
-			})
-			dirty = true
-			nextCtrl.TicketRuns = actorrt.MapSet(nextCtrl.TicketRuns, req.TicketID, "none")
-			dirty = true
-			if actorrt.SeqLen(nextCtrl.Queue) > 0 {
-				if dirty {
-					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					dirty = false
-				}
-				a.turnMu.Unlock()
-				if a.rt.Config().RelayPublisher != nil {
-					a.publishWake(ctx, "TryDispatch", "candidate_done")
-				} else {
-					a.loopMu.Lock()
-					a.sfLoop_TryDispatch = true
-					a.loopMu.Unlock()
-				}
-				a.turnMu.Lock()
-				env3, err := a.loadEnvelope(ctx)
-				if err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				prevCtrl = env3.Control
-				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env3.Domain
-				nextOutbox = env3.Outbox
-				nextOutboxSeq = env3.NextOutboxSeq
-				dirty = false
-			}
-		}
+	nextCtrl.Queue = actorrt.SeqRemove(nextCtrl.Queue, req.TicketID)
+	dirty = true
+	nextCtrl.TicketRuns = actorrt.MapSet(nextCtrl.TicketRuns, req.TicketID, "none")
+	dirty = true
+	if actorrt.SeqLen(nextCtrl.Queue) == 0 {
 		if dirty {
 			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
@@ -1568,11 +2549,27 @@ func (a *MergeActor) ReportOutcome(ctx context.Context, req ReportOutcomeRequest
 			dirty = false
 		}
 		a.turnMu.Unlock()
-		if err := a.flushOutbox(ctx, sm); err != nil {
+		if reminderErr := a.cancelReminder(ctx, "merge-slot-retry"); reminderErr != nil {
+			return nil, reminderErr
+		}
+		a.turnMu.Lock()
+		env2, err := a.loadEnvelope(ctx)
+		if err != nil {
+			a.turnMu.Unlock()
 			return nil, err
 		}
-		return &ReportOutcomeAck{Accepted: true}, nil
-	case MergeReportStale:
+		prevCtrl = env2.Control
+		nextCtrl = cloneMergeCtrl(prevCtrl)
+		nextDom = env2.Domain
+		nextOutbox = env2.Outbox
+		nextOutboxSeq = env2.NextOutboxSeq
+		dirty = false
+	}
+	sfBool3 := prevCtrl.DispatchPhase == "IDLE"
+	if sfBool3 {
+		sfBool3 = actorrt.SeqLen(nextCtrl.Queue) > 0
+	}
+	if sfBool3 {
 		if dirty {
 			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
@@ -1581,10 +2578,25 @@ func (a *MergeActor) ReportOutcome(ctx context.Context, req ReportOutcomeRequest
 			dirty = false
 		}
 		a.turnMu.Unlock()
-		if err := a.flushOutbox(ctx, sm); err != nil {
+		if a.rt.Config().RelayPublisher != nil {
+			a.publishWake(ctx, "TryDispatch", "cancel_advance")
+		} else {
+			a.loopMu.Lock()
+			a.sfLoop_TryDispatch = true
+			a.loopMu.Unlock()
+		}
+		a.turnMu.Lock()
+		env4, err := a.loadEnvelope(ctx)
+		if err != nil {
+			a.turnMu.Unlock()
 			return nil, err
 		}
-		return &ReportOutcomeAck{Accepted: false}, nil
+		prevCtrl = env4.Control
+		nextCtrl = cloneMergeCtrl(prevCtrl)
+		nextDom = env4.Domain
+		nextOutbox = env4.Outbox
+		nextOutboxSeq = env4.NextOutboxSeq
+		dirty = false
 	}
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -1597,11 +2609,11 @@ func (a *MergeActor) ReportOutcome(ctx context.Context, req ReportOutcomeRequest
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return &ReportOutcomeAck{}, nil
+	return &CancelTicketAck{CancelledPending: true}, nil
 }
 
-// CancelTicket handles one CancelTicket turn on this actor instance.
-func (a *MergeActor) CancelTicket(ctx context.Context, req CancelTicketRequest) (*CancelTicketAck, error) {
+// RequestCancelInFlight handles one RequestCancelInFlight turn on this actor instance.
+func (a *MergeActor) RequestCancelInFlight(ctx context.Context, req CancelTicketRequest) (*CancelTicketAck, error) {
 	defer a.drainWakeLoop(ctx)
 	a.turnMu.Lock()
 	sm := a.GetStateManager()
@@ -1616,120 +2628,45 @@ func (a *MergeActor) CancelTicket(ctx context.Context, req CancelTicketRequest) 
 	nextOutbox := env0.Outbox
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	if !(req.TicketID != "") {
+	sfBool1 := req.TicketID != ""
+	if sfBool1 {
+		sfBool1 = prevCtrl.InFlight == req.TicketID
+	}
+	sfBool2 := sfBool1
+	if sfBool2 {
+		sfBool3 := prevCtrl.DispatchPhase == "SUBMITTING"
+		if !sfBool3 {
+			sfBool3 = prevCtrl.DispatchPhase == "RUNNING"
+		}
+		sfBool4 := sfBool3
+		if !sfBool4 {
+			sfBool4 = prevCtrl.DispatchPhase == "CANCELING"
+		}
+		sfBool2 = sfBool4
+	}
+	if !(sfBool2) {
 		a.turnMu.Unlock()
 		return nil, actorrt.ErrGuardRejected
 	}
-	sfDomIn8, sfCloneErr8 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr8 != nil {
+	sfDomIn21, sfCloneErr21 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr21 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr8
+		return nil, sfCloneErr21
 	}
-	sfDom8, sfOut8, _, sfErr8 := a.logic.ClassifyCancel(prevCtrl, sfDomIn8, req)
-	if sfErr8 != nil {
+	sfDom21, sfOut21, _, sfErr21 := a.logic.CancelIntent(prevCtrl, sfDomIn21, req)
+	if sfErr21 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr8
+		return nil, sfErr21
 	}
-	nextDom = sfDom8
+	nextDom = sfDom21
 	dirty = true
-	outcome := sfOut8
+	outcome := sfOut21
 	switch outcome {
-	case MergeCancelQueued:
-		if actorrt.SeqHas(nextCtrl.Queue, req.TicketID) {
-			if actorrt.MapGet(nextCtrl.TicketClaims, req.TicketID) != "none" {
-				nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, req.TicketID)
-				dirty = true
-				if dirty {
-					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					dirty = false
-				}
-				a.turnMu.Unlock()
-				if reminderErr := a.armReminder(ctx, "merge-claim-release-retry", time.Minute); reminderErr != nil {
-					return nil, reminderErr
-				}
-				a.turnMu.Lock()
-				env1, err := a.loadEnvelope(ctx)
-				if err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				prevCtrl = env1.Control
-				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env1.Domain
-				nextOutbox = env1.Outbox
-				nextOutboxSeq = env1.NextOutboxSeq
-				dirty = false
-				if dirty {
-					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					dirty = false
-				}
-				a.turnMu.Unlock()
-				if a.rt.Config().RelayPublisher != nil {
-					a.publishWake(ctx, "SweepReleases", "cancel_by_run")
-				} else {
-					a.loopMu.Lock()
-					a.sfLoop_SweepReleases = true
-					a.loopMu.Unlock()
-				}
-				a.turnMu.Lock()
-				env2, err := a.loadEnvelope(ctx)
-				if err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				prevCtrl = env2.Control
-				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env2.Domain
-				nextOutbox = env2.Outbox
-				nextOutboxSeq = env2.NextOutboxSeq
-				dirty = false
-			}
-			nextCtrl.Queue = actorrt.SeqRemove(nextCtrl.Queue, req.TicketID)
-			dirty = true
-			nextCtrl.TicketClaims = actorrt.MapSet(nextCtrl.TicketClaims, req.TicketID, "none")
-			dirty = true
-			nextCtrl.TicketRuns = actorrt.MapSet(nextCtrl.TicketRuns, req.TicketID, "none")
-			dirty = true
-			sfBool3 := prevCtrl.DispatchPhase == "IDLE"
-			if sfBool3 {
-				sfBool3 = actorrt.SeqLen(nextCtrl.Queue) > 0
-			}
-			if sfBool3 {
-				if dirty {
-					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					dirty = false
-				}
-				a.turnMu.Unlock()
-				if a.rt.Config().RelayPublisher != nil {
-					a.publishWake(ctx, "TryDispatch", "cancel_advance")
-				} else {
-					a.loopMu.Lock()
-					a.sfLoop_TryDispatch = true
-					a.loopMu.Unlock()
-				}
-				a.turnMu.Lock()
-				env4, err := a.loadEnvelope(ctx)
-				if err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				prevCtrl = env4.Control
-				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env4.Domain
-				nextOutbox = env4.Outbox
-				nextOutboxSeq = env4.NextOutboxSeq
-				dirty = false
-			}
-		}
+	case MergeCancelIntentRecorded:
+		nextCtrl.CancelPending = true
+		dirty = true
+		nextCtrl.DispatchPhase = "CANCELING"
+		dirty = true
 		if dirty {
 			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
@@ -1738,131 +2675,26 @@ func (a *MergeActor) CancelTicket(ctx context.Context, req CancelTicketRequest) 
 			dirty = false
 		}
 		a.turnMu.Unlock()
-		if err := a.flushOutbox(ctx, sm); err != nil {
+		if a.rt.Config().RelayPublisher != nil {
+			a.publishWake(ctx, "CancelInFlightTask", "cancel_requested")
+		} else {
+			a.loopMu.Lock()
+			a.sfLoop_CancelInFlightTask = true
+			a.loopMu.Unlock()
+		}
+		a.turnMu.Lock()
+		env5, err := a.loadEnvelope(ctx)
+		if err != nil {
+			a.turnMu.Unlock()
 			return nil, err
 		}
-		return &CancelTicketAck{CancelledPending: true}, nil
-	case MergeCancelInFlight:
-		if prevCtrl.InFlight == req.TicketID {
-			if actorrt.MapGet(nextCtrl.TicketClaims, req.TicketID) != "none" {
-				nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, req.TicketID)
-				dirty = true
-				if dirty {
-					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					dirty = false
-				}
-				a.turnMu.Unlock()
-				if reminderErr := a.armReminder(ctx, "merge-claim-release-retry", time.Minute); reminderErr != nil {
-					return nil, reminderErr
-				}
-				a.turnMu.Lock()
-				env5, err := a.loadEnvelope(ctx)
-				if err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				prevCtrl = env5.Control
-				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env5.Domain
-				nextOutbox = env5.Outbox
-				nextOutboxSeq = env5.NextOutboxSeq
-				dirty = false
-				if dirty {
-					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					dirty = false
-				}
-				a.turnMu.Unlock()
-				if a.rt.Config().RelayPublisher != nil {
-					a.publishWake(ctx, "SweepReleases", "cancel_in_flight")
-				} else {
-					a.loopMu.Lock()
-					a.sfLoop_SweepReleases = true
-					a.loopMu.Unlock()
-				}
-				a.turnMu.Lock()
-				env6, err := a.loadEnvelope(ctx)
-				if err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				prevCtrl = env6.Control
-				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env6.Domain
-				nextOutbox = env6.Outbox
-				nextOutboxSeq = env6.NextOutboxSeq
-				dirty = false
-			}
-			nextCtrl.TicketClaims = actorrt.MapSet(nextCtrl.TicketClaims, req.TicketID, "none")
-			dirty = true
-			nextCtrl.TicketRuns = actorrt.MapSet(nextCtrl.TicketRuns, req.TicketID, "none")
-			dirty = true
-			nextCtrl.DispatchPhase = "IDLE"
-			dirty = true
-			nextCtrl.InFlight = "none"
-			dirty = true
-			nextCtrl.InFlightClaim = "none"
-			dirty = true
-			if actorrt.SeqLen(nextCtrl.Queue) > 0 {
-				if dirty {
-					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					dirty = false
-				}
-				a.turnMu.Unlock()
-				if a.rt.Config().RelayPublisher != nil {
-					a.publishWake(ctx, "TryDispatch", "cancel_advance")
-				} else {
-					a.loopMu.Lock()
-					a.sfLoop_TryDispatch = true
-					a.loopMu.Unlock()
-				}
-				a.turnMu.Lock()
-				env7, err := a.loadEnvelope(ctx)
-				if err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				prevCtrl = env7.Control
-				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env7.Domain
-				nextOutbox = env7.Outbox
-				nextOutboxSeq = env7.NextOutboxSeq
-				dirty = false
-			}
-		}
-		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			dirty = false
-		}
-		a.turnMu.Unlock()
-		if err := a.flushOutbox(ctx, sm); err != nil {
-			return nil, err
-		}
-		return &CancelTicketAck{CancelledInFlight: true}, nil
-	case MergeCancelAbsent:
-		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			dirty = false
-		}
-		a.turnMu.Unlock()
-		if err := a.flushOutbox(ctx, sm); err != nil {
-			return nil, err
-		}
-		return &CancelTicketAck{}, nil
+		prevCtrl = env5.Control
+		nextCtrl = cloneMergeCtrl(prevCtrl)
+		nextDom = env5.Domain
+		nextOutbox = env5.Outbox
+		nextOutboxSeq = env5.NextOutboxSeq
+		dirty = false
+	case MergeCancelIntentRejected:
 	}
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -1875,12 +2707,62 @@ func (a *MergeActor) CancelTicket(ctx context.Context, req CancelTicketRequest) 
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return &CancelTicketAck{}, nil
+	return &CancelTicketAck{CancelledInFlight: true}, nil
 }
 
-// WorkerDeadTicket handles one WorkerDeadTicket turn on this actor instance.
-func (a *MergeActor) WorkerDeadTicket(ctx context.Context, req WorkerDeadTicketRequest) (*WorkerDeadTicketAck, error) {
+// CancelInFlightTask coalesces re-entrant calls onto the running stack frame, then hands
+// control to a fresh turn in the same stack frame while a wake is pending.
+func (a *MergeActor) CancelInFlightTask(ctx context.Context, req CancelTicketRequest) (*CancelTicketAck, error) {
 	defer a.drainWakeLoop(ctx)
+	a.sfMu.Lock()
+	if a.sfRunning_CancelInFlightTask {
+		// A turn is already running: coalesce instead of queueing a nested turn
+		// and ask the running frame to re-read the state once more.
+		a.sfWake_CancelInFlightTask = true
+		a.sfMu.Unlock()
+		return coalescedCancelInFlightTaskResp(), nil
+	}
+	a.sfRunning_CancelInFlightTask = true
+	a.sfMu.Unlock()
+
+	var lastResp *CancelTicketAck
+	var hasLastResp bool
+	for {
+		a.sfMu.Lock()
+		a.sfWake_CancelInFlightTask = false
+		a.sfMu.Unlock()
+
+		resp, err := a.runCancelInFlightTaskOnce(ctx, req)
+		if err != nil {
+			a.sfMu.Lock()
+			a.sfRunning_CancelInFlightTask = false
+			a.sfMu.Unlock()
+			if hasLastResp && errors.Is(err, actorrt.ErrGuardRejected) {
+				// A wake raised by the previous turn asked for one more pass, but the
+				// guard now reports that turn as already satisfied. The state it wanted
+				// to advance is durably committed, so this frame keeps the response it
+				// already produced instead of failing a turn that succeeded.
+				return lastResp, nil
+			}
+			return nil, err
+		}
+		lastResp = resp
+		hasLastResp = true
+
+		a.sfMu.Lock()
+		woken := a.sfWake_CancelInFlightTask
+		if !woken {
+			a.sfRunning_CancelInFlightTask = false
+		}
+		a.sfMu.Unlock()
+		if !woken {
+			return resp, nil
+		}
+	}
+}
+
+// runCancelInFlightTaskOnce executes exactly one CancelInFlightTask turn on this stack frame.
+func (a *MergeActor) runCancelInFlightTaskOnce(ctx context.Context, req CancelTicketRequest) (*CancelTicketAck, error) {
 	a.turnMu.Lock()
 	sm := a.GetStateManager()
 	env0, err := a.loadEnvelope(ctx)
@@ -1894,87 +2776,68 @@ func (a *MergeActor) WorkerDeadTicket(ctx context.Context, req WorkerDeadTicketR
 	nextOutbox := env0.Outbox
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	if !(req.TicketID != "") {
+	sfBool1 := prevCtrl.CancelPending
+	if sfBool1 {
+		sfBool1 = prevCtrl.InFlight != "none"
+	}
+	sfBool2 := sfBool1
+	if sfBool2 {
+		sfBool2 = prevCtrl.DispatchPhase == "CANCELING"
+	}
+	if !(sfBool2) {
 		a.turnMu.Unlock()
 		return nil, actorrt.ErrGuardRejected
 	}
-	sfDomIn9, sfCloneErr9 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr9 != nil {
-		a.turnMu.Unlock()
-		return nil, sfCloneErr9
+	ticketID := prevCtrl.InFlight
+	if dirty {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+			a.turnMu.Unlock()
+			return nil, err
+		}
+		dirty = false
 	}
-	sfDom9, sfOut9, _, sfErr9 := a.logic.ClassifyWorkerDead(prevCtrl, sfDomIn9, req)
-	if sfErr9 != nil {
-		a.turnMu.Unlock()
-		return nil, sfErr9
+	a.turnMu.Unlock()
+	sfEval1, sfEvalErr1 := a.fx.CancelTask(ticketID)
+	if sfEvalErr1 != nil {
+		return nil, sfEvalErr1
 	}
-	nextDom = sfDom9
-	dirty = true
-	outcome := sfOut9
+	a.turnMu.Lock()
+	env3, err := a.loadEnvelope(ctx)
+	if err != nil {
+		a.turnMu.Unlock()
+		return nil, err
+	}
+	prevCtrl = env3.Control
+	nextCtrl = cloneMergeCtrl(prevCtrl)
+	nextDom = env3.Domain
+	nextOutbox = env3.Outbox
+	nextOutboxSeq = env3.NextOutboxSeq
+	dirty = false
+	outcome := sfEval1
 	switch outcome {
-	case MergeWorkerDeadRequeued:
-		if prevCtrl.InFlight == req.TicketID {
-			if actorrt.MapGet(nextCtrl.TicketClaims, req.TicketID) != "none" {
-				nextCtrl.PendingReleases = actorrt.SetInsert(nextCtrl.PendingReleases, req.TicketID)
-				dirty = true
-				if dirty {
-					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					dirty = false
-				}
+	case MergeCancelTaskRequested:
+		sfBool4 := prevCtrl.InFlight == ticketID
+		if sfBool4 {
+			sfBool4 = prevCtrl.DispatchPhase == "CANCELING"
+		}
+		sfBool5 := sfBool4
+		if sfBool5 {
+			sfBool5 = prevCtrl.CancelPending
+		}
+		if sfBool5 {
+			sfDomIn22, sfCloneErr22 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr22 != nil {
 				a.turnMu.Unlock()
-				if reminderErr := a.armReminder(ctx, "merge-claim-release-retry", time.Minute); reminderErr != nil {
-					return nil, reminderErr
-				}
-				a.turnMu.Lock()
-				env1, err := a.loadEnvelope(ctx)
-				if err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				prevCtrl = env1.Control
-				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env1.Domain
-				nextOutbox = env1.Outbox
-				nextOutboxSeq = env1.NextOutboxSeq
-				dirty = false
-				if dirty {
-					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-						a.turnMu.Unlock()
-						return nil, err
-					}
-					dirty = false
-				}
-				a.turnMu.Unlock()
-				if a.rt.Config().RelayPublisher != nil {
-					a.publishWake(ctx, "SweepReleases", "worker_dead")
-				} else {
-					a.loopMu.Lock()
-					a.sfLoop_SweepReleases = true
-					a.loopMu.Unlock()
-				}
-				a.turnMu.Lock()
-				env2, err := a.loadEnvelope(ctx)
-				if err != nil {
-					a.turnMu.Unlock()
-					return nil, err
-				}
-				prevCtrl = env2.Control
-				nextCtrl = cloneMergeCtrl(prevCtrl)
-				nextDom = env2.Domain
-				nextOutbox = env2.Outbox
-				nextOutboxSeq = env2.NextOutboxSeq
-				dirty = false
+				return nil, sfCloneErr22
 			}
-			nextCtrl.DispatchPhase = "IDLE"
+			sfDom22, _, sfErr22 := a.logic.CancelRequested(prevCtrl, sfDomIn22, req)
+			if sfErr22 != nil {
+				a.turnMu.Unlock()
+				return nil, sfErr22
+			}
+			nextDom = sfDom22
 			dirty = true
-			nextCtrl.InFlight = "none"
-			dirty = true
-			nextCtrl.InFlightClaim = "none"
-			dirty = true
-			nextCtrl.Queue = actorrt.SeqPrepend(req.TicketID, nextCtrl.Queue)
+			nextCtrl.CancelPending = false
 			dirty = true
 			if dirty {
 				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -1984,51 +2847,354 @@ func (a *MergeActor) WorkerDeadTicket(ctx context.Context, req WorkerDeadTicketR
 				dirty = false
 			}
 			a.turnMu.Unlock()
-			if a.rt.Config().RelayPublisher != nil {
-				a.publishWake(ctx, "TryDispatch", "worker_dead")
-			} else {
-				a.loopMu.Lock()
-				a.sfLoop_TryDispatch = true
-				a.loopMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-cancel-retry"); reminderErr != nil {
+				return nil, reminderErr
 			}
 			a.turnMu.Lock()
-			env3, err := a.loadEnvelope(ctx)
+			env6, err := a.loadEnvelope(ctx)
 			if err != nil {
 				a.turnMu.Unlock()
 				return nil, err
 			}
-			prevCtrl = env3.Control
+			prevCtrl = env6.Control
 			nextCtrl = cloneMergeCtrl(prevCtrl)
-			nextDom = env3.Domain
-			nextOutbox = env3.Outbox
-			nextOutboxSeq = env3.NextOutboxSeq
+			nextDom = env6.Domain
+			nextOutbox = env6.Outbox
+			nextOutboxSeq = env6.NextOutboxSeq
 			dirty = false
-		}
-		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.armReminder(ctx, "merge-task-poll", time.Minute); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env7, err := a.loadEnvelope(ctx)
+			if err != nil {
 				a.turnMu.Unlock()
 				return nil, err
 			}
+			prevCtrl = env7.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env7.Domain
+			nextOutbox = env7.Outbox
+			nextOutboxSeq = env7.NextOutboxSeq
 			dirty = false
-		}
-		a.turnMu.Unlock()
-		if err := a.flushOutbox(ctx, sm); err != nil {
-			return nil, err
-		}
-		return &WorkerDeadTicketAck{Requeued: true}, nil
-	case MergeWorkerDeadIgnored:
-		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if a.rt.Config().RelayPublisher != nil {
+				a.publishWake(ctx, "TrackTask", "cancel_requested")
+			} else {
+				a.loopMu.Lock()
+				a.sfLoop_TrackTask = true
+				a.loopMu.Unlock()
+			}
+			a.sfMu.Lock()
+			a.sfWake_CancelInFlightTask = true
+			a.sfMu.Unlock()
+			a.turnMu.Lock()
+			env8, err := a.loadEnvelope(ctx)
+			if err != nil {
 				a.turnMu.Unlock()
 				return nil, err
 			}
+			prevCtrl = env8.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env8.Domain
+			nextOutbox = env8.Outbox
+			nextOutboxSeq = env8.NextOutboxSeq
 			dirty = false
 		}
-		a.turnMu.Unlock()
-		if err := a.flushOutbox(ctx, sm); err != nil {
-			return nil, err
+	case MergeCancelTaskRetry:
+		sfBool9 := prevCtrl.InFlight == ticketID
+		if sfBool9 {
+			sfBool9 = prevCtrl.DispatchPhase == "CANCELING"
 		}
-		return &WorkerDeadTicketAck{}, nil
+		sfBool10 := sfBool9
+		if sfBool10 {
+			sfBool10 = prevCtrl.CancelPending
+		}
+		if sfBool10 {
+			sfDomIn23, sfCloneErr23 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr23 != nil {
+				a.turnMu.Unlock()
+				return nil, sfCloneErr23
+			}
+			sfDom23, _, sfErr23 := a.logic.CancelRetry(prevCtrl, sfDomIn23, req)
+			if sfErr23 != nil {
+				a.turnMu.Unlock()
+				return nil, sfErr23
+			}
+			nextDom = sfDom23
+			dirty = true
+			nextCtrl.CancelPending = true
+			dirty = true
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.armReminder(ctx, "merge-cancel-retry", time.Minute); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env11, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env11.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env11.Domain
+			nextOutbox = env11.Outbox
+			nextOutboxSeq = env11.NextOutboxSeq
+			dirty = false
+		}
+	case MergeCancelTaskMissing:
+		sfBool12 := prevCtrl.InFlight == ticketID
+		if sfBool12 {
+			sfBool12 = prevCtrl.DispatchPhase == "CANCELING"
+		}
+		sfBool13 := sfBool12
+		if sfBool13 {
+			sfBool13 = prevCtrl.CancelPending
+		}
+		if sfBool13 {
+			sfDomIn24, sfCloneErr24 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr24 != nil {
+				a.turnMu.Unlock()
+				return nil, sfCloneErr24
+			}
+			sfDom24, _, sfErr24 := a.logic.CancelMissing(prevCtrl, sfDomIn24, req)
+			if sfErr24 != nil {
+				a.turnMu.Unlock()
+				return nil, sfErr24
+			}
+			nextDom = sfDom24
+			dirty = true
+			nextCtrl.CancelPending = false
+			dirty = true
+			nextCtrl.DispatchPhase = "IDLE"
+			dirty = true
+			nextCtrl.InFlight = "none"
+			dirty = true
+			nextCtrl.TicketRuns = actorrt.MapSet(nextCtrl.TicketRuns, ticketID, "none")
+			dirty = true
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-cancel-retry"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env14, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env14.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env14.Domain
+			nextOutbox = env14.Outbox
+			nextOutboxSeq = env14.NextOutboxSeq
+			dirty = false
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-task-poll"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env15, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env15.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env15.Domain
+			nextOutbox = env15.Outbox
+			nextOutboxSeq = env15.NextOutboxSeq
+			dirty = false
+			if actorrt.SeqLen(nextCtrl.Queue) > 0 {
+				if dirty {
+					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+						a.turnMu.Unlock()
+						return nil, err
+					}
+					dirty = false
+				}
+				a.turnMu.Unlock()
+				if a.rt.Config().RelayPublisher != nil {
+					a.publishWake(ctx, "TryDispatch", "cancel_missing")
+				} else {
+					a.loopMu.Lock()
+					a.sfLoop_TryDispatch = true
+					a.loopMu.Unlock()
+				}
+				a.sfMu.Lock()
+				a.sfWake_CancelInFlightTask = true
+				a.sfMu.Unlock()
+				a.turnMu.Lock()
+				env16, err := a.loadEnvelope(ctx)
+				if err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				prevCtrl = env16.Control
+				nextCtrl = cloneMergeCtrl(prevCtrl)
+				nextDom = env16.Domain
+				nextOutbox = env16.Outbox
+				nextOutboxSeq = env16.NextOutboxSeq
+				dirty = false
+			}
+		}
+	case MergeCancelTaskUnknown:
+		sfBool17 := prevCtrl.InFlight == ticketID
+		if sfBool17 {
+			sfBool17 = prevCtrl.DispatchPhase == "CANCELING"
+		}
+		sfBool18 := sfBool17
+		if sfBool18 {
+			sfBool18 = prevCtrl.CancelPending
+		}
+		if sfBool18 {
+			sfDomIn25, sfCloneErr25 := actorrt.CloneDomain(nextDom)
+			if sfCloneErr25 != nil {
+				a.turnMu.Unlock()
+				return nil, sfCloneErr25
+			}
+			sfDom25, _, sfErr25 := a.logic.CancelMissing(prevCtrl, sfDomIn25, req)
+			if sfErr25 != nil {
+				a.turnMu.Unlock()
+				return nil, sfErr25
+			}
+			nextDom = sfDom25
+			dirty = true
+			nextCtrl.CancelPending = false
+			dirty = true
+			nextCtrl.DispatchPhase = "IDLE"
+			dirty = true
+			nextCtrl.InFlight = "none"
+			dirty = true
+			nextOutboxSeq++
+			nextOutbox = append(nextOutbox, protocol.OutboxEnvelope{
+				MessageID:       fmt.Sprintf("%s|%s|%d", a.Type(), a.ID(), nextOutboxSeq),
+				Boundary:        protocol.HandoffBoundary("MERGE_TO_RUN"),
+				SenderActorType: a.Type(),
+				SenderActorID:   a.ID(),
+				TargetActorType: "RunActor",
+				TargetActorID:   actorrt.MapGet(nextCtrl.TicketRuns, ticketID),
+				TargetMethod:    "OnMergeCandidateResult",
+				CorrelationID:   ticketID,
+				CreatedAt:       time.Now().UTC(),
+			})
+			dirty = true
+			nextCtrl.TicketRuns = actorrt.MapSet(nextCtrl.TicketRuns, ticketID, "none")
+			dirty = true
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-cancel-retry"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env19, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env19.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env19.Domain
+			nextOutbox = env19.Outbox
+			nextOutboxSeq = env19.NextOutboxSeq
+			dirty = false
+			if dirty {
+				if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				dirty = false
+			}
+			a.turnMu.Unlock()
+			if reminderErr := a.cancelReminder(ctx, "merge-task-poll"); reminderErr != nil {
+				return nil, reminderErr
+			}
+			a.turnMu.Lock()
+			env20, err := a.loadEnvelope(ctx)
+			if err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			prevCtrl = env20.Control
+			nextCtrl = cloneMergeCtrl(prevCtrl)
+			nextDom = env20.Domain
+			nextOutbox = env20.Outbox
+			nextOutboxSeq = env20.NextOutboxSeq
+			dirty = false
+			if actorrt.SeqLen(nextCtrl.Queue) > 0 {
+				if dirty {
+					if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+						a.turnMu.Unlock()
+						return nil, err
+					}
+					dirty = false
+				}
+				a.turnMu.Unlock()
+				if a.rt.Config().RelayPublisher != nil {
+					a.publishWake(ctx, "TryDispatch", "cancel_result_unknown")
+				} else {
+					a.loopMu.Lock()
+					a.sfLoop_TryDispatch = true
+					a.loopMu.Unlock()
+				}
+				a.sfMu.Lock()
+				a.sfWake_CancelInFlightTask = true
+				a.sfMu.Unlock()
+				a.turnMu.Lock()
+				env21, err := a.loadEnvelope(ctx)
+				if err != nil {
+					a.turnMu.Unlock()
+					return nil, err
+				}
+				prevCtrl = env21.Control
+				nextCtrl = cloneMergeCtrl(prevCtrl)
+				nextDom = env21.Domain
+				nextOutbox = env21.Outbox
+				nextOutboxSeq = env21.NextOutboxSeq
+				dirty = false
+			}
+		}
 	}
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -2041,7 +3207,7 @@ func (a *MergeActor) WorkerDeadTicket(ctx context.Context, req WorkerDeadTicketR
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return &WorkerDeadTicketAck{}, nil
+	return &CancelTicketAck{CancelledInFlight: true}, nil
 }
 
 // GetMergeState handles one GetMergeState turn on this actor instance.

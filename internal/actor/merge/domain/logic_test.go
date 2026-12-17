@@ -89,26 +89,6 @@ func TestCancelFilterMatches(t *testing.T) {
 	}
 }
 
-func TestClaimKeyIsDeterministicPerAttempt(t *testing.T) {
-	t.Parallel()
-	first := domain.NextClaimKey("merge-actor", "req-1", 0)
-	if first != domain.ClaimKey("merge-actor", "req-1", 1) {
-		t.Fatalf("NextClaimKey(attempts=0) = %q, want ClaimKey(attempt=1)", first)
-	}
-	if first != "merge/merge-actor/req-1/a1" {
-		t.Fatalf("ClaimKey() = %q", first)
-	}
-	if again := domain.NextClaimKey("merge-actor", "req-1", 0); again != first {
-		t.Fatalf("ClaimKey must be stable across calls: %q != %q", again, first)
-	}
-	if second := domain.NextClaimKey("merge-actor", "req-1", 1); second == first {
-		t.Fatalf("a retry must produce a new claim key, both were %q", second)
-	}
-	if other := domain.NextClaimKey("other-actor", "req-1", 0); other == first {
-		t.Fatalf("a different actor must not reuse %q", other)
-	}
-}
-
 func TestLatestStamp(t *testing.T) {
 	t.Parallel()
 	cases := []struct {

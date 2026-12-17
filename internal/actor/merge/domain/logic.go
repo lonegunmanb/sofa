@@ -7,7 +7,6 @@
 package domain
 
 import (
-	"fmt"
 	"strings"
 )
 
@@ -62,18 +61,6 @@ func (f CancelFilter) Matches(k TicketKey) bool {
 		return false
 	}
 	return true
-}
-
-// ClaimKey is the deterministic registry lease key of one dispatch attempt. It
-// is stable across retries so a saturated or cancelled claim can always be
-// released even when the registry never handed out a LeaseID (FR-019).
-func ClaimKey(actorID, requestID string, attempt uint64) string {
-	return fmt.Sprintf("merge/%s/%s/a%d", actorID, requestID, attempt)
-}
-
-// NextClaimKey is the key of the attempt that is about to be claimed.
-func NextClaimKey(actorID, requestID string, committedAttempts uint64) string {
-	return ClaimKey(actorID, requestID, committedAttempts+1)
 }
 
 // LatestStamp decides whether a delivered merge notification may be re-stamped

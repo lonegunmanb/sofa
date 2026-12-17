@@ -74,11 +74,37 @@ func ClusterTicketClaim(ticket string) string {
 	return actorspec.TicketClaim(ticket, "t1", "c1", "t2", "c2")
 }
 
+// MergeRegistryBindings is the caller-side compile anchor of the frozen M2b
+// cluster declaration. Stage 13 slice 213a removed the direct registry slot
+// edge from MergeActor's production effects; the legacy cluster model keeps its
+// type-level wiring anchors here so the frozen M2b proof can still be rendered
+// without reintroducing registry coupling into MergeEffects.
+type MergeRegistryBindings struct{}
+
+// ClaimSlot binds the legacy MergeActor ClaimSlot edge.
+func (MergeRegistryBindings) ClaimSlot() {}
+
+// ReleaseClaim binds the legacy MergeActor ReleaseClaim edge.
+func (MergeRegistryBindings) ReleaseClaim() {}
+
+// ReportSuspect binds the legacy MergeActor ReportSuspect edge.
+func (MergeRegistryBindings) ReportSuspect() {}
+
+// MergeRegistryView is the compile-time view of the legacy M2b cluster
+// invariants. Its field names mirror the frozen MergeRegistryCluster template;
+// production MergeActor state no longer carries claim obligations.
+type MergeRegistryView struct {
+	Queue           []string
+	InFlight        string
+	InFlightClaim   string
+	PendingReleases []string
+}
+
 // ComposeMergeAndRegistry records the whole M2b cluster: the three synchronous
 // edges from MergeActor to ProcessRegistryActor (each with its own transient
 // policy) and the consuming REGISTRY_TO_OWNER outbox route that ends in
 // MergeActor.OnWorkerDead.
-func ComposeMergeAndRegistry(c *actorspec.ClusterCtx, merge MergeEffects, reg RegistryActorBindings) {
+func ComposeMergeAndRegistry(c *actorspec.ClusterCtx, merge MergeRegistryBindings, reg RegistryActorBindings) {
 	actorspec.WireRPC(c, merge.ClaimSlot, reg.OnClaimSlot, actorspec.AllowTransientError(false))
 	actorspec.WireRPC(c, merge.ReleaseClaim, reg.OnReleaseSlot, actorspec.AllowTransientError(true))
 	actorspec.WireRPC(c, merge.ReportSuspect, reg.OnReportSuspect, actorspec.AllowTransientError(true))
@@ -89,7 +115,7 @@ func ComposeMergeAndRegistry(c *actorspec.ClusterCtx, merge MergeEffects, reg Re
 // claim that is neither held nor awaiting release. PendingReleases carries the
 // durable ticket ids whose exact granted key the domain will release, so the
 // in-flight ticket itself is the local projection of that obligation.
-func ClusterInv_InFlightClaimConsistent(merge MergeCtrl, reg RegistryCtrl) bool {
+func ClusterInv_InFlightClaimConsistent(merge MergeRegistryView, reg RegistryCtrl) bool {
 	if merge.InFlight == "none" || merge.InFlightClaim == "none" {
 		return merge.InFlight == "none" && merge.InFlightClaim == "none"
 	}
@@ -106,7 +132,7 @@ func ClusterInv_InFlightClaimConsistent(merge MergeCtrl, reg RegistryCtrl) bool 
 // The focused merge_claim_timing_spec.go model locks the same ActiveSlots == 0
 // guarantee across retry acquisitions and the immutable first IssuedAt that
 // prevents a lost ClaimSlot RPC from refreshing its deadline.
-func ClusterLive_NoLeakedClaimWhenIdle(merge MergeCtrl, reg RegistryCtrl, env ClusterEnv) bool {
+func ClusterLive_NoLeakedClaimWhenIdle(merge MergeRegistryView, reg RegistryCtrl, env ClusterEnv) bool {
 	idle := env.Quiet && merge.InFlight == "none" && len(merge.Queue) == 0
 	return actorspec.LeadsTo(idle, actorspec.AllClaimsReleased(reg.ClaimWorker))
 }

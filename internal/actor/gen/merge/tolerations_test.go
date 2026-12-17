@@ -1,29 +1,21 @@
 package merge_test
 
 import (
-	"context"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// Slice 146: a merge candidate carries its streamed tolerations into the registry claim and tags
-// the claim as merge work.
-func TestGeneratedMergeActor_ClaimCarriesCandidateTolerations(t *testing.T) {
+// Slice 146 regression: candidate tolerations must reach the nib task resource
+// request exactly once, with no direct ProcessRegistry claim in MergeActor.
+func TestGeneratedMergeActor_TaskSpecCarriesCandidateTolerations(t *testing.T) {
 	t.Parallel()
+	rig := newMergeRig(t)
+	rig.client.getFn = rig.pendingGetFn()
+	rig.enqueue("worker.w1", "merge-zone")
 
-	ctx := context.Background()
-	rig := newMergeTestRig(t, 4, nil)
-
-	req := enqueueReq("worker.w1", "sofa/work/run-1/w1")
-	req.Tolerations = []string{"merge-zone"}
-	_, err := rig.actor.EnqueueCandidate(ctx, req)
-	require.NoError(t, err)
-
-	claims := rig.slots.claims
-	require.Len(t, claims, 1)
-	assert.Equal(t, []string{"merge-zone"}, claims[0].Tolerations)
-	assert.Equal(t, registry.TaskKindMerge, claims[0].TaskKind)
+	require.Len(t, rig.client.submitted, 1)
+	assert.Equal(t, []string{"merge-zone"}, rig.client.submitted[0].Resources.Tolerations)
+	assert.Equal(t, "sofa.merge.v1", rig.client.submitted[0].Executor)
 }

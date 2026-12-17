@@ -1,33 +1,11 @@
 package domain
 
-import (
-	"fmt"
-	"strconv"
-	"time"
-)
+import "strconv"
 
-func fromUnixNano(nanos int64) time.Time {
-	return time.Unix(0, nanos).UTC()
-}
-
-func defaultString(value, fallback string) string {
-	if value != "" {
-		return value
-	}
-	return fallback
-}
-
-func quote(status any) string {
-	return strconv.Quote(fmt.Sprint(status))
-}
+// maxRetainedNotices bounds the durable notice ring. Terminal history remains
+// the reconstruction source after a notice is evicted.
+const maxRetainedNotices = 64
 
 func utoa(v uint64) string {
 	return strconv.FormatUint(v, 10)
-}
-
-func boolToInt(v bool) int {
-	if v {
-		return 1
-	}
-	return 0
 }

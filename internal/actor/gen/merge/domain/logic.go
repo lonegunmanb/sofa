@@ -3,16 +3,40 @@ package domain
 import (
 	"slices"
 	"strings"
+	"time"
 
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
 	mergedomain "github.com/lonegunmanb/sofa/internal/actor/merge/domain"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	tasktypes "github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/model"
 )
+
+// ResultUnknownAt reports whether a missing nib task must be surfaced as
+// RESULT_UNKNOWN instead of a retryable or ordinary failure. The cutoff keeps
+// two clock-skew margins inside nib's seven-day unacknowledged receipt window.
+func ResultUnknownAt(issuedAt, occurredAt int64) bool {
+	if issuedAt <= 0 || occurredAt <= 0 || occurredAt <= issuedAt {
+		return false
+	}
+	cutoff := tasktypes.UnackedTerminalRetention - 2*tasktypes.MaxClockSkew
+	return time.Duration(occurredAt-issuedAt) >= cutoff
+}
+
+// ResultUnknownMessage renders the RESULT_UNKNOWN failure report surfaced when
+// a missing merge task can no longer be reconciled inside nib's retention window.
+func ResultUnknownMessage(reason string) string {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return "RESULT_UNKNOWN: merge task result is no longer knowable"
+	}
+	return "RESULT_UNKNOWN: " + reason
+}
 
 // Admit records a freshly minted ticket and appends it to the rich queue. It
 // reports false when the ticket is already tracked, which is the idempotent
 // re-admission of a retried enqueue.
-func (s State) Admit(ticketID string, candidate mergetypes.CandidateTicket, claimKey string, preRegistered bool) (State, bool) {
+func (s State) Admit(ticketID, runID, taskID string, taskGeneration uint64, candidate mergetypes.CandidateTicket, preRegistered bool, occurredAt int64) (State, bool) {
 	next := s.Clone()
 	if next.Tickets == nil {
 		next.Tickets = make(map[string]Ticket)
@@ -20,9 +44,21 @@ func (s State) Admit(ticketID string, candidate mergetypes.CandidateTicket, clai
 	if _, ok := next.Tickets[ticketID]; ok {
 		return next, false
 	}
+	if hasHistoryTicket(next.History, ticketID) {
+		return next, false
+	}
 	candidate.RequestID = ticketID
+	candidate.RunID = defaultString(candidate.RunID, runID)
 	candidate.Status = mergetypes.TicketStatusPending
-	next.Tickets[ticketID] = Ticket{Candidate: candidate, ClaimRoot: claimKey, ClaimKey: claimKey}
+	if candidate.UpdatedAt.IsZero() && occurredAt != 0 {
+		candidate.UpdatedAt = fromUnixNano(occurredAt)
+	}
+	next.Tickets[ticketID] = Ticket{
+		Candidate:       candidate,
+		TaskID:          strings.TrimSpace(taskID),
+		TaskGeneration:  taskGeneration,
+		SubmissionState: SubmissionPending,
+	}
 	next.Queue = append(next.Queue, ticketID)
 	if next.RepoURL == "" {
 		next.RepoURL = candidate.RepoURL
@@ -31,11 +67,300 @@ func (s State) Admit(ticketID string, candidate mergetypes.CandidateTicket, clai
 		next.TargetBranch = candidate.TargetBranch
 	}
 	if preRegistered {
-		// The async host registered the managed branch upward before enqueueing, so
-		// the dispatch turn must not repeat the cross-actor registration.
 		next.RegisteredMergeBranches[BranchRegKey(candidate.RunID, candidate.MergeNodeAddr, candidate.MergeEpoch)] = true
 	}
 	return next, true
+}
+
+// BeginSubmit promotes the queue head into the durable SUBMITTING slot and
+// persists the deterministic task identity timestamp before any SubmitTask RPC.
+func (s State) BeginSubmit(ticketID string, occurredAt int64) (State, bool) {
+	next := s.Clone()
+	ticket, ok := next.Tickets[ticketID]
+	if !ok {
+		return next, false
+	}
+	next.Queue = slices.DeleteFunc(next.Queue, func(id string) bool { return id == ticketID })
+	ticket.Candidate = applySerialIntegrationBase(next, ticket.Candidate)
+	ticket.SubmissionState = SubmissionSubmitting
+	if ticket.TaskIssuedAt == 0 {
+		ticket.TaskIssuedAt = occurredAt
+	}
+	ticket.SubmitAttempts++
+	ticket.Candidate.Status = mergetypes.TicketStatusInFlight
+	if ticket.Candidate.Attempt == 0 {
+		ticket.Candidate.Attempt = 1
+	}
+	ticket.Candidate.UpdatedAt = fromUnixNano(occurredAt)
+	next.Tickets[ticketID] = ticket
+	next.InFlight = ticketID
+	return next, true
+}
+
+// SubmitAccepted records that nib accepted the deterministic task submission.
+func (s State) SubmitAccepted(ticketID string, taskStatus model.TaskStatus, occurredAt int64) (State, bool) {
+	next := s.Clone()
+	ticket, ok := next.Tickets[ticketID]
+	if !ok {
+		return next, false
+	}
+	ticket.SubmissionState = SubmissionSubmitted
+	ticket.TaskStatus = defaultTaskStatus(taskStatus, model.TaskStatusQueued)
+	ticket.LastError = ""
+	ticket.Candidate.UpdatedAt = fromUnixNano(occurredAt)
+	next.Tickets[ticketID] = ticket
+	return next, true
+}
+
+// SubmitRetry records a transient submission failure without minting a new task.
+func (s State) SubmitRetry(ticketID, errMsg string, occurredAt int64) (State, bool) {
+	next := s.Clone()
+	ticket, ok := next.Tickets[ticketID]
+	if !ok {
+		return next, false
+	}
+	ticket.SubmitAttempts++
+	ticket.LastError = strings.TrimSpace(errMsg)
+	ticket.Candidate.UpdatedAt = fromUnixNano(occurredAt)
+	next.Tickets[ticketID] = ticket
+	return next, true
+}
+
+// SubmitRejected fails a ticket whose task submission was permanently rejected.
+func (s State) SubmitRejected(ticketID, errMsg string, occurredAt int64) (State, bool) {
+	next := s.Clone()
+	ticket, ok := next.Tickets[ticketID]
+	if !ok {
+		return next, false
+	}
+	ticket.SubmissionState = SubmissionRejected
+	ticket.LastError = strings.TrimSpace(errMsg)
+	next.Tickets[ticketID] = ticket
+	return next.finishTicket(ticketID, mergetypes.TicketStatusFailed, defaultString(ticket.LastError, "merge task submission rejected"), occurredAt, true)
+}
+
+// TaskPending records one non-terminal nib task snapshot.
+func (s State) TaskPending(ticketID string, taskStatus model.TaskStatus, occurredAt int64) (State, bool) {
+	next := s.Clone()
+	ticket, ok := next.Tickets[ticketID]
+	if !ok {
+		return next, false
+	}
+	ticket.PollAttempts++
+	ticket.TaskStatus = defaultTaskStatus(taskStatus, model.TaskStatusQueued)
+	ticket.LastError = ""
+	ticket.Candidate.UpdatedAt = fromUnixNano(occurredAt)
+	next.Tickets[ticketID] = ticket
+	return next, true
+}
+
+// TaskTerminal records a terminal nib snapshot so the next turn can adopt it.
+func (s State) TaskTerminal(ticketID string, taskStatus model.TaskStatus, checkpointBlobKey string, occurredAt int64) (State, bool) {
+	next := s.Clone()
+	ticket, ok := next.Tickets[ticketID]
+	if !ok {
+		return next, false
+	}
+	ticket.PollAttempts++
+	ticket.TaskStatus = defaultTaskStatus(taskStatus, model.TaskStatusFailed)
+	ticket.CheckpointBlobKey = strings.TrimSpace(checkpointBlobKey)
+	ticket.LastError = ""
+	ticket.Candidate.UpdatedAt = fromUnixNano(occurredAt)
+	next.Tickets[ticketID] = ticket
+	return next, true
+}
+
+// TaskRetry records a transient GetTask failure.
+func (s State) TaskRetry(ticketID, errMsg string, occurredAt int64) (State, bool) {
+	next := s.Clone()
+	ticket, ok := next.Tickets[ticketID]
+	if !ok {
+		return next, false
+	}
+	ticket.PollAttempts++
+	ticket.LastError = strings.TrimSpace(errMsg)
+	ticket.Candidate.UpdatedAt = fromUnixNano(occurredAt)
+	next.Tickets[ticketID] = ticket
+	return next, true
+}
+
+// TaskMissing fails a ticket whose nib task disappeared before a terminal receipt.
+func (s State) TaskMissing(ticketID string, occurredAt int64) (State, bool) {
+	next := s.Clone()
+	ticket, ok := next.Tickets[ticketID]
+	if !ok {
+		return next, false
+	}
+	errMsg := "merge task missing in nib"
+	if ResultUnknownAt(ticket.TaskIssuedAt, occurredAt) {
+		errMsg = ResultUnknownMessage("merge task missing after the seven-day retention window")
+	}
+	ticket.LastError = errMsg
+	next.Tickets[ticketID] = ticket
+	return next.finishTicket(ticketID, mergetypes.TicketStatusFailed, errMsg, occurredAt, true)
+}
+
+// TaskCancelMissing drops a cancelling ticket whose nib task does not exist.
+// Once the original issuance is beyond nib's unacknowledged receipt window the
+// missing result is ambiguous, so the ticket fails closed as RESULT_UNKNOWN and
+// keeps its history row and durable notice instead of becoming a replayable
+// cancellation.
+func (s State) TaskCancelMissing(ticketID string, occurredAt int64) (State, bool) {
+	next := s.Clone()
+	ticket, ok := next.Tickets[ticketID]
+	if !ok {
+		return next, false
+	}
+	if ResultUnknownAt(ticket.TaskIssuedAt, occurredAt) {
+		errMsg := ResultUnknownMessage("merge task missing after the seven-day retention window")
+		ticket.LastError = errMsg
+		next.Tickets[ticketID] = ticket
+		return next.finishTicket(ticketID, mergetypes.TicketStatusFailed, errMsg, occurredAt, true)
+	}
+	return next.finishTicket(ticketID, mergetypes.TicketStatusCancelled, "merge task missing in nib", occurredAt, false)
+}
+
+// AdoptCompleted persists the adopted terminal result, its own artifact pin, the
+// history row and the durable acknowledgement obligation. The generated actor
+// saves this state before it wakes AckTerminal.
+func (s State) AdoptCompleted(ticketID string, adoption Adoption, occurredAt int64) (State, bool) {
+	return s.adoptTerminal(ticketID, adoption, occurredAt, false)
+}
+
+// AdoptCancelled persists an adopted CANCELED terminal receipt without notifying RunActor.
+func (s State) AdoptCancelled(ticketID string, adoption Adoption, occurredAt int64) (State, bool) {
+	return s.adoptTerminal(ticketID, adoption, occurredAt, true)
+}
+
+// AdoptRetry records a transient adoption failure; the ticket remains ADOPTING.
+func (s State) AdoptRetry(ticketID, errMsg string, occurredAt int64) (State, bool) {
+	next := s.Clone()
+	ticket, ok := next.Tickets[ticketID]
+	if !ok {
+		return next, false
+	}
+	ticket.AdoptAttempts++
+	ticket.LastError = strings.TrimSpace(errMsg)
+	ticket.Candidate.UpdatedAt = fromUnixNano(occurredAt)
+	next.Tickets[ticketID] = ticket
+	return next, true
+}
+
+// AckAccepted clears the acknowledgement obligation after nib accepted the ACK.
+func (s State) AckAccepted(ticketID string, occurredAt int64) (State, bool) {
+	return s.clearAckObligation(ticketID)
+}
+
+// AckAbsent clears an acknowledgement obligation whose terminal receipt is gone.
+func (s State) AckAbsent(ticketID string, occurredAt int64) (State, bool) {
+	return s.clearAckObligation(ticketID)
+}
+
+// AckRetry records a transient AckTaskTerminal failure while retaining the obligation.
+func (s State) AckRetry(ticketID, errMsg string, occurredAt int64) (State, bool) {
+	next := s.Clone()
+	obligation, ok := next.AckObligations[ticketID]
+	if !ok {
+		return next, false
+	}
+	obligation.Attempts++
+	obligation.LastAttemptAt = occurredAt
+	obligation.LastError = strings.TrimSpace(errMsg)
+	next.AckObligations[ticketID] = obligation
+	if ticket, exists := next.Tickets[ticketID]; exists {
+		ticket.LastError = obligation.LastError
+		next.Tickets[ticketID] = ticket
+	}
+	return next, true
+}
+
+// CancelledPending removes a never-submitted queued ticket locally.
+func (s State) CancelledPending(ticketID, reason string, occurredAt int64) (State, bool) {
+	next := s.Clone()
+	ticket, ok := next.Tickets[ticketID]
+	if !ok {
+		return next, false
+	}
+	ticket.Candidate.Status = mergetypes.TicketStatusCancelled
+	ticket.Candidate.ErrorMessage = defaultString(strings.TrimSpace(reason), "cancelled by run")
+	ticket.SubmissionState = SubmissionCancelled
+	next.Tickets[ticketID] = ticket
+	return next.finishTicket(ticketID, mergetypes.TicketStatusCancelled, ticket.Candidate.ErrorMessage, occurredAt, false)
+}
+
+// CancelIntent durably records that nib CancelTask must be invoked for the
+// in-flight ticket. Once nib has accepted the cancellation, only the terminal
+// receipt remains, so a repeated intent is rejected instead of re-issuing it.
+func (s State) CancelIntent(ticketID string, occurredAt int64) (State, bool) {
+	next := s.Clone()
+	ticket, ok := next.Tickets[ticketID]
+	if !ok {
+		return next, false
+	}
+	if ticket.CancelRequested && !ticket.CancelPending {
+		return next, false
+	}
+	ticket.CancelPending = true
+	ticket.Candidate.UpdatedAt = fromUnixNano(occurredAt)
+	next.Tickets[ticketID] = ticket
+	return next, true
+}
+
+// CancelRequested records that nib accepted CancelTask for the in-flight ticket.
+func (s State) CancelRequested(ticketID string, controlVersion uint64, reason string, occurredAt int64) (State, bool) {
+	next := s.Clone()
+	ticket, ok := next.Tickets[ticketID]
+	if !ok {
+		return next, false
+	}
+	ticket.CancelRequested = true
+	ticket.CancelPending = false
+	ticket.CancelReason = defaultString(strings.TrimSpace(reason), "cancelled by run")
+	if controlVersion > ticket.TaskControlVersion {
+		ticket.TaskControlVersion = controlVersion
+	}
+	ticket.CancelAttempts++
+	ticket.LastError = ""
+	ticket.Candidate.UpdatedAt = fromUnixNano(occurredAt)
+	next.Tickets[ticketID] = ticket
+	return next, true
+}
+
+// CancelRetry records a transient CancelTask failure.
+func (s State) CancelRetry(ticketID string, controlVersion uint64, errMsg string, occurredAt int64) (State, bool) {
+	next := s.Clone()
+	ticket, ok := next.Tickets[ticketID]
+	if !ok {
+		return next, false
+	}
+	ticket.CancelRequested = true
+	ticket.CancelPending = true
+	if controlVersion > ticket.TaskControlVersion {
+		ticket.TaskControlVersion = controlVersion
+	}
+	ticket.CancelAttempts++
+	ticket.LastError = strings.TrimSpace(errMsg)
+	ticket.Candidate.UpdatedAt = fromUnixNano(occurredAt)
+	next.Tickets[ticketID] = ticket
+	return next, true
+}
+
+// CancelMissing fails-closed a cancelling ticket whose nib task does not exist.
+// An unproven outcome beyond the original issuance retention cutoff is
+// surfaced as RESULT_UNKNOWN so the ticket stays deduplicated and observable.
+func (s State) CancelMissing(ticketID, reason string, occurredAt int64) (State, bool) {
+	next := s.Clone()
+	ticket, ok := next.Tickets[ticketID]
+	if !ok {
+		return next, false
+	}
+	if ResultUnknownAt(ticket.TaskIssuedAt, occurredAt) {
+		errMsg := ResultUnknownMessage("merge task missing after the seven-day retention window")
+		ticket.LastError = errMsg
+		next.Tickets[ticketID] = ticket
+		return next.finishTicket(ticketID, mergetypes.TicketStatusFailed, errMsg, occurredAt, true)
+	}
+	return next.finishTicket(ticketID, mergetypes.TicketStatusCancelled, defaultString(strings.TrimSpace(reason), "cancelled by run"), occurredAt, false)
 }
 
 // RegisterBranch marks the candidate branch as owned by this merge target.
@@ -50,369 +375,225 @@ func (s State) BranchRegistered(key string) bool {
 	return s.RegisteredMergeBranches[key]
 }
 
-// Claimed commits the registry grant onto the queued ticket and promotes it to
-// the in-flight slot.
-func (s State) Claimed(ticketID string, claim Claim, occurredAt int64) (State, bool) {
+func (s State) adoptTerminal(ticketID string, adoption Adoption, occurredAt int64, cancelled bool) (State, bool) {
 	next := s.Clone()
 	ticket, ok := next.Tickets[ticketID]
 	if !ok {
 		return next, false
 	}
-	ticket.Candidate.Status = mergetypes.TicketStatusInFlight
-	ticket.Candidate.Attempt = claim.Attempt
-	ticket.Candidate.LeaseID = claim.LeaseID
-	ticket.Candidate.LeaseKey = claim.LeaseKey
-	ticket.Candidate.WorkerProcessID = claim.ProcessID
-	ticket.Candidate.WorkerAppID = claim.AppID
-	ticket.Candidate.AllocatedDevices = slices.Clone(claim.Devices)
-	ticket.Candidate.ErrorMessage = ""
-	ticket.Candidate.UpdatedAt = fromUnixNano(occurredAt)
-	if key := strings.TrimSpace(claim.LeaseKey); key != "" {
-		ticket.ClaimKey = key
-		ticket.ClaimGrantedKey = key
-	}
-	next.Tickets[ticketID] = ticket
-	if idx := slices.Index(next.Queue, ticketID); idx >= 0 {
-		next.Queue = slices.Delete(next.Queue, idx, idx+1)
-	}
-	next.InFlight = ticketID
-	return next, true
-}
-
-// BeginClaim persists the first IssuedAt of the ticket's current acquisition
-// key. It runs before the producer sends ClaimSlot, so every retry of that key
-// - including one whose first RPC never reached the registry - reuses the same
-// immutable deadline. A later acquisition key starts from zero and mints its
-// own first issuance.
-func (s State) BeginClaim(ticketID, claimKey string, occurredAt int64) (State, bool) {
-	next := s.Clone()
-	ticket, ok := next.Tickets[ticketID]
-	if !ok {
-		return next, false
-	}
-	key := strings.TrimSpace(ticket.ClaimKey)
-	if key == "" {
-		key = strings.TrimSpace(claimKey)
-	}
-	if key == "" {
-		return next, false
-	}
-	if ticket.ClaimRoot == "" {
-		ticket.ClaimRoot = key
-	}
-	if ticket.ClaimKey == "" {
-		ticket.ClaimKey = key
-	}
-	if ticket.ClaimIssuedAt != 0 {
-		next.Tickets[ticketID] = ticket
-		return next, false
-	}
-	ticket.ClaimIssuedAt = occurredAt
-	next.Tickets[ticketID] = ticket
-	return next, true
-}
-
-// PrepFailed records a preparation failure and returns the notice RunActor owes.
-// The ticket never owned a lease, so nothing has to be released.
-func (s State) PrepFailed(ticketID string, errMsg string, occurredAt int64) (State, bool) {
-	return s.fail(ticketID, errMsg, occurredAt, false)
-}
-
-// FailDispatcherUnavailable records a launch failure with no worker dispatcher
-// and returns the notice RunActor owes.
-func (s State) FailDispatcherUnavailable(ticketID string, occurredAt int64) (State, bool) {
-	return s.fail(ticketID, "merge: worker dispatcher unavailable", occurredAt, true)
-}
-
-func (s State) fail(ticketID string, errMsg string, occurredAt int64, inFlight bool) (State, bool) {
-	next := s.Clone()
-	ticket, ok := next.Tickets[ticketID]
-	if !ok {
-		return next, false
-	}
-	ticket.Candidate.Status = mergetypes.TicketStatusFailed
-	ticket.Candidate.ErrorMessage = errMsg
-	ticket.Candidate.UpdatedAt = fromUnixNano(occurredAt)
-	next.History = append(next.History, ticket.Candidate)
-	next = next.dropTicket(ticketID)
-	next = next.appendNotice(ticket.Candidate, errMsg, occurredAt)
-	if inFlight && next.InFlight == ticketID {
-		next.InFlight = ""
-	}
-	return next, true
-}
-
-// RequeuedAfterLaunchReject returns the rejected ticket to the head of the queue
-// and clears the compensated lease. Slice 202 closes (tombstones) every released
-// registry key, so re-claiming the same key after the sweep would be refused.
-// The rejected attempt therefore retargets the ticket at a fresh deterministic
-// acquisition key before the next dispatch, while the released key stays fenced
-// across the sweep and any retransmission of the old claim key.
-func (s State) RequeuedAfterLaunchReject(ticketID string, claimKey string, errMsg string, occurredAt int64) (State, bool) {
-	next := s.Clone()
-	ticket, ok := next.Tickets[ticketID]
-	if !ok {
-		return next, false
-	}
-	ticket.Candidate.Status = mergetypes.TicketStatusPending
-	ticket.Candidate.LeaseID = ""
-	ticket.Candidate.WorkerProcessID = ""
-	ticket.Candidate.WorkerAppID = ""
-	ticket.Candidate.AllocatedDevices = nil
-	ticket.Candidate.ErrorMessage = errMsg
-	ticket.Candidate.UpdatedAt = fromUnixNano(occurredAt)
-	current := strings.TrimSpace(ticket.ClaimKey)
-	if current == "" {
-		current = strings.TrimSpace(claimKey)
-	}
-	if ticket.ClaimRoot == "" {
-		ticket.ClaimRoot = current
-	}
-	// Keep the granted key on the ticket until the sweep confirms its release.
-	// The retarget moves ClaimKey to the next attempt, so Candidate.LeaseKey is
-	// the only durable evidence of the lease that is still live when the
-	// process restarts before compensation.
-	if current != "" {
-		ticket.Candidate.LeaseKey = current
-		ticket.ClaimGrantedKey = current
-	}
-	ticket.ClaimKey = RetryClaimKey(current)
-	ticket.ClaimSeq++
-	// The retry is a genuinely new acquisition key, so it mints its own first
-	// issuance on the next BeginClaim instead of inheriting the rejected key's.
-	ticket.ClaimIssuedAt = 0
-	next.Tickets[ticketID] = ticket
-	if next.InFlight == ticketID {
-		next.InFlight = ""
-	}
-	next.Queue = slices.DeleteFunc(next.Queue, func(id string) bool { return id == ticketID })
-	next.Queue = append([]string{ticketID}, next.Queue...)
-	return next, true
-}
-
-// RetryClaimKey derives the next bounded acquisition key of one ticket from the
-// key its rejected attempt owned. A suffixed variant is deterministic across a
-// restart (the persisted ticket carries it) and can never collide with the key
-// Slice 202 just tombstoned, so the re-claim lands as a genuine new acquisition.
-func RetryClaimKey(key string) string {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return ""
-	}
-	return key + "/retry"
-}
-
-// Settled applies one worker outcome and returns the notice RunActor owes. A
-// ticket that is not the in-flight one is stale and changes nothing.
-func (s State) Settled(ticketID string, report Report, occurredAt int64) (State, bool) {
-	next := s.Clone()
-	ticket, ok := next.Tickets[ticketID]
-	if !ok || next.InFlight != ticketID {
-		return next, false
-	}
-	candidate := ticket.Candidate
-	candidate.LeaseID = ""
-	// Keep the exact granted LeaseKey on the terminal history row. Settlement
-	// removes the live ticket before the compensation sweep runs, so the history
-	// row is the durable evidence that lets a stale control-projection key
-	// resolve to the retry lease the registry actually handed out.
-	candidate.WorkerProcessID = ""
-	candidate.WorkerAppID = ""
-	candidate.AllocatedDevices = nil
-	candidate.UpdatedAt = fromUnixNano(occurredAt)
-
-	errMsg := strings.TrimSpace(report.ErrMessage)
-	var noticeErr string
-	switch {
-	case report.Aborted:
-		candidate.Status = mergetypes.TicketStatusCancelled
-		candidate.ErrorMessage = defaultString(errMsg, "merge candidate aborted")
-		next.History = append(next.History, candidate)
-		next = next.dropTicket(ticketID)
-		return next, false
-	case errMsg != "":
-		candidate.Status = mergetypes.TicketStatusFailed
-		candidate.ErrorMessage = errMsg
-		noticeErr = errMsg
-	case report.Result.Status == runner.MergeStatusSucceeded:
-		mergedSHA := defaultString(strings.TrimSpace(report.Result.MergedCommitSHA), strings.TrimSpace(report.Result.LatestTargetSHA))
-		next.LatestTargetEpoch, next.LatestTargetSHA = mergedomain.AdvanceLatestTarget(
-			next.LatestTargetEpoch, next.LatestTargetSHA, candidate.MergeEpoch, mergedSHA)
-		candidate.Status = mergetypes.TicketStatusCompleted
-		candidate.MergedCommitSHA = report.Result.MergedCommitSHA
-		candidate.LatestTargetSHA = defaultString(strings.TrimSpace(report.Result.LatestTargetSHA), next.LatestTargetSHA)
-		candidate.ErrorMessage = ""
-	case report.Result.Status == runner.MergeStatusReworkSource:
-		next.LatestTargetEpoch, next.LatestTargetSHA = mergedomain.AdvanceLatestTarget(
-			next.LatestTargetEpoch, next.LatestTargetSHA, candidate.MergeEpoch,
-			strings.TrimSpace(report.Result.LatestTargetSHA))
-		candidate.Status = mergetypes.TicketStatusReworkRequired
-		candidate.LatestTargetSHA = defaultString(strings.TrimSpace(report.Result.LatestTargetSHA), next.LatestTargetSHA)
-		candidate.ErrorMessage = report.Result.FailureReport
-		noticeErr = report.Result.FailureReport
-	default:
-		candidate.Status = mergetypes.TicketStatusFailed
-		candidate.ErrorMessage = "unexpected merge status " + quote(report.Result.Status)
-		noticeErr = candidate.ErrorMessage
-	}
-	next.History = append(next.History, candidate)
-	next = next.dropTicket(ticketID)
-	next = next.appendNotice(candidate, noticeErr, occurredAt)
-	return next, true
-}
-
-// Cancelled removes the ticket from the queue or the in-flight slot and returns
-// the claim key the caller has to compensate.
-func (s State) Cancelled(ticketID string, reason string, occurredAt int64) (State, string, bool, bool) {
-	next := s.Clone()
-	ticket, ok := next.Tickets[ticketID]
-	if !ok {
-		return next, "", false, false
-	}
-	inFlight := next.InFlight == ticketID
-	if !inFlight && !slices.Contains(next.Queue, ticketID) {
-		return next, "", false, false
-	}
-	candidate := ticket.Candidate
-	candidate.Status = mergetypes.TicketStatusCancelled
-	candidate.ErrorMessage = defaultString(strings.TrimSpace(reason), "cancelled by run")
-	candidate.LeaseID = ""
-	// The compensation sweep runs after the ticket is gone; keep the exact key
-	// it must release on the terminal history row.
-	candidate.WorkerProcessID = ""
-	candidate.WorkerAppID = ""
-	candidate.UpdatedAt = fromUnixNano(occurredAt)
-	next.History = append(next.History, candidate)
-	claimKey := ticket.ReleaseKey()
-	next = next.dropTicket(ticketID)
-	if inFlight {
-		next.InFlight = ""
-	}
-	return next, claimKey, inFlight, true
-}
-
-// WorkerDead requeues the in-flight ticket whose worker was reported dead.
-func (s State) WorkerDead(ticketID string, reason string, occurredAt int64) (State, string, bool) {
-	next := s.Clone()
-	ticket, ok := next.Tickets[ticketID]
-	if !ok || next.InFlight != ticketID {
-		return next, "", false
-	}
-	candidate := ticket.Candidate
-	candidate.Status = mergetypes.TicketStatusPending
-	candidate.LeaseID = ""
-	candidate.LeaseKey = ""
-	candidate.WorkerProcessID = ""
-	candidate.WorkerAppID = ""
-	candidate.AllocatedDevices = nil
-	candidate.ErrorMessage = "worker dead: " + strings.TrimSpace(reason)
-	candidate.UpdatedAt = fromUnixNano(occurredAt)
-	ticket.Candidate = candidate
-	next.Tickets[ticketID] = ticket
-	next.InFlight = ""
-	next.Queue = slices.DeleteFunc(next.Queue, func(id string) bool { return id == ticketID })
-	next.Queue = append([]string{ticketID}, next.Queue...)
-	return next, ticket.ReleaseKey(), true
-}
-
-// Project builds the operator-facing snapshot of the merge domain.
-func (s State) Project() mergetypes.GetMergeStateResp {
-	resp := mergetypes.GetMergeStateResp{
-		RepoURL:         s.RepoURL,
-		TargetBranch:    s.TargetBranch,
-		LatestTargetSHA: s.LatestTargetSHA,
-	}
-	if inFlight, ok := s.Tickets[s.InFlight]; ok {
-		candidate := cloneCandidate(inFlight.Candidate)
-		resp.InFlight = &candidate
-	}
-	for _, id := range s.Queue {
-		if ticket, ok := s.Tickets[id]; ok {
-			resp.Queue = append(resp.Queue, cloneCandidate(ticket.Candidate))
+	terminal := cloneTerminalResult(adoption.Terminal)
+	if terminal == nil {
+		terminal = &TerminalResult{
+			TaskID:     defaultString(adoption.TaskID, ticket.TaskID),
+			Generation: adoption.Generation,
+			Status:     model.TaskStatusFailed,
 		}
 	}
-	for _, h := range s.History {
-		resp.History = append(resp.History, cloneCandidate(h))
+	if adoption.TaskID != "" {
+		terminal.TaskID = adoption.TaskID
 	}
-	return resp
+	if adoption.Generation != 0 {
+		terminal.Generation = adoption.Generation
+	}
+	if terminal.Generation == 0 {
+		terminal.Generation = ticket.TaskGeneration
+	}
+	terminal.AdoptedAt = occurredAt
+	ticket.SubmissionState = SubmissionAdopted
+	ticket.CheckpointBlobKey = strings.TrimSpace(adoption.CheckpointBlobKey)
+	ticket.TaskStatus = terminal.Status
+	ticket.Terminal = terminal
+	ticket.ArtifactPin = cloneArtifactPin(adoption.ArtifactPin)
+	if cancelled && ticket.CancelReason != "" && terminal.FailureReport == "" {
+		terminal.FailureReport = ticket.CancelReason
+	}
+	next = next.recordArtifactPin(ticketID, adoption.ArtifactPin)
+	candidate := applyTerminalCandidate(ticket.Candidate, terminal, cancelled, occurredAt)
+	next, candidate = next.advanceLatestTarget(candidate, terminal)
+	ticket.Candidate = candidate
+	next.Tickets[ticketID] = ticket
+	next = next.recordAckObligation(ticketID, ticket, terminal, occurredAt)
+	historyRow := cloneCandidate(candidate)
+	next.History = append(next.History, historyRow)
+	next = next.dropTicket(ticketID)
+	if !cancelled {
+		next = next.appendNotice(historyRow, candidate.ErrorMessage, occurredAt)
+	}
+	return next, true
 }
 
-// PendingCount reports how many tickets are still queued or in flight.
-func (s State) PendingCount() int {
-	return len(s.Queue) + boolToInt(s.InFlight != "")
+func (s State) recordArtifactPin(ticketID string, pin *ArtifactPin) State {
+	if pin == nil || pin.Holder == "" {
+		return s
+	}
+	if s.ArtifactPins == nil {
+		s.ArtifactPins = make(map[string]ArtifactPin)
+	}
+	s.ArtifactPins[ticketID] = pin.Clone()
+	return s
+}
+
+func (s State) recordAckObligation(ticketID string, ticket Ticket, terminal *TerminalResult, occurredAt int64) State {
+	if s.AckObligations == nil {
+		s.AckObligations = make(map[string]AckObligation)
+	}
+	obligation := s.AckObligations[ticketID]
+	obligation.TicketID = ticketID
+	obligation.RunID = ticket.Candidate.RunID
+	obligation.TaskID = defaultString(terminal.TaskID, ticket.TaskID)
+	obligation.Generation = terminal.Generation
+	if obligation.Generation == 0 {
+		obligation.Generation = ticket.TaskGeneration
+	}
+	obligation.Status = terminal.Status
+	obligation.AdoptedAt = occurredAt
+	s.AckObligations[ticketID] = obligation
+	return s
+}
+
+func (s State) advanceLatestTarget(candidate mergetypes.CandidateTicket, terminal *TerminalResult) (State, mergetypes.CandidateTicket) {
+	latestTargetSHA := strings.TrimSpace(terminal.LatestTargetSHA)
+	switch candidate.Status {
+	case mergetypes.TicketStatusCompleted:
+		mergedSHA := defaultString(strings.TrimSpace(terminal.MergedCommitSHA), latestTargetSHA)
+		s.LatestTargetEpoch, s.LatestTargetSHA = mergedomain.AdvanceLatestTarget(
+			s.LatestTargetEpoch, s.LatestTargetSHA, candidate.MergeEpoch, mergedSHA)
+		candidate.LatestTargetSHA = defaultString(latestTargetSHA, s.LatestTargetSHA)
+	case mergetypes.TicketStatusReworkRequired:
+		reworkSHA := defaultString(latestTargetSHA, strings.TrimSpace(terminal.MergedCommitSHA))
+		s.LatestTargetEpoch, s.LatestTargetSHA = mergedomain.AdvanceLatestTarget(
+			s.LatestTargetEpoch, s.LatestTargetSHA, candidate.MergeEpoch, reworkSHA)
+		candidate.LatestTargetSHA = defaultString(reworkSHA, s.LatestTargetSHA)
+	}
+	return s, candidate
+}
+
+func (s State) finishTicket(ticketID string, status mergetypes.TicketStatus, errMsg string, occurredAt int64, notify bool) (State, bool) {
+	next := s.Clone()
+	ticket, ok := next.Tickets[ticketID]
+	if !ok {
+		return next, false
+	}
+	candidate := ticket.Candidate
+	candidate.Status = status
+	candidate.ErrorMessage = strings.TrimSpace(errMsg)
+	candidate.UpdatedAt = fromUnixNano(occurredAt)
+	next.History = append(next.History, cloneCandidate(candidate))
+	next = next.dropTicket(ticketID)
+	if notify {
+		next = next.appendNotice(candidate, candidate.ErrorMessage, occurredAt)
+	}
+	return next, true
+}
+
+func (s State) clearAckObligation(ticketID string) (State, bool) {
+	next := s.Clone()
+	if _, ok := next.AckObligations[ticketID]; !ok {
+		if ticket, exists := next.Tickets[ticketID]; exists {
+			ticket.Acked = true
+			next.Tickets[ticketID] = ticket
+			return next, true
+		}
+		return next, false
+	}
+	delete(next.AckObligations, ticketID)
+	if ticket, exists := next.Tickets[ticketID]; exists {
+		ticket.Acked = true
+		next.Tickets[ticketID] = ticket
+	}
+	return next, true
 }
 
 func (s State) dropTicket(ticketID string) State {
 	delete(s.Tickets, ticketID)
 	s.Queue = slices.DeleteFunc(s.Queue, func(id string) bool { return id == ticketID })
-	s.InFlight = ""
+	if s.InFlight == ticketID {
+		s.InFlight = ""
+	}
 	return s
 }
 
-func (s State) appendNotice(candidate mergetypes.CandidateTicket, errMsg string, occurredAt int64) State {
-	return s.appendNoticeValue(noticeForCandidate(candidate, errMsg, occurredAt))
+func applySerialIntegrationBase(state State, candidate mergetypes.CandidateTicket) mergetypes.CandidateTicket {
+	branch, sha := latestIntegratedBase(state, candidate)
+	if branch == "" || sha == "" {
+		return candidate
+	}
+	candidate.BasedSource = branch
+	candidate.BaseSHA = sha
+	return candidate
 }
 
-func (s State) appendNoticeValue(notice Notice) State {
-	for i := range s.Notices {
-		if s.Notices[i].RequestID == notice.RequestID {
-			s.Notices[i] = notice
-			return s
+func latestIntegratedBase(state State, candidate mergetypes.CandidateTicket) (string, string) {
+	for i := len(state.History) - 1; i >= 0; i-- {
+		history := state.History[i]
+		if history.Status != mergetypes.TicketStatusCompleted ||
+			history.MergeEpoch != candidate.MergeEpoch ||
+			history.RunID != candidate.RunID ||
+			history.MergeNodeAddr != candidate.MergeNodeAddr {
+			continue
+		}
+		sha := defaultString(strings.TrimSpace(history.LatestTargetSHA), strings.TrimSpace(history.MergedCommitSHA))
+		branch := strings.TrimSpace(history.TargetBranch)
+		if sha != "" && branch != "" {
+			return branch, sha
 		}
 	}
-	s.Notices = append(s.Notices, notice)
-	if len(s.Notices) > maxRetainedNotices {
-		s.Notices = s.Notices[len(s.Notices)-maxRetainedNotices:]
-	}
-	return s
+	return "", ""
 }
 
-// noticeForCandidate builds the notice a terminal ticket owes RunActor.
-func noticeForCandidate(candidate mergetypes.CandidateTicket, errMsg string, occurredAt int64) Notice {
-	return Notice{
-		RequestID:       candidate.RequestID,
-		RunID:           candidate.RunID,
-		MergeNodeAddr:   candidate.MergeNodeAddr,
-		SourceNodeAddr:  candidate.SourceNodeAddr,
-		CandidateBranch: candidate.CandidateBranch,
-		TargetBranch:    candidate.TargetBranch,
-		MergeEpoch:      candidate.MergeEpoch,
-		SourceEpoch:     candidate.SourceEpoch,
-		Result:          resultOf(candidate, errMsg),
-		ErrorMessage:    errMsg,
-		OccurredAt:      occurredAt,
+func applyTerminalCandidate(candidate mergetypes.CandidateTicket, terminal *TerminalResult, cancelled bool, occurredAt int64) mergetypes.CandidateTicket {
+	candidate.UpdatedAt = fromUnixNano(occurredAt)
+	if terminal.TargetBranch != "" {
+		candidate.TargetBranch = terminal.TargetBranch
 	}
+	if terminal.LatestTargetSHA != "" {
+		candidate.LatestTargetSHA = terminal.LatestTargetSHA
+	}
+	if terminal.MergedCommitSHA != "" {
+		candidate.MergedCommitSHA = terminal.MergedCommitSHA
+	}
+	if cancelled || terminal.Status == model.TaskStatusCanceled {
+		candidate.Status = mergetypes.TicketStatusCancelled
+		candidate.ErrorMessage = defaultString(strings.TrimSpace(terminal.FailureReport), "cancelled by run")
+		return candidate
+	}
+	errMsg := terminalErrorMessage(terminal)
+	if terminal.MergeStatus == string(runner.MergeStatusReworkSource) {
+		candidate.Status = mergetypes.TicketStatusReworkRequired
+		candidate.ErrorMessage = errMsg
+		return candidate
+	}
+	if terminal.Status == model.TaskStatusSucceeded && errMsg == "" {
+		candidate.Status = mergetypes.TicketStatusCompleted
+		candidate.ErrorMessage = ""
+		return candidate
+	}
+	candidate.Status = mergetypes.TicketStatusFailed
+	candidate.ErrorMessage = defaultString(errMsg, "merge task failed")
+	return candidate
 }
 
-func resultOf(candidate mergetypes.CandidateTicket, errMsg string) runner.MergeCandidateResult {
-	status := runner.MergeStatusSucceeded
-	if errMsg != "" || candidate.Status == mergetypes.TicketStatusFailed {
-		status = ""
+func terminalErrorMessage(terminal *TerminalResult) string {
+	for _, value := range []string{terminal.FailureReport, terminal.Error, terminal.GatekeeperFailure} {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
+		}
 	}
-	if candidate.Status == mergetypes.TicketStatusReworkRequired {
-		status = runner.MergeStatusReworkSource
-	}
-	return runner.MergeCandidateResult{
-		Status:          status,
-		TargetBranch:    candidate.TargetBranch,
-		LatestTargetSHA: candidate.LatestTargetSHA,
-		MergedCommitSHA: candidate.MergedCommitSHA,
-		FailureReport:   errMsg,
-	}
+	return ""
 }
 
-// ClaimKey computes the deterministic registry claim key of one attempt. The
-// registry treats the key as an idempotent reservation, so a retried claim of the
-// same attempt can never hand out a second lease.
-func ClaimKey(actorID, ticketID string, attempt uint64) string {
-	id := strings.TrimSpace(actorID)
-	if id == "" {
-		id = "merge"
+func hasHistoryTicket(history []mergetypes.CandidateTicket, ticketID string) bool {
+	for i := range history {
+		if history[i].RequestID == ticketID {
+			return true
+		}
 	}
-	return mergedomain.ClaimKey(id, strings.TrimSpace(ticketID), attempt)
+	return false
 }
 
-// BranchRegKey identifies one registered (run, merge node, epoch) managed branch.
-func BranchRegKey(runID, mergeNodeAddr string, epoch uint64) string {
-	return runID + "|" + mergeNodeAddr + "|" + utoa(epoch)
+func defaultTaskStatus(status, fallback model.TaskStatus) model.TaskStatus {
+	if status != "" {
+		return status
+	}
+	return fallback
 }
