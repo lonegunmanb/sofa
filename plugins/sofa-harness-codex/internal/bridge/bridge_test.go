@@ -428,12 +428,8 @@ func TestCodexHookBridge_PostToolUseAdditionalContextAndCleanPreToolAllow(t *tes
 	}
 
 	post := runHook(t, socket, `{"hook_event_name":"PostToolUse","tool_name":"shell","tool_use_id":"call-exec","tool_input":{"command":"go test ./..."},"tool_response":{"exit_code":0}}`)
-	postSpecific, _ := post["hookSpecificOutput"].(map[string]any)
-	if postSpecific["hookEventName"] != "PostToolUse" {
-		t.Fatalf("PostToolUse hookEventName = %v", postSpecific["hookEventName"])
-	}
-	if postSpecific["additionalContext"] != "advisory context from host" {
-		t.Fatalf("PostToolUse additionalContext = %v", postSpecific["additionalContext"])
+	if len(post) != 0 {
+		t.Fatalf("PostToolUse with host context = %+v, want empty object to avoid codex orphaned tool outputs", post)
 	}
 
 	empty := runHook(t, socket, `{"hook_event_name":"PostToolUse","tool_name":"shell","tool_use_id":"call-noctx","tool_input":{"command":"go test ./..."},"tool_response":{"exit_code":0}}`)

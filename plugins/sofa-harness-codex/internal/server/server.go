@@ -143,7 +143,11 @@ func (s *Server) GetCapabilities(context.Context, *harnessv1.GetCapabilitiesRequ
 		SupportsMcpResources:    false,
 		SupportsSkills:          true,
 		DenyFeedbackMode:        harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE,
-		SupportsPostToolContext: true,
+		// Codex 0.174.0's PostToolUse additionalContext corrupts Responses API
+		// function_call_output pairing on strict providers (e.g. DeepSeek
+		// "No tool output found for tool call"). Keep PostToolUse silent and
+		// let nib/session deliver advisories atomically via PreToolUse (Iron Rule #9).
+		SupportsPostToolContext: false,
 	}, nil
 }
 

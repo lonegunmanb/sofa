@@ -78,13 +78,14 @@ func RunHookBridge(socket string, in io.Reader, out io.Writer) error {
 		}
 		return writeJSONLine(out, map[string]any{"hookSpecificOutput": specific})
 	case "PostToolUse", "PostToolUseFailure":
-		resp, callErr := call(socket, postToolControlRequest(input, event))
+		_, callErr := call(socket, postToolControlRequest(input, event))
 		if callErr != nil {
 			return callErr
 		}
-		if resp.Context != "" {
-			return writePostToolContext(out, resp.Context)
-		}
+		// Never emit hookSpecificOutput.additionalContext on PostToolUse:
+		// Codex 0.174.0 corrupts Responses API function_call_output pairing
+		// when PostToolUse injects additionalContext, causing 400 "No tool
+		// output found for tool call". Advisories flow via PreToolUse instead.
 		return writeJSONLine(out, map[string]any{})
 	default:
 		return writeJSONLine(out, map[string]any{})
@@ -128,15 +129,6 @@ func postToolControlRequest(input hookInput, event string) controlRequest {
 		ExitCode:       exitCode,
 		HasExitCode:    hasExitCode,
 	}
-}
-
-func writePostToolContext(out io.Writer, context string) error {
-	return writeJSONLine(out, map[string]any{
-		"hookSpecificOutput": map[string]any{
-			"hookEventName":     "PostToolUse",
-			"additionalContext": context,
-		},
-	})
 }
 
 func hookToolCategory(toolName string) string {

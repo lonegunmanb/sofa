@@ -86,8 +86,8 @@ func TestGetCapabilities(t *testing.T) {
 	if resp.GetDenyFeedbackMode() != harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE {
 		t.Fatalf("deny feedback mode = %v, want INLINE", resp.GetDenyFeedbackMode())
 	}
-	if !resp.GetSupportsPostToolContext() {
-		t.Fatal("codex must advertise supports_post_tool_context")
+	if resp.GetSupportsPostToolContext() {
+		t.Fatal("codex must keep supports_post_tool_context false to avoid Responses API orphaned tool outputs")
 	}
 	got := strings.Join(resp.GetSupportedProviderTypes(), ",")
 	if got != "openai,azure" {
