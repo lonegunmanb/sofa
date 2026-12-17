@@ -979,6 +979,83 @@ func TestContextHandoff_FastCheckpointRotatesBeforeNextOldTurn(t *testing.T) {
 	assert.Zero(t, sess2.aborts(), "the delayed checkpoint signal must not abort the fresh session")
 }
 
+func TestContextHandoff_BlindDenyAfterCheckpointPrefersReadyHandoff(t *testing.T) {
+	ctx := context.Background()
+	hooks := &handoffTestHooks{checkpointResult: CheckpointResult{NoChanges: true}}
+
+	sess1 := newHandoffTestSession("blind-handoff-1", func(
+		tctx context.Context,
+		s *handoffTestSession,
+		cfg runtime.SessionConfig,
+		_ string,
+		onEvent func(runtime.Event),
+	) (runtime.TurnSummary, error) {
+		if s.turns() > 1 {
+			return runtime.TurnSummary{}, handoffTestFailure("old session received a second turn after a persisted draining checkpoint")
+		}
+		onEvent(handoffPressureEvent(164000, 200000, 0.82))
+		out, err := handoffInvokeHost(tctx, cfg, "blind-handoff-ckpt", ToolSofaCheckpoint, map[string]any{
+			"completed":  []string{"saved before blind denial"},
+			"next_steps": []string{"continue in fresh session"},
+		})
+		if err != nil {
+			return runtime.TurnSummary{}, err
+		}
+		if out.ResultType != runtime.HostToolResultSuccess {
+			return runtime.TurnSummary{}, handoffTestFailure("checkpoint failed: %s", out.TextResultForLLM)
+		}
+		pre, err := handoffInvokePreTool(tctx, cfg, "blind-after-ckpt-read", "shell", runtime.ToolCategoryExec, "rg handlers")
+		if err != nil {
+			return runtime.TurnSummary{}, err
+		}
+		if pre.Allow {
+			return runtime.TurnSummary{}, handoffTestFailure("read must be denied during draining")
+		}
+		return s.waitAborted(tctx)
+	})
+	sess2 := newHandoffTestSession("blind-handoff-2", func(
+		tctx context.Context,
+		_ *handoffTestSession,
+		cfg runtime.SessionConfig,
+		_ string,
+		_ func(runtime.Event),
+	) (runtime.TurnSummary, error) {
+		out, err := handoffInvokeHost(tctx, cfg, "blind-handoff-complete", ToolSofaCompleteWork, map[string]any{
+			"summary": "fresh session completed after blind denial",
+		})
+		if err != nil {
+			return runtime.TurnSummary{}, err
+		}
+		if out.ResultType != runtime.HostToolResultSuccess {
+			return runtime.TurnSummary{}, handoffTestFailure("complete failed: %s", out.TextResultForLLM)
+		}
+		return runtime.TurnSummary{TurnID: "blind-handoff-turn-2", FinalContent: "done"}, nil
+	})
+
+	opener := &handoffTestOpener{
+		caps: runtime.Capabilities{
+			DenyFeedbackMode:        runtime.DenyFeedbackBlind,
+			SupportsPostToolContext: true,
+		},
+		sessions: []*handoffTestSession{sess1, sess2},
+	}
+	result, err := RunWorkPhase(ctx, WorkSessionConfig{
+		Opener:              opener,
+		Prompt:              "blind denial after draining checkpoint",
+		Hooks:               hooks,
+		MaxTurns:            2,
+		SessionRole:         "worker",
+		SessionCloseTimeout: time.Second,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, OutcomeSucceeded, result.Outcome.Status)
+	assert.Equal(t, 2, opener.openCount(), "ready handoff must open the fresh session")
+	assert.Equal(t, 1, sess1.turns(), "old session must not receive the blind feedback turn")
+	assert.Equal(t, 1, sess2.turns(), "fresh session must receive the remaining turn")
+	assert.Equal(t, 1, sess1.closes())
+	assert.Zero(t, sess2.aborts())
+}
+
 func assertBlindBurstCoalesced(
 	t *testing.T,
 	gates *GateController,

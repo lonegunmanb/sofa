@@ -205,6 +205,10 @@ type GateController struct {
 
 	inFlightNonHost map[string]nonHostReservation
 	anonByTool      map[string]int
+	// settlingNonHost tracks non-host PostToolUseContext callbacks from reservation
+	// release through workspace probing and fact-ledger/budget settlement. These
+	// callbacks remain active work for idle and forced-handoff barriers.
+	settlingNonHost int
 	// pendingTurnInterjections holds every mid-turn interjection for fresh-session
 	// recovery context. deferredInterjections is the subset withheld from hook
 	// AdditionalContext and delivered in the next turn prompt.
@@ -449,7 +453,7 @@ func (g *GateController) WaitForZeroActiveTools(ctx context.Context) error {
 }
 
 func (g *GateController) nonHostInFlightLocked() int {
-	n := len(g.inFlightNonHost)
+	n := len(g.inFlightNonHost) + g.settlingNonHost
 	for _, cnt := range g.anonByTool {
 		n += cnt
 	}
@@ -546,6 +550,9 @@ func (g *GateController) cleanupNonHostLocked(rollbackQuota bool) {
 		clear(g.settledReadCalls)
 	}
 	if len(g.pendingPostCompletions) > 0 {
+		if !rollbackQuota {
+			g.flushProvisionalFactReadsLocked()
+		}
 		g.drainPendingEventAdvisoriesLocked()
 		clear(g.pendingPostCompletions)
 	}
@@ -1478,9 +1485,6 @@ func (g *GateController) recordAllowedPreToolLocked(input runtime.PreToolUseInpu
 		g.anonByTool[input.ToolName]++
 	}
 	g.rememberReadMetaLocked(input)
-	if g.factLedger != nil && !isExemptProtocolTool(input.ToolName) && isFactReadCandidate(input) {
-		g.factLedger.RecordRead(input.ToolName, input.ArgumentsJSON, input.CommandPreview)
-	}
 	g.syncToolsIdleLocked()
 	g.lastActivityUnixNano = g.now().UnixNano()
 	g.recordBusinessToolCallLocked()
@@ -1511,6 +1515,9 @@ func (g *GateController) PostToolUse(_ context.Context, input runtime.PostToolUs
 	g.syncToolsIdleLocked()
 	handoffPreempt := false
 	if release.settle {
+		if !isEventFallbackPostInput(input) {
+			g.recordCompletedFactReadLocked(input, release.meta)
+		}
 		handoffPreempt = g.finishHandoffAfterToolLocked(false)
 	}
 	g.mu.Unlock()

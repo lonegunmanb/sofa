@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/stretchr/testify/assert"
@@ -14,10 +15,11 @@ import (
 )
 
 type stubWorkspaceProbe struct {
-	mu     sync.Mutex
-	digest string
-	err    error
-	calls  int
+	mu           sync.Mutex
+	digest       string
+	changedFiles []string
+	err          error
+	calls        int
 }
 
 func (p *stubWorkspaceProbe) Snapshot(context.Context, WorkspaceProbeRequest) (WorkspaceSnapshot, error) {
@@ -27,13 +29,20 @@ func (p *stubWorkspaceProbe) Snapshot(context.Context, WorkspaceProbeRequest) (W
 	if p.err != nil {
 		return WorkspaceSnapshot{}, p.err
 	}
-	return WorkspaceSnapshot{Digest: p.digest}, nil
+	return WorkspaceSnapshot{Digest: p.digest, ChangedFiles: append([]string(nil), p.changedFiles...)}, nil
 }
 
 func (p *stubWorkspaceProbe) setDigest(digest string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.digest = digest
+}
+
+func (p *stubWorkspaceProbe) setSnapshot(digest string, changedFiles ...string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.digest = digest
+	p.changedFiles = append([]string(nil), changedFiles...)
 }
 
 // blockingWorkspaceProbe captures one digest and holds its Snapshot call until
@@ -1793,4 +1802,184 @@ func TestRunWorkPhaseBaselineProbeWarningReachesOnEvent(t *testing.T) {
 	require.NotEmpty(t, warnings, "initial workspace probe failure must reach WorkSessionConfig.OnEvent")
 	assert.Contains(t, warnings[0].Text, "workspace")
 	assert.Contains(t, warnings[0].Text, "baseline probe unavailable")
+}
+
+func TestGateController_UnsettledGraceCompletionBlocksForcedHandoff(t *testing.T) {
+	ctx := context.Background()
+	probe := &blockingWorkspaceProbe{
+		digest:   "snap",
+		captured: make(chan string, 1),
+		release:  make(chan struct{}),
+	}
+	gates := NewGateController(GateControllerConfig{
+		WorkspaceProbe:          probe,
+		ReadOnlyCallCap:         10,
+		SupportsPostToolContext: true,
+	})
+	gates.SeedWorkspaceBaseline(ctx)
+	gates.BeginTurn()
+	gen := gates.SessionGeneration()
+	require.False(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(164000, 200000, 0.82)))
+
+	callIDs := make([]string, DefaultHandoffGraceToolCalls)
+	previews := make([]string, DefaultHandoffGraceToolCalls)
+	for i := 0; i < DefaultHandoffGraceToolCalls; i++ {
+		callIDs[i] = fmt.Sprintf("grace-verify-%d", i)
+		previews[i] = fmt.Sprintf("go test ./pkg%d", i)
+		pre, err := invokeGatePreTool(ctx, gates, callIDs[i], "shell", runtime.ToolCategoryExec, previews[i])
+		require.NoError(t, err)
+		require.True(t, pre.Allow, "grace call %d denied: %s", i, pre.DenyReason)
+	}
+	for i := 0; i < DefaultHandoffGraceToolCalls-2; i++ {
+		_, err := invokeGatePostToolContext(ctx, gates, callIDs[i], "shell", true, previews[i])
+		require.NoError(t, err)
+		requireNoPreemptSignal(t, gates)
+	}
+
+	probe.blockNextSnapshot()
+	fifthDone := make(chan error, 1)
+	go func() {
+		_, err := invokeGatePostToolContext(ctx, gates, callIDs[4], "shell", true, previews[4])
+		fifthDone <- err
+	}()
+	select {
+	case <-probe.captured:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the fifth grace probe to block")
+	}
+
+	_, err := invokeGatePostToolContext(ctx, gates, callIDs[3], "shell", true, previews[3])
+	require.NoError(t, err)
+	requireNoPreemptSignal(t, gates)
+	assert.Equal(t, 1, gates.ActiveToolCalls(), "the blocked fifth post callback must remain active")
+	assert.Contains(t, gates.FactLedgerSnapshot(), "go test ./pkg3")
+	assert.NotContains(t, gates.FactLedgerSnapshot(), "go test ./pkg4")
+
+	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer cancel()
+	assert.ErrorIs(t, gates.WaitForZeroActiveTools(waitCtx), context.DeadlineExceeded)
+
+	close(probe.release)
+	select {
+	case err := <-fifthDone:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the fifth grace post callback")
+	}
+	assert.Equal(t, TurnPreemptContextHandoff, requirePreemptSignal(t, gates))
+	assert.Contains(t, gates.FactLedgerSnapshot(), "go test ./pkg4")
+	assert.Zero(t, gates.ActiveToolCalls())
+}
+
+func TestGateController_RereadLedgerInvalidationRequiresSuccessfulCompletion(t *testing.T) {
+	t.Run("failed reread keeps modified warning", func(t *testing.T) {
+		gates, probe, gen := newLedgerTestGates(t)
+		runLedgerRead(t, gates, "read-initial", true)
+		markLedgerFileModified(t, gates, probe)
+		runLedgerRead(t, gates, "read-failed", false)
+
+		advisory := collectCompactionFactAdvisory(t, gates, gen)
+		unmodified, modified := splitSnapshotReadSections(t, advisory)
+		assert.Contains(t, modified, "a.txt")
+		assert.NotContains(t, unmodified, "- a.txt")
+	})
+
+	t.Run("aborted reread keeps modified warning", func(t *testing.T) {
+		gates, probe, gen := newLedgerTestGates(t)
+		runLedgerRead(t, gates, "read-initial", true)
+		markLedgerFileModified(t, gates, probe)
+		pre, err := gates.PreToolUse(context.Background(), ledgerReadInput("read-aborted"))
+		require.NoError(t, err)
+		require.True(t, pre.Allow, pre.DenyReason)
+		gates.AbortTurnCleanup(true)
+
+		advisory := collectCompactionFactAdvisory(t, gates, gen)
+		unmodified, modified := splitSnapshotReadSections(t, advisory)
+		assert.Contains(t, modified, "a.txt")
+		assert.NotContains(t, unmodified, "- a.txt")
+	})
+
+	t.Run("successful reread clears modified warning", func(t *testing.T) {
+		gates, probe, gen := newLedgerTestGates(t)
+		runLedgerRead(t, gates, "read-initial", true)
+		markLedgerFileModified(t, gates, probe)
+		runLedgerRead(t, gates, "read-success", true)
+
+		advisory := collectCompactionFactAdvisory(t, gates, gen)
+		unmodified, modified := splitSnapshotReadSections(t, advisory)
+		assert.Empty(t, modified)
+		assert.Contains(t, unmodified, "- a.txt (lines 1-10)\n")
+	})
+}
+
+func newLedgerTestGates(t *testing.T) (*GateController, *stubWorkspaceProbe, uint64) {
+	t.Helper()
+	ctx := context.Background()
+	probe := &stubWorkspaceProbe{digest: "snap-1"}
+	gates := NewGateController(GateControllerConfig{
+		WorkspaceProbe:          probe,
+		ReadOnlyCallCap:         10,
+		SupportsPostToolContext: true,
+		DenyFeedbackMode:        runtime.DenyFeedbackInline,
+	})
+	gates.SeedWorkspaceBaseline(ctx)
+	return gates, probe, gates.SessionGeneration()
+}
+
+func ledgerReadInput(callID string) runtime.PreToolUseInput {
+	return runtime.PreToolUseInput{
+		ToolCallID:    callID,
+		ToolName:      "Read",
+		Category:      runtime.ToolCategoryRead,
+		ArgumentsJSON: []byte(`{"file_path":"a.txt","start_line":1,"end_line":10}`),
+	}
+}
+
+func runLedgerRead(t *testing.T, gates *GateController, callID string, succeeded bool) {
+	t.Helper()
+	ctx := context.Background()
+	pre, err := gates.PreToolUse(ctx, ledgerReadInput(callID))
+	require.NoError(t, err)
+	require.True(t, pre.Allow, pre.DenyReason)
+	_, err = gates.PostToolUseContext(ctx, runtime.PostToolUseInput{
+		ToolCallID: callID,
+		ToolName:   "Read",
+		Succeeded:  succeeded,
+	})
+	require.NoError(t, err)
+}
+
+func markLedgerFileModified(t *testing.T, gates *GateController, probe *stubWorkspaceProbe) {
+	t.Helper()
+	ctx := context.Background()
+	pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID:    "edit-a",
+		ToolName:      "edit_file",
+		Category:      runtime.ToolCategoryWrite,
+		ArgumentsJSON: []byte(`{"file_path":"a.txt"}`),
+	})
+	require.NoError(t, err)
+	require.True(t, pre.Allow, pre.DenyReason)
+	probe.setSnapshot("snap-2", "a.txt")
+	_, err = gates.PostToolUseContext(ctx, runtime.PostToolUseInput{
+		ToolCallID:     "edit-a",
+		ToolName:       "edit_file",
+		Succeeded:      true,
+		CommandPreview: "edit_file a.txt",
+	})
+	require.NoError(t, err)
+}
+
+func collectCompactionFactAdvisory(t *testing.T, gates *GateController, gen uint64) string {
+	t.Helper()
+	require.True(t, gates.ObserveSessionEvent(gen, runtime.Event{Kind: runtime.EventCompactionCompleted}))
+	gates.EnqueueCompactionRecoverySnapshot()
+	out, err := gates.PreToolUse(context.Background(), runtime.PreToolUseInput{
+		ToolCallID: "consume-advisory",
+		ToolName:   "write_file",
+		Category:   runtime.ToolCategoryWrite,
+	})
+	require.NoError(t, err)
+	require.True(t, out.Allow, out.DenyReason)
+	return out.AdditionalContext
 }
