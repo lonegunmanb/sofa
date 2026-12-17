@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -133,16 +134,16 @@ func New(opts ...Option) *Server {
 // GetCapabilities implements the capability handshake.
 func (s *Server) GetCapabilities(context.Context, *harnessv1.GetCapabilitiesRequest) (*harnessv1.GetCapabilitiesResponse, error) {
 	return &harnessv1.GetCapabilitiesResponse{
-		HarnessName:             harnessName,
-		HarnessVersion:          s.version,
-		ProtocolVersion:         protocolVer,
-		SupportedProviderTypes:  []string{"openai", "azure"},
-		SupportsSessionResume:   true,
-		SupportsSessionFork:     true,
-		SupportsMcpServers:      true,
-		SupportsMcpResources:    false,
-		SupportsSkills:          true,
-		DenyFeedbackMode:        harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE,
+		HarnessName:            harnessName,
+		HarnessVersion:         s.version,
+		ProtocolVersion:        protocolVer,
+		SupportedProviderTypes: []string{"openai", "azure"},
+		SupportsSessionResume:  true,
+		SupportsSessionFork:    true,
+		SupportsMcpServers:     true,
+		SupportsMcpResources:   false,
+		SupportsSkills:         true,
+		DenyFeedbackMode:       harnessv1.DenyFeedbackMode_DENY_FEEDBACK_MODE_INLINE,
 		// Codex 0.174.0's PostToolUse additionalContext corrupts Responses API
 		// function_call_output pairing on strict providers (e.g. DeepSeek
 		// "No tool output found for tool call"). Keep PostToolUse silent and
@@ -645,9 +646,12 @@ type session struct {
 	turnCtx     context.Context
 	seq         int64
 
-	notes    chan appserver.Notification
-	turnDone chan appserver.TurnCompleted
-	turnErrs chan appserver.ErrorNotification
+	notes        chan sequencedNote
+	noteSeq      atomic.Uint64
+	noteSync     chan chan struct{}
+	noteLoopDone chan struct{}
+	turnDone     chan appserver.TurnCompleted
+	turnErrs     chan appserver.ErrorNotification
 
 	eventsMu           sync.Mutex
 	finalText          strings.Builder
@@ -659,6 +663,10 @@ type session struct {
 	hookPosted         map[string]bool
 	hookDeclined       map[string]bool
 	approvedTools      map[string]string
+	gatePending        map[string]bool
+	approvedAtSeq      map[string]uint64
+	startedTools       map[string]bool
+	unmatchedStarted   map[string]string
 	itemAlias          map[string]string
 	hookSeen           map[string]bool
 	hookMissingWarned  map[string]bool
@@ -674,6 +682,11 @@ type session struct {
 	postExchanges map[string]*postToolExchange
 }
 
+type sequencedNote struct {
+	seq  uint64
+	note appserver.Notification
+}
+
 // beginTurn installs the streaming state for one turn.
 func (s *session) beginTurn(stream harnessv1.AgentHarness_RunTurnServer, router *turnRouter, turnID string) {
 	s.sendMu.Lock()
@@ -682,7 +695,8 @@ func (s *session) beginTurn(stream harnessv1.AgentHarness_RunTurnServer, router 
 	s.mu().Lock()
 	s.turnCtx = stream.Context()
 	s.mu().Unlock()
-	s.notes = make(chan appserver.Notification, eventBuffer)
+	s.notes = make(chan sequencedNote, eventBuffer)
+	s.noteSeq.Store(0)
 	// Leave headroom for stale turn/completed notifications that arrive before
 	// turn/start returns the active app-server turn id.
 	s.turnDone = make(chan appserver.TurnCompleted, 8)
@@ -699,6 +713,10 @@ func (s *session) beginTurn(stream harnessv1.AgentHarness_RunTurnServer, router 
 	s.hookPosted = map[string]bool{}
 	s.hookDeclined = map[string]bool{}
 	s.approvedTools = map[string]string{}
+	s.gatePending = map[string]bool{}
+	s.approvedAtSeq = map[string]uint64{}
+	s.startedTools = map[string]bool{}
+	s.unmatchedStarted = map[string]string{}
 	s.itemAlias = map[string]string{}
 	s.hookSeen = map[string]bool{}
 	s.hookMissingWarned = map[string]bool{}
@@ -763,6 +781,7 @@ func (s *session) emitEvent(mutate func(*harnessv1.SessionEvent)) error {
 
 // onNotification routes codex notifications into per-turn queues.
 func (s *session) onNotification(method string, params json.RawMessage) {
+	seq := s.noteSeq.Add(1)
 	switch method {
 	case "turn/completed":
 		var payload appserver.TurnCompleted
@@ -792,7 +811,10 @@ func (s *session) onNotification(method string, params json.RawMessage) {
 			return
 		}
 		select {
-		case s.notes <- appserver.Notification{Method: method, Params: params}:
+		case s.notes <- sequencedNote{
+			seq:  seq,
+			note: appserver.Notification{Method: method, Params: params},
+		}:
 		default:
 		}
 	}
@@ -848,6 +870,22 @@ func (s *session) runTurn(ctx context.Context, start *harnessv1.StartTurnRequest
 	s.codexTurnID = codexTurnID
 	s.mu().Unlock()
 
+	noteSync := make(chan chan struct{})
+	noteLoopDone := make(chan struct{})
+	s.mu().Lock()
+	s.noteSync = noteSync
+	s.noteLoopDone = noteLoopDone
+	s.mu().Unlock()
+	defer func() {
+		s.mu().Lock()
+		if s.noteSync == noteSync {
+			s.noteSync = nil
+			s.noteLoopDone = nil
+		}
+		s.mu().Unlock()
+		close(noteLoopDone)
+	}()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -856,7 +894,10 @@ func (s *session) runTurn(ctx context.Context, start *harnessv1.StartTurnRequest
 			result.Error = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 499, "turn cancelled")
 			return result
 		case note := <-s.notes:
-			s.handleNotification(note)
+			s.handleSequencedNotification(note)
+		case done := <-noteSync:
+			s.drainNotes()
+			close(done)
 		case completed := <-s.turnDone:
 			if !turnCompletionMatches(codexTurnID, completed.Turn.ID) {
 				continue
@@ -919,7 +960,7 @@ func (s *session) drainNotes() {
 	for {
 		select {
 		case note := <-s.notes:
-			s.handleNotification(note)
+			s.handleSequencedNotification(note)
 		default:
 			return
 		}
@@ -928,6 +969,11 @@ func (s *session) drainNotes() {
 
 // handleNotification converts one codex notification into sofa events.
 func (s *session) handleNotification(note appserver.Notification) {
+	s.handleSequencedNotification(sequencedNote{seq: s.noteSeq.Load(), note: note})
+}
+
+func (s *session) handleSequencedNotification(sequenced sequencedNote) {
+	note := sequenced.note
 	switch note.Method {
 	case "item/agentMessage/delta":
 		s.handleAgentMessageDelta(note.Params)
@@ -937,7 +983,7 @@ func (s *session) handleNotification(note appserver.Notification) {
 		"item/fileChange/outputDelta", "applyPatchOutputDelta":
 		s.handleToolOutputDelta(note.Method, note.Params)
 	case "item/started", "item/completed":
-		s.handleItemNotification(note.Method == "item/started", note.Params)
+		s.handleItemNotificationAtSeq(note.Method == "item/started", note.Params, sequenced.seq)
 	case "thread/tokenUsage/updated":
 		s.handleTokenUsage(note.Params)
 	}
@@ -979,7 +1025,14 @@ func (s *session) handleToolOutputDelta(method string, params json.RawMessage) {
 	if text == "" || delta.ItemID == "" {
 		return
 	}
+	callID, reservedName, resolved := s.reservationForItem(delta.ItemID)
+	if resolved {
+		s.markStartedTool(callID)
+	}
 	toolName := s.toolNameFor(delta.ItemID, outputDeltaToolName(method))
+	if resolved && reservedName != "" {
+		toolName = reservedName
+	}
 	s.markToolOutputStreamed(delta.ItemID)
 	_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
 		e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT
@@ -989,13 +1042,17 @@ func (s *session) handleToolOutputDelta(method string, params json.RawMessage) {
 	})
 }
 
-func (s *session) handleItemNotification(started bool, params json.RawMessage) {
+func (s *session) handleItemNotificationAtSeq(started bool, params json.RawMessage, noteSeq uint64) {
 	var payload appserver.ItemNotification
 	if err := json.Unmarshal(params, &payload); err != nil {
 		return
 	}
 	if payload.Item.Type == "contextCompaction" && !s.isMainThreadID(payload.ThreadID) {
 		return
+	}
+	if started && s.isMainThreadID(payload.ThreadID) &&
+		(payload.Item.Type == "reasoning" || payload.Item.Type == "agentMessage") {
+		s.releaseUnstartedApprovedTools(noteSeq)
 	}
 	s.handleItem(started, payload.Item)
 }
@@ -1091,17 +1148,39 @@ func (s *session) handleItem(started bool, item appserver.ThreadItem) {
 		return
 	}
 	toolName := itemToolName(item)
+	callID := ""
 	// Bind only on item/started. Binding on item/completed could misattribute a
 	// completion whose PostToolUse hook already released a different call to an
 	// unrelated live reservation.
 	if toolName == "" {
-		if _, name, ok := s.reservationForItem(item.ID); ok {
+		if id, name, ok := s.reservationForItem(item.ID); ok {
+			callID = id
 			toolName = name
 		} else if started && isToolItemType(item.Type) {
-			_, toolName, _ = s.bindItem(item.ID, "")
+			callID, _, _ = s.bindItem(item.ID, "")
 		}
 	} else if started {
-		_, _, _ = s.bindItem(item.ID, toolName)
+		boundID, boundName, bound := s.bindItem(item.ID, toolName)
+		callID = boundID
+		if bound {
+			toolName = boundName
+		}
+	}
+	if started {
+		if callID != "" {
+			s.markStartedTool(callID)
+		} else if isToolItemType(item.Type) && toolName != "" {
+			s.stateMu.Lock()
+			if s.unmatchedStarted == nil {
+				s.unmatchedStarted = map[string]string{}
+			}
+			s.unmatchedStarted[item.ID] = toolName
+			s.stateMu.Unlock()
+		}
+	} else if item.ID != "" {
+		s.stateMu.Lock()
+		delete(s.unmatchedStarted, item.ID)
+		s.stateMu.Unlock()
 	}
 	if toolName == "" {
 		s.handleAssistantMessage(started, item)
@@ -1450,6 +1529,7 @@ func (s *session) callHostTool(req controlRequest) controlResponse {
 	// has already been sent. The host dispatches PostToolUse and InvokeHostTool
 	// on independent goroutines, so without this barrier sofa_complete_work
 	// could observe the just-finished tool as still in flight.
+	s.syncNotifications(router)
 	s.waitForPendingPosts(router)
 	callID := strings.TrimSpace(req.CallID)
 	if callID == "" {
@@ -1488,6 +1568,31 @@ func (s *session) callHostTool(req controlRequest) controlResponse {
 		return controlResponse{Error: "host tool " + name + " timed out"}
 	case <-router.closedCh():
 		return controlResponse{Error: "turn ended before host tool " + name + " completed"}
+	}
+}
+
+func (s *session) syncNotifications(router *turnRouter) {
+	s.stateMu.Lock()
+	noteSync, noteLoopDone := s.noteSync, s.noteLoopDone
+	s.stateMu.Unlock()
+	if noteSync == nil {
+		return
+	}
+	done := make(chan struct{})
+	select {
+	case noteSync <- done:
+	case <-noteLoopDone:
+		return
+	case <-router.closedCh():
+		return
+	case <-time.After(pendingPostTimeout):
+		return
+	}
+	select {
+	case <-done:
+	case <-noteLoopDone:
+	case <-router.closedCh():
+	case <-time.After(pendingPostTimeout):
 	}
 }
 
@@ -1801,8 +1906,45 @@ func (s *session) noteGatePending(callID, toolName string) {
 	if s.hookPosted[callID] || s.hookDeclined[callID] {
 		return
 	}
+	if s.gatePending == nil {
+		s.gatePending = map[string]bool{}
+	}
+	if s.approvedTools == nil {
+		s.approvedTools = map[string]string{}
+	}
+	if s.unmatchedStarted == nil {
+		s.unmatchedStarted = map[string]string{}
+	}
+	if s.startedTools == nil {
+		s.startedTools = map[string]bool{}
+	}
 	s.hookSeen[callID] = true
 	s.approvedTools[callID] = toolName
+	s.gatePending[callID] = true
+	var matchID string
+	family := toolFamily(toolName)
+	for itemID, startedName := range s.unmatchedStarted {
+		if itemID == callID {
+			matchID = itemID
+			break
+		}
+		if family == "" || toolFamily(startedName) != family {
+			continue
+		}
+		if matchID != "" {
+			matchID = ""
+			break
+		}
+		matchID = itemID
+	}
+	if matchID != "" {
+		if s.itemAlias == nil {
+			s.itemAlias = map[string]string{}
+		}
+		s.itemAlias[matchID] = callID
+		s.startedTools[callID] = true
+		delete(s.unmatchedStarted, matchID)
+	}
 }
 
 func (s *session) recordGateDecision(callID, toolName string, allowed bool) {
@@ -1811,7 +1953,23 @@ func (s *session) recordGateDecision(callID, toolName string, allowed bool) {
 	}
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
+	if s.hookSeen == nil {
+		s.hookSeen = map[string]bool{}
+	}
+	if s.hookDeclined == nil {
+		s.hookDeclined = map[string]bool{}
+	}
+	if s.approvedTools == nil {
+		s.approvedTools = map[string]string{}
+	}
+	if s.gatePending == nil {
+		s.gatePending = map[string]bool{}
+	}
+	if s.approvedAtSeq == nil {
+		s.approvedAtSeq = map[string]uint64{}
+	}
 	s.hookSeen[callID] = true
+	delete(s.gatePending, callID)
 	if !allowed {
 		s.hookDeclined[callID] = true
 		delete(s.approvedTools, callID)
@@ -1821,6 +1979,8 @@ func (s *session) recordGateDecision(callID, toolName string, allowed bool) {
 		return
 	}
 	s.approvedTools[callID] = toolName
+	delete(s.gatePending, callID)
+	s.approvedAtSeq[callID] = s.noteSeq.Load()
 }
 
 func (s *session) closeOutstandingToolCalls(ctx context.Context) {
@@ -1856,6 +2016,59 @@ func (s *session) toolCallOutstanding(callID string) bool {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	return !s.hookPosted[callID] && !s.hookDeclined[callID] && s.approvedTools[callID] != ""
+}
+
+func (s *session) markStartedTool(callID string) {
+	if callID == "" {
+		return
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.startedTools == nil {
+		s.startedTools = map[string]bool{}
+	}
+	s.startedTools[callID] = true
+}
+
+func (s *session) releaseUnstartedApprovedTools(noteSeq uint64) {
+	if noteSeq == 0 {
+		return
+	}
+	s.stateMu.Lock()
+	callIDs := make([]string, 0)
+	tools := make(map[string]string)
+	for callID, toolName := range s.approvedTools {
+		approvedSeq, approved := s.approvedAtSeq[callID]
+		if !approved || approvedSeq >= noteSeq ||
+			s.hookPosted[callID] || s.hookDeclined[callID] ||
+			s.gatePending[callID] || s.startedTools[callID] ||
+			!isItemStartedToolFamily(toolName) {
+			continue
+		}
+		callIDs = append(callIDs, callID)
+		tools[callID] = toolName
+	}
+	s.stateMu.Unlock()
+
+	sort.Strings(callIDs)
+	succeeded := false
+	for _, callID := range callIDs {
+		s.afterToolAsync(s.turnContext(), controlRequest{
+			Op:        opPostToolUse,
+			Tool:      tools[callID],
+			CallID:    callID,
+			HookID:    "unstarted-" + callID,
+			Succeeded: &succeeded,
+			Error:     "codex tool did not start execution before next model step",
+		})
+	}
+}
+
+func isItemStartedToolFamily(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	family := toolFamily(name)
+	return family == "shell" || family == "apply_patch" || family == "web_search" ||
+		strings.HasPrefix(name, "mcp__")
 }
 
 // hasSameFamilyReservation reports whether a live reservation shares the
@@ -1897,6 +2110,10 @@ func (s *session) reservationForItemLocked(itemID string) (string, string, bool)
 		return "", "", false
 	}
 	if alias, ok := s.itemAlias[itemID]; ok {
+		if s.hookPosted[alias] || s.hookDeclined[alias] {
+			s.hookPosted[itemID] = true
+			return "", "", false
+		}
 		if name, live := s.approvedTools[alias]; live {
 			return alias, name, true
 		}
@@ -1991,6 +2208,8 @@ func toolFamily(name string) string {
 		return "apply_patch"
 	case "web_search", "websearch":
 		return "web_search"
+	case "commandexecution", "command_execution":
+		return "shell"
 	default:
 		return strings.ToLower(strings.TrimSpace(name))
 	}
