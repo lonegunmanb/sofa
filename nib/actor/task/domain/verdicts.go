@@ -80,15 +80,6 @@ const (
 	PauseRejected PauseVerdict = "rejected"
 )
 
-// WaitHumanVerdict is the human-wait handoff verdict.
-type WaitHumanVerdict string
-
-const (
-	WaitHumanAccepted  WaitHumanVerdict = "accepted"
-	WaitHumanDuplicate WaitHumanVerdict = "duplicate"
-	WaitHumanRejected  WaitHumanVerdict = "rejected"
-)
-
 // CancelVerdict is the cancellation verdict.
 type CancelVerdict string
 

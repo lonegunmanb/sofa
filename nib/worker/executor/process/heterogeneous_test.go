@@ -208,6 +208,10 @@ func (c *dispatchTaskClient) SubmitDecision(context.Context, *task.SubmitDecisio
 	return &task.SubmitDecisionResp{Accepted: true}, nil
 }
 
+func (c *dispatchTaskClient) WaitHuman(context.Context, *task.WaitHumanReq) (*task.WaitHumanResp, error) {
+	return &task.WaitHumanResp{Accepted: true}, nil
+}
+
 func (c *dispatchTaskClient) BindLease(_ context.Context, req *task.BindLeaseReq) (*task.BindLeaseResp, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

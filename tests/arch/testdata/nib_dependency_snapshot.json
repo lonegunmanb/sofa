@@ -336,13 +336,13 @@
         "github.com/lonegunmanb/sofa/internal/actor/merge/domain",
         "github.com/lonegunmanb/sofa/internal/git",
         "github.com/lonegunmanb/sofa/internal/legacy/worker/daemon",
-        "github.com/lonegunmanb/sofa/internal/sandbox/spec",
         "github.com/lonegunmanb/sofa/internal/worker/spec",
-        "github.com/lonegunmanb/sofa/nib/actor/registry",
         "github.com/lonegunmanb/sofa/nib/actor/relay",
+        "github.com/lonegunmanb/sofa/nib/actor/task",
         "github.com/lonegunmanb/sofa/nib/actorrt",
         "github.com/lonegunmanb/sofa/nib/blob",
         "github.com/lonegunmanb/sofa/nib/daprhost",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/protocol"
       ]
     },
@@ -350,7 +350,9 @@
       "imports": [
         "github.com/lonegunmanb/sofa/internal/actor/merge",
         "github.com/lonegunmanb/sofa/internal/actor/merge/domain",
-        "github.com/lonegunmanb/sofa/internal/worker/runner"
+        "github.com/lonegunmanb/sofa/internal/worker/runner",
+        "github.com/lonegunmanb/sofa/nib/actor/task",
+        "github.com/lonegunmanb/sofa/nib/model"
       ]
     },
     "github.com/lonegunmanb/sofa/internal/actor/gen/publication": {
@@ -373,21 +375,20 @@
     "github.com/lonegunmanb/sofa/internal/actor/merge": {
       "imports": [
         "github.com/lonegunmanb/sofa/internal/actor/config",
-        "github.com/lonegunmanb/sofa/internal/actor/merge/domain",
         "github.com/lonegunmanb/sofa/internal/actor/mergeapi",
         "github.com/lonegunmanb/sofa/internal/git",
         "github.com/lonegunmanb/sofa/internal/git/substrate",
         "github.com/lonegunmanb/sofa/internal/legacy/worker/daemon",
         "github.com/lonegunmanb/sofa/internal/sandbox/spec",
         "github.com/lonegunmanb/sofa/internal/worker/runner",
-        "github.com/lonegunmanb/sofa/internal/worker/spec",
-        "github.com/lonegunmanb/sofa/nib/actor/registry",
-        "github.com/lonegunmanb/sofa/nib/actor/relay",
-        "github.com/lonegunmanb/sofa/nib/actorrt",
+        "github.com/lonegunmanb/sofa/nib/actor/task",
         "github.com/lonegunmanb/sofa/nib/blob",
         "github.com/lonegunmanb/sofa/nib/brand",
-        "github.com/lonegunmanb/sofa/nib/daprhost",
-        "github.com/lonegunmanb/sofa/nib/protocol"
+        "github.com/lonegunmanb/sofa/nib/client",
+        "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/protocol",
+        "github.com/lonegunmanb/sofa/nib/sched",
+        "github.com/lonegunmanb/sofa/nib/worker/executor"
       ]
     },
     "github.com/lonegunmanb/sofa/internal/actor/merge/domain": {
@@ -418,17 +419,23 @@
         "github.com/lonegunmanb/sofa/internal/provider",
         "github.com/lonegunmanb/sofa/internal/sandbox/spec",
         "github.com/lonegunmanb/sofa/internal/spec",
+        "github.com/lonegunmanb/sofa/internal/worker/runner",
+        "github.com/lonegunmanb/sofa/internal/worker/spec",
         "github.com/lonegunmanb/sofa/nib/actor/registry",
         "github.com/lonegunmanb/sofa/nib/actor/relay",
+        "github.com/lonegunmanb/sofa/nib/actor/task",
         "github.com/lonegunmanb/sofa/nib/artifact",
         "github.com/lonegunmanb/sofa/nib/blob",
         "github.com/lonegunmanb/sofa/nib/brand",
+        "github.com/lonegunmanb/sofa/nib/client",
         "github.com/lonegunmanb/sofa/nib/daprhost",
         "github.com/lonegunmanb/sofa/nib/harness/installer",
         "github.com/lonegunmanb/sofa/nib/mcp",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/protocol",
         "github.com/lonegunmanb/sofa/nib/session",
         "github.com/lonegunmanb/sofa/nib/tool/runtime",
+        "github.com/lonegunmanb/sofa/nib/worker/executor",
         "github.com/zclconf/go-cty/cty",
         "github.com/zclconf/go-cty/cty/json"
       ]
@@ -578,14 +585,18 @@
         "github.com/lonegunmanb/sofa/internal/legacy/worker/executor",
         "github.com/lonegunmanb/sofa/internal/plan",
         "github.com/lonegunmanb/sofa/internal/spec",
+        "github.com/lonegunmanb/sofa/internal/worker/runner",
         "github.com/lonegunmanb/sofa/nib/actor/gen/registry",
         "github.com/lonegunmanb/sofa/nib/actor/registry",
+        "github.com/lonegunmanb/sofa/nib/actor/task",
         "github.com/lonegunmanb/sofa/nib/actorrt",
         "github.com/lonegunmanb/sofa/nib/artifact",
         "github.com/lonegunmanb/sofa/nib/blob",
         "github.com/lonegunmanb/sofa/nib/brand",
         "github.com/lonegunmanb/sofa/nib/checkpoint",
+        "github.com/lonegunmanb/sofa/nib/client",
         "github.com/lonegunmanb/sofa/nib/daprhost",
+        "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/protocol",
         "github.com/lonegunmanb/sofa/nib/session",
         "github.com/zclconf/go-cty/cty"

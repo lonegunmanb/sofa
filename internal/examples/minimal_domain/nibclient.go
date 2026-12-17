@@ -48,6 +48,27 @@ func (c *miniNibTaskClient) SubmitTask(
 	}, nil
 }
 
+func (c *miniNibTaskClient) GetTask(
+	ctx context.Context,
+	taskID string,
+	generation uint64,
+) (*task.GetTaskResp, error) {
+	startReq, ok := c.lookup(taskID)
+	if !ok {
+		return nil, &nibclient.APIError{StatusCode: 404, Code: "TASK_NOT_FOUND", Message: "task not found"}
+	}
+	status := model.TaskStatusQueued
+	if st, err := c.controller.GetNodeState(ctx, startReq.RunID, startReq.NodeAddr); err == nil && st != nil {
+		status = miniTaskStatus(st.Status)
+	}
+	return &task.GetTaskResp{
+		Found:      true,
+		Spec:       model.TaskSpec{TaskID: taskID, Generation: generation},
+		Generation: generation,
+		Status:     status,
+	}, nil
+}
+
 func (c *miniNibTaskClient) PauseTask(
 	ctx context.Context,
 	req task.PauseTaskReq,
