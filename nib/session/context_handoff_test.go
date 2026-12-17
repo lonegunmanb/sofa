@@ -1433,8 +1433,9 @@ func TestPassiveCompaction_QueuedRecoveryRefreshesAtDelivery(t *testing.T) {
 	t.Run("compaction before edit settlement delivers updated modified warning", func(t *testing.T) {
 		probe := &handoffWorkspaceProbe{snapshot: WorkspaceSnapshot{Digest: "snap-1"}}
 		gates := NewGateController(GateControllerConfig{
-			SessionRole:    "worker",
-			WorkspaceProbe: probe,
+			SessionRole:             "worker",
+			WorkspaceProbe:          probe,
+			SupportsPostToolContext: true,
 		})
 		gates.BeginTurn()
 		gen := gates.SessionGeneration()
@@ -1519,8 +1520,9 @@ func TestPassiveCompaction_QueuedRecoveryRefreshesAtDelivery(t *testing.T) {
 
 	t.Run("compaction between event success and hook verifier failure delivers failed result", func(t *testing.T) {
 		gates := NewGateController(GateControllerConfig{
-			SessionRole:    "worker",
-			WorkspaceProbe: &handoffWorkspaceProbe{snapshot: WorkspaceSnapshot{Digest: "snap-1"}},
+			SessionRole:             "worker",
+			WorkspaceProbe:          &handoffWorkspaceProbe{snapshot: WorkspaceSnapshot{Digest: "snap-1"}},
+			SupportsPostToolContext: true,
 		})
 		gates.BeginTurn()
 		gen := gates.SessionGeneration()

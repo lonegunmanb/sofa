@@ -500,18 +500,18 @@ func (s *turnRunState) startPostToolUse(req *harnessv1.PostToolUseRequest) {
 	if req == nil {
 		return
 	}
+	s.toolCompleteMu.Lock()
+	if s.toolCompleted == nil {
+		s.toolCompleted = make(map[string]bool)
+	}
+	s.toolCompleted[strings.TrimSpace(req.GetToolCallId())] = true
+	s.toolCompleteMu.Unlock()
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		// The explicit PostToolUseRequest carries the definitive outcome and
 		// always runs the hook, even if the event fallback fired first.
 		additionalContext, _ := s.session.invokePostToolHook(s.ctx, req)
-		s.toolCompleteMu.Lock()
-		if s.toolCompleted == nil {
-			s.toolCompleted = make(map[string]bool)
-		}
-		s.toolCompleted[strings.TrimSpace(req.GetToolCallId())] = true
-		s.toolCompleteMu.Unlock()
 		err := s.send(&harnessv1.HostTurnFrame{
 			Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
 				PostToolUseAck: &harnessv1.PostToolUseAck{

@@ -1499,7 +1499,22 @@ func TestAntiAmnesiaScenario08ConcurrentAdvisoryAndStaleGeneration(t *testing.T)
 			carried++
 		}
 	}
-	assert.Equal(t, 1, carried, "buffered advisory must be consumed by exactly one concurrent PreToolUse")
+	assert.Equal(t, 0, carried,
+		"a non-context harness must not consume buffered advisories on allowed PreToolUse calls")
+	hostTool := gates.WrapHostTool("sofa_prev_epoch_read_file", session.HostToolReadOnly, "",
+		func(context.Context, harnessruntime.ToolInvocation) (harnessruntime.ToolOutput, error) {
+			return harnessruntime.ToolOutput{
+				ResultType:       harnessruntime.HostToolResultSuccess,
+				TextResultForLLM: "host-ok",
+			}, nil
+		})
+	hostOut, err := hostTool(ctx, harnessruntime.ToolInvocation{
+		ToolCallID: "s8-host-advisory",
+		ToolName:   "sofa_prev_epoch_read_file",
+	})
+	require.NoError(t, err)
+	assert.Contains(t, hostOut.TextResultForLLM, "[HARNESS BUDGET]",
+		"preserved advisory must be delivered once via the next sofa_* host tool response")
 	gates.AdvanceGeneration()
 	assert.Equal(t, uint64(2), gates.SessionGeneration())
 	stale := matrixPressureEvent(104800, 115200, 0.91)

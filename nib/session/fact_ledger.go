@@ -21,7 +21,10 @@ const (
 	maxFactLedgerCommandPreview   = 120
 )
 
-var factPathKeys = []string{"path", "file_path", "filePath", "TargetFile"}
+var factPathKeys = []string{
+	"path", "file_path", "filePath", "TargetFile",
+	"notebook_path", "AbsolutePath", "DirectoryPath", "SearchPath", "CodeFile",
+}
 
 // FactActionRecord describes one recent write or verification action and its observed outcome.
 type FactActionRecord struct {
