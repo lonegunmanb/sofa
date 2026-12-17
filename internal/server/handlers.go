@@ -1149,7 +1149,7 @@ func (s *Server) handleResumeRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "run_id")
-	noWait := false
+	noWait := true
 	if raw := strings.TrimSpace(r.URL.Query().Get("no_wait")); raw != "" {
 		parsed, perr := strconv.ParseBool(raw)
 		if perr != nil {

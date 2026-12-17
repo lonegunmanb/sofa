@@ -14,16 +14,18 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 )
 
 // CLIAdapterOptions configures a CLIAdapter.
 type CLIAdapterOptions struct {
-	GitBin      string
-	LookupEnv   func(string) (string, bool)
-	PrepareAuth func(ctx context.Context, repoURL string, auth AuthConfig) ([]string, error)
-	Ledger      *Ledger
-	RemoteRetry RemoteRetryOptions
+	GitBin                    string
+	LookupEnv                 func(string) (string, bool)
+	PrepareAuth               func(ctx context.Context, repoURL string, auth AuthConfig) ([]string, error)
+	Ledger                    *Ledger
+	RemoteRetry               RemoteRetryOptions
+	RemoteBranchDeleteTimeout time.Duration
 }
 
 // CLIAdapter implements Adapter by invoking the host git CLI without persisting credentials.
@@ -34,6 +36,8 @@ type CLIAdapter struct {
 	Ledger      *Ledger
 	// remoteRetry bounds retries for remote-network operations (ls-remote, fetch, push).
 	remoteRetry RemoteRetryOptions
+	// branchDeleteTimeout bounds each ls-remote and push batch used by branch cleanup.
+	branchDeleteTimeout time.Duration
 	// runGitHook is a package-internal test seam: when set it observes/replaces every git
 	// invocation, letting unit tests assert exact command shapes without spawning git.
 	runGitHook func(ctx context.Context, workDir string, env, secrets []string, args ...string) (string, string, int, error)
@@ -50,11 +54,12 @@ func NewCLIAdapter(opts CLIAdapterOptions) *CLIAdapter {
 		lookup = os.LookupEnv
 	}
 	return &CLIAdapter{
-		GitBin:      gitBin,
-		LookupEnv:   lookup,
-		PrepareAuth: opts.PrepareAuth,
-		Ledger:      opts.Ledger,
-		remoteRetry: opts.RemoteRetry,
+		GitBin:              gitBin,
+		LookupEnv:           lookup,
+		PrepareAuth:         opts.PrepareAuth,
+		Ledger:              opts.Ledger,
+		remoteRetry:         opts.RemoteRetry,
+		branchDeleteTimeout: opts.RemoteBranchDeleteTimeout,
 	}
 }
 
@@ -326,6 +331,7 @@ func (a *CLIAdapter) runGit(ctx context.Context, workDir string, env []string, s
 		env = append(sanitizedGitBaseEnv(os.Environ()), "GIT_TERMINAL_PROMPT=0")
 	}
 	cmd := exec.CommandContext(ctx, a.gitBin(), args...)
+	configureGitCommand(cmd)
 	cmd.Dir = workDir
 	cmd.Env = env
 
@@ -1535,36 +1541,7 @@ func (a *CLIAdapter) commitTimestamp(ctx context.Context, workDir string, env, s
 // DeleteRemoteBranch idempotently deletes remoteBranch from repoURL.
 // When Ledger is configured, remoteBranch must already be registered.
 func (a *CLIAdapter) DeleteRemoteBranch(ctx context.Context, repoURL, remoteBranch string, auth AuthConfig) error {
-	cleanURL, err := validateRepoURLForCLI(repoURL)
-	if err != nil {
-		return err
-	}
-	cleanBranch, err := validateBranchForCLI(remoteBranch)
-	if err != nil {
-		return err
-	}
-	if a.Ledger != nil {
-		if err := a.Ledger.EnsureDeletable(cleanURL, cleanBranch); err != nil {
-			return err
-		}
-	}
-
-	env, secrets, cleanup, err := a.buildAuthEnvCtx(ctx, cleanURL, auth)
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-
-	existingSHA, err := a.lsRemoteBranchSHA(ctx, cleanURL, cleanBranch, env, secrets)
-	if err != nil {
-		return err
-	}
-	if existingSHA == "" {
-		return nil
-	}
-
-	refspec := ":" + fullBranchRef(cleanBranch)
-	_, _, _, err = a.runRemoteGit(ctx, "", env, secrets, "push", cleanURL, refspec)
+	_, err := a.DeleteRemoteBranches(ctx, repoURL, []string{remoteBranch}, auth)
 	return err
 }
 

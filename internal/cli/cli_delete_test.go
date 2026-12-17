@@ -22,10 +22,19 @@ func TestDeleteCommandNoWaitFlag(t *testing.T) {
 	t.Parallel()
 
 	var (
-		mu       sync.Mutex
-		gotQuery string
+		mu          sync.Mutex
+		gotQuery    string
+		getRequests int
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			mu.Lock()
+			getRequests++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"run_id": "run-1", "status": "DELETED"})
+			return
+		}
 		mu.Lock()
 		gotQuery = r.URL.Query().Get("no_wait")
 		mu.Unlock()
@@ -41,25 +50,40 @@ func TestDeleteCommandNoWaitFlag(t *testing.T) {
 
 	mu.Lock()
 	assert.Equal(t, "true", gotQuery)
+	assert.Zero(t, getRequests, "--no-wait must return after the acknowledgement without polling")
 	mu.Unlock()
 	assert.Contains(t, outBuf.String(), "status=DELETING")
 	assert.Contains(t, outBuf.String(), "deleted=false")
 }
 
-// TestDeleteCommandWithoutNoWaitFlagOmitsQuery proves the default stays synchronous.
-func TestDeleteCommandWithoutNoWaitFlagOmitsQuery(t *testing.T) {
+// TestDeleteCommandDefaultsToAsyncAndPollsUntilDeleted proves the CLI always requests the
+// non-blocking path and, without --no-wait, follows the run until cleanup reaches DELETED.
+func TestDeleteCommandDefaultsToAsyncAndPollsUntilDeleted(t *testing.T) {
 	t.Parallel()
 
 	var (
-		mu       sync.Mutex
-		gotQuery string
+		mu          sync.Mutex
+		gotQuery    string
+		getRequests int
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			mu.Lock()
+			getRequests++
+			attempt := getRequests
+			mu.Unlock()
+			status := "DELETING"
+			if attempt >= 2 {
+				status = "DELETED"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"run_id": "run-1", "status": status})
+			return
+		}
 		mu.Lock()
 		gotQuery = r.URL.Query().Get("no_wait")
 		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"deleted": true, "status": "DELETED"})
+		_ = json.NewEncoder(w).Encode(map[string]any{"deleted": false, "status": "DELETING"})
 	}))
 	defer srv.Close()
 
@@ -69,9 +93,11 @@ func TestDeleteCommandWithoutNoWaitFlagOmitsQuery(t *testing.T) {
 	require.Equal(t, cli.ExitSuccess, code, errBuf.String())
 
 	mu.Lock()
-	assert.Empty(t, gotQuery)
+	assert.Equal(t, "true", gotQuery, "the default delete must request no_wait=true")
+	assert.Equal(t, 2, getRequests, "the CLI must poll until the run reaches DELETED")
 	mu.Unlock()
 	assert.Contains(t, outBuf.String(), "status=DELETED")
+	assert.Contains(t, outBuf.String(), "deleted=true")
 }
 
 // TestDeleteCommandTimeoutFlagOverridesDefault pins `--timeout`: a server slower than the flagged
