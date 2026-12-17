@@ -1912,6 +1912,86 @@ func TestGateController_RereadLedgerInvalidationRequiresSuccessfulCompletion(t *
 	})
 }
 
+func TestGateController_EventFallbackReadInvalidatedByLaterWrite(t *testing.T) {
+	gates, probe, gen := newLedgerTestGates(t)
+	ctx := context.Background()
+
+	pre, err := gates.PreToolUse(ctx, ledgerReadInput("event-read"))
+	require.NoError(t, err)
+	require.True(t, pre.Allow, pre.DenyReason)
+	_, err = gates.PostToolUseContext(ctx, runtime.PostToolUseInput{
+		HookCallID: "event-event-read",
+		ToolCallID: "event-read",
+		ToolName:   "Read",
+		Succeeded:  true,
+	})
+	require.NoError(t, err)
+
+	writePre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID:     "edit-a",
+		ToolName:       "edit_file",
+		Category:       runtime.ToolCategoryWrite,
+		ArgumentsJSON:  []byte(`{"file_path":"a.txt"}`),
+		CommandPreview: "edit_file a.txt",
+	})
+	require.NoError(t, err)
+	require.True(t, writePre.Allow, writePre.DenyReason)
+	probe.setSnapshot("snap-2", "a.txt")
+	_, err = gates.PostToolUseContext(ctx, runtime.PostToolUseInput{
+		ToolCallID:     "edit-a",
+		ToolName:       "edit_file",
+		Succeeded:      true,
+		CommandPreview: "edit_file a.txt",
+	})
+	require.NoError(t, err)
+
+	gates.AbortTurnCleanup(false)
+	advisory := collectCompactionFactAdvisory(t, gates, gen)
+	unmodified, modified := splitSnapshotReadSections(t, advisory)
+	assert.NotContains(t, unmodified, "a.txt",
+		"an event-only read replayed after a later write must not be advertised as current")
+	assert.Contains(t, modified, "a.txt",
+		"a provisional read superseded by a later write must be invalidated")
+}
+
+func TestGateController_EventFirstVerifierFailureReconcilesLedgerAction(t *testing.T) {
+	gates, _, _ := newLedgerTestGates(t)
+	ctx := context.Background()
+
+	pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID:     "verifier",
+		ToolName:       "shell",
+		Category:       runtime.ToolCategoryExec,
+		CommandPreview: "go test ./pkg",
+	})
+	require.NoError(t, err)
+	require.True(t, pre.Allow, pre.DenyReason)
+	_, err = gates.PostToolUseContext(ctx, runtime.PostToolUseInput{
+		HookCallID: "event-verifier",
+		ToolCallID: "verifier",
+		ToolName:   "shell",
+		Succeeded:  true,
+	})
+	require.NoError(t, err)
+	require.Contains(t, gates.FactLedgerSnapshot(), "EXEC go test ./pkg succeeded")
+
+	_, err = gates.PostToolUseContext(ctx, runtime.PostToolUseInput{
+		HookCallID:  "hook-verifier",
+		ToolCallID:  "verifier",
+		ToolName:    "shell",
+		Succeeded:   false,
+		HasExitCode: true,
+		ExitCode:    1,
+	})
+	require.NoError(t, err)
+	gates.AbortTurnCleanup(false)
+
+	snapshot := gates.FactLedgerSnapshot()
+	assert.Contains(t, snapshot, "EXEC go test ./pkg exit=1 (failed)")
+	assert.NotContains(t, snapshot, "EXEC go test ./pkg succeeded")
+	assert.Equal(t, 1, strings.Count(snapshot, "- EXEC go test ./pkg"))
+}
+
 func newLedgerTestGates(t *testing.T) (*GateController, *stubWorkspaceProbe, uint64) {
 	t.Helper()
 	ctx := context.Background()

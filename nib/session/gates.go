@@ -181,6 +181,7 @@ type GateController struct {
 	lastWorkspaceProbeSeq          uint64
 	lastWorkspaceDigest            string
 	lastChangedFiles               []string
+	factMutationEpoch              uint64
 	pendingAdvisoryContext         string
 	supportsPostToolContext        bool
 	denyFeedbackMode               runtime.DenyFeedbackMode
@@ -713,6 +714,7 @@ func (g *GateController) AdvanceGeneration() {
 	g.handoffDraining = false
 	g.handoffPreemptSignaled = false
 	g.handoffCheckpointDelayElapsed = false
+	g.removePendingHandoffAdvisoryLocked()
 	g.turnActive = false
 	g.mu.Unlock()
 	g.drainPreemptCh()

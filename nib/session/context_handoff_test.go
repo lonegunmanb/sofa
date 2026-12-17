@@ -1148,6 +1148,52 @@ func TestPassiveCompaction_RemovesStaleHandoffAdvisory(t *testing.T) {
 	})
 }
 
+func TestContextHandoff_ForcedBlindRotationDropsStaleHandoffAdvisory(t *testing.T) {
+	ctx := context.Background()
+	gates := NewGateController(GateControllerConfig{
+		SessionRole:             "worker",
+		DenyFeedbackMode:        runtime.DenyFeedbackBlind,
+		SupportsPostToolContext: true,
+	})
+	gates.BeginTurn()
+	gen := gates.SessionGeneration()
+	require.False(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(164000, 200000, 0.82)))
+	gates.mu.Lock()
+	gates.queuePendingAdvisoryLocked("[HARNESS BUDGET] unrelated advisory")
+	gates.mu.Unlock()
+
+	for i := 0; i < DefaultHandoffGraceToolCalls; i++ {
+		preview := fmt.Sprintf("edit_file internal/file%d.go", i)
+		out, err := invokeGatePreTool(ctx, gates, fmt.Sprintf("write-%d", i), "edit_file", runtime.ToolCategoryWrite, preview)
+		require.NoError(t, err)
+		require.True(t, out.Allow, out.DenyReason)
+	}
+	for i := 0; i < DefaultHandoffGraceToolCalls; i++ {
+		preview := fmt.Sprintf("edit_file internal/file%d.go", i)
+		_, err := invokeGatePostToolContext(ctx, gates, fmt.Sprintf("write-%d", i), "edit_file", true, preview)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, TurnPreemptContextHandoff, requirePreemptSignal(t, gates))
+
+	gates.AbortTurnCleanup(true)
+	gates.AdvanceGeneration()
+	readTool := gates.WrapHostTool("fresh_read", HostToolReadOnly, "", func(
+		context.Context,
+		runtime.ToolInvocation,
+	) (runtime.ToolOutput, error) {
+		return runtime.ToolOutput{ResultType: runtime.HostToolResultSuccess, TextResultForLLM: "fresh-read-ok"}, nil
+	})
+	out, err := readTool(ctx, runtime.ToolInvocation{
+		ToolCallID:    "fresh-host-read",
+		ToolName:      "fresh_read",
+		ArgumentsJSON: []byte(`{"path":"fresh.go"}`),
+	})
+	require.NoError(t, err)
+	require.Equal(t, runtime.HostToolResultSuccess, out.ResultType, out.TextResultForLLM)
+	assert.NotContains(t, out.TextResultForLLM, "[HARNESS HANDOFF 80%]")
+	assert.Contains(t, out.TextResultForLLM, "[HARNESS BUDGET] unrelated advisory")
+}
+
 func assertNonHostWritesDrainBeforeForcedHandoff(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()

@@ -29,6 +29,7 @@ type FactActionRecord struct {
 	HasExitCode bool
 	ExitCode    int32
 	Succeeded   bool
+	trackedID   uint64
 }
 
 // FactReadEntry describes a read performed at the current workspace snapshot. Modified is set
@@ -47,6 +48,7 @@ type ExecutionFactLedger struct {
 	reads        []FactReadEntry
 	changedFiles []string
 	lastDigest   string
+	nextActionID uint64
 }
 
 // NewExecutionFactLedger constructs an empty physical execution fact ledger.
@@ -67,6 +69,22 @@ func (l *ExecutionFactLedger) RecordRead(toolName string, argsJSON []byte, comma
 	l.recordReadLocked(entry)
 }
 
+func (l *ExecutionFactLedger) recordStaleRead(toolName string, argsJSON []byte, commandPreview string) {
+	entry, ok := buildFactReadEntry(toolName, argsJSON, commandPreview)
+	if !ok {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := range l.reads {
+		if l.reads[i].Target == entry.Target && l.reads[i].RangeOrQuery == entry.RangeOrQuery && !l.reads[i].Modified {
+			return
+		}
+	}
+	entry.Modified = true
+	l.recordReadLocked(entry)
+}
+
 // RecordAction records the latest write or verification action. Only write tool calls and
 // verifier shell commands are retained, bounded to the latest three entries.
 func (l *ExecutionFactLedger) RecordAction(
@@ -78,11 +96,68 @@ func (l *ExecutionFactLedger) RecordAction(
 	hasExit bool,
 	exitCode int32,
 ) {
-	isWrite := cat == runtime.ToolCategoryWrite
-	isVerifier := !isWrite && ClassifyShellCommand(commandPreview) == ShellCommandVerifier
+	isWrite, isVerifier := classifyFactAction(cat, commandPreview)
 	if !isWrite && !isVerifier {
 		return
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.appendActionLocked(isWrite, toolName, argsJSON, commandPreview, succeeded, hasExit, exitCode, 0)
+}
+
+func (l *ExecutionFactLedger) recordTrackedAction(
+	cat runtime.ToolCategory,
+	toolName string,
+	argsJSON []byte,
+	commandPreview string,
+	succeeded bool,
+	hasExit bool,
+	exitCode int32,
+) uint64 {
+	isWrite, isVerifier := classifyFactAction(cat, commandPreview)
+	if !isWrite && !isVerifier {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.nextActionID++
+	id := l.nextActionID
+	l.appendActionLocked(isWrite, toolName, argsJSON, commandPreview, succeeded, hasExit, exitCode, id)
+	return id
+}
+
+func (l *ExecutionFactLedger) reconcileTrackedAction(id uint64, succeeded, hasExit bool, exitCode int32) {
+	if id == 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := range l.actions {
+		if l.actions[i].trackedID != id {
+			continue
+		}
+		l.actions[i].Succeeded = succeeded
+		l.actions[i].HasExitCode = hasExit
+		l.actions[i].ExitCode = exitCode
+		return
+	}
+}
+
+func classifyFactAction(cat runtime.ToolCategory, commandPreview string) (bool, bool) {
+	isWrite := cat == runtime.ToolCategoryWrite
+	isVerifier := !isWrite && ClassifyShellCommand(commandPreview) == ShellCommandVerifier
+	return isWrite, isVerifier
+}
+
+func (l *ExecutionFactLedger) appendActionLocked(
+	isWrite bool,
+	toolName string,
+	argsJSON []byte,
+	commandPreview string,
+	succeeded, hasExit bool,
+	exitCode int32,
+	trackedID uint64,
+) {
 	target := ""
 	if isWrite {
 		target = extractJSONPath(argsJSON)
@@ -92,9 +167,8 @@ func (l *ExecutionFactLedger) RecordAction(
 		HasExitCode: hasExit,
 		ExitCode:    exitCode,
 		Succeeded:   succeeded,
+		trackedID:   trackedID,
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	if isWrite && target != "" {
 		l.markReadsModifiedLocked(target)
 	}
