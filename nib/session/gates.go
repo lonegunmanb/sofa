@@ -868,33 +868,31 @@ func (g *GateController) OnCheckpointPersisted() {
 		return
 	}
 	time.AfterFunc(10*time.Millisecond, func() {
-		if g.completeCheckpointHandoffDelay(gen, turn) {
-			g.signalPreempt(TurnPreemptContextHandoff)
-		}
+		g.completeCheckpointHandoffDelay(gen, turn)
 	})
 }
 
-func (g *GateController) completeCheckpointHandoffDelay(gen, turn uint64) bool {
+func (g *GateController) completeCheckpointHandoffDelay(gen, turn uint64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.governor == nil ||
 		g.governor.Generation() != gen ||
 		!g.governor.HandoffDraining() ||
 		!g.governor.HandoffCheckpointReady() {
-		return false
+		return
 	}
 	g.handoffCheckpointDelayElapsed = true
 	if g.roundComplete || g.hasOutcome || g.handoffPreemptSignaled {
-		return false
+		return
 	}
 	if !g.turnActive || g.turnSeq != turn {
-		return false
+		return
 	}
 	if g.activeHostTools+g.nonHostInFlightLocked() != 0 {
-		return false
+		return
 	}
 	g.handoffPreemptSignaled = true
-	return true
+	g.signalPreempt(TurnPreemptContextHandoff)
 }
 
 // ForcedLedgerHandoff reports whether the five-call grace expired without a checkpoint.
@@ -1691,7 +1689,11 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 		defer func() {
 			g.mu.Lock()
 			g.leaveHostToolCallLocked()
+			handoffPreempt := g.finishHandoffAfterToolLocked(false)
 			g.mu.Unlock()
+			if handoffPreempt {
+				g.signalPreempt(TurnPreemptContextHandoff)
+			}
 			if g.onActivity != nil {
 				g.onActivity()
 			}

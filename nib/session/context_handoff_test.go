@@ -1166,6 +1166,85 @@ func assertHostWritesDrainBeforeForcedHandoff(t *testing.T) {
 func TestContextHandoff_ForcedGraceWaitsForOutstandingWrites(t *testing.T) {
 	t.Run("non-host writes", assertNonHostWritesDrainBeforeForcedHandoff)
 	t.Run("host writes", assertHostWritesDrainBeforeForcedHandoff)
+	t.Run("denied host call", assertDeniedHostCallDrainsBeforeForcedHandoff)
+}
+
+type blockingDrainHooks struct {
+	handoffTestHooks
+	block   <-chan struct{}
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h *blockingDrainHooks) DrainInterjections(context.Context) ([]HumanInterjection, error) {
+	select {
+	case <-h.block:
+		select {
+		case <-h.entered:
+		default:
+			close(h.entered)
+		}
+		<-h.release
+	default:
+	}
+	return nil, nil
+}
+
+func assertDeniedHostCallDrainsBeforeForcedHandoff(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	block := make(chan struct{})
+	hooks := &blockingDrainHooks{
+		block:   block,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	gates := NewGateController(GateControllerConfig{
+		Hooks:                   hooks,
+		SessionRole:             "worker",
+		DenyFeedbackMode:        runtime.DenyFeedbackInline,
+		SupportsPostToolContext: true,
+	})
+	gates.BeginTurn()
+	gen := gates.SessionGeneration()
+	require.False(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(164000, 200000, 0.82)))
+	for i := 0; i < DefaultHandoffGraceToolCalls; i++ {
+		preview := fmt.Sprintf("edit_file internal/file%d.go", i)
+		out, err := invokeGatePreTool(ctx, gates, fmt.Sprintf("drained-write-%d", i), "edit_file", runtime.ToolCategoryWrite, preview)
+		require.NoError(t, err)
+		require.True(t, out.Allow)
+	}
+	close(block)
+	host := gates.WrapHostTool("read_file", HostToolReadOnly, "", func(
+		context.Context,
+		runtime.ToolInvocation,
+	) (runtime.ToolOutput, error) {
+		return runtime.ToolOutput{ResultType: runtime.HostToolResultSuccess}, nil
+	})
+	hostDone := make(chan struct{})
+	go func() {
+		defer close(hostDone)
+		_, _ = host(ctx, runtime.ToolInvocation{ToolCallID: "overlapping-host-read", ToolName: "read_file"})
+	}()
+	select {
+	case <-hooks.entered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for denied host call to enter")
+	}
+	for i := 0; i < DefaultHandoffGraceToolCalls; i++ {
+		preview := fmt.Sprintf("edit_file internal/file%d.go", i)
+		_, err := invokeGatePostToolContext(ctx, gates, fmt.Sprintf("drained-write-%d", i), "edit_file", true, preview)
+		require.NoError(t, err)
+		requireNoPreemptSignal(t, gates)
+	}
+	assert.False(t, gates.governor.ForcedLedgerHandoff())
+	close(hooks.release)
+	select {
+	case <-hostDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for denied host call to exit")
+	}
+	assert.Equal(t, TurnPreemptContextHandoff, requirePreemptSignal(t, gates))
 }
 
 func TestPassiveCompaction_NativePressureWinsOverUsageFallback(t *testing.T) {
