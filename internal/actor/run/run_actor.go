@@ -69,6 +69,9 @@ type RunOptions struct {
 	Hooks            RunHooks
 	ProcessLister    ProcessLister
 	ActionDispatcher WorkerActionDispatcher
+	// DeleteBatchTimeout bounds one remote branch cleanup batch. Zero uses
+	// DefaultDeleteBatchTimeout.
+	DeleteBatchTimeout time.Duration
 	// SlotManager reserves the real worker slot of an `after` action step or polling trap attempt.
 	// A nil manager keeps the legacy least-loaded selection path.
 	SlotManager          AfterSlotManager
@@ -259,22 +262,25 @@ type persistedRunState struct {
 	// ResumeQueued records a ResumeRun that arrived while the run was still PAUSING. The resume is
 	// applied by the reconcile turn that observes the settle into PAUSED, so a cooperative hand-in
 	// is never raced by an immediate restart.
-	ResumeQueued          bool                                  `json:"resume_queued,omitempty"`
-	ErrorMessage          string                                `json:"error_message,omitempty"`
-	PlanBlobKey           string                                `json:"plan_blob_key,omitempty"`
-	PlanSHA256            string                                `json:"plan_sha256,omitempty"`
-	BundleExtractDir      string                                `json:"bundle_extract_dir,omitempty"`
-	RunOverrides          map[string]string                     `json:"run_overrides,omitempty"`
-	RequiredArch          string                                `json:"required_arch,omitempty"`
-	TargetPlatform        *harnessinstaller.Platform            `json:"target_platform,omitempty"`
-	MaxGatekeeperReworks  int                                   `json:"max_gatekeeper_reworks,omitempty"`
-	MaxArtifactReworks    int                                   `json:"max_artifact_reworks,omitempty"`
-	StallTimeout          time.Duration                         `json:"stall_timeout,omitempty"`
-	WatchdogCheckInterval time.Duration                         `json:"watchdog_check_interval,omitempty"`
-	Sources               map[string]sourceRecord               `json:"sources,omitempty"`
-	Ledger                gitx.LedgerSnapshot                   `json:"ledger,omitempty"`
-	Nodes                 map[string]*nodeStateRecord           `json:"nodes,omitempty"`
-	PublishedArtifacts    map[string]artifact.PublishedArtifact `json:"published_artifacts,omitempty"`
+	ResumeQueued          bool                       `json:"resume_queued,omitempty"`
+	ErrorMessage          string                     `json:"error_message,omitempty"`
+	PlanBlobKey           string                     `json:"plan_blob_key,omitempty"`
+	PlanSHA256            string                     `json:"plan_sha256,omitempty"`
+	BundleExtractDir      string                     `json:"bundle_extract_dir,omitempty"`
+	RunOverrides          map[string]string          `json:"run_overrides,omitempty"`
+	RequiredArch          string                     `json:"required_arch,omitempty"`
+	TargetPlatform        *harnessinstaller.Platform `json:"target_platform,omitempty"`
+	MaxGatekeeperReworks  int                        `json:"max_gatekeeper_reworks,omitempty"`
+	MaxArtifactReworks    int                        `json:"max_artifact_reworks,omitempty"`
+	StallTimeout          time.Duration              `json:"stall_timeout,omitempty"`
+	WatchdogCheckInterval time.Duration              `json:"watchdog_check_interval,omitempty"`
+	Sources               map[string]sourceRecord    `json:"sources,omitempty"`
+	Ledger                gitx.LedgerSnapshot        `json:"ledger,omitempty"`
+	// DeletedBranches records branches confirmed deleted by a partially completed DeleteRun. A
+	// durable reminder retry ignores stale NodeActor snapshots that still report them registered.
+	DeletedBranches    []gitx.BranchTarget                   `json:"deleted_branches,omitempty"`
+	Nodes              map[string]*nodeStateRecord           `json:"nodes,omitempty"`
+	PublishedArtifacts map[string]artifact.PublishedArtifact `json:"published_artifacts,omitempty"`
 	// Lineage records the parent Run a diverged Run was cloned from.
 	Lineage *DivergeLineage `json:"lineage,omitempty"`
 	// NodeOverrides persists the operator HCL overlay of every node in the diverged reset
@@ -451,9 +457,9 @@ func (a *RunActor) ReminderCall(reminderName string, _ []byte, _, _ string) {
 	}
 	if deleteReminder {
 		if st.Status == RunStatusDeleting {
-			// Retry the detached cleanup; the in-flight fence makes a concurrent background
-			// attempt a cheap no-op, so the reminder can safely fire during normal cleanup.
-			_, _ = a.DeleteRun(context.WithoutCancel(ctx), &DeleteRunReq{})
+			// Launch the retry off the reminder turn; the in-flight fence makes a concurrent
+			// background attempt a cheap no-op, so the actor stays responsive during Git/S3 I/O.
+			a.launchDeleteCleanup(ctx, st.RunID)
 			return
 		}
 		a.unregisterDeleteReminder(ctx)
@@ -1930,6 +1936,9 @@ func (a *RunActor) RegisterManagedBranch(ctx context.Context, req *RegisterManag
 	if lErr != nil {
 		return &RegisterManagedBranchResp{OK: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: lErr.Error()}, nil
 	}
+	if branchAlreadyDeleted(&st, req.RepoURL, req.Branch) {
+		return &RegisterManagedBranchResp{OK: true}, nil
+	}
 	// A replay of an already-settled registration must be a no-op success: the node outbox and the
 	// RelayBus both redeliver, and a redelivery must never look like a conflict.
 	if existing, ok := ledger.Lookup(req.RepoURL, req.Branch); ok {
@@ -1987,7 +1996,7 @@ func mergeBranchEntriesIntoLedgerLocked(st *persistedRunState, entries []node.Re
 	}
 	changed := false
 	for _, entry := range entries {
-		if !entry.Registered {
+		if !entry.Registered || branchAlreadyDeleted(st, entry.RepoURL, entry.Branch) {
 			continue
 		}
 		if existing, ok := ledger.Lookup(entry.RepoURL, entry.Branch); ok {
@@ -8053,12 +8062,17 @@ func (a *RunActor) DeleteRun(ctx context.Context, req *DeleteRunReq) (*DeleteRun
 		// The cleanup continues; only the durable retry is missing, so degrade the acknowledgement.
 		resp.Warning = err.Error()
 	}
+	a.launchDeleteCleanup(ctx, st.RunID)
+	return resp, nil
+}
+
+// launchDeleteCleanup runs the destructive cleanup detached from the caller or reminder turn.
+func (a *RunActor) launchDeleteCleanup(ctx context.Context, runID string) {
 	go func() {
 		if _, err := a.finishDelete(context.WithoutCancel(ctx)); err != nil {
-			slog.Warn("run: async delete failed", "run_id", st.RunID, "error", err)
+			slog.Warn("run: async delete failed", "run_id", runID, "error", err)
 		}
 	}()
-	return resp, nil
 }
 
 // loadCurrentRunStatus reads the latest persisted status without mutating state.
@@ -8091,6 +8105,11 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 		a.mu.Unlock()
 		a.unregisterDeleteReminder(ctx)
 		return &DeleteRunResp{Deleted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if st.Status == RunStatusDeleted {
+		a.mu.Unlock()
+		a.unregisterDeleteReminder(ctx)
+		return &DeleteRunResp{Deleted: true, Status: RunStatusDeleted}, nil
 	}
 
 	loaded, _ := a.ensureArchiveLoadedNoLockHint(&st)
@@ -8262,27 +8281,41 @@ func (a *RunActor) foldDeleteBranchesLocked(ctx context.Context, st *persistedRu
 
 // deleteCleanupBranches deletes every planned remote branch.
 func (a *RunActor) deleteCleanupBranches(ctx context.Context, inputs *deleteCleanupInputs, cleanupTargets []gitx.BranchTarget, status RunStatus) ([]gitx.BranchTarget, *DeleteRunResp, error) {
-	var deletedBranches []gitx.BranchTarget
-	for _, target := range cleanupTargets {
-		auth, keys := authRefsForRepo(inputs.sourceAuthByRepo, target.RepoURL)
+	groups := groupDeleteBranchTargets(cleanupTargets)
+	deletedBranches := make([]gitx.BranchTarget, 0, len(cleanupTargets))
+	for _, group := range groups {
+		auth, keys := authRefsForRepo(inputs.sourceAuthByRepo, group.repoURL)
 		resolvedAuth, err := a.resolveGitAuth(ctx, inputs.runID, inputs.namespace, inputs.runOverrides, auth, keys)
 		if err != nil {
-			return nil, &DeleteRunResp{ //nolint:nilerr // Git auth failures are surfaced as an RPC response conflict
-				Deleted:      false,
-				Status:       status,
-				ErrorCode:    ErrCodeConflict,
-				ErrorMessage: err.Error(),
+			return deletedBranches, &DeleteRunResp{ //nolint:nilerr // Git auth failures are surfaced as an RPC response conflict
+				Deleted:         false,
+				Status:          status,
+				ErrorCode:       ErrCodeConflict,
+				ErrorMessage:    err.Error(),
+				DeletedBranches: deletedBranches,
 			}, nil
 		}
-		if err := a.opts.GitAdapter.DeleteRemoteBranch(ctx, target.RepoURL, target.Branch, resolvedAuth); err != nil {
-			return nil, &DeleteRunResp{
-				Deleted:      false,
-				Status:       status,
-				ErrorCode:    ErrCodeConflict,
-				ErrorMessage: fmt.Sprintf("delete remote branch %s: %v", target.Branch, err),
+		deletedNames, deleteErr := a.deleteRemoteBranchGroup(ctx, group.repoURL, branchNamesFromTargets(group.targets), resolvedAuth)
+		pruneErr := a.pruneDeletedLedgerBranches(ctx, group.repoURL, deletedNames)
+		deletedBranches = append(deletedBranches, branchTargetsForNames(group.targets, deletedNames)...)
+		if pruneErr != nil {
+			return deletedBranches, &DeleteRunResp{
+				Deleted:         false,
+				Status:          status,
+				ErrorCode:       ErrCodeConflict,
+				ErrorMessage:    fmt.Sprintf("prune deleted branches in %s: %v", group.repoURL, pruneErr),
+				DeletedBranches: deletedBranches,
 			}, nil
 		}
-		deletedBranches = append(deletedBranches, target)
+		if deleteErr != nil {
+			return deletedBranches, &DeleteRunResp{
+				Deleted:         false,
+				Status:          status,
+				ErrorCode:       ErrCodeConflict,
+				ErrorMessage:    fmt.Sprintf("delete remote branches in %s: %v", group.repoURL, deleteErr),
+				DeletedBranches: deletedBranches,
+			}, nil
+		}
 	}
 	return deletedBranches, nil, nil
 }

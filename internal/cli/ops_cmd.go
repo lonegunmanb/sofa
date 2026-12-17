@@ -318,27 +318,58 @@ func newDeleteCommand(opts Options) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			path := "/api/v1/runs/" + url.PathEscape(args[0])
-			if noWait {
-				path += "?no_wait=true"
-			}
+			runID := args[0]
+			path := "/api/v1/runs/" + url.PathEscape(runID) + "?no_wait=true"
 			var resp run.DeleteRunResp
 			if err := client.doJSON(command.Context(), http.MethodDelete, path, nil, &resp); err != nil {
 				return err
 			}
-			_, _ = fmt.Fprintf(command.OutOrStdout(), "Deleted run %s (deleted=%v, status=%s)\n", args[0], resp.Deleted, resp.Status)
 			if resp.Warning != "" {
 				// A degraded acknowledgement is not a failure: the cleanup is running, only the
 				// durable retry could not be armed. Surface it without masking the deletion.
 				_, _ = fmt.Fprintf(command.ErrOrStderr(), "warning: %s\n", resp.Warning)
 			}
-			return nil
+			if noWait || resp.Deleted || resp.Status != run.RunStatusDeleting {
+				return printDeleteResult(command.OutOrStdout(), runID, resp.Deleted, resp.Status)
+			}
+			status, err := waitForRunDeleted(command.Context(), client, runID)
+			if err != nil {
+				return err
+			}
+			return printDeleteResult(command.OutOrStdout(), runID, true, status)
 		},
 	}
 	bindClientFlags(cmd, &cf)
-	cmd.Flags().BoolVar(&noWait, "no-wait", false, "mark the run DELETING and return immediately; cleanup continues in the background")
+	cmd.Flags().BoolVar(&noWait, "no-wait", false, "request async deletion and return immediately without polling for completion")
 	cmd.Flags().DurationVar(&cf.Timeout, "timeout", defaultHTTPTimeout, "HTTP request timeout (for example 90s)")
 	return cmd
+}
+
+const deletePollInterval = 100 * time.Millisecond
+
+func printDeleteResult(w io.Writer, runID string, deleted bool, status run.RunStatus) error {
+	_, err := fmt.Fprintf(w, "Deleted run %s (deleted=%v, status=%s)\n", runID, deleted, status)
+	return err
+}
+
+func waitForRunDeleted(ctx context.Context, client *apiClient, runID string) (run.RunStatus, error) {
+	path := "/api/v1/runs/" + url.PathEscape(runID)
+	ticker := time.NewTicker(deletePollInterval)
+	defer ticker.Stop()
+	for {
+		var detail server.RunDetailResponse
+		if err := client.doJSON(ctx, http.MethodGet, path, nil, &detail); err != nil {
+			return "", err
+		}
+		if detail.Status == run.RunStatusDeleted {
+			return detail.Status, nil
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 func newInterjectCommand(opts Options) *cobra.Command {

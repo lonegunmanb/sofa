@@ -3,6 +3,8 @@ package run_test
 import (
 	"context"
 	"errors"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +15,46 @@ import (
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/legacy/node"
 )
+
+type blockingRetryDeleteAdapter struct {
+	*fakeGitAdapter
+	mu           sync.Mutex
+	calls        int
+	firstDone    chan struct{}
+	retryStarted chan struct{}
+	retryGate    chan struct{}
+	firstOnce    sync.Once
+	retryOnce    sync.Once
+}
+
+func newBlockingRetryDeleteAdapter(base *fakeGitAdapter) *blockingRetryDeleteAdapter {
+	return &blockingRetryDeleteAdapter{
+		fakeGitAdapter: base,
+		firstDone:      make(chan struct{}),
+		retryStarted:   make(chan struct{}),
+		retryGate:      make(chan struct{}),
+	}
+}
+
+func (a *blockingRetryDeleteAdapter) DeleteRemoteBranches(
+	ctx context.Context, _ string, branches []string, _ git.AuthConfig,
+) ([]string, error) {
+	a.mu.Lock()
+	a.calls++
+	call := a.calls
+	a.mu.Unlock()
+	if call == 1 {
+		a.firstOnce.Do(func() { close(a.firstDone) })
+		return nil, errors.New("first delete attempt failed")
+	}
+	a.retryOnce.Do(func() { close(a.retryStarted) })
+	select {
+	case <-a.retryGate:
+		return slices.Clone(branches), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
 
 // awaitCondition polls cond until it is true or the budget expires. Async deletion runs on a
 // detached goroutine, so the only deterministic observation point is an eventual assertion.
@@ -180,6 +222,69 @@ func TestRunActor_DeleteReminderRetriesFailedCleanup(t *testing.T) {
 		assert.Equal(t, run.RunStatusDeleted, runStatus(t, h),
 			"the delete reminder must retry cleanup until the run is DELETED")
 		assert.False(t, h.remSched.isRegistered(run.DefaultDeleteReminderName))
+	})
+}
+
+func TestRunActor_DeleteReminderDoesNotHoldActorTurnDuringRetry(t *testing.T) {
+	t.Parallel()
+	runWithTimeout(t, 30*time.Second, func() {
+		h := startSingleWorkerRun(t, "run-delete-reminder-nonblocking")
+		registerDeletableBranch(t, h)
+		adapter := newBlockingRetryDeleteAdapter(h.gitAdapter)
+		h.rebindGitAdapter(t, adapter)
+		gateClosed := false
+		closeGate := func() {
+			if !gateClosed {
+				close(adapter.retryGate)
+				gateClosed = true
+			}
+		}
+		defer closeGate()
+
+		resp, err := h.runActor.DeleteRun(h.ctx, &run.DeleteRunReq{NoWait: true})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.Equal(t, run.RunStatusDeleting, resp.Status)
+		awaitCondition(t, 10*time.Second, "the initial delete attempt to fail", func() bool {
+			select {
+			case <-adapter.firstDone:
+				return true
+			default:
+				return false
+			}
+		})
+
+		reminderDone := make(chan struct{})
+		go func() {
+			for {
+				h.runActor.ReminderCall(run.DefaultDeleteReminderName, nil, "", "")
+				select {
+				case <-adapter.retryStarted:
+					close(reminderDone)
+					return
+				default:
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+		select {
+		case <-adapter.retryStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the delete reminder never launched a cleanup retry")
+		}
+		select {
+		case <-reminderDone:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("the delete reminder blocked its actor turn while cleanup waited on Git")
+		}
+		assert.Equal(t, run.RunStatusDeleting, runStatus(t, h))
+		start := time.Now()
+		h.runActor.ReminderCall(run.DefaultDeleteReminderName, nil, "", "")
+		assert.Less(t, time.Since(start), 200*time.Millisecond,
+			"a reminder firing while the retry is in flight must return immediately")
+
+		closeGate()
+		awaitRunStatus(t, h, run.RunStatusDeleted)
 	})
 }
 

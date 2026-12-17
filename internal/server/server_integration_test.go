@@ -620,7 +620,7 @@ output "secret_note" {
 	assert.Contains(t, string(lBody), "building html report")
 
 	// 12. DELETE /api/v1/runs/{run_id} and verify full cleanup of branch & blobs while main remains.
-	dReq, _ := http.NewRequest(http.MethodDelete, publicBase+"/api/v1/runs/"+runID, nil)
+	dReq, _ := http.NewRequest(http.MethodDelete, publicBase+"/api/v1/runs/"+runID+"?no_wait=false", nil)
 	dReq.Header.Set("Authorization", "Bearer "+apiToken)
 	dResp, err := http.DefaultClient.Do(dReq)
 	require.NoError(t, err)
