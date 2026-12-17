@@ -2164,6 +2164,7 @@ func fillToolExecutionStart(out *harnessv1.SessionEvent, d *sdk.ToolExecutionSta
 	if d.Arguments != nil {
 		if argsJSON, err := json.Marshal(d.Arguments); err == nil {
 			out.ArgumentsJson = argsJSON
+			out.Text = summarizeToolArguments(d.ToolName, argsJSON)
 		}
 	}
 	if turn == nil {
