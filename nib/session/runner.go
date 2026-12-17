@@ -499,6 +499,7 @@ func rotateSessionForContextHandoff(
 	if opened.holder == nil || opened.holder.current() == nil {
 		return nil, nil, "", errors.New("context handoff rotation requires an active session holder")
 	}
+	forcedLedgerHandoff := setup.gates.ForcedLedgerHandoff()
 	opened.closeCurrent(opened.holder.current())
 	setup.gates.AdvanceGeneration()
 	nextEmit := newWorkSessionEmitter(cfg, setup, opened.holder, setup.gates.SessionGeneration())
@@ -510,7 +511,7 @@ func rotateSessionForContextHandoff(
 	}
 	opened.holder.set(fresh)
 	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, fresh.ID())
-	prompt := buildWatermarkHandoffPrompt(cfg.Prompt, setup.gates, snap)
+	prompt := buildWatermarkHandoffPrompt(cfg.Prompt, setup.gates, snap, forcedLedgerHandoff)
 	opened.session = fresh
 	opened.emit = nextEmit
 	return fresh, nextEmit, prompt, nil
@@ -531,21 +532,32 @@ func openFreshHandoffSession(
 	return fresh, nil
 }
 
-func buildWatermarkHandoffPrompt(initialPrompt string, gates *GateController, snap WorkspaceSnapshot) string {
+func buildWatermarkHandoffPrompt(
+	initialPrompt string,
+	gates *GateController,
+	snap WorkspaceSnapshot,
+	forcedLedgerHandoff bool,
+) string {
 	sections := make([]string, 0, 5)
 	sections = append(sections,
 		"[HARNESS CONTEXT HANDOFF]\nA fresh 0%-load session continues after the 80% context watermark checkpoint. Use the persisted facts below before re-reading files.",
 		"## 1. Original Task Goal\n"+strings.TrimSpace(initialPrompt),
-		"## 2. Persisted Handoff Facts\n"+handoffFactsSection(gates),
+		"## 2. Persisted Handoff Facts\n"+handoffFactsSection(gates, forcedLedgerHandoff),
 		"## 3. Workspace Diff & Recent Commits\n"+handoffWorkspaceChangesSection(snap),
 		"## 4. Workspace Status & Pending Human Messages\n"+handoffStatusSection(gates, snap),
 	)
 	return strings.Join(sections, "\n\n")
 }
 
-func handoffFactsSection(gates *GateController) string {
+func handoffFactsSection(gates *GateController, forcedLedgerHandoff bool) string {
 	if gates == nil {
 		return "(no persisted facts available)"
+	}
+	if forcedLedgerHandoff {
+		if ledger := strings.TrimSpace(gates.FactLedgerSnapshot()); ledger != "" {
+			return ledger
+		}
+		return "(no execution fact ledger recorded; inspect only targeted files as needed)"
 	}
 	if diary := strings.TrimSpace(FormatHandoffDiarySummary(gates.RecentDiaries())); diary != "" {
 		return diary
@@ -1229,16 +1241,14 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 			return PhaseOutcome{}, err
 		}
 		turns++
-		if preemptReason != TurnPreemptNone {
-			handled, prompt, preemptErr := handleTurnPreemption(ctx, &p, preemptReason)
-			if preemptErr != nil {
-				return PhaseOutcome{}, preemptErr
-			}
-			if handled {
-				nextPrompt = prompt
-				scheduledSent = true
-				continue
-			}
+		handled, prompt, preemptErr := maybeHandleTurnPreemption(ctx, &p, preemptReason)
+		if preemptErr != nil {
+			return PhaseOutcome{}, preemptErr
+		}
+		if handled {
+			nextPrompt = prompt
+			scheduledSent = true
+			continue
 		}
 		nextPrompt, protocolAttempts, err = nextTurnPromptAfterResult(p, summary, turnText.String(), before, protocolAttempts)
 		if err != nil {
@@ -1268,6 +1278,20 @@ func recoverTurnAfterError(
 	return next, recovered, nil
 }
 
+func maybeHandleTurnPreemption(
+	ctx context.Context,
+	p *turnLoopParams,
+	reason TurnPreemptReason,
+) (bool, string, error) {
+	if reason == TurnPreemptNone && p.Gates != nil {
+		reason = p.Gates.PendingTurnPreempt()
+	}
+	if reason == TurnPreemptNone {
+		return false, "", nil
+	}
+	return handleTurnPreemption(ctx, p, reason)
+}
+
 func handleTurnPreemption(
 	ctx context.Context,
 	p *turnLoopParams,
@@ -1278,6 +1302,9 @@ func handleTurnPreemption(
 		if p.RotateForContextHandoff == nil {
 			return false, "", errors.New("context handoff preemption has no rotation handler")
 		}
+		if err := waitForPreemptionToolDrain(ctx, p.Gates); err != nil {
+			return false, "", err
+		}
 		fresh, freshEmit, prompt, err := p.RotateForContextHandoff(ctx)
 		if err != nil {
 			return false, "", err
@@ -1286,10 +1313,24 @@ func handleTurnPreemption(
 		p.OnEvent = freshEmit
 		return true, prompt, nil
 	case TurnPreemptBlindGateDeny:
-		return true, buildBlindDenyFeedbackPrompt(p.Gates.DrainBlindDenyReasons()), nil
+		if err := waitForPreemptionToolDrain(ctx, p.Gates); err != nil {
+			return false, "", err
+		}
+		reasons := p.Gates.DrainBlindDenyReasons()
+		if len(reasons) == 0 {
+			return false, "", nil
+		}
+		return true, buildBlindDenyFeedbackPrompt(reasons), nil
 	default:
 		return false, "", nil
 	}
+}
+
+func waitForPreemptionToolDrain(ctx context.Context, gates *GateController) error {
+	if gates == nil {
+		return nil
+	}
+	return gates.WaitForZeroActiveTools(ctx)
 }
 
 type turnGateFlags struct {
@@ -1485,6 +1526,7 @@ func runOneTurn(
 ) (runtime.TurnSummary, TurnPreemptReason, error) {
 	if p.Gates != nil {
 		p.Gates.BeginTurn()
+		defer p.Gates.FinishTurnWatch()
 	}
 	var preemptCh <-chan TurnPreemptReason
 	if p.Gates != nil {

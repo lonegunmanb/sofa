@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ type handoffTestHooks struct {
 	batches          [][]HumanInterjection
 	checkpointResult CheckpointResult
 	diaries          []DiaryInput
+	drainErr         error
 }
 
 func (h *handoffTestHooks) enqueue(items ...HumanInterjection) {
@@ -30,6 +32,9 @@ func (h *handoffTestHooks) enqueue(items ...HumanInterjection) {
 func (h *handoffTestHooks) DrainInterjections(context.Context) ([]HumanInterjection, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.drainErr != nil {
+		return nil, h.drainErr
+	}
 	if len(h.batches) == 0 {
 		return nil, nil
 	}
@@ -303,6 +308,59 @@ func handoffInvokeHost(
 		ToolName:      toolName,
 		ArgumentsJSON: raw,
 	})
+}
+
+func invokeGatePreTool(
+	ctx context.Context,
+	gates *GateController,
+	callID, toolName string,
+	category runtime.ToolCategory,
+	preview string,
+) (runtime.PreToolUseOutput, error) {
+	return gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		HookCallID:     "hook-pre-" + callID,
+		ToolCallID:     callID,
+		ToolName:       toolName,
+		ArgumentsJSON:  []byte(`{}`),
+		Category:       category,
+		CommandPreview: preview,
+	})
+}
+
+func invokeGatePostToolContext(
+	ctx context.Context,
+	gates *GateController,
+	callID, toolName string,
+	succeeded bool,
+	preview string,
+) (runtime.PostToolUseOutput, error) {
+	return gates.PostToolUseContext(ctx, runtime.PostToolUseInput{
+		HookCallID:     "hook-post-" + callID,
+		ToolCallID:     callID,
+		ToolName:       toolName,
+		Succeeded:      succeeded,
+		CommandPreview: preview,
+	})
+}
+
+func requirePreemptSignal(t *testing.T, gates *GateController) TurnPreemptReason {
+	t.Helper()
+	select {
+	case reason := <-gates.PreemptCh():
+		return reason
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for preemption signal")
+		return TurnPreemptNone
+	}
+}
+
+func requireNoPreemptSignal(t *testing.T, gates *GateController) {
+	t.Helper()
+	select {
+	case reason := <-gates.PreemptCh():
+		t.Fatalf("unexpected preemption signal: %v", reason)
+	default:
+	}
 }
 
 func runWorkPhaseWithGates(ctx context.Context, cfg WorkSessionConfig) (WorkResult, *GateController, error) {
@@ -771,4 +829,400 @@ func runBlindFirstTurn(
 		}
 	}
 	return s.waitAborted(ctx)
+}
+
+func TestContextHandoff_ForcedGracePrefersCurrentLedgerOverOlderDiary(t *testing.T) {
+	ctx := context.Background()
+	hooks := &handoffTestHooks{checkpointResult: CheckpointResult{NoChanges: true}}
+	probe := &handoffWorkspaceProbe{snapshot: WorkspaceSnapshot{Digest: "forced-ledger-snapshot"}}
+
+	sess1 := newHandoffTestSession("forced-1", func(
+		tctx context.Context,
+		s *handoffTestSession,
+		cfg runtime.SessionConfig,
+		_ string,
+		onEvent func(runtime.Event),
+	) (runtime.TurnSummary, error) {
+		onEvent(handoffPressureEvent(164000, 200000, 0.82))
+		for i := 0; i < DefaultHandoffGraceToolCalls; i++ {
+			callID := fmt.Sprintf("forced-write-%d", i)
+			preview := fmt.Sprintf("edit_file internal/file%d.go", i)
+			pre, err := handoffInvokePreTool(tctx, cfg, callID, "edit_file", runtime.ToolCategoryWrite, preview)
+			if err != nil {
+				return runtime.TurnSummary{}, err
+			}
+			if !pre.Allow {
+				return runtime.TurnSummary{}, handoffTestFailure("grace write %d denied: %s", i, pre.DenyReason)
+			}
+			if _, err := handoffInvokePostTool(tctx, cfg, callID, "edit_file", true, preview); err != nil {
+				return runtime.TurnSummary{}, err
+			}
+		}
+		return s.waitAborted(tctx)
+	})
+	sess2 := newHandoffTestSession("forced-2", func(
+		tctx context.Context,
+		_ *handoffTestSession,
+		cfg runtime.SessionConfig,
+		_ string,
+		_ func(runtime.Event),
+	) (runtime.TurnSummary, error) {
+		out, err := handoffInvokeHost(tctx, cfg, "forced-complete", ToolSofaCompleteWork, map[string]any{
+			"summary": "forced handoff complete",
+		})
+		if err != nil {
+			return runtime.TurnSummary{}, err
+		}
+		if out.ResultType != runtime.HostToolResultSuccess {
+			return runtime.TurnSummary{}, handoffTestFailure("complete failed: %s", out.TextResultForLLM)
+		}
+		return runtime.TurnSummary{TurnID: "forced-turn-2", FinalContent: "done"}, nil
+	})
+	opener := &handoffTestOpener{
+		caps: runtime.Capabilities{
+			DenyFeedbackMode:        runtime.DenyFeedbackInline,
+			SupportsPostToolContext: true,
+		},
+		sessions: []*handoffTestSession{sess1, sess2},
+	}
+	result, err := RunWorkPhase(ctx, WorkSessionConfig{
+		Opener:         opener,
+		Prompt:         "finish without checkpointing",
+		WorkspaceProbe: probe,
+		Hooks:          hooks,
+		SessionRole:    "worker",
+		InitialRecentDiaries: []TimelineCheckpoint{{
+			Seq: 1,
+			Diary: DiaryInput{
+				Completed: []string{"PRIOR DIARY SENTINEL"},
+				NextSteps: []string{"obsolete continuation"},
+			},
+		}},
+		SessionCloseTimeout: time.Second,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, OutcomeSucceeded, result.Outcome.Status)
+	require.Equal(t, 2, opener.openCount())
+
+	handoffPrompt := sess2.promptAt(0)
+	assert.Contains(t, handoffPrompt, "## Physical Execution Fact Snapshot")
+	assert.Contains(t, handoffPrompt, "edit_file")
+	assert.NotContains(t, handoffPrompt, "PRIOR DIARY SENTINEL",
+		"forced handoff must use the current fact ledger instead of an older diary")
+}
+
+func TestContextHandoff_FastCheckpointRotatesBeforeNextOldTurn(t *testing.T) {
+	ctx := context.Background()
+	hooks := &handoffTestHooks{checkpointResult: CheckpointResult{NoChanges: true}}
+
+	sess1 := newHandoffTestSession("fast-1", func(
+		tctx context.Context,
+		s *handoffTestSession,
+		cfg runtime.SessionConfig,
+		_ string,
+		onEvent func(runtime.Event),
+	) (runtime.TurnSummary, error) {
+		if s.turns() > 1 {
+			return s.waitAborted(tctx)
+		}
+		onEvent(handoffPressureEvent(164000, 200000, 0.82))
+		out, err := handoffInvokeHost(tctx, cfg, "fast-checkpoint", ToolSofaCheckpoint, map[string]any{
+			"completed":  []string{"saved"},
+			"next_steps": []string{"continue in fresh session"},
+		})
+		if err != nil {
+			return runtime.TurnSummary{}, err
+		}
+		if out.ResultType != runtime.HostToolResultSuccess {
+			return runtime.TurnSummary{}, handoffTestFailure("checkpoint failed: %s", out.TextResultForLLM)
+		}
+		return runtime.TurnSummary{TurnID: "fast-turn-1", FinalContent: "checkpointed"}, nil
+	})
+	sess2 := newHandoffTestSession("fast-2", func(
+		tctx context.Context,
+		_ *handoffTestSession,
+		cfg runtime.SessionConfig,
+		_ string,
+		_ func(runtime.Event),
+	) (runtime.TurnSummary, error) {
+		time.Sleep(25 * time.Millisecond)
+		out, err := handoffInvokeHost(tctx, cfg, "fast-complete", ToolSofaCompleteWork, map[string]any{
+			"summary": "fast checkpoint complete",
+		})
+		if err != nil {
+			return runtime.TurnSummary{}, err
+		}
+		if out.ResultType != runtime.HostToolResultSuccess {
+			return runtime.TurnSummary{}, handoffTestFailure("complete failed: %s", out.TextResultForLLM)
+		}
+		return runtime.TurnSummary{TurnID: "fast-turn-2", FinalContent: "done"}, nil
+	})
+	opener := &handoffTestOpener{
+		caps: runtime.Capabilities{
+			DenyFeedbackMode:        runtime.DenyFeedbackInline,
+			SupportsPostToolContext: true,
+		},
+		sessions: []*handoffTestSession{sess1, sess2},
+	}
+	result, err := RunWorkPhase(ctx, WorkSessionConfig{
+		Opener:              opener,
+		Prompt:              "fast checkpoint race",
+		Hooks:               hooks,
+		SessionRole:         "worker",
+		SessionCloseTimeout: time.Second,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, OutcomeSucceeded, result.Outcome.Status)
+	assert.Equal(t, 1, sess1.turns(), "the old session must not receive a continuation turn")
+	assert.Equal(t, 1, sess1.closes(), "the old session must close before the fresh session runs")
+	assert.Equal(t, 2, opener.openCount())
+	assert.Zero(t, sess2.aborts(), "the delayed checkpoint signal must not abort the fresh session")
+}
+
+func assertBlindBurstCoalesced(
+	t *testing.T,
+	gates *GateController,
+	callPrefix, preview string,
+) {
+	t.Helper()
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		out, err := invokeGatePreTool(ctx, gates, fmt.Sprintf("%s-%d", callPrefix, i), "shell", runtime.ToolCategoryExec, preview)
+		require.NoError(t, err)
+		require.False(t, out.Allow)
+	}
+	assert.Equal(t, TurnPreemptBlindGateDeny, requirePreemptSignal(t, gates))
+	requireNoPreemptSignal(t, gates)
+	require.NotEmpty(t, gates.DrainBlindDenyReasons())
+	gates.BeginTurn()
+	requireNoPreemptSignal(t, gates)
+}
+
+func TestBlindDenyFeedback_CoalescesBurstAndFencesFeedbackTurn(t *testing.T) {
+	t.Run("draining burst", func(t *testing.T) {
+		gates := NewGateController(GateControllerConfig{
+			SessionRole:      "worker",
+			DenyFeedbackMode: runtime.DenyFeedbackBlind,
+			ReadOnlyCallCap:  1,
+		})
+		gates.BeginTurn()
+		gen := gates.SessionGeneration()
+		require.False(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(164000, 200000, 0.82)))
+		assertBlindBurstCoalesced(t, gates, "drain-deny", "rg handlers")
+	})
+
+	t.Run("zero token burst", func(t *testing.T) {
+		gates := NewGateController(GateControllerConfig{
+			SessionRole:      "worker",
+			DenyFeedbackMode: runtime.DenyFeedbackBlind,
+			ReadOnlyCallCap:  1,
+		})
+		ctx := context.Background()
+		gates.BeginTurn()
+		first, err := invokeGatePreTool(ctx, gates, "zero-read-0", "shell", runtime.ToolCategoryExec, "rg alpha")
+		require.NoError(t, err)
+		require.True(t, first.Allow)
+		if _, err := invokeGatePostToolContext(ctx, gates, "zero-read-0", "shell", true, "rg alpha"); err != nil {
+			require.NoError(t, err)
+		}
+		assertBlindBurstCoalesced(t, gates, "zero-deny", "rg beta")
+	})
+}
+
+func assertCompactionRemovedHandoffAdvisory(
+	t *testing.T,
+	trigger func(*GateController, uint64) bool,
+) {
+	t.Helper()
+	gates := NewGateController(GateControllerConfig{
+		SessionRole:             "worker",
+		DenyFeedbackMode:        runtime.DenyFeedbackInline,
+		SupportsPostToolContext: true,
+	})
+	gen := gates.SessionGeneration()
+	require.False(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(164000, 200000, 0.82)))
+	require.True(t, gates.HandoffDraining())
+	gates.mu.Lock()
+	gates.queuePendingAdvisoryLocked("[HARNESS BUDGET] unrelated advisory")
+	gates.mu.Unlock()
+
+	require.True(t, trigger(gates, gen))
+	gates.EnqueueCompactionRecoverySnapshot()
+	require.False(t, gates.HandoffDraining())
+
+	out, err := invokeGatePreTool(context.Background(), gates, "post-compaction-read", "shell", runtime.ToolCategoryExec, "rg foo")
+	require.NoError(t, err)
+	require.True(t, out.Allow)
+	assert.NotContains(t, out.AdditionalContext, "[HARNESS HANDOFF 80%]")
+	assert.Contains(t, out.AdditionalContext, "[HARNESS BUDGET] unrelated advisory")
+	assert.Contains(t, out.AdditionalContext, "## Physical Execution Fact Snapshot")
+}
+
+func TestPassiveCompaction_RemovesStaleHandoffAdvisory(t *testing.T) {
+	t.Run("explicit compaction", func(t *testing.T) {
+		assertCompactionRemovedHandoffAdvisory(t, func(gates *GateController, gen uint64) bool {
+			return gates.ObserveSessionEvent(gen, runtime.Event{Kind: runtime.EventCompactionCompleted})
+		})
+	})
+	t.Run("inferred compaction", func(t *testing.T) {
+		assertCompactionRemovedHandoffAdvisory(t, func(gates *GateController, gen uint64) bool {
+			return gates.ObserveSessionEvent(gen, handoffPressureEvent(30000, 200000, 0.15))
+		})
+	})
+}
+
+func assertNonHostWritesDrainBeforeForcedHandoff(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	gates := NewGateController(GateControllerConfig{
+		SessionRole:             "worker",
+		DenyFeedbackMode:        runtime.DenyFeedbackInline,
+		SupportsPostToolContext: true,
+	})
+	gates.BeginTurn()
+	gen := gates.SessionGeneration()
+	require.False(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(164000, 200000, 0.82)))
+	for i := 0; i < DefaultHandoffGraceToolCalls; i++ {
+		preview := fmt.Sprintf("edit_file internal/file%d.go", i)
+		out, err := invokeGatePreTool(ctx, gates, fmt.Sprintf("write-%d", i), "edit_file", runtime.ToolCategoryWrite, preview)
+		require.NoError(t, err)
+		require.True(t, out.Allow)
+	}
+	for _, index := range []int{0, 2, 4, 1} {
+		preview := fmt.Sprintf("edit_file internal/file%d.go", index)
+		_, err := invokeGatePostToolContext(ctx, gates, fmt.Sprintf("write-%d", index), "edit_file", true, preview)
+		require.NoError(t, err)
+		requireNoPreemptSignal(t, gates)
+		assert.False(t, gates.governor.ForcedLedgerHandoff())
+	}
+	_, err := invokeGatePostToolContext(ctx, gates, "write-3", "edit_file", true, "edit_file internal/file3.go")
+	require.NoError(t, err)
+	assert.Equal(t, TurnPreemptContextHandoff, requirePreemptSignal(t, gates))
+}
+
+func waitHostWriteDone(t *testing.T, done <-chan string, want string) {
+	t.Helper()
+	select {
+	case got := <-done:
+		require.Equal(t, want, got)
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for host write %s", want)
+	}
+}
+
+func assertHostWritesDrainBeforeForcedHandoff(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	gates := NewGateController(GateControllerConfig{
+		SessionRole:             "worker",
+		DenyFeedbackMode:        runtime.DenyFeedbackInline,
+		SupportsPostToolContext: true,
+	})
+	gates.BeginTurn()
+	gen := gates.SessionGeneration()
+	require.False(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(164000, 200000, 0.82)))
+
+	const count = DefaultHandoffGraceToolCalls
+	releases := make(map[string]chan struct{}, count)
+	for i := 0; i < count; i++ {
+		releases[fmt.Sprintf("host-write-%d", i)] = make(chan struct{})
+	}
+	started := make(chan string, count)
+	done := make(chan string, count)
+	handler := gates.WrapHostTool("edit_file", HostToolBusiness, "", func(
+		_ context.Context,
+		call runtime.ToolInvocation,
+	) (runtime.ToolOutput, error) {
+		started <- call.ToolCallID
+		<-releases[call.ToolCallID]
+		return runtime.ToolOutput{ResultType: runtime.HostToolResultSuccess, TextResultForLLM: "ok"}, nil
+	})
+	for i := 0; i < count; i++ {
+		id := fmt.Sprintf("host-write-%d", i)
+		go func(callID string) {
+			_, _ = handler(ctx, runtime.ToolInvocation{ToolCallID: callID, ToolName: "edit_file", ArgumentsJSON: []byte(`{"path":"file.go"}`)})
+			done <- callID
+		}(id)
+	}
+	for i := 0; i < count; i++ {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for concurrent host writes to start")
+		}
+	}
+	for _, index := range []int{0, 2, 4, 1} {
+		id := fmt.Sprintf("host-write-%d", index)
+		close(releases[id])
+		waitHostWriteDone(t, done, id)
+		requireNoPreemptSignal(t, gates)
+		assert.False(t, gates.governor.ForcedLedgerHandoff())
+	}
+	close(releases["host-write-3"])
+	waitHostWriteDone(t, done, "host-write-3")
+	assert.Equal(t, TurnPreemptContextHandoff, requirePreemptSignal(t, gates))
+}
+
+func TestContextHandoff_ForcedGraceWaitsForOutstandingWrites(t *testing.T) {
+	t.Run("non-host writes", assertNonHostWritesDrainBeforeForcedHandoff)
+	t.Run("host writes", assertHostWritesDrainBeforeForcedHandoff)
+}
+
+func TestPassiveCompaction_NativePressureWinsOverUsageFallback(t *testing.T) {
+	usage := func(tokens int64) runtime.Event {
+		return runtime.Event{
+			Kind:  runtime.EventAssistantUsage,
+			Usage: &runtime.TokenUsage{InputTokens: tokens},
+		}
+	}
+	gates := NewGateController(GateControllerConfig{SessionRole: "worker"})
+	gen := gates.SessionGeneration()
+
+	require.False(t, gates.ObserveSessionEvent(gen, usage(180000)))
+	require.False(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(180000, 240000, 0.75)))
+	require.False(t, gates.ObserveSessionEvent(gen, usage(35000)),
+		"usage fallback must not run after native pressure is observed")
+	require.True(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(35000, 240000, 0.146)))
+	require.False(t, gates.ObserveSessionEvent(gen, runtime.Event{Kind: runtime.EventCompactionCompleted}),
+		"explicit compaction after the paired pressure drop must be idempotently ignored")
+}
+
+func TestBlindDenyFeedback_EarlyPreToolDenialIsAccounted(t *testing.T) {
+	t.Run("interjection drain failure", func(t *testing.T) {
+		gates := NewGateController(GateControllerConfig{
+			Hooks:            &handoffTestHooks{drainErr: errors.New("hook unavailable")},
+			SessionRole:      "worker",
+			DenyFeedbackMode: runtime.DenyFeedbackBlind,
+		})
+		gates.BeginTurn()
+		gen := gates.SessionGeneration()
+		require.False(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(164000, 200000, 0.82)))
+
+		out, err := invokeGatePreTool(context.Background(), gates, "early-deny", "shell", runtime.ToolCategoryExec, "rg foo")
+		require.NoError(t, err)
+		require.False(t, out.Allow)
+		assert.Contains(t, out.DenyReason, "drain human interjections: hook unavailable")
+		assert.Equal(t, TurnPreemptBlindGateDeny, requirePreemptSignal(t, gates))
+		reasons := gates.DrainBlindDenyReasons()
+		require.Len(t, reasons, 1)
+		assert.Contains(t, reasons[0], "hook unavailable")
+	})
+
+	t.Run("negotiation lock", func(t *testing.T) {
+		gates := NewGateController(GateControllerConfig{
+			SessionRole:      "worker",
+			DenyFeedbackMode: runtime.DenyFeedbackBlind,
+		})
+		gates.SetNegotiationOnly(true)
+		gates.BeginTurn()
+		gen := gates.SessionGeneration()
+		require.False(t, gates.ObserveSessionEvent(gen, handoffPressureEvent(164000, 200000, 0.82)))
+
+		out, err := invokeGatePreTool(context.Background(), gates, "negotiation-deny", "shell", runtime.ToolCategoryExec, "rg foo")
+		require.NoError(t, err)
+		require.False(t, out.Allow)
+		assert.Contains(t, out.DenyReason, "negotiation phase active")
+		assert.Equal(t, TurnPreemptBlindGateDeny, requirePreemptSignal(t, gates))
+		require.NotEmpty(t, gates.DrainBlindDenyReasons())
+	})
 }

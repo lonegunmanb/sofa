@@ -37,12 +37,14 @@ type ContextGovernor struct {
 	handoffRotations       int
 	handoffCheckpointReady bool
 	forcedLedgerHandoff    bool
+	nativePressure         bool
 	lastPressure           runtime.ContextPressure
 	highWaterTokens        int64
 	reinjectedAtSample     uint64
 	reinjectedRecorded     bool
 	sampleSeq              uint64
 	turnBlindDenies        int
+	blindPreemptRequested  bool
 	pendingBlindDenyReason []blindDenyReason
 	exemptReadOnly         bool
 }
@@ -100,12 +102,15 @@ func (g *ContextGovernor) AdvanceGeneration() {
 	g.handoffGraceRemaining = 0
 	g.handoffCheckpointReady = false
 	g.forcedLedgerHandoff = false
+	g.nativePressure = false
 	g.lastPressure = runtime.ContextPressure{}
 	g.highWaterTokens = 0
 	g.reinjectedAtSample = 0
 	g.reinjectedRecorded = false
 	g.sampleSeq = 0
 	g.turnBlindDenies = 0
+	g.blindPreemptRequested = false
+	g.pendingBlindDenyReason = nil
 }
 
 // ObserveContextPressure applies one main-session context sample. It returns whether draining was
@@ -114,6 +119,7 @@ func (g *ContextGovernor) ObserveContextPressure(gen uint64, p runtime.ContextPr
 	if gen != g.generation || g.exemptReadOnly {
 		return false, false
 	}
+	g.nativePressure = true
 	g.sampleSeq++
 	g.lastPressure = p
 	floor := g.tokenDropFloor(p.Known, p.EffectiveAutoCompactLimit)
@@ -133,7 +139,7 @@ func (g *ContextGovernor) ObserveContextPressure(gen uint64, p runtime.ContextPr
 // ObserveRawInputTokens applies the L1 black-box fallback using raw input tokens from
 // EventAssistantUsage.
 func (g *ContextGovernor) ObserveRawInputTokens(gen uint64, curr int64) bool {
-	if gen != g.generation || curr <= 0 {
+	if gen != g.generation || curr <= 0 || g.nativePressure {
 		return false
 	}
 	g.sampleSeq++
@@ -207,6 +213,7 @@ func (g *ContextGovernor) ResetHandoffCycle() {
 // ResetTurnBlindDenies clears the per-turn blind-deny strike counter.
 func (g *ContextGovernor) ResetTurnBlindDenies() {
 	g.turnBlindDenies = 0
+	g.blindPreemptRequested = false
 }
 
 // RecordBlindDeny deduplicates one blind PreToolUse denial by gate category and advances the
@@ -233,10 +240,21 @@ func (g *ContextGovernor) RecordBlindDeny(key, reason string) {
 // ShouldPreemptBlind reports whether the current blind-deny strike count requires aborting the turn
 // to deliver the deduplicated reasons in the next-turn prompt.
 func (g *ContextGovernor) ShouldPreemptBlind(tokensZero bool) bool {
-	if g.handoffDraining && g.turnBlindDenies >= 1 {
-		return true
+	if g.blindPreemptRequested || len(g.pendingBlindDenyReason) == 0 {
+		return false
 	}
-	return tokensZero && g.turnBlindDenies >= blindDenyPreemptStrikeThreshold
+	should := (g.handoffDraining && g.turnBlindDenies >= 1) ||
+		(tokensZero && g.turnBlindDenies >= blindDenyPreemptStrikeThreshold)
+	if should {
+		g.blindPreemptRequested = true
+	}
+	return should
+}
+
+// PendingBlindDenyFeedback reports whether this turn requested a blind preemption and still has
+// deduplicated reasons to deliver in the next prompt.
+func (g *ContextGovernor) PendingBlindDenyFeedback() bool {
+	return g.blindPreemptRequested && len(g.pendingBlindDenyReason) > 0
 }
 
 // DrainBlindDenyReasons returns the ordered deduplicated blind-deny reasons and clears them.

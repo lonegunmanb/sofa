@@ -151,12 +151,7 @@ func (g *GateController) preToolReadDenyLocked(reason, additionalCtx string) *ru
 }
 
 func (g *GateController) preToolNegotiationDenial() runtime.PreToolUseOutput {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return runtime.PreToolUseOutput{
-		Allow:      false,
-		DenyReason: g.attachPendingAdvisoryOnDenyLocked(NegotiationToolLockDenialReason),
-	}
+	return g.denyPreToolUse(NegotiationToolLockDenialReason, "")
 }
 
 func (g *GateController) rememberReadMetaLocked(input runtime.PreToolUseInput) {
@@ -231,6 +226,7 @@ func (g *GateController) PostToolUseContext(
 	if release.settle {
 		g.markReadSettledLocked(release.keys)
 	}
+	g.syncToolsIdleLocked()
 	g.mu.Unlock()
 	if !release.settle {
 		g.mu.Lock()
@@ -247,10 +243,7 @@ func (g *GateController) PostToolUseContext(
 		sampled,
 		eventFallback,
 	)
-	handoffPreempt := false
-	if !isExemptProtocolTool(input.ToolName) {
-		handoffPreempt = g.finishHandoffAfterToolLocked()
-	}
+	handoffPreempt := g.finishHandoffAfterToolLocked(false)
 	supportsContext := g.supportsPostToolContext
 	if eventFallback {
 		entryAdvisory := ""
@@ -643,6 +636,10 @@ func (g *GateController) queuePendingAdvisoryLocked(advisory string) {
 		return
 	}
 	g.pendingAdvisoryContext = appendContext(g.pendingAdvisoryContext, advisory)
+}
+
+func (g *GateController) removePendingAdvisoryLocked(advisory string) {
+	g.pendingAdvisoryContext = removeAdvisoryPart(g.pendingAdvisoryContext, advisory)
 }
 
 func (g *GateController) replacePendingAdvisoryPartLocked(oldPart, newPart string) {
