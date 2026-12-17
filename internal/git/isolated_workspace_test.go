@@ -42,6 +42,9 @@ func TestSyncWorktreeFilesMirrorsDeletionsAndRejectsEscapingSymlink(t *testing.T
 	writeFile(dst, ".sofa/state.json", "{\"sandbox\":true}\n", 0o644)
 
 	adapter := NewCLIAdapter(CLIAdapterOptions{})
+	adapter.runGitHook = func(context.Context, string, []string, []string, ...string) (string, string, int, error) {
+		return "", "", 0, nil
+	}
 	require.NoError(t, adapter.SyncWorktreeFiles(ctx, src, dst))
 
 	keepBody, err := os.ReadFile(filepath.Join(dst, "keep.txt"))
