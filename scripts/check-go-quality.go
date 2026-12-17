@@ -1,10 +1,15 @@
 //go:build ignore
 
-// Command check-go-quality runs a portable gofmt check, go vet ./...,
-// nibboundary (when nib/ contains Go files), and go test ./... -count=1 across
-// Windows, macOS, and Linux (both host and container sandboxes) without
-// requiring POSIX sh or tripping on Windows core.autocrlf CRLF checkouts or
-// .sofa* runtime directories.
+// Command check-go-quality runs a portable gofmt check, go vet, golangci-lint,
+// nibboundary (when nib/ is affected), and go test -count=1 across Windows,
+// macOS, and Linux (both host and container sandboxes) without requiring POSIX
+// sh or tripping on Windows core.autocrlf CRLF checkouts or .sofa* runtime
+// directories.
+//
+// By default it computes the reverse-dependency closure of git-changed packages
+// (via `go list`) so iterative checks only lint changed packages and run
+// `go test -count=1` on affected packages and all their transitive dependents.
+// Set SOFA_FULL_QUALITY=1 (or SOFA_NO_TEST_CACHE=1) to force a full-repo run.
 //
 // The module-source policy (see specs/096-quality-gate-module-proxy-fallback) is
 // implemented in internal/gatequality so that it is covered by `go test ./...`;
@@ -35,6 +40,18 @@ import (
 // needs a few seconds on a cold cache; an endpoint that blackholes connections
 // fails after the dial timeout, well inside this bound.
 const moduleWarmupTimeout = 60 * time.Second
+
+type qualityScope struct {
+	full           bool
+	changedFiles   []string
+	directDirs     []string
+	testPkgs       []string
+	lintRootPkgs   []string
+	lintCodex      bool
+	lintCopilot    bool
+	runNibBoundary bool
+	vetExtraPkgs   []string
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -72,6 +89,22 @@ func sanitizedEnv() []string {
 	return out
 }
 
+func checkGofmtFile(path string) (bool, error) {
+	src, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	norm := bytes.ReplaceAll(src, []byte("\r\n"), []byte("\n"))
+	formatted, err := format.Source(norm)
+	if err != nil {
+		return false, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return bytes.Equal(norm, formatted), nil
+}
+
 func checkGofmt(root string) ([]string, error) {
 	var unformatted []string
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
@@ -88,16 +121,11 @@ func checkGofmt(root string) ([]string, error) {
 		if !strings.HasSuffix(name, ".go") || !d.Type().IsRegular() {
 			return nil
 		}
-		src, err := os.ReadFile(path)
+		ok, err := checkGofmtFile(path)
 		if err != nil {
 			return err
 		}
-		norm := bytes.ReplaceAll(src, []byte("\r\n"), []byte("\n"))
-		formatted, err := format.Source(norm)
-		if err != nil {
-			return fmt.Errorf("parse %s: %w", path, err)
-		}
-		if !bytes.Equal(norm, formatted) {
+		if !ok {
 			rel, relErr := filepath.Rel(root, path)
 			if relErr != nil {
 				rel = path
@@ -107,6 +135,23 @@ func checkGofmt(root string) ([]string, error) {
 		return nil
 	})
 	return unformatted, err
+}
+
+func checkGofmtFiles(files []string) ([]string, error) {
+	var unformatted []string
+	for _, f := range files {
+		if !strings.HasSuffix(f, ".go") {
+			continue
+		}
+		ok, err := checkGofmtFile(filepath.FromSlash(f))
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			unformatted = append(unformatted, f)
+		}
+	}
+	return unformatted, nil
 }
 
 func setEnvVar(env []string, key, value string) []string {
@@ -129,9 +174,6 @@ func setEnvVar(env []string, key, value string) []string {
 	return out
 }
 
-// resolveModuleEnv picks the environment for the vet/test children by actually
-// downloading the module graph with each candidate in turn. When GOMODCACHE
-// already satisfies the module graph offline, we skip network probes entirely.
 func resolveModuleEnv(env []string) []string {
 	if err := warmModules(setEnvVar(env, "GOPROXY", "off")); err == nil {
 		return env
@@ -161,8 +203,6 @@ func resolveModuleEnv(env []string) []string {
 	return env
 }
 
-// warmModules downloads the module graph so that the following vet/test run only
-// has to compile.
 func warmModules(env []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), moduleWarmupTimeout)
 	defer cancel()
@@ -208,6 +248,259 @@ func hasGoFiles(dir string) (bool, error) {
 	return found, err
 }
 
+func isTruthyEnv(key string) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+func gitOutput(args ...string) (string, error) {
+	out, err := exec.Command("git", args...).Output()
+	return strings.TrimSpace(string(out)), err
+}
+
+func gitBaseRef() string {
+	head, err := gitOutput("rev-parse", "HEAD")
+	if err != nil || head == "" {
+		return ""
+	}
+	for _, ref := range []string{"main", "origin/main"} {
+		if mb, mbErr := gitOutput("merge-base", "HEAD", ref); mbErr == nil && mb != "" && mb != head {
+			return mb
+		}
+	}
+	if prev, prevErr := gitOutput("rev-parse", "--verify", "HEAD~1"); prevErr == nil && prev != "" {
+		return prev
+	}
+	return ""
+}
+
+func collectChangedFiles() ([]string, bool) {
+	seen := make(map[string]struct{})
+	addPath := func(p string) {
+		p = strings.TrimSpace(strings.Trim(p, `"`))
+		if p != "" {
+			seen[filepath.ToSlash(p)] = struct{}{}
+		}
+	}
+
+	statusOut, err := exec.Command("git", "status", "--porcelain").Output()
+	if err != nil {
+		return nil, false
+	}
+	for _, line := range strings.Split(string(statusOut), "\n") {
+		if len(line) < 4 {
+			continue
+		}
+		entry := strings.TrimSpace(line[3:])
+		if _, after, ok := strings.Cut(entry, " -> "); ok {
+			addPath(after)
+			continue
+		}
+		addPath(entry)
+	}
+
+	if base := gitBaseRef(); base != "" {
+		if diffOut, diffErr := exec.Command("git", "diff", "--name-only", base+"..HEAD").Output(); diffErr == nil {
+			for _, line := range strings.Split(string(diffOut), "\n") {
+				addPath(line)
+			}
+		}
+	}
+
+	files := make([]string, 0, len(seen))
+	for p := range seen {
+		files = append(files, p)
+	}
+	sort.Strings(files)
+	return files, true
+}
+
+func nearestGoPackageDir(relPath string) (string, bool) {
+	dir := filepath.ToSlash(filepath.Dir(relPath))
+	for {
+		if dir == "" || dir == "." || dir == "plugins" || strings.HasPrefix(dir, "plugins/") {
+			return "", false
+		}
+		entries, err := os.ReadDir(filepath.FromSlash(dir))
+		if err == nil {
+			for _, e := range entries {
+				if !e.IsDir() && strings.HasSuffix(e.Name(), ".go") {
+					return dir, true
+				}
+			}
+		}
+		parent := filepath.ToSlash(filepath.Dir(dir))
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+}
+
+func readModulePath() string {
+	data, err := os.ReadFile("go.mod")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "module" {
+			return fields[1]
+		}
+	}
+	return ""
+}
+
+func reverseDepClosure(env []string, directDirs []string) ([]string, bool) {
+	modPath := readModulePath()
+	if modPath == "" {
+		return nil, false
+	}
+	formatStr := `{{.ImportPath}}|{{join .Imports " "}}|{{join .TestImports " "}}|{{join .XTestImports " "}}`
+	cmd := exec.Command("go", "list", "-f", formatStr, "./...")
+	cmd.Env = env
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, false
+	}
+
+	revDeps := make(map[string][]string)
+	allPkgs := make(map[string]struct{})
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		parts := strings.Split(line, "|")
+		if len(parts) != 4 || parts[0] == "" {
+			continue
+		}
+		pkg := parts[0]
+		allPkgs[pkg] = struct{}{}
+		for _, field := range parts[1:] {
+			for _, imp := range strings.Fields(field) {
+				if strings.HasPrefix(imp, modPath) {
+					revDeps[imp] = append(revDeps[imp], pkg)
+				}
+			}
+		}
+	}
+
+	visited := make(map[string]struct{})
+	var queue []string
+	for _, d := range directDirs {
+		imp := modPath + "/" + d
+		if _, exists := allPkgs[imp]; exists {
+			if _, seen := visited[imp]; !seen {
+				visited[imp] = struct{}{}
+				queue = append(queue, imp)
+			}
+		}
+	}
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+		for _, dep := range revDeps[curr] {
+			if _, seen := visited[dep]; !seen {
+				visited[dep] = struct{}{}
+				queue = append(queue, dep)
+			}
+		}
+	}
+
+	res := make([]string, 0, len(visited))
+	for imp := range visited {
+		rel := strings.TrimPrefix(imp, modPath+"/")
+		res = append(res, "./"+rel)
+	}
+	sort.Strings(res)
+	return res, true
+}
+
+func isLintedRootDir(dir string) bool {
+	for _, prefix := range []string{"nib", "cmd", "internal", "pkg", "scripts", "tools", "verification"} {
+		if dir == prefix || strings.HasPrefix(dir, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func isDocOnlyFile(f string) bool {
+	return strings.HasSuffix(f, ".md") || strings.HasPrefix(f, "docs/") || strings.HasPrefix(f, "specs/")
+}
+
+func computeScope(env []string) qualityScope {
+	if isTruthyEnv("SOFA_FULL_QUALITY") || isTruthyEnv("SOFA_NO_TEST_CACHE") {
+		return qualityScope{full: true}
+	}
+	changed, ok := collectChangedFiles()
+	if !ok || len(changed) == 0 {
+		return qualityScope{full: true}
+	}
+
+	scope := qualityScope{changedFiles: changed}
+	directSet := make(map[string]struct{})
+	addDir := func(dir string) {
+		if info, err := os.Stat(filepath.FromSlash(dir)); err == nil && info.IsDir() {
+			directSet[dir] = struct{}{}
+		}
+	}
+
+	nonDocChanged := false
+	for _, f := range changed {
+		if f == "go.mod" || f == "go.sum" || f == ".golangci.yml" || f == "scripts/check-go-quality.go" {
+			return qualityScope{full: true}
+		}
+		if !isDocOnlyFile(f) {
+			nonDocChanged = true
+		}
+		switch {
+		case strings.HasPrefix(f, "plugins/sofa-harness-codex/"):
+			scope.lintCodex = true
+			addDir("examples")
+		case strings.HasPrefix(f, "plugins/sofa-harness-copilot/"):
+			scope.lintCopilot = true
+			addDir("examples")
+		case strings.HasPrefix(f, "plugins/") || strings.HasPrefix(f, "scripts/"):
+			addDir("examples")
+			addDir("scripts")
+		case strings.HasPrefix(f, "contracts/"):
+			addDir("internal/specgen")
+			addDir("cmd/sofa-spec-gen")
+			addDir("nib/specgen")
+		}
+		if strings.HasPrefix(f, "nib/") || strings.HasPrefix(f, "cmd/nibboundary/") || strings.HasPrefix(f, "tools/linters/nibboundary/") {
+			scope.runNibBoundary = true
+		}
+		if dir, found := nearestGoPackageDir(f); found {
+			directSet[dir] = struct{}{}
+		}
+	}
+
+	for d := range directSet {
+		scope.directDirs = append(scope.directDirs, d)
+		if isLintedRootDir(d) {
+			scope.lintRootPkgs = append(scope.lintRootPkgs, "./"+d)
+		} else if d == "examples" || strings.HasPrefix(d, "examples/") || d == "tests" || strings.HasPrefix(d, "tests/") {
+			scope.vetExtraPkgs = append(scope.vetExtraPkgs, "./"+d)
+		}
+	}
+	sort.Strings(scope.directDirs)
+	sort.Strings(scope.lintRootPkgs)
+	sort.Strings(scope.vetExtraPkgs)
+
+	if len(scope.directDirs) == 0 {
+		if nonDocChanged && !scope.lintCodex && !scope.lintCopilot {
+			return qualityScope{full: true}
+		}
+		return scope
+	}
+
+	testPkgs, ok := reverseDepClosure(env, scope.directDirs)
+	if !ok {
+		return qualityScope{full: true}
+	}
+	scope.testPkgs = testPkgs
+	return scope
+}
+
 func findGolangCILint() (string, bool) {
 	if _, err := os.Stat(".golangci.yml"); err != nil {
 		return "", false
@@ -220,46 +513,18 @@ func findGolangCILint() (string, bool) {
 	return lintBin, true
 }
 
-func golangCILintChecks(lintBin string, env []string) []func() error {
-	targets := []struct {
-		dir  string
-		args []string
-	}{
-		{
-			dir:  ".",
-			args: []string{"run", "--allow-parallel-runners", "./nib/...", "./cmd/...", "./internal/...", "./pkg/...", "./scripts/...", "./tools/...", "./verification/..."},
-		},
-		{
-			dir:  filepath.Join("plugins", "sofa-harness-codex"),
-			args: []string{"run", "--allow-parallel-runners", "-c", "../../.golangci.yml", "./..."},
-		},
-		{
-			dir:  filepath.Join("plugins", "sofa-harness-copilot"),
-			args: []string{"run", "--allow-parallel-runners", "-c", "../../.golangci.yml", "./..."},
-		},
-	}
-	var checks []func() error
-	for _, target := range targets {
-		if target.dir != "." {
-			if _, statErr := os.Stat(target.dir); statErr != nil {
-				continue
-			}
+func makeLintCheck(lintBin, dir string, args []string, env []string) func() error {
+	return func() error {
+		cmd := exec.Command(lintBin, args...)
+		cmd.Dir = dir
+		cmd.Env = env
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if runErr := cmd.Run(); runErr != nil {
+			return fmt.Errorf("golangci-lint (%s): %w", dir, runErr)
 		}
-		dir := target.dir
-		args := target.args
-		checks = append(checks, func() error {
-			cmd := exec.Command(lintBin, args...)
-			cmd.Dir = dir
-			cmd.Env = env
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-			if runErr := cmd.Run(); runErr != nil {
-				return fmt.Errorf("golangci-lint (%s): %w", dir, runErr)
-			}
-			return nil
-		})
+		return nil
 	}
-	return checks
 }
 
 func runGoVet(env []string, pkgs []string) error {
@@ -278,9 +543,6 @@ func runGoVet(env []string, pkgs []string) error {
 }
 
 func vetUncoveredPackages() ([]string, error) {
-	// .golangci.yml enables default: standard (which includes govet) on
-	// ./nib/..., ./cmd/..., ./internal/..., ./pkg/..., ./scripts/..., ./tools/...,
-	// and ./verification/...; only vet the remaining top-level Go trees.
 	var pkgs []string
 	for _, dir := range []string{"examples", "tests"} {
 		ok, err := hasGoFiles(dir)
@@ -305,38 +567,77 @@ func testParallelism() int {
 	return n
 }
 
-func runStaticChecks(env []string) error {
+func buildStaticChecks(env []string, scope qualityScope) ([]func() error, error) {
 	var checks []func() error
-	if lintBin, ok := findGolangCILint(); ok {
-		checks = append(checks, golangCILintChecks(lintBin, env)...)
-		vetPkgs, err := vetUncoveredPackages()
-		if err != nil {
-			return err
-		}
-		if len(vetPkgs) > 0 {
-			checks = append(checks, func() error { return runGoVet(env, vetPkgs) })
+	lintBin, hasLint := findGolangCILint()
+
+	if scope.full {
+		if hasLint {
+			rootArgs := []string{"run", "--allow-parallel-runners", "./nib/...", "./cmd/...", "./internal/...", "./pkg/...", "./scripts/...", "./tools/...", "./verification/..."}
+			checks = append(checks, makeLintCheck(lintBin, ".", rootArgs, env))
+			for _, sub := range []string{filepath.Join("plugins", "sofa-harness-codex"), filepath.Join("plugins", "sofa-harness-copilot")} {
+				if _, err := os.Stat(sub); err == nil {
+					checks = append(checks, makeLintCheck(lintBin, sub, []string{"run", "--allow-parallel-runners", "-c", "../../.golangci.yml", "./..."}, env))
+				}
+			}
+			vetPkgs, err := vetUncoveredPackages()
+			if err != nil {
+				return nil, err
+			}
+			if len(vetPkgs) > 0 {
+				checks = append(checks, func() error { return runGoVet(env, vetPkgs) })
+			}
+		} else {
+			checks = append(checks, func() error { return runGoVet(env, []string{"./..."}) })
 		}
 	} else {
-		checks = append(checks, func() error { return runGoVet(env, []string{"./..."}) })
-	}
-
-	hasNib, err := hasGoFiles("nib")
-	if err != nil {
-		return fmt.Errorf("inspect nib directory: %w", err)
-	}
-	if hasNib {
-		checks = append(checks, func() error {
-			nibCmd := exec.Command("go", "run", "./cmd/nibboundary", "./nib/...")
-			nibCmd.Env = env
-			nibCmd.Stdout = os.Stdout
-			nibCmd.Stderr = os.Stderr
-			if err := nibCmd.Run(); err != nil {
-				return fmt.Errorf("nibboundary ./nib/...: %w", err)
+		if hasLint {
+			if len(scope.lintRootPkgs) > 0 {
+				args := append([]string{"run", "--allow-parallel-runners"}, scope.lintRootPkgs...)
+				checks = append(checks, makeLintCheck(lintBin, ".", args, env))
 			}
-			return nil
-		})
+			if scope.lintCodex {
+				sub := filepath.Join("plugins", "sofa-harness-codex")
+				if _, err := os.Stat(sub); err == nil {
+					checks = append(checks, makeLintCheck(lintBin, sub, []string{"run", "--allow-parallel-runners", "-c", "../../.golangci.yml", "./..."}, env))
+				}
+			}
+			if scope.lintCopilot {
+				sub := filepath.Join("plugins", "sofa-harness-copilot")
+				if _, err := os.Stat(sub); err == nil {
+					checks = append(checks, makeLintCheck(lintBin, sub, []string{"run", "--allow-parallel-runners", "-c", "../../.golangci.yml", "./..."}, env))
+				}
+			}
+			if len(scope.vetExtraPkgs) > 0 {
+				checks = append(checks, func() error { return runGoVet(env, scope.vetExtraPkgs) })
+			}
+		} else if len(scope.testPkgs) > 0 {
+			checks = append(checks, func() error { return runGoVet(env, scope.testPkgs) })
+		}
 	}
 
+	if scope.full || scope.runNibBoundary {
+		hasNib, err := hasGoFiles("nib")
+		if err != nil {
+			return nil, fmt.Errorf("inspect nib directory: %w", err)
+		}
+		if hasNib {
+			checks = append(checks, func() error {
+				nibCmd := exec.Command("go", "run", "./cmd/nibboundary", "./nib/...")
+				nibCmd.Env = env
+				nibCmd.Stdout = os.Stdout
+				nibCmd.Stderr = os.Stderr
+				if err := nibCmd.Run(); err != nil {
+					return fmt.Errorf("nibboundary ./nib/...: %w", err)
+				}
+				return nil
+			})
+		}
+	}
+	return checks, nil
+}
+
+func runParallelChecks(checks []func() error) error {
 	errs := make([]error, len(checks))
 	var wg sync.WaitGroup
 	for i, runCheck := range checks {
@@ -355,199 +656,49 @@ func runStaticChecks(env []string) error {
 	return nil
 }
 
-func readModulePath() string {
-	data, err := os.ReadFile("go.mod")
-	if err != nil {
-		return ""
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[0] == "module" {
-			return fields[1]
-		}
-	}
-	return ""
-}
-
-func collectChangedFiles() ([]string, bool) {
-	seen := make(map[string]struct{})
-	addPath := func(p string) {
-		p = strings.TrimSpace(strings.Trim(p, `"`))
-		if p == "" {
-			return
-		}
-		seen[filepath.ToSlash(p)] = struct{}{}
-	}
-
-	statusOut, err := exec.Command("git", "status", "--porcelain").Output()
-	if err != nil {
-		return nil, false
-	}
-	for _, line := range strings.Split(string(statusOut), "\n") {
-		if len(line) < 4 {
-			continue
-		}
-		entry := strings.TrimSpace(line[3:])
-		if _, after, ok := strings.Cut(entry, " -> "); ok {
-			addPath(after)
-			continue
-		}
-		addPath(entry)
-	}
-
-	if diffOut, diffErr := exec.Command("git", "diff", "--name-only", "HEAD~1..HEAD").Output(); diffErr == nil {
-		for _, line := range strings.Split(string(diffOut), "\n") {
-			addPath(line)
-		}
-	}
-
-	files := make([]string, 0, len(seen))
-	for p := range seen {
-		files = append(files, p)
-	}
-	sort.Strings(files)
-	return files, true
-}
-
-func nearestGoPackageDir(relPath string) (string, bool) {
-	dir := filepath.ToSlash(filepath.Dir(relPath))
-	for {
-		if dir == "" || dir == "." {
-			return "", false
-		}
-		if strings.HasPrefix(dir, "plugins/") || dir == "plugins" {
-			return "", false
-		}
-		entries, err := os.ReadDir(filepath.FromSlash(dir))
-		if err == nil {
-			for _, e := range entries {
-				if !e.IsDir() && strings.HasSuffix(e.Name(), ".go") {
-					return dir, true
-				}
-			}
-		}
-		parent := filepath.ToSlash(filepath.Dir(dir))
-		if parent == dir {
-			return "", false
-		}
-		dir = parent
-	}
-}
-
-func affectedUncachedPackages(changedFiles []string) (pkgs []string, fullUncached bool) {
-	pkgSet := make(map[string]struct{})
-	addDir := func(dir string) {
-		if info, err := os.Stat(filepath.FromSlash(dir)); err == nil && info.IsDir() {
-			pkgSet[dir] = struct{}{}
-		}
-	}
-	for _, f := range changedFiles {
-		switch {
-		case f == "go.mod" || f == "go.sum":
-			return nil, true
-		case strings.HasPrefix(f, "plugins/") || strings.HasPrefix(f, "scripts/"):
-			addDir("examples")
-			addDir("scripts")
-		case strings.HasPrefix(f, "contracts/"):
-			addDir("internal/specgen")
-			addDir("cmd/sofa-spec-gen")
-			addDir("nib/specgen")
-		}
-		if dir, ok := nearestGoPackageDir(f); ok {
-			pkgSet[dir] = struct{}{}
-		}
-	}
-	pkgs = make([]string, 0, len(pkgSet))
-	for d := range pkgSet {
-		pkgs = append(pkgs, d)
-	}
-	sort.Strings(pkgs)
-	return pkgs, false
-}
-
-func parseCachedPackages(testOutput string) map[string]struct{} {
-	cached := make(map[string]struct{})
-	for _, line := range strings.Split(testOutput, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 3 && fields[0] == "ok" && fields[2] == "(cached)" {
-			cached[fields[1]] = struct{}{}
-		}
-	}
-	return cached
-}
-
-func runGoTests(env []string) error {
+func runGoTests(env []string, scope qualityScope) error {
 	pFlag := fmt.Sprintf("%d", testParallelism())
-	forceFull := os.Getenv("SOFA_NO_TEST_CACHE") == "1" || strings.EqualFold(os.Getenv("SOFA_NO_TEST_CACHE"), "true")
-
-	var uncachedDirs []string
-	if !forceFull {
-		if changed, ok := collectChangedFiles(); ok {
-			var full bool
-			uncachedDirs, full = affectedUncachedPackages(changed)
-			forceFull = full
-		} else {
-			forceFull = true
+	pkgs := []string{"./..."}
+	if !scope.full {
+		if len(scope.testPkgs) == 0 {
+			fmt.Fprintf(os.Stderr, "check-go-quality: no Go packages affected by changed files; skipping go test\n")
+			return nil
 		}
+		if len(scope.testPkgs) < 80 {
+			pkgs = scope.testPkgs
+		}
+		fmt.Fprintf(os.Stderr, "check-go-quality: incremental mode (%d direct, %d affected package(s))\n",
+			len(scope.directDirs), len(scope.testPkgs))
 	}
 
-	if forceFull {
-		cmd := exec.Command("go", "test", "./...", "-count=1", "-p", pFlag)
-		cmd.Env = env
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("go test ./... -count=1: %w", err)
-		}
-		return nil
-	}
-
-	// Phase 1: run the full suite with Go's content-addressed test cache so
-	// modified packages and all transitive dependents re-run while untouched
-	// packages reuse cached results.
-	var outBuf bytes.Buffer
-	cmd := exec.Command("go", "test", "./...", "-p", pFlag)
+	args := append([]string{"test", "-count=1", "-p", pFlag}, pkgs...)
+	cmd := exec.Command("go", args...)
 	cmd.Env = env
-	cmd.Stdout = io.MultiWriter(os.Stdout, &outBuf)
+	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("go test ./...: %w", err)
-	}
-
-	// Phase 2: force -count=1 only on changed/cross-module packages that Phase 1
-	// served from cache (catching subprocess blind spots and flaky tests without
-	// double-running packages that Phase 1 already executed fresh).
-	modPath := readModulePath()
-	cachedSet := parseCachedPackages(outBuf.String())
-	var needFresh []string
-	for _, dir := range uncachedDirs {
-		importPath := dir
-		if modPath != "" {
-			importPath = modPath + "/" + dir
-		}
-		if _, wasCached := cachedSet[importPath]; wasCached {
-			needFresh = append(needFresh, "./"+dir)
-		}
-	}
-	if len(needFresh) == 0 {
-		return nil
-	}
-	fmt.Fprintf(os.Stderr, "check-go-quality: forcing uncached re-run (-count=1) for changed packages: %s\n", strings.Join(needFresh, " "))
-	freshArgs := append([]string{"test", "-count=1", "-p", pFlag}, needFresh...)
-	freshCmd := exec.Command("go", freshArgs...)
-	freshCmd.Env = env
-	freshCmd.Stdout = os.Stdout
-	freshCmd.Stderr = os.Stderr
-	if err := freshCmd.Run(); err != nil {
-		return fmt.Errorf("go test -count=1 %s: %w", strings.Join(needFresh, " "), err)
+		return fmt.Errorf("go test -count=1: %w", err)
 	}
 	return nil
 }
 
 func run() error {
-	env := resolveModuleEnv(sanitizedEnv())
+	baseEnv := sanitizedEnv()
+	scope := computeScope(baseEnv)
+	env := baseEnv
+	if scope.full {
+		env = resolveModuleEnv(baseEnv)
+	}
 
-	unformatted, err := checkGofmt(".")
+	var (
+		unformatted []string
+		err         error
+	)
+	if scope.full {
+		unformatted, err = checkGofmt(".")
+	} else {
+		unformatted, err = checkGofmtFiles(scope.changedFiles)
+	}
 	if err != nil {
 		return fmt.Errorf("gofmt check: %w", err)
 	}
@@ -556,9 +707,12 @@ func run() error {
 		return fmt.Errorf("gofmt check failed")
 	}
 
-	if err := runStaticChecks(env); err != nil {
+	checks, err := buildStaticChecks(env, scope)
+	if err != nil {
 		return err
 	}
-
-	return runGoTests(env)
+	if err := runParallelChecks(checks); err != nil {
+		return err
+	}
+	return runGoTests(env, scope)
 }
