@@ -2271,6 +2271,10 @@ func harnessEventPayloadFor(event harnessruntime.Event, secrets nibworker.Secret
 		}
 		return secrets.Scrub(value)
 	}
+	text := scrub(event.Text)
+	if strings.TrimSpace(text) == "" && event.Kind == harnessruntime.EventToolExecutionStart && len(event.ArgumentsJSON) > 0 {
+		text = harnessruntime.SummarizeToolArguments(event.ToolName, event.ArgumentsJSON, scrub)
+	}
 	return harnessEventPayload{
 		EventID:      scrub(event.EventID),
 		Kind:         harnessEventKindName(event.Kind),
@@ -2278,7 +2282,7 @@ func harnessEventPayloadFor(event harnessruntime.Event, secrets nibworker.Secret
 		ToolCallID:   scrub(event.ToolCallID),
 		ToolName:     scrub(event.ToolName),
 		SubagentName: scrub(event.SubagentName),
-		Text:         scrub(event.Text),
+		Text:         text,
 		Arguments:    scrubRawMessage(secrets, event.ArgumentsJSON),
 		Result:       scrubRawMessage(secrets, event.ResultJSON),
 		Error:        scrub(event.ErrorMessage),

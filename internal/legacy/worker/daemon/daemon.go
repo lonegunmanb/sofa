@@ -1952,6 +1952,10 @@ func (p *nodeLogPipeline) buildLogEvent(ev harnessruntime.Event) LogEvent {
 	if ev.TimestampUnixNano > 0 {
 		ts = time.Unix(0, ev.TimestampUnixNano).UTC()
 	}
+	text := p.cfg.Redactor.Scrub(ev.Text)
+	if strings.TrimSpace(text) == "" && ev.Kind == harnessruntime.EventToolExecutionStart && len(ev.ArgumentsJSON) > 0 {
+		text = harnessruntime.SummarizeToolArguments(ev.ToolName, ev.ArgumentsJSON, p.cfg.Redactor.Scrub)
+	}
 	return LogEvent{
 		Timestamp:   ts,
 		RunID:       p.cfg.RunID,
@@ -1962,7 +1966,7 @@ func (p *nodeLogPipeline) buildLogEvent(ev harnessruntime.Event) LogEvent {
 		Kind:        eventKindLabel(ev.Kind),
 		ToolCallID:  ev.ToolCallID,
 		ToolName:    ev.ToolName,
-		Text:        p.cfg.Redactor.Scrub(ev.Text),
+		Text:        text,
 		Error:       p.cfg.Redactor.Scrub(ev.ErrorMessage),
 		Usage:       ev.Usage,
 		SessionRole: ev.SessionRole,
