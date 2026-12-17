@@ -1639,6 +1639,169 @@ func TestIssue74ReservationRecordedBeforeGateDecision(t *testing.T) {
 	}
 }
 
+func TestUnstartedPreToolFailureReleasedOnNextStepReasoningStart(t *testing.T) {
+	router := newTurnRouter()
+	defer router.close()
+	base := newFakeStream(context.Background())
+	sess := newIssue74Session(t, &immediateAckStream{fakeStream: base, router: router}, router)
+	sess.turnCtx = context.Background()
+	sess.noteSeq.Store(1)
+	sess.noteGatePending("call-unstarted", "shell")
+	sess.recordGateDecision("call-unstarted", "shell", true)
+
+	sess.handleItemNotificationAtSeq(true,
+		json.RawMessage(`{"threadId":"`+sess.id+`","item":{"id":"reasoning-1","type":"reasoning"}}`), 2)
+
+	post := base.waitFrame(t, func(frame *harnessv1.PluginTurnFrame) bool {
+		return frame.GetPostToolUse() != nil
+	}).GetPostToolUse()
+	if post.GetToolCallId() != "call-unstarted" || post.GetSucceeded() ||
+		post.GetHookCallId() != "unstarted-call-unstarted" ||
+		post.GetErrorMessage() != "codex tool did not start execution before next model step" {
+		t.Fatalf("PostToolUse = %+v, want deterministic unstarted failure", post)
+	}
+}
+
+func TestYieldedStartedExecCommandSurvivesNextStepStart(t *testing.T) {
+	router := newTurnRouter()
+	defer router.close()
+	base := newFakeStream(context.Background())
+	sess := newIssue74Session(t, &immediateAckStream{fakeStream: base, router: router}, router)
+	sess.noteSeq.Store(1)
+	sess.noteGatePending("call-running", "shell")
+	sess.recordGateDecision("call-running", "shell", true)
+
+	sess.handleItem(true, appserver.ThreadItem{ID: "item-running", Type: "commandExecution", Status: "inProgress"})
+	sess.handleItemNotificationAtSeq(true,
+		json.RawMessage(`{"threadId":"`+sess.id+`","item":{"id":"reasoning-2","type":"reasoning"}}`), 2)
+
+	if !sess.startedTools["call-running"] {
+		t.Fatal("started command reservation was not recorded")
+	}
+	assertNoMorePostToolUse(t, base)
+}
+
+func TestNonItemStartedToolsExcludedFromUnstartedAutoRelease(t *testing.T) {
+	router := newTurnRouter()
+	defer router.close()
+	base := newFakeStream(context.Background())
+	sess := newIssue74Session(t, &immediateAckStream{fakeStream: base, router: router}, router)
+	sess.noteSeq.Store(1)
+	for callID, name := range map[string]string{
+		"call-stdin":  "write_stdin",
+		"call-custom": "custom_tool",
+	} {
+		sess.noteGatePending(callID, name)
+		sess.recordGateDecision(callID, name, true)
+	}
+
+	sess.handleItemNotificationAtSeq(true,
+		json.RawMessage(`{"threadId":"`+sess.id+`","item":{"id":"reasoning-3","type":"reasoning"}}`), 2)
+	assertNoMorePostToolUse(t, base)
+}
+
+func TestGatePendingAndHookTimeoutLifecycle(t *testing.T) {
+	router := newTurnRouter()
+	defer router.close()
+	base := newFakeStream(context.Background())
+	sess := newIssue74Session(t, &immediateAckStream{fakeStream: base, router: router}, router)
+	sess.noteSeq.Store(1)
+
+	sess.noteGatePending("call-pending", "shell")
+	if !sess.gatePending["call-pending"] || sess.approvedTools["call-pending"] != "shell" {
+		t.Fatal("pending hook must reserve the call until a decision arrives")
+	}
+	sess.releaseUnstartedApprovedTools(2)
+	assertNoMorePostToolUse(t, base)
+
+	// A timed-out hook has no approval sequence: preserve its reservation for
+	// turn-end cleanup without making it eligible for the mid-turn sweep.
+	if _, exists := sess.approvedAtSeq["call-pending"]; exists {
+		t.Fatal("pending/timed-out hook must not have an approval sequence")
+	}
+	if !sess.toolCallOutstanding("call-pending") {
+		t.Fatal("pending/timed-out hook reservation must remain for turn-end cleanup")
+	}
+
+	sess.recordGateDecision("call-pending", "shell", true)
+	if sess.gatePending["call-pending"] || sess.approvedAtSeq["call-pending"] == 0 {
+		t.Fatal("approved decision must clear pending state and record its sequence")
+	}
+}
+
+func TestCallHostToolDrainsBufferedItemCompletedWithoutDeadlock(t *testing.T) {
+	router := newTurnRouter()
+	defer router.close()
+	base := newFakeStream(context.Background())
+	stream := &immediateAckStream{fakeStream: base, router: router}
+	sess := newIssue74Session(t, stream, router)
+	sess.notes = make(chan sequencedNote, 1)
+	sess.noteSeq.Store(1)
+	sess.noteGatePending("call-finished", "shell")
+	sess.recordGateDecision("call-finished", "shell", true)
+	sess.notes <- sequencedNote{seq: 2, note: appserver.Notification{
+		Method: "item/completed",
+		Params: json.RawMessage(`{"threadId":"` + sess.id + `","item":{"id":"call-finished","type":"commandExecution","status":"completed","exitCode":0}}`),
+	}}
+	noteSync := make(chan chan struct{})
+	noteLoopDone := make(chan struct{})
+	sess.stateMu.Lock()
+	sess.noteSync, sess.noteLoopDone = noteSync, noteLoopDone
+	sess.stateMu.Unlock()
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		select {
+		case done := <-noteSync:
+			sess.drainNotes()
+			close(done)
+		case <-noteLoopDone:
+		}
+	}()
+	defer func() {
+		close(noteLoopDone)
+		<-loopDone
+	}()
+
+	sess.syncNotifications(router)
+	post := base.waitFrame(t, func(frame *harnessv1.PluginTurnFrame) bool {
+		return frame.GetPostToolUse() != nil
+	}).GetPostToolUse()
+	if post.GetToolCallId() != "call-finished" || !post.GetSucceeded() {
+		t.Fatalf("drained completion PostToolUse = %+v, want successful call-finished", post)
+	}
+	if len(sess.notes) != 0 {
+		t.Fatal("notification drain barrier returned before consuming buffered item/completed")
+	}
+}
+
+func TestItemStartedBeforePreToolUseRetroactiveBindAndSettledAliasProtection(t *testing.T) {
+	router := newTurnRouter()
+	defer router.close()
+	base := newFakeStream(context.Background())
+	sess := newIssue74Session(t, base, router)
+
+	sess.handleItem(true, appserver.ThreadItem{
+		ID: "item-before-hook", Type: "commandExecution", Command: json.RawMessage(`["echo","hi"]`),
+	})
+	sess.noteGatePending("call-retroactive", "command_execution")
+	if got := sess.itemAlias["item-before-hook"]; got != "call-retroactive" ||
+		!sess.startedTools["call-retroactive"] {
+		t.Fatalf("retroactive bind alias=%q started=%v", got, sess.startedTools["call-retroactive"])
+	}
+	sess.recordGateDecision("call-retroactive", "command_execution", true)
+
+	sess.hookPosted["call-retroactive"] = true
+	sess.approvedTools["call-sibling"] = "shell"
+	sess.itemAlias["settled-item"] = "call-retroactive"
+	if _, _, ok := sess.reservationForItem("settled-item"); ok {
+		t.Fatal("settled alias resolved as a live reservation")
+	}
+	if !sess.hookPosted["settled-item"] {
+		t.Fatal("settled alias must be marked settled to prevent fall-through")
+	}
+}
+
 func TestCodexServer_ReasoningCompletedWireShape(t *testing.T) {
 	cases := []struct {
 		name string

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -56,8 +57,9 @@ const unansweredHumanBoardMessageRejection = "unanswered human board message(s) 
 const NegotiationToolLockDenialReason = "Denied by preToolUse hook: negotiation phase active — all workspace/shell tools are locked; call sofa_qc_respond_review to accept or dispute each open blocker."
 
 const (
-	handoffReadOnlyDenyReason       = "HANDOFF_DRAINING: read-only exploration is locked at the 80% context watermark; save pending edits and call sofa_checkpoint now with exact file:line:function coordinates, verified hypotheses, and the next edit."
-	handoffGraceExhaustedDenyReason = "HANDOFF_DRAINING: the non-read tool grace window is exhausted; call sofa_checkpoint now with exact file:line:function coordinates, verified hypotheses, and the next edit."
+	handoffReadOnlyDenyReason        = "HANDOFF_DRAINING: read-only exploration is locked at the 80% context watermark; save pending edits and call sofa_checkpoint now with exact file:line:function coordinates, verified hypotheses, and the next edit."
+	handoffGraceExhaustedDenyReason  = "HANDOFF_DRAINING: the non-read tool grace window is exhausted; call sofa_checkpoint now with exact file:line:function coordinates, verified hypotheses, and the next edit."
+	handoffCheckpointReadyDenyReason = "HANDOFF_DRAINING: handoff checkpoint is already saved; stop calling tools and finish this turn so the fresh session can take over."
 )
 
 // TurnAccounting summarizes tool activity observed during a single RunTurn.
@@ -1398,6 +1400,9 @@ func (g *GateController) preToolHandoffGateLocked(
 	if g.governor == nil {
 		return nil, additionalCtx, false
 	}
+	if g.governor.HandoffCheckpointReady() {
+		return g.preToolReadDenyLocked(handoffCheckpointReadyDenyReason, additionalCtx), additionalCtx, false
+	}
 	if isHandoffReadOnlyInput(input) {
 		return g.preToolReadDenyLocked(handoffReadOnlyDenyReason, additionalCtx), additionalCtx, false
 	}
@@ -1859,6 +1864,10 @@ func (g *GateController) hostToolHandoffGateLocked(
 	if g.governor == nil {
 		return nil, interjectionCtx, false
 	}
+	if g.governor.HandoffCheckpointReady() {
+		out := gateDenyFailure(appendContext(handoffCheckpointReadyDenyReason, interjectionCtx))
+		return &out, interjectionCtx, false
+	}
 	if kind == HostToolReadOnly {
 		out := gateDenyFailure(appendContext(handoffReadOnlyDenyReason, interjectionCtx))
 		return &out, interjectionCtx, false
@@ -1953,12 +1962,26 @@ func (g *GateController) hostToolCompletionGateLocked(kind HostToolKind, interje
 	if isHandoffKind(kind) && (g.activeHostTools+g.nonHostInFlightLocked()) > 1 {
 		g.turnRejectedHandoffs++
 		out := modelProtocolRejection(appendContext(
-			"cannot complete or hand off round while other tool calls are still in flight; wait for concurrent tools to finish first. If these are abnormal residual counts, finish the current turn without calling any more tools, then retry in the next turn",
+			"cannot complete or hand off round while other tool calls are still in flight; wait for concurrent tools to finish first. If these are abnormal residual counts, finish the current turn without calling any more tools, then retry in the next turn "+g.inFlightDiagnosticLocked(),
 			interjectionCtx,
 		))
 		return &out
 	}
 	return nil
+}
+
+func (g *GateController) inFlightDiagnosticLocked() string {
+	names := make([]string, 0, len(g.inFlightNonHost))
+	for _, reservation := range g.inFlightNonHost {
+		names = append(names, reservation.toolName)
+	}
+	for toolName, count := range g.anonByTool {
+		for i := 0; i < count; i++ {
+			names = append(names, toolName)
+		}
+	}
+	sort.Strings(names)
+	return fmt.Sprintf("[active_host=%d, non_host=%s]", g.activeHostTools, strings.Join(names, ","))
 }
 
 func (g *GateController) reserveHostToolQuotaLocked(quotaKey, interjectionCtx string) (*runtime.ToolOutput, bool) {

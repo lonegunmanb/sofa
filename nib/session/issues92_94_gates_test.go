@@ -101,6 +101,58 @@ func TestGateControllerEventFallbackNeverStealsInFlightReservation(t *testing.T)
 	assert.Equal(t, 1, gates.readBucket.CallsSinceLastMutation())
 }
 
+func TestWatermarkHandoff_PostCheckpointDenialsUseReadyMessageForReadAndWrite(t *testing.T) {
+	ctx := context.Background()
+	gates := NewGateController(GateControllerConfig{SessionRole: "worker"})
+	gates.BeginTurn()
+	gates.mu.Lock()
+	gates.handoffDraining = true
+	gates.governor.SetHandoffDraining(true)
+	gates.governor.handoffCheckpointReady = true
+	gates.mu.Unlock()
+
+	for _, tc := range []struct {
+		name     string
+		category runtime.ToolCategory
+		preview  string
+	}{
+		{name: "read", category: runtime.ToolCategoryRead, preview: "cat main.go"},
+		{name: "write", category: runtime.ToolCategoryWrite, preview: "edit_file main.go"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := invokeGatePreTool(ctx, gates, "post-checkpoint-"+tc.name, tc.name, tc.category, tc.preview)
+			require.NoError(t, err)
+			require.False(t, out.Allow)
+			assert.Equal(t, handoffCheckpointReadyDenyReason, out.DenyReason)
+		})
+	}
+
+	hostRead := gates.WrapHostTool("read_file", HostToolReadOnly, "", func(
+		context.Context,
+		runtime.ToolInvocation,
+	) (runtime.ToolOutput, error) {
+		return runtime.ToolOutput{ResultType: runtime.HostToolResultSuccess}, nil
+	})
+	out, err := hostRead(ctx, runtime.ToolInvocation{ToolCallID: "post-checkpoint-host-read", ToolName: "read_file"})
+	require.NoError(t, err)
+	assert.NotEqual(t, runtime.HostToolResultSuccess, out.ResultType)
+	assert.Contains(t, out.TextResultForLLM, handoffCheckpointReadyDenyReason)
+}
+
+func TestHostToolCompletionGate_InFlightRejectionIncludesToolDiagnostic(t *testing.T) {
+	gates := NewGateController(GateControllerConfig{SessionRole: "worker"})
+	gates.inFlightNonHost = map[string]nonHostReservation{
+		"call-shell": {toolName: "shell"},
+	}
+	gates.activeHostTools = 1
+	gates.mu.Lock()
+	out := gates.hostToolCompletionGateLocked(HostToolCompleteWork, "")
+	gates.mu.Unlock()
+
+	require.NotNil(t, out)
+	assert.Contains(t, out.TextResultForLLM, "[active_host=1, non_host=shell]")
+}
+
 func TestGateToolFamilyIncludesShellAliases(t *testing.T) {
 	for _, name := range []string{"bash", "shell", "powershell", "pwsh", "sh", "cmd", " PowerShell "} {
 		assert.Equal(t, "shell", gateToolFamily(name), name)
