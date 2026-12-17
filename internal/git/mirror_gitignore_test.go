@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,6 +75,16 @@ func TestMirrorIgnorePatternMatching(t *testing.T) {
 		{name: "pattern with slash rejects shifted path", pattern: "foo/bar", path: "x/foo/bar", want: false},
 		{name: "escaped hash is literal", pattern: `\#notes.txt`, path: "#notes.txt", want: true},
 		{name: "escaped bang is literal", pattern: `\!important.txt`, path: "!important.txt", want: true},
+		{name: "literal trailing hyphen in class", pattern: "cache-[a-z0-9_-]", path: "cache-x", want: true},
+		{name: "literal trailing hyphen matches underscore", pattern: "cache-[a-z0-9_-]", path: "cache-_", want: true},
+		{name: "literal trailing hyphen matches hyphen", pattern: "cache-[a-z0-9_-]", path: "cache--", want: true},
+		{name: "literal trailing hyphen rejects outside class", pattern: "cache-[a-z0-9_-]", path: "cache-!", want: false},
+		{name: "literal leading hyphen in class", pattern: "[-a-z]", path: "-", want: true},
+		{name: "literal leading hyphen keeps range", pattern: "[-a-z]", path: "b", want: true},
+		{name: "literal hyphen before closing bracket", pattern: "[a-]", path: "-", want: true},
+		{name: "literal closing bracket first in class", pattern: "[]a]", path: "]", want: true},
+		{name: "negated class with hyphen range", pattern: "[!a-z]", path: "-", want: true},
+		{name: "negated class rejects range member", pattern: "[!a-z]", path: "m", want: false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -100,6 +111,13 @@ func TestParseMirrorIgnoreRulesHandlesCRLFAndTrailingSpaces(t *testing.T) {
 	require.Len(t, rules, 2)
 	require.True(t, rules[0].matches("x.log", false))
 	require.True(t, rules[1].matches("keep ", false), "escaped trailing space is literal")
+}
+
+func TestParseMirrorIgnoreRulesStripsUTF8BOM(t *testing.T) {
+	t.Parallel()
+	rules := parseMirrorIgnoreRules([]byte("\xEF\xBB\xBFnode_modules/\n"), "")
+	require.Len(t, rules, 1)
+	require.True(t, rules[0].matches("web/node_modules", true), "the BOM must not become part of the first pattern")
 }
 
 func TestSyncWorktreeFilesHonorsNestedGitignoreAndNegation(t *testing.T) {
@@ -259,4 +277,168 @@ func TestSyncWorktreeFilesSkipsIgnoredDirectoryWithEscapingSymlink(t *testing.T)
 	adapter.runGitHook = mirrorGitHook(nil, nil)
 	require.NoError(t, adapter.SyncWorktreeFiles(ctx, src, dst))
 	require.NoDirExists(t, filepath.Join(dst, "node_modules"))
+}
+
+func TestSyncWorktreeFilesHonorsBOMAndEdgeHyphenIgnorePatterns(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	require.NoError(t, os.MkdirAll(filepath.Join(dst, ".git"), 0o755))
+
+	writeMirrorTestFile(t, src, ".gitignore", "\xEF\xBB\xBFnode_modules/\ncache-[a-z0-9_-]/\n")
+	writeMirrorTestFile(t, src, "web/node_modules/a.txt", "ignored\n")
+	writeMirrorTestFile(t, src, "cache-x/mod.txt", "ignored\n")
+	writeMirrorTestFile(t, src, "cache-_/mod.txt", "ignored\n")
+	writeMirrorTestFile(t, src, "keep.txt", "keep\n")
+
+	adapter := NewCLIAdapter(CLIAdapterOptions{})
+	adapter.runGitHook = mirrorGitHook(nil, nil)
+	require.NoError(t, adapter.SyncWorktreeFiles(ctx, src, dst))
+
+	for _, rel := range []string{"web/node_modules", "cache-x", "cache-_"} {
+		require.NoDirExists(t, filepath.Join(dst, filepath.FromSlash(rel)), "%s must be skipped", rel)
+	}
+	require.FileExists(t, filepath.Join(dst, "keep.txt"))
+}
+
+func TestSyncWorktreeFilesDoesNotFollowSymlinkGitignore(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	require.NoError(t, os.MkdirAll(filepath.Join(dst, ".git"), 0o755))
+
+	writeMirrorTestFile(t, src, "rules", "important.txt\n")
+	writeMirrorTestFile(t, src, "important.txt", "keep\n")
+	if err := os.Symlink("rules", filepath.Join(src, ".gitignore")); err != nil {
+		t.Skipf("cannot create symlinks in this environment: %v", err)
+	}
+
+	adapter := NewCLIAdapter(CLIAdapterOptions{})
+	adapter.runGitHook = mirrorGitHook(nil, nil)
+	require.NoError(t, adapter.SyncWorktreeFiles(ctx, src, dst))
+	require.FileExists(t, filepath.Join(dst, "important.txt"),
+		"a symlinked .gitignore must not be followed for ignore rules")
+}
+
+func TestSyncWorktreeFilesPrunesStaleParentWhilePreservingIgnoredSubtree(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	require.NoError(t, os.MkdirAll(filepath.Join(dst, ".git"), 0o755))
+
+	writeMirrorTestFile(t, src, ".gitignore", "node_modules/\n")
+	writeMirrorTestFile(t, dst, "web/obsolete.txt", "stale\n")
+	writeMirrorTestFile(t, dst, "web/deleted-tracked.txt", "tracked-stale\n")
+	writeMirrorTestFile(t, dst, "web/node_modules/pkg/main.js", "preserved\n")
+	writeMirrorTestFile(t, dst, "other-stale/obsolete.txt", "stale\n")
+
+	adapter := NewCLIAdapter(CLIAdapterOptions{})
+	adapter.runGitHook = mirrorGitHook([]string{"web/deleted-tracked.txt"}, nil)
+	require.NoError(t, adapter.SyncWorktreeFiles(ctx, src, dst))
+
+	require.FileExists(t, filepath.Join(dst, "web", "node_modules", "pkg", "main.js"),
+		"ignored descendants of a stale parent must be preserved")
+	require.NoDirExists(t, filepath.Join(dst, "other-stale"),
+		"a stale directory with no preserved content must still be pruned")
+	require.NoFileExists(t, filepath.Join(dst, "web", "obsolete.txt"))
+	require.NoFileExists(t, filepath.Join(dst, "web", "deleted-tracked.txt"),
+		"a deleted tracked sibling must still be pruned")
+}
+
+func TestSyncWorktreeFilesNeverRunsGitInUntrustedSource(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	require.NoError(t, os.MkdirAll(filepath.Join(dst, ".git"), 0o755))
+
+	writeMirrorTestFile(t, src, ".gitignore", "node_modules/\n")
+	writeMirrorTestFile(t, src, "keep.txt", "keep\n")
+	writeMirrorTestFile(t, src, "node_modules/pkg/index.js", "ignored\n")
+	writeMirrorTestFile(t, dst, "tracked.txt", "old\n")
+
+	var calls []mirrorGitCall
+	adapter := NewCLIAdapter(CLIAdapterOptions{})
+	adapter.runGitHook = mirrorGitHook([]string{"tracked.txt"}, &calls)
+	require.NoError(t, adapter.SyncWorktreeFiles(ctx, src, dst))
+
+	require.NotEmpty(t, calls, "the mirror must still inspect tracked paths in the trusted destination")
+	for _, call := range calls {
+		require.NotEqual(t, src, call.workDir, "mirror must not run git in the untrusted source: %v", call.args)
+		require.Equal(t, dst, call.workDir, "mirror git calls are confined to the trusted destination")
+		require.False(t, containsArg(call.args, "status"), "the preflight must not rely on source git status")
+		for _, arg := range call.args {
+			require.NotContains(t, arg, src, "git arguments must not reference the untrusted source")
+		}
+	}
+}
+
+func TestSyncWorktreeFilesPreflightSkipsIgnoredOversizedFileWithoutSourceGit(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	require.NoError(t, os.MkdirAll(filepath.Join(dst, ".git"), 0o755))
+
+	writeMirrorTestFile(t, src, ".gitignore", "node_modules/\n")
+	writeMirrorTestFile(t, src, "keep.txt", "keep\n")
+	huge := filepath.Join(src, "node_modules", "huge.bin")
+	require.NoError(t, os.MkdirAll(filepath.Dir(huge), 0o755))
+	require.NoError(t, os.WriteFile(huge, nil, 0o644))
+	require.NoError(t, os.Truncate(huge, MaxStagedFileBytes+1))
+
+	var calls []mirrorGitCall
+	adapter := NewCLIAdapter(CLIAdapterOptions{})
+	adapter.runGitHook = mirrorGitHook(nil, &calls)
+	require.NoError(t, adapter.SyncWorktreeFiles(ctx, src, dst))
+	require.FileExists(t, filepath.Join(dst, "keep.txt"))
+	require.NoDirExists(t, filepath.Join(dst, "node_modules"))
+	for _, call := range calls {
+		require.NotEqual(t, src, call.workDir)
+		require.False(t, containsArg(call.args, "status"))
+	}
+}
+
+func TestSyncWorktreeFilesPreflightRejectsExcessiveNonIgnoredFileCount(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "dst")
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "gen"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(dst, ".git"), 0o755))
+
+	for i := 0; i < MaxStagedFiles+1; i++ {
+		name := filepath.Join(src, "gen", "f"+itoa(i))
+		require.NoError(t, os.WriteFile(name, []byte("x"), 0o644))
+	}
+
+	adapter := NewCLIAdapter(CLIAdapterOptions{})
+	adapter.runGitHook = mirrorGitHook(nil, nil)
+	err := adapter.SyncWorktreeFiles(ctx, src, dst)
+	require.Error(t, err)
+	var limitErr *WorkspaceLimitError
+	require.True(t, errors.As(err, &limitErr), "expected a typed WorkspaceLimitError, got %T", err)
+	require.Equal(t, MaxStagedFiles+1, limitErr.ChangedFiles)
+	require.Equal(t, []string{".git"}, readDirNames(t, dst),
+		"rejection must happen before mirroring writes files")
+}
+
+func readDirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
 }

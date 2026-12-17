@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -202,7 +203,7 @@ func (a *CLIAdapter) SyncWorktreeFiles(ctx context.Context, srcWorktree, dstWork
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	srcAbs, dstAbs, err := a.prepareWorktreeMirror(ctx, srcWorktree, dstWorktree)
+	srcAbs, dstAbs, err := resolveMirrorWorktreePaths(srcWorktree, dstWorktree)
 	if err != nil {
 		return err
 	}
@@ -212,17 +213,28 @@ func (a *CLIAdapter) SyncWorktreeFiles(ctx context.Context, srcWorktree, dstWork
 		return fmt.Errorf("git worktree mirror: open source %q: %w", srcWorktree, err)
 	}
 	defer func() { _ = srcRoot.Close() }()
-	dstRoot, err := os.OpenRoot(dstAbs)
-	if err != nil {
-		return fmt.Errorf("git worktree mirror: open destination %q: %w", dstWorktree, err)
-	}
-	defer func() { _ = dstRoot.Close() }()
 
 	protected, err := a.mirrorTrackedPaths(ctx, dstAbs)
 	if err != nil {
 		return err
 	}
 	ignorer := newMirrorIgnoreMatcher(srcRoot, protected)
+	// A container_nesting Work directory is hostile input: mirroring a 5 GB build output into the
+	// trusted repo before the checkpoint guard sees it would already have copied the bytes. The
+	// preflight walks the source through srcRoot with the same ignore and tracked-path decisions as
+	// the mirror, without invoking Git in the untrusted worktree.
+	if guardErr := validateMirrorSourceLimits(ctx, srcRoot, ignorer); guardErr != nil {
+		return fmt.Errorf("git worktree mirror: %w", guardErr)
+	}
+	if err := os.MkdirAll(dstAbs, 0o755); err != nil {
+		return fmt.Errorf("git worktree mirror: create destination %q: %w", dstWorktree, err)
+	}
+	dstRoot, err := os.OpenRoot(dstAbs)
+	if err != nil {
+		return fmt.Errorf("git worktree mirror: open destination %q: %w", dstWorktree, err)
+	}
+	defer func() { _ = dstRoot.Close() }()
+
 	present, err := mirrorSourceWorktree(ctx, srcAbs, srcWorktree, dstWorktree, srcRoot, dstRoot, ignorer)
 	if err != nil {
 		return err
@@ -230,7 +242,7 @@ func (a *CLIAdapter) SyncWorktreeFiles(ctx context.Context, srcWorktree, dstWork
 	return pruneMirrorDestination(srcWorktree, dstWorktree, dstRoot, present, ignorer)
 }
 
-func (a *CLIAdapter) prepareWorktreeMirror(ctx context.Context, srcWorktree, dstWorktree string) (string, string, error) {
+func resolveMirrorWorktreePaths(srcWorktree, dstWorktree string) (string, string, error) {
 	srcAbs, err := filepath.Abs(srcWorktree)
 	if err != nil {
 		return "", "", fmt.Errorf("git worktree mirror: resolve source %q: %w", srcWorktree, err)
@@ -238,22 +250,78 @@ func (a *CLIAdapter) prepareWorktreeMirror(ctx context.Context, srcWorktree, dst
 	if info, statErr := os.Stat(srcAbs); statErr != nil || !info.IsDir() {
 		return "", "", fmt.Errorf("git worktree mirror: source worktree %q does not exist", srcWorktree)
 	}
-	// A container_nesting Work directory is hostile input: mirroring a 5 GB build output into the
-	// trusted repo before the checkpoint guard sees it would already have copied the bytes. The guard
-	// rejects the source worktree before the first file is written to the destination.
-	if limiter, ok := any(a).(WorkspaceLimiter); ok && limiter != nil {
-		if guardErr := limiter.ValidateWorkspaceLimits(ctx, srcAbs); guardErr != nil {
-			return "", "", fmt.Errorf("git worktree mirror: %w", guardErr)
-		}
-	}
 	dstAbs, err := filepath.Abs(dstWorktree)
 	if err != nil {
 		return "", "", fmt.Errorf("git worktree mirror: resolve destination %q: %w", dstWorktree, err)
 	}
-	if err := os.MkdirAll(dstAbs, 0o755); err != nil {
-		return "", "", fmt.Errorf("git worktree mirror: create destination %q: %w", dstWorktree, err)
-	}
 	return srcAbs, dstAbs, nil
+}
+
+// validateMirrorSourceLimits enforces the pre-copy size and count limits using only the source
+// filesystem and the mirror's ignore/tracked decisions. It never spawns Git in the source worktree.
+func validateMirrorSourceLimits(ctx context.Context, srcRoot *os.Root, ignorer *mirrorIgnoreMatcher) error {
+	staged := make([]ChangedPath, 0)
+	var oversized []OversizedWorkspaceFile
+	oversizedCount := 0
+	walkErr := fs.WalkDir(srcRoot.FS(), ".", func(p string, d fs.DirEntry, entryErr error) error {
+		if entryErr != nil {
+			return entryErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if p == "." {
+			return nil
+		}
+		skip, skipErr := shouldSkipMirrorEntry(ignorer, p, d)
+		if skipErr != nil {
+			return skipErr
+		}
+		if skip {
+			return skipMirrorEntryResult(d)
+		}
+		if d.IsDir() {
+			return nil
+		}
+		staged = append(staged, ChangedPath{Path: p})
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.Size() <= MaxStagedFileBytes {
+			return nil
+		}
+		oversizedCount++
+		if len(oversized) < maxReportedOversizedFiles {
+			oversized = append(oversized, OversizedWorkspaceFile{Path: p, Size: info.Size()})
+		}
+		return nil
+	})
+	if walkErr != nil {
+		return fmt.Errorf("validate source worktree: %w", walkErr)
+	}
+	if len(staged) > MaxStagedFiles {
+		return &WorkspaceLimitError{
+			ChangedFiles:   len(staged),
+			FileLimit:      MaxStagedFiles,
+			MaxFileBytes:   MaxStagedFileBytes,
+			TopDirectories: summarizeWorkspaceDirectories(staged),
+			SamplePaths:    sampleWorkspacePaths(staged),
+		}
+	}
+	if oversizedCount > 0 {
+		return &WorkspaceLimitError{
+			ChangedFiles:   len(staged),
+			FileLimit:      MaxStagedFiles,
+			MaxFileBytes:   MaxStagedFileBytes,
+			OversizedCount: oversizedCount,
+			OversizedFiles: oversized,
+		}
+	}
+	return nil
 }
 
 func mirrorSourceWorktree(
@@ -314,6 +382,7 @@ func pruneMirrorDestination(
 	ignorer *mirrorIgnoreMatcher,
 ) error {
 	stale := make([]string, 0)
+	preserved := make(map[string]struct{})
 	pruneErr := fs.WalkDir(dstRoot.FS(), ".", func(p string, d fs.DirEntry, entryErr error) error {
 		if entryErr != nil {
 			return entryErr
@@ -326,6 +395,7 @@ func pruneMirrorDestination(
 			return skipErr
 		}
 		if skip {
+			addMirrorPreservedPath(preserved, p)
 			return skipMirrorEntryResult(d)
 		}
 		if _, ok := present[p]; !ok {
@@ -336,14 +406,31 @@ func pruneMirrorDestination(
 	if pruneErr != nil {
 		return fmt.Errorf("git worktree mirror %q -> %q: %w", srcWorktree, dstWorktree, pruneErr)
 	}
-	// WalkDir visits lexicographically, so reversing removes children before their parents.
+	// WalkDir visits lexicographically, so reversing removes children before their parents. Remove
+	// entries individually instead of RemoveAll so a directory still holding a skipped descendant is
+	// never recursively deleted; its ancestors are preserved as well.
 	slices.Reverse(stale)
 	for _, p := range stale {
-		if err := dstRoot.RemoveAll(filepath.FromSlash(p)); err != nil {
+		if _, ok := preserved[p]; ok {
+			continue
+		}
+		if err := dstRoot.Remove(filepath.FromSlash(p)); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
 			return fmt.Errorf("git worktree mirror %q -> %q: remove %q: %w", srcWorktree, dstWorktree, p, err)
 		}
 	}
 	return nil
+}
+
+// addMirrorPreservedPath records a skipped path and every ancestor directory so pruning cannot
+// remove a parent that still contains ignored or bookkeeping content.
+func addMirrorPreservedPath(preserved map[string]struct{}, rel string) {
+	for rel != "" && rel != "." && rel != "/" {
+		preserved[rel] = struct{}{}
+		rel = path.Dir(rel)
+	}
 }
 
 // shouldSkipMirrorEntry reports whether a walk entry is excluded from mirroring and pruning. The

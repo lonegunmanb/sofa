@@ -1,6 +1,7 @@
 package git
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -137,6 +138,16 @@ func (m *mirrorIgnoreMatcher) rulesForDir(dir string) ([]mirrorIgnoreRule, error
 }
 
 func readMirrorGitignore(root *os.Root, rel string) ([]byte, error) {
+	info, err := root.Lstat(rel)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("git worktree mirror: stat %s: %w", rel, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil
+	}
 	f, err := root.Open(rel)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -145,11 +156,11 @@ func readMirrorGitignore(root *os.Root, rel string) ([]byte, error) {
 		return nil, fmt.Errorf("git worktree mirror: read %s: %w", rel, err)
 	}
 	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
+	openedInfo, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("git worktree mirror: stat %s: %w", rel, err)
 	}
-	if !info.Mode().IsRegular() {
+	if !openedInfo.Mode().IsRegular() || !os.SameFile(info, openedInfo) {
 		return nil, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxGitignoreBytes+1))
@@ -163,6 +174,7 @@ func readMirrorGitignore(root *os.Root, rel string) ([]byte, error) {
 }
 
 func parseMirrorIgnoreRules(content []byte, dir string) []mirrorIgnoreRule {
+	content = bytes.TrimPrefix(content, []byte{0xEF, 0xBB, 0xBF})
 	if len(content) == 0 {
 		return nil
 	}
@@ -269,41 +281,108 @@ func matchMirrorSegment(pattern, name string) bool {
 }
 
 func translateMirrorSegment(pattern string) string {
-	if !strings.Contains(pattern, "[!") {
-		return pattern
-	}
+	runes := []rune(pattern)
 	var builder strings.Builder
 	builder.Grow(len(pattern))
-	escaped := false
-	inClass := false
-	classStart := false
-	for _, r := range pattern {
-		switch {
-		case escaped:
-			builder.WriteRune(r)
-			escaped = false
-			classStart = false
-		case r == '\\':
-			builder.WriteRune(r)
-			escaped = true
-			classStart = false
-		case r == '[' && !inClass:
-			builder.WriteRune(r)
-			inClass = true
-			classStart = true
-		case inClass && classStart && r == '!':
-			builder.WriteByte('^')
-			classStart = false
-		case inClass && r == ']':
-			builder.WriteRune(r)
-			inClass = false
-			classStart = false
+	for i := 0; i < len(runes); {
+		switch runes[i] {
+		case '\\':
+			builder.WriteRune(runes[i])
+			i++
+			if i < len(runes) {
+				builder.WriteRune(runes[i])
+				i++
+			}
+		case '[':
+			end := mirrorBracketClassEnd(runes, i)
+			if end < 0 {
+				builder.WriteString(`\[`)
+				i++
+				continue
+			}
+			writeMirrorBracketClass(&builder, runes[i+1:end])
+			i = end + 1
 		default:
-			builder.WriteRune(r)
-			classStart = false
+			builder.WriteRune(runes[i])
+			i++
 		}
 	}
 	return builder.String()
+}
+
+// mirrorBracketClassEnd returns the index of the closing bracket for a class opened at start,
+// honoring escapes and Git's rule that a closing bracket immediately after the class opener (or
+// its negation) is a literal member. It returns -1 when the class is unterminated.
+func mirrorBracketClassEnd(runes []rune, start int) int {
+	i := start + 1
+	if i < len(runes) && (runes[i] == '!' || runes[i] == '^') {
+		i++
+	}
+	if i < len(runes) && runes[i] == ']' {
+		i++
+	}
+	for i < len(runes) {
+		if runes[i] == '\\' {
+			i += 2
+			continue
+		}
+		if runes[i] == ']' {
+			return i
+		}
+		i++
+	}
+	return -1
+}
+
+// writeMirrorBracketClass translates the contents of a Git bracket class into Go path.Match syntax.
+// Go path.Match rejects unescaped hyphens as standalone atoms, while Git treats hyphens at the
+// edges of a class as literal members. Ranges keep their hyphen operator when both endpoints are
+// present and the upper endpoint is a real atom.
+func writeMirrorBracketClass(builder *strings.Builder, content []rune) {
+	builder.WriteByte('[')
+	i := 0
+	if len(content) > 0 && (content[0] == '!' || content[0] == '^') {
+		builder.WriteByte('^')
+		i = 1
+	}
+	for i < len(content) {
+		lo, escapedLo, next := readMirrorClassAtom(content, i)
+		if next < len(content) && content[next] == '-' && next+1 < len(content) {
+			hi, escapedHi, afterHi := readMirrorClassAtom(content, next+1)
+			if hi != '-' || escapedHi {
+				writeMirrorClassRune(builder, lo, escapedLo)
+				builder.WriteByte('-')
+				writeMirrorClassRune(builder, hi, escapedHi)
+				i = afterHi
+				continue
+			}
+		}
+		writeMirrorClassRune(builder, lo, escapedLo)
+		i = next
+	}
+	builder.WriteByte(']')
+}
+
+func readMirrorClassAtom(content []rune, i int) (rune, bool, int) {
+	if content[i] == '\\' {
+		if i+1 < len(content) {
+			return content[i+1], true, i + 2
+		}
+		return '\\', false, i + 1
+	}
+	return content[i], false, i + 1
+}
+
+func writeMirrorClassRune(builder *strings.Builder, r rune, escaped bool) {
+	if escaped {
+		builder.WriteByte('\\')
+		builder.WriteRune(r)
+		return
+	}
+	if r == '-' || r == ']' || r == '\\' {
+		builder.WriteByte('\\')
+	}
+	builder.WriteRune(r)
 }
 
 // mirrorTrackedPaths reads the tracked paths of the trusted destination repository and returns
