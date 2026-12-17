@@ -133,6 +133,9 @@ func (b *CappedReadOnlyBucket) admitAtZeroLocked(cat runtime.ToolCategory, toolN
 	if cat == runtime.ToolCategoryWrite || isKnownWriteTool(toolName) {
 		return true, "", false
 	}
+	if cat == runtime.ToolCategoryExec && isExplicitShellWrite(commandPreview) {
+		return true, "", false
+	}
 	if cat == runtime.ToolCategoryRead || isReadOnlyBuiltInTool(toolName) {
 		return false, formatQuotaExhaustedDeny(b.cap), false
 	}

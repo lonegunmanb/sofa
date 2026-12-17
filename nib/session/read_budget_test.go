@@ -347,8 +347,8 @@ func TestCappedReadOnlyBucket_QuotedPrefixesDoNotSpendProbation(t *testing.T) {
 		t.Fatalf("ClassifyShellCommand(%q) = %v, want Unknown", writeCompound, got)
 	}
 	allow, deny, consumed := bucket.Admit(runtime.ToolCategoryExec, "shell", writeCompound)
-	if !allow || deny != "" || !consumed {
-		t.Fatalf("compound write at zero tokens: want probation admission, got allow=%v deny=%q consumed=%v", allow, deny, consumed)
+	if !allow || deny != "" || consumed {
+		t.Fatalf("compound write at zero tokens: want direct write admission without probation, got allow=%v deny=%q consumed=%v", allow, deny, consumed)
 	}
 	advisory, mutated := bucket.Settle(true, "snap-1", writeCompound, false)
 	if advisory != "" || mutated || bucket.Tokens() != 0 || bucket.VerifierUsedAtDigest() != "" {
@@ -538,6 +538,69 @@ func TestClassifyShellCommand(t *testing.T) {
 				t.Fatalf("ClassifyShellCommand(%q) = %v, want %v", tc.raw, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestCappedReadOnlyBucket_ExplicitShellWritesAllowedUnderProbationLock(t *testing.T) {
+	bucket := NewCappedReadOnlyBucket(DefaultReadOnlyCallCap, "worker", "")
+	bucket.SeedInitialDigest("snap-1")
+	drainReadOnlyTokens(t, bucket, "snap-1")
+
+	// Burn both probation passes on non-mutating unknown commands.
+	const pythonRead = `python3 -c "print(open('a.go').read())"`
+	for pass := 1; pass <= DefaultProbationPassesPerDigest; pass++ {
+		allow, deny, consumed := bucket.Admit(runtime.ToolCategoryExec, "shell", pythonRead)
+		if !allow || deny != "" || !consumed {
+			t.Fatalf("probation pass %d: got allow=%v deny=%q consumed=%v", pass, allow, deny, consumed)
+		}
+		bucket.Settle(true, "snap-1", pythonRead, false)
+	}
+	if got := bucket.ProbationUsed(); got != DefaultProbationPassesPerDigest {
+		t.Fatalf("expected probationUsed=%d, got %d", DefaultProbationPassesPerDigest, got)
+	}
+
+	allowedWrites := []string{
+		"apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: foo.go\n*** End Patch\nEOF",
+		"mkdir -p specs/213b-foo && cat <<'EOF' > specs/213b-foo/spec.md\n# Spec\nEOF",
+		"echo hi > out.txt",
+		"cat a >> b.go",
+		"sed -i 's/old/new/' a.go",
+		"gofmt -w a.go",
+		"git apply patch.diff",
+		"cat a.go | tee b.go",
+		`bash -lc "apply_patch <<'EOF'"`,
+	}
+	for _, cmd := range allowedWrites {
+		allow, deny, consumed := bucket.Admit(runtime.ToolCategoryExec, "shell", cmd)
+		if !allow || deny != "" || consumed {
+			t.Fatalf("explicit shell write %q must bypass probation lock: allow=%v deny=%q consumed=%v", cmd, allow, deny, consumed)
+		}
+		// Iron Rule #7: unchanged digest must not refill tokens.
+		_, mutated := bucket.Settle(true, "snap-1", cmd, false)
+		if mutated || bucket.Tokens() != 0 {
+			t.Fatalf("no-op write %q must not refill tokens: mutated=%v tokens=%d", cmd, mutated, bucket.Tokens())
+		}
+	}
+
+	blockedNonWrites := []string{
+		"grep foo bar 2>/dev/null",
+		"rg bar 2>&1",
+		"cat a.go >/dev/null",
+		"cat a.go | tee /dev/null",
+		pythonRead,
+		"go test ./...",
+	}
+	for _, cmd := range blockedNonWrites {
+		allow, deny, consumed := bucket.Admit(runtime.ToolCategoryExec, "shell", cmd)
+		if allow || !strings.Contains(deny, "BLOCKED") || consumed {
+			t.Fatalf("non-write %q must stay blocked under probation lock: allow=%v deny=%q consumed=%v", cmd, allow, deny, consumed)
+		}
+	}
+
+	// Once a shell write physically mutates the workspace digest, tokens refill to full cap.
+	_, mutated := bucket.Settle(true, "snap-2", allowedWrites[0], false)
+	if !mutated || bucket.Tokens() != DefaultReadOnlyCallCap || bucket.ProbationUsed() != 0 {
+		t.Fatalf("mutated write must refill bucket: mutated=%v tokens=%d probation=%d", mutated, bucket.Tokens(), bucket.ProbationUsed())
 	}
 }
 

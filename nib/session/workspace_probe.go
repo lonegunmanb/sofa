@@ -45,6 +45,11 @@ var pureReadCommands = map[string]struct{}{
 	"fgrep": {}, "find": {}, "fd": {}, "jq": {},
 }
 
+var explicitWriteCommands = map[string]struct{}{
+	"apply_patch": {}, "patch": {}, "mkdir": {}, "touch": {}, "mv": {},
+	"cp": {}, "rm": {}, "ln": {}, "chmod": {}, "truncate": {}, "install": {},
+}
+
 var versionControlReadSubcommands = map[string]struct{}{
 	"status": {}, "diff": {}, "log": {}, "show": {}, "blame": {}, "grep": {},
 	"rev-parse": {}, "ls-files": {},
@@ -328,6 +333,158 @@ func hasWriteRedirect(words []shellWord) bool {
 		return true
 	}
 	return hasWriteCommandFlag(first, wordValues(commandWords[1:]))
+}
+
+// isExplicitShellWrite reports whether raw contains an explicit file-mutating
+// shell command or a non-null/non-fd file output redirection. Unlike
+// ClassifyShellCommand (which keeps write redirects as ShellCommandUnknown),
+// this lets tool-exec-only harnesses (e.g. Codex exec_command running
+// apply_patch, mkdir, or cat <<'EOF' > file) mutate workspace files even when
+// read-only tokens and probation passes are both exhausted.
+func isExplicitShellWrite(raw string) bool {
+	return isExplicitShellWriteDepth(raw, 0)
+}
+
+func isExplicitShellWriteDepth(raw string, depth int) bool {
+	for _, segment := range splitShellSegments(raw) {
+		trimmed := strings.TrimSpace(segment)
+		if trimmed == "" {
+			continue
+		}
+		words := parseShellWords(trimmed)
+		if len(words) == 0 {
+			continue
+		}
+		if hasNonNullFileRedirect(words) {
+			return true
+		}
+		commandWords, isDirectoryChange := stripLeadingEnvAndCdWords(words)
+		if isDirectoryChange || len(commandWords) == 0 {
+			continue
+		}
+		if isExplicitWriteCommandWords(commandWords, depth) {
+			return true
+		}
+	}
+	return false
+}
+
+func isExplicitWriteCommandWords(words []shellWord, depth int) bool {
+	first := strings.ToLower(commandBaseName(words[0].value))
+	if (first == "sudo" || first == "doas") && len(words) > 1 {
+		words = words[1:]
+		first = strings.ToLower(commandBaseName(words[0].value))
+	}
+	if _, ok := explicitWriteCommands[first]; ok {
+		return true
+	}
+	args := wordValues(words[1:])
+	if first == "tee" {
+		return hasNonNullTeeTarget(args)
+	}
+	if hasWriteCommandFlag(first, args) {
+		return true
+	}
+	if strings.HasPrefix(first+" ", versionControlCommandPrefix) {
+		return isVersionControlWriteWords(words[1:])
+	}
+	if depth == 0 && (first == "sh" || first == "bash") {
+		if script, ok := extractShellDashCScript(args); ok {
+			return isExplicitShellWriteDepth(script, depth+1)
+		}
+	}
+	return false
+}
+
+func hasNonNullFileRedirect(words []shellWord) bool {
+	for i, word := range words {
+		if !word.hasUnquotedGT {
+			continue
+		}
+		idx := strings.LastIndexByte(word.value, '>')
+		if idx < 0 {
+			continue
+		}
+		target := word.value[idx+1:]
+		if target == "" {
+			if i+1 >= len(words) {
+				continue
+			}
+			target = words[i+1].value
+		}
+		if isNullOrFDRedirectTarget(target) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func isNullOrFDRedirectTarget(target string) bool {
+	if target == "" || target == "/dev/null" {
+		return true
+	}
+	if !strings.HasPrefix(target, "&") {
+		return false
+	}
+	rest := target[1:]
+	if rest == "-" {
+		return true
+	}
+	if rest == "" {
+		return false
+	}
+	for _, r := range rest {
+		if !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasNonNullTeeTarget(args []string) bool {
+	for _, arg := range args {
+		if arg == "" || strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if arg != "/dev/null" {
+			return true
+		}
+	}
+	return false
+}
+
+func isVersionControlWriteWords(args []shellWord) bool {
+	index := 0
+	for index < len(args) {
+		token := args[index].value
+		if token == "--no-optional-locks" || token == "--no-pager" {
+			index++
+			continue
+		}
+		if token == "-C" {
+			index += 2
+			continue
+		}
+		if strings.HasPrefix(token, "-") {
+			return false
+		}
+		break
+	}
+	return index < len(args) && args[index].value == "apply"
+}
+
+func extractShellDashCScript(args []string) (string, bool) {
+	for i := 0; i < len(args)-1; i++ {
+		arg := args[i]
+		if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") {
+			return "", false
+		}
+		if strings.ContainsRune(arg[1:], 'c') {
+			return args[i+1], true
+		}
+	}
+	return "", false
 }
 
 func hasWriteCommandFlag(command string, args []string) bool {
