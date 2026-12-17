@@ -2,6 +2,7 @@ package spec
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -743,6 +744,7 @@ func TestArbitratorConfigJSONDefaultsOmittedMaxArbitrations(t *testing.T) {
 	require.NoError(t, json.Unmarshal(encoded, &wire))
 	var duo map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(wire["duo_review"], &duo))
+	require.Contains(t, duo, "max_arbitrations")
 	delete(duo, "max_arbitrations")
 	wire["duo_review"], err = json.Marshal(duo)
 	require.NoError(t, err)

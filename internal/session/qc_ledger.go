@@ -529,6 +529,9 @@ func (l *QCLedger) Restore(data []byte) error {
 	if snap.ArbitrationsUsed == 0 && snap.ArbitrationExecuted {
 		snap.ArbitrationsUsed = 1
 	}
+	if snap.ArbitrationsUsed > 0 {
+		snap.ArbitrationExecuted = true
+	}
 
 	normalizedHistory := make([]QCIssue, len(snap.History))
 	byID := make(map[string]int, len(snap.History))

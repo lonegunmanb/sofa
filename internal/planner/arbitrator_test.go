@@ -132,12 +132,13 @@ arbitrator "duo_review" "default" {
 	cfg := node.Config
 	assert.Equal(t, []string{
 		"address", "each", "expert1", "expert2", "fresh_qc_after_arbitration",
-		"name", "require_human_confirm_on_override", "trigger_after_round", "type",
+		"max_arbitrations", "name", "require_human_confirm_on_override", "trigger_after_round", "type",
 	}, ctyObjectKeys(t, cfg))
 	assert.Equal(t, "arbitrator.duo_review.default", cfg.GetAttr("address").AsString())
 	assert.Equal(t, "duo_review", cfg.GetAttr("type").AsString())
 	assert.Equal(t, "default", cfg.GetAttr("name").AsString())
 	assertCtyInt(t, cfg.GetAttr("trigger_after_round"), 3)
+	assertCtyInt(t, cfg.GetAttr("max_arbitrations"), 2)
 	assert.False(t, cfg.GetAttr("fresh_qc_after_arbitration").True())
 	assert.True(t, cfg.GetAttr("require_human_confirm_on_override").True())
 	assert.True(t, cfg.GetAttr("each").IsNull())

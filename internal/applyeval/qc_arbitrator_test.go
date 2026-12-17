@@ -33,6 +33,7 @@ harness "copilot" {}
 harness "claude" {}
 
 arbitrator "duo_review" "default" {
+  max_arbitrations = 5
   expert1 {
     harness = harness.copilot
     model   = "gpt-5-mini"
@@ -103,6 +104,7 @@ dynamic_worker "verify" {
 		wantErr     string
 		wantRounds  int
 		wantArbAddr string
+		wantMaxArb  int
 	}{
 		{
 			name: "arbitrator binding forces negotiation rounds to zero",
@@ -110,6 +112,7 @@ dynamic_worker "verify" {
         arbitrator = arbitrator.duo_review.default`,
 			wantRounds:  0,
 			wantArbAddr: "arbitrator.duo_review.default",
+			wantMaxArb:  5,
 		},
 		{
 			name: "explicit negotiation rounds are rejected once an arbitrator is bound",
@@ -169,6 +172,8 @@ dynamic_worker "verify" {
 			require.Equal(t, tc.wantRounds, items[0].Config.QC.MaxQCNegotiationRounds)
 			require.NotNil(t, items[0].Config.QC.ArbitratorConfig)
 			require.Equal(t, tc.wantArbAddr, items[0].Config.QC.ArbitratorConfig.Address)
+			require.NotNil(t, items[0].Config.QC.ArbitratorConfig.DuoReview)
+			require.Equal(t, tc.wantMaxArb, items[0].Config.QC.ArbitratorConfig.DuoReview.MaxArbitrations)
 		})
 	}
 }
