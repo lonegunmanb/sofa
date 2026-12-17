@@ -2356,10 +2356,530 @@ func TestAwaitPreToolUseDecisionAppendsAdditionalContextOnDeny(t *testing.T) {
 					},
 				},
 			}
-			out, err := awaitPreToolUseDecision(turn, respCh, "bash", "tc-1")
+			out, err := awaitPreToolUseDecision(turn, respCh, "bash", "tc-1", nil)
 			require.NoError(t, err)
 			assert.Equal(t, "deny", out.PermissionDecision)
 			assert.Equal(t, tc.want, out.PermissionDecisionReason)
 		})
 	}
+}
+
+type capturedToolHooks struct {
+	mu        sync.Mutex
+	preReqs   []*harnessv1.PreToolUseRequest
+	postReqs  []*harnessv1.PostToolUseRequest
+	denyTools map[string]string
+}
+
+func captureToolHookFrames(stream harnessv1.AgentHarness_RunTurnClient, state *capturedToolHooks) func(*harnessv1.PluginTurnFrame) error {
+	return func(frame *harnessv1.PluginTurnFrame) error {
+		switch p := frame.GetPayload().(type) {
+		case *harnessv1.PluginTurnFrame_PreToolUse:
+			state.mu.Lock()
+			state.preReqs = append(state.preReqs, p.PreToolUse)
+			state.mu.Unlock()
+			allow := true
+			reason := ""
+			if state.denyTools != nil {
+				if denyReason, ok := state.denyTools[p.PreToolUse.GetToolName()]; ok {
+					allow = false
+					reason = denyReason
+				}
+			}
+			return stream.Send(&harnessv1.HostTurnFrame{
+				Payload: &harnessv1.HostTurnFrame_PreToolUseDecision{
+					PreToolUseDecision: &harnessv1.PreToolUseDecision{
+						HookCallId: p.PreToolUse.GetHookCallId(),
+						Allow:      allow,
+						DenyReason: reason,
+					},
+				},
+			})
+		case *harnessv1.PluginTurnFrame_PostToolUse:
+			state.mu.Lock()
+			state.postReqs = append(state.postReqs, p.PostToolUse)
+			state.mu.Unlock()
+			return stream.Send(&harnessv1.HostTurnFrame{
+				Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
+					PostToolUseAck: &harnessv1.PostToolUseAck{
+						HookCallId: p.PostToolUse.GetHookCallId(),
+					},
+				},
+			})
+		}
+		return nil
+	}
+}
+
+func (s *capturedToolHooks) snapshot() ([]*harnessv1.PreToolUseRequest, []*harnessv1.PostToolUseRequest) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.preReqs), slices.Clone(s.postReqs)
+}
+
+func TestCopilotServer_ParallelToolCallsKeepRealToolCallID(t *testing.T) {
+	t.Parallel()
+
+	t.Run("mixed bash and powershell complete out of order", func(t *testing.T) {
+		t.Parallel()
+		const sid = "sess-parallel-mixed"
+		bashArgs := map[string]any{"command": "go test ./..."}
+		psArgs := map[string]any{"command": "Get-ChildItem"}
+
+		var (
+			mu       sync.Mutex
+			preOuts  []*sdk.PreToolUseHookOutput
+			postOuts []*sdk.PostToolUseHookOutput
+		)
+		fs := &fakeSDKSession{
+			id: sid,
+			onSend: func(_ context.Context, cfg *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+				emit(sdk.SessionEvent{ID: "start-bash", Data: &sdk.ToolExecutionStartData{ToolCallID: "tc-bash", ToolName: "bash", Arguments: bashArgs}})
+				emit(sdk.SessionEvent{ID: "start-ps", Data: &sdk.ToolExecutionStartData{ToolCallID: "tc-ps", ToolName: "powershell", Arguments: psArgs}})
+				preBash, err := cfg.Hooks.OnPreToolUse(sdk.PreToolUseHookInput{SessionID: sid, ToolName: "bash", ToolArgs: bashArgs}, sdk.HookInvocation{SessionID: sid})
+				if err != nil {
+					return nil, err
+				}
+				prePS, err := cfg.Hooks.OnPreToolUse(sdk.PreToolUseHookInput{SessionID: sid, ToolName: "powershell", ToolArgs: psArgs}, sdk.HookInvocation{SessionID: sid})
+				if err != nil {
+					return nil, err
+				}
+				// Complete powershell first even though bash started and was approved first.
+				postPS, err := cfg.Hooks.OnPostToolUse(sdk.PostToolUseHookInput{SessionID: sid, ToolName: "powershell", ToolArgs: psArgs}, sdk.HookInvocation{SessionID: sid})
+				if err != nil {
+					return nil, err
+				}
+				postBash, err := cfg.Hooks.OnPostToolUse(sdk.PostToolUseHookInput{SessionID: sid, ToolName: "bash", ToolArgs: bashArgs}, sdk.HookInvocation{SessionID: sid})
+				if err != nil {
+					return nil, err
+				}
+				mu.Lock()
+				preOuts = []*sdk.PreToolUseHookOutput{preBash, prePS}
+				postOuts = []*sdk.PostToolUseHookOutput{postPS, postBash}
+				mu.Unlock()
+				emit(sdk.SessionEvent{ID: "idle", Data: &sdk.SessionIdleData{}})
+				return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+			},
+		}
+		client := newCopilotTestClient(t, fs)
+		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
+
+		state := &capturedToolHooks{}
+		stream := startTestTurn(t, client, sid, "turn-1", "work")
+		_, result := collectPluginFrames(t, stream, captureToolHookFrames(stream, state))
+		require.NotNil(t, result)
+		assert.Nil(t, result.GetError())
+
+		preReqs, postReqs := state.snapshot()
+		require.Len(t, preReqs, 2)
+		preByTool := make(map[string]*harnessv1.PreToolUseRequest, len(preReqs))
+		for _, req := range preReqs {
+			preByTool[req.GetToolName()] = req
+		}
+		require.Contains(t, preByTool, "bash")
+		require.Contains(t, preByTool, "powershell")
+		assert.Equal(t, "tc-bash", preByTool["bash"].GetToolCallId())
+		assert.Equal(t, harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, preByTool["bash"].GetToolCategory())
+		assert.Equal(t, "go test ./...", preByTool["bash"].GetCommandPreview())
+		assert.Equal(t, "tc-ps", preByTool["powershell"].GetToolCallId())
+		assert.Equal(t, harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, preByTool["powershell"].GetToolCategory())
+		assert.Equal(t, "Get-ChildItem", preByTool["powershell"].GetCommandPreview())
+
+		require.Len(t, postReqs, 2)
+		assert.Equal(t, "powershell", postReqs[0].GetToolName())
+		assert.Equal(t, "tc-ps", postReqs[0].GetToolCallId())
+		assert.Equal(t, "Get-ChildItem", postReqs[0].GetCommandPreview())
+		assert.True(t, postReqs[0].GetSucceeded())
+		assert.Equal(t, "bash", postReqs[1].GetToolName())
+		assert.Equal(t, "tc-bash", postReqs[1].GetToolCallId())
+		assert.Equal(t, "go test ./...", postReqs[1].GetCommandPreview())
+		assert.True(t, postReqs[1].GetSucceeded())
+
+		mu.Lock()
+		defer mu.Unlock()
+		require.Len(t, preOuts, 2)
+		for _, out := range preOuts {
+			require.NotNil(t, out)
+			assert.Equal(t, "allow", out.PermissionDecision)
+		}
+		require.Len(t, postOuts, 2)
+		for _, out := range postOuts {
+			require.NotNil(t, out)
+		}
+	})
+
+	t.Run("same tool different args complete out of order without stealing", func(t *testing.T) {
+		t.Parallel()
+		const sid = "sess-parallel-same-tool"
+		argsOne := map[string]any{"command": "echo one"}
+		argsTwo := map[string]any{"command": "echo two"}
+		argsThree := map[string]any{"command": "echo three"}
+
+		var fallbackPre *sdk.PreToolUseHookOutput
+		var fallbackPost *sdk.PostToolUseHookOutput
+		fs := &fakeSDKSession{
+			id: sid,
+			onSend: func(_ context.Context, cfg *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+				emit(sdk.SessionEvent{ID: "start-1", Data: &sdk.ToolExecutionStartData{ToolCallID: "tc-one", ToolName: "bash", Arguments: argsOne}})
+				emit(sdk.SessionEvent{ID: "start-2", Data: &sdk.ToolExecutionStartData{ToolCallID: "tc-two", ToolName: "bash", Arguments: argsTwo}})
+				if _, err := cfg.Hooks.OnPreToolUse(sdk.PreToolUseHookInput{SessionID: sid, ToolName: "bash", ToolArgs: argsOne}, sdk.HookInvocation{SessionID: sid}); err != nil {
+					return nil, err
+				}
+				if _, err := cfg.Hooks.OnPreToolUse(sdk.PreToolUseHookInput{SessionID: sid, ToolName: "bash", ToolArgs: argsTwo}, sdk.HookInvocation{SessionID: sid}); err != nil {
+					return nil, err
+				}
+				if _, err := cfg.Hooks.OnPostToolUse(sdk.PostToolUseHookInput{SessionID: sid, ToolName: "bash", ToolArgs: argsTwo}, sdk.HookInvocation{SessionID: sid}); err != nil {
+					return nil, err
+				}
+				if _, err := cfg.Hooks.OnPostToolUse(sdk.PostToolUseHookInput{SessionID: sid, ToolName: "bash", ToolArgs: argsOne}, sdk.HookInvocation{SessionID: sid}); err != nil {
+					return nil, err
+				}
+				// No matching start: must fall back to hook-tc-* and still pair pre/post.
+				var err error
+				fallbackPre, err = cfg.Hooks.OnPreToolUse(sdk.PreToolUseHookInput{SessionID: sid, ToolName: "bash", ToolArgs: argsThree}, sdk.HookInvocation{SessionID: sid})
+				if err != nil {
+					return nil, err
+				}
+				fallbackPost, err = cfg.Hooks.OnPostToolUse(sdk.PostToolUseHookInput{SessionID: sid, ToolName: "bash", ToolArgs: argsThree}, sdk.HookInvocation{SessionID: sid})
+				if err != nil {
+					return nil, err
+				}
+				emit(sdk.SessionEvent{ID: "idle", Data: &sdk.SessionIdleData{}})
+				return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+			},
+		}
+		client := newCopilotTestClient(t, fs)
+		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
+
+		state := &capturedToolHooks{}
+		stream := startTestTurn(t, client, sid, "turn-1", "work")
+		_, result := collectPluginFrames(t, stream, captureToolHookFrames(stream, state))
+		require.NotNil(t, result)
+		assert.Nil(t, result.GetError())
+
+		preReqs, postReqs := state.snapshot()
+		require.Len(t, preReqs, 3)
+		require.Len(t, postReqs, 3)
+		assert.Equal(t, "tc-one", preReqs[0].GetToolCallId())
+		assert.Equal(t, "tc-two", preReqs[1].GetToolCallId())
+		assert.True(t, strings.HasPrefix(preReqs[2].GetToolCallId(), "hook-tc-"))
+
+		assert.Equal(t, "tc-two", postReqs[0].GetToolCallId())
+		assert.Equal(t, "echo two", postReqs[0].GetCommandPreview())
+		assert.Equal(t, "tc-one", postReqs[1].GetToolCallId())
+		assert.Equal(t, "echo one", postReqs[1].GetCommandPreview())
+		assert.Equal(t, preReqs[2].GetToolCallId(), postReqs[2].GetToolCallId())
+		assert.Equal(t, "echo three", postReqs[2].GetCommandPreview())
+		require.NotNil(t, fallbackPre)
+		require.NotNil(t, fallbackPost)
+	})
+}
+
+func TestCopilotServer_PostToolUseExitCodeTelemetry(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name            string
+		sessionID       string
+		toolResult      any
+		wantSucceeded   bool
+		wantHasExitCode bool
+		wantExitCode    int32
+	}{
+		{
+			name:      "contents exitCode nonzero",
+			sessionID: "sess-exit-contents",
+			toolResult: map[string]any{
+				"contents": []any{
+					map[string]any{"type": "text", "text": "fail", "exitCode": float64(1)},
+				},
+			},
+			wantSucceeded:   false,
+			wantHasExitCode: true,
+			wantExitCode:    1,
+		},
+		{
+			name:      "tool telemetry metrics exit_code zero",
+			sessionID: "sess-exit-telemetry",
+			toolResult: map[string]any{
+				"toolTelemetry": map[string]any{
+					"metrics": map[string]any{"exit_code": float64(0)},
+				},
+			},
+			wantSucceeded:   true,
+			wantHasExitCode: true,
+			wantExitCode:    0,
+		},
+		{
+			name:            "absent exit code keeps succeeded",
+			sessionID:       "sess-exit-absent",
+			toolResult:      map[string]any{"contents": []any{map[string]any{"type": "text", "text": "ok"}}},
+			wantSucceeded:   true,
+			wantHasExitCode: false,
+			wantExitCode:    0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			args := map[string]any{"command": "go test ./..."}
+			fs := &fakeSDKSession{
+				id: tc.sessionID,
+				onSend: func(_ context.Context, cfg *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+					emit(sdk.SessionEvent{ID: "start", Data: &sdk.ToolExecutionStartData{ToolCallID: "tc-exit", ToolName: "bash", Arguments: args}})
+					if _, err := cfg.Hooks.OnPreToolUse(sdk.PreToolUseHookInput{SessionID: tc.sessionID, ToolName: "bash", ToolArgs: args}, sdk.HookInvocation{SessionID: tc.sessionID}); err != nil {
+						return nil, err
+					}
+					if _, err := cfg.Hooks.OnPostToolUse(sdk.PostToolUseHookInput{SessionID: tc.sessionID, ToolName: "bash", ToolArgs: args, ToolResult: tc.toolResult}, sdk.HookInvocation{SessionID: tc.sessionID}); err != nil {
+						return nil, err
+					}
+					emit(sdk.SessionEvent{ID: "idle", Data: &sdk.SessionIdleData{}})
+					return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+				},
+			}
+			client := newCopilotTestClient(t, fs)
+			openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: tc.sessionID, Model: "gpt-5"})
+
+			state := &capturedToolHooks{}
+			stream := startTestTurn(t, client, tc.sessionID, "turn-1", "work")
+			_, result := collectPluginFrames(t, stream, captureToolHookFrames(stream, state))
+			require.NotNil(t, result)
+			assert.Nil(t, result.GetError())
+
+			_, postReqs := state.snapshot()
+			require.Len(t, postReqs, 1)
+			assert.Equal(t, tc.wantSucceeded, postReqs[0].GetSucceeded())
+			assert.Equal(t, tc.wantHasExitCode, postReqs[0].GetHasExitCode())
+			assert.Equal(t, tc.wantExitCode, postReqs[0].GetExitCode())
+			assert.Equal(t, "go test ./...", postReqs[0].GetCommandPreview())
+			assert.Equal(t, "tc-exit", postReqs[0].GetToolCallId())
+		})
+	}
+}
+
+func TestClassifyCopilotToolIssue93Extensions(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		toolName    string
+		argsJSON    string
+		wantCat     harnessv1.ToolCategory
+		wantPreview string
+	}{
+		{name: "insert is write", toolName: "insert", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_WRITE},
+		{name: "str_replace is write", toolName: "str_replace", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_WRITE},
+		{name: "str_replace_editor view is read", toolName: "str_replace_editor", argsJSON: `{"command":"view","path":"a.go"}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "str_replace_editor replace is write", toolName: "str_replace_editor", argsJSON: `{"command":"str_replace"}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_WRITE},
+		{name: "str_replace_editor missing command is write", toolName: "str_replace_editor", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_WRITE},
+		{name: "view_image is read", toolName: "view_image", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "view_file_chunked is read", toolName: "view_file_chunked", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "web_fetch is read", toolName: "web_fetch", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "fetch is read", toolName: "fetch", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "web_search is read", toolName: "web_search", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "read_agent is read", toolName: "read_agent", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "list_agents is read", toolName: "list_agents", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "list_bash is read", toolName: "list_bash", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "list_powershell is read", toolName: "list_powershell", argsJSON: `{}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_READ},
+		{name: "local_shell is exec", toolName: "local_shell", argsJSON: `{"command":"ls"}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "ls"},
+		{name: "local_shell bash -lc array extracts script", toolName: "local_shell", argsJSON: `{"command":["/bin/bash","-lc","go test ./..."]}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "go test ./..."},
+		{name: "bash sh -c array extracts script", toolName: "bash", argsJSON: `{"command":["sh","-c","echo hi"]}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "echo hi"},
+		{name: "bash plain string array joins", toolName: "bash", argsJSON: `{"command":["echo","hi"]}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "echo hi"},
+		{name: "action command string", toolName: "local_shell", argsJSON: `{"action":{"command":"Get-ChildItem"}}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "Get-ChildItem"},
+		{name: "action command shell array", toolName: "local_shell", argsJSON: `{"action":{"command":["/bin/bash","-lc","make test"]}}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "make test"},
+		{name: "multiline script stays verbatim", toolName: "bash", argsJSON: `{"command":["/bin/bash","-lc","line1\nline2"]}`, wantCat: harnessv1.ToolCategory_TOOL_CATEGORY_EXEC, wantPreview: "line1\nline2"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			category, preview := classifyCopilotTool(tc.toolName, []byte(tc.argsJSON))
+			assert.Equal(t, tc.wantCat, category)
+			assert.Equal(t, tc.wantPreview, preview)
+		})
+	}
+
+	assert.Equal(t, "echo top", extractCommandPreview([]byte(`["/bin/bash","-lc","echo top"]`)))
+	assert.Equal(t, "echo top", extractCommandPreview([]byte(`["echo","top"]`)))
+}
+
+func TestCopilotServer_SubagentReadOnlyHookIsolation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("read-only hooks and completion fallback are suppressed without stealing parent", func(t *testing.T) {
+		t.Parallel()
+		const (
+			sid    = "sess-sub-parent"
+			subSID = "sess-sub-child"
+		)
+		agentID := "sub-agent-1"
+		parentViewArgs := map[string]any{"path": "parent.go"}
+		subViewArgs := map[string]any{"path": "sub.go"}
+		mainBashArgs := map[string]any{"command": "echo main"}
+
+		var (
+			subPre     *sdk.PreToolUseHookOutput
+			subPost    *sdk.PostToolUseHookOutput
+			parentPre  *sdk.PreToolUseHookOutput
+			parentPost *sdk.PostToolUseHookOutput
+		)
+		fs := &fakeSDKSession{
+			id: sid,
+			onSend: func(_ context.Context, cfg *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+				emit(sdk.SessionEvent{ID: "start-parent-view", Data: &sdk.ToolExecutionStartData{ToolCallID: "tc-parent-view", ToolName: "view", Arguments: parentViewArgs}})
+				var err error
+				parentPre, err = cfg.Hooks.OnPreToolUse(sdk.PreToolUseHookInput{SessionID: sid, ToolName: "view", ToolArgs: parentViewArgs}, sdk.HookInvocation{SessionID: sid})
+				if err != nil {
+					return nil, err
+				}
+				subPre, err = cfg.Hooks.OnPreToolUse(sdk.PreToolUseHookInput{SessionID: subSID, ToolName: "view", ToolArgs: subViewArgs}, sdk.HookInvocation{SessionID: subSID})
+				if err != nil {
+					return nil, err
+				}
+				emit(sdk.SessionEvent{ID: "start-sub-view", AgentID: &agentID, Data: &sdk.ToolExecutionStartData{ToolCallID: "tc-sub-view", ToolName: "view", Arguments: subViewArgs}})
+				subPost, err = cfg.Hooks.OnPostToolUse(sdk.PostToolUseHookInput{SessionID: subSID, ToolName: "view", ToolArgs: subViewArgs}, sdk.HookInvocation{SessionID: subSID})
+				if err != nil {
+					return nil, err
+				}
+				emit(sdk.SessionEvent{ID: "complete-sub-view", AgentID: &agentID, Data: &sdk.ToolExecutionCompleteData{ToolCallID: "tc-sub-view", Success: true}})
+				emit(sdk.SessionEvent{ID: "start-sub-edit", AgentID: &agentID, Data: &sdk.ToolExecutionStartData{ToolCallID: "tc-sub-edit", ToolName: "edit", Arguments: map[string]any{"path": "sub.go"}}})
+				emit(sdk.SessionEvent{ID: "complete-sub-edit", AgentID: &agentID, Data: &sdk.ToolExecutionCompleteData{ToolCallID: "tc-sub-edit", Success: true}})
+				emit(sdk.SessionEvent{ID: "start-main-bash", Data: &sdk.ToolExecutionStartData{ToolCallID: "tc-main-bash", ToolName: "bash", Arguments: mainBashArgs}})
+				emit(sdk.SessionEvent{ID: "complete-main-bash", Data: &sdk.ToolExecutionCompleteData{ToolCallID: "tc-main-bash", Success: true}})
+				parentPost, err = cfg.Hooks.OnPostToolUse(sdk.PostToolUseHookInput{SessionID: sid, ToolName: "view", ToolArgs: parentViewArgs}, sdk.HookInvocation{SessionID: sid})
+				if err != nil {
+					return nil, err
+				}
+				emit(sdk.SessionEvent{ID: "idle", Data: &sdk.SessionIdleData{}})
+				return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+			},
+		}
+		client := newCopilotTestClient(t, fs)
+		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
+
+		state := &capturedToolHooks{}
+		stream := startTestTurn(t, client, sid, "turn-1", "work")
+		frames, result := collectPluginFrames(t, stream, captureToolHookFrames(stream, state))
+		require.NotNil(t, result)
+		assert.Nil(t, result.GetError())
+
+		preReqs, postReqs := state.snapshot()
+		require.Len(t, preReqs, 1, "sub-agent read-only PreToolUse must not be forwarded")
+		assert.Equal(t, "view", preReqs[0].GetToolName())
+		assert.Equal(t, "tc-parent-view", preReqs[0].GetToolCallId())
+		require.Len(t, postReqs, 1, "sub-agent read-only PostToolUse must not be forwarded")
+		assert.Equal(t, "view", postReqs[0].GetToolName())
+		assert.Equal(t, "tc-parent-view", postReqs[0].GetToolCallId())
+
+		completeEvents := sessionEventsByKind(frames, harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE)
+		completeIDs := make([]string, 0, len(completeEvents))
+		for _, ev := range completeEvents {
+			completeIDs = append(completeIDs, ev.GetToolCallId())
+		}
+		assert.NotContains(t, completeIDs, "tc-sub-view", "skipped sub-agent read completion must not emit fallback event")
+		assert.Contains(t, completeIDs, "tc-sub-edit", "sub-agent write completion remains observable")
+		assert.Contains(t, completeIDs, "tc-main-bash", "main-agent completion remains observable")
+
+		require.NotNil(t, parentPre)
+		assert.Equal(t, "allow", parentPre.PermissionDecision)
+		require.NotNil(t, parentPost)
+		require.NotNil(t, subPre)
+		assert.Equal(t, "allow", subPre.PermissionDecision)
+		require.NotNil(t, subPost)
+		assert.Empty(t, subPost.AdditionalContext)
+	})
+
+	t.Run("sub-agent write and exec hooks remain enforced", func(t *testing.T) {
+		t.Parallel()
+		const (
+			sid    = "sess-sub-enforce"
+			subSID = "sess-sub-child-enforce"
+		)
+		bashArgs := map[string]any{"command": "echo hi"}
+		var (
+			preEdit *sdk.PreToolUseHookOutput
+			preBash *sdk.PreToolUseHookOutput
+		)
+		fs := &fakeSDKSession{
+			id: sid,
+			onSend: func(_ context.Context, cfg *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+				var err error
+				preEdit, err = cfg.Hooks.OnPreToolUse(sdk.PreToolUseHookInput{SessionID: subSID, ToolName: "edit", ToolArgs: map[string]any{"path": "a.go"}}, sdk.HookInvocation{SessionID: subSID})
+				if err != nil {
+					return nil, err
+				}
+				preBash, err = cfg.Hooks.OnPreToolUse(sdk.PreToolUseHookInput{SessionID: subSID, ToolName: "bash", ToolArgs: bashArgs}, sdk.HookInvocation{SessionID: subSID})
+				if err != nil {
+					return nil, err
+				}
+				if _, err := cfg.Hooks.OnPostToolUse(sdk.PostToolUseHookInput{SessionID: subSID, ToolName: "bash", ToolArgs: bashArgs}, sdk.HookInvocation{SessionID: subSID}); err != nil {
+					return nil, err
+				}
+				emit(sdk.SessionEvent{ID: "idle", Data: &sdk.SessionIdleData{}})
+				return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+			},
+		}
+		client := newCopilotTestClient(t, fs)
+		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
+
+		state := &capturedToolHooks{denyTools: map[string]string{"edit": "write blocked for sub-agent"}}
+		stream := startTestTurn(t, client, sid, "turn-1", "work")
+		_, result := collectPluginFrames(t, stream, captureToolHookFrames(stream, state))
+		require.NotNil(t, result)
+		assert.Nil(t, result.GetError())
+
+		preReqs, postReqs := state.snapshot()
+		require.Len(t, preReqs, 2)
+		require.Len(t, postReqs, 1)
+		assert.Equal(t, "bash", postReqs[0].GetToolName())
+		assert.Equal(t, "echo hi", postReqs[0].GetCommandPreview())
+
+		require.NotNil(t, preEdit)
+		assert.Equal(t, "deny", preEdit.PermissionDecision)
+		assert.Contains(t, preEdit.PermissionDecisionReason, "write blocked for sub-agent")
+		require.NotNil(t, preBash)
+		assert.Equal(t, "allow", preBash.PermissionDecision)
+	})
+
+	t.Run("sub-agent read start does not pollute parent claim", func(t *testing.T) {
+		t.Parallel()
+		const (
+			sid    = "sess-sub-start"
+			subSID = "sess-sub-child-start"
+		)
+		agentID := "sub-agent-start"
+		args := map[string]any{"path": "sub.go"}
+		fs := &fakeSDKSession{
+			id: sid,
+			onSend: func(_ context.Context, cfg *sdk.SessionConfig, emit func(sdk.SessionEvent), _ sdk.MessageOptions) (*sdk.SessionEvent, error) {
+				emit(sdk.SessionEvent{ID: "start-sub", AgentID: &agentID, Data: &sdk.ToolExecutionStartData{ToolCallID: "tc-sub-view", ToolName: "view", Arguments: args}})
+				emit(sdk.SessionEvent{ID: "start-parent", Data: &sdk.ToolExecutionStartData{ToolCallID: "tc-parent-view", ToolName: "view", Arguments: args}})
+				if _, err := cfg.Hooks.OnPreToolUse(sdk.PreToolUseHookInput{SessionID: subSID, ToolName: "view", ToolArgs: args}, sdk.HookInvocation{SessionID: subSID}); err != nil {
+					return nil, err
+				}
+				if _, err := cfg.Hooks.OnPreToolUse(sdk.PreToolUseHookInput{SessionID: sid, ToolName: "view", ToolArgs: args}, sdk.HookInvocation{SessionID: sid}); err != nil {
+					return nil, err
+				}
+				if _, err := cfg.Hooks.OnPostToolUse(sdk.PostToolUseHookInput{SessionID: sid, ToolName: "view", ToolArgs: args}, sdk.HookInvocation{SessionID: sid}); err != nil {
+					return nil, err
+				}
+				emit(sdk.SessionEvent{ID: "idle", Data: &sdk.SessionIdleData{}})
+				return &sdk.SessionEvent{ID: "final", Data: &sdk.AssistantMessageData{MessageID: "m-1", Content: "done"}}, nil
+			},
+		}
+		client := newCopilotTestClient(t, fs)
+		openCopilotTestSession(t, client, &harnessv1.OpenSessionRequest{SessionId: sid, Model: "gpt-5"})
+
+		state := &capturedToolHooks{}
+		stream := startTestTurn(t, client, sid, "turn-1", "work")
+		_, result := collectPluginFrames(t, stream, captureToolHookFrames(stream, state))
+		require.NotNil(t, result)
+		assert.Nil(t, result.GetError())
+
+		preReqs, postReqs := state.snapshot()
+		require.Len(t, preReqs, 1)
+		require.Len(t, postReqs, 1)
+		assert.Equal(t, "tc-parent-view", preReqs[0].GetToolCallId())
+		assert.Equal(t, "tc-parent-view", postReqs[0].GetToolCallId())
+	})
 }

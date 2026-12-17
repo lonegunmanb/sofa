@@ -17,6 +17,7 @@ type inFlightReadRecord struct {
 	category         runtime.ToolCategory
 	argsJSON         []byte
 	recordFactRead   bool
+	exemptScratchpad bool
 }
 
 const eventFallbackHookPrefix = "event-"
@@ -42,13 +43,14 @@ type sampledWorkspaceSnapshot struct {
 // pendingPostCompletion correlates an event-first settlement with the
 // definitive PostToolUse report for the same non-host tool call.
 type pendingPostCompletion struct {
-	keys          []string
-	advisory      string
-	stallAdvisory string
-	verifier      *provisionalVerifierRefill
-	factRead      *pendingFactRead
-	actionID      uint64
-	seq           uint64
+	keys           []string
+	advisory       string
+	stallAdvisory  string
+	commandPreview string
+	verifier       *provisionalVerifierRefill
+	factRead       *pendingFactRead
+	actionID       uint64
+	seq            uint64
 }
 
 // pendingFactRead retains admission metadata from an event-fallback completion until the
@@ -142,9 +144,9 @@ func workspaceSnapshotMutated(prevDigest, nextDigest string, prevChanged, nextCh
 func (g *GateController) preToolReadGuardLocked(
 	input runtime.PreToolUseInput,
 	additionalCtx string,
-) *runtime.PreToolUseOutput {
+) (bool, *runtime.PreToolUseOutput) {
 	if isExemptProtocolTool(input.ToolName) {
-		return nil
+		return false, nil
 	}
 	readKey, isPureRead := BuildCanonicalReadKey(
 		input.Category,
@@ -154,19 +156,21 @@ func (g *GateController) preToolReadGuardLocked(
 	)
 	if isPureRead && g.readDedup != nil {
 		if allow, reason := g.readDedup.CheckBefore(readKey); !allow {
-			return g.preToolReadDenyLocked(reason, additionalCtx)
+			return false, g.preToolReadDenyLocked(reason, additionalCtx)
 		}
 	}
 	if g.readBucket != nil {
-		if allow, reason, _ := g.readBucket.Admit(
+		allow, reason, _, exempt := g.readBucket.AdmitWithScratchpad(
 			input.Category,
 			input.ToolName,
 			input.CommandPreview,
-		); !allow {
-			return g.preToolReadDenyLocked(reason, additionalCtx)
+		)
+		if !allow {
+			return false, g.preToolReadDenyLocked(reason, additionalCtx)
 		}
+		return exempt, nil
 	}
-	return nil
+	return false, nil
 }
 
 func (g *GateController) preToolReadDenyLocked(reason, additionalCtx string) *runtime.PreToolUseOutput {
@@ -182,7 +186,7 @@ func (g *GateController) preToolNegotiationDenial() runtime.PreToolUseOutput {
 	return g.denyPreToolUse(NegotiationToolLockDenialReason, "")
 }
 
-func (g *GateController) rememberReadMetaLocked(input runtime.PreToolUseInput) {
+func (g *GateController) rememberReadMetaLocked(input runtime.PreToolUseInput, exemptScratchpad bool) {
 	readKey, _ := BuildCanonicalReadKey(
 		input.Category,
 		input.ToolName,
@@ -196,6 +200,7 @@ func (g *GateController) rememberReadMetaLocked(input runtime.PreToolUseInput) {
 		category:         input.Category,
 		argsJSON:         append([]byte(nil), input.ArgumentsJSON...),
 		recordFactRead:   !isExemptProtocolTool(input.ToolName) && isFactReadCandidate(input),
+		exemptScratchpad: exemptScratchpad,
 	}
 	key := correlationKey(input.ToolCallID)
 	if key == "" {
@@ -280,13 +285,22 @@ func (g *GateController) PostToolUseContext(
 		if supportsContext {
 			entryAdvisory = advisory
 		}
-		g.rememberPendingPostCompletionLocked(release.keys, entryAdvisory, stallAdvisory, refill, factRead, actionID)
+		commandPreview := release.meta.commandPreview
+		if commandPreview == "" {
+			commandPreview = input.CommandPreview
+		}
+		g.rememberPendingPostCompletionLocked(
+			release.keys, entryAdvisory, stallAdvisory, commandPreview, refill, factRead, actionID,
+		)
 	}
 	if advisory != "" && !supportsContext {
 		g.queuePendingAdvisoryLocked(advisory)
 	}
 	g.settlingNonHost--
-	handoffPreempt := g.finishHandoffAfterToolLocked(false)
+	handoffPreempt := false
+	if !release.meta.exemptScratchpad {
+		handoffPreempt = g.finishHandoffAfterToolLocked(false)
+	}
 	if handoffPreempt {
 		g.signalPreempt(TurnPreemptContextHandoff)
 	}
@@ -326,12 +340,20 @@ func (g *GateController) reconcilePostCompletionLocked(
 	if entry.actionID != 0 && g.factLedger != nil {
 		g.factLedger.reconcileTrackedAction(entry.actionID, input.Succeeded, input.HasExitCode, input.ExitCode)
 	}
-	reconciled := entry.verifier != nil && !input.Succeeded && g.readBucket != nil
+	qualifies := verifierQualifiesForRefill(input.Succeeded, input.HasExitCode, input.ExitCode)
+	reconciled := entry.verifier != nil && !qualifies && g.readBucket != nil
 	reconcileAdvisory := ""
 	updatedStall := ""
 	if reconciled {
 		reconcileAdvisory = g.readBucket.reconcileFailedVerifierLocked(entry.verifier)
 		updatedStall = g.postCommitStallAdvisoryLocked()
+	}
+	if entry.verifier == nil && qualifies && g.readBucket != nil {
+		preview := entry.commandPreview
+		if preview == "" {
+			preview = input.CommandPreview
+		}
+		g.readBucket.awardVerifierRefill(input.Succeeded, input.HasExitCode, input.ExitCode, preview)
 	}
 	if !g.supportsPostToolContext {
 		if reconciled {
@@ -354,13 +376,17 @@ func (g *GateController) rememberPendingPostCompletionLocked(
 	keys []string,
 	advisory string,
 	stallAdvisory string,
+	commandPreview string,
 	refill *provisionalVerifierRefill,
 	factRead *pendingFactRead,
 	actionID uint64,
 ) {
 	advisory = strings.TrimSpace(advisory)
 	stallAdvisory = strings.TrimSpace(stallAdvisory)
-	if len(keys) == 0 || (advisory == "" && refill == nil && factRead == nil && actionID == 0) {
+	commandPreview = strings.TrimSpace(commandPreview)
+	verifierPending := ClassifyShellCommand(commandPreview) == ShellCommandVerifier
+	if len(keys) == 0 ||
+		(advisory == "" && refill == nil && factRead == nil && actionID == 0 && !verifierPending) {
 		return
 	}
 	if g.pendingPostCompletions == nil {
@@ -368,13 +394,14 @@ func (g *GateController) rememberPendingPostCompletionLocked(
 	}
 	g.nextPostCompletionSeq++
 	entry := &pendingPostCompletion{
-		keys:          append([]string(nil), keys...),
-		advisory:      advisory,
-		stallAdvisory: stallAdvisory,
-		verifier:      refill,
-		factRead:      factRead,
-		actionID:      actionID,
-		seq:           g.nextPostCompletionSeq,
+		keys:           append([]string(nil), keys...),
+		advisory:       advisory,
+		stallAdvisory:  stallAdvisory,
+		commandPreview: commandPreview,
+		verifier:       refill,
+		factRead:       factRead,
+		actionID:       actionID,
+		seq:            g.nextPostCompletionSeq,
 	}
 	for _, key := range entry.keys {
 		if key != "" {
@@ -477,7 +504,7 @@ func (g *GateController) settleNonHostReadBudgetLocked(
 	}
 	var parts []string
 	var refill *provisionalVerifierRefill
-	if g.readBucket != nil {
+	if g.readBucket != nil && !meta.exemptScratchpad {
 		commandPreview := meta.commandPreview
 		if commandPreview == "" {
 			commandPreview = input.CommandPreview
@@ -486,13 +513,17 @@ func (g *GateController) settleNonHostReadBudgetLocked(
 		if provisional {
 			bucketAdvisory, refill = g.readBucket.settleTracked(
 				input.Succeeded,
+				input.HasExitCode,
+				input.ExitCode,
 				digest,
 				commandPreview,
 				isProtocol,
 			)
 		} else {
-			bucketAdvisory, _ = g.readBucket.Settle(
+			bucketAdvisory, _ = g.readBucket.SettleWithExitCode(
 				input.Succeeded,
+				input.HasExitCode,
+				input.ExitCode,
 				digest,
 				commandPreview,
 				isProtocol,
@@ -506,7 +537,7 @@ func (g *GateController) settleNonHostReadBudgetLocked(
 	factRead := g.settleFactReadLocked(input, meta, provisional)
 	actionID := g.recordFactActionLocked(input, meta, provisional)
 	stallAdvisory := ""
-	if !isProtocol {
+	if !isProtocol && !meta.exemptScratchpad {
 		stallAdvisory = g.postCommitStallAdvisoryLocked()
 		parts = appendAdvisory(parts, stallAdvisory)
 	}
@@ -599,6 +630,8 @@ func (g *GateController) recordFactActionLocked(
 
 func (b *CappedReadOnlyBucket) settleTracked(
 	succeeded bool,
+	hasExitCode bool,
+	exitCode int32,
 	newDigest, commandPreview string,
 	isProtocol bool,
 ) (string, *provisionalVerifierRefill) {
@@ -611,7 +644,9 @@ func (b *CappedReadOnlyBucket) settleTracked(
 	if b.applyDigestMutationLocked(newDigest) {
 		return "", nil
 	}
-	if refill := b.recordProvisionalVerifierRefillLocked(succeeded, commandPreview); refill != nil {
+	if refill := b.recordProvisionalVerifierRefillLocked(
+		succeeded, hasExitCode, exitCode, commandPreview,
+	); refill != nil {
 		return "", refill
 	}
 	advisory, _ := b.settleNoProgressLocked()
@@ -620,9 +655,13 @@ func (b *CappedReadOnlyBucket) settleTracked(
 
 func (b *CappedReadOnlyBucket) recordProvisionalVerifierRefillLocked(
 	succeeded bool,
+	hasExitCode bool,
+	exitCode int32,
 	commandPreview string,
 ) *provisionalVerifierRefill {
-	if !succeeded || b.currentDigest == "" || b.verifierUsedAtDigest == b.currentDigest {
+	if !verifierQualifiesForRefill(succeeded, hasExitCode, exitCode) ||
+		b.currentDigest == "" ||
+		b.verifierUsedAtDigest == b.currentDigest {
 		return nil
 	}
 	if ClassifyShellCommand(commandPreview) != ShellCommandVerifier {
@@ -634,7 +673,7 @@ func (b *CappedReadOnlyBucket) recordProvisionalVerifierRefillLocked(
 		probationBefore:    b.probationUsed,
 		verifierUsedBefore: b.verifierUsedAtDigest,
 	}
-	if !b.applyFreshVerifierRefillLocked(succeeded, commandPreview) {
+	if !b.applyFreshVerifierRefillLocked(succeeded, hasExitCode, exitCode, commandPreview) {
 		return nil
 	}
 	refill.tokensAdded = b.tokens - beforeTokens
@@ -871,7 +910,7 @@ func (g *GateController) attachPendingAdvisoryOnDenyLocked(reason string) string
 }
 
 func (g *GateController) consumePendingForAllowLocked(additionalCtx string) string {
-	if !g.denyFeedbackMode.EffectiveInline() {
+	if !g.supportsPostToolContext || !g.denyFeedbackMode.EffectiveInline() {
 		return additionalCtx
 	}
 	return appendContext(additionalCtx, g.consumePendingAdvisoryLocked())

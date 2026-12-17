@@ -1284,6 +1284,7 @@ func (g *GateController) PreToolUse(
 		if !out.Allow && err == nil {
 			out.DenyReason = g.attachPendingAdvisoryOnDenyLocked(out.DenyReason)
 			preempt = g.recordBlindDenyLocked(out.DenyReason)
+			out.DenyReason = foldDenyAdditionalContext(out.DenyReason, out.AdditionalContext)
 		}
 		g.mu.Unlock()
 		if preempt != TurnPreemptNone {
@@ -1311,7 +1312,8 @@ func (g *GateController) PreToolUse(
 	if output != nil {
 		return *output, nil
 	}
-	if denyOut := g.preToolReadGuardLocked(input, additionalCtx); denyOut != nil {
+	exemptScratchpad, denyOut := g.preToolReadGuardLocked(input, additionalCtx)
+	if denyOut != nil {
 		if quotaReserved {
 			g.quota.Rollback(input.ToolName)
 		}
@@ -1320,9 +1322,17 @@ func (g *GateController) PreToolUse(
 	if handoffGrace && g.governor != nil {
 		g.governor.ConsumeHandoffGrace()
 	}
-	g.recordAllowedPreToolLocked(input, quotaReserved)
+	g.recordAllowedPreToolLocked(input, quotaReserved, exemptScratchpad)
 	additionalCtx = g.consumePendingForAllowLocked(additionalCtx)
 	return runtime.PreToolUseOutput{Allow: true, AdditionalContext: additionalCtx}, nil
+}
+
+func foldDenyAdditionalContext(reason, additionalCtx string) string {
+	additionalCtx = strings.TrimSpace(additionalCtx)
+	if additionalCtx == "" || strings.Contains(reason, additionalCtx) {
+		return reason
+	}
+	return appendContext(reason, additionalCtx)
 }
 
 func (g *GateController) preToolInterjectionFailure(err error) runtime.PreToolUseOutput {
@@ -1380,6 +1390,9 @@ func (g *GateController) preToolHandoffGateLocked(
 	additionalCtx string,
 ) (*runtime.PreToolUseOutput, string, bool) {
 	if !g.handoffDrainingLocked() || isExemptProtocolTool(input.ToolName) {
+		return nil, additionalCtx, false
+	}
+	if g.scratchpadExemptAvailableLocked(input.ToolName) {
 		return nil, additionalCtx, false
 	}
 	if g.governor == nil {
@@ -1479,7 +1492,17 @@ func (g *GateController) preToolHumanGateLocked(
 	input runtime.PreToolUseInput,
 	additionalCtx string,
 ) *runtime.PreToolUseOutput {
-	if !g.mustPauseForHuman || isReadOnlyBuiltInTool(input.ToolName) {
+	if !g.mustPauseForHuman {
+		return nil
+	}
+	if input.Category == runtime.ToolCategoryRead {
+		return nil
+	}
+	if input.Category == runtime.ToolCategoryUnspecified &&
+		isReadOnlyBuiltInTool(input.ToolName) {
+		return nil
+	}
+	if g.scratchpadExemptAvailableLocked(input.ToolName) {
 		return nil
 	}
 	return &runtime.PreToolUseOutput{
@@ -1507,7 +1530,7 @@ func (g *GateController) reservePreToolQuotaLocked(
 	return nil, reserved
 }
 
-func (g *GateController) recordAllowedPreToolLocked(input runtime.PreToolUseInput, quotaReserved bool) {
+func (g *GateController) recordAllowedPreToolLocked(input runtime.PreToolUseInput, quotaReserved, exemptScratchpad bool) {
 	key := correlationKey(input.ToolCallID)
 	if key != "" {
 		g.inFlightNonHost[key] = nonHostReservation{
@@ -1517,10 +1540,14 @@ func (g *GateController) recordAllowedPreToolLocked(input runtime.PreToolUseInpu
 	} else {
 		g.anonByTool[input.ToolName]++
 	}
-	g.rememberReadMetaLocked(input)
+	g.rememberReadMetaLocked(input, exemptScratchpad)
 	g.syncToolsIdleLocked()
 	g.lastActivityUnixNano = g.now().UnixNano()
 	g.recordBusinessToolCallLocked()
+}
+
+func (g *GateController) scratchpadExemptAvailableLocked(toolName string) bool {
+	return g.readBucket != nil && g.readBucket.scratchpadExemptAvailable(toolName)
 }
 
 func isFactReadCandidate(input runtime.PreToolUseInput) bool {
@@ -1551,7 +1578,9 @@ func (g *GateController) PostToolUse(_ context.Context, input runtime.PostToolUs
 		if !isEventFallbackPostInput(input) {
 			g.recordCompletedFactReadLocked(input, release.meta)
 		}
-		handoffPreempt = g.finishHandoffAfterToolLocked(false)
+		if !release.meta.exemptScratchpad {
+			handoffPreempt = g.finishHandoffAfterToolLocked(false)
+		}
 	}
 	g.mu.Unlock()
 	if handoffPreempt {
@@ -1586,6 +1615,9 @@ func (g *GateController) releaseNonHostCompletionLocked(input runtime.PostToolUs
 	}
 	if _, settled := g.settledReadCalls[key]; settled {
 		return completionRelease{keys: []string{key}}
+	}
+	if isEventFallbackPostInput(input) {
+		return completionRelease{}
 	}
 	aliasKey, res, ok := g.uniqueReservationForToolLocked(input.ToolName)
 	if !ok {
@@ -1695,7 +1727,8 @@ func (g *GateController) uniqueReservationForToolLocked(toolName string) (string
 // tool so a mismatched terminal id can still be matched to its reservation.
 func gateToolFamily(name string) string {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "bash", "shell", "exec_command", "unified_exec", "local_shell", "local_shell_call", "locallshellcall":
+	case "bash", "shell", "powershell", "pwsh", "sh", "cmd",
+		"exec_command", "unified_exec", "local_shell", "local_shell_call", "locallshellcall":
 		return "shell"
 	case "apply_patch", "applypatch", "filechange", "file_change", "patch":
 		return "apply_patch"
@@ -2127,7 +2160,10 @@ func isReadOnlyBuiltInTool(toolName string) bool {
 	// Read/Grep/Glob/LS/NotebookRead, Copilot reports lowercase names), so normalize
 	// before matching to avoid locking read-only tools behind Gate 1.
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "view", "read", "read_file", "notebookread", "grep", "grep_search", "glob", "glob_files", "list_dir", "find_by_name", "ls", "search":
+	case "view", "view_image", "view_file", "view_file_chunked", "view_file_outline",
+		"view_code_item", "view_content_chunk", "read", "read_file", "notebookread", "read_notebook",
+		"grep", "grep_search", "glob", "glob_files", "list_dir", "list_directory",
+		"search", "search_directory", "find_file", "find_by_name", "ls", "skill_lookup":
 		return true
 	default:
 		return false

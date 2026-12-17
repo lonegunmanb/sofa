@@ -166,7 +166,7 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
             supports_skills=True,
             supports_session_fork=False,
             deny_feedback_mode=deny_feedback_mode,
-            supports_post_tool_context=isolated,
+            supports_post_tool_context=False,
         )
 
     async def OpenSession(

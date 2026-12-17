@@ -20,6 +20,8 @@ from typing import Any
 from sofa.harness.v1 import harness_pb2
 
 from sofa_harness_agy.backend import (
+    _AGY_EXEC_TOOL_NAMES,
+    _AGY_WRITE_TOOL_NAMES,
     AgentSession,
     SessionOpenParams,
     TurnCallbacks,
@@ -29,21 +31,67 @@ from sofa_harness_agy.backend import (
     _now_unix_nano,
     _prepare_skills,
     classify_agy_tool,
+    strip_agy_tool_prefix,
 )
 
 _MUTATING_TOOL_NAMES = frozenset(
-    {
-        "write_file",
-        "edit_file",
-        "create_file",
-        "delete_file",
-        "run_command",
-        "bash",
-        "sh",
-        "generate_image",
-    }
+    _AGY_WRITE_TOOL_NAMES | _AGY_EXEC_TOOL_NAMES | {"generate_image"}
 )
 _MUTATING_TOOL_KINDS = frozenset({"edit", "delete", "move", "execute"})
+_OBSERVER_SOURCES = frozenset({"hook", "acp_perm", "acp_update"})
+_PATH_ARG_KEYS = frozenset(
+    {
+        "path",
+        "paths",
+        "file",
+        "files",
+        "filepath",
+        "filepaths",
+        "abspath",
+        "absolutepath",
+        "targetfile",
+        "targetfiles",
+        "directory",
+        "directories",
+        "directorypath",
+        "directorypaths",
+        "searchpath",
+        "searchpaths",
+        "source",
+        "destination",
+        "oldpath",
+        "newpath",
+        "frompath",
+        "topath",
+        "uri",
+        "url",
+        "urls",
+    }
+)
+
+
+def _normalize_path_uri(value: str) -> str:
+    if value.startswith("file://localhost/"):
+        return value[len("file://localhost") :]
+    if value.startswith("file://"):
+        rest = value[len("file://") :]
+        return rest if rest.startswith("/") else f"/{rest}"
+    return value
+
+
+def _normalize_signature_input(key: str, value: Any) -> Any:
+    normalized_key = str(key).replace("_", "").replace("-", "").lower()
+    if isinstance(value, str) and normalized_key in _PATH_ARG_KEYS:
+        return _normalize_path_uri(value)
+    if isinstance(value, dict):
+        return {
+            str(k): _normalize_signature_input(str(k), nested)
+            for k, nested in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_normalize_signature_input(str(key), item) for item in value]
+    return value
+
 
 _AGY_ACP_FAKE_WINDOW_THRESHOLD = 1_000_000
 _AGY_ACP_DEFAULT_COMPACT_CAP = 512_000
@@ -61,7 +109,7 @@ class _DecisionEntry:
 
 
 class _DualObserverDecisionCache:
-    """Pair managed-hook and ACP observations for one tool invocation."""
+    """Correlate managed-hook and ACP observations across three observer sources."""
 
     def __init__(self) -> None:
         self._by_id: dict[str, _DecisionEntry] = {}
@@ -82,12 +130,32 @@ class _DualObserverDecisionCache:
         if not entries:
             self._by_signature.pop(entry.signature, None)
 
+    def _forget_entry(self, entry: _DecisionEntry) -> None:
+        self._remove(entry)
+        for key, value in list(self._by_id.items()):
+            if value is entry:
+                self._by_id.pop(key, None)
+
     def _claim(self, entry: _DecisionEntry, call_id: str, source: str) -> None:
         entry.sources.add(source)
         if call_id:
             self._by_id[call_id] = entry
-        if len(entry.sources) >= 2:
+        if len(entry.sources) >= len(_OBSERVER_SOURCES):
             self._remove(entry)
+
+    def evict(self, call_id: str, signature: str = "") -> None:
+        """Evict a completed invocation so later identical calls re-enter the gate."""
+        entry = self._by_id.get(call_id) if call_id else None
+        if entry is None and signature:
+            candidates = list(self._by_signature.get(signature, ()))
+            entry = next(
+                (candidate for candidate in candidates if "acp_update" in candidate.sources),
+                None,
+            )
+            if entry is None and candidates:
+                entry = candidates[0]
+        if entry is not None:
+            self._forget_entry(entry)
 
     async def resolve(
         self,
@@ -112,9 +180,7 @@ class _DualObserverDecisionCache:
         try:
             return await task
         except BaseException:
-            self._remove(entry)
-            if call_id and self._by_id.get(call_id) is entry:
-                self._by_id.pop(call_id, None)
+            self._forget_entry(entry)
             raise
 
 
@@ -733,9 +799,11 @@ class AgyACPSession:
 
     @staticmethod
     def _normalized_tool_signature(tool_name: str, raw_input: dict[str, Any]) -> str:
+        normalized_name = strip_agy_tool_prefix(tool_name)
+        normalized_input = _normalize_signature_input("", raw_input)
         try:
             args_json = json.dumps(
-                raw_input,
+                normalized_input,
                 sort_keys=True,
                 separators=(",", ":"),
                 ensure_ascii=False,
@@ -743,7 +811,7 @@ class AgyACPSession:
             )
         except (TypeError, ValueError):
             args_json = "{}"
-        return f"{tool_name}\x00{args_json}"
+        return f"{normalized_name}\x00{args_json}"
 
     def _remember_tool_metadata(
         self,
@@ -772,13 +840,15 @@ class AgyACPSession:
         args_dict: dict[str, Any],
         tool_kind: str,
     ) -> dict[str, Any]:
-        if self._is_sofa_mcp_tool(tool_name, args_dict):
+        normalized_name = strip_agy_tool_prefix(tool_name)
+        if self._is_sofa_mcp_tool(normalized_name, args_dict):
             return _allow_decision()
         if self._params.permission_mode == "read_only" and (
-            tool_name in _MUTATING_TOOL_NAMES or tool_kind in _MUTATING_TOOL_KINDS
+            normalized_name in _MUTATING_TOOL_NAMES
+            or tool_kind.strip().lower() in _MUTATING_TOOL_KINDS
         ):
             return _deny_decision("tool is blocked by read-only permission mode")
-        if self._is_forbidden_by_tool_filters(tool_name):
+        if self._is_forbidden_by_tool_filters(normalized_name):
             return _deny_decision("tool is excluded by sofa tool filters")
         cb = self._callbacks
         if cb is None:
@@ -1032,6 +1102,7 @@ class AgyACPSession:
         return res if isinstance(res, dict) else {}
 
     def _is_sofa_mcp_tool(self, name: str, raw_input: Any) -> bool:
+        name = strip_agy_tool_prefix(name)
         if name in self._host_tool_names or name.startswith("mcp_sofa_"):
             return True
         if name == "call_mcp_tool" and isinstance(raw_input, dict):
@@ -1069,7 +1140,7 @@ class AgyACPSession:
                 return
 
             decision = await self._resolve_pre_tool_use(
-                call_id, tname, raw_in, tkind, source="acp"
+                call_id, tname, raw_in, tkind, source="acp_perm"
             )
             allow = bool(decision.get("allow"))
 
@@ -1126,7 +1197,7 @@ class AgyACPSession:
 
             if not self._is_sofa_mcp_tool(tname, args_dict):
                 decision = await self._resolve_pre_tool_use(
-                    call_id, tname, args_dict, tkind, source="acp"
+                    call_id, tname, args_dict, tkind, source="acp_update"
                 )
                 if not bool(decision.get("allow")):
                     return
@@ -1162,7 +1233,7 @@ class AgyACPSession:
                         err_msg,
                         preview,
                         _extract_exit_code(update),
-                        source="acp",
+                        source="acp_update",
                         tool_kind=str(update.get("kind") or self._tool_kinds_by_id.get(call_id, "")),
                     )
                 await cb.emit_event(
@@ -1175,6 +1246,10 @@ class AgyACPSession:
                         error_message=err_msg,
                     )
                 )
+                if call_id:
+                    completion_signature = self._normalized_tool_signature(tname, args_dict)
+                    self._pre_cache.evict(call_id, completion_signature)
+                    self._post_cache.evict(call_id, completion_signature)
         elif kind == "usage_update":
             used = _positive_int(update.get("used"))
             await cb.emit_event(

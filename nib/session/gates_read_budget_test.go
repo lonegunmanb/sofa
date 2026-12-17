@@ -270,8 +270,10 @@ func TestGateController_PendingAdvisorySingleShotAcrossConcurrentPreToolUse(t *t
 			carried++
 		}
 	}
-	assert.Equal(t, 1, carried, "pending advisory must be consumed by exactly one concurrent PreToolUse")
-	assert.Empty(t, gates.pendingAdvisoryContext)
+	assert.Equal(t, 0, carried,
+		"a non-context harness must preserve advisories for host-tool or deny delivery")
+	assert.Contains(t, gates.pendingAdvisoryContext, "[HARNESS BUDGET]",
+		"allowed PreToolUse calls must not swallow the pending advisory")
 
 	gates2 := NewGateController(GateControllerConfig{
 		WorkspaceProbe:          &stubWorkspaceProbe{digest: "snap-2"},
@@ -791,15 +793,20 @@ func TestGateController_EventFirstFailedVerifierUpgradesStallWarning(t *testing.
 			delivered := definitiveOut.AdditionalContext
 			if !tc.supportsContext {
 				assert.Empty(t, delivered)
-				next, nextErr := gates.PreToolUse(ctx, runtime.PreToolUseInput{
-					ToolCallID:     "after-failed-verifier",
-					ToolName:       "shell",
-					Category:       runtime.ToolCategoryExec,
-					CommandPreview: "cat z.go",
+				gates.mu.Lock()
+				gates.mustPauseForHuman = true
+				gates.mu.Unlock()
+				denied, nextErr := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+					ToolCallID: "after-failed-verifier",
+					ToolName:   "write_file",
+					Category:   runtime.ToolCategoryWrite,
 				})
 				require.NoError(t, nextErr)
-				require.True(t, next.Allow, next.DenyReason)
-				delivered = next.AdditionalContext
+				require.False(t, denied.Allow)
+				delivered = denied.DenyReason
+				gates.mu.Lock()
+				assert.Empty(t, gates.pendingAdvisoryContext)
+				gates.mu.Unlock()
 			}
 
 			assert.Contains(t, delivered, tc.wantStall)
@@ -1169,7 +1176,7 @@ func TestGateController_PendingAdvisoryConsumedOnEarlyPreToolReturns(t *testing.
 	assert.Contains(t, denied.DenyReason, warning)
 	assert.Empty(t, drainErr.pendingAdvisoryContext)
 
-	retry := NewGateController(GateControllerConfig{})
+	retry := NewGateController(GateControllerConfig{SupportsPostToolContext: true})
 	first, err := retry.PreToolUse(ctx, runtime.PreToolUseInput{
 		ToolCallID:     "same-id",
 		ToolName:       "shell",

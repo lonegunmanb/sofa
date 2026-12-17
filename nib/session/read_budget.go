@@ -15,6 +15,7 @@ const (
 	DefaultVerifierRefillTokens     = 15
 	DefaultReadOnlySoftWarnTokens   = 10
 	DefaultProbationPassesPerDigest = 2
+	scratchpadExemptionCap          = 8
 	readOnlyPermissionMode          = "read_only"
 )
 
@@ -23,14 +24,15 @@ const (
 type CappedReadOnlyBucket struct {
 	mu sync.Mutex
 
-	cap                    int
-	tokens                 int
-	callsSinceLastMutation int
-	probationUsed          int
-	verifierUsedAtDigest   string
-	currentDigest          string
-	sessionRole            string
-	permissionMode         string
+	cap                      int
+	tokens                   int
+	callsSinceLastMutation   int
+	probationUsed            int
+	verifierUsedAtDigest     string
+	currentDigest            string
+	scratchpadExemptionCount int
+	sessionRole              string
+	permissionMode           string
 }
 
 // NewCappedReadOnlyBucket creates a bucket with the given cap and optional session role
@@ -69,6 +71,7 @@ func (b *CappedReadOnlyBucket) SeedInitialDigest(digest string) {
 		b.currentDigest = digest
 		b.verifierUsedAtDigest = ""
 		b.probationUsed = 0
+		b.scratchpadExemptionCount = 0
 	}
 }
 
@@ -117,23 +120,59 @@ func isExemptProtocolTool(toolName string) bool {
 
 // Admit decides whether a tool call may proceed before execution.
 func (b *CappedReadOnlyBucket) Admit(cat runtime.ToolCategory, toolName, commandPreview string) (bool, string, bool) {
+	allow, deny, probation, _ := b.AdmitWithScratchpad(cat, toolName, commandPreview)
+	return allow, deny, probation
+}
+
+// AdmitWithScratchpad admits a tool call and reports whether it used a bounded
+// per-digest scratchpad/bookkeeping/UI-progress exemption.
+func (b *CappedReadOnlyBucket) AdmitWithScratchpad(
+	cat runtime.ToolCategory,
+	toolName, commandPreview string,
+) (bool, string, bool, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.ensureDefaultsLocked()
 	if isExemptSessionRole(b.sessionRole, b.permissionMode) || isExemptProtocolTool(toolName) {
-		return true, "", false
+		return true, "", false, false
+	}
+	if b.scratchpadExemptionAllowedLocked(toolName) {
+		b.scratchpadExemptionCount++
+		return true, "", false, true
 	}
 	if b.tokens > 0 {
-		return true, "", false
+		return true, "", false, false
 	}
-	return b.admitAtZeroLocked(cat, toolName, commandPreview)
+	allow, deny, probation := b.admitAtZeroLocked(cat, toolName, commandPreview)
+	return allow, deny, probation, false
+}
+
+func (b *CappedReadOnlyBucket) scratchpadExemptAvailable(toolName string) bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.ensureDefaultsLocked()
+	return b.scratchpadExemptionAllowedLocked(toolName)
+}
+
+func (b *CappedReadOnlyBucket) scratchpadExemptionAllowedLocked(toolName string) bool {
+	if isExemptSessionRole(b.sessionRole, b.permissionMode) || isExemptProtocolTool(toolName) {
+		return false
+	}
+	return isScratchpadExemptTool(toolName) && b.scratchpadExemptionCount < scratchpadExemptionCap
 }
 
 func (b *CappedReadOnlyBucket) admitAtZeroLocked(cat runtime.ToolCategory, toolName, commandPreview string) (bool, string, bool) {
-	if cat == runtime.ToolCategoryWrite || isKnownWriteTool(toolName) {
+	if cat == runtime.ToolCategoryWrite ||
+		(cat == runtime.ToolCategoryUnspecified && isKnownWriteTool(toolName)) {
 		return true, "", false
 	}
 	if cat == runtime.ToolCategoryExec && isExplicitShellWrite(commandPreview) {
+		return true, "", false
+	}
+	if isStopShellTool(toolName) {
 		return true, "", false
 	}
 	if cat == runtime.ToolCategoryRead || isReadOnlyBuiltInTool(toolName) {
@@ -159,15 +198,53 @@ func (b *CappedReadOnlyBucket) admitAtZeroLocked(cat runtime.ToolCategory, toolN
 
 func isKnownWriteTool(toolName string) bool {
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "apply_patch", "write_file", "edit_file":
+	case "apply_patch", "write_file", "edit_file",
+		"write", "edit", "multiedit", "notebookedit", "notebookwrite",
+		"create", "insert", "str_replace", "create_file", "delete_file",
+		"delete_directory", "write_to_file", "replace_file_content",
+		"multi_replace_file_content", "client_create_file", "edit_notebook", "notebook_edit":
 		return true
 	default:
 		return false
 	}
 }
 
+func isScratchpadExemptTool(toolName string) bool {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "todowrite", "taskcreate", "taskupdate", "tasklist", "taskget",
+		"report_intent", "sql", "store_memory", "context_board", "task_complete",
+		"update_focus", "update_steps", "task_boundary":
+		return true
+	default:
+		return false
+	}
+}
+
+func isStopShellTool(toolName string) bool {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "stop_bash", "stop_powershell":
+		return true
+	default:
+		return false
+	}
+}
+
+func verifierQualifiesForRefill(succeeded, hasExitCode bool, exitCode int32) bool {
+	return succeeded || (hasExitCode && exitCode >= 0 && exitCode != 126 && exitCode != 127)
+}
+
 // Settle reconciles post-tool physical workspace progress against the read-only budget.
 func (b *CappedReadOnlyBucket) Settle(succeeded bool, newDigest, commandPreview string, isProtocol bool) (string, bool) {
+	return b.SettleWithExitCode(succeeded, false, 0, newDigest, commandPreview, isProtocol)
+}
+
+// SettleWithExitCode reconciles post-tool physical workspace progress and verifier exit status.
+func (b *CappedReadOnlyBucket) SettleWithExitCode(
+	succeeded, hasExitCode bool,
+	exitCode int32,
+	newDigest, commandPreview string,
+	isProtocol bool,
+) (string, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.ensureDefaultsLocked()
@@ -177,7 +254,7 @@ func (b *CappedReadOnlyBucket) Settle(succeeded bool, newDigest, commandPreview 
 	if b.applyDigestMutationLocked(newDigest) {
 		return "", true
 	}
-	if b.applyFreshVerifierRefillLocked(succeeded, commandPreview) {
+	if b.applyFreshVerifierRefillLocked(succeeded, hasExitCode, exitCode, commandPreview) {
 		return "", false
 	}
 	return b.settleNoProgressLocked()
@@ -199,11 +276,18 @@ func (b *CappedReadOnlyBucket) applyDigestMutationLocked(newDigest string) bool 
 	b.callsSinceLastMutation = 0
 	b.probationUsed = 0
 	b.verifierUsedAtDigest = ""
+	b.scratchpadExemptionCount = 0
 	return true
 }
 
-func (b *CappedReadOnlyBucket) applyFreshVerifierRefillLocked(succeeded bool, commandPreview string) bool {
-	if !succeeded || b.currentDigest == "" || b.verifierUsedAtDigest == b.currentDigest {
+func (b *CappedReadOnlyBucket) applyFreshVerifierRefillLocked(
+	succeeded, hasExitCode bool,
+	exitCode int32,
+	commandPreview string,
+) bool {
+	if !verifierQualifiesForRefill(succeeded, hasExitCode, exitCode) ||
+		b.currentDigest == "" ||
+		b.verifierUsedAtDigest == b.currentDigest {
 		return false
 	}
 	if ClassifyShellCommand(commandPreview) != ShellCommandVerifier {
@@ -213,6 +297,17 @@ func (b *CappedReadOnlyBucket) applyFreshVerifierRefillLocked(succeeded bool, co
 	b.tokens = min(b.cap, b.tokens+DefaultVerifierRefillTokens)
 	b.probationUsed = 0
 	return true
+}
+
+func (b *CappedReadOnlyBucket) awardVerifierRefill(
+	succeeded, hasExitCode bool,
+	exitCode int32,
+	commandPreview string,
+) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.ensureDefaultsLocked()
+	return b.applyFreshVerifierRefillLocked(succeeded, hasExitCode, exitCode, commandPreview)
 }
 
 func (b *CappedReadOnlyBucket) settleNoProgressLocked() (string, bool) {
@@ -292,7 +387,8 @@ func formatQuotaExhaustedDeny(cap int) string {
 func formatProbationLockedDeny(cap int) string {
 	return fmt.Sprintf(
 		"BLOCKED: Read-only exploration quota exhausted (0/%d) and all %d probation passes are spent "+
-			"at this unchanged workspace snapshot. Explicit file-writing shell commands "+
+			"at this unchanged workspace snapshot. Structured write tools "+
+			"(Edit, Write, MultiEdit, NotebookEdit, apply_patch) and Explicit file-writing shell commands "+
 			"(apply_patch <<'EOF', cat <<'EOF' > file, mkdir, tee file, sed -i, gofmt -w) remain ALLOWED — "+
 			"execute a concrete file write now to advance the workspace snapshot, or call a protocol tool such as %s or %s.",
 		cap,

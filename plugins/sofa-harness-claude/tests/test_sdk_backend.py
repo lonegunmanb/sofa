@@ -14,8 +14,11 @@ from sofa.harness.v1 import harness_pb2
 from sofa_harness_claude.auth import resolve_auth
 from sofa_harness_claude.backend import SessionNotFoundError
 from sofa_harness_claude.sdk_backend import (
+    BUILTIN_TOOL_NAMES,
     HOST_MCP_SERVER_NAME,
     HOST_TOOL_PREFIX,
+    READ_ONLY_DENIED_TOOLS,
+    READ_TOOL_NAMES,
     ClaudeAgentSession,
     _schema_from_spec,
     build_claude_runtime,
@@ -153,6 +156,92 @@ def test_explicit_empty_allow_list_stays_empty():
     assert runtime.options.tools == []
 
 
+def test_claude_code_2_1_builtin_inventory_and_static_read_tools():
+    required_builtins = {
+        "EnterWorktree",
+        "ExitWorktree",
+        "Workflow",
+        "CronCreate",
+        "CronDelete",
+        "CronList",
+        "ScheduleWakeup",
+        "Monitor",
+        "PowerShell",
+        "NotebookWrite",
+        "TaskCreate",
+        "TaskUpdate",
+        "TaskList",
+        "TaskGet",
+        "TaskStop",
+        "TaskOutput",
+        "ListAgents",
+        "Skill",
+        "AskUserQuestion",
+        "EnterPlanMode",
+    }
+    assert required_builtins <= set(BUILTIN_TOOL_NAMES)
+    selected = select_tools(
+        open_params(
+            available_tools_configured=True,
+            available_tools=sorted(required_builtins),
+        )
+    )
+    assert set(selected) == required_builtins
+
+    for tool_name in ("WebFetch", "WebSearch"):
+        assert tool_name in READ_TOOL_NAMES
+        assert classify_claude_tool(tool_name, {}) == (harness_pb2.TOOL_CATEGORY_READ, "")
+    for polling_tool in ("BashOutput", "TaskOutput", "CronList", "ListAgents"):
+        assert polling_tool not in READ_TOOL_NAMES
+        assert classify_claude_tool(polling_tool, {}) == (
+            harness_pb2.TOOL_CATEGORY_UNSPECIFIED,
+            "",
+        )
+
+
+def test_powershell_classifies_as_exec_with_bounded_command_preview():
+    assert classify_claude_tool("PowerShell", {"command": "Get-ChildItem"}) == (
+        harness_pb2.TOOL_CATEGORY_EXEC,
+        "Get-ChildItem",
+    )
+    category, preview = classify_claude_tool("PowerShell", {"command": "x" * 5000})
+    assert category == harness_pb2.TOOL_CATEGORY_EXEC
+    assert len(preview) == 4096
+    assert classify_claude_tool("PowerShell", None) == (harness_pb2.TOOL_CATEGORY_EXEC, "")
+
+
+@pytest.mark.parametrize(
+    "tool_name",
+    [
+        "PowerShell",
+        "NotebookWrite",
+        "EnterWorktree",
+        "ExitWorktree",
+        "Workflow",
+        "CronCreate",
+        "CronDelete",
+        "ScheduleWakeup",
+        "Monitor",
+    ],
+)
+@pytest.mark.asyncio
+async def test_read_only_qc_denies_claude_2_1_mutating_tools_before_the_host(tool_name):
+    assert tool_name in READ_ONLY_DENIED_TOOLS
+    assert tool_name in select_disallowed_tools(open_params(permission_mode="read_only"))
+
+    params, runtime = _runtime(permission_mode="read_only")
+    session = ClaudeAgentSession("sess-qc-21", params, runtime)
+    assert session._blocks_read_only(tool_name) is True
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+
+    hook = await session._on_pre_tool_use(
+        {"tool_name": tool_name, "tool_input": {"command": "mutate"}}, f"qc-{tool_name}", None
+    )
+    assert hook["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert callbacks.pre_calls == []
+
+
 @pytest.mark.asyncio
 async def test_read_only_session_blocks_write_tools_before_the_host():
     params, runtime = _runtime(permission_mode="read_only")
@@ -191,6 +280,140 @@ async def test_read_only_pre_hook_never_registers_a_doomed_write_tool():
 
     assert callbacks.pre_calls == [], "read-only denials must never reach the host pre-tool gate"
     assert callbacks.post_calls == [], "a call that never registered has nothing to release"
+
+
+@pytest.mark.asyncio
+async def test_subagent_mutating_tool_is_still_denied_in_read_only_mode():
+    params, runtime = _runtime(permission_mode="read_only")
+    session = ClaudeAgentSession("sess-subagent-qc", params, runtime)
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+
+    hook = await session._on_pre_tool_use(
+        {"tool_name": "Write", "tool_input": {"file_path": "/x"}, "agent_id": "sub-1"},
+        "sub-write",
+        None,
+    )
+
+    assert hook["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert callbacks.pre_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permission_mode", ["default", "read_only"])
+async def test_subagent_read_tools_bypass_host_callbacks_and_completion(permission_mode):
+    session = _tool_session(permission_mode=permission_mode)
+    callbacks = RecordingCallbacks(post_context="host context must not leak")
+    session._callbacks = callbacks
+
+    pre_hook = await session._on_pre_tool_use(
+        {"tool_name": "Read", "tool_input": {"file_path": "/x"}, "agent_id": "sub-1"},
+        "sub-read",
+        None,
+    )
+    post_hook = await session._on_post_tool_use(
+        {"tool_name": "Read", "agent_id": "sub-1", "tool_response": "contents"},
+        "sub-read",
+        None,
+    )
+    failure_hook = await session._on_post_tool_use_failure(
+        {"tool_name": "Read", "agent_id": "sub-1", "error": "failed"},
+        "sub-read-failed",
+        None,
+    )
+
+    assert pre_hook["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert post_hook == {}
+    assert failure_hook == {}
+    assert callbacks.pre_calls == []
+    assert callbacks.post_calls == []
+    assert callbacks.events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "tool_input"),
+    [
+        ("Write", {"file_path": "/x"}),
+        ("Bash", {"command": "ls"}),
+        ("mcp__external__tool", {"value": 1}),
+    ],
+)
+async def test_subagent_non_read_tools_still_route_through_host_gates(tool_name, tool_input):
+    session = _tool_session()
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+    input_data = {
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+        "agent_id": "sub-1",
+    }
+
+    pre_hook = await session._on_pre_tool_use(input_data, "sub-call", None)
+    assert pre_hook["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert callbacks.pre_calls == [(tool_name, tool_input)]
+
+    await session._on_post_tool_use(
+        {"tool_name": tool_name, "tool_input": tool_input, "agent_id": "sub-1", "tool_response": "ok"},
+        "sub-call",
+        None,
+    )
+    assert callbacks.post_calls == [(tool_name, True, "")]
+
+
+@pytest.mark.asyncio
+async def test_subagent_read_completion_is_not_emitted_in_event_stream():
+    import claude_agent_sdk as sdk
+
+    session = _tool_session()
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+    parent_read = _assistant(_tool_use("toolu_parent_read", "Read", {"file_path": "/parent"}))
+    subagent_read = sdk.AssistantMessage(
+        content=[_tool_use("toolu_sub_read", "Read", {"file_path": "/sub"})],
+        model="claude-test",
+        parent_tool_use_id="toolu_parent_agent",
+    )
+    subagent_write = sdk.AssistantMessage(
+        content=[_tool_use("toolu_sub_write", "Write", {"file_path": "/sub"})],
+        model="claude-test",
+        parent_tool_use_id="toolu_parent_agent",
+    )
+    parent_result = sdk.UserMessage(
+        content=[_tool_result("toolu_parent_read", "parent contents")]
+    )
+    subagent_read_result = sdk.UserMessage(
+        content=[_tool_result("toolu_sub_read", "sub contents")],
+        parent_tool_use_id="toolu_parent_agent",
+    )
+    subagent_write_result = sdk.UserMessage(
+        content=[_tool_result("toolu_sub_write", "written")],
+        parent_tool_use_id="toolu_parent_agent",
+    )
+
+    await session._consume(
+        _StreamClient(
+            parent_read,
+            subagent_read,
+            subagent_write,
+            parent_result,
+            subagent_read_result,
+            subagent_write_result,
+        ),
+        callbacks,
+    )
+
+    completes = _events(callbacks, KIND_TOOL_COMPLETE)
+    assert [event.tool_call_id for event in completes] == [
+        "toolu_parent_read",
+        "toolu_sub_write",
+    ]
+    starts = _events(callbacks, KIND_TOOL_START)
+    assert {event.tool_call_id for event in starts} == {
+        "toolu_parent_read",
+        "toolu_sub_read",
+        "toolu_sub_write",
+    }
 
 
 @pytest.mark.asyncio
@@ -315,11 +538,40 @@ class _StreamClient:
             yield message
 
 
-def _tool_session(*, host_tools=(), harness_options=None, scrubber=None):
+class _ContextProbeClient:
+    """Fake connected client with a controllable get_context_usage() probe."""
+
+    def __init__(self, probe_results=None, messages=None) -> None:
+        self._probe_results = list(probe_results or [])
+        self._messages = list(messages or [])
+        self.probe_calls = 0
+        self.queries: list[str] = []
+
+    async def get_context_usage(self):
+        self.probe_calls += 1
+        if not self._probe_results:
+            return None
+        result = self._probe_results.pop(0)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    async def query(self, prompt: str) -> None:
+        self.queries.append(prompt)
+
+    async def receive_response(self):
+        for message in self._messages:
+            yield message
+
+
+def _tool_session(
+    *, host_tools=(), harness_options=None, scrubber=None, **param_overrides
+):
     params = open_params(
         provider=provider_config(bearer="sk-ant-secret"),
         host_tools=list(host_tools),
         harness_options=harness_options or {},
+        **param_overrides,
     )
     resolution = resolve_auth(params, is_container_fn=ALWAYS_CONTAINER, environ={})
     runtime = build_claude_runtime(params, resolution, "http://127.0.0.1:1/s/cap", scrubber=scrubber)
@@ -472,6 +724,152 @@ def test_resolve_claude_compact_limits_precedence():
     assert window == 1000000
     assert effective == 800000
     assert env == {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "800000"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("usage", "expected_window", "expected_limit"),
+    [
+        (
+            {"rawMaxTokens": 1000000, "maxTokens": 960000, "autoCompactThreshold": 780000},
+            1000000,
+            780000,
+        ),
+        (
+            {"maxTokens": 960000, "autoCompactThreshold": 720000},
+            960000,
+            720000,
+        ),
+    ],
+    ids=["raw-max-tokens", "max-tokens-fallback"],
+)
+async def test_context_usage_probe_populates_unconfigured_limits_on_first_turn(
+    usage, expected_window, expected_limit
+):
+    session = _tool_session()
+    client = _ContextProbeClient(
+        [usage],
+        messages=[_assistant_with_usage(usage={"input_tokens": 1000})],
+    )
+    session._client = client
+    callbacks = RecordingCallbacks()
+
+    await session.run_turn("turn-1", "go", callbacks)
+    await session.run_turn("turn-2", "go", RecordingCallbacks())
+
+    assert client.probe_calls == 1
+    assert session.runtime.reported_window_tokens == expected_window
+    assert session.runtime.effective_auto_compact_limit == expected_limit
+    pressures = _events(callbacks, KIND_CONTEXT_PRESSURE)
+    assert len(pressures) == 1
+    assert pressures[0].context_pressure.known is True
+    assert pressures[0].context_pressure.reported_window_tokens == expected_window
+    assert pressures[0].context_pressure.effective_auto_compact_limit == expected_limit
+    assert pressures[0].context_pressure.fill_ratio == pytest.approx(1000 / expected_limit)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured_limit", "cli_threshold", "expected_limit"),
+    [
+        (850000, 780000, 780000),
+        (650000, 780000, 650000),
+    ],
+    ids=["cli-lower-wins", "configured-lower-wins"],
+)
+async def test_context_usage_probe_minimizes_configured_compact_limit(
+    configured_limit, cli_threshold, expected_limit
+):
+    session = _tool_session(
+        context_window_tokens=1000000,
+        auto_compact_token_limit=configured_limit,
+    )
+    client = _ContextProbeClient(
+        [{"rawMaxTokens": 1000000, "maxTokens": 960000, "autoCompactThreshold": cli_threshold}],
+        messages=[_assistant_with_usage(usage={"input_tokens": 1000})],
+    )
+    session._client = client
+    callbacks = RecordingCallbacks()
+
+    await session.run_turn("turn-1", "go", callbacks)
+
+    assert client.probe_calls == 1
+    assert session.runtime.reported_window_tokens == 1000000
+    assert session.runtime.effective_auto_compact_limit == expected_limit
+    assert session.runtime.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == str(configured_limit)
+    pressures = _events(callbacks, KIND_CONTEXT_PRESSURE)
+    assert pressures[0].context_pressure.effective_auto_compact_limit == expected_limit
+
+
+@pytest.mark.asyncio
+async def test_context_usage_probe_timeout_is_silent_and_cached(monkeypatch):
+    import asyncio
+
+    import sofa_harness_claude.sdk_backend as sdk_backend
+
+    real_wait_for = asyncio.wait_for
+    observed_timeouts: list[float] = []
+
+    async def fake_wait_for(awaitable, timeout):
+        code = getattr(awaitable, "cr_code", None)
+        if getattr(code, "co_name", "") == "get_context_usage":
+            observed_timeouts.append(timeout)
+            awaitable.close()
+            raise asyncio.TimeoutError()
+        return await real_wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(sdk_backend.asyncio, "wait_for", fake_wait_for)
+    session = _tool_session()
+    client = _ContextProbeClient(
+        [],
+        messages=[_assistant_with_usage(usage={"input_tokens": 1000})],
+    )
+    session._client = client
+    callbacks = RecordingCallbacks()
+
+    await session.run_turn("turn-1", "go", callbacks)
+    await session.run_turn("turn-2", "go", RecordingCallbacks())
+
+    assert observed_timeouts == [5.0]
+    assert session.runtime.reported_window_tokens == 0
+    assert session.runtime.effective_auto_compact_limit == 0
+    pressures = _events(callbacks, KIND_CONTEXT_PRESSURE)
+    assert pressures[0].context_pressure.known is False
+
+
+@pytest.mark.asyncio
+async def test_context_usage_probe_ignores_exceptions_and_non_positive_values():
+    session = _tool_session()
+    client = _ContextProbeClient(
+        [RuntimeError("probe unavailable")],
+        messages=[_assistant_with_usage(usage={"input_tokens": 1000})],
+    )
+    session._client = client
+    callbacks = RecordingCallbacks()
+
+    await session.run_turn("turn-1", "go", callbacks)
+
+    assert session.runtime.reported_window_tokens == 0
+    assert session.runtime.effective_auto_compact_limit == 0
+    assert _events(callbacks, KIND_CONTEXT_PRESSURE)[0].context_pressure.known is False
+
+    non_positive_session = _tool_session()
+    non_positive_client = _ContextProbeClient(
+        [{"rawMaxTokens": 0, "maxTokens": -5, "autoCompactThreshold": "not-a-number"}],
+        messages=[_assistant_with_usage(usage={"input_tokens": 1000})],
+    )
+    non_positive_session._client = non_positive_client
+    non_positive_callbacks = RecordingCallbacks()
+
+    await non_positive_session.run_turn("turn-1", "go", non_positive_callbacks)
+
+    assert non_positive_client.probe_calls == 1
+    assert non_positive_session.runtime.reported_window_tokens == 0
+    assert non_positive_session.runtime.effective_auto_compact_limit == 0
+    assert (
+        _events(non_positive_callbacks, KIND_CONTEXT_PRESSURE)[0].context_pressure.known
+        is False
+    )
 
 
 def test_extract_single_step_context_tokens_supports_dict_and_objects():
