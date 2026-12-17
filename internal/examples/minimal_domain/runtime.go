@@ -138,6 +138,7 @@ func newMiniRunActor(runID string, store *blob.LocalStore, nodeActor *node.NodeA
 	runActor := run.NewRunActor(run.RunOptions{
 		BlobStore:      store,
 		NodeController: controller,
+		NibClient:      newMiniNibTaskClient(controller),
 		GitAdapter:     stubGitAdapter{},
 		Hooks:          miniHooks{},
 		Clock:          func() time.Time { return time.Now().UTC() },

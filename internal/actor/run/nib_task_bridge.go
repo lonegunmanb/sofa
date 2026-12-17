@@ -1,0 +1,788 @@
+package run
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/lonegunmanb/sofa/internal/legacy/node"
+	"github.com/lonegunmanb/sofa/internal/provider"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/actor/task"
+	nibclient "github.com/lonegunmanb/sofa/nib/client"
+	"github.com/lonegunmanb/sofa/nib/model"
+	nibworker "github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/zclconf/go-cty/cty"
+)
+
+// NibWorkerExecutor is the executor name understood by nib's worker runner.
+const NibWorkerExecutor = runner.SofaWorkerExecutorName
+
+const (
+	nibTaskNamespace = "sofa"
+	nibTaskOwnerKind = "sofa.node"
+	nibRoleSuffixQC  = ":qc"
+)
+
+// NibTaskRole selects the deterministic owner sub-identifier for a node task.
+type NibTaskRole string
+
+const (
+	// NibTaskRoleWorker is the primary worker execution of a node.
+	NibTaskRoleWorker NibTaskRole = "worker"
+	// NibTaskRoleQC is an independent QC execution of a node.
+	NibTaskRoleQC NibTaskRole = "qc"
+)
+
+var (
+	// ErrNibTaskClientMissing reports that no nib task client is configured.
+	ErrNibTaskClientMissing = errors.New("run: nib task client is required")
+	// ErrNibResumeFenceInvalid reports a missing or stale two-key resume fence.
+	ErrNibResumeFenceInvalid = errors.New("run: invalid nib resume fence")
+	// ErrNibTaskPayloadSensitive reports a sensitive value that would be serialized in plaintext.
+	ErrNibTaskPayloadSensitive = errors.New("run: sensitive value in nib task payload")
+)
+
+// NibTaskClient is the narrow nib/client task surface used by RunActor.
+// A *nibclient.Client satisfies this interface directly.
+type NibTaskClient interface {
+	SubmitTask(ctx context.Context, spec model.TaskSpec, opts nibclient.SubmitTaskOptions) (*task.SubmitTaskResp, error)
+	GetTask(ctx context.Context, taskID string, generation uint64) (*task.GetTaskResp, error)
+	PauseTask(ctx context.Context, req task.PauseTaskReq) (*task.PauseTaskResp, error)
+	ResumeTask(ctx context.Context, req task.ResumeTaskReq) (*task.ResumeTaskResp, error)
+	CancelTask(ctx context.Context, req task.CancelTaskReq) (*task.CancelTaskResp, error)
+}
+
+// NibTaskRequest carries the pure inputs needed to build one model.TaskSpec.
+// Secret values must never be placed in this struct; only logical references.
+type NibTaskRequest struct {
+	RunID           string
+	NodeAddr        string
+	Role            NibTaskRole
+	Namespace       string
+	Generation      uint64
+	Priority        int32
+	Resources       model.ResourceRequest
+	Payload         json.RawMessage
+	Inputs          []model.ArtifactRef
+	TokenRef        *string
+	SSHKeyRef       *string
+	ProviderRefs    []string
+	RequiredEnvKeys []string
+	SensitiveValues []string
+}
+
+// NibResumeRequest is the two-key resume fence sent to nib's TaskActor.
+type NibResumeRequest struct {
+	TaskID                string
+	Generation            uint64
+	AppliedControlVersion uint64
+	ControlVersion        uint64
+	RequireDecision       bool
+	PendingDecisionID     string
+	DecisionID            string
+	ResumedAt             time.Time
+}
+
+// NibTaskBridge builds pure TaskSpecs and drives nib's task control API.
+type NibTaskBridge struct {
+	client NibTaskClient
+	clock  func() time.Time
+}
+
+// NewNibTaskBridge constructs a bridge around a nib task client.
+func NewNibTaskBridge(client NibTaskClient, clock func() time.Time) *NibTaskBridge {
+	if clock == nil {
+		clock = func() time.Time { return time.Now().UTC() }
+	}
+	return &NibTaskBridge{client: client, clock: clock}
+}
+
+// nibTaskOwner returns the deterministic nib owner reference for a run node role.
+func nibTaskOwner(runID, nodeAddr string, role NibTaskRole) model.OwnerRef {
+	subID := strings.TrimSpace(nodeAddr)
+	if role == NibTaskRoleQC {
+		subID += nibRoleSuffixQC
+	}
+	return model.OwnerRef{
+		Namespace: nibTaskNamespace,
+		Kind:      nibTaskOwnerKind,
+		ID:        strings.TrimSpace(runID),
+		SubID:     subID,
+	}
+}
+
+// nibTaskID returns the deterministic task identifier for a node role and generation.
+func nibTaskID(runID, nodeAddr string, role NibTaskRole, generation uint64) string {
+	return model.TaskID(nibTaskOwner(runID, nodeAddr, role), generation)
+}
+
+func nibNodeGeneration(rec *nodeStateRecord) uint64 {
+	if rec == nil || rec.Generation == 0 {
+		return 1
+	}
+	return rec.Generation
+}
+
+type nibControlTarget struct {
+	canon          string
+	taskID         string
+	generation     uint64
+	controlVersion uint64
+}
+
+// advanceNibControlTargets bumps and persists ControlVersion for every node that owns a nib task.
+// A node whose dispatch is still in flight may not have folded its TaskID yet; its deterministic
+// identity is reconstructed from the run id, canonical address and generation so a concurrent stop
+// can still fence the outstanding submission. Failed persistence is reported so callers never
+// proceed with control versions that were not durably recorded.
+func (a *RunActor) advanceNibControlTargets(ctx context.Context, canons []string) ([]nibControlTarget, error) {
+	if len(canons) == 0 {
+		return nil, nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, ok, lErr := a.loadStateLocked(ctx)
+	if lErr != nil {
+		return nil, lErr
+	}
+	if !ok {
+		return nil, nil
+	}
+	targets := make([]nibControlTarget, 0, len(canons))
+	for _, canon := range canons {
+		rec := cur.Nodes[canon]
+		if rec == nil {
+			continue
+		}
+		taskID := strings.TrimSpace(rec.TaskID)
+		if taskID == "" {
+			if !nibNodeHasOutstandingDispatch(rec) {
+				continue
+			}
+			generation := nibNodeGeneration(rec)
+			taskID = nibTaskID(cur.RunID, canon, NibTaskRoleWorker, generation)
+			rec.TaskID = taskID
+			rec.Generation = generation
+		}
+		rec.ControlVersion++
+		targets = append(targets, nibControlTarget{
+			canon:          canon,
+			taskID:         taskID,
+			generation:     nibNodeGeneration(rec),
+			controlVersion: rec.ControlVersion,
+		})
+	}
+	if len(targets) > 0 {
+		if err := a.saveStateLocked(ctx, cur); err != nil {
+			return nil, err
+		}
+	}
+	return targets, nil
+}
+
+// nibNodeHasOutstandingDispatch reports whether a node owns a submission whose TaskID has not
+// been folded from a SubmitTask reply yet.
+func nibNodeHasOutstandingDispatch(rec *nodeStateRecord) bool {
+	if rec == nil {
+		return false
+	}
+	return rec.Status == node.StatusQueuedSlot || rec.Status == node.StatusRunning ||
+		rec.SubmitUnconfirmed || rec.ResumeInFlight
+}
+
+// isNibTaskNotFound reports nib's authoritative missing-task response, which means a parked
+// task identity was never created (for example a pre-submit pause tombstone intercepted it).
+func isNibTaskNotFound(err error) bool {
+	var apiErr *nibclient.APIError
+	return errors.As(err, &apiErr) && apiErr.Code == "TASK_NOT_FOUND"
+}
+
+// isNibPreSubmitInterception reports nib's authoritative rejection of a submission blocked by a
+// pause/cancel tombstone, meaning no task exists at that generation.
+func isNibPreSubmitInterception(err error) bool {
+	var apiErr *nibclient.APIError
+	return errors.As(err, &apiErr) && apiErr.Code == "TASK_REJECTED" &&
+		strings.Contains(apiErr.Message, "pre-submit")
+}
+
+// BuildTaskSpec builds a deterministic, secret-reference-only TaskSpec.
+func (b *NibTaskBridge) BuildTaskSpec(req NibTaskRequest) (model.TaskSpec, error) {
+	role := req.Role
+	if role == "" {
+		role = NibTaskRoleWorker
+	}
+	owner := nibTaskOwner(req.RunID, req.NodeAddr, role)
+	payload := req.Payload
+	if len(payload) == 0 {
+		payload = json.RawMessage(`{}`)
+	}
+	if err := rejectSensitivePayload(payload, req.SensitiveValues); err != nil {
+		return model.TaskSpec{}, err
+	}
+	secretRefs, err := nibSecretRefs(req)
+	if err != nil {
+		return model.TaskSpec{}, err
+	}
+	spec := model.TaskSpec{
+		TaskID:     model.TaskID(owner, req.Generation),
+		Owner:      owner,
+		Executor:   NibWorkerExecutor,
+		Generation: req.Generation,
+		Priority:   req.Priority,
+		Resources:  req.Resources,
+		Payload:    payload,
+		Inputs:     append([]model.ArtifactRef(nil), req.Inputs...),
+		SecretRefs: secretRefs,
+	}
+	if err := spec.Validate(); err != nil {
+		return model.TaskSpec{}, fmt.Errorf("run: build nib task spec: %w", err)
+	}
+	return spec, nil
+}
+
+// BuildWorkerTaskSpec maps a legacy node dispatch request onto a nib TaskSpec.
+// The payload is the opaque sofa.worker.v1 attempt payload with its fence bound
+// to the deterministic TaskID and generation.
+func (b *NibTaskBridge) BuildWorkerTaskSpec(generation, epoch uint64, req *node.StartOrResumeReq) (model.TaskSpec, error) {
+	if req == nil {
+		return model.TaskSpec{}, errors.New("run: node dispatch request is nil")
+	}
+	if generation == 0 {
+		generation = 1
+	}
+	execReq, err := nibNodeExecutionRequest(req, epoch)
+	if err != nil {
+		return model.TaskSpec{}, err
+	}
+	taskID := nibTaskID(req.RunID, req.NodeAddr, NibTaskRoleWorker, generation)
+	assigned := nibworker.AssignedTask{
+		TaskID:     taskID,
+		Generation: generation,
+		Spec:       model.TaskSpec{TaskID: taskID, Generation: generation},
+	}
+	payload, err := runner.EncodeSofaWorkerTaskPayload(runner.NewSofaWorkerTaskPayload(assigned, execReq))
+	if err != nil {
+		return model.TaskSpec{}, fmt.Errorf("run: encode nib worker payload: %w", err)
+	}
+	sensitiveValues := workerSensitiveValues(req)
+	tokenRef, sshKeyRef := nibCredentialRefs(req)
+	providerRefs := collectNibProviderRefs(req.ModelProviders, execReq.Worker)
+	return b.BuildTaskSpec(NibTaskRequest{
+		RunID:           req.RunID,
+		NodeAddr:        req.NodeAddr,
+		Role:            NibTaskRoleWorker,
+		Namespace:       req.Namespace,
+		Generation:      generation,
+		Resources:       nibResourceRequest(req.RequiredArch, execReq.Worker, req.Sandboxes),
+		Payload:         payload,
+		Inputs:          nibPlanArchiveInputs(req.PlanBlobKey, req.PlanSHA256),
+		TokenRef:        tokenRef,
+		SSHKeyRef:       sshKeyRef,
+		ProviderRefs:    providerRefs,
+		RequiredEnvKeys: req.RequiredEnvKeys,
+		SensitiveValues: sensitiveValues,
+	})
+}
+
+// nibPlanArchiveInputs exposes the stored plan archive as a verifiable read-only task input.
+// The relative BundleDir in the payload selects the module/root directory inside the extracted
+// archive; the blob key and digest let the worker fetch and verify that archive.
+func nibPlanArchiveInputs(planBlobKey, planSHA256 string) []model.ArtifactRef {
+	key := strings.TrimSpace(planBlobKey)
+	if key == "" {
+		return nil
+	}
+	return []model.ArtifactRef{{
+		Name:    "plan",
+		BlobKey: key,
+		Digest:  strings.TrimSpace(planSHA256),
+	}}
+}
+
+// nibCredentialRefs prefers the top-level git credential refs and falls back to the Auth block.
+func nibCredentialRefs(req *node.StartOrResumeReq) (*string, *string) {
+	tokenRef := req.TokenRef
+	if tokenRef == nil {
+		tokenRef = req.Auth.TokenRef
+	}
+	sshKeyRef := req.SSHKeyRef
+	if sshKeyRef == nil {
+		sshKeyRef = req.Auth.SSHKeyRef
+	}
+	return tokenRef, sshKeyRef
+}
+
+// workerSensitiveValues gathers every value that must never appear plaintext in a serialized
+// TaskSpec.Payload: known sensitive input-variable values plus prompts explicitly marked sensitive.
+func workerSensitiveValues(req *node.StartOrResumeReq) []string {
+	values := append([]string(nil), req.SensitiveVarValues...)
+	if req.PromptSensitive && strings.TrimSpace(req.Prompt) != "" {
+		values = append(values, req.Prompt)
+	}
+	if req.SystemPromptSensitive && strings.TrimSpace(req.SystemPrompt) != "" {
+		values = append(values, req.SystemPrompt)
+	}
+	return values
+}
+
+// rejectSensitivePayload fails closed when a known sensitive value occurs verbatim in a serialized
+// payload. Both the raw and JSON-escaped forms are checked so quotes and newlines cannot mask a leak.
+func rejectSensitivePayload(payload json.RawMessage, sensitive []string) error {
+	if len(sensitive) == 0 {
+		return nil
+	}
+	encoded := string(payload)
+	for _, value := range sensitive {
+		if value == "" {
+			continue
+		}
+		if strings.Contains(encoded, value) || strings.Contains(encoded, jsonEscapeString(value)) {
+			return fmt.Errorf("%w: sensitive value must be replaced with an authorized reference before serialization",
+				ErrNibTaskPayloadSensitive)
+		}
+	}
+	return nil
+}
+
+func jsonEscapeString(value string) string {
+	raw, err := json.Marshal(value)
+	if err != nil || len(raw) < 2 {
+		return value
+	}
+	return string(raw[1 : len(raw)-1])
+}
+
+// collectNibProviderRefs returns the credential references of only the providers the effective
+// worker, QC round and applicable arbitration experts actually select. Requesting unrelated plan
+// providers makes nib resolve every one of them and reject the task when an unused source is
+// unauthorized.
+func collectNibProviderRefs(providers map[string]provider.Config, worker workerspec.Config) []string {
+	effective := effectiveNibProviderAddresses(worker)
+	seen := make(map[string]struct{})
+	var refs []string
+	for _, addr := range effective {
+		cfg, ok := lookupNibProviderConfig(providers, addr)
+		if !ok {
+			continue
+		}
+		for _, ref := range []*string{cfg.APIKeyRef, cfg.BearerTokenRef} {
+			name := strings.TrimSpace(derefString(ref))
+			if name == "" {
+				continue
+			}
+			if _, dup := seen[name]; dup {
+				continue
+			}
+			seen[name] = struct{}{}
+			refs = append(refs, name)
+		}
+	}
+	sort.Strings(refs)
+	return refs
+}
+
+// effectiveNibProviderAddresses resolves the work provider, effective QC provider and any
+// arbitrator expert provider overrides. An omitted expert provider inherits the worker provider;
+// an explicit null adds none.
+func effectiveNibProviderAddresses(worker workerspec.Config) []string {
+	seen := make(map[string]struct{})
+	add := func(addr string) {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			return
+		}
+		seen[addr] = struct{}{}
+	}
+	workAddr := workerspec.BlockAddress(worker.ModelProvider)
+	add(workAddr)
+	add(workerspec.EffectiveQCSettings(worker).ModelProvider)
+	if worker.QC != nil && worker.QC.ArbitratorConfig != nil && worker.QC.ArbitratorConfig.DuoReview != nil {
+		duo := worker.QC.ArbitratorConfig.DuoReview
+		for _, expert := range []struct {
+			provider cty.Value
+			set      bool
+		}{
+			{provider: duo.Expert1.ModelProvider, set: duo.Expert1.ModelProviderSet},
+			{provider: duo.Expert2.ModelProvider, set: duo.Expert2.ModelProviderSet},
+		} {
+			addr := workerspec.BlockAddress(expert.provider)
+			if addr != "" {
+				add(addr)
+			} else if !expert.set {
+				add(workAddr)
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for addr := range seen {
+		out = append(out, addr)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func lookupNibProviderConfig(providers map[string]provider.Config, addr string) (provider.Config, bool) {
+	if cfg, ok := providers[addr]; ok {
+		return cfg, true
+	}
+	if i := strings.LastIndex(addr, "."); i >= 0 {
+		if cfg, ok := providers[addr[i+1:]]; ok {
+			return cfg, true
+		}
+	}
+	return provider.Config{}, false
+}
+
+func nibNodeExecutionRequest(req *node.StartOrResumeReq, epoch uint64) (runner.NodeExecutionRequest, error) {
+	workerCfg, err := decodeNibWorkerConfig(req.Worker)
+	if err != nil {
+		return runner.NodeExecutionRequest{}, err
+	}
+	return runner.NodeExecutionRequest{
+		RunID:                 req.RunID,
+		NodeAddr:              req.NodeAddr,
+		Epoch:                 epoch,
+		RepoURL:               req.RepoURL,
+		BasedSource:           req.BasedSource,
+		BaseSHA:               req.BaseSHA,
+		Auth:                  req.Auth,
+		Worker:                workerCfg,
+		SystemPrompt:          req.SystemPrompt,
+		Prompt:                req.Prompt,
+		QCPrompt:              req.QCPrompt,
+		Sandboxes:             req.Sandboxes,
+		Harnesses:             req.Harnesses,
+		ModelProviders:        req.ModelProviders,
+		MCPServers:            req.MCPServers,
+		MCPResources:          req.MCPResources,
+		Tools:                 req.Tools,
+		ToolEnvs:              req.ToolEnvs,
+		Imports:               req.Imports,
+		BundleDir:             req.BundlePath,
+		TargetPlatform:        req.TargetPlatform,
+		MaxGatekeeperReworks:  req.MaxGatekeeperReworks,
+		MaxArtifactReworks:    req.MaxArtifactReworks,
+		StallTimeout:          req.StallTimeout,
+		WatchdogCheckInterval: req.WatchdogCheckInterval,
+	}, nil
+}
+
+func decodeNibWorkerConfig(raw json.RawMessage) (workerspec.Config, error) {
+	if len(raw) == 0 {
+		return workerspec.Config{}, nil
+	}
+	var cfg workerspec.Config
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return workerspec.Config{}, fmt.Errorf("run: decode worker config for nib task: %w", err)
+	}
+	return cfg, nil
+}
+
+func nibResourceRequest(arch string, worker workerspec.Config, sandboxes map[string]sandboxspec.SandboxConfig) model.ResourceRequest {
+	res := model.ResourceRequest{
+		Architecture: strings.TrimSpace(arch),
+		Tolerations:  append([]string(nil), worker.Tolerations...),
+	}
+	name := workerspec.BlockAddress(worker.Sandbox)
+	if name == "" {
+		name = nibCtyString(worker.Sandbox)
+	}
+	sb, ok := sandboxes[name]
+	if !ok {
+		return res
+	}
+	demand := sandboxspec.SchedulerDemandFor(sb)
+	res.MilliCPU = demand.MilliCPU
+	res.MemoryBytes = int64(demand.MemoryBytes)
+	res.GPUCount = nibGPUCount(demand)
+	res.Affinities = nibResourceAffinities(demand)
+	res.HostOnly = strings.TrimSpace(sb.Runtime) == sandboxspec.HostRuntime
+	return res
+}
+
+func nibGPUCount(demand sandboxspec.SchedulerDemand) int {
+	count := 0
+	for _, device := range demand.Devices {
+		if nibIsGPUDevice(device.Name) {
+			count += device.Count
+		}
+	}
+	return count
+}
+
+// nibIsGPUDevice recognizes bare "gpu", "gpu.<model>", and vendor-qualified names such as
+// "nvidia/gpu" or "nvidia/gpu/a100" whose type segment is gpu.
+func nibIsGPUDevice(name string) bool {
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(name)), "/")
+	if len(parts) == 0 {
+		return false
+	}
+	typeSegment := parts[0]
+	if len(parts) > 1 {
+		typeSegment = parts[1]
+	}
+	return typeSegment == "gpu" || strings.HasPrefix(typeSegment, "gpu.")
+}
+
+func nibResourceAffinities(demand sandboxspec.SchedulerDemand) []model.Affinity {
+	var out []model.Affinity
+	for _, affinity := range demand.Affinities {
+		attr := strings.TrimSpace(affinity.LTarget)
+		val := strings.TrimSpace(affinity.RTarget)
+		if attr == "" || val == "" {
+			continue
+		}
+		if affinity.Operand != "==" && affinity.Operand != "=" {
+			continue
+		}
+		weight := affinity.Weight
+		if weight < -100 || weight > 100 {
+			continue
+		}
+		out = append(out, model.Affinity{
+			Attribute: attr,
+			Value:     val,
+			Weight:    weight,
+		})
+	}
+	return out
+}
+
+func nibCtyString(v cty.Value) string {
+	if v.IsNull() || !v.IsKnown() || v.Type() != cty.String {
+		return ""
+	}
+	return v.AsString()
+}
+
+func nibSecretRefs(req NibTaskRequest) ([]model.SecretRef, error) {
+	refs := make([]model.SecretRef, 0, 2+len(req.ProviderRefs)+len(req.RequiredEnvKeys))
+	byName := make(map[string]int, cap(refs))
+	inputs := make([]nibSecretInput, 0, cap(refs))
+	if source := strings.TrimSpace(derefString(req.TokenRef)); source != "" {
+		inputs = append(inputs, nibSecretInput{name: source, source: source, scope: model.SecretScopeGitCredHelper})
+	}
+	if source := strings.TrimSpace(derefString(req.SSHKeyRef)); source != "" {
+		inputs = append(inputs, nibSecretInput{name: source, source: source, scope: model.SecretScopeGitCredHelper})
+	}
+	for _, ref := range req.ProviderRefs {
+		if ref = strings.TrimSpace(ref); ref != "" {
+			inputs = append(inputs, nibSecretInput{name: ref, source: ref, scope: model.SecretScopeLLMProxy})
+		}
+	}
+	for _, key := range req.RequiredEnvKeys {
+		if key = strings.TrimSpace(key); key != "" {
+			inputs = append(inputs, nibSecretInput{name: key, source: key, scope: model.SecretScopeRedactOnly})
+		}
+	}
+	for _, in := range inputs {
+		var err error
+		refs, err = appendNibSecretRef(refs, byName, in)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return refs, nil
+}
+
+type nibSecretInput struct {
+	name   string
+	source string
+	scope  string
+}
+
+// appendNibSecretRef adds one logical ref, allowing a stronger credential scope to replace a
+// redact_only entry for the same secret while rejecting genuinely conflicting scopes.
+func appendNibSecretRef(refs []model.SecretRef, byName map[string]int, in nibSecretInput) ([]model.SecretRef, error) {
+	name := strings.TrimSpace(in.name)
+	source := strings.TrimSpace(in.source)
+	if name == "" || source == "" {
+		return refs, nil
+	}
+	if idx, exists := byName[name]; exists {
+		if refs[idx].Source != source {
+			return nil, fmt.Errorf("run: conflicting secret ref %q", name)
+		}
+		if refs[idx].Scope == in.scope || in.scope == model.SecretScopeRedactOnly {
+			return refs, nil
+		}
+		if refs[idx].Scope == model.SecretScopeRedactOnly {
+			refs[idx].Scope = in.scope
+			return refs, nil
+		}
+		return nil, fmt.Errorf("run: conflicting secret ref %q scopes %q and %q", name, refs[idx].Scope, in.scope)
+	}
+	ref := model.SecretRef{Name: name, Source: source, Scope: in.scope}
+	if err := ref.Validate(); err != nil {
+		return nil, fmt.Errorf("run: secret ref %q: %w", name, err)
+	}
+	byName[name] = len(refs)
+	return append(refs, ref), nil
+}
+
+func derefString(v *string) string {
+	if v == nil {
+		return ""
+	}
+	return *v
+}
+
+// DispatchWorker builds and submits the task for one node dispatch.
+func (b *NibTaskBridge) DispatchWorker(ctx context.Context, generation, epoch uint64, req *node.StartOrResumeReq) (*task.SubmitTaskResp, string, error) {
+	spec, err := b.BuildWorkerTaskSpec(generation, epoch, req)
+	if err != nil {
+		return nil, "", err
+	}
+	issuedAt := b.clock()
+	resp, err := b.Submit(ctx, spec, nibclient.SubmitTaskOptions{IssuedAt: issuedAt})
+	if err != nil {
+		return nil, spec.TaskID, err
+	}
+	return resp, spec.TaskID, nil
+}
+
+// Submit sends a constructed TaskSpec through nib/client.
+func (b *NibTaskBridge) Submit(ctx context.Context, spec model.TaskSpec, opts nibclient.SubmitTaskOptions) (*task.SubmitTaskResp, error) {
+	if b == nil || b.client == nil {
+		return nil, ErrNibTaskClientMissing
+	}
+	return b.client.SubmitTask(ctx, spec, opts)
+}
+
+// GetTask reads nib's authoritative task snapshot for superseded-control reconciliation.
+func (b *NibTaskBridge) GetTask(ctx context.Context, taskID string, generation uint64) (*task.GetTaskResp, error) {
+	if b == nil || b.client == nil {
+		return nil, ErrNibTaskClientMissing
+	}
+	return b.client.GetTask(ctx, taskID, generation)
+}
+
+// Pause requests a cooperative pause for a task generation.
+func (b *NibTaskBridge) Pause(ctx context.Context, taskID string, generation, controlVersion uint64, reason string) (*task.PauseTaskResp, error) {
+	if b == nil || b.client == nil {
+		return nil, ErrNibTaskClientMissing
+	}
+	return b.client.PauseTask(ctx, task.PauseTaskReq{
+		TaskID:         taskID,
+		Generation:     generation,
+		ControlVersion: controlVersion,
+		Reason:         reason,
+	})
+}
+
+// Cancel cancels an active task generation or intercepts an unsubmitted one.
+func (b *NibTaskBridge) Cancel(ctx context.Context, taskID string, generation, controlVersion uint64, reason string) (*task.CancelTaskResp, error) {
+	if b == nil || b.client == nil {
+		return nil, ErrNibTaskClientMissing
+	}
+	return b.client.CancelTask(ctx, task.CancelTaskReq{
+		TaskID:         taskID,
+		Generation:     generation,
+		ControlVersion: controlVersion,
+		Reason:         reason,
+	})
+}
+
+// Resume validates the two-key fence before sending ResumeTask to nib/client.
+func (b *NibTaskBridge) Resume(ctx context.Context, req NibResumeRequest) (*task.ResumeTaskResp, error) {
+	if b == nil || b.client == nil {
+		return nil, ErrNibTaskClientMissing
+	}
+	if err := validateNibResumeFence(req); err != nil {
+		return nil, err
+	}
+	resumedAt := req.ResumedAt
+	if resumedAt.IsZero() {
+		resumedAt = b.clock()
+	}
+	return b.client.ResumeTask(ctx, task.ResumeTaskReq{
+		TaskID:         req.TaskID,
+		Generation:     req.Generation,
+		ControlVersion: req.ControlVersion,
+		DecisionID:     req.DecisionID,
+		ResumedAt:      resumedAt,
+	})
+}
+
+func validateNibResumeFence(req NibResumeRequest) error {
+	if strings.TrimSpace(req.TaskID) == "" || req.Generation == 0 {
+		return fmt.Errorf("%w: task id and generation are required", ErrNibResumeFenceInvalid)
+	}
+	if req.ControlVersion <= req.AppliedControlVersion {
+		return fmt.Errorf("%w: control version %d must advance past %d",
+			ErrNibResumeFenceInvalid, req.ControlVersion, req.AppliedControlVersion)
+	}
+	return validateNibDecisionFence(req)
+}
+
+func validateNibDecisionFence(req NibResumeRequest) error {
+	decisionID := strings.TrimSpace(req.DecisionID)
+	pendingID := strings.TrimSpace(req.PendingDecisionID)
+	if req.RequireDecision && decisionID == "" {
+		return fmt.Errorf("%w: decision id is required", ErrNibResumeFenceInvalid)
+	}
+	if decisionID != "" && (pendingID == "" || decisionID != pendingID) {
+		return fmt.Errorf("%w: decision id %q does not match an authoritative pending key",
+			ErrNibResumeFenceInvalid, decisionID)
+	}
+	if pendingID != "" && decisionID == "" {
+		return fmt.Errorf("%w: pending decision id %q requires a matching decision id",
+			ErrNibResumeFenceInvalid, pendingID)
+	}
+	return nil
+}
+
+// nibTaskStatusToNodeStatus maps nib's closed task enumeration onto RunActor's node status.
+func nibTaskStatusToNodeStatus(status model.TaskStatus) node.NodeStatus {
+	switch status {
+	case model.TaskStatusQueued, model.TaskStatusClaiming, model.TaskStatusLaunching:
+		return node.StatusQueuedSlot
+	case model.TaskStatusRunning:
+		return node.StatusRunning
+	case model.TaskStatusWaitingHuman, model.TaskStatusDecisionAnswered:
+		return node.StatusWaitingHuman
+	case model.TaskStatusPausing:
+		return node.StatusRunning
+	case model.TaskStatusPaused:
+		return node.StatusPaused
+	case model.TaskStatusSucceeded:
+		return node.StatusSucceeded
+	case model.TaskStatusFailed, model.TaskStatusCanceled:
+		return node.StatusFailed
+	default:
+		return node.StatusPending
+	}
+}
+
+// nibSubmitRespToStartResp adapts a nib SubmitTaskResp to the RunActor fold shape.
+func nibSubmitRespToStartResp(resp *task.SubmitTaskResp, epoch uint64) *node.StartOrResumeResp {
+	if resp == nil {
+		return nil
+	}
+	return &node.StartOrResumeResp{
+		Accepted:     resp.Accepted,
+		Epoch:        epoch,
+		Status:       nibTaskStatusToNodeStatus(resp.Status),
+		ErrorMessage: resp.Reason,
+	}
+}
+
+// nibResumeRespToStartResp adapts a nib ResumeTaskResp to the RunActor dispatch fold shape.
+func nibResumeRespToStartResp(resp *task.ResumeTaskResp, epoch uint64) *node.StartOrResumeResp {
+	if resp == nil {
+		return nil
+	}
+	return &node.StartOrResumeResp{
+		Accepted:     resp.Accepted,
+		Epoch:        epoch,
+		Status:       nibTaskStatusToNodeStatus(resp.Status),
+		ErrorMessage: resp.Reason,
+	}
+}

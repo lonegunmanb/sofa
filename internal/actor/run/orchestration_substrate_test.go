@@ -251,10 +251,15 @@ func TestSubstrateCooperativePauseAndResume(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, res.pausingTick.force, "an expired grace window forces the straggler")
 	assert.Equal(t, []string{"worker.first"}, res.pausingTick.forceNodes)
-	assert.Equal(t, RunStatusPaused, st.Status)
+	assert.Equal(t, RunStatusPausing, st.Status,
+		"grace expiry must remain PAUSING until cancellation is confirmed")
+	assert.True(t, st.ForcePause)
 
-	// The forced pause terminates the worker; the resume reducer rewinds it without a checkpoint.
+	// Confirming the forced cancellation settles the run; the resume reducer rewinds the worker.
 	st.Nodes["worker.first"].Status = node.StatusPaused
+	assert.False(t, a.settlePausedRunLocked(context.Background(), st))
+	assert.Equal(t, RunStatusPaused, st.Status)
+	assert.False(t, st.ForcePause)
 	require.Empty(t, a.applyResumeReducerLocked(st))
 	assert.False(t, st.ManualPaused)
 	assert.Equal(t, RunStatusRunning, st.Status)

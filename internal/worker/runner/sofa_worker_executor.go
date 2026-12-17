@@ -8,6 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -1558,6 +1561,7 @@ type workerRunBundle struct {
 	secrets      nibworker.SecretAccess
 	proxy        *llmProxyInfo
 	flushEvents  func()
+	cleanup      func()
 }
 
 // Execute runs one sofa.worker.v1 assignment.
@@ -1578,6 +1582,9 @@ func (e *SofaWorkerExecutor) Execute(ctx context.Context, task nibworker.Assigne
 	bundle, err := e.prepareRun(ctx, task, payload, rt, newAttemptScope(task.Generation, task.Attempt))
 	if err != nil {
 		return failedExecutorOutcome("sofa worker prepare", err)
+	}
+	if bundle.cleanup != nil {
+		defer bundle.cleanup()
 	}
 	workerRunner, err := NewWorkerRunner(bundle.deps)
 	if err != nil {
@@ -1617,6 +1624,10 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 	if err != nil {
 		return nil, err
 	}
+	bundleDir, cleanup, err := materializeTaskBundle(ctx, task, payload, blobStore)
+	if err != nil {
+		return nil, err
+	}
 	gitAdapter := e.resolveGitAdapter(lookup.gitLookup, scope, runtimePrepareGitAuth(rt))
 	baseEngine := e.baseSandboxEngine(gitAdapter)
 	sandboxEngine := e.resolveSandboxEngine(baseEngine, proxy)
@@ -1626,6 +1637,7 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 		return nil, err
 	}
 	request := buildNodeExecutionRequest(ctx, payload, lookup.runtimeLookup, lookup.pluginLookup, rt)
+	request.BundleDir = bundleDir
 	request.RequiredCheckpointSeq = task.CheckpointSeq
 	emitEvent, flushEvents := forwardHarnessEvents(ctx, rt.Events(), secretAccess)
 	request.OnEvent = emitEvent
@@ -1636,6 +1648,7 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 		secrets:      secretAccess,
 		proxy:        proxy,
 		flushEvents:  flushEvents,
+		cleanup:      cleanup,
 		controlPlane: controlPlane,
 		deps: WorkerRunnerDeps{
 			ControlPlane:    controlPlane,
@@ -1646,6 +1659,104 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 			ToolExecFactory: toolExecFactoryFor(baseEngine, sandboxEngine),
 		},
 	}, nil
+}
+
+// materializeTaskBundle resolves the plan archive input into a verified extracted bundle directory.
+// When no plan input is present, the payload's pre-resolved bundle directory is preserved.
+func materializeTaskBundle(ctx context.Context, task nibworker.AssignedTask, payload SofaWorkerTaskPayload, store blob.Store) (string, func(), error) {
+	if err := validateTaskBundlePath(payload.BundleDir); err != nil {
+		return "", nil, err
+	}
+	ref, ok := taskPlanArtifact(task.Spec.Inputs)
+	if !ok {
+		return payload.BundleDir, nil, nil
+	}
+	digest := strings.TrimSpace(ref.Digest)
+	if digest == "" {
+		return "", nil, errors.New("sofa executor: plan artifact requires a digest")
+	}
+	root, err := os.MkdirTemp("", "sofa-bundle-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("sofa executor: create bundle root: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(root) }
+	archivePath := filepath.Join(root, "plan.sofaplan")
+	if err := fetchVerifiedPlanArchive(ctx, planInputStore(store), ref.BlobKey, digest, archivePath); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	extractDir := filepath.Join(root, "bundle")
+	if err := os.MkdirAll(extractDir, 0o700); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("sofa executor: create bundle extract dir: %w", err)
+	}
+	loaded, err := plan.LoadArchive(archivePath, extractDir, plan.LoadArchiveOptions{})
+	if err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("sofa executor: extract plan archive: %w", err)
+	}
+	return loaded.ExtractDir, cleanup, nil
+}
+
+func taskPlanArtifact(inputs []model.ArtifactRef) (model.ArtifactRef, bool) {
+	for _, input := range inputs {
+		if strings.TrimSpace(input.Name) == "plan" && strings.TrimSpace(input.BlobKey) != "" {
+			return input, true
+		}
+	}
+	return model.ArtifactRef{}, false
+}
+
+// planInputStore resolves TaskSpec.Inputs against the shared blob namespace. Attempt-scoped
+// wrappers only fence executor writes and artifact publication; a plan archive reference supplied
+// by the control plane is keyed by the run plan path rather than an attempt-local path.
+func planInputStore(store blob.Store) blob.Store {
+	if scoped, ok := store.(*attemptScopedBlobStore); ok {
+		return scoped.inner
+	}
+	return store
+}
+
+func fetchVerifiedPlanArchive(ctx context.Context, store blob.Store, key, digest, target string) error {
+	reader, _, err := store.Get(ctx, key, digest)
+	if err != nil {
+		return fmt.Errorf("sofa executor: fetch plan archive %q: %w", key, err)
+	}
+	defer func() { _ = reader.Close() }()
+	file, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("sofa executor: create plan archive file: %w", err)
+	}
+	hasher := sha256.New()
+	_, copyErr := io.Copy(io.MultiWriter(file, hasher), reader)
+	closeErr := file.Close()
+	if copyErr != nil {
+		return fmt.Errorf("sofa executor: copy plan archive: %w", copyErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("sofa executor: close plan archive: %w", closeErr)
+	}
+	actual := hex.EncodeToString(hasher.Sum(nil))
+	if !strings.EqualFold(actual, digest) {
+		return fmt.Errorf("sofa executor: plan archive digest mismatch: expected %s, got %s", digest, actual)
+	}
+	return nil
+}
+
+func validateTaskBundlePath(bundlePath string) error {
+	trimmed := strings.TrimSpace(bundlePath)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.Contains(trimmed, `\`) || strings.HasPrefix(trimmed, "/") ||
+		(len(trimmed) >= 2 && trimmed[1] == ':') {
+		return fmt.Errorf("sofa executor: invalid bundle path %q", bundlePath)
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return fmt.Errorf("sofa executor: invalid bundle path %q", bundlePath)
+	}
+	return nil
 }
 
 func proxyToken(proxy *llmProxyInfo) string {

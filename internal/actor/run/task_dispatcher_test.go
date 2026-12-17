@@ -242,6 +242,7 @@ func newProbeRunActor(t *testing.T, runID string, sm actor.StateManagerContext, 
 	if opts.Clock == nil {
 		opts.Clock = func() time.Time { return time.Now().UTC() }
 	}
+	opts = withCompatNibClient(opts)
 	a := NewRunActor(opts)
 	a.SetID(runID)
 	a.SetStateManager(sm)
