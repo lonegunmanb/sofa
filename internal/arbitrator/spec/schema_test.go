@@ -2,6 +2,7 @@ package spec
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -172,6 +173,7 @@ func TestArbitratorMinimalConfigAppliesDefaults(t *testing.T) {
 	require.Equal(t, "default", planned.Name)
 	require.NotNil(t, planned.DuoReview)
 	require.Equal(t, DefaultTriggerAfterRound, planned.DuoReview.TriggerAfterRound)
+	require.Equal(t, DefaultMaxArbitrations, planned.DuoReview.MaxArbitrations)
 	require.Equal(t, DefaultFreshQCAfterArbitration, planned.DuoReview.FreshQCAfterArbitration)
 	require.Equal(t, DefaultRequireHumanOnOverride, planned.DuoReview.RequireHumanConfirmOnOverride)
 
@@ -217,6 +219,7 @@ locals {
 
 arbitrator "duo_review" "strict" {
   trigger_after_round               = 3
+  max_arbitrations                  = 4
   fresh_qc_after_arbitration        = false
   require_human_confirm_on_override = true
 
@@ -253,6 +256,7 @@ arbitrator "duo_review" "strict" {
 
 	planned := cfg.mustPlanned(t, TypeDuoReview, "strict")
 	require.Equal(t, 3, planned.DuoReview.TriggerAfterRound)
+	require.Equal(t, 4, planned.DuoReview.MaxArbitrations)
 	require.False(t, planned.DuoReview.FreshQCAfterArbitration)
 	require.True(t, planned.DuoReview.RequireHumanConfirmOnOverride)
 
@@ -481,6 +485,27 @@ func TestArbitratorTriggerAfterRoundMustBePositive(t *testing.T) {
 	}
 }
 
+func TestArbitratorMaxArbitrationsValidation(t *testing.T) {
+	for name, want := range map[string]int{"one": 1, "two": 2, "five": 5} {
+		t.Run("valid_"+name, func(t *testing.T) {
+			cfg := mustArbitratorConfig(t, minimalDuoReview(fmt.Sprintf("  max_arbitrations = %d", want)))
+			planned := cfg.mustPlanned(t, TypeDuoReview, "default")
+			require.Equal(t, want, planned.DuoReview.MaxArbitrations)
+		})
+	}
+	for name, value := range map[string]string{
+		"zero":       "0",
+		"negative":   "-1",
+		"fractional": "1.5",
+		"string":     `"2"`,
+	} {
+		t.Run("invalid_"+name, func(t *testing.T) {
+			requireArbitratorError(t, minimalDuoReview("  max_arbitrations = "+value),
+				`arbitrator "duo_review" "default" max_arbitrations must be a positive integer`)
+		})
+	}
+}
+
 func TestArbitratorAllowsMetaArgumentsAndBlocks(t *testing.T) {
 	cfg := mustArbitratorConfig(t, `
 locals {
@@ -678,6 +703,7 @@ locals {
 
 arbitrator "duo_review" "default" {
   trigger_after_round = 3
+  max_arbitrations    = 5
 
   expert1 {
     harness = local.harness_claude
@@ -701,11 +727,34 @@ arbitrator "duo_review" "default" {
 	require.Equal(t, original.Name, decoded.Name)
 	require.NotNil(t, decoded.DuoReview)
 	require.Equal(t, original.DuoReview.TriggerAfterRound, decoded.DuoReview.TriggerAfterRound)
+	require.Equal(t, 5, decoded.DuoReview.MaxArbitrations)
 	require.Equal(t, original.DuoReview.FreshQCAfterArbitration, decoded.DuoReview.FreshQCAfterArbitration)
 	require.Equal(t, original.DuoReview.RequireHumanConfirmOnOverride, decoded.DuoReview.RequireHumanConfirmOnOverride)
 	require.True(t, decoded.DuoReview.Expert1.Harness.RawEquals(original.DuoReview.Expert1.Harness))
 	require.Equal(t, original.DuoReview.Expert1.HarnessName, decoded.DuoReview.Expert1.HarnessName)
 	require.Equal(t, original.DuoReview.Expert2.Model, decoded.DuoReview.Expert2.Model)
+}
+
+func TestArbitratorConfigJSONDefaultsOmittedMaxArbitrations(t *testing.T) {
+	original := mustArbitratorConfig(t, minimalDuoReview("")).mustPlanned(t, TypeDuoReview, "default")
+	encoded, err := json.Marshal(original)
+	require.NoError(t, err)
+
+	var wire map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(encoded, &wire))
+	var duo map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(wire["duo_review"], &duo))
+	require.Contains(t, duo, "max_arbitrations")
+	delete(duo, "max_arbitrations")
+	wire["duo_review"], err = json.Marshal(duo)
+	require.NoError(t, err)
+	legacy, err := json.Marshal(wire)
+	require.NoError(t, err)
+
+	var decoded ArbitratorConfig
+	require.NoError(t, json.Unmarshal(legacy, &decoded))
+	require.NotNil(t, decoded.DuoReview)
+	require.Equal(t, DefaultMaxArbitrations, decoded.DuoReview.MaxArbitrations)
 }
 
 func TestArbitratorConfigCloneIsIndependent(t *testing.T) {
@@ -732,13 +781,16 @@ arbitrator "duo_review" "default" {
 	cloned.DuoReview.Expert1.Skills[0] = "mutated"
 	cloned.DuoReview.Expert1.ToolCallQuota["tool_a"] = 99
 	cloned.DuoReview.TriggerAfterRound = 42
+	cloned.DuoReview.MaxArbitrations = 99
 
 	require.Equal(t, []string{"tool_a"}, original.DuoReview.Expert1.ToolIDs)
 	require.Equal(t, []string{"s1"}, original.DuoReview.Expert1.Skills)
 	require.Equal(t, 1, original.DuoReview.Expert1.ToolCallQuota["tool_a"])
 	require.Equal(t, DefaultTriggerAfterRound, original.DuoReview.TriggerAfterRound)
+	require.Equal(t, DefaultMaxArbitrations, original.DuoReview.MaxArbitrations)
 
 	// ArbitratorConfig() must never hand out its internal pointer.
 	fresh := cfg.mustPlanned(t, TypeDuoReview, "default")
 	assert.Equal(t, DefaultTriggerAfterRound, fresh.DuoReview.TriggerAfterRound)
+	assert.Equal(t, DefaultMaxArbitrations, fresh.DuoReview.MaxArbitrations)
 }

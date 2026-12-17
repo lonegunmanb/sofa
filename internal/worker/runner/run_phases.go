@@ -477,52 +477,73 @@ func (r *WorkerRunner) handleQCRevise(ctx context.Context, st *runState, qcRes s
 
 func (r *WorkerRunner) maybeRunArbitration(ctx context.Context, st *runState, qcRes session.QCResult) (NodeOutcome, loopAction, bool, error) {
 	duo := st.cfg.duo
-	if duo == nil || st.qcRound != duo.TriggerAfterRound || st.arbitrationExecuted {
+	if duo == nil {
 		return NodeOutcome{}, loopNext, false, nil
 	}
-	st.arbitrationExecuted = true
-	arbRes, arbErr := r.runDuoReviewArbitration(ctx, duoReviewArbitrationParams{
-		Req:               st.req,
-		Round:             st.qcRound,
-		Criteria:          st.qcCriteria,
-		Ledger:            st.qcLedger,
-		QCSummary:         qcRes.Verdict.Summary,
-		ResultJSON:        st.resultJSON,
-		GatekeeperResults: st.gatekeeperResults,
-		QCSandbox:         st.cfg.qcSandbox,
-		Platform:          st.qcPlatform,
-		HostOS:            st.cfg.hostOS,
-		LookupEnv:         st.cfg.lookupEnv,
-		HasWorkProvider:   st.cfg.hasWorkProvider,
-		WorkProvider:      st.cfg.workProvider,
-		ExecRoot:          st.roots.execRoot,
-		BaseSHA:           st.baseSHA,
-		WorkspaceDir:      st.qcWorkspaceDir,
-		ArtifactsDir:      st.qcArtifactsDir,
-		ImportsDir:        st.qcImportsDir,
-		NodeContainer:     st.nodeContainer,
-	})
+	maxArbitrations := effectiveMaxArbitrations(duo)
+	used := qcLedgerArbitrationsUsed(st.qcLedger)
+	if used >= maxArbitrations {
+		outcome, err := r.pauseForArbitrationExhaustion(ctx, st, qcRes, used, maxArbitrations)
+		return outcome, loopReturn, true, err
+	}
+	if st.qcRound < duo.TriggerAfterRound {
+		return NodeOutcome{}, loopNext, false, nil
+	}
+	outcome, action, err := r.runArbitrationRound(ctx, st, qcRes, duo.FreshQCAfterArbitration)
+	return outcome, action, true, err
+}
+
+func (r *WorkerRunner) runArbitrationRound(ctx context.Context, st *runState, qcRes session.QCResult, freshQC bool) (NodeOutcome, loopAction, error) {
+	arbRes, arbErr := r.runDuoReviewArbitration(ctx, st.duoReviewParams(qcRes))
 	if arbErr != nil {
 		outcome, failErr := failedOutcome(arbErr)
-		return outcome, loopReturn, true, failErr
+		return outcome, loopReturn, failErr
 	}
+	st.qcLedger.RecordArbitrationRun(arbRes.Outcome.Action == session.ArbitrationActionProceedE3 && freshQC)
+	st.arbitrationExecuted = true
+	if arbRes.Payload != nil {
+		arbRes.Payload.ArbitrationsUsed = st.qcLedger.ArbitrationsUsed()
+		arbRes.Payload.MaxArbitrations = effectiveMaxArbitrations(st.cfg.duo)
+	}
+	if persistErr := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); persistErr != nil {
+		outcome, failErr := failedOutcome(persistErr)
+		return outcome, loopReturn, failErr
+	}
+	return r.routeArbitrationOutcome(ctx, st, qcRes, arbRes, freshQC)
+}
+
+func (s *runState) duoReviewParams(qcRes session.QCResult) duoReviewArbitrationParams {
+	return duoReviewArbitrationParams{
+		Req:               s.req,
+		Round:             s.qcRound,
+		Criteria:          s.qcCriteria,
+		Ledger:            s.qcLedger,
+		QCSummary:         qcRes.Verdict.Summary,
+		ResultJSON:        s.resultJSON,
+		GatekeeperResults: s.gatekeeperResults,
+		QCSandbox:         s.cfg.qcSandbox,
+		Platform:          s.qcPlatform,
+		HostOS:            s.cfg.hostOS,
+		LookupEnv:         s.cfg.lookupEnv,
+		HasWorkProvider:   s.cfg.hasWorkProvider,
+		WorkProvider:      s.cfg.workProvider,
+		ExecRoot:          s.roots.execRoot,
+		BaseSHA:           s.baseSHA,
+		WorkspaceDir:      s.qcWorkspaceDir,
+		ArtifactsDir:      s.qcArtifactsDir,
+		ImportsDir:        s.qcImportsDir,
+		NodeContainer:     s.nodeContainer,
+	}
+}
+
+func (r *WorkerRunner) routeArbitrationOutcome(ctx context.Context, st *runState, qcRes session.QCResult, arbRes *duoReviewArbitrationResult, freshQC bool) (NodeOutcome, loopAction, error) {
 	switch arbRes.Outcome.Action {
 	case session.ArbitrationActionPassOverride:
-		st.qcLedger.MarkArbitrationExecuted(false)
-		if persistErr := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); persistErr != nil {
-			outcome, failErr := failedOutcome(persistErr)
-			return outcome, loopReturn, true, failErr
-		}
 		st.lastQCSessionID = ""
 		st.stripRepairHints = false
-		return NodeOutcome{}, loopNext, true, nil
+		return NodeOutcome{}, loopNext, nil
 	case session.ArbitrationActionProceedE3:
-		st.qcLedger.MarkArbitrationExecuted(duo.FreshQCAfterArbitration)
-		if persistErr := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); persistErr != nil {
-			outcome, failErr := failedOutcome(persistErr)
-			return outcome, loopReturn, true, failErr
-		}
-		st.forceFreshNextQC = duo.FreshQCAfterArbitration
+		st.forceFreshNextQC = freshQC
 		st.lastQCSessionID = ""
 		st.stripRepairHints = true
 		st.reworkPrompt = appendQCListIssuesRecoveryHint(session.FormatArbitrationReworkPrompt(session.ArbitrationReworkPromptInput{
@@ -532,37 +553,41 @@ func (r *WorkerRunner) maybeRunArbitration(ctx context.Context, st *runState, qc
 			Expert1:     &arbRes.Expert1,
 			Expert2:     &arbRes.Expert2,
 		}))
-		return NodeOutcome{}, loopContinue, true, nil
+		return NodeOutcome{}, loopContinue, nil
 	default:
 		outcome, err := r.pauseForArbitration(ctx, st, arbRes)
-		return outcome, loopReturn, true, err
+		return outcome, loopReturn, err
 	}
 }
 
 func (r *WorkerRunner) pauseForArbitration(ctx context.Context, st *runState, arbRes *duoReviewArbitrationResult) (NodeOutcome, error) {
+	return r.pauseForArbitrationDecision(ctx, st, arbRes.Outcome.Reason, arbRes.Payload)
+}
+
+func (r *WorkerRunner) pauseForArbitrationExhaustion(ctx context.Context, st *runState, qcRes session.QCResult, used, maxArbitrations int) (NodeOutcome, error) {
+	payload := buildExhaustionArbitrationPayload(st.qcRound, qcRes, st.resultJSON, used, maxArbitrations)
+	return r.pauseForArbitrationDecision(ctx, st, payload.RouteReason, payload)
+}
+
+func (r *WorkerRunner) pauseForArbitrationDecision(ctx context.Context, st *runState, reason string, payload *ArbitrationDecisionPayload) (NodeOutcome, error) {
 	st.stripRepairHints = false
-	st.qcLedger.MarkArbitrationExecuted(false)
-	if persistErr := r.persistQCLedger(ctx, st.req.Epoch, st.qcLedger); persistErr != nil {
-		outcome, failErr := failedOutcome(persistErr)
-		return outcome, failErr
-	}
-	pauseRec, ckptErr := st.saveCheckpoint(ctx, pauseCheckpointDiary(st.lastDiary, nil, arbRes.Outcome.Reason))
+	pauseRec, ckptErr := st.saveCheckpoint(ctx, pauseCheckpointDiary(st.lastDiary, nil, reason))
 	if ckptErr != nil {
 		outcome, failErr := failedOutcome(ckptErr)
 		return outcome, failErr
 	}
-	if arbRes.Payload != nil {
-		arbRes.Payload.CheckpointSeq = pauseRec.Seq
-		arbRes.Payload.FinalSHA = pauseRec.FinalSHA
-		arbRes.Payload.HasArtifacts = pauseRec.ArtifactsSnapshot != nil
+	if payload != nil {
+		payload.CheckpointSeq = pauseRec.Seq
+		payload.FinalSHA = pauseRec.FinalSHA
+		payload.HasArtifacts = pauseRec.ArtifactsSnapshot != nil
 		if pauseRec.ArtifactsSnapshot != nil {
-			arbRes.Payload.ArtifactsSHA256 = pauseRec.ArtifactsSnapshot.SHA256
+			payload.ArtifactsSHA256 = pauseRec.ArtifactsSnapshot.SHA256
 		}
 	}
 	return NodeOutcome{
 		Status:              StatusWaitingHuman,
-		PauseReason:         arbRes.Outcome.Reason,
-		ArbitrationDecision: arbRes.Payload,
+		PauseReason:         reason,
+		ArbitrationDecision: payload,
 	}, nil
 }
 

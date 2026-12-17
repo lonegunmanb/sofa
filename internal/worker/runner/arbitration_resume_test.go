@@ -338,8 +338,9 @@ func TestWorkerRunnerClarifyAndReworkInjectsHumanFeedback(t *testing.T) {
 	assert.Contains(t, qcPrompts[0], "Human-approved plan")
 }
 
-// TestWorkerRunnerArbitrationResumeReworkDoesNotRerunExperts asserts the e3 revise keeps the
-// arbitration single-shot: the next QC rejection can never relaunch the experts.
+// TestWorkerRunnerArbitrationResumeReworkExhaustsBudgetWithoutRerunningExperts asserts the resumed
+// e3 rework preserves the persisted budget: the next QC rejection pauses for a human instead of
+// relaunching experts or resetting arbitrations_used.
 func TestWorkerRunnerArbitrationResumeReworkDoesNotRerunExperts(t *testing.T) {
 	ctx := context.Background()
 	cp, fakeGit, blobStore := seededDuoResumeCheckpoint(t, ctx)
@@ -350,17 +351,70 @@ func TestWorkerRunnerArbitrationResumeReworkDoesNotRerunExperts(t *testing.T) {
 		"work": workScript(&workPrompts, "still broken"),
 		"qc":   qcReviseScript(nil),
 	})
-	outcome, err := runArbitrationResume(t, cp, fakeGit, blobStore, launcher, duoWorkerConfig(2, 2, true, false, false),
+	worker := withMaxArbitrations(duoWorkerConfig(2, 2, true, false, false), 1)
+	outcome, err := runArbitrationResume(t, cp, fakeGit, blobStore, launcher, worker,
 		&runner.ArbitrationResumeDirective{
 			Action:       runner.ArbitrationDirectiveAdoptExpert1,
 			SelectedPlan: adoptedPlan,
 			TriggerRound: 2,
 		}, "")
 	require.NoError(t, err)
-	require.Equal(t, runner.StatusFailed, outcome.Status)
-	assert.Contains(t, outcome.FailureReason, "qc exhausted")
+	require.Equal(t, runner.StatusWaitingHuman, outcome.Status)
+	require.NotNil(t, outcome.ArbitrationDecision)
+	assert.True(t, outcome.ArbitrationDecision.IsBudgetExhausted)
+	assert.Equal(t, 1, outcome.ArbitrationDecision.ArbitrationsUsed)
+	assert.Equal(t, 1, outcome.ArbitrationDecision.MaxArbitrations)
 	assert.Zero(t, launcher.calls("expert1"), "arbitration is a once-per-execution decision")
 	assert.Zero(t, launcher.calls("expert2"))
 	require.NotEmpty(t, workPrompts)
 	assert.Contains(t, workPrompts[0], adoptedPlan)
+}
+
+func TestWorkerRunnerArbitrationResumeFailFailsWithoutLaunchingSessions(t *testing.T) {
+	ctx := context.Background()
+	cp, fakeGit, blobStore := seededDuoResumeCheckpoint(t, ctx)
+	launcher := newDuoLauncher(map[string]duoPhaseScript{})
+
+	outcome, err := runArbitrationResume(t, cp, fakeGit, blobStore, launcher,
+		duoWorkerConfig(2, 2, true, false, false),
+		&runner.ArbitrationResumeDirective{
+			Action:       runner.ArbitrationDirectiveFail,
+			TriggerRound: 2,
+		}, "")
+	require.NoError(t, err)
+	require.Equal(t, runner.StatusFailed, outcome.Status)
+	assert.Contains(t, outcome.FailureReason, "human operator chose fail")
+	assert.Empty(t, launcher.phases())
+}
+
+func TestWorkerRunnerArbitrationResumePreservesPersistedBudget(t *testing.T) {
+	ctx := context.Background()
+	cp, fakeGit, blobStore := seededDuoResumeCheckpointWithLedger(t, ctx, func(ledger *session.QCLedger) {
+		ledger.RecordArbitrationRun(false)
+		ledger.RecordArbitrationRun(true)
+	})
+	fakeGit.nextCommitSHAs = []string{shaCkpt2, shaCkpt3, testSHA(4)}
+
+	var workPrompts []string
+	launcher := newDuoLauncher(map[string]duoPhaseScript{
+		"work": workScript(&workPrompts, "reworked after clarification"),
+		"qc":   qcReviseScript(nil),
+	})
+	worker := withMaxArbitrations(duoWorkerConfig(2, 3, true, false, false), 2)
+	outcome, err := runArbitrationResume(t, cp, fakeGit, blobStore, launcher, worker,
+		&runner.ArbitrationResumeDirective{
+			Action:        runner.ArbitrationDirectiveClarifyAndRework,
+			HumanFeedback: humanFeedback,
+			TriggerRound:  2,
+		}, "")
+	require.NoError(t, err)
+	require.Equal(t, runner.StatusWaitingHuman, outcome.Status)
+	require.NotNil(t, outcome.ArbitrationDecision)
+	assert.True(t, outcome.ArbitrationDecision.IsBudgetExhausted)
+	assert.Equal(t, 2, outcome.ArbitrationDecision.ArbitrationsUsed)
+	assert.Equal(t, 2, outcome.ArbitrationDecision.MaxArbitrations)
+	assert.Zero(t, launcher.calls("expert1"))
+	assert.Zero(t, launcher.calls("expert2"))
+	require.NotEmpty(t, workPrompts)
+	assert.Contains(t, workPrompts[0], humanFeedback)
 }

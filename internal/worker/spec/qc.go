@@ -538,6 +538,9 @@ func ValidateQCArbitrator(scope string, effectiveQCHarness, effectiveQCModel str
 	if duo == nil {
 		return nil
 	}
+	if duo.MaxArbitrations < 1 {
+		return fmt.Errorf("%s: qc arbitrator %q max_arbitrations must be a positive integer", scope, qc.ArbitratorConfig.Address)
+	}
 	if qc.MaxQCRounds < duo.TriggerAfterRound+1 {
 		return fmt.Errorf(
 			"%s: qc max_qc_rounds (%d) must be at least trigger_after_round + 1 (%d) when arbitrator is configured",
@@ -640,11 +643,15 @@ func DecodeArbitratorConfigValue(scope string, val cty.Value) (*arbitratorspec.A
 	}
 	duo := arbitratorspec.DuoReviewConfig{
 		TriggerAfterRound:             arbitratorspec.DefaultTriggerAfterRound,
+		MaxArbitrations:               arbitratorspec.DefaultMaxArbitrations,
 		FreshQCAfterArbitration:       arbitratorspec.DefaultFreshQCAfterArbitration,
 		RequireHumanConfirmOnOverride: arbitratorspec.DefaultRequireHumanOnOverride,
 	}
 	if n, ok := intAttr(unmarked, "trigger_after_round"); ok {
 		duo.TriggerAfterRound = n
+	}
+	if n, ok := intAttr(unmarked, "max_arbitrations"); ok {
+		duo.MaxArbitrations = n
 	}
 	if b, ok := boolAttr(unmarked, "fresh_qc_after_arbitration"); ok {
 		duo.FreshQCAfterArbitration = b

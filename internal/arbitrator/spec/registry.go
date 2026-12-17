@@ -38,6 +38,8 @@ const (
 	DefaultFreshQCAfterArbitration = true
 	// DefaultRequireHumanOnOverride asks a human to confirm expert overrides.
 	DefaultRequireHumanOnOverride = false
+	// DefaultMaxArbitrations bounds how many duo-review arbitrations may run per node.
+	DefaultMaxArbitrations = 2
 )
 
 // Entry describes one registered arbitrator type.

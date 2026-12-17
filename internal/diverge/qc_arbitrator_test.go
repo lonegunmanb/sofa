@@ -43,6 +43,7 @@ func runtimeArbitratorObject(name string) cty.Value {
 		"type":                              cty.StringVal("duo_review"),
 		"name":                              cty.StringVal(name),
 		"trigger_after_round":               cty.NumberIntVal(2),
+		"max_arbitrations":                  cty.NumberIntVal(5),
 		"fresh_qc_after_arbitration":        cty.True,
 		"require_human_confirm_on_override": cty.False,
 		"expert1":                           runtimeExpertObject("local", "gpt-5-mini"),
@@ -149,6 +150,7 @@ qc {
 		require.NotNil(t, out.Worker.QC.ArbitratorConfig)
 		require.NotNil(t, out.Worker.QC.ArbitratorConfig.DuoReview)
 		require.Equal(t, "gpt-5-mini", out.Worker.QC.ArbitratorConfig.DuoReview.Expert1.Model)
+		require.Equal(t, 5, out.Worker.QC.ArbitratorConfig.DuoReview.MaxArbitrations)
 		require.Equal(t, 0, out.Worker.QC.MaxQCNegotiationRounds)
 	})
 

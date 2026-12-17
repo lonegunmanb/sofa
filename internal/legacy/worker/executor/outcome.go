@@ -57,6 +57,9 @@ type ArbitrationDecisionPayload struct {
 	RouteReason       string                     `json:"route_reason,omitempty"`
 	SplitReason       string                     `json:"split_reason,omitempty"`
 	IsOverrideConfirm bool                       `json:"is_override_confirm,omitempty"`
+	IsBudgetExhausted bool                       `json:"is_budget_exhausted,omitempty"`
+	ArbitrationsUsed  int                        `json:"arbitrations_used,omitempty"`
+	MaxArbitrations   int                        `json:"max_arbitrations,omitempty"`
 	FailedCriteria    []string                   `json:"failed_criteria,omitempty"`
 	QCSummary         string                     `json:"qc_summary,omitempty"`
 	Expert1           *session.ArbitratorOpinion `json:"expert1,omitempty"`
@@ -82,6 +85,8 @@ const (
 	ArbitrationDirectiveAdoptExpert2 ArbitrationDirectiveAction = "adopt_expert2"
 	// ArbitrationDirectiveClarifyAndRework reworks with the human clarification.
 	ArbitrationDirectiveClarifyAndRework ArbitrationDirectiveAction = "clarify_and_rework"
+	// ArbitrationDirectiveFail fails the node deterministically after an exhausted arbitration budget.
+	ArbitrationDirectiveFail ArbitrationDirectiveAction = "fail"
 )
 
 // ArbitrationResumeDirective is the durable human ruling the control plane forwards to the next

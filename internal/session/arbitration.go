@@ -91,10 +91,10 @@ func EvaluateDuoReview(in DuoReviewInput) (DuoReviewOutcome, error) {
 			Reason: "both experts overruled the QC verdict",
 		}, nil
 	case v1 == ArbitratorVerdictUpholdQC && v2 == ArbitratorVerdictUpholdQC:
-		if failedCriteriaSetsEqual(in.Expert1.FailedCriteria, in.Expert2.FailedCriteria) {
+		if failedCriteriaIntersect(in.Expert1.FailedCriteria, in.Expert2.FailedCriteria) {
 			return DuoReviewOutcome{
 				Action: ArbitrationActionProceedE3,
-				Reason: "both experts upheld the QC verdict on the same criteria",
+				Reason: "both experts upheld the QC verdict on overlapping failed criteria",
 			}, nil
 		}
 		return DuoReviewOutcome{
@@ -129,6 +129,22 @@ func normalizeFailedCriteria(criteria []string) []string {
 	return out
 }
 
-func failedCriteriaSetsEqual(a, b []string) bool {
-	return slices.Equal(normalizeFailedCriteria(a), normalizeFailedCriteria(b))
+func failedCriteriaIntersect(a, b []string) bool {
+	left := normalizeFailedCriteria(a)
+	right := normalizeFailedCriteria(b)
+	if len(left) == 0 || len(right) == 0 {
+		return false
+	}
+	i, j := 0, 0
+	for i < len(left) && j < len(right) {
+		switch {
+		case left[i] == right[j]:
+			return true
+		case left[i] < right[j]:
+			i++
+		default:
+			j++
+		}
+	}
+	return false
 }

@@ -319,6 +319,11 @@ func duoWorkerConfig(trigger, maxRounds int, fresh, confirm, withGatekeeper bool
 	}
 }
 
+func withMaxArbitrations(worker workerspec.Config, maxArbitrations int) workerspec.Config {
+	worker.QC.ArbitratorConfig.DuoReview.MaxArbitrations = maxArbitrations
+	return worker
+}
+
 func runDuoNode(t *testing.T, worker workerspec.Config, launcher *duoLauncher, engine *mockSandboxEngine) (runner.NodeOutcome, error) {
 	t.Helper()
 	ctx := context.Background()
@@ -529,14 +534,43 @@ func TestWorkerRunnerDuoReviewSplitPauses(t *testing.T) {
 			require.NotNil(t, outcome.ArbitrationDecision)
 			assert.Equal(t, tc.splitCause, outcome.ArbitrationDecision.SplitReason)
 			assert.False(t, outcome.ArbitrationDecision.IsOverrideConfirm)
+			assert.Equal(t, 1, outcome.ArbitrationDecision.ArbitrationsUsed)
+			assert.Equal(t, arbitratorspec.DefaultMaxArbitrations, outcome.ArbitrationDecision.MaxArbitrations)
 			assert.NotZero(t, outcome.ArbitrationDecision.CheckpointSeq)
 			assert.True(t, git.IsValidCommitSHA(outcome.ArbitrationDecision.FinalSHA))
 		})
 	}
 }
 
-// Test 7: arbitration is once per execution even when max_qc_rounds allows more rounds.
-func TestWorkerRunnerDuoReviewArbitratesOnlyOnce(t *testing.T) {
+// Test 7a: duo_review arbitrates on every triggering QC rejection while budget remains.
+func TestWorkerRunnerDuoReviewRunsMultipleArbitrationsThenPasses(t *testing.T) {
+	var workPrompts []string
+	var qcPassPrompts []string
+	barrier := newExpertBarrier()
+	launcher := newDuoLauncher(map[string]duoPhaseScript{
+		"work": workScript(&workPrompts, "done"),
+		"qc": func(call int, req runner.SessionLaunchRequest) harnessruntime.Opener {
+			if call < 3 {
+				return qcReviseScript(nil)(call, req)
+			}
+			return qcPassScript(&qcPassPrompts)(call, req)
+		},
+		"expert1": expertScript(barrier, upholdOpinion("expert1 upholds", []string{"quality", "polish"}, "expert one plan"), false),
+		"expert2": expertScript(barrier, upholdOpinion("expert2 upholds", []string{"quality"}, "expert two plan"), false),
+	})
+	outcome, err := runDuoNode(t, withMaxArbitrations(duoWorkerConfig(2, 4, true, false, false), 2), launcher, &mockSandboxEngine{})
+	require.NoError(t, err)
+	require.Equal(t, runner.StatusSucceeded, outcome.Status)
+	assert.Equal(t, 2, launcher.calls("expert1"))
+	assert.Equal(t, 2, launcher.calls("expert2"))
+	require.Len(t, workPrompts, 4)
+	assert.Contains(t, workPrompts[2], "expert one plan")
+	assert.Contains(t, workPrompts[2], "expert two plan")
+}
+
+// Test 7b: an exhausted duo_review budget pauses in WAITING_HUMAN instead of failing or burning
+// another blind rework round.
+func TestWorkerRunnerDuoReviewExhaustedBudgetPausesForHuman(t *testing.T) {
 	var workPrompts []string
 	barrier := newExpertBarrier()
 	launcher := newDuoLauncher(map[string]duoPhaseScript{
@@ -545,11 +579,22 @@ func TestWorkerRunnerDuoReviewArbitratesOnlyOnce(t *testing.T) {
 		"expert1": expertScript(barrier, upholdOpinion("expert1 upholds", []string{"quality"}, "fix quality"), false),
 		"expert2": expertScript(barrier, upholdOpinion("expert2 upholds", []string{"quality"}, "fix quality too"), false),
 	})
-	outcome, err := runDuoNode(t, duoWorkerConfig(2, 4, false, false, false), launcher, &mockSandboxEngine{})
+	outcome, err := runDuoNode(t, withMaxArbitrations(duoWorkerConfig(2, 4, false, false, false), 2), launcher, &mockSandboxEngine{})
 	require.NoError(t, err)
-	require.Equal(t, runner.StatusFailed, outcome.Status)
-	assert.Equal(t, 1, launcher.calls("expert1"), "arbitration must never run twice")
-	assert.Equal(t, 1, launcher.calls("expert2"))
+	require.Equal(t, runner.StatusWaitingHuman, outcome.Status)
+	require.NotNil(t, outcome.ArbitrationDecision)
+	assert.True(t, outcome.ArbitrationDecision.IsBudgetExhausted)
+	assert.Equal(t, 2, outcome.ArbitrationDecision.ArbitrationsUsed)
+	assert.Equal(t, 2, outcome.ArbitrationDecision.MaxArbitrations)
+	assert.Equal(t, 4, outcome.ArbitrationDecision.TriggerRound)
+	assert.NotEmpty(t, outcome.ArbitrationDecision.FailedCriteria)
+	assert.NotZero(t, outcome.ArbitrationDecision.CheckpointSeq)
+	assert.True(t, git.IsValidCommitSHA(outcome.ArbitrationDecision.FinalSHA))
+	assert.Contains(t, outcome.PauseReason, "budget exhausted")
+	assert.Equal(t, 2, launcher.calls("expert1"))
+	assert.Equal(t, 2, launcher.calls("expert2"))
+	assert.Equal(t, 4, launcher.calls("work"), "exhaustion must not start another blind rework round")
+	assert.Equal(t, 4, launcher.calls("qc"))
 }
 
 // Test 8: a host expert that writes into its read-only clone fails the node immediately.

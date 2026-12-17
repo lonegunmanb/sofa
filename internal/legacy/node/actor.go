@@ -4503,29 +4503,7 @@ func buildDecisionCard(runID, nodeAddr string, epoch uint64, out nibexecutor.Nod
 	}
 	switch {
 	case out.ArbitrationDecision != nil:
-		arb := out.ArbitrationDecision
-		card.Kind = DecisionKindArbitration
-		card.Category = session.DecisionCategoryReleaseGate
-		card.Tags = []string{"qc", "duo-review"}
-		card.Arbitration = buildArbitrationDecisionContext(arb)
-		card.PauseReason = nonEmpty(out.PauseReason, "duo_review arbitration requires a human decision")
-		card.Context = arbitrationCardContext(card.Arbitration)
-		if arb.IsOverrideConfirm {
-			card.Question = "Duo-review experts agree that QC was wrong. Approve e2 as-is, or clarify and rework?"
-			card.Options = []string{
-				string(nibexecutor.ArbitrationDirectiveApproveE2),
-				string(nibexecutor.ArbitrationDirectiveClarifyAndRework),
-			}
-			card.Recommended = string(nibexecutor.ArbitrationDirectiveApproveE2)
-		} else {
-			card.Question = "Duo-review experts disagree. Approve e2, adopt one expert remediation plan, or clarify and rework?"
-			card.Options = []string{
-				string(nibexecutor.ArbitrationDirectiveApproveE2),
-				string(nibexecutor.ArbitrationDirectiveAdoptExpert1),
-				string(nibexecutor.ArbitrationDirectiveAdoptExpert2),
-				string(nibexecutor.ArbitrationDirectiveClarifyAndRework),
-			}
-		}
+		populateArbitrationDecisionCard(&card, out)
 	case out.DecisionRequest != nil:
 		req := out.DecisionRequest
 		card.Kind = DecisionKindRequestDecision
@@ -4558,6 +4536,43 @@ func buildDecisionCard(runID, nodeAddr string, epoch uint64, out nibexecutor.Nod
 	return card
 }
 
+func populateArbitrationDecisionCard(card *DecisionCard, out nibexecutor.NodeOutcome) {
+	arb := out.ArbitrationDecision
+	card.Kind = DecisionKindArbitration
+	card.Category = session.DecisionCategoryReleaseGate
+	card.Tags = []string{"qc", "duo-review"}
+	card.Arbitration = buildArbitrationDecisionContext(arb)
+	card.PauseReason = nonEmpty(out.PauseReason, "duo_review arbitration requires a human decision")
+	card.Context = arbitrationCardContext(card.Arbitration)
+	switch {
+	case arb.IsBudgetExhausted:
+		card.Question = fmt.Sprintf(
+			"Duo-review arbitration budget exhausted (%d/%d). Approve the current work, provide a directive and rework, or fail the node?",
+			arb.ArbitrationsUsed, arb.MaxArbitrations,
+		)
+		card.Options = []string{
+			string(nibexecutor.ArbitrationDirectiveApproveE2),
+			string(nibexecutor.ArbitrationDirectiveClarifyAndRework),
+			string(nibexecutor.ArbitrationDirectiveFail),
+		}
+	case arb.IsOverrideConfirm:
+		card.Question = "Duo-review experts agree that QC was wrong. Approve e2 as-is, or clarify and rework?"
+		card.Options = []string{
+			string(nibexecutor.ArbitrationDirectiveApproveE2),
+			string(nibexecutor.ArbitrationDirectiveClarifyAndRework),
+		}
+		card.Recommended = string(nibexecutor.ArbitrationDirectiveApproveE2)
+	default:
+		card.Question = "Duo-review experts disagree. Approve e2, adopt one expert remediation plan, or clarify and rework?"
+		card.Options = []string{
+			string(nibexecutor.ArbitrationDirectiveApproveE2),
+			string(nibexecutor.ArbitrationDirectiveAdoptExpert1),
+			string(nibexecutor.ArbitrationDirectiveAdoptExpert2),
+			string(nibexecutor.ArbitrationDirectiveClarifyAndRework),
+		}
+	}
+}
+
 // buildArbitrationDecisionContext deep-copies the runner payload into the persisted card context.
 func buildArbitrationDecisionContext(payload *nibexecutor.ArbitrationDecisionPayload) *ArbitrationDecisionContext {
 	if payload == nil {
@@ -4572,6 +4587,9 @@ func buildArbitrationDecisionContext(payload *nibexecutor.ArbitrationDecisionPay
 		Expert1:           cloneArbitratorOpinion(payload.Expert1),
 		Expert2:           cloneArbitratorOpinion(payload.Expert2),
 		IsOverrideConfirm: payload.IsOverrideConfirm,
+		IsBudgetExhausted: payload.IsBudgetExhausted,
+		ArbitrationsUsed:  payload.ArbitrationsUsed,
+		MaxArbitrations:   payload.MaxArbitrations,
 		ResultJSON:        append([]byte(nil), payload.ResultJSON...),
 		CheckpointSeq:     payload.CheckpointSeq,
 		FinalSHA:          payload.FinalSHA,
@@ -4587,6 +4605,11 @@ func arbitrationCardContext(arb *ArbitrationDecisionContext) string {
 		return ""
 	}
 	parts := []string{fmt.Sprintf("duo_review round %d", arb.TriggerRound)}
+	if arb.IsBudgetExhausted {
+		parts = append(parts, fmt.Sprintf("arbitration budget exhausted (%d/%d)", arb.ArbitrationsUsed, arb.MaxArbitrations))
+	} else if arb.ArbitrationsUsed > 0 || arb.MaxArbitrations > 0 {
+		parts = append(parts, fmt.Sprintf("arbitrations used %d/%d", arb.ArbitrationsUsed, arb.MaxArbitrations))
+	}
 	if route := strings.TrimSpace(arb.RouteReason); route != "" {
 		parts = append(parts, "route="+route)
 	}
@@ -4676,6 +4699,9 @@ func buildArbitrationResumeDirective(card DecisionCard, selected, answer string)
 			return nil, fmt.Errorf("%w: %w: clarify_and_rework requires non-empty answer_text: answer_text is required",
 				ErrInvalidInput, ErrInvalidDecision)
 		}
+	case nibexecutor.ArbitrationDirectiveFail:
+		directive.SelectedExpertRole = ""
+		directive.SelectedPlan = ""
 	}
 	return directive, nil
 }

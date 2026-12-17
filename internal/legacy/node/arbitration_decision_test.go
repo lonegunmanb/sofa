@@ -59,6 +59,16 @@ func arbitrationDecisionFixture(override bool) *runner.ArbitrationDecisionPayloa
 // returns the created card plus the persisted state snapshot.
 func pauseForArbitration(t *testing.T, rig *testRig, runID, nodeAddr string, override bool) (node.DecisionCard, *node.GetNodeStateResp) {
 	t.Helper()
+	return pauseForArbitrationWithPayload(t, rig, runID, nodeAddr, arbitrationDecisionFixture(override))
+}
+
+func pauseForArbitrationWithPayload(
+	t *testing.T,
+	rig *testRig,
+	runID, nodeAddr string,
+	payload *runner.ArbitrationDecisionPayload,
+) (node.DecisionCard, *node.GetNodeStateResp) {
+	t.Helper()
 	ctx := context.Background()
 	start, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
 	require.NoError(t, err)
@@ -76,7 +86,7 @@ func pauseForArbitration(t *testing.T, rig *testRig, runID, nodeAddr string, ove
 		Outcome: runner.NodeOutcome{
 			Status:              runner.StatusWaitingHuman,
 			PauseReason:         "duo_review paused",
-			ArbitrationDecision: arbitrationDecisionFixture(override),
+			ArbitrationDecision: payload,
 		},
 	})
 	require.NoError(t, err)
@@ -86,6 +96,21 @@ func pauseForArbitration(t *testing.T, rig *testRig, runID, nodeAddr string, ove
 	state, err = rig.actor.GetState(ctx, &node.GetNodeStateReq{})
 	require.NoError(t, err)
 	return *resp.DecisionCard, state
+}
+
+func exhaustedArbitrationDecisionFixture() *runner.ArbitrationDecisionPayload {
+	return &runner.ArbitrationDecisionPayload{
+		TriggerRound:      4,
+		RouteReason:       "duo_review arbitration budget exhausted after 2 of 2 consultations",
+		IsBudgetExhausted: true,
+		ArbitrationsUsed:  2,
+		MaxArbitrations:   2,
+		FailedCriteria:    []string{"quality"},
+		QCSummary:         "QC round 4 returned revise",
+		ResultJSON:        json.RawMessage(`{"status":"e2","summary":"work complete"}`),
+		CheckpointSeq:     2,
+		FinalSHA:          strings.Repeat("6", 40),
+	}
 }
 
 func lastStartRequest(t *testing.T, rig *testRig) daemon.StartNodeRequest {
@@ -170,6 +195,81 @@ func TestNodeActor_ReportNodeOutcomeBuildsArbitrationCard(t *testing.T) {
 			assert.Equal(t, card.CardID, last.CardID)
 		})
 	}
+}
+
+func TestNodeActor_ReportNodeOutcomeBuildsExhaustedArbitrationCard(t *testing.T) {
+	t.Parallel()
+
+	runID := "run-arb-card-exhausted"
+	nodeAddr := "worker.arb"
+	rig := newTestRig(t, runID, nodeAddr)
+	card, state := pauseForArbitrationWithPayload(t, rig, runID, nodeAddr, exhaustedArbitrationDecisionFixture())
+
+	assert.Equal(t, node.StatusWaitingHuman, state.Status)
+	assert.Equal(t, node.DecisionKindArbitration, card.Kind)
+	assert.Equal(t, []string{"approve_e2", "clarify_and_rework", "fail"}, card.Options)
+	assert.Empty(t, card.Recommended)
+	assert.Contains(t, card.Question, "2/2")
+	assert.Contains(t, card.Context, "arbitration budget exhausted (2/2)")
+	require.NotNil(t, card.Arbitration)
+	assert.True(t, card.Arbitration.IsBudgetExhausted)
+	assert.Equal(t, 2, card.Arbitration.ArbitrationsUsed)
+	assert.Equal(t, 2, card.Arbitration.MaxArbitrations)
+}
+
+func TestNodeActor_SubmitDecisionArbitrationFailPersistsDirective(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	runID := "run-arb-fail"
+	nodeAddr := "worker.arb"
+	rig := newTestRig(t, runID, nodeAddr)
+	card, state := pauseForArbitrationWithPayload(t, rig, runID, nodeAddr, exhaustedArbitrationDecisionFixture())
+
+	answered, err := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+		CardID:         card.CardID,
+		SelectedOption: "fail",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, answered.Card)
+	assert.Equal(t, node.DecisionStatusAnswered, answered.Card.Status)
+	assert.Equal(t, state.CurrentEpoch+1, answered.Epoch)
+	assert.Equal(t, node.StatusRunning, answered.Status)
+	assert.True(t, answered.AutoResumed)
+
+	req := lastStartRequest(t, rig)
+	require.NotNil(t, req.ArbitrationDirective)
+	assert.Equal(t, runner.ArbitrationDirectiveFail, req.ArbitrationDirective.Action)
+	assert.Equal(t, 4, req.ArbitrationDirective.TriggerRound)
+	assert.Empty(t, req.ArbitrationDirective.SelectedExpertRole)
+	assert.Empty(t, req.ArbitrationDirective.SelectedPlan)
+	assert.True(t, req.ArbitrationCompleted)
+}
+
+func TestNodeActor_SubmitDecisionExhaustedArbitrationApproveE2PersistsFingerprint(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	runID := "run-arb-exhausted-approve"
+	nodeAddr := "worker.arb"
+	rig := newTestRig(t, runID, nodeAddr)
+	card, state := pauseForArbitrationWithPayload(t, rig, runID, nodeAddr, exhaustedArbitrationDecisionFixture())
+
+	answered, err := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+		CardID:         card.CardID,
+		SelectedOption: "approve_e2",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, answered.Card)
+	assert.Equal(t, state.CurrentEpoch+1, answered.Epoch)
+
+	req := lastStartRequest(t, rig)
+	require.NotNil(t, req.ArbitrationDirective)
+	assert.Equal(t, runner.ArbitrationDirectiveApproveE2, req.ArbitrationDirective.Action)
+	assert.JSONEq(t, string(exhaustedArbitrationDecisionFixture().ResultJSON), string(req.ArbitrationDirective.ResultJSON))
+	assert.Equal(t, uint64(2), req.ArbitrationDirective.CheckpointSeq)
+	assert.Equal(t, strings.Repeat("6", 40), req.ArbitrationDirective.FinalSHA)
+	assert.True(t, req.ArbitrationCompleted)
 }
 
 // TestNodeActor_ArbitrationCardWinsOverDecisionRequest proves a payload can never degrade into a

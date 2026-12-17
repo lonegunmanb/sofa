@@ -1236,11 +1236,16 @@ func encodeArbitratorConfig(cfg arbitratorspec.ArbitratorConfig, eachVal cty.Val
 	if cfg.DuoReview != nil {
 		duoReview = *cfg.DuoReview
 	}
+	maxArbitrations := duoReview.MaxArbitrations
+	if maxArbitrations <= 0 {
+		maxArbitrations = arbitratorspec.DefaultMaxArbitrations
+	}
 	return cty.ObjectVal(map[string]cty.Value{
 		"address":                           cty.StringVal(cfg.Address),
 		"type":                              cty.StringVal(cfg.Type),
 		"name":                              cty.StringVal(cfg.Name),
 		"trigger_after_round":               cty.NumberIntVal(int64(duoReview.TriggerAfterRound)),
+		"max_arbitrations":                  cty.NumberIntVal(int64(maxArbitrations)),
 		"fresh_qc_after_arbitration":        cty.BoolVal(duoReview.FreshQCAfterArbitration),
 		"require_human_confirm_on_override": cty.BoolVal(duoReview.RequireHumanConfirmOnOverride),
 		"expert1":                           encodeExpertConfig(duoReview.Expert1),

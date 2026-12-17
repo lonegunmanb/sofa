@@ -221,7 +221,27 @@ func TestEvaluateDuoReviewRoutes(t *testing.T) {
 				Expert2:           uphold("limits", "spec"),
 			},
 			wantAction: session.ArbitrationActionProceedE3,
-			wantReason: "both experts upheld the QC verdict on the same criteria",
+			wantReason: "both experts upheld the QC verdict on overlapping failed criteria",
+		},
+		{
+			name: "both uphold overlapping criteria",
+			in: session.DuoReviewInput{
+				GatekeepersPassed: true,
+				Expert1:           uphold("spec", "limits"),
+				Expert2:           uphold("limits", "security"),
+			},
+			wantAction: session.ArbitrationActionProceedE3,
+			wantReason: "both experts upheld the QC verdict on overlapping failed criteria",
+		},
+		{
+			name: "both uphold normalized overlapping criteria",
+			in: session.DuoReviewInput{
+				GatekeepersPassed: true,
+				Expert1:           uphold(" spec ", "", "spec"),
+				Expert2:           uphold("  ", "spec", "spec"),
+			},
+			wantAction: session.ArbitrationActionProceedE3,
+			wantReason: "both experts upheld the QC verdict on overlapping failed criteria",
 		},
 		{
 			name: "both uphold mismatched criteria",
@@ -229,6 +249,28 @@ func TestEvaluateDuoReviewRoutes(t *testing.T) {
 				GatekeepersPassed: true,
 				Expert1:           uphold("spec"),
 				Expert2:           uphold("limits"),
+			},
+			wantAction: session.ArbitrationActionEscalateSplitHuman,
+			wantSplit:  session.ArbitrationSplitReasonCriteriaMismatch,
+			wantReason: "experts upheld the QC verdict but disagreed on the failed criteria",
+		},
+		{
+			name: "both uphold blank and duplicate criteria only",
+			in: session.DuoReviewInput{
+				GatekeepersPassed: true,
+				Expert1:           uphold("", "  ", "spec", "spec"),
+				Expert2:           uphold(" ", "limits", "limits"),
+			},
+			wantAction: session.ArbitrationActionEscalateSplitHuman,
+			wantSplit:  session.ArbitrationSplitReasonCriteriaMismatch,
+			wantReason: "experts upheld the QC verdict but disagreed on the failed criteria",
+		},
+		{
+			name: "both uphold empty criteria sets",
+			in: session.DuoReviewInput{
+				GatekeepersPassed: true,
+				Expert1:           uphold("", " "),
+				Expert2:           uphold(""),
 			},
 			wantAction: session.ArbitrationActionEscalateSplitHuman,
 			wantSplit:  session.ArbitrationSplitReasonCriteriaMismatch,
