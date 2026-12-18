@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
@@ -25,6 +26,80 @@ var corruptedHistorySubstrings = []string{
 	"tool_use ids were found without tool_result",
 	orphanedToolCallPattern,
 	orphanedFunctionCallPattern,
+}
+
+var outputTruncationExclusions = []string{
+	"unsupported",
+	"invalid value",
+	"must be",
+	"unknown parameter",
+	"unrecognized",
+}
+
+var outputTruncationContexts = []string{
+	"incomplete",
+	"reason",
+	"truncated",
+	"exceeded",
+	"reached",
+	"hit",
+	"limit",
+	"stopped",
+}
+
+var (
+	outputTruncationReasonMaxTokensRE = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])(?:stop_reason|finish_reason|reason)["']?\s*:\s*["']?max_tokens["']?(?:$|[^a-z0-9_])`)
+	outputTruncationFinishLengthRE    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_])finish_reason["']?\s*:\s*["']?length["']?(?:$|[^a-z0-9_])`)
+)
+
+// isOutputTruncatedMessage recognizes provider messages that mean a single turn hit the model's
+// output-token cap. Parameter/config validation errors are excluded first so HTTP 400 requests that
+// merely mention max_output_tokens are never mistaken for truncation.
+func isOutputTruncatedMessage(message string) bool {
+	lower := strings.ToLower(strings.TrimSpace(message))
+	if lower == "" {
+		return false
+	}
+	for _, excluded := range outputTruncationExclusions {
+		if strings.Contains(lower, excluded) {
+			return false
+		}
+	}
+	if strings.Contains(lower, "output token limit") || strings.Contains(lower, "output tokens limit") {
+		return true
+	}
+	if strings.Contains(lower, "finish_reason_max_tokens") || strings.Contains(lower, "stop_reason_max_tokens") {
+		return true
+	}
+	if outputTruncationReasonMaxTokensRE.MatchString(lower) || outputTruncationFinishLengthRE.MatchString(lower) {
+		return true
+	}
+	if strings.Contains(lower, "incomplete response returned") &&
+		(strings.Contains(lower, "max_tokens") || strings.Contains(lower, "length")) {
+		return true
+	}
+	if !strings.Contains(lower, "max_output_tokens") {
+		return false
+	}
+	for _, context := range outputTruncationContexts {
+		if strings.Contains(lower, context) {
+			return true
+		}
+	}
+	return false
+}
+
+// isOutputTruncatedError matches only structured internal/unspecified harness errors whose message
+// reports output-token truncation. Permanent categories, including ContextLimit, are excluded.
+func isOutputTruncatedError(err error) bool {
+	var harnessErr *runtime.HarnessError
+	if !errors.As(err, &harnessErr) || harnessErr == nil {
+		return false
+	}
+	if harnessErr.Category != runtime.ErrorCategoryInternal && harnessErr.Category != runtime.ErrorCategoryUnspecified {
+		return false
+	}
+	return isOutputTruncatedMessage(harnessErr.Message)
 }
 
 // isCorruptedSessionHistoryError recognizes only the provider-history corruption messages that a

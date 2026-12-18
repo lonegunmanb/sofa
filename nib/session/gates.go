@@ -1129,6 +1129,20 @@ func (g *GateController) PendingTurnInterjections() []HumanInterjection {
 	return slices.Clone(g.pendingTurnInterjections)
 }
 
+// DrainDeferredInterjections returns and clears interjections that were withheld from hook
+// AdditionalContext while another non-host tool was in flight. Pending turn interjections stay
+// intact so a later Issue #82 fresh-session recovery can still replay them in its system prompt.
+func (g *GateController) DrainDeferredInterjections() []HumanInterjection {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	items := slices.Clone(g.deferredInterjections)
+	g.deferredInterjections = nil
+	return items
+}
+
 // MarkRecoveryInterjectionsDelivered clears the deferred-next-prompt buffer
 // once a fresh-session recovery prompt has replayed those interjections, while
 // retaining the pending-turn buffer for any further recovery attempt.
