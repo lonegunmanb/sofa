@@ -47,3 +47,17 @@
 - Targeted unit tests for domain transition, generated actor RPC, worker start call/retry, status mapping/cache invalidation, log projection + fallback + tail_lines, WS broadcast, and node detail runtime parity.
 - `go test -race -count=1 ./nib/actor/task/... ./nib/actor/gen/task/... ./nib/worker/... ./nib/client/... ./nib/server/... ./internal/server/...`
 - `golangci-lint run` on changed packages; `go run ./cmd/nibboundary ./nib/...` if `nib/` changes.
+
+## Sibling Boundary Matrix
+
+| Path | Ownership | Allowed in this slice |
+| --- | --- | --- |
+| `internal/actor/run/work_promotion.go` | sibling worker | no |
+| `internal/actor/run/nib_terminal_ack.go` | sibling worker | no |
+| `internal/actor/run/nib_task_bridge.go` | sibling worker | no |
+| `internal/worker/runner/sofa_*_executor.go` | sibling runner | no |
+| `nib/actor/task/**`, `nib/actor/gen/task/**` | this slice | yes |
+| `nib/worker/**` | this slice | yes |
+| `nib/client/**`, `nib/server/**` | this slice | yes |
+| `internal/server/**` | this slice | yes |
+| `internal/cli/server_cmd.go` | this slice (wiring only) | yes |
