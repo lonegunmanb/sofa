@@ -57,6 +57,10 @@ func (c *recordingWorkerTaskClient) BindLease(ctx context.Context, req *task.Bin
 	return c.store.BindLease(ctx, req)
 }
 
+func (c *recordingWorkerTaskClient) StartExecution(ctx context.Context, req *task.StartExecutionReq) (*task.StartExecutionResp, error) {
+	return c.store.StartExecution(ctx, req)
+}
+
 func (c *recordingWorkerTaskClient) Checkpoint(ctx context.Context, req *task.CheckpointReq) (*task.CheckpointResp, error) {
 	return c.store.Checkpoint(ctx, req)
 }
