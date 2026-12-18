@@ -371,6 +371,47 @@ def _is_mid_stream_disconnect(lower: str) -> bool:
     )
 
 
+def _error_detail(category: int, status_code: int, message: str) -> harness_pb2.ErrorDetail:
+    return harness_pb2.ErrorDetail(
+        category=category,
+        http_status_code=status_code,
+        message=message,
+    )
+
+
+def _exception_status_code(exc: BaseException) -> int:
+    for attr in ("status_code", "http_status_code", "code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int) and val > 0:
+            return val
+    return 0
+
+
+def _has_auth_signal(lower: str) -> bool:
+    return any(
+        needle in lower
+        for needle in (
+            "authentication",
+            "unauthorized",
+            "invalid api key",
+            "invalid x-api-key",
+            "api key not valid",
+        )
+    )
+
+
+def _has_rate_limit_signal(lower: str) -> bool:
+    return any(
+        needle in lower
+        for needle in (
+            "rate_limit",
+            "rate limit",
+            "too many requests",
+            "resource_exhausted",
+        )
+    )
+
+
 def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_pb2.ErrorDetail:
     """Map Python/SDK/HTTP exceptions into deterministic harness ErrorDetail."""
     try:
@@ -378,93 +419,42 @@ def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_
         lower = msg.lower()
 
         if aborted or isinstance(exc, asyncio.CancelledError):
-            return harness_pb2.ErrorDetail(
-                category=harness_pb2.ERROR_CATEGORY_INTERNAL,
-                http_status_code=0,
-                message=msg or "turn aborted",
-            )
+            return _error_detail(harness_pb2.ERROR_CATEGORY_INTERNAL, 0, msg or "turn aborted")
 
-        status_code = 0
-        for attr in ("status_code", "http_status_code", "code"):
-            val = getattr(exc, attr, None)
-            if isinstance(val, int) and val > 0:
-                status_code = val
-                break
+        status_code = _exception_status_code(exc)
+        if status_code == 0:
+            status_code = _explicit_http_status(lower)
 
         if is_output_truncated_message(lower):
-            return harness_pb2.ErrorDetail(
-                category=harness_pb2.ERROR_CATEGORY_INTERNAL,
-                http_status_code=0,
-                message=msg,
+            return _error_detail(harness_pb2.ERROR_CATEGORY_INTERNAL, 0, msg)
+
+        if isinstance(exc, KeyError) or "session not found" in lower:
+            return _error_detail(
+                harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND, status_code or 404, msg
             )
+
+        if status_code == 401 or _has_auth_signal(lower):
+            return _error_detail(
+                harness_pb2.ERROR_CATEGORY_AUTHENTICATION, status_code or 401, msg
+            )
+        if status_code == 429 or _has_rate_limit_signal(lower):
+            return _error_detail(harness_pb2.ERROR_CATEGORY_RATE_LIMIT, status_code or 429, msg)
+        if status_code == 403 or any(
+            needle in lower for needle in ("authorization", "forbidden", "permission denied")
+        ):
+            return _error_detail(
+                harness_pb2.ERROR_CATEGORY_AUTHORIZATION, status_code or 403, msg
+            )
+        if any(needle in lower for needle in ("quota", "insufficient_quota", "billing")):
+            return _error_detail(harness_pb2.ERROR_CATEGORY_QUOTA, status_code, msg)
 
         if _is_config_validation_message(lower):
-            return harness_pb2.ErrorDetail(
-                category=(
-                    harness_pb2.ERROR_CATEGORY_UNSUPPORTED_CAPABILITY
-                    if "unsupported" in lower
-                    else harness_pb2.ERROR_CATEGORY_INTERNAL
-                ),
-                http_status_code=status_code or 400,
-                message=msg,
+            category = (
+                harness_pb2.ERROR_CATEGORY_UNSUPPORTED_CAPABILITY
+                if "unsupported" in lower
+                else harness_pb2.ERROR_CATEGORY_INTERNAL
             )
-
-        if "session not found" in lower or isinstance(exc, KeyError):
-            return harness_pb2.ErrorDetail(
-                category=harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND,
-                http_status_code=status_code or 404,
-                message=msg,
-            )
-
-        if status_code == 429 or any(
-            needle in lower
-            for needle in (
-                "rate_limit",
-                "rate limit",
-                "too many requests",
-                "resource_exhausted",
-                "http 429",
-                "status 429",
-            )
-        ):
-            return harness_pb2.ErrorDetail(
-                category=harness_pb2.ERROR_CATEGORY_RATE_LIMIT,
-                http_status_code=status_code or 429,
-                message=msg,
-            )
-
-        if status_code == 401 or any(
-            needle in lower
-            for needle in (
-                "authentication",
-                "unauthorized",
-                "invalid api key",
-                "api key not valid",
-                "401",
-            )
-        ):
-            return harness_pb2.ErrorDetail(
-                category=harness_pb2.ERROR_CATEGORY_AUTHENTICATION,
-                http_status_code=status_code or 401,
-                message=msg,
-            )
-
-        if status_code == 403 or any(
-            needle in lower
-            for needle in ("authorization", "forbidden", "permission denied", "403")
-        ):
-            return harness_pb2.ErrorDetail(
-                category=harness_pb2.ERROR_CATEGORY_AUTHORIZATION,
-                http_status_code=status_code or 403,
-                message=msg,
-            )
-
-        if any(needle in lower for needle in ("quota", "insufficient_quota", "billing")):
-            return harness_pb2.ErrorDetail(
-                category=harness_pb2.ERROR_CATEGORY_QUOTA,
-                http_status_code=status_code,
-                message=msg,
-            )
+            return _error_detail(category, 400, msg)
 
         if any(
             needle in lower
@@ -477,42 +467,19 @@ def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_
                 "too many tokens",
             )
         ):
-            return harness_pb2.ErrorDetail(
-                category=harness_pb2.ERROR_CATEGORY_CONTEXT_LIMIT,
-                http_status_code=status_code,
-                message=msg,
+            return _error_detail(
+                harness_pb2.ERROR_CATEGORY_CONTEXT_LIMIT, status_code or 400, msg
             )
 
-        if "unsupported" in lower:
-            return harness_pb2.ErrorDetail(
-                category=harness_pb2.ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
-                http_status_code=status_code or 400,
-                message=msg,
-            )
+        if status_code == 408 or status_code >= 500 or (
+            not (400 <= status_code < 500) and _is_mid_stream_disconnect(lower)
+        ):
+            return _error_detail(harness_pb2.ERROR_CATEGORY_TRANSIENT, status_code or 503, msg)
 
-        transient_status = status_code in (408, 500, 502, 503, 504) or status_code >= 500
-        transient_message = (
-            not transient_status
-            and not (400 <= status_code < 500)
-            and _is_mid_stream_disconnect(lower)
-        )
-        if not _is_config_validation_message(lower) and (transient_status or transient_message):
-            return harness_pb2.ErrorDetail(
-                category=harness_pb2.ERROR_CATEGORY_TRANSIENT,
-                http_status_code=status_code or 503,
-                message=msg,
-            )
-
-        return harness_pb2.ErrorDetail(
-            category=harness_pb2.ERROR_CATEGORY_INTERNAL,
-            http_status_code=status_code,
-            message=msg,
-        )
+        return _error_detail(harness_pb2.ERROR_CATEGORY_INTERNAL, status_code, msg)
     except BaseException:
-        return harness_pb2.ErrorDetail(
-            category=harness_pb2.ERROR_CATEGORY_INTERNAL,
-            http_status_code=0,
-            message="exception classification failed",
+        return _error_detail(
+            harness_pb2.ERROR_CATEGORY_INTERNAL, 0, "exception classification failed"
         )
 
 
