@@ -37,6 +37,14 @@ func classifyError(err error) *harnessv1.ErrorDetail {
 	lower := strings.ToLower(rawMsg)
 	msg := sanitizeUTF8(rawMsg)
 
+	if isOutputTruncatedMessage(lower) {
+		return &harnessv1.ErrorDetail{
+			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			HttpStatusCode: 0,
+			Message:        msg,
+		}
+	}
+
 	if strings.Contains(lower, "session not found") {
 		if statusCode == 0 {
 			statusCode = 404
@@ -89,7 +97,15 @@ func classifySessionErrorData(data *sdk.SessionErrorData) *harnessv1.ErrorDetail
 	if data.StatusCode != nil && *data.StatusCode > 0 {
 		statusCode = *data.StatusCode
 	}
-	cat := categoryFromSessionErrorType(data.ErrorType, statusCode, strings.ToLower(data.Message))
+	lowerMsg := strings.ToLower(data.Message)
+	if isOutputTruncatedMessage(lowerMsg) {
+		return &harnessv1.ErrorDetail{
+			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			HttpStatusCode: 0,
+			Message:        sanitizeUTF8(data.Message),
+		}
+	}
+	cat := categoryFromSessionErrorType(data.ErrorType, statusCode, lowerMsg)
 	if statusCode == 0 {
 		statusCode = defaultStatusForCategory(cat)
 	}
@@ -159,17 +175,125 @@ func categoryFromStatusAndMessage(statusCode int32, lowerMsg string) harnessv1.E
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION
 	case strings.Contains(lowerMsg, "unsupported"):
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY
-	case isTransientMessage(lowerMsg):
+	case isTransientMessage(lowerMsg) && !isPermanentClientErrorMessage(lowerMsg):
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT
 	default:
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL
 	}
 }
 
+var truncationReasonStripper = strings.NewReplacer(
+	" ", "", "\t", "", "\r", "", "\n", "", "\"", "", "'", "",
+)
+
+// isOutputTruncatedMessage recognizes provider messages that report the model
+// stopped because it hit its output token budget. Parameter/config validation
+// errors that merely mention max_output_tokens stay excluded.
+func isOutputTruncatedMessage(lower string) bool {
+	if lower == "" || isConfigValidationMessage(lower) {
+		return false
+	}
+	if hasMaxOutputTokens(lower) && hasTruncationContext(lower) {
+		return true
+	}
+	if strings.Contains(lower, "output token limit") || strings.Contains(lower, "output tokens limit") {
+		return true
+	}
+	if strings.Contains(lower, "finish_reason_max_tokens") || strings.Contains(lower, "stop_reason_max_tokens") {
+		return true
+	}
+	compact := truncationReasonStripper.Replace(lower)
+	return strings.Contains(compact, "reason:max_tokens") || strings.Contains(compact, "reason:length")
+}
+
+func isConfigValidationMessage(lower string) bool {
+	for _, marker := range []string{
+		"unsupported",
+		"invalid value",
+		"invalid_value",
+		"must be",
+		"must_be",
+		"unknown parameter",
+		"unknown_parameter",
+		"unrecognized",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasMaxOutputTokens(lower string) bool {
+	return strings.Contains(lower, "max_output_tokens") ||
+		strings.Contains(lower, "max output tokens") ||
+		strings.Contains(lower, "maxoutputtokens")
+}
+
+func hasTruncationContext(lower string) bool {
+	for _, marker := range []string{
+		"truncat",
+		"limit",
+		"exceed",
+		"reached",
+		"hit",
+		"cut off",
+		"overflow",
+		"too long",
+		"stopped",
+		"incomplete",
+		"finish_reason",
+		"stop_reason",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPermanentClientErrorMessage(lower string) bool {
+	if isConfigValidationMessage(lower) {
+		return true
+	}
+	for _, marker := range []string{
+		"bad request",
+		"http 400",
+		"status 400",
+		"status: 400",
+		"status_code 400",
+		"status_code=400",
+		"status code 400",
+		"status code: 400",
+		"400 bad request",
+		"invalid_request",
+		"invalid request",
+		"invalid model",
+		"invalid_model",
+		"invalid parameter",
+		"invalid_parameter",
+		"http 422",
+		"status 422",
+		"422 unprocessable",
+		"http 404",
+		"status 404",
+		"404 not found",
+		"permission denied",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func isTransientMessage(lowerMsg string) bool {
 	for _, needle := range []string{
 		"connection reset",
 		"connection refused",
+		"connection closed",
+		"stream disconnected",
+		"upstream request failed",
 		"broken pipe",
 		"unexpected eof",
 		// SDK stdio pipe / child process teardown. copilot-sdk/go surfaces these as opaque
@@ -198,6 +322,8 @@ func isTransientMessage(lowerMsg string) bool {
 
 func defaultStatusForCategory(cat harnessv1.ErrorCategory) int32 {
 	switch cat {
+	case harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT:
+		return 503
 	case harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT:
 		return 429
 	case harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION:

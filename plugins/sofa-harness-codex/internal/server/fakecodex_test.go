@@ -375,6 +375,13 @@ func scriptTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
 	case "stale-completion":
 		scriptStaleCompletionTurn(notify, state, turn)
 		return
+	case "max-output-tokens-once":
+		if turn.number == 1 {
+			scriptMaxOutputTokensTurn(notify, state, turn)
+			return
+		}
+		scriptNormalTurn(notify, state, turn)
+		return
 	default:
 		scriptClassicTurn(notify, state, turn)
 	}
@@ -462,6 +469,20 @@ func scriptStaleCompletionTurn(notify func(string, any), state *fakeAppState, tu
 	})
 	time.Sleep(100 * time.Millisecond)
 	scriptNormalTurn(notify, state, turn)
+}
+
+func scriptMaxOutputTokensTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
+	state.logEvent("turn/max-output-tokens:" + turn.threadID + ":" + turn.turnID)
+	notify("turn/completed", map[string]any{
+		"threadId": turn.threadID,
+		"turn": map[string]any{
+			"id": turn.turnID, "status": "failed",
+			"error": map[string]any{
+				"message":           "turn failed",
+				"additionalDetails": "max_output_tokens limit reached",
+			},
+		},
+	})
 }
 
 func scriptClassicTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {

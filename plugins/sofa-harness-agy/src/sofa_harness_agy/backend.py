@@ -200,6 +200,100 @@ def classify_agy_tool(
     return harness_pb2.TOOL_CATEGORY_UNSPECIFIED, ""
 
 
+_CONFIG_VALIDATION_MARKERS = (
+    "unsupported",
+    "invalid value",
+    "invalid_value",
+    "must be",
+    "must_be",
+    "unknown parameter",
+    "unknown_parameter",
+    "unrecognized",
+)
+_MAX_OUTPUT_TOKEN_MARKERS = ("max_output_tokens", "max output tokens", "maxoutputtokens")
+_TRUNCATION_CONTEXT_MARKERS = (
+    "truncat",
+    "limit",
+    "exceed",
+    "reached",
+    "hit",
+    "cut off",
+    "overflow",
+    "too long",
+    "stopped",
+    "incomplete",
+    "finish_reason",
+    "stop_reason",
+)
+_PERMANENT_CLIENT_ERROR_MARKERS = (
+    "bad request",
+    "http 400",
+    "status 400",
+    "status: 400",
+    "status_code 400",
+    "status_code=400",
+    "status code 400",
+    "status code: 400",
+    "400 bad request",
+    "invalid_request",
+    "invalid request",
+    "invalid model",
+    "invalid_model",
+    "invalid parameter",
+    "invalid_parameter",
+    "http 422",
+    "status 422",
+    "422 unprocessable",
+    "http 404",
+    "status 404",
+    "404 not found",
+    "permission denied",
+)
+_TRANSIENT_DISCONNECT_MARKERS = (
+    "connection reset",
+    "connection refused",
+    "connection closed",
+    "stream disconnected",
+    "upstream request failed",
+    "broken pipe",
+    "timeout",
+    "timed out",
+    "bad gateway",
+    "service unavailable",
+    "temporarily unavailable",
+    "overloaded",
+    "unexpected eof",
+    "deadline exceeded",
+)
+_TRUNCATION_REASON_STRIP = str.maketrans("", "", " \t\r\n\"'")
+
+
+def _is_config_validation_message(lower: str) -> bool:
+    return any(marker in lower for marker in _CONFIG_VALIDATION_MARKERS)
+
+
+def is_output_truncated_message(lower: str) -> bool:
+    """Detect provider output-token truncation while excluding config validation errors."""
+    if not lower or _is_config_validation_message(lower):
+        return False
+    if any(marker in lower for marker in _MAX_OUTPUT_TOKEN_MARKERS) and any(
+        marker in lower for marker in _TRUNCATION_CONTEXT_MARKERS
+    ):
+        return True
+    if "output token limit" in lower or "output tokens limit" in lower:
+        return True
+    if "finish_reason_max_tokens" in lower or "stop_reason_max_tokens" in lower:
+        return True
+    compact = lower.translate(_TRUNCATION_REASON_STRIP)
+    return "reason:max_tokens" in compact or "reason:length" in compact
+
+
+def _is_permanent_client_error(lower: str) -> bool:
+    return _is_config_validation_message(lower) or any(
+        marker in lower for marker in _PERMANENT_CLIENT_ERROR_MARKERS
+    )
+
+
 def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_pb2.ErrorDetail:
     """Map Python/SDK/HTTP exceptions into deterministic harness ErrorDetail."""
     try:
@@ -219,6 +313,13 @@ def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_
             if isinstance(val, int) and val > 0:
                 status_code = val
                 break
+
+        if is_output_truncated_message(lower):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_INTERNAL,
+                http_status_code=0,
+                message=msg,
+            )
 
         if "session not found" in lower or isinstance(exc, KeyError):
             return harness_pb2.ErrorDetail(
@@ -301,25 +402,14 @@ def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_
                 message=msg,
             )
 
-        if status_code in (408, 500, 502, 503, 504) or status_code >= 500 or any(
-            needle in lower
-            for needle in (
-                "connection reset",
-                "connection refused",
-                "broken pipe",
-                "unexpected eof",
-                "timeout",
-                "timed out",
-                "temporarily unavailable",
-                "service unavailable",
-                "bad gateway",
-                "gateway timeout",
-                "deadline exceeded",
-            )
+        transient_status = status_code in (408, 500, 502, 503, 504) or status_code >= 500
+        if not _is_permanent_client_error(lower) and (
+            transient_status
+            or any(needle in lower for needle in _TRANSIENT_DISCONNECT_MARKERS)
         ):
             return harness_pb2.ErrorDetail(
                 category=harness_pb2.ERROR_CATEGORY_TRANSIENT,
-                http_status_code=status_code,
+                http_status_code=status_code or 503,
                 message=msg,
             )
 
