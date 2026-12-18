@@ -63,6 +63,13 @@ func newAttemptScope(generation, attempt uint64) attemptScope {
 	return attemptScope{generation: generation, attempt: attempt}
 }
 
+// AttemptScopedBranch returns the physical branch name an attempt reads or writes.
+// Durable sofa/base anti-GC anchors stay verbatim; candidate, work and checkpoint refs
+// carry the g<generation>-a<attempt> segment so one attempt can never collide with another.
+func AttemptScopedBranch(branch string, generation, attempt uint64) string {
+	return newAttemptScope(generation, attempt).scopeBranch(branch)
+}
+
 func (s attemptScope) segment() string {
 	return fmt.Sprintf("g%d-a%d", s.generation, s.attempt)
 }
