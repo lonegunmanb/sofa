@@ -187,7 +187,7 @@ func (e *SidecarExecutor) Open(ctx context.Context, rec LiveSessionRecord) (*Sid
 		harnessName = rec.HarnessName
 	}
 	return &SidecarSession{
-		SourceRole:          normalizeSidecarRole(rec.Role),
+		SourceRole:          NormalizeSidecarRole(rec.Role),
 		SourceSessionID:     rec.SessionID,
 		HarnessName:         harnessName,
 		SupportsSessionFork: caps.SupportsSessionFork,
@@ -243,7 +243,7 @@ func (e *SidecarExecutor) hostBaseEnv() []string {
 // nesting engine and no GPU devices.
 func (e *SidecarExecutor) launchRequest(rec LiveSessionRecord, hostMode bool) SessionLaunchRequest {
 	req := SessionLaunchRequest{
-		Phase:        "sidecar-" + normalizeSidecarRole(rec.Role),
+		Phase:        "sidecar-" + NormalizeSidecarRole(rec.Role),
 		Harness:      rec.Harness,
 		Platform:     rec.Platform,
 		ResolveOpts:  rec.ResolveOpts,

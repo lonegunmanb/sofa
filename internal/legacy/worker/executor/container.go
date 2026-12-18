@@ -1,36 +1,12 @@
 package executor
 
-import (
-	"context"
+import actionruntime "github.com/lonegunmanb/sofa/internal/action/runtime"
 
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
-)
+// ContainerRunRequest is a deprecated alias for actionruntime.ContainerRunRequest.
+type ContainerRunRequest = actionruntime.ContainerRunRequest
 
-// ContainerRunRequest describes one command to run in a fresh ephemeral container.
-type ContainerRunRequest struct {
-	Sandbox          sandboxspec.SandboxConfig
-	HostWorkspaceDir string
-	BundleDir        string
-	ImportsDir       string
-	ToolsDir         string
-	Env              map[string]string
-	Command          []string
-	WorkingDir       string
-	Stdin            []byte
-	// ToolIPCDir is the per-call out-of-band tool result root, created by the caller outside the
-	// workspace so a tool can never write its result inside the work tree.
-	ToolIPCDir string
-}
+// ContainerRunResult is a deprecated alias for actionruntime.ContainerRunResult.
+type ContainerRunResult = actionruntime.ContainerRunResult
 
-// ContainerRunResult captures the captured output of the single command.
-type ContainerRunResult struct {
-	Stdout   string
-	Stderr   string
-	ExitCode int
-}
-
-// ContainerRunner runs exactly one command in a fresh ephemeral container and removes it before
-// returning. Implementations must never detach, reuse, or nest containers.
-type ContainerRunner interface {
-	RunOnce(ctx context.Context, req ContainerRunRequest) (ContainerRunResult, error)
-}
+// ContainerRunner is a deprecated alias for actionruntime.ContainerRunner.
+type ContainerRunner = actionruntime.ContainerRunner

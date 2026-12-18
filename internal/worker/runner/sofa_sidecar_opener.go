@@ -1,10 +1,6 @@
 package runner
 
-import (
-	"context"
-
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
-)
+import "context"
 
 // SofaSidecarOpener adapts *SidecarExecutor to the substrate SidecarOpener SPI. The daemon keeps
 // owning the per-node sidecar lifecycle; this adapter only turns the substrate session interface
@@ -19,7 +15,7 @@ func NewSofaSidecarOpener() *SofaSidecarOpener {
 }
 
 // Open forks the recorded live session into a read-only sidecar session.
-func (o *SofaSidecarOpener) Open(ctx context.Context, rec nibexecutor.LiveSessionRecord) (nibexecutor.SidecarSession, error) {
+func (o *SofaSidecarOpener) Open(ctx context.Context, rec LiveSessionRecord) (SidecarSessionHandle, error) {
 	executor := o.Executor
 	if executor == nil {
 		executor = &SidecarExecutor{}

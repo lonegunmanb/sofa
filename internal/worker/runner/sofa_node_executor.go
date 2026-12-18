@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strings"
 
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
@@ -28,20 +27,20 @@ type SofaNodeExecutor struct {
 // ExecuteNode decodes the sofa worker plan, assembles the WorkerRunner request and runs it.
 func (e *SofaNodeExecutor) ExecuteNode(
 	ctx context.Context,
-	req nibexecutor.ExecuteNodeRequest,
-	env nibexecutor.ExecutionEnv,
-) (nibexecutor.ExecuteNodeResult, error) {
+	req ExecuteNodeRequest,
+	env ExecutionEnv,
+) (ExecuteNodeResult, error) {
 	nodeReq, err := nodeExecutionRequestFrom(req, env)
 	if err != nil {
-		return nibexecutor.NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
 	if e.DepsProvider == nil {
 		err := errors.New("worker runner: node executor deps provider is nil")
-		return nibexecutor.NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
 	deps, err := e.DepsProvider(ctx, nodeReq)
 	if err != nil {
-		return nibexecutor.NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
 	// The task-scoped store (zero-credential mode) always wins so the runner and artifact.Service
 	// never reach for a process-global store.
@@ -50,13 +49,13 @@ func (e *SofaNodeExecutor) ExecuteNode(
 	}
 	// The runner reaches the Actor through deps.ControlPlane, so the scrubber must sit here: an
 	// agent-authored board message is redacted before it is ever persisted or woken upon.
-	deps.ControlPlane = nibexecutor.NewScrubbingNodeControlPlane(deps.ControlPlane, env.Redactor)
+	deps.ControlPlane = NewScrubbingNodeControlPlane(deps.ControlPlane, env.Redactor)
 	if deps.BlobStore == nil {
 		deps.BlobStore = e.BlobStore
 	}
 	wr, err := NewWorkerRunner(deps)
 	if err != nil {
-		return nibexecutor.NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
 	return wr.Run(ctx, nodeReq)
 }
@@ -64,8 +63,8 @@ func (e *SofaNodeExecutor) ExecuteNode(
 // nodeExecutionRequestFrom rebuilds the rich WorkerRunner request from the substrate payload plus
 // the environment the daemon already assembled.
 func nodeExecutionRequestFrom(
-	req nibexecutor.ExecuteNodeRequest,
-	env nibexecutor.ExecutionEnv,
+	req ExecuteNodeRequest,
+	env ExecutionEnv,
 ) (NodeExecutionRequest, error) {
 	worker, err := decodeWorkerConfig(req.Worker)
 	if err != nil {

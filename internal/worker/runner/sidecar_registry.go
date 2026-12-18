@@ -34,12 +34,12 @@ func (r liveSessionRegistration) callback() func(string, harnessruntime.Capabili
 	if r.Registry == nil {
 		return nil
 	}
-	if !isSidecarRole(r.Role) {
+	if !IsSidecarRole(r.Role) {
 		// duo_review experts (and any other non-forkable role) still get a hook so the caller never
 		// has to branch, but nothing is registered.
 		return func(string, harnessruntime.Capabilities) {}
 	}
-	role := normalizeSidecarRole(r.Role)
+	role := NormalizeSidecarRole(r.Role)
 	return func(sessionID string, caps harnessruntime.Capabilities) {
 		harnessName := strings.TrimSpace(caps.HarnessName)
 		if harnessName == "" {
