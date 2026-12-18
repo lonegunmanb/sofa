@@ -778,6 +778,8 @@ func (f *fakeMergeController) recoverSnapshots() []mergeRecoverCall {
 type fakeGitAdapter struct {
 	mu              sync.Mutex
 	branchSHAs      map[string]string
+	resolveFailures map[string]int
+	anchorFailures  map[string]int
 	deletedBranches []git.BranchTarget
 	pushedCommits   []string
 	resolvedRefs    []string
@@ -803,7 +805,9 @@ type fakeGitAdapter struct {
 
 func newFakeGitAdapter() *fakeGitAdapter {
 	return &fakeGitAdapter{
-		branchSHAs: make(map[string]string),
+		branchSHAs:      make(map[string]string),
+		resolveFailures: make(map[string]int),
+		anchorFailures:  make(map[string]int),
 	}
 }
 
@@ -811,6 +815,9 @@ func (g *fakeGitAdapter) ResolveBranchSHA(_ context.Context, repoURL, branch str
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.resolvedRefs = append(g.resolvedRefs, repoURL+" "+branch)
+	if g.consumeFailureLocked(g.resolveFailures, repoURL+"\x00"+branch) {
+		return "", errors.New("remote ref temporarily unavailable")
+	}
 	if sha, ok := g.branchSHAs[repoURL+"\x00"+branch]; ok {
 		return sha, nil
 	}
@@ -818,6 +825,31 @@ func (g *fakeGitAdapter) ResolveBranchSHA(_ context.Context, repoURL, branch str
 		return sha, nil
 	}
 	return shaBase, nil
+}
+
+func (g *fakeGitAdapter) consumeFailureLocked(failures map[string]int, key string) bool {
+	n := failures[key]
+	if n <= 0 {
+		return false
+	}
+	if n == 1 {
+		delete(failures, key)
+	} else {
+		failures[key] = n - 1
+	}
+	return true
+}
+
+func (g *fakeGitAdapter) failResolveOnce(repoURL, branch string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.resolveFailures[repoURL+"\x00"+branch] = 1
+}
+
+func (g *fakeGitAdapter) failAnchorOnce(repoURL, targetBranch string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.anchorFailures[repoURL+"\x00"+targetBranch] = 1
 }
 
 func (g *fakeGitAdapter) PrepareWorkspace(_ context.Context, _, _, _, destDir string, _ git.AuthConfig) error {
@@ -965,6 +997,9 @@ func (g *fakeGitAdapter) AnchorBranchAtCommit(_ context.Context, repoURL, commit
 	defer g.mu.Unlock()
 	if g.anchorErr != nil {
 		return g.anchorErr
+	}
+	if g.consumeFailureLocked(g.anchorFailures, repoURL+"\x00"+targetBranch) {
+		return errors.New("remote push temporarily unavailable")
 	}
 	if tip := g.branchSHAs[repoURL+"\x00"+targetBranch]; tip != "" && tip != commitSHA {
 		if expectedOldSHA == "" {
