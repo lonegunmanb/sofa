@@ -142,7 +142,7 @@ func paritySubmit(
 ) {
 	t.Helper()
 	resp, err := actor.SubmitTask(ctx, &tasktypes.SubmitTaskReq{
-		Spec: spec, IssuedAt: parityNow.Add(-time.Minute), SubmitDeadline: parityNow.Add(time.Hour),
+		Spec: spec, IssuedAt: parityNow.Add(-time.Minute), SubmitDeadline: parityNow.Add(10 * time.Minute),
 	})
 	require.NoError(t, err)
 	require.True(t, resp.Accepted, "%+v", resp)
@@ -709,7 +709,8 @@ func assertParityProbeClaimZeroSlot(t *testing.T) {
 	sm := actorrt.NewMemStateManager()
 	actor := parityRegistryActor(sm, func() time.Time { return parityNow })
 	resp, err := actor.ClaimSlot(ctx, &regtypes.ClaimSlotReq{
-		LeaseKey: "probe/run-parity/node/g1", NoQueue: true, Executor: "sofa.worker.v1",
+		LeaseKey: "probe/run-parity/node/g1", OwnerActorType: regtypes.ActorType,
+		OwnerActorID: "run-parity", NoQueue: true, Executor: "sofa.worker.v1",
 		IssuedAt: parityNow, MilliCPU: 1000, MemoryBytes: 1 << 30,
 	})
 	require.NoError(t, err)
