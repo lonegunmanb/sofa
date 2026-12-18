@@ -206,12 +206,40 @@ func sanitizeMCPCards(cards []actornode.DecisionCard) []actornode.DecisionCard {
 	return out
 }
 
+func (s *Server) mcpNibNodeLogs(
+	ctx context.Context,
+	summary *run.NodeRunSummary,
+	canonical string,
+	epoch uint64,
+	tailLines int,
+) (*mcpserver.NodeLogsPage, bool, error) {
+	lines, truncated, handled, err := s.fetchNibNodeTaskEvents(ctx, summary, epoch, tailLines)
+	if err != nil {
+		return nil, true, err
+	}
+	if !handled {
+		return nil, false, nil
+	}
+	if epoch == 0 {
+		epoch = summary.CurrentEpoch
+		if epoch == 0 {
+			epoch = 1
+		}
+	}
+	return &mcpserver.NodeLogsPage{
+		NodeAddr:  canonical,
+		Epoch:     epoch,
+		Lines:     lines,
+		Truncated: truncated,
+	}, true, nil
+}
+
 // MCPNodeLogs projects a bounded newest-lines window of one node's cross-epoch log archive.
 func (s *Server) MCPNodeLogs(ctx context.Context, q mcpserver.NodeLogsQuery) (*mcpserver.NodeLogsPage, error) {
 	if s.cfg.Backend == nil {
 		return nil, errMCPBackendUnavailable
 	}
-	if s.cfg.BlobStore == nil {
+	if s.cfg.BlobStore == nil && !s.hasNibTaskEventReader() {
 		return nil, errors.New("blob store unavailable")
 	}
 	runID := strings.TrimSpace(q.RunID)
@@ -239,6 +267,13 @@ func (s *Server) MCPNodeLogs(ctx context.Context, q mcpserver.NodeLogsQuery) (*m
 	}
 	if tailLines > mcpserver.MaxTailLines {
 		tailLines = mcpserver.MaxTailLines
+	}
+
+	if page, handled, nibErr := s.mcpNibNodeLogs(ctx, summary, canonical, q.Epoch, tailLines); handled || nibErr != nil {
+		return page, nibErr
+	}
+	if s.cfg.BlobStore == nil {
+		return nil, errors.New("blob store unavailable")
 	}
 
 	if q.Epoch > 0 {

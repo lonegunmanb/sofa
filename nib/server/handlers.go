@@ -111,6 +111,75 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) handleGetTaskEvents(w http.ResponseWriter, r *http.Request) {
+	if !s.requireTaskClient(w) {
+		return
+	}
+	taskID := strings.TrimSpace(chi.URLParam(r, "task_id"))
+	if taskID == "" {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_TASK_ID", "task_id is required")
+		return
+	}
+	req, ok := parseTaskEventsQuery(w, r, taskID)
+	if !ok {
+		return
+	}
+	reader, ok := s.cfg.Tasks.(TaskEventReader)
+	if !ok || reader == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "TASK_EVENTS_UNAVAILABLE", "task event query is not supported")
+		return
+	}
+	resp, err := reader.GetTaskEvents(r.Context(), req)
+	if err != nil {
+		writeAPIError(w, http.StatusBadGateway, "TASK_SERVICE_ERROR", err.Error())
+		return
+	}
+	if resp == nil || !resp.Found {
+		writeAPIError(w, http.StatusNotFound, "TASK_NOT_FOUND", "task not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func parseTaskEventsQuery(w http.ResponseWriter, r *http.Request, taskID string) (*task.GetTaskEventsReq, bool) {
+	generation, err := parseUintQuery(r, "generation")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "generation must be a non-negative integer")
+		return nil, false
+	}
+	epoch, err := parseUintQuery(r, "epoch")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "epoch must be a non-negative integer")
+		return nil, false
+	}
+	tailLines, ok := parseTaskEventsTailLines(w, r)
+	if !ok {
+		return nil, false
+	}
+	return &task.GetTaskEventsReq{
+		TaskID:     taskID,
+		Generation: generation,
+		Epoch:      epoch,
+		TailLines:  tailLines,
+	}, true
+}
+
+func parseTaskEventsTailLines(w http.ResponseWriter, r *http.Request) (int, bool) {
+	if !r.URL.Query().Has("tail_lines") {
+		return 0, true
+	}
+	raw := strings.TrimSpace(r.URL.Query().Get("tail_lines"))
+	value, err := strconv.Atoi(raw)
+	if err != nil || value <= 0 {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_INPUT", "tail_lines must be a positive integer")
+		return 0, false
+	}
+	if value > task.MaxTaskLogEvents {
+		value = task.MaxTaskLogEvents
+	}
+	return value, true
+}
+
 func (s *Server) handlePauseTask(w http.ResponseWriter, r *http.Request) {
 	if !s.requireTaskClient(w) {
 		return

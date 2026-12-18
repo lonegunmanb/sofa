@@ -26,6 +26,7 @@ type ActorHostConfig struct {
 	SchedulerAlg     sched.ScoringStrategy
 	PinStore         artifact.PinStore
 	TerminalNotifier gentask.TerminalNotifier
+	EventNotifier    gentask.TaskEventNotifier
 }
 
 // RegisterActors mounts TaskActor and ProcessRegistryActor on svc and returns the
@@ -70,6 +71,7 @@ func RegisterActors(svc common.Service, cfg ActorHostConfig) (*relay.DaprRelayBu
 			Releaser:          gentask.InvokerClaimReleaser{Invoker: invoker},
 			RelayPublisher:    bus,
 			TerminalNotifier:  cfg.TerminalNotifier,
+			EventNotifier:     cfg.EventNotifier,
 			HasDaprClient:     cfg.ClientProvider != nil,
 			BaseContext:       cfg.BaseContext,
 		})

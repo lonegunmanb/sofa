@@ -102,6 +102,18 @@ func (c DaprTaskClient) GetTask(ctx context.Context, req *task.GetTaskReq) (*tas
 	return &resp, nil
 }
 
+// GetTaskEvents implements TaskEventReader.
+func (c DaprTaskClient) GetTaskEvents(ctx context.Context, req *task.GetTaskEventsReq) (*task.GetTaskEventsResp, error) {
+	if req == nil {
+		return nil, errors.New("nib server: GetTaskEvents request is nil")
+	}
+	var resp task.GetTaskEventsResp
+	if err := c.invoke(ctx, req.TaskID, "GetTaskEvents", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // PauseTask implements TaskClient.
 func (c DaprTaskClient) PauseTask(ctx context.Context, req *task.PauseTaskReq) (*task.PauseTaskResp, error) {
 	if req == nil {

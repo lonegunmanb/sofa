@@ -86,6 +86,37 @@ func (c *Client) GetTask(ctx context.Context, taskID string, generation uint64) 
 	return &resp, nil
 }
 
+// GetTaskEvents reads the bounded task-event ledger for one task generation,
+// optionally filtered by epoch and capped to the newest tail_lines records.
+func (c *Client) GetTaskEvents(ctx context.Context, req task.GetTaskEventsReq) (*task.GetTaskEventsResp, error) {
+	taskID := strings.TrimSpace(req.TaskID)
+	if taskID == "" {
+		return nil, errors.New("nib client: task_id is required")
+	}
+	if req.TailLines < 0 {
+		return nil, errors.New("nib client: tail_lines must be non-negative")
+	}
+	query := url.Values{}
+	if req.Generation != 0 {
+		query.Set("generation", strconv.FormatUint(req.Generation, 10))
+	}
+	if req.Epoch != 0 {
+		query.Set("epoch", strconv.FormatUint(req.Epoch, 10))
+	}
+	if req.TailLines > 0 {
+		query.Set("tail_lines", strconv.Itoa(req.TailLines))
+	}
+	path := "/api/v1/tasks/" + url.PathEscape(taskID) + "/events"
+	if encoded := query.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var resp task.GetTaskEventsResp
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // PauseTask requests a cooperative pause.
 func (c *Client) PauseTask(ctx context.Context, req task.PauseTaskReq) (*task.PauseTaskResp, error) {
 	var resp task.PauseTaskResp

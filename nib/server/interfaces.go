@@ -23,6 +23,13 @@ type TaskClient interface {
 	BindLease(ctx context.Context, req *task.BindLeaseReq) (*task.BindLeaseResp, error)
 }
 
+// TaskEventReader is the optional bounded-task-event query capability. It is
+// kept out of TaskClient so existing task fakes and remote clients remain
+// source-compatible.
+type TaskEventReader interface {
+	GetTaskEvents(ctx context.Context, req *task.GetTaskEventsReq) (*task.GetTaskEventsResp, error)
+}
+
 // RegistryClient is the consumer-side boundary over ProcessRegistryActor.
 type RegistryClient interface {
 	ClaimSlot(ctx context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error)

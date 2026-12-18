@@ -85,3 +85,12 @@ Read-only sibling-owned paths (never modify):
 - Runtime enforcement: every execution-start and event write is fenced by monotonic `(Generation, Attempt, LeaseID)`.
 - Single-node/distributed parity: embedded `--dev` and `--nib-endpoint` modes use the same nib HTTP/WS/client and TaskActor projection.
 - Backward compatibility: legacy `BlobStore` logs, REST JSON fields, `NodeStatus` mapping, and optional `EventSink` behavior remain intact.
+
+## Formal Verification
+
+- `contracts/actors/task_spec.go` `OnMarkRunning` guards the control projection with
+  `TerminalStatus == "none" && LeaseHeld && (Status == "LAUNCHING" || Status == "RUNNING")`,
+  matching the domain fence and preventing `PAUSING`/terminal states from being overwritten.
+- `verification/tla/generated/Task.tla` and `proofs.lock.json` were regenerated and verified
+  incrementally via `scripts/verify-tla.sh` (no `--force`); `Task`, `ControllerTask`, and
+  `TaskRegistryCluster` all pass TLC safety/liveness checks.

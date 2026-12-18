@@ -165,6 +165,7 @@ func (s *Server) mountAuthedRoutes(api chi.Router) {
 		authed.Use(bearerAuthMiddleware(s.cfg.APIToken))
 		authed.Post("/tasks", s.handleSubmitTask)
 		authed.Get("/tasks/{task_id}", s.handleGetTask)
+		authed.Get("/tasks/{task_id}/events", s.handleGetTaskEvents)
 		authed.Post("/tasks/{task_id}/pause", s.handlePauseTask)
 		authed.Post("/tasks/{task_id}/resume", s.handleResumeTask)
 		authed.Post("/tasks/{task_id}/cancel", s.handleCancelTask)
@@ -227,6 +228,7 @@ func (s *Server) registerActorHost(svc common.Service) error {
 	}
 	actorCfg := *s.cfg.ActorHost
 	actorCfg.TerminalNotifier = s.withTaskTerminalEvents(actorCfg.TerminalNotifier)
+	actorCfg.EventNotifier = s.withTaskEvents(actorCfg.EventNotifier)
 	bus, err := RegisterActors(svc, actorCfg)
 	if err != nil {
 		return err

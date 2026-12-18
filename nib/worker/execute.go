@@ -382,19 +382,28 @@ type taskRuntime struct {
 	cp         *taskCheckpointStore
 	secrets    *secrets.ResolvedSecrets
 	events     *scrubbingEventSink
+	taskEvents *taskEventReporter
 	proxy      *llmproxy.Attempt
 	sessions   *executor.SessionRegistry
 	hostHelper *hostHelperState
 }
 
 func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
+	taskEvents := newTaskEventReporter(w, act)
+	var eventSink executor.EventSink
+	if taskEvents != nil {
+		eventSink = fanoutEventSink{primary: w.opts.EventSink, secondary: taskEvents}
+	} else {
+		eventSink = w.opts.EventSink
+	}
 	rt := &taskRuntime{
 		worker:     w,
 		active:     act,
 		assign:     act.assign,
 		pauseCh:    act.pauseCh,
 		secrets:    act.secrets,
-		events:     newScrubbingEventSink(w.opts.EventSink, act.secrets),
+		events:     newScrubbingEventSink(eventSink, act.secrets),
+		taskEvents: taskEvents,
 		proxy:      act.proxy,
 		sessions:   act.sessions,
 		hostHelper: newHostHelperState(),
@@ -509,12 +518,14 @@ func (r *taskRuntime) Events() executor.EventSink {
 }
 
 func (r *taskRuntime) finalizeEvents() {
-	if r.events == nil {
-		return
-	}
 	ctx, cancel := protocol.NewStepContext(context.Background(), protocol.DefaultStepRPCTimeout)
 	defer cancel()
-	_ = r.events.Finalize(ctx)
+	if r.events != nil {
+		_ = r.events.Finalize(ctx)
+	}
+	if r.taskEvents != nil {
+		r.taskEvents.Close(ctx)
+	}
 }
 
 func (r *taskRuntime) Secrets() executor.SecretAccess {

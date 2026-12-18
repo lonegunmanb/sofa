@@ -303,10 +303,24 @@ func (a *TaskActor) MarkRunning(ctx context.Context, req *tasktypes.MarkRunningR
 	outcome := sfOut3
 	switch outcome {
 	case MarkRunningAccepted, MarkRunningDuplicate:
-		nextCtrl.Status = "RUNNING"
-		dirty = true
-		nextCtrl.LeaseHeld = true
-		dirty = true
+		sfBool1 := prevCtrl.TerminalStatus == "none"
+		if sfBool1 {
+			sfBool1 = prevCtrl.LeaseHeld
+		}
+		sfBool2 := sfBool1
+		if sfBool2 {
+			sfBool3 := prevCtrl.Status == "LAUNCHING"
+			if !sfBool3 {
+				sfBool3 = prevCtrl.Status == "RUNNING"
+			}
+			sfBool2 = sfBool3
+		}
+		if sfBool2 {
+			nextCtrl.Status = "RUNNING"
+			dirty = true
+			nextCtrl.LeaseHeld = true
+			dirty = true
+		}
 	case MarkRunningStale:
 	case MarkRunningRejected:
 	}

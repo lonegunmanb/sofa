@@ -1340,6 +1340,7 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		writeNibProxyOrInternalError(w, err)
 		return
 	}
+	s.applyNibNodeRuntime(r.Context(), &summary, boardOnly, &detail)
 
 	// RunActor-owned trap gates (merge hosts, closed-PR workers) are parked on the run, so they are
 	// projected into the node view here; the lookup is scoped to this node and never scans the run.
@@ -1474,10 +1475,12 @@ func (s *Server) applyNodeActorState(
 	detail.WorkerSession = sessionDetailFromSummary(ns.WorkerSession)
 	detail.QCSession = sessionDetailFromSummary(ns.QCSession)
 	detail.WorkerConfig = ns.WorkerConfig
-	if digest := s.sessionRuntimeDigest(ctx, runID, canonical, detail.CurrentEpoch, boardOnly); digest != nil {
-		detail.ActivePhase = SessionPhase(digest.activePhase)
-		applySessionRuntime(detail.WorkerSession, "worker", digest)
-		applySessionRuntime(detail.QCSession, "qc", digest)
+	if !s.nibTaskBacked(sum) {
+		if digest := s.sessionRuntimeDigest(ctx, runID, canonical, detail.CurrentEpoch, boardOnly); digest != nil {
+			detail.ActivePhase = SessionPhase(digest.activePhase)
+			applySessionRuntime(detail.WorkerSession, "worker", digest)
+			applySessionRuntime(detail.QCSession, "qc", digest)
+		}
 	}
 	if len(detail.Artifacts) == 0 && ns.Outcome != nil {
 		detail.Artifacts = ns.Outcome.Artifacts
@@ -1686,7 +1689,7 @@ func writeNodeLogs(w http.ResponseWriter, body []byte, truncated bool) {
 }
 
 func (s *Server) handleGetNodeLogs(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.BlobStore == nil {
+	if s.cfg.BlobStore == nil && !s.hasNibTaskEventReader() {
 		writeJSONError(w, http.StatusServiceUnavailable, "blob store unavailable")
 		return
 	}
@@ -1722,6 +1725,13 @@ func (s *Server) handleGetNodeLogs(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid epoch %q", rawEpoch))
 			return
 		}
+		if s.tryWriteNibNodeLogs(w, r.Context(), sum, canonical, epoch, 0) {
+			return
+		}
+		if s.cfg.BlobStore == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "blob store unavailable")
+			return
+		}
 		body, readErr := s.readNodeLogShard(r.Context(), runID, canonical, epoch)
 		if readErr != nil {
 			if errors.Is(readErr, blob.ErrNotFound) {
@@ -1748,6 +1758,14 @@ func (s *Server) handleGetNodeLogs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		tailLines = parsed
+	}
+
+	if s.tryWriteNibNodeLogs(w, r.Context(), sum, canonical, 0, tailLines) {
+		return
+	}
+	if s.cfg.BlobStore == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "blob store unavailable")
+		return
 	}
 
 	// Seamless cross-epoch view: unarchived shards are skipped, never surfaced as 404.

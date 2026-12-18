@@ -120,6 +120,15 @@ func (c DaprTaskClient) MarkRunning(ctx context.Context, req *task.MarkRunningRe
 	return &resp, nil
 }
 
+// ReportTaskEvent implements TaskEventReporter.
+func (c DaprTaskClient) ReportTaskEvent(ctx context.Context, req *task.ReportTaskEventReq) (*task.ReportTaskEventResp, error) {
+	var resp task.ReportTaskEventResp
+	if err := c.invoke(ctx, req.TaskID, "ReportTaskEvent", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // CompleteTask implements TaskClient.
 func (c DaprTaskClient) CompleteTask(ctx context.Context, req *task.CompleteTaskReq) (*task.CompleteTaskResp, error) {
 	var resp task.CompleteTaskResp

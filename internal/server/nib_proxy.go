@@ -37,6 +37,13 @@ type NibClient interface {
 	GetTask(ctx context.Context, taskID string, generation uint64) (*task.GetTaskResp, error)
 }
 
+// NibTaskEventReader is the optional bounded task-log reader implemented by
+// *nibclient.Client. It is intentionally separate from NibClient so existing
+// test doubles and remote clients remain source-compatible.
+type NibTaskEventReader interface {
+	GetTaskEvents(ctx context.Context, req task.GetTaskEventsReq) (*task.GetTaskEventsResp, error)
+}
+
 // NewNibClient builds the standard nib HTTP client used by both the embedded
 // --dev work plane and an external --nib-endpoint cluster.
 func NewNibClient(baseURL, token string) NibClient {
@@ -259,6 +266,29 @@ func (p *nibProxy) invalidateTask(taskID string) {
 	if p != nil && p.tasks != nil {
 		p.tasks.InvalidateTask(taskID)
 	}
+}
+
+func (p *nibProxy) taskEventReader() (NibTaskEventReader, bool) {
+	if p == nil || p.client == nil {
+		return nil, false
+	}
+	reader, ok := p.client.(NibTaskEventReader)
+	if !ok || reader == nil {
+		return nil, false
+	}
+	return reader, true
+}
+
+func (p *nibProxy) getTaskEvents(
+	ctx context.Context,
+	req task.GetTaskEventsReq,
+) (*task.GetTaskEventsResp, bool, error) {
+	reader, ok := p.taskEventReader()
+	if !ok {
+		return nil, false, nil
+	}
+	resp, err := reader.GetTaskEvents(ctx, req)
+	return resp, true, err
 }
 
 // nibTaskStatusToNodeStatus projects nib's closed task lifecycle onto the legacy node status

@@ -239,8 +239,10 @@ func OnMarkRunning(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *taskty
 	outcome := actorspec.Eval[MarkRunningOutcome](dom.MarkRunning(req))
 	switch outcome {
 	case MarkRunningAccepted, MarkRunningDuplicate:
-		ctrl.Status = "RUNNING"
-		ctrl.LeaseHeld = true
+		if ctrl.TerminalStatus == "none" && ctrl.LeaseHeld && (ctrl.Status == "LAUNCHING" || ctrl.Status == "RUNNING") {
+			ctrl.Status = "RUNNING"
+			ctrl.LeaseHeld = true
+		}
 	case MarkRunningStale:
 	case MarkRunningRejected:
 	}

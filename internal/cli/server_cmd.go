@@ -604,7 +604,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 	}
 
 	var sidecarMgr atomic.Pointer[daprhost.Manager]
-	srv, err := newDevServer(cfg, opts, env, cpClientProvider, adapter, gitAdapter, relayBus, &sidecarMgr, wiring, plane.client, plane.worker)
+	srv, err := newDevServer(cfg, opts, env, cpClientProvider, adapter, gitAdapter, relayBus, &sidecarMgr, wiring, plane.server, plane.client, plane.worker)
 	if err != nil {
 		_ = plane.stop(context.Background())
 		return err
@@ -1261,6 +1261,7 @@ func newDevServer(
 	relayBus *relay.DaprRelayBus,
 	sidecarMgr *atomic.Pointer[daprhost.Manager],
 	wiring controlPlaneWiring,
+	nibServer *nibserver.Server,
 	nibClient *nibclient.Client,
 	nibWorker *nibworker.TaskWorker,
 ) (*server.Server, error) {
@@ -1300,6 +1301,7 @@ func newDevServer(
 				schedulerAlg:    cfg.SchedulerAlg,
 				gitAdapter:      gitAdapter,
 				wiring:          wiring,
+				nibServer:       nibServer,
 				nibClient:       nibClient,
 				embeddedNib:     nibWorker != nil,
 				pinStore:        env.pinStore,
@@ -1749,6 +1751,7 @@ type controlPlaneActorOptions struct {
 	gitAdapter      git.Adapter
 	wiring          controlPlaneWiring
 	nibClient       *nibclient.Client
+	nibServer       *nibserver.Server
 	embeddedNib     bool
 	pinStore        artifact.PinStore
 }
@@ -1828,12 +1831,17 @@ func registerEmbeddedNibActors(svc common.Service, opts controlPlaneActorOptions
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+		var eventNotifier gentask.TaskEventNotifier
+		if opts.nibServer != nil {
+			eventNotifier = opts.nibServer.TaskEventNotifier()
+		}
 		return gentask.NewTaskActor(gentask.Options{
 			ClientProvider:    opts.clientProvider,
 			ReminderScheduler: reminders,
 			Pinner:            pinner,
 			Releaser:          gentask.InvokerClaimReleaser{Invoker: invoker},
 			RelayPublisher:    opts.wiring.relayPublisher,
+			EventNotifier:     eventNotifier,
 			HasDaprClient:     opts.clientProvider != nil,
 		})
 	})

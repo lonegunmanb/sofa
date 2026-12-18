@@ -62,6 +62,12 @@ type TaskRunningMarker interface {
 	MarkRunning(ctx context.Context, req *task.MarkRunningReq) (*task.MarkRunningResp, error)
 }
 
+// TaskEventReporter is the optional TaskActor log-event boundary. Keeping it
+// separate from TaskClient preserves compatibility with existing test doubles.
+type TaskEventReporter interface {
+	ReportTaskEvent(ctx context.Context, req *task.ReportTaskEventReq) (*task.ReportTaskEventResp, error)
+}
+
 // Capacity is the host capacity advertised on worker registration.
 type Capacity struct {
 	MaxConcurrency         int

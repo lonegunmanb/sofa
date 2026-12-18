@@ -54,11 +54,12 @@ type nibTestTaskCall struct {
 }
 
 type nibTestHTTP struct {
-	mu        sync.Mutex
-	workers   []nibclient.WorkerView
-	decisions []nibclient.Decision
-	tasks     map[string]task.GetTaskResp
-	failures  map[string]nibTestFailure
+	mu         sync.Mutex
+	workers    []nibclient.WorkerView
+	decisions  []nibclient.Decision
+	tasks      map[string]task.GetTaskResp
+	taskEvents map[string]task.GetTaskEventsResp
+	failures   map[string]nibTestFailure
 
 	workerQueries   []url.Values
 	taintCalls      []nibTestTaintCall
@@ -66,6 +67,7 @@ type nibTestHTTP struct {
 	answerCalls     []nibTestAnswerCall
 	createCalls     []nibclient.CreateDecisionRequest
 	taskCalls       []nibTestTaskCall
+	taskEventCalls  int
 	authHeaders     []string
 }
 
@@ -110,6 +112,8 @@ func (s *nibTestHTTP) handler() http.Handler {
 			s.handleCreateDecision(w, r)
 		case strings.HasPrefix(r.URL.Path, "/api/v1/decisions/") && strings.HasSuffix(r.URL.Path, "/answer"):
 			s.handleAnswer(w, r)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/tasks/") && strings.HasSuffix(r.URL.Path, "/events"):
+			s.handleTaskEvents(w, r)
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/tasks/"):
 			s.handleTask(w, r)
 		default:
@@ -235,6 +239,49 @@ func (s *nibTestHTTP) handleTask(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		writeNibTestError(w, http.StatusNotFound, "TASK_NOT_FOUND", "task not found")
 		return
+	}
+	writeNibTestJSON(w, http.StatusOK, resp)
+}
+
+func (s *nibTestHTTP) handleTaskEvents(w http.ResponseWriter, r *http.Request) {
+	s.taskEventCalls++
+	taskID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/"), "/events")
+	generation, err := strconv.ParseUint(r.URL.Query().Get("generation"), 10, 64)
+	if err != nil && r.URL.Query().Get("generation") != "" {
+		writeNibTestError(w, http.StatusBadRequest, "INVALID_GENERATION", "generation must be an integer")
+		return
+	}
+	resp, ok := s.taskEvents[nibTestTaskKey(taskID, generation)]
+	if !ok {
+		writeNibTestError(w, http.StatusNotFound, "TASK_NOT_FOUND", "task not found")
+		return
+	}
+	if rawEpoch := r.URL.Query().Get("epoch"); rawEpoch != "" {
+		epoch, parseErr := strconv.ParseUint(rawEpoch, 10, 64)
+		if parseErr != nil {
+			writeNibTestError(w, http.StatusBadRequest, "INVALID_EPOCH", "epoch must be an integer")
+			return
+		}
+		filtered := resp.Events[:0:0]
+		for _, event := range resp.Events {
+			if event.Epoch == epoch {
+				filtered = append(filtered, event)
+			}
+		}
+		resp.Events = filtered
+		resp.Total = len(filtered)
+	}
+	if rawTail := r.URL.Query().Get("tail_lines"); rawTail != "" {
+		tail, parseErr := strconv.Atoi(rawTail)
+		if parseErr != nil || tail <= 0 {
+			writeNibTestError(w, http.StatusBadRequest, "INVALID_INPUT", "tail_lines must be positive")
+			return
+		}
+		resp.Total = len(resp.Events)
+		if tail < len(resp.Events) {
+			resp.Events = resp.Events[len(resp.Events)-tail:]
+			resp.Truncated = true
+		}
 	}
 	writeNibTestJSON(w, http.StatusOK, resp)
 }

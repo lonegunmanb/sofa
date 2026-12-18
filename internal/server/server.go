@@ -201,6 +201,8 @@ type Server struct {
 	internalAddr    string
 	internalErr     chan error
 	publicErr       chan error
+	nibEventsCancel context.CancelFunc
+	nibEventsDone   chan struct{}
 
 	// sessionRuntimeMu guards the lazily-initialised session-runtime digest cache. It is never
 	// held across blob I/O: lookups and stores are short critical sections.
@@ -722,7 +724,11 @@ func (s *Server) StartPublic(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.startPublicLocked(ctx)
+	if err := s.startPublicLocked(ctx); err != nil {
+		return err
+	}
+	s.startNibEventBridgeLocked()
+	return nil
 }
 
 // Start begins serving the public HTTP/WebSocket listener and, when configured, the internal Dapr callback server.
@@ -751,6 +757,7 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 
 	s.started = true
+	s.startNibEventBridgeLocked()
 	return nil
 }
 
@@ -828,6 +835,7 @@ func (s *Server) StopPublic(ctx context.Context) error {
 	}
 	s.mu.Unlock()
 
+	s.stopNibEventBridge()
 	s.hub.Close()
 	// MCP sessions are pinned to the public listener's lifetime: closing them here guarantees that a
 	// StopPublic drain also terminates every in-flight Streamable HTTP session instead of leaking it.
@@ -861,6 +869,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.started && !s.publicStarted && !s.internalStarted {
 		s.mu.Unlock()
+		s.stopNibEventBridge()
 		s.hub.Close()
 		s.closeMCP()
 		return nil
@@ -877,6 +886,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	s.publicHTTP = nil
 	s.mu.Unlock()
 
+	s.stopNibEventBridge()
 	s.hub.Close()
 	s.closeMCP()
 

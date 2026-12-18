@@ -80,6 +80,30 @@ Checkpoint ==
      /\ UNCHANGED outbox
      /\ UNCHANGED network
 
+MarkRunning ==
+  \/ /\ (((state.terminal_status = "none") /\ state.lease_held) /\ (((state.status = "LAUNCHING") \/ (state.status = "RUNNING"))))
+     /\ state' = CanonicalizeState([state EXCEPT !.lease_held = TRUE, !.status = "RUNNING"], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ /\ ~((((state.terminal_status = "none") /\ state.lease_held) /\ (((state.status = "LAUNCHING") \/ (state.status = "RUNNING")))))
+     /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+  \/ /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+
 BindLease ==
   \/ /\ ((state.terminal_status = "none") /\ (((state.status = "QUEUED") \/ (state.status = "LAUNCHING"))))
      /\ (state.attempt = 0)
@@ -438,6 +462,7 @@ RetryHeadOutbox ==
 Next ==
   \/ SubmitTask
   \/ Checkpoint
+  \/ MarkRunning
   \/ BindLease
   \/ OnWorkerDead
   \/ CompleteTask

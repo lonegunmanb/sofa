@@ -40,11 +40,12 @@ func (a *TaskActor) ReportTaskEvent(ctx context.Context, req *tasktypes.ReportTa
 	}
 	rec := nextDom.Task
 	a.turnMu.Unlock()
-	if err := a.flushOutbox(ctx, sm); err != nil {
-		return nil, err
-	}
+	flushErr := a.flushOutbox(ctx, sm)
 	if deps := a.deps(); deps != nil {
 		deps.notifyTaskLogEvents(rec, resp.Appended)
+	}
+	if flushErr != nil {
+		return nil, flushErr
 	}
 	return resp, nil
 }
