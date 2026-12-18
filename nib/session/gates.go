@@ -1138,6 +1138,19 @@ func (g *GateController) MarkRecoveryInterjectionsDelivered() {
 	g.mu.Unlock()
 }
 
+// DrainDeferredInterjections returns and clears the deferred-next-prompt buffer while leaving
+// pendingTurnInterjections intact for any later Issue #82 fresh-session recovery.
+func (g *GateController) DrainDeferredInterjections() []HumanInterjection {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	items := slices.Clone(g.deferredInterjections)
+	g.deferredInterjections = nil
+	return items
+}
+
 // DrainTurnInterjections drains human interjections prior to issuing a RunTurn and updates Gate 1 state.
 func (g *GateController) DrainTurnInterjections(ctx context.Context) ([]HumanInterjection, error) {
 	items, err := g.hooks.DrainInterjections(ctx)

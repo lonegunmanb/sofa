@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	defaultMaxTurnsSafetyLimit = 1000
-	defaultSessionCloseTimeout = 10 * time.Second
+	defaultMaxTurnsSafetyLimit      = 1000
+	defaultSessionCloseTimeout      = 10 * time.Second
+	maxConsecutiveOutputTruncations = 3
+	maxOutputTruncationsPerPhase    = 8
 )
 
 // WorkSessionConfig configures a single Work session execution loop.
@@ -828,13 +830,16 @@ type ArbitratorSessionConfig struct {
 	WatchdogCheckInterval time.Duration
 	Hooks                 ControlHooks
 	OnEvent               func(runtime.Event)
-	SessionRole           string
-	Round                 int
-	Model                 string
-	Sleep                 func(ctx context.Context, d time.Duration) error
-	Jitter                func(d time.Duration) time.Duration
-	Now                   func() time.Time
-	SessionCloseTimeout   time.Duration
+	// OnSessionOpened reports each successfully opened session, including a replacement opened
+	// after corrupted conversation history is discarded.
+	OnSessionOpened     func(sessionID string, caps runtime.Capabilities)
+	SessionRole         string
+	Round               int
+	Model               string
+	Sleep               func(ctx context.Context, d time.Duration) error
+	Jitter              func(d time.Duration) time.Duration
+	Now                 func() time.Time
+	SessionCloseTimeout time.Duration
 }
 
 // ArbitratorResult summarizes the accepted expert opinion of one arbitration session.
@@ -866,6 +871,7 @@ func RunArbitratorPhase(ctx context.Context, cfg ArbitratorSessionConfig) (Arbit
 	defer func() { opened.closeCurrent(holder.current()) }()
 	outcome, err := driveTurnLoop(ctx, turnLoopParams{
 		Session:             opened.session,
+		RecoverSession:      opened.recover,
 		ReopenSession:       opened.reopen,
 		CloseSession:        opened.closeCurrent,
 		Gates:               setup.gates,
@@ -945,15 +951,32 @@ func openArbitratorPhaseSession(
 		return nil, err
 	}
 	holder.set(sess)
-	emit := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sess.ID(), cfg.Model)
+	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, sess.ID())
+	emit := func(ev runtime.Event) {
+		if stamped := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, holder.sessionID(), cfg.Model); stamped != nil {
+			stamped(ev)
+		}
+	}
 	setup.relay.set(emit)
 	closeCurrent := func(current runtime.Session) {
 		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
 	}
-	reopenSession := newSessionReopener(setup.retryExec, cfg.Opener, setup.sessionCfg, "", nil, holder.set)
+	recovery := newSessionRecovery(
+		cfg.Opener, setup.sessionCfg, "", setup.retryExec, setup.gates,
+		strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "", emit, cfg.OnSessionOpened,
+	)
+	recovery.sessionRole = setup.role
+	recoverSession := func(rctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error) {
+		fresh, recovered, recoverErr := recovery.recover(rctx, current, cause, completedTurns, closeCurrent)
+		if recovered {
+			holder.set(fresh)
+		}
+		return fresh, recovered, recoverErr
+	}
+	reopenSession := newSessionReopener(setup.retryExec, cfg.Opener, setup.sessionCfg, "", cfg.OnSessionOpened, holder.set)
 	maxProto, maxTurns := resolvePhaseTurnLimits(cfg.MaxProtocolAttempts, cfg.MaxTurns)
 	return &openedPhaseSession{
-		session: sess, emit: emit, closeCurrent: closeCurrent,
+		session: sess, emit: emit, closeCurrent: closeCurrent, recover: recoverSession,
 		reopen: reopenSession, maxProtocol: maxProto, maxTurns: maxTurns,
 	}, nil
 }
@@ -1199,8 +1222,10 @@ type turnLoopParams struct {
 func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) {
 	scheduledSent := false
 	nextPrompt := p.InitialPrompt
+	initialTaskPrompt := p.InitialPrompt
 	protocolAttempts := 0
 	turns := 0
+	counters := outputTruncationCounters{}
 
 	// Collect the assistant's plain text so a model that prints pseudo tool-call
 	// XML (or mentions ToolSearch) instead of calling a native tool can be nudged
@@ -1211,7 +1236,7 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 		// first turn never consumes a dedicated turn nor causes InitialPrompt to be sent twice.
 		if !scheduledSent {
 			var err error
-			nextPrompt, err = firstTurnPrompt(ctx, p)
+			initialTaskPrompt, nextPrompt, err = firstTurnPrompts(ctx, p)
 			if err != nil {
 				return PhaseOutcome{}, err
 			}
@@ -1230,17 +1255,22 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 			return out, nil
 		}
 		if err != nil {
-			next, recovered, recoverErr := recoverTurnAfterError(ctx, p, turns, err)
-			if recoverErr != nil {
-				return PhaseOutcome{}, recoverErr
+			replacement, handled, handleErr := handleTurnLoopError(
+				ctx, &p, turns, initialTaskPrompt, nextPrompt, &counters, err,
+			)
+			if handleErr != nil {
+				return PhaseOutcome{}, handleErr
 			}
-			if recovered {
-				p.Session = next
+			if handled {
+				nextPrompt = replacement
+				scheduledSent = true
 				continue
 			}
 			return PhaseOutcome{}, err
 		}
 		turns++
+		counters.consecutive = 0
+		counters.turnZeroNudging = false
 		handled, prompt, preemptErr := maybeHandleTurnPreemption(ctx, &p, preemptReason)
 		if preemptErr != nil {
 			return PhaseOutcome{}, preemptErr
@@ -1263,6 +1293,67 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 	}
 
 	return PhaseOutcome{}, fmt.Errorf("%w: exceeded max turn safety ceiling (%d)", ErrProtocolAttemptsExhausted, p.MaxTurns)
+}
+
+type outputTruncationCounters struct {
+	consecutive     int
+	perPhase        int
+	turnZeroNudging bool
+}
+
+// handleTurnLoopError applies output-truncation recovery or Issue #82 session recovery. It returns
+// handled=false with a nil error when the caller must surface the original turn error.
+func handleTurnLoopError(
+	ctx context.Context,
+	p *turnLoopParams,
+	turns int,
+	initialTaskPrompt, currentPrompt string,
+	counters *outputTruncationCounters,
+	turnErr error,
+) (string, bool, error) {
+	if isOutputTruncatedError(turnErr) {
+		return handleOutputTruncationError(ctx, p, turns, counters, turnErr)
+	}
+	next, recovered, recoverErr := recoverTurnAfterError(ctx, *p, turns, turnErr)
+	if recoverErr != nil {
+		return "", false, recoverErr
+	}
+	if !recovered {
+		return currentPrompt, false, nil
+	}
+	p.Session = next
+	if turns == 0 && counters.turnZeroNudging {
+		return buildTurnZeroRecoveryPrompt(initialTaskPrompt, *p), true, nil
+	}
+	return currentPrompt, true, nil
+}
+
+func handleOutputTruncationError(
+	ctx context.Context,
+	p *turnLoopParams,
+	turns int,
+	counters *outputTruncationCounters,
+	turnErr error,
+) (string, bool, error) {
+	if p.Gates != nil && p.Gates.PendingTurnPreempt() == TurnPreemptContextHandoff {
+		handled, prompt, preemptErr := maybeHandleTurnPreemption(ctx, p, TurnPreemptContextHandoff)
+		if preemptErr != nil {
+			return "", false, preemptErr
+		}
+		if handled {
+			return prompt, true, nil
+		}
+	}
+	if counters.consecutive >= maxConsecutiveOutputTruncations || counters.perPhase >= maxOutputTruncationsPerPhase {
+		return "", false, nil
+	}
+	counters.consecutive++
+	counters.perPhase++
+	if turns == 0 {
+		counters.turnZeroNudging = true
+	}
+	emitOutputTruncationWarning(p.OnEvent, counters.consecutive, maxConsecutiveOutputTruncations, turnErr)
+	return outputTruncationContinuationPrompt(*p), true, nil
 }
 
 func recoverTurnAfterError(
@@ -1337,15 +1428,16 @@ type turnGateFlags struct {
 	pauseRequested    bool
 }
 
-func firstTurnPrompt(ctx context.Context, p turnLoopParams) (string, error) {
+func firstTurnPrompts(ctx context.Context, p turnLoopParams) (string, string, error) {
 	drained, err := p.Gates.DrainTurnInterjections(ctx)
 	if err != nil {
-		return "", fmt.Errorf("drain pre-turn interjections: %w", err)
+		return "", "", fmt.Errorf("drain pre-turn interjections: %w", err)
 	}
-	prompt := p.InitialPrompt
+	taskPrompt := p.InitialPrompt
 	if len(drained) > 0 {
-		prompt = mergePreTurnInterjections(p.InitialPrompt, drained, p.Gates.MustPauseForHuman(), p.IsQC)
+		taskPrompt = mergePreTurnInterjections(p.InitialPrompt, drained, p.Gates.MustPauseForHuman(), p.IsQC)
 	}
+	prompt := taskPrompt
 	// A pause requested before the first turn still needs the task prompt, so the reminder is
 	// appended instead of replacing it.
 	if p.Gates.PauseRequested() {
@@ -1354,7 +1446,7 @@ func firstTurnPrompt(ctx context.Context, p turnLoopParams) (string, error) {
 	if !p.IsQC && !p.DiarySummaryInSystemPrompt {
 		prompt = appendGateRecentDiarySummary(prompt, p.Gates)
 	}
-	return prompt, nil
+	return taskPrompt, prompt, nil
 }
 
 func nextTurnPromptAfterResult(
