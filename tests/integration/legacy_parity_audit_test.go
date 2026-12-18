@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,8 +22,12 @@ import (
 	"github.com/zclconf/go-cty/cty"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
+	appcfg "github.com/lonegunmanb/sofa/internal/config"
 	gitpkg "github.com/lonegunmanb/sofa/internal/git"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	"github.com/lonegunmanb/sofa/internal/plan"
+	"github.com/lonegunmanb/sofa/internal/planner"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	sofases "github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
@@ -46,9 +51,37 @@ import (
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
 )
 
-const parityNowText = "2026-12-18T12:00:00Z"
-
 var parityNow = time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+
+const parityHumanTrapPlan = `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+trap "human" "review" {
+  prompt  = "Ship this slice?"
+  pass_on = ["approve"]
+
+  option "approve" {
+    label = "Approve"
+  }
+}
+
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+  after         = [trap.human.review]
+}
+`
 
 // TestLegacyParityAudit proves every legacy NodeActor responsibility listed in
 // docs/stage13/nib-standalone-scheduler-decoupling-design.md §2.4 is covered by
@@ -788,12 +821,153 @@ func assertParityProbeClaimZeroSlot(t *testing.T) {
 
 func assertParityHumanTrapTaskless(t *testing.T) {
 	t.Helper()
-	t.Skip("filled by the RunActor post-gate parity helper")
+	ctx := context.Background()
+	const runID = "run-human-trap"
+	store := mustParityBlobStore(t)
+	taskClient := &parityNibTaskClient{}
+	decisions := newParityNibDecisionCenter()
+	meta := mustParityPlanArchive(t, ctx, store, runID, parityHumanTrapPlan)
+	runActor := run.NewRunActor(run.RunOptions{
+		BlobStore:       store,
+		BundleCacheRoot: filepath.Join(t.TempDir(), "bundles"),
+		GitAdapter:      &parityHostGitAdapter{},
+		NibClient:       taskClient,
+		DecisionClient:  decisions,
+		Clock:           func() time.Time { return parityNow },
+		Hooks:           sofahooks.SofaRunHooks{},
+	})
+	runActor.SetID(runID)
+	runActor.SetStateManager(actorrt.NewMemStateManager())
+
+	started, err := runActor.StartRun(ctx, &run.StartRunReq{
+		RunID: runID, PlanBlobKey: meta.Key, PlanSHA256: meta.SHA256,
+	})
+	require.NoError(t, err)
+	require.True(t, started.Accepted)
+
+	submitted := taskClient.submitted()
+	require.Len(t, submitted, 1, "only the real worker node may create a Task")
+	workerSpec := submitted[0]
+	assert.NotEmpty(t, workerSpec.TaskID)
+	assert.Equal(t, "worker.w1", workerSpec.Owner.SubID)
+	taskClient.complete(workerSpec.TaskID, workerSpec.Generation)
+	parityDriveHumanTrap(t, ctx, runActor, decisions)
+	require.Equal(t, 1, taskClient.ackCount())
+
+	cardID := assertParityTasklessHumanCard(t, ctx, runActor, runID, decisions)
+	_, err = runActor.Reconcile(ctx, &run.ReconcileReq{Reason: "parity_replay"})
+	require.NoError(t, err)
+	assertParityHumanTrapReplay(t, ctx, runActor, taskClient, decisions, cardID)
+}
+
+func mustParityPlanArchive(
+	t *testing.T, ctx context.Context, store blob.Store, runID, hcl string,
+) blob.ObjectMeta {
+	t.Helper()
+	configDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "main.sofa.hcl"), []byte(hcl), 0o600))
+	loaded, diags, err := appcfg.LoadDirectoryContext(ctx, configDir)
+	require.NoError(t, err)
+	require.False(t, diags.HasErrors(), diags.Error())
+	cfg := planner.NewSofaConfig(planner.ConfigArgs{
+		Context: ctx, Directory: configDir, BundlePath: "config",
+	})
+	require.NoError(t, cfg.Init(loaded.Blocks))
+	require.NoError(t, cfg.RunPlan())
+	planned, err := cfg.ExportPlan(planner.ExportOptions{})
+	require.NoError(t, err)
+	archivePath := filepath.Join(t.TempDir(), "plan.sofaplan")
+	require.NoError(t, plan.SaveArchive(archivePath, planned, plan.ArchiveSource{ConfigDir: configDir}))
+	archive, err := os.Open(archivePath)
+	require.NoError(t, err)
+	defer func() { _ = archive.Close() }()
+	meta, err := store.Put(ctx, fmt.Sprintf("runs/%s/plan/plan.sofaplan", runID), archive, "")
+	require.NoError(t, err)
+	return meta
+}
+
+func parityDriveHumanTrap(
+	t *testing.T, ctx context.Context, runActor *run.RunActor, decisions *parityNibDecisionCenter,
+) {
+	t.Helper()
+	for range 25 {
+		_, err := runActor.Reconcile(ctx, &run.ReconcileReq{Reason: "parity_terminal"})
+		require.NoError(t, err)
+		if decisions.count() > 0 {
+			return
+		}
+	}
+	state, err := runActor.GetRunState(ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	t.Fatalf("taskless human trap card was not created after terminal adoption: %+v", state)
+}
+
+func assertParityTasklessHumanCard(
+	t *testing.T, ctx context.Context, runActor *run.RunActor, runID string,
+	decisions *parityNibDecisionCenter,
+) string {
+	t.Helper()
+	require.Equal(t, 1, decisions.count(), "human trap must create exactly one Decision Center record")
+	creates := decisions.createRequests()
+	require.NotEmpty(t, creates)
+	req := creates[0]
+	assert.Empty(t, req.TaskID, "human trap must never create an empty or linked Task")
+	assert.Equal(t, "sofa", req.OwnerRef.Namespace)
+	assert.Equal(t, "sofa.node", req.OwnerRef.Kind)
+	assert.Equal(t, runID, req.OwnerRef.ID)
+	assert.Equal(t, "worker.w1", req.OwnerRef.SubID)
+	assert.True(t, strings.HasPrefix(req.OwnerRef.CorrelationID, "trap-human:0:"))
+	assert.Equal(t, "Ship this slice?", req.Prompt)
+	cardID := parityNodeTrapCardID(t, mustParityRunState(t, ctx, runActor), "worker.w1")
+	require.NotEmpty(t, cardID)
+	assert.Equal(t, cardID, req.ID)
+	return cardID
+}
+
+func assertParityHumanTrapReplay(
+	t *testing.T, ctx context.Context, runActor *run.RunActor, taskClient *parityNibTaskClient,
+	decisions *parityNibDecisionCenter, cardID string,
+) {
+	t.Helper()
+	assert.Equal(t, 1, decisions.count(), "replaying Reconcile must not duplicate the Decision Center card")
+	submitted := taskClient.submitted()
+	assert.Len(t, submitted, 1, "the taskless human trap must not create another Task")
+	for _, spec := range submitted {
+		assert.NotEmpty(t, spec.TaskID)
+		assert.Equal(t, "worker.w1", spec.Owner.SubID)
+	}
+	for _, req := range decisions.createRequests() {
+		assert.Empty(t, req.TaskID, "every trap replay must remain taskless")
+		assert.Equal(t, cardID, req.ID, "replaying a parked trap must reuse the same card id")
+	}
+	assert.Equal(t, cardID, parityNodeTrapCardID(t, mustParityRunState(t, ctx, runActor), "worker.w1"))
+}
+
+func mustParityRunState(
+	t *testing.T, ctx context.Context, runActor *run.RunActor,
+) *run.GetRunStateResp {
+	t.Helper()
+	state, err := runActor.GetRunState(ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	return state
+}
+
+func parityNodeTrapCardID(t *testing.T, state *run.GetRunStateResp, canon string) string {
+	t.Helper()
+	for _, node := range state.Nodes {
+		if node.CanonicalAddress == canon && len(node.AfterSteps) > 0 {
+			return strings.TrimSpace(node.AfterSteps[0].TrapCardID)
+		}
+	}
+	t.Fatalf("node %s has no parked trap step in %+v", canon, state.Nodes)
+	return ""
 }
 
 type parityNibTaskClient struct {
-	mu   sync.Mutex
-	spec []model.TaskSpec
+	mu       sync.Mutex
+	spec     []model.TaskSpec
+	terminal map[string]tasktypes.TerminalReceipt
+	acked    map[string]uint64
 }
 
 func (c *parityNibTaskClient) SubmitTask(
@@ -810,10 +984,30 @@ func (c *parityNibTaskClient) SubmitTask(
 func (c *parityNibTaskClient) GetTask(
 	_ context.Context, taskID string, generation uint64,
 ) (*tasktypes.GetTaskResp, error) {
-	return &tasktypes.GetTaskResp{
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	resp := &tasktypes.GetTaskResp{
 		Found: true, Spec: model.TaskSpec{TaskID: taskID}, Generation: generation,
 		Status: model.TaskStatusRunning,
-	}, nil
+	}
+	if receipt, ok := c.terminal[taskID]; ok {
+		stored := receipt
+		resp.Status = stored.Status
+		resp.Terminal = &stored
+	}
+	return resp, nil
+}
+
+func (c *parityNibTaskClient) AckTaskTerminal(
+	_ context.Context, req tasktypes.AckTaskTerminalReq,
+) (*tasktypes.AckTaskTerminalResp, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.acked == nil {
+		c.acked = make(map[string]uint64)
+	}
+	c.acked[req.TaskID] = req.Generation
+	return &tasktypes.AckTaskTerminalResp{Accepted: true}, nil
 }
 
 func (c *parityNibTaskClient) PauseTask(context.Context, tasktypes.PauseTaskReq) (*tasktypes.PauseTaskResp, error) {
@@ -832,6 +1026,92 @@ func (c *parityNibTaskClient) submitted() []model.TaskSpec {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]model.TaskSpec(nil), c.spec...)
+}
+
+func (c *parityNibTaskClient) complete(taskID string, generation uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.terminal == nil {
+		c.terminal = make(map[string]tasktypes.TerminalReceipt)
+	}
+	c.terminal[taskID] = tasktypes.TerminalReceipt{
+		TaskID: taskID, Generation: generation, Status: model.TaskStatusSucceeded, FinishedAt: parityNow,
+	}
+}
+
+func (c *parityNibTaskClient) ackCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.acked)
+}
+
+type parityNibDecisionCenter struct {
+	mu        sync.Mutex
+	decisions map[string]nibclient.Decision
+	creates   []nibclient.CreateDecisionRequest
+}
+
+func newParityNibDecisionCenter() *parityNibDecisionCenter {
+	return &parityNibDecisionCenter{decisions: make(map[string]nibclient.Decision)}
+}
+
+func (d *parityNibDecisionCenter) CreateDecision(
+	_ context.Context, req nibclient.CreateDecisionRequest,
+) (*nibclient.Decision, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.creates = append(d.creates, req)
+	if existing, ok := d.decisions[req.ID]; ok {
+		return &existing, &nibclient.APIError{
+			StatusCode: http.StatusConflict, Code: "DECISION_ALREADY_EXISTS",
+		}
+	}
+	decision := nibclient.Decision{
+		ID: req.ID, OwnerRef: req.OwnerRef, TaskID: req.TaskID, Status: "pending",
+		Prompt: req.Prompt, CreatedAt: parityNow,
+	}
+	d.decisions[req.ID] = decision
+	return &decision, nil
+}
+
+func (d *parityNibDecisionCenter) ListDecisions(
+	_ context.Context, filters ...nibclient.DecisionFilter,
+) (*nibclient.ListDecisionsResponse, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var filter nibclient.DecisionFilter
+	if len(filters) > 0 {
+		filter = filters[0]
+	}
+	out := make([]nibclient.Decision, 0, len(d.decisions))
+	for _, decision := range d.decisions {
+		if parityDecisionMatches(decision, filter) {
+			out = append(out, decision)
+		}
+	}
+	return &nibclient.ListDecisionsResponse{Decisions: out}, nil
+}
+
+func parityDecisionMatches(decision nibclient.Decision, filter nibclient.DecisionFilter) bool {
+	owner := decision.OwnerRef
+	return (filter.OwnerNamespace == "" || owner.Namespace == filter.OwnerNamespace) &&
+		(filter.OwnerKind == "" || owner.Kind == filter.OwnerKind) &&
+		(filter.OwnerID == "" || owner.ID == filter.OwnerID) &&
+		(filter.OwnerSubID == "" || owner.SubID == filter.OwnerSubID) &&
+		(filter.TaskID == "" || decision.TaskID == filter.TaskID) &&
+		(filter.Status == "" || decision.Status == filter.Status)
+}
+
+func (d *parityNibDecisionCenter) count() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.decisions)
+}
+
+func (d *parityNibDecisionCenter) createRequests() []nibclient.CreateDecisionRequest {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]nibclient.CreateDecisionRequest(nil), d.creates...)
 }
 
 const (
@@ -947,6 +1227,10 @@ func (parityHostGitAdapter) SquashCommitsSinceBase(context.Context, string, stri
 }
 
 func (parityHostGitAdapter) DeleteRemoteBranch(context.Context, string, string, gitpkg.AuthConfig) error {
+	return nil
+}
+
+func (parityHostGitAdapter) AnchorBranchAtCommit(context.Context, string, string, string, string, gitpkg.AuthConfig) error {
 	return nil
 }
 
