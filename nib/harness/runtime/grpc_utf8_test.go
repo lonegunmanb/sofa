@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"sync"
 	"testing"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -37,6 +39,7 @@ type utf8RecordingHarness struct {
 	startTurn       *harnessv1.StartTurnRequest
 	toolResponse    *harnessv1.InvokeHostToolResponse
 	preToolDecision *harnessv1.PreToolUseDecision
+	postToolAck     *harnessv1.PostToolUseAck
 }
 
 func (h *utf8RecordingHarness) OpenSession(_ context.Context, req *harnessv1.OpenSessionRequest) (*harnessv1.OpenSessionResponse, error) {
@@ -82,6 +85,24 @@ func (h *utf8RecordingHarness) RunTurn(stream grpc.BidiStreamingServer[harnessv1
 	}
 	h.preToolDecision = frame.GetPreToolUseDecision()
 
+	if err := stream.Send(&harnessv1.PluginTurnFrame{
+		Payload: &harnessv1.PluginTurnFrame_PostToolUse{
+			PostToolUse: &harnessv1.PostToolUseRequest{
+				HookCallId:   "post-hook-utf8",
+				ToolCallId:   "tc-write",
+				ToolName:     "write_file",
+				Succeeded:    false,
+				ErrorMessage: "tool failed",
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	if frame, err = stream.Recv(); err != nil {
+		return err
+	}
+	h.postToolAck = frame.GetPostToolUseAck()
+
 	return stream.Send(&harnessv1.PluginTurnFrame{
 		Payload: &harnessv1.PluginTurnFrame_TurnResult{
 			TurnResult: &harnessv1.TurnResult{TurnId: "turn-utf8", FinalContent: "done"},
@@ -101,6 +122,121 @@ func TestProtoMarshalRejectsInvalidUTF8InHostTurnFrame(t *testing.T) {
 	assert.Contains(t, err.Error(), "invalid UTF-8")
 }
 
+type rawFrameHarness struct {
+	harnessv1.UnimplementedAgentHarnessServer
+
+	mu      sync.Mutex
+	openReq *harnessv1.OpenSessionRequest
+	frames  []*harnessv1.HostTurnFrame
+}
+
+func (h *rawFrameHarness) OpenSession(_ context.Context, req *harnessv1.OpenSessionRequest) (*harnessv1.OpenSessionResponse, error) {
+	h.mu.Lock()
+	h.openReq = req
+	h.mu.Unlock()
+	return &harnessv1.OpenSessionResponse{SessionId: req.GetSessionId()}, nil
+}
+
+func (h *rawFrameHarness) RunTurn(stream grpc.BidiStreamingServer[harnessv1.HostTurnFrame, harnessv1.PluginTurnFrame]) error {
+	for {
+		frame, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		h.mu.Lock()
+		h.frames = append(h.frames, frame)
+		h.mu.Unlock()
+	}
+	return stream.Send(&harnessv1.PluginTurnFrame{
+		Payload: &harnessv1.PluginTurnFrame_TurnResult{
+			TurnResult: &harnessv1.TurnResult{TurnId: "turn-raw", FinalContent: "done"},
+		},
+	})
+}
+
+func newHarnessBufconnConn(t *testing.T, listener *bufconn.Listener) *grpc.ClientConn {
+	t.Helper()
+	cfg := runtime.NewClientConfig(runtime.OpenerOptions{})
+	require.NotEmpty(t, cfg.GRPCDialOptions, "harness client config must carry grpcutf8 dial options")
+
+	opts := []grpc.DialOption{
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}
+	opts = append(opts, cfg.GRPCDialOptions...)
+	conn, err := grpc.NewClient("passthrough:///bufconn", opts...)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+func TestConfiguredHarnessDialOptionsSanitizeUnaryAndStreamRPCs(t *testing.T) {
+	t.Parallel()
+
+	harness := &rawFrameHarness{}
+	listener := bufconn.Listen(1 << 20)
+	server := grpc.NewServer()
+	harnessv1.RegisterAgentHarnessServer(server, harness)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+
+	conn := newHarnessBufconnConn(t, listener)
+	client := harnessv1.NewAgentHarnessClient(conn)
+
+	openReq := &harnessv1.OpenSessionRequest{
+		SessionId:    "sess-raw",
+		Model:        "gpt-5",
+		SystemPrompt: "system \xff",
+	}
+	openResp, err := client.OpenSession(t.Context(), openReq)
+	require.NoError(t, err)
+	assert.Equal(t, "sess-raw", openResp.GetSessionId())
+
+	harness.mu.Lock()
+	gotOpen := harness.openReq
+	harness.mu.Unlock()
+	require.NotNil(t, gotOpen)
+	assert.True(t, utf8.ValidString(gotOpen.GetSystemPrompt()))
+	assert.Equal(t, "system \uFFFD", gotOpen.GetSystemPrompt())
+	assert.Equal(t, "system \xff", openReq.GetSystemPrompt(), "unary interceptor must clone, not mutate the caller")
+
+	stream, err := client.RunTurn(t.Context())
+	require.NoError(t, err)
+	startFrame := &harnessv1.HostTurnFrame{
+		Payload: &harnessv1.HostTurnFrame_StartTurn{
+			StartTurn: &harnessv1.StartTurnRequest{SessionId: "sess-raw", TurnId: "turn-raw", Prompt: "prompt \xff"},
+		},
+	}
+	ackFrame := &harnessv1.HostTurnFrame{
+		Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
+			PostToolUseAck: &harnessv1.PostToolUseAck{HookCallId: "hook-raw", AdditionalContext: "ack \xff"},
+		},
+	}
+	require.NoError(t, stream.Send(startFrame))
+	require.NoError(t, stream.Send(ackFrame))
+	require.NoError(t, stream.CloseSend())
+
+	reply, err := stream.Recv()
+	require.NoError(t, err)
+	require.NotNil(t, reply.GetTurnResult())
+
+	harness.mu.Lock()
+	frames := append([]*harnessv1.HostTurnFrame(nil), harness.frames...)
+	harness.mu.Unlock()
+	require.Len(t, frames, 2)
+	assert.True(t, utf8.ValidString(frames[0].GetStartTurn().GetPrompt()))
+	assert.Equal(t, "prompt \uFFFD", frames[0].GetStartTurn().GetPrompt())
+	assert.True(t, utf8.ValidString(frames[1].GetPostToolUseAck().GetAdditionalContext()))
+	assert.Equal(t, "ack \uFFFD", frames[1].GetPostToolUseAck().GetAdditionalContext())
+	assert.Equal(t, "prompt \xff", startFrame.GetStartTurn().GetPrompt(), "stream interceptor must clone, not mutate the caller")
+	assert.Equal(t, "ack \xff", ackFrame.GetPostToolUseAck().GetAdditionalContext(), "stream interceptor must clone, not mutate the caller")
+}
+
 func TestRunTurnSanitizesInvalidUTF8BeforeMarshaling(t *testing.T) {
 	t.Parallel()
 
@@ -111,15 +247,7 @@ func TestRunTurnSanitizesInvalidUTF8BeforeMarshaling(t *testing.T) {
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
 
-	conn, err := grpc.NewClient(
-		"passthrough:///bufconn",
-		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-			return listener.DialContext(ctx)
-		}),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := newHarnessBufconnConn(t, listener)
 
 	opener := runtime.NewGRPCClientOpener(harnessv1.NewAgentHarnessClient(conn))
 	sess, err := opener.Open(t.Context(), runtime.SessionConfig{
@@ -139,6 +267,9 @@ func TestRunTurnSanitizesInvalidUTF8BeforeMarshaling(t *testing.T) {
 				DenyReason:        "denied: \xff\xfe",
 				AdditionalContext: "context: \x80",
 			}, nil
+		},
+		PostToolUseContextHook: func(_ context.Context, _ runtime.PostToolUseInput) (runtime.PostToolUseOutput, error) {
+			return runtime.PostToolUseOutput{AdditionalContext: "post context: \xff\xfe"}, nil
 		},
 	})
 	require.NoError(t, err)
@@ -164,4 +295,8 @@ func TestRunTurnSanitizesInvalidUTF8BeforeMarshaling(t *testing.T) {
 	assert.Equal(t, "denied: \uFFFD", harness.preToolDecision.GetDenyReason())
 	assert.True(t, utf8.ValidString(harness.preToolDecision.GetAdditionalContext()))
 	assert.Equal(t, "context: \uFFFD", harness.preToolDecision.GetAdditionalContext())
+
+	require.NotNil(t, harness.postToolAck)
+	assert.True(t, utf8.ValidString(harness.postToolAck.GetAdditionalContext()))
+	assert.Equal(t, "post context: \uFFFD", harness.postToolAck.GetAdditionalContext())
 }

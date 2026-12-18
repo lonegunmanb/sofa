@@ -356,7 +356,7 @@ func collectHandoffDiff(ctx context.Context, cfg GitWorkspaceProbeConfig) string
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(out))
+	return strings.TrimSpace(strings.ToValidUTF8(string(out), "\uFFFD"))
 }
 
 func collectHandoffCommits(ctx context.Context, cfg GitWorkspaceProbeConfig) string {
@@ -367,7 +367,7 @@ func collectHandoffCommits(ctx context.Context, cfg GitWorkspaceProbeConfig) str
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(out))
+	return strings.TrimSpace(strings.ToValidUTF8(string(out), "\uFFFD"))
 }
 
 func collectHandoffStatus(ctx context.Context, cfg GitWorkspaceProbeConfig, artifactNames []string) string {
@@ -386,6 +386,7 @@ func collectHandoffStatus(ctx context.Context, cfg GitWorkspaceProbeConfig, arti
 }
 
 func truncateProbeText(text string, maxBytes int) string {
+	text = strings.ToValidUTF8(text, "\uFFFD")
 	if maxBytes <= 0 || len(text) <= maxBytes {
 		return text
 	}

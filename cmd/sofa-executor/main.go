@@ -31,6 +31,8 @@ import (
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/model"
 	sofaexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
+	"github.com/lonegunmanb/sofa/pkg/grpcutf8"
 	nibexecutorv1 "github.com/lonegunmanb/sofa/pkg/nibexecutor/v1"
 )
 
@@ -181,7 +183,10 @@ func (s *executorServer) findActive(taskID, leaseID string) *activeExecution {
 func (s *executorServer) Cancel(_ context.Context, req *nibexecutorv1.CancelRequest) (*nibexecutorv1.CancelResponse, error) {
 	execution := s.findActive(req.GetTaskId(), req.GetLeaseId())
 	if execution == nil {
-		return &nibexecutorv1.CancelResponse{Accepted: false, Reason: "no active execution"}, nil
+		return &nibexecutorv1.CancelResponse{
+			Accepted: false,
+			Reason:   strings.ToValidUTF8("no active execution", "\uFFFD"),
+		}, nil
 	}
 	execution.cancel()
 	return &nibexecutorv1.CancelResponse{Accepted: true}, nil
@@ -190,7 +195,10 @@ func (s *executorServer) Cancel(_ context.Context, req *nibexecutorv1.CancelRequ
 func (s *executorServer) Pause(_ context.Context, req *nibexecutorv1.PauseRequest) (*nibexecutorv1.PauseResponse, error) {
 	execution := s.findActive(req.GetTaskId(), req.GetLeaseId())
 	if execution == nil {
-		return &nibexecutorv1.PauseResponse{Accepted: false, Reason: "no active execution"}, nil
+		return &nibexecutorv1.PauseResponse{
+			Accepted: false,
+			Reason:   strings.ToValidUTF8("no active execution", "\uFFFD"),
+		}, nil
 	}
 	execution.pauseOnce.Do(func() { close(execution.pauseCh) })
 	return &nibexecutorv1.PauseResponse{Accepted: true}, nil
@@ -331,8 +339,7 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	server := grpc.NewServer()
-	nibexecutorv1.RegisterExecutorPluginServer(server, newExecutorServer(handlers))
+	server := newExecutorGRPCServer(handlers)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- server.Serve(listener.listener) }()
 	select {
@@ -344,6 +351,21 @@ func run(ctx context.Context, args []string) error {
 		}
 		return nil
 	}
+}
+
+func newExecutorGRPCServer(handlers map[string]executionHandler) *grpc.Server {
+	server := grpc.NewServer(
+		grpc.ChainUnaryInterceptor(
+			grpcutf8.UnaryServerInterceptor(),
+			grpccontrol.UnaryServerInterceptor(),
+		),
+		grpc.ChainStreamInterceptor(
+			grpcutf8.StreamServerInterceptor(),
+			grpccontrol.StreamServerInterceptor(),
+		),
+	)
+	nibexecutorv1.RegisterExecutorPluginServer(server, newExecutorServer(handlers))
+	return server
 }
 
 var errRuntimeIdentityMismatch = errors.New("runtime identity mismatch")
@@ -459,6 +481,14 @@ func dialExecutorRuntime(ctx context.Context, task sofaexecutor.AssignedTask, en
 		"passthrough:///nib-runtime",
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithContextDialer(dialer),
+		grpc.WithChainUnaryInterceptor(
+			grpccontrol.UnaryClientInterceptor(),
+			grpcutf8.UnaryClientInterceptor(),
+		),
+		grpc.WithChainStreamInterceptor(
+			grpccontrol.StreamClientInterceptor(),
+			grpcutf8.StreamClientInterceptor(),
+		),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create runtime client: %w", err)
@@ -758,7 +788,7 @@ type grpcDecisionClient struct {
 func (c grpcDecisionClient) Answer(ctx context.Context, decision sofaexecutor.Decision) error {
 	request := &nibexecutorv1.AnswerDecisionRequest{
 		Id:         decision.ID,
-		Prompt:     decision.Prompt,
+		Prompt:     strings.ToValidUTF8(decision.Prompt, "\uFFFD"),
 		AnswerJson: append([]byte(nil), decision.Answer...),
 	}
 	if _, err := c.client.AnswerDecision(ctx, request); err != nil {
@@ -780,7 +810,7 @@ func (c grpcDecisionClient) DrainDecisions(ctx context.Context) ([]sofaexecutor.
 		}
 		out = append(out, sofaexecutor.Decision{
 			ID:     item.GetId(),
-			Prompt: item.GetPrompt(),
+			Prompt: strings.ToValidUTF8(item.GetPrompt(), "\uFFFD"),
 			Answer: append(json.RawMessage(nil), item.GetAnswerJson()...),
 			Target: item.GetTarget(),
 		})
@@ -961,7 +991,7 @@ func (e *executionEmitter) sendHeartbeat() {
 			TaskId:     e.task.GetTaskId(),
 			Generation: e.task.GetGeneration(),
 			Attempt:    e.task.GetAttempt(),
-			Message:    "running",
+			Message:    strings.ToValidUTF8("running", "\uFFFD"),
 		},
 	}})
 }
@@ -973,7 +1003,7 @@ func (e *executionEmitter) progress(seq uint64) {
 		Progress: &nibexecutorv1.Progress{
 			TaskId:        e.task.GetTaskId(),
 			CheckpointSeq: seq,
-			Message:       "checkpoint saved",
+			Message:       strings.ToValidUTF8("checkpoint saved", "\uFFFD"),
 		},
 	}})
 }

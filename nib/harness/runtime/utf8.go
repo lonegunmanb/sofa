@@ -31,6 +31,7 @@ func sanitizeHostTurnFrame(frame *harnessv1.HostTurnFrame) {
 	case *harnessv1.HostTurnFrame_PostToolUseAck:
 		if ack := payload.PostToolUseAck; ack != nil {
 			ack.HookCallId = sandboxruntime.SanitizeProcessOutput(ack.GetHookCallId())
+			ack.AdditionalContext = sandboxruntime.SanitizeProcessOutput(ack.GetAdditionalContext())
 		}
 	case *harnessv1.HostTurnFrame_InvokeHostToolResponse:
 		if resp := payload.InvokeHostToolResponse; resp != nil {

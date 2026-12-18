@@ -263,12 +263,13 @@ func writeArbitrationExpertPlan(b *strings.Builder, role string, opinion *Arbitr
 }
 
 func truncateUTF8(s string, limit int) (string, bool) {
-	if limit <= 0 || len(s) <= limit {
-		return s, false
+	clean := strings.ToValidUTF8(s, "\uFFFD")
+	if limit <= 0 || len(clean) <= limit {
+		return clean, false
 	}
-	cut := s[:limit]
-	for len(cut) > 0 && !utf8.ValidString(cut) {
-		cut = cut[:len(cut)-1]
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(clean[cut]) {
+		cut--
 	}
-	return cut, true
+	return clean[:cut], true
 }

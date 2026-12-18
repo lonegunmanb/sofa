@@ -18,8 +18,10 @@ import (
 	"github.com/hashicorp/go-plugin"
 	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	"github.com/lonegunmanb/sofa/pkg/grpcutf8"
 	"github.com/lonegunmanb/sofa/pkg/harnessplugin"
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+	"google.golang.org/grpc"
 )
 
 // OpenerOptions tunes plugin startup and logging behavior for GRPCClientOpener.
@@ -64,7 +66,7 @@ func NewLocalSubprocessOpenerWithOptions(binPath string, args []string, opts Ope
 	}
 	cfg := baseClientConfig(opts)
 	cfg.Cmd = exec.CommandContext(context.Background(), binPath, args...)
-	return NewOpenerFromClientConfig(cfg)
+	return newOpenerFromClientConfig(cfg, false)
 }
 
 // SanitizeHostBaseEnv strips sofa/git control tokens from a host environment before launching a
@@ -90,14 +92,14 @@ func NewHostSubprocessOpener(binPath, workDir string, baseEnv []string, opts Ope
 	}
 	cmd.Env = SanitizeHostBaseEnv(baseEnv)
 	cfg.Cmd = cmd
-	return NewOpenerFromClientConfig(cfg)
+	return newOpenerFromClientConfig(cfg, false)
 }
 
 // NewContainerOpener starts a containerized plugin using ContainerRunner with SkipHostEnv and AutoMTLS.
 func NewContainerOpener(layout sandboxruntime.SessionMountLayout, opts OpenerOptions) (*GRPCClientOpener, error) {
 	cfg := baseClientConfig(opts)
 	cfg.RunnerFunc = NewContainerRunnerFunc(layout, opts.RuntimeBin)
-	return NewOpenerFromClientConfig(cfg)
+	return newOpenerFromClientConfig(cfg, false)
 }
 
 // NewClientConfig exposes the go-plugin client configuration built from opts. Callers that start a
@@ -149,15 +151,24 @@ func baseClientConfig(opts OpenerOptions) *plugin.ClientConfig {
 		Stderr:           rawStderr,
 		SyncStderr:       syncStderr,
 		StartTimeout:     startTimeout,
+		GRPCDialOptions: []grpc.DialOption{
+			grpc.WithChainUnaryInterceptor(grpcutf8.UnaryClientInterceptor()),
+			grpc.WithChainStreamInterceptor(grpcutf8.StreamClientInterceptor()),
+		},
 	}
 }
 
 // NewOpenerFromClientConfig starts and connects a plugin.Client using the given configuration.
 func NewOpenerFromClientConfig(cfg *plugin.ClientConfig) (*GRPCClientOpener, error) {
-	if cfg == nil {
-		return nil, errors.New("plugin client config is required")
+	return newOpenerFromClientConfig(cfg, true)
+}
+
+func newOpenerFromClientConfig(cfg *plugin.ClientConfig, appendSanitizers bool) (*GRPCClientOpener, error) {
+	clientCfg, err := prepareClientConfig(cfg, appendSanitizers)
+	if err != nil {
+		return nil, err
 	}
-	client := plugin.NewClient(cfg)
+	client := plugin.NewClient(clientCfg)
 	addr, err := client.Start()
 	if err != nil {
 		client.Kill()
@@ -187,6 +198,22 @@ func NewOpenerFromClientConfig(cfg *plugin.ClientConfig) (*GRPCClientOpener, err
 		addr:         addr,
 		rpcClient:    grpcClient,
 	}, nil
+}
+
+func prepareClientConfig(cfg *plugin.ClientConfig, appendSanitizers bool) (*plugin.ClientConfig, error) {
+	if cfg == nil {
+		return nil, errors.New("plugin client config is required")
+	}
+	clientCfg := *cfg
+	clientCfg.GRPCDialOptions = append([]grpc.DialOption(nil), cfg.GRPCDialOptions...)
+	if appendSanitizers {
+		clientCfg.GRPCDialOptions = append(
+			clientCfg.GRPCDialOptions,
+			grpc.WithChainUnaryInterceptor(grpcutf8.UnaryClientInterceptor()),
+			grpc.WithChainStreamInterceptor(grpcutf8.StreamClientInterceptor()),
+		)
+	}
+	return &clientCfg, nil
 }
 
 func waitForPluginPing(client *plugin.Client, proto plugin.ClientProtocol, timeout time.Duration) error {
@@ -276,6 +303,9 @@ func (o *GRPCClientOpener) Open(ctx context.Context, cfg SessionConfig) (Session
 			return nil, err
 		}
 		cfg = adapted
+	}
+	if err := validateSessionConfig(cfg); err != nil {
+		return nil, err
 	}
 	req := toProtoOpenSessionRequest(cfg)
 	callCtx, cancel := o.openCallContext(ctx)
@@ -731,9 +761,14 @@ func (s *GRPCSession) Abort(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	sessionID := s.id
+	turnID := s.currentTurnID()
+	if err := validateAbortTurn(sessionID, turnID); err != nil {
+		return err
+	}
 	resp, err := s.client.AbortTurn(ctx, &harnessv1.AbortTurnRequest{
-		SessionId: s.id,
-		TurnId:    s.currentTurnID(),
+		SessionId: sessionID,
+		TurnId:    turnID,
 	})
 	if err != nil {
 		return err
@@ -748,6 +783,9 @@ func (s *GRPCSession) Abort(ctx context.Context) error {
 func (s *GRPCSession) Resume(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := validateSessionID(s.id); err != nil {
+		return err
 	}
 	resp, err := s.client.ResumeSession(ctx, &harnessv1.ResumeSessionRequest{
 		SessionId: s.id,
@@ -765,6 +803,9 @@ func (s *GRPCSession) Resume(ctx context.Context) error {
 func (s *GRPCSession) ReadMCPResource(ctx context.Context, serverName, uri string) ([]MCPResourceContent, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := validateReadMCPResource(s.id, serverName, uri); err != nil {
+		return nil, err
 	}
 	resp, err := s.client.ReadMCPResource(ctx, &harnessv1.ReadMCPResourceRequest{
 		SessionId:  s.id,
@@ -794,6 +835,9 @@ func (s *GRPCSession) ReadMCPResource(ctx context.Context, serverName, uri strin
 func (s *GRPCSession) Close(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := validateSessionID(s.id); err != nil {
+		return err
 	}
 	resp, err := s.client.CloseSession(ctx, &harnessv1.CloseSessionRequest{
 		SessionId: s.id,
@@ -947,7 +991,7 @@ func toProtoOpenSessionRequest(cfg SessionConfig) *harnessv1.OpenSessionRequest 
 		Model:                 cfg.Model,
 		Profile:               cfg.Profile,
 		ReasoningEffort:       cfg.ReasoningEffort,
-		SystemPrompt:          cfg.SystemPrompt,
+		SystemPrompt:          strings.ToValidUTF8(cfg.SystemPrompt, "\uFFFD"),
 		WorkingDirectory:      cfg.WorkingDirectory,
 		SessionStoreDirectory: cfg.SessionStoreDirectory,
 		PermissionMode:        cfg.PermissionMode,
@@ -1000,7 +1044,7 @@ func toProtoProviderConfig(cfg *ProviderConfig) *harnessv1.ProviderConfig {
 func toProtoHostToolSpec(cfg HostToolSpec) *harnessv1.HostToolSpec {
 	return &harnessv1.HostToolSpec{
 		Name:                 cfg.Name,
-		Description:          cfg.Description,
+		Description:          strings.ToValidUTF8(cfg.Description, "\uFFFD"),
 		ParametersJsonSchema: append([]byte(nil), cfg.ParametersJSONSchema...),
 	}
 }

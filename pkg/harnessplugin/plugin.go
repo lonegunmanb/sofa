@@ -26,6 +26,7 @@ import (
 
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-plugin"
+	"github.com/lonegunmanb/sofa/pkg/grpcutf8"
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -99,6 +100,10 @@ func Serve(impl harnessv1.AgentHarnessServer) {
 		},
 		GRPCServer: func(opts []grpc.ServerOption) *grpc.Server {
 			ScrubPluginEnv()
+			opts = append(opts,
+				grpc.ChainUnaryInterceptor(grpcutf8.UnaryServerInterceptor()),
+				grpc.ChainStreamInterceptor(grpcutf8.StreamServerInterceptor()),
+			)
 			return grpc.NewServer(opts...)
 		},
 		Logger: hclog.New(&hclog.LoggerOptions{
@@ -174,6 +179,8 @@ func serveContainerTCP(impl harnessv1.AgentHarnessServer, port int) {
 		grpc.MaxRecvMsgSize(math.MaxInt32),
 		grpc.MaxSendMsgSize(math.MaxInt32),
 		credsOpt,
+		grpc.ChainUnaryInterceptor(grpcutf8.UnaryServerInterceptor()),
+		grpc.ChainStreamInterceptor(grpcutf8.StreamServerInterceptor()),
 	}
 
 	var listenConfig net.ListenConfig
