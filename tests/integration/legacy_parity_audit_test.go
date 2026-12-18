@@ -3,14 +3,21 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -47,6 +54,8 @@ var parityRows = []parityRow{
 		Tests: []parityTestRef{
 			{Name: "TestSnapshotStoreSaveAndRestore", File: "nib/checkpoint/record_test.go"},
 			{Name: "TestCheckpointRequiresActiveQuadrupleAndMonotonicSeq", File: "nib/actor/task/domain/domain_test.go"},
+			{Name: "TestCheckpointPersistsBlobFirstAndAdvancesOnlyOnAcceptance", File: "nib/worker/worker_test.go"},
+			{Name: "TestThreeProcessCheckpointFailoverAndServerRestart", File: "nib/examples/checkpoint_failover/failover_e2e_test.go"},
 			{Name: "TestBindLeaseAndWorkerDeadRequeueThroughGeneratedActor", File: "nib/actor/gen/task/worker_dead_test.go"},
 			{Name: "TestLegacyParityAudit", File: "tests/integration/legacy_parity_audit_test.go"},
 		},
@@ -72,9 +81,11 @@ var parityRows = []parityRow{
 			{Name: "TestWaitHumanParksTaskAndReleasesHeldLease", File: "nib/actor/gen/task/task_actor_test.go"},
 			{Name: "TestDecisionAnsweredRequiresTwoKeyResume", File: "nib/actor/task/domain/domain_test.go"},
 			{Name: "TestWaitForHumanParksUntilReleaseThenAcceptsDecisionResume", File: "nib/actor/task/domain/domain_test.go"},
+			{Name: "TestDecisionCreateLinkedTaskParksViaWaitHumanOnly", File: "nib/server/workers_decisions_test.go"},
 			{Name: "TestSofaWorkerExecutorWaitingHumanDrainsDecisionsAndInterjections", File: "internal/worker/runner/sofa_executors_test.go"},
 			{Name: "TestSofaWorkerExecutorDrainsRuntimeDecisionAfterFirstTurn", File: "internal/worker/runner/sofa_executors_test.go"},
 			{Name: "TestWorkerRuntimeDecisionDrainIsolationAndConsume", File: "nib/worker/decision_drain_test.go"},
+			{Name: "TestWorkerRuntimeDecisionDrainIsolatedAcrossAttempts", File: "nib/worker/decision_drain_test.go"},
 			{Name: "TestLegacyParityAudit", File: "tests/integration/legacy_parity_audit_test.go"},
 		},
 	},
@@ -82,6 +93,8 @@ var parityRows = []parityRow{
 		Name: "Sidecar Ask native-session fork registration and quota/stall watchdog",
 		Tests: []parityTestRef{
 			{Name: "TestWorkerExposesLiveSessionRegistryWhileExecuting", File: "nib/worker/worker_test.go"},
+			{Name: "TestSofaWorkerExecutorRegistersLiveSessionsInRuntimeManager", File: "internal/worker/runner/sofa_executors_test.go"},
+			{Name: "TestSidecarExecutorContainerReadOnlyLayoutAndForkConfig", File: "internal/worker/runner/sidecar_executor_test.go"},
 			{Name: "TestLiveSessionRegistryRegisterResolveSnapshot", File: "internal/worker/runner/sidecar_executor_test.go"},
 			{Name: "TestLiveSessionRegistryRejectsArbitrationExperts", File: "internal/worker/runner/sidecar_executor_test.go"},
 			{Name: "TestSidecarExecutorRejectsUnsupportedForkBeforeLaunch", File: "internal/worker/runner/sidecar_executor_test.go"},
@@ -235,20 +248,401 @@ func parityRepoRoot(t *testing.T) string {
 
 func assertParityRowMapped(t *testing.T, root string, row parityRow) {
 	t.Helper()
+	require.NoError(t, validateParityRowEvidence(root, row.Name, row.Tests))
+}
+
+func TestLegacyParityEvidenceValidation(t *testing.T) {
+	const rowName = "Checkpoint QC"
+	expected := []parityTestRef{{Name: "TestQCProof", File: "checks/a_test.go"}}
+	validSource := "package checks\n\nimport \"testing\"\n\nfunc TestQCProof(t *testing.T) {}\n"
+	validRow := "| 1 | " + rowName + " | owner | TestQCProof (checks/a_test.go) | stale rejected | Complete |"
+	emptyRow := "| 1 | " + rowName + " | owner |  | stale rejected | Complete |"
+	leaseRow := "| 2 | Lease QC | owner | TestQCProof (checks/a_test.go) | stale rejected | Complete |"
+
+	cases := []struct {
+		name      string
+		rows      []string
+		files     map[string]string
+		wantError bool
+	}{
+		{name: "valid", rows: []string{validRow, leaseRow}, files: map[string]string{"checks/a_test.go": validSource}},
+		{name: "evidence_wrong_row", rows: []string{emptyRow, leaseRow}, files: map[string]string{"checks/a_test.go": validSource}, wantError: true},
+		{
+			name: "evidence_wrong_file_pair",
+			rows: []string{"| 1 | " + rowName + " | owner | TestQCProof (checks/b_test.go) and TestOther (checks/a_test.go) | stale rejected | Complete |"},
+			files: map[string]string{
+				"checks/a_test.go": validSource,
+				"checks/b_test.go": "package checks\n\nimport \"testing\"\n\nfunc TestQCProof(t *testing.T) {}\n",
+			},
+			wantError: true,
+		},
+		{
+			name:      "evidence_comment_only",
+			rows:      []string{validRow},
+			files:     map[string]string{"checks/a_test.go": "package checks\n\nimport \"testing\"\n\n// func TestQCProof(t *testing.T) {}\n"},
+			wantError: true,
+		},
+		{
+			name:      "receiver_only",
+			rows:      []string{validRow},
+			files:     map[string]string{"checks/a_test.go": "package checks\n\nimport \"testing\"\n\ntype fixture struct{}\n\nfunc (fixture) TestQCProof(t *testing.T) {}\n"},
+			wantError: true,
+		},
+		{
+			name:      "wrong_signature",
+			rows:      []string{validRow},
+			files:     map[string]string{"checks/a_test.go": "package checks\n\nfunc TestQCProof(t string) {}\n"},
+			wantError: true,
+		},
+		{
+			name:      "extra_pair",
+			rows:      []string{"| 1 | " + rowName + " | owner | TestQCProof (checks/a_test.go); TestExtra (checks/a_test.go) | stale rejected | Complete |"},
+			files:     map[string]string{"checks/a_test.go": validSource + "func TestExtra(t *testing.T) {}\n"},
+			wantError: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeParityFixture(t, root, parityChecklistFixture(tc.rows...), tc.files)
+			err := validateParityRowEvidence(root, rowName, expected)
+			if tc.wantError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func parityChecklistFixture(rows ...string) string {
+	return "# Parity fixture\n\n" +
+		"| # | Section 2.4 legacy responsibility | New architecture owner | Runnable new-path tests (file paths) | Negative / rerun / compatibility evidence | Status |\n" +
+		"| :---: | :--- | :--- | :--- | :--- | :---: |\n" +
+		strings.Join(rows, "\n") + "\n"
+}
+
+func writeParityFixture(t *testing.T, root, checklist string, files map[string]string) {
+	t.Helper()
+	checklistPath := filepath.Join(root, "docs", "stage13", "215a-parity-checklist.md")
+	require.NoError(t, os.MkdirAll(filepath.Dir(checklistPath), 0o755))
+	require.NoError(t, os.WriteFile(checklistPath, []byte(checklist), 0o600))
+	for rel, source := range files {
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte(source), 0o600))
+	}
+}
+
+func validateParityRowEvidence(root, rowName string, expected []parityTestRef) error {
+	if strings.TrimSpace(rowName) == "" {
+		return errors.New("parity row name is required")
+	}
 	checklistPath := filepath.Join(root, "docs", "stage13", "215a-parity-checklist.md")
 	rawChecklist, err := os.ReadFile(checklistPath)
-	require.NoError(t, err)
-	checklist := string(rawChecklist)
-	assert.Contains(t, checklist, row.Name)
-	assert.NotContains(t, strings.ToUpper(checklist), "TODO")
-	for _, ref := range row.Tests {
-		assert.Contains(t, checklist, ref.Name, "checklist must name %s", ref.Name)
-		assert.Contains(t, checklist, ref.File, "checklist must name %s", ref.File)
-		source, readErr := os.ReadFile(filepath.Join(root, filepath.FromSlash(ref.File)))
-		require.NoError(t, readErr)
-		assert.Contains(t, string(source), "func "+ref.Name+"(",
-			"%s must exist in %s", ref.Name, ref.File)
+	if err != nil {
+		return err
 	}
+	checklist := string(rawChecklist)
+	if strings.Contains(strings.ToUpper(checklist), "TODO") {
+		return errors.New("checklist contains TODO")
+	}
+	evidenceCell, err := checklistEvidenceCell(checklist, rowName)
+	if err != nil {
+		return err
+	}
+	actual, err := parseParityEvidencePairs(evidenceCell)
+	if err != nil {
+		return fmt.Errorf("row %q evidence: %w", rowName, err)
+	}
+	if err := compareParityPairs(expected, actual); err != nil {
+		return fmt.Errorf("row %q: %w", rowName, err)
+	}
+	for _, ref := range expected {
+		if err := validateRunnableGoTest(root, ref.File, ref.Name); err != nil {
+			return fmt.Errorf("row %q evidence %s (%s): %w", rowName, ref.Name, ref.File, err)
+		}
+	}
+	return nil
+}
+
+func checklistEvidenceCell(checklist, rowName string) (string, error) {
+	nameCol, testCol := 1, 3
+	var matches []string
+	for _, line := range strings.Split(checklist, "\n") {
+		cells, ok := markdownTableCells(line)
+		if !ok || isMarkdownSeparator(cells) {
+			continue
+		}
+		if _, err := strconv.Atoi(strings.TrimSpace(cells[0])); err != nil {
+			nameCol, testCol = checklistColumns(cells)
+			continue
+		}
+		if nameCol >= len(cells) || strings.TrimSpace(cells[nameCol]) != rowName {
+			continue
+		}
+		col := testCol
+		if col >= len(cells) {
+			col = len(cells) - 1
+		}
+		matches = append(matches, strings.TrimSpace(cells[col]))
+	}
+	if len(matches) == 0 {
+		return "", fmt.Errorf("checklist row %q not found", rowName)
+	}
+	if len(matches) > 1 {
+		return "", fmt.Errorf("checklist row %q is duplicated", rowName)
+	}
+	return matches[0], nil
+}
+
+func markdownTableCells(line string) ([]string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "|") || !strings.HasSuffix(trimmed, "|") {
+		return nil, false
+	}
+	raw := strings.Split(strings.Trim(trimmed, "|"), "|")
+	cells := make([]string, len(raw))
+	for i, cell := range raw {
+		cells[i] = strings.TrimSpace(cell)
+	}
+	return cells, true
+}
+
+func isMarkdownSeparator(cells []string) bool {
+	if len(cells) == 0 {
+		return false
+	}
+	for _, cell := range cells {
+		trimmed := strings.TrimSpace(cell)
+		if trimmed == "" || !strings.Contains(trimmed, "-") {
+			return false
+		}
+		for _, r := range trimmed {
+			if r != '-' && r != ':' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func checklistColumns(header []string) (int, int) {
+	nameCol, testCol := 1, -1
+	for i, cell := range header {
+		lower := strings.ToLower(strings.TrimSpace(cell))
+		if strings.Contains(lower, "responsibility") || strings.Contains(lower, "legacy") {
+			nameCol = i
+		}
+		if (strings.Contains(lower, "runnable") || strings.Contains(lower, "test")) && !strings.Contains(lower, "negative") {
+			testCol = i
+		}
+	}
+	if nameCol >= len(header) {
+		nameCol = 0
+	}
+	if testCol < 0 || testCol >= len(header) {
+		testCol = len(header) - 1
+		if testCol > 0 && strings.EqualFold(strings.TrimSpace(header[testCol]), "status") {
+			testCol--
+		}
+	}
+	return nameCol, testCol
+}
+
+func parseParityEvidencePairs(cell string) ([]parityTestRef, error) {
+	var pairs []parityTestRef
+	for offset := 0; offset < len(cell); {
+		openRel := strings.IndexByte(cell[offset:], '(')
+		if openRel < 0 {
+			if err := requireOnlyParitySeparators(cell[offset:]); err != nil {
+				return nil, err
+			}
+			break
+		}
+		open := offset + openRel
+		closeRel := strings.IndexByte(cell[open+1:], ')')
+		if closeRel < 0 {
+			return nil, errors.New("unterminated evidence file reference")
+		}
+		closeIndex := open + 1 + closeRel
+		names, err := parseParityTestNames(cell[offset:open])
+		if err != nil {
+			return nil, err
+		}
+		if len(names) == 0 {
+			return nil, fmt.Errorf("missing test name before %q", cell[open:closeIndex+1])
+		}
+		file := strings.TrimSpace(strings.Trim(cell[open+1:closeIndex], "`"))
+		if !validParityEvidencePath(file) {
+			return nil, fmt.Errorf("invalid evidence file path %q", file)
+		}
+		for _, name := range names {
+			pairs = append(pairs, parityTestRef{Name: name, File: file})
+		}
+		offset = closeIndex + 1
+	}
+	return pairs, nil
+}
+
+func parseParityTestNames(raw string) ([]string, error) {
+	cleaned := strings.ReplaceAll(raw, "`", " ")
+	fields := strings.FieldsFunc(cleaned, func(r rune) bool {
+		return r == ',' || r == ';' || unicode.IsSpace(r)
+	})
+	names := make([]string, 0, len(fields))
+	for _, field := range fields {
+		if strings.EqualFold(field, "and") {
+			continue
+		}
+		if !isRunnableTestName(field) {
+			return nil, fmt.Errorf("invalid test name %q in evidence", field)
+		}
+		names = append(names, field)
+	}
+	return names, nil
+}
+
+func requireOnlyParitySeparators(raw string) error {
+	cleaned := strings.ReplaceAll(raw, "`", " ")
+	for _, field := range strings.FieldsFunc(cleaned, func(r rune) bool {
+		return r == ',' || r == ';' || unicode.IsSpace(r)
+	}) {
+		if !strings.EqualFold(field, "and") {
+			return fmt.Errorf("unexpected evidence token %q", field)
+		}
+	}
+	return nil
+}
+
+func validParityEvidencePath(path string) bool {
+	if path == "" || strings.ContainsAny(path, "() `,;\t\r\n") {
+		return false
+	}
+	clean := filepath.Clean(filepath.FromSlash(path))
+	return !filepath.IsAbs(clean) && clean != ".." && !strings.HasPrefix(clean, ".."+string(filepath.Separator))
+}
+
+func isRunnableTestName(name string) bool {
+	if !strings.HasPrefix(name, "Test") || len(name) == len("Test") {
+		return false
+	}
+	next, _ := utf8.DecodeRuneInString(name[len("Test"):])
+	if unicode.IsLower(next) {
+		return false
+	}
+	for i, r := range name {
+		if i == 0 {
+			if r != '_' && !unicode.IsLetter(r) {
+				return false
+			}
+			continue
+		}
+		if r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func compareParityPairs(expected, actual []parityTestRef) error {
+	if len(expected) == 0 {
+		return errors.New("expected evidence pairs are empty")
+	}
+	if len(expected) != len(actual) {
+		return fmt.Errorf("evidence pair count mismatch: want %d, got %d", len(expected), len(actual))
+	}
+	wantCounts := parityPairCounts(expected)
+	gotCounts := parityPairCounts(actual)
+	for key, want := range wantCounts {
+		if gotCounts[key] != want {
+			return fmt.Errorf("evidence pair mismatch for %q", strings.ReplaceAll(key, "\x00", " @ "))
+		}
+	}
+	return nil
+}
+
+func parityPairCounts(pairs []parityTestRef) map[string]int {
+	counts := make(map[string]int, len(pairs))
+	for _, pair := range pairs {
+		counts[pair.Name+"\x00"+pair.File]++
+	}
+	return counts
+}
+
+func validateRunnableGoTest(root, relFile, testName string) error {
+	if !isRunnableTestName(testName) {
+		return fmt.Errorf("%q is not a runnable Go test name", testName)
+	}
+	if !validParityEvidencePath(relFile) {
+		return fmt.Errorf("invalid test file path %q", relFile)
+	}
+	path := filepath.Join(root, filepath.FromSlash(relFile))
+	source, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), path, source, 0)
+	if err != nil {
+		return fmt.Errorf("parse %s: %w", relFile, err)
+	}
+	testingNames := testingImportNames(file)
+	found := false
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != testName {
+			continue
+		}
+		found = true
+		if isRunnableTestDecl(fn, testingNames) {
+			return nil
+		}
+	}
+	if found {
+		return fmt.Errorf("%s declares %s without a top-level runnable func %s(t *testing.T) signature", relFile, testName, testName)
+	}
+	return fmt.Errorf("%s does not declare top-level func %s(t *testing.T)", relFile, testName)
+}
+
+func testingImportNames(file *ast.File) map[string]bool {
+	names := make(map[string]bool)
+	for _, imp := range file.Imports {
+		importPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil || importPath != "testing" {
+			continue
+		}
+		if imp.Name == nil {
+			names["testing"] = true
+			continue
+		}
+		if imp.Name.Name != "_" && imp.Name.Name != "." {
+			names[imp.Name.Name] = true
+		}
+	}
+	return names
+}
+
+func isRunnableTestDecl(fn *ast.FuncDecl, testingNames map[string]bool) bool {
+	if fn.Recv != nil || fn.Body == nil || fn.Type.Params == nil || len(fn.Type.Params.List) != 1 {
+		return false
+	}
+	field := fn.Type.Params.List[0]
+	if len(field.Names) > 1 {
+		return false
+	}
+	star, ok := field.Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	selector, ok := star.X.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkg, ok := selector.X.(*ast.Ident)
+	if !ok || !testingNames[pkg.Name] || selector.Sel.Name != "T" {
+		return false
+	}
+	return fn.Type.Results == nil || len(fn.Type.Results.List) == 0
 }
 
 func auditCheckpointRecovery(t *testing.T) {

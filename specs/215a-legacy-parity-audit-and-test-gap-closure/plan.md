@@ -24,6 +24,16 @@
 | Diverge parallel candidate exploration and best-candidate promotion (`internal/legacy/node` diverge branches) | `sofa.RunActor` `DispatchDivergeCandidates` / `SelectBestDivergeCandidate` / `ApplyBestDivergePromotion` with per-candidate `OwnerRef.SubID` and distinct `TaskID` |
 | Post-gate after-chain / Webhook Trap / taskless Human Trap (`internal/legacy/node` `TrapPoller` and after-chain slot polling) | Control-plane 0-slot Webhook Trap (`OnWebhookTrapObservation`) and taskless Human Trap (`internal/actor/run` `NibDecisionClient`) with no `TrapPoller` and no worker slot |
 
+### QC Rework Old-Path Parity Extensions
+
+| Old caller / behavior | New destination |
+| :--- | :--- |
+| `TaskWorker` decision draining by `TaskID` alone (`nib/worker/execute.go` `drainDecisionsForTask`) | `taskRuntime.Decisions()` bound to its own `activeTask` queue; `DrainDecisions` never scans other attempts |
+| `TaskWorker.EnqueueDecision(taskID, decision)` selecting an arbitrary active attempt | unambiguous task-only enqueue (reject zero or multiple active attempts with unchanged queues); callers retain exact assignment identity when enqueuing |
+| Checklist evidence checked via whole-document `strings.Contains` (`tests/integration/legacy_parity_audit_test.go`) | numbered Markdown row parser requiring exact `(TestName, file)` pairs in that row's evidence cell and AST-validated top-level runnable `TestXxx(*testing.T)` declarations |
+| Missing Section 2.4 boundaries for checkpoint blob/failover, linked Decision Center, successful native fork, and Nib-only Merge rework | checklist rows mapped to `TestCheckpointPersistsBlobFirstAndAdvancesOnlyOnAcceptance`, `TestThreeProcessCheckpointFailoverAndServerRestart`, `TestDecisionCreateLinkedTaskParksViaWaitHumanOnly`, `TestSofaWorkerExecutorRegistersLiveSessionsInRuntimeManager`, `TestSidecarExecutorContainerReadOnlyLayoutAndForkConfig`, and `TestRunActor_NibOnlyMergeReworkDispatchesFreshGeneration` |
+| Unrelated executable mode change (`tests/chaos/fixtures/nvidia-smi.sh`) | restored to repository mode `100644`; no chaos fixture change in Slice 215a |
+
 ## 2. Technical Design
 
 ### 2.1 Parity audit test (`tests/integration/legacy_parity_audit_test.go`)

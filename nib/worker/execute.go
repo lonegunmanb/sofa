@@ -375,6 +375,7 @@ func (w *TaskWorker) finalizePauseHandoff(act *activeTask) {
 
 type taskRuntime struct {
 	worker     *TaskWorker
+	active     *activeTask
 	assign     executor.AssignedTask
 	pauseCh    <-chan struct{}
 	cp         *taskCheckpointStore
@@ -388,6 +389,7 @@ type taskRuntime struct {
 func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
 	rt := &taskRuntime{
 		worker:     w,
+		active:     act,
 		assign:     act.assign,
 		pauseCh:    act.pauseCh,
 		secrets:    act.secrets,
@@ -425,13 +427,14 @@ func (r *taskRuntime) Decisions() executor.DecisionClient {
 	if r == nil || r.worker == nil {
 		return nil
 	}
-	return &taskDecisionRuntime{worker: r.worker, assign: r.assign}
+	return &taskDecisionRuntime{worker: r.worker, active: r.active, assign: r.assign}
 }
 func (r *taskRuntime) PauseRequested() <-chan struct{}       { return r.pauseCh }
 func (r *taskRuntime) Checkpoints() executor.CheckpointStore { return r.cp }
 
 type taskDecisionRuntime struct {
 	worker *TaskWorker
+	active *activeTask
 	assign executor.AssignedTask
 }
 
@@ -466,35 +469,35 @@ func (r *taskDecisionRuntime) DrainDecisions(ctx context.Context) ([]executor.De
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return r.worker.drainDecisionsForTask(r.assign.TaskID), nil
+	if r == nil || r.active == nil {
+		return nil, nil
+	}
+	return r.active.drainDecisions(), nil
 }
 
 // EnqueueDecision queues one runtime decision/interjection for an active task.
-// It reports whether a matching execution was found.
+// It reports false when no execution or more than one attempt of taskID is
+// active, so a task-only lookup can never route a decision across attempts.
 func (w *TaskWorker) EnqueueDecision(taskID string, decision executor.Decision) bool {
 	if w == nil || strings.TrimSpace(taskID) == "" {
 		return false
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	var match *activeTask
 	for _, act := range w.active {
 		if act != nil && act.assign.TaskID == taskID {
-			act.enqueueDecision(decision)
-			return true
+			if match != nil {
+				return false
+			}
+			match = act
 		}
 	}
-	return false
-}
-
-func (w *TaskWorker) drainDecisionsForTask(taskID string) []executor.Decision {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	for _, act := range w.active {
-		if act != nil && act.assign.TaskID == taskID {
-			return act.drainDecisions()
-		}
+	if match == nil {
+		return false
 	}
-	return nil
+	match.enqueueDecision(decision)
+	return true
 }
 
 func (r *taskRuntime) Events() executor.EventSink {
