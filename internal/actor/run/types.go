@@ -14,8 +14,8 @@ import (
 	mergeapi "github.com/lonegunmanb/sofa/internal/actor/mergeapi"
 	"github.com/lonegunmanb/sofa/internal/git/substrate"
 	"github.com/lonegunmanb/sofa/internal/hcloverride"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
@@ -107,13 +107,13 @@ type RunSummary struct {
 
 // NodeRunSummary provides an authoritative snapshot of one Run DAG node for REST/UI queries.
 type NodeRunSummary struct {
-	Address          string          `json:"address"`
-	CanonicalAddress string          `json:"canonical_address"`
-	Kind             string          `json:"kind"`
-	ModulePath       string          `json:"module_path,omitempty"`
-	Status           node.NodeStatus `json:"status"`
-	CurrentEpoch     uint64          `json:"current_epoch"`
-	// TaskID/Generation/ControlVersion expose the nib task correlation owned by this node.
+	Address          string     `json:"address"`
+	CanonicalAddress string     `json:"canonical_address"`
+	Kind             string     `json:"kind"`
+	ModulePath       string     `json:"module_path,omitempty"`
+	Status           NodeStatus `json:"status"`
+	CurrentEpoch     uint64     `json:"current_epoch"`
+	// TaskID/Generation/ControlVersion expose the nib task correlation owned by this
 	TaskID         string                       `json:"task_id,omitempty"`
 	Generation     uint64                       `json:"generation,omitempty"`
 	ControlVersion uint64                       `json:"control_version,omitempty"`
@@ -142,17 +142,17 @@ type NodeRunSummary struct {
 	// anchors. Plan-local resource blocks are never reported as edges.
 	DependsOn []string `json:"depends_on,omitempty"`
 	// ParentDynamicAddr is the canonical address of the dynamic_worker / serialized_worker that
-	// expanded this instance node. It is empty for every node declared directly in the plan.
+	// expanded this instance  It is empty for every node declared directly in the plan.
 	ParentDynamicAddr string `json:"parent_dynamic_addr,omitempty"`
 }
 
 // SerializedSliceSummary is the observability view of one serialized_worker slice.
 type SerializedSliceSummary struct {
-	Address    string          `json:"address"`
-	Key        string          `json:"key"`
-	Status     node.NodeStatus `json:"status"`
-	WorkBranch string          `json:"work_branch,omitempty"`
-	CommitSHA  string          `json:"commit_sha,omitempty"`
+	Address    string     `json:"address"`
+	Key        string     `json:"key"`
+	Status     NodeStatus `json:"status"`
+	WorkBranch string     `json:"work_branch,omitempty"`
+	CommitSHA  string     `json:"commit_sha,omitempty"`
 	// BasedSource/BaseSHA expose the locked baseline the slice was dispatched from, which is
 	// always the preceding slice's published (work_branch, commit_sha) pair.
 	BasedSource string `json:"based_source,omitempty"`
@@ -162,15 +162,15 @@ type SerializedSliceSummary struct {
 // AfterStepRecord is one persisted step of a host node's serial `after` chain. The RunActor
 // record is authoritative; NodeActor.GetState only mirrors it.
 type AfterStepRecord struct {
-	Index         int             `json:"index"`
-	Address       string          `json:"address"`
-	Kind          string          `json:"kind"`
-	Status        node.NodeStatus `json:"status"`
-	Output        *WireValue      `json:"output,omitempty"`
-	UpdatedURL    string          `json:"updated_url,omitempty"`
-	UpdatedBranch string          `json:"updated_branch,omitempty"`
-	UpdatedSHA    string          `json:"updated_sha,omitempty"`
-	ErrorMessage  string          `json:"error_message,omitempty"`
+	Index         int        `json:"index"`
+	Address       string     `json:"address"`
+	Kind          string     `json:"kind"`
+	Status        NodeStatus `json:"status"`
+	Output        *WireValue `json:"output,omitempty"`
+	UpdatedURL    string     `json:"updated_url,omitempty"`
+	UpdatedBranch string     `json:"updated_branch,omitempty"`
+	UpdatedSHA    string     `json:"updated_sha,omitempty"`
+	ErrorMessage  string     `json:"error_message,omitempty"`
 	// TrapType is the trap type label of a `trap` step ("human" or "timer").
 	TrapType string `json:"trap_type,omitempty"`
 	// TrapCardID binds a `trap "human"` step to the decision card raised on its host.
@@ -513,14 +513,14 @@ type DivergeLineage struct {
 	BaseMode string `json:"base_mode"`
 }
 
-// DivergeCandidateSpec describes one independently submitted candidate branch of a node.
+// DivergeCandidateSpec describes one independently submitted candidate branch of a
 type DivergeCandidateSpec struct {
 	NodeAddr    string `json:"node_addr"`
 	CandidateID string `json:"candidate_id"`
 	Priority    int32  `json:"priority,omitempty"`
 }
 
-// DivergeGroupState persists the configured candidates of one Diverge parent node.
+// DivergeGroupState persists the configured candidates of one Diverge parent
 type DivergeGroupState struct {
 	ParentAddr string                 `json:"parent_addr"`
 	Candidates []DivergeCandidateSpec `json:"candidates,omitempty"`
@@ -528,7 +528,7 @@ type DivergeGroupState struct {
 
 // SeededNodeSpec is the cloned snapshot of one reused node from the parent Run.
 type SeededNodeSpec struct {
-	Status          node.NodeStatus              `json:"status,omitempty"`
+	Status          NodeStatus                   `json:"status,omitempty"`
 	Kind            string                       `json:"kind,omitempty"`
 	BasedSource     string                       `json:"based_source,omitempty"`
 	BaseSHA         string                       `json:"base_sha,omitempty"`
@@ -541,17 +541,17 @@ type SeededNodeSpec struct {
 	DynamicKeys     []string                     `json:"dynamic_keys,omitempty"`
 	DynamicElements map[string]WireValue         `json:"dynamic_elements,omitempty"`
 	ModuleOutputs   map[string]EvaluatedOutput   `json:"module_outputs,omitempty"`
-	ReusedFrom      *node.ReusedNodeOrigin       `json:"reused_from,omitempty"`
+	ReusedFrom      *ReusedNodeOrigin            `json:"reused_from,omitempty"`
 }
 
-// PinnedBaseSpec locks the base pair of a diverged start node.
+// PinnedBaseSpec locks the base pair of a diverged start
 type PinnedBaseSpec struct {
 	RepoURL     string `json:"repo_url,omitempty"`
 	BasedSource string `json:"based_source,omitempty"`
 	BaseSHA     string `json:"base_sha"`
 }
 
-// PersistedNodeOverride stores the operator-authored HCL overlay of one diverged node. OverlayHCL
+// PersistedNodeOverride stores the operator-authored HCL overlay of one diverged  OverlayHCL
 // is exactly what the operator submitted; MergedHCL is the effective source the RunActor derived
 // from it, retained so a reload can re-derive the same dispatch config and so the audit trail
 // shows what actually ran.
@@ -639,7 +639,7 @@ type ReconcileResp struct {
 	ErrorMessage    string    `json:"error_message,omitempty"`
 }
 
-// RegisterManagedBranchReq matches node.RegisterManagedBranchReq and mergeapi.RegisterManagedBranchReq.
+// RegisterManagedBranchReq matches RegisterManagedBranchReq and mergeapi.RegisterManagedBranchReq.
 type RegisterManagedBranchReq struct {
 	RunID    string          `json:"run_id"`
 	NodeAddr string          `json:"node_addr"`
@@ -719,26 +719,26 @@ type GitTaskResultReq struct {
 // GitTaskResultResp acknowledges a Git task callback. IgnoredStale marks a reply that no longer owned
 // the node's outstanding operation; it must never be retried as a failure.
 type GitTaskResultResp struct {
-	Accepted     bool            `json:"accepted"`
-	IgnoredStale bool            `json:"ignored_stale,omitempty"`
-	RunStatus    RunStatus       `json:"run_status"`
-	NodeStatus   node.NodeStatus `json:"node_status,omitempty"`
-	ErrorCode    string          `json:"error_code,omitempty"`
-	ErrorMessage string          `json:"error_message,omitempty"`
+	Accepted     bool       `json:"accepted"`
+	IgnoredStale bool       `json:"ignored_stale,omitempty"`
+	RunStatus    RunStatus  `json:"run_status"`
+	NodeStatus   NodeStatus `json:"node_status,omitempty"`
+	ErrorCode    string     `json:"error_code,omitempty"`
+	ErrorMessage string     `json:"error_message,omitempty"`
 }
 
 // TrapPollResultReq reports the outcome of one out-of-turn polling-trap attempt. The fencing token
 // is (RunID, HostNodeAddr, Epoch, StepIndex, Token).
 type TrapPollResultReq struct {
-	RunID        string                   `json:"run_id"`
-	HostNodeAddr string                   `json:"host_node_addr"`
-	Epoch        uint64                   `json:"epoch,omitempty"`
-	StepIndex    int                      `json:"step_index"`
-	Token        time.Time                `json:"token"`
-	Reason       string                   `json:"reason,omitempty"`
-	Request      daemon.PollTrapRequest   `json:"request"`
-	Response     *daemon.PollTrapResponse `json:"response,omitempty"`
-	ErrorMessage string                   `json:"error_message,omitempty"`
+	RunID        string            `json:"run_id"`
+	HostNodeAddr string            `json:"host_node_addr"`
+	Epoch        uint64            `json:"epoch,omitempty"`
+	StepIndex    int               `json:"step_index"`
+	Token        time.Time         `json:"token"`
+	Reason       string            `json:"reason,omitempty"`
+	Request      PollTrapRequest   `json:"request"`
+	Response     *PollTrapResponse `json:"response,omitempty"`
+	ErrorMessage string            `json:"error_message,omitempty"`
 }
 
 // TrapPollResultResp acknowledges a trap poll callback.
@@ -764,7 +764,7 @@ type WebhookTrapObservationReq struct {
 	LastObserved    string                 `json:"last_observed,omitempty"`
 	ReworkName      string                 `json:"rework_name,omitempty"`
 	ReworkOn        string                 `json:"rework_on,omitempty"`
-	Output          daemon.ActionWireValue `json:"output,omitempty"`
+	Output          runner.ActionWireValue `json:"output,omitempty"`
 	UpdatedURL      string                 `json:"updated_url,omitempty"`
 	UpdatedBranch   string                 `json:"updated_branch,omitempty"`
 	UpdatedSHA      string                 `json:"updated_sha,omitempty"`
@@ -847,18 +847,18 @@ type WakeFailedNodeReq struct {
 
 // WakeFailedNodeResp reports the wake decision and the resulting Run/node status.
 type WakeFailedNodeResp struct {
-	Accepted     bool            `json:"accepted"`
-	StaleEpoch   bool            `json:"stale_epoch,omitempty"`
-	RunStatus    RunStatus       `json:"run_status"`
-	NodeStatus   node.NodeStatus `json:"node_status,omitempty"`
-	Epoch        uint64          `json:"epoch,omitempty"`
-	ErrorCode    string          `json:"error_code,omitempty"`
-	ErrorMessage string          `json:"error_message,omitempty"`
+	Accepted     bool       `json:"accepted"`
+	StaleEpoch   bool       `json:"stale_epoch,omitempty"`
+	RunStatus    RunStatus  `json:"run_status"`
+	NodeStatus   NodeStatus `json:"node_status,omitempty"`
+	Epoch        uint64     `json:"epoch,omitempty"`
+	ErrorCode    string     `json:"error_code,omitempty"`
+	ErrorMessage string     `json:"error_message,omitempty"`
 }
 
 // NotifyNodeEventReq forwards one NodeEventNotification to the Run state machine.
 type NotifyNodeEventReq struct {
-	Notification *node.NodeEventNotification `json:"notification,omitempty"`
+	Notification *NodeEventNotification `json:"notification,omitempty"`
 }
 
 // DeleteRunReq triggers deferred branch, blob, ConfigActor scope, and OperatorActor cleanup.
@@ -903,7 +903,7 @@ type GetRunStateResp struct {
 	ErrorCode    string                     `json:"error_code,omitempty"`
 	// TrapDecisions exposes the RunActor-owned trap cards parked on hosts without a NodeActor
 	// (merge hosts), so the decision center can list every pending gate from one projection.
-	TrapDecisions []node.DecisionCard `json:"trap_decisions,omitempty"`
+	TrapDecisions []DecisionCard `json:"trap_decisions,omitempty"`
 	// PublishedArtifacts projects the artifacts seeded or published by the Run, keyed by ID.
 	PublishedArtifacts map[string]artifact.PublishedArtifact `json:"published_artifacts,omitempty"`
 	// Lineage exposes the parent Run a diverged Run was cloned from.
@@ -922,16 +922,16 @@ type GetRunStateResp struct {
 // listing is pruned to the nodes that can actually own an undecided card, which keeps the fan-out
 // bounded by the number of parked gates instead of the number of run nodes.
 type ListDecisionsReq struct {
-	NodeAddr string                  `json:"node_addr,omitempty"`
-	Status   node.DecisionCardStatus `json:"status,omitempty"`
+	NodeAddr string             `json:"node_addr,omitempty"`
+	Status   DecisionCardStatus `json:"status,omitempty"`
 }
 
 // ListDecisionsResp returns DecisionCards collected across Run nodes.
 type ListDecisionsResp struct {
-	RunID        string              `json:"run_id"`
-	Decisions    []node.DecisionCard `json:"decisions,omitempty"`
-	ErrorCode    string              `json:"error_code,omitempty"`
-	ErrorMessage string              `json:"error_message,omitempty"`
+	RunID        string         `json:"run_id"`
+	Decisions    []DecisionCard `json:"decisions,omitempty"`
+	ErrorCode    string         `json:"error_code,omitempty"`
+	ErrorMessage string         `json:"error_message,omitempty"`
 }
 
 // SubmitTrapDecisionReq resolves one RunActor-owned `trap "human"` decision card. It exists for
@@ -947,12 +947,12 @@ type SubmitTrapDecisionReq struct {
 
 // SubmitTrapDecisionResp reports the resolved trap decision card and the Run status.
 type SubmitTrapDecisionResp struct {
-	Accepted     bool              `json:"accepted"`
-	Card         node.DecisionCard `json:"card"`
-	TrapAnswer   *node.TrapAnswer  `json:"trap_answer,omitempty"`
-	RunStatus    RunStatus         `json:"run_status,omitempty"`
-	ErrorCode    string            `json:"error_code,omitempty"`
-	ErrorMessage string            `json:"error_message,omitempty"`
+	Accepted     bool         `json:"accepted"`
+	Card         DecisionCard `json:"card"`
+	TrapAnswer   *TrapAnswer  `json:"trap_answer,omitempty"`
+	RunStatus    RunStatus    `json:"run_status,omitempty"`
+	ErrorCode    string       `json:"error_code,omitempty"`
+	ErrorMessage string       `json:"error_message,omitempty"`
 }
 
 // DecodeRerunNodeError translates RerunNodeResp domain codes back into Go sentinel errors.
@@ -987,7 +987,7 @@ func DecodeRunStateError(resp *GetRunStateResp, err error) error {
 }
 
 // DecodeSubmitTrapDecisionError translates SubmitTrapDecisionResp error fields into Go sentinel
-// errors. An INVALID_INPUT answer surfaces as node.ErrInvalidDecision so the REST layer keeps its
+// errors. An INVALID_INPUT answer surfaces as ErrInvalidDecision so the REST layer keeps its
 // 400-vs-409 split without re-parsing free-form messages.
 func DecodeSubmitTrapDecisionError(resp *SubmitTrapDecisionResp, err error) error {
 	if err != nil {
@@ -1001,9 +1001,9 @@ func DecodeSubmitTrapDecisionError(resp *SubmitTrapDecisionResp, err error) erro
 	}
 	if resp.ErrorCode == ErrCodeInvalidInput {
 		if resp.ErrorMessage != "" {
-			return fmt.Errorf("%w: %s", node.ErrInvalidDecision, resp.ErrorMessage)
+			return fmt.Errorf("%w: %s", ErrInvalidDecision, resp.ErrorMessage)
 		}
-		return node.ErrInvalidDecision
+		return ErrInvalidDecision
 	}
 	return mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
 }
@@ -1098,19 +1098,19 @@ func mapRunErrorCode(code, msg string) error {
 
 // NodeController dispatches and controls per-node NodeActors.
 type NodeController interface {
-	StartOrResume(ctx context.Context, runID, canonicalNodeAddr string, req *node.StartOrResumeReq) (*node.StartOrResumeResp, error)
-	PauseNode(ctx context.Context, runID, canonicalNodeAddr string, req *node.PauseNodeReq) (*node.PauseNodeResp, error)
-	AdvanceForRework(ctx context.Context, runID, canonicalNodeAddr string, req *node.AdvanceForReworkReq) (*node.AdvanceForReworkResp, error)
-	ResetForRerun(ctx context.Context, runID, canonicalNodeAddr string, req *node.ResetForRerunReq) (*node.ResetForRerunResp, error)
-	// SeedReusedNode clones a reused upstream node's succeeded outcome into a pristine node.
-	SeedReusedNode(ctx context.Context, runID, canonicalNodeAddr string, req *node.SeedReusedNodeReq) (*node.SeedReusedNodeResp, error)
-	GetNodeState(ctx context.Context, runID, canonicalNodeAddr string) (*node.GetNodeStateResp, error)
-	RecordAfterSteps(ctx context.Context, runID, canonicalNodeAddr string, req *node.RecordAfterStepsReq) (*node.RecordAfterStepsResp, error)
-	RaiseTrapDecision(ctx context.Context, runID, canonicalNodeAddr string, req *node.RaiseTrapDecisionReq) (*node.RaiseTrapDecisionResp, error)
+	StartOrResume(ctx context.Context, runID, canonicalNodeAddr string, req *StartOrResumeReq) (*StartOrResumeResp, error)
+	PauseNode(ctx context.Context, runID, canonicalNodeAddr string, req *PauseNodeReq) (*PauseNodeResp, error)
+	AdvanceForRework(ctx context.Context, runID, canonicalNodeAddr string, req *AdvanceForReworkReq) (*AdvanceForReworkResp, error)
+	ResetForRerun(ctx context.Context, runID, canonicalNodeAddr string, req *ResetForRerunReq) (*ResetForRerunResp, error)
+	// SeedReusedNode clones a reused upstream node's succeeded outcome into a pristine
+	SeedReusedNode(ctx context.Context, runID, canonicalNodeAddr string, req *SeedReusedNodeReq) (*SeedReusedNodeResp, error)
+	GetNodeState(ctx context.Context, runID, canonicalNodeAddr string) (*GetNodeStateResp, error)
+	RecordAfterSteps(ctx context.Context, runID, canonicalNodeAddr string, req *RecordAfterStepsReq) (*RecordAfterStepsResp, error)
+	RaiseTrapDecision(ctx context.Context, runID, canonicalNodeAddr string, req *RaiseTrapDecisionReq) (*RaiseTrapDecisionResp, error)
 	// EnqueueInterjection is the non-destructive failed-node recovery path: it records the operator
 	// reason on the board and lets the node open a fresh epoch without clearing its checkpoints or
 	// QC ledger.
-	EnqueueInterjection(ctx context.Context, runID, canonicalNodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error)
+	EnqueueInterjection(ctx context.Context, runID, canonicalNodeAddr string, req *EnqueueInterjectionReq) (*EnqueueInterjectionResp, error)
 }
 
 // MergeController interacts with target-branch MergeActors.
@@ -1178,15 +1178,15 @@ func NewDaprAfterSlotManager(_ func() daprclient.Client) AfterSlotManager {
 
 // WorkerBundleCleaner invokes worker-side run bundle cleanup ("cleanup_run").
 type WorkerBundleCleaner interface {
-	CleanupRun(ctx context.Context, appID string, req daemon.CleanupRunRequest) (daemon.CleanupRunResponse, error)
+	CleanupRun(ctx context.Context, appID string, req CleanupRunRequest) (CleanupRunResponse, error)
 }
 
 // WorkerActionDispatcher invokes a worker's "execute_action" endpoint for one after chain step.
 type WorkerActionDispatcher interface {
-	ExecuteAction(ctx context.Context, appID string, req daemon.ExecuteActionRequest) (daemon.ExecuteActionResponse, error)
+	ExecuteAction(ctx context.Context, appID string, req ExecuteActionRequest) (ExecuteActionResponse, error)
 	// PollTrap invokes a worker's "poll_trap" endpoint for exactly one poll attempt of a
 	// polling trap after step.
-	PollTrap(ctx context.Context, appID string, req daemon.PollTrapRequest) (daemon.PollTrapResponse, error)
+	PollTrap(ctx context.Context, appID string, req PollTrapRequest) (PollTrapResponse, error)
 }
 
 // RunClient provides a lossless client facade over RunActor (both direct and Dapr-backed).
@@ -1229,7 +1229,7 @@ type RunClientStub struct {
 	StartRun               func(context.Context, *StartRunReq) (*StartRunResp, error)
 	Reconcile              func(context.Context, *ReconcileReq) (*ReconcileResp, error)
 	RegisterManagedBranch  func(context.Context, *RegisterManagedBranchReq) (*RegisterManagedBranchResp, error)
-	OnNodeEvent            func(context.Context, *node.NodeEventNotification) (*OnNodeEventResp, error)
+	OnNodeEvent            func(context.Context, *NodeEventNotification) (*OnNodeEventResp, error)
 	OnMergeCandidateResult func(context.Context, *mergeapi.MergeCandidateNotification) (*OnMergeCandidateResultResp, error)
 	PauseRun               func(context.Context, *PauseRunReq) (*PauseRunResp, error)
 	ResumeRun              func(context.Context, *ResumeRunReq) (*ResumeRunResp, error)
@@ -1430,15 +1430,15 @@ func NewDaprNodeController(clientProvider func() daprclient.Client) NodeControll
 	return &daprNodeController{clientProvider: clientProvider}
 }
 
-func (n *daprNodeController) stub(runID, canonicalNodeAddr string) (*node.ClientStub, error) {
+func (n *daprNodeController) stub(runID, canonicalNodeAddr string) (*ClientStub, error) {
 	c := n.clientProvider()
 	if c == nil {
 		return nil, errors.New("run: dapr client unavailable")
 	}
-	return node.NewClientStubForNode(runID, canonicalNodeAddr, c)
+	return NewClientStubForNode(runID, canonicalNodeAddr, c)
 }
 
-func (n *daprNodeController) StartOrResume(ctx context.Context, runID, canonicalNodeAddr string, req *node.StartOrResumeReq) (*node.StartOrResumeResp, error) {
+func (n *daprNodeController) StartOrResume(ctx context.Context, runID, canonicalNodeAddr string, req *StartOrResumeReq) (*StartOrResumeResp, error) {
 	stub, err := n.stub(runID, canonicalNodeAddr)
 	if err != nil {
 		return nil, err
@@ -1446,7 +1446,7 @@ func (n *daprNodeController) StartOrResume(ctx context.Context, runID, canonical
 	return stub.StartOrResume(ctx, req)
 }
 
-func (n *daprNodeController) PauseNode(ctx context.Context, runID, canonicalNodeAddr string, req *node.PauseNodeReq) (*node.PauseNodeResp, error) {
+func (n *daprNodeController) PauseNode(ctx context.Context, runID, canonicalNodeAddr string, req *PauseNodeReq) (*PauseNodeResp, error) {
 	stub, err := n.stub(runID, canonicalNodeAddr)
 	if err != nil {
 		return nil, err
@@ -1454,7 +1454,7 @@ func (n *daprNodeController) PauseNode(ctx context.Context, runID, canonicalNode
 	return stub.PauseNode(ctx, req)
 }
 
-func (n *daprNodeController) AdvanceForRework(ctx context.Context, runID, canonicalNodeAddr string, req *node.AdvanceForReworkReq) (*node.AdvanceForReworkResp, error) {
+func (n *daprNodeController) AdvanceForRework(ctx context.Context, runID, canonicalNodeAddr string, req *AdvanceForReworkReq) (*AdvanceForReworkResp, error) {
 	stub, err := n.stub(runID, canonicalNodeAddr)
 	if err != nil {
 		return nil, err
@@ -1462,7 +1462,7 @@ func (n *daprNodeController) AdvanceForRework(ctx context.Context, runID, canoni
 	return stub.AdvanceForRework(ctx, req)
 }
 
-func (n *daprNodeController) ResetForRerun(ctx context.Context, runID, canonicalNodeAddr string, req *node.ResetForRerunReq) (*node.ResetForRerunResp, error) {
+func (n *daprNodeController) ResetForRerun(ctx context.Context, runID, canonicalNodeAddr string, req *ResetForRerunReq) (*ResetForRerunResp, error) {
 	stub, err := n.stub(runID, canonicalNodeAddr)
 	if err != nil {
 		return nil, err
@@ -1470,7 +1470,7 @@ func (n *daprNodeController) ResetForRerun(ctx context.Context, runID, canonical
 	return stub.ResetForRerun(ctx, req)
 }
 
-func (n *daprNodeController) EnqueueInterjection(ctx context.Context, runID, canonicalNodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error) {
+func (n *daprNodeController) EnqueueInterjection(ctx context.Context, runID, canonicalNodeAddr string, req *EnqueueInterjectionReq) (*EnqueueInterjectionResp, error) {
 	stub, err := n.stub(runID, canonicalNodeAddr)
 	if err != nil {
 		return nil, err
@@ -1478,7 +1478,7 @@ func (n *daprNodeController) EnqueueInterjection(ctx context.Context, runID, can
 	return stub.EnqueueInterjection(ctx, req)
 }
 
-func (n *daprNodeController) SeedReusedNode(ctx context.Context, runID, canonicalNodeAddr string, req *node.SeedReusedNodeReq) (*node.SeedReusedNodeResp, error) {
+func (n *daprNodeController) SeedReusedNode(ctx context.Context, runID, canonicalNodeAddr string, req *SeedReusedNodeReq) (*SeedReusedNodeResp, error) {
 	stub, err := n.stub(runID, canonicalNodeAddr)
 	if err != nil {
 		return nil, err
@@ -1486,15 +1486,15 @@ func (n *daprNodeController) SeedReusedNode(ctx context.Context, runID, canonica
 	return stub.SeedReusedNode(ctx, req)
 }
 
-func (n *daprNodeController) GetNodeState(ctx context.Context, runID, canonicalNodeAddr string) (*node.GetNodeStateResp, error) {
+func (n *daprNodeController) GetNodeState(ctx context.Context, runID, canonicalNodeAddr string) (*GetNodeStateResp, error) {
 	stub, err := n.stub(runID, canonicalNodeAddr)
 	if err != nil {
 		return nil, err
 	}
-	return stub.GetState(ctx, &node.GetNodeStateReq{})
+	return stub.GetState(ctx, &GetNodeStateReq{})
 }
 
-func (n *daprNodeController) RecordAfterSteps(ctx context.Context, runID, canonicalNodeAddr string, req *node.RecordAfterStepsReq) (*node.RecordAfterStepsResp, error) {
+func (n *daprNodeController) RecordAfterSteps(ctx context.Context, runID, canonicalNodeAddr string, req *RecordAfterStepsReq) (*RecordAfterStepsResp, error) {
 	stub, err := n.stub(runID, canonicalNodeAddr)
 	if err != nil {
 		return nil, err
@@ -1502,7 +1502,7 @@ func (n *daprNodeController) RecordAfterSteps(ctx context.Context, runID, canoni
 	return stub.RecordAfterSteps(ctx, req)
 }
 
-func (n *daprNodeController) RaiseTrapDecision(ctx context.Context, runID, canonicalNodeAddr string, req *node.RaiseTrapDecisionReq) (*node.RaiseTrapDecisionResp, error) {
+func (n *daprNodeController) RaiseTrapDecision(ctx context.Context, runID, canonicalNodeAddr string, req *RaiseTrapDecisionReq) (*RaiseTrapDecisionResp, error) {
 	stub, err := n.stub(runID, canonicalNodeAddr)
 	if err != nil {
 		return nil, err
@@ -1519,48 +1519,48 @@ func NewDaprWorkerActionDispatcher(clientProvider func() daprclient.Client) Work
 	return &daprWorkerActionDispatcher{clientProvider: clientProvider}
 }
 
-func (d *daprWorkerActionDispatcher) ExecuteAction(ctx context.Context, appID string, req daemon.ExecuteActionRequest) (daemon.ExecuteActionResponse, error) {
+func (d *daprWorkerActionDispatcher) ExecuteAction(ctx context.Context, appID string, req ExecuteActionRequest) (ExecuteActionResponse, error) {
 	c := d.clientProvider()
 	if c == nil {
-		return daemon.ExecuteActionResponse{}, errors.New("run: dapr client unavailable for Worker execute_action")
+		return ExecuteActionResponse{}, errors.New("run: dapr client unavailable for Worker execute_action")
 	}
 	payload, err := json.Marshal(req)
 	if err != nil {
-		return daemon.ExecuteActionResponse{}, err
+		return ExecuteActionResponse{}, err
 	}
 	raw, err := c.InvokeMethodWithContent(ctx, appID, "execute_action", "POST", &daprclient.DataContent{
 		ContentType: "application/json",
 		Data:        payload,
 	})
 	if err != nil {
-		return daemon.ExecuteActionResponse{}, err
+		return ExecuteActionResponse{}, err
 	}
-	var resp daemon.ExecuteActionResponse
+	var resp ExecuteActionResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
-		return daemon.ExecuteActionResponse{}, fmt.Errorf("decode execute_action response: %w", err)
+		return ExecuteActionResponse{}, fmt.Errorf("decode execute_action response: %w", err)
 	}
 	return resp, nil
 }
 
-func (d *daprWorkerActionDispatcher) PollTrap(ctx context.Context, appID string, req daemon.PollTrapRequest) (daemon.PollTrapResponse, error) {
+func (d *daprWorkerActionDispatcher) PollTrap(ctx context.Context, appID string, req PollTrapRequest) (PollTrapResponse, error) {
 	c := d.clientProvider()
 	if c == nil {
-		return daemon.PollTrapResponse{}, errors.New("run: dapr client unavailable for Worker poll_trap")
+		return PollTrapResponse{}, errors.New("run: dapr client unavailable for Worker poll_trap")
 	}
 	payload, err := json.Marshal(req)
 	if err != nil {
-		return daemon.PollTrapResponse{}, err
+		return PollTrapResponse{}, err
 	}
 	raw, err := c.InvokeMethodWithContent(ctx, appID, "poll_trap", "POST", &daprclient.DataContent{
 		ContentType: "application/json",
 		Data:        payload,
 	})
 	if err != nil {
-		return daemon.PollTrapResponse{}, err
+		return PollTrapResponse{}, err
 	}
-	var resp daemon.PollTrapResponse
+	var resp PollTrapResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
-		return daemon.PollTrapResponse{}, fmt.Errorf("decode poll_trap response: %w", err)
+		return PollTrapResponse{}, fmt.Errorf("decode poll_trap response: %w", err)
 	}
 	return resp, nil
 }
@@ -1893,26 +1893,26 @@ func NewDaprWorkerBundleCleaner(clientProvider func() daprclient.Client) WorkerB
 	return &daprWorkerBundleCleaner{clientProvider: clientProvider}
 }
 
-func (w *daprWorkerBundleCleaner) CleanupRun(ctx context.Context, appID string, req daemon.CleanupRunRequest) (daemon.CleanupRunResponse, error) {
+func (w *daprWorkerBundleCleaner) CleanupRun(ctx context.Context, appID string, req CleanupRunRequest) (CleanupRunResponse, error) {
 	c := w.clientProvider()
 	if c == nil {
-		return daemon.CleanupRunResponse{}, errors.New("run: dapr client unavailable")
+		return CleanupRunResponse{}, errors.New("run: dapr client unavailable")
 	}
 	payload, err := json.Marshal(req)
 	if err != nil {
-		return daemon.CleanupRunResponse{}, err
+		return CleanupRunResponse{}, err
 	}
 	raw, err := c.InvokeMethodWithContent(ctx, appID, "cleanup_run", "POST", &daprclient.DataContent{
 		ContentType: "application/json",
 		Data:        payload,
 	})
 	if err != nil {
-		return daemon.CleanupRunResponse{}, err
+		return CleanupRunResponse{}, err
 	}
-	var resp daemon.CleanupRunResponse
+	var resp CleanupRunResponse
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &resp); err != nil {
-			return daemon.CleanupRunResponse{}, fmt.Errorf("decode cleanup_run response: %w", err)
+			return CleanupRunResponse{}, fmt.Errorf("decode cleanup_run response: %w", err)
 		}
 	}
 	return resp, nil

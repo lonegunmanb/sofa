@@ -11,9 +11,8 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 )
 
 // EventPublisher receives JSON-encoded PubSub payloads to fan out over the server's WSHub.
@@ -35,10 +34,10 @@ type DemoBackend struct {
 
 	runs         map[string]*run.GetRunStateResp
 	runOrder     []string
-	nodes        map[string]*node.GetNodeStateResp // key: runID + "\x00" + canonicalNodeAddr
-	envs         map[string]config.EnvEntry        // key: scope|ns|runID|name
-	secrets      map[string]config.SecretMeta      // key: scope|ns|runID|name
-	vars         map[string]storedConfigVar        // key: scope|ns|runID|name
+	nodes        map[string]*run.GetNodeStateResp // key: runID + "\x00" + canonicalNodeAddr
+	envs         map[string]config.EnvEntry       // key: scope|ns|runID|name
+	secrets      map[string]config.SecretMeta     // key: scope|ns|runID|name
+	vars         map[string]storedConfigVar       // key: scope|ns|runID|name
 	nextMsgSeq   uint64
 	nextEventSeq uint64
 }
@@ -52,7 +51,7 @@ func NewDemoBackend(blobs *MemBlobStore, now func() time.Time) *DemoBackend {
 		now:        now,
 		blobs:      blobs,
 		runs:       make(map[string]*run.GetRunStateResp),
-		nodes:      make(map[string]*node.GetNodeStateResp),
+		nodes:      make(map[string]*run.GetNodeStateResp),
 		envs:       make(map[string]config.EnvEntry),
 		secrets:    make(map[string]config.SecretMeta),
 		vars:       make(map[string]storedConfigVar),
@@ -169,18 +168,18 @@ func (b *DemoBackend) StartRun(ctx context.Context, req *run.StartRunReq) (*run.
 				Address:          "worker.submitted_entry",
 				CanonicalAddress: "worker.submitted_entry",
 				Kind:             "worker",
-				Status:           node.StatusRunning,
+				Status:           run.StatusRunning,
 				CurrentEpoch:     1,
 			},
 		},
 	}
 	b.runs[runID] = st
 	b.runOrder = append([]string{runID}, b.runOrder...)
-	b.nodes[nodeKey(runID, "worker.submitted_entry")] = &node.GetNodeStateResp{
+	b.nodes[nodeKey(runID, "worker.submitted_entry")] = &run.GetNodeStateResp{
 		RunID:        runID,
 		NodeAddr:     "worker.submitted_entry",
 		CurrentEpoch: 1,
-		Status:       node.StatusRunning,
+		Status:       run.StatusRunning,
 	}
 	b.mu.Unlock()
 
@@ -284,7 +283,7 @@ func (b *DemoBackend) RerunNode(ctx context.Context, runID string, req *run.Reru
 
 	b.writeRerunLogShard(runID, canonical, req.Reason, now, newEpoch)
 
-	b.emitRunEvent(ctx, "node.rerun", runID, canonical, newEpoch, map[string]any{"status": node.StatusRunning})
+	b.emitRunEvent(ctx, "run.rerun", runID, canonical, newEpoch, map[string]any{"status": run.StatusRunning})
 	return &run.RerunNodeResp{
 		Accepted:  true,
 		RunStatus: runStatus,
@@ -309,7 +308,7 @@ func rerunNodeIndex(st *run.GetRunStateResp, nodeAddr string) (int, string) {
 
 func (b *DemoBackend) applyRerunToRunStateLocked(st *run.GetRunStateResp, idx int, now time.Time, newEpoch uint64) {
 	st.Nodes[idx].CurrentEpoch = newEpoch
-	st.Nodes[idx].Status = node.StatusRunning
+	st.Nodes[idx].Status = run.StatusRunning
 	st.Nodes[idx].ErrorMessage = ""
 	if !st.ManualPaused {
 		st.Status = b.recomputeRunStatusLocked(st)
@@ -320,11 +319,11 @@ func (b *DemoBackend) applyRerunToRunStateLocked(st *run.GetRunStateResp, idx in
 func (b *DemoBackend) applyRerunToNodeStateLocked(runID, canonical string, req *run.RerunNodeReq, now time.Time, newEpoch uint64) {
 	ns, ok := b.nodes[nodeKey(runID, canonical)]
 	if !ok {
-		ns = &node.GetNodeStateResp{RunID: runID, NodeAddr: canonical}
+		ns = &run.GetNodeStateResp{RunID: runID, NodeAddr: canonical}
 		b.nodes[nodeKey(runID, canonical)] = ns
 	}
 	ns.CurrentEpoch = newEpoch
-	ns.Status = node.StatusRunning
+	ns.Status = run.StatusRunning
 	ns.LastError = ""
 	if req.ClearConversation {
 		ns.Conversation = nil
@@ -348,7 +347,7 @@ func (b *DemoBackend) writeRerunLogShard(runID, canonical, reason string, now ti
 	if b.blobs == nil {
 		return
 	}
-	ev := daemon.LogEvent{
+	ev := run.LogEvent{
 		Timestamp:   now,
 		RunID:       runID,
 		NodeAddr:    canonical,
@@ -361,7 +360,7 @@ func (b *DemoBackend) writeRerunLogShard(runID, canonical, reason string, now ti
 		Round:       1,
 	}
 	if line, err := json.Marshal(ev); err == nil {
-		_ = b.blobs.AppendBytes(daemon.NodeLogBlobKey(runID, canonical, newEpoch), append(line, '\n'))
+		_ = b.blobs.AppendBytes(run.NodeLogBlobKey(runID, canonical, newEpoch), append(line, '\n'))
 	}
 }
 
@@ -372,8 +371,8 @@ func (b *DemoBackend) ListDecisions(_ context.Context, runID string, req *run.Li
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", run.ErrRunNotFound, runID)
 	}
-	var out []node.DecisionCard
-	collect := func(cards []node.DecisionCard) {
+	var out []run.DecisionCard
+	collect := func(cards []run.DecisionCard) {
 		for _, c := range cards {
 			if req != nil {
 				if req.NodeAddr != "" && c.NodeAddr != req.NodeAddr {
@@ -412,7 +411,7 @@ func (b *DemoBackend) ListNodeTrapDecisions(ctx context.Context, runID, nodeAddr
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", run.ErrRunNotFound, runID)
 	}
-	var out []node.DecisionCard
+	var out []run.DecisionCard
 	for _, c := range st.TrapDecisions {
 		if c.NodeAddr == nodeAddr {
 			if cp, err := cloneJSON(&c); err == nil && cp != nil {
@@ -426,7 +425,7 @@ func (b *DemoBackend) ListNodeTrapDecisions(ctx context.Context, runID, nodeAddr
 // SubmitTrapDecision answers a RunActor-owned trap card (for example a `trap "human"` gate).
 func (b *DemoBackend) SubmitTrapDecision(ctx context.Context, runID string, req *run.SubmitTrapDecisionReq) (*run.SubmitTrapDecisionResp, error) {
 	if req == nil {
-		return nil, fmt.Errorf("%w: trap decision request is nil", node.ErrInvalidDecision)
+		return nil, fmt.Errorf("%w: trap decision request is nil", run.ErrInvalidDecision)
 	}
 	b.mu.Lock()
 	st, ok := b.runs[runID]
@@ -435,17 +434,17 @@ func (b *DemoBackend) SubmitTrapDecision(ctx context.Context, runID string, req 
 		return nil, fmt.Errorf("%w: %s", run.ErrRunNotFound, runID)
 	}
 	now := b.now()
-	var updated *node.DecisionCard
+	var updated *run.DecisionCard
 	var epoch uint64 = 1
 	for i := range st.TrapDecisions {
 		c := &st.TrapDecisions[i]
-		if c.Status != node.DecisionStatusPending {
+		if c.Status != run.DecisionStatusPending {
 			continue
 		}
 		if req.CardID != "" && c.CardID != req.CardID {
 			continue
 		}
-		c.Status = node.DecisionStatusAnswered
+		c.Status = run.DecisionStatusAnswered
 		c.SelectedOption = req.SelectedOption
 		c.AnswerText = req.AnswerText
 		c.UpdatedAt = now
@@ -458,12 +457,12 @@ func (b *DemoBackend) SubmitTrapDecision(ctx context.Context, runID string, req 
 			return nil, err
 		}
 		updated = cp
-		b.setSummaryStatusLocked(st, c.NodeAddr, node.StatusSucceeded)
+		b.setSummaryStatusLocked(st, c.NodeAddr, run.StatusSucceeded)
 		break
 	}
 	if updated == nil {
 		b.mu.Unlock()
-		return nil, fmt.Errorf("%w: no matching pending trap decision card", node.ErrInvalidDecision)
+		return nil, fmt.Errorf("%w: no matching pending trap decision card", run.ErrInvalidDecision)
 	}
 	if !st.ManualPaused {
 		st.Status = b.recomputeRunStatusLocked(st)
@@ -474,7 +473,7 @@ func (b *DemoBackend) SubmitTrapDecision(ctx context.Context, runID string, req 
 
 	b.emitRunEvent(ctx, "decision.answered", runID, updated.NodeAddr, epoch, map[string]any{
 		"card_id": updated.CardID,
-		"status":  node.StatusSucceeded,
+		"status":  run.StatusSucceeded,
 	})
 	return &run.SubmitTrapDecisionResp{
 		Accepted:  true,
@@ -483,7 +482,7 @@ func (b *DemoBackend) SubmitTrapDecision(ctx context.Context, runID string, req 
 	}, nil
 }
 
-func (b *DemoBackend) GetNodeState(_ context.Context, runID, nodeAddr string) (*node.GetNodeStateResp, error) {
+func (b *DemoBackend) GetNodeState(_ context.Context, runID, nodeAddr string) (*run.GetNodeStateResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if _, ok := b.runs[runID]; !ok {
@@ -498,36 +497,36 @@ func (b *DemoBackend) GetNodeState(_ context.Context, runID, nodeAddr string) (*
 
 // SidecarGet reports the demo backend's lack of a forkable harness session. uidemo simulates node
 // state, so it can never own a live harness worker session to fork from.
-func (b *DemoBackend) SidecarGet(_ context.Context, _ string, _ daemon.SidecarGetRequest) (daemon.SidecarGetResponse, error) {
-	return daemon.SidecarGetResponse{
+func (b *DemoBackend) SidecarGet(_ context.Context, _ string, _ runner.SidecarGetRequest) (runner.SidecarGetResponse, error) {
+	return runner.SidecarGetResponse{
 		Running:   false,
 		Supported: false,
-		Roles:     []daemon.SidecarSessionStatus{},
-		Turns:     []daemon.SidecarTurnRecord{},
+		Roles:     []runner.SidecarSessionStatus{},
+		Turns:     []runner.SidecarTurnRecord{},
 	}, nil
 }
 
 // SidecarAsk rejects the request with the frozen UNSUPPORTED_CAPABILITY business code so the UI
 // renders the same "harness cannot fork" state it shows for a real capability rejection.
-func (b *DemoBackend) SidecarAsk(_ context.Context, _ string, _ daemon.SidecarAskRequest) (daemon.SidecarAskResponse, error) {
-	return daemon.SidecarAskResponse{}, &daemon.SidecarRPCError{
-		Code:    daemon.SidecarErrorUnsupported,
+func (b *DemoBackend) SidecarAsk(_ context.Context, _ string, _ runner.SidecarAskRequest) (runner.SidecarAskResponse, error) {
+	return runner.SidecarAskResponse{}, &runner.SidecarRPCError{
+		Code:    runner.SidecarErrorUnsupported,
 		Message: "sidecar ask is not available in uidemo",
 	}
 }
 
 // SidecarReset is the idempotent no-op of a node without a live sidecar session.
-func (b *DemoBackend) SidecarReset(_ context.Context, _ string, _ daemon.SidecarResetRequest) (daemon.SidecarResetResponse, error) {
-	return daemon.SidecarResetResponse{Closed: false}, nil
+func (b *DemoBackend) SidecarReset(_ context.Context, _ string, _ runner.SidecarResetRequest) (runner.SidecarResetResponse, error) {
+	return runner.SidecarResetResponse{Closed: false}, nil
 }
 
-func (b *DemoBackend) EnqueueInterjection(ctx context.Context, runID, nodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error) {
+func (b *DemoBackend) EnqueueInterjection(ctx context.Context, runID, nodeAddr string, req *run.EnqueueInterjectionReq) (*run.EnqueueInterjectionResp, error) {
 	if req == nil || strings.TrimSpace(req.Message) == "" {
-		return nil, fmt.Errorf("%w: message is required", node.ErrInvalidInput)
+		return nil, fmt.Errorf("%w: message is required", run.ErrInvalidInput)
 	}
 	target, err := session.NormalizeInterjectionTarget(req.Target)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", node.ErrInvalidInput, err)
+		return nil, fmt.Errorf("%w: %w", run.ErrInvalidInput, err)
 	}
 	b.mu.Lock()
 	st, ok := b.runs[runID]
@@ -573,23 +572,23 @@ func (b *DemoBackend) EnqueueInterjection(ctx context.Context, runID, nodeAddr s
 	epoch := ns.CurrentEpoch
 	b.mu.Unlock()
 
-	b.emitRunEvent(ctx, "node.board.message", runID, nodeAddr, epoch, map[string]any{
+	b.emitRunEvent(ctx, "run.board.message", runID, nodeAddr, epoch, map[string]any{
 		"message_id": humanID,
 	})
-	return &node.EnqueueInterjectionResp{
+	return &run.EnqueueInterjectionResp{
 		ID:                  humanID,
 		Target:              target,
 		WaitForConfirmation: req.WaitForConfirmation,
-		Status:              node.InterjectionStatusConfirmed,
+		Status:              run.InterjectionStatusConfirmed,
 		QueuedCount:         0,
 		Epoch:               epoch,
 		AutoResumed:         false,
 	}, nil
 }
 
-func (b *DemoBackend) SubmitDecision(ctx context.Context, runID, nodeAddr string, req *node.SubmitDecisionReq) (*node.SubmitDecisionResp, error) {
+func (b *DemoBackend) SubmitDecision(ctx context.Context, runID, nodeAddr string, req *run.SubmitDecisionReq) (*run.SubmitDecisionResp, error) {
 	if req == nil {
-		return nil, fmt.Errorf("%w: decision request is nil", node.ErrInvalidDecision)
+		return nil, fmt.Errorf("%w: decision request is nil", run.ErrInvalidDecision)
 	}
 	b.mu.Lock()
 	st, ok := b.runs[runID]
@@ -606,7 +605,7 @@ func (b *DemoBackend) SubmitDecision(ctx context.Context, runID, nodeAddr string
 
 	if !found {
 		b.mu.Unlock()
-		return nil, fmt.Errorf("%w: no matching pending decision card", node.ErrInvalidDecision)
+		return nil, fmt.Errorf("%w: no matching pending decision card", run.ErrInvalidDecision)
 	}
 	if !st.ManualPaused {
 		st.Status = b.recomputeRunStatusLocked(st)
@@ -618,7 +617,7 @@ func (b *DemoBackend) SubmitDecision(ctx context.Context, runID, nodeAddr string
 		"card_id": updated.CardID,
 		"status":  nextNodeStatus,
 	})
-	return &node.SubmitDecisionResp{
+	return &run.SubmitDecisionResp{
 		Accepted:    true,
 		Card:        updated,
 		Epoch:       epoch,
@@ -627,8 +626,8 @@ func (b *DemoBackend) SubmitDecision(ctx context.Context, runID, nodeAddr string
 	}, nil
 }
 
-func applyDecisionAnswer(c *node.DecisionCard, req *node.SubmitDecisionReq, now time.Time) {
-	c.Status = node.DecisionStatusAnswered
+func applyDecisionAnswer(c *run.DecisionCard, req *run.SubmitDecisionReq, now time.Time) {
+	c.Status = run.DecisionStatusAnswered
 	c.SelectedOption = req.SelectedOption
 	c.AnswerText = req.AnswerText
 	c.Answers = req.Answers
@@ -637,14 +636,14 @@ func applyDecisionAnswer(c *node.DecisionCard, req *node.SubmitDecisionReq, now 
 	c.AnsweredAt = &tCopy
 }
 
-func (b *DemoBackend) answerNodeDecisionLocked(st *run.GetRunStateResp, runID, nodeAddr string, req *node.SubmitDecisionReq, now time.Time) (*node.DecisionCard, uint64, node.NodeStatus, bool) {
+func (b *DemoBackend) answerNodeDecisionLocked(st *run.GetRunStateResp, runID, nodeAddr string, req *run.SubmitDecisionReq, now time.Time) (*run.DecisionCard, uint64, run.NodeStatus, bool) {
 	ns, ok := b.nodes[nodeKey(runID, nodeAddr)]
 	if !ok {
 		return nil, 0, "", false
 	}
 	for i := range ns.DecisionCards {
 		c := &ns.DecisionCards[i]
-		if c.Status != node.DecisionStatusPending {
+		if c.Status != run.DecisionStatusPending {
 			continue
 		}
 		if req.CardID != "" && c.CardID != req.CardID {
@@ -667,19 +666,19 @@ func (b *DemoBackend) answerNodeDecisionLocked(st *run.GetRunStateResp, runID, n
 
 		nextNodeStatus := ns.Status
 		if !hasPendingCard(ns.DecisionCards) && !req.RunPaused {
-			ns.Status = node.StatusRunning
-			nextNodeStatus = node.StatusRunning
-			b.setSummaryStatusLocked(st, nodeAddr, node.StatusRunning)
+			ns.Status = run.StatusRunning
+			nextNodeStatus = run.StatusRunning
+			b.setSummaryStatusLocked(st, nodeAddr, run.StatusRunning)
 		}
 		return updated, ns.CurrentEpoch, nextNodeStatus, true
 	}
 	return nil, 0, "", false
 }
 
-func (b *DemoBackend) answerTrapDecisionLocked(st *run.GetRunStateResp, nodeAddr string, req *node.SubmitDecisionReq, now time.Time) (*node.DecisionCard, uint64, node.NodeStatus, bool) {
+func (b *DemoBackend) answerTrapDecisionLocked(st *run.GetRunStateResp, nodeAddr string, req *run.SubmitDecisionReq, now time.Time) (*run.DecisionCard, uint64, run.NodeStatus, bool) {
 	for i := range st.TrapDecisions {
 		c := &st.TrapDecisions[i]
-		if c.Status != node.DecisionStatusPending {
+		if c.Status != run.DecisionStatusPending {
 			continue
 		}
 		if req.CardID != "" && c.CardID != req.CardID {
@@ -690,13 +689,13 @@ func (b *DemoBackend) answerTrapDecisionLocked(st *run.GetRunStateResp, nodeAddr
 		}
 		applyDecisionAnswer(c, req, now)
 		updated, _ := cloneJSON(c)
-		b.setSummaryStatusLocked(st, c.NodeAddr, node.StatusSucceeded)
-		return updated, 1, node.StatusSucceeded, true
+		b.setSummaryStatusLocked(st, c.NodeAddr, run.StatusSucceeded)
+		return updated, 1, run.StatusSucceeded, true
 	}
 	return nil, 0, "", false
 }
 
-func (b *DemoBackend) setSummaryStatusLocked(st *run.GetRunStateResp, nodeAddr string, status node.NodeStatus) {
+func (b *DemoBackend) setSummaryStatusLocked(st *run.GetRunStateResp, nodeAddr string, status run.NodeStatus) {
 	for i := range st.Nodes {
 		if st.Nodes[i].CanonicalAddress == nodeAddr || st.Nodes[i].Address == nodeAddr {
 			st.Nodes[i].Status = status
@@ -711,11 +710,11 @@ func (b *DemoBackend) recomputeRunStatusLocked(st *run.GetRunStateResp) run.RunS
 	hasFailed := false
 	for _, n := range st.Nodes {
 		switch n.Status {
-		case node.StatusWaitingHuman:
+		case run.StatusWaitingHuman:
 			hasWaiting = true
-		case node.StatusRunning, node.StatusQueuedSlot, node.StatusArmed, node.StatusPending:
+		case run.StatusRunning, run.StatusQueuedSlot, run.StatusArmed, run.StatusPending:
 			hasRunning = true
-		case node.StatusFailed:
+		case run.StatusFailed:
 			hasFailed = true
 		}
 	}
@@ -731,9 +730,9 @@ func (b *DemoBackend) recomputeRunStatusLocked(st *run.GetRunStateResp) run.RunS
 	return run.RunStatusSucceeded
 }
 
-func hasPendingCard(cards []node.DecisionCard) bool {
+func hasPendingCard(cards []run.DecisionCard) bool {
 	for _, c := range cards {
-		if c.Status == node.DecisionStatusPending {
+		if c.Status == run.DecisionStatusPending {
 			return true
 		}
 	}
@@ -957,7 +956,7 @@ func (b *DemoBackend) ActiveRunningTargets() []runningLogTarget {
 			continue
 		}
 		for _, n := range st.Nodes {
-			if n.Status == node.StatusRunning {
+			if n.Status == run.StatusRunning {
 				addr := n.CanonicalAddress
 				if addr == "" {
 					addr = n.Address

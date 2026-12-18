@@ -8,9 +8,10 @@ import (
 	"time"
 
 	"github.com/hashicorp/hcl/v2"
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
+
 	"github.com/lonegunmanb/sofa/internal/plan"
 	nibspec "github.com/lonegunmanb/sofa/internal/spec"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	nibartifact "github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -218,7 +219,7 @@ type TrapConfig struct {
 	PollInterval   *time.Duration
 	EnvRefs        map[string]string
 	PassOn         []string
-	Reworks        []nibexecutor.TrapRework
+	Reworks        []workerspec.TrapRework
 	ChecksFailFast bool
 	Input          cty.Value
 	Tool           string

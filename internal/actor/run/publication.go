@@ -8,8 +8,7 @@ import (
 
 	"github.com/dapr/go-sdk/actor"
 
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
+	gitcore "github.com/lonegunmanb/sofa/internal/git"
 )
 
 // ErrStalePublicationCandidate reports a publication request whose modeled
@@ -26,7 +25,7 @@ type PublicationCandidate struct {
 	CandidateSHA string
 	BaseSHA      string
 	Epoch        uint64
-	Auth         nibexecutor.AuthConfig
+	Auth         gitcore.AuthConfig
 }
 
 // PublicationResult reports the outcome of one publication attempt.
@@ -174,7 +173,7 @@ func (a *RunActor) advancePendingPublications(ctx context.Context) {
 				CandidateSHA: pending.CandidateSHA,
 				BaseSHA:      pending.BaseSHA,
 				Epoch:        pending.Epoch,
-				Auth:         nibexecutor.AuthConfig{TokenRef: pending.TokenRef, SSHKeyRef: pending.SSHKeyRef},
+				Auth:         gitcore.AuthConfig{TokenRef: pending.TokenRef, SSHKeyRef: pending.SSHKeyRef},
 			})
 		}
 
@@ -221,7 +220,7 @@ func (a *RunActor) recordPublicationAttemptLocked(ctx context.Context, addr stri
 				changed = true
 			}
 		case ferr != nil:
-			rec.Status = node.StatusFailed
+			rec.Status = StatusFailed
 			rec.ErrorMessage = fmt.Sprintf("publication: %v", ferr)
 			cur.Status = RunStatusFailed
 			cur.ErrorMessage = fmt.Sprintf("node %s publication: %v", addr, ferr)

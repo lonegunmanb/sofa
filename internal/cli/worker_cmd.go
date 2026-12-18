@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -16,22 +17,18 @@ import (
 	"github.com/dapr/go-sdk/service/common"
 	daprhttp "github.com/dapr/go-sdk/service/http"
 	"github.com/go-chi/chi/v5"
-	"github.com/lonegunmanb/sofa/internal/actor/merge"
-	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/node/sofahooks"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
-	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
-	"github.com/lonegunmanb/sofa/nib/blob/presigned"
+	"github.com/lonegunmanb/sofa/nib/devicehealth"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/sysinfo"
-	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
+	nibworker "github.com/lonegunmanb/sofa/nib/worker"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
+	nibsecrets "github.com/lonegunmanb/sofa/nib/worker/secrets"
 	"github.com/spf13/cobra"
 )
 
@@ -159,13 +156,23 @@ func startStandaloneWorker(
 	eng := devSandboxEngine(containerEng)
 	platform := detectTargetPlatformBestEffort(ctx, containerEng)
 
-	adapter := &daprControlPlaneAdapter{provider: cpClientProvider}
-	wd, err := workerDaemonNew(daemon.Options{
+	executors, err := runner.NewSofaBuiltinExecutorsWith(
+		&runner.SofaWorkerExecutor{
+			SandboxEngine:   eng,
+			LookupEnv:       workerPluginLookup(strings.TrimSpace(cfg.pluginDir)),
+			SessionLauncher: devSessionLauncher(harnessinstaller.NewInstaller(), startup.toolCacheDir, 60*time.Second),
+		},
+		&runner.SofaMergeTaskExecutor{},
+	)
+	if err != nil {
+		return fmt.Errorf("create worker executors: %w", err)
+	}
+	worker, err := workerDaemonNew(workerRuntimeOptions{
 		AppID:                  startup.appID,
-		DevMode:                false,
-		AllowHostSandbox:       cfg.allowHost,
+		Executors:              executors,
 		MaxConcurrency:         maxConcurrency,
 		Arch:                   platform.Key(),
+		AllowHostSandbox:       cfg.allowHost,
 		InitialTaints:          startup.taints,
 		TotalMilliCPU:          startup.host.Capacity.TotalMilliCPU,
 		AllocatableMilliCPU:    startup.host.Capacity.AllocatableMilliCPU,
@@ -175,94 +182,27 @@ func startStandaloneWorker(
 		Devices:                startup.host.Devices,
 		DeviceProbe:            deviceHealthProbe(startup.capacityFlags, startup.host.Devices),
 		Warnf:                  daemonWarnf(command, "sofa worker"),
-		Registry:               adapter,
-		PubSub:                 adapter,
+		Registry:               nibworker.DaprRegistryClient{ClientProvider: cpClientProvider},
+		Tasks:                  nibworker.DaprTaskClient{ClientProvider: cpClientProvider},
 		BlobStore:              blobStore,
-		SandboxEngine:          eng,
-		NodeReporter:           adapter,
-		MergeReporter:          adapter,
-		TempDir:                startup.tempDir,
-		PluginDir:              strings.TrimSpace(cfg.pluginDir),
-		TaskBlobURLMinter:      newWorkerTaskBlobURLMinter(cpClientProvider),
-		ActionExecutor:         runner.NewSofaActionExecutor(),
-		TrapPoller:             runner.NewSofaTrapPoller(),
-		MergeExecutor:          runner.NewSofaMergeExecutor(),
-		SidecarOpener:          runner.NewSofaSidecarOpener(),
-		NodeExecutor:           newWorkerNodeExecutor(cfg, startup, blobStore, cpClientProvider, rtBin),
 	})
 	if err != nil {
-		return fmt.Errorf("create WorkerDaemon: %w", err)
+		return fmt.Errorf("create worker: %w", err)
 	}
-	return serveStandaloneWorker(ctx, command, wd, startup.listen, startup.appToken, maxConcurrency)
-}
-
-func newWorkerTaskBlobURLMinter(cpClientProvider func() daprclient.Client) func(context.Context, string, string, uint64) (presigned.URLMinter, error) {
-	return func(ctx context.Context, runID, nodeAddr string, epoch uint64) (presigned.URLMinter, error) {
-		remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(cpClientProvider(), runID, nodeAddr, epoch)
-		if cpErr != nil {
-			return nil, cpErr
-		}
-		remoteCP.WithDomain(sofahooks.New())
-		return &nodeScopedURLMinter{cp: remoteCP, epoch: epoch}, nil
-	}
-}
-
-func newWorkerNodeExecutor(
-	cfg *workerCommandConfig,
-	startup *workerStartup,
-	blobStore blob.Store,
-	cpClientProvider func() daprclient.Client,
-	rtBin string,
-) *runner.SofaNodeExecutor {
-	return &runner.SofaNodeExecutor{
-		BlobStore: blobStore,
-		DepsProvider: func(ctx context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-			remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(cpClientProvider(), req.RunID, req.NodeAddr, req.Epoch)
-			if cpErr != nil {
-				return runner.WorkerRunnerDeps{}, cpErr
-			}
-			remoteCP.WithDomain(sofahooks.New())
-			gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv})
-			nodeEng := sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
-				Host: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
-				Container: sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
-					RuntimeBin:  rtBin,
-					GitAdapter:  gitAdapter,
-					TLSTempRoot: startup.tempDir,
-				}),
-			})
-			installer := harnessinstaller.NewInstaller()
-			taskStore := blobStore
-			if resolved, ok := daemon.TaskBlobStoreFromContext(ctx); ok {
-				taskStore = resolved
-			}
-			return runner.WorkerRunnerDeps{
-				ControlPlane:    remoteCP,
-				GitAdapter:      gitAdapter,
-				BlobStore:       taskStore,
-				ArtifactSvc:     artifact.NewService(taskStore, artifact.ServiceOptions{}),
-				SandboxEngine:   nodeEng,
-				SessionLauncher: devSessionLauncher(installer, startup.toolCacheDir, 60*time.Second),
-				ToolExecFactory: func(containerID string) toolruntime.ContainerExecFunc {
-					return toolruntime.NewPodmanContainerExec(nodeEng, containerID)
-				},
-			}, nil
-		},
-	}
+	return serveStandaloneWorker(ctx, command, worker, startup.listen, startup.appToken, maxConcurrency)
 }
 
 func serveStandaloneWorker(
 	ctx context.Context,
 	command *cobra.Command,
-	wd *daemon.WorkerDaemon,
+	wd *nibworker.TaskWorker,
 	listen, appToken string,
 	maxConcurrency int,
 ) error {
-	mux := newWorkerCallbackMux(appToken)
-	svc := daprhttp.NewServiceWithMux(listen, mux)
-	if err := wd.RegisterHandlers(svc); err != nil {
-		return err
+	if wd == nil {
+		return errors.New("worker is required")
 	}
+	svc := daprhttp.NewServiceWithMux(listen, wd.MuxWithAppToken(appToken))
 
 	svcErrCh := make(chan error, 1)
 	go func() {
@@ -273,26 +213,37 @@ func serveStandaloneWorker(
 		close(svcErrCh)
 	}()
 
-	if err := wd.Start(ctx); err != nil {
-		_ = svc.Stop()
-		return fmt.Errorf("start WorkerDaemon: %w", err)
-	}
+	workerErrCh := make(chan error, 1)
+	go func() { workerErrCh <- wd.Start(ctx) }()
 
 	_, _ = fmt.Fprintf(command.OutOrStdout(), "sofa worker listening on %s (process_id=%s, app_id=%s, max_concurrency=%d)\n",
 		listen, wd.ProcessID(), wd.AppID(), maxConcurrency)
 
 	var runErr error
+	workerExited := false
 	select {
 	case <-ctx.Done():
 	case err := <-svcErrCh:
 		if err != nil {
 			runErr = fmt.Errorf("worker callback server exited: %w", err)
 		}
+	case err := <-workerErrCh:
+		workerExited = true
+		if err != nil {
+			runErr = fmt.Errorf("worker exited: %w", err)
+		}
 	}
 
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer shutCancel()
-	return errors.Join(runErr, wd.Stop(shutCtx), svc.Stop())
+	wd.Stop()
+	if !workerExited {
+		select {
+		case <-workerErrCh:
+		case <-shutCtx.Done():
+		}
+	}
+	return errors.Join(runErr, svc.Stop())
 }
 
 func newWorkerCallbackMux(appToken string) *chi.Mux {
@@ -542,47 +493,197 @@ func resolveWorkerBlobFlags(bf blobStoreFlags, stateDir string) (explicit bool, 
 	return false, ""
 }
 
-// nodeScopedURLMinter mints per-task presigned URLs through the run's NodeActor, which
-// enforces the epoch fence and the key allow-list.
-type nodeScopedURLMinter struct {
-	cp    *node.RemoteNodeControlPlane
-	epoch uint64
+// workerRuntimeOptions carries the resolved worker configuration to the nib TaskWorker.
+// Keeping this seam injectable lets startup tests assert capacity, labels, taints and device
+// health wiring without a live Dapr sidecar.
+type workerRuntimeOptions struct {
+	ProcessID              string
+	AppID                  string
+	Executors              nibexecutor.ExecutorRegistry
+	MaxConcurrency         int
+	Arch                   string
+	TotalMilliCPU          int64
+	AllocatableMilliCPU    int64
+	TotalMemoryBytes       uint64
+	AllocatableMemoryBytes uint64
+	Attributes             map[string]string
+	Devices                []wontonsched.NodeDeviceGroup
+	AllowHostSandbox       bool
+	InitialTaints          []string
+	DeviceProbe            func(context.Context) ([]wontonsched.NodeDeviceGroup, error)
+	DeviceHealthInterval   time.Duration
+	Warnf                  func(string, ...any)
+	Registry               nibworker.RegistryClient
+	Tasks                  nibworker.TaskClient
+	BlobStore              blob.Store
+	SecretResolver         nibsecrets.SecretResolver
+	HostHelpers            map[string]nibworker.HostHelperRegistration
 }
 
-func (m *nodeScopedURLMinter) MintGetURL(ctx context.Context, key string) (blob.PresignedURL, error) {
-	return m.mint(ctx, http.MethodGet, key, "", 0)
-}
+// workerDaemonNew constructs the worker runtime; tests replace it to capture startup wiring.
+var workerDaemonNew = newWorkerTaskWorker
 
-func (m *nodeScopedURLMinter) MintHeadURL(ctx context.Context, key string) (blob.PresignedURL, error) {
-	return m.mint(ctx, http.MethodHead, key, "", 0)
-}
-
-func (m *nodeScopedURLMinter) MintPutURL(ctx context.Context, key, sha256Hex string, sizeBytes int64) (blob.PresignedURL, error) {
-	return m.mint(ctx, http.MethodPut, key, sha256Hex, sizeBytes)
-}
-
-func (m *nodeScopedURLMinter) mint(ctx context.Context, method, key, sha256Hex string, sizeBytes int64) (blob.PresignedURL, error) {
-	if m == nil || m.cp == nil {
-		return blob.PresignedURL{}, fmt.Errorf("mint %s url for %q: %w", strings.ToLower(method), key, blob.ErrPresignerUnavailable)
+func newWorkerTaskWorker(opts workerRuntimeOptions) (*nibworker.TaskWorker, error) {
+	registry := opts.Registry
+	if registry != nil && opts.DeviceProbe != nil {
+		registry = newDeviceHealthRegistry(
+			registry,
+			opts.Devices,
+			opts.DeviceProbe,
+			opts.DeviceHealthInterval,
+			opts.Warnf,
+		)
 	}
-	return m.cp.MintScopedBlobURL(ctx, node.MintScopedBlobURLReq{
-		Epoch:     m.epoch,
-		Method:    method,
-		Key:       key,
-		SHA256:    sha256Hex,
-		SizeBytes: sizeBytes,
+	return nibworker.NewTaskWorker(nibworker.Options{
+		ProcessID: opts.ProcessID,
+		AppID:     opts.AppID,
+		Executors: opts.Executors,
+		Capacity: nibworker.Capacity{
+			MaxConcurrency:         opts.MaxConcurrency,
+			Arch:                   opts.Arch,
+			TotalMilliCPU:          opts.TotalMilliCPU,
+			AllocatableMilliCPU:    opts.AllocatableMilliCPU,
+			TotalMemoryBytes:       opts.TotalMemoryBytes,
+			AllocatableMemoryBytes: opts.AllocatableMemoryBytes,
+			Attributes:             opts.Attributes,
+			Devices:                append([]wontonsched.NodeDeviceGroup(nil), opts.Devices...),
+			AllowHostSandbox:       opts.AllowHostSandbox,
+		},
+		Taints:         append([]string(nil), opts.InitialTaints...),
+		Registry:       registry,
+		Tasks:          opts.Tasks,
+		BlobStore:      opts.BlobStore,
+		SecretResolver: opts.SecretResolver,
+		HostHelpers:    opts.HostHelpers,
 	})
 }
 
-// Compile-time unused import guard for merge/node if needed in worker tests.
-var (
-	_ = merge.ActorType
-	_ = node.ActorType
-)
+func workerPluginLookup(pluginDir string) func(string) (string, bool) {
+	if strings.TrimSpace(pluginDir) == "" {
+		return nil
+	}
+	return func(name string) (string, bool) {
+		if name == "SOFA_PLUGIN_DIR" {
+			return pluginDir, true
+		}
+		return "", false
+	}
+}
 
-// workerDaemonNew makes daemon construction injectable so startup tests can capture the
-// resolved capacity/labels without a live Dapr sidecar.
-var workerDaemonNew = daemon.New
+// deviceHealthRegistry preserves the worker's periodic GPU health refresh on the nib registry
+// boundary: RegisterProcess starts the bounded re-probe loop, and every Register/Heartbeat carries
+// the latest device snapshot so the scheduler sees health changes without touching nib/worker.
+type deviceHealthRegistry struct {
+	inner    nibworker.RegistryClient
+	probe    func(context.Context) ([]wontonsched.NodeDeviceGroup, error)
+	interval time.Duration
+	warnf    func(string, ...any)
+	loopOnce sync.Once
+
+	mu      sync.RWMutex
+	devices []wontonsched.NodeDeviceGroup
+}
+
+func newDeviceHealthRegistry(
+	inner nibworker.RegistryClient,
+	initial []wontonsched.NodeDeviceGroup,
+	probe func(context.Context) ([]wontonsched.NodeDeviceGroup, error),
+	interval time.Duration,
+	warnf func(string, ...any),
+) *deviceHealthRegistry {
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	return &deviceHealthRegistry{
+		inner:    inner,
+		probe:    probe,
+		interval: interval,
+		warnf:    warnf,
+		devices:  append([]wontonsched.NodeDeviceGroup(nil), initial...),
+	}
+}
+
+func (r *deviceHealthRegistry) RegisterProcess(
+	ctx context.Context,
+	req *registry.RegisterProcessReq,
+) (*registry.RegisterProcessResp, error) {
+	if req != nil {
+		req.Devices = r.snapshot()
+	}
+	resp, err := r.inner.RegisterProcess(ctx, req)
+	if err == nil {
+		r.startLoop(ctx)
+	}
+	return resp, err
+}
+
+func (r *deviceHealthRegistry) Heartbeat(
+	ctx context.Context,
+	req *registry.HeartbeatReq,
+) (*registry.HeartbeatResp, error) {
+	if req != nil {
+		req.Devices = r.snapshot()
+	}
+	return r.inner.Heartbeat(ctx, req)
+}
+
+func (r *deviceHealthRegistry) ReportSuspect(
+	ctx context.Context,
+	req *registry.ReportSuspectReq,
+) (*registry.ReportSuspectResp, error) {
+	return r.inner.ReportSuspect(ctx, req)
+}
+
+func (r *deviceHealthRegistry) startLoop(ctx context.Context) {
+	if r.probe == nil {
+		return
+	}
+	r.loopOnce.Do(func() {
+		go func() {
+			ticker := time.NewTicker(r.interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					r.refresh(ctx)
+				}
+			}
+		}()
+	})
+}
+
+func (r *deviceHealthRegistry) refresh(ctx context.Context) {
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	reported, err := r.probe(probeCtx)
+	if err != nil {
+		if len(reported) == 0 {
+			return
+		}
+		if r.warnf != nil {
+			r.warnf("GPU health probe degraded, applying the devices it could report: %v", err)
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err != nil {
+		if len(r.devices) == 0 {
+			r.devices = devicehealth.Clone(reported)
+		} else {
+			r.devices = devicehealth.OverlayHealth(r.devices, reported)
+		}
+		return
+	}
+	r.devices = devicehealth.Clone(reported)
+}
+
+func (r *deviceHealthRegistry) snapshot() []wontonsched.NodeDeviceGroup {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return append([]wontonsched.NodeDeviceGroup(nil), r.devices...)
+}
 
 // hostCapacityFlags are the startup knobs that shape the reported node capacity.
 type hostCapacityFlags struct {

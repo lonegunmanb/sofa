@@ -18,8 +18,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/version"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
@@ -28,7 +26,7 @@ import (
 )
 
 // daemonEventsTopicName is the WorkerDaemon streaming topic the board-chat frames arrive on.
-const daemonEventsTopicName = daemon.EventsTopic
+const daemonEventsTopicName = run.EventsTopic
 
 // errRunObservationUnavailable is the best-effort sentinel for a frame that cannot be projected
 // into a run snapshot. The ingestor is an observability sidecar, so this is never surfaced.
@@ -126,11 +124,11 @@ type Config struct {
 	// orchestration supplied by the embedding product.
 	DivergeNode func(ctx context.Context, in DivergeInput) (*run.DivergeRunResponse, *APIError)
 
-	// ProjectNodeHCL renders the editable HCL of one plan node. A nil projection simply omits the
+	// ProjectNodeHCL renders the editable HCL of one plan run. A nil projection simply omits the
 	// node HCL excerpt from the node read, so the shell never fails for a missing domain hook.
 	ProjectNodeHCL func(ctx context.Context, runID, nodeAddr string) (*run.NodeHCLResponse, error)
 
-	// StaticWorkerResolver projects the statically declared worker configuration of a plan node.
+	// StaticWorkerResolver projects the statically declared worker configuration of a plan run.
 	// It is domain-supplied because the projection needs the domain HCL evaluation; a nil resolver
 	// simply omits the static worker/session projection.
 	StaticWorkerResolver StaticWorkerResolver
@@ -152,13 +150,13 @@ type BuildInfo struct {
 	Info func() any
 }
 
-// StaticWorkerResolver projects the worker configuration and session details of one plan node.
+// StaticWorkerResolver projects the worker configuration and session details of one plan run.
 type StaticWorkerResolver func(
 	ctx context.Context,
 	runState *run.GetRunStateResp,
 	summary *run.NodeRunSummary,
 	canon string,
-) (*node.WorkerConfigSummary, *NodeSessionDetail, *NodeSessionDetail)
+) (*run.WorkerConfigSummary, *NodeSessionDetail, *NodeSessionDetail)
 
 // RouterExtension mounts domain-specific routes on the authenticated public router.
 type RouterExtension func(r chi.Router)

@@ -639,7 +639,7 @@ func (m *SidecarManager) executeSidecarTurn(
 
 	if runErr != nil {
 		errText := redactor.Scrub(runErr.Error())
-		m.publish(slot.sidecarEventWithText(SidecarEventTurnFailed, claim.turnID, sessionID, streamed).withError(errText))
+		m.publish(withSidecarEventError(slot.sidecarEventWithText(SidecarEventTurnFailed, claim.turnID, sessionID, streamed), errText))
 		m.settle(slot, claim, plan.turn, sessionID, SidecarTurnFailed, errText)
 	} else {
 		final := redactor.Scrub(summary.FinalContent)
@@ -945,7 +945,7 @@ func (s *sidecarRedactStream) answer() string {
 	return s.text.String()
 }
 
-func (e SidecarEvent) withError(errText string) SidecarEvent {
+func withSidecarEventError(e SidecarEvent, errText string) SidecarEvent {
 	e.Error = errText
 	return e
 }

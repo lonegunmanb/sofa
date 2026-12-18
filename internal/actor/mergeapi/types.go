@@ -8,7 +8,8 @@ package mergeapi
 import (
 	"time"
 
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
+	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	nibspec "github.com/lonegunmanb/sofa/internal/spec"
 )
@@ -50,7 +51,7 @@ type CandidateTicket struct {
 	RequiredEnvKeys []string                   `json:"required_env_keys,omitempty"`
 	TokenRef        *string                    `json:"token_ref,omitempty"`
 	SSHKeyRef       *string                    `json:"ssh_key_ref,omitempty"`
-	Auth            nibexecutor.AuthConfig     `json:"auth,omitempty"`
+	Auth            git.AuthConfig     `json:"auth,omitempty"`
 	RequiredArch    string                     `json:"required_arch,omitempty"`
 	Sandbox         sandboxspec.SandboxConfig  `json:"sandbox"`
 	Gatekeepers     []nibspec.GatekeeperConfig `json:"gatekeepers,omitempty"`
@@ -87,7 +88,7 @@ type MergeCandidateNotification struct {
 	SourceEpoch     uint64                           `json:"source_epoch"`
 	CandidateBranch string                           `json:"candidate_branch"`
 	TargetBranch    string                           `json:"target_branch"`
-	Result          nibexecutor.MergeCandidateResult `json:"result"`
+	Result          runner.MergeCandidateResult `json:"result"`
 	ErrorMessage    string                           `json:"error_message,omitempty"`
 	OccurredAt      time.Time                        `json:"occurred_at"`
 }
@@ -115,7 +116,7 @@ type EnqueueCandidateReq struct {
 	RequiredEnvKeys []string                   `json:"required_env_keys,omitempty"`
 	TokenRef        *string                    `json:"token_ref,omitempty"`
 	SSHKeyRef       *string                    `json:"ssh_key_ref,omitempty"`
-	Auth            nibexecutor.AuthConfig     `json:"auth,omitempty"`
+	Auth            git.AuthConfig     `json:"auth,omitempty"`
 	RequiredArch    string                     `json:"required_arch,omitempty"`
 	Sandbox         sandboxspec.SandboxConfig  `json:"sandbox"`
 	Gatekeepers     []nibspec.GatekeeperConfig `json:"gatekeepers,omitempty"`

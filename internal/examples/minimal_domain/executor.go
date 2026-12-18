@@ -11,9 +11,9 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git/substrate"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
+	nibexecutor "github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/brand"
@@ -235,13 +235,13 @@ func decodeMiniConfig(raw json.RawMessage) miniNodeConfig {
 // miniControlPlane adapts one NodeActor to the worker-side epoch-fenced callback interface. It is
 // the same surface a remote Dapr-backed control plane implements; here every call is in-process.
 type miniControlPlane struct {
-	actor *node.NodeActor
+	actor *run.NodeActor
 }
 
 var _ nibexecutor.NodeControlPlane = miniControlPlane{}
 
 func (c miniControlPlane) RegisterCheckpointBranch(ctx context.Context, epoch uint64, repoURL, branch, baseSHA string) error {
-	resp, err := c.actor.RegisterCheckpointBranch(ctx, &node.RegisterCheckpointBranchReq{
+	resp, err := c.actor.RegisterCheckpointBranch(ctx, &run.RegisterCheckpointBranchReq{
 		Epoch: epoch, RepoURL: repoURL, Branch: branch, BaseSHA: baseSHA,
 	})
 	if err != nil {
@@ -254,7 +254,7 @@ func (c miniControlPlane) RegisterCheckpointBranch(ctx context.Context, epoch ui
 }
 
 func (c miniControlPlane) BeginCheckpoint(ctx context.Context, epoch uint64, branch, initialSHA string, diary nibcheckpoint.DiaryInput) (uint64, error) {
-	resp, err := c.actor.BeginCheckpoint(ctx, &node.BeginCheckpointReq{
+	resp, err := c.actor.BeginCheckpoint(ctx, &run.BeginCheckpointReq{
 		Epoch: epoch, Branch: branch, InitialSHA: initialSHA, Diary: diary,
 	})
 	if err != nil {
@@ -267,7 +267,7 @@ func (c miniControlPlane) BeginCheckpoint(ctx context.Context, epoch uint64, bra
 }
 
 func (c miniControlPlane) AppendFinalSHA(ctx context.Context, epoch, seq uint64, finalSHA string) error {
-	resp, err := c.actor.AppendFinalSHA(ctx, &node.AppendFinalSHAReq{Epoch: epoch, Seq: seq, FinalSHA: finalSHA})
+	resp, err := c.actor.AppendFinalSHA(ctx, &run.AppendFinalSHAReq{Epoch: epoch, Seq: seq, FinalSHA: finalSHA})
 	if err != nil {
 		return err
 	}
@@ -278,7 +278,7 @@ func (c miniControlPlane) AppendFinalSHA(ctx context.Context, epoch, seq uint64,
 }
 
 func (c miniControlPlane) CompleteCheckpoint(ctx context.Context, epoch, seq uint64, finalSHA string, artifactsSnap *blob.ObjectMeta) error {
-	resp, err := c.actor.CompleteCheckpoint(ctx, &node.CompleteCheckpointReq{
+	resp, err := c.actor.CompleteCheckpoint(ctx, &run.CompleteCheckpointReq{
 		Epoch: epoch, Seq: seq, FinalSHA: finalSHA, ArtifactsSnapshot: artifactsSnap,
 	})
 	if err != nil {
@@ -291,7 +291,7 @@ func (c miniControlPlane) CompleteCheckpoint(ctx context.Context, epoch, seq uin
 }
 
 func (c miniControlPlane) ListCheckpoints(ctx context.Context) ([]nibcheckpoint.CheckpointRecord, error) {
-	resp, err := c.actor.ListCheckpoints(ctx, &node.ListCheckpointsReq{})
+	resp, err := c.actor.ListCheckpoints(ctx, &run.ListCheckpointsReq{})
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +306,7 @@ func (c miniControlPlane) DrainInterjections(ctx context.Context) ([]session.Hum
 }
 
 func (c miniControlPlane) DrainInterjectionsForRole(ctx context.Context, role string) ([]session.HumanInterjection, error) {
-	resp, err := c.actor.DrainInterjections(ctx, &node.DrainInterjectionsReq{Role: role})
+	resp, err := c.actor.DrainInterjections(ctx, &run.DrainInterjectionsReq{Role: role})
 	if err != nil {
 		return nil, err
 	}
@@ -317,7 +317,7 @@ func (c miniControlPlane) DrainInterjectionsForRole(ctx context.Context, role st
 }
 
 func (c miniControlPlane) HasPendingInterjections(ctx context.Context) (bool, error) {
-	resp, err := c.actor.HasPendingInterjections(ctx, &node.HasPendingInterjectionsReq{})
+	resp, err := c.actor.HasPendingInterjections(ctx, &run.HasPendingInterjectionsReq{})
 	if err != nil {
 		return false, err
 	}
@@ -325,12 +325,12 @@ func (c miniControlPlane) HasPendingInterjections(ctx context.Context) (bool, er
 }
 
 func (c miniControlPlane) SaveQCLedgerSnapshot(ctx context.Context, epoch uint64, snapshot []byte) error {
-	_, err := c.actor.SaveQCLedgerSnapshot(ctx, &node.SaveQCLedgerSnapshotReq{Epoch: epoch, Snapshot: snapshot})
+	_, err := c.actor.SaveQCLedgerSnapshot(ctx, &run.SaveQCLedgerSnapshotReq{Epoch: epoch, Snapshot: snapshot})
 	return err
 }
 
 func (c miniControlPlane) LoadQCLedgerSnapshot(ctx context.Context) ([]byte, error) {
-	resp, err := c.actor.LoadQCLedgerSnapshot(ctx, &node.LoadQCLedgerSnapshotReq{})
+	resp, err := c.actor.LoadQCLedgerSnapshot(ctx, &run.LoadQCLedgerSnapshotReq{})
 	if err != nil || resp == nil {
 		return nil, err
 	}
@@ -338,7 +338,7 @@ func (c miniControlPlane) LoadQCLedgerSnapshot(ctx context.Context) ([]byte, err
 }
 
 func (c miniControlPlane) RegisterWorkBranch(ctx context.Context, epoch uint64, repoURL, branch, baseSHA string) error {
-	resp, err := c.actor.RegisterWorkBranch(ctx, &node.RegisterWorkBranchReq{
+	resp, err := c.actor.RegisterWorkBranch(ctx, &run.RegisterWorkBranchReq{
 		Epoch: epoch, RepoURL: repoURL, Branch: branch, BaseSHA: baseSHA,
 	})
 	if err != nil {
@@ -351,7 +351,7 @@ func (c miniControlPlane) RegisterWorkBranch(ctx context.Context, epoch uint64, 
 }
 
 func (c miniControlPlane) BootstrapSessionContext(ctx context.Context, epoch uint64) (nibexecutor.SessionBootstrap, error) {
-	resp, err := c.actor.BootstrapSessionContext(ctx, &node.BootstrapSessionContextReq{Epoch: epoch})
+	resp, err := c.actor.BootstrapSessionContext(ctx, &run.BootstrapSessionContextReq{Epoch: epoch})
 	if err != nil {
 		return nibexecutor.SessionBootstrap{}, err
 	}
@@ -371,7 +371,7 @@ func (c miniControlPlane) BootstrapSessionContext(ctx context.Context, epoch uin
 }
 
 func (c miniControlPlane) ListConversation(ctx context.Context, afterSeq uint64) ([]session.ConversationEntry, int, error) {
-	resp, err := c.actor.ListConversation(ctx, &node.ListConversationReq{AfterSeq: afterSeq})
+	resp, err := c.actor.ListConversation(ctx, &run.ListConversationReq{AfterSeq: afterSeq})
 	if err != nil || resp == nil {
 		return nil, 0, err
 	}
@@ -379,11 +379,11 @@ func (c miniControlPlane) ListConversation(ctx context.Context, afterSeq uint64)
 }
 
 func (c miniControlPlane) PostBoardMessage(ctx context.Context, text string) (nibexecutor.BoardPostResult, error) {
-	state, err := c.actor.GetState(ctx, &node.GetNodeStateReq{})
+	state, err := c.actor.GetState(ctx, &run.GetNodeStateReq{})
 	if err != nil || state == nil {
 		return nibexecutor.BoardPostResult{}, err
 	}
-	resp, err := c.actor.PostBoardMessage(ctx, &node.PostBoardMessageReq{
+	resp, err := c.actor.PostBoardMessage(ctx, &run.PostBoardMessageReq{
 		RunID: state.RunID, NodeAddr: state.NodeAddr, Epoch: state.CurrentEpoch, Text: text,
 	})
 	if err != nil || resp == nil {
@@ -395,7 +395,7 @@ func (c miniControlPlane) PostBoardMessage(ctx context.Context, text string) (ni
 	return nibexecutor.BoardPostResult{Seq: resp.Seq, CurrentEpoch: resp.CurrentEpoch, Reply: resp.Reply}, nil
 }
 
-func respErrorMessage(resp *node.EpochFencedResp) string {
+func respErrorMessage(resp *run.EpochFencedResp) string {
 	if resp == nil {
 		return "nil response"
 	}
@@ -405,7 +405,7 @@ func respErrorMessage(resp *node.EpochFencedResp) string {
 	return resp.ErrorCode
 }
 
-func checkpointError(resp *node.BeginCheckpointResp) error {
+func checkpointError(resp *run.BeginCheckpointResp) error {
 	if resp == nil {
 		return fmt.Errorf("nil response")
 	}
@@ -423,6 +423,6 @@ func checkpointError(resp *node.BeginCheckpointResp) error {
 
 // miniControlPlaneFor returns a control plane bound to the node actor. The runtime uses it when the
 // daemon did not inject an ExecutionEnv.ControlPlane (the in-process assembly).
-func miniControlPlaneFor(actor *node.NodeActor) miniControlPlane {
+func miniControlPlaneFor(actor *run.NodeActor) miniControlPlane {
 	return miniControlPlane{actor: actor}
 }

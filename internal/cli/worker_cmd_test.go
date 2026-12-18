@@ -15,9 +15,9 @@ import (
 	"time"
 
 	runtimepb "github.com/dapr/dapr/pkg/proto/runtime/v1"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/sysinfo"
+	nibworker "github.com/lonegunmanb/sofa/nib/worker"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -472,11 +472,11 @@ var errDaemonCaptureStop = errors.New("daemon capture stop")
 
 // captureDaemonOptions replaces daemon construction so startup wiring can be asserted
 // without a live Dapr sidecar or worker runtime.
-func captureDaemonOptions(t *testing.T) *daemon.Options {
+func captureDaemonOptions(t *testing.T) *workerRuntimeOptions {
 	t.Helper()
-	var captured daemon.Options
+	var captured workerRuntimeOptions
 	original := workerDaemonNew
-	workerDaemonNew = func(opts daemon.Options) (*daemon.WorkerDaemon, error) {
+	workerDaemonNew = func(opts workerRuntimeOptions) (*nibworker.TaskWorker, error) {
 		captured = opts
 		return nil, errDaemonCaptureStop
 	}

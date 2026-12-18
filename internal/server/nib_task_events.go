@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
@@ -138,7 +136,7 @@ func (s *Server) publishNibTaskLog(event task.TaskEvent) {
 		return
 	}
 	s.hub.Publish(WSEvent{
-		Topic:     daemon.EventsTopic,
+		Topic:     run.EventsTopic,
 		Type:      logEvent.Kind,
 		RunID:     logEvent.RunID,
 		NodeAddr:  logEvent.NodeAddr,
@@ -162,7 +160,7 @@ func (s *Server) publishNibTaskRunningStatus(event task.TaskEvent) {
 		Kind:     "node_status",
 		RunID:    event.RunID,
 		NodeAddr: event.NodeAddr,
-		Status:   string(node.StatusRunning),
+		Status:   string(run.StatusRunning),
 		Epoch:    event.Epoch,
 	})
 	if err != nil {
@@ -282,7 +280,7 @@ func (s *Server) stopNibTaskEventBridge() {
 	}
 }
 
-func taskEventToDaemonLog(event task.TaskEvent) daemon.LogEvent {
+func taskEventToDaemonLog(event task.TaskEvent) run.LogEvent {
 	fields := parseTaskEventPayload(event.Payload)
 	kind := taskEventKind(event, fields)
 	role := fields.SessionRole
@@ -296,7 +294,7 @@ func taskEventToDaemonLog(event task.TaskEvent) daemon.LogEvent {
 	if errText == "" {
 		errText = fields.PauseReason
 	}
-	return daemon.LogEvent{
+	return run.LogEvent{
 		Timestamp:   taskEventTimestamp(event),
 		RunID:       event.RunID,
 		NodeAddr:    event.NodeAddr,
@@ -695,7 +693,7 @@ func (s *Server) projectNibNodeLogs(
 	return page, true, err
 }
 
-// serveNibNodeLogs writes the projected nib log page for one node. It reports false when the node
+// serveNibNodeLogs writes the projected nib log page for one run. It reports false when the node
 // has no nib task event history so callers can fall back to the legacy BlobStore shards.
 func (s *Server) serveNibNodeLogs(
 	w http.ResponseWriter,

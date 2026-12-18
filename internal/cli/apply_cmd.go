@@ -19,8 +19,6 @@ import (
 	"github.com/coder/websocket"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/config"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	"github.com/lonegunmanb/sofa/internal/project"
@@ -377,7 +375,7 @@ type foregroundRunState struct {
 	runID             string
 	stdout            io.Writer
 	stderr            io.Writer
-	printedNodeStatus map[string]node.NodeStatus
+	printedNodeStatus map[string]run.NodeStatus
 	printedDecisions  map[string]struct{}
 	lastRunStatus     run.RunStatus
 }
@@ -413,7 +411,7 @@ func followRunInForeground(ctx context.Context, client *apiClient, runID string,
 		runID:             runID,
 		stdout:            stdout,
 		stderr:            stderr,
-		printedNodeStatus: make(map[string]node.NodeStatus),
+		printedNodeStatus: make(map[string]run.NodeStatus),
 		printedDecisions:  make(map[string]struct{}),
 	}
 
@@ -519,7 +517,7 @@ func (s *foregroundRunState) printRunTransition(detail *server.RunDetailResponse
 
 func (s *foregroundRunState) printPendingDecisions(ctx context.Context) {
 	var decResp struct {
-		Decisions []node.DecisionCard `json:"decisions"`
+		Decisions []run.DecisionCard `json:"decisions"`
 	}
 	if err := s.client.doJSON(
 		ctx,
@@ -558,8 +556,8 @@ func (s *foregroundRunState) completion(detail *server.RunDetailResponse) (bool,
 }
 
 func printWSEvent(w io.Writer, ev server.WSEvent) {
-	if ev.Topic == daemon.EventsTopic {
-		var le daemon.LogEvent
+	if ev.Topic == run.EventsTopic {
+		var le run.LogEvent
 		if json.Unmarshal(ev.Payload, &le) == nil {
 			switch {
 			case le.Text != "":
@@ -573,10 +571,10 @@ func printWSEvent(w io.Writer, ev server.WSEvent) {
 	}
 }
 
-func printDecisionHint(w io.Writer, card node.DecisionCard) {
+func printDecisionHint(w io.Writer, card run.DecisionCard) {
 	_, _ = fmt.Fprintf(w, "[decision] pending %s on %s (kind=%s)\n", card.CardID, card.NodeAddr, card.Kind)
 	switch card.Kind {
-	case node.DecisionKindTrapHuman:
+	case run.DecisionKindTrapHuman:
 		if card.Question != "" {
 			_, _ = fmt.Fprintf(w, "  question: %s\n", card.Question)
 		}
@@ -600,7 +598,7 @@ func printDecisionHint(w io.Writer, card node.DecisionCard) {
 			_, _ = fmt.Fprintf(w, "  - %s: %s\n", opt.ID, label)
 		}
 		_, _ = fmt.Fprintf(w, "  respond: sofa decisions respond %s --choice <option-id> [--comment \"...\"]\n", card.CardID)
-	case node.DecisionKindTrapPRClosed:
+	case run.DecisionKindTrapPRClosed:
 		if card.Context != "" {
 			_, _ = fmt.Fprintf(w, "  context: %s\n", card.Context)
 		}

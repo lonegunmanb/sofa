@@ -11,8 +11,6 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
@@ -41,7 +39,7 @@ type stage12SliceSpec struct {
 	title        string
 	harness      string
 	sandbox      string
-	status       node.NodeStatus
+	status       run.NodeStatus
 	epoch        uint64
 	commitSHA    string
 	baseSHA      string
@@ -52,9 +50,9 @@ type stage12SliceSpec struct {
 	summaryMD    string
 }
 
-func makeStage12WorkerConfig(spec stage12SliceSpec) *node.WorkerConfigSummary {
+func makeStage12WorkerConfig(spec stage12SliceSpec) *run.WorkerConfigSummary {
 	sandboxAddr := "sandbox." + spec.sandbox
-	return &node.WorkerConfigSummary{
+	return &run.WorkerConfigSummary{
 		Source:              "dispatch",
 		Model:               stage12WorkerModel(spec.harness),
 		Profile:             "stage12-extraction",
@@ -76,7 +74,7 @@ func makeStage12WorkerConfig(spec stage12SliceSpec) *node.WorkerConfigSummary {
 		AllowedTools:        []string{"read_file", "edit_file", "write_file", "run_command", "sofa_post_message"},
 		DisallowedTools:     []string{"git_push_force"},
 		Skills:              []string{"golang-refactoring", "golang-gopls"},
-		Artifacts:           []node.ArtifactDeclSummary{{Name: "summary", Type: "file"}},
+		Artifacts:           []run.ArtifactDeclSummary{{Name: "summary", Type: "file"}},
 		SystemPrompt:        "Follow Stage 12 nib substrate extraction rules: keep nib/ free of internal/ imports, preserve real Go type-alias facades, and verify with go run ./scripts/check-go-quality.go.",
 		Prompt:              fmt.Sprintf("Implement Stage 12 Slice %s (`%s`) strictly following `docs/stage12/README.md`, `docs/stage12/nib-substrate-extraction-design.md`, and `docs/stage12/%s.md`.", strings.TrimPrefix(spec.addr, "worker.s"), spec.slug, spec.slug),
 		QC:                  stage12QCSummary(sandboxAddr),
@@ -98,13 +96,13 @@ func stage12UpstreamRef(spec stage12SliceSpec) string {
 	return "sofa/work/" + RunIDStage12 + "/" + strings.ReplaceAll(lastDep, ".", "_")
 }
 
-func stage12SandboxSummary(spec stage12SliceSpec) *node.ResolvedSandboxSummary {
+func stage12SandboxSummary(spec stage12SliceSpec) *run.ResolvedSandboxSummary {
 	cpus := "4"
 	memory := "8Gi"
 	if spec.sandbox == "katacontainer" {
 		memory = "8g"
 	}
-	return &node.ResolvedSandboxSummary{
+	return &run.ResolvedSandboxSummary{
 		Address: "sandbox." + spec.sandbox,
 		Runtime: spec.sandbox,
 		Image:   "ghcr.io/example-org/sofa-dev:go1.27-node22",
@@ -113,15 +111,15 @@ func stage12SandboxSummary(spec stage12SliceSpec) *node.ResolvedSandboxSummary {
 			CPUs:   cpus,
 			Memory: memory,
 		},
-		Mounts: []node.SandboxMountSummary{
+		Mounts: []run.SandboxMountSummary{
 			{Source: "/var/cache/go-build", Target: "/root/.cache/go-build", ReadOnly: false},
 		},
 	}
 }
 
-func stage12HarnessSummary(spec stage12SliceSpec) *node.ResolvedHarnessSummary {
+func stage12HarnessSummary(spec stage12SliceSpec) *run.ResolvedHarnessSummary {
 	harnessName := "sofa-harness-" + spec.harness
-	return &node.ResolvedHarnessSummary{
+	return &run.ResolvedHarnessSummary{
 		Address: "harness." + spec.harness,
 		Name:    harnessName,
 		Source:  "github.com/example-org/" + harnessName,
@@ -129,8 +127,8 @@ func stage12HarnessSummary(spec stage12SliceSpec) *node.ResolvedHarnessSummary {
 	}
 }
 
-func stage12ProviderSummary() *node.ResolvedProviderSummary {
-	return &node.ResolvedProviderSummary{
+func stage12ProviderSummary() *run.ResolvedProviderSummary {
+	return &run.ResolvedProviderSummary{
 		Address:   "model_provider.openai",
 		Type:      "openai",
 		Endpoint:  "https://api.openai.com/v1",
@@ -140,8 +138,8 @@ func stage12ProviderSummary() *node.ResolvedProviderSummary {
 	}
 }
 
-func stage12RetrySummary() *node.RetrySummary {
-	return &node.RetrySummary{
+func stage12RetrySummary() *run.RetrySummary {
+	return &run.RetrySummary{
 		LifecycleRetries:  intPtr(2),
 		ModelCallRetries:  intPtr(4),
 		Interval:          "3s",
@@ -150,8 +148,8 @@ func stage12RetrySummary() *node.RetrySummary {
 	}
 }
 
-func stage12QCSummary(sandboxAddr string) *node.WorkerQCSummary {
-	return &node.WorkerQCSummary{
+func stage12QCSummary(sandboxAddr string) *run.WorkerQCSummary {
+	return &run.WorkerQCSummary{
 		Model:                  "claude-opus-4",
 		Profile:                "stage12-qc-auditor",
 		ReasoningEffort:        "high",
@@ -168,7 +166,7 @@ func stage12QCSummary(sandboxAddr string) *node.WorkerQCSummary {
 			"quality_gate":     "go run ./scripts/check-go-quality.go and targeted unit tests pass cleanly.",
 			"summary_artifact": "Publish summary.md documenting moved packages, facades, and verification evidence.",
 		},
-		Gatekeepers: []node.GatekeeperSummary{
+		Gatekeepers: []run.GatekeeperSummary{
 			{
 				Name:             "go_quality_and_nibboundary",
 				Command:          []string{"go", "run", "./scripts/check-go-quality.go"},
@@ -226,7 +224,7 @@ func stage12SlicesPart1(now time.Time) []stage12SliceSpec {
 			title:        "nib/brand + L0 leaf packages (protocol / redact / blob)",
 			harness:      "copilot",
 			sandbox:      "podman",
-			status:       node.StatusSucceeded,
+			status:       run.StatusSucceeded,
 			epoch:        1,
 			commitSHA:    "1750a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c",
 			baseSHA:      "0000a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c",
@@ -259,7 +257,7 @@ func stage12SlicesPart1(now time.Time) []stage12SliceSpec {
 			title:        "nib/daprhost, relay, actorspec, actorrt & specgen",
 			harness:      "codex",
 			sandbox:      "docker",
-			status:       node.StatusSucceeded,
+			status:       run.StatusSucceeded,
 			epoch:        1,
 			commitSHA:    "1760b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d",
 			baseSHA:      "1750a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c",
@@ -298,7 +296,7 @@ func stage12SlicesPart2(now time.Time) []stage12SliceSpec {
 			title:        "nib/sched, sysinfo, devicehealth & core spec",
 			harness:      "copilot",
 			sandbox:      "katacontainer",
-			status:       node.StatusSucceeded,
+			status:       run.StatusSucceeded,
 			epoch:        1,
 			commitSHA:    "1770c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e",
 			baseSHA:      "1750a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c",
@@ -329,7 +327,7 @@ func stage12SlicesPart2(now time.Time) []stage12SliceSpec {
 			title:        "nib/hcl core, config, module, provider, mcp & toolspec",
 			harness:      "codex",
 			sandbox:      "podman",
-			status:       node.StatusSucceeded,
+			status:       run.StatusSucceeded,
 			epoch:        1,
 			commitSHA:    "1780d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f",
 			baseSHA:      "1770c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e",
@@ -365,7 +363,7 @@ func stage12SlicesPart3(now time.Time) []stage12SliceSpec {
 			title:        "nib/sandbox/spec, harness/installer & nib/plan",
 			harness:      "copilot",
 			sandbox:      "docker",
-			status:       node.StatusSucceeded,
+			status:       run.StatusSucceeded,
 			epoch:        1,
 			commitSHA:    "1790e5f60718293a4b5c6d7e8f9a0b1c2d3e4f50",
 			baseSHA:      "1780d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f",
@@ -389,7 +387,7 @@ func stage12SlicesPart3(now time.Time) []stage12SliceSpec {
 			title:        "Decouple & move nib/sandbox/runtime",
 			harness:      "codex",
 			sandbox:      "katacontainer",
-			status:       node.StatusSucceeded,
+			status:       run.StatusSucceeded,
 			epoch:        1,
 			commitSHA:    "1800f60718293a4b5c6d7e8f9a0b1c2d3e4f5061",
 			baseSHA:      "1790e5f60718293a4b5c6d7e8f9a0b1c2d3e4f50",
@@ -421,7 +419,7 @@ func stage12SlicesPart4(now time.Time) []stage12SliceSpec {
 			title:        "nib/harness/runtime & nib/tool/runtime",
 			harness:      "copilot",
 			sandbox:      "podman",
-			status:       node.StatusSucceeded,
+			status:       run.StatusSucceeded,
 			epoch:        2,
 			commitSHA:    "18100718293a4b5c6d7e8f9a0b1c2d3e4f506172",
 			baseSHA:      "1800f60718293a4b5c6d7e8f9a0b1c2d3e4f5061",
@@ -456,7 +454,7 @@ func stage12SlicesPart4(now time.Time) []stage12SliceSpec {
 			title:        "Decouple & move nib/artifact and nib/checkpoint",
 			harness:      "codex",
 			sandbox:      "docker",
-			status:       node.StatusSucceeded,
+			status:       run.StatusSucceeded,
 			epoch:        1,
 			commitSHA:    "182018293a4b5c6d7e8f9a0b1c2d3e4f50617283",
 			baseSHA:      "1770c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e",
@@ -487,7 +485,7 @@ func stage12SlicesPart5(now time.Time) []stage12SliceSpec {
 			title:        "Split generic nib/session from sofa hooks",
 			harness:      "codex",
 			sandbox:      "podman",
-			status:       node.StatusSucceeded,
+			status:       run.StatusSucceeded,
 			epoch:        1,
 			commitSHA:    "18403a4b5c6d7e8f9a0b1c2d3e4f5061728394a5",
 			baseSHA:      "2000phase2join9a0b1c2d3e4f5061728394a5b6",
@@ -518,7 +516,7 @@ func stage12SlicesPart5(now time.Time) []stage12SliceSpec {
 			title:        "nib/actor/registry & TLA+ formal alignment",
 			harness:      "copilot",
 			sandbox:      "katacontainer",
-			status:       node.StatusRunning,
+			status:       run.StatusRunning,
 			epoch:        2,
 			commitSHA:    "1830293a4b5c6d7e8f9a0b1c2d3e4f5061728394",
 			baseSHA:      "2000phase2join9a0b1c2d3e4f5061728394a5b6",
@@ -561,7 +559,7 @@ func stage12SlicesPart6(now time.Time) []stage12SliceSpec {
 			title:        "Extract nib/worker/executor SPI",
 			harness:      "copilot",
 			sandbox:      "docker",
-			status:       node.StatusRunning,
+			status:       run.StatusRunning,
 			epoch:        1,
 			commitSHA:    "18504b5c6d7e8f9a0b1c2d3e4f5061728394a5b6",
 			baseSHA:      "18403a4b5c6d7e8f9a0b1c2d3e4f5061728394a5",
@@ -595,7 +593,7 @@ func stage12SlicesPart6(now time.Time) []stage12SliceSpec {
 			title:   "Move nib/worker/daemon",
 			harness: "codex",
 			sandbox: "katacontainer",
-			status:  node.StatusPending,
+			status:  run.StatusPending,
 			deps:    stage12Phase4Base(),
 		},
 		{
@@ -604,7 +602,7 @@ func stage12SlicesPart6(now time.Time) []stage12SliceSpec {
 			title:   "Decouple NodeActor git and runner hooks",
 			harness: "copilot",
 			sandbox: "podman",
-			status:  node.StatusPending,
+			status:  run.StatusPending,
 			deps:    stage12WithPrev(stage12Phase4Base(), "worker.s186"),
 		},
 		{
@@ -613,7 +611,7 @@ func stage12SlicesPart6(now time.Time) []stage12SliceSpec {
 			title:   "Move nib/actor/node",
 			harness: "codex",
 			sandbox: "docker",
-			status:  node.StatusPending,
+			status:  run.StatusPending,
 			deps:    stage12WithPrev(stage12Phase4Base(), "worker.s186", "worker.s187"),
 		},
 		{
@@ -622,7 +620,7 @@ func stage12SlicesPart6(now time.Time) []stage12SliceSpec {
 			title:   "Decouple RunActor merge, diverge, and git hooks",
 			harness: "copilot",
 			sandbox: "katacontainer",
-			status:  node.StatusPending,
+			status:  run.StatusPending,
 			deps:    stage12WithPrev(stage12Phase4Base(), "worker.s186", "worker.s187", "worker.s188"),
 		},
 	}
@@ -636,7 +634,7 @@ func stage12SlicesPart7(now time.Time) []stage12SliceSpec {
 			title:   "Move nib/actor/run and operator",
 			harness: "codex",
 			sandbox: "podman",
-			status:  node.StatusPending,
+			status:  run.StatusPending,
 			deps:    stage12WithPrev(stage12Phase4Base(), "worker.s186", "worker.s187", "worker.s188", "worker.s189"),
 		},
 		{
@@ -645,7 +643,7 @@ func stage12SlicesPart7(now time.Time) []stage12SliceSpec {
 			title:   "nib/server, mcpserver shell & alias cleanup",
 			harness: "copilot",
 			sandbox: "docker",
-			status:  node.StatusPending,
+			status:  run.StatusPending,
 			deps:    stage12WithPrev(stage12Phase4Base(), "worker.s186", "worker.s187", "worker.s188", "worker.s189", "worker.s190"),
 		},
 		{
@@ -654,7 +652,7 @@ func stage12SlicesPart7(now time.Time) []stage12SliceSpec {
 			title:   "nib minimal domain E2E verification",
 			harness: "codex",
 			sandbox: "katacontainer",
-			status:  node.StatusPending,
+			status:  run.StatusPending,
 			deps:    stage12WithPrev(stage12Phase4Base(), "worker.s186", "worker.s187", "worker.s188", "worker.s189", "worker.s190", "worker.s191"),
 		},
 	}
@@ -733,7 +731,7 @@ func stage12BaseRunNodes(phase12All, phase3All, allUpstream []string, repoURL, p
 			Address:          "merge.phase2_join",
 			CanonicalAddress: "merge.phase2_join",
 			Kind:             "merge",
-			Status:           node.StatusSucceeded,
+			Status:           run.StatusSucceeded,
 			CurrentEpoch:     0,
 			WorkBranch:       phase2Branch,
 			CommitSHA:        phase2Commit,
@@ -745,7 +743,7 @@ func stage12BaseRunNodes(phase12All, phase3All, allUpstream []string, repoURL, p
 			Address:          "merge.phase3_join",
 			CanonicalAddress: "merge.phase3_join",
 			Kind:             "merge",
-			Status:           node.StatusPending,
+			Status:           run.StatusPending,
 			CurrentEpoch:     0,
 			RepoURL:          repoURL,
 			DependsOn:        phase3All,
@@ -754,7 +752,7 @@ func stage12BaseRunNodes(phase12All, phase3All, allUpstream []string, repoURL, p
 			Address:          "preserve.stage12_branch",
 			CanonicalAddress: "preserve.stage12_branch",
 			Kind:             "preserve",
-			Status:           node.StatusPending,
+			Status:           run.StatusPending,
 			CurrentEpoch:     0,
 			DependsOn:        allUpstream,
 		},
@@ -762,7 +760,7 @@ func stage12BaseRunNodes(phase12All, phase3All, allUpstream []string, repoURL, p
 }
 
 func seedStage12MergeLogs(ctx context.Context, blobs *MemBlobStore, now time.Time, phase2Branch, phase2Commit string) error {
-	return seedLogShard(ctx, blobs, RunIDStage12, "merge.phase2_join", 0, []daemon.LogEvent{
+	return seedLogShard(ctx, blobs, RunIDStage12, "merge.phase2_join", 0, []run.LogEvent{
 		{Timestamp: now.Add(-64 * time.Minute), RunID: RunIDStage12, NodeAddr: "merge.phase2_join", Epoch: 0, ProcessID: "worker-cpu-build-02", EventID: "m2-1", Kind: "system", Text: "Merging Phase 1-2 parallel branches (worker.s176, worker.s181, worker.s182) onto base 1750a1b2c3d4", SessionRole: "merge", Round: 1},
 		{Timestamp: now.Add(-63 * time.Minute), RunID: RunIDStage12, NodeAddr: "merge.phase2_join", Epoch: 0, ProcessID: "worker-cpu-build-02", EventID: "m2-2", Kind: "tool_call", ToolName: "run_command", Text: "go run ./scripts/check-go-quality.go", SessionRole: "gatekeeper", Round: 1},
 		{Timestamp: now.Add(-61 * time.Minute), RunID: RunIDStage12, NodeAddr: "merge.phase2_join", Epoch: 0, ProcessID: "worker-cpu-build-02", EventID: "m2-3", Kind: "tool_result", ToolName: "run_command", Text: "Gatekeeper go_quality_and_nibboundary exited 0 (0 boundary violations, all packages green)", SessionRole: "gatekeeper", Round: 1},
@@ -772,7 +770,7 @@ func seedStage12MergeLogs(ctx context.Context, blobs *MemBlobStore, now time.Tim
 
 func (b *DemoBackend) seedStage12WorkerNode(ctx context.Context, blobs *MemBlobStore, sp stage12SliceSpec, idx int, repoURL string, publishedArts map[string]artifact.PublishedArtifact, runNodes *[]run.NodeRunSummary, now time.Time) error {
 	workBranch := ""
-	if sp.status != node.StatusPending {
+	if sp.status != run.StatusPending {
 		workBranch = "sofa/work/" + RunIDStage12 + "/" + strings.ReplaceAll(sp.addr, ".", "_")
 	}
 	nodeArts, err := stage12NodeArtifacts(ctx, blobs, sp, publishedArts)
@@ -805,9 +803,9 @@ func (b *DemoBackend) seedStage12WorkerNode(ctx context.Context, blobs *MemBlobS
 
 	// Seed realistic log shards for completed & running workers.
 	switch sp.status {
-	case node.StatusSucceeded:
+	case run.StatusSucceeded:
 		return seedStage12CompletedLogs(ctx, blobs, sp, procID, workerModel, now)
-	case node.StatusRunning:
+	case run.StatusRunning:
 		return seedStage12RunningLogs(ctx, blobs, sp, procID, workerModel, now)
 	}
 	return nil
@@ -827,8 +825,8 @@ func stage12NodeArtifacts(ctx context.Context, blobs *MemBlobStore, sp stage12Sl
 	return []artifact.PublishedArtifact{pub}, nil
 }
 
-func stage12NodeState(sp stage12SliceSpec, workerModel, procID string) *node.GetNodeStateResp {
-	ns := &node.GetNodeStateResp{
+func stage12NodeState(sp stage12SliceSpec, workerModel, procID string) *run.GetNodeStateResp {
+	ns := &run.GetNodeStateResp{
 		RunID:        RunIDStage12,
 		NodeAddr:     sp.addr,
 		CurrentEpoch: sp.epoch,
@@ -837,18 +835,18 @@ func stage12NodeState(sp stage12SliceSpec, workerModel, procID string) *node.Get
 		Checkpoints:  sp.checkpoints,
 		Conversation: sp.conversation,
 	}
-	if sp.status == node.StatusPending {
+	if sp.status == run.StatusPending {
 		return ns
 	}
 	ns.WorkerProcessID = procID
-	ns.WorkerSession = &node.SessionConfigSummary{
+	ns.WorkerSession = &run.SessionConfigSummary{
 		Model:           workerModel,
 		ReasoningEffort: "high",
 		Harness:         sp.harness,
 		Sandbox:         sp.sandbox,
 		MaxQCRounds:     3,
 	}
-	ns.QCSession = &node.SessionConfigSummary{
+	ns.QCSession = &run.SessionConfigSummary{
 		Model:           "claude-opus-4",
 		Profile:         "stage12-qc-auditor",
 		ReasoningEffort: "high",
@@ -861,24 +859,24 @@ func stage12NodeState(sp stage12SliceSpec, workerModel, procID string) *node.Get
 }
 
 func (b *DemoBackend) registerStage12NonWorkerNodes() {
-	b.nodes[nodeKey(RunIDStage12, "merge.phase2_join")] = &node.GetNodeStateResp{
+	b.nodes[nodeKey(RunIDStage12, "merge.phase2_join")] = &run.GetNodeStateResp{
 		RunID:           RunIDStage12,
 		NodeAddr:        "merge.phase2_join",
 		CurrentEpoch:    0,
-		Status:          node.StatusSucceeded,
+		Status:          run.StatusSucceeded,
 		WorkerProcessID: "worker-cpu-build-02",
 	}
-	b.nodes[nodeKey(RunIDStage12, "merge.phase3_join")] = &node.GetNodeStateResp{
+	b.nodes[nodeKey(RunIDStage12, "merge.phase3_join")] = &run.GetNodeStateResp{
 		RunID:        RunIDStage12,
 		NodeAddr:     "merge.phase3_join",
 		CurrentEpoch: 0,
-		Status:       node.StatusPending,
+		Status:       run.StatusPending,
 	}
-	b.nodes[nodeKey(RunIDStage12, "preserve.stage12_branch")] = &node.GetNodeStateResp{
+	b.nodes[nodeKey(RunIDStage12, "preserve.stage12_branch")] = &run.GetNodeStateResp{
 		RunID:        RunIDStage12,
 		NodeAddr:     "preserve.stage12_branch",
 		CurrentEpoch: 0,
-		Status:       node.StatusPending,
+		Status:       run.StatusPending,
 	}
 }
 
@@ -886,7 +884,7 @@ func seedStage12CompletedLogs(ctx context.Context, blobs *MemBlobStore, sp stage
 	baseTime := now.Add(-time.Duration(sp.completedMin+12) * time.Minute)
 	if sp.epoch >= 2 {
 		// Seed epoch 1 rework shard for multi-epoch slices (e.g. worker.s181).
-		ep1 := []daemon.LogEvent{
+		ep1 := []run.LogEvent{
 			{Timestamp: baseTime, RunID: RunIDStage12, NodeAddr: sp.addr, Epoch: 1, ProcessID: procID, EventID: sp.addr + "-ep1-1", Kind: "system", Text: "Workspace initialized for " + sp.slug + " (epoch 1)", SessionRole: "worker", Round: 1, SessionID: "sess-" + sp.addr + "-ep1", Model: workerModel},
 			{Timestamp: baseTime.Add(2 * time.Minute), RunID: RunIDStage12, NodeAddr: sp.addr, Epoch: 1, ProcessID: procID, EventID: sp.addr + "-ep1-2", Kind: "tool_call", ToolName: "run_command", Text: "go test ./nib/... -count=1", SessionRole: "worker", Round: 1, SessionID: "sess-" + sp.addr + "-ep1", Model: workerModel},
 			{Timestamp: baseTime.Add(5 * time.Minute), RunID: RunIDStage12, NodeAddr: sp.addr, Epoch: 1, ProcessID: procID, EventID: sp.addr + "-ep1-3", Kind: "tool_result", ToolName: "sofa_qc_submit_verdict", Text: `{"accepted":true,"decision":"rework","summary":"Parameterize container root path via nib/brand.Config before approving."}`, SessionRole: "qc", Round: 1, SessionID: "sess-qc-" + sp.addr + "-ep1", Model: "claude-opus-4"},
@@ -899,7 +897,7 @@ func seedStage12CompletedLogs(ctx context.Context, blobs *MemBlobStore, sp stage
 	}
 
 	finalEpoch := sp.epoch
-	events := []daemon.LogEvent{
+	events := []run.LogEvent{
 		{Timestamp: baseTime, RunID: RunIDStage12, NodeAddr: sp.addr, Epoch: finalEpoch, ProcessID: procID, EventID: sp.addr + "-1", Kind: "system", Text: fmt.Sprintf("Started %s (%s) on sandbox=%s harness=%s", sp.addr, sp.title, sp.sandbox, sp.harness), SessionRole: "worker", Round: 1, SessionID: "sess-" + sp.addr, Model: workerModel},
 		{Timestamp: baseTime.Add(1 * time.Minute), RunID: RunIDStage12, NodeAddr: sp.addr, Epoch: finalEpoch, ProcessID: procID, EventID: sp.addr + "-2", Kind: "tool_call", ToolName: "read_file", Text: fmt.Sprintf("Reading docs/stage12/%s.md and auditing import graph", sp.slug), SessionRole: "worker", Round: 1, SessionID: "sess-" + sp.addr, Model: workerModel},
 		{Timestamp: baseTime.Add(3 * time.Minute), RunID: RunIDStage12, NodeAddr: sp.addr, Epoch: finalEpoch, ProcessID: procID, EventID: sp.addr + "-3", Kind: "tool_call", ToolName: "edit_file", Text: "Extracting packages into nib/ and generating real Go type-alias facades in internal/", SessionRole: "worker", Round: 1, SessionID: "sess-" + sp.addr, Model: workerModel},
@@ -915,7 +913,7 @@ func seedStage12CompletedLogs(ctx context.Context, blobs *MemBlobStore, sp stage
 func seedStage12RunningLogs(ctx context.Context, blobs *MemBlobStore, sp stage12SliceSpec, procID, workerModel string, now time.Time) error {
 	if sp.addr == Stage12RunningNodeA {
 		// Epoch 1 rework shard for worker.s183.
-		ep1 := []daemon.LogEvent{
+		ep1 := []run.LogEvent{
 			{Timestamp: now.Add(-42 * time.Minute), RunID: RunIDStage12, NodeAddr: sp.addr, Epoch: 1, ProcessID: procID, EventID: "s183-ep1-1", Kind: "system", Text: "Started worker.s183 (nib/actor/registry & TLA+ alignment) epoch 1 on sandbox=katacontainer", SessionRole: "worker", Round: 1, SessionID: "sess-s183-ep1", Model: workerModel},
 			{Timestamp: now.Add(-34 * time.Minute), RunID: RunIDStage12, NodeAddr: sp.addr, Epoch: 1, ProcessID: procID, EventID: "s183-ep1-2", Kind: "tool_call", ToolName: "run_command", Text: "go test ./nib/actor/registry/... ./nib/actor/gen/registry/...", SessionRole: "worker", Round: 1, SessionID: "sess-s183-ep1", Model: workerModel},
 			{Timestamp: now.Add(-25 * time.Minute), RunID: RunIDStage12, NodeAddr: sp.addr, Epoch: 1, ProcessID: procID, EventID: "s183-ep1-3", Kind: "tool_result", ToolName: "go_quality_and_nibboundary", Text: "Gatekeeper failed: cmd/sofa-spec-gen discovery missed nib/actor/gen/registry", SessionRole: "gatekeeper", Round: 1},
@@ -926,7 +924,7 @@ func seedStage12RunningLogs(ctx context.Context, blobs *MemBlobStore, sp stage12
 		}
 
 		// Epoch 2 active logs (worker -> gatekeeper -> QC round 1 in progress).
-		ep2 := []daemon.LogEvent{
+		ep2 := []run.LogEvent{
 			{Timestamp: now.Add(-18 * time.Minute), RunID: RunIDStage12, NodeAddr: sp.addr, Epoch: 2, ProcessID: procID, EventID: "s183-ep2-1", Kind: "system", Text: "Started epoch 2 rework for worker.s183 on sandbox=katacontainer", SessionRole: "worker", Round: 1, SessionID: "sess-s183-ep2", Model: workerModel},
 			{Timestamp: now.Add(-15 * time.Minute), RunID: RunIDStage12, NodeAddr: sp.addr, Epoch: 2, ProcessID: procID, EventID: "s183-ep2-2", Kind: "tool_call", ToolName: "edit_file", Text: "Updating nib/specgen/parser.go and cmd/sofa-spec-gen to discover nib/actor/gen/* targets", SessionRole: "worker", Round: 1, SessionID: "sess-s183-ep2", Model: workerModel},
 			{Timestamp: now.Add(-12 * time.Minute), RunID: RunIDStage12, NodeAddr: sp.addr, Epoch: 2, ProcessID: procID, EventID: "s183-ep2-3", Kind: "tool_result", ToolName: "run_command", Text: "ok github.com/example-org/sofa/nib/actor/gen/registry 0.116s", SessionRole: "worker", Round: 1, SessionID: "sess-s183-ep2", Model: workerModel},
@@ -940,7 +938,7 @@ func seedStage12RunningLogs(ctx context.Context, blobs *MemBlobStore, sp stage12
 	}
 
 	// Parallel RUNNING worker: worker.s185 (epoch 1 active implementation).
-	ep1 := []daemon.LogEvent{
+	ep1 := []run.LogEvent{
 		{Timestamp: now.Add(-21 * time.Minute), RunID: RunIDStage12, NodeAddr: sp.addr, Epoch: 1, ProcessID: procID, EventID: "s185-1", Kind: "system", Text: "Started worker.s185 (Extract nib/worker/executor SPI) epoch 1 on sandbox=docker", SessionRole: "worker", Round: 1, SessionID: "sess-s185-ep1", Model: workerModel},
 		{Timestamp: now.Add(-17 * time.Minute), RunID: RunIDStage12, NodeAddr: sp.addr, Epoch: 1, ProcessID: procID, EventID: "s185-2", Kind: "tool_call", ToolName: "read_file", Text: "Auditing daemon imports against nib/worker/executor SPI boundary", SessionRole: "worker", Round: 1, SessionID: "sess-s185-ep1", Model: workerModel},
 		{Timestamp: now.Add(-11 * time.Minute), RunID: RunIDStage12, NodeAddr: sp.addr, Epoch: 1, ProcessID: procID, EventID: "s185-3", Kind: "tool_call", ToolName: "write_file", Text: "Writing 6 unit test files under nib/worker/executor/ (sidecar, wire, outcome, git, trap, control)", SessionRole: "worker", Round: 1, SessionID: "sess-s185-ep1", Model: workerModel},

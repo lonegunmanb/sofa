@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/hashicorp/hcl/v2"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+
 	"github.com/lonegunmanb/sofa/internal/plan"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/protocol"
@@ -36,7 +36,7 @@ type afterStepDispatch struct {
 	hostCanon string
 	stepIndex int
 	epoch     uint64
-	req       daemon.ExecuteActionRequest
+	req       ExecuteActionRequest
 	// tolerations is the dynamically evaluated toleration set of the step. Zero-slot worker
 	// selection still enforces the taint subset contract even though no scheduler lease is held.
 	tolerations []string
@@ -86,20 +86,20 @@ func newMergeTrapDecisionCard(
 	st *persistedRunState,
 	canon string,
 	rec *nodeStateRecord,
-	req *node.RaiseTrapDecisionReq,
-) node.DecisionCard {
-	return node.DecisionCard{
+	req *RaiseTrapDecisionReq,
+) DecisionCard {
+	return DecisionCard{
 		CardID:      req.CardID,
 		RunID:       st.RunID,
 		NodeAddr:    canon,
-		Kind:        node.DecisionKindTrapHuman,
+		Kind:        DecisionKindTrapHuman,
 		Question:    req.Prompt,
 		CommitSHA:   req.CommitSHA,
 		Artifacts:   req.Artifacts,
 		TrapType:    req.TrapType,
 		TrapName:    req.TrapName,
 		TrapOptions: req.TrapOptions,
-		Status:      node.DecisionStatusPending,
+		Status:      DecisionStatusPending,
 		Epoch:       trapExecutionEpoch(rec),
 		CreatedAt:   time.Now().UTC(),
 	}
@@ -119,7 +119,7 @@ func afterStepControllers(rec *nodeStateRecord) []AfterStepRecord {
 // gated while the host itself occupies no worker slot.
 func hasIncompleteAfterChain(rec *nodeStateRecord) bool {
 	for _, step := range afterStepControllers(rec) {
-		if step.Status != node.StatusSucceeded {
+		if step.Status != StatusSucceeded {
 			return true
 		}
 	}
@@ -131,7 +131,7 @@ func hasIncompleteAfterChain(rec *nodeStateRecord) bool {
 // deliberately NOT counted here, so no container and no `sofa-worker` slot is held.
 func hasActiveAfterStep(rec *nodeStateRecord) bool {
 	for _, step := range afterStepControllers(rec) {
-		if step.Status == node.StatusRunning || step.Status == node.StatusQueuedSlot {
+		if step.Status == StatusRunning || step.Status == StatusQueuedSlot {
 			return true
 		}
 	}
@@ -200,7 +200,7 @@ func (a *RunActor) applyAfterChain(hclCtx *hcl.EvalContext, host plan.NodeSpec, 
 			Index:   step.Index,
 			Address: step.Address,
 			Kind:    step.Kind,
-			Status:  node.StatusPending,
+			Status:  StatusPending,
 		})
 	}
 	rec.AfterSteps = records
@@ -257,7 +257,7 @@ func (a *RunActor) seedAfterChainsLocked(st *persistedRunState, loaded *plan.Loa
 		if rec == nil || !afterStepHostKind(rec.Kind) {
 			continue
 		}
-		if rec.Status != node.StatusSucceeded || rec.AfterChainResolved {
+		if rec.Status != StatusSucceeded || rec.AfterChainResolved {
 			continue
 		}
 		hasChain, err := a.resolveAfterChainLocked(st, loaded, rec)
@@ -268,7 +268,7 @@ func (a *RunActor) seedAfterChainsLocked(st *persistedRunState, loaded *plan.Loa
 			continue
 		}
 		rec.AfterChainArmed = true
-		rec.Status = node.StatusRunning
+		rec.Status = StatusRunning
 		mutated = true
 	}
 	return mutated, nil
@@ -306,7 +306,7 @@ func predecessorOutputs(rec *nodeStateRecord, upto int) ([]AfterStepOutput, erro
 	}
 	out := make([]AfterStepOutput, 0, upto)
 	for _, step := range rec.AfterSteps[:upto] {
-		if step.Status != node.StatusSucceeded || step.Output == nil {
+		if step.Status != StatusSucceeded || step.Output == nil {
 			continue
 		}
 		val, err := step.Output.DecodeWireValue()
@@ -332,32 +332,32 @@ func (a *RunActor) buildAfterStepRequest(
 	instance string,
 	step AfterStepRecord,
 	hclCtx *hcl.EvalContext,
-) (daemon.ExecuteActionRequest, []string, error) {
+) (ExecuteActionRequest, []string, error) {
 	if hclCtx == nil {
-		return daemon.ExecuteActionRequest{}, nil, errAfterStepNoHLContext
+		return ExecuteActionRequest{}, nil, errAfterStepNoHLContext
 	}
 	stepSpec := AfterStepSpec{Index: step.Index, Kind: step.Kind, Address: step.Address}
 	caller := a.callerForHost(rec, hostNode, instance)
 	cfgWire, callerWire, tolerations, err := a.evalAfterStepPayloads(currentPlan, rec, stepSpec, caller, hclCtx)
 	if err != nil {
-		return daemon.ExecuteActionRequest{}, nil, err
+		return ExecuteActionRequest{}, nil, err
 	}
 
 	actionAddr, err := parseActionBlockAddress(step.Address)
 	if err != nil {
-		return daemon.ExecuteActionRequest{}, nil, err
+		return ExecuteActionRequest{}, nil, err
 	}
 	actionNode, ok := findActionPlanNode(currentPlan, step.Address)
 	if !ok {
-		return daemon.ExecuteActionRequest{}, nil, fmt.Errorf("run: after step %q is not present in the plan", step.Address)
+		return ExecuteActionRequest{}, nil, fmt.Errorf("run: after step %q is not present in the plan", step.Address)
 	}
 
-	req := daemon.ExecuteActionRequest{
+	req := ExecuteActionRequest{
 		RunID:        st.RunID,
 		HostNodeAddr: rec.CanonicalAddress,
 		Epoch:        trapExecutionEpoch(rec),
 		StepIndex:    step.Index,
-		Action: daemon.ActionNodeAddress{
+		Action: runner.ActionNodeAddress{
 			Type: actionAddr.Type,
 			Name: actionAddr.Name,
 			Key:  actionAddr.Key,
@@ -371,7 +371,7 @@ func (a *RunActor) buildAfterStepRequest(
 		BundleDir:    bundleDirForPlan(loaded, currentPlan),
 	}
 	if err := fillAfterStepToolRequest(&req, currentPlan, actionNode); err != nil {
-		return daemon.ExecuteActionRequest{}, nil, err
+		return ExecuteActionRequest{}, nil, err
 	}
 	if actionAddr.Type == "github_pr" {
 		req.SourceCredentials = collectAfterStepSourceCredentials(st)
@@ -389,35 +389,35 @@ func (a *RunActor) evalAfterStepPayloads(
 	stepSpec AfterStepSpec,
 	caller CallerState,
 	hclCtx *hcl.EvalContext,
-) (daemon.ActionWireValue, daemon.ActionWireValue, []string, error) {
+) (runner.ActionWireValue, runner.ActionWireValue, []string, error) {
 	predecessors, err := predecessorOutputs(rec, stepSpec.Index)
 	if err != nil {
-		return daemon.ActionWireValue{}, daemon.ActionWireValue{}, nil, err
+		return runner.ActionWireValue{}, runner.ActionWireValue{}, nil, err
 	}
 	evalReq := EvalAfterStepRequest{
 		EvalCtx: hclCtx, Scope: &EvalScope{Plan: currentPlan}, Step: stepSpec, Caller: caller, Predecessors: predecessors,
 	}
 	tolerations, err := a.runHooks().EvalAfterActionTolerations(context.Background(), evalReq)
 	if err != nil {
-		return daemon.ActionWireValue{}, daemon.ActionWireValue{}, nil, fmt.Errorf("run: evaluate tolerations of after step %q: %w", stepSpec.Address, err)
+		return runner.ActionWireValue{}, runner.ActionWireValue{}, nil, fmt.Errorf("run: evaluate tolerations of after step %q: %w", stepSpec.Address, err)
 	}
 	cfgVal, err := a.runHooks().EvalAfterStepConfig(context.Background(), evalReq)
 	if err != nil {
-		return daemon.ActionWireValue{}, daemon.ActionWireValue{}, nil, err
+		return runner.ActionWireValue{}, runner.ActionWireValue{}, nil, err
 	}
 	cfgWire, err := encodeAfterWireValue(cfgVal)
 	if err != nil {
-		return daemon.ActionWireValue{}, daemon.ActionWireValue{}, nil, fmt.Errorf("run: encode config of after step %q: %w", stepSpec.Address, err)
+		return runner.ActionWireValue{}, runner.ActionWireValue{}, nil, fmt.Errorf("run: encode config of after step %q: %w", stepSpec.Address, err)
 	}
 	callerWire, err := encodeAfterWireValue(CallerValue(caller))
 	if err != nil {
-		return daemon.ActionWireValue{}, daemon.ActionWireValue{}, nil, fmt.Errorf("run: encode caller of after step %q: %w", stepSpec.Address, err)
+		return runner.ActionWireValue{}, runner.ActionWireValue{}, nil, fmt.Errorf("run: encode caller of after step %q: %w", stepSpec.Address, err)
 	}
 	return cfgWire, callerWire, tolerations, nil
 }
 
 // fillAfterStepToolRequest fills the tool/sandbox fields of a `tool` action request.
-func fillAfterStepToolRequest(req *daemon.ExecuteActionRequest, currentPlan *plan.Plan, actionNode plan.NodeSpec) error {
+func fillAfterStepToolRequest(req *ExecuteActionRequest, currentPlan *plan.Plan, actionNode plan.NodeSpec) error {
 	if req.Action.Type != "tool" {
 		return nil
 	}
@@ -445,7 +445,7 @@ func fillAfterStepToolRequest(req *daemon.ExecuteActionRequest, currentPlan *pla
 
 // afterStepSecretKeys collects the env-ref names/values and source credential refs the worker must
 // scrub. The result is deduplicated and sorted so dispatch payloads are deterministic.
-func afterStepSecretKeys(refs map[string]string, creds map[string]daemon.SourceCredential) []string {
+func afterStepSecretKeys(refs map[string]string, creds map[string]runner.SourceCredential) []string {
 	seen := make(map[string]struct{}, len(refs)*2+len(creds)*2)
 	add := func(v string) {
 		if v = strings.TrimSpace(v); v != "" {
@@ -477,16 +477,16 @@ func afterStepSecretKeys(refs map[string]string, creds map[string]daemon.SourceC
 
 // collectAfterStepSourceCredentials maps source addresses to their credential refs. Only
 // reference names cross the wire; values are resolved inside the worker.
-func collectAfterStepSourceCredentials(st *persistedRunState) map[string]daemon.SourceCredential {
+func collectAfterStepSourceCredentials(st *persistedRunState) map[string]runner.SourceCredential {
 	if st == nil || len(st.Sources) == 0 {
 		return nil
 	}
-	out := make(map[string]daemon.SourceCredential, len(st.Sources))
+	out := make(map[string]runner.SourceCredential, len(st.Sources))
 	for address, src := range st.Sources {
 		if src.TokenRef == nil && src.SSHKeyRef == nil {
 			continue
 		}
-		out[address] = daemon.SourceCredential{TokenRef: src.TokenRef, SSHKeyRef: src.SSHKeyRef}
+		out[address] = runner.SourceCredential{TokenRef: src.TokenRef, SSHKeyRef: src.SSHKeyRef}
 	}
 	if len(out) == 0 {
 		return nil
@@ -608,8 +608,8 @@ func locateNodeScope(root *plan.Plan, canon string) (plan.NodeSpec, *plan.Plan, 
 }
 
 // decodeActionRetryFromPlanConfig mirrors the encoded `retry` object into the wire shape.
-func decodeActionRetryFromPlanConfig(cfg cty.Value) daemon.ActionRetry {
-	var retry daemon.ActionRetry
+func decodeActionRetryFromPlanConfig(cfg cty.Value) runner.ActionRetry {
+	var retry runner.ActionRetry
 	val := getCtyAttr(cfg, "retry")
 	if val == cty.NilVal || val.IsNull() || !val.IsKnown() || !val.Type().IsObjectType() {
 		return retry
@@ -656,24 +656,24 @@ func readBoolAttrOr(val cty.Value, attr string) bool {
 }
 
 // encodeAfterWireValue mirrors the daemon encoder: unmark, then transmit type and value.
-func encodeAfterWireValue(v cty.Value) (daemon.ActionWireValue, error) {
+func encodeAfterWireValue(v cty.Value) (runner.ActionWireValue, error) {
 	if v == cty.NilVal {
-		return daemon.ActionWireValue{Unknown: true}, nil
+		return runner.ActionWireValue{Unknown: true}, nil
 	}
 	unmarked, _ := v.UnmarkDeep()
 	typeJSON, err := ctyjson.MarshalType(unmarked.Type())
 	if err != nil {
-		return daemon.ActionWireValue{}, fmt.Errorf("marshal cty type: %w", err)
+		return runner.ActionWireValue{}, fmt.Errorf("marshal cty type: %w", err)
 	}
 	valueJSON, err := ctyjson.Marshal(unmarked, unmarked.Type())
 	if err != nil {
-		return daemon.ActionWireValue{}, fmt.Errorf("marshal cty value: %w", err)
+		return runner.ActionWireValue{}, fmt.Errorf("marshal cty value: %w", err)
 	}
-	return daemon.ActionWireValue{TypeJSON: typeJSON, ValueJSON: valueJSON}, nil
+	return runner.ActionWireValue{TypeJSON: typeJSON, ValueJSON: valueJSON}, nil
 }
 
 // afterStepOutputOf converts the daemon response output into the persisted WireValue.
-func afterStepOutputOf(out daemon.ActionWireValue) *WireValue {
+func afterStepOutputOf(out runner.ActionWireValue) *WireValue {
 	if len(out.TypeJSON) == 0 && len(out.ValueJSON) == 0 && !out.Unknown {
 		return nil
 	}
@@ -708,16 +708,16 @@ func selectHealthyWorker(procs []registry.ProcessRecord, tolerations []string, r
 // a caller may render it under the actor lock and perform the RPC once the lock is released.
 // Merge and dynamic_worker hosts have no NodeActor, so their chain stays authoritative in the
 // RunActor only.
-func afterStepsMirrorOf(rec *nodeStateRecord) *node.RecordAfterStepsReq {
+func afterStepsMirrorOf(rec *nodeStateRecord) *RecordAfterStepsReq {
 	if rec == nil || len(rec.AfterSteps) == 0 {
 		return nil
 	}
 	if rec.Kind == "merge" || rec.Kind == "dynamic_worker" {
 		return nil
 	}
-	req := &node.RecordAfterStepsReq{AfterSteps: make([]node.AfterStepRecord, 0, len(rec.AfterSteps))}
+	req := &RecordAfterStepsReq{AfterSteps: make([]NodeAfterStepRecord, 0, len(rec.AfterSteps))}
 	for _, step := range rec.AfterSteps {
-		mirror := node.AfterStepRecord{
+		mirror := NodeAfterStepRecord{
 			Index:         step.Index,
 			Address:       step.Address,
 			Kind:          step.Kind,
@@ -745,7 +745,7 @@ func afterStepsMirrorOf(rec *nodeStateRecord) *node.RecordAfterStepsReq {
 // recordAfterStepsMirror best-effort publishes a rendered chain to the host NodeActor read model.
 // It is never called with a.mu held: the callback re-enters this very actor (or its host) and the
 // mirror is only a convenience, so a failure must never fail the run.
-func (a *RunActor) recordAfterStepsMirror(ctx context.Context, runID, canon string, req *node.RecordAfterStepsReq) {
+func (a *RunActor) recordAfterStepsMirror(ctx context.Context, runID, canon string, req *RecordAfterStepsReq) {
 	if req == nil || a.opts.NodeController == nil || canon == "" {
 		return
 	}
@@ -767,7 +767,7 @@ func (a *RunActor) clearAfterStepsMirror(ctx context.Context, st persistedRunSta
 	stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 	defer cancel()
 	// Clearing the mirror is cosmetic; a NodeActor failure must never fail the run.
-	_, _ = a.opts.NodeController.RecordAfterSteps(stepCtx, st.RunID, canon, &node.RecordAfterStepsReq{})
+	_, _ = a.opts.NodeController.RecordAfterSteps(stepCtx, st.RunID, canon, &RecordAfterStepsReq{})
 }
 
 // OnAfterStepResult records the outcome of one after chain step. The fencing token is
@@ -829,7 +829,7 @@ func validateAfterStepNoticeLocked(st persistedRunState, notice *AfterStepResult
 		return &OnAfterStepResultResp{Accepted: false, Duplicate: true, RunStatus: st.Status}
 	}
 	step := &rec.AfterSteps[notice.StepIndex]
-	if step.Status != node.StatusRunning && step.Status != node.StatusQueuedSlot {
+	if step.Status != StatusRunning && step.Status != StatusQueuedSlot {
 		return &OnAfterStepResultResp{Accepted: false, Duplicate: true, RunStatus: st.Status}
 	}
 	return nil
@@ -838,7 +838,7 @@ func validateAfterStepNoticeLocked(st persistedRunState, notice *AfterStepResult
 // applyAfterStepOutcome folds one succeeded/failed step result into the run state.
 func applyAfterStepOutcome(st *persistedRunState, rec *nodeStateRecord, step *AfterStepRecord, notice *AfterStepResultNotification) {
 	if notice.Succeeded {
-		step.Status = node.StatusSucceeded
+		step.Status = StatusSucceeded
 		step.Output = notice.Output
 		step.UpdatedURL = notice.UpdatedURL
 		step.UpdatedBranch = notice.UpdatedBranch
@@ -846,16 +846,16 @@ func applyAfterStepOutcome(st *persistedRunState, rec *nodeStateRecord, step *Af
 		step.ErrorMessage = ""
 		return
 	}
-	step.Status = node.StatusFailed
+	step.Status = StatusFailed
 	step.ErrorMessage = nonEmptyString(notice.ErrorMessage, "after step failed")
-	rec.Status = node.StatusFailed
+	rec.Status = StatusFailed
 	rec.ErrorMessage = fmt.Sprintf("after step %s failed: %s", step.Address, step.ErrorMessage)
 	st.Status = RunStatusFailed
 	st.ErrorMessage = fmt.Sprintf("node %s failed: %s", rec.CanonicalAddress, rec.ErrorMessage)
 }
 
 // failAfterStepResult persists a failed chain step, then unlocks and publishes the failure.
-func (a *RunActor) failAfterStepResult(ctx context.Context, st persistedRunState, rec *nodeStateRecord, hostPrevStatus node.NodeStatus, hostPrevErr string) (*OnAfterStepResultResp, error) {
+func (a *RunActor) failAfterStepResult(ctx context.Context, st persistedRunState, rec *nodeStateRecord, hostPrevStatus NodeStatus, hostPrevErr string) (*OnAfterStepResultResp, error) {
 	mirrorReq := afterStepsMirrorOf(rec)
 	hostRecCopy := snapshotNodeState(rec)
 	if err := a.saveStateLocked(ctx, st); err != nil {
@@ -873,7 +873,7 @@ func (a *RunActor) failAfterStepResult(ctx context.Context, st persistedRunState
 }
 
 // settleAfterStepResult persists a successful/unfinished step, then unlocks and publishes.
-func (a *RunActor) settleAfterStepResult(ctx context.Context, st persistedRunState, rec *nodeStateRecord, prevStatus RunStatus, hostPrevStatus node.NodeStatus, hostPrevErr string) (*OnAfterStepResultResp, error) {
+func (a *RunActor) settleAfterStepResult(ctx context.Context, st persistedRunState, rec *nodeStateRecord, prevStatus RunStatus, hostPrevStatus NodeStatus, hostPrevErr string) (*OnAfterStepResultResp, error) {
 	if !hasIncompleteAfterChain(rec) {
 		applyFinalAfterStepOutcome(rec)
 	}
@@ -929,7 +929,7 @@ func applyFinalAfterStepOutcome(rec *nodeStateRecord) {
 		}
 		break
 	}
-	rec.Status = node.StatusSucceeded
+	rec.Status = StatusSucceeded
 	rec.ErrorMessage = ""
 	// A `github_pr` trap only reports PASS once its pull request was merged upstream, so the pair
 	// it publishes names a commit that already lives on an external branch. Record that as a
@@ -958,7 +958,7 @@ func externalMergedPair(rec *nodeStateRecord) (string, string) {
 	branch, sha := "", ""
 	for i := range rec.AfterSteps {
 		step := rec.AfterSteps[i]
-		if step.Status != node.StatusSucceeded {
+		if step.Status != StatusSucceeded {
 			continue
 		}
 		if !isExternalMergeStep(step) {
@@ -1016,9 +1016,9 @@ func (a *RunActor) planAfterStepsForHostLocked(
 	now := a.opts.Clock()
 	for i := range rec.AfterSteps {
 		switch rec.AfterSteps[i].Status {
-		case node.StatusSucceeded:
+		case StatusSucceeded:
 			continue
-		case node.StatusArmed:
+		case StatusArmed:
 			if isTrapPollStep(rec.AfterSteps[i]) {
 				if a.checkTrapPollTimeoutLocked(st, rec, i, res) {
 					// The step and the run are already FAILED: the serial chain must not
@@ -1040,7 +1040,7 @@ func (a *RunActor) planAfterStepsForHostLocked(
 				return nil
 			}
 			continue
-		case node.StatusWaitingHuman:
+		case StatusWaitingHuman:
 			// A closed-PR card is owned by the RunActor and already persisted; re-raising a
 			// `trap "human"` card for it would demand a prompt and duplicate the decision.
 			if hasParkedTrapPRClosedCard(st, rec, i) {
@@ -1052,9 +1052,9 @@ func (a *RunActor) planAfterStepsForHostLocked(
 				return err
 			}
 			return nil
-		case node.StatusPending:
+		case StatusPending:
 			return a.startAfterStepLocked(st, loaded, canon, rec, i, res)
-		case node.StatusQueuedSlot:
+		case StatusQueuedSlot:
 			// A legacy persisted QUEUED_SLOT step retries directly. Zero-slot after chains never
 			// request a slot reservation, so no retry deadline applies.
 			if a.afterDispatchStillInFlight(rec.AfterSteps[i], now) {
@@ -1113,7 +1113,7 @@ func (a *RunActor) startAfterStepAttemptLocked(
 	rec.AfterSteps[index].DispatchInFlight = true
 	rec.AfterSteps[index].DispatchStartedAt = now
 	if !retry {
-		rec.AfterSteps[index].Status = node.StatusRunning
+		rec.AfterSteps[index].Status = StatusRunning
 	}
 	res.afterDispatches = append(res.afterDispatches, afterStepDispatch{
 		hostCanon:   canon,
@@ -1171,7 +1171,7 @@ func (a *RunActor) suspendOnTrapStepLocked(
 			return fmt.Errorf("run: trap after step %q requires a positive literal duration", step.Address)
 		}
 		deadline := a.opts.Clock().Add(*duration)
-		step.Status = node.StatusArmed
+		step.Status = StatusArmed
 		step.DeadlineAt = &deadline
 		if st.TrapTimerReminders == nil {
 			st.TrapTimerReminders = make(map[string]trapTimerReminderRecord)
@@ -1220,7 +1220,7 @@ func (a *RunActor) armTrapHumanStepLocked(
 		req.CardID = nibTrapDecisionIDForAttempt(st.RunID, canon, index, trapExecutionEpoch(rec), rec.AfterSteps[index].TrapCardAttempt)
 	}
 	step := &rec.AfterSteps[index]
-	step.Status = node.StatusWaitingHuman
+	step.Status = StatusWaitingHuman
 	step.TrapCardID = req.CardID
 	if a.opts.DecisionClient != nil {
 		upsertNibTrapCardMetadata(st, buildNibTrapMetadataCard(st, canon, rec, req, a.opts.Clock().UTC()))
@@ -1284,7 +1284,7 @@ func (a *RunActor) buildTrapHumanCardRequest(
 	canon string,
 	rec *nodeStateRecord,
 	index int,
-) (*node.RaiseTrapDecisionReq, error) {
+) (*RaiseTrapDecisionReq, error) {
 	step := rec.AfterSteps[index]
 	hostNode, scopePlan, parentPlans, prefix, ok := locateNodeScope(loaded.Plan, canon)
 	if !ok {
@@ -1317,7 +1317,7 @@ func (a *RunActor) buildTrapHumanCardRequest(
 	if bound := strings.TrimSpace(readCtyStringAttr(cfg, "bind_sha")); bound != "" {
 		commitSHA = bound
 	}
-	return &node.RaiseTrapDecisionReq{
+	return &RaiseTrapDecisionReq{
 		RunID:       st.RunID,
 		NodeAddr:    canon,
 		CardID:      trapHumanCardID(canon, index, trapExecutionEpoch(rec)),
@@ -1377,7 +1377,7 @@ func (a *RunActor) expireTrapTimerStepLocked(
 	if err != nil {
 		return false, err
 	}
-	step.Status = node.StatusSucceeded
+	step.Status = StatusSucceeded
 	step.Output = output
 	step.ErrorMessage = ""
 	reminderName := TrapTimerReminderName(canon, index)
@@ -1449,7 +1449,7 @@ func (a *RunActor) applyTrapSuspensionActions(ctx context.Context, st persistedR
 	}
 }
 
-// mustTrapPlanNode returns the planned trap block of an after step, or a zero node.
+// mustTrapPlanNode returns the planned trap block of an after step, or a zero
 func mustTrapPlanNode(loaded *plan.LoadedArchive, canon, address string) plan.NodeSpec {
 	trapNode, err := findTrapPlanNodeOrErr(loaded.Plan, canon, address)
 	if err != nil {
@@ -1527,7 +1527,7 @@ func encodeTrapStepOutput(attrs map[string]cty.Value) (*WireValue, error) {
 }
 
 // decodeTrapOptionsValue converts the planned `options` list into decision card options.
-func decodeTrapOptionsValue(val cty.Value) []node.TrapOption {
+func decodeTrapOptionsValue(val cty.Value) []TrapOption {
 	if val == cty.NilVal {
 		return nil
 	}
@@ -1535,14 +1535,14 @@ func decodeTrapOptionsValue(val cty.Value) []node.TrapOption {
 	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.CanIterateElements() {
 		return nil
 	}
-	var out []node.TrapOption
+	var out []TrapOption
 	for it := unmarked.ElementIterator(); it.Next(); {
 		_, elem := it.Element()
 		elem, _ = elem.UnmarkDeep()
 		if elem == cty.NilVal || elem.IsNull() || !elem.IsKnown() || !elem.Type().IsObjectType() {
 			continue
 		}
-		out = append(out, node.TrapOption{
+		out = append(out, TrapOption{
 			ID:              readCtyStringAttr(elem, "id"),
 			Label:           readCtyStringAttr(elem, "label"),
 			RequireFeedback: readBoolAttrOr(elem, "require_feedback"),
@@ -1600,12 +1600,12 @@ func (a *RunActor) dispatchAfterStep(ctx context.Context, act afterStepDispatch)
 	rec := st.Nodes[act.hostCanon]
 	// A retry of a parked step keeps QUEUED_SLOT while the registry answers, so both statuses are
 	// dispatchable; anything else means the attempt was superseded.
-	status := node.NodeStatus("")
+	status := NodeStatus("")
 	if rec != nil && act.stepIndex >= 0 && act.stepIndex < len(rec.AfterSteps) {
 		status = rec.AfterSteps[act.stepIndex].Status
 	}
 	if rec == nil || trapExecutionEpoch(rec) != act.epoch || st.ManualPaused || isTerminalRunStatus(st.Status) ||
-		status != node.StatusRunning && status != node.StatusQueuedSlot {
+		status != StatusRunning && status != StatusQueuedSlot {
 		a.mu.Unlock()
 		return
 	}

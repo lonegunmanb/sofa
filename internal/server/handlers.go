@@ -30,11 +30,9 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	git "github.com/lonegunmanb/sofa/internal/git/substrate"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
-	runner "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/spec"
+	runner "github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/checkpoint"
@@ -65,9 +63,9 @@ type Backend interface {
 	RerunNode(ctx context.Context, runID string, req *run.RerunNodeReq) (*run.RerunNodeResp, error)
 	ListDecisions(ctx context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error)
 	ListNodeTrapDecisions(ctx context.Context, runID, nodeAddr string) (*run.ListDecisionsResp, error)
-	GetNodeState(ctx context.Context, runID, nodeAddr string) (*node.GetNodeStateResp, error)
-	EnqueueInterjection(ctx context.Context, runID, nodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error)
-	SubmitDecision(ctx context.Context, runID, nodeAddr string, req *node.SubmitDecisionReq) (*node.SubmitDecisionResp, error)
+	GetNodeState(ctx context.Context, runID, nodeAddr string) (*run.GetNodeStateResp, error)
+	EnqueueInterjection(ctx context.Context, runID, nodeAddr string, req *run.EnqueueInterjectionReq) (*run.EnqueueInterjectionResp, error)
+	SubmitDecision(ctx context.Context, runID, nodeAddr string, req *run.SubmitDecisionReq) (*run.SubmitDecisionResp, error)
 	SubmitTrapDecision(ctx context.Context, runID string, req *run.SubmitTrapDecisionReq) (*run.SubmitTrapDecisionResp, error)
 	PreflightCheck(ctx context.Context, req *config.PreflightCheckReq) (*config.PreflightCheckResp, error)
 	UpsertConfig(ctx context.Context, req *config.UpsertEntriesReq) (*config.UpsertEntriesResp, error)
@@ -80,9 +78,9 @@ type Backend interface {
 	ResolveVarsForPlan(ctx context.Context, req *config.ResolveVarsForPlanReq) (*config.ResolveVarsForPlanResp, error)
 	// SidecarAsk/SidecarGet/SidecarReset are the read-only sidecar boundary: they target the worker
 	// daemon that leases the node, so workerAppID always comes from the NodeActor lease.
-	SidecarAsk(ctx context.Context, workerAppID string, req daemon.SidecarAskRequest) (daemon.SidecarAskResponse, error)
-	SidecarGet(ctx context.Context, workerAppID string, req daemon.SidecarGetRequest) (daemon.SidecarGetResponse, error)
-	SidecarReset(ctx context.Context, workerAppID string, req daemon.SidecarResetRequest) (daemon.SidecarResetResponse, error)
+	SidecarAsk(ctx context.Context, workerAppID string, req runner.SidecarAskRequest) (runner.SidecarAskResponse, error)
+	SidecarGet(ctx context.Context, workerAppID string, req runner.SidecarGetRequest) (runner.SidecarGetResponse, error)
+	SidecarReset(ctx context.Context, workerAppID string, req runner.SidecarResetRequest) (runner.SidecarResetResponse, error)
 }
 
 type daprBackend struct {
@@ -218,24 +216,24 @@ func (b *daprBackend) ListNodeTrapDecisions(ctx context.Context, runID, nodeAddr
 	return rc.ListDecisions(ctx, &run.ListDecisionsReq{NodeAddr: nodeAddr})
 }
 
-func (b *daprBackend) GetNodeState(ctx context.Context, runID, nodeAddr string) (*node.GetNodeStateResp, error) {
+func (b *daprBackend) GetNodeState(ctx context.Context, runID, nodeAddr string) (*run.GetNodeStateResp, error) {
 	c, err := b.client()
 	if err != nil {
 		return nil, err
 	}
-	stub, err := node.NewClientStubForNode(runID, nodeAddr, c)
+	stub, err := run.NewClientStubForNode(runID, nodeAddr, c)
 	if err != nil {
 		return nil, err
 	}
-	return stub.GetState(ctx, &node.GetNodeStateReq{})
+	return stub.GetState(ctx, &run.GetNodeStateReq{})
 }
 
-func (b *daprBackend) EnqueueInterjection(ctx context.Context, runID, nodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error) {
+func (b *daprBackend) EnqueueInterjection(ctx context.Context, runID, nodeAddr string, req *run.EnqueueInterjectionReq) (*run.EnqueueInterjectionResp, error) {
 	c, err := b.client()
 	if err != nil {
 		return nil, err
 	}
-	stub, err := node.NewClientStubForNode(runID, nodeAddr, c)
+	stub, err := run.NewClientStubForNode(runID, nodeAddr, c)
 	if err != nil {
 		return nil, err
 	}
@@ -246,36 +244,36 @@ func (b *daprBackend) EnqueueInterjection(ctx context.Context, runID, nodeAddr s
 	return resp, nil
 }
 
-func (b *daprBackend) SidecarAsk(ctx context.Context, workerAppID string, req daemon.SidecarAskRequest) (daemon.SidecarAskResponse, error) {
+func (b *daprBackend) SidecarAsk(ctx context.Context, workerAppID string, req runner.SidecarAskRequest) (runner.SidecarAskResponse, error) {
 	c, err := b.client()
 	if err != nil {
-		return daemon.SidecarAskResponse{}, err
+		return runner.SidecarAskResponse{}, err
 	}
-	return daemon.InvokeSidecarAsk(ctx, c, workerAppID, req)
+	return runner.InvokeSidecarAsk(ctx, c, workerAppID, req)
 }
 
-func (b *daprBackend) SidecarGet(ctx context.Context, workerAppID string, req daemon.SidecarGetRequest) (daemon.SidecarGetResponse, error) {
+func (b *daprBackend) SidecarGet(ctx context.Context, workerAppID string, req runner.SidecarGetRequest) (runner.SidecarGetResponse, error) {
 	c, err := b.client()
 	if err != nil {
-		return daemon.SidecarGetResponse{}, err
+		return runner.SidecarGetResponse{}, err
 	}
-	return daemon.InvokeSidecarGet(ctx, c, workerAppID, req)
+	return runner.InvokeSidecarGet(ctx, c, workerAppID, req)
 }
 
-func (b *daprBackend) SidecarReset(ctx context.Context, workerAppID string, req daemon.SidecarResetRequest) (daemon.SidecarResetResponse, error) {
+func (b *daprBackend) SidecarReset(ctx context.Context, workerAppID string, req runner.SidecarResetRequest) (runner.SidecarResetResponse, error) {
 	c, err := b.client()
 	if err != nil {
-		return daemon.SidecarResetResponse{}, err
+		return runner.SidecarResetResponse{}, err
 	}
-	return daemon.InvokeSidecarReset(ctx, c, workerAppID, req)
+	return runner.InvokeSidecarReset(ctx, c, workerAppID, req)
 }
 
-func (b *daprBackend) SubmitDecision(ctx context.Context, runID, nodeAddr string, req *node.SubmitDecisionReq) (*node.SubmitDecisionResp, error) {
+func (b *daprBackend) SubmitDecision(ctx context.Context, runID, nodeAddr string, req *run.SubmitDecisionReq) (*run.SubmitDecisionResp, error) {
 	c, err := b.client()
 	if err != nil {
 		return nil, err
 	}
-	stub, err := node.NewClientStubForNode(runID, nodeAddr, c)
+	stub, err := run.NewClientStubForNode(runID, nodeAddr, c)
 	if err != nil {
 		return nil, err
 	}
@@ -384,7 +382,7 @@ func translateNodeError(err error) error {
 		return nil
 	}
 	msg := err.Error()
-	for _, sentinel := range []error{node.ErrInvalidDecision, node.ErrInvalidState, node.ErrInvalidInput} {
+	for _, sentinel := range []error{run.ErrInvalidDecision, run.ErrInvalidState, run.ErrInvalidInput} {
 		if errors.Is(err, sentinel) {
 			return err
 		}
@@ -431,16 +429,16 @@ type RunDetailResponse struct {
 
 // AfterStepView is the REST projection of one host `after` chain step.
 type AfterStepView struct {
-	Index         int             `json:"index"`
-	Address       string          `json:"address,omitempty"`
-	Kind          string          `json:"kind,omitempty"`
-	Status        node.NodeStatus `json:"status"`
-	Output        any             `json:"output,omitempty"`
-	OutputMasked  bool            `json:"output_masked,omitempty"`
-	UpdatedURL    string          `json:"updated_url,omitempty"`
-	UpdatedBranch string          `json:"updated_branch,omitempty"`
-	UpdatedSHA    string          `json:"updated_sha,omitempty"`
-	ErrorMessage  string          `json:"error_message,omitempty"`
+	Index         int            `json:"index"`
+	Address       string         `json:"address,omitempty"`
+	Kind          string         `json:"kind,omitempty"`
+	Status        run.NodeStatus `json:"status"`
+	Output        any            `json:"output,omitempty"`
+	OutputMasked  bool           `json:"output_masked,omitempty"`
+	UpdatedURL    string         `json:"updated_url,omitempty"`
+	UpdatedBranch string         `json:"updated_branch,omitempty"`
+	UpdatedSHA    string         `json:"updated_sha,omitempty"`
+	ErrorMessage  string         `json:"error_message,omitempty"`
 }
 
 // NodeDetailResponse is the REST JSON representation of GET /api/v1/runs/{run_id}/nodes/{node_id}.
@@ -449,7 +447,7 @@ type NodeDetailResponse struct {
 	NodeAddr        string              `json:"node_addr"`
 	Summary         *run.NodeRunSummary `json:"summary,omitempty"`
 	CurrentEpoch    uint64              `json:"current_epoch"`
-	Status          node.NodeStatus     `json:"status"`
+	Status          run.NodeStatus      `json:"status"`
 	ManualPaused    bool                `json:"manual_paused"`
 	WorkerProcessID string              `json:"worker_process_id,omitempty"`
 	WorkerAppID     string              `json:"worker_app_id,omitempty"`
@@ -458,12 +456,12 @@ type NodeDetailResponse struct {
 	QCSession       *NodeSessionDetail  `json:"qc_session,omitempty"`
 	// WorkerConfig is the sanitized effective configuration projection (slice 113). Dispatched
 	// nodes project the actor's DispatchSpec; PENDING nodes fall back to the compiled plan.
-	WorkerConfig         *node.WorkerConfigSummary     `json:"worker_config,omitempty"`
+	WorkerConfig         *run.WorkerConfigSummary      `json:"worker_config,omitempty"`
 	ActivePhase          SessionPhase                  `json:"active_phase,omitempty"`
 	Checkpoints          []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
 	PendingInterjections []session.HumanInterjection   `json:"pending_interjections,omitempty"`
-	InterjectionLog      []node.InterjectionRecord     `json:"interjection_log,omitempty"`
-	DecisionCards        []node.DecisionCard           `json:"decision_cards,omitempty"`
+	InterjectionLog      []run.InterjectionRecord      `json:"interjection_log,omitempty"`
+	DecisionCards        []run.DecisionCard            `json:"decision_cards,omitempty"`
 	Artifacts            []artifact.PublishedArtifact  `json:"artifacts,omitempty"`
 	Outcome              *runner.NodeOutcome           `json:"outcome,omitempty"`
 	AfterSteps           []AfterStepView               `json:"after_steps,omitempty"`
@@ -1523,20 +1521,20 @@ func (s *Server) sessionRuntimeDigest(ctx context.Context, runID, nodeAddr strin
 }
 
 // pendingRunOwnedTrap reports the pending RunActor-owned trap gate of one host, if any.
-func (s *Server) pendingRunOwnedTrap(ctx context.Context, runID, nodeAddr string) (node.DecisionCard, bool) {
+func (s *Server) pendingRunOwnedTrap(ctx context.Context, runID, nodeAddr string) (run.DecisionCard, bool) {
 	for _, card := range s.runOwnedTrapCards(ctx, runID, nodeAddr) {
-		if card.Status != node.DecisionStatusPending {
+		if card.Status != run.DecisionStatusPending {
 			continue
 		}
-		if card.Kind != node.DecisionKindTrapHuman && card.Kind != node.DecisionKindTrapPRClosed {
+		if card.Kind != run.DecisionKindTrapHuman && card.Kind != run.DecisionKindTrapPRClosed {
 			continue
 		}
 		return card, true
 	}
-	return node.DecisionCard{}, false
+	return run.DecisionCard{}, false
 }
 
-func (s *Server) runOwnedTrapCards(ctx context.Context, runID, nodeAddr string) []node.DecisionCard {
+func (s *Server) runOwnedTrapCards(ctx context.Context, runID, nodeAddr string) []run.DecisionCard {
 	if proxy := s.nibProxy(); proxy.hasClient() {
 		rawCards, apiErr := proxy.nodeTrapCards(ctx, runID, nodeAddr)
 		if apiErr != nil {
@@ -1558,12 +1556,12 @@ func (s *Server) runOwnedTrapCards(ctx context.Context, runID, nodeAddr string) 
 }
 
 // mergeDecisionCards unions two card projections by CardID, keeping the first occurrence.
-func mergeDecisionCards(existing, extra []node.DecisionCard) []node.DecisionCard {
+func mergeDecisionCards(existing, extra []run.DecisionCard) []run.DecisionCard {
 	if len(extra) == 0 {
 		return existing
 	}
 	seen := make(map[string]struct{}, len(existing)+len(extra))
-	out := make([]node.DecisionCard, 0, len(existing)+len(extra))
+	out := make([]run.DecisionCard, 0, len(existing)+len(extra))
 	for _, card := range existing {
 		seen[card.CardID] = struct{}{}
 		out = append(out, card)
@@ -1641,7 +1639,7 @@ func (n *ndjsonShardWriter) finish() error {
 }
 
 func (s *Server) openNodeLogShard(ctx context.Context, runID, nodeAddr string, epoch uint64) (io.ReadCloser, error) {
-	rc, _, err := s.cfg.BlobStore.Get(ctx, daemon.NodeLogBlobKey(runID, nodeAddr, epoch), "")
+	rc, _, err := s.cfg.BlobStore.Get(ctx, run.NodeLogBlobKey(runID, nodeAddr, epoch), "")
 	if err != nil {
 		return nil, err
 	}
@@ -1902,7 +1900,7 @@ func (s *Server) nodeLogTailWindow(ctx context.Context, runID, nodeAddr string, 
 func (s *Server) hasNodeLogRecordsBefore(ctx context.Context, runID, nodeAddr string, newestEpoch uint64) bool {
 	for epoch := newestEpoch; epoch > 1; epoch-- {
 		older := epoch - 1
-		meta, statErr := s.cfg.BlobStore.Stat(ctx, daemon.NodeLogBlobKey(runID, nodeAddr, older))
+		meta, statErr := s.cfg.BlobStore.Stat(ctx, run.NodeLogBlobKey(runID, nodeAddr, older))
 		if statErr == nil {
 			if meta.SizeBytes > 0 {
 				return true
@@ -1966,9 +1964,9 @@ func decodeBoardMessageError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusNotFound, err.Error())
 	case matchesSentinel(err, msg, session.ErrInvalidInterjectionTarget):
 		writeJSONError(w, http.StatusBadRequest, err.Error())
-	case matchesSentinel(err, msg, node.ErrInvalidState),
-		matchesSentinel(err, msg, node.ErrInvalidDecision),
-		matchesSentinel(err, msg, node.ErrInvalidInput),
+	case matchesSentinel(err, msg, run.ErrInvalidState),
+		matchesSentinel(err, msg, run.ErrInvalidDecision),
+		matchesSentinel(err, msg, run.ErrInvalidInput),
 		matchesSentinel(err, msg, run.ErrRunConflict):
 		writeJSONError(w, http.StatusConflict, err.Error())
 	default:
@@ -2019,7 +2017,7 @@ func (s *Server) handleListBoardMessages(w http.ResponseWriter, r *http.Request)
 func (s *Server) handlePostBoardMessage(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "run_id")
 	nodeAddr := decodeNodeIDParam(r)
-	var req node.EnqueueInterjectionReq
+	var req run.EnqueueInterjectionReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
 		return
@@ -2062,7 +2060,7 @@ func (s *Server) handlePostBoardMessage(w http.ResponseWriter, r *http.Request) 
 	if card, ok := s.pendingRunOwnedTrap(r.Context(), runID, canonical); ok {
 		writeJSONError(w, http.StatusConflict, fmt.Sprintf(
 			"%s: node %s has a pending %s trap decision %s that must be answered before posting a board message",
-			node.ErrInvalidDecision.Error(), canonical, card.Kind, card.CardID))
+			run.ErrInvalidDecision.Error(), canonical, card.Kind, card.CardID))
 		return
 	}
 
@@ -2106,7 +2104,7 @@ const (
 // decisionCardView is the server-side read model shipped to the decision board. It embeds the frozen
 // 080a card and adds topology-derived triage fields the Actor state must never store.
 type decisionCardView struct {
-	node.DecisionCard
+	run.DecisionCard
 	Namespace     string   `json:"namespace,omitempty"`
 	Priority      string   `json:"priority"`
 	BlockingCount int      `json:"blocking_count"`
@@ -2156,14 +2154,14 @@ func buildDecisionTopology(st *run.GetRunStateResp) *decisionTopology {
 	return top
 }
 
-func isTrapDecisionKind(kind node.DecisionCardKind) bool {
-	return kind == node.DecisionKindTrapHuman || kind == node.DecisionKindTrapPRClosed
+func isTrapDecisionKind(kind run.DecisionCardKind) bool {
+	return kind == run.DecisionKindTrapHuman || kind == run.DecisionKindTrapPRClosed
 }
 
 // mergeUpstreamSettled reports whether an upstream node can no longer hold the merge host open.
-func mergeUpstreamSettled(status node.NodeStatus) bool {
+func mergeUpstreamSettled(status run.NodeStatus) bool {
 	switch status {
-	case node.StatusSucceeded, node.StatusFailed, node.StatusFallbackTriggered:
+	case run.StatusSucceeded, run.StatusFailed, run.StatusFallbackTriggered:
 		return true
 	default:
 		return false
@@ -2191,7 +2189,7 @@ func (t *decisionTopology) decideBlastRadius(start string) (int, []string, bool)
 			visited[next] = true
 			if sum, ok := t.byAddr[next]; ok {
 				placeholder := sum.Kind == "dynamic_worker" && t.expandedParent[next]
-				if !placeholder && sum.Status != node.StatusSucceeded {
+				if !placeholder && sum.Status != run.StatusSucceeded {
 					count++
 					blocking = append(blocking, next)
 				}
@@ -2238,7 +2236,7 @@ func (t *decisionTopology) soleBlockerOfMerge(start string, visited map[string]b
 	return false
 }
 
-func (t *decisionTopology) priorityFor(card node.DecisionCard, blocking int, soleBlocker bool) string {
+func (t *decisionTopology) priorityFor(card run.DecisionCard, blocking int, soleBlocker bool) string {
 	if isTrapDecisionKind(card.Kind) || soleBlocker || blocking >= 3 {
 		return decisionPriorityP0
 	}
@@ -2249,7 +2247,7 @@ func (t *decisionTopology) priorityFor(card node.DecisionCard, blocking int, sol
 	return decisionPriorityP2
 }
 
-func (t *decisionTopology) view(card node.DecisionCard, st *run.GetRunStateResp, excludeWidgets bool) decisionCardView {
+func (t *decisionTopology) view(card run.DecisionCard, st *run.GetRunStateResp, excludeWidgets bool) decisionCardView {
 	if card.Category == "" && isTrapDecisionKind(card.Kind) {
 		card.Category = session.DecisionCategoryReleaseGate
 	}
@@ -2289,7 +2287,7 @@ func decisionPriorityRank(priority string) int {
 }
 
 func decisionCardMatchesFilters(view decisionCardView, namespace string, category session.DecisionCategory, tag, priority, status string) bool {
-	if status != "" && view.Status != node.DecisionCardStatus(status) {
+	if status != "" && view.Status != run.DecisionCardStatus(status) {
 		return false
 	}
 	if namespace != "" && view.Namespace != namespace {
@@ -2327,7 +2325,7 @@ func queryAlias(q url.Values, primary, alias string) string {
 // and the MCP read-only tools.
 type decisionQuery struct {
 	RunID          string
-	Status         node.DecisionCardStatus
+	Status         run.DecisionCardStatus
 	Namespace      string
 	Category       session.DecisionCategory
 	Tag            string
@@ -2340,7 +2338,7 @@ func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
 	countOnly := strings.EqualFold(strings.TrimSpace(q.Get("count_only")), "true")
 	query := decisionQuery{
 		RunID:          queryAlias(q, "run_id", "run"),
-		Status:         node.DecisionCardStatus(strings.ToUpper(strings.TrimSpace(q.Get("status")))),
+		Status:         run.DecisionCardStatus(strings.ToUpper(strings.TrimSpace(q.Get("status")))),
 		Namespace:      strings.TrimSpace(q.Get("namespace")),
 		Category:       session.DecisionCategory(strings.TrimSpace(q.Get("category"))),
 		Tag:            strings.TrimSpace(q.Get("tag")),
@@ -2450,7 +2448,7 @@ func (s *Server) decisionRunIDs(ctx context.Context, query decisionQuery) ([]str
 	if listResp == nil {
 		return runIDs, nil
 	}
-	pruneInactive := query.Status == node.DecisionStatusPending
+	pruneInactive := query.Status == run.DecisionStatusPending
 	for _, rs := range listResp.Runs {
 		if rs.Status == run.RunStatusDeleted {
 			continue
@@ -2521,7 +2519,7 @@ func (s *Server) decisionsForRun(ctx context.Context, rid string, query decision
 // degraded rather than hiding cards; an absent run behaves like a deleted one.
 func decisionRunVisibleForNib(
 	st *run.GetRunStateResp,
-	status node.DecisionCardStatus,
+	status run.DecisionCardStatus,
 	stateErr error,
 ) bool {
 	if stateErr != nil {
@@ -2533,7 +2531,7 @@ func decisionRunVisibleForNib(
 	if st.Status == run.RunStatusDeleted {
 		return false
 	}
-	if status == node.DecisionStatusPending && !runStatusCanOwnPendingDecision(st.Status) {
+	if status == run.DecisionStatusPending && !runStatusCanOwnPendingDecision(st.Status) {
 		return false
 	}
 	return true
@@ -2542,9 +2540,9 @@ func decisionRunVisibleForNib(
 func (s *Server) decisionCardsForRun(
 	ctx context.Context,
 	runID string,
-	status node.DecisionCardStatus,
+	status run.DecisionCardStatus,
 	runScoped bool,
-) ([]node.DecisionCard, []nibclient.Decision, bool, error) {
+) ([]run.DecisionCard, []nibclient.Decision, bool, error) {
 	nibCards, viaNib, apiErr := s.nibProxy().decisionCards(ctx, runID, status)
 	if apiErr != nil {
 		return nil, nil, viaNib, wrapNibProxyError(apiErr)
@@ -2587,11 +2585,11 @@ func sortDecisionViews(views []decisionCardView) {
 func (s *Server) handleRespondDecision(w http.ResponseWriter, r *http.Request) {
 	cardID := chi.URLParam(r, "id")
 	var body struct {
-		RunID          string                         `json:"run_id,omitempty"`
-		NodeAddr       string                         `json:"node_addr,omitempty"`
-		SelectedOption string                         `json:"selected_option,omitempty"`
-		AnswerText     string                         `json:"answer_text,omitempty"`
-		Answers        map[string]node.DecisionAnswer `json:"answers,omitempty"`
+		RunID          string                        `json:"run_id,omitempty"`
+		NodeAddr       string                        `json:"node_addr,omitempty"`
+		SelectedOption string                        `json:"selected_option,omitempty"`
+		AnswerText     string                        `json:"answer_text,omitempty"`
+		Answers        map[string]run.DecisionAnswer `json:"answers,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
@@ -2652,7 +2650,7 @@ func writeDecisionResponseError(w http.ResponseWriter, err error) {
 		return
 	}
 	switch {
-	case errors.Is(err, node.ErrInvalidDecision):
+	case errors.Is(err, run.ErrInvalidDecision):
 		switch {
 		case invalidDecisionIsNotFound(err):
 			writeJSONError(w, http.StatusNotFound, err.Error())
@@ -2690,7 +2688,7 @@ type RespondDecisionRequest struct {
 	CardID         string
 	SelectedOption string
 	AnswerText     string
-	Answers        map[string]node.DecisionAnswer
+	Answers        map[string]run.DecisionAnswer
 	// Source is the trusted caller provenance forwarded to the owning Actor.
 	Source session.CallerSource
 }
@@ -2711,7 +2709,7 @@ func (s *Server) RespondDecision(ctx context.Context, req RespondDecisionRequest
 	nodeAddr := strings.TrimSpace(req.NodeAddr)
 	cardID := strings.TrimSpace(req.CardID)
 	if runID == "" || nodeAddr == "" || cardID == "" {
-		return nil, fmt.Errorf("%w: run_id, node_addr and card_id are required", node.ErrInvalidDecision)
+		return nil, fmt.Errorf("%w: run_id, node_addr and card_id are required", run.ErrInvalidDecision)
 	}
 
 	if resolution, handled, err := s.answerNibDecision(ctx, req); handled {
@@ -2735,7 +2733,7 @@ func (s *Server) RespondDecision(ctx context.Context, req RespondDecisionRequest
 	if st, err := s.cfg.Backend.GetRunState(ctx, runID); err == nil && st != nil {
 		runPaused = st.ManualPaused || st.Status == run.RunStatusPaused || st.Status == run.RunStatusPausing
 	}
-	resp, err := s.cfg.Backend.SubmitDecision(ctx, runID, nodeAddr, &node.SubmitDecisionReq{
+	resp, err := s.cfg.Backend.SubmitDecision(ctx, runID, nodeAddr, &run.SubmitDecisionReq{
 		CardID:         cardID,
 		SelectedOption: req.SelectedOption,
 		AnswerText:     req.AnswerText,
@@ -2824,9 +2822,9 @@ func (s *Server) answerNibDecision(ctx context.Context, req RespondDecisionReque
 
 func validateNibDecisionPreconditions(decision nibclient.Decision, st *run.GetRunStateResp) error {
 	status := strings.ToUpper(strings.TrimSpace(decision.Status))
-	if status != "" && status != string(node.DecisionStatusPending) {
+	if status != "" && status != string(run.DecisionStatusPending) {
 		return fmt.Errorf("%w: decision card %q has status %s, expected PENDING",
-			node.ErrInvalidDecision, decision.ID, status)
+			run.ErrInvalidDecision, decision.ID, status)
 	}
 	if st != nil && strings.TrimSpace(decision.TaskID) == "" &&
 		(st.Status == run.RunStatusDeleting || st.Status == run.RunStatusDeleted) {
@@ -2887,7 +2885,7 @@ func buildNibDecisionResolution(
 	ctx context.Context,
 	proxy *nibProxy,
 	resolved nibclient.Decision,
-	answered node.DecisionCard,
+	answered run.DecisionCard,
 	req RespondDecisionRequest,
 	st *run.GetRunStateResp,
 	accepted bool,
@@ -2895,7 +2893,7 @@ func buildNibDecisionResolution(
 	if strings.TrimSpace(resolved.TaskID) == "" {
 		return buildNibTrapDecisionResolution(resolved, answered, req, st, accepted)
 	}
-	status := node.StatusWaitingHuman
+	status := run.StatusWaitingHuman
 	if taskResp, apiErr := proxy.getTask(ctx, resolved.TaskID, resolved.Generation); apiErr == nil &&
 		taskResp != nil && taskResp.Found {
 		if mapped, ok := nibTaskStatusToNodeStatus(taskResp.Status); ok {
@@ -2912,7 +2910,7 @@ func buildNibDecisionResolution(
 		RunID:    answered.RunID,
 		NodeAddr: answered.NodeAddr,
 		Target:   DecisionTargetNode,
-		Payload: &node.SubmitDecisionResp{
+		Payload: &run.SubmitDecisionResp{
 			Accepted:    accepted,
 			Card:        &answered,
 			Epoch:       epoch,
@@ -2924,7 +2922,7 @@ func buildNibDecisionResolution(
 
 func buildNibTrapDecisionResolution(
 	resolved nibclient.Decision,
-	answered node.DecisionCard,
+	answered run.DecisionCard,
 	req RespondDecisionRequest,
 	st *run.GetRunStateResp,
 	accepted bool,
@@ -2937,7 +2935,7 @@ func buildNibTrapDecisionResolution(
 	if answerText == "" {
 		answerText = strings.TrimSpace(req.AnswerText)
 	}
-	trapAnswer := &node.TrapAnswer{
+	trapAnswer := &run.TrapAnswer{
 		CardID:         answered.CardID,
 		TrapType:       answered.TrapType,
 		TrapName:       answered.TrapName,
@@ -2969,14 +2967,14 @@ func buildNibTrapDecisionResolution(
 }
 
 type nibCardMetadataCache struct {
-	nodeCards map[string][]node.DecisionCard
-	trapCards map[string][]node.DecisionCard
+	nodeCards map[string][]run.DecisionCard
+	trapCards map[string][]run.DecisionCard
 }
 
 func newNibCardMetadataCache() *nibCardMetadataCache {
 	return &nibCardMetadataCache{
-		nodeCards: make(map[string][]node.DecisionCard),
-		trapCards: make(map[string][]node.DecisionCard),
+		nodeCards: make(map[string][]run.DecisionCard),
+		trapCards: make(map[string][]run.DecisionCard),
 	}
 }
 
@@ -2988,8 +2986,8 @@ func (s *Server) enrichNibDecisionCardsFromRaw(
 	runID string,
 	decisions []nibclient.Decision,
 	st *run.GetRunStateResp,
-) []node.DecisionCard {
-	out := make([]node.DecisionCard, len(decisions))
+) []run.DecisionCard {
+	out := make([]run.DecisionCard, len(decisions))
 	if len(decisions) == 0 {
 		return out
 	}
@@ -3006,7 +3004,7 @@ func (s *Server) enrichNibDecisionCardFromRaw(
 	decision nibclient.Decision,
 	st *run.GetRunStateResp,
 	cache *nibCardMetadataCache,
-) node.DecisionCard {
+) run.DecisionCard {
 	card, _ := s.enrichNibDecisionCardFromRawStrict(ctx, runID, decision, st, cache)
 	return card
 }
@@ -3017,7 +3015,7 @@ func (s *Server) enrichNibDecisionCardFromRawStrict(
 	decision nibclient.Decision,
 	st *run.GetRunStateResp,
 	cache *nibCardMetadataCache,
-) (node.DecisionCard, error) {
+) (run.DecisionCard, error) {
 	card := decisionCardFromNib(decision)
 	runID = strings.TrimSpace(runID)
 	if runID == "" {
@@ -3040,11 +3038,11 @@ func (s *Server) enrichNibDecisionCardFromRawStrict(
 func (s *Server) enrichNibDecisionCardCached(
 	ctx context.Context,
 	runID string,
-	card node.DecisionCard,
+	card run.DecisionCard,
 	st *run.GetRunStateResp,
 	cache *nibCardMetadataCache,
 	allowRunTrapMetadata bool,
-) (node.DecisionCard, error) {
+) (run.DecisionCard, error) {
 	if st != nil {
 		if meta, ok := matchDecisionCard(st.TrapDecisions, card.CardID); ok {
 			return mergeDecisionCardMetadata(card, meta), nil
@@ -3158,7 +3156,7 @@ func (s *Server) locateDecisionOwner(ctx context.Context, cardID string) (runID,
 		}
 		for _, c := range decResp.Decisions {
 			if c.CardID == cardID {
-				if c.Status == node.DecisionStatusPending {
+				if c.Status == run.DecisionStatusPending {
 					return c.RunID, c.NodeAddr, true, nil
 				}
 				fallbackRun = c.RunID
@@ -3321,13 +3319,13 @@ func (s *Server) lookupListedDecision(
 	return &view, true, nil
 }
 
-func matchDecisionCard(cards []node.DecisionCard, cardID string) (node.DecisionCard, bool) {
+func matchDecisionCard(cards []run.DecisionCard, cardID string) (run.DecisionCard, bool) {
 	for _, card := range cards {
 		if card.CardID == cardID {
 			return card, true
 		}
 	}
-	return node.DecisionCard{}, false
+	return run.DecisionCard{}, false
 }
 
 func (s *Server) handleGetDecision(w http.ResponseWriter, r *http.Request) {

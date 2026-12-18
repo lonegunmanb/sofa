@@ -11,9 +11,8 @@ import (
 
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/git/substrate"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
+
+	gitcore "github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 )
@@ -111,7 +110,7 @@ type AfterStepTaskRequest struct {
 	HostNodeAddr string
 	Epoch        uint64
 	StepIndex    int
-	Req          daemon.ExecuteActionRequest
+	Req          ExecuteActionRequest
 	Tolerations  []string
 }
 
@@ -123,7 +122,7 @@ type TrapPollTaskRequest struct {
 	StepIndex    int
 	Token        time.Time
 	Reason       string
-	Req          daemon.PollTrapRequest
+	Req          PollTrapRequest
 	Tolerations  []string
 }
 
@@ -175,7 +174,7 @@ func (i *LocalRunCallbackInvoker) InvokeOnTrapPollResult(ctx context.Context, _ 
 
 // TaskDispatcherOptions configures DefaultTaskDispatcher.
 type TaskDispatcherOptions struct {
-	GitAdapter       nibexecutor.GitAdapter
+	GitAdapter       gitcore.GitAdapter
 	ConfigManager    ConfigManager
 	ActionDispatcher WorkerActionDispatcher
 	ProcessLister    ProcessLister
@@ -373,8 +372,8 @@ func (d *DefaultTaskDispatcher) runGitOp(ctx context.Context, req GitTaskRequest
 
 // resolveGitAuth decrypts the configured credential keys in this goroutine only. The plaintext
 // lives on the stack for the duration of one Git call and is never handed back to the actor.
-func (d *DefaultTaskDispatcher) resolveGitAuth(ctx context.Context, req GitTaskRequest) (nibexecutor.AuthConfig, error) {
-	auth := nibexecutor.AuthConfig{TokenRef: req.TokenRef, SSHKeyRef: req.SSHKeyRef}
+func (d *DefaultTaskDispatcher) resolveGitAuth(ctx context.Context, req GitTaskRequest) (gitcore.AuthConfig, error) {
+	auth := gitcore.AuthConfig{TokenRef: req.TokenRef, SSHKeyRef: req.SSHKeyRef}
 	keys := req.authKeys()
 	if len(keys) == 0 || d.opts.ConfigManager == nil {
 		return auth, nil
@@ -388,9 +387,9 @@ func (d *DefaultTaskDispatcher) resolveGitAuth(ctx context.Context, req GitTaskR
 		Keys:         keys,
 	})
 	if err != nil {
-		return nibexecutor.AuthConfig{}, err
+		return gitcore.AuthConfig{}, err
 	}
-	out := nibexecutor.AuthConfig{}
+	out := gitcore.AuthConfig{}
 	if req.TokenRef != nil {
 		if v, ok := resp.Values[*req.TokenRef]; ok {
 			out.TokenRef = &v
@@ -407,7 +406,7 @@ func (d *DefaultTaskDispatcher) resolveGitAuth(ctx context.Context, req GitTaskR
 // dispatchCallOutcome is the result of one StartOrResume call of a dispatch batch. It stays local to
 // the pass: a failure is folded into the node record, never propagated as a batch error.
 type dispatchCallOutcome struct {
-	resp *node.StartOrResumeResp
+	resp *StartOrResumeResp
 	err  error
 	// taskID is the deterministic nib TaskID produced by a nib-backed dispatch.
 	taskID string
@@ -582,7 +581,7 @@ func (a *RunActor) handleGitTaskError(ctx context.Context, st persistedRunState,
 		a.wakeReconcileAsync(ctx, "work_promotion_retry")
 		return &GitTaskResultResp{Accepted: true, RunStatus: runStatus, NodeStatus: nodeStatus}, nil
 	}
-	rec.Status = node.StatusFailed
+	rec.Status = StatusFailed
 	rec.ErrorMessage = req.ErrorMessage
 	st.Status = RunStatusFailed
 	st.ErrorMessage = fmt.Sprintf("node %s: %s", rec.CanonicalAddress, req.ErrorMessage)
@@ -698,38 +697,38 @@ func pollTrapOnce(
 	ctx context.Context,
 	actionDispatcher WorkerActionDispatcher,
 	processLister ProcessLister,
-	req daemon.PollTrapRequest,
+	req PollTrapRequest,
 	tolerations []string,
-) (daemon.PollTrapRequest, daemon.PollTrapResponse, error) {
+) (PollTrapRequest, PollTrapResponse, error) {
 	if actionDispatcher == nil {
-		return req, daemon.PollTrapResponse{}, fmt.Errorf("trap poll dispatch is not configured")
+		return req, PollTrapResponse{}, fmt.Errorf("trap poll dispatch is not configured")
 	}
 	if processLister == nil {
-		return req, daemon.PollTrapResponse{}, fmt.Errorf("trap poll dispatch is not configured")
+		return req, PollTrapResponse{}, fmt.Errorf("trap poll dispatch is not configured")
 	}
 	listCtx, cancelList := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultStepRPCTimeout)
 	procs, listErr := processLister.ListProcesses(listCtx, &registry.ListProcessesReq{})
 	cancelList()
 	if listErr != nil {
-		return req, daemon.PollTrapResponse{}, fmt.Errorf("list worker processes: %w", listErr)
+		return req, PollTrapResponse{}, fmt.Errorf("list worker processes: %w", listErr)
 	}
 	requireHostSandbox := strings.TrimSpace(req.Sandbox.Runtime) == "host"
 	proc, ok := selectHealthyWorker(procs.Processes, tolerations, requireHostSandbox)
 	if !ok {
-		return req, daemon.PollTrapResponse{}, fmt.Errorf("no healthy worker available for trap poll")
+		return req, PollTrapResponse{}, fmt.Errorf("no healthy worker available for trap poll")
 	}
 	req.ProcessID = strings.TrimSpace(proc.ProcessID)
 	appID := proc.AppID
 	// The daemon only serves the process that owns the polling container, so the request must name
 	// the selected worker; an unstamped request is rejected by the ownership check.
 	if strings.TrimSpace(req.ProcessID) == "" {
-		return req, daemon.PollTrapResponse{}, fmt.Errorf("selected worker carries no process id")
+		return req, PollTrapResponse{}, fmt.Errorf("selected worker carries no process id")
 	}
 	stepCtx, cancelStep := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultStepRPCTimeout)
 	resp, pollErr := actionDispatcher.PollTrap(stepCtx, appID, req)
 	cancelStep()
 	if pollErr != nil {
-		return req, daemon.PollTrapResponse{}, pollErr
+		return req, PollTrapResponse{}, pollErr
 	}
 	return req, resp, nil
 }
@@ -738,7 +737,7 @@ func pollTrapOnce(
 // moving a node backwards. A reply for an older epoch is ignored, and at the same epoch only a node
 // that has not started yet may take the reported status: a node that raced ahead to
 // RUNNING/SUCCEEDED through OnNodeEvent must never regress to QUEUED_SLOT.
-func applyDispatchStatusLocked(rec *nodeStateRecord, resp *node.StartOrResumeResp) {
+func applyDispatchStatusLocked(rec *nodeStateRecord, resp *StartOrResumeResp) {
 	if rec == nil || resp == nil {
 		return
 	}
@@ -747,7 +746,7 @@ func applyDispatchStatusLocked(rec *nodeStateRecord, resp *node.StartOrResumeRes
 		return
 	case resp.Epoch > rec.CurrentEpoch:
 		rec.CurrentEpoch = resp.Epoch
-	case rec.Status != node.StatusPending && rec.Status != node.StatusQueuedSlot:
+	case rec.Status != StatusPending && rec.Status != StatusQueuedSlot:
 		return
 	}
 	if resp.Status != "" {

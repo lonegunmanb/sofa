@@ -11,8 +11,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	runner "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
+	"github.com/lonegunmanb/sofa/internal/actor/run"
+	runner "github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
@@ -263,20 +263,20 @@ func (p *nibProxy) invalidateTask(taskID string) {
 
 // nibTaskStatusToNodeStatus projects nib's closed task lifecycle onto the legacy node status
 // enum so REST run and node reads stay JSON-compatible during the Stage 13 cutover.
-func nibTaskStatusToNodeStatus(status model.TaskStatus) (node.NodeStatus, bool) {
+func nibTaskStatusToNodeStatus(status model.TaskStatus) (run.NodeStatus, bool) {
 	switch status {
 	case model.TaskStatusQueued, model.TaskStatusClaiming, model.TaskStatusLaunching:
-		return node.StatusQueuedSlot, true
+		return run.StatusQueuedSlot, true
 	case model.TaskStatusRunning, model.TaskStatusPausing:
-		return node.StatusRunning, true
+		return run.StatusRunning, true
 	case model.TaskStatusWaitingHuman, model.TaskStatusDecisionAnswered:
-		return node.StatusWaitingHuman, true
+		return run.StatusWaitingHuman, true
 	case model.TaskStatusPaused:
-		return node.StatusPaused, true
+		return run.StatusPaused, true
 	case model.TaskStatusSucceeded:
-		return node.StatusSucceeded, true
+		return run.StatusSucceeded, true
 	case model.TaskStatusFailed, model.TaskStatusCanceled:
-		return node.StatusFailed, true
+		return run.StatusFailed, true
 	default:
 		return "", false
 	}
@@ -324,7 +324,7 @@ func nibDecisionOwnedBySofa(decision nibclient.Decision) bool {
 // RunActor trap path: top-level answers obey the shared byte quota, simple cards require a
 // selection or text, and trap/arbitration cards enforce their declared choices and required
 // feedback before a write can consume a pending decision.
-func validateNibDecisionResponse(card node.DecisionCard, req RespondDecisionRequest) error {
+func validateNibDecisionResponse(card run.DecisionCard, req RespondDecisionRequest) error {
 	answer := strings.TrimSpace(req.AnswerText)
 	if len(answer) > session.MaxDecisionAnswerTextBytes {
 		return fmt.Errorf("answer_text exceeds %d bytes", session.MaxDecisionAnswerTextBytes)
@@ -337,18 +337,18 @@ func validateNibDecisionResponse(card node.DecisionCard, req RespondDecisionRequ
 		return errors.New("selected_option or answer_text is required")
 	}
 	switch card.Kind {
-	case node.DecisionKindTrapHuman:
+	case run.DecisionKindTrapHuman:
 		return validateNibTrapHumanAnswer(card, selected, answer)
-	case node.DecisionKindTrapPRClosed:
+	case run.DecisionKindTrapPRClosed:
 		return validateNibTrapPRClosedAnswer(selected)
-	case node.DecisionKindArbitration:
+	case run.DecisionKindArbitration:
 		return validateNibArbitrationAnswer(card, selected, answer)
 	default:
 		return nil
 	}
 }
 
-func validateNibTrapHumanAnswer(card node.DecisionCard, selected, answer string) error {
+func validateNibTrapHumanAnswer(card run.DecisionCard, selected, answer string) error {
 	if len(card.TrapOptions) > 0 {
 		option, ok := lookupNibTrapOption(card.TrapOptions, selected)
 		if !ok {
@@ -365,13 +365,13 @@ func validateNibTrapHumanAnswer(card node.DecisionCard, selected, answer string)
 	return nil
 }
 
-func lookupNibTrapOption(options []node.TrapOption, id string) (node.TrapOption, bool) {
+func lookupNibTrapOption(options []run.TrapOption, id string) (run.TrapOption, bool) {
 	for _, option := range options {
 		if option.ID == id {
 			return option, true
 		}
 	}
-	return node.TrapOption{}, false
+	return run.TrapOption{}, false
 }
 
 func validateNibTrapPRClosedAnswer(selected string) error {
@@ -383,7 +383,7 @@ func validateNibTrapPRClosedAnswer(selected string) error {
 	}
 }
 
-func validateNibArbitrationAnswer(card node.DecisionCard, selected, answer string) error {
+func validateNibArbitrationAnswer(card run.DecisionCard, selected, answer string) error {
 	allowed := card.Options
 	if len(allowed) == 0 {
 		allowed = []string{"approve_e2", "adopt_expert1", "adopt_expert2", "clarify_and_rework", "fail"}
@@ -425,7 +425,7 @@ func validateNibArbitrationAnswer(card node.DecisionCard, selected, answer strin
 
 func validateNibStructuredAnswers(
 	questions []session.DecisionQuestion,
-	answers map[string]node.DecisionAnswer,
+	answers map[string]run.DecisionAnswer,
 ) error {
 	byID := make(map[string]session.DecisionQuestion, len(questions))
 	required := make([]string, 0, len(questions))
@@ -504,7 +504,7 @@ func (p *nibProxy) submitDecisionAnswer(
 	})
 }
 
-func (p *nibProxy) decisionRunIDs(ctx context.Context, status node.DecisionCardStatus) ([]string, *apiError) {
+func (p *nibProxy) decisionRunIDs(ctx context.Context, status run.DecisionCardStatus) ([]string, *apiError) {
 	if !p.hasClient() {
 		return nil, nil
 	}
@@ -575,7 +575,7 @@ func nibProxyAPIError(err error) *apiError {
 func (p *nibProxy) decisionCards(
 	ctx context.Context,
 	runID string,
-	status node.DecisionCardStatus,
+	status run.DecisionCardStatus,
 ) ([]nibclient.Decision, bool, *apiError) {
 	if !p.hasClient() {
 		return nil, false, nil
@@ -600,7 +600,7 @@ func (p *nibProxy) decisionCards(
 func (p *nibProxy) nodeDecisionCards(
 	ctx context.Context,
 	runID, nodeAddr string,
-	status node.DecisionCardStatus,
+	status run.DecisionCardStatus,
 ) ([]nibclient.Decision, bool, *apiError) {
 	if !p.hasClient() {
 		return nil, false, nil
@@ -622,7 +622,7 @@ func (p *nibProxy) nodeDecisionCards(
 	return append([]nibclient.Decision(nil), resp.Decisions...), true, nil
 }
 
-// nodeTrapCards returns the taskless nib decisions owned by a run for one node. These are the
+// nodeTrapCards returns the taskless nib decisions owned by a run for one run. These are the
 // RunActor-owned trap gates; task-linked decisions remain NodeActor request cards.
 func (p *nibProxy) nodeTrapCards(
 	ctx context.Context,
@@ -695,14 +695,14 @@ func findDecisionInList(resp *nibclient.ListDecisionsResponse, cardID string) (*
 }
 
 type nibDecisionAnswer struct {
-	SelectedOption string                         `json:"selected_option,omitempty"`
-	AnswerText     string                         `json:"answer_text,omitempty"`
-	Outcome        string                         `json:"outcome,omitempty"`
-	Feedback       string                         `json:"feedback,omitempty"`
-	Answers        map[string]node.DecisionAnswer `json:"answers,omitempty"`
+	SelectedOption string                        `json:"selected_option,omitempty"`
+	AnswerText     string                        `json:"answer_text,omitempty"`
+	Outcome        string                        `json:"outcome,omitempty"`
+	Feedback       string                        `json:"feedback,omitempty"`
+	Answers        map[string]run.DecisionAnswer `json:"answers,omitempty"`
 }
 
-func encodeNibDecisionAnswer(selected, text string, answers map[string]node.DecisionAnswer) (json.RawMessage, error) {
+func encodeNibDecisionAnswer(selected, text string, answers map[string]run.DecisionAnswer) (json.RawMessage, error) {
 	payload := nibDecisionAnswer{
 		SelectedOption: selected,
 		AnswerText:     text,
@@ -717,12 +717,12 @@ func encodeNibDecisionAnswer(selected, text string, answers map[string]node.Deci
 	return raw, nil
 }
 
-func decisionCardFromNib(decision nibclient.Decision) node.DecisionCard {
-	status := node.DecisionCardStatus(strings.ToUpper(strings.TrimSpace(decision.Status)))
+func decisionCardFromNib(decision nibclient.Decision) run.DecisionCard {
+	status := run.DecisionCardStatus(strings.ToUpper(strings.TrimSpace(decision.Status)))
 	if status == "" {
-		status = node.DecisionStatusPending
+		status = run.DecisionStatusPending
 	}
-	card := node.DecisionCard{
+	card := run.DecisionCard{
 		CardID:    decision.ID,
 		RunID:     decision.OwnerRef.ID,
 		NodeAddr:  decision.OwnerRef.SubID,
@@ -746,18 +746,18 @@ func decisionCardFromNib(decision nibclient.Decision) node.DecisionCard {
 	return card
 }
 
-func decisionKindFromNib(decision nibclient.Decision) node.DecisionCardKind {
+func decisionKindFromNib(decision nibclient.Decision) run.DecisionCardKind {
 	correlation := strings.ToLower(strings.TrimSpace(decision.OwnerRef.CorrelationID))
 	switch {
 	case strings.HasPrefix(correlation, "trap-pr-closed"):
-		return node.DecisionKindTrapPRClosed
+		return run.DecisionKindTrapPRClosed
 	case strings.HasPrefix(correlation, "trap-human"):
-		return node.DecisionKindTrapHuman
+		return run.DecisionKindTrapHuman
 	case strings.TrimSpace(decision.TaskID) == "" &&
 		decision.OwnerRef.Namespace == "sofa" && decision.OwnerRef.Kind == "sofa.node":
-		return node.DecisionKindTrapHuman
+		return run.DecisionKindTrapHuman
 	default:
-		return node.DecisionKindRequestDecision
+		return run.DecisionKindRequestDecision
 	}
 }
 
@@ -776,7 +776,7 @@ func nibDecisionEpoch(correlationID string) uint64 {
 	return epoch
 }
 
-func decodeNibDecisionAnswer(raw json.RawMessage) (selected, feedback string, answers map[string]node.DecisionAnswer) {
+func decodeNibDecisionAnswer(raw json.RawMessage) (selected, feedback string, answers map[string]run.DecisionAnswer) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
 		return "", "", nil
@@ -786,9 +786,9 @@ func decodeNibDecisionAnswer(raw json.RawMessage) (selected, feedback string, an
 		selected = nitFirstNonEmpty(payload.SelectedOption, payload.Outcome)
 		feedback = nitFirstNonEmpty(payload.AnswerText, payload.Feedback)
 		if len(payload.Answers) > 0 {
-			answers = make(map[string]node.DecisionAnswer, len(payload.Answers))
+			answers = make(map[string]run.DecisionAnswer, len(payload.Answers))
 			for id, answer := range payload.Answers {
-				answers[id] = node.DecisionAnswer{
+				answers[id] = run.DecisionAnswer{
 					SelectedOptions: append([]string(nil), answer.SelectedOptions...),
 					Text:            answer.Text,
 				}
@@ -831,7 +831,7 @@ func nitFirstNonEmpty(values ...string) string {
 	return ""
 }
 
-func mergeDecisionCardMetadata(card, meta node.DecisionCard) node.DecisionCard {
+func mergeDecisionCardMetadata(card, meta run.DecisionCard) run.DecisionCard {
 	if meta.CardID == "" || meta.CardID != card.CardID {
 		return card
 	}
@@ -839,7 +839,7 @@ func mergeDecisionCardMetadata(card, meta node.DecisionCard) node.DecisionCard {
 	return mergeDecisionCardPresentation(card, meta)
 }
 
-func mergeDecisionCardContext(card, meta node.DecisionCard) node.DecisionCard {
+func mergeDecisionCardContext(card, meta run.DecisionCard) run.DecisionCard {
 	if card.RunID == "" {
 		card.RunID = meta.RunID
 	}
@@ -885,7 +885,7 @@ func mergeDecisionCardContext(card, meta node.DecisionCard) node.DecisionCard {
 	return card
 }
 
-func mergeDecisionCardPresentation(card, meta node.DecisionCard) node.DecisionCard {
+func mergeDecisionCardPresentation(card, meta run.DecisionCard) run.DecisionCard {
 	if card.Category == "" {
 		card.Category = meta.Category
 	}

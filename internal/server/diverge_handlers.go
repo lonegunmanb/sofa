@@ -22,8 +22,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/applyeval"
 	"github.com/lonegunmanb/sofa/internal/diverge"
 	git "github.com/lonegunmanb/sofa/internal/git"
-	actornode "github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/artifact"
@@ -248,7 +246,7 @@ func scopeEvalContext(scope *plan.Plan, parents []*plan.Plan) (*hcl.EvalContext,
 // final committed SHA wins, otherwise the latest checkpoint is used. A SHA still equal to the
 // untouched base with no checkpoint behind it is not a work head: restarting from it would silently
 // discard the operator's intent to keep the node's actual work.
-func divergeWorkHead(summary *run.NodeRunSummary, nodeState *actornode.GetNodeStateResp) (string, bool) {
+func divergeWorkHead(summary *run.NodeRunSummary, nodeState *run.GetNodeStateResp) (string, bool) {
 	if summary == nil {
 		return "", false
 	}
@@ -366,7 +364,7 @@ func (s *Server) projectNodeHCLFromPlan(ctx context.Context, runID, nodeAddr str
 		failure.diagnostics = exported.Diagnostics
 		return nil, failure
 	}
-	var nodeState *actornode.GetNodeStateResp
+	var nodeState *run.GetNodeStateResp
 	if ns, nsErr := s.cfg.Backend.GetNodeState(ctx, runID, canon); nsErr == nil {
 		nodeState = ns
 	}
@@ -635,7 +633,7 @@ func (s *Server) resolveDivergeBase(ctx context.Context, in DivergeInput, target
 	if modeErr != nil {
 		return nil, &apiError{Status: http.StatusUnprocessableEntity, Payload: errorPayload(modeErr.Error())}
 	}
-	var targetNodeState *actornode.GetNodeStateResp
+	var targetNodeState *run.GetNodeStateResp
 	if ns, nsErr := s.cfg.Backend.GetNodeState(ctx, strings.TrimSpace(in.RunID), target.targetAddr); nsErr == nil {
 		targetNodeState = ns
 	}
@@ -916,7 +914,7 @@ func unfinishedUpstreamNodes(state *run.GetRunStateResp, upstream []string) []st
 	unfinished := make([]string, 0, len(upstream))
 	for _, addr := range upstream {
 		summary := findNodeSummary(state, addr)
-		if summary == nil || summary.Status != actornode.StatusSucceeded {
+		if summary == nil || summary.Status != run.StatusSucceeded {
 			unfinished = append(unfinished, addr)
 		}
 	}
@@ -1264,7 +1262,7 @@ func reusedNodeSummaries(state *run.GetRunStateResp, resetSet map[string]struct{
 		if _, reset := resetSet[addr]; reset {
 			continue
 		}
-		if summary.Status != actornode.StatusSucceeded {
+		if summary.Status != run.StatusSucceeded {
 			continue
 		}
 		reused = append(reused, summary)
@@ -1307,8 +1305,8 @@ func (s *Server) copyReusedBlobs(ctx context.Context, in divergeCloneInput, reus
 			epoch = 1
 		}
 		group.Go(func() error {
-			sourceKey := daemon.NodeLogBlobKey(in.source.RunID, addr, epoch)
-			targetKey := daemon.NodeLogBlobKey(in.newRunID, addr, 1)
+			sourceKey := run.NodeLogBlobKey(in.source.RunID, addr, epoch)
+			targetKey := run.NodeLogBlobKey(in.newRunID, addr, 1)
 			if err := s.copyBlobIfPresent(groupCtx, sourceKey, targetKey); err != nil {
 				return fmt.Errorf("copy log stream of %s: %w", addr, err)
 			}
@@ -1454,7 +1452,7 @@ func buildSeededNodes(in divergeCloneInput, reused []run.NodeRunSummary) map[str
 			CommitSHA:   summary.CommitSHA,
 			Artifacts:   slices.Clone(summary.Artifacts),
 			DynamicKeys: slices.Clone(summary.DynamicKeys),
-			ReusedFrom: &actornode.ReusedNodeOrigin{
+			ReusedFrom: &run.ReusedNodeOrigin{
 				SourceRunID: in.source.RunID,
 				SourceEpoch: summary.CurrentEpoch,
 			},

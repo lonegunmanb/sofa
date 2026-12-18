@@ -5,8 +5,8 @@ import (
 	"sort"
 	"time"
 
+	gitcore "github.com/lonegunmanb/sofa/internal/git"
 	gitx "github.com/lonegunmanb/sofa/internal/git/substrate"
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 )
 
 // DefaultDeleteBatchTimeout bounds one remote branch cleanup batch.
@@ -14,7 +14,7 @@ const DefaultDeleteBatchTimeout = 60 * time.Second
 
 type remoteBranchBatchDeleter interface {
 	DeleteRemoteBranches(
-		ctx context.Context, repoURL string, branches []string, auth nibexecutor.AuthConfig,
+		ctx context.Context, repoURL string, branches []string, auth gitcore.AuthConfig,
 	) ([]string, error)
 }
 
@@ -73,7 +73,7 @@ func (a *RunActor) deleteBatchTimeout() time.Duration {
 }
 
 func (a *RunActor) deleteRemoteBranchGroup(
-	ctx context.Context, repoURL string, branches []string, auth nibexecutor.AuthConfig,
+	ctx context.Context, repoURL string, branches []string, auth gitcore.AuthConfig,
 ) ([]string, error) {
 	if batch, ok := a.opts.GitAdapter.(remoteBranchBatchDeleter); ok {
 		batchCtx, cancel := context.WithTimeout(ctx, a.deleteBatchTimeout())

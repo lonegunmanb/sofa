@@ -11,8 +11,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 	"golang.org/x/sync/singleflight"
@@ -482,7 +481,7 @@ func (c *CachingBackend) ListNodeTrapDecisions(ctx context.Context, runID, nodeA
 }
 
 // GetNodeState delegates to the inner backend.
-func (c *CachingBackend) GetNodeState(ctx context.Context, runID, nodeAddr string) (*node.GetNodeStateResp, error) {
+func (c *CachingBackend) GetNodeState(ctx context.Context, runID, nodeAddr string) (*run.GetNodeStateResp, error) {
 	inner, err := c.innerOrErr()
 	if err != nil {
 		return nil, err
@@ -491,7 +490,7 @@ func (c *CachingBackend) GetNodeState(ctx context.Context, runID, nodeAddr strin
 }
 
 // EnqueueInterjection delegates and invalidates the run projection.
-func (c *CachingBackend) EnqueueInterjection(ctx context.Context, runID, nodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error) {
+func (c *CachingBackend) EnqueueInterjection(ctx context.Context, runID, nodeAddr string, req *run.EnqueueInterjectionReq) (*run.EnqueueInterjectionResp, error) {
 	inner, err := c.innerOrErr()
 	if err != nil {
 		return nil, err
@@ -501,7 +500,7 @@ func (c *CachingBackend) EnqueueInterjection(ctx context.Context, runID, nodeAdd
 }
 
 // SubmitDecision delegates and invalidates the run projection.
-func (c *CachingBackend) SubmitDecision(ctx context.Context, runID, nodeAddr string, req *node.SubmitDecisionReq) (*node.SubmitDecisionResp, error) {
+func (c *CachingBackend) SubmitDecision(ctx context.Context, runID, nodeAddr string, req *run.SubmitDecisionReq) (*run.SubmitDecisionResp, error) {
 	inner, err := c.innerOrErr()
 	if err != nil {
 		return nil, err
@@ -603,30 +602,30 @@ func (c *CachingBackend) ResolveVarsForPlan(ctx context.Context, req *config.Res
 	return inner.ResolveVarsForPlan(ctx, req)
 }
 
-// SidecarAsk forwards one read-only sidecar turn to the owning worker daemon. Sidecar state is live
+// SidecarAsk forwards one read-only sidecar turn to the owning worker runner. Sidecar state is live
 // in-memory worker state, so it must never be cached or coalesced here.
-func (c *CachingBackend) SidecarAsk(ctx context.Context, workerAppID string, req daemon.SidecarAskRequest) (daemon.SidecarAskResponse, error) {
+func (c *CachingBackend) SidecarAsk(ctx context.Context, workerAppID string, req runner.SidecarAskRequest) (runner.SidecarAskResponse, error) {
 	inner, err := c.innerOrErr()
 	if err != nil {
-		return daemon.SidecarAskResponse{}, err
+		return runner.SidecarAskResponse{}, err
 	}
 	return inner.SidecarAsk(ctx, workerAppID, req)
 }
 
-// SidecarGet forwards the live sidecar projection read to the owning worker daemon.
-func (c *CachingBackend) SidecarGet(ctx context.Context, workerAppID string, req daemon.SidecarGetRequest) (daemon.SidecarGetResponse, error) {
+// SidecarGet forwards the live sidecar projection read to the owning worker runner.
+func (c *CachingBackend) SidecarGet(ctx context.Context, workerAppID string, req runner.SidecarGetRequest) (runner.SidecarGetResponse, error) {
 	inner, err := c.innerOrErr()
 	if err != nil {
-		return daemon.SidecarGetResponse{}, err
+		return runner.SidecarGetResponse{}, err
 	}
 	return inner.SidecarGet(ctx, workerAppID, req)
 }
 
-// SidecarReset forwards the sidecar teardown to the owning worker daemon.
-func (c *CachingBackend) SidecarReset(ctx context.Context, workerAppID string, req daemon.SidecarResetRequest) (daemon.SidecarResetResponse, error) {
+// SidecarReset forwards the sidecar teardown to the owning worker runner.
+func (c *CachingBackend) SidecarReset(ctx context.Context, workerAppID string, req runner.SidecarResetRequest) (runner.SidecarResetResponse, error) {
 	inner, err := c.innerOrErr()
 	if err != nil {
-		return daemon.SidecarResetResponse{}, err
+		return runner.SidecarResetResponse{}, err
 	}
 	return inner.SidecarReset(ctx, workerAppID, req)
 }
