@@ -22,14 +22,15 @@ Every replaced or extended component/caller/field is mapped before editing produ
 | `state.sqlite` metadata: `connectionString`, `actorStateStore`, `primaryEncryptionKey`, `secretStore` | Rendered in `stateStoreManifest` | Same fields in `stateStoreManifest`, plus `timeout: 10s`, `busyTimeout: 5s` | Existing keys, auth, and component name preserved verbatim |
 | `nameresolution.sqlite` metadata: `connectionString` | Rendered in `WriteNameResolutionConfig` | Same `connectionString` in `WriteNameResolutionConfig`, plus `timeout: 10s`, `busyTimeout: 5s`, `updateInterval: 30s`, `cleanupInterval: 0s` | Config path, component name/version, and connection string preserved |
 | `WriteComponents`, `WriteComponentsWithOptions`, `WriteNameResolutionConfig` callers | Exported signatures | Signatures unchanged; rendered YAML extended | No caller changes required |
-| `managedProc.output` (`*boundedBuffer`) | `cmd.Stdout`/`cmd.Stderr` via in-memory pipe + 64 KiB buffer | Direct `*os.File` append to `<stateDir>/{daprd,scheduler}.log`; bounded tail read helper (`tailLogFile`) | Startup errors still include `output:\n<tail>`; no in-memory pipe |
-| `startManagedProcess(bin, args, env)` | Internal 3-arg helper | Internal helper extended with log path (or sibling `startManagedProcessWithLog`), still used by scheduler and daprd | Both child processes remain started through one helper |
+| `managedProc.output` (`*boundedBuffer`) | `cmd.Stdout`/`cmd.Stderr` via in-memory pipe + 64 KiB buffer | `cmd.Stdout`/`cmd.Stderr` tee to `rotatingLogFile` at `<stateDir>/{daprd,scheduler}.stderr.log`; bounded tail reads raw capture, falling back to native `{daprd,scheduler}.log` | Startup errors still include `output:\n<tail>`; raw panics survive; retention bounded to 20 MiB / 3 backups / 7 days |
+| `startManagedProcess(bin, args, env)` | Internal helper with one raw log path | Internal helper extended with both `nativeLogPath` (`--log-file`) and `rawLogPath` (`.stderr.log`), still used by scheduler and daprd | Both children use one path; native logs delegated to Dapr, raw streams captured separately |
+| `buildDaprdArgs` / scheduler args | `--log-level=info` only | Both append `--log-file=<stateDir>/<role>.log`, `--log-file-max-size=20`, `--log-file-max-backups=3`, `--log-file-max-age=7` via shared helper | Existing args preserved; exact Issue #103 flags present for both children and paths with spaces |
 | `Manager.Start` / `Manager.Stop` lifecycle | Start waits readiness; Stop stops children | Same plus per-run supervision wired after `m.started = true`; `Stop` suppresses Watch via stopping flag/stop channel | Existing callers unchanged; `Stop` idempotent |
 | `daprhost.Manager` public API | `Client`, addresses/ports, tokens, `Start`, `Stop` | Same API plus `Watch() <-chan error` | Additive only |
 | `internal/cli/server_cmd.go` `--dev` run loop | Waits only on `ctx.Done()` | Selects on `ctx.Done()` and `mgr.Watch()`; logs fatal child exit with tail and returns cleanly | All CLI flags and startup sequence unchanged |
 | `cmd/nib/server_cmd.go` `runManagedServer` | Waits only on `ctx.Done()` | Selects on `ctx.Done()` and `mgr.Watch()`; returns error after graceful stop | All flags and API behavior unchanged |
 | `cmd/nib/worker_cmd.go` `runManagedWorker` | Awaits `serveWorker` only | Supervises `mgr.Watch()` concurrently and returns fatal child error after graceful stop | Existing worker shutdown/error join preserved |
-| Log files/rotation | No persistent child logs | Append-only `<stateDir>/daprd.log` and `<stateDir>/scheduler.log` (`0600`), closed on child exit and `Stop` | No CLI flag added; fresh or existing state dirs work |
+| Log files/rotation | No persistent child logs | Dapr native rotation to `<stateDir>/{daprd,scheduler}.log` (`--log-file*`); bounded/rotated raw capture at `<stateDir>/{daprd,scheduler}.stderr.log` (20 MiB, 3 backups, 7 days, `0600`); handles closed on child exit and `Stop` | No CLI flag added; fresh or existing state dirs work; paths with spaces supported |
 
 ## Technical Design
 
@@ -40,13 +41,14 @@ Every replaced or extended component/caller/field is mapped before editing produ
 - Append `timeout`, `busyTimeout`, `updateInterval`, and `cleanupInterval` to `WriteNameResolutionConfig`'s configuration map. `cleanupInterval: "0s"` is deliberate: Dapr v1.19's cleanup predicate is inverted and deletes live rows at the one-hour sweep; `ResolveID` already excludes stale rows by `lastUpdate`, and `Close` deregisters the current host.
 - Verify Dapr v1.19 validation constraints: `timeout >= 1s`, `updateInterval` whole seconds, and `updateInterval - timeout >= 1s` (`30s - 10s = 20s`).
 
-### 2. Durable process logs and bounded tails (`nib/daprhost/manager.go`)
+### 2. Native Dapr rotation and bounded raw stdout/stderr capture (`nib/daprhost/manager.go`, `nib/daprhost/log_rotation.go`)
 
-- Add `logPath string`, `logStart int64`, and `logFile *os.File` to `managedProc` (or a small `processLog` struct).
-- Open log files with `os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)`, call `restrictKeyFile` to enforce `0600`/current-user DACL, record current size as `logStart` before starting the child, and assign that same `*os.File` directly to `cmd.Stdout` and `cmd.Stderr` (no `io.MultiWriter`, hence no `os/exec` pipe goroutine).
-- On startup failure or unexpected exit, read at most the last `maxOutputBufferBytes` (64 KiB) from `logPath` starting at/after `logStart` (falling back to the whole-file tail if the current run wrote nothing).
-- Close the log file when the child wait completes; `Stop()` waits for the child and ensures the handle is closed exactly once.
-- Keep the startup error output format (`...\noutput:\n<tail>`) compatible.
+- Add a shared `nativeLogArgs(logPath)` helper returning `--log-file=<logPath>`, `--log-file-max-size=20`, `--log-file-max-backups=3`, and `--log-file-max-age=7`. Append it to both `buildDaprdArgs` (`<stateDir>/daprd.log`) and the scheduler argument list (`<stateDir>/scheduler.log`).
+- Keep Dapr's native `{daprd,scheduler}.log` owned by the child processes so Dapr's existing lumberjack rotation is used; the parent never holds a handle on those files and only stats their prior size for bounded diagnostics.
+- Implement `rotatingLogFile` with policy 20 MiB per file, 3 timestamped backups, and 7-day max age. Open the active file `0600` with `O_APPEND` (survives reruns), call `restrictKeyFile`, rotate before exceeding the size bound, prune backups by count and age on open/rotate, and close idempotently.
+- In `startManagedProcess`, create one `rotatingLogFile` at `<stateDir>/{daprd,scheduler}.stderr.log`, assign the same writer to both `cmd.Stdout` and `cmd.Stderr` (so `os/exec` uses a single pipe goroutine and ordering is preserved), and let `cmd.Wait()` finish draining output before closing the raw log and closing `proc.done`.
+- `managedProc.outputString()` returns the last 64 KiB from the raw capture across active/backups, falling back to the native log tail (bounded by the native file's start offset recorded before launch). Keep the startup error format (`...\noutput:\n<tail>`) compatible.
+- Supervision errors include both the raw capture path and the native log path plus the exit code and bounded tail. `Stop()` waits for child exit (which closes the raw handle) and idempotently closes it again if needed.
 
 ### 3. Child exit supervision (`nib/daprhost/manager.go`)
 
@@ -65,9 +67,10 @@ Every replaced or extended component/caller/field is mapped before editing produ
 ## Testing Strategy
 
 - **Component render tests (`components_test.go`)**: assert state and name-resolution YAML contain all backward-compatible keys plus the new SQLite tuning fields; parse with the real Dapr duration validation rules for `updateInterval`/`timeout`; assert no dropped metadata.
-- **Process/log/supervision unit tests (`manager_test.go`)**: use real small shell/test-helper child processes (no mocks of `os/exec`) to verify:
-  - stdout/stderr persisted to `daprd.log`/`scheduler.log` with `0600` permissions;
-  - log append across reruns and handle closure on `Stop()`;
+- **Process/log/supervision unit tests (`manager_test.go`)**: use real child-process fixtures (no mocks of `os/exec`) to verify:
+  - both `daprd` and `scheduler` command lines contain the exact four native log flags, including a `stateDir` path containing spaces;
+  - raw stdout/stderr is captured in `daprd.stderr.log`/`scheduler.stderr.log` with `0600` permissions, including 21 MiB sustained output plus final stdout/stderr panic markers, and retained files stay within the 20 MiB / 3-backup / 7-day bound;
+  - raw capture appends across reruns and its handle is closed on `Stop()`;
   - startup failure output still captured in error messages;
   - unexpected exit after `Start()` fires `Watch()` with child name, exit code, and current log tail;
   - intentional `Stop()` does not fire `Watch()`;

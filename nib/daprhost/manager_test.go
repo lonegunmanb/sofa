@@ -1,6 +1,7 @@
 package daprhost
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -43,8 +44,8 @@ func TestManager_PersistsChildLogsAndClosesHandlesOnStop(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, client)
 
-	daprdLog := filepath.Join(stateDir, "daprd.log")
-	schedulerLog := filepath.Join(stateDir, "scheduler.log")
+	daprdLog := filepath.Join(stateDir, daprdStderrLogFileName)
+	schedulerLog := filepath.Join(stateDir, schedulerStderrLogFileName)
 	require.Eventually(t, func() bool {
 		daprdBytes, daprdErr := os.ReadFile(daprdLog)
 		schedBytes, schedErr := os.ReadFile(schedulerLog)
@@ -57,8 +58,8 @@ func TestManager_PersistsChildLogsAndClosesHandlesOnStop(t *testing.T) {
 	assertRestrictedKeyPermissions(t, daprdLog)
 	assertRestrictedKeyPermissions(t, schedulerLog)
 
-	daprdHandle := mgr.daprdProc.logFile
-	schedHandle := mgr.schedProc.logFile
+	daprdHandle := mgr.daprdProc.rawLog
+	schedHandle := mgr.schedProc.rawLog
 	require.NotNil(t, daprdHandle)
 	require.NotNil(t, schedHandle)
 
@@ -131,13 +132,13 @@ func TestManager_RerunAppendsLogsAndClearsStaleWatch(t *testing.T) {
 	case <-time.After(150 * time.Millisecond):
 	}
 
-	logBytes, err := os.ReadFile(filepath.Join(stateDir, "daprd.log"))
+	logBytes, err := os.ReadFile(filepath.Join(stateDir, daprdStderrLogFileName))
 	require.NoError(t, err)
 	logText := string(logBytes)
 	assert.Contains(t, logText, "run-one-marker")
 	assert.Contains(t, logText, "run-two-marker")
 	assert.Contains(t, logText, "run-three-marker")
-	schedulerLog, readErr := os.ReadFile(filepath.Join(stateDir, "scheduler.log"))
+	schedulerLog, readErr := os.ReadFile(filepath.Join(stateDir, schedulerStderrLogFileName))
 	require.NoError(t, readErr)
 	assert.GreaterOrEqual(t, strings.Count(string(schedulerLog), "sched-run-marker"), 3, "scheduler log must append across reruns")
 
@@ -164,6 +165,7 @@ func TestManager_UnexpectedDaprdExitReportsExitCodeAndBoundedTail(t *testing.T) 
 	defer cancel()
 	_, err := mgr.Start(ctx)
 	require.NoError(t, err)
+	daprdRawLog := mgr.daprdProc.rawLog
 	defer func() {
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer shutCancel()
@@ -190,11 +192,13 @@ func TestManager_UnexpectedDaprdExitReportsExitCodeAndBoundedTail(t *testing.T) 
 	assert.Contains(t, msg, "exit code 42")
 	assert.Contains(t, msg, "daprd-terminal-failure-detail")
 	assert.Contains(t, msg, filepath.Join(stateDir, "daprd.log"))
+	assert.Contains(t, msg, filepath.Join(stateDir, daprdStderrLogFileName))
 	assert.Contains(t, msg, "-TAIL-MARKER")
 	assert.NotContains(t, msg, "HEAD-MARKER-", "tail must be bounded to maxOutputBufferBytes")
-	assert.Nil(t, mgr.daprdProc.logFile, "unexpected exit must close the child log handle")
+	_, writeErr := daprdRawLog.Write([]byte("after-exit"))
+	require.ErrorIs(t, writeErr, os.ErrClosed, "unexpected exit must close the child raw log handle")
 
-	fullLog, readErr := os.ReadFile(filepath.Join(stateDir, "daprd.log"))
+	fullLog, readErr := os.ReadFile(filepath.Join(stateDir, daprdStderrLogFileName))
 	require.NoError(t, readErr)
 	assert.Greater(t, len(fullLog), maxOutputBufferBytes, "all child output must persist to disk beyond the bounded tail")
 	assert.Contains(t, string(fullLog), "HEAD-MARKER-")
@@ -239,6 +243,7 @@ func TestManager_UnexpectedSchedulerExitReportsScheduler(t *testing.T) {
 	assert.Contains(t, watchErr.Error(), "exit code 23")
 	assert.Contains(t, watchErr.Error(), "scheduler-terminal-tail")
 	assert.Contains(t, watchErr.Error(), filepath.Join(stateDir, "scheduler.log"))
+	assert.Contains(t, watchErr.Error(), filepath.Join(stateDir, schedulerStderrLogFileName))
 }
 
 func TestManager_StartFailureCapturesOutputAndDoesNotEmitWatch(t *testing.T) {
@@ -295,7 +300,7 @@ func TestManager_StartFailsWhenLogPathIsDirectory(t *testing.T) {
 	stateDir := t.TempDir()
 	exe := testExecutable(t)
 	t.Setenv("SOFA_DAPRHOST_FAKE_CHILD", "1")
-	require.NoError(t, os.MkdirAll(filepath.Join(stateDir, "daprd.log"), 0o700))
+	require.NoError(t, os.MkdirAll(filepath.Join(stateDir, daprdStderrLogFileName), 0o700))
 
 	mgr := newFakeManager(t, stateDir, exe)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -306,6 +311,173 @@ func TestManager_StartFailsWhenLogPathIsDirectory(t *testing.T) {
 	assert.Nil(t, mgr.schedProc, "rollback must stop the already-started scheduler")
 	assert.False(t, mgr.started)
 	require.NoError(t, mgr.Stop(context.Background()))
+}
+
+func TestManager_NativeLogRotationArgsForBothChildren(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "dapr state")
+	exe := testExecutable(t)
+	t.Setenv("SOFA_DAPRHOST_FAKE_CHILD", "1")
+
+	mgr, err := NewManager(Options{
+		StateDir:     stateDir,
+		AppID:        "sofa-daprhost-test",
+		AppPort:      0,
+		DaprdBin:     exe,
+		SchedulerBin: exe,
+	})
+	require.NoError(t, err)
+	mgr.readinessTimeout = 5 * time.Second
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_, err = mgr.Start(ctx)
+	require.NoError(t, err)
+	defer func() {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer shutCancel()
+		require.NoError(t, mgr.Stop(shutCtx))
+	}()
+
+	for _, tc := range []struct {
+		role string
+		proc *managedProc
+	}{
+		{role: "daprd", proc: mgr.daprdProc},
+		{role: "scheduler", proc: mgr.schedProc},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			require.NotNil(t, tc.proc)
+			wantLogFile := filepath.Join(stateDir, tc.role+".log")
+			assert.True(t, hasFlagValue(tc.proc.cmd.Args, "log-file", wantLogFile), "args=%v", tc.proc.cmd.Args)
+			assert.True(t, hasFlagValue(tc.proc.cmd.Args, "log-file-max-size", "20"), "args=%v", tc.proc.cmd.Args)
+			assert.True(t, hasFlagValue(tc.proc.cmd.Args, "log-file-max-backups", "3"), "args=%v", tc.proc.cmd.Args)
+			assert.True(t, hasFlagValue(tc.proc.cmd.Args, "log-file-max-age", "7"), "args=%v", tc.proc.cmd.Args)
+		})
+	}
+}
+
+func TestManager_RawCaptureForBothChildren(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "dapr state")
+	exe := testExecutable(t)
+	t.Setenv("SOFA_DAPRHOST_FAKE_CHILD", "1")
+	t.Setenv("SOFA_DAPRHOST_FAKE_DAPRD_OUTPUT_BYTES", "22020096")
+	t.Setenv("SOFA_DAPRHOST_FAKE_DAPRD_ERR", "fatal error: qc103-DAPRD-raw-stderr\n")
+	t.Setenv("SOFA_DAPRHOST_FAKE_SCHED_OUTPUT_BYTES", "22020096")
+	t.Setenv("SOFA_DAPRHOST_FAKE_SCHED_ERR", "fatal error: qc103-SCHED-raw-stderr\n")
+
+	mgr, err := NewManager(Options{
+		StateDir:     stateDir,
+		AppID:        "sofa-daprhost-test",
+		AppPort:      0,
+		DaprdBin:     exe,
+		SchedulerBin: exe,
+	})
+	require.NoError(t, err)
+	mgr.readinessTimeout = 5 * time.Second
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_, err = mgr.Start(ctx)
+	require.NoError(t, err)
+	defer func() {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer shutCancel()
+		require.NoError(t, mgr.Stop(shutCtx))
+	}()
+
+	for _, tc := range []struct {
+		role    string
+		envRole string
+	}{
+		{role: "daprd", envRole: "DAPRD"},
+		{role: "scheduler", envRole: "SCHED"},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			path := filepath.Join(stateDir, tc.role+".stderr.log")
+			raw, readErr := os.ReadFile(path)
+			require.NoError(t, readErr)
+			text := string(raw)
+			assert.Contains(t, text, "-TAIL-MARKER")
+			assert.Contains(t, text, "fatal error: qc103-"+tc.envRole+"-raw-stderr")
+		})
+	}
+}
+
+func TestRotatingLogFile_SustainedOutputStaysWithinBoundAndPreservesPanicTail(t *testing.T) {
+	dir := t.TempDir()
+	activePath := filepath.Join(dir, daprdStderrLogFileName)
+	writer, err := newRotatingLogFile(activePath, rawLogMaxBytes, rawLogMaxBackups, rawLogMaxAge)
+	require.NoError(t, err)
+
+	chunk := bytes.Repeat([]byte("s"), 64*1024)
+	remaining := rawLogMaxBytes*5 + 4096
+	for remaining > 0 {
+		n := int64(len(chunk))
+		if n > remaining {
+			n = remaining
+		}
+		written, writeErr := writer.Write(chunk[:n])
+		require.NoError(t, writeErr)
+		require.Equal(t, int(n), written)
+		remaining -= n
+	}
+	_, err = writer.Write([]byte("panic: final-stdout-marker\n"))
+	require.NoError(t, err)
+	_, err = writer.Write([]byte("fatal error: final-stderr-marker\n"))
+	require.NoError(t, err)
+
+	activeBytes, err := os.ReadFile(activePath)
+	require.NoError(t, err)
+	assert.Contains(t, string(activeBytes), "panic: final-stdout-marker")
+	assert.Contains(t, string(activeBytes), "fatal error: final-stderr-marker")
+	assert.LessOrEqual(t, int64(len(activeBytes)), rawLogMaxBytes)
+	assertRestrictedKeyPermissions(t, activePath)
+
+	tail := writer.Tail(maxOutputBufferBytes)
+	assert.Contains(t, tail, "panic: final-stdout-marker")
+	assert.Contains(t, tail, "fatal error: final-stderr-marker")
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, len(entries), rawLogMaxBackups+1, "active file plus configured backups")
+	var totalBytes int64
+	for _, entry := range entries {
+		info, infoErr := entry.Info()
+		require.NoError(t, infoErr)
+		assert.LessOrEqual(t, info.Size(), rawLogMaxBytes, "retained file %s exceeds max size", entry.Name())
+		totalBytes += info.Size()
+		assertRestrictedKeyPermissions(t, filepath.Join(dir, entry.Name()))
+	}
+	assert.LessOrEqual(t, totalBytes, rawLogMaxBytes*int64(rawLogMaxBackups+1), "retained raw capture exceeds configured disk bound")
+
+	require.NoError(t, writer.Close())
+	require.NoError(t, writer.Close(), "Close must be idempotent")
+	_, err = writer.Write([]byte("after-close"))
+	require.ErrorIs(t, err, os.ErrClosed)
+}
+
+func TestRotatingLogFile_PrunesBackupsOlderThanMaxAge(t *testing.T) {
+	dir := t.TempDir()
+	activePath := filepath.Join(dir, schedulerStderrLogFileName)
+	writer, err := newRotatingLogFile(activePath, 8, rawLogMaxBackups, time.Hour)
+	require.NoError(t, err)
+	defer func() { _ = writer.Close() }()
+
+	_, err = writer.Write([]byte("12345678"))
+	require.NoError(t, err)
+	_, err = writer.Write([]byte("abcdefgh"))
+	require.NoError(t, err)
+
+	backups := writer.backupFilesLocked()
+	require.Len(t, backups, 1)
+	oldTime := time.Now().Add(-2 * time.Hour)
+	require.NoError(t, os.Chtimes(backups[0].path, oldTime, oldTime))
+
+	_, err = writer.Write([]byte("ijklmnop"))
+	require.NoError(t, err)
+	remaining := writer.backupFilesLocked()
+	require.Len(t, remaining, 1, "expired backup must be pruned on rotation")
+	assert.NotEqual(t, backups[0].path, remaining[0].path)
 }
 
 func TestTailLogFile_BoundedAndFallsBackWhenCurrentRunIsEmpty(t *testing.T) {
@@ -328,6 +500,18 @@ func TestTailLogFile_BoundedAndFallsBackWhenCurrentRunIsEmpty(t *testing.T) {
 	tail := tailLogFile(path, 0, 32)
 	assert.Len(t, tail, 32)
 	assert.True(t, strings.HasSuffix(tail, "-tail"))
+}
+
+func hasFlagValue(args []string, key, want string) bool {
+	for i, arg := range args {
+		if arg == "--"+key+"="+want {
+			return true
+		}
+		if arg == "--"+key && i+1 < len(args) && args[i+1] == want {
+			return true
+		}
+	}
+	return false
 }
 
 func newFakeManager(t *testing.T, stateDir, exe string) *Manager {

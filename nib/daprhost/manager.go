@@ -32,11 +32,13 @@ func NewActorStateManager(actorType, actorID string, client daprclient.Client) a
 }
 
 const (
-	defaultReadinessTimeout = 30 * time.Second
-	defaultStopTimeout      = 10 * time.Second
-	maxOutputBufferBytes    = 64 * 1024
-	daprdLogFileName        = "daprd.log"
-	schedulerLogFileName    = "scheduler.log"
+	defaultReadinessTimeout    = 30 * time.Second
+	defaultStopTimeout         = 10 * time.Second
+	maxOutputBufferBytes       = 64 * 1024
+	daprdLogFileName           = "daprd.log"
+	schedulerLogFileName       = "scheduler.log"
+	daprdStderrLogFileName     = "daprd.stderr.log"
+	schedulerStderrLogFileName = "scheduler.stderr.log"
 )
 
 // Options configures a managed local Dapr runtime (scheduler + daprd).
@@ -54,34 +56,33 @@ type Options struct {
 }
 
 type managedProc struct {
-	name     string
-	cmd      *exec.Cmd
-	done     chan struct{}
-	exitErr  error
-	logPath  string
-	logStart int64
-	logMu    sync.Mutex
-	logFile  *os.File
+	name           string
+	cmd            *exec.Cmd
+	done           chan struct{}
+	exitErr        error
+	nativeLogPath  string
+	nativeLogStart int64
+	rawLogPath     string
+	rawLog         *rotatingLogFile
 }
 
 func (p *managedProc) outputString() string {
 	if p == nil {
 		return ""
 	}
-	return tailLogFile(p.logPath, p.logStart, maxOutputBufferBytes)
+	if p.rawLog != nil {
+		if rawTail := p.rawLog.Tail(maxOutputBufferBytes); rawTail != "" {
+			return rawTail
+		}
+	}
+	return tailLogFile(p.nativeLogPath, p.nativeLogStart, maxOutputBufferBytes)
 }
 
-func (p *managedProc) closeLog() {
-	if p == nil {
-		return
+func (p *managedProc) closeRawLog() error {
+	if p == nil || p.rawLog == nil {
+		return nil
 	}
-	p.logMu.Lock()
-	f := p.logFile
-	p.logFile = nil
-	p.logMu.Unlock()
-	if f != nil {
-		_ = f.Close()
-	}
+	return p.rawLog.Close()
 }
 
 // Manager supervises local Dapr scheduler and daprd processes and issues a
@@ -246,6 +247,15 @@ func (m *Manager) SchedulerAddress() string {
 	return net.JoinHostPort("127.0.0.1", strconv.Itoa(m.schedulerPort))
 }
 
+func nativeLogArgs(logPath string) []string {
+	return []string{
+		"--log-file=" + logPath,
+		"--log-file-max-size=" + strconv.Itoa(logRotationMaxSizeMB),
+		"--log-file-max-backups=" + strconv.Itoa(logRotationMaxBackups),
+		"--log-file-max-age=" + strconv.Itoa(logRotationMaxAgeDays),
+	}
+}
+
 func (m *Manager) buildDaprdArgs(
 	daprHTTPPort, daprGRPCPort, daprInternalGRPCPort, daprPublicPort, daprMetricsPort int,
 	schedAddr, componentsDir, configPath string,
@@ -270,6 +280,7 @@ func (m *Manager) buildDaprdArgs(
 		"--dapr-graceful-shutdown-seconds=2",
 		"--log-level=info",
 	}
+	args = append(args, nativeLogArgs(filepath.Join(m.stateDir, daprdLogFileName))...)
 	if configPath != "" {
 		args = append(args, "--config="+configPath)
 	}
@@ -401,8 +412,16 @@ func (m *Manager) startScheduler(ctx context.Context, rollback func()) (string, 
 		"--etcd-initial-cluster=dapr-scheduler-server-0=http://127.0.0.1:" + strconv.Itoa(etcdPeerPort),
 		"--log-level=info",
 	}
+	schedArgs = append(schedArgs, nativeLogArgs(filepath.Join(m.stateDir, schedulerLogFileName))...)
 
-	schedProc, err := startManagedProcess("scheduler", m.schedulerBin, schedArgs, nil, filepath.Join(m.stateDir, schedulerLogFileName))
+	schedProc, err := startManagedProcess(
+		"scheduler",
+		m.schedulerBin,
+		schedArgs,
+		nil,
+		filepath.Join(m.stateDir, schedulerLogFileName),
+		filepath.Join(m.stateDir, schedulerStderrLogFileName),
+	)
 	if err != nil {
 		return "", fmt.Errorf("daprhost: start scheduler: %w", err)
 	}
@@ -449,7 +468,14 @@ func (m *Manager) startDaprd(
 		"APP_API_TOKEN":  m.appAPIToken,
 		"DAPR_API_TOKEN": m.daprAPIToken,
 	})
-	daprdProc, err := startManagedProcess("daprd", m.daprdBin, daprdArgs, childEnv, filepath.Join(m.stateDir, daprdLogFileName))
+	daprdProc, err := startManagedProcess(
+		"daprd",
+		m.daprdBin,
+		daprdArgs,
+		childEnv,
+		filepath.Join(m.stateDir, daprdLogFileName),
+		filepath.Join(m.stateDir, daprdStderrLogFileName),
+	)
 	if err != nil {
 		rollback()
 		return nil, fmt.Errorf("daprhost: start daprd: %w", err)
@@ -536,7 +562,7 @@ func (m *Manager) stopLocked(ctx context.Context) error {
 		if err := stopOrAwaitProcess(ctx, m.daprdProc, 5*time.Second); err != nil {
 			errs = append(errs, fmt.Errorf("stop daprd: %w", err))
 		}
-		m.daprdProc.closeLog()
+		_ = m.daprdProc.closeRawLog()
 		m.daprdProc = nil
 	}
 
@@ -544,7 +570,7 @@ func (m *Manager) stopLocked(ctx context.Context) error {
 		if err := stopChildProcess(m.schedProc.cmd, m.schedProc.done, 3*time.Second); err != nil {
 			errs = append(errs, fmt.Errorf("stop scheduler: %w", err))
 		}
-		m.schedProc.closeLog()
+		_ = m.schedProc.closeRawLog()
 		m.schedProc = nil
 	}
 
@@ -605,14 +631,14 @@ func (m *Manager) emitUnexpectedExit(proc *managedProc) {
 	if proc == nil {
 		return
 	}
-	err := formatUnexpectedExit(proc.name, proc.logPath, proc.exitErr, proc.outputString())
+	err := formatUnexpectedExit(proc.name, proc.rawLogPath, proc.nativeLogPath, proc.exitErr, proc.outputString())
 	select {
 	case m.watchCh <- err:
 	default:
 	}
 }
 
-func formatUnexpectedExit(name, logPath string, exitErr error, tail string) error {
+func formatUnexpectedExit(name, rawLogPath, nativeLogPath string, exitErr error, tail string) error {
 	var detail string
 	var execErr *exec.ExitError
 	switch {
@@ -624,9 +650,9 @@ func formatUnexpectedExit(name, logPath string, exitErr error, tail string) erro
 		detail = fmt.Sprintf("wait error: %v", exitErr)
 	}
 	if tail == "" {
-		return fmt.Errorf("daprhost: %s exited unexpectedly (%s); log %s is empty", name, detail, logPath)
+		return fmt.Errorf("daprhost: %s exited unexpectedly (%s); logs %s and %s are empty", name, detail, rawLogPath, nativeLogPath)
 	}
-	return fmt.Errorf("daprhost: %s exited unexpectedly (%s)\nlog file: %s\ntail:\n%s", name, detail, logPath, tail)
+	return fmt.Errorf("daprhost: %s exited unexpectedly (%s)\nraw log: %s\nnative log: %s\ntail:\n%s", name, detail, rawLogPath, nativeLogPath, tail)
 }
 
 func stopOrAwaitProcess(ctx context.Context, proc *managedProc, grace time.Duration) error {
@@ -824,61 +850,46 @@ func buildIsolatedEnv(base []string, overrides map[string]string) []string {
 	return out
 }
 
-func startManagedProcess(name, bin string, args, env []string, logPath string) (*managedProc, error) {
-	logFile, logStart, err := openProcessLog(logPath)
+func startManagedProcess(name, bin string, args, env []string, nativeLogPath, rawLogPath string) (*managedProc, error) {
+	rawLog, err := newRotatingLogFile(rawLogPath, rawLogMaxBytes, rawLogMaxBackups, rawLogMaxAge)
 	if err != nil {
 		return nil, fmt.Errorf("open %s log: %w", name, err)
 	}
+	nativeLogStart := logFileSize(nativeLogPath)
 	cmd := exec.CommandContext(context.Background(), bin, args...)
 	if env != nil {
 		cmd.Env = env
 	}
-	// Direct *os.File descriptors avoid os/exec's in-memory copy pipe while persisting
-	// every byte to disk for post-mortem inspection.
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
+	cmd.Stdout = rawLog
+	cmd.Stderr = rawLog
 	if err := cmd.Start(); err != nil {
-		_ = logFile.Close()
+		_ = rawLog.Close()
 		return nil, err
 	}
 	done := make(chan struct{})
 	proc := &managedProc{
-		name:     name,
-		cmd:      cmd,
-		done:     done,
-		logPath:  logPath,
-		logStart: logStart,
-		logFile:  logFile,
+		name:           name,
+		cmd:            cmd,
+		done:           done,
+		nativeLogPath:  nativeLogPath,
+		nativeLogStart: nativeLogStart,
+		rawLogPath:     rawLogPath,
+		rawLog:         rawLog,
 	}
 	go func() {
 		proc.exitErr = cmd.Wait()
-		proc.closeLog()
+		_ = proc.closeRawLog()
 		close(done)
 	}()
 	return proc, nil
 }
 
-func openProcessLog(logPath string) (*os.File, int64, error) {
-	if strings.TrimSpace(logPath) == "" {
-		return nil, 0, errors.New("log path is required")
+func logFileSize(path string) int64 {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return 0
 	}
-	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
-		return nil, 0, fmt.Errorf("create log directory: %w", err)
-	}
-	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return nil, 0, err
-	}
-	if err := restrictKeyFile(logPath, f); err != nil {
-		_ = f.Close()
-		return nil, 0, fmt.Errorf("restrict log permissions: %w", err)
-	}
-	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return nil, 0, fmt.Errorf("stat log file: %w", err)
-	}
-	return f, info.Size(), nil
+	return info.Size()
 }
 
 func tailLogFile(logPath string, startOffset int64, maxBytes int) string {

@@ -21,7 +21,7 @@ Investigation of the pinned `github.com/dapr/dapr v1.19.0` / `components-contrib
 
 1. **Inverted name-resolution cleanup predicate**: `nameresolution/sqlite` runs `DELETE FROM hosts WHERE unixepoch(CURRENT_TIMESTAMP) - last_update < <updateInterval>`, which deletes *fresh* host rows and keeps expired rows. At the first hourly cleanup sweep, the live host row is removed; the next renewal updates zero rows and triggers fatal `Host registration lost`. Upstream fix PR `dapr/components-contrib#4752` is still open, so configuration must avoid the defective sweep (`cleanupInterval: "0s"`). `ResolveID` already filters hosts by `last_update`, and `Close` deregisters cleanly, so disabling the sweep does not leave live lookups reading stale rows.
 2. **Tight default SQLite contention settings**: `nameresolution.sqlite` defaults to `timeout=1s` and `busyTimeout=800ms` (and `updateInterval=5s`). Sibling `state.sqlite` defaults to `timeout=20s` and `busyTimeout=2s`. Transient CPU/SQLite write contention can exceed one second and make a registration renewal fail with `context deadline exceeded`.
-3. **No durable child logs or exit supervision**: `daprd` and `scheduler` stdout/stderr are currently copied through an in-memory pipe into a bounded buffer that is discarded after startup. If a child exits after startup, `sofa server --dev` (and `cmd/nib`) keeps running as a zombie returning `connection refused` to callers.
+3. **No durable child logs or exit supervision**: `daprd` and `scheduler` receive no `--log-file` flags, so Dapr's native structured logs are only written to stdout/stderr, which are currently copied through an in-memory pipe into a bounded buffer that is discarded after startup. Raw Go runtime panics/fatals bypass Dapr's structured logger and are also lost. If a child exits after startup, `sofa server --dev` (and `cmd/nib`) keeps running as a zombie returning `connection refused` to callers.
 
 ## Requirements
 
@@ -36,13 +36,17 @@ Investigation of the pinned `github.com/dapr/dapr v1.19.0` / `components-contrib
   - `updateInterval: "30s"` (whole seconds and `updateInterval - timeout >= 1s`, matching Dapr validation)
   - `cleanupInterval: "0s"` (disable the Dapr v1.19 inverted cleanup sweep that causes the 60-minute self-eviction)
 
-### FR-2 — Persistent child stdout/stderr files
+### FR-2 — Persistent native logs and bounded/rotated raw stdout/stderr capture
 
-- `daprd` stdout/stderr MUST be written directly to `<stateDir>/daprd.log`.
-- `scheduler` stdout/stderr MUST be written directly to `<stateDir>/scheduler.log`.
-- Both files MUST be opened append-only with `0600` permissions (and restricted on Windows through the existing `restrictKeyFile` helper), so prior logs survive restarts and child processes write directly to the file descriptor without an in-memory pipe.
-- Startup failure messages and supervision errors MUST still include a bounded tail (64 KiB) of the child log.
-- File handles MUST be closed on `Stop()` and when a child exits.
+- Both child processes MUST receive Dapr's native rotation flags (using the manager's state directory, which production callers populate with `<project-state>/dapr/`):
+  - `daprd`: `--log-file=<stateDir>/daprd.log`
+  - `scheduler`: `--log-file=<stateDir>/scheduler.log`
+  - Both: `--log-file-max-size=20`, `--log-file-max-backups=3`, `--log-file-max-age=7`
+- Raw `cmd.Stdout` and `cmd.Stderr` MUST be teed into separate bounded/rotated files `<stateDir>/daprd.stderr.log` and `<stateDir>/scheduler.stderr.log`, never into Dapr's native `--log-file` path, so Go runtime `panic:` / `fatal error:` stack traces are retained without unbounded disk growth.
+- Raw capture retention policy: at most 20 MiB per file, 3 backups, and 7-day maximum backup age. Rotations MUST preserve the newest stdout/stderr markers in the active `.stderr.log`, and sustained output MUST keep total retained bytes within `20 MiB * (3 + 1)` per child.
+- Native and raw log files MUST be created/appended with `0600` permissions (and restricted on Windows through the existing `restrictKeyFile` helper), so prior logs survive restarts. Paths containing spaces MUST work without shell splitting.
+- Startup failure messages and supervision errors MUST still include a bounded tail (64 KiB) read from the raw capture, falling back to the native log when raw capture is empty.
+- Raw capture file handles MUST be closed exactly once on `Stop()` and when a child exits; child output copying MUST be complete before exit is reported.
 
 ### FR-3 — Unexpected child exit supervision
 
@@ -61,10 +65,11 @@ Investigation of the pinned `github.com/dapr/dapr v1.19.0` / `components-contrib
 
 1. Generated `statestore.yaml` contains `timeout: 10s` and `busyTimeout: 5s` while preserving all existing metadata and auth.
 2. Generated `dapr-config.yaml` contains `timeout: 10s`, `busyTimeout: 5s`, `updateInterval: 30s`, and `cleanupInterval: 0s`, satisfying Dapr's duration constraints.
-3. Fake `daprd` / `scheduler` process output is persisted to `daprd.log` / `scheduler.log` with `0600` permissions and survives a second run.
-4. Startup errors still report a bounded tail of child output.
-5. An unexpected child exit after `Start()` produces exactly one `Watch()` error containing the child name, exit code, and log tail; intentional `Stop()` emits nothing.
-6. `sofa server --dev` and managed `cmd/nib` server/worker exit cleanly with a fatal child-exit message when a child dies.
+3. Both `daprd` and `scheduler` command lines include `--log-file=<stateDir>/<role>.log`, `--log-file-max-size=20`, `--log-file-max-backups=3`, and `--log-file-max-age=7`, including when `stateDir` contains spaces.
+4. Raw `daprd` / `scheduler` stdout and stderr are captured in `<stateDir>/{daprd,scheduler}.stderr.log` with `0600` permissions, bounded by the 20 MiB / 3 backups / 7-day policy, and final stdout/stderr markers survive sustained output past the threshold.
+5. Startup errors still report a bounded tail of child output.
+6. An unexpected child exit after `Start()` produces exactly one `Watch()` error containing the child name, exit code, native and raw log paths, and bounded tail; intentional `Stop()` emits nothing.
+7. `sofa server --dev` and managed `cmd/nib` server/worker exit cleanly with a fatal child-exit message when a child dies.
 
 ## Backward Compatibility
 

@@ -425,6 +425,10 @@ func TestWriteNameResolutionConfig_AndManagerArgs(t *testing.T) {
 	require.NoError(t, err)
 	argsWithConfig := mgr.buildDaprdArgs(1, 2, 3, 4, 5, "127.0.0.1:50006", filepath.Join(stateDir, "components"), cfgPath)
 	assert.Contains(t, argsWithConfig, "--config="+cfgPath)
+	assert.True(t, hasFlagValue(argsWithConfig, "log-file", filepath.Join(stateDir, daprdLogFileName)))
+	assert.True(t, hasFlagValue(argsWithConfig, "log-file-max-size", "20"))
+	assert.True(t, hasFlagValue(argsWithConfig, "log-file-max-backups", "3"))
+	assert.True(t, hasFlagValue(argsWithConfig, "log-file-max-age", "7"))
 
 	argsWithoutConfig := mgr.buildDaprdArgs(1, 2, 3, 4, 5, "127.0.0.1:50006", filepath.Join(stateDir, "components"), "")
 	for _, a := range argsWithoutConfig {
