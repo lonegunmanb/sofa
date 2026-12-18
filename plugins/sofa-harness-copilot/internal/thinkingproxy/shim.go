@@ -227,6 +227,16 @@ func WithSession(ctx context.Context, opts SessionContextOptions) context.Contex
 	return context.WithValue(ctx, sessionContextKey{}, &sessionContextState{opts: opts})
 }
 
+// BeginSession attaches session metadata to *ctx and returns a cleanup function for defer.
+func BeginSession(ctx *context.Context, opts SessionContextOptions) func() {
+	if ctx == nil {
+		return func() {}
+	}
+	derived := WithSession(*ctx, opts)
+	*ctx = derived
+	return func() { CleanupUnlessTaken(derived) }
+}
+
 func sessionState(ctx context.Context) *sessionContextState {
 	if ctx == nil {
 		return nil
@@ -273,6 +283,18 @@ func WrapProviderURL(ctx context.Context, shim ProviderEndpointShim, providerTyp
 		return "", err
 	}
 	return wrapped.BaseURL, nil
+}
+
+// WrapProviderURLTo wraps a provider endpoint and writes the effective base URL to dst.
+func WrapProviderURLTo(ctx context.Context, shim ProviderEndpointShim, providerType, wireAPI, transport, baseURL string, dst *string) error {
+	wrapped, err := WrapProviderURL(ctx, shim, providerType, wireAPI, transport, baseURL)
+	if err != nil {
+		return err
+	}
+	if dst != nil {
+		*dst = wrapped
+	}
+	return nil
 }
 
 // ProtectChildEnv adds loopback NO_PROXY entries when the shim is active for this session.

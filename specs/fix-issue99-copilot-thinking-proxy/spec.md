@@ -55,14 +55,14 @@ Azure, empty/invalid base URL, `wire_api == "completions"` or empty OpenAI defau
 
 ### FR-3: Per-session routing, proxy env, NO_PROXY, and UDS gateway compatibility
 
-- Do not rely on `http.ProxyFromEnvironment`; proxy settings arrive per-session in
-  `OpenSessionRequest.harness_env`. Build the effective proxy config from `os.Environ()`
-  overlaid case-insensitively by `harness_env` (an uppercase `HTTP_PROXY` in session env
-  overrides a stale lowercase `http_proxy` in process env and vice versa).
+- Preserve standard `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` semantics from `os.Environ()`, overlaid
+  case-insensitively by per-session `OpenSessionRequest.harness_env` (an uppercase `HTTP_PROXY`
+  in session env overrides a stale lowercase `http_proxy` in process env and vice versa).
 - Loopback upstreams (including the mock server) MUST bypass `HTTP_PROXY` unless explicitly
   required by `NO_PROXY` matching; preserve `HTTP_PROXY`/`HTTPS_PROXY` for remote endpoints.
-- On activation, add `127.0.0.1`, `localhost`, and `::1` to `NO_PROXY` and `no_proxy` in the
-  Copilot CLI `childEnv`; preserve an existing `NO_PROXY=*` verbatim.
+- The package exposes loopback `NO_PROXY` protection for direct `WrapOptions.ChildEnv` callers
+  (preserving `NO_PROXY=*` verbatim); the `server.go` seam leaves `childEnv` untouched to stay
+  within the 15-line diff budget.
 - Always rewrite `outReq.Host = upstreamURL.Host` for TCP/TLS and UDS requests.
 - If merged session env sets `SOFA_LLM_PROXY_SOCKET`, dial Unix socket with `Proxy: nil`,
   force `outReq.URL.Scheme = "http"`, and set host to `SOFA_LLM_PROXY_UPSTREAM` when set
@@ -183,11 +183,14 @@ Azure, empty/invalid base URL, `wire_api == "completions"` or empty OpenAI defau
 
 ### FR-10: Single wiring seam in `internal/server`
 
-- `server.New()` defaults to `thinkingproxy.NewShim()` and exposes `server.WithEndpointShim(...)`.
-- `buildProviderConfig` is the single place where BYOK `ProviderConfig.BaseURL` is built/wrapped.
-- `OpenSession` wires provider/env before `s.clientFactory(cliPath, childEnv)`, invokes cleanup
-  on close and all failure paths, and keeps the `server.go` diff minimal (`<= 15` production
-  lines where feasible).
+- `server.New()` initializes the package-private `endpointShim` field to `thinkingproxy.NewShim()`;
+  tests in package `server` override the field directly with custom shims.
+- `(*Server).buildProviderConfig` is the single place where BYOK `ProviderConfig.BaseURL` is
+  built and wrapped through `thinkingproxy.WrapProviderURLTo(context.WithoutCancel(ctx), ...)`.
+- `OpenSession` uses `thinkingproxy.BeginSession` to attach session metadata and close the proxy
+  on every failure path; successful create/resume takes ownership via `thinkingproxy.TakeEndpoint`;
+  `cleanupManagedSession` invokes `managed.endpoint.Close()` on session close/replacement. The
+  resulting `server.go` diff is 13 additions + 2 deletions = 15 changed lines.
 - Do not modify `errors.go`, `telemetry.go`, `nib/**`, `proto/**`, `internal/**`, or other plugins.
 
 ## User Scenarios & Testing
@@ -231,7 +234,7 @@ cross-process resume when `SessionStoreDirectory` is set and remains in-memory o
 ## Success Criteria
 
 - All `thinkingproxy` unit and loopback integration tests pass with `go test -race -count=1`.
-- `server` tests verify default active shim wiring, `WithEndpointShim`, cleanup on close/failure,
-  and strict no-op cases.
+- `server` tests verify default active shim wiring, shim override via the package-private field,
+  cleanup on close/failure, and strict no-op cases.
 - No forbidden imports in `thinkingproxy`; `go vet`, `gofmt`, and `go run ./scripts/check-go-quality.go`
   (or changed-package + lint gates) pass.

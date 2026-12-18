@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -64,16 +63,4 @@ func decodeArray(t *testing.T, raw json.RawMessage) []json.RawMessage {
 	var items []json.RawMessage
 	require.NoError(t, json.Unmarshal(raw, &items))
 	return items
-}
-
-func waitUntil(t *testing.T, timeout time.Duration, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("condition not satisfied before timeout")
 }

@@ -2,6 +2,7 @@ package thinkingproxy_test
 
 import (
 	"bufio"
+	"context"
 	"io"
 	"net"
 	"net/http"
@@ -124,7 +125,7 @@ func TestWrapActiveBindsLoopbackAndMapsPaths(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer secret-token")
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, "/v1/models", gotPath)
 	assert.Equal(t, "api-version=1&limit=2", gotQuery)
@@ -207,7 +208,7 @@ func TestProxyUsesSessionHarnessEnvOverStaleLowercase(t *testing.T) {
 
 	resp, err := http.Get(wrapped.BaseURL + "/models")
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Positive(t, proxyHits.Load())
 }
@@ -219,7 +220,7 @@ func TestUDSForwardingForcesPlaintextAndUpstreamHost(t *testing.T) {
 	socket := filepath.Join(dir, "llm.sock")
 	lis, err := net.Listen("unix", socket)
 	require.NoError(t, err)
-	defer lis.Close()
+	defer func() { _ = lis.Close() }()
 
 	type observedRequest struct {
 		host   string
@@ -298,7 +299,7 @@ func TestStreamingPassThroughWithoutBufferingAndCompressionHeaders(t *testing.T)
 	req.Header.Set("Accept-Encoding", "gzip, br")
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	reader := bufio.NewReader(resp.Body)
 	line, err := reader.ReadString('\n')
@@ -419,4 +420,33 @@ func TestWrapDirectInterfaceCleanupIsIdempotent(t *testing.T) {
 	require.NotEqual(t, upstream.URL+"/v1", wrappedURL)
 	cleanup()
 	cleanup()
+}
+
+func TestWrapShutsDownOnContextCancel(t *testing.T) {
+	t.Parallel()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer upstream.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	wrappedURL, cleanup, err := thinkingproxy.NewShim().Wrap(ctx, "openai", "responses", upstream.URL+"/v1")
+	require.NoError(t, err)
+	defer cleanup()
+
+	parsed, err := url.Parse(wrappedURL)
+	require.NoError(t, err)
+	conn, err := net.DialTimeout("tcp", parsed.Host, time.Second)
+	require.NoError(t, err)
+	_ = conn.Close()
+
+	cancel()
+	require.Eventually(t, func() bool {
+		c, dialErr := net.DialTimeout("tcp", parsed.Host, 100*time.Millisecond)
+		if dialErr == nil {
+			_ = c.Close()
+			return false
+		}
+		return true
+	}, 3*time.Second, 10*time.Millisecond, "proxy must shut down after context cancellation")
 }

@@ -19,12 +19,13 @@ Every modified production seam in `internal/server/server.go` and its existing c
 
 | Seam | Current behavior | Callers / references | Parity requirement after edit |
 | --- | --- | --- | --- |
-| `Server` / `New(opts...)` | Constructs server with defaults; `cmd/sofa-harness-copilot/main.go` calls `server.New()` with zero args. | `New()` in `server_test.go` via `startTestGRPCServer`, `main.go`. | Add `endpointShim` field defaulting to `thinkingproxy.NewShim()`; add `WithEndpointShim`; zero-arg `New()` activates shim. Existing option order/semantics unchanged. |
-| `buildProviderConfig(p, profile, model)` | Validates provider type (`openai`/`azure`/`anthropic`), maps `BaseURL`, `WireAPI`, `Transport`, headers, model IDs, API key/bearer token. | Only caller in `OpenSession` (line 649); exercised by provider config tests in `server_test.go`. | Same validation/mapping; wrapped `BaseURL` only for active BYOK endpoints; cleanup returned; `provider == nil` still returns nil config and no-op cleanup; errors remain `UNSUPPORTED_CAPABILITY` 400. |
-| `OpenSession` | Validates request, builds provider config, MCP servers, client, managed session; `prepareCopilotClient` invokes `s.clientFactory(cliPath, childEnv)`; `startCopilotSession` creates/resumes and stores. | gRPC `AgentHarness.OpenSession`; tests call `srv.OpenSession` directly. | Provider/env wiring happens before `clientFactory`; `cleanup` stored in `managedSession`; all failure paths before `storeSession` call cleanup; success preserves response shapes. |
-| `prepareCopilotClient` | Resolves CLI path, sets `COPILOT_HOME`, builds child env, creates/starts SDK client. | Called only from `OpenSession`. | On shim activation, `NO_PROXY`/`no_proxy` in `childEnv` includes loopback unless `*`; other env entries preserved; no change when inactive. |
+| `Server` / `New(opts...)` | Constructs server with defaults; `cmd/sofa-harness-copilot/main.go` calls `server.New()` with zero args. | `New()` in `server_test.go` via `startTestGRPCServer`, `main.go`. | Add package-private `endpointShim` field defaulting to `thinkingproxy.NewShim()`; zero-arg `New()` activates shim; tests override the field directly. Existing option order/semantics unchanged. |
+| `buildProviderConfig(p, profile, model)` | Validates provider type (`openai`/`azure`/`anthropic`), maps `BaseURL`, `WireAPI`, `Transport`, headers, model IDs, API key/bearer token. | Only caller in `OpenSession`; exercised by provider config tests in `server_test.go`. | Becomes `(*Server).buildProviderConfig(ctx, ...)`; constructs `sdk.ProviderConfig` unchanged then wraps `out.BaseURL` via `WrapProviderURLTo(context.WithoutCancel(ctx), ...)`; inactive providers keep original URL; wrap errors return INTERNAL 500; unsupported provider remains `UNSUPPORTED_CAPABILITY` 400. |
+| `OpenSession` | Validates request, builds provider config, MCP servers, client, managed session; `prepareCopilotClient` invokes `s.clientFactory(cliPath, childEnv)`; `startCopilotSession` creates/resumes and stores. | gRPC `AgentHarness.OpenSession`; tests call `srv.OpenSession` directly. | `defer thinkingproxy.BeginSession(&ctx, ... )()` attaches session metadata and guarantees cleanup on every failure before ownership transfer; success preserves response shapes. |
+| `prepareCopilotClient` | Resolves CLI path, sets `COPILOT_HOME`, builds child env, creates/starts SDK client. | Called only from `OpenSession`. | Unchanged; child env is not mutated (package-level `ProtectChildEnv` remains available for direct `WrapOptions.ChildEnv` callers). |
 | `managedSession` | Holds SDK client/session, env, turn state, hooks, telemetry, listeners. | `newManagedCopilotSession`, `startCopilotSession`, `ResumeSession`, `CloseSession`, `cleanupManagedSession`, `storeSession`. | Add optional provider cleanup holder; no change to existing fields/concurrency. |
-| `cleanupManagedSession` | Cancels active turn, detaches listener, disconnects SDK session, stops client with bounded timeouts. | `CloseSession`, `storeSession` replacement. | Also invokes provider cleanup idempotently (persists cache if configured, closes listener/server/transport) without blocking. |
+| `startCopilotSession` | Creates or resumes SDK session, binds hooks/listeners, stores managed session. | `OpenSession` only. | On successful create/resume, transfers proxy ownership via `managed.endpoint = thinkingproxy.TakeEndpoint(ctx)` before `storeSession`; failure paths leave ctx ownership so deferred cleanup closes the proxy. |
+| `cleanupManagedSession` | Cancels active turn, detaches listener, disconnects SDK session, stops client with bounded timeouts. | `CloseSession`, `storeSession` replacement. | Also invokes `managed.endpoint.Close()` (nil-safe, idempotent) to persist cache and close listener/server/transport without blocking. |
 | `ResumeSession` | Reuses existing managed session/client; swaps SDK session or rebuilds client on transient failure. | gRPC `ResumeSession`; tests. | Proxy listener/cache remain alive on in-process resume; no re-wrap. |
 | `storeSession` / `deleteSession` | Stores session by ID; replaces and cleans previous same-ID session. | `startCopilotSession`, `CloseSession`. | Same-ID replacement persists/loads cache through session store directory or shared in-memory cache; no leak of old listener. |
 
@@ -47,19 +48,21 @@ All files remain under `funlen <= 80` and `gocognit <= 30`; parsing, grouping, a
 
 ## Server Wiring Design (minimal seam)
 
-1. Add `endpointShim thinkingproxy.ProviderEndpointShim` to `Server` and `WithEndpointShim`.
-   `New()` sets `endpointShim: thinkingproxy.NewShim()`.
-2. In `OpenSession`, pass session metadata (harness env, session ID, session store directory,
-   base env) to a `thinkingproxy` session-aware wrap helper, then build provider config with the
-   returned wrapped `BaseURL` and keep the cleanup function.
-3. Before `s.clientFactory` in `prepareCopilotClient`, apply loopback `NO_PROXY` protection to
-   `childEnv` when the shim activated.
-4. Store `cleanup` on `managedSession`; call it from `cleanupManagedSession` (and on every
-   `OpenSession` error path before `storeSession`). `thinkingproxy` cleanup is idempotent.
+1. Add package-private `endpointShim thinkingproxy.ProviderEndpointShim` to `Server`; `New()` sets
+   `endpointShim: thinkingproxy.NewShim()`. Tests in package `server` override the field directly.
+2. At the top of `OpenSession`, call `defer thinkingproxy.BeginSession(&ctx, ... )()` to attach
+   session metadata (session/resume IDs, store directory, harness env) and close the proxy on any
+   failure unless ownership is taken.
+3. In `(*Server).buildProviderConfig(ctx, ...)`, wrap `out.BaseURL` via
+   `thinkingproxy.WrapProviderURLTo(context.WithoutCancel(ctx), ...)`; `WithoutCancel` preserves
+   session values while preventing gRPC RPC completion from canceling a live session proxy.
+4. In `startCopilotSession`, transfer endpoint ownership with `thinkingproxy.TakeEndpoint(ctx)`
+   immediately before `storeSession` on both resume and create success paths.
+5. In `cleanupManagedSession`, call `managed.endpoint.Close()` (idempotent, nil-safe).
 
-To stay close to the 15-line `server.go` budget, session metadata/building helpers live in
-`thinkingproxy` and `server.go` only retains the thin call sites. No protocol parsing enters
-`server`, `telemetry.go`, or `errors.go`.
+`server.go` retains only these thin calls plus the import: 13 additions and 2 deletions (15 changed
+lines total). Session metadata, proxy lifecycle, and protocol parsing stay entirely inside
+`thinkingproxy`. No protocol parsing enters `server`, `telemetry.go`, or `errors.go`.
 
 ## Protocol Repair Design
 
@@ -72,12 +75,17 @@ To stay close to the 15-line `server.go` budget, session metadata/building helpe
   `no_proxy` (comma-separated host, domain suffix, `*`, CIDR, optional port, `.domain`) with
   loopback/localhost bypass when not explicitly proxied; otherwise use `HTTP_PROXY`/`HTTPS_PROXY`
   (all_proxy if present). UDS mode (`SOFA_LLM_PROXY_SOCKET`) disables proxy and forces plaintext HTTP.
-- `childEnv` NO_PROXY protection appends `127.0.0.1,localhost,::1` to `NO_PROXY` and `no_proxy`
-  (case-insensitive) without corrupting `*`; preserves existing HTTP(S)_PROXY.
+- `ProtectChildEnv` appends `127.0.0.1,localhost,::1` to `NO_PROXY` and `no_proxy`
+  (case-insensitive) without corrupting `*` for direct `WrapOptions.ChildEnv` callers; the server
+  seam intentionally leaves `childEnv` untouched to hold the 15-line diff budget.
 
 ### Loopback proxy
 
 - `net.Listen("tcp", "127.0.0.1:0")`, random 16-byte token hex in path `/_shim/<token>`.
+- The serving base context derives from the `Wrap` context and a watcher goroutine closes the proxy
+  on cancellation; `Close()` cancels, closes server/listener, and waits for `Serve` to exit (the
+  watcher exits when `proxy.done` closes). The server seam passes `context.WithoutCancel` so RPC
+  return does not kill the session proxy; explicit `cleanup()`/`CloseSession` controls its lifetime.
 - Handler validates method/path/token constant-time, maps path preserving upstream base path and
   query, reads request body up to 64 MiB, rewrites JSON only if repair occurs, updates
   `Content-Length`, strips hop-by-hop and `Accept-Encoding` (sets `identity`).

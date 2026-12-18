@@ -54,6 +54,9 @@ type sessionProxy struct {
 }
 
 func newSessionProxy(ctx context.Context, upstream *url.URL, opts WrapOptions, cache *sessionCache) (*sessionProxy, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	token, err := randomToken()
 	if err != nil {
 		return nil, err
@@ -65,7 +68,7 @@ func newSessionProxy(ctx context.Context, upstream *url.URL, opts WrapOptions, c
 	}
 	env := mergeEnv(opts.BaseEnv, opts.HarnessEnv)
 	transport, socket, gatewayHost := newUpstreamTransport(env)
-	baseCtx, cancel := context.WithCancel(context.Background())
+	baseCtx, cancel := context.WithCancel(ctx)
 	proxy := &sessionProxy{
 		upstream:    upstream,
 		token:       token,
@@ -93,6 +96,13 @@ func newSessionProxy(ctx context.Context, upstream *url.URL, opts WrapOptions, c
 	go func() {
 		defer close(proxy.done)
 		_ = proxy.server.Serve(listener)
+	}()
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = proxy.Close()
+		case <-proxy.done:
+		}
 	}()
 	return proxy, nil
 }

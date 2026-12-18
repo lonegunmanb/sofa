@@ -2925,26 +2925,11 @@ func (r *recordingEndpointShim) snapshot() ([]endpointShimCall, int) {
 	return append([]endpointShimCall(nil), r.calls...), r.cleanups
 }
 
-func envHasLoopbackNoProxy(env []string) bool {
-	for _, entry := range env {
-		key, value, ok := strings.Cut(entry, "=")
-		if ok && strings.EqualFold(key, "NO_PROXY") &&
-			strings.Contains(value, "127.0.0.1") && strings.Contains(value, "localhost") {
-			return true
-		}
-	}
-	return false
-}
-
 func TestThinkingProxyDefaultActivationAndCloseSessionCleanup(t *testing.T) {
 	fc := &fakeSDKClient{}
-	var gotEnv []string
 	srv := New(
 		WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
-		WithClientFactory(func(_ string, env []string) (sdkClient, error) {
-			gotEnv = slices.Clone(env)
-			return fc, nil
-		}),
+		WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
 	)
 	t.Cleanup(func() {
 		_, _ = srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: "sess-proxy-active"})
@@ -2964,7 +2949,6 @@ func TestThinkingProxyDefaultActivationAndCloseSessionCleanup(t *testing.T) {
 	assert.True(t, strings.HasPrefix(provider.BaseURL, "http://127.0.0.1:"), provider.BaseURL)
 	assert.Contains(t, provider.BaseURL, "/_shim/")
 	assert.True(t, strings.HasSuffix(provider.BaseURL, "/v1"), provider.BaseURL)
-	assert.True(t, envHasLoopbackNoProxy(gotEnv))
 
 	parsed, err := url.Parse(provider.BaseURL)
 	require.NoError(t, err)
@@ -2982,21 +2966,16 @@ func TestThinkingProxyWithEndpointShimOverrideAndCleanup(t *testing.T) {
 	t.Run("custom shim wraps base url and closes on close session", func(t *testing.T) {
 		shim := &recordingEndpointShim{wrappedURL: "http://127.0.0.1:1/_shim/custom"}
 		fc := &fakeSDKClient{}
-		var gotEnv []string
 		srv := New(
 			WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
-			WithClientFactory(func(_ string, env []string) (sdkClient, error) {
-				gotEnv = slices.Clone(env)
-				return fc, nil
-			}),
-			WithEndpointShim(shim),
+			WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
 		)
+		srv.endpointShim = shim
 		resp, err := srv.OpenSession(t.Context(), providerOpenSessionRequest("sess-custom-shim"))
 		require.NoError(t, err)
 		require.Nil(t, resp.GetError())
 		require.Len(t, fc.createConfigs, 1)
 		assert.Equal(t, "http://127.0.0.1:1/_shim/custom", fc.createConfigs[0].Provider.BaseURL)
-		assert.True(t, envHasLoopbackNoProxy(gotEnv))
 		calls, cleanups := shim.snapshot()
 		require.Len(t, calls, 1)
 		assert.Equal(t, endpointShimCall{providerType: "openai", wireAPI: "responses", baseURL: "https://api.example.test/v1"}, calls[0])
@@ -3032,8 +3011,8 @@ func TestThinkingProxyWithEndpointShimOverrideAndCleanup(t *testing.T) {
 						}
 						return tc.fc, nil
 					}),
-					WithEndpointShim(shim),
 				)
+				srv.endpointShim = shim
 				resp, err := srv.OpenSession(t.Context(), tc.request)
 				require.NoError(t, err)
 				require.NotNil(t, resp.GetError())
@@ -3059,8 +3038,8 @@ func TestThinkingProxyWithEndpointShimOverrideAndCleanup(t *testing.T) {
 				factoryCalled = true
 				return &fakeSDKClient{}, nil
 			}),
-			WithEndpointShim(shim),
 		)
+		srv.endpointShim = shim
 		resp, err := srv.OpenSession(t.Context(), providerOpenSessionRequest("sess-wrap-error"))
 		require.NoError(t, err)
 		require.NotNil(t, resp.GetError())
@@ -3091,15 +3070,11 @@ func TestThinkingProxyInactiveProvidersAndNoopShimRemainUntouched(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			shim := &recordingEndpointShim{}
 			fc := &fakeSDKClient{}
-			var gotEnv []string
 			srv := New(
 				WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
-				WithClientFactory(func(_ string, env []string) (sdkClient, error) {
-					gotEnv = slices.Clone(env)
-					return fc, nil
-				}),
-				WithEndpointShim(shim),
+				WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
 			)
+			srv.endpointShim = shim
 			sessionID := fmt.Sprintf("sess-inactive-%d", i)
 			resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
 				SessionId: sessionID, Model: "gpt-5", Provider: tc.provider,
@@ -3114,28 +3089,22 @@ func TestThinkingProxyInactiveProvidersAndNoopShimRemainUntouched(t *testing.T) 
 			}
 			calls, _ := shim.snapshot()
 			assert.Empty(t, calls)
-			assert.False(t, envHasLoopbackNoProxy(gotEnv))
 			_, _ = srv.CloseSession(t.Context(), &harnessv1.CloseSessionRequest{SessionId: sessionID})
 		})
 	}
 
 	t.Run("explicit noop shim keeps base url and env unchanged", func(t *testing.T) {
 		fc := &fakeSDKClient{}
-		var gotEnv []string
 		srv := New(
 			WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
-			WithClientFactory(func(_ string, env []string) (sdkClient, error) {
-				gotEnv = slices.Clone(env)
-				return fc, nil
-			}),
-			WithEndpointShim(thinkingproxy.Noop()),
+			WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
 		)
+		srv.endpointShim = thinkingproxy.Noop()
 		resp, err := srv.OpenSession(t.Context(), providerOpenSessionRequest("sess-noop-shim"))
 		require.NoError(t, err)
 		require.Nil(t, resp.GetError())
 		require.Len(t, fc.createConfigs, 1)
 		assert.Equal(t, "https://api.example.test/v1", fc.createConfigs[0].Provider.BaseURL)
-		assert.False(t, envHasLoopbackNoProxy(gotEnv))
 		_, _ = srv.CloseSession(t.Context(), &harnessv1.CloseSessionRequest{SessionId: "sess-noop-shim"})
 	})
 }

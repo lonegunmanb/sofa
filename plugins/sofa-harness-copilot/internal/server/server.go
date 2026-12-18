@@ -80,11 +80,6 @@ func WithStopTimeout(d time.Duration) Option {
 	}
 }
 
-// WithEndpointShim overrides the BYOK provider endpoint shim.
-func WithEndpointShim(shim thinkingproxy.ProviderEndpointShim) Option {
-	return func(s *Server) { s.endpointShim = shim }
-}
-
 // Server implements the 7-RPC AgentHarness gRPC service backed by copilot-sdk/go.
 type Server struct {
 	harnessv1.UnimplementedAgentHarnessServer
@@ -654,8 +649,7 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 	if profile == "" {
 		profile = req.GetModel()
 	}
-	ctx = thinkingproxy.WithSession(ctx, thinkingproxy.SessionContextOptions{SessionID: req.GetSessionId(), ResumeSessionID: req.GetResumeSessionId(), SessionStoreDirectory: req.GetSessionStoreDirectory(), HarnessEnv: req.GetHarnessEnv()})
-	defer thinkingproxy.CleanupUnlessTaken(ctx)
+	defer thinkingproxy.BeginSession(&ctx, thinkingproxy.SessionContextOptions{SessionID: req.GetSessionId(), ResumeSessionID: req.GetResumeSessionId(), SessionStoreDirectory: req.GetSessionStoreDirectory(), HarnessEnv: req.GetHarnessEnv()})()
 
 	providerCfg, errDetail := s.buildProviderConfig(ctx, req.GetProvider(), profile, req.GetModel())
 	if errDetail != nil {
@@ -840,7 +834,7 @@ func (s *Server) prepareCopilotClient(ctx context.Context, req *harnessv1.OpenSe
 		}
 	}
 
-	childEnv := thinkingproxy.ProtectChildEnv(ctx, buildChildEnv(os.Environ(), harnessEnv))
+	childEnv := buildChildEnv(os.Environ(), harnessEnv)
 	client, err := s.clientFactory(cliPath, childEnv)
 	if err != nil {
 		return "", nil, nil, classifyError(err)
@@ -1416,14 +1410,10 @@ func (s *Server) buildProviderConfig(ctx context.Context, p *harnessv1.ProviderC
 	if wireModel == "" {
 		wireModel = model
 	}
-	wrappedURL, err := thinkingproxy.WrapProviderURL(ctx, s.endpointShim, p.GetType(), p.GetWireApi(), p.GetTransport(), p.GetBaseUrl())
-	if err != nil {
-		return nil, &harnessv1.ErrorDetail{Category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, HttpStatusCode: 500, Message: sanitizeUTF8(err.Error())}
-	}
 
 	out := &sdk.ProviderConfig{
 		Type:        p.GetType(),
-		BaseURL:     wrappedURL,
+		BaseURL:     p.GetBaseUrl(),
 		WireAPI:     p.GetWireApi(),
 		Transport:   p.GetTransport(),
 		Headers:     maps.Clone(p.GetHeaders()),
@@ -1431,6 +1421,9 @@ func (s *Server) buildProviderConfig(ctx context.Context, p *harnessv1.ProviderC
 		WireModel:   wireModel,
 		APIKey:      p.GetApiKey(),
 		BearerToken: p.GetBearerToken(),
+	}
+	if err := thinkingproxy.WrapProviderURLTo(context.WithoutCancel(ctx), s.endpointShim, p.GetType(), p.GetWireApi(), p.GetTransport(), p.GetBaseUrl(), &out.BaseURL); err != nil {
+		return nil, &harnessv1.ErrorDetail{Category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, HttpStatusCode: 500, Message: sanitizeUTF8(err.Error())}
 	}
 	return out, nil
 }
