@@ -563,12 +563,14 @@ func (a *RunActor) loadGitTaskTargetLocked(ctx context.Context, req *GitTaskResu
 func (a *RunActor) handleGitTaskError(ctx context.Context, st persistedRunState, rec *nodeStateRecord, op PendingGitOpRecord, req *GitTaskResultReq) (*GitTaskResultResp, error) {
 	if isRetryableWorkGitKind(req.Kind) {
 		// A failed/lost promotion never fails the run: the ref-scoped record keeps the desired
-		// commit, drops the in-flight flag, and the next pass reconciles and retries.
-		key := workPromotionKey(op.RepoURL, op.Ref)
-		if promo, ok := st.WorkPromotions[key]; ok {
-			promo.InFlightSHA = ""
-			promo.LastError = req.ErrorMessage
-			st.WorkPromotions[key] = promo
+		// commit and its matching in-flight marker so the next pass reconciles the remote tip
+		// before launching another push. Candidate resolution has no WorkPromotions marker.
+		if isWorkPromotionKind(req.Kind) {
+			key := workPromotionKey(op.RepoURL, op.Ref)
+			if promo, ok := st.WorkPromotions[key]; ok && promo.InFlightSHA == op.BaseSHA {
+				promo.LastError = req.ErrorMessage
+				st.WorkPromotions[key] = promo
+			}
 		}
 		if err := a.saveStateLocked(ctx, st); err != nil {
 			a.mu.Unlock()

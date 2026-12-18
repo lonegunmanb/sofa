@@ -3,12 +3,14 @@ package run_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
+	gitx "github.com/lonegunmanb/sofa/internal/git/substrate"
 	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
@@ -261,23 +263,58 @@ func TestIssue106NibWorkerPromotionFailureBlocksSuccessAndDownstream(t *testing.
 		Token:        publish.Token,
 		Ref:          publish.Ref,
 		BaseSHA:      publish.BaseSHA,
-		ErrorMessage: "remote rejected promotion",
+		ErrorMessage: "connection reset after remote ref update",
 		OccurredAt:   time.Now().UTC(),
+	})
+	require.NoError(t, err)
+	for i := 0; i < 3; i++ {
+		h.pumpAsync(t, "issue106_promotion_wait_reconcile")
+	}
+	assert.Len(t, promotionTasksOfKind(disp.gitTasks(), run.GitOpPublishWorkPromotion), 1,
+		"an uncertain failed push must not launch a replacement with the cached lease before reconciliation")
+	snapshot := qcNodeSummary(t, h, "worker.w1")
+	assert.NotEqual(t, node.StatusSucceeded, snapshot.Status, "a failed promotion must keep the worker non-SUCCEEDED")
+	assert.Equal(t, 1, nibFake.submittedCount(), "a failed promotion must not dispatch downstream worker.w2")
+	assert.NotEqual(t, run.RunStatusSucceeded, qcRunStatus(t, h))
+	promo, ok := issue106ReadPersistedPromotion(t, h, workRef)
+	require.True(t, ok)
+	assert.Equal(t, issue106SHAW1, promo.InFlightSHA,
+		"an uncertain failed push must preserve its durable in-flight marker for reconciliation")
+	assert.NotEmpty(t, promo.LastError)
+
+	h.gitAdapter.setBranchSHA(issue106RepoURL, workRef, shaBase)
+	h.clock.Advance(36 * time.Second)
+	require.Eventually(t, func() bool {
+		h.pumpAsync(t, "issue106_promotion_reconcile")
+		return len(promotionTasksOfKind(disp.gitTasks(), run.GitOpReconcileWorkPromotion)) == 1
+	}, 10*time.Second, 2*time.Millisecond,
+		"an uncertain failed push must reconcile the remote tip after the grace window")
+	reconcile := promotionTasksOfKind(disp.gitTasks(), run.GitOpReconcileWorkPromotion)[0]
+	assert.Equal(t, workRef, reconcile.Ref)
+	assert.Equal(t, issue106SHAW1, reconcile.BaseSHA, "reconciliation must probe the in-flight commit")
+	assert.Len(t, promotionTasksOfKind(disp.gitTasks(), run.GitOpPublishWorkPromotion), 1,
+		"reconciliation must finish before a replacement promotion launches")
+
+	_, err = h.runActor.OnGitTaskResult(h.ctx, &run.GitTaskResultReq{
+		RunID:       h.runID,
+		NodeAddr:    reconcile.NodeAddr,
+		Kind:        reconcile.Kind,
+		Token:       reconcile.Token,
+		Ref:         reconcile.Ref,
+		BaseSHA:     reconcile.BaseSHA,
+		ResolvedSHA: shaBase,
+		OccurredAt:  time.Now().UTC(),
 	})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		h.pumpAsync(t, "issue106_promotion_retry")
 		return len(promotionTasksOfKind(disp.gitTasks(), run.GitOpPublishWorkPromotion)) == 2
-	}, 10*time.Second, 2*time.Millisecond, "a failed promotion must be retried")
-
-	snapshot := qcNodeSummary(t, h, "worker.w1")
-	assert.NotEqual(t, node.StatusSucceeded, snapshot.Status, "a failed promotion must keep the worker non-SUCCEEDED")
-	assert.Equal(t, 1, nibFake.submittedCount(), "a failed promotion must not dispatch downstream worker.w2")
-	assert.NotEqual(t, run.RunStatusSucceeded, qcRunStatus(t, h))
+	}, 10*time.Second, 2*time.Millisecond, "a reconciled promotion must be retried")
 
 	publishes := promotionTasksOfKind(disp.gitTasks(), run.GitOpPublishWorkPromotion)
 	retry := publishes[len(publishes)-1]
 	assert.Equal(t, issue106SHAW1, retry.BaseSHA)
+	assert.Equal(t, shaBase, retry.ExpectedOldSHA, "the reconciled remote tip must become the retry lease")
 	issue106CompletePromotion(t, h, retry, issue106SHAW1)
 	require.Eventually(t, func() bool {
 		h.pumpAsync(t, "issue106_retry_confirmed")
@@ -333,6 +370,75 @@ func TestIssue106NibWorkerLostPromotionCallbackReconcilesRemoteTip(t *testing.T)
 	assert.Equal(t, publish.Ref, replacement.Ref)
 }
 
+func TestIssue106NibWorkerFailedPromotionReconcilePreservesInFlight(t *testing.T) {
+	t.Parallel()
+	h, nibFake, disp := startIssue106NibRun(t, "run-106-nib-reconcile-failure")
+
+	_, workRef, resolve := issue106AdvanceToResolve(t, h, nibFake, disp)
+	issue106ResolveCandidate(t, h, disp, resolve, workRef)
+	require.Len(t, promotionTasksOfKind(disp.gitTasks(), run.GitOpPublishWorkPromotion), 1)
+
+	h.gitAdapter.setBranchSHA(issue106RepoURL, workRef, shaBase)
+	h.clock.Advance(36 * time.Second)
+	require.Eventually(t, func() bool {
+		h.pumpAsync(t, "issue106_lost_promotion_reconcile")
+		return len(promotionTasksOfKind(disp.gitTasks(), run.GitOpReconcileWorkPromotion)) == 1
+	}, 10*time.Second, 2*time.Millisecond)
+	firstReconcile := promotionTasksOfKind(disp.gitTasks(), run.GitOpReconcileWorkPromotion)[0]
+
+	_, err := h.runActor.OnGitTaskResult(h.ctx, &run.GitTaskResultReq{
+		RunID:        h.runID,
+		NodeAddr:     firstReconcile.NodeAddr,
+		Kind:         firstReconcile.Kind,
+		Token:        firstReconcile.Token,
+		Ref:          firstReconcile.Ref,
+		BaseSHA:      firstReconcile.BaseSHA,
+		ErrorMessage: "remote ref lookup timed out",
+		OccurredAt:   time.Now().UTC(),
+	})
+	require.NoError(t, err)
+	for i := 0; i < 3; i++ {
+		h.pumpAsync(t, "issue106_reconcile_failed_in_flight")
+	}
+	assert.Len(t, promotionTasksOfKind(disp.gitTasks(), run.GitOpPublishWorkPromotion), 1,
+		"a failed remote-tip probe must not launch a replacement with the cached lease")
+	assert.Len(t, promotionTasksOfKind(disp.gitTasks(), run.GitOpReconcileWorkPromotion), 1,
+		"a failed probe must not relaunch a second probe within the grace window")
+	promo, ok := issue106ReadPersistedPromotion(t, h, workRef)
+	require.True(t, ok)
+	assert.Equal(t, issue106SHAW1, promo.InFlightSHA,
+		"a failed remote-tip probe must preserve the matching in-flight marker")
+	assert.NotEmpty(t, promo.LastError)
+	assert.Equal(t, 1, nibFake.submittedCount())
+
+	h.clock.Advance(36 * time.Second)
+	require.Eventually(t, func() bool {
+		h.pumpAsync(t, "issue106_reconcile_retry")
+		return len(promotionTasksOfKind(disp.gitTasks(), run.GitOpReconcileWorkPromotion)) == 2
+	}, 10*time.Second, 2*time.Millisecond, "the failed probe must retry after the grace window")
+	secondReconcile := promotionTasksOfKind(disp.gitTasks(), run.GitOpReconcileWorkPromotion)[1]
+	_, err = h.runActor.OnGitTaskResult(h.ctx, &run.GitTaskResultReq{
+		RunID:       h.runID,
+		NodeAddr:    secondReconcile.NodeAddr,
+		Kind:        secondReconcile.Kind,
+		Token:       secondReconcile.Token,
+		Ref:         secondReconcile.Ref,
+		BaseSHA:     secondReconcile.BaseSHA,
+		ResolvedSHA: shaBase,
+		OccurredAt:  time.Now().UTC(),
+	})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		h.pumpAsync(t, "issue106_reconcile_recovered")
+		return len(promotionTasksOfKind(disp.gitTasks(), run.GitOpPublishWorkPromotion)) == 2
+	}, 10*time.Second, 2*time.Millisecond)
+
+	publishes := promotionTasksOfKind(disp.gitTasks(), run.GitOpPublishWorkPromotion)
+	assert.Equal(t, shaBase, publishes[1].ExpectedOldSHA,
+		"the recovered remote tip must become the replacement lease")
+	assert.Equal(t, issue106SHAW1, publishes[1].BaseSHA)
+}
+
 type issue106PersistedNode struct {
 	Status               node.NodeStatus `json:"status"`
 	WorkPromotionPending bool            `json:"work_promotion_pending"`
@@ -341,12 +447,25 @@ type issue106PersistedNode struct {
 }
 
 type issue106PersistedPromotion struct {
-	InFlightSHA string `json:"in_flight_sha"`
-	PromotedSHA string `json:"promoted_sha"`
-	LastError   string `json:"last_error"`
+	RepoURL       string    `json:"repo_url"`
+	TargetRef     string    `json:"target_ref"`
+	DesiredSHA    string    `json:"desired_sha,omitempty"`
+	InFlightSHA   string    `json:"in_flight_sha,omitempty"`
+	PromotedSHA   string    `json:"promoted_sha,omitempty"`
+	InFlightEpoch uint64    `json:"in_flight_epoch,omitempty"`
+	StartedAt     time.Time `json:"started_at,omitempty"`
+	LastError     string    `json:"last_error,omitempty"`
 }
 
 func startIssue106SyncNibRun(t *testing.T, runID string) (*runHarness, *issue106NibClient) {
+	t.Helper()
+	h, nibFake := startIssue106SyncNibRunWithAdapter(t, runID, newIssue106RecordingGitAdapter())
+	return h, nibFake
+}
+
+func startIssue106SyncNibRunWithAdapter(
+	t *testing.T, runID string, adapter *issue106RecordingGitAdapter,
+) (*runHarness, *issue106NibClient) {
 	t.Helper()
 	nibFake := newIssue106NibClient()
 	h := newRunHarnessTunedWithDeps(t, runID, nil, func(opts *run.RunOptions) {
@@ -354,7 +473,9 @@ func startIssue106SyncNibRun(t *testing.T, runID string) (*runHarness, *issue106
 		opts.NibBridge = run.NewNibTaskBridge(nibFake, func() time.Time { return time.Now().UTC() })
 		opts.TaskDispatcher = nil
 		opts.RelayPublisher = nil
+		opts.GitAdapter = adapter
 	})
+	h.gitAdapter = adapter.fakeGitAdapter
 	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, runID, map[string]string{
 		"main.sofa.hcl": branchSyncPlan,
 	})
@@ -366,6 +487,189 @@ func startIssue106SyncNibRun(t *testing.T, runID string) (*runHarness, *issue106
 	require.NoError(t, err)
 	require.Equal(t, 1, nibFake.submittedCount(), "start must submit worker.w1 through nib")
 	return h, nibFake
+}
+
+type issue106GitCall struct {
+	op     string
+	repo   string
+	ref    string
+	detail string
+}
+
+// issue106RecordingGitAdapter wraps the standard fake with target-scoped call recording and the
+// two failure modes a real remote exhibits: a push that lands before its response is lost, and a
+// transient remote-tip read timeout.
+type issue106RecordingGitAdapter struct {
+	*fakeGitAdapter
+	mu             sync.Mutex
+	calls          []issue106GitCall
+	probeFailures  map[string]int
+	loseAnchorOnce map[string]bool
+}
+
+func newIssue106RecordingGitAdapter() *issue106RecordingGitAdapter {
+	return &issue106RecordingGitAdapter{fakeGitAdapter: newFakeGitAdapter()}
+}
+
+func (a *issue106RecordingGitAdapter) record(call issue106GitCall) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.calls = append(a.calls, call)
+}
+
+func (a *issue106RecordingGitAdapter) failNextProbe(repoURL, targetRef string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.probeFailures == nil {
+		a.probeFailures = make(map[string]int)
+	}
+	a.probeFailures[repoURL+"\x00"+targetRef] = 1
+}
+
+func (a *issue106RecordingGitAdapter) loseNextAnchorResponse(repoURL, targetRef string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.loseAnchorOnce == nil {
+		a.loseAnchorOnce = make(map[string]bool)
+	}
+	a.loseAnchorOnce[repoURL+"\x00"+targetRef] = true
+}
+
+func (a *issue106RecordingGitAdapter) callsFor(repoURL, targetRef string) []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]string, 0, len(a.calls))
+	for _, call := range a.calls {
+		if call.repo != repoURL || call.ref != targetRef {
+			continue
+		}
+		switch call.op {
+		case "anchor":
+			out = append(out, "anchor("+call.detail+")")
+		case "probe":
+			out = append(out, "probe")
+		}
+	}
+	return out
+}
+
+func (a *issue106RecordingGitAdapter) AnchorBranchAtCommit(
+	ctx context.Context, repoURL, commitSHA, targetBranch, expectedOldSHA string, auth git.AuthConfig,
+) error {
+	a.record(issue106GitCall{op: "anchor", repo: repoURL, ref: targetBranch, detail: expectedOldSHA})
+	key := repoURL + "\x00" + targetBranch
+	a.mu.Lock()
+	loseResponse := a.loseAnchorOnce[key]
+	delete(a.loseAnchorOnce, key)
+	a.mu.Unlock()
+	if loseResponse {
+		if err := a.fakeGitAdapter.AnchorBranchAtCommit(ctx, repoURL, commitSHA, targetBranch, expectedOldSHA, auth); err != nil {
+			return err
+		}
+		return errors.New("connection reset after remote ref update")
+	}
+	return a.fakeGitAdapter.AnchorBranchAtCommit(ctx, repoURL, commitSHA, targetBranch, expectedOldSHA, auth)
+}
+
+func (a *issue106RecordingGitAdapter) BranchContainsSHA(
+	ctx context.Context, repoURL, remoteBranch, targetSHA string, auth git.AuthConfig,
+) (string, bool, error) {
+	a.record(issue106GitCall{op: "probe", repo: repoURL, ref: remoteBranch, detail: targetSHA})
+	key := repoURL + "\x00" + remoteBranch
+	a.mu.Lock()
+	remaining := a.probeFailures[key]
+	if remaining > 0 {
+		a.probeFailures[key] = remaining - 1
+	}
+	a.mu.Unlock()
+	if remaining > 0 {
+		return "", false, errors.New("remote ref lookup timed out")
+	}
+	return a.fakeGitAdapter.BranchContainsSHA(ctx, repoURL, remoteBranch, targetSHA, auth)
+}
+
+func issue106MutatePersistedRunState(t *testing.T, h *runHarness, mutate func(root map[string]json.RawMessage)) {
+	t.Helper()
+	h.runSM.mu.Lock()
+	defer h.runSM.mu.Unlock()
+	for key, raw := range h.runSM.persisted {
+		var root map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &root); err != nil {
+			continue
+		}
+		rawNodes, ok := root["nodes"]
+		if !ok {
+			continue
+		}
+		var nodes map[string]json.RawMessage
+		if err := json.Unmarshal(rawNodes, &nodes); err != nil {
+			continue
+		}
+		if _, ok := nodes["worker.w1"]; !ok {
+			continue
+		}
+		mutate(root)
+		updated, err := json.Marshal(root)
+		require.NoError(t, err)
+		h.runSM.persisted[key] = updated
+		return
+	}
+	t.Fatalf("persisted run state for worker.w1 not found")
+}
+
+func issue106SetPersistedNodeCommitSHA(t *testing.T, h *runHarness, canon, sha string) {
+	t.Helper()
+	issue106MutatePersistedRunState(t, h, func(root map[string]json.RawMessage) {
+		var nodes map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(root["nodes"], &nodes))
+		var rec map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(nodes[canon], &rec))
+		rawSHA, err := json.Marshal(sha)
+		require.NoError(t, err)
+		rec["commit_sha"] = rawSHA
+		nodes[canon], err = json.Marshal(rec)
+		require.NoError(t, err)
+		root["nodes"], err = json.Marshal(nodes)
+		require.NoError(t, err)
+	})
+}
+
+func issue106SeedPersistedPromotions(t *testing.T, h *runHarness, seeds map[string]issue106PersistedPromotion) {
+	t.Helper()
+	issue106MutatePersistedRunState(t, h, func(root map[string]json.RawMessage) {
+		promotions := make(map[string]issue106PersistedPromotion)
+		if raw, ok := root["work_promotions"]; ok && len(raw) > 0 && string(raw) != "null" {
+			require.NoError(t, json.Unmarshal(raw, &promotions))
+		}
+		for key, seed := range seeds {
+			promotions[key] = seed
+		}
+		raw, err := json.Marshal(promotions)
+		require.NoError(t, err)
+		root["work_promotions"] = raw
+	})
+}
+
+func issue106ReadPersistedPromotionByKey(t *testing.T, h *runHarness, key string) (issue106PersistedPromotion, bool) {
+	t.Helper()
+	h.runSM.mu.Lock()
+	raw := make([][]byte, 0, len(h.runSM.persisted))
+	for _, data := range h.runSM.persisted {
+		raw = append(raw, append([]byte(nil), data...))
+	}
+	h.runSM.mu.Unlock()
+	for _, data := range raw {
+		var st struct {
+			WorkPromotions map[string]issue106PersistedPromotion `json:"work_promotions"`
+		}
+		if err := json.Unmarshal(data, &st); err != nil {
+			continue
+		}
+		if promo, ok := st.WorkPromotions[key]; ok {
+			return promo, true
+		}
+	}
+	return issue106PersistedPromotion{}, false
 }
 
 func issue106ReadPersistedNode(t *testing.T, h *runHarness, canon string) issue106PersistedNode {
@@ -473,12 +777,14 @@ func TestIssue106SyncPromotionFailureRemainsRetryable(t *testing.T) {
 	assert.Equal(t, issue106SHAW1, rec.CommitSHA)
 	promo, ok := issue106ReadPersistedPromotion(t, h, workRef)
 	require.True(t, ok, "the failed promotion must remain in the durable ledger")
-	assert.Empty(t, promo.InFlightSHA, "a failed promotion must drop the in-flight marker so it retries immediately")
+	assert.Equal(t, issue106SHAW1, promo.InFlightSHA,
+		"an uncertain push failure must keep the in-flight marker until the remote tip is probed")
 	assert.NotEmpty(t, promo.LastError)
 	_, anchored := h.gitAdapter.knownBranch(issue106RepoURL, workRef)
 	assert.False(t, anchored, "the failed push must not confirm the shared work ref")
 	assert.Equal(t, 1, nibFake.submittedCount(), "a failed promotion must not dispatch downstream worker.w2")
 
+	h.clock.Advance(36 * time.Second)
 	resp, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "issue106_sync_promotion_retry"})
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusRunning, resp.Status)
@@ -489,4 +795,167 @@ func TestIssue106SyncPromotionFailureRemainsRetryable(t *testing.T) {
 	assert.Equal(t, node.StatusSucceeded, rec.Status)
 	assert.False(t, rec.WorkPromotionPending)
 	assert.Equal(t, 2, nibFake.submittedCount(), "downstream worker.w2 must dispatch only after the retry confirms")
+}
+
+// TestIssue106SyncLostPromotionReconcilesRemoteTipBeforeRetry locks in Issue #106 R1's lost-push
+// convergence rule for the synchronous path: an uncertain push error and a failed remote-tip read
+// both retain the durable in-flight marker, so the next reconcile probes the remote tip before any
+// replacement push and leases the observed tip when it differs.
+func TestIssue106SyncLostPromotionReconcilesRemoteTipBeforeRetry(t *testing.T) {
+	t.Parallel()
+	const (
+		otherRepo = "https://github.com/example/other.git"
+		desired   = "1111111111111111111111111111111111111111"
+		oldTip    = "2222222222222222222222222222222222222222"
+		remoteTip = "4444444444444444444444444444444444444444"
+	)
+	type testCase struct {
+		name             string
+		firstCalls       []string
+		allCalls         []string
+		firstTip         string
+		firstPromotedSHA string
+		setup            func(
+			t *testing.T, h *runHarness, nibFake *issue106NibClient,
+			adapter *issue106RecordingGitAdapter, workRef string,
+		) (mainKey, siblingKey string, sibling issue106PersistedPromotion)
+	}
+	cases := []testCase{
+		{
+			name:       "push_succeeds_but_response_is_lost",
+			firstCalls: []string{"anchor()"},
+			allCalls:   []string{"anchor()", "probe"},
+			firstTip:   desired,
+			setup: func(
+				_ *testing.T, _ *runHarness, _ *issue106NibClient,
+				adapter *issue106RecordingGitAdapter, workRef string,
+			) (string, string, issue106PersistedPromotion) {
+				adapter.loseNextAnchorResponse(issue106RepoURL, workRef)
+				return "", "", issue106PersistedPromotion{}
+			},
+		},
+		{
+			name:             "in_flight_probe_fails_then_observes_different_remote_tip",
+			firstCalls:       []string{"probe"},
+			allCalls:         []string{"probe", "probe", "anchor(" + remoteTip + ")"},
+			firstTip:         remoteTip,
+			firstPromotedSHA: oldTip,
+			setup: func(
+				t *testing.T, h *runHarness, nibFake *issue106NibClient,
+				adapter *issue106RecordingGitAdapter, workRef string,
+			) (string, string, issue106PersistedPromotion) {
+				candidate := runner.AttemptScopedBranch(
+					git.CandidateBranchName(h.runID, "worker.w1", 1), 1, 1)
+				h.gitAdapter.failResolveOnce(issue106RepoURL, candidate)
+				resp, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "issue106_adoption_gate"})
+				require.NoError(t, err)
+				assert.Equal(t, run.RunStatusRunning, resp.Status)
+				rec := issue106ReadPersistedNode(t, h, "worker.w1")
+				assert.True(t, rec.WorkPromotionPending, "the failed candidate resolution must persist the adoption gate")
+				assert.Empty(t, rec.CommitSHA)
+				assert.Equal(t, 1, nibFake.submittedCount())
+
+				mainKey := gitx.NormalizeRepoURL(issue106RepoURL) + "\x00" + workRef
+				siblingKey := gitx.NormalizeRepoURL(otherRepo) + "\x00" + workRef
+				startedAt := h.clock.Now().Add(-36 * time.Second)
+				sibling := issue106PersistedPromotion{
+					RepoURL:       otherRepo,
+					TargetRef:     workRef,
+					DesiredSHA:    desired,
+					InFlightSHA:   desired,
+					PromotedSHA:   oldTip,
+					InFlightEpoch: 1,
+					StartedAt:     startedAt,
+				}
+				issue106SetPersistedNodeCommitSHA(t, h, "worker.w1", desired)
+				issue106SeedPersistedPromotions(t, h, map[string]issue106PersistedPromotion{
+					mainKey: {
+						RepoURL:       issue106RepoURL,
+						TargetRef:     workRef,
+						DesiredSHA:    desired,
+						InFlightSHA:   desired,
+						PromotedSHA:   oldTip,
+						InFlightEpoch: 1,
+						StartedAt:     startedAt,
+					},
+					siblingKey: sibling,
+				})
+				h.gitAdapter.setBranchSHA(issue106RepoURL, workRef, remoteTip)
+				adapter.failNextProbe(issue106RepoURL, workRef)
+				return mainKey, siblingKey, sibling
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runID := "qc106-r2-" + tc.name
+			adapter := newIssue106RecordingGitAdapter()
+			h, nibFake := startIssue106SyncNibRunWithAdapter(t, runID, adapter)
+			candidate := runner.AttemptScopedBranch(
+				git.CandidateBranchName(runID, "worker.w1", 1), 1, 1)
+			workRef := git.WorkBranchName(runID, "worker.w1")
+			h.gitAdapter.setBranchSHA(issue106RepoURL, candidate, desired)
+			nibFake.completeSubmitted(1)
+
+			mainKey, siblingKey, sibling := tc.setup(t, h, nibFake, adapter, workRef)
+			if mainKey == "" {
+				mainKey = gitx.NormalizeRepoURL(issue106RepoURL) + "\x00" + workRef
+			}
+
+			resp, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "issue106_lost_promotion_first"})
+			require.NoError(t, err)
+			assert.Equal(t, run.RunStatusRunning, resp.Status)
+			assert.Equal(t, run.RunStatusRunning, qcRunStatus(t, h))
+			rec := issue106ReadPersistedNode(t, h, "worker.w1")
+			assert.Equal(t, node.StatusRunning, rec.Status)
+			assert.True(t, rec.WorkPromotionPending)
+			assert.Equal(t, desired, rec.CommitSHA)
+			assert.Equal(t, 1, nibFake.submittedCount(),
+				"downstream worker.w2 must stay blocked while the promotion outcome is uncertain")
+			promo, ok := issue106ReadPersistedPromotionByKey(t, h, mainKey)
+			require.True(t, ok, "the promotion ledger must remain durable after a failed step")
+			assert.Equal(t, desired, promo.DesiredSHA)
+			assert.Equal(t, desired, promo.InFlightSHA,
+				"an uncertain push or probe failure must preserve the matching in-flight marker")
+			assert.Equal(t, uint64(1), promo.InFlightEpoch)
+			assert.Equal(t, tc.firstPromotedSHA, promo.PromotedSHA,
+				"a failed probe must not overwrite the last confirmed lease")
+			assert.NotEmpty(t, promo.LastError)
+			assert.Equal(t, tc.firstCalls, adapter.callsFor(issue106RepoURL, workRef))
+			tip, ok := h.gitAdapter.knownBranch(issue106RepoURL, workRef)
+			require.True(t, ok)
+			assert.Equal(t, tc.firstTip, tip)
+			require.True(t, h.remSched.isRegistered(run.DefaultReconcileReminderName),
+				"a retryable promotion failure must leave the reconcile reminder armed")
+			if siblingKey != "" {
+				gotSibling, found := issue106ReadPersistedPromotionByKey(t, h, siblingKey)
+				require.True(t, found)
+				assert.Equal(t, sibling, gotSibling,
+					"a sibling repo with the same target ref must remain unchanged")
+			}
+
+			h.clock.Advance(36 * time.Second)
+			h.pumpReconcile(t)
+
+			rec = issue106ReadPersistedNode(t, h, "worker.w1")
+			assert.Equal(t, node.StatusSucceeded, rec.Status)
+			assert.False(t, rec.WorkPromotionPending)
+			assert.Equal(t, desired, rec.CommitSHA)
+			tip, ok = h.gitAdapter.knownBranch(issue106RepoURL, workRef)
+			require.True(t, ok)
+			assert.Equal(t, desired, tip)
+			assert.Equal(t, 2, nibFake.submittedCount(),
+				"downstream worker.w2 must dispatch once the exact promotion confirms")
+			assert.Equal(t, tc.allCalls, adapter.callsFor(issue106RepoURL, workRef))
+			if siblingKey != "" {
+				gotSibling, found := issue106ReadPersistedPromotionByKey(t, h, siblingKey)
+				require.True(t, found)
+				assert.Equal(t, sibling, gotSibling,
+					"reconciling one repo must never mutate a sibling repo record")
+				assert.Empty(t, adapter.callsFor(otherRepo, workRef),
+					"reconciliation must never touch a sibling repo")
+			}
+		})
+	}
 }

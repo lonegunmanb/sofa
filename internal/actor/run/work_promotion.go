@@ -452,15 +452,19 @@ func (a *RunActor) publishWorkPromotions(ctx context.Context, actions []workProm
 	if !ok {
 		cause := fmt.Errorf("git adapter %T cannot publish work promotions", a.opts.GitAdapter)
 		if len(reconciles) > 0 {
+			// The earlier push may already have reached the remote; preserve the in-flight
+			// intent so a later configured adapter reconciles the remote tip first.
 			return a.failWorkPromotion(ctx, reconciles[0].repoURL, reconciles[0].targetRef, reconciles[0].inFlightSHA, cause)
 		}
-		return a.failWorkPromotion(ctx, actions[0].repoURL, actions[0].targetRef, actions[0].sha, cause)
+		return a.failWorkPromotionDefinite(ctx, actions[0].repoURL, actions[0].targetRef, actions[0].sha, cause)
 	}
 	for _, rec := range reconciles {
 		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		tip, _, err := promoter.BranchContainsSHA(stepCtx, rec.repoURL, rec.targetRef, rec.inFlightSHA, nibexecutor.AuthConfig{})
 		cancel()
 		if err != nil {
+			// Preserve InFlightSHA so the next pass probes the remote tip again instead of
+			// dropping the only marker and pushing with a stale cached lease.
 			return a.failWorkPromotion(ctx, rec.repoURL, rec.targetRef, rec.inFlightSHA,
 				fmt.Errorf("reconcile work promotion %s: %w", rec.targetRef, err))
 		}
@@ -471,12 +475,15 @@ func (a *RunActor) publishWorkPromotions(ctx context.Context, actions []workProm
 	for _, act := range actions {
 		auth, err := a.resolveWorkPromotionAuth(ctx, act.tokenRef, act.sshKeyRef)
 		if err != nil {
-			return a.failWorkPromotion(ctx, act.repoURL, act.targetRef, act.sha, err)
+			// No push was attempted, so the cached lease is still authoritative.
+			return a.failWorkPromotionDefinite(ctx, act.repoURL, act.targetRef, act.sha, err)
 		}
 		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		err = promoter.AnchorBranchAtCommit(stepCtx, act.repoURL, act.sha, act.targetRef, act.expectedOldSHA, auth)
 		cancel()
 		if err != nil {
+			// A failed push has an uncertain remote outcome; the ref may already have moved.
+			// Preserve InFlightSHA so the next pass probes the remote tip before re-pushing.
 			return a.failWorkPromotion(ctx, act.repoURL, act.targetRef, act.sha,
 				fmt.Errorf("promote %s to %s: %w", act.sha, act.targetRef, err))
 		}
@@ -487,18 +494,30 @@ func (a *RunActor) publishWorkPromotions(ctx context.Context, actions []workProm
 	return nil
 }
 
-// failWorkPromotion clears the in-flight marker so the next reconcile relaunches the promotion
-// immediately, then reports the failure as retryable.
+// failWorkPromotion records a failed push or remote-tip probe as retryable while preserving the
+// matching in-flight marker. The remote outcome is uncertain, so the next reconcile must probe
+// the remote tip before launching another push.
 func (a *RunActor) failWorkPromotion(ctx context.Context, repoURL, targetRef, inFlightSHA string, cause error) error {
-	if err := a.recordWorkPromotionFailure(ctx, repoURL, targetRef, inFlightSHA, cause); err != nil {
+	if err := a.recordWorkPromotionFailure(ctx, repoURL, targetRef, inFlightSHA, cause, false); err != nil {
 		return err
 	}
 	return &workPromotionRetryError{err: cause}
 }
 
-// recordWorkPromotionFailure drops only the matching in-flight intent; a newer promotion intent
-// that replaced it must not be cleared by a stale failure.
-func (a *RunActor) recordWorkPromotionFailure(ctx context.Context, repoURL, targetRef, inFlightSHA string, cause error) error {
+// failWorkPromotionDefinite clears the matching in-flight marker when no remote write could have
+// occurred (for example a missing adapter or credential resolution failure), allowing immediate
+// retry with the cached lease.
+func (a *RunActor) failWorkPromotionDefinite(ctx context.Context, repoURL, targetRef, inFlightSHA string, cause error) error {
+	if err := a.recordWorkPromotionFailure(ctx, repoURL, targetRef, inFlightSHA, cause, true); err != nil {
+		return err
+	}
+	return &workPromotionRetryError{err: cause}
+}
+
+// recordWorkPromotionFailure updates only the matching in-flight intent; a newer promotion intent
+// that replaced it must not be clobbered by a stale failure. Unless clearInFlight is set, the
+// durable marker is preserved so the next pass reconciles the remote tip before retrying.
+func (a *RunActor) recordWorkPromotionFailure(ctx context.Context, repoURL, targetRef, inFlightSHA string, cause error, clearInFlight bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	st, exists, err := a.loadStateLocked(ctx)
@@ -510,7 +529,9 @@ func (a *RunActor) recordWorkPromotionFailure(ctx context.Context, repoURL, targ
 	if !ok || promo.InFlightSHA != inFlightSHA {
 		return nil
 	}
-	promo.InFlightSHA = ""
+	if clearInFlight {
+		promo.InFlightSHA = ""
+	}
 	promo.LastError = cause.Error()
 	st.WorkPromotions[key] = promo
 	return a.saveStateLocked(ctx, st)
