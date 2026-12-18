@@ -97,7 +97,7 @@ func TestStartExecutionRejectsMissingTask(t *testing.T) {
 	st := NewState()
 	verdict, resp := StartExecution(&st, &tasktypes.StartExecutionReq{
 		TaskID: "missing", Generation: 1, Attempt: 1, LeaseID: "lease-1",
-	}, time.Now().UTC())
+	}, time.Date(2026, 12, 18, 8, 5, 0, 0, time.UTC))
 	assert.Equal(t, StartExecutionRejected, verdict)
 	require.NotNil(t, resp)
 	assert.False(t, resp.Accepted)
