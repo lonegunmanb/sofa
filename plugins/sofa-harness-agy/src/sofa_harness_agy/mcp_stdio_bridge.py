@@ -9,9 +9,17 @@ import socket
 import sys
 from typing import Any, BinaryIO
 
+try:
+    from .utf8_guard import sanitize_json_value
+except ImportError:
+    try:
+        from sofa_harness_agy.utf8_guard import sanitize_json_value
+    except ImportError:
+        from utf8_guard import sanitize_json_value
+
 
 def _bridge_rpc(port: int, payload: dict[str, Any]) -> dict[str, Any]:
-    raw = (json.dumps(payload) + "\n").encode("utf-8")
+    raw = (json.dumps(sanitize_json_value(payload)) + "\n").encode("utf-8")
     with socket.create_connection(("127.0.0.1", port), timeout=300.0) as sock:
         sock.sendall(raw)
         buf = bytearray()
@@ -25,7 +33,7 @@ def _bridge_rpc(port: int, payload: dict[str, Any]) -> dict[str, Any]:
     line = bytes(buf).split(b"\n", 1)[0]
     if not line:
         raise RuntimeError("empty response from sofa host-tool bridge")
-    return json.loads(line.decode("utf-8"))
+    return sanitize_json_value(json.loads(line.decode("utf-8", errors="replace")))
 
 
 def _read_mcp_message(stdin: BinaryIO) -> tuple[dict[str, Any] | None, str]:
@@ -46,12 +54,12 @@ def _read_mcp_message(stdin: BinaryIO) -> tuple[dict[str, Any] | None, str]:
             body = stdin.read(length)
             if not body:
                 return None, "lsp"
-            return json.loads(body.decode("utf-8")), "lsp"
-        return json.loads(stripped.decode("utf-8")), "ndjson"
+            return sanitize_json_value(json.loads(body.decode("utf-8", errors="replace"))), "lsp"
+        return sanitize_json_value(json.loads(stripped.decode("utf-8", errors="replace"))), "ndjson"
 
 
 def _write_mcp_message(stdout: BinaryIO, obj: dict[str, Any], framing: str) -> None:
-    raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    raw = json.dumps(sanitize_json_value(obj), separators=(",", ":")).encode("utf-8")
     if framing == "lsp":
         header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
         stdout.write(header + raw)
@@ -70,13 +78,20 @@ def main() -> int:
     stdout = sys.stdout.buffer
 
     while True:
-        msg, framing = _read_mcp_message(stdin)
+        try:
+            msg, framing = _read_mcp_message(stdin)
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            continue
         if msg is None:
             return 0
+        if not isinstance(msg, dict):
+            continue
 
         method = msg.get("method", "")
         msg_id = msg.get("id")
-        params = msg.get("params") or {}
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            params = {}
 
         # JSON-RPC notifications have no id and expect no response.
         if msg_id is None:

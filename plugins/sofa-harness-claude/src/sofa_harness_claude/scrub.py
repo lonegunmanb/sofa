@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from sofa_harness_claude.utf8_guard import sanitize_utf8
+
 REDACTED = "[REDACTED]"
 
 # Provider token shapes: Anthropic keys, generic sk-* keys and bearer headers.
@@ -48,7 +50,7 @@ class Scrubber:
                 out = out.replace(literal, REDACTED)
         for pattern in _TOKEN_PATTERNS:
             out = pattern.sub(REDACTED, out)
-        return out
+        return sanitize_utf8(out)
 
     def scrub_bytes(self, payload: bytes) -> bytes:
         if not payload:

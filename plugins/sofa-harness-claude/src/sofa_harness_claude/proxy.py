@@ -144,12 +144,14 @@ class AuthProxy:
         try:
             async with client.stream(method, url, headers=request_headers, content=body) as upstream:
                 # Constraint 1: a 3xx is relayed verbatim, never followed.
-                status_line = f"HTTP/1.1 {upstream.status_code} {upstream.reason_phrase}\r\n".encode("latin-1")
+                status_line = f"HTTP/1.1 {upstream.status_code} {upstream.reason_phrase}\r\n".encode(
+                    "latin-1", errors="replace"
+                )
                 writer.write(status_line)
                 for name, value in upstream.headers.multi_items():
                     if name.lower() in STRIPPED_RESPONSE_HEADERS:
                         continue
-                    writer.write(f"{name}: {value}\r\n".encode("latin-1"))
+                    writer.write(f"{name}: {value}\r\n".encode("latin-1", errors="replace"))
                 writer.write(b"transfer-encoding: chunked\r\n\r\n")
                 await writer.drain()
 
