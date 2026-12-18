@@ -196,6 +196,210 @@ func TestNibNodeDetailProjectsSessionRuntimeAndSkipsLegacyDigest(t *testing.T) {
 	assert.Equal(t, callsBefore, state.taskEventCalls, "board-only projection must not read nib task events")
 }
 
+func TestNibRuntimeIgnoresStaleLegacyEpoch(t *testing.T) {
+	const (
+		runID      = "run-1"
+		taskID     = "task-1"
+		generation = uint64(2)
+		runEpoch   = uint64(2)
+	)
+	eventAt := func(nodeAddr string, epoch uint64, sessionID string, round int, input int64) tasktypes.TaskLogEvent {
+		return tasktypes.TaskLogEvent{
+			Timestamp:   time.Date(2026, 4, 5, 0, 0, 1, 0, time.UTC),
+			RunID:       runID,
+			NodeAddr:    nodeAddr,
+			Epoch:       epoch,
+			Kind:        "assistant_usage",
+			SessionRole: "worker",
+			SessionID:   sessionID,
+			Round:       round,
+			Usage:       &tasktypes.TaskLogUsage{InputTokens: input},
+		}
+	}
+	cases := []struct {
+		name        string
+		nodeAddr    string
+		legacyEpoch uint64
+		legacyState node.NodeStatus
+		events      []tasktypes.TaskLogEvent
+		wantRuntime bool
+	}{
+		{
+			name:        "stale legacy epoch is ignored",
+			nodeAddr:    "worker.one",
+			legacyEpoch: 1,
+			legacyState: node.StatusQueuedSlot,
+			events: []tasktypes.TaskLogEvent{
+				eventAt("worker.one", 1, "stale-session", 9, 99),
+				eventAt("worker.one", 2, "nib-session", 2, 10),
+			},
+			wantRuntime: true,
+		},
+		{
+			name:        "legacy epoch zero uses run epoch",
+			nodeAddr:    "worker.zero",
+			legacyEpoch: 0,
+			legacyState: node.StatusQueuedSlot,
+			events:      []tasktypes.TaskLogEvent{eventAt("worker.zero", 2, "nib-session", 2, 10)},
+			wantRuntime: true,
+		},
+		{
+			name:        "matching epochs project runtime",
+			nodeAddr:    "worker.match",
+			legacyEpoch: 2,
+			legacyState: node.StatusRunning,
+			events:      []tasktypes.TaskLogEvent{eventAt("worker.match", 2, "nib-session", 2, 10)},
+			wantRuntime: true,
+		},
+		{
+			name:        "prior epoch events remain excluded",
+			nodeAddr:    "worker.prior",
+			legacyEpoch: 2,
+			legacyState: node.StatusRunning,
+			events:      []tasktypes.TaskLogEvent{eventAt("worker.prior", 1, "prior-session", 5, 55)},
+			wantRuntime: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			state := newNibTestHTTP(nil, nil, map[string]tasktypes.GetTaskResp{
+				nibTestTaskKey(taskID, generation): {Found: true, Generation: generation, Status: model.TaskStatusRunning},
+			})
+			state.taskEvents = map[string]tasktypes.GetTaskEventsResp{
+				nibTestTaskKey(taskID, generation): {
+					Found: true, TaskID: taskID, Generation: generation,
+					Status: model.TaskStatusRunning, Events: tc.events, Total: len(tc.events),
+				},
+			}
+			backend := &nibTestStateBackend{
+				runStates: map[string]*run.GetRunStateResp{
+					runID: nibProjectionRunState(runID,
+						run.NodeRunSummary{
+							Address: tc.nodeAddr, CanonicalAddress: tc.nodeAddr, Kind: "worker",
+							Status: node.StatusRunning, TaskID: taskID, Generation: generation, CurrentEpoch: runEpoch,
+						},
+					),
+				},
+				nodeStates: map[string]*node.GetNodeStateResp{
+					runID + "|" + tc.nodeAddr: {
+						Status: tc.legacyState, CurrentEpoch: tc.legacyEpoch,
+						WorkerSession: &node.SessionConfigSummary{Model: "gpt"},
+					},
+				},
+			}
+			srv, _ := newNibProjectionServer(t, state, backend, nil)
+			rec := doNibProxyRequest(t, srv, http.MethodGet, "/api/v1/runs/"+runID+"/nodes/"+tc.nodeAddr, "")
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var detail NodeDetailResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
+			assert.Equal(t, runEpoch, detail.CurrentEpoch)
+			assert.Equal(t, node.StatusRunning, detail.Status)
+			require.NotNil(t, detail.WorkerSession)
+			if !tc.wantRuntime {
+				assert.Empty(t, detail.ActivePhase)
+				assert.Nil(t, detail.WorkerSession.Runtime, "prior-epoch events must be excluded")
+				return
+			}
+			assert.Equal(t, SessionPhaseWork, detail.ActivePhase)
+			require.NotNil(t, detail.WorkerSession.Runtime)
+			assert.Equal(t, "nib-session", detail.WorkerSession.Runtime.SessionID)
+			assert.Equal(t, 2, detail.WorkerSession.Runtime.Round)
+			require.NotNil(t, detail.WorkerSession.Runtime.Usage)
+			assert.Equal(t, int64(10), detail.WorkerSession.Runtime.Usage.InputTokens)
+		})
+	}
+}
+
+func TestNibRuntimeFallsBackWhenEventEndpointMissing(t *testing.T) {
+	const (
+		runID      = "run-1"
+		nodeAddr   = "worker.one"
+		taskID     = "task-1"
+		generation = uint64(2)
+		epoch      = uint64(2)
+	)
+	newFallbackServer := func(t *testing.T, state *nibTestHTTP) *Server {
+		t.Helper()
+		backend := &nibTestStateBackend{
+			runStates: map[string]*run.GetRunStateResp{
+				runID: nibProjectionRunState(runID,
+					run.NodeRunSummary{
+						Address: nodeAddr, CanonicalAddress: nodeAddr, Kind: "worker",
+						TaskID: taskID, Generation: generation, CurrentEpoch: epoch, Status: node.StatusRunning,
+					},
+				),
+			},
+			nodeStates: map[string]*node.GetNodeStateResp{
+				runID + "|" + nodeAddr: {
+					CurrentEpoch: epoch, Status: node.StatusQueuedSlot,
+					WorkerSession: &node.SessionConfigSummary{Model: "gpt"},
+				},
+			},
+		}
+		store, err := blob.NewLocalStore(t.TempDir())
+		require.NoError(t, err)
+		legacyLine := `{"kind":"assistant_usage","session_role":"worker","round":7,"session_id":"legacy-session","usage":{"input_tokens":99}}` + "\n"
+		_, err = store.Put(context.Background(), daemon.NodeLogBlobKey(runID, nodeAddr, epoch), strings.NewReader(legacyLine), "")
+		require.NoError(t, err)
+		srv, _ := newNibProjectionServer(t, state, backend, store)
+		return srv
+	}
+	assertLegacyRuntime := func(t *testing.T, srv *Server) NodeDetailResponse {
+		t.Helper()
+		rec := doNibProxyRequest(t, srv, http.MethodGet, "/api/v1/runs/"+runID+"/nodes/"+nodeAddr, "")
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var detail NodeDetailResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
+		assert.Equal(t, epoch, detail.CurrentEpoch)
+		assert.Equal(t, SessionPhaseWork, detail.ActivePhase)
+		require.NotNil(t, detail.WorkerSession)
+		assert.Equal(t, "gpt", detail.WorkerSession.Model)
+		require.NotNil(t, detail.WorkerSession.Runtime)
+		assert.Equal(t, "legacy-session", detail.WorkerSession.Runtime.SessionID)
+		assert.Equal(t, 7, detail.WorkerSession.Runtime.Round)
+		require.NotNil(t, detail.WorkerSession.Runtime.Usage)
+		assert.Equal(t, int64(99), detail.WorkerSession.Runtime.Usage.InputTokens)
+		return detail
+	}
+	newState := func(t *testing.T) *nibTestHTTP {
+		t.Helper()
+		return newNibTestHTTP(nil, nil, map[string]tasktypes.GetTaskResp{
+			nibTestTaskKey(taskID, generation): {Found: true, Generation: generation, Status: model.TaskStatusRunning},
+		})
+	}
+
+	t.Run("not found events endpoint falls back", func(t *testing.T) {
+		state := newState(t)
+		state.fail(http.MethodGet, "/api/v1/tasks/"+taskID+"/events", http.StatusNotFound, "NOT_FOUND", "old nib server has no events route")
+		srv := newFallbackServer(t, state)
+		assertLegacyRuntime(t, srv)
+	})
+
+	t.Run("found false response falls back", func(t *testing.T) {
+		state := newState(t)
+		state.taskEvents = map[string]tasktypes.GetTaskEventsResp{
+			nibTestTaskKey(taskID, generation): {Found: false},
+		}
+		srv := newFallbackServer(t, state)
+		assertLegacyRuntime(t, srv)
+	})
+
+	t.Run("board projection reads neither events nor archive", func(t *testing.T) {
+		state := newState(t)
+		state.taskEvents = map[string]tasktypes.GetTaskEventsResp{
+			nibTestTaskKey(taskID, generation): {Found: true, TaskID: taskID, Generation: generation},
+		}
+		srv := newFallbackServer(t, state)
+		rec := doNibProxyRequest(t, srv, http.MethodGet, "/api/v1/runs/"+runID+"/nodes/"+nodeAddr+"?projection=board", "")
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var detail NodeDetailResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
+		assert.Equal(t, 0, state.taskEventCalls, "board projection must not read nib task events")
+		require.NotNil(t, detail.WorkerSession)
+		assert.Nil(t, detail.WorkerSession.Runtime, "board projection must not read the legacy archive")
+	})
+}
+
 func TestHandleNibEventInvalidatesCachesAndPublishesRunningStatus(t *testing.T) {
 	const (
 		runID    = "run-ws"

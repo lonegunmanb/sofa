@@ -25,11 +25,11 @@ func decodeHarnessPayload(t *testing.T, payload any) tasktypes.TaskLogEvent {
 
 func TestHarnessEventPayloadPreservesRuntimeUsage(t *testing.T) {
 	event := harnessruntime.Event{
-		Kind:         harnessruntime.EventAssistantUsage,
-		SessionRole:  "worker",
-		Round:        2,
-		SessionID:    "work-2",
-		Model:        "model-2",
+		Kind:        harnessruntime.EventAssistantUsage,
+		SessionRole: "worker",
+		Round:       2,
+		SessionID:   "work-2",
+		Model:       "model-2",
 		Usage: &harnessruntime.TokenUsage{
 			Model:            "usage-model",
 			APICallID:        "call-1",

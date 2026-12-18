@@ -42,3 +42,31 @@
   `golangci-lint run` on changed packages, and `nibboundary` if `nib/` changed.
 - [x] T014 Write `/.sofa/artifacts/summary.md` with `## Production Wiring` and
   `## Rerun & Compat Tests`.
+
+## QC Round 1 Rework
+
+- [x] R001 Add producer-boundary regressions in `internal/worker/runner` proving
+  `harnessEventPayloadFor`/`forwardHarnessEvents` preserve scrubbed
+  `session_id`, `model`, and full `usage` counters (worker/qc/nil usage).
+- [x] R002 Fix `harnessEventPayloadFor` to serialize scrubbed `session_id`,
+  `model`, and `usage`, and fix `taskEventMapper.sessionAttribution` so explicit
+  producer identity wins over an advanced `SessionRegistry` for worker and qc.
+- [x] R003 Add scheduler-backed `TestTaskRunningNotificationAfterResume` and
+  worker-dead rebind coverage, then include `Attempt`/`LeaseID` in the
+  `task_running` notification dedup key while keeping duplicate `MarkRunning`
+  idempotent.
+- [x] R004 Add `TestNibRuntimeIgnoresStaleLegacyEpoch` rows for stale legacy
+  epoch, legacy epoch 0, matching epochs, and excluded prior-epoch events; use
+  the authoritative nib/run epoch for nib-backed runtime projection and
+  generation-fenced event queries.
+- [x] R005 Add `TestNibRuntimeFallsBackWhenEventEndpointMissing` covering 404,
+  `Found:false`, and board-only reads, alongside interface-absent, empty-ledger,
+  and normal nib runtime controls; fall back to the legacy archive whenever nib
+  event projection is unavailable/not found, while an authoritative empty ledger
+  suppresses legacy.
+- [x] R006 Add `TestTaskEventRedactionPreservesAttributedUsage` and streaming
+  chunk/finalization regressions; scrub structured event metadata atomically
+  while keeping streaming secret redaction for freeform text chunks.
+- [x] R007 Run targeted `go test -race -count=1` on all changed packages,
+  `golangci-lint run` on changed packages, and `nibboundary` over `nib/...`;
+  refresh `/.sofa/artifacts/summary.md`.
