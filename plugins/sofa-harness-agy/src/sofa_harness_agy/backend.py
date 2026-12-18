@@ -17,6 +17,8 @@ from typing import Any, Protocol
 
 from sofa.harness.v1 import harness_pb2
 
+from sofa_harness_agy.utf8_guard import dumps_utf8_bytes, sanitize_json_value, sanitize_utf8
+
 
 @dataclass(slots=True)
 class SessionOpenParams:
@@ -200,108 +202,138 @@ def classify_agy_tool(
 
 def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_pb2.ErrorDetail:
     """Map Python/SDK/HTTP exceptions into deterministic harness ErrorDetail."""
-    msg = str(exc) or type(exc).__name__
-    lower = msg.lower()
+    try:
+        msg = sanitize_utf8(str(exc) or type(exc).__name__)
+        lower = msg.lower()
 
-    if aborted or isinstance(exc, asyncio.CancelledError):
+        if aborted or isinstance(exc, asyncio.CancelledError):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_INTERNAL,
+                http_status_code=0,
+                message=msg or "turn aborted",
+            )
+
+        status_code = 0
+        for attr in ("status_code", "http_status_code", "code"):
+            val = getattr(exc, attr, None)
+            if isinstance(val, int) and val > 0:
+                status_code = val
+                break
+
+        if "session not found" in lower or isinstance(exc, KeyError):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND,
+                http_status_code=status_code or 404,
+                message=msg,
+            )
+
+        if status_code == 429 or any(
+            needle in lower
+            for needle in (
+                "rate_limit",
+                "rate limit",
+                "too many requests",
+                "resource_exhausted",
+                "http 429",
+                "status 429",
+            )
+        ):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_RATE_LIMIT,
+                http_status_code=status_code or 429,
+                message=msg,
+            )
+
+        if status_code == 401 or any(
+            needle in lower
+            for needle in (
+                "authentication",
+                "unauthorized",
+                "invalid api key",
+                "api key not valid",
+                "401",
+            )
+        ):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_AUTHENTICATION,
+                http_status_code=status_code or 401,
+                message=msg,
+            )
+
+        if status_code == 403 or any(
+            needle in lower
+            for needle in ("authorization", "forbidden", "permission denied", "403")
+        ):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_AUTHORIZATION,
+                http_status_code=status_code or 403,
+                message=msg,
+            )
+
+        if any(needle in lower for needle in ("quota", "insufficient_quota", "billing")):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_QUOTA,
+                http_status_code=status_code,
+                message=msg,
+            )
+
+        if any(
+            needle in lower
+            for needle in (
+                "context_limit",
+                "context length",
+                "context window",
+                "maximum context",
+                "token limit",
+                "too many tokens",
+            )
+        ):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_CONTEXT_LIMIT,
+                http_status_code=status_code,
+                message=msg,
+            )
+
+        if "unsupported" in lower:
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
+                http_status_code=status_code or 400,
+                message=msg,
+            )
+
+        if status_code in (408, 500, 502, 503, 504) or status_code >= 500 or any(
+            needle in lower
+            for needle in (
+                "connection reset",
+                "connection refused",
+                "broken pipe",
+                "unexpected eof",
+                "timeout",
+                "timed out",
+                "temporarily unavailable",
+                "service unavailable",
+                "bad gateway",
+                "gateway timeout",
+                "deadline exceeded",
+            )
+        ):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_TRANSIENT,
+                http_status_code=status_code,
+                message=msg,
+            )
+
+        return harness_pb2.ErrorDetail(
+            category=harness_pb2.ERROR_CATEGORY_INTERNAL,
+            http_status_code=status_code,
+            message=msg,
+        )
+    except BaseException:
         return harness_pb2.ErrorDetail(
             category=harness_pb2.ERROR_CATEGORY_INTERNAL,
             http_status_code=0,
-            message=msg or "turn aborted",
+            message="exception classification failed",
         )
-
-    status_code = 0
-    for attr in ("status_code", "http_status_code", "code"):
-        val = getattr(exc, attr, None)
-        if isinstance(val, int) and val > 0:
-            status_code = val
-            break
-
-    if "session not found" in lower or isinstance(exc, KeyError):
-        return harness_pb2.ErrorDetail(
-            category=harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND,
-            http_status_code=status_code or 404,
-            message=msg,
-        )
-
-    if status_code == 429 or any(
-        needle in lower for needle in ("rate_limit", "rate limit", "too many requests", "resource_exhausted", "http 429", "status 429")
-    ):
-        return harness_pb2.ErrorDetail(
-            category=harness_pb2.ERROR_CATEGORY_RATE_LIMIT,
-            http_status_code=status_code or 429,
-            message=msg,
-        )
-
-    if status_code == 401 or any(
-        needle in lower for needle in ("authentication", "unauthorized", "invalid api key", "api key not valid", "401")
-    ):
-        return harness_pb2.ErrorDetail(
-            category=harness_pb2.ERROR_CATEGORY_AUTHENTICATION,
-            http_status_code=status_code or 401,
-            message=msg,
-        )
-
-    if status_code == 403 or any(
-        needle in lower for needle in ("authorization", "forbidden", "permission denied", "403")
-    ):
-        return harness_pb2.ErrorDetail(
-            category=harness_pb2.ERROR_CATEGORY_AUTHORIZATION,
-            http_status_code=status_code or 403,
-            message=msg,
-        )
-
-    if any(needle in lower for needle in ("quota", "insufficient_quota", "billing")):
-        return harness_pb2.ErrorDetail(
-            category=harness_pb2.ERROR_CATEGORY_QUOTA,
-            http_status_code=status_code,
-            message=msg,
-        )
-
-    if any(
-        needle in lower
-        for needle in ("context_limit", "context length", "context window", "maximum context", "token limit", "too many tokens")
-    ):
-        return harness_pb2.ErrorDetail(
-            category=harness_pb2.ERROR_CATEGORY_CONTEXT_LIMIT,
-            http_status_code=status_code,
-            message=msg,
-        )
-
-    if "unsupported" in lower:
-        return harness_pb2.ErrorDetail(
-            category=harness_pb2.ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
-            http_status_code=status_code or 400,
-            message=msg,
-        )
-
-    if status_code in (408, 500, 502, 503, 504) or status_code >= 500 or any(
-        needle in lower
-        for needle in (
-            "connection reset",
-            "connection refused",
-            "broken pipe",
-            "unexpected eof",
-            "timeout",
-            "timed out",
-            "temporarily unavailable",
-            "service unavailable",
-            "bad gateway",
-            "gateway timeout",
-            "deadline exceeded",
-        )
-    ):
-        return harness_pb2.ErrorDetail(
-            category=harness_pb2.ERROR_CATEGORY_TRANSIENT,
-            http_status_code=status_code,
-            message=msg,
-        )
-
-    return harness_pb2.ErrorDetail(
-        category=harness_pb2.ERROR_CATEGORY_INTERNAL,
-        http_status_code=status_code,
-        message=msg,
-    )
 
 
 def _now_unix_nano() -> int:
@@ -310,6 +342,15 @@ def _now_unix_nano() -> int:
 
 def _new_event_id() -> str:
     return f"ev-{uuid.uuid4().hex[:12]}"
+
+
+async def _iter_response_chunks(chunks: Any) -> Any:
+    if hasattr(chunks, "__aiter__"):
+        async for chunk in chunks:
+            yield chunk
+        return
+    for chunk in chunks:
+        yield chunk
 
 
 def _parse_builtin_tools(names: list[str]) -> list[Any]:
@@ -396,7 +437,7 @@ def _prepare_skills(
             skill_md = Path(entry.path) / "SKILL.md"
             if skill_md.is_symlink() or not skill_md.is_file():
                 continue
-            md_text = skill_md.read_text(encoding="utf-8")
+            md_text = sanitize_utf8(skill_md.read_text(encoding="utf-8", errors="replace"))
             eff_name = _parse_skill_frontmatter_name(md_text, entry.name)
             if eff_name in disabled or entry.name in disabled:
                 excluded_any = True
@@ -501,24 +542,28 @@ class GoogleAntigravitySession:
         schema: dict[str, Any] = {"type": "object", "properties": {}}
         if spec.parameters_json_schema:
             try:
-                loaded = json.loads(spec.parameters_json_schema.decode("utf-8"))
+                loaded = sanitize_json_value(
+                    json.loads(spec.parameters_json_schema.decode("utf-8", errors="replace"))
+                )
                 if isinstance(loaded, dict):
                     schema = loaded
             except (UnicodeDecodeError, json.JSONDecodeError):
                 schema = {"type": "object", "properties": {}}
 
-        tool_name = spec.name
-        tool_desc = spec.description or f"Host tool {tool_name}"
+        tool_name = sanitize_utf8(spec.name)
+        tool_desc = sanitize_utf8(spec.description or f"Host tool {tool_name}")
 
         async def _host_tool_handler(**kwargs: Any) -> str:
             cb = self._callbacks
             if cb is None:
                 raise ToolExecutionError(f"no active TurnCallbacks for host tool {tool_name}")
             call_id = f"tc-{uuid.uuid4().hex[:12]}"
-            args_bytes = json.dumps(kwargs).encode("utf-8")
+            args_bytes = dumps_utf8_bytes(kwargs)
             resp = await cb.invoke_host_tool(call_id, tool_name, args_bytes)
             if resp.result_type == harness_pb2.HOST_TOOL_RESULT_TYPE_FAILURE:
-                err_text = resp.handler_error or resp.text_result_for_llm or f"host tool {tool_name} failed"
+                err_text = sanitize_utf8(
+                    resp.handler_error or resp.text_result_for_llm or f"host tool {tool_name} failed"
+                )
                 raise ToolExecutionError(err_text)
             return resp.text_result_for_llm
 
@@ -535,18 +580,21 @@ class GoogleAntigravitySession:
 
         @ag_hooks.pre_tool_call_decide
         async def _pre_tool_decide(call: ag_types.ToolCall) -> ag_types.HookResult:
-            name = call.name.value if hasattr(call.name, "value") else str(call.name)
+            name = sanitize_utf8(
+                call.name.value if hasattr(call.name, "value") else str(call.name)
+            )
             # Anti-double-interception: host tools bypass PreToolUse/PostToolUse entirely.
             if name in self._host_tool_names:
                 return ag_types.HookResult(allow=True)
             cb = self._callbacks
             if cb is None:
                 return ag_types.HookResult(allow=True)
-            explicit_call_id = call.id or ""
+            explicit_call_id = sanitize_utf8(call.id or "")
             call_id = explicit_call_id or f"tc-{uuid.uuid4().hex[:12]}"
             self._tool_call_names[call_id] = name
-            args_bytes = json.dumps(call.args or {}).encode("utf-8")
+            args_bytes = dumps_utf8_bytes(call.args or {})
             tool_category, command_preview = classify_agy_tool(name, call.args)
+            command_preview = sanitize_utf8(command_preview)
             self._tool_command_previews[call_id] = command_preview
             self._active_tool_calls.append((call_id, name, bool(explicit_call_id)))
             self._last_tool_call_id = call_id
@@ -557,31 +605,37 @@ class GoogleAntigravitySession:
             if not decision.allow:
                 return ag_types.HookResult(
                     allow=False,
-                    message=decision.deny_reason or "denied by sofa host gate",
+                    message=sanitize_utf8(decision.deny_reason or "denied by sofa host gate"),
                 )
             modified_args = None
             if decision.modified_arguments_json:
                 try:
-                    parsed = json.loads(decision.modified_arguments_json.decode("utf-8"))
+                    parsed = sanitize_json_value(
+                        json.loads(
+                            decision.modified_arguments_json.decode("utf-8", errors="replace")
+                        )
+                    )
                     if isinstance(parsed, dict):
                         modified_args = parsed
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     modified_args = None
             return ag_types.HookResult(
                 allow=True,
-                message=decision.additional_context or "",
+                message=sanitize_utf8(decision.additional_context or ""),
                 modified_args=modified_args,
             )
 
         @ag_hooks.post_tool_call
         async def _post_tool(result: ag_types.ToolResult) -> None:
-            name = result.name.value if hasattr(result.name, "value") else str(result.name)
+            name = sanitize_utf8(
+                result.name.value if hasattr(result.name, "value") else str(result.name)
+            )
             if name in self._host_tool_names:
                 return
             cb = self._callbacks
             if cb is None:
                 return
-            result_call_id = result.id or ""
+            result_call_id = sanitize_utf8(result.id or "")
             call_id = result_call_id
             active_index = next(
                 (
@@ -607,13 +661,15 @@ class GoogleAntigravitySession:
             if call_id == self._last_tool_call_id:
                 self._last_tool_call_id = ""
                 self._last_command_preview = ""
-            err_msg = result.error or (str(result.exception) if result.exception else "")
+            err_msg = sanitize_utf8(
+                result.error or (str(result.exception) if result.exception else "")
+            )
             succeeded = result.error is None and result.exception is None
-            await cb.post_tool_use(call_id, name, succeeded, err_msg, command_preview)
+            await cb.post_tool_use(call_id, name, succeeded, err_msg, sanitize_utf8(command_preview))
 
         @ag_hooks.on_tool_error
         async def _on_tool_error(exc: Exception) -> str | None:
-            return str(exc)
+            return sanitize_utf8(str(exc))
 
         return [_pre_tool_decide, _post_tool, _on_tool_error]
 
@@ -628,57 +684,64 @@ class GoogleAntigravitySession:
         self._tool_command_previews.clear()
         self._last_tool_call_id = ""
         self._last_command_preview = ""
-        message_id = f"msg-{turn_id}"
+        prompt = sanitize_utf8(prompt)
+        message_id = sanitize_utf8(f"msg-{turn_id}")
         text_parts: list[str] = []
         response = None
         try:
             response = await self._agent.chat(prompt)
-            async for chunk in response.chunks:
+            async for chunk in _iter_response_chunks(response.chunks):
                 if isinstance(chunk, ag_types.Thought):
-                    if chunk.text:
+                    text = sanitize_utf8(chunk.text)
+                    if text:
                         await callbacks.emit_event(
                             harness_pb2.SessionEvent(
                                 event_id=_new_event_id(),
                                 timestamp_unix_nano=_now_unix_nano(),
                                 kind=harness_pb2.SESSION_EVENT_KIND_ASSISTANT_REASONING_DELTA,
                                 message_id=message_id,
-                                text=chunk.text,
+                                text=text,
                             )
                         )
                 elif isinstance(chunk, ag_types.Text):
-                    if chunk.text:
-                        text_parts.append(chunk.text)
+                    text = sanitize_utf8(chunk.text)
+                    if text:
+                        text_parts.append(text)
                         await callbacks.emit_event(
                             harness_pb2.SessionEvent(
                                 event_id=_new_event_id(),
                                 timestamp_unix_nano=_now_unix_nano(),
                                 kind=harness_pb2.SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA,
                                 message_id=message_id,
-                                text=chunk.text,
+                                text=text,
                             )
                         )
                 elif isinstance(chunk, ag_types.ToolCall):
-                    tname = chunk.name.value if hasattr(chunk.name, "value") else str(chunk.name)
+                    tname = sanitize_utf8(
+                        chunk.name.value if hasattr(chunk.name, "value") else str(chunk.name)
+                    )
                     await callbacks.emit_event(
                         harness_pb2.SessionEvent(
                             event_id=_new_event_id(),
                             timestamp_unix_nano=_now_unix_nano(),
                             kind=harness_pb2.SESSION_EVENT_KIND_TOOL_EXECUTION_START,
-                            tool_call_id=chunk.id or "",
+                            tool_call_id=sanitize_utf8(chunk.id or ""),
                             tool_name=tname,
-                            arguments_json=json.dumps(chunk.args or {}).encode("utf-8"),
+                            arguments_json=dumps_utf8_bytes(chunk.args or {}),
                         )
                     )
                 elif isinstance(chunk, ag_types.ToolResult):
-                    tname = chunk.name.value if hasattr(chunk.name, "value") else str(chunk.name)
+                    tname = sanitize_utf8(
+                        chunk.name.value if hasattr(chunk.name, "value") else str(chunk.name)
+                    )
                     await callbacks.emit_event(
                         harness_pb2.SessionEvent(
                             event_id=_new_event_id(),
                             timestamp_unix_nano=_now_unix_nano(),
                             kind=harness_pb2.SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE,
-                            tool_call_id=chunk.id or "",
+                            tool_call_id=sanitize_utf8(chunk.id or ""),
                             tool_name=tname,
-                            error_message=chunk.error or "",
+                            error_message=sanitize_utf8(chunk.error or ""),
                         )
                     )
 
@@ -690,7 +753,7 @@ class GoogleAntigravitySession:
                         timestamp_unix_nano=_now_unix_nano(),
                         kind=harness_pb2.SESSION_EVENT_KIND_ASSISTANT_USAGE,
                         usage=harness_pb2.TokenUsage(
-                            model=self._params.model,
+                            model=sanitize_utf8(self._params.model),
                             input_tokens=int(usage.prompt_token_count or 0),
                             output_tokens=int(usage.candidates_token_count or 0),
                             reasoning_tokens=int(usage.thoughts_token_count or 0),
@@ -707,8 +770,8 @@ class GoogleAntigravitySession:
                 )
             )
             return TurnOutcome(
-                assistant_message_id=message_id,
-                final_content="".join(text_parts),
+                assistant_message_id=sanitize_utf8(message_id),
+                final_content=sanitize_utf8("".join(text_parts)),
             )
         except asyncio.CancelledError:
             if response is not None:

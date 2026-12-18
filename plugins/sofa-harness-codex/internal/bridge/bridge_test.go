@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/lonegunmanb/sofa-harness-codex/internal/serverproto"
 )
@@ -580,5 +581,26 @@ func TestCommandPreviewExtractsCmdAndWrappedBashScript(t *testing.T) {
 				t.Fatalf("commandPreview(%s) = %q, want %q", tc.raw, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestHookErrorTextSanitizesInvalidUTF8(t *testing.T) {
+	t.Parallel()
+	rawFallback := json.RawMessage([]byte("raw \xff\xfe"))
+	got := hookErrorText(rawFallback)
+	if !utf8.ValidString(got) {
+		t.Fatalf("hookErrorText(%q) produced invalid UTF-8: %q", rawFallback, got)
+	}
+	if !strings.Contains(got, "raw ") || !strings.Contains(got, "\uFFFD") {
+		t.Fatalf("hookErrorText fallback = %q, want sanitized raw payload", got)
+	}
+
+	quoted := json.RawMessage([]byte("\"quoted \xff\xfe\""))
+	got = hookErrorText(quoted)
+	if !utf8.ValidString(got) {
+		t.Fatalf("hookErrorText(%q) produced invalid UTF-8: %q", quoted, got)
+	}
+	if !strings.Contains(got, "quoted ") {
+		t.Fatalf("hookErrorText string = %q, want quoted payload", got)
 	}
 }

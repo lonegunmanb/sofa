@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lonegunmanb/sofa-harness-codex/internal/appserver"
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
@@ -397,6 +398,60 @@ func TestScrubberForSessionRegistersProviderAndHarnessSecrets(t *testing.T) {
 		if strings.Contains(got, leaked) {
 			t.Fatalf("session scrubber leaked %q in %q", leaked, got)
 		}
+	}
+}
+
+func TestToolErrorMessageSanitizesInvalidUTF8(t *testing.T) {
+	tests := []struct {
+		name string
+		item appserver.ThreadItem
+		want string
+	}{
+		{
+			name: "raw invalid json array fallback",
+			item: appserver.ThreadItem{Error: json.RawMessage([]byte("[\"boom \xff\xfe\"]"))},
+			want: "[\"boom \uFFFD\"]",
+		},
+		{
+			name: "raw invalid json string",
+			item: appserver.ThreadItem{Error: json.RawMessage([]byte("\"boom \xff\xfe\""))},
+			want: "boom \uFFFD\uFFFD",
+		},
+		{
+			name: "raw invalid json object field",
+			item: appserver.ThreadItem{Error: json.RawMessage([]byte("{\"message\":\"boom \xff\xfe\"}"))},
+			want: "boom \uFFFD\uFFFD",
+		},
+		{
+			name: "raw invalid err msg",
+			item: appserver.ThreadItem{ErrMsg: "boom \xff\xfe"},
+			want: "boom \uFFFD",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := toolErrorMessage(tt.item)
+			if !utf8.ValidString(got) {
+				t.Fatalf("toolErrorMessage produced invalid UTF-8: %q", got)
+			}
+			if got != tt.want {
+				t.Fatalf("toolErrorMessage = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestToolErrorMessageBoundsOversizedRawFallback(t *testing.T) {
+	payload := "[\"" + strings.Repeat("a", maxToolTextBytes+128) + "\xff\xfe\"]"
+	got := toolErrorMessage(appserver.ThreadItem{Error: json.RawMessage([]byte(payload))})
+	if !utf8.ValidString(got) {
+		t.Fatalf("toolErrorMessage produced invalid UTF-8: %q", got)
+	}
+	if !strings.HasSuffix(got, "... (truncated)") {
+		t.Fatalf("toolErrorMessage = %q, want truncation suffix", got)
+	}
+	if len(got) > maxToolTextBytes+len("... (truncated)") {
+		t.Fatalf("toolErrorMessage length = %d, want bounded", len(got))
 	}
 }
 

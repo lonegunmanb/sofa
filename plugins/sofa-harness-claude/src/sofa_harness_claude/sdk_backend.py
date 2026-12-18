@@ -32,6 +32,7 @@ from sofa_harness_claude.backend import (
 )
 from sofa_harness_claude.proxy import AuthProxy
 from sofa_harness_claude.scrub import Scrubber, default_scrubber
+from sofa_harness_claude.utf8_guard import sanitize_proto_strings, sanitize_utf8
 
 HOST_TOOL_PREFIX = "mcp__sofa__"
 HOST_MCP_SERVER_NAME = "sofa"
@@ -630,7 +631,9 @@ class HostToolBridge:
                 await observer._emit_tool_start(call_id, tool_name, payload)
             self.calls.append((tool_name, payload))
             response = await callbacks.invoke_host_tool(
-                call_id, tool_name, json.dumps(args or {}).encode("utf-8")
+                call_id,
+                tool_name,
+            sanitize_utf8(json.dumps(args or {}, ensure_ascii=False)).encode("utf-8"),
             )
             text = response.text_result_for_llm or ""
             if response.handler_error:
@@ -795,7 +798,7 @@ class ClaudeAgentSession:
 
         tool_input = input_data.get("tool_input") or {}
         tool_category, command_preview = classify_claude_tool(tool_name, tool_input)
-        arguments = json.dumps(tool_input).encode("utf-8")
+        arguments = self._scrubber.scrub(json.dumps(tool_input, ensure_ascii=False)).encode("utf-8")
         decision = await callbacks.pre_tool_use(
             tool_use_id or "",
             restore_host_tool_name(tool_name),
@@ -964,11 +967,11 @@ class ClaudeAgentSession:
             raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         except (TypeError, ValueError):
             raw = json.dumps({"summary": summary}, ensure_ascii=False)
-        scrubbed = self._scrubber.scrub_bytes(raw.encode("utf-8"))
+        scrubbed = self._scrubber.scrub(raw).encode("utf-8")
         if len(scrubbed) > TOOL_ARGUMENTS_JSON_MAX_BYTES:
-            return self._scrubber.scrub_bytes(
-                json.dumps({"summary": summary, "truncated": True}, ensure_ascii=False).encode("utf-8")
-            )
+            return self._scrubber.scrub(
+                json.dumps({"summary": summary, "truncated": True}, ensure_ascii=False)
+            ).encode("utf-8")
         return scrubbed
 
     async def _emit_tool_start(self, tool_use_id: str, tool_name: str, arguments: Any) -> None:
@@ -1366,12 +1369,12 @@ def _event(
     event = harness_pb2.SessionEvent(
         event_id=f"evt-{uuid.uuid4().hex[:16]}",
         kind=kind,
-        message_id=message_id,
-        text=text,
+        message_id=sanitize_utf8(message_id),
+        text=sanitize_utf8(text),
     )
     if context_pressure is not None:
         event.context_pressure.CopyFrom(context_pressure)
-    return event
+    return sanitize_proto_strings(event)
 
 
 def _post_tool_context_hook(
@@ -1397,15 +1400,16 @@ def _tool_event(
     arguments_json: bytes = b"",
     error_message: str = "",
 ) -> harness_pb2.SessionEvent:
-    return harness_pb2.SessionEvent(
+    event = harness_pb2.SessionEvent(
         event_id=f"evt-{uuid.uuid4().hex[:16]}",
         kind=kind,
-        tool_call_id=tool_call_id,
-        tool_name=tool_name,
-        text=text,
+        tool_call_id=sanitize_utf8(tool_call_id),
+        tool_name=sanitize_utf8(tool_name),
+        text=sanitize_utf8(text),
         arguments_json=arguments_json,
-        error_message=error_message,
+        error_message=sanitize_utf8(error_message),
     )
+    return sanitize_proto_strings(event)
 
 
 def _usage_event(scrubber: Scrubber, usage: Any) -> harness_pb2.SessionEvent:

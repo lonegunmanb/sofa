@@ -480,20 +480,20 @@ func toolFailure(item appserver.ThreadItem) (bool, string) {
 
 func toolErrorMessage(item appserver.ThreadItem) string {
 	if message := strings.TrimSpace(item.ErrMsg); message != "" {
-		return message
+		return truncate(message, maxToolTextBytes)
 	}
 	if len(item.Error) == 0 {
 		return ""
 	}
 	var text string
 	if err := json.Unmarshal(item.Error, &text); err == nil {
-		return strings.TrimSpace(text)
+		return truncate(strings.TrimSpace(text), maxToolTextBytes)
 	}
 	var object map[string]any
 	if err := json.Unmarshal(item.Error, &object); err == nil {
-		return strings.TrimSpace(firstString(object, "message", "error", "detail"))
+		return truncate(strings.TrimSpace(firstString(object, "message", "error", "detail")), maxToolTextBytes)
 	}
-	return strings.TrimSpace(string(item.Error))
+	return truncate(strings.TrimSpace(string(item.Error)), maxToolTextBytes)
 }
 
 func completionResultJSON(item appserver.ThreadItem) []byte {

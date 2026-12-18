@@ -696,7 +696,7 @@ func buildOpenSessionMCPServers(servers []*harnessv1.MCPServerConfig) (map[strin
 		return nil, &harnessv1.ErrorDetail{
 			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
 			HttpStatusCode: 400,
-			Message:        err.Error(),
+			Message:        sanitizeUTF8(err.Error()),
 		}
 	}
 	return mcpServers, nil
@@ -730,7 +730,7 @@ func newManagedCopilotSession(req *harnessv1.OpenSessionRequest, client sdkClien
 		return nil, nil, &harnessv1.ErrorDetail{
 			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
 			HttpStatusCode: 400,
-			Message:        err.Error(),
+			Message:        sanitizeUTF8(err.Error()),
 		}
 	}
 	return managed, sdkTools, nil
@@ -810,7 +810,7 @@ func (s *Server) prepareCopilotClient(ctx context.Context, req *harnessv1.OpenSe
 	if err != nil {
 		return "", nil, nil, &harnessv1.ErrorDetail{
 			Category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
-			Message:  err.Error(),
+			Message:  sanitizeUTF8(err.Error()),
 		}
 	}
 
@@ -932,8 +932,8 @@ func turnErrorFrame(turnID string, detail *harnessv1.ErrorDetail) *harnessv1.Plu
 	return &harnessv1.PluginTurnFrame{
 		Payload: &harnessv1.PluginTurnFrame_TurnResult{
 			TurnResult: &harnessv1.TurnResult{
-				TurnId: turnID,
-				Error:  detail,
+				TurnId: sanitizeUTF8(turnID),
+				Error:  sanitizeErrorDetail(detail),
 			},
 		},
 	}
@@ -943,9 +943,9 @@ func turnSuccessFrame(turnID, messageID, content string) *harnessv1.PluginTurnFr
 	return &harnessv1.PluginTurnFrame{
 		Payload: &harnessv1.PluginTurnFrame_TurnResult{
 			TurnResult: &harnessv1.TurnResult{
-				TurnId:             turnID,
-				AssistantMessageId: messageID,
-				FinalContent:       content,
+				TurnId:             sanitizeUTF8(turnID),
+				AssistantMessageId: sanitizeUTF8(messageID),
+				FinalContent:       sanitizeUTF8(content),
 			},
 		},
 	}
@@ -1030,7 +1030,7 @@ func (st *turnStreamState) finalMessage(finalEv *sdk.SessionEvent) (string, stri
 			content = d.Content
 		}
 	}
-	return msgID, content
+	return sanitizeUTF8(msgID), sanitizeUTF8(content)
 }
 
 // AbortTurn immediately aborts the active turn without acquiring RunTurn's turnMu.
@@ -1187,7 +1187,7 @@ func (s *Server) ReadMCPResource(ctx context.Context, req *harnessv1.ReadMCPReso
 	if err != nil {
 		return &harnessv1.ReadMCPResourceResponse{Error: classifyError(err)}, nil
 	}
-	return &harnessv1.ReadMCPResourceResponse{Contents: contents}, nil
+	return &harnessv1.ReadMCPResourceResponse{Contents: sanitizeMCPResourceContents(contents)}, nil
 }
 
 // CloseSession disconnects the Copilot SDK session and stops the underlying client process.
@@ -1661,7 +1661,7 @@ func (m *managedSession) makeHostToolHandler(toolName string) sdk.ToolHandler {
 			return sdk.ToolResult{}, fmt.Errorf("no active RunTurn for host tool %q", toolName)
 		}
 
-		toolCallID := invocation.ToolCallID
+		toolCallID := sanitizeUTF8(invocation.ToolCallID)
 		if toolCallID == "" {
 			toolCallID = "host-" + uuid.NewString()
 		}
@@ -1682,7 +1682,7 @@ func (m *managedSession) makeHostToolHandler(toolName string) sdk.ToolHandler {
 			Payload: &harnessv1.PluginTurnFrame_InvokeHostTool{
 				InvokeHostTool: &harnessv1.InvokeHostToolRequest{
 					ToolCallId:    toolCallID,
-					ToolName:      toolName,
+					ToolName:      sanitizeUTF8(toolName),
 					ArgumentsJson: argsBytes,
 				},
 			},
@@ -1811,12 +1811,12 @@ func sendPreToolUseRequest(turn *activeTurn, hookCallID, toolCallID, toolName st
 	return turn.sendFrame(&harnessv1.PluginTurnFrame{
 		Payload: &harnessv1.PluginTurnFrame_PreToolUse{
 			PreToolUse: &harnessv1.PreToolUseRequest{
-				HookCallId:     hookCallID,
-				ToolCallId:     toolCallID,
-				ToolName:       toolName,
+				HookCallId:     sanitizeUTF8(hookCallID),
+				ToolCallId:     sanitizeUTF8(toolCallID),
+				ToolName:       sanitizeUTF8(toolName),
 				ArgumentsJson:  argsBytes,
 				ToolCategory:   category,
-				CommandPreview: commandPreview,
+				CommandPreview: sanitizeUTF8(commandPreview),
 			},
 		},
 	})
@@ -1937,12 +1937,12 @@ func (m *managedSession) sendPostToolUse(input postToolUseHookInput) (string, er
 	if err := turn.sendFrame(&harnessv1.PluginTurnFrame{
 		Payload: &harnessv1.PluginTurnFrame_PostToolUse{
 			PostToolUse: &harnessv1.PostToolUseRequest{
-				HookCallId:     hookCallID,
-				ToolCallId:     toolCallID,
-				ToolName:       input.toolName,
+				HookCallId:     sanitizeUTF8(hookCallID),
+				ToolCallId:     sanitizeUTF8(toolCallID),
+				ToolName:       sanitizeUTF8(input.toolName),
 				Succeeded:      input.succeeded,
-				ErrorMessage:   input.errorMsg,
-				CommandPreview: commandPreview,
+				ErrorMessage:   sanitizeUTF8(input.errorMsg),
+				CommandPreview: sanitizeUTF8(commandPreview),
 				ExitCode:       input.exitCode,
 				HasExitCode:    input.hasExitCode,
 			},
@@ -2044,7 +2044,7 @@ func toProtoSessionEvents(ev sdk.SessionEvent, turn *activeTurn, tel *copilotTel
 	}
 
 	out := &harnessv1.SessionEvent{
-		EventId:           ev.ID,
+		EventId:           sanitizeUTF8(ev.ID),
 		TimestampUnixNano: sessionEventTimestamp(ev),
 	}
 	if raw, err := json.Marshal(ev); err == nil {
@@ -2112,7 +2112,7 @@ func fillCoreSessionEvent(out *harnessv1.SessionEvent, ev sdk.SessionEvent, turn
 		fillSubagent(out, harnessv1.SessionEventKind_SESSION_EVENT_KIND_SUBAGENT_FAILED, d.ToolCallID, firstNonEmpty(d.AgentName, d.AgentDisplayName), d.Error)
 	case *sdk.SessionWarningData:
 		out.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING
-		out.Text = d.Message
+		out.Text = sanitizeUTF8(d.Message)
 	case *sdk.SessionIdleData:
 		out.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_IDLE
 	case *sdk.SessionCompactionCompleteData:
@@ -2128,14 +2128,14 @@ func fillCoreSessionEvent(out *harnessv1.SessionEvent, ev sdk.SessionEvent, turn
 
 func fillAssistantText(out *harnessv1.SessionEvent, kind harnessv1.SessionEventKind, messageID, text string) {
 	out.Kind = kind
-	out.MessageId = messageID
-	out.Text = text
+	out.MessageId = sanitizeUTF8(messageID)
+	out.Text = sanitizeUTF8(text)
 }
 
 func fillAssistantUsage(out *harnessv1.SessionEvent, d *sdk.AssistantUsageData) {
 	out.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE
 	out.Usage = &harnessv1.TokenUsage{
-		Model:            d.Model,
+		Model:            sanitizeUTF8(d.Model),
 		InputTokens:      int64Val(d.InputTokens),
 		OutputTokens:     int64Val(d.OutputTokens),
 		ReasoningTokens:  int64Val(d.ReasoningTokens),
@@ -2143,28 +2143,28 @@ func fillAssistantUsage(out *harnessv1.SessionEvent, d *sdk.AssistantUsageData) 
 		CacheWriteTokens: int64Val(d.CacheWriteTokens),
 	}
 	if d.APICallID != nil {
-		out.Usage.ApiCallId = *d.APICallID
+		out.Usage.ApiCallId = sanitizeUTF8(*d.APICallID)
 	}
 }
 
 func fillAssistantToolCallDelta(out *harnessv1.SessionEvent, d *sdk.AssistantToolCallDeltaData, turn *activeTurn) {
 	out.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_TOOL_CALL_DELTA
-	out.ToolCallId = d.ToolCallID
-	out.Text = d.InputDelta
+	out.ToolCallId = sanitizeUTF8(d.ToolCallID)
+	out.Text = sanitizeUTF8(d.InputDelta)
 	if d.ToolName != nil {
-		out.ToolName = *d.ToolName
+		out.ToolName = sanitizeUTF8(*d.ToolName)
 		turn.recordToolName(d.ToolCallID, *d.ToolName)
 	}
 }
 
 func fillToolExecutionStart(out *harnessv1.SessionEvent, d *sdk.ToolExecutionStartData, turn *activeTurn, subagent bool) {
 	out.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
-	out.ToolCallId = d.ToolCallID
-	out.ToolName = d.ToolName
+	out.ToolCallId = sanitizeUTF8(d.ToolCallID)
+	out.ToolName = sanitizeUTF8(d.ToolName)
 	if d.Arguments != nil {
 		if argsJSON, err := json.Marshal(d.Arguments); err == nil {
 			out.ArgumentsJson = argsJSON
-			out.Text = summarizeToolArguments(d.ToolName, argsJSON)
+			out.Text = sanitizeUTF8(summarizeToolArguments(d.ToolName, argsJSON))
 		}
 	}
 	if turn == nil {
@@ -2189,26 +2189,26 @@ func shouldSkipSubagentReadStart(category harnessv1.ToolCategory, subagent bool,
 
 func fillToolText(out *harnessv1.SessionEvent, kind harnessv1.SessionEventKind, toolCallID, text string, turn *activeTurn) {
 	out.Kind = kind
-	out.ToolCallId = toolCallID
-	out.ToolName = turn.lookupToolName(toolCallID)
-	out.Text = text
+	out.ToolCallId = sanitizeUTF8(toolCallID)
+	out.ToolName = sanitizeUTF8(turn.lookupToolName(toolCallID))
+	out.Text = sanitizeUTF8(text)
 }
 
 func fillToolExecutionComplete(out *harnessv1.SessionEvent, d *sdk.ToolExecutionCompleteData, turn *activeTurn) {
 	out.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE
-	out.ToolCallId = d.ToolCallID
-	out.ToolName = turn.lookupToolName(d.ToolCallID)
+	out.ToolCallId = sanitizeUTF8(d.ToolCallID)
+	out.ToolName = sanitizeUTF8(turn.lookupToolName(d.ToolCallID))
 	out.ResultJson, _ = json.Marshal(d)
 	if d.Error != nil {
-		out.ErrorMessage = d.Error.Message
+		out.ErrorMessage = sanitizeUTF8(d.Error.Message)
 	}
 }
 
 func fillSubagent(out *harnessv1.SessionEvent, kind harnessv1.SessionEventKind, toolCallID, name, errorMessage string) {
 	out.Kind = kind
-	out.ToolCallId = toolCallID
-	out.SubagentName = name
-	out.ErrorMessage = errorMessage
+	out.ToolCallId = sanitizeUTF8(toolCallID)
+	out.SubagentName = sanitizeUTF8(name)
+	out.ErrorMessage = sanitizeUTF8(errorMessage)
 }
 
 func int64Val(v *int64) int64 {

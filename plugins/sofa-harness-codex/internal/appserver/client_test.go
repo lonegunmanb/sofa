@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // The test binary doubles as a fake codex app server so the client is exercised
@@ -433,5 +434,59 @@ func TestCallLockedWritesWhenAllowed(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("CallLocked(thread/start): %v", err)
+	}
+}
+
+func TestTailBufferSkipsPartialLeadingRuneAfterWrap(t *testing.T) {
+	t.Parallel()
+	const limit = maxStderrBytes
+	payload := strings.Repeat("a", 10) + "😀" + strings.Repeat("b", limit-3)
+	buf := &tailBuffer{limit: limit}
+	if n, err := buf.Write([]byte(payload)); err != nil || n != len(payload) {
+		t.Fatalf("Write() = (%d, %v), want (%d, nil)", n, err, len(payload))
+	}
+	got := buf.String()
+	if !utf8.ValidString(got) {
+		t.Fatalf("tailBuffer.String() produced invalid UTF-8: %q", got)
+	}
+	if strings.ContainsRune(got, utf8.RuneError) {
+		t.Fatalf("tailBuffer.String() replaced a partial leading rune: %q", got[:16])
+	}
+	want := strings.Repeat("b", limit-3)
+	if got != want {
+		t.Fatalf("tailBuffer.String() length = %d, want %d trailing bytes", len(got), len(want))
+	}
+}
+
+func TestTailBufferPreservesRuneSplitAcrossWrites(t *testing.T) {
+	t.Parallel()
+	buf := &tailBuffer{limit: 64}
+	if _, err := buf.Write([]byte("\xe2\x82")); err != nil {
+		t.Fatalf("first Write(): %v", err)
+	}
+	if _, err := buf.Write([]byte("\xac tail")); err != nil {
+		t.Fatalf("second Write(): %v", err)
+	}
+	got := buf.String()
+	if got != "€ tail" {
+		t.Fatalf("tailBuffer.String() = %q, want %q", got, "€ tail")
+	}
+	if !utf8.ValidString(got) || strings.ContainsRune(got, utf8.RuneError) {
+		t.Fatalf("tailBuffer corrupted rune split across writes: %q", got)
+	}
+}
+
+func TestTailBufferSanitizesInvalidUTF8WithoutWrap(t *testing.T) {
+	t.Parallel()
+	buf := &tailBuffer{limit: 64}
+	if _, err := buf.Write([]byte("\x80bad\xff")); err != nil {
+		t.Fatalf("Write(): %v", err)
+	}
+	got := buf.String()
+	if !utf8.ValidString(got) {
+		t.Fatalf("tailBuffer.String() produced invalid UTF-8: %q", got)
+	}
+	if got != "\uFFFDbad\uFFFD" {
+		t.Fatalf("tailBuffer.String() = %q, want %q", got, "\uFFFDbad\uFFFD")
 	}
 }

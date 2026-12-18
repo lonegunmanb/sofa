@@ -8,6 +8,8 @@ from typing import Any, Protocol
 
 from sofa.harness.v1 import harness_pb2
 
+from sofa_harness_claude.utf8_guard import sanitize_utf8
+
 
 @dataclass(slots=True)
 class SessionOpenParams:
@@ -122,89 +124,96 @@ def resolve_wire_model(params: SessionOpenParams) -> str:
 
 def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_pb2.ErrorDetail:
     """Map Python/SDK/HTTP exceptions into deterministic harness ErrorDetail."""
-    msg = str(exc) or type(exc).__name__
-    lower = msg.lower()
+    try:
+        msg = sanitize_utf8(str(exc) or type(exc).__name__)
+        lower = msg.lower()
 
-    if aborted or isinstance(exc, asyncio.CancelledError):
+        if aborted or isinstance(exc, asyncio.CancelledError):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_INTERNAL,
+                http_status_code=0,
+                message=msg or "turn aborted",
+            )
+
+        status_code = 0
+        for attr in ("status_code", "http_status_code", "code"):
+            val = getattr(exc, attr, None)
+            if isinstance(val, int) and val > 0:
+                status_code = val
+                break
+
+        if isinstance(exc, UnsupportedCapabilityError):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
+                http_status_code=status_code or 400,
+                message=msg,
+            )
+
+        if isinstance(exc, AuthenticationError) or status_code == 401 or any(
+            needle in lower
+            for needle in ("authentication", "unauthorized", "invalid api key", "invalid x-api-key", "401")
+        ):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_AUTHENTICATION,
+                http_status_code=status_code or 401,
+                message=msg,
+            )
+
+        if isinstance(exc, SessionNotFoundError):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND,
+                http_status_code=status_code or 404,
+                message=msg,
+            )
+
+        if "session not found" in lower or isinstance(exc, KeyError):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND,
+                http_status_code=status_code or 404,
+                message=msg,
+            )
+
+        if status_code == 429 or any(
+            needle in lower for needle in ("rate_limit", "rate limit", "too many requests", "http 429")
+        ):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_RATE_LIMIT,
+                http_status_code=status_code or 429,
+                message=msg,
+            )
+
+        if status_code == 403 or any(needle in lower for needle in ("forbidden", "permission denied")):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_AUTHORIZATION,
+                http_status_code=status_code or 403,
+                message=msg,
+            )
+
+        if any(needle in lower for needle in ("context length", "too long", "context limit", "maximum context")):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_CONTEXT_LIMIT,
+                http_status_code=status_code or 400,
+                message=msg,
+            )
+
+        if any(needle in lower for needle in ("timeout", "timed out", "connection reset", "temporarily unavailable")):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_TRANSIENT,
+                http_status_code=status_code or 503,
+                message=msg,
+            )
+
+        return harness_pb2.ErrorDetail(
+            category=harness_pb2.ERROR_CATEGORY_INTERNAL,
+            http_status_code=status_code,
+            message=msg,
+        )
+    except BaseException:
         return harness_pb2.ErrorDetail(
             category=harness_pb2.ERROR_CATEGORY_INTERNAL,
             http_status_code=0,
-            message=msg or "turn aborted",
+            message="exception classification failed",
         )
-
-    status_code = 0
-    for attr in ("status_code", "http_status_code", "code"):
-        val = getattr(exc, attr, None)
-        if isinstance(val, int) and val > 0:
-            status_code = val
-            break
-
-    if isinstance(exc, UnsupportedCapabilityError):
-        return harness_pb2.ErrorDetail(
-            category=harness_pb2.ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
-            http_status_code=status_code or 400,
-            message=msg,
-        )
-
-    if isinstance(exc, AuthenticationError) or status_code == 401 or any(
-        needle in lower
-        for needle in ("authentication", "unauthorized", "invalid api key", "invalid x-api-key", "401")
-    ):
-        return harness_pb2.ErrorDetail(
-            category=harness_pb2.ERROR_CATEGORY_AUTHENTICATION,
-            http_status_code=status_code or 401,
-            message=msg,
-        )
-
-    if isinstance(exc, SessionNotFoundError):
-        return harness_pb2.ErrorDetail(
-            category=harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND,
-            http_status_code=status_code or 404,
-            message=msg,
-        )
-
-    if "session not found" in lower or isinstance(exc, KeyError):
-        return harness_pb2.ErrorDetail(
-            category=harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND,
-            http_status_code=status_code or 404,
-            message=msg,
-        )
-
-    if status_code == 429 or any(
-        needle in lower for needle in ("rate_limit", "rate limit", "too many requests", "http 429")
-    ):
-        return harness_pb2.ErrorDetail(
-            category=harness_pb2.ERROR_CATEGORY_RATE_LIMIT,
-            http_status_code=status_code or 429,
-            message=msg,
-        )
-
-    if status_code == 403 or any(needle in lower for needle in ("forbidden", "permission denied")):
-        return harness_pb2.ErrorDetail(
-            category=harness_pb2.ERROR_CATEGORY_AUTHORIZATION,
-            http_status_code=status_code or 403,
-            message=msg,
-        )
-
-    if any(needle in lower for needle in ("context length", "too long", "context limit", "maximum context")):
-        return harness_pb2.ErrorDetail(
-            category=harness_pb2.ERROR_CATEGORY_CONTEXT_LENGTH,
-            http_status_code=status_code or 400,
-            message=msg,
-        )
-
-    if any(needle in lower for needle in ("timeout", "timed out", "connection reset", "temporarily unavailable")):
-        return harness_pb2.ErrorDetail(
-            category=harness_pb2.ERROR_CATEGORY_TRANSIENT,
-            http_status_code=status_code or 503,
-            message=msg,
-        )
-
-    return harness_pb2.ErrorDetail(
-        category=harness_pb2.ERROR_CATEGORY_INTERNAL,
-        http_status_code=status_code,
-        message=msg,
-    )
 
 
 @dataclass

@@ -23,6 +23,20 @@ from sofa_harness_agy.backend import (
     TurnOutcome,
     classify_exception,
 )
+from sofa_harness_agy.utf8_guard import sanitize_proto_strings, sanitize_utf8
+
+
+def _error_detail(
+    category: int,
+    message: str,
+    *,
+    http_status_code: int = 0,
+) -> harness_pb2.ErrorDetail:
+    return harness_pb2.ErrorDetail(
+        category=category,
+        http_status_code=http_status_code,
+        message=sanitize_utf8(message),
+    )
 
 
 @dataclass
@@ -52,12 +66,13 @@ class _StreamTurnCallbacks:
         self._loop = loop
 
     async def emit_event(self, event: harness_pb2.SessionEvent) -> None:
+        sanitize_proto_strings(event)
         await self._turn.outbound_queue.put(harness_pb2.PluginTurnFrame(event=event))
 
     async def invoke_host_tool(
         self, tool_call_id: str, tool_name: str, arguments_json: bytes
     ) -> harness_pb2.InvokeHostToolResponse:
-        call_id = tool_call_id or f"tc-{uuid.uuid4().hex[:12]}"
+        call_id = sanitize_utf8(tool_call_id) or f"tc-{uuid.uuid4().hex[:12]}"
         fut: asyncio.Future[harness_pb2.InvokeHostToolResponse] = self._loop.create_future()
         self._turn.pending_tools[call_id] = fut
         try:
@@ -65,7 +80,7 @@ class _StreamTurnCallbacks:
                 harness_pb2.PluginTurnFrame(
                     invoke_host_tool=harness_pb2.InvokeHostToolRequest(
                         tool_call_id=call_id,
-                        tool_name=tool_name,
+                        tool_name=sanitize_utf8(tool_name),
                         arguments_json=arguments_json,
                     )
                 )
@@ -90,11 +105,11 @@ class _StreamTurnCallbacks:
                 harness_pb2.PluginTurnFrame(
                     pre_tool_use=harness_pb2.PreToolUseRequest(
                         hook_call_id=hook_id,
-                        tool_call_id=tool_call_id,
-                        tool_name=tool_name,
+                        tool_call_id=sanitize_utf8(tool_call_id),
+                        tool_name=sanitize_utf8(tool_name),
                         arguments_json=arguments_json,
                         tool_category=tool_category,
-                        command_preview=command_preview,
+                        command_preview=sanitize_utf8(command_preview),
                     )
                 )
             )
@@ -120,11 +135,11 @@ class _StreamTurnCallbacks:
                 harness_pb2.PluginTurnFrame(
                     post_tool_use=harness_pb2.PostToolUseRequest(
                         hook_call_id=hook_id,
-                        tool_call_id=tool_call_id,
-                        tool_name=tool_name,
+                        tool_call_id=sanitize_utf8(tool_call_id),
+                        tool_name=sanitize_utf8(tool_name),
                         succeeded=succeeded,
-                        error_message=error_message,
-                        command_preview=command_preview,
+                        error_message=sanitize_utf8(error_message),
+                        command_preview=sanitize_utf8(command_preview),
                         exit_code=exit_code if exit_code is not None else 0,
                         has_exit_code=exit_code is not None,
                     )
@@ -157,7 +172,7 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
         )
         return harness_pb2.GetCapabilitiesResponse(
             harness_name="agy",
-            harness_version=self._version,
+            harness_version=sanitize_utf8(self._version),
             protocol_version=1,
             supported_provider_types=[],
             supports_session_resume=True,
@@ -174,19 +189,19 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
     ) -> harness_pb2.OpenSessionResponse:
         if request.fork_from_session_id.strip():
             return harness_pb2.OpenSessionResponse(
-                error=harness_pb2.ErrorDetail(
-                    category=harness_pb2.ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
+                error=_error_detail(
+                    harness_pb2.ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
+                    "agy harness does not support native session fork",
                     http_status_code=422,
-                    message="agy harness does not support native session fork",
                 )
             )
 
         if request.HasField("provider") and request.provider.type.strip():
             return harness_pb2.OpenSessionResponse(
-                error=harness_pb2.ErrorDetail(
-                    category=harness_pb2.ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
+                error=_error_detail(
+                    harness_pb2.ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
+                    f"agy harness does not support external provider {request.provider.type!r}",
                     http_status_code=400,
-                    message=f"agy harness does not support external provider {request.provider.type!r}",
                 )
             )
 
@@ -198,9 +213,9 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
                     harness_options = loaded
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 return harness_pb2.OpenSessionResponse(
-                    error=harness_pb2.ErrorDetail(
-                        category=harness_pb2.ERROR_CATEGORY_INTERNAL,
-                        message=f"invalid harness_options_json: {exc}",
+                    error=_error_detail(
+                        harness_pb2.ERROR_CATEGORY_INTERNAL,
+                        f"invalid harness_options_json: {exc}",
                     )
                 )
 
@@ -239,6 +254,8 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
         except Exception as exc:  # noqa: BLE001 - RPC boundary maps backend faults to ErrorDetail
             return harness_pb2.OpenSessionResponse(error=classify_exception(exc))
 
+        sess_id = sanitize_utf8(sess_id)
+
         displaced = self._sessions.get(sess_id)
         if displaced is not None and displaced.backend_session is not backend_session:
             with contextlib.suppress(Exception):
@@ -249,7 +266,7 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
             backend_session=backend_session,
             host_tool_names={spec.name for spec in params.host_tools},
         )
-        return harness_pb2.OpenSessionResponse(session_id=sess_id, resumed=resumed)
+        return harness_pb2.OpenSessionResponse(session_id=sanitize_utf8(sess_id), resumed=resumed)
 
     async def RunTurn(
         self,
@@ -262,9 +279,9 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
         except StopAsyncIteration:
             yield harness_pb2.PluginTurnFrame(
                 turn_result=harness_pb2.TurnResult(
-                    error=harness_pb2.ErrorDetail(
-                        category=harness_pb2.ERROR_CATEGORY_INTERNAL,
-                        message="RunTurn stream closed before StartTurnRequest",
+                    error=_error_detail(
+                        harness_pb2.ERROR_CATEGORY_INTERNAL,
+                        "RunTurn stream closed before StartTurnRequest",
                     )
                 )
             )
@@ -273,9 +290,9 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
         if first_frame.WhichOneof("payload") != "start_turn":
             yield harness_pb2.PluginTurnFrame(
                 turn_result=harness_pb2.TurnResult(
-                    error=harness_pb2.ErrorDetail(
-                        category=harness_pb2.ERROR_CATEGORY_INTERNAL,
-                        message="first RunTurn frame must be StartTurnRequest",
+                    error=_error_detail(
+                        harness_pb2.ERROR_CATEGORY_INTERNAL,
+                        "first RunTurn frame must be StartTurnRequest",
                     )
                 )
             )
@@ -286,11 +303,11 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
         if session is None:
             yield harness_pb2.PluginTurnFrame(
                 turn_result=harness_pb2.TurnResult(
-                    turn_id=start.turn_id,
-                    error=harness_pb2.ErrorDetail(
-                        category=harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND,
+                    turn_id=sanitize_utf8(start.turn_id),
+                    error=_error_detail(
+                        harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND,
+                        f"session not found: {start.session_id}",
                         http_status_code=404,
-                        message=f"session not found: {start.session_id}",
                     ),
                 )
             )
@@ -331,6 +348,77 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
                         if not fut.done():
                             fut.set_exception(exc)
 
+            finalized = False
+
+            def _finish_turn(
+                outcome: TurnOutcome | None,
+                err_detail: harness_pb2.ErrorDetail | None,
+            ) -> None:
+                nonlocal finalized
+                if finalized:
+                    return
+                finalized = True
+
+                with contextlib.suppress(BaseException):
+                    for fut in list(turn.pending_hooks.values()):
+                        if not fut.done():
+                            fut.cancel()
+                    for fut in list(turn.pending_tools.values()):
+                        if not fut.done():
+                            fut.cancel()
+
+                try:
+                    result_msg = harness_pb2.TurnResult(
+                        turn_id=sanitize_utf8(start.turn_id),
+                        assistant_message_id=sanitize_utf8(
+                            outcome.assistant_message_id if outcome else ""
+                        ),
+                        final_content=sanitize_utf8(outcome.final_content if outcome else ""),
+                        error=err_detail,
+                    )
+                    sanitize_proto_strings(result_msg)
+                    turn.outbound_queue.put_nowait(
+                        harness_pb2.PluginTurnFrame(turn_result=result_msg)
+                    )
+                except BaseException:  # noqa: BLE001 - finalizer must never deadlock RunTurn
+                    fallback_result = harness_pb2.TurnResult(
+                        turn_id=sanitize_utf8(start.turn_id),
+                        error=_error_detail(
+                            harness_pb2.ERROR_CATEGORY_INTERNAL,
+                            "turn result finalization failed",
+                        ),
+                    )
+                    with contextlib.suppress(BaseException):
+                        turn.outbound_queue.put_nowait(
+                            harness_pb2.PluginTurnFrame(turn_result=fallback_result)
+                        )
+                finally:
+                    with contextlib.suppress(BaseException):
+                        turn.outbound_queue.put_nowait(None)
+
+            def _on_turn_task_done(task: asyncio.Task[None]) -> None:
+                if finalized:
+                    return
+                try:
+                    if task.cancelled():
+                        err_detail = classify_exception(asyncio.CancelledError(), aborted=True)
+                    else:
+                        exc = task.exception()
+                        err_detail = (
+                            classify_exception(exc, aborted=turn.aborted)
+                            if exc is not None
+                            else _error_detail(
+                                harness_pb2.ERROR_CATEGORY_INTERNAL,
+                                "turn ended before finalizing",
+                            )
+                        )
+                except BaseException:  # noqa: BLE001 - callback must always publish terminal frames
+                    err_detail = _error_detail(
+                        harness_pb2.ERROR_CATEGORY_INTERNAL,
+                        "turn result finalization failed",
+                    )
+                _finish_turn(None, err_detail)
+
             async def _execute_turn() -> None:
                 outcome: TurnOutcome | None = None
                 err_detail: harness_pb2.ErrorDetail | None = None
@@ -341,25 +429,12 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
                 except Exception as exc:  # noqa: BLE001 - turn boundary maps backend faults
                     err_detail = classify_exception(exc, aborted=turn.aborted)
                 finally:
-                    for fut in list(turn.pending_hooks.values()):
-                        if not fut.done():
-                            fut.cancel()
-                    for fut in list(turn.pending_tools.values()):
-                        if not fut.done():
-                            fut.cancel()
-
-                    result_msg = harness_pb2.TurnResult(
-                        turn_id=start.turn_id,
-                        assistant_message_id=outcome.assistant_message_id if outcome else "",
-                        final_content=outcome.final_content if outcome else "",
-                        error=err_detail,
-                    )
-                    await turn.outbound_queue.put(harness_pb2.PluginTurnFrame(turn_result=result_msg))
-                    await turn.outbound_queue.put(None)
+                    _finish_turn(outcome, err_detail)
 
             reader_task = asyncio.create_task(_read_host_frames())
             turn_task = asyncio.create_task(_execute_turn())
             turn.turn_task = turn_task
+            turn_task.add_done_callback(_on_turn_task_done)
 
             try:
                 while True:
@@ -383,10 +458,10 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
         session = self._sessions.get(request.session_id)
         if session is None:
             return harness_pb2.AbortTurnResponse(
-                error=harness_pb2.ErrorDetail(
-                    category=harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND,
+                error=_error_detail(
+                    harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND,
+                    f"session not found: {request.session_id}",
                     http_status_code=404,
-                    message=f"session not found: {request.session_id}",
                 )
             )
         turn = session.active_turn
@@ -402,10 +477,10 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
         session = self._sessions.get(request.session_id)
         if session is None:
             return harness_pb2.ResumeSessionResponse(
-                error=harness_pb2.ErrorDetail(
-                    category=harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND,
+                error=_error_detail(
+                    harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND,
+                    f"session not found: {request.session_id}",
                     http_status_code=404,
-                    message=f"session not found: {request.session_id}",
                 )
             )
         try:
@@ -420,14 +495,16 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
         session = self._sessions.get(request.session_id)
         if session is None:
             return harness_pb2.ReadMCPResourceResponse(
-                error=harness_pb2.ErrorDetail(
-                    category=harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND,
+                error=_error_detail(
+                    harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND,
+                    f"session not found: {request.session_id}",
                     http_status_code=404,
-                    message=f"session not found: {request.session_id}",
                 )
             )
         try:
             contents = await session.backend_session.read_mcp_resource(request.server_name, request.uri)
+            for content in contents:
+                sanitize_proto_strings(content)
             return harness_pb2.ReadMCPResourceResponse(contents=contents)
         except Exception as exc:  # noqa: BLE001 - RPC boundary maps backend faults to ErrorDetail
             return harness_pb2.ReadMCPResourceResponse(error=classify_exception(exc))

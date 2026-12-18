@@ -14,6 +14,14 @@ import socket
 import sys
 from typing import Any
 
+try:
+    from .utf8_guard import sanitize_json_value
+except ImportError:
+    try:
+        from sofa_harness_agy.utf8_guard import sanitize_json_value
+    except ImportError:
+        from utf8_guard import sanitize_json_value
+
 _MAX_STDIN_BYTES = 4 * 1024 * 1024
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 _DEFAULT_TIMEOUT_SECONDS = 10.0
@@ -149,7 +157,9 @@ def _bridge_rpc(payload: dict[str, Any]) -> dict[str, Any]:
     port, token, timeout = _bridge_endpoint()
     request = dict(payload)
     request["token"] = token
-    raw = (json.dumps(request, separators=(",", ":")) + "\n").encode("utf-8")
+    raw = (json.dumps(sanitize_json_value(request), separators=(",", ":")) + "\n").encode(
+        "utf-8"
+    )
     with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
         sock.settimeout(timeout)
         sock.sendall(raw)
@@ -166,7 +176,7 @@ def _bridge_rpc(payload: dict[str, Any]) -> dict[str, Any]:
     line = bytes(buf).split(b"\n", 1)[0]
     if not line:
         raise RuntimeError("empty response from sofa hook bridge")
-    response = json.loads(line.decode("utf-8"))
+    response = json.loads(line.decode("utf-8", errors="replace"))
     if not isinstance(response, dict):
         raise RuntimeError("invalid response from sofa hook bridge")
     return response
@@ -231,7 +241,7 @@ def main() -> None:
     decision_obj: dict[str, Any]
     try:
         raw = sys.stdin.buffer.read(_MAX_STDIN_BYTES)
-        payload = json.loads(raw.decode("utf-8")) if raw.strip() else {}
+        payload = json.loads(raw.decode("utf-8", errors="replace")) if raw.strip() else {}
         if not isinstance(payload, dict):
             raise ValueError("hook payload must be a JSON object")
         decision_obj = _dispatch_hook(payload)
@@ -241,8 +251,15 @@ def main() -> None:
             "reason": f"sofa hook bridge internal error (fail-closed): {exc}",
         }
     try:
-        sys.stdout.write(json.dumps(decision_obj, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
+        clean_obj = sanitize_json_value(decision_obj)
+        encoded = json.dumps(clean_obj, ensure_ascii=True).encode("ascii") + b"\n"
+        sys.stdout.buffer.write(encoded)
+        sys.stdout.buffer.flush()
+    except BaseException:  # noqa: BLE001 - fail closed even if serialization/stdout fails
+        sys.stdout.buffer.write(
+            b'{"decision":"deny","reason":"sofa hook bridge serialization error (fail-closed)"}\n'
+        )
+        sys.stdout.buffer.flush()
     finally:
         sys.exit(0)
 

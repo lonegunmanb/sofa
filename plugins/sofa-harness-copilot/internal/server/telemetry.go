@@ -183,14 +183,15 @@ func isShellExecutable(command string) bool {
 }
 
 func truncateCommandPreview(preview string) string {
-	if len(preview) <= maxCommandPreviewBytes {
-		return preview
+	clean := strings.ToValidUTF8(preview, "\uFFFD")
+	if len(clean) <= maxCommandPreviewBytes {
+		return clean
 	}
-	truncated := preview[:maxCommandPreviewBytes]
-	for len(truncated) > 0 && !utf8.ValidString(truncated) {
-		truncated = truncated[:len(truncated)-1]
+	cut := maxCommandPreviewBytes
+	for cut > 0 && !utf8.RuneStart(clean[cut]) {
+		cut--
 	}
-	return truncated
+	return clean[:cut]
 }
 
 func canonicalToolArgs(args any) string {

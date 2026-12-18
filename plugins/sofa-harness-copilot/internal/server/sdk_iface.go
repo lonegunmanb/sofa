@@ -180,7 +180,27 @@ func (s *officialSession) ReadMCPResource(ctx context.Context, serverName, uri s
 		}
 		contents = append(contents, out)
 	}
-	return contents, nil
+	return sanitizeMCPResourceContents(contents), nil
+}
+
+func sanitizeMCPResourceContents(contents []*harnessv1.MCPResourceContent) []*harnessv1.MCPResourceContent {
+	for _, content := range contents {
+		if content == nil {
+			continue
+		}
+		content.Uri = sanitizeUTF8(content.Uri)
+		content.MimeType = sanitizeUTF8(content.MimeType)
+		content.Text = sanitizeUTF8(content.Text)
+		if len(content.Meta) == 0 {
+			continue
+		}
+		meta := make(map[string]string, len(content.Meta))
+		for key, value := range content.Meta {
+			meta[sanitizeUTF8(key)] = sanitizeUTF8(value)
+		}
+		content.Meta = meta
+	}
+	return contents
 }
 
 type modelCallError struct {

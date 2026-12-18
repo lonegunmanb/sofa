@@ -15,10 +15,11 @@ func errorDetail(cat harnessv1.ErrorCategory, status int32, format string, args 
 	if status == 0 {
 		status = defaultStatusForCategory(cat)
 	}
+	message := strings.ToValidUTF8(fmt.Sprintf(format, args...), "\uFFFD")
 	return &harnessv1.ErrorDetail{
 		Category:       cat,
 		HttpStatusCode: status,
-		Message:        fmt.Sprintf(format, args...),
+		Message:        message,
 	}
 }
 

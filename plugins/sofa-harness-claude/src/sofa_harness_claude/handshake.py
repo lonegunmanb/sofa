@@ -32,6 +32,8 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 from sofa.harness.v1 import harness_pb2_grpc
 
+from sofa_harness_claude.utf8_guard import sanitize_utf8
+
 CORE_PROTOCOL_VERSION = 1
 APP_PROTOCOL_VERSION = 1
 MAGIC_COOKIE_KEY = "SOFA_HARNESS_PLUGIN"
@@ -265,7 +267,9 @@ def prepare_handshake() -> PreparedHandshake:
         raise HandshakeError(f"invalid port range {min_port}..{max_port}")
 
     negotiated = _negotiate_protocol_version(proto_versions_raw, APP_PROTOCOL_VERSION)
-    creds, ssl_ctx, cert_b64 = _generate_server_credentials(client_cert_raw.encode("utf-8"))
+    creds, ssl_ctx, cert_b64 = _generate_server_credentials(
+        sanitize_utf8(client_cert_raw).encode("utf-8", errors="replace")
+    )
 
     return PreparedHandshake(
         protocol_version=negotiated,

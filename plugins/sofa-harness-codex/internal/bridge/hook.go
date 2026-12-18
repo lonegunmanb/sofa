@@ -267,9 +267,9 @@ func hookErrorText(raw json.RawMessage) string {
 	}
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {
-		return text
+		return strings.ToValidUTF8(text, "\uFFFD")
 	}
-	return string(raw)
+	return strings.ToValidUTF8(string(raw), "\uFFFD")
 }
 
 func writeJSONLine(out io.Writer, value any) error {

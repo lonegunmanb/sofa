@@ -33,6 +33,12 @@ from sofa_harness_agy.backend import (
     classify_agy_tool,
     strip_agy_tool_prefix,
 )
+from sofa_harness_agy.utf8_guard import (
+    dumps_utf8_bytes,
+    sanitize_json_value,
+    sanitize_proto_strings,
+    sanitize_utf8,
+)
 
 _MUTATING_TOOL_NAMES = frozenset(
     _AGY_WRITE_TOOL_NAMES | _AGY_EXEC_TOOL_NAMES | {"generate_image"}
@@ -355,7 +361,7 @@ def _load_hook_config_object(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        loaded = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
     return loaded if isinstance(loaded, dict) else {}
@@ -365,9 +371,8 @@ def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=".hooks-", suffix=".json", dir=str(path.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(dumps_utf8_bytes(data, indent=2) + b"\n")
         os.chmod(temp_name, 0o600)
         os.replace(temp_name, path)
     except BaseException:
@@ -840,7 +845,9 @@ class AgyACPSession:
         args_dict: dict[str, Any],
         tool_kind: str,
     ) -> dict[str, Any]:
-        normalized_name = strip_agy_tool_prefix(tool_name)
+        call_id = sanitize_utf8(call_id)
+        tool_name = sanitize_utf8(tool_name)
+        normalized_name = sanitize_utf8(strip_agy_tool_prefix(tool_name))
         if self._is_sofa_mcp_tool(normalized_name, args_dict):
             return _allow_decision()
         if self._params.permission_mode == "read_only" and (
@@ -854,15 +861,16 @@ class AgyACPSession:
         if cb is None:
             return _deny_decision("no active sofa turn")
         category, preview = classify_agy_tool(tool_name, args_dict, tool_kind)
-        args_bytes = json.dumps(args_dict, ensure_ascii=False).encode("utf-8")
+        preview = sanitize_utf8(preview)
         try:
+            args_bytes = dumps_utf8_bytes(args_dict)
             decision = await cb.pre_tool_use(
                 call_id, tool_name, args_bytes, category, preview
             )
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - host gate failure is fail-closed
-            return _deny_decision(f"sofa pre_tool_use error: {exc}")
+            return _deny_decision(f"sofa pre_tool_use error: {sanitize_utf8(str(exc))}")
         return _decision_to_dict(decision)
 
     async def _resolve_pre_tool_use(
@@ -874,7 +882,10 @@ class AgyACPSession:
         *,
         source: str,
     ) -> dict[str, Any]:
-        args_dict = raw_input if isinstance(raw_input, dict) else {}
+        call_id = sanitize_utf8(call_id)
+        tool_name = sanitize_utf8(tool_name)
+        tool_kind = sanitize_utf8(tool_kind)
+        args_dict = sanitize_json_value(raw_input) if isinstance(raw_input, dict) else {}
         self._remember_tool_metadata(call_id, tool_name, args_dict, tool_kind)
         signature = self._normalized_tool_signature(tool_name, args_dict)
 
@@ -901,13 +912,17 @@ class AgyACPSession:
         source: str,
         tool_kind: str = "",
     ) -> str:
+        call_id = sanitize_utf8(call_id)
+        tool_name = sanitize_utf8(tool_name)
+        tool_kind = sanitize_utf8(tool_kind)
         if not isinstance(raw_input, dict):
             raw_input = self._tool_inputs_by_id.get(call_id, {})
-        args_dict = raw_input
-        effective_kind = tool_kind or self._tool_kinds_by_id.get(call_id, "")
+        args_dict = sanitize_json_value(raw_input)
+        effective_kind = sanitize_utf8(tool_kind or self._tool_kinds_by_id.get(call_id, ""))
         self._remember_tool_metadata(call_id, tool_name, args_dict, effective_kind)
         signature = self._normalized_tool_signature(tool_name, args_dict)
-        preview = command_preview or self._tool_previews_by_id.get(call_id, "")
+        preview = sanitize_utf8(command_preview or self._tool_previews_by_id.get(call_id, ""))
+        error_message = sanitize_utf8(error_message)
 
         async def _factory() -> str:
             cb = self._callbacks
@@ -983,39 +998,43 @@ class AgyACPSession:
 
     async def _handle_bridge_call(self, req: dict[str, Any]) -> dict[str, Any]:
         cb = self._callbacks
-        tname = str(req.get("name") or "")
+        tname = sanitize_utf8(str(req.get("name") or ""))
         targs = req.get("arguments")
         if not isinstance(targs, dict):
             targs = {}
+        else:
+            targs = sanitize_json_value(targs)
         if cb is None:
             return {"is_error": True, "text": f"no active turn for host tool {tname}"}
         call_id = f"tc-{uuid.uuid4().hex[:12]}"
         try:
             host_resp = await cb.invoke_host_tool(
-                call_id, tname, json.dumps(targs).encode("utf-8")
+                call_id, tname, dumps_utf8_bytes(targs)
             )
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - isolate per-request bridge faults
-            return {"is_error": True, "text": str(exc)}
+            return {"is_error": True, "text": sanitize_utf8(str(exc))}
         is_err = host_resp.result_type == harness_pb2.HOST_TOOL_RESULT_TYPE_FAILURE
         text = (
             (host_resp.handler_error or host_resp.text_result_for_llm)
             if is_err
             else host_resp.text_result_for_llm
         )
-        return {"is_error": is_err, "text": text or ""}
+        return {"is_error": is_err, "text": sanitize_utf8(text or "")}
 
     async def _dispatch_bridge_request(self, req: dict[str, Any]) -> dict[str, Any]:
-        token = str(req.get("token") or "").encode("utf-8")
-        if not secrets.compare_digest(token, self._bridge_token.encode("utf-8")):
+        token = str(req.get("token") or "").encode("utf-8", errors="replace")
+        if not secrets.compare_digest(
+            token, self._bridge_token.encode("utf-8", errors="replace")
+        ):
             return {
                 "is_error": True,
                 "text": "unauthorized bridge token",
                 "allow": False,
                 "reason": "unauthorized bridge token",
             }
-        op = str(req.get("op") or "")
+        op = sanitize_utf8(str(req.get("op") or ""))
         if op == "list":
             return {"tools": self._build_host_tools_manifest()}
         if op == "call":
@@ -1041,18 +1060,19 @@ class AgyACPSession:
                 if not line:
                     return
                 try:
-                    req = json.loads(line.decode("utf-8"))
+                    req = sanitize_json_value(json.loads(line.decode("utf-8", errors="replace")))
                     if not isinstance(req, dict):
                         raise ValueError("bridge request must be a JSON object")
                     resp = await self._dispatch_bridge_request(req)
                 except Exception as exc:  # noqa: BLE001 - isolate per-connection faults
+                    error_text = sanitize_utf8(str(exc))
                     resp = {
                         "is_error": True,
-                        "text": str(exc),
+                        "text": error_text,
                         "allow": False,
-                        "reason": str(exc),
+                        "reason": error_text,
                     }
-                writer.write((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
+                writer.write(dumps_utf8_bytes(resp, separators=(",", ":")) + b"\n")
                 await writer.drain()
             except Exception:  # noqa: BLE001 - isolate per-connection bridge faults
                 pass
@@ -1073,7 +1093,7 @@ class AgyACPSession:
     async def _send_json(self, payload: dict[str, Any]) -> None:
         if self._proc is None or self._proc.stdin is None:
             raise RuntimeError("agy acp process is not running")
-        data = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        data = dumps_utf8_bytes(payload, separators=(",", ":")) + b"\n"
         async with self._write_lock:
             self._proc.stdin.write(data)
             await self._proc.stdin.drain()
@@ -1156,25 +1176,28 @@ class AgyACPSession:
 
     async def _handle_session_update(self, params: dict[str, Any]) -> None:
         cb = self._callbacks
-        if cb is None:
+        if cb is None or not isinstance(params, dict):
             return
-        update = params.get("update") or {}
+        update = params.get("update")
+        if not isinstance(update, dict):
+            return
+        update = sanitize_json_value(update)
         kind = str(update.get("sessionUpdate") or "")
 
         if kind == "agent_thought_chunk":
-            txt = _extract_chunk_text(update)
+            txt = sanitize_utf8(_extract_chunk_text(update))
             if txt:
                 await cb.emit_event(
                     harness_pb2.SessionEvent(
                         event_id=_new_event_id(),
                         timestamp_unix_nano=_now_unix_nano(),
                         kind=harness_pb2.SESSION_EVENT_KIND_ASSISTANT_REASONING_DELTA,
-                        message_id=self._turn_message_id,
+                        message_id=sanitize_utf8(self._turn_message_id),
                         text=txt,
                     )
                 )
         elif kind == "agent_message_chunk":
-            txt = _extract_chunk_text(update)
+            txt = sanitize_utf8(_extract_chunk_text(update))
             if txt:
                 self._turn_text_parts.append(txt)
                 await cb.emit_event(
@@ -1182,18 +1205,24 @@ class AgyACPSession:
                         event_id=_new_event_id(),
                         timestamp_unix_nano=_now_unix_nano(),
                         kind=harness_pb2.SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA,
-                        message_id=str(update.get("messageId") or self._turn_message_id),
+                        message_id=sanitize_utf8(
+                            str(update.get("messageId") or self._turn_message_id)
+                        ),
                         text=txt,
                     )
                 )
         elif kind == "tool_call":
-            call_id = str(update.get("toolCallId") or f"tc-{uuid.uuid4().hex[:12]}")
-            tname = str(update.get("name") or self._tool_names_by_id.get(call_id) or "tool")
+            call_id = sanitize_utf8(
+                str(update.get("toolCallId") or f"tc-{uuid.uuid4().hex[:12]}")
+            )
+            tname = sanitize_utf8(
+                str(update.get("name") or self._tool_names_by_id.get(call_id) or "tool")
+            )
             raw_in = update.get("rawInput")
-            tkind = str(update.get("kind") or "")
-            args_dict = raw_in if isinstance(raw_in, dict) else {}
+            tkind = sanitize_utf8(str(update.get("kind") or ""))
+            args_dict = sanitize_json_value(raw_in) if isinstance(raw_in, dict) else {}
             self._remember_tool_metadata(call_id, tname, args_dict, tkind)
-            args_bytes = json.dumps(args_dict, ensure_ascii=False).encode("utf-8")
+            args_bytes = dumps_utf8_bytes(args_dict)
 
             if not self._is_sofa_mcp_tool(tname, args_dict):
                 decision = await self._resolve_pre_tool_use(
@@ -1213,18 +1242,24 @@ class AgyACPSession:
                 )
             )
         elif kind == "tool_call_update":
-            call_id = str(update.get("toolCallId") or "")
-            tname = str(update.get("name") or self._tool_names_by_id.get(call_id) or "tool")
+            call_id = sanitize_utf8(str(update.get("toolCallId") or ""))
+            tname = sanitize_utf8(
+                str(update.get("name") or self._tool_names_by_id.get(call_id) or "tool")
+            )
             if call_id:
                 self._tool_names_by_id[call_id] = tname
             raw_in = update.get("rawInput")
-            args_dict = raw_in if isinstance(raw_in, dict) else self._tool_inputs_by_id.get(call_id, {})
+            args_dict = (
+                sanitize_json_value(raw_in)
+                if isinstance(raw_in, dict)
+                else sanitize_json_value(self._tool_inputs_by_id.get(call_id, {}))
+            )
             status = str(update.get("status") or "")
             if status in ("completed", "failed"):
                 succeeded = status == "completed"
-                err_msg = "" if succeeded else _extract_tool_error(update)
+                err_msg = "" if succeeded else sanitize_utf8(_extract_tool_error(update))
                 if call_id and not self._is_sofa_mcp_tool(tname, args_dict):
-                    preview = self._tool_previews_by_id.get(call_id, "")
+                    preview = sanitize_utf8(self._tool_previews_by_id.get(call_id, ""))
                     await self._resolve_post_tool_use(
                         call_id,
                         tname,
@@ -1234,7 +1269,9 @@ class AgyACPSession:
                         preview,
                         _extract_exit_code(update),
                         source="acp_update",
-                        tool_kind=str(update.get("kind") or self._tool_kinds_by_id.get(call_id, "")),
+                        tool_kind=sanitize_utf8(
+                            str(update.get("kind") or self._tool_kinds_by_id.get(call_id, ""))
+                        ),
                     )
                 await cb.emit_event(
                     harness_pb2.SessionEvent(
@@ -1258,7 +1295,7 @@ class AgyACPSession:
                     timestamp_unix_nano=_now_unix_nano(),
                     kind=harness_pb2.SESSION_EVENT_KIND_ASSISTANT_USAGE,
                     usage=harness_pb2.TokenUsage(
-                        model=self._params.profile or self._params.model,
+                        model=sanitize_utf8(self._params.profile or self._params.model),
                         input_tokens=used,
                     ),
                 )
@@ -1266,6 +1303,7 @@ class AgyACPSession:
             if is_root_session_update(params, update, self._acp_session_id):
                 pressure = compute_agy_context_pressure(update, self._params)
                 if pressure is not None:
+                    sanitize_proto_strings(pressure)
                     await cb.emit_event(
                         harness_pb2.SessionEvent(
                             event_id=_new_event_id(),
@@ -1286,8 +1324,10 @@ class AgyACPSession:
                 if not text:
                     continue
                 try:
-                    msg = json.loads(text)
+                    msg = sanitize_json_value(json.loads(text))
                 except json.JSONDecodeError:
+                    continue
+                if not isinstance(msg, dict):
                     continue
 
                 if "method" in msg and "id" in msg and msg["id"] is not None:
@@ -1307,7 +1347,10 @@ class AgyACPSession:
                         )
                 elif "method" in msg:
                     if msg.get("method") == "session/update":
-                        await self._handle_session_update(msg.get("params") or {})
+                        try:
+                            await self._handle_session_update(msg.get("params") or {})
+                        except Exception:  # noqa: BLE001 - malformed update must not kill stdout loop
+                            pass
                 elif "id" in msg and msg["id"] is not None:
                     fut = self._pending_rpcs.get(int(msg["id"]))
                     if fut is not None and not fut.done():
@@ -1360,7 +1403,8 @@ class AgyACPSession:
         self._tool_inputs_by_id.clear()
         self._tool_kinds_by_id.clear()
         self._turn_text_parts = []
-        self._turn_message_id = f"msg-{turn_id}"
+        prompt = sanitize_utf8(prompt)
+        self._turn_message_id = sanitize_utf8(f"msg-{turn_id}")
         try:
             await self._call_rpc(
                 "session/prompt",
@@ -1377,8 +1421,8 @@ class AgyACPSession:
                 )
             )
             return TurnOutcome(
-                assistant_message_id=self._turn_message_id,
-                final_content="".join(self._turn_text_parts),
+                assistant_message_id=sanitize_utf8(self._turn_message_id),
+                final_content=sanitize_utf8("".join(self._turn_text_parts)),
             )
         except asyncio.CancelledError:
             await self.abort_turn()
