@@ -17,6 +17,7 @@ import (
 
 	sdk "github.com/github/copilot-sdk/go"
 	"github.com/google/uuid"
+	"github.com/lonegunmanb/sofa-harness-copilot/internal/thinkingproxy"
 	"github.com/lonegunmanb/sofa/pkg/harnessplugin"
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 )
@@ -79,6 +80,15 @@ func WithStopTimeout(d time.Duration) Option {
 	}
 }
 
+// WithEndpointShim overrides the BYOK endpoint shim used by OpenSession (default: thinkingproxy.NewShim()).
+func WithEndpointShim(shim thinkingproxy.ProviderEndpointShim) Option {
+	return func(s *Server) {
+		if shim != nil {
+			s.endpointShim = thinkingproxy.AsSessionShim(shim)
+		}
+	}
+}
+
 // Server implements the 7-RPC AgentHarness gRPC service backed by copilot-sdk/go.
 type Server struct {
 	harnessv1.UnimplementedAgentHarnessServer
@@ -88,6 +98,7 @@ type Server struct {
 	execPath      func() (string, error)
 	lookPath      func(string) (string, error)
 	stopTimeout   time.Duration
+	endpointShim  thinkingproxy.SessionEndpointShim
 
 	mu       sync.RWMutex
 	sessions map[string]*managedSession
@@ -101,6 +112,7 @@ func New(opts ...Option) *Server {
 		execPath:      os.Executable,
 		lookPath:      exec.LookPath,
 		stopTimeout:   defaultSDKStopTimeout,
+		endpointShim:  thinkingproxy.NewShim(),
 		sessions:      make(map[string]*managedSession),
 	}
 	for _, opt := range opts {
@@ -126,6 +138,7 @@ type managedSession struct {
 	resumeCfg     *sdk.ResumeSessionConfig
 	hostToolNames map[string]struct{}
 	telemetry     *copilotTelemetry
+	endpoint      *thinkingproxy.WrappedEndpoint
 
 	turnMu   sync.Mutex
 	activeMu sync.RWMutex
@@ -646,6 +659,14 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 		profile = req.GetModel()
 	}
 
+	sessionID := req.GetResumeSessionId()
+	if sessionID == "" {
+		sessionID = req.GetSessionId()
+	}
+	if sessionID == "" {
+		sessionID = uuid.NewString()
+	}
+
 	providerCfg, errDetail := buildProviderConfig(req.GetProvider(), profile, req.GetModel())
 	if errDetail != nil {
 		return &harnessv1.OpenSessionResponse{Error: errDetail}, nil
@@ -656,16 +677,21 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 		return &harnessv1.OpenSessionResponse{Error: detail}, nil
 	}
 
-	cliPath, childEnv, client, detail := s.prepareCopilotClient(ctx, req)
+	cliPath, childEnv, client, endpoint, detail := s.prepareCopilotClient(ctx, req, sessionID)
 	if detail != nil {
 		return &harnessv1.OpenSessionResponse{Error: detail}, nil
+	}
+	if providerCfg != nil {
+		providerCfg.BaseURL = endpoint.BaseURL
 	}
 
-	managed, sdkTools, detail := newManagedCopilotSession(req, client, cliPath, childEnv)
+	managed, sdkTools, detail := newManagedCopilotSession(req, client, cliPath, childEnv, sessionID)
 	if detail != nil {
 		_ = client.Stop()
+		_ = endpoint.Close()
 		return &harnessv1.OpenSessionResponse{Error: detail}, nil
 	}
+	managed.endpoint = endpoint
 
 	sdkCfg := buildCopilotSDKConfig(req, profile, providerCfg, mcpServers, managed, sdkTools)
 	return s.startCopilotSession(ctx, req, managed, sdkCfg)
@@ -702,19 +728,12 @@ func buildOpenSessionMCPServers(servers []*harnessv1.MCPServerConfig) (map[strin
 	return mcpServers, nil
 }
 
-func newManagedCopilotSession(req *harnessv1.OpenSessionRequest, client sdkClient, cliPath string, childEnv []string) (*managedSession, []sdk.Tool, *harnessv1.ErrorDetail) {
+func newManagedCopilotSession(req *harnessv1.OpenSessionRequest, client sdkClient, cliPath string, childEnv []string, sessionID string) (*managedSession, []sdk.Tool, *harnessv1.ErrorDetail) {
 	hostToolNames := make(map[string]struct{}, len(req.GetHostTools()))
 	for _, ht := range req.GetHostTools() {
 		if ht != nil && ht.GetName() != "" {
 			hostToolNames[ht.GetName()] = struct{}{}
 		}
-	}
-
-	sessionID := req.GetSessionId()
-	if req.GetResumeSessionId() != "" {
-		sessionID = req.GetResumeSessionId()
-	} else if sessionID == "" {
-		sessionID = uuid.NewString()
 	}
 
 	managed := &managedSession{
@@ -781,7 +800,7 @@ func (s *Server) startCopilotSession(ctx context.Context, req *harnessv1.OpenSes
 	if req.GetResumeSessionId() != "" {
 		sess, resumeErr := managed.client.ResumeSession(ctx, req.GetResumeSessionId(), cloneResumeSessionConfig(resumeCfg))
 		if resumeErr != nil {
-			_ = managed.client.Stop()
+			_ = cleanupManagedSession(managed, s.sdkStopTimeout())
 			return &harnessv1.OpenSessionResponse{Error: classifyError(resumeErr)}, nil
 		}
 		managed.replaceSDK(sess)
@@ -794,7 +813,7 @@ func (s *Server) startCopilotSession(ctx context.Context, req *harnessv1.OpenSes
 
 	sess, createErr := managed.client.CreateSession(ctx, sdkCfg)
 	if createErr != nil {
-		_ = managed.client.Stop()
+		_ = cleanupManagedSession(managed, s.sdkStopTimeout())
 		return &harnessv1.OpenSessionResponse{Error: classifyError(createErr)}, nil
 	}
 	managed.replaceSDK(sess)
@@ -805,10 +824,10 @@ func (s *Server) startCopilotSession(ctx context.Context, req *harnessv1.OpenSes
 	}, nil
 }
 
-func (s *Server) prepareCopilotClient(ctx context.Context, req *harnessv1.OpenSessionRequest) (string, []string, sdkClient, *harnessv1.ErrorDetail) {
+func (s *Server) prepareCopilotClient(ctx context.Context, req *harnessv1.OpenSessionRequest, sessionID string) (string, []string, sdkClient, *thinkingproxy.WrappedEndpoint, *harnessv1.ErrorDetail) {
 	cliPath, err := s.resolveCLIPath(req.GetHarnessOptionsJson())
 	if err != nil {
-		return "", nil, nil, &harnessv1.ErrorDetail{
+		return "", nil, nil, nil, &harnessv1.ErrorDetail{
 			Category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
 			Message:  sanitizeUTF8(err.Error()),
 		}
@@ -828,15 +847,26 @@ func (s *Server) prepareCopilotClient(ctx context.Context, req *harnessv1.OpenSe
 	}
 
 	childEnv := buildChildEnv(os.Environ(), harnessEnv)
+	provider := req.GetProvider()
+	endpoint, err := s.endpointShim.WrapSession(ctx, thinkingproxy.WrapOptions{
+		ProviderType: provider.GetType(), WireAPI: provider.GetWireApi(), BaseURL: provider.GetBaseUrl(), Transport: provider.GetTransport(),
+		HarnessEnv: req.GetHarnessEnv(), ChildEnv: childEnv, SessionID: sessionID, SessionStoreDirectory: req.GetSessionStoreDirectory(),
+	})
+	if err != nil {
+		return "", nil, nil, nil, classifyError(err)
+	}
+	childEnv = endpoint.ChildEnv
 	client, err := s.clientFactory(cliPath, childEnv)
 	if err != nil {
-		return "", nil, nil, classifyError(err)
+		_ = endpoint.Close()
+		return "", nil, nil, nil, classifyError(err)
 	}
 	if err := client.Start(ctx); err != nil {
 		_ = client.Stop()
-		return "", nil, nil, classifyError(err)
+		_ = endpoint.Close()
+		return "", nil, nil, nil, classifyError(err)
 	}
-	return cliPath, childEnv, client, nil
+	return cliPath, childEnv, client, endpoint, nil
 }
 
 // RunTurn drives a single conversation turn over the bidirectional HostTurnFrame/PluginTurnFrame stream.
@@ -1233,6 +1263,9 @@ func cleanupManagedSession(managed *managedSession, timeout time.Duration) error
 		if err := boundedSDKCall("stop", timeout, client.Stop); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if managed.endpoint != nil {
+		_ = managed.endpoint.Close()
 	}
 	return errors.Join(errs...)
 }

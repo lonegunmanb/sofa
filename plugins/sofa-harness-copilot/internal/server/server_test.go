@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +19,7 @@ import (
 
 	sdk "github.com/github/copilot-sdk/go"
 	"github.com/github/copilot-sdk/go/rpc"
+	"github.com/lonegunmanb/sofa-harness-copilot/internal/thinkingproxy"
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2882,4 +2884,393 @@ func TestCopilotServer_SubagentReadOnlyHookIsolation(t *testing.T) {
 		assert.Equal(t, "tc-parent-view", preReqs[0].GetToolCallId())
 		assert.Equal(t, "tc-parent-view", postReqs[0].GetToolCallId())
 	})
+}
+
+type recordingEndpointShim struct {
+	mu           sync.Mutex
+	providerType string
+	wireAPI      string
+	baseURL      string
+	calls        int
+	cleanups     int
+	err          error
+}
+
+func (r *recordingEndpointShim) Wrap(_ context.Context, providerType, wireAPI, baseURL string) (string, func(), error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls++
+	r.providerType = providerType
+	r.wireAPI = wireAPI
+	r.baseURL = baseURL
+	if r.err != nil {
+		return "", nil, r.err
+	}
+	return "http://127.0.0.1:65530/_shim/test/wrapped", func() {
+		r.mu.Lock()
+		r.cleanups++
+		r.mu.Unlock()
+	}, nil
+}
+
+func (r *recordingEndpointShim) state() (providerType, wireAPI, baseURL string, calls, cleanups int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.providerType, r.wireAPI, r.baseURL, r.calls, r.cleanups
+}
+
+func assertTCPClosed(t *testing.T, host string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		conn, err := net.DialTimeout("tcp", host, 100*time.Millisecond)
+		if err != nil {
+			return true
+		}
+		_ = conn.Close()
+		return false
+	}, 2*time.Second, 10*time.Millisecond, "loopback listener %s must close", host)
+}
+
+func shimBYOKRequest(sessionID string) *harnessv1.OpenSessionRequest {
+	return &harnessv1.OpenSessionRequest{
+		SessionId: sessionID,
+		Model:     "deepseek-reasoner",
+		Provider: &harnessv1.ProviderConfig{
+			Type:    "openai",
+			WireApi: "responses",
+			BaseUrl: "https://api.deepseek.test/v1",
+		},
+	}
+}
+
+func TestThinkingProxySeamWrapsEligibleBYOKEndpoints(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		providerType string
+		wireAPI      string
+		baseURL      string
+	}{
+		{name: "openai responses", providerType: "openai", wireAPI: "responses", baseURL: "https://api.deepseek.test/v1"},
+		{name: "anthropic messages", providerType: "anthropic", wireAPI: "messages", baseURL: "https://api.anthropic.test/v1"},
+		{name: "anthropic default wire api", providerType: "anthropic", wireAPI: "", baseURL: "https://api.anthropic.test/v1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fc := &fakeSDKClient{}
+			var gotEnv []string
+			srv := New(
+				WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
+				WithClientFactory(func(_ string, env []string) (sdkClient, error) {
+					gotEnv = slices.Clone(env)
+					return fc, nil
+				}),
+			)
+			resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+				SessionId: "sess-shim-active",
+				Model:     "deepseek-reasoner",
+				Provider: &harnessv1.ProviderConfig{
+					Type:    tc.providerType,
+					WireApi: tc.wireAPI,
+					BaseUrl: tc.baseURL,
+					Headers: map[string]string{"Authorization": "Bearer tok"},
+					Auth:    &harnessv1.ProviderConfig_ApiKey{ApiKey: "sk-secret"},
+				},
+				HarnessEnv: map[string]string{"NO_PROXY": "example.com"},
+			})
+			require.NoError(t, err)
+			require.Nil(t, resp.GetError())
+			require.Len(t, fc.createConfigs, 1)
+			cfg := fc.createConfigs[0]
+			require.NotNil(t, cfg.Provider)
+			parsed, parseErr := url.Parse(cfg.Provider.BaseURL)
+			require.NoError(t, parseErr)
+			assert.Equal(t, "http", parsed.Scheme)
+			assert.Equal(t, "127.0.0.1", parsed.Hostname())
+			assert.NotEmpty(t, parsed.Port())
+			assert.True(t, strings.HasPrefix(parsed.Path, "/_shim/"), cfg.Provider.BaseURL)
+			assert.True(t, strings.HasSuffix(parsed.Path, "/v1"), cfg.Provider.BaseURL)
+			assert.Equal(t, tc.wireAPI, cfg.Provider.WireAPI)
+			assert.Equal(t, map[string]string{"Authorization": "Bearer tok"}, cfg.Provider.Headers)
+			assert.Equal(t, "sk-secret", cfg.Provider.APIKey)
+			noProxy := envValue(gotEnv, "NO_PROXY")
+			assert.Contains(t, noProxy, "example.com")
+			assert.Contains(t, noProxy, "127.0.0.1,localhost,::1")
+			conn, dialErr := net.DialTimeout("tcp", parsed.Host, 2*time.Second)
+			require.NoError(t, dialErr, "wrapped loopback must accept connections")
+			_ = conn.Close()
+
+			_, err = srv.CloseSession(t.Context(), &harnessv1.CloseSessionRequest{SessionId: "sess-shim-active"})
+			require.NoError(t, err)
+			assertTCPClosed(t, parsed.Host)
+		})
+	}
+}
+
+func TestThinkingProxySeamNoopPaths(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		provider *harnessv1.ProviderConfig
+		wantURL  string
+	}{
+		{name: "hosted copilot"},
+		{name: "azure", provider: &harnessv1.ProviderConfig{Type: "azure", WireApi: "responses", BaseUrl: "https://azure.test/v1"}, wantURL: "https://azure.test/v1"},
+		{name: "openai completions", provider: &harnessv1.ProviderConfig{Type: "openai", WireApi: "completions", BaseUrl: "https://api.test/v1"}, wantURL: "https://api.test/v1"},
+		{name: "openai empty wire api", provider: &harnessv1.ProviderConfig{Type: "openai", BaseUrl: "https://api.test/v1"}, wantURL: "https://api.test/v1"},
+		{name: "websockets", provider: &harnessv1.ProviderConfig{Type: "openai", WireApi: "responses", Transport: "websockets", BaseUrl: "https://api.test/v1"}, wantURL: "https://api.test/v1"},
+		{name: "empty base url", provider: &harnessv1.ProviderConfig{Type: "openai", WireApi: "responses", BaseUrl: "  "}, wantURL: "  "},
+		{name: "whitespace websockets", provider: &harnessv1.ProviderConfig{Type: "openai", WireApi: " responses ", Transport: " websockets ", BaseUrl: "https://api.test/v1"}, wantURL: "https://api.test/v1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fc := &fakeSDKClient{}
+			var gotEnv []string
+			srv := New(
+				WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
+				WithClientFactory(func(_ string, env []string) (sdkClient, error) {
+					gotEnv = slices.Clone(env)
+					return fc, nil
+				}),
+			)
+			resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+				SessionId:  "sess-shim-noop",
+				Model:      "gpt-4.1-mini",
+				Provider:   tc.provider,
+				HarnessEnv: map[string]string{"NO_PROXY": "example.com"},
+			})
+			require.NoError(t, err)
+			require.Nil(t, resp.GetError())
+			require.Len(t, fc.createConfigs, 1)
+			if tc.provider == nil {
+				assert.Nil(t, fc.createConfigs[0].Provider)
+			} else {
+				require.NotNil(t, fc.createConfigs[0].Provider)
+				assert.Equal(t, tc.wantURL, fc.createConfigs[0].Provider.BaseURL)
+			}
+			assert.Equal(t, "example.com", envValue(gotEnv, "NO_PROXY"), "NO_PROXY must be untouched on no-op paths")
+			_, err = srv.CloseSession(t.Context(), &harnessv1.CloseSessionRequest{SessionId: "sess-shim-noop"})
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestThinkingProxySeamOverrideAndCleanup(t *testing.T) {
+	t.Parallel()
+
+	t.Run("WithEndpointShim override wraps and cleans once", func(t *testing.T) {
+		t.Parallel()
+		shim := &recordingEndpointShim{}
+		fc := &fakeSDKClient{}
+		srv := New(
+			WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
+			WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
+			WithEndpointShim(shim),
+		)
+		resp, err := srv.OpenSession(t.Context(), shimBYOKRequest("sess-override"))
+		require.NoError(t, err)
+		require.Nil(t, resp.GetError())
+		require.Len(t, fc.createConfigs, 1)
+		assert.Equal(t, "http://127.0.0.1:65530/_shim/test/wrapped", fc.createConfigs[0].Provider.BaseURL)
+		providerType, wireAPI, baseURL, calls, cleanups := shim.state()
+		assert.Equal(t, "openai", providerType)
+		assert.Equal(t, "responses", wireAPI)
+		assert.Equal(t, "https://api.deepseek.test/v1", baseURL)
+		assert.Equal(t, 1, calls)
+		assert.Equal(t, 0, cleanups)
+
+		_, err = srv.CloseSession(t.Context(), &harnessv1.CloseSessionRequest{SessionId: "sess-override"})
+		require.NoError(t, err)
+		_, _, _, _, cleanups = shim.state()
+		assert.Equal(t, 1, cleanups)
+		_, err = srv.CloseSession(t.Context(), &harnessv1.CloseSessionRequest{SessionId: "sess-override"})
+		require.NoError(t, err)
+		_, _, _, _, cleanups = shim.state()
+		assert.Equal(t, 1, cleanups, "cleanup must be idempotent")
+	})
+
+	t.Run("Noop override leaves BYOK endpoint untouched", func(t *testing.T) {
+		t.Parallel()
+		fc := &fakeSDKClient{}
+		srv := New(
+			WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
+			WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
+			WithEndpointShim(thinkingproxy.Noop()),
+		)
+		resp, err := srv.OpenSession(t.Context(), shimBYOKRequest("sess-noop-override"))
+		require.NoError(t, err)
+		require.Nil(t, resp.GetError())
+		require.Len(t, fc.createConfigs, 1)
+		assert.Equal(t, "https://api.deepseek.test/v1", fc.createConfigs[0].Provider.BaseURL)
+		_, err = srv.CloseSession(t.Context(), &harnessv1.CloseSessionRequest{SessionId: "sess-noop-override"})
+		require.NoError(t, err)
+	})
+
+	t.Run("cleanup on OpenSession failure paths", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name    string
+			factory func(*fakeSDKClient) sdkClientFactory
+			req     *harnessv1.OpenSessionRequest
+		}{
+			{
+				name: "client factory error",
+				factory: func(*fakeSDKClient) sdkClientFactory {
+					return func(string, []string) (sdkClient, error) { return nil, errors.New("factory boom") }
+				},
+				req: shimBYOKRequest("sess-fail-factory"),
+			},
+			{
+				name: "client start error",
+				factory: func(fc *fakeSDKClient) sdkClientFactory {
+					fc.startErr = errors.New("start boom")
+					return func(string, []string) (sdkClient, error) { return fc, nil }
+				},
+				req: shimBYOKRequest("sess-fail-start"),
+			},
+			{
+				name: "create session error",
+				factory: func(fc *fakeSDKClient) sdkClientFactory {
+					fc.createErr = errors.New("create boom")
+					return func(string, []string) (sdkClient, error) { return fc, nil }
+				},
+				req: shimBYOKRequest("sess-fail-create"),
+			},
+			{
+				name: "resume session error",
+				factory: func(fc *fakeSDKClient) sdkClientFactory {
+					fc.resumeErr = errors.New("resume boom")
+					return func(string, []string) (sdkClient, error) { return fc, nil }
+				},
+				req: func() *harnessv1.OpenSessionRequest {
+					req := shimBYOKRequest("sess-fail-resume")
+					req.ResumeSessionId = "stale-session"
+					return req
+				}(),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				fc := &fakeSDKClient{}
+				shim := &recordingEndpointShim{}
+				srv := New(
+					WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
+					WithClientFactory(tc.factory(fc)),
+					WithEndpointShim(shim),
+				)
+				resp, err := srv.OpenSession(t.Context(), tc.req)
+				require.NoError(t, err)
+				require.NotNil(t, resp.GetError())
+				_, _, _, _, cleanups := shim.state()
+				assert.Equal(t, 1, cleanups, "shim cleanup must run on OpenSession failure")
+			})
+		}
+	})
+
+	t.Run("shim wrap error aborts before client factory", func(t *testing.T) {
+		t.Parallel()
+		shim := &recordingEndpointShim{err: errors.New("wrap boom")}
+		factoryCalled := false
+		srv := New(
+			WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
+			WithClientFactory(func(string, []string) (sdkClient, error) {
+				factoryCalled = true
+				return &fakeSDKClient{}, nil
+			}),
+			WithEndpointShim(shim),
+		)
+		resp, err := srv.OpenSession(t.Context(), shimBYOKRequest("sess-wrap-error"))
+		require.NoError(t, err)
+		require.NotNil(t, resp.GetError())
+		assert.False(t, factoryCalled)
+	})
+
+	t.Run("same-ID replacement cleans previous endpoint and ResumeSession reuses it", func(t *testing.T) {
+		t.Parallel()
+		shim := &recordingEndpointShim{}
+		fc := &fakeSDKClient{}
+		srv := New(
+			WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
+			WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
+			WithEndpointShim(shim),
+		)
+		open := func() {
+			resp, err := srv.OpenSession(t.Context(), shimBYOKRequest("sess-shared"))
+			require.NoError(t, err)
+			require.Nil(t, resp.GetError())
+		}
+		open()
+		_, _, _, _, cleanups := shim.state()
+		assert.Equal(t, 0, cleanups)
+		open()
+		_, _, _, _, cleanups = shim.state()
+		assert.Equal(t, 1, cleanups, "same-ID replacement must clean the previous endpoint")
+
+		resumeResp, err := srv.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-shared"})
+		require.NoError(t, err)
+		require.Nil(t, resumeResp.GetError())
+		_, _, _, _, cleanups = shim.state()
+		assert.Equal(t, 1, cleanups, "ResumeSession must keep the existing endpoint alive")
+		require.NotEmpty(t, fc.resumeConfigs)
+		require.NotNil(t, fc.resumeConfigs[0].Provider)
+		assert.Equal(t, "http://127.0.0.1:65530/_shim/test/wrapped", fc.resumeConfigs[0].Provider.BaseURL)
+
+		_, err = srv.CloseSession(t.Context(), &harnessv1.CloseSessionRequest{SessionId: "sess-shared"})
+		require.NoError(t, err)
+		_, _, _, _, cleanups = shim.state()
+		assert.Equal(t, 2, cleanups)
+	})
+}
+
+func TestThinkingProxySeamChildEnvNoProxy(t *testing.T) {
+	cases := []struct {
+		name    string
+		harness map[string]string
+		check   func(*testing.T, []string)
+	}{
+		{
+			name:    "appends loopback to existing NO_PROXY",
+			harness: map[string]string{"NO_PROXY": "example.com"},
+			check: func(t *testing.T, env []string) {
+				noProxy := envValue(env, "NO_PROXY")
+				assert.Contains(t, noProxy, "example.com")
+				assert.Contains(t, noProxy, "127.0.0.1,localhost,::1")
+			},
+		},
+		{
+			name:    "preserves wildcard NO_PROXY verbatim",
+			harness: map[string]string{"NO_PROXY": "*"},
+			check: func(t *testing.T, env []string) {
+				assert.Equal(t, "*", envValue(env, "NO_PROXY"))
+				assert.Equal(t, "*", envValue(env, "no_proxy"))
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := &fakeSDKClient{}
+			var gotEnv []string
+			srv := New(
+				WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
+				WithClientFactory(func(_ string, env []string) (sdkClient, error) {
+					gotEnv = slices.Clone(env)
+					return fc, nil
+				}),
+			)
+			resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+				SessionId:  "sess-no-proxy",
+				Model:      "deepseek-reasoner",
+				Provider:   &harnessv1.ProviderConfig{Type: "openai", WireApi: "responses", BaseUrl: "https://api.deepseek.test/v1"},
+				HarnessEnv: tc.harness,
+			})
+			require.NoError(t, err)
+			require.Nil(t, resp.GetError())
+			tc.check(t, gotEnv)
+			_, err = srv.CloseSession(t.Context(), &harnessv1.CloseSessionRequest{SessionId: "sess-no-proxy"})
+			require.NoError(t, err)
+		})
+	}
 }
