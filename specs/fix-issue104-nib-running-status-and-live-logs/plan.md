@@ -37,6 +37,17 @@ Read-only sibling-owned paths (never modify):
 | `nib/server` task lifecycle events | Publishes submit/pause/resume/cancel frames | TaskActor commits also notify the nib hub for `task_running` and task log events; status frames carry `run_id`/`node_addr`/`epoch` for scoped subscribers |
 | `nib/server` REST task surface | `GET /tasks/{task_id}` | Adds `GET /tasks/{task_id}/events` (and matching `nib/client.GetTaskEvents`) for fenced, bounded event reads |
 
+## Old-Path Parity Table (QC Round 1 Rework)
+
+| Old flag / caller / field | Old behavior | New destination |
+| --- | --- | --- |
+| `internal/worker/runner/sofa_worker_executor.go` `harnessEventPayloadFor` | Serialized `session_role`/`round`/`text` only; dropped `event.Usage`, `event.SessionID`, and `event.Model` before `forwardHarnessEvents` enqueued the event | Add scrubbed `session_id`, `model`, and `usage` fields (all token counters plus scrubbed usage `model`/`api_call_id`) to `harnessEventPayload`; `forwardHarnessEvents` continues to serialize through `harnessEventPayloadFor` |
+| `nib/worker/task_events.go` `taskEventMapper.sessionAttribution` | Always resolved `SessionRegistry` and filled missing session id/model from the latest registry entry at report time | Use explicit producer attribution when present; consult `SessionRegistry` only when both source `session_id` and `model` are absent, preserving legacy fallback for unattributed payloads |
+| `nib/actor/gen/task/actor.go` `notifyTaskStatus` | Dedup key `task_id|generation|status` suppressed `task_running` after a same-generation resume/failover incremented `Attempt` | Key on `task_id|generation|attempt|lease_id|status` so each execution attempt notifies once and duplicate `MarkRunning` within an attempt stays idempotent |
+| `internal/server/nib_runtime.go` `applyNibNodeRuntime` | Queried events with `detail.CurrentEpoch`, which `applyNodeActorState` overwrote with the legacy `NodeActor` epoch | Query with the authoritative nib/run epoch (`sum.CurrentEpoch`, falling back to `detail.CurrentEpoch` only when the run summary has no epoch) and project that epoch into the response |
+| `internal/server/handlers.go` `applyNodeActorState` | Overwrote nib-backed `detail.CurrentEpoch`, then skipped the legacy digest solely because a nib event reader existed; 404/not-found then produced no runtime | Preserve the run epoch for nib-backed nodes, and choose nib vs legacy runtime after checking whether nib event projection is authoritative: 404/not-found/unsupported/error falls back to legacy digest; a successful `Found:true` ledger (including empty) suppresses legacy; `projection=board` still reads neither |
+| `nib/worker/events.go` `scrubbingEventSink` | Stream-buffered every JSON string field by path, so a metadata value that was a prefix of a secret (for example `session_role:"worker"`) was emptied from the original event and emitted alone at finalization | Scrub structured event metadata fields atomically (`ScrubStrict`) without stream holdback while keeping streaming redaction for freeform text chunks; finalized tails remain bounded, idempotent, and secret-free |
+
 ## Architecture
 
 ### 1. Fenced `LAUNCHING -> RUNNING`

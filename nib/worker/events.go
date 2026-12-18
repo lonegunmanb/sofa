@@ -260,6 +260,16 @@ func (s *scrubbingEventSink) scrubJSONMap(eventType string, path []pathElement, 
 	changed := false
 	for _, key := range keys {
 		scrubbedKey := s.secrets.ScrubStrict(key)
+		if isEventMetadataKey(key) {
+			if text, ok := input[key].(string); ok {
+				scrubbed := s.secrets.ScrubStrict(text)
+				if scrubbedKey != key || scrubbed != text {
+					changed = true
+				}
+				output[scrubbedKey] = scrubbed
+				continue
+			}
+		}
 		next, valueChanged := s.scrubJSONValue(
 			eventType,
 			appendPathElement(path, pathElement{key: scrubbedKey}),
@@ -274,6 +284,18 @@ func (s *scrubbingEventSink) scrubJSONMap(eventType string, path []pathElement, 
 		return input, false
 	}
 	return output, true
+}
+
+func isEventMetadataKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "event_id", "kind", "message_id", "tool_call_id", "tool_name",
+		"subagent_name", "session_role", "session_id", "model",
+		"api_call_id", "run_id", "node_addr", "process_id", "status",
+		"task_id", "lease_id", "timestamp":
+		return true
+	default:
+		return false
+	}
 }
 
 func appendPathElement(path []pathElement, element pathElement) []pathElement {

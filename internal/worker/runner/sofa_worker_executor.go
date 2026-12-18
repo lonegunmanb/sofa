@@ -2350,6 +2350,19 @@ type harnessEventPayload struct {
 	Error        string          `json:"error,omitempty"`
 	SessionRole  string          `json:"session_role,omitempty"`
 	Round        int             `json:"round,omitempty"`
+	SessionID    string          `json:"session_id,omitempty"`
+	Model        string          `json:"model,omitempty"`
+	Usage        *harnessUsage   `json:"usage,omitempty"`
+}
+
+type harnessUsage struct {
+	Model            string `json:"model,omitempty"`
+	APICallID        string `json:"api_call_id,omitempty"`
+	InputTokens      int64  `json:"input_tokens,omitempty"`
+	OutputTokens     int64  `json:"output_tokens,omitempty"`
+	ReasoningTokens  int64  `json:"reasoning_tokens,omitempty"`
+	CacheReadTokens  int64  `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int64  `json:"cache_write_tokens,omitempty"`
 }
 
 func harnessEventPayloadFor(event harnessruntime.Event, secrets nibworker.SecretAccess) harnessEventPayload {
@@ -2377,6 +2390,24 @@ func harnessEventPayloadFor(event harnessruntime.Event, secrets nibworker.Secret
 		Error:        strictScrub(event.ErrorMessage),
 		SessionRole:  scrub(event.SessionRole),
 		Round:        event.Round,
+		SessionID:    scrub(event.SessionID),
+		Model:        scrub(event.Model),
+		Usage:        harnessUsageFor(event.Usage, scrub),
+	}
+}
+
+func harnessUsageFor(usage *harnessruntime.TokenUsage, scrub func(string) string) *harnessUsage {
+	if usage == nil {
+		return nil
+	}
+	return &harnessUsage{
+		Model:            scrub(usage.Model),
+		APICallID:        scrub(usage.APICallID),
+		InputTokens:      usage.InputTokens,
+		OutputTokens:     usage.OutputTokens,
+		ReasoningTokens:  usage.ReasoningTokens,
+		CacheReadTokens:  usage.CacheReadTokens,
+		CacheWriteTokens: usage.CacheWriteTokens,
 	}
 }
 

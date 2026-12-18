@@ -1457,7 +1457,11 @@ func (s *Server) applyNodeActorState(
 	if sum.Kind != "worker" {
 		return
 	}
-	detail.CurrentEpoch = ns.CurrentEpoch
+	if s.nibTaskBacked(sum) && sum.CurrentEpoch > 0 {
+		detail.CurrentEpoch = sum.CurrentEpoch
+	} else {
+		detail.CurrentEpoch = ns.CurrentEpoch
+	}
 	detail.Status = ns.Status
 	detail.ManualPaused = ns.ManualPaused
 	detail.WorkerProcessID = ns.WorkerProcessID
@@ -1476,11 +1480,7 @@ func (s *Server) applyNodeActorState(
 	detail.QCSession = sessionDetailFromSummary(ns.QCSession)
 	detail.WorkerConfig = ns.WorkerConfig
 	if !s.nibTaskBacked(sum) {
-		if digest := s.sessionRuntimeDigest(ctx, runID, canonical, detail.CurrentEpoch, boardOnly); digest != nil {
-			detail.ActivePhase = SessionPhase(digest.activePhase)
-			applySessionRuntime(detail.WorkerSession, "worker", digest)
-			applySessionRuntime(detail.QCSession, "qc", digest)
-		}
+		s.applyLegacyNodeRuntime(ctx, runID, canonical, boardOnly, detail)
 	}
 	if len(detail.Artifacts) == 0 && ns.Outcome != nil {
 		detail.Artifacts = ns.Outcome.Artifacts

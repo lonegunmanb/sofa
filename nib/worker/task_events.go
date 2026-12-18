@@ -159,7 +159,7 @@ func decodeTaskEventMeta(raw json.RawMessage) taskEventMeta {
 }
 
 func (m *taskEventMapper) sessionAttribution(role, sessionID, model string) (string, string) {
-	if m.sessions == nil {
+	if sessionID != "" || model != "" || m.sessions == nil {
 		return sessionID, model
 	}
 	lookupRole := sessionLookupRole(role)

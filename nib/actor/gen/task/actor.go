@@ -329,7 +329,7 @@ func (d *taskDeps) notifyTaskStatus(ctx context.Context) {
 		return
 	}
 	rec := env.Domain.Task
-	key := fmt.Sprintf("%s|%d|%s", rec.TaskID, rec.Generation, rec.Status)
+	key := fmt.Sprintf("%s|%d|%d|%s|%s", rec.TaskID, rec.Generation, rec.Attempt, rec.LeaseID, rec.Status)
 	if !d.markOnce(&d.lastStatusKey, key) {
 		return
 	}
