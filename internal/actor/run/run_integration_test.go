@@ -255,7 +255,7 @@ func stageITGoTools(launchReq runner.SessionLaunchRequest) error {
 	})
 	compiled := make([]toolruntime.CompiledTool, 0, len(launchReq.GoTools))
 	for _, toolSpec := range launchReq.GoTools {
-		ct, err := comp.Compile(context.Background(), toolSpec)
+		ct, err := comp.Compile(context.Background(), toolSpec.RuntimeDTO())
 		if err != nil {
 			return fmt.Errorf("compile go_tool %q: %w", toolSpec.ID, err)
 		}

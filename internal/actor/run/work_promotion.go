@@ -138,11 +138,17 @@ func (a *RunActor) planWorkPromotionsLocked(st *persistedRunState, res *reconcil
 	async := a.opts.TaskDispatcher != nil
 	for _, canon := range canons {
 		rec := st.Nodes[canon]
-		if rec == nil || rec.Kind != "worker" {
+		if rec == nil || !isNibWorkPromotionKind(rec) {
 			continue
 		}
 		if err := a.planOneWorkPromotionLocked(st, rec, now, async, res); err != nil {
 			return err
+		}
+		if rec.WorkPromotionPending && workPromotionPublished(st, rec) {
+			rec.WorkPromotionPending = false
+			rec.Status = node.StatusSucceeded
+			rec.ErrorMessage = ""
+			res.mutated = true
 		}
 	}
 	return nil
@@ -153,6 +159,7 @@ func (a *RunActor) planOneWorkPromotionLocked(st *persistedRunState, rec *nodeSt
 	// A host whose own work finished keeps RUNNING while its after chain drains; its work
 	// commit must still be promoted so those steps (and downstream consumers) can start.
 	workDone := rec.Status == node.StatusSucceeded ||
+		rec.WorkPromotionPending ||
 		(rec.Status == node.StatusRunning && rec.AfterChainArmed)
 	if !workDone {
 		return nil
@@ -188,6 +195,10 @@ func (a *RunActor) planOneWorkPromotionLocked(st *persistedRunState, rec *nodeSt
 	}
 	if promo.InFlightSHA != "" {
 		return a.reconcileInFlightPromotionLocked(st, rec, promo, key, repoURL, targetRef, now, async, res)
+	}
+	if promo.LastError != "" && now.Sub(promo.StartedAt) < gitOpInFlightGrace {
+		st.WorkPromotions[key] = promo
+		return nil
 	}
 	return a.launchWorkPromotionLocked(st, rec, promo, key, repoURL, targetRef, desired, now, async, res)
 }
@@ -252,9 +263,6 @@ func (a *RunActor) launchWorkPromotionLocked(
 		epoch = 1
 	}
 	if existing, exists := ledger.Lookup(repoURL, targetRef); exists {
-		if expectedOld == "" {
-			expectedOld = existing.BaseSHA
-		}
 		if epoch <= existing.Epoch {
 			epoch = existing.Epoch + 1
 		}
@@ -304,7 +312,10 @@ func (a *RunActor) publishWorkPromotions(ctx context.Context, actions []workProm
 		tip, _, err := promoter.BranchContainsSHA(stepCtx, rec.repoURL, rec.targetRef, rec.inFlightSHA, nibexecutor.AuthConfig{})
 		cancel()
 		if err != nil {
-			return fmt.Errorf("reconcile work promotion %s: %w", rec.targetRef, err)
+			if recordErr := a.recordWorkPromotionError(ctx, rec.repoURL, rec.targetRef, "", err, false); recordErr != nil {
+				return recordErr
+			}
+			continue
 		}
 		if err := a.foldWorkPromotionReconcile(ctx, rec.repoURL, rec.targetRef, tip); err != nil {
 			return err
@@ -319,13 +330,56 @@ func (a *RunActor) publishWorkPromotions(ctx context.Context, actions []workProm
 		err = promoter.AnchorBranchAtCommit(stepCtx, act.repoURL, act.sha, act.targetRef, act.expectedOldSHA, auth)
 		cancel()
 		if err != nil {
-			return fmt.Errorf("promote %s to %s: %w", act.sha, act.targetRef, err)
+			if recordErr := a.recordWorkPromotionError(ctx, act.repoURL, act.targetRef, act.sha, err, true); recordErr != nil {
+				return recordErr
+			}
+			continue
 		}
 		if err := a.foldWorkPromotionSuccess(ctx, act.repoURL, act.targetRef, act.sha); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// recordWorkPromotionError records a failed ref promotion without failing the run. The next
+// reconcile re-plans from the durable ref-scoped record instead of losing the desired commit.
+func (a *RunActor) recordWorkPromotionError(ctx context.Context, repoURL, targetRef, sha string, promoErr error, clearInFlight bool) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		return err
+	}
+	key := workPromotionKey(repoURL, targetRef)
+	promo, ok := st.WorkPromotions[key]
+	if !ok {
+		promo = workPromotionRecord{RepoURL: repoURL, TargetRef: targetRef}
+	}
+	promo.RepoURL = repoURL
+	promo.TargetRef = targetRef
+	promo.LastError = promoErr.Error()
+	promo.StartedAt = a.workPromotionNow()
+	if clearInFlight && (sha == "" || promo.InFlightSHA == sha) {
+		promo.InFlightSHA = ""
+	}
+	st.WorkPromotions[key] = promo
+	if err := a.saveStateLocked(ctx, st); err != nil {
+		return err
+	}
+	a.reconcileWake = true
+	return nil
+}
+
+func (a *RunActor) workPromotionNow() time.Time {
+	if a != nil && a.opts.Clock != nil {
+		return a.opts.Clock().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func isNibWorkPromotionKind(rec *nodeStateRecord) bool {
+	return rec != nil && (rec.Kind == "worker" || rec.Kind == "serialized_worker")
 }
 
 func (a *RunActor) resolveWorkPromotionAuth(ctx context.Context, tokenRef, sshKeyRef *string) (nibexecutor.AuthConfig, error) {

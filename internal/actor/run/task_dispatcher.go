@@ -568,6 +568,7 @@ func (a *RunActor) handleGitTaskError(ctx context.Context, st persistedRunState,
 		if promo, ok := st.WorkPromotions[key]; ok {
 			promo.InFlightSHA = ""
 			promo.LastError = req.ErrorMessage
+			promo.StartedAt = a.workPromotionNow()
 			st.WorkPromotions[key] = promo
 		}
 		if err := a.saveStateLocked(ctx, st); err != nil {

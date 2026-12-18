@@ -216,10 +216,14 @@ type nodeStateRecord struct {
 	WorkBranch  string `json:"work_branch,omitempty"`
 	// CandidateBranch is the epoch-scoped ref a worker pushed. WorkBranch stays the shared
 	// `sofa/work/<run>/<node>` downstream consumers clone once promotion publishes it.
-	CandidateBranch string                       `json:"candidate_branch,omitempty"`
-	CommitSHA       string                       `json:"commit_sha,omitempty"`
-	Result          *string                      `json:"result,omitempty"`
-	Artifacts       []artifact.PublishedArtifact `json:"artifacts,omitempty"`
+	CandidateBranch string `json:"candidate_branch,omitempty"`
+	CommitSHA       string `json:"commit_sha,omitempty"`
+	// WorkPromotionPending marks a nib worker whose terminal success is adopted but whose
+	// authoritative commit is not yet confirmed on the shared work ref. The node stays below
+	// SUCCEEDED until promotion confirms.
+	WorkPromotionPending bool                         `json:"work_promotion_pending,omitempty"`
+	Result               *string                      `json:"result,omitempty"`
+	Artifacts            []artifact.PublishedArtifact `json:"artifacts,omitempty"`
 	// ExternalMergedBranch/ExternalMergedSHA record a CONFIRMED external merge (a `github_pr`
 	// trap that reported the pull request merged upstream). They are tracked separately from a
 	// generic after-step (branch, sha) update because only a confirmed merge makes the published
@@ -6004,6 +6008,9 @@ func prepareNibWorkerIdentity(rec *nodeStateRecord, taskID string, generation ui
 	rec.PendingDecisionID = ""
 	rec.DecisionAnswered = false
 	rec.NibPaused = false
+	rec.WorkPromotionPending = false
+	rec.CandidateBranch = ""
+	rec.CommitSHA = ""
 }
 
 // prepareNibWorkerResume reserves the next ControlVersion for a parked nib task before the
@@ -10809,7 +10816,7 @@ func isNodeSlotActive(s node.NodeStatus) bool {
 // intent that a pause/cancel must still fence. A worker whose own work finished and is only
 // projected as RUNNING for its after chain holds no task and is skipped.
 func nibWorkerNeedsStop(rec *nodeStateRecord) bool {
-	if rec == nil || rec.Kind != "worker" || hasIncompleteAfterChain(rec) {
+	if rec == nil || rec.Kind != "worker" || rec.WorkPromotionPending || hasIncompleteAfterChain(rec) {
 		return false
 	}
 	return isNodeSlotActive(rec.Status) || rec.SubmitUnconfirmed || rec.ResumeInFlight

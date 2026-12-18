@@ -34,7 +34,7 @@
 | Downstream dispatch readiness (`internal/actor/run/run_actor.go`) | Treats node `SUCCEEDED` as ready and resolves `WorkBranch` | Must not observe a nib worker as `SUCCEEDED` until promotion is confirmed | Keep upstream resolution semantics; no field rename |
 | `resolveMergeBaseSource` → `mergeDispatchPlan.mergeBase` → `EnqueueCandidateReq.BasedSource` | Passes `sofa/base/<run>/<merge-node>` anchor | Keep exact `sofa/base/<run>/<merge-node>` name end-to-end | Preserve JSON field `based_source` and existing callers |
 | `attemptScopedGitAdapter` managed-branch rewrite (`internal/worker/runner/sofa_worker_executor.go`) | `scopeBranch` appends `/g<gen>-a<att>` to all `sofa/*` refs, including shared `sofa/base` reads | Leave shared `sofa/base/...` anchors and shared `sofa/work/...` read inputs attempt-unscoped; keep candidate/work writes attempt-scoped where required | Preserve `attemptScope` isolation for candidate outputs and blob keys |
-| `ExecuteMergeCandidate` target branch (`internal/worker/runner/merge_primitive.go`) | Merges into attempt-scoped `sofa/work/.../g<gen>-a<att>` target | Publish merged commit through RunActor work promotion to shared `sofa/work/<run>/<merge-node>` | Keep merge payload fields and result `target_branch` compatibility |
+| `ExecuteMergeCandidate` target branch (`internal/worker/runner/merge_primitive.go`) | Merges into attempt-scoped `sofa/work/.../g<gen>-a<att>` target | `scopedMergeTargetBranch` and `attemptScopedGitAdapter.scopeBranchWrite` publish the merged commit directly to canonical shared `sofa/work/<run>/<merge-node>` with ledger CAS | Keep merge payload fields and result `target_branch` compatibility |
 
 ## Design
 
@@ -84,27 +84,23 @@
 4. In `applyNibTerminalAdoptionLocked` on success with a derived candidate: set
    `rec.CandidateBranch = candidate`, ensure `rec.WorkBranch = shared work ref`,
    `rec.WorkPromotionPending = true`, keep `rec.Status = node.StatusRunning` (not Succeeded).
-5. Add `GitOpResolveCandidate` kind in `internal/actor/run/task_dispatcher.go`:
-   - `runGitOp` resolves `req.Ref` (candidate branch) via `ResolveBranchSHA` into
-     `out.ResolvedSHA` (same branch as `GitOpResolveRef`).
-   - `applyGitTaskSuccessLocked`: set `rec.CommitSHA = ResolvedSHA`, `res.mutated`.
-   - `planOneWorkPromotionLocked`: consider `rec.WorkPromotionPending` as `workDone`; when
-     pending and `CommitSHA == ""`, queue `GitOpResolveCandidate` for `rec.CandidateBranch`
-     (or sync action), return; when `CommitSHA` set, existing launch/reconcile flow.
-   - After promotion confirmed (`workPromotionPublished(st, rec)`), set
-     `rec.Status = node.StatusSucceeded`, `rec.WorkPromotionPending = false`,
-     `rec.ErrorMessage = ""`, and wake reconcile. Call finalizer after
-     `applyGitTaskSuccessLocked` publish/reconcile and in `foldWorkPromotionSuccess` /
-     `foldWorkPromotionReconcile`.
-   - `nibTerminalCheckStatus`: do not keep polling after a terminal receipt is adopted+acked
-     while `WorkPromotionPending` is true.
+5. Resolve the candidate tip before adoption: `resolveNibWorkerWorkCandidate` computes the
+   attempt-scoped candidate ref from `(RunID, CanonicalAddress, CurrentEpoch, Generation,
+   Attempt)` and resolves its exact tip via `GitAdapter.ResolveBranchSHA` outside the actor lock
+   before pinning, persisting, or ACKing the terminal receipt. `seedNibWorkPromotionLocked`
+   writes the desired SHA into the durable `WorkPromotions` record.
+   - In `planWorkPromotionsLocked`, after a confirmed publish, clear `WorkPromotionPending` and
+     set `rec.Status = node.StatusSucceeded`.
+   - `nibTerminalCheckStatus` stops polling once a terminal receipt is adopted+acked while
+     `WorkPromotionPending` is true.
 6. Merge base ref: make `attemptScopedGitAdapter` leave shared `sofa/base/...` refs unscoped
    on reads (`ResolveBranchSHA`, `PrepareWorkspace`, `BranchContainsSHA`, `RebaseCandidate`,
    `IntegrateCandidate`, `IntegrateCandidateAt`). Shared confirmed `sofa/work/...` inputs
    should also be readable unscoped when consumed; candidate refs stay attempt-scoped.
-7. Merge publication: ensure merge result (target ref `sofa/work/<run>/<merge-node>` and
-   merged SHA) is promoted to shared `sofa/work/...` via `WorkPromotions` before preserve /
-   downstream dispatch; keep merge payload field names and result fields unchanged.
+7. Merge publication: `ExecuteMergeCandidate` targets shared `sofa/work/<run>/<merge-node>`;
+   `attemptScopedGitAdapter.scopeBranchWrite` preserves shared `sofa/work/...` writes, so the
+   merged commit lands directly on the shared ref with ledger CAS before preserve/downstream
+   dispatch. Keep merge payload field names and result fields unchanged.
 8. Tests: focused unit tests in `internal/actor/run` (promotion gate + failure + rerun) and
    `internal/worker/runner` (sofa/base read unscoped, candidate write scoped), plus real bare
    local Git integration tests in `tests/integration` for chained `worker.a -> worker.b`
@@ -166,9 +162,9 @@
   `git.CandidateBranchName` through `attemptScope.scopeBranch`).
 - Nib production workers do not deliver `sofa.worker.outcome` to `RunActor` (the event sink is
   optional and unset), so terminal adoption receives only status, digest and artifact refs.
-  `applyNibTerminalAdoptionLocked` therefore must resolve the candidate ref tip through the Git
-  adapter (outside the actor lock) before ACK, then persist `CandidateBranch`, `CommitSHA` and the
-  shared `WorkBranch`.
+  `adoptNibTerminalReceipt` therefore resolves the candidate ref tip through
+  `resolveNibWorkerWorkCandidate` (outside the actor lock, using `ResolveBranchSHA`) before ACK,
+  then persists `CandidateBranch`, `CommitSHA` and the shared `WorkBranch`.
 - `applyNibTerminalAdoptionLocked` currently sets `StatusSucceeded` immediately. Instead, a
   succeeded promotion-gated worker remains non-succeeded (`WorkPromotionPending=true`) while the
   existing ref-keyed `WorkPromotions` ledger publishes `CommitSHA` to `WorkBranch`.
@@ -188,11 +184,11 @@
   `sofa/work/` refs are attempt-independent and must never be rewritten by read operations.
   Worker candidate refs (`sofa/candidate/...`) remain attempt-scoped and writes stay scoped
   where required.
-- `ExecuteMergeCandidate` computes the merge output as `sofa/work/<run>/<merge-node>` but
-  `scopedMergeTargetBranch` rewrites it through `scopeBranchWrite` to an attempt-scoped ref that
-  no downstream `preserve` node consumes. The merge output target must remain the canonical
-  shared `sofa/work/<run>/<merge-node>` ref (the merge executor owns that ref and uses
-  expected-old-SHA CAS on push), while candidate sources remain untouched.
+- `ExecuteMergeCandidate` computes the merge output as `sofa/work/<run>/<merge-node>` and
+  `scopedMergeTargetBranch` returns that canonical shared ref. Because
+  `attemptScopedGitAdapter.scopeBranchWrite` preserves shared `sofa/work/...` refs, the merge
+  push targets the shared branch directly (the merge executor owns that ref and uses
+  expected-old-SHA CAS on push), while candidate sources remain attempt-scoped.
 
 ## Exact Edit Checklist (handoff coordinates)
 
@@ -221,9 +217,9 @@
      `base := gitx.CandidateBranchName(runBranchNamespaces, a.ID(), rec.CanonicalAddress, epoch)`
      (epoch = `rec.CurrentEpoch`, fallback 1), then
      `candidate := runner.AttemptScopedBranch(base, check.generation, attempt)`.
-     If `rec.CandidateBranch` and `gitx.IsValidCommitSHA(rec.CommitSHA)` are already set, reuse them.
-     Otherwise resolve candidate tip via `promotionCapableGit.BranchContainsSHA(ctx, repoURL,
-     candidate, strings.Repeat("0", 40), auth)` (auth via `findSourceCredentialRefs` + `resolveGitAuth`).
+     Resolve the exact candidate tip via `a.opts.GitAdapter.ResolveBranchSHA(ctx, repoURL, candidate,
+     auth)` (auth via `sourceCredentialRefsForRepo` + `resolveWorkPromotionAuth`), always reading
+     the remote tip rather than trusting stale local fields.
      Return error before pin/persist/ACK if Git is unavailable, errors, or tip is empty (fail closed).
      Pass resolved `CandidateBranch`, `CommitSHA`, and shared `WorkBranch` in the adoption struct.
    - `applyNibTerminalAdoptionLocked` (`:458`): on `TaskStatusSucceeded`, if promotion is required
@@ -259,10 +255,15 @@
      non-succeeded until promoted.
    - `nibWorkerNeedsStop` (`run_actor.go:11350`): return false when `rec.WorkPromotionPending` so
      pause does not try to cancel a finished nib task.
+   - `launchWorkPromotionLocked`: take `expectedOldSHA` only from `promo.PromotedSHA`, never from
+     the ledger's pre-push registration intent (`existing.BaseSHA`). A failed push leaves the
+     ledger entry at the desired commit even though the remote ref does not exist yet; using it as
+     the lease makes every retry fail with a stale/mismatched `--force-with-lease`. The reconciled
+     remote tip in `promo.PromotedSHA` remains the sole lease source.
 
 ### Tests to add first (red)
 
-1. `internal/actor/run/nib_work_promotion_test.go` (package `run_test`):
+1. `internal/actor/run/nib_work_promotion_unit_test.go` / `nib_work_promotion_integration_test.go`:
    - Unit test `adoptNibTerminalReceipt` for a nib worker with `RepoURL`/candidate branch in fake Git
      adapter: after reconcile, node must be non-succeeded while promotion is queued, `CommitSHA`,
      `CandidateBranch` (with `g<gen>-a<att>`), `WorkBranch` shared, and ledger `DesiredSHA` set;
@@ -277,7 +278,7 @@
      `scopeBranchWrite`; candidate `sofa/candidate/...` and `sofa/ckpt/...` remain scoped; stale
      candidate write still rejected.
    - `scopedMergeTargetBranch` returns shared `sofa/work/<run>/<merge-node>`.
-3. `tests/integration/` (or `//go:build integration` in `internal/actor/run`):
+3. `//go:build integration` tests in `internal/actor/run` and `internal/worker/runner`:
    - Real bare-repo nib-worker chain `worker.a -> worker.b`: a pushed candidate branch is adopted via
      nib terminal receipt, `RunActor` promotes to shared `sofa/work/...` before `worker.b` resolves
      it; negative subcase where promotion fails leaves `worker.a` non-succeeded and `worker.b`
@@ -288,5 +289,7 @@
 
 ### Latest verified baseline
 
-- `go test ./internal/actor/run -run 'TestRunActor_WorkPromotion|TestNibTerminal' -count=1` -> PASS
-- `go test ./internal/worker/runner -run 'TestAttemptScope|TestSofaMerge' -count=1` -> PASS
+- `go test -race -count=1 ./internal/actor/run ./internal/worker/runner` -> PASS
+- `golangci-lint run ./internal/actor/run/... ./internal/worker/runner/...` -> 0 issues
+- `go test -tags=integration ./internal/actor/run -run 'TestNibWorkPromotionChainIntegration' -count=1` -> PASS
+- `go test -tags=integration ./internal/worker/runner -run 'TestSofaMergeBareRepoFetchesSharedBaseAndPublishesSharedWork' -count=1` -> PASS

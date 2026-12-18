@@ -300,7 +300,7 @@ func mergeDigestFor(payload SofaMergeTaskPayload, scope attemptScope, result Mer
 		Attempt:            scope.attempt,
 		Status:             status,
 		MergeStatus:        string(result.Status),
-		TargetBranch:       scrub(scope.scopeBranch(targetBranch)),
+		TargetBranch:       scrub(targetBranch),
 		LatestTargetSHA:    scrub(result.LatestTargetSHA),
 		MergedCommitSHA:    scrub(result.MergedCommitSHA),
 		CandidateBranch:    scrub(scope.scopeBranch(payload.CandidateBranch)),

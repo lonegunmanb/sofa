@@ -63,13 +63,18 @@ func newAttemptScope(generation, attempt uint64) attemptScope {
 	return attemptScope{generation: generation, attempt: attempt}
 }
 
+// AttemptScopedBranch returns the attempt-scoped form of a managed sofa branch.
+func AttemptScopedBranch(branch string, generation, attempt uint64) string {
+	return newAttemptScope(generation, attempt).scopeBranch(branch)
+}
+
 func (s attemptScope) segment() string {
 	return fmt.Sprintf("g%d-a%d", s.generation, s.attempt)
 }
 
 func (s attemptScope) scopeBranch(branch string) string {
 	trimmed := strings.TrimSpace(branch)
-	if !isManagedSofaBranch(trimmed) {
+	if !isManagedSofaBranch(trimmed) || isSharedSofaBranch(trimmed) {
 		return trimmed
 	}
 	segments := strings.Split(trimmed, "/")
@@ -95,7 +100,7 @@ func (s attemptScope) scopeBranch(branch string) string {
 // generation or attempt destination.
 func (s attemptScope) scopeBranchWrite(branch string) (string, error) {
 	trimmed := strings.TrimSpace(branch)
-	if !isManagedSofaBranch(trimmed) {
+	if !isManagedSofaBranch(trimmed) || isSharedSofaBranch(trimmed) {
 		return trimmed, nil
 	}
 	segments := strings.Split(trimmed, "/")
@@ -146,6 +151,13 @@ func (s attemptScope) scopeBlobKeyWrite(key string) (string, error) {
 
 func isManagedSofaBranch(branch string) bool {
 	return strings.HasPrefix(branch, "sofa/") && strings.Count(branch, "/") >= 3
+}
+
+// isSharedSofaBranch reports whether branch is a Run-owned shared ref whose identity is
+// attempt-independent. Base anchors and confirmed work refs are never attempt-scoped.
+func isSharedSofaBranch(branch string) bool {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(branch), "refs/heads/")
+	return strings.HasPrefix(trimmed, "sofa/base/") || strings.HasPrefix(trimmed, "sofa/work/")
 }
 
 func isAttemptScopeSegment(segment string) bool {

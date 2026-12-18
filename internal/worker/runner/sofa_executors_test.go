@@ -1712,7 +1712,7 @@ func TestSofaMergeTaskExecutorAttemptScopedSuccess(t *testing.T) {
 	sofaExecSeedBranch(rig.git.fakeGitAdapter, candidate1, shaCkpt1)
 	rig.git.rebaseOutcomes = []git.RebaseOutcome{
 		{TargetSHA: shaBase, RebasedSHA: shaRebase},
-		{TargetSHA: shaBase, RebasedSHA: shaSquashed},
+		{TargetSHA: shaRebase, RebasedSHA: shaSquashed},
 	}
 	task1 := newSofaExecMergeTask(t, req, "task-merge-1", 1, 1, "lease-merge-1")
 	out1, err := rig.executor.Execute(ctx, task1, rig.runtime)
@@ -1720,8 +1720,8 @@ func TestSofaMergeTaskExecutorAttemptScopedSuccess(t *testing.T) {
 	require.Equal(t, model.TaskStatusSucceeded, out1.Status)
 	require.NoError(t, nibworker.ValidateOutcome(out1))
 	assert.NotEmpty(t, out1.OutcomeDigest)
-	target1 := sofaExecScopedBranch(git.WorkBranchName("run-merge-success", "merge.integration"), "g1-a1")
-	require.NoError(t, rig.executor.Ledger.EnsureRegistered(sofaExecRepoURL, target1), "the physical attempt-scoped target must be registered before push")
+	target1 := git.WorkBranchName("run-merge-success", "merge.integration")
+	require.NoError(t, rig.executor.Ledger.EnsureRegistered(sofaExecRepoURL, target1), "the shared work target must be registered before push")
 	calls := rig.git.integrateSnapshot()
 	require.Len(t, calls, 1)
 	assert.Equal(t, target1, calls[0].targetBranch)
@@ -1756,7 +1756,7 @@ func TestSofaMergeTaskExecutorAttemptScopedSuccess(t *testing.T) {
 	out2, err := rig.executor.Execute(ctx, task2, rig.runtime)
 	require.NoError(t, err)
 	require.Equal(t, model.TaskStatusSucceeded, out2.Status)
-	target2 := sofaExecScopedBranch(git.WorkBranchName("run-merge-success", "merge.integration"), "g1-a2")
+	target2 := git.WorkBranchName("run-merge-success", "merge.integration")
 	calls = rig.git.integrateSnapshot()
 	require.Len(t, calls, 2)
 	assert.Equal(t, target2, calls[1].targetBranch)
@@ -1767,7 +1767,7 @@ func TestSofaMergeTaskExecutorAttemptScopedSuccess(t *testing.T) {
 	assert.True(t, strings.HasPrefix(saved[1].BlobKey, "g1-a2/"), saved[1].BlobKey)
 	assert.NotEqual(t, saved[0].BlobKey, saved[1].BlobKey)
 	assert.NotContains(t, saved[1].BlobKey, "g1-a2/g1-a2")
-	require.NoError(t, rig.executor.Ledger.EnsureRegistered(sofaExecRepoURL, target2), "attempt 2 must register its own scoped target")
+	require.NoError(t, rig.executor.Ledger.EnsureRegistered(sofaExecRepoURL, target2), "attempt 2 must reuse the registered shared target")
 }
 
 func TestSofaMergeTaskExecutorRejectedTargetRegistrationPreventsPush(t *testing.T) {
@@ -1775,7 +1775,7 @@ func TestSofaMergeTaskExecutorRejectedTargetRegistrationPreventsPush(t *testing.
 	rig := newSofaExecMergeRig(t)
 	req := newSofaExecMergeRequest(t, "run-merge-rejected")
 	candidate := sofaExecScopedBranch(git.CandidateBranchName("run-merge-rejected", "worker.integration", 1), "g1-a1")
-	target := sofaExecScopedBranch(git.WorkBranchName("run-merge-rejected", "merge.integration"), "g1-a1")
+	target := git.WorkBranchName("run-merge-rejected", "merge.integration")
 	sofaExecSeedBranch(rig.git.fakeGitAdapter, candidate, shaCkpt1)
 	ledger := git.NewLedger()
 	require.NoError(t, ledger.Register(sofaExecRepoURL, target, shaBase, git.KindMergeBranch, "other.merge", 1))
@@ -1791,7 +1791,7 @@ func TestSofaMergeTaskExecutorRejectedTargetRegistrationPreventsPush(t *testing.
 func TestSofaMergeTaskExecutorConflictAndGatekeeperFailures(t *testing.T) {
 	ctx := context.Background()
 	req := newSofaExecMergeRequest(t, "run-merge-fail")
-	target := sofaExecScopedBranch(git.WorkBranchName("run-merge-fail", "merge.integration"), "g1-a1")
+	target := git.WorkBranchName("run-merge-fail", "merge.integration")
 	candidate := sofaExecScopedBranch(git.CandidateBranchName("run-merge-fail", "worker.integration", 1), "g1-a1")
 
 	t.Run("conflict settles failed without advancing the target branch", func(t *testing.T) {
@@ -1939,7 +1939,7 @@ func TestSofaMergeTaskExecutorAcceptsPreGrantPayloadAndReusesItOnNewLease(t *tes
 			outcome, execErr := rig.executor.Execute(ctx, assigned, rig.runtime)
 			require.NoError(t, execErr)
 			require.Equal(t, model.TaskStatusSucceeded, outcome.Status)
-			target := sofaExecScopedBranch(git.WorkBranchName("run-merge-pregrant", "merge.integration"), segment)
+			target := git.WorkBranchName("run-merge-pregrant", "merge.integration")
 			require.NotEmpty(t, rig.git.pushedCommits)
 			assert.Equal(t, target, rig.git.pushedCommits[len(rig.git.pushedCommits)-1].branch)
 			saved := rig.checkpoints.snapshot()

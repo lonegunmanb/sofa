@@ -79,11 +79,7 @@ func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (Merg
 }
 
 func scopedMergeTargetBranch(req MergeCandidateRequest) (string, error) {
-	targetBranch := git.WorkBranchName(req.RunID, req.MergeNodeAddr)
-	if req.AttemptScope == nil {
-		return targetBranch, nil
-	}
-	return req.AttemptScope.scopeBranchWrite(targetBranch)
+	return git.WorkBranchName(req.RunID, req.MergeNodeAddr), nil
 }
 
 func prepareMergeTarget(ctx context.Context, req MergeCandidateRequest, targetBranch string) error {
