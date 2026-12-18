@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/lonegunmanb/sofa-harness-codex/internal/appserver"
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
@@ -113,11 +114,20 @@ func isOrphanedToolOutputMessage(lowerMessage string) bool {
 		strings.Contains(lowerMessage, "no tool output found for function call")
 }
 
-// truncate bounds an error message so a huge provider response body cannot
-// bloat the Actor state.
+// truncate bounds an error or tool-observability string so a huge payload
+// cannot bloat Actor state, while preserving valid UTF-8 for gRPC proto3 string
+// marshaling.
 func truncate(value string, limit int) string {
-	if len(value) <= limit {
-		return value
+	clean := strings.ToValidUTF8(value, "\uFFFD")
+	if limit <= 0 {
+		return "... (truncated)"
 	}
-	return value[:limit] + "... (truncated)"
+	if len(clean) <= limit {
+		return clean
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(clean[cut]) {
+		cut--
+	}
+	return clean[:cut] + "... (truncated)"
 }
