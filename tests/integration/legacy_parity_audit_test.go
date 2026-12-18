@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,9 +18,15 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/zclconf/go-cty/cty"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	gitpkg "github.com/lonegunmanb/sofa/internal/git"
+	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	sofases "github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
 	gentask "github.com/lonegunmanb/sofa/nib/actor/gen/task"
 	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
@@ -31,6 +39,7 @@ import (
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/model"
 	nibprovider "github.com/lonegunmanb/sofa/nib/provider"
+	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	nibsession "github.com/lonegunmanb/sofa/nib/session"
 	"github.com/lonegunmanb/sofa/nib/worker"
@@ -387,8 +396,12 @@ func testParityHumanHandoff(t *testing.T) {
 
 func assertParityRuntimeDecisionDrain(t *testing.T) {
 	t.Helper()
+	started := make(chan struct{})
+	release := make(chan struct{})
 	drained := make(chan []executor.Decision, 1)
 	exec := parityExecFunc(func(ctx context.Context, _ executor.AssignedTask, rt executor.Runtime) (executor.Outcome, error) {
+		close(started)
+		<-release
 		drainer, ok := rt.Decisions().(executor.DecisionDrainer)
 		if !ok {
 			return executor.Outcome{Status: model.TaskStatusFailed}, errors.New("runtime decisions cannot drain")
@@ -401,9 +414,28 @@ func assertParityRuntimeDecisionDrain(t *testing.T) {
 		return executor.Outcome{Status: model.TaskStatusSucceeded}, nil
 	})
 	w, h := parityTaskWorker(t, "test.parity.drain", exec)
+	body, err := json.Marshal(worker.StartTaskReq{
+		TaskID: "task-drain", Generation: 1, Attempt: 1,
+		LeaseID: "lease-task-drain", LeaseKey: "claim-task-drain", ProcessID: "proc-1",
+		Spec: model.TaskSpec{
+			TaskID: "task-drain", Executor: "test.parity.drain", Generation: 1,
+			Payload: json.RawMessage(`{"test":true}`),
+		},
+	})
+	require.NoError(t, err)
+	recCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/start_task", bytes.NewReader(body)))
+		recCh <- rec
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("executor did not start")
+	}
 	require.True(t, w.EnqueueDecision("task-drain", executor.Decision{ID: "interject-1", Prompt: "check queue", Target: "session"}))
-	rec := parityPostStart(t, h, "task-drain", "test.parity.drain")
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	close(release)
 	select {
 	case items := <-drained:
 		require.Len(t, items, 1)
@@ -411,6 +443,8 @@ func assertParityRuntimeDecisionDrain(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("runtime decision drain did not execute")
 	}
+	rec := <-recCh
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }
 
 type parityExecFunc func(context.Context, executor.AssignedTask, executor.Runtime) (executor.Outcome, error)
@@ -626,7 +660,35 @@ func (s *parityStallSession) ReadMCPResource(
 func (s *parityStallSession) Close(context.Context) error { return nil }
 
 func testParityGatekeeperLoop(t *testing.T) {
-	t.Skip("filled by the runner gatekeeper parity helper")
+	ctx := context.Background()
+	launcher := &parityGatekeeperLauncher{}
+	engine := &parityGatekeeperEngine{
+		failures: []*sandboxruntime.GatekeeperFailure{{
+			Name: "unit", Command: []string{"go", "test", "./..."},
+			ExitCode: 1, ExpectedExitCode: 0, Stderr: "FAIL: TestFeature",
+		}, nil},
+	}
+	events := &parityEventSink{}
+	exec := &runner.SofaWorkerExecutor{
+		GitAdapter:      &parityHostGitAdapter{},
+		SandboxEngine:   engine,
+		SessionLauncher: launcher,
+		BlobStore:       mustParityBlobStore(t),
+	}
+	rt := &parityRunnerRuntime{
+		sessions:    runner.NewLiveSessionRegistry(),
+		checkpoints: &parityCheckpointStore{},
+		events:      events,
+		decisions:   parityDecisionClient{},
+	}
+	outcome, err := exec.Execute(ctx, parityGatekeeperTask(t), rt)
+	require.NoError(t, err)
+	require.Equal(t, model.TaskStatusSucceeded, outcome.Status)
+	require.NoError(t, executor.ValidateOutcome(outcome))
+	require.Len(t, launcher.prompts, 2, "the gatekeeper loop must stay inside one attempt with two work sessions")
+	assert.Contains(t, launcher.prompts[1], "TestFeature", "the rework prompt must carry the gatekeeper failure")
+	require.Equal(t, 2, engine.gatekeeperCalls())
+	assertParitySingleOutcomeIdentity(t, events.snapshot(), "task-gatekeeper")
 }
 
 func testParityReworkGeneration(t *testing.T) {
@@ -714,8 +776,10 @@ func assertParityProbeClaimZeroSlot(t *testing.T) {
 		IssuedAt: parityNow, MilliCPU: 1000, MemoryBytes: 1 << 30,
 	})
 	require.NoError(t, err)
-	require.True(t, resp.Pending)
+	require.False(t, resp.Granted)
+	require.False(t, resp.Pending, "a NoQueue probe must never report a pending queue entry: %+v", resp)
 	require.Zero(t, resp.PendingQueueLen)
+	require.Contains(t, resp.Reason, "no_queue")
 	listed, err := actor.ListProcesses(ctx, &regtypes.ListProcessesReq{})
 	require.NoError(t, err)
 	require.Empty(t, listed.Leases)
@@ -768,4 +832,322 @@ func (c *parityNibTaskClient) submitted() []model.TaskSpec {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]model.TaskSpec(nil), c.spec...)
+}
+
+const (
+	parityBaseSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	parityNextSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+)
+
+func parityBlockRef(kind, name string) cty.Value {
+	return cty.ObjectVal(map[string]cty.Value{
+		"address": cty.StringVal(kind + "." + name),
+		"kind":    cty.StringVal(kind),
+		"name":    cty.StringVal(name),
+	})
+}
+
+func mustParityBlobStore(t *testing.T) blob.Store {
+	t.Helper()
+	store, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+	require.NoError(t, err)
+	return store
+}
+
+func parityGatekeeperTask(t *testing.T) executor.AssignedTask {
+	t.Helper()
+	req := runner.NodeExecutionRequest{
+		RunID: "run-gatekeeper", NodeAddr: "worker.gatekeeper", Epoch: 1,
+		RepoURL: "https://github.com/acme/repo.git", BasedSource: "main", BaseSHA: parityBaseSHA,
+		TempRoot: t.TempDir(),
+		Sandboxes: map[string]sandboxspec.SandboxConfig{
+			"sandbox.work": {Runtime: sandboxspec.HostRuntime},
+		},
+		Harnesses: map[string]harnessspec.HarnessConfig{
+			"harness.copilot": {Name: "copilot"},
+		},
+		Worker: workerspec.Config{
+			Sandbox:      parityBlockRef("sandbox", "work"),
+			Harness:      parityBlockRef("harness", "copilot"),
+			Model:        "gpt-5",
+			SystemPrompt: cty.StringVal("sys"),
+			Prompt:       cty.StringVal("build the feature"),
+			QC: &workerspec.QCConfig{
+				Gatekeepers: []workerspec.GatekeeperConfig{{
+					Name: "unit", Command: []string{"go", "test", "./..."},
+					WorkingDir: ".", Timeout: "1m", ExpectExitCode: 0,
+				}},
+			},
+		},
+	}
+	task := executor.AssignedTask{
+		TaskID: "task-gatekeeper", Generation: 1, Attempt: 1, LeaseID: "lease-gk",
+		Spec: model.TaskSpec{
+			TaskID: "task-gatekeeper", Executor: runner.SofaWorkerExecutorName, Generation: 1,
+		},
+	}
+	payload := runner.NewSofaWorkerTaskPayload(task, req)
+	raw, err := runner.EncodeSofaWorkerTaskPayload(payload)
+	require.NoError(t, err)
+	task.Spec.Payload = raw
+	return task
+}
+
+func assertParitySingleOutcomeIdentity(t *testing.T, events []executor.Event, taskID string) {
+	t.Helper()
+	var outcomes []map[string]any
+	for _, event := range events {
+		if event.Type != "sofa.worker.outcome" {
+			continue
+		}
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal(event.Payload, &payload))
+		outcomes = append(outcomes, payload)
+	}
+	require.Len(t, outcomes, 1)
+	assert.Equal(t, taskID, outcomes[0]["task_id"], "gatekeeper rework must keep the same task identity")
+	assert.EqualValues(t, 1, outcomes[0]["generation"])
+	assert.EqualValues(t, 1, outcomes[0]["attempt"])
+}
+
+type parityHostGitAdapter struct{}
+
+func (parityHostGitAdapter) ResolveBranchSHA(context.Context, string, string, gitpkg.AuthConfig) (string, error) {
+	return parityBaseSHA, nil
+}
+
+func (parityHostGitAdapter) PrepareWorkspace(_ context.Context, _, _, _, destDir string, _ gitpkg.AuthConfig) error {
+	return os.MkdirAll(destDir, 0o755)
+}
+
+func (parityHostGitAdapter) HeadSHA(context.Context, string) (string, error) {
+	return parityBaseSHA, nil
+}
+
+func (parityHostGitAdapter) StatusPaths(context.Context, string) ([]gitpkg.ChangedPath, error) {
+	return nil, nil
+}
+
+func (parityHostGitAdapter) RevertPaths(context.Context, string, []string) error { return nil }
+
+func (parityHostGitAdapter) CommitAllAndPush(context.Context, string, string, string, string, gitpkg.AuthConfig) (string, bool, error) {
+	return parityNextSHA, true, nil
+}
+
+func (parityHostGitAdapter) PushCommit(context.Context, string, string, string, string, string, gitpkg.AuthConfig) error {
+	return nil
+}
+
+func (parityHostGitAdapter) BranchContainsSHA(context.Context, string, string, string, gitpkg.AuthConfig) (string, bool, error) {
+	return parityNextSHA, true, nil
+}
+
+func (parityHostGitAdapter) SquashCommitsSinceBase(context.Context, string, string, string, string) (string, bool, error) {
+	return parityNextSHA, true, nil
+}
+
+func (parityHostGitAdapter) DeleteRemoteBranch(context.Context, string, string, gitpkg.AuthConfig) error {
+	return nil
+}
+
+func (parityHostGitAdapter) RebaseCandidate(context.Context, string, string, string, string, gitpkg.AuthConfig) (gitpkg.RebaseOutcome, error) {
+	return gitpkg.RebaseOutcome{}, nil
+}
+
+func (parityHostGitAdapter) IntegrateCandidate(context.Context, string, string, string, string, gitpkg.MergeStrategy, string, gitpkg.AuthConfig) (gitpkg.RebaseOutcome, error) {
+	return gitpkg.RebaseOutcome{}, nil
+}
+
+func (parityHostGitAdapter) EnsureSofaExclude(context.Context, string) error { return nil }
+func (parityHostGitAdapter) CloneShallowSnapshot(context.Context, string, string) error {
+	return nil
+}
+func (parityHostGitAdapter) SyncWorktreeChanges(context.Context, string, string) error { return nil }
+
+type parityGatekeeperEngine struct {
+	mu       sync.Mutex
+	failures []*sandboxruntime.GatekeeperFailure
+	calls    int
+}
+
+func (e *parityGatekeeperEngine) DetectPlatform(context.Context) (sandboxruntime.Platform, error) {
+	return sandboxruntime.Platform{OS: "linux", Arch: "amd64"}, nil
+}
+
+func (e *parityGatekeeperEngine) Exec(context.Context, string, string, []string, map[string]string, io.Reader) (sandboxruntime.ExecResult, error) {
+	return sandboxruntime.ExecResult{}, nil
+}
+
+func (e *parityGatekeeperEngine) RunGatekeepers(_ context.Context, _ sandboxruntime.GatekeeperRunSpec, _ []workerspec.GatekeeperConfig) (*sandboxruntime.GatekeeperFailure, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.calls++
+	if len(e.failures) == 0 {
+		return nil, nil
+	}
+	failure := e.failures[0]
+	e.failures = e.failures[1:]
+	return failure, nil
+}
+
+func (e *parityGatekeeperEngine) StartNodeContainer(context.Context, sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+	return sandboxruntime.NodeContainerHandle{}, nil
+}
+
+func (e *parityGatekeeperEngine) ReapProcesses(context.Context, string) error { return nil }
+func (e *parityGatekeeperEngine) StopNodeContainer(context.Context, string) error {
+	return nil
+}
+
+func (e *parityGatekeeperEngine) gatekeeperCalls() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.calls
+}
+
+type parityRunnerRuntime struct {
+	sessions    executor.SessionManager
+	checkpoints executor.CheckpointStore
+	events      executor.EventSink
+	decisions   executor.DecisionClient
+}
+
+func (r *parityRunnerRuntime) Sandboxes() executor.SandboxManager { return nil }
+func (r *parityRunnerRuntime) LLMProxy() executor.LLMProxyManager { return nil }
+func (r *parityRunnerRuntime) Sessions() executor.SessionManager  { return r.sessions }
+func (r *parityRunnerRuntime) Artifacts() executor.ArtifactStore  { return nil }
+func (r *parityRunnerRuntime) Checkpoints() executor.CheckpointStore {
+	return r.checkpoints
+}
+func (r *parityRunnerRuntime) Events() executor.EventSink         { return r.events }
+func (r *parityRunnerRuntime) Decisions() executor.DecisionClient { return r.decisions }
+func (r *parityRunnerRuntime) PauseRequested() <-chan struct{}    { return nil }
+
+type parityCheckpointStore struct {
+	mu    sync.Mutex
+	items []executor.Checkpoint
+}
+
+func (s *parityCheckpointStore) Save(_ context.Context, item executor.Checkpoint) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.items = append(s.items, item)
+	return uint64(len(s.items)), nil
+}
+
+type parityEventSink struct {
+	mu     sync.Mutex
+	events []executor.Event
+}
+
+func (s *parityEventSink) Emit(_ context.Context, event executor.Event) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored := event
+	stored.Payload = append([]byte(nil), event.Payload...)
+	s.events = append(s.events, stored)
+	return nil
+}
+
+func (s *parityEventSink) snapshot() []executor.Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]executor.Event(nil), s.events...)
+}
+
+type parityDecisionClient struct{}
+
+func (parityDecisionClient) Answer(context.Context, executor.Decision) error { return nil }
+
+type parityGatekeeperLauncher struct {
+	mu      sync.Mutex
+	prompts []string
+	round   int
+}
+
+func (l *parityGatekeeperLauncher) Launch(_ context.Context, req runner.SessionLaunchRequest) (runner.SessionHandle, error) {
+	l.mu.Lock()
+	round := l.round
+	l.round++
+	l.mu.Unlock()
+	return &parityGatekeeperHandle{
+		opener:      &parityGatekeeperOpener{round: round, launcher: l},
+		containerID: req.Phase + "-ctr",
+	}, nil
+}
+
+type parityGatekeeperHandle struct {
+	opener      harnessruntime.Opener
+	containerID string
+}
+
+func (h *parityGatekeeperHandle) Opener() harnessruntime.Opener { return h.opener }
+func (h *parityGatekeeperHandle) ContainerID() string           { return h.containerID }
+func (h *parityGatekeeperHandle) Close() error                  { return nil }
+
+type parityGatekeeperOpener struct {
+	round    int
+	launcher *parityGatekeeperLauncher
+}
+
+func (o *parityGatekeeperOpener) Capabilities(context.Context) (harnessruntime.Capabilities, error) {
+	return harnessruntime.Capabilities{HarnessName: "mock", SupportsSessionResume: true}, nil
+}
+
+func (o *parityGatekeeperOpener) Open(_ context.Context, cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+	return &parityGatekeeperSession{cfg: cfg, round: o.round, launcher: o.launcher}, nil
+}
+
+type parityGatekeeperSession struct {
+	cfg      harnessruntime.SessionConfig
+	round    int
+	launcher *parityGatekeeperLauncher
+}
+
+func (s *parityGatekeeperSession) ID() string { return "work-gk" }
+
+func (s *parityGatekeeperSession) RunTurn(
+	_ context.Context, prompt string, _ func(harnessruntime.Event),
+) (harnessruntime.TurnSummary, error) {
+	s.launcher.mu.Lock()
+	s.launcher.prompts = append(s.launcher.prompts, prompt)
+	s.launcher.mu.Unlock()
+	summary := "initial"
+	if s.round > 0 {
+		summary = "fixed"
+	}
+	if err := invokeParitySessionTool(s.cfg, sofases.ToolSofaCompleteWork, map[string]any{"summary": summary}); err != nil {
+		return harnessruntime.TurnSummary{}, err
+	}
+	return harnessruntime.TurnSummary{FinalContent: "done"}, nil
+}
+
+func (s *parityGatekeeperSession) Abort(context.Context) error  { return nil }
+func (s *parityGatekeeperSession) Resume(context.Context) error { return nil }
+func (s *parityGatekeeperSession) ReadMCPResource(
+	context.Context, string, string,
+) ([]harnessruntime.MCPResourceContent, error) {
+	return nil, nil
+}
+func (s *parityGatekeeperSession) Close(context.Context) error { return nil }
+
+func invokeParitySessionTool(cfg harnessruntime.SessionConfig, name string, payload any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	handler := cfg.ToolHandlers[name]
+	if handler == nil {
+		return fmt.Errorf("missing host tool %s", name)
+	}
+	out, err := handler(context.Background(), harnessruntime.ToolInvocation{
+		ToolCallID: "tc-" + name, ToolName: name, ArgumentsJSON: raw,
+	})
+	if err != nil {
+		return err
+	}
+	if out.HandlerError != "" {
+		return errors.New(out.HandlerError)
+	}
+	return nil
 }
