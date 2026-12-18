@@ -33,6 +33,8 @@ Every modified existing seam was checked with `rg` (and `gopls` where applicable
 | `nib/session/runner.go` (`driveTurnLoop`) | Called by `driveWorkPhase`, `RunQCPhase`, `RunArbitratorPhase`, `RunWorkNegotiationTurn`, `RunQCNegotiationTurn` | Existing `err == nil`, `RecoverSession`, preemption, outcome, and turn-limit paths are preserved; truncation handling is an additive branch before normal error recovery. |
 | `nib/session/runner.go` (`turnLoopParams`) | Constructed in `driveWorkPhase`, `RunQCPhase`, `RunArbitratorPhase`, `RunWorkNegotiationTurn`, `RunQCNegotiationTurn` | Existing phase configuration fields keep their meanings; only behavior inside the shared loop changes. |
 | `nib/session/runner.go` (`openArbitratorPhaseSession`) | Called only by `RunArbitratorPhase` (runner.go:856) | Existing opener/reopen/close behavior is retained; `sessionRecovery` and stamped holder-aware emitter mirror `openQCPhaseSession`. |
+| `internal/legacy/node/branch_local_fence_test.go` (`registerBudget`) | Used by `TestNodeActor_AsyncRegisterBranchEnforcesProtectedSourcesAndPrefixWithoutUpwardRPC` at the two `assert.Less` calls | Only the load-sensitive wall-clock bound is widened; the `bombRunNotifier` and gated `branchGate` invariants still prove no upward synchronous RPC. |
+| `internal/actor/run/task_dispatcher_async_test.go` (`TestRunActor_ConcurrentDispatchesIsolateErrorsAndNeverRegressFastCompletedNode`) | `require.Eventually` previously waited only for `w03`/`w04` start calls before asserting `w01` persisted error | The wait now also requires the persisted `w01` `PENDING` + error and `w02` `SUCCEEDED` records, eliminating the load-sensitive observation window without changing production dispatch behavior. |
 
 ## Constitution Check
 

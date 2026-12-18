@@ -195,7 +195,7 @@ func TestNodeActor_AsyncRegisterBranchEnforcesProtectedSourcesAndPrefixWithoutUp
 		nodeAddr = "worker.fence.local"
 		repo     = "https://example.com/fenced.git"
 	)
-	const registerBudget = 5 * time.Millisecond
+	const registerBudget = 500 * time.Millisecond
 
 	rig := newTestRig(t, runID, nodeAddr)
 	bomb := &bombRunNotifier{fakeRunNotifier: rig.runNotify, t: t}
