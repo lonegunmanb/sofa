@@ -35,3 +35,8 @@ Each story lists failing tests before implementation (TDD). Negative, idempotenc
 
 - [x] T601 (red) Add `TestNibTaskEventReaderResponseIsFencedAndDeduplicated` and `TestNibTaskQueryRejectsMismatchedResponseTaskID` covering cross-task rejection, active attempt/lease fencing, duplicate event IDs, and stale/duplicate runtime usage.
 - [x] T602 Normalize remote-only task event history through task-ID validation, canonical generation/attempt/lease fencing, and deduplication before log and runtime projection.
+
+## Story 7: QC-001..QC-004 shared scoped history projection rework
+
+- [x] T701 (red) Add table-driven `TestNibTaskHistoryProjection` covering valid baseline logs/runtime, cross-task/cross-run/cross-node/cross-generation/wrong-lease isolation, stale-attempt-only history, invalid remote envelope with and without local history, duplicate active usage, 1,025-event overlapping history without false clipping, 2,048-window replay retention, upstream truncation, and explicit tail behavior.
+- [x] T702 Implement one shared `queryNibTaskHistory` path for logs and runtime: durable `GetTask` attempt/lease fence when known, scope validation before selection/ID reservation, eligible-event fence inference, envelope-independent local fallback, full-input deduplication before 2,048 retention, and preservation of upstream truncation/explicit tail semantics.

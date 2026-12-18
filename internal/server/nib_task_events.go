@@ -43,6 +43,20 @@ type nibTaskEventQuery struct {
 	Truncated  bool
 }
 
+type nibTaskHistoryScope struct {
+	TaskID        string
+	RunID         string
+	CanonicalAddr string
+	OriginalAddr  string
+	Generation    uint64
+	Epoch         uint64
+}
+
+type nibTaskActiveFence struct {
+	Attempt uint64
+	LeaseID string
+}
+
 type nibNodeLogPage struct {
 	Lines     []string
 	Epoch     uint64
@@ -340,51 +354,145 @@ func taskEventKind(event task.TaskEvent, fields taskEventPayloadFields) string {
 	return kind
 }
 
-func (s *Server) queryNibTaskEvents(
+func (s *Server) queryNibTaskHistory(
 	ctx context.Context,
-	taskID string,
-	generation uint64,
+	scope nibTaskHistoryScope,
 	tailLines int,
 ) (nibTaskEventQuery, error) {
-	taskID = strings.TrimSpace(taskID)
-	if taskID == "" {
+	scope.TaskID = strings.TrimSpace(scope.TaskID)
+	if scope.TaskID == "" {
 		return nibTaskEventQuery{}, nil
 	}
-	latestGeneration, localEvents, _ := s.nibTaskEventLog().List(taskID, 0, 0)
-	localUsable := len(localEvents) > 0 && (generation == 0 || generation == latestGeneration)
+	latestGeneration, localEvents, _ := s.nibTaskEventLog().List(scope.TaskID, 0, 0)
+	localUsable := len(localEvents) > 0 && (scope.Generation == 0 || scope.Generation == latestGeneration)
 	reader, ok := s.nibProxy().taskEventReader()
 	if !ok {
-		if localUsable {
-			return windowTaskEvents(latestGeneration, localEvents, generation, tailLines, false), nil
-		}
-		return nibTaskEventQuery{}, nil
+		return localTaskEventQuery(scope, nil, latestGeneration, localEvents, localUsable, tailLines), nil
 	}
-	resp, err := reader.ListTaskEvents(ctx, taskID, generation, 0)
+	resp, err := reader.ListTaskEvents(ctx, scope.TaskID, scope.Generation, 0)
 	if err != nil {
 		if nibTaskEventNotFound(err) {
 			return nibTaskEventQuery{}, nil
 		}
 		if localUsable {
-			return windowTaskEvents(latestGeneration, localEvents, generation, tailLines, false), nil
+			return localTaskEventQuery(scope, nil, latestGeneration, localEvents, true, tailLines), nil
 		}
 		return nibTaskEventQuery{}, err
 	}
 	if resp != nil && (len(resp.Events) > 0 || resp.Generation > 0) {
-		return nibTaskQueryFromResponse(resp, taskID, generation, tailLines,
-			localUsable, latestGeneration, localEvents), nil
+		snapshot := s.nibTaskFenceSnapshot(ctx, scope.TaskID, scope.Generation)
+		return nibTaskQueryFromEnvelope(resp, scope, snapshot, localUsable, latestGeneration, localEvents, tailLines), nil
 	}
-	found, taskGeneration, err := s.nibTaskExists(ctx, taskID, generation)
-	if err != nil || !found {
+	snapshot, err := s.nibTaskSnapshot(ctx, scope.TaskID, scope.Generation)
+	if err != nil || snapshot == nil {
 		return nibTaskEventQuery{}, err
 	}
-	if generation > 0 && taskGeneration > 0 && generation != taskGeneration {
-		return nibTaskEventQuery{Found: true, Generation: taskGeneration}, nil
+	if scope.Generation > 0 && snapshot.Generation > 0 && scope.Generation != snapshot.Generation {
+		return nibTaskEventQuery{Found: true, Generation: snapshot.Generation}, nil
 	}
 	var events []task.TaskEvent
-	if localUsable && (taskGeneration == 0 || latestGeneration == taskGeneration) {
+	if localUsable && (snapshot.Generation == 0 || latestGeneration == snapshot.Generation) {
 		events = localEvents
 	}
-	return windowTaskEvents(taskGeneration, events, generation, tailLines, false), nil
+	normalized, clipped := normalizeTaskEventHistory(scope.TaskID, events, scope, activeFenceFromSnapshot(snapshot, scope.Generation))
+	taskGeneration := snapshot.Generation
+	if taskGeneration == 0 {
+		taskGeneration = scope.Generation
+	}
+	return windowTaskEvents(taskGeneration, normalized, scope.Generation, tailLines, clipped), nil
+}
+
+func localTaskEventQuery(
+	scope nibTaskHistoryScope,
+	snapshot *task.GetTaskResp,
+	latestGeneration uint64,
+	localEvents []task.TaskEvent,
+	localUsable bool,
+	tailLines int,
+) nibTaskEventQuery {
+	if !localUsable {
+		return nibTaskEventQuery{}
+	}
+	normalized, clipped := normalizeTaskEventHistory(scope.TaskID, localEvents, scope, activeFenceFromSnapshot(snapshot, scope.Generation))
+	return windowTaskEvents(latestGeneration, normalized, scope.Generation, tailLines, clipped)
+}
+
+func nibTaskQueryFromEnvelope(
+	resp *task.ListTaskEventsResp,
+	scope nibTaskHistoryScope,
+	snapshot *task.GetTaskResp,
+	localUsable bool,
+	latestGeneration uint64,
+	localEvents []task.TaskEvent,
+	tailLines int,
+) nibTaskEventQuery {
+	if resp == nil {
+		return localTaskEventQuery(scope, snapshot, latestGeneration, localEvents, localUsable, tailLines)
+	}
+	if returnedTaskID := strings.TrimSpace(resp.TaskID); returnedTaskID != "" && returnedTaskID != scope.TaskID {
+		return localTaskEventQuery(scope, snapshot, latestGeneration, localEvents, localUsable, tailLines)
+	}
+	if scope.Generation > 0 && resp.Generation > 0 && scope.Generation != resp.Generation {
+		if localUsable {
+			return localTaskEventQuery(scope, snapshot, latestGeneration, localEvents, true, tailLines)
+		}
+		return nibTaskEventQuery{Found: true, Generation: resp.Generation, Truncated: resp.Truncated}
+	}
+	events := resp.Events
+	if localUsable && len(localEvents) > 0 && (resp.Generation == 0 || latestGeneration == resp.Generation) {
+		merged := make([]task.TaskEvent, 0, len(resp.Events)+len(localEvents))
+		merged = append(merged, resp.Events...)
+		merged = append(merged, localEvents...)
+		events = merged
+	}
+	normalized, clipped := normalizeTaskEventHistory(scope.TaskID, events, scope, activeFenceFromSnapshot(snapshot, scope.Generation))
+	generation := responseTaskGeneration(resp, snapshot, scope)
+	return windowTaskEvents(generation, normalized, scope.Generation, tailLines, resp.Truncated || clipped)
+}
+
+func responseTaskGeneration(resp *task.ListTaskEventsResp, snapshot *task.GetTaskResp, scope nibTaskHistoryScope) uint64 {
+	if resp != nil && resp.Generation > 0 {
+		return resp.Generation
+	}
+	if snapshot != nil && snapshot.Found && snapshot.Generation > 0 {
+		return snapshot.Generation
+	}
+	return scope.Generation
+}
+
+func activeFenceFromSnapshot(snapshot *task.GetTaskResp, requestedGeneration uint64) nibTaskActiveFence {
+	if snapshot == nil || !snapshot.Found {
+		return nibTaskActiveFence{}
+	}
+	if requestedGeneration > 0 && snapshot.Generation > 0 && snapshot.Generation != requestedGeneration {
+		return nibTaskActiveFence{}
+	}
+	return nibTaskActiveFence{Attempt: snapshot.Attempt, LeaseID: strings.TrimSpace(snapshot.LeaseID)}
+}
+
+func (s *Server) nibTaskSnapshot(ctx context.Context, taskID string, generation uint64) (*task.GetTaskResp, error) {
+	if !s.nibProxy().hasClient() {
+		return nil, nil
+	}
+	resp, apiErr := s.nibProxy().getTask(ctx, taskID, generation)
+	if apiErr != nil {
+		if apiErr.Status == http.StatusNotFound {
+			return nil, nil
+		}
+		return nil, wrapNibProxyError(apiErr)
+	}
+	if resp == nil || !resp.Found {
+		return nil, nil
+	}
+	return resp, nil
+}
+
+func (s *Server) nibTaskFenceSnapshot(ctx context.Context, taskID string, generation uint64) *task.GetTaskResp {
+	snapshot, err := s.nibTaskSnapshot(ctx, taskID, generation)
+	if err != nil {
+		return nil
+	}
+	return snapshot
 }
 
 func nibTaskQueryFromResponse(
@@ -396,73 +504,120 @@ func nibTaskQueryFromResponse(
 	latestGeneration uint64,
 	localEvents []task.TaskEvent,
 ) nibTaskEventQuery {
-	if returnedTaskID := strings.TrimSpace(resp.TaskID); returnedTaskID != "" && returnedTaskID != taskID {
-		return nibTaskEventQuery{}
-	}
-	if generation > 0 && resp.Generation > 0 && generation != resp.Generation {
-		return nibTaskEventQuery{Found: true, Generation: resp.Generation, Truncated: resp.Truncated}
-	}
-	var events []task.TaskEvent
-	truncated := resp.Truncated
-	if localUsable && len(localEvents) > 0 && (resp.Generation == 0 || latestGeneration == resp.Generation) {
-		var clipped bool
-		events, clipped = mergeTaskEventHistories(taskID, resp.Events, localEvents)
-		truncated = truncated || clipped
-	} else {
-		var clipped bool
-		events, clipped = fenceTaskEventHistory(taskID, resp.Events)
-		truncated = truncated || clipped
-	}
-	return windowTaskEvents(resp.Generation, events, generation, tailLines, truncated)
+	scope := nibTaskHistoryScope{TaskID: strings.TrimSpace(taskID), Generation: generation}
+	return nibTaskQueryFromEnvelope(resp, scope, nil, localUsable, latestGeneration, localEvents, tailLines)
 }
 
-func mergeTaskEventHistories(taskID string, remote, local []task.TaskEvent) ([]task.TaskEvent, bool) {
-	all := make([]task.TaskEvent, 0, len(remote)+len(local))
-	all = append(all, remote...)
-	all = append(all, local...)
-	return fenceTaskEventHistory(taskID, all)
+func normalizeTaskEventHistory(taskID string, events []task.TaskEvent, scope nibTaskHistoryScope, fence nibTaskActiveFence) ([]task.TaskEvent, bool) {
+	scope.TaskID = strings.TrimSpace(taskID)
+	eligible := filterScopedTaskEvents(events, scope, fence)
+	if len(eligible) == 0 {
+		return nil, false
+	}
+	eligible = resolveTaskEventAttempt(eligible, fence.Attempt)
+	sort.SliceStable(eligible, func(i, j int) bool {
+		return sortableTaskEventTime(eligible[i]).Before(sortableTaskEventTime(eligible[j]))
+	})
+	eligible = resolveTaskEventLease(eligible, fence.LeaseID)
+	eligible = dedupeTaskEvents(eligible)
+	clipped := len(eligible) > nibTaskEventMaxPerTask
+	if clipped {
+		eligible = eligible[len(eligible)-nibTaskEventMaxPerTask:]
+	}
+	return eligible, clipped
 }
 
-func fenceTaskEventHistory(taskID string, events []task.TaskEvent) ([]task.TaskEvent, bool) {
-	taskID = strings.TrimSpace(taskID)
-	filtered := make([]task.TaskEvent, 0, len(events))
-	originalIDs := make(map[string]struct{}, len(events))
+func filterScopedTaskEvents(events []task.TaskEvent, scope nibTaskHistoryScope, fence nibTaskActiveFence) []task.TaskEvent {
+	eligible := make([]task.TaskEvent, 0, len(events))
 	for _, event := range events {
 		event.TaskID = strings.TrimSpace(event.TaskID)
 		if event.TaskID == "" {
-			event.TaskID = taskID
+			event.TaskID = scope.TaskID
 		}
-		if event.TaskID != taskID {
+		if !taskEventMatchesScope(event, scope, fence) {
 			continue
 		}
-		if id := strings.TrimSpace(event.EventID); id != "" {
-			originalIDs[id] = struct{}{}
-		}
-		filtered = append(filtered, event)
+		eligible = append(eligible, event)
 	}
-	sort.SliceStable(filtered, func(i, j int) bool {
-		return sortableTaskEventTime(filtered[i]).Before(sortableTaskEventTime(filtered[j]))
-	})
-	clipped := len(filtered) > nibTaskEventMaxPerTask
-	buffer := task.NewTaskEventBuffer(1, nibTaskEventMaxPerTask)
-	for _, event := range filtered {
-		_, _ = buffer.Append(event, time.Unix(0, 0).UTC())
+	return eligible
+}
+
+func taskEventMatchesScope(event task.TaskEvent, scope nibTaskHistoryScope, fence nibTaskActiveFence) bool {
+	if scope.TaskID != "" && event.TaskID != scope.TaskID {
+		return false
 	}
-	_, fenced, _ := buffer.List(taskID, 0, 0)
-	deduped := make([]task.TaskEvent, 0, len(fenced))
-	seen := make(map[string]struct{}, len(fenced))
-	for _, event := range fenced {
-		if _, preserved := originalIDs[event.EventID]; !preserved {
-			event.EventID = ""
+	if scope.RunID != "" && event.RunID != "" && event.RunID != scope.RunID {
+		return false
+	}
+	if event.NodeAddr != "" && (scope.CanonicalAddr != "" || scope.OriginalAddr != "") &&
+		event.NodeAddr != scope.CanonicalAddr && event.NodeAddr != scope.OriginalAddr {
+		return false
+	}
+	if scope.Generation > 0 && event.Generation != 0 && event.Generation != scope.Generation {
+		return false
+	}
+	if scope.Epoch > 0 && event.Epoch != scope.Epoch {
+		return false
+	}
+	if fence.Attempt > 0 && event.Attempt != fence.Attempt {
+		return false
+	}
+	if leaseID := strings.TrimSpace(fence.LeaseID); leaseID != "" && strings.TrimSpace(event.LeaseID) != leaseID {
+		return false
+	}
+	return true
+}
+
+func resolveTaskEventAttempt(events []task.TaskEvent, activeAttempt uint64) []task.TaskEvent {
+	if activeAttempt == 0 {
+		activeAttempt = maxTaskEventAttempt(events)
+	}
+	if activeAttempt == 0 {
+		return events
+	}
+	filtered := make([]task.TaskEvent, 0, len(events))
+	for _, event := range events {
+		if event.Attempt == activeAttempt {
+			filtered = append(filtered, event)
 		}
+	}
+	return filtered
+}
+
+func resolveTaskEventLease(events []task.TaskEvent, activeLease string) []task.TaskEvent {
+	leaseID := strings.TrimSpace(activeLease)
+	if leaseID == "" {
+		for _, event := range events {
+			if candidate := strings.TrimSpace(event.LeaseID); candidate != "" {
+				leaseID = candidate
+				break
+			}
+		}
+	}
+	if leaseID == "" {
+		return events
+	}
+	filtered := make([]task.TaskEvent, 0, len(events))
+	for _, event := range events {
+		if strings.TrimSpace(event.LeaseID) == leaseID {
+			filtered = append(filtered, event)
+		}
+	}
+	return filtered
+}
+
+func dedupeTaskEvents(events []task.TaskEvent) []task.TaskEvent {
+	seen := make(map[string]struct{}, len(events))
+	out := make([]task.TaskEvent, 0, len(events))
+	for _, event := range events {
 		key := taskEventDedupeKey(event)
 		if _, duplicate := seen[key]; duplicate {
 			continue
 		}
 		seen[key] = struct{}{}
-		deduped = append(deduped, event)
+		out = append(out, event)
 	}
-	return deduped, clipped
+	return out
 }
 
 func sortableTaskEventTime(event task.TaskEvent) time.Time {
@@ -498,23 +653,6 @@ func trimTaskEventTail(events []task.TaskEvent, tailLines int) ([]task.TaskEvent
 	return append([]task.TaskEvent(nil), events[len(events)-tailLines:]...), true
 }
 
-func (s *Server) nibTaskExists(ctx context.Context, taskID string, generation uint64) (bool, uint64, error) {
-	if !s.nibProxy().hasClient() {
-		return false, 0, nil
-	}
-	resp, apiErr := s.nibProxy().getTask(ctx, taskID, generation)
-	if apiErr != nil {
-		if apiErr.Status == http.StatusNotFound {
-			return false, 0, nil
-		}
-		return false, 0, wrapNibProxyError(apiErr)
-	}
-	if resp == nil || !resp.Found {
-		return false, 0, nil
-	}
-	return true, resp.Generation, nil
-}
-
 func nibTaskEventNotFound(err error) bool {
 	var apiErr *nibclient.APIError
 	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
@@ -530,11 +668,19 @@ func (s *Server) projectNibNodeLogs(
 	if s == nil || sum == nil || strings.TrimSpace(sum.TaskID) == "" || !s.nibProxy().hasClient() {
 		return nibNodeLogPage{}, false, nil
 	}
-	query, err := s.queryNibTaskEvents(ctx, sum.TaskID, sum.Generation, 0)
+	scope := nibTaskHistoryScope{
+		TaskID:        sum.TaskID,
+		RunID:         runID,
+		CanonicalAddr: canonical,
+		OriginalAddr:  originalAddr,
+		Generation:    sum.Generation,
+		Epoch:         epoch,
+	}
+	query, err := s.queryNibTaskHistory(ctx, scope, 0)
 	if err != nil || !query.Found {
 		return nibNodeLogPage{}, err != nil, err
 	}
-	events := filterTaskEventsForNode(query.Events, runID, canonical, originalAddr, sum.Generation, epoch)
+	events := query.Events
 	hasEpoch := epoch == 0 || len(events) > 0
 	events, filtered := trimTaskEventTail(events, tailLines)
 	page := nibNodeLogPage{
@@ -569,30 +715,6 @@ func (s *Server) serveNibNodeLogs(
 	}
 	writeNodeLogs(w, encodeNodeLogLines(page.Lines), page.Truncated)
 	return true, nil
-}
-
-func filterTaskEventsForNode(
-	events []task.TaskEvent,
-	runID, canonical, originalAddr string,
-	generation, epoch uint64,
-) []task.TaskEvent {
-	out := make([]task.TaskEvent, 0, len(events))
-	for _, event := range events {
-		if event.RunID != "" && runID != "" && event.RunID != runID {
-			continue
-		}
-		if event.NodeAddr != "" && event.NodeAddr != canonical && event.NodeAddr != originalAddr {
-			continue
-		}
-		if generation > 0 && event.Generation != 0 && event.Generation != generation {
-			continue
-		}
-		if epoch > 0 && event.Epoch != epoch {
-			continue
-		}
-		out = append(out, event)
-	}
-	return out
 }
 
 func newestTaskEventEpoch(events []task.TaskEvent, fallback uint64) uint64 {
@@ -635,11 +757,18 @@ func (s *Server) applyNibTaskRuntime(ctx context.Context, runID, canonical strin
 	if s == nil || sum == nil || detail == nil || strings.TrimSpace(sum.TaskID) == "" || !s.nibProxy().hasClient() {
 		return
 	}
-	query, err := s.queryNibTaskEvents(ctx, sum.TaskID, sum.Generation, 0)
+	scope := nibTaskHistoryScope{
+		TaskID:        sum.TaskID,
+		RunID:         runID,
+		CanonicalAddr: canonical,
+		OriginalAddr:  sum.Address,
+		Generation:    sum.Generation,
+	}
+	query, err := s.queryNibTaskHistory(ctx, scope, 0)
 	if err != nil || !query.Found {
 		return
 	}
-	events := filterTaskEventsForNode(query.Events, runID, canonical, sum.Address, sum.Generation, 0)
+	events := query.Events
 	digest := runtimeDigestFromTaskEvents(events)
 	if digest == nil {
 		return

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
@@ -27,22 +28,24 @@ import (
 )
 
 type nibTaskTestClient struct {
-	mu           sync.Mutex
-	tasks        map[string]*task.GetTaskResp
-	events       map[string][]task.TaskEvent
-	taskErrors   map[string]error
-	eventErrors  map[string]error
-	getTaskCalls map[string]int
-	watch        func(context.Context) (nibclient.TaskEventStream, error)
+	mu            sync.Mutex
+	tasks         map[string]*task.GetTaskResp
+	events        map[string][]task.TaskEvent
+	eventResponse map[string]*task.ListTaskEventsResp
+	taskErrors    map[string]error
+	eventErrors   map[string]error
+	getTaskCalls  map[string]int
+	watch         func(context.Context) (nibclient.TaskEventStream, error)
 }
 
 func newNibTaskTestClient() *nibTaskTestClient {
 	return &nibTaskTestClient{
-		tasks:        make(map[string]*task.GetTaskResp),
-		events:       make(map[string][]task.TaskEvent),
-		taskErrors:   make(map[string]error),
-		eventErrors:  make(map[string]error),
-		getTaskCalls: make(map[string]int),
+		tasks:         make(map[string]*task.GetTaskResp),
+		events:        make(map[string][]task.TaskEvent),
+		eventResponse: make(map[string]*task.ListTaskEventsResp),
+		taskErrors:    make(map[string]error),
+		eventErrors:   make(map[string]error),
+		getTaskCalls:  make(map[string]int),
 	}
 }
 
@@ -92,6 +95,11 @@ func (c *nibTaskTestClient) ListTaskEvents(_ context.Context, taskID string, gen
 	defer c.mu.Unlock()
 	if err := c.eventErrors[taskID]; err != nil {
 		return nil, err
+	}
+	if resp := c.eventResponse[taskID]; resp != nil {
+		cp := *resp
+		cp.Events = append([]task.TaskEvent(nil), resp.Events...)
+		return &cp, nil
 	}
 	events := append([]task.TaskEvent(nil), c.events[taskID]...)
 	gen := taskGenerationForEvents(events)
@@ -147,6 +155,18 @@ func (c *nibTaskTestClient) setEvents(taskID string, events ...task.TaskEvent) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.events[taskID] = append([]task.TaskEvent(nil), events...)
+}
+
+func (c *nibTaskTestClient) setEventResponse(taskID string, resp *task.ListTaskEventsResp) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if resp == nil {
+		delete(c.eventResponse, taskID)
+		return
+	}
+	cp := *resp
+	cp.Events = append([]task.TaskEvent(nil), resp.Events...)
+	c.eventResponse[taskID] = &cp
 }
 
 type nibTaskTestStream struct {
@@ -858,6 +878,225 @@ func TestNibTaskQueryRejectsMismatchedResponseTaskID(t *testing.T) {
 	query := nibTaskQueryFromResponse(resp, "task-a", 2, 0, false, 0, nil)
 	assert.False(t, query.Found, "a response for another task must not be treated as requested task history")
 	assert.Empty(t, query.Events)
+}
+
+func TestNibTaskHistoryProjection(t *testing.T) {
+	base := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	const (
+		taskID   = "task-a"
+		runID    = "run-a"
+		nodeAddr = "worker.a"
+	)
+	usagePayload := `{"kind":"assistant_usage","session_role":"worker","session_id":"sess-1","round":1,"usage":{"input_tokens":7,"output_tokens":2}}`
+	current := nibTaskEventFixture("current", taskID, 2, 2, "lease-2", runID, nodeAddr, 1,
+		"harness.assistant_message", `{"kind":"assistant_message","text":"current"}`, base.Add(time.Second))
+	usageReplay := nibTaskEventFixture("usage-replay", taskID, 2, 2, "lease-2", runID, nodeAddr, 1,
+		"harness.assistant_usage", usagePayload, base.Add(5*time.Second))
+	baseline := []task.TaskEvent{current, usageReplay}
+	sum := &run.NodeRunSummary{
+		Address: nodeAddr, CanonicalAddress: nodeAddr, Kind: "worker", Status: node.StatusRunning,
+		CurrentEpoch: 1, TaskID: taskID, Generation: 2,
+	}
+	newServer := func(t *testing.T, events []task.TaskEvent, respTaskID string, generation uint64, truncated bool, local ...task.TaskEvent) *Server {
+		t.Helper()
+		client := newNibTaskTestClient()
+		client.setTask(taskID, &task.GetTaskResp{
+			Found: true, Generation: 2, Attempt: 2, LeaseID: "lease-2", Status: model.TaskStatusRunning,
+		})
+		client.setEventResponse(taskID, &task.ListTaskEventsResp{
+			TaskID: respTaskID, Generation: generation, Events: events, Truncated: truncated,
+		})
+		srv := newNibTaskTestServer(t, client, nil, nil)
+		for _, event := range local {
+			require.NoError(t, srv.handleNibTaskEvent(context.Background(), event))
+		}
+		return srv
+	}
+	project := func(t *testing.T, srv *Server, tailLines int) (nibNodeLogPage, bool) {
+		t.Helper()
+		page, found, err := srv.projectNibNodeLogs(context.Background(), runID, nodeAddr, nodeAddr, sum, 0, tailLines)
+		require.NoError(t, err)
+		return page, found
+	}
+	assertBaseline := func(t *testing.T, srv *Server) {
+		t.Helper()
+		page, found := project(t, srv, 0)
+		require.True(t, found)
+		assert.Equal(t, []string{"current", "usage-replay"}, nibLogEventIDs(t, page.Lines))
+		assert.False(t, page.Truncated)
+		detail := &NodeDetailResponse{}
+		srv.applyNibTaskRuntime(context.Background(), runID, nodeAddr, sum, detail)
+		requireNibWorkerInputTokens(t, detail, 7)
+	}
+
+	t.Run("baseline_active_history", func(t *testing.T) {
+		assertBaseline(t, newServer(t, append([]task.TaskEvent(nil), baseline...), taskID, 2, false))
+	})
+
+	t.Run("scope_and_active_fence", func(t *testing.T) {
+		wrongRun := usageReplay
+		wrongRun.RunID = "run-b"
+		wrongRun.CreatedAt = base
+		cases := []struct {
+			name  string
+			extra task.TaskEvent
+		}{
+			{
+				name: "wrong_lease_older_than_active_history",
+				extra: nibTaskEventFixture("early-wrong-lease", taskID, 2, 2, "lease-other", runID, nodeAddr, 1,
+					"harness.assistant_usage",
+					`{"kind":"assistant_usage","session_role":"worker","session_id":"sess-1","round":1,"usage":{"input_tokens":73}}`,
+					base),
+			},
+			{
+				name: "wrong_generation_does_not_evict_current",
+				extra: nibTaskEventFixture("wrong-generation", taskID, 3, 3, "lease-3", runID, nodeAddr, 1,
+					"harness.assistant_usage",
+					`{"kind":"assistant_usage","session_role":"worker","session_id":"sess-1","round":1,"usage":{"input_tokens":80}}`,
+					base.Add(8*time.Second)),
+			},
+			{
+				name: "wrong_node_does_not_evict_current",
+				extra: nibTaskEventFixture("wrong-node", taskID, 2, 3, "lease-3", runID, "worker.b", 1,
+					"harness.assistant_usage",
+					`{"kind":"assistant_usage","session_role":"worker","session_id":"sess-1","round":1,"usage":{"input_tokens":65}}`,
+					base.Add(2*time.Second)),
+			},
+			{name: "wrong_run_cannot_consume_valid_event_id", extra: wrongRun},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				events := append(append([]task.TaskEvent(nil), baseline...), tc.extra)
+				assertBaseline(t, newServer(t, events, taskID, 2, false))
+			})
+		}
+	})
+
+	t.Run("rerun_duplicates_and_cross_task_are_isolated", func(t *testing.T) {
+		crossTask := nibTaskEventFixture("cross-task-secret", "task-b", 2, 2, "lease-2", runID, nodeAddr, 1,
+			"harness.assistant_message", `{"kind":"assistant_message","text":"cross-task-secret"}`, base.Add(2*time.Second))
+		events := []task.TaskEvent{current, crossTask, usageReplay, usageReplay}
+		assertBaseline(t, newServer(t, events, taskID, 2, false))
+	})
+
+	t.Run("active_attempt_has_not_emitted_yet", func(t *testing.T) {
+		stale := nibTaskEventFixture("stale-usage", taskID, 2, 1, "lease-1", runID, nodeAddr, 1,
+			"harness.assistant_usage",
+			`{"kind":"assistant_usage","session_role":"worker","session_id":"sess-1","round":1,"usage":{"input_tokens":99}}`,
+			base.Add(6*time.Second))
+		srv := newServer(t, []task.TaskEvent{stale}, taskID, 2, false)
+		page, found := project(t, srv, 0)
+		require.True(t, found)
+		assert.Empty(t, page.Lines)
+		detail := &NodeDetailResponse{}
+		srv.applyNibTaskRuntime(context.Background(), runID, nodeAddr, sum, detail)
+		requireNoNibWorkerUsage(t, detail)
+	})
+
+	t.Run("invalid_remote_envelope_preserves_local_history", func(t *testing.T) {
+		foreign := nibTaskEventFixture("cross-task-sentinel", "task-b", 2, 9, "lease-2", runID, nodeAddr, 1,
+			"harness.assistant_usage",
+			`{"kind":"assistant_usage","session_role":"worker","session_id":"sess-1","round":1,"usage":{"input_tokens":123}}`,
+			base.Add(2*time.Second))
+		srv := newServer(t, []task.TaskEvent{foreign}, "task-b", 2, false, current, usageReplay)
+		assertBaseline(t, srv)
+		page, _ := project(t, srv, 0)
+		assert.NotContains(t, strings.Join(page.Lines, "\n"), "cross-task-sentinel")
+	})
+
+	t.Run("invalid_remote_envelope_without_local_history", func(t *testing.T) {
+		foreign := nibTaskEventFixture("cross-task-sentinel", "task-b", 2, 9, "lease-2", runID, nodeAddr, 1,
+			"harness.assistant_usage",
+			`{"kind":"assistant_usage","session_role":"worker","session_id":"sess-1","round":1,"usage":{"input_tokens":123}}`,
+			base.Add(2*time.Second))
+		srv := newServer(t, []task.TaskEvent{foreign}, "task-b", 2, false)
+		page, found := project(t, srv, 0)
+		assert.False(t, found)
+		assert.Empty(t, page.Lines)
+		detail := &NodeDetailResponse{}
+		srv.applyNibTaskRuntime(context.Background(), runID, nodeAddr, sum, detail)
+		requireNoNibWorkerUsage(t, detail)
+	})
+
+	t.Run("overlap_is_not_clipping", func(t *testing.T) {
+		events := make([]task.TaskEvent, 0, 1025)
+		for index := 0; index < 1025; index++ {
+			id := fmt.Sprintf("shared-%04d", index)
+			events = append(events, nibTaskEventFixture(id, taskID, 2, 2, "lease-2", runID, nodeAddr, 1,
+				"harness.assistant_message", fmt.Sprintf(`{"kind":"assistant_message","text":%q}`, id), base.Add(time.Duration(index)*time.Second)))
+		}
+		srv := newServer(t, events, taskID, 2, false, events...)
+		page, found := project(t, srv, 0)
+		require.True(t, found)
+		require.Len(t, page.Lines, 1025)
+		assert.False(t, page.Truncated)
+		ids := nibLogEventIDs(t, page.Lines)
+		assert.Equal(t, "shared-0000", ids[0])
+		assert.Equal(t, "shared-1024", ids[len(ids)-1])
+	})
+
+	t.Run("evicted_id_cannot_reenter_tail", func(t *testing.T) {
+		remote := make([]task.TaskEvent, 0, nibTaskEventMaxPerTask)
+		for index := 0; index < nibTaskEventMaxPerTask; index++ {
+			id := fmt.Sprintf("cap-%04d", index)
+			remote = append(remote, nibTaskEventFixture(id, taskID, 2, 2, "lease-2", runID, nodeAddr, 1,
+				"harness.assistant_message", fmt.Sprintf(`{"kind":"assistant_message","text":%q}`, id), base.Add(time.Duration(index)*time.Second)))
+		}
+		newLocal := nibTaskEventFixture("new-local", taskID, 2, 2, "lease-2", runID, nodeAddr, 1,
+			"harness.assistant_message", `{"kind":"assistant_message","text":"new-local"}`, base.Add(time.Duration(nibTaskEventMaxPerTask)*time.Second))
+		replay := nibTaskEventFixture("cap-0000", taskID, 2, 2, "lease-2", runID, nodeAddr, 1,
+			"harness.assistant_message", `{"kind":"assistant_message","text":"cap-0000"}`, base.Add(time.Duration(nibTaskEventMaxPerTask+1)*time.Second))
+		srv := newServer(t, remote, taskID, 2, false, newLocal, replay)
+		page, found := project(t, srv, 0)
+		require.True(t, found)
+		require.True(t, page.Truncated)
+		require.Len(t, page.Lines, nibTaskEventMaxPerTask)
+		ids := nibLogEventIDs(t, page.Lines)
+		assert.Equal(t, "cap-0001", ids[0])
+		assert.Equal(t, "new-local", ids[len(ids)-1])
+		assert.NotContains(t, ids, "cap-0000")
+	})
+
+	t.Run("upstream_truncation_and_explicit_tail", func(t *testing.T) {
+		srv := newServer(t, append([]task.TaskEvent(nil), baseline...), taskID, 2, true)
+		page, found := project(t, srv, 0)
+		require.True(t, found)
+		assert.True(t, page.Truncated)
+		assert.Equal(t, []string{"current", "usage-replay"}, nibLogEventIDs(t, page.Lines))
+
+		srv = newServer(t, append([]task.TaskEvent(nil), baseline...), taskID, 2, false)
+		page, found = project(t, srv, 1)
+		require.True(t, found)
+		assert.True(t, page.Truncated)
+		assert.Equal(t, []string{"usage-replay"}, nibLogEventIDs(t, page.Lines))
+	})
+}
+
+func nibLogEventIDs(t *testing.T, lines []string) []string {
+	t.Helper()
+	ids := make([]string, 0, len(lines))
+	for _, line := range lines {
+		var event daemon.LogEvent
+		require.NoError(t, json.Unmarshal([]byte(line), &event))
+		ids = append(ids, event.EventID)
+	}
+	return ids
+}
+
+func requireNibWorkerInputTokens(t *testing.T, detail *NodeDetailResponse, want int64) {
+	t.Helper()
+	require.NotNil(t, detail.WorkerSession)
+	require.NotNil(t, detail.WorkerSession.Runtime)
+	require.NotNil(t, detail.WorkerSession.Runtime.Usage)
+	assert.Equal(t, want, detail.WorkerSession.Runtime.Usage.InputTokens)
+}
+
+func requireNoNibWorkerUsage(t *testing.T, detail *NodeDetailResponse) {
+	t.Helper()
+	if detail.WorkerSession == nil || detail.WorkerSession.Runtime == nil || detail.WorkerSession.Runtime.Usage == nil {
+		return
+	}
+	t.Fatalf("unexpected worker runtime usage: %+v", detail.WorkerSession.Runtime.Usage)
 }
 
 var _ NibClient = (*nibTaskTestClient)(nil)

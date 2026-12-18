@@ -63,3 +63,18 @@
 | `nib/client/**`, `nib/server/**` | this slice | yes |
 | `internal/server/**` | this slice | yes |
 | `internal/cli/server_cmd.go` | this slice (wiring only) | yes |
+
+## Old-Path Parity Table — QC-001..QC-004 History Projection Rework
+
+`rg`/`gopls symbols` blast-radius review covered every caller of the replaced helper
+chain: `queryNibTaskEvents` -> `nibTaskQueryFromResponse` -> `mergeTaskEventHistories` /
+`fenceTaskEventHistory` -> `projectNibNodeLogs` / `applyNibTaskRuntime`.
+
+| Old flag / caller / field | Old behavior | New destination |
+| --- | --- | --- |
+| `Server.queryNibTaskEvents` (`internal/server/nib_task_events.go`) | Read remote history without durable task fence or node/run/epoch scope; `projectNibNodeLogs` and `applyNibTaskRuntime` filtered after retention | Delegates to shared `Server.queryNibTaskHistory` with `nibTaskHistoryScope`; durable `GetTask` supplies generation/attempt/lease when known; old signature retained as a wrapper for compatibility tests |
+| `Server.projectNibNodeLogs` -> `filterTaskEventsForNode` | Node/generation/epoch filter ran after remote-only retention/dedup | Builds `nibTaskHistoryScope{TaskID, RunID, CanonicalAddr, OriginalAddr, Generation, Epoch}` and consumes normalized `query.Events` directly |
+| `Server.applyNibTaskRuntime` -> `filterTaskEventsForNode` | Separate runtime filter path could diverge from logs | Uses the same `queryNibTaskHistory` scope path with epoch `0`, preserving legacy cross-epoch runtime projection |
+| `nibTaskQueryFromResponse` | Rejected foreign `TaskID` envelope by dropping valid local history; merged/fenced without scope or active-fence validation; post-retention dedupe | Routes through `nibTaskQueryFromEnvelope`, independently validates the envelope, keeps eligible local history on an invalid envelope, and normalizes before retention; keeps the existing signature via a compatibility wrapper |
+| `mergeTaskEventHistories` / `fenceTaskEventHistory` | Used `TaskEventBuffer` before scope/fence validation and dedupe, causing false clipping and replay admission | Route through `normalizeTaskEventHistory` (task/run/node/generation/epoch + active fence, inferred fence fallback, full-input dedupe, then 2,048-event retention); wrappers retain existing signatures |
+| `task.GetTaskResp.{Generation,Attempt,LeaseID}` | Not consulted by the remote event reader projection path | `activeFenceFromSnapshot` enforces the durable generation/attempt/lease when known; otherwise the fence is inferred only from eligible events |
