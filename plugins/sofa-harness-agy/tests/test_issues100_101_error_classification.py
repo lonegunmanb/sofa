@@ -1,0 +1,119 @@
+"""Regression tests for Issues #100 and #101 error classification."""
+
+from __future__ import annotations
+
+import pytest
+from sofa.harness.v1 import harness_pb2
+
+from sofa_harness_agy.backend import classify_exception, is_output_truncated_message
+
+
+class _StatusError(RuntimeError):
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "max_output_tokens limit reached",
+        "response truncated: max_output_tokens exceeded",
+        "output token limit reached",
+        "output tokens limit exceeded",
+        "stop_reason: max_tokens",
+        "finish_reason: length",
+        "reason: max_tokens",
+        '{"finish_reason":"length"}',
+        '{"stop_reason": "max_tokens"}',
+        "finish_reason_max_tokens",
+        "stop_reason_max_tokens",
+        "MAX_OUTPUT_TOKENS TRUNCATED",
+    ],
+)
+def test_issue100_output_truncation_is_internal_zero(message: str) -> None:
+    detail = classify_exception(RuntimeError(message))
+    assert detail.category == harness_pb2.ERROR_CATEGORY_INTERNAL
+    assert detail.http_status_code == 0
+    assert message in detail.message
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "unsupported parameter max_output_tokens",
+        "invalid value for max_output_tokens",
+        "max_output_tokens must be between 1 and 4096",
+        "unknown parameter max_output_tokens",
+        "unrecognized field max_output_tokens",
+    ],
+)
+def test_issue100_parameter_validation_is_not_truncation(message: str) -> None:
+    assert not is_output_truncated_message(message.lower())
+    detail = classify_exception(_StatusError(400, message))
+    assert detail.category != harness_pb2.ERROR_CATEGORY_CONTEXT_LIMIT
+    assert not (
+        detail.category == harness_pb2.ERROR_CATEGORY_INTERNAL
+        and detail.http_status_code == 0
+    )
+    assert detail.http_status_code == 400
+    assert detail.message == message
+
+
+def test_issue100_config_validation_without_status_is_not_truncation() -> None:
+    for message in (
+        "unsupported parameter max_output_tokens",
+        "invalid value for max_output_tokens",
+        "max_output_tokens must be between 1 and 4096",
+        "unknown parameter max_output_tokens",
+        "unrecognized field max_output_tokens",
+    ):
+        assert not is_output_truncated_message(message.lower())
+        detail = classify_exception(RuntimeError(message))
+        assert not (
+            detail.category == harness_pb2.ERROR_CATEGORY_INTERNAL
+            and detail.http_status_code == 0
+        ), message
+        assert detail.http_status_code == 400, message
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "context window token limit exceeded",
+        "context length exceeded",
+        "maximum context window exceeded",
+    ],
+)
+def test_issue100_context_limit_uses_context_limit_category(message: str) -> None:
+    detail = classify_exception(RuntimeError(message))
+    assert detail.category == harness_pb2.ERROR_CATEGORY_CONTEXT_LIMIT
+    assert detail.http_status_code in (0, 400)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "stream disconnected before completion: Upstream request failed",
+        "Upstream request failed",
+        "connection closed",
+        "broken pipe",
+        "bad gateway",
+        "service unavailable",
+    ],
+)
+def test_issue101_mid_stream_disconnect_is_transient_503(message: str) -> None:
+    detail = classify_exception(RuntimeError(message))
+    assert detail.category == harness_pb2.ERROR_CATEGORY_TRANSIENT
+    assert detail.http_status_code == 503
+
+
+def test_issue101_permanent_4xx_is_not_transient() -> None:
+    detail = classify_exception(
+        _StatusError(
+            400,
+            "invalid value: stream disconnected before completion: Upstream request failed",
+        )
+    )
+    assert detail.category == harness_pb2.ERROR_CATEGORY_INTERNAL
+    assert detail.http_status_code == 400

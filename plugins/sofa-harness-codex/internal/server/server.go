@@ -1450,14 +1450,112 @@ func (s *session) finishTurn(turnID string, completed appserver.TurnCompleted) *
 	result.FinalContent = s.finalText.String()
 	result.AssistantMessageId = s.msgID
 	s.eventsMu.Unlock()
-	if completed.Turn.Error != nil && strings.TrimSpace(completed.Turn.Error.Message) != "" {
-		result.Error = classifyMessage(completed.Turn.Error.Message, 0)
-		return result
+	if completed.Turn.Error != nil {
+		if detail := turnErrorDetail(completed.Turn.Error); detail != nil {
+			result.Error = detail
+			return result
+		}
 	}
 	if completed.Turn.Status == "failed" {
 		result.Error = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "codex turn failed without an error message")
 	}
 	return result
+}
+
+// turnErrorDetail classifies a turn error, consulting AdditionalDetail and
+// CodexErrorInfo when Message is empty or lacks the truncation detail.
+func turnErrorDetail(turnErr *appserver.TurnError) *harnessv1.ErrorDetail {
+	message := strings.TrimSpace(turnErr.Message)
+	extra := strings.TrimSpace(turnErrorExtra(turnErr))
+	if message == "" {
+		if extra == "" {
+			return nil
+		}
+		if turnErrorExtraIndicatesTruncation(turnErr) || isOutputTruncatedMessage(strings.ToLower(extra)) {
+			return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 0, "%s", truncate(extra, 2000))
+		}
+		return classifyMessage(extra, 0)
+	}
+	if isOutputTruncatedMessage(strings.ToLower(message)) {
+		return classifyMessage(message, 0)
+	}
+	if turnErrorExtraIndicatesTruncation(turnErr) || isOutputTruncatedMessage(strings.ToLower(extra)) {
+		combined := message
+		if extra != "" {
+			combined = message + " | " + extra
+		}
+		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 0, "%s", truncate(combined, 2000))
+	}
+	return classifyMessage(message, 0)
+}
+
+func turnErrorExtra(turnErr *appserver.TurnError) string {
+	parts := make([]string, 0, 2)
+	if detail := strings.TrimSpace(turnErr.AdditionalDetail); detail != "" {
+		parts = append(parts, detail)
+	}
+	if info := codexErrorInfoText(turnErr.CodexErrorInfo); info != "" {
+		parts = append(parts, info)
+	}
+	return strings.Join(parts, " | ")
+}
+
+func codexErrorInfoText(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return camelCaseToSnakeCase(strings.TrimSpace(text))
+	}
+	return camelCaseToSnakeCase(trimmed)
+}
+
+func turnErrorExtraIndicatesTruncation(turnErr *appserver.TurnError) bool {
+	for _, field := range []string{turnErr.AdditionalDetail, codexErrorInfoText(turnErr.CodexErrorInfo)} {
+		lower := strings.ToLower(field)
+		if lower == "" {
+			continue
+		}
+		excluded := false
+		for _, phrase := range []string{
+			"unsupported", "invalid value", "must be", "unknown parameter", "unrecognized",
+		} {
+			if strings.Contains(lower, phrase) {
+				excluded = true
+				break
+			}
+		}
+		if excluded {
+			continue
+		}
+		if isOutputTruncatedMessage(lower) || strings.Contains(lower, "max_output_tokens") {
+			return true
+		}
+	}
+	return false
+}
+
+func camelCaseToSnakeCase(value string) string {
+	var builder strings.Builder
+	builder.Grow(len(value) + 8)
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c >= 'A' && c <= 'Z' {
+			if i > 0 {
+				prev := value[i-1]
+				nextLower := i+1 < len(value) && value[i+1] >= 'a' && value[i+1] <= 'z'
+				if (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') || nextLower {
+					builder.WriteByte('_')
+				}
+			}
+			builder.WriteByte(c + ('a' - 'A'))
+			continue
+		}
+		builder.WriteByte(c)
+	}
+	return builder.String()
 }
 
 // collected returns the assistant text accumulated so far.

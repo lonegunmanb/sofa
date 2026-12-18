@@ -122,6 +122,115 @@ def resolve_wire_model(params: SessionOpenParams) -> str:
     return first_non_empty(provider_model, params.model, params.profile)
 
 
+
+def _is_config_validation_message(lower: str) -> bool:
+    return any(
+        token in lower
+        for token in (
+            "unsupported",
+            "invalid value",
+            "must be",
+            "unknown parameter",
+            "unrecognized",
+        )
+    )
+
+
+def _normalize_reason_value(lower: str) -> str:
+    return (
+        lower.replace(" ", "")
+        .replace("\t", "")
+        .replace("\n", "")
+        .replace("\r", "")
+        .replace('"', "")
+        .replace("'", "")
+        .replace("`", "")
+    )
+
+
+def _contains_reason_value(normalized: str, field: str) -> bool:
+    for separator in (":", "="):
+        for value in ("max_tokens", "length"):
+            needle = f"{field}{separator}{value}"
+            start = 0
+            while True:
+                index = normalized.find(needle, start)
+                if index < 0:
+                    break
+                if index == 0 or not (
+                    normalized[index - 1].isalnum() or normalized[index - 1] == "_"
+                ):
+                    return True
+                start = index + 1
+    return False
+
+
+def is_output_truncated_message(lower: str) -> bool:
+    """Recognize provider output-ceiling failures without matching config errors."""
+    if _is_config_validation_message(lower):
+        return False
+    if any(
+        needle in lower
+        for needle in (
+            "finish_reason_max_tokens",
+            "stop_reason_max_tokens",
+            "output token limit",
+            "output tokens limit",
+        )
+    ):
+        return True
+    normalized = _normalize_reason_value(lower)
+    if any(
+        _contains_reason_value(normalized, field)
+        for field in ("finish_reason", "stop_reason", "reason")
+    ):
+        return True
+    if any(
+        needle in lower
+        for needle in ("max_output_tokens", "max output tokens", "maximum output tokens")
+    ):
+        if any(
+            context in lower
+            for context in (
+                "truncat",
+                "exceed",
+                "limit",
+                "reached",
+                "hit",
+                "incomplete",
+                "cut off",
+                "stopped",
+                "length",
+            )
+        ):
+            return True
+    return False
+
+
+def _is_mid_stream_disconnect(lower: str) -> bool:
+    return any(
+        needle in lower
+        for needle in (
+            "timeout",
+            "timed out",
+            "connection reset",
+            "connection refused",
+            "connection closed",
+            "connection aborted",
+            "broken pipe",
+            "unexpected eof",
+            "stream disconnected",
+            "stream closed",
+            "upstream request failed",
+            "bad gateway",
+            "service unavailable",
+            "gateway timeout",
+            "deadline exceeded",
+            "temporarily unavailable",
+        )
+    )
+
+
 def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_pb2.ErrorDetail:
     """Map Python/SDK/HTTP exceptions into deterministic harness ErrorDetail."""
     try:
@@ -141,6 +250,24 @@ def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_
             if isinstance(val, int) and val > 0:
                 status_code = val
                 break
+
+        if is_output_truncated_message(lower):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_INTERNAL,
+                http_status_code=0,
+                message=msg,
+            )
+
+        if _is_config_validation_message(lower):
+            return harness_pb2.ErrorDetail(
+                category=(
+                    harness_pb2.ERROR_CATEGORY_UNSUPPORTED_CAPABILITY
+                    if "unsupported" in lower
+                    else harness_pb2.ERROR_CATEGORY_INTERNAL
+                ),
+                http_status_code=status_code or 400,
+                message=msg,
+            )
 
         if isinstance(exc, UnsupportedCapabilityError):
             return harness_pb2.ErrorDetail(
@@ -189,14 +316,21 @@ def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_
                 message=msg,
             )
 
-        if any(needle in lower for needle in ("context length", "too long", "context limit", "maximum context")):
+        if any(
+            needle in lower
+            for needle in ("context length", "context window", "too long", "context limit", "maximum context")
+        ):
             return harness_pb2.ErrorDetail(
                 category=harness_pb2.ERROR_CATEGORY_CONTEXT_LIMIT,
                 http_status_code=status_code or 400,
                 message=msg,
             )
 
-        if any(needle in lower for needle in ("timeout", "timed out", "connection reset", "temporarily unavailable")):
+        if not _is_config_validation_message(lower) and (
+            status_code == 408
+            or status_code >= 500
+            or (not (400 <= status_code < 500) and _is_mid_stream_disconnect(lower))
+        ):
             return harness_pb2.ErrorDetail(
                 category=harness_pb2.ERROR_CATEGORY_TRANSIENT,
                 http_status_code=status_code or 503,

@@ -37,6 +37,21 @@ func classifyError(err error) *harnessv1.ErrorDetail {
 	lower := strings.ToLower(rawMsg)
 	msg := sanitizeUTF8(rawMsg)
 
+	if isOutputTruncatedMessage(lower) {
+		return &harnessv1.ErrorDetail{
+			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			HttpStatusCode: 0,
+			Message:        msg,
+		}
+	}
+	if isOutputTokenConfigMessage(lower) && !strings.Contains(lower, "unsupported") {
+		return &harnessv1.ErrorDetail{
+			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			HttpStatusCode: 400,
+			Message:        msg,
+		}
+	}
+
 	if strings.Contains(lower, "session not found") {
 		if statusCode == 0 {
 			statusCode = 404
@@ -85,18 +100,34 @@ func classifySessionErrorData(data *sdk.SessionErrorData) *harnessv1.ErrorDetail
 	if data == nil {
 		return nil
 	}
+	lower := strings.ToLower(data.Message)
+	msg := sanitizeUTF8(data.Message)
+	if isOutputTruncatedMessage(lower) {
+		return &harnessv1.ErrorDetail{
+			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			HttpStatusCode: 0,
+			Message:        msg,
+		}
+	}
+	if isOutputTokenConfigMessage(lower) && !strings.Contains(lower, "unsupported") {
+		return &harnessv1.ErrorDetail{
+			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			HttpStatusCode: 400,
+			Message:        msg,
+		}
+	}
 	var statusCode int32
 	if data.StatusCode != nil && *data.StatusCode > 0 {
 		statusCode = *data.StatusCode
 	}
-	cat := categoryFromSessionErrorType(data.ErrorType, statusCode, strings.ToLower(data.Message))
+	cat := categoryFromSessionErrorType(data.ErrorType, statusCode, lower)
 	if statusCode == 0 {
 		statusCode = defaultStatusForCategory(cat)
 	}
 	return &harnessv1.ErrorDetail{
 		Category:       cat,
 		HttpStatusCode: statusCode,
-		Message:        sanitizeUTF8(data.Message),
+		Message:        msg,
 	}
 }
 
@@ -159,6 +190,10 @@ func categoryFromStatusAndMessage(statusCode int32, lowerMsg string) harnessv1.E
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION
 	case strings.Contains(lowerMsg, "unsupported"):
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY
+	case isParameterValidationMessage(lowerMsg):
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL
+	case statusCode >= 400 && statusCode < 500:
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL
 	case isTransientMessage(lowerMsg):
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT
 	default:
@@ -170,7 +205,12 @@ func isTransientMessage(lowerMsg string) bool {
 	for _, needle := range []string{
 		"connection reset",
 		"connection refused",
+		"connection closed",
+		"connection aborted",
 		"broken pipe",
+		"stream disconnected",
+		"stream closed",
+		"upstream request failed",
 		"unexpected eof",
 		// SDK stdio pipe / child process teardown. copilot-sdk/go surfaces these as opaque
 		// errors such as "failed to disconnect session: unknown error"; they never become
@@ -198,6 +238,8 @@ func isTransientMessage(lowerMsg string) bool {
 
 func defaultStatusForCategory(cat harnessv1.ErrorCategory) int32 {
 	switch cat {
+	case harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT:
+		return 503
 	case harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT:
 		return 429
 	case harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION:
@@ -211,4 +253,90 @@ func defaultStatusForCategory(cat harnessv1.ErrorCategory) int32 {
 	default:
 		return 0
 	}
+}
+
+// isOutputTruncatedMessage recognizes provider output-ceiling failures while
+// rejecting parameter/config validation errors that merely mention the field.
+func isOutputTruncatedMessage(lower string) bool {
+	for _, excluded := range []string{
+		"unsupported", "invalid value", "must be", "unknown parameter", "unrecognized",
+	} {
+		if strings.Contains(lower, excluded) {
+			return false
+		}
+	}
+	if strings.Contains(lower, "finish_reason_max_tokens") ||
+		strings.Contains(lower, "stop_reason_max_tokens") ||
+		strings.Contains(lower, "output token limit") ||
+		strings.Contains(lower, "output tokens limit") {
+		return true
+	}
+	if containsReasonValue(lower, "finish_reason") ||
+		containsReasonValue(lower, "stop_reason") ||
+		containsReasonValue(lower, "reason") {
+		return true
+	}
+	if strings.Contains(lower, "max_output_tokens") ||
+		strings.Contains(lower, "max output tokens") ||
+		strings.Contains(lower, "maximum output tokens") {
+		for _, context := range []string{
+			"truncat", "exceed", "limit", "reached", "hit", "incomplete",
+			"cut off", "stopped", "length",
+		} {
+			if strings.Contains(lower, context) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+var reasonValueNormalizer = strings.NewReplacer(
+	" ", "", "\t", "", "\n", "", "\r", "", `"`, "", "'", "", "`", "",
+)
+
+func containsReasonValue(lower, field string) bool {
+	normalized := reasonValueNormalizer.Replace(lower)
+	for _, separator := range []string{":", "="} {
+		for _, value := range []string{"max_tokens", "length"} {
+			needle := field + separator + value
+			start := 0
+			for {
+				index := strings.Index(normalized[start:], needle)
+				if index < 0 {
+					break
+				}
+				index += start
+				if index == 0 || !isIdentifierByte(normalized[index-1]) {
+					return true
+				}
+				start = index + 1
+			}
+		}
+	}
+	return false
+}
+
+func isIdentifierByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func isParameterValidationMessage(lower string) bool {
+	for _, needle := range []string{
+		"invalid value", "must be", "unknown parameter", "unrecognized", "invalid parameter",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isOutputTokenConfigMessage(lower string) bool {
+	if !strings.Contains(lower, "max_output_tokens") &&
+		!strings.Contains(lower, "max_tokens") &&
+		!strings.Contains(lower, "output token") {
+		return false
+	}
+	return isParameterValidationMessage(lower) || strings.Contains(lower, "unsupported")
 }

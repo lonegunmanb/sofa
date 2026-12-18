@@ -476,6 +476,19 @@ func scriptClassicTurn(notify func(string, any), state *fakeAppState, turn *fake
 			},
 		})
 		return
+	case "max-output-tokens-once":
+		if turn.number == 1 {
+			notify("turn/completed", map[string]any{
+				"threadId": turn.threadID,
+				"turn": map[string]any{
+					"id": turn.turnID, "status": "failed",
+					"error": map[string]any{"message": "output token limit reached: max_output_tokens"},
+				},
+			})
+			return
+		}
+		scriptNormalTurn(notify, state, turn)
+		return
 	case "slow":
 		time.Sleep(1500 * time.Millisecond)
 		notify("turn/completed", map[string]any{
