@@ -236,6 +236,7 @@ func resolveVerifiedProviderCanonical(
 		if _, ok := index.canonical[address]; ok {
 			return address
 		}
+		return ""
 	}
 	if modulePrefix != "" {
 		for _, alias := range []string{address, name, payloadKey} {

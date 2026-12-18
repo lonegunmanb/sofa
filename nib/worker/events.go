@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 )
@@ -153,7 +154,7 @@ func (s *scrubbingEventSink) Emit(ctx context.Context, event executor.Event) err
 		return nil
 	}
 	if s.secrets != nil {
-		event.Type = s.secrets.Scrub(event.Type)
+		event.Type = s.secrets.ScrubStrict(event.Type)
 		event.Payload = s.scrubPayload(event.Type, event.Payload)
 	}
 	s.mu.Unlock()
@@ -176,7 +177,15 @@ func (s *scrubbingEventSink) scrubPayload(eventType string, raw json.RawMessage)
 	if text, ok := value.(string); ok {
 		return s.scrubJSONTextPayload(eventType, raw, text)
 	}
-	scrubbed, changed := s.scrubJSONValue(eventType, nil, value)
+	scrubKeys := true
+	if eventType == "sofa.worker.outcome" {
+		if payload, ok := value.(map[string]any); ok {
+			if status, ok := payload["status"].(string); ok && status == string(model.TaskStatusSucceeded) {
+				scrubKeys = false
+			}
+		}
+	}
+	scrubbed, changed := s.scrubJSONValue(eventType, nil, value, scrubKeys)
 	if !changed {
 		return raw
 	}
@@ -210,14 +219,14 @@ func (s *scrubbingEventSink) scrubRawText(eventType string, raw json.RawMessage)
 	return json.RawMessage(emitted)
 }
 
-func (s *scrubbingEventSink) scrubJSONValue(eventType string, path []pathElement, value any) (any, bool) {
+func (s *scrubbingEventSink) scrubJSONValue(eventType string, path []pathElement, value any, scrubKeys bool) (any, bool) {
 	switch typed := value.(type) {
 	case string:
 		return s.scrubJSONString(eventType, payloadJSONValue, path, typed)
 	case []any:
-		return s.scrubJSONArray(eventType, path, typed)
+		return s.scrubJSONArray(eventType, path, typed, scrubKeys)
 	case map[string]any:
-		return s.scrubJSONMap(eventType, path, typed)
+		return s.scrubJSONMap(eventType, path, typed, scrubKeys)
 	default:
 		return value, false
 	}
@@ -234,13 +243,14 @@ func (s *scrubbingEventSink) scrubJSONString(eventType string, shape payloadShap
 	return emitted, true
 }
 
-func (s *scrubbingEventSink) scrubJSONArray(eventType string, path []pathElement, values []any) (any, bool) {
+func (s *scrubbingEventSink) scrubJSONArray(eventType string, path []pathElement, values []any, scrubKeys bool) (any, bool) {
 	changed := false
 	for index := range values {
 		next, itemChanged := s.scrubJSONValue(
 			eventType,
 			appendPathElement(path, pathElement{index: index, isIndex: true}),
 			values[index],
+			scrubKeys,
 		)
 		if itemChanged {
 			values[index] = next
@@ -250,7 +260,7 @@ func (s *scrubbingEventSink) scrubJSONArray(eventType string, path []pathElement
 	return values, changed
 }
 
-func (s *scrubbingEventSink) scrubJSONMap(eventType string, path []pathElement, input map[string]any) (any, bool) {
+func (s *scrubbingEventSink) scrubJSONMap(eventType string, path []pathElement, input map[string]any, scrubKeys bool) (any, bool) {
 	keys := make([]string, 0, len(input))
 	for key := range input {
 		keys = append(keys, key)
@@ -259,11 +269,15 @@ func (s *scrubbingEventSink) scrubJSONMap(eventType string, path []pathElement, 
 	output := make(map[string]any, len(input))
 	changed := false
 	for _, key := range keys {
-		scrubbedKey := s.secrets.ScrubStrict(key)
+		scrubbedKey := key
+		if scrubKeys {
+			scrubbedKey = s.secrets.ScrubStrict(key)
+		}
 		next, valueChanged := s.scrubJSONValue(
 			eventType,
 			appendPathElement(path, pathElement{key: scrubbedKey}),
 			input[key],
+			scrubKeys,
 		)
 		if scrubbedKey != key || valueChanged {
 			changed = true
