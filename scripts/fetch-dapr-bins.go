@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	defaultDaprVersion = "v1.19.0"
+	defaultDaprVersion = "v1.19.3"
 	defaultDaprOutDir  = "release-dapr"
 	defaultDaprTargets = "linux/amd64,linux/arm64,darwin/amd64,darwin/arm64,windows/amd64,windows/arm64"
 	daprReleaseBaseURL = "https://github.com/dapr/dapr/releases/download"
@@ -40,7 +40,7 @@ type daprTarget struct {
 }
 
 func main() {
-	version := flag.String("version", defaultDaprVersion, "pinned dapr/dapr release tag (e.g. v1.19.0)")
+	version := flag.String("version", defaultDaprVersion, "pinned dapr/dapr release tag (e.g. v1.19.3)")
 	outDir := flag.String("out", defaultDaprOutDir, "output directory for <os>_<arch>/{daprd,scheduler}")
 	targetsRaw := flag.String("targets", defaultDaprTargets, "comma-separated os/arch targets")
 	flag.Parse()
