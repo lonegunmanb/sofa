@@ -154,14 +154,15 @@ func (s *scrubbingEventSink) Emit(ctx context.Context, event executor.Event) err
 		return nil
 	}
 	if s.secrets != nil {
+		originalType := event.Type
 		event.Type = s.secrets.ScrubStrict(event.Type)
-		event.Payload = s.scrubPayload(event.Type, event.Payload)
+		event.Payload = s.scrubPayload(originalType, event.Type, event.Payload)
 	}
 	s.mu.Unlock()
 	return s.sink.Emit(ctx, event)
 }
 
-func (s *scrubbingEventSink) scrubPayload(eventType string, raw json.RawMessage) json.RawMessage {
+func (s *scrubbingEventSink) scrubPayload(originalType, eventType string, raw json.RawMessage) json.RawMessage {
 	if len(raw) == 0 {
 		return raw
 	}
@@ -177,23 +178,89 @@ func (s *scrubbingEventSink) scrubPayload(eventType string, raw json.RawMessage)
 	if text, ok := value.(string); ok {
 		return s.scrubJSONTextPayload(eventType, raw, text)
 	}
-	scrubKeys := true
-	if eventType == "sofa.worker.outcome" {
-		if payload, ok := value.(map[string]any); ok {
-			if status, ok := payload["status"].(string); ok && status == string(model.TaskStatusSucceeded) {
-				scrubKeys = false
-			}
-		}
+	if isSuccessfulOutcomePayload(originalType, value) {
+		return s.scrubFiniteJSONPayload(eventType, raw, value)
 	}
-	scrubbed, changed := s.scrubJSONValue(eventType, nil, value, scrubKeys)
+	scrubbed, changed := s.scrubJSONValue(eventType, nil, value, true)
 	if !changed {
 		return raw
 	}
-	encoded, err := json.Marshal(scrubbed)
+	return s.marshalScrubbedPayload(eventType, raw, scrubbed)
+}
+
+func isSuccessfulOutcomePayload(originalType string, value any) bool {
+	if originalType != "sofa.worker.outcome" {
+		return false
+	}
+	payload, ok := value.(map[string]any)
+	if !ok {
+		return false
+	}
+	status, ok := payload["status"].(string)
+	return ok && status == string(model.TaskStatusSucceeded)
+}
+
+// scrubFiniteJSONPayload scrubs complete structured payloads such as
+// successful worker outcomes. These payloads are finite (not incremental
+// streams), so strings are scrubbed in one shot to preserve every suffix
+// while schema keys remain untouched.
+func (s *scrubbingEventSink) scrubFiniteJSONPayload(eventType string, raw json.RawMessage, value any) json.RawMessage {
+	scrubbed, changed := s.scrubFiniteJSONValue(value)
+	if !changed {
+		return raw
+	}
+	return s.marshalScrubbedPayload(eventType, raw, scrubbed)
+}
+
+func (s *scrubbingEventSink) marshalScrubbedPayload(eventType string, raw json.RawMessage, value any) json.RawMessage {
+	encoded, err := json.Marshal(value)
 	if err != nil {
 		return s.scrubRawText(eventType, raw)
 	}
 	return encoded
+}
+
+func (s *scrubbingEventSink) scrubFiniteJSONValue(value any) (any, bool) {
+	switch typed := value.(type) {
+	case string:
+		scrubbed := s.secrets.ScrubStrict(typed)
+		return scrubbed, scrubbed != typed
+	case []any:
+		changed := false
+		for index := range typed {
+			next, itemChanged := s.scrubFiniteJSONValue(typed[index])
+			if itemChanged {
+				typed[index] = next
+				changed = true
+			}
+		}
+		return typed, changed
+	case map[string]any:
+		return s.scrubFiniteJSONMap(typed)
+	default:
+		return value, false
+	}
+}
+
+func (s *scrubbingEventSink) scrubFiniteJSONMap(input map[string]any) (any, bool) {
+	keys := make([]string, 0, len(input))
+	for key := range input {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	output := make(map[string]any, len(input))
+	changed := false
+	for _, key := range keys {
+		next, valueChanged := s.scrubFiniteJSONValue(input[key])
+		if valueChanged {
+			changed = true
+		}
+		output[key] = next
+	}
+	if !changed {
+		return input, false
+	}
+	return output, true
 }
 
 func (s *scrubbingEventSink) scrubJSONTextPayload(eventType string, raw json.RawMessage, text string) json.RawMessage {

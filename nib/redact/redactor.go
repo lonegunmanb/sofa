@@ -223,8 +223,8 @@ func (r *Redactor) ScrubStreamChunk(raw []byte, maxHoldback int) (string, []byte
 // ScrubStreamPrefix applies split-secret protection while emitting unrelated text immediately.
 // It returns the scrubbed prefix of raw that cannot begin a registered pattern and retains only a
 // trailing raw suffix that could still complete into one. The held suffix is bounded by
-// min(MaxPatternLen()-1, maxHoldback); patterns longer than the window fall back to
-// ScrubStreamChunk's fixed holdback.
+// MaxPatternLen()-1 up to MaxStreamHoldbackBytes; patterns above that bound fail closed by
+// holding the whole chunk.
 func (r *Redactor) ScrubStreamPrefix(raw []byte, maxHoldback int) (string, []byte) {
 	if len(raw) == 0 {
 		return "", raw
@@ -240,7 +240,8 @@ func (r *Redactor) ScrubStreamPrefix(raw []byte, maxHoldback int) (string, []byt
 }
 
 // ScrubStrictStreamPrefix applies strict redaction across chunk boundaries while preserving
-// existing Placeholder tokens and short accepted secrets split between writes.
+// existing Placeholder tokens and short accepted secrets split between writes. The held suffix
+// covers full pattern length up to MaxStreamHoldbackBytes; longer patterns fail closed.
 func (r *Redactor) ScrubStrictStreamPrefix(raw []byte, maxHoldback int) (string, []byte) {
 	if len(raw) == 0 {
 		return "", raw
@@ -429,12 +430,6 @@ func (r *Redactor) ScrubStrict(s string) string {
 		}
 	}
 	return strings.Join(parts, Placeholder)
-}
-
-// derivePatterns returns the raw secret plus every encoding shape the rest of the repository is
-// known to emit for it.
-func derivePatterns(secret string) []string {
-	return derivePatternsWithMinBytes(secret, minSecretBytes)
 }
 
 func derivePatternsWithMinBytes(secret string, minBytes int) []string {

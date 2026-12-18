@@ -16,7 +16,7 @@ Only `internal/worker/runner/**`, `nib/redact/**`, `nib/worker/**`, and `specs/f
 
 ## Acceptance Criteria
 
-1. `nib/worker` final event sink preserves successful `result_json` object keys, nested objects, arrays, numbers, booleans, and nulls while redacting short secrets in string values.
+1. `nib/worker` final event sink classifies successful `sofa.worker.outcome` payloads using the original event type before scrubbing the externally emitted type, preserves `result_json` object keys, nested objects, arrays, numbers, booleans, and nulls, redacts short secrets in string values, and emits finite outcome strings completely without losing suffixes held by streaming holdback.
 2. Oversized registered secrets (> `StreamWindowBytes`) are never leaked across stream chunk boundaries in strict and non-strict streaming.
 3. Minimal 1–3 byte inline credentials are absent from checkpoint diary fields persisted or mirrored by runners.
 4. A missing module-qualified provider lookup returns no selection and registers no substitute provider credentials.

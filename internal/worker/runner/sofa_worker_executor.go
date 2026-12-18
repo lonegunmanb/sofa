@@ -1350,7 +1350,7 @@ func (c *attemptScopedControlPlane) CompleteCheckpoint(ctx context.Context, reqE
 
 func (c *attemptScopedControlPlane) PostBoardMessage(ctx context.Context, text string) (BoardPostResult, error) {
 	if c.secrets != nil {
-		text = c.secrets.Scrub(text)
+		text = scrubStrictSecretMessage(c.secrets, text)
 	}
 	return c.NodeControlPlane.PostBoardMessage(ctx, text)
 }
@@ -1399,7 +1399,7 @@ func (c *attemptScopedControlPlane) mirrorCheckpoint(ctx context.Context, seq ui
 		snapshot := *record.ArtifactsSnapshot
 		snapshot.Key = c.scope.scopeBlobKey(snapshot.Key)
 		if c.secrets != nil {
-			snapshot.Key = c.secrets.Scrub(snapshot.Key)
+			snapshot.Key = scrubStrictSecretMessage(c.secrets, snapshot.Key)
 		}
 		record.ArtifactsSnapshot = &snapshot
 	}
@@ -1468,17 +1468,6 @@ func scrubDiary(secrets nibworker.SecretAccess, diary session.DiaryInput) sessio
 		OpenQuestions: scrubStrictStrings(secrets, diary.OpenQuestions),
 		NextSteps:     scrubStrictStrings(secrets, diary.NextSteps),
 	}
-}
-
-func scrubStrings(secrets nibworker.SecretAccess, values []string) []string {
-	if len(values) == 0 || secrets == nil {
-		return values
-	}
-	out := make([]string, len(values))
-	for index, value := range values {
-		out[index] = secrets.Scrub(value)
-	}
-	return out
 }
 
 func enqueueDecisionAnswer(cp NodeControlPlane, raw json.RawMessage, id, target string) error {
@@ -2410,9 +2399,9 @@ func scrubArtifactRefValues(secrets nibworker.SecretAccess, refs []model.Artifac
 	}
 	out := make([]model.ArtifactRef, len(refs))
 	for index, ref := range refs {
-		ref.Name = secrets.Scrub(ref.Name)
-		ref.BlobKey = secrets.Scrub(ref.BlobKey)
-		ref.Digest = secrets.Scrub(ref.Digest)
+		ref.Name = scrubStrictSecretMessage(secrets, ref.Name)
+		ref.BlobKey = scrubStrictSecretMessage(secrets, ref.BlobKey)
+		ref.Digest = scrubStrictSecretMessage(secrets, ref.Digest)
 		out[index] = ref
 	}
 	return out
