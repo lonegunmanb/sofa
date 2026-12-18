@@ -3,10 +3,12 @@
 ## Red / Investigation
 
 - [ ] T001 Trace `applyNibTerminalAdoptionLocked` and `planWorkPromotionsLocked`; pin current
-  ordering bug with a focused unit test.
+  ordering bug with a focused unit test. (Traced: terminal adoption sets SUCCEEDED directly;
+  promotion planner skips non-succeeded workers and runs earlier in reconcile.)
 - [ ] T002 Trace `attemptScope.scopeBranch` through merge `BasedSource` -> `PrepareWorkspace`;
   add a focused unit test proving shared `sofa/base` refs are currently rewritten with
-  `/g<gen>-a<att>`.
+  `/g<gen>-a<att>`. (Traced: attemptScopedGitAdapter scopes every managed sofa/* read,
+  including merge `BasedSource` `sofa/base/...`.)
 
 ## Green
 
