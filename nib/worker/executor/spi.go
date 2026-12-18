@@ -185,6 +185,23 @@ type AssignedTask struct {
 	DecisionAnswer    json.RawMessage `json:"decision_answer,omitempty"`
 }
 
+// DecisionCard carries one executor request for human input. The worker owns
+// the final destination id and persistence, while the executor supplies the
+// operator-facing card fields and opaquely preserves protocol payloads for the
+// host's richer projection.
+type DecisionCard struct {
+	Prompt            string            `json:"prompt"`
+	Context           string            `json:"context,omitempty"`
+	Options           []string          `json:"options,omitempty"`
+	Recommended       string            `json:"recommended,omitempty"`
+	Category          string            `json:"category,omitempty"`
+	Tags              []string          `json:"tags,omitempty"`
+	RecommendedReason string            `json:"recommended_reason,omitempty"`
+	OptionHints       map[string]string `json:"option_hints,omitempty"`
+	RequestJSON       json.RawMessage   `json:"request_json,omitempty"`
+	ArbitrationJSON   json.RawMessage   `json:"arbitration_json,omitempty"`
+}
+
 // Outcome is the terminal settlement produced by an executor.
 type Outcome struct {
 	Status        model.TaskStatus    `json:"status"`
@@ -192,4 +209,5 @@ type Outcome struct {
 	ErrorMessage  string              `json:"error_message,omitempty"`
 	ArtifactRefs  []model.ArtifactRef `json:"artifact_refs,omitempty"`
 	FinishedAt    time.Time           `json:"finished_at,omitempty"`
+	Decision      *DecisionCard       `json:"decision,omitempty"`
 }

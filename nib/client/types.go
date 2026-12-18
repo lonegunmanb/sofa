@@ -149,26 +149,44 @@ type WorkerTaintsResponse struct {
 
 // Decision is one human decision exposed by the Decision Center.
 type Decision struct {
-	ID         string          `json:"id"`
-	OwnerRef   model.OwnerRef  `json:"owner_ref"`
-	TaskID     string          `json:"task_id,omitempty"`
-	Generation uint64          `json:"generation,omitempty"`
-	Status     string          `json:"status"`
-	Prompt     string          `json:"prompt,omitempty"`
-	Answer     json.RawMessage `json:"answer,omitempty"`
-	CreatedAt  time.Time       `json:"created_at,omitempty"`
-	AnsweredAt time.Time       `json:"answered_at,omitempty"`
+	ID                string            `json:"id"`
+	OwnerRef          model.OwnerRef    `json:"owner_ref"`
+	TaskID            string            `json:"task_id,omitempty"`
+	Generation        uint64            `json:"generation,omitempty"`
+	Status            string            `json:"status"`
+	Prompt            string            `json:"prompt,omitempty"`
+	Context           string            `json:"context,omitempty"`
+	Options           []string          `json:"options,omitempty"`
+	Recommended       string            `json:"recommended,omitempty"`
+	Category          string            `json:"category,omitempty"`
+	Tags              []string          `json:"tags,omitempty"`
+	RecommendedReason string            `json:"recommended_reason,omitempty"`
+	OptionHints       map[string]string `json:"option_hints,omitempty"`
+	RequestJSON       json.RawMessage   `json:"request_json,omitempty"`
+	ArbitrationJSON   json.RawMessage   `json:"arbitration_json,omitempty"`
+	Answer            json.RawMessage   `json:"answer,omitempty"`
+	CreatedAt         time.Time         `json:"created_at,omitempty"`
+	AnsweredAt        time.Time         `json:"answered_at,omitempty"`
 }
 
 // CreateDecisionRequest is the POST /api/v1/decisions body. When TaskID is
 // empty the decision is a pure control-plane Human Trap and OwnerRef must be
 // valid.
 type CreateDecisionRequest struct {
-	ID         string         `json:"id,omitempty"`
-	OwnerRef   model.OwnerRef `json:"owner_ref"`
-	TaskID     string         `json:"task_id,omitempty"`
-	Generation uint64         `json:"generation,omitempty"`
-	Prompt     string         `json:"prompt,omitempty"`
+	ID                string            `json:"id,omitempty"`
+	OwnerRef          model.OwnerRef    `json:"owner_ref"`
+	TaskID            string            `json:"task_id,omitempty"`
+	Generation        uint64            `json:"generation,omitempty"`
+	Prompt            string            `json:"prompt,omitempty"`
+	Context           string            `json:"context,omitempty"`
+	Options           []string          `json:"options,omitempty"`
+	Recommended       string            `json:"recommended,omitempty"`
+	Category          string            `json:"category,omitempty"`
+	Tags              []string          `json:"tags,omitempty"`
+	RecommendedReason string            `json:"recommended_reason,omitempty"`
+	OptionHints       map[string]string `json:"option_hints,omitempty"`
+	RequestJSON       json.RawMessage   `json:"request_json,omitempty"`
+	ArbitrationJSON   json.RawMessage   `json:"arbitration_json,omitempty"`
 }
 
 // DecisionFilter narrows GET /api/v1/decisions. Empty fields are ignored.

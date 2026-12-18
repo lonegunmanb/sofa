@@ -101,6 +101,11 @@ func (s *MemoryDecisionStore) Save(_ context.Context, decision client.Decision) 
 
 func cloneDecision(d client.Decision) client.Decision {
 	out := d
+	out.Options = append([]string(nil), d.Options...)
+	out.Tags = append([]string(nil), d.Tags...)
+	out.OptionHints = cloneStringMap(d.OptionHints)
+	out.RequestJSON = append(json.RawMessage(nil), d.RequestJSON...)
+	out.ArbitrationJSON = append(json.RawMessage(nil), d.ArbitrationJSON...)
 	out.Answer = append(json.RawMessage(nil), d.Answer...)
 	return out
 }

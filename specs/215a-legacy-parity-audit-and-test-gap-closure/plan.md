@@ -101,3 +101,39 @@ QC-001, QC-002 and QC-003 are genuine wiring gaps exposed by the parity tests:
 - Pure core: parity checks use deterministic in-process actors/harnesses.
 - No production test backdoors: no `FAKE_*` code paths in production.
 - Legacy untouched: zero edits under `internal/legacy/`.
+
+### Round 1 Rework Design
+
+The production handoff remains inside the new `nib` work plane and uses
+consumer-side capabilities rather than importing sofa's legacy `internal` types:
+
+1. **Worker human handoff (QC-001)**: extend the nib executor outcome with the
+   decision-card request and arbitration payload emitted by an executor. The
+   serving `TaskWorker` owns a narrow `DecisionService` boundary that creates
+   (idempotently by task/generation/request) and persists the linked Decision
+   Center card, then parks the task through `TaskClient.WaitHuman` with that
+   exact `DecisionID`. The card answer flows through the nib Decision Center
+   handler to `TaskActor.SubmitDecision`/`ResumeTask`; the resumed dispatch
+   carries `DecisionAnswer` into the worker and the running runtime drains one
+   `Decision` injection. The embedded sofa server supplies the concrete
+   Decision Center implementation.
+2. **Board interjection (QC-001)**: the sofa board route resolves the active
+   nib work-plane task for the node and calls the new generic worker
+   `EnqueueDecision` boundary (or a server-side worker invoker for the same
+   endpoint) instead of invoking legacy `NodeActor`. The worker accepts exactly
+   one board decision for the active task and `Runtime.Decisions()` drains it
+   once.
+3. **Sidecar Ask (QC-002)**: the embedded worker mounts a sidecar route backed
+   by `TaskWorker.SessionsForTask` and the new `SidecarExecutor`-equivalent
+   native fork opener. The production sofa backend resolves the active worker
+   and task through the nib work plane, calls that route with the requested
+   role, forwards structured unsupported-capability errors, and never silently
+   falls back to the legacy daemon. The adapter reconstructs the real
+   read-only/container `RecordJSON` and enforces native-fork support.
+4. **Arbitration and rework (QC-003)**: preserve `ArbitrationDecision` and its
+   checkpoint binding in the nib outcome/event and expose a generic pending
+   decision payload. An owning `RunActor` projects the actionable arbitration
+   card when the worker parks, and a human `clarify_and_rework` answer submits
+   one new `TaskSpec` at the preceding generation + 1. Merge rework remains a
+   `RunActor` merge-notification responsibility and is verified through the
+   real `NibClient` merge topology, without a literal generation shortcut.

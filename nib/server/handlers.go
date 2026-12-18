@@ -731,6 +731,12 @@ func (s *Server) handleCreateDecision(w http.ResponseWriter, r *http.Request) {
 	decision := client.Decision{
 		ID: req.ID, OwnerRef: req.OwnerRef, TaskID: req.TaskID, Generation: req.Generation,
 		Status: DecisionStatusPending, Prompt: req.Prompt, CreatedAt: s.now(),
+		Context: req.Context, Options: append([]string(nil), req.Options...),
+		Recommended: req.Recommended, Category: req.Category,
+		Tags: append([]string(nil), req.Tags...), RecommendedReason: req.RecommendedReason,
+		OptionHints: cloneStringMap(req.OptionHints),
+		RequestJSON: append(json.RawMessage(nil), req.RequestJSON...),
+		ArbitrationJSON: append(json.RawMessage(nil), req.ArbitrationJSON...),
 	}
 	if err := store.Save(r.Context(), decision); err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())
