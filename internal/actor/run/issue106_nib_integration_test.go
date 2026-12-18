@@ -263,6 +263,22 @@ func TestIssue106_BareRepoNibWorkerPromotionFailureBlocksDownstream(t *testing.T
 	}, 20*time.Second, 20*time.Millisecond)
 	candidateA := runner.AttemptScopedBranch(git.CandidateBranchName(runID, "worker.a", 1), 1, 1)
 	shaA := track3DPushCommit(t, bareDir, "main", candidateA, "work/a.txt", "a-content\n", "worker a")
+
+	var (
+		obsMu          sync.Mutex
+		promotedBefore bool
+		bPayload       runner.SofaWorkerTaskPayload
+	)
+	nibFake.onSubmit = func(spec model.TaskSpec, _ int) {
+		payload, err := runner.DecodeSofaWorkerTaskPayload(spec.Payload)
+		if err != nil || payload.NodeAddr != "worker.b" {
+			return
+		}
+		obsMu.Lock()
+		promotedBefore = issue106BareRevParse(t, bareDir, "refs/heads/"+workRefA) == shaA
+		bPayload = payload
+		obsMu.Unlock()
+	}
 	nibFake.completeSubmitted(1)
 
 	require.Eventually(t, func() bool {
@@ -279,10 +295,28 @@ func TestIssue106_BareRepoNibWorkerPromotionFailureBlocksDownstream(t *testing.T
 
 	adapter.setFailTarget("")
 	for i := 0; i < 10; i++ {
-		pump("issue106-fail-recover")
+		pump("issue106-fail-within-grace")
 	}
-	require.Equal(t, 2, nibFake.submittedCount(), "a retried promotion must unblock worker.b once it succeeds")
+	assert.Equal(t, 1, nibFake.submittedCount(),
+		"within the in-flight grace window the uncertain push must not be retried or unblock worker.b")
+	assert.False(t, issue106RefExists(t, bareDir, "refs/heads/"+workRefA),
+		"within the in-flight grace window no replacement push may run")
+
+	h.clock.Advance(36 * time.Second)
+	require.Eventually(t, func() bool {
+		pump("issue106-fail-recover")
+		return nibFake.submittedCount() == 2
+	}, 20*time.Second, 20*time.Millisecond,
+		"after the in-flight grace window the reconciled promotion must unblock worker.b")
+
+	obsMu.Lock()
+	defer obsMu.Unlock()
+	assert.True(t, promotedBefore, "worker.a's shared work ref must exist at shaA before worker.b submits")
+	assert.Equal(t, workRefA, bPayload.BasedSource)
+	assert.Equal(t, shaA, bPayload.BaseSHA)
+	assert.Equal(t, 2, nibFake.submittedCount(), "a retried promotion must unblock worker.b once it succeeds")
 	assert.Equal(t, shaA, itBareRevParse(t, bareDir, "refs/heads/"+workRefA))
+	assert.Equal(t, node.StatusSucceeded, qcNodeSummary(t, h, "worker.a").Status)
 }
 
 type issue106MergeCheckpointStore struct {

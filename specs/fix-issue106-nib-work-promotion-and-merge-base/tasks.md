@@ -42,3 +42,23 @@
   (`TestIssue106SyncCandidateResolutionFailureRemainsRetryable`,
   `TestIssue106SyncPromotionFailureRemainsRetryable`), asserting `RUNNING` status, preserved
   `WorkPromotionPending`, no downstream dispatch, and exact-SHA confirmation on retry.
+- [x] T012 QC-002 retry convergence: preserve the matching ref-scoped `InFlightSHA` and `LastError` on
+  uncertain synchronous push errors and failed remote-tip probes, keep the reconcile reminder armed
+  and run/node `RUNNING`/`WorkPromotionPending`, and probe the remote tip before any replacement push
+  so an exact tip confirms success and a differing tip becomes the replacement lease
+  (`TestIssue106SyncLostPromotionReconcilesRemoteTipBeforeRetry` subcases
+  `push_succeeds_but_response_is_lost` and
+  `in_flight_probe_fails_then_observes_different_remote_tip`; updated
+  `TestIssue106SyncPromotionFailureRemainsRetryable`,
+  `TestIssue106NibWorkerPromotionFailureBlocksSuccessAndDownstream`,
+  `TestIssue106NibWorkerFailedPromotionReconcilePreservesInFlight`). Verified with focused tests,
+  `go test -race -count=1 ./internal/actor/run`, `golangci-lint run ./internal/actor/run/...`, and
+  formatting checks.
+- [x] T013 QC-003 private sync recovery & QC-004 async grace fixture: carry `tokenRef`/`sshKeyRef` on
+  `workPromotionReconcileAction`, resolve them outside the planning lock before `BranchContainsSHA`,
+  preserve `InFlightSHA` on reconcile credential/probe errors without persisting or logging resolved
+  secrets (`TestIssue106SyncPrivatePromotionRecoversWithResolvedCredentials`), and update
+  `TestIssue106_BareRepoNibWorkerPromotionFailureBlocksDownstream` to prove no retry occurs inside the
+  35s in-flight grace window and that clock-advanced reconciliation promotes the exact candidate SHA
+  before `worker.b` submits. Verified with focused `-race` tests, `golangci-lint`, and the bare-repo
+  integration test.

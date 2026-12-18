@@ -351,8 +351,8 @@ func (a *RunActor) reconcileInFlightPromotionLocked(
 	}
 	// The push callback was lost (crash, timeout, restart). Reconcile the remote tip
 	// against the ledger before any new promotion of this ref may launch.
+	tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
 	if async {
-		tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
 		if a.queueGitTaskLocked(st, rec, GitOpReconcileWorkPromotion, repoURL, targetRef,
 			promo.InFlightSHA, "", tokenRef, sshKeyRef, res) {
 			promo.StartedAt = now
@@ -366,6 +366,7 @@ func (a *RunActor) reconcileInFlightPromotionLocked(
 	st.WorkPromotions[key] = promo
 	res.promotionReconciles = append(res.promotionReconciles, workPromotionReconcileAction{
 		repoURL: repoURL, targetRef: targetRef, inFlightSHA: promo.InFlightSHA,
+		tokenRef: tokenRef, sshKeyRef: sshKeyRef,
 	})
 	res.mutated = true
 	return nil
@@ -441,6 +442,8 @@ type workPromotionReconcileAction struct {
 	repoURL     string
 	targetRef   string
 	inFlightSHA string
+	tokenRef    *string
+	sshKeyRef   *string
 }
 
 // publishWorkPromotions executes the synchronous promotion actions and records the confirmed tips.
@@ -459,8 +462,15 @@ func (a *RunActor) publishWorkPromotions(ctx context.Context, actions []workProm
 		return a.failWorkPromotionDefinite(ctx, actions[0].repoURL, actions[0].targetRef, actions[0].sha, cause)
 	}
 	for _, rec := range reconciles {
+		auth, err := a.resolveWorkPromotionAuth(ctx, rec.tokenRef, rec.sshKeyRef)
+		if err != nil {
+			// The remote outcome is still uncertain: preserve InFlightSHA so the next pass
+			// resolves credentials and retries the probe instead of pushing on a stale lease.
+			return a.failWorkPromotion(ctx, rec.repoURL, rec.targetRef, rec.inFlightSHA,
+				fmt.Errorf("reconcile work promotion %s: resolve credentials: %w", rec.targetRef, err))
+		}
 		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-		tip, _, err := promoter.BranchContainsSHA(stepCtx, rec.repoURL, rec.targetRef, rec.inFlightSHA, nibexecutor.AuthConfig{})
+		tip, _, err := promoter.BranchContainsSHA(stepCtx, rec.repoURL, rec.targetRef, rec.inFlightSHA, auth)
 		cancel()
 		if err != nil {
 			// Preserve InFlightSHA so the next pass probes the remote tip again instead of

@@ -1,9 +1,12 @@
 package run_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -467,6 +470,13 @@ func startIssue106SyncNibRunWithAdapter(
 	t *testing.T, runID string, adapter *issue106RecordingGitAdapter,
 ) (*runHarness, *issue106NibClient) {
 	t.Helper()
+	return startIssue106SyncNibRunWithPlan(t, runID, branchSyncPlan, adapter, nil)
+}
+
+func startIssue106SyncNibRunWithPlan(
+	t *testing.T, runID, hclBody string, adapter *issue106RecordingGitAdapter, cfgValues map[string]string,
+) (*runHarness, *issue106NibClient) {
+	t.Helper()
 	nibFake := newIssue106NibClient()
 	h := newRunHarnessTunedWithDeps(t, runID, nil, func(opts *run.RunOptions) {
 		opts.NodeController = nil
@@ -475,9 +485,12 @@ func startIssue106SyncNibRunWithAdapter(
 		opts.RelayPublisher = nil
 		opts.GitAdapter = adapter
 	})
+	for key, value := range cfgValues {
+		h.cfgMgr.values[key] = value
+	}
 	h.gitAdapter = adapter.fakeGitAdapter
 	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, runID, map[string]string{
-		"main.sofa.hcl": branchSyncPlan,
+		"main.sofa.hcl": hclBody,
 	})
 	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
 		RunID:       runID,
@@ -494,6 +507,7 @@ type issue106GitCall struct {
 	repo   string
 	ref    string
 	detail string
+	token  string
 }
 
 // issue106RecordingGitAdapter wraps the standard fake with target-scoped call recording and the
@@ -505,6 +519,7 @@ type issue106RecordingGitAdapter struct {
 	calls          []issue106GitCall
 	probeFailures  map[string]int
 	loseAnchorOnce map[string]bool
+	requiredTokens map[string]string
 }
 
 func newIssue106RecordingGitAdapter() *issue106RecordingGitAdapter {
@@ -535,6 +550,52 @@ func (a *issue106RecordingGitAdapter) loseNextAnchorResponse(repoURL, targetRef 
 	a.loseAnchorOnce[repoURL+"\x00"+targetRef] = true
 }
 
+func (a *issue106RecordingGitAdapter) requireToken(repoURL, targetRef, token string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.requiredTokens == nil {
+		a.requiredTokens = make(map[string]string)
+	}
+	a.requiredTokens[repoURL+"\x00"+targetRef] = token
+}
+
+func (a *issue106RecordingGitAdapter) checkRequiredToken(
+	repoURL, targetRef string, auth git.AuthConfig,
+) error {
+	a.mu.Lock()
+	want := a.requiredTokens[repoURL+"\x00"+targetRef]
+	a.mu.Unlock()
+	if want == "" {
+		return nil
+	}
+	if auth.TokenRef == nil || *auth.TokenRef != want {
+		return errors.New("private repo requires authentication")
+	}
+	return nil
+}
+
+func issue106AuthToken(auth git.AuthConfig) string {
+	if auth.TokenRef == nil {
+		return ""
+	}
+	return *auth.TokenRef
+}
+
+func (a *issue106RecordingGitAdapter) authTokensFor(repoURL, targetRef string) []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]string, 0, len(a.calls))
+	for _, call := range a.calls {
+		if call.repo != repoURL || call.ref != targetRef {
+			continue
+		}
+		if call.op == "anchor" || call.op == "probe" {
+			out = append(out, call.token)
+		}
+	}
+	return out
+}
+
 func (a *issue106RecordingGitAdapter) callsFor(repoURL, targetRef string) []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -556,7 +617,13 @@ func (a *issue106RecordingGitAdapter) callsFor(repoURL, targetRef string) []stri
 func (a *issue106RecordingGitAdapter) AnchorBranchAtCommit(
 	ctx context.Context, repoURL, commitSHA, targetBranch, expectedOldSHA string, auth git.AuthConfig,
 ) error {
-	a.record(issue106GitCall{op: "anchor", repo: repoURL, ref: targetBranch, detail: expectedOldSHA})
+	a.record(issue106GitCall{
+		op: "anchor", repo: repoURL, ref: targetBranch, detail: expectedOldSHA,
+		token: issue106AuthToken(auth),
+	})
+	if err := a.checkRequiredToken(repoURL, targetBranch, auth); err != nil {
+		return err
+	}
 	key := repoURL + "\x00" + targetBranch
 	a.mu.Lock()
 	loseResponse := a.loseAnchorOnce[key]
@@ -574,7 +641,13 @@ func (a *issue106RecordingGitAdapter) AnchorBranchAtCommit(
 func (a *issue106RecordingGitAdapter) BranchContainsSHA(
 	ctx context.Context, repoURL, remoteBranch, targetSHA string, auth git.AuthConfig,
 ) (string, bool, error) {
-	a.record(issue106GitCall{op: "probe", repo: repoURL, ref: remoteBranch, detail: targetSHA})
+	a.record(issue106GitCall{
+		op: "probe", repo: repoURL, ref: remoteBranch, detail: targetSHA,
+		token: issue106AuthToken(auth),
+	})
+	if err := a.checkRequiredToken(repoURL, remoteBranch, auth); err != nil {
+		return "", false, err
+	}
 	key := repoURL + "\x00" + remoteBranch
 	a.mu.Lock()
 	remaining := a.probeFailures[key]
@@ -795,6 +868,93 @@ func TestIssue106SyncPromotionFailureRemainsRetryable(t *testing.T) {
 	assert.Equal(t, node.StatusSucceeded, rec.Status)
 	assert.False(t, rec.WorkPromotionPending)
 	assert.Equal(t, 2, nibFake.submittedCount(), "downstream worker.w2 must dispatch only after the retry confirms")
+}
+
+// TestIssue106SyncPrivatePromotionRecoversWithResolvedCredentials proves the synchronous remote-tip
+// reconciliation after an uncertain push uses the target repository's resolved credentials and
+// never persists or logs the plaintext value.
+func TestIssue106SyncPrivatePromotionRecoversWithResolvedCredentials(t *testing.T) {
+	const (
+		runID         = "qc106-batch-private_sync_promotion_recovers_with_resolved_credentials"
+		tokenKey      = "QC106_PAT"
+		resolvedToken = "synthetic-qc106-token-78804"
+	)
+	var logBuf bytes.Buffer
+	previousLogs := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previousLogs) })
+
+	adapter := newIssue106RecordingGitAdapter()
+	plan := strings.Replace(branchSyncPlan,
+		"  branch = \"main\"\n}",
+		"  branch    = \"main\"\n  token_ref = \"QC106_PAT\"\n}", 1)
+	require.Contains(t, plan, `token_ref = "QC106_PAT"`)
+	h, nibFake := startIssue106SyncNibRunWithPlan(
+		t, runID, plan, adapter, map[string]string{tokenKey: resolvedToken})
+
+	candidate := runner.AttemptScopedBranch(git.CandidateBranchName(runID, "worker.w1", 1), 1, 1)
+	workRef := git.WorkBranchName(runID, "worker.w1")
+	h.gitAdapter.setBranchSHA(issue106RepoURL, candidate, issue106SHAW1)
+	h.gitAdapter.failAnchorOnce(issue106RepoURL, workRef)
+	adapter.requireToken(issue106RepoURL, workRef, resolvedToken)
+	nibFake.completeSubmitted(1)
+
+	resp, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "issue106_private_promotion_failure"})
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusRunning, resp.Status)
+	assert.Equal(t, run.RunStatusRunning, qcRunStatus(t, h))
+	rec := issue106ReadPersistedNode(t, h, "worker.w1")
+	assert.Equal(t, node.StatusRunning, rec.Status)
+	assert.True(t, rec.WorkPromotionPending)
+	assert.Equal(t, issue106SHAW1, rec.CommitSHA)
+	promo, ok := issue106ReadPersistedPromotion(t, h, workRef)
+	require.True(t, ok)
+	assert.Equal(t, issue106SHAW1, promo.InFlightSHA,
+		"an authenticated failed push must preserve the in-flight marker until the remote tip is probed")
+	assert.NotEmpty(t, promo.LastError)
+	_, anchored := h.gitAdapter.knownBranch(issue106RepoURL, workRef)
+	assert.False(t, anchored, "the failed authenticated push must not confirm the shared work ref")
+	assert.Equal(t, []string{"anchor()"}, adapter.callsFor(issue106RepoURL, workRef))
+	assert.Equal(t, []string{resolvedToken}, adapter.authTokensFor(issue106RepoURL, workRef))
+	assert.Equal(t, 1, nibFake.submittedCount(),
+		"a failed private promotion must not dispatch downstream worker.w2")
+
+	h.clock.Advance(36 * time.Second)
+	resp, err = h.runActor.Reconcile(
+		h.ctx, &run.ReconcileReq{Reason: "issue106_private_promotion_retry"})
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusRunning, resp.Status)
+
+	rec = issue106ReadPersistedNode(t, h, "worker.w1")
+	assert.Equal(t, node.StatusSucceeded, rec.Status)
+	assert.False(t, rec.WorkPromotionPending)
+	assert.Equal(t, issue106SHAW1, rec.CommitSHA)
+	tip, ok := h.gitAdapter.knownBranch(issue106RepoURL, workRef)
+	require.True(t, ok)
+	assert.Equal(t, issue106SHAW1, tip)
+	assert.Equal(t, 2, nibFake.submittedCount())
+	assert.Equal(t, []string{"anchor()", "probe", "anchor()"}, adapter.callsFor(issue106RepoURL, workRef),
+		"recovery must probe the remote tip with credentials before re-pushing")
+	assert.Equal(t, []string{resolvedToken, resolvedToken, resolvedToken},
+		adapter.authTokensFor(issue106RepoURL, workRef),
+		"every target operation must receive the resolved credential")
+	promo, ok = issue106ReadPersistedPromotion(t, h, workRef)
+	require.True(t, ok)
+	assert.Equal(t, issue106SHAW1, promo.PromotedSHA)
+	assert.Empty(t, promo.InFlightSHA)
+
+	h.runSM.mu.Lock()
+	persisted := make([][]byte, 0, len(h.runSM.persisted))
+	for _, raw := range h.runSM.persisted {
+		persisted = append(persisted, append([]byte(nil), raw...))
+	}
+	h.runSM.mu.Unlock()
+	for _, raw := range persisted {
+		assert.NotContains(t, string(raw), resolvedToken,
+			"resolved credentials must never be persisted in actor state")
+	}
+	assert.NotContains(t, logBuf.String(), resolvedToken,
+		"resolved credentials must never be logged")
 }
 
 // TestIssue106SyncLostPromotionReconcilesRemoteTipBeforeRetry locks in Issue #106 R1's lost-push
