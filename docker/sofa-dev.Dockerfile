@@ -95,3 +95,48 @@ RUN set -eux; \
     apt-get install -y --no-install-recommends openjdk-21-jre-headless; \
     rm -rf /var/lib/apt/lists/*; \
     java -version
+
+# 7. Wrap gopls to auto-reuse a warm per-container daemon (-remote=auto -remote.listen.timeout=15m)
+#    for standard queries/refactors when GOOS/GOARCH/GOFLAGS are unset, and pre-warm GOCACHE
+#    (standard library normal + race + heavy direct dependencies) and gopls's content-addressed
+#    filecache so fresh epoch containers start warm without 60s+ cold builds.
+RUN set -eux; \
+    mv /go/bin/gopls /go/bin/gopls.real; \
+    printf '%s\n' \
+      '#!/bin/sh' \
+      'if [ -n "${GOOS:-}" ] || [ -n "${GOARCH:-}" ] || [ -n "${GOFLAGS:-}" ]; then' \
+      '  exec /go/bin/gopls.real "$@"' \
+      'fi' \
+      'for arg in "$@"; do' \
+      '  case "$arg" in' \
+      '    -remote|-remote=*|--remote|--remote=*)' \
+      '      exec /go/bin/gopls.real "$@"' \
+      '      ;;' \
+      '  esac' \
+      'done' \
+      'case "${1:-}" in' \
+      '  references|definition|implementation|call_hierarchy|workspace_symbol|symbols|rename|imports|format|check|codeaction|hover|signature|folding_ranges|highlight|links|semtok|stats)' \
+      '    exec /go/bin/gopls.real -remote=auto -remote.listen.timeout=15m "$@"' \
+      '    ;;' \
+      '  *)' \
+      '    exec /go/bin/gopls.real "$@"' \
+      '    ;;' \
+      'esac' \
+      > /go/bin/gopls; \
+    chmod 0755 /go/bin/gopls; \
+    ln -sf /go/bin/gopls /usr/local/bin/gopls; \
+    gopls version
+
+COPY go.mod go.sum /tmp/go-warmup/
+RUN set -eux; \
+    cd /tmp/go-warmup; \
+    go build std; \
+    go build -race std; \
+    go mod download; \
+    printf 'package warmup\n\nimport (\n\t_ "github.com/dapr/go-sdk/client"\n\t_ "github.com/go-chi/chi/v5"\n\t_ "github.com/hashicorp/hcl/v2"\n\t_ "github.com/spf13/cobra"\n\t_ "github.com/stretchr/testify/require"\n\t_ "google.golang.org/grpc"\n\t_ "google.golang.org/protobuf/proto"\n)\n' > warmup.go; \
+    go build ./...; \
+    go build -race ./...; \
+    /go/bin/gopls.real check warmup.go || true; \
+    cd /; \
+    rm -rf /tmp/go-warmup /go/pkg/mod; \
+    chmod -R a+rwX /root/.cache

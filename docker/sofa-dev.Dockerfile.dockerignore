@@ -1,3 +1,5 @@
 *
 !web/package.json
 !web/package-lock.json
+!go.mod
+!go.sum

@@ -12,6 +12,8 @@ metadata:
 
 In `sofa`, `gopls` is invoked directly via the **`gopls` CLI** (no MCP server required). For multi-step structural refactors (`nib/` extraction, cycle-breaking, bulk rewrites), pair this skill with `golang-refactoring`.
 
+> **Daemon mode (avoid cold starts):** Prefer `gopls -remote=auto -remote.listen.timeout=15m <subcommand> ...` so a warm background `gopls` daemon stays resident in memory (~0.2s per call instead of 5–15s cold starts on every invocation). Note that the `sofa-dev` sandbox image wraps `gopls` to inject `-remote=auto -remote.listen.timeout=15m` automatically for standard queries when `GOOS`/`GOARCH`/`GOFLAGS` are unset. When overriding `GOOS` or `GOFLAGS` (e.g. `-tags=formal`), omit `-remote` so the default daemon view is not polluted.
+
 ## Core CLI Workflows
 
 ### Read Workflow (Understand Before Editing)
