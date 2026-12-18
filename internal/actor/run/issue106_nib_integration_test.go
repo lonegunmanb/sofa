@@ -280,10 +280,6 @@ func TestIssue106_BareRepoNibWorkerPromotionFailureBlocksDownstream(t *testing.T
 	adapter.setFailTarget("")
 	for i := 0; i < 10; i++ {
 		pump("issue106-fail-recover")
-		t.Logf("recover pump %d: failures=%d submitted=%d w1=%s run=%s work=%q",
-			i, adapter.failureCount(), nibFake.submittedCount(),
-			qcNodeSummary(t, h, "worker.a").Status, qcRunStatus(t, h),
-			issue106BareRevParse(t, bareDir, "refs/heads/"+workRefA))
 	}
 	require.Equal(t, 2, nibFake.submittedCount(), "a retried promotion must unblock worker.b once it succeeds")
 	assert.Equal(t, shaA, itBareRevParse(t, bareDir, "refs/heads/"+workRefA))
@@ -418,25 +414,33 @@ func TestIssue106_BareRepoNibMergeBaseParityAndWorkPromotion(t *testing.T) {
 		GitAdapter:    git.NewCLIAdapter(git.CLIAdapterOptions{}),
 		SandboxEngine: &itSandboxEngine{},
 	}
-	scopedMergeTarget := runner.AttemptScopedBranch(git.WorkBranchName(runID, "merge.integrate"), 1, 1)
 	mergeDigests := make(map[string]issue106MergeDigest, 2)
+	mergeGenerations := map[string]uint64{"worker.a": 101, "worker.b": 102}
 	for _, source := range []string{"worker.a", "worker.b"} {
 		enq := enqueues[source]
+		generation := mergeGenerations[source]
 		assigned := nibworker.AssignedTask{
 			TaskID:     "issue106-merge-" + source,
 			LeaseID:    "issue106-lease-" + source,
 			LeaseKey:   "issue106-lease-key",
-			Generation: 1,
+			Generation: generation,
 			Attempt:    1,
-			Spec:       model.TaskSpec{TaskID: "issue106-merge-" + source, Generation: 1},
+			Spec:       model.TaskSpec{TaskID: "issue106-merge-" + source, Generation: generation},
+		}
+		basedSource := enq.BasedSource
+		baseSHA := enq.BaseSHA
+		if source == "worker.b" {
+			// MergeActor chains each ticket in a merge epoch onto the previous ticket's target.
+			basedSource = mergeDigests["worker.a"].TargetBranch
+			baseSHA = mergeDigests["worker.a"].LatestTargetSHA
 		}
 		req := runner.MergeCandidateRequest{
 			RunID:              runID,
 			MergeNodeAddr:      "merge.integrate",
 			Epoch:              1,
 			RepoURL:            bareDir,
-			BasedSource:        enq.BasedSource,
-			BaseSHA:            enq.BaseSHA,
+			BasedSource:        basedSource,
+			BaseSHA:            baseSHA,
 			CandidateBranch:    enq.CandidateBranch,
 			CandidateCommitSHA: enq.CandidateCommitSHA,
 			Strategy:           enq.Strategy,
@@ -454,23 +458,25 @@ func TestIssue106_BareRepoNibMergeBaseParityAndWorkPromotion(t *testing.T) {
 		require.Len(t, store.saved, 1)
 		var digest issue106MergeDigest
 		require.NoError(t, json.Unmarshal(store.saved[0].Data, &digest))
-		assert.Equal(t, scopedMergeTarget, digest.TargetBranch,
-			"the nib merge executor must write its attempt-scoped work ref")
+		wantTarget := runner.AttemptScopedBranch(git.CandidateBranchName(runID, "merge.integrate", 1), generation, 1)
+		assert.Equal(t, wantTarget, digest.TargetBranch,
+			"the nib merge executor must write an attempt-scoped target outside sofa/work")
 		assert.Equal(t, enq.CandidateBranch, digest.CandidateBranch)
 		assert.NotEmpty(t, digest.MergedCommitSHA)
+		assert.Equal(t, digest.MergedCommitSHA, issue106BareRevParse(t, bareDir, "refs/heads/"+digest.TargetBranch))
 		mergeDigests[source] = digest
 	}
 
 	for _, source := range []string{"worker.a", "worker.b"} {
 		digest := mergeDigests[source]
-		noticeResp, err := h.runActor.OnMergeCandidateResult(h.ctx, &actormerge.MergeCandidateNotification{
+		_, err := h.runActor.OnMergeCandidateResult(h.ctx, &actormerge.MergeCandidateNotification{
 			RunID:           runID,
 			MergeNodeAddr:   "merge.integrate",
 			MergeEpoch:      1,
 			SourceNodeAddr:  source,
 			SourceEpoch:     1,
 			CandidateBranch: enqueues[source].CandidateBranch,
-			TargetBranch:    scopedMergeTarget,
+			TargetBranch:    digest.TargetBranch,
 			Result: runner.MergeCandidateResult{
 				Status:          runner.MergeStatusSucceeded,
 				TargetBranch:    digest.TargetBranch,
@@ -480,20 +486,8 @@ func TestIssue106_BareRepoNibMergeBaseParityAndWorkPromotion(t *testing.T) {
 			OccurredAt: time.Now().UTC(),
 		})
 		require.NoError(t, err)
-		t.Logf("merge notice %s resp=%+v", source, noticeResp)
 		pump("issue106-merge-notice-" + source)
-		state := loadPersistedRunStateMap(t, h.runSM)
-		mr := persistedNodeRecord(t, state, "merge.integrate")
-		t.Logf("after %s: mr=%v wpromos=%v", source, mr, state["work_promotions"])
 	}
-
-	finalInside := issue106BareRevParse(t, bareDir, "refs/heads/"+scopedMergeTarget)
-	if finalInside == "" {
-		// The scoped branch is only an internal work ref; confirm the merge notification recorded
-		// the final integrated commit from the scoped branch before promotion.
-		finalInside = mergeDigests["worker.b"].MergedCommitSHA
-	}
-	assert.NotEmpty(t, finalInside)
 
 	require.Eventually(t, func() bool {
 		pump("issue106-merge-promote")

@@ -283,7 +283,7 @@ func mergeDigestFor(payload SofaMergeTaskPayload, scope attemptScope, result Mer
 	}
 	targetBranch := strings.TrimSpace(result.TargetBranch)
 	if targetBranch == "" {
-		targetBranch = git.WorkBranchName(payload.RunID, payload.MergeNodeAddr)
+		targetBranch = git.CandidateBranchName(payload.RunID, payload.MergeNodeAddr, payload.Epoch)
 	}
 	gatekeeperFailure := ""
 	if result.GatekeeperFailure != nil {

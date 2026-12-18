@@ -45,8 +45,12 @@ Two live nib-mode failures break chained and merged runs:
   generation/attempt-scoped variant.
 - Candidate branches supplied to merge remain exact `sofa/candidate/...` refs and are verified against
   their approved commit SHA before integration.
-- On success, the merge executor publishes/promotes the merged result on
-  `sofa/work/<run>/<node>` so downstream `preserve`/workers can consume it.
+- Attempt-scoped merge target writes live outside `sofa/work/` (in
+  `sofa/candidate/<run>/<node>/g<gen>-a<att>/e<epoch>`) so they never collide with the shared
+  `sofa/work/<run>/<node>` ref (Git D/F lock).
+- On success, the merge executor's final integrated commit is promoted to shared
+  `sofa/work/<run>/<node>` before the merge node becomes `SUCCEEDED`, so downstream
+  `preserve`/workers can consume it. Legacy unscoped merge targets keep immediate success.
 
 ### R3 — Backward compatibility and isolation
 

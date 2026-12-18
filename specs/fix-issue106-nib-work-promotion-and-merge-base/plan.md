@@ -15,11 +15,12 @@
 
 | Old flag / caller / field | Current behavior | New destination |
 | --- | --- | --- |
-| `nibTerminalAdoption` (Status/OutcomeDigest/ArtifactRefs only) | Marks node `SUCCEEDED` without candidate branch/SHA, bypassing work promotion | Extend durable terminal outcome adoption with candidate ref/SHA decoded from the terminal worker outcome; gate `SUCCEEDED` on promotion |
-| `applyNibTerminalAdoptionLocked` | Sets `rec.Status = SUCCEEDED` immediately on `TaskStatusSucceeded` | Records candidate intent and defers `SUCCEEDED` until `sofa/work/...` promotion is confirmed |
-| `RunActor.planWorkPromotionsLocked` | Promotes on `SUCCEEDED` after the fact | Drives the promotion gate for nib-adopted workers before `SUCCEEDED`/downstream dispatch |
-| `sofa/base/<run>/<node>` anchor (`ensureBaseAnchorLocked`) | Published without generation/attempt suffix | Preserved as authoritative base ref; merge dispatch must pass this exact ref |
-| `attemptScope.scopeBranch` / merge `PrepareWorkspace` | Rewrites managed `sofa/base/...` into `sofa/base/.../g<gen>-a<att>` | Keep attempt scoping for candidate/work writes, exclude published `sofa/base/<run>/<node>` from rewrite (or pass unscoped exact ref) |
+| `nibTerminalAdoption` (Status/OutcomeDigest/ArtifactRefs only) | Marks node `SUCCEEDED` without candidate branch/SHA, bypassing work promotion | Carries `Generation`/`Attempt`; `applyNibTerminalAdoptionLocked` derives the attempt-scoped `sofa/candidate/<run>/<node>/g<gen>-a<att>/e<epoch>` ref via `gitx.CandidateBranchName` + `runner.AttemptScopedBranch`, sets `CandidateBranch`, `WorkBranch`, `CommitSHA=""`, `WorkPromotionPending=true`, and keeps the node `RUNNING` |
+| `applyNibTerminalAdoptionLocked` | Sets `rec.Status = SUCCEEDED` immediately on `TaskStatusSucceeded` | Defers `SUCCEEDED` until `finalizeWorkPromotionPendingLocked` confirms the shared `sofa/work/...` ref at `CommitSHA`; `Attempt==0`/diverge/empty-repo keep immediate legacy success |
+| `GitOpResolveWorkCandidate` (new) | Candidate branch was never resolved before promotion | `DefaultTaskDispatcher.runGitOp` calls `ResolveBranchSHA`; success records `CommitSHA`, failure stays retryable/non-fatal and keeps the node non-`SUCCEEDED` |
+| `RunActor.planWorkPromotionsLocked` | Promotes only after `SUCCEEDED` | Includes `WorkPromotionPending` nodes, resolves candidate SHA first, launches `GitOpPublishWorkPromotion` (or synchronous legacy action), and gates node finalization/downstream dispatch on `workPromotionPublished` |
+| `sofa/base/<run>/<node>` anchor (`ensureBaseAnchorLocked`) | Published without generation/attempt suffix | Preserved as authoritative base ref; `nib_task_bridge` passes this exact ref and `attemptScope.scopeBranch`/`scopeBranchWrite` exclude `sofa/base/` via `isDurableBaseAnchor` |
+| Merge attempt target branch (`sofa/work/<run>/<merge>/g<gen>-a<att>`) | Collides with the shared `sofa/work/<run>/<merge>` ref (Git D/F lock) | `scopedMergeTargetBranch` writes `sofa/candidate/<run>/<merge>/g<gen>-a<att>/e<epoch>` when `AttemptScope` is set; `mergeDigestFor` fallback matches; RunActor recognizes it via `mergeBranchNeedsPromotionToShared` and promotes the final integrated commit to shared `sofa/work/<run>/<merge>` before merge `SUCCEEDED` |
 | `candidateBranchForSource` / merge source selection | Uses `rec.CandidateBranch` or derives `sofa/candidate/...` | Preserved; gated by confirmed promotion where required by downstream semantics |
 | Legacy `NodeActor` outcome path (`applyNodeOutcomeFields`) | Unchanged | Unchanged (backward compatibility) |
 
@@ -44,7 +45,11 @@
    - Ensure merge task initial base ref is `sofa/base/<run>/<node>` (exact published anchor).
    - Ensure `attemptScope` does not suffix `sofa/base/<run>/<node>` with `/g<gen>-a<att>`; attempt-scoped
      writes still apply to candidates/work refs.
-   - Verify merge result promotion to `sofa/work/<run>/<node>`.
+   - Move attempt-scoped merge target writes out of `sofa/work/` into the candidate namespace
+     (`sofa/candidate/<run>/<node>/g<gen>-a<att>/e<epoch>`) so the shared `sofa/work/<run>/<node>` ref
+     can be promoted without a Git directory/file lock conflict.
+   - Verify merge result promotion to shared `sofa/work/<run>/<node>` before merge `SUCCEEDED` and
+     before downstream `preserve` consumption.
 4. **Tests**
    - Add real bare-repo integration tests in `tests/integration/` (and focused unit tests in
      `internal/actor/run` / `internal/worker/runner`) covering the acceptance scenarios.

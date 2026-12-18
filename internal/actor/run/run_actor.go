@@ -5215,7 +5215,7 @@ func mergeNeedsWorkPromotion(rec *nodeStateRecord) bool {
 	candidate := canonicalBranchName(rec.CandidateBranch)
 	shared := canonicalBranchName(rec.WorkBranch)
 	return candidate != "" && shared != "" && candidate != shared &&
-		strings.HasPrefix(candidate, "sofa/work/")
+		strings.HasPrefix(shared, "sofa/work/")
 }
 
 func collectMergeReworkAdvanceLocked(st *persistedRunState) []mergeReworkAdvanceAction {
@@ -7211,7 +7211,7 @@ func applyMergeCompletedNotice(st *persistedRunState, mRec *nodeStateRecord, not
 	if view.rawBranch != "" {
 		mRec.TargetBranch = view.rawBranch
 		shared := gitx.WorkBranchName(runBranchNamespaces, st.RunID, mRec.CanonicalAddress)
-		if isScopedWorkDescendant(view.rawBranch, shared) {
+		if mergeBranchNeedsPromotionToShared(view.rawBranch, shared, st.RunID, mRec.CanonicalAddress) {
 			mRec.CandidateBranch = view.rawBranch
 			mRec.WorkBranch = shared
 		} else {
@@ -7241,6 +7241,45 @@ func isScopedWorkDescendant(rawBranch, shared string) bool {
 	raw := canonicalBranchName(rawBranch)
 	shared = canonicalBranchName(shared)
 	return shared != "" && strings.HasPrefix(raw, shared+"/")
+}
+
+// mergeBranchNeedsPromotionToShared reports whether a merge task's attempt-scoped target
+// branch must be promoted to the shared sofa/work/<run>/<merge> ref. Attempt-scoped merge
+// targets live in the candidate namespace to avoid colliding with the shared ref.
+func mergeBranchNeedsPromotionToShared(rawBranch, shared, runID, nodeAddr string) bool {
+	raw := canonicalBranchName(rawBranch)
+	if isScopedWorkDescendant(raw, shared) {
+		return true
+	}
+	candidateRoot := strings.TrimSuffix(
+		canonicalBranchName(gitx.CandidateBranchName(runBranchNamespaces, runID, nodeAddr, 0)),
+		"/e0",
+	)
+	if !strings.HasPrefix(raw, candidateRoot+"/") {
+		return false
+	}
+	segment, _, _ := strings.Cut(strings.TrimPrefix(raw, candidateRoot+"/"), "/")
+	return isAttemptScopeBranchSegment(segment)
+}
+
+func isAttemptScopeBranchSegment(segment string) bool {
+	if !strings.HasPrefix(segment, "g") {
+		return false
+	}
+	generation, attempt, ok := strings.Cut(strings.TrimPrefix(segment, "g"), "-a")
+	if !ok || generation == "" || attempt == "" {
+		return false
+	}
+	return allASCIIDigits(generation) && allASCIIDigits(attempt)
+}
+
+func allASCIIDigits(value string) bool {
+	for index := 0; index < len(value); index++ {
+		if value[index] < '0' || value[index] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func applyMergeReworkNotice(
