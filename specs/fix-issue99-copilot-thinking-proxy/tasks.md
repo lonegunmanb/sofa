@@ -14,9 +14,9 @@
 ## Phase 2 — Implement `internal/thinkingproxy` (Green)
 
 - [x] T009 Implement `shim.go`: interfaces, activation, loopback listener/server/transport, ref-counted session cache, idempotent `Close`, `childEnv` protection, UDS/proxy wiring.
-- [x] T010 Implement `proxyenv.go` and `jsonutil.go`: stdlib proxy resolution/matching and raw JSON/text helpers.
+- [x] T010 Implement `proxyenv.go` and `jsonutil.go`: case-insensitive env overlay, `x/net/http/httpproxy` matcher parity, UDS override, and raw JSON/text helpers.
 - [x] T011 Implement `sse.go`: chunk-fed CRLF-capable SSE parser with 8 MiB event cap and no 64 KiB scanner limit.
-- [x] T012 Implement `cache.go`: bounded in-memory cache, negative/model-scoped state, symlink-safe atomic disk persistence with `os.Root`.
+- [x] T012 Implement `cache.go`: bounded in-memory cache with retained-string accounting, protocol/model-scoped negative state, private symlink-safe atomic disk persistence with `os.Root`, and serialized snapshot-to-rename saves.
 - [x] T013 Implement `proxy.go`: token/path validation, header filtering, request inspection with untouched fallback, upstream client/transport, streaming response pass-through and passive tee dispatch.
 - [x] T014 Implement `responses.go`: response SSE/JSON capture/dedup/backfill and request grouping/Trigger A/Trigger B/Rule 3 repairs.
 - [x] T015 Implement `anthropic.go`: response SSE/JSON block capture and request Trigger A/Trigger B/coalescing repairs.
@@ -32,5 +32,8 @@
 - [x] T019 Run `gofmt`/`gopls format` on changed Go files and inspect diffs for `funlen <= 80` / `gocognit <= 30`; split any long functions without `nolint`.
 - [x] T020 Run `golangci-lint run ./internal/thinkingproxy/... ./internal/server/...` in the plugin module and fix all findings.
 - [x] T021 Run `(cd plugins/sofa-harness-copilot && go test -race -count=1 ./...)` and confirm 100% pass.
-- [x] T022 Re-audit modified paths against allowed boundaries (no `errors.go`, `nib/**`, `proto/**`, `internal/**`, other plugins, or `go.mod` changes).
+- [x] T022 Re-audit modified paths against allowed boundaries (no `errors.go`, `nib/**`, `proto/**`, root `internal/**`, or other plugins; only the required `x/net` direct promotion in plugin `go.mod`).
 - [x] T023 Write `/.sofa/artifacts/summary.md` with mandatory `## Production Wiring` (exact `file:line`) and `## Rerun & Compat Tests` (exact test names), and mark tasks complete.
+- [x] T024 Add adversarial QC regression tests for proxy matcher parity, escaped URL, non-POST fidelity, cache isolation/bounds/private-disk/concurrent-save, 1:1 drain matching, capture ordering/completion, and SSE terminal ordering.
+- [x] T025 Add production gRPC/server regression tests proving the OpenSession endpoint survives the unary RPC and trimmed provider activation succeeds.
+- [x] T026 Run changed-package `go test -race -count=1` and `golangci-lint`, then finalize `summary.md` and mark QC tasks complete.

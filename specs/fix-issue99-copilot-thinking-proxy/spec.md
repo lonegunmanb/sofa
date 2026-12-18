@@ -16,7 +16,7 @@ Add a removable, zero-config, local loopback (`127.0.0.1:0`) transparent HTTP re
 ## Scope & Non-Goals
 
 - **In scope**: `plugins/sofa-harness-copilot/internal/thinkingproxy/**`, the single BYOK endpoint/cleanup seam in `plugins/sofa-harness-copilot/internal/server/server.go` plus its test, and `specs/fix-issue99-copilot-thinking-proxy/**`.
-- **Out of scope**: HCL schemas, `harness "copilot"` options, protobuf, root `internal/**`, `nib/**`, other plugins, `errors.go`, and `go.mod`/`go.sum` changes. The package uses Go standard library only.
+- **Out of scope**: HCL schemas, `harness "copilot"` options, protobuf, root `internal/**`, `nib/**`, other plugins, and `errors.go`. The package uses Go stdlib plus `golang.org/x/net/http/httpproxy`; `golang.org/x/net v0.61.0` is promoted from `// indirect` to a direct `require` in `plugins/sofa-harness-copilot/go.mod` with no version change, as required by Issue #99.
 
 ## Architectural Constraints
 
@@ -25,21 +25,21 @@ Add a removable, zero-config, local loopback (`127.0.0.1:0`) transparent HTTP re
 3. **Scoped automatic activation** (all fields whitespace-trimmed): only custom BYOK `openai` + `wire_api == "responses"` or `anthropic` with an `http(s)` `BaseURL`, and never for `transport == "websockets"`. Strictly zero sockets/goroutines and untouched `childEnv` for hosted Copilot (`provider == nil`), Azure, empty BaseURL, OpenAI `completions`/empty `wire_api`, and websockets.
 4. **Loopback security**: bind strictly to `127.0.0.1:0`; expose `http://127.0.0.1:<port>/_shim/<128-bit-hex><upstream-escaped-path>`; constant-time token check (`403` on mismatch); validate stripped path retains upstream base path and contains no `..` traversal; merge upstream and request queries; disable redirects (`http.ErrUseLastResponse`); forward auth/custom headers and bodies untouched; never log credentials or bodies.
 5. **Proxy & UDS routing**:
-   - No `http.ProxyFromEnvironment`. Resolve `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` from `os.Environ()` overlaid case-insensitively by `harness_env` (uppercase in `harness_env` overrides stale lowercase in process env and vice versa), with loopback upstream bypass.
+   - No `http.ProxyFromEnvironment`. Resolve `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` from `os.Environ()` overlaid case-insensitively by `harness_env` (uppercase in `harness_env` overrides stale lowercase in process env and vice versa), then delegate ordinary proxy selection to `golang.org/x/net/http/httpproxy.Config.ProxyFunc()` for exact `NO_PROXY`/port/subdomain/wildcard parity, with loopback upstream bypass.
    - Update `childEnv` `NO_PROXY` and `no_proxy` to include `127.0.0.1,localhost,::1`, preserving `*` verbatim.
    - Always rewrite `outReq.Host = upstreamURL.Host`.
    - When `SOFA_LLM_PROXY_SOCKET` is non-empty in the merged session env, dial Unix socket with `Proxy: nil`, force `outReq.URL.Scheme = "http"`, and set `Host`/`URL.Host` to `SOFA_LLM_PROXY_UPSTREAM` when set (else `upstreamURL.Host`).
 6. **Streaming & KV-cache preservation**:
    - Stream response bytes to the client with `http.Flusher` as they arrive; no full-body buffering for SSE.
-   - Chunk-fed SSE line parser without `bufio.Scanner` (64 KiB ceiling). Enforce `>= 8 MiB` per-event safety cap; skip only oversized events.
+   - Chunk-fed SSE line parser without `bufio.Scanner` (64 KiB ceiling). Enforce `>= 8 MiB` per-event safety cap; skip only oversized events. Dispatch only blank-line-terminated events, and commit terminal capture before flushing terminal bytes to clients.
    - Strip inbound `Accept-Encoding` and set `Transport.DisableCompression = true`; if upstream still compresses (`Content-Encoding` not empty/`identity`), bypass the tee parser and stream raw bytes + headers untouched.
    - No global `http.Client.Timeout` or server `WriteTimeout`; bound only dial and TLS handshake. Upstream dial/handshake errors return `502 Bad Gateway`.
-   - Parse top-level requests into `map[string]json.RawMessage`, preserving `tools`, `system`, `instructions`, and untouched `input[i]`/`messages[i]` elements byte-for-byte. If no repairs are needed, body > 64 MiB, or body is non-JSON, forward original bytes untouched. When rewritten, update `Content-Length` and strip static and `Connection`-listed hop-by-hop headers.
+   - Parse top-level requests into `map[string]json.RawMessage`, preserving `tools`, `system`, `instructions`, and untouched `input[i]`/`messages[i]` elements byte-for-byte. Only eligible `POST` requests are inspected/repaired/captured; non-POST bodies and lengths pass through unchanged. Preserve escaped base/request paths without double-joining. If no repairs are needed, body > 64 MiB, or body is non-JSON, forward original bytes untouched. When rewritten, update `Content-Length` and strip static and `Connection`-listed hop-by-hop headers.
 7. **Cache & persistence**:
-   - Bound per-session cache to `<= 512` turn entries and `<= 32 MiB`, guarded by `sync.RWMutex`.
-   - Record negative cache entries for call IDs / `tool_use.id`s from completed responses that genuinely contained zero reasoning/thinking blocks; never repair, fold, or clone onto them.
-   - Scope model-level observed-thinking state by request/response `model`.
-   - When `SessionStoreDirectory` is non-empty, persist/load `<SessionStoreDirectory>/thinkingproxy/<hex(sha256(sessionID))>.json` (`0700` dir, `0600` temp + atomic rename, symlink-safe via `os.Root`/`Lstat`, `io.LimitReader`, fail-open). When empty, keep cache strictly in-memory.
+   - Bound per-session cache to `<= 512` turn entries and `<= 32 MiB`, guarded by `sync.RWMutex`, counting all retained protocol/model/call-ID/block bytes.
+   - Record negative cache entries for call IDs / `tool_use.id`s only from completed responses that genuinely contained zero reasoning/thinking blocks; never repair, fold, or clone onto them. Fence lookup, conflict removal, and negative protection by protocol and request model.
+   - Scope model-level observed-thinking state by request model, preserving the request model identity when an upstream response resolves a model alias.
+   - When `SessionStoreDirectory` is non-empty, persist/load `<SessionStoreDirectory>/thinkingproxy/<hex(sha256(sessionID))>.json` (`0700` dir, `0600` temp + atomic rename, symlink-safe via `os.Root`/`Lstat`, `io.LimitReader`, fail-open). Serialize snapshot acquisition through rename so stale snapshots cannot overwrite newer state. When empty, keep cache strictly in-memory.
    - Preserve in-memory cache across in-process `ResumeSession` and same-ID replacements; rollback cleanly on `OpenSession` failure.
    - `Close()` is idempotent, cancels server `BaseContext`, calls `httpServer.Close()` (never `Shutdown`), and closes idle transport connections.
 
@@ -52,7 +52,7 @@ Add a removable, zero-config, local loopback (`127.0.0.1:0`) transparent HTTP re
 
 ### Passive response caching
 
-- **Responses API**: tee streaming SSE (`response.output_item.done`, `response.reasoning_text.delta`, `response.completed`) and non-streaming JSON. Deduplicate items within a response by `output_index` (fallback `item.id`) so `output_item.done` + `response.completed` never duplicate `[rs_1, rs_1]`. Backfill `content` from accumulated `reasoning_text.delta` when `done` omits it. Associate reasoning items with all `function_call.call_id`s in the response.
+- **Responses API**: tee streaming SSE (`response.output_item.done`, `response.reasoning_text.delta`, `response.completed`) and non-streaming JSON. Deduplicate items within a response by `output_index` (fallback `item.id`), reconcile done/completed snapshots retaining fields only present in the full completed item, and order by output index so `output_item.done` + `response.completed` never duplicate or reorder reasoning. Backfill `content` from accumulated `reasoning_text.delta` when `done` omits it. Associate reasoning items with all `function_call.call_id`s in the response only when the response is completed.
 - **Anthropic Messages API**: tee streaming SSE (`content_block_start`, `content_block_delta` for `thinking_delta`/`signature_delta`, `content_block_stop`, `message_stop`) and non-streaming JSON. Commit `thinking` only when `signature` is non-empty and `redacted_thinking` only with non-empty `data`; aborted streams never commit. Associate blocks with all `tool_use.id`s in the assistant message.
 
 ### Responses request repair
@@ -72,7 +72,7 @@ Add a removable, zero-config, local loopback (`127.0.0.1:0`) transparent HTTP re
 ## Acceptance Criteria
 
 - [ ] Only allowed paths are modified; zero HCL/proto/public config/other-plugin changes.
-- [ ] Self-contained stdlib-only `internal/thinkingproxy/` package; active by default in `server.New()` with `NoopShim`/`WithEndpointShim` override seam.
+- [ ] Self-contained `internal/thinkingproxy/` package using Go stdlib plus direct `golang.org/x/net/http/httpproxy`; active by default in `server.New()` with `NoopShim`/`WithEndpointShim` override seam.
 - [ ] Strict no-op (zero sockets/goroutines, untouched `childEnv`) for hosted Copilot, Azure, OpenAI `completions`/empty `wire_api`, `websockets`, and empty BaseURL with whitespace-trimmed fields.
 - [ ] Per-session case-insensitive proxy resolution, loopback bypass, `NO_PROXY` protection, universal `Host` rewrite, and plaintext HTTP-over-UDS forwarding tests (including `https://` BaseURL).
 - [ ] Loopback integration tests cover Responses Trigger A (single, parallel, web_search_call + function_call, SSE done/completed dedup, >64 KiB SSE line), Responses Trigger B (single/parallel drain readers, trailing drain after idle assistant message, array output), Rule 3 fallback & subagent/ZDR/negative-cache safety, Anthropic Trigger A (`thinking_delta` + `signature_delta`, `redacted_thinking`, `count_tokens`, aborted unsigned stream), Anthropic Trigger B (drain after tool_result, back-to-back drains, drain before next prompt, empty stdout, sibling text blocks, strict alternation/tool_result-first), KV byte-identity + `Accept-Encoding`/`Content-Length`, persistence/resume/rollback/close leak checks, and `-race`.

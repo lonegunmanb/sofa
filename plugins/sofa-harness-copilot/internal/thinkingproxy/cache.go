@@ -45,13 +45,14 @@ type persistedCache struct {
 }
 
 type sessionCache struct {
-	mu        sync.RWMutex
-	persistMu sync.Mutex
-	rootDir   string
-	fileName  string
-	turns     []*cacheTurn
-	models    []*modelCacheState
-	seq       uint64
+	mu            sync.RWMutex
+	persistMu     sync.Mutex
+	afterSnapshot func()
+	rootDir       string
+	fileName      string
+	turns         []*cacheTurn
+	models        []*modelCacheState
+	seq           uint64
 }
 
 func newSessionCache(rootDir, sessionID string) *sessionCache {
@@ -412,7 +413,11 @@ func (c *sessionCache) save() {
 	}
 	c.persistMu.Lock()
 	defer c.persistMu.Unlock()
-	data, err := json.Marshal(c.snapshot())
+	snap := c.snapshot()
+	if c.afterSnapshot != nil {
+		c.afterSnapshot()
+	}
+	data, err := json.Marshal(snap)
 	if err != nil || len(data) > maxCacheBytes {
 		return
 	}

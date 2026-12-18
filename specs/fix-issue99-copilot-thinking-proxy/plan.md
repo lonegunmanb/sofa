@@ -2,12 +2,14 @@
 
 ## Technical Context
 
-- **Language**: Go 1.27.3 (standard library only inside `internal/thinkingproxy`)
+- **Language**: Go 1.27.3 (Go stdlib plus `golang.org/x/net/http/httpproxy` inside `internal/thinkingproxy`)
 - **Module**: `plugins/sofa-harness-copilot` (isolated `go.mod`; no root/plugin schema changes)
 - **Changed paths**:
   - `plugins/sofa-harness-copilot/internal/thinkingproxy/**` (new package + tests)
   - `plugins/sofa-harness-copilot/internal/server/server.go` (single BYOK endpoint/cleanup seam)
   - `plugins/sofa-harness-copilot/internal/server/server_test.go` (seam tests)
+  - `plugins/sofa-harness-copilot/internal/server/qc_regression_test.go` (production gRPC/trimmed-provider regressions)
+  - `plugins/sofa-harness-copilot/go.mod` (promote existing `golang.org/x/net v0.61.0` to direct)
   - `specs/fix-issue99-copilot-thinking-proxy/**`
 - **Quality gates**: root `.golangci.yml` (`funlen <= 80`, `gocognit <= 30`, `errorlint`, `nilerr`, `noctx`, `bodyclose`, `durationcheck`, `nolintlint`), `gofmt`, changed-package `go test -race -count=1`, `golangci-lint run` in the plugin module.
 
@@ -27,12 +29,15 @@ Investigation commands used: `rg -n "ProviderConfig|BaseURL|CreateSession|CloseS
 | --- | --- | --- |
 | `Server` struct + `New(opts...)` (`server.go`) | No provider endpoint hook; `New()` has no shim state. | Add `endpointShim` field defaulting to `thinkingproxy.NewShim()`. Existing zero-arg `server.New()` keeps working and activates the shim automatically. |
 | `With*` options (`server.go`) | Existing options override client factory, CLI discovery, version, stop timeout. | Add `WithEndpointShim(shim thinkingproxy.ProviderEndpointShim)` only; nil argument ignored; adapts via `thinkingproxy.AsSessionShim`; all existing options unchanged. |
-| `OpenSession` (`server.go`) -> `buildProviderConfig` | `buildProviderConfig` returns `sdk.ProviderConfig` with raw `p.GetBaseUrl()`; called only by `OpenSession`. | Resolves `sessionID` once (resume ID, session ID, then UUID) before wrapping; passes it to `prepareCopilotClient` and `newManagedCopilotSession`; assigns `providerCfg.BaseURL = endpoint.BaseURL`; rolls back `endpoint.Close()` if `newManagedCopilotSession` fails; stores `managed.endpoint = endpoint`. Non-BYOK/empty/Azure/completions/websockets paths retain exact original `BaseURL` and `childEnv`. |
+| `OpenSession` (`server.go`) -> `buildProviderConfig` | `buildProviderConfig` returns `sdk.ProviderConfig` with raw `p.GetBaseUrl()`; called only by `OpenSession`. | Normalizes provider type/wire API/transport with `TrimSpace`/`ToLower` before validation and SDK mapping, while preserving raw `BaseURL` for inactive parity. Resolves `sessionID` once (resume ID, session ID, then UUID) before wrapping; passes it to `prepareCopilotClient` and `newManagedCopilotSession`; assigns `providerCfg.BaseURL = endpoint.BaseURL`; rolls back `endpoint.Close()` if `newManagedCopilotSession` fails; stores `managed.endpoint = endpoint`. Non-BYOK/empty/Azure/completions/websockets paths retain exact original `BaseURL` and `childEnv`. |
 | `prepareCopilotClient` (`server.go`) | Builds `childEnv` from `os.Environ()` + `req.GetHarnessEnv()`, calls `clientFactory`, then `client.Start`. | Calls `s.endpointShim.WrapSession` with `WrapOptions{ProviderType, WireAPI, BaseURL, Transport, HarnessEnv, ChildEnv, SessionID, SessionStoreDirectory}` after `childEnv` is built and before `clientFactory`; replaces `childEnv` with `endpoint.ChildEnv`; closes endpoint on `clientFactory`/`client.Start` failure and returns `*thinkingproxy.WrappedEndpoint` alongside existing values. |
 | `newManagedCopilotSession` / `managedSession` (`server.go`) | Constructs session metadata and resolves session ID; no shim cleanup handle. | Accepts the pre-resolved `sessionID`; `managedSession.endpoint` stores `*thinkingproxy.WrappedEndpoint` after construction. Existing session fields and host tools remain unchanged. |
 | `cleanupManagedSession` (`server.go`) | Cancels active turn, detaches listener, disconnects SDK, stops client; called from `CloseSession` and `storeSession` replacement. | Invokes idempotent `managed.endpoint.Close()` after existing teardown (safe when nil). Existing disconnect/stop/timeout semantics unchanged. |
 | `startCopilotSession` (`server.go`) | On ResumeSession/CreateSession error calls `client.Stop()` and returns classified error; on success calls `storeSession`. | On failure invokes `cleanupManagedSession(managed, s.sdkStopTimeout())`, which stops the client and closes the endpoint so no loopback socket/goroutine leaks. On success no premature close; session owns endpoint. |
 | `ResumeSession` (`server.go`) | Reconnects `managed.client` using `managed.resumeCfg`; replaces SDK session. | No new shim is created; `managed.resumeCfg.Provider.BaseURL` remains the wrapped loopback URL and the shim/cache stay alive across in-process resume. |
+| `WrappedEndpoint` lifetime (`thinkingproxy/shim.go`) | Loopback setup/listener lifecycle. | Setup observes the OpenSession context for cancellation, but an installed endpoint uses a background-managed lifetime that survives the unary RPC and is closed only through `Close()`/rollback/cleanup. |
+| `resolveProxyEnv` (`thinkingproxy/proxyenv.go`) | Proxy matching from merged env. | Case-insensitive per-session env overlay plus UDS override; ordinary selection delegates to `httpproxy.Config.ProxyFunc()` and requires `x/net` as a direct module dependency. |
+| `sessionCache.save` (`thinkingproxy/cache.go`) | Snapshot/marshal/write persistence. | Serialize snapshot acquisition, marshal, and atomic rename under `persistMu`; account for protocol/model/string bytes in 32 MiB bounds; enforce private `0700`/`0600` disk files or fail open. |
 | `storeSession` (`server.go`) | Replaces same-ID session and cleans previous with `cleanupManagedSession`. | Preserve cache across same-ID replacement via the shim's ref-counted in-memory session cache and/or disk persistence; previous cleanup releases only previous ref. |
 | `buildChildEnv` (`server.go`) | Merges `os.Environ()` + sorted `harness_env`, preserving order and stripping handshake vars; called only from `prepareCopilotClient`. | Unchanged for no-op paths. When shim activates, shim returns adjusted copy adding `NO_PROXY`/`no_proxy` loopback entries (preserving `*`), then `clientFactory` and `managed.childEnv` see the adjusted env. |
 | Existing provider tests (`server_test.go`) | `openai` + `responses` + `websockets` asserts raw `BaseURL`; nil provider asserts native Copilot; unsupported provider rejected. | Websockets/nil/unsupported remain strict no-ops, preserving assertions. New tests cover active wrapping, env adjustment, cleanup on failure/close, resume, and same-ID replacement. |
@@ -43,18 +48,18 @@ Investigation commands used: `rg -n "ProviderConfig|BaseURL|CreateSession|CloseS
 
 1. `shim.go`: `ProviderEndpointShim` (`Wrap(ctx, providerType, wireAPI, baseURL)`), `SessionEndpointShim` (`WrapSession(ctx, WrapOptions)`), `NoopShim`, `Shim`, `NewShim()`, `New()`, `Noop()`, activation checks, ref-counted cache lookup, `127.0.0.1:0` listener/server/transport creation, `WrappedEndpoint`/idempotent `Close()`, `childEnv` `NO_PROXY` handling, UDS/proxy env resolution.
 2. `proxy.go`: path token validation, request path/query mapping, header hop-by-hop filtering, 64 MiB body inspection cap with untouched streaming fallback, upstream `http.Client` (no timeout, no redirects, `DisableCompression`), 502 error mapping, SSE/JSON response streaming with `http.Flusher`, compressed-response bypass.
-3. `proxyenv.go`: stdlib-only case-insensitive `os.Environ()` + `harness_env` overlay, `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` parsing/matching, loopback bypass.
+3. `proxyenv.go`: case-insensitive `os.Environ()` + `harness_env` overlay and UDS override, delegating ordinary proxy matching to `golang.org/x/net/http/httpproxy.Config.ProxyFunc()` for exact parity.
 4. `sse.go`: chunk-fed SSE line/event parser with CRLF handling and 8 MiB per-event cap (no `bufio.Scanner`); shared by Responses and Anthropic passive response capture.
-5. `cache.go`: bounded per-session cache (`<= 512` turns, `<= 32 MiB`, `sync.RWMutex`), model-scoped observation/fallback state, negative entries, disk load/save (`os.Root` + `Lstat`, `0700`/`0600`, atomic rename, `io.LimitReader`, fail-open).
-6. `responses.go`: Responses API request inspection/turn grouping/trigger repair (Trigger A, Trigger B fold, Rule 3 clone) and SSE/JSON passive response learning with output-index/id dedup and delta backfill.
-7. `anthropic.go`: Anthropic Messages request repair (Trigger A prepend, Trigger B fold + user coalescing, `count_tokens`) and SSE/JSON passive block learning with signature/data validation.
+5. `cache.go`: bounded per-session cache (`<= 512` turns, `<= 32 MiB`, `sync.RWMutex`, all retained protocol/model/block/id bytes counted), protocol+model-scoped observation/fallback state and negative entries, private disk load/save (`os.Root` + `Lstat`, `0700`/`0600`, atomic rename, `io.LimitReader`, fail-open) with snapshot-to-rename serialization.
+6. `responses.go`: Responses API request inspection/turn grouping/trigger repair (Trigger A, Trigger B 1:1 fold, Rule 3 clone) and SSE/JSON passive response learning with output-index/id dedup, completed-field merge, ordered commit, completion-gated negative capture, and delta backfill.
+7. `anthropic.go`: Anthropic Messages request repair (Trigger A prepend, Trigger B 1:1 fold preserving unmatched siblings + user coalescing, `count_tokens`) and SSE/JSON passive block learning with signature/data validation and protocol/model scoping.
 8. `jsonutil.go`: raw JSON helpers, output text extraction, non-empty formatting, compact helpers.
 
 ### Server seam (`internal/server/server.go`)
 
 - `thinkingproxy.WrapOptions` carries provider type/wire API/base URL/transport, `HarnessEnv`, `ChildEnv`, `SessionID`, `SessionStoreDirectory`.
 - Server calls the shim after `buildChildEnv` and before `clientFactory`, assigns the returned `BaseURL` to `providerCfg`, passes returned `ChildEnv` to `clientFactory`, and stores the endpoint as `managed.endpoint`.
-- `WrappedEndpoint.Close()` is idempotent and invoked on every pre-`storeSession` failure and via `cleanupManagedSession` (covers `CloseSession` and same-ID replacement).
+- `WrappedEndpoint.Close()` is idempotent and invoked on every pre-`storeSession` failure and via `cleanupManagedSession` (covers `CloseSession` and same-ID replacement); installed endpoints survive the unary `OpenSession` RPC context.
 - `SessionID` is generated once in `OpenSession` if absent so disk cache paths match the eventual session ID.
 
 ## Protocol Details
@@ -77,8 +82,9 @@ Investigation commands used: `rg -n "ProviderConfig|BaseURL|CreateSession|CloseS
 
 ### Cache & Shutdown
 
-- Cache entries: turn records (protocol, model, call IDs, raw blocks, negative flag) plus model observation/fallback items. Mutation recomputes size and evicts oldest turns/items to hold `<= 512` turns and `<= 32 MiB`.
-- Persistence writes atomically on cache mutation/close when `SessionStoreDirectory` is non-empty; symlink escape is prevented with `os.OpenRoot` + `Lstat`; all I/O errors fail open.
+- Cache entries: turn records (protocol, model, call IDs, raw blocks, negative flag) plus model observation/fallback items. Mutation recomputes size including retained strings and evicts oldest turns/items to hold `<= 512` turns and `<= 32 MiB`.
+- Persistence writes atomically on cache mutation/close when `SessionStoreDirectory` is non-empty; snapshot acquisition through rename is serialized, symlink escape is prevented with `os.OpenRoot` + `Lstat`, directory/file modes are enforced as `0700`/`0600`, and all I/O errors fail open.
+- Request/response fidelity: only eligible POSTs are inspected/repaired; escaped base and request paths are preserved; SSE events dispatch only on blank-line completion and cache commits precede terminal flushes.
 - In-memory ref-counted session caches let same-ID replacements share state; `Close()` calls `context.CancelFunc`, `httpServer.Close()`, and `transport.CloseIdleConnections()` exactly once.
 
 ## Complexity Tracking

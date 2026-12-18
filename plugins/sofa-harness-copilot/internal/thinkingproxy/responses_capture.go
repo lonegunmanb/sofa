@@ -223,10 +223,6 @@ func (c *responsesCapture) registerItem(item *capturedResponsesItem) {
 	}
 }
 
-func (c *responsesCapture) commit() {
-	c.commitWithStatus(true)
-}
-
 func (c *responsesCapture) commitWithStatus(completed bool) {
 	if c.committed {
 		return
