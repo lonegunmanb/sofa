@@ -2,6 +2,7 @@ package run_test
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
@@ -330,4 +331,162 @@ func TestIssue106NibWorkerLostPromotionCallbackReconcilesRemoteTip(t *testing.T)
 		return nibFake.submittedCount() == 2
 	}, 10*time.Second, 2*time.Millisecond, "worker.w2 must dispatch after the reconciled promotion confirms")
 	assert.Equal(t, publish.Ref, replacement.Ref)
+}
+
+type issue106PersistedNode struct {
+	Status               node.NodeStatus `json:"status"`
+	WorkPromotionPending bool            `json:"work_promotion_pending"`
+	CommitSHA            string          `json:"commit_sha"`
+	CandidateBranch      string          `json:"candidate_branch"`
+}
+
+type issue106PersistedPromotion struct {
+	InFlightSHA string `json:"in_flight_sha"`
+	PromotedSHA string `json:"promoted_sha"`
+	LastError   string `json:"last_error"`
+}
+
+func startIssue106SyncNibRun(t *testing.T, runID string) (*runHarness, *issue106NibClient) {
+	t.Helper()
+	nibFake := newIssue106NibClient()
+	h := newRunHarnessTunedWithDeps(t, runID, nil, func(opts *run.RunOptions) {
+		opts.NodeController = nil
+		opts.NibBridge = run.NewNibTaskBridge(nibFake, func() time.Time { return time.Now().UTC() })
+		opts.TaskDispatcher = nil
+		opts.RelayPublisher = nil
+	})
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, runID, map[string]string{
+		"main.sofa.hcl": branchSyncPlan,
+	})
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, nibFake.submittedCount(), "start must submit worker.w1 through nib")
+	return h, nibFake
+}
+
+func issue106ReadPersistedNode(t *testing.T, h *runHarness, canon string) issue106PersistedNode {
+	t.Helper()
+	h.runSM.mu.Lock()
+	raw := make([][]byte, 0, len(h.runSM.persisted))
+	for _, data := range h.runSM.persisted {
+		raw = append(raw, append([]byte(nil), data...))
+	}
+	h.runSM.mu.Unlock()
+	for _, data := range raw {
+		var st struct {
+			Nodes map[string]issue106PersistedNode `json:"nodes"`
+		}
+		if err := json.Unmarshal(data, &st); err != nil || len(st.Nodes) == 0 {
+			continue
+		}
+		if rec, ok := st.Nodes[canon]; ok {
+			return rec
+		}
+	}
+	t.Fatalf("node %s not found in persisted run state", canon)
+	return issue106PersistedNode{}
+}
+
+func issue106ReadPersistedPromotion(t *testing.T, h *runHarness, targetRef string) (issue106PersistedPromotion, bool) {
+	t.Helper()
+	h.runSM.mu.Lock()
+	raw := make([][]byte, 0, len(h.runSM.persisted))
+	for _, data := range h.runSM.persisted {
+		raw = append(raw, append([]byte(nil), data...))
+	}
+	h.runSM.mu.Unlock()
+	for _, data := range raw {
+		var st struct {
+			WorkPromotions map[string]issue106PersistedPromotion `json:"work_promotions"`
+		}
+		if err := json.Unmarshal(data, &st); err != nil {
+			continue
+		}
+		for key, promo := range st.WorkPromotions {
+			if len(key) >= len(targetRef) && key[len(key)-len(targetRef):] == targetRef {
+				return promo, true
+			}
+		}
+	}
+	return issue106PersistedPromotion{}, false
+}
+
+func TestIssue106SyncCandidateResolutionFailureRemainsRetryable(t *testing.T) {
+	t.Parallel()
+	runID := "run-106-sync-resolve-retry"
+	h, nibFake := startIssue106SyncNibRun(t, runID)
+
+	candidate := runner.AttemptScopedBranch(git.CandidateBranchName(runID, "worker.w1", 1), 1, 1)
+	workRef := git.WorkBranchName(runID, "worker.w1")
+	h.gitAdapter.setBranchSHA(issue106RepoURL, candidate, issue106SHAW1)
+	h.gitAdapter.failResolveOnce(issue106RepoURL, candidate)
+	nibFake.completeSubmitted(1)
+
+	resp, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "issue106_sync_resolve_failure"})
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusRunning, resp.Status)
+	assert.Equal(t, run.RunStatusRunning, qcRunStatus(t, h))
+	rec := issue106ReadPersistedNode(t, h, "worker.w1")
+	assert.Equal(t, node.StatusRunning, rec.Status)
+	assert.True(t, rec.WorkPromotionPending, "a failed candidate resolution must preserve the promotion intent")
+	assert.Equal(t, candidate, rec.CandidateBranch)
+	assert.Empty(t, rec.CommitSHA, "the unresolved candidate must not acquire a synthetic commit")
+	assert.Equal(t, 1, nibFake.submittedCount(), "a failed resolution must not dispatch downstream worker.w2")
+	_, anchored := h.gitAdapter.knownBranch(issue106RepoURL, workRef)
+	assert.False(t, anchored, "no shared work ref may be published on a failed resolution")
+
+	resp, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "issue106_sync_resolve_retry"})
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusRunning, resp.Status)
+	sharedSHA, ok := h.gitAdapter.knownBranch(issue106RepoURL, workRef)
+	require.True(t, ok, "the retried resolution must promote the shared work ref")
+	assert.Equal(t, issue106SHAW1, sharedSHA)
+	rec = issue106ReadPersistedNode(t, h, "worker.w1")
+	assert.Equal(t, node.StatusSucceeded, rec.Status)
+	assert.False(t, rec.WorkPromotionPending)
+	assert.Equal(t, issue106SHAW1, rec.CommitSHA)
+	assert.Equal(t, 2, nibFake.submittedCount(), "downstream worker.w2 must dispatch after promotion confirms")
+}
+
+func TestIssue106SyncPromotionFailureRemainsRetryable(t *testing.T) {
+	t.Parallel()
+	runID := "run-106-sync-promote-retry"
+	h, nibFake := startIssue106SyncNibRun(t, runID)
+
+	candidate := runner.AttemptScopedBranch(git.CandidateBranchName(runID, "worker.w1", 1), 1, 1)
+	workRef := git.WorkBranchName(runID, "worker.w1")
+	h.gitAdapter.setBranchSHA(issue106RepoURL, candidate, issue106SHAW1)
+	h.gitAdapter.failAnchorOnce(issue106RepoURL, workRef)
+	nibFake.completeSubmitted(1)
+
+	resp, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "issue106_sync_promotion_failure"})
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusRunning, resp.Status)
+	assert.Equal(t, run.RunStatusRunning, qcRunStatus(t, h))
+	rec := issue106ReadPersistedNode(t, h, "worker.w1")
+	assert.Equal(t, node.StatusRunning, rec.Status)
+	assert.True(t, rec.WorkPromotionPending, "a failed promotion must keep the node promotion-pending")
+	assert.Equal(t, issue106SHAW1, rec.CommitSHA)
+	promo, ok := issue106ReadPersistedPromotion(t, h, workRef)
+	require.True(t, ok, "the failed promotion must remain in the durable ledger")
+	assert.Empty(t, promo.InFlightSHA, "a failed promotion must drop the in-flight marker so it retries immediately")
+	assert.NotEmpty(t, promo.LastError)
+	_, anchored := h.gitAdapter.knownBranch(issue106RepoURL, workRef)
+	assert.False(t, anchored, "the failed push must not confirm the shared work ref")
+	assert.Equal(t, 1, nibFake.submittedCount(), "a failed promotion must not dispatch downstream worker.w2")
+
+	resp, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "issue106_sync_promotion_retry"})
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusRunning, resp.Status)
+	sharedSHA, ok := h.gitAdapter.knownBranch(issue106RepoURL, workRef)
+	require.True(t, ok, "the retried promotion must confirm the shared work ref")
+	assert.Equal(t, issue106SHAW1, sharedSHA)
+	rec = issue106ReadPersistedNode(t, h, "worker.w1")
+	assert.Equal(t, node.StatusSucceeded, rec.Status)
+	assert.False(t, rec.WorkPromotionPending)
+	assert.Equal(t, 2, nibFake.submittedCount(), "downstream worker.w2 must dispatch only after the retry confirms")
 }

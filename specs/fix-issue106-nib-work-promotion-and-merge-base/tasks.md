@@ -37,3 +37,8 @@
 - [x] T010 Verify: run targeted `go test -race -count=1` for changed packages and `golangci-lint run` for
   changed packages (`go test -race -count=1 ./internal/worker/runner ./internal/actor/run` PASS;
   `golangci-lint run ./internal/worker/runner/... ./internal/actor/run/...` 0 issues; `nib/` untouched).
+- [x] T011 Sync-path retry regression: make synchronous (`TaskDispatcher == nil`) candidate-resolution
+  and promotion push failures non-fatal and retryable
+  (`TestIssue106SyncCandidateResolutionFailureRemainsRetryable`,
+  `TestIssue106SyncPromotionFailureRemainsRetryable`), asserting `RUNNING` status, preserved
+  `WorkPromotionPending`, no downstream dispatch, and exact-SHA confirmation on retry.

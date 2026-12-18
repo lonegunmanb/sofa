@@ -2812,10 +2812,10 @@ func (a *RunActor) publishReconcilePromotions(ctx context.Context, p *reconcileP
 	// The shared work ref is the promotion barrier: publish (or reconcile) it before any
 	// after-chain trap/action or downstream consumer can observe the epoch's commit.
 	if aErr := a.publishWorkCandidateResolves(ctx, p.plan.workCandidateResolves); aErr != nil {
-		return a.failReconcileRun(ctx, p.st, aErr, p.totals), nil
+		return a.handleSyncWorkPromotionFailure(ctx, p.st, aErr, p.totals)
 	}
 	if aErr := a.publishWorkPromotions(ctx, p.plan.promotions, p.plan.promotionReconciles); aErr != nil {
-		return a.failReconcileRun(ctx, p.st, aErr, p.totals), nil
+		return a.handleSyncWorkPromotionFailure(ctx, p.st, aErr, p.totals)
 	}
 	if len(p.plan.workCandidateResolves) > 0 {
 		a.mu.Lock()
@@ -2829,6 +2829,41 @@ func (a *RunActor) publishReconcilePromotions(ctx context.Context, p *reconcileP
 		a.mu.Unlock()
 	}
 	return nil, nil
+}
+
+// handleSyncWorkPromotionFailure keeps transient candidate-resolution and promotion failures
+// retryable: the node's promotion intent and the run's RUNNING status stay untouched, no gated
+// consumer dispatches in this pass, and a later reconcile retries the Git step.
+func (a *RunActor) handleSyncWorkPromotionFailure(
+	ctx context.Context,
+	st persistedRunState,
+	cause error,
+	totals reconcileTotals,
+) (*ReconcileResp, error) {
+	var retryErr *workPromotionRetryError
+	if !errors.As(cause, &retryErr) {
+		return nil, cause
+	}
+	a.mu.Lock()
+	latest := st
+	if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok {
+		latest = cur
+	}
+	a.mu.Unlock()
+	slog.Warn("run: work promotion retry scheduled",
+		"run_id", latest.RunID,
+		"error", retryErr.Error())
+	if a.isAsyncMode() {
+		a.wakeReconcileAsync(ctx, "work_promotion_retry")
+	} else {
+		a.scheduleReconcileReminder(ctx)
+	}
+	return &ReconcileResp{
+		RunID:           latest.RunID,
+		Status:          latest.Status,
+		DispatchedNodes: totals.dispatched,
+		EnqueuedMerges:  totals.enqueued,
+	}, nil
 }
 
 // failReconcileRun latches a run that failed outside a planning pass.

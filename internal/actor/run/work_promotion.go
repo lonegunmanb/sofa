@@ -50,6 +50,17 @@ func workPromotionKey(repoURL, targetRef string) string {
 	return gitx.NormalizeRepoURL(repoURL) + "\x00" + strings.TrimPrefix(targetRef, "refs/heads/")
 }
 
+// workPromotionRetryError marks a transient candidate-resolution or promotion failure. The
+// synchronous reconcile path keeps the node's promotion intent and the run RUNNING so a later
+// reconcile can retry instead of latching the run FAILED.
+type workPromotionRetryError struct {
+	err error
+}
+
+func (e *workPromotionRetryError) Error() string { return e.err.Error() }
+
+func (e *workPromotionRetryError) Unwrap() error { return e.err }
+
 func canonicalBranchName(branch string) string {
 	return strings.TrimPrefix(strings.TrimSpace(branch), "refs/heads/")
 }
@@ -439,14 +450,19 @@ func (a *RunActor) publishWorkPromotions(ctx context.Context, actions []workProm
 	}
 	promoter, ok := a.opts.GitAdapter.(promotionCapableGit)
 	if !ok {
-		return fmt.Errorf("git adapter %T cannot publish work promotions", a.opts.GitAdapter)
+		cause := fmt.Errorf("git adapter %T cannot publish work promotions", a.opts.GitAdapter)
+		if len(reconciles) > 0 {
+			return a.failWorkPromotion(ctx, reconciles[0].repoURL, reconciles[0].targetRef, reconciles[0].inFlightSHA, cause)
+		}
+		return a.failWorkPromotion(ctx, actions[0].repoURL, actions[0].targetRef, actions[0].sha, cause)
 	}
 	for _, rec := range reconciles {
 		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		tip, _, err := promoter.BranchContainsSHA(stepCtx, rec.repoURL, rec.targetRef, rec.inFlightSHA, nibexecutor.AuthConfig{})
 		cancel()
 		if err != nil {
-			return fmt.Errorf("reconcile work promotion %s: %w", rec.targetRef, err)
+			return a.failWorkPromotion(ctx, rec.repoURL, rec.targetRef, rec.inFlightSHA,
+				fmt.Errorf("reconcile work promotion %s: %w", rec.targetRef, err))
 		}
 		if err := a.foldWorkPromotionReconcile(ctx, rec.repoURL, rec.targetRef, tip); err != nil {
 			return err
@@ -455,19 +471,49 @@ func (a *RunActor) publishWorkPromotions(ctx context.Context, actions []workProm
 	for _, act := range actions {
 		auth, err := a.resolveWorkPromotionAuth(ctx, act.tokenRef, act.sshKeyRef)
 		if err != nil {
-			return err
+			return a.failWorkPromotion(ctx, act.repoURL, act.targetRef, act.sha, err)
 		}
 		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		err = promoter.AnchorBranchAtCommit(stepCtx, act.repoURL, act.sha, act.targetRef, act.expectedOldSHA, auth)
 		cancel()
 		if err != nil {
-			return fmt.Errorf("promote %s to %s: %w", act.sha, act.targetRef, err)
+			return a.failWorkPromotion(ctx, act.repoURL, act.targetRef, act.sha,
+				fmt.Errorf("promote %s to %s: %w", act.sha, act.targetRef, err))
 		}
 		if err := a.foldWorkPromotionSuccess(ctx, act.repoURL, act.targetRef, act.sha); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// failWorkPromotion clears the in-flight marker so the next reconcile relaunches the promotion
+// immediately, then reports the failure as retryable.
+func (a *RunActor) failWorkPromotion(ctx context.Context, repoURL, targetRef, inFlightSHA string, cause error) error {
+	if err := a.recordWorkPromotionFailure(ctx, repoURL, targetRef, inFlightSHA, cause); err != nil {
+		return err
+	}
+	return &workPromotionRetryError{err: cause}
+}
+
+// recordWorkPromotionFailure drops only the matching in-flight intent; a newer promotion intent
+// that replaced it must not be cleared by a stale failure.
+func (a *RunActor) recordWorkPromotionFailure(ctx context.Context, repoURL, targetRef, inFlightSHA string, cause error) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		return err
+	}
+	key := workPromotionKey(repoURL, targetRef)
+	promo, ok := st.WorkPromotions[key]
+	if !ok || promo.InFlightSHA != inFlightSHA {
+		return nil
+	}
+	promo.InFlightSHA = ""
+	promo.LastError = cause.Error()
+	st.WorkPromotions[key] = promo
+	return a.saveStateLocked(ctx, st)
 }
 
 // publishWorkCandidateResolves resolves every pending nib candidate branch after the actor lock is
@@ -478,22 +524,22 @@ func (a *RunActor) publishWorkCandidateResolves(ctx context.Context, actions []w
 		return nil
 	}
 	if a.opts.GitAdapter == nil {
-		return fmt.Errorf("git adapter is not configured")
+		return &workPromotionRetryError{err: fmt.Errorf("git adapter is not configured")}
 	}
 	for _, act := range actions {
 		auth, err := a.resolveWorkPromotionAuth(ctx, act.tokenRef, act.sshKeyRef)
 		if err != nil {
-			return err
+			return &workPromotionRetryError{err: err}
 		}
 		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		sha, resolveErr := a.opts.GitAdapter.ResolveBranchSHA(stepCtx, act.repoURL, act.candidateRef, auth)
 		cancel()
 		if resolveErr != nil {
-			return fmt.Errorf("resolve work candidate %s: %w", act.candidateRef, resolveErr)
+			return &workPromotionRetryError{err: fmt.Errorf("resolve work candidate %s: %w", act.candidateRef, resolveErr)}
 		}
 		sha = strings.TrimSpace(sha)
 		if !gitx.IsValidCommitSHA(sha) {
-			return fmt.Errorf("resolve work candidate %s returned invalid commit %q", act.candidateRef, sha)
+			return &workPromotionRetryError{err: fmt.Errorf("resolve work candidate %s returned invalid commit %q", act.candidateRef, sha)}
 		}
 		if err := a.foldWorkCandidateResolution(ctx, act.nodeAddr, act.candidateRef, sha); err != nil {
 			return err
