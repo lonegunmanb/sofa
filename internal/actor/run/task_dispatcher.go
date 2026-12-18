@@ -329,7 +329,7 @@ func (d *DefaultTaskDispatcher) runGitOp(ctx context.Context, req GitTaskRequest
 		defer release()
 	}
 	switch req.Kind {
-	case GitOpResolveRef, GitOpResolveInitialRef:
+	case GitOpResolveRef, GitOpResolveInitialRef, GitOpResolveWorkCandidate:
 		if d.opts.GitAdapter == nil {
 			out.ErrorMessage = "git adapter is not configured"
 			return
@@ -561,7 +561,7 @@ func (a *RunActor) loadGitTaskTargetLocked(ctx context.Context, req *GitTaskResu
 
 // handleGitTaskError records a failed out-of-band Git operation. It unlocks a.mu before publishing.
 func (a *RunActor) handleGitTaskError(ctx context.Context, st persistedRunState, rec *nodeStateRecord, op PendingGitOpRecord, req *GitTaskResultReq) (*GitTaskResultResp, error) {
-	if isWorkPromotionKind(req.Kind) {
+	if isRetryableWorkGitKind(req.Kind) {
 		// A failed/lost promotion never fails the run: the ref-scoped record keeps the desired
 		// commit, drops the in-flight flag, and the next pass reconciles and retries.
 		key := workPromotionKey(op.RepoURL, op.Ref)
@@ -604,6 +604,11 @@ func (a *RunActor) applyGitTaskSuccessLocked(st persistedRunState, rec *nodeStat
 		rec.BaseSHA = nonEmptyString(strings.TrimSpace(req.ResolvedSHA), strings.TrimSpace(req.BaseSHA))
 	case GitOpResolveInitialRef:
 		rec.InitialBaseSHA = strings.TrimSpace(req.ResolvedSHA)
+	case GitOpResolveWorkCandidate:
+		if rec.WorkPromotionPending && strings.TrimSpace(rec.CandidateBranch) == strings.TrimSpace(op.Ref) {
+			rec.CommitSHA = strings.TrimSpace(req.ResolvedSHA)
+			rec.ErrorMessage = ""
+		}
 	case GitOpPublishAnchor:
 		if rec.BaseAnchorRef == op.Ref && rec.BaseAnchorSHA == op.BaseSHA {
 			rec.BaseAnchorPublished = true

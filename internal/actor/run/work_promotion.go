@@ -11,6 +11,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/git/substrate"
 	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
+	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/model"
@@ -21,6 +22,9 @@ import (
 // Work promotion Git operations. They are separate from the base-anchor op because their durable
 // intent lives in the ref-keyed WorkPromotions record, not in the node's BaseAnchor* fields.
 const (
+	// GitOpResolveWorkCandidate resolves the attempt-scoped candidate branch pushed by a nib
+	// worker so the shared work ref can be promoted to its exact commit.
+	GitOpResolveWorkCandidate GitOpKind = "RESOLVE_WORK_CANDIDATE"
 	// GitOpPublishWorkPromotion pushes the authoritative commit of a node to its shared work ref.
 	GitOpPublishWorkPromotion GitOpKind = "PUBLISH_WORK_PROMOTION"
 	// GitOpReconcileWorkPromotion resolves the remote tip of a shared work ref so a lost callback,
@@ -54,6 +58,12 @@ func isWorkPromotionKind(kind GitOpKind) bool {
 	return kind == GitOpPublishWorkPromotion || kind == GitOpReconcileWorkPromotion
 }
 
+// isRetryableWorkGitKind reports Git operations whose failure keeps the node non-terminal so the
+// next reconciliation can retry instead of failing the run.
+func isRetryableWorkGitKind(kind GitOpKind) bool {
+	return isWorkPromotionKind(kind) || kind == GitOpResolveWorkCandidate
+}
+
 // workPromotionRef returns the shared ref a record promotes to. A serialized coordinator mirrors
 // its last slice's pair, so the ref comes from the record itself; a plain worker derives it from
 // its canonical address.
@@ -73,7 +83,26 @@ func workPromotionRef(st *persistedRunState, rec *nodeStateRecord) string {
 // workPromotionPublished reports whether rec's authoritative commit is confirmed on its shared
 // work ref. Nodes that never publish a shared commit (merge nodes, empty rolling chains) are true.
 func workPromotionPublished(st *persistedRunState, rec *nodeStateRecord) bool {
-	if st == nil || rec == nil || strings.TrimSpace(rec.CommitSHA) == "" {
+	if st == nil || rec == nil {
+		return true
+	}
+	if rec.WorkPromotionPending {
+		desired := strings.TrimSpace(rec.CommitSHA)
+		if !gitx.IsValidCommitSHA(desired) {
+			return false
+		}
+		if strings.TrimSpace(rec.ExternalMergedSHA) != "" && rec.Kind == "worker" {
+			return true
+		}
+		ref := workPromotionRef(st, rec)
+		repo := strings.TrimSpace(rec.RepoURL)
+		if ref == "" || repo == "" || !strings.HasPrefix(canonicalBranchName(ref), "sofa/work/") {
+			return false
+		}
+		promo, ok := st.WorkPromotions[workPromotionKey(repo, ref)]
+		return ok && promo.PromotedSHA == desired && promo.InFlightSHA == ""
+	}
+	if strings.TrimSpace(rec.CommitSHA) == "" {
 		return true
 	}
 	switch rec.Kind {
@@ -122,6 +151,16 @@ type workPromotionAction struct {
 	sshKeyRef      *string
 }
 
+// workCandidateResolveAction resolves one nib worker's attempt-scoped candidate branch to its
+// exact commit in legacy (nil dispatcher) mode.
+type workCandidateResolveAction struct {
+	repoURL      string
+	candidateRef string
+	nodeAddr     string
+	tokenRef     *string
+	sshKeyRef    *string
+}
+
 // planWorkPromotionsLocked advances every shared-work-ref promotion state machine by at most one
 // step. In async mode the Git call is queued through the dispatcher; otherwise it is appended to
 // res.promotions for the caller to execute after the lock is released.
@@ -138,7 +177,7 @@ func (a *RunActor) planWorkPromotionsLocked(st *persistedRunState, res *reconcil
 	async := a.opts.TaskDispatcher != nil
 	for _, canon := range canons {
 		rec := st.Nodes[canon]
-		if rec == nil || rec.Kind != "worker" {
+		if rec == nil || (rec.Kind != "worker" && !rec.WorkPromotionPending) {
 			continue
 		}
 		if err := a.planOneWorkPromotionLocked(st, rec, now, async, res); err != nil {
@@ -152,17 +191,20 @@ func (a *RunActor) planWorkPromotionsLocked(st *persistedRunState, res *reconcil
 func (a *RunActor) planOneWorkPromotionLocked(st *persistedRunState, rec *nodeStateRecord, now time.Time, async bool, res *reconcilePlanResult) error {
 	// A host whose own work finished keeps RUNNING while its after chain drains; its work
 	// commit must still be promoted so those steps (and downstream consumers) can start.
-	workDone := rec.Status == node.StatusSucceeded ||
+	workDone := rec.WorkPromotionPending || rec.Status == node.StatusSucceeded ||
 		(rec.Status == node.StatusRunning && rec.AfterChainArmed)
 	if !workDone {
 		return nil
 	}
 	desired := strings.TrimSpace(rec.CommitSHA)
 	repoURL := strings.TrimSpace(rec.RepoURL)
+	targetRef := workPromotionRef(st, rec)
+	if rec.WorkPromotionPending && desired == "" {
+		return a.planWorkCandidateResolveLocked(st, rec, repoURL, strings.TrimSpace(rec.CandidateBranch), async, res)
+	}
 	if desired == "" || repoURL == "" || !gitx.IsValidCommitSHA(desired) {
 		return nil
 	}
-	targetRef := workPromotionRef(st, rec)
 	if targetRef == "" || !strings.HasPrefix(canonicalBranchName(targetRef), "sofa/work/") {
 		// Only the managed shared work ref is promoted. An external/merge after-step branch is
 		// already published upstream and must never be rewritten here.
@@ -190,6 +232,96 @@ func (a *RunActor) planOneWorkPromotionLocked(st *persistedRunState, rec *nodeSt
 		return a.reconcileInFlightPromotionLocked(st, rec, promo, key, repoURL, targetRef, now, async, res)
 	}
 	return a.launchWorkPromotionLocked(st, rec, promo, key, repoURL, targetRef, desired, now, async, res)
+}
+
+// planWorkCandidateResolveLocked resolves the attempt-scoped candidate branch before the shared
+// work ref may be promoted. Async mode suspends the node on GitOpResolveWorkCandidate; legacy mode
+// records a synchronous action for execution after the actor lock is released.
+func (a *RunActor) planWorkCandidateResolveLocked(
+	st *persistedRunState,
+	rec *nodeStateRecord,
+	repoURL, candidateRef string,
+	async bool,
+	res *reconcilePlanResult,
+) error {
+	if repoURL == "" || candidateRef == "" {
+		return nil
+	}
+	tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
+	if async {
+		a.queueGitTaskLocked(st, rec, GitOpResolveWorkCandidate, repoURL, candidateRef, "", "", tokenRef, sshKeyRef, res)
+		return nil
+	}
+	res.workCandidateResolves = append(res.workCandidateResolves, workCandidateResolveAction{
+		repoURL: repoURL, candidateRef: candidateRef, nodeAddr: rec.CanonicalAddress,
+		tokenRef: tokenRef, sshKeyRef: sshKeyRef,
+	})
+	return nil
+}
+
+// finalizeWorkPromotionPendingLocked releases nodes whose shared work ref now serves their exact
+// commit. It runs before scope planning so dependents unblock in the same pass only after the
+// promotion barrier has confirmed the remote tip.
+func (a *RunActor) finalizeWorkPromotionPendingLocked(
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	res *reconcilePlanResult,
+) error {
+	if st == nil || res == nil {
+		return nil
+	}
+	canons := make([]string, 0, len(st.Nodes))
+	for canon := range st.Nodes {
+		canons = append(canons, canon)
+	}
+	slices.Sort(canons)
+	for _, canon := range canons {
+		rec := st.Nodes[canon]
+		if rec == nil || !rec.WorkPromotionPending || !workPromotionPublished(st, rec) {
+			continue
+		}
+		if rec.Kind == "merge" && !mergePromotionReadyForFinalize(rec) {
+			continue
+		}
+		rec.WorkPromotionPending = false
+		rec.ErrorMessage = ""
+		hasChain, err := a.resolveAfterChainLocked(st, loaded, rec)
+		if err != nil {
+			return err
+		}
+		if hasChain {
+			rec.Status = node.StatusRunning
+		} else {
+			rec.Status = node.StatusSucceeded
+		}
+		if rec.ParentDynamicAddr != "" {
+			if dynRec := st.Nodes[rec.ParentDynamicAddr]; dynRec != nil {
+				updateDynamicAggregateStatus(st, dynRec)
+			}
+		}
+		if rec.Kind == "worker" {
+			_ = a.armPublicationForSuccess(st, rec)
+		}
+		res.mutated = true
+	}
+	return nil
+}
+
+// mergePromotionReadyForFinalize prevents an intermediate merged candidate from completing a
+// multi-source merge node before every expected source track has reached MERGED.
+func mergePromotionReadyForFinalize(rec *nodeStateRecord) bool {
+	if rec == nil || !rec.SourcesKnown || len(rec.ExpectedSources) == 0 {
+		return false
+	}
+	if len(rec.MergeCandidates) < len(rec.ExpectedSources) {
+		return false
+	}
+	for _, track := range rec.MergeCandidates {
+		if track.State != protocol.MergeTrackMerged {
+			return false
+		}
+	}
+	return true
 }
 
 // reconcileInFlightPromotionLocked handles a promotion whose push callback has not arrived.
@@ -325,6 +457,60 @@ func (a *RunActor) publishWorkPromotions(ctx context.Context, actions []workProm
 			return err
 		}
 	}
+	return nil
+}
+
+// publishWorkCandidateResolves resolves every pending nib candidate branch after the actor lock is
+// released. Each success feeds the exact candidate commit back into the node so the next pass can
+// promote it to the shared work ref.
+func (a *RunActor) publishWorkCandidateResolves(ctx context.Context, actions []workCandidateResolveAction) error {
+	if len(actions) == 0 {
+		return nil
+	}
+	if a.opts.GitAdapter == nil {
+		return fmt.Errorf("git adapter is not configured")
+	}
+	for _, act := range actions {
+		auth, err := a.resolveWorkPromotionAuth(ctx, act.tokenRef, act.sshKeyRef)
+		if err != nil {
+			return err
+		}
+		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		sha, resolveErr := a.opts.GitAdapter.ResolveBranchSHA(stepCtx, act.repoURL, act.candidateRef, auth)
+		cancel()
+		if resolveErr != nil {
+			return fmt.Errorf("resolve work candidate %s: %w", act.candidateRef, resolveErr)
+		}
+		sha = strings.TrimSpace(sha)
+		if !gitx.IsValidCommitSHA(sha) {
+			return fmt.Errorf("resolve work candidate %s returned invalid commit %q", act.candidateRef, sha)
+		}
+		if err := a.foldWorkCandidateResolution(ctx, act.nodeAddr, act.candidateRef, sha); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// foldWorkCandidateResolution records the resolved candidate commit if the node still owns the
+// same promotion intent. A generation/rerun reset that replaced the candidate makes this a no-op.
+func (a *RunActor) foldWorkCandidateResolution(ctx context.Context, nodeAddr, candidateRef, sha string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		return err
+	}
+	rec := st.Nodes[nodeAddr]
+	if rec == nil || !rec.WorkPromotionPending || strings.TrimSpace(rec.CandidateBranch) != strings.TrimSpace(candidateRef) {
+		return nil
+	}
+	rec.CommitSHA = strings.TrimSpace(sha)
+	rec.ErrorMessage = ""
+	if err := a.saveStateLocked(ctx, st); err != nil {
+		return err
+	}
+	a.reconcileWake = true
 	return nil
 }
 
