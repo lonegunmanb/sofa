@@ -50,6 +50,19 @@ func (s *inlineSecretAccess) RedactionValues() []string {
 	return values
 }
 
+func scrubStrictAdapterBase(base nibworker.SecretAccess, value string) string {
+	if base == nil {
+		return value
+	}
+	if strict, ok := base.(nibworker.SecretStrictScrubber); ok {
+		return strict.ScrubStrict(value)
+	}
+	if values := collectSecretValues(base, nil); len(values) > 0 {
+		return redact.NewStrict(values).ScrubStrict(value)
+	}
+	return base.Scrub(value)
+}
+
 func (s *inlineSecretAccess) Scrub(value string) string {
 	if s == nil {
 		return value
@@ -64,10 +77,8 @@ func (s *inlineSecretAccess) ScrubStrict(value string) string {
 	if s == nil {
 		return value
 	}
-	if strict, ok := s.base.(nibworker.SecretStrictScrubber); ok {
-		value = strict.ScrubStrict(value)
-	} else if s.base != nil {
-		value = s.base.Scrub(value)
+	if s.base != nil {
+		value = scrubStrictAdapterBase(s.base, value)
 	}
 	return s.strictRedactor.ScrubStrict(value)
 }

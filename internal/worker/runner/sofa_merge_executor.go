@@ -257,9 +257,6 @@ func settleMergeRun(ctx context.Context, rt nibworker.Runtime, payload SofaMerge
 	if err != nil {
 		data = []byte(fmt.Sprintf("%s|%s", status, input.TargetBranch))
 	}
-	if secrets != nil {
-		data = []byte(secrets.Scrub(string(data)))
-	}
 	digest := sha256Hex(data)
 	if err := saveMergeCheckpoint(ctx, rt.Checkpoints(), payload, scope, data, digest); err != nil {
 		status = model.TaskStatusFailed
@@ -276,10 +273,7 @@ func settleMergeRun(ctx context.Context, rt nibworker.Runtime, payload SofaMerge
 
 func mergeDigestFor(payload SofaMergeTaskPayload, scope attemptScope, result MergeCandidateResult, runErr error, status model.TaskStatus, secrets nibworker.SecretAccess) mergeDigestInput {
 	scrub := func(value string) string {
-		if secrets == nil {
-			return value
-		}
-		return secrets.Scrub(value)
+		return scrubStrictSecretMessage(secrets, value)
 	}
 	targetBranch := strings.TrimSpace(result.TargetBranch)
 	if targetBranch == "" {
@@ -295,7 +289,7 @@ func mergeDigestFor(payload SofaMergeTaskPayload, scope attemptScope, result Mer
 	}
 	return mergeDigestInput{
 		Kind:               "sofa.merge.outcome",
-		TaskID:             payload.Fence.TaskID,
+		TaskID:             scrub(payload.Fence.TaskID),
 		Generation:         scope.generation,
 		Attempt:            scope.attempt,
 		Status:             status,
@@ -305,7 +299,7 @@ func mergeDigestFor(payload SofaMergeTaskPayload, scope attemptScope, result Mer
 		MergedCommitSHA:    scrub(result.MergedCommitSHA),
 		CandidateBranch:    scrub(scope.scopeBranch(payload.CandidateBranch)),
 		CandidateCommitSHA: scrub(payload.CandidateCommitSHA),
-		ConflictFiles:      scrubStrings(secrets, result.ConflictFiles),
+		ConflictFiles:      scrubStrictStrings(secrets, result.ConflictFiles),
 		GatekeeperFailure:  scrub(gatekeeperFailure),
 		FailureReport:      scrub(result.FailureReport),
 		Error:              scrub(errorText),
@@ -356,7 +350,7 @@ func emitMergeOutcome(ctx context.Context, sink nibworker.EventSink, payload Sof
 	}
 	event := mergeOutcomeEvent{
 		Kind:            "sofa.merge.outcome",
-		TaskID:          payload.Fence.TaskID,
+		TaskID:          input.TaskID,
 		Generation:      scope.generation,
 		Attempt:         scope.attempt,
 		Status:          status,
@@ -369,15 +363,12 @@ func emitMergeOutcome(ctx context.Context, sink nibworker.EventSink, payload Sof
 		Gatekeeper:      input.GatekeeperFailure,
 		FailureReport:   input.FailureReport,
 		Error:           input.Error,
-		OutcomeDigest:   digest,
+		OutcomeDigest:   scrubStrictSecretMessage(secrets, digest),
 		FinishedAt:      time.Now().UTC(),
 	}
 	data, err := json.Marshal(event)
 	if err != nil {
 		return
-	}
-	if secrets != nil {
-		data = []byte(secrets.Scrub(string(data)))
 	}
 	_ = sink.Emit(ctx, nibworker.Event{Type: "sofa.merge.outcome", Payload: data, CreatedAt: time.Now().UTC()})
 }

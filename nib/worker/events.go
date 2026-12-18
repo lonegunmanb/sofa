@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 )
@@ -153,14 +154,15 @@ func (s *scrubbingEventSink) Emit(ctx context.Context, event executor.Event) err
 		return nil
 	}
 	if s.secrets != nil {
-		event.Type = s.secrets.Scrub(event.Type)
-		event.Payload = s.scrubPayload(event.Type, event.Payload)
+		originalType := event.Type
+		event.Type = s.secrets.ScrubStrict(event.Type)
+		event.Payload = s.scrubPayload(originalType, event.Type, event.Payload)
 	}
 	s.mu.Unlock()
 	return s.sink.Emit(ctx, event)
 }
 
-func (s *scrubbingEventSink) scrubPayload(eventType string, raw json.RawMessage) json.RawMessage {
+func (s *scrubbingEventSink) scrubPayload(originalType, eventType string, raw json.RawMessage) json.RawMessage {
 	if len(raw) == 0 {
 		return raw
 	}
@@ -176,15 +178,89 @@ func (s *scrubbingEventSink) scrubPayload(eventType string, raw json.RawMessage)
 	if text, ok := value.(string); ok {
 		return s.scrubJSONTextPayload(eventType, raw, text)
 	}
-	scrubbed, changed := s.scrubJSONValue(eventType, nil, value)
+	if isSuccessfulOutcomePayload(originalType, value) {
+		return s.scrubFiniteJSONPayload(eventType, raw, value)
+	}
+	scrubbed, changed := s.scrubJSONValue(eventType, nil, value, true)
 	if !changed {
 		return raw
 	}
-	encoded, err := json.Marshal(scrubbed)
+	return s.marshalScrubbedPayload(eventType, raw, scrubbed)
+}
+
+func isSuccessfulOutcomePayload(originalType string, value any) bool {
+	if originalType != "sofa.worker.outcome" {
+		return false
+	}
+	payload, ok := value.(map[string]any)
+	if !ok {
+		return false
+	}
+	status, ok := payload["status"].(string)
+	return ok && status == string(model.TaskStatusSucceeded)
+}
+
+// scrubFiniteJSONPayload scrubs complete structured payloads such as
+// successful worker outcomes. These payloads are finite (not incremental
+// streams), so strings are scrubbed in one shot to preserve every suffix
+// while schema keys remain untouched.
+func (s *scrubbingEventSink) scrubFiniteJSONPayload(eventType string, raw json.RawMessage, value any) json.RawMessage {
+	scrubbed, changed := s.scrubFiniteJSONValue(value)
+	if !changed {
+		return raw
+	}
+	return s.marshalScrubbedPayload(eventType, raw, scrubbed)
+}
+
+func (s *scrubbingEventSink) marshalScrubbedPayload(eventType string, raw json.RawMessage, value any) json.RawMessage {
+	encoded, err := json.Marshal(value)
 	if err != nil {
 		return s.scrubRawText(eventType, raw)
 	}
 	return encoded
+}
+
+func (s *scrubbingEventSink) scrubFiniteJSONValue(value any) (any, bool) {
+	switch typed := value.(type) {
+	case string:
+		scrubbed := s.secrets.ScrubStrict(typed)
+		return scrubbed, scrubbed != typed
+	case []any:
+		changed := false
+		for index := range typed {
+			next, itemChanged := s.scrubFiniteJSONValue(typed[index])
+			if itemChanged {
+				typed[index] = next
+				changed = true
+			}
+		}
+		return typed, changed
+	case map[string]any:
+		return s.scrubFiniteJSONMap(typed)
+	default:
+		return value, false
+	}
+}
+
+func (s *scrubbingEventSink) scrubFiniteJSONMap(input map[string]any) (any, bool) {
+	keys := make([]string, 0, len(input))
+	for key := range input {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	output := make(map[string]any, len(input))
+	changed := false
+	for _, key := range keys {
+		next, valueChanged := s.scrubFiniteJSONValue(input[key])
+		if valueChanged {
+			changed = true
+		}
+		output[key] = next
+	}
+	if !changed {
+		return input, false
+	}
+	return output, true
 }
 
 func (s *scrubbingEventSink) scrubJSONTextPayload(eventType string, raw json.RawMessage, text string) json.RawMessage {
@@ -210,14 +286,14 @@ func (s *scrubbingEventSink) scrubRawText(eventType string, raw json.RawMessage)
 	return json.RawMessage(emitted)
 }
 
-func (s *scrubbingEventSink) scrubJSONValue(eventType string, path []pathElement, value any) (any, bool) {
+func (s *scrubbingEventSink) scrubJSONValue(eventType string, path []pathElement, value any, scrubKeys bool) (any, bool) {
 	switch typed := value.(type) {
 	case string:
 		return s.scrubJSONString(eventType, payloadJSONValue, path, typed)
 	case []any:
-		return s.scrubJSONArray(eventType, path, typed)
+		return s.scrubJSONArray(eventType, path, typed, scrubKeys)
 	case map[string]any:
-		return s.scrubJSONMap(eventType, path, typed)
+		return s.scrubJSONMap(eventType, path, typed, scrubKeys)
 	default:
 		return value, false
 	}
@@ -234,13 +310,14 @@ func (s *scrubbingEventSink) scrubJSONString(eventType string, shape payloadShap
 	return emitted, true
 }
 
-func (s *scrubbingEventSink) scrubJSONArray(eventType string, path []pathElement, values []any) (any, bool) {
+func (s *scrubbingEventSink) scrubJSONArray(eventType string, path []pathElement, values []any, scrubKeys bool) (any, bool) {
 	changed := false
 	for index := range values {
 		next, itemChanged := s.scrubJSONValue(
 			eventType,
 			appendPathElement(path, pathElement{index: index, isIndex: true}),
 			values[index],
+			scrubKeys,
 		)
 		if itemChanged {
 			values[index] = next
@@ -250,7 +327,7 @@ func (s *scrubbingEventSink) scrubJSONArray(eventType string, path []pathElement
 	return values, changed
 }
 
-func (s *scrubbingEventSink) scrubJSONMap(eventType string, path []pathElement, input map[string]any) (any, bool) {
+func (s *scrubbingEventSink) scrubJSONMap(eventType string, path []pathElement, input map[string]any, scrubKeys bool) (any, bool) {
 	keys := make([]string, 0, len(input))
 	for key := range input {
 		keys = append(keys, key)
@@ -259,11 +336,15 @@ func (s *scrubbingEventSink) scrubJSONMap(eventType string, path []pathElement, 
 	output := make(map[string]any, len(input))
 	changed := false
 	for _, key := range keys {
-		scrubbedKey := s.secrets.ScrubStrict(key)
+		scrubbedKey := key
+		if scrubKeys {
+			scrubbedKey = s.secrets.ScrubStrict(key)
+		}
 		next, valueChanged := s.scrubJSONValue(
 			eventType,
 			appendPathElement(path, pathElement{key: scrubbedKey}),
 			input[key],
+			scrubKeys,
 		)
 		if scrubbedKey != key || valueChanged {
 			changed = true

@@ -490,13 +490,13 @@ func (r *ResolvedSecrets) ScrubJSON(raw []byte) []byte {
 		return append([]byte(nil), raw...)
 	}
 	if !json.Valid(raw) {
-		return []byte(r.Scrub(string(raw)))
+		return []byte(r.ScrubStrict(string(raw)))
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	var value any
 	if err := decoder.Decode(&value); err != nil {
-		return []byte(r.Scrub(string(raw)))
+		return []byte(r.ScrubStrict(string(raw)))
 	}
 	scrubbed, changed := r.scrubJSONValue(value)
 	if !changed {
@@ -504,7 +504,7 @@ func (r *ResolvedSecrets) ScrubJSON(raw []byte) []byte {
 	}
 	encoded, err := json.Marshal(scrubbed)
 	if err != nil {
-		return []byte(r.Scrub(string(raw)))
+		return []byte(r.ScrubStrict(string(raw)))
 	}
 	return encoded
 }
@@ -512,7 +512,7 @@ func (r *ResolvedSecrets) ScrubJSON(raw []byte) []byte {
 func (r *ResolvedSecrets) scrubJSONValue(value any) (any, bool) {
 	switch typed := value.(type) {
 	case string:
-		scrubbed := r.Scrub(typed)
+		scrubbed := r.ScrubStrict(typed)
 		return scrubbed, scrubbed != typed
 	case []any:
 		changed := false

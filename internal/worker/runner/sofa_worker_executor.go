@@ -961,10 +961,8 @@ func (s *proxyScrubbingSecrets) ScrubStrict(value string) string {
 	if s == nil {
 		return value
 	}
-	if strict, ok := s.base.(nibworker.SecretStrictScrubber); ok {
-		value = strict.ScrubStrict(value)
-	} else if s.base != nil {
-		value = s.base.Scrub(value)
+	if s.base != nil {
+		value = scrubStrictAdapterBase(s.base, value)
 	}
 	return s.proxyStrictRedactor.ScrubStrict(value)
 }
@@ -1352,7 +1350,7 @@ func (c *attemptScopedControlPlane) CompleteCheckpoint(ctx context.Context, reqE
 
 func (c *attemptScopedControlPlane) PostBoardMessage(ctx context.Context, text string) (BoardPostResult, error) {
 	if c.secrets != nil {
-		text = c.secrets.Scrub(text)
+		text = scrubStrictSecretMessage(c.secrets, text)
 	}
 	return c.NodeControlPlane.PostBoardMessage(ctx, text)
 }
@@ -1401,7 +1399,7 @@ func (c *attemptScopedControlPlane) mirrorCheckpoint(ctx context.Context, seq ui
 		snapshot := *record.ArtifactsSnapshot
 		snapshot.Key = c.scope.scopeBlobKey(snapshot.Key)
 		if c.secrets != nil {
-			snapshot.Key = c.secrets.Scrub(snapshot.Key)
+			snapshot.Key = scrubStrictSecretMessage(c.secrets, snapshot.Key)
 		}
 		record.ArtifactsSnapshot = &snapshot
 	}
@@ -1455,7 +1453,7 @@ func scrubCheckpointRecord(secrets nibworker.SecretAccess, record checkpoint.Che
 	record.Diary = scrubDiary(secrets, record.Diary)
 	if record.ArtifactsSnapshot != nil {
 		snapshot := *record.ArtifactsSnapshot
-		snapshot.Key = secrets.Scrub(snapshot.Key)
+		snapshot.Key = scrubStrictSecretMessage(secrets, snapshot.Key)
 		record.ArtifactsSnapshot = &snapshot
 	}
 	return record
@@ -1463,24 +1461,13 @@ func scrubCheckpointRecord(secrets nibworker.SecretAccess, record checkpoint.Che
 
 func scrubDiary(secrets nibworker.SecretAccess, diary session.DiaryInput) session.DiaryInput {
 	return session.DiaryInput{
-		Completed:     scrubStrings(secrets, diary.Completed),
-		Hypotheses:    scrubStrings(secrets, diary.Hypotheses),
-		Decisions:     scrubStrings(secrets, diary.Decisions),
-		TestEvidence:  scrubStrings(secrets, diary.TestEvidence),
-		OpenQuestions: scrubStrings(secrets, diary.OpenQuestions),
-		NextSteps:     scrubStrings(secrets, diary.NextSteps),
+		Completed:     scrubStrictStrings(secrets, diary.Completed),
+		Hypotheses:    scrubStrictStrings(secrets, diary.Hypotheses),
+		Decisions:     scrubStrictStrings(secrets, diary.Decisions),
+		TestEvidence:  scrubStrictStrings(secrets, diary.TestEvidence),
+		OpenQuestions: scrubStrictStrings(secrets, diary.OpenQuestions),
+		NextSteps:     scrubStrictStrings(secrets, diary.NextSteps),
 	}
-}
-
-func scrubStrings(secrets nibworker.SecretAccess, values []string) []string {
-	if len(values) == 0 || secrets == nil {
-		return values
-	}
-	out := make([]string, len(values))
-	for index, value := range values {
-		out[index] = secrets.Scrub(value)
-	}
-	return out
 }
 
 func enqueueDecisionAnswer(cp NodeControlPlane, raw json.RawMessage, id, target string) error {
@@ -2369,13 +2356,8 @@ type harnessEventPayload struct {
 }
 
 func harnessEventPayloadFor(event harnessruntime.Event, secrets nibworker.SecretAccess) harnessEventPayload {
-	scrub := func(value string) string {
-		if secrets == nil {
-			return value
-		}
-		return secrets.Scrub(value)
-	}
 	strictScrub := func(value string) string { return scrubStrictSecretMessage(secrets, value) }
+	scrub := strictScrub
 	text := strictScrub(event.Text)
 	if strings.TrimSpace(text) == "" && event.Kind == harnessruntime.EventToolExecutionStart && len(event.ArgumentsJSON) > 0 {
 		text = harnessruntime.SummarizeToolArguments(event.ToolName, event.ArgumentsJSON, strictScrub)
@@ -2408,10 +2390,7 @@ func cloneTokenUsage(usage *harnessruntime.TokenUsage) *harnessruntime.TokenUsag
 }
 
 func scrubSecretValue(secrets nibworker.SecretAccess, value string) string {
-	if secrets == nil {
-		return value
-	}
-	return secrets.Scrub(value)
+	return scrubStrictSecretMessage(secrets, value)
 }
 
 func scrubArtifactRefValues(secrets nibworker.SecretAccess, refs []model.ArtifactRef) []model.ArtifactRef {
@@ -2420,9 +2399,9 @@ func scrubArtifactRefValues(secrets nibworker.SecretAccess, refs []model.Artifac
 	}
 	out := make([]model.ArtifactRef, len(refs))
 	for index, ref := range refs {
-		ref.Name = secrets.Scrub(ref.Name)
-		ref.BlobKey = secrets.Scrub(ref.BlobKey)
-		ref.Digest = secrets.Scrub(ref.Digest)
+		ref.Name = scrubStrictSecretMessage(secrets, ref.Name)
+		ref.BlobKey = scrubStrictSecretMessage(secrets, ref.BlobKey)
+		ref.Digest = scrubStrictSecretMessage(secrets, ref.Digest)
 		out[index] = ref
 	}
 	return out
