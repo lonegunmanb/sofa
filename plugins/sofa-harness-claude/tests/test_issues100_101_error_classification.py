@@ -5,7 +5,13 @@ from __future__ import annotations
 import pytest
 from sofa.harness.v1 import harness_pb2
 
-from sofa_harness_claude.backend import classify_exception, is_output_truncated_message
+from sofa_harness_claude.backend import (
+    AuthenticationError,
+    SessionNotFoundError,
+    UnsupportedCapabilityError,
+    classify_exception,
+    is_output_truncated_message,
+)
 
 
 class _StatusError(RuntimeError):
@@ -117,3 +123,106 @@ def test_issue101_permanent_4xx_is_not_transient() -> None:
     )
     assert detail.category == harness_pb2.ERROR_CATEGORY_INTERNAL
     assert detail.http_status_code == 400
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "provider ended early finish_reason: length",
+        "model stopped stop_reason = 'max_tokens'",
+    ],
+)
+def test_issue100_prose_reason_boundaries_are_truncation(message: str) -> None:
+    assert is_output_truncated_message(message.lower())
+    detail = classify_exception(_StatusError(503, message))
+    assert detail.category == harness_pb2.ERROR_CATEGORY_INTERNAL
+    assert detail.http_status_code == 0
+    assert detail.message == message
+
+
+@pytest.mark.parametrize(
+    ("message", "category", "status"),
+    [
+        (
+            "finish_reason: lengthened; broken pipe",
+            harness_pb2.ERROR_CATEGORY_TRANSIENT,
+            503,
+        ),
+        (
+            "stop_reason: max_tokens_per_minute; broken pipe",
+            harness_pb2.ERROR_CATEGORY_TRANSIENT,
+            503,
+        ),
+        (
+            "rate limit exceeded; request max_output_tokens=1024",
+            harness_pb2.ERROR_CATEGORY_RATE_LIMIT,
+            429,
+        ),
+    ],
+)
+def test_issue100_truncation_negative_boundaries(message: str, category: int, status: int) -> None:
+    assert not is_output_truncated_message(message.lower())
+    detail = classify_exception(RuntimeError(message))
+    assert detail.category == category
+    assert detail.http_status_code == status
+    assert detail.message == message
+
+
+@pytest.mark.parametrize(
+    ("message", "category", "status"),
+    [
+        (
+            "HTTP 422 Unprocessable Entity: upstream request failed",
+            harness_pb2.ERROR_CATEGORY_INTERNAL,
+            422,
+        ),
+        (
+            "HTTP 400: bad gateway",
+            harness_pb2.ERROR_CATEGORY_INTERNAL,
+            400,
+        ),
+    ],
+)
+def test_issue101_permanent_text_status_guards_disconnect(
+    message: str, category: int, status: int
+) -> None:
+    detail = classify_exception(RuntimeError(message))
+    assert detail.category == category
+    assert detail.http_status_code == status
+    assert detail.message == message
+
+
+def test_issue100_structured_auth_beats_config_heuristic() -> None:
+    message = "invalid value for max_output_tokens; upstream request failed"
+    detail = classify_exception(_StatusError(401, message))
+    assert detail.category == harness_pb2.ERROR_CATEGORY_AUTHENTICATION
+    assert detail.http_status_code == 401
+    assert detail.message == message
+
+
+@pytest.mark.parametrize(
+    ("exc", "category", "status"),
+    [
+        (
+            UnsupportedCapabilityError("provider option must be disabled"),
+            harness_pb2.ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
+            400,
+        ),
+        (
+            AuthenticationError("invalid value for the provider credential"),
+            harness_pb2.ERROR_CATEGORY_AUTHENTICATION,
+            401,
+        ),
+        (
+            SessionNotFoundError("unrecognized session ID"),
+            harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND,
+            404,
+        ),
+    ],
+)
+def test_issue100_typed_exceptions_keep_category_priority(
+    exc: BaseException, category: int, status: int
+) -> None:
+    detail = classify_exception(exc)
+    assert detail.category == category
+    assert detail.http_status_code == status

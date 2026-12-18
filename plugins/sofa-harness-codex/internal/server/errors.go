@@ -3,6 +3,8 @@ package server
 import (
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -82,11 +84,15 @@ func classifyCodexError(err error) *harnessv1.ErrorDetail {
 // classifyMessage inspects a provider error message and HTTP status.
 func classifyMessage(message string, code int64) *harnessv1.ErrorDetail {
 	lower := strings.ToLower(message)
+	textStatus := explicitHTTPStatus(lower)
 	if isOrphanedToolOutputMessage(lower) {
 		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 400, "%s", truncate(message, 2000))
 	}
 	if detail := classifyPermanentMessage(lower, message); detail != nil {
 		return detail
+	}
+	if cat, ok := permanentCodeCategory(code); ok {
+		return errorDetail(cat, int32(code), "%s", truncate(message, 2000))
 	}
 	if isOutputTruncatedMessage(lower) {
 		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 0, "%s", truncate(message, 2000))
@@ -97,7 +103,11 @@ func classifyMessage(message string, code int64) *harnessv1.ErrorDetail {
 	if detail := classifySessionNotFoundMessage(lower, message); detail != nil {
 		return detail
 	}
-	if isTransientMessage(lower) && !isPermanentClientConfigMessage(lower) {
+	if isPermanentText4xx(textStatus) {
+		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, textStatus, "%s", truncate(message, 2000))
+	}
+	if (code <= 0 || code == 408 || code >= 500) &&
+		isTransientMessage(lower) && !isPermanentClientConfigMessage(lower) {
 		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 503, "%s", truncate(message, 2000))
 	}
 	if isPermanentClientConfigMessage(lower) {
@@ -112,18 +122,47 @@ func classifyMessage(message string, code int64) *harnessv1.ErrorDetail {
 
 func classifyPermanentMessage(lower, message string) *harnessv1.ErrorDetail {
 	bounded := truncate(message, 2000)
+	switch explicitHTTPStatus(lower) {
+	case 401:
+		return authFailure(401, "%s", bounded)
+	case 402:
+		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA, 402, "%s", bounded)
+	case 403:
+		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION, 403, "%s", bounded)
+	case 429:
+		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, 429, "%s", bounded)
+	}
 	switch {
-	case strings.Contains(lower, "401"), strings.Contains(lower, "unauthorized"), strings.Contains(lower, "invalid api key"),
+	case strings.Contains(lower, "unauthorized"), strings.Contains(lower, "invalid api key"),
 		strings.Contains(lower, "incorrect api key"), strings.Contains(lower, "authentication"):
 		return authFailure(401, "%s", bounded)
-	case strings.Contains(lower, "403"), strings.Contains(lower, "forbidden"):
+	case strings.Contains(lower, "forbidden"):
 		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION, 403, "%s", bounded)
-	case strings.Contains(lower, "429"), strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"):
+	case strings.Contains(lower, "rate limit"), strings.Contains(lower, "too many requests"):
 		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, 429, "%s", bounded)
 	case strings.Contains(lower, "insufficient_quota"), strings.Contains(lower, "quota"), strings.Contains(lower, "credit balance"):
 		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA, 402, "%s", bounded)
 	}
 	return nil
+}
+
+func permanentCodeCategory(code int64) (harnessv1.ErrorCategory, bool) {
+	switch code {
+	case 401:
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION, true
+	case 402:
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA, true
+	case 403:
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION, true
+	case 429:
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, true
+	default:
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_UNSPECIFIED, false
+	}
+}
+
+func isPermanentText4xx(status int32) bool {
+	return status >= 400 && status < 500 && status != 408 && status != 429
 }
 
 func classifyRequestMessage(lower, message string) *harnessv1.ErrorDetail {
@@ -134,7 +173,7 @@ func classifyRequestMessage(lower, message string) *harnessv1.ErrorDetail {
 	case isParameterValidationMessage(lower):
 		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 400, "%s", bounded)
 	case strings.Contains(lower, "context window"), strings.Contains(lower, "context length"),
-		strings.Contains(lower, "too many tokens"), strings.Contains(lower, "max_tokens"):
+		strings.Contains(lower, "too many tokens"), containsIdentifierBounded(lower, "max_tokens"):
 		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT, 400, "%s", bounded)
 	}
 	return nil
@@ -146,6 +185,27 @@ func classifySessionNotFoundMessage(lower, message string) *harnessv1.ErrorDetai
 		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "%s", truncate(message, 2000))
 	}
 	return nil
+}
+
+var explicitStatusPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`\b(?:http(?:/[0-9.]+)?|status(?:\s*code)?|code)\s*(?:[:=]|is)?\s*([45][0-9]{2})\b`),
+	regexp.MustCompile(`^\s*([45][0-9]{2})\b`),
+	regexp.MustCompile(`\b([45][0-9]{2})\s+(?:bad request|unauthorized|payment required|forbidden|not found|request timeout|conflict|unprocessable entity|too many requests|internal server error|bad gateway|service unavailable|gateway timeout)\b`),
+}
+
+// explicitHTTPStatus extracts an unambiguous HTTP status mentioned in text,
+// avoiding bare numeric substrings such as token counts.
+func explicitHTTPStatus(lower string) int32 {
+	for _, pattern := range explicitStatusPatterns {
+		match := pattern.FindStringSubmatch(lower)
+		if len(match) < 2 {
+			continue
+		}
+		if value, err := strconv.Atoi(match[1]); err == nil {
+			return int32(value)
+		}
+	}
+	return 0
 }
 
 // isOutputTruncatedMessage recognizes provider output-ceiling failures while
@@ -164,19 +224,41 @@ func isOutputTruncatedMessage(lower string) bool {
 		strings.Contains(lower, "output tokens limit") {
 		return true
 	}
-	if containsReasonValue(lower, "finish_reason") ||
-		containsReasonValue(lower, "stop_reason") ||
-		containsReasonValue(lower, "reason") {
-		return true
+	for _, field := range []string{"finish_reason", "stop_reason", "reason"} {
+		if containsReasonValue(lower, field) {
+			return true
+		}
 	}
-	if strings.Contains(lower, "max_output_tokens") ||
-		strings.Contains(lower, "max output tokens") ||
-		strings.Contains(lower, "maximum output tokens") {
-		for _, context := range []string{
-			"truncat", "exceed", "limit", "reached", "hit", "incomplete",
-			"cut off", "stopped", "length",
-		} {
-			if strings.Contains(lower, context) {
+	for _, field := range []string{"max_output_tokens", "max output tokens", "maximum output tokens"} {
+		if containsOutputTokenTruncation(lower, field) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsReasonValue(lower, field string) bool {
+	for search := 0; search < len(lower); {
+		index := strings.Index(lower[search:], field)
+		if index < 0 {
+			return false
+		}
+		index += search
+		search = index + len(field)
+		if index > 0 && isIdentifierByte(lower[index-1]) {
+			continue
+		}
+		cursor := skipReasonValuePadding(lower, index+len(field))
+		if cursor >= len(lower) || (lower[cursor] != ':' && lower[cursor] != '=') {
+			continue
+		}
+		cursor = skipReasonValuePadding(lower, cursor+1)
+		for _, value := range []string{"max_tokens", "length"} {
+			if !strings.HasPrefix(lower[cursor:], value) {
+				continue
+			}
+			end := cursor + len(value)
+			if end == len(lower) || !isIdentifierByte(lower[end]) {
 				return true
 			}
 		}
@@ -184,34 +266,102 @@ func isOutputTruncatedMessage(lower string) bool {
 	return false
 }
 
-var reasonValueNormalizer = strings.NewReplacer(
-	" ", "", "\t", "", "\n", "", "\r", "", `"`, "", "'", "", "`", "",
-)
+func skipReasonValuePadding(value string, cursor int) int {
+	for cursor < len(value) {
+		switch value[cursor] {
+		case ' ', '\t', '\n', '\r', '"', '\'', '`':
+			cursor++
+		default:
+			return cursor
+		}
+	}
+	return cursor
+}
 
-func containsReasonValue(lower, field string) bool {
-	normalized := reasonValueNormalizer.Replace(lower)
-	for _, separator := range []string{":", "="} {
-		for _, value := range []string{"max_tokens", "length"} {
-			needle := field + separator + value
-			start := 0
-			for {
-				index := strings.Index(normalized[start:], needle)
-				if index < 0 {
-					break
-				}
-				index += start
-				if index == 0 || !isIdentifierByte(normalized[index-1]) {
-					return true
-				}
-				start = index + 1
-			}
+func containsOutputTokenTruncation(lower, field string) bool {
+	for search := 0; search < len(lower); {
+		index := strings.Index(lower[search:], field)
+		if index < 0 {
+			return false
+		}
+		index += search
+		search = index + len(field)
+		cursor := index + len(field)
+		for cursor < len(lower) && (lower[cursor] == ' ' || lower[cursor] == '\t') {
+			cursor++
+		}
+		if cursor < len(lower) && lower[cursor] == '=' {
+			continue
+		}
+		if hasOutputTruncationContext(clauseAround(lower, index, index+len(field))) {
+			return true
 		}
 	}
 	return false
 }
 
+func clauseAround(value string, start, end int) string {
+	left := start
+	for left > 0 && !isClauseBoundary(value[left-1]) {
+		left--
+	}
+	right := end
+	for right < len(value) && !isClauseBoundary(value[right]) {
+		right++
+	}
+	return value[left:right]
+}
+
+func isClauseBoundary(b byte) bool {
+	return b == ';' || b == '\n' || b == '|'
+}
+
+func hasOutputTruncationContext(clause string) bool {
+	for _, context := range []string{
+		"truncat", "exceed", "limit", "reached", "hit", "incomplete",
+		"cut off", "stopped", "length", "ceiling",
+	} {
+		for search := 0; search < len(clause); {
+			index := strings.Index(clause[search:], context)
+			if index < 0 {
+				break
+			}
+			index += search
+			search = index + len(context)
+			if context == "limit" && isRateLimitPrefix(clause[:index]) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func isRateLimitPrefix(prefix string) bool {
+	return strings.HasSuffix(prefix, "rate ") ||
+		strings.HasSuffix(prefix, "rate_") ||
+		strings.HasSuffix(prefix, "rate-")
+}
+
 func isIdentifierByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func containsIdentifierBounded(lower, needle string) bool {
+	for search := 0; search < len(lower); {
+		index := strings.Index(lower[search:], needle)
+		if index < 0 {
+			return false
+		}
+		index += search
+		end := index + len(needle)
+		if (index == 0 || !isIdentifierByte(lower[index-1])) &&
+			(end == len(lower) || !isIdentifierByte(lower[end])) {
+			return true
+		}
+		search = index + 1
+	}
+	return false
 }
 
 func isParameterValidationMessage(lower string) bool {
@@ -239,8 +389,11 @@ func isPermanentClientConfigMessage(lower string) bool {
 }
 
 func isTransientMessage(lower string) bool {
+	if status := explicitHTTPStatus(lower); status == 408 || status >= 500 {
+		return true
+	}
 	for _, needle := range []string{
-		"500", "502", "503", "504", "connection reset", "connection refused",
+		"connection reset", "connection refused",
 		"connection closed", "connection aborted", "broken pipe", "timeout",
 		"timed out", "eof", "unavailable", "overloaded", "stream disconnected",
 		"upstream request failed", "bad gateway",

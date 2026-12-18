@@ -2,6 +2,8 @@ package server
 
 import (
 	"errors"
+	"regexp"
+	"strconv"
 	"strings"
 
 	sdk "github.com/github/copilot-sdk/go"
@@ -24,133 +26,184 @@ func classifyError(err error) *harnessv1.ErrorDetail {
 	if err == nil {
 		return nil
 	}
-
-	var statusCode int32
-	var statusProvider interface{ HTTPStatusCode() int }
-	if errors.As(err, &statusProvider) {
-		if code := statusProvider.HTTPStatusCode(); code > 0 {
-			statusCode = int32(code)
-		}
-	}
-
 	rawMsg := err.Error()
-	lower := strings.ToLower(rawMsg)
-	msg := sanitizeUTF8(rawMsg)
-
-	if isOutputTruncatedMessage(lower) {
-		return &harnessv1.ErrorDetail{
-			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
-			HttpStatusCode: 0,
-			Message:        msg,
-		}
-	}
-	if isOutputTokenConfigMessage(lower) && !strings.Contains(lower, "unsupported") {
-		return &harnessv1.ErrorDetail{
-			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
-			HttpStatusCode: 400,
-			Message:        msg,
-		}
-	}
-
-	if strings.Contains(lower, "session not found") {
-		if statusCode == 0 {
-			statusCode = 404
-		}
-		return &harnessv1.ErrorDetail{
-			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
-			HttpStatusCode: statusCode,
-			Message:        msg,
-		}
-	}
-
 	var modelErr *modelCallError
+	var errorType string
 	if errors.As(err, &modelErr) {
-		cat := categoryFromSessionErrorType(modelErr.data.ErrorType, statusCode, lower)
-		if statusCode == 0 {
-			statusCode = defaultStatusForCategory(cat)
-		}
-		return &harnessv1.ErrorDetail{
-			Category:       cat,
-			HttpStatusCode: statusCode,
-			Message:        msg,
-		}
+		errorType = modelErr.data.ErrorType
 	}
-
-	var rpcErr *sdk.RPCError
-	if errors.As(err, &rpcErr) && strings.Contains(strings.ToLower(rpcErr.Message), "session not found") {
-		return &harnessv1.ErrorDetail{
-			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
-			HttpStatusCode: 404,
-			Message:        msg,
-		}
-	}
-
-	cat := categoryFromStatusAndMessage(statusCode, lower)
-	if statusCode == 0 {
-		statusCode = defaultStatusForCategory(cat)
-	}
-	return &harnessv1.ErrorDetail{
-		Category:       cat,
-		HttpStatusCode: statusCode,
-		Message:        msg,
-	}
+	return classifyNormalized(errorClassification{
+		statusCode: structuredHTTPStatus(err),
+		errorType:  errorType,
+		lower:      strings.ToLower(rawMsg),
+		message:    sanitizeUTF8(rawMsg),
+	})
 }
 
 func classifySessionErrorData(data *sdk.SessionErrorData) *harnessv1.ErrorDetail {
 	if data == nil {
 		return nil
 	}
-	lower := strings.ToLower(data.Message)
-	msg := sanitizeUTF8(data.Message)
-	if isOutputTruncatedMessage(lower) {
-		return &harnessv1.ErrorDetail{
-			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
-			HttpStatusCode: 0,
-			Message:        msg,
-		}
-	}
-	if isOutputTokenConfigMessage(lower) && !strings.Contains(lower, "unsupported") {
-		return &harnessv1.ErrorDetail{
-			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
-			HttpStatusCode: 400,
-			Message:        msg,
-		}
-	}
-	var statusCode int32
+	statusCode := int32(0)
 	if data.StatusCode != nil && *data.StatusCode > 0 {
 		statusCode = *data.StatusCode
 	}
-	cat := categoryFromSessionErrorType(data.ErrorType, statusCode, lower)
-	if statusCode == 0 {
-		statusCode = defaultStatusForCategory(cat)
+	return classifyNormalized(errorClassification{
+		statusCode: statusCode,
+		errorType:  data.ErrorType,
+		lower:      strings.ToLower(data.Message),
+		message:    sanitizeUTF8(data.Message),
+	})
+}
+
+type errorClassification struct {
+	statusCode int32
+	errorType  string
+	lower      string
+	message    string
+}
+
+func classifyNormalized(in errorClassification) *harnessv1.ErrorDetail {
+	if isOutputTruncatedMessage(in.lower) {
+		return &harnessv1.ErrorDetail{
+			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			HttpStatusCode: 0,
+			Message:        in.message,
+		}
+	}
+	if cat, ok := typedErrorCategory(in.errorType); ok {
+		return classifiedDetail(cat, in.statusCode, in.message)
+	}
+	if cat, ok := permanentStatusCategory(in.statusCode); ok {
+		return classifiedDetail(cat, in.statusCode, in.message)
+	}
+	textStatus := explicitHTTPStatus(in.lower)
+	if cat, ok := permanentStatusCategory(textStatus); ok {
+		return classifiedDetail(cat, textStatus, in.message)
+	}
+	if strings.Contains(in.lower, "session not found") {
+		return classifiedDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, in.statusCode, in.message)
+	}
+	if detail := permanentTextDetail(in.lower, in.message); detail != nil {
+		return detail
+	}
+	if detail := configValidationDetail(in.lower, in.message); detail != nil {
+		return detail
+	}
+	status := in.statusCode
+	if status == 0 {
+		status = textStatus
+	}
+	cat := categoryFromStatusAndMessage(status, in.lower)
+	if status == 0 {
+		status = defaultStatusForCategory(cat)
 	}
 	return &harnessv1.ErrorDetail{
 		Category:       cat,
-		HttpStatusCode: statusCode,
-		Message:        msg,
+		HttpStatusCode: status,
+		Message:        in.message,
 	}
 }
 
-func categoryFromSessionErrorType(errType string, statusCode int32, lowerMsg string) harnessv1.ErrorCategory {
+func classifiedDetail(cat harnessv1.ErrorCategory, status int32, message string) *harnessv1.ErrorDetail {
+	if status == 0 {
+		status = defaultStatusForCategory(cat)
+	}
+	return &harnessv1.ErrorDetail{
+		Category:       cat,
+		HttpStatusCode: status,
+		Message:        message,
+	}
+}
+
+func structuredHTTPStatus(err error) int32 {
+	var statusProvider interface{ HTTPStatusCode() int }
+	if errors.As(err, &statusProvider) {
+		if code := statusProvider.HTTPStatusCode(); code > 0 {
+			return int32(code)
+		}
+	}
+	return 0
+}
+
+func typedErrorCategory(errType string) (harnessv1.ErrorCategory, bool) {
 	switch strings.ToLower(strings.TrimSpace(errType)) {
 	case "rate_limit":
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, true
 	case "authentication":
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION, true
 	case "authorization":
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION, true
 	case "quota":
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA, true
 	case "context_limit":
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT, true
 	case "unsupported_capability":
-		return harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, true
 	default:
-		return categoryFromStatusAndMessage(statusCode, lowerMsg)
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_UNSPECIFIED, false
+	}
+}
+
+func permanentStatusCategory(status int32) (harnessv1.ErrorCategory, bool) {
+	switch status {
+	case 401:
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION, true
+	case 402:
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA, true
+	case 403:
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION, true
+	case 429:
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, true
+	default:
+		return harnessv1.ErrorCategory_ERROR_CATEGORY_UNSPECIFIED, false
+	}
+}
+
+func permanentTextDetail(lower, message string) *harnessv1.ErrorDetail {
+	switch {
+	case strings.Contains(lower, "authentication"),
+		strings.Contains(lower, "unauthorized"),
+		strings.Contains(lower, "invalid api key"):
+		return classifiedDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION, 0, message)
+	case strings.Contains(lower, "authorization"),
+		strings.Contains(lower, "forbidden"):
+		return classifiedDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION, 0, message)
+	case strings.Contains(lower, "rate_limit"),
+		strings.Contains(lower, "rate limit"),
+		strings.Contains(lower, "too many requests"):
+		return classifiedDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, 0, message)
+	case strings.Contains(lower, "quota"),
+		strings.Contains(lower, "insufficient_quota"):
+		return classifiedDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA, 0, message)
+	}
+	return nil
+}
+
+func configValidationDetail(lower, message string) *harnessv1.ErrorDetail {
+	if !isOutputTokenConfigMessage(lower) &&
+		!isParameterValidationMessage(lower) &&
+		!strings.Contains(lower, "unsupported") {
+		return nil
+	}
+	if strings.Contains(lower, "unsupported") {
+		return &harnessv1.ErrorDetail{
+			Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
+			HttpStatusCode: 400,
+			Message:        message,
+		}
+	}
+	return &harnessv1.ErrorDetail{
+		Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+		HttpStatusCode: 400,
+		Message:        message,
 	}
 }
 
 func categoryFromStatusAndMessage(statusCode int32, lowerMsg string) harnessv1.ErrorCategory {
+	if statusCode == 0 {
+		statusCode = explicitHTTPStatus(lowerMsg)
+	}
 	switch {
 	case statusCode == 429:
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT
@@ -181,12 +234,10 @@ func categoryFromStatusAndMessage(statusCode int32, lowerMsg string) harnessv1.E
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA
 	case strings.Contains(lowerMsg, "authentication") ||
 		strings.Contains(lowerMsg, "unauthorized") ||
-		strings.Contains(lowerMsg, "invalid api key") ||
-		strings.Contains(lowerMsg, "401"):
+		strings.Contains(lowerMsg, "invalid api key"):
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION
 	case strings.Contains(lowerMsg, "authorization") ||
-		strings.Contains(lowerMsg, "forbidden") ||
-		strings.Contains(lowerMsg, "403"):
+		strings.Contains(lowerMsg, "forbidden"):
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION
 	case strings.Contains(lowerMsg, "unsupported"):
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY
@@ -202,6 +253,9 @@ func categoryFromStatusAndMessage(statusCode int32, lowerMsg string) harnessv1.E
 }
 
 func isTransientMessage(lowerMsg string) bool {
+	if status := explicitHTTPStatus(lowerMsg); status == 408 || status >= 500 {
+		return true
+	}
 	for _, needle := range []string{
 		"connection reset",
 		"connection refused",
@@ -271,19 +325,62 @@ func isOutputTruncatedMessage(lower string) bool {
 		strings.Contains(lower, "output tokens limit") {
 		return true
 	}
-	if containsReasonValue(lower, "finish_reason") ||
-		containsReasonValue(lower, "stop_reason") ||
-		containsReasonValue(lower, "reason") {
-		return true
+	for _, field := range []string{"finish_reason", "stop_reason", "reason"} {
+		if containsReasonValue(lower, field) {
+			return true
+		}
 	}
-	if strings.Contains(lower, "max_output_tokens") ||
-		strings.Contains(lower, "max output tokens") ||
-		strings.Contains(lower, "maximum output tokens") {
-		for _, context := range []string{
-			"truncat", "exceed", "limit", "reached", "hit", "incomplete",
-			"cut off", "stopped", "length",
-		} {
-			if strings.Contains(lower, context) {
+	for _, field := range []string{"max_output_tokens", "max output tokens", "maximum output tokens"} {
+		if containsOutputTokenTruncation(lower, field) {
+			return true
+		}
+	}
+	return false
+}
+
+var explicitStatusPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`\b(?:http(?:/[0-9.]+)?|status(?:\s*code)?|code)\s*(?:[:=]|is)?\s*([45][0-9]{2})\b`),
+	regexp.MustCompile(`^\s*([45][0-9]{2})\b`),
+	regexp.MustCompile(`\b([45][0-9]{2})\s+(?:bad request|unauthorized|payment required|forbidden|not found|request timeout|conflict|unprocessable entity|too many requests|internal server error|bad gateway|service unavailable|gateway timeout)\b`),
+}
+
+// explicitHTTPStatus extracts an unambiguous HTTP status mentioned in text,
+// avoiding bare numeric substrings such as token counts.
+func explicitHTTPStatus(lower string) int32 {
+	for _, pattern := range explicitStatusPatterns {
+		match := pattern.FindStringSubmatch(lower)
+		if len(match) < 2 {
+			continue
+		}
+		if value, err := strconv.Atoi(match[1]); err == nil {
+			return int32(value)
+		}
+	}
+	return 0
+}
+
+func containsReasonValue(lower, field string) bool {
+	for search := 0; search < len(lower); {
+		index := strings.Index(lower[search:], field)
+		if index < 0 {
+			return false
+		}
+		index += search
+		search = index + len(field)
+		if index > 0 && isIdentifierByte(lower[index-1]) {
+			continue
+		}
+		cursor := skipReasonValuePadding(lower, index+len(field))
+		if cursor >= len(lower) || (lower[cursor] != ':' && lower[cursor] != '=') {
+			continue
+		}
+		cursor = skipReasonValuePadding(lower, cursor+1)
+		for _, value := range []string{"max_tokens", "length"} {
+			if !strings.HasPrefix(lower[cursor:], value) {
+				continue
+			}
+			end := cursor + len(value)
+			if end == len(lower) || !isIdentifierByte(lower[end]) {
 				return true
 			}
 		}
@@ -291,30 +388,81 @@ func isOutputTruncatedMessage(lower string) bool {
 	return false
 }
 
-var reasonValueNormalizer = strings.NewReplacer(
-	" ", "", "\t", "", "\n", "", "\r", "", `"`, "", "'", "", "`", "",
-)
+func skipReasonValuePadding(value string, cursor int) int {
+	for cursor < len(value) {
+		switch value[cursor] {
+		case ' ', '\t', '\n', '\r', '"', '\'', '`':
+			cursor++
+		default:
+			return cursor
+		}
+	}
+	return cursor
+}
 
-func containsReasonValue(lower, field string) bool {
-	normalized := reasonValueNormalizer.Replace(lower)
-	for _, separator := range []string{":", "="} {
-		for _, value := range []string{"max_tokens", "length"} {
-			needle := field + separator + value
-			start := 0
-			for {
-				index := strings.Index(normalized[start:], needle)
-				if index < 0 {
-					break
-				}
-				index += start
-				if index == 0 || !isIdentifierByte(normalized[index-1]) {
-					return true
-				}
-				start = index + 1
-			}
+func containsOutputTokenTruncation(lower, field string) bool {
+	for search := 0; search < len(lower); {
+		index := strings.Index(lower[search:], field)
+		if index < 0 {
+			return false
+		}
+		index += search
+		search = index + len(field)
+		cursor := index + len(field)
+		for cursor < len(lower) && (lower[cursor] == ' ' || lower[cursor] == '\t') {
+			cursor++
+		}
+		if cursor < len(lower) && lower[cursor] == '=' {
+			continue
+		}
+		if hasOutputTruncationContext(clauseAround(lower, index, index+len(field))) {
+			return true
 		}
 	}
 	return false
+}
+
+func clauseAround(value string, start, end int) string {
+	left := start
+	for left > 0 && !isClauseBoundary(value[left-1]) {
+		left--
+	}
+	right := end
+	for right < len(value) && !isClauseBoundary(value[right]) {
+		right++
+	}
+	return value[left:right]
+}
+
+func isClauseBoundary(b byte) bool {
+	return b == ';' || b == '\n' || b == '|'
+}
+
+func hasOutputTruncationContext(clause string) bool {
+	for _, context := range []string{
+		"truncat", "exceed", "limit", "reached", "hit", "incomplete",
+		"cut off", "stopped", "length", "ceiling",
+	} {
+		for search := 0; search < len(clause); {
+			index := strings.Index(clause[search:], context)
+			if index < 0 {
+				break
+			}
+			index += search
+			search = index + len(context)
+			if context == "limit" && isRateLimitPrefix(clause[:index]) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func isRateLimitPrefix(prefix string) bool {
+	return strings.HasSuffix(prefix, "rate ") ||
+		strings.HasSuffix(prefix, "rate_") ||
+		strings.HasSuffix(prefix, "rate-")
 }
 
 func isIdentifierByte(b byte) bool {

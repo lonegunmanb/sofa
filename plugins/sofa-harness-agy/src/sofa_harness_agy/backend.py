@@ -214,33 +214,112 @@ def _is_config_validation_message(lower: str) -> bool:
     )
 
 
-def _normalize_reason_value(lower: str) -> str:
+_EXPLICIT_STATUS_PATTERNS = (
+    re.compile(
+        r"\b(?:http(?:/[0-9.]+)?|status(?:\s*code)?|code)\s*(?:[:=]|is)?\s*([45][0-9]{2})\b"
+    ),
+    re.compile(r"^\s*([45][0-9]{2})\b"),
+    re.compile(
+        r"\b([45][0-9]{2})\s+(?:bad request|unauthorized|payment required|forbidden|"
+        r"not found|request timeout|conflict|unprocessable entity|too many requests|"
+        r"internal server error|bad gateway|service unavailable|gateway timeout)\b"
+    ),
+)
+
+
+def _explicit_http_status(lower: str) -> int:
+    for pattern in _EXPLICIT_STATUS_PATTERNS:
+        match = pattern.search(lower)
+        if match:
+            return int(match.group(1))
+    return 0
+
+
+def _is_identifier_char(char: str) -> bool:
     return (
-        lower.replace(" ", "")
-        .replace("\t", "")
-        .replace("\n", "")
-        .replace("\r", "")
-        .replace('"', "")
-        .replace("'", "")
-        .replace("`", "")
+        ("a" <= char <= "z")
+        or ("A" <= char <= "Z")
+        or ("0" <= char <= "9")
+        or char == "_"
     )
 
 
-def _contains_reason_value(normalized: str, field: str) -> bool:
-    for separator in (":", "="):
+def _skip_reason_value_padding(value: str, cursor: int) -> int:
+    while cursor < len(value) and value[cursor] in ' \t\n\r"\'`':
+        cursor += 1
+    return cursor
+
+
+def _contains_reason_value(lower: str, field: str) -> bool:
+    search = 0
+    while True:
+        index = lower.find(field, search)
+        if index < 0:
+            return False
+        search = index + len(field)
+        if index > 0 and _is_identifier_char(lower[index - 1]):
+            continue
+        cursor = _skip_reason_value_padding(lower, index + len(field))
+        if cursor >= len(lower) or lower[cursor] not in (":", "="):
+            continue
+        cursor = _skip_reason_value_padding(lower, cursor + 1)
         for value in ("max_tokens", "length"):
-            needle = f"{field}{separator}{value}"
-            start = 0
-            while True:
-                index = normalized.find(needle, start)
-                if index < 0:
-                    break
-                if index == 0 or not (
-                    normalized[index - 1].isalnum() or normalized[index - 1] == "_"
-                ):
-                    return True
-                start = index + 1
+            if not lower.startswith(value, cursor):
+                continue
+            end = cursor + len(value)
+            if end == len(lower) or not _is_identifier_char(lower[end]):
+                return True
+
+
+def _clause_around(value: str, start: int, end: int) -> str:
+    left = start
+    while left > 0 and value[left - 1] not in ";\n|":
+        left -= 1
+    right = end
+    while right < len(value) and value[right] not in ";\n|":
+        right += 1
+    return value[left:right]
+
+
+def _has_output_truncation_context(clause: str) -> bool:
+    for context in (
+        "truncat",
+        "exceed",
+        "limit",
+        "reached",
+        "hit",
+        "incomplete",
+        "cut off",
+        "stopped",
+        "length",
+        "ceiling",
+    ):
+        search = 0
+        while True:
+            index = clause.find(context, search)
+            if index < 0:
+                break
+            search = index + len(context)
+            if context == "limit" and clause[:index].endswith(("rate ", "rate_", "rate-")):
+                continue
+            return True
     return False
+
+
+def _contains_output_token_truncation(lower: str, field: str) -> bool:
+    search = 0
+    while True:
+        index = lower.find(field, search)
+        if index < 0:
+            return False
+        search = index + len(field)
+        cursor = index + len(field)
+        while cursor < len(lower) and lower[cursor] in " \t":
+            cursor += 1
+        if cursor < len(lower) and lower[cursor] == "=":
+            continue
+        if _has_output_truncation_context(_clause_around(lower, index, index + len(field))):
+            return True
 
 
 def is_output_truncated_message(lower: str) -> bool:
@@ -257,32 +336,15 @@ def is_output_truncated_message(lower: str) -> bool:
         )
     ):
         return True
-    normalized = _normalize_reason_value(lower)
     if any(
-        _contains_reason_value(normalized, field)
+        _contains_reason_value(lower, field)
         for field in ("finish_reason", "stop_reason", "reason")
     ):
         return True
-    if any(
-        needle in lower
-        for needle in ("max_output_tokens", "max output tokens", "maximum output tokens")
-    ):
-        if any(
-            context in lower
-            for context in (
-                "truncat",
-                "exceed",
-                "limit",
-                "reached",
-                "hit",
-                "incomplete",
-                "cut off",
-                "stopped",
-                "length",
-            )
-        ):
-            return True
-    return False
+    return any(
+        _contains_output_token_truncation(lower, field)
+        for field in ("max_output_tokens", "max output tokens", "maximum output tokens")
+    )
 
 
 def _is_mid_stream_disconnect(lower: str) -> bool:

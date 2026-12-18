@@ -111,6 +111,68 @@ func TestIssue100CopilotOutputTruncationClassification(t *testing.T) {
 	}
 }
 
+func TestIssue100CopilotTruncationReasonBoundariesAndOutputContext(t *testing.T) {
+	t.Parallel()
+
+	code503 := int32(503)
+	positive := []string{
+		"provider ended early finish_reason: length",
+		"model stopped stop_reason = 'max_tokens'",
+	}
+	for _, message := range positive {
+		assert.True(t, isOutputTruncatedMessage(strings.ToLower(message)), message)
+		err := &modelCallError{
+			data: sdk.SessionErrorData{ErrorType: "query", Message: message, StatusCode: &code503},
+			err:  errors.New("http 503"),
+		}
+		for _, detail := range []*harnessv1.ErrorDetail{
+			classifyError(err),
+			classifySessionErrorData(&sdk.SessionErrorData{
+				ErrorType: "query", Message: message, StatusCode: &code503,
+			}),
+		} {
+			require.NotNil(t, detail, message)
+			assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, detail.GetCategory(), message)
+			assert.Equal(t, int32(0), detail.GetHttpStatusCode(), message)
+			assert.Equal(t, message, detail.GetMessage(), message)
+		}
+	}
+
+	negative := []struct {
+		message string
+		cat     harnessv1.ErrorCategory
+		status  int32
+	}{
+		{
+			message: "finish_reason: lengthened; broken pipe",
+			cat:     harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT,
+			status:  503,
+		},
+		{
+			message: "stop_reason: max_tokens_per_minute; broken pipe",
+			cat:     harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT,
+			status:  503,
+		},
+		{
+			message: "rate limit exceeded; request max_output_tokens=1024",
+			cat:     harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT,
+			status:  429,
+		},
+	}
+	for _, tc := range negative {
+		assert.False(t, isOutputTruncatedMessage(strings.ToLower(tc.message)), tc.message)
+		for _, detail := range []*harnessv1.ErrorDetail{
+			classifyError(errors.New(tc.message)),
+			classifySessionErrorData(&sdk.SessionErrorData{ErrorType: "query", Message: tc.message}),
+		} {
+			require.NotNil(t, detail, tc.message)
+			assert.Equal(t, tc.cat, detail.GetCategory(), tc.message)
+			assert.Equal(t, tc.status, detail.GetHttpStatusCode(), tc.message)
+			assert.Equal(t, tc.message, detail.GetMessage(), tc.message)
+		}
+	}
+}
+
 func TestIssue101CopilotTransientMidStreamDisconnects(t *testing.T) {
 	t.Parallel()
 
@@ -181,5 +243,88 @@ func TestIssue101CopilotTransientMidStreamDisconnects(t *testing.T) {
 			assert.Equal(t, tc.cat, detail.GetCategory())
 			assert.Equal(t, tc.code, detail.GetHttpStatusCode())
 		})
+	}
+}
+
+func TestIssue101CopilotPermanentStatusAndConfigGuardDisconnectRetry(t *testing.T) {
+	t.Parallel()
+
+	textCases := []struct {
+		message string
+		status  int32
+	}{
+		{message: "HTTP 422 Unprocessable Entity: upstream request failed", status: 422},
+		{message: "HTTP 400: bad gateway", status: 400},
+	}
+	for _, tc := range textCases {
+		for _, detail := range []*harnessv1.ErrorDetail{
+			classifyError(errors.New(tc.message)),
+			classifySessionErrorData(&sdk.SessionErrorData{ErrorType: "query", Message: tc.message}),
+			classifyError(&modelCallError{
+				data: sdk.SessionErrorData{ErrorType: "query", Message: tc.message},
+				err:  errors.New(tc.message),
+			}),
+		} {
+			require.NotNil(t, detail, tc.message)
+			assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, detail.GetCategory(), tc.message)
+			assert.Equal(t, tc.status, detail.GetHttpStatusCode(), tc.message)
+			assert.Equal(t, tc.message, detail.GetMessage(), tc.message)
+		}
+	}
+
+	code503 := int32(503)
+	configCases := []struct {
+		message string
+		cat     harnessv1.ErrorCategory
+	}{
+		{
+			message: "unsupported parameter max_output_tokens: stream disconnected",
+			cat:     harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
+		},
+		{
+			message: "invalid value for the requested parameter: broken pipe",
+			cat:     harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+		},
+	}
+	for _, tc := range configCases {
+		for _, detail := range []*harnessv1.ErrorDetail{
+			classifySessionErrorData(&sdk.SessionErrorData{
+				ErrorType: "query", StatusCode: &code503, Message: tc.message,
+			}),
+			classifyError(&modelCallError{
+				data: sdk.SessionErrorData{
+					ErrorType: "query", StatusCode: &code503, Message: tc.message,
+				},
+				err: errors.New(tc.message),
+			}),
+		} {
+			require.NotNil(t, detail, tc.message)
+			assert.Equal(t, tc.cat, detail.GetCategory(), tc.message)
+			assert.Equal(t, int32(400), detail.GetHttpStatusCode(), tc.message)
+			assert.Equal(t, tc.message, detail.GetMessage(), tc.message)
+		}
+	}
+}
+
+func TestIssue100CopilotStructuredAuthBeatsConfigHeuristic(t *testing.T) {
+	t.Parallel()
+
+	const message = "invalid value for max_output_tokens; upstream request failed"
+	code401 := int32(401)
+	for _, detail := range []*harnessv1.ErrorDetail{
+		classifySessionErrorData(&sdk.SessionErrorData{
+			ErrorType: "query", StatusCode: &code401, Message: message,
+		}),
+		classifyError(&modelCallError{
+			data: sdk.SessionErrorData{
+				ErrorType: "query", StatusCode: &code401, Message: message,
+			},
+			err: errors.New(message),
+		}),
+	} {
+		require.NotNil(t, detail)
+		assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION, detail.GetCategory())
+		assert.Equal(t, int32(401), detail.GetHttpStatusCode())
+		assert.Equal(t, message, detail.GetMessage())
 	}
 }

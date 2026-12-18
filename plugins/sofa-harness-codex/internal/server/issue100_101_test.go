@@ -79,6 +79,103 @@ func TestIssue100ClassifyOutputTruncation(t *testing.T) {
 	}
 }
 
+func TestIssue100TruncationReasonBoundariesAndOutputContext(t *testing.T) {
+	positive := []string{
+		"provider ended early finish_reason: length",
+		"model stopped stop_reason = 'max_tokens'",
+		"max_output_tokens limit reached; generated 429 tokens",
+		"max_output_tokens limit reached; generated 1401 tokens",
+	}
+	for _, message := range positive {
+		if !isOutputTruncatedMessage(strings.ToLower(message)) {
+			t.Fatalf("isOutputTruncatedMessage(%q) = false, want true", strings.ToLower(message))
+		}
+		detail := classifyMessage(message, 503)
+		if detail.GetCategory() != harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL ||
+			detail.GetHttpStatusCode() != 0 {
+			t.Fatalf("classifyMessage(%q, 503) = %v/%d, want INTERNAL/0",
+				message, detail.GetCategory(), detail.GetHttpStatusCode())
+		}
+		if detail.GetMessage() != message {
+			t.Fatalf("classifyMessage(%q, 503) message = %q, want exact original", message, detail.GetMessage())
+		}
+	}
+
+	negative := []struct {
+		message string
+		cat     harnessv1.ErrorCategory
+		status  int32
+	}{
+		{
+			message: "finish_reason: lengthened; broken pipe",
+			cat:     harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT,
+			status:  503,
+		},
+		{
+			message: "stop_reason: max_tokens_per_minute; broken pipe",
+			cat:     harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT,
+			status:  503,
+		},
+		{
+			message: "rate limit exceeded; request max_output_tokens=1024",
+			cat:     harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT,
+			status:  429,
+		},
+	}
+	for _, tc := range negative {
+		if isOutputTruncatedMessage(strings.ToLower(tc.message)) {
+			t.Fatalf("isOutputTruncatedMessage(%q) = true, want false", strings.ToLower(tc.message))
+		}
+		detail := classifyMessage(tc.message, 0)
+		if detail.GetCategory() != tc.cat || detail.GetHttpStatusCode() != tc.status {
+			t.Fatalf("classifyMessage(%q) = %v/%d, want %v/%d",
+				tc.message, detail.GetCategory(), detail.GetHttpStatusCode(), tc.cat, tc.status)
+		}
+		if detail.GetMessage() != tc.message {
+			t.Fatalf("classifyMessage(%q) message = %q, want exact original", tc.message, detail.GetMessage())
+		}
+	}
+}
+
+func TestIssue100NumericPrecedenceUsesExplicitStatusSignals(t *testing.T) {
+	for _, message := range []string{
+		"max_output_tokens limit reached; generated 429 tokens",
+		"max_output_tokens limit reached; generated 1401 tokens",
+	} {
+		details := []*harnessv1.ErrorDetail{
+			classifyMessage(message, 0),
+			classifyCodexError(&appserver.RPCError{Code: 0, Message: message}),
+		}
+		for i, detail := range details {
+			if detail.GetCategory() != harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL ||
+				detail.GetHttpStatusCode() != 0 {
+				t.Fatalf("entry %d classify(%q) = %v/%d, want INTERNAL/0",
+					i, message, detail.GetCategory(), detail.GetHttpStatusCode())
+			}
+			if detail.GetMessage() != message {
+				t.Fatalf("entry %d classify(%q) message = %q, want exact original", i, message, detail.GetMessage())
+			}
+		}
+	}
+
+	controls := []struct {
+		message string
+		cat     harnessv1.ErrorCategory
+		status  int32
+	}{
+		{message: "401 Unauthorized: invalid api key", cat: harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION, status: 401},
+		{message: "HTTP 429 rate limit exceeded", cat: harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, status: 429},
+		{message: "rate limit exceeded", cat: harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, status: 429},
+	}
+	for _, tc := range controls {
+		detail := classifyMessage(tc.message, 0)
+		if detail.GetCategory() != tc.cat || detail.GetHttpStatusCode() != tc.status {
+			t.Fatalf("control classifyMessage(%q) = %v/%d, want %v/%d",
+				tc.message, detail.GetCategory(), detail.GetHttpStatusCode(), tc.cat, tc.status)
+		}
+	}
+}
+
 func TestIssue101ClassifyTransientMidStreamDisconnects(t *testing.T) {
 	transient := []string{
 		"stream disconnected before completion: Upstream request failed",
@@ -112,6 +209,72 @@ func TestIssue101ClassifyTransientMidStreamDisconnects(t *testing.T) {
 		if detail.GetCategory() != tc.cat || detail.GetHttpStatusCode() != tc.status {
 			t.Fatalf("classifyMessage(%q) = %v/%d, want %v/%d",
 				tc.message, detail.GetCategory(), detail.GetHttpStatusCode(), tc.cat, tc.status)
+		}
+	}
+}
+
+func TestIssue101PermanentStatusGuardsDisconnectRetry(t *testing.T) {
+	cases := []struct {
+		name    string
+		message string
+		code    int64
+		cat     harnessv1.ErrorCategory
+		status  int32
+	}{
+		{
+			name:    "text 422",
+			message: "HTTP 422 Unprocessable Entity: upstream request failed",
+			cat:     harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			status:  422,
+		},
+		{
+			name:    "text 400",
+			message: "HTTP 400: bad gateway",
+			cat:     harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			status:  400,
+		},
+		{
+			name:    "rpc 422",
+			message: "upstream request failed",
+			code:    422,
+			cat:     harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			status:  422,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			details := []*harnessv1.ErrorDetail{
+				classifyMessage(tc.message, tc.code),
+				classifyCodexError(&appserver.RPCError{Code: tc.code, Message: tc.message}),
+			}
+			for i, detail := range details {
+				if detail.GetCategory() != tc.cat || detail.GetHttpStatusCode() != tc.status {
+					t.Fatalf("entry %d classify(%q) = %v/%d, want %v/%d",
+						i, tc.message, detail.GetCategory(), detail.GetHttpStatusCode(), tc.cat, tc.status)
+				}
+				if detail.GetMessage() != tc.message {
+					t.Fatalf("entry %d classify(%q) message = %q, want exact original",
+						i, tc.message, detail.GetMessage())
+				}
+			}
+		})
+	}
+}
+
+func TestIssue100StructuredAuthBeatsConfigHeuristic(t *testing.T) {
+	const message = "invalid value for max_output_tokens; upstream request failed"
+	details := []*harnessv1.ErrorDetail{
+		classifyMessage(message, 401),
+		classifyCodexError(&appserver.RPCError{Code: 401, Message: message}),
+	}
+	for i, detail := range details {
+		if detail.GetCategory() != harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION ||
+			detail.GetHttpStatusCode() != 401 {
+			t.Fatalf("entry %d classify(%q) = %v/%d, want AUTHENTICATION/401",
+				i, message, detail.GetCategory(), detail.GetHttpStatusCode())
+		}
+		if detail.GetMessage() != message {
+			t.Fatalf("entry %d classify(%q) message = %q, want exact original", i, message, detail.GetMessage())
 		}
 	}
 }
@@ -161,7 +324,7 @@ func TestFinishTurnInspectsAdditionalDetailAndCodexErrorInfo(t *testing.T) {
 			turnError:    &appserver.TurnError{CodexErrorInfo: json.RawMessage(`{"type":"maxOutputTokens","reason":"length"}`)},
 			wantCategory: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
 			wantStatus:   0,
-			wantContains: "max_output_tokens",
+			wantContains: "maxOutputTokens",
 		},
 		{
 			name:         "empty message uses bare max_output_tokens codexErrorInfo",
@@ -195,6 +358,141 @@ func TestFinishTurnInspectsAdditionalDetailAndCodexErrorInfo(t *testing.T) {
 			}
 			if !strings.Contains(detail.GetMessage(), tc.wantContains) {
 				t.Fatalf("finishTurn message = %q, want containing %q", detail.GetMessage(), tc.wantContains)
+			}
+		})
+	}
+}
+
+func TestFinishTurnAuxiliaryTruncationGating(t *testing.T) {
+	tests := []struct {
+		name         string
+		turnError    *appserver.TurnError
+		wantCategory harnessv1.ErrorCategory
+		wantStatus   int32
+		wantExact    string
+		wantContains string
+	}{
+		{
+			name: "permanent validation message is not overridden by aux truncation",
+			turnError: &appserver.TurnError{
+				Message:          "unknown parameter max_output_tokens",
+				AdditionalDetail: "max_output_tokens limit reached",
+			},
+			wantCategory: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			wantStatus:   400,
+			wantExact:    "unknown parameter max_output_tokens",
+		},
+		{
+			name: "auth message is not overridden by structured truncation reason",
+			turnError: &appserver.TurnError{
+				Message:        "401 Unauthorized: invalid api key",
+				CodexErrorInfo: json.RawMessage(`{"reason":"length"}`),
+			},
+			wantCategory: harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION,
+			wantStatus:   401,
+			wantExact:    "401 Unauthorized: invalid api key",
+		},
+		{
+			name: "context limit message ignores mere parameter mention",
+			turnError: &appserver.TurnError{
+				Message:          "context window exceeded",
+				AdditionalDetail: "request included max_output_tokens=1024",
+			},
+			wantCategory: harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT,
+			wantStatus:   400,
+			wantExact:    "context window exceeded",
+		},
+		{
+			name: "primary whitespace is preserved",
+			turnError: &appserver.TurnError{
+				Message: "  max_output_tokens limit reached  ",
+			},
+			wantCategory: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			wantStatus:   0,
+			wantExact:    "  max_output_tokens limit reached  ",
+		},
+		{
+			name: "camelCase finishReason refines generic primary",
+			turnError: &appserver.TurnError{
+				Message:        "turn failed",
+				CodexErrorInfo: json.RawMessage(`{"finishReason":"length"}`),
+			},
+			wantCategory: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			wantStatus:   0,
+			wantContains: "turn failed",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := &session{}
+			result := sess.finishTurn("t1", appserver.TurnCompleted{
+				Turn: appserver.Turn{ID: "t1", Status: "failed", Error: tc.turnError},
+			})
+			detail := result.GetError()
+			if detail == nil {
+				t.Fatal("expected turn error")
+			}
+			if detail.GetCategory() != tc.wantCategory || detail.GetHttpStatusCode() != tc.wantStatus {
+				t.Fatalf("finishTurn error = %v/%d, want %v/%d",
+					detail.GetCategory(), detail.GetHttpStatusCode(), tc.wantCategory, tc.wantStatus)
+			}
+			if tc.wantExact != "" && detail.GetMessage() != tc.wantExact {
+				t.Fatalf("finishTurn message = %q, want exact %q", detail.GetMessage(), tc.wantExact)
+			}
+			if tc.wantContains != "" && !strings.Contains(detail.GetMessage(), tc.wantContains) {
+				t.Fatalf("finishTurn message = %q, want containing %q", detail.GetMessage(), tc.wantContains)
+			}
+		})
+	}
+}
+
+func TestFinishTurnAuxiliaryDiagnosticsAreScrubbed(t *testing.T) {
+	const secret = "qcSyntheticProbeValue99"
+	transformed := "qc_synthetic_probe_value99"
+	tests := []struct {
+		name      string
+		turnError *appserver.TurnError
+	}{
+		{
+			name: "additional detail",
+			turnError: &appserver.TurnError{
+				Message:          "turn failed",
+				AdditionalDetail: "max_output_tokens limit reached; credential=" + secret,
+			},
+		},
+		{
+			name: "structured codex error info",
+			turnError: &appserver.TurnError{
+				Message:        "turn failed",
+				CodexErrorInfo: json.RawMessage(`{"reason":"length","credential":"` + secret + `"}`),
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := &session{scrubber: newSecretScrubber([]string{secret})}
+			result := sess.finishTurn("t1", appserver.TurnCompleted{
+				Turn: appserver.Turn{ID: "t1", Status: "failed", Error: tc.turnError},
+			})
+			detail := result.GetError()
+			if detail == nil {
+				t.Fatal("expected turn error")
+			}
+			if detail.GetCategory() != harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL ||
+				detail.GetHttpStatusCode() != 0 {
+				t.Fatalf("finishTurn error = %v/%d, want INTERNAL/0",
+					detail.GetCategory(), detail.GetHttpStatusCode())
+			}
+			message := detail.GetMessage()
+			if !strings.Contains(message, "turn failed") {
+				t.Fatalf("finishTurn message = %q, want primary diagnostic retained", message)
+			}
+			if !strings.Contains(message, "[REDACTED]") {
+				t.Fatalf("finishTurn message = %q, want [REDACTED]", message)
+			}
+			if strings.Contains(message, secret) || strings.Contains(message, transformed) {
+				t.Fatalf("finishTurn message = %q leaks synthetic secret", message)
 			}
 		})
 	}
