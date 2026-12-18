@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/llmproxy"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/protocol"
@@ -42,7 +44,13 @@ func (w *TaskWorker) runTask(act *activeTask) {
 		return
 	}
 	if outcome.Status == model.TaskStatusWaitingHuman {
-		if !w.waitForHuman(act) {
+		handedOff := false
+		if outcome.Decision != nil {
+			handedOff = w.waitForHumanDecision(act, outcome.Decision)
+		} else {
+			handedOff = w.waitForHuman(act)
+		}
+		if !handedOff {
 			w.suppressCompletion(act)
 		}
 		return
@@ -188,6 +196,112 @@ func (w *TaskWorker) waitForHuman(act *activeTask) bool {
 	}
 }
 
+func (w *TaskWorker) waitForHumanDecision(act *activeTask, card *executor.DecisionCard) bool {
+	if w.opts.Decisions == nil {
+		return w.waitForHuman(act)
+	}
+	req := w.createDecisionRequest(act, card)
+	for attempt := 0; ; attempt++ {
+		if w.handoffInterrupted(act) {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(act.ctx, protocol.DefaultStepRPCTimeout)
+		stored, err := w.opts.Decisions.CreateDecision(ctx, req)
+		cancel()
+		if err == nil && stored != nil {
+			return true
+		}
+		if err != nil && w.decisionAlreadyLinked(act, req.ID, err) {
+			return true
+		}
+		delay := protocol.NextBackoff(attempt, humanHandoffRetryInitial, humanHandoffRetryMax)
+		if !w.waitHumanHandoffRetry(act, delay) {
+			return false
+		}
+	}
+}
+
+func (w *TaskWorker) createDecisionRequest(act *activeTask, card *executor.DecisionCard) nibclient.CreateDecisionRequest {
+	return nibclient.CreateDecisionRequest{
+		ID:                humanDecisionID(act.assign, card),
+		OwnerRef:          act.assign.Spec.Owner,
+		TaskID:            act.assign.TaskID,
+		Generation:        act.assign.Generation,
+		Prompt:            card.Prompt,
+		Context:           card.Context,
+		Options:           append([]string(nil), card.Options...),
+		Recommended:       card.Recommended,
+		Category:          card.Category,
+		Tags:              append([]string(nil), card.Tags...),
+		RecommendedReason: card.RecommendedReason,
+		OptionHints:       cloneStringMap(card.OptionHints),
+		RequestJSON:       append(json.RawMessage(nil), card.RequestJSON...),
+		ArbitrationJSON:   append(json.RawMessage(nil), card.ArbitrationJSON...),
+	}
+}
+
+func humanDecisionID(assign executor.AssignedTask, card *executor.DecisionCard) string {
+	sum := sha256.New()
+	for _, part := range []string{
+		assign.TaskID,
+		strconv.FormatUint(assign.Generation, 10),
+		card.Prompt,
+		card.Context,
+		string(card.RequestJSON),
+		string(card.ArbitrationJSON),
+	} {
+		_, _ = sum.Write([]byte(part))
+		_, _ = sum.Write([]byte{0})
+	}
+	return "dec-" + hex.EncodeToString(sum.Sum(nil)[:16])
+}
+
+func (w *TaskWorker) decisionAlreadyLinked(act *activeTask, decisionID string, err error) bool {
+	var apiErr *nibclient.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
+		return false
+	}
+	if w.opts.Tasks != nil {
+		ctx, cancel := context.WithTimeout(act.ctx, protocol.DefaultStepRPCTimeout)
+		snap, getErr := w.opts.Tasks.GetTask(ctx, &task.GetTaskReq{
+			TaskID: act.assign.TaskID, Generation: act.assign.Generation,
+		})
+		cancel()
+		if getErr == nil && snap != nil && snap.PendingDecisionID == decisionID {
+			return true
+		}
+	}
+	if w.opts.Decisions == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(act.ctx, protocol.DefaultStepRPCTimeout)
+	defer cancel()
+	listed, listErr := w.opts.Decisions.ListDecisions(ctx, nibclient.DecisionFilter{
+		TaskID: act.assign.TaskID, Status: "pending",
+	})
+	if listErr != nil || listed == nil {
+		return false
+	}
+	for _, item := range listed.Decisions {
+		if item.ID == decisionID && item.TaskID == act.assign.TaskID &&
+			item.Generation == act.assign.Generation {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
+}
+
 func (w *TaskWorker) handoffInterrupted(act *activeTask) bool {
 	if act == nil || act.ctx == nil || act.ctx.Err() != nil {
 		return true
@@ -226,6 +340,7 @@ func (w *TaskWorker) suppressCompletion(act *activeTask) {
 // identifiers.
 func scrubOutcome(outcome executor.Outcome, sec *secrets.ResolvedSecrets) executor.Outcome {
 	outcome.ErrorMessage = sanitizeOutcomeError(outcome.ErrorMessage, sec)
+	outcome.Decision = scrubDecisionCard(outcome.Decision, sec)
 	if sec == nil {
 		return outcome
 	}
@@ -246,6 +361,35 @@ func scrubOutcome(outcome executor.Outcome, sec *secrets.ResolvedSecrets) execut
 	}
 	outcome.ArtifactRefs = refs
 	return outcome
+}
+
+func scrubDecisionCard(card *executor.DecisionCard, sec *secrets.ResolvedSecrets) *executor.DecisionCard {
+	if card == nil || sec == nil {
+		return card
+	}
+	out := *card
+	out.Prompt = sec.Scrub(card.Prompt)
+	out.Context = sec.Scrub(card.Context)
+	out.Recommended = sec.Scrub(card.Recommended)
+	out.Category = sec.Scrub(card.Category)
+	out.RecommendedReason = sec.Scrub(card.RecommendedReason)
+	out.Options = make([]string, len(card.Options))
+	for index, option := range card.Options {
+		out.Options[index] = sec.Scrub(option)
+	}
+	out.Tags = make([]string, len(card.Tags))
+	for index, tag := range card.Tags {
+		out.Tags[index] = sec.Scrub(tag)
+	}
+	if len(card.OptionHints) > 0 {
+		out.OptionHints = make(map[string]string, len(card.OptionHints))
+		for key, value := range card.OptionHints {
+			out.OptionHints[key] = sec.Scrub(value)
+		}
+	}
+	out.RequestJSON = json.RawMessage(sec.Scrub(string(card.RequestJSON)))
+	out.ArbitrationJSON = json.RawMessage(sec.Scrub(string(card.ArbitrationJSON)))
+	return &out
 }
 
 func isOpaqueDigest(value string) bool {

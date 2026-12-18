@@ -13,6 +13,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/llmproxy"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/sched"
@@ -56,6 +57,14 @@ type TaskClient interface {
 	GetTask(ctx context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error)
 }
 
+// DecisionCenterClient is the worker-side boundary over the Decision Center
+// REST API. Creating a task-linked record also parks the linked TaskActor in
+// WAITING_HUMAN through the server's TaskClient.
+type DecisionCenterClient interface {
+	CreateDecision(ctx context.Context, req nibclient.CreateDecisionRequest) (*nibclient.Decision, error)
+	ListDecisions(ctx context.Context, filters ...nibclient.DecisionFilter) (*nibclient.ListDecisionsResponse, error)
+}
+
 // Capacity is the host capacity advertised on worker registration.
 type Capacity struct {
 	MaxConcurrency         int
@@ -79,6 +88,7 @@ type Options struct {
 	HeartbeatInterval  time.Duration
 	Registry           RegistryClient
 	Tasks              TaskClient
+	Decisions          DecisionCenterClient
 	BlobStore          blob.Store
 	SecretResolver     secrets.SecretResolver
 	HostHelpers        map[string]HostHelperRegistration
