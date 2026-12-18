@@ -84,6 +84,23 @@ type CheckpointResp struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
+// MarkRunningReq transitions a claimed task from LAUNCHING to RUNNING when the
+// worker begins executing the bound lease.
+type MarkRunningReq struct {
+	TaskID     string `json:"task_id"`
+	Generation uint64 `json:"generation"`
+	Attempt    uint64 `json:"attempt"`
+	LeaseID    string `json:"lease_id"`
+}
+
+// MarkRunningResp reports the execution-start fence verdict.
+type MarkRunningResp struct {
+	Accepted  bool             `json:"accepted"`
+	Duplicate bool             `json:"duplicate,omitempty"`
+	Status    model.TaskStatus `json:"status,omitempty"`
+	Reason    string           `json:"reason,omitempty"`
+}
+
 // BindLeaseReq binds a ProcessRegistryActor lease to the task's next attempt
 // before the worker is told to start. The actor is the single authority for
 // the attempt number carried by the (Generation, Attempt, LeaseID,

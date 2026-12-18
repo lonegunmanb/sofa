@@ -40,6 +40,16 @@ const (
 	CheckpointRejected CheckpointOutcome = "rejected"
 )
 
+// MarkRunningOutcome is the execution-start transition verdict.
+type MarkRunningOutcome string
+
+const (
+	MarkRunningAccepted  MarkRunningOutcome = "accepted"
+	MarkRunningDuplicate MarkRunningOutcome = "duplicate"
+	MarkRunningStale     MarkRunningOutcome = "stale"
+	MarkRunningRejected  MarkRunningOutcome = "rejected"
+)
+
 // CompleteOutcome is the total terminal settlement verdict.
 type CompleteOutcome string
 
@@ -162,6 +172,7 @@ type TaskDomain interface {
 	actorspec.Domain
 	SubmitTask(req *tasktypes.SubmitTaskReq) SubmitOutcome
 	Checkpoint(req *tasktypes.CheckpointReq) CheckpointOutcome
+	MarkRunning(req *tasktypes.MarkRunningReq) MarkRunningOutcome
 	BindLease(req *tasktypes.BindLeaseReq) BindOutcome
 	WorkerDead(req *tasktypes.WorkerDeadReq) WorkerDeadOutcome
 	CompleteTask(req *tasktypes.CompleteTaskReq) CompleteOutcome
@@ -219,6 +230,21 @@ func OnCheckpoint(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 	case CheckpointRejected:
 	}
 	return actorspec.DomainResp[*tasktypes.CheckpointResp]()
+}
+
+// OnMarkRunning records immediate execution start for the active lease.
+//
+//sofa:rpc method=MarkRunning req=*tasktypes.MarkRunningReq resp=*tasktypes.MarkRunningResp
+func OnMarkRunning(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.MarkRunningReq) *tasktypes.MarkRunningResp {
+	outcome := actorspec.Eval[MarkRunningOutcome](dom.MarkRunning(req))
+	switch outcome {
+	case MarkRunningAccepted, MarkRunningDuplicate:
+		ctrl.Status = "RUNNING"
+		ctrl.LeaseHeld = true
+	case MarkRunningStale:
+	case MarkRunningRejected:
+	}
+	return actorspec.DomainResp[*tasktypes.MarkRunningResp]()
 }
 
 // OnBindLease binds a registry-granted lease to the next attempt.

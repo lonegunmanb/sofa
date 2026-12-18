@@ -56,6 +56,12 @@ type TaskClient interface {
 	GetTask(ctx context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error)
 }
 
+// TaskRunningMarker is the optional TaskActor execution-start boundary. It is
+// kept separate from TaskClient so existing test doubles remain compatible.
+type TaskRunningMarker interface {
+	MarkRunning(ctx context.Context, req *task.MarkRunningReq) (*task.MarkRunningResp, error)
+}
+
 // Capacity is the host capacity advertised on worker registration.
 type Capacity struct {
 	MaxConcurrency         int

@@ -78,6 +78,21 @@ func (l *TaskLogic) Checkpoint(_ TaskCtrl, dom TaskDomain, req *tasktypes.Checkp
 	}
 }
 
+// MarkRunning records the worker's immediate execution-start transition.
+func (l *TaskLogic) MarkRunning(_ TaskCtrl, dom TaskDomain, req *tasktypes.MarkRunningReq) (TaskDomain, MarkRunningOutcome, *tasktypes.MarkRunningResp, error) {
+	verdict, resp := taskdomain.MarkRunning(&dom, req, l.clock())
+	switch verdict {
+	case taskdomain.MarkRunningAccepted:
+		return dom, MarkRunningAccepted, resp, nil
+	case taskdomain.MarkRunningDuplicate:
+		return dom, MarkRunningDuplicate, resp, nil
+	case taskdomain.MarkRunningStale:
+		return dom, MarkRunningStale, resp, nil
+	default:
+		return dom, MarkRunningRejected, resp, nil
+	}
+}
+
 // BindLease binds a registry-granted lease to the task's next attempt.
 func (l *TaskLogic) BindLease(_ TaskCtrl, dom TaskDomain, req *tasktypes.BindLeaseReq) (TaskDomain, BindOutcome, *tasktypes.BindLeaseResp, error) {
 	verdict, resp := taskdomain.BindLease(&dom, req, l.clock())

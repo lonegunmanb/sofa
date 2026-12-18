@@ -111,6 +111,15 @@ func (c DaprTaskClient) Checkpoint(ctx context.Context, req *task.CheckpointReq)
 	return &resp, nil
 }
 
+// MarkRunning implements TaskRunningMarker.
+func (c DaprTaskClient) MarkRunning(ctx context.Context, req *task.MarkRunningReq) (*task.MarkRunningResp, error) {
+	var resp task.MarkRunningResp
+	if err := c.invoke(ctx, req.TaskID, "MarkRunning", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // CompleteTask implements TaskClient.
 func (c DaprTaskClient) CompleteTask(ctx context.Context, req *task.CompleteTaskReq) (*task.CompleteTaskResp, error) {
 	var resp task.CompleteTaskResp

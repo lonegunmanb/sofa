@@ -18,6 +18,16 @@ const (
 	CheckpointRejected CheckpointVerdict = "rejected"
 )
 
+// MarkRunningVerdict is the execution-start transition verdict.
+type MarkRunningVerdict string
+
+const (
+	MarkRunningAccepted  MarkRunningVerdict = "accepted"
+	MarkRunningDuplicate MarkRunningVerdict = "duplicate"
+	MarkRunningStale     MarkRunningVerdict = "stale"
+	MarkRunningRejected  MarkRunningVerdict = "rejected"
+)
+
 // CompleteVerdict is the total terminal settlement verdict.
 type CompleteVerdict string
 

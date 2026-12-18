@@ -32,6 +32,7 @@ func (w *TaskWorker) runTask(act *activeTask) {
 	rt := newTaskRuntime(w, act)
 	defer rt.closeHostHelper()
 	defer rt.finalizeEvents()
+	w.markTaskRunning(act)
 	outcome, execErr := w.executors.Execute(act.ctx, act.assign, rt)
 	rt.finalizeEvents()
 	outcome = normalizeOutcome(outcome, execErr, w.opts.Clock(), act.secrets)

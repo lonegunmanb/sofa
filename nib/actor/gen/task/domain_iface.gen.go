@@ -50,6 +50,16 @@ const (
 	CheckpointRejected CheckpointOutcome = "rejected"
 )
 
+// MarkRunningOutcome is the generated spec-local outcome enum.
+type MarkRunningOutcome string
+
+const (
+	MarkRunningAccepted  MarkRunningOutcome = "accepted"
+	MarkRunningDuplicate MarkRunningOutcome = "duplicate"
+	MarkRunningStale     MarkRunningOutcome = "stale"
+	MarkRunningRejected  MarkRunningOutcome = "rejected"
+)
+
 // CompleteOutcome is the generated spec-local outcome enum.
 type CompleteOutcome string
 
@@ -160,6 +170,7 @@ type TaskDomainLogic interface {
 	IsActorDomainLogic()
 	SubmitTask(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.SubmitTaskReq) (TaskDomain, SubmitOutcome, *tasktypes.SubmitTaskResp, error)
 	Checkpoint(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.CheckpointReq) (TaskDomain, CheckpointOutcome, *tasktypes.CheckpointResp, error)
+	MarkRunning(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.MarkRunningReq) (TaskDomain, MarkRunningOutcome, *tasktypes.MarkRunningResp, error)
 	BindLease(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.BindLeaseReq) (TaskDomain, BindOutcome, *tasktypes.BindLeaseResp, error)
 	WorkerDead(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.WorkerDeadReq) (TaskDomain, WorkerDeadOutcome, *tasktypes.WorkerDeadResp, error)
 	CompleteTask(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.CompleteTaskReq) (TaskDomain, CompleteOutcome, *tasktypes.CompleteTaskResp, error)
