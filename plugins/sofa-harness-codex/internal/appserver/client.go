@@ -373,9 +373,10 @@ func (c *Client) Close() error {
 
 // tailBuffer keeps the last limit bytes written to it.
 type tailBuffer struct {
-	mu    sync.Mutex
-	limit int
-	buf   []byte
+	mu      sync.Mutex
+	limit   int
+	buf     []byte
+	wrapped bool
 }
 
 func (t *tailBuffer) Write(p []byte) (int, error) {
@@ -384,6 +385,7 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 	t.buf = append(t.buf, p...)
 	if len(t.buf) > t.limit {
 		t.buf = t.buf[len(t.buf)-t.limit:]
+		t.wrapped = true
 	}
 	return len(p), nil
 }
@@ -391,7 +393,15 @@ func (t *tailBuffer) Write(p []byte) (int, error) {
 func (t *tailBuffer) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return string(t.buf)
+	buf := t.buf
+	if t.wrapped {
+		skip := 0
+		for skip < len(buf) && skip < 3 && buf[skip]&0xC0 == 0x80 {
+			skip++
+		}
+		buf = buf[skip:]
+	}
+	return strings.ToValidUTF8(string(buf), "\uFFFD")
 }
 
 var _ = os.Getpid

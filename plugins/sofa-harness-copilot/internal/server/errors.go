@@ -8,6 +8,18 @@ import (
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 )
 
+func sanitizeUTF8(value string) string {
+	return strings.ToValidUTF8(value, "\uFFFD")
+}
+
+func sanitizeErrorDetail(detail *harnessv1.ErrorDetail) *harnessv1.ErrorDetail {
+	if detail == nil {
+		return nil
+	}
+	detail.Message = sanitizeUTF8(detail.Message)
+	return detail
+}
+
 func classifyError(err error) *harnessv1.ErrorDetail {
 	if err == nil {
 		return nil
@@ -21,8 +33,9 @@ func classifyError(err error) *harnessv1.ErrorDetail {
 		}
 	}
 
-	msg := err.Error()
-	lower := strings.ToLower(msg)
+	rawMsg := err.Error()
+	lower := strings.ToLower(rawMsg)
+	msg := sanitizeUTF8(rawMsg)
 
 	if strings.Contains(lower, "session not found") {
 		if statusCode == 0 {
@@ -83,7 +96,7 @@ func classifySessionErrorData(data *sdk.SessionErrorData) *harnessv1.ErrorDetail
 	return &harnessv1.ErrorDetail{
 		Category:       cat,
 		HttpStatusCode: statusCode,
-		Message:        data.Message,
+		Message:        sanitizeUTF8(data.Message),
 	}
 }
 
