@@ -17,6 +17,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/model"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -584,6 +585,167 @@ func TestRunActor_NibOnlyPRClosedContinueReworkDispatchesFreshGeneration(t *test
 	require.NoError(t, err)
 	assert.Equal(t, 2, nibTasks.submitCount(), "replaying the answered card must not duplicate dispatch")
 	slots.assertZero(t)
+}
+
+const nibMergeReworkRoots = `
+worker "impl" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Implement"
+}
+
+worker "other" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Unrelated"
+}
+
+merge "integrate" {
+  upstream    = source.project
+  sources     = [worker.impl]
+  max_reworks = 2
+}
+`
+
+// TestRunActor_NibOnlyMergeReworkDispatchesFreshGeneration covers QC-004: a real Merge
+// MergeStatusReworkSource notice must pass through the public RunActor path with no legacy
+// NodeController, reset only the source worker to Generation 3 with the rework base pair, and
+// dispatch exactly one fresh Nib TaskSpec. Replaying the same notice must be fenced without
+// creating Generation 4 or touching an unrelated worker.
+func TestRunActor_NibOnlyMergeReworkDispatchesFreshGeneration(t *testing.T) {
+	t.Parallel()
+	const runID = "run-qc004-nib-merge-rework"
+	const reworkBranch = "refs/heads/rework-result"
+	const newTargetSHA = shaMerge2
+
+	nibTasks := &nibOnlyTaskClient{}
+	h := startAfterChainRunWithNodeControllerTuned(
+		t,
+		runID,
+		nibMergeReworkRoots,
+		func(*fakeNodeController) run.NodeController { return nil },
+		func(opts *run.RunOptions) {
+			opts.NibBridge = run.NewNibTaskBridge(nibTasks, nil)
+		},
+	)
+
+	initialSubmissions := nibTasks.snapshot()
+	var implOwner model.OwnerRef
+	for _, spec := range initialSubmissions {
+		payload, err := runner.DecodeSofaWorkerTaskPayload(spec.Payload)
+		require.NoError(t, err)
+		if payload.NodeAddr == "worker.impl" {
+			implOwner = spec.Owner
+			break
+		}
+	}
+	require.NotEmpty(t, implOwner.ID, "initial Nib dispatch must include worker.impl")
+	implGeneration2TaskID := model.TaskID(implOwner, 2)
+
+	initialState := loadPersistedRunStateMap(t, h.runSM)
+	otherBefore := persistedNodeRecord(t, initialState, "worker.other")
+	otherFields := []string{"task_id", "generation", "current_epoch", "status", "based_source", "base_sha"}
+	otherBeforeValues := make([]any, len(otherFields))
+	for i, field := range otherFields {
+		otherBeforeValues[i] = otherBefore[field]
+	}
+
+	patchPersistedRunState(t, h.runSM, func(state map[string]any) {
+		implRec := persistedNodeRecord(t, state, "worker.impl")
+		implRec["task_id"] = implGeneration2TaskID
+		implRec["generation"] = float64(2)
+		implRec["current_epoch"] = float64(1)
+		implRec["status"] = string(node.StatusRunning)
+
+		mergeRec := persistedNodeRecord(t, state, "merge.integrate")
+		mergeRec["merge_epoch"] = float64(1)
+		mergeRec["current_epoch"] = float64(1)
+		mergeRec["status"] = string(node.StatusRunning)
+		mergeRec["merge_candidates"] = map[string]any{
+			"worker.impl": map[string]any{
+				"source_epoch": float64(1),
+				"state":        string(protocol.MergeTrackEnqueued),
+			},
+		}
+	})
+
+	notice := &merge.MergeCandidateNotification{
+		RunID:          runID,
+		MergeNodeAddr:  "merge.integrate",
+		MergeEpoch:     1,
+		SourceNodeAddr: "worker.impl",
+		SourceEpoch:    1,
+		TargetBranch:   reworkBranch,
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusReworkSource,
+			TargetBranch:    reworkBranch,
+			LatestTargetSHA: newTargetSHA,
+			FailureReport:   "rebase conflict",
+		},
+		OccurredAt: time.Now().UTC(),
+	}
+	resp, err := h.runActor.OnMergeCandidateResult(h.ctx, notice)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.True(t, resp.Accepted)
+	assert.False(t, resp.Duplicate)
+	assert.False(t, resp.IgnoredStale)
+
+	afterNotice := loadPersistedRunStateMap(t, h.runSM)
+	implAfterNotice := persistedNodeRecord(t, afterNotice, "worker.impl")
+	assert.Equal(t, float64(3), implAfterNotice["generation"],
+		"merge rework must advance the source generation exactly once")
+	assert.Equal(t, reworkBranch, implAfterNotice["based_source"])
+	assert.Equal(t, newTargetSHA, implAfterNotice["base_sha"])
+	assert.Equal(t, string(node.StatusPending), implAfterNotice["status"])
+
+	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "merge_rework"})
+	require.NoError(t, err)
+
+	afterReconcile := nibTasks.snapshot()
+	require.Len(t, afterReconcile, len(initialSubmissions)+1,
+		"rework reconcile must dispatch exactly one replacement worker task")
+	var freshImplSpec model.TaskSpec
+	for _, spec := range afterReconcile[len(initialSubmissions):] {
+		payload, decodeErr := runner.DecodeSofaWorkerTaskPayload(spec.Payload)
+		require.NoError(t, decodeErr)
+		if payload.NodeAddr == "worker.impl" {
+			freshImplSpec = spec
+			break
+		}
+	}
+	require.NotEmpty(t, freshImplSpec.TaskID, "worker.impl must receive a fresh TaskSpec")
+	assert.Equal(t, uint64(3), freshImplSpec.Generation)
+	assert.Equal(t, implOwner, freshImplSpec.Owner)
+	assert.NotEqual(t, implGeneration2TaskID, freshImplSpec.TaskID)
+	assert.Equal(t, model.TaskID(implOwner, 3), freshImplSpec.TaskID)
+	freshPayload, err := runner.DecodeSofaWorkerTaskPayload(freshImplSpec.Payload)
+	require.NoError(t, err)
+	assert.Equal(t, reworkBranch, freshPayload.BasedSource,
+		"fresh worker payload must carry the rework target branch")
+	assert.Equal(t, newTargetSHA, freshPayload.BaseSHA,
+		"fresh worker payload must carry the rework target SHA")
+	assert.Equal(t, uint64(2), freshPayload.Epoch)
+
+	replayResp, err := h.runActor.OnMergeCandidateResult(h.ctx, notice)
+	require.NoError(t, err)
+	require.NotNil(t, replayResp)
+	assert.True(t, replayResp.Accepted)
+	assert.True(t, replayResp.IgnoredStale, "redelivered source-epoch notice must be fenced")
+	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "merge_rework_replay"})
+	require.NoError(t, err)
+
+	assert.Equal(t, len(initialSubmissions)+1, nibTasks.submitCount(),
+		"notice replay must not submit another worker task")
+	finalState := loadPersistedRunStateMap(t, h.runSM)
+	finalImpl := persistedNodeRecord(t, finalState, "worker.impl")
+	assert.Equal(t, float64(3), finalImpl["generation"], "notice replay must not create Generation 4")
+	assert.Equal(t, freshImplSpec.TaskID, finalImpl["task_id"])
+	otherAfter := persistedNodeRecord(t, finalState, "worker.other")
+	for i, field := range otherFields {
+		assert.Equal(t, otherBeforeValues[i], otherAfter[field],
+			"unrelated worker field %s must remain unchanged", field)
+	}
 }
 
 // TestRunActor_WebhookProbeRejectsPRClosedPreservingArmedGate covers QC-010: a PR_CLOSED

@@ -7282,6 +7282,16 @@ func (a *RunActor) runMergeAdvanceAction(ctx context.Context, st persistedRunSta
 	if advanceAction == nil {
 		return st
 	}
+	if a.opts.NodeController == nil {
+		if a.applyNibReworkAdvance(ctx, *advanceAction) {
+			a.mu.Lock()
+			if cur, ok, loadErr := a.loadStateLocked(ctx); loadErr == nil && ok {
+				st = cur
+			}
+			a.mu.Unlock()
+		}
+		return st
+	}
 	if isSerializedMergeSource(&st, advanceAction.sourceCanon) {
 		// The coordinator owns no NodeActor, so the rework advance targets its publishing slice
 		// (handled inside advanceSerializedMergeRework) instead of the coordinator address.
