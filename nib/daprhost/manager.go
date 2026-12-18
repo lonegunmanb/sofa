@@ -1,7 +1,6 @@
 package daprhost
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pb "github.com/dapr/dapr/pkg/proto/runtime/v1"
@@ -35,6 +35,8 @@ const (
 	defaultReadinessTimeout = 30 * time.Second
 	defaultStopTimeout      = 10 * time.Second
 	maxOutputBufferBytes    = 64 * 1024
+	daprdLogFileName        = "daprd.log"
+	schedulerLogFileName    = "scheduler.log"
 )
 
 // Options configures a managed local Dapr runtime (scheduler + daprd).
@@ -52,10 +54,34 @@ type Options struct {
 }
 
 type managedProc struct {
-	cmd     *exec.Cmd
-	done    chan struct{}
-	exitErr error
-	output  *boundedBuffer
+	name     string
+	cmd      *exec.Cmd
+	done     chan struct{}
+	exitErr  error
+	logPath  string
+	logStart int64
+	logMu    sync.Mutex
+	logFile  *os.File
+}
+
+func (p *managedProc) outputString() string {
+	if p == nil {
+		return ""
+	}
+	return tailLogFile(p.logPath, p.logStart, maxOutputBufferBytes)
+}
+
+func (p *managedProc) closeLog() {
+	if p == nil {
+		return
+	}
+	p.logMu.Lock()
+	f := p.logFile
+	p.logFile = nil
+	p.logMu.Unlock()
+	if f != nil {
+		_ = f.Close()
+	}
 }
 
 // Manager supervises local Dapr scheduler and daprd processes and issues a
@@ -83,6 +109,9 @@ type Manager struct {
 	client           daprclient.Client
 	httpProbeClient  *http.Client
 	readinessTimeout time.Duration
+	watchCh          chan error
+	stopCh           chan struct{}
+	stopping         atomic.Bool
 }
 
 // NewManager validates options, resolves Dapr binaries, and prepares per-instance API tokens.
@@ -156,6 +185,7 @@ func NewManager(opts Options) (*Manager, error) {
 		pubSub:                pubSub,
 		httpProbeClient:       &http.Client{Timeout: 2 * time.Second},
 		readinessTimeout:      defaultReadinessTimeout,
+		watchCh:               make(chan error, 1),
 	}, nil
 }
 
@@ -260,6 +290,13 @@ func (m *Manager) Client() daprclient.Client {
 	return m.client
 }
 
+// Watch returns a buffered channel that receives an error when a managed child
+// (daprd or scheduler) exits unexpectedly after Start succeeds. Intentional Stop
+// never emits on this channel.
+func (m *Manager) Watch() <-chan error {
+	return m.watchCh
+}
+
 // Start prepares keys/components, starts local scheduler (unless ExternalSchedulerAddr is set)
 // and daprd, waits for health and actor placement readiness, and returns an authenticated Dapr client.
 func (m *Manager) Start(ctx context.Context) (daprclient.Client, error) {
@@ -273,6 +310,10 @@ func (m *Manager) Start(ctx context.Context) (daprclient.Client, error) {
 	if m.started {
 		return nil, errors.New("daprhost: manager already started")
 	}
+
+	m.stopping.Store(false)
+	drainWatchChannel(m.watchCh)
+	m.stopCh = make(chan struct{})
 
 	componentsDir, configPath, err := m.prepareComponents()
 	if err != nil {
@@ -299,6 +340,7 @@ func (m *Manager) Start(ctx context.Context) (daprclient.Client, error) {
 	}
 
 	m.started = true
+	go m.superviseChildren(m.stopCh, m.schedProc, daprdProc)
 	return client, nil
 }
 
@@ -360,7 +402,7 @@ func (m *Manager) startScheduler(ctx context.Context, rollback func()) (string, 
 		"--log-level=info",
 	}
 
-	schedProc, err := startManagedProcess(m.schedulerBin, schedArgs, nil)
+	schedProc, err := startManagedProcess("scheduler", m.schedulerBin, schedArgs, nil, filepath.Join(m.stateDir, schedulerLogFileName))
 	if err != nil {
 		return "", fmt.Errorf("daprhost: start scheduler: %w", err)
 	}
@@ -371,7 +413,7 @@ func (m *Manager) startScheduler(ctx context.Context, rollback func()) (string, 
 	healthzURL := fmt.Sprintf("http://127.0.0.1:%d/healthz", schedHealthzPort)
 	if err := m.waitForHTTPReady(ctx, healthzURL, schedProc, http.StatusOK); err != nil {
 		rollback()
-		return "", fmt.Errorf("daprhost: scheduler readiness check failed: %w\noutput:\n%s", err, schedProc.output.String())
+		return "", fmt.Errorf("daprhost: scheduler readiness check failed: %w\noutput:\n%s", err, schedProc.outputString())
 	}
 	return schedAddr, nil
 }
@@ -407,7 +449,7 @@ func (m *Manager) startDaprd(
 		"APP_API_TOKEN":  m.appAPIToken,
 		"DAPR_API_TOKEN": m.daprAPIToken,
 	})
-	daprdProc, err := startManagedProcess(m.daprdBin, daprdArgs, childEnv)
+	daprdProc, err := startManagedProcess("daprd", m.daprdBin, daprdArgs, childEnv, filepath.Join(m.stateDir, daprdLogFileName))
 	if err != nil {
 		rollback()
 		return nil, fmt.Errorf("daprhost: start daprd: %w", err)
@@ -419,7 +461,7 @@ func (m *Manager) startDaprd(
 	outboundURL := fmt.Sprintf("http://127.0.0.1:%d/v1.0/healthz/outbound", daprHTTPPort)
 	if err := m.waitForHTTPReady(ctx, outboundURL, daprdProc, http.StatusNoContent, http.StatusOK); err != nil {
 		rollback()
-		return nil, fmt.Errorf("daprhost: daprd outbound readiness check failed: %w\noutput:\n%s", err, daprdProc.output.String())
+		return nil, fmt.Errorf("daprhost: daprd outbound readiness check failed: %w\noutput:\n%s", err, daprdProc.outputString())
 	}
 	return daprdProc, nil
 }
@@ -433,7 +475,7 @@ func (m *Manager) connectClient(
 	client, err := daprclient.NewClientWithAddressContext(ctx, grpcAddr)
 	if err != nil {
 		rollback()
-		return nil, fmt.Errorf("daprhost: connect Dapr gRPC client: %w\noutput:\n%s", err, daprdProc.output.String())
+		return nil, fmt.Errorf("daprhost: connect Dapr gRPC client: %w\noutput:\n%s", err, daprdProc.outputString())
 	}
 	client.WithAuthToken(m.daprAPIToken)
 	m.client = client
@@ -449,7 +491,7 @@ func (m *Manager) waitForReadiness(
 	if m.appPort > 0 {
 		if err := m.waitForActorPlacementReady(ctx, client, daprdProc); err != nil {
 			rollback()
-			return fmt.Errorf("daprhost: actor runtime readiness check failed: %w\noutput:\n%s", err, daprdProc.output.String())
+			return fmt.Errorf("daprhost: actor runtime readiness check failed: %w\noutput:\n%s", err, daprdProc.outputString())
 		}
 		return nil
 	}
@@ -458,7 +500,7 @@ func (m *Manager) waitForReadiness(
 	cancel()
 	if err != nil {
 		rollback()
-		return fmt.Errorf("daprhost: dapr gRPC readiness check failed: %w\noutput:\n%s", err, daprdProc.output.String())
+		return fmt.Errorf("daprhost: dapr gRPC readiness check failed: %w\noutput:\n%s", err, daprdProc.outputString())
 	}
 	return nil
 }
@@ -476,6 +518,11 @@ func (m *Manager) Stop(ctx context.Context) error {
 
 func (m *Manager) stopLocked(ctx context.Context) error {
 	var errs []error
+	m.stopping.Store(true)
+	if m.stopCh != nil {
+		close(m.stopCh)
+		m.stopCh = nil
+	}
 
 	if m.client != nil {
 		shutCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -489,6 +536,7 @@ func (m *Manager) stopLocked(ctx context.Context) error {
 		if err := stopOrAwaitProcess(ctx, m.daprdProc, 5*time.Second); err != nil {
 			errs = append(errs, fmt.Errorf("stop daprd: %w", err))
 		}
+		m.daprdProc.closeLog()
 		m.daprdProc = nil
 	}
 
@@ -496,6 +544,7 @@ func (m *Manager) stopLocked(ctx context.Context) error {
 		if err := stopChildProcess(m.schedProc.cmd, m.schedProc.done, 3*time.Second); err != nil {
 			errs = append(errs, fmt.Errorf("stop scheduler: %w", err))
 		}
+		m.schedProc.closeLog()
 		m.schedProc = nil
 	}
 
@@ -505,6 +554,79 @@ func (m *Manager) stopLocked(ctx context.Context) error {
 	m.daprGRPCPort = 0
 
 	return errors.Join(errs...)
+}
+
+func drainWatchChannel(ch <-chan error) {
+	for {
+		select {
+		case err := <-ch:
+			_ = err
+		default:
+			return
+		}
+	}
+}
+
+func (m *Manager) superviseChildren(stopCh <-chan struct{}, schedProc, daprdProc *managedProc) {
+	var schedDone, daprdDone <-chan struct{}
+	if schedProc != nil {
+		schedDone = schedProc.done
+	}
+	if daprdProc != nil {
+		daprdDone = daprdProc.done
+	}
+
+	select {
+	case <-stopCh:
+		return
+	case <-schedDone:
+		if m.stopping.Load() || channelClosed(stopCh) {
+			return
+		}
+		m.emitUnexpectedExit(schedProc)
+	case <-daprdDone:
+		if m.stopping.Load() || channelClosed(stopCh) {
+			return
+		}
+		m.emitUnexpectedExit(daprdProc)
+	}
+}
+
+func channelClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *Manager) emitUnexpectedExit(proc *managedProc) {
+	if proc == nil {
+		return
+	}
+	err := formatUnexpectedExit(proc.name, proc.logPath, proc.exitErr, proc.outputString())
+	select {
+	case m.watchCh <- err:
+	default:
+	}
+}
+
+func formatUnexpectedExit(name, logPath string, exitErr error, tail string) error {
+	var detail string
+	var execErr *exec.ExitError
+	switch {
+	case errors.As(exitErr, &execErr):
+		detail = fmt.Sprintf("exit code %d", execErr.ExitCode())
+	case exitErr == nil:
+		detail = "exit code 0"
+	default:
+		detail = fmt.Sprintf("wait error: %v", exitErr)
+	}
+	if tail == "" {
+		return fmt.Errorf("daprhost: %s exited unexpectedly (%s); log %s is empty", name, detail, logPath)
+	}
+	return fmt.Errorf("daprhost: %s exited unexpectedly (%s)\nlog file: %s\ntail:\n%s", name, detail, logPath, tail)
 }
 
 func stopOrAwaitProcess(ctx context.Context, proc *managedProc, grace time.Duration) error {
@@ -702,52 +824,91 @@ func buildIsolatedEnv(base []string, overrides map[string]string) []string {
 	return out
 }
 
-func startManagedProcess(bin string, args []string, env []string) (*managedProc, error) {
+func startManagedProcess(name, bin string, args, env []string, logPath string) (*managedProc, error) {
+	logFile, logStart, err := openProcessLog(logPath)
+	if err != nil {
+		return nil, fmt.Errorf("open %s log: %w", name, err)
+	}
 	cmd := exec.CommandContext(context.Background(), bin, args...)
 	if env != nil {
 		cmd.Env = env
 	}
-	out := &boundedBuffer{max: maxOutputBufferBytes}
-	cmd.Stdout = out
-	cmd.Stderr = out
+	// Direct *os.File descriptors avoid os/exec's in-memory copy pipe while persisting
+	// every byte to disk for post-mortem inspection.
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
+		_ = logFile.Close()
 		return nil, err
 	}
 	done := make(chan struct{})
 	proc := &managedProc{
-		cmd:    cmd,
-		done:   done,
-		output: out,
+		name:     name,
+		cmd:      cmd,
+		done:     done,
+		logPath:  logPath,
+		logStart: logStart,
+		logFile:  logFile,
 	}
 	go func() {
 		proc.exitErr = cmd.Wait()
+		proc.closeLog()
 		close(done)
 	}()
 	return proc, nil
 }
 
-type boundedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-	max int
-}
-
-func (b *boundedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.max > 0 && b.buf.Len()+len(p) > b.max {
-		overflow := b.buf.Len() + len(p) - b.max
-		if overflow >= b.buf.Len() {
-			b.buf.Reset()
-		} else {
-			b.buf.Next(overflow)
-		}
+func openProcessLog(logPath string) (*os.File, int64, error) {
+	if strings.TrimSpace(logPath) == "" {
+		return nil, 0, errors.New("log path is required")
 	}
-	return b.buf.Write(p)
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
+		return nil, 0, fmt.Errorf("create log directory: %w", err)
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := restrictKeyFile(logPath, f); err != nil {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("restrict log permissions: %w", err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("stat log file: %w", err)
+	}
+	return f, info.Size(), nil
 }
 
-func (b *boundedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
+func tailLogFile(logPath string, startOffset int64, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = maxOutputBufferBytes
+	}
+	f, err := os.Open(logPath)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || info.Size() <= 0 {
+		return ""
+	}
+	size := info.Size()
+	readStart := size - int64(maxBytes)
+	if readStart < 0 {
+		readStart = 0
+	}
+	if startOffset >= 0 && startOffset < size && readStart < startOffset {
+		readStart = startOffset
+	}
+	if readStart >= size {
+		return ""
+	}
+	buf := make([]byte, size-readStart)
+	n, err := f.ReadAt(buf, readStart)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return ""
+	}
+	return string(buf[:n])
 }

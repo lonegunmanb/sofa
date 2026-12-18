@@ -625,9 +625,30 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 	defer restoreDaprEnv()
 
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "sofa server --dev listening on http://%s\n", srv.PublicAddr())
-	workerErr := plane.wait(ctx)
+	runErr := waitDevServer(ctx, mgr.Watch(), plane)
 	shutErr := shutdownDevServer(srv, plane, taskDispatcher, probeDispatcher, relayBus, mgr)
-	return errors.Join(workerErr, shutErr)
+	return errors.Join(runErr, shutErr)
+}
+
+func waitDevServer(ctx context.Context, watch <-chan error, plane *nibWorkPlane) error {
+	var workerDone <-chan error
+	if plane != nil {
+		workerDone = plane.workerDone
+	}
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-watch:
+		if err == nil {
+			err = errors.New("daprhost: watched child process exited unexpectedly")
+		}
+		return fmt.Errorf("dapr child process exited unexpectedly: %w", err)
+	case err := <-workerDone:
+		if err == nil {
+			return errors.New("co-located nib worker exited unexpectedly")
+		}
+		return fmt.Errorf("co-located nib worker exited: %w", err)
+	}
 }
 
 func prepareDevEnvironment(ctx context.Context, cfg devServerConfig) (*devEnvironment, error) {

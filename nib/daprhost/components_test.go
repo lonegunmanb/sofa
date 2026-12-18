@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/dapr/go-sdk/client"
 	"github.com/stretchr/testify/assert"
@@ -161,6 +162,14 @@ func TestWriteComponents_RendersValidDaprManifests(t *testing.T) {
 	require.NotNil(t, stateComp.Spec.Metadata[encIdx].SecretKeyRef)
 	assert.Equal(t, masterKeyJSONField, stateComp.Spec.Metadata[encIdx].SecretKeyRef.Name)
 	assert.Equal(t, masterKeyJSONField, stateComp.Spec.Metadata[encIdx].SecretKeyRef.Key)
+
+	timeoutIdx, ok := metaByName["timeout"]
+	require.True(t, ok, "statestore.yaml must define timeout")
+	assert.Equal(t, "10s", stateComp.Spec.Metadata[timeoutIdx].Value)
+
+	busyIdx, ok := metaByName["busyTimeout"]
+	require.True(t, ok, "statestore.yaml must define busyTimeout")
+	assert.Equal(t, "5s", stateComp.Spec.Metadata[busyIdx].Value)
 
 	// 3. pubsub.yaml
 	var pubsubComp testComponentManifest
@@ -362,6 +371,10 @@ func TestWriteNameResolutionConfig_AndManagerArgs(t *testing.T) {
 				Version       string `yaml:"version"`
 				Configuration struct {
 					ConnectionString string `yaml:"connectionString"`
+					Timeout          string `yaml:"timeout"`
+					BusyTimeout      string `yaml:"busyTimeout"`
+					UpdateInterval   string `yaml:"updateInterval"`
+					CleanupInterval  string `yaml:"cleanupInterval"`
 				} `yaml:"configuration"`
 			} `yaml:"nameResolution"`
 		} `yaml:"spec"`
@@ -373,6 +386,27 @@ func TestWriteNameResolutionConfig_AndManagerArgs(t *testing.T) {
 	assert.Equal(t, "sqlite", parsed.Spec.NameResolution.Component)
 	assert.Equal(t, "v1", parsed.Spec.NameResolution.Version)
 	assert.Equal(t, filepath.ToSlash(nrDB), parsed.Spec.NameResolution.Configuration.ConnectionString)
+
+	// Backwards-compatible connectionString stays intact while SQLite contention and the Dapr
+	// v1.19 inverted cleanup sweep are neutralized.
+	cfg := parsed.Spec.NameResolution.Configuration
+	assert.Equal(t, "10s", cfg.Timeout)
+	assert.Equal(t, "5s", cfg.BusyTimeout)
+	assert.Equal(t, "30s", cfg.UpdateInterval)
+	assert.Equal(t, "0s", cfg.CleanupInterval)
+	timeout, err := time.ParseDuration(cfg.Timeout)
+	require.NoError(t, err)
+	busyTimeout, err := time.ParseDuration(cfg.BusyTimeout)
+	require.NoError(t, err)
+	updateInterval, err := time.ParseDuration(cfg.UpdateInterval)
+	require.NoError(t, err)
+	cleanupInterval, err := time.ParseDuration(cfg.CleanupInterval)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, timeout, time.Second)
+	require.Equal(t, 5*time.Second, busyTimeout)
+	require.Equal(t, updateInterval.Truncate(time.Second), updateInterval, "updateInterval must be whole seconds")
+	require.GreaterOrEqual(t, updateInterval-timeout, time.Second, "Dapr requires updateInterval >= timeout + 1s")
+	require.Zero(t, cleanupInterval, "cleanupInterval=0 disables the Dapr v1.19 inverted name-resolution cleanup sweep")
 
 	_, err = WriteNameResolutionConfig(stateDir, "   ")
 	require.Error(t, err)

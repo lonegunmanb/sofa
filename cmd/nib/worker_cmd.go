@@ -304,7 +304,9 @@ func runManagedWorker(ctx context.Context, cmd *cobra.Command, cfg workerConfig,
 	restoreDaprEnv := setProcessEnv(daprProcessEnvOverrides(strconv.Itoa(mgr.GRPCPort()), mgr.DaprAPIToken()))
 	defer restoreDaprEnv()
 	printWorkerBanner(cmd, w, listen)
-	runErr := serveWorker(ctx, w, svcErr)
+	runErr := runWithWatch(ctx, mgr.Watch(), func(runCtx context.Context) error {
+		return serveWorker(runCtx, w, svcErr)
+	})
 	shutdownCtx, cancel := shutdownContext()
 	defer cancel()
 	return errors.Join(runErr, svc.Stop(), mgr.Stop(shutdownCtx))

@@ -170,8 +170,11 @@ func runManagedServer(ctx context.Context, cmd *cobra.Command, cfg serverConfig,
 	}
 	go dispatcher.Run(ctx)
 	printServerBanner(cmd, srv)
-	<-ctx.Done()
-	return stopServer(srv, mgr, nil)
+	runErr := runWithWatch(ctx, mgr.Watch(), func(runCtx context.Context) error {
+		<-runCtx.Done()
+		return nil
+	})
+	return errors.Join(runErr, stopServer(srv, mgr, nil))
 }
 
 func runExternalServer(ctx context.Context, cmd *cobra.Command, cfg serverConfig, base serverBase) error {
