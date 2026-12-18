@@ -590,6 +590,190 @@ func TestMissingModelDoesNotBorrowReasoning(t *testing.T) {
 	})
 }
 
+func TestOversizeRequestCaptureUsesVerifiedModel(t *testing.T) {
+	const (
+		largeModel     = "large-model"
+		largeResponse  = `{"model":"large-model","status":"completed","output":[{"type":"reasoning","id":"rs_a","encrypted_content":"fixture","content":[{"type":"reasoning_text","text":"trace"}]},{"type":"function_call","call_id":"c"}]}`
+		explicitReplay = `{"model":"large-model","reasoning":{"effort":"high"},"input":[{"type":"function_call","name":"work","call_id":"c"}]}`
+		omittedReplay  = `{"reasoning":{"effort":"high"},"input":[{"type":"function_call","name":"work","call_id":"c"}]}`
+	)
+	rows := []struct {
+		name        string
+		makeBody    func() []byte
+		replay      []byte
+		wantCapture bool
+		wantChanged bool
+	}{
+		{
+			name:        "explicit",
+			makeBody:    func() []byte { return paddedInspectionLimitBody(`{"model":"large-model","input":[]}`) },
+			replay:      []byte(explicitReplay),
+			wantCapture: true,
+			wantChanged: true,
+		},
+		{
+			name:        "omitted",
+			makeBody:    func() []byte { return paddedInspectionLimitBody(`{"model":"large-model","input":[]}`) },
+			replay:      []byte(omittedReplay),
+			wantCapture: true,
+		},
+		{
+			name:     "unknown_identity_explicit",
+			makeBody: beyondInspectionLimitBody,
+			replay:   []byte(explicitReplay),
+		},
+		{
+			name:     "unknown_identity_omitted",
+			makeBody: beyondInspectionLimitBody,
+			replay:   []byte(omittedReplay),
+		},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			body := row.makeBody()
+			cache := newSessionCache("", "")
+			server := &proxyServer{cache: cache}
+			plan := prepareProxyRequestForTest(t, server, body)
+			assert.Equal(t, row.wantCapture, plan.capture)
+			assert.Equal(t, row.wantCapture, plan.modelKnown)
+			if row.wantCapture {
+				assert.Equal(t, largeModel, plan.model)
+			}
+
+			feedProxyJSONResponseForTest(t, server, plan, largeResponse)
+			repaired, changed := repairResponsesRequest(row.replay, cache)
+			assert.Equal(t, row.wantChanged, changed)
+			if !row.wantChanged {
+				assert.Equal(t, row.replay, repaired)
+				return
+			}
+			assertExactResponsesReasoningReplay(t, repaired)
+			repairedAgain, changedAgain := repairResponsesRequest(repaired, cache)
+			assert.False(t, changedAgain)
+			assert.Equal(t, repaired, repairedAgain)
+		})
+	}
+}
+
+func TestSmallRequestIdentityCaptureControls(t *testing.T) {
+	const responseBody = `{"model":"resolved","status":"completed","output":[{"type":"reasoning","id":"rs_small","encrypted_content":"fixture","content":[{"type":"reasoning_text","text":"trace"}]},{"type":"function_call","call_id":"small-call"}]}`
+	omittedReplay := []byte(`{"reasoning":{"effort":"high"},"input":[{"type":"function_call","name":"work","call_id":"small-call"}]}`)
+
+	t.Run("omitted model remains cache scoped to empty", func(t *testing.T) {
+		cache := newSessionCache("", "")
+		server := &proxyServer{cache: cache}
+		plan := prepareProxyRequestForTest(t, server, []byte(`{"input":[]}`))
+		require.True(t, plan.capture)
+		require.True(t, plan.modelKnown)
+		assert.Empty(t, plan.model)
+		feedProxyJSONResponseForTest(t, server, plan, responseBody)
+		repaired, changed := repairResponsesRequest(omittedReplay, cache)
+		require.True(t, changed)
+		assert.Contains(t, string(repaired), `"id":"rs_small"`)
+	})
+
+	t.Run("response alias retains request model identity", func(t *testing.T) {
+		cache := newSessionCache("", "")
+		server := &proxyServer{cache: cache}
+		plan := prepareProxyRequestForTest(t, server, []byte(`{"model":"alias","input":[]}`))
+		require.True(t, plan.capture)
+		require.True(t, plan.modelKnown)
+		assert.Equal(t, "alias", plan.model)
+		feedProxyJSONResponseForTest(t, server, plan, responseBody)
+
+		aliasReplay := []byte(`{"model":"alias","reasoning":{"effort":"high"},"input":[{"type":"function_call","name":"work","call_id":"small-call"}]}`)
+		repaired, changed := repairResponsesRequest(aliasReplay, cache)
+		require.True(t, changed)
+		assert.Contains(t, string(repaired), `"id":"rs_small"`)
+
+		otherReplay := bytes.Replace(aliasReplay, []byte(`"alias"`), []byte(`"other"`), 1)
+		unchanged, changed := repairResponsesRequest(otherReplay, cache)
+		assert.False(t, changed)
+		assert.Equal(t, otherReplay, unchanged)
+	})
+}
+
+func paddedInspectionLimitBody(prefix string) []byte {
+	body := bytes.Repeat([]byte(" "), maxInspectBodyBytes+1)
+	copy(body, prefix)
+	return body
+}
+
+func beyondInspectionLimitBody() []byte {
+	suffix := []byte(`"model":"large-model","input":[]}`)
+	body := bytes.Repeat([]byte(" "), 1+maxInspectBodyBytes+len(suffix))
+	body[0] = '{'
+	copy(body[1+maxInspectBodyBytes:], suffix)
+	return body
+}
+
+func prepareProxyRequestForTest(t *testing.T, server *proxyServer, body []byte) requestPlan {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://provider.example/v1/responses", bytes.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	plan, err := server.prepareRequest(req, "/v1/responses")
+	require.NoError(t, err)
+	assert.Equal(t, int64(len(body)), plan.contentLen)
+	requireReaderMatchesForTest(t, plan.reader, body)
+	return plan
+}
+
+func requireReaderMatchesForTest(t *testing.T, reader io.Reader, want []byte) {
+	t.Helper()
+	buf := make([]byte, proxyStreamBufferSize)
+	offset := 0
+	for {
+		n, err := reader.Read(buf)
+		if n > 0 {
+			require.LessOrEqual(t, offset+n, len(want))
+			require.True(t, bytes.Equal(want[offset:offset+n], buf[:n]), "forwarded body mismatch at byte %d", offset)
+			offset += n
+		}
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+	}
+	require.Equal(t, len(want), offset)
+}
+
+func feedProxyJSONResponseForTest(t *testing.T, server *proxyServer, plan requestPlan, body string) {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	server.writeResponse(recorder, resp, plan)
+	assert.Equal(t, http.StatusOK, recorder.Code)
+	assert.Equal(t, body, recorder.Body.String())
+}
+
+func assertExactResponsesReasoningReplay(t *testing.T, repaired []byte) {
+	t.Helper()
+	obj, ok := decodeRawObject(repaired)
+	require.True(t, ok)
+	items, ok := decodeRawArray(obj["input"])
+	require.True(t, ok)
+	require.Len(t, items, 2)
+	reasoning, ok := decodeRawObject(items[0])
+	require.True(t, ok)
+	assert.Equal(t, "reasoning", rawStringField(reasoning, "type"))
+	assert.Equal(t, "rs_a", rawStringField(reasoning, "id"))
+	assert.Equal(t, "fixture", rawStringField(reasoning, "encrypted_content"))
+	content, ok := decodeRawArray(reasoning["content"])
+	require.True(t, ok)
+	require.Len(t, content, 1)
+	reasoningText, ok := decodeRawObject(content[0])
+	require.True(t, ok)
+	assert.Equal(t, "reasoning_text", rawStringField(reasoningText, "type"))
+	assert.Equal(t, "trace", rawStringField(reasoningText, "text"))
+	assert.Equal(t, `{"type":"function_call","name":"work","call_id":"c"}`, string(items[1]))
+}
+
 func TestPaddedModelDoesNotPinOversizedBacking(t *testing.T) {
 	padded := strings.Repeat(" ", (32<<20)+64) + "m"
 	paddedTail := padded[len(padded)-1:]

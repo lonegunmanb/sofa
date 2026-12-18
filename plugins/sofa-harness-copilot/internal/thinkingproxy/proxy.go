@@ -43,6 +43,7 @@ type requestPlan struct {
 	contentLen int64
 	protocol   string
 	model      string
+	modelKnown bool
 	capture    bool
 }
 
@@ -183,6 +184,7 @@ func (s *proxyServer) prepareRequest(r *http.Request, rawPath string) (requestPl
 		return plan, nil
 	}
 	if r.Body == nil {
+		plan.capture = false
 		return plan, nil
 	}
 	buf, truncated, err := readInspectableBody(r.Body)
@@ -192,13 +194,29 @@ func (s *proxyServer) prepareRequest(r *http.Request, rawPath string) (requestPl
 	if truncated {
 		plan.reader = io.MultiReader(bytes.NewReader(buf), r.Body)
 		plan.contentLen = r.ContentLength
+		setOversizedRequestIdentity(&plan, buf, r.ContentLength)
 		return plan, nil
 	}
 	buf = s.repairBufferedBody(buf, r.Header.Get("Content-Type"), protocol)
 	plan.reader = bytes.NewReader(buf)
 	plan.contentLen = int64(len(buf))
-	plan.model = extractRequestModel(buf)
+	plan.model, plan.modelKnown = extractRequestModelIdentity(buf)
+	plan.capture = plan.capture && plan.modelKnown
 	return plan, nil
+}
+
+func setOversizedRequestIdentity(plan *requestPlan, buf []byte, contentLength int64) {
+	if contentLength < 0 || contentLength != int64(len(buf)) {
+		plan.capture = false
+		return
+	}
+	model, known := extractRequestModelIdentity(buf)
+	if !known {
+		plan.capture = false
+		return
+	}
+	plan.model = model
+	plan.modelKnown = true
 }
 
 func readInspectableBody(body io.Reader) ([]byte, bool, error) {
@@ -237,12 +255,12 @@ func (s *proxyServer) repairBufferedBody(buf []byte, contentType, protocol strin
 	return buf
 }
 
-func extractRequestModel(body []byte) string {
+func extractRequestModelIdentity(body []byte) (string, bool) {
 	obj, ok := decodeRawObject(body)
 	if !ok {
-		return ""
+		return "", false
 	}
-	return rawStringField(obj, "model")
+	return strings.TrimSpace(rawStringField(obj, "model")), true
 }
 
 func (s *proxyServer) protocolForPath(rawPath string) string {
@@ -340,7 +358,7 @@ func connectionHeaderTokens(values []string) map[string]struct{} {
 
 func (s *proxyServer) writeResponse(w http.ResponseWriter, resp *http.Response, plan requestPlan) {
 	var sink responseCapture
-	if plan.capture && !isCompressed(resp.Header.Get("Content-Encoding")) {
+	if plan.capture && plan.modelKnown && !isCompressed(resp.Header.Get("Content-Encoding")) {
 		sink = newResponseCapture(plan.protocol, s.cache, plan.model)
 	}
 	copyHeaders(w.Header(), resp.Header)
