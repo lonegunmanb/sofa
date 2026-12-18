@@ -68,6 +68,32 @@ destination before 215b–215c delete the legacy stack.
 - `go run ./cmd/nibboundary ./nib/...` if any `nib/` file is touched
 - `go run scripts/check-go-quality.go`
 
+## 6. Round 1 QC Rework (d68a8d6)
+
+QC-001, QC-002 and QC-003 are genuine wiring gaps exposed by the parity tests:
+
+- Row 3: `SofaWorkerExecutor` emits `DecisionRequest` in `sofa.worker.outcome`, but the
+  embedded `TaskWorker` never turns it into a nib Decision Center card, and
+  `TaskWorker.waitForHuman` only calls the generated `WaitForHuman` RPC (no `DecisionID`).
+  The board endpoint also routes to the legacy `NodeActor` instead of the active
+  `TaskWorker` on the new work plane.
+- Row 4: `POST /sidecar_ask` still calls the legacy daemon client/embedded daemon; the
+  embedded nib mount does not expose the new work-plane `Runtime.Sessions()` fork path.
+- Row 6: `SofaWorkerExecutor` drops `NodeOutcome.ArbitrationDecision` from the worker outcome
+  handoff, so RunActor cannot project an actionable arbitration card or drive the real
+  `Generation + 1` resume. Merge rework must also be exercised through the RunActor merge
+  notification path, not by literal generation fixtures.
+
+### Old-Path Parity Table (Round 1 rework)
+
+| Old flag / caller / field | New destination |
+| :--- | :--- |
+| `internal/legacy/node/actor.go` worker `DecisionRequest` outcome handling (`appendDecisionRequestEntryLocked`, `PendingDecisionID` park) | `internal/worker/runner` `sofa.worker.outcome` payload (`DecisionRequest`, outcome digest) -> production worker handoff creates a task-linked nib Decision Center card (`TaskID`, `Generation`, deterministic `ID`) and calls `TaskActor.WaitHuman`; answer via `POST /api/v1/decisions/{id}/answer` -> `TaskActor.SubmitDecision` -> `ResumeTask` -> `Runtime.Decisions().DrainDecisions()` |
+| Legacy board/interjection delivery to `NodeActor` (`internal/server/handlers.go` board route; `internal/legacy/node/actor.go` interjection queue) | Board endpoint on the new work plane resolves the active `nib/worker` task and injects exactly once via `TaskWorker.EnqueueDecision` so the running `Work` loop observes it through `Runtime.Decisions()` |
+| `internal/legacy/worker/daemon/daemon.go` `InvokeSidecarAsk` / embedded daemon sidecar | Production `sidecar_ask` route resolves the active `TaskWorker` (`SessionsForTask`) and calls the new work-plane Sidecar executor against `Runtime.Sessions()` with native fork (`ForkFromSessionID`), returning structured unsupported-capability errors for unsupported roles |
+| `internal/legacy/node/actor.go` arbitration card + human resume (`ArbitrationDecision`, expert opinions, checkpoint binding) | `SofaWorkerExecutor` preserves `NodeOutcome.ArbitrationDecision` (trigger round, expert opinions, checkpoint binding) in the worker outcome event and `nib` outcome envelope; `RunActor` projects an actionable arbitration Decision Center card and resumes through `ResumeTask` with `Generation + 1` and the selected directive |
+| Legacy `MergeActor` rework notification -> Node rework | `RunActor.OnMergeEvent` production bridge handles `MergeEpoch`/`SourceEpoch`, `ReworkSource`, target branch/SHA, and report by submitting exactly one new `TaskSpec` at `Generation + 1` for the conflicted node while leaving integrated/running siblings untouched and fencing stale replay |
+
 ## 6. Constitution Check
 
 - Spec-first: this spec/plan/tasks precede test edits.
