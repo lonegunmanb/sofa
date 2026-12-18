@@ -38,6 +38,8 @@ import (
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/checkpoint"
+	nibclient "github.com/lonegunmanb/sofa/nib/client"
+	nibmodel "github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/session"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
@@ -935,9 +937,10 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "run_id")
+	fresh := runStateFreshnessRequested(r)
 	// An explicit no-cache read must observe state written after the cached snapshot was taken, so
 	// the invalidation has to happen before the read and not after it.
-	if runStateFreshnessRequested(r) {
+	if fresh {
 		s.invalidateRunCache(runID)
 	}
 	st, err := s.cfg.Backend.GetRunState(r.Context(), runID)
@@ -958,6 +961,10 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	if st.Nodes != nil {
 		nodes = make([]run.NodeRunSummary, len(st.Nodes))
 		copy(nodes, st.Nodes)
+		if err := s.aggregateRunTaskStatuses(r.Context(), nodes, fresh); err != nil {
+			writeNibProxyOrInternalError(w, err)
+			return
+		}
 		for i := range nodes {
 			nodes[i].AfterSteps = sanitizeSummaryAfterSteps(st.Nodes[i].AfterSteps, reveal)
 		}
@@ -1287,6 +1294,10 @@ func sanitizeSummaryAfterSteps(steps []run.AfterStepRecord, reveal bool) []run.A
 func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "run_id")
 	nodeAddr := decodeNodeIDParam(r)
+	fresh := runStateFreshnessRequested(r)
+	if fresh {
+		s.invalidateRunCache(runID)
+	}
 
 	runState, err := s.getRunStateWithRetryOnMiss(r.Context(), runID, func(st *run.GetRunStateResp) bool {
 		return findNodeSummary(st, nodeAddr) != nil
@@ -1308,34 +1319,125 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 	// `projection=board` is the conversation-refresh view: it carries the actor-owned chat state
 	// only, so it never opens the current epoch's log archive.
 	boardOnly := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("projection")), "board")
-	summary := sum
-	if len(sum.AfterSteps) > 0 {
-		sanitized := *sum
-		sanitized.AfterSteps = sanitizeSummaryAfterSteps(sum.AfterSteps, reveal)
-		summary = &sanitized
+	summary := *sum
+	if len(summary.AfterSteps) > 0 {
+		summary.AfterSteps = sanitizeSummaryAfterSteps(summary.AfterSteps, reveal)
 	}
 
 	detail := NodeDetailResponse{
 		RunID:        runID,
 		NodeAddr:     canonical,
-		Summary:      summary,
-		CurrentEpoch: sum.CurrentEpoch,
-		Status:       sum.Status,
-		LastError:    sum.ErrorMessage,
-		Artifacts:    sum.Artifacts,
+		Summary:      &summary,
+		CurrentEpoch: summary.CurrentEpoch,
+		Status:       summary.Status,
+		LastError:    summary.ErrorMessage,
+		Artifacts:    summary.Artifacts,
 		AfterSteps:   formatAfterSteps(sum.AfterSteps, reveal),
 	}
-	s.applyNodeActorState(r.Context(), runID, canonical, boardOnly, sum, &detail)
-	s.applyStaticWorkerConfig(r.Context(), runState, sum, canonical, boardOnly, &detail)
+	s.applyNodeActorState(r.Context(), runID, canonical, boardOnly, &summary, &detail)
+	s.applyStaticWorkerConfig(r.Context(), runState, &summary, canonical, boardOnly, &detail)
+	if err := s.applyTaskStateToNodeDetail(r.Context(), &summary, &detail, fresh); err != nil {
+		writeNibProxyOrInternalError(w, err)
+		return
+	}
 
 	// RunActor-owned trap gates (merge hosts, closed-PR workers) are parked on the run, so they are
 	// projected into the node view here; the lookup is scoped to this node and never scans the run.
-	detail.DecisionCards = mergeDecisionCards(
-		detail.DecisionCards,
-		s.runOwnedTrapCards(r.Context(), runID, canonical),
-	)
+	if proxy := s.nibProxy(); proxy.hasClient() {
+		rawCards, _, apiErr := proxy.nodeDecisionCards(r.Context(), runID, canonical, "")
+		if apiErr != nil {
+			writeJSON(w, apiErr.Status, apiErr.Payload)
+			return
+		}
+		detail.DecisionCards = s.enrichNibDecisionCardsFromRaw(r.Context(), runID, rawCards, runState)
+	} else {
+		detail.DecisionCards = mergeDecisionCards(
+			detail.DecisionCards,
+			s.runOwnedTrapCards(r.Context(), runID, canonical),
+		)
+	}
 
 	writeJSON(w, http.StatusOK, detail)
+}
+
+// aggregateRunTaskStatuses refreshes every node carrying a nib task correlation from nib/client.
+// Read failures other than a reaped 404 task are surfaced so a broken work plane cannot look up.
+func (s *Server) aggregateRunTaskStatuses(ctx context.Context, nodes []run.NodeRunSummary, fresh bool) error {
+	if !s.nibProxy().hasClient() || len(nodes) == 0 {
+		return nil
+	}
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(taskStateFanOutLimit)
+	for i := range nodes {
+		i := i
+		g.Go(func() error {
+			_, err := s.applyTaskStateToNodeSummary(gctx, &nodes[i], fresh)
+			return err
+		})
+	}
+	return g.Wait()
+}
+
+func (s *Server) applyTaskStateToNodeSummary(
+	ctx context.Context,
+	sum *run.NodeRunSummary,
+	fresh bool,
+) (bool, error) {
+	if sum == nil || strings.TrimSpace(sum.TaskID) == "" {
+		return false, nil
+	}
+	proxy := s.nibProxy()
+	if !proxy.hasClient() {
+		return false, nil
+	}
+	if fresh {
+		proxy.invalidateTask(sum.TaskID)
+	}
+	resp, apiErr := proxy.getTask(ctx, sum.TaskID, sum.Generation)
+	if apiErr != nil {
+		if apiErr.Status == http.StatusNotFound {
+			return false, nil
+		}
+		return false, wrapNibProxyError(apiErr)
+	}
+	if resp == nil || !resp.Found {
+		return false, nil
+	}
+	if status, ok := nibTaskStatusToNodeStatus(resp.Status); ok {
+		sum.Status = status
+	}
+	if resp.ControlVersion > 0 {
+		sum.ControlVersion = resp.ControlVersion
+	}
+	if reason := strings.TrimSpace(resp.Reason); reason != "" {
+		sum.ErrorMessage = reason
+	}
+	return true, nil
+}
+
+func (s *Server) applyTaskStateToNodeDetail(
+	ctx context.Context,
+	sum *run.NodeRunSummary,
+	detail *NodeDetailResponse,
+	fresh bool,
+) error {
+	applied, err := s.applyTaskStateToNodeSummary(ctx, sum, fresh)
+	if err != nil || !applied {
+		return err
+	}
+	detail.Status = sum.Status
+	if strings.TrimSpace(sum.ErrorMessage) != "" {
+		detail.LastError = sum.ErrorMessage
+	}
+	return nil
+}
+
+func writeNibProxyOrInternalError(w http.ResponseWriter, err error) {
+	if apiErr := nibProxyAPIError(err); apiErr != nil {
+		writeJSON(w, apiErr.Status, apiErr.Payload)
+		return
+	}
+	writeJSONError(w, http.StatusInternalServerError, err.Error())
 }
 
 func (s *Server) applyNodeActorState(
@@ -1365,7 +1467,9 @@ func (s *Server) applyNodeActorState(
 	detail.Checkpoints = ns.Checkpoints
 	detail.PendingInterjections = ns.PendingInterjections
 	detail.InterjectionLog = ns.InterjectionLog
-	detail.DecisionCards = ns.DecisionCards
+	if !s.nibProxy().hasClient() {
+		detail.DecisionCards = ns.DecisionCards
+	}
 	detail.Outcome = ns.Outcome
 	detail.WorkerSession = sessionDetailFromSummary(ns.WorkerSession)
 	detail.QCSession = sessionDetailFromSummary(ns.QCSession)
@@ -1432,6 +1536,19 @@ func (s *Server) pendingRunOwnedTrap(ctx context.Context, runID, nodeAddr string
 }
 
 func (s *Server) runOwnedTrapCards(ctx context.Context, runID, nodeAddr string) []node.DecisionCard {
+	if proxy := s.nibProxy(); proxy.hasClient() {
+		rawCards, apiErr := proxy.nodeTrapCards(ctx, runID, nodeAddr)
+		if apiErr != nil {
+			return nil
+		}
+		var st *run.GetRunStateResp
+		if s.cfg.Backend != nil {
+			if state, err := s.cfg.Backend.GetRunState(ctx, runID); err == nil {
+				st = state
+			}
+		}
+		return s.enrichNibDecisionCardsFromRaw(ctx, runID, rawCards, st)
+	}
 	resp, err := s.cfg.Backend.ListNodeTrapDecisions(ctx, runID, nodeAddr)
 	if err != nil || resp == nil {
 		return nil
@@ -1933,6 +2050,9 @@ func (s *Server) handlePostBoardMessage(w http.ResponseWriter, r *http.Request) 
 // of Dapr gRPC calls at once.
 const decisionFanOutLimit = 8
 
+// taskStateFanOutLimit caps concurrent nib/client GetTask refreshes during a run state projection.
+const taskStateFanOutLimit = 8
+
 // runStatusCanOwnPendingDecision reports whether a run may still park a pending decision card.
 // Terminal runs (SUCCEEDED/FAILED/DELETED) can only hold stale cards, so badge queries skip them.
 func runStatusCanOwnPendingDecision(status run.RunStatus) bool {
@@ -2202,6 +2322,10 @@ func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
 
 	views, fanOutErr := s.buildDecisionViews(r.Context(), query)
 	if fanOutErr != nil {
+		if apiErr := nibProxyAPIError(fanOutErr); apiErr != nil {
+			writeJSON(w, apiErr.Status, apiErr.Payload)
+			return
+		}
 		// A run-scoped read keeps its 404/500 disambiguation; an unscoped sweep has no single run
 		// to blame, so it must still surface the backend failure instead of masquerading as an
 		// empty result set.
@@ -2276,15 +2400,29 @@ func (s *Server) decisionRunIDs(ctx context.Context, query decisionQuery) ([]str
 	if query.RunID != "" {
 		return []string{query.RunID}, nil
 	}
+	runIDs := make([]string, 0)
+	seen := make(map[string]struct{})
+	if s.nibProxy().hasClient() {
+		ids, apiErr := s.nibProxy().decisionRunIDs(ctx, query.Status)
+		if apiErr != nil {
+			return nil, wrapNibProxyError(apiErr)
+		}
+		for _, runID := range ids {
+			runIDs = appendUniqueDecisionRunID(seen, runIDs, runID)
+		}
+		return runIDs, nil
+	}
+	if s.cfg.Backend == nil {
+		return runIDs, nil
+	}
 	listResp, err := s.cfg.Backend.ListRuns(ctx, &run.ListRunsReq{})
 	if err != nil {
 		return nil, err
 	}
-	var runIDs []string
-	pruneInactive := query.Status == node.DecisionStatusPending
 	if listResp == nil {
 		return runIDs, nil
 	}
+	pruneInactive := query.Status == node.DecisionStatusPending
 	for _, rs := range listResp.Runs {
 		if rs.Status == run.RunStatusDeleted {
 			continue
@@ -2292,39 +2430,52 @@ func (s *Server) decisionRunIDs(ctx context.Context, query decisionQuery) ([]str
 		if pruneInactive && !runStatusCanOwnPendingDecision(rs.Status) {
 			continue
 		}
-		runIDs = append(runIDs, rs.RunID)
+		runIDs = appendUniqueDecisionRunID(seen, runIDs, rs.RunID)
 	}
 	return runIDs, nil
+}
+
+func appendUniqueDecisionRunID(seen map[string]struct{}, runIDs []string, raw string) []string {
+	runID := strings.TrimSpace(raw)
+	if runID == "" {
+		return runIDs
+	}
+	if _, ok := seen[runID]; ok {
+		return runIDs
+	}
+	seen[runID] = struct{}{}
+	return append(runIDs, runID)
 }
 
 // decisionsForRun loads one run's decisions and enriches them from a single run-state read. A
 // run-scoped query surfaces lookup failures; an unscoped sweep degrades to the decisions it has.
 func (s *Server) decisionsForRun(ctx context.Context, rid string, query decisionQuery, runScoped bool) ([]decisionCardView, error) {
-	resp, err := s.cfg.Backend.ListDecisions(ctx, rid, &run.ListDecisionsReq{Status: query.Status})
+	cards, rawNib, viaNib, err := s.decisionCardsForRun(ctx, rid, query.Status, runScoped)
 	if err != nil {
-		if runScoped {
-			return nil, err
-		}
-		return nil, nil
+		return nil, err
 	}
-	if resp == nil {
-		return nil, nil
+	var st *run.GetRunStateResp
+	var stateErr error
+	if s.cfg.Backend != nil {
+		// Exactly one run-state read per run keeps blast-radius enrichment at O(runs + nodes)
+		// instead of an N+1 `GetNodeState` sweep per card.
+		st, stateErr = s.cfg.Backend.GetRunState(ctx, rid)
 	}
-	// Exactly one run-state read per run keeps blast-radius enrichment at O(runs + nodes)
-	// instead of an N+1 `GetNodeState` sweep per card.
-	st, stateErr := s.cfg.Backend.GetRunState(ctx, rid)
 	if stateErr != nil {
 		if runScoped {
-			// Blast radius is derived entirely from the run topology, so a run-scoped read that
-			// cannot be enriched must fail the request instead of emitting cards with bogus
-			// "default" namespace and P2 priority.
 			return nil, stateErr
 		}
 		st = nil
 	}
+	if viaNib && !runScoped && !decisionRunVisibleForNib(st, query.Status, stateErr) {
+		return nil, nil
+	}
+	if viaNib {
+		cards = s.enrichNibDecisionCardsFromRaw(ctx, rid, rawNib, st)
+	}
 	top := buildDecisionTopology(st)
-	cards := make([]decisionCardView, 0, len(resp.Decisions))
-	for _, card := range resp.Decisions {
+	views := make([]decisionCardView, 0, len(cards))
+	for _, card := range cards {
 		if query.Status != "" && card.Status != query.Status {
 			continue
 		}
@@ -2332,9 +2483,61 @@ func (s *Server) decisionsForRun(ctx context.Context, rid string, query decision
 		if !decisionCardMatchesFilters(view, query.Namespace, query.Category, query.Tag, query.Priority, "") {
 			continue
 		}
-		cards = append(cards, view)
+		views = append(views, view)
 	}
-	return cards, nil
+	return views, nil
+}
+
+// decisionRunVisibleForNib applies the legacy deleted/inactive run visibility rules to unscoped
+// nib decision listings using the run state the panel already reads. Unavailable run state is
+// degraded rather than hiding cards; an absent run behaves like a deleted one.
+func decisionRunVisibleForNib(
+	st *run.GetRunStateResp,
+	status node.DecisionCardStatus,
+	stateErr error,
+) bool {
+	if stateErr != nil {
+		return !errors.Is(stateErr, run.ErrRunNotFound)
+	}
+	if st == nil {
+		return true
+	}
+	if st.Status == run.RunStatusDeleted {
+		return false
+	}
+	if status == node.DecisionStatusPending && !runStatusCanOwnPendingDecision(st.Status) {
+		return false
+	}
+	return true
+}
+
+func (s *Server) decisionCardsForRun(
+	ctx context.Context,
+	runID string,
+	status node.DecisionCardStatus,
+	runScoped bool,
+) ([]node.DecisionCard, []nibclient.Decision, bool, error) {
+	nibCards, viaNib, apiErr := s.nibProxy().decisionCards(ctx, runID, status)
+	if apiErr != nil {
+		return nil, nil, viaNib, wrapNibProxyError(apiErr)
+	}
+	if viaNib {
+		return nil, nibCards, true, nil
+	}
+	if s.cfg.Backend == nil {
+		return nil, nil, false, nil
+	}
+	resp, err := s.cfg.Backend.ListDecisions(ctx, runID, &run.ListDecisionsReq{Status: status})
+	if err != nil {
+		if runScoped {
+			return nil, nil, false, err
+		}
+		return nil, nil, false, nil
+	}
+	if resp == nil {
+		return nil, nil, false, nil
+	}
+	return resp.Decisions, nil, false, nil
 }
 
 func sortDecisionViews(views []decisionCardView) {
@@ -2372,6 +2575,10 @@ func (s *Server) handleRespondDecision(w http.ResponseWriter, r *http.Request) {
 	if runID == "" || nodeAddr == "" {
 		foundRun, foundNode, found, err := s.locateDecisionOwner(r.Context(), cardID)
 		if err != nil {
+			if apiErr := nibProxyAPIError(err); apiErr != nil {
+				writeJSON(w, apiErr.Status, apiErr.Payload)
+				return
+			}
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -2379,8 +2586,20 @@ func (s *Server) handleRespondDecision(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q not found", cardID))
 			return
 		}
-		runID = foundRun
-		nodeAddr = foundNode
+		if runID != "" && runID != foundRun {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q not found", cardID))
+			return
+		}
+		if nodeAddr != "" && nodeAddr != foundNode && !s.nibProxy().hasClient() {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q not found", cardID))
+			return
+		}
+		if runID == "" {
+			runID = foundRun
+		}
+		if nodeAddr == "" {
+			nodeAddr = foundNode
+		}
 	}
 
 	resolution, err := s.RespondDecision(r.Context(), RespondDecisionRequest{
@@ -2400,6 +2619,10 @@ func (s *Server) handleRespondDecision(w http.ResponseWriter, r *http.Request) {
 
 // writeDecisionResponseError maps a decision write failure onto its REST status.
 func writeDecisionResponseError(w http.ResponseWriter, err error) {
+	if apiErr := nibProxyAPIError(err); apiErr != nil {
+		writeJSON(w, apiErr.Status, apiErr.Payload)
+		return
+	}
 	switch {
 	case errors.Is(err, node.ErrInvalidDecision):
 		switch {
@@ -2463,6 +2686,10 @@ func (s *Server) RespondDecision(ctx context.Context, req RespondDecisionRequest
 		return nil, fmt.Errorf("%w: run_id, node_addr and card_id are required", node.ErrInvalidDecision)
 	}
 
+	if resolution, handled, err := s.answerNibDecision(ctx, req); handled {
+		return resolution, err
+	}
+
 	if s.runTrapOwnsCard(ctx, runID, nodeAddr, cardID) {
 		resp, err := s.cfg.Backend.SubmitTrapDecision(ctx, runID, &run.SubmitTrapDecisionReq{
 			CardID:         cardID,
@@ -2492,6 +2719,341 @@ func (s *Server) RespondDecision(ctx context.Context, req RespondDecisionRequest
 		return nil, err
 	}
 	return &DecisionResolution{RunID: runID, NodeAddr: nodeAddr, Target: DecisionTargetNode, Payload: resp}, nil
+}
+
+// answerNibDecision routes Decision Center answers through nib/client whenever a nib client is
+// configured. A nib 404 is authoritative and is never masked by the legacy backend.
+func (s *Server) answerNibDecision(ctx context.Context, req RespondDecisionRequest) (*DecisionResolution, bool, error) {
+	proxy := s.nibProxy()
+	if !proxy.hasClient() {
+		return nil, false, nil
+	}
+	decision, found, apiErr := proxy.findDecision(ctx, req.CardID, req.RunID)
+	if apiErr != nil {
+		return nil, true, wrapNibProxyError(apiErr)
+	}
+	if !found || decision == nil {
+		return nil, true, wrapNibProxyError(decisionNotFoundAPIError())
+	}
+	var st *run.GetRunStateResp
+	if s.cfg.Backend != nil && strings.TrimSpace(decision.OwnerRef.ID) != "" {
+		state, err := s.cfg.Backend.GetRunState(ctx, decision.OwnerRef.ID)
+		if err == nil {
+			st = state
+		} else if errors.Is(err, run.ErrRunNotFound) {
+			return nil, true, run.ErrRunNotFound
+		}
+	}
+	if err := verifyNibDecisionTarget(*decision, req.RunID, req.NodeAddr, st); err != nil {
+		return nil, true, err
+	}
+	if err := validateNibDecisionPreconditions(*decision, st); err != nil {
+		return nil, true, err
+	}
+	cache := newNibCardMetadataCache()
+	card, err := s.enrichNibDecisionCardFromRawStrict(ctx, decision.OwnerRef.ID, *decision, st, cache)
+	if err != nil {
+		return nil, true, err
+	}
+	if err := validateNibDecisionResponse(card, req); err != nil {
+		return nil, true, wrapNibProxyError(badRequestAPIError(err.Error()))
+	}
+	resp, apiErr := proxy.submitDecisionAnswer(ctx, *decision, req)
+	if apiErr != nil {
+		return nil, true, wrapNibProxyError(apiErr)
+	}
+	if resp == nil {
+		return nil, true, wrapNibProxyError(&apiError{
+			Status:  http.StatusBadGateway,
+			Payload: errorPayload("nib decision answer returned an empty response"),
+		})
+	}
+	resolved := resp.Decision
+	if strings.TrimSpace(resolved.ID) == "" {
+		resolved = *decision
+	}
+	if strings.TrimSpace(resolved.TaskID) == "" {
+		resolved.TaskID = decision.TaskID
+	}
+	if resolved.Generation == 0 {
+		resolved.Generation = decision.Generation
+	}
+	if resolved.OwnerRef == (nibmodel.OwnerRef{}) {
+		resolved.OwnerRef = decision.OwnerRef
+	}
+	answered := s.enrichNibDecisionCardFromRaw(ctx, resolved.OwnerRef.ID, resolved, st, cache)
+	if answered.RunID == "" {
+		answered.RunID = card.RunID
+	}
+	if answered.NodeAddr == "" {
+		answered.NodeAddr = card.NodeAddr
+	}
+	if taskID := strings.TrimSpace(resolved.TaskID); taskID != "" {
+		proxy.invalidateTask(taskID)
+	}
+	return buildNibDecisionResolution(ctx, proxy, resolved, answered, req, st, resp.Accepted), true, nil
+}
+
+func validateNibDecisionPreconditions(decision nibclient.Decision, st *run.GetRunStateResp) error {
+	status := strings.ToUpper(strings.TrimSpace(decision.Status))
+	if status != "" && status != string(node.DecisionStatusPending) {
+		return fmt.Errorf("%w: decision card %q has status %s, expected PENDING",
+			node.ErrInvalidDecision, decision.ID, status)
+	}
+	if st != nil && strings.TrimSpace(decision.TaskID) == "" &&
+		(st.Status == run.RunStatusDeleting || st.Status == run.RunStatusDeleted) {
+		return fmt.Errorf("%w: cannot answer a trap decision of a run in state %s",
+			run.ErrRunConflict, st.Status)
+	}
+	return nil
+}
+
+func decisionNotFoundAPIError() *apiError {
+	return &apiError{
+		Status:  http.StatusNotFound,
+		Payload: errorPayload("decision not found"),
+	}
+}
+
+func verifyNibDecisionTarget(
+	decision nibclient.Decision,
+	runID, nodeAddr string,
+	st *run.GetRunStateResp,
+) error {
+	if trimmed := strings.TrimSpace(runID); trimmed != "" && decision.OwnerRef.ID != trimmed {
+		return wrapNibProxyError(decisionNotFoundAPIError())
+	}
+	nodeAddr = strings.TrimSpace(nodeAddr)
+	if nodeAddr == "" {
+		return nil
+	}
+	if st != nil {
+		summary := findNodeSummary(st, nodeAddr)
+		if summary == nil {
+			return wrapNibProxyError(decisionNotFoundAPIError())
+		}
+		canonical := summary.CanonicalAddress
+		if canonical == "" {
+			canonical = summary.Address
+		}
+		if canonical != decision.OwnerRef.SubID {
+			return wrapNibProxyError(decisionNotFoundAPIError())
+		}
+		return nil
+	}
+	if decision.OwnerRef.SubID == nodeAddr {
+		return nil
+	}
+	return wrapNibProxyError(decisionNotFoundAPIError())
+}
+
+func nibDecisionTargetInScope(
+	decision nibclient.Decision,
+	runID, nodeAddr string,
+	st *run.GetRunStateResp,
+) bool {
+	return verifyNibDecisionTarget(decision, runID, nodeAddr, st) == nil
+}
+
+func buildNibDecisionResolution(
+	ctx context.Context,
+	proxy *nibProxy,
+	resolved nibclient.Decision,
+	answered node.DecisionCard,
+	req RespondDecisionRequest,
+	st *run.GetRunStateResp,
+	accepted bool,
+) *DecisionResolution {
+	if strings.TrimSpace(resolved.TaskID) == "" {
+		return buildNibTrapDecisionResolution(resolved, answered, req, st, accepted)
+	}
+	status := node.StatusWaitingHuman
+	if taskResp, apiErr := proxy.getTask(ctx, resolved.TaskID, resolved.Generation); apiErr == nil &&
+		taskResp != nil && taskResp.Found {
+		if mapped, ok := nibTaskStatusToNodeStatus(taskResp.Status); ok {
+			status = mapped
+		}
+	}
+	epoch := answered.Epoch
+	if epoch == 0 && st != nil {
+		if summary := findNodeSummary(st, answered.NodeAddr); summary != nil {
+			epoch = summary.CurrentEpoch
+		}
+	}
+	return &DecisionResolution{
+		RunID:    answered.RunID,
+		NodeAddr: answered.NodeAddr,
+		Target:   DecisionTargetNode,
+		Payload: &node.SubmitDecisionResp{
+			Accepted:    accepted,
+			Card:        &answered,
+			Epoch:       epoch,
+			Status:      status,
+			AutoResumed: false,
+		},
+	}
+}
+
+func buildNibTrapDecisionResolution(
+	resolved nibclient.Decision,
+	answered node.DecisionCard,
+	req RespondDecisionRequest,
+	st *run.GetRunStateResp,
+	accepted bool,
+) *DecisionResolution {
+	selected := answered.SelectedOption
+	if selected == "" {
+		selected = strings.TrimSpace(req.SelectedOption)
+	}
+	answerText := answered.AnswerText
+	if answerText == "" {
+		answerText = strings.TrimSpace(req.AnswerText)
+	}
+	trapAnswer := &node.TrapAnswer{
+		CardID:         answered.CardID,
+		TrapType:       answered.TrapType,
+		TrapName:       answered.TrapName,
+		SelectedOption: selected,
+		AnswerText:     answerText,
+		Outcome:        nibDecisionOutcome(resolved.Answer, selected),
+		CommitSHA:      answered.CommitSHA,
+		ArtifactIDs:    answered.ArtifactIDs,
+		Epoch:          answered.Epoch,
+	}
+	if answered.AnsweredAt != nil {
+		trapAnswer.AnsweredAt = *answered.AnsweredAt
+	}
+	var runStatus run.RunStatus
+	if st != nil {
+		runStatus = st.Status
+	}
+	return &DecisionResolution{
+		RunID:    answered.RunID,
+		NodeAddr: answered.NodeAddr,
+		Target:   DecisionTargetRunTrap,
+		Payload: &run.SubmitTrapDecisionResp{
+			Accepted:   accepted,
+			Card:       answered,
+			TrapAnswer: trapAnswer,
+			RunStatus:  runStatus,
+		},
+	}
+}
+
+type nibCardMetadataCache struct {
+	nodeCards map[string][]node.DecisionCard
+	trapCards map[string][]node.DecisionCard
+}
+
+func newNibCardMetadataCache() *nibCardMetadataCache {
+	return &nibCardMetadataCache{
+		nodeCards: make(map[string][]node.DecisionCard),
+		trapCards: make(map[string][]node.DecisionCard),
+	}
+}
+
+// enrichNibDecisionCardsFromRaw fills presentation-only fields that nib does not store using run,
+// node, and scoped RunActor trap metadata reads, without ever adding or resolving decision
+// membership outside nib.
+func (s *Server) enrichNibDecisionCardsFromRaw(
+	ctx context.Context,
+	runID string,
+	decisions []nibclient.Decision,
+	st *run.GetRunStateResp,
+) []node.DecisionCard {
+	out := make([]node.DecisionCard, len(decisions))
+	if len(decisions) == 0 {
+		return out
+	}
+	cache := newNibCardMetadataCache()
+	for i, decision := range decisions {
+		out[i] = s.enrichNibDecisionCardFromRaw(ctx, runID, decision, st, cache)
+	}
+	return out
+}
+
+func (s *Server) enrichNibDecisionCardFromRaw(
+	ctx context.Context,
+	runID string,
+	decision nibclient.Decision,
+	st *run.GetRunStateResp,
+	cache *nibCardMetadataCache,
+) node.DecisionCard {
+	card, _ := s.enrichNibDecisionCardFromRawStrict(ctx, runID, decision, st, cache)
+	return card
+}
+
+func (s *Server) enrichNibDecisionCardFromRawStrict(
+	ctx context.Context,
+	runID string,
+	decision nibclient.Decision,
+	st *run.GetRunStateResp,
+	cache *nibCardMetadataCache,
+) (node.DecisionCard, error) {
+	card := decisionCardFromNib(decision)
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		runID = strings.TrimSpace(decision.OwnerRef.ID)
+	}
+	if card.RunID == "" {
+		card.RunID = runID
+	}
+	if s.cfg.Backend == nil || runID == "" {
+		return card, nil
+	}
+	if cache == nil {
+		cache = newNibCardMetadataCache()
+	}
+	return s.enrichNibDecisionCardCached(
+		ctx, runID, card, st, cache, nibDecisionNeedsRunTrapMetadata(decision),
+	)
+}
+
+func (s *Server) enrichNibDecisionCardCached(
+	ctx context.Context,
+	runID string,
+	card node.DecisionCard,
+	st *run.GetRunStateResp,
+	cache *nibCardMetadataCache,
+	allowRunTrapMetadata bool,
+) (node.DecisionCard, error) {
+	if st != nil {
+		if meta, ok := matchDecisionCard(st.TrapDecisions, card.CardID); ok {
+			return mergeDecisionCardMetadata(card, meta), nil
+		}
+	}
+	nodeAddr := strings.TrimSpace(card.NodeAddr)
+	if nodeAddr == "" {
+		return card, nil
+	}
+	metas, cached := cache.nodeCards[nodeAddr]
+	if !cached {
+		if ns, err := s.cfg.Backend.GetNodeState(ctx, runID, nodeAddr); err == nil && ns != nil {
+			metas = ns.DecisionCards
+		}
+		cache.nodeCards[nodeAddr] = metas
+	}
+	if meta, ok := matchDecisionCard(metas, card.CardID); ok {
+		return mergeDecisionCardMetadata(card, meta), nil
+	}
+	if !allowRunTrapMetadata {
+		return card, nil
+	}
+	trapMetas, cached := cache.trapCards[nodeAddr]
+	if !cached {
+		resp, err := s.cfg.Backend.ListDecisions(ctx, runID, &run.ListDecisionsReq{NodeAddr: nodeAddr})
+		if err != nil {
+			return card, fmt.Errorf("load RunActor trap metadata for %s: %w", card.CardID, err)
+		}
+		if resp != nil {
+			trapMetas = resp.Decisions
+		}
+		cache.trapCards[nodeAddr] = trapMetas
+	}
+	if meta, ok := matchDecisionCard(trapMetas, card.CardID); ok {
+		return mergeDecisionCardMetadata(card, meta), nil
+	}
+	return card, nil
 }
 
 // runTrapOwnsCard reports whether cardID is one of the RunActor-owned trap cards parked for host.
@@ -2537,6 +3099,19 @@ func invalidDecisionIsValidation(err error) bool {
 }
 
 func (s *Server) locateDecisionOwner(ctx context.Context, cardID string) (runID, nodeAddr string, found bool, err error) {
+	if proxy := s.nibProxy(); proxy.hasClient() {
+		decision, ok, apiErr := proxy.findDecision(ctx, cardID, "")
+		if apiErr != nil {
+			return "", "", false, wrapNibProxyError(apiErr)
+		}
+		if !ok || decision == nil {
+			return "", "", false, nil
+		}
+		return decision.OwnerRef.ID, decision.OwnerRef.SubID, true, nil
+	}
+	if s.cfg.Backend == nil {
+		return "", "", false, nil
+	}
 	listResp, err := s.cfg.Backend.ListRuns(ctx, &run.ListRunsReq{})
 	if err != nil {
 		return "", "", false, err
@@ -2575,6 +3150,12 @@ func (s *Server) locateDecisionOwner(ctx context.Context, cardID string) (runID,
 func (s *Server) lookupDecisionCard(ctx context.Context, cardID, runID, nodeAddr string) (*decisionCardView, bool, error) {
 	runID = strings.TrimSpace(runID)
 	nodeAddr = strings.TrimSpace(nodeAddr)
+	if proxy := s.nibProxy(); proxy.hasClient() {
+		return s.lookupNibDecisionCard(ctx, proxy, cardID, runID, nodeAddr)
+	}
+	if s.cfg.Backend == nil {
+		return nil, false, nil
+	}
 	if runID == "" {
 		foundRun, foundNode, found, err := s.locateDecisionOwner(ctx, cardID)
 		if err != nil || !found {
@@ -2583,6 +3164,45 @@ func (s *Server) lookupDecisionCard(ctx context.Context, cardID, runID, nodeAddr
 		return s.lookupDecisionCard(ctx, cardID, foundRun, foundNode)
 	}
 	return s.lookupDecisionCardInRun(ctx, cardID, runID, nodeAddr)
+}
+
+func (s *Server) lookupNibDecisionCard(
+	ctx context.Context,
+	proxy *nibProxy,
+	cardID, runID, nodeAddr string,
+) (*decisionCardView, bool, error) {
+	decision, found, apiErr := proxy.findDecision(ctx, cardID, runID)
+	if apiErr != nil {
+		return nil, false, wrapNibProxyError(apiErr)
+	}
+	if !found || decision == nil {
+		return nil, false, nil
+	}
+	effectiveRunID := strings.TrimSpace(runID)
+	if effectiveRunID == "" {
+		effectiveRunID = strings.TrimSpace(decision.OwnerRef.ID)
+	}
+	var st *run.GetRunStateResp
+	if s.cfg.Backend != nil && effectiveRunID != "" {
+		state, err := s.cfg.Backend.GetRunState(ctx, effectiveRunID)
+		if err != nil {
+			if errors.Is(err, run.ErrRunNotFound) {
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+		st = state
+	}
+	if strings.TrimSpace(runID) == "" && st != nil && st.Status == run.RunStatusDeleted {
+		return nil, false, nil
+	}
+	if !nibDecisionTargetInScope(*decision, effectiveRunID, nodeAddr, st) {
+		return nil, false, nil
+	}
+	card := s.enrichNibDecisionCardFromRaw(ctx, effectiveRunID, *decision, st, nil)
+	top := buildDecisionTopology(st)
+	view := top.view(card, st, false)
+	return &view, true, nil
 }
 
 func (s *Server) lookupDecisionCardInRun(ctx context.Context, cardID, runID, nodeAddr string) (*decisionCardView, bool, error) {
@@ -2691,6 +3311,10 @@ func (s *Server) handleGetDecision(w http.ResponseWriter, r *http.Request) {
 
 	view, found, err := s.lookupDecisionCard(r.Context(), cardID, runID, nodeAddr)
 	if err != nil {
+		if apiErr := nibProxyAPIError(err); apiErr != nil {
+			writeJSON(w, apiErr.Status, apiErr.Payload)
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -2721,6 +3345,10 @@ func (s *Server) handleMintDecisionWidgetTicket(w http.ResponseWriter, r *http.R
 
 	view, found, err := s.decisionWidgetCard(r.Context(), cardID, runID, nodeAddr)
 	if err != nil {
+		if apiErr := nibProxyAPIError(err); apiErr != nil {
+			writeJSON(w, apiErr.Status, apiErr.Payload)
+			return
+		}
 		if errors.Is(err, run.ErrRunNotFound) || errors.Is(err, run.ErrNodeNotFound) {
 			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q not found", cardID))
 			return

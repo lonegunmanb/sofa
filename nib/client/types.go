@@ -57,14 +57,78 @@ type WorkerView struct {
 	AllowHostSandbox       bool                    `json:"allow_host_sandbox"`
 	SupportedExecutors     []string                `json:"supported_executors"`
 	Taints                 []string                `json:"taints"`
+	UsedMilliCPU           int64                   `json:"used_milli_cpu"`
+	UsedMemoryBytes        uint64                  `json:"used_memory_bytes"`
+	ActiveLeases           []WorkerLeaseView       `json:"active_leases"`
+	ReservedForDrain       *WorkerReservedForDrain `json:"reserved_for_drain,omitempty"`
 	RegisteredAt           time.Time               `json:"registered_at,omitempty"`
 	LastHeartbeatAt        time.Time               `json:"last_heartbeat_at,omitempty"`
 }
 
+// WorkerLeaseView is the read-only allocation projection attached to one worker.
+type WorkerLeaseView struct {
+	LeaseKey    string   `json:"lease_key"`
+	RunID       string   `json:"run_id,omitempty"`
+	NodeAddr    string   `json:"node_addr,omitempty"`
+	MilliCPU    int64    `json:"milli_cpu"`
+	MemoryBytes uint64   `json:"memory_bytes"`
+	DeviceIDs   []string `json:"device_ids,omitempty"`
+}
+
+// WorkerReservedForDrain is the queue-#1 reservation shadowing a target worker.
+type WorkerReservedForDrain struct {
+	LeaseKey          string `json:"lease_key"`
+	RunID             string `json:"run_id,omitempty"`
+	NodeAddr          string `json:"node_addr,omitempty"`
+	MilliCPU          int64  `json:"milli_cpu"`
+	MemoryBytes       uint64 `json:"memory_bytes"`
+	RequestedGPUCount int    `json:"requested_gpu_count"`
+}
+
+// WorkerPlacementRejections is the six-dimensional placement rejection funnel.
+type WorkerPlacementRejections struct {
+	UnhealthyOrDead int `json:"unhealthy_or_dead"`
+	HostDisabled    int `json:"host_disabled"`
+	Constraint      int `json:"constraint"`
+	CPUMemory       int `json:"cpu_memory"`
+	Device          int `json:"device"`
+	ActiveDrain     int `json:"active_drain"`
+	Tainted         int `json:"tainted"`
+}
+
+// WorkerPendingClaimView is one queued claim projected by the registry snapshot.
+type WorkerPendingClaimView struct {
+	LeaseKey           string                    `json:"lease_key"`
+	RunID              string                    `json:"run_id,omitempty"`
+	NodeAddr           string                    `json:"node_addr,omitempty"`
+	MilliCPU           int64                     `json:"milli_cpu"`
+	MemoryBytes        uint64                    `json:"memory_bytes"`
+	RequestedGPUCount  int                       `json:"requested_gpu_count"`
+	RequiredArch       string                    `json:"required_arch,omitempty"`
+	RequireHostSandbox bool                      `json:"require_host_sandbox"`
+	RequestedAt        time.Time                 `json:"requested_at,omitempty"`
+	Attempts           int                       `json:"attempts"`
+	LastRejections     WorkerPlacementRejections `json:"last_rejections"`
+}
+
+// WorkerActiveDrainView is the queue-#1 reservation currently shadowing capacity.
+type WorkerActiveDrainView struct {
+	LeaseKey          string    `json:"lease_key"`
+	RunID             string    `json:"run_id,omitempty"`
+	NodeAddr          string    `json:"node_addr,omitempty"`
+	TargetProcessID   string    `json:"target_process_id"`
+	MilliCPU          int64     `json:"milli_cpu"`
+	MemoryBytes       uint64    `json:"memory_bytes"`
+	RequestedGPUCount int       `json:"requested_gpu_count"`
+	ReservedAt        time.Time `json:"reserved_at,omitempty"`
+}
+
 // WorkersResponse is the GET /api/v1/workers payload.
 type WorkersResponse struct {
-	Workers           []WorkerView `json:"workers"`
-	PendingQueueDepth int          `json:"pending_queue_depth"`
+	Workers           []WorkerView             `json:"workers"`
+	PendingQueueDepth int                      `json:"pending_queue_depth"`
+	PendingClaims     []WorkerPendingClaimView `json:"pending_claims"`
+	ActiveDrain       *WorkerActiveDrainView   `json:"active_drain,omitempty"`
 }
 
 // UpdateWorkerTaintsRequest is the PUT/PATCH /api/v1/workers/{id}/taints body.

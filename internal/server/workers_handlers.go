@@ -158,18 +158,12 @@ func (s *Server) handleListWorkers(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if s.cfg.Workers == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "process registry is not configured")
+	resp, apiErr := s.nibProxy().listWorkers(r.Context(), parseIncludeDead(r.URL.Query().Get("include_dead")))
+	if apiErr != nil {
+		writeJSON(w, apiErr.Status, apiErr.Payload)
 		return
 	}
-
-	snapshot, err := s.cfg.Workers.ListProcesses(r.Context(), &registry.ListProcessesReq{})
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	writeJSON(w, http.StatusOK, buildWorkersResponse(snapshot, parseIncludeDead(r.URL.Query().Get("include_dead"))))
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func parseIncludeDead(raw string) bool {
@@ -494,9 +488,12 @@ func (s *Server) handlePatchWorkerTaints(w http.ResponseWriter, r *http.Request)
 // `sofa_update_worker_taints` MCP tool, so validation, sentinel mapping and the drained projection can
 // never diverge between the two surfaces.
 func (s *Server) updateWorkerTaints(ctx context.Context, req *registry.UpdateTaintsReq) (*WorkerTaintsResponse, *apiError) {
-	lister, updater, apiErr := s.workerTaintPorts()
-	if apiErr != nil {
-		return nil, apiErr
+	proxy := s.nibProxy()
+	if !proxy.hasWorkers() {
+		return nil, serviceUnavailableAPIError("process registry is not configured")
+	}
+	if !proxy.supportsTaintUpdates() {
+		return nil, serviceUnavailableAPIError("process registry does not support taint updates")
 	}
 	if req == nil {
 		return nil, badRequestAPIError("taint update request is required")
@@ -533,68 +530,15 @@ func (s *Server) updateWorkerTaints(ctx context.Context, req *registry.UpdateTai
 			}
 		}
 	}
-
-	before, found, err := findWorkerRecord(ctx, lister, processID)
-	if err != nil {
-		return nil, internalAPIError(err)
-	}
-	if !found {
-		return nil, workerNotFoundAPIError(processID)
-	}
-	if before.Status == registry.StatusDead {
-		return nil, workerDeadAPIError(processID)
-	}
-	previous := normalizedWorkerTaints(before.Taints)
-
-	resp, err := updater.UpdateTaints(ctx, req)
-	if err != nil {
-		return nil, workerTaintsWriteAPIError(err)
-	}
-	taints := []string{}
-	if resp != nil {
-		taints = normalizedWorkerTaints(resp.Taints)
-	}
-
-	// The actor response carries only the taint set, so status/capacity are read back from the
-	// registry. A failed read-back must not turn a committed mutation into an error response.
-	record := before
-	if after, stillPresent, readErr := findWorkerRecord(ctx, lister, processID); readErr == nil && stillPresent {
-		record = after
-	}
-	return buildWorkerTaintsResponse(record, taints, previous), nil
+	normalized := *req
+	normalized.ProcessID = processID
+	normalized.Mode = mode
+	return proxy.updateWorkerTaints(ctx, normalized)
 }
 
 // currentWorkerTaints projects the current taint state without mutating anything.
 func (s *Server) currentWorkerTaints(ctx context.Context, processID string) (*WorkerTaintsResponse, *apiError) {
-	lister, _, apiErr := s.workerTaintPorts()
-	if apiErr != nil {
-		return nil, apiErr
-	}
-	trimmed := strings.TrimSpace(processID)
-	if trimmed == "" {
-		return nil, badRequestAPIError("process_id must not be empty")
-	}
-	record, found, err := findWorkerRecord(ctx, lister, trimmed)
-	if err != nil {
-		return nil, internalAPIError(err)
-	}
-	if !found {
-		return nil, workerNotFoundAPIError(trimmed)
-	}
-	taints := normalizedWorkerTaints(record.Taints)
-	return buildWorkerTaintsResponse(record, taints, taints), nil
-}
-
-func (s *Server) workerTaintPorts() (WorkerLister, WorkerTaintUpdater, *apiError) {
-	lister := s.cfg.Workers
-	if lister == nil {
-		return nil, nil, serviceUnavailableAPIError("process registry is not configured")
-	}
-	updater, ok := lister.(WorkerTaintUpdater)
-	if !ok {
-		return nil, nil, serviceUnavailableAPIError("process registry does not support taint updates")
-	}
-	return lister, updater, nil
+	return s.nibProxy().currentWorkerTaints(ctx, processID)
 }
 
 func findWorkerRecord(ctx context.Context, lister WorkerLister, processID string) (registry.ProcessRecord, bool, error) {
