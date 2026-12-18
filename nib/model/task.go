@@ -21,6 +21,7 @@ import (
 const (
 	SecretScopeLLMProxy      = "llm_proxy"
 	SecretScopeGitCredHelper = "git_cred_helper"
+	SecretScopeHarnessEnv    = "harness_env"
 	SecretScopeRedactOnly    = "redact_only"
 
 	maxSecretRefFieldBytes = 128
@@ -148,7 +149,7 @@ func validateSecretRefSource(source string) error {
 
 func validateSecretRefScope(scope string) error {
 	switch scope {
-	case SecretScopeLLMProxy, SecretScopeGitCredHelper, SecretScopeRedactOnly:
+	case SecretScopeLLMProxy, SecretScopeGitCredHelper, SecretScopeHarnessEnv, SecretScopeRedactOnly:
 		return nil
 	case "":
 		return fmt.Errorf("secret ref scope is required")

@@ -259,7 +259,7 @@ func (s *scrubbingEventSink) scrubJSONMap(eventType string, path []pathElement, 
 	output := make(map[string]any, len(input))
 	changed := false
 	for _, key := range keys {
-		scrubbedKey := s.secrets.Scrub(key)
+		scrubbedKey := s.secrets.ScrubStrict(key)
 		next, valueChanged := s.scrubJSONValue(
 			eventType,
 			appendPathElement(path, pathElement{key: scrubbedKey}),
@@ -291,7 +291,7 @@ func (s *scrubbingEventSink) stream(eventType string, shape payloadShape, path [
 	record, ok := s.streams[key]
 	if !ok {
 		record = &eventStream{
-			scrubber:  s.secrets.Stream(),
+			scrubber:  s.secrets.StrictStream(),
 			eventType: eventType,
 			shape:     shape,
 			path:      path,

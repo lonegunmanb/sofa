@@ -230,7 +230,7 @@ func Cancel(st *State, req *tasktypes.CancelTaskReq, now time.Time) (CancelVerdi
 		return CancelRejected, &tasktypes.CancelTaskResp{Status: rec.Status, Reason: "control_version must strictly increase"}, nil
 	}
 	rec.AppliedControlVersion = req.ControlVersion
-	if _, err := finalizeTerminal(st, model.TaskStatusCanceled, "", nil, now, now); err != nil {
+	if _, err := finalizeTerminal(st, model.TaskStatusCanceled, "", nil, "", now, now); err != nil {
 		return CancelRejected, &tasktypes.CancelTaskResp{Reason: err.Error()}, err
 	}
 	return CancelAccepted, &tasktypes.CancelTaskResp{Accepted: true, Status: model.TaskStatusCanceled}, nil

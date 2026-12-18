@@ -79,6 +79,56 @@ func TestHostResolverEmptyRefsNeedsNoOwnerOrHostLookup(t *testing.T) {
 	assert.Equal(t, "plain text", resolved.Scrub("plain text"))
 }
 
+func TestResolvedSecretsScrubStrictRedactsShortAcceptedValues(t *testing.T) {
+	t.Parallel()
+
+	const (
+		oneByte    = "q"
+		twoBytes   = "z9"
+		threeBytes = "x7k"
+		fourBytes  = "abcd"
+		extraShort = "m"
+	)
+	resolved, err := secrets.NewHostResolver(secrets.HostResolverOptions{
+		LookupEnv: envLookup(map[string]string{
+			"SOFA_ONE":        oneByte,
+			"SOFA_TWO":        twoBytes,
+			"SOFA_THREE":      threeBytes,
+			"SOFA_FOUR":       fourBytes,
+			"SOFA_REDACT_KEY": "r4v",
+		}),
+	}).Resolve(context.Background(),
+		model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-short-secret"},
+		[]model.SecretRef{
+			{Name: "one", Source: "SOFA_ONE", Scope: model.SecretScopeHarnessEnv},
+			{Name: "two", Source: "SOFA_TWO", Scope: model.SecretScopeHarnessEnv},
+			{Name: "three", Source: "SOFA_THREE", Scope: model.SecretScopeHarnessEnv},
+			{Name: "four", Source: "SOFA_FOUR", Scope: model.SecretScopeRedactOnly},
+			{Name: "redact", Source: "SOFA_REDACT_KEY", Scope: model.SecretScopeRedactOnly},
+		},
+	)
+	require.NoError(t, err)
+
+	message := "diag " + oneByte + " " + twoBytes + " " + threeBytes + " " + fourBytes + " r4v"
+	normal := resolved.Scrub(message)
+	assert.Contains(t, normal, oneByte, "normal stream redaction keeps the min-four-byte readability guard")
+	assert.Contains(t, normal, twoBytes)
+	assert.Contains(t, normal, threeBytes)
+	assert.NotContains(t, normal, fourBytes)
+	assert.Contains(t, normal, "r4v", "three-byte accepted values stay untouched by normal redaction")
+
+	strict := resolved.ScrubStrict(message)
+	for _, raw := range []string{oneByte, twoBytes, threeBytes, fourBytes, "r4v"} {
+		assert.NotContains(t, strict, raw)
+	}
+	assert.Equal(t, strict, resolved.ScrubStrict(strict), "strict scrubbing must preserve existing placeholders")
+
+	resolved.AddRedactionValues([]string{extraShort})
+	withExtra := resolved.ScrubStrict("extra " + extraShort + " value")
+	assert.NotContains(t, withExtra, extraShort)
+	assert.Equal(t, withExtra, resolved.ScrubStrict(withExtra))
+}
+
 func TestHostResolverRejectsOutOfBoundsOwnerAndScope(t *testing.T) {
 	t.Parallel()
 

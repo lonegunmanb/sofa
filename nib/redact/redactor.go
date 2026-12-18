@@ -21,9 +21,11 @@ const minSecretBytes = 4
 
 // Redactor applies a pre-computed set of patterns to strings.
 type Redactor struct {
-	replacer        *strings.Replacer
-	patterns        []string
-	patternsByFirst map[byte][]string
+	replacer          *strings.Replacer
+	markerReplacer    *strings.Replacer
+	nonMarkerReplacer *strings.Replacer
+	patterns          []string
+	patternsByFirst   map[byte][]string
 	// maxPatternLen is the byte length of the longest registered pattern. It bounds how many
 	// trailing bytes a streaming caller must hold back before it can be sure no pattern is
 	// split across the boundary.
@@ -33,9 +35,21 @@ type Redactor struct {
 // New builds a Redactor for the supplied secrets. It never returns nil; a secret set with no
 // usable entry yields a redactor whose Scrub is an exact pass-through.
 func New(secrets []string) *Redactor {
+	return newWithMinBytes(secrets, minSecretBytes)
+}
+
+// NewStrict builds a Redactor that also registers accepted one- to three-byte secrets. It is
+// intended for failure diagnostics that reach logs and durable state, where no accepted secret
+// value may survive in plaintext. Normal log and event redaction should keep using New so short
+// non-secret fragments do not destroy readability.
+func NewStrict(secrets []string) *Redactor {
+	return newWithMinBytes(secrets, 1)
+}
+
+func newWithMinBytes(secrets []string, minBytes int) *Redactor {
 	seen := make(map[string]struct{}, len(secrets))
 	for _, secret := range secrets {
-		for _, pattern := range derivePatterns(secret) {
+		for _, pattern := range derivePatternsWithMinBytes(secret, minBytes) {
 			if pattern == "" || pattern == Placeholder {
 				continue
 			}
@@ -64,20 +78,48 @@ func newRedactorFromPatterns(patterns []string) *Redactor {
 		return patterns[i] < patterns[j]
 	})
 
-	pairs := make([]string, 0, 2*len(patterns))
+	allPairs := make([]string, 0, 2*len(patterns))
+	var markerPatterns []string
+	var nonMarkerPatterns []string
 	byFirst := make(map[byte][]string)
 	for _, pattern := range patterns {
-		pairs = append(pairs, pattern, Placeholder)
+		allPairs = append(allPairs, pattern, Placeholder)
 		if pattern != "" {
 			byFirst[pattern[0]] = append(byFirst[pattern[0]], pattern)
 		}
+		if strings.Contains(pattern, Placeholder) {
+			markerPatterns = append(markerPatterns, pattern)
+		} else {
+			nonMarkerPatterns = append(nonMarkerPatterns, pattern)
+		}
 	}
 	return &Redactor{
-		replacer:        strings.NewReplacer(pairs...),
-		patterns:        patterns,
-		patternsByFirst: byFirst,
-		maxPatternLen:   len(patterns[0]),
+		replacer:          newStringReplacer(allPairs),
+		markerReplacer:    newStringReplacer(markerPairs(markerPatterns)),
+		nonMarkerReplacer: newStringReplacer(nonMarkerPairs(nonMarkerPatterns)),
+		patterns:          patterns,
+		patternsByFirst:   byFirst,
+		maxPatternLen:     len(patterns[0]),
 	}
+}
+
+func newStringReplacer(pairs []string) *strings.Replacer {
+	if len(pairs) == 0 {
+		return nil
+	}
+	return strings.NewReplacer(pairs...)
+}
+
+func markerPairs(patterns []string) []string {
+	pairs := make([]string, 0, 2*len(patterns))
+	for _, pattern := range patterns {
+		pairs = append(pairs, pattern, Placeholder)
+	}
+	return pairs
+}
+
+func nonMarkerPairs(patterns []string) []string {
+	return markerPairs(patterns)
 }
 
 // MaxPatternLen reports the byte length of the longest registered pattern. Streaming callers
@@ -183,14 +225,43 @@ func (r *Redactor) ScrubStreamPrefix(raw []byte, maxHoldback int) (string, []byt
 	if r.maxPatternLen-1 > maxHoldback {
 		return r.ScrubStreamChunk(raw, maxHoldback)
 	}
-	cut := r.streamPrefixCut(string(raw))
-	return r.scrubStreamPrefix(raw, cut)
+	cut := r.streamPrefixCut(string(raw), false)
+	return r.scrubStreamPrefix(raw, cut, r.Scrub)
 }
 
-func (r *Redactor) streamPrefixCut(text string) int {
+// ScrubStrictStreamPrefix applies strict redaction across chunk boundaries while preserving
+// existing Placeholder tokens and short accepted secrets split between writes.
+func (r *Redactor) ScrubStrictStreamPrefix(raw []byte, maxHoldback int) (string, []byte) {
+	if len(raw) == 0 {
+		return "", raw
+	}
+	if r == nil || len(r.patterns) == 0 || maxHoldback <= 0 {
+		return r.ScrubStrict(string(raw)), raw[len(raw):]
+	}
+	maxLen := r.maxPatternLen
+	if len(Placeholder) > maxLen {
+		maxLen = len(Placeholder)
+	}
+	if maxLen-1 > maxHoldback {
+		cut := utf8SafeCutBefore(raw, len(raw)-maxHoldback)
+		if cut <= 0 {
+			return "", append([]byte(nil), raw...)
+		}
+		return r.ScrubStrict(string(raw[:cut])), append([]byte(nil), raw[cut:]...)
+	}
+	cut := r.streamPrefixCut(string(raw), true)
+	return r.scrubStreamPrefix(raw, cut, r.ScrubStrict)
+}
+
+// ScrubStrictStreamChunk is the strict counterpart to ScrubStreamChunk.
+func (r *Redactor) ScrubStrictStreamChunk(raw []byte, maxHoldback int) (string, []byte) {
+	return r.ScrubStrictStreamPrefix(raw, maxHoldback)
+}
+
+func (r *Redactor) streamPrefixCut(text string, strict bool) int {
 	cut := 0
 	for cut < len(text) {
-		next := r.streamTokenNext(text, cut)
+		next := r.streamTokenNext(text, cut, strict)
 		if next < 0 {
 			return cut
 		}
@@ -201,13 +272,18 @@ func (r *Redactor) streamPrefixCut(text string) int {
 
 // streamTokenNext returns the end of the longest pattern match starting at index, or -1 when the
 // remaining bytes are a prefix of a longer pattern and must be held for the next chunk.
-func (r *Redactor) streamTokenNext(text string, index int) int {
+func (r *Redactor) streamTokenNext(text string, index int, strict bool) int {
 	candidates := r.patternsByFirst[text[index]]
-	if len(candidates) == 0 {
-		return index + 1
-	}
 	remaining := text[index:]
+	if strict {
+		if next := r.streamStrictPlaceholderNext(remaining, index); next != -2 {
+			return next
+		}
+	}
 	for _, pattern := range candidates {
+		if strict && strings.Contains(pattern, Placeholder) {
+			continue
+		}
 		if len(pattern) > len(remaining) {
 			if strings.HasPrefix(pattern, remaining) {
 				return -1
@@ -221,12 +297,37 @@ func (r *Redactor) streamTokenNext(text string, index int) int {
 	return index + 1
 }
 
-func (r *Redactor) scrubStreamPrefix(raw []byte, cut int) (string, []byte) {
+func (r *Redactor) streamStrictPlaceholderNext(remaining string, index int) int {
+	for _, pattern := range r.patternsByFirst[remaining[0]] {
+		if !strings.Contains(pattern, Placeholder) {
+			continue
+		}
+		if len(pattern) > len(remaining) {
+			if strings.HasPrefix(pattern, remaining) {
+				return -1
+			}
+			continue
+		}
+		if strings.HasPrefix(remaining, pattern) {
+			return index + len(pattern)
+		}
+	}
+	if len(remaining) < len(Placeholder) {
+		if strings.HasPrefix(Placeholder, remaining) {
+			return -1
+		}
+	} else if strings.HasPrefix(remaining, Placeholder) {
+		return index + len(Placeholder)
+	}
+	return -2
+}
+
+func (r *Redactor) scrubStreamPrefix(raw []byte, cut int, scrub func(string) string) (string, []byte) {
 	for steps := 0; steps < 3; steps++ {
 		if cut <= 0 {
 			return "", append([]byte(nil), raw...)
 		}
-		emitted := r.Scrub(string(raw[:cut]))
+		emitted := scrub(string(raw[:cut]))
 		trim := invalidUTF8TailLen(emitted)
 		if trim == 0 {
 			return emitted, append([]byte(nil), raw[cut:]...)
@@ -239,7 +340,7 @@ func (r *Redactor) scrubStreamPrefix(raw []byte, cut int) (string, []byte) {
 	if cut <= 0 {
 		return "", append([]byte(nil), raw...)
 	}
-	return r.Scrub(string(raw[:cut])), append([]byte(nil), raw[cut:]...)
+	return scrub(string(raw[:cut])), append([]byte(nil), raw[cut:]...)
 }
 
 // invalidUTF8TailLen reports how many trailing bytes of s are an incomplete or orphaned UTF-8
@@ -299,15 +400,47 @@ func (r *Redactor) Scrub(s string) string {
 	return r.replacer.Replace(s)
 }
 
+// ScrubStrict replaces every registered pattern while preserving existing Placeholder tokens.
+// Preserving placeholders keeps repeated strict scrubbing idempotent even when an accepted short
+// secret is a substring of the placeholder text.
+func (r *Redactor) ScrubStrict(s string) string {
+	if r == nil || s == "" {
+		return s
+	}
+	if r.markerReplacer != nil {
+		s = r.markerReplacer.Replace(s)
+	}
+	if r.nonMarkerReplacer == nil {
+		return s
+	}
+	if !strings.Contains(s, Placeholder) {
+		return r.nonMarkerReplacer.Replace(s)
+	}
+	parts := strings.Split(s, Placeholder)
+	for index, part := range parts {
+		if part != "" {
+			parts[index] = r.nonMarkerReplacer.Replace(part)
+		}
+	}
+	return strings.Join(parts, Placeholder)
+}
+
 // derivePatterns returns the raw secret plus every encoding shape the rest of the repository is
 // known to emit for it.
 func derivePatterns(secret string) []string {
-	if strings.TrimSpace(secret) == "" || len(secret) < minSecretBytes {
+	return derivePatternsWithMinBytes(secret, minSecretBytes)
+}
+
+func derivePatternsWithMinBytes(secret string, minBytes int) []string {
+	if minBytes < 1 {
+		minBytes = 1
+	}
+	if strings.TrimSpace(secret) == "" || len(secret) < minBytes {
 		return nil
 	}
 	patterns := []string{secret}
 	if isMultiline(secret) {
-		return append(patterns, multilinePatterns(secret)...)
+		return append(patterns, multilinePatterns(secret, minBytes)...)
 	}
 	for _, shape := range []string{
 		"x-access-token:" + secret,
@@ -323,6 +456,7 @@ func derivePatterns(secret string) []string {
 	if encoded := url.PathEscape(secret); encoded != secret {
 		patterns = append(patterns, encoded)
 	}
+	patterns = append(patterns, jsonEscapedSingleLineVariants(secret)...)
 	return patterns
 }
 
@@ -330,7 +464,7 @@ func isMultiline(secret string) bool {
 	return strings.ContainsAny(secret, "\n\r")
 }
 
-func multilinePatterns(secret string) []string {
+func multilinePatterns(secret string, minBytes int) []string {
 	normalized := strings.ReplaceAll(strings.ReplaceAll(secret, "\r\n", "\n"), "\r", "\n")
 	// Both line endings are registered literally, so a key pasted verbatim with either ending is
 	// replaced whole instead of line by line.
@@ -339,15 +473,11 @@ func multilinePatterns(secret string) []string {
 	// form of the LF-normalized key uses `\n`; both must be registered so a whole escaped key
 	// collapses to one placeholder instead of leaving the separators and markers behind.
 	for _, candidate := range []string{normalized, secret} {
-		escaped := jsonEscapedSingleLine(candidate)
-		if escaped == "" {
-			continue
-		}
-		patterns = append(patterns, escaped)
+		patterns = append(patterns, jsonEscapedSingleLineVariants(candidate)...)
 	}
 	for _, line := range strings.Split(normalized, "\n") {
 		line = strings.TrimSpace(line)
-		if len(line) < minSecretBytes || isPEMHeader(line) {
+		if len(line) < minBytes || isPEMHeader(line) {
 			continue
 		}
 		patterns = append(patterns, line)
@@ -355,12 +485,25 @@ func multilinePatterns(secret string) []string {
 	return patterns
 }
 
-// jsonEscapedSingleLine renders s the way a JSON or single-line log message carries a
-// multi-line value, so the literal two-character `\n` sequences match too.
-func jsonEscapedSingleLine(s string) string {
+func jsonEscapedSingleLineVariants(s string) []string {
+	var variants []string
+	for _, escapeHTML := range []bool{true, false} {
+		encoded := jsonEscapedSingleLineWithHTML(s, escapeHTML)
+		if encoded == "" || encoded == s {
+			continue
+		}
+		if len(variants) > 0 && variants[0] == encoded {
+			continue
+		}
+		variants = append(variants, encoded)
+	}
+	return variants
+}
+
+func jsonEscapedSingleLineWithHTML(s string, escapeHTML bool) string {
 	var buf strings.Builder
 	encoder := json.NewEncoder(&buf)
-	encoder.SetEscapeHTML(false)
+	encoder.SetEscapeHTML(escapeHTML)
 	if err := encoder.Encode(s); err != nil {
 		return ""
 	}

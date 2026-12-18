@@ -771,10 +771,21 @@ type llmProxyOpener struct {
 }
 
 func (o *llmProxyOpener) Open(ctx context.Context, cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
-	if cfg.LLMProxy == nil {
+	if o.proxy != nil && providerUsesProxyCredential(cfg.Provider, o.proxy.virtualToken) && cfg.LLMProxy == nil {
 		cfg.LLMProxy = o.proxy.endpoint(o.hostMode)
 	}
 	return o.Opener.Open(ctx, cfg)
+}
+
+func providerUsesProxyCredential(providerCfg *harnessruntime.ProviderConfig, virtualToken string) bool {
+	if providerCfg == nil {
+		return true
+	}
+	token := strings.TrimSpace(virtualToken)
+	if token == "" {
+		return false
+	}
+	return strings.TrimSpace(providerCfg.APIKey) == token || strings.TrimSpace(providerCfg.BearerToken) == token
 }
 
 // executorSecretLookup resolves scoped secrets without exposing raw provider credentials.
@@ -819,6 +830,11 @@ func (l *executorSecretLookup) runtimeLookup(name string) (string, bool) {
 			return value, true
 		}
 	}
+	if l.secrets != nil {
+		if value, ok := l.secrets.ValuesForScope(nibworker.SecretScopeHarnessEnv)[name]; ok {
+			return value, true
+		}
+	}
 	return "", false
 }
 
@@ -827,15 +843,6 @@ func (l *executorSecretLookup) pluginLookup(name string) (string, bool) {
 		return value, true
 	}
 	return l.gitLookup(name)
-}
-
-func collectProviderSecretRefs(providers map[string]provider.Config) map[string]struct{} {
-	refs := make(map[string]struct{})
-	for _, cfg := range providers {
-		addSecretRef(refs, cfg.APIKeyRef)
-		addSecretRef(refs, cfg.BearerTokenRef)
-	}
-	return refs
 }
 
 func addSecretRef(refs map[string]struct{}, ref *string) {
@@ -850,8 +857,19 @@ func addSecretRef(refs map[string]struct{}, ref *string) {
 func collectSecretValues(secrets nibworker.SecretAccess, proxy *llmProxyInfo) []string {
 	var values []string
 	if secrets != nil {
-		for _, scope := range []string{nibworker.SecretScopeLLMProxy, nibworker.SecretScopeGitCredHelper} {
+		for _, scope := range []string{
+			nibworker.SecretScopeLLMProxy,
+			nibworker.SecretScopeGitCredHelper,
+			nibworker.SecretScopeHarnessEnv,
+		} {
 			for _, value := range secrets.ValuesForScope(scope) {
+				if strings.TrimSpace(value) != "" {
+					values = append(values, value)
+				}
+			}
+		}
+		if source, ok := secrets.(nibworker.SecretRedactionSource); ok {
+			for _, value := range source.RedactionValues() {
 				if strings.TrimSpace(value) != "" {
 					values = append(values, value)
 				}
@@ -877,8 +895,9 @@ func withExecutorRedactor(ctx context.Context, secrets nibworker.SecretAccess, p
 }
 
 type proxyScrubbingSecrets struct {
-	base          nibworker.SecretAccess
-	proxyRedactor *redact.Redactor
+	base                nibworker.SecretAccess
+	proxyRedactor       *redact.Redactor
+	proxyStrictRedactor *redact.Redactor
 }
 
 func wrapSecretAccessWithProxy(base nibworker.SecretAccess, proxy *llmProxyInfo) nibworker.SecretAccess {
@@ -890,7 +909,11 @@ func wrapSecretAccessWithProxy(base nibworker.SecretAccess, proxy *llmProxyInfo)
 	if proxyRedactor == nil {
 		return base
 	}
-	return &proxyScrubbingSecrets{base: base, proxyRedactor: proxyRedactor}
+	return &proxyScrubbingSecrets{
+		base:                base,
+		proxyRedactor:       proxyRedactor,
+		proxyStrictRedactor: redact.NewStrict([]string{token}),
+	}
 }
 
 func (s *proxyScrubbingSecrets) ValuesForScope(scope string) map[string]string {
@@ -898,6 +921,17 @@ func (s *proxyScrubbingSecrets) ValuesForScope(scope string) map[string]string {
 		return nil
 	}
 	return s.base.ValuesForScope(scope)
+}
+
+func (s *proxyScrubbingSecrets) RedactionValues() []string {
+	if s == nil || s.base == nil {
+		return nil
+	}
+	source, ok := s.base.(nibworker.SecretRedactionSource)
+	if !ok {
+		return nil
+	}
+	return source.RedactionValues()
 }
 
 func (s *proxyScrubbingSecrets) Scrub(value string) string {
@@ -908,6 +942,18 @@ func (s *proxyScrubbingSecrets) Scrub(value string) string {
 		value = s.base.Scrub(value)
 	}
 	return s.proxyRedactor.Scrub(value)
+}
+
+func (s *proxyScrubbingSecrets) ScrubStrict(value string) string {
+	if s == nil {
+		return value
+	}
+	if strict, ok := s.base.(nibworker.SecretStrictScrubber); ok {
+		value = strict.ScrubStrict(value)
+	} else if s.base != nil {
+		value = s.base.Scrub(value)
+	}
+	return s.proxyStrictRedactor.ScrubStrict(value)
 }
 
 func (s *proxyScrubbingSecrets) ScrubStreamChunk(raw []byte) (string, []byte) {
@@ -1609,10 +1655,21 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 		secretAccess = secrets.Secrets()
 	}
 	proxy := describeLLMProxy(rt.LLMProxy())
-	providerRefs := collectProviderSecretRefs(payload.ModelProviders)
+	providerRefs := collectActiveProviderSecretRefs(payload.Worker, payload.ModelProviders)
 	if len(providerRefs) > 0 && proxyToken(proxy) == "" {
 		return nil, errors.New("sofa executor: model credential references require a complete llm_proxy descriptor")
 	}
+	blobStore, err := e.resolveBlobStore(payload, rt, scope)
+	if err != nil {
+		return nil, err
+	}
+	bundleDir, verifiedPlan, cleanup, err := materializeTaskBundle(ctx, task, payload, blobStore)
+	if err != nil {
+		return nil, err
+	}
+	rehydratedProviders, inlineSecrets := rehydrateVerifiedProviderCredentials(verifiedPlan, payload)
+	inlineSecrets = append(inlineSecrets, normalizeProviderRefAuth(rehydratedProviders)...)
+	secretAccess = registerInlineSecrets(secretAccess, inlineSecrets)
 	secretAccess = wrapSecretAccessWithProxy(secretAccess, proxy)
 	lookup := &executorSecretLookup{
 		secrets:      secretAccess,
@@ -1620,24 +1677,20 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 		providerRefs: providerRefs,
 		override:     e.LookupEnv,
 	}
-	blobStore, err := e.resolveBlobStore(payload, rt, scope)
-	if err != nil {
-		return nil, err
-	}
-	bundleDir, cleanup, err := materializeTaskBundle(ctx, task, payload, blobStore)
-	if err != nil {
-		return nil, err
-	}
 	gitAdapter := e.resolveGitAdapter(lookup.gitLookup, scope, runtimePrepareGitAuth(rt))
 	baseEngine := e.baseSandboxEngine(gitAdapter)
 	sandboxEngine := e.resolveSandboxEngine(baseEngine, proxy)
 	launcher := e.resolveSessionLauncher(proxy)
 	controlPlane, err := e.resolveControlPlane(ctx, task, payload, rt, scope, secretAccess)
 	if err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
 		return nil, err
 	}
 	request := buildNodeExecutionRequest(ctx, payload, lookup.runtimeLookup, lookup.pluginLookup, rt)
 	request.BundleDir = bundleDir
+	request.ModelProviders = rehydratedProviders
 	request.RequiredCheckpointSeq = task.CheckpointSeq
 	emitEvent, flushEvents := forwardHarnessEvents(ctx, rt.Events(), secretAccess)
 	request.OnEvent = emitEvent
@@ -1663,39 +1716,39 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 
 // materializeTaskBundle resolves the plan archive input into a verified extracted bundle directory.
 // When no plan input is present, the payload's pre-resolved bundle directory is preserved.
-func materializeTaskBundle(ctx context.Context, task nibworker.AssignedTask, payload SofaWorkerTaskPayload, store blob.Store) (string, func(), error) {
+func materializeTaskBundle(ctx context.Context, task nibworker.AssignedTask, payload SofaWorkerTaskPayload, store blob.Store) (string, *plan.Plan, func(), error) {
 	if err := validateTaskBundlePath(payload.BundleDir); err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	ref, ok := taskPlanArtifact(task.Spec.Inputs)
 	if !ok {
-		return payload.BundleDir, nil, nil
+		return payload.BundleDir, nil, nil, nil
 	}
 	digest := strings.TrimSpace(ref.Digest)
 	if digest == "" {
-		return "", nil, errors.New("sofa executor: plan artifact requires a digest")
+		return "", nil, nil, errors.New("sofa executor: plan artifact requires a digest")
 	}
 	root, err := os.MkdirTemp("", "sofa-bundle-*")
 	if err != nil {
-		return "", nil, fmt.Errorf("sofa executor: create bundle root: %w", err)
+		return "", nil, nil, fmt.Errorf("sofa executor: create bundle root: %w", err)
 	}
 	cleanup := func() { _ = os.RemoveAll(root) }
 	archivePath := filepath.Join(root, "plan.sofaplan")
 	if err := fetchVerifiedPlanArchive(ctx, planInputStore(store), ref.BlobKey, digest, archivePath); err != nil {
 		cleanup()
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	extractDir := filepath.Join(root, "bundle")
 	if err := os.MkdirAll(extractDir, 0o700); err != nil {
 		cleanup()
-		return "", nil, fmt.Errorf("sofa executor: create bundle extract dir: %w", err)
+		return "", nil, nil, fmt.Errorf("sofa executor: create bundle extract dir: %w", err)
 	}
 	loaded, err := plan.LoadArchive(archivePath, extractDir, plan.LoadArchiveOptions{})
 	if err != nil {
 		cleanup()
-		return "", nil, fmt.Errorf("sofa executor: extract plan archive: %w", err)
+		return "", nil, nil, fmt.Errorf("sofa executor: extract plan archive: %w", err)
 	}
-	return loaded.ExtractDir, cleanup, nil
+	return loaded.ExtractDir, loaded.Plan, cleanup, nil
 }
 
 func taskPlanArtifact(inputs []model.ArtifactRef) (model.ArtifactRef, bool) {
@@ -2023,18 +2076,56 @@ func (e *SofaWorkerExecutor) settleRun(ctx context.Context, task nibworker.Assig
 	}
 	refs := mapWorkerArtifacts(bundle.scope, outcome.Artifacts, outcome.FallbackArtifacts)
 	digest := workerOutcomeDigest(bundle.payload, bundle.scope, outcome, refs, bundle.secrets)
+	message := strings.TrimSpace(outcome.FailureReason)
+	if runErr != nil {
+		message = runErr.Error()
+	}
+	if bundle != nil && bundle.secrets != nil {
+		message = scrubStrictSecretMessage(bundle.secrets, message)
+	}
 	result := nibworker.Outcome{
 		Status:        status,
 		OutcomeDigest: digest,
+		ErrorMessage:  message,
 		ArtifactRefs:  refs,
 		FinishedAt:    time.Now().UTC(),
 	}
 	emitWorkerOutcome(ctx, rt.Events(), bundle, outcome, status, digest, refs)
 	if runErr != nil && status == model.TaskStatusFailed {
+		if message != runErr.Error() {
+			return result, &scrubbedExecutorError{message: message, cause: runErr}
+		}
 		return result, runErr
 	}
 	return result, nil
 }
+
+func scrubStrictSecretMessage(secrets nibworker.SecretAccess, message string) string {
+	if secrets == nil {
+		return message
+	}
+	repaired := strings.ToValidUTF8(message, "\uFFFD")
+	if scrubber, ok := secrets.(nibworker.SecretStrictScrubber); ok {
+		return scrubber.ScrubStrict(repaired)
+	}
+	if shorts := unscrubbableShortSecrets(secrets); len(shorts) > 0 {
+		if repaired != message && containsAnySecret(message, shorts) {
+			return ""
+		}
+		if redact.NewStrict(shorts).ScrubStrict(repaired) != repaired {
+			return ""
+		}
+	}
+	return secrets.Scrub(repaired)
+}
+
+type scrubbedExecutorError struct {
+	message string
+	cause   error
+}
+
+func (e *scrubbedExecutorError) Error() string { return e.message }
+func (e *scrubbedExecutorError) Unwrap() error { return e.cause }
 
 func mapWorkerOutcomeStatus(outcome NodeOutcome, runErr error) model.TaskStatus {
 	switch outcome.Status {
@@ -2171,25 +2262,22 @@ func emitWorkerOutcome(ctx context.Context, sink nibworker.EventSink, bundle *wo
 		TaskID:          bundle.payload.Fence.TaskID,
 		Generation:      bundle.scope.generation,
 		Attempt:         bundle.scope.attempt,
-		WorkBranch:      scopeBranchIfManaged(bundle.scope, outcome.WorkBranch),
-		CommitSHA:       outcome.CommitSHA,
-		ResultJSON:      scrubRawMessage(bundle.secrets, outcome.ResultJSON),
-		Artifacts:       refs,
-		FallbackName:    outcome.FallbackName,
-		FallbackTarget:  outcome.FallbackTarget,
-		FallbackReason:  outcome.FallbackReason,
-		PauseReason:     outcome.PauseReason,
-		FailureReason:   outcome.FailureReason,
-		DecisionRequest: outcome.DecisionRequest,
+		WorkBranch:      scrubSecretValue(bundle.secrets, scopeBranchIfManaged(bundle.scope, outcome.WorkBranch)),
+		CommitSHA:       scrubSecretValue(bundle.secrets, outcome.CommitSHA),
+		ResultJSON:      scrubStrictRawMessage(bundle.secrets, outcome.ResultJSON, status != model.TaskStatusSucceeded),
+		Artifacts:       scrubArtifactRefValues(bundle.secrets, refs),
+		FallbackName:    scrubSecretValue(bundle.secrets, outcome.FallbackName),
+		FallbackTarget:  scrubSecretValue(bundle.secrets, outcome.FallbackTarget),
+		FallbackReason:  scrubStrictSecretMessage(bundle.secrets, outcome.FallbackReason),
+		PauseReason:     scrubStrictSecretMessage(bundle.secrets, outcome.PauseReason),
+		FailureReason:   scrubStrictSecretMessage(bundle.secrets, outcome.FailureReason),
+		DecisionRequest: scrubDecisionRequestStrict(bundle.secrets, outcome.DecisionRequest),
 		OutcomeDigest:   digest,
 		FinishedAt:      time.Now().UTC(),
 	}
 	data, err := json.Marshal(event)
 	if err != nil {
 		return
-	}
-	if bundle.secrets != nil {
-		data = []byte(bundle.secrets.Scrub(string(data)))
 	}
 	_ = sink.Emit(ctx, nibworker.Event{Type: "sofa.worker.outcome", Payload: data, CreatedAt: time.Now().UTC()})
 }
@@ -2271,9 +2359,10 @@ func harnessEventPayloadFor(event harnessruntime.Event, secrets nibworker.Secret
 		}
 		return secrets.Scrub(value)
 	}
-	text := scrub(event.Text)
+	strictScrub := func(value string) string { return scrubStrictSecretMessage(secrets, value) }
+	text := strictScrub(event.Text)
 	if strings.TrimSpace(text) == "" && event.Kind == harnessruntime.EventToolExecutionStart && len(event.ArgumentsJSON) > 0 {
-		text = harnessruntime.SummarizeToolArguments(event.ToolName, event.ArgumentsJSON, scrub)
+		text = harnessruntime.SummarizeToolArguments(event.ToolName, event.ArgumentsJSON, strictScrub)
 	}
 	return harnessEventPayload{
 		EventID:      scrub(event.EventID),
@@ -2283,12 +2372,33 @@ func harnessEventPayloadFor(event harnessruntime.Event, secrets nibworker.Secret
 		ToolName:     scrub(event.ToolName),
 		SubagentName: scrub(event.SubagentName),
 		Text:         text,
-		Arguments:    scrubRawMessage(secrets, event.ArgumentsJSON),
-		Result:       scrubRawMessage(secrets, event.ResultJSON),
-		Error:        scrub(event.ErrorMessage),
+		Arguments:    scrubStrictRawMessage(secrets, event.ArgumentsJSON, true),
+		Result:       scrubStrictRawMessage(secrets, event.ResultJSON, true),
+		Error:        strictScrub(event.ErrorMessage),
 		SessionRole:  scrub(event.SessionRole),
 		Round:        event.Round,
 	}
+}
+
+func scrubSecretValue(secrets nibworker.SecretAccess, value string) string {
+	if secrets == nil {
+		return value
+	}
+	return secrets.Scrub(value)
+}
+
+func scrubArtifactRefValues(secrets nibworker.SecretAccess, refs []model.ArtifactRef) []model.ArtifactRef {
+	if secrets == nil || len(refs) == 0 {
+		return refs
+	}
+	out := make([]model.ArtifactRef, len(refs))
+	for index, ref := range refs {
+		ref.Name = secrets.Scrub(ref.Name)
+		ref.BlobKey = secrets.Scrub(ref.BlobKey)
+		ref.Digest = secrets.Scrub(ref.Digest)
+		out[index] = ref
+	}
+	return out
 }
 
 func scrubRawMessage(secrets nibworker.SecretAccess, raw []byte) json.RawMessage {
@@ -2298,15 +2408,155 @@ func scrubRawMessage(secrets nibworker.SecretAccess, raw []byte) json.RawMessage
 	if secrets == nil {
 		return json.RawMessage(append([]byte(nil), raw...))
 	}
-	scrubbed := secrets.Scrub(string(raw))
-	if json.Valid([]byte(scrubbed)) {
-		return json.RawMessage(scrubbed)
+	return scrubJSONRawMessage(raw, true, secrets.Scrub)
+}
+
+func scrubStrictRawMessage(secrets nibworker.SecretAccess, raw []byte, scrubKeys bool) json.RawMessage {
+	if len(raw) == 0 {
+		return nil
 	}
-	encoded, err := json.Marshal(scrubbed)
+	if secrets == nil {
+		return json.RawMessage(append([]byte(nil), raw...))
+	}
+	if shortSecretUnscrubbable(secrets) {
+		return nil
+	}
+	return scrubJSONRawMessage(raw, scrubKeys, func(value string) string {
+		return scrubStrictSecretMessage(secrets, value)
+	})
+}
+
+func scrubJSONRawMessage(raw []byte, scrubKeys bool, scrub func(string) string) json.RawMessage {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil
+	}
+	decoder := json.NewDecoder(strings.NewReader(trimmed))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		encoded, marshalErr := json.Marshal(scrub(string(raw)))
+		if marshalErr != nil {
+			return nil
+		}
+		return json.RawMessage(encoded)
+	}
+	encoded, err := json.Marshal(scrubJSONValue(value, scrubKeys, scrub))
 	if err != nil {
-		return json.RawMessage(`""`)
+		return nil
 	}
 	return json.RawMessage(encoded)
+}
+
+func scrubJSONValue(value any, scrubKeys bool, scrub func(string) string) any {
+	switch typed := value.(type) {
+	case string:
+		return scrub(typed)
+	case []any:
+		out := make([]any, len(typed))
+		for index, item := range typed {
+			out[index] = scrubJSONValue(item, scrubKeys, scrub)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for key, item := range typed {
+			nextKey := key
+			if scrubKeys {
+				nextKey = scrub(key)
+			}
+			out[nextKey] = scrubJSONValue(item, scrubKeys, scrub)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+func shortSecretUnscrubbable(secrets nibworker.SecretAccess) bool {
+	if secrets == nil {
+		return false
+	}
+	if _, ok := secrets.(nibworker.SecretStrictScrubber); ok {
+		return false
+	}
+	return len(unscrubbableShortSecrets(secrets)) > 0
+}
+
+func unscrubbableShortSecrets(secrets nibworker.SecretAccess) []string {
+	source, ok := secrets.(nibworker.SecretRedactionSource)
+	if !ok {
+		return nil
+	}
+	var shorts []string
+	for _, value := range source.RedactionValues() {
+		if strings.TrimSpace(value) != "" && len(value) < 4 {
+			shorts = append(shorts, value)
+		}
+	}
+	return shorts
+}
+
+func containsAnySecret(value string, secrets []string) bool {
+	for _, secret := range secrets {
+		if strings.Contains(value, secret) {
+			return true
+		}
+	}
+	return false
+}
+
+func scrubStrictStrings(secrets nibworker.SecretAccess, values []string) []string {
+	if values == nil {
+		return nil
+	}
+	out := make([]string, len(values))
+	for index, value := range values {
+		out[index] = scrubStrictSecretMessage(secrets, value)
+	}
+	return out
+}
+
+func scrubStrictOptionHints(secrets nibworker.SecretAccess, hints map[string]string) map[string]string {
+	if hints == nil {
+		return nil
+	}
+	out := make(map[string]string, len(hints))
+	for key, value := range hints {
+		out[scrubStrictSecretMessage(secrets, key)] = scrubStrictSecretMessage(secrets, value)
+	}
+	return out
+}
+
+func scrubDecisionRequestStrict(secrets nibworker.SecretAccess, request *session.DecisionRequest) *session.DecisionRequest {
+	if request == nil {
+		return nil
+	}
+	if shortSecretUnscrubbable(secrets) {
+		return nil
+	}
+	out := *request
+	out.Question = scrubStrictSecretMessage(secrets, out.Question)
+	out.Context = scrubStrictSecretMessage(secrets, out.Context)
+	out.Options = scrubStrictStrings(secrets, out.Options)
+	out.Recommended = scrubStrictSecretMessage(secrets, out.Recommended)
+	out.Tags = scrubStrictStrings(secrets, out.Tags)
+	out.RecommendedReason = scrubStrictSecretMessage(secrets, out.RecommendedReason)
+	out.OptionHints = scrubStrictOptionHints(secrets, out.OptionHints)
+	out.WidgetHTML = scrubStrictSecretMessage(secrets, out.WidgetHTML)
+	if request.Questions != nil {
+		out.Questions = make([]session.DecisionQuestion, len(request.Questions))
+		for index, question := range request.Questions {
+			out.Questions[index] = session.DecisionQuestion{
+				ID:          scrubStrictSecretMessage(secrets, question.ID),
+				Question:    scrubStrictSecretMessage(secrets, question.Question),
+				Options:     scrubStrictStrings(secrets, question.Options),
+				OptionHints: scrubStrictOptionHints(secrets, question.OptionHints),
+				MultiSelect: question.MultiSelect,
+			}
+		}
+	}
+	return &out
 }
 
 func harnessEventKindName(kind harnessruntime.EventKind) string {
@@ -2366,6 +2616,7 @@ func failedExecutorOutcome(operation string, err error) (nibworker.Outcome, erro
 	return nibworker.Outcome{
 		Status:        model.TaskStatusFailed,
 		OutcomeDigest: sha256Hex([]byte(message)),
+		ErrorMessage:  message,
 		FinishedAt:    time.Now().UTC(),
 	}, fmt.Errorf("%s: %w", operation, err)
 }

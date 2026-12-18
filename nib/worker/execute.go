@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -33,10 +34,13 @@ func (w *TaskWorker) runTask(act *activeTask) {
 	defer rt.finalizeEvents()
 	outcome, execErr := w.executors.Execute(act.ctx, act.assign, rt)
 	rt.finalizeEvents()
+	outcome = normalizeOutcome(outcome, execErr, w.opts.Clock(), act.secrets)
+	if execErr != nil || (outcome.Status == model.TaskStatusFailed && outcome.ErrorMessage != "") {
+		w.logTaskFailure(act, outcome.ErrorMessage)
+	}
 	if w.skipCompletion(act) {
 		return
 	}
-	outcome = normalizeOutcome(outcome, execErr, w.opts.Clock(), act.secrets)
 	if outcome.Status == model.TaskStatusWaitingHuman {
 		if !w.waitForHuman(act) {
 			w.suppressCompletion(act)
@@ -50,6 +54,16 @@ func (w *TaskWorker) runTask(act *activeTask) {
 }
 
 func normalizeOutcome(outcome executor.Outcome, execErr error, now time.Time, sec *secrets.ResolvedSecrets) executor.Outcome {
+	message := outcome.ErrorMessage
+	if strings.TrimSpace(message) == "" && execErr != nil {
+		message = execErr.Error()
+	}
+	message = strings.ToValidUTF8(message, "\uFFFD")
+	scrubbed := message
+	if sec != nil {
+		scrubbed = sec.ScrubStrict(scrubbed)
+	}
+	outcome.ErrorMessage = task.NormalizeErrorMessage(scrubbed)
 	if isTerminal(outcome.Status) {
 		if outcome.FinishedAt.IsZero() {
 			outcome.FinishedAt = now.UTC()
@@ -59,13 +73,39 @@ func normalizeOutcome(outcome executor.Outcome, execErr error, now time.Time, se
 	if execErr == nil {
 		return outcome
 	}
-	message := execErr.Error()
-	if sec != nil {
-		message = sec.Scrub(message)
-	}
-	sum := sha256.Sum256([]byte(message))
+	sum := sha256.Sum256([]byte(scrubbed))
 	digest := hex.EncodeToString(sum[:])
-	return executor.Outcome{Status: model.TaskStatusFailed, OutcomeDigest: digest, FinishedAt: now.UTC()}
+	return executor.Outcome{
+		Status:        model.TaskStatusFailed,
+		OutcomeDigest: digest,
+		ErrorMessage:  outcome.ErrorMessage,
+		FinishedAt:    now.UTC(),
+	}
+}
+
+func sanitizeOutcomeError(message string, sec *secrets.ResolvedSecrets) string {
+	message = strings.ToValidUTF8(message, "\uFFFD")
+	if sec != nil {
+		message = sec.ScrubStrict(message)
+	}
+	return task.NormalizeErrorMessage(message)
+}
+
+func (w *TaskWorker) logTaskFailure(act *activeTask, message string) {
+	if act == nil {
+		return
+	}
+	message = sanitizeOutcomeError(message, act.secrets)
+	if message == "" {
+		return
+	}
+	slog.Error("nib worker: task execution failed",
+		"task_id", act.assign.TaskID,
+		"generation", act.assign.Generation,
+		"attempt", act.assign.Attempt,
+		"lease_id", act.assign.LeaseID,
+		"error", message,
+	)
 }
 
 func isTerminal(status model.TaskStatus) bool {
@@ -109,6 +149,7 @@ func (w *TaskWorker) settleTask(act *activeTask, outcome executor.Outcome) {
 		LeaseID:       act.assign.LeaseID,
 		Status:        outcome.Status,
 		OutcomeDigest: outcome.OutcomeDigest,
+		ErrorMessage:  outcome.ErrorMessage,
 		ArtifactRefs:  append([]model.ArtifactRef(nil), outcome.ArtifactRefs...),
 		FinishedAt:    outcome.FinishedAt,
 	})
@@ -178,11 +219,21 @@ func (w *TaskWorker) suppressCompletion(act *activeTask) {
 	w.mu.Unlock()
 }
 
+// scrubOutcome applies strict diagnostic scrubbing to the human-readable
+// failure message. Artifact metadata and digests always pass through the
+// normal redactor first so long secrets cannot hide in executor-supplied hex
+// text, while accepted one- to three-byte secrets cannot corrupt valid
+// identifiers.
 func scrubOutcome(outcome executor.Outcome, sec *secrets.ResolvedSecrets) executor.Outcome {
+	outcome.ErrorMessage = sanitizeOutcomeError(outcome.ErrorMessage, sec)
 	if sec == nil {
 		return outcome
 	}
+	opaqueOutcomeDigest := isOpaqueDigest(outcome.OutcomeDigest)
 	outcome.OutcomeDigest = sec.Scrub(outcome.OutcomeDigest)
+	if outcome.Status != model.TaskStatusSucceeded && !opaqueOutcomeDigest {
+		outcome.OutcomeDigest = sec.ScrubStrict(outcome.OutcomeDigest)
+	}
 	if len(outcome.ArtifactRefs) == 0 {
 		return outcome
 	}
@@ -195,6 +246,54 @@ func scrubOutcome(outcome executor.Outcome, sec *secrets.ResolvedSecrets) execut
 	}
 	outcome.ArtifactRefs = refs
 	return outcome
+}
+
+func isOpaqueDigest(value string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return true
+	}
+	expectedLength := 0
+	if prefix, rest, found := strings.Cut(value, ":"); found {
+		switch strings.ToLower(prefix) {
+		case "sha256":
+			expectedLength = 64
+		case "sha384":
+			expectedLength = 96
+		case "sha512":
+			expectedLength = 128
+		case "sha1":
+			expectedLength = 40
+		case "md5":
+			expectedLength = 32
+		default:
+			return false
+		}
+		if expectedLength == 0 {
+			return false
+		}
+		value = rest
+	}
+	if value == "" {
+		return false
+	}
+	switch len(value) {
+	case 32, 40, 64, 96, 128:
+		if expectedLength != 0 && len(value) != expectedLength {
+			return false
+		}
+	default:
+		return false
+	}
+	for index := 0; index < len(value); index++ {
+		character := value[index]
+		if (character < '0' || character > '9') &&
+			(character < 'a' || character > 'f') &&
+			(character < 'A' || character > 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 func (w *TaskWorker) removeActive(act *activeTask) {
@@ -268,7 +367,7 @@ func (w *TaskWorker) finalizePauseHandoff(act *activeTask) {
 	}
 	result := pauseHandoffFailure(act.pauseErr)
 	if act.secrets != nil {
-		result.reason = act.secrets.Scrub(result.reason)
+		result.reason = act.secrets.ScrubStrict(result.reason)
 	}
 	act.suppressCompletion = true
 	w.pauseHandoffs.record(key, result)

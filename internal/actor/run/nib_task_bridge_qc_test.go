@@ -132,7 +132,12 @@ func TestQC213bSecretRefsMatchConsumerLookups(t *testing.T) {
 	assert.Equal(t, "OPENAI_KEY", byScope[model.SecretScopeLLMProxy]["OPENAI_KEY"],
 		"llm_proxy filters SecretRefs to the llm_proxy scope by Name")
 	assert.Equal(t, "BEARER_TOK", byScope[model.SecretScopeLLMProxy]["BEARER_TOK"])
-	assert.Equal(t, "AUDIT_KEY", byScope[model.SecretScopeRedactOnly]["AUDIT_KEY"])
+	assert.Equal(t, "AUDIT_KEY", byScope[model.SecretScopeRedactOnly]["AUDIT_KEY"],
+		"an env ref not declared by a selected harness must remain redact_only")
+	assert.NotContains(t, byScope[model.SecretScopeHarnessEnv], "AUDIT_KEY")
+	assert.NotContains(t, byScope[model.SecretScopeHarnessEnv], "GH_PAT",
+		"credential references must not be exposed through harness_env")
+	assert.NotContains(t, byScope[model.SecretScopeHarnessEnv], "OPENAI_KEY")
 	assert.NotContains(t, byScope[model.SecretScopeRedactOnly], "GH_PAT",
 		"credential references must not downgrade to redact_only")
 	assert.NotContains(t, byScope[model.SecretScopeRedactOnly], "OPENAI_KEY")

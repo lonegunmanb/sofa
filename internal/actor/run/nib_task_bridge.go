@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
@@ -81,6 +82,7 @@ type NibTaskRequest struct {
 	SSHKeyRef       *string
 	ProviderRefs    []string
 	RequiredEnvKeys []string
+	HarnessEnvKeys  []string
 	SensitiveValues []string
 }
 
@@ -342,6 +344,7 @@ func (b *NibTaskBridge) buildWorkerNibRequest(
 		SSHKeyRef:       sshKeyRef,
 		ProviderRefs:    providerRefs,
 		RequiredEnvKeys: req.RequiredEnvKeys,
+		HarnessEnvKeys:  selectedNibHarnessEnvKeys(execReq.Worker, execReq.Harnesses),
 		SensitiveValues: sensitiveValues,
 	}, nil
 }
@@ -495,6 +498,68 @@ func lookupNibProviderConfig(providers map[string]provider.Config, addr string) 
 	return provider.Config{}, false
 }
 
+// selectedNibHarnessEnvKeys returns the host env var names declared by the work,
+// effective QC and duo-review expert harnesses that are actually selected by
+// this dispatch. Only these keys may be exposed through harness_env.
+func selectedNibHarnessEnvKeys(worker workerspec.Config, harnesses map[string]harnessspec.HarnessConfig) []string {
+	seen := make(map[string]struct{})
+	add := func(ref cty.Value) {
+		cfg, ok := resolveNibHarnessConfig(harnesses, ref)
+		if !ok {
+			return
+		}
+		for _, source := range cfg.EnvRefs {
+			if source = strings.TrimSpace(source); source != "" {
+				seen[source] = struct{}{}
+			}
+		}
+	}
+	add(worker.Harness)
+	if worker.QC != nil {
+		if workerspec.EffectiveQCSettings(worker).HarnessOverridden {
+			add(worker.QC.Harness)
+		}
+		if worker.QC.ArbitratorConfig != nil && worker.QC.ArbitratorConfig.DuoReview != nil {
+			duo := worker.QC.ArbitratorConfig.DuoReview
+			for _, expert := range []struct {
+				harness cty.Value
+				name    string
+			}{
+				{harness: duo.Expert1.Harness, name: duo.Expert1.HarnessName},
+				{harness: duo.Expert2.Harness, name: duo.Expert2.HarnessName},
+			} {
+				if workerspec.BlockAddress(expert.harness) != "" {
+					add(expert.harness)
+					continue
+				}
+				if name := strings.TrimSpace(expert.name); name != "" {
+					add(cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal(name)}))
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for key := range seen {
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func resolveNibHarnessConfig(catalog map[string]harnessspec.HarnessConfig, ref cty.Value) (harnessspec.HarnessConfig, bool) {
+	if addr := workerspec.BlockAddress(ref); addr != "" {
+		if cfg, ok := catalog[addr]; ok {
+			return cfg, true
+		}
+	}
+	if name := workerspec.ReferenceName(ref); name != "" {
+		if cfg, ok := catalog[name]; ok {
+			return cfg, true
+		}
+	}
+	return harnessspec.HarnessConfig{}, false
+}
+
 func nibNodeExecutionRequest(req *node.StartOrResumeReq, epoch uint64) (runner.NodeExecutionRequest, error) {
 	workerCfg, err := decodeNibWorkerConfig(req.Worker)
 	if err != nil {
@@ -618,7 +683,7 @@ func nibCtyString(v cty.Value) string {
 }
 
 func nibSecretRefs(req NibTaskRequest) ([]model.SecretRef, error) {
-	refs := make([]model.SecretRef, 0, 2+len(req.ProviderRefs)+len(req.RequiredEnvKeys))
+	refs := make([]model.SecretRef, 0, 2+len(req.ProviderRefs)+len(req.RequiredEnvKeys)+len(req.HarnessEnvKeys))
 	byName := make(map[string]int, cap(refs))
 	inputs := make([]nibSecretInput, 0, cap(refs))
 	if source := strings.TrimSpace(derefString(req.TokenRef)); source != "" {
@@ -630,6 +695,11 @@ func nibSecretRefs(req NibTaskRequest) ([]model.SecretRef, error) {
 	for _, ref := range req.ProviderRefs {
 		if ref = strings.TrimSpace(ref); ref != "" {
 			inputs = append(inputs, nibSecretInput{name: ref, source: ref, scope: model.SecretScopeLLMProxy})
+		}
+	}
+	for _, key := range req.HarnessEnvKeys {
+		if key = strings.TrimSpace(key); key != "" {
+			inputs = append(inputs, nibSecretInput{name: key, source: key, scope: model.SecretScopeHarnessEnv})
 		}
 	}
 	for _, key := range req.RequiredEnvKeys {
@@ -653,33 +723,58 @@ type nibSecretInput struct {
 	scope  string
 }
 
-// appendNibSecretRef adds one logical ref, allowing a stronger credential scope to replace a
-// redact_only entry for the same secret while rejecting genuinely conflicting scopes.
+// appendNibSecretRef adds one logical ref, allowing a stronger scope to replace a weaker
+// redact_only/harness_env entry for the same secret while rejecting genuinely conflicting
+// credential scopes.
 func appendNibSecretRef(refs []model.SecretRef, byName map[string]int, in nibSecretInput) ([]model.SecretRef, error) {
 	name := strings.TrimSpace(in.name)
 	source := strings.TrimSpace(in.source)
 	if name == "" || source == "" {
 		return refs, nil
 	}
+	candidate := model.SecretRef{Name: name, Source: source, Scope: in.scope}
+	if err := candidate.Validate(); err != nil {
+		return nil, fmt.Errorf("run: secret ref %q: %w", name, err)
+	}
 	if idx, exists := byName[name]; exists {
 		if refs[idx].Source != source {
 			return nil, fmt.Errorf("run: conflicting secret ref %q", name)
 		}
-		if refs[idx].Scope == in.scope || in.scope == model.SecretScopeRedactOnly {
+		existingScope := refs[idx].Scope
+		existingRank := nibSecretScopeRank(existingScope)
+		incomingRank := nibSecretScopeRank(in.scope)
+		if existingScope == in.scope {
 			return refs, nil
 		}
-		if refs[idx].Scope == model.SecretScopeRedactOnly {
+		if existingRank == 2 && incomingRank == 2 {
+			return nil, fmt.Errorf("run: conflicting secret ref %q scopes %q and %q", name, existingScope, in.scope)
+		}
+		if incomingRank <= existingRank {
+			return refs, nil
+		}
+		if existingRank < 2 {
 			refs[idx].Scope = in.scope
 			return refs, nil
 		}
-		return nil, fmt.Errorf("run: conflicting secret ref %q scopes %q and %q", name, refs[idx].Scope, in.scope)
-	}
-	ref := model.SecretRef{Name: name, Source: source, Scope: in.scope}
-	if err := ref.Validate(); err != nil {
-		return nil, fmt.Errorf("run: secret ref %q: %w", name, err)
+		return nil, fmt.Errorf("run: conflicting secret ref %q scopes %q and %q", name, existingScope, in.scope)
 	}
 	byName[name] = len(refs)
-	return append(refs, ref), nil
+	return append(refs, candidate), nil
+}
+
+// nibSecretScopeRank orders scopes by privilege for duplicate-name resolution. Credential
+// scopes are strongest; harness_env may be read by the runtime; redact_only is never exposed.
+func nibSecretScopeRank(scope string) int {
+	switch scope {
+	case model.SecretScopeRedactOnly:
+		return 0
+	case model.SecretScopeHarnessEnv:
+		return 1
+	case model.SecretScopeLLMProxy, model.SecretScopeGitCredHelper:
+		return 2
+	default:
+		return -1
+	}
 }
 
 func derefString(v *string) string {

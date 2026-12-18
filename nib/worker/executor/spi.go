@@ -24,6 +24,7 @@ type TaskExecutor interface {
 const (
 	SecretScopeLLMProxy      = model.SecretScopeLLMProxy
 	SecretScopeGitCredHelper = model.SecretScopeGitCredHelper
+	SecretScopeHarnessEnv    = model.SecretScopeHarnessEnv
 	SecretScopeRedactOnly    = model.SecretScopeRedactOnly
 )
 
@@ -34,6 +35,31 @@ type SecretAccess interface {
 	ValuesForScope(scope string) map[string]string
 	Scrub(value string) string
 	ScrubStreamChunk(raw []byte) (string, []byte)
+}
+
+// SecretStrictScrubber is optionally implemented by a SecretAccess that can
+// replace every accepted secret value, including one- to three-byte values
+// intentionally ignored by normal stream redaction. Failure diagnostics that
+// reach logs or durable state must use it, or suppress the diagnostic when the
+// capability is unavailable.
+type SecretStrictScrubber interface {
+	ScrubStrict(value string) string
+}
+
+// SecretRedactionSource is optionally implemented by a SecretAccess that can
+// enumerate every resolved value, including redact_only entries, solely for
+// registration with trusted host-side log redactors. Raw values returned here
+// must never be exposed to sandboxes, events, or persisted state.
+type SecretRedactionSource interface {
+	RedactionValues() []string
+}
+
+// SecretRedactionRegistrar is optionally implemented by a SecretAccess that can
+// register extra raw values (for example inline provider credentials rehydrated
+// from a verified plan bundle) with its redactor without exposing them through
+// ValuesForScope.
+type SecretRedactionRegistrar interface {
+	AddRedactionValues(values []string)
 }
 
 // SecretRuntime is optionally implemented by a trusted in-process Runtime.
@@ -163,6 +189,7 @@ type AssignedTask struct {
 type Outcome struct {
 	Status        model.TaskStatus    `json:"status"`
 	OutcomeDigest string              `json:"outcome_digest,omitempty"`
+	ErrorMessage  string              `json:"error_message,omitempty"`
 	ArtifactRefs  []model.ArtifactRef `json:"artifact_refs,omitempty"`
 	FinishedAt    time.Time           `json:"finished_at,omitempty"`
 }

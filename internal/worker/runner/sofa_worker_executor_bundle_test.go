@@ -63,9 +63,11 @@ func TestMaterializeTaskBundleResolvesVerifiedPlanArchive(t *testing.T) {
 		inner: store,
 		scope: attemptScope{generation: 1, attempt: 1},
 	}
-	extractDir, cleanup, err := materializeTaskBundle(ctx, task, payload, scopedStore)
+	extractDir, verifiedPlan, cleanup, err := materializeTaskBundle(ctx, task, payload, scopedStore)
 	require.NoError(t, err)
 	require.NotNil(t, cleanup)
+	require.NotNil(t, verifiedPlan)
+	require.Len(t, verifiedPlan.Nodes(), 1)
 	_, err = os.Stat(filepath.Join(extractDir, "config", "main.sofa.hcl"))
 	require.NoError(t, err)
 	cleanup()
@@ -78,7 +80,7 @@ func TestMaterializeTaskBundleResolvesVerifiedPlanArchive(t *testing.T) {
 		BlobKey: key,
 		Digest:  strings.Repeat("0", 64),
 	}}
-	_, _, err = materializeTaskBundle(ctx, mismatch, payload, scopedStore)
+	_, _, _, err = materializeTaskBundle(ctx, mismatch, payload, scopedStore)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "digest")
 }

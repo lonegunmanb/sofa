@@ -47,7 +47,7 @@ func completeDuplicate(st *State, req *tasktypes.CompleteTaskReq) (CompleteVerdi
 }
 
 func settleTerminal(st *State, req *tasktypes.CompleteTaskReq, now time.Time) (CompleteVerdict, *tasktypes.CompleteTaskResp, error) {
-	if _, err := finalizeTerminal(st, req.Status, req.OutcomeDigest, req.ArtifactRefs, req.FinishedAt, now); err != nil {
+	if _, err := finalizeTerminal(st, req.Status, req.OutcomeDigest, req.ArtifactRefs, req.ErrorMessage, req.FinishedAt, now); err != nil {
 		return CompleteRejected, &tasktypes.CompleteTaskResp{Reason: err.Error()}, err
 	}
 	return CompleteAccepted, &tasktypes.CompleteTaskResp{Accepted: true, Terminal: true, Pinned: true}, nil
@@ -55,7 +55,7 @@ func settleTerminal(st *State, req *tasktypes.CompleteTaskReq, now time.Time) (C
 
 // finalizeTerminal applies the shared terminal settlement: pin, receipt,
 // lease-release obligation and one durable owner notification.
-func finalizeTerminal(st *State, status model.TaskStatus, digest string, refs []model.ArtifactRef, finishedAt, now time.Time) (*tasktypes.TerminalReceipt, error) {
+func finalizeTerminal(st *State, status model.TaskStatus, digest string, refs []model.ArtifactRef, errorMessage string, finishedAt, now time.Time) (*tasktypes.TerminalReceipt, error) {
 	rec := st.Task
 	refs = cloneRefs(refs)
 	holder := tasktypes.TerminalPinHolder(rec.TaskID)
@@ -68,7 +68,8 @@ func finalizeTerminal(st *State, status model.TaskStatus, digest string, refs []
 	}
 	receipt := &tasktypes.TerminalReceipt{
 		TaskID: rec.TaskID, Generation: rec.Generation, Status: status,
-		OutcomeDigest: digest, ArtifactRefs: refs, FinishedAt: finishedAt.UTC(),
+		OutcomeDigest: digest, ErrorMessage: tasktypes.NormalizeErrorMessage(errorMessage),
+		ArtifactRefs: refs, FinishedAt: finishedAt.UTC(),
 	}
 	st.Terminal = receipt
 	rec.Status = status

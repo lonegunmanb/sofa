@@ -40,6 +40,52 @@ func TestScrubShortSecretsUntouched(t *testing.T) {
 	assert.Equal(t, "yes please, dev 1", r.Scrub("yes please, dev 1"))
 }
 
+func TestScrubStrictRedactsShortSecretsAndPreservesPlaceholders(t *testing.T) {
+	t.Parallel()
+
+	r := redact.NewStrict([]string{"q", "z9", "x7k"})
+	out := r.ScrubStrict("values: q z9 x7k")
+	assert.NotContains(t, out, "q")
+	assert.NotContains(t, out, "z9")
+	assert.NotContains(t, out, "x7k")
+	assert.Equal(t, "values: "+redact.Placeholder+" "+redact.Placeholder+" "+redact.Placeholder,
+		out)
+	assert.Equal(t, out, r.ScrubStrict(out), "placeholder tokens must survive repeated strict scrubbing")
+
+	// A one-byte secret that is a substring of the placeholder itself must still be idempotent.
+	single := redact.NewStrict([]string{"a"})
+	scrubbed := single.ScrubStrict("a ok")
+	assert.Equal(t, redact.Placeholder+" ok", scrubbed)
+	assert.Equal(t, scrubbed, single.ScrubStrict(scrubbed))
+}
+
+func TestScrubRedactsJSONEscapedSingleLineSecrets(t *testing.T) {
+	t.Parallel()
+
+	const shortSecret = `q"`
+	encoded, err := json.Marshal(map[string]string{"error": "failed " + shortSecret})
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `q\"`)
+
+	strict := redact.NewStrict([]string{shortSecret})
+	scrubbed := strict.ScrubStrict(string(encoded))
+	assert.NotContains(t, scrubbed, `q\"`)
+	var decoded map[string]string
+	require.NoError(t, json.Unmarshal([]byte(scrubbed), &decoded))
+	assert.Equal(t, "failed "+redact.Placeholder, decoded["error"])
+
+	const longSecret = `ab"cd`
+	longEncoded, err := json.Marshal(map[string]string{"error": longSecret})
+	require.NoError(t, err)
+	assert.Equal(t, `{"error":"`+redact.Placeholder+`"}`, redact.New([]string{longSecret}).Scrub(string(longEncoded)))
+
+	const htmlSecret = `q<`
+	htmlEncoded, err := json.Marshal(map[string]string{"error": "failed " + htmlSecret})
+	require.NoError(t, err)
+	require.Contains(t, string(htmlEncoded), `q\u003c`)
+	assert.Equal(t, `{"error":"failed `+redact.Placeholder+`"}`, redact.NewStrict([]string{htmlSecret}).ScrubStrict(string(htmlEncoded)))
+}
+
 func TestScrubOverlappingKeepsNoSuffix(t *testing.T) {
 	t.Parallel()
 

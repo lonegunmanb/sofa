@@ -410,13 +410,22 @@ func (a *RunActor) adoptNibTerminalReceipt(ctx context.Context, bridge *NibTaskB
 		RunID: a.ID(), NodeAddr: check.canonAddr, TaskID: check.taskID,
 		Generation: check.generation, Status: receipt.Status,
 		OutcomeDigest: receipt.OutcomeDigest, ArtifactRefs: slices.Clone(receipt.ArtifactRefs),
-		FinishedAt: receipt.FinishedAt, FailureReport: resp.Reason,
+		FinishedAt: receipt.FinishedAt, FailureReport: nibTerminalFailureReport(receipt, resp.Reason),
 		PinRequired: len(receipt.ArtifactRefs) > 0,
 	}
 	if err := a.nibTerminalAdopter(bridge).Adopt(ctx, adoption); err != nil {
 		return true, err
 	}
 	return true, a.markNibTerminalAcked(ctx, check.taskID, check.generation)
+}
+
+func nibTerminalFailureReport(receipt *task.TerminalReceipt, reason string) string {
+	if receipt != nil {
+		if message := strings.TrimSpace(receipt.ErrorMessage); message != "" {
+			return message
+		}
+	}
+	return strings.TrimSpace(reason)
 }
 
 func (a *RunActor) nodeSnapshot(canon string) *nodeStateRecord {

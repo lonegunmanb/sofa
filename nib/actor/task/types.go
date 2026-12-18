@@ -133,6 +133,7 @@ type CompleteTaskReq struct {
 	LeaseID       string              `json:"lease_id"`
 	Status        model.TaskStatus    `json:"status"`
 	OutcomeDigest string              `json:"outcome_digest,omitempty"`
+	ErrorMessage  string              `json:"error_message,omitempty"`
 	ArtifactRefs  []model.ArtifactRef `json:"artifact_refs,omitempty"`
 	FinishedAt    time.Time           `json:"finished_at"`
 	AckedAt       *time.Time          `json:"acked_at,omitempty"`
@@ -316,6 +317,7 @@ type TerminalReceipt struct {
 	Generation    uint64              `json:"generation"`
 	Status        model.TaskStatus    `json:"status"`
 	OutcomeDigest string              `json:"outcome_digest,omitempty"`
+	ErrorMessage  string              `json:"error_message,omitempty"`
 	ArtifactRefs  []model.ArtifactRef `json:"artifact_refs,omitempty"`
 	FinishedAt    time.Time           `json:"finished_at"`
 	AckedAt       *time.Time          `json:"acked_at,omitempty"`
