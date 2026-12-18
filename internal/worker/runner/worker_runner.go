@@ -1411,7 +1411,7 @@ func scrubDiaryInput(r *redact.Redactor, diary session.DiaryInput) session.Diary
 		}
 		out := make([]string, len(in))
 		for i, line := range in {
-			out[i] = r.Scrub(line)
+			out[i] = r.ScrubStrict(line)
 		}
 		return out
 	}

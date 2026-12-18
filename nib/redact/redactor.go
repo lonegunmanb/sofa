@@ -15,6 +15,10 @@ import (
 // Placeholder is the exact text every matched pattern is replaced with.
 const Placeholder = "[redacted]"
 
+// MaxStreamHoldbackBytes bounds how much raw input a streaming scrubber may hold to cover a
+// registered pattern split across writes. Longer patterns fail closed by holding the whole chunk.
+const MaxStreamHoldbackBytes = 1 << 20
+
 // minSecretBytes drops values that are too short to be credentials: replacing a 1-3 byte value
 // inside free-form log text destroys readability without protecting anything.
 const minSecretBytes = 4
@@ -146,7 +150,7 @@ func (r *Redactor) Merge(extraSecrets []string) *Redactor {
 		seen[pattern] = struct{}{}
 	}
 	for _, secret := range extraSecrets {
-		for _, pattern := range derivePatterns(secret) {
+		for _, pattern := range derivePatternsWithMinBytes(secret, 1) {
 			if pattern == "" || pattern == Placeholder {
 				continue
 			}
@@ -176,7 +180,13 @@ func (r *Redactor) ScrubStreamChunk(raw []byte, maxHoldback int) (string, []byte
 	if len(raw) == 0 {
 		return "", raw
 	}
-	holdback := min(r.MaxPatternLen()-1, maxHoldback)
+	if r == nil || len(r.patterns) == 0 || maxHoldback <= 0 {
+		return r.Scrub(string(raw)), raw[len(raw):]
+	}
+	if r.maxPatternLen-1 > MaxStreamHoldbackBytes {
+		return "", append([]byte(nil), raw...)
+	}
+	holdback := r.MaxPatternLen() - 1
 	if holdback <= 0 {
 		return r.Scrub(string(raw)), raw[len(raw):]
 	}
@@ -213,8 +223,8 @@ func (r *Redactor) ScrubStreamChunk(raw []byte, maxHoldback int) (string, []byte
 // ScrubStreamPrefix applies split-secret protection while emitting unrelated text immediately.
 // It returns the scrubbed prefix of raw that cannot begin a registered pattern and retains only a
 // trailing raw suffix that could still complete into one. The held suffix is bounded by
-// min(MaxPatternLen()-1, maxHoldback); patterns longer than the window fall back to
-// ScrubStreamChunk's fixed holdback.
+// MaxPatternLen()-1 up to MaxStreamHoldbackBytes; patterns above that bound fail closed by
+// holding the whole chunk.
 func (r *Redactor) ScrubStreamPrefix(raw []byte, maxHoldback int) (string, []byte) {
 	if len(raw) == 0 {
 		return "", raw
@@ -222,15 +232,16 @@ func (r *Redactor) ScrubStreamPrefix(raw []byte, maxHoldback int) (string, []byt
 	if r == nil || len(r.patterns) == 0 || maxHoldback <= 0 {
 		return r.Scrub(string(raw)), raw[len(raw):]
 	}
-	if r.maxPatternLen-1 > maxHoldback {
-		return r.ScrubStreamChunk(raw, maxHoldback)
+	if r.maxPatternLen-1 > MaxStreamHoldbackBytes {
+		return "", append([]byte(nil), raw...)
 	}
 	cut := r.streamPrefixCut(string(raw), false)
 	return r.scrubStreamPrefix(raw, cut, r.Scrub)
 }
 
 // ScrubStrictStreamPrefix applies strict redaction across chunk boundaries while preserving
-// existing Placeholder tokens and short accepted secrets split between writes.
+// existing Placeholder tokens and short accepted secrets split between writes. The held suffix
+// covers full pattern length up to MaxStreamHoldbackBytes; longer patterns fail closed.
 func (r *Redactor) ScrubStrictStreamPrefix(raw []byte, maxHoldback int) (string, []byte) {
 	if len(raw) == 0 {
 		return "", raw
@@ -242,12 +253,8 @@ func (r *Redactor) ScrubStrictStreamPrefix(raw []byte, maxHoldback int) (string,
 	if len(Placeholder) > maxLen {
 		maxLen = len(Placeholder)
 	}
-	if maxLen-1 > maxHoldback {
-		cut := utf8SafeCutBefore(raw, len(raw)-maxHoldback)
-		if cut <= 0 {
-			return "", append([]byte(nil), raw...)
-		}
-		return r.ScrubStrict(string(raw[:cut])), append([]byte(nil), raw[cut:]...)
+	if maxLen-1 > MaxStreamHoldbackBytes {
+		return "", append([]byte(nil), raw...)
 	}
 	cut := r.streamPrefixCut(string(raw), true)
 	return r.scrubStreamPrefix(raw, cut, r.ScrubStrict)
@@ -423,12 +430,6 @@ func (r *Redactor) ScrubStrict(s string) string {
 		}
 	}
 	return strings.Join(parts, Placeholder)
-}
-
-// derivePatterns returns the raw secret plus every encoding shape the rest of the repository is
-// known to emit for it.
-func derivePatterns(secret string) []string {
-	return derivePatternsWithMinBytes(secret, minSecretBytes)
 }
 
 func derivePatternsWithMinBytes(secret string, minBytes int) []string {
