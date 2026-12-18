@@ -140,7 +140,7 @@ locals {
        - Before `sofa_complete_work`, verify ONLY `go test -race -count=1 ./<changed_pkg>` + `golangci-lint run ./<changed_pkg>/...` (and `go run ./cmd/nibboundary ./nib/...` if `nib/` was touched). Do NOT repeatedly run full-repo `scripts/check-go-quality.go` inside the worker — the QC Gatekeeper runs it automatically on submission.
     5. **2-Minute Pre-Submit Self-Diff Audit & Mandatory `summary.md` Slots**:
        - Before calling `sofa_complete_work`, inspect `git diff --stat` and verify: (a) every row in `Old-Path Parity Table` is wired; (b) `rg` finds zero leftover direct calls to replaced legacy components in modified files; (c) all caches/keys are scoped by `(namespace, epoch/generation)`.
-       - `summary.md` (written to `${artifact("summary").path}`) MUST contain:
+       - `summary.md` (written to `/.sofa/artifacts/summary.md`) MUST contain:
          - `## Production Wiring`: each new/modified type or function with its exact production caller `file:line`;
          - `## Rerun & Compat Tests`: exact `TestXxx` names and pass results covering isolation, rerun/idempotency, and backward compatibility.
     6. **Checkpoints**: Only call `sofa_checkpoint` after meaningful milestones or when prompted by the checkpoint gate (~every 30m). Never run `git commit` or `git push`.
