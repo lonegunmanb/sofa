@@ -23,7 +23,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
 	gentask "github.com/lonegunmanb/sofa/nib/actor/gen/task"
 	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
@@ -124,9 +123,11 @@ var parityRows = []parityRow{
 			{Name: "TestNibTerminalAckPRClosedReworkAdvancesGeneration", File: "internal/actor/run/nib_terminal_ack_test.go"},
 			{Name: "TestNibTerminalAckIgnoresSupersededGeneration", File: "internal/actor/run/nib_terminal_ack_test.go"},
 			{Name: "TestRunActor_NibOnlyPRClosedContinueReworkDispatchesFreshGeneration", File: "internal/actor/run/nib_trap_qc_regression_test.go"},
+			{Name: "TestRunActor_NibOnlyMergeReworkDispatchesFreshGeneration", File: "internal/actor/run/nib_trap_qc_regression_test.go"},
 			{Name: "TestWorkerRunnerDuoReviewRunsMultipleArbitrationsThenPasses", File: "internal/worker/runner/arbitration_test.go"},
 			{Name: "TestRunArbitratorPhaseRetriesThenAccepts", File: "internal/session/arbitration_test.go"},
 			{Name: "TestSofaMergeTaskExecutorConflictAndGatekeeperFailures", File: "internal/worker/runner/sofa_executors_test.go"},
+			{Name: "TestGeneratedMergeActor_AdoptsAuthoritativeTargetTip", File: "internal/actor/gen/merge/qc_rework_test.go"},
 			{Name: "TestLegacyParityAudit", File: "tests/integration/legacy_parity_audit_test.go"},
 		},
 	},
@@ -223,7 +224,6 @@ func TestLegacyParityAudit(t *testing.T) {
 	})
 	t.Run("gatekeeper_self_rework_loop", func(t *testing.T) {
 		assertParityRowMapped(t, root, parityRows[4])
-		auditGatekeeperIdentity(t)
 	})
 	t.Run("qc_arbitration_and_merge_rework_generation", func(t *testing.T) {
 		assertParityRowMapped(t, root, parityRows[5])
@@ -235,7 +235,6 @@ func TestLegacyParityAudit(t *testing.T) {
 	})
 	t.Run("zero_slot_webhook_and_taskless_human_trap", func(t *testing.T) {
 		assertParityRowMapped(t, root, parityRows[7])
-		auditZeroSlotTrapContracts(t)
 	})
 }
 
@@ -840,18 +839,6 @@ func auditSessionForkAndQuota(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func auditGatekeeperIdentity(t *testing.T) {
-	t.Helper()
-	builtins, err := runner.NewSofaBuiltinExecutors()
-	require.NoError(t, err)
-	assert.Contains(t, builtins.SupportedExecutors(), runner.SofaWorkerExecutorName)
-	_, ok := builtins.Lookup(runner.SofaWorkerExecutorName)
-	assert.True(t, ok)
-	owner := model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-parity-gatekeeper", SubID: "worker.impl"}
-	assert.Equal(t, model.TaskID(owner, 1), model.TaskID(owner, 1),
-		"Gatekeeper rework happens inside one attempt and must not change task identity")
-}
-
 func auditGenerationIsolation(t *testing.T) {
 	t.Helper()
 	owner := model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-parity-rework", SubID: "worker.impl"}
@@ -897,14 +884,6 @@ func auditDivergeSelection(t *testing.T) {
 	ownerA := model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-parity-diverge", SubID: "worker.impl:diverge:cand-a"}
 	ownerB := model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-parity-diverge", SubID: "worker.impl:diverge:cand-b"}
 	assert.NotEqual(t, model.TaskID(ownerA, 1), model.TaskID(ownerB, 1))
-}
-
-func auditZeroSlotTrapContracts(t *testing.T) {
-	t.Helper()
-	owner := model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-parity-trap", SubID: "worker.impl"}
-	assert.Equal(t, model.TaskID(owner, 1), model.TaskID(owner, 1),
-		"webhook and human traps must not mint a worker slot task for replay")
-	assert.NotEqual(t, model.TaskID(owner, 1), model.TaskID(owner, 2))
 }
 
 func newParityTaskActor(

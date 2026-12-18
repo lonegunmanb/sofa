@@ -604,6 +604,15 @@ func (a *RunActor) applyNibReworkAdvance(ctx context.Context, advance mergeRewor
 			return false
 		}
 	} else {
+		if advance.mergeCanonAddr != "" && !applyMergeSourceEpochAdvancedLocked(
+			&cur,
+			advance.mergeCanonAddr,
+			advance.sourceCanon,
+			advance.targetEpoch,
+			advance.targetEpoch,
+		) {
+			return false
+		}
 		rec := cur.Nodes[advance.sourceCanon]
 		if rec == nil {
 			return false
