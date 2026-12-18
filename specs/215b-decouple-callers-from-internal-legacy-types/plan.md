@@ -37,3 +37,13 @@
 | `internal/legacy/node/sofahooks` (`New`, `BuildWorkerConfigSummary`) | `internal/actor/run/sofahooks` (already exists; move the missing `BuildWorkerConfigSummary` implementation there and switch all callers) |
 | `internal/legacy` imports in `internal/legacy/**` and transitional `*/alias_nib.go` | Exempt in 215b (except duplicate declarations must be removed); all transitional aliases deleted in Slice 215c |
 
+## Relocation Notes
+
+- `internal/actor/run` already defines `AfterStepRecord` (run-side authoritative wire value) and
+  `RegisterManagedBranchReq` (git branch kind); legacy node mirror/RPC shapes that collide keep
+  distinct names (`NodeAfterStepRecord`, `NodeRegisterManagedBranchReq`) while legacy/node aliases
+  preserve legacy callers until 215c.
+- `internal/legacy/node` and `internal/legacy/worker/daemon` become thin alias/forwarder packages
+  over the destination packages in this slice; their actor/daemon implementation bodies remain
+  untouched for deletion in 215c.
+
