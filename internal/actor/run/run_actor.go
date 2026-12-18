@@ -216,10 +216,14 @@ type nodeStateRecord struct {
 	WorkBranch  string `json:"work_branch,omitempty"`
 	// CandidateBranch is the epoch-scoped ref a worker pushed. WorkBranch stays the shared
 	// `sofa/work/<run>/<node>` downstream consumers clone once promotion publishes it.
-	CandidateBranch string                       `json:"candidate_branch,omitempty"`
-	CommitSHA       string                       `json:"commit_sha,omitempty"`
-	Result          *string                      `json:"result,omitempty"`
-	Artifacts       []artifact.PublishedArtifact `json:"artifacts,omitempty"`
+	CandidateBranch string `json:"candidate_branch,omitempty"`
+	// WorkPromotionPending is true after a nib worker/merge reports success but before the
+	// attempt-scoped candidate has been resolved and promoted to the shared sofa/work ref.
+	// The node stays non-SUCCEEDED until workPromotionPublished confirms the shared tip.
+	WorkPromotionPending bool                         `json:"work_promotion_pending,omitempty"`
+	CommitSHA            string                       `json:"commit_sha,omitempty"`
+	Result               *string                      `json:"result,omitempty"`
+	Artifacts            []artifact.PublishedArtifact `json:"artifacts,omitempty"`
 	// ExternalMergedBranch/ExternalMergedSHA record a CONFIRMED external merge (a `github_pr`
 	// trap that reported the pull request merged upstream). They are tracked separately from a
 	// generic after-step (branch, sha) update because only a confirmed merge makes the published
@@ -2807,8 +2811,16 @@ type reconcilePassState struct {
 func (a *RunActor) publishReconcilePromotions(ctx context.Context, p *reconcilePassState) (*ReconcileResp, error) {
 	// The shared work ref is the promotion barrier: publish (or reconcile) it before any
 	// after-chain trap/action or downstream consumer can observe the epoch's commit.
+	if aErr := a.publishWorkCandidateResolves(ctx, p.plan.workCandidateResolves); aErr != nil {
+		return a.handleSyncWorkPromotionFailure(ctx, p.st, aErr, p.totals)
+	}
 	if aErr := a.publishWorkPromotions(ctx, p.plan.promotions, p.plan.promotionReconciles); aErr != nil {
-		return a.failReconcileRun(ctx, p.st, aErr, p.totals), nil
+		return a.handleSyncWorkPromotionFailure(ctx, p.st, aErr, p.totals)
+	}
+	if len(p.plan.workCandidateResolves) > 0 {
+		a.mu.Lock()
+		a.reconcileWake = true
+		a.mu.Unlock()
 	}
 	if (len(p.plan.promotions) > 0 || len(p.plan.promotionReconciles) > 0) && a.publicationEnabled() {
 		a.advancePendingPublications(ctx)
@@ -2817,6 +2829,41 @@ func (a *RunActor) publishReconcilePromotions(ctx context.Context, p *reconcileP
 		a.mu.Unlock()
 	}
 	return nil, nil
+}
+
+// handleSyncWorkPromotionFailure keeps transient candidate-resolution and promotion failures
+// retryable: the node's promotion intent and the run's RUNNING status stay untouched, no gated
+// consumer dispatches in this pass, and a later reconcile retries the Git step.
+func (a *RunActor) handleSyncWorkPromotionFailure(
+	ctx context.Context,
+	st persistedRunState,
+	cause error,
+	totals reconcileTotals,
+) (*ReconcileResp, error) {
+	var retryErr *workPromotionRetryError
+	if !errors.As(cause, &retryErr) {
+		return nil, cause
+	}
+	a.mu.Lock()
+	latest := st
+	if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok {
+		latest = cur
+	}
+	a.mu.Unlock()
+	slog.Warn("run: work promotion retry scheduled",
+		"run_id", latest.RunID,
+		"error", retryErr.Error())
+	if a.isAsyncMode() {
+		a.wakeReconcileAsync(ctx, "work_promotion_retry")
+	} else {
+		a.scheduleReconcileReminder(ctx)
+	}
+	return &ReconcileResp{
+		RunID:           latest.RunID,
+		Status:          latest.Status,
+		DispatchedNodes: totals.dispatched,
+		EnqueuedMerges:  totals.enqueued,
+	}, nil
 }
 
 // failReconcileRun latches a run that failed outside a planning pass.
@@ -3082,6 +3129,7 @@ func invalidateNibTaskIdentityLocked(rec *nodeStateRecord, generation uint64) {
 	rec.SubmitUnconfirmed = false
 	rec.ResumeInFlight = false
 	rec.NibPaused = false
+	rec.WorkPromotionPending = false
 	if rec.Status == node.StatusQueuedSlot {
 		rec.Status = node.StatusPending
 	}
@@ -3566,6 +3614,8 @@ type reconcilePlanResult struct {
 	// promotions are the synchronous shared-work-ref publications of this pass, executed after the
 	// actor lock is released and before any gated consumer may dispatch.
 	promotions []workPromotionAction
+	// workCandidateResolves are synchronous candidate-branch lookups that feed the promotion gate.
+	workCandidateResolves []workCandidateResolveAction
 	// promotionReconciles are the synchronous lost-callback `ls-remote` checks of this pass.
 	promotionReconciles []workPromotionReconcileAction
 	// pausingTick carries the PAUSING resend / grace-expiry intents of this pass. They are executed
@@ -3670,6 +3720,9 @@ func (a *RunActor) planReconcileActionsLocked(
 	}
 	a.reconcileDivergeGroupsLocked(st, &res)
 	if err := a.planWorkPromotionsLocked(st, &res); err != nil {
+		return res, err
+	}
+	if err := a.finalizeWorkPromotionPendingLocked(st, loaded, &res); err != nil {
 		return res, err
 	}
 	a.planNibTerminalChecksLocked(st, &res)
@@ -4872,12 +4925,23 @@ func finalizeMergeCandidateState(rec *nodeStateRecord, candidates []mergeCandida
 				break
 			}
 		}
-		if allMerged && !hasIncompleteAfterChain(rec) {
-			rec.Status = node.StatusSucceeded
+		if allMerged && !hasIncompleteAfterChain(rec) && rec.Status != node.StatusSucceeded {
 			if rec.CommitSHA == "" {
 				rec.CommitSHA = rec.LatestTargetSHA
 			}
-			res.mutated = true
+			if mergeNeedsWorkPromotion(rec) {
+				if !rec.WorkPromotionPending {
+					rec.WorkPromotionPending = true
+					res.mutated = true
+				}
+				if rec.Status != node.StatusRunning {
+					rec.Status = node.StatusRunning
+					res.mutated = true
+				}
+			} else {
+				rec.Status = node.StatusSucceeded
+				res.mutated = true
+			}
 		}
 	}
 	if mergeRecoveryNeeded(rec) {
@@ -5156,14 +5220,37 @@ func finalizeMergedTracksLocked(st *persistedRunState) bool {
 				// and streaming merges cannot read it early.
 				continue
 			}
-			rec.Status = node.StatusSucceeded
 			if rec.CommitSHA == "" {
 				rec.CommitSHA = rec.LatestTargetSHA
 			}
+			if mergeNeedsWorkPromotion(rec) {
+				if !rec.WorkPromotionPending {
+					rec.WorkPromotionPending = true
+					mutated = true
+				}
+				if rec.Status != node.StatusRunning {
+					rec.Status = node.StatusRunning
+					mutated = true
+				}
+				continue
+			}
+			rec.Status = node.StatusSucceeded
 			mutated = true
 		}
 	}
 	return mutated
+}
+
+// mergeNeedsWorkPromotion reports whether a completed merge record's authoritative commit still
+// lives on an attempt-scoped child ref and must be promoted to the shared sofa/work ref.
+func mergeNeedsWorkPromotion(rec *nodeStateRecord) bool {
+	if rec == nil || rec.Kind != "merge" {
+		return false
+	}
+	candidate := canonicalBranchName(rec.CandidateBranch)
+	shared := canonicalBranchName(rec.WorkBranch)
+	return candidate != "" && shared != "" && candidate != shared &&
+		strings.HasPrefix(shared, "sofa/work/")
 }
 
 func collectMergeReworkAdvanceLocked(st *persistedRunState) []mergeReworkAdvanceAction {
@@ -6004,6 +6091,7 @@ func prepareNibWorkerIdentity(rec *nodeStateRecord, taskID string, generation ui
 	rec.PendingDecisionID = ""
 	rec.DecisionAnswered = false
 	rec.NibPaused = false
+	rec.WorkPromotionPending = false
 }
 
 // prepareNibWorkerResume reserves the next ControlVersion for a parked nib task before the
@@ -7157,7 +7245,15 @@ func applyMergeCompletedNotice(st *persistedRunState, mRec *nodeStateRecord, not
 	duplicate := protocol.LookupMergeTransition(view.track.State, protocol.MergeEvTicketCompleted, true).Verdict == protocol.AckDuplicateNoOp
 	if view.rawBranch != "" {
 		mRec.TargetBranch = view.rawBranch
-		mRec.WorkBranch = view.rawBranch
+		shared := gitx.WorkBranchName(runBranchNamespaces, st.RunID, mRec.CanonicalAddress)
+		if mergeBranchNeedsPromotionToShared(view.rawBranch, shared, st.RunID, mRec.CanonicalAddress) {
+			mRec.CandidateBranch = view.rawBranch
+			mRec.WorkBranch = shared
+		} else {
+			mRec.CandidateBranch = ""
+			mRec.WorkBranch = view.rawBranch
+			mRec.WorkPromotionPending = false
+		}
 	}
 	// Both notification SHAs were blank: pass no tip so applyMergeCompletedLocked keeps
 	// the tip already persisted on the merge record instead of writing blank bytes.
@@ -7172,6 +7268,53 @@ func applyMergeCompletedNotice(st *persistedRunState, mRec *nodeStateRecord, not
 		view.sameEpoch,
 	)
 	return duplicate, true
+}
+
+// isScopedWorkDescendant reports whether rawBranch is an attempt-scoped child of the shared
+// managed work ref, e.g. sofa/work/<run>/<node>/g2-a1.
+func isScopedWorkDescendant(rawBranch, shared string) bool {
+	raw := canonicalBranchName(rawBranch)
+	shared = canonicalBranchName(shared)
+	return shared != "" && strings.HasPrefix(raw, shared+"/")
+}
+
+// mergeBranchNeedsPromotionToShared reports whether a merge task's attempt-scoped target
+// branch must be promoted to the shared sofa/work/<run>/<merge> ref. Attempt-scoped merge
+// targets live in the candidate namespace to avoid colliding with the shared ref.
+func mergeBranchNeedsPromotionToShared(rawBranch, shared, runID, nodeAddr string) bool {
+	raw := canonicalBranchName(rawBranch)
+	if isScopedWorkDescendant(raw, shared) {
+		return true
+	}
+	candidateRoot := strings.TrimSuffix(
+		canonicalBranchName(gitx.CandidateBranchName(runBranchNamespaces, runID, nodeAddr, 0)),
+		"/e0",
+	)
+	if !strings.HasPrefix(raw, candidateRoot+"/") {
+		return false
+	}
+	segment, _, _ := strings.Cut(strings.TrimPrefix(raw, candidateRoot+"/"), "/")
+	return isAttemptScopeBranchSegment(segment)
+}
+
+func isAttemptScopeBranchSegment(segment string) bool {
+	if !strings.HasPrefix(segment, "g") {
+		return false
+	}
+	generation, attempt, ok := strings.Cut(strings.TrimPrefix(segment, "g"), "-a")
+	if !ok || generation == "" || attempt == "" {
+		return false
+	}
+	return allASCIIDigits(generation) && allASCIIDigits(attempt)
+}
+
+func allASCIIDigits(value string) bool {
+	for index := 0; index < len(value); index++ {
+		if value[index] < '0' || value[index] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func applyMergeReworkNotice(
@@ -7235,11 +7378,19 @@ func applyMergeReworkNotice(
 	} else if trimmed := strings.TrimSpace(view.rawLatest); trimmed != "" {
 		mRec.LatestTargetSHA = trimmed
 	}
+	if !duplicate {
+		mRec.WorkPromotionPending = false
+		mRec.CandidateBranch = ""
+	}
 	return advanceAction, !exhausted && !st.ManualPaused, duplicate, nil
 }
 
 func applyMergeFailedNotice(st *persistedRunState, mRec *nodeStateRecord, notice *mergeapi.MergeCandidateNotification, view mergeNoticeView) bool {
 	duplicate := protocol.LookupMergeTransition(view.track.State, protocol.MergeEvTicketFailed, view.sameEpoch).Verdict == protocol.AckDuplicateNoOp
+	if !duplicate {
+		mRec.WorkPromotionPending = false
+		mRec.CandidateBranch = ""
+	}
 	if view.rawBranch != "" {
 		mRec.TargetBranch = view.rawBranch
 		mRec.WorkBranch = view.rawBranch
@@ -11189,6 +11340,8 @@ func resetMergeRecordForCascade(rec *nodeStateRecord) {
 	rec.AfterChainArmed = false
 	clearBasePair(rec)
 	rec.CommitSHA = ""
+	rec.CandidateBranch = ""
+	rec.WorkPromotionPending = false
 	rec.LatestTargetSHA = ""
 	rec.ExpectedSources = nil
 	rec.SourcesKnown = false
@@ -11239,6 +11392,8 @@ func resetSerializedParentForCascade(st *persistedRunState, rec *nodeStateRecord
 	rec.AfterChainArmed = false
 	rec.RepoURL = ""
 	rec.WorkBranch = ""
+	rec.CandidateBranch = ""
+	rec.WorkPromotionPending = false
 	rec.CommitSHA = ""
 	rec.PendingGitOp = nil
 	rec.ErrorMessage = ""
@@ -11261,6 +11416,8 @@ func resetWorkerRecordForCascade(rec *nodeStateRecord, clearBase bool) {
 		clearBasePair(rec)
 	}
 	rec.CommitSHA = ""
+	rec.CandidateBranch = ""
+	rec.WorkPromotionPending = false
 	rec.Result = nil
 	rec.Artifacts = nil
 	rec.FallbackAdvancing = nil

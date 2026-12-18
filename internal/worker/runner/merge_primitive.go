@@ -83,7 +83,10 @@ func scopedMergeTargetBranch(req MergeCandidateRequest) (string, error) {
 	if req.AttemptScope == nil {
 		return targetBranch, nil
 	}
-	return req.AttemptScope.scopeBranchWrite(targetBranch)
+	// Attempt-scoped merge targets live in the candidate namespace so they can never
+	// collide with the shared sofa/work/<run>/<node> ref (Git D/F lock). RunActor
+	// promotes the final integrated commit to the shared work ref after merge success.
+	return req.AttemptScope.scopeBranchWrite(git.CandidateBranchName(req.RunID, req.MergeNodeAddr, req.Epoch))
 }
 
 func prepareMergeTarget(ctx context.Context, req MergeCandidateRequest, targetBranch string) error {

@@ -8,7 +8,9 @@ import (
 	"strings"
 	"time"
 
+	gitx "github.com/lonegunmanb/sofa/internal/git/substrate"
 	"github.com/lonegunmanb/sofa/internal/legacy/node"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibartifact "github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/model"
@@ -128,6 +130,7 @@ type nibTerminalAdoption struct {
 	NodeAddr      string
 	TaskID        string
 	Generation    uint64
+	Attempt       uint64
 	Status        model.TaskStatus
 	OutcomeDigest string
 	ArtifactRefs  []model.ArtifactRef
@@ -408,7 +411,7 @@ func (a *RunActor) adoptNibTerminalReceipt(ctx context.Context, bridge *NibTaskB
 	}
 	adoption := nibTerminalAdoption{
 		RunID: a.ID(), NodeAddr: check.canonAddr, TaskID: check.taskID,
-		Generation: check.generation, Status: receipt.Status,
+		Generation: check.generation, Attempt: resp.Attempt, Status: receipt.Status,
 		OutcomeDigest: receipt.OutcomeDigest, ArtifactRefs: slices.Clone(receipt.ArtifactRefs),
 		FinishedAt: receipt.FinishedAt, FailureReport: nibTerminalFailureReport(receipt, resp.Reason),
 		PinRequired: len(receipt.ArtifactRefs) > 0,
@@ -463,6 +466,7 @@ func applyNibTerminalAdoptionLocked(cur *persistedRunState, rec *nodeStateRecord
 	rec.TerminalOutcomeDigest = ad.OutcomeDigest
 	rec.SubmitUnconfirmed = false
 	rec.ResumeInFlight = false
+	rec.WorkPromotionPending = false
 	if len(ad.ArtifactRefs) > 0 {
 		rec.TerminalArtifactPin = nibRunTerminalPinHolder(cur.RunID, ad.NodeAddr, ad.TaskID, ad.Generation)
 		published := publishedArtifactsFromRefs(ad.ArtifactRefs)
@@ -480,7 +484,16 @@ func applyNibTerminalAdoptionLocked(cur *persistedRunState, rec *nodeStateRecord
 	}
 	switch ad.Status {
 	case model.TaskStatusSucceeded:
-		rec.Status = node.StatusSucceeded
+		if shouldGateNibWorkPromotion(rec, ad) {
+			candidate := gitx.CandidateBranchName(runBranchNamespaces, cur.RunID, rec.CanonicalAddress, rec.CurrentEpoch)
+			rec.CandidateBranch = runner.AttemptScopedBranch(candidate, ad.Generation, ad.Attempt)
+			rec.WorkBranch = gitx.WorkBranchName(runBranchNamespaces, cur.RunID, rec.CanonicalAddress)
+			rec.CommitSHA = ""
+			rec.WorkPromotionPending = true
+			rec.Status = node.StatusRunning
+		} else {
+			rec.Status = node.StatusSucceeded
+		}
 		rec.ErrorMessage = ""
 	case model.TaskStatusCanceled:
 		rec.Status = node.StatusFailed
@@ -497,6 +510,16 @@ func applyNibTerminalAdoptionLocked(cur *persistedRunState, rec *nodeStateRecord
 		cur.Status = RunStatusFailed
 		cur.ErrorMessage = fmt.Sprintf("node %s failed: %s", ad.NodeAddr, rec.ErrorMessage)
 	}
+}
+
+// shouldGateNibWorkPromotion reports whether a nib-backed worker success must wait for its
+// attempt-scoped candidate branch to be resolved and promoted onto the shared sofa/work ref.
+// Attempt 0 is reserved for legacy node fakes and diverge candidates own a separate promotion path.
+func shouldGateNibWorkPromotion(rec *nodeStateRecord, ad nibTerminalAdoption) bool {
+	if rec == nil || rec.Kind != "worker" || isDivergeCandidateRecord(rec) || ad.Attempt == 0 {
+		return false
+	}
+	return strings.TrimSpace(rec.RepoURL) != "" && strings.TrimSpace(rec.CanonicalAddress) != ""
 }
 
 // publishedArtifactsFromRefs maps terminal receipt artifact references onto sofa's
@@ -577,6 +600,7 @@ func advanceNibTaskGenerationForRework(rec *nodeStateRecord) {
 	rec.SubmitUnconfirmed = false
 	rec.ResumeInFlight = false
 	rec.NibPaused = false
+	rec.WorkPromotionPending = false
 }
 
 // bumpNibTaskGenerationIfOwned advances only records that have already entered nib.
@@ -640,6 +664,7 @@ func applyNibReworkSourceResetLocked(rec *nodeStateRecord, advance mergeReworkAd
 	rec.Result = nil
 	rec.Artifacts = nil
 	rec.CommitSHA = ""
+	rec.CandidateBranch = ""
 	rec.ErrorMessage = ""
 	advanceNibTaskGenerationForRework(rec)
 }
