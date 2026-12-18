@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -24,6 +25,10 @@ import (
 // lock. It must not fail the committed turn.
 type TerminalNotifier func(receipt tasktypes.TerminalReceipt, owner model.OwnerRef)
 
+// TaskEventNotifier observes committed task status and log events outside the
+// turn lock. It must not fail the committed turn.
+type TaskEventNotifier func(notification tasktypes.TaskEventNotification)
+
 // Options configures the generated TaskActor boundaries.
 type Options struct {
 	ClientProvider    func() daprclient.Client
@@ -33,6 +38,7 @@ type Options struct {
 	Releaser          tasktypes.ClaimReleaser
 	RelayPublisher    relay.Publisher
 	TerminalNotifier  TerminalNotifier
+	EventNotifier     TaskEventNotifier
 	HasDaprClient     bool
 	Fallback          actorrt.FallbackHandler
 	BaseContext       func() context.Context
@@ -51,10 +57,12 @@ type taskDeps struct {
 	clientProvider    func() daprclient.Client
 	releasing         atomic.Bool
 	terminalNotifier  TerminalNotifier
+	eventNotifier     TaskEventNotifier
 	mirroring         atomic.Bool
 	mirrorMu          sync.Mutex
 	lastPinnedKey     string
 	lastNotifiedKey   string
+	lastStatusKey     string
 	lastReleasedKey   string
 	pendingPin        tasktypes.ArtifactPin
 	hasPendingPin     bool
@@ -87,6 +95,7 @@ func NewTaskActor(opts Options) *TaskActor {
 		baseContext:       opts.BaseContext,
 		clientProvider:    opts.ClientProvider,
 		terminalNotifier:  opts.TerminalNotifier,
+		eventNotifier:     opts.EventNotifier,
 	}
 	logic := NewTaskLogicWithClock(clock)
 	logic.deps = deps
@@ -308,6 +317,89 @@ func (d *taskDeps) afterCommit(ctx context.Context) {
 	}
 	d.processPendingReleases(ctx)
 	d.syncTerminalSideEffects(ctx)
+	d.notifyTaskStatus(ctx)
+}
+
+func (d *taskDeps) notifyTaskStatus(ctx context.Context) {
+	if d == nil || d.eventNotifier == nil || d.actor == nil || d.actor.ID() == "" {
+		return
+	}
+	env, err := d.actor.loadEnvelopeOutsideTurn(ctx)
+	if err != nil || env.Domain.Task == nil || env.Domain.Task.Status != model.TaskStatusRunning {
+		return
+	}
+	rec := env.Domain.Task
+	key := fmt.Sprintf("%s|%d|%s", rec.TaskID, rec.Generation, rec.Status)
+	if !d.markOnce(&d.lastStatusKey, key) {
+		return
+	}
+	runID, nodeAddr, epoch := taskNotificationScope(rec)
+	d.eventNotifier(tasktypes.TaskEventNotification{
+		Type:       "task_running",
+		TaskID:     rec.TaskID,
+		Generation: rec.Generation,
+		Status:     rec.Status,
+		RunID:      runID,
+		NodeAddr:   nodeAddr,
+		Epoch:      epoch,
+	})
+}
+
+func taskNotificationScope(rec *taskdomain.TaskRecord) (string, string, uint64) {
+	if rec == nil {
+		return "", "", 0
+	}
+	var meta tasktypes.TaskLogEvent
+	if len(rec.Spec.Payload) > 0 {
+		_ = json.Unmarshal(rec.Spec.Payload, &meta)
+	}
+	runID := meta.RunID
+	if runID == "" {
+		runID = rec.Spec.Owner.ID
+	}
+	nodeAddr := meta.NodeAddr
+	if nodeAddr == "" {
+		nodeAddr = rec.Spec.Owner.SubID
+	}
+	return runID, nodeAddr, meta.Epoch
+}
+
+func (d *taskDeps) notifyTaskLogEvents(rec *taskdomain.TaskRecord, events []tasktypes.TaskLogEvent) {
+	if d == nil || d.eventNotifier == nil || rec == nil || len(events) == 0 {
+		return
+	}
+	runID, nodeAddr, epoch := taskNotificationScope(rec)
+	for i := range events {
+		event := cloneNotificationEvent(events[i])
+		if event.RunID != "" {
+			runID = event.RunID
+		}
+		if event.NodeAddr != "" {
+			nodeAddr = event.NodeAddr
+		}
+		if event.Epoch > 0 {
+			epoch = event.Epoch
+		}
+		d.eventNotifier(tasktypes.TaskEventNotification{
+			Type:       "task_log",
+			TaskID:     rec.TaskID,
+			Generation: rec.Generation,
+			Status:     rec.Status,
+			RunID:      runID,
+			NodeAddr:   nodeAddr,
+			Epoch:      epoch,
+			Event:      &event,
+		})
+	}
+}
+
+func cloneNotificationEvent(in tasktypes.TaskLogEvent) tasktypes.TaskLogEvent {
+	out := in
+	if in.Usage != nil {
+		usage := *in.Usage
+		out.Usage = &usage
+	}
+	return out
 }
 
 func (d *taskDeps) processPendingReleases(ctx context.Context) {

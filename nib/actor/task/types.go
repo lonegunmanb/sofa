@@ -31,6 +31,12 @@ const (
 
 	// MaxPendingOutboxEvents caps the durable outbox.
 	MaxPendingOutboxEvents = 1024
+	// MaxTaskLogEvents caps the retained task-event ledger count.
+	MaxTaskLogEvents = 2048
+	// MaxTaskLogEventBytes caps the total serialized bytes retained in the ledger.
+	MaxTaskLogEventBytes = 2 << 20
+	// MaxTaskLogEventLineBytes caps one serialized log record.
+	MaxTaskLogEventLineBytes = 256 << 10
 	// RetryReminderName is the durable reminder driving retry/flush turns.
 	RetryReminderName = "task-pending-retry"
 	// RetryPeriod is the reminder cadence while a durable obligation remains.
@@ -99,6 +105,92 @@ type MarkRunningResp struct {
 	Duplicate bool             `json:"duplicate,omitempty"`
 	Status    model.TaskStatus `json:"status,omitempty"`
 	Reason    string           `json:"reason,omitempty"`
+}
+
+// TaskLogUsage is the token-usage projection carried by one task log event. It
+// mirrors the wire shape of the harness runtime usage DTO without coupling the
+// actor-task package to harness runtime internals.
+type TaskLogUsage struct {
+	Model            string `json:"model,omitempty"`
+	APICallID        string `json:"api_call_id,omitempty"`
+	InputTokens      int64  `json:"input_tokens,omitempty"`
+	OutputTokens     int64  `json:"output_tokens,omitempty"`
+	ReasoningTokens  int64  `json:"reasoning_tokens,omitempty"`
+	CacheReadTokens  int64  `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int64  `json:"cache_write_tokens,omitempty"`
+}
+
+// TaskLogEvent is the exact structured log-record shape projected by the
+// control-plane node log REST/WS surfaces.
+type TaskLogEvent struct {
+	Timestamp   time.Time     `json:"timestamp"`
+	RunID       string        `json:"run_id"`
+	NodeAddr    string        `json:"node_addr"`
+	Epoch       uint64        `json:"epoch"`
+	ProcessID   string        `json:"process_id"`
+	EventID     string        `json:"event_id,omitempty"`
+	Kind        string        `json:"kind"`
+	ToolCallID  string        `json:"tool_call_id,omitempty"`
+	ToolName    string        `json:"tool_name,omitempty"`
+	Text        string        `json:"text,omitempty"`
+	Error       string        `json:"error,omitempty"`
+	Usage       *TaskLogUsage `json:"usage,omitempty"`
+	SessionRole string        `json:"session_role,omitempty"`
+	Round       int           `json:"round,omitempty"`
+	SessionID   string        `json:"session_id,omitempty"`
+	Model       string        `json:"model,omitempty"`
+}
+
+// ReportTaskEventReq appends one batch of executor log events to the active
+// attempt's fenced task ledger.
+type ReportTaskEventReq struct {
+	TaskID     string         `json:"task_id"`
+	Generation uint64         `json:"generation"`
+	Attempt    uint64         `json:"attempt"`
+	LeaseID    string         `json:"lease_id"`
+	Events     []TaskLogEvent `json:"events"`
+}
+
+// ReportTaskEventResp reports the batch append outcome.
+type ReportTaskEventResp struct {
+	Accepted   bool           `json:"accepted"`
+	Reported   int            `json:"reported,omitempty"`
+	Duplicates int            `json:"duplicates,omitempty"`
+	Dropped    int            `json:"dropped,omitempty"`
+	Reason     string         `json:"reason,omitempty"`
+	Appended   []TaskLogEvent `json:"-"`
+}
+
+// GetTaskEventsReq queries the task's bounded event ledger.
+type GetTaskEventsReq struct {
+	TaskID     string `json:"task_id"`
+	Generation uint64 `json:"generation,omitempty"`
+	Epoch      uint64 `json:"epoch,omitempty"`
+	TailLines  int    `json:"tail_lines,omitempty"`
+}
+
+// GetTaskEventsResp reports the bounded retained event window.
+type GetTaskEventsResp struct {
+	Found      bool             `json:"found"`
+	TaskID     string           `json:"task_id,omitempty"`
+	Generation uint64           `json:"generation,omitempty"`
+	Status     model.TaskStatus `json:"status,omitempty"`
+	Events     []TaskLogEvent   `json:"events"`
+	Total      int              `json:"total"`
+	Truncated  bool             `json:"truncated,omitempty"`
+}
+
+// TaskEventNotification is emitted after a task-status or task-log commit so
+// the nib server can fan live frames out to remote subscribers.
+type TaskEventNotification struct {
+	Type       string           `json:"type"`
+	TaskID     string           `json:"task_id"`
+	Generation uint64           `json:"generation,omitempty"`
+	Status     model.TaskStatus `json:"status,omitempty"`
+	RunID      string           `json:"run_id,omitempty"`
+	NodeAddr   string           `json:"node_addr,omitempty"`
+	Epoch      uint64           `json:"epoch,omitempty"`
+	Event      *TaskLogEvent    `json:"event,omitempty"`
 }
 
 // BindLeaseReq binds a ProcessRegistryActor lease to the task's next attempt

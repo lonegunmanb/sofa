@@ -36,12 +36,16 @@ type TaskRecord struct {
 
 // State is the persisted TaskActor domain document.
 type State struct {
-	Task            *TaskRecord                `json:"task,omitempty"`
-	Tombstone       *tasktypes.Tombstone       `json:"tombstone,omitempty"`
-	Terminal        *tasktypes.TerminalReceipt `json:"terminal,omitempty"`
-	PendingReleases []tasktypes.PendingRelease `json:"pending_releases,omitempty"`
-	PendingEvents   []tasktypes.PendingEvent   `json:"pending_events,omitempty"`
-	NextEventSeq    uint64                     `json:"next_event_seq,omitempty"`
+	Task               *TaskRecord                `json:"task,omitempty"`
+	Tombstone          *tasktypes.Tombstone       `json:"tombstone,omitempty"`
+	Terminal           *tasktypes.TerminalReceipt `json:"terminal,omitempty"`
+	PendingReleases    []tasktypes.PendingRelease `json:"pending_releases,omitempty"`
+	PendingEvents      []tasktypes.PendingEvent   `json:"pending_events,omitempty"`
+	NextEventSeq       uint64                     `json:"next_event_seq,omitempty"`
+	LogEvents          []tasktypes.TaskLogEvent   `json:"log_events,omitempty"`
+	LogEventBytes      int                        `json:"log_event_bytes,omitempty"`
+	LogEventsTruncated bool                       `json:"log_events_truncated,omitempty"`
+	NextLogSeq         uint64                     `json:"next_log_seq,omitempty"`
 }
 
 // NewState returns an empty domain document.
@@ -78,6 +82,7 @@ func (s State) Clone() State {
 	}
 	out.PendingReleases = append([]tasktypes.PendingRelease(nil), s.PendingReleases...)
 	out.PendingEvents = cloneEvents(s.PendingEvents)
+	out.LogEvents = cloneTaskLogEvents(s.LogEvents)
 	return out
 }
 
@@ -107,6 +112,26 @@ func cloneEvents(in []tasktypes.PendingEvent) []tasktypes.PendingEvent {
 	for i := range in {
 		out[i] = in[i]
 		out[i].Payload = cloneRaw(in[i].Payload)
+	}
+	return out
+}
+
+func cloneTaskLogEvents(in []tasktypes.TaskLogEvent) []tasktypes.TaskLogEvent {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]tasktypes.TaskLogEvent, len(in))
+	for i := range in {
+		out[i] = cloneTaskLogEvent(in[i])
+	}
+	return out
+}
+
+func cloneTaskLogEvent(in tasktypes.TaskLogEvent) tasktypes.TaskLogEvent {
+	out := in
+	if in.Usage != nil {
+		usage := *in.Usage
+		out.Usage = &usage
 	}
 	return out
 }
