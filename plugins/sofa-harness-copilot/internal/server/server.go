@@ -17,6 +17,7 @@ import (
 
 	sdk "github.com/github/copilot-sdk/go"
 	"github.com/google/uuid"
+	"github.com/lonegunmanb/sofa-harness-copilot/internal/thinkingproxy"
 	"github.com/lonegunmanb/sofa/pkg/harnessplugin"
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 )
@@ -79,6 +80,11 @@ func WithStopTimeout(d time.Duration) Option {
 	}
 }
 
+// WithEndpointShim overrides the BYOK provider endpoint shim.
+func WithEndpointShim(shim thinkingproxy.ProviderEndpointShim) Option {
+	return func(s *Server) { s.endpointShim = shim }
+}
+
 // Server implements the 7-RPC AgentHarness gRPC service backed by copilot-sdk/go.
 type Server struct {
 	harnessv1.UnimplementedAgentHarnessServer
@@ -88,6 +94,7 @@ type Server struct {
 	execPath      func() (string, error)
 	lookPath      func(string) (string, error)
 	stopTimeout   time.Duration
+	endpointShim  thinkingproxy.ProviderEndpointShim
 
 	mu       sync.RWMutex
 	sessions map[string]*managedSession
@@ -101,6 +108,7 @@ func New(opts ...Option) *Server {
 		execPath:      os.Executable,
 		lookPath:      exec.LookPath,
 		stopTimeout:   defaultSDKStopTimeout,
+		endpointShim:  thinkingproxy.NewShim(),
 		sessions:      make(map[string]*managedSession),
 	}
 	for _, opt := range opts {
@@ -126,6 +134,7 @@ type managedSession struct {
 	resumeCfg     *sdk.ResumeSessionConfig
 	hostToolNames map[string]struct{}
 	telemetry     *copilotTelemetry
+	endpoint      *thinkingproxy.WrappedEndpoint
 
 	turnMu   sync.Mutex
 	activeMu sync.RWMutex
@@ -645,8 +654,10 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 	if profile == "" {
 		profile = req.GetModel()
 	}
+	ctx = thinkingproxy.WithSession(ctx, thinkingproxy.SessionContextOptions{SessionID: req.GetSessionId(), ResumeSessionID: req.GetResumeSessionId(), SessionStoreDirectory: req.GetSessionStoreDirectory(), HarnessEnv: req.GetHarnessEnv()})
+	defer thinkingproxy.CleanupUnlessTaken(ctx)
 
-	providerCfg, errDetail := buildProviderConfig(req.GetProvider(), profile, req.GetModel())
+	providerCfg, errDetail := s.buildProviderConfig(ctx, req.GetProvider(), profile, req.GetModel())
 	if errDetail != nil {
 		return &harnessv1.OpenSessionResponse{Error: errDetail}, nil
 	}
@@ -785,6 +796,7 @@ func (s *Server) startCopilotSession(ctx context.Context, req *harnessv1.OpenSes
 			return &harnessv1.OpenSessionResponse{Error: classifyError(resumeErr)}, nil
 		}
 		managed.replaceSDK(sess)
+		managed.endpoint = thinkingproxy.TakeEndpoint(ctx)
 		s.storeSession(managed)
 		return &harnessv1.OpenSessionResponse{
 			SessionId: req.GetResumeSessionId(),
@@ -798,6 +810,7 @@ func (s *Server) startCopilotSession(ctx context.Context, req *harnessv1.OpenSes
 		return &harnessv1.OpenSessionResponse{Error: classifyError(createErr)}, nil
 	}
 	managed.replaceSDK(sess)
+	managed.endpoint = thinkingproxy.TakeEndpoint(ctx)
 	s.storeSession(managed)
 	return &harnessv1.OpenSessionResponse{
 		SessionId: managed.id,
@@ -827,7 +840,7 @@ func (s *Server) prepareCopilotClient(ctx context.Context, req *harnessv1.OpenSe
 		}
 	}
 
-	childEnv := buildChildEnv(os.Environ(), harnessEnv)
+	childEnv := thinkingproxy.ProtectChildEnv(ctx, buildChildEnv(os.Environ(), harnessEnv))
 	client, err := s.clientFactory(cliPath, childEnv)
 	if err != nil {
 		return "", nil, nil, classifyError(err)
@@ -1217,6 +1230,7 @@ func cleanupManagedSession(managed *managedSession, timeout time.Duration) error
 	if turn := managed.currentTurn(); turn != nil {
 		turn.cancel()
 	}
+	_ = managed.endpoint.Close()
 	managed.detachSDKListener()
 	if timeout <= 0 {
 		timeout = defaultSDKStopTimeout
@@ -1380,7 +1394,7 @@ func buildChildEnv(baseEnv []string, harnessEnv map[string]string) []string {
 	return out
 }
 
-func buildProviderConfig(p *harnessv1.ProviderConfig, profile, model string) (*sdk.ProviderConfig, *harnessv1.ErrorDetail) {
+func (s *Server) buildProviderConfig(ctx context.Context, p *harnessv1.ProviderConfig, profile, model string) (*sdk.ProviderConfig, *harnessv1.ErrorDetail) {
 	if p == nil {
 		return nil, nil
 	}
@@ -1402,10 +1416,14 @@ func buildProviderConfig(p *harnessv1.ProviderConfig, profile, model string) (*s
 	if wireModel == "" {
 		wireModel = model
 	}
+	wrappedURL, err := thinkingproxy.WrapProviderURL(ctx, s.endpointShim, p.GetType(), p.GetWireApi(), p.GetTransport(), p.GetBaseUrl())
+	if err != nil {
+		return nil, &harnessv1.ErrorDetail{Category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, HttpStatusCode: 500, Message: sanitizeUTF8(err.Error())}
+	}
 
 	out := &sdk.ProviderConfig{
 		Type:        p.GetType(),
-		BaseURL:     p.GetBaseUrl(),
+		BaseURL:     wrappedURL,
 		WireAPI:     p.GetWireApi(),
 		Transport:   p.GetTransport(),
 		Headers:     maps.Clone(p.GetHeaders()),
