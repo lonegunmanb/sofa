@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -122,6 +123,140 @@ def resolve_wire_model(params: SessionOpenParams) -> str:
     return first_non_empty(provider_model, params.model, params.profile)
 
 
+_CONFIG_VALIDATION_PHRASES = (
+    "invalid value",
+    "invalid_value",
+    "must be",
+    "must_be",
+    "unknown parameter",
+    "unknown_parameter",
+    "invalid parameter",
+    "invalid_parameter",
+    "invalid field",
+    "invalid_field",
+    "unsupported parameter",
+    "unsupported_parameter",
+    "unsupported field",
+    "unsupported_field",
+    "unrecognized parameter",
+    "unrecognized_parameter",
+    "unrecognized field",
+    "unrecognized_field",
+)
+_CONFIG_VALIDATION_WORDS = ("unsupported", "unrecognized")
+_CONFIG_CONTEXT_MARKERS = (
+    "parameter",
+    "field",
+    "option",
+    "argument",
+    "setting",
+    "max_output_tokens",
+    "max output tokens",
+    "maxoutputtokens",
+)
+_MAX_OUTPUT_TOKEN_MARKERS = ("max_output_tokens", "max output tokens", "maxoutputtokens")
+_TRUNCATION_CONTEXT_MARKERS = (
+    "truncat",
+    "limit",
+    "exceed",
+    "reached",
+    "hit",
+    "cut off",
+    "overflow",
+    "too long",
+    "stopped",
+    "incomplete",
+    "finish_reason",
+    "stop_reason",
+)
+_PERMANENT_CLIENT_ERROR_MARKERS = (
+    "bad request",
+    "http 400",
+    "status 400",
+    "status: 400",
+    "status_code 400",
+    "status_code=400",
+    "status code 400",
+    "status code: 400",
+    "400 bad request",
+    "invalid_request",
+    "invalid request",
+    "invalid model",
+    "invalid_model",
+    "invalid parameter",
+    "invalid_parameter",
+    "http 422",
+    "status 422",
+    "422 unprocessable",
+    "http 404",
+    "status 404",
+    "404 not found",
+    "permission denied",
+)
+_TRANSIENT_DISCONNECT_MARKERS = (
+    "timeout",
+    "timed out",
+    "connection reset",
+    "connection refused",
+    "connection closed",
+    "stream disconnected",
+    "upstream request failed",
+    "broken pipe",
+    "bad gateway",
+    "service unavailable",
+    "temporarily unavailable",
+    "overloaded",
+    "unexpected eof",
+)
+_LABELED_HTTP_STATUS_RE = re.compile(r"\b(?:http\s+status|http|status)(?:[ _-]?code)?\s*[:=]?\s*([1-5]\d{2})\b")
+_TRUNCATION_REASON_RE = re.compile(
+    r"""(?:^|[^a-z0-9_])(?:finish_reason|stop_reason|reason)["']?\s*[:=]\s*["']?(?:max_tokens|length)(?:["']|$|[^a-z0-9_])"""
+)
+
+
+def _is_config_validation_message(lower: str) -> bool:
+    if any(marker in lower for marker in _CONFIG_VALIDATION_PHRASES):
+        return True
+    return any(word in lower for word in _CONFIG_VALIDATION_WORDS) and any(
+        marker in lower for marker in _CONFIG_CONTEXT_MARKERS
+    )
+
+
+def _labeled_http_statuses(lower: str) -> set[int]:
+    return {int(match.group(1)) for match in _LABELED_HTTP_STATUS_RE.finditer(lower)}
+
+
+def _is_permanent_http_status(status_code: int) -> bool:
+    return 400 <= status_code <= 499 and status_code not in (408, 429)
+
+
+def _has_permanent_labeled_http_status(lower: str) -> bool:
+    return any(_is_permanent_http_status(code) for code in _labeled_http_statuses(lower))
+
+
+def is_output_truncated_message(lower: str) -> bool:
+    """Detect provider output-token truncation while excluding config validation errors."""
+    if not lower or _is_config_validation_message(lower):
+        return False
+    if any(marker in lower for marker in _MAX_OUTPUT_TOKEN_MARKERS) and any(
+        marker in lower for marker in _TRUNCATION_CONTEXT_MARKERS
+    ):
+        return True
+    if "output token limit" in lower or "output tokens limit" in lower:
+        return True
+    if "finish_reason_max_tokens" in lower or "stop_reason_max_tokens" in lower:
+        return True
+    return _TRUNCATION_REASON_RE.search(lower) is not None
+
+
+def _is_permanent_client_error(lower: str) -> bool:
+    return (
+        _is_config_validation_message(lower)
+        or _has_permanent_labeled_http_status(lower)
+        or any(marker in lower for marker in _PERMANENT_CLIENT_ERROR_MARKERS)
+    )
+
+
 def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_pb2.ErrorDetail:
     """Map Python/SDK/HTTP exceptions into deterministic harness ErrorDetail."""
     try:
@@ -141,6 +276,13 @@ def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_
             if isinstance(val, int) and val > 0:
                 status_code = val
                 break
+
+        if is_output_truncated_message(lower):
+            return harness_pb2.ErrorDetail(
+                category=harness_pb2.ERROR_CATEGORY_INTERNAL,
+                http_status_code=0,
+                message=msg,
+            )
 
         if isinstance(exc, UnsupportedCapabilityError):
             return harness_pb2.ErrorDetail(
@@ -182,7 +324,9 @@ def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_
                 message=msg,
             )
 
-        if status_code == 403 or any(needle in lower for needle in ("forbidden", "permission denied")):
+        if status_code == 403 or 403 in _labeled_http_statuses(lower) or any(
+            needle in lower for needle in ("forbidden", "permission denied")
+        ):
             return harness_pb2.ErrorDetail(
                 category=harness_pb2.ERROR_CATEGORY_AUTHORIZATION,
                 http_status_code=status_code or 403,
@@ -196,7 +340,11 @@ def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_
                 message=msg,
             )
 
-        if any(needle in lower for needle in ("timeout", "timed out", "connection reset", "temporarily unavailable")):
+        if (
+            not _is_permanent_client_error(lower)
+            and not _is_permanent_http_status(status_code)
+            and any(needle in lower for needle in _TRANSIENT_DISCONNECT_MARKERS)
+        ):
             return harness_pb2.ErrorDetail(
                 category=harness_pb2.ERROR_CATEGORY_TRANSIENT,
                 http_status_code=status_code or 503,

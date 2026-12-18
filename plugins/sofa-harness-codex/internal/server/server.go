@@ -1450,8 +1450,8 @@ func (s *session) finishTurn(turnID string, completed appserver.TurnCompleted) *
 	result.FinalContent = s.finalText.String()
 	result.AssistantMessageId = s.msgID
 	s.eventsMu.Unlock()
-	if completed.Turn.Error != nil && strings.TrimSpace(completed.Turn.Error.Message) != "" {
-		result.Error = classifyMessage(completed.Turn.Error.Message, 0)
+	if detail := classifyTurnError(completed.Turn.Error); detail != nil {
+		result.Error = detail
 		return result
 	}
 	if completed.Turn.Status == "failed" {

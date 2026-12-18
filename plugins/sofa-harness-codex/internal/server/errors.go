@@ -1,8 +1,12 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -10,11 +14,9 @@ import (
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 )
 
-// errorDetail builds a classified ErrorDetail.
+// errorDetail builds a classified ErrorDetail. An explicit zero status is
+// preserved so callers can represent "no HTTP status" classifications.
 func errorDetail(cat harnessv1.ErrorCategory, status int32, format string, args ...any) *harnessv1.ErrorDetail {
-	if status == 0 {
-		status = defaultStatusForCategory(cat)
-	}
 	message := strings.ToValidUTF8(fmt.Sprintf(format, args...), "\uFFFD")
 	return &harnessv1.ErrorDetail{
 		Category:       cat,
@@ -75,6 +77,19 @@ func classifyMessage(message string, code int64) *harnessv1.ErrorDetail {
 	if isOrphanedToolOutputMessage(lower) {
 		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 400, "%s", truncate(message, 2000))
 	}
+	if isOutputTruncatedMessage(lower) {
+		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 0, "%s", truncate(message, 2000))
+	}
+	if isHTTPStatusCode(code) {
+		switch int32(code) {
+		case 401:
+			return authFailure(401, "%s", truncate(message, 2000))
+		case 403:
+			return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION, 403, "%s", truncate(message, 2000))
+		case 429:
+			return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT, 429, "%s", truncate(message, 2000))
+		}
+	}
 	status := int32(0)
 	switch {
 	case strings.Contains(lower, "401"), strings.Contains(lower, "unauthorized"), strings.Contains(lower, "invalid api key"),
@@ -92,17 +107,270 @@ func classifyMessage(message string, code int64) *harnessv1.ErrorDetail {
 	case strings.Contains(lower, "thread not found"), strings.Contains(lower, "session not found"),
 		strings.Contains(lower, "no such thread"), strings.Contains(lower, "unknown thread"):
 		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "%s", truncate(message, 2000))
-	case strings.Contains(lower, "500"), strings.Contains(lower, "502"), strings.Contains(lower, "503"),
-		strings.Contains(lower, "504"), strings.Contains(lower, "connection reset"),
-		strings.Contains(lower, "connection refused"), strings.Contains(lower, "timeout"),
-		strings.Contains(lower, "timed out"), strings.Contains(lower, "eof"), strings.Contains(lower, "unavailable"),
-		strings.Contains(lower, "overloaded"):
+	case isTransientMessage(lower) && !isPermanentClientErrorMessage(lower) && !isPermanentHTTPStatus(int32(code)):
 		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 503, "%s", truncate(message, 2000))
 	}
 	if code != 0 {
 		status = int32(code)
 	}
+	if status == 0 {
+		status = defaultStatusForCategory(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL)
+	}
 	return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, status, "%s", truncate(message, 2000))
+}
+
+var (
+	truncationReasonPattern  = regexp.MustCompile(`(?:^|[^a-z0-9_])(?:finish_reason|stop_reason|reason)["']?\s*[:=]\s*["']?(?:max_tokens|length)(?:["']|$|[^a-z0-9_])`)
+	labeledHTTPStatusPattern = regexp.MustCompile(`\b(?:http\s+status|http|status)(?:[ _-]?code)?\s*[:=]?\s*([1-5]\d{2})\b`)
+)
+
+// isOutputTruncatedMessage recognizes provider messages that report the model
+// stopped because it hit its output token budget. Parameter/config validation
+// errors that merely mention max_output_tokens stay excluded.
+func isOutputTruncatedMessage(lower string) bool {
+	if lower == "" || isConfigValidationMessage(lower) {
+		return false
+	}
+	if hasMaxOutputTokens(lower) && hasTruncationContext(lower) {
+		return true
+	}
+	if strings.Contains(lower, "output token limit") || strings.Contains(lower, "output tokens limit") {
+		return true
+	}
+	if strings.Contains(lower, "finish_reason_max_tokens") || strings.Contains(lower, "stop_reason_max_tokens") {
+		return true
+	}
+	return truncationReasonPattern.MatchString(lower)
+}
+
+func isConfigValidationMessage(lower string) bool {
+	for _, marker := range []string{
+		"invalid value",
+		"invalid_value",
+		"must be",
+		"must_be",
+		"unknown parameter",
+		"unknown_parameter",
+		"invalid parameter",
+		"invalid_parameter",
+		"invalid field",
+		"invalid_field",
+		"unsupported parameter",
+		"unsupported_parameter",
+		"unsupported field",
+		"unsupported_field",
+		"unrecognized parameter",
+		"unrecognized_parameter",
+		"unrecognized field",
+		"unrecognized_field",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	if strings.Contains(lower, "unsupported") || strings.Contains(lower, "unrecognized") {
+		for _, marker := range []string{
+			"parameter", "field", "option", "argument", "setting",
+			"max_output_tokens", "max output tokens", "maxoutputtokens",
+		} {
+			if strings.Contains(lower, marker) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isHTTPStatusCode(code int64) bool {
+	return code >= 100 && code <= 599
+}
+
+func isPermanentHTTPStatus(status int32) bool {
+	return status >= 400 && status <= 499 && status != 408 && status != 429
+}
+
+func hasPermanentLabeledHTTPStatus(lower string) bool {
+	for _, match := range labeledHTTPStatusPattern.FindAllStringSubmatch(lower, -1) {
+		status, err := strconv.Atoi(match[1])
+		if err == nil && isPermanentHTTPStatus(int32(status)) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasMaxOutputTokens(lower string) bool {
+	return strings.Contains(lower, "max_output_tokens") ||
+		strings.Contains(lower, "max output tokens") ||
+		strings.Contains(lower, "maxoutputtokens")
+}
+
+func hasTruncationContext(lower string) bool {
+	for _, marker := range []string{
+		"truncat",
+		"limit",
+		"exceed",
+		"reached",
+		"hit",
+		"cut off",
+		"overflow",
+		"too long",
+		"stopped",
+		"incomplete",
+		"finish_reason",
+		"stop_reason",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPermanentClientErrorMessage(lower string) bool {
+	if isConfigValidationMessage(lower) {
+		return true
+	}
+	if hasPermanentLabeledHTTPStatus(lower) {
+		return true
+	}
+	for _, marker := range []string{
+		"bad request",
+		"http 400",
+		"status 400",
+		"status: 400",
+		"status_code 400",
+		"status_code=400",
+		"status code 400",
+		"status code: 400",
+		"400 bad request",
+		"invalid_request",
+		"invalid request",
+		"invalid model",
+		"invalid_model",
+		"invalid parameter",
+		"invalid_parameter",
+		"http 422",
+		"status 422",
+		"422 unprocessable",
+		"http 404",
+		"status 404",
+		"404 not found",
+		"permission denied",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTransientMessage(lower string) bool {
+	for _, marker := range []string{
+		"500",
+		"502",
+		"503",
+		"504",
+		"connection reset",
+		"connection refused",
+		"connection closed",
+		"stream disconnected",
+		"upstream request failed",
+		"broken pipe",
+		"bad gateway",
+		"timeout",
+		"timed out",
+		"eof",
+		"unavailable",
+		"service unavailable",
+		"overloaded",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// classifyTurnError classifies the structured error carried by turn/completed.
+// Nonempty primary messages stay authoritative unless dedicated truncation
+// evidence is present; echoed request data and IDs never alter classification.
+func classifyTurnError(turnErr *appserver.TurnError) *harnessv1.ErrorDetail {
+	if turnErr == nil {
+		return nil
+	}
+	primary := strings.TrimSpace(turnErr.Message)
+	evidence := structuredTruncationEvidence(turnErr)
+	configText := strings.ToLower(primary + " " + turnErr.AdditionalDetail + " " + evidence)
+	if evidence != "" && !isConfigValidationMessage(configText) {
+		message := evidence
+		if primary != "" {
+			message = primary + " " + evidence
+		}
+		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 0, "%s", truncate(message, 2000))
+	}
+	if primary != "" {
+		return classifyMessage(primary, 0)
+	}
+	if detail := strings.TrimSpace(turnErr.AdditionalDetail); detail != "" {
+		return classifyMessage(detail, 0)
+	}
+	return nil
+}
+
+func structuredTruncationEvidence(turnErr *appserver.TurnError) string {
+	evidence := make([]string, 0, 2)
+	if detail := strings.TrimSpace(turnErr.AdditionalDetail); isTruncationDetail(detail) {
+		evidence = append(evidence, detail)
+	}
+	if marker := structuredTruncationMarker(turnErr.CodexErrorInfo); marker != "" {
+		evidence = append(evidence, marker)
+	}
+	return strings.Join(evidence, " ")
+}
+
+func isTruncationDetail(detail string) bool {
+	lower := strings.ToLower(strings.TrimSpace(detail))
+	if lower == "" || isConfigValidationMessage(lower) {
+		return false
+	}
+	if isOutputTruncatedMessage(lower) {
+		return true
+	}
+	switch lower {
+	case "max_output_tokens", "max output tokens", "maxoutputtokens":
+		return true
+	default:
+		return false
+	}
+}
+
+func structuredTruncationMarker(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || trimmed == "{}" {
+		return ""
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &object); err != nil {
+		return ""
+	}
+	keys := make([]string, 0, 1)
+	for key := range object {
+		normalized := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(key), "_", ""))
+		if normalized == "maxoutputtokens" {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	sort.Strings(keys)
+	key := keys[0]
+	var value string
+	if err := json.Unmarshal(object[key], &value); err == nil && strings.TrimSpace(value) != "" {
+		return key + ": " + strings.TrimSpace(value)
+	}
+	return key
 }
 
 // isOrphanedToolOutputMessage recognizes the Responses API rejecting a thread
