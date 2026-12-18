@@ -2,6 +2,8 @@ package server
 
 import (
 	"errors"
+	"regexp"
+	"strconv"
 	"strings"
 
 	sdk "github.com/github/copilot-sdk/go"
@@ -143,7 +145,7 @@ func categoryFromStatusAndMessage(statusCode int32, lowerMsg string) harnessv1.E
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION
 	case statusCode == 403:
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION
-	case statusCode == 408 || statusCode >= 500:
+	case (statusCode == 408 || statusCode >= 500) && !isConfigValidationMessage(lowerMsg):
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT
 	}
 
@@ -175,15 +177,16 @@ func categoryFromStatusAndMessage(statusCode int32, lowerMsg string) harnessv1.E
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION
 	case strings.Contains(lowerMsg, "unsupported"):
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY
-	case isTransientMessage(lowerMsg) && !isPermanentClientErrorMessage(lowerMsg):
+	case isTransientMessage(lowerMsg) && !isPermanentClientErrorMessage(lowerMsg) && !isPermanentHTTPStatus(statusCode):
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT
 	default:
 		return harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL
 	}
 }
 
-var truncationReasonStripper = strings.NewReplacer(
-	" ", "", "\t", "", "\r", "", "\n", "", "\"", "", "'", "",
+var (
+	truncationReasonPattern  = regexp.MustCompile(`(?:^|[^a-z0-9_])(?:finish_reason|stop_reason|reason)["']?\s*[:=]\s*["']?(?:max_tokens|length)(?:["']|$|[^a-z0-9_])`)
+	labeledHTTPStatusPattern = regexp.MustCompile(`\b(?:http\s+status|http|status)(?:[ _-]?code)?\s*[:=]?\s*([1-5]\d{2})\b`)
 )
 
 // isOutputTruncatedMessage recognizes provider messages that report the model
@@ -202,22 +205,55 @@ func isOutputTruncatedMessage(lower string) bool {
 	if strings.Contains(lower, "finish_reason_max_tokens") || strings.Contains(lower, "stop_reason_max_tokens") {
 		return true
 	}
-	compact := truncationReasonStripper.Replace(lower)
-	return strings.Contains(compact, "reason:max_tokens") || strings.Contains(compact, "reason:length")
+	return truncationReasonPattern.MatchString(lower)
 }
 
 func isConfigValidationMessage(lower string) bool {
 	for _, marker := range []string{
-		"unsupported",
 		"invalid value",
 		"invalid_value",
 		"must be",
 		"must_be",
 		"unknown parameter",
 		"unknown_parameter",
-		"unrecognized",
+		"invalid parameter",
+		"invalid_parameter",
+		"invalid field",
+		"invalid_field",
+		"unsupported parameter",
+		"unsupported_parameter",
+		"unsupported field",
+		"unsupported_field",
+		"unrecognized parameter",
+		"unrecognized_parameter",
+		"unrecognized field",
+		"unrecognized_field",
 	} {
 		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	if strings.Contains(lower, "unsupported") || strings.Contains(lower, "unrecognized") {
+		for _, marker := range []string{
+			"parameter", "field", "option", "argument", "setting",
+			"max_output_tokens", "max output tokens", "maxoutputtokens",
+		} {
+			if strings.Contains(lower, marker) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isPermanentHTTPStatus(status int32) bool {
+	return status >= 400 && status <= 499 && status != 408 && status != 429
+}
+
+func hasPermanentLabeledHTTPStatus(lower string) bool {
+	for _, match := range labeledHTTPStatusPattern.FindAllStringSubmatch(lower, -1) {
+		status, err := strconv.Atoi(match[1])
+		if err == nil && isPermanentHTTPStatus(int32(status)) {
 			return true
 		}
 	}
@@ -254,6 +290,9 @@ func hasTruncationContext(lower string) bool {
 
 func isPermanentClientErrorMessage(lower string) bool {
 	if isConfigValidationMessage(lower) {
+		return true
+	}
+	if hasPermanentLabeledHTTPStatus(lower) {
 		return true
 	}
 	for _, marker := range []string{

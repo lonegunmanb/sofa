@@ -70,3 +70,19 @@ because the shared daemon is rooted at `/workspace`; therefore the exact
 ## Complexity Tracking
 
 No constitutional exception is required.
+
+## Old-Path Parity Table — QC Round 1 Rework
+
+Re-inventoried with `rg` (nested plugin `gopls references` again reports
+`package not found` from the root workspace) before the QC rework edits. The
+contracts below preserve every existing caller while correcting the five
+blocker classes.
+
+| Modified seam | Existing callers / blast radius | Parity contract |
+| --- | --- | --- |
+| `plugins/sofa-harness-codex/internal/server/errors.go:classifyMessage` | `classifyCodexError` (`errors.go:63`), `classifyTurnError` (`errors.go:298`), tests (`issue82_*`, `issue100_101_*`). | Preserve orphaned-tool `INTERNAL`/400, truncation `INTERNAL`/0, auth/authz/rate/quota/context/session mappings. Explicit permanent HTTP codes (400/422) must suppress transient disconnect classification while retaining the supplied code; labeled 4xx text (`HTTP 409`) must suppress transient without reclassifying genuine `429`/`5xx` disconnects. |
+| `plugins/sofa-harness-codex/internal/server/errors.go:isConfigValidationMessage`, `isPermanentClientErrorMessage`, `isOutputTruncatedMessage` | Internal classifier helpers and all Issue #100/#101 tests. | Generic diagnostic words (`unrecognized chunk type`) are not config validation; parameter/field contexts such as `unrecognized parameter max_output_tokens` remain config validation. Reason helpers match complete `max_tokens`/`length` values only, never prefixes such as `length_limit`. |
+| `plugins/sofa-harness-codex/internal/server/errors.go:classifyTurnError`, `structuredTruncationEvidence`, `isTruncationDetail`, `structuredTruncationMarker` | Single production caller `finishTurn` (`server.go:1453`) and `issue100_101_error_classification_test.go`. | A nonempty primary `Message` is classified and returned alone unless `AdditionalDetail` or a top-level `CodexErrorInfo` tag is a recognized truncation signal. Nested/echoed request fields and request IDs never enter classification or returned message; recognized truncation evidence alone may be appended. |
+| `plugins/sofa-harness-copilot/internal/server/errors.go:classifyError`, `classifySessionErrorData`, `categoryFromStatusAndMessage` | `server.go` (13 `classifyError` callers, `classifySessionErrorData` at `server.go:1015`), `utf8_test.go`, `server_test.go`, `errors_issue100_101_test.go`. | Preserve all existing category/status mappings. Permanent typed 4xx (400/422) and labeled 4xx text suppress transient mapping; config validation is checked before typed 5xx transient mapping; contextual config validation keeps `unrecognized chunk type` transient. |
+| `plugins/sofa-harness-claude/src/sofa_harness_claude/backend.py:classify_exception` and helpers | `servicer.py` turn/open error paths and `test_issue100_101_error_classification.py`. | Preserve existing exception categories and statuses. Add labeled `403` authz recognition, permanent typed/labeled 4xx transient guards, contextual config validation, and exact truncation reason values. |
+| `plugins/sofa-harness-agy/src/sofa_harness_agy/backend.py:classify_exception` and helpers | `servicer.py` turn/open error paths and `test_issue100_101_error_classification.py`. | Preserve existing exception categories and statuses. Add permanent typed/labeled 4xx transient guards, contextual config validation, and exact truncation reason values. |
