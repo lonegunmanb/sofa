@@ -34,7 +34,8 @@ All modified seams were checked with `rg` across `nib/session` before editing.
 
 | Seam | Old behavior | New behavior parity |
 | --- | --- | --- |
-| `isOutputTruncatedMessage` (`output_truncation.go:50`) | No output-truncation matcher existed. | Recognizes reviewed incomplete-response variants (`max_tokens`/`length` as a complete delimited reason), matches whole JSON reason keys (`reason`/`stop_reason`/`finish_reason`, quoted or standalone) with no `.`/`_`/`-` suffix leakage, and rejects parameter/config range diagnostics only in the primary provider diagnostic before any captured tool stdout/stderr block. |
+| `isOutputTruncatedMessage` (`output_truncation.go:60`) | Round-2 matcher accepted reason values only when followed immediately by punctuation/end-of-string, rejected any `invalid <word>:` prefix (including generic `Invalid response:` wrappers), and ran validation patterns over a diagnostic truncated at any `captured tool stdout`/`stderr` mention (including inside quoted JSON). | Recognizes reviewed incomplete-response variants (`max_tokens`/`length` as a complete delimited reason), matches whole JSON reason keys (`reason`/`stop_reason`/`finish_reason`, quoted or standalone) with no `.`/`_`/`-` suffix leakage, accepts LF/CRLF metadata lines and parenthesized annotations after a complete reason value, limits invalid-field validation to parameter/config diagnostics (snake_case or known model-parameter identifiers and explicit parameter/field/config markers), and rejects those diagnostics only in the primary provider diagnostic before an appended captured-output section. |
+| `primaryOutputTruncationDiagnostic` (`output_truncation.go:91`) | Cut the diagnostic at the first substring occurrence of any captured-output marker, even when the marker sits inside a JSON string value or prose. | Scans outside double-quoted JSON strings (requires a JSON delimiter plus a matching, escape-aware closing quote; resets at raw line breaks) and strips only a captured-output marker that begins an appended section after `;`, `,`, a line break, `|`, or `(`, preserving later structured reason fields such as `"finish_reason":"length"` while still dropping captured tool stderr such as `invalid patch:`. |
 | `isModelCallRetryable` (`watchdog.go:851`) | Permanent errors short-circuited to `false`; transient transport, transient/rate-limit categories, and regex matches were retryable. | Permanent-error short-circuit is unchanged; output truncation also returns `false` before transient/regex checks, while all other retry decisions are unchanged. |
 | `RetryExecutor.retryTurnFailure` (`watchdog.go:332`) | Permanent errors returned terminal; transient transport failures reopened when `Reopen != nil`; other errors used `isModelCallRetryable` and regex backoff. | Permanent errors remain terminal; recognized output truncation is returned to the phase loop before the separate transport-reopen and regex branches; ordinary `io.ErrUnexpectedEOF`/transport failures still reopen unchanged. |
 | `GateController.deferredInterjections` (`gates.go:222`, `gates.go:605`, `gates.go:1183`) | Deferred items are copied into `TurnAccounting` at `EndTurn`, cleared at `EndTurn`, and cleared by `MarkRecoveryInterjectionsDelivered`. | New `DrainDeferredInterjections` clears only the deferred slice and leaves `pendingTurnInterjections` intact; `EndTurn` and recovery behavior remain unchanged when not drained. |
@@ -66,6 +67,18 @@ All modified seams were checked with `rg` across `nib/session` before editing.
 - Validation-pattern rejection is scoped to the primary provider diagnostic,
   so captured tool stderr such as `invalid patch:` cannot suppress a genuine
   `Incomplete response returned, reason: max_output_tokens` recovery.
+- Complete `finish_reason`/`stop_reason` values remain recognized when followed
+  by an LF/CRLF metadata line (`request_id: ...`) or a parenthesized annotation;
+  input-context prose such as `finish_reason: length of input context` is still
+  rejected because the value is not followed by a delimiter.
+- Generic provider wrappers such as `Invalid response: Incomplete response
+  returned, reason: max_output_tokens` are not treated as request parameter
+  validation errors, while snake_case/known parameter diagnostics and the
+  HTTP 400 minimum/maximum range messages remain excluded.
+- Captured-output stripping does not cut inside JSON string values, so
+  `{"message":"captured tool stdout was empty","finish_reason":"length"}`
+  retains its structured truncation reason while an appended
+  `; captured tool stderr: invalid patch: ...` section is still dropped.
 - Non-internal/unspecified `HarnessError` categories are rejected.
 - Regexes matching `incomplete` and `500` cannot retry output truncation.
 - A recognized truncation whose diagnostic contains transport-like text nudges

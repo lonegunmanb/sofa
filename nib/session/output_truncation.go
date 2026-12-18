@@ -10,6 +10,7 @@ import (
 )
 
 var (
+	outputTruncationReasonEnd            = `(?:["']?[ \t]*(?:$|[.,;)\]}]|\r?\n|\())`
 	outputTruncationValidationSubstrings = []string{
 		"unsupported",
 		"invalid value",
@@ -18,7 +19,9 @@ var (
 		"unrecognized",
 	}
 	outputTruncationValidationPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)\binvalid\s+['"]?[a-z0-9_.-]+['"]?\s*:`),
+		regexp.MustCompile(`(?i)\b(?:invalid|unknown|unrecognized)\s+(?:parameter|argument|field|option|setting|configuration)\b`),
+		regexp.MustCompile(`(?i)\binvalid\s+['"]?[a-z0-9]+(?:_[a-z0-9]+)+['"]?\b`),
+		regexp.MustCompile(`(?i)\binvalid\s+['"]?(?:max_output_tokens|max_tokens|max_completion_tokens|output_tokens|temperature|top_p|top_k)['"]?\b`),
 		regexp.MustCompile(`(?i)\bparameter\s+['"]?[a-z0-9_.-]+['"]?\s+(?:exceeds|is|must|should|cannot)\b`),
 		regexp.MustCompile(`(?i)\b(?:below|above)\s+the\s+(?:minimum|maximum)\b`),
 		regexp.MustCompile(`(?i)\bexceeds\s+the\s+model(?:['’]s)?\s+allowed\b`),
@@ -45,9 +48,9 @@ var (
 		"output tokens limit",
 	}
 	outputTruncationReasonPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.-])(?:(?:stop_|finish_)?reason["']?\s*:\s*["']?max_tokens\b["']?|finish_reason["']?\s*:\s*["']?length\b["']?)(?:\s*(?:$|[.,;)\]}]))`),
+		regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.-])(?:(?:stop_|finish_)?reason["']?\s*:\s*["']?max_tokens\b|finish_reason["']?\s*:\s*["']?length\b)` + outputTruncationReasonEnd),
 		regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.-])(?:finish_reason_max_tokens|stop_reason_max_tokens)\b`),
-		regexp.MustCompile(`(?i)\bincomplete\s+response\s+returned\b\s*(?:[(\[]\s*(?:reason\s*[:=]\s*)?["']?(?:max_tokens|max_output_tokens|length)["']?\s*[)\]]|[,;:-]\s*(?:reason\s*[:=]\s*)?["']?(?:max_tokens|max_output_tokens|length)["']?\s*(?:$|[.;)\]}]))`),
+		regexp.MustCompile(`(?i)\bincomplete\s+response\s+returned\b\s*(?:[(\[]\s*(?:reason\s*[:=]\s*)?["']?(?:max_tokens|max_output_tokens|length)["']?\s*[)\]]|[,;:-]\s*(?:reason\s*[:=]\s*)?["']?(?:max_tokens|max_output_tokens|length)\b` + outputTruncationReasonEnd + `)`),
 	}
 )
 
@@ -86,13 +89,101 @@ func isOutputTruncatedMessage(message string) bool {
 // primaryOutputTruncationDiagnostic keeps the provider diagnostic and drops captured tool output
 // appended to it, so tool stderr text such as "invalid patch:" cannot suppress truncation recovery.
 func primaryOutputTruncationDiagnostic(lower string) string {
-	cut := len(lower)
-	for _, marker := range outputTruncationCapturedOutputMarkers {
-		if idx := strings.Index(lower, marker); idx >= 0 && idx < cut {
-			cut = idx
-		}
+	cut := appendedCapturedOutputIndex(lower)
+	if cut < 0 {
+		return strings.TrimSpace(lower)
 	}
 	return strings.TrimSpace(lower[:cut])
+}
+
+func appendedCapturedOutputIndex(lower string) int {
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(lower); i++ {
+		ch := lower[i]
+		if inQuote {
+			if escaped {
+				escaped = false
+				continue
+			}
+			switch ch {
+			case '\\':
+				escaped = true
+			case '"', '\n', '\r':
+				inQuote = false
+			}
+			continue
+		}
+		if ch == '"' && startsJSONString(lower, i) {
+			inQuote = true
+			continue
+		}
+		if capturedOutputSectionStartsAt(lower, i) {
+			return i
+		}
+	}
+	return -1
+}
+
+func startsJSONString(lower string, quoteIdx int) bool {
+	j := quoteIdx - 1
+	for j >= 0 && (lower[j] == ' ' || lower[j] == '\t' || lower[j] == '\n' || lower[j] == '\r') {
+		j--
+	}
+	if j < 0 {
+		return false
+	}
+	delimiter := false
+	switch lower[j] {
+	case '{', '[', ':', ',':
+		delimiter = true
+	}
+	return delimiter && hasClosingJSONQuote(lower, quoteIdx+1)
+}
+
+func hasClosingJSONQuote(lower string, start int) bool {
+	escaped := false
+	for i := start; i < len(lower); i++ {
+		ch := lower[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		switch ch {
+		case '\\':
+			escaped = true
+		case '"':
+			return true
+		case '\n', '\r':
+			return false
+		}
+	}
+	return false
+}
+
+func capturedOutputSectionStartsAt(lower string, idx int) bool {
+	for _, marker := range outputTruncationCapturedOutputMarkers {
+		if strings.HasPrefix(lower[idx:], marker) {
+			return isCapturedOutputSectionBoundary(lower, idx)
+		}
+	}
+	return false
+}
+
+func isCapturedOutputSectionBoundary(lower string, idx int) bool {
+	j := idx - 1
+	for j >= 0 && (lower[j] == ' ' || lower[j] == '\t') {
+		j--
+	}
+	if j < 0 {
+		return false
+	}
+	switch lower[j] {
+	case ';', ',', '\n', '\r', '|', '(':
+		return true
+	default:
+		return false
+	}
 }
 
 // isOutputTruncatedError accepts only internal/unspecified harness errors whose message matches the

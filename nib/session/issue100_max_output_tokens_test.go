@@ -75,17 +75,24 @@ func TestIssue100_OutputTruncationMatcher(t *testing.T) {
 		"stop_reason: max_tokens",
 		"finish_reason: max_tokens",
 		"finish_reason: length",
+		"finish_reason: length\nrequest_id: req_qc100",
+		"stop_reason: max_tokens\nrequest_id: req_qc100",
+		"stop_reason: max_tokens\r\nrequest_id: req_qc100",
+		"finish_reason: length (completion token cap reached)",
 		`"finish_reason" : "max_tokens"`,
 		`"stop_reason":"max_tokens"`,
 		`{"finish_reason": "length"}`,
 		`{"finish_reason" : "length"}`,
 		`{"finish_reason":"length","usage":{}}`,
+		`{"message":"captured tool stdout was empty","finish_reason":"length"}`,
 		"finish_reason_max_tokens",
 		"stop_reason_max_tokens",
 		"Incomplete response returned (max_tokens)",
 		"Incomplete response returned (length)",
 		"Incomplete response returned, reason: max_output_tokens",
+		"Invalid response: Incomplete response returned, reason: max_output_tokens",
 		"Incomplete response returned, reason: max_output_tokens; captured tool stderr: invalid patch: hunk at line 17",
+		"Incomplete response returned, reason: max_output_tokens; captured tool stderr: invalid value for max_output_tokens",
 	}
 	for _, message := range accepted {
 		t.Run("accepted/"+message, func(t *testing.T) {
@@ -103,6 +110,8 @@ func TestIssue100_OutputTruncationMatcher(t *testing.T) {
 		"max_output_tokens: 1024",
 		"context window exceeded",
 		"finish_reason: stop",
+		"finish_reason: length of input context",
+		"stop_reason: max_tokens remaining",
 		"reason: stop",
 		"max_tokens is not a valid parameter",
 		"Incomplete response returned: input context length exceeded",
@@ -1060,6 +1069,145 @@ func TestIssue100_Round2MatcherRecovery(t *testing.T) {
 			assert.Len(t, opener.opened, 1)
 			assert.Equal(t, 2, sess.promptCount())
 			secondPrompt := sess.promptAt(1)
+			assert.Contains(t, secondPrompt, "Avoid oversized patches")
+			assert.Contains(t, secondPrompt, "current workspace state")
+			assert.NotContains(t, secondPrompt, "ORIGINAL_TASK")
+			warnings := issue82Warnings(events)
+			require.Len(t, warnings, 1)
+			assert.Contains(t, warnings[0].Text, "1/3")
+			assert.Equal(t, original.Error(), warnings[0].ErrorMessage)
+			assert.Zero(t, backoffs)
+		})
+	}
+}
+
+func TestIssue100_Round3MatcherRecovery(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int32
+		message    string
+		truncation bool
+	}{
+		{
+			name:       "finish_reason_before_metadata_line",
+			status:     0,
+			message:    "finish_reason: length\nrequest_id: req_qc100",
+			truncation: true,
+		},
+		{
+			name:       "stop_reason_before_metadata_line",
+			status:     0,
+			message:    "stop_reason: max_tokens\r\nrequest_id: req_qc100",
+			truncation: true,
+		},
+		{
+			name:       "finish_reason_before_annotation",
+			status:     0,
+			message:    "finish_reason: length (completion token cap reached)",
+			truncation: true,
+		},
+		{
+			name:       "real_truncation_with_invalid_response_wrapper",
+			status:     0,
+			message:    "Invalid response: Incomplete response returned, reason: max_output_tokens",
+			truncation: true,
+		},
+		{
+			name:       "structured_reason_after_captured_output_mention",
+			status:     0,
+			message:    `{"message":"captured tool stdout was empty","finish_reason":"length"}`,
+			truncation: true,
+		},
+		{
+			name:       "punctuated_reason_key_suffix",
+			status:     0,
+			message:    `Input context length exceeded; {"previous.finish_reason":"length"}`,
+			truncation: false,
+		},
+		{
+			name:       "underscore_reason_key_suffix",
+			status:     0,
+			message:    `Input context length exceeded; {"previous_finish_reason":"length"}`,
+			truncation: false,
+		},
+		{
+			name:       "input_context_length_exceeded",
+			status:     0,
+			message:    "Incomplete response returned: input context length exceeded",
+			truncation: false,
+		},
+		{
+			name:       "length_prefix_in_input_context_prose",
+			status:     0,
+			message:    "Incomplete response returned: length of input context exceeds the context window",
+			truncation: false,
+		},
+		{
+			name:       "config_400_numeric_range",
+			status:     400,
+			message:    "Invalid 'max_output_tokens': integer is below the minimum limit of 16",
+			truncation: false,
+		},
+		{
+			name:       "config_400_provider_maximum",
+			status:     400,
+			message:    "Parameter 'max_output_tokens' exceeds the model's allowed output token limit of 32768",
+			truncation: false,
+		},
+		{
+			name:       "truncation_with_invalid_patch_stderr",
+			status:     0,
+			message:    "Incomplete response returned, reason: max_output_tokens; captured tool stderr: invalid patch: hunk at line 17",
+			truncation: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			original := issue100HarnessError(tc.status, tc.message)
+			old := newIssue82Session("issue100-round3-old-" + tc.name)
+			old.turns = []issue82Turn{
+				func(context.Context, *issue82Session, string) (runtime.TurnSummary, error) {
+					return runtime.TurnSummary{}, original
+				},
+				func(tctx context.Context, s *issue82Session, _ string) (runtime.TurnSummary, error) {
+					return issue100CompleteWork(t, tctx, s, "tc-complete")
+				},
+			}
+			spare := newIssue82Session("issue100-round3-spare-" + tc.name)
+			opener := &issue82Opener{sessions: []*issue82Session{old, spare}}
+			var events []runtime.Event
+			backoffs := 0
+			policy := issue100RetryPolicy()
+			policy.Interval = time.Millisecond
+
+			res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+				Opener:      opener,
+				Prompt:      "ORIGINAL_TASK",
+				RetryPolicy: policy,
+				Sleep: func(context.Context, time.Duration) error {
+					backoffs++
+					return nil
+				},
+				OnEvent: func(ev runtime.Event) { events = append(events, ev) },
+			})
+
+			if !tc.truncation {
+				require.ErrorIs(t, err, original)
+				assert.Len(t, opener.opened, 1)
+				assert.Equal(t, 1, old.promptCount())
+				assert.Zero(t, spare.promptCount())
+				assert.Empty(t, issue82Warnings(events))
+				assert.Zero(t, backoffs)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
+			assert.Len(t, opener.opened, 1)
+			assert.Equal(t, 2, old.promptCount())
+			assert.Zero(t, spare.promptCount())
+			secondPrompt := old.promptAt(1)
 			assert.Contains(t, secondPrompt, "Avoid oversized patches")
 			assert.Contains(t, secondPrompt, "current workspace state")
 			assert.NotContains(t, secondPrompt, "ORIGINAL_TASK")
