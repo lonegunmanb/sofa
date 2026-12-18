@@ -716,7 +716,7 @@ func newEmbeddedNibWorkPlane(
 	}
 	client := nibclient.New("http://"+nibSrv.PublicAddr(), cfg.APIToken)
 	registration := newWorkerStartupSignal()
-	worker, err := newEmbeddedNibWorker(cfg, env, cpClientProvider, registration)
+	worker, err := newEmbeddedNibWorker(cfg, env, cpClientProvider, registration, client)
 	if err != nil {
 		_ = nibSrv.Stop(context.Background())
 		return nil, err
@@ -760,6 +760,7 @@ func newEmbeddedNibWorker(
 	env *devEnvironment,
 	cpClientProvider func() daprclient.Client,
 	registration *workerStartupSignal,
+	decisions nibworker.DecisionCenterClient,
 ) (*nibworker.TaskWorker, error) {
 	executors, err := newEmbeddedSofaExecutors(cfg, env)
 	if err != nil {
@@ -785,6 +786,7 @@ func newEmbeddedNibWorker(
 			signal: registration,
 		},
 		Tasks:     nibworker.DaprTaskClient{ClientProvider: cpClientProvider},
+		Decisions: decisions,
 		BlobStore: env.blobStore,
 		SecretResolver: configBackedSecretResolver{
 			clientProvider: cpClientProvider,
