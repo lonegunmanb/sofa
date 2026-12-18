@@ -331,6 +331,7 @@ func driveWorkPhase(
 ) (PhaseOutcome, error) {
 	return driveTurnLoop(ctx, turnLoopParams{
 		Session:                    opened.session,
+		ActiveSession:              opened.holder.current,
 		RecoverSession:             opened.recover,
 		ReopenSession:              opened.reopen,
 		CloseSession:               opened.closeCurrent,
@@ -673,6 +674,7 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 	defer func() { opened.closeCurrent(holder.current()) }()
 	outcome, err := driveTurnLoop(ctx, turnLoopParams{
 		Session:             opened.session,
+		ActiveSession:       holder.current,
 		RecoverSession:      opened.recover,
 		ReopenSession:       opened.reopen,
 		CloseSession:        opened.closeCurrent,
@@ -871,6 +873,7 @@ func RunArbitratorPhase(ctx context.Context, cfg ArbitratorSessionConfig) (Arbit
 	defer func() { opened.closeCurrent(holder.current()) }()
 	outcome, err := driveTurnLoop(ctx, turnLoopParams{
 		Session:             opened.session,
+		ActiveSession:       holder.current,
 		RecoverSession:      opened.recover,
 		ReopenSession:       opened.reopen,
 		CloseSession:        opened.closeCurrent,
@@ -1043,6 +1046,7 @@ func RunWorkNegotiationTurn(ctx context.Context, cfg WorkNegotiationConfig) (Neg
 	defer func() { opened.closeCurrent(holder.current()) }()
 	outcome, err := driveTurnLoop(ctx, turnLoopParams{
 		Session:             opened.session,
+		ActiveSession:       holder.current,
 		ReopenSession:       opened.reopen,
 		CloseSession:        opened.closeCurrent,
 		Gates:               setup.gates,
@@ -1097,6 +1101,7 @@ func RunQCNegotiationTurn(ctx context.Context, cfg QCNegotiationConfig) (Negotia
 	defer func() { opened.closeCurrent(holder.current()) }()
 	outcome, err := driveTurnLoop(ctx, turnLoopParams{
 		Session:             opened.session,
+		ActiveSession:       holder.current,
 		ReopenSession:       opened.reopen,
 		CloseSession:        opened.closeCurrent,
 		Gates:               setup.gates,
@@ -1110,7 +1115,7 @@ func RunQCNegotiationTurn(ctx context.Context, cfg QCNegotiationConfig) (Negotia
 		ProtocolReminder:    qcNegotiationReminderPrompt(cfg.DisputedIssueIDs),
 		NativeTerminalTool:  ToolSofaQCResolveDisputes,
 	})
-	result := negotiationResultFromState(opened.session.ID(), outcome, setup.state)
+	result := negotiationResultFromState(holder.sessionID(), outcome, setup.state)
 	if err != nil {
 		return result, err
 	}
@@ -1191,7 +1196,10 @@ func openNegotiationSession(
 }
 
 type turnLoopParams struct {
-	Session             runtime.Session
+	Session runtime.Session
+	// ActiveSession returns the phase's current session handle so a watchdog transport reopen
+	// propagates back to the loop before dispatching a nudge or recovery on the handle.
+	ActiveSession       func() runtime.Session
 	RecoverSession      func(ctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error)
 	ReopenSession       func(ctx context.Context, resumeSessionID string) (runtime.Session, error)
 	CloseSession        func(runtime.Session)
@@ -1251,6 +1259,7 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 		turnText.Reset()
 		observer := turnEventObserver(&turnText, p.OnEvent)
 		summary, preemptReason, err := runOneTurn(ctx, p, nextPrompt, observer)
+		applyActiveSession(&p)
 		if out, ok := p.Gates.Outcome(); ok {
 			return out, nil
 		}
@@ -1293,6 +1302,15 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 	}
 
 	return PhaseOutcome{}, fmt.Errorf("%w: exceeded max turn safety ceiling (%d)", ErrProtocolAttemptsExhausted, p.MaxTurns)
+}
+
+func applyActiveSession(p *turnLoopParams) {
+	if p == nil || p.ActiveSession == nil {
+		return
+	}
+	if active := p.ActiveSession(); active != nil {
+		p.Session = active
+	}
 }
 
 type outputTruncationCounters struct {

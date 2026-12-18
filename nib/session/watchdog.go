@@ -335,7 +335,7 @@ func (r *RetryExecutor) retryTurnFailure(
 	state *turnRetryState,
 	turnErr error,
 ) (bool, error) {
-	if isPermanentError(turnErr) {
+	if isPermanentError(turnErr) || isOutputTruncatedError(turnErr) {
 		return true, turnErr
 	}
 	if isTransientTransportError(turnErr) && opts.Reopen != nil {

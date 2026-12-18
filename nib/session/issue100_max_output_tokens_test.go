@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,22 @@ func issue100TruncationError(message string) *runtime.HarnessError {
 		Category:       runtime.ErrorCategoryInternal,
 		HTTPStatusCode: 400,
 		Message:        message,
+	}
+}
+
+func issue100HarnessError(status int32, message string) *runtime.HarnessError {
+	return &runtime.HarnessError{
+		Category:       runtime.ErrorCategoryInternal,
+		HTTPStatusCode: status,
+		Message:        message,
+	}
+}
+
+func issue100RetryPolicy() provider.RetryPolicy {
+	return provider.RetryPolicy{
+		ModelCallRetries:  3,
+		LifecycleRetries:  2,
+		ErrorMessageRegex: []string{`(?i)incomplete response returned, reason: max_output_tokens`, `500`},
 	}
 }
 
@@ -61,8 +78,14 @@ func TestIssue100_OutputTruncationMatcher(t *testing.T) {
 		`"finish_reason" : "max_tokens"`,
 		`"stop_reason":"max_tokens"`,
 		`{"finish_reason": "length"}`,
+		`{"finish_reason" : "length"}`,
+		`{"finish_reason":"length","usage":{}}`,
 		"finish_reason_max_tokens",
 		"stop_reason_max_tokens",
+		"Incomplete response returned (max_tokens)",
+		"Incomplete response returned (length)",
+		"Incomplete response returned, reason: max_output_tokens",
+		"Incomplete response returned, reason: max_output_tokens; captured tool stderr: invalid patch: hunk at line 17",
 	}
 	for _, message := range accepted {
 		t.Run("accepted/"+message, func(t *testing.T) {
@@ -82,6 +105,12 @@ func TestIssue100_OutputTruncationMatcher(t *testing.T) {
 		"finish_reason: stop",
 		"reason: stop",
 		"max_tokens is not a valid parameter",
+		"Incomplete response returned: input context length exceeded",
+		`Input context length exceeded; {"previous_finish_reason":"length"}`,
+		`Input context length exceeded; {"previous.finish_reason":"length"}`,
+		"Incomplete response returned: length of input context exceeds the context window",
+		"Invalid 'max_output_tokens': integer is below the minimum limit of 16",
+		"Parameter 'max_output_tokens' exceeds the model's allowed output token limit of 32768",
 	}
 	for _, message := range rejected {
 		t.Run("rejected/"+message, func(t *testing.T) {
@@ -713,4 +742,443 @@ func TestIssue100_RunWorkNegotiationTurnTruncationNudge(t *testing.T) {
 	require.Len(t, warnings, 1)
 	assert.Contains(t, warnings[0].Text, "1/3")
 	assert.Equal(t, truncErr.Error(), warnings[0].ErrorMessage)
+}
+
+func issue100CompleteWork(t *testing.T, ctx context.Context, s *issue82Session, callID string) (runtime.TurnSummary, error) {
+	t.Helper()
+	out := issue82CallHost(t, ctx, s.cfg, callID, ToolSofaCompleteWork, map[string]any{"summary": "done"})
+	require.Equal(t, runtime.HostToolResultSuccess, out.ResultType)
+	return runtime.TurnSummary{TurnID: callID + "-turn", FinalContent: "done"}, nil
+}
+
+func TestIssue100_IncompleteResponseVariantsNudgeRecovery(t *testing.T) {
+	cases := []struct {
+		name    string
+		message string
+	}{
+		{name: "wrapped_incomplete_max_tokens", message: "Incomplete response returned (max_tokens)"},
+		{name: "wrapped_incomplete_length", message: "Incomplete response returned (length)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			truncErr := issue100HarnessError(0, tc.message)
+			sess := newIssue82Session("issue100-incomplete")
+			sess.turns = []issue82Turn{
+				func(context.Context, *issue82Session, string) (runtime.TurnSummary, error) {
+					return runtime.TurnSummary{}, truncErr
+				},
+				func(tctx context.Context, s *issue82Session, prompt string) (runtime.TurnSummary, error) {
+					assert.Contains(t, strings.ToLower(prompt), "current workspace state")
+					return issue100CompleteWork(t, tctx, s, "tc-complete")
+				},
+			}
+			opener := &issue82Opener{sessions: []*issue82Session{sess}}
+			var events []runtime.Event
+
+			res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+				Opener:      opener,
+				Prompt:      "ORIGINAL_TASK",
+				RetryPolicy: issue100RetryPolicy(),
+				OnEvent:     func(ev runtime.Event) { events = append(events, ev) },
+			})
+
+			require.NoError(t, err)
+			assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
+			assert.Len(t, opener.opened, 1)
+			assert.Equal(t, 2, sess.promptCount())
+			warnings := issue82Warnings(events)
+			require.Len(t, warnings, 1)
+			assert.Contains(t, warnings[0].Text, "1/3")
+			assert.Contains(t, warnings[0].Text, truncErr.Message)
+			assert.Equal(t, truncErr.Error(), warnings[0].ErrorMessage)
+		})
+	}
+}
+
+func TestIssue100_IncompleteResponseInputContextLengthIsNotTruncation(t *testing.T) {
+	contextErr := issue100HarnessError(0, "Incomplete response returned: input context length exceeded")
+	sess := newIssue82Session("issue100-incomplete-context", func(context.Context, *issue82Session, string) (runtime.TurnSummary, error) {
+		return runtime.TurnSummary{}, contextErr
+	})
+	opener := &issue82Opener{sessions: []*issue82Session{sess}}
+	var events []runtime.Event
+
+	_, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+		Opener:      opener,
+		Prompt:      "ORIGINAL_TASK",
+		RetryPolicy: issue100RetryPolicy(),
+		OnEvent:     func(ev runtime.Event) { events = append(events, ev) },
+	})
+
+	require.ErrorIs(t, err, contextErr)
+	assert.Len(t, opener.opened, 1)
+	assert.Equal(t, 1, sess.promptCount())
+	assert.Empty(t, issue82Warnings(events))
+}
+
+func TestIssue100_HTTP400ConfigDiagnosticsAreNotTruncation(t *testing.T) {
+	cases := []struct {
+		name    string
+		message string
+	}{
+		{name: "config_400_numeric_range", message: "Invalid 'max_output_tokens': integer is below the minimum limit of 16"},
+		{name: "config_400_provider_maximum", message: "Parameter 'max_output_tokens' exceeds the model's allowed output token limit of 32768"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			configErr := issue100HarnessError(400, tc.message)
+			sess := newIssue82Session("issue100-config-400")
+			sess.turns = []issue82Turn{
+				func(context.Context, *issue82Session, string) (runtime.TurnSummary, error) {
+					return runtime.TurnSummary{}, configErr
+				},
+				func(tctx context.Context, s *issue82Session, _ string) (runtime.TurnSummary, error) {
+					return issue100CompleteWork(t, tctx, s, "tc-complete")
+				},
+			}
+			opener := &issue82Opener{sessions: []*issue82Session{sess}}
+			var events []runtime.Event
+
+			_, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+				Opener:      opener,
+				Prompt:      "ORIGINAL_TASK",
+				RetryPolicy: issue100RetryPolicy(),
+				OnEvent:     func(ev runtime.Event) { events = append(events, ev) },
+			})
+
+			require.ErrorIs(t, err, configErr)
+			assert.Len(t, opener.opened, 1)
+			assert.Equal(t, 1, sess.promptCount())
+			assert.Empty(t, issue82Warnings(events))
+		})
+	}
+}
+
+func TestIssue100_HTTP400IncompleteResponseStillNudges(t *testing.T) {
+	truncErr := issue100HarnessError(400, "Incomplete response returned, reason: max_output_tokens")
+	sess := newIssue82Session("issue100-http400-positive")
+	sess.turns = []issue82Turn{
+		func(context.Context, *issue82Session, string) (runtime.TurnSummary, error) {
+			return runtime.TurnSummary{}, truncErr
+		},
+		func(tctx context.Context, s *issue82Session, _ string) (runtime.TurnSummary, error) {
+			return issue100CompleteWork(t, tctx, s, "tc-complete")
+		},
+	}
+	opener := &issue82Opener{sessions: []*issue82Session{sess}}
+	var events []runtime.Event
+
+	res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+		Opener:      opener,
+		Prompt:      "ORIGINAL_TASK",
+		RetryPolicy: issue100RetryPolicy(),
+		OnEvent:     func(ev runtime.Event) { events = append(events, ev) },
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
+	assert.Len(t, opener.opened, 1)
+	assert.Equal(t, 2, sess.promptCount())
+	warnings := issue82Warnings(events)
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0].Text, "1/3")
+}
+
+func TestIssue100_ReasonKeyRequiresFieldBoundary(t *testing.T) {
+	t.Run("similarly_named_reason_key_negative_control", func(t *testing.T) {
+		contextErr := issue100HarnessError(0, `Input context length exceeded; {"previous_finish_reason":"length"}`)
+		sess := newIssue82Session("issue100-reason-key-negative")
+		sess.turns = []issue82Turn{
+			func(context.Context, *issue82Session, string) (runtime.TurnSummary, error) {
+				return runtime.TurnSummary{}, contextErr
+			},
+			func(tctx context.Context, s *issue82Session, _ string) (runtime.TurnSummary, error) {
+				return issue100CompleteWork(t, tctx, s, "tc-complete")
+			},
+		}
+		opener := &issue82Opener{sessions: []*issue82Session{sess}}
+		var events []runtime.Event
+
+		_, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+			Opener:      opener,
+			Prompt:      "ORIGINAL_TASK",
+			RetryPolicy: issue100RetryPolicy(),
+			OnEvent:     func(ev runtime.Event) { events = append(events, ev) },
+		})
+
+		require.ErrorIs(t, err, contextErr)
+		assert.Len(t, opener.opened, 1)
+		assert.Equal(t, 1, sess.promptCount())
+		assert.Empty(t, issue82Warnings(events))
+	})
+
+	t.Run("finish_reason_length_json_positive_control", func(t *testing.T) {
+		truncErr := issue100HarnessError(0, `{"finish_reason" : "length"}`)
+		sess := newIssue82Session("issue100-reason-key-positive")
+		sess.turns = []issue82Turn{
+			func(context.Context, *issue82Session, string) (runtime.TurnSummary, error) {
+				return runtime.TurnSummary{}, truncErr
+			},
+			func(tctx context.Context, s *issue82Session, _ string) (runtime.TurnSummary, error) {
+				return issue100CompleteWork(t, tctx, s, "tc-complete")
+			},
+		}
+		opener := &issue82Opener{sessions: []*issue82Session{sess}}
+		var events []runtime.Event
+
+		res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+			Opener:      opener,
+			Prompt:      "ORIGINAL_TASK",
+			RetryPolicy: issue100RetryPolicy(),
+			OnEvent:     func(ev runtime.Event) { events = append(events, ev) },
+		})
+
+		require.NoError(t, err)
+		assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
+		assert.Len(t, opener.opened, 1)
+		assert.Equal(t, 2, sess.promptCount())
+		warnings := issue82Warnings(events)
+		require.Len(t, warnings, 1)
+		assert.Contains(t, warnings[0].Text, "1/3")
+	})
+}
+
+func TestIssue100_Round2MatcherRecovery(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int32
+		message    string
+		truncation bool
+	}{
+		{
+			name:       "punctuated_reason_key_suffix",
+			status:     0,
+			message:    `Input context length exceeded; {"previous.finish_reason":"length"}`,
+			truncation: false,
+		},
+		{
+			name:       "underscore_reason_key_suffix",
+			status:     0,
+			message:    `Input context length exceeded; {"previous_finish_reason":"length"}`,
+			truncation: false,
+		},
+		{
+			name:       "length_prefix_in_input_context_prose",
+			status:     0,
+			message:    "Incomplete response returned: length of input context exceeds the context window",
+			truncation: false,
+		},
+		{
+			name:       "input_context_length_exceeded",
+			status:     0,
+			message:    "Incomplete response returned: input context length exceeded",
+			truncation: false,
+		},
+		{
+			name:       "config_400_numeric_range",
+			status:     400,
+			message:    "Invalid 'max_output_tokens': integer is below the minimum limit of 16",
+			truncation: false,
+		},
+		{
+			name:       "config_400_provider_maximum",
+			status:     400,
+			message:    "Parameter 'max_output_tokens' exceeds the model's allowed output token limit of 32768",
+			truncation: false,
+		},
+		{
+			name:       "truncation_with_invalid_patch_stderr",
+			status:     0,
+			message:    "Incomplete response returned, reason: max_output_tokens; captured tool stderr: invalid patch: hunk at line 17",
+			truncation: true,
+		},
+		{
+			name:       "json_finish_reason_length",
+			status:     0,
+			message:    ` {"finish_reason" : "length"}`,
+			truncation: true,
+		},
+		{
+			name:       "wrapped_incomplete_max_tokens",
+			status:     0,
+			message:    "Incomplete response returned (max_tokens)",
+			truncation: true,
+		},
+		{
+			name:       "wrapped_incomplete_length",
+			status:     0,
+			message:    "Incomplete response returned (length)",
+			truncation: true,
+		},
+		{
+			name:       "http400_incomplete_max_output_tokens",
+			status:     400,
+			message:    "Incomplete response returned, reason: max_output_tokens",
+			truncation: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			original := issue100HarnessError(tc.status, tc.message)
+			sess := newIssue82Session("issue100-round2-" + tc.name)
+			sess.turns = []issue82Turn{
+				func(context.Context, *issue82Session, string) (runtime.TurnSummary, error) {
+					return runtime.TurnSummary{}, original
+				},
+				func(tctx context.Context, s *issue82Session, _ string) (runtime.TurnSummary, error) {
+					return issue100CompleteWork(t, tctx, s, "tc-complete")
+				},
+			}
+			opener := &issue82Opener{sessions: []*issue82Session{sess}}
+			var events []runtime.Event
+			backoffs := 0
+			policy := issue100RetryPolicy()
+			policy.Interval = time.Millisecond
+
+			res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+				Opener:      opener,
+				Prompt:      "ORIGINAL_TASK",
+				RetryPolicy: policy,
+				Sleep: func(context.Context, time.Duration) error {
+					backoffs++
+					return nil
+				},
+				OnEvent: func(ev runtime.Event) { events = append(events, ev) },
+			})
+
+			if !tc.truncation {
+				require.ErrorIs(t, err, original)
+				assert.Len(t, opener.opened, 1)
+				assert.Equal(t, 1, sess.promptCount())
+				assert.Empty(t, issue82Warnings(events))
+				assert.Zero(t, backoffs)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
+			assert.Len(t, opener.opened, 1)
+			assert.Equal(t, 2, sess.promptCount())
+			secondPrompt := sess.promptAt(1)
+			assert.Contains(t, secondPrompt, "Avoid oversized patches")
+			assert.Contains(t, secondPrompt, "current workspace state")
+			assert.NotContains(t, secondPrompt, "ORIGINAL_TASK")
+			warnings := issue82Warnings(events)
+			require.Len(t, warnings, 1)
+			assert.Contains(t, warnings[0].Text, "1/3")
+			assert.Equal(t, original.Error(), warnings[0].ErrorMessage)
+			assert.Zero(t, backoffs)
+		})
+	}
+}
+
+func TestIssue100_TruncationWithTransportWordsAvoidsReopen(t *testing.T) {
+	truncErr := issue100HarnessError(500, "Incomplete response returned, reason: max_output_tokens; captured tool stderr: broken pipe")
+	old := newIssue82Session("issue100-transport-words-old")
+	old.turns = []issue82Turn{
+		func(context.Context, *issue82Session, string) (runtime.TurnSummary, error) {
+			return runtime.TurnSummary{}, truncErr
+		},
+		func(tctx context.Context, s *issue82Session, prompt string) (runtime.TurnSummary, error) {
+			assert.Contains(t, prompt, "Avoid oversized patches")
+			return issue100CompleteWork(t, tctx, s, "tc-complete")
+		},
+	}
+	reopened := newIssue82Session("issue100-transport-words-reopened", func(tctx context.Context, s *issue82Session, _ string) (runtime.TurnSummary, error) {
+		return issue100CompleteWork(t, tctx, s, "tc-reopened")
+	})
+	opener := &issue82Opener{sessions: []*issue82Session{old, reopened}}
+	var events []runtime.Event
+
+	res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+		Opener:      opener,
+		Prompt:      "ORIGINAL_TASK",
+		RetryPolicy: issue100RetryPolicy(),
+		OnEvent:     func(ev runtime.Event) { events = append(events, ev) },
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
+	assert.Len(t, opener.opened, 1)
+	assert.Equal(t, 2, old.promptCount())
+	assert.Equal(t, 0, reopened.promptCount())
+	assert.Contains(t, old.promptAt(1), "Avoid oversized patches")
+	warnings := issue82Warnings(events)
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0].Text, "1/3")
+	assert.NotContains(t, warnings[0].Text, "harness transport disconnected")
+}
+
+func TestIssue100_TruncationAfterTransportReopenUsesActiveSession(t *testing.T) {
+	closedErr := errors.New("RunTurn called on closed original session")
+	old := newIssue82Session("issue100-reopen-old")
+	old.turns = []issue82Turn{
+		func(context.Context, *issue82Session, string) (runtime.TurnSummary, error) {
+			return runtime.TurnSummary{}, io.ErrUnexpectedEOF
+		},
+		func(context.Context, *issue82Session, string) (runtime.TurnSummary, error) {
+			return runtime.TurnSummary{}, closedErr
+		},
+	}
+	truncErr := issue100HarnessError(500, "Incomplete response returned, reason: max_output_tokens")
+	reopened := newIssue82Session("issue100-reopen-new")
+	reopened.turns = []issue82Turn{
+		func(context.Context, *issue82Session, string) (runtime.TurnSummary, error) {
+			return runtime.TurnSummary{}, truncErr
+		},
+		func(tctx context.Context, s *issue82Session, prompt string) (runtime.TurnSummary, error) {
+			assert.Contains(t, prompt, "Avoid oversized patches")
+			return issue100CompleteWork(t, tctx, s, "tc-reopened")
+		},
+	}
+	opener := &issue82Opener{sessions: []*issue82Session{old, reopened}}
+	var events []runtime.Event
+
+	res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+		Opener:      opener,
+		Prompt:      "ORIGINAL_TASK",
+		RetryPolicy: issue100RetryPolicy(),
+		OnEvent:     func(ev runtime.Event) { events = append(events, ev) },
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
+	require.Len(t, opener.opened, 2)
+	assert.Equal(t, "issue100-reopen-old", opener.opened[1].ResumeSessionID)
+	assert.Equal(t, 1, old.promptCount())
+	assert.Equal(t, 2, reopened.promptCount())
+	assert.Contains(t, reopened.promptAt(1), "Avoid oversized patches")
+	warnings := issue82Warnings(events)
+	require.Len(t, warnings, 2)
+	assert.Contains(t, warnings[0].Text, "harness transport disconnected")
+	assert.Contains(t, warnings[1].Text, "1/3")
+	assert.Equal(t, truncErr.Error(), warnings[1].ErrorMessage)
+}
+
+func TestIssue100_OrdinaryTransportReopenWithoutTruncation(t *testing.T) {
+	old := newIssue82Session("issue100-ordinary-old", func(context.Context, *issue82Session, string) (runtime.TurnSummary, error) {
+		return runtime.TurnSummary{}, io.ErrUnexpectedEOF
+	})
+	reopened := newIssue82Session("issue100-ordinary-new", func(tctx context.Context, s *issue82Session, _ string) (runtime.TurnSummary, error) {
+		return issue100CompleteWork(t, tctx, s, "tc-reopened")
+	})
+	opener := &issue82Opener{sessions: []*issue82Session{old, reopened}}
+	var events []runtime.Event
+
+	res, err := RunWorkPhase(context.Background(), WorkSessionConfig{
+		Opener:      opener,
+		Prompt:      "ORIGINAL_TASK",
+		RetryPolicy: issue100RetryPolicy(),
+		OnEvent:     func(ev runtime.Event) { events = append(events, ev) },
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, OutcomeSucceeded, res.Outcome.Status)
+	require.Len(t, opener.opened, 2)
+	assert.Equal(t, "issue100-ordinary-old", opener.opened[1].ResumeSessionID)
+	assert.Equal(t, 1, old.promptCount())
+	assert.Equal(t, 1, reopened.promptCount())
+	warnings := issue82Warnings(events)
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0].Text, "harness transport disconnected")
 }

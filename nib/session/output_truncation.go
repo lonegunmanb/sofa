@@ -17,6 +17,19 @@ var (
 		"unknown parameter",
 		"unrecognized",
 	}
+	outputTruncationValidationPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\binvalid\s+['"]?[a-z0-9_.-]+['"]?\s*:`),
+		regexp.MustCompile(`(?i)\bparameter\s+['"]?[a-z0-9_.-]+['"]?\s+(?:exceeds|is|must|should|cannot)\b`),
+		regexp.MustCompile(`(?i)\b(?:below|above)\s+the\s+(?:minimum|maximum)\b`),
+		regexp.MustCompile(`(?i)\bexceeds\s+the\s+model(?:['’]s)?\s+allowed\b`),
+	}
+	outputTruncationCapturedOutputMarkers = []string{
+		"captured tool stderr",
+		"captured tool stdout",
+		"captured tool output",
+		"captured stderr",
+		"captured stdout",
+	}
 	outputTruncationContextSubstrings = []string{
 		"incomplete",
 		"reason",
@@ -32,8 +45,9 @@ var (
 		"output tokens limit",
 	}
 	outputTruncationReasonPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)(?:(?:stop_|finish_)?reason["']?\s*:\s*["']?max_tokens\b|finish_reason["']?\s*:\s*["']?length\b)`),
-		regexp.MustCompile(`(?i)(?:finish_reason_max_tokens|stop_reason_max_tokens)`),
+		regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.-])(?:(?:stop_|finish_)?reason["']?\s*:\s*["']?max_tokens\b["']?|finish_reason["']?\s*:\s*["']?length\b["']?)(?:\s*(?:$|[.,;)\]}]))`),
+		regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.-])(?:finish_reason_max_tokens|stop_reason_max_tokens)\b`),
+		regexp.MustCompile(`(?i)\bincomplete\s+response\s+returned\b\s*(?:[(\[]\s*(?:reason\s*[:=]\s*)?["']?(?:max_tokens|max_output_tokens|length)["']?\s*[)\]]|[,;:-]\s*(?:reason\s*[:=]\s*)?["']?(?:max_tokens|max_output_tokens|length)["']?\s*(?:$|[.;)\]}]))`),
 	}
 )
 
@@ -42,22 +56,43 @@ var (
 // rejected first so HTTP 400 errors mentioning max_output_tokens are never mistaken for truncation.
 func isOutputTruncatedMessage(message string) bool {
 	lower := strings.ToLower(strings.TrimSpace(message))
-	if lower == "" || containsAnySubstring(lower, outputTruncationValidationSubstrings) {
+	if lower == "" {
 		return false
 	}
-	if strings.Contains(lower, "max_output_tokens") &&
-		containsAnySubstring(lower, outputTruncationContextSubstrings) {
+	primary := primaryOutputTruncationDiagnostic(lower)
+	if primary == "" || containsAnySubstring(primary, outputTruncationValidationSubstrings) {
+		return false
+	}
+	for _, pattern := range outputTruncationValidationPatterns {
+		if pattern.MatchString(primary) {
+			return false
+		}
+	}
+	if strings.Contains(primary, "max_output_tokens") &&
+		containsAnySubstring(primary, outputTruncationContextSubstrings) {
 		return true
 	}
-	if containsAnySubstring(lower, outputTruncationLimitSubstrings) {
+	if containsAnySubstring(primary, outputTruncationLimitSubstrings) {
 		return true
 	}
 	for _, pattern := range outputTruncationReasonPatterns {
-		if pattern.MatchString(lower) {
+		if pattern.MatchString(primary) {
 			return true
 		}
 	}
 	return false
+}
+
+// primaryOutputTruncationDiagnostic keeps the provider diagnostic and drops captured tool output
+// appended to it, so tool stderr text such as "invalid patch:" cannot suppress truncation recovery.
+func primaryOutputTruncationDiagnostic(lower string) string {
+	cut := len(lower)
+	for _, marker := range outputTruncationCapturedOutputMarkers {
+		if idx := strings.Index(lower, marker); idx >= 0 && idx < cut {
+			cut = idx
+		}
+	}
+	return strings.TrimSpace(lower[:cut])
 }
 
 // isOutputTruncatedError accepts only internal/unspecified harness errors whose message matches the
