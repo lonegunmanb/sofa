@@ -76,3 +76,8 @@ This repository implements **sofa (SOftware FActory)** (`github.com/lonegunmanb/
   - Never rely on LLM prompts to enforce filesystem permissions, branch protection, or QC pass/fail gates.
   - Always register `work_branch` ownership before creating branches from a pinned commit SHA.
   - Enforce execution epoch checks on every checkpoint write and node result publication.
+
+## 6. Canonical Self-Hosting HCL Workflow Template
+
+- When drafting ANY new `sofa` self-hosting feature-slice or issue-fix `*.sofa.hcl` workflow, ALWAYS derive it from `docs/templates/self-host-worker.sofa.hcl` and `docs/templates/variables.sofa.hcl` (never commit `*.auto.sofavars` or credentials).
+- That template is the single source of truth for: `localhost/sofa-dev:go1.27-node22` + read-only `/go/pkg/mod`, `checkpoint_interval = "30m"` / `checkpoint_every_tool_calls = 600`, `skills = ["golang-refactoring", "golang-gopls"]`, `max_qc_rounds = 8` / `duo_review` `max_arbitrations = 2`, pre-edit `## Old-Path Parity Table` in `plan.md`, mandatory negative/adversarial tests in `tasks.md`, 2-minute pre-submit self-diff audit, mandatory `## Production Wiring` & `## Rerun & Compat Tests` slots in `summary.md`, fast targeted `-run` test loop (leaving full `scripts/check-go-quality.go` to the QC Gatekeeper), and restrained QC criteria.
