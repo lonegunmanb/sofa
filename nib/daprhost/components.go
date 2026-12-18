@@ -27,6 +27,15 @@ const (
 	PubSubTypeRedis = "pubsub.redis"
 
 	masterKeyJSONField = "masterEncryptionKey"
+
+	// SQLite tuning for embedded daprd components. Dapr v1.19's nameresolution.sqlite cleanup
+	// predicate is inverted (it deletes fresh hosts and keeps expired rows); disabling the sweep
+	// with cleanupInterval=0s prevents the 60-minute self-eviction while ResolveID still filters
+	// stale rows by updateInterval. Generous timeout/busyTimeout absorb transient SQLite contention.
+	sqliteTimeout                 = "10s"
+	sqliteBusyTimeout             = "5s"
+	nameResolutionUpdateInterval  = "30s"
+	nameResolutionCleanupInterval = "0s"
 )
 
 // PubSubOptions configures the Dapr Pub/Sub component rendered into components/pubsub.yaml.
@@ -241,6 +250,8 @@ func stateStoreManifest(dbURI string) componentManifest {
 						Key:  masterKeyJSONField,
 					},
 				},
+				{Name: "timeout", Value: sqliteTimeout},
+				{Name: "busyTimeout", Value: sqliteBusyTimeout},
 			},
 		},
 		Auth: &componentAuthSpec{
@@ -338,6 +349,10 @@ func WriteNameResolutionConfig(stateDir, dbPath string) (string, error) {
 				Version:   "v1",
 				Configuration: map[string]string{
 					"connectionString": filepath.ToSlash(absDBPath),
+					"timeout":          sqliteTimeout,
+					"busyTimeout":      sqliteBusyTimeout,
+					"updateInterval":   nameResolutionUpdateInterval,
+					"cleanupInterval":  nameResolutionCleanupInterval,
 				},
 			},
 		},
