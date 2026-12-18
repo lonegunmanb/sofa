@@ -148,7 +148,7 @@ locals {
 
   go_qc_criteria = {
     spec_and_boundary  = "RESTRAINED QC SCOPE (NON-NEGOTIABLE): Inspect summary.md (including `## Production Wiring` and `## Rerun & Compat Tests`) and git diff against the assigned slice's ORIGINAL requirements ONLY. Verify `.golangci.yml` compliance (`funlen <= 80`, `gocognit <= 30`), `nib` boundary / git-free rules where applicable, and sibling isolation. STRICTLY FORBIDDEN: scope creep or unrequested requirements. Do NOT require in-sandbox git commit/push."
-    behavior_and_tests = "Verify existing behavior is preserved and new/modified packages have passing positive and negative/regression tests without skipped assertions. Gatekeepers (`scripts/check-go-quality.go`) have ALREADY run and passed on this exact commit — DO NOT re-run `scripts/check-go-quality.go` or full-repo `go test ./...`; only run fast targeted `go test` on changed packages or minimal reproduction overlays when needed."
+    behavior_and_tests = "Verify existing behavior is preserved and new/modified packages have meaningful positive and negative/regression tests without skipped assertions (by reading the diff and test code). Gatekeepers (`scripts/check-go-quality.go`) have ALREADY run and passed ALL existing unit/integration tests for every affected package (with `-race`, `golangci-lint`, and `nibboundary`) on this exact frozen commit — DO NOT re-run `scripts/check-go-quality.go` or ANY existing `go test` suites! Only execute your own NEW minimal reproduction/adversarial overlay tests when you suspect a real defect."
   }
 }
 
