@@ -69,7 +69,7 @@ func (s attemptScope) segment() string {
 
 func (s attemptScope) scopeBranch(branch string) string {
 	trimmed := strings.TrimSpace(branch)
-	if !isManagedSofaBranch(trimmed) {
+	if !isManagedSofaBranch(trimmed) || isDurableBaseAnchor(trimmed) {
 		return trimmed
 	}
 	segments := strings.Split(trimmed, "/")
@@ -95,7 +95,7 @@ func (s attemptScope) scopeBranch(branch string) string {
 // generation or attempt destination.
 func (s attemptScope) scopeBranchWrite(branch string) (string, error) {
 	trimmed := strings.TrimSpace(branch)
-	if !isManagedSofaBranch(trimmed) {
+	if !isManagedSofaBranch(trimmed) || isDurableBaseAnchor(trimmed) {
 		return trimmed, nil
 	}
 	segments := strings.Split(trimmed, "/")
@@ -146,6 +146,12 @@ func (s attemptScope) scopeBlobKeyWrite(key string) (string, error) {
 
 func isManagedSofaBranch(branch string) bool {
 	return strings.HasPrefix(branch, "sofa/") && strings.Count(branch, "/") >= 3
+}
+
+// isDurableBaseAnchor reports whether branch is a shared anti-GC anchor published by RunActor.
+// Anchors are immutable per (run, node, base SHA) and must be fetched verbatim by every attempt.
+func isDurableBaseAnchor(branch string) bool {
+	return strings.HasPrefix(branch, "sofa/base/")
 }
 
 func isAttemptScopeSegment(segment string) bool {
