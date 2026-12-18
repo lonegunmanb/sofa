@@ -154,6 +154,10 @@ func accumulateSessionRuntimeLine(digest *runtimeDigest, raw string) *runtimeDig
 	if err := json.Unmarshal([]byte(line), &ev); err != nil {
 		return digest
 	}
+	return accumulateSessionRuntimeLogEvent(digest, ev)
+}
+
+func accumulateSessionRuntimeLogEvent(digest *runtimeDigest, ev daemon.LogEvent) *runtimeDigest {
 	phase := phaseForSessionRole(ev.SessionRole)
 	if phase == "" {
 		return digest

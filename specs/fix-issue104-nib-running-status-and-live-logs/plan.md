@@ -55,7 +55,8 @@
 | `internal/actor/run/work_promotion.go` | sibling worker | no |
 | `internal/actor/run/nib_terminal_ack.go` | sibling worker | no |
 | `internal/actor/run/nib_task_bridge.go` | sibling worker | no |
-| `internal/worker/runner/sofa_*_executor.go` | sibling runner | no |
+| `internal/worker/runner/sofa_merge_executor.go` | sibling worker (merge base ref handling) | no |
+| `internal/worker/runner/sofa_worker_executor.go` | this slice (harness event payload enrichment only: `session_id`, `model`, `usage`) | yes |
 | `nib/actor/task/**`, `nib/actor/gen/task/**` | this slice | yes |
 | `nib/worker/**` | this slice | yes |
 | `nib/client/**`, `nib/server/**` | this slice | yes |

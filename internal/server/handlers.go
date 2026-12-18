@@ -1340,6 +1340,7 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		writeNibProxyOrInternalError(w, err)
 		return
 	}
+	s.applyNibTaskRuntime(r.Context(), runID, canonical, &summary, &detail)
 
 	// RunActor-owned trap gates (merge hosts, closed-PR workers) are parked on the run, so they are
 	// projected into the node view here; the lookup is scoped to this node and never scans the run.
@@ -1686,10 +1687,6 @@ func writeNodeLogs(w http.ResponseWriter, body []byte, truncated bool) {
 }
 
 func (s *Server) handleGetNodeLogs(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.BlobStore == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "blob store unavailable")
-		return
-	}
 	runID := chi.URLParam(r, "run_id")
 	nodeAddr := decodeNodeIDParam(r)
 
@@ -1717,21 +1714,7 @@ func (s *Server) handleGetNodeLogs(w http.ResponseWriter, r *http.Request) {
 
 	// Explicit ?epoch= keeps single-shard semantics (404 for an unarchived shard).
 	if rawEpoch := strings.TrimSpace(r.URL.Query().Get("epoch")); rawEpoch != "" {
-		epoch, parseErr := strconv.ParseUint(rawEpoch, 10, 64)
-		if parseErr != nil || epoch == 0 {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid epoch %q", rawEpoch))
-			return
-		}
-		body, readErr := s.readNodeLogShard(r.Context(), runID, canonical, epoch)
-		if readErr != nil {
-			if errors.Is(readErr, blob.ErrNotFound) {
-				writeJSONError(w, http.StatusNotFound, fmt.Sprintf("logs not found for %s epoch %d", canonical, epoch))
-				return
-			}
-			writeJSONError(w, http.StatusInternalServerError, readErr.Error())
-			return
-		}
-		writeNodeLogs(w, normalizeNDJSONShard(body), false)
+		s.serveNodeLogsEpoch(w, r, runID, canonical, nodeAddr, sum, rawEpoch)
 		return
 	}
 
@@ -1750,12 +1733,57 @@ func (s *Server) handleGetNodeLogs(w http.ResponseWriter, r *http.Request) {
 		tailLines = parsed
 	}
 
+	if handled, nimErr := s.serveNibNodeLogs(w, r, runID, canonical, nodeAddr, sum, 0, tailLines); nimErr != nil {
+		writeNibProxyOrInternalError(w, nimErr)
+		return
+	} else if handled {
+		return
+	}
+	if s.cfg.BlobStore == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "blob store unavailable")
+		return
+	}
+
 	// Seamless cross-epoch view: unarchived shards are skipped, never surfaced as 404.
 	if tailLines > 0 {
 		s.writeNodeLogTail(r.Context(), w, runID, canonical, currentEpoch, tailLines)
 		return
 	}
 	s.streamNodeLogs(r.Context(), w, runID, canonical, currentEpoch)
+}
+
+func (s *Server) serveNodeLogsEpoch(
+	w http.ResponseWriter,
+	r *http.Request,
+	runID, canonical, originalAddr string,
+	sum *run.NodeRunSummary,
+	rawEpoch string,
+) {
+	epoch, parseErr := strconv.ParseUint(rawEpoch, 10, 64)
+	if parseErr != nil || epoch == 0 {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid epoch %q", rawEpoch))
+		return
+	}
+	if handled, nimErr := s.serveNibNodeLogs(w, r, runID, canonical, originalAddr, sum, epoch, 0); nimErr != nil {
+		writeNibProxyOrInternalError(w, nimErr)
+		return
+	} else if handled {
+		return
+	}
+	if s.cfg.BlobStore == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "blob store unavailable")
+		return
+	}
+	body, readErr := s.readNodeLogShard(r.Context(), runID, canonical, epoch)
+	if readErr != nil {
+		if errors.Is(readErr, blob.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("logs not found for %s epoch %d", canonical, epoch))
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, readErr.Error())
+		return
+	}
+	writeNodeLogs(w, normalizeNDJSONShard(body), false)
 }
 
 // streamNodeLogs delivers the seamless cross-epoch NDJSON view shard by shard in ascending epoch

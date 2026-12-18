@@ -2338,18 +2338,21 @@ func forwardHarnessEvents(ctx context.Context, sink nibworker.EventSink, secrets
 }
 
 type harnessEventPayload struct {
-	EventID      string          `json:"event_id,omitempty"`
-	Kind         string          `json:"kind"`
-	MessageID    string          `json:"message_id,omitempty"`
-	ToolCallID   string          `json:"tool_call_id,omitempty"`
-	ToolName     string          `json:"tool_name,omitempty"`
-	SubagentName string          `json:"subagent_name,omitempty"`
-	Text         string          `json:"text,omitempty"`
-	Arguments    json.RawMessage `json:"arguments,omitempty"`
-	Result       json.RawMessage `json:"result,omitempty"`
-	Error        string          `json:"error,omitempty"`
-	SessionRole  string          `json:"session_role,omitempty"`
-	Round        int             `json:"round,omitempty"`
+	EventID      string                     `json:"event_id,omitempty"`
+	Kind         string                     `json:"kind"`
+	MessageID    string                     `json:"message_id,omitempty"`
+	ToolCallID   string                     `json:"tool_call_id,omitempty"`
+	ToolName     string                     `json:"tool_name,omitempty"`
+	SubagentName string                     `json:"subagent_name,omitempty"`
+	Text         string                     `json:"text,omitempty"`
+	Arguments    json.RawMessage            `json:"arguments,omitempty"`
+	Result       json.RawMessage            `json:"result,omitempty"`
+	Error        string                     `json:"error,omitempty"`
+	SessionRole  string                     `json:"session_role,omitempty"`
+	Round        int                        `json:"round,omitempty"`
+	SessionID    string                     `json:"session_id,omitempty"`
+	Model        string                     `json:"model,omitempty"`
+	Usage        *harnessruntime.TokenUsage `json:"usage,omitempty"`
 }
 
 func harnessEventPayloadFor(event harnessruntime.Event, secrets nibworker.SecretAccess) harnessEventPayload {
@@ -2377,7 +2380,18 @@ func harnessEventPayloadFor(event harnessruntime.Event, secrets nibworker.Secret
 		Error:        strictScrub(event.ErrorMessage),
 		SessionRole:  scrub(event.SessionRole),
 		Round:        event.Round,
+		SessionID:    scrub(event.SessionID),
+		Model:        scrub(event.Model),
+		Usage:        cloneTokenUsage(event.Usage),
 	}
+}
+
+func cloneTokenUsage(usage *harnessruntime.TokenUsage) *harnessruntime.TokenUsage {
+	if usage == nil {
+		return nil
+	}
+	cloned := *usage
+	return &cloned
 }
 
 func scrubSecretValue(secrets nibworker.SecretAccess, value string) string {

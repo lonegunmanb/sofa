@@ -17,6 +17,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/session"
 )
 
@@ -211,9 +212,6 @@ func (s *Server) MCPNodeLogs(ctx context.Context, q mcpserver.NodeLogsQuery) (*m
 	if s.cfg.Backend == nil {
 		return nil, errMCPBackendUnavailable
 	}
-	if s.cfg.BlobStore == nil {
-		return nil, errors.New("blob store unavailable")
-	}
 	runID := strings.TrimSpace(q.RunID)
 	state, err := s.cfg.Backend.GetRunState(ctx, runID)
 	if err != nil {
@@ -239,6 +237,22 @@ func (s *Server) MCPNodeLogs(ctx context.Context, q mcpserver.NodeLogsQuery) (*m
 	}
 	if tailLines > mcpserver.MaxTailLines {
 		tailLines = mcpserver.MaxTailLines
+	}
+	if page, found, nimErr := s.projectNibNodeLogs(ctx, runID, canonical, strings.TrimSpace(q.NodeAddr), summary, q.Epoch, tailLines); nimErr != nil {
+		return nil, nimErr
+	} else if found {
+		if q.Epoch > 0 && !page.HasEpoch {
+			return nil, blob.ErrNotFound
+		}
+		return &mcpserver.NodeLogsPage{
+			NodeAddr:  canonical,
+			Epoch:     page.Epoch,
+			Lines:     page.Lines,
+			Truncated: page.Truncated,
+		}, nil
+	}
+	if s.cfg.BlobStore == nil {
+		return nil, errors.New("blob store unavailable")
 	}
 
 	if q.Epoch > 0 {

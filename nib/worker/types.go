@@ -85,8 +85,14 @@ type Options struct {
 	HostHelpers        map[string]HostHelperRegistration
 	LLMProxy           *LLMProxyOptions
 	EventSink          executor.EventSink
+	TaskEventSink      TaskEventSink
 	Clock              func() time.Time
 	OnProcessIDChanged func(oldID, newID string)
+}
+
+// TaskEventSink accepts fenced work-plane task events for one assignment.
+type TaskEventSink interface {
+	EmitTaskEvent(ctx context.Context, event task.TaskEvent) error
 }
 
 // StartTaskReq is the dispatch payload sent to a worker's start_task endpoint.

@@ -12,6 +12,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/client"
 )
 
@@ -20,6 +21,8 @@ const (
 	defaultWSClientBuffer = 512
 	// TopicTaskEvents carries work-plane task lifecycle frames.
 	TopicTaskEvents = "nib.task.events"
+	// TopicTaskLogs carries high-volume fenced task log/runtime frames.
+	TopicTaskLogs = task.TopicTaskLogs
 )
 
 // WSEvent is the unified live event envelope streamed over /api/v1/ws.

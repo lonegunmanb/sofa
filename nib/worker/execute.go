@@ -41,6 +41,7 @@ func (w *TaskWorker) runTask(act *activeTask) {
 	if !w.beginExecution(act) {
 		return
 	}
+	w.emitTaskStarted(act)
 	outcome, execErr := w.executors.Execute(act.ctx, act.assign, rt)
 	rt.finalizeEvents()
 	outcome = normalizeOutcome(outcome, execErr, w.opts.Clock(), act.secrets)
@@ -479,7 +480,7 @@ func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
 		assign:     act.assign,
 		pauseCh:    act.pauseCh,
 		secrets:    act.secrets,
-		events:     newScrubbingEventSink(w.opts.EventSink, act.secrets),
+		events:     newScrubbingEventSink(newTaskRuntimeEventSink(w, act), act.secrets),
 		proxy:      act.proxy,
 		sessions:   act.sessions,
 		hostHelper: newHostHelperState(),

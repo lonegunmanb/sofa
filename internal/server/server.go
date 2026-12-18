@@ -22,6 +22,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/version"
+	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 )
@@ -166,6 +167,7 @@ type RouterExtension func(r chi.Router)
 type Server struct {
 	cfg                Config
 	nib                *nibProxy
+	nibOnce            sync.Once
 	hub                *WSHub
 	ticketSigner       *previewTicketSigner
 	uploadTicketSigner *planUploadTicketSigner
@@ -190,6 +192,11 @@ type Server struct {
 	// It is guarded by mcpQuotaMu and drains itself on the first check that sees the run durably.
 	mcpQuotaMu           sync.Mutex
 	mcpQuotaReservations map[string]struct{}
+
+	taskEvents       *task.TaskEventBuffer
+	taskEventsOnce   sync.Once
+	taskBridgeCancel context.CancelFunc
+	taskBridgeDone   chan struct{}
 
 	mu              sync.Mutex
 	started         bool
@@ -247,6 +254,7 @@ func New(cfg Config) (*Server, error) {
 	s := &Server{
 		cfg:                cfg,
 		nib:                newNibProxy(cfg.NibClient, cfg.Workers),
+		taskEvents:         task.NewTaskEventBuffer(nibTaskEventMaxTasks, nibTaskEventMaxPerTask),
 		hub:                NewWSHub(defaultWSClientBuffer),
 		ticketSigner:       signer,
 		uploadTicketSigner: uploadTickets,
@@ -296,10 +304,18 @@ func New(cfg Config) (*Server, error) {
 // nibProxy returns the control-plane nib/client adapter. Direct Server literals in
 // tests may not pass through New, so a missing instance is derived from Config.
 func (s *Server) nibProxy() *nibProxy {
+	if s == nil {
+		return newNibProxy(nil, nil)
+	}
 	if s.nib != nil {
 		return s.nib
 	}
-	return newNibProxy(s.cfg.NibClient, s.cfg.Workers)
+	s.nibOnce.Do(func() {
+		if s.nib == nil {
+			s.nib = newNibProxy(s.cfg.NibClient, s.cfg.Workers)
+		}
+	})
+	return s.nib
 }
 
 // buildInfo returns the /api/v1/version payload injected through Config.Build.
@@ -672,6 +688,9 @@ func (s *Server) InternalAddr() string {
 // event out to WebSocket subscribers. Daemon tool-log events are high frequency and never affect a
 // run projection, so they must not invalidate.
 func (s *Server) HandlePubSubEvent(ctx context.Context, topic string, rawData []byte) error {
+	if topic == task.TopicTaskLogs {
+		return s.handleNibTaskLogsPayload(ctx, rawData)
+	}
 	if topic == run.DefaultRunEventsTopic {
 		var meta struct {
 			RunID string `json:"run_id"`
@@ -782,6 +801,7 @@ func (s *Server) startPublicLocked(ctx context.Context) error {
 	s.publicErr = pubErr
 	s.publicStarted = true
 	s.started = true
+	s.startNibTaskEventBridgeLocked()
 	return nil
 }
 
@@ -828,6 +848,7 @@ func (s *Server) StopPublic(ctx context.Context) error {
 	}
 	s.mu.Unlock()
 
+	s.stopNibTaskEventBridge()
 	s.hub.Close()
 	// MCP sessions are pinned to the public listener's lifetime: closing them here guarantees that a
 	// StopPublic drain also terminates every in-flight Streamable HTTP session instead of leaking it.
@@ -861,6 +882,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.started && !s.publicStarted && !s.internalStarted {
 		s.mu.Unlock()
+		s.stopNibTaskEventBridge()
 		s.hub.Close()
 		s.closeMCP()
 		return nil
@@ -877,6 +899,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	s.publicHTTP = nil
 	s.mu.Unlock()
 
+	s.stopNibTaskEventBridge()
 	s.hub.Close()
 	s.closeMCP()
 
