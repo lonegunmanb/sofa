@@ -209,6 +209,10 @@ func (*pauseWorkerTasks) BindLease(context.Context, *task.BindLeaseReq) (*task.B
 	return &task.BindLeaseResp{Accepted: true}, nil
 }
 
+func (*pauseWorkerTasks) StartExecution(context.Context, *task.StartExecutionReq) (*task.StartExecutionResp, error) {
+	return &task.StartExecutionResp{Accepted: true, Status: model.TaskStatusRunning}, nil
+}
+
 func (p *pauseWorkerTasks) Checkpoint(context.Context, *task.CheckpointReq) (*task.CheckpointResp, error) {
 	p.checkpointCalls.Add(1)
 	return nil, context.DeadlineExceeded

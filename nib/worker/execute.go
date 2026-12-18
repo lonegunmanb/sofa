@@ -23,6 +23,12 @@ import (
 	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 )
 
+const (
+	executionStartRetryInitial = 10 * time.Millisecond
+	executionStartRetryMax     = time.Second
+	executionStartMaxAttempts  = 5
+)
+
 func (w *TaskWorker) runTask(act *activeTask) {
 	defer close(act.done)
 	defer w.removeActive(act)
@@ -32,6 +38,9 @@ func (w *TaskWorker) runTask(act *activeTask) {
 	rt := newTaskRuntime(w, act)
 	defer rt.closeHostHelper()
 	defer rt.finalizeEvents()
+	if !w.beginExecution(act) {
+		return
+	}
 	outcome, execErr := w.executors.Execute(act.ctx, act.assign, rt)
 	rt.finalizeEvents()
 	outcome = normalizeOutcome(outcome, execErr, w.opts.Clock(), act.secrets)
@@ -51,6 +60,83 @@ func (w *TaskWorker) runTask(act *activeTask) {
 		return
 	}
 	w.settleTask(act, outcome)
+}
+
+func (w *TaskWorker) beginExecution(act *activeTask) bool {
+	if act == nil {
+		return false
+	}
+	if w.opts.Tasks == nil {
+		w.markExecutionFenced(act)
+		return false
+	}
+	req := &task.StartExecutionReq{
+		TaskID:     act.assign.TaskID,
+		Generation: act.assign.Generation,
+		Attempt:    act.assign.Attempt,
+		LeaseID:    act.assign.LeaseID,
+	}
+	backoff := executionStartRetryInitial
+	for attempt := 1; attempt <= executionStartMaxAttempts; attempt++ {
+		ctx, cancel := context.WithTimeout(act.ctx, protocol.DefaultStepRPCTimeout)
+		resp, err := w.opts.Tasks.StartExecution(ctx, req)
+		cancel()
+		if err == nil && resp != nil && resp.Accepted {
+			return true
+		}
+		if err == nil {
+			reason := "task actor returned no response"
+			if resp != nil && strings.TrimSpace(resp.Reason) != "" {
+				reason = resp.Reason
+			}
+			w.markExecutionFenced(act)
+			slog.Warn("nib worker: execution start rejected",
+				"task_id", req.TaskID,
+				"generation", req.Generation,
+				"attempt", req.Attempt,
+				"lease_id", req.LeaseID,
+				"reason", reason,
+			)
+			return false
+		}
+		if act.ctx.Err() != nil || attempt == executionStartMaxAttempts {
+			w.markExecutionFenced(act)
+			slog.Error("nib worker: execution start failed",
+				"task_id", req.TaskID,
+				"generation", req.Generation,
+				"attempt", req.Attempt,
+				"lease_id", req.LeaseID,
+				"attempts", attempt,
+				"error", err,
+			)
+			return false
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-act.ctx.Done():
+			timer.Stop()
+			w.markExecutionFenced(act)
+			return false
+		case <-timer.C:
+		}
+		if backoff < executionStartRetryMax {
+			backoff *= 2
+			if backoff > executionStartRetryMax {
+				backoff = executionStartRetryMax
+			}
+		}
+	}
+	w.markExecutionFenced(act)
+	return false
+}
+
+func (w *TaskWorker) markExecutionFenced(act *activeTask) {
+	if act == nil {
+		return
+	}
+	w.mu.Lock()
+	act.fenced = true
+	w.mu.Unlock()
 }
 
 func normalizeOutcome(outcome executor.Outcome, execErr error, now time.Time, sec *secrets.ResolvedSecrets) executor.Outcome {

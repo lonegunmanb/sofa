@@ -40,6 +40,15 @@ const (
 	CheckpointRejected CheckpointOutcome = "rejected"
 )
 
+// StartExecutionOutcome is the total execution-start fence verdict.
+type StartExecutionOutcome string
+
+const (
+	StartExecutionAccepted StartExecutionOutcome = "accepted"
+	StartExecutionStale    StartExecutionOutcome = "stale"
+	StartExecutionRejected StartExecutionOutcome = "rejected"
+)
+
 // CompleteOutcome is the total terminal settlement verdict.
 type CompleteOutcome string
 
@@ -162,6 +171,7 @@ type TaskDomain interface {
 	actorspec.Domain
 	SubmitTask(req *tasktypes.SubmitTaskReq) SubmitOutcome
 	Checkpoint(req *tasktypes.CheckpointReq) CheckpointOutcome
+	StartExecution(req *tasktypes.StartExecutionReq) StartExecutionOutcome
 	BindLease(req *tasktypes.BindLeaseReq) BindOutcome
 	WorkerDead(req *tasktypes.WorkerDeadReq) WorkerDeadOutcome
 	CompleteTask(req *tasktypes.CompleteTaskReq) CompleteOutcome
@@ -219,6 +229,21 @@ func OnCheckpoint(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktyp
 	case CheckpointRejected:
 	}
 	return actorspec.DomainResp[*tasktypes.CheckpointResp]()
+}
+
+// OnStartExecution promotes a bound lease to RUNNING as soon as the worker begins execution.
+//
+//sofa:rpc method=StartExecution req=*tasktypes.StartExecutionReq resp=*tasktypes.StartExecutionResp
+func OnStartExecution(s *actorspec.Ctx, ctrl *TaskCtrl, dom TaskDomain, req *tasktypes.StartExecutionReq) *tasktypes.StartExecutionResp {
+	outcome := actorspec.Eval[StartExecutionOutcome](dom.StartExecution(req))
+	switch outcome {
+	case StartExecutionAccepted:
+		ctrl.Status = "RUNNING"
+		ctrl.LeaseHeld = true
+	case StartExecutionStale:
+	case StartExecutionRejected:
+	}
+	return actorspec.DomainResp[*tasktypes.StartExecutionResp]()
 }
 
 // OnBindLease binds a registry-granted lease to the next attempt.

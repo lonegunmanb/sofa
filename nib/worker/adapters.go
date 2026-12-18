@@ -102,6 +102,15 @@ func (c DaprTaskClient) BindLease(ctx context.Context, req *task.BindLeaseReq) (
 	return &resp, nil
 }
 
+// StartExecution implements TaskClient.
+func (c DaprTaskClient) StartExecution(ctx context.Context, req *task.StartExecutionReq) (*task.StartExecutionResp, error) {
+	var resp task.StartExecutionResp
+	if err := c.invoke(ctx, req.TaskID, "StartExecution", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // Checkpoint implements TaskClient.
 func (c DaprTaskClient) Checkpoint(ctx context.Context, req *task.CheckpointReq) (*task.CheckpointResp, error) {
 	var resp task.CheckpointResp

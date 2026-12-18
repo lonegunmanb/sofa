@@ -78,6 +78,19 @@ func (l *TaskLogic) Checkpoint(_ TaskCtrl, dom TaskDomain, req *tasktypes.Checkp
 	}
 }
 
+// StartExecution promotes a bound lease to RUNNING at execution start.
+func (l *TaskLogic) StartExecution(_ TaskCtrl, dom TaskDomain, req *tasktypes.StartExecutionReq) (TaskDomain, StartExecutionOutcome, *tasktypes.StartExecutionResp, error) {
+	verdict, resp := taskdomain.StartExecution(&dom, req, l.clock())
+	switch verdict {
+	case taskdomain.StartExecutionAccepted:
+		return dom, StartExecutionAccepted, resp, nil
+	case taskdomain.StartExecutionStale:
+		return dom, StartExecutionStale, resp, nil
+	default:
+		return dom, StartExecutionRejected, resp, nil
+	}
+}
+
 // BindLease binds a registry-granted lease to the task's next attempt.
 func (l *TaskLogic) BindLease(_ TaskCtrl, dom TaskDomain, req *tasktypes.BindLeaseReq) (TaskDomain, BindOutcome, *tasktypes.BindLeaseResp, error) {
 	verdict, resp := taskdomain.BindLease(&dom, req, l.clock())

@@ -49,6 +49,7 @@ type RegistryClient interface {
 // TaskClient is the worker-side boundary over TaskActor.
 type TaskClient interface {
 	BindLease(ctx context.Context, req *task.BindLeaseReq) (*task.BindLeaseResp, error)
+	StartExecution(ctx context.Context, req *task.StartExecutionReq) (*task.StartExecutionResp, error)
 	Checkpoint(ctx context.Context, req *task.CheckpointReq) (*task.CheckpointResp, error)
 	CompleteTask(ctx context.Context, req *task.CompleteTaskReq) (*task.CompleteTaskResp, error)
 	WaitForHuman(ctx context.Context, req *task.WaitForHumanReq) (*task.WaitForHumanResp, error)

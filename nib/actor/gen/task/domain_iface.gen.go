@@ -50,6 +50,15 @@ const (
 	CheckpointRejected CheckpointOutcome = "rejected"
 )
 
+// StartExecutionOutcome is the generated spec-local outcome enum.
+type StartExecutionOutcome string
+
+const (
+	StartExecutionAccepted StartExecutionOutcome = "accepted"
+	StartExecutionStale    StartExecutionOutcome = "stale"
+	StartExecutionRejected StartExecutionOutcome = "rejected"
+)
+
 // CompleteOutcome is the generated spec-local outcome enum.
 type CompleteOutcome string
 
@@ -160,6 +169,7 @@ type TaskDomainLogic interface {
 	IsActorDomainLogic()
 	SubmitTask(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.SubmitTaskReq) (TaskDomain, SubmitOutcome, *tasktypes.SubmitTaskResp, error)
 	Checkpoint(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.CheckpointReq) (TaskDomain, CheckpointOutcome, *tasktypes.CheckpointResp, error)
+	StartExecution(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.StartExecutionReq) (TaskDomain, StartExecutionOutcome, *tasktypes.StartExecutionResp, error)
 	BindLease(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.BindLeaseReq) (TaskDomain, BindOutcome, *tasktypes.BindLeaseResp, error)
 	WorkerDead(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.WorkerDeadReq) (TaskDomain, WorkerDeadOutcome, *tasktypes.WorkerDeadResp, error)
 	CompleteTask(ctrl TaskCtrl, dom TaskDomain, req *tasktypes.CompleteTaskReq) (TaskDomain, CompleteOutcome, *tasktypes.CompleteTaskResp, error)
