@@ -288,6 +288,18 @@ func TestLegacyParityEvidenceValidation(t *testing.T) {
 			wantError: true,
 		},
 		{
+			name:      "evidence_owner_cell",
+			rows:      []string{"| 1 | " + rowName + " | TestQCProof (checks/a_test.go) |"},
+			files:     map[string]string{"checks/a_test.go": validSource},
+			wantError: true,
+		},
+		{
+			name:      "evidence_generic_signature",
+			rows:      []string{validRow},
+			files:     map[string]string{"checks/a_test.go": "package checks\n\nimport \"testing\"\n\nfunc TestQCProof[A any](t *testing.T) {}\n"},
+			wantError: true,
+		},
+		{
 			name:      "wrong_signature",
 			rows:      []string{validRow},
 			files:     map[string]string{"checks/a_test.go": "package checks\n\nfunc TestQCProof(t string) {}\n"},
@@ -380,11 +392,10 @@ func checklistEvidenceCell(checklist, rowName string) (string, error) {
 		if nameCol >= len(cells) || strings.TrimSpace(cells[nameCol]) != rowName {
 			continue
 		}
-		col := testCol
-		if col >= len(cells) {
-			col = len(cells) - 1
+		if testCol < 0 || testCol >= len(cells) {
+			return "", fmt.Errorf("checklist row %q lacks evidence column %d", rowName, testCol)
 		}
-		matches = append(matches, strings.TrimSpace(cells[col]))
+		matches = append(matches, strings.TrimSpace(cells[testCol]))
 	}
 	if len(matches) == 0 {
 		return "", fmt.Errorf("checklist row %q not found", rowName)
@@ -622,6 +633,9 @@ func testingImportNames(file *ast.File) map[string]bool {
 }
 
 func isRunnableTestDecl(fn *ast.FuncDecl, testingNames map[string]bool) bool {
+	if fn.Type.TypeParams != nil && len(fn.Type.TypeParams.List) > 0 {
+		return false
+	}
 	if fn.Recv != nil || fn.Body == nil || fn.Type.Params == nil || len(fn.Type.Params.List) != 1 {
 		return false
 	}
