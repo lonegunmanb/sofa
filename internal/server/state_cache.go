@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 	"golang.org/x/sync/singleflight"
 )
@@ -222,6 +224,173 @@ func cloneRunState(resp *run.GetRunStateResp) (*run.GetRunStateResp, error) {
 		return nil, err
 	}
 	var out run.GetRunStateResp
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// TaskStateReader is the narrow nib/client task snapshot surface consumed by TaskStateCache.
+type TaskStateReader interface {
+	GetTask(ctx context.Context, taskID string, generation uint64) (*task.GetTaskResp, error)
+}
+
+type cachedTaskEntry struct {
+	resp      *task.GetTaskResp
+	expiresAt time.Time
+}
+
+// TaskStateCache decorates Task reads with TTL, singleflight coalescing and generation-fence
+// invalidation. Task status is always sourced from nib/client; no local TaskActor is read.
+type TaskStateCache struct {
+	reader TaskStateReader
+	opts   StateCacheOptions
+
+	mu      sync.Mutex
+	entries map[string]cachedTaskEntry
+	gens    map[string]uint64
+	sf      singleflight.Group
+}
+
+// NewTaskStateCache wraps reader with a bounded task snapshot cache.
+func NewTaskStateCache(reader TaskStateReader, opts StateCacheOptions) *TaskStateCache {
+	if opts.ActiveTTL <= 0 {
+		opts.ActiveTTL = defaultStateCacheActiveTTL
+	}
+	if opts.TerminalTTL <= 0 {
+		opts.TerminalTTL = defaultStateCacheTerminalTTL
+	}
+	if opts.MaxEntries <= 0 {
+		opts.MaxEntries = defaultStateCacheMaxEntries
+	}
+	if opts.Clock == nil {
+		opts.Clock = func() time.Time { return time.Now().UTC() }
+	}
+	return &TaskStateCache{
+		reader:  reader,
+		opts:    opts,
+		entries: make(map[string]cachedTaskEntry),
+		gens:    make(map[string]uint64),
+	}
+}
+
+// InvalidateTask fences in-flight fetches and drops every cached generation of taskID.
+func (c *TaskStateCache) InvalidateTask(taskID string) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return
+	}
+	c.mu.Lock()
+	c.gens[taskID]++
+	prefix := taskID + "\x00"
+	for key := range c.entries {
+		if strings.HasPrefix(key, prefix) {
+			delete(c.entries, key)
+		}
+	}
+	c.mu.Unlock()
+}
+
+// GetTask serves a fresh cached snapshot or coalesces one nib/client read.
+func (c *TaskStateCache) GetTask(ctx context.Context, taskID string, generation uint64) (*task.GetTaskResp, error) {
+	if c == nil || c.reader == nil {
+		return nil, errors.New("server: task state cache has no nib client")
+	}
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return c.reader.GetTask(ctx, taskID, generation)
+	}
+
+	now := c.opts.Clock()
+	c.mu.Lock()
+	fence := c.gens[taskID]
+	key := taskEntryKey(taskID, generation, fence)
+	entry, ok := c.entries[key]
+	if ok {
+		if now.Before(entry.expiresAt) {
+			cached := entry.resp
+			c.mu.Unlock()
+			return cloneTaskState(cached)
+		}
+		delete(c.entries, key)
+	}
+	c.mu.Unlock()
+
+	ch := c.sf.DoChan(key, func() (any, error) {
+		return c.fetchAndStore(ctx, taskID, generation, fence, key)
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		resp, ok := res.Val.(*task.GetTaskResp)
+		if !ok || resp == nil {
+			return nil, errors.New("server: task state cache returned an unexpected value")
+		}
+		return cloneTaskState(resp)
+	}
+}
+
+func taskEntryKey(taskID string, generation, fence uint64) string {
+	return taskID + "\x00" + strconv.FormatUint(generation, 10) + "\x00" + strconv.FormatUint(fence, 10)
+}
+
+func (c *TaskStateCache) fetchAndStore(
+	ctx context.Context,
+	taskID string,
+	generation, fence uint64,
+	key string,
+) (*task.GetTaskResp, error) {
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), protocol.DefaultStepRPCTimeout)
+	defer cancel()
+	resp, err := c.reader.GetTask(fetchCtx, taskID, generation)
+	if err != nil || resp == nil {
+		return resp, err
+	}
+	stored, cloneErr := cloneTaskState(resp)
+	if cloneErr != nil {
+		return nil, cloneErr
+	}
+	ttl := c.opts.ActiveTTL
+	if stored.Status.IsTerminal() {
+		ttl = c.opts.TerminalTTL
+	}
+	now := c.opts.Clock()
+	c.mu.Lock()
+	if c.gens[taskID] == fence {
+		c.entries[key] = cachedTaskEntry{resp: stored, expiresAt: now.Add(ttl)}
+		c.evictTaskEntriesLocked()
+	}
+	c.mu.Unlock()
+	return resp, nil
+}
+
+func (c *TaskStateCache) evictTaskEntriesLocked() {
+	for len(c.entries) > c.opts.MaxEntries {
+		victim := ""
+		var victimExpiry time.Time
+		for key, entry := range c.entries {
+			if victim == "" || entry.expiresAt.Before(victimExpiry) {
+				victim = key
+				victimExpiry = entry.expiresAt
+			}
+		}
+		delete(c.entries, victim)
+	}
+}
+
+func cloneTaskState(resp *task.GetTaskResp) (*task.GetTaskResp, error) {
+	if resp == nil {
+		return nil, nil
+	}
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		return nil, err
+	}
+	var out task.GetTaskResp
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
 	}

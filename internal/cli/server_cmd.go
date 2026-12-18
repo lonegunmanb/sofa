@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,6 +21,7 @@ import (
 	"github.com/dapr/go-sdk/actor"
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/dapr/go-sdk/service/common"
+	"github.com/go-chi/chi/v5"
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
@@ -34,16 +36,25 @@ import (
 	"github.com/lonegunmanb/sofa/internal/webui"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
+	gentask "github.com/lonegunmanb/sofa/nib/actor/gen/task"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	tasktypes "github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	s3blob "github.com/lonegunmanb/sofa/nib/blob/s3"
+	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
+	"github.com/lonegunmanb/sofa/nib/model"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
+	nibserver "github.com/lonegunmanb/sofa/nib/server"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
+	nibworker "github.com/lonegunmanb/sofa/nib/worker"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/lonegunmanb/sofa/nib/worker/secrets"
+	githosthelper "github.com/lonegunmanb/sofa/pkg/hosthelper/git"
 	"github.com/spf13/cobra"
 )
 
@@ -85,8 +96,32 @@ func openBlobStore(ctx context.Context, bf blobStoreFlags, defaultDir string) (b
 	return blob.NewLocalStore(dir)
 }
 
+// openRunArtifactPinner builds the durable sofa-owned terminal artifact pin boundary shared by
+// the embedded nib server and the control-plane RunActor. A configured state directory persists
+// pins across restarts; the no-state-directory distributed mode keeps an in-process registry.
+func openRunArtifactPinner(stateDir string) (run.RunArtifactPinner, error) {
+	store, err := openArtifactPinStore(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	return run.NewRunArtifactPinner(store), nil
+}
+
+func openArtifactPinStore(stateDir string) (artifact.PinStore, error) {
+	trimmed := strings.TrimSpace(stateDir)
+	if trimmed == "" {
+		return artifact.NewMemoryPinStore(), nil
+	}
+	store, err := artifact.NewFilePinStore(filepath.Join(trimmed, "artifact-pins.json"))
+	if err != nil {
+		return nil, err
+	}
+	return store, nil
+}
+
 type serverCommandConfig struct {
 	dev            bool
+	nibEndpoint    string
 	listen         string
 	internalListen string
 	stateDir       string
@@ -123,6 +158,8 @@ type serverStartup struct {
 	publicAddr       string
 	internalAddr     string
 	advertiseIP      string
+	nibEndpoint      string
+	nibToken         string
 }
 
 func newServerCommand(opts Options) *cobra.Command {
@@ -136,7 +173,8 @@ func newServerCommand(opts Options) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().BoolVar(&cfg.dev, "dev", false, "run all-in-one local mode (embedded Dapr scheduler/daprd + local WorkerDaemon; implies --allow-host-sandbox)")
+	cmd.Flags().BoolVar(&cfg.dev, "dev", false, "run all-in-one local mode (embedded Dapr scheduler/daprd + co-located nib work plane; implies --allow-host-sandbox)")
+	cmd.Flags().StringVar(&cfg.nibEndpoint, "nib-endpoint", "", "external nib work-plane endpoint URL (pure control-plane mode: disables the embedded TaskActor, ProcessRegistryActor and local worker)")
 	cmd.Flags().StringVar(&cfg.schedulerAlg, "scheduler-alg", DefaultSchedulerAlg, "multi-dimensional placement strategy: binpack (prefer fuller workers) or spread (prefer emptier workers)")
 	cmd.Flags().IntVar(&cfg.mcpMaxLineage, "mcp-max-lineage-depth", 0, "opt-in run-away fuse: reject agent-created runs whose self-replication depth would exceed N (0 disables)")
 	cmd.Flags().IntVar(&cfg.mcpMaxActive, "mcp-max-active-runs", 0, "opt-in run-away fuse: reject new agent-created runs while N non-terminal agent-created runs are active (0 disables)")
@@ -172,6 +210,9 @@ func runServerCommand(command *cobra.Command, opts Options, cfg *serverCommandCo
 	// silently ignored maintenance declaration.
 	if !cfg.dev && command.Flags().Changed("taint") {
 		return &usageError{err: errors.New("--taint is only supported with --dev (the co-located WorkerDaemon); start a control-plane-only server without it or run `sofa worker --taint`")}
+	}
+	if strings.TrimSpace(cfg.nibEndpoint) != "" && command.Flags().Changed("taint") {
+		return &usageError{err: errors.New("--taint is not supported with --nib-endpoint (external mode launches no local worker); pass --taint to the external `nib worker` instead")}
 	}
 	startup, err := resolveServerStartup(command, opts, cfg)
 	if err != nil {
@@ -211,6 +252,10 @@ func resolveServerStartup(command *cobra.Command, opts Options, cfg *serverComma
 	if err != nil {
 		return nil, err
 	}
+	nibEndpoint, err := ResolveNibEndpoint(cfg.nibEndpoint)
+	if err != nil {
+		return nil, &usageError{err: err}
+	}
 	taints, err := ResolveWorkerTaints(cfg.taintFlags, command.Flags().Changed("taint"), lookup)
 	if err != nil {
 		return nil, &usageError{err: err}
@@ -218,6 +263,10 @@ func resolveServerStartup(command *cobra.Command, opts Options, cfg *serverComma
 	token := strings.TrimSpace(cfg.apiToken)
 	if token == "" {
 		token = envOrDefault(lookup, "SOFA_API_TOKEN", "")
+	}
+	nibToken := token
+	if nibEndpoint != "" {
+		nibToken = strings.TrimSpace(envOrDefault(lookup, "NIB_API_TOKEN", ""))
 	}
 	publicAddr := strings.TrimSpace(cfg.listen)
 	if publicAddr == "" {
@@ -243,7 +292,31 @@ func resolveServerStartup(command *cobra.Command, opts Options, cfg *serverComma
 		publicAddr:       publicAddr,
 		internalAddr:     internalAddr,
 		advertiseIP:      advertiseIP,
+		nibEndpoint:      nibEndpoint,
+		nibToken:         nibToken,
 	}, nil
+}
+
+// ResolveNibEndpoint validates the optional external nib work-plane endpoint URL. Blank keeps the
+// embedded --dev work plane; any non-blank value must be an absolute HTTP(S) URL with a host so a
+// typo can never silently fall back to the embedded stack.
+func ResolveNibEndpoint(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("--nib-endpoint: %w", err)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return "", fmt.Errorf("--nib-endpoint must be an http:// or https:// URL, got %q", trimmed)
+	}
+	if strings.TrimSpace(parsed.Host) == "" {
+		return "", fmt.Errorf("--nib-endpoint must include a host, got %q", trimmed)
+	}
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
+	return parsed.String(), nil
 }
 
 func resolveDevServerHost(
@@ -292,6 +365,8 @@ func devConfigFrom(
 		PublicAddr:               startup.publicAddr,
 		InternalAddr:             startup.internalAddr,
 		APIToken:                 startup.token,
+		NibEndpoint:              startup.nibEndpoint,
+		NibToken:                 startup.nibToken,
 		StateDir:                 cfg.stateDir,
 		MaxConcurrency:           cfg.maxConcurrency,
 		PluginDir:                cfg.pluginDir,
@@ -330,6 +405,8 @@ func distributedConfigFrom(cfg *serverCommandConfig, startup *serverStartup, opt
 		InternalAddr:             startup.internalAddr,
 		APIToken:                 startup.token,
 		AppAPIToken:              appToken,
+		NibEndpoint:              startup.nibEndpoint,
+		NibToken:                 startup.nibToken,
 		DaprGRPCPort:             grpcPort,
 		DaprAPIToken:             envOrDefault(lookup, "DAPR_API_TOKEN", ""),
 		StateDir:                 cfg.stateDir,
@@ -455,6 +532,8 @@ type devServerConfig struct {
 	PublicAddr     string
 	InternalAddr   string
 	APIToken       string
+	NibEndpoint    string
+	NibToken       string
 	StateDir       string
 	MaxConcurrency int
 	PluginDir      string
@@ -474,13 +553,15 @@ type devServerConfig struct {
 }
 
 type devEnvironment struct {
-	absStateDir string
-	blobStore   blob.Store
-	maxConc     int
-	runtimeBin  string
-	tempDir     string
-	eng         sandboxruntime.Engine
-	platform    harnessinstaller.Platform
+	absStateDir    string
+	blobStore      blob.Store
+	pinStore       artifact.PinStore
+	artifactPinner run.RunArtifactPinner
+	maxConc        int
+	runtimeBin     string
+	tempDir        string
+	eng            sandboxruntime.Engine
+	platform       harnessinstaller.Platform
 }
 
 func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg devServerConfig) error {
@@ -506,33 +587,47 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		relayPublisher:  relayBus,
 		taskDispatcher:  taskDispatcher,
 		probeDispatcher: probeDispatcher.dispatch,
+		artifactPinner:  env.artifactPinner,
 	}
-	wd, err := newDevWorkerDaemon(cmd, cfg, env, cpClientProvider, adapter, wiring)
+	if strings.TrimSpace(cfg.NibEndpoint) == "" {
+		// The embedded work plane now runs the co-located nib worker instead of the legacy
+		// WorkerDaemon. Construct (but never start or register) the legacy daemon until Stage H
+		// retires the legacy stack in 215a-215c; this keeps the existing --dev option plumbing
+		// validated without mounting duplicate worker handlers on the internal callback mux.
+		if _, err := newDevWorkerDaemon(cmd, cfg, env, cpClientProvider, adapter, wiring); err != nil {
+			return err
+		}
+	}
+	plane, err := newDevNibWorkPlane(ctx, cfg, env, cpClientProvider)
 	if err != nil {
 		return err
 	}
 
 	var sidecarMgr atomic.Pointer[daprhost.Manager]
-	srv, err := newDevServer(cfg, opts, env, cpClientProvider, adapter, gitAdapter, relayBus, &sidecarMgr, wiring, wd)
+	srv, err := newDevServer(cfg, opts, env, cpClientProvider, adapter, gitAdapter, relayBus, &sidecarMgr, wiring, plane.client, plane.worker)
 	if err != nil {
+		_ = plane.stop(context.Background())
 		return err
 	}
 	mgr, err := newDevDaprHost(env.absStateDir, srv)
 	if err != nil {
+		_ = plane.stop(context.Background())
 		return err
 	}
 	sidecarMgr.Store(mgr)
 	srv.SetAppAPIToken(mgr.AppAPIToken())
 
-	restoreDaprEnv, err := startDevControlPlane(ctx, cmd, srv, mgr, wd, &cpClientRef)
+	restoreDaprEnv, err := startDevControlPlane(ctx, cmd, srv, mgr, plane, &cpClientRef)
 	if err != nil {
+		_ = plane.stop(context.Background())
 		return err
 	}
 	defer restoreDaprEnv()
 
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "sofa server --dev listening on http://%s\n", srv.PublicAddr())
-	<-ctx.Done()
-	return shutdownDevServer(srv, wd, taskDispatcher, probeDispatcher, relayBus, mgr)
+	workerErr := plane.wait(ctx)
+	shutErr := shutdownDevServer(srv, plane, taskDispatcher, probeDispatcher, relayBus, mgr)
+	return errors.Join(workerErr, shutErr)
 }
 
 func prepareDevEnvironment(ctx context.Context, cfg devServerConfig) (*devEnvironment, error) {
@@ -565,17 +660,516 @@ func prepareDevEnvironment(ctx context.Context, cfg devServerConfig) (*devEnviro
 		RuntimeBin:  runtimeBin,
 		TLSTempRoot: tempDir,
 	})
+	pinStore, err := openArtifactPinStore(absStateDir)
+	if err != nil {
+		return nil, fmt.Errorf("initialize artifact pin store: %w", err)
+	}
+	artifactPinner := run.NewRunArtifactPinner(pinStore)
 	return &devEnvironment{
-		absStateDir: absStateDir,
-		blobStore:   blobStore,
-		maxConc:     maxConc,
-		runtimeBin:  runtimeBin,
-		tempDir:     tempDir,
-		eng:         devSandboxEngine(containerEng),
+		absStateDir:    absStateDir,
+		blobStore:      blobStore,
+		pinStore:       pinStore,
+		artifactPinner: artifactPinner,
+		maxConc:        maxConc,
+		runtimeBin:     runtimeBin,
+		tempDir:        tempDir,
+		eng:            devSandboxEngine(containerEng),
 		// Prefer the container runtime's platform (unchanged container behaviour); fall back to the
 		// real host platform so host-only dev workflows never require Podman.
 		platform: detectTargetPlatformBestEffort(ctx, containerEng),
 	}, nil
+}
+
+// nibWorkPlane holds the in-process nib server/worker stack used by embedded --dev mode. In
+// external --nib-endpoint mode only client is populated; no local nib actor or worker exists.
+type nibWorkPlane struct {
+	server       *nibserver.Server
+	dispatcher   *nibserver.Dispatcher
+	worker       *nibworker.TaskWorker
+	client       *nibclient.Client
+	registration *workerStartupSignal
+	workerDone   chan error
+	workerCancel context.CancelFunc
+}
+
+func newDevNibWorkPlane(
+	ctx context.Context,
+	cfg devServerConfig,
+	env *devEnvironment,
+	cpClientProvider func() daprclient.Client,
+) (*nibWorkPlane, error) {
+	if endpoint := strings.TrimSpace(cfg.NibEndpoint); endpoint != "" {
+		return &nibWorkPlane{client: nibclient.New(endpoint, cfg.NibToken)}, nil
+	}
+	return newEmbeddedNibWorkPlane(ctx, cfg, env, cpClientProvider)
+}
+
+func newEmbeddedNibWorkPlane(
+	ctx context.Context,
+	cfg devServerConfig,
+	env *devEnvironment,
+	cpClientProvider func() daprclient.Client,
+) (*nibWorkPlane, error) {
+	nibSrv, dispatcher, err := newEmbeddedNibServer(ctx, cfg, env, cpClientProvider)
+	if err != nil {
+		return nil, err
+	}
+	client := nibclient.New("http://"+nibSrv.PublicAddr(), cfg.APIToken)
+	registration := newWorkerStartupSignal()
+	worker, err := newEmbeddedNibWorker(cfg, env, cpClientProvider, registration)
+	if err != nil {
+		_ = nibSrv.Stop(context.Background())
+		return nil, err
+	}
+	return &nibWorkPlane{
+		server: nibSrv, dispatcher: dispatcher, worker: worker, client: client, registration: registration,
+	}, nil
+}
+
+func newEmbeddedNibServer(
+	ctx context.Context,
+	cfg devServerConfig,
+	env *devEnvironment,
+	cpClientProvider func() daprclient.Client,
+) (*nibserver.Server, *nibserver.Dispatcher, error) {
+	clock := func() time.Time { return time.Now().UTC() }
+	dispatcher := &nibserver.Dispatcher{Interval: 200 * time.Millisecond, Clock: clock}
+	nibSrv, err := nibserver.New(nibserver.Config{
+		PublicAddr: "127.0.0.1:0",
+		APIToken:   cfg.APIToken,
+		DevMode:    true,
+		Tasks:      nibserver.DaprTaskClient{ClientProvider: cpClientProvider},
+		Registry:   nibserver.DaprRegistryClient{ClientProvider: cpClientProvider},
+		Workers:    nibserver.DaprWorkerInvoker{ClientProvider: cpClientProvider},
+		Dispatcher: dispatcher,
+		BlobStore:  env.blobStore,
+		Clock:      clock,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("create embedded nib server: %w", err)
+	}
+	if err := nibSrv.StartPublic(ctx); err != nil {
+		_ = nibSrv.Stop(context.Background())
+		return nil, nil, fmt.Errorf("start embedded nib server: %w", err)
+	}
+	return nibSrv, dispatcher, nil
+}
+
+func newEmbeddedNibWorker(
+	cfg devServerConfig,
+	env *devEnvironment,
+	cpClientProvider func() daprclient.Client,
+	registration *workerStartupSignal,
+) (*nibworker.TaskWorker, error) {
+	executors, err := newEmbeddedSofaExecutors(cfg, env)
+	if err != nil {
+		return nil, fmt.Errorf("build co-located nib executors: %w", err)
+	}
+	worker, err := nibworker.NewTaskWorker(nibworker.Options{
+		AppID:     "sofa-dev",
+		Executors: executors,
+		Capacity: nibworker.Capacity{
+			MaxConcurrency:         env.maxConc,
+			Arch:                   env.platform.Key(),
+			TotalMilliCPU:          cfg.TotalMilliCPU,
+			AllocatableMilliCPU:    cfg.AllocatableMilliCPU,
+			TotalMemoryBytes:       cfg.TotalMemoryBytes,
+			AllocatableMemoryBytes: cfg.AllocatableMemoryBytes,
+			Attributes:             cfg.Attributes,
+			Devices:                cfg.Devices,
+			AllowHostSandbox:       cfg.AllowHostSandbox,
+		},
+		Taints: slices.Clone(cfg.InitialTaints),
+		Registry: &observedWorkerRegistry{
+			inner:  nibworker.DaprRegistryClient{ClientProvider: cpClientProvider},
+			signal: registration,
+		},
+		Tasks:     nibworker.DaprTaskClient{ClientProvider: cpClientProvider},
+		BlobStore: env.blobStore,
+		SecretResolver: configBackedSecretResolver{
+			clientProvider: cpClientProvider,
+			lookupEnv:      os.LookupEnv,
+			authorizer:     embeddedSecretAuthorizer(),
+		},
+		HostHelpers: map[string]nibworker.HostHelperRegistration{
+			githosthelper.HelperName: {
+				Scopes: []string{model.SecretScopeGitCredHelper},
+				Helper: githosthelper.New(),
+			},
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create co-located nib worker: %w", err)
+	}
+	return worker, nil
+}
+
+func newEmbeddedSofaExecutors(cfg devServerConfig, env *devEnvironment) (*nibexecutor.BuiltinExecutor, error) {
+	registry := nibexecutor.NewBuiltinExecutor()
+	workerExecutor := newEmbeddedSofaWorkerExecutor(cfg, env)
+	var worker nibexecutor.TaskExecutor = workerExecutor
+	tempRoot := ""
+	if env != nil {
+		tempRoot = strings.TrimSpace(env.tempDir)
+	}
+	if tempRoot != "" {
+		worker = &embeddedTempRootExecutor{inner: workerExecutor, tempRoot: tempRoot}
+	}
+	if err := registry.Register(runner.SofaWorkerExecutorName, worker); err != nil {
+		return nil, err
+	}
+	if err := registry.Register(runner.SofaMergeExecutorName, &runner.SofaMergeTaskExecutor{}); err != nil {
+		return nil, err
+	}
+	return registry, nil
+}
+
+func newEmbeddedSofaWorkerExecutor(cfg devServerConfig, env *devEnvironment) *runner.SofaWorkerExecutor {
+	workerExecutor := &runner.SofaWorkerExecutor{}
+	if env != nil {
+		workerExecutor.SandboxEngine = env.eng
+	}
+	if pluginDir := strings.TrimSpace(cfg.PluginDir); pluginDir != "" {
+		workerExecutor.LookupEnv = func(name string) (string, bool) {
+			if name == "SOFA_PLUGIN_DIR" {
+				return pluginDir, true
+			}
+			return "", false
+		}
+	}
+	return workerExecutor
+}
+
+type embeddedTempRootExecutor struct {
+	inner    nibexecutor.TaskExecutor
+	tempRoot string
+}
+
+func (e *embeddedTempRootExecutor) Execute(
+	ctx context.Context,
+	task nibexecutor.AssignedTask,
+	rt nibexecutor.Runtime,
+) (nibexecutor.Outcome, error) {
+	if e == nil || e.inner == nil {
+		return nibexecutor.Outcome{}, errors.New("embedded sofa worker executor is not configured")
+	}
+	root := strings.TrimSpace(e.tempRoot)
+	if root == "" {
+		return e.inner.Execute(ctx, task, rt)
+	}
+	payload, err := runner.DecodeSofaWorkerTaskPayload(task.Spec.Payload)
+	if err != nil {
+		return e.inner.Execute(ctx, task, rt)
+	}
+	if strings.TrimSpace(payload.TempRoot) != "" {
+		return e.inner.Execute(ctx, task, rt)
+	}
+	payload.TempRoot = root
+	encoded, err := runner.EncodeSofaWorkerTaskPayload(payload)
+	if err != nil {
+		return nibexecutor.Outcome{}, fmt.Errorf("encode embedded sofa worker payload: %w", err)
+	}
+	task.Spec.Payload = encoded
+	return e.inner.Execute(ctx, task, rt)
+}
+
+type workerStartupSignal struct {
+	once       sync.Once
+	registered chan struct{}
+}
+
+func newWorkerStartupSignal() *workerStartupSignal {
+	return &workerStartupSignal{registered: make(chan struct{})}
+}
+
+func (s *workerStartupSignal) markRegistered() {
+	if s == nil {
+		return
+	}
+	s.once.Do(func() { close(s.registered) })
+}
+
+type observedWorkerRegistry struct {
+	inner  nibworker.RegistryClient
+	signal *workerStartupSignal
+}
+
+func (r *observedWorkerRegistry) RegisterProcess(
+	ctx context.Context,
+	req *registry.RegisterProcessReq,
+) (*registry.RegisterProcessResp, error) {
+	resp, err := r.inner.RegisterProcess(ctx, req)
+	if err == nil {
+		r.signal.markRegistered()
+	}
+	return resp, err
+}
+
+func (r *observedWorkerRegistry) Heartbeat(ctx context.Context, req *registry.HeartbeatReq) (*registry.HeartbeatResp, error) {
+	return r.inner.Heartbeat(ctx, req)
+}
+
+func (r *observedWorkerRegistry) ReportSuspect(ctx context.Context, req *registry.ReportSuspectReq) (*registry.ReportSuspectResp, error) {
+	return r.inner.ReportSuspect(ctx, req)
+}
+
+// configBackedSecretResolver resolves task SecretRefs from the control-plane
+// ConfigActor so that secrets set with `sofa secret set` are available to the
+// co-located embedded worker in --dev mode without process-environment setup.
+type configBackedSecretResolver struct {
+	clientProvider func() daprclient.Client
+	lookupEnv      secrets.LookupFunc
+	authorizer     secrets.Authorizer
+}
+
+const embeddedSecretOwnerNamespace = "sofa"
+
+func embeddedSecretAuthorizer() secrets.Authorizer {
+	return secrets.NewNamespacePolicy(secrets.PolicyConfig{
+		AllowedNamespaces: []string{embeddedSecretOwnerNamespace},
+	})
+}
+
+func (r configBackedSecretResolver) Resolve(
+	ctx context.Context,
+	owner model.OwnerRef,
+	refs []model.SecretRef,
+) (*secrets.ResolvedSecrets, error) {
+	if len(refs) == 0 {
+		return secrets.NewEmpty(), nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := validateEmbeddedSecretRefs(owner, refs); err != nil {
+		return nil, err
+	}
+	namespace, err := r.resolveRunNamespace(ctx, owner)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		keys = append(keys, ref.Source)
+	}
+	values, err := r.resolveConfigValues(ctx, owner.ID, namespace, keys)
+	if err != nil {
+		return nil, err
+	}
+	hostAuthorizer := r.authorizer
+	if hostAuthorizer == nil {
+		hostAuthorizer = embeddedSecretAuthorizer()
+	}
+	resolver := secrets.NewHostResolver(secrets.HostResolverOptions{
+		LookupEnv: func(key string) (string, bool) {
+			if value, ok := values[key]; ok {
+				return value, true
+			}
+			if r.lookupEnv != nil {
+				return r.lookupEnv(key)
+			}
+			return "", false
+		},
+		Authorizer: embeddedConfigAwareAuthorizer{configValues: values, host: hostAuthorizer},
+	})
+	return resolver.Resolve(ctx, owner, refs)
+}
+
+type embeddedConfigAwareAuthorizer struct {
+	configValues map[string]string
+	host         secrets.Authorizer
+}
+
+func (a embeddedConfigAwareAuthorizer) Authorize(owner model.OwnerRef, ref model.SecretRef) error {
+	if _, ok := a.configValues[ref.Source]; ok {
+		return nil
+	}
+	return a.host.Authorize(owner, ref)
+}
+
+func validateEmbeddedSecretRefs(owner model.OwnerRef, refs []model.SecretRef) error {
+	if err := owner.Validate(); err != nil {
+		return &secrets.ResolveError{Code: secrets.CodeInvalidOwner, Reason: err.Error()}
+	}
+	if owner.Namespace != embeddedSecretOwnerNamespace {
+		return &secrets.ResolveError{Code: secrets.CodeOwnerUnauthorized, Reason: "owner namespace is not allowed"}
+	}
+	seen := make(map[string]struct{}, len(refs))
+	for _, ref := range refs {
+		if err := validateEmbeddedSecretRef(ref); err != nil {
+			return err
+		}
+		if _, duplicate := seen[ref.Name]; duplicate {
+			return &secrets.ResolveError{Code: secrets.CodeInvalidRef, Reason: "duplicate secret ref name"}
+		}
+		seen[ref.Name] = struct{}{}
+	}
+	return nil
+}
+
+func validateEmbeddedSecretRef(ref model.SecretRef) error {
+	if strings.TrimSpace(ref.Scope) == "" {
+		return &secrets.ResolveError{Code: secrets.CodeInvalidRef, Reason: "secret ref scope is required"}
+	}
+	if !secrets.IsKnownScope(ref.Scope) {
+		return &secrets.ResolveError{Code: secrets.CodeScopeUnauthorized, Reason: "secret scope is not allowed"}
+	}
+	if err := ref.Validate(); err != nil {
+		return &secrets.ResolveError{Code: secrets.CodeInvalidRef, Reason: err.Error()}
+	}
+	return nil
+}
+
+func (r configBackedSecretResolver) resolveRunNamespace(ctx context.Context, owner model.OwnerRef) (string, error) {
+	client, err := r.resolveDaprClient()
+	if err != nil {
+		return "", err
+	}
+	runClient, err := run.NewDaprRunClient(owner.ID, client)
+	if err != nil {
+		return "", &secrets.ResolveError{Code: secrets.CodeResolutionFailed, Reason: "trusted run metadata is unavailable"}
+	}
+	state, err := runClient.GetRunState(ctx, &run.GetRunStateReq{})
+	if err != nil || state == nil {
+		return "", &secrets.ResolveError{Code: secrets.CodeResolutionFailed, Reason: "trusted run metadata is unavailable"}
+	}
+	return strings.TrimSpace(state.Namespace), nil
+}
+
+func (r configBackedSecretResolver) resolveConfigValues(
+	ctx context.Context,
+	runID string,
+	namespace string,
+	keys []string,
+) (map[string]string, error) {
+	client, err := r.resolveDaprClient()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := actorcfg.NewClientStub(client).ResolveForNode(ctx, &actorcfg.ResolveForNodeReq{
+		RunID:     runID,
+		Namespace: namespace,
+		Keys:      keys,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, &secrets.ResolveError{
+			Code:   secrets.CodeResolutionFailed,
+			Reason: "config resolver returned no response",
+		}
+	}
+	return resp.Values, nil
+}
+
+func (r configBackedSecretResolver) resolveDaprClient() (daprclient.Client, error) {
+	if r.clientProvider == nil {
+		return nil, &secrets.ResolveError{
+			Code:   secrets.CodeResolutionFailed,
+			Reason: "dapr client provider is not configured",
+		}
+	}
+	client := r.clientProvider()
+	if client == nil {
+		return nil, &secrets.ResolveError{
+			Code:   secrets.CodeResolutionFailed,
+			Reason: "dapr client is unavailable",
+		}
+	}
+	return client, nil
+}
+
+func (p *nibWorkPlane) start(ctx context.Context) error {
+	if p == nil || p.worker == nil || p.dispatcher == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if p.registration == nil {
+		return errors.New("embedded nib worker registration signal is not configured")
+	}
+	workerCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	p.workerCancel = cancel
+	p.workerDone = done
+	go func() { done <- p.worker.Start(workerCtx) }()
+
+	select {
+	case <-p.registration.registered:
+		select {
+		case err := <-done:
+			cancel()
+			return workerStartupError(err)
+		default:
+		}
+		go p.dispatcher.Run(workerCtx)
+		return nil
+	case err := <-done:
+		cancel()
+		return workerStartupError(err)
+	case <-ctx.Done():
+		cancel()
+		return ctx.Err()
+	}
+}
+
+func workerStartupError(err error) error {
+	if err == nil {
+		err = errors.New("co-located nib worker exited before registration completed")
+	}
+	return fmt.Errorf("register co-located nib worker: %w", err)
+}
+
+func (p *nibWorkPlane) wait(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if p == nil || p.workerDone == nil {
+		<-ctx.Done()
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-p.workerDone:
+		if err == nil {
+			return errors.New("co-located nib worker exited unexpectedly")
+		}
+		return fmt.Errorf("co-located nib worker exited: %w", err)
+	}
+}
+
+func (p *nibWorkPlane) stop(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	if p.workerCancel != nil {
+		p.workerCancel()
+	}
+	if p.worker != nil {
+		p.worker.Stop()
+	}
+	if p.server != nil {
+		return p.server.Stop(ctx)
+	}
+	return nil
+}
+
+func mountNibWorkerHandlers(srv *server.Server, w *nibworker.TaskWorker) error {
+	if srv == nil || w == nil {
+		return nil
+	}
+	mux, ok := srv.InternalHandler().(*chi.Mux)
+	if !ok {
+		return errors.New("internal server handler is not a chi mux")
+	}
+	handler := w.Mux()
+	for _, route := range []string{"/ping", "/start_task", "/abort_task", "/pause_task"} {
+		mux.Handle(route, handler)
+	}
+	return nil
 }
 
 func newDevWorkerDaemon(
@@ -667,8 +1261,13 @@ func newDevServer(
 	relayBus *relay.DaprRelayBus,
 	sidecarMgr *atomic.Pointer[daprhost.Manager],
 	wiring controlPlaneWiring,
-	wd *daemon.WorkerDaemon,
+	nibClient *nibclient.Client,
+	nibWorker *nibworker.TaskWorker,
 ) (*server.Server, error) {
+	var nibControlClient server.NibClient
+	if nibClient != nil {
+		nibControlClient = nibClient
+	}
 	srv, err := server.New(server.Config{
 		PublicAddr:               cfg.PublicAddr,
 		InternalAddr:             cfg.InternalAddr,
@@ -682,7 +1281,8 @@ func newDevServer(
 		Backend:                  server.NewCachingBackend(server.NewDaprBackend(cpClientProvider), server.StateCacheOptions{}),
 		MCPJournal:               mcpjournal.NewDaprClient(cpClientProvider),
 		RelayBus:                 relayBus,
-		Workers:                  adapter,
+		Workers:                  configuredWorkerLister(nibClient, adapter),
+		NibClient:                nibControlClient,
 		BlobStore:                env.blobStore,
 		BranchAnchorer:           gitAdapter,
 		UIHandler:                resolveUIHandler(opts.UIHandler),
@@ -693,13 +1293,25 @@ func newDevServer(
 			WatchdogCheckInterval: server.DefaultWatchdogCheckInterval,
 		},
 		RegisterInternal: func(svc common.Service) error {
-			registerControlPlaneActors(svc, cpClientProvider, env.blobStore,
-				filepath.Join(env.absStateDir, "bundle-cache"), cfg.SchedulerAlg, gitAdapter, wiring)
-			return wd.RegisterHandlers(svc)
+			registerControlPlaneActors(svc, controlPlaneActorOptions{
+				clientProvider:  cpClientProvider,
+				blobStore:       env.blobStore,
+				bundleCacheRoot: filepath.Join(env.absStateDir, "bundle-cache"),
+				schedulerAlg:    cfg.SchedulerAlg,
+				gitAdapter:      gitAdapter,
+				wiring:          wiring,
+				nibClient:       nibClient,
+				embeddedNib:     nibWorker != nil,
+				pinStore:        env.pinStore,
+			})
+			return nil
 		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create server: %w", err)
+	}
+	if err := mountNibWorkerHandlers(srv, nibWorker); err != nil {
+		return nil, err
 	}
 	return srv, nil
 }
@@ -730,7 +1342,7 @@ func startDevControlPlane(
 	cmd *cobra.Command,
 	srv *server.Server,
 	mgr *daprhost.Manager,
-	wd *daemon.WorkerDaemon,
+	plane *nibWorkPlane,
 	cpClientRef *atomic.Pointer[daprclient.Client],
 ) (restoreEnv func(), err error) {
 	if err := srv.StartInternal(ctx); err != nil {
@@ -739,7 +1351,7 @@ func startDevControlPlane(
 	started := devStartupState{srv: true}
 	cpClient, err := mgr.Start(ctx)
 	if err != nil {
-		started.cleanup(srv, mgr, wd, nil)
+		started.cleanup(srv, mgr, plane, nil)
 		return nil, fmt.Errorf("start daprhost: %w", err)
 	}
 	cpClientRef.Store(&cpClient)
@@ -748,31 +1360,31 @@ func startDevControlPlane(
 		"DAPR_API_TOKEN": mgr.DaprAPIToken(),
 	})
 	started.mgr = true
-	if err := wd.Start(ctx); err != nil {
-		started.cleanup(srv, mgr, wd, restoreEnv)
-		return nil, fmt.Errorf("start co-located WorkerDaemon: %w", err)
+	started.plane = true
+	if err := plane.start(ctx); err != nil {
+		started.cleanup(srv, mgr, plane, restoreEnv)
+		return nil, err
 	}
-	started.wd = true
 	recoverActiveRuns(ctx, cmd, cpClient)
 	if err := srv.StartPublic(ctx); err != nil {
-		started.cleanup(srv, mgr, wd, restoreEnv)
+		started.cleanup(srv, mgr, plane, restoreEnv)
 		return nil, fmt.Errorf("start public server: %w", err)
 	}
 	return restoreEnv, nil
 }
 
 type devStartupState struct {
-	srv bool
-	mgr bool
-	wd  bool
+	srv   bool
+	mgr   bool
+	plane bool
 }
 
-func (s devStartupState) cleanup(srv *server.Server, mgr *daprhost.Manager, wd *daemon.WorkerDaemon, restore func()) {
+func (s devStartupState) cleanup(srv *server.Server, mgr *daprhost.Manager, plane *nibWorkPlane, restore func()) {
 	// Startup-failure cleanup must be unbounded, mirroring the deferred stop calls of the
 	// pre-refactor error paths so a wedged stop is never truncated.
 	shutCtx := context.Background()
-	if s.wd {
-		_ = wd.Stop(shutCtx)
+	if s.plane {
+		_ = plane.stop(shutCtx)
 	}
 	if restore != nil {
 		restore()
@@ -796,7 +1408,7 @@ func recoverActiveRuns(ctx context.Context, cmd *cobra.Command, client daprclien
 
 func shutdownDevServer(
 	srv *server.Server,
-	wd *daemon.WorkerDaemon,
+	plane *nibWorkPlane,
 	taskDispatcher *drainableTaskDispatcher,
 	probeDispatcher *daprProbeDispatcher,
 	relayBus *relay.DaprRelayBus,
@@ -807,8 +1419,8 @@ func shutdownDevServer(
 	var shutErrs []error
 	// Stage 1: close the public port first so no new request observes a half-torn control plane.
 	shutErrs = appendIfErr(shutErrs, srv.StopPublic(shutCtx))
-	// Stage 2: stop the co-located worker daemon (dev only) so no new node work starts.
-	shutErrs = appendIfErr(shutErrs, wd.Stop(shutCtx))
+	// Stage 2: stop the co-located nib worker/server so no new node work starts.
+	shutErrs = appendIfErr(shutErrs, plane.stop(shutCtx))
 	// Stage 3: drain detached work and the relay bus before the actor host goes away.
 	shutErrs = appendIfErr(shutErrs, taskDispatcher.Shutdown(shutCtx))
 	shutErrs = appendIfErr(shutErrs, probeDispatcher.Shutdown(shutCtx))
@@ -834,6 +1446,8 @@ type distributedServerConfig struct {
 	InternalAddr string
 	APIToken     string
 	AppAPIToken  string
+	NibEndpoint  string
+	NibToken     string
 	DaprGRPCPort string
 	DaprAPIToken string
 	StateDir     string
@@ -846,6 +1460,8 @@ type distributedServerConfig struct {
 
 type distributedEnvironment struct {
 	blobStore       blob.Store
+	pinStore        artifact.PinStore
+	artifactPinner  run.RunArtifactPinner
 	bundleCacheRoot string
 	runtimeBin      string
 	eng             sandboxruntime.Engine
@@ -868,6 +1484,10 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 	}
 	defer daprClient.Close()
 	cpClientProvider := newWorkerCPClientProvider(&daprClient)
+	var nibClient *nibclient.Client
+	if endpoint := strings.TrimSpace(cfg.NibEndpoint); endpoint != "" {
+		nibClient = nibclient.New(endpoint, cfg.NibToken)
+	}
 
 	gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: lookupEnvFunc(opts)})
 	relayBus, taskDispatcher, probeDispatcher, err := newControlPlaneWiring(cpClientProvider, gitAdapter)
@@ -878,8 +1498,9 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 		relayPublisher:  relayBus,
 		taskDispatcher:  taskDispatcher,
 		probeDispatcher: probeDispatcher.dispatch,
+		artifactPinner:  env.artifactPinner,
 	}
-	srv, err := newDistributedServer(cfg, opts, env, cpClientProvider, gitAdapter, relayBus, wiring)
+	srv, err := newDistributedServer(cfg, opts, env, cpClientProvider, gitAdapter, relayBus, wiring, nibClient)
 	if err != nil {
 		return err
 	}
@@ -916,8 +1537,15 @@ func prepareDistributedEnvironment(ctx context.Context, cfg distributedServerCon
 		RuntimeBin:  runtimeBin,
 		TLSTempRoot: tlsTempRoot,
 	})
+	pinStore, err := openArtifactPinStore(cfg.StateDir)
+	if err != nil {
+		return nil, fmt.Errorf("initialize artifact pin store: %w", err)
+	}
+	artifactPinner := run.NewRunArtifactPinner(pinStore)
 	return &distributedEnvironment{
 		blobStore:       blobStore,
+		pinStore:        pinStore,
+		artifactPinner:  artifactPinner,
 		bundleCacheRoot: bundleCacheRoot,
 		runtimeBin:      runtimeBin,
 		eng:             eng,
@@ -933,7 +1561,13 @@ func newDistributedServer(
 	gitAdapter *git.CLIAdapter,
 	relayBus *relay.DaprRelayBus,
 	wiring controlPlaneWiring,
+	nibClient *nibclient.Client,
 ) (*server.Server, error) {
+	var nibControlClient server.NibClient
+	if nibClient != nil {
+		nibControlClient = nibClient
+	}
+	legacyWorkers := &daprControlPlaneAdapter{provider: cpClientProvider}
 	srv, err := server.New(server.Config{
 		PublicAddr:               cfg.PublicAddr,
 		InternalAddr:             cfg.InternalAddr,
@@ -948,7 +1582,8 @@ func newDistributedServer(
 		Backend:                  server.NewCachingBackend(server.NewDaprBackend(cpClientProvider), server.StateCacheOptions{}),
 		MCPJournal:               mcpjournal.NewDaprClient(cpClientProvider),
 		RelayBus:                 relayBus,
-		Workers:                  &daprControlPlaneAdapter{provider: cpClientProvider},
+		Workers:                  configuredWorkerLister(nibClient, legacyWorkers),
+		NibClient:                nibControlClient,
 		BlobStore:                env.blobStore,
 		BranchAnchorer:           gitAdapter,
 		UIHandler:                resolveUIHandler(opts.UIHandler),
@@ -959,8 +1594,17 @@ func newDistributedServer(
 			WatchdogCheckInterval: server.DefaultWatchdogCheckInterval,
 		},
 		RegisterInternal: func(svc common.Service) error {
-			registerControlPlaneActors(svc, cpClientProvider, env.blobStore, env.bundleCacheRoot,
-				cfg.SchedulerAlg, gitAdapter, wiring)
+			registerControlPlaneActors(svc, controlPlaneActorOptions{
+				clientProvider:  cpClientProvider,
+				blobStore:       env.blobStore,
+				bundleCacheRoot: env.bundleCacheRoot,
+				schedulerAlg:    cfg.SchedulerAlg,
+				gitAdapter:      gitAdapter,
+				wiring:          wiring,
+				nibClient:       nibClient,
+				embeddedNib:     strings.TrimSpace(cfg.NibEndpoint) == "",
+				pinStore:        env.pinStore,
+			})
 			return nil
 		},
 	})
@@ -1094,70 +1738,152 @@ type controlPlaneWiring struct {
 	relayPublisher  relay.Publisher
 	taskDispatcher  run.TaskDispatcher
 	probeDispatcher func([]registry.ProbeTargetSnapshot)
+	artifactPinner  run.RunArtifactPinner
 }
 
-func registerControlPlaneActors(
-	svc common.Service,
-	cpClientProvider func() daprclient.Client,
-	blobStore blob.Store,
-	bundleCacheRoot string,
-	schedulerAlg string,
-	gitAdapter git.Adapter,
-	wiring controlPlaneWiring,
-) {
+type controlPlaneActorOptions struct {
+	clientProvider  func() daprclient.Client
+	blobStore       blob.Store
+	bundleCacheRoot string
+	schedulerAlg    string
+	gitAdapter      git.Adapter
+	wiring          controlPlaneWiring
+	nibClient       *nibclient.Client
+	embeddedNib     bool
+	pinStore        artifact.PinStore
+}
+
+func registerControlPlaneActors(svc common.Service, opts controlPlaneActorOptions) {
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-		return actorcfg.NewConfigActor(cpClientProvider)
-	})
-	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-		return genregistry.NewProcessRegistryActor(genregistry.Options{
-			ClientProvider:  cpClientProvider,
-			SchedulerAlg:    wontonsched.ScoringStrategy(schedulerAlg),
-			RelayPublisher:  wiring.relayPublisher,
-			ProbeDispatcher: wiring.probeDispatcher,
-			// Without a publisher the actor keeps every worker lifecycle event local: the drain and
-			// taint bookkeeping stays durable but nothing reaches /api/v1/ws or SEP-3415.
-			EventPublisher: &daprWorkerEventPublisher{provider: cpClientProvider},
-		})
+		return actorcfg.NewConfigActor(opts.clientProvider)
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return node.NewNodeActor(node.Options{
-			ClientProvider: cpClientProvider,
-			BlobStore:      blobStore,
-			RelayPublisher: wiring.relayPublisher,
+			ClientProvider: opts.clientProvider,
+			BlobStore:      opts.blobStore,
+			RelayPublisher: opts.wiring.relayPublisher,
 			Hooks:          sofahooks.New(),
 			Domain:         sofahooks.New(),
 		})
 	})
+	mergeOpts := genmerge.Options{
+		ClientProvider: opts.clientProvider,
+		BlobStore:      opts.blobStore,
+		RelayPublisher: opts.wiring.relayPublisher,
+	}
+	if opts.nibClient != nil {
+		mergeOpts.TaskClient = opts.nibClient
+	}
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-		return genmerge.NewMergeActor(genmerge.Options{
-			ClientProvider: cpClientProvider,
-			BlobStore:      blobStore,
-			RelayPublisher: wiring.relayPublisher,
-		})
+		return genmerge.NewMergeActor(mergeOpts)
 	})
 	// The SEP-3415 event journal is a singleton control-plane actor: one bounded, idempotent ledger
 	// shared by every replica so poll and push observe the same cursors.
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-		return mcpjournal.NewJournalActor(cpClientProvider)
+		return mcpjournal.NewJournalActor(opts.clientProvider)
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return run.NewOperatorActor(run.OperatorOptions{
-			ClientProvider: cpClientProvider,
-			RelayPublisher: wiring.relayPublisher,
+			ClientProvider: opts.clientProvider,
+			RelayPublisher: opts.wiring.relayPublisher,
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-		return run.NewRunActor(run.RunOptions{
-			ClientProvider:     cpClientProvider,
-			RelayPublisher:     wiring.relayPublisher,
-			BlobStore:          blobStore,
-			BundleCacheRoot:    bundleCacheRoot,
-			GitAdapter:         gitAdapter,
-			TaskDispatcher:     wiring.taskDispatcher,
-			PublicationFactory: runsofahooks.NewPublicationControllerFactory(gitAdapter),
-			Hooks:              runsofahooks.SofaRunHooks{},
+		runOpts := newControlPlaneRunActorOptions(
+			opts.clientProvider, opts.blobStore, opts.bundleCacheRoot, opts.gitAdapter, opts.wiring,
+		)
+		if opts.nibClient != nil {
+			runOpts.NibClient = opts.nibClient
+			runOpts.DecisionClient = opts.nibClient
+		}
+		return run.NewRunActor(runOpts)
+	})
+	if opts.embeddedNib {
+		registerEmbeddedNibActors(svc, opts)
+	}
+}
+
+func registerEmbeddedNibActors(svc common.Service, opts controlPlaneActorOptions) {
+	reminders := &nibserver.DaprReminderScheduler{ClientProvider: opts.clientProvider}
+	publisher := &nibserver.DaprEventPublisher{ClientProvider: opts.clientProvider}
+	invoker := &nibserver.DaprActorInvoker{ClientProvider: opts.clientProvider}
+	var pinner tasktypes.ArtifactPinner
+	if opts.pinStore != nil {
+		pinner = nibTaskPinAdapter{store: opts.pinStore}
+	}
+	beat, suspect, probe, deadThreshold := registry.LivenessDefaultsFromEnv()
+	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+		return genregistry.NewProcessRegistryActor(genregistry.Options{
+			ClientProvider:    opts.clientProvider,
+			ReminderScheduler: reminders,
+			RelayPublisher:    opts.wiring.relayPublisher,
+			SchedulerAlg:      wontonsched.ScoringStrategy(opts.schedulerAlg),
+			HeartbeatInterval: beat,
+			SuspectTimeout:    suspect,
+			ProbeInterval:     probe,
+			DeadThreshold:     deadThreshold,
+			EventPublisher:    publisher,
+			PubSubName:        daprhost.PubSubComponentName,
+			WorkerEventsTopic: registry.DefaultWorkerEventsTopic,
 		})
 	})
+	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+		return gentask.NewTaskActor(gentask.Options{
+			ClientProvider:    opts.clientProvider,
+			ReminderScheduler: reminders,
+			Pinner:            pinner,
+			Releaser:          gentask.InvokerClaimReleaser{Invoker: invoker},
+			RelayPublisher:    opts.wiring.relayPublisher,
+			HasDaprClient:     opts.clientProvider != nil,
+		})
+	})
+}
+
+type nibTaskPinAdapter struct {
+	store artifact.PinStore
+}
+
+func (a nibTaskPinAdapter) PinArtifacts(ctx context.Context, pin tasktypes.ArtifactPin) error {
+	keys := make([]string, 0, len(pin.Refs))
+	for _, ref := range pin.Refs {
+		if key := strings.TrimSpace(ref.BlobKey); key != "" {
+			keys = append(keys, key)
+		}
+	}
+	return a.store.Pin(ctx, artifact.Pin{
+		Holder:     pin.Holder,
+		Scope:      artifact.PinScopeSystem,
+		TaskID:     pin.TaskID,
+		Generation: pin.Generation,
+		BlobKeys:   keys,
+		CreatedAt:  pin.PinnedAt,
+	})
+}
+
+func (a nibTaskPinAdapter) UnpinArtifacts(ctx context.Context, holder string) error {
+	return a.store.Unpin(ctx, holder)
+}
+
+var _ tasktypes.ArtifactPinner = nibTaskPinAdapter{}
+
+func newControlPlaneRunActorOptions(
+	cpClientProvider func() daprclient.Client,
+	blobStore blob.Store,
+	bundleCacheRoot string,
+	gitAdapter git.Adapter,
+	wiring controlPlaneWiring,
+) run.RunOptions {
+	return run.RunOptions{
+		ClientProvider:     cpClientProvider,
+		RelayPublisher:     wiring.relayPublisher,
+		BlobStore:          blobStore,
+		BundleCacheRoot:    bundleCacheRoot,
+		GitAdapter:         gitAdapter,
+		TaskDispatcher:     wiring.taskDispatcher,
+		ArtifactPinner:     wiring.artifactPinner,
+		PublicationFactory: runsofahooks.NewPublicationControllerFactory(gitAdapter),
+		Hooks:              runsofahooks.SofaRunHooks{},
+	}
 }
 
 func resolveUIHandler(override http.Handler) http.Handler {
@@ -1268,6 +1994,123 @@ func daprProcessEnvOverrides(grpcPort, apiToken string) map[string]string {
 
 type daprControlPlaneAdapter struct {
 	provider func() daprclient.Client
+}
+
+func configuredWorkerLister(client *nibclient.Client, fallback server.WorkerLister) server.WorkerLister {
+	if client == nil {
+		return fallback
+	}
+	return &nibWorkerLister{client: client}
+}
+
+func newNibWorkerLister(client *nibclient.Client) server.WorkerLister {
+	return configuredWorkerLister(client, nil)
+}
+
+type nibWorkerLister struct {
+	client *nibclient.Client
+}
+
+func (l *nibWorkerLister) ListProcesses(
+	ctx context.Context,
+	_ *registry.ListProcessesReq,
+) (*registry.ListProcessesResp, error) {
+	if l == nil || l.client == nil {
+		return nil, errors.New("nib client is not configured")
+	}
+	resp, err := l.client.ListWorkers(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	return listProcessesFromNib(resp), nil
+}
+
+func listProcessesFromNib(resp *nibclient.WorkersResponse) *registry.ListProcessesResp {
+	out := &registry.ListProcessesResp{}
+	if resp == nil {
+		return out
+	}
+	out.Processes = make([]registry.ProcessRecord, 0, len(resp.Workers))
+	for _, worker := range resp.Workers {
+		out.Processes = append(out.Processes, processRecordFromNib(worker))
+		for _, lease := range worker.ActiveLeases {
+			out.Leases = append(out.Leases, slotLeaseFromNib(worker, lease))
+		}
+	}
+	out.PendingQueue = make([]registry.PendingClaim, 0, len(resp.PendingClaims))
+	for _, claim := range resp.PendingClaims {
+		out.PendingQueue = append(out.PendingQueue, pendingClaimFromNib(claim))
+	}
+	if resp.ActiveDrain != nil {
+		out.ActiveDrain = &registry.DrainReservation{
+			LeaseKey:        resp.ActiveDrain.LeaseKey,
+			RunID:           resp.ActiveDrain.RunID,
+			NodeAddr:        resp.ActiveDrain.NodeAddr,
+			TargetProcessID: resp.ActiveDrain.TargetProcessID,
+			MilliCPU:        resp.ActiveDrain.MilliCPU,
+			MemoryBytes:     resp.ActiveDrain.MemoryBytes,
+			ReservedAt:      resp.ActiveDrain.ReservedAt,
+		}
+	}
+	return out
+}
+
+func processRecordFromNib(worker nibclient.WorkerView) registry.ProcessRecord {
+	return registry.ProcessRecord{
+		ProcessID:              worker.ProcessID,
+		AppID:                  worker.AppID,
+		MaxConcurrency:         worker.MaxConcurrency,
+		ActiveSlots:            worker.ActiveSlots,
+		Arch:                   worker.Arch,
+		TotalMilliCPU:          worker.TotalMilliCPU,
+		AllocatableMilliCPU:    worker.AllocatableMilliCPU,
+		TotalMemoryBytes:       worker.TotalMemoryBytes,
+		AllocatableMemoryBytes: worker.AllocatableMemoryBytes,
+		Attributes:             worker.Attributes,
+		Devices:                worker.Devices,
+		AllowHostSandbox:       worker.AllowHostSandbox,
+		SupportedExecutors:     worker.SupportedExecutors,
+		Status:                 registry.ProcessStatus(worker.Status),
+		RegisteredAt:           worker.RegisteredAt,
+		LastHeartbeatAt:        worker.LastHeartbeatAt,
+		Taints:                 worker.Taints,
+	}
+}
+
+func slotLeaseFromNib(worker nibclient.WorkerView, lease nibclient.WorkerLeaseView) registry.SlotLease {
+	return registry.SlotLease{
+		LeaseKey:    lease.LeaseKey,
+		ProcessID:   worker.ProcessID,
+		AppID:       worker.AppID,
+		RunID:       lease.RunID,
+		NodeAddr:    lease.NodeAddr,
+		MilliCPU:    lease.MilliCPU,
+		MemoryBytes: lease.MemoryBytes,
+		DeviceIDs:   lease.DeviceIDs,
+	}
+}
+
+func pendingClaimFromNib(claim nibclient.WorkerPendingClaimView) registry.PendingClaim {
+	return registry.PendingClaim{
+		LeaseKey:           claim.LeaseKey,
+		RunID:              claim.RunID,
+		NodeAddr:           claim.NodeAddr,
+		MilliCPU:           claim.MilliCPU,
+		MemoryBytes:        claim.MemoryBytes,
+		RequiredArch:       claim.RequiredArch,
+		RequireHostSandbox: claim.RequireHostSandbox,
+		RequestedAt:        claim.RequestedAt,
+		Attempts:           claim.Attempts,
+		LastRejections: registry.PlacementRejections{
+			UnhealthyOrDead: claim.LastRejections.UnhealthyOrDead,
+			HostDisabled:    claim.LastRejections.HostDisabled,
+			Tainted:         claim.LastRejections.Tainted,
+			Constraint:      claim.LastRejections.Constraint,
+			CPUMemory:       claim.LastRejections.CPUMemory,
+			Device:          claim.LastRejections.Device,
+			ActiveDrain:     claim.LastRejections.ActiveDrain,
+		},
+	}
 }
 
 func (a *daprControlPlaneAdapter) RegisterProcess(ctx context.Context, req *registry.RegisterProcessReq) (*registry.RegisterProcessResp, error) {

@@ -2,6 +2,10 @@ package run_test
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,101 +15,131 @@ import (
 	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// fakeAfterSlotManager is the ProcessRegistryActor boundary of the RunActor's after chain: it
-// implements the same claim/release contract the generated registry actor exposes and records
-// every request so a test can assert what the run asked for.
-type fakeAfterSlotManager struct {
-	mu         sync.Mutex
-	blocked    bool
-	retryAfter time.Duration
-	seq        int
-	active     map[string]string
-	claimCalls []registry.ClaimSlotReq
-	releases   []registry.ReleaseSlotReq
+// recordingSlotManager implements the legacy ProcessRegistryActor slot boundary. Slice 213d makes
+// after chains zero-slot, so any claim or release through it is a regression.
+type recordingSlotManager struct {
+	mu       sync.Mutex
+	claims   []registry.ClaimSlotReq
+	releases []registry.ReleaseSlotReq
 }
 
-func newFakeAfterSlotManager() *fakeAfterSlotManager {
-	return &fakeAfterSlotManager{active: make(map[string]string)}
+func (r *recordingSlotManager) ClaimSlot(_ context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.claims = append(r.claims, *req)
+	return &registry.ClaimSlotResp{Granted: true, LeaseID: "unexpected-lease", LeaseKey: req.LeaseKey}, nil
 }
 
-func (f *fakeAfterSlotManager) SetBlocked(blocked bool, retryAfter time.Duration) {
+func (r *recordingSlotManager) ReleaseSlot(_ context.Context, req *registry.ReleaseSlotReq) (*registry.ReleaseSlotResp, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.releases = append(r.releases, *req)
+	return &registry.ReleaseSlotResp{Released: true}, nil
+}
+
+func (r *recordingSlotManager) assertZero(t *testing.T) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	assert.Empty(t, r.claims, "after chains must never claim a ProcessRegistryActor slot")
+	assert.Empty(t, r.releases, "after chains must never release a ProcessRegistryActor slot")
+}
+
+// fakeNibDecisionClient is an in-memory Decision Center double. Every created record must remain
+// taskless (TaskID empty); a duplicate create returns the production 409 conflict.
+type fakeNibDecisionClient struct {
+	mu            sync.Mutex
+	decisions     map[string]nibclient.Decision
+	creates       []nibclient.CreateDecisionRequest
+	taskLinked    int
+	listCallCount int
+}
+
+func newFakeNibDecisionClient() *fakeNibDecisionClient {
+	return &fakeNibDecisionClient{decisions: make(map[string]nibclient.Decision)}
+}
+
+func (f *fakeNibDecisionClient) CreateDecision(_ context.Context, req nibclient.CreateDecisionRequest) (*nibclient.Decision, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.blocked = blocked
-	f.retryAfter = retryAfter
-}
-
-func (f *fakeAfterSlotManager) ClaimSlot(_ context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.claimCalls = append(f.claimCalls, *req)
-	if f.blocked {
-		return &registry.ClaimSlotResp{
-			Granted:    false,
-			Pending:    true,
-			RetryAfter: f.retryAfter,
-			Reason:     "all matching workers are tainted",
-		}, nil
+	f.creates = append(f.creates, req)
+	if strings.TrimSpace(req.TaskID) != "" {
+		f.taskLinked++
 	}
-	if leaseID, ok := f.active[req.LeaseKey]; ok {
-		return &registry.ClaimSlotResp{
-			Granted:   true,
-			LeaseID:   leaseID,
-			LeaseKey:  req.LeaseKey,
-			ProcessID: "proc-slot",
-			AppID:     "sofa-worker-slot",
-		}, nil
+	if existing, ok := f.decisions[req.ID]; ok {
+		return &existing, &nibclient.APIError{StatusCode: http.StatusConflict, Code: "DECISION_ALREADY_EXISTS"}
 	}
-	f.seq++
-	leaseID := "lease-slot-" + string(rune('0'+f.seq))
-	f.active[req.LeaseKey] = leaseID
-	return &registry.ClaimSlotResp{
-		Granted:   true,
-		LeaseID:   leaseID,
-		LeaseKey:  req.LeaseKey,
-		ProcessID: "proc-slot",
-		AppID:     "sofa-worker-slot",
-	}, nil
-}
-
-func (f *fakeAfterSlotManager) ReleaseSlot(_ context.Context, req *registry.ReleaseSlotReq) (*registry.ReleaseSlotResp, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.releases = append(f.releases, *req)
-	if _, ok := f.active[req.LeaseKey]; ok {
-		delete(f.active, req.LeaseKey)
-		return &registry.ReleaseSlotResp{Released: true}, nil
+	decision := nibclient.Decision{
+		ID: req.ID, OwnerRef: req.OwnerRef, TaskID: req.TaskID, Status: "pending",
+		Prompt: req.Prompt, CreatedAt: time.Now().UTC(),
 	}
-	return &registry.ReleaseSlotResp{Released: false}, nil
+	f.decisions[req.ID] = decision
+	return &decision, nil
 }
 
-func (f *fakeAfterSlotManager) ActiveCount() int {
+func (f *fakeNibDecisionClient) ListDecisions(_ context.Context, filters ...nibclient.DecisionFilter) (*nibclient.ListDecisionsResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return len(f.active)
+	f.listCallCount++
+	var filter nibclient.DecisionFilter
+	if len(filters) > 0 {
+		filter = filters[0]
+	}
+	out := make([]nibclient.Decision, 0, len(f.decisions))
+	for _, decision := range f.decisions {
+		if !decisionMatchesFilter(decision, filter) {
+			continue
+		}
+		out = append(out, decision)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return &nibclient.ListDecisionsResponse{Decisions: out}, nil
 }
 
-func (f *fakeAfterSlotManager) Claims() []registry.ClaimSlotReq {
+func decisionMatchesFilter(decision nibclient.Decision, filter nibclient.DecisionFilter) bool {
+	owner := decision.OwnerRef
+	return (filter.OwnerNamespace == "" || owner.Namespace == filter.OwnerNamespace) &&
+		(filter.OwnerKind == "" || owner.Kind == filter.OwnerKind) &&
+		(filter.OwnerID == "" || owner.ID == filter.OwnerID) &&
+		(filter.OwnerSubID == "" || owner.SubID == filter.OwnerSubID) &&
+		(filter.TaskID == "" || decision.TaskID == filter.TaskID) &&
+		(filter.Status == "" || decision.Status == filter.Status)
+}
+
+func (f *fakeNibDecisionClient) answer(id, answer string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := make([]registry.ClaimSlotReq, len(f.claimCalls))
-	copy(out, f.claimCalls)
+	decision := f.decisions[id]
+	decision.Status = "answered"
+	decision.Answer = json.RawMessage(answer)
+	decision.AnsweredAt = time.Now().UTC()
+	f.decisions[id] = decision
+}
+
+func (f *fakeNibDecisionClient) snapshotCreates() []nibclient.CreateDecisionRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]nibclient.CreateDecisionRequest, len(f.creates))
+	copy(out, f.creates)
 	return out
 }
 
-func (f *fakeAfterSlotManager) Releases() []registry.ReleaseSlotReq {
+func (f *fakeNibDecisionClient) taskLinkedCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := make([]registry.ReleaseSlotReq, len(f.releases))
-	copy(out, f.releases)
-	return out
+	return f.taskLinked
 }
 
-// awaitAfterStepStatus is declared in run_actor_test.go and shared by these slice 146 fixtures.
+func (f *fakeNibDecisionClient) decisionCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.decisions)
+}
 
 const afterSlotRoots = `
 action "tool" "publish" {
@@ -121,13 +155,11 @@ worker "w1" {
 }
 `
 
-// Slice 146: an `after` action holds a real worker slot, claims it with the worker tolerations of
-// the action node, and releases it as soon as the step settles.
-func TestRunActor_AfterActionClaimsSlotWithTolerationsAndReleasesIt(t *testing.T) {
+// TestRunActor_AfterActionIsZeroSlot proves an after action runs without any worker slot lease.
+func TestRunActor_AfterActionIsZeroSlot(t *testing.T) {
 	t.Parallel()
-
-	slots := newFakeAfterSlotManager()
-	h := startAfterChainRunTuned(t, "run-after-slot", afterSlotRoots, func(o *run.RunOptions) {
+	slots := &recordingSlotManager{}
+	h := startAfterChainRunTuned(t, "run-after-zero-slot", afterSlotRoots, func(o *run.RunOptions) {
 		o.SlotManager = slots
 	})
 	release, calls := blockActionDispatches(h)
@@ -144,78 +176,66 @@ func TestRunActor_AfterActionClaimsSlotWithTolerationsAndReleasesIt(t *testing.T
 	case <-time.After(5 * time.Second):
 		t.Fatal("after action was never dispatched")
 	}
-
-	claims := slots.Claims()
-	require.Len(t, claims, 1)
-	assert.Equal(t, []string{"canary-zone"}, claims[0].Tolerations, "the claim must carry the action worker tolerations")
-	assert.Equal(t, "action", claims[0].TaskKind)
-	assert.Equal(t, "run-after-slot", claims[0].RunID)
-	assert.Equal(t, "worker.w1", claims[0].NodeAddr)
-	assert.Equal(t, registry.EphemeralSyncOwnerActorType, claims[0].OwnerActorType)
-	assert.Equal(t, "run-after-slot", claims[0].OwnerActorID)
-	assert.Contains(t, claims[0].LeaseKey, "after-action/run-after-slot/worker.w1/e")
-	require.Equal(t, 1, slots.ActiveCount(), "the running action must hold exactly one slot")
-
+	slots.assertZero(t)
 	close(release)
 	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
-	require.Eventually(t, func() bool { return slots.ActiveCount() == 0 }, 5*time.Second, 2*time.Millisecond,
-		"the slot must be released once the step settles")
-	releases := slots.Releases()
-	require.Len(t, releases, 1)
-	assert.Equal(t, claims[0].LeaseKey, releases[0].LeaseKey)
+	slots.assertZero(t)
+	assert.Equal(t, 1, h.actionDisp.dispatchCount())
 }
 
-// Slice 146: when every worker is tainted the step parks in QUEUED_SLOT instead of failing, keeps a
-// retry deadline, does not spin, and is granted once the taint is cleared.
-func TestRunActor_AfterActionParksInQueuedSlotUntilATaintIsCleared(t *testing.T) {
-	t.Parallel()
+const zeroSlotProbeRoots = probeTrapRoots + `
+action "tool" "publish" {
+  tool = go_tool.list.id
+}
 
-	slots := newFakeAfterSlotManager()
-	slots.SetBlocked(true, 30*time.Second)
-	h := startAfterChainRunTuned(t, "run-after-slot-queued", afterSlotRoots, func(o *run.RunOptions) {
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+  after         = [trap.probe.gate]
+}
+`
+
+// TestRunActor_ProbeTrapPollsZeroSlot proves webhook-class traps advance without slot leases.
+func TestRunActor_ProbeTrapPollsZeroSlot(t *testing.T) {
+	t.Parallel()
+	slots := &recordingSlotManager{}
+	h := startAfterChainRunTuned(t, "run-zero-slot-probe", zeroSlotProbeRoots, func(o *run.RunOptions) {
 		o.SlotManager = slots
 	})
+	h.actionDisp.queuePolls(
+		daemon.PollTrapResponse{State: "WAITING", Summary: "pending"},
+		daemon.PollTrapResponse{State: "PASS", Summary: "ready"},
+	)
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
-
-	summary := awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusQueuedSlot)
-	require.Len(t, summary.AfterSteps, 1)
-	assert.False(t, summary.AfterSteps[0].NextSlotRetryAt.IsZero(), "parking must record the retry deadline")
-	assert.True(t, summary.AfterSteps[0].NextSlotRetryAt.After(h.clock.Now()))
-	assert.Equal(t, 0, h.actionDisp.dispatchCount(), "a parked step must never reach the worker")
-	assert.Equal(t, run.RunStatusRunning, afterChainState(t, h).Status, "a parked step must not fail the run")
-	assert.Equal(t, 0, slots.ActiveCount())
-
-	// The retry deadline gates the next claim, so an immediate replan must not spin on the registry.
-	claimsAfterPark := len(slots.Claims())
-	_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "after_step"})
-	require.NoError(t, err)
-	assert.Equal(t, claimsAfterPark, len(slots.Claims()), "a parked step must not re-claim before its retry deadline")
-
-	// Clearing the taint is observed only once the retry deadline elapsed.
-	slots.SetBlocked(false, 0)
-	h.clock.Advance(31 * time.Second)
-	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "slot_retry"})
-	require.NoError(t, err)
-
+	awaitPolls(t, h, 1)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusArmed)
+	awaitAfterStepSettled(t, h, "worker.w1", 0)
+	slots.assertZero(t)
+	h.clock.Advance(time.Minute)
+	h.runActor.ReminderCall(run.TrapPollReminderName("worker.w1", 0, 1), nil, "", "")
 	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
-	require.Eventually(t, func() bool { return slots.ActiveCount() == 0 }, 5*time.Second, 2*time.Millisecond)
-	claims := slots.Claims()
-	require.Greater(t, len(claims), claimsAfterPark)
-	assert.Equal(t, []string{"canary-zone"}, claims[len(claims)-1].Tolerations)
+	slots.assertZero(t)
 }
 
-// Slice 146: a polling trap probes the registry with NoQueue so a saturated or fully tainted pool
-// cannot amplify state writes, and releases its probe slot between attempts.
-func TestRunActor_PollTrapClaimsSlotWithTolerationsAndNoQueue(t *testing.T) {
-	t.Parallel()
+const nibHumanTrapRoots = `
+trap "human" "review" {
+  prompt  = "Ship this slice?"
+  pass_on = ["approve"]
 
-	slots := newFakeAfterSlotManager()
-	h := startAfterChainRunTuned(t, "run-after-slot-poll", probeTrapRoots+`
-trap "probe" "gated" {
-  tool        = go_tool.list.id
-  sandbox     = sandbox.go_env
-  pass_on     = ["ready"]
-  tolerations = ["probe-zone"]
+  option "approve" {
+    label = "Approve"
+  }
+
+  option "reject" {
+    label            = "Reject"
+    require_feedback = true
+  }
+
+  rework "revise" {
+    on          = ["reject"]
+    max_reworks = 1
+  }
 }
 
 action "tool" "publish" {
@@ -226,51 +246,119 @@ worker "w1" {
   upstream      = source.project
   model         = "gpt-5"
   system_prompt = "W1"
-  after         = [trap.probe.gated]
+  after         = [trap.human.review, action.tool.publish]
 }
-`, func(o *run.RunOptions) {
-		o.SlotManager = slots
-	})
+`
 
-	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
-
-	h.actionDisp.queuePolls(daemon.PollTrapResponse{State: "WAITING", Summary: "tainted pool"})
-
-	awaitPolls(t, h, 1)
-	claims := slots.Claims()
-	require.Len(t, claims, 1)
-	assert.Equal(t, []string{"probe-zone"}, claims[0].Tolerations, "the poll must carry the trap tolerations")
-	assert.Equal(t, "trap_poll", claims[0].TaskKind)
-	assert.True(t, claims[0].NoQueue, "a probe must never queue a stale claim")
-	assert.Contains(t, claims[0].LeaseKey, "after-trap/run-after-slot-poll/worker.w1/e")
-	require.Eventually(t, func() bool { return slots.ActiveCount() == 0 }, 5*time.Second, 2*time.Millisecond,
-		"a poll must release its probe slot")
-	assert.NotEmpty(t, slots.Releases())
-}
-
-// Slice 146: a step parked in QUEUED_SLOT must surrender its queued registry entry when the Run is
-// paused for real, so the pending queue cannot leak a lease that no dispatch will ever settle.
-func TestRunActor_AfterActionQueuedLeaseIsReleasedOnImmediatePause(t *testing.T) {
+// TestRunActor_HumanTrapUsesTasklessNibDecisionCenter proves a human trap parks through nib
+// Decision Center without creating an empty Task or occupying a worker slot, lists its projection,
+// and completes the chain after the Decision Center answer is observed by Reconcile.
+func TestRunActor_HumanTrapUsesTasklessNibDecisionCenter(t *testing.T) {
 	t.Parallel()
-
-	slots := newFakeAfterSlotManager()
-	slots.SetBlocked(true, 30*time.Second)
-	h := startAfterChainRunTuned(t, "run-after-slot-cancel", afterSlotRoots, func(o *run.RunOptions) {
+	slots := &recordingSlotManager{}
+	decisions := newFakeNibDecisionClient()
+	h := startAfterChainRunTuned(t, "run-nib-human-trap", nibHumanTrapRoots, func(o *run.RunOptions) {
 		o.SlotManager = slots
+		o.DecisionClient = decisions
 	})
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	summary := awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+	cardID := strings.TrimSpace(summary.AfterSteps[0].TrapCardID)
+	require.NotEmpty(t, cardID)
+	require.Eventually(t, func() bool { return decisions.decisionCount() == 1 },
+		5*time.Second, 2*time.Millisecond, "human trap must create a Decision Center record")
+	assertTasklessHumanDecision(t, h.runID, cardID, decisions.snapshotCreates())
+	assert.Equal(t, 0, h.actionDisp.dispatchCount(), "the chain must remain parked before approval")
+	slots.assertZero(t)
 
-	summary := awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusQueuedSlot)
-	require.Len(t, summary.AfterSteps, 1)
-
-	_, err := h.runActor.PauseRun(h.ctx, &run.PauseRunReq{Immediate: true})
+	assertNibTrapListed(t, h, cardID, node.DecisionStatusPending)
+	decisions.answer(cardID, `{"selected_option":"approve"}`)
+	_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "trap_answer"})
 	require.NoError(t, err)
-	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "pause_immediate_release"})
-	require.NoError(t, err)
+	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	assert.Equal(t, 1, h.actionDisp.dispatchCount())
+	slots.assertZero(t)
+	assert.Zero(t, decisions.taskLinkedCount(), "a human trap must never create a task-linked decision")
+	answered := assertNibTrapListed(t, h, cardID, node.DecisionStatusAnswered)
+	assert.Equal(t, "approve", answered.SelectedOption)
 
-	require.Eventually(t, func() bool { return len(slots.Releases()) > 0 }, 5*time.Second, 2*time.Millisecond,
-		"a cancelled queued lease must be released")
-	assert.Contains(t, slots.Releases()[0].LeaseKey, "after-action/run-after-slot-cancel/worker.w1/e",
-		"the queued after-action lease must be the one released")
-	assert.Equal(t, 0, slots.ActiveCount())
+	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "trap_answer"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, h.actionDisp.dispatchCount(), "an answered decision must replay idempotently")
+}
+
+// TestRunActor_HumanTrapDecisionIDsAreUniquePerRun proves two runs that use the same node
+// address do not collide in the run-shared nib Decision Center store.
+func TestRunActor_HumanTrapDecisionIDsAreUniquePerRun(t *testing.T) {
+	t.Parallel()
+	decisions := newFakeNibDecisionClient()
+	h1 := startAfterChainRunTuned(t, "run-nib-human-trap-a", nibHumanTrapRoots, func(o *run.RunOptions) {
+		o.DecisionClient = decisions
+	})
+	h1.completeNode(t, "worker.w1", git.WorkBranchName(h1.runID, "worker.w1"), shaW1, nil)
+	summary1 := awaitAfterStepStatus(t, h1, "worker.w1", 0, node.StatusWaitingHuman)
+	cardID1 := strings.TrimSpace(summary1.AfterSteps[0].TrapCardID)
+	require.NotEmpty(t, cardID1)
+	require.Eventually(t, func() bool { return decisions.decisionCount() == 1 },
+		5*time.Second, 2*time.Millisecond, "first run must create its Decision Center record")
+
+	h2 := startAfterChainRunTuned(t, "run-nib-human-trap-b", nibHumanTrapRoots, func(o *run.RunOptions) {
+		o.DecisionClient = decisions
+	})
+	h2.completeNode(t, "worker.w1", git.WorkBranchName(h2.runID, "worker.w1"), shaW1, nil)
+	summary2 := awaitAfterStepStatus(t, h2, "worker.w1", 0, node.StatusWaitingHuman)
+	cardID2 := strings.TrimSpace(summary2.AfterSteps[0].TrapCardID)
+	require.NotEmpty(t, cardID2)
+	assert.NotEqual(t, cardID1, cardID2,
+		"same node address in different runs must not share a Decision Center id")
+	require.Eventually(t, func() bool { return decisions.decisionCount() == 2 },
+		5*time.Second, 2*time.Millisecond, "second run must create its own Decision Center record")
+
+	creates := decisions.snapshotCreates()
+	require.GreaterOrEqual(t, len(creates), 2)
+	owners := make(map[string]string, len(creates))
+	for _, req := range creates {
+		owners[req.ID] = req.OwnerRef.ID
+		assert.Empty(t, req.TaskID)
+	}
+	assert.Equal(t, h1.runID, owners[cardID1])
+	assert.Equal(t, h2.runID, owners[cardID2])
+	assert.Zero(t, decisions.taskLinkedCount())
+}
+
+func assertTasklessHumanDecision(
+	t *testing.T,
+	runID, cardID string,
+	creates []nibclient.CreateDecisionRequest,
+) {
+	t.Helper()
+	require.NotEmpty(t, creates)
+	req := creates[0]
+	assert.Equal(t, cardID, req.ID)
+	assert.Empty(t, req.TaskID, "human traps must never create a linked or empty Task")
+	assert.Equal(t, "sofa", req.OwnerRef.Namespace)
+	assert.Equal(t, "sofa.node", req.OwnerRef.Kind)
+	assert.Equal(t, runID, req.OwnerRef.ID)
+	assert.Equal(t, "worker.w1", req.OwnerRef.SubID)
+	assert.True(t, strings.HasPrefix(req.OwnerRef.CorrelationID, "trap-human:0:"))
+	assert.Equal(t, "Ship this slice?", req.Prompt)
+}
+
+func assertNibTrapListed(t *testing.T, h *runHarness, cardID string, want node.DecisionCardStatus) node.DecisionCard {
+	t.Helper()
+	resp, err := h.runActor.ListDecisions(h.ctx, &run.ListDecisionsReq{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	for _, card := range resp.Decisions {
+		if card.CardID != cardID {
+			continue
+		}
+		assert.Equal(t, want, card.Status)
+		assert.Equal(t, node.DecisionKindTrapHuman, card.Kind)
+		assert.Equal(t, "worker.w1", card.NodeAddr)
+		assert.Equal(t, "Ship this slice?", card.Question)
+		return card
+	}
+	t.Fatalf("decision card %q not found in %+v", cardID, resp.Decisions)
+	return node.DecisionCard{}
 }

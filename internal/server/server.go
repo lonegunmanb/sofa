@@ -85,7 +85,11 @@ type Config struct {
 	BlobStore         blob.Store
 	// Workers is the read-only ProcessRegistryActor boundary backing GET /api/v1/workers.
 	// A nil lister is a first-class 503 state (distributed mode without a reachable sidecar).
-	Workers          WorkerLister
+	Workers WorkerLister
+	// NibClient is the standard nib HTTP client shared by the embedded --dev and
+	// external --nib-endpoint control-plane modes. When set, Workers, Decisions and
+	// Task status reads/writes go through it instead of local Actor stubs.
+	NibClient        NibClient
 	UIHandler        http.Handler
 	RegisterInternal func(svc common.Service) error
 	RunDefaults      RunStartDefaults
@@ -161,6 +165,7 @@ type RouterExtension func(r chi.Router)
 // Server manages physically isolated public REST/WebSocket and internal Dapr callback listeners.
 type Server struct {
 	cfg                Config
+	nib                *nibProxy
 	hub                *WSHub
 	ticketSigner       *previewTicketSigner
 	uploadTicketSigner *planUploadTicketSigner
@@ -241,6 +246,7 @@ func New(cfg Config) (*Server, error) {
 
 	s := &Server{
 		cfg:                cfg,
+		nib:                newNibProxy(cfg.NibClient, cfg.Workers),
 		hub:                NewWSHub(defaultWSClientBuffer),
 		ticketSigner:       signer,
 		uploadTicketSigner: uploadTickets,
@@ -285,6 +291,15 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// nibProxy returns the control-plane nib/client adapter. Direct Server literals in
+// tests may not pass through New, so a missing instance is derived from Config.
+func (s *Server) nibProxy() *nibProxy {
+	if s.nib != nil {
+		return s.nib
+	}
+	return newNibProxy(s.cfg.NibClient, s.cfg.Workers)
 }
 
 // buildInfo returns the /api/v1/version payload injected through Config.Build.

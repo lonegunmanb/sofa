@@ -175,6 +175,9 @@ type AfterStepRecord struct {
 	TrapType string `json:"trap_type,omitempty"`
 	// TrapCardID binds a `trap "human"` step to the decision card raised on its host.
 	TrapCardID string `json:"trap_card_id,omitempty"`
+	// TrapCardAttempt counts fresh taskless cards issued after an invalid answer to the same
+	// parked step. Zero is the first card; every rotation increments it to keep card ids unique.
+	TrapCardAttempt int `json:"trap_card_attempt,omitempty"`
 	// DeadlineAt is the persisted zero-slot deadline of an ARMED `trap "timer"` step.
 	DeadlineAt *time.Time `json:"deadline_at,omitempty"`
 	// ReworkName records the last `rework` block that re-ran the host for this step.
@@ -204,10 +207,6 @@ type AfterStepRecord struct {
 	// DispatchStartedAt is the token of the outstanding dispatch attempt. It lets a lost callback
 	// be detected instead of wedging the chain forever.
 	DispatchStartedAt time.Time `json:"dispatch_started_at,omitempty"`
-	// NextSlotRetryAt is the earliest time a QUEUED_SLOT step may re-claim a worker slot.
-	NextSlotRetryAt time.Time `json:"next_slot_retry_at,omitempty"`
-	// SlotLeaseKey is the deterministic registry lease key of the step's worker slot.
-	SlotLeaseKey string `json:"slot_lease_key,omitempty"`
 }
 
 // WirePathStep serializes one step of a cty.Path for lossless sensitivity mark transport.
@@ -478,6 +477,10 @@ type StartRunReq struct {
 	WatchdogCheckInterval time.Duration              `json:"watchdog_check_interval,omitempty"`
 	// Lineage records the parent Run a diverged Run was cloned from.
 	Lineage *DivergeLineage `json:"lineage,omitempty"`
+	// DivergeCandidates requests independent candidate task execution for one or more worker
+	// nodes. Each candidate receives its own nib OwnerRef.SubID and TaskSpec; the best succeeded
+	// candidate commit is promoted to the node's shared work ref.
+	DivergeCandidates []DivergeCandidateSpec `json:"diverge_candidates,omitempty"`
 	// SeededNodes carries the reused upstream subgraph cloned from the parent Run. Keys are
 	// canonical node addresses, including already expanded dynamic_worker child instances.
 	SeededNodes map[string]SeededNodeSpec `json:"seeded_nodes,omitempty"`
@@ -508,6 +511,19 @@ type DivergeLineage struct {
 	DivergedFromNode string `json:"diverged_from_node"`
 	// BaseMode is "base" for the original pinned base or "work_head" for the parent's head.
 	BaseMode string `json:"base_mode"`
+}
+
+// DivergeCandidateSpec describes one independently submitted candidate branch of a node.
+type DivergeCandidateSpec struct {
+	NodeAddr    string `json:"node_addr"`
+	CandidateID string `json:"candidate_id"`
+	Priority    int32  `json:"priority,omitempty"`
+}
+
+// DivergeGroupState persists the configured candidates of one Diverge parent node.
+type DivergeGroupState struct {
+	ParentAddr string                 `json:"parent_addr"`
+	Candidates []DivergeCandidateSpec `json:"candidates,omitempty"`
 }
 
 // SeededNodeSpec is the cloned snapshot of one reused node from the parent Run.
@@ -674,13 +690,6 @@ type AfterStepResultNotification struct {
 	UpdatedBranch string     `json:"updated_branch,omitempty"`
 	UpdatedSHA    string     `json:"updated_sha,omitempty"`
 	ErrorMessage  string     `json:"error_message,omitempty"`
-	// SlotQueued reports that the registry refused the worker slot, so the step parked in
-	// QUEUED_SLOT instead of failing or running on a tainted worker.
-	SlotQueued bool `json:"slot_queued,omitempty"`
-	// RetryAfter is the registry's retry hint for a SlotQueued attempt.
-	RetryAfter time.Duration `json:"retry_after,omitempty"`
-	// RetryReason is the registry rejection funnel summary of a SlotQueued attempt.
-	RetryReason string `json:"retry_reason,omitempty"`
 }
 
 // OnAfterStepResultResp acknowledges an after step callback.
@@ -737,6 +746,39 @@ type TrapPollResultResp struct {
 	Accepted     bool      `json:"accepted"`
 	IgnoredStale bool      `json:"ignored_stale,omitempty"`
 	RunStatus    RunStatus `json:"run_status"`
+	ErrorCode    string    `json:"error_code,omitempty"`
+	ErrorMessage string    `json:"error_message,omitempty"`
+}
+
+// WebhookTrapObservationReq carries one control-plane observation for a parked polling trap
+// (`probe` / `github_pr`). It advances the gate without a worker poll, slot lease or empty Task.
+type WebhookTrapObservationReq struct {
+	HostNodeAddr    string                 `json:"host_node_addr"`
+	StepIndex       int                    `json:"step_index"`
+	Address         string                 `json:"address,omitempty"`
+	TrapName        string                 `json:"trap_name,omitempty"`
+	Epoch           uint64                 `json:"epoch"`
+	ExpectedHeadSHA string                 `json:"expected_head_sha,omitempty"`
+	State           string                 `json:"state"`
+	Summary         string                 `json:"summary,omitempty"`
+	LastObserved    string                 `json:"last_observed,omitempty"`
+	ReworkName      string                 `json:"rework_name,omitempty"`
+	ReworkOn        string                 `json:"rework_on,omitempty"`
+	Output          daemon.ActionWireValue `json:"output,omitempty"`
+	UpdatedURL      string                 `json:"updated_url,omitempty"`
+	UpdatedBranch   string                 `json:"updated_branch,omitempty"`
+	UpdatedSHA      string                 `json:"updated_sha,omitempty"`
+	Details         map[string]string      `json:"details,omitempty"`
+	ObservedAt      time.Time              `json:"observed_at,omitempty"`
+}
+
+// WebhookTrapObservationResp acknowledges a control-plane trap observation.
+type WebhookTrapObservationResp struct {
+	Accepted     bool      `json:"accepted"`
+	IgnoredStale bool      `json:"ignored_stale,omitempty"`
+	RunStatus    RunStatus `json:"run_status,omitempty"`
+	StepAddress  string    `json:"step_address,omitempty"`
+	Outcome      string    `json:"outcome,omitempty"`
 	ErrorCode    string    `json:"error_code,omitempty"`
 	ErrorMessage string    `json:"error_message,omitempty"`
 }
@@ -1123,12 +1165,15 @@ type ProcessLister interface {
 	ListProcesses(ctx context.Context, req *registry.ListProcessesReq) (*registry.ListProcessesResp, error)
 }
 
-// AfterSlotManager is the ProcessRegistryActor boundary the after chain uses to reserve a real
-// worker slot for an `action` step or a polling trap attempt. A nil manager keeps the legacy
-// least-loaded worker selection, which is what an embedded deployment without Dapr uses.
-type AfterSlotManager interface {
-	ClaimSlot(ctx context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error)
-	ReleaseSlot(ctx context.Context, req *registry.ReleaseSlotReq) (*registry.ReleaseSlotResp, error)
+// AfterSlotManager is deprecated and intentionally empty. After chains are zero-slot and never
+// claim or release ProcessRegistryActor slots; the type remains only so pre-213d callers compile
+// until their wiring is removed in a later slice.
+type AfterSlotManager interface{}
+
+// NewDaprAfterSlotManager is retained for pre-213d caller compatibility only. Zero-slot after
+// chains never interact with ProcessRegistryActor, so the returned value is intentionally nil.
+func NewDaprAfterSlotManager(_ func() daprclient.Client) AfterSlotManager {
+	return nil
 }
 
 // WorkerBundleCleaner invokes worker-side run bundle cleanup ("cleanup_run").

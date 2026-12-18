@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -23,6 +24,9 @@ const trapPollReminderPrefix = "trap-poll-"
 // considered abandoned and retried. A poll runs in one container invocation, so the grace only
 // has to absorb transport latency, never the probe itself.
 const trapPollInFlightGrace = 30 * time.Second
+
+// errPRClosedRequiresGitHubPR marks a PR_CLOSED observation aimed at a non-github_pr trap.
+var errPRClosedRequiresGitHubPR = errors.New("PR_CLOSED is only valid for github_pr traps")
 
 // TrapPollReminderName is the deterministic periodic reminder name of a polling trap step. The
 // epoch is part of the name so a rework round starts a fresh reminder while a replay of the same
@@ -45,10 +49,9 @@ type trapPollAction struct {
 	stepIndex int
 	epoch     uint64
 	// token is the PollStartedAt of the dispatch; only the reply carrying it is applied.
-	token  time.Time
-	req    daemon.PollTrapRequest
-	reason string
-	// tolerations is the trap's dynamically evaluated toleration set (slice 146).
+	token       time.Time
+	req         daemon.PollTrapRequest
+	reason      string
 	tolerations []string
 }
 
@@ -67,6 +70,14 @@ func isTrapPollStep(step AfterStepRecord) bool {
 		return false
 	}
 	return step.TrapType == TrapTypeProbe || step.TrapType == TrapTypeGitHubPR
+}
+
+func validatePRClosedTrapType(step AfterStepRecord, state trapPollState) error {
+	if state != trapPollPRClosed || step.TrapType == TrapTypeGitHubPR {
+		return nil
+	}
+	return fmt.Errorf("%w: %w: trap %q has type %q",
+		node.ErrInvalidInput, errPRClosedRequiresGitHubPR, step.Address, step.TrapType)
 }
 
 // normalizedPollInterval is the effective cadence of a polling trap step.
@@ -123,7 +134,7 @@ func (a *RunActor) armTrapPollStepLocked(
 	step.ExpectedHeadSHA = a.trapPollExpectedHeadSHA(loaded, canon, rec)
 	step.LastReworkSHA = recallTrapReworkSHA(st, canon, step.Address)
 	step.DeadlineAt = pollDeadline(step.ArmedAt, cfg.Timeout)
-	step.PollReminderName = TrapPollReminderName(canon, index, rec.CurrentEpoch)
+	step.PollReminderName = TrapPollReminderName(canon, index, trapExecutionEpoch(rec))
 	step.Status = node.StatusArmed
 	step.ErrorMessage = ""
 	// Anchor the poll cadence at the arm instant. The immediate t=0 poll is already in flight, so
@@ -152,7 +163,7 @@ func (a *RunActor) armTrapPollStepLocked(
 	res.trapPolls = append(res.trapPolls, trapPollAction{
 		hostCanon:   canon,
 		stepIndex:   index,
-		epoch:       rec.CurrentEpoch,
+		epoch:       trapExecutionEpoch(rec),
 		token:       now,
 		req:         req,
 		reason:      "arm",
@@ -302,7 +313,7 @@ func (a *RunActor) scheduleTrapPollIfDueLocked(
 	res.trapPolls = append(res.trapPolls, trapPollAction{
 		hostCanon:   canon,
 		stepIndex:   index,
-		epoch:       rec.CurrentEpoch,
+		epoch:       trapExecutionEpoch(rec),
 		token:       now,
 		req:         req,
 		reason:      "due",
@@ -336,7 +347,7 @@ func (a *RunActor) buildTrapPollRequest(
 	req := daemon.PollTrapRequest{
 		RunID:           st.RunID,
 		HostNodeAddr:    rec.CanonicalAddress,
-		Epoch:           rec.CurrentEpoch,
+		Epoch:           trapExecutionEpoch(rec),
 		StepIndex:       index,
 		Address:         step.Address,
 		TrapType:        step.TrapType,
@@ -419,7 +430,7 @@ func (a *RunActor) rearmTrapPollReminderLocked(st *persistedRunState, canon stri
 	}
 	step := rec.AfterSteps[index]
 	if step.PollReminderName == "" {
-		step.PollReminderName = TrapPollReminderName(canon, index, rec.CurrentEpoch)
+		step.PollReminderName = TrapPollReminderName(canon, index, trapExecutionEpoch(rec))
 		rec.AfterSteps[index] = step
 		res.persist = true
 	}
@@ -529,14 +540,13 @@ func (a *RunActor) failTrapPollTimeoutLocked(
 // through the fenced apply path. A missing worker or a transport error only clears the in-flight
 // marker: the periodic reminder retries and the outer timeout stays authoritative.
 func (a *RunActor) dispatchTrapPoll(ctx context.Context, act trapPollAction) {
-	stamped, resp, pollErr := pollTrapOnce(ctx, a.opts.ActionDispatcher, a.opts.ProcessLister, a.opts.SlotManager,
-		act.token, act.tolerations, act.req)
+	stamped, resp, pollErr := pollTrapOnce(ctx, a.opts.ActionDispatcher, a.opts.ProcessLister, act.req, act.tolerations)
 	if pollErr != nil {
 		a.clearTrapPollInFlight(ctx, act)
 		return
 	}
 	act.req = stamped
-	a.applyTrapPollReply(ctx, act, resp)
+	_ = a.applyTrapPollReply(ctx, act, resp)
 }
 
 // OnTrapPollResult folds one dispatched poll outcome into the parked step. The reply is fenced by
@@ -558,13 +568,232 @@ func (a *RunActor) OnTrapPollResult(ctx context.Context, req *TrapPollResultReq)
 		a.clearTrapPollInFlight(ctx, act)
 		return &TrapPollResultResp{Accepted: false, IgnoredStale: true, RunStatus: a.currentRunStatus()}, nil
 	}
-	a.applyTrapPollReply(ctx, act, *req.Response)
+	if applyErr := a.applyTrapPollReply(ctx, act, *req.Response); applyErr != nil {
+		return &TrapPollResultResp{ //nolint:nilerr // invalid poll input is surfaced in the rejected response
+			Accepted:     false,
+			ErrorCode:    ErrCodeInvalidInput,
+			ErrorMessage: applyErr.Error(),
+			RunStatus:    a.currentRunStatus(),
+		}, nil
+	}
 	if a.isAsyncMode() {
 		// The follow-up turn owns the reminder bookkeeping and the next plan pass; a completed
 		// FallbackAdvancing must not be re-entered on this callback turn.
 		a.wakeReconcileAsync(ctx, "trap_poll")
 	}
 	return &TrapPollResultResp{Accepted: true, RunStatus: a.currentRunStatus()}, nil
+}
+
+// OnWebhookTrapObservation folds one control-plane observation into a parked polling trap.
+// Unlike OnTrapPollResult this path never requires a worker process, an in-flight poll token or
+// a scheduler slot: the control plane is the authoritative trigger for webhook-class gates.
+func (a *RunActor) OnWebhookTrapObservation(
+	ctx context.Context,
+	req *WebhookTrapObservationReq,
+) (*WebhookTrapObservationResp, error) {
+	if req == nil {
+		return webhookObservationInvalid("webhook trap observation is nil"), nil
+	}
+	obs, bad := normalizeWebhookTrapObservation(req)
+	if bad != nil {
+		return bad, nil
+	}
+	a.mu.Lock()
+	st, exists, err := a.loadStateLocked(ctx)
+	a.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return &WebhookTrapObservationResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	loaded, loadErr := a.ensureArchiveLoaded(ctx, st)
+	if loadErr != nil {
+		loaded = nil
+	}
+	a.mu.Lock()
+	st, exists, err = a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	if !exists {
+		a.mu.Unlock()
+		return &WebhookTrapObservationResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	runStatus := st.Status
+	rec := st.Nodes[obs.HostNodeAddr]
+	index, found := resolveWebhookTrapStep(&st, loaded, rec, obs)
+	if !found || !webhookTrapObservationMatches(&st, rec, &rec.AfterSteps[index], obs, a.opts.Clock()) {
+		a.mu.Unlock()
+		return &WebhookTrapObservationResp{Accepted: false, IgnoredStale: true, RunStatus: runStatus}, nil
+	}
+	hostAddr := rec.CanonicalAddress
+	stepAddress := rec.AfterSteps[index].Address
+	now := a.opts.Clock()
+	if vErr := validatePRClosedTrapType(rec.AfterSteps[index], trapPollState(obs.State)); vErr != nil {
+		a.mu.Unlock()
+		return &WebhookTrapObservationResp{ //nolint:nilerr // invalid PR_CLOSED observations are surfaced in the RPC response
+			ErrorCode: ErrCodeInvalidInput, ErrorMessage: vErr.Error(), RunStatus: runStatus,
+		}, nil
+	}
+	rec.AfterSteps[index].PollInFlight = false
+	answerAct, applyErr := a.applyTrapPollOutcomeLocked(
+		&st, loaded, rec, index, webhookObservationPollResponse(&st, rec, rec.AfterSteps[index], obs, now), now,
+	)
+	if applyErr != nil {
+		a.mu.Unlock()
+		return webhookObservationApplyError(applyErr, runStatus)
+	}
+	if err := a.saveStateLocked(ctx, st); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	runID := st.RunID
+	runStatus = st.Status
+	a.mu.Unlock()
+	a.applyTrapAnswerActions(ctx, runID, hostAddr, answerAct)
+	return &WebhookTrapObservationResp{
+		Accepted: true, RunStatus: runStatus, StepAddress: stepAddress, Outcome: obs.State,
+	}, nil
+}
+
+func webhookObservationInvalid(message string) *WebhookTrapObservationResp {
+	return &WebhookTrapObservationResp{ErrorCode: ErrCodeInvalidInput, ErrorMessage: message}
+}
+
+func webhookObservationApplyError(applyErr error, runStatus RunStatus) (*WebhookTrapObservationResp, error) {
+	return &WebhookTrapObservationResp{
+		ErrorCode:    ErrCodeInvalidInput,
+		ErrorMessage: applyErr.Error(),
+		RunStatus:    runStatus,
+	}, nil
+}
+
+func normalizeWebhookTrapObservation(req *WebhookTrapObservationReq) (WebhookTrapObservationReq, *WebhookTrapObservationResp) {
+	obs := *req
+	obs.HostNodeAddr = strings.TrimSpace(obs.HostNodeAddr)
+	if obs.HostNodeAddr == "" {
+		return obs, webhookObservationInvalid("host_node_addr is required")
+	}
+	obs.Address = strings.TrimSpace(obs.Address)
+	obs.TrapName = strings.TrimSpace(obs.TrapName)
+	obs.State = strings.ToUpper(strings.TrimSpace(obs.State))
+	switch trapPollState(obs.State) {
+	case trapPollWaiting, trapPollPass, trapPollRework, trapPollPRClosed:
+	default:
+		return obs, webhookObservationInvalid(fmt.Sprintf("unsupported webhook trap state %q", req.State))
+	}
+	return obs, nil
+}
+
+func resolveWebhookTrapStep(
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	rec *nodeStateRecord,
+	obs WebhookTrapObservationReq,
+) (int, bool) {
+	if st == nil || rec == nil {
+		return -1, false
+	}
+	matches := func(index int) bool {
+		if index < 0 || index >= len(rec.AfterSteps) {
+			return false
+		}
+		step := rec.AfterSteps[index]
+		if !isTrapPollStep(step) || step.Status != node.StatusArmed {
+			return false
+		}
+		if obs.Address != "" && step.Address != obs.Address {
+			return false
+		}
+		if obs.Epoch != 0 && obs.Epoch != trapExecutionEpoch(rec) {
+			return false
+		}
+		return obs.TrapName == "" || webhookTrapStepMatchesName(loaded, rec, step, obs.TrapName)
+	}
+	if matches(obs.StepIndex) {
+		return obs.StepIndex, true
+	}
+	if obs.Address != "" || obs.TrapName != "" {
+		for index := range rec.AfterSteps {
+			if matches(index) {
+				return index, true
+			}
+		}
+	}
+	return -1, false
+}
+
+func webhookTrapStepMatchesName(loaded *plan.LoadedArchive, rec *nodeStateRecord, step AfterStepRecord, name string) bool {
+	if step.Address == name || strings.HasSuffix(step.Address, "."+name) {
+		return true
+	}
+	if loaded == nil {
+		return false
+	}
+	trapNode, err := findTrapPlanNodeOrErr(loaded.Plan, rec.CanonicalAddress, step.Address)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(readCtyStringAttr(trapNode.Config, "name")) == name
+}
+
+func webhookTrapObservationMatches(
+	st *persistedRunState,
+	rec *nodeStateRecord,
+	step *AfterStepRecord,
+	obs WebhookTrapObservationReq,
+	now time.Time,
+) bool {
+	if !eligibleTrapPollRunState(st) || rec == nil || step == nil {
+		return false
+	}
+	if !isTrapPollStep(*step) || step.Status != node.StatusArmed {
+		return false
+	}
+	if obs.Epoch != trapExecutionEpoch(rec) {
+		return false
+	}
+	if sha := strings.TrimSpace(obs.ExpectedHeadSHA); sha != "" && sha != step.ExpectedHeadSHA {
+		return false
+	}
+	if step.DeadlineAt != nil && !now.Before(*step.DeadlineAt) {
+		return false
+	}
+	return true
+}
+
+func webhookObservationPollResponse(
+	st *persistedRunState,
+	rec *nodeStateRecord,
+	step AfterStepRecord,
+	obs WebhookTrapObservationReq,
+	now time.Time,
+) daemon.PollTrapResponse {
+	observedAt := obs.ObservedAt
+	if observedAt.IsZero() {
+		observedAt = now
+	}
+	return daemon.PollTrapResponse{
+		RunID:            st.RunID,
+		HostNodeAddr:     rec.CanonicalAddress,
+		Epoch:            trapExecutionEpoch(rec),
+		StepIndex:        step.Index,
+		Accepted:         true,
+		State:            obs.State,
+		Output:           obs.Output,
+		Summary:          strings.TrimSpace(obs.Summary),
+		ReworkName:       strings.TrimSpace(obs.ReworkName),
+		ReworkOn:         strings.TrimSpace(obs.ReworkOn),
+		LastObserved:     strings.TrimSpace(obs.LastObserved),
+		Details:          obs.Details,
+		UpdatedURL:       strings.TrimSpace(obs.UpdatedURL),
+		UpdatedBranch:    strings.TrimSpace(obs.UpdatedBranch),
+		UpdatedSHA:       strings.TrimSpace(obs.UpdatedSHA),
+		ExpectedHeadSHA:  step.ExpectedHeadSHA,
+		PolledAtUnixNano: observedAt.UnixNano(),
+	}
 }
 
 // currentRunStatus returns the last durably published run status without taking the actor lock.
@@ -598,12 +827,12 @@ func (a *RunActor) clearTrapPollInFlight(ctx context.Context, act trapPollAction
 
 // applyTrapPollReply applies one accepted poll outcome under the actor lock, then runs the
 // post-lock effectors. A stale reply for another epoch, step or dispatch token is a no-op.
-func (a *RunActor) applyTrapPollReply(ctx context.Context, act trapPollAction, resp daemon.PollTrapResponse) {
+func (a *RunActor) applyTrapPollReply(ctx context.Context, act trapPollAction, resp daemon.PollTrapResponse) error {
 	a.mu.Lock()
 	st, exists, err := a.loadStateLocked(ctx)
 	a.mu.Unlock()
 	if err != nil || !exists {
-		return
+		return nil //nolint:nilerr // a transient load failure is left for the next poll reminder to retry
 	}
 	loaded, loadErr := a.ensureArchiveLoaded(ctx, st)
 	if loadErr != nil {
@@ -614,7 +843,7 @@ func (a *RunActor) applyTrapPollReply(ctx context.Context, act trapPollAction, r
 	st, exists, err = a.loadStateLocked(ctx)
 	if err != nil || !exists {
 		a.mu.Unlock()
-		return
+		return nil //nolint:nilerr // a transient load failure is left for the next poll reminder to retry
 	}
 	rec := st.Nodes[act.hostCanon]
 	var answerAct trapAnswerActions
@@ -622,6 +851,10 @@ func (a *RunActor) applyTrapPollReply(ctx context.Context, act trapPollAction, r
 		answerAct, err = a.applyTrapPollResultLocked(ctx, &st, loaded, rec, act.stepIndex, act, resp)
 	}
 	if err != nil {
+		if errors.Is(err, errPRClosedRequiresGitHubPR) {
+			a.mu.Unlock()
+			return err
+		}
 		// A rejected reply must never wedge the step: clear the token so the next reminder
 		// retries, and let the outer timeout fail the run if it never converges.
 		if rec != nil && act.stepIndex >= 0 && act.stepIndex < len(rec.AfterSteps) {
@@ -632,13 +865,14 @@ func (a *RunActor) applyTrapPollReply(ctx context.Context, act trapPollAction, r
 		}
 		_ = a.saveStateLocked(ctx, st)
 		a.mu.Unlock()
-		return
+		return nil
 	}
 	_ = a.saveStateLocked(ctx, st)
 	runID := st.RunID
 	a.mu.Unlock()
 
 	a.applyTrapAnswerActions(ctx, runID, act.hostCanon, answerAct)
+	return nil
 }
 
 // applyTrapPollResultLocked maps one accepted poll outcome onto the parked step. Every mutation
@@ -652,14 +886,29 @@ func (a *RunActor) applyTrapPollResultLocked(
 	poll trapPollAction,
 	resp daemon.PollTrapResponse,
 ) (trapAnswerActions, error) {
-	var act trapAnswerActions
 	step := &rec.AfterSteps[index]
 	now := a.opts.Clock()
 	if !trapPollReplyMatches(st, rec, step, poll, resp, now) {
-		return act, nil
+		return trapAnswerActions{}, nil
+	}
+	if vErr := validatePRClosedTrapType(*step, trapPollState(resp.State)); vErr != nil {
+		return trapAnswerActions{}, vErr
 	}
 	step.PollInFlight = false
+	return a.applyTrapPollOutcomeLocked(st, loaded, rec, index, resp, now)
+}
 
+// applyTrapPollOutcomeLocked maps one already-fenced poll or control-plane outcome onto the step.
+func (a *RunActor) applyTrapPollOutcomeLocked(
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	rec *nodeStateRecord,
+	index int,
+	resp daemon.PollTrapResponse,
+	now time.Time,
+) (trapAnswerActions, error) {
+	var act trapAnswerActions
+	step := &rec.AfterSteps[index]
 	switch trapPollState(resp.State) {
 	case trapPollWaiting:
 		step.LastObserved = nonEmptyString(strings.TrimSpace(resp.LastObserved), strings.TrimSpace(resp.Summary))
@@ -686,6 +935,9 @@ func (a *RunActor) applyTrapPollResultLocked(
 		return a.applyTrapPollReworkLocked(st, loaded, rec, index, resp, now)
 
 	case trapPollPRClosed:
+		if vErr := validatePRClosedTrapType(*step, trapPollPRClosed); vErr != nil {
+			return act, vErr
+		}
 		return a.applyTrapPollPRClosedLocked(st, rec, index, resp, now)
 
 	default:
@@ -719,7 +971,7 @@ func trapPollReplyMatches(
 	if strings.TrimSpace(resp.HostNodeAddr) != expectedHost {
 		return false
 	}
-	if resp.Epoch != act.epoch || resp.Epoch != rec.CurrentEpoch || resp.StepIndex != step.Index || resp.RunID != st.RunID {
+	if resp.Epoch != act.epoch || resp.Epoch != trapExecutionEpoch(rec) || resp.StepIndex != step.Index || resp.RunID != st.RunID {
 		return false
 	}
 	if resp.ExpectedHeadSHA != step.ExpectedHeadSHA {
@@ -799,7 +1051,7 @@ func (a *RunActor) applyTrapPollReworkLocked(
 	// The armed reminder must be unregistered before the next cadence fires at the reset caller
 	// chain, so the detach action rides along with the routed rework effects.
 	detach := a.detachTrapPollReminderLocked(st, rec, step)
-	routed, err := routeTrapReworkLocked(st, loaded, rec, step, rework, reason, rec.CurrentEpoch, true)
+	routed, err := routeTrapReworkLocked(st, loaded, rec, step, rework, reason, trapExecutionEpoch(rec), true, a.opts.NodeController == nil)
 	routed.pollReminder = detach
 	return routed, err
 }
@@ -954,10 +1206,10 @@ func (a *RunActor) newTrapPRClosedCard(
 	question += ". Continue with another rework round or abort the run?"
 
 	return node.DecisionCard{
-		CardID:   trapPRClosedCardID(rec.CanonicalAddress, index, rec.CurrentEpoch),
+		CardID:   trapPRClosedCardID(rec.CanonicalAddress, index, trapExecutionEpoch(rec)),
 		RunID:    st.RunID,
 		NodeAddr: rec.CanonicalAddress,
-		Epoch:    rec.CurrentEpoch,
+		Epoch:    trapExecutionEpoch(rec),
 		Kind:     node.DecisionKindTrapPRClosed,
 		Status:   node.DecisionStatusPending,
 		Question: question,

@@ -27,6 +27,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -833,6 +834,7 @@ func TestIntegration_SelfHostPipeline_TwoSlicePRProgression(t *testing.T) {
 	approvedMu.Unlock()
 	assert.GreaterOrEqual(t, cardCount, 6,
 		"two slices must raise human review cards before the PR and before the merge, plus the reworked slice")
+	assertNoAfterChainRegistrySlots(t, ctx, env)
 
 	parent := itAfterChainHostSummary(t, env, "serialized_worker.implement_slices")
 	require.Equal(t, node.StatusSucceeded, parent.Status)
@@ -921,4 +923,26 @@ func TestIntegration_SelfHostPipeline_TwoSlicePRProgression(t *testing.T) {
 	assert.GreaterOrEqual(t, len(polls), 3,
 		"the trap must poll the failing head SHA and the passing ones")
 	assert.Equal(t, first.BaseSHA, parent.Slices[0].BaseSHA)
+}
+
+// assertNoAfterChainRegistrySlots checks the completed run for residual ProcessRegistryActor
+// slot leases or queued claims. A final snapshot cannot prove a transient lease was never held.
+func assertNoAfterChainRegistrySlots(t *testing.T, ctx context.Context, env *itAfterChainEnv) {
+	t.Helper()
+	resp, err := registry.NewClientStub(env.cpClient).ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	for _, lease := range resp.Leases {
+		if lease.OwnerActorType == registry.EphemeralSyncOwnerActorType ||
+			strings.HasPrefix(lease.LeaseKey, "after-action/") ||
+			strings.HasPrefix(lease.LeaseKey, "after-trap/") {
+			t.Errorf("after chain must not hold a ProcessRegistry slot lease: %+v", lease)
+		}
+	}
+	for _, pending := range resp.PendingQueue {
+		if pending.OwnerActorType == registry.EphemeralSyncOwnerActorType ||
+			pending.TaskKind == registry.TaskKindAction || pending.TaskKind == registry.TaskKindTrapPoll {
+			t.Errorf("after chain must not enqueue a ProcessRegistry slot claim: %+v", pending)
+		}
+	}
 }

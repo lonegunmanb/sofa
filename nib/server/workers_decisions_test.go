@@ -15,6 +15,7 @@ import (
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/model"
+	"github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/server"
 )
 
@@ -23,6 +24,27 @@ func TestListWorkersIncludeDead(t *testing.T) {
 	registryClient := &fakeRegistryClient{
 		listFn: func(context.Context, *registry.ListProcessesReq) (*registry.ListProcessesResp, error) {
 			return &registry.ListProcessesResp{
+				Leases: []registry.SlotLease{
+					{
+						LeaseKey:    "lease-late",
+						ProcessID:   "w1",
+						RunID:       "run-late",
+						NodeAddr:    "worker.late",
+						MilliCPU:    500,
+						MemoryBytes: 1 << 30,
+						DeviceIDs:   []string{"GPU-aaaa"},
+						AcquiredAt:  now.Add(-time.Minute),
+					},
+					{
+						LeaseKey:    "lease-early",
+						ProcessID:   "w1",
+						RunID:       "run-early",
+						NodeAddr:    "worker.early",
+						MilliCPU:    100,
+						MemoryBytes: 512 << 20,
+						AcquiredAt:  now.Add(-2 * time.Minute),
+					},
+				},
 				Processes: []registry.ProcessRecord{
 					{
 						ProcessID:              "w1",
@@ -44,7 +66,38 @@ func TestListWorkersIncludeDead(t *testing.T) {
 					},
 					{ProcessID: "w2", AppID: "app-2", Status: registry.StatusDead},
 				},
-				PendingQueue: make([]registry.PendingClaim, 2),
+				PendingQueue: []registry.PendingClaim{
+					{
+						LeaseKey:           "claim-1",
+						RunID:              "run-claim",
+						NodeAddr:           "worker.claim",
+						MilliCPU:           250,
+						MemoryBytes:        256 << 20,
+						RequestedDevices:   []sched.RequestedDevice{{Name: "gpu", Count: 2}},
+						RequiredArch:       "amd64",
+						RequireHostSandbox: true,
+						RequestedAt:        now,
+						Attempts:           3,
+						LastRejections: registry.PlacementRejections{
+							HostDisabled: 1,
+							Constraint:   2,
+							Device:       1,
+							ActiveDrain:  1,
+							Tainted:      4,
+						},
+					},
+					{},
+				},
+				ActiveDrain: &registry.DrainReservation{
+					LeaseKey:         "drain-1",
+					RunID:            "run-drain",
+					NodeAddr:         "worker.drain",
+					TargetProcessID:  "w1",
+					MilliCPU:         1000,
+					MemoryBytes:      2 << 30,
+					RequestedDevices: []sched.RequestedDevice{{Name: "gpu", Count: 2}},
+					ReservedAt:       now,
+				},
 			}, nil
 		},
 	}
@@ -66,6 +119,29 @@ func TestListWorkersIncludeDead(t *testing.T) {
 	assert.Equal(t, []string{"demo.exec"}, worker.SupportedExecutors)
 	assert.Equal(t, []string{"gpu:a100"}, worker.Taints)
 	assert.True(t, worker.AllowHostSandbox)
+	assert.Equal(t, int64(600), worker.UsedMilliCPU)
+	assert.Equal(t, uint64(1536<<20), worker.UsedMemoryBytes)
+	require.Len(t, worker.ActiveLeases, 2)
+	assert.Equal(t, "lease-early", worker.ActiveLeases[0].LeaseKey)
+	assert.Equal(t, "lease-late", worker.ActiveLeases[1].LeaseKey)
+	require.NotNil(t, worker.ReservedForDrain)
+	assert.Equal(t, "drain-1", worker.ReservedForDrain.LeaseKey)
+	assert.Equal(t, 2, worker.ReservedForDrain.RequestedGPUCount)
+	require.Len(t, got.PendingClaims, 2)
+	claim := got.PendingClaims[0]
+	assert.Equal(t, "claim-1", claim.LeaseKey)
+	assert.Equal(t, "run-claim", claim.RunID)
+	assert.Equal(t, "worker.claim", claim.NodeAddr)
+	assert.Equal(t, 2, claim.RequestedGPUCount)
+	assert.Equal(t, "amd64", claim.RequiredArch)
+	assert.True(t, claim.RequireHostSandbox)
+	assert.Equal(t, 3, claim.Attempts)
+	assert.Equal(t, client.WorkerPlacementRejections{HostDisabled: 1, Constraint: 2, Device: 1, ActiveDrain: 1, Tainted: 4}, claim.LastRejections)
+	require.NotNil(t, got.ActiveDrain)
+	assert.Equal(t, "w1", got.ActiveDrain.TargetProcessID)
+	assert.Equal(t, "drain-1", got.ActiveDrain.LeaseKey)
+	assert.Equal(t, 2, got.ActiveDrain.RequestedGPUCount)
+	assert.Equal(t, now, got.ActiveDrain.ReservedAt)
 
 	rec = doJSONRequest(t, h, http.MethodGet, "/api/v1/workers?include_dead=true", testAPIToken, nil, nil)
 	require.Equal(t, http.StatusOK, rec.Code)

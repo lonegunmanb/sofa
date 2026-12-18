@@ -3,7 +3,6 @@ package run
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,7 +14,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 )
@@ -114,8 +112,7 @@ type AfterStepTaskRequest struct {
 	Epoch        uint64
 	StepIndex    int
 	Req          daemon.ExecuteActionRequest
-	// Tolerations is the step's dynamically evaluated toleration set (slice 146).
-	Tolerations []string
+	Tolerations  []string
 }
 
 // TrapPollTaskRequest is one polling-trap attempt handed to a TaskDispatcher.
@@ -127,8 +124,7 @@ type TrapPollTaskRequest struct {
 	Token        time.Time
 	Reason       string
 	Req          daemon.PollTrapRequest
-	// Tolerations is the trap's dynamically evaluated toleration set (slice 146).
-	Tolerations []string
+	Tolerations  []string
 }
 
 // TaskDispatcher runs the slow external side effects of a Run outside the actor turn. A RunActor
@@ -183,8 +179,8 @@ type TaskDispatcherOptions struct {
 	ConfigManager    ConfigManager
 	ActionDispatcher WorkerActionDispatcher
 	ProcessLister    ProcessLister
-	// SlotManager claims the worker slot of an after step or a polling trap attempt. A nil manager
-	// keeps the legacy bare worker selection.
+	// SlotManager is deprecated and ignored: after chains are zero-slot and never claim worker
+	// slots. It remains only so pre-213d wiring compiles until its removal.
 	SlotManager AfterSlotManager
 	Callbacks   RunCallbackInvoker
 	// Clock is optional; the dispatcher only uses it to stamp callback timestamps.
@@ -260,13 +256,12 @@ func (d *DefaultTaskDispatcher) DispatchGitOp(ctx context.Context, req GitTaskRe
 // DispatchAfterStep implements TaskDispatcher.
 func (d *DefaultTaskDispatcher) DispatchAfterStep(ctx context.Context, req AfterStepTaskRequest) {
 	d.goAsync(ctx, func(detached context.Context) {
-		notice := executeAfterStepTask(detached, d.opts.ActionDispatcher, d.opts.ProcessLister, d.opts.SlotManager, afterStepDispatch{
+		notice := executeAfterStepTask(detached, d.opts.ActionDispatcher, d.opts.ProcessLister, afterStepDispatch{
 			hostCanon:   req.HostNodeAddr,
 			stepIndex:   req.StepIndex,
 			epoch:       req.Epoch,
 			req:         req.Req,
-			issuedAt:    d.opts.Clock(),
-			tolerations: slices.Clone(req.Tolerations),
+			tolerations: req.Tolerations,
 		})
 		notice.RunID = nonEmptyString(req.RunID, notice.RunID)
 		if d.opts.Callbacks == nil {
@@ -288,8 +283,7 @@ func (d *DefaultTaskDispatcher) DispatchTrapPoll(ctx context.Context, req TrapPo
 			Reason:       req.Reason,
 			Request:      req.Req,
 		}
-		stamped, resp, err := pollTrapOnce(detached, d.opts.ActionDispatcher, d.opts.ProcessLister, d.opts.SlotManager,
-			req.Token, req.Tolerations, req.Req)
+		stamped, resp, err := pollTrapOnce(detached, d.opts.ActionDispatcher, d.opts.ProcessLister, req.Req, req.Tolerations)
 		result.Request = stamped
 		if err != nil {
 			result.ErrorMessage = err.Error()
@@ -635,14 +629,12 @@ func (a *RunActor) applyGitTaskSuccessLocked(st persistedRunState, rec *nodeStat
 	}
 }
 
-// executeAfterStepTask claims the step's worker slot and invokes `execute_action` for one chain
-// step. A refused claim parks the step instead of failing it; a transport failure is reported as a
-// step failure rather than silently retried.
+// executeAfterStepTask invokes `execute_action` on a healthy worker for one chain step. After
+// chains are zero-slot: worker selection is read-only and never reserves a scheduler lease.
 func executeAfterStepTask(
 	ctx context.Context,
 	actionDispatcher WorkerActionDispatcher,
 	processLister ProcessLister,
-	slots AfterSlotManager,
 	act afterStepDispatch,
 ) *AfterStepResultNotification {
 	notice := &AfterStepResultNotification{
@@ -655,58 +647,25 @@ func executeAfterStepTask(
 		notice.ErrorMessage = "after chain dispatch is not configured"
 		return notice
 	}
-	appID := ""
-	release := func() {}
-	if slots != nil {
-		// The claim is the only placement authority: it carries the tolerations and the sandbox
-		// demand of this step, so an untolerated tainted pool is refused instead of silently used.
-		claimResp, claimErr := claimAfterTaskSlot(ctx, slots, afterActionLeaseKey(
-			act.req.RunID, act.hostCanon, act.epoch, act.stepIndex,
-		), registry.TaskKindAction, act.req.RunID, act.hostCanon, act, false)
-		if claimErr != nil {
-			notice.ErrorMessage = claimErr.Error()
-			return notice
-		}
-		if !claimResp.Granted {
-			notice.SlotQueued = true
-			notice.RetryAfter = claimResp.RetryAfter
-			notice.RetryReason = nonEmptyString(claimResp.Reason, "no worker slot tolerates this step")
-			return notice
-		}
-		act.req.ProcessID = claimResp.ProcessID
-		if len(claimResp.AllocatedDevices) > 0 {
-			act.req.AllocatedDevices = claimResp.AllocatedDevices
-		}
-		appID = claimResp.AppID
-		leaseID, leaseKey := claimResp.LeaseID, claimResp.LeaseKey
-		release = func() {
-			releaseCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultStepRPCTimeout)
-			defer cancel()
-			_, _ = slots.ReleaseSlot(releaseCtx, &registry.ReleaseSlotReq{LeaseID: leaseID, LeaseKey: leaseKey})
-		}
+	if processLister == nil {
+		notice.ErrorMessage = "after chain dispatch is not configured"
+		return notice
 	}
-	// The slot is released as soon as the action returns: an after step never holds capacity past
-	// its own execution, so a taint applied mid-step cannot be reported as drained early.
-	defer release()
-	if appID == "" {
-		if processLister == nil {
-			notice.ErrorMessage = "after chain dispatch is not configured"
-			return notice
-		}
-		listCtx, cancelList := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultStepRPCTimeout)
-		procs, listErr := processLister.ListProcesses(listCtx, &registry.ListProcessesReq{})
-		cancelList()
-		if listErr != nil {
-			notice.ErrorMessage = fmt.Sprintf("list worker processes: %v", listErr)
-			return notice
-		}
-		proc, ok := selectHealthyWorker(procs.Processes)
-		if !ok {
-			notice.ErrorMessage = "no healthy worker available for after chain step"
-			return notice
-		}
-		appID = proc.AppID
+	listCtx, cancelList := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultStepRPCTimeout)
+	procs, listErr := processLister.ListProcesses(listCtx, &registry.ListProcessesReq{})
+	cancelList()
+	if listErr != nil {
+		notice.ErrorMessage = fmt.Sprintf("list worker processes: %v", listErr)
+		return notice
 	}
+	requireHostSandbox := strings.TrimSpace(act.req.Sandbox.Runtime) == "host"
+	proc, ok := selectHealthyWorker(procs.Processes, act.tolerations, requireHostSandbox)
+	if !ok {
+		notice.ErrorMessage = "no healthy worker available for after chain step"
+		return notice
+	}
+	act.req.ProcessID = strings.TrimSpace(proc.ProcessID)
+	appID := proc.AppID
 	stepCtx, cancelStep := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultStepRPCTimeout)
 	resp, execErr := actionDispatcher.ExecuteAction(stepCtx, appID, act.req)
 	cancelStep()
@@ -725,64 +684,6 @@ func executeAfterStepTask(
 	return notice
 }
 
-// claimAfterTaskSlot claims one after-chain worker slot with the three-state sandbox mapping: an
-// empty runtime (git_push/github_pr and synthetic empty-sandbox steps) asks only for the scheduler
-// floor, `host` demands a host-sandbox worker, and any container runtime forwards its arch.
-func claimAfterTaskSlot(
-	ctx context.Context,
-	slots AfterSlotManager,
-	leaseKey, taskKind, runID, hostCanon string,
-	act afterStepDispatch,
-	noQueue bool,
-) (*registry.ClaimSlotResp, error) {
-	req := &registry.ClaimSlotReq{
-		LeaseKey:       leaseKey,
-		OwnerActorType: registry.EphemeralSyncOwnerActorType,
-		OwnerActorID:   runID,
-		RunID:          runID,
-		NodeAddr:       hostCanon,
-		IssuedAt:       act.issuedAt,
-		TaskKind:       taskKind,
-		Tolerations:    slices.Clone(act.tolerations),
-		NoQueue:        noQueue,
-	}
-	runtime := strings.TrimSpace(act.req.Sandbox.Runtime)
-	if runtime != "" {
-		demand := sandboxspec.SchedulerDemandFor(act.req.Sandbox)
-		req.MilliCPU = demand.MilliCPU
-		req.MemoryBytes = demand.MemoryBytes
-		req.RequestedDevices = demand.Devices
-		req.Constraints = demand.Constraints
-		req.Affinities = demand.Affinities
-	}
-	switch runtime {
-	case "":
-		req.RequireHostSandbox = false
-		req.RequiredArch = ""
-	case sandboxspec.HostRuntime:
-		// A host sandbox runs on the worker machine itself, so the container platform arch is
-		// meaningless there.
-		req.RequireHostSandbox = true
-		req.RequiredArch = ""
-	default:
-		req.RequireHostSandbox = false
-		req.RequiredArch = ""
-	}
-	claimCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultStepRPCTimeout)
-	defer cancel()
-	resp, err := slots.ClaimSlot(claimCtx, req)
-	if err != nil {
-		return nil, fmt.Errorf("claim worker slot: %w", err)
-	}
-	if resp == nil {
-		return nil, fmt.Errorf("claim worker slot: empty response")
-	}
-	if resp.Granted && strings.TrimSpace(resp.LeaseKey) == "" {
-		resp.LeaseKey = leaseKey
-	}
-	return resp, nil
-}
-
 // pollTrapOnce runs exactly one polling-trap attempt and returns the request as stamped for the
 // selected worker plus its reply. A selection or transport failure is returned as an error: the
 // caller clears the in-flight marker and the periodic reminder retries.
@@ -790,58 +691,28 @@ func pollTrapOnce(
 	ctx context.Context,
 	actionDispatcher WorkerActionDispatcher,
 	processLister ProcessLister,
-	slots AfterSlotManager,
-	token time.Time,
-	tolerations []string,
 	req daemon.PollTrapRequest,
+	tolerations []string,
 ) (daemon.PollTrapRequest, daemon.PollTrapResponse, error) {
 	if actionDispatcher == nil {
 		return req, daemon.PollTrapResponse{}, fmt.Errorf("trap poll dispatch is not configured")
 	}
-	appID := ""
-	if slots != nil {
-		// A probe claims with NoQueue: a saturated or fully tainted pool must never queue a stale
-		// claim nor open a drain reservation on behalf of a poll that will simply retry.
-		act := afterStepDispatch{
-			issuedAt: token, tolerations: tolerations,
-			req: daemon.ExecuteActionRequest{Sandbox: req.Sandbox},
-		}
-		claimResp, claimErr := claimAfterTaskSlot(ctx, slots, afterTrapLeaseKey(
-			req.RunID, req.HostNodeAddr, req.Epoch, req.StepIndex, token,
-		), registry.TaskKindTrapPoll, req.RunID, req.HostNodeAddr, act, true)
-		if claimErr != nil {
-			return req, daemon.PollTrapResponse{}, claimErr
-		}
-		if !claimResp.Granted {
-			return req, daemon.PollTrapResponse{}, fmt.Errorf("poll trap: %s",
-				nonEmptyString(claimResp.Reason, "no worker slot tolerates this probe"))
-		}
-		leaseID, leaseKey := claimResp.LeaseID, claimResp.LeaseKey
-		defer func() {
-			releaseCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultStepRPCTimeout)
-			defer cancel()
-			_, _ = slots.ReleaseSlot(releaseCtx, &registry.ReleaseSlotReq{LeaseID: leaseID, LeaseKey: leaseKey})
-		}()
-		req.ProcessID = claimResp.ProcessID
-		appID = claimResp.AppID
+	if processLister == nil {
+		return req, daemon.PollTrapResponse{}, fmt.Errorf("trap poll dispatch is not configured")
 	}
-	if appID == "" {
-		if processLister == nil {
-			return req, daemon.PollTrapResponse{}, fmt.Errorf("trap poll dispatch is not configured")
-		}
-		listCtx, cancelList := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultStepRPCTimeout)
-		procs, listErr := processLister.ListProcesses(listCtx, &registry.ListProcessesReq{})
-		cancelList()
-		if listErr != nil {
-			return req, daemon.PollTrapResponse{}, fmt.Errorf("list worker processes: %w", listErr)
-		}
-		proc, ok := selectHealthyWorker(procs.Processes)
-		if !ok {
-			return req, daemon.PollTrapResponse{}, fmt.Errorf("no healthy worker available for trap poll")
-		}
-		req.ProcessID = strings.TrimSpace(proc.ProcessID)
-		appID = proc.AppID
+	listCtx, cancelList := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultStepRPCTimeout)
+	procs, listErr := processLister.ListProcesses(listCtx, &registry.ListProcessesReq{})
+	cancelList()
+	if listErr != nil {
+		return req, daemon.PollTrapResponse{}, fmt.Errorf("list worker processes: %w", listErr)
 	}
+	requireHostSandbox := strings.TrimSpace(req.Sandbox.Runtime) == "host"
+	proc, ok := selectHealthyWorker(procs.Processes, tolerations, requireHostSandbox)
+	if !ok {
+		return req, daemon.PollTrapResponse{}, fmt.Errorf("no healthy worker available for trap poll")
+	}
+	req.ProcessID = strings.TrimSpace(proc.ProcessID)
+	appID := proc.AppID
 	// The daemon only serves the process that owns the polling container, so the request must name
 	// the selected worker; an unstamped request is rejected by the ownership check.
 	if strings.TrimSpace(req.ProcessID) == "" {

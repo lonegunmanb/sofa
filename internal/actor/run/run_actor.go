@@ -74,8 +74,8 @@ type RunOptions struct {
 	// DeleteBatchTimeout bounds one remote branch cleanup batch. Zero uses
 	// DefaultDeleteBatchTimeout.
 	DeleteBatchTimeout time.Duration
-	// SlotManager reserves the real worker slot of an `after` action step or polling trap attempt.
-	// A nil manager keeps the legacy least-loaded selection path.
+	// SlotManager is deprecated and ignored: after chains are zero-slot and never claim worker
+	// slots. It remains only so pre-213d wiring compiles until its removal.
 	SlotManager          AfterSlotManager
 	WorkerCleaner        WorkerBundleCleaner
 	WorkerCleanupTimeout time.Duration
@@ -94,8 +94,14 @@ type RunOptions struct {
 	// NibClient, when set, routes every node task submission and lifecycle control call through the
 	// standard nib/client task API instead of the legacy NodeController.
 	NibClient NibTaskClient
+	// DecisionClient, when set, routes taskless `trap "human"` decisions through the nib Decision
+	// Center instead of the legacy NodeActor card path. A *nibclient.Client satisfies it directly.
+	DecisionClient NibDecisionClient
 	// NibBridge optionally overrides the bridge built from NibClient.
 	NibBridge *NibTaskBridge
+	// ArtifactPinner, when set, creates sofa-owned artifact pins before a terminal nib receipt is
+	// acknowledged. Pin creation always precedes the upper state-store write and AckTaskTerminal.
+	ArtifactPinner RunArtifactPinner
 }
 
 type sourceRecord struct {
@@ -170,10 +176,23 @@ type nodeStateRecord struct {
 	CurrentEpoch uint64          `json:"current_epoch"`
 	// Nib task tracking (slice 213b): deterministic TaskID, business Generation, last applied
 	// ControlVersion, and the DecisionID required to resume a decision-answered task.
-	TaskID            string `json:"task_id,omitempty"`
-	Generation        uint64 `json:"generation,omitempty"`
-	ControlVersion    uint64 `json:"control_version,omitempty"`
-	PendingDecisionID string `json:"pending_decision_id,omitempty"`
+	TaskID         string `json:"task_id,omitempty"`
+	Generation     uint64 `json:"generation,omitempty"`
+	ControlVersion uint64 `json:"control_version,omitempty"`
+	// IssuedAt is the original persisted nib submission issuance time. It is never extended on
+	// retries and drives the 7d - 2*MaxClockSkew RESULT_UNKNOWN cutoff for missing tasks.
+	IssuedAt time.Time `json:"issued_at,omitempty"`
+	// ResultUnknown marks a missing nib task beyond the unacked terminal retention window.
+	ResultUnknown bool `json:"result_unknown,omitempty"`
+	// TerminalAckPending marks a terminal receipt whose adoption was persisted and whose
+	// AckTaskTerminal has not yet been confirmed. A crash only retries the final ACK step.
+	TerminalAckPending    bool      `json:"terminal_ack_pending,omitempty"`
+	TerminalAdoptedGen    uint64    `json:"terminal_adopted_generation,omitempty"`
+	TerminalFinishedAt    time.Time `json:"terminal_finished_at,omitempty"`
+	TerminalOutcomeDigest string    `json:"terminal_outcome_digest,omitempty"`
+	TerminalArtifactPin   string    `json:"terminal_artifact_pin,omitempty"`
+	ReauthorizedAt        time.Time `json:"reauthorized_at,omitempty"`
+	PendingDecisionID     string    `json:"pending_decision_id,omitempty"`
 	// DecisionAnswered distinguishes a card answered in the Decision Center from the pending
 	// card of the same ID. The ID is retained until an accepted nib ResumeTask consumes it.
 	DecisionAnswered bool `json:"decision_answered,omitempty"`
@@ -312,6 +331,8 @@ type persistedRunState struct {
 	PublishedArtifacts map[string]artifact.PublishedArtifact `json:"published_artifacts,omitempty"`
 	// Lineage records the parent Run a diverged Run was cloned from.
 	Lineage *DivergeLineage `json:"lineage,omitempty"`
+	// DivergeGroups persists the configured multi-candidate fan-out of worker nodes.
+	DivergeGroups map[string]DivergeGroupState `json:"diverge_groups,omitempty"`
 	// NodeOverrides persists the operator HCL overlay of every node in the diverged reset
 	// subgraph, keyed by canonical node address, so an override survives an Actor reload.
 	NodeOverrides map[string]PersistedNodeOverride `json:"node_overrides,omitempty"`
@@ -331,6 +352,10 @@ type persistedRunState struct {
 	WorkPromotions map[string]workPromotionRecord `json:"work_promotions,omitempty"`
 	// TrapDecisions holds `trap "human"` cards raised by hosts without a NodeActor (merge hosts).
 	TrapDecisions []node.DecisionCard `json:"trap_decisions,omitempty"`
+	// NibTrapDecisions holds the rich display metadata of taskless nib Decision Center human
+	// traps. The Decision Center owns identity/status/answer, while these cards preserve the
+	// evaluated trap options, review context and commit/artifact details for listings.
+	NibTrapDecisions []node.DecisionCard `json:"nib_trap_decisions,omitempty"`
 	// TrapTimerReminders maps a registered step reminder name to the suspended timer step it
 	// wakes, so reminder routing survives a cold start without extra Dapr state.
 	TrapTimerReminders map[string]trapTimerReminderRecord `json:"trap_timer_reminders,omitempty"`
@@ -345,11 +370,6 @@ type persistedRunState struct {
 	// step that is parked on it, so the answer resolves the right step after a cold start.
 	AwaitedStepCanon string `json:"awaited_step_canon,omitempty"`
 	AwaitedStepIndex int    `json:"awaited_step_index,omitempty"`
-	// AfterSlotLeases indexes the registry lease keys the after chain queued but has not been
-	// granted yet. It is the release ledger of every QUEUED_SLOT step: a pass that no longer sees
-	// the owning step parked releases the key, so a paused, reset or deleted chain never strands a
-	// reservation on a tainted worker.
-	AfterSlotLeases []string `json:"after_slot_leases,omitempty"`
 	// CreatedBy records the trusted caller identity minted by the server at StartRun.
 	CreatedBy session.CallerSource `json:"created_by,omitempty"`
 	// MCPLineageDepth is the agent self-replication depth of the Run.
@@ -424,9 +444,6 @@ func NewRunActor(opts RunOptions) *RunActor {
 	if opts.ReminderScheduler == nil && opts.ClientProvider != nil {
 		opts.ReminderScheduler = NewDaprReminderScheduler(opts.ClientProvider)
 	}
-	if opts.SlotManager == nil && opts.ClientProvider != nil {
-		opts.SlotManager = &daprAfterSlotManager{clientProvider: opts.ClientProvider}
-	}
 	if opts.GitAdapter == nil {
 		opts.GitAdapter = opts.hooks().NewGitAdapter()
 	}
@@ -445,7 +462,19 @@ func NewRunActor(opts RunOptions) *RunActor {
 	if opts.NibBridge == nil && opts.NibClient != nil {
 		opts.NibBridge = NewNibTaskBridge(opts.NibClient, opts.Clock)
 	}
+	opts = opts.withDecisionClient()
 	return &RunActor{opts: opts}
+}
+
+// withDecisionClient auto-detects the Decision Center surface on a NibTaskClient when possible.
+func (o RunOptions) withDecisionClient() RunOptions {
+	if o.DecisionClient != nil || o.NibClient == nil {
+		return o
+	}
+	if dc, ok := o.NibClient.(NibDecisionClient); ok {
+		o.DecisionClient = dc
+	}
+	return o
 }
 
 // nibBridge returns the configured nib task bridge, or nil when RunActor is in legacy mode.
@@ -1300,6 +1329,15 @@ func (a *RunActor) initializeRunState(ctx context.Context, req *StartRunReq, run
 			ErrorMessage: err.Error(),
 		}, nil
 	}
+	if err := applyDivergeCandidates(&st, req.DivergeCandidates); err != nil {
+		return persistedRunState{}, nil, &StartRunResp{ //nolint:nilerr // StartRun reports input failures in the RPC response
+			Accepted:     false,
+			RunID:        runID,
+			Status:       RunStatusFailed,
+			ErrorCode:    ErrCodeInvalidInput,
+			ErrorMessage: err.Error(),
+		}, nil
+	}
 	return st, loaded, nil, nil
 }
 
@@ -2065,11 +2103,13 @@ func mergeBranchEntriesIntoLedgerLocked(st *persistedRunState, entries []node.Re
 type dispatchNodeAction struct {
 	canonAddr      string
 	taskID         string
+	candidateID    string
 	req            *node.StartOrResumeReq
 	generation     uint64
 	controlVersion uint64
 	epoch          uint64
 	resume         *NibResumeRequest
+	reauthorize    bool
 }
 
 // anchorCapableGit is the narrow consumer-boundary surface a RunActor needs to publish the durable
@@ -2174,6 +2214,7 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 	if blocked {
 		return resp, nil
 	}
+	a.reconcileNibHumanTrapAnswers(ctx)
 
 	var totals reconcileTotals
 	var lastSt persistedRunState
@@ -2181,10 +2222,6 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 	// Drive every durable publication before planning so a restart that lost the
 	// in-memory callbacks can still release this pass.
 	a.advancePendingPublications(ctx)
-
-	// A paused or terminal pass never plans, so the release ledger of its parked after steps is
-	// reconciled here instead of inside the planner.
-	a.releaseStaleAfterSlotLeases(ctx)
 
 	for {
 		st, resp, err := a.loadReconcileLoopState(ctx)
@@ -2565,7 +2602,6 @@ func (a *RunActor) runReconcileIteration(ctx context.Context, req *ReconcileReq,
 		return reconcileIteration{done: resp}, err
 	}
 	a.recoverMergeTargets(ctx, req, state.st, planResult)
-	a.releaseAfterSlotLeases(ctx, planResult.afterSlotReleases)
 	if tick := planResult.pausingTick; tick.force || len(tick.resendNodes) > 0 {
 		state.st, err = a.executePausingTickActions(ctx, state.st, tick)
 		if err != nil {
@@ -2752,7 +2788,7 @@ func (a *RunActor) planReconcilePassLocked(ctx context.Context, st *persistedRun
 func reconcilePlanNeedsSave(r *reconcilePlanResult) bool {
 	return r.statusChanged || len(r.dispatches) > 0 || len(r.enqueues) > 0 ||
 		len(r.gitTasks) > 0 || len(r.afterDispatches) > 0 ||
-		len(r.trapCards) > 0 || len(r.trapReminders) > 0 ||
+		len(r.trapCards) > 0 || len(r.nibDecisions) > 0 || len(r.trapReminders) > 0 ||
 		len(r.trapPolls) > 0 || len(r.trapPollReminders) > 0 ||
 		r.mutated || r.persist
 }
@@ -2850,7 +2886,7 @@ func (a *RunActor) dispatchReconcileSideEffects(ctx context.Context, st persiste
 	// The pending Git operations are durable now: hand them to the dispatcher so the slow
 	// remote work happens outside this turn and the callback resumes the node.
 	a.dispatchGitTasks(ctx, plan.gitTasks)
-	if len(plan.trapCards) > 0 || len(plan.trapReminders) > 0 ||
+	if len(plan.trapCards) > 0 || len(plan.nibDecisions) > 0 || len(plan.trapReminders) > 0 ||
 		len(plan.trapPolls) > 0 || len(plan.trapPollReminders) > 0 {
 		a.applyTrapSuspensionActions(ctx, st, plan)
 	}
@@ -2963,9 +2999,11 @@ func foldDispatchOutcomeLocked(cur *persistedRunState, act dispatchNodeAction, o
 		rec.NibPaused = false
 		rec.Status = node.StatusFailed
 		rec.ErrorMessage = out.resp.ErrorMessage
-		cur.Status = RunStatusFailed
-		cur.ErrorMessage = fmt.Sprintf("node %s failed: %s", act.canonAddr, rec.ErrorMessage)
-		res.failedRun = true
+		if !isDivergeCandidateRecord(rec) {
+			cur.Status = RunStatusFailed
+			cur.ErrorMessage = fmt.Sprintf("node %s failed: %s", act.canonAddr, rec.ErrorMessage)
+			res.failedRun = true
+		}
 	case out.err != nil || out.resp == nil || !out.resp.Accepted:
 		res.invalidated = foldDispatchFailureLocked(rec, act, out)
 	default:
@@ -3009,6 +3047,7 @@ func foldDispatchAcceptedLocked(rec *nodeStateRecord, act dispatchNodeAction, ou
 	rec.SubmitUnconfirmed = false
 	rec.ResumeInFlight = false
 	rec.NibPaused = false
+	rec.ReauthorizedAt = time.Time{}
 	if act.resume != nil && act.resume.RequireDecision {
 		rec.PendingDecisionID = ""
 		rec.DecisionAnswered = false
@@ -3030,6 +3069,14 @@ func invalidateNibTaskIdentityLocked(rec *nodeStateRecord, generation uint64) {
 	rec.TaskID = ""
 	rec.Generation = generation + 1
 	rec.ControlVersion = 0
+	rec.IssuedAt = time.Time{}
+	rec.ResultUnknown = false
+	rec.TerminalAckPending = false
+	rec.TerminalAdoptedGen = 0
+	rec.TerminalFinishedAt = time.Time{}
+	rec.TerminalOutcomeDigest = ""
+	rec.TerminalArtifactPin = ""
+	rec.ReauthorizedAt = time.Time{}
 	rec.PendingDecisionID = ""
 	rec.DecisionAnswered = false
 	rec.SubmitUnconfirmed = false
@@ -3043,6 +3090,9 @@ func invalidateNibTaskIdentityLocked(rec *nodeStateRecord, generation uint64) {
 // applyReconcileDispatches fans out the pass' dispatches and folds the results in plan order.
 func (a *RunActor) applyReconcileDispatches(ctx context.Context, runID string, st *persistedRunState, plan reconcilePlanResult) (int, bool, error) {
 	dispatchedNow := 0
+	if err := a.applyNibTerminalChecks(ctx, plan.nibTerminalChecks); err != nil {
+		return dispatchedNow, false, err
+	}
 	outcomes := a.dispatchNodes(ctx, runID, plan.dispatches)
 	// The calls ran concurrently, but the write-back is serialized in plan order: every node is
 	// folded into the same persisted state, so a fast neighbour can never be overwritten by a
@@ -3242,6 +3292,16 @@ func (a *RunActor) applyMergeEnqueueTicketLocked(cur *persistedRunState, mRec *n
 func (a *RunActor) applyReconcileReworkAdvances(ctx context.Context, st *persistedRunState, plan reconcilePlanResult) persistedRunState {
 	last := *st
 	for _, advance := range plan.reworkAdvances {
+		if a.opts.NodeController == nil {
+			if a.applyNibReworkAdvance(ctx, advance) {
+				a.mu.Lock()
+				if cur, ok, loadErr := a.loadStateLocked(ctx); loadErr == nil && ok {
+					last = cur
+				}
+				a.mu.Unlock()
+			}
+			continue
+		}
 		if isSerializedMergeSource(st, advance.sourceCanon) {
 			// The coordinator has no NodeActor: only its publishing slice is advanced, so the
 			// RPC targets the slice while the persistent state still belongs to the run.
@@ -3442,6 +3502,33 @@ func startNibTaskNode(ctx context.Context, bridge *NibTaskBridge, act dispatchNo
 		}
 		return dispatchCallOutcome{resp: nibResumeRespToStartResp(resp, act.epoch), taskID: act.taskID}
 	}
+	if act.reauthorize {
+		resp, taskID, err := bridge.reauthorizeNibWorker(ctx, act.generation, act.epoch, act.req, act.candidateID)
+		if err != nil {
+			return dispatchCallOutcome{err: err, taskID: taskID}
+		}
+		return dispatchCallOutcome{resp: nibSubmitRespToStartResp(resp, act.epoch), taskID: taskID}
+	}
+	if act.candidateID != "" {
+		nibReq, err := bridge.buildWorkerNibRequest(act.generation, act.epoch, act.req, act.candidateID)
+		if err != nil {
+			return dispatchCallOutcome{err: err, taskID: act.taskID}
+		}
+		submissions, err := bridge.DispatchDivergeCandidates(ctx, []NibTaskRequest{nibReq})
+		taskID := act.taskID
+		if len(submissions) > 0 && submissions[0].Spec.TaskID != "" {
+			taskID = submissions[0].Spec.TaskID
+		}
+		if err != nil {
+			return dispatchCallOutcome{err: err, taskID: taskID}
+		}
+		if len(submissions) == 0 || submissions[0].Resp == nil {
+			return dispatchCallOutcome{err: fmt.Errorf("run: empty diverge submit response"), taskID: taskID}
+		}
+		return dispatchCallOutcome{
+			resp: nibSubmitRespToStartResp(submissions[0].Resp, act.epoch), taskID: taskID,
+		}
+	}
 	resp, taskID, err := bridge.DispatchWorker(ctx, act.generation, act.epoch, act.req)
 	if err != nil {
 		return dispatchCallOutcome{err: err, taskID: taskID}
@@ -3450,17 +3537,21 @@ func startNibTaskNode(ctx context.Context, bridge *NibTaskBridge, act dispatchNo
 }
 
 type reconcilePlanResult struct {
-	dispatches       []dispatchNodeAction
-	enqueues         []enqueueMergeAction
-	mergeRecoveries  []mergeRecoverAction
-	reworkAdvances   []mergeReworkAdvanceAction
-	fallbackAdvances []fallbackAdvanceAction
-	afterDispatches  []afterStepDispatch
+	dispatches        []dispatchNodeAction
+	nibTerminalChecks []nibTerminalCheck
+	enqueues          []enqueueMergeAction
+	mergeRecoveries   []mergeRecoverAction
+	reworkAdvances    []mergeReworkAdvanceAction
+	fallbackAdvances  []fallbackAdvanceAction
+	afterDispatches   []afterStepDispatch
 	// trapReminders are per-step trap-timer reminders to (un)register after the actor lock is
 	// released; they never run inside the planning pass.
 	trapReminders []trapReminderAction
 	// trapCards are `trap "human"` cards to raise on a host NodeActor after the lock is released.
 	trapCards []trapCardAction
+	// nibDecisions are taskless `trap "human"` Decision Center records to create after the lock
+	// is released. They never create a Task or claim a worker slot.
+	nibDecisions []nibDecisionCreateAction
 	// trapPolls are single poll attempts of `trap "probe"` / `trap "github_pr"` steps to dispatch
 	// after the actor lock is released; a poll never runs inside the planning pass.
 	trapPolls []trapPollAction
@@ -3477,9 +3568,6 @@ type reconcilePlanResult struct {
 	promotions []workPromotionAction
 	// promotionReconciles are the synchronous lost-callback `ls-remote` checks of this pass.
 	promotionReconciles []workPromotionReconcileAction
-	// afterSlotReleases are queued after-chain slot lease keys this pass proved stale. They are
-	// released right after the actor lock is released.
-	afterSlotReleases []string
 	// pausingTick carries the PAUSING resend / grace-expiry intents of this pass. They are executed
 	// right after the actor lock is released, never inside the planning pass.
 	pausingTick pausingTickActions
@@ -3580,9 +3668,11 @@ func (a *RunActor) planReconcileActionsLocked(
 	if len(res.fallbackAdvances) > 0 {
 		res.mutated = true
 	}
+	a.reconcileDivergeGroupsLocked(st, &res)
 	if err := a.planWorkPromotionsLocked(st, &res); err != nil {
 		return res, err
 	}
+	a.planNibTerminalChecksLocked(st, &res)
 
 	// Check for PAUSING -> PAUSED before scheduling any new work.
 	if st.ManualPaused || st.Status == RunStatusPausing {
@@ -3601,9 +3691,6 @@ func (a *RunActor) planReconcileActionsLocked(
 	if err := a.planAfterStepDispatchesLocked(st, loaded, &res); err != nil {
 		return res, err
 	}
-	// Whatever reset, rerun or rework happened in this pass, a queued slot that no longer backs a
-	// parked step must go back to the registry.
-	a.reconcileAfterSlotLeasesLocked(st, &res)
 
 	// Evaluate top-level preserves & outputs when DAG nodes complete.
 	evalCtx, err := a.buildScopeEvalContext(st, rootPlan, nil, "")
@@ -3880,6 +3967,9 @@ func (a *RunActor) reconcileWorkerNodeLocked(scope *reconcileScope, n plan.NodeS
 	if err != nil {
 		return err
 	}
+	if group, ok := scope.st.DivergeGroups[canon]; ok {
+		return a.reconcileDivergeWorkerNodeLocked(scope, n, rec, mat, group)
+	}
 	ready, err := a.prepareWorkerDispatchLocked(scope.ctx, scope.st, scope.loaded, scope.currentPlan, scope.parentPlans, scope.evalCtx, scope.evalScope, n, rec, mat, nil, scope.res)
 	if err != nil {
 		return err
@@ -3890,6 +3980,66 @@ func (a *RunActor) reconcileWorkerNodeLocked(scope *reconcileScope, n plan.NodeS
 		return nil
 	}
 	rec.Status = node.StatusQueuedSlot
+	scope.activeInModule++
+	scope.res.mutated = true
+	return nil
+}
+
+// reconcileDivergeWorkerNodeLocked prepares the shared baseline once and dispatches each pending
+// candidate through its own isolated record, TaskID and OwnerRef.SubID.
+func (a *RunActor) reconcileDivergeWorkerNodeLocked(
+	scope *reconcileScope,
+	plannedNode plan.NodeSpec,
+	parent *nodeStateRecord,
+	mat WorkerConfig,
+	group DivergeGroupState,
+) error {
+	pending := make([]DivergeCandidateSpec, 0, len(group.Candidates))
+	for _, spec := range group.Candidates {
+		candRec := ensureDivergeCandidateRecord(scope.st, parent, spec)
+		if candRec != nil && candRec.Status == node.StatusPending {
+			pending = append(pending, spec)
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	probe := *parent
+	before := len(scope.res.dispatches)
+	ready, err := a.prepareWorkerDispatchLocked(
+		scope.ctx, scope.st, scope.loaded, scope.currentPlan, scope.parentPlans,
+		scope.evalCtx, scope.evalScope, plannedNode, &probe, mat, nil, scope.res,
+	)
+	var base dispatchNodeAction
+	if len(scope.res.dispatches) > before {
+		base = scope.res.dispatches[before]
+		scope.res.dispatches = scope.res.dispatches[:before]
+	}
+	if err != nil {
+		return err
+	}
+	copyDivergeParentResolution(parent, &probe)
+	if !ready {
+		return nil
+	}
+	if base.req == nil {
+		return fmt.Errorf("run: prepare diverge node %s produced no dispatch request", parent.CanonicalAddress)
+	}
+	for _, spec := range pending {
+		candRec := ensureDivergeCandidateRecord(scope.st, parent, spec)
+		if candRec == nil {
+			continue
+		}
+		candRec.Status = node.StatusQueuedSlot
+		candRec.RepoURL = parent.RepoURL
+		candRec.BasedSource = parent.BasedSource
+		candRec.BaseSHA = parent.BaseSHA
+		if candRec.CurrentEpoch == 0 {
+			candRec.CurrentEpoch = parent.CurrentEpoch
+		}
+		action := a.divergeCandidateAction(scope.st, parent, candRec, spec, base)
+		scope.res.dispatches = append(scope.res.dispatches, action)
+	}
 	scope.activeInModule++
 	scope.res.mutated = true
 	return nil
@@ -5778,13 +5928,14 @@ func (a *RunActor) newWorkerDispatchAction(
 	protectedSources := slices.Clone(st.Ledger.ProtectedSources)
 	generation := nibNodeGeneration(rec)
 	taskID := nibTaskID(st.RunID, rec.CanonicalAddress, NibTaskRoleWorker, generation)
-	prepareNibWorkerIdentity(rec, taskID, generation)
+	prepareNibWorkerIdentity(rec, taskID, generation, a.nibClock())
 	action := dispatchNodeAction{
 		canonAddr:      rec.CanonicalAddress,
 		taskID:         taskID,
 		generation:     generation,
 		controlVersion: rec.ControlVersion,
 		epoch:          rec.CurrentEpoch,
+		reauthorize:    !rec.ReauthorizedAt.IsZero(),
 		req: &node.StartOrResumeReq{
 			RunID:                 st.RunID,
 			NodeAddr:              rec.CanonicalAddress,
@@ -5835,13 +5986,21 @@ func (a *RunActor) newWorkerDispatchAction(
 // prepareNibWorkerIdentity persists the deterministic dispatch identity before the turn unlocks
 // so a stop racing the SubmitTask HTTP call can fence this generation. A new generation starts at
 // ControlVersion 0 and never inherits a prior decision key.
-func prepareNibWorkerIdentity(rec *nodeStateRecord, taskID string, generation uint64) {
+func prepareNibWorkerIdentity(rec *nodeStateRecord, taskID string, generation uint64, issuedAt time.Time) {
 	if rec.TaskID == taskID {
 		return
 	}
 	rec.TaskID = taskID
 	rec.Generation = generation
 	rec.ControlVersion = 0
+	rec.IssuedAt = issuedAt.UTC()
+	rec.ResultUnknown = false
+	rec.TerminalAckPending = false
+	rec.TerminalAdoptedGen = 0
+	rec.TerminalFinishedAt = time.Time{}
+	rec.TerminalOutcomeDigest = ""
+	rec.TerminalArtifactPin = ""
+	rec.ReauthorizedAt = time.Time{}
 	rec.PendingDecisionID = ""
 	rec.DecisionAnswered = false
 	rec.NibPaused = false
@@ -6184,7 +6343,7 @@ func (a *RunActor) applyNodeTrapAnswerLocked(st *persistedRunState, loaded *plan
 	if cardID != "" && rec.LastAckedTrapCardID == cardID {
 		return effects, &OnNodeEventResp{Accepted: true, Duplicate: true, RunStatus: st.Status}, nil
 	}
-	trapAct, tErr := applyTrapAnswerLocked(st, loaded, rec, notice)
+	trapAct, tErr := applyTrapAnswerLocked(st, loaded, rec, notice, a.opts.NodeController == nil)
 	if tErr != nil {
 		// A rejected trap answer leaves the card PENDING and the chain parked. In async mode the
 		// error is absorbed as a semantic response so the redelivery does not poison the turn.
@@ -6253,6 +6412,10 @@ func (a *RunActor) applyNodeStatusEventLocked(st *persistedRunState, loaded *pla
 		if notice.ErrorMessage == "" && notice.Outcome != nil {
 			rec.ErrorMessage = notice.Outcome.FailureReason
 		}
+		if isDivergeCandidateRecord(rec) {
+			effects.shouldReconcile = true
+			return effects
+		}
 		st.Status = RunStatusFailed
 		st.ErrorMessage = fmt.Sprintf("node %s failed: %s", notice.NodeAddr, rec.ErrorMessage)
 	case node.StatusFallbackTriggered:
@@ -6278,6 +6441,9 @@ func (a *RunActor) applyNodeSucceededEventLocked(st *persistedRunState, loaded *
 	rec.Status = node.StatusSucceeded
 	rec.ErrorMessage = ""
 	applyNodeOutcomeFields(st, rec, notice.Outcome)
+	if isDivergeCandidateRecord(rec) {
+		return
+	}
 	hasChain, chainErr := a.resolveAfterChainLocked(st, loaded, rec)
 	if chainErr != nil {
 		rec.Status = node.StatusFailed
@@ -6412,6 +6578,7 @@ func fallbackDownstreamNodes(st *persistedRunState, loaded *plan.LoadedArchive, 
 
 func armNodeFallbackAdvance(st *persistedRunState, rec *nodeStateRecord, notice *node.NodeEventNotification, targetRec *nodeStateRecord, targetCanon, fbName string, effects *nodeEventEffects) {
 	// Re-pin target BaseSHA from the upstream if needed and advance target node epoch.
+	bumpNibTaskGenerationIfOwned(targetRec)
 	targetRec.Status = node.StatusPending
 	targetRec.Result = nil
 	targetRec.Artifacts = nil
@@ -6468,9 +6635,21 @@ func (a *RunActor) publishNodeEventOutcome(ctx context.Context, st persistedRunS
 // executeNodeEventActions runs the outside-the-lock cancel/reset/advance RPCs.
 func (a *RunActor) executeNodeEventActions(ctx context.Context, st persistedRunState, notice *node.NodeEventNotification, effects nodeEventEffects) {
 	for _, cm := range effects.cancelMerges {
+		if a.opts.MergeController == nil {
+			continue
+		}
 		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		_, _ = a.opts.MergeController.CancelByRun(stepCtx, cm.repoURL, cm.targetBranch, cm.req)
 		cancelStep()
+	}
+	if a.opts.NodeController == nil {
+		for _, rs := range effects.resetActs {
+			a.clearAfterStepsMirror(ctx, st, rs)
+		}
+		if effects.advance != nil {
+			a.clearFallbackCascadeActions(ctx, notice.NodeAddr, notice.Epoch, effects.advance.canonAddr)
+		}
+		return
 	}
 	// Same fencing as the Reconcile replay path: checkpoint each confirmed reset, keep a failed one
 	// pending and never advance the caller on a partial cascade.
@@ -7629,15 +7808,8 @@ func (a *RunActor) foldNibPauseOutcome(ctx context.Context, target nibControlTar
 	case status == model.TaskStatusCanceled && force:
 		// CANCELED is terminal in nib: the next resume must submit a fresh generation.
 		rec.Status = node.StatusPaused
-		rec.Generation = target.generation + 1
+		advanceNibTaskGenerationForRework(rec)
 		rec.CurrentEpoch++
-		rec.TaskID = ""
-		rec.ControlVersion = 0
-		rec.PendingDecisionID = ""
-		rec.DecisionAnswered = false
-		rec.SubmitUnconfirmed = false
-		rec.ResumeInFlight = false
-		rec.NibPaused = false
 		rec.ErrorMessage = ""
 		if cur.ManualPaused {
 			a.settlePausedRunLocked(ctx, &cur)
@@ -7812,11 +7984,9 @@ func (a *RunActor) applyResumeReducerLocked(st *persistedRunState) []string {
 func (a *RunActor) rewindAfterStepForResume(st *persistedRunState, canon string, step *AfterStepRecord, now time.Time) {
 	switch step.Status {
 	case node.StatusQueuedSlot:
-		// The slot lease is released by the pause, so a resume starts a fresh attempt instead
-		// of waiting for a retry deadline that belongs to the cancelled queue round. A queued
-		// step never dispatched, so no attempt token may survive either.
+		// A legacy queued step never dispatched, so a resume starts a fresh attempt with no
+		// lingering attempt token.
 		step.Status = node.StatusPending
-		step.NextSlotRetryAt = time.Time{}
 		step.DispatchInFlight = false
 		step.DispatchStartedAt = time.Time{}
 	case node.StatusRunning:
@@ -8172,14 +8342,7 @@ func (a *RunActor) invalidateMissingNibTask(ctx context.Context, canon string, r
 		return nil
 	}
 	rec.Status = node.StatusPending
-	rec.TaskID = ""
-	rec.Generation = req.Generation + 1
-	rec.ControlVersion = 0
-	rec.PendingDecisionID = ""
-	rec.DecisionAnswered = false
-	rec.SubmitUnconfirmed = false
-	rec.ResumeInFlight = false
-	rec.NibPaused = false
+	advanceNibTaskGenerationForRework(rec)
 	rec.ErrorMessage = ""
 	return a.saveStateLocked(ctx, cur)
 }
@@ -8535,7 +8698,12 @@ func (a *RunActor) resetRerunCascadeRecordLocked(st *persistedRunState, addr, ta
 	case "module":
 		resetModuleRecordForCascade(rec)
 	case "worker":
-		return nil, resetWorkerForRerun(st, rec, addr, targetAddr, forceClearBase)
+		reset := resetWorkerForRerun(st, rec, addr, targetAddr, forceClearBase)
+		if a.opts.NodeController == nil && !a.isAsyncMode() && rec.Generation > rec.CurrentEpoch {
+			rec.CurrentEpoch = rec.Generation
+			rec.RerunEventFloor = rec.CurrentEpoch
+		}
+		return nil, reset
 	}
 	return nil, nil
 }
@@ -8595,14 +8763,16 @@ func (a *RunActor) applyRerunNodeResets(
 			reason = req.Reason
 			clearConversation = req.ClearConversation
 		}
-		resp, rErr := a.opts.NodeController.ResetForRerun(ctx, st.RunID, addr, &node.ResetForRerunReq{
-			ClearBaseSHA:       addr != targetAddr || forceClearBase[addr],
-			ClearInterjections: true,
-			ClearConversation:  clearConversation,
-			Reason:             reason,
-		})
-		if rErr == nil && resp != nil {
-			a.updateNodeEpochFromRPC(ctx, addr, resp.Epoch, node.StatusPending)
+		if a.opts.NodeController != nil {
+			resp, rErr := a.opts.NodeController.ResetForRerun(ctx, st.RunID, addr, &node.ResetForRerunReq{
+				ClearBaseSHA:       addr != targetAddr || forceClearBase[addr],
+				ClearInterjections: true,
+				ClearConversation:  clearConversation,
+				Reason:             reason,
+			})
+			if rErr == nil && resp != nil {
+				a.updateNodeEpochFromRPC(ctx, addr, resp.Epoch, node.StatusPending)
+			}
 		}
 		a.clearAfterStepsMirror(ctx, st, addr)
 	}
@@ -8657,6 +8827,9 @@ func (a *RunActor) WakeFailedNode(ctx context.Context, req *WakeFailedNodeReq) (
 	// no notification of its own; publishing it over an authoritative status would regress the read
 	// model to QUEUED_SLOT or silently re-open a node that just failed again.
 	if !a.nodeMirrorMovedSince(ctx, addr, rec.CurrentEpoch, rec.Status) {
+		if err := a.advanceNibGenerationOnWake(ctx, addr, rec.CurrentEpoch, rec.Status); err != nil {
+			return nil, err
+		}
 		badResp, err := a.publishSyntheticWake(ctx, runID, addr, rec, wokenEpoch, priorStatus)
 		if err != nil || badResp != nil {
 			return badResp, err
@@ -8680,6 +8853,26 @@ func (a *RunActor) WakeFailedNode(ctx context.Context, req *WakeFailedNodeReq) (
 		NodeStatus: nodeStatus,
 		Epoch:      wokenEpoch,
 	}, nil
+}
+
+// advanceNibGenerationOnWake gives a woken failed node a fresh nib generation so the next
+// dispatch never re-adopts the failed attempt's terminal receipt.
+func (a *RunActor) advanceNibGenerationOnWake(ctx context.Context, addr string, epoch uint64, status node.NodeStatus) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, ok, err := a.loadStateLocked(ctx)
+	if err != nil || !ok {
+		return err
+	}
+	rec := cur.Nodes[addr]
+	if rec == nil || rec.CurrentEpoch != epoch || rec.Status != status {
+		return nil
+	}
+	if rec.TaskID == "" && rec.Generation == 0 && rec.IssuedAt.IsZero() {
+		return nil
+	}
+	bumpNibTaskGenerationIfOwned(rec)
+	return a.saveStateLocked(ctx, cur)
 }
 
 // loadWakeFailedStateLocked validates that addr may be woken. Caller holds a.mu.
@@ -9529,20 +9722,58 @@ func (a *RunActor) ListDecisions(ctx context.Context, req *ListDecisionsReq) (*L
 	// Merge hosts own no NodeActor, so their trap human cards live in the Run state. Clone them
 	// before releasing the lock: the fan-out below must never touch actor state.
 	trapCards := cloneDecisionCards(st.TrapDecisions)
+	nibCards, err := a.listNibHumanTrapDecisionCards(ctx, runID, st.NibTrapDecisions)
+	if err != nil {
+		return nil, err
+	}
+	trapCards = append(trapCards, nibCards...)
 
 	if req != nil && req.NodeAddr != "" {
-		scoped := make([]node.DecisionCard, 0, len(trapCards))
-		for _, card := range trapCards {
-			if card.NodeAddr == req.NodeAddr {
-				scoped = append(scoped, card)
-			}
-		}
-		return &ListDecisionsResp{RunID: runID, Decisions: scoped}, nil
+		return &ListDecisionsResp{RunID: runID, Decisions: scopedDecisionCards(trapCards, req.NodeAddr)}, nil
 	}
 
 	// A PENDING listing only cares about the hosts that can still own an undecided card, so the
 	// fan-out is bounded by the number of parked gates instead of the number of run nodes.
 	prunePending := req != nil && req.Status == node.DecisionStatusPending
+	workerAddrs := a.decisionWorkerAddrs(&st, prunePending)
+
+	// Read every candidate NodeActor state with a bounded fan-out into an index-addressed slice,
+	// so the result order never depends on completion order. Per contracts/list-decisions.md the
+	// first RPC failure aborts the listing: a partial fan-out would silently drop an arbitrary
+	// subset of cards and look like a successful, complete answer. A nil response is not a failure
+	// (Dapr materializes a never-dispatched virtual actor as empty state), so it contributes no
+	// cards rather than an error.
+	perNode, err := a.fanOutNodeDecisions(ctx, runID, workerAddrs)
+	if err != nil {
+		return nil, err
+	}
+
+	cards := make([]node.DecisionCard, 0, len(trapCards))
+	for _, nodeCards := range perNode {
+		cards = append(cards, nodeCards...)
+	}
+	cards = append(cards, trapCards...)
+	sortDecisionCards(cards)
+	return &ListDecisionsResp{
+		RunID:     runID,
+		Decisions: cards,
+	}, nil
+}
+
+func scopedDecisionCards(cards []node.DecisionCard, nodeAddr string) []node.DecisionCard {
+	scoped := make([]node.DecisionCard, 0, len(cards))
+	for _, card := range cards {
+		if card.NodeAddr == nodeAddr {
+			scoped = append(scoped, card)
+		}
+	}
+	return scoped
+}
+
+func (a *RunActor) decisionWorkerAddrs(st *persistedRunState, prunePending bool) []string {
+	if a.opts.NodeController == nil || st == nil {
+		return nil
+	}
 	workerAddrs := make([]string, 0, len(st.Nodes))
 	for canon, rec := range st.Nodes {
 		if !decisionHostKind(rec.Kind) {
@@ -9554,13 +9785,26 @@ func (a *RunActor) ListDecisions(ctx context.Context, req *ListDecisionsReq) (*L
 		workerAddrs = append(workerAddrs, canon)
 	}
 	sort.Strings(workerAddrs)
+	return workerAddrs
+}
 
-	// Read every candidate NodeActor state with a bounded fan-out into an index-addressed slice,
-	// so the result order never depends on completion order. Per contracts/list-decisions.md the
-	// first RPC failure aborts the listing: a partial fan-out would silently drop an arbitrary
-	// subset of cards and look like a successful, complete answer. A nil response is not a failure
-	// (Dapr materializes a never-dispatched virtual actor as empty state), so it contributes no
-	// cards rather than an error.
+func sortDecisionCards(cards []node.DecisionCard) {
+	sort.Slice(cards, func(i, j int) bool {
+		if cards[i].NodeAddr != cards[j].NodeAddr {
+			return cards[i].NodeAddr < cards[j].NodeAddr
+		}
+		return cards[i].CardID < cards[j].CardID
+	})
+}
+
+func (a *RunActor) fanOutNodeDecisions(
+	ctx context.Context,
+	runID string,
+	workerAddrs []string,
+) ([][]node.DecisionCard, error) {
+	if a.opts.NodeController == nil || len(workerAddrs) == 0 {
+		return nil, nil
+	}
 	perNode := make([][]node.DecisionCard, len(workerAddrs))
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(decisionsFanOutLimit)
@@ -9570,32 +9814,13 @@ func (a *RunActor) ListDecisions(ctx context.Context, req *ListDecisionsReq) (*L
 			if gErr != nil {
 				return fmt.Errorf("run: list decisions: node state %s: %w", addr, gErr)
 			}
-			if ns == nil {
-				return nil
+			if ns != nil {
+				perNode[i] = ns.DecisionCards
 			}
-			perNode[i] = ns.DecisionCards
 			return nil
 		})
 	}
-	if gErr := g.Wait(); gErr != nil {
-		return nil, gErr
-	}
-
-	cards := make([]node.DecisionCard, 0, len(trapCards))
-	for _, nodeCards := range perNode {
-		cards = append(cards, nodeCards...)
-	}
-	cards = append(cards, trapCards...)
-	sort.Slice(cards, func(i, j int) bool {
-		if cards[i].NodeAddr != cards[j].NodeAddr {
-			return cards[i].NodeAddr < cards[j].NodeAddr
-		}
-		return cards[i].CardID < cards[j].CardID
-	})
-	return &ListDecisionsResp{
-		RunID:     runID,
-		Decisions: cards,
-	}, nil
+	return perNode, g.Wait()
 }
 
 // decisionsFanOutLimit caps how many NodeActor decision reads are in flight at once.
@@ -10410,6 +10635,29 @@ func mergeCandidateEpoch(rec *nodeStateRecord) uint64 {
 	return rec.CurrentEpoch
 }
 
+// trapExecutionEpoch returns the authoritative positive epoch for trap cards, owner references,
+// poll reminders and webhook fencing. Merge hosts advance MergeEpoch; nib-only worker reruns
+// advance Generation without a legacy NodeController epoch bump, so worker traps follow the
+// higher of CurrentEpoch and Generation.
+func trapExecutionEpoch(rec *nodeStateRecord) uint64 {
+	if rec == nil {
+		return 0
+	}
+	if rec.Kind == "merge" {
+		if rec.MergeEpoch > 0 {
+			return rec.MergeEpoch
+		}
+		return 1
+	}
+	epoch := rec.CurrentEpoch
+	if rec.Kind == "worker" || rec.Kind == "dynamic_worker" || rec.Kind == "serialized_worker" {
+		if rec.Generation > epoch {
+			epoch = rec.Generation
+		}
+	}
+	return epoch
+}
+
 func areLocalDepsSucceeded(
 	st *persistedRunState,
 	nodeByLocal map[string]plan.NodeSpec,
@@ -10994,6 +11242,7 @@ func resetModuleRecordForCascade(rec *nodeStateRecord) {
 }
 
 func resetWorkerRecordForCascade(rec *nodeStateRecord, clearBase bool) {
+	bumpNibTaskGenerationIfOwned(rec)
 	rec.Status = node.StatusPending
 	rec.AfterSteps = nil
 	rec.AfterChainResolved = false
@@ -12006,6 +12255,7 @@ func applyTrapAnswerLocked(
 	loaded *plan.LoadedArchive,
 	rec *nodeStateRecord,
 	notice *node.NodeEventNotification,
+	nibOnly bool,
 ) (trapAnswerActions, error) {
 	var act trapAnswerActions
 	answer := notice.TrapAnswer
@@ -12016,19 +12266,29 @@ func applyTrapAnswerLocked(
 	if err != nil || step == nil {
 		return act, err
 	}
+	answerEpoch := answer.Epoch
+	if answerEpoch == 0 {
+		answerEpoch = notice.Epoch
+	}
+	if answerEpoch != 0 && answerEpoch != trapExecutionEpoch(rec) {
+		return act, nil
+	}
 
 	selected := strings.TrimSpace(answer.SelectedOption)
 	feedback := strings.TrimSpace(answer.AnswerText)
-	outcome := strings.TrimSpace(answer.Outcome)
-	if outcome == "" {
-		outcome = selected
+	if selected == "" {
+		// Older callers only supplied `outcome`. Treat it as the declared human choice so the
+		// option validation (including required feedback) still applies; when a selection is
+		// present it is the sole routing source and a stale/contradictory outcome is ignored.
+		selected = strings.TrimSpace(answer.Outcome)
 	}
-	if outcome == "" {
-		return act, fmt.Errorf("%w: trap answer for %q carries no outcome", node.ErrInvalidInput, step.Address)
+	if selected == "" {
+		return act, fmt.Errorf("%w: trap answer for %q carries no declared human choice", node.ErrInvalidInput, step.Address)
 	}
 	if err := validateTrapAnswerOption(trapNode, selected, feedback); err != nil {
 		return act, err
 	}
+	outcome := selected
 
 	if trapOutcomeMatches(readCtyStringListAttr(trapNode.Config, "pass_on"), outcome, selected) {
 		return applyTrapPassOnOutcome(rec, step, trapNode, outcome, feedback)
@@ -12043,7 +12303,7 @@ func applyTrapAnswerLocked(
 	}
 
 	reason := fmt.Sprintf("trap %s rework %q: %s", step.Address, rework.name, nonEmptyString(feedback, selected, outcome))
-	return routeTrapReworkLocked(st, loaded, rec, step, rework, reason, notice.Epoch, true)
+	return routeTrapReworkLocked(st, loaded, rec, step, rework, reason, trapExecutionEpoch(rec), true, nibOnly)
 }
 
 // findAnsweredTrapStep locates the parked step a card answer belongs to. A settled step already
@@ -12125,6 +12385,7 @@ func routeTrapReworkLocked(
 	reason string,
 	sourceEpoch uint64,
 	countTowardBudget bool,
+	nibOnly bool,
 ) (trapAnswerActions, error) {
 	var act trapAnswerActions
 	if countTowardBudget && trapReworkBudgetExceeded(st, rec, step, rework) {
@@ -12133,9 +12394,9 @@ func routeTrapReworkLocked(
 	step.ReworkName = rework.name
 	target := strings.TrimSpace(rework.target)
 	if target == "" || target == "caller" {
-		return routeTrapCallerRework(st, rec, step, rework, reason, sourceEpoch), nil
+		return routeTrapCallerRework(st, rec, step, rework, reason, sourceEpoch, nibOnly), nil
 	}
-	return routeTrapTargetRework(st, loaded, rec, step, rework, target, reason, sourceEpoch), nil
+	return routeTrapTargetRework(st, loaded, rec, step, rework, target, reason, sourceEpoch, nibOnly), nil
 }
 
 // trapReworkBudgetExceeded applies one budget unit and fails the run when the trap exhausted it.
@@ -12177,7 +12438,7 @@ func failTrapRunRaw(st *persistedRunState, rec *nodeStateRecord, step *AfterStep
 }
 
 // routeTrapCallerRework resets the caller chain and renders its AdvanceForRework action.
-func routeTrapCallerRework(st *persistedRunState, rec *nodeStateRecord, step *AfterStepRecord, rework trapReworkSpec, reason string, sourceEpoch uint64) trapAnswerActions {
+func routeTrapCallerRework(st *persistedRunState, rec *nodeStateRecord, step *AfterStepRecord, rework trapReworkSpec, reason string, sourceEpoch uint64, nibOnly bool) trapAnswerActions {
 	var act trapAnswerActions
 	// A rework must never rewrite a commit that was CONFIRMED merged into an external branch
 	// (already published outside the Run, so irreversible), and a slice of a rolling chain
@@ -12190,6 +12451,7 @@ func routeTrapCallerRework(st *persistedRunState, rec *nodeStateRecord, step *Af
 		return act
 	}
 	// Caller rework: drop the whole resolved chain so the re-run resolves it again.
+	bumpNibTaskGenerationIfOwned(rec)
 	rec.AfterSteps = nil
 	rec.AfterChainResolved = false
 	rec.AfterChainArmed = false
@@ -12211,6 +12473,17 @@ func routeTrapCallerRework(st *persistedRunState, rec *nodeStateRecord, step *Af
 		updateDynamicAggregateStatus(st, suffixParent)
 	}
 	expectedEpoch := rec.CurrentEpoch + 1
+	if nibOnly {
+		// In nib-only mode there is no legacy NodeActor to bump the epoch or emit
+		// AdvanceForRework. Advance the business generation and reset locally so the normal
+		// dispatch path submits a fresh task generation.
+		rec.CurrentEpoch = expectedEpoch
+		rec.FallbackAdvancing = nil
+		act.sourceEpoch = sourceEpoch
+		act.reconcile = !st.ManualPaused
+		act.resetReason = reason
+		return act
+	}
 	// The guard is what lets a later async Reconcile turn replay the advance after the
 	// reducer returned; without it a pure reducer would lose the pending rework.
 	rec.FallbackAdvancing = &fallbackAdvanceGuard{
@@ -12239,7 +12512,7 @@ func routeTrapCallerRework(st *persistedRunState, rec *nodeStateRecord, step *Af
 }
 
 // routeTrapTargetRework resets the declared target subtree and renders its AdvanceForRework action.
-func routeTrapTargetRework(st *persistedRunState, loaded *plan.LoadedArchive, rec *nodeStateRecord, step *AfterStepRecord, rework trapReworkSpec, target, reason string, sourceEpoch uint64) trapAnswerActions {
+func routeTrapTargetRework(st *persistedRunState, loaded *plan.LoadedArchive, rec *nodeStateRecord, step *AfterStepRecord, rework trapReworkSpec, target, reason string, sourceEpoch uint64, nibOnly bool) trapAnswerActions {
 	var act trapAnswerActions
 	targetCanon := resolveModuleScopedTarget(rec.ModulePath, target)
 	targetRec, targetOK := st.Nodes[targetCanon]
@@ -12259,6 +12532,7 @@ func routeTrapTargetRework(st *persistedRunState, loaded *plan.LoadedArchive, re
 		return act
 	}
 	resetActs, cancelMerges := resetTrapCascadeRecords(st, downstream, "trap-rework:"+rework.name)
+	bumpNibTaskGenerationIfOwned(targetRec)
 	targetRec.Status = node.StatusPending
 	targetRec.Result = nil
 	targetRec.Artifacts = nil
@@ -12269,6 +12543,27 @@ func routeTrapTargetRework(st *persistedRunState, loaded *plan.LoadedArchive, re
 		targetRec.CurrentEpoch = 1
 	}
 	expectedEpoch := targetRec.CurrentEpoch + 1
+	if nibOnly {
+		// Reset locally without an AdvanceForRework RPC: every reset downstream record will be
+		// re-planned and resubmitted through nib under its bumped generation.
+		targetRec.CurrentEpoch = expectedEpoch
+		rec.FallbackAdvancing = nil
+		for _, addr := range resetActs {
+			if resetRec := st.Nodes[addr]; resetRec != nil {
+				if resetRec.CurrentEpoch == 0 {
+					resetRec.CurrentEpoch = 1
+				} else {
+					resetRec.CurrentEpoch++
+				}
+			}
+		}
+		act.resetActs = resetActs
+		act.cancelMerges = cancelMerges
+		act.sourceEpoch = sourceEpoch
+		act.reconcile = !st.ManualPaused
+		act.resetReason = reason
+		return act
+	}
 	// The guard is installed after the cascade reset loop, which clears FallbackAdvancing.
 	rec.FallbackAdvancing = &fallbackAdvanceGuard{
 		FallbackName:    "trap:" + rework.name,
@@ -12600,14 +12895,14 @@ func (a *RunActor) applyTrapDecisionAnswer(
 	answer *node.TrapAnswer,
 ) (trapAnswerActions, error) {
 	if card.Kind == node.DecisionKindTrapPRClosed {
-		return applyTrapPRClosedAnswerLocked(st, rec, card, req.SelectedOption)
+		return applyTrapPRClosedAnswerLocked(st, rec, card, req.SelectedOption, a.opts.NodeController == nil)
 	}
 	return applyTrapAnswerLocked(st, loaded, rec, &node.NodeEventNotification{
 		RunID:      st.RunID,
 		NodeAddr:   hostAddr,
 		Epoch:      card.Epoch,
 		TrapAnswer: answer,
-	})
+	}, a.opts.NodeController == nil)
 }
 
 // applyTrapPRClosedAnswerLocked resolves a RunActor-owned `trap_pr_closed` card. The human choice
@@ -12618,6 +12913,7 @@ func applyTrapPRClosedAnswerLocked(
 	rec *nodeStateRecord,
 	card *node.DecisionCard,
 	answer string,
+	nibOnly bool,
 ) (trapAnswerActions, error) {
 	option := strings.TrimSpace(answer)
 	step, err := findPRClosedTrapStep(rec, card)
@@ -12627,7 +12923,7 @@ func applyTrapPRClosedAnswerLocked(
 	prLabel := "#" + nonEmptyString(strings.TrimSpace(cardPRNumber(card)), "unknown")
 	switch option {
 	case "continue_rework":
-		return applyPRClosedContinueRework(st, rec, card, step, prLabel), nil
+		return applyPRClosedContinueRework(st, rec, card, step, prLabel, nibOnly), nil
 	case "abort_run":
 		return applyPRClosedAbortRun(st, rec, step, prLabel), nil
 	default:
@@ -12657,11 +12953,12 @@ func findPRClosedTrapStep(rec *nodeStateRecord, card *node.DecisionCard) (*After
 }
 
 // applyPRClosedContinueRework drops the chain and arms one more caller rework round.
-func applyPRClosedContinueRework(st *persistedRunState, rec *nodeStateRecord, card *node.DecisionCard, step *AfterStepRecord, prLabel string) trapAnswerActions {
+func applyPRClosedContinueRework(st *persistedRunState, rec *nodeStateRecord, card *node.DecisionCard, step *AfterStepRecord, prLabel string, nibOnly bool) trapAnswerActions {
 	var act trapAnswerActions
 	reason := fmt.Sprintf(
 		"GitHub PR %s closed without merge; human requested another rework round", prLabel,
 	)
+	bumpNibTaskGenerationIfOwned(rec)
 	rec.AfterSteps = nil
 	rec.AfterChainResolved = false
 	rec.AfterChainArmed = false
@@ -12688,6 +12985,17 @@ func applyPRClosedContinueRework(st *persistedRunState, rec *nodeStateRecord, ca
 		updateDynamicAggregateStatus(st, suffixParent)
 	}
 	expectedEpoch := rec.CurrentEpoch + 1
+	if nibOnly {
+		// Nib-only runs have no legacy NodeActor to receive AdvanceForRework or reset
+		// suffix epochs. Advance the caller locally and let normal reconciliation submit a
+		// fresh task generation without arming a fallback guard.
+		rec.CurrentEpoch = expectedEpoch
+		rec.FallbackAdvancing = nil
+		act.sourceEpoch = card.Epoch
+		act.reconcile = !st.ManualPaused
+		act.resetReason = reason
+		return act
+	}
 	rec.FallbackAdvancing = &fallbackAdvanceGuard{
 		FallbackName:    "trap_pr_closed:" + card.TrapName,
 		TriggerNodeAddr: rec.CanonicalAddress,
@@ -12780,6 +13088,17 @@ func cardPRNumber(card *node.DecisionCard) string {
 
 // applyTrapAnswerActions performs the post-lock side effects of a resolved trap answer.
 func (a *RunActor) applyTrapAnswerActions(ctx context.Context, runID, hostAddr string, act trapAnswerActions) {
+	a.executeTrapAnswerActions(ctx, runID, hostAddr, act, true)
+}
+
+// executeTrapAnswerActions applies the post-lock trap side effects. Callers that are already
+// inside a Reconcile pass pass allowReconcile=false so the outer pass replans without recursion.
+func (a *RunActor) executeTrapAnswerActions(
+	ctx context.Context,
+	runID, hostAddr string,
+	act trapAnswerActions,
+	allowReconcile bool,
+) {
 	for _, cm := range act.cancelMerges {
 		if a.opts.MergeController == nil {
 			continue
@@ -12822,7 +13141,7 @@ func (a *RunActor) applyTrapAnswerActions(ctx context.Context, runID, hostAddr s
 		}
 		cancel()
 	}
-	if act.advance != nil && resetFailures == 0 {
+	if act.advance != nil && resetFailures == 0 && a.opts.NodeController != nil {
 		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		resp, aErr := a.opts.NodeController.AdvanceForRework(stepCtx, runID, act.advance.canonAddr, act.advance.req)
 		cancel()
@@ -12833,7 +13152,7 @@ func (a *RunActor) applyTrapAnswerActions(ctx context.Context, runID, hostAddr s
 	if act.terminalPublish {
 		a.publishTerminalRun(ctx, true)
 	}
-	if act.reconcile {
+	if act.reconcile && allowReconcile {
 		if a.isAsyncMode() {
 			// The answer is durable; the follow-up turn replays the plan off this turn's stack.
 			a.wakeReconcileAsync(ctx, "trap_answer")
