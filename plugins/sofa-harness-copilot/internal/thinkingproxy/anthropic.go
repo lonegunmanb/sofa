@@ -164,10 +164,22 @@ func messageHasThinkingBlock(msg anthropicMessage) bool {
 	return false
 }
 
+func messageHasLeadingThinkingBlock(msg anthropicMessage) bool {
+	if len(msg.blocks) == 0 {
+		return false
+	}
+	switch msg.blocks[0].blockType {
+	case "thinking", "redacted_thinking":
+		return true
+	default:
+		return false
+	}
+}
+
 func applyAnthropicTriggerA(messages []anthropicMessage, cache *sessionCache, model string) bool {
 	changed := false
 	for i := range messages {
-		if messages[i].role != "assistant" || messageHasThinkingBlock(messages[i]) {
+		if messages[i].role != "assistant" || messageHasLeadingThinkingBlock(messages[i]) {
 			continue
 		}
 		toolUseIDs := anthropicToolUseIDs(messages[i])

@@ -49,3 +49,9 @@
 - [x] T022 Run changed-package `go test -race -count=1 ./internal/thinkingproxy/... ./internal/server/...`, `go vet`, and `gofmt -l`.
 - [x] T023 Run `golangci-lint run --config /workspace/.golangci.yml ./internal/thinkingproxy/... ./internal/server/...` (0 issues) and verify stdlib-only imports via `go list`.
 - [x] T024 Write `specs/fix-issue99-copilot-thinking-proxy/summary.md` and `/.sofa/artifacts/summary.md` with mandatory `## Production Wiring` and `## Rerun & Compat Tests`; call `sofa_complete_work`.
+
+## Phase 9 — QC-001 Rework (Anthropic Trigger A Leading-Block Check)
+
+- [x] T025 Add failing regression tests `TestAnthropicTriggerAPrependsCachedThinkingWhenLeadingBlockMissing` (exact cache fixture with late `thinking` after prose must prepend the exact cached signature at `content[0]`) and `TestAnthropicTriggerADoesNotDuplicateLeadingCachedThinking` (already-leading exact cached thinking remains byte-identical with no duplicate).
+- [x] T026 Change `applyAnthropicTriggerA` to skip only when the leading content block is `thinking`/`redacted_thinking` via `messageHasLeadingThinkingBlock`, preserving prose, late blocks, `tool_use` data, and the exact cached signature; keep `messageHasThinkingBlock` for activation and Trigger B.
+- [x] T027 Re-run focused regression tests, changed-package `go test -race`, `go vet`, `gofmt`, and `golangci-lint`; update summaries.

@@ -15,7 +15,8 @@
 
 ## Old-Path Parity Table
 
-Every modified production seam in `internal/server/server.go` and its existing callers/contracts:
+Every modified production seam in `internal/server/server.go` and
+`internal/thinkingproxy/anthropic.go` and its existing callers/contracts:
 
 | Seam | Current behavior | Callers / references | Parity requirement after edit |
 | --- | --- | --- | --- |
@@ -28,6 +29,7 @@ Every modified production seam in `internal/server/server.go` and its existing c
 | `cleanupManagedSession` | Cancels active turn, detaches listener, disconnects SDK session, stops client with bounded timeouts. | `CloseSession`, `storeSession` replacement. | Also invokes `managed.endpoint.Close()` (nil-safe, idempotent) to persist cache and close listener/server/transport without blocking. |
 | `ResumeSession` | Reuses existing managed session/client; swaps SDK session or rebuilds client on transient failure. | gRPC `ResumeSession`; tests. | Proxy listener/cache remain alive on in-process resume; no re-wrap. |
 | `storeSession` / `deleteSession` | Stores session by ID; replaces and cleans previous same-ID session. | `startCopilotSession`, `CloseSession`. | Same-ID replacement persists/loads cache through session store directory or shared in-memory cache; no leak of old listener. |
+| `applyAnthropicTriggerA` | Skips any assistant message that contains any `thinking`/`redacted_thinking` block, even when a non-thinking block leads the message. | `repairAnthropicRequest` only. | Check whether the first content block is `thinking`/`redacted_thinking`; if missing, prepend exact cached blocks while preserving existing prose, late blocks, `tool_use` data, and cached signature. Keep `messageHasThinkingBlock` for activation and synthetic-drain classification. |
 
 ## Package Architecture
 

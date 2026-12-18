@@ -18,6 +18,10 @@
     `read_bash`/`read_powershell` drain turns and Rule 3 fallback with ZDR guards).
   - Anthropic Messages API passive `thinking`/`redacted_thinking` cache + Trigger A restore and
     Trigger B synthetic drain coalescing for `/messages` and `/messages/count_tokens`.
+- Fixed QC-001: Anthropic Trigger A now checks whether the *leading* content block is
+  `thinking`/`redacted_thinking` instead of skipping whenever any thinking block appears later in
+  the message. Non-leading stale thinking no longer blocks restoration of the exact cached block
+  at `content[0]`; an already-leading cached block remains untouched.
 - Wired the shim through a single 15-line `internal/server/server.go` seam (13 additions + 2 deletions):
   package-private `endpointShim` field defaulting to `thinkingproxy.NewShim()`, `BeginSession` cleanup
   defer, `WrapProviderURLTo` in `(*Server).buildProviderConfig`, `TakeEndpoint` ownership transfer on
@@ -34,6 +38,10 @@
 - `OpenSession`, `ResumeSession`, `CloseSession`, `storeSession` replacement, and every failure path retain
   existing response shapes while closing the proxy exactly once.
 - `prepareCopilotClient` and `childEnv` behavior are unchanged.
+- Anthropic Trigger A `Old-Path Parity`: assistant messages with `tool_use` and a missing leading
+  thinking block now prepend exact cached `thinking`/`redacted_thinking` blocks while preserving
+  existing prose, late blocks, `tool_use` data, and cached signatures. Activation and Trigger B
+  still use the any-block `messageHasThinkingBlock` check.
 - Removal path: delete `internal/thinkingproxy/` and revert the 15-line `server.go` seam; no public
   configuration or wire contract breaks.
 
@@ -58,6 +66,13 @@
 - `plugins/sofa-harness-copilot/internal/thinkingproxy/shim.go:231` — `BeginSession` failure cleanup.
 - `plugins/sofa-harness-copilot/internal/thinkingproxy/shim.go:289` — `WrapProviderURLTo`.
 - `plugins/sofa-harness-copilot/internal/thinkingproxy/shim.go:316` — `TakeEndpoint` ownership transfer.
+- `plugins/sofa-harness-copilot/internal/thinkingproxy/proxy.go:201` — request repair calls
+  `repairAnthropicRequest(raw, p.cache)`.
+- `plugins/sofa-harness-copilot/internal/thinkingproxy/anthropic.go:105` — `repairAnthropicRequest`
+  invokes `applyAnthropicTriggerA`.
+- `plugins/sofa-harness-copilot/internal/thinkingproxy/anthropic.go:179` — `applyAnthropicTriggerA`
+  skips only when `messageHasLeadingThinkingBlock` (`anthropic.go:167`) sees a leading
+  `thinking`/`redacted_thinking` block; otherwise it prepends exact cached blocks.
 
 ## Rerun & Compat Tests
 
@@ -83,6 +98,8 @@ Exact tests exercised:
 - Anthropic strict loopback mocks:
   - `TestAnthropicTriggerAStrictMockRestoresStreamingThinking`
   - `TestAnthropicTriggerARedactedThinkingAndCountTokens`
+  - `TestAnthropicTriggerAPrependsCachedThinkingWhenLeadingBlockMissing`
+  - `TestAnthropicTriggerADoesNotDuplicateLeadingCachedThinking`
   - `TestAnthropicUnsignedOrAbortedStreamNeverFabricatesThinking`
   - `TestAnthropicTriggerBSyntheticDrainCoalescing`
   - `TestAnthropicNegativeCacheAndModelScoping`
@@ -118,3 +135,8 @@ Exact tests exercised:
 - `gofmt -l` on changed Go files: clean.
 - `go list` for `internal/thinkingproxy` production imports: stdlib only.
 - `server.go` diff vs base `3bbf1c1`: 13 insertions, 2 deletions (15 changed lines).
+- QC-001 focused regression `TestAnthropicTriggerAPrependsCachedThinkingWhenLeadingBlockMissing`
+  reproduced red before the fix and passes after; `TestAnthropicTriggerADoesNotDuplicateLeadingCachedThinking`
+  passes; changed-package `go test -race -count=1 ./internal/thinkingproxy/...`,
+  `go vet ./internal/thinkingproxy/...`, and `golangci-lint ... ./internal/thinkingproxy/...`
+  are clean.
