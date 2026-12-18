@@ -141,11 +141,14 @@ RUN set -eux; \
     rm -rf /tmp/go-warmup /go/pkg/mod; \
     chmod -R a+rwX /root/.cache
 
-# 8. Install ripgrep (rg) and jq for fast .gitignore-aware agent search and JSON inspection.
+# 8. Install ripgrep (rg), jq, and uv for fast agent search, JSON inspection, and Python workflows.
 RUN set -eux; \
     export DEBIAN_FRONTEND=noninteractive; \
     apt-get update; \
     apt-get install -y --no-install-recommends ripgrep jq; \
     rm -rf /var/lib/apt/lists/*; \
+    /opt/sofa-pyvenv/bin/pip install --no-cache-dir uv; \
+    ln -sf /opt/sofa-pyvenv/bin/uv /usr/local/bin/uv; \
     rg --version; \
-    jq --version
+    jq --version; \
+    uv --version
