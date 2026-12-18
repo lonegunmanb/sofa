@@ -849,7 +849,7 @@ func (r *RetryExecutor) backoffDelay(attempt int) time.Duration {
 }
 
 func (r *RetryExecutor) isModelCallRetryable(err error) bool {
-	if err == nil || isPermanentError(err) {
+	if err == nil || isPermanentError(err) || isOutputTruncatedError(err) {
 		return false
 	}
 	if isTransientTransportError(err) {

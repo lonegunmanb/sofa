@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	defaultMaxTurnsSafetyLimit = 1000
-	defaultSessionCloseTimeout = 10 * time.Second
+	defaultMaxTurnsSafetyLimit      = 1000
+	defaultSessionCloseTimeout      = 10 * time.Second
+	maxConsecutiveOutputTruncations = 3
+	maxOutputTruncationsPerPhase    = 8
 )
 
 // WorkSessionConfig configures a single Work session execution loop.
@@ -866,6 +868,7 @@ func RunArbitratorPhase(ctx context.Context, cfg ArbitratorSessionConfig) (Arbit
 	defer func() { opened.closeCurrent(holder.current()) }()
 	outcome, err := driveTurnLoop(ctx, turnLoopParams{
 		Session:             opened.session,
+		RecoverSession:      opened.recover,
 		ReopenSession:       opened.reopen,
 		CloseSession:        opened.closeCurrent,
 		Gates:               setup.gates,
@@ -945,15 +948,31 @@ func openArbitratorPhaseSession(
 		return nil, err
 	}
 	holder.set(sess)
-	emit := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sess.ID(), cfg.Model)
+	emit := func(ev runtime.Event) {
+		if stamped := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, holder.sessionID(), cfg.Model); stamped != nil {
+			stamped(ev)
+		}
+	}
 	setup.relay.set(emit)
 	closeCurrent := func(current runtime.Session) {
 		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
 	}
+	recovery := newSessionRecovery(
+		cfg.Opener, setup.sessionCfg, "", setup.retryExec, setup.gates,
+		strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "", emit, nil,
+	)
+	recovery.sessionRole = setup.role
+	recoverSession := func(rctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error) {
+		fresh, recovered, recoverErr := recovery.recover(rctx, current, cause, completedTurns, closeCurrent)
+		if recovered {
+			holder.set(fresh)
+		}
+		return fresh, recovered, recoverErr
+	}
 	reopenSession := newSessionReopener(setup.retryExec, cfg.Opener, setup.sessionCfg, "", nil, holder.set)
 	maxProto, maxTurns := resolvePhaseTurnLimits(cfg.MaxProtocolAttempts, cfg.MaxTurns)
 	return &openedPhaseSession{
-		session: sess, emit: emit, closeCurrent: closeCurrent,
+		session: sess, emit: emit, closeCurrent: closeCurrent, recover: recoverSession,
 		reopen: reopenSession, maxProtocol: maxProto, maxTurns: maxTurns,
 	}, nil
 }
@@ -1199,8 +1218,10 @@ type turnLoopParams struct {
 func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) {
 	scheduledSent := false
 	nextPrompt := p.InitialPrompt
+	initialTaskPrompt := p.InitialPrompt
 	protocolAttempts := 0
 	turns := 0
+	var truncation outputTruncationState
 
 	// Collect the assistant's plain text so a model that prints pseudo tool-call
 	// XML (or mentions ToolSearch) instead of calling a native tool can be nudged
@@ -1211,7 +1232,7 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 		// first turn never consumes a dedicated turn nor causes InitialPrompt to be sent twice.
 		if !scheduledSent {
 			var err error
-			nextPrompt, err = firstTurnPrompt(ctx, p)
+			nextPrompt, initialTaskPrompt, err = firstTurnPrompt(ctx, p)
 			if err != nil {
 				return PhaseOutcome{}, err
 			}
@@ -1230,17 +1251,18 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 			return out, nil
 		}
 		if err != nil {
-			next, recovered, recoverErr := recoverTurnAfterError(ctx, p, turns, err)
-			if recoverErr != nil {
-				return PhaseOutcome{}, recoverErr
+			retry, handleErr := applyLoopTurnError(ctx, &p, &nextPrompt, err, turns, initialTaskPrompt, &truncation)
+			if handleErr != nil {
+				return PhaseOutcome{}, handleErr
 			}
-			if recovered {
-				p.Session = next
-				continue
+			if !retry {
+				return PhaseOutcome{}, err
 			}
-			return PhaseOutcome{}, err
+			scheduledSent = true
+			continue
 		}
 		turns++
+		truncation.consecutive = 0
 		handled, prompt, preemptErr := maybeHandleTurnPreemption(ctx, &p, preemptReason)
 		if preemptErr != nil {
 			return PhaseOutcome{}, preemptErr
@@ -1263,6 +1285,168 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 	}
 
 	return PhaseOutcome{}, fmt.Errorf("%w: exceeded max turn safety ceiling (%d)", ErrProtocolAttemptsExhausted, p.MaxTurns)
+}
+
+func applyLoopTurnError(
+	ctx context.Context,
+	p *turnLoopParams,
+	nextPrompt *string,
+	turnErr error,
+	turns int,
+	initialTaskPrompt string,
+	state *outputTruncationState,
+) (bool, error) {
+	action, err := handleTurnExecutionError(ctx, p, turnErr, turns, initialTaskPrompt, state)
+	if err != nil {
+		return false, err
+	}
+	if !action.retry {
+		return false, nil
+	}
+	if action.session != nil {
+		p.Session = action.session
+	}
+	if action.promptSet {
+		*nextPrompt = action.nextPrompt
+	}
+	return true, nil
+}
+
+type outputTruncationState struct {
+	consecutive int
+	total       int
+	atTurnZero  bool
+}
+
+type turnErrorAction struct {
+	retry      bool
+	session    runtime.Session
+	nextPrompt string
+	promptSet  bool
+}
+
+func handleTurnExecutionError(
+	ctx context.Context,
+	p *turnLoopParams,
+	turnErr error,
+	turns int,
+	initialTaskPrompt string,
+	state *outputTruncationState,
+) (turnErrorAction, error) {
+	if isOutputTruncatedError(turnErr) {
+		return handleOutputTruncatedError(ctx, p, turnErr, turns, state)
+	}
+	next, recovered, recoverErr := recoverTurnAfterError(ctx, *p, turns, turnErr)
+	if recoverErr != nil {
+		return turnErrorAction{}, recoverErr
+	}
+	if !recovered {
+		return turnErrorAction{}, nil
+	}
+	action := turnErrorAction{retry: true, session: next}
+	if turns == 0 && state.atTurnZero {
+		action.nextPrompt = rebuildPromptAfterTurnZeroTruncation(*p, initialTaskPrompt)
+		action.promptSet = true
+		state.atTurnZero = false
+	}
+	return action, nil
+}
+
+func handleOutputTruncatedError(
+	ctx context.Context,
+	p *turnLoopParams,
+	turnErr error,
+	turns int,
+	state *outputTruncationState,
+) (turnErrorAction, error) {
+	state.consecutive++
+	state.total++
+	if state.consecutive > maxConsecutiveOutputTruncations || state.total > maxOutputTruncationsPerPhase {
+		return turnErrorAction{}, turnErr
+	}
+	if p.Gates != nil && p.Gates.PendingTurnPreempt() == TurnPreemptContextHandoff {
+		handled, prompt, preemptErr := maybeHandleTurnPreemption(ctx, p, TurnPreemptContextHandoff)
+		if preemptErr != nil {
+			return turnErrorAction{}, preemptErr
+		}
+		if handled {
+			return turnErrorAction{retry: true, nextPrompt: prompt, promptSet: true}, nil
+		}
+	}
+	if turns == 0 {
+		state.atTurnZero = true
+	}
+	return turnErrorAction{
+		retry:      true,
+		nextPrompt: outputTruncationContinuationPrompt(*p, state.consecutive, turnErr),
+		promptSet:  true,
+	}, nil
+}
+
+func outputTruncationContinuationPrompt(p turnLoopParams, consecutive int, cause error) string {
+	if p.OnEvent != nil {
+		p.OnEvent(runtime.Event{
+			Kind:         runtime.EventSessionWarning,
+			Text:         fmt.Sprintf("model output truncated; continuing in smaller steps (%d/%d): %v", consecutive, maxConsecutiveOutputTruncations, cause),
+			ErrorMessage: cause.Error(),
+		})
+	}
+	prompt := "Your previous response hit the model's per-turn output token limit (max_output_tokens) and was truncated. " +
+		outputTruncationPhaseGuidance(p)
+	prompt = appendOutputTruncationGateReminders(prompt, p.Gates)
+	if p.Gates != nil {
+		if deferred := p.Gates.DrainDeferredInterjections(); len(deferred) > 0 {
+			prompt = mergePreTurnInterjections(prompt, deferred, p.Gates.MustPauseForHuman(), p.IsQC)
+		}
+	}
+	return prompt
+}
+
+func outputTruncationPhaseGuidance(p turnLoopParams) string {
+	switch {
+	case (p.Gates != nil && p.Gates.NegotiationOnly()) || p.ProtocolReminder != "":
+		tool := p.NativeTerminalTool
+		if tool == "" {
+			tool = "the required terminal tool"
+		}
+		return fmt.Sprintf("Keep your response and tool arguments concise in this turn, and invoke %s with the complete required payload instead of producing a long single-turn response.", tool)
+	case p.IsQC:
+		return fmt.Sprintf("Continue the read-only audit in smaller inspection steps, keep your output concise, and finish the audit by calling %s.", ToolSofaQCSubmitVerdict)
+	default:
+		return "Do not emit oversized patches, full-file rewrites, or lengthy responses in a single turn. Break the remaining edits into smaller incremental steps and check the current workspace state before continuing."
+	}
+}
+
+func appendOutputTruncationGateReminders(prompt string, gates *GateController) string {
+	if gates == nil {
+		return prompt
+	}
+	if gates.PauseRequested() {
+		prompt = appendPromptSection(prompt, pauseReminderPrompt)
+	}
+	if gates.CheckpointPending() {
+		prompt = appendPromptSection(prompt, checkpointReminderPrompt())
+	}
+	if gates.MustPauseForHuman() {
+		prompt = appendPromptSection(prompt, humanPauseReminderPrompt())
+	}
+	return prompt
+}
+
+func rebuildPromptAfterTurnZeroTruncation(p turnLoopParams, initialTaskPrompt string) string {
+	note := "The previous attempt hit the model's per-turn output token limit (max_output_tokens) and was truncated. " +
+		outputTruncationPhaseGuidance(p)
+	prompt := appendPromptSection(initialTaskPrompt, note)
+	if p.Gates == nil {
+		return prompt
+	}
+	if p.Gates.PauseRequested() {
+		prompt = appendPromptSection(prompt, pauseReminderPrompt)
+	}
+	if p.Gates.MustPauseForHuman() {
+		prompt = appendPromptSection(prompt, humanPauseReminderPrompt())
+	}
+	return prompt
 }
 
 func recoverTurnAfterError(
@@ -1337,15 +1521,16 @@ type turnGateFlags struct {
 	pauseRequested    bool
 }
 
-func firstTurnPrompt(ctx context.Context, p turnLoopParams) (string, error) {
+func firstTurnPrompt(ctx context.Context, p turnLoopParams) (string, string, error) {
 	drained, err := p.Gates.DrainTurnInterjections(ctx)
 	if err != nil {
-		return "", fmt.Errorf("drain pre-turn interjections: %w", err)
+		return "", "", fmt.Errorf("drain pre-turn interjections: %w", err)
 	}
-	prompt := p.InitialPrompt
+	initialTaskPrompt := p.InitialPrompt
 	if len(drained) > 0 {
-		prompt = mergePreTurnInterjections(p.InitialPrompt, drained, p.Gates.MustPauseForHuman(), p.IsQC)
+		initialTaskPrompt = mergePreTurnInterjections(p.InitialPrompt, drained, p.Gates.MustPauseForHuman(), p.IsQC)
 	}
+	prompt := initialTaskPrompt
 	// A pause requested before the first turn still needs the task prompt, so the reminder is
 	// appended instead of replacing it.
 	if p.Gates.PauseRequested() {
@@ -1354,7 +1539,7 @@ func firstTurnPrompt(ctx context.Context, p turnLoopParams) (string, error) {
 	if !p.IsQC && !p.DiarySummaryInSystemPrompt {
 		prompt = appendGateRecentDiarySummary(prompt, p.Gates)
 	}
-	return prompt, nil
+	return prompt, initialTaskPrompt, nil
 }
 
 func nextTurnPromptAfterResult(
