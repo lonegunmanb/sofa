@@ -32,6 +32,16 @@ func wrapForTest(t *testing.T, opts WrapOptions) *WrappedEndpoint {
 	return ep
 }
 
+func assertZeroEndpointResources(t *testing.T, ep *WrappedEndpoint) {
+	t.Helper()
+	assert.Nil(t, ep.server, "inactive endpoint must not start an HTTP server")
+	assert.Nil(t, ep.done, "inactive endpoint must not start goroutines")
+	assert.Nil(t, ep.transport, "inactive endpoint must not create an upstream transport")
+	assert.Nil(t, ep.tracker, "inactive endpoint must not create a handler tracker")
+	assert.Nil(t, ep.cancel, "inactive endpoint must not derive a context")
+	assert.Nil(t, ep.release, "inactive endpoint must not acquire a cache reference")
+}
+
 func testHTTPClient() *http.Client {
 	return &http.Client{Timeout: 5 * time.Second}
 }
@@ -59,6 +69,7 @@ func TestNoopShimAndNoopActivation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "https://api.example.test/v1", ep.BaseURL)
 	assert.Equal(t, childEnv, ep.ChildEnv, "NoopShim must not touch childEnv")
+	assertZeroEndpointResources(t, ep)
 	require.NoError(t, ep.Close())
 	require.NoError(t, ep.Close(), "Close must be idempotent")
 
@@ -79,6 +90,7 @@ func TestNoopShimAndNoopActivation(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, tc.BaseURL, ep.BaseURL, "inactive case must preserve BaseURL: %+v", tc)
 		assert.Equal(t, childEnv, ep.ChildEnv, "inactive case must keep childEnv untouched: %+v", tc)
+		assertZeroEndpointResources(t, ep)
 		require.NoError(t, ep.Close())
 	}
 }

@@ -29,6 +29,7 @@ var hopByHopHeaders = map[string]struct{}{
 
 type proxyServer struct {
 	token               string
+	upstreamPath        string
 	upstreamEscapedPath string
 	upstreamURL         *url.URL
 	proxyEnv            proxyEnv
@@ -52,12 +53,12 @@ type responseCapture interface {
 }
 
 func (s *proxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	path, ok := s.stripPath(r.URL)
+	path, rawPath, ok := s.stripPathParts(r.URL)
 	if !ok {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	target := s.buildTargetURL(path, r.URL.RawQuery)
+	target := s.buildTargetURL(path, rawPath, r.URL.RawQuery)
 	plan, err := s.prepareRequest(r, path)
 	if err != nil {
 		http.Error(w, "bad gateway", http.StatusBadGateway)
@@ -78,29 +79,50 @@ func (s *proxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *proxyServer) stripPath(u *url.URL) (string, bool) {
+	path, _, ok := s.stripPathParts(u)
+	return path, ok
+}
+
+func (s *proxyServer) stripPathParts(u *url.URL) (string, string, bool) {
 	if u == nil || u.Path == "" {
-		return "", false
+		return "", "", false
 	}
-	if hasPathTraversal(u.Path) || hasPathTraversal(u.EscapedPath()) {
-		return "", false
+	rawPath := u.EscapedPath()
+	if hasPathTraversal(u.Path) || hasPathTraversal(rawPath) {
+		return "", "", false
 	}
 	if !strings.HasPrefix(u.Path, shimPathPrefix) {
-		return "", false
+		return "", "", false
 	}
 	rest := u.Path[len(shimPathPrefix):]
 	token, tail, hasSlash := strings.Cut(rest, "/")
 	if !constantTimeTokenEqual(token, s.token) {
-		return "", false
+		return "", "", false
 	}
 	path := "/"
 	if hasSlash && tail != "" {
 		path = "/" + tail
 	}
-	base := strings.TrimRight(s.upstreamEscapedPath, "/")
-	if base != "" && path != base && !strings.HasPrefix(path, base+"/") {
-		return "", false
+	base := strings.TrimRight(s.upstreamPath, "/")
+	if base == "" && s.upstreamEscapedPath != "" {
+		if unescaped, err := url.PathUnescape(s.upstreamEscapedPath); err == nil {
+			base = strings.TrimRight(unescaped, "/")
+		}
 	}
-	return path, true
+	if base != "" && path != base && !strings.HasPrefix(path, base+"/") {
+		return "", "", false
+	}
+	rawPrefix := shimPathPrefix + s.token
+	if !strings.HasPrefix(rawPath, rawPrefix) {
+		return "", "", false
+	}
+	rawPath = rawPath[len(rawPrefix):]
+	if rawPath == "" {
+		rawPath = "/"
+	} else if rawPath[0] != '/' {
+		return "", "", false
+	}
+	return path, rawPath, true
 }
 
 func hasPathTraversal(raw string) bool {
@@ -121,10 +143,10 @@ func hasPathTraversal(raw string) bool {
 	return false
 }
 
-func (s *proxyServer) buildTargetURL(path, rawQuery string) *url.URL {
+func (s *proxyServer) buildTargetURL(path, rawPath, rawQuery string) *url.URL {
 	target := *s.upstreamURL
 	target.Path = path
-	target.RawPath = ""
+	target.RawPath = rawPath
 	if s.proxyEnv.socketPath != "" {
 		target.Scheme = "http"
 		if s.proxyEnv.udsUpstream != "" {
@@ -148,11 +170,19 @@ func mergeQuery(base, request string) string {
 
 func (s *proxyServer) prepareRequest(r *http.Request, path string) (requestPlan, error) {
 	protocol := s.protocolForPath(path)
+	isPost := r.Method == http.MethodPost
 	plan := requestPlan{
 		protocol: protocol,
-		capture:  protocol != "" && !isCountTokensPath(path),
+		capture:  isPost && protocol != "" && !isCountTokensPath(path),
 	}
-	if r.Body == nil || r.Method == http.MethodGet || r.Method == http.MethodHead {
+	if !isPost || protocol == "" {
+		if r.Body != nil && r.Body != http.NoBody {
+			plan.reader = r.Body
+			plan.contentLen = r.ContentLength
+		}
+		return plan, nil
+	}
+	if r.Body == nil {
 		return plan, nil
 	}
 	buf, truncated, err := readInspectableBody(r.Body)
@@ -363,11 +393,11 @@ func copyFlushFeed(w http.ResponseWriter, flusher http.Flusher, body io.Reader, 
 			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
 				return writeErr
 			}
-			if flusher != nil {
-				flusher.Flush()
-			}
 			if onChunk != nil {
 				onChunk(buf[:n])
+			}
+			if flusher != nil {
+				flusher.Flush()
 			}
 		}
 		if readErr != nil {

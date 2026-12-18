@@ -2,35 +2,35 @@
 
 ## Phase 1 — Contract & Test Skeleton (Red)
 
-- [ ] T001 Write failing activation/no-op tests: `NoopShim`, openai+responses, anthropic, hosted/nil, Azure, OpenAI completions/empty wire API, empty/invalid BaseURL, whitespace trimming, `websockets`, and zero sockets/goroutines.
-- [ ] T002 Write failing proxy routing/security tests: loopback bind, token 403, base-path no double-join, `..` traversal rejection, query merge, redirect non-following, header/auth pass-through, 64 MiB untouched pass-through, `NO_PROXY` child-env protection (including `*`), and no credential/body logging.
-- [ ] T003 Write failing proxy-env/UDS tests: case-insensitive `harness_env` override of process env (uppercase/lowercase), loopback bypass of `HTTP_PROXY`, universal `Host` rewrite, and plaintext `http` over `SOFA_LLM_PROXY_SOCKET` even with `https://` BaseURL.
-- [ ] T004 Write failing Responses API tests: Trigger A single/parallel/`web_search_call`+`function_call`; SSE `output_item.done`+`response.completed` dedup; >64 KiB SSE line; Trigger B single/parallel drain readers, trailing drain after idle assistant message, array outputs; Rule 3 clone/ID/encrypted stripping, ZDR non-cloning, negative-cache/different-model subagent safety.
-- [ ] T005 Write failing Anthropic API tests: Trigger A streaming `thinking_delta`+`signature_delta` and `redacted_thinking`, `count_tokens`; aborted unsigned stream not cached; Trigger B drain after `user(tool_result)`, back-to-back double drain, drain before next prompt, empty stdout, sibling text blocks, strict `user <-> assistant` alternation and `tool_result`-first order; no fabricated signatures.
-- [ ] T006 Write failing KV-cache byte-identity and streaming tests: untouched body exact bytes; repaired body preserves raw `tools`/`system`/`instructions`/untouched items; `Accept-Encoding` stripped; `Content-Length` updated; chunked SSE flushed before upstream completes; compressed response bypass; 502 on dial/TLS errors.
-- [ ] T007 Write failing cache/persistence/lifecycle tests: 512-entry and 32 MiB bounds; disk path/permissions/atomicity/symlink safety; load fail-open; empty store dir strictly in-memory; in-process resume preservation; same-ID replacement; `Close()` idempotent and leak-free under `-race`.
-- [ ] T008 Write failing `server` seam tests in `plugins/sofa-harness-copilot/internal/server/server_test.go`: default shim wrapping BYOK responses, no-op for existing native/azure/completions/websockets, `WithEndpointShim` override, cleanup on `OpenSession` failures and `CloseSession`, `NO_PROXY` child env, resume reuse.
+- [x] T001 Write failing activation/no-op tests: `NoopShim`, openai+responses, anthropic, hosted/nil, Azure, OpenAI completions/empty wire API, empty/invalid BaseURL, whitespace trimming, `websockets`, and zero sockets/goroutines.
+- [x] T002 Write failing proxy routing/security tests: loopback bind, token 403, base-path no double-join, `..` traversal rejection, query merge, redirect non-following, header/auth pass-through, 64 MiB untouched pass-through, `NO_PROXY` child-env protection (including `*`), and no credential/body logging.
+- [x] T003 Write failing proxy-env/UDS tests: case-insensitive `harness_env` override of process env (uppercase/lowercase), loopback bypass of `HTTP_PROXY`, universal `Host` rewrite, and plaintext `http` over `SOFA_LLM_PROXY_SOCKET` even with `https://` BaseURL.
+- [x] T004 Write failing Responses API tests: Trigger A single/parallel/`web_search_call`+`function_call`; SSE `output_item.done`+`response.completed` dedup; >64 KiB SSE line; Trigger B single/parallel drain readers, trailing drain after idle assistant message, array outputs; Rule 3 clone/ID/encrypted stripping, ZDR non-cloning, negative-cache/different-model subagent safety.
+- [x] T005 Write failing Anthropic API tests: Trigger A streaming `thinking_delta`+`signature_delta` and `redacted_thinking`, `count_tokens`; aborted unsigned stream not cached; Trigger B drain after `user(tool_result)`, back-to-back double drain, drain before next prompt, empty stdout, sibling text blocks, strict `user <-> assistant` alternation and `tool_result`-first order; no fabricated signatures.
+- [x] T006 Write failing KV-cache byte-identity and streaming tests: untouched body exact bytes; repaired body preserves raw `tools`/`system`/`instructions`/untouched items; `Accept-Encoding` stripped; `Content-Length` updated; chunked SSE flushed before upstream completes; compressed response bypass; 502 on dial/TLS errors.
+- [x] T007 Write failing cache/persistence/lifecycle tests: 512-entry and 32 MiB bounds; disk path/permissions/atomicity/symlink safety; load fail-open; empty store dir strictly in-memory; in-process resume preservation; same-ID replacement; `Close()` idempotent and leak-free under `-race`.
+- [x] T008 Write failing `server` seam tests in `plugins/sofa-harness-copilot/internal/server/server_test.go`: default shim wrapping BYOK responses, no-op for existing native/azure/completions/websockets, `WithEndpointShim` override, cleanup on `OpenSession` failures and `CloseSession`, `NO_PROXY` child env, resume reuse.
 
 ## Phase 2 — Implement `internal/thinkingproxy` (Green)
 
-- [ ] T009 Implement `shim.go`: interfaces, activation, loopback listener/server/transport, ref-counted session cache, idempotent `Close`, `childEnv` protection, UDS/proxy wiring.
-- [ ] T010 Implement `proxyenv.go` and `jsonutil.go`: stdlib proxy resolution/matching and raw JSON/text helpers.
-- [ ] T011 Implement `sse.go`: chunk-fed CRLF-capable SSE parser with 8 MiB event cap and no 64 KiB scanner limit.
-- [ ] T012 Implement `cache.go`: bounded in-memory cache, negative/model-scoped state, symlink-safe atomic disk persistence with `os.Root`.
-- [ ] T013 Implement `proxy.go`: token/path validation, header filtering, request inspection with untouched fallback, upstream client/transport, streaming response pass-through and passive tee dispatch.
-- [ ] T014 Implement `responses.go`: response SSE/JSON capture/dedup/backfill and request grouping/Trigger A/Trigger B/Rule 3 repairs.
-- [ ] T015 Implement `anthropic.go`: response SSE/JSON block capture and request Trigger A/Trigger B/coalescing repairs.
-- [ ] T016 Run `go test -race -count=1 ./internal/thinkingproxy/...`, fix failures, and confirm all regression tests are green.
+- [x] T009 Implement `shim.go`: interfaces, activation, loopback listener/server/transport, ref-counted session cache, idempotent `Close`, `childEnv` protection, UDS/proxy wiring.
+- [x] T010 Implement `proxyenv.go` and `jsonutil.go`: stdlib proxy resolution/matching and raw JSON/text helpers.
+- [x] T011 Implement `sse.go`: chunk-fed CRLF-capable SSE parser with 8 MiB event cap and no 64 KiB scanner limit.
+- [x] T012 Implement `cache.go`: bounded in-memory cache, negative/model-scoped state, symlink-safe atomic disk persistence with `os.Root`.
+- [x] T013 Implement `proxy.go`: token/path validation, header filtering, request inspection with untouched fallback, upstream client/transport, streaming response pass-through and passive tee dispatch.
+- [x] T014 Implement `responses.go`: response SSE/JSON capture/dedup/backfill and request grouping/Trigger A/Trigger B/Rule 3 repairs.
+- [x] T015 Implement `anthropic.go`: response SSE/JSON block capture and request Trigger A/Trigger B/coalescing repairs.
+- [x] T016 Run `go test -race -count=1 ./internal/thinkingproxy/...`, fix failures, and confirm all regression tests are green.
 
 ## Phase 3 — Wire Single Server Seam (Green)
 
-- [ ] T017 Wire `ProviderEndpointShim` default (`thinkingproxy.NewShim()`), `WithEndpointShim`, `prepareCopilotClient` wrapping before `clientFactory`, `managedSession.cleanup`, failure rollback, `cleanupManagedSession`, and `ResumeSession` preservation in `internal/server/server.go`.
-- [ ] T018 Run `go test -race -count=1 ./internal/server/...` and verify existing provider/CLI/env tests plus new seam tests pass.
+- [x] T017 Wire `ProviderEndpointShim` default (`thinkingproxy.NewShim()`), `WithEndpointShim`, `prepareCopilotClient` wrapping before `clientFactory`, `managedSession.endpoint`, failure rollback, `cleanupManagedSession`, and `ResumeSession` preservation in `internal/server/server.go`.
+- [x] T018 Run `go test -race -count=1 ./internal/server/...` and verify existing provider/CLI/env tests plus new seam tests pass.
 
 ## Phase 4 — Refactor, Lint & Verification
 
-- [ ] T019 Run `gofmt`/`gopls format` on changed Go files and inspect diffs for `funlen <= 80` / `gocognit <= 30`; split any long functions without `nolint`.
-- [ ] T020 Run `golangci-lint run ./internal/thinkingproxy/... ./internal/server/...` in the plugin module and fix all findings.
-- [ ] T021 Run `(cd plugins/sofa-harness-copilot && go test -race -count=1 ./...)` and confirm 100% pass.
-- [ ] T022 Re-audit modified paths against allowed boundaries (no `errors.go`, `nib/**`, `proto/**`, `internal/**`, other plugins, or `go.mod` changes).
-- [ ] T023 Write `/.sofa/artifacts/summary.md` with mandatory `## Production Wiring` (exact `file:line`) and `## Rerun & Compat Tests` (exact test names), and mark tasks complete.
+- [x] T019 Run `gofmt`/`gopls format` on changed Go files and inspect diffs for `funlen <= 80` / `gocognit <= 30`; split any long functions without `nolint`.
+- [x] T020 Run `golangci-lint run ./internal/thinkingproxy/... ./internal/server/...` in the plugin module and fix all findings.
+- [x] T021 Run `(cd plugins/sofa-harness-copilot && go test -race -count=1 ./...)` and confirm 100% pass.
+- [x] T022 Re-audit modified paths against allowed boundaries (no `errors.go`, `nib/**`, `proto/**`, `internal/**`, other plugins, or `go.mod` changes).
+- [x] T023 Write `/.sofa/artifacts/summary.md` with mandatory `## Production Wiring` (exact `file:line`) and `## Rerun & Compat Tests` (exact test names), and mark tasks complete.

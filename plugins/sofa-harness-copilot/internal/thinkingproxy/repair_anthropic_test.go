@@ -351,6 +351,32 @@ func TestAnthropicTriggerBLoopbackRepair(t *testing.T) {
 	joined = string(rawMessagesArray(last.blocks))
 	assert.Contains(t, joined, "(empty)")
 	assert.Contains(t, joined, "ps done")
+
+	// Drain immediately before a user next prompt must coalesce cleanly.
+	body3 := `{"model":"claude-sonnet","thinking":{"type":"enabled"},"messages":[` +
+		`{"role":"user","content":"do work"},` +
+		`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_r3","name":"bash","input":{}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_r3","content":"real3"}]},` +
+		`{"role":"assistant","content":[{"type":"tool_use","id":"d3","name":"read_agent","input":{}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"d3","content":"agent done"}]},` +
+		`{"role":"user","content":"next prompt"}]}`
+	resp = postJSON(t, strings.TrimRight(ep.BaseURL, "/")+"/messages", body3)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	errs.assertEmpty(t)
+
+	require.Len(t, gotMessages, 3)
+	assert.Equal(t, "user", parseAnthropicMessage(gotMessages[0]).role)
+	assert.Equal(t, "assistant", parseAnthropicMessage(gotMessages[1]).role)
+	last = parseAnthropicMessage(gotMessages[2])
+	assert.Equal(t, "user", last.role)
+	require.NotEmpty(t, last.blocks)
+	assert.Equal(t, "tool_result", last.blocks[0].kind, "tool_result blocks must come first")
+	joined = string(rawMessagesArray(last.blocks))
+	assert.Contains(t, joined, "agent done")
+	assert.Contains(t, joined, "next prompt")
+	assert.NotContains(t, joined, "read_agent")
 }
 
 func rawMessagesArray(blocks []anthropicBlock) []byte {
@@ -393,4 +419,28 @@ func TestAnthropicDisabledThinkingIsNoop(t *testing.T) {
 		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"d1","content":"out"}]}]}`)
 	_, changed := repairAnthropicRequest(body, newSessionCache("", ""))
 	assert.False(t, changed)
+
+	noThinkingBody := []byte(`{"model":"claude-sonnet","messages":[` +
+		`{"role":"user","content":"go"},` +
+		`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_n","name":"bash","input":{}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_n","content":"ok"}]}]}`)
+	_, changed = repairAnthropicRequest(noThinkingBody, newSessionCache("", ""))
+	assert.False(t, changed, "absent thinking with no observed thinking must be a no-op")
+
+	cache := newSessionCache("", "")
+	cache.setModelObserved(protocolAnthropic, "claude-sonnet")
+	cache.rememberTurn(protocolAnthropic, "claude-sonnet", []string{"toolu_neg"}, nil, true)
+	negBody := []byte(`{"model":"claude-sonnet","thinking":{"type":"enabled"},"messages":[` +
+		`{"role":"user","content":"go"},` +
+		`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_neg","name":"bash","input":{}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_neg","content":"ok"}]}]}`)
+	_, changed = repairAnthropicRequest(negBody, cache)
+	assert.False(t, changed, "negatively cached tool_use must not receive fabricated thinking")
+
+	subagentBody := []byte(`{"model":"claude-haiku","messages":[` +
+		`{"role":"user","content":"go"},` +
+		`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_sub","name":"bash","input":{}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_sub","content":"ok"}]}]}`)
+	_, changed = repairAnthropicRequest(subagentBody, cache)
+	assert.False(t, changed, "observed thinking on another model must not activate repair for a subagent model")
 }

@@ -164,6 +164,83 @@ func validateResponsesReasoningBeforeCalls(errs *handlerErrors, input []json.Raw
 	}
 }
 
+func TestResponsesTriggerAParallelAndBuiltinCalls(t *testing.T) {
+	t.Parallel()
+
+	t.Run("parallel calls restore cached reasoning once", func(t *testing.T) {
+		t.Parallel()
+		cache := newSessionCache("", "")
+		reasoning := []byte(`{"id":"rs_par","type":"reasoning","summary":[{"type":"summary_text","text":"plan"}],"content":[{"type":"reasoning_text","text":"parallel thinking"}]}`)
+		cache.rememberTurn(protocolResponses, "deepseek-reasoner", []string{"c1", "c2"}, []json.RawMessage{reasoning}, false)
+		body := []byte(`{"model":"deepseek-reasoner","reasoning":{"effort":"high"},"input":[` +
+			`{"role":"user","content":"run both"},` +
+			`{"role":"assistant","content":""},` +
+			`{"type":"function_call","call_id":"c1","name":"bash","arguments":"{}"},` +
+			`{"type":"function_call","call_id":"c2","name":"bash","arguments":"{}"},` +
+			`{"type":"function_call_output","call_id":"c1","output":"one"},` +
+			`{"type":"function_call_output","call_id":"c2","output":"two"}]}`)
+		repaired, changed := repairResponsesRequest(body, cache)
+		require.True(t, changed)
+		items := parseResponsesItems(rawArrayFieldTest(mustObj(t, repaired), "input"))
+		reasoningCount := 0
+		reasoningIdx := -1
+		for i, item := range items {
+			if item.kind == rItemReasoning {
+				reasoningCount++
+				if reasoningIdx < 0 {
+					reasoningIdx = i
+				}
+				assert.Equal(t, "rs_par", rawStringField(item.obj, "id"))
+			}
+		}
+		assert.Equal(t, 1, reasoningCount, "parallel call group must receive reasoning exactly once")
+		require.GreaterOrEqual(t, reasoningIdx, 0)
+		for i, item := range items {
+			if item.kind == rItemFunctionCall {
+				assert.Less(t, reasoningIdx, i, "reasoning must precede all parallel function calls")
+			}
+		}
+	})
+
+	t.Run("web_search_call and function_call share one assistant group", func(t *testing.T) {
+		t.Parallel()
+		cache := newSessionCache("", "")
+		reasoning := []byte(`{"id":"rs_side","type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"search then call"}]}`)
+		cache.rememberTurn(protocolResponses, "deepseek-reasoner", []string{"call_side"}, []json.RawMessage{reasoning}, false)
+		body := []byte(`{"model":"deepseek-reasoner","reasoning":{"effort":"high"},"input":[` +
+			`{"role":"user","content":"look up"},` +
+			`{"role":"assistant","content":""},` +
+			`{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search"}},` +
+			`{"type":"function_call","call_id":"call_side","name":"bash","arguments":"{}"}]}`)
+		repaired, changed := repairResponsesRequest(body, cache)
+		require.True(t, changed)
+		items := parseResponsesItems(rawArrayFieldTest(mustObj(t, repaired), "input"))
+		reasoningCount := 0
+		reasoningIdx := -1
+		for i, item := range items {
+			if item.kind == rItemReasoning {
+				reasoningCount++
+				reasoningIdx = i
+			}
+		}
+		assert.Equal(t, 1, reasoningCount)
+		require.GreaterOrEqual(t, reasoningIdx, 0)
+		for i, item := range items {
+			if item.kind == rItemAssistantSide || item.kind == rItemFunctionCall {
+				assert.Less(t, reasoningIdx, i, "reasoning must precede built-in and function calls")
+			}
+		}
+
+		already := []byte(`{"model":"deepseek-reasoner","reasoning":{"effort":"high"},"input":[` +
+			`{"role":"user","content":"look up"},` +
+			`{"type":"reasoning","id":"rs_existing","summary":[],"content":[{"type":"reasoning_text","text":"already present"}]},` +
+			`{"type":"web_search_call","id":"ws_2","status":"completed"},` +
+			`{"type":"function_call","call_id":"call_side","name":"bash","arguments":"{}"}]}`)
+		_, changed = repairResponsesRequest(already, cache)
+		assert.False(t, changed, "built-in call must not split an assistant turn that already carries reasoning")
+	})
+}
+
 func mustObj(t *testing.T, raw json.RawMessage) map[string]json.RawMessage {
 	t.Helper()
 	obj, ok := decodeRawObject(raw)

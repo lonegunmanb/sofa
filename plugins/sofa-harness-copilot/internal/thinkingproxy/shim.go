@@ -187,13 +187,18 @@ func (s *Shim) WrapSession(ctx context.Context, opts WrapOptions) (*WrappedEndpo
 	if err != nil {
 		return nil, fmt.Errorf("thinkingproxy: listen loopback: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		_ = listener.Close()
+		return nil, err
+	}
 
 	token := randomHex(shimTokenByteCount)
-	basePath := normalizeUpstreamPath(upstream.Path)
+	basePath := normalizeUpstreamPath(upstream.EscapedPath())
 	cache, releaseCache := s.acquireCache(opts)
 	transport := newUpstreamTransport(proxyEnv)
 	proxyHandler := &proxyServer{
 		token:               token,
+		upstreamPath:        normalizeUpstreamPath(upstream.Path),
 		upstreamEscapedPath: basePath,
 		upstreamURL:         upstream,
 		proxyEnv:            proxyEnv,
@@ -208,7 +213,9 @@ func (s *Shim) WrapSession(ctx context.Context, opts WrapOptions) (*WrappedEndpo
 	}
 
 	tracker := &trackedHandler{next: proxyHandler}
-	baseCtx, cancel := context.WithCancel(ctx)
+	// The proxy outlives the unary OpenSession RPC. Setup above still observes the
+	// caller context; once installed, only WrappedEndpoint.Close shuts the endpoint down.
+	baseCtx, cancel := context.WithCancel(context.Background())
 	server := &http.Server{
 		Handler:           tracker,
 		ReadHeaderTimeout: proxyReadHeaderLimit,
@@ -316,8 +323,7 @@ func wrappedBaseURL(listener net.Listener, token, basePath string) string {
 	if tcpAddr, ok := listener.Addr().(*net.TCPAddr); ok {
 		port = tcpAddr.Port
 	}
-	escapedPath := (&url.URL{Path: basePath}).EscapedPath()
-	return "http://127.0.0.1:" + strconv.Itoa(port) + shimPathPrefix + token + escapedPath
+	return "http://127.0.0.1:" + strconv.Itoa(port) + shimPathPrefix + token + basePath
 }
 
 func newUpstreamTransport(env proxyEnv) *http.Transport {

@@ -1,7 +1,9 @@
 package thinkingproxy
 
 import (
+	"cmp"
 	"encoding/json"
+	"slices"
 	"strings"
 )
 
@@ -61,9 +63,7 @@ func (c *responsesCapture) onJSON(body []byte) {
 	if !ok {
 		return
 	}
-	if model := strings.TrimSpace(rawStringField(obj, "model")); model != "" {
-		c.model = model
-	}
+	c.setResponseModel(rawStringField(obj, "model"))
 	outputs, ok := decodeRawArray(obj["output"])
 	if !ok {
 		return
@@ -71,7 +71,7 @@ func (c *responsesCapture) onJSON(body []byte) {
 	for index, item := range outputs {
 		c.addItem(index, true, item)
 	}
-	c.commit()
+	c.commitWithStatus(responseStatusCompleted(obj))
 }
 
 func (c *responsesCapture) finish() {}
@@ -112,15 +112,13 @@ func (c *responsesCapture) captureCompleted(obj map[string]json.RawMessage) {
 	if !ok {
 		return
 	}
-	if model := strings.TrimSpace(rawStringField(respObj, "model")); model != "" {
-		c.model = model
-	}
+	c.setResponseModel(rawStringField(respObj, "model"))
 	if outputs, ok := decodeRawArray(respObj["output"]); ok {
 		for index, item := range outputs {
 			c.addItem(index, true, item)
 		}
 	}
-	c.commit()
+	c.commitWithStatus(responseStatusCompleted(respObj))
 }
 
 func (c *responsesCapture) captureResponseMeta(obj map[string]json.RawMessage) {
@@ -132,9 +130,20 @@ func (c *responsesCapture) captureResponseMeta(obj map[string]json.RawMessage) {
 	if !ok {
 		return
 	}
-	if model := strings.TrimSpace(rawStringField(respObj, "model")); model != "" {
-		c.model = model
+	c.setResponseModel(rawStringField(respObj, "model"))
+}
+
+func (c *responsesCapture) setResponseModel(model string) {
+	model = strings.TrimSpace(model)
+	if model == "" || c.model != "" {
+		return
 	}
+	c.model = model
+}
+
+func responseStatusCompleted(obj map[string]json.RawMessage) bool {
+	status := strings.TrimSpace(rawStringField(obj, "status"))
+	return status == "" || strings.EqualFold(status, "completed")
 }
 
 func (c *responsesCapture) addItem(outputIndex int, hasIndex bool, raw json.RawMessage) {
@@ -152,6 +161,10 @@ func (c *responsesCapture) addItem(outputIndex int, hasIndex bool, raw json.RawM
 		existing = c.byID[itemID]
 	}
 	if existing != nil {
+		if hasIndex {
+			existing.outputIndex = outputIndex
+			existing.hasIndex = true
+		}
 		mergeCapturedResponsesItem(existing, raw, itemID, itemType)
 		c.registerItem(existing)
 		return
@@ -174,13 +187,31 @@ func mergeCapturedResponsesItem(existing *capturedResponsesItem, raw json.RawMes
 	if existing.itemType == "" {
 		existing.itemType = itemType
 	}
-	if itemType == "reasoning" {
-		existingObj, _ := decodeRawObject(existing.raw)
-		incomingObj, _ := decodeRawObject(raw)
-		if !reasoningItemHasContent(existingObj) && reasoningItemHasContent(incomingObj) {
-			existing.raw = cloneRaw(raw)
-		}
+	if existing.itemType == "reasoning" || itemType == "reasoning" {
+		existing.raw = mergeCapturedReasoningRaw(existing.raw, raw)
 	}
+}
+
+func mergeCapturedReasoningRaw(existingRaw, incomingRaw json.RawMessage) json.RawMessage {
+	existingObj, existingOK := decodeRawObject(existingRaw)
+	incomingObj, incomingOK := decodeRawObject(incomingRaw)
+	if !incomingOK {
+		return existingRaw
+	}
+	if !existingOK {
+		return cloneRaw(incomingRaw)
+	}
+	merged := make(map[string]json.RawMessage, len(existingObj)+len(incomingObj))
+	for key, value := range existingObj {
+		merged[key] = value
+	}
+	for key, value := range incomingObj {
+		if key == "content" && reasoningItemHasContent(existingObj) && !reasoningItemHasContent(incomingObj) {
+			continue
+		}
+		merged[key] = value
+	}
+	return marshalRawObject(merged)
 }
 
 func (c *responsesCapture) registerItem(item *capturedResponsesItem) {
@@ -193,16 +224,40 @@ func (c *responsesCapture) registerItem(item *capturedResponsesItem) {
 }
 
 func (c *responsesCapture) commit() {
+	c.commitWithStatus(true)
+}
+
+func (c *responsesCapture) commitWithStatus(completed bool) {
 	if c.committed {
 		return
 	}
 	c.committed = true
+	reasoningItems, callIDs := c.collectCommittedItems()
+	if c.cache == nil {
+		return
+	}
+	if len(reasoningItems) > 0 {
+		c.cache.rememberModelReasoning(protocolResponses, c.model, reasoningItems)
+	}
+	if len(callIDs) == 0 {
+		return
+	}
+	negative := len(reasoningItems) == 0
+	if negative && !completed {
+		return
+	}
+	c.cache.rememberTurn(protocolResponses, c.model, callIDs, reasoningItems, negative)
+}
+
+func (c *responsesCapture) collectCommittedItems() ([]json.RawMessage, []string) {
+	items := append([]*capturedResponsesItem(nil), c.items...)
+	slices.SortStableFunc(items, compareCapturedResponsesItems)
 	var reasoningItems []json.RawMessage
 	var callIDs []string
-	for _, item := range c.items {
+	for _, item := range items {
 		switch item.itemType {
 		case "reasoning":
-			raw := item.raw
+			raw := cloneRaw(item.raw)
 			if text := c.deltaTextFor(item); strings.TrimSpace(text) != "" {
 				raw = backfillReasoningItem(raw, text)
 			}
@@ -217,14 +272,19 @@ func (c *responsesCapture) commit() {
 			}
 		}
 	}
-	if c.cache == nil {
-		return
-	}
-	if len(reasoningItems) > 0 {
-		c.cache.rememberModelReasoning(protocolResponses, c.model, reasoningItems)
-	}
-	if len(callIDs) > 0 {
-		c.cache.rememberTurn(protocolResponses, c.model, callIDs, reasoningItems, len(reasoningItems) == 0)
+	return reasoningItems, callIDs
+}
+
+func compareCapturedResponsesItems(a, b *capturedResponsesItem) int {
+	switch {
+	case a.hasIndex && b.hasIndex:
+		return cmp.Compare(a.outputIndex, b.outputIndex)
+	case a.hasIndex:
+		return -1
+	case b.hasIndex:
+		return 1
+	default:
+		return 0
 	}
 }
 

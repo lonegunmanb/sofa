@@ -1417,7 +1417,8 @@ func buildProviderConfig(p *harnessv1.ProviderConfig, profile, model string) (*s
 	if p == nil {
 		return nil, nil
 	}
-	switch p.GetType() {
+	providerType := strings.ToLower(strings.TrimSpace(p.GetType()))
+	switch providerType {
 	case "openai", "azure", "anthropic":
 	default:
 		return nil, &harnessv1.ErrorDetail{
@@ -1437,10 +1438,10 @@ func buildProviderConfig(p *harnessv1.ProviderConfig, profile, model string) (*s
 	}
 
 	out := &sdk.ProviderConfig{
-		Type:        p.GetType(),
+		Type:        providerType,
 		BaseURL:     p.GetBaseUrl(),
-		WireAPI:     p.GetWireApi(),
-		Transport:   p.GetTransport(),
+		WireAPI:     strings.ToLower(strings.TrimSpace(p.GetWireApi())),
+		Transport:   strings.ToLower(strings.TrimSpace(p.GetTransport())),
 		Headers:     maps.Clone(p.GetHeaders()),
 		ModelID:     modelID,
 		WireModel:   wireModel,

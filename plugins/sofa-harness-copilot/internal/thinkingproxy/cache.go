@@ -108,11 +108,12 @@ func (c *sessionCache) removeConflictingTurnsLocked(incoming *cacheTurn) {
 	for _, id := range incoming.CallIDs {
 		conflicts[id] = struct{}{}
 	}
-	filtered := c.turns[:0]
+	filtered := make([]*cacheTurn, 0, len(c.turns))
 	for _, existing := range c.turns {
-		if existing.Protocol != incoming.Protocol || !hasAnyCallID(existing.CallIDs, conflicts) {
-			filtered = append(filtered, existing)
+		if existing.Protocol == incoming.Protocol && existing.Model == incoming.Model && hasAnyCallID(existing.CallIDs, conflicts) {
+			continue
 		}
+		filtered = append(filtered, existing)
 	}
 	c.turns = filtered
 }
@@ -219,7 +220,8 @@ func appendUniqueModelItem(state *modelCacheState, item json.RawMessage) {
 	}
 	state.ReasoningItems = append(state.ReasoningItems, item)
 	if len(state.ReasoningItems) > maxModelReasoningItems {
-		state.ReasoningItems = state.ReasoningItems[len(state.ReasoningItems)-maxModelReasoningItems:]
+		start := len(state.ReasoningItems) - maxModelReasoningItems
+		state.ReasoningItems = append([]json.RawMessage(nil), state.ReasoningItems[start:]...)
 	}
 }
 
@@ -233,6 +235,24 @@ func (c *sessionCache) lookupTurn(protocol, callID string) (*cacheTurn, bool) {
 	for i := len(c.turns) - 1; i >= 0; i-- {
 		turn := c.turns[i]
 		if turn.Protocol != protocol || !containsString(turn.CallIDs, callID) {
+			continue
+		}
+		return cloneTurn(turn), true
+	}
+	return nil, false
+}
+
+func (c *sessionCache) lookupTurnForModel(protocol, model, callID string) (*cacheTurn, bool) {
+	callID = strings.TrimSpace(callID)
+	if callID == "" {
+		return nil, false
+	}
+	model = strings.TrimSpace(model)
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for i := len(c.turns) - 1; i >= 0; i-- {
+		turn := c.turns[i]
+		if turn.Protocol != protocol || (model != "" && turn.Model != model) || !containsString(turn.CallIDs, callID) {
 			continue
 		}
 		return cloneTurn(turn), true
@@ -309,7 +329,11 @@ func (c *sessionCache) dropOldestTurnLocked() {
 	if len(c.turns) == 0 {
 		return
 	}
+	c.turns[0] = nil
 	c.turns = c.turns[1:]
+	if len(c.turns) == 0 {
+		c.turns = nil
+	}
 }
 
 func (c *sessionCache) trimOldestModelLocked() {
@@ -317,10 +341,21 @@ func (c *sessionCache) trimOldestModelLocked() {
 		if len(state.ReasoningItems) == 0 {
 			continue
 		}
+		state.ReasoningItems[0] = nil
 		state.ReasoningItems = state.ReasoningItems[1:]
+		if len(state.ReasoningItems) == 0 {
+			state.ReasoningItems = nil
+		}
 		return
 	}
+	if len(c.models) == 0 {
+		return
+	}
+	c.models[0] = nil
 	c.models = c.models[1:]
+	if len(c.models) == 0 {
+		c.models = nil
+	}
 }
 
 func (c *sessionCache) totalBytesLocked() int64 {
@@ -335,7 +370,7 @@ func (c *sessionCache) totalBytesLocked() int64 {
 }
 
 func turnBytes(turn *cacheTurn) int64 {
-	var total int64 = 64
+	total := int64(64 + len(turn.Protocol) + len(turn.Model))
 	for _, id := range turn.CallIDs {
 		total += int64(len(id)) + 16
 	}
@@ -346,7 +381,7 @@ func turnBytes(turn *cacheTurn) int64 {
 }
 
 func modelBytes(state *modelCacheState) int64 {
-	var total int64 = 64
+	total := int64(64 + len(state.Protocol) + len(state.Model))
 	for _, item := range state.ReasoningItems {
 		total += int64(len(item)) + 16
 	}
@@ -375,12 +410,12 @@ func (c *sessionCache) save() {
 	if c.rootDir == "" || c.fileName == "" {
 		return
 	}
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
 	data, err := json.Marshal(c.snapshot())
 	if err != nil || len(data) > maxCacheBytes {
 		return
 	}
-	c.persistMu.Lock()
-	defer c.persistMu.Unlock()
 	_ = writeCacheFile(c.rootDir, c.fileName, data)
 }
 
@@ -448,6 +483,15 @@ func ensureCacheDir(root *os.Root, create bool) bool {
 	}
 	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return false
+	}
+	if info.Mode().Perm() != 0o700 {
+		if chmodErr := root.Chmod(cacheDirName, 0o700); chmodErr != nil {
+			return false
+		}
+		info, err = root.Lstat(cacheDirName)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || info.Mode().Perm() != 0o700 {
+			return false
+		}
 	}
 	return true
 }

@@ -1,11 +1,12 @@
 package thinkingproxy
 
 import (
-	"net"
 	"net/http"
 	"net/url"
 	"sort"
 	"strings"
+
+	"golang.org/x/net/http/httpproxy"
 )
 
 const (
@@ -18,19 +19,20 @@ const (
 )
 
 type proxyEnv struct {
-	httpProxy   *url.URL
-	httpsProxy  *url.URL
-	noProxy     []string
+	proxyFunc   func(*url.URL) (*url.URL, error)
 	socketPath  string
 	udsUpstream string
 }
 
 func resolveProxyEnv(base []string, overlay map[string]string) proxyEnv {
 	merged := mergeEnv(base, overlay)
+	cfg := httpproxy.Config{
+		HTTPProxy:  merged[envHTTPProxy],
+		HTTPSProxy: merged[envHTTPSProxy],
+		NoProxy:    merged[envNoProxy],
+	}
 	return proxyEnv{
-		httpProxy:   parseProxyURL(merged[envHTTPProxy]),
-		httpsProxy:  parseProxyURL(merged[envHTTPSProxy]),
-		noProxy:     splitNoProxy(merged[envNoProxy]),
+		proxyFunc:   cfg.ProxyFunc(),
 		socketPath:  strings.TrimSpace(merged[envLLMProxySock]),
 		udsUpstream: strings.TrimSpace(merged[envLLMProxyHost]),
 	}
@@ -69,51 +71,11 @@ func mergeEnv(base []string, overlay map[string]string) map[string]string {
 	return merged
 }
 
-func parseProxyURL(raw string) *url.URL {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil
-	}
-	if !strings.Contains(trimmed, "://") {
-		trimmed = "http://" + trimmed
-	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Host == "" {
-		return nil
-	}
-	return parsed
-}
-
 func (e proxyEnv) proxyFor(req *http.Request) (*url.URL, error) {
-	if req == nil || req.URL == nil {
+	if req == nil || req.URL == nil || e.proxyFunc == nil {
 		return nil, nil
 	}
-	var proxy *url.URL
-	switch strings.ToLower(req.URL.Scheme) {
-	case "https":
-		proxy = e.httpsProxy
-	case "http":
-		proxy = e.httpProxy
-	default:
-		return nil, nil
-	}
-	if proxy == nil {
-		return nil, nil
-	}
-	host := strings.TrimSuffix(strings.ToLower(req.URL.Hostname()), ".")
-	if isLoopbackHostname(host) || noProxyMatches(e.noProxy, host, req.URL.Port()) {
-		return nil, nil
-	}
-	return proxy, nil
-}
-
-func isLoopbackHostname(host string) bool {
-	normalized := strings.Trim(strings.ToLower(strings.TrimSuffix(host, ".")), "[]")
-	if normalized == "localhost" || strings.HasSuffix(normalized, ".localhost") {
-		return true
-	}
-	ip := net.ParseIP(normalized)
-	return ip != nil && ip.IsLoopback()
+	return e.proxyFunc(req.URL)
 }
 
 func splitNoProxy(raw string) []string {
@@ -124,59 +86,6 @@ func splitNoProxy(raw string) []string {
 		}
 	}
 	return entries
-}
-
-func noProxyMatches(entries []string, host, port string) bool {
-	for _, entry := range entries {
-		if noProxyEntryMatches(entry, host, port) {
-			return true
-		}
-	}
-	return false
-}
-
-func noProxyEntryMatches(entry, host, port string) bool {
-	if entry == "*" {
-		return true
-	}
-	if strings.Contains(entry, "/") {
-		return cidrMatches(entry, host)
-	}
-	entryHost, entryPort := splitHostPortLoose(entry)
-	if entryPort != "" && entryPort != port {
-		return false
-	}
-	return hostMatchesNoProxyEntry(host, entryHost)
-}
-
-func cidrMatches(entry, host string) bool {
-	_, network, err := net.ParseCIDR(entry)
-	if err != nil {
-		return false
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && network.Contains(ip)
-}
-
-func splitHostPortLoose(entry string) (string, string) {
-	if host, port, err := net.SplitHostPort(entry); err == nil {
-		return strings.Trim(host, "[]"), port
-	}
-	return strings.Trim(entry, "[]"), ""
-}
-
-func hostMatchesNoProxyEntry(host, entryHost string) bool {
-	entryHost = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(entryHost)), ".")
-	entryHost = strings.TrimPrefix(entryHost, "*")
-	entryHost = strings.TrimPrefix(entryHost, ".")
-	if entryHost == "" {
-		return true
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		entryIP := net.ParseIP(entryHost)
-		return entryIP != nil && ip.Equal(entryIP)
-	}
-	return host == entryHost || strings.HasSuffix(host, "."+entryHost)
 }
 
 func adjustChildEnvNoProxy(childEnv []string) []string {
@@ -252,7 +161,7 @@ func addLoopbackToNoProxy(existing string) string {
 			return "*"
 		}
 	}
-	for _, required := range []string{"127.0.0.1", "localhost", "::1"} {
+	for _, required := range strings.Split(loopbackNoProxy, ",") {
 		if containsFold(entries, required) {
 			continue
 		}

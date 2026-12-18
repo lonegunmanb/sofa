@@ -80,7 +80,7 @@ func repairAnthropicRequest(body []byte, cache *sessionCache) ([]byte, bool) {
 	if !anthropicRepairActive(obj, messages, cache, model) {
 		return body, false
 	}
-	repaired, changed := applyAnthropicRepairs(messages, cache)
+	repaired, changed := applyAnthropicRepairs(messages, cache, model)
 	if !changed {
 		return body, false
 	}
@@ -103,7 +103,7 @@ func anthropicRepairActive(obj map[string]json.RawMessage, messages []anthropicM
 	return false
 }
 
-func applyAnthropicRepairs(messages []anthropicMessage, cache *sessionCache) ([]json.RawMessage, bool) {
+func applyAnthropicRepairs(messages []anthropicMessage, cache *sessionCache, model string) ([]json.RawMessage, bool) {
 	out := make([]json.RawMessage, 0, len(messages))
 	changed := false
 	folded := false
@@ -114,13 +114,13 @@ func applyAnthropicRepairs(messages []anthropicMessage, cache *sessionCache) ([]
 			i++
 			continue
 		}
-		if cached := lookupCachedAnthropicBlocks(msg, cache); len(cached) > 0 {
+		if cached := lookupCachedAnthropicBlocks(msg, cache, model); len(cached) > 0 {
 			out = append(out, prependAnthropicBlocks(msg, cached))
 			changed = true
 			i++
 			continue
 		}
-		if i+1 < len(messages) && isAnthropicSyntheticDrain(msg, cache) {
+		if i+1 < len(messages) && isAnthropicSyntheticDrain(msg, cache, model) {
 			if foldedMsg, ok := foldAnthropicSyntheticDrain(msg, messages[i+1]); ok {
 				out = append(out, foldedMsg)
 				changed = true
@@ -160,14 +160,14 @@ func anthropicToolUseIDs(msg anthropicMessage) []string {
 	return ids
 }
 
-func lookupCachedAnthropicBlocks(msg anthropicMessage, cache *sessionCache) []json.RawMessage {
+func lookupCachedAnthropicBlocks(msg anthropicMessage, cache *sessionCache, model string) []json.RawMessage {
 	if cache == nil || !msg.isArray {
 		return nil
 	}
 	var blocks []json.RawMessage
 	seen := make(map[string]struct{})
 	for _, id := range anthropicToolUseIDs(msg) {
-		turn, ok := cache.lookupTurn(protocolAnthropic, id)
+		turn, ok := cache.lookupTurnForModel(protocolAnthropic, model, id)
 		if !ok || turn.Negative || len(turn.Blocks) == 0 {
 			continue
 		}
@@ -194,24 +194,29 @@ func prependAnthropicBlocks(msg anthropicMessage, blocks []json.RawMessage) json
 	return marshalRawObject(obj)
 }
 
-func isAnthropicSyntheticDrain(msg anthropicMessage, cache *sessionCache) bool {
+func isAnthropicSyntheticDrain(msg anthropicMessage, cache *sessionCache, model string) bool {
 	if msg.role != "assistant" || !msg.isArray || anthropicMessageHasAnyThinking(msg) {
 		return false
 	}
 	if cache != nil {
 		for _, id := range anthropicToolUseIDs(msg) {
-			if _, ok := cache.lookupTurn(protocolAnthropic, id); ok {
+			if _, ok := cache.lookupTurnForModel(protocolAnthropic, model, id); ok {
 				return false
 			}
 		}
 	}
 	toolCount := 0
+	seenIDs := make(map[string]struct{})
 	for _, block := range msg.blocks {
 		switch block.kind {
 		case "tool_use":
 			if block.id == "" || !isDrainReader(block.name) {
 				return false
 			}
+			if _, dup := seenIDs[block.id]; dup {
+				return false
+			}
+			seenIDs[block.id] = struct{}{}
 			toolCount++
 		case "text":
 			if strings.TrimSpace(blockText(block.raw)) != "" {
@@ -228,8 +233,11 @@ func foldAnthropicSyntheticDrain(drainMsg, resultMsg anthropicMessage) (json.Raw
 	if resultMsg.role != "user" || !resultMsg.isArray {
 		return nil, false
 	}
-	wanted := make(map[string]struct{})
+	wanted := make(map[string]struct{}, len(drainMsg.blocks))
 	for _, id := range anthropicToolUseIDs(drainMsg) {
+		if _, dup := wanted[id]; dup {
+			return nil, false
+		}
 		wanted[id] = struct{}{}
 	}
 	if len(wanted) == 0 {
@@ -240,6 +248,9 @@ func foldAnthropicSyntheticDrain(drainMsg, resultMsg anthropicMessage) (json.Raw
 	for _, block := range resultMsg.blocks {
 		if block.kind == "tool_result" {
 			if _, ok := wanted[block.id]; ok {
+				if _, dup := matched[block.id]; dup {
+					return nil, false
+				}
 				matched[block.id] = struct{}{}
 				converted = append(converted, convertAnthropicToolResult(block))
 				continue
@@ -397,9 +408,7 @@ func (c *anthropicCapture) onJSON(body []byte) {
 	if !ok {
 		return
 	}
-	if model := strings.TrimSpace(rawStringField(obj, "model")); model != "" {
-		c.model = model
-	}
+	c.setResponseModel(rawStringField(obj, "model"))
 	contentRaw, ok := decodeRawArray(obj["content"])
 	if !ok {
 		return
@@ -418,9 +427,15 @@ func (c *anthropicCapture) captureMessageStart(obj map[string]json.RawMessage) {
 	if !ok {
 		return
 	}
-	if model := strings.TrimSpace(rawStringField(msgObj, "model")); model != "" {
-		c.model = model
+	c.setResponseModel(rawStringField(msgObj, "model"))
+}
+
+func (c *anthropicCapture) setResponseModel(model string) {
+	model = strings.TrimSpace(model)
+	if model == "" || c.model != "" {
+		return
 	}
+	c.model = model
 }
 
 func (c *anthropicCapture) captureBlockStart(obj map[string]json.RawMessage) {

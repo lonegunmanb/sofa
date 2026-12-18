@@ -34,12 +34,8 @@ func (p *sseParser) feed(chunk []byte) {
 }
 
 func (p *sseParser) finish() {
-	if p.lineLen > 0 {
-		p.finishLine()
-	}
-	if !p.discard && len(p.data) > 0 {
-		p.dispatch()
-	}
+	// SSE dispatches only on a blank-line event terminator. EOF and an
+	// unterminated final event are discarded rather than committed.
 	p.resetEvent()
 }
 

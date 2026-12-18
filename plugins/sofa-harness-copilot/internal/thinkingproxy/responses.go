@@ -125,8 +125,8 @@ func repairResponsesRequest(body []byte, cache *sessionCache) ([]byte, bool) {
 		return body, false
 	}
 	items := parseResponsesItems(rawItems)
-	groups := buildResponsesGroups(items, cache)
 	model := strings.TrimSpace(rawStringField(obj, "model"))
+	groups := buildResponsesGroupsForModel(items, cache, model)
 	if !responsesRepairActive(obj, items, groups, cache, model) {
 		return body, false
 	}
@@ -155,7 +155,7 @@ func responsesRepairActive(obj map[string]json.RawMessage, items []responsesItem
 		}
 	}
 	for _, group := range groups {
-		if _, _, ok := groupSyntheticDrainFold(items, group, cache); ok {
+		if _, _, ok := groupSyntheticDrainFold(items, group, cache, model); ok {
 			return true
 		}
 	}
@@ -175,6 +175,10 @@ func responsesReasoningEffort(obj map[string]json.RawMessage) string {
 }
 
 func buildResponsesGroups(items []responsesItemInfo, cache *sessionCache) []responsesGroup {
+	return buildResponsesGroupsForModel(items, cache, "")
+}
+
+func buildResponsesGroupsForModel(items []responsesItemInfo, cache *sessionCache, model string) []responsesGroup {
 	var groups []responsesGroup
 	for i := 0; i < len(items); {
 		if isResponsesDelimiter(items[i]) {
@@ -186,7 +190,7 @@ func buildResponsesGroups(items []responsesItemInfo, cache *sessionCache) []resp
 			i++
 		}
 		end := i
-		split := splitResponsesDrainTail(items, start, end, cache)
+		split := splitResponsesDrainTail(items, start, end, cache, model)
 		if split > start {
 			groups = append(groups, responsesGroup{start: start, end: split})
 		}
@@ -201,10 +205,10 @@ func isResponsesDelimiter(info responsesItemInfo) bool {
 	return info.kind == rItemBoundary || info.kind == rItemCallOutput
 }
 
-func splitResponsesDrainTail(items []responsesItemInfo, start, end int, cache *sessionCache) int {
+func splitResponsesDrainTail(items []responsesItemInfo, start, end int, cache *sessionCache, model string) int {
 	tailStart := end
 	for k := end - 1; k > start; k-- {
-		if !isUncachedDrainCall(items[k], cache) {
+		if !isUncachedDrainCall(items[k], cache, model) {
 			break
 		}
 		tailStart = k
@@ -218,12 +222,12 @@ func splitResponsesDrainTail(items []responsesItemInfo, start, end int, cache *s
 	return tailStart
 }
 
-func isUncachedDrainCall(info responsesItemInfo, cache *sessionCache) bool {
+func isUncachedDrainCall(info responsesItemInfo, cache *sessionCache, model string) bool {
 	if info.kind != rItemFunctionCall || !isDrainReader(info.name) {
 		return false
 	}
 	if info.callID != "" && cache != nil {
-		if _, ok := cache.lookupTurn(protocolResponses, info.callID); ok {
+		if _, ok := cache.lookupTurnForModel(protocolResponses, model, info.callID); ok {
 			return false
 		}
 	}
@@ -278,7 +282,7 @@ func planResponsesGroup(items []responsesItemInfo, group responsesGroup, cache *
 	if groupHasReasoning(items, group) {
 		return responsesGroupPlan{}
 	}
-	cached := lookupCachedReasoningBlocks(items, group, cache)
+	cached := lookupCachedReasoningBlocks(items, group, cache, model)
 	if len(cached) > 0 {
 		filtered := filterBlocksBySeenIDs(cached, seenIDs)
 		if len(filtered) == 0 {
@@ -286,7 +290,7 @@ func planResponsesGroup(items []responsesItemInfo, group responsesGroup, cache *
 		}
 		return responsesGroupPlan{prepend: filtered}
 	}
-	if text, consumeEnd, ok := groupSyntheticDrainFold(items, group, cache); ok {
+	if text, consumeEnd, ok := groupSyntheticDrainFold(items, group, cache, model); ok {
 		return responsesGroupPlan{
 			fold:        true,
 			foldMessage: makeResponsesUserMessage(text),
@@ -296,7 +300,7 @@ func planResponsesGroup(items []responsesItemInfo, group responsesGroup, cache *
 	if groupIsSyntheticDrainShape(items, group) {
 		return responsesGroupPlan{}
 	}
-	if groupHasToolCall(items, group) && !groupHasAnyCacheEntry(items, group, cache) {
+	if groupHasToolCall(items, group) && !groupHasAnyCacheEntry(items, group, cache, model) {
 		if clone := findRule3Reasoning(items, group, cache, model); clone != nil {
 			return responsesGroupPlan{prepend: []json.RawMessage{clone}}
 		}
@@ -341,7 +345,7 @@ func groupFunctionCalls(items []responsesItemInfo, group responsesGroup) []respo
 	return calls
 }
 
-func groupHasAnyCacheEntry(items []responsesItemInfo, group responsesGroup, cache *sessionCache) bool {
+func groupHasAnyCacheEntry(items []responsesItemInfo, group responsesGroup, cache *sessionCache, model string) bool {
 	if cache == nil {
 		return false
 	}
@@ -349,14 +353,14 @@ func groupHasAnyCacheEntry(items []responsesItemInfo, group responsesGroup, cach
 		if call.callID == "" {
 			continue
 		}
-		if _, ok := cache.lookupTurn(protocolResponses, call.callID); ok {
+		if _, ok := cache.lookupTurnForModel(protocolResponses, model, call.callID); ok {
 			return true
 		}
 	}
 	return false
 }
 
-func lookupCachedReasoningBlocks(items []responsesItemInfo, group responsesGroup, cache *sessionCache) []json.RawMessage {
+func lookupCachedReasoningBlocks(items []responsesItemInfo, group responsesGroup, cache *sessionCache, model string) []json.RawMessage {
 	if cache == nil {
 		return nil
 	}
@@ -366,7 +370,7 @@ func lookupCachedReasoningBlocks(items []responsesItemInfo, group responsesGroup
 		if call.callID == "" {
 			continue
 		}
-		turn, ok := cache.lookupTurn(protocolResponses, call.callID)
+		turn, ok := cache.lookupTurnForModel(protocolResponses, model, call.callID)
 		if !ok || turn.Negative || len(turn.Blocks) == 0 {
 			continue
 		}
@@ -441,11 +445,12 @@ func groupIsSyntheticDrainShape(items []responsesItemInfo, group responsesGroup)
 	return calls > 0
 }
 
-func groupSyntheticDrainFold(items []responsesItemInfo, group responsesGroup, cache *sessionCache) (string, int, bool) {
+func groupSyntheticDrainFold(items []responsesItemInfo, group responsesGroup, cache *sessionCache, model string) (string, int, bool) {
 	if groupHasReasoning(items, group) || groupHasNonEmptyProse(items, group) {
 		return "", 0, false
 	}
 	var callIDs []string
+	seen := make(map[string]struct{})
 	for i := group.start; i < group.end; i++ {
 		item := items[i]
 		if item.kind == rItemAssistant {
@@ -454,8 +459,12 @@ func groupSyntheticDrainFold(items []responsesItemInfo, group responsesGroup, ca
 		if item.kind != rItemFunctionCall || !isDrainReader(item.name) || item.callID == "" {
 			return "", 0, false
 		}
+		if _, dup := seen[item.callID]; dup {
+			return "", 0, false
+		}
+		seen[item.callID] = struct{}{}
 		if cache != nil {
-			if _, ok := cache.lookupTurn(protocolResponses, item.callID); ok {
+			if _, ok := cache.lookupTurnForModel(protocolResponses, model, item.callID); ok {
 				return "", 0, false
 			}
 		}
@@ -478,6 +487,9 @@ func groupSyntheticDrainFold(items []responsesItemInfo, group responsesGroup, ca
 func matchDrainOutputs(items []responsesItemInfo, start int, callIDs []string) ([]json.RawMessage, int, bool) {
 	end := start
 	for end < len(items) && items[end].kind == rItemCallOutput {
+		if items[end].itemType != "function_call_output" {
+			return nil, 0, false
+		}
 		end++
 	}
 	if end-start != len(callIDs) {
