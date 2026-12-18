@@ -379,19 +379,7 @@ func (a *RunActor) launchWorkPromotionLocked(
 		return err
 	}
 	expectedOld := strings.TrimSpace(promo.PromotedSHA)
-	epoch := rec.CurrentEpoch
-	if epoch == 0 {
-		epoch = 1
-	}
-	if existing, exists := ledger.Lookup(repoURL, targetRef); exists {
-		if expectedOld == "" {
-			expectedOld = existing.BaseSHA
-		}
-		if epoch <= existing.Epoch {
-			epoch = existing.Epoch + 1
-		}
-	}
-	if err := ledger.Register(repoURL, targetRef, desired, gitx.KindWorkBranch, rec.CanonicalAddress, epoch); err != nil {
+	if err := registerWorkPromotionLedger(ledger, rec, repoURL, targetRef, desired); err != nil {
 		return fmt.Errorf("register work promotion %q: %w", targetRef, err)
 	}
 	st.Ledger = ledger.Snapshot()
@@ -413,6 +401,28 @@ func (a *RunActor) launchWorkPromotionLocked(
 		tokenRef: tokenRef, sshKeyRef: sshKeyRef,
 	})
 	return nil
+}
+
+// registerWorkPromotionLedger records the shared ref before its push. Workers own KindWorkBranch;
+// merge nodes keep the KindMergeBranch registration created by registerMergeBranchLocked so the
+// merge node's own idempotent ledger check remains consistent.
+func registerWorkPromotionLedger(ledger *gitx.Ledger, rec *nodeStateRecord, repoURL, targetRef, desired string) error {
+	epoch := rec.CurrentEpoch
+	if epoch == 0 {
+		epoch = 1
+	}
+	if existing, exists := ledger.Lookup(repoURL, targetRef); exists && epoch <= existing.Epoch {
+		epoch = existing.Epoch + 1
+	}
+	if rec.Kind == "merge" {
+		baseSHA := nonEmptyString(strings.TrimSpace(rec.BaseSHA), desired)
+		mergeEpoch := rec.MergeEpoch
+		if mergeEpoch == 0 {
+			mergeEpoch = 1
+		}
+		return ledger.Register(repoURL, targetRef, baseSHA, gitx.KindMergeBranch, rec.CanonicalAddress, mergeEpoch)
+	}
+	return ledger.Register(repoURL, targetRef, desired, gitx.KindWorkBranch, rec.CanonicalAddress, epoch)
 }
 
 // workPromotionReconcileAction is one synchronous ls-remote reconciliation.
