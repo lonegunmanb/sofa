@@ -30,3 +30,8 @@ Each story lists failing tests before implementation (TDD). Negative, idempotenc
 
 - [x] T501 Write/update `spec.md`, `plan.md` (`## Old-Path Parity Table`), `tasks.md`, and `/.sofa/artifacts/summary.md` (`## Production Wiring`, `## Rerun & Compat Tests`).
 - [x] T502 Run targeted tests, race tests, `golangci-lint`, and `nibboundary`; verify diff against Old-Path Parity Table and sibling file boundary.
+
+## Story 6: QC-001 remote reader response fencing rework
+
+- [x] T601 (red) Add `TestNibTaskEventReaderResponseIsFencedAndDeduplicated` and `TestNibTaskQueryRejectsMismatchedResponseTaskID` covering cross-task rejection, active attempt/lease fencing, duplicate event IDs, and stale/duplicate runtime usage.
+- [x] T602 Normalize remote-only task event history through task-ID validation, canonical generation/attempt/lease fencing, and deduplication before log and runtime projection.

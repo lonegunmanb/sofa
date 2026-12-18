@@ -41,6 +41,7 @@
 | `internal/server/ws_hub.go` live node logs | Legacy `daemon` log events only | Also project nib task events into the existing WSHub node-log broadcast event shape (no field renames) |
 | `internal/server/state_cache.go` `TaskStateCache` | TTL cache of task snapshots | Invalidate task on nib task events so stale `QUEUED_SLOT` is dropped immediately; preserve `(taskID,generation)` fence |
 | `internal/cli/server_cmd.go` embedded nib wiring | Wiring creates embedded nib server/client (if present) | Only touch if needed to connect nib event stream/hub bridge; keep all existing flags and defaults |
+| `internal/server/nib_task_events.go` `nibTaskQueryFromResponse` remote-only history | Raw `ListTaskEventsResp.Events` passed to `filterTaskEventsForNode`, `taskEventLogLines`, and `runtimeDigestFromTaskEvents` | Revalidate response/event `TaskID`, fence to the latest active generation/attempt/lease, and deduplicate event IDs via the canonical task-event buffer before both log and runtime projection |
 
 ## Verification
 

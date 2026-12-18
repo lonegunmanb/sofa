@@ -775,6 +775,91 @@ func TestNibLogsAndRuntimeMergeLiveLocalEventsWithRemoteHistoryOnce(t *testing.T
 		"events present in both remote history and the live cache must count once")
 }
 
+func TestNibTaskEventReaderResponseIsFencedAndDeduplicated(t *testing.T) {
+	at := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	client := newNibTaskTestClient()
+	client.setTask("task-a", &task.GetTaskResp{Found: true, Generation: 2, Status: model.TaskStatusRunning})
+	usagePayload := `{"kind":"assistant_usage","session_role":"worker","session_id":"sess-1","round":1,"usage":{"input_tokens":7,"output_tokens":2}}`
+	client.setEvents("task-a",
+		nibTaskEventFixture("valid-current", "task-a", 2, 2, "lease-2", "run-a", "worker.a", 1,
+			"harness.assistant_message", `{"kind":"assistant_message","text":"current"}`, at),
+		nibTaskEventFixture("cross-task", "task-b", 2, 2, "lease-2", "run-a", "worker.a", 1,
+			"harness.assistant_message", `{"kind":"assistant_message","text":"cross-task-secret"}`, at.Add(time.Second)),
+		nibTaskEventFixture("stale-attempt", "task-a", 2, 1, "lease-1", "run-a", "worker.a", 1,
+			"harness.assistant_message", `{"kind":"assistant_message","text":"stale"}`, at.Add(2*time.Second)),
+		nibTaskEventFixture("replay", "task-a", 2, 2, "lease-2", "run-a", "worker.a", 1,
+			"harness.assistant_message", `{"kind":"assistant_message","text":"replayed"}`, at.Add(3*time.Second)),
+		nibTaskEventFixture("replay", "task-a", 2, 2, "lease-2", "run-a", "worker.a", 1,
+			"harness.assistant_message", `{"kind":"assistant_message","text":"replayed"}`, at.Add(3*time.Second)),
+		nibTaskEventFixture("usage-replay", "task-a", 2, 2, "lease-2", "run-a", "worker.a", 1,
+			"harness.assistant_usage", usagePayload, at.Add(4*time.Second)),
+		nibTaskEventFixture("usage-replay", "task-a", 2, 2, "lease-2", "run-a", "worker.a", 1,
+			"harness.assistant_usage", usagePayload, at.Add(4*time.Second)),
+		nibTaskEventFixture("stale-usage", "task-a", 2, 1, "lease-1", "run-a", "worker.a", 1,
+			"harness.assistant_usage", `{"kind":"assistant_usage","session_role":"worker","session_id":"sess-old","usage":{"input_tokens":99}}`, at.Add(5*time.Second)),
+		nibTaskEventFixture("wrong-lease", "task-a", 2, 2, "lease-other", "run-a", "worker.a", 1,
+			"harness.assistant_message", `{"kind":"assistant_message","text":"wrong-lease"}`, at.Add(6*time.Second)),
+	)
+	backend := &nibTestStateBackend{
+		runStates: map[string]*run.GetRunStateResp{
+			"run-a": {
+				RunID: "run-a",
+				Nodes: []run.NodeRunSummary{{
+					Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: node.StatusRunning,
+					CurrentEpoch: 1, TaskID: "task-a", Generation: 2,
+				}},
+			},
+		},
+	}
+	srv := newNibTaskTestServer(t, client, backend, nil)
+	ctx := context.Background()
+	sum := &run.NodeRunSummary{
+		Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: node.StatusRunning,
+		CurrentEpoch: 1, TaskID: "task-a", Generation: 2,
+	}
+
+	page, found, err := srv.projectNibNodeLogs(ctx, "run-a", "worker.a", "worker.a", sum, 0, 0)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Len(t, page.Lines, 3, "only current task/attempt/lease events must remain")
+	replayCount := 0
+	for _, line := range page.Lines {
+		var event daemon.LogEvent
+		require.NoError(t, json.Unmarshal([]byte(line), &event))
+		assert.NotContains(t, line, "cross-task-secret")
+		assert.NotContains(t, line, "stale")
+		assert.NotContains(t, line, "wrong-lease")
+		if event.EventID == "replay" {
+			replayCount++
+		}
+	}
+	assert.Equal(t, 1, replayCount, "replayed event IDs must be projected once")
+
+	detail := &NodeDetailResponse{}
+	srv.applyNibTaskRuntime(ctx, "run-a", "worker.a", sum, detail)
+	require.NotNil(t, detail.WorkerSession)
+	require.NotNil(t, detail.WorkerSession.Runtime)
+	require.NotNil(t, detail.WorkerSession.Runtime.Usage)
+	assert.Equal(t, int64(7), detail.WorkerSession.Runtime.Usage.InputTokens,
+		"stale attempts and duplicate usage events must not be counted")
+}
+
+func TestNibTaskQueryRejectsMismatchedResponseTaskID(t *testing.T) {
+	at := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	resp := &task.ListTaskEventsResp{
+		TaskID:     "task-b",
+		Generation: 2,
+		Events: []task.TaskEvent{
+			nibTaskEventFixture("valid", "task-a", 2, 2, "lease-2", "run-a", "worker.a", 1,
+				"harness.assistant_message", `{"kind":"assistant_message","text":"must-not-project"}`, at),
+		},
+	}
+
+	query := nibTaskQueryFromResponse(resp, "task-a", 2, 0, false, 0, nil)
+	assert.False(t, query.Found, "a response for another task must not be treated as requested task history")
+	assert.Empty(t, query.Events)
+}
+
 var _ NibClient = (*nibTaskTestClient)(nil)
 var _ NibTaskEventReader = (*nibTaskTestClient)(nil)
 var _ NibTaskEventWatcher = (*nibTaskTestClient)(nil)

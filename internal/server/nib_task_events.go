@@ -396,55 +396,73 @@ func nibTaskQueryFromResponse(
 	latestGeneration uint64,
 	localEvents []task.TaskEvent,
 ) nibTaskEventQuery {
+	if returnedTaskID := strings.TrimSpace(resp.TaskID); returnedTaskID != "" && returnedTaskID != taskID {
+		return nibTaskEventQuery{}
+	}
 	if generation > 0 && resp.Generation > 0 && generation != resp.Generation {
 		return nibTaskEventQuery{Found: true, Generation: resp.Generation, Truncated: resp.Truncated}
 	}
-	events := resp.Events
+	var events []task.TaskEvent
 	truncated := resp.Truncated
 	if localUsable && len(localEvents) > 0 && (resp.Generation == 0 || latestGeneration == resp.Generation) {
 		var clipped bool
 		events, clipped = mergeTaskEventHistories(taskID, resp.Events, localEvents)
 		truncated = truncated || clipped
-	} else if len(events) > nibTaskEventMaxPerTask {
-		events = events[len(events)-nibTaskEventMaxPerTask:]
-		truncated = true
+	} else {
+		var clipped bool
+		events, clipped = fenceTaskEventHistory(taskID, resp.Events)
+		truncated = truncated || clipped
 	}
 	return windowTaskEvents(resp.Generation, events, generation, tailLines, truncated)
 }
 
 func mergeTaskEventHistories(taskID string, remote, local []task.TaskEvent) ([]task.TaskEvent, bool) {
 	all := make([]task.TaskEvent, 0, len(remote)+len(local))
-	seen := make(map[string]struct{}, len(remote)+len(local))
-	appendUnique := func(event task.TaskEvent) {
-		if event.TaskID != "" && event.TaskID != taskID {
-			return
-		}
-		key := taskEventDedupeKey(event)
-		if _, duplicate := seen[key]; duplicate {
-			return
-		}
-		seen[key] = struct{}{}
-		all = append(all, event)
-	}
-	for _, event := range remote {
-		appendUnique(event)
-	}
-	for _, event := range local {
-		appendUnique(event)
-	}
-	sort.SliceStable(all, func(i, j int) bool {
-		return sortableTaskEventTime(all[i]).Before(sortableTaskEventTime(all[j]))
-	})
-	clipped := len(all) > nibTaskEventMaxPerTask
-	buffer := task.NewTaskEventBuffer(1, nibTaskEventMaxPerTask)
-	for _, event := range all {
+	all = append(all, remote...)
+	all = append(all, local...)
+	return fenceTaskEventHistory(taskID, all)
+}
+
+func fenceTaskEventHistory(taskID string, events []task.TaskEvent) ([]task.TaskEvent, bool) {
+	taskID = strings.TrimSpace(taskID)
+	filtered := make([]task.TaskEvent, 0, len(events))
+	originalIDs := make(map[string]struct{}, len(events))
+	for _, event := range events {
+		event.TaskID = strings.TrimSpace(event.TaskID)
 		if event.TaskID == "" {
 			event.TaskID = taskID
 		}
+		if event.TaskID != taskID {
+			continue
+		}
+		if id := strings.TrimSpace(event.EventID); id != "" {
+			originalIDs[id] = struct{}{}
+		}
+		filtered = append(filtered, event)
+	}
+	sort.SliceStable(filtered, func(i, j int) bool {
+		return sortableTaskEventTime(filtered[i]).Before(sortableTaskEventTime(filtered[j]))
+	})
+	clipped := len(filtered) > nibTaskEventMaxPerTask
+	buffer := task.NewTaskEventBuffer(1, nibTaskEventMaxPerTask)
+	for _, event := range filtered {
 		_, _ = buffer.Append(event, time.Unix(0, 0).UTC())
 	}
 	_, fenced, _ := buffer.List(taskID, 0, 0)
-	return fenced, clipped
+	deduped := make([]task.TaskEvent, 0, len(fenced))
+	seen := make(map[string]struct{}, len(fenced))
+	for _, event := range fenced {
+		if _, preserved := originalIDs[event.EventID]; !preserved {
+			event.EventID = ""
+		}
+		key := taskEventDedupeKey(event)
+		if _, duplicate := seen[key]; duplicate {
+			continue
+		}
+		seen[key] = struct{}{}
+		deduped = append(deduped, event)
+	}
+	return deduped, clipped
 }
 
 func sortableTaskEventTime(event task.TaskEvent) time.Time {
