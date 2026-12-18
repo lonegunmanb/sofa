@@ -5,10 +5,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
@@ -327,4 +330,52 @@ func TestWorkerQCSessionConfigWiresGitWorkspaceProbeAndEffectiveWindowSettings(t
 			require.NotEmpty(t, snap.Digest)
 		})
 	}
+}
+
+func TestTruncateProbeTextSanitizesAndPreservesRuneBoundary(t *testing.T) {
+	t.Parallel()
+
+	t.Run("invalid byte is sanitized without truncation", func(t *testing.T) {
+		t.Parallel()
+		got := truncateProbeText("bad \xff", 100)
+		assert.Equal(t, "bad \uFFFD", got)
+		assert.True(t, utf8.ValidString(got))
+	})
+
+	t.Run("multi-byte rune cut at limit backs up to rune start", func(t *testing.T) {
+		t.Parallel()
+		got := truncateProbeText("你好世界", 4)
+		assert.Equal(t, "你", got)
+		assert.True(t, utf8.ValidString(got))
+	})
+
+	t.Run("early invalid byte expands before truncation", func(t *testing.T) {
+		t.Parallel()
+		got := truncateProbeText("\xffabc", 4)
+		assert.Equal(t, "\uFFFD"+"a", got)
+		assert.Len(t, got, 4)
+		assert.True(t, utf8.ValidString(got))
+	})
+}
+
+func TestCollectHandoffDiffSanitizesInvalidUTF8(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("Windows filesystems reject invalid UTF-8 file names")
+	}
+	dir := initProbeRepo(t)
+	requireGit(t, dir, "config", "core.quotepath", "false")
+	commitProbeFiles(t, dir, "base", map[string]string{"base.txt": "base\n"})
+	base := strings.TrimSpace(requireGit(t, dir, "rev-parse", "HEAD"))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "dirty\xff.txt"), []byte("changed\n"), 0o644))
+	requireGit(t, dir, "add", "--all")
+	requireGit(t, dir, "commit", "-q", "-m", "dirty")
+
+	cfg := GitWorkspaceProbeConfig{WorkDir: dir, BaseSHA: base}
+	diff := collectHandoffDiff(context.Background(), cfg)
+	commits := collectHandoffCommits(context.Background(), cfg)
+
+	assert.True(t, utf8.ValidString(diff))
+	assert.Contains(t, diff, "dirty\uFFFD.txt")
+	assert.True(t, utf8.ValidString(commits))
+	assert.Contains(t, commits, "dirty\uFFFD.txt")
 }

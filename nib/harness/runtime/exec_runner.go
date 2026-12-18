@@ -416,5 +416,5 @@ func ExecClientConfig(spec ExecRunnerSpec, opts OpenerOptions) *plugin.ClientCon
 
 // NewExecContainerOpener starts a harness plugin inside an already running container.
 func NewExecContainerOpener(spec ExecRunnerSpec, opts OpenerOptions) (*GRPCClientOpener, error) {
-	return NewOpenerFromClientConfig(ExecClientConfig(spec, opts))
+	return newOpenerFromClientConfig(ExecClientConfig(spec, opts), false)
 }

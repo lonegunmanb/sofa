@@ -15,6 +15,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
+	"github.com/lonegunmanb/sofa/pkg/grpcutf8"
 	nibexecutorv1 "github.com/lonegunmanb/sofa/pkg/nibexecutor/v1"
 )
 
@@ -42,7 +44,16 @@ func startRuntimeServer(ctx context.Context, task executor.AssignedTask, rt exec
 		return nil, err
 	}
 	stopCh := make(chan struct{})
-	server := grpc.NewServer()
+	server := grpc.NewServer(
+		grpc.ChainUnaryInterceptor(
+			grpcutf8.UnaryServerInterceptor(),
+			grpccontrol.UnaryServerInterceptor(),
+		),
+		grpc.ChainStreamInterceptor(
+			grpcutf8.StreamServerInterceptor(),
+			grpccontrol.StreamServerInterceptor(),
+		),
+	)
 	nibexecutorv1.RegisterRuntimeServiceServer(server, &runtimeHandler{
 		task:   task,
 		rt:     rt,
@@ -310,7 +321,10 @@ func (h *runtimeHandler) AnswerDecision(ctx context.Context, req *nibexecutorv1.
 	if h.rt == nil || h.rt.Decisions() == nil {
 		return nil, unavailable("decision client")
 	}
-	decision := executor.Decision{ID: req.GetId(), Prompt: req.GetPrompt()}
+	decision := executor.Decision{
+		ID:     req.GetId(),
+		Prompt: strings.ToValidUTF8(req.GetPrompt(), "\uFFFD"),
+	}
 	if len(req.GetAnswerJson()) > 0 {
 		decision.Answer = append(json.RawMessage(nil), req.GetAnswerJson()...)
 	}
@@ -336,7 +350,7 @@ func (h *runtimeHandler) DrainDecisions(ctx context.Context, _ *nibexecutorv1.Dr
 	for _, decision := range decisions {
 		out = append(out, &nibexecutorv1.Decision{
 			Id:         decision.ID,
-			Prompt:     decision.Prompt,
+			Prompt:     strings.ToValidUTF8(decision.Prompt, "\uFFFD"),
 			AnswerJson: append([]byte(nil), decision.Answer...),
 			Target:     decision.Target,
 		})
@@ -352,7 +366,7 @@ func (h *runtimeHandler) RegisterSession(ctx context.Context, req *nibexecutorv1
 	if !ok {
 		return &nibexecutorv1.RegisterSessionResponse{
 			Accepted: false,
-			Reason:   "runtime session manager does not accept registrations",
+			Reason:   strings.ToValidUTF8("runtime session manager does not accept registrations", "\uFFFD"),
 		}, nil
 	}
 	session := req.GetSession()
@@ -413,7 +427,10 @@ func (h *runtimeHandler) WatchPause(_ *nibexecutorv1.WatchPauseRequest, stream n
 	}
 	select {
 	case <-pause:
-		return stream.Send(&nibexecutorv1.PauseEvent{Paused: true, Reason: "cooperative pause requested"})
+		return stream.Send(&nibexecutorv1.PauseEvent{
+			Paused: true,
+			Reason: strings.ToValidUTF8("cooperative pause requested", "\uFFFD"),
+		})
 	case <-stream.Context().Done():
 		return nil
 	case <-h.stopCh:

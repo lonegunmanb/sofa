@@ -22,6 +22,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
+	"github.com/lonegunmanb/sofa/pkg/grpcutf8"
 	nibexecutorv1 "github.com/lonegunmanb/sofa/pkg/nibexecutor/v1"
 )
 
@@ -162,6 +164,14 @@ func dialPlugin(network, address string) (*grpc.ClientConn, error) {
 		"passthrough:///nib-executor",
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithContextDialer(dialer),
+		grpc.WithChainUnaryInterceptor(
+			grpccontrol.UnaryClientInterceptor(),
+			grpcutf8.UnaryClientInterceptor(),
+		),
+		grpc.WithChainStreamInterceptor(
+			grpccontrol.StreamClientInterceptor(),
+			grpcutf8.StreamClientInterceptor(),
+		),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("process executor: create grpc client: %w", err)
@@ -541,7 +551,7 @@ func (p *pluginInstance) cancelTask(task executor.AssignedTask, reason string) {
 	_, _ = p.client.Cancel(ctx, &nibexecutorv1.CancelRequest{
 		TaskId:  task.TaskID,
 		LeaseId: task.LeaseID,
-		Reason:  reason,
+		Reason:  strings.ToValidUTF8(reason, "\uFFFD"),
 	})
 }
 
@@ -577,7 +587,7 @@ func (p *pluginInstance) pauseTask(ctx context.Context, task executor.AssignedTa
 	resp, err := p.client.Pause(callCtx, &nibexecutorv1.PauseRequest{
 		TaskId:  task.TaskID,
 		LeaseId: task.LeaseID,
-		Reason:  "cooperative pause requested",
+		Reason:  strings.ToValidUTF8("cooperative pause requested", "\uFFFD"),
 	})
 	return err == nil && resp.GetAccepted()
 }

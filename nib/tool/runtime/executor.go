@@ -522,7 +522,7 @@ func buildInvocationResult(binding ToolBinding, validatedInput json.RawMessage, 
 		}
 		llmText = string(envelope)
 	} else {
-		llmText = string(output.json)
+		llmText = strings.ToValidUTF8(string(output.json), "\uFFFD")
 	}
 
 	return InvocationResult{

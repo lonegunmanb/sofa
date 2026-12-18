@@ -3344,7 +3344,8 @@ func defaultActionContainerExec(ctx context.Context, runtimeBin string, args []s
 	cmd.Stderr = stderrBuf
 
 	runErr := cmd.Run()
-	stdout, stderr := stdoutBuf.String(), stderrBuf.String()
+	stdout := sandboxruntime.SanitizeProcessOutput(stdoutBuf.String())
+	stderr := sandboxruntime.SanitizeProcessOutput(stderrBuf.String())
 	if runErr == nil {
 		return stdout, stderr, 0, nil
 	}

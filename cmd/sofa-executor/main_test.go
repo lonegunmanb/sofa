@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -21,6 +24,8 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/model"
 	sofaexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/lonegunmanb/sofa/nib/worker/executor/grpccontrol"
+	"github.com/lonegunmanb/sofa/pkg/grpcutf8"
 	nibexecutorv1 "github.com/lonegunmanb/sofa/pkg/nibexecutor/v1"
 )
 
@@ -139,9 +144,11 @@ func TestExecutorServerCancelAndPauseTrackActiveExecutions(t *testing.T) {
 	missing, err := pauseServer.Cancel(context.Background(), &nibexecutorv1.CancelRequest{TaskId: "missing"})
 	require.NoError(t, err)
 	assert.False(t, missing.GetAccepted())
+	assert.True(t, utf8.ValidString(missing.GetReason()))
 	missingPause, err := pauseServer.Pause(context.Background(), &nibexecutorv1.PauseRequest{TaskId: "missing"})
 	require.NoError(t, err)
 	assert.False(t, missingPause.GetAccepted())
+	assert.True(t, utf8.ValidString(missingPause.GetReason()))
 }
 
 func TestExecutorServerActiveLookupRequiresIdentity(t *testing.T) {
@@ -254,6 +261,270 @@ func TestGRPCRuntimePauseRequestedReconnectsWatchPause(t *testing.T) {
 	assert.GreaterOrEqual(t, calls.Load(), int32(2))
 }
 
+type recordingControlRuntimeServer struct {
+	nibexecutorv1.UnimplementedRuntimeServiceServer
+
+	mu         sync.Mutex
+	saves      []*nibexecutorv1.SaveCheckpointRequest
+	gets       []*nibexecutorv1.GetArtifactRequest
+	puts       []*nibexecutorv1.PutArtifactRequest
+	answers    []*nibexecutorv1.AnswerDecisionRequest
+	registers  []*nibexecutorv1.RegisterSessionRequest
+	decisions  []*nibexecutorv1.Decision
+	registered *nibexecutorv1.RegisterSessionResponse
+}
+
+func (s *recordingControlRuntimeServer) Describe(context.Context, *nibexecutorv1.DescribeRuntimeRequest) (*nibexecutorv1.DescribeRuntimeResponse, error) {
+	return &nibexecutorv1.DescribeRuntimeResponse{
+		TaskId:       "task-1",
+		LeaseId:      "lease-1",
+		Capabilities: &nibexecutorv1.RuntimeCapabilities{},
+	}, nil
+}
+
+func (s *recordingControlRuntimeServer) SaveCheckpoint(_ context.Context, req *nibexecutorv1.SaveCheckpointRequest) (*nibexecutorv1.SaveCheckpointResponse, error) {
+	s.mu.Lock()
+	s.saves = append(s.saves, req)
+	s.mu.Unlock()
+	return &nibexecutorv1.SaveCheckpointResponse{Seq: req.GetSeq()}, nil
+}
+
+func (s *recordingControlRuntimeServer) GetArtifact(req *nibexecutorv1.GetArtifactRequest, stream grpc.ServerStreamingServer[nibexecutorv1.GetArtifactResponse]) error {
+	s.mu.Lock()
+	s.gets = append(s.gets, req)
+	s.mu.Unlock()
+	return stream.Send(&nibexecutorv1.GetArtifactResponse{
+		Kind: &nibexecutorv1.GetArtifactResponse_Meta{Meta: &nibexecutorv1.ArtifactMeta{
+			Key:    req.GetKey(),
+			Sha256: req.GetExpectedSha256(),
+		}},
+	})
+}
+
+func (s *recordingControlRuntimeServer) PutArtifact(stream grpc.ClientStreamingServer[nibexecutorv1.PutArtifactRequest, nibexecutorv1.PutArtifactResponse]) error {
+	var key string
+	for {
+		req, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return stream.SendAndClose(&nibexecutorv1.PutArtifactResponse{Key: key})
+		}
+		if err != nil {
+			return err
+		}
+		key = req.GetKey()
+		s.mu.Lock()
+		s.puts = append(s.puts, req)
+		s.mu.Unlock()
+	}
+}
+
+func (s *recordingControlRuntimeServer) AnswerDecision(_ context.Context, req *nibexecutorv1.AnswerDecisionRequest) (*nibexecutorv1.AnswerDecisionResponse, error) {
+	s.mu.Lock()
+	s.answers = append(s.answers, req)
+	s.mu.Unlock()
+	return &nibexecutorv1.AnswerDecisionResponse{}, nil
+}
+
+func (s *recordingControlRuntimeServer) DrainDecisions(context.Context, *nibexecutorv1.DrainDecisionsRequest) (*nibexecutorv1.DrainDecisionsResponse, error) {
+	s.mu.Lock()
+	decisions := append([]*nibexecutorv1.Decision(nil), s.decisions...)
+	s.mu.Unlock()
+	return &nibexecutorv1.DrainDecisionsResponse{Decisions: decisions}, nil
+}
+
+func (s *recordingControlRuntimeServer) RegisterSession(_ context.Context, req *nibexecutorv1.RegisterSessionRequest) (*nibexecutorv1.RegisterSessionResponse, error) {
+	s.mu.Lock()
+	s.registers = append(s.registers, req)
+	reply := s.registered
+	s.mu.Unlock()
+	if reply != nil {
+		return reply, nil
+	}
+	return &nibexecutorv1.RegisterSessionResponse{Accepted: true}, nil
+}
+
+func startExecutorControlRuntimeServer(t *testing.T, srv nibexecutorv1.RuntimeServiceServer) string {
+	t.Helper()
+	listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "runtime.sock"))
+	require.NoError(t, err)
+	server := grpc.NewServer(
+		grpc.MaxConcurrentStreams(1),
+		grpc.ChainUnaryInterceptor(
+			grpcutf8.UnaryServerInterceptor(),
+			grpccontrol.UnaryServerInterceptor(),
+		),
+		grpc.ChainStreamInterceptor(
+			grpcutf8.StreamServerInterceptor(),
+			grpccontrol.StreamServerInterceptor(),
+		),
+	)
+	nibexecutorv1.RegisterRuntimeServiceServer(server, srv)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		_ = listener.Close()
+	})
+	return listener.Addr().String()
+}
+
+func TestDialExecutorRuntimeRejectsMalformedControlBeforeSanitization(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	srv := &recordingControlRuntimeServer{
+		decisions:  []*nibexecutorv1.Decision{{Id: "decision-1", Prompt: "drain \xff", Target: "qc"}},
+		registered: &nibexecutorv1.RegisterSessionResponse{Accepted: false, Reason: "rejected \xff"},
+	}
+	path := startExecutorControlRuntimeServer(t, srv)
+	rt, err := dialExecutorRuntime(ctx, sofaexecutor.AssignedTask{TaskID: "task-1", LeaseID: "lease-1"}, "unix://"+path)
+	require.NoError(t, err)
+	defer func() { _ = rt.Close() }()
+
+	_, err = rt.client.SaveCheckpoint(ctx, &nibexecutorv1.SaveCheckpointRequest{Seq: 1, OutcomeDigest: "digest\xff", BlobKey: "blob\xfe"})
+	require.Error(t, err)
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
+	_, err = rt.client.GetArtifact(ctx, &nibexecutorv1.GetArtifactRequest{Key: "file\xff", ExpectedSha256: "abc\xfe"})
+	require.Error(t, err)
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
+	put, err := rt.client.PutArtifact(ctx)
+	require.NoError(t, err)
+	err = put.Send(&nibexecutorv1.PutArtifactRequest{Key: "file\xff", ExpectedSha256: "abc\xfe"})
+	require.Error(t, err)
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.NoError(t, ctx.Err(), "rejection must not cancel the caller context")
+	describeCtx, describeCancel := context.WithTimeout(ctx, time.Second)
+	defer describeCancel()
+	described, err := rt.client.Describe(describeCtx, &nibexecutorv1.DescribeRuntimeRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, "task-1", described.GetTaskId())
+	_, err = rt.client.AnswerDecision(ctx, &nibexecutorv1.AnswerDecisionRequest{Id: "answer\xff", Prompt: "ok"})
+	require.Error(t, err)
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
+
+	srv.mu.Lock()
+	assert.Empty(t, srv.saves)
+	assert.Empty(t, srv.gets)
+	assert.Empty(t, srv.puts)
+	assert.Empty(t, srv.answers)
+	srv.mu.Unlock()
+
+	_, err = rt.client.AnswerDecision(ctx, &nibexecutorv1.AnswerDecisionRequest{Id: "answer-1", Prompt: "question \xff"})
+	require.NoError(t, err)
+	drained, err := rt.client.DrainDecisions(ctx, &nibexecutorv1.DrainDecisionsRequest{})
+	require.NoError(t, err)
+	require.Len(t, drained.GetDecisions(), 1)
+	assert.True(t, utf8.ValidString(drained.GetDecisions()[0].GetPrompt()))
+	assert.Equal(t, "drain \uFFFD", drained.GetDecisions()[0].GetPrompt())
+	registered, err := rt.client.RegisterSession(ctx, &nibexecutorv1.RegisterSessionRequest{
+		Session: &nibexecutorv1.SessionRecord{Role: "work", SessionId: "session-1"},
+	})
+	require.NoError(t, err)
+	assert.True(t, utf8.ValidString(registered.GetReason()))
+	assert.Equal(t, "rejected \uFFFD", registered.GetReason())
+
+	srv.mu.Lock()
+	require.Len(t, srv.answers, 1)
+	assert.True(t, utf8.ValidString(srv.answers[0].GetPrompt()))
+	assert.Equal(t, "question \uFFFD", srv.answers[0].GetPrompt())
+	srv.mu.Unlock()
+}
+
+func TestExecutorGRPCServerRejectsControlAndSanitizesStreamEvents(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	specJSON, err := json.Marshal(model.TaskSpec{TaskID: "task-1", Executor: "sofa.worker.v1"})
+	require.NoError(t, err)
+
+	var handlerCalls atomic.Int32
+	var invalidControl atomic.Bool
+	handler := func(_ context.Context, _ *executionRequest, stream nibexecutorv1.ExecutorPlugin_ExecuteServer) error {
+		handlerCalls.Add(1)
+		if invalidControl.Load() {
+			return stream.Send(&nibexecutorv1.ExecuteEvent{
+				Kind: &nibexecutorv1.ExecuteEvent_Heartbeat{Heartbeat: &nibexecutorv1.Heartbeat{TaskId: "task\xff"}},
+			})
+		}
+		for _, event := range []*nibexecutorv1.ExecuteEvent{
+			{Kind: &nibexecutorv1.ExecuteEvent_Heartbeat{Heartbeat: &nibexecutorv1.Heartbeat{TaskId: "task-1", Message: "beat \xff"}}},
+			{Kind: &nibexecutorv1.ExecuteEvent_Progress{Progress: &nibexecutorv1.Progress{TaskId: "task-1", Message: "progress \xff"}}},
+			{Kind: &nibexecutorv1.ExecuteEvent_Outcome{Outcome: &nibexecutorv1.Outcome{Status: "succeeded", OutcomeDigest: "digest-1"}}},
+		} {
+			if err := stream.Send(event); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	listener := bufconn.Listen(1 << 20)
+	server := newExecutorGRPCServer(map[string]executionHandler{"sofa.worker.v1": handler})
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	conn, err := grpc.NewClient(
+		"passthrough:///bufconn",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithChainUnaryInterceptor(
+			grpccontrol.UnaryClientInterceptor(),
+			grpcutf8.UnaryClientInterceptor(),
+		),
+		grpc.WithChainStreamInterceptor(
+			grpccontrol.StreamClientInterceptor(),
+			grpcutf8.StreamClientInterceptor(),
+		),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	client := nibexecutorv1.NewExecutorPluginClient(conn)
+
+	_, err = client.Cancel(ctx, &nibexecutorv1.CancelRequest{TaskId: "task\xff", LeaseId: "lease-1"})
+	require.Error(t, err)
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
+	_, err = client.Pause(ctx, &nibexecutorv1.PauseRequest{TaskId: "task-1", LeaseId: "lease\xfe"})
+	require.Error(t, err)
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
+
+	_, err = client.Execute(ctx, &nibexecutorv1.ExecuteRequest{
+		Task: &nibexecutorv1.AssignedTask{TaskId: "task\xff", LeaseId: "lease-1", SpecJson: specJSON},
+	})
+	require.Error(t, err)
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
+	assert.Zero(t, handlerCalls.Load(), "malformed execute ids must never reach a handler")
+
+	validRequest := &nibexecutorv1.ExecuteRequest{
+		Task: &nibexecutorv1.AssignedTask{TaskId: "task-1", LeaseId: "lease-1", SpecJson: specJSON},
+	}
+	stream, err := client.Execute(ctx, validRequest)
+	require.NoError(t, err)
+	var heartbeatMessage, progressMessage string
+	for {
+		event, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		require.NoError(t, recvErr)
+		if event.GetHeartbeat() != nil {
+			heartbeatMessage = event.GetHeartbeat().GetMessage()
+		}
+		if event.GetProgress() != nil {
+			progressMessage = event.GetProgress().GetMessage()
+		}
+	}
+	assert.True(t, utf8.ValidString(heartbeatMessage))
+	assert.Equal(t, "beat \uFFFD", heartbeatMessage)
+	assert.True(t, utf8.ValidString(progressMessage))
+	assert.Equal(t, "progress \uFFFD", progressMessage)
+	assert.Equal(t, int32(1), handlerCalls.Load())
+
+	invalidControl.Store(true)
+	stream, err = client.Execute(ctx, validRequest)
+	require.NoError(t, err)
+	_, err = stream.Recv()
+	require.Error(t, err)
+	assert.Equal(t, codes.InvalidArgument, status.Code(err), "server control response must be rejected instead of sanitized")
+}
+
 func TestExecutorHandlerBridgesPauseRPCToExecutingRuntime(t *testing.T) {
 	path, stop := startPauseRuntimeServer(t, "task-pause", "lease-pause", true,
 		func(stream nibexecutorv1.RuntimeService_WatchPauseServer) error {
@@ -327,6 +598,7 @@ func TestListenEndpointValidation(t *testing.T) {
 type fakeRuntimeDecisionServer struct {
 	nibexecutorv1.UnimplementedRuntimeServiceServer
 	decisions         []*nibexecutorv1.Decision
+	answered          []*nibexecutorv1.AnswerDecisionRequest
 	registered        []*nibexecutorv1.SessionRecord
 	hostHelperEnv     []string
 	hostHelperErr     error
@@ -343,6 +615,11 @@ func (s *fakeRuntimeDecisionServer) PrepareHostHelper(_ context.Context, req *ni
 
 func (s *fakeRuntimeDecisionServer) DrainDecisions(context.Context, *nibexecutorv1.DrainDecisionsRequest) (*nibexecutorv1.DrainDecisionsResponse, error) {
 	return &nibexecutorv1.DrainDecisionsResponse{Decisions: s.decisions}, nil
+}
+
+func (s *fakeRuntimeDecisionServer) AnswerDecision(_ context.Context, req *nibexecutorv1.AnswerDecisionRequest) (*nibexecutorv1.AnswerDecisionResponse, error) {
+	s.answered = append(s.answered, req)
+	return &nibexecutorv1.AnswerDecisionResponse{}, nil
 }
 
 func (s *fakeRuntimeDecisionServer) RegisterSession(_ context.Context, req *nibexecutorv1.RegisterSessionRequest) (*nibexecutorv1.RegisterSessionResponse, error) {
@@ -389,6 +666,46 @@ func TestGRPCDecisionClientDrainDecisions(t *testing.T) {
 	require.Len(t, fakeServer.registered, 1)
 	assert.Equal(t, "grpc-work-session", fakeServer.registered[0].GetSessionId())
 	assert.Equal(t, "work", fakeServer.registered[0].GetRole())
+}
+
+func TestGRPCDecisionClientSanitizesFreeFormPrompts(t *testing.T) {
+	ctx := context.Background()
+	listener := bufconn.Listen(1024 * 1024)
+	server := grpc.NewServer(
+		grpc.ChainUnaryInterceptor(grpcutf8.UnaryServerInterceptor()),
+		grpc.ChainStreamInterceptor(grpcutf8.StreamServerInterceptor()),
+	)
+	fakeServer := &fakeRuntimeDecisionServer{decisions: []*nibexecutorv1.Decision{{
+		Id:     "decision-1",
+		Prompt: "drain \xff",
+		Target: "qc",
+	}}}
+	nibexecutorv1.RegisterRuntimeServiceServer(server, fakeServer)
+	go func() { _ = server.Serve(listener) }()
+	defer server.Stop()
+
+	conn, err := grpc.NewClient(
+		"passthrough:///bufnet",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return listener.Dial() }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+
+	client := grpcDecisionClient{client: nibexecutorv1.NewRuntimeServiceClient(conn)}
+	err = client.Answer(ctx, sofaexecutor.Decision{ID: "answer-1", Prompt: "answer \xfe"})
+	require.NoError(t, err)
+	require.Len(t, fakeServer.answered, 1)
+	assert.Equal(t, "answer-1", fakeServer.answered[0].GetId())
+	assert.True(t, utf8.ValidString(fakeServer.answered[0].GetPrompt()))
+	assert.Equal(t, "answer \uFFFD", fakeServer.answered[0].GetPrompt())
+
+	decisions, err := client.DrainDecisions(ctx)
+	require.NoError(t, err)
+	require.Len(t, decisions, 1)
+	assert.Equal(t, "decision-1", decisions[0].ID)
+	assert.True(t, utf8.ValidString(decisions[0].Prompt))
+	assert.Equal(t, "drain \uFFFD", decisions[0].Prompt)
 }
 
 var _ sofaexecutor.HostHelperRuntime = (*grpcRuntime)(nil)

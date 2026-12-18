@@ -747,9 +747,14 @@ func runWorkspaceGitDiff(ctx context.Context, workspaceDir, baseSHA, headSHA str
 		return "", false, fmt.Errorf("git diff: %s", msg)
 	}
 	if len(raw) > limit {
-		return string(raw[:limit+1]), true, nil
+		clean := strings.ToValidUTF8(string(raw[:limit+1]), "\uFFFD")
+		if len(clean) <= limit {
+			missing := limit + 1 - len(clean)
+			clean += strings.Repeat("\uFFFD", (missing+2)/3)
+		}
+		return clean, true, nil
 	}
-	return string(raw), false, nil
+	return strings.ToValidUTF8(string(raw), "\uFFFD"), false, nil
 }
 
 // captureWorkspaceDiff validates the SHA pair, resolves HEAD when needed and returns at most
