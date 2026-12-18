@@ -59,7 +59,7 @@ func (s *proxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := s.buildTargetURL(path, rawPath, r.URL.RawQuery)
-	plan, err := s.prepareRequest(r, path)
+	plan, err := s.prepareRequest(r, rawPath)
 	if err != nil {
 		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
@@ -168,12 +168,12 @@ func mergeQuery(base, request string) string {
 	}
 }
 
-func (s *proxyServer) prepareRequest(r *http.Request, path string) (requestPlan, error) {
-	protocol := s.protocolForPath(path)
+func (s *proxyServer) prepareRequest(r *http.Request, rawPath string) (requestPlan, error) {
+	protocol := s.protocolForPath(rawPath)
 	isPost := r.Method == http.MethodPost
 	plan := requestPlan{
 		protocol: protocol,
-		capture:  isPost && protocol != "" && !isCountTokensPath(path),
+		capture:  isPost && protocol != "" && !isCountTokensPath(rawPath),
 	}
 	if !isPost || protocol == "" {
 		if r.Body != nil && r.Body != http.NoBody {
@@ -245,23 +245,54 @@ func extractRequestModel(body []byte) string {
 	return rawStringField(obj, "model")
 }
 
-func (s *proxyServer) protocolForPath(path string) string {
+func (s *proxyServer) protocolForPath(rawPath string) string {
+	segments, ok := decodedRouteSegments(rawPath)
+	if !ok {
+		return ""
+	}
 	switch {
-	case isAnthropicPath(path):
+	case isAnthropicRoute(segments):
 		return protocolAnthropic
-	case strings.HasSuffix(path, "/responses"):
+	case endsWithRouteSegment(segments, "responses"):
 		return protocolResponses
 	default:
 		return ""
 	}
 }
 
-func isAnthropicPath(path string) bool {
-	return path == "/messages" || strings.HasSuffix(path, "/messages") || isCountTokensPath(path)
+func decodedRouteSegments(rawPath string) ([]string, bool) {
+	if !strings.HasPrefix(rawPath, "/") {
+		return nil, false
+	}
+	rawSegments := strings.Split(rawPath[1:], "/")
+	segments := make([]string, len(rawSegments))
+	for i, raw := range rawSegments {
+		decoded, err := url.PathUnescape(raw)
+		if err != nil {
+			return nil, false
+		}
+		segments[i] = decoded
+	}
+	return segments, true
 }
 
-func isCountTokensPath(path string) bool {
-	return strings.HasSuffix(path, "/messages/count_tokens")
+func isAnthropicRoute(segments []string) bool {
+	return endsWithRouteSegment(segments, "messages") || isCountTokensSegments(segments)
+}
+
+func endsWithRouteSegment(segments []string, want string) bool {
+	return len(segments) > 0 && segments[len(segments)-1] == want
+}
+
+func isCountTokensSegments(segments []string) bool {
+	return len(segments) >= 2 &&
+		segments[len(segments)-2] == "messages" &&
+		segments[len(segments)-1] == "count_tokens"
+}
+
+func isCountTokensPath(rawPath string) bool {
+	segments, ok := decodedRouteSegments(rawPath)
+	return ok && isCountTokensSegments(segments)
 }
 
 func newUpstreamRequest(in *http.Request, target *url.URL, plan requestPlan) (*http.Request, error) {
@@ -390,11 +421,11 @@ func copyFlushFeed(w http.ResponseWriter, flusher http.Flusher, body io.Reader, 
 	for {
 		n, readErr := body.Read(buf)
 		if n > 0 {
-			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
-				return writeErr
-			}
 			if onChunk != nil {
 				onChunk(buf[:n])
+			}
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				return writeErr
 			}
 			if flusher != nil {
 				flusher.Flush()

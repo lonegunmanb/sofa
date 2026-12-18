@@ -60,7 +60,7 @@ func newSessionCache(rootDir, sessionID string) *sessionCache {
 	trimmedDir := strings.TrimSpace(rootDir)
 	trimmedID := strings.TrimSpace(sessionID)
 	if trimmedDir != "" && trimmedID != "" {
-		cache.rootDir = trimmedDir
+		cache.rootDir = strings.Clone(trimmedDir)
 		cache.fileName = cacheFileName(trimmedID)
 	}
 	cache.load()
@@ -81,9 +81,11 @@ func (c *sessionCache) rememberTurn(protocol, model string, callIDs []string, bl
 	if negative {
 		cloned = nil
 	}
+	protocol = strings.TrimSpace(protocol)
+	model = strings.TrimSpace(model)
 	turn := &cacheTurn{
-		Protocol: protocol,
-		Model:    strings.TrimSpace(model),
+		Protocol: strings.Clone(protocol),
+		Model:    strings.Clone(model),
 		CallIDs:  ids,
 		Blocks:   cloned,
 		Negative: negative,
@@ -132,7 +134,7 @@ func normalizeCallIDs(callIDs []string) []string {
 	seen := make(map[string]struct{}, len(callIDs))
 	out := make([]string, 0, len(callIDs))
 	for _, raw := range callIDs {
-		id := strings.TrimSpace(raw)
+		id := strings.Clone(strings.TrimSpace(raw))
 		if id == "" {
 			continue
 		}
@@ -165,6 +167,7 @@ func (c *sessionCache) setModelObserved(protocol, model string) {
 }
 
 func (c *sessionCache) setModelObservedLocked(protocol, model string) {
+	protocol = strings.TrimSpace(protocol)
 	model = strings.TrimSpace(model)
 	for _, state := range c.models {
 		if state.Protocol == protocol && state.Model == model {
@@ -174,8 +177,8 @@ func (c *sessionCache) setModelObservedLocked(protocol, model string) {
 	}
 	c.seq++
 	c.models = append(c.models, &modelCacheState{
-		Protocol:         protocol,
-		Model:            model,
+		Protocol:         strings.Clone(protocol),
+		Model:            strings.Clone(model),
 		ObservedThinking: true,
 		seq:              c.seq,
 	})
@@ -198,6 +201,8 @@ func (c *sessionCache) rememberModelReasoning(protocol, model string, items []js
 }
 
 func (c *sessionCache) findOrCreateModelLocked(protocol, model string) *modelCacheState {
+	protocol = strings.TrimSpace(protocol)
+	model = strings.TrimSpace(model)
 	for _, state := range c.models {
 		if state.Protocol == protocol && state.Model == model {
 			return state
@@ -205,8 +210,8 @@ func (c *sessionCache) findOrCreateModelLocked(protocol, model string) *modelCac
 	}
 	c.seq++
 	state := &modelCacheState{
-		Protocol: protocol,
-		Model:    model,
+		Protocol: strings.Clone(protocol),
+		Model:    strings.Clone(model),
 		seq:      c.seq,
 	}
 	c.models = append(c.models, state)
@@ -253,7 +258,7 @@ func (c *sessionCache) lookupTurnForModel(protocol, model, callID string) (*cach
 	defer c.mu.RUnlock()
 	for i := len(c.turns) - 1; i >= 0; i-- {
 		turn := c.turns[i]
-		if turn.Protocol != protocol || (model != "" && turn.Model != model) || !containsString(turn.CallIDs, callID) {
+		if turn.Protocol != protocol || turn.Model != model || !containsString(turn.CallIDs, callID) {
 			continue
 		}
 		return cloneTurn(turn), true

@@ -3,6 +3,7 @@ package thinkingproxy
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -483,5 +485,417 @@ func assertTerminalFlushCommits(t *testing.T, cache *sessionCache, capture respo
 		require.True(t, ok, "terminal flush must happen after cache commit")
 	case <-time.After(2 * time.Second):
 		t.Fatal("terminal flush did not observe committed cache")
+	}
+}
+
+func TestMissingModelDoesNotBorrowReasoning(t *testing.T) {
+	t.Run("responses exact model boundary", func(t *testing.T) {
+		cache := newSessionCache("", "")
+		newResponsesCapture(cache, "sub").onJSON([]byte(`{"model":"resolved","status":"completed","output":[{"type":"function_call","call_id":"same"}]}`))
+		newResponsesCapture(cache, "main").onJSON([]byte(`{"model":"resolved","status":"completed","output":[{"type":"reasoning","id":"rs_main","encrypted_content":"fixture","content":[{"type":"reasoning_text","text":"trace"}]},{"type":"function_call","call_id":"same"}]}`))
+
+		modelLess := []byte(`{"reasoning":{"effort":"high"},"input":[{"type":"function_call","name":"work","call_id":"same"}]}`)
+		repaired, changed := repairResponsesRequest(modelLess, cache)
+		assert.False(t, changed)
+		assert.Equal(t, modelLess, repaired)
+
+		subReplay := []byte(`{"model":"sub","reasoning":{"effort":"high"},"input":[{"type":"function_call","name":"work","call_id":"same"}]}`)
+		repaired, changed = repairResponsesRequest(subReplay, cache)
+		assert.False(t, changed)
+		assert.Equal(t, subReplay, repaired)
+
+		resolvedReplay := []byte(`{"model":"resolved","reasoning":{"effort":"high"},"input":[{"type":"function_call","name":"work","call_id":"same"}]}`)
+		repaired, changed = repairResponsesRequest(resolvedReplay, cache)
+		assert.False(t, changed)
+		assert.Equal(t, resolvedReplay, repaired)
+
+		mainReplay := []byte(`{"model":"main","input":[{"type":"function_call","name":"work","call_id":"same"}]}`)
+		repaired, changed = repairResponsesRequest(mainReplay, cache)
+		require.True(t, changed)
+		assert.Contains(t, string(repaired), `"id":"rs_main"`)
+		repairedAgain, changedAgain := repairResponsesRequest(repaired, cache)
+		assert.False(t, changedAgain)
+		assert.Equal(t, repaired, repairedAgain)
+	})
+
+	t.Run("anthropic exact model boundary", func(t *testing.T) {
+		cache := newSessionCache("", "")
+		newAnthropicCapture(cache, "sub").onJSON([]byte(`{"model":"resolved","content":[{"type":"tool_use","id":"same","name":"work","input":{}}]}`))
+		newAnthropicCapture(cache, "main").onJSON([]byte(`{"model":"resolved","content":[{"type":"thinking","thinking":"trace","signature":"sig"},{"type":"tool_use","id":"same","name":"work","input":{}}]}`))
+
+		modelLess := []byte(`{"thinking":{"type":"adaptive"},"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"same","name":"work","input":{}}]}]}`)
+		repaired, changed := repairAnthropicRequest(modelLess, cache)
+		assert.False(t, changed)
+		assert.Equal(t, modelLess, repaired)
+
+		subReplay := []byte(`{"model":"sub","thinking":{"type":"adaptive"},"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"same","name":"work","input":{}}]}]}`)
+		repaired, changed = repairAnthropicRequest(subReplay, cache)
+		assert.False(t, changed)
+		assert.Equal(t, subReplay, repaired)
+
+		resolvedReplay := []byte(`{"model":"resolved","thinking":{"type":"adaptive"},"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"same","name":"work","input":{}}]}]}`)
+		repaired, changed = repairAnthropicRequest(resolvedReplay, cache)
+		assert.False(t, changed)
+		assert.Equal(t, resolvedReplay, repaired)
+
+		mainReplay := []byte(`{"model":"main","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"same","name":"work","input":{}}]}]}`)
+		repaired, changed = repairAnthropicRequest(mainReplay, cache)
+		require.True(t, changed)
+		assert.Contains(t, string(repaired), `"signature":"sig"`)
+		repairedAgain, changedAgain := repairAnthropicRequest(repaired, cache)
+		assert.False(t, changedAgain)
+		assert.Equal(t, repaired, repairedAgain)
+	})
+
+	t.Run("cross-protocol same id isolation", func(t *testing.T) {
+		cache := newSessionCache("", "")
+		cache.rememberTurn(protocolResponses, "m", []string{"shared"}, []json.RawMessage{
+			json.RawMessage(`{"id":"rs_shared","type":"reasoning","content":[{"type":"reasoning_text","text":"trace"}]}`),
+		}, false)
+		anthropicBody := []byte(`{"model":"m","thinking":{"type":"adaptive"},"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"shared","name":"work","input":{}}]}]}`)
+		repaired, changed := repairAnthropicRequest(anthropicBody, cache)
+		assert.False(t, changed)
+		assert.Equal(t, anthropicBody, repaired)
+
+		cache2 := newSessionCache("", "")
+		cache2.rememberTurn(protocolAnthropic, "m", []string{"shared"}, []json.RawMessage{
+			json.RawMessage(`{"type":"thinking","thinking":"trace","signature":"sig"}`),
+		}, false)
+		responsesBody := []byte(`{"model":"m","reasoning":{"effort":"high"},"input":[{"type":"function_call","name":"work","call_id":"shared"}]}`)
+		repaired, changed = repairResponsesRequest(responsesBody, cache2)
+		assert.False(t, changed)
+		assert.Equal(t, responsesBody, repaired)
+	})
+
+	t.Run("empty model negative is respected", func(t *testing.T) {
+		respCache := newSessionCache("", "")
+		respCache.rememberTurn(protocolResponses, "", []string{"same"}, nil, true)
+		respCache.rememberTurn(protocolResponses, "main", []string{"same"}, []json.RawMessage{
+			json.RawMessage(`{"id":"rs_main","type":"reasoning","content":[{"type":"reasoning_text","text":"trace"}]}`),
+		}, false)
+		respBody := []byte(`{"reasoning":{"effort":"high"},"input":[{"type":"function_call","name":"work","call_id":"same"}]}`)
+		repaired, changed := repairResponsesRequest(respBody, respCache)
+		assert.False(t, changed)
+		assert.Equal(t, respBody, repaired)
+
+		anthCache := newSessionCache("", "")
+		anthCache.rememberTurn(protocolAnthropic, "", []string{"same"}, nil, true)
+		anthCache.rememberTurn(protocolAnthropic, "main", []string{"same"}, []json.RawMessage{
+			json.RawMessage(`{"type":"thinking","thinking":"trace","signature":"sig"}`),
+		}, false)
+		anthBody := []byte(`{"thinking":{"type":"adaptive"},"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"same","name":"work","input":{}}]}]}`)
+		repaired, changed = repairAnthropicRequest(anthBody, anthCache)
+		assert.False(t, changed)
+		assert.Equal(t, anthBody, repaired)
+	})
+}
+
+func TestPaddedModelDoesNotPinOversizedBacking(t *testing.T) {
+	padded := strings.Repeat(" ", (32<<20)+64) + "m"
+	paddedTail := padded[len(padded)-1:]
+	cache := newSessionCache("", "")
+	cache.setModelObserved(protocolResponses, padded)
+	cache.mu.RLock()
+	retained := append([]*modelCacheState(nil), cache.models...)
+	cache.mu.RUnlock()
+	require.NotEmpty(t, retained)
+	for _, state := range retained {
+		require.Equal(t, "m", state.Model)
+		requireDetachedString(t, state.Model, paddedTail)
+	}
+	_ = padded
+
+	paddedProto := strings.Repeat(" ", (1<<20)+64) + "p"
+	paddedCall := strings.Repeat(" ", (1<<20)+64) + "c"
+	turnCache := newSessionCache("", "")
+	turnCache.rememberTurn(paddedProto, padded, []string{paddedCall}, []json.RawMessage{json.RawMessage(`{"type":"reasoning"}`)}, false)
+	turnCache.mu.RLock()
+	require.Len(t, turnCache.turns, 1)
+	turn := turnCache.turns[0]
+	require.Equal(t, "m", turn.Model)
+	require.Equal(t, "p", turn.Protocol)
+	require.Equal(t, "c", turn.CallIDs[0])
+	requireDetachedString(t, turn.Model, paddedTail)
+	requireDetachedString(t, turn.Protocol, paddedProto[len(paddedProto)-1:])
+	requireDetachedString(t, turn.CallIDs[0], paddedCall[len(paddedCall)-1:])
+	turnCache.mu.RUnlock()
+
+	t.Run("unpadded oversized models stay within byte bound", func(t *testing.T) {
+		unpadded := newSessionCache("", "")
+		hugeA := strings.Repeat("a", maxCacheBytes+64)
+		hugeB := strings.Repeat("b", len(hugeA))
+		unpadded.setModelObserved(protocolAnthropic, hugeA)
+		unpadded.setModelObserved(protocolAnthropic, hugeB)
+		unpadded.mu.RLock()
+		total := unpadded.totalBytesLocked()
+		unpadded.mu.RUnlock()
+		assert.LessOrEqual(t, total, int64(maxCacheBytes))
+		unpadded.setModelObserved(protocolAnthropic, "small")
+		unpadded.mu.RLock()
+		foundSmall := false
+		for _, state := range unpadded.models {
+			if state.Model == "small" {
+				foundSmall = true
+			}
+		}
+		unpadded.mu.RUnlock()
+		assert.True(t, foundSmall)
+	})
+
+	t.Run("512 turn cap and small persistent reload", func(t *testing.T) {
+		turnCapCache := newSessionCache("", "")
+		for i := 0; i < maxCacheTurns+8; i++ {
+			turnCapCache.rememberTurn(protocolResponses, "m", []string{fmt.Sprintf("call_%d", i)}, []json.RawMessage{json.RawMessage(`{"type":"reasoning"}`)}, false)
+		}
+		turnCapCache.mu.RLock()
+		turns := len(turnCapCache.turns)
+		turnCapCache.mu.RUnlock()
+		assert.LessOrEqual(t, turns, maxCacheTurns)
+
+		dir := t.TempDir()
+		persisted := newSessionCache(dir, "s")
+		persisted.setModelObserved(protocolResponses, "m")
+		reloaded := newSessionCache(dir, "s")
+		reloaded.mu.RLock()
+		foundModel := false
+		for _, state := range reloaded.models {
+			if state.Protocol == protocolResponses && state.Model == "m" && state.ObservedThinking {
+				foundModel = true
+			}
+		}
+		reloaded.mu.RUnlock()
+		assert.True(t, foundModel)
+	})
+}
+
+func requireDetachedString(t *testing.T, got, originalTail string) {
+	t.Helper()
+	if unsafe.StringData(got) == unsafe.StringData(originalTail) {
+		t.Fatalf("retained string %q aliases oversized padded input backing storage", got)
+	}
+}
+
+func TestExplicitNullStatusIsNotCompletion(t *testing.T) {
+	rows := []struct {
+		name       string
+		body       string
+		wantCached bool
+		wantNeg    bool
+	}{
+		{name: "explicit null misses", body: `{"model":"m","status":null,"output":[{"type":"function_call","call_id":"c"}]}`},
+		{name: "incomplete misses", body: `{"model":"m","status":"incomplete","output":[{"type":"function_call","call_id":"c"}]}`},
+		{name: "completed records negative", body: `{"model":"m","status":"completed","output":[{"type":"function_call","call_id":"c"}]}`, wantCached: true, wantNeg: true},
+		{name: "omitted status records negative", body: `{"model":"m","output":[{"type":"function_call","call_id":"c"}]}`, wantCached: true, wantNeg: true},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			cache := newSessionCache("", "")
+			newResponsesCapture(cache, "m").onJSON([]byte(row.body))
+			turn, ok := cache.lookupTurnForModel(protocolResponses, "m", "c")
+			assert.Equal(t, row.wantCached, ok)
+			if row.wantCached {
+				assert.Equal(t, row.wantNeg, turn.Negative)
+			}
+		})
+	}
+
+	t.Run("incomplete with reasoning commits nothing", func(t *testing.T) {
+		cache := newSessionCache("", "")
+		body := `{"model":"m","status":"incomplete","output":[{"type":"reasoning","id":"rs_inc","content":[{"type":"reasoning_text","text":"trace"}]},{"type":"function_call","call_id":"c"}]}`
+		newResponsesCapture(cache, "m").onJSON([]byte(body))
+		_, ok := cache.lookupTurnForModel(protocolResponses, "m", "c")
+		assert.False(t, ok)
+		assert.False(t, cache.hasObservedThinking(protocolResponses, "m"))
+		assert.Empty(t, cache.modelReasoning(protocolResponses, "m"))
+	})
+}
+
+func TestTerminalSSEVisibleOnlyAfterCacheCommit(t *testing.T) {
+	padding := strings.Repeat("x", 16<<10)
+	terminalFrame := []byte(`data: {"type":"response.completed","response":{"model":"m","status":"completed","output":[` +
+		`{"id":"rs_main","type":"reasoning","encrypted_content":"fixture","content":[{"type":"reasoning_text","text":"trace"}]},` +
+		`{"type":"function_call","call_id":"c","name":"work","arguments":"{}"}` +
+		`],"fixture_padding":"` + padding + `"}}` + "\n\n")
+
+	t.Run("terminal bytes wait for cache commit", func(t *testing.T) {
+		cache := newSessionCache(t.TempDir(), "s")
+		reached := make(chan struct{})
+		release := make(chan struct{})
+		var hookOnce sync.Once
+		var releaseOnce sync.Once
+		releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseFn()
+		cache.afterSnapshot = func() {
+			hookOnce.Do(func() {
+				close(reached)
+				<-release
+			})
+		}
+
+		handlerDone := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(handlerDone)
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				http.Error(w, "no flusher", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher.Flush()
+			capture := newResponsesCapture(cache, "m")
+			(&proxyServer{}).streamSSE(w, flusher, bytes.NewReader(terminalFrame), capture)
+		}))
+		t.Cleanup(server.Close)
+
+		resp, err := http.Get(server.URL)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		select {
+		case <-reached:
+		case <-time.After(2 * time.Second):
+			t.Fatal("cache snapshot hook was not reached")
+		}
+		_, ok := cache.lookupTurnForModel(protocolResponses, "m", "c")
+		assert.False(t, ok, "cache turn must be absent while snapshot is paused")
+
+		got := make([]byte, len(terminalFrame))
+		readDone := make(chan error, 1)
+		go func() {
+			_, err := io.ReadFull(resp.Body, got)
+			readDone <- err
+		}()
+		select {
+		case err := <-readDone:
+			t.Fatalf("terminal SSE bytes became visible before cache commit: %v", err)
+		case <-time.After(150 * time.Millisecond):
+		}
+
+		releaseFn()
+		select {
+		case err := <-readDone:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("terminal SSE bytes did not arrive after cache commit release")
+		}
+		assert.Equal(t, terminalFrame, got)
+		turn, ok := cache.lookupTurnForModel(protocolResponses, "m", "c")
+		require.True(t, ok)
+		assert.False(t, turn.Negative)
+		require.Len(t, turn.Blocks, 1)
+		select {
+		case <-handlerDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("SSE handler did not finish")
+		}
+	})
+
+	t.Run("preterminal chunk streams promptly", func(t *testing.T) {
+		cache := newSessionCache("", "")
+		capture := newResponsesCapture(cache, "m")
+		preterminal := []byte(`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_main","type":"reasoning","content":[{"type":"reasoning_text","text":"trace"}]}}` + "\n\n")
+		reader, writer := io.Pipe()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				http.Error(w, "no flusher", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher.Flush()
+			(&proxyServer{}).streamSSE(w, flusher, reader, capture)
+		}))
+		t.Cleanup(server.Close)
+		t.Cleanup(func() { _ = writer.Close() })
+
+		resp, err := http.Get(server.URL)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		writeDone := make(chan error, 1)
+		go func() {
+			_, err := writer.Write(preterminal)
+			writeDone <- err
+		}()
+		got := make([]byte, len(preterminal))
+		readDone := make(chan error, 1)
+		go func() {
+			_, err := io.ReadFull(resp.Body, got)
+			readDone <- err
+		}()
+		select {
+		case err := <-writeDone:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("preterminal SSE write blocked")
+		}
+		select {
+		case err := <-readDone:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("preterminal SSE chunk did not stream promptly")
+		}
+		assert.Equal(t, preterminal, got)
+	})
+}
+
+func TestEscapedSeparatorDoesNotActivateProtocolRepair(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, r.RequestURI+"\n"+string(body))
+	}))
+	t.Cleanup(upstream.Close)
+
+	shim := NewShim()
+	endpoint, err := shim.WrapSession(t.Context(), WrapOptions{
+		ProviderType: "openai",
+		WireAPI:      "responses",
+		BaseURL:      upstream.URL + "/tenant%2fblue/v1/?region=us",
+		HarnessEnv:   map[string]string{"SOFA_LLM_PROXY_SOCKET": ""},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = endpoint.Close() })
+
+	jsonBody := `{"model":"m","input":[{"type":"function_call","name":"read_bash","call_id":"d"},{"type":"function_call_output","call_id":"d","output":"hi"}]}`
+	rows := []struct {
+		name     string
+		path     string
+		wantURI  string
+		wantBody string
+	}{
+		{
+			name:     "escaped separator route remains opaque",
+			path:     "/models%2Fresponses",
+			wantURI:  "/tenant%2fblue/v1/models%2Fresponses?region=us",
+			wantBody: jsonBody,
+		},
+		{
+			name:     "literal responses route still folds",
+			path:     "/responses",
+			wantURI:  "/tenant%2fblue/v1/responses?region=us",
+			wantBody: `{"input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}],"model":"m"}`,
+		},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, endpoint.BaseURL+row.path, strings.NewReader(jsonBody))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			payload, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			require.NoError(t, readErr)
+			require.Equal(t, http.StatusOK, resp.StatusCode, string(payload))
+			gotURI, gotBody, ok := strings.Cut(string(payload), "\n")
+			require.True(t, ok, "upstream echo missing separator: %q", string(payload))
+			assert.Equal(t, row.wantURI, gotURI)
+			assert.Equal(t, row.wantBody, gotBody)
+		})
 	}
 }

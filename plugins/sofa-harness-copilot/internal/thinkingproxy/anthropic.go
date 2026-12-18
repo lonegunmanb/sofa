@@ -392,8 +392,6 @@ func (c *anthropicCapture) onEvent(event string, data []byte) {
 		eventType = strings.TrimSpace(rawStringField(obj, "type"))
 	}
 	switch eventType {
-	case "message_start":
-		c.captureMessageStart(obj)
 	case "content_block_start":
 		c.captureBlockStart(obj)
 	case "content_block_delta":
@@ -408,7 +406,6 @@ func (c *anthropicCapture) onJSON(body []byte) {
 	if !ok {
 		return
 	}
-	c.setResponseModel(rawStringField(obj, "model"))
 	contentRaw, ok := decodeRawArray(obj["content"])
 	if !ok {
 		return
@@ -417,26 +414,6 @@ func (c *anthropicCapture) onJSON(body []byte) {
 }
 
 func (c *anthropicCapture) finish() {}
-
-func (c *anthropicCapture) captureMessageStart(obj map[string]json.RawMessage) {
-	msgRaw, ok := obj["message"]
-	if !ok {
-		return
-	}
-	msgObj, ok := decodeRawObject(msgRaw)
-	if !ok {
-		return
-	}
-	c.setResponseModel(rawStringField(msgObj, "model"))
-}
-
-func (c *anthropicCapture) setResponseModel(model string) {
-	model = strings.TrimSpace(model)
-	if model == "" || c.model != "" {
-		return
-	}
-	c.model = model
-}
 
 func (c *anthropicCapture) captureBlockStart(obj map[string]json.RawMessage) {
 	index, ok := rawIntField(obj, "index")

@@ -90,3 +90,16 @@ Investigation commands used: `rg -n "ProviderConfig|BaseURL|CreateSession|CloseS
 ## Complexity Tracking
 
 No constitution violations. All production functions will be decomposed to satisfy `funlen <= 80` and `gocognit <= 30` without `nolint` suppressions.
+
+## Old-Path Parity Table — QC Round 2 Rework Seams
+
+Investigation commands used: `rg -n "lookupTurnForModel|setModelObserved|rememberTurn|normalizeCallIDs|setResponseModel|responseStatusCompleted|copyFlushFeed|protocolForPath|prepareRequest|isCountTokensPath" plugins/sofa-harness-copilot/internal/thinkingproxy`.
+
+| Modified seam | Old behavior / callers | New parity requirement |
+| --- | --- | --- |
+| `sessionCache.rememberTurn` / `setModelObservedLocked` / `rememberModelReasoning` / `normalizeCallIDs` (`cache.go`) | Retained trimmed model/protocol/call-ID strings as substrings of caller input, allowing oversized padded input backing storage to stay pinned; `turnBytes`/`modelBytes` already count retained lengths. | Clone every retained protocol/model/call-ID string after trimming so cache byte accounting and GC retention match; preserve existing 512-turn / 32 MiB eviction and identity replacement behavior. |
+| `sessionCache.lookupTurnForModel` (`cache.go`) | Treated an empty request `model` as a wildcard and matched any model's turn. | Require exact normalized `(protocol, model)` equality even when `model` is empty; keep `lookupTurn` test helper behavior unchanged since production repair uses only `lookupTurnForModel`. |
+| `responsesCapture` / `anthropicCapture` model handling (`responses_capture.go`, `anthropic.go`) | Response model could replace the request model (alias or empty request) and alter cache key identity. | Keep only the trimmed request model as cache/observation key for both protocols; ignore response-reported model aliases. |
+| `responseStatusCompleted` + `commitWithStatus` (`responses_capture.go`) | Missing status and explicit JSON `null` both decoded as empty string and were treated as completed; positive reasoning could also commit on an incomplete response. | Treat omitted status and case-insensitive `"completed"` as completed; explicit `null`, non-string, empty, or non-completed statuses must not commit positive or negative cache state. |
+| `copyFlushFeed` (`proxy.go`) | Wrote bytes to `ResponseWriter` (and could auto-flush) before invoking `onChunk`, exposing terminal SSE events before cache persistence finished. | Feed the capture/parser before `Write` so terminal cache commit completes before any terminal bytes can reach clients; preserve prompt nonterminal SSE streaming and `Flush` behavior. |
+| `protocolForPath` / `prepareRequest` / `isCountTokensPath` (`proxy.go`) | Classified and suppressed capture using fully decoded `u.Path`, so `/tenant%2fblue/v1/models%2Fresponses` was misclassified as `/responses` and rewritten. | Classify the forwarded escaped `rawPath` by splitting on literal `/` and decoding each route segment separately; only real final `responses` / `messages` and `messages/count_tokens` segments activate repair/capture. |

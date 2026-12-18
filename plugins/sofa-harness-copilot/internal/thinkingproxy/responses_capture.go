@@ -1,6 +1,7 @@
 package thinkingproxy
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"slices"
@@ -53,8 +54,6 @@ func (c *responsesCapture) onEvent(event string, data []byte) {
 		c.captureDelta(obj)
 	case "response.completed":
 		c.captureCompleted(obj)
-	case "response.created":
-		c.captureResponseMeta(obj)
 	}
 }
 
@@ -63,7 +62,6 @@ func (c *responsesCapture) onJSON(body []byte) {
 	if !ok {
 		return
 	}
-	c.setResponseModel(rawStringField(obj, "model"))
 	outputs, ok := decodeRawArray(obj["output"])
 	if !ok {
 		return
@@ -112,7 +110,6 @@ func (c *responsesCapture) captureCompleted(obj map[string]json.RawMessage) {
 	if !ok {
 		return
 	}
-	c.setResponseModel(rawStringField(respObj, "model"))
 	if outputs, ok := decodeRawArray(respObj["output"]); ok {
 		for index, item := range outputs {
 			c.addItem(index, true, item)
@@ -121,29 +118,20 @@ func (c *responsesCapture) captureCompleted(obj map[string]json.RawMessage) {
 	c.commitWithStatus(responseStatusCompleted(respObj))
 }
 
-func (c *responsesCapture) captureResponseMeta(obj map[string]json.RawMessage) {
-	respRaw, ok := obj["response"]
-	if !ok {
-		return
-	}
-	respObj, ok := decodeRawObject(respRaw)
-	if !ok {
-		return
-	}
-	c.setResponseModel(rawStringField(respObj, "model"))
-}
-
-func (c *responsesCapture) setResponseModel(model string) {
-	model = strings.TrimSpace(model)
-	if model == "" || c.model != "" {
-		return
-	}
-	c.model = model
-}
-
 func responseStatusCompleted(obj map[string]json.RawMessage) bool {
-	status := strings.TrimSpace(rawStringField(obj, "status"))
-	return status == "" || strings.EqualFold(status, "completed")
+	raw, ok := obj["status"]
+	if !ok {
+		return true
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var status string
+	if err := json.Unmarshal(trimmed, &status); err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(status), "completed")
 }
 
 func (c *responsesCapture) addItem(outputIndex int, hasIndex bool, raw json.RawMessage) {
@@ -228,10 +216,10 @@ func (c *responsesCapture) commitWithStatus(completed bool) {
 		return
 	}
 	c.committed = true
-	reasoningItems, callIDs := c.collectCommittedItems()
-	if c.cache == nil {
+	if !completed || c.cache == nil {
 		return
 	}
+	reasoningItems, callIDs := c.collectCommittedItems()
 	if len(reasoningItems) > 0 {
 		c.cache.rememberModelReasoning(protocolResponses, c.model, reasoningItems)
 	}
@@ -239,9 +227,6 @@ func (c *responsesCapture) commitWithStatus(completed bool) {
 		return
 	}
 	negative := len(reasoningItems) == 0
-	if negative && !completed {
-		return
-	}
 	c.cache.rememberTurn(protocolResponses, c.model, callIDs, reasoningItems, negative)
 }
 
