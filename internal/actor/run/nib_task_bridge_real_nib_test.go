@@ -222,6 +222,15 @@ func (s *domainTaskStore) BindLease(_ context.Context, req *task.BindLeaseReq) (
 	return resp, nil
 }
 
+func (s *domainTaskStore) StartExecution(_ context.Context, req *task.StartExecutionReq) (*task.StartExecutionResp, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.states[req.TaskID]
+	_, resp := taskdomain.StartExecution(&state, req, s.now())
+	s.states[req.TaskID] = state
+	return resp, nil
+}
+
 func (s *domainTaskStore) snapshot(taskID string) task.GetTaskResp {
 	s.mu.Lock()
 	defer s.mu.Unlock()

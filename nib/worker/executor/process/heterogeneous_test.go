@@ -221,6 +221,10 @@ func (c *dispatchTaskClient) BindLease(_ context.Context, req *task.BindLeaseReq
 	return &task.BindLeaseResp{Accepted: true, Attempt: c.attempt}, nil
 }
 
+func (c *dispatchTaskClient) StartExecution(context.Context, *task.StartExecutionReq) (*task.StartExecutionResp, error) {
+	return &task.StartExecutionResp{Accepted: true, Status: model.TaskStatusRunning}, nil
+}
+
 func (c *dispatchTaskClient) Checkpoint(_ context.Context, req *task.CheckpointReq) (*task.CheckpointResp, error) {
 	c.mu.Lock()
 	c.checkpoints = append(c.checkpoints, *req)

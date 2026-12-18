@@ -60,13 +60,32 @@ func (f *fakeRegistry) ReportSuspect(context.Context, *registry.ReportSuspectReq
 
 type fakeTasks struct {
 	mu           sync.Mutex
+	starts       []*task.StartExecutionReq
 	checkpoints  []*task.CheckpointReq
 	completes    []*task.CompleteTaskReq
 	waits        []*task.WaitForHumanReq
 	binds        []*task.BindLeaseReq
 	decisions    []*task.SubmitDecisionReq
 	checkpointFn func(*task.CheckpointReq) (*task.CheckpointResp, error)
+	startFn      func(context.Context, *task.StartExecutionReq) (*task.StartExecutionResp, error)
 	waitFn       func(context.Context, *task.WaitForHumanReq) (*task.WaitForHumanResp, error)
+}
+
+func (f *fakeTasks) StartExecution(ctx context.Context, req *task.StartExecutionReq) (*task.StartExecutionResp, error) {
+	f.mu.Lock()
+	f.starts = append(f.starts, req)
+	hook := f.startFn
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, req)
+	}
+	return &task.StartExecutionResp{Accepted: true, Status: model.TaskStatusRunning}, nil
+}
+
+func (f *fakeTasks) startSnapshot() []*task.StartExecutionReq {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*task.StartExecutionReq(nil), f.starts...)
 }
 
 func (f *fakeTasks) BindLease(_ context.Context, req *task.BindLeaseReq) (*task.BindLeaseResp, error) {

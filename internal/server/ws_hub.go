@@ -15,6 +15,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 )
@@ -456,6 +457,9 @@ func (s *Server) pubSubSubscriptions() []pubSubSubscription {
 		// design and never shares the node log topic.
 		{topic: daemon.SidecarEventsTopic, route: "/pubsub/sofa-node-sidecar", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
 			return false, s.HandlePubSubEvent(ctx, daemon.SidecarEventsTopic, e.RawData)
+		}},
+		{topic: task.TopicTaskLogs, route: "/pubsub/nib-task-logs", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
+			return false, s.HandlePubSubEvent(ctx, task.TopicTaskLogs, e.RawData)
 		}},
 	}
 	if s.cfg.RelayBus != nil {

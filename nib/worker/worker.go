@@ -23,6 +23,11 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 	if opts.Tasks == nil {
 		return nil, ErrNoTaskClient
 	}
+	if opts.TaskEventSink == nil {
+		if sink, ok := opts.Tasks.(TaskEventSink); ok {
+			opts.TaskEventSink = sink
+		}
+	}
 	if opts.Executors == nil {
 		opts.Executors = executor.NewBuiltinExecutor()
 	}

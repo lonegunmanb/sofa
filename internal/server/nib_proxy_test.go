@@ -110,6 +110,8 @@ func (s *nibTestHTTP) handler() http.Handler {
 			s.handleCreateDecision(w, r)
 		case strings.HasPrefix(r.URL.Path, "/api/v1/decisions/") && strings.HasSuffix(r.URL.Path, "/answer"):
 			s.handleAnswer(w, r)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/tasks/") && strings.HasSuffix(r.URL.Path, "/events"):
+			writeNibTestError(w, http.StatusNotFound, "NOT_FOUND", "task events not supported by this fixture")
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/tasks/"):
 			s.handleTask(w, r)
 		default:

@@ -18,6 +18,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
 	"github.com/lonegunmanb/sofa/nib/protocol"
@@ -73,6 +74,8 @@ type Server struct {
 	internalAddr    string
 	internalErr     chan error
 	publicErr       chan error
+	taskEvents      *task.TaskEventBuffer
+	taskEventsOnce  sync.Once
 }
 
 // New validates security invariants and builds the dual-listener server without binding sockets.
@@ -90,6 +93,7 @@ func New(cfg Config) (*Server, error) {
 		hub:          NewWSHub(0),
 		blobSigner:   signer,
 		internalAddr: strings.TrimSpace(cfg.InternalAddr),
+		taskEvents:   task.NewTaskEventBuffer(512, 2048),
 	}
 	s.appTokenValue.Store(cfg.AppAPIToken)
 	s.wireDispatcher()
@@ -165,6 +169,7 @@ func (s *Server) mountAuthedRoutes(api chi.Router) {
 		authed.Use(bearerAuthMiddleware(s.cfg.APIToken))
 		authed.Post("/tasks", s.handleSubmitTask)
 		authed.Get("/tasks/{task_id}", s.handleGetTask)
+		authed.Get("/tasks/{task_id}/events", s.handleListTaskEvents)
 		authed.Post("/tasks/{task_id}/pause", s.handlePauseTask)
 		authed.Post("/tasks/{task_id}/resume", s.handleResumeTask)
 		authed.Post("/tasks/{task_id}/cancel", s.handleCancelTask)
@@ -265,13 +270,25 @@ func (s *Server) registerPubSubHandlers(svc common.Service) error {
 }
 
 func (s *Server) pubSubSubscriptions() []pubSubSubscription {
-	subs := []pubSubSubscription{{
-		topic: registry.DefaultWorkerEventsTopic,
-		route: "/pubsub/sofa-worker-events",
-		handle: func(_ context.Context, event *common.TopicEvent) (bool, error) {
-			return false, s.hub.HandleWorkerLifecycle(registry.DefaultWorkerEventsTopic, event.RawData)
+	subs := []pubSubSubscription{
+		{
+			topic: registry.DefaultWorkerEventsTopic,
+			route: "/pubsub/sofa-worker-events",
+			handle: func(_ context.Context, event *common.TopicEvent) (bool, error) {
+				return false, s.hub.HandleWorkerLifecycle(registry.DefaultWorkerEventsTopic, event.RawData)
+			},
 		},
-	}}
+		{
+			topic: TopicTaskLogs,
+			route: "/pubsub/nib-task-logs",
+			handle: func(ctx context.Context, event *common.TopicEvent) (bool, error) {
+				if event == nil {
+					return false, nil
+				}
+				return false, s.handleTaskLogsPubSub(ctx, event.RawData)
+			},
+		},
+	}
 	if s.cfg.RelayBus != nil {
 		subs = append(subs,
 			pubSubSubscription{topic: protocol.TopicActorBus, route: "/pubsub/sofa-actor-bus", handle: s.cfg.RelayBus.HandleOutboxEvent},

@@ -84,6 +84,22 @@ type CheckpointResp struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
+// StartExecutionReq reports that the active attempt has begun executing. The
+// transition is fenced by the lease identity recorded by BindLease.
+type StartExecutionReq struct {
+	TaskID     string `json:"task_id"`
+	Generation uint64 `json:"generation"`
+	Attempt    uint64 `json:"attempt"`
+	LeaseID    string `json:"lease_id"`
+}
+
+// StartExecutionResp reports whether the execution-start fence was accepted.
+type StartExecutionResp struct {
+	Accepted bool             `json:"accepted"`
+	Status   model.TaskStatus `json:"status,omitempty"`
+	Reason   string           `json:"reason,omitempty"`
+}
+
 // BindLeaseReq binds a ProcessRegistryActor lease to the task's next attempt
 // before the worker is told to start. The actor is the single authority for
 // the attempt number carried by the (Generation, Attempt, LeaseID,

@@ -7,9 +7,11 @@ import (
 	"fmt"
 
 	daprclient "github.com/dapr/go-sdk/client"
+	"github.com/google/uuid"
 
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/daprhost"
 )
 
 // DaprClientProvider returns the authenticated Dapr client for the current
@@ -100,6 +102,30 @@ func (c DaprTaskClient) BindLease(ctx context.Context, req *task.BindLeaseReq) (
 		return nil, err
 	}
 	return &resp, nil
+}
+
+// StartExecution implements TaskClient.
+func (c DaprTaskClient) StartExecution(ctx context.Context, req *task.StartExecutionReq) (*task.StartExecutionResp, error) {
+	var resp task.StartExecutionResp
+	if err := c.invoke(ctx, req.TaskID, "StartExecution", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// EmitTaskEvent publishes one fenced task event on the shared Dapr PubSub topic.
+func (c DaprTaskClient) EmitTaskEvent(ctx context.Context, event task.TaskEvent) error {
+	if c.ClientProvider == nil {
+		return errors.New("nib worker: dapr client provider is nil")
+	}
+	client := c.ClientProvider()
+	if client == nil {
+		return errors.New("nib worker: dapr client unavailable")
+	}
+	if event.EventID == "" {
+		event.EventID = uuid.NewString()
+	}
+	return client.PublishEvent(ctx, daprhost.PubSubComponentName, task.TopicTaskLogs, event)
 }
 
 // Checkpoint implements TaskClient.
