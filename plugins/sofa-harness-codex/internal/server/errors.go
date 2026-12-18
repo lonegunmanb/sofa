@@ -173,7 +173,7 @@ func classifyRequestMessage(lower, message string) *harnessv1.ErrorDetail {
 	case isParameterValidationMessage(lower):
 		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 400, "%s", bounded)
 	case strings.Contains(lower, "context window"), strings.Contains(lower, "context length"),
-		strings.Contains(lower, "too many tokens"), containsIdentifierBounded(lower, "max_tokens"):
+		strings.Contains(lower, "too many tokens"), containsTokenBounded(lower, "max_tokens"):
 		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT, 400, "%s", bounded)
 	}
 	return nil
@@ -193,10 +193,16 @@ var explicitStatusPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`\b([45][0-9]{2})\s+(?:bad request|unauthorized|payment required|forbidden|not found|request timeout|conflict|unprocessable entity|too many requests|internal server error|bad gateway|service unavailable|gateway timeout)\b`),
 }
 
+var leadingQuantityWithUnitPattern = regexp.MustCompile(`^\s*[45][0-9]{2}\s+(?:tokens?|chars?|characters?|bytes?)\b`)
+
 // explicitHTTPStatus extracts an unambiguous HTTP status mentioned in text,
 // avoiding bare numeric substrings such as token counts.
 func explicitHTTPStatus(lower string) int32 {
-	for _, pattern := range explicitStatusPatterns {
+	skipLeadingQuantity := leadingQuantityWithUnitPattern.MatchString(lower)
+	for i, pattern := range explicitStatusPatterns {
+		if i == 1 && skipLeadingQuantity {
+			continue
+		}
 		match := pattern.FindStringSubmatch(lower)
 		if len(match) < 2 {
 			continue
@@ -258,12 +264,24 @@ func containsReasonValue(lower, field string) bool {
 				continue
 			}
 			end := cursor + len(value)
-			if end == len(lower) || !isIdentifierByte(lower[end]) {
+			if isReasonValueBoundary(lower, end) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func isReasonValueBoundary(value string, index int) bool {
+	if index >= len(value) {
+		return true
+	}
+	switch value[index] {
+	case ' ', '\t', '\n', '\r', '"', '\'', '`', ',', ';', '}', ']', ')', '|', '.', '!', '?':
+		return true
+	default:
+		return false
+	}
 }
 
 func skipReasonValuePadding(value string, cursor int) int {
@@ -316,38 +334,90 @@ func isClauseBoundary(b byte) bool {
 	return b == ';' || b == '\n' || b == '|'
 }
 
+var rateLimitPhraseReplacer = strings.NewReplacer(
+	"exceeded rate limits", " ",
+	"exceeded rate limit", " ",
+	"exceeded rate_limit", " ",
+	"exceeded rate_limits", " ",
+	"exceeded rate-limit", " ",
+	"exceeded rate-limits", " ",
+	"rate limits exceeded", " ",
+	"rate limit exceeded", " ",
+	"rate_limit exceeded", " ",
+	"rate_limits exceeded", " ",
+	"rate-limit exceeded", " ",
+	"rate-limits exceeded", " ",
+	"rate_limit_exceeded", " ",
+	"rate_limits_exceeded", " ",
+	"rate limit reached", " ",
+	"rate limits reached", " ",
+	"rate_limit reached", " ",
+	"rate-limit reached", " ",
+	"rate limit hit", " ",
+	"rate limits hit", " ",
+	"rate_limit hit", " ",
+	"rate-limit hit", " ",
+	"rate limit", " ",
+	"rate limits", " ",
+	"rate_limit", " ",
+	"rate_limits", " ",
+	"rate-limit", " ",
+	"rate-limits", " ",
+	"too many requests", " ",
+)
+
 func hasOutputTruncationContext(clause string) bool {
-	for _, context := range []string{
-		"truncat", "exceed", "limit", "reached", "hit", "incomplete",
-		"cut off", "stopped", "length", "ceiling",
-	} {
-		for search := 0; search < len(clause); {
-			index := strings.Index(clause[search:], context)
-			if index < 0 {
-				break
-			}
-			index += search
-			search = index + len(context)
-			if context == "limit" && isRateLimitPrefix(clause[:index]) {
-				continue
-			}
+	clause = rateLimitPhraseReplacer.Replace(clause)
+	for _, prefix := range []string{"truncat", "exceed", "limit"} {
+		if containsWordPrefix(clause, prefix) {
+			return true
+		}
+	}
+	for _, word := range []string{"reached", "hit", "incomplete", "cut off", "stopped", "length", "ceiling"} {
+		if containsWord(clause, word) {
 			return true
 		}
 	}
 	return false
 }
 
-func isRateLimitPrefix(prefix string) bool {
-	return strings.HasSuffix(prefix, "rate ") ||
-		strings.HasSuffix(prefix, "rate_") ||
-		strings.HasSuffix(prefix, "rate-")
+func containsWordPrefix(value, prefix string) bool {
+	for search := 0; search < len(value); {
+		index := strings.Index(value[search:], prefix)
+		if index < 0 {
+			return false
+		}
+		index += search
+		if index == 0 || !isIdentifierByte(value[index-1]) {
+			return true
+		}
+		search = index + 1
+	}
+	return false
+}
+
+func containsWord(value, word string) bool {
+	for search := 0; search < len(value); {
+		index := strings.Index(value[search:], word)
+		if index < 0 {
+			return false
+		}
+		index += search
+		end := index + len(word)
+		if (index == 0 || !isIdentifierByte(value[index-1])) &&
+			(end == len(value) || !isIdentifierByte(value[end])) {
+			return true
+		}
+		search = index + 1
+	}
+	return false
 }
 
 func isIdentifierByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-func containsIdentifierBounded(lower, needle string) bool {
+func containsTokenBounded(lower, needle string) bool {
 	for search := 0; search < len(lower); {
 		index := strings.Index(lower[search:], needle)
 		if index < 0 {
@@ -355,13 +425,20 @@ func containsIdentifierBounded(lower, needle string) bool {
 		}
 		index += search
 		end := index + len(needle)
-		if (index == 0 || !isIdentifierByte(lower[index-1])) &&
-			(end == len(lower) || !isIdentifierByte(lower[end])) {
+		if !isTokenContinuation(lower, index-1) && !isTokenContinuation(lower, end) {
 			return true
 		}
 		search = index + 1
 	}
 	return false
+}
+
+func isTokenContinuation(value string, index int) bool {
+	if index < 0 || index >= len(value) {
+		return false
+	}
+	c := value[index]
+	return isIdentifierByte(c) || c == '-' || c == '/'
 }
 
 func isParameterValidationMessage(lower string) bool {

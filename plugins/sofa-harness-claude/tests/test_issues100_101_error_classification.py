@@ -226,3 +226,76 @@ def test_issue100_typed_exceptions_keep_category_priority(
     detail = classify_exception(exc)
     assert detail.category == category
     assert detail.http_status_code == status
+
+
+@pytest.mark.parametrize(
+    ("message", "truncated", "category", "status"),
+    [
+        (
+            '{"stop_reason":"max_tokens-per-minute"}; broken pipe',
+            False,
+            harness_pb2.ERROR_CATEGORY_TRANSIENT,
+            503,
+        ),
+        (
+            "rate limit exceeded for request with max_output_tokens",
+            False,
+            harness_pb2.ERROR_CATEGORY_RATE_LIMIT,
+            429,
+        ),
+        (
+            "rate_limit exceeded for request with max_output_tokens",
+            False,
+            harness_pb2.ERROR_CATEGORY_RATE_LIMIT,
+            429,
+        ),
+        (
+            "rate limit reached for request with max_output_tokens",
+            False,
+            harness_pb2.ERROR_CATEGORY_RATE_LIMIT,
+            429,
+        ),
+        (
+            "max_output_tokens lengthened; broken pipe",
+            False,
+            harness_pb2.ERROR_CATEGORY_TRANSIENT,
+            503,
+        ),
+        (
+            "429 tokens generated; max_output_tokens limit reached",
+            True,
+            harness_pb2.ERROR_CATEGORY_INTERNAL,
+            0,
+        ),
+    ],
+)
+def test_issue100_round2_truncation_boundaries_and_numeric_precedence(
+    message: str, truncated: bool, category: int, status: int
+) -> None:
+    assert is_output_truncated_message(message.lower()) is truncated
+    detail = classify_exception(RuntimeError(message))
+    assert detail.category == category
+    assert detail.http_status_code == status
+    assert detail.message == message
+
+
+def test_issue101_text422_overrides_wrapper_503() -> None:
+    message = "HTTP 422 Unprocessable Entity: upstream request failed"
+    for exc in (RuntimeError(message), _StatusError(503, message)):
+        detail = classify_exception(exc)
+        assert detail.category == harness_pb2.ERROR_CATEGORY_INTERNAL
+        assert detail.http_status_code == 422
+        assert detail.message == message
+
+
+def test_issue100_structured_429_beats_auth_wording() -> None:
+    message = "authentication service response: too many requests"
+    detail = classify_exception(_StatusError(429, message))
+    assert detail.category == harness_pb2.ERROR_CATEGORY_RATE_LIMIT
+    assert detail.http_status_code == 429
+    assert detail.message == message
+
+    auth_detail = classify_exception(_StatusError(401, "rate limit exceeded"))
+    assert auth_detail.category == harness_pb2.ERROR_CATEGORY_AUTHENTICATION
+    assert auth_detail.http_status_code == 401
+    assert auth_detail.message == "rate limit exceeded"

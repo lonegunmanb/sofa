@@ -328,3 +328,112 @@ func TestIssue100CopilotStructuredAuthBeatsConfigHeuristic(t *testing.T) {
 		assert.Equal(t, message, detail.GetMessage())
 	}
 }
+
+func TestIssue100CopilotRound2TruncationBoundariesAndNumericPrecedence(t *testing.T) {
+	t.Parallel()
+
+	negative := []struct {
+		message string
+		cat     harnessv1.ErrorCategory
+		status  int32
+	}{
+		{
+			message: `{"stop_reason":"max_tokens-per-minute"}; broken pipe`,
+			cat:     harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT,
+			status:  503,
+		},
+		{
+			message: "rate limit exceeded for request with max_output_tokens",
+			cat:     harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT,
+			status:  429,
+		},
+		{
+			message: "rate_limit exceeded for request with max_output_tokens",
+			cat:     harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT,
+			status:  429,
+		},
+		{
+			message: "rate limit reached for request with max_output_tokens",
+			cat:     harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT,
+			status:  429,
+		},
+		{
+			message: "max_output_tokens lengthened; broken pipe",
+			cat:     harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT,
+			status:  503,
+		},
+	}
+	for _, tc := range negative {
+		assert.False(t, isOutputTruncatedMessage(strings.ToLower(tc.message)), tc.message)
+		details := []*harnessv1.ErrorDetail{
+			classifyError(errors.New(tc.message)),
+			classifySessionErrorData(&sdk.SessionErrorData{ErrorType: "query", Message: tc.message}),
+			classifyError(&modelCallError{
+				data: sdk.SessionErrorData{ErrorType: "query", Message: tc.message},
+				err:  errors.New(tc.message),
+			}),
+		}
+		for _, detail := range details {
+			require.NotNil(t, detail, tc.message)
+			assert.Equal(t, tc.cat, detail.GetCategory(), tc.message)
+			assert.Equal(t, tc.status, detail.GetHttpStatusCode(), tc.message)
+			assert.Equal(t, tc.message, detail.GetMessage(), tc.message)
+		}
+	}
+
+	const leadingTokens = "429 tokens generated; max_output_tokens limit reached"
+	assert.True(t, isOutputTruncatedMessage(strings.ToLower(leadingTokens)))
+	for _, detail := range []*harnessv1.ErrorDetail{
+		classifyError(errors.New(leadingTokens)),
+		classifySessionErrorData(&sdk.SessionErrorData{ErrorType: "query", Message: leadingTokens}),
+	} {
+		require.NotNil(t, detail)
+		assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, detail.GetCategory())
+		assert.Equal(t, int32(0), detail.GetHttpStatusCode())
+		assert.Equal(t, leadingTokens, detail.GetMessage())
+	}
+}
+
+func TestIssue101CopilotText422WithWrapper503(t *testing.T) {
+	t.Parallel()
+
+	const message = "HTTP 422 Unprocessable Entity: upstream request failed"
+	code503 := int32(503)
+	for _, detail := range []*harnessv1.ErrorDetail{
+		classifySessionErrorData(&sdk.SessionErrorData{
+			ErrorType: "query", StatusCode: &code503, Message: message,
+		}),
+		classifyError(&modelCallError{
+			data: sdk.SessionErrorData{
+				ErrorType: "query", StatusCode: &code503, Message: message,
+			},
+			err: errors.New(message),
+		}),
+	} {
+		require.NotNil(t, detail)
+		assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, detail.GetCategory())
+		assert.Equal(t, int32(422), detail.GetHttpStatusCode())
+		assert.Equal(t, message, detail.GetMessage())
+	}
+}
+
+func TestCopilotLegacySessionErrorPrecedence(t *testing.T) {
+	t.Parallel()
+
+	const message = "session not found: unrecognized session ID"
+	errData := sdk.SessionErrorData{
+		ErrorType: "authentication",
+		Message:   message,
+	}
+	detail := classifyError(&modelCallError{data: errData})
+	require.NotNil(t, detail)
+	assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, detail.GetCategory())
+	assert.Equal(t, int32(404), detail.GetHttpStatusCode())
+	assert.Equal(t, message, detail.GetMessage())
+
+	sessionDetail := classifySessionErrorData(&errData)
+	require.NotNil(t, sessionDetail)
+	assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION, sessionDetail.GetCategory())
+	assert.Equal(t, int32(401), sessionDetail.GetHttpStatusCode())
+	assert.Equal(t, message, sessionDetail.GetMessage())
+}

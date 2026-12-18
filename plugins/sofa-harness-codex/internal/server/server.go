@@ -1464,14 +1464,18 @@ func (s *session) finishTurn(turnID string, completed appserver.TurnCompleted) *
 
 // turnErrorDetail classifies a turn error, consulting AdditionalDetail and
 // CodexErrorInfo when Message is empty or generic. Detection copies are
-// normalized; emitted diagnostics keep raw text, are scrubbed, then bounded.
+// normalized; emitted diagnostics decode structured JSON, are scrubbed, then
+// bounded.
 func (s *session) turnErrorDetail(turnErr *appserver.TurnError) *harnessv1.ErrorDetail {
 	primary := turnErr.Message
-	extra := visibleTurnErrorExtra(turnErr)
+	extra := s.visibleTurnErrorExtra(turnErr)
 	auxTruncated := turnErrorExtraIndicatesTruncation(turnErr)
 	if strings.TrimSpace(primary) == "" {
 		if strings.TrimSpace(extra) == "" {
 			return nil
+		}
+		if detail, ok := authoritativeTurnErrorAuxDetail(turnErr); ok {
+			return s.finishErrorDetail(detail.GetCategory(), detail.GetHttpStatusCode(), extra)
 		}
 		if auxTruncated {
 			return s.finishErrorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 0, extra)
@@ -1480,14 +1484,17 @@ func (s *session) turnErrorDetail(turnErr *appserver.TurnError) *harnessv1.Error
 		return s.finishErrorDetail(detail.GetCategory(), detail.GetHttpStatusCode(), extra)
 	}
 	primaryDetail := classifyMessage(primary, 0)
-	if !isGenericInternalDetail(primaryDetail) {
+	if !isGenericTurnPrimaryDetail(primaryDetail) {
 		return s.finishErrorDetail(primaryDetail.GetCategory(), primaryDetail.GetHttpStatusCode(), primary)
 	}
+	combined := primary
+	if extra != "" {
+		combined = primary + " | " + extra
+	}
+	if detail, ok := authoritativeTurnErrorAuxDetail(turnErr); ok {
+		return s.finishErrorDetail(detail.GetCategory(), detail.GetHttpStatusCode(), combined)
+	}
 	if auxTruncated {
-		combined := primary
-		if extra != "" {
-			combined = primary + " | " + extra
-		}
 		return s.finishErrorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 0, combined)
 	}
 	return s.finishErrorDetail(primaryDetail.GetCategory(), primaryDetail.GetHttpStatusCode(), primary)
@@ -1497,33 +1504,106 @@ func (s *session) finishErrorDetail(cat harnessv1.ErrorCategory, status int32, r
 	return errorDetail(cat, status, "%s", truncate(s.scrubText(rawMessage), 2000))
 }
 
-func isGenericInternalDetail(detail *harnessv1.ErrorDetail) bool {
-	return detail != nil &&
-		detail.GetCategory() == harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL &&
-		detail.GetHttpStatusCode() == 500
+func isGenericTurnPrimaryDetail(detail *harnessv1.ErrorDetail) bool {
+	if detail == nil {
+		return true
+	}
+	switch detail.GetCategory() {
+	case harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL:
+		return detail.GetHttpStatusCode() == 500
+	case harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT:
+		return detail.GetHttpStatusCode() == 503
+	default:
+		return false
+	}
 }
 
-func visibleTurnErrorExtra(turnErr *appserver.TurnError) string {
+func authoritativeTurnErrorAuxDetail(turnErr *appserver.TurnError) (*harnessv1.ErrorDetail, bool) {
+	for _, candidate := range []string{
+		strings.TrimSpace(turnErr.AdditionalDetail),
+		codexErrorInfoDetectionText(turnErr.CodexErrorInfo),
+	} {
+		if candidate == "" {
+			continue
+		}
+		detail := classifyMessage(candidate, 0)
+		if isPermanentNonTruncationDetail(detail) {
+			return detail, true
+		}
+	}
+	return nil, false
+}
+
+func isPermanentNonTruncationDetail(detail *harnessv1.ErrorDetail) bool {
+	if detail == nil {
+		return false
+	}
+	switch detail.GetCategory() {
+	case harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION,
+		harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION,
+		harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA,
+		harnessv1.ErrorCategory_ERROR_CATEGORY_RATE_LIMIT,
+		harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND,
+		harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
+		harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT:
+		return true
+	case harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL:
+		return detail.GetHttpStatusCode() != 0 && detail.GetHttpStatusCode() != 500
+	default:
+		return false
+	}
+}
+
+func (s *session) visibleTurnErrorExtra(turnErr *appserver.TurnError) string {
 	parts := make([]string, 0, 2)
 	if detail := strings.TrimSpace(turnErr.AdditionalDetail); detail != "" {
-		parts = append(parts, detail)
+		parts = append(parts, s.scrubText(detail))
 	}
-	if info := codexErrorInfoVisibleText(turnErr.CodexErrorInfo); info != "" {
+	if info := s.codexErrorInfoVisibleText(turnErr.CodexErrorInfo); info != "" {
 		parts = append(parts, info)
 	}
 	return strings.Join(parts, " | ")
 }
 
-func codexErrorInfoVisibleText(raw json.RawMessage) string {
+func (s *session) codexErrorInfoVisibleText(raw json.RawMessage) string {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
 		return ""
 	}
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
-		return strings.TrimSpace(text)
+		return strings.TrimSpace(s.scrubText(text))
 	}
-	return trimmed
+	var decoded any
+	if json.Unmarshal(raw, &decoded) != nil {
+		return s.scrubText(trimmed)
+	}
+	marshaled, err := json.Marshal(s.scrubJSONValue(decoded))
+	if err != nil {
+		return s.scrubText(trimmed)
+	}
+	return string(marshaled)
+}
+
+func (s *session) scrubJSONValue(value any) any {
+	switch typed := value.(type) {
+	case string:
+		return s.scrubText(typed)
+	case []any:
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = s.scrubJSONValue(item)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for key, item := range typed {
+			out[s.scrubText(key)] = s.scrubJSONValue(item)
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 func codexErrorInfoDetectionText(raw json.RawMessage) string {

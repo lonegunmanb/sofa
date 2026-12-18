@@ -226,9 +226,16 @@ _EXPLICIT_STATUS_PATTERNS = (
     ),
 )
 
+_LEADING_QUANTITY_UNIT = re.compile(
+    r"^\s*[45][0-9]{2}\s+(?:tokens?|chars?|characters?|bytes?)\b"
+)
+
 
 def _explicit_http_status(lower: str) -> int:
-    for pattern in _EXPLICIT_STATUS_PATTERNS:
+    skip_leading_quantity = bool(_LEADING_QUANTITY_UNIT.match(lower))
+    for index, pattern in enumerate(_EXPLICIT_STATUS_PATTERNS):
+        if index == 1 and skip_leading_quantity:
+            continue
         match = pattern.search(lower)
         if match:
             return int(match.group(1))
@@ -250,6 +257,13 @@ def _skip_reason_value_padding(value: str, cursor: int) -> int:
     return cursor
 
 
+_REASON_VALUE_DELIMITERS = frozenset(" \t\n\r\"'`,;}])|.!?")
+
+
+def _is_reason_value_boundary(value: str, index: int) -> bool:
+    return index >= len(value) or value[index] in _REASON_VALUE_DELIMITERS
+
+
 def _contains_reason_value(lower: str, field: str) -> bool:
     search = 0
     while True:
@@ -267,7 +281,7 @@ def _contains_reason_value(lower: str, field: str) -> bool:
             if not lower.startswith(value, cursor):
                 continue
             end = cursor + len(value)
-            if end == len(lower) or not _is_identifier_char(lower[end]):
+            if _is_reason_value_boundary(lower, end):
                 return True
 
 
@@ -281,29 +295,73 @@ def _clause_around(value: str, start: int, end: int) -> str:
     return value[left:right]
 
 
+_RATE_LIMIT_PHRASES = (
+    "exceeded rate limits",
+    "exceeded rate limit",
+    "exceeded rate_limit",
+    "exceeded rate_limits",
+    "exceeded rate-limit",
+    "exceeded rate-limits",
+    "rate limits exceeded",
+    "rate limit exceeded",
+    "rate_limit exceeded",
+    "rate_limits exceeded",
+    "rate-limit exceeded",
+    "rate-limits exceeded",
+    "rate_limit_exceeded",
+    "rate_limits_exceeded",
+    "rate limit reached",
+    "rate limits reached",
+    "rate_limit reached",
+    "rate-limit reached",
+    "rate limit hit",
+    "rate limits hit",
+    "rate_limit hit",
+    "rate-limit hit",
+    "rate limit",
+    "rate limits",
+    "rate_limit",
+    "rate_limits",
+    "rate-limit",
+    "rate-limits",
+    "too many requests",
+)
+
+
 def _has_output_truncation_context(clause: str) -> bool:
-    for context in (
-        "truncat",
-        "exceed",
-        "limit",
-        "reached",
-        "hit",
-        "incomplete",
-        "cut off",
-        "stopped",
-        "length",
-        "ceiling",
-    ):
-        search = 0
-        while True:
-            index = clause.find(context, search)
-            if index < 0:
-                break
-            search = index + len(context)
-            if context == "limit" and clause[:index].endswith(("rate ", "rate_", "rate-")):
-                continue
+    for phrase in _RATE_LIMIT_PHRASES:
+        clause = clause.replace(phrase, " ")
+    if any(_contains_word_prefix(clause, prefix) for prefix in ("truncat", "exceed", "limit")):
+        return True
+    return any(
+        _contains_word(clause, word)
+        for word in ("reached", "hit", "incomplete", "cut off", "stopped", "length", "ceiling")
+    )
+
+
+def _contains_word_prefix(value: str, prefix: str) -> bool:
+    search = 0
+    while True:
+        index = value.find(prefix, search)
+        if index < 0:
+            return False
+        if index == 0 or not _is_identifier_char(value[index - 1]):
             return True
-    return False
+        search = index + 1
+
+
+def _contains_word(value: str, word: str) -> bool:
+    search = 0
+    while True:
+        index = value.find(word, search)
+        if index < 0:
+            return False
+        end = index + len(word)
+        if (index == 0 or not _is_identifier_char(value[index - 1])) and (
+            end == len(value) or not _is_identifier_char(value[end])
+        ):
+            return True
+        search = index + 1
 
 
 def _contains_output_token_truncation(lower: str, field: str) -> bool:
@@ -412,6 +470,26 @@ def _has_rate_limit_signal(lower: str) -> bool:
     )
 
 
+_PERMANENT_STATUS_CATEGORIES = {
+    401: harness_pb2.ERROR_CATEGORY_AUTHENTICATION,
+    402: harness_pb2.ERROR_CATEGORY_QUOTA,
+    403: harness_pb2.ERROR_CATEGORY_AUTHORIZATION,
+    429: harness_pb2.ERROR_CATEGORY_RATE_LIMIT,
+}
+
+
+def _permanent_status_category(*statuses: int) -> tuple[int, int]:
+    for status in statuses:
+        category = _PERMANENT_STATUS_CATEGORIES.get(status)
+        if category is not None:
+            return category, status
+    return 0, 0
+
+
+def _is_permanent_text_4xx(status: int) -> bool:
+    return 400 <= status < 500 and status not in (408, 429)
+
+
 def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_pb2.ErrorDetail:
     """Map Python/SDK/HTTP exceptions into deterministic harness ErrorDetail."""
     try:
@@ -421,9 +499,9 @@ def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_
         if aborted or isinstance(exc, asyncio.CancelledError):
             return _error_detail(harness_pb2.ERROR_CATEGORY_INTERNAL, 0, msg or "turn aborted")
 
-        status_code = _exception_status_code(exc)
-        if status_code == 0:
-            status_code = _explicit_http_status(lower)
+        structured_status = _exception_status_code(exc)
+        text_status = _explicit_http_status(lower)
+        status_code = structured_status or text_status
 
         if is_output_truncated_message(lower):
             return _error_detail(harness_pb2.ERROR_CATEGORY_INTERNAL, 0, msg)
@@ -433,13 +511,19 @@ def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_
                 harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND, status_code or 404, msg
             )
 
-        if status_code == 401 or _has_auth_signal(lower):
+        permanent_category, permanent_status = _permanent_status_category(
+            structured_status, text_status
+        )
+        if permanent_category:
+            return _error_detail(permanent_category, permanent_status, msg)
+
+        if _has_auth_signal(lower):
             return _error_detail(
                 harness_pb2.ERROR_CATEGORY_AUTHENTICATION, status_code or 401, msg
             )
-        if status_code == 429 or _has_rate_limit_signal(lower):
+        if _has_rate_limit_signal(lower):
             return _error_detail(harness_pb2.ERROR_CATEGORY_RATE_LIMIT, status_code or 429, msg)
-        if status_code == 403 or any(
+        if any(
             needle in lower for needle in ("authorization", "forbidden", "permission denied")
         ):
             return _error_detail(
@@ -455,6 +539,9 @@ def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_
                 else harness_pb2.ERROR_CATEGORY_INTERNAL
             )
             return _error_detail(category, 400, msg)
+
+        if _is_permanent_text_4xx(text_status):
+            return _error_detail(harness_pb2.ERROR_CATEGORY_INTERNAL, text_status, msg)
 
         if any(
             needle in lower
