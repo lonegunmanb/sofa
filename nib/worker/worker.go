@@ -17,6 +17,12 @@ import (
 )
 
 // NewTaskWorker validates options and builds a worker with an empty active set.
+func (w *TaskWorker) warnf(format string, args ...any) {
+	if w != nil && w.opts.Warnf != nil {
+		w.opts.Warnf(format, args...)
+	}
+}
+
 func NewTaskWorker(opts Options) (*TaskWorker, error) {
 	if opts.Registry == nil {
 		return nil, ErrNoRegistryClient

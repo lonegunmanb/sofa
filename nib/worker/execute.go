@@ -474,13 +474,27 @@ type taskRuntime struct {
 	proxy      *llmproxy.Attempt
 	sessions   *executor.SessionRegistry
 	hostHelper *hostHelperState
+	blobStore  blob.Store
 }
 
 func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
 	var archive *nodeLogArchiveSink
 	runID, nodeAddr, epoch := assignmentRouting(act.assign)
-	if w.opts.BlobStore != nil && runID != "" && nodeAddr != "" {
-		archive = newNodeLogArchiveSink(w.opts.BlobStore, w.opts.Clock, w.processID, runID, nodeAddr, epoch)
+	store := w.opts.BlobStore
+	if store == nil && w.opts.TaskBlobStore != nil && runID != "" && nodeAddr != "" {
+		ctx := act.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		resolved, err := w.opts.TaskBlobStore(ctx, runID, nodeAddr, epoch)
+		if err != nil {
+			w.warnf("resolve task blob store: %v", err)
+		} else {
+			store = resolved
+		}
+	}
+	if runID != "" && nodeAddr != "" {
+		archive = newNodeLogArchiveSink(store, w.opts.Clock, w.processID, runID, nodeAddr, epoch)
 	}
 	rt := &taskRuntime{
 		worker:     w,
@@ -493,6 +507,7 @@ func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
 		proxy:      act.proxy,
 		sessions:   act.sessions,
 		hostHelper: newHostHelperState(),
+		blobStore:  store,
 	}
 	rt.cp = &taskCheckpointStore{
 		worker:  w,
@@ -613,7 +628,9 @@ func (r *taskRuntime) finalizeEvents() {
 		_ = r.events.Finalize(ctx)
 	}
 	if r.archive != nil {
-		_ = r.archive.finalize(ctx)
+		if err := r.archive.finalize(ctx); err != nil {
+			r.worker.warnf("node log archive failed: %v", err)
+		}
 	}
 }
 
@@ -625,10 +642,10 @@ func (r *taskRuntime) Secrets() executor.SecretAccess {
 }
 
 func (r *taskRuntime) Artifacts() executor.ArtifactStore {
-	if r.worker.opts.BlobStore == nil {
+	if r.blobStore == nil {
 		return nil
 	}
-	return blobArtifactStore{Store: r.worker.opts.BlobStore}
+	return blobArtifactStore{Store: r.blobStore}
 }
 
 type blobArtifactStore struct {

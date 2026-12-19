@@ -795,7 +795,8 @@ func newEmbeddedNibWorker(
 			inner:  nibworker.DaprRegistryClient{ClientProvider: cpClientProvider},
 			signal: registration,
 		},
-		Tasks: nibworker.DaprTaskClient{ClientProvider: cpClientProvider},
+		Tasks:            nibworker.DaprTaskClient{ClientProvider: cpClientProvider},
+		SidecarEventSink: nibworker.DaprSidecarEventSink{ClientProvider: cpClientProvider},
 		SecretResolver: configBackedSecretResolver{
 			clientProvider: cpClientProvider,
 			lookupEnv:      os.LookupEnv,

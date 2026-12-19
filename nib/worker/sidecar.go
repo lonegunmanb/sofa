@@ -10,6 +10,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/redact"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/lonegunmanb/sofa/nib/worker/secrets"
 )
 
 const (
@@ -25,6 +26,19 @@ const (
 	DefaultSidecarTurnTimeout      = 10 * time.Minute
 	DefaultSidecarIdleTimeout      = 10 * time.Minute
 	DefaultSidecarLifecycleTimeout = 30 * time.Second
+
+	SidecarTurnRunning   = "running"
+	SidecarTurnCompleted = "completed"
+	SidecarTurnFailed    = "failed"
+
+	SidecarEventTurnStarted    = "sidecar.turn_started"
+	SidecarEventTurnCompleted  = "sidecar.turn_completed"
+	SidecarEventTurnFailed     = "sidecar.turn_failed"
+	SidecarEventDelta          = "sidecar.delta"
+	SidecarEventReasoningDelta = "sidecar.reasoning_delta"
+	SidecarEventToolStart      = "sidecar.tool_start"
+	SidecarEventToolComplete   = "sidecar.tool_complete"
+	SidecarEventSessionClosed  = "sidecar.session_closed"
 )
 
 var (
@@ -167,21 +181,21 @@ type SidecarResetResponse struct {
 
 // SidecarEvent is one streaming sidecar event published to SidecarEventsTopic.
 type SidecarEvent struct {
-	RunID            string `json:"run_id"`
-	NodeAddr         string `json:"node_addr"`
-	Epoch            int64  `json:"epoch"`
-	Kind             string `json:"kind"`
-	TurnID           string `json:"turn_id,omitempty"`
-	SidecarSessionID string `json:"sidecar_session_id,omitempty"`
-	SourceRole       string `json:"source_role,omitempty"`
-	SourceSessionID  string `json:"source_session_id,omitempty"`
-	ToolCallID       string `json:"tool_call_id,omitempty"`
-	ToolName         string `json:"tool_name,omitempty"`
-	SessionRole      string `json:"session_role,omitempty"`
-	SessionID        string `json:"session_id,omitempty"`
-	Text             string `json:"text,omitempty"`
-	Error            string `json:"error,omitempty"`
-	TimestampUnix    int64  `json:"timestamp_unix_nano,omitempty"`
+	RunID            string    `json:"run_id"`
+	NodeAddr         string    `json:"node_addr"`
+	Epoch            int64     `json:"epoch"`
+	Kind             string    `json:"kind"`
+	TurnID           string    `json:"turn_id,omitempty"`
+	SidecarSessionID string    `json:"sidecar_session_id,omitempty"`
+	SourceRole       string    `json:"source_role,omitempty"`
+	SourceSessionID  string    `json:"source_session_id,omitempty"`
+	ToolCallID       string    `json:"tool_call_id,omitempty"`
+	ToolName         string    `json:"tool_name,omitempty"`
+	SessionRole      string    `json:"session_role,omitempty"`
+	SessionID        string    `json:"session_id,omitempty"`
+	Text             string    `json:"text,omitempty"`
+	Error            string    `json:"error,omitempty"`
+	Timestamp        time.Time `json:"timestamp"`
 }
 
 // SidecarEventSink publishes sidecar streaming events. Nil disables publishing.
@@ -248,6 +262,7 @@ type SidecarNodeRegistration struct {
 	Context  context.Context
 	Sessions *executor.SessionRegistry
 	Redactor *redact.Redactor
+	Secrets  *secrets.ResolvedSecrets
 }
 
 type sidecarSlot struct {
@@ -257,15 +272,32 @@ type sidecarSlot struct {
 	ctx      context.Context
 	sessions *executor.SessionRegistry
 	redactor *redact.Redactor
+	secrets  *secrets.ResolvedSecrets
+
+	opMu chan struct{}
 
 	mu       sync.Mutex
+	claim    *sidecarClaim
 	session  SidecarSession
 	role     string
 	sourceID string
 	turns    []SidecarTurnRecord
-	turnKey  map[string]int
+	idleSeq  uint64
 	idle     *time.Timer
-	running  int
+	removed  bool
+}
+
+func (s *sidecarSlot) scrubStrict(value string) string {
+	if s == nil || value == "" {
+		return value
+	}
+	if s.secrets != nil {
+		return s.secrets.ScrubStrict(value)
+	}
+	if s.redactor != nil {
+		return s.redactor.ScrubStrict(value)
+	}
+	return value
 }
 
 // SidecarManager owns the single read-only sidecar session of every running node execution.
@@ -329,7 +361,8 @@ func (m *SidecarManager) RegisterNode(reg SidecarNodeRegistration) {
 		ctx:      ctx,
 		sessions: reg.Sessions,
 		redactor: redactor,
-		turnKey:  make(map[string]int),
+		secrets:  reg.Secrets,
+		opMu:     make(chan struct{}, 1),
 	}
 	m.mu.Lock()
 	if m.nodes == nil {
@@ -382,116 +415,82 @@ func (m *SidecarManager) CleanupAll() {
 	}
 }
 
-func (m *SidecarManager) shutdownSlot(slot *sidecarSlot) {
-	if slot == nil {
-		return
-	}
-	slot.mu.Lock()
-	session := slot.session
-	slot.session = nil
-	if slot.idle != nil {
-		slot.idle.Stop()
-		slot.idle = nil
-	}
-	slot.mu.Unlock()
-	if session != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), m.lifecycleTimeout)
-		defer cancel()
-		_ = session.Close(ctx)
-	}
-}
-
-func normalizeSidecarAskInput(req SidecarAskRequest) (role, runID, nodeAddr string, err error) {
-	if strings.TrimSpace(req.Question) == "" && strings.TrimSpace(req.LLMQuestion) == "" {
-		return "", "", "", NewSidecarError(SidecarErrorInvalidArgument, ErrSidecarInvalidArgument, "question is required")
-	}
-	role = strings.ToLower(strings.TrimSpace(req.SessionRole))
+func normalizeSidecarRequestRole(role string) (string, error) {
+	role = strings.ToLower(strings.TrimSpace(role))
 	if role != "" && role != "work" && role != "qc" {
-		return "", "", "", NewSidecarError(SidecarErrorInvalidArgument, ErrSidecarInvalidArgument, "session_role must be work or qc")
+		return "", NewSidecarError(SidecarErrorInvalidArgument, ErrSidecarInvalidArgument, "session_role must be work or qc")
 	}
-	runID, nodeAddr = strings.TrimSpace(req.RunID), strings.TrimSpace(req.NodeAddr)
-	if runID == "" || nodeAddr == "" {
-		return "", "", "", NewSidecarError(SidecarErrorInvalidArgument, ErrSidecarInvalidArgument, "run_id and node_addr are required")
-	}
-	return role, runID, nodeAddr, nil
+	return role, nil
 }
 
 // Ask accepts one operator question against a running node's live sidecar session.
 func (m *SidecarManager) Ask(ctx context.Context, req SidecarAskRequest) (SidecarAskResponse, error) {
 	resp := SidecarAskResponse{}
 	question := req.Question
-	role, runID, nodeAddr, err := normalizeSidecarAskInput(req)
+	if strings.TrimSpace(question) == "" && strings.TrimSpace(req.LLMQuestion) == "" {
+		return resp, NewSidecarError(SidecarErrorInvalidArgument, ErrSidecarInvalidArgument, "question is required")
+	}
+	role, err := normalizeSidecarRequestRole(req.SessionRole)
 	if err != nil {
 		return resp, err
 	}
-	slot := m.slot(runID, nodeAddr, req.Epoch)
+	slot := m.slot(req.RunID, req.NodeAddr, req.Epoch)
 	if slot == nil {
 		return resp, NewSidecarError(SidecarErrorNodeNotRunning, ErrSidecarNodeNotRunning)
+	}
+	if !req.Reset && role != "" {
+		if busyRole, busy := slot.busyRole(); busy && busyRole == role {
+			return resp, NewSidecarError(SidecarErrorBusy, ErrSidecarBusy)
+		}
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	rec, err := resolveSidecarRecord(slot, role)
-	if err != nil {
-		return resp, err
+	opCtx, cancel := context.WithTimeout(context.Background(), m.lifecycleTimeout)
+	acquireErr := slot.acquireOp(opCtx)
+	cancel()
+	if acquireErr != nil {
+		return resp, NewSidecarError(SidecarErrorBusy, ErrSidecarBusy, "sidecar slot is busy")
 	}
-	role = normalizeSidecarRecordRole(rec.Role)
+	claim, opened, claimErr := m.claimSlot(slot, role, req.Reset, question, req.LLMQuestion)
+	slot.releaseOp()
+	if claimErr != nil {
+		return resp, claimErr
+	}
+	return m.waitClaimOpened(ctx, claim, opened, resp)
+}
 
-	slot.mu.Lock()
-	if slot.running > 0 {
-		busyRole := slot.role
-		slot.mu.Unlock()
-		if !req.Reset {
-			if busyRole == role {
-				return resp, NewSidecarError(SidecarErrorBusy, ErrSidecarBusy)
-			}
+func (m *SidecarManager) waitClaimOpened(
+	ctx context.Context,
+	claim *sidecarClaim,
+	opened <-chan sidecarOpened,
+	resp SidecarAskResponse,
+) (SidecarAskResponse, error) {
+	select {
+	case info := <-opened:
+		return sidecarOpenedResponse(resp, info)
+	case <-claim.done:
+		select {
+		case info := <-opened:
+			return sidecarOpenedResponse(resp, info)
+		default:
+			return resp, NewSidecarError(SidecarErrorBusy, ErrSidecarBusy, "sidecar fork was cancelled")
 		}
-	} else {
-		slot.mu.Unlock()
+	case <-ctx.Done():
+		claim.cancel()
+		return resp, NewSidecarError(SidecarErrorBusy, ErrSidecarBusy, "sidecar fork was cancelled")
 	}
-	if err := m.replaceSession(ctx, slot, req.Reset, role); err != nil {
-		return resp, err
-	}
+}
 
-	slot.mu.Lock()
-	if slot.role != role {
-		slot.mu.Unlock()
-		return resp, NewSidecarError(SidecarErrorBusy, ErrSidecarBusy)
+func sidecarOpenedResponse(resp SidecarAskResponse, info sidecarOpened) (SidecarAskResponse, error) {
+	if info.err != nil {
+		return resp, info.err
 	}
-	sessionID := ""
-	if slot.session != nil {
-		sessionID = slot.session.ID()
-	}
-	turnID := fmt.Sprintf("sturn-%d", time.Now().UnixNano())
-	turn := SidecarTurnRecord{
-		TurnID:           turnID,
-		SidecarSessionID: sessionID,
-		SourceRole:       role,
-		SourceSessionID:  rec.SessionID,
-		Question:         slot.redactor.Scrub(question),
-		Status:           "running",
-		StartedAt:        time.Now().UTC(),
-	}
-	slot.turnKey[turnID] = len(slot.turns)
-	slot.turns = append(slot.turns, turn)
-	slot.running++
-	session := slot.session
-	slot.mu.Unlock()
-
-	if session == nil {
-		return resp, NewSidecarError(SidecarErrorUnsupported, ErrSidecarUnsupported)
-	}
-	prompt := req.LLMQuestion
-	if strings.TrimSpace(prompt) == "" {
-		prompt = req.Question
-	}
-	go m.runTurn(slot, session, turnID, prompt)
-	return SidecarAskResponse{
-		TurnID:           turnID,
-		SidecarSessionID: sessionID,
-		SourceRole:       role,
-		SourceSessionID:  rec.SessionID,
-	}, nil
+	resp.TurnID = info.turnID
+	resp.SidecarSessionID = info.sessionID
+	resp.SourceRole = info.role
+	resp.SourceSessionID = info.sourceID
+	return resp, nil
 }
 
 func normalizeSidecarRecordRole(role string) string {
@@ -500,129 +499,6 @@ func normalizeSidecarRecordRole(role string) string {
 		return "work"
 	}
 	return role
-}
-
-func resolveSidecarRecord(slot *sidecarSlot, role string) (executor.SessionRegistration, error) {
-	var registrations []executor.SessionRegistration
-	if slot != nil && slot.sessions != nil {
-		registrations = slot.sessions.Snapshot()
-	}
-	if len(registrations) == 0 {
-		return executor.SessionRegistration{}, NewSidecarError(SidecarErrorSessionNotFound, ErrSidecarSessionNotFound)
-	}
-	var chosen *executor.SessionRegistration
-	for i := range registrations {
-		normalized := normalizeSidecarRecordRole(registrations[i].Role)
-		if role == "" || normalized == role {
-			chosen = &registrations[i]
-			if role != "" {
-				break
-			}
-		}
-	}
-	if chosen == nil {
-		return executor.SessionRegistration{}, NewSidecarError(SidecarErrorSessionNotFound, ErrSidecarSessionNotFound)
-	}
-	if !chosen.SupportsSessionFork {
-		return executor.SessionRegistration{}, NewSidecarError(SidecarErrorUnsupported, ErrSidecarUnsupported)
-	}
-	return *chosen, nil
-}
-
-func (m *SidecarManager) replaceSession(ctx context.Context, slot *sidecarSlot, reset bool, role string) error {
-	slot.mu.Lock()
-	existing := slot.session
-	existingRole := slot.role
-	slot.mu.Unlock()
-	if existing != nil && !reset && existingRole == role {
-		return nil
-	}
-	if existing != nil {
-		closeCtx, cancel := context.WithTimeout(context.Background(), m.lifecycleTimeout)
-		_ = existing.Close(closeCtx)
-		cancel()
-		slot.mu.Lock()
-		if slot.session == existing {
-			slot.session = nil
-			slot.role = ""
-			slot.sourceID = ""
-		}
-		slot.mu.Unlock()
-	}
-	rec, err := resolveSidecarRecord(slot, role)
-	if err != nil {
-		return err
-	}
-	openCtx, cancel := context.WithTimeout(ctx, m.lifecycleTimeout)
-	defer cancel()
-	session, err := m.opener.Open(openCtx, SidecarOpenRecord{
-		Role:                rec.Role,
-		SessionID:           rec.SessionID,
-		SupportsSessionFork: rec.SupportsSessionFork,
-		HarnessName:         rec.HarnessName,
-		RecordJSON:          append([]byte(nil), rec.RecordJSON...),
-	})
-	if err != nil {
-		if _, ok := SidecarErrorCode(err); ok {
-			return err
-		}
-		return NewSidecarError(SidecarErrorInternal, err)
-	}
-	slot.mu.Lock()
-	slot.session = session
-	slot.role = role
-	slot.sourceID = rec.SessionID
-	slot.mu.Unlock()
-	return nil
-}
-
-func (m *SidecarManager) runTurn(slot *sidecarSlot, session SidecarSession, turnID, prompt string) {
-	ctx, cancel := context.WithTimeout(slot.ctx, m.turnTimeout)
-	defer cancel()
-	m.publish(slot, turnID, "sidecar.turn_started", "", "")
-	summary, err := session.RunTurn(ctx, prompt, func(ev SidecarStreamEvent) {
-		kind := ev.Kind
-		if !strings.HasPrefix(kind, "sidecar.") {
-			kind = sidecarStreamKind(ev.Kind)
-		}
-		text := ev.Text
-		if slot.redactor != nil {
-			text = slot.redactor.Scrub(text)
-		}
-		m.publishEvent(slot, SidecarEvent{
-			Kind:             kind,
-			TurnID:           turnID,
-			SidecarSessionID: session.ID(),
-			ToolCallID:       ev.ToolCallID,
-			ToolName:         ev.ToolName,
-			SessionRole:      ev.SessionRole,
-			SessionID:        ev.SessionID,
-			Text:             text,
-			Error:            ev.Error,
-			TimestampUnix:    ev.TimestampUnix,
-		})
-	})
-	slot.mu.Lock()
-	if idx, ok := slot.turnKey[turnID]; ok {
-		slot.turns[idx].Answer = slot.redactor.Scrub(summary.FinalContent)
-		now := time.Now().UTC()
-		slot.turns[idx].CompletedAt = &now
-		if err != nil {
-			slot.turns[idx].Status = "failed"
-			code, message := sidecarErrorCode(err)
-			_ = code
-			slot.turns[idx].Error = message
-		} else {
-			slot.turns[idx].Status = "completed"
-		}
-	}
-	slot.running--
-	slot.mu.Unlock()
-	if err != nil {
-		m.publish(slot, turnID, "sidecar.turn_failed", "", err.Error())
-		return
-	}
-	m.publish(slot, turnID, "sidecar.turn_completed", summary.FinalContent, "")
 }
 
 func sidecarStreamKind(kind string) string {
@@ -641,30 +517,6 @@ func sidecarStreamKind(kind string) string {
 		}
 		return kind
 	}
-}
-
-func (m *SidecarManager) publish(slot *sidecarSlot, turnID, kind, text, errText string) {
-	m.publishEvent(slot, SidecarEvent{
-		Kind:   kind,
-		TurnID: turnID,
-		Text:   text,
-		Error:  errText,
-	})
-}
-
-func (m *SidecarManager) publishEvent(slot *sidecarSlot, ev SidecarEvent) {
-	if m == nil || m.eventSink == nil || slot == nil {
-		return
-	}
-	ev.RunID = slot.runID
-	ev.NodeAddr = slot.nodeAddr
-	ev.Epoch = slot.epoch
-	if ev.TimestampUnix == 0 {
-		ev.TimestampUnix = time.Now().UnixNano()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = m.eventSink.EmitSidecarEvent(ctx, ev)
 }
 
 // Get projects the sidecar state of one node execution.
@@ -687,6 +539,11 @@ func (m *SidecarManager) Get(_ context.Context, req SidecarGetRequest) (SidecarG
 	session := slot.session
 	turns := append([]SidecarTurnRecord(nil), slot.turns...)
 	slot.mu.Unlock()
+	for i := range turns {
+		turns[i].Question = slot.scrubStrict(turns[i].Question)
+		turns[i].Answer = slot.scrubStrict(turns[i].Answer)
+		turns[i].Error = slot.scrubStrict(turns[i].Error)
+	}
 	if session != nil {
 		resp.Running = true
 		resp.SessionID = session.ID()
@@ -725,6 +582,7 @@ func (w *TaskWorker) registerSidecarNode(act *activeTask) {
 		Context:  act.ctx,
 		Sessions: act.sessions,
 		Redactor: redact.New(nil),
+		Secrets:  act.secrets,
 	})
 }
 
@@ -749,17 +607,12 @@ func (m *SidecarManager) Reset(_ context.Context, req SidecarResetRequest) (Side
 	if slot == nil {
 		return SidecarResetResponse{}, nil
 	}
-	slot.mu.Lock()
-	session := slot.session
-	slot.session = nil
-	slot.role = ""
-	slot.sourceID = ""
-	slot.mu.Unlock()
-	if session == nil {
-		return SidecarResetResponse{}, nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), m.lifecycleTimeout)
+	opCtx, cancel := context.WithTimeout(context.Background(), m.lifecycleTimeout)
 	defer cancel()
-	_ = session.Close(ctx)
-	return SidecarResetResponse{Closed: true}, nil
+	if err := slot.acquireOp(opCtx); err != nil {
+		return SidecarResetResponse{}, NewSidecarError(SidecarErrorBusy, ErrSidecarBusy, "sidecar slot is busy")
+	}
+	closed := m.preemptSlot(slot)
+	slot.releaseOp()
+	return SidecarResetResponse{Closed: closed}, nil
 }

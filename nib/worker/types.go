@@ -72,15 +72,19 @@ type Capacity struct {
 
 // Options configures a TaskWorker.
 type Options struct {
-	ProcessID          string
-	AppID              string
-	Executors          executor.ExecutorRegistry
-	Capacity           Capacity
-	Taints             []string
-	HeartbeatInterval  time.Duration
-	Registry           RegistryClient
-	Tasks              TaskClient
-	BlobStore          blob.Store
+	ProcessID         string
+	AppID             string
+	Executors         executor.ExecutorRegistry
+	Capacity          Capacity
+	Taints            []string
+	HeartbeatInterval time.Duration
+	Registry          RegistryClient
+	Tasks             TaskClient
+	BlobStore         blob.Store
+	// TaskBlobStore resolves an authorized per-task blob store when no global
+	// BlobStore is configured. The resolver must return a store scoped to the
+	// exact task shard; nil leaves archival disabled.
+	TaskBlobStore      func(ctx context.Context, runID, nodeAddr string, epoch uint64) (blob.Store, error)
 	SecretResolver     secrets.SecretResolver
 	HostHelpers        map[string]HostHelperRegistration
 	LLMProxy           *LLMProxyOptions

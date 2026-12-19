@@ -176,6 +176,7 @@ func startStandaloneWorker(
 		PluginDir:              strings.TrimSpace(cfg.pluginDir),
 		Registry:               nibworker.DaprRegistryClient{ClientProvider: cpClientProvider},
 		Tasks:                  nibworker.DaprTaskClient{ClientProvider: cpClientProvider},
+		SidecarEventSink:       nibworker.DaprSidecarEventSink{ClientProvider: cpClientProvider},
 		SecretResolver: configBackedSecretResolver{
 			clientProvider: cpClientProvider,
 			lookupEnv:      os.LookupEnv,

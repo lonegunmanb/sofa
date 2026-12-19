@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -14,7 +15,15 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
+)
+
+const (
+	nodeLogPrimaryBudgetBytes   = 16 << 20
+	nodeLogMetadataBudgetBytes  = 1 << 20
+	nodeLogReasoningBudgetBytes = 4 << 20
+	logTruncationMarkerKind     = "log_truncated"
 )
 
 // nodeLogArchiveRecord mirrors the JSONL node log event schema read by the
@@ -53,23 +62,26 @@ type nodeLogArchivePayload struct {
 }
 
 type nodeLogArchiveSink struct {
-	mu         sync.Mutex
-	store      blob.Store
-	key        string
-	processID  string
-	runID      string
-	nodeAddr   string
-	epoch      uint64
-	clock      func() time.Time
-	records    []nodeLogArchiveRecord
-	lastByKind map[string]int
-	closed     bool
+	mu               sync.Mutex
+	store            blob.Store
+	key              string
+	processID        string
+	runID            string
+	nodeAddr         string
+	epoch            uint64
+	clock            func() time.Time
+	records          []nodeLogArchiveRecord
+	lastByKind       map[string]int
+	closed           bool
+	primaryBytes     int
+	metadataBytes    int
+	reasoningBytes   int
+	suppressed       int
+	truncationMarked bool
+	archiveErr       error
 }
 
 func newNodeLogArchiveSink(store blob.Store, clock func() time.Time, processID, runID, nodeAddr string, epoch uint64) *nodeLogArchiveSink {
-	if store == nil {
-		return nil
-	}
 	if clock == nil {
 		clock = func() time.Time { return time.Now().UTC() }
 	}
@@ -85,7 +97,7 @@ func newNodeLogArchiveSink(store blob.Store, clock func() time.Time, processID, 
 }
 
 func (s *nodeLogArchiveSink) Emit(_ context.Context, event executor.Event) error {
-	if s == nil || s.store == nil {
+	if s == nil {
 		return nil
 	}
 	eventType := strings.TrimSpace(event.Type)
@@ -105,12 +117,106 @@ func (s *nodeLogArchiveSink) Emit(_ context.Context, event executor.Event) error
 		s.mergeStreamTailLocked(eventType, record.Text)
 		return nil
 	}
+	s.appendRecordLocked(record)
+	return nil
+}
+
+func (s *nodeLogArchiveSink) appendRecordLocked(record nodeLogArchiveRecord) {
+	cost := estimatedRecordBytes(record)
+	structural := isStructuralLogRecord(record)
+	if isReasoningLogRecord(record) && record.Text != "" {
+		if s.reasoningBytes+cost > nodeLogReasoningBudgetBytes {
+			if record.Usage != nil {
+				usageOnly := record
+				usageOnly.Text = ""
+				s.appendStructuralLocked(usageOnly, estimatedRecordBytes(usageOnly))
+			}
+			s.markSuppressedLocked(record)
+			return
+		}
+		s.reasoningBytes += cost
+	}
+	if structural {
+		s.appendStructuralLocked(record, cost)
+		return
+	}
+	if s.primaryBytes+cost > nodeLogPrimaryBudgetBytes {
+		s.markSuppressedLocked(record)
+		return
+	}
+	s.primaryBytes += cost
+	s.storeRecordLocked(record)
+}
+
+func (s *nodeLogArchiveSink) appendStructuralLocked(record nodeLogArchiveRecord, cost int) {
+	if s.metadataBytes+cost > nodeLogMetadataBudgetBytes {
+		s.markSuppressedLocked(record)
+		return
+	}
+	s.metadataBytes += cost
+	s.storeRecordLocked(record)
+}
+
+func (s *nodeLogArchiveSink) storeRecordLocked(record nodeLogArchiveRecord) {
 	if s.lastByKind == nil {
 		s.lastByKind = make(map[string]int)
 	}
 	s.records = append(s.records, record)
 	s.lastByKind[record.Kind] = len(s.records) - 1
-	return nil
+}
+
+func (s *nodeLogArchiveSink) markSuppressedLocked(record nodeLogArchiveRecord) {
+	s.suppressed++
+	if s.truncationMarked {
+		return
+	}
+	s.truncationMarked = true
+	s.storeRecordLocked(s.truncationRecordLocked(fmt.Sprintf(
+		"streaming log text truncated at %d bytes; structural events continue within the %d byte metadata allowance",
+		nodeLogPrimaryBudgetBytes, nodeLogMetadataBudgetBytes)))
+	s.lastByKind[record.Kind] = -1
+}
+
+func (s *nodeLogArchiveSink) truncationRecordLocked(text string) nodeLogArchiveRecord {
+	return nodeLogArchiveRecord{
+		Timestamp: s.clock().UTC(),
+		RunID:     s.runID,
+		NodeAddr:  s.nodeAddr,
+		Epoch:     s.epoch,
+		ProcessID: s.processID,
+		Kind:      logTruncationMarkerKind,
+		Text:      text,
+	}
+}
+
+func estimatedRecordBytes(record nodeLogArchiveRecord) int {
+	line, err := json.Marshal(record)
+	if err != nil {
+		return len(record.Text) + len(record.Error) + 256
+	}
+	return len(line) + 1
+}
+
+func isReasoningLogRecord(record nodeLogArchiveRecord) bool {
+	return strings.Contains(strings.ToLower(record.Kind), "reasoning")
+}
+
+func isStructuralLogRecord(record nodeLogArchiveRecord) bool {
+	if record.Usage != nil || record.Kind == logTruncationMarkerKind {
+		return true
+	}
+	switch record.Kind {
+	case "assistant_message", "assistant_usage",
+		"tool_execution_start", "tool_execution_complete",
+		"tool_start", "tool_output", "tool_complete", "tool_shell_output",
+		"gatekeeper_start", "gatekeeper_result", "gatekeeper_failure",
+		"compaction_completed", "session_warning", "session_idle",
+		"subagent_started", "subagent_completed", "subagent_failed",
+		"human_interjection", "board_message":
+		return true
+	default:
+		return false
+	}
 }
 
 // mergeStreamTailLocked folds a scrubbing sink's synthetic streaming tail
@@ -126,7 +232,37 @@ func (s *nodeLogArchiveSink) mergeStreamTailLocked(eventType, tailText string) {
 	if !ok || index < 0 || index >= len(s.records) {
 		return
 	}
-	s.records[index].Text += tailText
+	record := &s.records[index]
+	oldCost := estimatedRecordBytes(*record)
+	record.Text += tailText
+	newCost := estimatedRecordBytes(*record)
+	delta := newCost - oldCost
+	if delta <= 0 {
+		return
+	}
+	switch {
+	case isReasoningLogRecord(*record):
+		if s.reasoningBytes+delta > nodeLogReasoningBudgetBytes {
+			record.Text = record.Text[:len(record.Text)-len(tailText)]
+			s.markSuppressedLocked(*record)
+			return
+		}
+		s.reasoningBytes += delta
+	case isStructuralLogRecord(*record):
+		if s.metadataBytes+delta > nodeLogMetadataBudgetBytes {
+			record.Text = record.Text[:len(record.Text)-len(tailText)]
+			s.markSuppressedLocked(*record)
+			return
+		}
+		s.metadataBytes += delta
+	default:
+		if s.primaryBytes+delta > nodeLogPrimaryBudgetBytes {
+			record.Text = record.Text[:len(record.Text)-len(tailText)]
+			s.markSuppressedLocked(*record)
+			return
+		}
+		s.primaryBytes += delta
+	}
 }
 
 func (s *nodeLogArchiveSink) recordForEvent(event executor.Event) (nodeLogArchiveRecord, bool, bool) {
@@ -211,17 +347,27 @@ func appendStreamTailText(builder *strings.Builder, value any) {
 }
 
 func (s *nodeLogArchiveSink) finalize(ctx context.Context) error {
-	if s == nil || s.store == nil {
+	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
-	records := append([]nodeLogArchiveRecord(nil), s.records...)
-	alreadyClosed := s.closed
+	if s.closed {
+		err := s.archiveErr
+		s.mu.Unlock()
+		return err
+	}
 	s.closed = true
+	if s.suppressed > 0 {
+		s.storeRecordLocked(s.truncationRecordLocked(fmt.Sprintf(
+			"log truncated: suppressed %d log events after the streaming cap was reached", s.suppressed)))
+	}
+	records := append([]nodeLogArchiveRecord(nil), s.records...)
+	store := s.store
+	key := s.key
 	s.records = nil
 	s.lastByKind = nil
 	s.mu.Unlock()
-	if alreadyClosed || len(records) == 0 {
+	if store == nil || len(records) == 0 {
 		return nil
 	}
 	var buf bytes.Buffer
@@ -236,8 +382,17 @@ func (s *nodeLogArchiveSink) finalize(ctx context.Context) error {
 	if buf.Len() == 0 {
 		return nil
 	}
-	_, err := s.store.Put(ctx, s.key, bytes.NewReader(buf.Bytes()), "")
-	return err
+	payload := buf.Bytes()
+	report := (daemon.RetryPolicy{}).ArchiveSpool(ctx, store, key, func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(payload)), nil
+	})
+	if !report.OK() {
+		s.mu.Lock()
+		s.archiveErr = report.Err
+		s.mu.Unlock()
+		return report.Err
+	}
+	return nil
 }
 
 // nodeLogBlobKey builds the same BlobStore-safe key used by node log readers.
