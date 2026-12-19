@@ -800,11 +800,12 @@ func buildWorkerValue(node plan.NodeSpec, res WorkerRuntimeResult, completed boo
 
 	hasTerm := workerConfigHasTerminatingTool(node.Config)
 	if hasTerm || res.Result != nil {
-		if completed && res.Result != nil {
+		switch {
+		case completed && res.Result != nil:
 			attrs["result"] = cty.StringVal(*res.Result)
-		} else if completed {
+		case completed:
 			attrs["result"] = cty.StringVal("")
-		} else {
+		default:
 			attrs["result"] = cty.UnknownVal(cty.String)
 		}
 	}

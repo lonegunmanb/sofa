@@ -25,7 +25,7 @@ func stubIPSources(t *testing.T) *ipSeams {
 	}
 	origRoute, origPhysical, origInterfaces, origAddrs := defaultRouteIPv4Fn, physicalInterfaceIPFn, hostInterfaces, interfaceAddrs
 	defaultRouteIPv4Fn = func() string { return seams.routeFn() }
-	physicalInterfaceIPFn = func() string { return detectFirstPhysicalInterfaceIP() }
+	physicalInterfaceIPFn = detectFirstPhysicalInterfaceIP
 	hostInterfaces = func() ([]net.Interface, error) { return seams.ifacesFn() }
 	interfaceAddrs = func(iface net.Interface) ([]net.Addr, error) { return seams.addrsFn(iface) }
 	t.Cleanup(func() {

@@ -1943,11 +1943,12 @@ func mergePreTurnInterjections(initialPrompt string, items []HumanInterjection, 
 		}
 		b.WriteString("\n")
 	}
-	if qc {
+	switch {
+	case qc:
 		b.WriteString("\nThe messages above are scoped to this review session: factor them into the audit. The QC session cannot post to the node board or pause for a human.")
-	} else if waitForConfirmation {
+	case waitForConfirmation:
 		b.WriteString("\nConfirmation is required: answer the human using read-only inspection only and then call sofa_pause_for_human. Do not modify files or complete work yet.")
-	} else {
+	default:
 		b.WriteString("\nRespond to each message with sofa_post_message before completing work.")
 	}
 	return b.String()

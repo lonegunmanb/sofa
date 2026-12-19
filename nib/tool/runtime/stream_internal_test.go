@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/lonegunmanb/sofa/nib/redact"
 	"github.com/stretchr/testify/assert"
@@ -118,6 +120,56 @@ func TestLineStreamerForcesChunksWithoutNewlines(t *testing.T) {
 	}
 	streamer.Flush()
 	assert.Equal(t, len(payload), len(recorder.joined())-1, "flush appends exactly one newline")
+}
+
+func TestLineStreamerOversizedWriteCopiesSuffixOnce(t *testing.T) {
+	var emitted int
+	streamer := newRedactingLineStreamer(nil, "call-1", "dd", func(chunk ToolOutputChunk) {
+		emitted += len(chunk.Text)
+	})
+	payload := bytes.Repeat([]byte("x"), 1<<20)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	n, err := streamer.Write(payload)
+	runtime.ReadMemStats(&after)
+	require.NoError(t, err)
+	assert.Equal(t, len(payload), n)
+	if !raceInstrumented {
+		allocated := after.TotalAlloc - before.TotalAlloc
+		assert.LessOrEqual(t, allocated, uint64(48<<20),
+			"oversized writes must copy each pending suffix once, not twice")
+	}
+	assert.Equal(t, len(payload)-64, emitted, "the 64-byte tail stays buffered until Flush")
+	streamer.Flush()
+	assert.Equal(t, len(payload)+1, emitted, "Flush appends exactly one newline")
+}
+
+func TestLineStreamerOversizedSplitSecretKeepsUTF8AndMetadata(t *testing.T) {
+	t.Parallel()
+
+	secret := "synthetic-credential-0123"
+	recorder := &chunkRecorder{}
+	streamer := newRedactingLineStreamer(redact.New([]string{secret}), "call-1", "tool-x", recorder.observe)
+	aPrefix := strings.Repeat("a", MaxStreamLineBytes-2) + "€"
+	zSuffix := strings.Repeat("z", MaxStreamLineBytes+100)
+	_, err := streamer.Write([]byte(aPrefix + secret[:11]))
+	require.NoError(t, err)
+	_, err = streamer.Write([]byte(secret[11:] + zSuffix + "\r"))
+	require.NoError(t, err)
+	_, err = streamer.Write([]byte("\n"))
+	require.NoError(t, err)
+	streamer.Flush()
+	streamer.Flush()
+
+	emitted := recorder.joined()
+	require.True(t, utf8.ValidString(emitted))
+	assert.NotContains(t, emitted, secret)
+	assert.Equal(t, 1, strings.Count(emitted, redact.Placeholder))
+	assert.Equal(t, aPrefix+redact.Placeholder+zSuffix+"\n", emitted)
+	for _, chunk := range recorder.chunks {
+		assert.Equal(t, "call-1", chunk.CallID)
+		assert.Equal(t, "tool-x", chunk.ToolName)
+	}
 }
 
 func TestLineStreamerTruncatesNoisyOutputOnce(t *testing.T) {

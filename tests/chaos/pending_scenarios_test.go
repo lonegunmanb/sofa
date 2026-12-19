@@ -157,6 +157,26 @@ func postChaosTaskSubmit(ctx context.Context, req tasktypes.SubmitTaskReq) (int,
 	return resp.StatusCode, raw, nil
 }
 
+func decodeChaosSubmitVerdict(
+	status int,
+	raw []byte,
+	wantID string,
+	wantGeneration uint64,
+) (tasktypes.SubmitTaskResp, error) {
+	if status < 200 || status >= 300 {
+		return tasktypes.SubmitTaskResp{}, fmt.Errorf(
+			"SubmitTask %s: status %d: %s", wantID, status, strings.TrimSpace(string(raw)))
+	}
+	var resp tasktypes.SubmitTaskResp
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return tasktypes.SubmitTaskResp{}, fmt.Errorf("SubmitTask %s: decode: %w", wantID, err)
+	}
+	if err := validateChaosSubmitVerdict(resp, wantID, wantGeneration); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
 func mustSubmitChaosTask(
 	t *testing.T,
 	ctx context.Context,

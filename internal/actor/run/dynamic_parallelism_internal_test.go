@@ -39,7 +39,7 @@ func TestPlannedDynamicParallelismGuardsAbsentAndNonPositive(t *testing.T) {
 
 func TestDynamicWorkerDispatchLimitPrecedenceAndGuards(t *testing.T) {
 	ptr := func(v int) *int { return &v }
-	obj := func(vals map[string]cty.Value) cty.Value { return cty.ObjectVal(vals) }
+	obj := cty.ObjectVal
 
 	assert.Equal(t, 4, dynamicWorkerDispatchLimit(
 		obj(map[string]cty.Value{"parallelism": cty.NumberIntVal(2)}), ptr(4)),

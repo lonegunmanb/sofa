@@ -612,7 +612,7 @@ func OnReconcile(s *actorspec.Ctx, ctrl *PublicationCtrl, dom PublicationDomain,
 		s.ScheduleReminder("publication-ack-watchdog", time.Minute, ctrl.OpEpoch)
 	case ReconcileAbsent:
 		s.BranchRequire(req.Epoch == ctrl.OpEpoch && ctrl.NeedReconcile && ctrl.RemoteReadable &&
-			!(ctrl.ObservedTip == ctrl.TargetVersion && ctrl.ObservedGeneration == ctrl.ExpectedGeneration+1) &&
+			!(ctrl.ObservedTip == ctrl.TargetVersion && ctrl.ObservedGeneration == ctrl.ExpectedGeneration+1) && //nolint:staticcheck // De Morgan rewrite changes the generated TLA+ proof fingerprint
 			ctrl.ObservedGeneration <= 3)
 		ctrl.RemoteTip = ctrl.ObservedTip
 		ctrl.RemoteGeneration = ctrl.ObservedGeneration
