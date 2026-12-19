@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
@@ -17,6 +18,14 @@ const (
 	DefaultMaxQCRounds            = 3
 	DefaultMaxGatekeeperReworks   = 3
 	DefaultMaxQCNegotiationRounds = 10
+
+	DefaultReviseTriageTimeout          = 60 * time.Second
+	MinReviseTriageTimeout              = 5 * time.Second
+	MaxReviseTriageTimeout              = 5 * time.Minute
+	DefaultReviseTriageMaxOutputTokens  = 2048
+	MinReviseTriageMaxOutputTokens      = 256
+	MaxReviseTriageMaxOutputTokens      = 16384
+	defaultReviseTriageTimeoutText      = "60s"
 )
 
 var (
@@ -43,10 +52,78 @@ var (
 		"disabled_skills":           {},
 	}
 	qcAllowedNested = map[string]struct{}{
-		"retry":      {},
-		"gatekeeper": {},
+		"retry":         {},
+		"gatekeeper":    {},
+		"revise_triage": {},
 	}
 )
+
+var reviseTriageAllowedAttrs = map[string]struct{}{
+	"enabled":           {},
+	"model_provider":    {},
+	"model":             {},
+	"reasoning_effort":  {},
+	"timeout":           {},
+	"max_output_tokens": {},
+}
+
+// QCReviseTriageSpec is the decoded `qc { revise_triage { ... } }` block. A nil pointer on
+// QCConfig means the block was not configured at all, preserving backward compatibility.
+type QCReviseTriageSpec struct {
+	Enabled          bool
+	ModelProvider    cty.Value
+	ModelProviderSet bool
+	Model            string
+	ReasoningEffort  string
+	Timeout          string
+	MaxOutputTokens  int
+}
+
+// DefaultQCReviseTriageSpec returns the decoded defaults for a configured `revise_triage {}`.
+func DefaultQCReviseTriageSpec() *QCReviseTriageSpec {
+	return &QCReviseTriageSpec{
+		Enabled:         true,
+		ModelProvider:   cty.NullVal(cty.EmptyObject),
+		Timeout:         defaultReviseTriageTimeoutText,
+		MaxOutputTokens: DefaultReviseTriageMaxOutputTokens,
+	}
+}
+
+// Clone deep-copies a revise triage spec.
+func (s *QCReviseTriageSpec) Clone() *QCReviseTriageSpec {
+	if s == nil {
+		return nil
+	}
+	cloned := *s
+	return &cloned
+}
+
+// TimeoutDuration parses the configured timeout, applying the documented default when blank.
+func (s *QCReviseTriageSpec) TimeoutDuration() (time.Duration, error) {
+	raw := s.timeoutText()
+	if raw == "" {
+		return DefaultReviseTriageTimeout, nil
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fail("qc revise_triage timeout must be a duration between 5s and 5m")
+	}
+	if parsed < MinReviseTriageTimeout || parsed > MaxReviseTriageTimeout {
+		return 0, fail("qc revise_triage timeout must be between 5s and 5m")
+	}
+	return parsed, nil
+}
+
+func (s *QCReviseTriageSpec) timeoutText() string {
+	if s == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(s.Timeout)
+	if raw == "" {
+		return defaultReviseTriageTimeoutText
+	}
+	return raw
+}
 
 type QCConfig struct {
 	Criteria                  cty.Value
@@ -78,6 +155,7 @@ type QCConfig struct {
 	Skills                    []string
 	DisabledSkills            []string
 	Retry                     provider.RetryOverride
+	ReviseTriage              *QCReviseTriageSpec
 }
 
 func (q QCConfig) Clone() QCConfig {
@@ -96,6 +174,9 @@ func (q QCConfig) Clone() QCConfig {
 	cloned.Skills = slices.Clone(q.Skills)
 	cloned.DisabledSkills = slices.Clone(q.DisabledSkills)
 	cloned.Retry = cloneRetryOverride(q.Retry)
+	if q.ReviseTriage != nil {
+		cloned.ReviseTriage = q.ReviseTriage.Clone()
+	}
 	if q.ArbitratorConfig != nil {
 		snapshot := q.ArbitratorConfig.Clone()
 		cloned.ArbitratorConfig = &snapshot
