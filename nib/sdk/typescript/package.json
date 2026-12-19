@@ -1,0 +1,35 @@
+{
+  "name": "@nib/harness-sdk",
+  "version": "0.1.0",
+  "description": "Thin forwarder SDK for nib.harness.v2 go-plugin harnesses (AutoMTLS handshake, ordered forwarder, capabilities validator)",
+  "license": "MIT",
+  "type": "commonjs",
+  "main": "dist/src/index.js",
+  "types": "dist/src/index.d.ts",
+  "bin": {
+    "nib-harness-echo": "bin/nib-harness-echo.js"
+  },
+  "files": [
+    "dist",
+    "bin",
+    "proto",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/gen-bin-wrappers.mjs",
+    "pretest": "npm run build",
+    "test": "vitest run",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "^1.12.6",
+    "@grpc/proto-loader": "^0.7.13",
+    "node-forge": "^1.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/node-forge": "^1.3.11",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

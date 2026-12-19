@@ -1,0 +1,360 @@
+syntax = "proto3";
+
+package nib.harness.v2;
+
+option go_package = "github.com/lonegunmanb/sofa/nib/sdk/go/harnessv2;harnessv2";
+
+service AgentHarness {
+  rpc GetCapabilities(GetCapabilitiesRequest) returns (GetCapabilitiesResponse);
+  rpc OpenSession(OpenSessionRequest) returns (OpenSessionResponse);
+  rpc RunTurn(stream HostTurnFrame) returns (stream PluginTurnFrame);
+  rpc AbortTurn(AbortTurnRequest) returns (AbortTurnResponse);
+  rpc ResumeSession(ResumeSessionRequest) returns (ResumeSessionResponse);
+  rpc ReadMCPResource(ReadMCPResourceRequest) returns (ReadMCPResourceResponse);
+  rpc CloseSession(CloseSessionRequest) returns (CloseSessionResponse);
+}
+
+message GetCapabilitiesRequest {}
+
+enum DenyFeedbackMode {
+  DENY_FEEDBACK_MODE_UNSPECIFIED = 0;
+  DENY_FEEDBACK_MODE_INLINE = 1;
+  DENY_FEEDBACK_MODE_BLIND = 2;
+}
+
+enum ToolCategory {
+  TOOL_CATEGORY_UNSPECIFIED = 0;
+  TOOL_CATEGORY_READ = 1;
+  TOOL_CATEGORY_WRITE = 2;
+  TOOL_CATEGORY_EXEC = 3;
+  TOOL_CATEGORY_META = 4;
+}
+
+message BuiltinToolSpec {
+  string name = 1;
+  ToolCategory category = 2;
+  repeated string path_arg_keys = 3;
+  bool expects_stream_start = 4;
+}
+
+message GetCapabilitiesResponse {
+  string harness_name = 1;
+  string harness_version = 2;
+  uint32 protocol_version = 3;
+  repeated string supported_provider_types = 4;
+  bool supports_session_resume = 5;
+  bool supports_mcp_servers = 6;
+  bool supports_mcp_resources = 7;
+  bool supports_skills = 8;
+  bool supports_session_fork = 9;
+  DenyFeedbackMode deny_feedback_mode = 10;
+  bool supports_post_tool_context = 11;
+  repeated BuiltinToolSpec builtin_tools = 12;
+}
+
+message OpenSessionRequest {
+  string session_id = 1;
+  string resume_session_id = 2;
+  string model = 3;
+  string profile = 4;
+  string reasoning_effort = 5;
+  string system_prompt = 6;
+  string working_directory = 7;
+  string session_store_directory = 8;
+  string permission_mode = 9;
+  ProviderConfig provider = 10;
+  map<string, string> harness_env = 11;
+  bytes harness_options_json = 12;
+  repeated HostToolSpec host_tools = 13;
+  ToolFilter available_tools = 14;
+  ToolFilter excluded_tools = 15;
+  repeated string skill_directories = 16;
+  repeated string skills = 17;
+  repeated string disabled_skills = 18;
+  repeated MCPServerConfig mcp_servers = 19;
+  string fork_from_session_id = 20;
+  int64 context_window_tokens = 21;
+  int64 auto_compact_token_limit = 22;
+  // Empty defaults to "nib_host" at the SDK OpenSession boundary; explicit values are preserved.
+  string host_tool_namespace = 23;
+}
+
+message ProviderConfig {
+  string type = 1;
+  string base_url = 2;
+  string wire_api = 3;
+  string transport = 4;
+  map<string, string> headers = 5;
+  string model_id = 6;
+  string wire_model = 7;
+  oneof auth {
+    string api_key = 8;
+    string bearer_token = 9;
+  }
+}
+
+message HostToolSpec {
+  string name = 1;
+  string description = 2;
+  bytes parameters_json_schema = 3;
+  bool requires_non_host_drain = 4;
+}
+
+message ToolFilter {
+  bool configured = 1;
+  repeated string names = 2;
+}
+
+message MCPServerConfig {
+  string name = 1;
+  repeated string tools = 2;
+  int32 timeout_ms = 3;
+  oneof transport {
+    MCPHTTPTransport http = 4;
+    MCPStdioTransport stdio = 5;
+  }
+}
+
+message MCPHTTPTransport {
+  string url = 1;
+  map<string, string> headers = 2;
+}
+
+message MCPStdioTransport {
+  string command = 1;
+  repeated string args = 2;
+  map<string, string> env = 3;
+  string working_directory = 4;
+}
+
+message OpenSessionResponse {
+  string session_id = 1;
+  bool resumed = 2;
+  ErrorDetail error = 3;
+}
+
+message AbortTurnRequest {
+  string session_id = 1;
+  string turn_id = 2;
+}
+
+message AbortTurnResponse {
+  ErrorDetail error = 1;
+}
+
+message ResumeSessionRequest {
+  string session_id = 1;
+}
+
+message ResumeSessionResponse {
+  ErrorDetail error = 1;
+}
+
+message CloseSessionRequest {
+  string session_id = 1;
+}
+
+message CloseSessionResponse {
+  ErrorDetail error = 1;
+}
+
+message ReadMCPResourceRequest {
+  string session_id = 1;
+  string server_name = 2;
+  string uri = 3;
+}
+
+message MCPResourceContent {
+  string uri = 1;
+  string mime_type = 2;
+  string text = 3;
+  bytes blob = 4;
+  map<string, string> meta = 5;
+}
+
+message ReadMCPResourceResponse {
+  repeated MCPResourceContent contents = 1;
+  ErrorDetail error = 2;
+}
+
+message FlushRequest {
+  string flush_id = 1;
+}
+
+message FlushAck {
+  string flush_id = 1;
+}
+
+message HostTurnFrame {
+  oneof payload {
+    StartTurnRequest start_turn = 1;
+    PreToolUseDecision pre_tool_use_decision = 2;
+    PostToolUseAck post_tool_use_ack = 3;
+    InvokeHostToolResponse invoke_host_tool_response = 4;
+    FlushRequest flush_request = 5;
+  }
+}
+
+message StartTurnRequest {
+  string session_id = 1;
+  string turn_id = 2;
+  string prompt = 3;
+}
+
+message PreToolUseDecision {
+  string hook_call_id = 1;
+  bool allow = 2;
+  string deny_reason = 3;
+  bytes modified_arguments_json = 4;
+  string additional_context = 5;
+}
+
+message PostToolUseAck {
+  string hook_call_id = 1;
+  string additional_context = 2;
+}
+
+enum HostToolResultType {
+  HOST_TOOL_RESULT_TYPE_UNSPECIFIED = 0;
+  HOST_TOOL_RESULT_TYPE_SUCCESS = 1;
+  HOST_TOOL_RESULT_TYPE_FAILURE = 2;
+}
+
+message InvokeHostToolResponse {
+  string tool_call_id = 1;
+  HostToolResultType result_type = 2;
+  string text_result_for_llm = 3;
+  string handler_error = 4;
+}
+
+message PluginTurnFrame {
+  oneof payload {
+    SessionEvent event = 1;
+    PreToolUseRequest pre_tool_use = 2;
+    PostToolUseRequest post_tool_use = 3;
+    InvokeHostToolRequest invoke_host_tool = 4;
+    TurnResult turn_result = 5;
+    FlushAck flush_ack = 6;
+  }
+}
+
+enum ObservationChannel {
+  OBSERVATION_CHANNEL_UNSPECIFIED = 0;
+  OBSERVATION_CHANNEL_HOOK = 1;
+  OBSERVATION_CHANNEL_STREAM = 2;
+  OBSERVATION_CHANNEL_PERMISSION = 3;
+}
+
+message PreToolUseRequest {
+  string hook_call_id = 1;
+  string tool_call_id = 2;
+  string tool_name = 3;
+  bytes arguments_json = 4;
+  ToolCategory tool_category = 5;
+  string command_preview = 6;
+  ObservationChannel channel = 7;
+  string subagent_id = 8;
+}
+
+message PostToolUseRequest {
+  string hook_call_id = 1;
+  string tool_call_id = 2;
+  string tool_name = 3;
+  bool succeeded = 4;
+  string error_message = 5;
+  string command_preview = 6;
+  int32 exit_code = 7;
+  bool has_exit_code = 8;
+  ObservationChannel channel = 9;
+  string subagent_id = 10;
+  bytes arguments_json = 11;
+}
+
+message InvokeHostToolRequest {
+  string tool_call_id = 1;
+  string tool_name = 2;
+  bytes arguments_json = 3;
+}
+
+enum SessionEventKind {
+  SESSION_EVENT_KIND_UNSPECIFIED = 0;
+  SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA = 1;
+  SESSION_EVENT_KIND_ASSISTANT_MESSAGE = 2;
+  SESSION_EVENT_KIND_ASSISTANT_REASONING_DELTA = 3;
+  SESSION_EVENT_KIND_ASSISTANT_REASONING = 4;
+  SESSION_EVENT_KIND_ASSISTANT_USAGE = 5;
+  SESSION_EVENT_KIND_ASSISTANT_TOOL_CALL_DELTA = 6;
+  SESSION_EVENT_KIND_TOOL_EXECUTION_START = 7;
+  SESSION_EVENT_KIND_TOOL_EXECUTION_PROGRESS = 8;
+  SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT = 9;
+  SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE = 10;
+  SESSION_EVENT_KIND_SUBAGENT_STARTED = 11;
+  SESSION_EVENT_KIND_SUBAGENT_COMPLETED = 12;
+  SESSION_EVENT_KIND_SUBAGENT_FAILED = 13;
+  SESSION_EVENT_KIND_SESSION_WARNING = 14;
+  SESSION_EVENT_KIND_SESSION_IDLE = 15;
+  SESSION_EVENT_KIND_CONTEXT_PRESSURE = 16;
+  SESSION_EVENT_KIND_COMPACTION_COMPLETED = 17;
+  SESSION_EVENT_KIND_MODEL_STEP_STARTED = 18;
+}
+
+message TokenUsage {
+  string model = 1;
+  string api_call_id = 2;
+  int64 input_tokens = 3;
+  int64 output_tokens = 4;
+  int64 reasoning_tokens = 5;
+  int64 cache_read_tokens = 6;
+  int64 cache_write_tokens = 7;
+}
+
+message ContextPressure {
+  bool known = 1;
+  int64 current_context_tokens = 2;
+  int64 reported_window_tokens = 3;
+  int64 effective_auto_compact_limit = 4;
+  double fill_ratio = 5;
+}
+
+message SessionEvent {
+  string event_id = 1;
+  int64 timestamp_unix_nano = 2;
+  SessionEventKind kind = 3;
+  string message_id = 4;
+  string tool_call_id = 5;
+  string tool_name = 6;
+  string subagent_name = 7;
+  string text = 8;
+  bytes arguments_json = 9;
+  bytes result_json = 10;
+  string error_message = 11;
+  TokenUsage usage = 12;
+  bytes raw_sdk_event_json = 13;
+  ContextPressure context_pressure = 14;
+}
+
+message TurnResult {
+  string turn_id = 1;
+  string assistant_message_id = 2;
+  string final_content = 3;
+  ErrorDetail error = 4;
+}
+
+enum ErrorCategory {
+  ERROR_CATEGORY_UNSPECIFIED = 0;
+  ERROR_CATEGORY_TRANSIENT = 1;
+  ERROR_CATEGORY_RATE_LIMIT = 2;
+  ERROR_CATEGORY_AUTHENTICATION = 3;
+  ERROR_CATEGORY_AUTHORIZATION = 4;
+  ERROR_CATEGORY_QUOTA = 5;
+  ERROR_CATEGORY_CONTEXT_LIMIT = 6;
+  ERROR_CATEGORY_SESSION_NOT_FOUND = 7;
+  ERROR_CATEGORY_UNSUPPORTED_CAPABILITY = 8;
+  ERROR_CATEGORY_INTERNAL = 9;
+}
+
+message ErrorDetail {
+  ErrorCategory category = 1;
+  int32 http_status_code = 2;
+  string message = 3;
+}
