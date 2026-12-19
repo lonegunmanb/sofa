@@ -87,6 +87,7 @@ type CheckpointRecord struct {
 	BaseSHA           string           `json:"base_sha,omitempty"`
 	InitialSHA        string           `json:"initial_sha"`
 	FinalSHA          string           `json:"final_sha"`
+	CommitSHA         string           `json:"commit_sha,omitempty"`
 	ArtifactsSnapshot *blob.ObjectMeta `json:"artifacts_snapshot,omitempty"`
 	Diary             DiaryInput       `json:"diary"`
 	Status            Status           `json:"status"`

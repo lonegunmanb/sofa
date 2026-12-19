@@ -317,6 +317,7 @@ type GetTaskResp struct {
 	LeaseKey          string           `json:"lease_key,omitempty"`
 	ProcessID         string           `json:"process_id,omitempty"`
 	AppID             string           `json:"app_id,omitempty"`
+	ManualPaused      bool             `json:"manual_paused,omitempty"`
 	CheckpointSeq     uint64           `json:"checkpoint_seq,omitempty"`
 	CheckpointDigest  string           `json:"checkpoint_digest,omitempty"`
 	CheckpointBlobKey string           `json:"checkpoint_blob_key,omitempty"`

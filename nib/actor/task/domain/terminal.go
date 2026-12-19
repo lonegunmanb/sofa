@@ -79,6 +79,7 @@ func finalizeTerminal(st *State, status model.TaskStatus, digest string, refs []
 	rec.clearLease()
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
+	rec.ManualPaused = false
 	if err := AppendEvent(st, TerminalEvent(rec, receipt), tasktypes.MaxPendingOutboxEvents); err != nil {
 		return nil, err
 	}

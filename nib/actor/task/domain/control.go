@@ -134,6 +134,7 @@ func resumeStatus(rec *TaskRecord, req *tasktypes.ResumeTaskReq, now time.Time) 
 	rec.clearLease()
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
+	rec.ManualPaused = false
 	rec.UpdatedAt = now.UTC()
 	return "", nil
 }
@@ -170,6 +171,7 @@ func WaitForHuman(st *State, req *tasktypes.WaitForHumanReq, now time.Time) (Wai
 	rec.Status = model.TaskStatusPausing
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = true
+	rec.ManualPaused = false
 	rec.UpdatedAt = now.UTC()
 	return WaitHumanAccepted, &tasktypes.WaitForHumanResp{Accepted: true, Status: rec.Status}
 }
@@ -191,6 +193,7 @@ func Pause(st *State, req *tasktypes.PauseTaskReq, now time.Time) (PauseVerdict,
 	if rec.Status == model.TaskStatusPausing {
 		rec.RequeueAfterRelease = false
 		rec.WaitForHumanAfterRelease = false
+		rec.ManualPaused = true
 		if len(st.PendingReleases) == 0 {
 			rec.Status = model.TaskStatusPaused
 			rec.UpdatedAt = now.UTC()
@@ -198,6 +201,7 @@ func Pause(st *State, req *tasktypes.PauseTaskReq, now time.Time) (PauseVerdict,
 		return PausePaused, &tasktypes.PauseTaskResp{Accepted: true, Status: rec.Status}
 	}
 	if rec.Status == model.TaskStatusPaused {
+		rec.ManualPaused = true
 		return PausePaused, &tasktypes.PauseTaskResp{Accepted: true, Status: rec.Status}
 	}
 	if rec.Status.IsTerminal() {
@@ -217,6 +221,7 @@ func applyPause(rec *TaskRecord, st *State, version uint64, now time.Time) {
 	rec.AppliedControlVersion = version
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
+	rec.ManualPaused = true
 	rec.UpdatedAt = now.UTC()
 	if isWaiting(rec.Status) || rec.LeaseID == "" {
 		rec.Status = model.TaskStatusPaused

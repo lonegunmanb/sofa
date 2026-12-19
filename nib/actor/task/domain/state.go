@@ -34,6 +34,7 @@ type TaskRecord struct {
 	ResultUnknown            bool                  `json:"result_unknown,omitempty"`
 	RequeueAfterRelease      bool                  `json:"requeue_after_release,omitempty"`
 	WaitForHumanAfterRelease bool                  `json:"wait_for_human_after_release,omitempty"`
+	ManualPaused             bool                  `json:"manual_paused,omitempty"`
 }
 
 // State is the persisted TaskActor domain document.
