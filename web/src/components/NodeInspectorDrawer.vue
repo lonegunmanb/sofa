@@ -731,6 +731,13 @@ async function handleSendBoardMessage() {
           <span class="badge mono" data-testid="qc-verdict-nits">
             {{ latestQCVerdict.nit_count }} nit
           </span>
+          <span
+            v-if="(latestQCVerdict.triaged_downgrades ?? 0) > 0"
+            class="badge mono"
+            data-testid="qc-verdict-triage"
+          >
+            triaged -{{ latestQCVerdict.triaged_downgrades }}<template v-if="latestQCVerdict.original_decision && latestQCVerdict.original_decision !== latestQCVerdict.decision"> · {{ latestQCVerdict.original_decision }}→{{ latestQCVerdict.decision }}</template>
+          </span>
           <button
             type="button"
             data-testid="qc-verdict-toggle"

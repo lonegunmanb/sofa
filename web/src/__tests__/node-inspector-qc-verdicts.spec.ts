@@ -162,4 +162,77 @@ describe('NodeInspectorDrawer QC verdicts bar', () => {
     expect(wrapper.find('[data-testid="qc-verdict-badge"]').text()).toBe('REVISE')
     expect(wrapper.find('[data-testid="qc-verdict-blockers"]').text()).toContain('1')
   })
+
+  it('renders a compact triage badge when blockers were downgraded to pass', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      baseDetail({
+        qc_verdicts: [
+          verdict({
+            round: 4,
+            decision: 'pass',
+            original_decision: 'revise',
+            triaged_downgrades: 2,
+            triage_downgraded_ids: ['QC-001', 'QC-002'],
+            blocker_count: 0,
+            nit_count: 2
+          })
+        ]
+      })
+    )
+
+    const wrapper = mountDrawer()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="qc-verdict-badge"]').text()).toBe('PASS')
+    const badge = wrapper.find('[data-testid="qc-verdict-triage"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toContain('triaged -2')
+    expect(badge.text()).toContain('revise→pass')
+  })
+
+  it('renders only the triage count for a partial downgrade', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      baseDetail({
+        qc_verdicts: [
+          verdict({
+            round: 3,
+            decision: 'revise',
+            original_decision: 'revise',
+            triaged_downgrades: 1,
+            triage_downgraded_ids: ['QC-001'],
+            blocker_count: 1,
+            nit_count: 1
+          })
+        ]
+      })
+    )
+
+    const wrapper = mountDrawer()
+    await flushPromises()
+
+    const badge = wrapper.find('[data-testid="qc-verdict-triage"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toContain('triaged -1')
+    expect(badge.text()).not.toContain('→')
+  })
+
+  it('omits the triage badge when triaged_downgrades is absent or zero', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      baseDetail({
+        qc_verdicts: [
+          verdict({
+            round: 2,
+            decision: 'revise',
+            triaged_downgrades: 0,
+            blocker_count: 1
+          })
+        ]
+      })
+    )
+
+    const wrapper = mountDrawer()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="qc-verdict-triage"]').exists()).toBe(false)
+  })
 })

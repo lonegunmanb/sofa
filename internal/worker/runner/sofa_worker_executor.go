@@ -747,6 +747,16 @@ func describeLLMProxy(manager nibworker.LLMProxyManager) *llmProxyInfo {
 	return info
 }
 
+func reviseTriageProxyConfigFor(proxy *llmProxyInfo) *ReviseTriageProxyConfig {
+	if proxy == nil || proxy.socketPath == "" || proxy.virtualToken == "" {
+		return nil
+	}
+	return &ReviseTriageProxyConfig{
+		SocketPath:   proxy.socketPath,
+		VirtualToken: proxy.virtualToken,
+	}
+}
+
 func (p *llmProxyInfo) endpoint(hostMode bool) *harnessruntime.LLMProxyEndpoint {
 	if p == nil || p.socketPath == "" || p.virtualToken == "" || p.upstreamHost == "" {
 		return nil
@@ -1829,6 +1839,7 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 			SandboxEngine:   sandboxEngine,
 			SessionLauncher: launcher,
 			ToolExecFactory: toolExecFactoryFor(baseEngine, sandboxEngine),
+			LLMProxy:        reviseTriageProxyConfigFor(proxy),
 		},
 	}, nil
 }

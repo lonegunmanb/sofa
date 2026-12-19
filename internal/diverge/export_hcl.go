@@ -664,7 +664,37 @@ func writeShardQCSuffix(body *strings.Builder, qc *workerspec.QCConfig, presence
 	if presence.qcAttrs["retry"] || presence.all {
 		writeShardRetryBlock(body, "    ", qc.Retry)
 	}
+	if (presence.qcAttrs["revise_triage"] || presence.all) && qc.ReviseTriage != nil {
+		writeShardReviseTriage(body, qc.ReviseTriage)
+	}
 	body.WriteString("  }\n")
+}
+
+func writeShardReviseTriage(body *strings.Builder, rt *workerspec.QCReviseTriageSpec) {
+	body.WriteString("    revise_triage {\n")
+	fmt.Fprintf(body, "      enabled = %t\n", rt.Enabled)
+	if rt.ModelProviderSet {
+		if expression, ok := ctyExpression(rt.ModelProvider); ok {
+			fmt.Fprintf(body, "      model_provider = %s\n", expression)
+		}
+	}
+	if expression, ok := nonEmptyStringExpression(rt.Model); ok {
+		fmt.Fprintf(body, "      model = %s\n", expression)
+	}
+	if expression, ok := nonEmptyStringExpression(rt.ReasoningEffort); ok {
+		fmt.Fprintf(body, "      reasoning_effort = %s\n", expression)
+	}
+	timeout := strings.TrimSpace(rt.Timeout)
+	if timeout == "" {
+		timeout = "60s"
+	}
+	fmt.Fprintf(body, "      timeout = %s\n", strconv.Quote(timeout))
+	tokens := rt.MaxOutputTokens
+	if tokens == 0 {
+		tokens = workerspec.DefaultReviseTriageMaxOutputTokens
+	}
+	fmt.Fprintf(body, "      max_output_tokens = %d\n", tokens)
+	body.WriteString("    }\n")
 }
 
 func qcWindowExpression(attribute string, qc *workerspec.QCConfig) (string, bool) {

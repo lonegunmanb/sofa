@@ -353,6 +353,7 @@ func (r *WorkerRunner) runQCRoundPhase(ctx context.Context, st *runState) (NodeO
 	st.refreshBoard()
 	st.qcRound++
 	st.qcLedger.SetCurrentRound(st.qcRound)
+	st.resetQCVerdictTriageProjection()
 	promptOverride, err := r.buildFreshQCOverride(ctx, st)
 	if err != nil {
 		outcome, failErr := failedOutcome(err)
@@ -384,8 +385,15 @@ func (r *WorkerRunner) runQCRoundPhase(ctx context.Context, st *runState) (NodeO
 		return outcome, loopReturn, failErr
 	}
 	st.lastQCSessionID = qcRes.SessionID
-	st.emitQCVerdictSummary(qcRes.Verdict, st.qcLedger.OpenIssuesSnapshot())
-	if qcRes.Verdict.Decision != "revise" {
+	gateResult, gateErr := r.runReviseTriageGate(ctx, st, &qcRes)
+	if gateErr != nil {
+		outcome, failErr := failedOutcome(gateErr)
+		return outcome, loopReturn, failErr
+	}
+	if !gateResult.emitted {
+		st.emitQCVerdictSummary(qcRes.Verdict, st.qcLedger.OpenIssuesSnapshot())
+	}
+	if !isReviseQCDecision(qcRes.Verdict.Decision) {
 		return NodeOutcome{}, loopNext, nil
 	}
 	return r.handleQCRevise(ctx, st, qcRes)

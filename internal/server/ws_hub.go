@@ -334,16 +334,19 @@ func (h *WSHub) observeQCVerdict(runID, nodeAddr string, epoch uint64, ts time.T
 		observedAt = ts
 	}
 	input := mcpserver.QCVerdictEventInput{
-		RunID:        runID,
-		NodeAddr:     nodeAddr,
-		Epoch:        epoch,
-		Round:        summary.Round,
-		Decision:     summary.Decision,
-		Summary:      summary.Summary,
-		BlockerCount: summary.BlockerCount,
-		NitCount:     summary.NitCount,
-		Issues:       issues,
-		Timestamp:    observedAt,
+		RunID:               runID,
+		NodeAddr:            nodeAddr,
+		Epoch:               epoch,
+		Round:               summary.Round,
+		Decision:            summary.Decision,
+		Summary:             summary.Summary,
+		BlockerCount:        summary.BlockerCount,
+		NitCount:            summary.NitCount,
+		OriginalDecision:    summary.OriginalDecision,
+		TriagedDowngrades:   summary.TriagedDowngrades,
+		TriageDowngradedIDs: append([]string(nil), summary.TriageDowngradedIDs...),
+		Issues:              issues,
+		Timestamp:           observedAt,
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

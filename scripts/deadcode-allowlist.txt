@@ -330,14 +330,6 @@ nib/harness/runtime/client.go NewOpenerFromClientConfig # nib substrate API/help
 nib/harness/runtime/client.go hasErrorCategory # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/llm_proxy.go MaterializeProviderConfigForLLMProxy # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/llm_proxy.go NewLLMProxyHTTPClient # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/llmproxy/client.go Endpoint.NewHTTPClient # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/llmproxy/client.go Endpoint.NewRequest # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/llmproxy/client.go NewHTTPClient # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/llmproxy/client.go endpointURLHost # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/llmproxy/client.go parseOriginPath # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/llmproxy/client.go validateEndpointRequest # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/llmproxy/types.go validateSocketPath # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/llmproxy/types.go validateVirtualToken # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/protocol/table.go DefaultTables # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/protocol/validate.go ValidateAllTables # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/protocol/validate.go ValidateTables # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products

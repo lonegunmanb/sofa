@@ -50,6 +50,9 @@ func NewWorkerRunner(deps WorkerRunnerDeps) (*WorkerRunner, error) {
 	if deps.BlobStore == nil {
 		return nil, errors.New("worker runner: blob_store is required")
 	}
+	if deps.ReviseTriage == nil {
+		deps.ReviseTriage = newDefaultReviseTriageCompleter(deps.LLMProxy)
+	}
 	return &WorkerRunner{deps: deps}, nil
 }
 
@@ -1505,7 +1508,13 @@ func appendQCListIssuesRecoveryHint(prompt string) string {
 }
 
 func formatRecoveredQCPrompt(ledger *session.QCLedger, stripRepairHints bool) string {
-	open := ledger.OpenIssuesSnapshot()
+	if ledger == nil {
+		return ""
+	}
+	open := ledger.OpenBlockerIssuesSnapshot()
+	if len(open) == 0 {
+		return ""
+	}
 	if stripRepairHints {
 		for i := range open {
 			open[i].RepairHint = ""
@@ -1535,10 +1544,24 @@ func buildQCPrompt(explicit string, round int, criteria map[string]string, ledge
 	}
 	if ledger != nil {
 		open := ledger.OpenIssuesSnapshot()
-		if len(open) > 0 {
+		var blockers, informational []session.QCIssue
+		for _, iss := range open {
+			if normalizeQCIssueSeverity(iss.Severity) == session.QCSeverityBlocker {
+				blockers = append(blockers, iss)
+			} else {
+				informational = append(informational, iss)
+			}
+		}
+		if len(blockers) > 0 {
 			b.WriteString("\nPreviously opened unresolved issues (verify and close via sofa_qc_resolve_issues if fixed):\n")
-			for _, iss := range open {
+			for _, iss := range blockers {
 				fmt.Fprintf(&b, "- %s [%s/%s]: %s\n", iss.ID, iss.Criterion, iss.Code, iss.Message)
+			}
+		}
+		if len(informational) > 0 {
+			b.WriteString("\nPreviously recorded non-blocking nits/suggestions (informational only; do not block pass):\n")
+			for _, iss := range informational {
+				fmt.Fprintf(&b, "- %s [%s] [%s/%s]: %s\n", iss.ID, normalizeQCIssueSeverity(iss.Severity), iss.Criterion, iss.Code, iss.Message)
 			}
 		}
 	}

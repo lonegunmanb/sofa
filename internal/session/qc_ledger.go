@@ -414,6 +414,46 @@ func (l *QCLedger) DowngradeIssue(id, rationale string) (QCIssue, error) {
 	return cloneQCIssue(l.history[idx]), nil
 }
 
+// DowngradeIssueToNit turns an unresolved blocker into an open nit and records the triage audit.
+func (l *QCLedger) DowngradeIssueToNit(id, actor, rationale string) error {
+	id = strings.TrimSpace(id)
+	actor = strings.TrimSpace(actor)
+	rationale = strings.TrimSpace(rationale)
+	if id == "" {
+		return fmt.Errorf("issue id must not be empty")
+	}
+	if actor == "" {
+		return fmt.Errorf("downgrade actor is required")
+	}
+	if rationale == "" {
+		return fmt.Errorf("downgrade rationale is required")
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ensureInit()
+
+	idx, ok := l.byID[id]
+	if !ok {
+		return fmt.Errorf("unknown issue id %q", id)
+	}
+	if l.history[idx].Resolved {
+		return fmt.Errorf("cannot downgrade resolved issue %q", id)
+	}
+	if issueSeverity(l.history[idx]) != QCSeverityBlocker {
+		return fmt.Errorf("issue %q is not an open blocker", id)
+	}
+
+	l.history[idx].Severity = QCSeverityNit
+	l.history[idx].NegotiationHistory = append(l.history[idx].NegotiationHistory, QCNegotiationEntry{
+		Round:     l.currentRound,
+		Actor:     actor,
+		Action:    "downgrade_to_nit",
+		Rationale: rationale,
+	})
+	return nil
+}
+
 // AppendNegotiation atomically appends one audit entry to an existing issue.
 func (l *QCLedger) AppendNegotiation(id string, entry QCNegotiationEntry) error {
 	id = strings.TrimSpace(id)

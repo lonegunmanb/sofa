@@ -388,6 +388,8 @@ type WorkerRunnerDeps struct {
 	SandboxEngine   sandboxruntime.Engine
 	SessionLauncher SessionLauncher
 	ToolExecFactory func(containerID string) toolruntime.ContainerExecFunc
+	ReviseTriage    ReviseTriageCompleter
+	LLMProxy        *ReviseTriageProxyConfig
 }
 
 // MergeCandidateRequest configures a single deterministic candidate rebase + gatekeeper merge check.

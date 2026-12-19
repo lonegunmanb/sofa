@@ -92,6 +92,41 @@ func (u *ToolUse) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// MarshalJSON preserves the cty.Value model_provider reference on QCReviseTriageSpec.
+func (r QCReviseTriageSpec) MarshalJSON() ([]byte, error) {
+	type alias QCReviseTriageSpec
+	mp, err := encodeCtyValue(r.ModelProvider)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(struct {
+		alias
+		ModelProvider *wireCtyValue `json:"ModelProvider,omitempty"`
+	}{
+		alias:         alias(r),
+		ModelProvider: mp,
+	})
+}
+
+// UnmarshalJSON restores the cty.Value model_provider reference on QCReviseTriageSpec.
+func (r *QCReviseTriageSpec) UnmarshalJSON(data []byte) error {
+	type alias QCReviseTriageSpec
+	var wire struct {
+		alias
+		ModelProvider *wireCtyValue `json:"ModelProvider,omitempty"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*r = QCReviseTriageSpec(wire.alias)
+	mp, err := decodeCtyValue(wire.ModelProvider)
+	if err != nil {
+		return err
+	}
+	r.ModelProvider = mp
+	return nil
+}
+
 // MarshalJSON preserves cty.Value fields on QCConfig across JSON RPCs.
 func (q QCConfig) MarshalJSON() ([]byte, error) {
 	type alias QCConfig

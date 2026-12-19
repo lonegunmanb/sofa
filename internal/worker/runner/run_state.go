@@ -219,6 +219,10 @@ type runState struct {
 	workAttempt       int
 	gatekeeperAttempt int
 
+	qcVerdictOriginalDecision    string
+	qcVerdictTriagedDowngrades   int
+	qcVerdictTriageDowngradedIDs []string
+
 	workLayout            sandboxruntime.SessionMountLayout
 	workContainerToolsDir string
 	qcContainerToolsDir   string

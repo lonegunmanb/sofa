@@ -2,6 +2,7 @@ package spec
 
 import (
 	"strings"
+	"time"
 
 	"github.com/zclconf/go-cty/cty"
 )
@@ -85,6 +86,77 @@ func applyQCContextWindow(effective *EffectiveSessionSettings, worker Config, qc
 	if qc.AutoCompactTokenLimitSet {
 		effective.AutoCompactTokenLimit = qc.AutoCompactTokenLimit
 	}
+}
+
+// ReviseTriageSettings is the resolved session configuration of the stateless QC
+// revise-triage judge. Settings inherit revise_triage -> qc -> worker; they never inherit
+// from qc.arbitrator.
+type ReviseTriageSettings struct {
+	Enabled             bool
+	ModelProvider       string
+	ModelProviderScoped bool
+	Model               string
+	ReasoningEffort     string
+	Timeout             time.Duration
+	MaxOutputTokens     int
+	Configured          bool
+}
+
+// EffectiveReviseTriageSettings resolves and validates the effective revise-triage
+// configuration for worker. When revise_triage is enabled it requires a resolvable
+// model_provider; an explicit `qc { model_provider = null }` clears worker inheritance and
+// fails validation unless revise_triage supplies its own provider or is disabled.
+func EffectiveReviseTriageSettings(worker Config) (ReviseTriageSettings, error) {
+	base := EffectiveQCSettings(worker)
+	settings := ReviseTriageSettings{
+		Enabled:             true,
+		ModelProvider:       base.ModelProvider,
+		ModelProviderScoped: base.ModelProviderScoped,
+		Model:               base.Model,
+		ReasoningEffort:     base.ReasoningEffort,
+		Timeout:             DefaultReviseTriageTimeout,
+		MaxOutputTokens:     DefaultReviseTriageMaxOutputTokens,
+	}
+	if worker.QC == nil || worker.QC.ReviseTriage == nil {
+		return settings, nil
+	}
+	rt := worker.QC.ReviseTriage
+	settings.Configured = true
+	settings.Enabled = rt.Enabled
+	if err := ValidateQCReviseTriageSpec(rt); err != nil {
+		return settings, err
+	}
+	settings.Timeout, _ = rt.TimeoutDuration()
+	if rt.MaxOutputTokens > 0 {
+		settings.MaxOutputTokens = rt.MaxOutputTokens
+	}
+	if strings.TrimSpace(rt.Model) != "" {
+		settings.Model = strings.TrimSpace(rt.Model)
+	}
+	if strings.TrimSpace(rt.ReasoningEffort) != "" {
+		settings.ReasoningEffort = strings.TrimSpace(rt.ReasoningEffort)
+	}
+	deferredProvider := false
+	if rt.ModelProviderSet {
+		settings.ModelProviderScoped = true
+		if blockRefUnknown(rt.ModelProvider) {
+			deferredProvider = true
+		} else {
+			settings.ModelProvider = BlockAddress(rt.ModelProvider)
+		}
+	}
+	if settings.Enabled && !deferredProvider && settings.ModelProvider == "" {
+		return settings, fail("qc revise_triage requires a model_provider; set qc.model_provider or worker.model_provider")
+	}
+	return settings, nil
+}
+
+func blockRefUnknown(val cty.Value) bool {
+	if val == cty.NilVal {
+		return false
+	}
+	unmarked, _ := val.UnmarkDeep()
+	return unmarked != cty.NilVal && !unmarked.IsNull() && !unmarked.IsWhollyKnown()
 }
 
 // BlockAddress extracts the address attribute of a lowered block reference. It returns an
