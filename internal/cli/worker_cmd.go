@@ -14,6 +14,7 @@ import (
 
 	daprclient "github.com/dapr/go-sdk/client"
 	daprhttp "github.com/dapr/go-sdk/service/http"
+	"github.com/google/uuid"
 	"github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
@@ -153,9 +154,15 @@ func startStandaloneWorker(
 	})
 	eng := devSandboxEngine(containerEng)
 	platform := detectTargetPlatformBestEffort(ctx, containerEng)
+	processID := uuid.NewString()
+	appID := strings.TrimSpace(startup.appID)
+	if appID == "" {
+		appID = "sofa-worker-" + processID
+	}
 
 	wd, err := workerDaemonNew(workerRuntimeOptions{
-		AppID:                  startup.appID,
+		ProcessID:              processID,
+		AppID:                  appID,
 		DevMode:                false,
 		AllowHostSandbox:       cfg.allowHost,
 		MaxConcurrency:         maxConcurrency,
@@ -171,6 +178,7 @@ func startStandaloneWorker(
 		Warnf:                  daemonWarnf(command, "sofa worker"),
 		ToolCacheDir:           startup.toolCacheDir,
 		BlobStore:              blobStore,
+		TaskBlobStore:          newEnvTaskBlobStoreResolver(os.LookupEnv),
 		SandboxEngine:          eng,
 		TempDir:                startup.tempDir,
 		PluginDir:              strings.TrimSpace(cfg.pluginDir),
@@ -557,6 +565,7 @@ type workerRuntimeOptions struct {
 	Warnf                  func(format string, args ...any)
 	ToolCacheDir           string
 	BlobStore              blob.Store
+	TaskBlobStore          func(ctx context.Context, runID, nodeAddr string, epoch uint64) (blob.Store, error)
 	SandboxEngine          sandboxruntime.Engine
 	TempDir                string
 	PluginDir              string
@@ -582,12 +591,20 @@ func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.Task
 	if sidecarOpener == nil {
 		sidecarOpener = buildWorkerSidecarOpener(executors, opts.ToolCacheDir)
 	}
+	processID := strings.TrimSpace(opts.ProcessID)
+	if processID == "" {
+		processID = uuid.NewString()
+	}
 	appID := strings.TrimSpace(opts.AppID)
-	if appID == "" && strings.TrimSpace(opts.ProcessID) != "" {
-		appID = "sofa-worker-" + strings.TrimSpace(opts.ProcessID)
+	if appID == "" {
+		appID = "sofa-worker-" + processID
+	}
+	taskBlobStore := opts.TaskBlobStore
+	if taskBlobStore == nil && opts.BlobStore == nil {
+		taskBlobStore = newEnvTaskBlobStoreResolver(os.LookupEnv)
 	}
 	return nibworker.NewTaskWorker(nibworker.Options{
-		ProcessID:        opts.ProcessID,
+		ProcessID:        processID,
 		AppID:            appID,
 		Executors:        executors,
 		SidecarOpener:    sidecarOpener,
