@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -94,6 +95,14 @@ const fakeBarrierGateEnv = "SOFA_FAKE_BARRIER_GATE"
 // fakeLateInterruptNotesEnv enables stale post-completion notifications from
 // an interrupted turn so tests can prove successor turns filter them.
 const fakeLateInterruptNotesEnv = "SOFA_FAKE_LATE_INTERRUPT_NOTES"
+
+// fakeReleaseStartFileEnv, when set, releases a withheld turn/start reply once
+// the named file exists, letting tests deterministically drive pre-ack turns.
+const fakeReleaseStartFileEnv = "SOFA_FAKE_RELEASE_START_FILE"
+
+// fakeRound2ControlDirEnv is a directory whose marker files gate the Round-2
+// adversarial scripts (hold-completion, late-abort-error, stale notifications).
+const fakeRound2ControlDirEnv = "SOFA_FAKE_ROUND2_CONTROL_DIR"
 
 // issue82OrphanMessage is the exact provider error payload from GitHub Issue #82.
 const issue82OrphanMessage = `{"error":{"message":"No tool output found for tool call call_00_sMYpX45p2RgeiLpuxv4t1049.","type":"invalid_request_error","code":"invalid_request_error"}}`
@@ -258,6 +267,20 @@ func runFakeAppServer() {
 							turn := state.beginTurn(params.ThreadID)
 							turn.prompt = prompt
 							state.logEvent("turn/start-held:" + turn.threadID + ":" + turn.turnID)
+							if releasePath := strings.TrimSpace(os.Getenv(fakeReleaseStartFileEnv)); releasePath != "" {
+								ack := map[string]any{
+									"id": append(json.RawMessage(nil), frame.ID...),
+									"result": map[string]any{
+										"turn": map[string]any{"id": turn.turnID, "status": "inProgress"},
+									},
+								}
+								go func() {
+									waitForFakeGate(releasePath)
+									writeFrame(ack)
+									state.logEvent("turn/start:" + turn.threadID + ":" + turn.turnID)
+									go scriptTurn(notify, state, turn)
+								}()
+							}
 							continue
 						}
 					}
@@ -285,6 +308,18 @@ func runFakeAppServer() {
 								"code": -32602, "message": "invalid turnId"}})
 							continue
 						}
+					}
+					if state.turnMode == "late-abort-error" && turnID != "" && turnID == state.firstTurnID {
+						state.logEvent("turn/interrupt-observed:" + params.ThreadID + ":" + turnID)
+						ctrl := strings.TrimSpace(os.Getenv(fakeRound2ControlDirEnv))
+						id := append(json.RawMessage(nil), frame.ID...)
+						go func() {
+							waitForFakeGate(filepath.Join(ctrl, "release-interrupt"))
+							writeFrame(map[string]any{"id": id, "error": map[string]any{
+								"code": -32603, "message": "turn already finished"}})
+							state.logEvent("turn/interrupt-error:" + params.ThreadID + ":" + turnID)
+						}()
+						continue
 					}
 					if state.interruptThread(params.ThreadID) {
 						state.logEvent("turn/interrupt-failed:" + params.ThreadID)
@@ -357,7 +392,7 @@ func newFakeAppState() *fakeAppState {
 	state := &fakeAppState{
 		issue82Mode:   issue82,
 		turnMode:      turnMode,
-		uniqueIDs:     issue82 != "" || turnMode == "interrupted-tool" || turnMode == "interrupted-second" || turnMode == "stale-completion" || turnMode == "interrupt-wedge" || turnMode == "barrier-race",
+		uniqueIDs:     usesUniqueTurnIDs(issue82, turnMode),
 		firstTurnID:   strings.TrimSpace(os.Getenv(fakeFirstTurnIDEnv)),
 		turnsByThread: map[string]int{},
 		active:        map[string]*fakeTurn{},
@@ -413,12 +448,26 @@ func (s *fakeAppState) beginTurn(threadID string) *fakeTurn {
 	return turn
 }
 
+func usesUniqueTurnIDs(issue82, turnMode string) bool {
+	if issue82 != "" {
+		return true
+	}
+	switch turnMode {
+	case "interrupted-tool", "interrupted-second", "stale-completion", "interrupt-wedge",
+		"barrier-race", "hold-completion", "preack-abort", "late-abort-error", "round2-stale":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *fakeAppState) finishTurn(turn *fakeTurn) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.active[turn.threadID] == turn {
 		delete(s.active, turn.threadID)
 	}
+	s.mu.Unlock()
+	s.logEvent("turn/finished:" + turn.turnID)
 }
 
 func (s *fakeAppState) activeTurnID(threadID string) string {
@@ -511,9 +560,169 @@ func scriptTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
 		}
 		scriptNormalTurn(notify, state, turn)
 		return
+	case "hold-completion":
+		scriptHoldCompletionTurn(notify, state, turn)
+		return
+	case "preack-abort":
+		if turn.number == 1 {
+			scriptNormalTurn(notify, state, turn)
+			return
+		}
+		scriptInterruptedToolTurn(notify, state, turn)
+		return
+	case "late-abort-error":
+		scriptLateAbortTurn(notify, state, turn)
+		return
+	case "round2-stale":
+		scriptRound2StaleTurn(notify, state, turn)
+		return
 	default:
 		scriptClassicTurn(notify, state, turn)
 	}
+}
+
+func scriptHoldCompletionTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
+	notify("item/agentMessage/delta", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID, "itemId": "msg-1", "delta": "ready-delta",
+	})
+	state.logEvent("turn/ready:" + turn.turnID)
+	<-turn.interrupt
+}
+
+func scriptLateAbortTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
+	switch turn.number {
+	case 1:
+		scriptLateAbortOld(notify, state, turn)
+	case 2:
+		scriptLateAbortSecond(notify, state, turn)
+	default:
+		scriptNormalTurn(notify, state, turn)
+	}
+}
+
+func scriptLateAbortOld(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
+	notify("item/agentMessage/delta", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID, "itemId": "msg-1", "delta": "old-ready",
+	})
+	state.logEvent("turn/ready:" + turn.turnID)
+	ctrl := strings.TrimSpace(os.Getenv(fakeRound2ControlDirEnv))
+	waitForFakeGate(filepath.Join(ctrl, "complete-old"))
+	notify("item/agentMessage/delta", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID, "itemId": "msg-1", "delta": "old-text",
+	})
+	notify("item/completed", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID,
+		"item": map[string]any{"id": "msg-1", "type": "agentMessage", "text": "old-text"},
+	})
+	notify("turn/completed", map[string]any{
+		"threadId": turn.threadID,
+		"turn":     map[string]any{"id": turn.turnID, "status": "completed"},
+	})
+}
+
+func scriptLateAbortSecond(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
+	notify("item/agentMessage/delta", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID, "itemId": "msg-1", "delta": "b-ready",
+	})
+	state.logEvent("turn/ready:" + turn.turnID)
+	select {
+	case <-turn.interrupt:
+	case <-time.After(10 * time.Second):
+	}
+	notify("turn/completed", map[string]any{
+		"threadId": turn.threadID,
+		"turn":     map[string]any{"id": turn.turnID, "status": "interrupted"},
+	})
+	state.logEvent("turn/interrupted:" + turn.turnID)
+}
+
+func scriptRound2StaleTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
+	switch turn.number {
+	case 1:
+		scriptRound2StaleOld(notify, state, turn)
+	case 2:
+		scriptRound2StaleSuccessor(notify, state, turn)
+	default:
+		scriptNormalTurn(notify, state, turn)
+	}
+}
+
+func scriptRound2StaleOld(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
+	notify("item/started", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID,
+		"item": map[string]any{
+			"id": "call_issue121_stale", "type": "commandExecution",
+			"command": json.RawMessage(`["sleep","1"]`), "status": "inProgress",
+		},
+	})
+	state.logEvent("turn/in-flight:" + turn.turnID)
+	select {
+	case <-turn.interrupt:
+	case <-time.After(10 * time.Second):
+	}
+	time.Sleep(50 * time.Millisecond)
+	notify("item/completed", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID,
+		"item": map[string]any{
+			"id": "call_issue121_stale", "type": "commandExecution",
+			"command": json.RawMessage(`["sleep","1"]`), "status": "completed",
+			"output": json.RawMessage(`{"exitCode":0}`),
+		},
+	})
+	notify("turn/completed", map[string]any{
+		"threadId": turn.threadID,
+		"turn":     map[string]any{"id": turn.turnID, "status": "interrupted"},
+	})
+	state.logEvent("turn/settled:" + turn.turnID)
+	ctrl := strings.TrimSpace(os.Getenv(fakeRound2ControlDirEnv))
+	go func() {
+		waitForFakeGate(filepath.Join(ctrl, "stale-before"))
+		sendStaleTurnArtifacts(notify, turn, "stale-before-ack-error")
+		state.logEvent("turn/stale-before-sent")
+		waitForFakeGate(filepath.Join(ctrl, "stale-after"))
+		sendStaleTurnArtifacts(notify, turn, "stale-after-ack-error")
+		state.logEvent("turn/stale-after-sent")
+		_ = os.WriteFile(filepath.Join(ctrl, "stale-after-done"), []byte("done"), 0o600)
+	}()
+}
+
+func sendStaleTurnArtifacts(notify func(string, any), turn *fakeTurn, message string) {
+	notify("item/agentMessage/delta", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID, "itemId": "msg-stale", "delta": "stale-old-delta",
+	})
+	notify("turn/completed", map[string]any{
+		"threadId": turn.threadID,
+		"turn":     map[string]any{"id": turn.turnID, "status": "completed"},
+	})
+	notify("error", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID,
+		"error": map[string]any{"message": message}, "willRetry": false,
+	})
+}
+
+func scriptRound2StaleSuccessor(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
+	notify("item/agentMessage/delta", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID, "itemId": "msg-1", "delta": "successor-ready",
+	})
+	state.logEvent("turn/ready:" + turn.turnID)
+	ctrl := strings.TrimSpace(os.Getenv(fakeRound2ControlDirEnv))
+	waitForFakeGate(filepath.Join(ctrl, "successor-current"))
+	notify("error", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID,
+		"error": map[string]any{"message": "current-warning"}, "willRetry": false,
+	})
+	notify("item/agentMessage/delta", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID, "itemId": "msg-1", "delta": "successor-text",
+	})
+	waitForFakeGate(filepath.Join(ctrl, "successor-complete"))
+	notify("item/completed", map[string]any{
+		"threadId": turn.threadID, "turnId": turn.turnID,
+		"item": map[string]any{"id": "msg-1", "type": "agentMessage", "text": "successor-text"},
+	})
+	notify("turn/completed", map[string]any{
+		"threadId": turn.threadID,
+		"turn":     map[string]any{"id": turn.turnID, "status": "completed"},
+	})
 }
 
 // scriptWedgedTurn models an app-server turn that ignores interruption and
