@@ -1643,11 +1643,10 @@ func arbitrationLedgerSnapshot(t *testing.T) []byte {
 	require.NoError(t, err)
 	ledger.SetCurrentRound(2)
 	_, err = ledger.OpenIssues([]session.QCIssueInput{{
-		Criterion:        "quality",
-		Code:             "missing_guard",
-		Message:          "The empty-input path is unguarded.",
-		Severity:         session.QCSeverityBlocker,
-		RealisticTrigger: "A production request with an empty payload reaches the handler.",
+		Criterion: "quality",
+		Code:      "missing_guard",
+		Message:   "The empty-input path is unguarded.",
+		Severity:  session.QCSeverityBlocker,
 	}})
 	require.NoError(t, err)
 	ledger.MarkArbitrationExecuted(true)

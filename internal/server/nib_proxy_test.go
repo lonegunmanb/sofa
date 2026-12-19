@@ -1320,10 +1320,6 @@ func (c *nibTestServerTaskClient) BindLease(context.Context, *task.BindLeaseReq)
 	return &task.BindLeaseResp{}, nil
 }
 
-func (c *nibTestServerTaskClient) WorkerDead(context.Context, string, *task.WorkerDeadReq) (*task.WorkerDeadResp, error) {
-	return &task.WorkerDeadResp{Accepted: true, Requeued: true}, nil
-}
-
 type nibTestRealServer struct {
 	store *nibserver.MemoryDecisionStore
 	tasks *nibTestServerTaskClient

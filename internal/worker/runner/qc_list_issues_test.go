@@ -77,11 +77,10 @@ func qcListProbeQCScript(prompts *[]string, listOutputs *[]string, resolveOnPass
 					if call == 0 {
 						if err := callTool(cfg, session.ToolSofaQCOpenIssues, map[string]any{
 							"issues": []map[string]any{{
-								"criterion":         "quality",
-								"code":              "MISSING_GUARD",
-								"message":           "needs a guard",
-								"repair_hint":       repairHintText,
-								"realistic_trigger": "A production request exercises the unguarded path.",
+								"criterion":   "quality",
+								"code":        "MISSING_GUARD",
+								"message":     "needs a guard",
+								"repair_hint": repairHintText,
 							}},
 						}); err != nil {
 							return harnessruntime.TurnSummary{}, err
@@ -390,12 +389,11 @@ func TestWorkerRunnerRestoredArbitrationLedgerKeepsRepairHintsStripped(t *testin
 				ledger.SupersedeAllOpenIssues(session.QCSupersededByArbitrationReason, 3)
 				ledger.SetCurrentRound(3)
 				_, err := ledger.OpenIssues([]session.QCIssueInput{{
-					Criterion:        "quality",
-					Code:             "NEW_BLOCKER",
-					Message:          "new post-arbitration blocker",
-					RepairHint:       newQCHint,
-					Severity:         session.QCSeverityBlocker,
-					RealisticTrigger: "A production caller hits the new post-arbitration path.",
+					Criterion:  "quality",
+					Code:       "NEW_BLOCKER",
+					Message:    "new post-arbitration blocker",
+					RepairHint: newQCHint,
+					Severity:   session.QCSeverityBlocker,
 				}})
 				require.NoError(t, err)
 			},
@@ -503,11 +501,10 @@ func TestWorkerRunnerFreshQCListAllSuppressesSupersededRepairHints(t *testing.T)
 				freshAllBefore = outBefore.TextResultForLLM
 				if err := callTool(cfg, session.ToolSofaQCOpenIssues, map[string]any{
 					"issues": []map[string]any{{
-						"criterion":         "quality",
-						"code":              "FRESH_FINDING",
-						"message":           "new fresh finding",
-						"repair_hint":       freshQCHint,
-						"realistic_trigger": "A production request triggers the fresh finding path.",
+						"criterion":   "quality",
+						"code":        "FRESH_FINDING",
+						"message":     "new fresh finding",
+						"repair_hint": freshQCHint,
 					}},
 				}); err != nil {
 					return harnessruntime.TurnSummary{}, err

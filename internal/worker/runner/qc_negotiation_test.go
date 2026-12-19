@@ -340,11 +340,6 @@ func qcOpenReviseOpener(t *testing.T, id string, issues []session.QCIssueInput) 
 						if issue.Severity != "" {
 							item["severity"] = issue.Severity
 						}
-						trigger := issue.RealisticTrigger
-						if trigger == "" {
-							trigger = "A production caller hits the reported path."
-						}
-						item["realistic_trigger"] = trigger
 						payload = append(payload, item)
 					}
 					invokeToolMustOK(t, cfg, session.ToolSofaQCOpenIssues, map[string]any{"issues": payload})

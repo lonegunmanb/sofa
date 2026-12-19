@@ -202,11 +202,10 @@ func qcReviseScript(promptOut *[]string) duoPhaseScript {
 				onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
 					if err := callTool(cfg, session.ToolSofaQCOpenIssues, map[string]any{
 						"issues": []map[string]any{{
-							"criterion":         "quality",
-							"code":              fmt.Sprintf("QC-%03d", call+1),
-							"message":           "needs more work",
-							"repair_hint":       "SECRET_QC_REPAIR_HINT",
-							"realistic_trigger": "A production caller hits the unguarded path.",
+							"criterion":   "quality",
+							"code":        fmt.Sprintf("QC-%03d", call+1),
+							"message":     "needs more work",
+							"repair_hint": "SECRET_QC_REPAIR_HINT",
 						}},
 					}); err != nil {
 						return harnessruntime.TurnSummary{}, err

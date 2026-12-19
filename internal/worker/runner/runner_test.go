@@ -879,10 +879,9 @@ func TestWorkerRunnerReworkLoopFreezeAndQCOverrides(t *testing.T) {
 						onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
 							invokeToolMustOK(t, cfg, session.ToolSofaQCOpenIssues, map[string]any{
 								"issues": []map[string]any{{
-									"criterion":         "quality",
-									"code":              "missing_edge_case",
-									"message":           "handle empty input",
-									"realistic_trigger": "A production caller passes empty input.",
+									"criterion": "quality",
+									"code":      "missing_edge_case",
+									"message":   "handle empty input",
 								}},
 							})
 							invokeToolMustOK(t, cfg, session.ToolSofaQCSubmitVerdict, map[string]any{
@@ -1704,7 +1703,7 @@ func TestWorkerRunnerFallbacksAndDecisionPause(t *testing.T) {
 						return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
 							return &scriptedSession{id: "qc1", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
 								invokeToolMustOK(t, cfg, session.ToolSofaQCOpenIssues, map[string]any{
-									"issues": []map[string]any{{"criterion": "c", "code": "bad", "message": "still broken", "realistic_trigger": "A production caller hits the broken path."}},
+									"issues": []map[string]any{{"criterion": "c", "code": "bad", "message": "still broken"}},
 								})
 								invokeToolMustOK(t, cfg, session.ToolSofaQCSubmitVerdict, map[string]any{"decision": "revise", "summary": "reject"})
 								return harnessruntime.TurnSummary{FinalContent: "revise"}, nil
@@ -1950,14 +1949,13 @@ func TestWorkerRunnerRecoveredQCBlockerIsInjectedBeforeFirstWorkTurn(t *testing.
 			name: "open blocker injects issue and history",
 			snapshot: func(t *testing.T) []byte {
 				return makeSnapshot(t, []session.QCIssueInput{{
-					Criterion:        "quality",
-					Code:             "missing_guard",
-					Message:          "The empty input path is unguarded.",
-					Path:             "internal/example.go",
-					Evidence:         "go test ./...: panic on empty input",
-					RepairHint:       "Add the guard and a regression test.",
-					Severity:         session.QCSeverityBlocker,
-					RealisticTrigger: "A production request with empty input reaches the handler.",
+					Criterion:  "quality",
+					Code:       "missing_guard",
+					Message:    "The empty input path is unguarded.",
+					Path:       "internal/example.go",
+					Evidence:   "go test ./...: panic on empty input",
+					RepairHint: "Add the guard and a regression test.",
+					Severity:   session.QCSeverityBlocker,
 				}}, false)
 			},
 			resolveIssues: []string{"QC-001"},
@@ -1973,11 +1971,10 @@ func TestWorkerRunnerRecoveredQCBlockerIsInjectedBeforeFirstWorkTurn(t *testing.
 			name: "resolved blocker does not inject",
 			snapshot: func(t *testing.T) []byte {
 				return makeSnapshot(t, []session.QCIssueInput{{
-					Criterion:        "quality",
-					Code:             "resolved",
-					Message:          "Already fixed.",
-					Severity:         session.QCSeverityBlocker,
-					RealisticTrigger: "A production request exercises the resolved path.",
+					Criterion: "quality",
+					Code:      "resolved",
+					Message:   "Already fixed.",
+					Severity:  session.QCSeverityBlocker,
 				}}, true)
 			},
 		},
@@ -2389,7 +2386,7 @@ func TestWorkerRunnerQCNestedGatekeeperBehavior(t *testing.T) {
 					return &scriptedSession{id: "qc-" + decision, cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
 						if decision == "revise" {
 							invokeToolMustOK(t, cfg, session.ToolSofaQCOpenIssues, map[string]any{
-								"issues": []map[string]any{{"criterion": "c", "code": "bad", "message": "fix me", "realistic_trigger": "A production caller hits the failing path."}},
+								"issues": []map[string]any{{"criterion": "c", "code": "bad", "message": "fix me"}},
 							})
 						} else {
 							invokeToolMustOK(t, cfg, session.ToolSofaQCResolveIssues, map[string]any{
@@ -3104,7 +3101,7 @@ func TestWorkerRunnerBoardDecisionsReachNegotiationAndQCPromptsReadOnly(t *testi
 			timing.mu.Unlock()
 			return &scriptedSession{id: "qc-sess-1", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
 				invokeToolMustOK(t, cfg, session.ToolSofaQCOpenIssues, map[string]any{
-					"issues": []map[string]any{{"criterion": "quality", "code": "contested", "message": "contested blocker", "realistic_trigger": "A production caller hits the contested path."}},
+					"issues": []map[string]any{{"criterion": "quality", "code": "contested", "message": "contested blocker"}},
 				})
 				invokeToolMustOK(t, cfg, session.ToolSofaQCSubmitVerdict, map[string]any{"decision": "revise", "summary": "revise"})
 				return harnessruntime.TurnSummary{FinalContent: "revise"}, nil
@@ -3169,7 +3166,7 @@ func TestWorkerRunnerReworkAttemptUsesCurrentUnrepliedCount(t *testing.T) {
 		return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
 			return &scriptedSession{id: "qc-sess-1", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
 				invokeToolMustOK(t, cfg, session.ToolSofaQCOpenIssues, map[string]any{
-					"issues": []map[string]any{{"criterion": "quality", "code": "needs-work", "message": "add coverage", "realistic_trigger": "A production caller triggers the uncovered path."}},
+					"issues": []map[string]any{{"criterion": "quality", "code": "needs-work", "message": "add coverage"}},
 				})
 				invokeToolMustOK(t, cfg, session.ToolSofaQCSubmitVerdict, map[string]any{"decision": "revise", "summary": "revise"})
 				return harnessruntime.TurnSummary{FinalContent: "revise"}, nil
@@ -4012,10 +4009,9 @@ func TestWorkerRunnerQCExhaustionRecoveryRestoresLedgerAndFreshQuota(t *testing.
 	epoch1 := &scriptedSessionLauncher{openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
 		workCompleteOpener(t, "work-e1"),
 		qcOpenReviseOpener(t, "qc-e1", []session.QCIssueInput{{
-			Code:             "missing_guard",
-			Message:          "The empty input path is unguarded.",
-			Severity:         session.QCSeverityBlocker,
-			RealisticTrigger: "A production caller passes an empty input into the handler.",
+			Code:     "missing_guard",
+			Message:  "The empty input path is unguarded.",
+			Severity: session.QCSeverityBlocker,
 		}}),
 	}}
 	out1, err1 := newRunner(t, cp, fakeGit, epoch1).Run(ctx, execReq(1))

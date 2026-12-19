@@ -544,10 +544,9 @@ func TestWorkerRunnerContainerQCNegotiationWorkspaceWritesAreRestored(t *testing
 			if qcTurns == 1 {
 				invokeToolMustOK(t, cfg, session.ToolSofaQCOpenIssues, map[string]any{
 					"issues": []map[string]any{{
-						"criterion":         "c",
-						"code":              "blocker",
-						"message":           "real blocker",
-						"realistic_trigger": "A production caller hits the blocked path.",
+						"criterion": "c",
+						"code":      "blocker",
+						"message":   "real blocker",
 					}},
 				})
 				invokeToolMustOK(t, cfg, session.ToolSofaQCSubmitVerdict, map[string]any{

@@ -7,6 +7,7 @@
 - `internal/session/arbitration_prompts.go`
 - `nib/session/runner.go`
 - Tests: `internal/session/qc_ledger_nit_trigger_test.go`,
+  `internal/session/qc_verdict_prompt_contract_test.go`,
   `nib/session/qc_list_issues_test.go`, `internal/session/arbitration_test.go`,
   plus existing in-scope fixtures that open blockers.
 
@@ -20,7 +21,10 @@
 4. Render `- Realistic trigger:` and strengthen `## Pragmatic Overrule Standard` in
    `internal/session/arbitration_prompts.go`.
 5. Add built-in QC start/continuation severity guidance in `nib/session/runner.go`.
-6. Add positive/negative/backward-compat/adversarial tests and update in-scope existing fixtures.
+6. Normalize the delivered QC system prompt at `prepareQCPhase` assembly so the inherited
+   host verdict clause becomes blocker-only, and state the same blocker-only rule in the QC
+   start/continuation/truncation guidance.
+7. Add positive/negative/backward-compat/adversarial tests and update in-scope existing fixtures.
 
 ## Old-Path Parity Table
 | Existing Path / Contract | Preserved Behavior | Production Caller | Test |
@@ -33,7 +37,8 @@
 | `FormatHistoryForPrompt` format | Existing headings/fields unchanged; additive `- Realistic trigger:` line only when non-empty | `internal/session/qc_ledger.go` `FormatHistoryForPrompt` | `TestQCLedgerSnapshotRestoreAndHistoryAreStable` + `TestQCLedgerBlockerRequiresRealisticTriggerAtomically` |
 | `FormatArbitratorExpertPrompt` ledger rendering | Existing fields/sections unchanged; additive `- Realistic trigger:` line only when non-empty | `internal/session/arbitration_prompts.go` `FormatArbitratorExpertPrompt` | `TestFormatArbitratorExpertPromptRendersRealisticTriggerOnlyWhenPresent` |
 | `DowngradeIssue` | Still requires an open blocker and converts to suggestion | `nib/session/protocol_tools.go` `qcResolveDisputesHandler` | `TestQCLedgerSeverityControlsVerdictsAndDowngrade` |
-| QC start/continuation prompts | Existing task prompt preserved; additive severity/trigger guidance | `nib/session/runner.go` `RunQCPhase` / `qcProtocolReminderPrompt` | `TestRunQCPhaseInjectsQCSeverityGuidanceIntoStartAndContinuationPrompts` |
+| QC system prompt verdict rule | Inherited host legacy clause rewritten to blocker-only at QC assembly; idempotent when already blocker-only | `nib/session/runner.go` `prepareQCPhase` / `normalizeQCVerdictContract` | `TestQCVerdictPromptContract_BlockerOnly` |
+| QC start/continuation prompts | Existing task prompt preserved; additive severity/trigger guidance stating pass requires zero open blockers and revise requires at least one open blocker | `nib/session/runner.go` `RunQCPhase` / `qcProtocolReminderPrompt` | `TestQCVerdictPromptContract_BlockerOnly` |
 
 ## Risks
 - Existing out-of-scope test fixtures that open blockers without `realistic_trigger` are not
