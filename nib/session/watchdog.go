@@ -318,14 +318,17 @@ func (r *RetryExecutor) recoverStalledTurn(
 		if state.session != nil {
 			sessionID = state.session.ID()
 		}
-		opts.OnEvent(runtime.Event{
+		event := runtime.Event{
 			Kind:      runtime.EventSessionWarning,
 			SessionID: sessionID,
 			Text: fmt.Sprintf(
 				"recovering stalled turn (attempt %d/%d): resuming session",
 				state.stallRecoveries, r.Policy.LifecycleRetries,
 			),
-		})
+		}
+		if err := deliverWatchdogEvent(ctx, func() { opts.OnEvent(event) }); err != nil {
+			return true, err
+		}
 	}
 	resumed, err := r.resumeWithRetry(ctx, state.session, opts)
 	if err != nil {
@@ -429,9 +432,40 @@ func (r *RetryExecutor) runSingleTurnWithWatchdog(
 	res := runSessionTurn(turnCtx, sess, prompt, wrappedEvent, &turnFinished, &abortMu, turnFinishedCh)
 	close(stopWatch)
 	watchWg.Wait()
-	warnWg.Wait()
+	waitForWarningSink(ctx, &warnWg)
 
 	return res.summary, stalled.Load(), TurnPreemptReason(preemptReason.Load()), res.err
+}
+
+// deliverWatchdogEvent preserves ordered warning delivery for responsive sinks while letting a
+// canceled parent return promptly even when the sink is blocked.
+func deliverWatchdogEvent(ctx context.Context, emit func()) error {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		emit()
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func waitForWarningSink(ctx context.Context, wg *sync.WaitGroup) {
+	if wg == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 type turnResult struct {

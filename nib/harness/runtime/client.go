@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-plugin"
+	pluginrunner "github.com/hashicorp/go-plugin/runner"
 	mcppkg "github.com/lonegunmanb/sofa/nib/mcp"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/pkg/grpcutf8"
@@ -98,6 +99,10 @@ func SessionGeneration(sess Session) (uint64, bool) {
 // no launch template to restart. Callers fall back to opening again on the existing connection.
 var ErrRelaunchUnsupported = errors.New("harness opener does not support relaunch")
 
+// ErrOpenerClosed reports that an opener was explicitly closed and cannot implicitly restart its
+// plugin again. Callers must issue an explicit Relaunch to start a new generation.
+var ErrOpenerClosed = errors.New("harness opener is closed")
+
 // GRPCClientOpener implements Opener over a hashicorp/go-plugin AutoMTLS gRPC client.
 type GRPCClientOpener struct {
 	mu                 sync.RWMutex
@@ -105,8 +110,12 @@ type GRPCClientOpener struct {
 	addr               net.Addr
 	rpcClient          harnessv1.AgentHarnessClient
 	socketDir          string
+	socketPath         string
 	generation         uint64
 	procCancel         context.CancelFunc
+	forceStop          func(context.Context) error
+	pendingRetire      <-chan struct{}
+	closed             bool
 	sessionGenerations map[string]uint64
 	buildConfig        func() (*plugin.ClientConfig, error)
 	appendSanitizers   bool
@@ -250,8 +259,10 @@ func newOpenerFromClientConfig(cfg *plugin.ClientConfig, appendSanitizers bool) 
 		addr:             started.addr,
 		rpcClient:        started.rpcClient,
 		socketDir:        started.socketDir,
+		socketPath:       started.socketPath,
 		generation:       1,
 		procCancel:       started.cancel,
+		forceStop:        started.forceStop,
 		appendSanitizers: appendSanitizers,
 		buildConfig: func() (*plugin.ClientConfig, error) {
 			return cloneClientConfig(template), nil
@@ -260,23 +271,88 @@ func newOpenerFromClientConfig(cfg *plugin.ClientConfig, appendSanitizers bool) 
 }
 
 type startedPlugin struct {
-	client    *plugin.Client
-	addr      net.Addr
-	rpcClient harnessv1.AgentHarnessClient
-	socketDir string
-	cancel    context.CancelFunc
+	client     *plugin.Client
+	addr       net.Addr
+	rpcClient  harnessv1.AgentHarnessClient
+	socketDir  string
+	socketPath string
+	cancel     context.CancelFunc
+	forceStop  func(context.Context) error
 }
 
 func (s startedPlugin) close() {
-	if s.cancel != nil {
-		s.cancel()
+	stopOwnedPlugin(s.client, s.socketDir, s.socketPath, s.cancel, s.forceStop)
+}
+
+const forceStopTimeout = 5 * time.Second
+
+func stopOwnedPlugin(
+	client *plugin.Client,
+	socketDir, socketPath string,
+	procCancel context.CancelFunc,
+	forceStop func(context.Context) error,
+) {
+	if procCancel != nil {
+		procCancel()
 	}
-	if s.client != nil {
-		s.client.Kill()
+	if forceStop != nil {
+		stopCtx, cancel := context.WithTimeout(context.Background(), forceStopTimeout)
+		_ = forceStop(stopCtx)
+		cancel()
 	}
-	if s.socketDir != "" {
-		_ = os.RemoveAll(s.socketDir)
+	if client != nil {
+		client.Kill()
 	}
+	removeOwnedSocket(socketDir, socketPath)
+}
+
+// removeOwnedSocket removes only the private launch directory or the exact socket file owned by
+// one plugin generation. A shared epoch socket directory is never removed, preserving siblings.
+func removeOwnedSocket(socketDir, socketPath string) {
+	if socketDir != "" {
+		_ = os.RemoveAll(socketDir)
+		return
+	}
+	if socketPath != "" {
+		_ = os.Remove(socketPath)
+	}
+}
+
+func unixSocketPath(addr net.Addr) string {
+	if unixAddr, ok := addr.(*net.UnixAddr); ok && unixAddr != nil {
+		return unixAddr.Name
+	}
+	return ""
+}
+
+type runnerCapture struct {
+	mu     sync.Mutex
+	runner pluginrunner.Runner
+}
+
+func (c *runnerCapture) set(r pluginrunner.Runner) {
+	c.mu.Lock()
+	c.runner = r
+	c.mu.Unlock()
+}
+
+func (c *runnerCapture) forceStop(ctx context.Context) error {
+	c.mu.Lock()
+	r := c.runner
+	c.mu.Unlock()
+	if r == nil {
+		return nil
+	}
+	stopper, ok := r.(interface{ ForceStop(context.Context) error })
+	if !ok {
+		return nil
+	}
+	return stopper.ForceStop(ctx)
+}
+
+type launchResources struct {
+	socketDir string
+	capture   *runnerCapture
 }
 
 type launchCancelGuard struct {
@@ -351,36 +427,35 @@ func startPluginClient(ctx context.Context, cfg *plugin.ClientConfig, appendSani
 	procCtx, procCancel := context.WithCancel(context.Background())
 	guard := newLaunchCancelGuard(ctx, procCancel)
 	defer guard.finish()
-	clientCfg, socketDir, err := prepareClientConfigForLaunch(ctx, procCtx, cfg, appendSanitizers)
+	clientCfg, resources, err := prepareClientConfigForLaunch(ctx, procCtx, cfg, appendSanitizers)
+	socketDir := resources.socketDir
 	if err != nil {
 		return startedPlugin{}, err
 	}
-	fail := func(stage string, cause error) (startedPlugin, error) {
+	var forceStop func(context.Context) error
+	if resources.capture != nil {
+		forceStop = resources.capture.forceStop
+	}
+	if err := ctx.Err(); err != nil {
+		removeOwnedSocket(socketDir, "")
+		return startedPlugin{}, err
+	}
+	client := plugin.NewClient(clientCfg)
+	started := startedPlugin{socketDir: socketDir, cancel: procCancel, forceStop: forceStop}
+	failStart := func(stage string, cause error) (startedPlugin, error) {
+		stopOwnedPlugin(client, socketDir, started.socketPath, procCancel, forceStop)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return startedPlugin{}, ctxErr
 		}
 		return startedPlugin{}, fmt.Errorf("%s: %w", stage, cause)
 	}
-	cleanupDir := func() {
-		if socketDir != "" {
-			_ = os.RemoveAll(socketDir)
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		cleanupDir()
-		return startedPlugin{}, err
-	}
-	client := plugin.NewClient(clientCfg)
-	failStart := func(stage string, cause error) (startedPlugin, error) {
-		procCancel()
-		client.Kill()
-		cleanupDir()
-		return fail(stage, cause)
-	}
 	addr, err := client.Start()
 	if err != nil {
 		return failStart("start harness plugin", err)
 	}
+	started.client = client
+	started.addr = addr
+	started.socketPath = unixSocketPath(addr)
 	rpcClientProtocol, err := client.Client()
 	if err != nil {
 		return failStart("connect harness plugin client", err)
@@ -397,18 +472,11 @@ func startPluginClient(ctx context.Context, cfg *plugin.ClientConfig, appendSani
 		return failStart("dispense harness plugin", fmt.Errorf("dispensed plugin %T does not implement AgentHarnessClient", raw))
 	}
 	if err := guard.commit(); err != nil {
-		procCancel()
-		client.Kill()
-		cleanupDir()
+		stopOwnedPlugin(client, socketDir, started.socketPath, procCancel, forceStop)
 		return startedPlugin{}, err
 	}
-	return startedPlugin{
-		client:    client,
-		addr:      addr,
-		rpcClient: grpcClient,
-		socketDir: socketDir,
-		cancel:    procCancel,
-	}, nil
+	started.rpcClient = grpcClient
+	return started, nil
 }
 
 func cloneClientConfig(cfg *plugin.ClientConfig) *plugin.ClientConfig {
@@ -475,30 +543,40 @@ func prepareClientConfigBase(ctx context.Context, cfg *plugin.ClientConfig, appe
 	return clientCfg, nil
 }
 
-func prepareClientConfigForLaunch(startCtx, procCtx context.Context, cfg *plugin.ClientConfig, appendSanitizers bool) (*plugin.ClientConfig, string, error) {
+func prepareClientConfigForLaunch(startCtx, procCtx context.Context, cfg *plugin.ClientConfig, appendSanitizers bool) (*plugin.ClientConfig, launchResources, error) {
 	clientCfg, err := prepareClientConfigBase(procCtx, cfg, appendSanitizers)
 	if err != nil {
-		return nil, "", err
+		return nil, launchResources{}, err
 	}
-	socketDir := ""
+	var resources launchResources
 	if goruntime.GOOS != "windows" && clientCfg.RunnerFunc == nil && clientCfg.Cmd != nil {
 		dir, err := createPluginSocketDir()
 		if err != nil {
-			return nil, "", fmt.Errorf("create plugin socket dir: %w", err)
+			return nil, launchResources{}, fmt.Errorf("create plugin socket dir: %w", err)
 		}
-		socketDir = dir
+		resources.socketDir = dir
 		// A private socket directory per owned launch guarantees a crashed plugin's Unix socket
 		// is removed with the directory instead of leaking in a shared TMPDIR.
 		clientCfg.Cmd.Env = setEnvEntry(clientCfg.Cmd.Env, plugin.EnvUnixSocketDir, dir)
 	}
+	if clientCfg.RunnerFunc != nil {
+		capture := &runnerCapture{}
+		orig := clientCfg.RunnerFunc
+		clientCfg.RunnerFunc = func(l hclog.Logger, cmd *exec.Cmd, tmpDir string) (pluginrunner.Runner, error) {
+			r, err := orig(l, cmd, tmpDir)
+			if err == nil {
+				capture.set(r)
+			}
+			return r, err
+		}
+		resources.capture = capture
+	}
 	clampStartTimeout(startCtx, clientCfg)
 	if err := startCtx.Err(); err != nil {
-		if socketDir != "" {
-			_ = os.RemoveAll(socketDir)
-		}
-		return nil, "", err
+		removeOwnedSocket(resources.socketDir, "")
+		return nil, launchResources{}, err
 	}
-	return clientCfg, socketDir, nil
+	return clientCfg, resources, nil
 }
 
 func createPluginSocketDir() (string, error) {
@@ -682,6 +760,14 @@ func (o *GRPCClientOpener) RelaunchGeneration(ctx context.Context, failedGenerat
 
 const detachedClientKillTimeout = 2 * time.Second
 
+type oldPluginLaunch struct {
+	client     *plugin.Client
+	socketDir  string
+	socketPath string
+	procCancel context.CancelFunc
+	forceStop  func(context.Context) error
+}
+
 func (o *GRPCClientOpener) relaunch(ctx context.Context, force bool, failedGen uint64) error {
 	if o == nil {
 		return errors.New("opener is nil")
@@ -696,9 +782,11 @@ func (o *GRPCClientOpener) relaunch(ctx context.Context, force bool, failedGen u
 		return err
 	}
 	defer func() { <-o.relaunchGate() }()
-
-	cfg, oldClient, oldSocketDir, oldCancel, skip, err := o.beginRelaunch(ctx, force, failedGen)
-	if retireErr := retireOldPlugin(ctx, oldClient, oldSocketDir, oldCancel); retireErr != nil {
+	if err := o.waitPendingRetire(ctx); err != nil {
+		return err
+	}
+	cfg, old, skip, err := o.beginRelaunch(ctx, force, failedGen)
+	if retireErr := o.retireOldPlugin(ctx, old); retireErr != nil {
 		return retireErr
 	}
 	if err != nil || skip {
@@ -715,25 +803,42 @@ func (o *GRPCClientOpener) relaunch(ctx context.Context, force bool, failedGen u
 	return nil
 }
 
+func (o *GRPCClientOpener) waitPendingRetire(ctx context.Context) error {
+	o.mu.Lock()
+	pending := o.pendingRetire
+	o.mu.Unlock()
+	if pending == nil {
+		return nil
+	}
+	select {
+	case <-pending:
+		o.mu.Lock()
+		if o.pendingRetire == pending {
+			o.pendingRetire = nil
+		}
+		o.mu.Unlock()
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // retireOldPlugin removes the old generation's owned socket and shuts its client down without
 // letting a wedged controller Shutdown hold the relaunch gate forever. Cancellation returns
-// promptly; timeout force-kills only the old process and lets the caller launch a replacement.
-func retireOldPlugin(ctx context.Context, client *plugin.Client, socketDir string, procCancel context.CancelFunc) error {
-	if socketDir != "" {
-		_ = os.RemoveAll(socketDir)
+// promptly while an owned exec process is force-stopped in the background; the next relaunch
+// fences on that completion before binding a replacement on the same fixed role port.
+func (o *GRPCClientOpener) retireOldPlugin(ctx context.Context, old oldPluginLaunch) error {
+	removeOwnedSocket(old.socketDir, old.socketPath)
+	if old.procCancel != nil {
+		old.procCancel()
 	}
-	if client == nil {
-		if procCancel != nil {
-			procCancel()
-		}
+	if old.client == nil {
+		o.stopRetiredPlugin(old)
 		return nil
 	}
 	done := make(chan struct{})
 	go func() {
-		client.Kill()
-		if procCancel != nil {
-			procCancel()
-		}
+		old.client.Kill()
 		close(done)
 	}()
 	timer := time.NewTimer(detachedClientKillTimeout)
@@ -741,17 +846,36 @@ func retireOldPlugin(ctx context.Context, client *plugin.Client, socketDir strin
 	select {
 	case <-done:
 		return nil
-	case <-ctx.Done():
-		if procCancel != nil {
-			procCancel()
-		}
-		return ctx.Err()
 	case <-timer.C:
-		if procCancel != nil {
-			procCancel()
-		}
+		o.stopRetiredPlugin(old)
 		return nil
+	case <-ctx.Done():
+		o.startPendingRetire(old)
+		return ctx.Err()
 	}
+}
+
+func (o *GRPCClientOpener) stopRetiredPlugin(old oldPluginLaunch) {
+	if old.forceStop == nil {
+		return
+	}
+	stopCtx, cancel := context.WithTimeout(context.Background(), forceStopTimeout)
+	defer cancel()
+	_ = old.forceStop(stopCtx)
+}
+
+func (o *GRPCClientOpener) startPendingRetire(old oldPluginLaunch) {
+	if old.forceStop == nil {
+		return
+	}
+	done := make(chan struct{})
+	o.mu.Lock()
+	o.pendingRetire = done
+	o.mu.Unlock()
+	go func() {
+		defer close(done)
+		o.stopRetiredPlugin(old)
+	}()
 }
 
 type pluginStartResult struct {
@@ -794,35 +918,45 @@ func (o *GRPCClientOpener) beginRelaunch(
 	ctx context.Context,
 	force bool,
 	failedGen uint64,
-) (*plugin.ClientConfig, *plugin.Client, string, context.CancelFunc, bool, error) {
+) (*plugin.ClientConfig, oldPluginLaunch, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, "", nil, false, err
+		return nil, oldPluginLaunch{}, false, err
 	}
 	o.mu.Lock()
 	if o.buildConfig == nil {
 		o.mu.Unlock()
-		return nil, nil, "", nil, false, ErrRelaunchUnsupported
+		return nil, oldPluginLaunch{}, false, ErrRelaunchUnsupported
+	}
+	if o.closed && !force {
+		o.mu.Unlock()
+		return nil, oldPluginLaunch{}, false, ErrOpenerClosed
 	}
 	alive := o.pluginClient != nil && o.rpcClient != nil && !o.pluginClient.Exited()
 	if !force && o.generation != failedGen && alive {
 		o.mu.Unlock()
-		return nil, nil, "", nil, true, nil
+		return nil, oldPluginLaunch{}, true, nil
 	}
-	oldClient := o.pluginClient
-	oldSocketDir := o.socketDir
-	oldCancel := o.procCancel
+	old := oldPluginLaunch{
+		client:     o.pluginClient,
+		socketDir:  o.socketDir,
+		socketPath: o.socketPath,
+		procCancel: o.procCancel,
+		forceStop:  o.forceStop,
+	}
 	o.pluginClient = nil
 	o.addr = nil
 	o.rpcClient = nil
 	o.socketDir = ""
+	o.socketPath = ""
+	o.forceStop = nil
 	o.procCancel = nil
 	buildConfig := o.buildConfig
 	o.mu.Unlock()
 	cfg, err := buildConfig()
 	if err != nil {
-		return nil, oldClient, oldSocketDir, oldCancel, false, err
+		return nil, old, false, err
 	}
-	return cfg, oldClient, oldSocketDir, oldCancel, false, nil
+	return cfg, old, false, nil
 }
 
 func (o *GRPCClientOpener) publishRelaunch(started startedPlugin) {
@@ -831,8 +965,11 @@ func (o *GRPCClientOpener) publishRelaunch(started startedPlugin) {
 	o.addr = started.addr
 	o.rpcClient = started.rpcClient
 	o.socketDir = started.socketDir
+	o.socketPath = started.socketPath
 	o.procCancel = started.cancel
+	o.forceStop = started.forceStop
 	o.generation++
+	o.closed = false
 	o.mu.Unlock()
 }
 
@@ -870,12 +1007,17 @@ func (o *GRPCClientOpener) Close() error {
 	o.mu.Lock()
 	client := o.pluginClient
 	socketDir := o.socketDir
+	socketPath := o.socketPath
 	procCancel := o.procCancel
+	forceStop := o.forceStop
 	o.pluginClient = nil
 	o.addr = nil
 	o.rpcClient = nil
 	o.socketDir = ""
+	o.socketPath = ""
 	o.procCancel = nil
+	o.forceStop = nil
+	o.closed = true
 	o.mu.Unlock()
 	if client != nil {
 		client.Kill()
@@ -883,9 +1025,12 @@ func (o *GRPCClientOpener) Close() error {
 	if procCancel != nil {
 		procCancel()
 	}
-	if socketDir != "" {
-		_ = os.RemoveAll(socketDir)
+	if forceStop != nil {
+		stopCtx, cancel := context.WithTimeout(context.Background(), forceStopTimeout)
+		_ = forceStop(stopCtx)
+		cancel()
 	}
+	removeOwnedSocket(socketDir, socketPath)
 	return nil
 }
 
