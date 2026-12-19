@@ -1036,10 +1036,16 @@ func TestSEP3415Webhook_HTTPStatusRetryMatrix(t *testing.T) {
 		attempts := endpoint.records()
 		require.GreaterOrEqual(t, len(attempts), 3, "429 is the one retryable 4xx")
 		assert.Equal(t, attempts[0].MsgID, attempts[len(attempts)-1].MsgID, "retries must reuse webhook-id")
-		renewed, err := renewCursor(t, disp, endpoint, secret)
-		require.NoError(t, err)
+		var renewed *WebhookSubscribeResult
+		require.Eventually(t, func() bool {
+			candidate, err := renewCursor(t, disp, endpoint, secret)
+			if err != nil || candidate.DeliveryStatus == nil || candidate.DeliveryStatus.LastError != "" {
+				return false
+			}
+			renewed = candidate
+			return true
+		}, 5*time.Second, 5*time.Millisecond, "a successful delivery clears lastError")
 		assert.Equal(t, baseSeq+1, mustCursorSeq(t, renewed.Cursor))
-		require.NotNil(t, renewed.DeliveryStatus)
 		assert.Empty(t, renewed.DeliveryStatus.LastError, "a successful delivery clears lastError")
 	})
 

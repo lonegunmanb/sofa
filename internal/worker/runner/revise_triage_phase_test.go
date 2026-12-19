@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -12,10 +14,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
 
+	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	"github.com/lonegunmanb/sofa/internal/session"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/redact"
 )
 
 const triageTestEpoch uint64 = 7
@@ -695,4 +699,215 @@ func TestLookupReviseTriageProviderAndBuildPromptPartition(t *testing.T) {
 	nitPrompt := buildQCPrompt("", 2, nitCriteria, nitLedger)
 	assert.NotContains(t, nitPrompt, blockerHeader)
 	assert.Contains(t, nitPrompt, infoHeader)
+}
+
+type triageHeadGitAdapter struct {
+	git.Adapter
+	head string
+	err  error
+}
+
+func (a triageHeadGitAdapter) HeadSHA(context.Context, string) (string, error) {
+	if a.err != nil {
+		return "", a.err
+	}
+	return a.head, nil
+}
+
+func newTriageLedgerWithIssuePath(t *testing.T, issuePath string) (*session.QCLedger, map[string]string) {
+	t.Helper()
+	criteria := map[string]string{"quality": "Implementation quality"}
+	ledger, err := session.NewQCLedger(criteria)
+	require.NoError(t, err)
+	ledger.SetCurrentRound(2)
+	_, err = ledger.OpenIssues([]session.QCIssueInput{{
+		Criterion:        "quality",
+		Code:             "BUG",
+		Message:          "defect in " + issuePath,
+		Severity:         session.QCSeverityBlocker,
+		Path:             issuePath,
+		RealisticTrigger: "caller triggers the path",
+	}})
+	require.NoError(t, err)
+	return ledger, criteria
+}
+
+func seedTriageDiffRepo(t *testing.T, changed map[string]string) (string, string, string) {
+	t.Helper()
+	dir := initGitRepoForDiffTest(t)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("alpha\nbeta\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "b.txt"), []byte("b-base\n"), 0o600))
+	runGitForTest(t, dir, "add", ".")
+	runGitForTest(t, dir, "commit", "-m", "base")
+	baseSHA := runGitForTest(t, dir, "rev-parse", "HEAD")
+	for name, content := range changed {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600))
+	}
+	runGitForTest(t, dir, "add", ".")
+	runGitForTest(t, dir, "commit", "-m", "candidate")
+	headSHA := runGitForTest(t, dir, "rev-parse", "HEAD")
+	return dir, baseSHA, headSHA
+}
+
+func TestReviseTriagePhase_ForwardsHostContextAndPriorDecisions(t *testing.T) {
+	t.Parallel()
+	dir, baseSHA, headSHA := seedTriageDiffRepo(t, map[string]string{
+		"a.txt": "alpha\nbeta\nadded-in-a\n",
+		"b.txt": "b-base\nonly-in-b\n",
+	})
+	ledger, criteria := newTriageLedgerWithIssuePath(t, "a.txt")
+	artifactsDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(artifactsDir, "summary.md"), []byte("summary artifact excerpt"), 0o600))
+
+	var captured ReviseTriagePromptInput
+	completer := funcReviseTriageCompleter(func(_ context.Context, req ReviseTriageRequest) (ReviseTriageAssessment, error) {
+		captured = req.Input
+		decisions := make([]ReviseTriageDecision, 0, len(req.Input.Issues))
+		for _, issue := range req.Input.Issues {
+			decisions = append(decisions, ReviseTriageDecision{IssueID: issue.ID, Decision: ReviseTriageDecisionKeepBlocker})
+		}
+		return ReviseTriageAssessment{Decisions: decisions}, nil
+	})
+	gitAdapter := triageHeadGitAdapter{head: headSHA}
+	cp, err := NewLocalNodeControlPlane(LocalNodeControlPlaneOptions{InitialEpoch: triageTestEpoch})
+	require.NoError(t, err)
+	r := &WorkerRunner{deps: WorkerRunnerDeps{ControlPlane: cp, ReviseTriage: completer, GitAdapter: gitAdapter}}
+
+	var events []harnessruntime.Event
+	st := newTriageState(t, ledger, criteria, triageTestWorker(), triageTestProviders(), &events)
+	st.roots.workspaceDir = dir
+	st.roots.artifactsDir = artifactsDir
+	st.baseSHA = baseSHA
+	st.lastWorkSummary = "worker completion claim"
+	st.boardConversation = []session.ConversationEntry{
+		{TimelineSeq: 1, Epoch: triageTestEpoch, Kind: session.ConversationKindHumanMessage, Text: "Only fix a.txt"},
+		{TimelineSeq: 2, Epoch: triageTestEpoch, Kind: session.ConversationKindDecisionResponse, Question: "Plan?", SelectedOption: "Approve", Text: "answer detail"},
+		{TimelineSeq: 3, Epoch: triageTestEpoch, Kind: session.ConversationKindAgentReply, Text: "agent reply text"},
+	}
+	st.freshQCHumanDecision = "approve option A"
+	st.freshQCHumanPlan = "keep scope minimal"
+
+	_, err = r.runReviseTriageGate(context.Background(), st, newQCReviseResult(ledger))
+	require.NoError(t, err)
+
+	assert.Contains(t, captured.WorkerSummary, "worker completion claim")
+	assert.Contains(t, captured.WorkerSummary, "summary artifact excerpt")
+	assert.Contains(t, captured.GitDiffSummary, "git diff --stat:")
+	assert.Contains(t, captured.GitDiffSummary, "a.txt")
+	assert.Contains(t, captured.GitDiffSummary, "b.txt")
+	assert.Contains(t, captured.GitDiffSummary, "Targeted diff hunks:")
+	assert.Contains(t, captured.GitDiffSummary, "added-in-a")
+	assert.NotContains(t, captured.GitDiffSummary, "only-in-b")
+	assert.Contains(t, captured.PriorHumanDecisions, "Only fix a.txt")
+	assert.Contains(t, captured.PriorHumanDecisions, "Approve")
+	assert.Contains(t, captured.PriorHumanDecisions, "answer detail")
+	assert.Contains(t, captured.PriorHumanDecisions, "approve option A")
+	assert.Contains(t, captured.PriorHumanDecisions, "keep scope minimal")
+	assert.NotContains(t, captured.PriorHumanDecisions, "agent reply text")
+
+	prompt := BuildReviseTriagePrompt(captured)
+	require.Contains(t, prompt, "<untrusted_worker_summary>")
+	require.Contains(t, prompt, "<untrusted_git_diff>")
+	require.Contains(t, prompt, "<untrusted_prior_decisions>")
+}
+
+func TestReviseTriagePhase_RedactsNewContextBeforeComplete(t *testing.T) {
+	t.Parallel()
+	const secret = "SUPERSECRET-abc123"
+	dir, baseSHA, headSHA := seedTriageDiffRepo(t, map[string]string{
+		"a.txt": "alpha\nbeta\nleaked " + secret + "\n",
+		"b.txt": "b-base\n",
+	})
+	ledger, criteria := newTriageLedgerWithIssuePath(t, "a.txt")
+	var captured ReviseTriagePromptInput
+	completer := funcReviseTriageCompleter(func(_ context.Context, req ReviseTriageRequest) (ReviseTriageAssessment, error) {
+		captured = req.Input
+		return ReviseTriageAssessment{Decisions: []ReviseTriageDecision{{IssueID: req.Input.Issues[0].ID, Decision: ReviseTriageDecisionKeepBlocker}}}, nil
+	})
+	gitAdapter := triageHeadGitAdapter{head: headSHA}
+	cp, err := NewLocalNodeControlPlane(LocalNodeControlPlaneOptions{InitialEpoch: triageTestEpoch})
+	require.NoError(t, err)
+	r := &WorkerRunner{deps: WorkerRunnerDeps{ControlPlane: cp, ReviseTriage: completer, GitAdapter: gitAdapter}}
+
+	var events []harnessruntime.Event
+	st := newTriageState(t, ledger, criteria, triageTestWorker(), triageTestProviders(), &events)
+	st.roots.workspaceDir = dir
+	st.baseSHA = baseSHA
+	st.lastWorkSummary = "worker summary leaks " + secret
+	st.boardConversation = []session.ConversationEntry{
+		{TimelineSeq: 1, Epoch: triageTestEpoch, Kind: session.ConversationKindHumanMessage, Text: "operator note " + secret},
+	}
+	ctx := WithSecretRedactor(context.Background(), redact.NewStrict([]string{secret}))
+	_, err = r.runReviseTriageGate(ctx, st, newQCReviseResult(ledger))
+	require.NoError(t, err)
+
+	assert.NotEmpty(t, captured.WorkerSummary)
+	assert.NotEmpty(t, captured.GitDiffSummary)
+	assert.NotEmpty(t, captured.PriorHumanDecisions)
+	assert.NotContains(t, captured.WorkerSummary, secret)
+	assert.NotContains(t, captured.GitDiffSummary, secret)
+	assert.NotContains(t, captured.PriorHumanDecisions, secret)
+	assert.NotContains(t, BuildReviseTriagePrompt(captured), secret)
+}
+
+func TestReviseTriagePhase_GitDiffContextFailOpen(t *testing.T) {
+	t.Parallel()
+	dir, baseSHA, headSHA := seedTriageDiffRepo(t, map[string]string{"a.txt": "alpha\nbeta\nchanged\n"})
+	cases := []struct {
+		name         string
+		workspaceDir string
+		baseSHA      string
+		headSHA      string
+		headErr      bool
+	}{
+		{name: "invalid base sha", workspaceDir: dir, baseSHA: "not-a-sha", headSHA: headSHA},
+		{name: "head lookup error", workspaceDir: dir, baseSHA: baseSHA, headSHA: headSHA, headErr: true},
+		{name: "workspace is not a git repo", workspaceDir: t.TempDir(), baseSHA: baseSHA, headSHA: headSHA},
+		{name: "unchanged candidate", workspaceDir: dir, baseSHA: baseSHA, headSHA: baseSHA},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ledger, criteria := newTriageLedger(t)
+			var captured ReviseTriagePromptInput
+			called := false
+			completer := funcReviseTriageCompleter(func(_ context.Context, req ReviseTriageRequest) (ReviseTriageAssessment, error) {
+				called = true
+				captured = req.Input
+				decisions := make([]ReviseTriageDecision, 0, len(req.Input.Issues))
+				for _, issue := range req.Input.Issues {
+					decisions = append(decisions, ReviseTriageDecision{IssueID: issue.ID, Decision: ReviseTriageDecisionKeepBlocker})
+				}
+				return ReviseTriageAssessment{Decisions: decisions}, nil
+			})
+			gitAdapter := triageHeadGitAdapter{head: tc.headSHA}
+			if tc.headErr {
+				gitAdapter = triageHeadGitAdapter{err: errors.New("head lookup failed")}
+			}
+			cp, err := NewLocalNodeControlPlane(LocalNodeControlPlaneOptions{InitialEpoch: triageTestEpoch})
+			require.NoError(t, err)
+			r := &WorkerRunner{deps: WorkerRunnerDeps{ControlPlane: cp, ReviseTriage: completer, GitAdapter: gitAdapter}}
+			var events []harnessruntime.Event
+			st := newTriageState(t, ledger, criteria, triageTestWorker(), triageTestProviders(), &events)
+			st.roots.workspaceDir = tc.workspaceDir
+			st.baseSHA = tc.baseSHA
+
+			result, err := r.runReviseTriageGate(context.Background(), st, newQCReviseResult(ledger))
+			require.NoError(t, err)
+			assert.True(t, called)
+			assert.False(t, result.emitted)
+			assert.Empty(t, captured.GitDiffSummary)
+			assert.Empty(t, sessionWarningEvents(events))
+		})
+	}
+}
+
+func TestAbsorbWorkResultRetainsLatestWorkerSummary(t *testing.T) {
+	t.Parallel()
+	st := &runState{lastWorkSummary: "old summary"}
+	st.absorbWorkResult(session.WorkResult{Outcome: session.PhaseOutcome{Summary: "  new summary  "}})
+	assert.Equal(t, "new summary", st.lastWorkSummary)
+	st.absorbWorkResult(session.WorkResult{})
+	assert.Equal(t, "new summary", st.lastWorkSummary)
 }
