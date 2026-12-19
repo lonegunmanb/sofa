@@ -252,9 +252,10 @@ func TestWorkerRunnerAttributesReworkRoundsAndExplicitQCModel(t *testing.T) {
 					if revise {
 						invokeToolMustOK(t, cfg, session.ToolSofaQCOpenIssues, map[string]any{
 							"issues": []map[string]any{{
-								"criterion": "quality",
-								"code":      "missing_edge_case",
-								"message":   "handle empty input",
+								"criterion":         "quality",
+								"code":              "missing_edge_case",
+								"message":           "handle empty input",
+								"realistic_trigger": "A production caller passes empty input.",
 							}},
 						})
 						invokeToolMustOK(t, cfg, session.ToolSofaQCSubmitVerdict, map[string]any{
