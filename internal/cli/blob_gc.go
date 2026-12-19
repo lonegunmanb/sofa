@@ -1,5 +1,4 @@
-// Package blobgc runs periodic blob garbage collection for sofa and nib servers.
-package blobgc
+package cli
 
 import (
 	"context"
@@ -11,18 +10,20 @@ import (
 	"github.com/lonegunmanb/sofa/nib/blob"
 )
 
-// Options configures a periodic garbage-collection loop.
-type Options struct {
+type blobGCOptions struct {
 	Interval time.Duration
 	Prefix   string
 	OnResult func(blob.GCResult)
 	OnError  func(error)
 }
 
-// Start validates the collector and runs periodic sweeps until the returned stop function is
-// called or ctx is canceled. OnError receives sweep failures except context cancellation.
-func Start(ctx context.Context, store blob.Store, pins artifact.PinStore, opts Options) (func(), error) {
-	collector, err := blob.NewGC(store, ArtifactProtector(pins))
+func startPeriodicBlobGC(
+	ctx context.Context,
+	store blob.Store,
+	pins artifact.PinStore,
+	opts blobGCOptions,
+) (func(), error) {
+	collector, err := blob.NewGC(store, artifactBlobGCProtector(pins))
 	if err != nil {
 		return nil, err
 	}
@@ -33,7 +34,7 @@ func Start(ctx context.Context, store blob.Store, pins artifact.PinStore, opts O
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		run(loopCtx, collector, opts)
+		runPeriodicBlobGC(loopCtx, collector, opts)
 	}()
 	var once sync.Once
 	stop := func() {
@@ -45,7 +46,7 @@ func Start(ctx context.Context, store blob.Store, pins artifact.PinStore, opts O
 	return stop, nil
 }
 
-func run(ctx context.Context, collector *blob.GC, opts Options) {
+func runPeriodicBlobGC(ctx context.Context, collector *blob.GC, opts blobGCOptions) {
 	if opts.Interval <= 0 {
 		<-ctx.Done()
 		return
@@ -57,12 +58,12 @@ func run(ctx context.Context, collector *blob.GC, opts Options) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			sweep(ctx, collector, opts)
+			sweepPeriodicBlobGC(ctx, collector, opts)
 		}
 	}
 }
 
-func sweep(ctx context.Context, collector *blob.GC, opts Options) {
+func sweepPeriodicBlobGC(ctx context.Context, collector *blob.GC, opts blobGCOptions) {
 	result, err := collector.SweepPrefix(ctx, opts.Prefix)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -78,29 +79,27 @@ func sweep(ctx context.Context, collector *blob.GC, opts Options) {
 	}
 }
 
-type artifactProtector struct {
+type artifactGCProtector struct {
 	pins  blob.Protector
 	guard blob.KeyGuardProvider
 }
 
-// ArtifactProtector restricts deletion to runs/<run>/artifacts/ keys and defers those keys to
-// pins. Durable plan, checkpoint, log and decision blobs are always protected from GC.
-func ArtifactProtector(pins blob.Protector) blob.Protector {
+func artifactBlobGCProtector(pins blob.Protector) blob.Protector {
 	if pins == nil {
 		return nil
 	}
 	guard, _ := pins.(blob.KeyGuardProvider)
-	return artifactProtector{pins: pins, guard: guard}
+	return artifactGCProtector{pins: pins, guard: guard}
 }
 
-func (p artifactProtector) IsProtected(key string) bool {
+func (p artifactGCProtector) IsProtected(key string) bool {
 	if !isArtifactBlobKey(key) {
 		return true
 	}
 	return p.pins.IsProtected(key)
 }
 
-func (p artifactProtector) KeyGuard() *blob.KeyGuard {
+func (p artifactGCProtector) KeyGuard() *blob.KeyGuard {
 	if p.guard == nil {
 		return nil
 	}

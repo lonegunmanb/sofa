@@ -28,7 +28,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
-	"github.com/lonegunmanb/sofa/internal/cli/blobgc"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/webui"
@@ -129,7 +128,7 @@ func startControlPlaneBlobGC(
 			_, _ = fmt.Fprintf(errOut, "sofa server: warning: blob gc sweep failed: %v\n", err)
 		}
 	}
-	return blobgc.Start(ctx, store, pins, blobgc.Options{
+	return startPeriodicBlobGC(ctx, store, pins, blobGCOptions{
 		Interval: interval,
 		Prefix:   prefix,
 		OnError:  onError,

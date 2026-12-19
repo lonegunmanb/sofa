@@ -1,4 +1,4 @@
-package blobgc
+package cli
 
 import (
 	"bytes"
@@ -13,27 +13,30 @@ import (
 	"github.com/lonegunmanb/sofa/nib/blob"
 )
 
-func putBlob(t *testing.T, store blob.Store, key, content string) {
+func putBlobGCTest(t *testing.T, store blob.Store, key, content string) {
 	t.Helper()
 	_, err := store.Put(context.Background(), key, bytes.NewReader([]byte(content)), "")
 	require.NoError(t, err)
 }
 
-func TestStart_SweepsArtifactsAndStopsGracefully(t *testing.T) {
+func TestStartPeriodicBlobGC_SweepsArtifactsAndStopsGracefully(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	store, err := blob.NewLocalStore(t.TempDir())
 	require.NoError(t, err)
-	putBlob(t, store, "runs/r1/artifacts/pinned.zip", "pinned")
-	putBlob(t, store, "runs/r1/artifacts/orphan.zip", "orphan")
-	putBlob(t, store, "runs/r1/plan/plan.sofaplan", "plan")
+	putBlobGCTest(t, store, "runs/r1/artifacts/pinned.zip", "pinned")
+	putBlobGCTest(t, store, "runs/r1/artifacts/orphan.zip", "orphan")
+	putBlobGCTest(t, store, "runs/r1/plan/plan.sofaplan", "plan")
 
 	pins := artifact.NewMemoryPinStore()
 	require.NoError(t, pins.Pin(ctx, artifact.Pin{
 		Holder: "sofa.run:r1", BlobKeys: []string{"runs/r1/artifacts/pinned.zip"},
 	}))
 
-	stop, err := Start(ctx, store, pins, Options{Interval: 5 * time.Millisecond, Prefix: "runs/"})
+	stop, err := startPeriodicBlobGC(ctx, store, pins, blobGCOptions{
+		Interval: 5 * time.Millisecond,
+		Prefix:   "runs/",
+	})
 	require.NoError(t, err)
 
 	require.Eventually(t, func() bool {
@@ -49,14 +52,17 @@ func TestStart_SweepsArtifactsAndStopsGracefully(t *testing.T) {
 	stop()
 }
 
-func TestStart_DisabledIntervalDoesNotSweep(t *testing.T) {
+func TestStartPeriodicBlobGC_DisabledIntervalDoesNotSweep(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	store, err := blob.NewLocalStore(t.TempDir())
 	require.NoError(t, err)
-	putBlob(t, store, "runs/r1/artifacts/orphan.zip", "orphan")
+	putBlobGCTest(t, store, "runs/r1/artifacts/orphan.zip", "orphan")
 
-	stop, err := Start(ctx, store, artifact.NewMemoryPinStore(), Options{Interval: 0, Prefix: "runs/"})
+	stop, err := startPeriodicBlobGC(ctx, store, artifact.NewMemoryPinStore(), blobGCOptions{
+		Interval: 0,
+		Prefix:   "runs/",
+	})
 	require.NoError(t, err)
 	stop()
 
@@ -64,20 +70,26 @@ func TestStart_DisabledIntervalDoesNotSweep(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestStart_RequiresStoreAndProtector(t *testing.T) {
+func TestStartPeriodicBlobGC_RequiresStoreAndProtector(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	store, err := blob.NewLocalStore(t.TempDir())
 	require.NoError(t, err)
 
-	_, err = Start(ctx, nil, artifact.NewMemoryPinStore(), Options{Interval: time.Second, Prefix: "runs/"})
+	_, err = startPeriodicBlobGC(ctx, nil, artifact.NewMemoryPinStore(), blobGCOptions{
+		Interval: time.Second,
+		Prefix:   "runs/",
+	})
 	require.Error(t, err)
 
-	_, err = Start(ctx, store, nil, Options{Interval: time.Second, Prefix: "runs/"})
+	_, err = startPeriodicBlobGC(ctx, store, nil, blobGCOptions{
+		Interval: time.Second,
+		Prefix:   "runs/",
+	})
 	require.Error(t, err)
 }
 
-func TestArtifactProtector_ProtectsNonArtifactKeys(t *testing.T) {
+func TestArtifactBlobGCProtector_ProtectsNonArtifactKeys(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	pins := artifact.NewMemoryPinStore()
@@ -85,7 +97,7 @@ func TestArtifactProtector_ProtectsNonArtifactKeys(t *testing.T) {
 		Holder: "sofa.run:r1", BlobKeys: []string{"runs/r1/artifacts/pinned.zip"},
 	}))
 
-	protector := ArtifactProtector(pins)
+	protector := artifactBlobGCProtector(pins)
 	require.NotNil(t, protector)
 	assert.False(t, protector.IsProtected("runs/r1/artifacts/orphan.zip"))
 	assert.True(t, protector.IsProtected("runs/r1/artifacts/pinned.zip"))
@@ -94,5 +106,5 @@ func TestArtifactProtector_ProtectsNonArtifactKeys(t *testing.T) {
 	assert.True(t, protector.IsProtected("runs/r1/foo/artifacts/nested.zip"))
 	assert.True(t, protector.IsProtected("runs/artifacts/orphan.zip"))
 	assert.True(t, protector.IsProtected("checkpoints/run-1/0001.json"))
-	assert.Nil(t, ArtifactProtector(nil))
+	assert.Nil(t, artifactBlobGCProtector(nil))
 }

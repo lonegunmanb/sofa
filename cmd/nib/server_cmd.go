@@ -14,7 +14,6 @@ import (
 	"github.com/dapr/go-sdk/service/common"
 	"github.com/spf13/cobra"
 
-	"github.com/lonegunmanb/sofa/internal/cli/blobgc"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
@@ -110,7 +109,7 @@ func startServerBlobGC(
 			_, _ = fmt.Fprintf(errOut, "nib server: warning: blob gc sweep failed: %v\n", err)
 		}
 	}
-	return blobgc.Start(ctx, store, pins, blobgc.Options{
+	return startPeriodicBlobGC(ctx, store, pins, blobGCOptions{
 		Interval: cfg.blobGCInterval,
 		Prefix:   cfg.blobGCPrefix,
 		OnError:  onError,
