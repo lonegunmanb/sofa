@@ -664,6 +664,17 @@ func buildStaticChecks(env []string, scope qualityScope) ([]func() error, error)
 		}
 	}
 
+	checks = append(checks, func() error {
+		buildCmd := exec.Command("go", "build", "./...")
+		buildCmd.Env = setEnvVar(env, "CGO_ENABLED", "0")
+		buildCmd.Stdout = os.Stdout
+		buildCmd.Stderr = os.Stderr
+		if err := buildCmd.Run(); err != nil {
+			return fmt.Errorf("CGO_ENABLED=0 go build ./...: %w", err)
+		}
+		return nil
+	})
+
 	if scope.full || scope.runNibBoundary {
 		hasNib, err := hasGoFiles("nib")
 		if err != nil {

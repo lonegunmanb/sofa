@@ -11,7 +11,14 @@ linters:
     - funlen
     - gocognit
     - gocritic
+    - depguard
   settings:
+    depguard:
+      rules:
+        no_cgo:
+          deny:
+            - pkg: C
+              desc: "CGo is forbidden; keep all production and test Go code pure Go"
     gocritic:
       enabled-checks:
         - deferInLoop
