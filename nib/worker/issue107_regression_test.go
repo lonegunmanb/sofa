@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -447,7 +448,7 @@ func TestIssue107StreamingTailUsesScrubbedKey(t *testing.T) {
 	assertIssue107WirePayloads(t, legacySink.snapshot(), taskSink.snapshot(), immediate)
 
 	runtime.finalizeEvents()
-	afterFinalize := append(immediate, `{"[redacted]t":"vault-"}`)
+	afterFinalize := slices.Concat(immediate, []string{`{"[redacted]t":"vault-"}`})
 	assertIssue107WirePayloads(t, legacySink.snapshot(), taskSink.snapshot(), afterFinalize)
 
 	runtime.finalizeEvents()
@@ -527,7 +528,7 @@ func TestIssue107TailAfterKeyRegistration(t *testing.T) {
 		fixture.assertPayloads(t, immediate)
 
 		fixture.runtime.finalizeEvents()
-		finalized := append(immediate, `{"[redacted]t":"vault-"}`)
+		finalized := slices.Concat(immediate, []string{`{"[redacted]t":"vault-"}`})
 		fixture.assertPayloads(t, finalized)
 		fixture.runtime.finalizeEvents()
 		fixture.assertPayloads(t, finalized)
@@ -547,7 +548,7 @@ func TestIssue107TailAfterKeyRegistration(t *testing.T) {
 		fixture.assertPayloads(t, immediate)
 
 		fixture.runtime.finalizeEvents()
-		finalized := append(immediate, `{"[redacted]":[{"stdout":"vault-"}]}`)
+		finalized := slices.Concat(immediate, []string{`{"[redacted]":[{"stdout":"vault-"}]}`})
 		fixture.assertPayloads(t, finalized)
 		fixture.runtime.finalizeEvents()
 		fixture.assertPayloads(t, finalized)
