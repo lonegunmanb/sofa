@@ -168,7 +168,7 @@ func startStandaloneWorker(
 		appID = "sofa-worker-" + processID
 	}
 
-	wd, err := workerDaemonNew(workerRuntimeOptions{
+	runtimeOpts := workerRuntimeOptions{
 		ProcessID:              processID,
 		AppID:                  appID,
 		DevMode:                false,
@@ -199,11 +199,13 @@ func startStandaloneWorker(
 			authorizer:     embeddedSecretAuthorizer(),
 		},
 		HostHelpers: defaultWorkerHostHelpers(),
-	})
+	}
+	wd, err := workerDaemonNew(runtimeOpts)
 	if err != nil {
 		return fmt.Errorf("create TaskWorker: %w", err)
 	}
-	return serveStandaloneWorker(ctx, command, wd, startup.listen, startup.appToken, maxConcurrency)
+	return serveStandaloneWorker(ctx, command, wd, startup.listen, startup.appToken, maxConcurrency,
+		newWorkerOneShotRoutes(runtimeOpts, wd))
 }
 
 func defaultWorkerHostHelpers() map[string]nibworker.HostHelperRegistration {
@@ -277,8 +279,12 @@ func serveStandaloneWorker(
 	wd *nibworker.TaskWorker,
 	listen, appToken string,
 	maxConcurrency int,
+	oneShot ...*workerOneShotRoutes,
 ) error {
 	mux := wd.MuxWithAppToken(appToken)
+	for _, routes := range oneShot {
+		routes.register(mux)
+	}
 	svc := daprhttp.NewServiceWithMux(listen, mux)
 
 	svcErrCh := make(chan error, 1)
