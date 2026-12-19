@@ -44,18 +44,11 @@ func TestSlice215cStandaloneRegistrationAppID(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			env := map[string]string{}
-			if tc.env != "" {
-				env["APP_ID"] = tc.env
-			}
-			_, resolvedAppID, _, _, _ := resolveWorkerEndpoints(
-				workerCommandConfig{appID: tc.flag}, mapLookupEnv(env))
-			assert.Equal(t, tc.wantApp, resolvedAppID)
-
+			t.Setenv("APP_ID", tc.env)
 			opts := captureFactoryOptions(t, func() error {
 				return startStandaloneWorker(context.Background(), &cobra.Command{},
-					&workerCommandConfig{runtimeBin: "/nonexistent-podman-qc"},
-					&workerStartup{listen: "127.0.0.1:0", tempDir: t.TempDir(), appID: resolvedAppID},
+					&workerCommandConfig{runtimeBin: "/nonexistent-podman-qc", appID: tc.flag},
+					&workerStartup{listen: "127.0.0.1:0", tempDir: t.TempDir()},
 					nil,
 					func() daprclient.Client { return &recordingDaprClient{} })
 			})

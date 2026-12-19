@@ -157,6 +157,14 @@ func startStandaloneWorker(
 	processID := uuid.NewString()
 	appID := strings.TrimSpace(startup.appID)
 	if appID == "" {
+		appID = strings.TrimSpace(cfg.appID)
+	}
+	if appID == "" {
+		if envAppID, ok := os.LookupEnv("APP_ID"); ok {
+			appID = strings.TrimSpace(envAppID)
+		}
+	}
+	if appID == "" {
 		appID = "sofa-worker-" + processID
 	}
 
