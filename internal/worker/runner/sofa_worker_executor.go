@@ -57,10 +57,20 @@ const (
 type attemptScope struct {
 	generation uint64
 	attempt    uint64
+	runID      string
+	nodeAddr   string
 }
 
 func newAttemptScope(generation, attempt uint64) attemptScope {
 	return attemptScope{generation: generation, attempt: attempt}
+}
+
+// withOwnership attaches the executing node identity so only that node's own
+// candidate/checkpoint output refs are attempt-scoped.
+func (s attemptScope) withOwnership(runID, nodeAddr string) attemptScope {
+	s.runID = strings.TrimSpace(runID)
+	s.nodeAddr = strings.TrimSpace(nodeAddr)
+	return s
 }
 
 // AttemptScopedBranch returns the physical branch name an attempt reads or writes.
@@ -120,6 +130,71 @@ func (s attemptScope) scopeBranchWrite(branch string) (string, error) {
 	scoped = append(scoped, s.segment())
 	scoped = append(scoped, segments[4:]...)
 	return strings.Join(scoped, "/"), nil
+}
+
+// scopeOwnedBranch scopes only refs owned by this node's own output namespaces
+// (candidate and checkpoint). Upstream shared refs such as sofa/work/<run>/<node>
+// and sofa/base anchors are returned verbatim so fetching a promoted upstream
+// branch never invents a /g<gen>-a<att> suffix.
+func (s attemptScope) scopeOwnedBranch(runID, nodeAddr, branch string) string {
+	trimmed := strings.TrimSpace(branch)
+	prefixes := ownOutputBranchPrefixes(ownedContextValue(runID, s.runID), ownedContextValue(nodeAddr, s.nodeAddr))
+	if len(prefixes) == 0 {
+		return s.scopeBranch(trimmed)
+	}
+	for _, prefix := range prefixes {
+		if matchesOwnOutputPrefix(trimmed, prefix) {
+			return s.scopeBranch(trimmed)
+		}
+	}
+	return trimmed
+}
+
+// scopeOwnedBranchWrite is the write-side counterpart of scopeOwnedBranch. Only
+// own output refs get attempt-scoped and stale-attempt fencing; upstream refs
+// pass through untouched.
+func (s attemptScope) scopeOwnedBranchWrite(runID, nodeAddr, branch string) (string, error) {
+	trimmed := strings.TrimSpace(branch)
+	prefixes := ownOutputBranchPrefixes(ownedContextValue(runID, s.runID), ownedContextValue(nodeAddr, s.nodeAddr))
+	if len(prefixes) == 0 {
+		return s.scopeBranchWrite(trimmed)
+	}
+	for _, prefix := range prefixes {
+		if matchesOwnOutputPrefix(trimmed, prefix) {
+			return s.scopeBranchWrite(trimmed)
+		}
+	}
+	return trimmed, nil
+}
+
+func ownedContextValue(explicit, attached string) string {
+	if strings.TrimSpace(explicit) != "" {
+		return explicit
+	}
+	return attached
+}
+
+func ownOutputBranchPrefixes(runID, nodeAddr string) []string {
+	runID = strings.TrimSpace(runID)
+	nodeAddr = strings.TrimSpace(nodeAddr)
+	if runID == "" || nodeAddr == "" {
+		return nil
+	}
+	names := []string{
+		git.CandidateBranchName(runID, nodeAddr, 0),
+		git.CheckpointBranchName(runID, nodeAddr, 0),
+	}
+	prefixes := make([]string, 0, len(names))
+	for _, name := range names {
+		if prefix := strings.TrimSuffix(name, "/e0"); prefix != "" {
+			prefixes = append(prefixes, prefix)
+		}
+	}
+	return prefixes
+}
+
+func matchesOwnOutputPrefix(branch, prefix string) bool {
+	return branch == prefix || strings.HasPrefix(branch, prefix+"/")
 }
 
 func (s attemptScope) scopeBlobKey(key string) string {
@@ -1044,11 +1119,11 @@ var (
 )
 
 func (a *attemptScopedGitAdapter) ResolveBranchSHA(ctx context.Context, repoURL, branch string, auth git.AuthConfig) (string, error) {
-	return a.inner.ResolveBranchSHA(ctx, repoURL, a.scope.scopeBranch(branch), auth)
+	return a.inner.ResolveBranchSHA(ctx, repoURL, a.scope.scopeOwnedBranch(a.scope.runID, a.scope.nodeAddr, branch), auth)
 }
 
 func (a *attemptScopedGitAdapter) PrepareWorkspace(ctx context.Context, repoURL, fetchBranch, pinSHA, destDir string, auth git.AuthConfig) error {
-	return a.inner.PrepareWorkspace(ctx, repoURL, a.scope.scopeBranch(fetchBranch), pinSHA, destDir, auth)
+	return a.inner.PrepareWorkspace(ctx, repoURL, a.scope.scopeOwnedBranch(a.scope.runID, a.scope.nodeAddr, fetchBranch), pinSHA, destDir, auth)
 }
 
 func (a *attemptScopedGitAdapter) HeadSHA(ctx context.Context, workspaceDir string) (string, error) {
@@ -1064,7 +1139,7 @@ func (a *attemptScopedGitAdapter) RevertPaths(ctx context.Context, workspaceDir 
 }
 
 func (a *attemptScopedGitAdapter) CommitAllAndPush(ctx context.Context, workspaceDir, repoURL, remoteBranch, message string, auth git.AuthConfig) (string, bool, error) {
-	branch, err := a.scope.scopeBranchWrite(remoteBranch)
+	branch, err := a.scope.scopeOwnedBranchWrite(a.scope.runID, a.scope.nodeAddr, remoteBranch)
 	if err != nil {
 		return "", false, err
 	}
@@ -1072,7 +1147,7 @@ func (a *attemptScopedGitAdapter) CommitAllAndPush(ctx context.Context, workspac
 }
 
 func (a *attemptScopedGitAdapter) PushCommit(ctx context.Context, workspaceDir, repoURL, remoteBranch, commitSHA, expectedOldRemoteSHA string, auth git.AuthConfig) error {
-	branch, err := a.scope.scopeBranchWrite(remoteBranch)
+	branch, err := a.scope.scopeOwnedBranchWrite(a.scope.runID, a.scope.nodeAddr, remoteBranch)
 	if err != nil {
 		return err
 	}
@@ -1080,7 +1155,7 @@ func (a *attemptScopedGitAdapter) PushCommit(ctx context.Context, workspaceDir, 
 }
 
 func (a *attemptScopedGitAdapter) BranchContainsSHA(ctx context.Context, repoURL, remoteBranch, targetSHA string, auth git.AuthConfig) (string, bool, error) {
-	return a.inner.BranchContainsSHA(ctx, repoURL, a.scope.scopeBranch(remoteBranch), targetSHA, auth)
+	return a.inner.BranchContainsSHA(ctx, repoURL, a.scope.scopeOwnedBranch(a.scope.runID, a.scope.nodeAddr, remoteBranch), targetSHA, auth)
 }
 
 func (a *attemptScopedGitAdapter) SquashCommitsSinceBase(ctx context.Context, workspaceDir, baseSHA, headSHA, message string) (string, bool, error) {
@@ -1088,7 +1163,7 @@ func (a *attemptScopedGitAdapter) SquashCommitsSinceBase(ctx context.Context, wo
 }
 
 func (a *attemptScopedGitAdapter) DeleteRemoteBranch(ctx context.Context, repoURL, remoteBranch string, auth git.AuthConfig) error {
-	branch, err := a.scope.scopeBranchWrite(remoteBranch)
+	branch, err := a.scope.scopeOwnedBranchWrite(a.scope.runID, a.scope.nodeAddr, remoteBranch)
 	if err != nil {
 		return err
 	}
@@ -1096,24 +1171,28 @@ func (a *attemptScopedGitAdapter) DeleteRemoteBranch(ctx context.Context, repoUR
 }
 
 func (a *attemptScopedGitAdapter) RebaseCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, workDir string, auth git.AuthConfig) (git.RebaseOutcome, error) {
-	return a.inner.RebaseCandidate(ctx, repoURL, a.scope.scopeBranch(targetBranch), a.scope.scopeBranch(candidateBranch), workDir, auth)
-}
-
-func (a *attemptScopedGitAdapter) IntegrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, candidateCommitSHA string, strategy git.MergeStrategy, workDir string, auth git.AuthConfig) (git.RebaseOutcome, error) {
-	target, err := a.scope.scopeBranchWrite(targetBranch)
+	target, err := a.scope.scopeOwnedBranchWrite(a.scope.runID, a.scope.nodeAddr, targetBranch)
 	if err != nil {
 		return git.RebaseOutcome{}, err
 	}
-	return a.inner.IntegrateCandidate(ctx, repoURL, target, a.scope.scopeBranch(candidateBranch), candidateCommitSHA, strategy, workDir, auth)
+	return a.inner.RebaseCandidate(ctx, repoURL, target, a.scope.scopeOwnedBranch(a.scope.runID, a.scope.nodeAddr, candidateBranch), workDir, auth)
+}
+
+func (a *attemptScopedGitAdapter) IntegrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, candidateCommitSHA string, strategy git.MergeStrategy, workDir string, auth git.AuthConfig) (git.RebaseOutcome, error) {
+	target, err := a.scope.scopeOwnedBranchWrite(a.scope.runID, a.scope.nodeAddr, targetBranch)
+	if err != nil {
+		return git.RebaseOutcome{}, err
+	}
+	return a.inner.IntegrateCandidate(ctx, repoURL, target, a.scope.scopeOwnedBranch(a.scope.runID, a.scope.nodeAddr, candidateBranch), candidateCommitSHA, strategy, workDir, auth)
 }
 
 func (a *attemptScopedGitAdapter) IntegrateCandidateAt(ctx context.Context, repoURL, targetBranch, candidateBranch, expectedCandidateSHA string, strategy git.MergeStrategy, workDir string, auth git.AuthConfig) (git.RebaseOutcome, error) {
-	target, err := a.scope.scopeBranchWrite(targetBranch)
+	target, err := a.scope.scopeOwnedBranchWrite(a.scope.runID, a.scope.nodeAddr, targetBranch)
 	if err != nil {
 		return git.RebaseOutcome{}, err
 	}
 	if integrator, ok := a.inner.(git.ExpectedVersionIntegrator); ok {
-		return integrator.IntegrateCandidateAt(ctx, repoURL, target, a.scope.scopeBranch(candidateBranch), expectedCandidateSHA, strategy, workDir, auth)
+		return integrator.IntegrateCandidateAt(ctx, repoURL, target, a.scope.scopeOwnedBranch(a.scope.runID, a.scope.nodeAddr, candidateBranch), expectedCandidateSHA, strategy, workDir, auth)
 	}
 	head, contains, err := a.BranchContainsSHA(ctx, repoURL, candidateBranch, expectedCandidateSHA, auth)
 	if err != nil {
@@ -1154,7 +1233,7 @@ func (a *attemptScopedGitAdapter) BuildMigrationStart(ctx context.Context, works
 	if !ok {
 		return git.MigrationStartResult{}, a.unsupported("migration start")
 	}
-	req.SourceBranch = a.scope.scopeBranch(req.SourceBranch)
+	req.SourceBranch = a.scope.scopeOwnedBranch(a.scope.runID, a.scope.nodeAddr, req.SourceBranch)
 	return starter.BuildMigrationStart(ctx, workspaceDir, req)
 }
 
@@ -1171,7 +1250,7 @@ func (a *attemptScopedGitAdapter) EnsureMigrationCommit(ctx context.Context, wor
 	if !ok {
 		return false, a.unsupported("migration commit")
 	}
-	return starter.EnsureMigrationCommit(ctx, workspaceDir, repoURL, a.scope.scopeBranch(fetchBranch), commitSHA, auth)
+	return starter.EnsureMigrationCommit(ctx, workspaceDir, repoURL, a.scope.scopeOwnedBranch(a.scope.runID, a.scope.nodeAddr, fetchBranch), commitSHA, auth)
 }
 
 func (a *attemptScopedGitAdapter) SetExecutableMode(ctx context.Context, workspaceDir string, paths []string, executable bool) error {
@@ -1274,7 +1353,7 @@ type attemptScopedControlPlane struct {
 }
 
 func (c *attemptScopedControlPlane) RegisterCheckpointBranch(ctx context.Context, epoch uint64, repoURL, branch, baseSHA string) error {
-	scoped, err := c.scope.scopeBranchWrite(branch)
+	scoped, err := c.scope.scopeOwnedBranchWrite(c.runID, c.nodeAddr, branch)
 	if err != nil {
 		return err
 	}
@@ -1283,7 +1362,7 @@ func (c *attemptScopedControlPlane) RegisterCheckpointBranch(ctx context.Context
 
 func (c *attemptScopedControlPlane) BeginCheckpoint(ctx context.Context, reqEpoch uint64, branch, initialSHA string, diary session.DiaryInput) (uint64, error) {
 	diary = scrubDiary(c.secrets, diary)
-	scoped, err := c.scope.scopeBranchWrite(branch)
+	scoped, err := c.scope.scopeOwnedBranchWrite(c.runID, c.nodeAddr, branch)
 	if err != nil {
 		return 0, err
 	}
@@ -1291,7 +1370,7 @@ func (c *attemptScopedControlPlane) BeginCheckpoint(ctx context.Context, reqEpoc
 }
 
 func (c *attemptScopedControlPlane) RegisterWorkBranch(ctx context.Context, epoch uint64, repoURL, branch, baseSHA string) error {
-	scoped, err := c.scope.scopeBranchWrite(branch)
+	scoped, err := c.scope.scopeOwnedBranchWrite(c.runID, c.nodeAddr, branch)
 	if err != nil {
 		return err
 	}
@@ -1325,7 +1404,7 @@ func (c *attemptScopedControlPlane) ListCheckpoints(ctx context.Context) ([]chec
 		return nil, err
 	}
 	for index := range records {
-		records[index].Branch = c.scope.scopeBranch(records[index].Branch)
+		records[index].Branch = c.scope.scopeOwnedBranch(c.runID, c.nodeAddr, records[index].Branch)
 	}
 	return records, nil
 }
@@ -1336,7 +1415,7 @@ func (c *attemptScopedControlPlane) BootstrapSessionContext(ctx context.Context,
 		return SessionBootstrap{}, err
 	}
 	for index := range bootstrap.Checkpoints {
-		bootstrap.Checkpoints[index].Branch = c.scope.scopeBranch(bootstrap.Checkpoints[index].Branch)
+		bootstrap.Checkpoints[index].Branch = c.scope.scopeOwnedBranch(c.runID, c.nodeAddr, bootstrap.Checkpoints[index].Branch)
 	}
 	return bootstrap, nil
 }
@@ -1360,7 +1439,7 @@ func (c *attemptScopedControlPlane) BindMigrationStart(ctx context.Context, epoc
 	if !ok {
 		return "", errors.New("sofa executor: control plane does not support migration bindings")
 	}
-	scoped, err := c.scope.scopeBranchWrite(branch)
+	scoped, err := c.scope.scopeOwnedBranchWrite(c.runID, c.nodeAddr, branch)
 	if err != nil {
 		return "", err
 	}
@@ -1393,7 +1472,7 @@ func (c *attemptScopedControlPlane) mirrorCheckpoint(ctx context.Context, seq ui
 	if !ok {
 		return fmt.Errorf("sofa executor: checkpoint %d missing after completion", seq)
 	}
-	record.Branch = c.scope.scopeBranch(record.Branch)
+	record.Branch = c.scope.scopeOwnedBranch(c.runID, c.nodeAddr, record.Branch)
 	record = scrubCheckpointRecord(c.secrets, record)
 	if record.ArtifactsSnapshot != nil {
 		snapshot := *record.ArtifactsSnapshot
@@ -1625,7 +1704,8 @@ func (e *SofaWorkerExecutor) Execute(ctx context.Context, task nibworker.Assigne
 	if rt == nil {
 		return failedExecutorOutcome("sofa worker runtime", errors.New("runtime is required"))
 	}
-	bundle, err := e.prepareRun(ctx, task, payload, rt, newAttemptScope(task.Generation, task.Attempt))
+	scope := newAttemptScope(task.Generation, task.Attempt).withOwnership(payload.RunID, payload.NodeAddr)
+	bundle, err := e.prepareRun(ctx, task, payload, rt, scope)
 	if err != nil {
 		return failedExecutorOutcome("sofa worker prepare", err)
 	}
@@ -2202,7 +2282,7 @@ func workerOutcomeDigest(payload SofaWorkerTaskPayload, scope attemptScope, outc
 		Generation:      scope.generation,
 		Attempt:         scope.attempt,
 		Status:          string(outcome.Status),
-		WorkBranch:      scopeBranchIfManaged(scope, outcome.WorkBranch),
+		WorkBranch:      scopeBranchIfOwned(scope, payload.RunID, payload.NodeAddr, outcome.WorkBranch),
 		CommitSHA:       outcome.CommitSHA,
 		ResultJSON:      scrubRawMessage(secrets, outcome.ResultJSON),
 		Artifacts:       refs,
@@ -2223,11 +2303,11 @@ func workerOutcomeDigest(payload SofaWorkerTaskPayload, scope attemptScope, outc
 	return sha256Hex(data)
 }
 
-func scopeBranchIfManaged(scope attemptScope, branch string) string {
+func scopeBranchIfOwned(scope attemptScope, runID, nodeAddr, branch string) string {
 	if strings.TrimSpace(branch) == "" {
 		return ""
 	}
-	return scope.scopeBranch(branch)
+	return scope.scopeOwnedBranch(runID, nodeAddr, branch)
 }
 
 type workerOutcomeEvent struct {
@@ -2262,7 +2342,7 @@ func emitWorkerOutcome(ctx context.Context, sink nibworker.EventSink, bundle *wo
 		TaskID:          bundle.payload.Fence.TaskID,
 		Generation:      bundle.scope.generation,
 		Attempt:         bundle.scope.attempt,
-		WorkBranch:      scrubSecretValue(bundle.secrets, scopeBranchIfManaged(bundle.scope, outcome.WorkBranch)),
+		WorkBranch:      scrubSecretValue(bundle.secrets, scopeBranchIfOwned(bundle.scope, bundle.payload.RunID, bundle.payload.NodeAddr, outcome.WorkBranch)),
 		CommitSHA:       scrubSecretValue(bundle.secrets, outcome.CommitSHA),
 		ResultJSON:      scrubStrictRawMessage(bundle.secrets, outcome.ResultJSON, status != model.TaskStatusSucceeded),
 		Artifacts:       scrubArtifactRefValues(bundle.secrets, refs),

@@ -154,7 +154,7 @@ func (e *SofaMergeTaskExecutor) Execute(ctx context.Context, task nibworker.Assi
 	if rt == nil {
 		return failedExecutorOutcome("sofa merge runtime", errors.New("runtime is required"))
 	}
-	scope := newAttemptScope(task.Generation, task.Attempt)
+	scope := newAttemptScope(task.Generation, task.Attempt).withOwnership(payload.RunID, payload.MergeNodeAddr)
 	var secretAccess nibworker.SecretAccess
 	if secretRuntime, ok := rt.(nibworker.SecretRuntime); ok && secretRuntime != nil {
 		secretAccess = secretRuntime.Secrets()
@@ -293,10 +293,10 @@ func mergeDigestFor(payload SofaMergeTaskPayload, scope attemptScope, result Mer
 		Attempt:            scope.attempt,
 		Status:             status,
 		MergeStatus:        string(result.Status),
-		TargetBranch:       scrub(scope.scopeBranch(targetBranch)),
+		TargetBranch:       scrub(scope.scopeOwnedBranch(payload.RunID, payload.MergeNodeAddr, targetBranch)),
 		LatestTargetSHA:    scrub(result.LatestTargetSHA),
 		MergedCommitSHA:    scrub(result.MergedCommitSHA),
-		CandidateBranch:    scrub(scope.scopeBranch(payload.CandidateBranch)),
+		CandidateBranch:    scrub(scope.scopeOwnedBranch(payload.RunID, payload.MergeNodeAddr, payload.CandidateBranch)),
 		CandidateCommitSHA: scrub(payload.CandidateCommitSHA),
 		ConflictFiles:      scrubStrictStrings(secrets, result.ConflictFiles),
 		GatekeeperFailure:  scrub(gatekeeperFailure),
