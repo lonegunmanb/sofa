@@ -23,9 +23,20 @@ const (
 )
 
 type pathElement struct {
-	key     string
-	index   int
-	isIndex bool
+	key        string
+	emittedKey string
+	index      int
+	isIndex    bool
+}
+
+func (e pathElement) outputKey() string {
+	if e.isIndex {
+		return ""
+	}
+	if e.emittedKey != "" {
+		return e.emittedKey
+	}
+	return e.key
 }
 
 type eventStream struct {
@@ -40,10 +51,48 @@ type flushedEvent struct {
 	payload   json.RawMessage
 }
 
+// streamingTextKeys is the allowlist of true streaming text/output JSON fields.
+// Classification is performed per string leaf using the leaf's owning field key
+// (ignoring array indices and neutral envelope ancestors), so metadata leaves
+// nested under an allowlisted container stay stateless while streaming fields
+// beneath neutral envelopes still carry cross-event StreamScrubber holdback.
+// Discrete metadata, enum, and identifier fields are scrubbed statelessly so
+// clean values are never byte-rotated across events.
+var streamingTextKeys = map[string]struct{}{
+	"text":      {},
+	"delta":     {},
+	"content":   {},
+	"output":    {},
+	"stdout":    {},
+	"stderr":    {},
+	"message":   {},
+	"chunk":     {},
+	"reasoning": {},
+	"thinking":  {},
+}
+
+// finiteSubtreeKeys are complete snapshot subtrees (for example harness
+// tool-call arguments and results) whose descendant strings are finite and
+// must never use cross-event holdback even when a nested field is named text.
+var finiteSubtreeKeys = map[string]struct{}{
+	"arguments": {},
+	"result":    {},
+}
+
+func isFiniteHarnessSnapshotEvent(originalType string) bool {
+	switch originalType {
+	case "harness.assistant_message", "harness.assistant_reasoning":
+		return true
+	default:
+		return false
+	}
+}
+
 // scrubbingEventSink is a task-scoped EventSink wrapper. It keeps one
-// StreamScrubber per logical stream (event type + payload field path) so a
-// secret split across consecutive Emit payloads is redacted before either
-// fragment is forwarded, while JSON payloads stay valid JSON.
+// StreamScrubber per logical streaming text stream (event type + payload field
+// path) so a secret split across consecutive Emit payloads is redacted before
+// either fragment is forwarded, while JSON payloads stay valid JSON. Discrete
+// metadata/enum/identifier fields are scrubbed statelessly with ScrubStrict.
 type scrubbingEventSink struct {
 	mu      sync.Mutex
 	sink    executor.EventSink
@@ -94,7 +143,7 @@ func (s *scrubbingEventSink) finishStreams() []flushedEvent {
 		record := s.streams[key]
 		tail := record.scrubber.Flush()
 		record.scrubber.Clear()
-		payload, ok := encodeTailPayload(record, tail)
+		payload, ok := s.encodeTailPayload(record, tail)
 		if !ok {
 			continue
 		}
@@ -105,7 +154,7 @@ func (s *scrubbingEventSink) finishStreams() []flushedEvent {
 	return tails
 }
 
-func encodeTailPayload(record *eventStream, tail string) (json.RawMessage, bool) {
+func (s *scrubbingEventSink) encodeTailPayload(record *eventStream, tail string) (json.RawMessage, bool) {
 	if tail == "" {
 		return nil, false
 	}
@@ -119,12 +168,26 @@ func encodeTailPayload(record *eventStream, tail string) (json.RawMessage, bool)
 		}
 		return encoded, true
 	default:
-		encoded, err := json.Marshal(buildTailValue(record.path, tail))
+		encoded, err := json.Marshal(buildTailValue(s.currentTailPath(record.path), tail))
 		if err != nil {
 			return nil, false
 		}
 		return encoded, true
 	}
+}
+
+func (s *scrubbingEventSink) currentTailPath(path []pathElement) []pathElement {
+	if s == nil || s.secrets == nil {
+		return path
+	}
+	current := make([]pathElement, len(path))
+	for index, element := range path {
+		current[index] = element
+		if !element.isIndex {
+			current[index].emittedKey = s.secrets.ScrubStrict(element.key)
+		}
+	}
+	return current
 }
 
 func buildTailValue(path []pathElement, tail string) any {
@@ -137,7 +200,7 @@ func buildTailValue(path []pathElement, tail string) any {
 
 func wrapTailElement(element pathElement, node any) any {
 	if !element.isIndex {
-		return map[string]any{element.key: node}
+		return map[string]any{element.outputKey(): node}
 	}
 	values := make([]any, element.index+1)
 	values[element.index] = node
@@ -181,7 +244,8 @@ func (s *scrubbingEventSink) scrubPayload(originalType, eventType string, raw js
 	if isSuccessfulOutcomePayload(originalType, value) {
 		return s.scrubFiniteJSONPayload(eventType, raw, value)
 	}
-	scrubbed, changed := s.scrubJSONValue(eventType, nil, value, true)
+	finiteSnapshot := isFiniteHarnessSnapshotEvent(originalType)
+	scrubbed, changed := s.scrubJSONValue(eventType, nil, value, true, finiteSnapshot)
 	if !changed {
 		return raw
 	}
@@ -264,7 +328,7 @@ func (s *scrubbingEventSink) scrubFiniteJSONMap(input map[string]any) (any, bool
 }
 
 func (s *scrubbingEventSink) scrubJSONTextPayload(eventType string, raw json.RawMessage, text string) json.RawMessage {
-	scrubbed, changed := s.scrubJSONString(eventType, payloadJSONString, nil, text)
+	scrubbed, changed := s.scrubJSONString(eventType, payloadJSONString, nil, text, false)
 	if !changed {
 		return raw
 	}
@@ -286,22 +350,38 @@ func (s *scrubbingEventSink) scrubRawText(eventType string, raw json.RawMessage)
 	return json.RawMessage(emitted)
 }
 
-func (s *scrubbingEventSink) scrubJSONValue(eventType string, path []pathElement, value any, scrubKeys bool) (any, bool) {
+func (s *scrubbingEventSink) scrubJSONValue(
+	eventType string,
+	path []pathElement,
+	value any,
+	scrubKeys bool,
+	finiteSnapshot bool,
+) (any, bool) {
 	switch typed := value.(type) {
 	case string:
-		return s.scrubJSONString(eventType, payloadJSONValue, path, typed)
+		return s.scrubJSONString(eventType, payloadJSONValue, path, typed, finiteSnapshot)
 	case []any:
-		return s.scrubJSONArray(eventType, path, typed, scrubKeys)
+		return s.scrubJSONArray(eventType, path, typed, scrubKeys, finiteSnapshot)
 	case map[string]any:
-		return s.scrubJSONMap(eventType, path, typed, scrubKeys)
+		return s.scrubJSONMap(eventType, path, typed, scrubKeys, finiteSnapshot)
 	default:
 		return value, false
 	}
 }
 
-func (s *scrubbingEventSink) scrubJSONString(eventType string, shape payloadShape, path []pathElement, text string) (string, bool) {
+func (s *scrubbingEventSink) scrubJSONString(
+	eventType string,
+	shape payloadShape,
+	path []pathElement,
+	text string,
+	finiteSnapshot bool,
+) (string, bool) {
 	if text == "" {
 		return text, false
+	}
+	if !isStreamingTextField(shape, path, finiteSnapshot) {
+		scrubbed := s.secrets.ScrubStrict(text)
+		return scrubbed, scrubbed != text
 	}
 	emitted := s.stream(eventType, shape, path).Write([]byte(text))
 	if emitted == text {
@@ -310,7 +390,38 @@ func (s *scrubbingEventSink) scrubJSONString(eventType string, shape payloadShap
 	return emitted, true
 }
 
-func (s *scrubbingEventSink) scrubJSONArray(eventType string, path []pathElement, values []any, scrubKeys bool) (any, bool) {
+func isStreamingTextField(shape payloadShape, path []pathElement, finiteSnapshot bool) bool {
+	if finiteSnapshot {
+		return false
+	}
+	if shape == payloadJSONString {
+		return true
+	}
+	for _, element := range path {
+		if element.isIndex {
+			continue
+		}
+		if _, finite := finiteSubtreeKeys[strings.ToLower(element.key)]; finite {
+			return false
+		}
+	}
+	for index := len(path) - 1; index >= 0; index-- {
+		if path[index].isIndex {
+			continue
+		}
+		_, streaming := streamingTextKeys[strings.ToLower(path[index].key)]
+		return streaming
+	}
+	return false
+}
+
+func (s *scrubbingEventSink) scrubJSONArray(
+	eventType string,
+	path []pathElement,
+	values []any,
+	scrubKeys bool,
+	finiteSnapshot bool,
+) (any, bool) {
 	changed := false
 	for index := range values {
 		next, itemChanged := s.scrubJSONValue(
@@ -318,6 +429,7 @@ func (s *scrubbingEventSink) scrubJSONArray(eventType string, path []pathElement
 			appendPathElement(path, pathElement{index: index, isIndex: true}),
 			values[index],
 			scrubKeys,
+			finiteSnapshot,
 		)
 		if itemChanged {
 			values[index] = next
@@ -327,7 +439,13 @@ func (s *scrubbingEventSink) scrubJSONArray(eventType string, path []pathElement
 	return values, changed
 }
 
-func (s *scrubbingEventSink) scrubJSONMap(eventType string, path []pathElement, input map[string]any, scrubKeys bool) (any, bool) {
+func (s *scrubbingEventSink) scrubJSONMap(
+	eventType string,
+	path []pathElement,
+	input map[string]any,
+	scrubKeys bool,
+	finiteSnapshot bool,
+) (any, bool) {
 	keys := make([]string, 0, len(input))
 	for key := range input {
 		keys = append(keys, key)
@@ -342,9 +460,10 @@ func (s *scrubbingEventSink) scrubJSONMap(eventType string, path []pathElement, 
 		}
 		next, valueChanged := s.scrubJSONValue(
 			eventType,
-			appendPathElement(path, pathElement{key: scrubbedKey}),
+			appendPathElement(path, pathElement{key: key, emittedKey: scrubbedKey}),
 			input[key],
 			scrubKeys,
+			finiteSnapshot,
 		)
 		if scrubbedKey != key || valueChanged {
 			changed = true
@@ -378,6 +497,8 @@ func (s *scrubbingEventSink) stream(eventType string, shape payloadShape, path [
 			path:      path,
 		}
 		s.streams[key] = record
+	} else {
+		record.path = path
 	}
 	record.shape = shape
 	return record.scrubber
