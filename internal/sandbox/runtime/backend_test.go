@@ -129,19 +129,22 @@ func TestResolveSandboxBackendKataDriver(t *testing.T) {
 
 	t.Run("driver is ignored by non-kata runtimes", func(t *testing.T) {
 		t.Parallel()
-		cases := map[string]string{
-			"":         "podman",
-			"podman":   "podman",
-			"docker":   "docker",
-			"nerdctl":  "nerdctl",
-			" PodMan ": "podman",
+		cases := []struct {
+			raw  string
+			want string
+		}{
+			{"", "podman"},
+			{"podman", "podman"},
+			{"docker", "docker"},
+			{"nerdctl", "nerdctl"},
+			{" PodMan ", "podman"},
 		}
-		for raw, want := range cases {
-			b, err := runtime.ResolveSandboxBackend(sandboxspec.SandboxConfig{Runtime: raw, Driver: "docker"}, "")
-			require.NoError(t, err, raw)
-			assert.Equal(t, want, b.CLIBin, raw)
-			assert.Empty(t, b.OCIRuntime, raw)
-			assert.False(t, b.IsolatedKernel, raw)
+		for _, tc := range cases {
+			b, err := runtime.ResolveSandboxBackend(sandboxspec.SandboxConfig{Runtime: tc.raw, Driver: "docker"}, "")
+			require.NoError(t, err, tc.raw)
+			assert.Equal(t, tc.want, b.CLIBin, tc.raw)
+			assert.Empty(t, b.OCIRuntime, tc.raw)
+			assert.False(t, b.IsolatedKernel, tc.raw)
 		}
 	})
 

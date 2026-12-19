@@ -219,7 +219,8 @@ func (s *pluginLogSink) writeChannel(ch pluginLogChannel, p []byte) (int, error)
 		// Contract §3.4: writes accepted after Close are discarded whole, never partially.
 		return len(p), nil
 	}
-	buf := append(s.buffers[ch], p...)
+	buf := s.buffers[ch]
+	buf = append(buf, p...)
 	for {
 		idx := bytes.IndexByte(buf, '\n')
 		if idx < 0 {

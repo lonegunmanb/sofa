@@ -51,11 +51,12 @@ func (s *runState) buildWorkTurn() (*workAttemptParams, error) {
 func (s *runState) workTurnPrompts() (string, string) {
 	effectiveSysPrompt := s.cfg.systemPrompt
 	var turnPrompt string
-	if s.lastWorkSessionID != "" {
+	switch {
+	case s.lastWorkSessionID != "":
 		turnPrompt = s.reworkPrompt
-	} else if s.resumeArbitrationWorkPrompt != "" {
+	case s.resumeArbitrationWorkPrompt != "":
 		turnPrompt = appendPromptSection(s.resumeArbitrationWorkPrompt, s.diaryContext)
-	} else {
+	default:
 		turnPrompt = appendPromptSection(appendPromptSection(appendPromptSection(s.cfg.initialPrompt, s.recoveredQCPrompt), s.diaryContext), s.migrationContext)
 	}
 	effectiveSysPrompt = composeWorkSystemPrompt(effectiveSysPrompt, "", buildWorkRuntimeContractPrompt(workRuntimeContractInput{

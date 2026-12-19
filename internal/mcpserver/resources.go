@@ -663,18 +663,22 @@ func artifactPayload(raw []byte, relPath string) ([]byte, error) {
 		if f.Name != "payload" || f.Mode().IsDir() {
 			continue
 		}
-		rc, openErr := f.Open()
-		if openErr != nil {
-			return nil, fmt.Errorf("%w: %w", errArtifactPayloadUnreadable, openErr)
-		}
-		defer func() { _ = rc.Close() }()
-		payload, readErr := io.ReadAll(io.LimitReader(rc, maxArtifactTextBytes+1))
-		if readErr != nil {
-			return nil, fmt.Errorf("%w: %w", errArtifactPayloadUnreadable, readErr)
-		}
-		return payload, nil
+		return readArtifactPayloadEntry(f)
 	}
 	return nil, errArtifactPayloadUnreadable
+}
+
+func readArtifactPayloadEntry(f *zip.File) ([]byte, error) {
+	rc, openErr := f.Open()
+	if openErr != nil {
+		return nil, fmt.Errorf("%w: %w", errArtifactPayloadUnreadable, openErr)
+	}
+	defer func() { _ = rc.Close() }()
+	payload, readErr := io.ReadAll(io.LimitReader(rc, maxArtifactTextBytes+1))
+	if readErr != nil {
+		return nil, fmt.Errorf("%w: %w", errArtifactPayloadUnreadable, readErr)
+	}
+	return payload, nil
 }
 
 func openArtifactZip(raw []byte) (*zip.Reader, error) {

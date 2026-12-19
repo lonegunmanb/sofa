@@ -958,7 +958,8 @@ func TestLoadArchiveSecurityDefenses(t *testing.T) {
 					m.PluginsLockSHA256 = hex.EncodeToString(badLockSum[:])
 					updated, err := json.MarshalIndent(m, "", "  ")
 					require.NoError(t, err)
-					entries[i].data = append(updated, '\n')
+					updated = append(updated, '\n')
+					entries[i].data = updated
 				}
 			}
 			return append(entries, zipEntry{name: "plugins.lock.json", data: badLockBytes})

@@ -53,8 +53,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := run(ctx, os.Args[1:], os.Stdout); err != nil {
+	err := run(ctx, os.Args[1:], os.Stdout)
+	stop()
+	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "sofa-ui-demo: %v\n", err)
 		os.Exit(1)
 	}

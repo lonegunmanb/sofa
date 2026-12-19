@@ -3577,14 +3577,15 @@ func (s *Server) handleUpsertConfigKind(w http.ResponseWriter, r *http.Request, 
 	}
 
 	var entries []config.EntryInput
-	if len(body.Entries) > 0 {
+	switch {
+	case len(body.Entries) > 0:
 		entries = make([]config.EntryInput, 0, len(body.Entries))
 		for _, item := range body.Entries {
 			entries = append(entries, config.EntryInput{Name: item.Name, Value: item.Value, IsSecret: isSecret})
 		}
-	} else if strings.TrimSpace(body.Name) != "" {
+	case strings.TrimSpace(body.Name) != "":
 		entries = []config.EntryInput{{Name: body.Name, Value: body.Value, IsSecret: isSecret}}
-	} else {
+	default:
 		writeJSONError(w, http.StatusBadRequest, "name or entries is required")
 		return
 	}

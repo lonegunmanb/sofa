@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -228,12 +229,12 @@ func (s *redactingLineStreamer) flushOversizedOutput(batch *redactedLineBatch) {
 		if limit := MaxStreamLineBytes + holdback; len(window) > limit {
 			window = window[:limit]
 		}
-		tail := append([]byte(nil), s.buf[len(window):]...)
+		tail := s.buf[len(window):]
 		emitted, remaining := s.redactor.ScrubStreamChunk(window, maxSecretHoldbackBytes)
 		if emitted != "" {
 			s.budget.Emit(emitted)
 		}
-		next := append(remaining, tail...)
+		next := slices.Concat(remaining, tail)
 		if len(next) >= len(s.buf) {
 			return
 		}

@@ -327,7 +327,7 @@ func OnMergeSubmitTask(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff M
 // artifact pin and persisted result strictly precede AckTaskTerminal.
 //
 //sofa:rpc method=TrackTask req=TrackTaskRequest resp=*TrackTaskAck coalesced_resp=coalescedTrackTaskResp retry_reminder=merge-task-poll
-func OnTrackTask(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeEffects, req *TrackTaskRequest) *TrackTaskAck {
+func OnTrackTask(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeEffects, req *TrackTaskRequest) *TrackTaskAck { //nolint:gocognit // one specgen action body so generated TLA+/Go proof artifacts stay byte-identical
 	s.SingleFlight()
 	s.Require(ctrl.InFlight != "none" &&
 		(ctrl.DispatchPhase == "RUNNING" || (ctrl.DispatchPhase == "CANCELING" && !ctrl.CancelPending)))

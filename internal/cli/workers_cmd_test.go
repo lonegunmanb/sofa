@@ -192,8 +192,8 @@ func TestWorkersListPendingQueueFunnel(t *testing.T) {
 	require.Equal(t, cli.ExitSuccess, code, stderr)
 	require.Contains(t, stdout, "Pending Queue")
 
-	index := strings.Index(stdout, "Pending Queue")
-	queue := stdout[index:]
+	_, queue, found := strings.Cut(stdout, "Pending Queue")
+	require.True(t, found, stdout)
 	assert.Contains(t, queue, "claim-run-3")
 	assert.Contains(t, queue, "run-3")
 	assert.Contains(t, queue, "worker.train")

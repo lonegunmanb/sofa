@@ -464,7 +464,7 @@ func TestToolActionHostEnvIsolation(t *testing.T) {
 	// The base env copy keeps PATH/HOME semantics but never consults the ambient process
 	// environment, so a secret in os.Environ cannot reach a host-mode child.
 	h.opts.HostEngine = sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{
-		BaseEnv: func() []string { return os.Environ() },
+		BaseEnv: os.Environ,
 	})
 	engine := h.handler().(*toolActionHandler).hostEngine()
 	concrete, ok := engine.(*sandboxruntime.HostEngine)

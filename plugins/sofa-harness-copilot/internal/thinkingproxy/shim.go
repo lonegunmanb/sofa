@@ -342,9 +342,7 @@ func newUpstreamTransport(env proxyEnv) *http.Transport {
 		}
 		return transport
 	}
-	transport.Proxy = func(req *http.Request) (*url.URL, error) {
-		return env.proxyFor(req)
-	}
+	transport.Proxy = env.proxyFor
 	transport.DialContext = dialer.DialContext
 	return transport
 }

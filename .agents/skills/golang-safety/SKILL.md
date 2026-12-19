@@ -1,6 +1,6 @@
 ---
 name: "golang-safety"
-description: "Defensive Go production coding for sofa covering ONLY runtime safety traps that .golangci.yml linters do not catch: typed-nil interfaces, defensive slice/map copies, append backing-array aliasing, bare type assertions, silent integer narrowing, defer-in-loop resource leaks, and nil-map panics."
+description: "Defensive Go production coding for sofa covering ONLY runtime safety traps that .golangci.yml linters do not catch: typed-nil interfaces, defensive slice/map copies, append backing-array aliasing, bare type assertions, silent integer narrowing, and nil-map panics."
 compatibility: "Requires go on PATH."
 metadata:
   source: "Distilled from samber/cc-skills-golang@golang-safety for sofa (zero overlap with .golangci.yml)"
@@ -10,7 +10,7 @@ metadata:
 
 Prevent runtime panics, silent state corruption, and resource leaks that our `.golangci.yml` linters (`govet`, `staticcheck`, `errcheck`, `bodyclose`, `nilerr`, `errorlint`, `noctx`, `durationcheck`) **cannot** catch.
 
-## 7 Rules Linters Miss
+## 6 Rules Linters Miss
 
 1. **Never return a typed-nil pointer as an interface.**
    Returning `var h *Impl = nil` through an interface return type produces `(type=*Impl, value=nil)`, which evaluates `!= nil` at the caller and panics on dereference. Return bare `nil` explicitly whenever no implementation is active.
@@ -27,8 +27,5 @@ Prevent runtime panics, silent state corruption, and resource leaks that our `.g
 5. **Guard integer narrowing and signed/unsigned conversions.**
    Converting `uint64` (epochs, generations, byte sizes, counts) to `int`/`int32`, or negative `int` to `uint64`, wraps silently without error. Check bounds (e.g. `n < 0`, `u > math.MaxInt`) before casting.
 
-6. **Never `defer` cleanup inside a loop.**
-   `defer` runs at *function* exit, not loop iteration — opening files, locks, or resources inside a loop with `defer` accumulates handles until the loop finishes. Extract the per-iteration body into a small helper function so `defer` runs on every iteration.
-
-7. **Guard nil-map writes and zero-value structs.**
+6. **Guard nil-map writes and zero-value structs.**
    Writing to a `nil` map panics at runtime (`m[k] = v`). Either require explicit construction (`New*`) or lazy-initialize before write (`if r.m == nil { r.m = make(...) }`) so zero-value structs cannot panic.

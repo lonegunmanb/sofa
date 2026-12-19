@@ -15,6 +15,7 @@ import (
 )
 
 // DiaryInput captures the structured checkpoint diary submitted by the Agent via sofa_checkpoint.
+//
 // Deprecated: use nib/checkpoint.DiaryInput instead.
 type DiaryInput = nibcheckpoint.DiaryInput
 
