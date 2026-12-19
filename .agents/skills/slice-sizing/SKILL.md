@@ -44,7 +44,7 @@ SWU = C + B + L + S + G
 
 ```powershell
 # PowerShell：统计指定目录下非测试 .go 文件总行数
-Get-ChildItem -Recurse internal/worker/runner, internal/legacy/worker/daemon -Filter *.go |
+Get-ChildItem -Recurse internal/worker/runner, internal/cli -Filter *.go |
   Where-Object { $_.Name -notlike '*_test.go' } |
   Get-Content | Measure-Object -Line
 ```

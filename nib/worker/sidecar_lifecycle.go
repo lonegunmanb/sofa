@@ -248,7 +248,7 @@ func (m *SidecarManager) forkClaimSession(
 		RecordJSON:          append([]byte(nil), plan.record.RecordJSON...),
 	})
 	if err != nil {
-		openErr := mapSidecarOpenError(err)
+		openErr := scrubSidecarError(slot, mapSidecarOpenError(err))
 		opened <- sidecarOpened{turnID: claim.turnID, err: openErr}
 		m.settle(slot, claim, plan.turn, "", SidecarTurnFailed, slot.scrubStrict(openErr.Error()))
 		return nil
@@ -273,6 +273,28 @@ func (m *SidecarManager) forkClaimSession(
 	}
 	m.settle(slot, claim, plan.turn, "", SidecarTurnFailed, "preempted")
 	return nil
+}
+
+func scrubSidecarError(slot *sidecarSlot, err error) error {
+	if err == nil {
+		return nil
+	}
+	var sidecarErr *SidecarError
+	if errors.As(err, &sidecarErr) && sidecarErr != nil {
+		message := sidecarErr.Message
+		if message == "" && sidecarErr.Err != nil {
+			message = sidecarErr.Err.Error()
+		}
+		if message == "" {
+			message = sidecarErr.Code
+		}
+		return &SidecarError{
+			Code:    sidecarErr.Code,
+			Message: slot.scrubStrict(message),
+			Err:     sidecarErr.Err,
+		}
+	}
+	return NewSidecarError(SidecarErrorInternal, err, "%s", slot.scrubStrict(err.Error()))
 }
 
 func mapSidecarOpenError(err error) error {
