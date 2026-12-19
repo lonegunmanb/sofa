@@ -11,3 +11,4 @@
 - [x] T009 Update in-scope existing test fixtures for the new blocker `realistic_trigger` contract
 - [x] T010 Add `internal/session/qc_verdict_prompt_contract_test.go` table-driven regression through `RunQCPhase` covering both prompt channels and registered host handlers
 - [x] T011 Run targeted/race tests, nibboundary and golangci-lint
+- [x] T012 Restore human-approved prerequisite test-fixture repairs (fixture-only, QC-001 waived): `WorkerDead` stub in `internal/server/nib_proxy_test.go` plus `realistic_trigger` fixtures in `internal/legacy/node/node_test.go` and `internal/worker/runner/*_test.go`

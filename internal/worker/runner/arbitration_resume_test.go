@@ -88,13 +88,14 @@ func seededDuoResumeCheckpointWithLedger(
 	require.NoError(t, err)
 	ledger.SetCurrentRound(2)
 	_, err = ledger.OpenIssues([]session.QCIssueInput{{
-		Criterion:  "quality",
-		Code:       "missing_guard",
-		Message:    "the empty input path is unguarded",
-		Path:       "internal/example.go",
-		Evidence:   "go test ./...: panic on empty input",
-		RepairHint: repairHintText,
-		Severity:   session.QCSeverityBlocker,
+		Criterion:        "quality",
+		Code:             "missing_guard",
+		Message:          "the empty input path is unguarded",
+		Path:             "internal/example.go",
+		Evidence:         "go test ./...: panic on empty input",
+		RepairHint:       repairHintText,
+		Severity:         session.QCSeverityBlocker,
+		RealisticTrigger: "A caller passes an empty request payload into the handler.",
 	}})
 	require.NoError(t, err)
 	if configureLedger != nil {

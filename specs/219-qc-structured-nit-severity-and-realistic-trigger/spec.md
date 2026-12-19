@@ -2,7 +2,9 @@
 
 **Issue**: #125
 **Slice**: Stage 13 Slice 219
-**Scope**: `nib/session/` and `internal/session/` only (zero Actor / TLA+ / `wontonsched` / worker-runner changes).
+**Scope**: `nib/session/` and `internal/session/` production code only (zero Actor / TLA+ /
+`wontonsched` changes). Human-approved fixture-only tests repairs (QC-001 waived) add the missing
+`WorkerDead` fake stub and `realistic_trigger` fixture fields in existing out-of-scope test files.
 
 ## Problem
 `sofa_qc_open_issues` already supports `severity` (`blocker` / `suggestion`), but (1) QC can label

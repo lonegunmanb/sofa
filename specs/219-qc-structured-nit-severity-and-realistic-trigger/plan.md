@@ -41,6 +41,16 @@
 | QC system prompt verdict rule | Inherited host legacy clause rewritten to blocker-only at QC assembly; idempotent when already blocker-only | `nib/session/runner.go` `prepareQCPhase` / `normalizeQCVerdictContract` | `TestQCVerdictPromptContract_BlockerOnly` |
 | QC start/continuation prompts | Existing task prompt preserved; additive severity/trigger guidance stating pass requires zero open blockers and revise requires at least one open blocker | `nib/session/runner.go` `RunQCPhase` / `qcProtocolReminderPrompt` | `TestQCVerdictPromptContract_BlockerOnly` |
 
+## Approved Prerequisite Test-Fixture Repairs
+Per explicit human direction (waiving QC-001 for fixture-only changes), the following pre-existing
+test fixtures were repaired so the repository quality gate passes; zero production code outside
+`nib/session/` and `internal/session/` was changed:
+- `internal/server/nib_proxy_test.go`: restored the `WorkerDead` stub on
+  `nibTestServerTaskClient` so it satisfies `nib/server.TaskClient`.
+- `internal/legacy/node/node_test.go`: added `realistic_trigger` to blocker issue fixtures.
+- `internal/worker/runner/*_test.go` (7 files): added `realistic_trigger` to blocker issue fixtures
+  and defaulted triggers in the QC negotiation test helper.
+
 ## Risks
-- Existing out-of-scope test fixtures that open blockers without `realistic_trigger` are not
-  modified per scope isolation; in-scope fixtures are updated.
+- Out-of-scope production code remains untouched; only the human-approved fixture files above
+  differ outside `nib/session/` and `internal/session/`.
