@@ -116,6 +116,18 @@ func openArtifactPinStore(stateDir string) (artifact.PinStore, error) {
 	return store, nil
 }
 
+func openNibDecisionStore(stateDir string, clock func() time.Time) (nibserver.DecisionStore, error) {
+	trimmed := strings.TrimSpace(stateDir)
+	if trimmed == "" {
+		return nibserver.NewMemoryDecisionStore(clock), nil
+	}
+	store, err := nibserver.NewFileDecisionStoreWithClock(filepath.Join(trimmed, "nib-decisions.json"), clock)
+	if err != nil {
+		return nil, err
+	}
+	return store, nil
+}
+
 type serverCommandConfig struct {
 	dev            bool
 	nibEndpoint    string
@@ -751,6 +763,14 @@ func newEmbeddedNibServer(
 	cpClientProvider func() daprclient.Client,
 ) (*nibserver.Server, *nibserver.Dispatcher, error) {
 	clock := func() time.Time { return time.Now().UTC() }
+	stateDir := strings.TrimSpace(cfg.StateDir)
+	if env != nil && strings.TrimSpace(env.absStateDir) != "" {
+		stateDir = env.absStateDir
+	}
+	decisionStore, err := openNibDecisionStore(stateDir, clock)
+	if err != nil {
+		return nil, nil, fmt.Errorf("initialize embedded nib decision store: %w", err)
+	}
 	dispatcher := &nibserver.Dispatcher{Interval: 200 * time.Millisecond, Clock: clock}
 	nibSrv, err := nibserver.New(nibserver.Config{
 		PublicAddr: "127.0.0.1:0",
@@ -761,6 +781,7 @@ func newEmbeddedNibServer(
 		Workers:    nibserver.DaprWorkerInvoker{ClientProvider: cpClientProvider},
 		Dispatcher: dispatcher,
 		BlobStore:  env.blobStore,
+		Decisions:  decisionStore,
 		Clock:      clock,
 	})
 	if err != nil {
@@ -836,7 +857,11 @@ func newEmbeddedSofaExecutors(cfg devServerConfig, env *devEnvironment) (*nibexe
 	if err := registry.Register(runner.SofaWorkerExecutorName, worker); err != nil {
 		return nil, err
 	}
-	if err := registry.Register(runner.SofaMergeExecutorName, &runner.SofaMergeTaskExecutor{}); err != nil {
+	mergeExecutor := &runner.SofaMergeTaskExecutor{}
+	if env != nil {
+		mergeExecutor.SandboxEngine = env.eng
+	}
+	if err := registry.Register(runner.SofaMergeExecutorName, mergeExecutor); err != nil {
 		return nil, err
 	}
 	return registry, nil

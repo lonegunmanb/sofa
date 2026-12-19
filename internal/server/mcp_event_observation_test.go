@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -181,4 +183,103 @@ func pollWorkerEvents(t *testing.T, ingestor *mcpserver.EventIngestor, name stri
 	res, err := ingestor.Poll(ctx, mcpserver.PollRequest{Name: name, Cursor: &cursor, MaxEvents: 50})
 	require.NoError(t, err)
 	return res
+}
+
+type blockingRunObservationBackend struct {
+	Backend
+	mu           sync.Mutex
+	state        *run.GetRunStateResp
+	getEntered   chan struct{}
+	releaseGet   chan struct{}
+	invalidated  atomic.Int32
+	enterOnce    sync.Once
+}
+
+func (b *blockingRunObservationBackend) InvalidateRun(_ string) {
+	b.invalidated.Add(1)
+}
+
+func (b *blockingRunObservationBackend) GetRunState(ctx context.Context, _ string) (*run.GetRunStateResp, error) {
+	b.enterOnce.Do(func() { close(b.getEntered) })
+	select {
+	case <-b.releaseGet:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.state, nil
+}
+
+func (b *blockingRunObservationBackend) ListDecisions(_ context.Context, runID string, _ *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {
+	return &run.ListDecisionsResp{RunID: runID}, nil
+}
+
+// TestHandlePubSubEventRunEventsDoesNotBlockOnGetRunState is the Issue #119 regression test:
+// HandlePubSubEvent on sofa.run.events must invalidate the cache synchronously and return
+// immediately without blocking on Backend.GetRunState, preventing Dapr non-reentrant RunActor
+// turn-lock deadlocks when RunActor publishes node/run events.
+func TestHandlePubSubEventRunEventsDoesNotBlockOnGetRunState(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 19, 8, 23, 34, 0, time.UTC)
+	journal := mcpjournal.NewMemoryJournal()
+	journal.SetClock(func() time.Time { return now })
+	ingestor := mcpserver.NewEventIngestor(mcpserver.EventIngestorOptions{
+		Journal: journal,
+		Now:     func() time.Time { return now },
+	})
+	backend := &blockingRunObservationBackend{
+		state: &run.GetRunStateResp{
+			RunID:     "run-119",
+			Namespace: "default",
+			Status:    run.RunStatusRunning,
+		},
+		getEntered: make(chan struct{}),
+		releaseGet: make(chan struct{}),
+	}
+	srv := &Server{
+		cfg:       Config{Backend: backend},
+		hub:       NewWSHub(16),
+		mcpEvents: ingestor,
+	}
+	t.Cleanup(func() {
+		require.NoError(t, srv.Stop(context.Background()))
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.HandlePubSubEvent(ctx, run.DefaultRunEventsTopic, []byte(`{"run_id":"run-119","kind":"node_status","status":"SUCCEEDED"}`))
+	}()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(500 * time.Millisecond):
+		close(backend.releaseGet)
+		t.Fatal("HandlePubSubEvent blocked on Backend.GetRunState — would deadlock RunActor")
+	}
+
+	assert.Equal(t, int32(1), backend.invalidated.Load(), "run cache must still be invalidated synchronously")
+
+	// The async observer should enter GetRunState in the background.
+	select {
+	case <-backend.getEntered:
+	case <-time.After(2 * time.Second):
+		close(backend.releaseGet)
+		t.Fatal("async run observer never started GetRunState")
+	}
+
+	// Stopping the server while GetRunState is still blocked must cancel and drain cleanly.
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- srv.Stop(context.Background())
+	}()
+	select {
+	case err := <-stopDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		close(backend.releaseGet)
+		t.Fatal("Server.Stop blocked waiting for async run observer")
+	}
 }

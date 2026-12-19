@@ -429,7 +429,7 @@ func NewRunActor(opts RunOptions) *RunActor {
 	if strings.TrimSpace(opts.EventsTopic) == "" {
 		opts.EventsTopic = DefaultRunEventsTopic
 	}
-	if opts.NodeController == nil && opts.ClientProvider != nil {
+	if opts.NodeController == nil && opts.ClientProvider != nil && opts.NibClient == nil && opts.NibBridge == nil {
 		opts.NodeController = NewDaprNodeController(opts.ClientProvider)
 	}
 	if opts.MergeController == nil && opts.ClientProvider != nil {
@@ -952,7 +952,9 @@ func (a *RunActor) publishNodeStateEvent(ctx context.Context, runID string, rec 
 	if trimmed := strings.TrimSpace(errMsg); trimmed != "" {
 		payload["error"] = trimmed
 	}
-	if err := a.opts.EventPublisher.PublishEvent(ctx, a.opts.PubSubName, a.opts.EventsTopic, payload); err != nil {
+	pubCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultRelayPublishTimeout)
+	defer cancel()
+	if err := a.opts.EventPublisher.PublishEvent(pubCtx, a.opts.PubSubName, a.opts.EventsTopic, payload); err != nil {
 		logRunEventPublishFailure("node_status", runID, err)
 	}
 }
@@ -985,7 +987,9 @@ func (a *RunActor) publishTopologyChangedEvent(ctx context.Context, runID string
 		"epoch":  int(snapshot.Epoch),
 		"ts":     runEventTimestamp(a.opts.Clock()),
 	}
-	if err := a.opts.EventPublisher.PublishEvent(ctx, a.opts.PubSubName, a.opts.EventsTopic, payload); err != nil {
+	pubCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultRelayPublishTimeout)
+	defer cancel()
+	if err := a.opts.EventPublisher.PublishEvent(pubCtx, a.opts.PubSubName, a.opts.EventsTopic, payload); err != nil {
 		logRunEventPublishFailure("topology_changed", runID, err)
 	}
 }
@@ -9344,11 +9348,14 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 	a.markRunDeleted(ctx, inputs.runID)
 
 	if a.opts.EventPublisher != nil {
-		_ = a.opts.EventPublisher.PublishEvent(ctx, a.opts.PubSubName, a.opts.EventsTopic, map[string]any{
+		pubCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultRelayPublishTimeout)
+		err := a.opts.EventPublisher.PublishEvent(pubCtx, a.opts.PubSubName, a.opts.EventsTopic, map[string]any{
 			"run_id":     inputs.runID,
 			"status":     RunStatusDeleted,
 			"updated_at": a.opts.Clock(),
 		})
+		cancel()
+		logRunEventPublishFailure("run_deleted", inputs.runID, err)
 	}
 	return &DeleteRunResp{
 		Deleted:         true,

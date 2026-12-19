@@ -1806,16 +1806,24 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 // materializeTaskBundle resolves the plan archive input into a verified extracted bundle directory.
 // When no plan input is present, the payload's pre-resolved bundle directory is preserved.
 func materializeTaskBundle(ctx context.Context, task nibworker.AssignedTask, payload SofaWorkerTaskPayload, store blob.Store) (string, *plan.Plan, func(), error) {
-	if err := validateTaskBundlePath(payload.BundleDir); err != nil {
+	return materializePlanBundle(ctx, task.Spec.Inputs, payload.BundleDir, store)
+}
+
+func materializePlanBundle(ctx context.Context, inputs []model.ArtifactRef, bundleDir string, store blob.Store) (string, *plan.Plan, func(), error) {
+	if err := validateTaskBundlePath(bundleDir); err != nil {
 		return "", nil, nil, err
 	}
-	ref, ok := taskPlanArtifact(task.Spec.Inputs)
+	ref, ok := taskPlanArtifact(inputs)
 	if !ok {
-		return payload.BundleDir, nil, nil, nil
+		return bundleDir, nil, nil, nil
 	}
 	digest := strings.TrimSpace(ref.Digest)
 	if digest == "" {
 		return "", nil, nil, errors.New("sofa executor: plan artifact requires a digest")
+	}
+	inputStore := planInputStore(store)
+	if inputStore == nil {
+		return "", nil, nil, errors.New("sofa executor: runtime artifact store or injected blob store is required for plan input")
 	}
 	root, err := os.MkdirTemp("", "sofa-bundle-*")
 	if err != nil {
@@ -1823,7 +1831,7 @@ func materializeTaskBundle(ctx context.Context, task nibworker.AssignedTask, pay
 	}
 	cleanup := func() { _ = os.RemoveAll(root) }
 	archivePath := filepath.Join(root, "plan.sofaplan")
-	if err := fetchVerifiedPlanArchive(ctx, planInputStore(store), ref.BlobKey, digest, archivePath); err != nil {
+	if err := fetchVerifiedPlanArchive(ctx, inputStore, ref.BlobKey, digest, archivePath); err != nil {
 		cleanup()
 		return "", nil, nil, err
 	}
@@ -2260,6 +2268,8 @@ func appendPublicationRefs(refs []model.ArtifactRef, scope attemptScope, items [
 	for _, item := range items {
 		refs = append(refs, model.ArtifactRef{
 			Name:      item.Name,
+			Type:      item.Type,
+			RelPath:   item.RelPath,
 			BlobKey:   scope.scopeBlobKey(item.BlobKey),
 			Digest:    item.SHA256,
 			SizeBytes: item.SizeBytes,
@@ -2322,21 +2332,21 @@ func scopeBranchIfOwned(scope attemptScope, runID, nodeAddr, branch string) stri
 }
 
 type workerOutcomeEvent struct {
-	Kind            string                   `json:"kind"`
-	Status          model.TaskStatus         `json:"status"`
-	OutcomeStatus   string                   `json:"outcome_status"`
-	TaskID          string                   `json:"task_id"`
-	Generation      uint64                   `json:"generation"`
-	Attempt         uint64                   `json:"attempt"`
-	WorkBranch      string                   `json:"work_branch,omitempty"`
-	CommitSHA       string                   `json:"commit_sha,omitempty"`
-	ResultJSON      json.RawMessage          `json:"result_json,omitempty"`
-	Artifacts       []model.ArtifactRef      `json:"artifacts,omitempty"`
-	FallbackName    string                   `json:"fallback_name,omitempty"`
-	FallbackTarget  string                   `json:"fallback_target,omitempty"`
-	FallbackReason  string                   `json:"fallback_reason,omitempty"`
-	PauseReason     string                   `json:"pause_reason,omitempty"`
-	FailureReason   string                   `json:"failure_reason,omitempty"`
+	Kind                string                      `json:"kind"`
+	Status              model.TaskStatus            `json:"status"`
+	OutcomeStatus       string                      `json:"outcome_status"`
+	TaskID              string                      `json:"task_id"`
+	Generation          uint64                      `json:"generation"`
+	Attempt             uint64                      `json:"attempt"`
+	WorkBranch          string                      `json:"work_branch,omitempty"`
+	CommitSHA           string                      `json:"commit_sha,omitempty"`
+	ResultJSON          json.RawMessage             `json:"result_json,omitempty"`
+	Artifacts           []model.ArtifactRef         `json:"artifacts,omitempty"`
+	FallbackName        string                      `json:"fallback_name,omitempty"`
+	FallbackTarget      string                      `json:"fallback_target,omitempty"`
+	FallbackReason      string                      `json:"fallback_reason,omitempty"`
+	PauseReason         string                      `json:"pause_reason,omitempty"`
+	FailureReason       string                      `json:"failure_reason,omitempty"`
 	DecisionRequest     *session.DecisionRequest    `json:"decision_request,omitempty"`
 	ArbitrationDecision *ArbitrationDecisionPayload `json:"arbitration_decision,omitempty"`
 	OutcomeDigest       string                      `json:"outcome_digest"`
@@ -2395,25 +2405,25 @@ func emitWorkerOutcome(ctx context.Context, sink nibworker.EventSink, bundle *wo
 		return
 	}
 	event := workerOutcomeEvent{
-		Kind:            "sofa.worker.outcome",
-		Status:          status,
-		OutcomeStatus:   string(outcome.Status),
-		TaskID:          bundle.payload.Fence.TaskID,
-		Generation:      bundle.scope.generation,
-		Attempt:         bundle.scope.attempt,
-		WorkBranch:      scrubSecretValue(bundle.secrets, scopeBranchIfOwned(bundle.scope, bundle.payload.RunID, bundle.payload.NodeAddr, outcome.WorkBranch)),
-		CommitSHA:       scrubSecretValue(bundle.secrets, outcome.CommitSHA),
-		ResultJSON:      scrubStrictRawMessage(bundle.secrets, outcome.ResultJSON, status != model.TaskStatusSucceeded),
-		Artifacts:       scrubArtifactRefValues(bundle.secrets, refs),
-		FallbackName:    scrubSecretValue(bundle.secrets, outcome.FallbackName),
-		FallbackTarget:  scrubSecretValue(bundle.secrets, outcome.FallbackTarget),
-		FallbackReason:  scrubStrictSecretMessage(bundle.secrets, outcome.FallbackReason),
-		PauseReason:     scrubStrictSecretMessage(bundle.secrets, outcome.PauseReason),
-		FailureReason:   scrubStrictSecretMessage(bundle.secrets, outcome.FailureReason),
+		Kind:                "sofa.worker.outcome",
+		Status:              status,
+		OutcomeStatus:       string(outcome.Status),
+		TaskID:              bundle.payload.Fence.TaskID,
+		Generation:          bundle.scope.generation,
+		Attempt:             bundle.scope.attempt,
+		WorkBranch:          scrubSecretValue(bundle.secrets, scopeBranchIfOwned(bundle.scope, bundle.payload.RunID, bundle.payload.NodeAddr, outcome.WorkBranch)),
+		CommitSHA:           scrubSecretValue(bundle.secrets, outcome.CommitSHA),
+		ResultJSON:          scrubStrictRawMessage(bundle.secrets, outcome.ResultJSON, status != model.TaskStatusSucceeded),
+		Artifacts:           scrubArtifactRefValues(bundle.secrets, refs),
+		FallbackName:        scrubSecretValue(bundle.secrets, outcome.FallbackName),
+		FallbackTarget:      scrubSecretValue(bundle.secrets, outcome.FallbackTarget),
+		FallbackReason:      scrubStrictSecretMessage(bundle.secrets, outcome.FallbackReason),
+		PauseReason:         scrubStrictSecretMessage(bundle.secrets, outcome.PauseReason),
+		FailureReason:       scrubStrictSecretMessage(bundle.secrets, outcome.FailureReason),
 		DecisionRequest:     scrubDecisionRequestStrict(bundle.secrets, outcome.DecisionRequest),
 		ArbitrationDecision: scrubArbitrationDecisionStrict(bundle.secrets, outcome.ArbitrationDecision),
 		OutcomeDigest:       digest,
-		FinishedAt:      time.Now().UTC(),
+		FinishedAt:          time.Now().UTC(),
 	}
 	data, err := json.Marshal(event)
 	if err != nil {

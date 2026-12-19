@@ -4070,7 +4070,7 @@ func (s *Server) handleArtifactContent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if s.cfg.BlobStore == nil {
+	if !s.hasArtifactBlobSource() {
 		writeJSONError(w, http.StatusServiceUnavailable, "blob store unavailable")
 		return
 	}
@@ -4088,19 +4088,17 @@ func (s *Server) handleArtifactContent(w http.ResponseWriter, r *http.Request) {
 	if blobKey == "" {
 		blobKey = fmt.Sprintf("runs/%s/artifacts/%s.zip", runID, artifactID)
 	}
-	rc, _, err := s.cfg.BlobStore.Get(r.Context(), blobKey, art.SHA256)
+	rawBytes, err := s.readArtifactBlob(r.Context(), blobKey, art.SHA256)
 	if err != nil {
+		if errors.Is(err, errArtifactBlobUnavailable) {
+			writeJSONError(w, http.StatusServiceUnavailable, "blob store unavailable")
+			return
+		}
 		if errors.Is(err, blob.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "artifact blob not found")
 			return
 		}
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	rawBytes, readErr := io.ReadAll(rc)
-	_ = rc.Close()
-	if readErr != nil {
-		writeJSONError(w, http.StatusInternalServerError, readErr.Error())
+		writeJSONError(w, http.StatusInternalServerError, "failed to read artifact blob")
 		return
 	}
 

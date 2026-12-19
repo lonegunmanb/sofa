@@ -178,6 +178,18 @@ type Server struct {
 	mcp          *mcpserver.Handler
 	mcpEvents    *mcpserver.EventIngestor
 	stopCapacity func()
+
+	// runObs* decouples sofa.run.events observation from the synchronous Dapr PubSub HTTP
+	// handler. Calling Backend.GetRunState / ListDecisions inline on /pubsub/sofa-run-events
+	// deadlocks Dapr's non-reentrant RunActor turn lock whenever RunActor publishes an event.
+	runObsMu      sync.Mutex
+	runObsPending map[string][]byte
+	runObsOrder   []string
+	runObsWake    chan struct{}
+	runObsCtx     context.Context
+	runObsCancel  context.CancelFunc
+	runObsDone    chan struct{}
+	runObsClosed  bool
 	// blockedWebhookPorts is the live loopback port policy handed to the webhook dialer. It is kept
 	// here so BlockedWebhookLocalPorts can report the exact policy the dialer enforces.
 	blockedWebhookPorts func() []int
@@ -479,6 +491,7 @@ func (s *Server) closeMCP() {
 		s.stopCapacity()
 		s.stopCapacity = nil
 	}
+	s.stopRunObserver()
 }
 
 // MCPEventIngestor exposes the SEP-3415 ingestor for observability and tests. It is nil when the
