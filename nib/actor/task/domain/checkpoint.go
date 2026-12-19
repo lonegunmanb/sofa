@@ -28,6 +28,14 @@ func Checkpoint(st *State, req *tasktypes.CheckpointReq, now time.Time) (Checkpo
 	rec.CheckpointSeq = req.CheckpointSeq
 	rec.CheckpointDigest = req.OutcomeDigest
 	rec.CheckpointBlobKey = req.BlobKey
+	rec.CheckpointHistory = append(rec.CheckpointHistory, tasktypes.CheckpointRef{
+		Seq:           req.CheckpointSeq,
+		Generation:    req.Generation,
+		Attempt:       req.Attempt,
+		BlobKey:       req.BlobKey,
+		OutcomeDigest: req.OutcomeDigest,
+		SavedAt:       req.SavedAt,
+	})
 	rec.Status = model.TaskStatusRunning
 	rec.UpdatedAt = now.UTC()
 	return CheckpointAccepted, &tasktypes.CheckpointResp{Accepted: true}

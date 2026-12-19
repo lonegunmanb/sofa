@@ -29,6 +29,9 @@ func Project(st State, req tasktypes.GetTaskReq) *tasktypes.GetTaskResp {
 		PendingDecisionID: rec.PendingDecisionID,
 		DecisionAnswer:    cloneRaw(rec.DecisionAnswer),
 	}
+	if len(rec.CheckpointHistory) > 0 {
+		resp.CheckpointHistory = append([]tasktypes.CheckpointRef(nil), rec.CheckpointHistory...)
+	}
 	if st.Terminal != nil {
 		receipt := *st.Terminal
 		receipt.ArtifactRefs = cloneRefs(st.Terminal.ArtifactRefs)

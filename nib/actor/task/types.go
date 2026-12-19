@@ -84,6 +84,19 @@ type CheckpointResp struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
+// CheckpointRef is one durable, exact reference to an accepted checkpoint blob.
+// The task actor appends it atomically with the fenced checkpoint update so the
+// control plane can reconstruct retained history without depending on blob
+// listing permissions.
+type CheckpointRef struct {
+	Seq           uint64    `json:"seq"`
+	Generation    uint64    `json:"generation,omitempty"`
+	Attempt       uint64    `json:"attempt,omitempty"`
+	BlobKey       string    `json:"blob_key,omitempty"`
+	OutcomeDigest string    `json:"outcome_digest,omitempty"`
+	SavedAt       time.Time `json:"saved_at,omitempty"`
+}
+
 // StartExecutionReq reports that the active attempt has begun executing. The
 // transition is fenced by the lease identity recorded by BindLease.
 type StartExecutionReq struct {
@@ -321,6 +334,7 @@ type GetTaskResp struct {
 	CheckpointSeq     uint64           `json:"checkpoint_seq,omitempty"`
 	CheckpointDigest  string           `json:"checkpoint_digest,omitempty"`
 	CheckpointBlobKey string           `json:"checkpoint_blob_key,omitempty"`
+	CheckpointHistory []CheckpointRef  `json:"checkpoint_history,omitempty"`
 	ControlVersion    uint64           `json:"control_version,omitempty"`
 	PendingDecisionID string           `json:"pending_decision_id,omitempty"`
 	DecisionAnswer    json.RawMessage  `json:"decision_answer,omitempty"`

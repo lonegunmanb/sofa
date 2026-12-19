@@ -305,6 +305,227 @@ func TestIssue109NodeDetailProjectsNibCheckpointDiary(t *testing.T) {
 	assert.True(t, foundCheckpointEntry, "checkpoint diary must be projected into the timeline conversation")
 }
 
+type issueFailingListBlobStore struct {
+	*issueBlobStore
+}
+
+func (s *issueFailingListBlobStore) List(context.Context, string) ([]string, error) {
+	return nil, errors.New("access denied")
+}
+
+type issueListingBlobStore struct {
+	*issueBlobStore
+}
+
+func (s *issueListingBlobStore) List(_ context.Context, prefix string) ([]string, error) {
+	keys := make([]string, 0, len(s.objects))
+	for key := range s.objects {
+		if strings.HasPrefix(key, prefix) {
+			keys = append(keys, key)
+		}
+	}
+	return keys, nil
+}
+
+func issueCheckpointBlob(t *testing.T, seq, timelineSeq, epoch uint64, diary string) []byte {
+	t.Helper()
+	rec := checkpoint.CheckpointRecord{
+		Seq:         seq,
+		TimelineSeq: timelineSeq,
+		Epoch:       epoch,
+		Branch:      "sofa/epoch",
+		Diary:       session.DiaryInput{Completed: []string{diary}},
+	}
+	raw, err := json.Marshal(rec)
+	require.NoError(t, err)
+	return raw
+}
+
+func TestIssue109NodeDetailProjectsRetainedHistoryWithoutList(t *testing.T) {
+	cases := []struct {
+		name          string
+		generation    uint64
+		attempt       uint64
+		seq           uint64
+		currentKey    string
+		retainedKey   string
+		retainedEpoch uint64
+		listMode      string
+		historyRefs   []task.CheckpointRef
+		wantSeqs      []uint64
+	}{
+		{
+			name:          "no_list_prior_sequence_above_256",
+			generation:    5,
+			attempt:       1,
+			seq:           258,
+			currentKey:    "task-1/g5-a1/checkpoints/258.json",
+			retainedKey:   "runs/run-1/checkpoints/worker.a/seq-000257.json",
+			retainedEpoch: 4,
+			listMode:      "none",
+			wantSeqs:      []uint64{257, 258},
+		},
+		{
+			name:          "failing_list_prior_sequence_above_256",
+			generation:    5,
+			attempt:       1,
+			seq:           258,
+			currentKey:    "task-1/g5-a1/checkpoints/258.json",
+			retainedKey:   "runs/run-1/checkpoints/worker.a/seq-000257.json",
+			retainedEpoch: 4,
+			listMode:      "fail",
+			wantSeqs:      []uint64{257, 258},
+		},
+		{
+			name:          "no_list_prior_candidate_after_key_budget",
+			generation:    5,
+			attempt:       2,
+			seq:           256,
+			currentKey:    "task-1/g5-a2/checkpoints/256.json",
+			retainedKey:   "task-1/g5-a1/checkpoints/255.json",
+			retainedEpoch: 5,
+			listMode:      "none",
+			wantSeqs:      []uint64{255, 256},
+		},
+		{
+			name:          "failing_list_prior_candidate_after_key_budget",
+			generation:    5,
+			attempt:       2,
+			seq:           256,
+			currentKey:    "task-1/g5-a2/checkpoints/256.json",
+			retainedKey:   "task-1/g5-a1/checkpoints/255.json",
+			retainedEpoch: 5,
+			listMode:      "fail",
+			wantSeqs:      []uint64{255, 256},
+		},
+		{
+			name:          "no_list_recent_prior_attempt_outside_scope_budget",
+			generation:    5,
+			attempt:       18,
+			seq:           3,
+			currentKey:    "task-1/g5-a18/checkpoints/3.json",
+			retainedKey:   "task-1/g5-a17/checkpoints/2.json",
+			retainedEpoch: 5,
+			listMode:      "none",
+			wantSeqs:      []uint64{2, 3},
+		},
+		{
+			name:          "failing_list_recent_prior_attempt_outside_scope_budget",
+			generation:    5,
+			attempt:       18,
+			seq:           3,
+			currentKey:    "task-1/g5-a18/checkpoints/3.json",
+			retainedKey:   "task-1/g5-a17/checkpoints/2.json",
+			retainedEpoch: 5,
+			listMode:      "fail",
+			wantSeqs:      []uint64{2, 3},
+		},
+		{
+			name:          "no_list_prior_generation_beyond_scope_limit",
+			generation:    600,
+			attempt:       1,
+			seq:           2,
+			currentKey:    "task-1/g600-a1/checkpoints/2.json",
+			retainedKey:   "task-1/g88-a1/checkpoints/1.json",
+			retainedEpoch: 88,
+			listMode:      "none",
+			wantSeqs:      []uint64{1, 2},
+		},
+		{
+			name:          "no_list_prior_attempt_beyond_scope_limit",
+			generation:    5,
+			attempt:       600,
+			seq:           2,
+			currentKey:    "task-1/g5-a600/checkpoints/2.json",
+			retainedKey:   "task-1/g5-a88/checkpoints/1.json",
+			retainedEpoch: 5,
+			listMode:      "none",
+			wantSeqs:      []uint64{1, 2},
+		},
+		{
+			name:          "successful_scoped_s3_listing",
+			generation:    5,
+			attempt:       1,
+			seq:           3,
+			currentKey:    "g5-a1/runs/run-1/checkpoints/worker-a/seq-000003.json",
+			retainedKey:   "g4-a1/runs/run-1/checkpoints/worker-a/seq-000002.json",
+			retainedEpoch: 4,
+			listMode:      "list",
+			wantSeqs:      []uint64{2, 3},
+		},
+		{
+			name:          "persisted_history_ref_without_list",
+			generation:    5,
+			attempt:       1,
+			seq:           3,
+			currentKey:    "task-1/g5-a1/checkpoints/3.json",
+			retainedKey:   "custom/retained/worker.a/seq-2.json",
+			retainedEpoch: 4,
+			listMode:      "none",
+			historyRefs: []task.CheckpointRef{{
+				Seq: 2, Generation: 4, Attempt: 1, BlobKey: "custom/retained/worker.a/seq-2.json",
+			}},
+			wantSeqs: []uint64{2, 3},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			baseStore := newIssueBlobStore()
+			retainedSeq := tc.wantSeqs[0]
+			baseStore.objects[tc.currentKey] = issueCheckpointBlob(t, tc.seq, 2*tc.seq, tc.generation, "current diary")
+			baseStore.objects[tc.retainedKey] = issueCheckpointBlob(t, retainedSeq, 2*retainedSeq, tc.retainedEpoch, "retained diary")
+			var store blob.Store
+			switch tc.listMode {
+			case "fail":
+				store = &issueFailingListBlobStore{issueBlobStore: baseStore}
+			case "list":
+				store = &issueListingBlobStore{issueBlobStore: baseStore}
+			default:
+				store = baseStore
+				_, hasList := store.(blobKeyLister)
+				require.False(t, hasList, "regression must exercise a Store without List support")
+			}
+			nib := &issueNibClient{task: &task.GetTaskResp{
+				Found: true, Status: model.TaskStatusRunning, Generation: tc.generation, Attempt: tc.attempt,
+				ProcessID: "proc-9", AppID: "app-9", CheckpointSeq: tc.seq,
+				CheckpointBlobKey: tc.currentKey, CheckpointDigest: "current-digest",
+				CheckpointHistory: tc.historyRefs,
+			}}
+			backend := &issueBackend{
+				runState:     issueWorkerRunState("task-1", tc.generation, tc.generation),
+				nodeStateErr: errors.Join(run.ErrNodeNotFound, errors.New("legacy actor missing")),
+			}
+			ts := issueTestServer(t, backend, nib, store)
+
+			resp := issueHTTP(t, ts, http.MethodGet, "/api/v1/runs/run-1/nodes/worker.a", "")
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			var detail NodeDetailResponse
+			issueDecodeJSON(t, resp, &detail)
+			require.Len(t, detail.Checkpoints, len(tc.wantSeqs))
+			for i, wantSeq := range tc.wantSeqs {
+				assert.Equal(t, wantSeq, detail.Checkpoints[i].Seq)
+			}
+			assert.Equal(t, []string{"retained diary"}, detail.Checkpoints[0].Diary.Completed)
+			assert.Equal(t, []string{"current diary"}, detail.Checkpoints[1].Diary.Completed)
+
+			var checkpointEntries []session.ConversationEntry
+			for _, entry := range detail.Conversation {
+				if entry.Kind == checkpointConversationKind {
+					checkpointEntries = append(checkpointEntries, entry)
+				}
+			}
+			require.Len(t, checkpointEntries, len(tc.wantSeqs))
+			for i, wantSeq := range tc.wantSeqs {
+				assert.Equal(t, wantSeq, checkpointEntries[i].CheckpointSeq)
+			}
+			assert.Contains(t, checkpointEntries[0].Text, "retained diary")
+			assert.NotContains(t, checkpointEntries[0].Text, "current diary")
+			assert.Contains(t, checkpointEntries[1].Text, "current diary")
+			assert.NotContains(t, checkpointEntries[1].Text, "retained diary")
+		})
+	}
+}
+
 func TestIssue110NodeDetailProjectsNibMetadataAndBoardChat(t *testing.T) {
 	nib := &issueNibClient{task: &task.GetTaskResp{
 		Found: true, Status: model.TaskStatusPaused, Generation: 5,

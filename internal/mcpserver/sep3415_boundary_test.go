@@ -472,7 +472,13 @@ func TestEventIngestor_ProductionPubSubAndSamplerSeams(t *testing.T) {
 	afterBoard := f.backend.runStateReadCount()
 
 	// A run frame is the only frame the ingestor projects from run state, and it reads exactly once.
+	// Production observes run frames asynchronously (RunActor publishes while holding its turn lock,
+	// so a synchronous state read would deadlock), so wait for the background observation instead of
+	// asserting before it has started.
 	require.NoError(t, f.srv.HandlePubSubEvent(ctx, run.DefaultRunEventsTopic, []byte(`{"run_id":"run_pubsub"}`)))
+	require.Eventually(t, func() bool {
+		return f.backend.runStateReadCount() >= afterBoard+1
+	}, 5*time.Second, 5*time.Millisecond, "one run frame must trigger a state read")
 	assert.Equal(t, afterBoard+1, f.backend.runStateReadCount(), "one run frame is one state read")
 
 	// The registry sampler is the production capacity seam wired by Server.New: it must surface

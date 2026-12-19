@@ -1333,15 +1333,15 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		Artifacts:    summary.Artifacts,
 		AfterSteps:   formatAfterSteps(sum.AfterSteps, reveal),
 	}
-	if !s.isNibBackedNode(&summary) {
-		s.applyNodeActorState(r.Context(), runID, canonical, boardOnly, &summary, &detail)
-	}
+	s.applyNodeActorState(r.Context(), runID, canonical, boardOnly, &summary, &detail)
 	s.applyStaticWorkerConfig(r.Context(), runState, &summary, canonical, boardOnly, &detail)
 	if err := s.applyTaskStateToNodeDetail(r.Context(), runID, canonical, &summary, &detail, fresh); err != nil {
 		writeNibProxyOrInternalError(w, err)
 		return
 	}
-	s.applyNibBoardStateToDetail(r.Context(), runID, canonical, &detail)
+	if s.isNibBackedNode(&summary) {
+		s.applyNibBoardStateToDetail(r.Context(), runID, canonical, &detail)
+	}
 	s.applyNibTaskRuntime(r.Context(), runID, canonical, &summary, &detail)
 
 	// RunActor-owned trap gates (merge hosts, closed-PR workers) are parked on the run, so they are
@@ -1557,10 +1557,6 @@ func mergeConversationEntries(existing []session.ConversationEntry, extra ...ses
 	return out
 }
 
-func (s *Server) mergeNibBoardConversation(runID, canonical string, detail *NodeDetailResponse) {
-	s.applyNibBoardStateToDetail(context.Background(), runID, canonical, detail)
-}
-
 func nibTaskOutcome(resp *task.GetTaskResp) *runnerpkg.NodeOutcome {
 	if resp == nil {
 		return nil
@@ -1600,38 +1596,6 @@ func nibCheckpointBlobKey(taskID string, resp *task.GetTaskResp) string {
 }
 
 const maxNibCheckpointProjectionBytes = 8 << 20
-
-// loadNibTaskCheckpoint reads the assigned checkpoint blob for a nib task. Every read failure is
-// fail-soft: a missing or corrupt archive must never break the node detail view.
-func (s *Server) loadNibTaskCheckpoint(ctx context.Context, taskID string, resp *task.GetTaskResp) (checkpoint.CheckpointRecord, bool) {
-	if s == nil || s.cfg.BlobStore == nil || resp == nil || resp.CheckpointSeq == 0 {
-		return checkpoint.CheckpointRecord{}, false
-	}
-	key := strings.TrimSpace(resp.CheckpointBlobKey)
-	if key == "" {
-		key = nibCheckpointBlobKey(taskID, resp)
-	}
-	if key == "" {
-		return checkpoint.CheckpointRecord{}, false
-	}
-	reader, _, err := s.cfg.BlobStore.Get(ctx, key, strings.TrimSpace(resp.CheckpointDigest))
-	if err != nil || reader == nil {
-		return checkpoint.CheckpointRecord{}, false
-	}
-	defer func() { _ = reader.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(reader, maxNibCheckpointProjectionBytes+1))
-	if err != nil || len(raw) > maxNibCheckpointProjectionBytes {
-		return checkpoint.CheckpointRecord{}, false
-	}
-	var record checkpoint.CheckpointRecord
-	if err := json.Unmarshal(raw, &record); err != nil {
-		return checkpoint.CheckpointRecord{}, false
-	}
-	if record.Seq == 0 {
-		record.Seq = resp.CheckpointSeq
-	}
-	return record, true
-}
 
 func mergeCheckpointRecords(existing []checkpoint.CheckpointRecord, record checkpoint.CheckpointRecord) []checkpoint.CheckpointRecord {
 	out := make([]checkpoint.CheckpointRecord, 0, len(existing)+1)
@@ -2308,37 +2272,7 @@ func (s *Server) handlePostBoardMessage(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if s.isNibBackedNode(sum) {
-		epoch := sum.CurrentEpoch
-		var taskResp *task.GetTaskResp
-		if resp, apiErr := s.nibTaskAuthoritative(r.Context(), sum.TaskID, sum.Generation); apiErr == nil && resp != nil && resp.Found {
-			if err := nibTaskTerminalError(resp); err != nil {
-				writeJSONError(w, http.StatusConflict, err.Error())
-				return
-			}
-			taskResp = resp
-			if resp.Generation != 0 {
-				epoch = resp.Generation
-			}
-		}
-		floor := maxCheckpointTimeline(s.loadNibCheckpointHistory(r.Context(), runID, canonical, sum.TaskID, taskResp))
-		entry, st := s.boardStore().appendInterjection(r.Context(), runID, canonical, nibBoardAppendInput{
-			ID:      req.ID,
-			Message: req.Message,
-			Target:  target,
-			Wait:    req.WaitForConfirmation,
-			Epoch:   epoch,
-			Floor:   floor,
-			Now:     s.cfg.Clock().UTC(),
-			Source:  req.Source,
-		})
-		writeJSON(w, http.StatusOK, run.EnqueueInterjectionResp{
-			ID:                  entry.ID,
-			Target:              entry.Target,
-			WaitForConfirmation: req.WaitForConfirmation,
-			Status:              run.InterjectionStatusPending,
-			QueuedCount:         len(st.Interjections),
-			Epoch:               entry.Epoch,
-		})
+		s.postNibBoardMessage(w, r, runID, canonical, sum, &req)
 		return
 	}
 
@@ -2348,6 +2282,46 @@ func (s *Server) handlePostBoardMessage(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) postNibBoardMessage(
+	w http.ResponseWriter,
+	r *http.Request,
+	runID, canonical string,
+	sum *run.NodeRunSummary,
+	req *run.EnqueueInterjectionReq,
+) {
+	epoch := sum.CurrentEpoch
+	var taskResp *task.GetTaskResp
+	if resp, apiErr := s.nibTaskAuthoritative(r.Context(), sum.TaskID, sum.Generation); apiErr == nil && resp != nil && resp.Found {
+		if err := nibTaskTerminalError(resp); err != nil {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		taskResp = resp
+		if resp.Generation != 0 {
+			epoch = resp.Generation
+		}
+	}
+	floor := maxCheckpointTimeline(s.loadNibCheckpointHistory(r.Context(), runID, canonical, sum.TaskID, taskResp))
+	entry, st := s.boardStore().appendInterjection(r.Context(), runID, canonical, nibBoardAppendInput{
+		ID:      req.ID,
+		Message: req.Message,
+		Target:  req.Target,
+		Wait:    req.WaitForConfirmation,
+		Epoch:   epoch,
+		Floor:   floor,
+		Now:     s.cfg.Clock().UTC(),
+		Source:  req.Source,
+	})
+	writeJSON(w, http.StatusOK, run.EnqueueInterjectionResp{
+		ID:                  entry.ID,
+		Target:              entry.Target,
+		WaitForConfirmation: req.WaitForConfirmation,
+		Status:              run.InterjectionStatusPending,
+		QueuedCount:         len(st.Interjections),
+		Epoch:               entry.Epoch,
+	})
 }
 
 // decisionFanOutLimit caps concurrent RunActor decision reads so a wide board never opens hundreds
