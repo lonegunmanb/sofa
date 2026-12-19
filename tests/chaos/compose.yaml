@@ -59,7 +59,7 @@ services:
     image: ${SOFA_CHAOS_VERSITYGW_IMAGE:-ghcr.io/versity/versitygw:latest}
     # POSIX backend with an explicit xattr sidecar directory; the metadata-disabling flag is
     # forbidden because Sofa stores X-Amz-Meta-Sofa-Sha256 / -Size on objects.
-    command: ["--sidecar", "/data/sidecar"]
+    command: ["--port", ":7070", "--health", "/healthz", "--region", "us-east-1", "posix", "/data", "--sidecar", "/data/sidecar"]
     environment:
       VGW_BACKEND: posix
       VGW_PORT: ":7070"
@@ -134,7 +134,6 @@ services:
           --app-id cp-node \
           --app-port 50050 \
           --app-protocol http \
-          --app-token "${APP_API_TOKEN}" \
           --dapr-http-port 3500 \
           --dapr-grpc-port 50001 \
           --dapr-listen-addresses 0.0.0.0 \
@@ -200,7 +199,6 @@ services:
           --app-id sofa-cp \
           --app-port 50050 \
           --app-protocol http \
-          --app-token "${APP_API_TOKEN}" \
           --dapr-http-port 3500 \
           --dapr-grpc-port 50001 \
           --dapr-listen-addresses 0.0.0.0 \
@@ -258,7 +256,6 @@ services:
           --app-id worker-1 \
           --app-port 8081 \
           --app-protocol http \
-          --app-token "${APP_API_TOKEN}" \
           --dapr-http-port 3500 \
           --dapr-grpc-port 50001 \
           --dapr-listen-addresses 0.0.0.0 \
@@ -316,7 +313,6 @@ services:
           --app-id worker-2 \
           --app-port 8081 \
           --app-protocol http \
-          --app-token "${APP_API_TOKEN}" \
           --dapr-http-port 3500 \
           --dapr-grpc-port 50001 \
           --dapr-listen-addresses 0.0.0.0 \
