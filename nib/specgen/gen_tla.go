@@ -620,15 +620,6 @@ func (g *tlaGen) discoverProbeChannel() error {
 		}
 	}
 	if g.probeNonce == nil {
-		for _, name := range g.ctrlOrder {
-			if c := g.ctrl[name]; c.Kind == "Map" && c.Numeric {
-				g.probeNonce = c
-				g.probeKeySet = c.KeySet
-				break
-			}
-		}
-	}
-	if g.probeNonce == nil {
 		return nil
 	}
 	for _, name := range g.ctrlOrder {

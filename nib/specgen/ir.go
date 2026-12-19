@@ -213,6 +213,12 @@ const (
 	RoleRequest = "request"
 )
 
+// Generated Go backend runtimes.
+const (
+	RuntimeActor  = "actor"
+	RuntimeMemory = "memory"
+)
+
 // MethodSignatureIR is one method of a Domain or Effects interface.
 type MethodSignatureIR struct {
 	Name         string   `json:"name"`
@@ -413,6 +419,11 @@ type ActorSpecIR struct {
 	// production package can keep an option-based constructor of its own. It is
 	// set by the `constructor=manual` spec directive.
 	ManualConstructor bool `json:"manual_constructor,omitempty"`
+	// Runtime selects the generated Go backend: RuntimeActor emits the Dapr
+	// actor state machine, RuntimeMemory emits the pure in-memory turnrt
+	// machine. It is set by the `runtime=actor|memory` spec directive and
+	// defaults to RuntimeActor.
+	Runtime string `json:"runtime,omitempty"`
 	// EffectsType is the spec-declared boundary interface name. The Go backend
 	// re-declares it verbatim in the generated package.
 	EffectsType string `json:"effects_type,omitempty"`

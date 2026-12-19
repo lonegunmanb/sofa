@@ -1,7 +1,8 @@
 # One-shot containerised TLC verification gate.
 #
-#   1. regenerates every .tla/.cfg from contracts/actors - every *_spec.go
-#      single-actor model and every *_compose.go cross-actor cluster - and
+#   1. regenerates every .tla/.cfg from contracts/actors and
+#      nib/contracts/turngate - every *_spec.go single-actor model and every
+#      *_compose.go cross-actor cluster - and
 #      refuses to run when a generated file drifted from the committed
 #      proofs.lock.json;
 #   1b. compares each actor's generated *.gen.go with its production package in
@@ -47,10 +48,11 @@ if ($UpdateLock) { $specGenArgs += "--update-lock" } else { $specGenArgs += "--c
 if ($Force -or $All) { $specGenArgs += "--force" }
 if ($BaseRef) { $specGenArgs += @("--base-ref", $BaseRef) }
 
-$specs = @(Get-ChildItem -Path "contracts/actors" -Filter "*_spec.go" -ErrorAction SilentlyContinue)
-$composes = @(Get-ChildItem -Path "contracts/actors" -Filter "*_compose.go" -ErrorAction SilentlyContinue)
+$specRoots = @("contracts/actors", "nib/contracts/turngate")
+$specs = @(foreach ($specRoot in $specRoots) { Get-ChildItem -Path $specRoot -Filter "*_spec.go" -ErrorAction SilentlyContinue })
+$composes = @(foreach ($specRoot in $specRoots) { Get-ChildItem -Path $specRoot -Filter "*_compose.go" -ErrorAction SilentlyContinue })
 if ($specs.Count -eq 0 -and $composes.Count -eq 0) {
-    Write-Host "No actor specs under contracts/actors yet; skipping model generation"
+    Write-Host "No actor specs under contracts/actors or nib/contracts/turngate yet; skipping model generation"
 } else {
     # One invocation carries every actor and cluster: proofs.lock.json is a single
     # shared ledger, so a per-file loop would report every other record as stale
@@ -75,4 +77,8 @@ Write-Host "Running the containerised formal test suite"
 & go test -tags formal ./internal/specgen/... -run TestFormal -count=1 -v
 if ($LASTEXITCODE -ne 0) {
     throw "formal TLC tests failed with exit code $LASTEXITCODE"
+}
+& go test -tags formal ./nib/specgen/... -run TestFormal -count=1 -v
+if ($LASTEXITCODE -ne 0) {
+    throw "nib formal TLC tests failed with exit code $LASTEXITCODE"
 }

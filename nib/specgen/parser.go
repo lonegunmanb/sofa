@@ -222,6 +222,14 @@ func buildIR(p *parsedSpec) (*ActorSpecIR, error) {
 	default:
 		return nil, p.errorf(p.file, "specgen: //sofa:actor constructor=%s is unsupported (only constructor=manual is accepted)", ctor)
 	}
+	switch runtime := actorKV["runtime"]; runtime {
+	case "", RuntimeActor:
+		ir.Runtime = RuntimeActor
+	case RuntimeMemory:
+		ir.Runtime = RuntimeMemory
+	default:
+		return nil, p.errorf(p.file, "specgen: //sofa:actor runtime=%s is unsupported (only runtime=actor or runtime=memory is accepted)", runtime)
+	}
 
 	if err := p.collectFileDirectives(ir); err != nil {
 		return nil, err

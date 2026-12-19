@@ -68,14 +68,43 @@ func GenerateGo(ir *ActorSpecIR, opts GoGenOptions) (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	actor, err := genGoActorFile(ir, pkg, opts, domSigs)
-	if err != nil {
-		return nil, err
+	runtime := ir.Runtime
+	if runtime == "" {
+		runtime = RuntimeActor
 	}
-	return map[string][]byte{
-		GoIfaceFileName:               iface,
-		goActorFileName(ir.ActorType): actor,
-	}, nil
+	switch runtime {
+	case RuntimeActor:
+		actor, err := genGoActorFile(ir, pkg, opts, domSigs)
+		if err != nil {
+			return nil, err
+		}
+		return map[string][]byte{
+			GoIfaceFileName:               iface,
+			goActorFileName(ir.ActorType): actor,
+		}, nil
+	case RuntimeMemory:
+		machine, err := genGoMemoryFile(ir, pkg, opts, domSigs)
+		if err != nil {
+			return nil, err
+		}
+		return map[string][]byte{
+			GoIfaceFileName:                 iface,
+			goMachineFileName(ir.ActorType): machine,
+		}, nil
+	default:
+		return nil, fmt.Errorf("specgen: unsupported runtime %q", runtime)
+	}
+}
+
+// goMachineFileName maps an actor type to its generated in-memory filename:
+// TurnGate becomes turn_gate_machine.gen.go.
+func goMachineFileName(actorType string) string {
+	base := strings.TrimSuffix(actorType, "Machine")
+	base = strings.TrimSuffix(base, "Actor")
+	if base == "" {
+		base = actorType
+	}
+	return snakeCase(base) + "_machine.gen.go"
 }
 
 // goActorFileName maps an actor type to its generated filename: MergeActor
@@ -542,6 +571,7 @@ var goModuleImportSpecs = []goImportSpec{
 	{"actor", "github.com/dapr/go-sdk/actor"},
 	{"actorrt", "github.com/lonegunmanb/sofa/nib/actorrt"},
 	{"protocol", "github.com/lonegunmanb/sofa/nib/protocol"},
+	{"turnrt", "github.com/lonegunmanb/sofa/nib/turnrt"},
 }
 
 // goImportBlock emits only the imports the rendered source actually uses, so a
@@ -723,6 +753,18 @@ func genGoActorFile(ir *ActorSpecIR, pkg string, opts GoGenOptions, domSigs map[
 	return goFormat(goActorFileName(ir.ActorType), goComposeFile(pkg, opts, body))
 }
 
+// genGoMemoryFile renders the <snake>_machine.gen.go pure in-memory state
+// machine backed by nib/turnrt.
+func genGoMemoryFile(ir *ActorSpecIR, pkg string, opts GoGenOptions, domSigs map[string]domainProdSig) ([]byte, error) {
+	var out strings.Builder
+	g := &goActorGen{ir: ir, opts: opts, domSigs: domSigs, out: &out, memory: true}
+	if err := g.render(); err != nil {
+		return nil, err
+	}
+	body := out.String()
+	return goFormat(goMachineFileName(ir.ActorType), goComposeFile(pkg, opts, body))
+}
+
 // goComposeFile assembles one generated file: header, package clause, the
 // content-scanned import block and the rendered body. Both generated files go
 // through it so a spec-declared qualifier is always resolvable.
@@ -763,6 +805,9 @@ type goActorGen struct {
 	useOutbox bool
 	useDirty  bool
 	useSM     bool
+
+	// memory selects the nib/turnrt backend instead of the Dapr actor backend.
+	memory bool
 }
 
 func (g *goActorGen) linef(format string, args ...any) {
@@ -788,6 +833,9 @@ func (g *goActorGen) singleFlightActions() []string {
 }
 
 func (g *goActorGen) render() error {
+	if g.memory {
+		return g.renderMemory()
+	}
 	ir := g.ir
 	g.linef("// %s is the generated Dapr actor state machine for spec %q.", ir.ActorType, ir.Name)
 	g.linef("//")
@@ -838,6 +886,116 @@ func (g *goActorGen) render() error {
 		}
 	}
 	return nil
+}
+
+// renderMemory emits a pure in-memory state machine backed by nib/turnrt.
+func (g *goActorGen) renderMemory() error {
+	ir := g.ir
+	g.linef("// %s is the generated in-memory state machine for spec %q.", ir.ActorType, ir.Name)
+	g.linef("//")
+	g.linef("// Every exported action delegates to nib/turnrt.Machine, which serializes")
+	g.linef("// turns and commits control and domain state atomically. Slow Effects calls")
+	g.linef("// run at turn.Cut points, and WakeSelf publishes an asynchronous wake with")
+	g.linef("// no synchronous drain loop.")
+	g.linef("type %s struct {", ir.ActorType)
+	g.depth++
+	g.linef("rt *turnrt.Machine[%s, %s]", ir.CtrlType, ir.DomainType)
+	if len(ir.DomainMethods) > 0 {
+		g.linef("logic %s", g.logicName())
+	}
+	if g.fxEnabled() {
+		g.linef("fx %s", ir.EffectsType)
+	}
+	g.renderMemorySingleFlightFields()
+	g.depth--
+	g.linef("}")
+	g.linef("")
+	g.renderCloneHelper(ir)
+	g.renderMemoryCloneDomainHelper(ir)
+	g.renderMemoryConstructor()
+	g.renderCoalescedHelpers()
+	for _, action := range ir.Actions {
+		if err := g.renderAction(action); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *goActorGen) renderMemoryCloneDomainHelper(ir *ActorSpecIR) {
+	dom := ir.DomainType
+	name := "clone" + ir.ActorType + "Domain"
+	g.linef("// %s deep-copies the %s domain state for one turn.", name, dom)
+	g.linef("func %s(in %s) %s {", name, dom, dom)
+	g.depth++
+	g.linef("out, err := actorrt.CloneDomain(in)")
+	g.linef("if err != nil {")
+	g.depth++
+	g.linef("return in")
+	g.depth--
+	g.linef("}")
+	g.linef("return out")
+	g.depth--
+	g.linef("}")
+	g.linef("")
+}
+
+func (g *goActorGen) renderMemoryConstructor() {
+	ir := g.ir
+	params := []string{"cfg turnrt.Config[" + ir.CtrlType + ", " + ir.DomainType + "]"}
+	if len(ir.DomainMethods) > 0 {
+		params = append(params, "logic "+g.logicName())
+	}
+	if g.fxEnabled() {
+		params = append(params, "fx "+ir.EffectsType)
+	}
+	g.linef("// New%s builds %s bound to one in-memory machine.", ir.ActorType, ir.ActorType)
+	g.linef("func New%s(%s) (*%s, error) {", ir.ActorType, strings.Join(params, ", "), ir.ActorType)
+	g.depth++
+	g.linef("if cfg.CloneCtrl == nil {")
+	g.depth++
+	g.linef("cfg.CloneCtrl = clone%s", ir.CtrlType)
+	g.depth--
+	g.linef("}")
+	g.linef("if cfg.CloneDomain == nil {")
+	g.depth++
+	g.linef("cfg.CloneDomain = clone%sDomain", ir.ActorType)
+	g.depth--
+	g.linef("}")
+	g.linef("a := &%s{}", ir.ActorType)
+	if len(ir.DomainMethods) > 0 {
+		g.linef("a.logic = logic")
+	}
+	if g.fxEnabled() {
+		g.linef("a.fx = fx")
+	}
+	g.linef("a.rt = turnrt.NewMachine(cfg, default%s(), *new(%s))", ir.CtrlType, ir.DomainType)
+	for _, action := range ir.Actions {
+		g.linef("if err := a.rt.RegisterAction(%q, a.handle%s); err != nil {", action.Method, action.Method)
+		g.depth++
+		g.linef("a.rt.Close()")
+		g.linef("return nil, err")
+		g.depth--
+		g.linef("}")
+	}
+	g.linef("return a, nil")
+	g.depth--
+	g.linef("}")
+	g.linef("")
+	g.linef("// Close releases the machine's resources.")
+	g.linef("func (a *%s) Close() {", ir.ActorType)
+	g.depth++
+	g.linef("a.rt.Close()")
+	g.depth--
+	g.linef("}")
+	g.linef("")
+	g.linef("// Snapshot returns a copy of the current control and domain state.")
+	g.linef("func (a *%s) Snapshot() (%s, %s) {", ir.ActorType, ir.CtrlType, ir.DomainType)
+	g.depth++
+	g.linef("return a.rt.Snapshot()")
+	g.depth--
+	g.linef("}")
+	g.linef("")
 }
 
 // reminderRoute is one durable reminder name the actor can dispatch.
@@ -1212,6 +1370,40 @@ func soleBoolField(structType *ast.StructType) (string, bool) {
 	return found, true
 }
 
+// emptyRequestExpr returns a verified zero value for a payload-free request
+// DTO, or false when the request type has fields or cannot be verified from the
+// parsed spec. Only verified empty DTOs may be constructed for cross-action
+// wakes.
+func (g *goActorGen) emptyRequestExpr(reqType string) (string, bool) {
+	base := strings.TrimPrefix(reqType, "*")
+	isPtr := base != reqType
+	zero := func(name string) string {
+		if isPtr {
+			return "new(" + base + ")"
+		}
+		return "*new(" + name + ")"
+	}
+	if g.ir.parsed != nil {
+		if ts := g.ir.parsed.findTypeSpec(base); ts != nil {
+			structType, ok := ts.Type.(*ast.StructType)
+			if !ok || structType.Fields == nil || len(structType.Fields.List) != 0 {
+				return "", false
+			}
+			return zero(ts.Name.Name), true
+		}
+	}
+	for _, s := range g.ir.Structs {
+		if s.Name != reqType && s.Name != base {
+			continue
+		}
+		if len(s.Fields) != 0 {
+			return "", false
+		}
+		return zero(s.Name), true
+	}
+	return "", false
+}
+
 // renderAction emits one exported RPC method plus, for a SingleFlight action,
 // the single-turn body it re-enters.
 func (g *goActorGen) renderAction(action ActionIR) error {
@@ -1232,6 +1424,9 @@ func (g *goActorGen) renderAction(action ActionIR) error {
 			g.fxName = param.Name
 		}
 	}
+	if g.memory {
+		return g.renderMemoryAction(action)
+	}
 	sig := "ctx context.Context"
 	reqArg := ""
 	if action.Req != "" {
@@ -1248,6 +1443,184 @@ func (g *goActorGen) renderAction(action ActionIR) error {
 		g.linef("defer a.drainWakeLoop(ctx)")
 		g.depth--
 	}
+	if err := g.renderTurn(&action); err != nil {
+		return err
+	}
+	g.linef("}")
+	g.linef("")
+	return nil
+}
+
+func (g *goActorGen) renderMemorySingleFlightFields() {
+	actions := g.singleFlightActions()
+	if len(actions) == 0 {
+		return
+	}
+	g.linef("sfMu sync.Mutex")
+	for _, action := range g.ir.Actions {
+		if !action.SingleFlight {
+			continue
+		}
+		g.linef("sfActive_%s bool", action.Method)
+		g.linef("sfWake_%s bool", action.Method)
+	}
+}
+
+func (g *goActorGen) renderMemoryAction(action ActionIR) error {
+	method := action.Method
+	sig := "ctx context.Context"
+	callArgs := []string{"ctx", strconv.Quote(method)}
+	runParams := "ctx context.Context, turn *turnrt.Turn[" + g.ir.CtrlType + ", " + g.ir.DomainType + "]"
+	reqIdx := 0
+	if action.Req != "" {
+		sig += ", req " + action.Req
+		callArgs = append(callArgs, "req")
+		runParams += ", req " + action.Req
+		reqIdx = 1
+	}
+	callArgs = append(callArgs, "&resp")
+	g.linef("// %s runs one %s turn on the in-memory machine.", method, method)
+	g.linef("func (a *%s) %s(%s) (%s, error) {", g.ir.ActorType, method, sig, action.Resp)
+	g.depth++
+	g.linef("var resp %s", action.Resp)
+	g.linef("if err := a.rt.Run(%s); err != nil {", strings.Join(callArgs, ", "))
+	g.depth++
+	g.linef("return %s, err", g.zeroResp())
+	g.depth--
+	g.linef("}")
+	g.linef("return resp, nil")
+	g.depth--
+	g.linef("}")
+	g.linef("")
+	if action.SingleFlight {
+		g.renderMemorySingleFlightHandler(action, reqIdx)
+	} else {
+		g.renderMemoryHandler(action, reqIdx)
+	}
+	return g.renderMemoryRun(action, runParams)
+}
+
+func (g *goActorGen) renderMemoryHandlerPreamble(action ActionIR, reqIdx int) {
+	method := action.Method
+	g.linef("func (a *%s) handle%s(ctx context.Context, turn *turnrt.Turn[%s, %s], args ...any) error {",
+		g.ir.ActorType, method, g.ir.CtrlType, g.ir.DomainType)
+	g.depth++
+	if action.Req != "" {
+		g.linef("var req %s", action.Req)
+		g.linef("if len(args) > 0 {")
+		g.depth++
+		g.linef("req, _ = args[0].(%s)", action.Req)
+		g.depth--
+		g.linef("}")
+	}
+	g.linef("var respOut *%s", action.Resp)
+	g.linef("if len(args) > %d {", reqIdx)
+	g.depth++
+	g.linef("respOut, _ = args[%d].(*%s)", reqIdx, action.Resp)
+	g.depth--
+	g.linef("}")
+}
+
+func (g *goActorGen) renderMemoryHandler(action ActionIR, reqIdx int) {
+	method := action.Method
+	g.renderMemoryHandlerPreamble(action, reqIdx)
+	g.linef("resp, err := a.run%s(ctx, turn%s)", method, g.memoryRunReqArg(action))
+	g.linef("if err != nil {")
+	g.depth++
+	g.linef("return err")
+	g.depth--
+	g.linef("}")
+	g.linef("if respOut != nil {")
+	g.depth++
+	g.linef("*respOut = resp")
+	g.depth--
+	g.linef("}")
+	g.linef("return nil")
+	g.depth--
+	g.linef("}")
+	g.linef("")
+}
+
+func (g *goActorGen) memoryRunReqArg(action ActionIR) string {
+	if action.Req == "" {
+		return ""
+	}
+	return ", req"
+}
+
+func (g *goActorGen) renderMemorySingleFlightHandler(action ActionIR, reqIdx int) {
+	method := action.Method
+	g.renderMemoryHandlerPreamble(action, reqIdx)
+	g.linef("a.sfMu.Lock()")
+	g.linef("if a.sfActive_%s {", method)
+	g.depth++
+	g.linef("// Coalesce the overlapping caller onto the in-flight turn and")
+	g.linef("// request one asynchronous follow-up after it commits.")
+	g.linef("a.sfWake_%s = true", method)
+	g.linef("a.sfMu.Unlock()")
+	g.linef("if respOut != nil {")
+	g.depth++
+	if action.CoalescedResp != "" {
+		g.linef("*respOut = %s()", action.CoalescedResp)
+	} else {
+		g.linef("*respOut = *new(%s)", action.Resp)
+	}
+	g.depth--
+	g.linef("}")
+	g.linef("return nil")
+	g.depth--
+	g.linef("}")
+	g.linef("a.sfActive_%s = true", method)
+	g.linef("a.sfMu.Unlock()")
+	g.linef("cleaned := false")
+	g.linef("defer func() {")
+	g.depth++
+	g.linef("if cleaned {")
+	g.depth++
+	g.linef("return")
+	g.depth--
+	g.linef("}")
+	g.linef("a.sfMu.Lock()")
+	g.linef("a.sfActive_%s = false", method)
+	g.linef("a.sfWake_%s = false", method)
+	g.linef("a.sfMu.Unlock()")
+	g.depth--
+	g.linef("}()")
+	g.linef("")
+	g.linef("resp, err := a.run%s(ctx, turn%s)", method, g.memoryRunReqArg(action))
+	g.linef("a.sfMu.Lock()")
+	g.linef("woken := a.sfWake_%s", method)
+	g.linef("a.sfWake_%s = false", method)
+	g.linef("a.sfActive_%s = false", method)
+	g.linef("cleaned = true")
+	g.linef("a.sfMu.Unlock()")
+	g.linef("if err != nil {")
+	g.depth++
+	g.linef("return err")
+	g.depth--
+	g.linef("}")
+	g.linef("if respOut != nil {")
+	g.depth++
+	g.linef("*respOut = resp")
+	g.depth--
+	g.linef("}")
+	g.linef("if woken {")
+	g.depth++
+	if action.Req != "" {
+		g.linef("_ = a.rt.PublishWake(%q, req)", method)
+	} else {
+		g.linef("_ = a.rt.PublishWake(%q)", method)
+	}
+	g.depth--
+	g.linef("}")
+	g.linef("return nil")
+	g.depth--
+	g.linef("}")
+	g.linef("")
+}
+
+func (g *goActorGen) renderMemoryRun(action ActionIR, runParams string) error {
+	g.linef("func (a *%s) run%s(%s) (%s, error) {", g.ir.ActorType, action.Method, runParams, action.Resp)
 	if err := g.renderTurn(&action); err != nil {
 		return err
 	}
@@ -1346,6 +1719,9 @@ func (g *goActorGen) renderSingleFlightAction(action ActionIR, sig, reqArg strin
 // commit. Declarations and the closing commit are emitted only when the stages
 // actually need them, so the generated function is always vet-clean.
 func (g *goActorGen) renderTurn(action *ActionIR) error {
+	if g.memory {
+		return g.renderMemoryTurn(action)
+	}
 	if sig, ok := g.queryDomainTail(action); ok {
 		return g.renderDomainQueryTurn(sig)
 	}
@@ -1417,6 +1793,83 @@ func (g *goActorGen) renderTurn(action *ActionIR) error {
 	return nil
 }
 
+func (g *goActorGen) renderMemoryTurn(action *ActionIR) error {
+	if sig, ok := g.queryDomainTail(action); ok {
+		return g.renderDomainQueryTurn(sig)
+	}
+	var stages strings.Builder
+	savedOut, savedDepth := g.out, g.depth
+	g.out, g.depth = &stages, 1
+	err := g.renderStages(action.Stages)
+	g.out, g.depth = savedOut, savedDepth
+	if err != nil {
+		return err
+	}
+	tail := !terminates(action.Stages)
+	needNext := g.useNext || tail
+	needDom := g.useDom || tail
+	needDirty := g.useDirty || tail
+	needPrev := g.usePrev || needNext
+	g.depth = 1
+	if g.needsNilReqGuard(action) {
+		g.linef("if req == nil {")
+		g.depth++
+		g.linef("return %s, errors.New(%q)", g.zeroResp(), g.ir.ActorType+": "+action.Method+" request is nil")
+		g.depth--
+		g.linef("}")
+	}
+	if needPrev {
+		g.linef("prevCtrl := turn.Control()")
+	}
+	if needNext {
+		g.linef("nextCtrl := clone%s(prevCtrl)", g.ir.CtrlType)
+	}
+	if needDom {
+		g.linef("nextDom := turn.Domain()")
+	}
+	if needDirty {
+		g.linef("dirty := false")
+	}
+	g.out.WriteString(stages.String())
+	if tail {
+		g.emitMemoryCommit()
+		g.linef("return %s, nil", g.zeroResp())
+	}
+	g.depth = savedDepth
+	return nil
+}
+
+func (g *goActorGen) emitMemoryCommit() {
+	g.usePrev, g.useNext, g.useDom, g.useDirty = true, true, true, true
+	g.linef("if dirty {")
+	g.depth++
+	g.linef("turn.SetControl(nextCtrl)")
+	g.linef("turn.SetDomain(nextDom)")
+	g.linef("dirty = false")
+	g.depth--
+	g.linef("}")
+}
+
+func (g *goActorGen) emitMemoryCutBegin() {
+	g.usePrev, g.useNext, g.useDom, g.useDirty = true, true, true, true
+	g.linef("if dirty {")
+	g.depth++
+	g.linef("turn.SetControl(nextCtrl)")
+	g.linef("turn.SetDomain(nextDom)")
+	g.linef("dirty = false")
+	g.depth--
+	g.linef("}")
+}
+
+func (g *goActorGen) emitMemoryReload() {
+	g.usePrev, g.useNext, g.useDom, g.useDirty = true, true, true, true
+	g.linef("prevCtrl = turn.Control()")
+	g.linef("nextCtrl = clone%s(prevCtrl)", g.ir.CtrlType)
+	g.linef("nextDom = turn.Domain()")
+	g.linef("dirty = false")
+	g.nextWritten = map[string]bool{}
+}
+
 // terminates reports whether the stage list always returns, so the trailing
 // commit can be omitted instead of becoming unreachable code.
 func terminates(stages []StageIR) bool {
@@ -1455,7 +1908,23 @@ func (g *goActorGen) renderStages(stages []StageIR) error {
 	return nil
 }
 
+func (g *goActorGen) checkMemoryStage(stage StageIR) error {
+	if !g.memory {
+		return nil
+	}
+	switch stage.Kind {
+	case StageEmit:
+		return fmt.Errorf("specgen: runtime=memory does not support durable outbox Emit at %s line %d", g.methodName(), stage.Line)
+	case StageScheduleReminder, StageCancelReminder:
+		return fmt.Errorf("specgen: runtime=memory does not support durable reminders at %s line %d", g.methodName(), stage.Line)
+	}
+	return nil
+}
+
 func (g *goActorGen) renderStage(stage StageIR) error {
+	if err := g.checkMemoryStage(stage); err != nil {
+		return err
+	}
 	switch stage.Kind {
 	case StageSingleFlight:
 		// Metadata only: the exported wrapper already coalesces re-entry.
@@ -1555,6 +2024,18 @@ func (g *goActorGen) renderGuard(stage StageIR, branch bool) error {
 	}
 	if cond == "" {
 		cond = "true"
+	}
+	if g.memory {
+		g.linef("if !(%s) {", cond)
+		g.depth++
+		if branch {
+			g.linef("return %s, actorrt.ErrBranchContractViolation", g.zeroResp())
+		} else {
+			g.linef("return %s, actorrt.ErrGuardRejected", g.zeroResp())
+		}
+		g.depth--
+		g.linef("}")
+		return nil
 	}
 	g.linef("if !(%s) {", cond)
 	g.depth++
@@ -1801,6 +2282,9 @@ func (g *goActorGen) renderEffectsEval(method string, wrapper ExprIR, line int) 
 	n := g.evalCuts
 	outVar := fmt.Sprintf("sfEval%d", n)
 	errVar := fmt.Sprintf("sfEvalErr%d", n)
+	if g.memory {
+		return g.renderMemoryEffectsEval(results, outVar, text)
+	}
 	g.emitCut()
 	if len(results) == 1 {
 		g.linef("%s := %s", outVar, text)
@@ -1813,6 +2297,34 @@ func (g *goActorGen) renderEffectsEval(method string, wrapper ExprIR, line int) 
 		g.linef("}")
 	}
 	g.emitReload()
+	return outVar, nil
+}
+
+func (g *goActorGen) renderMemoryEffectsEval(results []string, outVar, text string) (string, error) {
+	g.emitMemoryCutBegin()
+	g.linef("var %s %s", outVar, results[0])
+	g.linef("if err := turn.Cut(func() error {")
+	g.depth++
+	if len(results) == 1 {
+		g.linef("%s = %s", outVar, text)
+	} else {
+		if len(results) != 2 || results[1] != "error" {
+			return "", fmt.Errorf("specgen: runtime=memory supports Effects Eval with one result or (value, error) at %s line %d", g.methodName(), 0)
+		}
+		g.linef("var callErr error")
+		g.linef("%s, callErr = %s", outVar, text)
+		g.linef("return callErr")
+	}
+	if len(results) == 1 {
+		g.linef("return nil")
+	}
+	g.depth--
+	g.linef("}); err != nil {")
+	g.depth++
+	g.linef("return %s, err", g.zeroResp())
+	g.depth--
+	g.linef("}")
+	g.emitMemoryReload()
 	return outVar, nil
 }
 
@@ -1859,6 +2371,9 @@ func (g *goActorGen) renderWakeSelf(stage StageIR) error {
 	if stage.Call == nil || len(stage.Call.Args) == 0 {
 		return g.unsupported(stage)
 	}
+	if g.memory {
+		return g.renderMemoryWakeSelf(stage)
+	}
 	method, err := g.prepareExpr(&stage.Call.Args[0], "prevCtrl")
 	if err != nil {
 		return err
@@ -1894,6 +2409,69 @@ func (g *goActorGen) renderWakeSelf(stage StageIR) error {
 		g.linef("a.sfMu.Unlock()")
 	}
 	g.emitReload()
+	return nil
+}
+
+// memoryWakeTarget resolves a WakeSelf target using the TLA alias rules:
+// only a single-flight action registered under the target name or its On-prefix
+// spelling is a valid wake destination.
+func (g *goActorGen) memoryWakeTarget(target string) (ActionIR, bool) {
+	for _, action := range g.ir.Actions {
+		if !action.SingleFlight {
+			continue
+		}
+		if strings.TrimPrefix(action.Method, "On") == target || action.Method == target {
+			return action, true
+		}
+	}
+	return ActionIR{}, false
+}
+
+// renderMemoryWakeSelf schedules an asynchronous wake on the in-memory
+// machine, resolving aliases, carrying the active request for same-action
+// wakes, and consuming the reason expression so hoisted locals compile.
+func (g *goActorGen) renderMemoryWakeSelf(stage StageIR) error {
+	call := stage.Call
+	if len(call.Args) == 0 || call.Args[0].Kind != ExprLiteral {
+		return fmt.Errorf("specgen: s.WakeSelf target must be a string literal at line %d", stage.Line)
+	}
+	targetName, err := strconv.Unquote(call.Args[0].Value)
+	if err != nil {
+		return fmt.Errorf("specgen: s.WakeSelf target must be a string literal at line %d", stage.Line)
+	}
+	target, ok := g.memoryWakeTarget(targetName)
+	if !ok {
+		return fmt.Errorf("specgen: s.WakeSelf(%q) targets no single-flight action at line %d", targetName, stage.Line)
+	}
+	if len(call.Args) > 1 {
+		reason, prepErr := g.prepareExpr(&call.Args[1], "prevCtrl")
+		if prepErr != nil {
+			return prepErr
+		}
+		g.linef("_ = %s", reason)
+	}
+	wakeArgs := []string{strconv.Quote(target.Method)}
+	current := ""
+	if g.action != nil {
+		current = g.action.Method
+	}
+	if target.Method == current {
+		// Same-action wakes share the single pending flag with overlapping
+		// arrivals; the wrapper publishes one asynchronous follow-up after the
+		// active turn completes.
+		g.linef("a.sfMu.Lock()")
+		g.linef("a.sfWake_%s = true", target.Method)
+		g.linef("a.sfMu.Unlock()")
+		return nil
+	}
+	if target.Req != "" {
+		zeroReq, ok := g.emptyRequestExpr(target.Req)
+		if !ok {
+			return fmt.Errorf("specgen: cross-action s.WakeSelf(%q) cannot derive request %s at line %d", targetName, target.Req, stage.Line)
+		}
+		wakeArgs = append(wakeArgs, zeroReq)
+	}
+	g.linef("_ = turn.PublishWake(%s)", strings.Join(wakeArgs, ", "))
 	return nil
 }
 
@@ -1938,23 +2516,43 @@ func (g *goActorGen) renderEffectsCall(stage StageIR) error {
 	}
 	call := g.callExpr(stage.Call, g.fxName)
 	text := g.renderExpr(call, "prevCtrl")
+	results := g.effectsResults(stage.Call.Method)
+	if g.memory {
+		g.emitMemoryCutBegin()
+		g.linef("if err := turn.Cut(func() error {")
+		g.depth++
+		g.renderDiscardedEffectsCall(text, results)
+		g.linef("return nil")
+		g.depth--
+		g.linef("}); err != nil {")
+		g.depth++
+		g.linef("return %s, err", g.zeroResp())
+		g.depth--
+		g.linef("}")
+		g.emitMemoryReload()
+		return nil
+	}
 	g.emitCut()
 	// A discarded call still has to keep its arity: `_ = f()` is invalid Go when
 	// f returns more than one value.
-	switch len(g.effectsResults(stage.Call.Method)) {
+	g.renderDiscardedEffectsCall(text, results)
+	g.emitReload()
+	return nil
+}
+
+func (g *goActorGen) renderDiscardedEffectsCall(text string, results []string) {
+	switch len(results) {
 	case 0:
 		g.linef("%s", text)
 	case 1:
 		g.linef("_ = %s", text)
 	default:
-		blanks := make([]string, len(g.effectsResults(stage.Call.Method)))
+		blanks := make([]string, len(results))
 		for i := range blanks {
 			blanks[i] = "_"
 		}
 		g.linef("%s = %s", strings.Join(blanks, ", "), text)
 	}
-	g.emitReload()
-	return nil
 }
 
 // effectsArity returns how many values the named Effects method returns.
@@ -2150,14 +2748,18 @@ func (g *goActorGen) renderDomainMutation(sig domainProdSig, wantOutcome bool) (
 	g.linef("%s, %s := actorrt.CloneDomain(nextDom)", domIn, cloneErr)
 	g.linef("if %s != nil {", cloneErr)
 	g.depth++
-	g.linef("a.turnMu.Unlock()")
+	if !g.memory {
+		g.linef("a.turnMu.Unlock()")
+	}
 	g.linef("return %s, %s", g.zeroResp(), cloneErr)
 	g.depth--
 	g.linef("}")
 	g.linef("%s := a.logic.%s(%s)", strings.Join(binds, ", "), sig.method, strings.Join(args, ", "))
 	g.linef("if %s != nil {", errVar)
 	g.depth++
-	g.linef("a.turnMu.Unlock()")
+	if !g.memory {
+		g.linef("a.turnMu.Unlock()")
+	}
 	g.linef("return %s, %s", g.zeroResp(), errVar)
 	g.depth--
 	g.linef("}")
@@ -2169,6 +2771,20 @@ func (g *goActorGen) renderDomainMutation(sig domainProdSig, wantOutcome bool) (
 // renderDomainQueryTurn delegates a read-only query action to the production
 // query form, which never mutates and never persists anything.
 func (g *goActorGen) renderDomainQueryTurn(sig domainProdSig) error {
+	if g.memory {
+		args := []string{"turn.Control()", "domIn"}
+		if sig.req != "" {
+			args = append(args, "req")
+		}
+		g.linef("domIn, cloneErr := actorrt.CloneDomain(turn.Domain())")
+		g.linef("if cloneErr != nil {")
+		g.depth++
+		g.linef("return %s, cloneErr", g.zeroResp())
+		g.depth--
+		g.linef("}")
+		g.linef("return a.logic.%s(%s)", goQueryMethodName(sig.method), strings.Join(args, ", "))
+		return nil
+	}
 	args := []string{"env0.Control", "domIn"}
 	if sig.req != "" {
 		args = append(args, "req")
@@ -2233,6 +2849,39 @@ func (g *goActorGen) hoistMultiResult(e *ExprIR, arity int) ([]ExprIR, error) {
 		}
 	}
 	text := g.renderExpr(*e, "prevCtrl")
+	if g.memory {
+		results := g.effectsResults(e.X.Name)
+		g.cuts++
+		base := fmt.Sprintf("sfTmp%d", g.cuts)
+		names := make([]string, arity)
+		for i := range names {
+			names[i] = fmt.Sprintf("%s_%d", base, i)
+		}
+		g.emitMemoryCutBegin()
+		for i := range names {
+			typ := "any"
+			if i < len(results) && results[i] != "" {
+				typ = results[i]
+			}
+			g.linef("var %s %s", names[i], typ)
+		}
+		g.linef("if err := turn.Cut(func() error {")
+		g.depth++
+		g.linef("%s = %s", strings.Join(names, ", "), text)
+		g.linef("return nil")
+		g.depth--
+		g.linef("}); err != nil {")
+		g.depth++
+		g.linef("return %s, err", g.zeroResp())
+		g.depth--
+		g.linef("}")
+		g.emitMemoryReload()
+		out := make([]ExprIR, arity)
+		for i, name := range names {
+			out[i] = ExprIR{Kind: ExprIdent, Name: name}
+		}
+		return out, nil
+	}
 	g.cuts++
 	base := fmt.Sprintf("sfTmp%d", g.cuts)
 	names := make([]string, arity)
@@ -2547,6 +3196,15 @@ func (g *goActorGen) renderReturn(stage *StageIR) error {
 	if len(values) > 1 {
 		return g.unsupported(*stage)
 	}
+	if g.memory {
+		g.emitMemoryCommit()
+		if len(values) == 1 {
+			g.linef("return %s, nil", values[0])
+		} else {
+			g.linef("return %s, nil", g.zeroResp())
+		}
+		return nil
+	}
 	g.emitSaveIfDirty()
 	g.linef("a.turnMu.Unlock()")
 	g.linef("if err := a.flushOutbox(ctx, sm); err != nil {")
@@ -2664,6 +3322,28 @@ func (g *goActorGen) hoistEffects(e *ExprIR) error {
 		text := g.renderExpr(call, "prevCtrl")
 		g.cuts++
 		name := fmt.Sprintf("sfTmp%d", g.cuts)
+		if g.memory {
+			results := g.effectsResults(call.X.Name)
+			if len(results) != 1 {
+				return fmt.Errorf("specgen: runtime=memory supports only single-result Effects calls inside expressions at %s line %d",
+					g.methodName(), call.Line)
+			}
+			g.emitMemoryCutBegin()
+			g.linef("var %s %s", name, results[0])
+			g.linef("if err := turn.Cut(func() error {")
+			g.depth++
+			g.linef("%s = %s", name, text)
+			g.linef("return nil")
+			g.depth--
+			g.linef("}); err != nil {")
+			g.depth++
+			g.linef("return %s, err", g.zeroResp())
+			g.depth--
+			g.linef("}")
+			g.emitMemoryReload()
+			*e = ExprIR{Kind: ExprIdent, Name: name}
+			return nil
+		}
 		g.emitCut()
 		g.linef("%s := %s", name, text)
 		g.emitReload()

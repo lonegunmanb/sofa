@@ -660,3 +660,61 @@ func mustGenerate(t *testing.T, unit specUnit) map[string][]byte {
 	require.NoError(t, err)
 	return files
 }
+
+// TestDiscoverContractsIncludesTurnGateAndSkipsMissing proves bare --verify
+// aggregates contracts/actors with nib/contracts/turngate, tolerates a missing
+// turngate directory, and fails closed only when both roots are empty.
+func TestDiscoverContractsIncludesTurnGateAndSkipsMissing(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/root\n"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "contracts", "actors"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "contracts", "actors", "alpha_spec.go"), nil, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "contracts", "actors", "alpha_compose.go"), nil, 0o644))
+	t.Chdir(root)
+
+	var specs, composes stringList
+	require.NoError(t, discoverContracts(&specs, &composes))
+	assert.Equal(t, []string{filepath.Join(root, "contracts", "actors", "alpha_spec.go")}, specs.values)
+	assert.Equal(t, []string{filepath.Join(root, "contracts", "actors", "alpha_compose.go")}, composes.values)
+
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "nib", "contracts", "turngate"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "nib", "contracts", "turngate", "turngate_spec.go"), nil, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "nib", "contracts", "turngate", "turngate_compose.go"), nil, 0o644))
+	specs, composes = stringList{}, stringList{}
+	require.NoError(t, discoverContracts(&specs, &composes))
+	assert.Len(t, specs.values, 2)
+	assert.Len(t, composes.values, 2)
+	assert.Contains(t, specs.values[1], filepath.Join("nib", "contracts", "turngate", "turngate_spec.go"))
+	assert.Contains(t, composes.values[1], filepath.Join("nib", "contracts", "turngate", "turngate_compose.go"))
+}
+
+func TestDiscoverContractsErrorsWhenBothRootsEmpty(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/root\n"), 0o644))
+	t.Chdir(root)
+	var specs, composes stringList
+	err := discoverContracts(&specs, &composes)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no actor spec or compose declaration found")
+}
+
+func TestNibModuleImportsIncludesTurnRT(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "nib", "session", "gen", "turngate")
+	overrides := nibModuleImports(root, dir)
+	require.NotNil(t, overrides)
+	assert.Equal(t, "github.com/lonegunmanb/sofa/nib/turnrt", overrides["turnrt"])
+}
+
+func TestScanGeneratedPackagesIncludesNibSessionGen(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "nib", "session", "gen", "turngate")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	names := []string{specgen.GoIfaceFileName, "turn_gate_machine.gen.go"}
+	for _, name := range names {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), nil, 0o644))
+	}
+	candidates, err := scanGeneratedPackages(root, names, "turn_gate_machine.gen.go", "memoryvalid")
+	require.NoError(t, err)
+	assert.Equal(t, []string{dir}, candidates)
+}
