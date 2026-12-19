@@ -21,7 +21,6 @@ import (
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
 	mergedomain "github.com/lonegunmanb/sofa/internal/actor/merge/domain"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/actor/relay"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
