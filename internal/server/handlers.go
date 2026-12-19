@@ -1581,7 +1581,7 @@ func nibTaskOutcome(resp *task.GetTaskResp) *runnerpkg.NodeOutcome {
 		return &runnerpkg.NodeOutcome{Status: runnerpkg.StatusSucceeded}
 	case nibmodel.TaskStatusFailed, nibmodel.TaskStatusCanceled:
 		return &runnerpkg.NodeOutcome{Status: runnerpkg.StatusFailed, FailureReason: reason}
-	case nibmodel.TaskStatusPaused, nibmodel.TaskStatusPausing:
+	case nibmodel.TaskStatusPaused:
 		return &runnerpkg.NodeOutcome{Status: runnerpkg.StatusPaused, PauseReason: reason}
 	default:
 		return nil

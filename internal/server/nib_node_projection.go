@@ -481,9 +481,6 @@ func nibTaskTerminalError(resp *task.GetTaskResp) error {
 	if nibTaskStatusIsTerminal(resp.Status) {
 		return fmt.Errorf("%w: node task is already %s", run.ErrInvalidState, resp.Status)
 	}
-	if resp.Terminal != nil {
-		return fmt.Errorf("%w: node task is already terminal", run.ErrInvalidState)
-	}
 	return nil
 }
 
