@@ -14,16 +14,6 @@ type projectedQCVerdict struct {
 	summary runnerpkg.QCRoundVerdictSummary
 }
 
-// projectNodeQCVerdicts reads the node's persisted log shards across epochs and projects each
-// qc_verdict_summary record into the ordered, deduplicated REST view.
-func (s *Server) projectNodeQCVerdicts(
-	ctx context.Context,
-	runID, nodeAddr string,
-	currentEpoch uint64,
-) []runnerpkg.QCRoundVerdictSummary {
-	return sortProjectedQCVerdicts(s.collectShardQCVerdicts(ctx, runID, nodeAddr, currentEpoch))
-}
-
 func (s *Server) collectShardQCVerdicts(
 	ctx context.Context,
 	runID, nodeAddr string,

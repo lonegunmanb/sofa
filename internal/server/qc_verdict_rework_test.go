@@ -202,7 +202,7 @@ func TestQCVerdictRework_DivergeCopiedEpochOrdersRerunLast(t *testing.T) {
 		Kind: runner.QCVerdictSummaryKind, Text: rerunSummary, SessionRole: "qc", Round: 1,
 	}})
 
-	verdicts := srv.projectNodeQCVerdicts(ctx, "dst-run", "worker.a", 2)
+	verdicts := srv.projectNodeQCVerdictsForNode(ctx, "dst-run", "worker.a", "", nil, 2)
 	require.Len(t, verdicts, 2)
 	assert.Equal(t, "source verdict", verdicts[0].Summary)
 	assert.Equal(t, "rerun verdict", verdicts[1].Summary)
@@ -237,7 +237,7 @@ func TestQCVerdictRework_DivergeCopiedEpochOrdersRerunLast(t *testing.T) {
 		Timestamp: ts.Add(2 * time.Minute), RunID: "dst-run", NodeAddr: "worker.a", Epoch: 4,
 		Kind: runner.QCVerdictSummaryKind, Text: fourthSummary, SessionRole: "qc", Round: 1,
 	}})
-	verdicts = srv.projectNodeQCVerdicts(ctx, "dst-run", "worker.a", 4)
+	verdicts = srv.projectNodeQCVerdictsForNode(ctx, "dst-run", "worker.a", "", nil, 4)
 	require.Len(t, verdicts, 3)
 	assert.Equal(t, []string{"source verdict", "rerun verdict", "fourth verdict"}, []string{
 		verdicts[0].Summary, verdicts[1].Summary, verdicts[2].Summary,

@@ -73,7 +73,7 @@ func TestProjectNodeQCVerdictsAcrossEpochsSortsAndDedups(t *testing.T) {
 	})
 
 	srv := &Server{cfg: Config{BlobStore: store}}
-	verdicts := srv.projectNodeQCVerdicts(ctx, "run-1", "worker.qc", 2)
+	verdicts := srv.projectNodeQCVerdictsForNode(ctx, "run-1", "worker.qc", "", nil, 2)
 	require.Len(t, verdicts, 3)
 	assert.Equal(t, []int{1, 2, 1}, []int{verdicts[0].Round, verdicts[1].Round, verdicts[2].Round})
 	assert.Equal(t, "pass", verdicts[0].Decision)
@@ -90,9 +90,9 @@ func TestProjectNodeQCVerdictsOmitsWhenAbsentOrUnavailable(t *testing.T) {
 		{Timestamp: time.Unix(0, 0).UTC(), RunID: "run-old", NodeAddr: "worker.old", Epoch: 1, Kind: "assistant_message", Text: "legacy"},
 	})
 	srv := &Server{cfg: Config{BlobStore: store}}
-	assert.Empty(t, srv.projectNodeQCVerdicts(ctx, "run-old", "worker.old", 1), "legacy logs must omit qc_verdicts")
-	assert.Empty(t, srv.projectNodeQCVerdicts(ctx, "missing", "worker.missing", 2))
-	assert.Empty(t, (&Server{}).projectNodeQCVerdicts(ctx, "run-old", "worker.old", 1))
+	assert.Empty(t, srv.projectNodeQCVerdictsForNode(ctx, "run-old", "worker.old", "", nil, 1), "legacy logs must omit qc_verdicts")
+	assert.Empty(t, srv.projectNodeQCVerdictsForNode(ctx, "missing", "worker.missing", "", nil, 2))
+	assert.Empty(t, (&Server{}).projectNodeQCVerdictsForNode(ctx, "run-old", "worker.old", "", nil, 1))
 }
 
 func qcPollCursor(t *testing.T, journal mcpserver.JournalPort) *string {
