@@ -22,6 +22,11 @@ import (
 	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
+const (
+	miniProcessID = "mini-research-worker"
+	miniAppID     = "mini-research-worker-app"
+)
+
 // miniRuntime is the complete in-process assembly of the substrate. A real product replaces the
 // fake Dapr service and the local blob store with the distributed transport; every other wiring
 // below is exactly what r42 would use.
@@ -46,8 +51,8 @@ func newMiniRuntime(rootDir, runID, nodeAddr string) (*miniRuntime, error) {
 		return nil, fmt.Errorf("create local blob store: %w", err)
 	}
 
-	const processID = "mini-research-worker"
-	const appID = "mini-research-worker-app"
+	const processID = miniProcessID
+	const appID = miniAppID
 	reg, err := newMiniRegistry(context.Background(), processID, appID)
 	if err != nil {
 		return nil, err
@@ -109,27 +114,14 @@ func newMiniRegistry(ctx context.Context, processID, appID string) (*genregistry
 }
 
 func newMiniNodeActor(
-	reg *genregistry.ProcessRegistryActor,
+	_ *genregistry.ProcessRegistryActor,
 	dispatcher *miniDispatcher,
 	notifier *miniRunNotifier,
-	store *blob.LocalStore,
+	_ *blob.LocalStore,
 	runID string,
 	nodeAddr string,
 ) (*nodeActor, error) {
-	nodeActor := newNodeActor(nodeActorOptions{
-		SlotManager:      reg,
-		WorkerDispatcher: dispatcher,
-		RunNotifier:      notifier,
-		BlobStore:        store,
-		Clock:            func() time.Time { return time.Now().UTC() },
-	})
-	nodeID, err := run.EncodeNodeActorID(runID, nodeAddr)
-	if err != nil {
-		return nil, fmt.Errorf("encode node actor id: %w", err)
-	}
-	nodeActor.SetID(nodeID)
-	nodeActor.SetStateManager(miniStateManager("NodeActor", nodeID, nil))
-	return nodeActor, nil
+	return newLocalNodeActor(dispatcher, notifier, runID, nodeAddr, miniProcessID, miniAppID), nil
 }
 
 func newMiniRunActor(runID string, store *blob.LocalStore, nodeActor *nodeActor) *run.RunActor {
@@ -145,27 +137,6 @@ func newMiniRunActor(runID string, store *blob.LocalStore, nodeActor *nodeActor)
 	runActor.SetID(runID)
 	runActor.SetStateManager(miniStateManager("RunActor", runID, nil))
 	return runActor
-}
-
-func newMiniWorkerDaemon(
-	store *blob.LocalStore,
-	executor *miniExecutor,
-	nodeActor *nodeActor,
-	processID string,
-	appID string,
-) (*workerDaemon, error) {
-	workerDaemon, err := newWorkerDaemon(workerDaemonOptions{
-		ProcessID:    processID,
-		AppID:        appID,
-		DevMode:      true,
-		BlobStore:    store,
-		NodeExecutor: executor,
-		NodeReporter: &miniNodeReporter{actor: nodeActor},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("construct worker daemon: %w", err)
-	}
-	return workerDaemon, nil
 }
 
 // Close stops any in-flight daemon task and waits for it to exit.
