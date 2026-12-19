@@ -32,6 +32,12 @@ func (p *stubWorkspaceProbe) Snapshot(context.Context, WorkspaceProbeRequest) (W
 	return WorkspaceSnapshot{Digest: p.digest, ChangedFiles: append([]string(nil), p.changedFiles...)}, nil
 }
 
+func (p *stubWorkspaceProbe) callCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
+}
+
 func (p *stubWorkspaceProbe) setDigest(digest string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1436,7 +1442,7 @@ func TestGateController_StaleProbeDoesNotResetBudget(t *testing.T) {
 			out, callErr := readTool(ctx, runtime.ToolInvocation{
 				ToolCallID:    callID,
 				ToolName:      "sofa_prev_epoch_read_file",
-				ArgumentsJSON: []byte(`{"path":"a.go"}`),
+				ArgumentsJSON: []byte(`{"file_path":"a.txt"}`),
 			})
 			require.NoError(t, callErr)
 			return out
@@ -1448,7 +1454,7 @@ func TestGateController_StaleProbeDoesNotResetBudget(t *testing.T) {
 			_, callErr := readTool(ctx, runtime.ToolInvocation{
 				ToolCallID:    "host-delayed",
 				ToolName:      "sofa_prev_epoch_read_file",
-				ArgumentsJSON: []byte(`{"path":"a.go"}`),
+				ArgumentsJSON: []byte(`{"file_path":"a.txt"}`),
 			})
 			hostDelayed <- callErr
 		}()
@@ -1628,7 +1634,7 @@ func TestGateController_StaleCompletionAccountingScopedToSnapshot(t *testing.T) 
 			out, callErr := readTool(ctx, runtime.ToolInvocation{
 				ToolCallID:    callID,
 				ToolName:      "sofa_prev_epoch_read_file",
-				ArgumentsJSON: []byte(`{"path":"a.go"}`),
+				ArgumentsJSON: []byte(`{"file_path":"a.txt"}`),
 			})
 			require.NoError(t, callErr)
 			return out
@@ -1640,7 +1646,7 @@ func TestGateController_StaleCompletionAccountingScopedToSnapshot(t *testing.T) 
 			_, callErr := readTool(ctx, runtime.ToolInvocation{
 				ToolCallID:    "host-delayed",
 				ToolName:      "sofa_prev_epoch_read_file",
-				ArgumentsJSON: []byte(`{"path":"a.go"}`),
+				ArgumentsJSON: []byte(`{"file_path":"a.txt"}`),
 			})
 			delayed <- callErr
 		}()
@@ -2071,4 +2077,388 @@ func collectCompactionFactAdvisory(t *testing.T, gates *GateController, gen uint
 	require.NoError(t, err)
 	require.True(t, out.Allow, out.DenyReason)
 	return out.AdditionalContext
+}
+
+func TestGateController_PendingAdvisoryPreservedWithoutPostToolContext(t *testing.T) {
+	ctx := context.Background()
+	gates := NewGateController(GateControllerConfig{
+		WorkspaceProbe:          &stubWorkspaceProbe{digest: "advisory-snap"},
+		ReadOnlyCallCap:         11,
+		SupportsPostToolContext: false,
+		DenyFeedbackMode:        runtime.DenyFeedbackInline,
+	})
+	gates.SeedWorkspaceBaseline(ctx)
+
+	pre, post := runReadToolViaGates(t, gates, "advisory-read-0", "sed -n 1,5p a.go")
+	require.True(t, pre.Allow, pre.DenyReason)
+	assert.NotContains(t, post.AdditionalContext, "[HARNESS BUDGET]")
+	gates.mu.Lock()
+	queued := gates.pendingAdvisoryContext
+	gates.mu.Unlock()
+	require.Contains(t, queued, "[HARNESS BUDGET]",
+		"the first read past the soft threshold must queue a real budget advisory")
+
+	allowed, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID:     "advisory-read-1",
+		ToolName:       "shell",
+		Category:       runtime.ToolCategoryExec,
+		CommandPreview: "sed -n 1,5p b.go",
+	})
+	require.NoError(t, err)
+	require.True(t, allowed.Allow, allowed.DenyReason)
+	assert.NotContains(t, allowed.AdditionalContext, "[HARNESS BUDGET]",
+		"inline allow must not consume the pending advisory without PostToolUse context")
+	gates.mu.Lock()
+	assert.Contains(t, gates.pendingAdvisoryContext, "[HARNESS BUDGET]")
+	gates.mustPauseForHuman = true
+	gates.mu.Unlock()
+
+	denied, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID: "advisory-deny-1",
+		ToolName:   "write_file",
+		Category:   runtime.ToolCategoryWrite,
+	})
+	require.NoError(t, err)
+	require.False(t, denied.Allow)
+	assert.Contains(t, denied.DenyReason, "[HARNESS BUDGET]")
+	gates.mu.Lock()
+	assert.Empty(t, gates.pendingAdvisoryContext)
+	gates.mu.Unlock()
+
+	secondDeny, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID: "advisory-deny-2",
+		ToolName:   "write_file",
+		Category:   runtime.ToolCategoryWrite,
+	})
+	require.NoError(t, err)
+	require.False(t, secondDeny.Allow)
+	assert.NotContains(t, secondDeny.DenyReason, "[HARNESS BUDGET]",
+		"the preserved advisory must be delivered exactly once")
+}
+
+func TestGateController_DualChannelSingleChargeAndEscalationRollback(t *testing.T) {
+	ctx := context.Background()
+
+	tools := []runtime.BuiltinToolSpec{
+		{Name: "Read", Category: runtime.ToolCategoryRead, PathArgKeys: []string{"file_path"}},
+		{Name: "write_probe", Category: runtime.ToolCategoryWrite, PathArgKeys: []string{"path"}},
+	}
+	t.Run("dual channel read charges once", func(t *testing.T) {
+		gates := newSlice238Gate(GateControllerConfig{ReadOnlyCallCap: 10, BuiltinTools: tools})
+		first, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+			ToolCallID:    "dual-read-hook",
+			ToolName:      "Read",
+			Category:      runtime.ToolCategoryRead,
+			ArgumentsJSON: []byte(`{"file_path":"a.txt"}`),
+			Channel:       runtime.ObservationChannelHook,
+		})
+		require.NoError(t, err)
+		require.True(t, first.Allow, first.DenyReason)
+		second, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+			ToolName:      "Read",
+			Category:      runtime.ToolCategoryRead,
+			ArgumentsJSON: []byte(`{"file_path":"a.txt"}`),
+			Channel:       runtime.ObservationChannelPermission,
+		})
+		require.NoError(t, err)
+		require.True(t, second.Allow, second.DenyReason)
+		_, err = gates.PostToolUseContext(ctx, runtime.PostToolUseInput{
+			ToolCallID: "dual-read-hook",
+			ToolName:   "Read",
+			Succeeded:  true,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 9, gates.readBucket.Tokens(), "multi-channel read must charge the bucket once")
+		assert.Equal(t, 1, gates.readBucket.CallsSinceLastMutation())
+		assert.Equal(t, 0, gates.turnGate.activeCount())
+	})
+
+	t.Run("permission escalation rolls back once", func(t *testing.T) {
+		quota, err := NewQuotaTracker(map[string]int{"Read": 3})
+		require.NoError(t, err)
+		gates := newSlice238Gate(GateControllerConfig{SessionRole: "qc", Quota: quota, BuiltinTools: tools})
+		first, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+			ToolCallID:    "dual-1",
+			ToolName:      "Read",
+			Category:      runtime.ToolCategoryRead,
+			ArgumentsJSON: []byte(`{}`),
+			Channel:       runtime.ObservationChannelHook,
+		})
+		require.NoError(t, err)
+		require.True(t, first.Allow, first.DenyReason)
+		remaining, limited := quota.Remaining("Read")
+		require.True(t, limited)
+		require.Equal(t, 2, remaining)
+
+		escalated, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+			ToolCallID:    "dual-1",
+			ToolName:      "Read",
+			Category:      runtime.ToolCategoryWrite,
+			ArgumentsJSON: []byte(`{}`),
+			Channel:       runtime.ObservationChannelPermission,
+		})
+		require.NoError(t, err)
+		assert.False(t, escalated.Allow)
+		assert.Contains(t, escalated.DenyReason, "write tools are denied")
+		remaining, limited = quota.Remaining("Read")
+		require.True(t, limited)
+		assert.Equal(t, 3, remaining, "escalation denial must roll back quota exactly once")
+		assert.Equal(t, 0, gates.turnGate.activeCount())
+	})
+}
+
+func TestGateController_AnonymousPermissionEscalationRollback(t *testing.T) {
+	cases := []struct {
+		name, hookID, permissionID string
+		limit                      int
+	}{
+		{name: "shared native id control", hookID: "native-1", permissionID: "native-1", limit: 3},
+		{name: "both channels anonymous", limit: 3},
+		{name: "hook anonymous permission native", permissionID: "permission-native-1", limit: 3},
+		{name: "hook native permission anonymous", hookID: "hook-native-1", limit: 3},
+		{name: "anonymous last quota ticket", limit: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runAnonymousEscalationCase(t, tc.hookID, tc.permissionID, tc.limit)
+		})
+	}
+}
+
+func runAnonymousEscalationCase(t *testing.T, hookID, permissionID string, limit int) {
+	t.Helper()
+	ctx := context.Background()
+	quota, err := NewQuotaTracker(map[string]int{"file_tool": limit})
+	require.NoError(t, err)
+	gates := newSlice238Gate(GateControllerConfig{
+		SessionRole: "qc",
+		Quota:       quota,
+		BuiltinTools: []runtime.BuiltinToolSpec{
+			{Name: "file_tool", Category: runtime.ToolCategoryRead, PathArgKeys: []string{"path"}},
+		},
+	})
+	args := []byte(`{"path":"a.go"}`)
+	pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID: hookID, ToolName: "file_tool", Category: runtime.ToolCategoryRead,
+		ArgumentsJSON: args, Channel: runtime.ObservationChannelHook,
+	})
+	require.NoError(t, err)
+	require.True(t, pre.Allow, pre.DenyReason)
+	remaining, limited := quota.Remaining("file_tool")
+	require.True(t, limited)
+	require.Equal(t, limit-1, remaining)
+
+	denied, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID: permissionID, ToolName: "file_tool", Category: runtime.ToolCategoryWrite,
+		ArgumentsJSON: args, Channel: runtime.ObservationChannelPermission,
+	})
+	require.NoError(t, err)
+	assert.False(t, denied.Allow)
+	assert.Contains(t, denied.DenyReason, "write tools are denied")
+	remaining, limited = quota.Remaining("file_tool")
+	require.True(t, limited)
+	assert.Equal(t, limit, remaining, "denied permission escalation must restore the original ticket")
+	assert.Zero(t, gates.turnGate.activeCount())
+	assertAnonymousTerminalAccepted(t, ctx, gates)
+}
+
+func TestGateController_AnonymousPermissionEscalationAmbiguityFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	quota, err := NewQuotaTracker(map[string]int{"file_tool": 3})
+	require.NoError(t, err)
+	gates := newSlice238Gate(GateControllerConfig{
+		SessionRole: "qc",
+		Quota:       quota,
+		BuiltinTools: []runtime.BuiltinToolSpec{
+			{Name: "file_tool", Category: runtime.ToolCategoryRead, PathArgKeys: []string{"path"}},
+		},
+	})
+	args := []byte(`{"path":"a.go"}`)
+	for i := 0; i < 2; i++ {
+		out, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+			ToolName: "file_tool", Category: runtime.ToolCategoryRead,
+			ArgumentsJSON: args, Channel: runtime.ObservationChannelHook,
+		})
+		require.NoError(t, err)
+		require.True(t, out.Allow, out.DenyReason)
+	}
+	require.Equal(t, 2, gates.turnGate.activeCount())
+
+	denied, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolName: "file_tool", Category: runtime.ToolCategoryWrite,
+		ArgumentsJSON: args, Channel: runtime.ObservationChannelPermission,
+	})
+	require.NoError(t, err)
+	assert.False(t, denied.Allow)
+	remaining, limited := quota.Remaining("file_tool")
+	require.True(t, limited)
+	assert.Equal(t, 1, remaining, "ambiguous escalation must only roll back its own ticket")
+	assert.Equal(t, 2, gates.turnGate.activeCount(), "ambiguous escalation must not steal either admission")
+}
+
+func assertAnonymousTerminalAccepted(t *testing.T, ctx context.Context, gates *GateController) {
+	t.Helper()
+	ran := false
+	finish := gates.WrapHostTool(
+		ToolSofaCompleteWork,
+		HostToolCompleteWork,
+		"",
+		func(context.Context, runtime.ToolInvocation) (runtime.ToolOutput, error) {
+			ran = true
+			return runtime.ToolOutput{ResultType: runtime.HostToolResultSuccess, TextResultForLLM: "finished"}, nil
+		},
+	)
+	out, err := finish(ctx, runtime.ToolInvocation{ToolName: ToolSofaCompleteWork, ArgumentsJSON: []byte(`{}`)})
+	require.NoError(t, err)
+	assert.True(t, ran, "terminal host handler must run once admission drained: %s", out.TextResultForLLM)
+}
+
+func TestGateController_AnonymousStreamCompletionSettlement(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name, phase, nativeID string
+		streamFirst           bool
+	}{
+		{name: "work stream before post", phase: "work", streamFirst: true},
+		{name: "qc stream before post", phase: "qc", streamFirst: true},
+		{name: "arbitrator stream before post", phase: "arbitrator", streamFirst: true},
+		{name: "qc post before stream control", phase: "qc"},
+		{name: "qc native id stream fallback control", phase: "qc", nativeID: "native-1", streamFirst: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runAnonymousCompletionCase(t, ctx, tc.phase, tc.nativeID, tc.streamFirst)
+		})
+	}
+	t.Run("duplicate stream completion settles once", func(t *testing.T) {
+		runDuplicateAnonymousCompletionCase(t, ctx)
+	})
+}
+
+func openWiredPhaseForCompletion(t *testing.T, ctx context.Context, phase string) wiredPhase {
+	t.Helper()
+	var wired wiredPhase
+	switch phase {
+	case "work":
+		wired = openWiredWorkPhase(t, ctx, "")
+	case "qc":
+		wired = openWiredQCPhase(t, ctx, "")
+	case "arbitrator":
+		wired = openWiredArbitratorPhase(t, ctx, "")
+	default:
+		t.Fatalf("unknown phase %q", phase)
+	}
+	t.Cleanup(wired.gates.turnGate.clearSlots)
+	return wired
+}
+
+func runAnonymousCompletionCase(t *testing.T, ctx context.Context, phase, nativeID string, streamFirst bool) {
+	t.Helper()
+	wired := openWiredPhaseForCompletion(t, ctx, phase)
+	gates := wired.gates
+	probe := &stubWorkspaceProbe{digest: "unchanged-workspace"}
+	gates.workspaceProbe = probe
+	args := []byte(`{"file_path":"a.go"}`)
+	pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID: nativeID, ToolName: "Read", Category: runtime.ToolCategoryRead,
+		ArgumentsJSON: args, Channel: runtime.ObservationChannelHook,
+	})
+	require.NoError(t, err)
+	require.True(t, pre.Allow, pre.DenyReason)
+	wired.opened.emit(runtime.Event{
+		Kind: runtime.EventToolExecutionStart, ToolCallID: nativeID, ToolName: "Read", ArgumentsJSON: args,
+	})
+	complete := func() {
+		if nativeID != "" {
+			_, postErr := gates.PostToolUseContext(ctx, runtime.PostToolUseInput{
+				HookCallID: "event-" + nativeID, ToolCallID: nativeID, ToolName: "Read", Succeeded: true,
+			})
+			require.NoError(t, postErr)
+		}
+		wired.opened.emit(runtime.Event{
+			Kind: runtime.EventToolExecutionComplete, ToolCallID: nativeID, ToolName: "Read", ArgumentsJSON: args,
+		})
+	}
+	if streamFirst {
+		complete()
+	}
+	_, err = gates.PostToolUseContext(ctx, runtime.PostToolUseInput{
+		HookCallID: "post-hook", ToolCallID: nativeID, ToolName: "Read",
+		ArgumentsJSON: args, Channel: runtime.ObservationChannelHook, Succeeded: true,
+	})
+	require.NoError(t, err)
+	if !streamFirst {
+		complete()
+	}
+	assert.Zero(t, gates.ActiveToolCalls())
+	assert.Equal(t, 1, probe.callCount(), "stream completion + definitive PostToolUse must sample workspace once")
+	assertAnonymousTerminalAccepted(t, ctx, gates)
+}
+
+func runDuplicateAnonymousCompletionCase(t *testing.T, ctx context.Context) {
+	t.Helper()
+	wired := openWiredPhaseForCompletion(t, ctx, "qc")
+	gates := wired.gates
+	probe := &stubWorkspaceProbe{digest: "unchanged-workspace"}
+	gates.workspaceProbe = probe
+	args := []byte(`{"file_path":"a.go"}`)
+	pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolName: "Read", Category: runtime.ToolCategoryRead,
+		ArgumentsJSON: args, Channel: runtime.ObservationChannelHook,
+	})
+	require.NoError(t, err)
+	require.True(t, pre.Allow, pre.DenyReason)
+	wired.opened.emit(runtime.Event{Kind: runtime.EventToolExecutionStart, ToolName: "Read", ArgumentsJSON: args})
+	for i := 0; i < 2; i++ {
+		wired.opened.emit(runtime.Event{Kind: runtime.EventToolExecutionComplete, ToolName: "Read", ArgumentsJSON: args})
+	}
+	for i := 0; i < 2; i++ {
+		_, err = gates.PostToolUseContext(ctx, runtime.PostToolUseInput{
+			HookCallID: "post-hook", ToolName: "Read",
+			ArgumentsJSON: args, Channel: runtime.ObservationChannelHook, Succeeded: true,
+		})
+		require.NoError(t, err)
+	}
+	wired.opened.emit(runtime.Event{Kind: runtime.EventToolExecutionComplete, ToolName: "Read", ArgumentsJSON: args})
+	assert.Zero(t, gates.ActiveToolCalls())
+	assert.Equal(t, 1, probe.callCount(), "duplicate completion channels must settle and sample once")
+	assertAnonymousTerminalAccepted(t, ctx, gates)
+}
+
+func TestGateController_AllowedEscalationMergesAdmission(t *testing.T) {
+	ctx := context.Background()
+	gate := newSlice238Gate(GateControllerConfig{
+		ReadOnlyCallCap: 10,
+		BuiltinTools: []runtime.BuiltinToolSpec{
+			{Name: "file_tool", Category: runtime.ToolCategoryRead, PathArgKeys: []string{"path"}},
+		},
+	})
+	args := []byte(`{"path":"a.go"}`)
+	pre, err := gate.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolName: "file_tool", Category: runtime.ToolCategoryRead,
+		ArgumentsJSON: args, Channel: runtime.ObservationChannelHook,
+	})
+	require.NoError(t, err)
+	require.True(t, pre.Allow, pre.DenyReason)
+	require.Equal(t, 1, gate.turnGate.activeCount())
+
+	escalated, err := gate.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolName: "file_tool", Category: runtime.ToolCategoryWrite,
+		ArgumentsJSON: args, Channel: runtime.ObservationChannelPermission,
+	})
+	require.NoError(t, err)
+	require.True(t, escalated.Allow, escalated.DenyReason)
+	assert.Equal(t, 1, gate.turnGate.activeCount(), "allowed escalation must merge into the admitted slot")
+	assert.Equal(t, 10, gate.readBucket.Tokens())
+	assert.Zero(t, gate.readBucket.CallsSinceLastMutation())
+
+	_, err = gate.PostToolUseContext(ctx, runtime.PostToolUseInput{
+		HookCallID: "post-hook", ToolName: "file_tool",
+		ArgumentsJSON: args, Channel: runtime.ObservationChannelHook, Succeeded: true,
+	})
+	require.NoError(t, err)
+	assert.Zero(t, gate.ActiveToolCalls(), "definitive PostToolUse must settle the merged admission")
+	assert.Equal(t, 9, gate.readBucket.Tokens(), "merged escalation must charge the read bucket once")
+	assert.Equal(t, 1, gate.readBucket.CallsSinceLastMutation())
+	assertAnonymousTerminalAccepted(t, ctx, gate)
 }

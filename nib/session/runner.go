@@ -11,6 +11,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
 	"github.com/lonegunmanb/sofa/nib/provider"
+	turngatedomain "github.com/lonegunmanb/sofa/nib/session/gen/turngate/domain"
 	nibspec "github.com/lonegunmanb/sofa/nib/spec"
 	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
 )
@@ -423,13 +424,12 @@ func openWorkPhaseSession(
 	holder *sessionHolder,
 ) (*openedPhaseSession, error) {
 	initialDiarySummary := effectiveWorkDiarySummary(setup.gates, cfg.SessionRole, cfg.DiarySummary)
-	if caps, capsErr := cfg.Opener.Capabilities(ctx); capsErr == nil {
-		setup.gates.SetCapabilities(caps)
-	}
 	sess, effectiveCfg, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, setup.sessionCfg, initialDiarySummary)
 	if err != nil {
 		return nil, err
 	}
+	namespace := effectiveHostToolNamespace(effectiveCfg.HostToolNamespace, setup.sessionCfg.HostToolNamespace)
+	bindOpenedSessionGates(ctx, cfg.Opener, setup.gates, sess, namespace)
 	diaryInSystemPrompt := initialDiarySummary != "" && strings.Contains(effectiveCfg.SystemPrompt, initialDiarySummary)
 	holder.set(sess)
 	emit := newWorkSessionEmitter(cfg, setup, holder, setup.gates.SessionGeneration())
@@ -448,14 +448,19 @@ func openWorkPhaseSession(
 	recoverSession := func(rctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error) {
 		fresh, recovered, recoverErr := recovery.recover(rctx, current, cause, completedTurns, closeCurrent)
 		if recovered {
+			bindOpenedSessionGates(rctx, cfg.Opener, setup.gates, fresh, namespace)
 			holder.set(fresh)
 		}
 		return fresh, recovered, recoverErr
 	}
+	setActive := func(next runtime.Session) {
+		bindOpenedSessionGates(ctx, cfg.Opener, setup.gates, next, namespace)
+		holder.set(next)
+	}
 	reopenSession := newSessionReopenerWithSummary(
 		setup.retryExec, cfg.Opener, setup.sessionCfg,
 		func() string { return effectiveWorkDiarySummary(setup.gates, cfg.SessionRole, cfg.DiarySummary) },
-		cfg.OnSessionOpened, holder.set,
+		cfg.OnSessionOpened, setActive,
 	)
 	maxProto, maxTurns := resolvePhaseTurnLimits(cfg.MaxProtocolAttempts, cfg.MaxTurns)
 	terminalTool := ToolSofaCompleteWork
@@ -527,10 +532,12 @@ func openFreshHandoffSession(
 	freshCfg := setup.sessionCfg
 	freshCfg.SessionID = ""
 	freshCfg.ResumeSessionID = ""
-	fresh, _, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, freshCfg, "")
+	fresh, effectiveCfg, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, freshCfg, "")
 	if err != nil {
 		return nil, fmt.Errorf("open fresh session after context handoff: %w", err)
 	}
+	namespace := effectiveHostToolNamespace(effectiveCfg.HostToolNamespace, setup.sessionCfg.HostToolNamespace)
+	bindOpenedSessionGates(ctx, cfg.Opener, setup.gates, fresh, namespace)
 	return fresh, nil
 }
 
@@ -727,6 +734,7 @@ func prepareQCPhase(cfg QCSessionConfig, holder *sessionHolder) (*qcPhaseSetup, 
 		SessionRole:            gateRole,
 		WorkspaceProbe:         cfg.WorkspaceProbe,
 		PermissionMode:         readOnlyPermissionMode,
+		ReadOnlyExecMode:       turngatedomain.ReadOnlyExecAllow,
 	})
 	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
 	if err != nil {
@@ -752,17 +760,18 @@ func openQCPhaseSession(
 	setup *qcPhaseSetup,
 	holder *sessionHolder,
 ) (*openedPhaseSession, error) {
-	sess, _, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, setup.sessionCfg, "")
+	sess, effectiveCfg, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, setup.sessionCfg, "")
 	if err != nil {
 		return nil, err
 	}
+	namespace := effectiveHostToolNamespace(effectiveCfg.HostToolNamespace, setup.sessionCfg.HostToolNamespace)
+	bindOpenedSessionGates(ctx, cfg.Opener, setup.gates, sess, namespace)
 	holder.set(sess)
 	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, sess.ID())
-	emit := func(ev runtime.Event) {
-		if stamped := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, holder.sessionID(), cfg.Model); stamped != nil {
-			stamped(ev)
-		}
-	}
+	emit := newPhaseSessionEmitter(
+		cfg.OnEvent, setup.gates, setup.gates.SessionGeneration(),
+		cfg.SessionRole, cfg.Round, holder, cfg.Model,
+	)
 	setup.relay.set(emit)
 	closeCurrent := func(current runtime.Session) {
 		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
@@ -775,11 +784,16 @@ func openQCPhaseSession(
 	recoverSession := func(rctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error) {
 		fresh, recovered, recoverErr := recovery.recover(rctx, current, cause, completedTurns, closeCurrent)
 		if recovered {
+			bindOpenedSessionGates(rctx, cfg.Opener, setup.gates, fresh, namespace)
 			holder.set(fresh)
 		}
 		return fresh, recovered, recoverErr
 	}
-	reopenSession := newSessionReopener(setup.retryExec, cfg.Opener, setup.sessionCfg, "", cfg.OnSessionOpened, holder.set)
+	setActive := func(next runtime.Session) {
+		bindOpenedSessionGates(ctx, cfg.Opener, setup.gates, next, namespace)
+		holder.set(next)
+	}
+	reopenSession := newSessionReopener(setup.retryExec, cfg.Opener, setup.sessionCfg, "", cfg.OnSessionOpened, setActive)
 	maxProto, maxTurns := resolvePhaseTurnLimits(cfg.MaxProtocolAttempts, cfg.MaxTurns)
 	return &openedPhaseSession{
 		session: sess, emit: emit, closeCurrent: closeCurrent, recover: recoverSession,
@@ -920,6 +934,7 @@ func prepareArbitratorPhase(cfg ArbitratorSessionConfig, holder *sessionHolder) 
 		SessionRole:            gateRole,
 		WorkspaceProbe:         cfg.WorkspaceProbe,
 		PermissionMode:         readOnlyPermissionMode,
+		ReadOnlyExecMode:       turngatedomain.ReadOnlyExecAllow,
 	})
 	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
 	if err != nil {
@@ -944,16 +959,17 @@ func openArbitratorPhaseSession(
 	setup *arbitratorPhaseSetup,
 	holder *sessionHolder,
 ) (*openedPhaseSession, error) {
-	sess, _, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, setup.sessionCfg, "")
+	sess, effectiveCfg, err := setup.retryExec.OpenWithRetry(ctx, cfg.Opener, setup.sessionCfg, "")
 	if err != nil {
 		return nil, err
 	}
+	namespace := effectiveHostToolNamespace(effectiveCfg.HostToolNamespace, setup.sessionCfg.HostToolNamespace)
+	bindOpenedSessionGates(ctx, cfg.Opener, setup.gates, sess, namespace)
 	holder.set(sess)
-	emit := func(ev runtime.Event) {
-		if stamped := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, holder.sessionID(), cfg.Model); stamped != nil {
-			stamped(ev)
-		}
-	}
+	emit := newPhaseSessionEmitter(
+		cfg.OnEvent, setup.gates, setup.gates.SessionGeneration(),
+		cfg.SessionRole, cfg.Round, holder, cfg.Model,
+	)
 	setup.relay.set(emit)
 	closeCurrent := func(current runtime.Session) {
 		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
@@ -966,11 +982,16 @@ func openArbitratorPhaseSession(
 	recoverSession := func(rctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error) {
 		fresh, recovered, recoverErr := recovery.recover(rctx, current, cause, completedTurns, closeCurrent)
 		if recovered {
+			bindOpenedSessionGates(rctx, cfg.Opener, setup.gates, fresh, namespace)
 			holder.set(fresh)
 		}
 		return fresh, recovered, recoverErr
 	}
-	reopenSession := newSessionReopener(setup.retryExec, cfg.Opener, setup.sessionCfg, "", nil, holder.set)
+	setActive := func(next runtime.Session) {
+		bindOpenedSessionGates(ctx, cfg.Opener, setup.gates, next, namespace)
+		holder.set(next)
+	}
+	reopenSession := newSessionReopener(setup.retryExec, cfg.Opener, setup.sessionCfg, "", nil, setActive)
 	maxProto, maxTurns := resolvePhaseTurnLimits(cfg.MaxProtocolAttempts, cfg.MaxTurns)
 	return &openedPhaseSession{
 		session: sess, emit: emit, closeCurrent: closeCurrent, recover: recoverSession,
@@ -1122,17 +1143,19 @@ type negotiationPhaseSetup struct {
 	retryExec  *RetryExecutor
 	sessionCfg runtime.SessionConfig
 	state      *NegotiationTurnState
+	relay      *eventRelay
 }
 
 func prepareWorkNegotiation(cfg WorkNegotiationConfig) (*negotiationPhaseSetup, error) {
-	gates := NewGateController(GateControllerConfig{Hooks: cfg.Hooks, NegotiationOnly: true})
+	relay := &eventRelay{}
+	gates := NewGateController(GateControllerConfig{Hooks: cfg.Hooks, NegotiationOnly: true, OnEvent: relay.forward})
 	specs, handlers, state := WorkNegotiationProtocolTools(gates, cfg.Ledger, cfg.PendingIssueIDs, cfg.NegotiationRound)
 	sessionCfg := assembleNegotiationSessionConfig(cfg.BaseSession, gates, specs, handlers)
 	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
 	if err != nil {
 		return nil, err
 	}
-	return &negotiationPhaseSetup{gates: gates, retryExec: retryExec, sessionCfg: sessionCfg, state: state}, nil
+	return &negotiationPhaseSetup{gates: gates, retryExec: retryExec, sessionCfg: sessionCfg, state: state, relay: relay}, nil
 }
 
 func prepareQCNegotiation(cfg QCNegotiationConfig) (*negotiationPhaseSetup, error) {
@@ -1140,8 +1163,10 @@ func prepareQCNegotiation(cfg QCNegotiationConfig) (*negotiationPhaseSetup, erro
 	if !isReadOnlyCheckpointRole(gateRole) && !strings.EqualFold(strings.TrimSpace(gateRole), "qc-negotiation") {
 		gateRole = "qc-negotiation"
 	}
+	relay := &eventRelay{}
 	gates := NewGateController(GateControllerConfig{
 		Hooks:          cfg.Hooks,
+		OnEvent:        relay.forward,
 		SessionRole:    gateRole,
 		PermissionMode: readOnlyPermissionMode,
 	})
@@ -1151,7 +1176,7 @@ func prepareQCNegotiation(cfg QCNegotiationConfig) (*negotiationPhaseSetup, erro
 	if err != nil {
 		return nil, err
 	}
-	return &negotiationPhaseSetup{gates: gates, retryExec: retryExec, sessionCfg: sessionCfg, state: state}, nil
+	return &negotiationPhaseSetup{gates: gates, retryExec: retryExec, sessionCfg: sessionCfg, state: state, relay: relay}, nil
 }
 
 func openNegotiationSession(
@@ -1166,20 +1191,28 @@ func openNegotiationSession(
 	closeTimeout time.Duration,
 	maxProtocolAttempts, maxTurns int,
 ) (*openedPhaseSession, error) {
-	sess, _, err := setup.retryExec.OpenWithRetry(ctx, opener, setup.sessionCfg, "")
+	sess, effectiveCfg, err := setup.retryExec.OpenWithRetry(ctx, opener, setup.sessionCfg, "")
 	if err != nil {
 		return nil, err
 	}
+	namespace := effectiveHostToolNamespace(effectiveCfg.HostToolNamespace, setup.sessionCfg.HostToolNamespace)
+	bindOpenedSessionGates(ctx, opener, setup.gates, sess, namespace)
 	holder.set(sess)
-	emit := func(ev runtime.Event) {
-		if stamped := stampSessionEvent(onEvent, role, round, holder.sessionID(), model); stamped != nil {
-			stamped(ev)
-		}
+	emit := newPhaseSessionEmitter(
+		onEvent, setup.gates, setup.gates.SessionGeneration(),
+		role, round, holder, model,
+	)
+	if setup.relay != nil {
+		setup.relay.set(emit)
 	}
 	closeCurrent := func(current runtime.Session) {
 		closeSessionBounded(current, closeTimeout, emit, role, round, model)
 	}
-	reopenSession := newSessionReopener(setup.retryExec, opener, setup.sessionCfg, "", nil, holder.set)
+	setActive := func(next runtime.Session) {
+		bindOpenedSessionGates(ctx, opener, setup.gates, next, namespace)
+		holder.set(next)
+	}
+	reopenSession := newSessionReopener(setup.retryExec, opener, setup.sessionCfg, "", nil, setActive)
 	maxProto, maxTurns := resolvePhaseTurnLimits(maxProtocolAttempts, maxTurns)
 	return &openedPhaseSession{
 		session: sess, emit: emit, closeCurrent: closeCurrent, reopen: reopenSession,
@@ -1636,6 +1669,59 @@ func negotiationResultFromState(sessionID string, outcome PhaseOutcome, state *N
 		UpheldIDs:     state.UpheldIDs(),
 		WithdrawnIDs:  state.WithdrawnIDs(),
 		DowngradedIDs: state.DowngradedIDs(),
+	}
+}
+
+// effectiveHostToolNamespace prefers the opener-effective namespace and falls back
+// to the configured base session namespace.
+func effectiveHostToolNamespace(
+	effective, fallback runtime.HostToolNamespace,
+) runtime.HostToolNamespace {
+	if strings.TrimSpace(string(effective)) != "" {
+		return effective
+	}
+	return fallback
+}
+
+// bindOpenedSessionGates injects the opened session's capabilities, builtin tool
+// manifest, dynamic host-tool namespace, and Flush hook into the gate controller.
+func bindOpenedSessionGates(
+	ctx context.Context,
+	opener runtime.Opener,
+	gates *GateController,
+	sess runtime.Session,
+	namespace runtime.HostToolNamespace,
+) {
+	if gates == nil || sess == nil {
+		return
+	}
+	if opener != nil {
+		if caps, err := opener.Capabilities(ctx); err == nil {
+			gates.BindSession(sess, caps, namespace)
+			return
+		}
+	}
+	gates.BindSessionTransport(sess, namespace)
+}
+
+// newPhaseSessionEmitter forwards real-time session events into the TurnGate
+// controller and stamps them for external observers.
+func newPhaseSessionEmitter(
+	onEvent func(runtime.Event),
+	gates *GateController,
+	gen uint64,
+	role string,
+	round int,
+	holder *sessionHolder,
+	model string,
+) func(runtime.Event) {
+	return func(ev runtime.Event) {
+		if gates != nil {
+			gates.ObserveSessionEvent(gen, ev)
+		}
+		if stamped := stampSessionEvent(onEvent, role, round, holder.sessionID(), model); stamped != nil {
+			stamped(ev)
+		}
 	}
 }
 

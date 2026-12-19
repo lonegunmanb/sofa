@@ -112,24 +112,25 @@ func (p *pendingHostExecution) complete(out runtime.ToolOutput, err error) {
 }
 
 type turnGateAdapter struct {
-	mu               sync.Mutex
-	flushMu          sync.Mutex
-	actor            *turngate.TurnGateActor
-	manifest         domain.ToolManifest
-	hostSpecs        map[string]runtime.HostToolSpec
-	readOnly         bool
-	readOnlyExecMode domain.ReadOnlyExecMode
-	protocolVersion  uint32
-	flushHook        runtime.FlushFunc
-	flushContext     context.Context
-	lastFlushAck     bool
-	fx               *turnGateEffects
-	slots            map[string]*adapterSlot
-	hostPending      map[string]*pendingHostExecution
-	modelStepSeq     int64
-	seq              uint64
-	admissionSeq     uint64
-	workDir          string
+	mu                sync.Mutex
+	flushMu           sync.Mutex
+	actor             *turngate.TurnGateActor
+	manifest          domain.ToolManifest
+	hostSpecs         map[string]runtime.HostToolSpec
+	readOnly          bool
+	readOnlyExecMode  domain.ReadOnlyExecMode
+	protocolVersion   uint32
+	hostToolNamespace string
+	flushHook         runtime.FlushFunc
+	flushContext      context.Context
+	lastFlushAck      bool
+	fx                *turnGateEffects
+	slots             map[string]*adapterSlot
+	hostPending       map[string]*pendingHostExecution
+	modelStepSeq      int64
+	seq               uint64
+	admissionSeq      uint64
+	workDir           string
 }
 
 const defaultAdapterWorkDir = "/workspace"
@@ -414,6 +415,23 @@ func (a *turnGateAdapter) barrierPolicy(toolName string, defaultDrain bool) doma
 	return domain.HostToolBarrierPolicyFor(a.manifest, toolName)
 }
 
+// normalizeHostToolNameLocked strips the dynamic host-tool bridge namespace
+// prefix (mcp__<namespace>__ or mcp_<namespace>_) so model-visible host tool
+// names correlate with the unprefixed manifest entries. Callers must hold a.mu.
+func (a *turnGateAdapter) normalizeHostToolNameLocked(toolName string) string {
+	trimmed := strings.TrimSpace(toolName)
+	namespace := strings.TrimSpace(a.hostToolNamespace)
+	if trimmed == "" || namespace == "" {
+		return trimmed
+	}
+	for _, prefix := range []string{"mcp__" + namespace + "__", "mcp_" + namespace + "_"} {
+		if strings.HasPrefix(trimmed, prefix) {
+			return strings.TrimPrefix(trimmed, prefix)
+		}
+	}
+	return trimmed
+}
+
 func (a *turnGateAdapter) evaluateReadOnly(
 	input runtime.PreToolUseInput,
 	escalation domain.Category,
@@ -426,9 +444,10 @@ func (a *turnGateAdapter) evaluateReadOnly(
 	a.mu.Lock()
 	manifest := cloneManifest(a.manifest)
 	mode := a.readOnlyExecMode
+	toolName := a.normalizeHostToolNameLocked(input.ToolName)
 	a.mu.Unlock()
 	return domain.EvaluateReadOnlyPolicy(manifest, domain.ReadOnlyRequest{
-		ToolName:                input.ToolName,
+		ToolName:                toolName,
 		Category:                runtimeToDomainCategory(input.Category),
 		EscalationCategory:      escalation,
 		ReadOnlyExecMode:        mode,
@@ -548,19 +567,122 @@ func (a *turnGateAdapter) preCorrelationSlotsLocked(obs domain.ToolObservation) 
 	return out
 }
 
-func (a *turnGateAdapter) preToolCorrelatesExisting(input runtime.PreToolUseInput) bool {
+func (s *adapterSlot) hasDifferentObservedChannel(channel domain.ObservationChannel) bool {
+	if s == nil || channel == domain.ObservationChannelUnknown {
+		return false
+	}
+	for observed := range s.observedChannels {
+		if observed != domain.ObservationChannelUnknown && observed != channel {
+			return true
+		}
+	}
+	return false
+}
+
+func requestedPreToolCategory(manifest domain.ToolManifest, obs domain.ToolObservation) domain.Category {
+	spec := domain.LookupTool(manifest, obs.ToolName)
+	return domain.MergeCategory(spec.Category, obs.Category)
+}
+
+// slotMatchesSubjectIgnoringCategory matches the family and primary subject
+// portions of a subject key so a category escalation (HOOK READ -> PERMISSION
+// WRITE) can still find its original reservation across channels.
+func slotMatchesSubjectIgnoringCategory(slot *adapterSlot, family, subject string) bool {
+	if slot == nil || subject == "" {
+		return false
+	}
+	for _, key := range slot.subjectKeys {
+		parts := strings.SplitN(key, "|", 3)
+		if len(parts) == 3 && parts[1] == family && parts[2] == subject {
+			return true
+		}
+	}
+	return false
+}
+
+// escalationExistingSlotLocked finds a unique cross-channel admitted slot for
+// the same physical tool and subject when an observation escalates its
+// category and native call IDs are missing or channel-specific. Ambiguous
+// matches fail closed.
+func (a *turnGateAdapter) escalationExistingSlotLocked(obs domain.ToolObservation) *adapterSlot {
+	if a == nil ||
+		(obs.Kind != domain.ObservationKindPreTool && obs.Kind != domain.ObservationKindPermission) ||
+		obs.Channel == domain.ObservationChannelUnknown {
+		return nil
+	}
+	requestedCategory := requestedPreToolCategory(a.manifest, obs)
+	family := domain.CanonicalToolFamily(obs.ToolName)
+	fingerprint := domain.ExtractObservationSubject(a.manifest, obs, a.workDir)
+	if strings.TrimSpace(fingerprint.PrimarySubject) == "" {
+		return nil
+	}
+	rawID := strings.TrimSpace(obs.ToolCallID)
+	var match *adapterSlot
+	count := 0
+	for _, key := range sortedSlotKeys(a.slots) {
+		slot := a.slots[key]
+		if slot.completed || !slot.hasDifferentObservedChannel(obs.Channel) {
+			continue
+		}
+		if slot.observedChannel(obs.Channel) && !slot.hasBoundID(rawID) {
+			continue
+		}
+		if domain.CanonicalToolFamily(slot.toolName) != family {
+			continue
+		}
+		if domain.MergeCategory(slot.category, slot.observedCategory) == requestedCategory {
+			continue
+		}
+		if slotConflictsWithObservation(slot, obs) {
+			continue
+		}
+		if !slotMatchesSubjectIgnoringCategory(slot, family, fingerprint.PrimarySubject) {
+			continue
+		}
+		count++
+		match = slot
+	}
+	if count != 1 {
+		return nil
+	}
+	return match
+}
+
+// completedSubjectSlotLocked resolves a definitive PostToolUse to a retained
+// slot that an anonymous stream-completion event already marked completed.
+// Only a unique same-subject match is accepted so ambiguity stays fail-closed.
+func (a *turnGateAdapter) completedSubjectSlotLocked(obs domain.ToolObservation) *adapterSlot {
 	if a == nil {
-		return false
+		return nil
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	obs := a.preToolObservationLocked(input, false)
-	_, res := domain.CorrelateObservation(a.domainConfigLocked(), a.preCorrelationSlotsLocked(obs), obs)
-	if !res.Matched {
-		return false
+	fingerprint := domain.ExtractObservationSubject(a.manifest, obs, a.workDir)
+	key := fingerprint.PrimarySubjectKey
+	if key == "" {
+		return nil
 	}
-	_, ok := a.slots[res.SlotID]
-	return ok
+	spec := domain.LookupTool(a.manifest, obs.ToolName)
+	category := domain.MergeCategory(spec.Category, obs.Category)
+	family := domain.CanonicalToolFamily(obs.ToolName)
+	var match *adapterSlot
+	count := 0
+	for _, slot := range a.slots {
+		if !slot.completed || slotConflictsWithObservation(slot, obs) {
+			continue
+		}
+		if obs.Channel != domain.ObservationChannelUnknown &&
+			len(slot.observedChannels) > 0 && !slot.observedChannel(obs.Channel) {
+			continue
+		}
+		if !slotMatchesSubject(slot, category, family, key) {
+			continue
+		}
+		count++
+		match = slot
+	}
+	if count != 1 {
+		return nil
+	}
+	return match
 }
 
 func slotMatchesSubject(slot *adapterSlot, category domain.Category, family, key string) bool {
@@ -646,14 +768,15 @@ func (a *turnGateAdapter) preToolObservationLocked(
 	if channel == domain.ObservationChannelPermission {
 		kind = domain.ObservationKindPermission
 	}
+	normalizedTool := a.normalizeHostToolNameLocked(input.ToolName)
 	return domain.ToolObservation{
 		Kind:                kind,
 		Channel:             channel,
 		ToolCallID:          strings.TrimSpace(input.ToolCallID),
-		ToolName:            input.ToolName,
+		ToolName:            normalizedTool,
 		Category:            runtimeToDomainCategory(input.Category),
-		ArgumentsJSON:       observationArguments(input.ToolName, input.ArgumentsJSON, input.CommandPreview),
-		PathArgKeys:         a.toolPathArgKeysLocked(input.ToolName),
+		ArgumentsJSON:       observationArguments(normalizedTool, input.ArgumentsJSON, input.CommandPreview),
+		PathArgKeys:         a.toolPathArgKeysLocked(normalizedTool),
 		SubagentID:          input.SubagentID,
 		ApprovedStep:        a.modelStepSeq,
 		ModelStepSeq:        a.modelStepSeq,
@@ -685,17 +808,31 @@ func (a *turnGateAdapter) addPreToolSlot(
 			return existing
 		}
 	}
+	if existing := a.escalationExistingSlotLocked(obs); existing != nil {
+		// Keep the admitted slot's original category so the later PostToolUse
+		// (whose observation uses the registered tool category) still settles it.
+		existing.markChannel(obs.Channel)
+		existing.quotaReserved = existing.quotaReserved || quotaReserved
+		existing.exemptScratchpad = existing.exemptScratchpad || exemptScratchpad
+		if existing.meta.canonicalReadKey == "" {
+			existing.meta = meta
+		}
+		actorKey := existing.actorKey
+		a.mu.Unlock()
+		a.observePreActor(ctx, actorKey)
+		return existing
+	}
 	dom := res.Slot
 	a.admissionSeq++
 	slot := &adapterSlot{
 		actorKey:         a.nextActorKey("slot"),
-		toolName:         input.ToolName,
+		toolName:         obs.ToolName,
 		category:         dom.EffectiveCategory,
 		observedCategory: dom.EffectiveCategory,
 		canonicalFamily:  dom.CanonicalToolFamily,
 		subjectKeys:      append([]string(nil), dom.SubjectKeys...),
 		boundIDs:         append([]string(nil), dom.BoundIDs...),
-		expectsStream:    dom.ExpectsStreamStart || a.toolExpectsStreamLocked(input.ToolName),
+		expectsStream:    dom.ExpectsStreamStart || a.toolExpectsStreamLocked(obs.ToolName),
 		approvedStep:     a.modelStepSeq,
 		quotaReserved:    quotaReserved,
 		exemptScratchpad: exemptScratchpad,
@@ -710,7 +847,7 @@ func (a *turnGateAdapter) addPreToolSlot(
 		slot.observedCategory = slot.category
 	}
 	if slot.canonicalFamily == "" {
-		slot.canonicalFamily = domain.CanonicalToolFamily(input.ToolName)
+		slot.canonicalFamily = domain.CanonicalToolFamily(obs.ToolName)
 	}
 	a.slots[slot.actorKey] = slot
 	actorKey := slot.actorKey
@@ -843,13 +980,14 @@ func (a *turnGateAdapter) uniqueNamedFamilySlotLocked(toolName string) *adapterS
 }
 
 func (a *turnGateAdapter) postToolObservationLocked(input runtime.PostToolUseInput) domain.ToolObservation {
+	normalizedTool := a.normalizeHostToolNameLocked(input.ToolName)
 	return domain.ToolObservation{
 		Kind:          domain.ObservationKindStreamComplete,
 		Channel:       runtimeToDomainChannel(input.Channel),
 		ToolCallID:    strings.TrimSpace(input.ToolCallID),
-		ToolName:      input.ToolName,
-		ArgumentsJSON: observationArguments(input.ToolName, input.ArgumentsJSON, input.CommandPreview),
-		PathArgKeys:   a.toolPathArgKeysLocked(input.ToolName),
+		ToolName:      normalizedTool,
+		ArgumentsJSON: observationArguments(normalizedTool, input.ArgumentsJSON, input.CommandPreview),
+		PathArgKeys:   a.toolPathArgKeysLocked(normalizedTool),
 		SubagentID:    input.SubagentID,
 		ApprovedStep:  a.modelStepSeq,
 		ModelStepSeq:  a.modelStepSeq,
@@ -882,6 +1020,9 @@ func (a *turnGateAdapter) completeTool(input runtime.PostToolUseInput) *adapterS
 		}
 	}
 	slot := a.matchSubjectSlotLocked(obs, nil)
+	if slot == nil {
+		slot = a.completedSubjectSlotLocked(obs)
+	}
 	if slot == nil {
 		slot = a.completionFallbackLocked(input, rawID, len(obs.ArgumentsJSON) == 0)
 	}
@@ -987,13 +1128,14 @@ func (a *turnGateAdapter) observeStreamEvent(ev runtime.Event, kind domain.Obser
 		return false
 	}
 	a.mu.Lock()
+	normalizedTool := a.normalizeHostToolNameLocked(ev.ToolName)
 	obs := domain.ToolObservation{
 		Kind:          kind,
 		Channel:       domain.ObservationChannelStream,
 		ToolCallID:    strings.TrimSpace(ev.ToolCallID),
-		ToolName:      ev.ToolName,
-		ArgumentsJSON: observationArguments(ev.ToolName, ev.ArgumentsJSON, ""),
-		PathArgKeys:   a.toolPathArgKeysLocked(ev.ToolName),
+		ToolName:      normalizedTool,
+		ArgumentsJSON: observationArguments(normalizedTool, ev.ArgumentsJSON, ""),
+		PathArgKeys:   a.toolPathArgKeysLocked(normalizedTool),
 		SubagentID:    ev.SubagentName,
 		ApprovedStep:  a.modelStepSeq,
 		ModelStepSeq:  a.modelStepSeq,

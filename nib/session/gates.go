@@ -60,7 +60,7 @@ const NegotiationToolLockDenialReason = "Denied by preToolUse hook: negotiation 
 const (
 	handoffReadOnlyDenyReason        = "HANDOFF_DRAINING: read-only exploration is locked at the 80% context watermark; save pending edits and call sofa_checkpoint now with exact file:line:function coordinates, verified hypotheses, and the next edit."
 	handoffGraceExhaustedDenyReason  = "HANDOFF_DRAINING: the non-read tool grace window is exhausted; call sofa_checkpoint now with exact file:line:function coordinates, verified hypotheses, and the next edit."
-	handoffCheckpointReadyDenyReason = "HANDOFF_DRAINING: handoff checkpoint is already saved; stop calling tools and finish this turn so the fresh session can take over."
+	handoffCheckpointReadyDenyReason = "HANDOFF_DRAINING: handoff checkpoint is already saved; stop calling tools and finish the current response immediately to switch to a new context."
 )
 
 // TurnAccounting summarizes tool activity observed during a single RunTurn.
@@ -993,9 +993,7 @@ func (g *GateController) finishHandoffAfterToolLocked(currentIsHost bool) bool {
 		return false
 	}
 	if g.governor.HandoffCheckpointReady() {
-		if !g.handoffCheckpointDelayElapsed {
-			return false
-		}
+		g.handoffCheckpointDelayElapsed = true
 		g.handoffPreemptSignaled = true
 		return true
 	}
@@ -1341,7 +1339,11 @@ func (g *GateController) PreToolUse(
 	} else {
 		additionalCtx = nextCtx
 	}
-	existingMerge := g.turnGate != nil && g.turnGate.preToolCorrelatesExisting(input)
+	var existingSlot *adapterSlot
+	var existingMerge bool
+	if g.turnGate != nil {
+		existingSlot, existingMerge = g.turnGate.preToolExistingSlot(input)
+	}
 	var quotaReserved bool
 	if !existingMerge {
 		output, reserved := g.reservePreToolQuotaLocked(input, additionalCtx)
@@ -1352,8 +1354,13 @@ func (g *GateController) PreToolUse(
 	}
 	exemptScratchpad, denyOut := g.preToolReadGuardLocked(input, additionalCtx, existingMerge)
 	if denyOut != nil {
-		if quotaReserved {
+		if quotaReserved && g.quota != nil {
 			g.quota.Rollback(input.ToolName)
+		}
+		if existingMerge {
+			if removed := g.turnGate.removeSlotForPreToolDeny(input, existingSlot); removed != nil && removed.quotaReserved && g.quota != nil {
+				g.quota.Rollback(removed.toolName)
+			}
 		}
 		return *denyOut, nil
 	}

@@ -5,7 +5,7 @@ import "strings"
 // OutcomeAbandonedPreExec is the outcome assigned to reclaimed orphan slots.
 const OutcomeAbandonedPreExec = "ABANDONED_PRE_EXEC"
 
-const handoffCheckpointReadyReason = "HANDOFF_DRAINING: handoff checkpoint is already saved; stop calling tools and finish this turn so the fresh session can take over."
+const handoffCheckpointReadyReason = "HANDOFF_DRAINING: handoff checkpoint is already saved; stop calling tools and finish the current response immediately to switch to a new context."
 
 // CanReclaimOrphan checks the exact four orphan-reclamation conditions:
 // Approved && ExpectsStreamStart && !StreamStarted && ApprovedStep < ModelStepSeq.
