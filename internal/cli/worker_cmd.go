@@ -2,35 +2,29 @@ package cli
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	daprclient "github.com/dapr/go-sdk/client"
-	"github.com/dapr/go-sdk/service/common"
 	daprhttp "github.com/dapr/go-sdk/service/http"
-	"github.com/go-chi/chi/v5"
-	"github.com/lonegunmanb/sofa/internal/actor/merge"
-	runpkg "github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
-	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
-	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
-	"github.com/lonegunmanb/sofa/nib/blob/presigned"
-	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
+	"github.com/lonegunmanb/sofa/nib/model"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/sysinfo"
-	toolruntime "github.com/lonegunmanb/sofa/nib/tool/runtime"
+	nibworker "github.com/lonegunmanb/sofa/nib/worker"
+	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
+	"github.com/lonegunmanb/sofa/nib/worker/secrets"
+	githosthelper "github.com/lonegunmanb/sofa/pkg/hosthelper/git"
 	"github.com/spf13/cobra"
 )
 
@@ -158,8 +152,7 @@ func startStandaloneWorker(
 	eng := devSandboxEngine(containerEng)
 	platform := detectTargetPlatformBestEffort(ctx, containerEng)
 
-	adapter := &daprControlPlaneAdapter{provider: cpClientProvider}
-	wd, err := workerDaemonNew(legacyWorkerDaemonOptions{
+	wd, err := workerDaemonNew(workerRuntimeOptions{
 		AppID:                  startup.appID,
 		DevMode:                false,
 		AllowHostSandbox:       cfg.allowHost,
@@ -173,79 +166,30 @@ func startStandaloneWorker(
 		Attributes:             startup.host.Attributes,
 		Devices:                startup.host.Devices,
 		DeviceProbe:            deviceHealthProbe(startup.capacityFlags, startup.host.Devices),
-		Warnf:                  daemonWarnf(command, "sofa worker"),
-		Registry:               adapter,
-		PubSub:                 adapter,
 		BlobStore:              blobStore,
 		SandboxEngine:          eng,
-		NodeReporter:           adapter,
-		MergeReporter:          adapter,
 		TempDir:                startup.tempDir,
 		PluginDir:              strings.TrimSpace(cfg.pluginDir),
-		TaskBlobURLMinter:      newWorkerTaskBlobURLMinter(cpClientProvider),
-		ActionExecutor:         runner.NewSofaActionExecutor(),
-		TrapPoller:             runner.NewSofaTrapPoller(),
-		MergeExecutor:          runner.NewSofaMergeExecutor(),
-		SidecarOpener:          runner.NewSofaSidecarOpener(),
-		NodeExecutor:           newWorkerNodeExecutor(cfg, startup, blobStore, cpClientProvider, rtBin),
+		Registry:               nibworker.DaprRegistryClient{ClientProvider: cpClientProvider},
+		Tasks:                  nibworker.DaprTaskClient{ClientProvider: cpClientProvider},
+		SecretResolver: configBackedSecretResolver{
+			clientProvider: cpClientProvider,
+			lookupEnv:      os.LookupEnv,
+			authorizer:     embeddedSecretAuthorizer(),
+		},
+		HostHelpers: defaultWorkerHostHelpers(),
 	})
 	if err != nil {
-		return fmt.Errorf("create WorkerDaemon: %w", err)
+		return fmt.Errorf("create TaskWorker: %w", err)
 	}
 	return serveStandaloneWorker(ctx, command, wd, startup.listen, startup.appToken, maxConcurrency)
 }
 
-func newWorkerTaskBlobURLMinter(cpClientProvider func() daprclient.Client) func(context.Context, string, string, uint64) (presigned.URLMinter, error) {
-	return func(ctx context.Context, runID, nodeAddr string, epoch uint64) (presigned.URLMinter, error) {
-		remoteCP, cpErr := runpkg.NewRemoteNodeControlPlaneForNode(cpClientProvider(), runID, nodeAddr, epoch)
-		if cpErr != nil {
-			return nil, cpErr
-		}
-		remoteCP.WithDomain(sofahooks.New())
-		return &nodeScopedURLMinter{cp: remoteCP, epoch: epoch}, nil
-	}
-}
-
-func newWorkerNodeExecutor(
-	cfg *workerCommandConfig,
-	startup *workerStartup,
-	blobStore blob.Store,
-	cpClientProvider func() daprclient.Client,
-	rtBin string,
-) *runner.SofaNodeExecutor {
-	return &runner.SofaNodeExecutor{
-		BlobStore: blobStore,
-		DepsProvider: func(ctx context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-			remoteCP, cpErr := runpkg.NewRemoteNodeControlPlaneForNode(cpClientProvider(), req.RunID, req.NodeAddr, req.Epoch)
-			if cpErr != nil {
-				return runner.WorkerRunnerDeps{}, cpErr
-			}
-			remoteCP.WithDomain(sofahooks.New())
-			gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv})
-			nodeEng := sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
-				Host: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
-				Container: sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
-					RuntimeBin:  rtBin,
-					GitAdapter:  gitAdapter,
-					TLSTempRoot: startup.tempDir,
-				}),
-			})
-			installer := harnessinstaller.NewInstaller()
-			taskStore := blobStore
-			if resolved, ok := runner.TaskBlobStoreFromContext(ctx); ok {
-				taskStore = resolved
-			}
-			return runner.WorkerRunnerDeps{
-				ControlPlane:    remoteCP,
-				GitAdapter:      gitAdapter,
-				BlobStore:       taskStore,
-				ArtifactSvc:     artifact.NewService(taskStore, artifact.ServiceOptions{}),
-				SandboxEngine:   nodeEng,
-				SessionLauncher: devSessionLauncher(installer, startup.toolCacheDir, 60*time.Second),
-				ToolExecFactory: func(containerID string) toolruntime.ContainerExecFunc {
-					return toolruntime.NewPodmanContainerExec(nodeEng, containerID)
-				},
-			}, nil
+func defaultWorkerHostHelpers() map[string]nibworker.HostHelperRegistration {
+	return map[string]nibworker.HostHelperRegistration{
+		githosthelper.HelperName: {
+			Scopes: []string{model.SecretScopeGitCredHelper},
+			Helper: githosthelper.New(),
 		},
 	}
 }
@@ -253,15 +197,12 @@ func newWorkerNodeExecutor(
 func serveStandaloneWorker(
 	ctx context.Context,
 	command *cobra.Command,
-	wd *legacyWorkerDaemon,
+	wd *nibworker.TaskWorker,
 	listen, appToken string,
 	maxConcurrency int,
 ) error {
-	mux := newWorkerCallbackMux(appToken)
+	mux := wd.MuxWithAppToken(appToken)
 	svc := daprhttp.NewServiceWithMux(listen, mux)
-	if err := wd.RegisterHandlers(svc); err != nil {
-		return err
-	}
 
 	svcErrCh := make(chan error, 1)
 	go func() {
@@ -272,10 +213,8 @@ func serveStandaloneWorker(
 		close(svcErrCh)
 	}()
 
-	if err := wd.Start(ctx); err != nil {
-		_ = svc.Stop()
-		return fmt.Errorf("start WorkerDaemon: %w", err)
-	}
+	workerErrCh := make(chan error, 1)
+	go func() { workerErrCh <- wd.Start(ctx) }()
 
 	_, _ = fmt.Fprintf(command.OutOrStdout(), "sofa worker listening on %s (process_id=%s, app_id=%s, max_concurrency=%d)\n",
 		listen, wd.ProcessID(), wd.AppID(), maxConcurrency)
@@ -287,29 +226,21 @@ func serveStandaloneWorker(
 		if err != nil {
 			runErr = fmt.Errorf("worker callback server exited: %w", err)
 		}
+	case err := <-workerErrCh:
+		if err != nil {
+			runErr = fmt.Errorf("start TaskWorker: %w", err)
+		}
 	}
 
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer shutCancel()
-	return errors.Join(runErr, wd.Stop(shutCtx), svc.Stop())
-}
-
-func newWorkerCallbackMux(appToken string) *chi.Mux {
-	mux := chi.NewRouter()
-	if appToken == "" {
-		return mux
+	wd.Stop()
+	select {
+	case err := <-workerErrCh:
+		if runErr == nil && err != nil {
+			runErr = fmt.Errorf("start TaskWorker: %w", err)
+		}
+	case <-time.After(2 * time.Second):
 	}
-	mux.Use(func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			got := r.Header.Get(common.APITokenKey)
-			if subtle.ConstantTimeCompare([]byte(got), []byte(appToken)) != 1 {
-				http.Error(w, "unauthorized dapr-api-token", http.StatusUnauthorized)
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	})
-	return mux
+	return errors.Join(runErr, svc.Stop())
 }
 
 func resolveWorkerStartup(ctx context.Context, command *cobra.Command, opts Options, cfg workerCommandConfig) (*workerStartup, error) {
@@ -541,47 +472,101 @@ func resolveWorkerBlobFlags(bf blobStoreFlags, stateDir string) (explicit bool, 
 	return false, ""
 }
 
-// nodeScopedURLMinter mints per-task presigned URLs through the run's NodeActor, which
-// enforces the epoch fence and the key allow-list.
-type nodeScopedURLMinter struct {
-	cp    *runpkg.RemoteNodeControlPlane
-	epoch uint64
+// workerRuntimeOptions carries the resolved worker configuration from both the standalone
+// `sofa worker` CLI and the embedded `sofa server --dev` work plane into TaskWorker construction.
+// It remains injectable so startup tests can capture resolved capacity/labels without a live Dapr
+// sidecar while production code always builds a real nib TaskWorker.
+type workerRuntimeOptions struct {
+	ProcessID              string
+	AppID                  string
+	DevMode                bool
+	AllowHostSandbox       bool
+	MaxConcurrency         int
+	Arch                   string
+	InitialTaints          []string
+	TotalMilliCPU          int64
+	AllocatableMilliCPU    int64
+	TotalMemoryBytes       uint64
+	AllocatableMemoryBytes uint64
+	Attributes             map[string]string
+	Devices                []wontonsched.NodeDeviceGroup
+	DeviceProbe            func(context.Context) ([]wontonsched.NodeDeviceGroup, error)
+	DeviceHealthInterval   time.Duration
+	BlobStore              blob.Store
+	SandboxEngine          sandboxruntime.Engine
+	TempDir                string
+	PluginDir              string
+	Executors              nibexecutor.ExecutorRegistry
+	Registry               nibworker.RegistryClient
+	Tasks                  nibworker.TaskClient
+	SecretResolver         secrets.SecretResolver
+	HostHelpers            map[string]nibworker.HostHelperRegistration
 }
 
-func (m *nodeScopedURLMinter) MintGetURL(ctx context.Context, key string) (blob.PresignedURL, error) {
-	return m.mint(ctx, http.MethodGet, key, "", 0)
-}
-
-func (m *nodeScopedURLMinter) MintHeadURL(ctx context.Context, key string) (blob.PresignedURL, error) {
-	return m.mint(ctx, http.MethodHead, key, "", 0)
-}
-
-func (m *nodeScopedURLMinter) MintPutURL(ctx context.Context, key, sha256Hex string, sizeBytes int64) (blob.PresignedURL, error) {
-	return m.mint(ctx, http.MethodPut, key, sha256Hex, sizeBytes)
-}
-
-func (m *nodeScopedURLMinter) mint(ctx context.Context, method, key, sha256Hex string, sizeBytes int64) (blob.PresignedURL, error) {
-	if m == nil || m.cp == nil {
-		return blob.PresignedURL{}, fmt.Errorf("mint %s url for %q: %w", strings.ToLower(method), key, blob.ErrPresignerUnavailable)
+func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.TaskWorker, error) {
+	executors := opts.Executors
+	if executors == nil {
+		var err error
+		executors, err = buildSofaRuntimeExecutors(opts.SandboxEngine, opts.PluginDir, opts.TempDir)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return m.cp.MintScopedBlobURL(ctx, runpkg.MintScopedBlobURLReq{
-		Epoch:     m.epoch,
-		Method:    method,
-		Key:       key,
-		SHA256:    sha256Hex,
-		SizeBytes: sizeBytes,
+	return nibworker.NewTaskWorker(nibworker.Options{
+		ProcessID: opts.ProcessID,
+		AppID:     opts.AppID,
+		Executors: executors,
+		Capacity: nibworker.Capacity{
+			MaxConcurrency:         opts.MaxConcurrency,
+			Arch:                   opts.Arch,
+			TotalMilliCPU:          opts.TotalMilliCPU,
+			AllocatableMilliCPU:    opts.AllocatableMilliCPU,
+			TotalMemoryBytes:       opts.TotalMemoryBytes,
+			AllocatableMemoryBytes: opts.AllocatableMemoryBytes,
+			Attributes:             opts.Attributes,
+			Devices:                opts.Devices,
+			AllowHostSandbox:       opts.AllowHostSandbox,
+		},
+		Taints:         slices.Clone(opts.InitialTaints),
+		Registry:       opts.Registry,
+		Tasks:          opts.Tasks,
+		BlobStore:      opts.BlobStore,
+		SecretResolver: opts.SecretResolver,
+		HostHelpers:    opts.HostHelpers,
 	})
 }
 
-// Compile-time unused import guard for merge/node if needed in worker tests.
-var (
-	_ = merge.ActorType
-	_ = runpkg.ActorType
-)
+func buildSofaRuntimeExecutors(
+	engine sandboxruntime.Engine,
+	pluginDir, tempRoot string,
+) (*nibexecutor.BuiltinExecutor, error) {
+	registry := nibexecutor.NewBuiltinExecutor()
+	workerExecutor := &runner.SofaWorkerExecutor{SandboxEngine: engine}
+	if trimmed := strings.TrimSpace(pluginDir); trimmed != "" {
+		workerExecutor.LookupEnv = func(name string) (string, bool) {
+			if name == "SOFA_PLUGIN_DIR" {
+				return trimmed, true
+			}
+			return "", false
+		}
+	}
+	var worker nibexecutor.TaskExecutor = workerExecutor
+	if root := strings.TrimSpace(tempRoot); root != "" {
+		worker = &embeddedTempRootExecutor{inner: workerExecutor, tempRoot: root}
+	}
+	if err := registry.Register(runner.SofaWorkerExecutorName, worker); err != nil {
+		return nil, err
+	}
+	mergeExecutor := &runner.SofaMergeTaskExecutor{SandboxEngine: engine}
+	if err := registry.Register(runner.SofaMergeExecutorName, mergeExecutor); err != nil {
+		return nil, err
+	}
+	return registry, nil
+}
 
-// workerDaemonNew makes daemon construction injectable so startup tests can capture the
+// workerDaemonNew makes TaskWorker construction injectable so startup tests can capture the
 // resolved capacity/labels without a live Dapr sidecar.
-var workerDaemonNew = newLegacyWorkerDaemon
+var workerDaemonNew = newTaskWorkerFromRuntimeOptions
 
 // hostCapacityFlags are the startup knobs that shape the reported node capacity.
 type hostCapacityFlags struct {
