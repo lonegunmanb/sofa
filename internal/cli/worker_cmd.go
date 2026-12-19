@@ -18,6 +18,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/blob"
+	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	"github.com/lonegunmanb/sofa/nib/model"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
@@ -167,6 +168,8 @@ func startStandaloneWorker(
 		Attributes:             startup.host.Attributes,
 		Devices:                startup.host.Devices,
 		DeviceProbe:            deviceHealthProbe(startup.capacityFlags, startup.host.Devices),
+		Warnf:                  daemonWarnf(command, "sofa worker"),
+		ToolCacheDir:           startup.toolCacheDir,
 		BlobStore:              blobStore,
 		SandboxEngine:          eng,
 		TempDir:                startup.tempDir,
@@ -217,29 +220,58 @@ func serveStandaloneWorker(
 	workerErrCh := make(chan error, 1)
 	go func() { workerErrCh <- wd.Start(ctx) }()
 
-	_, _ = fmt.Fprintf(command.OutOrStdout(), "sofa worker listening on %s (process_id=%s, app_id=%s, max_concurrency=%d)\n",
-		listen, wd.ProcessID(), wd.AppID(), maxConcurrency)
-
 	var runErr error
-	select {
-	case <-ctx.Done():
-	case err := <-svcErrCh:
-		if err != nil {
-			runErr = fmt.Errorf("worker callback server exited: %w", err)
+	workerReturned := false
+	svcReturned := false
+	registered := false
+	for !registered && runErr == nil && ctx.Err() == nil && !svcReturned {
+		select {
+		case <-ctx.Done():
+		case <-wd.Ready():
+			registered = true
+		case err := <-svcErrCh:
+			svcReturned = true
+			if err != nil {
+				runErr = fmt.Errorf("worker callback server exited: %w", err)
+			}
+		case err := <-workerErrCh:
+			workerReturned = true
+			if err != nil {
+				runErr = fmt.Errorf("start TaskWorker: %w", err)
+			}
 		}
-	case err := <-workerErrCh:
-		if err != nil {
-			runErr = fmt.Errorf("start TaskWorker: %w", err)
+	}
+
+	if registered && runErr == nil && ctx.Err() == nil {
+		_, _ = fmt.Fprintf(command.OutOrStdout(), "sofa worker listening on %s (process_id=%s, app_id=%s, max_concurrency=%d)\n",
+			listen, wd.ProcessID(), wd.AppID(), maxConcurrency)
+		select {
+		case <-ctx.Done():
+		case err := <-svcErrCh:
+			svcReturned = true
+			if err != nil {
+				runErr = fmt.Errorf("worker callback server exited: %w", err)
+			}
+		case err := <-workerErrCh:
+			workerReturned = true
+			if err != nil {
+				runErr = fmt.Errorf("start TaskWorker: %w", err)
+			}
 		}
 	}
 
 	wd.Stop()
-	select {
-	case err := <-workerErrCh:
-		if runErr == nil && err != nil {
-			runErr = fmt.Errorf("start TaskWorker: %w", err)
+	if !workerReturned {
+		select {
+		case err := <-workerErrCh:
+			if runErr == nil && err != nil {
+				runErr = fmt.Errorf("start TaskWorker: %w", err)
+			}
+		case <-time.After(2 * time.Second):
 		}
-	case <-time.After(2 * time.Second):
+	}
+	if svcReturned {
+		return runErr
 	}
 	return errors.Join(runErr, svc.Stop())
 }
@@ -493,6 +525,8 @@ type workerRuntimeOptions struct {
 	Devices                []wontonsched.NodeDeviceGroup
 	DeviceProbe            func(context.Context) ([]wontonsched.NodeDeviceGroup, error)
 	DeviceHealthInterval   time.Duration
+	Warnf                  func(format string, args ...any)
+	ToolCacheDir           string
 	BlobStore              blob.Store
 	SandboxEngine          sandboxruntime.Engine
 	TempDir                string
@@ -508,7 +542,7 @@ func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.Task
 	executors := opts.Executors
 	if executors == nil {
 		var err error
-		executors, err = buildSofaRuntimeExecutors(opts.SandboxEngine, opts.PluginDir, opts.TempDir)
+		executors, err = buildSofaRuntimeExecutors(opts.SandboxEngine, opts.PluginDir, opts.TempDir, opts.ToolCacheDir)
 		if err != nil {
 			return nil, err
 		}
@@ -528,21 +562,27 @@ func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.Task
 			Devices:                opts.Devices,
 			AllowHostSandbox:       opts.AllowHostSandbox,
 		},
-		Taints:         slices.Clone(opts.InitialTaints),
-		Registry:       opts.Registry,
-		Tasks:          opts.Tasks,
-		BlobStore:      opts.BlobStore,
-		SecretResolver: opts.SecretResolver,
-		HostHelpers:    opts.HostHelpers,
+		Taints:               slices.Clone(opts.InitialTaints),
+		Registry:             opts.Registry,
+		Tasks:                opts.Tasks,
+		BlobStore:            opts.BlobStore,
+		SecretResolver:       opts.SecretResolver,
+		HostHelpers:          opts.HostHelpers,
+		DeviceProbe:          opts.DeviceProbe,
+		DeviceHealthInterval: opts.DeviceHealthInterval,
+		Warnf:                opts.Warnf,
 	})
 }
 
 func buildSofaRuntimeExecutors(
 	engine sandboxruntime.Engine,
-	pluginDir, tempRoot string,
+	pluginDir, tempRoot, toolCacheDir string,
 ) (*nibexecutor.BuiltinExecutor, error) {
 	registry := nibexecutor.NewBuiltinExecutor()
 	workerExecutor := &runner.SofaWorkerExecutor{SandboxEngine: engine}
+	if cacheDir := strings.TrimSpace(toolCacheDir); cacheDir != "" {
+		workerExecutor.SessionLauncher = newWorkerSessionLauncher(cacheDir, 2*time.Minute)
+	}
 	if trimmed := strings.TrimSpace(pluginDir); trimmed != "" {
 		workerExecutor.LookupEnv = func(name string) (string, bool) {
 			if name == "SOFA_PLUGIN_DIR" {
@@ -563,6 +603,22 @@ func buildSofaRuntimeExecutors(
 		return nil, err
 	}
 	return registry, nil
+}
+
+func newWorkerSessionLauncher(toolCacheDir string, startTimeout time.Duration) runner.SessionLauncher {
+	installer := harnessinstaller.NewInstaller()
+	return &runner.DispatchSessionLauncher{
+		Host: &runner.HostSessionLauncher{
+			Installer:    installer,
+			ToolCacheDir: toolCacheDir,
+			StartTimeout: startTimeout,
+		},
+		Container: &runner.ContainerSessionLauncher{
+			Installer:    installer,
+			ToolCacheDir: toolCacheDir,
+			StartTimeout: startTimeout,
+		},
+	}
 }
 
 // workerDaemonNew makes TaskWorker construction injectable so startup tests can capture the

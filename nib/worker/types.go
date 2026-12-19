@@ -88,6 +88,13 @@ type Options struct {
 	TaskEventSink      TaskEventSink
 	Clock              func() time.Time
 	OnProcessIDChanged func(oldID, newID string)
+	// DeviceProbe re-probes the host GPUs on a background cadence. Nil disables
+	// the health loop (for example on CPU-only nodes).
+	DeviceProbe func(ctx context.Context) ([]sched.NodeDeviceGroup, error)
+	// DeviceHealthInterval overrides the default 30s GPU re-probe cadence.
+	DeviceHealthInterval time.Duration
+	// Warnf receives non-fatal degradation warnings such as partial GPU probes.
+	Warnf func(format string, args ...any)
 }
 
 // TaskEventSink accepts fenced work-plane task events for one assignment.
@@ -205,4 +212,6 @@ type TaskWorker struct {
 	stopOnce            sync.Once
 	closeExecOnce       sync.Once
 	llmProxy            *llmproxy.Manager
+	devices             []sched.NodeDeviceGroup
+	registered          chan struct{}
 }
