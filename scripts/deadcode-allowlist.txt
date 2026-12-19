@@ -321,10 +321,16 @@ nib/daprhost/manager.go Manager.HTTPAddress # nib substrate API/helper retained 
 nib/daprhost/manager.go Manager.SchedulerAddress # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/daprhost/manager.go resolveBinary # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/daprhost/state_manager.go cachedStateManager.stagedSnapshot # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/harness/installer/installer.go isVerifiedCacheHit # single-prefix cache-hit compatibility seam retained for existing hardening tests; production uses isVerifiedCacheHitAny
+nib/harness/lock.go CanReuseCachedEntry # public default-prefix cache-policy compatibility API; configurable callers use CanReuseCachedEntryWithOptions
+nib/harness/lock.go ResolveAndVerifyPlugin # public default-prefix release-resolution compatibility API; configurable callers use ResolveAndVerifyPluginWithOptions
+nib/harness/lock.go canReuseCachedEntry # private default-prefix helper backing the public compatibility API
+nib/harness/lock.go parseChecksums # default-prefix checksum parser compatibility/test seam; production uses parseChecksumsWithPrefixes
 nib/harness/runtime/client.go IsSessionNotFound # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go IsUnsupportedCapability # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go NewClientConfig # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go NewGRPCClientOpener # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/harness/runtime/client.go NewGRPCClientOpenerV2 # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go NewLocalSubprocessOpener # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go NewLocalSubprocessOpenerWithOptions # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/harness/runtime/client.go NewOpenerFromClientConfig # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products

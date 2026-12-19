@@ -1012,8 +1012,8 @@ func validateHandshakeEnvEntry(entry string) error {
 	if !ok || key == "" {
 		return fmt.Errorf("handshake env entry %q must be in KEY=VALUE format", entry)
 	}
-	if key != "SOFA_HARNESS_PLUGIN" && !strings.HasPrefix(key, "PLUGIN_") {
-		return fmt.Errorf("handshake env key %q is forbidden: only SOFA_HARNESS_PLUGIN and PLUGIN_* are permitted", key)
+	if key != "SOFA_HARNESS_PLUGIN" && key != "NIB_HARNESS_PLUGIN" && !strings.HasPrefix(key, "PLUGIN_") {
+		return fmt.Errorf("handshake env key %q is forbidden: only SOFA_HARNESS_PLUGIN, NIB_HARNESS_PLUGIN and PLUGIN_* are permitted", key)
 	}
 	return nil
 }

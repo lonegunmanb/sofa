@@ -120,6 +120,24 @@ type ResolveOptions struct {
 	MaxSingleFileBytes int64
 	MaxTotalBytes      int64
 	MaxEntries         int
+	// BinaryPrefix overrides the preferred plugin executable/archive prefix.
+	BinaryPrefix string
+	// BinaryPrefixes configures additional prefixes probed in order.
+	BinaryPrefixes []string
+}
+
+// binaryPrefixes returns configured prefixes followed by the default nib/legacy
+// fallback prefixes, preserving order and removing duplicates.
+func binaryPrefixes(opts ResolveOptions) []string {
+	return harness.ResolveBinaryPrefixes(opts.BinaryPrefix, opts.BinaryPrefixes)
+}
+
+func pluginExeNames(pluginName string, prefixes []string) []string {
+	names := make([]string, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		names = append(names, prefix+pluginName)
+	}
+	return names
 }
 
 // Installer resolves local development harness plugins and caches/verifies locked remote plugins.
@@ -197,33 +215,36 @@ func prepareLocalPlugin(cfg harnessspec.HarnessConfig, platform Platform, opts R
 		bases = append(bases, filepath.Join(homeDir, ".sofa", "plugins"))
 	}
 
-	exeName := "sofa-harness-" + cfg.Name
+	prefixes := binaryPrefixes(opts)
+	exeNames := pluginExeNames(cfg.Name, prefixes)
 	platformKey := platform.Key()
-	candidateNames := pluginEntryCandidates(exeName, platform.OS)
-	searched := make([]string, 0, len(bases)*2*len(candidateNames))
+	searched := make([]string, 0, len(bases)*len(exeNames)*2*3)
 
 	for _, base := range bases {
-		dirs := []string{
-			filepath.Join(base, exeName, platformKey),
-			filepath.Join(base, exeName),
-		}
-		for _, dir := range dirs {
-			for _, name := range candidateNames {
-				searched = append(searched, filepath.Join(dir, name))
+		for _, exeName := range exeNames {
+			candidateNames := pluginEntryCandidates(exeName, platform.OS)
+			dirs := []string{
+				filepath.Join(base, exeName, platformKey),
+				filepath.Join(base, exeName),
 			}
-			hit, found, err := probePluginEntrypoint(dir, exeName, platform.OS, chmodFn)
-			if err != nil {
-				return PreparedPlugin{}, fmt.Errorf("harness %q %w", cfg.Name, err)
+			for _, dir := range dirs {
+				for _, name := range candidateNames {
+					searched = append(searched, filepath.Join(dir, name))
+				}
+				hit, found, err := probePluginEntrypoint(dir, exeName, platform.OS, chmodFn)
+				if err != nil {
+					return PreparedPlugin{}, fmt.Errorf("harness %q %w", cfg.Name, err)
+				}
+				if !found {
+					continue
+				}
+				return PreparedPlugin{
+					Name:          cfg.Name,
+					HostDir:       filepath.Dir(hit),
+					HostPath:      hit,
+					ContainerPath: "/.sofa/harness/" + filepath.Base(hit),
+				}, nil
 			}
-			if !found {
-				continue
-			}
-			return PreparedPlugin{
-				Name:          cfg.Name,
-				HostDir:       filepath.Dir(hit),
-				HostPath:      hit,
-				ContainerPath: "/.sofa/harness/" + filepath.Base(hit),
-			}, nil
 		}
 	}
 
@@ -234,7 +255,7 @@ func prepareLocalPlugin(cfg harnessspec.HarnessConfig, platform Platform, opts R
 }
 
 func (i *Installer) prepareRemotePlugin(ctx context.Context, cfg harnessspec.HarnessConfig, platform Platform, opts ResolveOptions) (PreparedPlugin, error) {
-	asset, err := resolveRemotePluginAsset(cfg, platform, opts.LockFile)
+	asset, err := resolveRemotePluginAsset(cfg, platform, opts)
 	if err != nil {
 		return PreparedPlugin{}, err
 	}
@@ -246,8 +267,8 @@ func (i *Installer) prepareRemotePlugin(ctx context.Context, cfg harnessspec.Har
 	unlock := i.lockTarget(cacheDir)
 	defer unlock()
 
-	exeName := "sofa-harness-" + cfg.Name
-	if hit, ok := isVerifiedCacheHit(cacheDir, exeName, platform.OS, asset.SHA256); ok {
+	exeNames := pluginExeNames(cfg.Name, binaryPrefixes(opts))
+	if hit, ok := isVerifiedCacheHitAny(cacheDir, exeNames, platform.OS, asset.SHA256); ok {
 		return PreparedPlugin{
 			Name:          cfg.Name,
 			HostDir:       cacheDir,
@@ -271,14 +292,19 @@ func (i *Installer) prepareRemotePlugin(ctx context.Context, cfg harnessspec.Har
 func resolveRemotePluginAsset(
 	cfg harnessspec.HarnessConfig,
 	platform Platform,
-	lockFile harness.PluginLockFile,
+	opts ResolveOptions,
 ) (harness.PluginAsset, error) {
+	lockFile := opts.LockFile
+	lockOpts := harness.LockOptions{
+		BinaryPrefix:   opts.BinaryPrefix,
+		BinaryPrefixes: opts.BinaryPrefixes,
+	}
 	if lockFile.FormatVersion != 0 || len(lockFile.Plugins) > 0 {
-		if err := harness.ValidateLockFile(lockFile); err != nil {
+		if err := harness.ValidateLockFileWithOptions(lockFile, lockOpts); err != nil {
 			return harness.PluginAsset{}, err
 		}
 	}
-	if err := harness.CanSatisfyHarnessLock(cfg, lockFile); err != nil {
+	if err := harness.CanSatisfyHarnessLockWithOptions(cfg, lockFile, lockOpts); err != nil {
 		return harness.PluginAsset{}, err
 	}
 
@@ -369,7 +395,7 @@ func (i *Installer) installRemotePluginArchive(
 	cacheDir string,
 	opts ResolveOptions,
 ) (PreparedPlugin, error) {
-	exeName := "sofa-harness-" + cfg.Name
+	exeNames := pluginExeNames(cfg.Name, binaryPrefixes(opts))
 	parent := filepath.Dir(cacheDir)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return PreparedPlugin{}, fmt.Errorf("create harness cache parent %q: %w", parent, err)
@@ -395,9 +421,9 @@ func (i *Installer) installRemotePluginArchive(
 		return PreparedPlugin{}, fmt.Errorf("extract harness %q archive %q: %w", cfg.Name, asset.Filename, err)
 	}
 
-	hit, found, probeErr := probePluginEntrypoint(stagingDir, exeName, platform.OS, i.chmodFn())
+	hit, found, probeErr := probePluginEntrypoints(stagingDir, exeNames, platform.OS, i.chmodFn())
 	if probeErr != nil || !found {
-		return PreparedPlugin{}, fmt.Errorf("harness %q archive %q did not produce a regular file %q at bundle root", cfg.Name, asset.Filename, exeName)
+		return PreparedPlugin{}, fmt.Errorf("harness %q archive %q did not produce a regular file %q at bundle root", cfg.Name, asset.Filename, strings.Join(exeNames, `" or "`))
 	}
 	hitName := filepath.Base(hit)
 
@@ -514,7 +540,24 @@ func ensureNoSymlinkPathComponents(root, target string) error {
 	return nil
 }
 
+func probePluginEntrypoints(dir string, exeNames []string, targetOS string, chmodFn func(string, os.FileMode) error) (string, bool, error) {
+	for _, exeName := range exeNames {
+		hit, found, err := probePluginEntrypoint(dir, exeName, targetOS, chmodFn)
+		if err != nil {
+			return "", false, err
+		}
+		if found {
+			return hit, true, nil
+		}
+	}
+	return "", false, nil
+}
+
 func isVerifiedCacheHit(cacheDir, exeName, targetOS, expectedSHA string) (string, bool) {
+	return isVerifiedCacheHitAny(cacheDir, []string{exeName}, targetOS, expectedSHA)
+}
+
+func isVerifiedCacheHitAny(cacheDir string, exeNames []string, targetOS, expectedSHA string) (string, bool) {
 	if err := ensureNoSymlinkPathComponents(cacheDir, filepath.Join(cacheDir, verifiedMarkerFile)); err != nil {
 		return "", false
 	}
@@ -525,7 +568,7 @@ func isVerifiedCacheHit(cacheDir, exeName, targetOS, expectedSHA string) (string
 	if strings.TrimSpace(string(markerBytes)) != expectedSHA {
 		return "", false
 	}
-	hit, found, err := probePluginEntrypoint(cacheDir, exeName, targetOS, os.Chmod)
+	hit, found, err := probePluginEntrypoints(cacheDir, exeNames, targetOS, os.Chmod)
 	if err != nil || !found {
 		return "", false
 	}
