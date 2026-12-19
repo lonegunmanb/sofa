@@ -12,7 +12,7 @@ import (
 	"time"
 
 	runpkg "github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/git/substrate"
+	gitx "github.com/lonegunmanb/sofa/internal/git/substrate"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"

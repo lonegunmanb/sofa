@@ -29,6 +29,28 @@ func (w *TaskWorker) Mux() *chi.Mux {
 	return w.MuxWithAppToken("")
 }
 
+type workerRouteHook func(*chi.Mux)
+
+// RegisterRoutes adds a host-supplied route registrar to every router built by Mux/MuxWithAppToken.
+func (w *TaskWorker) RegisterRoutes(hook func(*chi.Mux)) {
+	if w == nil || hook == nil {
+		return
+	}
+	w.mu.Lock()
+	w.routeHooks = append(w.routeHooks, hook)
+	w.mu.Unlock()
+}
+
+// HasRouteHooks reports whether host route registrars were added to this worker.
+func (w *TaskWorker) HasRouteHooks() bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.routeHooks) > 0
+}
+
 // MuxWithAppToken returns the worker router that requires the Dapr
 // app-api-token header when appToken is non-empty.
 func (w *TaskWorker) MuxWithAppToken(appToken string) *chi.Mux {
@@ -43,6 +65,14 @@ func (w *TaskWorker) MuxWithAppToken(appToken string) *chi.Mux {
 	mux.Post("/sidecar_ask", w.handleSidecarAsk)
 	mux.Post("/sidecar_get", w.handleSidecarGet)
 	mux.Post("/sidecar_reset", w.handleSidecarReset)
+	w.mu.Lock()
+	hooks := append([]workerRouteHook(nil), w.routeHooks...)
+	w.mu.Unlock()
+	for _, hook := range hooks {
+		if hook != nil {
+			hook(mux)
+		}
+	}
 	return mux
 }
 

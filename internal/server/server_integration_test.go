@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/lonegunmanb/sofa/internal/legacybridge"
 	"io"
 	"math"
 	"mime/multipart"
@@ -34,13 +33,13 @@ import (
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
+	gentask "github.com/lonegunmanb/sofa/nib/actor/gen/task"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/relay"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
@@ -49,6 +48,8 @@ import (
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
+	nibserver "github.com/lonegunmanb/sofa/nib/server"
+	nibworker "github.com/lonegunmanb/sofa/nib/worker"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -271,73 +272,79 @@ output "secret_note" {
 		return *c
 	}
 
-	cpAdapter := &dynamicCPAdapter{provider: cpClientProvider}
-	wd, err := legacybridge.NewWorkerDaemon(legacybridge.WorkerDaemonOptions{
-		ProcessID:         "proc-srv-it-1",
-		AppID:             "sofa-cp-server-it",
-		FixedAppID:        "sofa-cp-server-it",
-		DevMode:           true,
-		MaxConcurrency:    2,
-		Arch:              "linux/amd64",
-		Registry:          cpAdapter,
-		PubSub:            cpAdapter,
-		BlobStore:         blobStore,
-		NodeReporter:      cpAdapter,
-		HeartbeatInterval: 200 * time.Millisecond,
-		TempDir:           filepath.Join(rootDir, "worker-tmp"),
-		NodeExecutor: &runner.SofaNodeExecutor{
-			BlobStore: blobStore,
-			DepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-				c := cpClientProvider()
-				remoteCP, cpErr := run.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
-				if cpErr != nil {
-					return runner.WorkerRunnerDeps{}, cpErr
-				}
-				return runner.WorkerRunnerDeps{
-					ControlPlane:  remoteCP,
-					GitAdapter:    git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv}),
-					BlobStore:     blobStore,
-					SandboxEngine: &itSandboxEngine{},
-					SessionLauncher: itLauncherFunc(func(_ context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
-						wsDir := launchReq.MountLayout.HostWorkspaceDir
-						artDir := launchReq.MountLayout.ArtifactsDir
-						opener := &itOpener{
-							onOpen: func(cfg harnessruntime.SessionConfig) harnessruntime.Session {
-								return &itSession{
-									id:  "srv-it-sess",
-									cfg: cfg,
-									onTurn: func(_ string, scfg harnessruntime.SessionConfig, onEvent func(harnessruntime.Event)) (harnessruntime.TurnSummary, error) {
-										if onEvent != nil {
-											onEvent(harnessruntime.Event{
-												EventID: "it-ev-msg",
-												Kind:    harnessruntime.EventAssistantMessageDelta,
-												Text:    "building html report",
-											})
-										}
-										require.NoError(t, os.WriteFile(filepath.Join(wsDir, "allowed", "hello.txt"), []byte("hello\n"), 0o644))
-										require.NoError(t, os.MkdirAll(artDir, 0o755))
-										require.NoError(t, os.WriteFile(filepath.Join(artDir, "report.html"), []byte("<html><body><h1>Artifact Report</h1></body></html>"), 0o644))
-										raw, mErr := json.Marshal(map[string]string{"summary": "report ready"})
-										require.NoError(t, mErr)
-										h := scfg.ToolHandlers[session.ToolSofaCompleteWork]
-										require.NotNil(t, h)
-										out, tErr := h(context.Background(), harnessruntime.ToolInvocation{
-											ToolCallID:    "tc-complete",
-											ToolName:      session.ToolSofaCompleteWork,
-											ArgumentsJSON: raw,
-										})
-										require.NoError(t, tErr)
-										require.Empty(t, out.HandlerError)
-										return harnessruntime.TurnSummary{}, nil
-									},
-								}
-							},
+	clock := func() time.Time { return time.Now().UTC() }
+	nibPlane := startServerITNibPlane(t, ctx, cpClientProvider, blobStore, clock)
+	nibClient := nibPlane.client
+	gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{})
+	callbackInvoker := &itRunCallbackInvoker{provider: cpClientProvider}
+	taskDispatcher := run.NewDefaultTaskDispatcher(run.TaskDispatcherOptions{
+		GitAdapter:       gitAdapter,
+		ConfigManager:    run.NewDaprConfigManager(cpClientProvider),
+		ActionDispatcher: run.NewDaprWorkerActionDispatcher(cpClientProvider),
+		ProcessLister:    run.NewDaprProcessLister(cpClientProvider),
+		SlotManager:      run.NewDaprAfterSlotManager(cpClientProvider),
+		Callbacks:        callbackInvoker,
+	})
+	launcher := itLauncherFunc(func(_ context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
+		wsDir := launchReq.MountLayout.HostWorkspaceDir
+		artDir := launchReq.MountLayout.ArtifactsDir
+		opener := &itOpener{
+			onOpen: func(cfg harnessruntime.SessionConfig) harnessruntime.Session {
+				return &itSession{
+					id:  "srv-it-sess",
+					cfg: cfg,
+					onTurn: func(_ string, scfg harnessruntime.SessionConfig, onEvent func(harnessruntime.Event)) (harnessruntime.TurnSummary, error) {
+						if onEvent != nil {
+							onEvent(harnessruntime.Event{
+								EventID: "it-ev-msg",
+								Kind:    harnessruntime.EventAssistantMessageDelta,
+								Text:    "building html report",
+							})
 						}
-						return &itSessionHandle{opener: opener}, nil
-					}),
-				}, nil
+						require.NoError(t, os.WriteFile(filepath.Join(wsDir, "allowed", "hello.txt"), []byte("hello\n"), 0o644))
+						require.NoError(t, os.MkdirAll(artDir, 0o755))
+						require.NoError(t, os.WriteFile(filepath.Join(artDir, "report.html"), []byte("<html><body><h1>Artifact Report</h1></body></html>"), 0o644))
+						raw, mErr := json.Marshal(map[string]string{"summary": "report ready"})
+						require.NoError(t, mErr)
+						h := scfg.ToolHandlers[session.ToolSofaCompleteWork]
+						require.NotNil(t, h)
+						out, tErr := h(context.Background(), harnessruntime.ToolInvocation{
+							ToolCallID:    "tc-complete",
+							ToolName:      session.ToolSofaCompleteWork,
+							ArgumentsJSON: raw,
+						})
+						require.NoError(t, tErr)
+						require.Empty(t, out.HandlerError)
+						return harnessruntime.TurnSummary{}, nil
+					},
+				}
 			},
+		}
+		return &itSessionHandle{opener: opener}, nil
+	})
+	executors := newServerITExecutors(t, blobStore, gitAdapter, launcher)
+	regClient := &itServerSignalRegistryClient{
+		DaprRegistryClient: nibworker.DaprRegistryClient{ClientProvider: cpClientProvider},
+		registered:         make(chan struct{}),
+	}
+	worker, err := nibworker.NewTaskWorker(nibworker.Options{
+		ProcessID: "proc-srv-it-1",
+		AppID:     "sofa-cp-server-it",
+		Executors: executors,
+		Capacity: nibworker.Capacity{
+			MaxConcurrency:         2,
+			Arch:                   "linux/amd64",
+			TotalMilliCPU:          4000,
+			AllocatableMilliCPU:    4000,
+			TotalMemoryBytes:       8 << 30,
+			AllocatableMemoryBytes: 8 << 30,
+			AllowHostSandbox:       true,
 		},
+		HeartbeatInterval: 200 * time.Millisecond,
+		Registry:          regClient,
+		Tasks:             nibworker.DaprTaskClient{ClientProvider: cpClientProvider},
+		BlobStore:         blobStore,
+		Clock:             clock,
 	})
 	require.NoError(t, err)
 
@@ -349,6 +356,7 @@ output "secret_note" {
 		APIToken:     apiToken,
 		Backend:      server.NewDaprBackend(cpClientProvider),
 		BlobStore:    blobStore,
+		NibClient:    nibClient,
 		RunDefaults: server.RunStartDefaults{
 			RequiredArch: "linux/amd64",
 		},
@@ -356,6 +364,8 @@ output "secret_note" {
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 				return actorcfg.NewConfigActor(cpClientProvider)
 			})
+			reminders := &nibserver.DaprReminderScheduler{ClientProvider: cpClientProvider}
+			invoker := &nibserver.DaprActorInvoker{ClientProvider: cpClientProvider}
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 				return genregistry.NewProcessRegistryActor(genregistry.Options{
 					ClientProvider: cpClientProvider,
@@ -363,16 +373,10 @@ output "secret_note" {
 				})
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-				return legacybridge.NewNodeActor(legacybridge.NodeOptions{
-					ClientProvider:    cpClientProvider,
-					SlotRetryInterval: 150 * time.Millisecond,
-					Hooks:             sofahooks.New(),
-					Domain:            sofahooks.New(),
-				})
-			})
-			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 				return genmerge.NewMergeActor(genmerge.Options{
 					ClientProvider:    cpClientProvider,
+					TaskClient:        nibClient,
+					BlobStore:         blobStore,
 					SlotRetryInterval: 150 * time.Millisecond,
 				})
 			})
@@ -387,12 +391,25 @@ output "secret_note" {
 					BlobStore:         blobStore,
 					BundleCacheRoot:   filepath.Join(rootDir, "bundle-cache"),
 					ReconcileInterval: 250 * time.Millisecond,
+					GitAdapter:        gitAdapter,
+					TaskDispatcher:    taskDispatcher,
+					NibClient:         nibClient,
+					DecisionClient:    nibClient,
 				})
 			})
-			return wd.RegisterHandlers(svc)
+			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+				return gentask.NewTaskActor(gentask.Options{
+					ClientProvider:    cpClientProvider,
+					ReminderScheduler: reminders,
+					Releaser:          gentask.InvokerClaimReleaser{Invoker: invoker},
+					HasDaprClient:     true,
+				})
+			})
+			return nil
 		},
 	})
 	require.NoError(t, err)
+	mountServerITNibWorkerRoutes(t, srv.InternalHandler(), worker)
 
 	mgrCP, err := daprhost.NewManager(daprhost.Options{
 		StateDir:             filepath.Join(rootDir, "cp-state"),
@@ -415,9 +432,10 @@ output "secret_note" {
 		_ = mgrCP.Stop(context.Background())
 	}()
 
-	require.NoError(t, wd.Start(ctx))
+	workerCancel := waitServerITWorkerRegistered(t, worker, regClient, ctx, nibPlane.dispatcher)
 	defer func() {
-		_ = wd.Stop(context.Background())
+		worker.Stop()
+		workerCancel()
 	}()
 
 	publicBase := "http://" + srv.PublicAddr()
@@ -636,7 +654,8 @@ output "secret_note" {
 	assert.Error(t, checkCmd.Run(), "intermediate work branch %s must be deleted", workBranch)
 
 	// Explicit orderly teardown so zero orphan scheduler/daprd processes remain.
-	require.NoError(t, wd.Stop(ctx))
+	worker.Stop()
+	workerCancel()
 	require.NoError(t, mgrCP.Stop(ctx))
 	require.NoError(t, srv.Stop(ctx))
 }
@@ -1069,79 +1088,68 @@ merge "integrate" {
 
 	counting := &countingBackend{Backend: server.NewDaprBackend(cpClientProvider)}
 
-	cpAdapter := &dynamicCPAdapter{provider: cpClientProvider}
-	wd, err := legacybridge.NewWorkerDaemon(legacybridge.WorkerDaemonOptions{
-		ProcessID:      "proc-srv-it-async-1",
-		AppID:          "sofa-cp-server-it-async",
-		FixedAppID:     "sofa-cp-server-it-async",
-		DevMode:        true,
-		MaxConcurrency: 4,
-		Arch:           "linux/amd64",
-		// Merge nodes claim the wontonsched default floor demand (1000m / 1GiB), so the fake
-		// process must advertise real capacity or its claim is queued forever.
-		TotalMilliCPU:          16000,
-		AllocatableMilliCPU:    16000,
-		TotalMemoryBytes:       32 << 30,
-		AllocatableMemoryBytes: 32 << 30,
-		Registry:               cpAdapter,
-		PubSub:                 cpAdapter,
-		BlobStore:              blobStore,
-		NodeReporter:           cpAdapter,
-		MergeReporter:          &itMergeReporter{provider: cpClientProvider},
-		HeartbeatInterval:      200 * time.Millisecond,
-		TempDir:                filepath.Join(rootDir, "worker-tmp"),
-		NodeExecutor: &runner.SofaNodeExecutor{
-			BlobStore: blobStore,
-			DepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-				c := cpClientProvider()
-				remoteCP, cpErr := run.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
-				if cpErr != nil {
-					return runner.WorkerRunnerDeps{}, cpErr
-				}
-				sliceFile := itSliceFileName(req.NodeAddr)
-				return runner.WorkerRunnerDeps{
-					ControlPlane:  remoteCP,
-					GitAdapter:    git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv}),
-					BlobStore:     blobStore,
-					SandboxEngine: &itSandboxEngine{},
-					SessionLauncher: itLauncherFunc(func(_ context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
-						wsDir := launchReq.MountLayout.HostWorkspaceDir
-						opener := &itOpener{
-							onOpen: func(cfg harnessruntime.SessionConfig) harnessruntime.Session {
-								return &itSession{
-									id:  "srv-it-async-sess",
-									cfg: cfg,
-									onTurn: func(_ string, scfg harnessruntime.SessionConfig, onEvent func(harnessruntime.Event)) (harnessruntime.TurnSummary, error) {
-										if onEvent != nil {
-											onEvent(harnessruntime.Event{
-												EventID: "it-async-msg",
-												Kind:    harnessruntime.EventAssistantMessageDelta,
-												Text:    "writing " + sliceFile,
-											})
-										}
-										require.NoError(t, os.MkdirAll(filepath.Join(wsDir, "slices"), 0o755))
-										require.NoError(t, os.WriteFile(filepath.Join(wsDir, sliceFile), []byte(sliceFile+"\n"), 0o644))
-										raw, mErr := json.Marshal(map[string]string{"summary": sliceFile + " ready"})
-										require.NoError(t, mErr)
-										h := scfg.ToolHandlers[session.ToolSofaCompleteWork]
-										require.NotNil(t, h)
-										out, tErr := h(context.Background(), harnessruntime.ToolInvocation{
-											ToolCallID:    "tc-complete",
-											ToolName:      session.ToolSofaCompleteWork,
-											ArgumentsJSON: raw,
-										})
-										require.NoError(t, tErr)
-										require.Empty(t, out.HandlerError)
-										return harnessruntime.TurnSummary{}, nil
-									},
-								}
-							},
+	clock := func() time.Time { return time.Now().UTC() }
+	nibPlane := startServerITNibPlane(t, ctx, cpClientProvider, blobStore, clock)
+	nibClient := nibPlane.client
+	launcher := itLauncherFunc(func(ctx context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
+		sliceFile := itSliceFileName(itServerPayloadFromCtx(ctx).NodeAddr)
+		wsDir := launchReq.MountLayout.HostWorkspaceDir
+		opener := &itOpener{
+			onOpen: func(cfg harnessruntime.SessionConfig) harnessruntime.Session {
+				return &itSession{
+					id:  "srv-it-async-sess",
+					cfg: cfg,
+					onTurn: func(_ string, scfg harnessruntime.SessionConfig, onEvent func(harnessruntime.Event)) (harnessruntime.TurnSummary, error) {
+						if onEvent != nil {
+							onEvent(harnessruntime.Event{
+								EventID: "it-async-msg",
+								Kind:    harnessruntime.EventAssistantMessageDelta,
+								Text:    "writing " + sliceFile,
+							})
 						}
-						return &itSessionHandle{opener: opener}, nil
-					}),
-				}, nil
+						require.NoError(t, os.MkdirAll(filepath.Join(wsDir, "slices"), 0o755))
+						require.NoError(t, os.WriteFile(filepath.Join(wsDir, sliceFile), []byte(sliceFile+"\n"), 0o644))
+						raw, mErr := json.Marshal(map[string]string{"summary": sliceFile + " ready"})
+						require.NoError(t, mErr)
+						h := scfg.ToolHandlers[session.ToolSofaCompleteWork]
+						require.NotNil(t, h)
+						out, tErr := h(context.Background(), harnessruntime.ToolInvocation{
+							ToolCallID:    "tc-complete",
+							ToolName:      session.ToolSofaCompleteWork,
+							ArgumentsJSON: raw,
+						})
+						require.NoError(t, tErr)
+						require.Empty(t, out.HandlerError)
+						return harnessruntime.TurnSummary{}, nil
+					},
+				}
 			},
+		}
+		return &itSessionHandle{opener: opener}, nil
+	})
+	executors := newServerITExecutors(t, blobStore, gitAdapter, launcher)
+	regClient := &itServerSignalRegistryClient{
+		DaprRegistryClient: nibworker.DaprRegistryClient{ClientProvider: cpClientProvider},
+		registered:         make(chan struct{}),
+	}
+	worker, err := nibworker.NewTaskWorker(nibworker.Options{
+		ProcessID: "proc-srv-it-async-1",
+		AppID:     "sofa-cp-server-it-async",
+		Executors: executors,
+		Capacity: nibworker.Capacity{
+			MaxConcurrency:         4,
+			Arch:                   "linux/amd64",
+			TotalMilliCPU:          16000,
+			AllocatableMilliCPU:    16000,
+			TotalMemoryBytes:       32 << 30,
+			AllocatableMemoryBytes: 32 << 30,
+			AllowHostSandbox:       true,
 		},
+		HeartbeatInterval: 200 * time.Millisecond,
+		Registry:          regClient,
+		Tasks:             nibworker.DaprTaskClient{ClientProvider: cpClientProvider},
+		BlobStore:         blobStore,
+		Clock:             clock,
 	})
 	require.NoError(t, err)
 
@@ -1154,6 +1162,7 @@ merge "integrate" {
 		Backend:      server.NewCachingBackend(counting, server.StateCacheOptions{}),
 		RelayBus:     relayBus,
 		BlobStore:    blobStore,
+		NibClient:    nibClient,
 		RunDefaults: server.RunStartDefaults{
 			RequiredArch: "linux/amd64",
 		},
@@ -1161,6 +1170,8 @@ merge "integrate" {
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 				return actorcfg.NewConfigActor(cpClientProvider)
 			})
+			reminders := &nibserver.DaprReminderScheduler{ClientProvider: cpClientProvider}
+			invoker := &nibserver.DaprActorInvoker{ClientProvider: cpClientProvider}
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 				return genregistry.NewProcessRegistryActor(genregistry.Options{
 					ClientProvider:  cpClientProvider,
@@ -1170,17 +1181,10 @@ merge "integrate" {
 				})
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-				return legacybridge.NewNodeActor(legacybridge.NodeOptions{
-					Hooks:             sofahooks.New(),
-					Domain:            sofahooks.New(),
-					ClientProvider:    cpClientProvider,
-					SlotRetryInterval: 150 * time.Millisecond,
-					RelayPublisher:    relayBus,
-				})
-			})
-			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 				return genmerge.NewMergeActor(genmerge.Options{
 					ClientProvider:    cpClientProvider,
+					TaskClient:        nibClient,
+					BlobStore:         blobStore,
 					SlotRetryInterval: 150 * time.Millisecond,
 					RelayPublisher:    relayBus,
 				})
@@ -1200,12 +1204,24 @@ merge "integrate" {
 					GitAdapter:        gitAdapter,
 					TaskDispatcher:    taskDispatcher,
 					ReconcileInterval: 250 * time.Millisecond,
+					NibClient:         nibClient,
+					DecisionClient:    nibClient,
 				})
 			})
-			return wd.RegisterHandlers(svc)
+			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+				return gentask.NewTaskActor(gentask.Options{
+					ClientProvider:    cpClientProvider,
+					ReminderScheduler: reminders,
+					Releaser:          gentask.InvokerClaimReleaser{Invoker: invoker},
+					RelayPublisher:    relayBus,
+					HasDaprClient:     true,
+				})
+			})
+			return nil
 		},
 	})
 	require.NoError(t, err)
+	mountServerITNibWorkerRoutes(t, srv.InternalHandler(), worker)
 
 	mgrCP, err := daprhost.NewManager(daprhost.Options{
 		StateDir:             filepath.Join(rootDir, "cp-state"),
@@ -1228,9 +1244,10 @@ merge "integrate" {
 		_ = mgrCP.Stop(context.Background())
 	}()
 
-	require.NoError(t, wd.Start(ctx))
+	workerCancel := waitServerITWorkerRegistered(t, worker, regClient, ctx, nibPlane.dispatcher)
 	defer func() {
-		_ = wd.Stop(context.Background())
+		worker.Stop()
+		workerCancel()
 	}()
 
 	publicBase := "http://" + srv.PublicAddr()
@@ -1518,6 +1535,7 @@ merge "integrate" {
 	require.NoError(t, srv.StopPublic(drainCtx), "StopPublic must be idempotent")
 	require.NoError(t, srv.Stop(drainCtx))
 
-	require.NoError(t, wd.Stop(ctx))
+	worker.Stop()
+	workerCancel()
 	require.NoError(t, mgrCP.Stop(ctx))
 }

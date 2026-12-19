@@ -35,12 +35,14 @@ func (w *TaskWorker) runTask(act *activeTask) {
 	defer act.clearSecrets()
 	defer act.closeProxy()
 	defer w.finalizePauseHandoff(act)
+	defer w.cleanupSidecarNode(act)
 	rt := newTaskRuntime(w, act)
 	defer rt.closeHostHelper()
 	defer rt.finalizeEvents()
 	if !w.beginExecution(act) {
 		return
 	}
+	w.registerSidecarNode(act)
 	w.emitTaskStarted(act)
 	outcome, execErr := w.executors.Execute(act.ctx, act.assign, rt)
 	rt.finalizeEvents()
@@ -469,29 +471,58 @@ type taskRuntime struct {
 	cp         *taskCheckpointStore
 	secrets    *secrets.ResolvedSecrets
 	events     *scrubbingEventSink
+	archive    *nodeLogArchiveSink
 	proxy      *llmproxy.Attempt
 	sessions   *executor.SessionRegistry
 	hostHelper *hostHelperState
+	blobStore  blob.Store
 }
 
 func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
+	var archive *nodeLogArchiveSink
+	runID, nodeAddr, epoch := assignmentRouting(act.assign)
+	store := w.opts.BlobStore
+	if store == nil && w.opts.TaskBlobStore != nil && runID != "" && nodeAddr != "" {
+		ctx := act.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		resolveCtx := contextWithTaskAssignmentScope(ctx, act.assign.Generation, act.assign.Attempt, act.assign.LeaseID)
+		resolved, err := w.opts.TaskBlobStore(resolveCtx, runID, nodeAddr, epoch)
+		if err != nil {
+			w.warnf("resolve task blob store: %v", err)
+		} else {
+			store = resolved
+		}
+	}
+	sofaAdapter := w.opts.SofaTaskAdapter
+	if sofaAdapter && runID != "" && nodeAddr != "" {
+		archive = newNodeLogArchiveSink(store, w.opts.Clock, w.processID, runID, nodeAddr, epoch)
+	}
 	rt := &taskRuntime{
 		worker:     w,
 		active:     act,
 		assign:     act.assign,
 		pauseCh:    act.pauseCh,
 		secrets:    act.secrets,
-		events:     newScrubbingEventSink(newTaskRuntimeEventSink(w, act), act.secrets),
+		events:     newScrubbingEventSink(newTaskRuntimeEventSink(w, act, archive), act.secrets),
+		archive:    archive,
 		proxy:      act.proxy,
 		sessions:   act.sessions,
 		hostHelper: newHostHelperState(),
+		blobStore:  store,
 	}
 	rt.cp = &taskCheckpointStore{
-		worker:  w,
-		act:     act,
-		assign:  act.assign,
-		lastSeq: act.assign.CheckpointSeq,
-		secrets: act.secrets,
+		worker:       w,
+		act:          act,
+		assign:       act.assign,
+		store:        store,
+		runID:        runID,
+		nodeAddr:     nodeAddr,
+		epoch:        epoch,
+		canonicalKey: sofaAdapter && runID != "" && nodeAddr != "",
+		lastSeq:      act.assign.CheckpointSeq,
+		secrets:      act.secrets,
 	}
 	return rt
 }
@@ -596,12 +627,19 @@ func (r *taskRuntime) Events() executor.EventSink {
 }
 
 func (r *taskRuntime) finalizeEvents() {
-	if r.events == nil {
+	if r.events == nil && r.archive == nil {
 		return
 	}
 	ctx, cancel := protocol.NewStepContext(context.Background(), protocol.DefaultStepRPCTimeout)
 	defer cancel()
-	_ = r.events.Finalize(ctx)
+	if r.events != nil {
+		_ = r.events.Finalize(ctx)
+	}
+	if r.archive != nil {
+		if err := r.archive.finalize(ctx); err != nil {
+			r.worker.warnf("node log archive failed: %v", err)
+		}
+	}
 }
 
 func (r *taskRuntime) Secrets() executor.SecretAccess {
@@ -612,10 +650,10 @@ func (r *taskRuntime) Secrets() executor.SecretAccess {
 }
 
 func (r *taskRuntime) Artifacts() executor.ArtifactStore {
-	if r.worker.opts.BlobStore == nil {
+	if r.blobStore == nil {
 		return nil
 	}
-	return blobArtifactStore{Store: r.worker.opts.BlobStore}
+	return blobArtifactStore{Store: r.blobStore}
 }
 
 type blobArtifactStore struct {
@@ -623,12 +661,17 @@ type blobArtifactStore struct {
 }
 
 type taskCheckpointStore struct {
-	worker  *TaskWorker
-	act     *activeTask
-	assign  executor.AssignedTask
-	mu      sync.Mutex
-	lastSeq uint64
-	secrets *secrets.ResolvedSecrets
+	worker       *TaskWorker
+	act          *activeTask
+	assign       executor.AssignedTask
+	store        blob.Store
+	runID        string
+	nodeAddr     string
+	epoch        uint64
+	canonicalKey bool
+	mu           sync.Mutex
+	lastSeq      uint64
+	secrets      *secrets.ResolvedSecrets
 }
 
 func (s *taskCheckpointStore) Save(ctx context.Context, cp executor.Checkpoint) (uint64, error) {
@@ -695,15 +738,23 @@ func (s *taskCheckpointStore) persistBlob(ctx context.Context, cp executor.Check
 	if len(cp.Data) == 0 {
 		return key, cp.OutcomeDigest, nil
 	}
-	if s.worker.opts.BlobStore == nil {
+	store := s.store
+	if store == nil && s.worker != nil {
+		store = s.worker.opts.BlobStore
+	}
+	if store == nil {
 		return "", "", ErrNoBlobStore
 	}
 	if key == "" {
-		key = fmt.Sprintf("%s/g%d-a%d/checkpoints/%d.json", s.assign.TaskID, s.assign.Generation, s.assign.Attempt, seq)
+		if s.canonicalKey {
+			key = checkpointBlobKey(s.runID, s.nodeAddr, s.epoch, seq)
+		} else {
+			key = fmt.Sprintf("%s/g%d-a%d/checkpoints/%d.json", s.assign.TaskID, s.assign.Generation, s.assign.Attempt, seq)
+		}
 	}
 	sum := sha256.Sum256(cp.Data)
 	digest := hex.EncodeToString(sum[:])
-	meta, err := s.worker.opts.BlobStore.Put(ctx, key, bytes.NewReader(cp.Data), digest)
+	meta, err := store.Put(ctx, key, bytes.NewReader(cp.Data), digest)
 	if err != nil {
 		return "", "", err
 	}

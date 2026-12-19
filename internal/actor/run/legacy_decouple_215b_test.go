@@ -12,12 +12,30 @@ import (
 )
 
 const (
-	legacyImportPrefix   = "github.com/lonegunmanb/sofa/" + "internal/" + "legacy/"
-	internalImportPrefix = "github.com/lonegunmanb/sofa/" + "internal/"
+	legacyImportPrefix       = "github.com/lonegunmanb/sofa/" + "internal/" + "legacy/"
+	legacyBridgeImportPrefix = "github.com/lonegunmanb/sofa/" + "internal/" + "legacy" + "bridge"
+	internalImportPrefix     = "github.com/lonegunmanb/sofa/" + "internal/"
+	legacyRelDir             = "internal/" + "legacy"
+	legacyBridgeRelDir       = "internal/" + "legacy" + "bridge"
 )
 
-func TestSlice215bNoLegacyImportsOutsideLegacy(t *testing.T) {
+var removedLegacyAliasFiles = []string{
+	"internal/action/runtime/alias_nib.go",
+	"internal/git/alias_nib.go",
+	"internal/worker/runner/alias_nib.go",
+	"internal/cli/alias_nib.go",
+	"internal/examples/minimal_domain/alias_nib.go",
+	"internal/server/alias_nib.go",
+}
+
+func TestSlice215cNoLegacyStackOrAliases(t *testing.T) {
 	root := repoRootForSlice215b(t)
+	for _, removed := range append([]string{legacyRelDir, legacyBridgeRelDir}, removedLegacyAliasFiles...) {
+		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(removed))); !os.IsNotExist(err) {
+			t.Errorf("removed legacy path %s must not exist (stat err: %v)", removed, err)
+		}
+	}
+	needle := "internal/" + "legacy"
 	var offenders []string
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -37,14 +55,23 @@ func TestSlice215bNoLegacyImportsOutsideLegacy(t *testing.T) {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		if strings.HasPrefix(rel, "internal/legacy/") || entry.Name() == "alias_nib.go" {
+		if entry.Name() == "alias_nib.go" {
+			offenders = append(offenders, rel)
 			return nil
 		}
-		found, err := fileImportsPrefix(path, legacyImportPrefix)
+		foundLegacy, err := fileImportsPrefix(path, legacyImportPrefix)
 		if err != nil {
 			return err
 		}
-		if found {
+		foundBridge, err := fileImportsPrefix(path, legacyBridgeImportPrefix)
+		if err != nil {
+			return err
+		}
+		raw, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		if foundLegacy || foundBridge || strings.Contains(string(raw), needle) {
 			offenders = append(offenders, rel)
 		}
 		return nil
@@ -53,7 +80,7 @@ func TestSlice215bNoLegacyImportsOutsideLegacy(t *testing.T) {
 		t.Fatalf("walk repo: %v", err)
 	}
 	if len(offenders) > 0 {
-		t.Fatalf("non-legacy packages still import internal/legacy: %v", offenders)
+		t.Fatalf("source files must not reference the removed legacy stack: %v", offenders)
 	}
 }
 

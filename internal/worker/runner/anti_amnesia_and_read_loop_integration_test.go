@@ -5,23 +5,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/lonegunmanb/sofa/internal/legacybridge"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/dapr/go-sdk/service/common"
 	"github.com/lonegunmanb/sofa/internal/session"
 	runner "github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
-	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/redact"
 	nibsession "github.com/lonegunmanb/sofa/nib/session"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1143,9 +1142,13 @@ func matrixScenario6Turn(
 ) (harnessruntime.TurnSummary, error) {
 	delta := strings.Repeat("r", 600)
 	for i := 0; i < 40000; i++ {
+		text := delta
+		if i == 0 {
+			text += " " + matrixScenario6RedactionSecret
+		}
 		onEvent(harnessruntime.Event{
 			Kind:        harnessruntime.EventAssistantReasoningDelta,
-			Text:        delta,
+			Text:        text,
 			MessageID:   "reason-flood",
 			SessionRole: "worker",
 			Round:       1,
@@ -1166,59 +1169,27 @@ func matrixScenario6Turn(
 	return harnessruntime.TurnSummary{TurnID: "flood-turn", FinalContent: "done"}, nil
 }
 
-func matrixScenario6Executor(
-	t *testing.T,
-	store blob.Store,
-	template, baseSHA string,
-	opener *matrixOpener,
-) *runner.SofaNodeExecutor {
+func matrixScenario6Request(t *testing.T, baseSHA string) runner.NodeExecutionRequest {
 	t.Helper()
-	return &runner.SofaNodeExecutor{
-		BlobStore: store,
-		DepsProvider: func(_ context.Context, _ runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-			cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1})
-			if err != nil {
-				return runner.WorkerRunnerDeps{}, err
-			}
-			fakeGit := newFakeGitAdapter(baseSHA)
-			fakeGit.nextCommitSHAs = []string{shaCkpt1}
-			fakeGit.onPrepare = func(destDir string) { matrixPrepareRepoAt(t, destDir, template) }
-			launcher := &scriptedSessionLauncher{openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
-				func(string, runner.SessionLaunchRequest) harnessruntime.Opener { return opener },
-			}}
-			return runner.WorkerRunnerDeps{
-				ControlPlane:    cp,
-				GitAdapter:      &hostFakeGitAdapter{fakeGitAdapter: fakeGit},
-				SandboxEngine:   &mockSandboxEngine{},
-				SessionLauncher: launcher,
-			}, nil
+	return runner.NodeExecutionRequest{
+		RunID:       "run-matrix-log",
+		NodeAddr:    "worker.log",
+		Epoch:       1,
+		RepoURL:     "https://example.invalid/repo.git",
+		BasedSource: "main",
+		BaseSHA:     baseSHA,
+		Worker: workerspec.Config{
+			Sandbox:      baseSandboxRef("host"),
+			Harness:      baseHarnessRef("copilot"),
+			Model:        "gpt-5",
+			SystemPrompt: cty.StringVal("sys"),
+			Prompt:       cty.StringVal("emit reasoning flood"),
 		},
-	}
-}
-
-func matrixScenario6Request(t *testing.T, baseSHA string) runner.ExecuteNodeRequest {
-	t.Helper()
-	workerRaw, err := json.Marshal(workerspec.Config{
-		Sandbox:      baseSandboxRef("host"),
-		Harness:      baseHarnessRef("copilot"),
-		Model:        "gpt-5",
-		SystemPrompt: cty.StringVal("sys"),
-		Prompt:       cty.StringVal("emit reasoning flood"),
-	})
-	require.NoError(t, err)
-	return runner.ExecuteNodeRequest{
-		ProcessID:      "proc-matrix-log",
-		LeaseID:        "lease-matrix-log",
-		RunID:          "run-matrix-log",
-		NodeAddr:       "worker.log",
-		Epoch:          1,
-		RepoURL:        "https://example.invalid/repo.git",
-		BasedSource:    "main",
-		BaseSHA:        baseSHA,
-		Worker:         workerRaw,
 		Sandboxes:      hostSandboxes(),
 		Harnesses:      hostHarnesses(),
 		ModelProviders: testProviders(),
+		TempRoot:       t.TempDir(),
+		HostOS:         runtime.GOOS,
 	}
 }
 
@@ -1226,39 +1197,17 @@ func TestAntiAmnesiaScenario06ReasoningFloodLogArchive(t *testing.T) {
 	ctx := context.Background()
 	template := matrixInitRepo(t, map[string]string{"internal/app.go": "package internal\n"})
 	baseSHA := matrixGit(t, template, "rev-parse", "HEAD")
-	store, err := blob.NewLocalStore(t.TempDir())
+	blobDir := t.TempDir()
+	store, err := blob.NewLocalStore(blobDir)
 	require.NoError(t, err)
-	reporter := &matrixNodeReporter{}
 	sess := newMatrixSession("log-flood", matrixScenario6Turn)
 	opener := &matrixOpener{
 		caps:     harnessruntime.Capabilities{HarnessName: "matrix-log", SupportsPostToolContext: true, SupportsSessionResume: true},
 		sessions: []*matrixSession{sess},
 	}
 	req := matrixScenario6Request(t, baseSHA)
-	svc := &matrixServiceStub{}
-	d, err := legacybridge.NewWorkerDaemon(legacybridge.WorkerDaemonOptions{
-		ProcessID:         req.ProcessID,
-		AppID:             "sofa-worker-" + req.ProcessID,
-		MaxConcurrency:    registry.DefaultWorkerMaxConcurrency,
-		Arch:              "linux/amd64",
-		AllowHostSandbox:  true,
-		Registry:          matrixRegistryStub{},
-		PubSub:            matrixPubSubStub{},
-		BlobStore:         store,
-		NodeReporter:      reporter,
-		NodeExecutor:      matrixScenario6Executor(t, store, template, baseSHA, opener),
-		TempDir:           t.TempDir(),
-		LogFlushInterval:  time.Hour,
-		HeartbeatInterval: 10 * time.Second,
-	})
-	require.NoError(t, err)
-	require.NoError(t, d.RegisterHandlers(svc))
-	resp := matrixInvokeStartNode(t, svc, req)
-	require.True(t, resp.Accepted)
-	require.Eventually(t, func() bool { return reporter.count() >= 1 }, 30*time.Second, 20*time.Millisecond)
-	reports := reporter.snapshot()
-	require.Len(t, reports, 1)
-	assert.Equal(t, runner.StatusSucceeded, reports[0].Outcome.Status, reports[0].ErrMessage)
+	matrixExecuteScenario06ThroughTaskWorker(t, ctx, store, template, baseSHA, opener, req)
+
 	events := matrixArchivedEvents(t, ctx, store, req.RunID, req.NodeAddr, req.Epoch)
 	counts, reasoningTruncated := matrixArchivedSummary(events)
 	assert.True(t, reasoningTruncated, "40,000 reasoning deltas must engage the 4 MiB reasoning sub-quota")
@@ -1267,6 +1216,18 @@ func TestAntiAmnesiaScenario06ReasoningFloodLogArchive(t *testing.T) {
 	assert.Equal(t, 1, counts["tool_execution_complete"])
 	assert.Equal(t, 1, counts["assistant_message"])
 	matrixAssertArchivedFramesIntact(t, events)
+	archivedText := ""
+	for _, ev := range events {
+		archivedText += ev.Text + " " + ev.Error + " "
+		assert.NotContains(t, ev.Text, matrixScenario6RedactionSecret)
+		assert.NotContains(t, ev.Error, matrixScenario6RedactionSecret)
+	}
+	assert.Contains(t, archivedText, redact.Placeholder, "the injected sentinel must be archived in redacted form")
+
+	fresh, err := blob.NewLocalStore(blobDir)
+	require.NoError(t, err)
+	freshEvents := matrixArchivedEvents(t, ctx, fresh, req.RunID, req.NodeAddr, req.Epoch)
+	assert.Equal(t, len(events), len(freshEvents), "a fresh reader over the same backing store must read the same archive")
 }
 
 func matrixArchivedEvents(t *testing.T, ctx context.Context, store blob.Store, runID, nodeAddr string, epoch uint64) []runner.LogEvent {
@@ -1616,82 +1577,4 @@ func TestAntiAmnesiaScenario10BlindDenyTwoStrikePreemption(t *testing.T) {
 	assert.Contains(t, secondPrompt, "Read-only exploration quota exhausted")
 	assert.Equal(t, 1, strings.Count(secondPrompt, "Read-only exploration quota exhausted"),
 		"deduplicated deny reasons must appear once in the next-turn prompt")
-}
-
-// ---------------------------------------------------------------------------
-// Daemon stubs for scenario 6
-// ---------------------------------------------------------------------------
-
-type matrixRegistryStub struct{}
-
-func (matrixRegistryStub) RegisterProcess(context.Context, *registry.RegisterProcessReq) (*registry.RegisterProcessResp, error) {
-	return &registry.RegisterProcessResp{Registered: true, Status: registry.StatusHealthy}, nil
-}
-
-func (matrixRegistryStub) Heartbeat(context.Context, *registry.HeartbeatReq) (*registry.HeartbeatResp, error) {
-	return &registry.HeartbeatResp{Status: registry.StatusHealthy}, nil
-}
-
-func (matrixRegistryStub) ReleaseSlot(context.Context, *registry.ReleaseSlotReq) (*registry.ReleaseSlotResp, error) {
-	return &registry.ReleaseSlotResp{Released: true}, nil
-}
-
-type matrixPubSubStub struct{}
-
-func (matrixPubSubStub) PublishEvent(context.Context, string, string, any) error { return nil }
-
-type matrixNodeReporter struct {
-	mu      sync.Mutex
-	reports []runner.NodeOutcomeReport
-}
-
-func (r *matrixNodeReporter) ReportNodeOutcome(_ context.Context, report runner.NodeOutcomeReport) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.reports = append(r.reports, report)
-	return nil
-}
-
-func (r *matrixNodeReporter) count() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.reports)
-}
-
-func (r *matrixNodeReporter) snapshot() []runner.NodeOutcomeReport {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]runner.NodeOutcomeReport(nil), r.reports...)
-}
-
-type matrixServiceStub struct {
-	common.Service
-	handlers map[string]common.ServiceInvocationHandler
-}
-
-func (s *matrixServiceStub) AddServiceInvocationHandler(route string, fn common.ServiceInvocationHandler) error {
-	if s.handlers == nil {
-		s.handlers = make(map[string]common.ServiceInvocationHandler)
-	}
-	s.handlers[route] = fn
-	return nil
-}
-
-func matrixInvokeStartNode(t *testing.T, svc *matrixServiceStub, req runner.ExecuteNodeRequest) runner.StartNodeResponse {
-	t.Helper()
-	handler, ok := svc.handlers["start_node"]
-	require.True(t, ok, "start_node handler must be registered")
-	raw, err := json.Marshal(req)
-	require.NoError(t, err)
-	out, err := handler(context.Background(), &common.InvocationEvent{
-		Verb:        "POST",
-		ContentType: "application/json",
-		Data:        raw,
-	})
-	require.NoError(t, err)
-	var resp runner.StartNodeResponse
-	if out != nil && len(out.Data) > 0 {
-		require.NoError(t, json.Unmarshal(out.Data, &resp))
-	}
-	return resp
 }
