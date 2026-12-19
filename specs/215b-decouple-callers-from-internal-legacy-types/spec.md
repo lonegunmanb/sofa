@@ -38,8 +38,8 @@ actor state machines, JSON wire field names, or CLI behavior.
 ## 4. Core Contracts & Acceptance Criteria
 
 1. `rg -n 'internal/legacy/' --glob '*.go'` reports zero Go import/reference hits outside
-   `internal/legacy/**` (except comments, if any; `*/alias_nib.go` has no legacy import
-   once updated or removed), while `internal/legacy/**` continues to compile.
+   `internal/legacy/**` and transitional `*/alias_nib.go` files, while
+   `internal/legacy/**` continues to compile.
 2. Every moved DTO keeps identical field names, JSON/HCL tags, constants, and method
    behavior. No response field, CLI flag, or error sentinel is dropped.
 3. Negative/adversarial and backward-compatibility tests cover:
