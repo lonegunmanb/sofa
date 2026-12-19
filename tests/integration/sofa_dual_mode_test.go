@@ -31,7 +31,7 @@ const dualModeTestTimeout = 6 * time.Minute
 type managedProcess struct {
 	cmd    *exec.Cmd
 	output *lockedBuffer
-	done   chan error
+	done   chan struct{}
 }
 
 func (p *managedProcess) String() string {
@@ -49,8 +49,11 @@ func startManagedProcess(t *testing.T, name, binary string, args, env []string) 
 	cmd.Stdout = out
 	cmd.Stderr = out
 	require.NoError(t, cmd.Start(), "start %s", name)
-	proc := &managedProcess{cmd: cmd, output: out, done: make(chan error, 1)}
-	go func() { proc.done <- cmd.Wait() }()
+	proc := &managedProcess{cmd: cmd, output: out, done: make(chan struct{}, 1)}
+	go func() {
+		_ = cmd.Wait()
+		proc.done <- struct{}{}
+	}()
 	t.Cleanup(func() { stopManagedProcess(proc) })
 	return proc
 }
@@ -526,12 +529,10 @@ func assertArtifactZipContent(t *testing.T, blobDir, runID string) {
 	reader, err := zip.OpenReader(matches[0])
 	require.NoError(t, err)
 	defer func() { _ = reader.Close() }()
-	foundPayload := false
 	for _, entry := range reader.File {
 		if entry.Name != "payload" {
 			continue
 		}
-		foundPayload = true
 		file, openErr := entry.Open()
 		require.NoError(t, openErr)
 		raw, readErr := io.ReadAll(file)
@@ -542,7 +543,7 @@ func assertArtifactZipContent(t *testing.T, blobDir, runID string) {
 		require.Contains(t, string(raw), `"status":"ok"`)
 		return
 	}
-	require.True(t, foundPayload, "artifact zip %s did not contain a payload entry", matches[0])
+	t.Fatalf("artifact zip %s did not contain a payload entry", matches[0])
 }
 
 func TestSofaDualModeEmbeddedDevRealRun(t *testing.T) {

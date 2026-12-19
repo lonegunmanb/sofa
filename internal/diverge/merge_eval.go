@@ -2,6 +2,7 @@ package diverge
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -205,7 +206,7 @@ func prepareOverrideBody(
 	}
 	guardDiags := overrideGuards(req, kind, name, wrapped, offset, overrideBody, originalBody, originalWorker, originalItems, originalMerge)
 	selfDiags := validateSelfReferences(overrideBody, req.NodeAddr, offset)
-	diags := append(guardDiags, selfDiags...)
+	diags := slices.Concat(guardDiags, selfDiags)
 	if hasDiagnostics(diags) {
 		return nil, offset, diags
 	}

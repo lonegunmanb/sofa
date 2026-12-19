@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -231,7 +232,7 @@ func (f *writeFakeService) MCPUpdateWorkerTaints(_ context.Context, q mcpserver.
 	next := append([]string{}, q.Taints...)
 	switch q.Mode {
 	case "add":
-		next = append(previous, q.Taints...)
+		next = slices.Concat(previous, q.Taints)
 	case "remove":
 		keep := make([]string, 0, len(previous))
 		for _, token := range previous {

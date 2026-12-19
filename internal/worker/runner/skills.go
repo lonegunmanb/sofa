@@ -578,8 +578,6 @@ func parseSkillFrontmatterName(content, fallbackDirName string) string {
 			return fallbackDirName
 		}
 		block = rest[:endIdx]
-	} else if strings.HasPrefix(rest, "---") && (len(rest) == 3 || rest[3] == '\n') {
-		return fallbackDirName
 	} else {
 		return fallbackDirName
 	}

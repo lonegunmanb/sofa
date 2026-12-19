@@ -27,9 +27,7 @@ var (
 	physicalInterfaceIPFn = detectFirstPhysicalInterfaceIP
 	hostInterfaces        = net.Interfaces
 	interfaceAddrs        = func(iface net.Interface) ([]net.Addr, error) { return iface.Addrs() }
-	defaultRouteDial      = func(network, address string, timeout time.Duration) (net.Conn, error) {
-		return net.DialTimeout(network, address, timeout)
-	}
+	defaultRouteDial      = net.DialTimeout
 )
 
 // virtualInterfacePrefixes are the container/VM bridge, overlay, and loopback interface families

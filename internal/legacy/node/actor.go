@@ -1202,21 +1202,22 @@ func applyReworkBaselineLocked(state *persistedNodeState, req *AdvanceForReworkR
 		dispatch.BaseAnchorRef = ""
 	}
 
-	if req.ClearCheckpoints {
+	switch {
+	case req.ClearCheckpoints:
 		if len(state.Checkpoints) > 0 || len(state.PreviousBaselineCheckpoints) > 0 || len(state.QCLedgerSnapshot) > 0 {
 			changed = true
 		}
 		state.Checkpoints = nil
 		state.PreviousBaselineCheckpoints = nil
 		state.QCLedgerSnapshot = nil
-	} else if baseChanged {
+	case baseChanged:
 		if len(state.Checkpoints) > 0 || len(state.QCLedgerSnapshot) > 0 {
 			changed = true
 		}
 		appendPreviousBaselineCheckpointsLocked(state, state.Checkpoints)
 		state.Checkpoints = nil
 		state.QCLedgerSnapshot = nil
-	} else if len(state.QCLedgerSnapshot) > 0 {
+	case len(state.QCLedgerSnapshot) > 0:
 		cleared, err := domain.ResetLedgerState(state.QCLedgerSnapshot)
 		if err == nil {
 			if !bytes.Equal(cleared, state.QCLedgerSnapshot) {

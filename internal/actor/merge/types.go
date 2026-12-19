@@ -80,6 +80,7 @@ const (
 )
 
 // CandidateTicket captures a single idempotent merge candidate request in the persistent FIFO queue.
+//
 // Deprecated: use mergeapi.CandidateTicket instead.
 type CandidateTicket = mergeapi.CandidateTicket
 
@@ -114,6 +115,7 @@ type RegisterManagedBranchReq struct {
 }
 
 // MergeCandidateNotification informs RunActor of a merge candidate's outcome (success, rework_source, or error).
+//
 // Deprecated: use mergeapi.MergeCandidateNotification instead.
 type MergeCandidateNotification = mergeapi.MergeCandidateNotification
 
@@ -156,6 +158,7 @@ type ReminderScheduler interface {
 }
 
 // EnqueueCandidateReq submits a candidate branch for serial integration onto the target branch.
+//
 // Deprecated: use mergeapi.EnqueueCandidateReq instead.
 type EnqueueCandidateReq = mergeapi.EnqueueCandidateReq
 
