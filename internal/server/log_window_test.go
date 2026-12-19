@@ -9,9 +9,8 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/stretchr/testify/require"
 )
 
@@ -23,7 +22,7 @@ import (
 // the bound below.
 func TestNodeLogTailStreamsLargeShardsWithoutBufferingThem(t *testing.T) {
 	srv, backend, store := newBoardTestServer(t, run.RunStatusRunning, false)
-	putBoardNode(backend, "worker.a", node.StatusRunning, 1)
+	putBoardNode(backend, "worker.a", run.StatusRunning, 1)
 	ctx := context.Background()
 
 	const (
@@ -33,7 +32,7 @@ func TestNodeLogTailStreamsLargeShardsWithoutBufferingThem(t *testing.T) {
 	record := strings.Repeat("x", recordBytes-1) + "\n"
 	newest := strings.TrimSuffix(record, "\n")
 	shardSize := recordCount * recordBytes
-	_, err := store.Put(ctx, daemon.NodeLogBlobKey("run-board", "worker.a", 1),
+	_, err := store.Put(ctx, runner.NodeLogBlobKey("run-board", "worker.a", 1),
 		strings.NewReader(strings.Repeat(record, recordCount)), "")
 	require.NoError(t, err)
 

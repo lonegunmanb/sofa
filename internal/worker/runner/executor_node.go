@@ -96,6 +96,9 @@ type ExecuteNodeRequest struct {
 }
 
 // ExecuteNodeResult is the outcome of one node execution.
+// StartNodeRequest is the daemon start_node payload; identical to ExecuteNodeRequest.
+type StartNodeRequest = ExecuteNodeRequest
+
 type ExecuteNodeResult = NodeOutcome
 
 // NodeExecutor runs exactly one node execution. It is the mandatory domain seam of the Worker

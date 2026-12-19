@@ -17,7 +17,6 @@ import (
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
@@ -784,14 +783,14 @@ func TestGeneratedMergeActor_EnqueueValidationAndCompatibilityReport(t *testing.
 
 	rig.client.getFn = rig.terminalGetFn("succeeded", nil)
 	resp := rig.enqueue("worker.a")
-	ack, err := rig.actor.ReportCandidateResult(rig.ctx, &daemon.MergeOutcomeReport{RequestID: resp.Ticket.RequestID})
+	ack, err := rig.actor.ReportCandidateResult(rig.ctx, &runner.MergeOutcomeReport{RequestID: resp.Ticket.RequestID})
 	require.NoError(t, err)
 	require.NotNil(t, ack)
 	assert.True(t, ack.Accepted)
 	assert.Equal(t, mergetypes.TicketStatusCompleted, ack.Status)
 	assert.Equal(t, testSHA2, ack.LatestTargetSHA)
 
-	stale, err := rig.actor.ReportCandidateResult(rig.ctx, &daemon.MergeOutcomeReport{RequestID: "unknown"})
+	stale, err := rig.actor.ReportCandidateResult(rig.ctx, &runner.MergeOutcomeReport{RequestID: "unknown"})
 	require.NoError(t, err)
 	assert.False(t, stale.Accepted)
 	assert.True(t, stale.IgnoredStale)

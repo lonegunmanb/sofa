@@ -12,8 +12,7 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
@@ -138,7 +137,7 @@ func (s *Server) publishNibTaskLog(event task.TaskEvent) {
 		return
 	}
 	s.hub.Publish(WSEvent{
-		Topic:     daemon.EventsTopic,
+		Topic:     runner.EventsTopic,
 		Type:      logEvent.Kind,
 		RunID:     logEvent.RunID,
 		NodeAddr:  logEvent.NodeAddr,
@@ -162,7 +161,7 @@ func (s *Server) publishNibTaskRunningStatus(event task.TaskEvent) {
 		Kind:     "node_status",
 		RunID:    event.RunID,
 		NodeAddr: event.NodeAddr,
-		Status:   string(node.StatusRunning),
+		Status:   string(run.StatusRunning),
 		Epoch:    event.Epoch,
 	})
 	if err != nil {
@@ -282,7 +281,7 @@ func (s *Server) stopNibTaskEventBridge() {
 	}
 }
 
-func taskEventToDaemonLog(event task.TaskEvent) daemon.LogEvent {
+func taskEventToDaemonLog(event task.TaskEvent) runner.LogEvent {
 	fields := parseTaskEventPayload(event.Payload)
 	kind := taskEventKind(event, fields)
 	role := fields.SessionRole
@@ -296,7 +295,7 @@ func taskEventToDaemonLog(event task.TaskEvent) daemon.LogEvent {
 	if errText == "" {
 		errText = fields.PauseReason
 	}
-	return daemon.LogEvent{
+	return runner.LogEvent{
 		Timestamp:   taskEventTimestamp(event),
 		RunID:       event.RunID,
 		NodeAddr:    event.NodeAddr,

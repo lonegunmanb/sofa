@@ -3,7 +3,7 @@ package run
 import (
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -16,7 +16,7 @@ func TestAfterStepSecretKeysCollectsEnvRefsAndSourceCredentials(t *testing.T) {
 		"GITHUB_TOKEN": tokenRef,
 		"DEPLOY_KEY":   sshRef,
 	}
-	creds := map[string]daemon.SourceCredential{
+	creds := map[string]runner.SourceCredential{
 		"source.private": {TokenRef: &tokenRef, SSHKeyRef: &sshRef},
 		"source.public":  {},
 	}
@@ -32,7 +32,7 @@ func TestAfterStepSecretKeysIgnoresEmptyInputs(t *testing.T) {
 	assert.Nil(t, afterStepSecretKeys(nil, nil))
 
 	empty := ""
-	assert.Nil(t, afterStepSecretKeys(map[string]string{}, map[string]daemon.SourceCredential{
+	assert.Nil(t, afterStepSecretKeys(map[string]string{}, map[string]runner.SourceCredential{
 		"source.a": {TokenRef: &empty, SSHKeyRef: &empty},
 	}))
 }
@@ -42,7 +42,7 @@ func TestAfterStepSecretKeysDeduplicatesOverlap(t *testing.T) {
 
 	shared := "SHARED_TOKEN"
 	refs := map[string]string{"TOKEN": shared, "OTHER": shared}
-	creds := map[string]daemon.SourceCredential{"source.a": {TokenRef: &shared}}
+	creds := map[string]runner.SourceCredential{"source.a": {TokenRef: &shared}}
 
 	assert.Equal(t, []string{"OTHER", "SHARED_TOKEN", "TOKEN"}, afterStepSecretKeys(refs, creds))
 }

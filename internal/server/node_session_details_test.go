@@ -15,9 +15,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/server"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/blob"
 )
 
@@ -25,7 +24,7 @@ const sessionDetailLogJSONL = `{"kind":"assistant_usage","session_role":"worker"
 {"kind":"assistant_usage","session_role":"qc","round":1,"session_id":"qc-sess-1","usage":{"input_tokens":5,"output_tokens":1,"reasoning_tokens":0,"cache_read_tokens":3}}
 `
 
-func seedSessionNodeDetail(t *testing.T, backend *memBackend, runID, nodeAddr string, state *node.GetNodeStateResp) {
+func seedSessionNodeDetail(t *testing.T, backend *memBackend, runID, nodeAddr string, state *run.GetNodeStateResp) {
 	t.Helper()
 	backend.runs[runID] = &run.GetRunStateResp{
 		RunID:     runID,
@@ -35,7 +34,7 @@ func seedSessionNodeDetail(t *testing.T, backend *memBackend, runID, nodeAddr st
 			Address:          nodeAddr,
 			CanonicalAddress: nodeAddr,
 			Kind:             "worker",
-			Status:           node.StatusRunning,
+			Status:           run.StatusRunning,
 			CurrentEpoch:     2,
 		}},
 	}
@@ -47,7 +46,7 @@ func seedSessionNodeDetail(t *testing.T, backend *memBackend, runID, nodeAddr st
 	state.RunID = runID
 	state.NodeAddr = nodeAddr
 	state.CurrentEpoch = 2
-	state.Status = node.StatusRunning
+	state.Status = run.StatusRunning
 	backend.nodes[runID+"\x00"+nodeAddr] = state
 }
 
@@ -69,11 +68,11 @@ func TestGetNode_SessionDetailsWithRuntimeFromCurrentEpochLog(t *testing.T) {
 	ctx := context.Background()
 
 	runID, nodeAddr := "run-sess", "worker.sess"
-	_, err := store.Put(ctx, daemon.NodeLogBlobKey(runID, nodeAddr, 2), strings.NewReader(sessionDetailLogJSONL), "")
+	_, err := store.Put(ctx, runner.NodeLogBlobKey(runID, nodeAddr, 2), strings.NewReader(sessionDetailLogJSONL), "")
 	require.NoError(t, err)
 
-	seedSessionNodeDetail(t, backend, runID, nodeAddr, &node.GetNodeStateResp{
-		WorkerSession: &node.SessionConfigSummary{
+	seedSessionNodeDetail(t, backend, runID, nodeAddr, &run.GetNodeStateResp{
+		WorkerSession: &run.SessionConfigSummary{
 			Model:           "gpt-5",
 			Profile:         "work-profile",
 			ReasoningEffort: "high",
@@ -81,7 +80,7 @@ func TestGetNode_SessionDetailsWithRuntimeFromCurrentEpochLog(t *testing.T) {
 			Harness:         "harness.copilot",
 			Sandbox:         "sandbox.work",
 		},
-		QCSession: &node.SessionConfigSummary{
+		QCSession: &run.SessionConfigSummary{
 			Model:         "gemini-2.5-pro",
 			ModelProvider: "model_provider.gemini",
 			Harness:       "harness.antigravity",
@@ -156,8 +155,8 @@ func TestGetNode_OmitsQCSessionWhenNotConfiguredAndToleratesMissingLog(t *testin
 	srv, backend, _ := newTestServer(t, nil)
 
 	runID, nodeAddr := "run-sess-none", "worker.noqc"
-	seedSessionNodeDetail(t, backend, runID, nodeAddr, &node.GetNodeStateResp{
-		WorkerSession: &node.SessionConfigSummary{Model: "gpt-5"},
+	seedSessionNodeDetail(t, backend, runID, nodeAddr, &run.GetNodeStateResp{
+		WorkerSession: &run.SessionConfigSummary{Model: "gpt-5"},
 	})
 
 	ts := httptest.NewServer(srv.PublicHandler())
@@ -203,9 +202,9 @@ func TestGetNode_UnreadableLogStillReturnsConfiguredSessionDetails(t *testing.T)
 	})
 
 	runID, nodeAddr := "run-sess-unreadable", "worker.sess"
-	seedSessionNodeDetail(t, backend, runID, nodeAddr, &node.GetNodeStateResp{
-		WorkerSession: &node.SessionConfigSummary{Model: "gpt-5", Harness: "harness.copilot"},
-		QCSession:     &node.SessionConfigSummary{Model: "gemini-2.5-pro", MaxQCRounds: 2},
+	seedSessionNodeDetail(t, backend, runID, nodeAddr, &run.GetNodeStateResp{
+		WorkerSession: &run.SessionConfigSummary{Model: "gpt-5", Harness: "harness.copilot"},
+		QCSession:     &run.SessionConfigSummary{Model: "gemini-2.5-pro", MaxQCRounds: 2},
 	})
 
 	ts := httptest.NewServer(srv.PublicHandler())

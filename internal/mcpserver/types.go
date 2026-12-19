@@ -18,7 +18,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git/substrate"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/session"
@@ -184,13 +183,13 @@ type BoardMessageResult struct {
 // RespondDecisionQuery answers exactly one decision card. NodeAddr may be empty: the server resolves
 // the owning node (including a RunActor-owned merge trap) from the card id.
 type RespondDecisionQuery struct {
-	RunID          string                         `json:"run_id"`
-	CardID         string                         `json:"card_id"`
-	NodeAddr       string                         `json:"node_addr,omitempty"`
-	SelectedOption string                         `json:"selected_option,omitempty"`
-	AnswerText     string                         `json:"answer_text,omitempty"`
-	Answers        map[string]node.DecisionAnswer `json:"answers,omitempty"`
-	Caller         CallerIdentity                 `json:"caller,omitempty"`
+	RunID          string                        `json:"run_id"`
+	CardID         string                        `json:"card_id"`
+	NodeAddr       string                        `json:"node_addr,omitempty"`
+	SelectedOption string                        `json:"selected_option,omitempty"`
+	AnswerText     string                        `json:"answer_text,omitempty"`
+	Answers        map[string]run.DecisionAnswer `json:"answers,omitempty"`
+	Caller         CallerIdentity                `json:"caller,omitempty"`
 }
 
 // DecisionResolutionView reports which Actor resolved the card.
@@ -341,18 +340,18 @@ type NodeProjection struct {
 	RunID                      string                        `json:"run_id"`
 	NodeAddr                   string                        `json:"node_addr"`
 	Kind                       string                        `json:"kind,omitempty"`
-	Status                     node.NodeStatus               `json:"status"`
+	Status                     run.NodeStatus                `json:"status"`
 	CurrentEpoch               uint64                        `json:"current_epoch"`
 	ManualPaused               bool                          `json:"manual_paused,omitempty"`
 	LastError                  string                        `json:"last_error,omitempty"`
 	WorkerProcessID            string                        `json:"worker_process_id,omitempty"`
 	WorkerAppID                string                        `json:"worker_app_id,omitempty"`
-	WorkerConfig               *node.WorkerConfigSummary     `json:"worker_config,omitempty"`
+	WorkerConfig               *run.WorkerConfigSummary      `json:"worker_config,omitempty"`
 	ActivePhase                string                        `json:"active_phase,omitempty"`
 	Checkpoints                []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
 	Conversation               []session.ConversationEntry   `json:"conversation,omitempty"`
 	PendingUnrepliedHumanCount int                           `json:"pending_unreplied_human_count"`
-	DecisionCards              []node.DecisionCard           `json:"decision_cards,omitempty"`
+	DecisionCards              []run.DecisionCard            `json:"decision_cards,omitempty"`
 	Artifacts                  []artifact.PublishedArtifact  `json:"artifacts,omitempty"`
 	Summary                    *run.NodeRunSummary           `json:"summary,omitempty"`
 	HCL                        *run.NodeHCLResponse          `json:"hcl,omitempty"`
@@ -361,7 +360,7 @@ type NodeProjection struct {
 
 // DecisionView is one decision-board card enriched with topology-derived triage fields.
 type DecisionView struct {
-	Card          node.DecisionCard
+	Card          run.DecisionCard
 	Namespace     string
 	Priority      string
 	BlockingCount int

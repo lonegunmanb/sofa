@@ -56,8 +56,6 @@ const (
 	DefaultSidecarLifecycleTimeout = 30 * time.Second
 	// DefaultSidecarStreamHoldback caps the streaming redaction hold-back window.
 	DefaultSidecarStreamHoldback = 8192
-	// sidecarPublishTimeout bounds one sidecar PubSub publish.
-	sidecarPublishTimeout = 2 * time.Second
 )
 
 var (

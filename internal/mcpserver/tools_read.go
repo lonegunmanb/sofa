@@ -13,7 +13,6 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/checkpoint"
 	"github.com/lonegunmanb/sofa/nib/redact"
@@ -325,10 +324,10 @@ type cardOut struct {
 	Questions         []questionOut     `json:"questions,omitempty"`
 	// Snapshot is the host-observed decision context; it never carries prompt, system-prompt,
 	// resolved-env or secret material.
-	Snapshot  *node.DecisionContextSnapshot `json:"snapshot,omitempty"`
-	CreatedAt string                        `json:"created_at,omitempty"`
-	UpdatedAt string                        `json:"updated_at,omitempty"`
-	Deeplink  string                        `json:"deeplink,omitempty"`
+	Snapshot  *run.DecisionContextSnapshot `json:"snapshot,omitempty"`
+	CreatedAt string                       `json:"created_at,omitempty"`
+	UpdatedAt string                       `json:"updated_at,omitempty"`
+	Deeplink  string                       `json:"deeplink,omitempty"`
 }
 
 type questionOut struct {
@@ -375,25 +374,25 @@ type hclOut struct {
 }
 
 type getNodeOut struct {
-	RunID                      string                    `json:"run_id"`
-	NodeAddr                   string                    `json:"node_addr"`
-	Kind                       string                    `json:"kind,omitempty"`
-	Status                     string                    `json:"status"`
-	CurrentEpoch               uint64                    `json:"current_epoch"`
-	ManualPaused               bool                      `json:"manual_paused,omitempty"`
-	LastError                  string                    `json:"last_error,omitempty"`
-	ActivePhase                string                    `json:"active_phase,omitempty"`
-	WorkerProcessID            string                    `json:"worker_process_id,omitempty"`
-	WorkerAppID                string                    `json:"worker_app_id,omitempty"`
-	PendingUnrepliedHumanCount int                       `json:"pending_unreplied_human_count"`
-	Checkpoints                []checkpointOut           `json:"checkpoints,omitempty"`
-	Conversation               []messageOut              `json:"conversation,omitempty"`
-	DecisionCards              []cardOut                 `json:"decision_cards,omitempty"`
-	Artifacts                  []artifactOut             `json:"artifacts,omitempty"`
-	WorkerConfig               *node.WorkerConfigSummary `json:"worker_config,omitempty"`
-	HCL                        *hclOut                   `json:"hcl,omitempty"`
-	HCLError                   string                    `json:"hcl_error,omitempty"`
-	Deeplink                   string                    `json:"deeplink"`
+	RunID                      string                   `json:"run_id"`
+	NodeAddr                   string                   `json:"node_addr"`
+	Kind                       string                   `json:"kind,omitempty"`
+	Status                     string                   `json:"status"`
+	CurrentEpoch               uint64                   `json:"current_epoch"`
+	ManualPaused               bool                     `json:"manual_paused,omitempty"`
+	LastError                  string                   `json:"last_error,omitempty"`
+	ActivePhase                string                   `json:"active_phase,omitempty"`
+	WorkerProcessID            string                   `json:"worker_process_id,omitempty"`
+	WorkerAppID                string                   `json:"worker_app_id,omitempty"`
+	PendingUnrepliedHumanCount int                      `json:"pending_unreplied_human_count"`
+	Checkpoints                []checkpointOut          `json:"checkpoints,omitempty"`
+	Conversation               []messageOut             `json:"conversation,omitempty"`
+	DecisionCards              []cardOut                `json:"decision_cards,omitempty"`
+	Artifacts                  []artifactOut            `json:"artifacts,omitempty"`
+	WorkerConfig               *run.WorkerConfigSummary `json:"worker_config,omitempty"`
+	HCL                        *hclOut                  `json:"hcl,omitempty"`
+	HCLError                   string                   `json:"hcl_error,omitempty"`
+	Deeplink                   string                   `json:"deeplink"`
 }
 
 func (h *Handler) getNodeTool(ctx context.Context, _ *mcp.CallToolRequest, in getNodeIn) (*mcp.CallToolResult, getNodeOut, error) {
@@ -701,7 +700,7 @@ func (h *Handler) listDecisionsTool(ctx context.Context, _ *mcp.CallToolRequest,
 	q := DecisionsQuery{
 		RunID:          strings.TrimSpace(in.RunID),
 		Namespace:      strings.TrimSpace(in.Namespace),
-		Status:         string(node.DecisionStatusPending),
+		Status:         string(run.DecisionStatusPending),
 		ExcludeWidgets: true,
 	}
 	views, err := h.svc.MCPDecisions(ctx, q)

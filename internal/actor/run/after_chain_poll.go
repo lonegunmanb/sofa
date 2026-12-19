@@ -6,15 +6,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/lonegunmanb/sofa/internal/plan"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	"github.com/lonegunmanb/sofa/nib/protocol"
+	"github.com/zclconf/go-cty/cty"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
-	"github.com/lonegunmanb/sofa/internal/plan"
-	"github.com/lonegunmanb/sofa/nib/protocol"
-	"github.com/zclconf/go-cty/cty"
 )
 
 // trapPollReminderPrefix identifies periodic polling-trap reminders.
@@ -50,7 +48,7 @@ type trapPollAction struct {
 	epoch     uint64
 	// token is the PollStartedAt of the dispatch; only the reply carrying it is applied.
 	token       time.Time
-	req         daemon.PollTrapRequest
+	req         runner.PollTrapRequest
 	reason      string
 	tolerations []string
 }
@@ -77,7 +75,7 @@ func validatePRClosedTrapType(step AfterStepRecord, state trapPollState) error {
 		return nil
 	}
 	return fmt.Errorf("%w: %w: trap %q has type %q",
-		node.ErrInvalidInput, errPRClosedRequiresGitHubPR, step.Address, step.TrapType)
+		ErrInvalidInput, errPRClosedRequiresGitHubPR, step.Address, step.TrapType)
 }
 
 // normalizedPollInterval is the effective cadence of a polling trap step.
@@ -135,7 +133,7 @@ func (a *RunActor) armTrapPollStepLocked(
 	step.LastReworkSHA = recallTrapReworkSHA(st, canon, step.Address)
 	step.DeadlineAt = pollDeadline(step.ArmedAt, cfg.Timeout)
 	step.PollReminderName = TrapPollReminderName(canon, index, trapExecutionEpoch(rec))
-	step.Status = node.StatusArmed
+	step.Status = StatusArmed
 	step.ErrorMessage = ""
 	// Anchor the poll cadence at the arm instant. The immediate t=0 poll is already in flight, so
 	// without this anchor a re-plan racing the arm would compute a zero cadence and register an
@@ -334,17 +332,17 @@ func (a *RunActor) buildTrapPollRequest(
 	index int,
 	cfg TrapConfig,
 	now time.Time,
-) (daemon.PollTrapRequest, error) {
+) (runner.PollTrapRequest, error) {
 	step := rec.AfterSteps[index]
 	hostNode, _, _, _, ok := locateNodeScope(loaded.Plan, canon)
 	if !ok {
-		return daemon.PollTrapRequest{}, fmt.Errorf("run: after chain host %q is not present in the plan", canon)
+		return runner.PollTrapRequest{}, fmt.Errorf("run: after chain host %q is not present in the plan", canon)
 	}
 	callerWire, err := encodeAfterWireValue(CallerValue(a.callerForHost(rec, hostNode, rec.DynamicKey)))
 	if err != nil {
-		return daemon.PollTrapRequest{}, fmt.Errorf("run: encode caller of trap %q: %w", step.Address, err)
+		return runner.PollTrapRequest{}, fmt.Errorf("run: encode caller of trap %q: %w", step.Address, err)
 	}
-	req := daemon.PollTrapRequest{
+	req := runner.PollTrapRequest{
 		RunID:           st.RunID,
 		HostNodeAddr:    rec.CanonicalAddress,
 		Epoch:           trapExecutionEpoch(rec),
@@ -372,7 +370,7 @@ func (a *RunActor) buildTrapPollRequest(
 		req.PollIntervalNanos = &interval
 	}
 	if req.Input, err = encodeAfterWireValue(cfg.Input); err != nil {
-		return daemon.PollTrapRequest{}, fmt.Errorf("run: encode input of trap %q: %w", step.Address, err)
+		return runner.PollTrapRequest{}, fmt.Errorf("run: encode input of trap %q: %w", step.Address, err)
 	}
 
 	switch step.TrapType {
@@ -380,7 +378,7 @@ func (a *RunActor) buildTrapPollRequest(
 		req.ToolID = strings.TrimSpace(cfg.Tool)
 		req.SandboxRef, err = encodeAfterWireValue(cfg.Sandbox)
 		if err != nil {
-			return daemon.PollTrapRequest{}, fmt.Errorf("run: encode sandbox of trap %q: %w", step.Address, err)
+			return runner.PollTrapRequest{}, fmt.Errorf("run: encode sandbox of trap %q: %w", step.Address, err)
 		}
 		if scopePlan != nil && req.ToolID != "" {
 			if tool, exists := scopePlan.Tools()[req.ToolID]; exists {
@@ -391,16 +389,16 @@ func (a *RunActor) buildTrapPollRequest(
 			req.SandboxAddress = readCtyStringAttr(cfg.Sandbox, "address")
 			sandboxCfg, sErr := decodeSandboxFromPlanConfig(cfg.Sandbox)
 			if sErr != nil {
-				return daemon.PollTrapRequest{}, sErr
+				return runner.PollTrapRequest{}, sErr
 			}
 			req.Sandbox = sandboxCfg
 		}
 	case TrapTypeGitHubPR:
 		if req.Source, err = encodeAfterWireValue(cfg.Source); err != nil {
-			return daemon.PollTrapRequest{}, fmt.Errorf("run: encode source of trap %q: %w", step.Address, err)
+			return runner.PollTrapRequest{}, fmt.Errorf("run: encode source of trap %q: %w", step.Address, err)
 		}
 		if req.PRNumber, err = encodeAfterWireValue(cfg.PRNumber); err != nil {
-			return daemon.PollTrapRequest{}, fmt.Errorf("run: encode pr_number of trap %q: %w", step.Address, err)
+			return runner.PollTrapRequest{}, fmt.Errorf("run: encode pr_number of trap %q: %w", step.Address, err)
 		}
 		req.SourceCredentials = collectAfterStepSourceCredentials(st)
 	}
@@ -515,11 +513,11 @@ func (a *RunActor) failTrapPollTimeoutLocked(
 		remaining = *timeout
 	}
 	message := trapPollTimeoutError(step.Address, remaining, step.LastObserved).Error()
-	step.Status = node.StatusFailed
+	step.Status = StatusFailed
 	step.Outcome = "timeout"
 	step.ErrorMessage = message
 	step.PollInFlight = false
-	rec.Status = node.StatusFailed
+	rec.Status = StatusFailed
 	rec.ErrorMessage = message
 	st.Status = RunStatusFailed
 	st.ErrorMessage = fmt.Sprintf("node %s %s", rec.CanonicalAddress, message)
@@ -701,7 +699,7 @@ func resolveWebhookTrapStep(
 			return false
 		}
 		step := rec.AfterSteps[index]
-		if !isTrapPollStep(step) || step.Status != node.StatusArmed {
+		if !isTrapPollStep(step) || step.Status != StatusArmed {
 			return false
 		}
 		if obs.Address != "" && step.Address != obs.Address {
@@ -749,7 +747,7 @@ func webhookTrapObservationMatches(
 	if !eligibleTrapPollRunState(st) || rec == nil || step == nil {
 		return false
 	}
-	if !isTrapPollStep(*step) || step.Status != node.StatusArmed {
+	if !isTrapPollStep(*step) || step.Status != StatusArmed {
 		return false
 	}
 	if obs.Epoch != trapExecutionEpoch(rec) {
@@ -770,12 +768,12 @@ func webhookObservationPollResponse(
 	step AfterStepRecord,
 	obs WebhookTrapObservationReq,
 	now time.Time,
-) daemon.PollTrapResponse {
+) runner.PollTrapResponse {
 	observedAt := obs.ObservedAt
 	if observedAt.IsZero() {
 		observedAt = now
 	}
-	return daemon.PollTrapResponse{
+	return runner.PollTrapResponse{
 		RunID:            st.RunID,
 		HostNodeAddr:     rec.CanonicalAddress,
 		Epoch:            trapExecutionEpoch(rec),
@@ -818,7 +816,7 @@ func (a *RunActor) clearTrapPollInFlight(ctx context.Context, act trapPollAction
 		return
 	}
 	step := &rec.AfterSteps[act.stepIndex]
-	if step.Status != node.StatusArmed || !step.PollInFlight || !step.PollStartedAt.Equal(act.token) {
+	if step.Status != StatusArmed || !step.PollInFlight || !step.PollStartedAt.Equal(act.token) {
 		return
 	}
 	step.PollInFlight = false
@@ -827,7 +825,7 @@ func (a *RunActor) clearTrapPollInFlight(ctx context.Context, act trapPollAction
 
 // applyTrapPollReply applies one accepted poll outcome under the actor lock, then runs the
 // post-lock effectors. A stale reply for another epoch, step or dispatch token is a no-op.
-func (a *RunActor) applyTrapPollReply(ctx context.Context, act trapPollAction, resp daemon.PollTrapResponse) error {
+func (a *RunActor) applyTrapPollReply(ctx context.Context, act trapPollAction, resp runner.PollTrapResponse) error {
 	a.mu.Lock()
 	st, exists, err := a.loadStateLocked(ctx)
 	a.mu.Unlock()
@@ -859,7 +857,7 @@ func (a *RunActor) applyTrapPollReply(ctx context.Context, act trapPollAction, r
 		// retries, and let the outer timeout fail the run if it never converges.
 		if rec != nil && act.stepIndex >= 0 && act.stepIndex < len(rec.AfterSteps) {
 			step := &rec.AfterSteps[act.stepIndex]
-			if step.Status == node.StatusArmed && step.PollStartedAt.Equal(act.token) {
+			if step.Status == StatusArmed && step.PollStartedAt.Equal(act.token) {
 				step.PollInFlight = false
 			}
 		}
@@ -884,7 +882,7 @@ func (a *RunActor) applyTrapPollResultLocked(
 	rec *nodeStateRecord,
 	index int,
 	poll trapPollAction,
-	resp daemon.PollTrapResponse,
+	resp runner.PollTrapResponse,
 ) (trapAnswerActions, error) {
 	step := &rec.AfterSteps[index]
 	now := a.opts.Clock()
@@ -904,7 +902,7 @@ func (a *RunActor) applyTrapPollOutcomeLocked(
 	loaded *plan.LoadedArchive,
 	rec *nodeStateRecord,
 	index int,
-	resp daemon.PollTrapResponse,
+	resp runner.PollTrapResponse,
 	now time.Time,
 ) (trapAnswerActions, error) {
 	var act trapAnswerActions
@@ -916,7 +914,7 @@ func (a *RunActor) applyTrapPollOutcomeLocked(
 		return act, nil
 
 	case trapPollPass:
-		step.Status = node.StatusSucceeded
+		step.Status = StatusSucceeded
 		step.Output = afterStepOutputOf(resp.Output)
 		step.UpdatedURL = resp.UpdatedURL
 		step.UpdatedBranch = resp.UpdatedBranch
@@ -954,7 +952,7 @@ func trapPollReplyMatches(
 	rec *nodeStateRecord,
 	step *AfterStepRecord,
 	act trapPollAction,
-	resp daemon.PollTrapResponse,
+	resp runner.PollTrapResponse,
 	now time.Time,
 ) bool {
 	if !resp.Accepted {
@@ -980,7 +978,7 @@ func trapPollReplyMatches(
 	if !act.token.Equal(step.PollStartedAt) || !step.PollInFlight {
 		return false
 	}
-	if step.Status != node.StatusArmed {
+	if step.Status != StatusArmed {
 		return false
 	}
 	if !eligibleTrapPollRunState(st) {
@@ -1015,7 +1013,7 @@ func (a *RunActor) applyTrapPollReworkLocked(
 	loaded *plan.LoadedArchive,
 	rec *nodeStateRecord,
 	index int,
-	resp daemon.PollTrapResponse,
+	resp runner.PollTrapResponse,
 	now time.Time,
 ) (trapAnswerActions, error) {
 	var act trapAnswerActions
@@ -1040,7 +1038,7 @@ func (a *RunActor) applyTrapPollReworkLocked(
 	if !ok {
 		return act, fmt.Errorf(
 			"%w: poll rework %q of trap %q is not declared by the trap",
-			node.ErrInvalidDecision, resp.ReworkName, step.Address,
+			ErrInvalidDecision, resp.ReworkName, step.Address,
 		)
 	}
 
@@ -1062,7 +1060,7 @@ func (a *RunActor) applyTrapPollPRClosedLocked(
 	st *persistedRunState,
 	rec *nodeStateRecord,
 	index int,
-	resp daemon.PollTrapResponse,
+	resp runner.PollTrapResponse,
 	now time.Time,
 ) (trapAnswerActions, error) {
 	var act trapAnswerActions
@@ -1070,7 +1068,7 @@ func (a *RunActor) applyTrapPollPRClosedLocked(
 	step.PollInFlight = false
 	step.PollLastAt = now
 	step.LastObserved = nonEmptyString(strings.TrimSpace(resp.LastObserved), strings.TrimSpace(resp.Summary))
-	step.Status = node.StatusWaitingHuman
+	step.Status = StatusWaitingHuman
 	act.pollReminder = a.detachTrapPollReminderLocked(st, rec, step)
 
 	card := a.newTrapPRClosedCard(st, rec, step, index, resp, now)
@@ -1106,7 +1104,7 @@ func hasParkedTrapPRClosedCard(st *persistedRunState, rec *nodeStateRecord, inde
 	}
 	address := rec.AfterSteps[index].Address
 	for _, card := range st.TrapDecisions {
-		if card.Kind != node.DecisionKindTrapPRClosed || card.Status != node.DecisionStatusPending {
+		if card.Kind != DecisionKindTrapPRClosed || card.Status != DecisionStatusPending {
 			continue
 		}
 		if card.NodeAddr == rec.CanonicalAddress && card.TrapName == address {
@@ -1189,9 +1187,9 @@ func (a *RunActor) newTrapPRClosedCard(
 	rec *nodeStateRecord,
 	step *AfterStepRecord,
 	index int,
-	resp daemon.PollTrapResponse,
+	resp runner.PollTrapResponse,
 	now time.Time,
-) node.DecisionCard {
+) DecisionCard {
 	prNumber := strings.TrimSpace(resp.Details["pr_number"])
 	url := strings.TrimSpace(resp.Details["url"])
 	reason := strings.TrimSpace(resp.Details["reason"])
@@ -1205,17 +1203,17 @@ func (a *RunActor) newTrapPRClosedCard(
 	}
 	question += ". Continue with another rework round or abort the run?"
 
-	return node.DecisionCard{
+	return DecisionCard{
 		CardID:   trapPRClosedCardID(rec.CanonicalAddress, index, trapExecutionEpoch(rec)),
 		RunID:    st.RunID,
 		NodeAddr: rec.CanonicalAddress,
 		Epoch:    trapExecutionEpoch(rec),
-		Kind:     node.DecisionKindTrapPRClosed,
-		Status:   node.DecisionStatusPending,
+		Kind:     DecisionKindTrapPRClosed,
+		Status:   DecisionStatusPending,
 		Question: question,
 		Context:  nonEmptyString(strings.TrimSpace(resp.Summary), strings.TrimSpace(step.LastObserved)),
 		Options:  []string{"continue_rework", "abort_run"},
-		TrapOptions: []node.TrapOption{
+		TrapOptions: []TrapOption{
 			{ID: "continue_rework", Label: "Continue with another rework round"},
 			{ID: "abort_run", Label: "Abort the run"},
 		},

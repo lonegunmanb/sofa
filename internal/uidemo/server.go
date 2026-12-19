@@ -10,9 +10,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/webui"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 )
 
 // Options configures a DemoServer instance.
@@ -156,7 +156,7 @@ func (d *DemoServer) runLiveLogLoop(stopCh <-chan struct{}) {
 			seq++
 			now := time.Now().UTC()
 			for _, tgt := range targets {
-				ev := daemon.LogEvent{
+				ev := runner.LogEvent{
 					Timestamp:   now,
 					RunID:       tgt.RunID,
 					NodeAddr:    tgt.NodeAddr,
@@ -175,8 +175,8 @@ func (d *DemoServer) runLiveLogLoop(stopCh <-chan struct{}) {
 				if err != nil {
 					continue
 				}
-				_ = d.blobs.AppendBytes(daemon.NodeLogBlobKey(tgt.RunID, tgt.NodeAddr, tgt.Epoch), append(raw, '\n'))
-				_ = d.srv.HandlePubSubEvent(context.Background(), daemon.EventsTopic, raw)
+				_ = d.blobs.AppendBytes(runner.NodeLogBlobKey(tgt.RunID, tgt.NodeAddr, tgt.Epoch), append(raw, '\n'))
+				_ = d.srv.HandlePubSubEvent(context.Background(), runner.EventsTopic, raw)
 			}
 		}
 	}

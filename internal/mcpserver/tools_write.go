@@ -11,7 +11,6 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/nib/session"
 )
@@ -440,12 +439,12 @@ func (h *Handler) postBoardMessageTool(ctx context.Context, request *mcp.CallToo
 // --------------------------------------------------------------------------- sofa_respond_decision
 
 type respondDecisionIn struct {
-	RunID          string                         `json:"run_id" jsonschema:"run id"`
-	CardID         string                         `json:"card_id" jsonschema:"decision card id"`
-	NodeAddr       string                         `json:"node_addr,omitempty" jsonschema:"node address; resolved from the card when omitted"`
-	SelectedOption string                         `json:"selected_option,omitempty" jsonschema:"single-choice selection"`
-	AnswerText     string                         `json:"answer_text,omitempty" jsonschema:"free-form answer text"`
-	Answers        map[string]node.DecisionAnswer `json:"answers,omitempty" jsonschema:"per-question answers keyed by question id"`
+	RunID          string                        `json:"run_id" jsonschema:"run id"`
+	CardID         string                        `json:"card_id" jsonschema:"decision card id"`
+	NodeAddr       string                        `json:"node_addr,omitempty" jsonschema:"node address; resolved from the card when omitted"`
+	SelectedOption string                        `json:"selected_option,omitempty" jsonschema:"single-choice selection"`
+	AnswerText     string                        `json:"answer_text,omitempty" jsonschema:"free-form answer text"`
+	Answers        map[string]run.DecisionAnswer `json:"answers,omitempty" jsonschema:"per-question answers keyed by question id"`
 }
 
 func (h *Handler) respondDecisionTool(ctx context.Context, request *mcp.CallToolRequest, in respondDecisionIn) (*mcp.CallToolResult, DecisionResolutionView, error) {

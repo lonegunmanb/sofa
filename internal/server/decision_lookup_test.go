@@ -10,13 +10,12 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 // decisionLookupBackend models a purged/unknown run: GetRunState reports ErrRunNotFound while
-// GetNodeState rejects an empty canonical address exactly like node.EncodeNodeActorID does.
+// GetNodeState rejects an empty canonical address exactly like run.EncodeNodeActorID does.
 type decisionLookupBackend struct {
 	Backend
 
@@ -28,7 +27,7 @@ func (b *decisionLookupBackend) GetRunState(context.Context, string) (*run.GetRu
 	return nil, run.ErrRunNotFound
 }
 
-func (b *decisionLookupBackend) GetNodeState(_ context.Context, _, nodeAddr string) (*node.GetNodeStateResp, error) {
+func (b *decisionLookupBackend) GetNodeState(_ context.Context, _, nodeAddr string) (*run.GetNodeStateResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.nodeStateCalls++

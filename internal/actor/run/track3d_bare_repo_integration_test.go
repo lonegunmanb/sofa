@@ -18,8 +18,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/stretchr/testify/assert"
@@ -217,28 +215,28 @@ func (s *track3DMergeSlots) ReportSuspect(_ context.Context, _ *registry.ReportS
 
 type track3DMergeWorker struct {
 	mu      sync.Mutex
-	started []daemon.RunMergeCandidateRequest
-	aborted []daemon.AbortMergeRequest
+	started []runner.RunMergeCandidateRequest
+	aborted []runner.AbortMergeRequest
 }
 
-func (w *track3DMergeWorker) RunMergeCandidate(_ context.Context, _ string, req daemon.RunMergeCandidateRequest) (daemon.RunMergeCandidateResponse, error) {
+func (w *track3DMergeWorker) RunMergeCandidate(_ context.Context, _ string, req runner.RunMergeCandidateRequest) (runner.RunMergeCandidateResponse, error) {
 	w.mu.Lock()
 	w.started = append(w.started, req)
 	w.mu.Unlock()
-	return daemon.RunMergeCandidateResponse{Accepted: true, ProcessID: req.ProcessID}, nil
+	return runner.RunMergeCandidateResponse{Accepted: true, ProcessID: req.ProcessID}, nil
 }
 
-func (w *track3DMergeWorker) AbortMergeCandidate(_ context.Context, _ string, req daemon.AbortMergeRequest) (daemon.AbortMergeResponse, error) {
+func (w *track3DMergeWorker) AbortMergeCandidate(_ context.Context, _ string, req runner.AbortMergeRequest) (runner.AbortMergeResponse, error) {
 	w.mu.Lock()
 	w.aborted = append(w.aborted, req)
 	w.mu.Unlock()
-	return daemon.AbortMergeResponse{Aborted: true}, nil
+	return runner.AbortMergeResponse{Aborted: true}, nil
 }
 
-func (w *track3DMergeWorker) startedRequests() []daemon.RunMergeCandidateRequest {
+func (w *track3DMergeWorker) startedRequests() []runner.RunMergeCandidateRequest {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return append([]daemon.RunMergeCandidateRequest(nil), w.started...)
+	return append([]runner.RunMergeCandidateRequest(nil), w.started...)
 }
 
 type track3DMergeConfig struct{}
@@ -286,14 +284,14 @@ func track3DReportNodeOutcome(
 	h *runHarness,
 	epoch uint64,
 	candidateBranch, commitSHA string,
-	branches []node.RefEntry,
+	branches []run.RefEntry,
 ) *run.OnNodeEventResp {
 	t.Helper()
-	resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	resp, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: "worker.impl",
 		Epoch:    epoch,
-		Status:   node.StatusSucceeded,
+		Status:   run.StatusSucceeded,
 		Outcome: &runner.NodeOutcome{
 			Status:     runner.StatusSucceeded,
 			WorkBranch: candidateBranch,
@@ -467,9 +465,9 @@ output "final_branch" {
 	// ---- Step 1 (Epoch 1): W1 candidate + lost first promotion callback ----
 	w1 := track3DPushCommit(t, bareDir, "main", candidateE1, "allowed/w1.txt", "w1-content\n", "epoch 1 work")
 	runGitCLI(t, bareDir, "-c", "safe.bareRepository=all", "push", bareDir, w1+":refs/heads/"+ckptE1)
-	resp := track3DReportNodeOutcome(t, h, 1, candidateE1, w1, []node.RefEntry{
-		{RepoURL: bareDir, Branch: candidateE1, BaseSHA: baseSHA, Kind: node.RefKindCandidate, OwnerNode: "worker.impl", Epoch: 1, Registered: true},
-		{RepoURL: bareDir, Branch: ckptE1, BaseSHA: w1, Kind: node.RefKindCheckpoint, OwnerNode: "worker.impl", Epoch: 1, Registered: true},
+	resp := track3DReportNodeOutcome(t, h, 1, candidateE1, w1, []run.RefEntry{
+		{RepoURL: bareDir, Branch: candidateE1, BaseSHA: baseSHA, Kind: run.RefKindCandidate, OwnerNode: "worker.impl", Epoch: 1, Registered: true},
+		{RepoURL: bareDir, Branch: ckptE1, BaseSHA: w1, Kind: run.RefKindCheckpoint, OwnerNode: "worker.impl", Epoch: 1, Registered: true},
 	})
 	require.True(t, resp.Accepted)
 
@@ -506,16 +504,16 @@ output "final_branch" {
 	w2 := track3DPushCommit(t, bareDir, "main", candidateE2, "allowed/w2.txt", "w2-content\n", "epoch 2 work")
 	require.NotEqual(t, w1, w2)
 	runGitCLI(t, bareDir, "-c", "safe.bareRepository=all", "push", bareDir, w2+":refs/heads/"+ckptE2)
-	resp = track3DReportNodeOutcome(t, h, 2, candidateE2, w2, []node.RefEntry{
-		{RepoURL: bareDir, Branch: candidateE2, BaseSHA: baseSHA, Kind: node.RefKindCandidate, OwnerNode: "worker.impl", Epoch: 2, Registered: true},
-		{RepoURL: bareDir, Branch: ckptE2, BaseSHA: w2, Kind: node.RefKindCheckpoint, OwnerNode: "worker.impl", Epoch: 2, Registered: true},
+	resp = track3DReportNodeOutcome(t, h, 2, candidateE2, w2, []run.RefEntry{
+		{RepoURL: bareDir, Branch: candidateE2, BaseSHA: baseSHA, Kind: run.RefKindCandidate, OwnerNode: "worker.impl", Epoch: 2, Registered: true},
+		{RepoURL: bareDir, Branch: ckptE2, BaseSHA: w2, Kind: run.RefKindCheckpoint, OwnerNode: "worker.impl", Epoch: 2, Registered: true},
 	})
 	require.True(t, resp.Accepted)
 
 	// ---- Step 2c: the stalled Epoch 1 resumes, pushes its candidate again and reports late ----
 	runGitCLI(t, bareDir, "-c", "safe.bareRepository=all", "push", bareDir, w1+":refs/heads/"+candidateE1)
-	late := track3DReportNodeOutcome(t, h, 1, candidateE1, w1, []node.RefEntry{
-		{RepoURL: bareDir, Branch: candidateE1, BaseSHA: baseSHA, Kind: node.RefKindCandidate, OwnerNode: "worker.impl", Epoch: 1, Registered: true},
+	late := track3DReportNodeOutcome(t, h, 1, candidateE1, w1, []run.RefEntry{
+		{RepoURL: bareDir, Branch: candidateE1, BaseSHA: baseSHA, Kind: run.RefKindCandidate, OwnerNode: "worker.impl", Epoch: 1, Registered: true},
 	})
 	assert.False(t, late.Accepted)
 	assert.True(t, late.StaleEpoch, "the late epoch 1 report must be fenced as stale")
@@ -566,7 +564,7 @@ output "final_branch" {
 	require.NoError(t, err)
 	require.Equal(t, runner.MergeStatusSucceeded, mergeResult.Status, mergeResult.FailureReport)
 
-	report := &daemon.MergeOutcomeReport{
+	report := &runner.MergeOutcomeReport{
 		RequestID:       req.RequestID,
 		RunID:           req.RunID,
 		MergeNodeAddr:   req.MergeNodeAddr,

@@ -13,7 +13,6 @@ import (
 
 	run "github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 )
 
 type blockingRetryDeleteAdapter struct {
@@ -341,8 +340,8 @@ func TestRunActor_DeletingRunRejectsRestartPaths(t *testing.T) {
 		assert.False(t, wake.Accepted)
 		assert.Equal(t, run.ErrCodeConflict, wake.ErrorCode)
 
-		notice, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
-			RunID: h.runID, NodeAddr: "worker.build", Epoch: 1, Status: node.StatusRunning,
+		notice, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
+			RunID: h.runID, NodeAddr: "worker.build", Epoch: 1, Status: run.StatusRunning,
 		})
 		require.NoError(t, err)
 		assert.False(t, notice.Accepted)

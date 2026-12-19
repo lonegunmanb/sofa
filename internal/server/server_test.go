@@ -33,13 +33,12 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	appcfg "github.com/lonegunmanb/sofa/internal/config"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/stretchr/testify/assert"
@@ -55,10 +54,10 @@ type memBackend struct {
 
 	runs         map[string]*run.GetRunStateResp
 	runSummaries map[string]run.RunSummary
-	nodes        map[string]*node.GetNodeStateResp // key: runID + "\x00" + nodeAddr
-	envs         map[string]config.EnvEntry        // key: scope|ns|runID|name
-	secrets      map[string]secretRecord           // key: scope|ns|runID|name
-	vars         map[string]storedTestVar          // key: scope|ns|runID|name
+	nodes        map[string]*run.GetNodeStateResp // key: runID + "\x00" + nodeAddr
+	envs         map[string]config.EnvEntry       // key: scope|ns|runID|name
+	secrets      map[string]secretRecord          // key: scope|ns|runID|name
+	vars         map[string]storedTestVar         // key: scope|ns|runID|name
 	startCalls   []run.StartRunReq
 	pauseCalls   []string
 	resumeCalls  []string
@@ -67,10 +66,10 @@ type memBackend struct {
 	// deleteNoWaitCalls records the async flag forwarded by the REST/MCP surface.
 	deleteNoWaitCalls []bool
 	rerunCalls        []run.RerunNodeReq
-	submitCalls       []node.SubmitDecisionReq
+	submitCalls       []run.SubmitDecisionReq
 	// submitTrapCalls records RunActor-owned trap replies, which must never travel the node path.
 	submitTrapCalls []run.SubmitTrapDecisionReq
-	interjectCalls  []node.EnqueueInterjectionReq
+	interjectCalls  []run.EnqueueInterjectionReq
 	listRunCalls    int
 	// getRunStateCalls / getNodeStateCalls record the exact single-card read path exercised by the
 	// O(1) deep-link lookup so the test can prove no ListDecisions fan-out occurred.
@@ -84,9 +83,9 @@ type memBackend struct {
 	nodeStateErr      map[string]error // key: nodeAddr
 	// runTrapCards mirrors RunActor.TrapDecisions: trap gates parked on the run rather than on a
 	// NodeActor, which is where merge hosts and closed-PR workers keep theirs.
-	runTrapCards map[string][]node.DecisionCard // key: canonical nodeAddr
+	runTrapCards map[string][]run.DecisionCard // key: canonical nodeAddr
 	// decisionCards seeds run-level cards without a NodeActor projection, keyed by runID.
-	decisionCards map[string][]node.DecisionCard
+	decisionCards map[string][]run.DecisionCard
 	// decisionCalls / decisionRunIDs record the actor fan-out the handler actually issued.
 	decisionCalls  []run.ListDecisionsReq
 	decisionRunIDs []string
@@ -102,15 +101,15 @@ type memBackend struct {
 	listRunsErr error
 	// sidecarAskResp / sidecarGetResp / sidecarResetResp inject the worker daemon answers of the
 	// read-only sidecar boundary; the matching Err fields inject business or transport failures.
-	sidecarAskResp   *daemon.SidecarAskResponse
+	sidecarAskResp   *runner.SidecarAskResponse
 	sidecarAskErr    error
-	sidecarGetResp   *daemon.SidecarGetResponse
+	sidecarGetResp   *runner.SidecarGetResponse
 	sidecarGetErr    error
-	sidecarResetResp *daemon.SidecarResetResponse
+	sidecarResetResp *runner.SidecarResetResponse
 	sidecarResetErr  error
 	// sidecarWorkerAppIDs records the lease-derived worker app id each sidecar call addressed.
 	sidecarWorkerAppIDs []string
-	sidecarAskCalls     []daemon.SidecarAskRequest
+	sidecarAskCalls     []runner.SidecarAskRequest
 }
 
 type secretRecord struct {
@@ -128,15 +127,15 @@ func newMemBackend() *memBackend {
 	return &memBackend{
 		runs:              make(map[string]*run.GetRunStateResp),
 		runSummaries:      make(map[string]run.RunSummary),
-		nodes:             make(map[string]*node.GetNodeStateResp),
+		nodes:             make(map[string]*run.GetNodeStateResp),
 		envs:              make(map[string]config.EnvEntry),
 		secrets:           make(map[string]secretRecord),
 		externallyMerged:  make(map[string]bool),
 		invalidDecision:   make(map[string]error),
 		boardInterjectErr: make(map[string]error),
 		nodeStateErr:      make(map[string]error),
-		runTrapCards:      make(map[string][]node.DecisionCard),
-		decisionCards:     make(map[string][]node.DecisionCard),
+		runTrapCards:      make(map[string][]run.DecisionCard),
+		decisionCards:     make(map[string][]run.DecisionCard),
 		decisionErrs:      make(map[string]error),
 		runStateErr:       make(map[string]error),
 	}
@@ -334,7 +333,7 @@ func (b *memBackend) ListDecisions(_ context.Context, runID string, req *run.Lis
 	b.decisionRunIDs = append(b.decisionRunIDs, runID)
 	b.decisionCalls = append(b.decisionCalls, call)
 
-	cards := make([]node.DecisionCard, 0, len(b.decisionCards[runID]))
+	cards := make([]run.DecisionCard, 0, len(b.decisionCards[runID]))
 	cards = append(cards, b.decisionCards[runID]...)
 	prefix := runID + "\x00"
 	for k, n := range b.nodes {
@@ -345,7 +344,7 @@ func (b *memBackend) ListDecisions(_ context.Context, runID string, req *run.Lis
 	for _, parked := range b.runTrapCards {
 		cards = append(cards, parked...)
 	}
-	out := make([]node.DecisionCard, 0, len(cards))
+	out := make([]run.DecisionCard, 0, len(cards))
 	for _, card := range cards {
 		if call.NodeAddr != "" && card.NodeAddr != call.NodeAddr {
 			continue
@@ -365,12 +364,12 @@ func (b *memBackend) ListNodeTrapDecisions(_ context.Context, runID, nodeAddr st
 		return nil, run.ErrRunNotFound
 	}
 	parked := b.runTrapCards[nodeAddr]
-	out := make([]node.DecisionCard, 0, len(parked))
+	out := make([]run.DecisionCard, 0, len(parked))
 	out = append(out, parked...)
 	return &run.ListDecisionsResp{RunID: runID, Decisions: out}, nil
 }
 
-func (b *memBackend) GetNodeState(_ context.Context, runID, nodeAddr string) (*node.GetNodeStateResp, error) {
+func (b *memBackend) GetNodeState(_ context.Context, runID, nodeAddr string) (*run.GetNodeStateResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.getNodeStateCalls = append(b.getNodeStateCalls, runID+"\x00"+nodeAddr)
@@ -387,49 +386,49 @@ func (b *memBackend) GetNodeState(_ context.Context, runID, nodeAddr string) (*n
 
 // SidecarAsk defaults to a NODE_NOT_RUNNING business rejection: without an injected worker answer
 // there is no live sidecar to serve a turn.
-func (b *memBackend) SidecarAsk(_ context.Context, workerAppID string, req daemon.SidecarAskRequest) (daemon.SidecarAskResponse, error) {
+func (b *memBackend) SidecarAsk(_ context.Context, workerAppID string, req runner.SidecarAskRequest) (runner.SidecarAskResponse, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.sidecarWorkerAppIDs = append(b.sidecarWorkerAppIDs, workerAppID)
 	b.sidecarAskCalls = append(b.sidecarAskCalls, req)
 	if b.sidecarAskErr != nil {
-		return daemon.SidecarAskResponse{}, b.sidecarAskErr
+		return runner.SidecarAskResponse{}, b.sidecarAskErr
 	}
 	if b.sidecarAskResp == nil {
-		return daemon.SidecarAskResponse{}, &daemon.SidecarRPCError{Code: daemon.SidecarErrorNodeNotRunning}
+		return runner.SidecarAskResponse{}, &runner.SidecarRPCError{Code: runner.SidecarErrorNodeNotRunning}
 	}
 	return *b.sidecarAskResp, nil
 }
 
 // SidecarGet defaults to the optimistic-empty projection.
-func (b *memBackend) SidecarGet(_ context.Context, workerAppID string, _ daemon.SidecarGetRequest) (daemon.SidecarGetResponse, error) {
+func (b *memBackend) SidecarGet(_ context.Context, workerAppID string, _ runner.SidecarGetRequest) (runner.SidecarGetResponse, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.sidecarWorkerAppIDs = append(b.sidecarWorkerAppIDs, workerAppID)
 	if b.sidecarGetErr != nil {
-		return daemon.SidecarGetResponse{}, b.sidecarGetErr
+		return runner.SidecarGetResponse{}, b.sidecarGetErr
 	}
 	if b.sidecarGetResp == nil {
-		return daemon.SidecarGetResponse{Roles: []daemon.SidecarSessionStatus{}}, nil
+		return runner.SidecarGetResponse{Roles: []runner.SidecarSessionStatus{}}, nil
 	}
 	return *b.sidecarGetResp, nil
 }
 
 // SidecarReset defaults to the idempotent closed:false answer.
-func (b *memBackend) SidecarReset(_ context.Context, workerAppID string, _ daemon.SidecarResetRequest) (daemon.SidecarResetResponse, error) {
+func (b *memBackend) SidecarReset(_ context.Context, workerAppID string, _ runner.SidecarResetRequest) (runner.SidecarResetResponse, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.sidecarWorkerAppIDs = append(b.sidecarWorkerAppIDs, workerAppID)
 	if b.sidecarResetErr != nil {
-		return daemon.SidecarResetResponse{}, b.sidecarResetErr
+		return runner.SidecarResetResponse{}, b.sidecarResetErr
 	}
 	if b.sidecarResetResp == nil {
-		return daemon.SidecarResetResponse{Closed: false}, nil
+		return runner.SidecarResetResponse{Closed: false}, nil
 	}
 	return *b.sidecarResetResp, nil
 }
 
-func (b *memBackend) EnqueueInterjection(_ context.Context, runID, nodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error) {
+func (b *memBackend) EnqueueInterjection(_ context.Context, runID, nodeAddr string, req *run.EnqueueInterjectionReq) (*run.EnqueueInterjectionResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err, ok := b.boardInterjectErr[nodeAddr]; ok {
@@ -441,17 +440,17 @@ func (b *memBackend) EnqueueInterjection(_ context.Context, runID, nodeAddr stri
 	}
 	// Mirror NodeActor.EnqueueInterjection's fail-closed wake matrix so handler tests exercise
 	// the real 409/200 contracts instead of a permissive stub.
-	if n.Status == node.StatusSucceeded || n.Status == node.StatusFallbackTriggered {
-		return nil, fmt.Errorf("%w: node status %s cannot accept a board message", node.ErrInvalidState, n.Status)
+	if n.Status == run.StatusSucceeded || n.Status == run.StatusFallbackTriggered {
+		return nil, fmt.Errorf("%w: node status %s cannot accept a board message", run.ErrInvalidState, n.Status)
 	}
-	if n.Status == node.StatusWaitingHuman {
+	if n.Status == run.StatusWaitingHuman {
 		for i := range n.DecisionCards {
 			card := n.DecisionCards[i]
-			if card.Status != node.DecisionStatusPending {
+			if card.Status != run.DecisionStatusPending {
 				continue
 			}
-			if card.Kind == node.DecisionKindTrapHuman || card.Kind == node.DecisionKindTrapPRClosed {
-				return nil, fmt.Errorf("%w: pending %s decision %q must be resolved with SubmitDecision", node.ErrInvalidDecision, card.Kind, card.CardID)
+			if card.Kind == run.DecisionKindTrapHuman || card.Kind == run.DecisionKindTrapPRClosed {
+				return nil, fmt.Errorf("%w: pending %s decision %q must be resolved with SubmitDecision", run.ErrInvalidDecision, card.Kind, card.CardID)
 			}
 		}
 	}
@@ -466,13 +465,13 @@ func (b *memBackend) EnqueueInterjection(_ context.Context, runID, nodeAddr stri
 		CreatedAt:   now,
 	})
 	n.PendingUnrepliedHumanCount++
-	if !req.RunPaused && !n.ManualPaused && n.Status != node.StatusPaused {
-		if n.Status == node.StatusFailed || n.Status == node.StatusWaitingHuman {
+	if !req.RunPaused && !n.ManualPaused && n.Status != run.StatusPaused {
+		if n.Status == run.StatusFailed || n.Status == run.StatusWaitingHuman {
 			n.CurrentEpoch++
-			n.Status = node.StatusQueuedSlot
+			n.Status = run.StatusQueuedSlot
 			for i := range n.DecisionCards {
-				if n.DecisionCards[i].Status == node.DecisionStatusPending {
-					n.DecisionCards[i].Status = node.DecisionStatusAnswered
+				if n.DecisionCards[i].Status == run.DecisionStatusPending {
+					n.DecisionCards[i].Status = run.DecisionStatusAnswered
 					n.DecisionCards[i].SelectedOption = req.Message
 				}
 			}
@@ -485,11 +484,11 @@ func (b *memBackend) EnqueueInterjection(_ context.Context, runID, nodeAddr stri
 			}
 		}
 	}
-	rec := node.InterjectionRecord{
+	rec := run.InterjectionRecord{
 		ID:                  "inj-1",
 		Message:             req.Message,
 		WaitForConfirmation: req.WaitForConfirmation,
-		Status:              node.InterjectionStatusPending,
+		Status:              run.InterjectionStatusPending,
 		CreatedAt:           time.Now().UTC(),
 	}
 	n.InterjectionLog = append(n.InterjectionLog, rec)
@@ -498,7 +497,7 @@ func (b *memBackend) EnqueueInterjection(_ context.Context, runID, nodeAddr stri
 		Message:             rec.Message,
 		WaitForConfirmation: rec.WaitForConfirmation,
 	})
-	return &node.EnqueueInterjectionResp{
+	return &run.EnqueueInterjectionResp{
 		ID:                  rec.ID,
 		WaitForConfirmation: rec.WaitForConfirmation,
 		Status:              rec.Status,
@@ -506,7 +505,7 @@ func (b *memBackend) EnqueueInterjection(_ context.Context, runID, nodeAddr stri
 	}, nil
 }
 
-func (b *memBackend) SubmitDecision(_ context.Context, runID, nodeAddr string, req *node.SubmitDecisionReq) (*node.SubmitDecisionResp, error) {
+func (b *memBackend) SubmitDecision(_ context.Context, runID, nodeAddr string, req *run.SubmitDecisionReq) (*run.SubmitDecisionResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.submitCalls = append(b.submitCalls, *req)
@@ -515,15 +514,15 @@ func (b *memBackend) SubmitDecision(_ context.Context, runID, nodeAddr string, r
 	}
 	n, ok := b.nodes[runID+"\x00"+nodeAddr]
 	if !ok {
-		return nil, fmt.Errorf("%w: card %q not found", node.ErrInvalidDecision, req.CardID)
+		return nil, fmt.Errorf("%w: card %q not found", run.ErrInvalidDecision, req.CardID)
 	}
 	for i := range n.DecisionCards {
 		if n.DecisionCards[i].CardID == req.CardID {
-			if n.DecisionCards[i].Status != node.DecisionStatusPending {
-				return nil, fmt.Errorf("%w: decision card %q already %s", node.ErrInvalidDecision, req.CardID, n.DecisionCards[i].Status)
+			if n.DecisionCards[i].Status != run.DecisionStatusPending {
+				return nil, fmt.Errorf("%w: decision card %q already %s", run.ErrInvalidDecision, req.CardID, n.DecisionCards[i].Status)
 			}
 			now := time.Now().UTC()
-			n.DecisionCards[i].Status = node.DecisionStatusAnswered
+			n.DecisionCards[i].Status = run.DecisionStatusAnswered
 			n.DecisionCards[i].SelectedOption = req.SelectedOption
 			n.DecisionCards[i].AnswerText = req.AnswerText
 			n.DecisionCards[i].Answers = req.Answers
@@ -531,10 +530,10 @@ func (b *memBackend) SubmitDecision(_ context.Context, runID, nodeAddr string, r
 			autoResumed := !req.RunPaused && !n.ManualPaused
 			if autoResumed {
 				n.CurrentEpoch++
-				n.Status = node.StatusQueuedSlot
+				n.Status = run.StatusQueuedSlot
 			}
 			cardCopy := n.DecisionCards[i]
-			return &node.SubmitDecisionResp{
+			return &run.SubmitDecisionResp{
 				Accepted:    true,
 				Card:        &cardCopy,
 				Epoch:       n.CurrentEpoch,
@@ -543,7 +542,7 @@ func (b *memBackend) SubmitDecision(_ context.Context, runID, nodeAddr string, r
 			}, nil
 		}
 	}
-	return nil, fmt.Errorf("%w: decision card %q not found", node.ErrInvalidDecision, req.CardID)
+	return nil, fmt.Errorf("%w: decision card %q not found", run.ErrInvalidDecision, req.CardID)
 }
 
 func (b *memBackend) SubmitTrapDecision(_ context.Context, runID string, req *run.SubmitTrapDecisionReq) (*run.SubmitTrapDecisionResp, error) {
@@ -558,11 +557,11 @@ func (b *memBackend) SubmitTrapDecision(_ context.Context, runID string, req *ru
 			if parked[i].CardID != req.CardID {
 				continue
 			}
-			if parked[i].Status != node.DecisionStatusPending {
-				return nil, fmt.Errorf("%w: decision card %q already %s", node.ErrInvalidDecision, req.CardID, parked[i].Status)
+			if parked[i].Status != run.DecisionStatusPending {
+				return nil, fmt.Errorf("%w: decision card %q already %s", run.ErrInvalidDecision, req.CardID, parked[i].Status)
 			}
 			now := time.Now().UTC()
-			parked[i].Status = node.DecisionStatusAnswered
+			parked[i].Status = run.DecisionStatusAnswered
 			parked[i].SelectedOption = req.SelectedOption
 			parked[i].AnswerText = req.AnswerText
 			parked[i].AnsweredAt = &now
@@ -579,11 +578,11 @@ func (b *memBackend) SubmitTrapDecision(_ context.Context, runID string, req *ru
 				Accepted:   true,
 				Card:       cardCopy,
 				RunStatus:  run.RunStatusRunning,
-				TrapAnswer: &node.TrapAnswer{CardID: req.CardID, SelectedOption: req.SelectedOption, AnswerText: req.AnswerText},
+				TrapAnswer: &run.TrapAnswer{CardID: req.CardID, SelectedOption: req.SelectedOption, AnswerText: req.AnswerText},
 			}, nil
 		}
 	}
-	return nil, fmt.Errorf("%w: decision card %q not found", node.ErrInvalidDecision, req.CardID)
+	return nil, fmt.Errorf("%w: decision card %q not found", run.ErrInvalidDecision, req.CardID)
 }
 
 func (b *memBackend) PreflightCheck(_ context.Context, req *config.PreflightCheckReq) (*config.PreflightCheckResp, error) {
@@ -828,11 +827,11 @@ func TestSecurity_DevModeOriginAntiCSRFAndDualPortIsolation(t *testing.T) {
 	})
 	backend.runs["run-1"] = &run.GetRunStateResp{RunID: "run-1", Namespace: "default", Status: run.RunStatusWaitingHuman}
 	backend.runSummaries["run-1"] = run.RunSummary{RunID: "run-1", Namespace: "default", Status: run.RunStatusWaitingHuman}
-	backend.nodes["run-1\x00worker.a"] = &node.GetNodeStateResp{
+	backend.nodes["run-1\x00worker.a"] = &run.GetNodeStateResp{
 		RunID:    "run-1",
 		NodeAddr: "worker.a",
-		DecisionCards: []node.DecisionCard{{
-			CardID: "dec-1", RunID: "run-1", NodeAddr: "worker.a", Kind: node.DecisionKindPauseForHuman, Status: node.DecisionStatusPending,
+		DecisionCards: []run.DecisionCard{{
+			CardID: "dec-1", RunID: "run-1", NodeAddr: "worker.a", Kind: run.DecisionKindPauseForHuman, Status: run.DecisionStatusPending,
 		}},
 	}
 
@@ -1207,7 +1206,7 @@ func TestNodes_LogsRerunDiaryDecisionsAndConfigsCRUD(t *testing.T) {
 	ctx := context.Background()
 
 	dynAddr := `module.a.dynamic_worker.b[k]`
-	logKey := daemon.NodeLogBlobKey("run-n1", dynAddr, 2)
+	logKey := runner.NodeLogBlobKey("run-n1", dynAddr, 2)
 	_, err := store.Put(ctx, logKey, strings.NewReader(`{"kind":"assistant_message","text":"epoch2-log"}`+"\n"), "")
 	require.NoError(t, err)
 
@@ -1221,14 +1220,14 @@ func TestNodes_LogsRerunDiaryDecisionsAndConfigsCRUD(t *testing.T) {
 				Address:          `dynamic_worker.b[k]`,
 				CanonicalAddress: dynAddr,
 				Kind:             "worker",
-				Status:           node.StatusWaitingHuman,
+				Status:           run.StatusWaitingHuman,
 				CurrentEpoch:     2,
 			},
 			{
 				Address:          "worker.chat",
 				CanonicalAddress: "worker.chat",
 				Kind:             "worker",
-				Status:           node.StatusWaitingHuman,
+				Status:           run.StatusWaitingHuman,
 				CurrentEpoch:     1,
 			},
 		},
@@ -1238,36 +1237,36 @@ func TestNodes_LogsRerunDiaryDecisionsAndConfigsCRUD(t *testing.T) {
 		Namespace: "default",
 		Status:    run.RunStatusWaitingHuman,
 	}
-	backend.nodes["run-n1\x00"+dynAddr] = &node.GetNodeStateResp{
+	backend.nodes["run-n1\x00"+dynAddr] = &run.GetNodeStateResp{
 		RunID:        "run-n1",
 		NodeAddr:     dynAddr,
 		CurrentEpoch: 2,
-		Status:       node.StatusWaitingHuman,
+		Status:       run.StatusWaitingHuman,
 		Checkpoints: []checkpoint.CheckpointRecord{{
 			Seq:    1,
 			Epoch:  2,
 			Status: checkpoint.StatusComplete,
 			Diary:  session.DiaryInput{Completed: []string{"step A"}},
 		}},
-		DecisionCards: []node.DecisionCard{{
+		DecisionCards: []run.DecisionCard{{
 			CardID:   "card-1",
 			RunID:    "run-n1",
 			NodeAddr: dynAddr,
 			Epoch:    2,
-			Kind:     node.DecisionKindRequestDecision,
-			Status:   node.DecisionStatusPending,
+			Kind:     run.DecisionKindRequestDecision,
+			Status:   run.DecisionStatusPending,
 			Question: "Pick DB?",
 			Options:  []string{"postgres", "sqlite"},
 		}},
 	}
-	backend.nodes["run-n1\x00worker.chat"] = &node.GetNodeStateResp{
+	backend.nodes["run-n1\x00worker.chat"] = &run.GetNodeStateResp{
 		RunID:        "run-n1",
 		NodeAddr:     "worker.chat",
 		CurrentEpoch: 1,
-		Status:       node.StatusWaitingHuman,
+		Status:       run.StatusWaitingHuman,
 	}
 	backend.externallyMerged["run-n1\x00"+dynAddr] = true
-	backend.invalidDecision["card-stale"] = fmt.Errorf("%w: commit_sha mismatch", node.ErrInvalidDecision)
+	backend.invalidDecision["card-stale"] = fmt.Errorf("%w: commit_sha mismatch", run.ErrInvalidDecision)
 
 	ts := httptest.NewServer(srv.PublicHandler())
 	defer ts.Close()
@@ -1324,7 +1323,7 @@ func TestNodes_LogsRerunDiaryDecisionsAndConfigsCRUD(t *testing.T) {
 	decListResp, err := http.DefaultClient.Do(decListReq)
 	require.NoError(t, err)
 	var decList struct {
-		Decisions []node.DecisionCard `json:"decisions"`
+		Decisions []run.DecisionCard `json:"decisions"`
 	}
 	require.NoError(t, json.NewDecoder(decListResp.Body).Decode(&decList))
 	_ = decListResp.Body.Close()
@@ -1489,7 +1488,7 @@ func TestWebSocket_GlobalAndRunFilteredPubSubFanOut(t *testing.T) {
 	require.NoError(t, runAConn.Ping(pingCtx), "run-filtered connection must be subscribed")
 
 	// Publish one event for run-b and one for run-a via Hub / PubSub handler.
-	require.NoError(t, srv.HandlePubSubEvent(ctx, daemon.EventsTopic, []byte(`{"run_id":"run-b","node_addr":"worker.x","kind":"assistant_message","text":"from-b"}`)))
+	require.NoError(t, srv.HandlePubSubEvent(ctx, runner.EventsTopic, []byte(`{"run_id":"run-b","node_addr":"worker.x","kind":"assistant_message","text":"from-b"}`)))
 	require.NoError(t, srv.HandlePubSubEvent(ctx, run.DefaultRunEventsTopic, []byte(`{"run_id":"run-a","status":"RUNNING"}`)))
 
 	next := func(ch <-chan received, label string) server.WSEvent {
@@ -2012,14 +2011,14 @@ func TestServer_NodeDetailExposesAfterStepsSummary(t *testing.T) {
 			Address:          "worker.build",
 			CanonicalAddress: "worker.build",
 			Kind:             "worker",
-			Status:           node.StatusSucceeded,
+			Status:           run.StatusSucceeded,
 			CurrentEpoch:     1,
 			AfterSteps: []run.AfterStepRecord{
 				{
 					Index:         0,
 					Address:       "action.github_pr.upsert_pr",
 					Kind:          "action",
-					Status:        node.StatusSucceeded,
+					Status:        run.StatusSucceeded,
 					UpdatedURL:    "https://github.com/o/r/pull/7",
 					UpdatedBranch: "sofa/run/worker-build",
 					UpdatedSHA:    "abc123",
@@ -2028,17 +2027,17 @@ func TestServer_NodeDetailExposesAfterStepsSummary(t *testing.T) {
 					Index:        1,
 					Address:      "action.tool.notify",
 					Kind:         "action",
-					Status:       node.StatusFailed,
+					Status:       run.StatusFailed,
 					ErrorMessage: "boom",
 				},
 			},
 		}},
 	}
-	backend.nodes[runID+"\x00worker.build"] = &node.GetNodeStateResp{
+	backend.nodes[runID+"\x00worker.build"] = &run.GetNodeStateResp{
 		RunID:        runID,
 		NodeAddr:     "worker.build",
 		CurrentEpoch: 1,
-		Status:       node.StatusSucceeded,
+		Status:       run.StatusSucceeded,
 	}
 
 	ts := httptest.NewServer(srv.PublicHandler())
@@ -2049,16 +2048,16 @@ func TestServer_NodeDetailExposesAfterStepsSummary(t *testing.T) {
 
 	var detail struct {
 		AfterSteps []struct {
-			Index         int             `json:"index"`
-			Address       string          `json:"address"`
-			Kind          string          `json:"kind"`
-			Status        node.NodeStatus `json:"status"`
-			Output        any             `json:"output"`
-			OutputMasked  bool            `json:"output_masked"`
-			UpdatedURL    string          `json:"updated_url"`
-			UpdatedBranch string          `json:"updated_branch"`
-			UpdatedSHA    string          `json:"updated_sha"`
-			ErrorMessage  string          `json:"error_message"`
+			Index         int            `json:"index"`
+			Address       string         `json:"address"`
+			Kind          string         `json:"kind"`
+			Status        run.NodeStatus `json:"status"`
+			Output        any            `json:"output"`
+			OutputMasked  bool           `json:"output_masked"`
+			UpdatedURL    string         `json:"updated_url"`
+			UpdatedBranch string         `json:"updated_branch"`
+			UpdatedSHA    string         `json:"updated_sha"`
+			ErrorMessage  string         `json:"error_message"`
 		} `json:"after_steps"`
 	}
 	require.NoError(t, json.Unmarshal(body, &detail))
@@ -2068,7 +2067,7 @@ func TestServer_NodeDetailExposesAfterStepsSummary(t *testing.T) {
 	assert.Equal(t, 0, first.Index)
 	assert.Equal(t, "action.github_pr.upsert_pr", first.Address)
 	assert.Equal(t, "action", first.Kind)
-	assert.Equal(t, node.StatusSucceeded, first.Status)
+	assert.Equal(t, run.StatusSucceeded, first.Status)
 	assert.Equal(t, "https://github.com/o/r/pull/7", first.UpdatedURL)
 	assert.Equal(t, "sofa/run/worker-build", first.UpdatedBranch)
 	assert.Equal(t, "abc123", first.UpdatedSHA)
@@ -2077,7 +2076,7 @@ func TestServer_NodeDetailExposesAfterStepsSummary(t *testing.T) {
 	second := detail.AfterSteps[1]
 	assert.Equal(t, 1, second.Index)
 	assert.Equal(t, "action.tool.notify", second.Address)
-	assert.Equal(t, node.StatusFailed, second.Status)
+	assert.Equal(t, run.StatusFailed, second.Status)
 	assert.Equal(t, "boom", second.ErrorMessage)
 	assert.Empty(t, second.UpdatedURL)
 }
@@ -2103,14 +2102,14 @@ func TestServer_NodeDetailOmitsAfterStepsWhenAbsent(t *testing.T) {
 					Address:          tc.addr,
 					CanonicalAddress: tc.addr,
 					Kind:             tc.kind,
-					Status:           node.StatusSucceeded,
+					Status:           run.StatusSucceeded,
 				}},
 			}
 			if tc.withNodeAct {
-				backend.nodes[runID+"\x00"+tc.addr] = &node.GetNodeStateResp{
+				backend.nodes[runID+"\x00"+tc.addr] = &run.GetNodeStateResp{
 					RunID:    runID,
 					NodeAddr: tc.addr,
-					Status:   node.StatusSucceeded,
+					Status:   run.StatusSucceeded,
 				}
 			}
 			ts := httptest.NewServer(srv.PublicHandler())
@@ -2144,17 +2143,17 @@ func TestServer_NodeDetailRedactsSensitiveAfterStepOutput(t *testing.T) {
 			Address:          "worker.build",
 			CanonicalAddress: "worker.build",
 			Kind:             "worker",
-			Status:           node.StatusSucceeded,
+			Status:           run.StatusSucceeded,
 			AfterSteps: []run.AfterStepRecord{
-				{Index: 0, Address: "action.tool.secret", Kind: "action", Status: node.StatusSucceeded, Output: &secretOut},
-				{Index: 1, Address: "action.tool.plain", Kind: "action", Status: node.StatusSucceeded, Output: &plainOut},
+				{Index: 0, Address: "action.tool.secret", Kind: "action", Status: run.StatusSucceeded, Output: &secretOut},
+				{Index: 1, Address: "action.tool.plain", Kind: "action", Status: run.StatusSucceeded, Output: &plainOut},
 			},
 		}},
 	}
-	backend.nodes[runID+"\x00worker.build"] = &node.GetNodeStateResp{
+	backend.nodes[runID+"\x00worker.build"] = &run.GetNodeStateResp{
 		RunID:    runID,
 		NodeAddr: "worker.build",
-		Status:   node.StatusSucceeded,
+		Status:   run.StatusSucceeded,
 	}
 
 	ts := httptest.NewServer(srv.PublicHandler())
@@ -2205,20 +2204,20 @@ func TestServer_NodeDetailToleratesUndecodableAfterStepOutput(t *testing.T) {
 			Address:          "worker.build",
 			CanonicalAddress: "worker.build",
 			Kind:             "worker",
-			Status:           node.StatusSucceeded,
+			Status:           run.StatusSucceeded,
 			AfterSteps: []run.AfterStepRecord{{
 				Index:   0,
 				Address: "action.tool.broken",
 				Kind:    "action",
-				Status:  node.StatusSucceeded,
+				Status:  run.StatusSucceeded,
 				Output:  &run.WireValue{TypeJSON: json.RawMessage(`"{not-a-cty-type"`)},
 			}},
 		}},
 	}
-	backend.nodes[runID+"\x00worker.build"] = &node.GetNodeStateResp{
+	backend.nodes[runID+"\x00worker.build"] = &run.GetNodeStateResp{
 		RunID:    runID,
 		NodeAddr: "worker.build",
-		Status:   node.StatusSucceeded,
+		Status:   run.StatusSucceeded,
 	}
 
 	ts := httptest.NewServer(srv.PublicHandler())
@@ -2282,8 +2281,8 @@ func newBoardTestServerWithStore(t *testing.T, runStatus run.RunStatus, manualPa
 	return srv, backend, store
 }
 
-func putBoardNode(backend *memBackend, nodeAddr string, status node.NodeStatus, epoch uint64, cards ...node.DecisionCard) *node.GetNodeStateResp {
-	detail := &node.GetNodeStateResp{
+func putBoardNode(backend *memBackend, nodeAddr string, status run.NodeStatus, epoch uint64, cards ...run.DecisionCard) *run.GetNodeStateResp {
+	detail := &run.GetNodeStateResp{
 		RunID:         "run-board",
 		NodeAddr:      nodeAddr,
 		CurrentEpoch:  epoch,
@@ -2339,10 +2338,10 @@ func doBoardRequest(t *testing.T, ts *httptest.Server, method, path, body string
 
 func TestGetNodeLogsConcatenatesAcrossEpochsWithout404(t *testing.T) {
 	srv, backend, store := newBoardTestServer(t, run.RunStatusRunning, false)
-	putBoardNode(backend, "worker.a", node.StatusRunning, 2)
+	putBoardNode(backend, "worker.a", run.StatusRunning, 2)
 	ctx := context.Background()
 
-	_, err := store.Put(ctx, daemon.NodeLogBlobKey("run-board", "worker.a", 1), strings.NewReader(`{"kind":"assistant_message","text":"e1-first"}`+"\n"+`{"kind":"assistant_message","text":"e1-second"}`+"\n"), "")
+	_, err := store.Put(ctx, runner.NodeLogBlobKey("run-board", "worker.a", 1), strings.NewReader(`{"kind":"assistant_message","text":"e1-first"}`+"\n"+`{"kind":"assistant_message","text":"e1-second"}`+"\n"), "")
 	require.NoError(t, err)
 
 	ts := httptest.NewServer(srv.PublicHandler())
@@ -2358,7 +2357,7 @@ func TestGetNodeLogsConcatenatesAcrossEpochsWithout404(t *testing.T) {
 	assert.Contains(t, lines[0], "e1-first")
 	assert.Contains(t, lines[1], "e1-second")
 
-	_, err = store.Put(ctx, daemon.NodeLogBlobKey("run-board", "worker.a", 2), strings.NewReader(`{"kind":"assistant_message","text":"e2-first"}`+"\n"), "")
+	_, err = store.Put(ctx, runner.NodeLogBlobKey("run-board", "worker.a", 2), strings.NewReader(`{"kind":"assistant_message","text":"e2-first"}`+"\n"), "")
 	require.NoError(t, err)
 
 	resp, raw = doBoardRequest(t, ts, http.MethodGet, "/api/v1/runs/run-board/nodes/worker.a/logs", "")
@@ -2391,11 +2390,11 @@ func TestGetNodeLogsConcatenatesAcrossEpochsWithout404(t *testing.T) {
 
 func TestGetNodeLogsTailLinesTruncatesAndSetsHeader(t *testing.T) {
 	srv, backend, store := newBoardTestServer(t, run.RunStatusRunning, false)
-	putBoardNode(backend, "worker.a", node.StatusRunning, 3)
+	putBoardNode(backend, "worker.a", run.StatusRunning, 3)
 	ctx := context.Background()
 	for epoch := uint64(1); epoch <= 3; epoch++ {
 		line := fmt.Sprintf(`{"kind":"assistant_message","text":"e%d"}`+"\n", epoch)
-		_, err := store.Put(ctx, daemon.NodeLogBlobKey("run-board", "worker.a", epoch), strings.NewReader(line), "")
+		_, err := store.Put(ctx, runner.NodeLogBlobKey("run-board", "worker.a", epoch), strings.NewReader(line), "")
 		require.NoError(t, err)
 	}
 
@@ -2419,18 +2418,18 @@ func TestGetNodeLogsTailLinesTruncatesAndSetsHeader(t *testing.T) {
 
 func TestPostBoardMessageRoutesAndAutoWake(t *testing.T) {
 	srv, backend, _ := newBoardTestServer(t, run.RunStatusWaitingHuman, false)
-	waiting := putBoardNode(backend, "worker.a", node.StatusWaitingHuman, 1, node.DecisionCard{
+	waiting := putBoardNode(backend, "worker.a", run.StatusWaitingHuman, 1, run.DecisionCard{
 		CardID:   "card-1",
 		RunID:    "run-board",
 		NodeAddr: "worker.a",
 		Epoch:    1,
-		Kind:     node.DecisionKindRequestDecision,
-		Status:   node.DecisionStatusPending,
+		Kind:     run.DecisionKindRequestDecision,
+		Status:   run.DecisionStatusPending,
 		Question: "Pick DB?",
 		Options:  []string{"postgres", "sqlite"},
 	})
-	failed := putBoardNode(backend, "worker.b", node.StatusFailed, 1)
-	paused := putBoardNode(backend, "worker.c", node.StatusRunning, 1)
+	failed := putBoardNode(backend, "worker.b", run.StatusFailed, 1)
+	paused := putBoardNode(backend, "worker.c", run.StatusRunning, 1)
 
 	ts := httptest.NewServer(srv.PublicHandler())
 	defer ts.Close()
@@ -2440,7 +2439,7 @@ func TestPostBoardMessageRoutesAndAutoWake(t *testing.T) {
 	require.Len(t, backend.interjectCalls, 1)
 	assert.Equal(t, "please use postgres", backend.interjectCalls[0].Message)
 	assert.False(t, backend.interjectCalls[0].RunPaused)
-	assert.Equal(t, node.StatusQueuedSlot, waiting.Status)
+	assert.Equal(t, run.StatusQueuedSlot, waiting.Status)
 	assert.Equal(t, uint64(2), waiting.CurrentEpoch)
 	assert.Equal(t, run.RunStatusRunning, backend.runs["run-board"].Status)
 	assert.Equal(t, run.RunStatusRunning, backend.runSummaries["run-board"].Status)
@@ -2453,7 +2452,7 @@ func TestPostBoardMessageRoutesAndAutoWake(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
 	require.Len(t, backend.interjectCalls, 2)
 	assert.True(t, backend.interjectCalls[1].WaitForConfirmation)
-	assert.Equal(t, node.StatusQueuedSlot, failed.Status)
+	assert.Equal(t, run.StatusQueuedSlot, failed.Status)
 	assert.Equal(t, uint64(2), failed.CurrentEpoch)
 
 	// RunPaused is derived from RunState.ManualPaused, never from the client payload.
@@ -2462,29 +2461,29 @@ func TestPostBoardMessageRoutesAndAutoWake(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
 	require.Len(t, backend.interjectCalls, 3)
 	assert.True(t, backend.interjectCalls[2].RunPaused)
-	assert.Equal(t, node.StatusRunning, paused.Status, "a manually paused run must never wake the node")
+	assert.Equal(t, run.StatusRunning, paused.Status, "a manually paused run must never wake the node")
 	assert.Equal(t, uint64(1), paused.CurrentEpoch)
 }
 
 func TestPostBoardMessageRejectsSucceededAndTrap(t *testing.T) {
 	srv, backend, _ := newBoardTestServer(t, run.RunStatusSucceeded, false)
-	succeeded := putBoardNode(backend, "worker.done", node.StatusSucceeded, 3)
-	trapHuman := putBoardNode(backend, "worker.trap", node.StatusWaitingHuman, 2, node.DecisionCard{
+	succeeded := putBoardNode(backend, "worker.done", run.StatusSucceeded, 3)
+	trapHuman := putBoardNode(backend, "worker.trap", run.StatusWaitingHuman, 2, run.DecisionCard{
 		CardID:   "card-trap",
 		RunID:    "run-board",
 		NodeAddr: "worker.trap",
 		Epoch:    2,
-		Kind:     node.DecisionKindTrapHuman,
-		Status:   node.DecisionStatusPending,
+		Kind:     run.DecisionKindTrapHuman,
+		Status:   run.DecisionStatusPending,
 		Question: "Approve the release?",
 	})
-	trapPR := putBoardNode(backend, "worker.pr", node.StatusWaitingHuman, 2, node.DecisionCard{
+	trapPR := putBoardNode(backend, "worker.pr", run.StatusWaitingHuman, 2, run.DecisionCard{
 		CardID:   "card-pr",
 		RunID:    "run-board",
 		NodeAddr: "worker.pr",
 		Epoch:    2,
-		Kind:     node.DecisionKindTrapPRClosed,
-		Status:   node.DecisionStatusPending,
+		Kind:     run.DecisionKindTrapPRClosed,
+		Status:   run.DecisionStatusPending,
 		Question: "PR was closed",
 	})
 
@@ -2516,7 +2515,7 @@ func TestPostBoardMessageRejectsSucceededAndTrap(t *testing.T) {
 
 func TestRerunNodeClearConversationPassthrough(t *testing.T) {
 	srv, backend, _ := newBoardTestServer(t, run.RunStatusRunning, false)
-	detail := putBoardNode(backend, "worker.a", node.StatusRunning, 1)
+	detail := putBoardNode(backend, "worker.a", run.StatusRunning, 1)
 	detail.Conversation = []session.ConversationEntry{{
 		ID:          "conv-1",
 		TimelineSeq: 1,
@@ -2587,11 +2586,11 @@ func TestGetNodeLogsStreamsShardsInEpochOrder(t *testing.T) {
 		probe.Store = s
 		return probe
 	})
-	putBoardNode(backend, "worker.a", node.StatusRunning, 2)
+	putBoardNode(backend, "worker.a", run.StatusRunning, 2)
 	ctx := context.Background()
-	_, err := store.Put(ctx, daemon.NodeLogBlobKey("run-board", "worker.a", 1), strings.NewReader(`{"epoch":1}`+"\n"), "")
+	_, err := store.Put(ctx, runner.NodeLogBlobKey("run-board", "worker.a", 1), strings.NewReader(`{"epoch":1}`+"\n"), "")
 	require.NoError(t, err)
-	_, err = store.Put(ctx, daemon.NodeLogBlobKey("run-board", "worker.a", 2), strings.NewReader(`{"epoch":2}`+"\n"), "")
+	_, err = store.Put(ctx, runner.NodeLogBlobKey("run-board", "worker.a", 2), strings.NewReader(`{"epoch":2}`+"\n"), "")
 	require.NoError(t, err)
 
 	ts := httptest.NewServer(srv.PublicHandler())
@@ -2636,7 +2635,7 @@ func TestGetNodeLogsStreamsShardsInEpochOrder(t *testing.T) {
 
 func TestGetNodeLogsSkipsMissingShardsAndGuardsNewlines(t *testing.T) {
 	srv, backend, store := newBoardTestServer(t, run.RunStatusRunning, false)
-	putBoardNode(backend, "worker.a", node.StatusRunning, 3)
+	putBoardNode(backend, "worker.a", run.StatusRunning, 3)
 	ctx := context.Background()
 
 	ts := httptest.NewServer(srv.PublicHandler())
@@ -2650,9 +2649,9 @@ func TestGetNodeLogsSkipsMissingShardsAndGuardsNewlines(t *testing.T) {
 	assert.Empty(t, resp.Header.Get("X-Sofa-Logs-Truncated"))
 
 	// A shard without a trailing newline must not glue the next epoch's first line onto it.
-	_, err := store.Put(ctx, daemon.NodeLogBlobKey("run-board", "worker.a", 1), strings.NewReader(`{"epoch":1}`), "")
+	_, err := store.Put(ctx, runner.NodeLogBlobKey("run-board", "worker.a", 1), strings.NewReader(`{"epoch":1}`), "")
 	require.NoError(t, err)
-	_, err = store.Put(ctx, daemon.NodeLogBlobKey("run-board", "worker.a", 3), strings.NewReader(`{"epoch":3}`+"\n"), "")
+	_, err = store.Put(ctx, runner.NodeLogBlobKey("run-board", "worker.a", 3), strings.NewReader(`{"epoch":3}`+"\n"), "")
 	require.NoError(t, err)
 
 	resp, raw = doBoardRequest(t, ts, http.MethodGet, "/api/v1/runs/run-board/nodes/worker.a/logs", "")
@@ -2673,11 +2672,11 @@ func TestGetNodeLogsTailLinesStopsOlderReadsAndScopesTruncation(t *testing.T) {
 		probe.Store = s
 		return probe
 	})
-	putBoardNode(backend, "worker.a", node.StatusRunning, 5)
+	putBoardNode(backend, "worker.a", run.StatusRunning, 5)
 	ctx := context.Background()
 	for epoch := uint64(1); epoch <= 5; epoch++ {
 		line := fmt.Sprintf(`{"epoch":%d}`+"\n", epoch)
-		_, err := inner.Put(ctx, daemon.NodeLogBlobKey("run-board", "worker.a", epoch), strings.NewReader(line), "")
+		_, err := inner.Put(ctx, runner.NodeLogBlobKey("run-board", "worker.a", epoch), strings.NewReader(line), "")
 		require.NoError(t, err)
 	}
 
@@ -2696,8 +2695,8 @@ func TestGetNodeLogsTailLinesStopsOlderReadsAndScopesTruncation(t *testing.T) {
 	// Exact fit: epoch 2 holds exactly K records and epoch 1 was never archived, so nothing is
 	// omitted and the truncation header must stay absent.
 	srv2, backend2, store2 := newBoardTestServer(t, run.RunStatusRunning, false)
-	putBoardNode(backend2, "worker.b", node.StatusRunning, 2)
-	_, err := store2.Put(ctx, daemon.NodeLogBlobKey("run-board", "worker.b", 2), strings.NewReader(`{"epoch":2,"n":1}`+"\n"+`{"epoch":2,"n":2}`+"\n"), "")
+	putBoardNode(backend2, "worker.b", run.StatusRunning, 2)
+	_, err := store2.Put(ctx, runner.NodeLogBlobKey("run-board", "worker.b", 2), strings.NewReader(`{"epoch":2,"n":1}`+"\n"+`{"epoch":2,"n":2}`+"\n"), "")
 	require.NoError(t, err)
 
 	ts2 := httptest.NewServer(srv2.PublicHandler())
@@ -2712,7 +2711,7 @@ func TestGetNodeLogsTailLinesStopsOlderReadsAndScopesTruncation(t *testing.T) {
 	assert.JSONEq(t, `{"epoch":2,"n":2}`, lines[1])
 
 	// As soon as an older shard really holds records the exact-fit window is a truncation.
-	_, err = store2.Put(ctx, daemon.NodeLogBlobKey("run-board", "worker.b", 1), strings.NewReader(`{"epoch":1}`+"\n"), "")
+	_, err = store2.Put(ctx, runner.NodeLogBlobKey("run-board", "worker.b", 1), strings.NewReader(`{"epoch":1}`+"\n"), "")
 	require.NoError(t, err)
 
 	resp, raw = doBoardRequest(t, ts2, http.MethodGet, "/api/v1/runs/run-board/nodes/worker.b/logs?tail_lines=2", "")
@@ -2723,7 +2722,7 @@ func TestGetNodeLogsTailLinesStopsOlderReadsAndScopesTruncation(t *testing.T) {
 
 func TestGetNodeLogsRejectsNonPositiveTailLines(t *testing.T) {
 	srv, backend, _ := newBoardTestServer(t, run.RunStatusRunning, false)
-	putBoardNode(backend, "worker.a", node.StatusRunning, 1)
+	putBoardNode(backend, "worker.a", run.StatusRunning, 1)
 
 	ts := httptest.NewServer(srv.PublicHandler())
 	defer ts.Close()
@@ -2736,13 +2735,13 @@ func TestGetNodeLogsRejectsNonPositiveTailLines(t *testing.T) {
 
 func TestListBoardMessagesRouteContract(t *testing.T) {
 	srv, backend, _ := newBoardTestServer(t, run.RunStatusWaitingHuman, false)
-	populated := putBoardNode(backend, "worker.a", node.StatusWaitingHuman, 2)
+	populated := putBoardNode(backend, "worker.a", run.StatusWaitingHuman, 2)
 	populated.Conversation = []session.ConversationEntry{
 		{ID: "c1", TimelineSeq: 1, Epoch: 1, Kind: session.ConversationKindHumanMessage, Text: "hi"},
 		{ID: "c2", TimelineSeq: 2, Epoch: 1, Kind: session.ConversationKindAgentReply, Text: "done"},
 	}
 	populated.PendingUnrepliedHumanCount = 1
-	putBoardNode(backend, "worker.empty", node.StatusRunning, 1)
+	putBoardNode(backend, "worker.empty", run.StatusRunning, 1)
 
 	ts := httptest.NewServer(srv.PublicHandler())
 	defer ts.Close()
@@ -2784,24 +2783,24 @@ func TestBoardMessageTransportRefusalsMapToConflict(t *testing.T) {
 
 	for _, tc := range []struct {
 		name     string
-		status   node.NodeStatus
-		card     *node.DecisionCard
+		status   run.NodeStatus
+		card     *run.DecisionCard
 		sentinel string
 		want     string
 	}{
-		{name: "succeeded", status: node.StatusSucceeded, sentinel: node.ErrInvalidState.Error(), want: "SUCCEEDED"},
+		{name: "succeeded", status: run.StatusSucceeded, sentinel: run.ErrInvalidState.Error(), want: "SUCCEEDED"},
 		{
 			name:     "trap_human",
-			status:   node.StatusWaitingHuman,
-			card:     &node.DecisionCard{Kind: node.DecisionKindTrapHuman},
-			sentinel: node.ErrInvalidDecision.Error(),
+			status:   run.StatusWaitingHuman,
+			card:     &run.DecisionCard{Kind: run.DecisionKindTrapHuman},
+			sentinel: run.ErrInvalidDecision.Error(),
 			want:     "trap_human",
 		},
 		{
 			name:     "trap_pr_closed",
-			status:   node.StatusWaitingHuman,
-			card:     &node.DecisionCard{Kind: node.DecisionKindTrapPRClosed},
-			sentinel: node.ErrInvalidDecision.Error(),
+			status:   run.StatusWaitingHuman,
+			card:     &run.DecisionCard{Kind: run.DecisionKindTrapPRClosed},
+			sentinel: run.ErrInvalidDecision.Error(),
 			want:     "trap_pr_closed",
 		},
 	} {
@@ -2848,7 +2847,7 @@ func mustJSON(t *testing.T, v any) string {
 
 // --- 076b Story 1: pruned decision listing & count_only ---------------------
 
-func seedDecisionRun(backend *memBackend, runID string, status run.RunStatus, cards ...node.DecisionCard) {
+func seedDecisionRun(backend *memBackend, runID string, status run.RunStatus, cards ...run.DecisionCard) {
 	backend.runs[runID] = &run.GetRunStateResp{RunID: runID, Namespace: "default", Status: status}
 	backend.runSummaries[runID] = run.RunSummary{RunID: runID, Namespace: "default", Status: status}
 	if len(cards) > 0 {
@@ -2856,13 +2855,13 @@ func seedDecisionRun(backend *memBackend, runID string, status run.RunStatus, ca
 	}
 }
 
-func pendingBadgeCard(runID, cardID string) node.DecisionCard {
-	return node.DecisionCard{
+func pendingBadgeCard(runID, cardID string) run.DecisionCard {
+	return run.DecisionCard{
 		CardID:   cardID,
 		RunID:    runID,
 		NodeAddr: "worker.a",
-		Kind:     node.DecisionKindRequestDecision,
-		Status:   node.DecisionStatusPending,
+		Kind:     run.DecisionKindRequestDecision,
+		Status:   run.DecisionStatusPending,
 	}
 }
 
@@ -2901,7 +2900,7 @@ func TestListDecisionsPrunesInactiveRunsAndCountOnly(t *testing.T) {
 	require.Len(t, backend.decisionRunIDs, 1, "only the active run may be queried: %v", backend.decisionRunIDs)
 	assert.Equal(t, "run-active", backend.decisionRunIDs[0])
 	require.Len(t, backend.decisionCalls, 1)
-	assert.Equal(t, node.DecisionStatusPending, backend.decisionCalls[0].Status, "status filter must reach the actor")
+	assert.Equal(t, run.DecisionStatusPending, backend.decisionCalls[0].Status, "status filter must reach the actor")
 }
 
 func TestListDecisionsCountOnlyKeepsRunScopedErrorSemantics(t *testing.T) {
@@ -2951,24 +2950,24 @@ func TestGetNodeMergesHostTrapCardIntoDecisionCards(t *testing.T) {
 		Namespace: "default",
 		Status:    run.RunStatusWaitingHuman,
 		Nodes: []run.NodeRunSummary{
-			{Address: "merge.main", CanonicalAddress: "merge.main", Kind: "merge", Status: node.StatusWaitingHuman},
-			{Address: "worker.dup", CanonicalAddress: "worker.dup", Kind: "worker", Status: node.StatusWaitingHuman},
+			{Address: "merge.main", CanonicalAddress: "merge.main", Kind: "merge", Status: run.StatusWaitingHuman},
+			{Address: "worker.dup", CanonicalAddress: "worker.dup", Kind: "worker", Status: run.StatusWaitingHuman},
 		},
 	}
 	backend.runSummaries["run-merge"] = run.RunSummary{RunID: "run-merge", Namespace: "default", Status: run.RunStatusWaitingHuman}
-	backend.runTrapCards["merge.main"] = []node.DecisionCard{{
+	backend.runTrapCards["merge.main"] = []run.DecisionCard{{
 		CardID: "card-trap", RunID: "run-merge", NodeAddr: "merge.main",
-		Kind: node.DecisionKindTrapHuman, Status: node.DecisionStatusPending, Question: "approve merge?",
+		Kind: run.DecisionKindTrapHuman, Status: run.DecisionStatusPending, Question: "approve merge?",
 	}}
-	backend.runTrapCards["worker.dup"] = []node.DecisionCard{{
+	backend.runTrapCards["worker.dup"] = []run.DecisionCard{{
 		CardID: "card-shared", RunID: "run-merge", NodeAddr: "worker.dup",
-		Kind: node.DecisionKindTrapHuman, Status: node.DecisionStatusPending,
+		Kind: run.DecisionKindTrapHuman, Status: run.DecisionStatusPending,
 	}}
-	backend.nodes["run-merge\x00worker.dup"] = &node.GetNodeStateResp{
-		RunID: "run-merge", NodeAddr: "worker.dup", Status: node.StatusWaitingHuman,
-		DecisionCards: []node.DecisionCard{{
+	backend.nodes["run-merge\x00worker.dup"] = &run.GetNodeStateResp{
+		RunID: "run-merge", NodeAddr: "worker.dup", Status: run.StatusWaitingHuman,
+		DecisionCards: []run.DecisionCard{{
 			CardID: "card-shared", RunID: "run-merge", NodeAddr: "worker.dup",
-			Kind: node.DecisionKindTrapHuman, Status: node.DecisionStatusPending,
+			Kind: run.DecisionKindTrapHuman, Status: run.DecisionStatusPending,
 		}},
 	}
 
@@ -3041,10 +3040,10 @@ func TestSessionRuntimeDigestCacheAvoidsRepeatedBlobReads(t *testing.T) {
 	})
 
 	runID, nodeAddr := "run-cache", "worker.a"
-	seedSessionNodeDetail(t, backend, runID, nodeAddr, &node.GetNodeStateResp{
-		WorkerSession: &node.SessionConfigSummary{Model: "gpt-5"},
+	seedSessionNodeDetail(t, backend, runID, nodeAddr, &run.GetNodeStateResp{
+		WorkerSession: &run.SessionConfigSummary{Model: "gpt-5"},
 	})
-	logKey := daemon.NodeLogBlobKey(runID, nodeAddr, 2)
+	logKey := runner.NodeLogBlobKey(runID, nodeAddr, 2)
 	_, err := store.Put(ctx, logKey, strings.NewReader(digestLogLine("work-sess-1")), "")
 	require.NoError(t, err)
 
@@ -3117,8 +3116,8 @@ func TestSessionRuntimeCacheUsesGetRevisionFingerprint(t *testing.T) {
 	})
 
 	runID, nodeAddr := "run-swap", "worker.swap"
-	seedSessionNodeDetail(t, backend, runID, nodeAddr, &node.GetNodeStateResp{
-		WorkerSession: &node.SessionConfigSummary{Model: "gpt-5"},
+	seedSessionNodeDetail(t, backend, runID, nodeAddr, &run.GetNodeStateResp{
+		WorkerSession: &run.SessionConfigSummary{Model: "gpt-5"},
 	})
 
 	ts := httptest.NewServer(srv.PublicHandler())
@@ -3148,10 +3147,10 @@ func TestSessionRuntimeCacheInvalidatesOnBlobGrowth(t *testing.T) {
 	srv, backend, store := newTestServer(t, nil)
 
 	runID, nodeAddr := "run-grow", "worker.grow"
-	seedSessionNodeDetail(t, backend, runID, nodeAddr, &node.GetNodeStateResp{
-		WorkerSession: &node.SessionConfigSummary{Model: "gpt-5"},
+	seedSessionNodeDetail(t, backend, runID, nodeAddr, &run.GetNodeStateResp{
+		WorkerSession: &run.SessionConfigSummary{Model: "gpt-5"},
 	})
-	logKey := daemon.NodeLogBlobKey(runID, nodeAddr, 2)
+	logKey := runner.NodeLogBlobKey(runID, nodeAddr, 2)
 	_, err := store.Put(ctx, logKey, strings.NewReader(digestLogLine("work-sess-1")), "")
 	require.NoError(t, err)
 
@@ -3191,12 +3190,12 @@ func TestGetRunSanitizesNodeAfterSteps(t *testing.T) {
 			Address:          "worker.a",
 			CanonicalAddress: "worker.a",
 			Kind:             "worker",
-			Status:           node.StatusRunning,
+			Status:           run.StatusRunning,
 			AfterSteps: []run.AfterStepRecord{{
 				Index:   0,
 				Address: "worker.a",
 				Kind:    "after",
-				Status:  node.StatusSucceeded,
+				Status:  run.StatusSucceeded,
 				Output:  &wire,
 			}},
 		}},
@@ -3268,7 +3267,7 @@ func TestListDecisionsHundredRunBadgeMatchesFullPayload(t *testing.T) {
 	status, raw = fetch("/api/v1/decisions?status=PENDING")
 	require.Equal(t, http.StatusOK, status, string(raw))
 	var full struct {
-		Decisions []node.DecisionCard `json:"decisions"`
+		Decisions []run.DecisionCard `json:"decisions"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &full))
 	require.Len(t, full.Decisions, 3, "the non-count payload must carry the same cards: %s", raw)
@@ -3302,7 +3301,7 @@ func TestListDecisionsUnscopedFanOutSkipsFailedRun(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, resp.StatusCode, "one failing run must not fail the board: %s", raw)
 	var full struct {
-		Decisions []node.DecisionCard `json:"decisions"`
+		Decisions []run.DecisionCard `json:"decisions"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &full))
 	var cardIDs []string
@@ -3330,8 +3329,8 @@ func TestSessionRuntimeDigestCacheHandlesLargeLog(t *testing.T) {
 	})
 
 	runID, nodeAddr := "run-biglog", "worker.big"
-	seedSessionNodeDetail(t, backend, runID, nodeAddr, &node.GetNodeStateResp{
-		WorkerSession: &node.SessionConfigSummary{Model: "gpt-5"},
+	seedSessionNodeDetail(t, backend, runID, nodeAddr, &run.GetNodeStateResp{
+		WorkerSession: &run.SessionConfigSummary{Model: "gpt-5"},
 	})
 
 	// ~16 MB of valid JSONL proves the digest cache still avoids a second full read.
@@ -3342,7 +3341,7 @@ func TestSessionRuntimeDigestCacheHandlesLargeLog(t *testing.T) {
 	for sb.Len() < targetBytes {
 		sb.WriteString(line)
 	}
-	logKey := daemon.NodeLogBlobKey(runID, nodeAddr, 2)
+	logKey := runner.NodeLogBlobKey(runID, nodeAddr, 2)
 	_, err := store.Put(ctx, logKey, strings.NewReader(sb.String()), "")
 	require.NoError(t, err)
 
@@ -3489,7 +3488,7 @@ func TestListDecisionsFanOutCapsConcurrentRunReads(t *testing.T) {
 	require.Equal(t, http.StatusOK, got.status, string(got.body))
 
 	var full struct {
-		Decisions []node.DecisionCard `json:"decisions"`
+		Decisions []run.DecisionCard `json:"decisions"`
 	}
 	require.NoError(t, json.Unmarshal(got.body, &full))
 	assert.Len(t, full.Decisions, eligibleRuns, "every eligible run must still be queried")
@@ -3610,7 +3609,7 @@ func TestListDecisionsPreservesRunOrderAcrossConcurrentReads(t *testing.T) {
 	require.Equal(t, http.StatusOK, got.status, string(got.body))
 
 	var full struct {
-		Decisions []node.DecisionCard `json:"decisions"`
+		Decisions []run.DecisionCard `json:"decisions"`
 	}
 	require.NoError(t, json.Unmarshal(got.body, &full))
 	require.Len(t, full.Decisions, len(order))
@@ -3732,7 +3731,7 @@ func TestListDecisionsCountOnlyNormalization(t *testing.T) {
 				return
 			}
 			require.Contains(t, body, "decisions", "falsey count_only must return the full payload: %s", raw)
-			var cards []node.DecisionCard
+			var cards []run.DecisionCard
 			require.NoError(t, json.Unmarshal(body["decisions"], &cards))
 			assert.Len(t, cards, 1)
 		})
@@ -3747,9 +3746,9 @@ func TestListDecisionsFiltersCardsByStatusOnTheServer(t *testing.T) {
 
 	pending := pendingBadgeCard("run-mixed", "card-pending")
 	answered := pendingBadgeCard("run-mixed", "card-answered")
-	answered.Status = node.DecisionStatusAnswered
+	answered.Status = run.DecisionStatusAnswered
 	invalidated := pendingBadgeCard("run-mixed", "card-invalidated")
-	invalidated.Status = node.DecisionStatusInvalidated
+	invalidated.Status = run.DecisionStatusInvalidated
 	seedDecisionRun(backend, "run-mixed", run.RunStatusRunning, pending, answered, invalidated)
 
 	ts := httptest.NewServer(srv.PublicHandler())
@@ -3763,7 +3762,7 @@ func TestListDecisionsFiltersCardsByStatusOnTheServer(t *testing.T) {
 	_ = resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
 	var full struct {
-		Decisions []node.DecisionCard `json:"decisions"`
+		Decisions []run.DecisionCard `json:"decisions"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &full))
 	require.Len(t, full.Decisions, 1, "non-matching cards must be dropped server-side: %s", raw)
@@ -3783,12 +3782,12 @@ func TestListDecisionsFiltersCardsByStatusOnTheServer(t *testing.T) {
 
 func TestDecisionRespondPassesStructuredAnswersThrough(t *testing.T) {
 	srv, backend, _ := newTestServer(t, nil)
-	card := node.DecisionCard{
+	card := run.DecisionCard{
 		CardID:   "card-multi",
 		RunID:    "run-ans",
 		NodeAddr: "worker.a",
-		Kind:     node.DecisionKindRequestDecision,
-		Status:   node.DecisionStatusPending,
+		Kind:     run.DecisionKindRequestDecision,
+		Status:   run.DecisionStatusPending,
 		Category: session.DecisionCategoryArchitecture,
 		Questions: []session.DecisionQuestion{
 			{ID: "db", Question: "Which database?", Options: []string{"postgres", "sqlite"}},
@@ -3796,11 +3795,11 @@ func TestDecisionRespondPassesStructuredAnswersThrough(t *testing.T) {
 		},
 	}
 	seedDecisionRun(backend, "run-ans", run.RunStatusWaitingHuman)
-	backend.nodes["run-ans\x00worker.a"] = &node.GetNodeStateResp{
+	backend.nodes["run-ans\x00worker.a"] = &run.GetNodeStateResp{
 		RunID:         "run-ans",
 		NodeAddr:      "worker.a",
-		Status:        node.StatusWaitingHuman,
-		DecisionCards: []node.DecisionCard{card},
+		Status:        run.StatusWaitingHuman,
+		DecisionCards: []run.DecisionCard{card},
 	}
 
 	ts := httptest.NewServer(srv.PublicHandler())
@@ -3821,7 +3820,7 @@ func TestDecisionRespondPassesStructuredAnswersThrough(t *testing.T) {
 	assert.Equal(t, "both tiers", got.Answers["auth"].Text)
 
 	backend.invalidDecision["card-multi"] = fmt.Errorf("%w: unknown question ID %q",
-		node.ErrInvalidDecision, "bogus")
+		run.ErrInvalidDecision, "bogus")
 	resp, raw = doBoardRequest(t, ts, http.MethodPost, "/api/v1/decisions/card-multi/respond", body)
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode,
 		"unknown question ids are validation errors: %s", raw)
@@ -3833,22 +3832,22 @@ func TestDecisionDeepLinkIsConstantTimeOnFinishedRun(t *testing.T) {
 	srv, backend, _ := newTestServer(t, nil)
 	nodes := make([]run.NodeRunSummary, 0, 80)
 	nodes = append(nodes, run.NodeRunSummary{
-		Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: node.StatusSucceeded,
+		Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: run.StatusSucceeded,
 	})
 	for i := 1; i < 80; i++ {
 		addr := fmt.Sprintf("worker.n%02d", i)
 		nodes = append(nodes, run.NodeRunSummary{
-			Address: addr, CanonicalAddress: addr, Kind: "worker", Status: node.StatusSucceeded,
+			Address: addr, CanonicalAddress: addr, Kind: "worker", Status: run.StatusSucceeded,
 		})
 	}
 	backend.runs["run-done"] = &run.GetRunStateResp{
 		RunID: "run-done", Namespace: "team-x", Status: run.RunStatusSucceeded, Nodes: nodes,
 	}
-	backend.nodes["run-done\x00worker.a"] = &node.GetNodeStateResp{
-		RunID: "run-done", NodeAddr: "worker.a", Status: node.StatusSucceeded,
-		DecisionCards: []node.DecisionCard{{
+	backend.nodes["run-done\x00worker.a"] = &run.GetNodeStateResp{
+		RunID: "run-done", NodeAddr: "worker.a", Status: run.StatusSucceeded,
+		DecisionCards: []run.DecisionCard{{
 			CardID: "card-1", RunID: "run-done", NodeAddr: "worker.a",
-			Kind: node.DecisionKindRequestDecision, Status: node.DecisionStatusAnswered,
+			Kind: run.DecisionKindRequestDecision, Status: run.DecisionStatusAnswered,
 			Category: session.DecisionCategorySecurity, SelectedOption: "postgres",
 		}},
 	}
@@ -3867,7 +3866,7 @@ func TestDecisionDeepLinkIsConstantTimeOnFinishedRun(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(raw, &got))
 	assert.Equal(t, "card-1", got.CardID)
-	assert.Equal(t, string(node.DecisionStatusAnswered), got.Status, "answered cards must stay readable")
+	assert.Equal(t, string(run.DecisionStatusAnswered), got.Status, "answered cards must stay readable")
 	assert.Equal(t, "team-x", got.Namespace, "the card must be enriched with the run namespace")
 	assert.NotEmpty(t, got.Priority, "the card must be enriched with a topology-derived priority")
 
@@ -3879,10 +3878,10 @@ func TestDecisionDeepLinkIsConstantTimeOnFinishedRun(t *testing.T) {
 
 // --- 080b Story 3: ParentDynamicAddr blast radius, filters & sort ----------
 
-func blastRadiusCard(cardID, runID, nodeAddr string, category session.DecisionCategory, tags []string, createdAt time.Time) node.DecisionCard {
-	return node.DecisionCard{
+func blastRadiusCard(cardID, runID, nodeAddr string, category session.DecisionCategory, tags []string, createdAt time.Time) run.DecisionCard {
+	return run.DecisionCard{
 		CardID: cardID, RunID: runID, NodeAddr: nodeAddr,
-		Kind: node.DecisionKindRequestDecision, Status: node.DecisionStatusPending,
+		Kind: run.DecisionKindRequestDecision, Status: run.DecisionStatusPending,
 		Category: category, Tags: tags, CreatedAt: createdAt,
 	}
 }
@@ -3896,16 +3895,16 @@ func TestDecisionListBlastRadiusHandlesParentDynamicAddrAndFilters(t *testing.T)
 	backend.runs["run-blast"] = &run.GetRunStateResp{
 		RunID: "run-blast", Namespace: "team-x", Status: run.RunStatusWaitingHuman,
 		Nodes: []run.NodeRunSummary{
-			{Address: parentAddr, CanonicalAddress: parentAddr, Kind: "dynamic_worker", Status: node.StatusRunning},
+			{Address: parentAddr, CanonicalAddress: parentAddr, Kind: "dynamic_worker", Status: run.StatusRunning},
 			{Address: childAddr, CanonicalAddress: childAddr, Kind: "dynamic_worker",
-				ParentDynamicAddr: parentAddr, DependsOn: []string{"src.worker"}, Status: node.StatusWaitingHuman},
+				ParentDynamicAddr: parentAddr, DependsOn: []string{"src.worker"}, Status: run.StatusWaitingHuman},
 			{Address: `dynamic_worker.slices["1"]`, CanonicalAddress: `dynamic_worker.slices["1"]`, Kind: "dynamic_worker",
-				ParentDynamicAddr: parentAddr, Status: node.StatusSucceeded},
+				ParentDynamicAddr: parentAddr, Status: run.StatusSucceeded},
 			{Address: "merge.main", CanonicalAddress: "merge.main", Kind: "merge",
-				DependsOn: []string{parentAddr}, Status: node.StatusRunning},
-			{Address: "sec.worker", CanonicalAddress: "sec.worker", Kind: "worker", Status: node.StatusRunning},
-			{Address: "arch.worker", CanonicalAddress: "arch.worker", Kind: "worker", Status: node.StatusRunning},
-			{Address: "ux.worker", CanonicalAddress: "ux.worker", Kind: "worker", Status: node.StatusRunning},
+				DependsOn: []string{parentAddr}, Status: run.StatusRunning},
+			{Address: "sec.worker", CanonicalAddress: "sec.worker", Kind: "worker", Status: run.StatusRunning},
+			{Address: "arch.worker", CanonicalAddress: "arch.worker", Kind: "worker", Status: run.StatusRunning},
+			{Address: "ux.worker", CanonicalAddress: "ux.worker", Kind: "worker", Status: run.StatusRunning},
 		},
 	}
 	backend.runSummaries["run-blast"] = run.RunSummary{RunID: "run-blast", Namespace: "team-x", Status: run.RunStatusWaitingHuman}
@@ -3913,21 +3912,21 @@ func TestDecisionListBlastRadiusHandlesParentDynamicAddrAndFilters(t *testing.T)
 	sec := blastRadiusCard("card-sec", "run-blast", "sec.worker", session.DecisionCategorySecurity, nil, base.Add(2*time.Minute))
 	arch := blastRadiusCard("card-arch", "run-blast", "arch.worker", session.DecisionCategoryArchitecture, nil, base.Add(time.Minute))
 	ux := blastRadiusCard("card-ux", "run-blast", "ux.worker", session.DecisionCategoryProductUX, nil, base.Add(3*time.Minute))
-	backend.decisionCards["run-blast"] = []node.DecisionCard{child, sec, arch, ux}
+	backend.decisionCards["run-blast"] = []run.DecisionCard{child, sec, arch, ux}
 
 	// A second run proves the three-node radius beats the dynamic child and that namespace filters.
 	backend.runs["run-big"] = &run.GetRunStateResp{
 		RunID: "run-big", Namespace: "team-y", Status: run.RunStatusWaitingHuman,
 		Nodes: []run.NodeRunSummary{
-			{Address: "n0", CanonicalAddress: "n0", Kind: "worker", Status: node.StatusWaitingHuman},
-			{Address: "n1", CanonicalAddress: "n1", Kind: "worker", DependsOn: []string{"n0"}, Status: node.StatusRunning},
-			{Address: "n2", CanonicalAddress: "n2", Kind: "worker", DependsOn: []string{"n1"}, Status: node.StatusRunning},
-			{Address: "n3", CanonicalAddress: "n3", Kind: "worker", DependsOn: []string{"n2"}, Status: node.StatusRunning},
+			{Address: "n0", CanonicalAddress: "n0", Kind: "worker", Status: run.StatusWaitingHuman},
+			{Address: "n1", CanonicalAddress: "n1", Kind: "worker", DependsOn: []string{"n0"}, Status: run.StatusRunning},
+			{Address: "n2", CanonicalAddress: "n2", Kind: "worker", DependsOn: []string{"n1"}, Status: run.StatusRunning},
+			{Address: "n3", CanonicalAddress: "n3", Kind: "worker", DependsOn: []string{"n2"}, Status: run.StatusRunning},
 		},
 	}
 	backend.runSummaries["run-big"] = run.RunSummary{RunID: "run-big", Namespace: "team-y", Status: run.RunStatusWaitingHuman}
 	big := blastRadiusCard("card-big", "run-big", "n0", session.DecisionCategoryArchitecture, nil, base.Add(10*time.Minute))
-	backend.decisionCards["run-big"] = []node.DecisionCard{big}
+	backend.decisionCards["run-big"] = []run.DecisionCard{big}
 
 	ts := httptest.NewServer(srv.PublicHandler())
 	defer ts.Close()
@@ -4011,21 +4010,21 @@ func TestDecisionWidgetTicketAndZeroEgressHeaders(t *testing.T) {
 	backend.runs[runID] = &run.GetRunStateResp{
 		RunID: runID, Namespace: "team-x", Status: run.RunStatusWaitingHuman,
 		Nodes: []run.NodeRunSummary{
-			{Address: nodeAddr, CanonicalAddress: nodeAddr, Kind: "worker", Status: node.StatusWaitingHuman},
+			{Address: nodeAddr, CanonicalAddress: nodeAddr, Kind: "worker", Status: run.StatusWaitingHuman},
 		},
 	}
-	backend.nodes[runID+"\x00"+nodeAddr] = &node.GetNodeStateResp{
-		RunID: runID, NodeAddr: nodeAddr, Status: node.StatusWaitingHuman,
-		DecisionCards: []node.DecisionCard{
+	backend.nodes[runID+"\x00"+nodeAddr] = &run.GetNodeStateResp{
+		RunID: runID, NodeAddr: nodeAddr, Status: run.StatusWaitingHuman,
+		DecisionCards: []run.DecisionCard{
 			{
 				CardID: cardID, RunID: runID, NodeAddr: nodeAddr,
-				Kind: node.DecisionKindRequestDecision, Status: node.DecisionStatusPending,
+				Kind: run.DecisionKindRequestDecision, Status: run.DecisionStatusPending,
 				Category: session.DecisionCategorySecurity, HasWidget: true,
 				WidgetBlobKey: blobKey, WidgetSHA256: sha,
 			},
 			{
 				CardID: "card-inline", RunID: runID, NodeAddr: nodeAddr,
-				Kind: node.DecisionKindRequestDecision, Status: node.DecisionStatusPending,
+				Kind: run.DecisionKindRequestDecision, Status: run.DecisionStatusPending,
 				Category: session.DecisionCategorySecurity, HasWidget: true,
 				WidgetHTML: "<html><body>inline fallback</body></html>",
 			},
@@ -4117,17 +4116,17 @@ func TestDecisionDeepLinkCanonicalizesAliasedNodeAddress(t *testing.T) {
 	backend.runs["run-alias"] = &run.GetRunStateResp{
 		RunID: "run-alias", Namespace: "team-x", Status: run.RunStatusSucceeded,
 		Nodes: []run.NodeRunSummary{
-			{Address: "worker.alias", CanonicalAddress: "worker.real", Kind: "worker", Status: node.StatusSucceeded},
+			{Address: "worker.alias", CanonicalAddress: "worker.real", Kind: "worker", Status: run.StatusSucceeded},
 			{Address: "merge.main", CanonicalAddress: "merge.main", Kind: "merge",
-				DependsOn: []string{"worker.real"}, Status: node.StatusRunning},
+				DependsOn: []string{"worker.real"}, Status: run.StatusRunning},
 		},
 	}
 	// The actor is keyed on the canonical address only: reading the alias must still resolve.
-	backend.nodes["run-alias\x00worker.real"] = &node.GetNodeStateResp{
-		RunID: "run-alias", NodeAddr: "worker.real", Status: node.StatusSucceeded,
-		DecisionCards: []node.DecisionCard{{
+	backend.nodes["run-alias\x00worker.real"] = &run.GetNodeStateResp{
+		RunID: "run-alias", NodeAddr: "worker.real", Status: run.StatusSucceeded,
+		DecisionCards: []run.DecisionCard{{
 			CardID: "card-alias", RunID: "run-alias", NodeAddr: "worker.real",
-			Kind: node.DecisionKindRequestDecision, Status: node.DecisionStatusAnswered,
+			Kind: run.DecisionKindRequestDecision, Status: run.DecisionStatusAnswered,
 			Category: session.DecisionCategorySecurity,
 		}},
 	}
@@ -4156,7 +4155,7 @@ func TestDecisionListSurfacesRunScopedStateFailure(t *testing.T) {
 	backend.runs["run-broken"] = &run.GetRunStateResp{
 		RunID: "run-broken", Namespace: "team-x", Status: run.RunStatusWaitingHuman,
 	}
-	backend.decisionCards["run-broken"] = []node.DecisionCard{
+	backend.decisionCards["run-broken"] = []run.DecisionCard{
 		blastRadiusCard("card-broken", "run-broken", "worker.a", session.DecisionCategorySecurity, nil, time.Now().UTC()),
 	}
 	backend.runStateErr["run-broken"] = fmt.Errorf("transport: actor call deadline exceeded")
@@ -4194,22 +4193,22 @@ func TestDecisionWidgetDistinguishesMissingBlobFromStorageFailure(t *testing.T) 
 	backend.runs[runID] = &run.GetRunStateResp{
 		RunID: runID, Namespace: "team-x", Status: run.RunStatusWaitingHuman,
 		Nodes: []run.NodeRunSummary{
-			{Address: nodeAddr, CanonicalAddress: nodeAddr, Kind: "worker", Status: node.StatusWaitingHuman},
+			{Address: nodeAddr, CanonicalAddress: nodeAddr, Kind: "worker", Status: run.StatusWaitingHuman},
 		},
 	}
-	backend.nodes[runID+"\x00"+nodeAddr] = &node.GetNodeStateResp{
-		RunID: runID, NodeAddr: nodeAddr, Status: node.StatusWaitingHuman,
-		DecisionCards: []node.DecisionCard{
+	backend.nodes[runID+"\x00"+nodeAddr] = &run.GetNodeStateResp{
+		RunID: runID, NodeAddr: nodeAddr, Status: run.StatusWaitingHuman,
+		DecisionCards: []run.DecisionCard{
 			{
 				CardID: "card-checksum", RunID: runID, NodeAddr: nodeAddr,
-				Kind: node.DecisionKindRequestDecision, Status: node.DecisionStatusPending,
+				Kind: run.DecisionKindRequestDecision, Status: run.DecisionStatusPending,
 				HasWidget: true, WidgetBlobKey: blobKey,
 				// A digest that does not match the stored object models a corrupted/racy read.
 				WidgetSHA256: strings.Repeat("a", 64),
 			},
 			{
 				CardID: "card-gone", RunID: runID, NodeAddr: nodeAddr,
-				Kind: node.DecisionKindRequestDecision, Status: node.DecisionStatusPending,
+				Kind: run.DecisionKindRequestDecision, Status: run.DecisionStatusPending,
 				HasWidget: true, WidgetBlobKey: "runs/" + runID + "/decisions/card-gone/widget.html",
 			},
 		},

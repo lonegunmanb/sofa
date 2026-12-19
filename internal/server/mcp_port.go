@@ -11,10 +11,8 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git/substrate"
-	actornode "github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
-	runner "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
+	runnerpkg "github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
@@ -190,11 +188,11 @@ func (s *Server) MCPNodeDetail(ctx context.Context, q mcpserver.NodeDetailQuery)
 }
 
 // sanitizeMCPCards strips the agent-authored widget payload from a card projection.
-func sanitizeMCPCards(cards []actornode.DecisionCard) []actornode.DecisionCard {
+func sanitizeMCPCards(cards []run.DecisionCard) []run.DecisionCard {
 	if len(cards) == 0 {
 		return nil
 	}
-	out := make([]actornode.DecisionCard, len(cards))
+	out := make([]run.DecisionCard, len(cards))
 	copy(out, cards)
 	for i := range out {
 		out[i].WidgetHTML = ""
@@ -294,7 +292,7 @@ func (s *Server) MCPNodeLogs(ctx context.Context, q mcpserver.NodeLogsQuery) (*m
 func (s *Server) MCPDecisions(ctx context.Context, q mcpserver.DecisionsQuery) ([]mcpserver.DecisionView, error) {
 	views, err := s.buildDecisionViews(ctx, decisionQuery{
 		RunID:          strings.TrimSpace(q.RunID),
-		Status:         actornode.DecisionCardStatus(strings.ToUpper(strings.TrimSpace(q.Status))),
+		Status:         run.DecisionCardStatus(strings.ToUpper(strings.TrimSpace(q.Status))),
 		Namespace:      strings.TrimSpace(q.Namespace),
 		Category:       session.DecisionCategory(strings.TrimSpace(q.Category)),
 		Tag:            strings.TrimSpace(q.Tag),
@@ -497,8 +495,8 @@ func (s *Server) MCPSidecarAsk(ctx context.Context, q mcpserver.SidecarAskQuery)
 		return nil, invalidParamsError("question is required")
 	}
 	role := strings.ToLower(strings.TrimSpace(q.SessionRole))
-	if role != "" && role != runner.SidecarRoleWork && role != runner.SidecarRoleQC {
-		return nil, invalidParamsError(fmt.Sprintf("session_role must be empty, %q or %q", runner.SidecarRoleWork, runner.SidecarRoleQC))
+	if role != "" && role != runnerpkg.SidecarRoleWork && role != runnerpkg.SidecarRoleQC {
+		return nil, invalidParamsError(fmt.Sprintf("session_role must be empty, %q or %q", runnerpkg.SidecarRoleWork, runnerpkg.SidecarRoleQC))
 	}
 	if s.cfg.Backend == nil {
 		return nil, mcpSidecarError(codeWorkerUnavailable, errMCPBackendUnavailable.Error())
@@ -516,7 +514,7 @@ func (s *Server) MCPSidecarAsk(ctx context.Context, q mcpserver.SidecarAskQuery)
 			"node is not running with a live worker lease, so it cannot serve a sidecar turn")
 	}
 
-	resp, err := s.cfg.Backend.SidecarAsk(ctx, res.target.workerAppID, daemon.SidecarAskRequest{
+	resp, err := s.cfg.Backend.SidecarAsk(ctx, res.target.workerAppID, runnerpkg.SidecarAskRequest{
 		RunID:       res.target.runID,
 		NodeAddr:    res.target.nodeAddr,
 		Epoch:       res.target.epoch,
@@ -556,7 +554,7 @@ func (s *Server) MCPSidecarGet(ctx context.Context, q mcpserver.SidecarGetQuery)
 		}, nil
 	}
 
-	resp, err := s.cfg.Backend.SidecarGet(ctx, res.target.workerAppID, daemon.SidecarGetRequest{
+	resp, err := s.cfg.Backend.SidecarGet(ctx, res.target.workerAppID, runnerpkg.SidecarGetRequest{
 		RunID:    res.target.runID,
 		NodeAddr: res.target.nodeAddr,
 		Epoch:    res.target.epoch,
@@ -581,7 +579,7 @@ func (s *Server) MCPSidecarReset(ctx context.Context, q mcpserver.SidecarResetQu
 		return &mcpserver.SidecarResetResult{Closed: false}, nil
 	}
 
-	resp, err := s.cfg.Backend.SidecarReset(ctx, res.target.workerAppID, daemon.SidecarResetRequest{
+	resp, err := s.cfg.Backend.SidecarReset(ctx, res.target.workerAppID, runnerpkg.SidecarResetRequest{
 		RunID:    res.target.runID,
 		NodeAddr: res.target.nodeAddr,
 		Epoch:    res.target.epoch,
@@ -594,7 +592,7 @@ func (s *Server) MCPSidecarReset(ctx context.Context, q mcpserver.SidecarResetQu
 
 // toMCPSidecarStatusView converts the worker DTO into the package-local MCP projection. Slices are
 // normalized to non-nil so an MCP client can always iterate them.
-func toMCPSidecarStatusView(target *sidecarTarget, resp daemon.SidecarGetResponse) *mcpserver.SidecarStatusView {
+func toMCPSidecarStatusView(target *sidecarTarget, resp runnerpkg.SidecarGetResponse) *mcpserver.SidecarStatusView {
 	view := &mcpserver.SidecarStatusView{
 		RunID:      target.runID,
 		NodeAddr:   target.nodeAddr,
@@ -640,7 +638,7 @@ func mcpSidecarBackendError(err error) error {
 	if err == nil {
 		return nil
 	}
-	var rpcErr *daemon.SidecarRPCError
+	var rpcErr *runnerpkg.SidecarRPCError
 	if !errors.As(err, &rpcErr) {
 		return mcpSidecarError(codeWorkerUnavailable, err.Error())
 	}
@@ -650,15 +648,15 @@ func mcpSidecarBackendError(err error) error {
 	}
 	code := codeWorkerUnavailable
 	switch rpcErr.Code {
-	case daemon.SidecarErrorInvalidArgument:
+	case runnerpkg.SidecarErrorInvalidArgument:
 		code = codeInvalidArgument
-	case daemon.SidecarErrorSessionNotFound:
+	case runnerpkg.SidecarErrorSessionNotFound:
 		code = codeSessionNotFound
-	case daemon.SidecarErrorNodeNotRunning:
+	case runnerpkg.SidecarErrorNodeNotRunning:
 		code = codeNodeNotRunning
-	case daemon.SidecarErrorBusy:
+	case runnerpkg.SidecarErrorBusy:
 		code = codeSidecarBusy
-	case daemon.SidecarErrorUnsupported:
+	case runnerpkg.SidecarErrorUnsupported:
 		code = codeUnsupportedCapability
 	}
 	return mcpSidecarError(code, msg)

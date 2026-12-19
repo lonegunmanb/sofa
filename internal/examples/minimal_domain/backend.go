@@ -5,15 +5,14 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 )
 
 // miniBackend is the nib/server Backend SPI over the in-process RunActor/NodeActor pair. A
 // distributed deployment swaps it for server.NewDaprBackend; the REST shell above is identical.
 type miniBackend struct {
 	runActor  *run.RunActor
-	nodeActor *node.NodeActor
+	nodeActor *nodeActor
 }
 
 func (b *miniBackend) ListRuns(ctx context.Context, req *run.ListRunsReq) (*run.ListRunsResp, error) {
@@ -73,18 +72,18 @@ func (b *miniBackend) ListNodeTrapDecisions(_ context.Context, runID, _ string) 
 	return &run.ListDecisionsResp{RunID: runID}, nil
 }
 
-func (b *miniBackend) GetNodeState(ctx context.Context, runID, nodeAddr string) (*node.GetNodeStateResp, error) {
+func (b *miniBackend) GetNodeState(ctx context.Context, runID, nodeAddr string) (*run.GetNodeStateResp, error) {
 	if runID != "" && runID != b.runActor.ID() {
 		return nil, run.ErrRunNotFound
 	}
-	return b.nodeActor.GetState(ctx, &node.GetNodeStateReq{})
+	return b.nodeActor.GetState(ctx, &run.GetNodeStateReq{})
 }
 
-func (b *miniBackend) EnqueueInterjection(ctx context.Context, _ string, _ string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error) {
+func (b *miniBackend) EnqueueInterjection(ctx context.Context, _ string, _ string, req *run.EnqueueInterjectionReq) (*run.EnqueueInterjectionResp, error) {
 	return b.nodeActor.EnqueueInterjection(ctx, req)
 }
 
-func (b *miniBackend) SubmitDecision(ctx context.Context, _ string, _ string, req *node.SubmitDecisionReq) (*node.SubmitDecisionResp, error) {
+func (b *miniBackend) SubmitDecision(ctx context.Context, _ string, _ string, req *run.SubmitDecisionReq) (*run.SubmitDecisionResp, error) {
 	return b.nodeActor.SubmitDecision(ctx, req)
 }
 
@@ -144,14 +143,14 @@ func (b *miniBackend) ResolveVarsForPlan(context.Context, *config.ResolveVarsFor
 	return &config.ResolveVarsForPlanResp{}, nil
 }
 
-func (b *miniBackend) SidecarAsk(context.Context, string, daemon.SidecarAskRequest) (daemon.SidecarAskResponse, error) {
-	return daemon.SidecarAskResponse{ErrorCode: "SIDECAR_UNAVAILABLE", Error: "minimal example has no live harness session"}, nil
+func (b *miniBackend) SidecarAsk(context.Context, string, runner.SidecarAskRequest) (runner.SidecarAskResponse, error) {
+	return runner.SidecarAskResponse{ErrorCode: "SIDECAR_UNAVAILABLE", Error: "minimal example has no live harness session"}, nil
 }
 
-func (b *miniBackend) SidecarGet(context.Context, string, daemon.SidecarGetRequest) (daemon.SidecarGetResponse, error) {
-	return daemon.SidecarGetResponse{Supported: false, ErrorCode: "SIDECAR_UNAVAILABLE", Error: "minimal example has no live harness session"}, nil
+func (b *miniBackend) SidecarGet(context.Context, string, runner.SidecarGetRequest) (runner.SidecarGetResponse, error) {
+	return runner.SidecarGetResponse{Supported: false, ErrorCode: "SIDECAR_UNAVAILABLE", Error: "minimal example has no live harness session"}, nil
 }
 
-func (b *miniBackend) SidecarReset(context.Context, string, daemon.SidecarResetRequest) (daemon.SidecarResetResponse, error) {
-	return daemon.SidecarResetResponse{ErrorCode: "SIDECAR_UNAVAILABLE", Error: "minimal example has no live harness session"}, nil
+func (b *miniBackend) SidecarReset(context.Context, string, runner.SidecarResetRequest) (runner.SidecarResetResponse, error) {
+	return runner.SidecarResetResponse{ErrorCode: "SIDECAR_UNAVAILABLE", Error: "minimal example has no live harness session"}, nil
 }

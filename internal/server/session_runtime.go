@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 )
@@ -150,14 +150,14 @@ func accumulateSessionRuntimeLine(digest *runtimeDigest, raw string) *runtimeDig
 	if line == "" {
 		return digest
 	}
-	var ev daemon.LogEvent
+	var ev runner.LogEvent
 	if err := json.Unmarshal([]byte(line), &ev); err != nil {
 		return digest
 	}
 	return accumulateSessionRuntimeLogEvent(digest, ev)
 }
 
-func accumulateSessionRuntimeLogEvent(digest *runtimeDigest, ev daemon.LogEvent) *runtimeDigest {
+func accumulateSessionRuntimeLogEvent(digest *runtimeDigest, ev runner.LogEvent) *runtimeDigest {
 	phase := phaseForSessionRole(ev.SessionRole)
 	if phase == "" {
 		return digest
@@ -191,7 +191,7 @@ func accumulateSessionRuntimeLogEvent(digest *runtimeDigest, ev daemon.LogEvent)
 }
 
 // sessionDetailFromSummary converts a persisted configured summary into its wire DTO.
-func sessionDetailFromSummary(summary *node.SessionConfigSummary) *NodeSessionDetail {
+func sessionDetailFromSummary(summary *run.SessionConfigSummary) *NodeSessionDetail {
 	if summary == nil {
 		return nil
 	}
@@ -237,7 +237,7 @@ func (s *Server) readSessionRuntime(ctx context.Context, runID, nodeAddr string,
 	if epoch == 0 {
 		epoch = 1
 	}
-	key := daemon.NodeLogBlobKey(runID, nodeAddr, epoch)
+	key := runner.NodeLogBlobKey(runID, nodeAddr, epoch)
 	cacheKey := sessionRuntimeCacheKey(runID, nodeAddr, epoch)
 
 	meta, statErr := s.cfg.BlobStore.Stat(ctx, key)

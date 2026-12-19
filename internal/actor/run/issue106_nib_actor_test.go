@@ -14,7 +14,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
 	gitx "github.com/lonegunmanb/sofa/internal/git/substrate"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
@@ -171,7 +170,7 @@ func issue106AdvanceToResolve(
 	assert.Equal(t, candidate, resolves[0].Ref)
 	assert.Equal(t, 1, nibFake.submittedCount(), "worker.w2 must stay blocked while worker.w1 is unpromoted")
 	w1 := qcNodeSummary(t, h, "worker.w1")
-	assert.NotEqual(t, node.StatusSucceeded, w1.Status)
+	assert.NotEqual(t, run.StatusSucceeded, w1.Status)
 	assert.Equal(t, workRef, w1.WorkBranch)
 	assert.Empty(t, w1.CommitSHA, "the candidate commit is not known until the resolve callback")
 	return candidate, workRef, resolves[0]
@@ -228,7 +227,7 @@ func TestIssue106NibWorkerPromotionBarrierOrdersSuccessAndDownstream(t *testing.
 	publish := issue106ResolveCandidate(t, h, disp, resolve, workRef)
 	assert.Empty(t, publish.ExpectedOldSHA)
 	assert.Equal(t, 1, nibFake.submittedCount(), "worker.w2 must not dispatch while the promotion is in flight")
-	assert.NotEqual(t, node.StatusSucceeded, qcNodeSummary(t, h, "worker.w1").Status)
+	assert.NotEqual(t, run.StatusSucceeded, qcNodeSummary(t, h, "worker.w1").Status)
 
 	issue106CompletePromotion(t, h, publish, issue106SHAW1)
 	require.Eventually(t, func() bool {
@@ -236,7 +235,7 @@ func TestIssue106NibWorkerPromotionBarrierOrdersSuccessAndDownstream(t *testing.
 		return nibFake.submittedCount() == 2
 	}, 10*time.Second, 2*time.Millisecond,
 		"worker.w2 must dispatch only after worker.w1's shared work ref is confirmed")
-	assert.Equal(t, node.StatusSucceeded, qcNodeSummary(t, h, "worker.w1").Status)
+	assert.Equal(t, run.StatusSucceeded, qcNodeSummary(t, h, "worker.w1").Status)
 
 	publishCount := len(promotionTasksOfKind(disp.gitTasks(), run.GitOpPublishWorkPromotion))
 	require.Equal(t, 1, publishCount)
@@ -276,7 +275,7 @@ func TestIssue106NibWorkerPromotionFailureBlocksSuccessAndDownstream(t *testing.
 	assert.Len(t, promotionTasksOfKind(disp.gitTasks(), run.GitOpPublishWorkPromotion), 1,
 		"an uncertain failed push must not launch a replacement with the cached lease before reconciliation")
 	snapshot := qcNodeSummary(t, h, "worker.w1")
-	assert.NotEqual(t, node.StatusSucceeded, snapshot.Status, "a failed promotion must keep the worker non-SUCCEEDED")
+	assert.NotEqual(t, run.StatusSucceeded, snapshot.Status, "a failed promotion must keep the worker non-SUCCEEDED")
 	assert.Equal(t, 1, nibFake.submittedCount(), "a failed promotion must not dispatch downstream worker.w2")
 	assert.NotEqual(t, run.RunStatusSucceeded, qcRunStatus(t, h))
 	promo, ok := issue106ReadPersistedPromotion(t, h, workRef)
@@ -443,10 +442,10 @@ func TestIssue106NibWorkerFailedPromotionReconcilePreservesInFlight(t *testing.T
 }
 
 type issue106PersistedNode struct {
-	Status               node.NodeStatus `json:"status"`
-	WorkPromotionPending bool            `json:"work_promotion_pending"`
-	CommitSHA            string          `json:"commit_sha"`
-	CandidateBranch      string          `json:"candidate_branch"`
+	Status               run.NodeStatus `json:"status"`
+	WorkPromotionPending bool           `json:"work_promotion_pending"`
+	CommitSHA            string         `json:"commit_sha"`
+	CandidateBranch      string         `json:"candidate_branch"`
 }
 
 type issue106PersistedPromotion struct {
@@ -808,7 +807,7 @@ func TestIssue106SyncCandidateResolutionFailureRemainsRetryable(t *testing.T) {
 	assert.Equal(t, run.RunStatusRunning, resp.Status)
 	assert.Equal(t, run.RunStatusRunning, qcRunStatus(t, h))
 	rec := issue106ReadPersistedNode(t, h, "worker.w1")
-	assert.Equal(t, node.StatusRunning, rec.Status)
+	assert.Equal(t, run.StatusRunning, rec.Status)
 	assert.True(t, rec.WorkPromotionPending, "a failed candidate resolution must preserve the promotion intent")
 	assert.Equal(t, candidate, rec.CandidateBranch)
 	assert.Empty(t, rec.CommitSHA, "the unresolved candidate must not acquire a synthetic commit")
@@ -823,7 +822,7 @@ func TestIssue106SyncCandidateResolutionFailureRemainsRetryable(t *testing.T) {
 	require.True(t, ok, "the retried resolution must promote the shared work ref")
 	assert.Equal(t, issue106SHAW1, sharedSHA)
 	rec = issue106ReadPersistedNode(t, h, "worker.w1")
-	assert.Equal(t, node.StatusSucceeded, rec.Status)
+	assert.Equal(t, run.StatusSucceeded, rec.Status)
 	assert.False(t, rec.WorkPromotionPending)
 	assert.Equal(t, issue106SHAW1, rec.CommitSHA)
 	assert.Equal(t, 2, nibFake.submittedCount(), "downstream worker.w2 must dispatch after promotion confirms")
@@ -845,7 +844,7 @@ func TestIssue106SyncPromotionFailureRemainsRetryable(t *testing.T) {
 	assert.Equal(t, run.RunStatusRunning, resp.Status)
 	assert.Equal(t, run.RunStatusRunning, qcRunStatus(t, h))
 	rec := issue106ReadPersistedNode(t, h, "worker.w1")
-	assert.Equal(t, node.StatusRunning, rec.Status)
+	assert.Equal(t, run.StatusRunning, rec.Status)
 	assert.True(t, rec.WorkPromotionPending, "a failed promotion must keep the node promotion-pending")
 	assert.Equal(t, issue106SHAW1, rec.CommitSHA)
 	promo, ok := issue106ReadPersistedPromotion(t, h, workRef)
@@ -865,7 +864,7 @@ func TestIssue106SyncPromotionFailureRemainsRetryable(t *testing.T) {
 	require.True(t, ok, "the retried promotion must confirm the shared work ref")
 	assert.Equal(t, issue106SHAW1, sharedSHA)
 	rec = issue106ReadPersistedNode(t, h, "worker.w1")
-	assert.Equal(t, node.StatusSucceeded, rec.Status)
+	assert.Equal(t, run.StatusSucceeded, rec.Status)
 	assert.False(t, rec.WorkPromotionPending)
 	assert.Equal(t, 2, nibFake.submittedCount(), "downstream worker.w2 must dispatch only after the retry confirms")
 }
@@ -904,7 +903,7 @@ func TestIssue106SyncPrivatePromotionRecoversWithResolvedCredentials(t *testing.
 	assert.Equal(t, run.RunStatusRunning, resp.Status)
 	assert.Equal(t, run.RunStatusRunning, qcRunStatus(t, h))
 	rec := issue106ReadPersistedNode(t, h, "worker.w1")
-	assert.Equal(t, node.StatusRunning, rec.Status)
+	assert.Equal(t, run.StatusRunning, rec.Status)
 	assert.True(t, rec.WorkPromotionPending)
 	assert.Equal(t, issue106SHAW1, rec.CommitSHA)
 	promo, ok := issue106ReadPersistedPromotion(t, h, workRef)
@@ -926,7 +925,7 @@ func TestIssue106SyncPrivatePromotionRecoversWithResolvedCredentials(t *testing.
 	assert.Equal(t, run.RunStatusRunning, resp.Status)
 
 	rec = issue106ReadPersistedNode(t, h, "worker.w1")
-	assert.Equal(t, node.StatusSucceeded, rec.Status)
+	assert.Equal(t, run.StatusSucceeded, rec.Status)
 	assert.False(t, rec.WorkPromotionPending)
 	assert.Equal(t, issue106SHAW1, rec.CommitSHA)
 	tip, ok := h.gitAdapter.knownBranch(issue106RepoURL, workRef)
@@ -1068,7 +1067,7 @@ func TestIssue106SyncLostPromotionReconcilesRemoteTipBeforeRetry(t *testing.T) {
 			assert.Equal(t, run.RunStatusRunning, resp.Status)
 			assert.Equal(t, run.RunStatusRunning, qcRunStatus(t, h))
 			rec := issue106ReadPersistedNode(t, h, "worker.w1")
-			assert.Equal(t, node.StatusRunning, rec.Status)
+			assert.Equal(t, run.StatusRunning, rec.Status)
 			assert.True(t, rec.WorkPromotionPending)
 			assert.Equal(t, desired, rec.CommitSHA)
 			assert.Equal(t, 1, nibFake.submittedCount(),
@@ -1099,7 +1098,7 @@ func TestIssue106SyncLostPromotionReconcilesRemoteTipBeforeRetry(t *testing.T) {
 			h.pumpReconcile(t)
 
 			rec = issue106ReadPersistedNode(t, h, "worker.w1")
-			assert.Equal(t, node.StatusSucceeded, rec.Status)
+			assert.Equal(t, run.StatusSucceeded, rec.Status)
 			assert.False(t, rec.WorkPromotionPending)
 			assert.Equal(t, desired, rec.CommitSHA)
 			tip, ok = h.gitAdapter.knownBranch(issue106RepoURL, workRef)

@@ -11,7 +11,6 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 )
@@ -21,7 +20,7 @@ import (
 type observationBackend struct {
 	Backend
 	state       *run.GetRunStateResp
-	cards       []node.DecisionCard
+	cards       []run.DecisionCard
 	decisionErr error
 }
 
@@ -55,12 +54,12 @@ func TestRunObservationKeepsPendingCardsAcrossDecisionReadFailure(t *testing.T) 
 
 	backend := &observationBackend{
 		state: &run.GetRunStateResp{RunID: "run_1", Namespace: "ns", Status: run.RunStatusRunning},
-		cards: []node.DecisionCard{{
+		cards: []run.DecisionCard{{
 			CardID:   "card_1",
 			RunID:    "run_1",
 			NodeAddr: "worker.alpha",
-			Kind:     node.DecisionKindRequestDecision,
-			Status:   node.DecisionStatusPending,
+			Kind:     run.DecisionKindRequestDecision,
+			Status:   run.DecisionStatusPending,
 		}},
 	}
 	srv := &Server{cfg: Config{Backend: backend}, mcpEvents: ingestor}
@@ -78,12 +77,12 @@ func TestRunObservationKeepsPendingCardsAcrossDecisionReadFailure(t *testing.T) 
 	backend.decisionErr = nil
 
 	// The card is answered later. The resolution is only observable if the pending baseline survived.
-	backend.cards = []node.DecisionCard{{
+	backend.cards = []run.DecisionCard{{
 		CardID:   "card_1",
 		RunID:    "run_1",
 		NodeAddr: "worker.alpha",
-		Kind:     node.DecisionKindRequestDecision,
-		Status:   node.DecisionStatusAnswered,
+		Kind:     run.DecisionKindRequestDecision,
+		Status:   run.DecisionStatusAnswered,
 	}}
 	resolved, err := srv.runObservation(ctx, payload)
 	require.NoError(t, err)
@@ -118,7 +117,7 @@ func TestRunObservationProjectsNodeTransitionFields(t *testing.T) {
 				Address:          "worker.alpha",
 				CanonicalAddress: "worker.alpha",
 				Kind:             "worker",
-				Status:           node.StatusFailed,
+				Status:           run.StatusFailed,
 				CurrentEpoch:     2,
 				WorkBranch:       "sofa/work/worker.alpha",
 				ErrorMessage:     "qc rejected",
@@ -132,7 +131,7 @@ func TestRunObservationProjectsNodeTransitionFields(t *testing.T) {
 	require.Len(t, obs.Nodes, 1)
 	assert.Equal(t, mcpserver.NodeObservation{
 		NodeAddr:     "worker.alpha",
-		Status:       string(node.StatusFailed),
+		Status:       string(run.StatusFailed),
 		Epoch:        2,
 		ReworkCount:  1,
 		NodeKind:     "worker",

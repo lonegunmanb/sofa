@@ -17,9 +17,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
@@ -263,7 +262,7 @@ func TestNibTaskStartedEventInvalidatesTaskCacheAndPublishesRunning(t *testing.T
 	runSub, runCh, subscribed := srv.hub.subscribe("run-1", map[string]struct{}{run.DefaultRunEventsTopic: {}}, func() {})
 	require.True(t, subscribed)
 	defer srv.hub.unsubscribe(runSub)
-	logSub, logCh, subscribed := srv.hub.subscribe("run-1", map[string]struct{}{daemon.EventsTopic: {}}, func() {})
+	logSub, logCh, subscribed := srv.hub.subscribe("run-1", map[string]struct{}{runner.EventsTopic: {}}, func() {})
 	require.True(t, subscribed)
 	defer srv.hub.unsubscribe(logSub)
 
@@ -301,7 +300,7 @@ func TestNibTaskStartedEventInvalidatesTaskCacheAndPublishesRunning(t *testing.T
 		assert.Equal(t, "node_status", payload.Kind)
 		assert.Equal(t, "run-1", payload.RunID)
 		assert.Equal(t, "worker.a", payload.NodeAddr)
-		assert.Equal(t, string(node.StatusRunning), payload.Status)
+		assert.Equal(t, string(run.StatusRunning), payload.Status)
 		assert.Equal(t, uint64(1), payload.Epoch)
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected a node_status WebSocket frame")
@@ -311,9 +310,9 @@ func TestNibTaskStartedEventInvalidatesTaskCacheAndPublishesRunning(t *testing.T
 	case raw := <-logCh:
 		var frame WSEvent
 		require.NoError(t, json.Unmarshal(raw, &frame))
-		assert.Equal(t, daemon.EventsTopic, frame.Topic)
+		assert.Equal(t, runner.EventsTopic, frame.Topic)
 		assert.Equal(t, task.TaskEventTaskStarted, frame.Type)
-		var logEvent daemon.LogEvent
+		var logEvent runner.LogEvent
 		require.NoError(t, json.Unmarshal(frame.Payload, &logEvent))
 		assert.Equal(t, "task_started", logEvent.Kind)
 		assert.Equal(t, "run-1", logEvent.RunID)
@@ -346,12 +345,12 @@ func TestGetNodeLogsProjectsNibTaskEventsWithTailAndIsolation(t *testing.T) {
 				Namespace: "default",
 				Status:    run.RunStatusRunning,
 				Nodes: []run.NodeRunSummary{
-					{Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: node.StatusQueuedSlot, CurrentEpoch: 2, TaskID: "task-log", Generation: 2},
-					{Address: "worker.b", CanonicalAddress: "worker.b", Kind: "worker", Status: node.StatusQueuedSlot, CurrentEpoch: 2, TaskID: "task-other", Generation: 1},
+					{Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: run.StatusQueuedSlot, CurrentEpoch: 2, TaskID: "task-log", Generation: 2},
+					{Address: "worker.b", CanonicalAddress: "worker.b", Kind: "worker", Status: run.StatusQueuedSlot, CurrentEpoch: 2, TaskID: "task-other", Generation: 1},
 				},
 			},
 		},
-		nodeStates: map[string]*node.GetNodeStateResp{
+		nodeStates: map[string]*run.GetNodeStateResp{
 			"run-1|worker.a": {RunID: "run-1", NodeAddr: "worker.a", CurrentEpoch: 2},
 			"run-1|worker.b": {RunID: "run-1", NodeAddr: "worker.b", CurrentEpoch: 2},
 		},
@@ -364,7 +363,7 @@ func TestGetNodeLogsProjectsNibTaskEventsWithTailAndIsolation(t *testing.T) {
 	lines := nibNonEmptyLines(rec.Body.String())
 	require.Len(t, lines, 3, rec.Body.String())
 	for index, want := range []string{"one", "two", "three"} {
-		var event daemon.LogEvent
+		var event runner.LogEvent
 		require.NoError(t, json.Unmarshal([]byte(lines[index]), &event))
 		assert.Equal(t, want, event.Text)
 		assert.Equal(t, "run-1", event.RunID)
@@ -415,18 +414,18 @@ func TestGetNodeLogsFallsBackToLegacyShardWhenNibTaskMissing(t *testing.T) {
 			"run-1": {
 				RunID: "run-1",
 				Nodes: []run.NodeRunSummary{{
-					Address: "worker.c", CanonicalAddress: "worker.c", Kind: "worker", Status: node.StatusRunning,
+					Address: "worker.c", CanonicalAddress: "worker.c", Kind: "worker", Status: run.StatusRunning,
 					CurrentEpoch: 1, TaskID: "task-missing", Generation: 1,
 				}},
 			},
 		},
-		nodeStates: map[string]*node.GetNodeStateResp{
+		nodeStates: map[string]*run.GetNodeStateResp{
 			"run-1|worker.c": {RunID: "run-1", NodeAddr: "worker.c", CurrentEpoch: 1},
 		},
 	}
 	store, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
 	require.NoError(t, err)
-	_, err = store.Put(context.Background(), daemon.NodeLogBlobKey("run-1", "worker.c", 1),
+	_, err = store.Put(context.Background(), runner.NodeLogBlobKey("run-1", "worker.c", 1),
 		strings.NewReader(`{"kind":"assistant_message","text":"legacy-line"}`+"\n"), "")
 	require.NoError(t, err)
 	srv := newNibTaskTestServer(t, client, backend, store)
@@ -454,19 +453,19 @@ func TestMCPNodeLogsProjectsNibAndFallsBackToLegacy(t *testing.T) {
 			"run-1": {
 				RunID: "run-1",
 				Nodes: []run.NodeRunSummary{
-					{Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: node.StatusRunning, CurrentEpoch: 2, TaskID: "task-mcp", Generation: 1},
-					{Address: "worker.c", CanonicalAddress: "worker.c", Kind: "worker", Status: node.StatusRunning, CurrentEpoch: 1, TaskID: "task-legacy-missing", Generation: 1},
+					{Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: run.StatusRunning, CurrentEpoch: 2, TaskID: "task-mcp", Generation: 1},
+					{Address: "worker.c", CanonicalAddress: "worker.c", Kind: "worker", Status: run.StatusRunning, CurrentEpoch: 1, TaskID: "task-legacy-missing", Generation: 1},
 				},
 			},
 		},
-		nodeStates: map[string]*node.GetNodeStateResp{
+		nodeStates: map[string]*run.GetNodeStateResp{
 			"run-1|worker.a": {RunID: "run-1", NodeAddr: "worker.a", CurrentEpoch: 2},
 			"run-1|worker.c": {RunID: "run-1", NodeAddr: "worker.c", CurrentEpoch: 1},
 		},
 	}
 	store, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
 	require.NoError(t, err)
-	_, err = store.Put(context.Background(), daemon.NodeLogBlobKey("run-1", "worker.c", 1),
+	_, err = store.Put(context.Background(), runner.NodeLogBlobKey("run-1", "worker.c", 1),
 		strings.NewReader(`{"kind":"assistant_message","text":"mcp-legacy"}`+"\n"), "")
 	require.NoError(t, err)
 	srv := newNibTaskTestServer(t, client, backend, store)
@@ -504,7 +503,7 @@ func TestNibTaskEventBridgeStreamsLiveLogsOnce(t *testing.T) {
 	srv := newNibTaskTestServer(t, client, nil, nil)
 	ctx := context.Background()
 
-	logSub, logCh, ok := srv.hub.subscribe("run-1", map[string]struct{}{daemon.EventsTopic: {}}, func() {})
+	logSub, logCh, ok := srv.hub.subscribe("run-1", map[string]struct{}{runner.EventsTopic: {}}, func() {})
 	require.True(t, ok)
 	defer srv.hub.unsubscribe(logSub)
 	runSub, runCh, ok := srv.hub.subscribe("run-1", map[string]struct{}{run.DefaultRunEventsTopic: {}}, func() {})
@@ -579,7 +578,7 @@ func pushTaskFrame(t *testing.T, stream *nibTaskTestStream, event task.TaskEvent
 func readWSText(t *testing.T, ch <-chan []byte) string {
 	t.Helper()
 	frame := readWSFrame(t, ch)
-	var logEvent daemon.LogEvent
+	var logEvent runner.LogEvent
 	require.NoError(t, json.Unmarshal(frame.Payload, &logEvent))
 	return logEvent.Text
 }
@@ -647,16 +646,16 @@ func TestGetNodeDetailProjectsNibRuntimeAndUsage(t *testing.T) {
 			"run-1": {
 				RunID: "run-1",
 				Nodes: []run.NodeRunSummary{{
-					Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: node.StatusQueuedSlot,
+					Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: run.StatusQueuedSlot,
 					CurrentEpoch: 2, TaskID: "task-detail", Generation: 2,
 				}},
 			},
 		},
-		nodeStates: map[string]*node.GetNodeStateResp{
+		nodeStates: map[string]*run.GetNodeStateResp{
 			"run-1|worker.a": {
-				RunID: "run-1", NodeAddr: "worker.a", CurrentEpoch: 2, Status: node.StatusQueuedSlot,
-				WorkerSession: &node.SessionConfigSummary{Model: "gpt-w", Harness: "copilot"},
-				QCSession:     &node.SessionConfigSummary{Model: "gpt-q"},
+				RunID: "run-1", NodeAddr: "worker.a", CurrentEpoch: 2, Status: run.StatusQueuedSlot,
+				WorkerSession: &run.SessionConfigSummary{Model: "gpt-w", Harness: "copilot"},
+				QCSession:     &run.SessionConfigSummary{Model: "gpt-q"},
 			},
 		},
 	}
@@ -666,7 +665,7 @@ func TestGetNodeDetailProjectsNibRuntimeAndUsage(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var detail NodeDetailResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
-	assert.Equal(t, node.StatusRunning, detail.Status)
+	assert.Equal(t, run.StatusRunning, detail.Status)
 	assert.Equal(t, SessionPhaseQC, detail.ActivePhase)
 	require.NotNil(t, detail.WorkerSession)
 	assert.True(t, detail.WorkerSession.Configured)
@@ -696,12 +695,12 @@ func TestNibTaskStartedOnlySetsActivePhaseWithoutEmptyRuntime(t *testing.T) {
 	backend := &nibTestStateBackend{
 		runStates: map[string]*run.GetRunStateResp{
 			"run-1": {RunID: "run-1", Nodes: []run.NodeRunSummary{{
-				Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: node.StatusQueuedSlot,
+				Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: run.StatusQueuedSlot,
 				CurrentEpoch: 1, TaskID: "task-start", Generation: 1,
 			}}},
 		},
-		nodeStates: map[string]*node.GetNodeStateResp{
-			"run-1|worker.a": {RunID: "run-1", NodeAddr: "worker.a", CurrentEpoch: 1, WorkerSession: &node.SessionConfigSummary{Model: "m"}},
+		nodeStates: map[string]*run.GetNodeStateResp{
+			"run-1|worker.a": {RunID: "run-1", NodeAddr: "worker.a", CurrentEpoch: 1, WorkerSession: &run.SessionConfigSummary{Model: "m"}},
 		},
 	}
 	srv := newNibTaskTestServer(t, client, backend, nil)
@@ -757,14 +756,14 @@ func TestNibLogsAndRuntimeMergeLiveLocalEventsWithRemoteHistoryOnce(t *testing.T
 	backend := &nibTestStateBackend{
 		runStates: map[string]*run.GetRunStateResp{
 			"run-merge": {RunID: "run-merge", Nodes: []run.NodeRunSummary{{
-				Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: node.StatusRunning,
+				Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: run.StatusRunning,
 				CurrentEpoch: 1, TaskID: "task-merge", Generation: 2,
 			}}},
 		},
-		nodeStates: map[string]*node.GetNodeStateResp{
+		nodeStates: map[string]*run.GetNodeStateResp{
 			"run-merge|worker.a": {
 				RunID: "run-merge", NodeAddr: "worker.a", CurrentEpoch: 1,
-				WorkerSession: &node.SessionConfigSummary{Model: "gpt-w"},
+				WorkerSession: &run.SessionConfigSummary{Model: "gpt-w"},
 			},
 		},
 	}
@@ -825,7 +824,7 @@ func TestNibTaskEventReaderResponseIsFencedAndDeduplicated(t *testing.T) {
 			"run-a": {
 				RunID: "run-a",
 				Nodes: []run.NodeRunSummary{{
-					Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: node.StatusRunning,
+					Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: run.StatusRunning,
 					CurrentEpoch: 1, TaskID: "task-a", Generation: 2,
 				}},
 			},
@@ -834,7 +833,7 @@ func TestNibTaskEventReaderResponseIsFencedAndDeduplicated(t *testing.T) {
 	srv := newNibTaskTestServer(t, client, backend, nil)
 	ctx := context.Background()
 	sum := &run.NodeRunSummary{
-		Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: node.StatusRunning,
+		Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: run.StatusRunning,
 		CurrentEpoch: 1, TaskID: "task-a", Generation: 2,
 	}
 
@@ -844,7 +843,7 @@ func TestNibTaskEventReaderResponseIsFencedAndDeduplicated(t *testing.T) {
 	require.Len(t, page.Lines, 3, "only current task/attempt/lease events must remain")
 	replayCount := 0
 	for _, line := range page.Lines {
-		var event daemon.LogEvent
+		var event runner.LogEvent
 		require.NoError(t, json.Unmarshal([]byte(line), &event))
 		assert.NotContains(t, line, "cross-task-secret")
 		assert.NotContains(t, line, "stale")
@@ -894,7 +893,7 @@ func TestNibTaskHistoryProjection(t *testing.T) {
 		"harness.assistant_usage", usagePayload, base.Add(5*time.Second))
 	baseline := []task.TaskEvent{current, usageReplay}
 	sum := &run.NodeRunSummary{
-		Address: nodeAddr, CanonicalAddress: nodeAddr, Kind: "worker", Status: node.StatusRunning,
+		Address: nodeAddr, CanonicalAddress: nodeAddr, Kind: "worker", Status: run.StatusRunning,
 		CurrentEpoch: 1, TaskID: taskID, Generation: 2,
 	}
 	newServer := func(t *testing.T, events []task.TaskEvent, respTaskID string, generation uint64, truncated bool, local ...task.TaskEvent) *Server {
@@ -1076,7 +1075,7 @@ func nibLogEventIDs(t *testing.T, lines []string) []string {
 	t.Helper()
 	ids := make([]string, 0, len(lines))
 	for _, line := range lines {
-		var event daemon.LogEvent
+		var event runner.LogEvent
 		require.NoError(t, json.Unmarshal([]byte(line), &event))
 		ids = append(ids, event.EventID)
 	}

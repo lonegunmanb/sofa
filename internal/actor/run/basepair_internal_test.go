@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
+	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/plan"
 )
 
@@ -176,14 +176,14 @@ func TestPrepareWorkerDispatchLocked_UnresolvableUpstreamLeavesRecordUntouched(t
 	assert.Equal(t, uint64(0), rec.CurrentEpoch)
 }
 
-// stubGitAdapter satisfies executor.GitAdapter by embedding the interface: only ResolveBranchSHA is exercised
+// stubGitAdapter satisfies git.GitAdapter by embedding the interface: only ResolveBranchSHA is exercised
 // by the dispatch pair resolution, and every other method panics if the code under test starts calling
 // an unexpected boundary.
 type stubGitAdapter struct {
-	executor.GitAdapter
+	git.GitAdapter
 	resolveErr error
 }
 
-func (s stubGitAdapter) ResolveBranchSHA(context.Context, string, string, executor.AuthConfig) (string, error) {
+func (s stubGitAdapter) ResolveBranchSHA(context.Context, string, string, git.AuthConfig) (string, error) {
 	return "", s.resolveErr
 }

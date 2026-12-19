@@ -10,8 +10,6 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 )
 
@@ -106,7 +104,7 @@ func TestRunActor_SerializedWorkerBranchOnlyUpstreamPinsOnce(t *testing.T) {
 		"the ref must be resolved exactly once, never re-resolved on every reconcile")
 
 	h.completeNode(t, serializedAddr("slice-0"), git.WorkBranchName(h.runID, serializedAddr("slice-0")), shaW1, nil)
-	awaitAfterNode(t, h, serializedAddr("slice-1"), node.StatusRunning)
+	awaitAfterNode(t, h, serializedAddr("slice-1"), run.StatusRunning)
 	second := h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1"))
 	assert.Equal(t, shaW1, second.lastReq.BaseSHA,
 		"later slices chain from the predecessor, never from the moving upstream ref")
@@ -187,8 +185,8 @@ serialized_worker "impl" {
 `)
 
 	impl := "serialized_worker.impl"
-	parent := awaitAfterNode(t, h, impl, node.StatusPending)
-	assert.Equal(t, node.StatusPending, parent.Status)
+	parent := awaitAfterNode(t, h, impl, run.StatusPending)
+	assert.Equal(t, run.StatusPending, parent.Status)
 	assert.Empty(t, parent.DynamicKeys, "an unknown workers list must not expand any instance")
 	assert.Empty(t, parent.Slices)
 	assert.Empty(t, parent.CommitSHA, "an unknown list must never publish a commit")
@@ -201,7 +199,7 @@ serialized_worker "impl" {
 
 	// Once the upstream chain publishes, the deferred list becomes known and expands.
 	h.completeNode(t, "serialized_worker.pre[slice-a]", git.WorkBranchName(h.runID, "serialized_worker.pre[slice-a]"), shaW1, nil)
-	awaitAfterNode(t, h, impl+"[slice-0]", node.StatusRunning)
+	awaitAfterNode(t, h, impl+"[slice-0]", run.StatusRunning)
 	parent = serializedNode(t, h, impl)
 	assert.Equal(t, []string{"slice-0"}, parent.DynamicKeys)
 	assert.Equal(t, shaW1, h.nodeCtrl.snapshot(h.runID, impl+"[slice-0]").lastReq.BaseSHA,
@@ -225,12 +223,12 @@ func TestRunActor_SerializedWorkerPlannedPauseSettlesBetweenSlices(t *testing.T)
 	assert.Equal(t, 0, h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1")).startCalls,
 		"a paused chain must never start the next slice")
 	parent := serializedNode(t, h, serializedParent)
-	assert.NotEqual(t, node.StatusRunning, parent.Status,
+	assert.NotEqual(t, run.StatusRunning, parent.Status,
 		"a paused chain with no active slice must not look RUNNING")
 
 	_, err = h.runClient.ResumeRun(h.ctx, &run.ResumeRunReq{})
 	require.NoError(t, err)
-	awaitAfterNode(t, h, serializedAddr("slice-1"), node.StatusRunning)
+	awaitAfterNode(t, h, serializedAddr("slice-1"), run.StatusRunning)
 	assert.Equal(t, shaW1, h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1")).lastReq.BaseSHA,
 		"a resumed chain continues from its predecessor, never ahead of it")
 
@@ -267,7 +265,7 @@ func TestRunActor_SerializedWorkerRerunClearsSuccessorState(t *testing.T) {
 	assert.Equal(t, ctrlBefore.epoch, ctrlAfter.epoch, "an earlier slice must keep its epoch")
 
 	tail := serializedNode(t, h, serializedAddr("slice-2"))
-	assert.Equal(t, node.StatusPending, tail.Status)
+	assert.Equal(t, run.StatusPending, tail.Status)
 	assert.Empty(t, tail.CommitSHA, "a later slice must forget its published commit")
 	assert.Empty(t, tail.WorkBranch, "a later slice must forget its published branch")
 	assert.Empty(t, tail.AfterSteps)
@@ -275,7 +273,7 @@ func TestRunActor_SerializedWorkerRerunClearsSuccessorState(t *testing.T) {
 	assert.Empty(t, tailSlice.BaseSHA, "a later slice must forget its stale base commit")
 	assert.Empty(t, tailSlice.BasedSource, "a later slice must forget its stale base branch")
 
-	requireSerializedNodeStatus(t, h, serializedAddr("slice-1"), node.StatusRunning)
+	requireSerializedNodeStatus(t, h, serializedAddr("slice-1"), run.StatusRunning)
 	assert.Equal(t, shaW1, h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1")).lastReq.BaseSHA,
 		"a reran slice re-derives its baseline from its predecessor")
 	assert.Equal(t, slice2StartsBefore, h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-2")).startCalls,
@@ -284,7 +282,7 @@ func TestRunActor_SerializedWorkerRerunClearsSuccessorState(t *testing.T) {
 		"a valid locked predecessor pair must never consult Git again")
 
 	h.completeNode(t, serializedAddr("slice-1"), git.WorkBranchName(h.runID, serializedAddr("slice-1")), shaRew, nil)
-	awaitAfterNode(t, h, serializedAddr("slice-2"), node.StatusRunning)
+	awaitAfterNode(t, h, serializedAddr("slice-2"), run.StatusRunning)
 	assert.Equal(t, shaRew, h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-2")).lastReq.BaseSHA)
 }
 
@@ -322,7 +320,7 @@ serialized_worker "impl" {
 	h.actionDisp.queuePolls(passMergedPoll(t))
 	h.completeNode(t, serializedAddr("slice-0"), git.WorkBranchName(h.runID, serializedAddr("slice-0")), shaW1, nil)
 	awaitPolls(t, h, 1)
-	merged := awaitAfterNode(t, h, serializedAddr("slice-0"), node.StatusSucceeded)
+	merged := awaitAfterNode(t, h, serializedAddr("slice-0"), run.StatusSucceeded)
 	require.Equal(t, shaPR, merged.CommitSHA)
 
 	resp, err := h.runActor.RerunNode(h.ctx, &run.RerunNodeReq{NodeAddr: serializedAddr("slice-0"), Reason: "test"})
@@ -402,31 +400,31 @@ serialized_worker "impl" {
 `)
 
 	// An explicit WAITING answer keeps the trap parked without ever passing it.
-	h.actionDisp.queuePolls(daemon.PollTrapResponse{State: "WAITING", Summary: "checks running"})
+	h.actionDisp.queuePolls(runner.PollTrapResponse{State: "WAITING", Summary: "checks running"})
 	h.completeNode(t, serializedAddr("slice-0"), git.WorkBranchName(h.runID, serializedAddr("slice-0")), shaW1, nil)
 	awaitPolls(t, h, 1)
-	awaitAfterStepStatus(t, h, serializedAddr("slice-0"), 0, node.StatusArmed)
+	awaitAfterStepStatus(t, h, serializedAddr("slice-0"), 0, run.StatusArmed)
 	awaitAfterStepSettled(t, h, serializedAddr("slice-0"), 0)
 
 	require.Never(t, func() bool {
 		return h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1")).startCalls > 0
 	}, 300*time.Millisecond, 5*time.Millisecond, "an armed trap must never let the successor start")
-	requireSerializedNodeStatus(t, h, serializedAddr("slice-1"), node.StatusPending)
+	requireSerializedNodeStatus(t, h, serializedAddr("slice-1"), run.StatusPending)
 	assert.Equal(t, run.RunStatusRunning, afterChainState(t, h).Status,
 		"a parked trap keeps the run running instead of settling the chain")
 	slice0 := serializedNode(t, h, serializedAddr("slice-0"))
 	require.Len(t, slice0.AfterSteps, 1)
-	assert.Equal(t, node.StatusArmed, slice0.AfterSteps[0].Status)
+	assert.Equal(t, run.StatusArmed, slice0.AfterSteps[0].Status)
 
 	// The re-poll fires from the trap reminder and finally passes the guarded chain.
 	h.actionDisp.queuePolls(passMergedPoll(t))
 	h.clock.Advance(time.Minute)
 	h.runActor.ReminderCall(run.TrapPollReminderName(serializedAddr("slice-0"), 0, 1), nil, "", "")
 	awaitPolls(t, h, 2)
-	merged := awaitAfterNode(t, h, serializedAddr("slice-0"), node.StatusSucceeded)
+	merged := awaitAfterNode(t, h, serializedAddr("slice-0"), run.StatusSucceeded)
 	assert.Equal(t, shaPR, merged.CommitSHA)
 
-	awaitAfterNode(t, h, serializedAddr("slice-1"), node.StatusRunning)
+	awaitAfterNode(t, h, serializedAddr("slice-1"), run.StatusRunning)
 	assert.Equal(t, shaPR, h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1")).lastReq.BaseSHA,
 		"the successor chains onto the merge commit published by the trap")
 }
@@ -462,7 +460,7 @@ serialized_worker "impl" {
 `)
 
 	h.completeNode(t, serializedAddr("slice-0"), git.WorkBranchName(h.runID, serializedAddr("slice-0")), shaW1, nil)
-	awaitAfterNode(t, h, serializedAddr("slice-1"), node.StatusRunning)
+	awaitAfterNode(t, h, serializedAddr("slice-1"), run.StatusRunning)
 	assert.Empty(t, h.mergeCtrl.enqueuedSnapshots(), "an unfinished chain must never feed a merge")
 
 	h.completeNode(t, serializedAddr("slice-1"), git.WorkBranchName(h.runID, serializedAddr("slice-1")), shaW2, nil)
@@ -485,16 +483,16 @@ serialized_worker "impl" {
 	require.Eventually(t, func() bool {
 		return h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1")).startCalls > lastStartsBefore
 	}, 5*time.Second, 2*time.Millisecond, "the merge rework restarts the publishing slice locally")
-	awaitAfterNode(t, h, serializedAddr("slice-1"), node.StatusRunning)
+	awaitAfterNode(t, h, serializedAddr("slice-1"), run.StatusRunning)
 	assert.Equal(t, shaW1, h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1")).lastReq.BaseSHA,
 		"a reworked last slice re-derives its baseline from its predecessor")
 	assert.Equal(t, run.RunStatusRunning, afterChainState(t, h).Status)
 }
 
 // passMergedPoll builds a PASS/merged GitHub PR poll answer.
-func passMergedPoll(t *testing.T) daemon.PollTrapResponse {
+func passMergedPoll(t *testing.T) runner.PollTrapResponse {
 	t.Helper()
-	return daemon.PollTrapResponse{
+	return runner.PollTrapResponse{
 		State:         "PASS",
 		Summary:       "merged",
 		UpdatedURL:    "https://github.com/example/sofa",
@@ -555,7 +553,7 @@ serialized_worker "impl" {
 
 	h.completeNode(t, serializedAddr("slice-0"), git.WorkBranchName(h.runID, serializedAddr("slice-0")), shaW1, nil)
 	h.completeNode(t, serializedAddr("slice-1"), git.WorkBranchName(h.runID, serializedAddr("slice-1")), shaW2, nil)
-	awaitAfterStepStatus(t, h, serializedAddr("slice-1"), 0, node.StatusWaitingHuman)
+	awaitAfterStepStatus(t, h, serializedAddr("slice-1"), 0, run.StatusWaitingHuman)
 
 	slice0Before := serializedNode(t, h, serializedAddr("slice-0"))
 	ctrlBefore := h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-0"))
@@ -570,9 +568,9 @@ serialized_worker "impl" {
 	assert.Equal(t, ctrlBefore.startCalls, ctrlAfter.startCalls)
 	assert.Empty(t, ctrlAfter.resetCalls)
 
-	assert.Equal(t, node.StatusRunning, serializedNode(t, h, serializedAddr("slice-1")).Status)
+	assert.Equal(t, run.StatusRunning, serializedNode(t, h, serializedAddr("slice-1")).Status)
 	tail := serializedNode(t, h, serializedAddr("slice-2"))
-	assert.Equal(t, node.StatusPending, tail.Status)
+	assert.Equal(t, run.StatusPending, tail.Status)
 	assert.Empty(t, tail.CommitSHA, "a caller rework must drop the successor's published commit")
 	assert.Empty(t, tail.WorkBranch, "a caller rework must drop the successor's published branch")
 	assert.Equal(t, tailStartsBefore, h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-2")).startCalls,
@@ -621,17 +619,17 @@ serialized_worker "impl" {
 `)
 
 	h.completeNode(t, "worker.seed", git.WorkBranchName(h.runID, "worker.seed"), shaBase, nil)
-	awaitAfterNode(t, h, serializedAddr("slice-0"), node.StatusRunning)
+	awaitAfterNode(t, h, serializedAddr("slice-0"), run.StatusRunning)
 	seedStarts := h.nodeCtrl.snapshot(h.runID, "worker.seed").startCalls
 	h.completeNode(t, serializedAddr("slice-0"), git.WorkBranchName(h.runID, serializedAddr("slice-0")), shaW1, nil)
-	awaitAfterNode(t, h, serializedAddr("slice-1"), node.StatusRunning)
+	awaitAfterNode(t, h, serializedAddr("slice-1"), run.StatusRunning)
 
 	epoch := h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1")).epoch
-	_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: serializedAddr("slice-1"),
 		Epoch:    epoch,
-		Status:   node.StatusFallbackTriggered,
+		Status:   run.StatusFallbackTriggered,
 		Outcome: &runner.NodeOutcome{
 			Status:         runner.StatusFallbackTriggered,
 			FallbackName:   "rework",
@@ -659,7 +657,7 @@ serialized_worker "impl" {
 			}
 		}
 		parent := serializedNode(t, h, serializedParent)
-		return parent.Status == node.StatusPending && len(parent.Slices) == 0
+		return parent.Status == run.StatusPending && len(parent.Slices) == 0
 	}, 5*time.Second, 2*time.Millisecond, "a slice fallback must restart the whole rolling chain")
 }
 
@@ -701,7 +699,7 @@ const (
 func startMergeReworkChain(t *testing.T, h *runHarness) uint64 {
 	t.Helper()
 	h.completeNode(t, serializedAddr("slice-0"), git.WorkBranchName(h.runID, serializedAddr("slice-0")), shaW1, nil)
-	awaitAfterNode(t, h, serializedAddr("slice-1"), node.StatusRunning)
+	awaitAfterNode(t, h, serializedAddr("slice-1"), run.StatusRunning)
 	h.completeNode(t, serializedAddr("slice-1"), git.WorkBranchName(h.runID, serializedAddr("slice-1")), shaW2, nil)
 	require.Eventually(t, func() bool { return len(h.mergeCtrl.enqueuedSnapshots()) == 1 },
 		5*time.Second, 2*time.Millisecond, "the completed chain must enqueue exactly one merge candidate")
@@ -794,7 +792,7 @@ func TestRunActor_SerializedWorkerMergeReworkReenqueuesWithAdvancedEpoch(t *test
 	srcEpoch := startMergeReworkChain(t, h)
 	deliverMergeOutcomeNotice(t, h, serializedParent, srcEpoch, runner.MergeStatusReworkSource,
 		"refs/heads/rework-result", "refs/heads/rework-notice", shaMerge, "", "conflict")
-	awaitAfterNode(t, h, sliceAddr, node.StatusRunning)
+	awaitAfterNode(t, h, sliceAddr, run.StatusRunning)
 	require.Equal(t, uint64(2), afterChainNode(t, h, sliceAddr).CurrentEpoch)
 
 	h.completeNode(t, sliceAddr, git.WorkBranchName(h.runID, sliceAddr), shaW2, nil)

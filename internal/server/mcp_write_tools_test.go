@@ -19,7 +19,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/session"
@@ -134,7 +133,7 @@ func seedLifecycleNodes(backend *memBackend, runID string) {
 			Address:          "worker.plan",
 			CanonicalAddress: "worker.plan",
 			Kind:             "worker",
-			Status:           node.StatusSucceeded,
+			Status:           run.StatusSucceeded,
 			CurrentEpoch:     1,
 			WorkBranch:       git.WorkBranchName(runID, "worker.plan"),
 			CommitSHA:        divergePlanSHA,
@@ -145,7 +144,7 @@ func seedLifecycleNodes(backend *memBackend, runID string) {
 			Address:          "worker.impl",
 			CanonicalAddress: "worker.impl",
 			Kind:             "worker",
-			Status:           node.StatusFailed,
+			Status:           run.StatusFailed,
 			CurrentEpoch:     2,
 			WorkBranch:       git.WorkBranchName(runID, "worker.impl"),
 			CommitSHA:        divergeImplSHA,
@@ -154,17 +153,17 @@ func seedLifecycleNodes(backend *memBackend, runID string) {
 		},
 	}
 	if backend.nodes == nil {
-		backend.nodes = map[string]*node.GetNodeStateResp{}
+		backend.nodes = map[string]*run.GetNodeStateResp{}
 	}
 	// worker.impl is FAILED (it is the node under repair), which is a status NodeActor accepts board
 	// messages for; worker.plan is done and is only read through the run projection.
-	for addr, status := range map[string]node.NodeStatus{
-		"worker.plan": node.StatusSucceeded,
-		"worker.impl": node.StatusFailed,
+	for addr, status := range map[string]run.NodeStatus{
+		"worker.plan": run.StatusSucceeded,
+		"worker.impl": run.StatusFailed,
 	} {
 		key := runID + "\x00" + addr
 		if backend.nodes[key] == nil {
-			backend.nodes[key] = &node.GetNodeStateResp{RunID: runID, NodeAddr: addr, Status: status}
+			backend.nodes[key] = &run.GetNodeStateResp{RunID: runID, NodeAddr: addr, Status: status}
 		}
 	}
 }
@@ -234,12 +233,12 @@ func TestMCPWriteTools_FullLifecycleDivergeAndAllFourDecisionKinds(t *testing.T)
 	t.Run("board message is refused while a card is unanswered", func(t *testing.T) {
 		seedLifecycleNodes(backend, mintedRunID)
 		backend.mu.Lock()
-		backend.nodes[mintedRunID+"\x00worker.impl"].DecisionCards = []node.DecisionCard{{
+		backend.nodes[mintedRunID+"\x00worker.impl"].DecisionCards = []run.DecisionCard{{
 			CardID:   "card-gate",
 			RunID:    mintedRunID,
 			NodeAddr: "worker.impl",
-			Kind:     node.DecisionKindRequestDecision,
-			Status:   node.DecisionStatusPending,
+			Kind:     run.DecisionKindRequestDecision,
+			Status:   run.DecisionStatusPending,
 			Question: "which database?",
 		}}
 		backend.mu.Unlock()
@@ -267,13 +266,13 @@ func TestMCPWriteTools_FullLifecycleDivergeAndAllFourDecisionKinds(t *testing.T)
 		baseSubmit, baseTrap := len(backend.submitCalls), len(backend.submitTrapCalls)
 		backend.mu.Unlock()
 		backend.mu.Lock()
-		backend.nodes[mintedRunID+"\x00worker.impl"].DecisionCards = []node.DecisionCard{
+		backend.nodes[mintedRunID+"\x00worker.impl"].DecisionCards = []run.DecisionCard{
 			{
 				CardID:    "card-request",
 				RunID:     mintedRunID,
 				NodeAddr:  "worker.impl",
-				Kind:      node.DecisionKindRequestDecision,
-				Status:    node.DecisionStatusPending,
+				Kind:      run.DecisionKindRequestDecision,
+				Status:    run.DecisionStatusPending,
 				Question:  "pick a lane",
 				Questions: []session.DecisionQuestion{{ID: "q1", Question: "why?"}},
 			},
@@ -281,8 +280,8 @@ func TestMCPWriteTools_FullLifecycleDivergeAndAllFourDecisionKinds(t *testing.T)
 				CardID:   "card-pause",
 				RunID:    mintedRunID,
 				NodeAddr: "worker.impl",
-				Kind:     node.DecisionKindPauseForHuman,
-				Status:   node.DecisionStatusPending,
+				Kind:     run.DecisionKindPauseForHuman,
+				Status:   run.DecisionStatusPending,
 				Question: "resume?",
 				Options:  []string{"resume", "abort"},
 			},
@@ -290,31 +289,31 @@ func TestMCPWriteTools_FullLifecycleDivergeAndAllFourDecisionKinds(t *testing.T)
 				CardID:      "card-trap-human",
 				RunID:       mintedRunID,
 				NodeAddr:    "worker.impl",
-				Kind:        node.DecisionKindTrapHuman,
-				Status:      node.DecisionStatusPending,
+				Kind:        run.DecisionKindTrapHuman,
+				Status:      run.DecisionStatusPending,
 				Question:    "approve the change?",
-				TrapOptions: []node.TrapOption{{ID: "approve", Label: "Approve"}, {ID: "reject", Label: "Reject", RequireFeedback: true}},
+				TrapOptions: []run.TrapOption{{ID: "approve", Label: "Approve"}, {ID: "reject", Label: "Reject", RequireFeedback: true}},
 			},
 		}
-		mergeTrap := node.DecisionCard{
+		mergeTrap := run.DecisionCard{
 			CardID:      "card-merge-trap",
 			RunID:       mintedRunID,
 			NodeAddr:    "worker.merge",
-			Kind:        node.DecisionKindTrapHuman,
-			Status:      node.DecisionStatusPending,
+			Kind:        run.DecisionKindTrapHuman,
+			Status:      run.DecisionStatusPending,
 			Question:    "merge the PR?",
-			TrapOptions: []node.TrapOption{{ID: "merge", Label: "Merge"}},
+			TrapOptions: []run.TrapOption{{ID: "merge", Label: "Merge"}},
 		}
-		prClosed := node.DecisionCard{
+		prClosed := run.DecisionCard{
 			CardID:   "card-pr-closed",
 			RunID:    mintedRunID,
 			NodeAddr: "worker.merge",
-			Kind:     node.DecisionKindTrapPRClosed,
-			Status:   node.DecisionStatusPending,
+			Kind:     run.DecisionKindTrapPRClosed,
+			Status:   run.DecisionStatusPending,
 			Question: "the PR was closed upstream",
 		}
-		backend.runTrapCards["worker.merge"] = []node.DecisionCard{mergeTrap, prClosed}
-		backend.runs[mintedRunID].TrapDecisions = []node.DecisionCard{mergeTrap, prClosed}
+		backend.runTrapCards["worker.merge"] = []run.DecisionCard{mergeTrap, prClosed}
+		backend.runs[mintedRunID].TrapDecisions = []run.DecisionCard{mergeTrap, prClosed}
 		backend.mu.Unlock()
 
 		// 1. request_decision with a multi-question answers payload.

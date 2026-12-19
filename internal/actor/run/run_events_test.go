@@ -20,7 +20,6 @@ import (
 	run "github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 )
 
@@ -173,11 +172,11 @@ func TestRunEvents_NodeStatusTransitionPublishesExactlyOnce(t *testing.T) {
 		assert.Equal(t, h.clock.Now().UTC(), ts.UTC())
 
 		// A re-delivered RUNNING notice changes neither the status nor the error: no event.
-		_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID:    h.runID,
 			NodeAddr: "worker.build",
 			Epoch:    1,
-			Status:   node.StatusRunning,
+			Status:   run.StatusRunning,
 		})
 		require.NoError(t, err)
 		assert.Len(t, h.events.nodeStatusEventsFor(t, "worker.build"), 1,
@@ -190,11 +189,11 @@ func TestRunEvents_NodeStatusTransitionPublishesExactlyOnce(t *testing.T) {
 		assert.Equal(t, "RUNNING", eventString(t, events[1], "prior_status"))
 
 		// Replaying the same acked event is deduped by the ack fence: still no third event.
-		_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID:    h.runID,
 			NodeAddr: "worker.build",
 			Epoch:    1,
-			Status:   node.StatusSucceeded,
+			Status:   run.StatusSucceeded,
 			Outcome: &runner.NodeOutcome{
 				Status:     runner.StatusSucceeded,
 				WorkBranch: git.WorkBranchName(h.runID, "worker.build"),
@@ -281,11 +280,11 @@ worker "build" {
 		assert.Equal(t, "RUNNING", eventString(t, queuedToRunning[0], "status"))
 		assert.Equal(t, "QUEUED_SLOT", eventString(t, queuedToRunning[0], "prior_status"))
 
-		_, err = actor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		_, err = actor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID:        h.runID,
 			NodeAddr:     "worker.build",
 			Epoch:        1,
-			Status:       node.StatusFailed,
+			Status:       run.StatusFailed,
 			ErrorMessage: "build exploded",
 		})
 		require.NoError(t, err)
@@ -306,11 +305,11 @@ func TestRunEvents_ErrorOnlyTransitionPublishesNodeStatus(t *testing.T) {
 	runWithTimeout(t, 30*time.Second, func() {
 		h := startSingleWorkerRun(t, "run-events-error-only")
 
-		_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		_, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID:        h.runID,
 			NodeAddr:     "worker.build",
 			Epoch:        1,
-			Status:       node.StatusFailed,
+			Status:       run.StatusFailed,
 			ErrorMessage: "first failure",
 		})
 		require.NoError(t, err)
@@ -319,11 +318,11 @@ func TestRunEvents_ErrorOnlyTransitionPublishesNodeStatus(t *testing.T) {
 		assert.Equal(t, "first failure", eventString(t, events[1], "error"))
 
 		// Same status, new failure text: an error-only transition.
-		_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID:        h.runID,
 			NodeAddr:     "worker.build",
 			Epoch:        2,
-			Status:       node.StatusFailed,
+			Status:       run.StatusFailed,
 			ErrorMessage: "second failure",
 		})
 		require.NoError(t, err)
@@ -336,11 +335,11 @@ func TestRunEvents_ErrorOnlyTransitionPublishesNodeStatus(t *testing.T) {
 		assert.Equal(t, "second failure", eventString(t, last, "error"))
 
 		// Repeating the exact same status and error is the real no-op: still three events.
-		_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID:        h.runID,
 			NodeAddr:     "worker.build",
 			Epoch:        3,
-			Status:       node.StatusFailed,
+			Status:       run.StatusFailed,
 			ErrorMessage: "second failure",
 		})
 		require.NoError(t, err)
@@ -665,11 +664,11 @@ worker "build" {
 			require.NoError(t, err)
 			assert.Equal(t, run.RunStatusRunning, resp.Status)
 
-			_, err = actor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+			_, err = actor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 				RunID:    h.runID,
 				NodeAddr: "worker.build",
 				Epoch:    1,
-				Status:   node.StatusSucceeded,
+				Status:   run.StatusSucceeded,
 				Outcome: &runner.NodeOutcome{
 					Status:     runner.StatusSucceeded,
 					WorkBranch: git.WorkBranchName(h.runID, "worker.build"),
@@ -703,11 +702,11 @@ worker "build" {
 			assert.Equal(t, run.RunStatusRunning, resp.Status)
 			assert.Greater(t, int(pub.calls.Load()), 0, "the publisher must have been exercised")
 
-			_, err = actor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+			_, err = actor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 				RunID:        h.runID,
 				NodeAddr:     "worker.build",
 				Epoch:        1,
-				Status:       node.StatusFailed,
+				Status:       run.StatusFailed,
 				ErrorMessage: "boom",
 			})
 			require.NoError(t, err)

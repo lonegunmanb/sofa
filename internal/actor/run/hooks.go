@@ -3,13 +3,13 @@ package run
 import (
 	"context"
 	"errors"
+	"github.com/lonegunmanb/sofa/internal/git"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/zclconf/go-cty/cty"
 
 	"github.com/lonegunmanb/sofa/internal/git/substrate"
 	"github.com/lonegunmanb/sofa/internal/hcloverride"
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 	"github.com/lonegunmanb/sofa/nib/brand"
 )
 
@@ -27,7 +27,7 @@ var runBranchNamespaces = gitx.NamespacesFor(brand.DefaultSofa())
 // them, passes them back and hands the resulting value to the worker boundary unchanged.
 type RunHooks interface {
 	// NewGitAdapter builds the Git boundary the orchestrator uses when the caller supplied none.
-	NewGitAdapter() nibexecutor.GitAdapter
+	NewGitAdapter() git.GitAdapter
 	// ApplyNodeOverride merges one operator overlay into the immutable planned HCL of one node.
 	ApplyNodeOverride(req NodeOverrideRequest) (NodeOverrideResult, error)
 	// DispatchDomainNode reports whether the host itself dispatched a plan node it owns. A handled
@@ -207,7 +207,7 @@ type DomainCallbackResult struct {
 type NoopRunHooks struct{}
 
 // NewGitAdapter returns nil: a caller that wants the default Git boundary must supply a host.
-func (NoopRunHooks) NewGitAdapter() nibexecutor.GitAdapter { return nil }
+func (NoopRunHooks) NewGitAdapter() git.GitAdapter { return nil }
 
 // ApplyNodeOverride reports that no override merger is available.
 func (NoopRunHooks) ApplyNodeOverride(NodeOverrideRequest) (NodeOverrideResult, error) {

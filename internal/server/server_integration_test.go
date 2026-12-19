@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/lonegunmanb/sofa/internal/legacybridge"
 	"io"
 	"math"
 	"mime/multipart"
@@ -33,10 +34,8 @@ import (
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/node/sofahooks"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
@@ -200,8 +199,8 @@ func (a *dynamicCPAdapter) ReleaseSlot(ctx context.Context, req *registry.Releas
 func (a *dynamicCPAdapter) PublishEvent(ctx context.Context, pubsubName, topicName string, data any) error {
 	return a.provider().PublishEvent(ctx, pubsubName, topicName, data)
 }
-func (a *dynamicCPAdapter) ReportNodeOutcome(ctx context.Context, report daemon.NodeOutcomeReport) error {
-	stub, err := node.NewClientStubForNode(report.RunID, report.NodeAddr, a.provider())
+func (a *dynamicCPAdapter) ReportNodeOutcome(ctx context.Context, report runner.NodeOutcomeReport) error {
+	stub, err := run.NewClientStubForNode(report.RunID, report.NodeAddr, a.provider())
 	if err != nil {
 		return err
 	}
@@ -273,7 +272,7 @@ output "secret_note" {
 	}
 
 	cpAdapter := &dynamicCPAdapter{provider: cpClientProvider}
-	wd, err := daemon.New(daemon.Options{
+	wd, err := legacybridge.NewWorkerDaemon(legacybridge.WorkerDaemonOptions{
 		ProcessID:         "proc-srv-it-1",
 		AppID:             "sofa-cp-server-it",
 		FixedAppID:        "sofa-cp-server-it",
@@ -290,7 +289,7 @@ output "secret_note" {
 			BlobStore: blobStore,
 			DepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
 				c := cpClientProvider()
-				remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
+				remoteCP, cpErr := run.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
 				if cpErr != nil {
 					return runner.WorkerRunnerDeps{}, cpErr
 				}
@@ -364,7 +363,7 @@ output "secret_note" {
 				})
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-				return node.NewNodeActor(node.Options{
+				return legacybridge.NewNodeActor(legacybridge.NodeOptions{
 					ClientProvider:    cpClientProvider,
 					SlotRetryInterval: 150 * time.Millisecond,
 					Hooks:             sofahooks.New(),
@@ -553,7 +552,7 @@ output "secret_note" {
 		hasWorkerLog := false
 		hasRunSucceeded := false
 		for _, ev := range wsEvents {
-			if ev.Topic == daemon.EventsTopic && strings.Contains(string(ev.Payload), "building html report") {
+			if ev.Topic == runner.EventsTopic && strings.Contains(string(ev.Payload), "building html report") {
 				hasWorkerLog = true
 			}
 			if ev.Topic == run.DefaultRunEventsTopic && strings.Contains(string(ev.Payload), string(run.RunStatusSucceeded)) {
@@ -701,7 +700,7 @@ type itMergeReporter struct {
 	provider func() daprclient.Client
 }
 
-func (r *itMergeReporter) ReportCandidateResult(ctx context.Context, report daemon.MergeOutcomeReport) error {
+func (r *itMergeReporter) ReportCandidateResult(ctx context.Context, report runner.MergeOutcomeReport) error {
 	c := r.provider()
 	if c == nil {
 		return errors.New("integration: dapr client is not connected")
@@ -1071,7 +1070,7 @@ merge "integrate" {
 	counting := &countingBackend{Backend: server.NewDaprBackend(cpClientProvider)}
 
 	cpAdapter := &dynamicCPAdapter{provider: cpClientProvider}
-	wd, err := daemon.New(daemon.Options{
+	wd, err := legacybridge.NewWorkerDaemon(legacybridge.WorkerDaemonOptions{
 		ProcessID:      "proc-srv-it-async-1",
 		AppID:          "sofa-cp-server-it-async",
 		FixedAppID:     "sofa-cp-server-it-async",
@@ -1095,7 +1094,7 @@ merge "integrate" {
 			BlobStore: blobStore,
 			DepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
 				c := cpClientProvider()
-				remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
+				remoteCP, cpErr := run.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
 				if cpErr != nil {
 					return runner.WorkerRunnerDeps{}, cpErr
 				}
@@ -1171,7 +1170,7 @@ merge "integrate" {
 				})
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-				return node.NewNodeActor(node.Options{
+				return legacybridge.NewNodeActor(legacybridge.NodeOptions{
 					Hooks:             sofahooks.New(),
 					Domain:            sofahooks.New(),
 					ClientProvider:    cpClientProvider,
@@ -1462,7 +1461,7 @@ merge "integrate" {
 
 	merged := false
 	for _, n := range finalDetail.Nodes {
-		if n.CanonicalAddress == "merge.integrate" && n.Status == node.StatusSucceeded {
+		if n.CanonicalAddress == "merge.integrate" && n.Status == run.StatusSucceeded {
 			merged = true
 		}
 	}

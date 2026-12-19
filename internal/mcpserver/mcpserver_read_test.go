@@ -25,9 +25,8 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/server"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
@@ -110,10 +109,10 @@ type mcpFakeBackend struct {
 
 	mu        sync.Mutex
 	runState  *run.GetRunStateResp
-	nodeState map[string]*node.GetNodeStateResp
+	nodeState map[string]*run.GetNodeStateResp
 	runs      []run.RunSummary
-	decisions []node.DecisionCard
-	trapCards []node.DecisionCard
+	decisions []run.DecisionCard
+	trapCards []run.DecisionCard
 	vars      []config.VarEntryView
 	resolved  *config.ResolveVarsForPlanResp
 
@@ -131,7 +130,7 @@ type mcpFakeBackend struct {
 }
 
 func newMCPFakeBackend() *mcpFakeBackend {
-	return &mcpFakeBackend{nodeState: map[string]*node.GetNodeStateResp{}}
+	return &mcpFakeBackend{nodeState: map[string]*run.GetNodeStateResp{}}
 }
 
 func (f *mcpFakeBackend) ListRuns(_ context.Context, req *run.ListRunsReq) (*run.ListRunsResp, error) {
@@ -183,7 +182,7 @@ func (f *mcpFakeBackend) GetRunState(_ context.Context, runID string) (*run.GetR
 	return f.runState, nil
 }
 
-func (f *mcpFakeBackend) GetNodeState(_ context.Context, _, nodeAddr string) (*node.GetNodeStateResp, error) {
+func (f *mcpFakeBackend) GetNodeState(_ context.Context, _, nodeAddr string) (*run.GetNodeStateResp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if st, ok := f.nodeState[nodeAddr]; ok {
@@ -204,13 +203,13 @@ func (f *mcpFakeBackend) ListDecisions(_ context.Context, runID string, req *run
 	} else {
 		f.decisionReqs = append(f.decisionReqs, run.ListDecisionsReq{})
 	}
-	return &run.ListDecisionsResp{Decisions: append([]node.DecisionCard(nil), f.decisions...)}, nil
+	return &run.ListDecisionsResp{Decisions: append([]run.DecisionCard(nil), f.decisions...)}, nil
 }
 
 func (f *mcpFakeBackend) ListNodeTrapDecisions(context.Context, string, string) (*run.ListDecisionsResp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return &run.ListDecisionsResp{Decisions: append([]node.DecisionCard(nil), f.trapCards...)}, nil
+	return &run.ListDecisionsResp{Decisions: append([]run.DecisionCard(nil), f.trapCards...)}, nil
 }
 
 func (f *mcpFakeBackend) ListVars(context.Context, *config.ListVarsReq) (*config.ListVarsResp, error) {
@@ -625,7 +624,7 @@ func seedControlPlane(t *testing.T, f *mcpFixture) {
 			Address:          mcpTestNode,
 			CanonicalAddress: mcpTestNode,
 			Kind:             "worker",
-			Status:           node.StatusRunning,
+			Status:           run.StatusRunning,
 			CurrentEpoch:     1,
 			WorkBranch:       "sofa/run_116/worker-alpha",
 			CommitSHA:        strings.Repeat("a", 40),
@@ -649,21 +648,21 @@ func seedControlPlane(t *testing.T, f *mcpFixture) {
 		Status:    run.RunStatusWaitingHuman,
 	}}
 
-	f.backend.nodeState[mcpTestNode] = &node.GetNodeStateResp{
+	f.backend.nodeState[mcpTestNode] = &run.GetNodeStateResp{
 		RunID:        mcpTestRunID,
 		NodeAddr:     mcpTestNode,
 		CurrentEpoch: 1,
-		Status:       node.StatusWaitingHuman,
+		Status:       run.StatusWaitingHuman,
 		// QC-006: the sanitized worker configuration and the objective decision-context snapshot are
 		// mandatory projection fields, so the fixture carries both to prove they reach the DTO.
-		WorkerConfig: &node.WorkerConfigSummary{
+		WorkerConfig: &run.WorkerConfigSummary{
 			Source:           "dispatch",
 			Model:            "gpt-5",
 			Permission:       "workspace-write",
 			ToolIDs:          []string{"repo.edit"},
 			UpstreamRef:      "main",
 			CheckpointRounds: 1,
-			Harness:          &node.ResolvedHarnessSummary{Name: "copilot", Version: "1.4.0"},
+			Harness:          &run.ResolvedHarnessSummary{Name: "copilot", Version: "1.4.0"},
 		},
 		Checkpoints: []checkpoint.CheckpointRecord{{
 			Seq:         1,
@@ -684,12 +683,12 @@ func seedControlPlane(t *testing.T, f *mcpFixture) {
 			Text:        "please double check the parser",
 			CreatedAt:   time.Date(2026, 12, 9, 10, 2, 0, 0, time.UTC),
 		}},
-		DecisionCards: []node.DecisionCard{{
+		DecisionCards: []run.DecisionCard{{
 			CardID:      "dec-p2",
 			RunID:       mcpTestRunID,
 			NodeAddr:    mcpTestNode,
-			Kind:        node.DecisionKindPauseForHuman,
-			Status:      node.DecisionStatusPending,
+			Kind:        run.DecisionKindPauseForHuman,
+			Status:      run.DecisionStatusPending,
 			Question:    "keep going?",
 			Context:     "the parser is half done",
 			Options:     []string{"yes", "no"},
@@ -697,7 +696,7 @@ func seedControlPlane(t *testing.T, f *mcpFixture) {
 			Recommended: "yes",
 			Category:    session.DecisionCategoryProductUX,
 			CreatedAt:   time.Date(2026, 12, 9, 10, 3, 0, 0, time.UTC),
-			Snapshot: &node.DecisionContextSnapshot{
+			Snapshot: &run.DecisionContextSnapshot{
 				NodeKind:          "worker",
 				WorkBranch:        "sofa/run_116/worker-alpha",
 				CommitSHA:         strings.Repeat("a", 40),
@@ -709,12 +708,12 @@ func seedControlPlane(t *testing.T, f *mcpFixture) {
 			WidgetHTML: "<div>agent html</div>",
 		}},
 	}
-	f.backend.decisions = []node.DecisionCard{{
+	f.backend.decisions = []run.DecisionCard{{
 		CardID:     "dec-p2",
 		RunID:      mcpTestRunID,
 		NodeAddr:   mcpTestNode,
-		Kind:       node.DecisionKindPauseForHuman,
-		Status:     node.DecisionStatusPending,
+		Kind:       run.DecisionKindPauseForHuman,
+		Status:     run.DecisionStatusPending,
 		Question:   "keep going?",
 		Category:   session.DecisionCategoryProductUX,
 		WidgetHTML: "<div>agent html</div>",
@@ -725,8 +724,8 @@ func seedControlPlane(t *testing.T, f *mcpFixture) {
 		CardID:    "dec-p0",
 		RunID:     mcpTestRunID,
 		NodeAddr:  mcpTestNode,
-		Kind:      node.DecisionKindTrapHuman,
-		Status:    node.DecisionStatusPending,
+		Kind:      run.DecisionKindTrapHuman,
+		Status:    run.DecisionStatusPending,
 		Question:  "approve the release?",
 		Context:   "release gate",
 		Options:   []string{"approve", "reject"},
@@ -735,12 +734,12 @@ func seedControlPlane(t *testing.T, f *mcpFixture) {
 		Category:  session.DecisionCategoryReleaseGate,
 		CreatedAt: time.Date(2026, 12, 9, 10, 4, 0, 0, time.UTC),
 	}}
-	f.backend.trapCards = []node.DecisionCard{{
+	f.backend.trapCards = []run.DecisionCard{{
 		CardID:    "dec-p0",
 		RunID:     mcpTestRunID,
 		NodeAddr:  mcpTestNode,
-		Kind:      node.DecisionKindTrapHuman,
-		Status:    node.DecisionStatusPending,
+		Kind:      run.DecisionKindTrapHuman,
+		Status:    run.DecisionStatusPending,
 		Question:  "approve the release?",
 		Context:   "release gate",
 		Options:   []string{"approve", "reject"},
@@ -783,13 +782,13 @@ func seedControlPlane(t *testing.T, f *mcpFixture) {
 		`{"kind":"tool_call","message":"line-250"}`,
 	)
 	ndjson := strings.Join(records, "\n") + "\n"
-	_, err = f.local.Put(context.Background(), daemon.NodeLogBlobKey(mcpTestRunID, mcpTestNode, 1),
+	_, err = f.local.Put(context.Background(), runner.NodeLogBlobKey(mcpTestRunID, mcpTestNode, 1),
 		strings.NewReader(ndjson), "")
 	require.NoError(t, err)
 
 	// A second epoch shard proves the epoch selector is a real backend filter rather than a
 	// post-filter over the current-epoch window.
-	_, err = f.local.Put(context.Background(), daemon.NodeLogBlobKey(mcpTestRunID, mcpTestNode, 2),
+	_, err = f.local.Put(context.Background(), runner.NodeLogBlobKey(mcpTestRunID, mcpTestNode, 2),
 		strings.NewReader(`{"kind":"tool_call","message":"epoch-two-only"}`+"\n"), "")
 	require.NoError(t, err)
 
@@ -797,7 +796,7 @@ func seedControlPlane(t *testing.T, f *mcpFixture) {
 	// ceiling instead of buffering the whole 8 MiB line, and the egress clamp must still emit exactly
 	// 4,096 bytes.
 	huge := mcpLogHugeHead + strings.Repeat("H", mcpLogHugeRecordBytes-len(mcpLogHugeHead)-1) + `"`
-	_, err = f.local.Put(context.Background(), daemon.NodeLogBlobKey(mcpTestRunID, mcpTestNode, 3),
+	_, err = f.local.Put(context.Background(), runner.NodeLogBlobKey(mcpTestRunID, mcpTestNode, 3),
 		strings.NewReader(huge), "")
 	require.NoError(t, err)
 }
@@ -1477,7 +1476,7 @@ func TestMCPReadTools_LogTailCapSensitiveMaskAndDecisionDeeplink(t *testing.T) {
 		require.True(t, ok)
 		require.Len(t, lines, 1)
 		assert.Contains(t, fmt.Sprint(lines[0]), "epoch-two-only")
-		epochTwoKey := daemon.NodeLogBlobKey(mcpTestRunID, mcpTestNode, 2)
+		epochTwoKey := runner.NodeLogBlobKey(mcpTestRunID, mcpTestNode, 2)
 		assert.Contains(t, f.store.openedKeys()[len(before):], epochTwoKey,
 			"an explicit epoch must address that epoch's shard, not the newest one")
 	})
@@ -1646,19 +1645,19 @@ func TestMCPReadTools_BackendBoundaryFiltersAndCapacity(t *testing.T) {
 		runs, reqs := f.backend.decisionCallLog()
 		require.Equal(t, []string{mcpTestRunID}, runs)
 		require.Len(t, reqs, 1)
-		assert.Equal(t, node.DecisionStatusPending, reqs[0].Status,
+		assert.Equal(t, run.DecisionStatusPending, reqs[0].Status,
 			"the board only shows unresolved cards, and that scope must be pushed down")
 	})
 
 	t.Run("unresolved scope is enforced on the backend reply", func(t *testing.T) {
 		// The fake answers with every card it holds regardless of the pushed-down scope, so a
 		// projection that trusted the backend without re-checking would leak the closed card.
-		f.backend.decisions = append(f.backend.decisions, node.DecisionCard{
+		f.backend.decisions = append(f.backend.decisions, run.DecisionCard{
 			CardID:   "dec-answered",
 			RunID:    mcpTestRunID,
 			NodeAddr: mcpTestNode,
-			Kind:     node.DecisionKindPauseForHuman,
-			Status:   node.DecisionStatusAnswered,
+			Kind:     run.DecisionKindPauseForHuman,
+			Status:   run.DecisionStatusAnswered,
 			Question: "already decided",
 		})
 		defer func() {

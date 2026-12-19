@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/worker/secrets"
@@ -26,7 +25,7 @@ func TestIssue102EffectiveHarnessEnvRefEmittedWhenStaticScanOmitsIt(t *testing.T
 	})
 	require.NoError(t, err)
 
-	startReq := &node.StartOrResumeReq{
+	startReq := &StartOrResumeReq{
 		RunID:    "run-effective-harness-env",
 		NodeAddr: "worker.w1",
 		Worker:   workerRaw,

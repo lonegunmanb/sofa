@@ -10,8 +10,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 )
 
 // serializedRoots declares the shared fixture of a serialized_worker run.
@@ -83,7 +82,7 @@ func serializedAddr(slice string) string {
 const serializedParent = "serialized_worker.impl"
 
 // requireSerializedNodeStatus asserts the NodeController-visible status of one node.
-func requireSerializedNodeStatus(t *testing.T, h *runHarness, canon string, want node.NodeStatus) {
+func requireSerializedNodeStatus(t *testing.T, h *runHarness, canon string, want run.NodeStatus) {
 	t.Helper()
 	assert.Equal(t, want, h.nodeCtrl.snapshot(h.runID, canon).status, "unexpected status for %s", canon)
 }
@@ -100,9 +99,9 @@ func TestRunActor_SerializedWorkerSequentialChain(t *testing.T) {
 	h := startSerializedWorkerRun(t, "run-ser-chain", "slice-0", "slice-1", "slice-2")
 
 	// Only slice-0 may be dispatched; the coordinator itself is never dispatched.
-	requireSerializedNodeStatus(t, h, serializedAddr("slice-0"), node.StatusRunning)
-	requireSerializedNodeStatus(t, h, serializedAddr("slice-1"), node.StatusPending)
-	requireSerializedNodeStatus(t, h, serializedAddr("slice-2"), node.StatusPending)
+	requireSerializedNodeStatus(t, h, serializedAddr("slice-0"), run.StatusRunning)
+	requireSerializedNodeStatus(t, h, serializedAddr("slice-1"), run.StatusPending)
+	requireSerializedNodeStatus(t, h, serializedAddr("slice-2"), run.StatusPending)
 	assert.Equal(t, 0, h.nodeCtrl.snapshot(h.runID, serializedParent).startCalls,
 		"a serialized_worker coordinator must never be dispatched to a NodeActor")
 
@@ -117,13 +116,13 @@ func TestRunActor_SerializedWorkerSequentialChain(t *testing.T) {
 	assert.Equal(t, "main", parent.InitialRef)
 	assert.Equal(t, "https://github.com/example/sofa.git", parent.InitialRepoURL)
 	require.Len(t, parent.Slices, 3)
-	assert.Equal(t, node.StatusPending, parent.Slices[1].Status)
+	assert.Equal(t, run.StatusPending, parent.Slices[1].Status)
 
 	h.completeNode(t, serializedAddr("slice-0"), git.WorkBranchName(h.runID, serializedAddr("slice-0")), shaW1, nil)
 
 	// Strict ordering: slice-1 starts, slice-2 must still be waiting.
-	requireSerializedNodeStatus(t, h, serializedAddr("slice-1"), node.StatusRunning)
-	requireSerializedNodeStatus(t, h, serializedAddr("slice-2"), node.StatusPending)
+	requireSerializedNodeStatus(t, h, serializedAddr("slice-1"), run.StatusRunning)
+	requireSerializedNodeStatus(t, h, serializedAddr("slice-2"), run.StatusPending)
 	second := h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1"))
 	assert.Equal(t, shaW1, second.lastReq.BaseSHA, "slice-1 must start from slice-0's published commit")
 	assert.Equal(t, git.WorkBranchName(h.runID, serializedAddr("slice-0")), second.lastReq.BasedSource,
@@ -131,7 +130,7 @@ func TestRunActor_SerializedWorkerSequentialChain(t *testing.T) {
 
 	h.completeNode(t, serializedAddr("slice-1"), git.WorkBranchName(h.runID, serializedAddr("slice-1")), shaW2, nil)
 
-	requireSerializedNodeStatus(t, h, serializedAddr("slice-2"), node.StatusRunning)
+	requireSerializedNodeStatus(t, h, serializedAddr("slice-2"), run.StatusRunning)
 	third := h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-2"))
 	assert.Equal(t, shaW2, third.lastReq.BaseSHA, "slice-2 must start from slice-1's published commit")
 
@@ -139,7 +138,7 @@ func TestRunActor_SerializedWorkerSequentialChain(t *testing.T) {
 
 	awaitRunStatus(t, h, run.RunStatusSucceeded)
 	parent = serializedNode(t, h, serializedParent)
-	assert.Equal(t, node.StatusSucceeded, parent.Status)
+	assert.Equal(t, run.StatusSucceeded, parent.Status)
 	assert.Equal(t, git.WorkBranchName(h.runID, serializedAddr("slice-2")), parent.WorkBranch,
 		"the coordinator publishes the last slice's work branch")
 	assert.Equal(t, shaW3, parent.CommitSHA, "the coordinator publishes the last slice's commit")
@@ -150,7 +149,7 @@ func TestRunActor_SerializedWorkerSequentialChain(t *testing.T) {
 		git.WorkBranchName(h.runID, serializedAddr("slice-2")),
 	}, parent.WorkBranches)
 	for _, summary := range parent.Slices {
-		assert.Equal(t, node.StatusSucceeded, summary.Status)
+		assert.Equal(t, run.StatusSucceeded, summary.Status)
 	}
 }
 
@@ -162,7 +161,7 @@ func TestRunActor_SerializedWorkerEmptyListPassThrough(t *testing.T) {
 
 	awaitRunStatus(t, h, run.RunStatusSucceeded)
 	parent := serializedNode(t, h, serializedParent)
-	assert.Equal(t, node.StatusSucceeded, parent.Status)
+	assert.Equal(t, run.StatusSucceeded, parent.Status)
 	assert.Equal(t, "https://github.com/example/sofa.git", parent.InitialRepoURL)
 	assert.Equal(t, "main", parent.WorkBranch, "an empty chain publishes the initial ref")
 	assert.Equal(t, shaBase, parent.CommitSHA, "an empty chain publishes the initial SHA")
@@ -181,11 +180,11 @@ func TestRunActor_SerializedWorkerWaitingHumanPropagates(t *testing.T) {
 	t.Parallel()
 	h := startSerializedWorkerRun(t, "run-ser-waiting", "slice-0", "slice-1")
 
-	sendNodeStatusEvent(t, h, serializedAddr("slice-0"), node.StatusWaitingHuman)
+	sendNodeStatusEvent(t, h, serializedAddr("slice-0"), run.StatusWaitingHuman)
 
-	requireRunNodeStatus(t, h, serializedParent, node.StatusWaitingHuman)
-	requireRunNodeStatus(t, h, serializedAddr("slice-1"), node.StatusPending)
-	assert.Equal(t, node.StatusPending, h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1")).status,
+	requireRunNodeStatus(t, h, serializedParent, run.StatusWaitingHuman)
+	requireRunNodeStatus(t, h, serializedAddr("slice-1"), run.StatusPending)
+	assert.Equal(t, run.StatusPending, h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1")).status,
 		"a later slice must never be dispatched while an earlier slice waits for a human")
 	awaitRunStatus(t, h, run.RunStatusWaitingHuman)
 }
@@ -221,7 +220,7 @@ serialized_worker "impl" {
 }
 `)
 
-	h.actionDisp.queuePolls(daemon.PollTrapResponse{
+	h.actionDisp.queuePolls(runner.PollTrapResponse{
 		State:         "PASS",
 		Summary:       "merged",
 		Output:        pollWireValue(t, cty.ObjectVal(map[string]cty.Value{"outcome": cty.StringVal("merged")})),
@@ -233,14 +232,14 @@ serialized_worker "impl" {
 	h.completeNode(t, serializedAddr("slice-0"), git.WorkBranchName(h.runID, serializedAddr("slice-0")), shaW1, nil)
 
 	awaitPolls(t, h, 1)
-	awaitAfterNode(t, h, serializedAddr("slice-0"), node.StatusSucceeded)
+	awaitAfterNode(t, h, serializedAddr("slice-0"), run.StatusSucceeded)
 	slice0 := serializedNode(t, h, serializedAddr("slice-0"))
 	require.Len(t, slice0.AfterSteps, 1)
-	assert.Equal(t, node.StatusSucceeded, slice0.AfterSteps[0].Status)
+	assert.Equal(t, run.StatusSucceeded, slice0.AfterSteps[0].Status)
 	assert.Equal(t, "main", slice0.WorkBranch)
 	assert.Equal(t, shaPR, slice0.CommitSHA)
 
-	awaitAfterNode(t, h, serializedAddr("slice-1"), node.StatusRunning)
+	awaitAfterNode(t, h, serializedAddr("slice-1"), run.StatusRunning)
 	next := h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1"))
 	assert.Equal(t, shaPR, next.lastReq.BaseSHA,
 		"the next slice must start from the merge commit published by the trap")
@@ -250,7 +249,7 @@ serialized_worker "impl" {
 
 	awaitRunStatus(t, h, run.RunStatusSucceeded)
 	parent := serializedNode(t, h, serializedParent)
-	assert.Equal(t, node.StatusSucceeded, parent.Status)
+	assert.Equal(t, run.StatusSucceeded, parent.Status)
 	assert.Equal(t, shaW2, parent.CommitSHA, "the coordinator publishes the last slice's commit, not the merge SHA")
 	assert.Equal(t, git.WorkBranchName(h.runID, serializedAddr("slice-1")), parent.WorkBranch)
 }
@@ -277,27 +276,27 @@ func TestRunActor_SerializedWorkerRerunCascadeReset(t *testing.T) {
 	assert.Empty(t, slice0After.resetCalls, "an earlier slice must never be reset by a later slice's rerun")
 	assert.Equal(t, slice0Before.startCalls, slice0After.startCalls, "an earlier slice must never be re-dispatched")
 	slice0 := serializedNode(t, h, serializedAddr("slice-0"))
-	assert.Equal(t, node.StatusSucceeded, slice0.Status)
+	assert.Equal(t, run.StatusSucceeded, slice0.Status)
 	assert.Equal(t, shaW1, slice0.CommitSHA)
 
 	// Slice 1 re-derives its baseline from slice-0's published commit.
-	requireSerializedNodeStatus(t, h, serializedAddr("slice-1"), node.StatusRunning)
+	requireSerializedNodeStatus(t, h, serializedAddr("slice-1"), run.StatusRunning)
 	assert.Equal(t, shaW1, h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1")).lastReq.BaseSHA)
 	// Slice 2 waits, and its published pair was dropped.
-	requireSerializedNodeStatus(t, h, serializedAddr("slice-2"), node.StatusPending)
+	requireSerializedNodeStatus(t, h, serializedAddr("slice-2"), run.StatusPending)
 	slice2 := serializedNode(t, h, serializedAddr("slice-2"))
 	assert.Empty(t, slice2.CommitSHA, "a later slice must forget its published commit")
 	assert.Empty(t, slice2.AfterSteps)
 
 	h.completeNode(t, serializedAddr("slice-1"), git.WorkBranchName(h.runID, serializedAddr("slice-1")), shaRew, nil)
-	requireSerializedNodeStatus(t, h, serializedAddr("slice-2"), node.StatusRunning)
+	requireSerializedNodeStatus(t, h, serializedAddr("slice-2"), run.StatusRunning)
 	assert.Equal(t, shaRew, h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-2")).lastReq.BaseSHA,
 		"the tail must be re-serialized from the reran slice's NEW commit")
 
 	h.completeNode(t, serializedAddr("slice-2"), git.WorkBranchName(h.runID, serializedAddr("slice-2")), shaMerge, nil)
 	awaitRunStatus(t, h, run.RunStatusSucceeded)
 	parent := serializedNode(t, h, serializedParent)
-	assert.Equal(t, node.StatusSucceeded, parent.Status)
+	assert.Equal(t, run.StatusSucceeded, parent.Status)
 	assert.Equal(t, shaMerge, parent.CommitSHA)
 }
 
@@ -315,15 +314,15 @@ func TestRunActor_SerializedWorkerParentRerunRestartsChain(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, resp.Accepted, resp.ErrorMessage)
 
-	requireSerializedNodeStatus(t, h, serializedAddr("slice-0"), node.StatusRunning)
-	requireSerializedNodeStatus(t, h, serializedAddr("slice-1"), node.StatusPending)
+	requireSerializedNodeStatus(t, h, serializedAddr("slice-0"), run.StatusRunning)
+	requireSerializedNodeStatus(t, h, serializedAddr("slice-1"), run.StatusPending)
 	first := h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-0"))
 	assert.Equal(t, shaBase, first.lastReq.BaseSHA, "a chain rerun must keep the initial upstream SHA")
 	assert.Equal(t, "main", first.lastReq.BasedSource)
 
 	parent := serializedNode(t, h, serializedParent)
 	assert.Equal(t, shaBase, parent.InitialBaseSHA)
-	assert.Equal(t, node.StatusRunning, parent.Status)
+	assert.Equal(t, run.StatusRunning, parent.Status)
 
 	h.completeNode(t, serializedAddr("slice-0"), git.WorkBranchName(h.runID, serializedAddr("slice-0")), shaRew, nil)
 	h.completeNode(t, serializedAddr("slice-1"), git.WorkBranchName(h.runID, serializedAddr("slice-1")), shaMerge2, nil)
@@ -396,7 +395,7 @@ output "final_commit" {
 
 	parent := serializedNode(t, h, serializedParent)
 	assert.Equal(t, "serialized_worker", parent.Kind, "the coordinator is a plain record, never an epoch owner")
-	assert.Equal(t, node.StatusRunning, parent.Status,
+	assert.Equal(t, run.StatusRunning, parent.Status,
 		"the coordinator tracks the rolling chain: RUNNING while a slice is still outstanding")
 	assert.Empty(t, parent.WorkBranch, "the coordinator never owns a work branch")
 	require.Len(t, parent.Slices, 2)

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -21,7 +20,7 @@ import (
 // contract.
 
 type pauseGraceNodeState struct {
-	Status          node.NodeStatus   `json:"status"`
+	Status          run.NodeStatus    `json:"status"`
 	CurrentEpoch    uint64            `json:"current_epoch"`
 	EnqueuedSources map[string]string `json:"enqueued_sources"`
 	MergeCandidates map[string]any    `json:"merge_candidates"`
@@ -98,7 +97,7 @@ type pauseGraceFailingNodeController struct {
 	remaining int
 }
 
-func (f *pauseGraceFailingNodeController) PauseNode(ctx context.Context, runID, addr string, req *node.PauseNodeReq) (*node.PauseNodeResp, error) {
+func (f *pauseGraceFailingNodeController) PauseNode(ctx context.Context, runID, addr string, req *run.PauseNodeReq) (*run.PauseNodeResp, error) {
 	f.mu.Lock()
 	if addr == f.failAddr && f.remaining > 0 {
 		f.remaining--
@@ -117,7 +116,7 @@ type pauseGraceReentrantNodeController struct {
 	timedOut atomic.Bool
 }
 
-func (f *pauseGraceReentrantNodeController) PauseNode(ctx context.Context, runID, addr string, req *node.PauseNodeReq) (*node.PauseNodeResp, error) {
+func (f *pauseGraceReentrantNodeController) PauseNode(ctx context.Context, runID, addr string, req *run.PauseNodeReq) (*run.PauseNodeResp, error) {
 	done := make(chan struct{}, 1)
 	go func() {
 		_, _ = f.actor().GetRunState(ctx, &run.GetRunStateReq{})
@@ -165,7 +164,7 @@ func (r *pauseGraceSyncRecorder) last() (pauseGraceRunState, bool) {
 func TestPausingTick_ResendsToRunningWorkersEveryReconcile(t *testing.T) {
 	t.Parallel()
 	h := startPauseSingleRun(t, "run-pause-grace-resend", pauseSingleWorkerHCL)
-	require.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
+	require.Equal(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
 
 	pause, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{})
 	require.NoError(t, err)
@@ -194,8 +193,8 @@ func TestPausingTick_DoesNotResendToSettledNodes(t *testing.T) {
 	t.Run("settled nodes are skipped", func(t *testing.T) {
 		h := startPauseSingleRun(t, "run-pause-grace-settled", pauseSingleTwoWorkerHCL)
 		markPauseGracePausing(t, h, time.Time{})
-		setPauseSingleNodeStatus(t, h, "worker.w1", node.StatusPaused)
-		setPauseSingleNodeStatus(t, h, "worker.w2", node.StatusWaitingHuman)
+		setPauseSingleNodeStatus(t, h, "worker.w1", run.StatusPaused)
+		setPauseSingleNodeStatus(t, h, "worker.w2", run.StatusWaitingHuman)
 
 		_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "reminder"})
 		require.NoError(t, err)
@@ -207,10 +206,10 @@ func TestPausingTick_DoesNotResendToSettledNodes(t *testing.T) {
 	t.Run("queued and running nodes are resent", func(t *testing.T) {
 		h := startPauseSingleRun(t, "run-pause-grace-active", pauseSingleTwoWorkerHCL)
 		markPauseGracePausing(t, h, time.Time{})
-		setPauseSingleNodeStatus(t, h, "worker.w1", node.StatusQueuedSlot)
-		setPauseSingleNodeStatus(t, h, "worker.w2", node.StatusRunning)
-		setPauseSingleFakeNodeStatus(h, "worker.w1", node.StatusQueuedSlot)
-		setPauseSingleFakeNodeStatus(h, "worker.w2", node.StatusRunning)
+		setPauseSingleNodeStatus(t, h, "worker.w1", run.StatusQueuedSlot)
+		setPauseSingleNodeStatus(t, h, "worker.w2", run.StatusRunning)
+		setPauseSingleFakeNodeStatus(h, "worker.w1", run.StatusQueuedSlot)
+		setPauseSingleFakeNodeStatus(h, "worker.w2", run.StatusRunning)
 
 		_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "reminder"})
 		require.NoError(t, err)
@@ -233,8 +232,8 @@ func TestPausingTick_ResendsToQueuedSlotNodeAfterFailedFirstRpc(t *testing.T) {
 		failing.NodeController = o.NodeController
 		o.NodeController = failing
 	})
-	setPauseSingleNodeStatus(t, h, "worker.w1", node.StatusQueuedSlot)
-	setPauseSingleFakeNodeStatus(h, "worker.w1", node.StatusQueuedSlot)
+	setPauseSingleNodeStatus(t, h, "worker.w1", run.StatusQueuedSlot)
+	setPauseSingleFakeNodeStatus(h, "worker.w1", run.StatusQueuedSlot)
 
 	pause, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{})
 	require.NoError(t, err)
@@ -258,11 +257,11 @@ func TestPausingTick_SkipsHostsWithIncompleteAfterChain(t *testing.T) {
 	h := startPauseSingleRun(t, "run-pause-grace-after-host", pauseSingleWorkerHCL)
 	patchPauseSingleState(t, h, func(doc map[string]any) {
 		rec := pauseSingleNodeDoc(t, doc, "worker.w1")
-		rec["status"] = string(node.StatusRunning)
+		rec["status"] = string(run.StatusRunning)
 		rec["after_steps"] = []any{
 			map[string]any{
 				"index": 0, "address": "action.tool.publish", "kind": "action",
-				"status": string(node.StatusRunning),
+				"status": string(run.StatusRunning),
 			},
 		}
 	})
@@ -299,7 +298,7 @@ func TestPausingTick_ForcePublishesReloadedState(t *testing.T) {
 	assert.Equal(t, run.RunStatusPaused, last.Status)
 	nodeRec, exists := last.Nodes["worker.w1"]
 	require.True(t, exists)
-	assert.Equal(t, node.StatusPaused, nodeRec.Status,
+	assert.Equal(t, run.StatusPaused, nodeRec.Status,
 		"the published state must be the reloaded post-kill snapshot, not the planner snapshot")
 	assert.EqualValues(t, 2, nodeRec.CurrentEpoch, "the forced epoch bump must reach the broadcast")
 }
@@ -363,7 +362,7 @@ func TestPausingTick_GraceExpiredForcesWorkersAndCancelsMerges(t *testing.T) {
 	h := startPauseSingleRun(t, "run-pause-grace-force", pauseSingleWorkerAndMergeHCL)
 	patchPauseSingleState(t, h, func(doc map[string]any) {
 		rec := pauseSingleNodeDoc(t, doc, "merge.local_int")
-		rec["status"] = string(node.StatusRunning)
+		rec["status"] = string(run.StatusRunning)
 		rec["repo_url"] = "https://github.com/example/sofa.git"
 		rec["target_branch"] = "sofa/run-pause-grace-force/merge.local_int"
 		rec["enqueued_sources"] = map[string]any{"worker.w1": "ENQUEUED"}
@@ -438,11 +437,11 @@ func TestPausingTick_ForcePathLeavesRunningActionUntouched(t *testing.T) {
 	h := startPauseSingleRun(t, "run-pause-grace-action", pauseSingleWorkerHCL)
 	patchPauseSingleState(t, h, func(doc map[string]any) {
 		rec := pauseSingleNodeDoc(t, doc, "worker.w1")
-		rec["status"] = string(node.StatusRunning)
+		rec["status"] = string(run.StatusRunning)
 		rec["after_steps"] = []any{
 			map[string]any{
 				"index": 0, "address": "action.tool.publish", "kind": "action",
-				"status": string(node.StatusRunning), "dispatch_in_flight": true,
+				"status": string(run.StatusRunning), "dispatch_in_flight": true,
 			},
 		}
 	})
@@ -466,7 +465,7 @@ func TestPausingTick_ForcePathLeavesRunningActionUntouched(t *testing.T) {
 	require.NoError(t, err)
 	host := afterChainNode(t, h, "worker.w1")
 	require.Len(t, host.AfterSteps, 1)
-	assert.Equal(t, node.StatusSucceeded, host.AfterSteps[0].Status,
+	assert.Equal(t, run.StatusSucceeded, host.AfterSteps[0].Status,
 		"the late action result must settle through the existing path")
 }
 

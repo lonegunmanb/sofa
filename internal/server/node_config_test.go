@@ -14,7 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/nib/blob"
 )
@@ -80,25 +79,25 @@ func seedPendingPlanNode(t *testing.T, backend *memBackend, store blob.Store, ru
 		Address:          nodeAddr,
 		CanonicalAddress: nodeAddr,
 		Kind:             "worker",
-		Status:           node.StatusPending,
+		Status:           run.StatusPending,
 	})
-	backend.nodes[runID+"\x00"+nodeAddr] = &node.GetNodeStateResp{
+	backend.nodes[runID+"\x00"+nodeAddr] = &run.GetNodeStateResp{
 		RunID:    runID,
 		NodeAddr: nodeAddr,
-		Status:   node.StatusPending,
+		Status:   run.StatusPending,
 	}
 }
 
 func TestGetNode_ReturnsWorkerConfigFromDispatch(t *testing.T) {
 	srv, backend, _ := newTestServer(t, nil)
 	const runID, nodeAddr = "run-113-dispatch", "worker.a"
-	seedSessionNodeDetail(t, backend, runID, nodeAddr, &node.GetNodeStateResp{
-		WorkerSession: &node.SessionConfigSummary{Model: "gpt-5", Harness: "harness.copilot"},
-		QCSession:     &node.SessionConfigSummary{Model: "gpt-5", MaxQCRounds: 2},
-		WorkerConfig: &node.WorkerConfigSummary{
+	seedSessionNodeDetail(t, backend, runID, nodeAddr, &run.GetNodeStateResp{
+		WorkerSession: &run.SessionConfigSummary{Model: "gpt-5", Harness: "harness.copilot"},
+		QCSession:     &run.SessionConfigSummary{Model: "gpt-5", MaxQCRounds: 2},
+		WorkerConfig: &run.WorkerConfigSummary{
 			Source: "dispatch",
 			Model:  "gpt-5",
-			Harness: &node.ResolvedHarnessSummary{
+			Harness: &run.ResolvedHarnessSummary{
 				Address: "harness.copilot",
 				Name:    "copilot",
 			},
@@ -235,16 +234,16 @@ func TestGetNode_MissingPlanArchiveDegradesGracefully(t *testing.T) {
 		Status:      run.RunStatusRunning,
 		PlanBlobKey: "runs/run-113-missing/plan/missing.sofaplan",
 	}
-	backend.nodes[runID+"\x00"+nodeAddr] = &node.GetNodeStateResp{
+	backend.nodes[runID+"\x00"+nodeAddr] = &run.GetNodeStateResp{
 		RunID:    runID,
 		NodeAddr: nodeAddr,
-		Status:   node.StatusPending,
+		Status:   run.StatusPending,
 	}
 	backend.runs[runID].Nodes = []run.NodeRunSummary{{
 		Address:          nodeAddr,
 		CanonicalAddress: nodeAddr,
 		Kind:             "worker",
-		Status:           node.StatusPending,
+		Status:           run.StatusPending,
 	}}
 
 	ts := httptest.NewServer(srv.PublicHandler())

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/spf13/cobra"
@@ -401,9 +400,9 @@ func newInterjectCommand(opts Options) *cobra.Command {
 }
 
 type interjectNodeProjection struct {
-	Status       node.NodeStatus `json:"status"`
-	CurrentEpoch uint64          `json:"current_epoch"`
-	ManualPaused bool            `json:"manual_paused"`
+	Status       run.NodeStatus `json:"status"`
+	CurrentEpoch uint64         `json:"current_epoch"`
+	ManualPaused bool           `json:"manual_paused"`
 }
 
 func runInterject(command *cobra.Command, args []string, opts Options, cf clientFlags, message string, wait bool, target string) error {
@@ -446,13 +445,13 @@ func enqueueInterjection(
 	client *apiClient,
 	runID, nodeAddr, message, target string,
 	wait bool,
-) (*node.EnqueueInterjectionResp, error) {
-	var resp node.EnqueueInterjectionResp
+) (*run.EnqueueInterjectionResp, error) {
+	var resp run.EnqueueInterjectionResp
 	err := client.doJSON(
 		ctx,
 		http.MethodPost,
 		fmt.Sprintf("/api/v1/runs/%s/nodes/%s/diary-messages", url.PathEscape(runID), url.PathEscape(nodeAddr)),
-		node.EnqueueInterjectionReq{
+		run.EnqueueInterjectionReq{
 			Message:             message,
 			Target:              target,
 			WaitForConfirmation: wait,
@@ -466,7 +465,7 @@ func enqueueInterjection(
 }
 
 // interjectProjection reads the node projection so the CLI reports the actor's own wake-up result.
-func interjectProjection(ctx context.Context, client *apiClient, runID, nodeAddr string, fallbackEpoch uint64) (uint64, bool, node.NodeStatus) {
+func interjectProjection(ctx context.Context, client *apiClient, runID, nodeAddr string, fallbackEpoch uint64) (uint64, bool, run.NodeStatus) {
 	var detail interjectNodeProjection
 	err := client.doJSON(
 		ctx,
@@ -476,7 +475,7 @@ func interjectProjection(ctx context.Context, client *apiClient, runID, nodeAddr
 		&detail,
 	)
 	if err != nil {
-		return fallbackEpoch, false, node.NodeStatus("")
+		return fallbackEpoch, false, run.NodeStatus("")
 	}
 	epoch := fallbackEpoch
 	if detail.CurrentEpoch > 0 {
@@ -569,7 +568,7 @@ func runDecisionRespond(
 		}
 	}
 
-	var resp node.SubmitDecisionResp
+	var resp run.SubmitDecisionResp
 	if err := client.doJSON(
 		ctx,
 		http.MethodPost,
@@ -583,7 +582,7 @@ func runDecisionRespond(
 	return nil
 }
 
-func lookupDecisionCard(ctx context.Context, client *apiClient, runID, nodeAddr, cardID string) *node.DecisionCard {
+func lookupDecisionCard(ctx context.Context, client *apiClient, runID, nodeAddr, cardID string) *run.DecisionCard {
 	if strings.TrimSpace(runID) != "" && strings.TrimSpace(nodeAddr) != "" {
 		return nil
 	}
@@ -596,18 +595,18 @@ func lookupDecisionCard(ctx context.Context, client *apiClient, runID, nodeAddr,
 		path += "?" + q.Encode()
 	}
 	var decResp struct {
-		Decisions []node.DecisionCard `json:"decisions"`
+		Decisions []run.DecisionCard `json:"decisions"`
 	}
 	if err := client.doJSON(ctx, http.MethodGet, path, nil, &decResp); err != nil {
 		return nil
 	}
-	var matched *node.DecisionCard
+	var matched *run.DecisionCard
 	for i := range decResp.Decisions {
 		c := decResp.Decisions[i]
 		if c.CardID != cardID {
 			continue
 		}
-		if matched == nil || c.Status == node.DecisionStatusPending {
+		if matched == nil || c.Status == run.DecisionStatusPending {
 			cp := c
 			matched = &cp
 		}
@@ -649,7 +648,7 @@ func listDecisions(command *cobra.Command, opts Options, cf clientFlags, runID, 
 		path += "?" + q.Encode()
 	}
 	var resp struct {
-		Decisions []node.DecisionCard `json:"decisions"`
+		Decisions []run.DecisionCard `json:"decisions"`
 	}
 	if err := client.doJSON(command.Context(), http.MethodGet, path, nil, &resp); err != nil {
 		return err
@@ -658,7 +657,7 @@ func listDecisions(command *cobra.Command, opts Options, cf clientFlags, runID, 
 	return nil
 }
 
-func printDecisions(w io.Writer, cards []node.DecisionCard) {
+func printDecisions(w io.Writer, cards []run.DecisionCard) {
 	for _, c := range cards {
 		encodedOpts, _ := json.Marshal(trapOptionIDs(c))
 		_, _ = fmt.Fprintf(w, "%s\trun=%s\tnode=%s\tkind=%s\tstatus=%s\ttrap=%s\tcommit=%s\tartifacts=%d\toptions=%s\n",
@@ -667,7 +666,7 @@ func printDecisions(w io.Writer, cards []node.DecisionCard) {
 	}
 }
 
-func trapLabel(card node.DecisionCard) string {
+func trapLabel(card run.DecisionCard) string {
 	if strings.TrimSpace(card.TrapType) == "" && strings.TrimSpace(card.TrapName) == "" {
 		return "-"
 	}
@@ -683,7 +682,7 @@ func trapLabel(card node.DecisionCard) string {
 
 // trapOptionIDs renders the option IDs a trap card accepts, falling back to the plain
 // options list for non-trap cards so `decisions list` stays useful for every card kind.
-func trapOptionIDs(card node.DecisionCard) []string {
+func trapOptionIDs(card run.DecisionCard) []string {
 	if len(card.TrapOptions) > 0 {
 		ids := make([]string, 0, len(card.TrapOptions))
 		for _, opt := range card.TrapOptions {
@@ -696,10 +695,10 @@ func trapOptionIDs(card node.DecisionCard) []string {
 
 // validateDecisionResponse rejects client-side usage errors for trap cards before the server
 // becomes authoritative. Cards whose kind is not a trap keep permissive passthrough behavior.
-func validateDecisionResponse(card node.DecisionCard, choice, comment string) error {
+func validateDecisionResponse(card run.DecisionCard, choice, comment string) error {
 	selected := strings.TrimSpace(choice)
 	switch card.Kind {
-	case node.DecisionKindTrapHuman:
+	case run.DecisionKindTrapHuman:
 		if selected == "" {
 			return &usageError{err: fmt.Errorf("trap human card %s requires --choice (valid: %s)", card.CardID, strings.Join(trapOptionIDs(card), ", "))}
 		}
@@ -710,7 +709,7 @@ func validateDecisionResponse(card node.DecisionCard, choice, comment string) er
 		if option.RequireFeedback && strings.TrimSpace(comment) == "" {
 			return &usageError{err: fmt.Errorf("--choice %q requires feedback: pass --comment \"...\"", selected)}
 		}
-	case node.DecisionKindTrapPRClosed:
+	case run.DecisionKindTrapPRClosed:
 		switch selected {
 		case "continue_rework", "abort_run":
 		case "":
@@ -722,11 +721,11 @@ func validateDecisionResponse(card node.DecisionCard, choice, comment string) er
 	return nil
 }
 
-func lookupTrapOption(options []node.TrapOption, id string) (node.TrapOption, bool) {
+func lookupTrapOption(options []run.TrapOption, id string) (run.TrapOption, bool) {
 	for _, opt := range options {
 		if opt.ID == id {
 			return opt, true
 		}
 	}
-	return node.TrapOption{}, false
+	return run.TrapOption{}, false
 }

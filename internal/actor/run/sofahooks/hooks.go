@@ -21,7 +21,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/applyeval"
 	"github.com/lonegunmanb/sofa/internal/diverge"
 	"github.com/lonegunmanb/sofa/internal/git"
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
@@ -35,7 +34,7 @@ type SofaRunHooks struct{}
 var _ run.RunHooks = SofaRunHooks{}
 
 // NewGitAdapter returns the Git CLI boundary the orchestrator used to construct for itself.
-func (SofaRunHooks) NewGitAdapter() nibexecutor.GitAdapter {
+func (SofaRunHooks) NewGitAdapter() git.GitAdapter {
 	return git.NewCLIAdapter(git.CLIAdapterOptions{})
 }
 
@@ -447,7 +446,7 @@ func afterOutputsToApplyeval(in []run.AfterStepOutput) []applyeval.AfterStepOutp
 // NewPublicationControllerFactory wires the production publication adapter to one Git boundary. The
 // worker pushes its squashed work branch before reporting success, so the controller verifies the
 // remote instead of pushing again.
-func NewPublicationControllerFactory(gitAdapter nibexecutor.GitAdapter) run.PublicationControllerFactory {
+func NewPublicationControllerFactory(gitAdapter git.GitAdapter) run.PublicationControllerFactory {
 	return func(sm actor.StateManagerContext, scope string) (run.PublicationController, error) {
 		ctrl, err := publication.NewController(publication.ControllerOptions{
 			Git:          gitAdapter,

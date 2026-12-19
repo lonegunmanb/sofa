@@ -1542,36 +1542,6 @@ func sanitizeSegment(raw, fallback string) string {
 	return out
 }
 
-func sanitizeNodeKey(nodeAddr string) string {
-	sum := sha256.Sum256([]byte(nodeAddr))
-	shortHash := hex.EncodeToString(sum[:4])
-
-	var b strings.Builder
-	prevUnderscore := false
-	for _, r := range nodeAddr {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' {
-			b.WriteRune(r)
-			prevUnderscore = false
-			continue
-		}
-		if !prevUnderscore && b.Len() > 0 {
-			b.WriteByte('_')
-			prevUnderscore = true
-		}
-	}
-	prefix := strings.Trim(b.String(), "_-")
-	if prefix == "" {
-		prefix = "node"
-	}
-	if len(prefix) > 64 {
-		prefix = strings.TrimRight(prefix[:64], "_-")
-		if prefix == "" {
-			prefix = "node"
-		}
-	}
-	return prefix + "_" + shortHash
-}
-
 type logPipelineConfig struct {
 	RunID     string
 	NodeAddr  string

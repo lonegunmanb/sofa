@@ -3,11 +3,12 @@ package daemon
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 )
 
-type sidecarBusinessError = runner.SidecarBusinessError
+const sidecarPublishTimeout = 2 * time.Second
 
 var (
 	// ErrSidecarSessionNotFound reports that no live harness session backs the requested role.
@@ -30,4 +31,9 @@ type closedSidecarOpener struct{}
 
 func (closedSidecarOpener) Open(context.Context, LiveSessionRecord) (SidecarSession, error) {
 	return nil, newSidecarError(SidecarErrorUnsupported, ErrSidecarUnsupported)
+}
+
+func withSidecarEventError(e runner.SidecarEvent, errText string) runner.SidecarEvent {
+	e.Error = errText
+	return e
 }
