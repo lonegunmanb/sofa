@@ -2,7 +2,6 @@ package minimaldomain
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -121,7 +120,7 @@ func (n *nodeActor) StartOrResume(ctx context.Context, req *run.StartOrResumeReq
 	n.mu.Unlock()
 
 	if err := n.dispatchCurrentEpoch(ctx, epoch, false); err != nil {
-		return &run.StartOrResumeResp{
+		return &run.StartOrResumeResp{ //nolint:nilerr // dispatch failures are surfaced in the typed response.
 			Accepted: false, Epoch: epoch, Status: run.StatusFailed, ErrorMessage: err.Error(),
 		}, nil
 	}
@@ -259,7 +258,7 @@ func (n *nodeActor) PauseNode(ctx context.Context, req *run.PauseNodeReq) (*run.
 		RunID: n.runID, NodeAddr: n.nodeAddr, Epoch: epoch,
 	})
 	if err != nil || !resp.Accepted {
-		return &run.PauseNodeResp{
+		return &run.PauseNodeResp{ //nolint:nilerr // cooperative pause failures are reported as pending in the response.
 			Paused: false, Epoch: epoch, Status: status, PausePending: true,
 		}, nil
 	}
@@ -563,7 +562,7 @@ func (n *nodeActor) SubmitDecision(ctx context.Context, req *run.SubmitDecisionR
 	n.mu.Unlock()
 	_ = n.notifier.NotifyNodeEvent(context.Background(), event)
 	if err := n.dispatchCurrentEpoch(ctx, epoch, true); err != nil {
-		return &run.SubmitDecisionResp{
+		return &run.SubmitDecisionResp{ //nolint:nilerr // dispatch failures are surfaced in the typed response.
 			Accepted: true, Card: &answered, Epoch: epoch, Status: run.StatusFailed, AutoResumed: true,
 		}, nil
 	}
@@ -819,17 +818,4 @@ func (n *nodeActor) PostBoardMessage(_ context.Context, req *run.PostBoardMessag
 func cloneConversationEntry(entry session.ConversationEntry) session.ConversationEntry {
 	entry.Options = slices.Clone(entry.Options)
 	return entry
-}
-
-// jsonClone is used for defensive copies of small structured state.
-func jsonClone[T any](in T) T {
-	var out T
-	data, err := json.Marshal(in)
-	if err != nil {
-		return in
-	}
-	if err := json.Unmarshal(data, &out); err != nil {
-		return in
-	}
-	return out
 }
