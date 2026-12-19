@@ -672,7 +672,6 @@ func writeShardQCSuffix(body *strings.Builder, qc *workerspec.QCConfig, presence
 
 func writeShardReviseTriage(body *strings.Builder, rt *workerspec.QCReviseTriageSpec) {
 	body.WriteString("    revise_triage {\n")
-	fmt.Fprintf(body, "      enabled = %t\n", rt.Enabled)
 	if rt.ModelProviderSet {
 		if expression, ok := ctyExpression(rt.ModelProvider); ok {
 			fmt.Fprintf(body, "      model_provider = %s\n", expression)

@@ -960,7 +960,6 @@ func encodeQCReviseTriage(rt *workerspec.QCReviseTriageSpec) cty.Value {
 		maxTokens = workerspec.DefaultReviseTriageMaxOutputTokens
 	}
 	return cty.ObjectVal(map[string]cty.Value{
-		"enabled":            cty.BoolVal(rt.Enabled),
 		"model_provider":     defaultCtyValue(rt.ModelProvider, cty.NullVal(cty.EmptyObject)),
 		"model_provider_set": cty.BoolVal(rt.ModelProviderSet),
 		"model":              cty.StringVal(rt.Model),

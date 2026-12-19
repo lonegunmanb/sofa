@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/lonegunmanb/sofa/internal/config"
@@ -86,6 +85,19 @@ func TestPlanRejectsInvalidQCReviseTriage(t *testing.T) {
     revise_triage { max_output_tokens = 100 }`),
 			want: "max_output_tokens",
 		},
+		"enabled attribute rejected": {
+			hcl: reviseTriageFixture(provider, "model_provider = model_provider.openai", `criteria = { ok = "yes" }
+    revise_triage { enabled = true }`),
+			want: `unsupported argument "enabled"`,
+		},
+		"dynamic multiple elements rejected": {
+			hcl: reviseTriageFixture(provider, "model_provider = model_provider.openai", `criteria = { ok = "yes" }
+    dynamic "revise_triage" {
+      for_each = [1, 2]
+      content {}
+    }`),
+			want: "qc supports at most one revise_triage block",
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -98,9 +110,39 @@ func TestPlanRejectsInvalidQCReviseTriage(t *testing.T) {
 
 func TestPlanQCReviseTriageDisabledAndOwnProviderExport(t *testing.T) {
 	t.Parallel()
-	t.Run("disabled bypasses provider requirement", func(t *testing.T) {
+	t.Run("dynamic zero elements disables and bypasses provider requirement", func(t *testing.T) {
 		cfg, err := runReviseTriagePlanFixture(t, reviseTriageFixture("", "", `criteria = { ok = "yes" }
-    revise_triage { enabled = false }`))
+    dynamic "revise_triage" {
+      for_each = []
+      content {}
+    }`))
+		require.NoError(t, err)
+		exported, err := cfg.ExportPlan(ExportOptions{})
+		require.NoError(t, err)
+		for _, node := range exported.Nodes() {
+			if node.Address != "worker.w" {
+				continue
+			}
+			rt := node.Config.GetAttr("qc").GetAttr("revise_triage")
+			require.True(t, rt.IsNull())
+			return
+		}
+		t.Fatal("worker.w missing")
+	})
+
+	t.Run("dynamic one element enables triage", func(t *testing.T) {
+		provider := `model_provider "openai" {
+  type     = "openai"
+  endpoint = "https://api.openai.com/v1"
+}`
+		cfg, err := runReviseTriagePlanFixture(t, reviseTriageFixture(provider, "", `criteria = { ok = "yes" }
+    dynamic "revise_triage" {
+      for_each = [1]
+      content {
+        model_provider = model_provider.openai
+        timeout        = "30s"
+      }
+    }`))
 		require.NoError(t, err)
 		exported, err := cfg.ExportPlan(ExportOptions{})
 		require.NoError(t, err)
@@ -110,7 +152,8 @@ func TestPlanQCReviseTriageDisabledAndOwnProviderExport(t *testing.T) {
 			}
 			rt := node.Config.GetAttr("qc").GetAttr("revise_triage")
 			require.False(t, rt.IsNull())
-			require.False(t, rt.GetAttr("enabled").True())
+			require.Equal(t, "30s", rt.GetAttr("timeout").AsString())
+			require.False(t, rt.Type().HasAttribute("enabled"))
 			return
 		}
 		t.Fatal("worker.w missing")
@@ -138,7 +181,7 @@ func TestPlanQCReviseTriageDisabledAndOwnProviderExport(t *testing.T) {
 			}
 			rt := node.Config.GetAttr("qc").GetAttr("revise_triage")
 			require.False(t, rt.IsNull())
-			require.True(t, rt.GetAttr("enabled").True())
+			require.False(t, rt.Type().HasAttribute("enabled"))
 			require.True(t, rt.GetAttr("model_provider_set").True())
 			require.Equal(t, "model_provider.openai", rt.GetAttr("model_provider").GetAttr("address").AsString())
 			require.Equal(t, "fast-model", rt.GetAttr("model").AsString())
@@ -161,7 +204,6 @@ func TestPlanQCReviseTriageDisabledAndOwnProviderExport(t *testing.T) {
 			}
 			rt := node.Config.GetAttr("qc").GetAttr("revise_triage")
 			require.True(t, rt.IsNull())
-			require.False(t, strings.Contains(rt.GoString(), "enabled"))
 			return
 		}
 		t.Fatal("worker.w missing")

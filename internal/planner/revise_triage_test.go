@@ -24,7 +24,6 @@ func TestEncodeWorkerQCReviseTriagePlanShape(t *testing.T) {
 	encoded := encodeWorkerQC(&workerspec.QCConfig{
 		Criteria: criteria,
 		ReviseTriage: &workerspec.QCReviseTriageSpec{
-			Enabled:          true,
 			ModelProvider:    plannerProviderRef("fast"),
 			ModelProviderSet: true,
 			Model:            "fast-model",
@@ -35,7 +34,7 @@ func TestEncodeWorkerQCReviseTriagePlanShape(t *testing.T) {
 	})
 	rt := encoded.GetAttr("revise_triage")
 	require.False(t, rt.IsNull())
-	require.True(t, rt.GetAttr("enabled").True())
+	require.False(t, rt.Type().HasAttribute("enabled"))
 	require.True(t, rt.GetAttr("model_provider_set").True())
 	require.Equal(t, "model_provider.fast", rt.GetAttr("model_provider").GetAttr("address").AsString())
 	require.Equal(t, "fast-model", rt.GetAttr("model").AsString())

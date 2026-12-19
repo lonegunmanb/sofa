@@ -463,6 +463,15 @@ worker "implement" {
       require_clean_worktree = true
     }
 
+    # 可选：修订分诊（块存在即启用，省略即禁用；支持 dynamic "revise_triage"，for_each = [] 禁用、[1] 启用）
+    revise_triage {
+      model_provider    = model_provider.fast # 可选：覆盖 QC/worker 继承；显式 null 且未自带有效 provider 时报错
+      model             = "gpt-5-mini"
+      reasoning_effort  = "high"
+      timeout           = "60s"  # 默认 60s，允许 [5s, 5m]
+      max_output_tokens = 2048   # 默认 2048，允许 [256, 16384]
+    }
+
     criteria = { # 可选：省略或为 null 时仅执行 gatekeeper，不启动 LLM QC
       both_directions = "验证关闭通知不发送且开启通知仍正常发送。"
     }
@@ -491,6 +500,8 @@ worker "implement" {
 `qc` 块不允许声明 `sandbox`：QC 与 Gatekeeper **始终**在所属 worker 的 `sandbox` 中执行（`worker` 块内的 `qc {}`、`dynamic_worker` / `serialized_worker` 元素的对象式 `qc = { ... }` 皆同）。声明 `sandbox`（包括 `sandbox = null` 与 `sandbox = sandbox.<name>`）在 Plan/Apply 解码期报错 `unsupported argument "sandbox" in qc block`。`.sofaplan` 导出的 `qc` 对象同样不含 `sandbox` 键。
 
 `qc.max_qc_negotiation_rounds` 是后续 Worker ↔ QC 商议阶段的轮次上限，默认 `10`，允许 `0` 表示禁用协商并保持既有直接返工语义；负数、浮点数和字符串在 Plan/Apply 解码期报错。`.sofaplan` 始终导出有效值；读取缺少该字段的旧归档时回退为 `10`。该字段也可用于 `dynamic_worker` 元素的对象式 `qc = { ... }`。
+
+`qc.revise_triage` 采用块存在性语义，不提供 `enabled` 属性：块存在即启用，省略即禁用。声明 `revise_triage { enabled = true }` 或 `enabled = false` 会在 Plan/Apply 解码期以 `unsupported argument "enabled"` 报错；需要条件开关时使用 `dynamic "revise_triage" { for_each = ... content { ... } }`，0 元素（如 `for_each = []`）禁用，1 元素启用，展开超过 1 个块时报错 `qc supports at most one revise_triage block`。`for_each` 可以依赖 Apply 期才确定的上游值（如 `worker.<name>.work_branch` 条件表达式）：此类动态 `revise_triage` 会延迟到 Apply 求值，`revise_triage.key` / `revise_triage.value` 迭代器绑定也会保留到 Apply，与同一 `content` 中的其他延迟表达式一起求值；其他目标的动态块若 `for_each` 的**外层集合形状**在 Plan 期未知（未知集合/空值）则报错 `dynamic "<target>" block for_each must be known during planning`，不会触发 panic；若外层 map/list/tuple 形状与键已知、仅元素内某个未消费字段包含上游运行时未知值，则正常委托 `golden` 展开（已知字段照常求值）。若 `revise_triage` 的 `for_each` 是基数未知的 set（`Length()` 未知，未知成员可能与已有元素去重而改变基数），同样延迟到 Apply 解析，并在解析后的 set 上执行 0/1/大于 1 基数校验；若 set 的基数已知且集合本身未被 sensitivity mark 标记（例如仅含一个未知成员的单元素 set），则仍按 Golden 急切展开并在 Plan 期严格校验 `content` 字段；若 `for_each` 集合本身带有 sensitivity mark（例如来自含 `sensitive = true` 变量成员的 `toset(...)`，Golden 无法迭代带顶层 mark 的集合），则保留原始 `for_each` 表达式与敏感标记延迟到 Apply 求值，避免泄露敏感字面量，并在延迟回放时严格校验 `content` 字段。延迟到 Apply 的 `revise_triage` 求值同样严格校验 `timeout`/`model`/`reasoning_effort` 为字符串、`max_output_tokens` 为范围内的整数值，不会把数值型 `timeout` 静默回退为默认值或截断非整数 token 预算。`revise_triage` 配置在 `.sofaplan`、`dynamic_worker` / `serialized_worker` 应用期展开、延迟表达式求值与 `sofa diverge` 导出（`self.qc.revise_triage`）中无损往返，且 0 元素展开等价于省略块（导出为 null / `nil`）。
 
 QC 意见使用 `severity` 分级：`blocker` 仅用于真实工程缺陷（逻辑或契约错误、安全/隔离不变量违背、缺失测试、门禁失败、越界修改），`suggestion` 用于文档措辞和风格建议。只有未关闭的 `blocker` 阻止 `sofa_qc_submit_verdict` 选择 `pass` 或允许选择 `revise`；仍处于打开状态的 `suggestion` 不阻塞通过。省略 `severity` 的历史调用按 `blocker` 处理。
 

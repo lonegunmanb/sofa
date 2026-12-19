@@ -109,7 +109,7 @@ type ReviseTriageSettings struct {
 func EffectiveReviseTriageSettings(worker Config) (ReviseTriageSettings, error) {
 	base := EffectiveQCSettings(worker)
 	settings := ReviseTriageSettings{
-		Enabled:             true,
+		Enabled:             worker.QC != nil && worker.QC.ReviseTriage != nil,
 		ModelProvider:       base.ModelProvider,
 		ModelProviderScoped: base.ModelProviderScoped,
 		Model:               base.Model,
@@ -122,7 +122,6 @@ func EffectiveReviseTriageSettings(worker Config) (ReviseTriageSettings, error) 
 	}
 	rt := worker.QC.ReviseTriage
 	settings.Configured = true
-	settings.Enabled = rt.Enabled
 	if err := ValidateQCReviseTriageSpec(rt); err != nil {
 		return settings, err
 	}

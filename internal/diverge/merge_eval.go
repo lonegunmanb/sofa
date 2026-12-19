@@ -492,38 +492,66 @@ func mergeOriginalBlocks(original, override *parsedBody) ([]renderedBlock, map[s
 	overrideByType := map[string][]bodyBlock{}
 	if override != nil {
 		for _, block := range override.blocks {
-			overrideByType[block.typeName] = append(overrideByType[block.typeName], block)
+			key := blockTypeKey(block)
+			overrideByType[key] = append(overrideByType[key], block)
 		}
 	}
 	var blocks []renderedBlock
 	emitted := map[string]bool{}
 	for _, block := range original.blocks {
-		replacements := overrideByType[block.typeName]
+		key := blockTypeKey(block)
+		replacements := overrideByType[key]
 		if len(replacements) == 0 {
 			blocks = append(blocks, renderedBlock{text: block.text})
 			continue
 		}
-		if _, singleton := mergeSingletonBlocks[block.typeName]; singleton {
-			if emitted[block.typeName] {
+		if block.typeName != "dynamic" {
+			if _, singleton := mergeSingletonBlocks[block.typeName]; singleton {
+				if emitted[key] {
+					continue
+				}
+				if len(replacements) == 1 && replacements[0].typeName == block.typeName {
+					nested := combineBodies(block.body, replacements[0].body, OverrideModeMerge)
+					blocks = append(blocks, renderedBlock{text: renderBlockText(block.typeName, block.labels, nested)})
+					emitted[key] = true
+					continue
+				}
+				// A dynamic declaration targeting a singleton replaces it atomically.
 				continue
 			}
-			nested := combineBodies(block.body, replacements[0].body, OverrideModeMerge)
-			blocks = append(blocks, renderedBlock{text: renderBlockText(block.typeName, block.labels, nested)})
-			emitted[block.typeName] = true
-			continue
-		}
-		if _, labeled := mergeLabeledBlocks[block.typeName]; labeled {
-			replaced := matchingLabeledBlocks(replacements, block)
-			if len(replaced) > 0 {
-				blocks = append(blocks, renderedBlock{text: replaced[0].text})
-			} else {
-				blocks = append(blocks, renderedBlock{text: block.text})
+			if _, labeled := mergeLabeledBlocks[block.typeName]; labeled {
+				replaced := matchingLabeledBlocks(replacements, block)
+				switch {
+				case len(replaced) > 0:
+					blocks = append(blocks, renderedBlock{text: replaced[0].text})
+				case containsDynamicBlock(replacements):
+					continue
+				default:
+					blocks = append(blocks, renderedBlock{text: block.text})
+				}
+				emitted[labelKey(block)] = true
+				continue
 			}
-			emitted[labelKey(block)] = true
 		}
 		// Repeated block groups are replaced atomically by the override group.
 	}
 	return blocks, emitted
+}
+
+func blockTypeKey(block bodyBlock) string {
+	if block.typeName == "dynamic" && len(block.labels) > 0 {
+		return block.labels[0]
+	}
+	return block.typeName
+}
+
+func containsDynamicBlock(blocks []bodyBlock) bool {
+	for _, block := range blocks {
+		if block.typeName == "dynamic" {
+			return true
+		}
+	}
+	return false
 }
 
 func appendOverrideBlocks(merged *mergedBody, override *parsedBody, emitted map[string]bool) {
@@ -1265,7 +1293,6 @@ func reviseTriageSelfValue(rt *workerspec.QCReviseTriageSpec) cty.Value {
 		tokens = workerspec.DefaultReviseTriageMaxOutputTokens
 	}
 	return cty.ObjectVal(map[string]cty.Value{
-		"enabled":           cty.BoolVal(rt.Enabled),
 		"model_provider":    selfValueOrNull(rt.ModelProvider),
 		"model":             cty.StringVal(rt.Model),
 		"reasoning_effort":  cty.StringVal(rt.ReasoningEffort),

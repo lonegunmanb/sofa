@@ -1,0 +1,16 @@
+# Tasks: Issue #130
+- [x] 1. Write failing tests for `enabled` unknown-attribute rejection and dynamic 0/1/>1 elements.
+- [x] 2. Remove `enabled` from `internal/worker/spec/qc.go` and decode.
+- [x] 3. Update `session_settings.go`, `deferred.go`, `planner/export.go`, `applyeval/eval.go`, `diverge/{export_hcl,merge_eval}.go`, `nib_task_bridge.go`, `revise_triage_phase.go`, `plan_provider_rehydrate.go`.
+- [x] 4. Update existing tests and add adversarial dynamic/unknown-attr tests across packages.
+- [x] 5. Update docs/hcl-contract.md and docs/stage13/221 doc.
+- [x] 6. Run targeted `go test -race` and `golangci-lint`.
+- [x] 7. Write `/.sofa/artifacts/summary.md`.
+- [x] 8. QC-001: guard unknown dynamic `for_each` before Golden expansion (no panic), carry deferred declaration, and cover runtime upstream-dependent cardinality through Plan and Apply.
+- [x] 9. QC-002: preserve dynamic iterator binding in deferred triage expressions and cover iterator + upstream mixed leaf at Apply.
+- [x] 10. QC-003: tolerate deferred unknown triage fields in planned snapshot and validate concrete provider after deferred replay.
+- [x] 11. QC-004: group diverge default-merge dynamic blocks by target type, preserve unrelated dynamic gatekeeper, and unify literal/dynamic triage toggles.
+- [x] 12. QC-005: relax dynamic preflight from recursive `IsWhollyKnown()` to outer collection safety checks, preserving Golden expansion for known collections with unknown unrelated child fields, and add compatibility tests.
+- [x] 13. QC-006: defer `revise_triage` dynamic sets with unknown members instead of trusting `LengthInt`, enforce cardinality on resolved sets at Apply, and cover same-branch singleton/dedup and distinct-branch cardinality error through Plan and Apply.
+- [x] 14. QC-007: defer dynamic `revise_triage` sets only when set `Length()` (cardinality) is unknown so known-cardinality singletons expand eagerly and keep Plan field validation; strict-parse deferred triage `timeout`/`model`/`reasoning_effort` strings and finite whole-integer `max_output_tokens` bounds at Apply, and cover both invalid fields plus out-of-range tokens through Plan and Apply. QC-008: refresh Production Wiring line references in `summary.md`.
+- [x] 15. QC-009: defer sensitivity-marked dynamic `revise_triage` collections that Golden cannot iterate, preserving original `for_each` expression tokens/marks without stripping sensitivity, while keeping eager Plan validation for unmarked iterable singletons and strict deferred replay validation; add Plan + serialized-plan Apply coverage for sensitive object member + upstream value and constant content.

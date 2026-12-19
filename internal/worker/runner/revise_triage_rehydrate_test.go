@@ -25,7 +25,6 @@ func TestQCReviseTriageActiveProviderRefsAndSecrets(t *testing.T) {
 		ModelProvider: runnerProviderRef("openai"),
 		QC: &workerspec.QCConfig{
 			ReviseTriage: &workerspec.QCReviseTriageSpec{
-				Enabled:          true,
 				ModelProvider:    runnerProviderRef("fast"),
 				ModelProviderSet: true,
 			},
@@ -52,7 +51,7 @@ func TestQCReviseTriageActiveProviderRefsAndSecrets(t *testing.T) {
 	require.Contains(t, secrets, fastRef)
 	require.Contains(t, secrets, "OPENAI_API_KEY")
 
-	worker.QC.ReviseTriage.Enabled = false
+	worker.QC.ReviseTriage = nil
 	disabledSecrets := collectActiveProviderSecretRefs(worker, providers)
 	require.NotContains(t, disabledSecrets, fastRef)
 	require.Contains(t, disabledSecrets, "OPENAI_API_KEY")

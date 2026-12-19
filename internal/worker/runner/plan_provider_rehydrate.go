@@ -204,7 +204,7 @@ func activeProviderRefs(worker workerspec.Config) []cty.Value {
 	if worker.QC.ModelProviderSet {
 		refs = append(refs, worker.QC.ModelProvider)
 	}
-	if rt := worker.QC.ReviseTriage; rt != nil && rt.Enabled && workerspec.BlockAddress(rt.ModelProvider) != "" {
+	if rt := worker.QC.ReviseTriage; rt != nil && workerspec.BlockAddress(rt.ModelProvider) != "" {
 		refs = append(refs, rt.ModelProvider)
 	}
 	if worker.QC.ArbitratorConfig == nil || worker.QC.ArbitratorConfig.DuoReview == nil {
