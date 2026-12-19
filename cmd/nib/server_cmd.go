@@ -219,6 +219,15 @@ func newServerBundle(cfg serverConfig, base serverBase, provider server.DaprClie
 	if err != nil {
 		return nil, nil, fmt.Errorf("initialize artifact pin store: %w", err)
 	}
+	var decisionStore server.DecisionStore
+	if strings.TrimSpace(base.stateDir) != "" {
+		decisionStore, err = server.NewFileDecisionStoreWithClock(filepath.Join(base.stateDir, "nib-decisions.json"), base.clock)
+		if err != nil {
+			return nil, nil, fmt.Errorf("initialize decision store: %w", err)
+		}
+	} else {
+		decisionStore = server.NewMemoryDecisionStore(base.clock)
+	}
 	dispatcher := &server.Dispatcher{Interval: cfg.dispatcherInterval, Clock: base.clock}
 	srv, err := server.New(server.Config{
 		PublicAddr:     cfg.listen,
@@ -233,6 +242,7 @@ func newServerBundle(cfg serverConfig, base serverBase, provider server.DaprClie
 		BlobStore:      base.blobStore,
 		BlobSigningKey: base.blobSigningKey,
 		BlobPresignTTL: cfg.blobPresignTTL,
+		Decisions:      decisionStore,
 		Clock:          base.clock,
 		ActorHost: &server.ActorHostConfig{
 			ClientProvider: provider,

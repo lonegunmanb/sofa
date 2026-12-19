@@ -1806,16 +1806,24 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 // materializeTaskBundle resolves the plan archive input into a verified extracted bundle directory.
 // When no plan input is present, the payload's pre-resolved bundle directory is preserved.
 func materializeTaskBundle(ctx context.Context, task nibworker.AssignedTask, payload SofaWorkerTaskPayload, store blob.Store) (string, *plan.Plan, func(), error) {
-	if err := validateTaskBundlePath(payload.BundleDir); err != nil {
+	return materializePlanBundle(ctx, task.Spec.Inputs, payload.BundleDir, store)
+}
+
+func materializePlanBundle(ctx context.Context, inputs []model.ArtifactRef, bundleDir string, store blob.Store) (string, *plan.Plan, func(), error) {
+	if err := validateTaskBundlePath(bundleDir); err != nil {
 		return "", nil, nil, err
 	}
-	ref, ok := taskPlanArtifact(task.Spec.Inputs)
+	ref, ok := taskPlanArtifact(inputs)
 	if !ok {
-		return payload.BundleDir, nil, nil, nil
+		return bundleDir, nil, nil, nil
 	}
 	digest := strings.TrimSpace(ref.Digest)
 	if digest == "" {
 		return "", nil, nil, errors.New("sofa executor: plan artifact requires a digest")
+	}
+	inputStore := planInputStore(store)
+	if inputStore == nil {
+		return "", nil, nil, errors.New("sofa executor: runtime artifact store or injected blob store is required for plan input")
 	}
 	root, err := os.MkdirTemp("", "sofa-bundle-*")
 	if err != nil {
@@ -1823,7 +1831,7 @@ func materializeTaskBundle(ctx context.Context, task nibworker.AssignedTask, pay
 	}
 	cleanup := func() { _ = os.RemoveAll(root) }
 	archivePath := filepath.Join(root, "plan.sofaplan")
-	if err := fetchVerifiedPlanArchive(ctx, planInputStore(store), ref.BlobKey, digest, archivePath); err != nil {
+	if err := fetchVerifiedPlanArchive(ctx, inputStore, ref.BlobKey, digest, archivePath); err != nil {
 		cleanup()
 		return "", nil, nil, err
 	}

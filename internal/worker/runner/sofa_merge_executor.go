@@ -11,6 +11,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/git"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/model"
 	sandboxruntime "github.com/lonegunmanb/sofa/nib/sandbox/runtime"
 	nibworker "github.com/lonegunmanb/sofa/nib/worker/executor"
@@ -135,6 +136,7 @@ func DecodeSofaMergeTaskPayload(raw []byte) (SofaMergeTaskPayload, error) {
 type SofaMergeTaskExecutor struct {
 	GitAdapter    git.Adapter
 	SandboxEngine sandboxruntime.Engine
+	BlobStore     blob.Store
 	Ledger        *git.Ledger
 	LookupEnv     func(string) (string, bool)
 }
@@ -153,6 +155,13 @@ func (e *SofaMergeTaskExecutor) Execute(ctx context.Context, task nibworker.Assi
 	}
 	if rt == nil {
 		return failedExecutorOutcome("sofa merge runtime", errors.New("runtime is required"))
+	}
+	bundleDir, cleanupBundle, err := e.materializeBundle(ctx, task, payload, rt)
+	if err != nil {
+		return failedExecutorOutcome("sofa merge bundle", err)
+	}
+	if cleanupBundle != nil {
+		defer cleanupBundle()
 	}
 	scope := newAttemptScope(task.Generation, task.Attempt).withOwnership(payload.RunID, payload.MergeNodeAddr)
 	var secretAccess nibworker.SecretAccess
@@ -179,13 +188,31 @@ func (e *SofaMergeTaskExecutor) Execute(ctx context.Context, task nibworker.Assi
 		Ledger:             ledger,
 		AttemptScope:       &scope,
 		SandboxEngine:      e.mergeSandboxEngine(gitAdapter),
-		BundleDir:          payload.BundleDir,
+		BundleDir:          bundleDir,
 		ImportsDir:         payload.ImportsDir,
 		HostOS:             payload.HostOS,
 		TempRoot:           payload.TempRoot,
 		AllocatedDevices:   payload.AllocatedDevices,
+		LookupEnv:          lookup.runtimeLookup,
 	})
 	return settleMergeRun(ctx, rt, payload, scope, result, runErr, secretAccess)
+}
+
+func (e *SofaMergeTaskExecutor) materializeBundle(
+	ctx context.Context,
+	task nibworker.AssignedTask,
+	payload SofaMergeTaskPayload,
+	rt nibworker.Runtime,
+) (string, func(), error) {
+	store := e.BlobStore
+	if store == nil && rt != nil && rt.Artifacts() != nil {
+		store = runtimeBlobStore{artifacts: rt.Artifacts()}
+	}
+	bundleDir, _, cleanup, err := materializePlanBundle(ctx, task.Spec.Inputs, payload.BundleDir, store)
+	if err != nil {
+		return "", nil, err
+	}
+	return bundleDir, cleanup, nil
 }
 
 func (e *SofaMergeTaskExecutor) mergeLedger(payload SofaMergeTaskPayload) *git.Ledger {
