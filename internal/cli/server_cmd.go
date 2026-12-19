@@ -1235,7 +1235,10 @@ func mountNibWorkerHandlers(srv *server.Server, w *nibworker.TaskWorker, oneShot
 		return errors.New("internal server handler is not a chi mux")
 	}
 	handler := w.Mux()
-	for _, route := range []string{"/ping", "/start_task", "/abort_task", "/pause_task"} {
+	for _, route := range []string{
+		"/ping", "/start_task", "/abort_task", "/pause_task",
+		"/sidecar_ask", "/sidecar_get", "/sidecar_reset",
+	} {
 		mux.Handle(route, handler)
 	}
 	for _, routes := range oneShot {

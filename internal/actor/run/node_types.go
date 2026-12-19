@@ -659,6 +659,7 @@ type GetNodeStateResp struct {
 	InterjectionLog            []InterjectionRecord          `json:"interjection_log,omitempty"`
 	DecisionCards              []DecisionCard                `json:"decision_cards,omitempty"`
 	Outcome                    *runner.NodeOutcome           `json:"outcome,omitempty"`
+	Dispatch                   *DispatchSpec                 `json:"dispatch,omitempty"`
 	AfterSteps                 []NodeAfterStepRecord         `json:"after_steps,omitempty"`
 	Conversation               []session.ConversationEntry   `json:"conversation,omitempty"`
 	PendingUnrepliedHumanCount int                           `json:"pending_unreplied_human_count"`
