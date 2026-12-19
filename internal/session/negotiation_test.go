@@ -213,10 +213,11 @@ func newNegotiationLedger(t *testing.T, count int) *session.QCLedger {
 	inputs := make([]session.QCIssueInput, 0, count)
 	for i := 0; i < count; i++ {
 		inputs = append(inputs, session.QCIssueInput{
-			Criterion: "quality",
-			Code:      "defect",
-			Message:   "defect",
-			Severity:  session.QCSeverityBlocker,
+			Criterion:        "quality",
+			Code:             "defect",
+			Message:          "defect",
+			Severity:         session.QCSeverityBlocker,
+			RealisticTrigger: "A production caller reaches the defective path.",
 		})
 	}
 	_, err = ledger.OpenIssues(inputs)

@@ -20,10 +20,11 @@ func TestClearQCLedgerArbitrationStatePreservesHistoryAndNextSeq(t *testing.T) {
 	require.NoError(t, err)
 	ledger.SetCurrentRound(2)
 	opened, err := ledger.OpenIssues([]session.QCIssueInput{{
-		Criterion: "quality",
-		Code:      "missing_guard",
-		Message:   "The empty-input path is unguarded.",
-		Severity:  session.QCSeverityBlocker,
+		Criterion:        "quality",
+		Code:             "missing_guard",
+		Message:          "The empty-input path is unguarded.",
+		Severity:         session.QCSeverityBlocker,
+		RealisticTrigger: "A production request with an empty payload reaches the unguarded path.",
 	}})
 	require.NoError(t, err)
 	require.Len(t, opened, 1)

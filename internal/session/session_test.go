@@ -756,8 +756,8 @@ func TestQCLedger_CrossRoundAntiAmnesiaAndSnapshotRestore(t *testing.T) {
 
 		openOut, err := callHostTool(ctx, s.cfg, "q2", "sofa_qc_open_issues", map[string]any{
 			"issues": []map[string]any{
-				{"criterion": "tests", "code": "missing_test", "message": "Add unit test for edge case"},
-				{"criterion": "security", "code": "secret_leak", "message": "Remove API key literal"},
+				{"criterion": "tests", "code": "missing_test", "message": "Add unit test for edge case", "realistic_trigger": "A production caller hits the edge case without regression coverage."},
+				{"criterion": "security", "code": "secret_leak", "message": "Remove API key literal", "realistic_trigger": "A production caller reads the literal secret from the configured path."},
 			},
 		})
 		require.NoError(t, err)
@@ -856,9 +856,10 @@ func TestQCLedger_CrossRoundAntiAmnesiaAndSnapshotRestore(t *testing.T) {
 
 	// Opening another issue on restored ledger continues monotonic ID sequence at QC-003
 	nextOpened, err := restoredLedger.OpenIssues([]session.QCIssueInput{{
-		Criterion: "tests",
-		Code:      "follow_up",
-		Message:   "extra check",
+		Criterion:        "tests",
+		Code:             "follow_up",
+		Message:          "extra check",
+		RealisticTrigger: "A production caller hits the follow-up branch.",
 	}})
 	require.NoError(t, err)
 	require.Len(t, nextOpened, 1)
@@ -1105,7 +1106,7 @@ func TestAdditionalEdgeCases_RequestDecision_RunawayCheckpoint_And_QCErrors(t *t
 	t.Run("QCLedger rejects duplicate, unknown, already-resolved IDs and blank evidence", func(t *testing.T) {
 		ledger, err := session.NewQCLedger(map[string]string{"tests": "unit tests"})
 		require.NoError(t, err)
-		opened, err := ledger.OpenIssues([]session.QCIssueInput{{Criterion: "tests", Code: "c1", Message: "m1"}})
+		opened, err := ledger.OpenIssues([]session.QCIssueInput{{Criterion: "tests", Code: "c1", Message: "m1", RealisticTrigger: "A production caller hits the unguarded path."}})
 		require.NoError(t, err)
 		require.Equal(t, "QC-001", opened[0].ID)
 

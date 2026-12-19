@@ -322,8 +322,8 @@ func TestQCLedgerSupersedeAllOpenIssues(t *testing.T) {
 	ledger.SetCurrentRound(2)
 
 	opened, err := ledger.OpenIssues([]session.QCIssueInput{
-		{Criterion: "spec", Code: "MISSING", Message: "the spec item is missing", RepairHint: "add it"},
-		{Criterion: "spec", Code: "WRONG", Message: "the spec item is wrong", RepairHint: "fix it"},
+		{Criterion: "spec", Code: "MISSING", Message: "the spec item is missing", RepairHint: "add it", RealisticTrigger: "A production caller invokes the missing spec branch."},
+		{Criterion: "spec", Code: "WRONG", Message: "the spec item is wrong", RepairHint: "fix it", RealisticTrigger: "A production caller hits the wrong spec behavior."},
 	})
 	require.NoError(t, err)
 	require.Len(t, opened, 2)
@@ -382,13 +382,14 @@ func TestFormatArbitratorExpertPrompt(t *testing.T) {
 		GatekeeperSummary: "go test ./... passed",
 		QCIssues: []session.QCIssue{
 			{
-				ID:         "QC-001",
-				Criterion:  "spec",
-				Code:       "MISSING",
-				Message:    "the loader rejects nested widgets",
-				Path:       "internal/widget/loader.go",
-				Evidence:   "line 42",
-				RepairHint: "use a recursive walk",
+				ID:               "QC-001",
+				Criterion:        "spec",
+				Code:             "MISSING",
+				Message:          "the loader rejects nested widgets",
+				Path:             "internal/widget/loader.go",
+				Evidence:         "line 42",
+				RealisticTrigger: "A production config with nested widgets is rejected by LoadWidget.",
+				RepairHint:       "use a recursive walk",
 			},
 		},
 	})
@@ -399,9 +400,30 @@ func TestFormatArbitratorExpertPrompt(t *testing.T) {
 	assert.Contains(t, prompt, "go test ./... passed")
 	assert.Contains(t, prompt, "QC-001")
 	assert.Contains(t, prompt, "the loader rejects nested widgets")
+	assert.Contains(t, prompt, "- Realistic trigger: A production config with nested widgets is rejected by LoadWidget.")
+	assert.Contains(t, prompt, "Scrutinize QC's constructed counterexample or reproduction for realism")
 	assert.Contains(t, prompt, session.ArbitratorOpinionToolName)
 	assert.Contains(t, prompt, "read-only")
 	assert.NotContains(t, prompt, "expert2", "an expert must never see the sibling expert's identity or opinion")
+}
+
+func TestFormatArbitratorExpertPromptOmitsEmptyRealisticTrigger(t *testing.T) {
+	prompt := session.FormatArbitratorExpertPrompt(session.ArbitratorExpertPromptInput{
+		ExpertRole: "expert2",
+		Round:      1,
+		Criteria:   map[string]string{"spec": "Loader matches the specification."},
+		QCIssues: []session.QCIssue{
+			{
+				ID:        "QC-001",
+				Criterion: "spec",
+				Code:      "NIT",
+				Message:   "style note",
+				Severity:  session.QCSeverityNit,
+			},
+		},
+	})
+	assert.NotContains(t, prompt, "- Realistic trigger:")
+	assert.Contains(t, prompt, "style note")
 }
 
 func TestFormatArbitrationReworkPromptStripsRepairHint(t *testing.T) {
