@@ -138,15 +138,11 @@ func TestIssue108_ChainedWorkerFetchesPromotedUpstreamWorkRefWithoutSuffix(t *te
 				runGitCLI(t, "", "--git-dir="+bareDir, "show", scopedCandidate+":allowed/worker_b.txt"),
 				"worker b "+segment,
 			)
-			refs := runGitCLI(t, "", "--git-dir="+bareDir, "for-each-ref", "--format=%(refname)",
-				"refs/heads/sofa/candidate/run-1/worker_b_820e6e97",
-				"refs/heads/sofa/ckpt/run-1/worker_b_820e6e97",
-			)
-			for _, line := range strings.Split(strings.TrimSpace(refs), "\n") {
-				if line == "" {
-					continue
-				}
-				assert.Contains(t, line, "/"+segment+"/", "all own output refs must carry the active attempt segment: %s", line)
+			if tc.generation == 2 {
+				g1Candidate := runner.AttemptScopedBranch(candidate, 1, 1)
+				g1Ckpt := runner.AttemptScopedBranch(ckpt, 1, 1)
+				assert.NotEmpty(t, issue108BareRefSHA(t, bareDir, g1Candidate), "earlier attempt candidate ref must remain under g1-a1")
+				assert.NotEmpty(t, issue108BareRefSHA(t, bareDir, g1Ckpt), "earlier attempt checkpoint ref must remain under g1-a1")
 			}
 		})
 	}

@@ -232,9 +232,10 @@ func TestIssue108_WorkerHistoricalCheckpointInputVerbatimAndMigrated(t *testing.
 	sofaExecSeedBranch(rec.fakeGitAdapter, workRef, shaBase)
 	sofaExecSeedBranch(rec.fakeGitAdapter, histCkpt, shaCkpt1)
 
-	var previousEpochDir string
+	var previousEpochWorkspaceGitPresent bool
 	launcher := sofaExecSingleWorkLauncher("work-hist-ckpt", func(launchReq runner.SessionLaunchRequest, _ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
-		previousEpochDir = launchReq.MountLayout.PreviousEpochDir
+		_, statErr := os.Stat(filepath.Join(filepath.Dir(launchReq.MountLayout.HostWorkspaceDir), "prev-epoch-ref", "workspace", ".git"))
+		previousEpochWorkspaceGitPresent = statErr == nil
 		invokeToolMustOK(t, cfg, session.ToolSofaCompleteWork, map[string]any{"summary": "done"})
 		return harnessruntime.TurnSummary{FinalContent: "done"}, nil
 	})
@@ -281,10 +282,7 @@ func TestIssue108_WorkerHistoricalCheckpointInputVerbatimAndMigrated(t *testing.
 	require.NotEmpty(t, migrationSources, "BuildMigrationStart must be invoked with the previous epoch reference")
 	assert.Equal(t, histCkpt, migrationSources[0], "BuildMigrationStart must receive the historical checkpoint source verbatim")
 
-	require.NotEmpty(t, previousEpochDir, "preceding epoch mount must be provided to the session")
-	assert.Equal(t, "prev-epoch-ref", filepath.Base(previousEpochDir))
-	_, statErr := os.Stat(filepath.Join(previousEpochDir, "workspace", ".git"))
-	require.NoError(t, statErr, "previous epoch mount must contain the restored workspace")
+	assert.True(t, previousEpochWorkspaceGitPresent, "previous epoch mount must contain the restored workspace during the session")
 }
 
 func TestIssue108_MergeOwnNamespaceHistoricalBaseAndForeignCandidateVerbatim(t *testing.T) {
