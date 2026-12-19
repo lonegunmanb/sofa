@@ -517,6 +517,8 @@ func (s *Server) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) error {
 		return nil
 	}
 
+	turnCtx, cancelTurn := sess.operationContext(stream.Context())
+	defer cancelTurn()
 	router := newTurnRouter()
 	turnGen := sess.beginTurn(stream, router, start.GetTurnId())
 	defer sess.endTurnFor(turnGen)
@@ -532,8 +534,8 @@ func (s *Server) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) error {
 		}
 	}()
 
-	result := sess.runTurn(stream.Context(), start)
-	sess.closeOutstandingToolCalls(stream.Context())
+	result := sess.runTurn(turnCtx, start)
+	sess.closeOutstandingToolCalls(turnCtx)
 	_ = sess.send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_TurnResult{TurnResult: result}})
 	return nil
 }
@@ -580,7 +582,7 @@ func (s *Server) ReadMCPResource(_ context.Context, req *harnessv1.ReadMCPResour
 }
 
 // CloseSession terminates the codex process and removes scratch state.
-func (s *Server) CloseSession(_ context.Context, req *harnessv1.CloseSessionRequest) (*harnessv1.CloseSessionResponse, error) {
+func (s *Server) CloseSession(ctx context.Context, req *harnessv1.CloseSessionRequest) (*harnessv1.CloseSessionResponse, error) {
 	s.mu.Lock()
 	sess := s.sessions[req.GetSessionId()]
 	delete(s.sessions, req.GetSessionId())
@@ -588,8 +590,14 @@ func (s *Server) CloseSession(_ context.Context, req *harnessv1.CloseSessionRequ
 	if sess == nil {
 		return &harnessv1.CloseSessionResponse{}, nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	sess.markClosed()
-	_ = sess.acquireTurn(context.Background())
+	if err := sess.acquireTurn(ctx); err != nil {
+		forceCloseClient(sess.currentClient())
+		_ = sess.acquireTurn(context.Background())
+	}
 	sess.shutdown()
 	sess.releaseTurn()
 	return &harnessv1.CloseSessionResponse{}, nil
@@ -921,6 +929,19 @@ func (s *session) setClient(client appServerClient) {
 	s.stateMu.Unlock()
 }
 
+// forceCloseClient promptly terminates a child process and waits for it to be
+// reaped instead of waiting on protocol shutdown or turn barriers.
+func forceCloseClient(client appServerClient) {
+	if client == nil {
+		return
+	}
+	if killer, ok := client.(interface{ Kill() error }); ok {
+		_ = killer.Kill()
+		return
+	}
+	_ = client.Close()
+}
+
 func (s *session) admissionError() *harnessv1.ErrorDetail {
 	if s.closed.Load() {
 		return errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 503, "session is closed")
@@ -978,7 +999,7 @@ func (s *session) restartClient(ctx context.Context) error {
 		return errSessionClosed
 	}
 	if old := s.currentClient(); old != nil {
-		_ = old.Close()
+		forceCloseClient(old)
 		s.setClient(nil)
 	}
 	opCtx, cancel := s.operationContext(ctx)
@@ -1000,7 +1021,7 @@ func (s *session) restartClient(ctx context.Context) error {
 	published := false
 	defer func() {
 		if !published {
-			_ = client.Close()
+			forceCloseClient(client)
 		}
 	}()
 	if err := s.attachReplacement(opCtx, client, launch); err != nil {
@@ -1135,9 +1156,10 @@ func (s *session) onNotification(method string, params json.RawMessage) {
 			return
 		}
 		s.mu().Lock()
+		activeTurnID := s.codexTurnID
 		turnErrs := s.turnErrs
 		s.mu().Unlock()
-		if turnErrs == nil {
+		if turnErrs == nil || !turnCompletionMatches(activeTurnID, payload.TurnID) {
 			return
 		}
 		select {
@@ -1237,7 +1259,9 @@ func (s *session) runTurn(ctx context.Context, start *harnessv1.StartTurnRequest
 	s.abortPending = false
 	s.mu().Unlock()
 	if abortPending && codexTurnID != "" {
-		_ = s.interruptTurn(ctx, client, codexTurnID)
+		if err := s.interruptTurn(ctx, client, codexTurnID); err != nil {
+			s.markWedgedIfActive(client, start.GetTurnId(), codexTurnID)
+		}
 	}
 
 	noteSync := make(chan chan struct{})
@@ -1281,7 +1305,9 @@ func (s *session) awaitTurn(ctx context.Context, hostTurnID, codexTurnID string,
 		select {
 		case <-ctx.Done():
 			result.FinalContent = s.collected()
-			s.settleInterruptedTurn(client, codexTurnID, notes, turnDone, turnErrs)
+			if !s.closed.Load() {
+				s.settleInterruptedTurn(client, hostTurnID, codexTurnID, notes, turnDone, turnErrs)
+			}
 			result.Error = contextErrorDetail(ctx.Err())
 			return result
 		case note := <-notes:
@@ -1298,6 +1324,9 @@ func (s *session) awaitTurn(ctx context.Context, hostTurnID, codexTurnID string,
 			s.drainNotesFor(notes, codexTurnID)
 			return s.finishTurn(hostTurnID, completed)
 		case failure := <-turnErrs:
+			if !turnCompletionMatches(codexTurnID, failure.TurnID) {
+				continue
+			}
 			if !failure.WillRetry && failure.Error != nil {
 				_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
 					e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING
@@ -1330,21 +1359,23 @@ func turnCompletionMatches(activeTurnID, completedTurnID string) bool {
 // briefly for its matching turn/completed. An unacknowledged turn is marked
 // wedged so ResumeSession replaces the child instead of sending an unscoped
 // interrupt.
-func (s *session) settleInterruptedTurn(client appServerClient, activeTurnID string, notes chan sequencedNote, turnDone chan appserver.TurnCompleted, turnErrs chan appserver.ErrorNotification) {
+func (s *session) settleInterruptedTurn(client appServerClient, hostTurnID, activeTurnID string, notes chan sequencedNote, turnDone chan appserver.TurnCompleted, turnErrs chan appserver.ErrorNotification) {
 	if client == nil || strings.TrimSpace(activeTurnID) == "" {
-		s.wedged.Store(true)
+		s.markWedgedIfActive(client, hostTurnID, activeTurnID)
 		return
 	}
-	settleCtx, cancel := context.WithTimeout(context.Background(), turnInterruptSettleTimeout)
+	settleCtx, cancel := s.operationContext(context.Background())
 	defer cancel()
+	settleCtx, timeoutCancel := context.WithTimeout(settleCtx, turnInterruptSettleTimeout)
+	defer timeoutCancel()
 	if err := s.interruptTurn(settleCtx, client, activeTurnID); err != nil {
-		s.wedged.Store(true)
+		s.markWedgedIfActive(client, hostTurnID, activeTurnID)
 		return
 	}
 	for {
 		select {
 		case <-settleCtx.Done():
-			s.wedged.Store(true)
+			s.markWedgedIfActive(client, hostTurnID, activeTurnID)
 			return
 		case completed := <-turnDone:
 			if turnCompletionMatches(activeTurnID, completed.Turn.ID) {
@@ -1354,6 +1385,29 @@ func (s *session) settleInterruptedTurn(client appServerClient, activeTurnID str
 		case <-turnErrs:
 		}
 	}
+}
+
+// markWedgedIfActive marks the session wedged only when the captured client and
+// owning host turn are still the active turn. Late failures for retired turns
+// must not poison a healthy successor.
+func (s *session) markWedgedIfActive(client appServerClient, hostTurnID, codexTurnID string) {
+	if s.closed.Load() {
+		return
+	}
+	hostTurnID = strings.TrimSpace(hostTurnID)
+	codexTurnID = strings.TrimSpace(codexTurnID)
+	s.mu().Lock()
+	defer s.mu().Unlock()
+	if s.closed.Load() || client == nil || s.client != client {
+		return
+	}
+	if hostTurnID == "" || s.turnID != hostTurnID {
+		return
+	}
+	if codexTurnID != "" && s.codexTurnID != "" && s.codexTurnID != codexTurnID {
+		return
+	}
+	s.wedged.Store(true)
 }
 
 // drainNotes flushes notifications that arrived before turn/completed.
@@ -1889,7 +1943,14 @@ func (s *session) sandboxPolicyValue() *appserver.SandboxPolicy {
 // Codex turn id. A delayed abort for an older turn is a no-op and never targets
 // a successor.
 func (s *session) abortTurn(ctx context.Context, requestedTurnID string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.mu().Lock()
+	if err := ctx.Err(); err != nil {
+		s.mu().Unlock()
+		return err
+	}
 	activeHostID := s.turnID
 	activeCodexID := strings.TrimSpace(s.codexTurnID)
 	client := s.client
@@ -1903,7 +1964,11 @@ func (s *session) abortTurn(ctx context.Context, requestedTurnID string) error {
 		return nil
 	}
 	s.mu().Unlock()
-	return s.interruptTurn(ctx, client, activeCodexID)
+	err := s.interruptTurn(ctx, client, activeCodexID)
+	if err != nil {
+		s.markWedgedIfActive(client, activeHostID, activeCodexID)
+	}
+	return err
 }
 
 func (s *session) interruptTurn(ctx context.Context, client appServerClient, codexTurnID string) error {
@@ -1919,14 +1984,10 @@ func (s *session) interruptTurn(ctx context.Context, client appServerClient, cod
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	err := client.Call(sendCtx, "turn/interrupt", appserver.TurnInterruptParams{
+	return client.Call(sendCtx, "turn/interrupt", appserver.TurnInterruptParams{
 		ThreadID: s.id,
 		TurnID:   codexTurnID,
 	}, nil)
-	if err != nil {
-		s.wedged.Store(true)
-	}
-	return err
 }
 
 // hostToolList renders the host tools for codex's MCP tool discovery.
@@ -2708,7 +2769,7 @@ func (s *session) currentRouter() *turnRouter {
 func (s *session) cleanup() {
 	s.markClosed()
 	if client := s.currentClient(); client != nil {
-		_ = client.Close()
+		forceCloseClient(client)
 		s.setClient(nil)
 	}
 	if s.broker != nil {

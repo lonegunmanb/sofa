@@ -355,6 +355,27 @@ func (c *Client) Notify(method string, params any) error {
 	return c.writeJSON(frame)
 }
 
+// Kill terminates the app server process immediately and waits for it to be
+// reaped so callers such as CloseSession never leak a live child process.
+func (c *Client) Kill() error {
+	if c == nil {
+		return nil
+	}
+	_ = c.stdin.Close()
+	if c.cmd != nil && c.cmd.Process != nil {
+		_ = c.cmd.Process.Kill()
+	}
+	select {
+	case <-c.processDone:
+	case <-time.After(2 * time.Second):
+	}
+	select {
+	case <-c.done:
+	case <-time.After(2 * time.Second):
+	}
+	return nil
+}
+
 // Close terminates the app server process, waiting up to two seconds.
 func (c *Client) Close() error {
 	if c == nil {
