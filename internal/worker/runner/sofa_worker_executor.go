@@ -2586,7 +2586,7 @@ func qcVerdictHarnessEventPayload(event harnessruntime.Event, strictScrub func(s
 		ToolName:     strictScrub(event.ToolName),
 		SubagentName: strictScrub(event.SubagentName),
 		Error:        strictScrub(event.ErrorMessage),
-		SessionRole:  strictScrub(event.SessionRole),
+		SessionRole:  event.SessionRole,
 		Round:        event.Round,
 		SessionID:    strictScrub(event.SessionID),
 		Model:        strictScrub(event.Model),
@@ -2596,14 +2596,10 @@ func qcVerdictHarnessEventPayload(event harnessruntime.Event, strictScrub func(s
 	if !ok {
 		return payload
 	}
-	summary.Decision = strictScrub(summary.Decision)
+	// Preserve the schema keys, enum decision and issue severity; redact only free text.
 	summary.Summary = strictScrub(summary.Summary)
 	for index := range summary.Issues {
 		issue := &summary.Issues[index]
-		issue.ID = strictScrub(issue.ID)
-		issue.Criterion = strictScrub(issue.Criterion)
-		issue.Code = strictScrub(issue.Code)
-		issue.Severity = strictScrub(issue.Severity)
 		issue.Message = strictScrub(issue.Message)
 		issue.Path = strictScrub(issue.Path)
 	}

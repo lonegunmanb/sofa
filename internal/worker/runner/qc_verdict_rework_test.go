@@ -133,3 +133,61 @@ func TestForwardHarnessEventsQCVerdictRedactsStructuredPayload(t *testing.T) {
 	assert.False(t, hasText, "top-level text field must be omitted")
 	assert.Contains(t, round1Raw, "result")
 }
+
+func TestQCVerdictRework_AuthorizedShortSecretsKeepDecisionAndResultKey(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	at := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		secret string
+	}{
+		{name: "decision prefix secret", secret: "pas"},
+		{name: "result key prefix secret", secret: "res"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolved, err := secrets.NewHostResolver(secrets.HostResolverOptions{
+				LookupEnv: func(key string) (string, bool) {
+					if key == "SOFA_QC_FIXTURE" {
+						return tc.secret, true
+					}
+					return "", false
+				},
+			}).Resolve(ctx, model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "task-qc"}, []model.SecretRef{{
+				Name: "fixture", Scope: model.SecretScopeRedactOnly, Source: "SOFA_QC_FIXTURE",
+			}})
+			require.NoError(t, err)
+			defer resolved.Clear()
+
+			events := &outcomeEventCapture{}
+			emit, flush := forwardHarnessEvents(ctx, events, resolved)
+			summary := BuildQCRoundVerdictSummary(1, session.QCVerdict{
+				Decision: "pass",
+				Summary:  "clean " + tc.secret,
+			}, []session.QCIssue{})
+			summary.Timestamp = at
+			raw, err := json.Marshal(summary)
+			require.NoError(t, err)
+			emit(harnessruntime.Event{
+				TimestampUnixNano: at.UnixNano(), Kind: EventKindQCVerdictSummary, SessionRole: "qc", Round: 1, Text: string(raw),
+			})
+			flush()
+
+			require.Len(t, events.events, 1, "each QC round must emit exactly one verdict event")
+			var envelope map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(events.events[0].Payload, &envelope))
+			_, hasResult := envelope["result"]
+			assert.True(t, hasResult, "result schema key must be present: %s", string(events.events[0].Payload))
+			_, hasText := envelope["text"]
+			assert.False(t, hasText, "verdict must not use streaming text")
+			var payload harnessEventPayload
+			require.NoError(t, json.Unmarshal(events.events[0].Payload, &payload))
+			parsed, ok := ParseQCRoundVerdictSummary(string(payload.Result))
+			require.True(t, ok, string(payload.Result))
+			assert.Equal(t, "pass", parsed.Decision)
+			assert.Equal(t, 1, parsed.Round)
+			assert.Contains(t, parsed.Summary, "[redacted]")
+			assert.NotContains(t, parsed.Summary, tc.secret)
+		})
+	}
+}
