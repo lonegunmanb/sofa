@@ -569,6 +569,7 @@ func TestWorkerRunnerContainerQCNegotiationWorkspaceWritesAreRestored(t *testing
 	})
 	// The gatekeeper window is not the subject here, so only the QC windows are under test.
 	h.request.Worker.QC.Gatekeepers = nil
+	h.request.Worker.QC.ReviseTriage = &workerspec.QCReviseTriageSpec{Enabled: false}
 	h.request.Worker.QC.MaxQCNegotiationRounds = 2
 	h.request.OnEvent = func(ev harnessruntime.Event) {
 		if ev.Kind == harnessruntime.EventSessionWarning {

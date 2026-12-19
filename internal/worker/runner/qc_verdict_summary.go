@@ -2,6 +2,7 @@ package runner
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,6 +35,12 @@ type QCRoundVerdictSummary struct {
 	NitCount     int                          `json:"nit_count"`
 	Issues       []QCRoundVerdictIssueSummary `json:"issues"`
 	Timestamp    time.Time                    `json:"timestamp"`
+	// OriginalDecision records the QC decision before revise-triage downgrades.
+	OriginalDecision string `json:"original_decision,omitempty"`
+	// TriagedDowngrades counts blockers downgraded to nit by revise-triage this round.
+	TriagedDowngrades int `json:"triaged_downgrades,omitempty"`
+	// TriageDowngradedIDs lists the issue IDs downgraded to nit by revise-triage.
+	TriageDowngradedIDs []string `json:"triage_downgraded_ids,omitempty"`
 }
 
 // BuildQCRoundVerdictSummary projects a QC verdict and its open issues into the compact summary.
@@ -90,6 +97,24 @@ func normalizeQCIssueSeverity(raw string) string {
 	return severity
 }
 
+func (s *runState) resetQCVerdictTriageProjection() {
+	if s == nil {
+		return
+	}
+	s.qcVerdictOriginalDecision = ""
+	s.qcVerdictTriagedDowngrades = 0
+	s.qcVerdictTriageDowngradedIDs = nil
+}
+
+func (s *runState) recordReviseTriageProjection(downgradedIDs []string) {
+	if s == nil || len(downgradedIDs) == 0 {
+		return
+	}
+	s.qcVerdictOriginalDecision = "revise"
+	s.qcVerdictTriagedDowngrades = len(downgradedIDs)
+	s.qcVerdictTriageDowngradedIDs = slices.Clone(downgradedIDs)
+}
+
 func (s *runState) emitQCVerdictSummary(verdict session.QCVerdict, openIssues []session.QCIssue) {
 	if s == nil || s.req.OnEvent == nil {
 		return
@@ -97,6 +122,9 @@ func (s *runState) emitQCVerdictSummary(verdict session.QCVerdict, openIssues []
 	now := time.Now().UTC()
 	summary := BuildQCRoundVerdictSummary(s.qcRound, verdict, openIssues)
 	summary.Timestamp = now
+	summary.OriginalDecision = s.qcVerdictOriginalDecision
+	summary.TriagedDowngrades = s.qcVerdictTriagedDowngrades
+	summary.TriageDowngradedIDs = slices.Clone(s.qcVerdictTriageDowngradedIDs)
 	encoded, err := json.Marshal(summary)
 	if err != nil {
 		return

@@ -662,6 +662,9 @@ export interface QCRoundVerdictSummary {
   nit_count: number
   issues: QCRoundVerdictIssueSummary[]
   timestamp: string
+  original_decision?: string
+  triaged_downgrades?: number
+  triage_downgraded_ids?: string[]
 }
 
 export type SessionPhase = 'work' | 'gatekeeper' | 'qc'

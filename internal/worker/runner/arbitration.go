@@ -272,6 +272,13 @@ func (r *WorkerRunner) prepareDuoReviewWorkspaces(
 	return hostQC, containerQC, nil
 }
 
+func duoReviewBlockingIssues(ledger *session.QCLedger) []session.QCIssue {
+	if ledger == nil {
+		return nil
+	}
+	return ledger.OpenBlockerIssuesSnapshot()
+}
+
 func (r *WorkerRunner) runDuoReviewExperts(
 	ctx context.Context,
 	p duoReviewArbitrationParams,
@@ -280,7 +287,7 @@ func (r *WorkerRunner) runDuoReviewExperts(
 	containerQC *containerQCWorkspace,
 ) ([2]session.ArbitratorOpinion, error) {
 	gatekeeperSummary := formatGatekeeperPassSummary(p.GatekeeperResults)
-	issues := p.Ledger.OpenIssuesSnapshot()
+	issues := duoReviewBlockingIssues(p.Ledger)
 
 	group, groupCtx := errgroup.WithContext(ctx)
 	// Indexed slots keep the concurrent writes race-free without a mutex: each goroutine owns

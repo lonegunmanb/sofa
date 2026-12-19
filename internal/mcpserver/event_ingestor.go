@@ -139,17 +139,20 @@ type QCVerdictIssueInput struct {
 
 // QCVerdictEventInput is one per-round QC verdict summary observed from the node log stream.
 type QCVerdictEventInput struct {
-	RunID        string
-	NodeAddr     string
-	Namespace    string
-	Epoch        uint64
-	Round        int
-	Decision     string
-	Summary      string
-	BlockerCount int
-	NitCount     int
-	Issues       []QCVerdictIssueInput
-	Timestamp    time.Time
+	RunID               string
+	NodeAddr            string
+	Namespace           string
+	Epoch               uint64
+	Round               int
+	Decision            string
+	Summary             string
+	BlockerCount        int
+	NitCount            int
+	OriginalDecision    string
+	TriagedDowngrades   int
+	TriageDowngradedIDs []string
+	Issues              []QCVerdictIssueInput
+	Timestamp           time.Time
 }
 
 // ProcessObservation is one worker process snapshot used for capacity alerts.
@@ -942,6 +945,15 @@ func (i *EventIngestor) RecordQCVerdict(ctx context.Context, ev QCVerdictEventIn
 		"blocker_count": ev.BlockerCount,
 		"nit_count":     ev.NitCount,
 		"issues":        issues,
+	}
+	if original := strings.ToLower(strings.TrimSpace(ev.OriginalDecision)); original != "" {
+		data["original_decision"] = original
+	}
+	if ev.TriagedDowngrades > 0 {
+		data["triaged_downgrades"] = ev.TriagedDowngrades
+	}
+	if len(ev.TriageDowngradedIDs) > 0 {
+		data["triage_downgraded_ids"] = append([]string(nil), ev.TriageDowngradedIDs...)
 	}
 	return i.appendLocked(ctx, []mcpjournal.AppendEntry{{
 		EventID:   fmt.Sprintf("evt_qcverdict_%s_%s_e%d_r%d", runID, nodeAddr, ev.Epoch, ev.Round),
