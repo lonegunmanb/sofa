@@ -32,8 +32,8 @@
 | Modify | `nib/session/qc_ledger_types.go` | 新增常量 `QCSeverityNit = "nit"`；为 `QCIssueInput` 与 `QCIssue` 增加 `RealisticTrigger string` (`json:"realistic_trigger,omitempty"`) |
 | Modify | `internal/session/qc_ledger.go` | 导出 `QCSeverityNit = nibsession.QCSeverityNit`；`normalizeQCSeverity` 接收 `""`（默认 `"blocker"`）、`"blocker"`、`"nit"`、`"suggestion"`；`OpenIssues` 原子校验：`severity == "blocker"` 时强制 `strings.TrimSpace(in.RealisticTrigger) != ""`，否则返回明确报错引导填写 `realistic_trigger` 或改用 `"nit"`/`"suggestion"`；落盘 `RealisticTrigger` 并在 `FormatHistoryForPrompt` 中渲染；确保 `openBlockerIDsLocked` / `SubmitVerdict` 将 `"nit"` 与 `"suggestion"` 均视为非阻塞 |
 | Modify | `nib/session/protocol_tools.go` | 更新 `sofa_qc_open_issues` JSON schema：`severity.enum` 更新为 `["blocker", "nit", "suggestion"]` 并写明使用标准；新增 `realistic_trigger` 字段说明（`blocker` 必填，必须描述真实生产调用链如何触发，禁止以违背上游契约的人工永久阻塞 mock 充当触发条件）；在 `sofa_qc_list_issues` 输出项中透出 `realistic_trigger` (`omitempty`) |
-| Modify | `internal/session/arbitration_prompts.go` | 在 `FormatArbitratorExpertPrompt` 渲染每个 QC issue 时，若 `issue.RealisticTrigger != ""`，输出 `- Realistic trigger: <value>`，便于 `duo_review` 专家快速甄别真实缺陷与人为构造反例 |
-| Modify | `nib/session/runner.go` | 更新 QC 协议续行/引导提示词，明确告知 QC：非阻塞小瑕疵（如次要退出延迟、临时文件、代码风格）应记为 `severity="nit"` 并正常 `pass`，仅真实生产缺陷标为 `blocker` |
+| Modify | `internal/session/arbitration_prompts.go` | 在 `FormatArbitratorExpertPrompt` 渲染每个 QC issue 时，若 `issue.RealisticTrigger != ""`，输出 `- Realistic trigger: <value>`，并确保内置 `## Pragmatic Overrule Standard` 明确要求仲裁专家检验 QC 构造的反例是否合理（违背真实调用契约的极端/人为反例应直接 `overrule_qc` 放行） |
+| Modify | `nib/session/runner.go` | 在内置 QC 启动/续行提示词中明确要求：**QC 构造的任何反例与测试都必须基于合理、真实的调用/协议契约**，严禁靠违背上游保证的人工极端 mock 或不合理输入来判 `revise`；非阻塞小瑕疵（如次要退出延迟、临时文件、代码风格）应记为 `severity="nit"` 并正常 `pass`，仅真实生产缺陷标为 `blocker` |
 | Add/Modify | `internal/session/qc_ledger_nit_trigger_test.go`、`nib/session/qc_list_issues_test.go`、`internal/session/arbitration_test.go` | 覆盖 `nit` 放行/阻止 `revise`、`blocker` 缺 `realistic_trigger` 原子拒绝、旧快照兼容恢复、`sofa_qc_list_issues` 与 `FormatArbitratorExpertPrompt` 透出 |
 
 ---
