@@ -2,11 +2,97 @@ package model_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/stretchr/testify/require"
 )
+
+func TestArtifactRefPreservesTypeAndRelPathJSON(t *testing.T) {
+	t.Parallel()
+	fileRef := model.ArtifactRef{
+		Name:      "preview",
+		Type:      "file",
+		RelPath:   "dist/index.html",
+		BlobKey:   "runs/r1/artifacts/art_1.zip",
+		Digest:    strings.Repeat("a", 64),
+		SizeBytes: 128,
+	}
+	raw, err := json.Marshal(fileRef)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"type":"file"`)
+	require.Contains(t, string(raw), `"rel_path":"dist/index.html"`)
+
+	var decoded model.ArtifactRef
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	require.Equal(t, fileRef, decoded)
+
+	directoryRef := model.ArtifactRef{
+		Name: "site", Type: "directory", RelPath: "site", BlobKey: "runs/r1/artifacts/art_2.zip",
+	}
+	rawDir, err := json.Marshal(directoryRef)
+	require.NoError(t, err)
+	require.Contains(t, string(rawDir), `"type":"directory"`)
+	require.Contains(t, string(rawDir), `"rel_path":"site"`)
+
+	legacyJSON := []byte(`{"name":"site","blob_key":"runs/r1/artifacts/art_3.zip","digest":"` + strings.Repeat("b", 64) + `","size_bytes":9}`)
+	var legacy model.ArtifactRef
+	require.NoError(t, json.Unmarshal(legacyJSON, &legacy))
+	require.Empty(t, legacy.Type)
+	require.Empty(t, legacy.RelPath)
+	require.NoError(t, legacy.Validate())
+
+	legacyRaw, err := json.Marshal(legacy)
+	require.NoError(t, err)
+	require.NotContains(t, string(legacyRaw), `"type"`)
+	require.NotContains(t, string(legacyRaw), `"rel_path"`)
+}
+
+func TestIssue114_Adversarial(t *testing.T) {
+	t.Parallel()
+	valid := model.ArtifactRef{Name: "out", BlobKey: "runs/r1/artifacts/art_1.zip", Type: "file", RelPath: "dist/index.html"}
+	tests := []struct {
+		name    string
+		mutate  func(*model.ArtifactRef)
+		wantErr bool
+	}{
+		{name: "positive file artifact", mutate: func(r *model.ArtifactRef) {}},
+		{name: "positive directory artifact", mutate: func(r *model.ArtifactRef) { r.Type = "directory"; r.RelPath = "site" }},
+		{name: "positive nested rel_path", mutate: func(r *model.ArtifactRef) { r.RelPath = "a/b/c.js" }},
+		{name: "positive legacy empty rel_path", mutate: func(r *model.ArtifactRef) { r.Type = ""; r.RelPath = "" }},
+		{name: "negative parent traversal", mutate: func(r *model.ArtifactRef) { r.RelPath = "../etc/passwd" }, wantErr: true},
+		{name: "negative embedded traversal", mutate: func(r *model.ArtifactRef) { r.RelPath = "dist/../../etc/passwd" }, wantErr: true},
+		{name: "negative absolute path", mutate: func(r *model.ArtifactRef) { r.RelPath = "/etc/passwd" }, wantErr: true},
+		{name: "negative windows drive path", mutate: func(r *model.ArtifactRef) { r.RelPath = "C:/Windows/win.ini" }, wantErr: true},
+		{name: "negative backslash path", mutate: func(r *model.ArtifactRef) { r.RelPath = `dist\index.html` }, wantErr: true},
+		{name: "negative nul byte path", mutate: func(r *model.ArtifactRef) { r.RelPath = "dist/index.html\x00.png" }, wantErr: true},
+		{name: "negative single dot segment", mutate: func(r *model.ArtifactRef) { r.RelPath = "./dist/index.html" }, wantErr: true},
+		{name: "negative embedded dot segment", mutate: func(r *model.ArtifactRef) { r.RelPath = "dist/./index.html" }, wantErr: true},
+		{name: "negative empty segment", mutate: func(r *model.ArtifactRef) { r.RelPath = "dist//index.html" }, wantErr: true},
+		{name: "negative trailing slash", mutate: func(r *model.ArtifactRef) { r.RelPath = "dist/" }, wantErr: true},
+		{name: "negative dot only", mutate: func(r *model.ArtifactRef) { r.RelPath = "." }, wantErr: true},
+		{name: "negative dotdot only", mutate: func(r *model.ArtifactRef) { r.RelPath = ".." }, wantErr: true},
+		{name: "negative leading whitespace", mutate: func(r *model.ArtifactRef) { r.RelPath = " dist/index.html" }, wantErr: true},
+		{name: "negative trailing whitespace", mutate: func(r *model.ArtifactRef) { r.RelPath = "dist/index.html " }, wantErr: true},
+		{name: "negative empty name", mutate: func(r *model.ArtifactRef) { r.Name = " " }, wantErr: true},
+		{name: "negative empty blob_key", mutate: func(r *model.ArtifactRef) { r.BlobKey = "" }, wantErr: true},
+		{name: "negative size", mutate: func(r *model.ArtifactRef) { r.SizeBytes = -1 }, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ref := valid
+			tc.mutate(&ref)
+			err := ref.Validate()
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
 
 func validTaskSpec() model.TaskSpec {
 	return model.TaskSpec{

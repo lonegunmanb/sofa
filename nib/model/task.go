@@ -241,12 +241,15 @@ func (r ResourceRequest) Validate() error {
 // ArtifactRef is an authorized read-only input blob reference.
 type ArtifactRef struct {
 	Name      string `json:"name"`
+	Type      string `json:"type,omitempty"`
+	RelPath   string `json:"rel_path,omitempty"`
 	BlobKey   string `json:"blob_key"`
 	Digest    string `json:"digest,omitempty"`
 	SizeBytes int64  `json:"size_bytes,omitempty"`
 }
 
-// Validate checks that an artifact reference names a blob without a negative size.
+// Validate checks that an artifact reference names a blob without a negative size
+// and that any relative path metadata cannot escape an artifact root.
 func (a ArtifactRef) Validate() error {
 	if strings.TrimSpace(a.Name) == "" {
 		return fmt.Errorf("artifact name is required")
@@ -257,7 +260,28 @@ func (a ArtifactRef) Validate() error {
 	if a.SizeBytes < 0 {
 		return fmt.Errorf("artifact size_bytes must not be negative")
 	}
+	if a.RelPath != "" && !isSafeArtifactRelPath(a.RelPath) {
+		return fmt.Errorf("artifact rel_path %q is invalid", a.RelPath)
+	}
 	return nil
+}
+
+func isSafeArtifactRelPath(rel string) bool {
+	if rel == "" || strings.TrimSpace(rel) != rel || strings.HasPrefix(rel, "/") {
+		return false
+	}
+	if strings.ContainsAny(rel, "\\\x00") {
+		return false
+	}
+	if len(rel) >= 2 && rel[1] == ':' {
+		return false
+	}
+	for _, segment := range strings.Split(rel, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // TaskSpec is the opaque, secret-reference-only task submitted to nib.
