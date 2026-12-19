@@ -107,23 +107,6 @@ func lookupEvalVariable(ctx *hcl.EvalContext, name string) (cty.Value, bool) {
 	return cty.NilVal, false
 }
 
-// DecodeWorkerObject decodes one workers element exactly like a top-level worker block.
-func DecodeWorkerObject(val cty.Value, defaults InheritedWorkerDefaults, scope string) (NamedWorkerItem, error) {
-	return DecodeWorkerObjectWithOptions(val, defaults, scope, WorkerObjectOptions{})
-}
-
-// DecodeWorkerObjects decodes every element of an already-evaluated workers list.
-func DecodeWorkerObjects(listVal cty.Value, defaults InheritedWorkerDefaults, scope string) ([]NamedWorkerItem, error) {
-	list, unknown, err := dynamicWorkerListValue(listVal, scope)
-	if err != nil {
-		return nil, err
-	}
-	if unknown {
-		return nil, nil
-	}
-	return decodeWorkerListElements(list, defaults, scope)
-}
-
 // DecodeWorkerObjectWithOptions decodes one workers element, optionally allowing the
 // upstream attribute to be omitted (serialized_worker only).
 func DecodeWorkerObjectWithOptions(val cty.Value, defaults InheritedWorkerDefaults, scope string, opts WorkerObjectOptions) (NamedWorkerItem, error) {

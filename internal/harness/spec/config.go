@@ -49,22 +49,6 @@ func (c HarnessConfig) Pure() nibharnessspec.HarnessConfig {
 	}
 }
 
-// HarnessConfigFromPure combines a pure planned config with its cty options.
-func HarnessConfigFromPure(c nibharnessspec.HarnessConfig, options cty.Value) HarnessConfig {
-	return HarnessConfig{
-		Name:        c.Name,
-		Source:      c.Source,
-		SourceHost:  c.SourceHost,
-		SourceOwner: c.SourceOwner,
-		SourceRepo:  c.SourceRepo,
-		Version:     c.Version,
-		Signature:   c.Signature,
-		SigningKey:  c.SigningKey,
-		EnvRefs:     c.EnvRefs,
-		Options:     options,
-	}
-}
-
 // Validate checks all harness invariants and normalizes derived fields such as
 // Signature defaults and parsed SourceHost/SourceOwner/SourceRepo.
 func (c *HarnessConfig) Validate() error {

@@ -94,12 +94,43 @@ func openBlobStore(ctx context.Context, bf blobStoreFlags, defaultDir string) (b
 // openRunArtifactPinner builds the durable sofa-owned terminal artifact pin boundary shared by
 // the embedded nib server and the control-plane RunActor. A configured state directory persists
 // pins across restarts; the no-state-directory distributed mode keeps an in-process registry.
-func openRunArtifactPinner(stateDir string) (run.RunArtifactPinner, error) {
-	store, err := openArtifactPinStore(stateDir)
-	if err != nil {
-		return nil, err
+func openRunArtifactPinner(stateDir string, shared ...artifact.PinStore) (run.RunArtifactPinner, error) {
+	var store artifact.PinStore
+	if len(shared) > 0 && shared[0] != nil {
+		store = shared[0]
+	} else {
+		var err error
+		store, err = openArtifactPinStore(stateDir)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return run.NewRunArtifactPinner(store), nil
+}
+
+func startControlPlaneBlobGC(
+	ctx context.Context,
+	store blob.Store,
+	pins artifact.PinStore,
+	interval time.Duration,
+	prefix string,
+	cmd *cobra.Command,
+) (func(), error) {
+	if interval <= 0 {
+		return func() {}, nil
+	}
+	var onError func(error)
+	if cmd != nil && cmd.ErrOrStderr() != nil {
+		errOut := cmd.ErrOrStderr()
+		onError = func(err error) {
+			_, _ = fmt.Fprintf(errOut, "sofa server: warning: blob gc sweep failed: %v\n", err)
+		}
+	}
+	return startPeriodicBlobGC(ctx, store, pins, blobGCOptions{
+		Interval: interval,
+		Prefix:   prefix,
+		OnError:  onError,
+	})
 }
 
 func openArtifactPinStore(stateDir string) (artifact.PinStore, error) {
@@ -108,6 +139,18 @@ func openArtifactPinStore(stateDir string) (artifact.PinStore, error) {
 		return artifact.NewMemoryPinStore(), nil
 	}
 	store, err := artifact.NewFilePinStore(filepath.Join(trimmed, "artifact-pins.json"))
+	if err != nil {
+		return nil, err
+	}
+	return store, nil
+}
+
+func openNibDecisionStore(stateDir string, clock func() time.Time) (nibserver.DecisionStore, error) {
+	trimmed := strings.TrimSpace(stateDir)
+	if trimmed == "" {
+		return nibserver.NewMemoryDecisionStore(clock), nil
+	}
+	store, err := nibserver.NewFileDecisionStoreWithClock(filepath.Join(trimmed, "nib-decisions.json"), clock)
 	if err != nil {
 		return nil, err
 	}
@@ -142,6 +185,8 @@ type serverCommandConfig struct {
 	schedulerAlg   string
 	taintFlags     []string
 	bf             blobStoreFlags
+	blobGCInterval time.Duration
+	blobGCPrefix   string
 }
 
 type serverStartup struct {
@@ -195,6 +240,8 @@ func newServerCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringVar(&cfg.appAPIToken, "app-api-token", "", "Dapr internal callback token (env: APP_API_TOKEN)")
 	cmd.Flags().StringVar(&cfg.daprGRPCPort, "dapr-grpc-port", "", "external Dapr sidecar gRPC port (env: DAPR_GRPC_PORT)")
 	bindBlobStoreFlags(cmd, &cfg.bf)
+	cmd.Flags().DurationVar(&cfg.blobGCInterval, "blob-gc-interval", 0, "periodic blob garbage collection interval (0 disables; default disabled; positive values are rejected until authoritative cross-process artifact retirement coordination exists)")
+	cmd.Flags().StringVar(&cfg.blobGCPrefix, "blob-gc-prefix", "", "blob key prefix eligible for garbage collection (empty means the whole store; enforced as a hard deletion boundary)")
 	return cmd
 }
 
@@ -369,6 +416,8 @@ func devConfigFrom(
 		RuntimeBin:               cfg.runtimeBin,
 		StallTimeout:             startup.stallTimeout,
 		BlobFlags:                cfg.bf,
+		BlobGCInterval:           cfg.blobGCInterval,
+		BlobGCPrefix:             cfg.blobGCPrefix,
 		TotalMilliCPU:            host.Capacity.TotalMilliCPU,
 		AllocatableMilliCPU:      host.Capacity.AllocatableMilliCPU,
 		TotalMemoryBytes:         host.Capacity.TotalMemoryBytes,
@@ -409,6 +458,8 @@ func distributedConfigFrom(cfg *serverCommandConfig, startup *serverStartup, opt
 		RuntimeBin:               cfg.runtimeBin,
 		StallTimeout:             startup.stallTimeout,
 		BlobFlags:                cfg.bf,
+		BlobGCInterval:           cfg.blobGCInterval,
+		BlobGCPrefix:             cfg.blobGCPrefix,
 		AllowHostSandbox:         startup.allowHostSandbox,
 		MCPMaxLineageDepth:       cfg.mcpMaxLineage,
 		MCPMaxActiveRuns:         cfg.mcpMaxActive,
@@ -536,6 +587,8 @@ type devServerConfig struct {
 	RuntimeBin     string
 	StallTimeout   time.Duration
 	BlobFlags      blobStoreFlags
+	BlobGCInterval time.Duration
+	BlobGCPrefix   string
 	SchedulerAlg   string
 
 	TotalMilliCPU          int64
@@ -564,6 +617,11 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 	if err != nil {
 		return err
 	}
+	stopBlobGC, err := startControlPlaneBlobGC(ctx, env.blobStore, env.pinStore, cfg.BlobGCInterval, cfg.BlobGCPrefix, cmd)
+	if err != nil {
+		return fmt.Errorf("initialize blob garbage collector: %w", err)
+	}
+	defer stopBlobGC()
 	var cpClientRef atomic.Pointer[daprclient.Client]
 	cpClientProvider := func() daprclient.Client {
 		c := cpClientRef.Load()
@@ -671,7 +729,10 @@ func prepareDevEnvironment(ctx context.Context, cfg devServerConfig) (*devEnviro
 	if err != nil {
 		return nil, fmt.Errorf("initialize artifact pin store: %w", err)
 	}
-	artifactPinner := run.NewRunArtifactPinner(pinStore)
+	artifactPinner, err := openRunArtifactPinner(absStateDir, pinStore)
+	if err != nil {
+		return nil, fmt.Errorf("initialize artifact pinner: %w", err)
+	}
 	return &devEnvironment{
 		absStateDir:    absStateDir,
 		blobStore:      blobStore,
@@ -740,6 +801,14 @@ func newEmbeddedNibServer(
 	cpClientProvider func() daprclient.Client,
 ) (*nibserver.Server, *nibserver.Dispatcher, error) {
 	clock := func() time.Time { return time.Now().UTC() }
+	stateDir := strings.TrimSpace(cfg.StateDir)
+	if env != nil && strings.TrimSpace(env.absStateDir) != "" {
+		stateDir = env.absStateDir
+	}
+	decisionStore, err := openNibDecisionStore(stateDir, clock)
+	if err != nil {
+		return nil, nil, fmt.Errorf("initialize embedded nib decision store: %w", err)
+	}
 	dispatcher := &nibserver.Dispatcher{Interval: 200 * time.Millisecond, Clock: clock}
 	nibSrv, err := nibserver.New(nibserver.Config{
 		PublicAddr: "127.0.0.1:0",
@@ -750,6 +819,7 @@ func newEmbeddedNibServer(
 		Workers:    nibserver.DaprWorkerInvoker{ClientProvider: cpClientProvider},
 		Dispatcher: dispatcher,
 		BlobStore:  env.blobStore,
+		Decisions:  decisionStore,
 		Clock:      clock,
 	})
 	if err != nil {
@@ -830,7 +900,11 @@ func newEmbeddedSofaExecutors(cfg devServerConfig, env *devEnvironment) (*nibexe
 	if err := registry.Register(runner.SofaWorkerExecutorName, worker); err != nil {
 		return nil, err
 	}
-	if err := registry.Register(runner.SofaMergeExecutorName, &runner.SofaMergeTaskExecutor{}); err != nil {
+	mergeExecutor := &runner.SofaMergeTaskExecutor{}
+	if env != nil {
+		mergeExecutor.SandboxEngine = env.eng
+	}
+	if err := registry.Register(runner.SofaMergeExecutorName, mergeExecutor); err != nil {
 		return nil, err
 	}
 	return registry, nil
@@ -1134,25 +1208,6 @@ func workerStartupError(err error) error {
 	return fmt.Errorf("register co-located nib worker: %w", err)
 }
 
-func (p *nibWorkPlane) wait(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if p == nil || p.workerDone == nil {
-		<-ctx.Done()
-		return nil
-	}
-	select {
-	case <-ctx.Done():
-		return nil
-	case err := <-p.workerDone:
-		if err == nil {
-			return errors.New("co-located nib worker exited unexpectedly")
-		}
-		return fmt.Errorf("co-located nib worker exited: %w", err)
-	}
-}
-
 func (p *nibWorkPlane) stop(ctx context.Context) error {
 	if p == nil {
 		return nil
@@ -1375,20 +1430,22 @@ type distributedServerConfig struct {
 	// MCPAllowInsecureWebhooks permits plaintext http:// SEP-3415 webhook callback URLs.
 	MCPAllowInsecureWebhooks bool
 
-	PublicAddr   string
-	InternalAddr string
-	APIToken     string
-	AppAPIToken  string
-	NibEndpoint  string
-	NibToken     string
-	DaprGRPCPort string
-	DaprAPIToken string
-	StateDir     string
-	PluginDir    string
-	RuntimeBin   string
-	StallTimeout time.Duration
-	BlobFlags    blobStoreFlags
-	SchedulerAlg string
+	PublicAddr     string
+	InternalAddr   string
+	APIToken       string
+	AppAPIToken    string
+	NibEndpoint    string
+	NibToken       string
+	DaprGRPCPort   string
+	DaprAPIToken   string
+	StateDir       string
+	PluginDir      string
+	RuntimeBin     string
+	StallTimeout   time.Duration
+	BlobFlags      blobStoreFlags
+	BlobGCInterval time.Duration
+	BlobGCPrefix   string
+	SchedulerAlg   string
 }
 
 type distributedEnvironment struct {
@@ -1406,6 +1463,11 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 	if err != nil {
 		return err
 	}
+	stopBlobGC, err := startControlPlaneBlobGC(ctx, env.blobStore, env.pinStore, cfg.BlobGCInterval, cfg.BlobGCPrefix, cmd)
+	if err != nil {
+		return fmt.Errorf("initialize blob garbage collector: %w", err)
+	}
+	defer stopBlobGC()
 	// dapr/go-sdk's actor container activation calls the parameterless dapr.NewClient(), which only
 	// reads the process environment, so the resolved sidecar endpoint and token must be exported
 	// before the internal callback service starts.
@@ -1474,7 +1536,10 @@ func prepareDistributedEnvironment(ctx context.Context, cfg distributedServerCon
 	if err != nil {
 		return nil, fmt.Errorf("initialize artifact pin store: %w", err)
 	}
-	artifactPinner := run.NewRunArtifactPinner(pinStore)
+	artifactPinner, err := openRunArtifactPinner(cfg.StateDir, pinStore)
+	if err != nil {
+		return nil, fmt.Errorf("initialize artifact pinner: %w", err)
+	}
 	return &distributedEnvironment{
 		blobStore:       blobStore,
 		pinStore:        pinStore,
@@ -1927,10 +1992,6 @@ func configuredWorkerLister(client *nibclient.Client, fallback server.WorkerList
 	return &nibWorkerLister{client: client}
 }
 
-func newNibWorkerLister(client *nibclient.Client) server.WorkerLister {
-	return configuredWorkerLister(client, nil)
-}
-
 type nibWorkerLister struct {
 	client *nibclient.Client
 }
@@ -2062,24 +2123,6 @@ var _ runner.LeaseLister = (*daprControlPlaneAdapter)(nil)
 func (a *daprControlPlaneAdapter) PublishEvent(ctx context.Context, pubsubName, topicName string, data any) error {
 	return a.provider().PublishEvent(ctx, pubsubName, topicName, data)
 }
-
-// daprWorkerEventPublisher bridges the generated ProcessRegistryActor's post-commit worker lifecycle
-// events onto the control-plane PubSub bus. It mirrors run.NewDaprEventPublisher so a single-node
-// --dev host and a distributed daprd deployment publish through the same component.
-type daprWorkerEventPublisher struct {
-	provider func() daprclient.Client
-}
-
-func (p *daprWorkerEventPublisher) PublishWorkerEvent(ctx context.Context, pubSubName, topic string, event registry.WorkerLifecycleEvent) error {
-	c, err := resolveDaprClient(p.provider, "publish worker lifecycle event to "+topic)
-	if err != nil {
-		return err
-	}
-	return c.PublishEvent(ctx, pubSubName, topic, event)
-}
-
-// The generated actor only ever holds the interface, so a signature drift must fail the build.
-var _ registry.WorkerEventPublisher = (*daprWorkerEventPublisher)(nil)
 
 func (a *daprControlPlaneAdapter) ReportNodeOutcome(ctx context.Context, report runner.NodeOutcomeReport) error {
 	stub, err := run.NewClientStubForNode(report.RunID, report.NodeAddr, a.provider())

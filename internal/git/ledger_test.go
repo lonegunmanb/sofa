@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/lonegunmanb/sofa/internal/git/substrate"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/stretchr/testify/require"
 )
@@ -408,23 +409,28 @@ func TestNormalizeBranchNameAndPrefixBypassPrevention(t *testing.T) {
 
 func TestIsolatedRepoInitCommandsDisableAutoCRLF(t *testing.T) {
 	t.Parallel()
-	cmds := isolatedRepoInitCommands()
+	cmds := isolatedRepoInitCommands("")
+	require.Contains(t, cmds, []string{"init"})
 	require.Contains(t, cmds, []string{"config", "core.autocrlf", "false"})
+
+	sha256Cmds := isolatedRepoInitCommands("sha256")
+	require.Contains(t, sha256Cmds, []string{"init", "--object-format=sha256"})
+	require.Contains(t, sha256Cmds, []string{"config", "core.autocrlf", "false"})
 }
 
 func TestLedgerBaseBranchKindAndName(t *testing.T) {
 	t.Parallel()
-	require.True(t, isValidBranchKind(KindBaseBranch), "base_branch must be a managed branch kind")
+	require.True(t, gitx.IsValidBranchKind(KindBaseBranch), "base_branch must be a managed branch kind")
 
 	const runID = "run.1/prod"
 	const node = `worker.impl["alpha"]`
 	name := BaseBranchName(runID, node)
-	require.Equal(t, "sofa/base/run-1-prod/"+sanitizeNodeKey(node), name)
+	require.Equal(t, "sofa/base/run-1-prod/"+gitx.NodeKey(node), name)
 	require.True(t, strings.HasPrefix(name, "sofa/base/"), "anchor must live under the managed prefix")
 	require.Equal(t, name, BaseBranchName(runID, node), "branch naming must be deterministic")
 	require.NotEqual(t, name, BaseBranchName(runID, `worker.impl["beta"]`), "distinct nodes must not collide")
 	require.NotEqual(t, name, BaseBranchName("run-2", node), "distinct runs must not collide")
-	require.Equal(t, "sofa/base/run/"+sanitizeNodeKey(node), BaseBranchName("", node))
+	require.Equal(t, "sofa/base/run/"+gitx.NodeKey(node), BaseBranchName("", node))
 }
 
 func TestLedgerRegisterBaseBranchIdempotentAndImmutable(t *testing.T) {

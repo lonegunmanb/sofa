@@ -489,9 +489,14 @@ func (p *nibProxy) createDecision(ctx context.Context, req nibclient.CreateDecis
 func (p *nibProxy) submitDecisionAnswer(
 	ctx context.Context,
 	decision nibclient.Decision,
+	card runpkg.DecisionCard,
 	req RespondDecisionRequest,
 ) (*nibclient.AnswerDecisionResponse, *apiError) {
-	raw, err := encodeNibDecisionAnswer(req.SelectedOption, req.AnswerText, req.Answers)
+	directive, err := buildNibArbitrationDirective(card, req)
+	if err != nil {
+		return nil, badRequestAPIError(err.Error())
+	}
+	raw, err := encodeNibDecisionAnswer(req.SelectedOption, req.AnswerText, req.Answers, directive)
 	if err != nil {
 		return nil, badRequestAPIError(err.Error())
 	}
@@ -695,20 +700,26 @@ func findDecisionInList(resp *nibclient.ListDecisionsResponse, cardID string) (*
 }
 
 type nibDecisionAnswer struct {
-	SelectedOption string                           `json:"selected_option,omitempty"`
-	AnswerText     string                           `json:"answer_text,omitempty"`
-	Outcome        string                           `json:"outcome,omitempty"`
-	Feedback       string                           `json:"feedback,omitempty"`
-	Answers        map[string]runpkg.DecisionAnswer `json:"answers,omitempty"`
+	SelectedOption       string                                `json:"selected_option,omitempty"`
+	AnswerText           string                                `json:"answer_text,omitempty"`
+	Outcome              string                                `json:"outcome,omitempty"`
+	Feedback             string                                `json:"feedback,omitempty"`
+	Answers              map[string]runpkg.DecisionAnswer      `json:"answers,omitempty"`
+	ArbitrationDirective *runnerpkg.ArbitrationResumeDirective `json:"arbitration_directive,omitempty"`
 }
 
-func encodeNibDecisionAnswer(selected, text string, answers map[string]runpkg.DecisionAnswer) (json.RawMessage, error) {
+func encodeNibDecisionAnswer(
+	selected, text string,
+	answers map[string]runpkg.DecisionAnswer,
+	directive *runnerpkg.ArbitrationResumeDirective,
+) (json.RawMessage, error) {
 	payload := nibDecisionAnswer{
-		SelectedOption: selected,
-		AnswerText:     text,
-		Outcome:        selected,
-		Feedback:       text,
-		Answers:        answers,
+		SelectedOption:       selected,
+		AnswerText:           text,
+		Outcome:              selected,
+		Feedback:             text,
+		Answers:              answers,
+		ArbitrationDirective: directive,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -733,6 +744,7 @@ func decisionCardFromNib(decision nibclient.Decision) runpkg.DecisionCard {
 		CreatedAt: decision.CreatedAt,
 		UpdatedAt: decision.CreatedAt,
 	}
+	applyNibDecisionMetadata(&card, decision.Metadata)
 	if strings.EqualFold(strings.TrimSpace(decision.Status), "answered") {
 		selected, feedback, answers := decodeNibDecisionAnswer(decision.Answer)
 		card.SelectedOption = selected

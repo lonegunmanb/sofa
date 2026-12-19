@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lonegunmanb/sofa/internal/git/substrate"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/stretchr/testify/require"
 )
@@ -31,7 +32,7 @@ func TestCandidateBranchNameNamespacedAndDeterministic(t *testing.T) {
 
 func TestCandidateBranchIsManagedAndValidKind(t *testing.T) {
 	require.Equal(t, BranchKind("candidate_branch"), KindCandidateBranch)
-	require.True(t, isValidBranchKind(KindCandidateBranch))
+	require.True(t, gitx.IsValidBranchKind(KindCandidateBranch))
 
 	ref := CandidateBranchName("run-1", "worker.a", 2)
 	require.True(t, isManagedAnchorBranch(ref), "candidate refs must be within the anchor-managed namespace")

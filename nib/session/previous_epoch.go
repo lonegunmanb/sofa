@@ -17,12 +17,12 @@ const (
 	ToolSofaPreviousArtifact = "sofa_previous_artifact"
 )
 
-// sha40LowerPattern mirrors the frozen Git commit-SHA shape without importing a
-// concrete git implementation into the substrate.
-var sha40LowerPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
+// commitSHALowerPattern mirrors the frozen Git commit-SHA shape (40-hex SHA-1 or 64-hex SHA-256)
+// without importing a concrete git implementation into the substrate.
+var commitSHALowerPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
 
 func isValidCommitSHA(sha string) bool {
-	return sha40LowerPattern.MatchString(sha)
+	return commitSHALowerPattern.MatchString(sha)
 }
 
 // PreviousEpochReference is the host-side, read-only view of the baseline a rework replaced.

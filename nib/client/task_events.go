@@ -7,11 +7,15 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 )
 
 // TopicTaskLogs is the WebSocket topic carrying high-volume nib task events.
 const TopicTaskLogs = task.TopicTaskLogs
+
+// TopicWorkerEvents is the WebSocket topic carrying worker lifecycle events.
+const TopicWorkerEvents = registry.DefaultWorkerEventsTopic
 
 // TaskEventStream is the narrow read surface over the nib task-event WebSocket topic.
 type TaskEventStream interface {
@@ -19,9 +23,14 @@ type TaskEventStream interface {
 	CloseNow()
 }
 
-// WatchTaskEvents subscribes to the high-volume nib task event topic.
+// WatchTaskEvents subscribes to the high-volume nib task and worker event topics.
 func (c *Client) WatchTaskEvents(ctx context.Context) (TaskEventStream, error) {
-	return c.WatchEvents(ctx, []string{TopicTaskLogs})
+	return c.WatchEvents(ctx, []string{TopicTaskLogs, TopicWorkerEvents})
+}
+
+// WatchWorkerEvents subscribes to the worker lifecycle event topic.
+func (c *Client) WatchWorkerEvents(ctx context.Context) (TaskEventStream, error) {
+	return c.WatchEvents(ctx, []string{TopicWorkerEvents})
 }
 
 // ListTaskEvents returns the retained event history for one nib task.

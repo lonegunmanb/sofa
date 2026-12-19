@@ -94,7 +94,7 @@ func (a *CLIAdapter) CloneLocalIsolated(ctx context.Context, srcRepoDir, dstDir 
 	if _, _, _, cloneErr := a.runGit(ctx, "", nil, nil, cloneArgs...); cloneErr != nil {
 		return fmt.Errorf("git isolated clone %q -> %q: %w", srcRepoDir, dstDir, cloneErr)
 	}
-	for _, args := range isolatedRepoInitCommands() {
+	for _, args := range isolatedRepoInitCommands("") {
 		if _, _, _, initErr := a.runGit(ctx, dstAbs, nil, nil, args...); initErr != nil {
 			return fmt.Errorf("git isolated clone %q: configure clone: %w", dstDir, initErr)
 		}

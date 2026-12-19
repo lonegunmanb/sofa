@@ -152,3 +152,12 @@ RUN set -eux; \
     rg --version; \
     jq --version; \
     uv --version
+
+# 9. Install official Go deadcode reachability analyzer so workers and check-go-quality.go run it directly.
+ARG DEADCODE_VERSION=v0.54.0
+RUN set -eux; \
+    go install "golang.org/x/tools/cmd/deadcode@${DEADCODE_VERSION}"; \
+    chmod -R a+rX /go/bin; \
+    ln -sf /go/bin/deadcode /usr/local/bin/deadcode; \
+    rm -rf /root/.cache/go-build /go/pkg/mod; \
+    command -v deadcode

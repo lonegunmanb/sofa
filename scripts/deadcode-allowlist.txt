@@ -1,0 +1,364 @@
+# Explicit deadcode allowlist for `deadcode ./cmd/sofa ./cmd/nib`.
+#
+# The quality gate (scripts/check-go-quality.go) fails when:
+#   * an unreachable function is observed that is not listed below, or
+#   * an entry below no longer matches any observed unreachable function.
+#
+# Allowed categories:
+#   * internal/legacy/ and pkg/ compatibility/public surfaces,
+#   * generated/build-tag hooks,
+#   * explicitly justified public nib substrate APIs, embedded/test seams, and
+#     compatibility aliases that are intentionally kept outside the CLI roots.
+#
+# Format: <file> <func-or-method> # reason (inline reason is mandatory).
+#
+internal/actor/merge/types.go MergeActorID # deprecated compatibility alias for mergeapi.MergeActorID
+internal/actor/run/task_dispatcher.go LocalRunCallbackInvoker.InvokeOnGitTaskResult # intentional exported embedded/test RunCallbackInvoker seam
+internal/actor/run/task_dispatcher.go LocalRunCallbackInvoker.InvokeOnAfterStepResult # intentional exported embedded/test RunCallbackInvoker seam
+internal/actor/run/task_dispatcher.go LocalRunCallbackInvoker.InvokeOnTrapPollResult # intentional exported embedded/test RunCallbackInvoker seam
+internal/actor/run/types.go NewDirectRunClient # intentional embedded in-process RunActor client seam used by RunActor tests
+internal/actor/run/types.go directRunClient.StartRun # intentional embedded in-process RunActor client seam used by RunActor tests
+internal/actor/run/types.go directRunClient.PauseRun # intentional embedded in-process RunActor client seam used by RunActor tests
+internal/actor/run/types.go directRunClient.ResumeRun # intentional embedded in-process RunActor client seam used by RunActor tests
+internal/actor/run/types.go directRunClient.RerunNode # intentional embedded in-process RunActor client seam used by RunActor tests
+internal/actor/run/types.go directRunClient.DeleteRun # intentional embedded in-process RunActor client seam used by RunActor tests
+internal/actor/run/types.go directRunClient.GetRunState # intentional embedded in-process RunActor client seam used by RunActor tests
+internal/actor/run/types.go directRunClient.ListDecisions # intentional embedded in-process RunActor client seam used by RunActor tests
+internal/actor/run/types.go directRunClient.SubmitTrapDecision # intentional embedded in-process RunActor client seam used by RunActor tests
+internal/arbitrator/spec/registry.go Types # registry introspection helper used by planner tests and tooling
+internal/diverge/types.go ParseOverrideMode # deprecated compatibility alias for hcloverride.ParseOverrideMode
+internal/git/ledger.go RunBranchSegment # deprecated compatibility alias for gitx.RunBranchSegment
+internal/git/workspace_guard.go IsRemediableWorkspaceFailure # workspace failure classifier used by tests and embedded callers
+internal/legacy/node/control_plane_client.go NewRemoteNodeControlPlane # legacy compatibility surface retained for migration parity
+internal/legacy/node/control_plane_client.go NewRemoteNodeControlPlaneForNode # legacy compatibility surface retained for migration parity
+internal/legacy/node/node_domain.go NewDomainError # legacy compatibility surface retained for migration parity
+internal/legacy/node/types.go NewClientStub # legacy compatibility surface retained for migration parity
+internal/legacy/node/types.go NewClientStubForNode # legacy compatibility surface retained for migration parity
+internal/legacy/worker/daemon/alias_nib.go NewScrubbingNodeControlPlane # legacy compatibility surface retained for migration parity
+internal/legacy/worker/daemon/alias_nib.go SecretRedactorFromContext # legacy compatibility surface retained for migration parity
+internal/legacy/worker/daemon/alias_nib.go TaskBlobStoreFromContext # legacy compatibility surface retained for migration parity
+internal/legacy/worker/daemon/daemon.go WorkerDaemon.Devices # legacy compatibility surface retained for migration parity
+internal/legacy/worker/daemon/daemon.go WorkerDaemon.ActiveTaskCount # legacy compatibility surface retained for migration parity
+internal/legacy/worker/daemon/daemon.go NewStubRegistryClient # legacy compatibility surface retained for migration parity
+internal/legacy/worker/daemon/daemon.go NewDaprRegistryClient # legacy compatibility surface retained for migration parity
+internal/legacy/worker/daemon/daemon.go stubRegistryClient.RegisterProcess # legacy compatibility surface retained for migration parity
+internal/legacy/worker/daemon/daemon.go stubRegistryClient.Heartbeat # legacy compatibility surface retained for migration parity
+internal/legacy/worker/daemon/daemon.go stubRegistryClient.ReleaseSlot # legacy compatibility surface retained for migration parity
+internal/legacy/worker/daemon/daemon.go stubRegistryClient.ListProcesses # legacy compatibility surface retained for migration parity
+internal/legacy/worker/daemon/daemon.go NewDaprPubSubPublisher # legacy compatibility surface retained for migration parity
+internal/legacy/worker/daemon/daemon.go daprPubSubPublisher.PublishEvent # legacy compatibility surface retained for migration parity
+internal/legacy/worker/daemon/daemon_aliases.go ListSlotLeases # legacy compatibility surface retained for migration parity
+internal/legacy/worker/daemon/daemon_aliases.go InvokeSidecarAsk # legacy compatibility surface retained for migration parity
+internal/legacy/worker/daemon/daemon_aliases.go InvokeSidecarGet # legacy compatibility surface retained for migration parity
+internal/legacy/worker/daemon/daemon_aliases.go InvokeSidecarReset # legacy compatibility surface retained for migration parity
+internal/legacy/worker/executor/aliases.go ValidCommitSHA # legacy compatibility surface retained for migration parity
+internal/legacy/worker/executor/aliases.go NormalizeSidecarRole # legacy compatibility surface retained for migration parity
+internal/legacy/worker/executor/aliases.go IsSidecarRole # legacy compatibility surface retained for migration parity
+internal/legacy/worker/executor/aliases.go NewScrubbingNodeControlPlane # legacy compatibility surface retained for migration parity
+internal/legacy/worker/executor/aliases.go SecretRedactorFromContext # legacy compatibility surface retained for migration parity
+internal/legacy/worker/executor/aliases.go TaskBlobStoreFromContext # legacy compatibility surface retained for migration parity
+internal/planner/defaults.go RootDefaults.ResolveDefaultSandbox # root-defaults inspection helper used by planner tests and embedding shells
+internal/planner/defaults.go RootDefaults.ResolveDefaultHarness # root-defaults inspection helper used by planner tests and embedding shells
+internal/planner/defaults.go RootDefaults.ResolveDefaultModelProvider # root-defaults inspection helper used by planner tests and embedding shells
+internal/project/project.go Open # project open helper retained for embedding and project tests
+internal/project/state.go SaveOutputs # project outputs helper retained for embedding and project tests
+internal/project/state.go ReadOutputs # project outputs helper retained for embedding and project tests
+internal/project/state.go jsonObject # project outputs helper retained for embedding and project tests
+internal/provider/config.go HeadersSensitive # cty sensitivity probe retained for provider tests and planning consumers
+internal/server/bridge.go WriteJSON # substrate bridge re-export (slice 191) for downstream products
+internal/server/bridge.go WriteJSONError # substrate bridge re-export (slice 191) for downstream products
+internal/server/bridge.go DecodeNodeIDParam # substrate bridge re-export (slice 191) for downstream products
+internal/server/bridge.go PlanHasHostSandbox # substrate bridge re-export (slice 191) for downstream products
+internal/server/bridge.go Sha256HexFile # substrate bridge re-export (slice 191) for downstream products
+internal/server/bridge.go FindNodeSummary # substrate bridge re-export (slice 191) for downstream products
+internal/server/bridge.go DecodeRunBackendError # substrate bridge re-export (slice 191) for downstream products
+internal/server/bridge.go RunBackendAPIError # substrate bridge re-export (slice 191) for downstream products
+internal/server/bridge.go VarsBackendAPIError # substrate bridge re-export (slice 191) for downstream products
+internal/server/bridge.go ErrorPayload # substrate bridge re-export (slice 191) for downstream products
+internal/server/bridge.go MCPQuotaPayload # substrate bridge re-export (slice 191) for downstream products
+internal/server/bridge.go CallerSourceFromIdentity # substrate bridge re-export (slice 191) for downstream products
+internal/server/bridge.go MCPBackendError # substrate bridge re-export (slice 191) for downstream products
+internal/server/bridge.go MCPWriteError # substrate bridge re-export (slice 191) for downstream products
+internal/server/bridge.go MCPRunID # substrate bridge re-export (slice 191) for downstream products
+internal/server/bridge.go InvalidParamsError # substrate bridge re-export (slice 191) for downstream products
+internal/server/handlers.go splitNDJSONLines # NDJSON framing test seam matching log_window behavior
+internal/server/nib_proxy.go NewNibClient # embedded nib HTTP client constructor used by tests and downstream shells
+internal/server/nib_task_events.go nibTaskQueryFromResponse # task-event query projection helper covered by tests
+internal/server/vars_helpers.go ParseVarsScope # substrate bridge re-export (slice 191) for downstream products
+internal/server/vars_helpers.go RedactText # substrate bridge re-export (slice 191) for downstream products
+internal/server/vars_helpers.go ParseJSONValue # substrate bridge re-export (slice 191) for downstream products
+internal/server/vars_helpers.go CollectStringLeaves # substrate bridge re-export (slice 191) for downstream products
+internal/spec/spec_alias.go NormalizeTaints # compatibility alias retained for spec consumers
+internal/spec/spec_alias.go ToleratesAll # compatibility alias retained for spec consumers
+internal/tool/gotool/analyze.go Analyze # offline Go tool analysis helper used by tests and embedders
+internal/trap/runtime/poller.go PollInterval # trap polling time helper used by runtime tests
+internal/trap/runtime/poller.go PollDeadline # trap polling time helper used by runtime tests
+internal/trap/runtime/poller.go PollExpired # trap polling time helper used by runtime tests
+internal/trap/runtime/poller.go PollTimeoutError # trap polling time helper used by runtime tests
+internal/trap/spec/registry.go Types # registry introspection helper used by planner tests and tooling
+internal/worker/runner/daemon_clients.go NewStubRegistryClient # legacy/test registry and publisher seam retained for worker runner tests
+internal/worker/runner/daemon_clients.go NewDaprRegistryClient # legacy/test registry and publisher seam retained for worker runner tests
+internal/worker/runner/daemon_clients.go stubRegistryClient.RegisterProcess # legacy/test registry and publisher seam retained for worker runner tests
+internal/worker/runner/daemon_clients.go stubRegistryClient.Heartbeat # legacy/test registry and publisher seam retained for worker runner tests
+internal/worker/runner/daemon_clients.go stubRegistryClient.ReleaseSlot # legacy/test registry and publisher seam retained for worker runner tests
+internal/worker/runner/daemon_clients.go stubRegistryClient.ListProcesses # legacy/test registry and publisher seam retained for worker runner tests
+internal/worker/runner/daemon_clients.go NewDaprPubSubPublisher # legacy/test registry and publisher seam retained for worker runner tests
+internal/worker/runner/daemon_clients.go daprPubSubPublisher.PublishEvent # legacy/test registry and publisher seam retained for worker runner tests
+internal/worker/runner/sofa_worker_executor.go NewSofaBuiltinExecutors # in-process --dev worker executor constructor used by tests
+internal/worker/runner/sofa_worker_executor.go NewSofaBuiltinExecutorsWith # in-process --dev worker executor constructor used by tests
+internal/worker/spec/artifact.go artifactValue # test helper for non-host artifact cty value parity
+nib/actor/gen/registry/logic.go NewRegistryLogic # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/gen/task/logic.go NewTaskDomain # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/gen/task/logic.go NewTaskLogic # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go persistedRegistryState.clone # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go persistedRegistryState.ensureMaps # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go NewProcessRegistryActor # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.Type # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.now # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.SetStateManager # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.RegisterProcess # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go validateRegisterProcess # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.upsertRegisteredProcess # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.Heartbeat # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.ReportSuspect # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.ClaimSlot # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go claimEvidenceSaturatedResponse # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go closedClaimResponse # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go firstAdmissionTiming # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go rememberClaimIssuance # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go claimIssuanceLegacy # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go claimIssuanceFull # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go claimIssuanceRelevant # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go pruneClaimIssuances # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go pruneClosedClaims # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go closeClaim # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go validateClaimSlot # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.reuseExistingLeaseLocked # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.persistGrantedLeaseLocked # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.queuePendingClaimLocked # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go leaseResponse # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go allocatedDevicesForLease # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go hasHostCapableWorker # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go cloneStrings # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.ReleaseSlot # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.releaseWithoutLeaseLocked # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.ListProcesses # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.ReminderCall # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.sweepSuspectsLocked # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.prunePendingClaimsForSweepLocked # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.dispatchAsyncProbes # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.runSyncProbes # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.applyProbeOutcomes # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go errorText # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.probeInFlightGrace # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.applyProbeOutcomeLocked # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.ReportProbeResults # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.AckOutbox # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.publishPendingDeadAcksAsync # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go appendPendingDeadAckLocked # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go removePendingDeadAckLocked # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go notifyDeadTargets # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.removeLeaseLocked # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go purgeProcessLeasesLocked # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.effectiveActorID # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.loadState # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go ProcessRegistryActor.saveState # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go daprProber.Ping # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go daprDeadNotifier.NotifyWorkerDead # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go daprReminderScheduler.EnsureProbeReminder # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go mergeDeviceHealth # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/actor.go cloneAttributes # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/fastclock.go resolveLivenessOptions # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/fastclock.go firstPositive # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/fastclock.go firstPositiveInt # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go normalizeSchedulerAlg # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go resolveDemand # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go processCapacity # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go toInt64Clamped # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go leaseUsage # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go processAttributes # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go healthyGPUCount # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go ProcessRegistryActor.rankCandidates # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go rejectRankedCandidate # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go rankConstraintsFailed # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go placementOutcome.consider # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go flattenAssignments # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go affinityBonus # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go staticAffinityScore # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go ProcessRegistryActor.drainBlocks # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go mustAssign # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go satisfiableOnEmpty # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go ProcessRegistryActor.hostsClaimOnEmpty # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go ProcessRegistryActor.findDrainTarget # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go upsertPendingClaim # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go cloneRequestedDevices # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go cloneConstraints # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go cloneAffinities # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go pendingClaimsOldestFirst # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go ProcessRegistryActor.drainEligibleClaim # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go pendingClaimByKey # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go pendingClaimExists # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go removePendingClaim # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go ProcessRegistryActor.prunePendingClaims # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go ProcessRegistryActor.reconcileDrain # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go ProcessRegistryActor.ensureDrainReservation # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go clearDrainFor # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go deadSince # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go pruneDeadRecords # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go clonePendingQueue # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go cloneDrainReservation # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go supportsExecutorCapability # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/registry/scheduler.go normalizeSupportedExecutors # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/relay/bus.go WithClassifier # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/relay/bus.go WithRetryWait # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/relay/bus.go WithWorkers # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/relay/bus.go WithPublishTimeout # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/relay/bus.go NewInMemoryBus # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/relay/bus.go InMemoryBus.PublishOutbox # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/relay/bus.go InMemoryBus.PublishWake # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/relay/bus.go InMemoryBus.enqueue # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/relay/bus.go InMemoryBus.run # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/relay/bus.go InMemoryBus.execute # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/relay/bus.go InMemoryBus.jobDone # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/relay/bus.go InMemoryBus.Pending # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/relay/bus.go InMemoryBus.WaitIdle # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/relay/bus.go InMemoryBus.Close # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/relay/bus.go NewTurnLockedInvoker # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/relay/bus.go turnLockedInvoker.InvokeActor # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/relay/bus.go turnLockedInvoker.acquireTurn # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/relay/bus.go turnLockedInvoker.releaseTurn # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actor/task/domain/state.go NewState # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/envelope.go SortedKeys # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/envelope.go SeqTail # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/envelope.go SeqPrepend # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go NewMemStateManager # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go newMemStateManager # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemStateManager.SimulateDeactivate # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemStateManager.Add # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemStateManager.Get # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemStateManager.Set # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemStateManager.SetWithTTL # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemStateManager.set # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemStateManager.Remove # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemStateManager.Contains # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemStateManager.Save # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemStateManager.Flush # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemStateManager.Keys # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemStateManager.lookup # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go reminderKey.String # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go NewMemReminderScheduler # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemReminderScheduler.RegisterReminder # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemReminderScheduler.UnregisterReminder # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemReminderScheduler.Registered # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemReminderScheduler.RegisteredFor # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemReminderScheduler.ReminderFor # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemReminderScheduler.Unregistered # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemReminderScheduler.TriggerReminder # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemReminderScheduler.TriggerReminderFor # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemReminderScheduler.Triggered # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go NewMemPublisher # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemPublisher.PublishOutbox # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemPublisher.PublishWake # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemPublisher.PublishedOutbox # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemPublisher.PublishedWake # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go NewMemHarness # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemHarness.StateManager # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemHarness.ReminderScheduler # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemHarness.Publisher # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemHarness.Fallback # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemHarness.FallbackDeliveries # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemHarness.TriggerReminder # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/actorrt/mem_harness.go MemHarness.OutOfOrderDeliveries # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/artifact/pin.go SystemPinHolder # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/checkpoint/record.go CloneRecords # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/checkpoint/snapshot.go NewSnapshotStore # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/daprhost/components.go WriteComponents # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/daprhost/manager.go Manager.GRPCAddress # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/daprhost/manager.go Manager.HTTPAddress # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/daprhost/manager.go Manager.SchedulerAddress # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/daprhost/manager.go Manager.Client # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/daprhost/manager.go resolveBinary # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/daprhost/state_manager.go cachedStateManager.stagedSnapshot # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/harness/runtime/client.go NewGRPCClientOpener # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/harness/runtime/client.go NewLocalSubprocessOpener # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/harness/runtime/client.go NewLocalSubprocessOpenerWithOptions # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/harness/runtime/client.go NewClientConfig # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/harness/runtime/client.go NewOpenerFromClientConfig # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/harness/runtime/client.go IsUnsupportedCapability # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/harness/runtime/client.go IsSessionNotFound # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/harness/runtime/client.go hasErrorCategory # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/harness/runtime/llm_proxy.go MaterializeProviderConfigForLLMProxy # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/harness/runtime/llm_proxy.go NewLLMProxyHTTPClient # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/llmproxy/client.go NewHTTPClient # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/llmproxy/client.go Endpoint.NewHTTPClient # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/llmproxy/client.go Endpoint.NewRequest # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/llmproxy/client.go validateEndpointRequest # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/llmproxy/client.go parseOriginPath # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/llmproxy/client.go endpointURLHost # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/llmproxy/types.go validateVirtualToken # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/llmproxy/types.go validateSocketPath # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/protocol/table.go DefaultTables # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/protocol/validate.go ValidateAllTables # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/protocol/validate.go ValidateTables # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/protocol/validate.go validateOutboxTables # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/protocol/validate.go validateOutboxTransition # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/protocol/validate.go validateOutboxVerdictDirective # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/protocol/validate.go validateMergeTables # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/protocol/validate.go validateSingleEpochReworkIncrement # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/protocol/validate.go validateLateResponseImmunity # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/protocol/validate.go mergeTransitionHasSideEffects # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/protocol/validate.go validOutboxState # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/protocol/validate.go validAckVerdict # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/protocol/validate.go validMergeTrackState # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sandbox/runtime/capped_buffer.go EnsureCapturedStdioBuffer # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sandbox/runtime/devices.go NormalizeAllocatedDevices # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sandbox/runtime/devices.go HostDeviceVisibilityEnv # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sandbox/runtime/devices.go ApplyHostDeviceVisibility # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sandbox/runtime/podman.go PodmanEngine.tlsRoot # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sandbox/runtime/test_seams.go NodeReapScript # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sandbox/runtime/test_seams.go NodeContainerBlockingScriptBody # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sandbox/runtime/test_seams.go IsolatedNestingBackingImagePath # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/cpuset.go NewCPUSet # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/cpuset.go ParseCPUSet # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/cpuset.go addCPUSetToken # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/cpuset.go addSingleCPU # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/cpuset.go addCPURange # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/cpuset.go validCPUToken # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/cpuset.go CPUSet.String # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/cpuset.go CPUSet.Add # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/cpuset.go CPUSet.Remove # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/cpuset.go CPUSet.Contains # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/cpuset.go CPUSet.Len # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/cpuset.go CPUSet.Clone # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/cpuset.go CPUSet.Slice # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/cpuset.go CPUSet.Equals # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/cpuset.go CPUSet.Union # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/cpuset.go CPUSet.Intersection # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/cpuset.go CPUSet.Difference # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/device_accounter.go DeviceAccounter.Allocated # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/scoring.go SelectCandidate # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sched/scoring.go betterCandidate # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/server/decision_store_file.go NewFileDecisionStore # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/server/server.go Server.SetAppAPIToken # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/server/server.go Server.PublicHandler # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/server/server.go Server.InternalHandler # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/server/server.go Server.InternalService # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/server/server.go Server.Hub # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/server/server.go Server.RelayBus # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/server/server.go Server.Start # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/server/server.go Server.StopPublic # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/session/read_budget.go IsExemptProtocolTool # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/session/recent_diary.go CheckpointDiaryFromRecord # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/session/watchdog.go RetryExecutor.RunTurnWithRetryAndWatchdog # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/spec/response.go ToolResponse.Validate # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/spec/taints.go NormalizeTaints # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/sysinfo/cdi.go CDIOptions.ReportDevices # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/tool/runtime/ipc.go perCallResultChannel.HostDir # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/tool/runtime/stream.go newRedactingLineStreamer # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+pkg/harnessplugin/plugin.go ScrubPluginEnv # public plugin SDK entrypoint consumed by external harness plugin modules
+pkg/harnessplugin/plugin.go Serve # public plugin SDK entrypoint consumed by external harness plugin modules
+pkg/harnessplugin/plugin.go containerTCPPortFromEnv # public plugin SDK entrypoint consumed by external harness plugin modules
+pkg/harnessplugin/plugin.go prepareContainerTCPConfig # public plugin SDK entrypoint consumed by external harness plugin modules
+pkg/harnessplugin/plugin.go serveContainerTCP # public plugin SDK entrypoint consumed by external harness plugin modules
+pkg/harnessplugin/plugin.go negotiateProtocolVersion # public plugin SDK entrypoint consumed by external harness plugin modules
+pkg/harnessplugin/plugin.go generateServerCert # public plugin SDK entrypoint consumed by external harness plugin modules

@@ -26,6 +26,7 @@ import (
 )
 
 var _ blob.Store = (*Store)(nil)
+var _ blob.KeyLister = (*Store)(nil)
 
 func sha256Of(data []byte) string {
 	sum := sha256.Sum256(data)
@@ -623,6 +624,67 @@ func TestStoreGetStatAndTamperDetection(t *testing.T) {
 		require.NotNil(t, fake.lastGetBody)
 		assert.True(t, fake.lastGetBody.isClosed(), "Get must close body on missing/invalid metadata %v", badMeta)
 	}
+}
+
+func TestStoreListPaginationBoundaryAndKeyPrefix(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeS3Client()
+	fake.listPageLimit = 1
+	store, err := newStoreWithClient(Config{Bucket: "bkt", KeyPrefix: "tenant-a"}, fake)
+	require.NoError(t, err)
+
+	seed := []string{
+		"tenant-a/runs/run-1/b.json",
+		"tenant-a/runs/run-1/a.json",
+		"tenant-a/runs/run-10/c.json",
+		"tenant-a/task-1/ckpt.json",
+		"tenant-a2/runs/run-1/d.json",
+	}
+	for _, key := range seed {
+		fake.objects[key] = &storedObject{data: []byte("x")}
+	}
+
+	cases := []struct {
+		name   string
+		prefix string
+		want   []string
+	}{
+		{
+			name:   "scoped prefix with key prefix strips tenant root and sorts",
+			prefix: "runs/run-1/",
+			want:   []string{"runs/run-1/a.json", "runs/run-1/b.json"},
+		},
+		{
+			name:   "empty prefix lists only tenant keys",
+			prefix: "",
+			want: []string{
+				"runs/run-1/a.json",
+				"runs/run-1/b.json",
+				"runs/run-10/c.json",
+				"task-1/ckpt.json",
+			},
+		},
+		{
+			name:   "missing prefix returns empty",
+			prefix: "runs/missing/",
+			want:   []string{},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, listErr := store.List(ctx, tc.prefix)
+			require.NoError(t, listErr)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	_, err = store.List(ctx, "/")
+	assert.ErrorIs(t, err, blob.ErrInvalidKey)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = store.List(canceled, "")
+	assert.ErrorIs(t, err, context.Canceled)
 }
 
 func TestStoreDeletePrefixPaginationAndBoundaryIsolation(t *testing.T) {

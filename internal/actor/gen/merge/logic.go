@@ -42,11 +42,6 @@ const noneValue = "none"
 // Config is the runtime configuration specialised to this actor's states.
 type Config = actorrt.Config[MergeCtrl, MergeDomain]
 
-// NewMergeDomain returns an empty merge domain.
-func NewMergeDomain() MergeDomain {
-	return mergedomain.NewState()
-}
-
 var (
 	// ErrNilRequest rejects an empty request on a facade that needs one.
 	ErrNilRequest = errors.New("merge: request is nil")
@@ -238,11 +233,6 @@ type MergeLogic struct {
 }
 
 var _ MergeDomainLogic = (*MergeLogic)(nil)
-
-// NewMergeLogic returns the production logic wired to the wall clock.
-func NewMergeLogic(st *staging) *MergeLogic {
-	return NewMergeLogicWithClock(st, nil)
-}
 
 // NewMergeLogicWithClock returns logic with an injected clock so tests stay
 // deterministic.

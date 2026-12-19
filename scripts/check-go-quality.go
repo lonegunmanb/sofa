@@ -1,6 +1,7 @@
 //go:build ignore
 
 // Command check-go-quality runs a portable gofmt check, go vet, golangci-lint,
+// deadcode reachability (diffed against scripts/deadcode-allowlist.txt),
 // nibboundary (when nib/ is affected), and go test -count=1 across Windows,
 // macOS, and Linux (both host and container sandboxes) without requiring POSIX
 // sh or tripping on Windows core.autocrlf CRLF checkouts or .sofa* runtime
@@ -40,6 +41,53 @@ import (
 // needs a few seconds on a cold cache; an endpoint that blackholes connections
 // fails after the dial timeout, well inside this bound.
 const moduleWarmupTimeout = 60 * time.Second
+
+const (
+	deadcodeFallbackTool  = "golang.org/x/tools/cmd/deadcode@v0.54.0"
+	deadcodeAllowlistPath = "scripts/deadcode-allowlist.txt"
+)
+
+// deadcodeArgs returns the executable and arguments for the reachability gate.
+// A pre-installed `deadcode` on PATH is preferred; otherwise the pinned tool
+// version is resolved through `go run`.
+func deadcodeArgs() (string, []string) {
+	if bin, err := exec.LookPath("deadcode"); err == nil {
+		return bin, []string{"./cmd/sofa", "./cmd/nib"}
+	}
+	return "go", []string{"run", deadcodeFallbackTool, "./cmd/sofa", "./cmd/nib"}
+}
+
+// runDeadcodeCheck runs `deadcode ./cmd/sofa ./cmd/nib` and fails when an
+// unlisted unreachable function appears or an allowlist entry is stale.
+func runDeadcodeCheck(env []string) error {
+	bin, args := deadcodeArgs()
+	cmd := exec.Command(bin, args...)
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("deadcode (%s): %w: %s", bin, err, strings.TrimSpace(stderr.String()))
+	}
+	findings, err := gatequality.ParseDeadcodeOutput(stdout.String())
+	if err != nil {
+		return fmt.Errorf("parse deadcode output: %w", err)
+	}
+	rawAllowlist, err := os.ReadFile(filepath.FromSlash(deadcodeAllowlistPath))
+	if err != nil {
+		return fmt.Errorf("read %s: %w", deadcodeAllowlistPath, err)
+	}
+	entries, err := gatequality.ParseDeadcodeAllowlist(string(rawAllowlist))
+	if err != nil {
+		return err
+	}
+	report := gatequality.DiffDeadcode(findings, entries)
+	if !report.OK() {
+		return fmt.Errorf("%s", report.Error())
+	}
+	fmt.Fprintf(os.Stderr, "check-go-quality: deadcode gate passed (%d allowlisted unreachable function(s))\n", len(findings))
+	return nil
+}
 
 type qualityScope struct {
 	full           bool
@@ -634,6 +682,8 @@ func buildStaticChecks(env []string, scope qualityScope) ([]func() error, error)
 			})
 		}
 	}
+
+	checks = append(checks, func() error { return runDeadcodeCheck(env) })
 	return checks, nil
 }
 

@@ -89,50 +89,6 @@ func TestCancelFilterMatches(t *testing.T) {
 	}
 }
 
-func TestLatestStamp(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		name      string
-		epoch     uint64
-		latest    uint64
-		latestSHA string
-		noticeSHA string
-		succeeded bool
-		wantSHA   string
-		wantStamp bool
-	}{
-		{
-			name:  "same epoch success takes the newest tip",
-			epoch: 2, latest: 2, latestSHA: "shaNew", noticeSHA: "shaOld", succeeded: true,
-			wantSHA: "shaNew", wantStamp: true,
-		},
-		{
-			name:  "cross epoch success keeps its own sha",
-			epoch: 1, latest: 2, latestSHA: "shaNew", noticeSHA: "shaOld", succeeded: true,
-			wantSHA: "shaOld",
-		},
-		{
-			name:  "failure keeps its own sha",
-			epoch: 2, latest: 2, latestSHA: "shaNew", noticeSHA: "shaOld",
-			wantSHA: "shaOld",
-		},
-		{
-			name:  "blank latest tip keeps its own sha",
-			epoch: 2, latest: 2, latestSHA: "   ", noticeSHA: "shaOld", succeeded: true,
-			wantSHA: "shaOld",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			sha, stamped := domain.LatestStamp(tc.epoch, tc.latest, tc.latestSHA, tc.noticeSHA, tc.succeeded)
-			if sha != tc.wantSHA || stamped != tc.wantStamp {
-				t.Fatalf("LatestStamp() = (%q, %v), want (%q, %v)", sha, stamped, tc.wantSHA, tc.wantStamp)
-			}
-		})
-	}
-}
-
 func TestAdvanceLatestTarget(t *testing.T) {
 	t.Parallel()
 	cases := []struct {

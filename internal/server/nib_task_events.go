@@ -13,6 +13,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
@@ -97,7 +98,7 @@ func (s *Server) nibTaskEventClock() time.Time {
 	return time.Now().UTC()
 }
 
-func (s *Server) handleNibTaskEvent(_ context.Context, event task.TaskEvent) error {
+func (s *Server) handleNibTaskEvent(ctx context.Context, event task.TaskEvent) error {
 	if s == nil {
 		return nil
 	}
@@ -110,10 +111,78 @@ func (s *Server) handleNibTaskEvent(_ context.Context, event task.TaskEvent) err
 		s.invalidateRunCache(stored.RunID)
 	}
 	s.publishNibTaskLog(stored)
-	if stored.Type == task.TaskEventTaskStarted {
+	switch stored.Type {
+	case task.TaskEventTaskStarted:
 		s.publishNibTaskRunningStatus(stored)
+	case "sofa.worker.outcome":
+		s.handleNibWorkerOutcomeDecision(ctx, stored)
+		s.publishNibWorkerOutcomeStatus(stored)
 	}
 	return nil
+}
+
+type nibWorkerOutcomeStatus struct {
+	Status        string `json:"status"`
+	OutcomeStatus string `json:"outcome_status"`
+}
+
+// publishNibWorkerOutcomeStatus publishes the terminal node_status frame immediately for nib
+// worker outcomes so the run detail view updates without waiting for reconcile.
+func (s *Server) publishNibWorkerOutcomeStatus(event task.TaskEvent) {
+	if s == nil || len(event.Payload) == 0 {
+		return
+	}
+	var payload nibWorkerOutcomeStatus
+	if err := json.Unmarshal(event.Payload, &payload); err != nil {
+		return
+	}
+	status, ok := nibWorkerOutcomeNodeStatus(payload)
+	if !ok || status == run.StatusWaitingHuman {
+		// WAITING_HUMAN is published by handleNibWorkerOutcomeDecision after persisting the card.
+		return
+	}
+	s.publishNibTaskStatus(event, status)
+}
+
+func nibWorkerOutcomeNodeStatus(payload nibWorkerOutcomeStatus) (run.NodeStatus, bool) {
+	if status, ok := outcomeStatusToNodeStatus(payload.OutcomeStatus); ok {
+		return status, true
+	}
+	return taskStatusToNodeStatus(payload.Status)
+}
+
+func outcomeStatusToNodeStatus(raw string) (run.NodeStatus, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(runner.StatusSucceeded), "success":
+		return run.StatusSucceeded, true
+	case string(runner.StatusFailed), "failure":
+		return run.StatusFailed, true
+	case string(runner.StatusWaitingHuman):
+		return run.StatusWaitingHuman, true
+	case string(runner.StatusPaused):
+		return run.StatusPaused, true
+	case string(runner.StatusFallbackTriggered), "fallback":
+		return run.StatusFallbackTriggered, true
+	default:
+		return "", false
+	}
+}
+
+func taskStatusToNodeStatus(raw string) (run.NodeStatus, bool) {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case string(run.StatusSucceeded):
+		return run.StatusSucceeded, true
+	case string(run.StatusFailed):
+		return run.StatusFailed, true
+	case string(run.StatusWaitingHuman):
+		return run.StatusWaitingHuman, true
+	case string(run.StatusPaused):
+		return run.StatusPaused, true
+	case string(run.StatusFallbackTriggered):
+		return run.StatusFallbackTriggered, true
+	default:
+		return "", false
+	}
 }
 
 func (s *Server) handleNibTaskLogsPayload(ctx context.Context, raw []byte) error {
@@ -148,6 +217,10 @@ func (s *Server) publishNibTaskLog(event task.TaskEvent) {
 }
 
 func (s *Server) publishNibTaskRunningStatus(event task.TaskEvent) {
+	s.publishNibTaskStatus(event, run.StatusRunning)
+}
+
+func (s *Server) publishNibTaskStatus(event task.TaskEvent, status run.NodeStatus) {
 	if s == nil || s.hub == nil || strings.TrimSpace(event.RunID) == "" || strings.TrimSpace(event.NodeAddr) == "" {
 		return
 	}
@@ -161,7 +234,7 @@ func (s *Server) publishNibTaskRunningStatus(event task.TaskEvent) {
 		Kind:     "node_status",
 		RunID:    event.RunID,
 		NodeAddr: event.NodeAddr,
-		Status:   string(run.StatusRunning),
+		Status:   string(status),
 		Epoch:    event.Epoch,
 	})
 	if err != nil {
@@ -178,7 +251,23 @@ func (s *Server) publishNibTaskRunningStatus(event task.TaskEvent) {
 	})
 }
 
+func (s *Server) consumeNibWorkerClientFrame(frame nibclient.WSEvent) {
+	if frame.Topic != "" && frame.Topic != registry.DefaultWorkerEventsTopic {
+		return
+	}
+	if len(frame.Payload) == 0 {
+		return
+	}
+	_ = s.HandlePubSubEvent(context.Background(), registry.DefaultWorkerEventsTopic, frame.Payload)
+}
+
 func (s *Server) consumeNibClientFrame(frame nibclient.WSEvent) {
+	if frame.Topic == registry.DefaultWorkerEventsTopic {
+		if !s.cfg.DevMode {
+			s.consumeNibWorkerClientFrame(frame)
+		}
+		return
+	}
 	if frame.Topic != "" && frame.Topic != task.TopicTaskLogs {
 		return
 	}
@@ -768,6 +857,11 @@ func (s *Server) applyNibTaskRuntime(ctx context.Context, runID, canonical strin
 		return
 	}
 	events := query.Events
+	if snapshot, _ := s.nibTaskAuthoritative(ctx, scope.TaskID, scope.Generation); snapshot != nil && snapshot.Found {
+		if structured := structuredWorkerOutcomeFromEvents(events, scope, snapshot); structured != nil {
+			detail.Outcome = structured
+		}
+	}
 	digest := runtimeDigestFromTaskEvents(events)
 	if digest == nil {
 		return

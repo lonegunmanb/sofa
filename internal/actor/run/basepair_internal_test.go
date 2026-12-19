@@ -12,6 +12,21 @@ import (
 	"github.com/lonegunmanb/sofa/internal/plan"
 )
 
+// resolveWorkerBasePair resolves the (BasedSource, BaseSHA) dispatch pair as a single unit.
+// A BaseSHA already locked by a merge rework (or by persisted state) keeps its paired source and
+// only re-derives the source when the persisted one is empty, so the pair is never torn.
+func resolveWorkerBasePair(
+	rec *nodeStateRecord,
+	mat WorkerConfig,
+	resolveSHA func(basedSource string) (string, error),
+) (string, string, error) {
+	src, sha, _, err := resolveWorkerBasePairPending(rec, mat, func(basedSource string) (string, bool, error) {
+		sha, rerr := resolveSHA(basedSource)
+		return sha, false, rerr
+	})
+	return src, sha, err
+}
+
 // These cases pin the dispatch-side precedence of resolveWorkerBasePair, including the upstream refs
 // that are missing or whitespace-only.
 

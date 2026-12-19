@@ -10,9 +10,6 @@ import (
 // or release reminders.
 type PublicationDomain = domain.State
 
-// NewPublicationDomain returns an empty publication domain.
-func NewPublicationDomain() PublicationDomain { return domain.NewState() }
-
 // PublicationLogic is the hand-written decision boundary of the generated actor.
 // Every mutation delegates the real publication bookkeeping to the pure domain
 // package and maps the domain verdict onto the generated outcome enum, which is

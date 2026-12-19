@@ -106,10 +106,10 @@ type ArbitrationResumeDirective struct {
 	ArtifactsSHA256 string `json:"artifacts_sha256,omitempty"`
 }
 
-// commitSHAPattern matches the full lowercase 40-hex commit id the Git boundary emits.
-var commitSHAPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
+// commitSHAPattern matches the full lowercase 40-hex (SHA-1) or 64-hex (SHA-256) commit id the Git boundary emits.
+var commitSHAPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
 
-// ValidCommitSHA reports whether sha is a full lowercase 40-hex commit id.
+// ValidCommitSHA reports whether sha is a full lowercase 40-hex (SHA-1) or 64-hex (SHA-256) commit id.
 func ValidCommitSHA(sha string) bool {
 	return commitSHAPattern.MatchString(sha)
 }

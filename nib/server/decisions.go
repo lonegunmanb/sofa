@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -68,12 +68,7 @@ func (s *MemoryDecisionStore) List(_ context.Context) ([]client.Decision, error)
 		out = append(out, cloneDecision(item))
 	}
 	s.mu.RUnlock()
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].CreatedAt.Before(out[j].CreatedAt)
-		}
-		return out[i].ID < out[j].ID
-	})
+	sortDecisions(out)
 	return out, nil
 }
 
@@ -101,7 +96,8 @@ func (s *MemoryDecisionStore) Save(_ context.Context, decision client.Decision) 
 
 func cloneDecision(d client.Decision) client.Decision {
 	out := d
-	out.Answer = append(json.RawMessage(nil), d.Answer...)
+	out.Metadata = slices.Clone(d.Metadata)
+	out.Answer = slices.Clone(d.Answer)
 	return out
 }
 

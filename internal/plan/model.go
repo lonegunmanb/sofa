@@ -15,9 +15,7 @@ import (
 )
 
 var (
-	toolIDPattern        = regexp.MustCompile(`^tool_.+_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	mcpToolIDPattern     = regexp.MustCompile(`^mcp_tool_.+_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	mcpResourceIDPattern = regexp.MustCompile(`^mcp_resource_.+_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	toolIDPattern = regexp.MustCompile(`^tool_.+_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 	validNodeKinds = map[string]struct{}{
 		"source":            {},
@@ -187,16 +185,6 @@ func (p *Plan) PluginLock() *harness.PluginLockFile { return clonePluginLock(p.p
 // IsToolID reports whether value matches sofa's deterministic typed tool ID format.
 func IsToolID(value string) bool {
 	return toolIDPattern.MatchString(value)
-}
-
-// IsMCPToolID reports whether value matches sofa's deterministic MCP tool ID format.
-func IsMCPToolID(value string) bool {
-	return mcpToolIDPattern.MatchString(value)
-}
-
-// IsMCPResourceID reports whether value matches sofa's deterministic MCP resource ID format.
-func IsMCPResourceID(value string) bool {
-	return mcpResourceIDPattern.MatchString(value)
 }
 
 func validateNodes(nodes []NodeSpec) error {

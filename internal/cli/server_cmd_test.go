@@ -745,7 +745,7 @@ func TestNibWorkerListerBacksMCPCapacity(t *testing.T) {
 	}))
 	t.Cleanup(httpServer.Close)
 
-	lister := newNibWorkerLister(nibclient.New(httpServer.URL, "token"))
+	lister := configuredWorkerLister(nibclient.New(httpServer.URL, "token"), nil)
 	require.NotNil(t, lister)
 	srv, err := sofaserver.New(sofaserver.Config{DevMode: true, Workers: lister})
 	require.NoError(t, err)
@@ -1074,7 +1074,7 @@ func TestNibWorkPlaneStartRegistersOnceAndPropagatesRegistrationFailure(t *testi
 	require.NoError(t, plane.start(ctx))
 	require.Eventually(t, func() bool { return okRegistry.count() == 1 }, time.Second, 5*time.Millisecond)
 	plane.worker.Stop()
-	require.Error(t, plane.wait(ctx))
+	require.Error(t, waitDevServer(ctx, nil, plane))
 	assert.Equal(t, 1, okRegistry.count(), "embedded worker must register exactly once")
 
 	failingRegistry := &recordingWorkerRegistry{failAt: 1}

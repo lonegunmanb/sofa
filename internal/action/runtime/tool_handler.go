@@ -132,8 +132,7 @@ type toolActionHandler struct {
 	containerCompiler ToolCompiler
 }
 
-// NewToolHandler builds the `action "tool"` handler. Registration in BuiltinHandlers is
-// owned by slice 049d.
+// NewToolHandler builds the `action "tool"` handler.
 func NewToolHandler(opts ToolHandlerOptions) Handler {
 	return &toolActionHandler{
 		opts:              opts,

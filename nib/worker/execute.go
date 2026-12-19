@@ -329,6 +329,7 @@ func scrubOutcome(outcome executor.Outcome, sec *secrets.ResolvedSecrets) execut
 	refs := make([]model.ArtifactRef, len(outcome.ArtifactRefs))
 	for index, ref := range outcome.ArtifactRefs {
 		ref.Name = sec.Scrub(ref.Name)
+		ref.RelPath = sec.Scrub(ref.RelPath)
 		ref.BlobKey = sec.Scrub(ref.BlobKey)
 		ref.Digest = sec.Scrub(ref.Digest)
 		refs[index] = ref

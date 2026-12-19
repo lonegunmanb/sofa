@@ -429,7 +429,7 @@ func NewRunActor(opts RunOptions) *RunActor {
 	if strings.TrimSpace(opts.EventsTopic) == "" {
 		opts.EventsTopic = DefaultRunEventsTopic
 	}
-	if opts.NodeController == nil && opts.ClientProvider != nil {
+	if opts.NodeController == nil && opts.ClientProvider != nil && opts.NibClient == nil && opts.NibBridge == nil {
 		opts.NodeController = NewDaprNodeController(opts.ClientProvider)
 	}
 	if opts.MergeController == nil && opts.ClientProvider != nil {
@@ -952,7 +952,9 @@ func (a *RunActor) publishNodeStateEvent(ctx context.Context, runID string, rec 
 	if trimmed := strings.TrimSpace(errMsg); trimmed != "" {
 		payload["error"] = trimmed
 	}
-	if err := a.opts.EventPublisher.PublishEvent(ctx, a.opts.PubSubName, a.opts.EventsTopic, payload); err != nil {
+	pubCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultRelayPublishTimeout)
+	defer cancel()
+	if err := a.opts.EventPublisher.PublishEvent(pubCtx, a.opts.PubSubName, a.opts.EventsTopic, payload); err != nil {
 		logRunEventPublishFailure("node_status", runID, err)
 	}
 }
@@ -985,7 +987,9 @@ func (a *RunActor) publishTopologyChangedEvent(ctx context.Context, runID string
 		"epoch":  int(snapshot.Epoch),
 		"ts":     runEventTimestamp(a.opts.Clock()),
 	}
-	if err := a.opts.EventPublisher.PublishEvent(ctx, a.opts.PubSubName, a.opts.EventsTopic, payload); err != nil {
+	pubCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultRelayPublishTimeout)
+	defer cancel()
+	if err := a.opts.EventPublisher.PublishEvent(pubCtx, a.opts.PubSubName, a.opts.EventsTopic, payload); err != nil {
 		logRunEventPublishFailure("topology_changed", runID, err)
 	}
 }
@@ -5494,21 +5498,6 @@ func isSerializedMergeSource(st *persistedRunState, source string) bool {
 	return rec != nil && rec.Kind == "serialized_worker"
 }
 
-// resolveWorkerBasePair resolves the (BasedSource, BaseSHA) dispatch pair as a single unit.
-// A BaseSHA already locked by a merge rework (or by persisted state) keeps its paired source and
-// only re-derives the source when the persisted one is empty, so the pair is never torn.
-func resolveWorkerBasePair(
-	rec *nodeStateRecord,
-	mat WorkerConfig,
-	resolveSHA func(basedSource string) (string, error),
-) (string, string, error) {
-	src, sha, _, err := resolveWorkerBasePairPending(rec, mat, func(basedSource string) (string, bool, error) {
-		sha, rerr := resolveSHA(basedSource)
-		return sha, false, rerr
-	})
-	return src, sha, err
-}
-
 // resolveWorkerBasePairPending is resolveWorkerBasePair with an out-of-turn resolver: the resolver
 // may report that the node is now suspended on a pending Git operation instead of answering. In
 // that case the pair is left unresolved and the caller must not pin, anchor or dispatch the node.
@@ -8399,13 +8388,6 @@ func nibResumeRequestForNode(rec *nodeStateRecord) (NibResumeRequest, bool) {
 	}, true
 }
 
-// recordNibTaskResumed CAS-applies an accepted resume reply. A reply that lost the race to a newer
-// generation, control version, pause intent or decision key is discarded instead of rolling back.
-func (a *RunActor) recordNibTaskResumed(ctx context.Context, canon string, req NibResumeRequest, status model.TaskStatus) error {
-	_, err := a.recordNibTaskResumedOutcome(ctx, canon, req, status)
-	return err
-}
-
 func (a *RunActor) recordNibTaskResumedOutcome(ctx context.Context, canon string, req NibResumeRequest, status model.TaskStatus) (bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -9344,11 +9326,14 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 	a.markRunDeleted(ctx, inputs.runID)
 
 	if a.opts.EventPublisher != nil {
-		_ = a.opts.EventPublisher.PublishEvent(ctx, a.opts.PubSubName, a.opts.EventsTopic, map[string]any{
+		pubCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultRelayPublishTimeout)
+		err := a.opts.EventPublisher.PublishEvent(pubCtx, a.opts.PubSubName, a.opts.EventsTopic, map[string]any{
 			"run_id":     inputs.runID,
 			"status":     RunStatusDeleted,
 			"updated_at": a.opts.Clock(),
 		})
+		cancel()
+		logRunEventPublishFailure("run_deleted", inputs.runID, err)
 	}
 	return &DeleteRunResp{
 		Deleted:         true,

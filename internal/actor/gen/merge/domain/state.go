@@ -205,17 +205,6 @@ type State struct {
 	ArtifactPins            map[string]ArtifactPin       `json:"artifact_pins,omitempty"`
 }
 
-// NewState returns an empty merge domain.
-func NewState() State {
-	return State{
-		Tickets:                 make(map[string]Ticket),
-		Queue:                   make([]string, 0),
-		RegisteredMergeBranches: make(map[string]bool),
-		AckObligations:          make(map[string]AckObligation),
-		ArtifactPins:            make(map[string]ArtifactPin),
-	}
-}
-
 // Clone returns a deep copy of the domain.
 func (s State) Clone() State {
 	out := s

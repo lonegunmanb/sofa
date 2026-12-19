@@ -415,7 +415,7 @@ func qcAckOutcomeForInterleavedAdoption(t *testing.T, mode string) {
 		genA    = uint64(11)
 		genZ    = uint64(22)
 	)
-	dom := qcAdoptState(t, gendomain.NewState(), ticketZ, taskZ, genZ,
+	dom := qcAdoptState(t, gendomain.State{}, ticketZ, taskZ, genZ,
 		model.TaskStatusSucceeded, "succeeded", testSHA1, testSHA1, fixedNow)
 	dom = qcAddRunning(t, dom, ticketA, taskA, genA, fixedNow.Add(2*time.Second))
 	ctrl := genmerge.MergeCtrl{
@@ -500,7 +500,7 @@ func qcRecoverMixedState(t *testing.T, ackFails bool) {
 		genA    = uint64(11)
 		genB    = uint64(22)
 	)
-	dom := qcAdoptState(t, gendomain.NewState(), ticketA, taskA, genA,
+	dom := qcAdoptState(t, gendomain.State{}, ticketA, taskA, genA,
 		model.TaskStatusSucceeded, "succeeded", testSHA1, testSHA1, fixedNow)
 	dom = qcAddRunning(t, dom, ticketB, taskB, genB, fixedNow.Add(2*time.Second))
 	ctrl := genmerge.MergeCtrl{
@@ -583,7 +583,7 @@ func qcTwoPendingAckRig(t *testing.T) *mergeRig {
 		genA    = uint64(11)
 		genB    = uint64(22)
 	)
-	dom := qcAdoptState(t, gendomain.NewState(), ticketA, taskA, genA,
+	dom := qcAdoptState(t, gendomain.State{}, ticketA, taskA, genA,
 		model.TaskStatusSucceeded, "succeeded", testSHA1, testSHA1, fixedNow)
 	dom = qcAdoptState(t, dom, ticketB, taskB, genB,
 		model.TaskStatusSucceeded, "succeeded", testSHA2, testSHA2, fixedNow.Add(time.Second))
@@ -749,7 +749,7 @@ func TestGeneratedMergeActor_RecoverDeliversEvictedTerminalNoticeOnce(t *testing
 		taskID   = "task-1"
 		gen      = uint64(7)
 	)
-	dom := qcAdoptState(t, gendomain.NewState(), ticketID, taskID, gen,
+	dom := qcAdoptState(t, gendomain.State{}, ticketID, taskID, gen,
 		model.TaskStatusSucceeded, "succeeded", testSHA2, testSHA2, fixedNow)
 	dom, _ = dom.AckAccepted(ticketID, fixedNow.Add(2*time.Second).UnixNano())
 	dom.Notices = nil
@@ -922,7 +922,7 @@ func TestGeneratedMergeActor_RecoverRetiresStaleSlotRetryReminderOnEmptyQueue(t 
 		DispatchPhase: "IDLE",
 		InFlight:      "none",
 		LatestEpoch:   2,
-	}, gendomain.NewState(), nil, 0)
+	}, gendomain.State{}, nil, 0)
 	require.NoError(t, rig.reminders.RegisterSlotRetryReminder(
 		rig.ctx, genmerge.ActorType, rig.actorID, genmerge.DefaultSlotRetryReminderName, time.Second, time.Second,
 	))
@@ -942,7 +942,7 @@ func TestGeneratedMergeActor_RecoverRetiresStaleSlotRetryReminderOnEmptyQueue(t 
 func TestGeneratedMergeActor_RecoverDispatchDoesNotReArmSlotRetryForEmptyQueue(t *testing.T) {
 	t.Parallel()
 	rig := newMergeRig(t)
-	dom := gendomain.NewState()
+	dom := gendomain.State{}
 	candidate := qcCandidate(t, "worker.a")
 	var ok bool
 	dom, ok = dom.Admit("ticket-a", testRunID, "task-a", 7, candidate, false, fixedNow.UnixNano())
