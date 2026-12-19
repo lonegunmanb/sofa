@@ -95,3 +95,10 @@
 | **`216b`** | [216b-chaos-controlplane-outbox-ack-green-and-latency-calibration.md](./216b-chaos-controlplane-outbox-ack-green-and-latency-calibration.md) | 控制面可靠性剩余 4 项 `Pending` 混沌用例全绿（0 `Pending`），完成快钟耗时标定（≤ 60s / ~2s 接管）并冻结 `tests/chaos/README.md`（SWU=11） | `216a` |
 | **`217`** | [217-external-module-shared-cluster-heterogeneous-acceptance.md](./217-external-module-shared-cluster-heterogeneous-acceptance.md) | 外部模块跨仓共享集群验收（独立 Go Module 仅 import `sofa/nib/...` 与 `sofa/pkg/...` 编译外部 executor 挂载至同一套 `nib worker`，与 `sofa` 混合并发派单验证 `SupportedExecutors` 与 GPU 异构隔离）（SWU=10） | `216b` |
 | **`218`** | [218-stage13-architecture-docs-and-final-quality-formal-chaos-gate.md](./218-stage13-architecture-docs-and-final-quality-formal-chaos-gate.md) | 更新 `AGENTS.md`、`nib/README.md` 与 `docs/stage13/README.md` 架构索引文档，执行全仓最终质量、形式化与混沌总门禁（SWU=5） | `217` |
+
+### 阶段 I：QC 可靠性与可观测性增强（`219`–`220`，编号避开 Stage 14 `232`+）
+
+| 切片编号 | 蓝图文档 | 核心交付范围（严格单领域闭环） | 前置依赖 |
+| :---: | :--- | :--- | :---: |
+| **`219`** | [219-qc-structured-nit-severity-and-realistic-trigger.md](./219-qc-structured-nit-severity-and-realistic-trigger.md) | `nib/session` + `internal/session` 引入一等非阻塞 `nit` 严重度与 `blocker` 必填 `realistic_trigger` 原子校验，并透传至 `sofa_qc_list_issues` 与 `duo_review` 仲裁提示词（#125，SWU=8） | 无（与 `220` 并行） |
+| **`220`** | [220-qc-verdict-summary-events-and-node-inspector-projection.md](./220-qc-verdict-summary-events-and-node-inspector-projection.md) | 每轮 QC 发射结构化 `qc_verdict_summary` 日志，桥接为 SEP-3415 `sofa.qc.verdict` 事件，并投影至 `NodeDetailResponse.qc_verdicts` 与 WebUI `NodeInspectorDrawer`（#126，SWU=10） | 无（与 `219` 并行） |
