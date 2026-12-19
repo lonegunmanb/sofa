@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -223,8 +225,53 @@ type issue112FailingBlobStore struct {
 	blob.Store
 }
 
+func (issue112FailingBlobStore) Stat(context.Context, string) (blob.ObjectMeta, error) {
+	return blob.ObjectMeta{}, blob.ErrNotFound
+}
+
 func (issue112FailingBlobStore) Put(context.Context, string, io.Reader, string) (blob.ObjectMeta, error) {
 	return blob.ObjectMeta{}, errors.New("simulated blob upload failure")
+}
+
+// issue112NibBackend mirrors production nib wiring: run snapshots carry the namespace, node
+// metadata is absent (cards live in nib), and the legacy decision projection stays empty.
+type issue112NibBackend struct {
+	Backend
+	state *run.GetRunStateResp
+}
+
+func (b *issue112NibBackend) GetRunState(context.Context, string) (*run.GetRunStateResp, error) {
+	if b.state == nil {
+		return nil, run.ErrRunNotFound
+	}
+	return b.state, nil
+}
+
+func (b *issue112NibBackend) GetNodeState(context.Context, string, string) (*run.GetNodeStateResp, error) {
+	return nil, run.ErrNodeNotFound
+}
+
+func (b *issue112NibBackend) ListDecisions(_ context.Context, runID string, _ *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {
+	return &run.ListDecisionsResp{RunID: runID}, nil
+}
+
+func issue112SeedWaitingHumanTask(t *testing.T, real *nibTestRealServer) {
+	t.Helper()
+	real.tasks.mu.Lock()
+	defer real.tasks.mu.Unlock()
+	real.tasks.tasks[nibTestTaskKey("task-112-1", 1)] = task.GetTaskResp{
+		Found:          true,
+		Status:         model.TaskStatusWaitingHuman,
+		Generation:     1,
+		Attempt:        1,
+		ControlVersion: 3,
+		Spec: model.TaskSpec{
+			TaskID:     "task-112-1",
+			Owner:      nibTestOwner("run-1", "worker.alpha"),
+			Executor:   "worker",
+			Generation: 1,
+		},
+	}
 }
 
 func issue112RequestDecisionPayload() nibWorkerOutcomePayload {
@@ -651,61 +698,278 @@ func TestIssue112_DecisionRequestedBroadcastOnWSHub(t *testing.T) {
 
 func TestIssue112_DecisionRequestedObservedByEventIngestor(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
-	now := issue112FixedTime
-	journal := mcpjournal.NewMemoryJournal()
-	journal.SetClock(func() time.Time { return now })
-	ingestor := mcpserver.NewEventIngestor(mcpserver.EventIngestorOptions{
-		Journal: journal,
-		Now:     func() time.Time { return now },
-	})
-	backend := &observationBackend{
-		state: &run.GetRunStateResp{RunID: "run-1", Namespace: "ns", Status: run.RunStatusRunning},
+	tests := []struct {
+		name                string
+		priorRunObservation bool
+	}{
+		{name: "live nib only card after prior run status", priorRunObservation: true},
+		{name: "live nib only card as first observation", priorRunObservation: false},
 	}
-	fake := &issue112FakeNibClient{}
-	srv := &Server{cfg: Config{NibClient: fake, Backend: backend}, mcpEvents: ingestor}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			issue112AssertNibOnlySEPFlow(t, tc.priorRunObservation)
+		})
+	}
+}
 
-	baseline, err := srv.runObservation(ctx, []byte(`{"run_id":"run-1"}`))
+func issue112AssertNibOnlySEPFlow(t *testing.T, priorRunObservation bool) {
+	t.Helper()
+	ctx := context.Background()
+	real := startRealNibTestServer(t, nil)
+	issue112SeedWaitingHumanTask(t, real)
+	journal := mcpjournal.NewMemoryJournal()
+	journal.SetClock(func() time.Time { return issue112FixedTime })
+
+	inner := &issue112NibBackend{state: &run.GetRunStateResp{
+		RunID:     "run-1",
+		Namespace: "team-a",
+		Status:    run.RunStatusWaitingHuman,
+		Nodes: []run.NodeRunSummary{{
+			Address:          "worker.alpha",
+			CanonicalAddress: "worker.alpha",
+			Kind:             "worker",
+			Status:           run.StatusWaitingHuman,
+			CurrentEpoch:     2,
+		}},
+	}}
+	caching := NewCachingBackend(inner, StateCacheOptions{})
+	client := nibclient.New(real.ts.URL, nibTestToken)
+	srv, err := New(Config{
+		PublicAddr: "127.0.0.1:0",
+		DevMode:    true,
+		NibClient:  client,
+		Backend:    caching,
+		MCPJournal: journal,
+	})
 	require.NoError(t, err)
-	require.NoError(t, ingestor.ObserveRun(ctx, baseline))
+	require.NotNil(t, srv.mcpEvents)
+
+	_, ch, ok := srv.hub.subscribe("run-1", map[string]struct{}{run.DefaultRunEventsTopic: {}}, nil)
+	require.True(t, ok)
+	if priorRunObservation {
+		require.NoError(t, srv.HandlePubSubEvent(ctx, run.DefaultRunEventsTopic, []byte(`{"run_id":"run-1","status":"WAITING_HUMAN"}`)))
+		baselineFrames := issue112ReadHubFrames(t, ch, 1)
+		require.Zero(t, issue112CountFrameType(baselineFrames, "decision_requested"))
+	}
+	tail, err := srv.mcpEvents.Poll(ctx, mcpserver.PollRequest{Name: mcpserver.EventDecisionRequested})
+	require.NoError(t, err)
+	priorCursor := tail.Cursor
+	require.NotEmpty(t, priorCursor)
+
+	outcome := issue112OutcomeEvent(t, "evt-live-1", issue112RequestDecisionPayload())
+	raw, err := json.Marshal(outcome)
+	require.NoError(t, err)
+	require.NoError(t, srv.HandlePubSubEvent(ctx, task.TopicTaskLogs, raw))
 
 	cardID := deterministicWorkerDecisionID("task-112-1", 1, 1)
-	backend.cards = []run.DecisionCard{{
-		CardID:    cardID,
-		RunID:     "run-1",
-		NodeAddr:  "worker.alpha",
-		Kind:      run.DecisionKindRequestDecision,
-		Status:    run.DecisionStatusPending,
-		Category:  session.DecisionCategoryArchitecture,
-		Tags:      []string{"storage", "db"},
-		HasWidget: true,
-	}}
-	require.NoError(t, srv.handleNibTaskEvent(ctx, issue112OutcomeEvent(t, "evt-112-observe", issue112RequestDecisionPayload())))
-	require.Len(t, fake.created, 1)
-	require.Equal(t, cardID, fake.created[0].ID)
+	_, found, err := real.store.Get(ctx, cardID)
+	require.NoError(t, err)
+	require.True(t, found)
+	frames := issue112ReadHubFrames(t, ch, 2)
+	require.Equal(t, 1, issue112CountFrameType(frames, "decision_requested"))
 
-	bootstrap, err := ingestor.Poll(ctx, mcpserver.PollRequest{Name: mcpserver.EventDecisionRequested})
-	require.NoError(t, err)
-	parts, err := mcpjournal.DecodeCursor(bootstrap.Cursor)
-	require.NoError(t, err)
-	fromStart := mcpjournal.EncodeCursor(parts.Epoch, 0)
-	page, err := ingestor.Poll(ctx, mcpserver.PollRequest{
+	page, err := srv.mcpEvents.Poll(ctx, mcpserver.PollRequest{
 		Name:   mcpserver.EventDecisionRequested,
-		Cursor: &fromStart,
+		Cursor: &priorCursor,
 	})
 	require.NoError(t, err)
 	require.Len(t, page.Events, 1)
 	require.Equal(t, "evt_decreq_run-1_"+cardID, page.Events[0].EventID)
 	require.Equal(t, mcpserver.EventDecisionRequested, page.Events[0].Name)
-
 	var data map[string]any
 	require.NoError(t, json.Unmarshal(page.Events[0].Data, &data))
 	require.Equal(t, cardID, data["card_id"])
 	require.Equal(t, "run-1", data["run_id"])
 	require.Equal(t, "worker.alpha", data["node_addr"])
-	require.Equal(t, "ns", data["namespace"])
+	require.Equal(t, "team-a", data["namespace"])
 	require.Equal(t, true, data["has_widget"])
-	require.Equal(t, fmt.Sprintf("/decisions/%s?run=run-1&node=worker.alpha", cardID), data["deeplink"])
+	_, hasWidgetHTML := data["widget_html"]
+	require.False(t, hasWidgetHTML)
+
+	replay := issue112OutcomeEvent(t, "evt-live-2", issue112RequestDecisionPayload())
+	raw, err = json.Marshal(replay)
+	require.NoError(t, err)
+	require.NoError(t, srv.HandlePubSubEvent(ctx, task.TopicTaskLogs, raw))
+	replayFrames := issue112ReadHubFrames(t, ch, 1)
+	require.Equal(t, "node_status", replayFrames[0].Type)
+	select {
+	case extra := <-ch:
+		t.Fatalf("unexpected hub frame after duplicate replay: %s", extra)
+	default:
+	}
+	again, err := srv.mcpEvents.Poll(ctx, mcpserver.PollRequest{
+		Name:   mcpserver.EventDecisionRequested,
+		Cursor: &priorCursor,
+	})
+	require.NoError(t, err)
+	require.Len(t, again.Events, 1)
+	require.Equal(t, page.Events[0].EventID, again.Events[0].EventID)
+	nextCursor := page.Cursor
+	tailPage, err := srv.mcpEvents.Poll(ctx, mcpserver.PollRequest{
+		Name:   mcpserver.EventDecisionRequested,
+		Cursor: &nextCursor,
+	})
+	require.NoError(t, err)
+	require.Empty(t, tailPage.Events)
+}
+
+func TestIssue112_DuplicateOutcomeDoesNotOverwritePersistedWidgetBlob(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	real := startRealNibTestServer(t, nil)
+	issue112SeedWaitingHumanTask(t, real)
+	store, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+	backend := &issue112NibBackend{state: &run.GetRunStateResp{
+		RunID:     "run-1",
+		Namespace: "default",
+		Status:    run.RunStatusWaitingHuman,
+		Nodes: []run.NodeRunSummary{{
+			Address:          "worker.alpha",
+			CanonicalAddress: "worker.alpha",
+			Kind:             "worker",
+			Status:           run.StatusWaitingHuman,
+			CurrentEpoch:     2,
+		}},
+	}}
+	client := nibclient.New(real.ts.URL, nibTestToken)
+	srv, err := New(Config{
+		PublicAddr: "127.0.0.1:0",
+		DevMode:    true,
+		NibClient:  client,
+		Backend:    backend,
+		BlobStore:  store,
+	})
+	require.NoError(t, err)
+	_, ch, ok := srv.hub.subscribe("run-1", map[string]struct{}{run.DefaultRunEventsTopic: {}}, nil)
+	require.True(t, ok)
+
+	const originalHTML = `<p>Original — 東京 & Zürich</p>`
+	const conflictingHTML = `<p>Conflicting replay</p>`
+	firstPayload := issue112RequestDecisionPayload()
+	firstPayload.DecisionRequest.WidgetHTML = originalHTML
+	raw, err := json.Marshal(issue112OutcomeEvent(t, "evt-widget-1", firstPayload))
+	require.NoError(t, err)
+	require.NoError(t, srv.HandlePubSubEvent(ctx, task.TopicTaskLogs, raw))
+
+	cardID := deterministicWorkerDecisionID("task-112-1", 1, 1)
+	sum := sha256.Sum256([]byte(originalHTML))
+	wantSHA := hex.EncodeToString(sum[:])
+	wantKey := fmt.Sprintf("runs/run-1/decisions/%s/widget.html", cardID)
+	saved, found, err := real.store.Get(ctx, cardID)
+	require.NoError(t, err)
+	require.True(t, found)
+	var savedMeta nibWorkerDecisionMetadata
+	require.NoError(t, json.Unmarshal(saved.Metadata, &savedMeta))
+	require.Equal(t, wantKey, savedMeta.WidgetBlobKey)
+	require.Equal(t, wantSHA, savedMeta.WidgetSHA256)
+	require.Empty(t, savedMeta.WidgetHTML)
+	require.True(t, savedMeta.HasWidget)
+
+	firstFrames := issue112ReadHubFrames(t, ch, 2)
+	require.Equal(t, 1, issue112CountFrameType(firstFrames, "decision_requested"))
+
+	secondPayload := issue112RequestDecisionPayload()
+	secondPayload.DecisionRequest.WidgetHTML = conflictingHTML
+	raw, err = json.Marshal(issue112OutcomeEvent(t, "evt-widget-2", secondPayload))
+	require.NoError(t, err)
+	require.NoError(t, srv.HandlePubSubEvent(ctx, task.TopicTaskLogs, raw))
+	conflictFrames := issue112ReadHubFrames(t, ch, 1)
+	require.Equal(t, "node_status", conflictFrames[0].Type)
+	select {
+	case extra := <-ch:
+		t.Fatalf("unexpected hub frame after duplicate conflict: %s", extra)
+	default:
+	}
+
+	persisted, err := client.ListDecisions(ctx)
+	require.NoError(t, err)
+	require.Len(t, persisted.Decisions, 1)
+	require.Equal(t, cardID, persisted.Decisions[0].ID)
+	after, found, err := real.store.Get(ctx, cardID)
+	require.NoError(t, err)
+	require.True(t, found)
+	var afterMeta nibWorkerDecisionMetadata
+	require.NoError(t, json.Unmarshal(after.Metadata, &afterMeta))
+	require.Equal(t, wantKey, afterMeta.WidgetBlobKey)
+	require.Equal(t, wantSHA, afterMeta.WidgetSHA256)
+
+	meta, err := store.Stat(ctx, wantKey)
+	require.NoError(t, err)
+	require.Equal(t, wantSHA, meta.SHA256)
+	rc, _, err := store.Get(ctx, wantKey, wantSHA)
+	require.NoError(t, err)
+	body, readErr := io.ReadAll(rc)
+	require.NoError(t, rc.Close())
+	require.NoError(t, readErr)
+	require.Equal(t, originalHTML, string(body))
+
+	public := httptest.NewServer(srv.PublicHandler())
+	t.Cleanup(public.Close)
+	ticketURL := fmt.Sprintf("%s/api/v1/runs/run-1/decisions/%s/widget-ticket", public.URL, cardID)
+	ticketReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ticketURL, nil)
+	require.NoError(t, err)
+	ticketResp, err := public.Client().Do(ticketReq)
+	require.NoError(t, err)
+	var minted struct {
+		Ticket string `json:"ticket"`
+	}
+	require.NoError(t, json.NewDecoder(ticketResp.Body).Decode(&minted))
+	require.NoError(t, ticketResp.Body.Close())
+	require.Equal(t, http.StatusOK, ticketResp.StatusCode)
+	require.NotEmpty(t, minted.Ticket)
+
+	widgetURL := fmt.Sprintf(
+		"%s/api/v1/runs/run-1/decisions/%s/widget?ticket=%s",
+		public.URL, cardID, url.QueryEscape(minted.Ticket),
+	)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, widgetURL, nil)
+	require.NoError(t, err)
+	resp, err := public.Client().Do(httpReq)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	widgetBody, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(widgetBody))
+	require.Equal(t, originalHTML, string(widgetBody))
+	require.Equal(t, ArtifactPreviewCSP, resp.Header.Get("Content-Security-Policy"))
+}
+
+func TestIssue112_DecisionRequestedDeepLinkRoundTripsDynamicAddress(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	hub := NewWSHub(defaultWSClientBuffer)
+	t.Cleanup(hub.Close)
+	_, ch, ok := hub.subscribe("run-1", map[string]struct{}{run.DefaultRunEventsTopic: {}}, nil)
+	require.True(t, ok)
+	fake := &issue112FakeNibClient{}
+	srv := &Server{cfg: Config{NibClient: fake}, hub: hub}
+	const dynamicAddr = "dynamic_worker.fanout[db&cache+#]"
+	event := issue112OutcomeEvent(t, "evt-address", issue112RequestDecisionPayload())
+	event.NodeAddr = dynamicAddr
+	require.NoError(t, srv.handleNibTaskEvent(ctx, event))
+	require.Len(t, fake.created, 1)
+
+	frames := issue112ReadHubFrames(t, ch, 2)
+	var requested *WSEvent
+	for index := range frames {
+		if frames[index].Type == "decision_requested" {
+			requested = &frames[index]
+		}
+	}
+	require.NotNil(t, requested)
+	var payload struct {
+		NodeAddr string `json:"node_addr"`
+		DeepLink string `json:"deeplink"`
+	}
+	require.NoError(t, json.Unmarshal(requested.Payload, &payload))
+	require.Equal(t, dynamicAddr, payload.NodeAddr)
+	parsed, err := url.Parse(payload.DeepLink)
+	require.NoError(t, err)
+	require.Empty(t, parsed.Fragment)
+	require.Equal(t, "run-1", parsed.Query().Get("run"))
+	require.Equal(t, dynamicAddr, parsed.Query().Get("node"))
+	require.Equal(t, "/decisions/"+fake.created[0].ID, parsed.Path)
 }
 
 func TestIssue112_Adversarial(t *testing.T) {
