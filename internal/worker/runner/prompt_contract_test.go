@@ -385,7 +385,7 @@ func TestBuildQCSystemPromptNilContainerNestingByteIdentical(t *testing.T) {
 ### QC protocol tools
 - Record every problem you find with 'sofa_qc_open_issues'.
 - Re-check repaired problems with 'sofa_qc_resolve_issues'.
-- You MUST call 'sofa_qc_submit_verdict' to end the round: 'pass' requires zero open issues; 'revise' requires at least one open issue.`)
+- You MUST call 'sofa_qc_submit_verdict' to end the round: 'pass' requires zero open 'blocker' issues ('nit'/'suggestion' issues may remain open); 'revise' requires at least one open 'blocker' issue with a concrete 'realistic_trigger'.`)
 
 	require.Equal(t, want, prompt)
 }

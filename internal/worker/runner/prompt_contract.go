@@ -495,8 +495,8 @@ func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 	b.WriteString("\n### QC protocol tools\n")
 	fmt.Fprintf(&b, "- Record every problem you find with `%s`.\n", session.ToolSofaQCOpenIssues)
 	fmt.Fprintf(&b, "- Re-check repaired problems with `%s`.\n", session.ToolSofaQCResolveIssues)
-	fmt.Fprintf(&b, "- You MUST call `%s` to end the round: `pass` requires zero open issues; "+
-		"`revise` requires at least one open issue.\n", session.ToolSofaQCSubmitVerdict)
+	fmt.Fprintf(&b, "- You MUST call `%s` to end the round: `pass` requires zero open `blocker` issues (`nit`/`suggestion` issues may remain open); "+
+		"`revise` requires at least one open `blocker` issue with a concrete `realistic_trigger`.\n", session.ToolSofaQCSubmitVerdict)
 	if in.QCLedger != nil {
 		fmt.Fprintf(&b, "- Inspect the current QC issue ledger read-only with `%s` (`status` defaults to `open`; use `all` to include resolved issues).\n",
 			toolSofaQCListIssues)
