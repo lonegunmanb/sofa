@@ -16,24 +16,6 @@ import (
 	"github.com/zclconf/go-cty/cty"
 )
 
-// NormalizeSkillDirectories validates and normalizes all known skill_directories
-// entries on worker, dynamic_worker, serialized_worker, qc, and arbitrator expert configs
-// across planned (and child modules), without mutating the input Plan.
-func NormalizeSkillDirectories(planned *Plan, source ArchiveSource) (*Plan, error) {
-	if planned == nil {
-		return nil, fmt.Errorf("plan is nil")
-	}
-	_, bundleDirs, err := collectBundleEntries(planned, source)
-	if err != nil {
-		return nil, err
-	}
-	normalized, _, err := normalizeAndCollectSkillDirectories(planned, source, bundleDirs)
-	if err != nil {
-		return nil, err
-	}
-	return normalized, nil
-}
-
 type skillNormalizer struct {
 	rootSourceDir string
 	moduleSources map[string]string // moduleBundlePath -> abs source dir

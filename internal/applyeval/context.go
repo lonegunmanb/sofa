@@ -312,31 +312,6 @@ func buildArbitratorValue(node plan.NodeSpec) cty.Value {
 	return cty.ObjectVal(attrs)
 }
 
-// SourceRuntimeValue constructs the runtime cty.Object for a source node.
-func SourceRuntimeValue(node plan.NodeSpec, state SourceRuntimeState) cty.Value {
-	return buildSourceValue(node, state, true)
-}
-
-// WorkerRuntimeValue constructs the runtime cty.Object for a completed worker node.
-func WorkerRuntimeValue(node plan.NodeSpec, res WorkerRuntimeResult) cty.Value {
-	return buildWorkerValue(node, res, true)
-}
-
-// DynamicWorkerRuntimeValue constructs the runtime cty.Object for a completed dynamic_worker node.
-func DynamicWorkerRuntimeValue(node plan.NodeSpec, res DynamicWorkerRuntimeResult) cty.Value {
-	return buildDynamicWorkerValue(node, res, true)
-}
-
-// SerializedWorkerRuntimeValue constructs the runtime cty.Object for a completed serialized_worker node.
-func SerializedWorkerRuntimeValue(node plan.NodeSpec, res SerializedWorkerRuntimeResult) cty.Value {
-	return buildSerializedWorkerValue(node, res, true)
-}
-
-// MergeRuntimeValue constructs the runtime cty.Object for a completed merge node.
-func MergeRuntimeValue(node plan.NodeSpec, res MergeRuntimeResult) cty.Value {
-	return buildMergeValue(node, res, true)
-}
-
 // ModuleRuntimeValue constructs the runtime cty.Object for a completed module's evaluated outputs.
 func ModuleRuntimeValue(outputs map[string]cty.Value) cty.Value {
 	if len(outputs) == 0 {

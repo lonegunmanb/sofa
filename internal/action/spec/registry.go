@@ -4,7 +4,6 @@
 package spec
 
 import (
-	"slices"
 	"sync"
 
 	"github.com/lonegunmanb/golden"
@@ -39,7 +38,6 @@ var (
 	registerOnce sync.Once
 	registryMu   sync.RWMutex
 	registry     = map[string]Entry{}
-	orderedTypes []string
 	builtinTypes = []Entry{
 		{Type: TypeTool, New: func() golden.Block { return &ToolAction{} }},
 		{Type: TypeGitPush, New: func() golden.Block { return &GitPushAction{} }},
@@ -67,7 +65,6 @@ func registerEntry(entry Entry) {
 		return
 	}
 	registry[entry.Type] = entry
-	orderedTypes = append(orderedTypes, entry.Type)
 	golden.RegisterBlock(entry.New())
 }
 
@@ -78,12 +75,4 @@ func Lookup(actionType string) (Entry, bool) {
 	defer registryMu.RUnlock()
 	entry, ok := registry[actionType]
 	return entry, ok
-}
-
-// Types returns the registered action types in registration order.
-func Types() []string {
-	Register()
-	registryMu.RLock()
-	defer registryMu.RUnlock()
-	return slices.Clone(orderedTypes)
 }

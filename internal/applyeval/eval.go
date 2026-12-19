@@ -268,27 +268,6 @@ func EvalSerializedWorker(
 	return out, nil
 }
 
-// EvalSerializedWorkerItem materializes exactly ONE slice by name, for dispatch-time
-// re-evaluation after the plan context advanced. Later slices are deliberately never
-// materialized: their deferred element expressions must not be evaluated before their
-// predecessor published (Stage 5 §3.2 "materialize only the ready slice").
-func EvalSerializedWorkerItem(
-	ctx *hcl.EvalContext,
-	node plan.NodeSpec,
-	name string,
-	defaults workerspec.InheritedWorkerDefaults,
-	opts ...EvalOption,
-) (workerspec.Config, error) {
-	cfg, unknown, err := EvalSerializedWorkerSlice(ctx, node, name, defaults, opts...)
-	if err != nil {
-		return workerspec.Config{}, err
-	}
-	if unknown {
-		return workerspec.Config{}, fmt.Errorf("%s serialized_worker workers is not known yet", node.Address)
-	}
-	return cfg, nil
-}
-
 // EvalSerializedWorkerSlice materializes one slice by name and reports whether the workers list
 // is currently readable at all. A deferred list is not an error: the caller parks the chain and
 // retries instead of failing a resumable run or evaluating a later slice early (§3.2).
@@ -493,19 +472,6 @@ func EvalMergeBase(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOption)
 		Gatekeepers:  gatekeepers,
 		Tolerations:  tolerations,
 	}, nil
-}
-
-// EvalReadyMerge evaluates a planned merge node and requires both upstream and sources
-// to be wholly known during apply.
-func EvalReadyMerge(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOption) (MaterializedMerge, error) {
-	mat, err := EvalMergeBase(ctx, node, opts...)
-	if err != nil {
-		return MaterializedMerge{}, err
-	}
-	if !mat.SourcesKnown {
-		return MaterializedMerge{}, fmt.Errorf("%s sources must be wholly known during apply", node.Address)
-	}
-	return mat, nil
 }
 
 func extractMergeSourcesSlice(val cty.Value, scope string) ([]string, bool, error) {

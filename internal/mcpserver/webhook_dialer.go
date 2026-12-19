@@ -76,9 +76,6 @@ func NewWebhookDialer(opts WebhookDialerOptions) *WebhookDialer {
 	return dialer
 }
 
-// DevMode reports whether loopback targets are permitted.
-func (d *WebhookDialer) DevMode() bool { return d != nil && d.devMode }
-
 // webhookDialError carries the SEP-3415 reason that the policy layer decided on, so the reason
 // survives while the underlying cause stays available for logs.
 type webhookDialError struct {

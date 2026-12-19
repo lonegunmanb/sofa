@@ -33,12 +33,6 @@ func NewGitPushHandler(adapter git.Adapter) Handler {
 
 func (h *gitPushHandler) Type() string { return actionspec.TypeGitPush }
 
-// BuiltinHandlers returns the host-side handlers owned by this package. Slice 049b and
-// 049c append their own handlers here.
-func BuiltinHandlers(adapter git.Adapter) []Handler {
-	return []Handler{NewGitPushHandler(adapter)}
-}
-
 type gitPushConfig struct {
 	fromCommitSHA  string
 	fromWorkBranch string

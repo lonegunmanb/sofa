@@ -37,26 +37,6 @@ func Display(planned *Plan) (string, error) {
 	return buffer.String(), nil
 }
 
-// DisplayValues formats a map of cty values with sensitivity redaction and unknown placeholders.
-func DisplayValues(values map[string]cty.Value) (string, error) {
-	view := make(map[string]any, len(values))
-	for name, value := range values {
-		displayed, err := displayValue(value)
-		if err != nil {
-			return "", fmt.Errorf("display value %q: %w", name, err)
-		}
-		view[name] = displayed
-	}
-	var buffer bytes.Buffer
-	encoder := json.NewEncoder(&buffer)
-	encoder.SetEscapeHTML(false)
-	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(view); err != nil {
-		return "", fmt.Errorf("encode values display: %w", err)
-	}
-	return buffer.String(), nil
-}
-
 // ContainsSensitiveValues reports whether planned or any nested child module
 // contains any value marked sensitive or any sensitive output.
 func ContainsSensitiveValues(planned *Plan) bool {
