@@ -45,7 +45,7 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 	}
 	appID := strings.TrimSpace(opts.AppID)
 	if appID == "" {
-		appID = "sofa-worker-" + processID
+		appID = "nib-worker-" + processID
 	}
 	if opts.Capacity.MaxConcurrency <= 0 {
 		opts.Capacity.MaxConcurrency = registry.DefaultWorkerMaxConcurrency

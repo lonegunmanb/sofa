@@ -581,9 +581,13 @@ func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.Task
 	if sidecarOpener == nil {
 		sidecarOpener = buildWorkerSidecarOpener(executors, opts.ToolCacheDir)
 	}
+	appID := strings.TrimSpace(opts.AppID)
+	if appID == "" && strings.TrimSpace(opts.ProcessID) != "" {
+		appID = "sofa-worker-" + strings.TrimSpace(opts.ProcessID)
+	}
 	return nibworker.NewTaskWorker(nibworker.Options{
 		ProcessID:        opts.ProcessID,
-		AppID:            opts.AppID,
+		AppID:            appID,
 		Executors:        executors,
 		SidecarOpener:    sidecarOpener,
 		SidecarEventSink: opts.SidecarEventSink,
