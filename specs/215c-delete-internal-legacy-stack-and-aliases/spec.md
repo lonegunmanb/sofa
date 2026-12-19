@@ -30,8 +30,9 @@ the new `nib` work plane / `TaskWorker` / `SofaWorkerExecutor` stack.
 | Modify | `internal/cli/worker_cmd.go`, `internal/cli/worker_cmd_test.go` | Wire `sofa worker` to `nib/worker.TaskWorker` + `SofaWorkerExecutor`/`SofaMergeTaskExecutor`; preserve all existing flags and capture seam behavior |
 | Modify | `internal/cli/server_cmd.go`, `internal/cli/server_cmd_test.go` | Remove co-located legacy `WorkerDaemon` construction/registration and legacy `NodeActor` factory; embedded `--dev` worker goes exclusively through `nib/worker.TaskWorker` |
 | Modify | `internal/examples/minimal_domain/` | Migrate runtime/backend/executor to canonical new-stack types so `TestMinimalDomainEndToEnd` remains green without legacy |
-| Modify | `internal/actor/run/`, `internal/server/`, `internal/worker/runner/` tests | Remove `legacybridge` usages; migrate canonical compatibility/behavior tests to new-stack seams and remove legacy-only scaffolding |
-| Modify | `internal/actor/run/legacy_decouple_215b_test.go` | Tighten boundary test to assert zero `internal/legacy` references repo-wide |
+| Modify | `internal/actor/run/`, `internal/server/`, `internal/worker/runner/` tests | Remove `legacybridge` usages; migrate canonical compatibility/behavior tests to `TaskWorker` + nib server/generated actor seams and real-Dapr restart/streaming coverage |
+| Modify | `internal/actor/run/legacy_decouple_215b_test.go` | Tighten boundary tests `TestSlice215cNoLegacyStackOrAliases`/`TestSlice215bNoNibInternalImports` to assert removed paths are absent and zero `internal/legacy` references remain repo-wide |
+| Modify | `scripts/deadcode-allowlist.txt`, `internal/gatequality/deadcode_test.go`, `.agents/skills/slice-sizing/SKILL.md` | Remove stale legacy references and justify post-deletion retained runtime/test surface so quality gate stays green |
 | Modify | `tests/arch/testdata/nib_dependency_snapshot.json` (if required) | Remove deleted legacy package entries so architecture snapshot remains reproducible |
 
 ## 4. Core Contracts & Acceptance Criteria

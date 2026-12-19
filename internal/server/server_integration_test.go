@@ -1244,9 +1244,10 @@ merge "integrate" {
 		_ = mgrCP.Stop(context.Background())
 	}()
 
-	require.NoError(t, wd.Start(ctx))
+	workerCancel := waitServerITWorkerRegistered(t, worker, regClient, ctx, nibPlane.dispatcher)
 	defer func() {
-		_ = wd.Stop(context.Background())
+		worker.Stop()
+		workerCancel()
 	}()
 
 	publicBase := "http://" + srv.PublicAddr()
@@ -1534,6 +1535,7 @@ merge "integrate" {
 	require.NoError(t, srv.StopPublic(drainCtx), "StopPublic must be idempotent")
 	require.NoError(t, srv.Stop(drainCtx))
 
-	require.NoError(t, wd.Stop(ctx))
+	worker.Stop()
+	workerCancel()
 	require.NoError(t, mgrCP.Stop(ctx))
 }
