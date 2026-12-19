@@ -365,7 +365,8 @@ func (d *runtimeDigest) clone() *runtimeDigest {
 		for i, v := range d.qcVerdicts {
 			cp := shardQCVerdict{epoch: v.epoch, summary: v.summary}
 			if v.summary.Issues != nil {
-				cp.summary.Issues = append([]runner.QCRoundVerdictIssueSummary(nil), v.summary.Issues...)
+				cp.summary.Issues = make([]runner.QCRoundVerdictIssueSummary, len(v.summary.Issues))
+				copy(cp.summary.Issues, v.summary.Issues)
 			}
 			out.qcVerdicts[i] = cp
 		}

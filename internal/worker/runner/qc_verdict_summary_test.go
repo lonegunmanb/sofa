@@ -30,7 +30,7 @@ func TestBuildAndParseQCRoundVerdictSummary(t *testing.T) {
 	require.Len(t, summary.Issues, 2, "resolved issues must be dropped")
 	assert.Equal(t, "blocker", summary.Issues[0].Severity)
 	assert.Equal(t, "suggestion", summary.Issues[1].Severity)
-	assert.False(t, summary.Timestamp.IsZero())
+	assert.True(t, summary.Timestamp.IsZero(), "the pure builder must not read the wall clock")
 
 	encoded, err := json.Marshal(summary)
 	require.NoError(t, err)

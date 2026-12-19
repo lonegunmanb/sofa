@@ -1361,7 +1361,13 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		)
 	}
 	if !boardOnly {
-		detail.QCVerdicts = s.projectNodeQCVerdicts(r.Context(), runID, canonical, detail.CurrentEpoch)
+		originalAddr := strings.TrimSpace(summary.Address)
+		if originalAddr == "" {
+			originalAddr = canonical
+		}
+		detail.QCVerdicts = s.projectNodeQCVerdictsForNode(
+			r.Context(), runID, canonical, originalAddr, sum, detail.CurrentEpoch,
+		)
 	}
 
 	writeJSON(w, http.StatusOK, detail)

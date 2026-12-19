@@ -153,8 +153,17 @@ func (h *WSHub) Publish(ev WSEvent) {
 		}
 	}
 	if ev.Topic == runner.EventsTopic && ev.Type == runner.QCVerdictSummaryKind {
-		h.observeQCVerdictFrame(ev)
+		h.scheduleQCVerdictFrame(ev)
 	}
+}
+
+// scheduleQCVerdictFrame copies the payload bytes and moves all verdict frame decoding and
+// conversion off Publish's delivery path.
+func (h *WSHub) scheduleQCVerdictFrame(ev WSEvent) {
+	payload := append(json.RawMessage(nil), ev.Payload...)
+	frame := ev
+	frame.Payload = payload
+	go h.observeQCVerdictFrame(frame)
 }
 
 func (h *WSHub) observeQCVerdictFrame(ev WSEvent) {

@@ -39,11 +39,10 @@ type QCRoundVerdictSummary struct {
 // BuildQCRoundVerdictSummary projects a QC verdict and its open issues into the compact summary.
 func BuildQCRoundVerdictSummary(round int, verdict session.QCVerdict, openIssues []session.QCIssue) QCRoundVerdictSummary {
 	out := QCRoundVerdictSummary{
-		Round:     round,
-		Decision:  strings.ToLower(strings.TrimSpace(verdict.Decision)),
-		Summary:   strings.TrimSpace(verdict.Summary),
-		Issues:    make([]QCRoundVerdictIssueSummary, 0, len(openIssues)),
-		Timestamp: time.Now().UTC(),
+		Round:    round,
+		Decision: strings.ToLower(strings.TrimSpace(verdict.Decision)),
+		Summary:  strings.TrimSpace(verdict.Summary),
+		Issues:   make([]QCRoundVerdictIssueSummary, 0, len(openIssues)),
 	}
 	for _, issue := range openIssues {
 		if issue.Resolved {
@@ -95,13 +94,15 @@ func (s *runState) emitQCVerdictSummary(verdict session.QCVerdict, openIssues []
 	if s == nil || s.req.OnEvent == nil {
 		return
 	}
+	now := time.Now().UTC()
 	summary := BuildQCRoundVerdictSummary(s.qcRound, verdict, openIssues)
+	summary.Timestamp = now
 	encoded, err := json.Marshal(summary)
 	if err != nil {
 		return
 	}
 	s.req.OnEvent(harnessruntime.Event{
-		TimestampUnixNano: time.Now().UnixNano(),
+		TimestampUnixNano: now.UnixNano(),
 		Kind:              EventKindQCVerdictSummary,
 		SessionRole:       "qc",
 		Round:             s.qcRound,
