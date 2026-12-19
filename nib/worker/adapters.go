@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/google/uuid"
@@ -127,26 +126,6 @@ func (c DaprTaskClient) EmitTaskEvent(ctx context.Context, event task.TaskEvent)
 		event.EventID = uuid.NewString()
 	}
 	return client.PublishEvent(ctx, daprhost.PubSubComponentName, task.TopicTaskLogs, event)
-}
-
-// DaprSidecarEventSink publishes sidecar streaming events on the shared Dapr PubSub boundary.
-type DaprSidecarEventSink struct {
-	ClientProvider DaprClientProvider
-}
-
-// EmitSidecarEvent publishes one sidecar streaming event to SidecarEventsTopic.
-func (s DaprSidecarEventSink) EmitSidecarEvent(ctx context.Context, event SidecarEvent) error {
-	if s.ClientProvider == nil {
-		return errors.New("nib worker: dapr client provider is nil")
-	}
-	client := s.ClientProvider()
-	if client == nil {
-		return errors.New("nib worker: dapr client unavailable")
-	}
-	if event.Timestamp.IsZero() {
-		event.Timestamp = time.Now().UTC()
-	}
-	return client.PublishEvent(ctx, daprhost.PubSubComponentName, SidecarEventsTopic, event)
 }
 
 // Checkpoint implements TaskClient.

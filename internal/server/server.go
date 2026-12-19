@@ -83,10 +83,6 @@ type Config struct {
 	MaxUploadBytes    int64
 	Backend           Backend
 	BlobStore         blob.Store
-	// BlobSigningKey overrides the derived capability signing key for /api/v1/blobs routes.
-	BlobSigningKey []byte
-	// BlobPresignTTL bounds the lifetime of a minted blob capability. Zero keeps the nib default.
-	BlobPresignTTL time.Duration
 	// Workers is the read-only ProcessRegistryActor boundary backing GET /api/v1/workers.
 	// A nil lister is a first-class 503 state (distributed mode without a reachable sidecar).
 	Workers WorkerLister
@@ -174,7 +170,6 @@ type Server struct {
 	hub                *WSHub
 	ticketSigner       *previewTicketSigner
 	uploadTicketSigner *planUploadTicketSigner
-	blobSigner         *blobCapabilitySigner
 	publicRouter       *chi.Mux
 	internalMux        *chi.Mux
 
@@ -266,10 +261,6 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	blobSigner, err := newBlobCapabilitySigner(cfg.BlobSigningKey, cfg.APIToken, cfg.Clock)
-	if err != nil {
-		return nil, err
-	}
 
 	s := &Server{
 		cfg:                cfg,
@@ -278,7 +269,6 @@ func New(cfg Config) (*Server, error) {
 		hub:                NewWSHub(defaultWSClientBuffer),
 		ticketSigner:       signer,
 		uploadTicketSigner: uploadTickets,
-		blobSigner:         blobSigner,
 		internalAddr:       strings.TrimSpace(cfg.InternalAddr),
 	}
 	s.appTokenValue.Store(cfg.AppAPIToken)
@@ -398,10 +388,6 @@ func (s *Server) mountPublicAPIRoutes(api chi.Router) {
 	// Build metadata is public, like /healthz: it carries no tenant data and lets operators
 	// verify which binary a deployment is actually running.
 	api.Get("/version", s.handleVersion)
-
-	// Zero-credential blob transfer: presign requires ******, while object transfer is
-	// authenticated by the minted capability token.
-	api.HandleFunc("/blobs/*", s.handleBlobPath)
 }
 
 func (s *Server) mountAuthedRunRoutes(authed chi.Router) {

@@ -72,23 +72,15 @@ type Capacity struct {
 
 // Options configures a TaskWorker.
 type Options struct {
-	ProcessID         string
-	AppID             string
-	Executors         executor.ExecutorRegistry
-	Capacity          Capacity
-	Taints            []string
-	HeartbeatInterval time.Duration
-	Registry          RegistryClient
-	Tasks             TaskClient
-	BlobStore         blob.Store
-	// SofaTaskAdapter opts a host into the Sofa run/node task adaptation:
-	// routing-derived log archiving and canonical task-scoped checkpoint keys.
-	// Generic nib workers leave this false.
-	SofaTaskAdapter bool
-	// TaskBlobStore resolves an authorized per-task blob store when no global
-	// BlobStore is configured. The resolver must return a store scoped to the
-	// exact task shard; nil leaves archival disabled.
-	TaskBlobStore      func(ctx context.Context, runID, nodeAddr string, epoch uint64) (blob.Store, error)
+	ProcessID          string
+	AppID              string
+	Executors          executor.ExecutorRegistry
+	Capacity           Capacity
+	Taints             []string
+	HeartbeatInterval  time.Duration
+	Registry           RegistryClient
+	Tasks              TaskClient
+	BlobStore          blob.Store
 	SecretResolver     secrets.SecretResolver
 	HostHelpers        map[string]HostHelperRegistration
 	LLMProxy           *LLMProxyOptions
@@ -96,19 +88,6 @@ type Options struct {
 	TaskEventSink      TaskEventSink
 	Clock              func() time.Time
 	OnProcessIDChanged func(oldID, newID string)
-	// DeviceProbe re-probes the host GPUs on a background cadence. Nil disables
-	// the health loop (for example on CPU-only nodes).
-	DeviceProbe func(ctx context.Context) ([]sched.NodeDeviceGroup, error)
-	// DeviceHealthInterval overrides the default 30s GPU re-probe cadence.
-	DeviceHealthInterval time.Duration
-	// Warnf receives non-fatal degradation warnings such as partial GPU probes.
-	Warnf func(format string, args ...any)
-	// SidecarManager overrides the worker's read-only sidecar manager (tests and embedded hosts).
-	SidecarManager *SidecarManager
-	// SidecarOpener forks live harness sessions for read-only sidecar asks.
-	SidecarOpener SidecarOpener
-	// SidecarEventSink publishes sidecar streaming events to sofa.node.sidecar.
-	SidecarEventSink SidecarEventSink
 }
 
 // TaskEventSink accepts fenced work-plane task events for one assignment.
@@ -226,7 +205,4 @@ type TaskWorker struct {
 	stopOnce            sync.Once
 	closeExecOnce       sync.Once
 	llmProxy            *llmproxy.Manager
-	devices             []sched.NodeDeviceGroup
-	registered          chan struct{}
-	sidecar             *SidecarManager
 }

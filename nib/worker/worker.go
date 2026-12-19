@@ -9,7 +9,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
-	"github.com/lonegunmanb/sofa/nib/devicehealth"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/worker/executor"
@@ -17,12 +16,6 @@ import (
 )
 
 // NewTaskWorker validates options and builds a worker with an empty active set.
-func (w *TaskWorker) warnf(format string, args ...any) {
-	if w != nil && w.opts.Warnf != nil {
-		w.opts.Warnf(format, args...)
-	}
-}
-
 func NewTaskWorker(opts Options) (*TaskWorker, error) {
 	if opts.Registry == nil {
 		return nil, ErrNoRegistryClient
@@ -68,16 +61,6 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 	if err != nil {
 		return nil, err
 	}
-	if opts.DeviceHealthInterval <= 0 {
-		opts.DeviceHealthInterval = DefaultDeviceHealthInterval
-	}
-	sidecar := opts.SidecarManager
-	if sidecar == nil {
-		sidecar = NewSidecarManager(SidecarManagerOptions{
-			Opener:    opts.SidecarOpener,
-			EventSink: opts.SidecarEventSink,
-		})
-	}
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	return &TaskWorker{
 		opts:          opts,
@@ -93,19 +76,10 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 		cancelRun:     cancelRun,
 		stopCh:        make(chan struct{}),
 		llmProxy:      llmProxy,
-		devices:       devicehealth.Clone(opts.Capacity.Devices),
-		registered:    make(chan struct{}),
-		sidecar:       sidecar,
 	}, nil
 }
 
-const (
-	executorCloseTimeout = 10 * time.Second
-	// DefaultDeviceHealthInterval is the default host GPU re-probe cadence.
-	DefaultDeviceHealthInterval = 30 * time.Second
-	// DefaultDeviceProbeTimeout bounds one GPU health probe.
-	DefaultDeviceProbeTimeout = 10 * time.Second
-)
+const executorCloseTimeout = 10 * time.Second
 
 func cloneMap(in map[string]string) map[string]string {
 	if in == nil {
@@ -172,21 +146,8 @@ func (w *TaskWorker) RegisterOnce(ctx context.Context) (*registry.RegisterProces
 	if resp != nil && resp.HeartbeatIntervalMs > 0 {
 		w.heartbeat = time.Duration(resp.HeartbeatIntervalMs) * time.Millisecond
 	}
-	select {
-	case <-w.registered:
-	default:
-		close(w.registered)
-	}
 	w.mu.Unlock()
 	return resp, nil
-}
-
-// Ready is closed once this worker has successfully registered at least once.
-func (w *TaskWorker) Ready() <-chan struct{} {
-	if w == nil {
-		return nil
-	}
-	return w.registered
 }
 
 func (w *TaskWorker) registerRequestLocked() *registry.RegisterProcessReq {
@@ -200,7 +161,7 @@ func (w *TaskWorker) registerRequestLocked() *registry.RegisterProcessReq {
 		TotalMemoryBytes:       w.opts.Capacity.TotalMemoryBytes,
 		AllocatableMemoryBytes: w.opts.Capacity.AllocatableMemoryBytes,
 		Attributes:             cloneMap(w.opts.Capacity.Attributes),
-		Devices:                devicehealth.Clone(w.devices),
+		Devices:                append([]sched.NodeDeviceGroup(nil), w.opts.Capacity.Devices...),
 		AllowHostSandbox:       w.opts.Capacity.AllowHostSandbox,
 		SupportedExecutors:     w.executors.SupportedExecutors(),
 		Taints:                 append([]string(nil), w.taints...),
@@ -213,21 +174,6 @@ func (w *TaskWorker) Start(ctx context.Context) error {
 		w.closeExecutors()
 		return err
 	}
-	loopCtx, loopCancel := context.WithCancel(ctx)
-	var healthDone chan struct{}
-	if w.opts.DeviceProbe != nil {
-		healthDone = make(chan struct{})
-		go func() {
-			defer close(healthDone)
-			w.deviceHealthLoop(loopCtx)
-		}()
-	}
-	defer func() {
-		loopCancel()
-		if healthDone != nil {
-			<-healthDone
-		}
-	}()
 	for {
 		timer := time.NewTimer(w.HeartbeatInterval())
 		select {
@@ -257,9 +203,6 @@ func (w *TaskWorker) Stop() {
 		w.cancelRun()
 		close(w.stopCh)
 		w.stopActive(true)
-		if w.sidecar != nil {
-			w.sidecar.CleanupAll()
-		}
 		w.closeLLMProxy()
 		w.closeExecutors()
 	})
@@ -269,7 +212,6 @@ func (w *TaskWorker) heartbeatOnce(ctx context.Context) error {
 	resp, err := w.opts.Registry.Heartbeat(ctx, &registry.HeartbeatReq{
 		ProcessID:   w.ProcessID(),
 		ActiveTasks: w.ActiveTasks(),
-		Devices:     w.snapshotDevices(),
 	})
 	if err != nil {
 		return err
@@ -330,9 +272,6 @@ func (w *TaskWorker) selfFence(ctx context.Context, authoritativeTaints []string
 		w.taints = append([]string(nil), authoritativeTaints...)
 	}
 	w.mu.Unlock()
-	if w.sidecar != nil {
-		w.sidecar.CleanupAll()
-	}
 	if w.opts.OnProcessIDChanged != nil {
 		w.opts.OnProcessIDChanged(oldID, newID)
 	}
@@ -358,61 +297,4 @@ func (w *TaskWorker) stopActive(markAborted bool) {
 		act.revokeProxy()
 		act.cancel()
 	}
-}
-
-// snapshotDevices returns a deep copy of the latest GPU inventory so callers
-// can never mutate or race the cache.
-func (w *TaskWorker) snapshotDevices() []sched.NodeDeviceGroup {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return devicehealth.Clone(w.devices)
-}
-
-func (w *TaskWorker) setDevices(devices []sched.NodeDeviceGroup) {
-	w.mu.Lock()
-	w.devices = devicehealth.Clone(devices)
-	w.mu.Unlock()
-}
-
-func (w *TaskWorker) deviceHealthLoop(ctx context.Context) {
-	ticker := time.NewTicker(w.opts.DeviceHealthInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-w.stopCh:
-			return
-		case <-ticker.C:
-			w.refreshDeviceHealth(ctx)
-		}
-	}
-}
-
-func (w *TaskWorker) refreshDeviceHealth(ctx context.Context) {
-	probe := w.opts.DeviceProbe
-	if probe == nil {
-		return
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, DefaultDeviceProbeTimeout)
-	defer cancel()
-	reported, err := probe(probeCtx)
-	if err != nil {
-		if len(reported) == 0 {
-			return
-		}
-		w.setDevices(overlayDeviceHealth(w.snapshotDevices(), reported))
-		if w.opts.Warnf != nil {
-			w.opts.Warnf("GPU health probe degraded, applying the devices it could report: %v", err)
-		}
-		return
-	}
-	w.setDevices(reported)
-}
-
-func overlayDeviceHealth(cached, reported []sched.NodeDeviceGroup) []sched.NodeDeviceGroup {
-	if len(cached) == 0 {
-		return devicehealth.Clone(reported)
-	}
-	return devicehealth.OverlayHealth(cached, reported)
 }

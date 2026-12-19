@@ -132,100 +132,7 @@ func resolveSidecarSession(registry *executor.SessionRegistry, role string) (exe
 	return registry.Resolve(role)
 }
 
-func (w *TaskWorker) hasLiveSidecarOpener() bool {
-	if w == nil || w.sidecar == nil {
-		return false
-	}
-	_, closed := w.sidecar.opener.(closedSidecarOpener)
-	return !closed
-}
-
 func (w *TaskWorker) handleSidecarAsk(wr http.ResponseWriter, r *http.Request) {
-	if !w.hasLiveSidecarOpener() {
-		w.statelessSidecarAsk(wr, r)
-		return
-	}
-	var req SidecarAskRequest
-	if !decodeJSON(wr, r, &req) {
-		return
-	}
-	if err := validateSidecarIdentity(req.RunID, req.NodeAddr); err != nil {
-		writeJSON(wr, http.StatusOK, sidecarAskEnvelope(err))
-		return
-	}
-	resp, err := w.sidecar.Ask(r.Context(), req)
-	if err != nil {
-		writeJSON(wr, http.StatusOK, sidecarAskEnvelope(err))
-		return
-	}
-	writeJSON(wr, http.StatusOK, resp)
-}
-
-func (w *TaskWorker) handleSidecarGet(wr http.ResponseWriter, r *http.Request) {
-	if !w.hasLiveSidecarOpener() {
-		w.statelessSidecarGet(wr, r)
-		return
-	}
-	var req SidecarGetRequest
-	if !decodeJSON(wr, r, &req) {
-		return
-	}
-	if err := validateSidecarIdentity(req.RunID, req.NodeAddr); err != nil {
-		writeJSON(wr, http.StatusOK, sidecarGetEnvelope(err))
-		return
-	}
-	resp, err := w.sidecar.Get(r.Context(), req)
-	if err != nil {
-		writeJSON(wr, http.StatusOK, sidecarGetEnvelope(err))
-		return
-	}
-	writeJSON(wr, http.StatusOK, resp)
-}
-
-func (w *TaskWorker) handleSidecarReset(wr http.ResponseWriter, r *http.Request) {
-	if !w.hasLiveSidecarOpener() {
-		w.statelessSidecarReset(wr, r)
-		return
-	}
-	var req SidecarResetRequest
-	if !decodeJSON(wr, r, &req) {
-		return
-	}
-	if err := validateSidecarIdentity(req.RunID, req.NodeAddr); err != nil {
-		writeJSON(wr, http.StatusOK, sidecarResetEnvelope(err))
-		return
-	}
-	resp, err := w.sidecar.Reset(r.Context(), req)
-	if err != nil {
-		writeJSON(wr, http.StatusOK, sidecarResetEnvelope(err))
-		return
-	}
-	writeJSON(wr, http.StatusOK, resp)
-}
-
-func validateSidecarIdentity(runID, nodeAddr string) error {
-	if strings.TrimSpace(runID) == "" || strings.TrimSpace(nodeAddr) == "" {
-		return NewSidecarError(SidecarErrorInvalidArgument, ErrSidecarInvalidArgument, "run_id and node_addr are required")
-	}
-	return nil
-}
-
-func sidecarAskEnvelope(err error) sidecarAskResponse {
-	code, message := sidecarErrorCode(err)
-	return sidecarAskResponse{ErrorCode: code, Error: message}
-}
-
-func sidecarGetEnvelope(err error) sidecarGetResponse {
-	code, message := sidecarErrorCode(err)
-	return sidecarGetResponse{Roles: []sidecarSessionStatus{}, ErrorCode: code, Error: message}
-}
-
-func sidecarResetEnvelope(err error) sidecarResetResponse {
-	code, message := sidecarErrorCode(err)
-	return sidecarResetResponse{ErrorCode: code, Error: message}
-}
-
-func (w *TaskWorker) statelessSidecarAsk(wr http.ResponseWriter, r *http.Request) {
 	var req sidecarAskRequest
 	if !decodeJSON(wr, r, &req) {
 		return
@@ -268,7 +175,7 @@ func (w *TaskWorker) statelessSidecarAsk(wr http.ResponseWriter, r *http.Request
 	})
 }
 
-func (w *TaskWorker) statelessSidecarGet(wr http.ResponseWriter, r *http.Request) {
+func (w *TaskWorker) handleSidecarGet(wr http.ResponseWriter, r *http.Request) {
 	var req sidecarGetRequest
 	if !decodeJSON(wr, r, &req) {
 		return
@@ -325,7 +232,7 @@ func (w *TaskWorker) statelessSidecarGet(wr http.ResponseWriter, r *http.Request
 	writeJSON(wr, http.StatusOK, resp)
 }
 
-func (w *TaskWorker) statelessSidecarReset(wr http.ResponseWriter, r *http.Request) {
+func (w *TaskWorker) handleSidecarReset(wr http.ResponseWriter, r *http.Request) {
 	var req sidecarResetRequest
 	if !decodeJSON(wr, r, &req) {
 		return
