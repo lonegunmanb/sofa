@@ -1,14 +1,22 @@
 package runner
 
 import (
+	"bytes"
 	"context"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	"github.com/lonegunmanb/sofa/internal/session"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/redact"
 )
 
 const (
@@ -72,6 +80,7 @@ func (r *WorkerRunner) runReviseTriageGate(ctx context.Context, st *runState, qc
 	}
 	triageCtx, cancel := context.WithTimeout(ctx, cfg.timeout)
 	defer cancel()
+	redactor := SecretRedactorFromContext(ctx)
 	assessment, err := r.deps.ReviseTriage.Complete(triageCtx, ReviseTriageRequest{
 		Provider:        cfg.provider,
 		Model:           cfg.settings.Model,
@@ -80,11 +89,14 @@ func (r *WorkerRunner) runReviseTriageGate(ctx context.Context, st *runState, qc
 		Timeout:         cfg.timeout,
 		LookupEnv:       st.cfg.lookupEnv,
 		Input: ReviseTriagePromptInput{
-			TaskGoal:          st.cfg.initialPrompt,
-			QCPrompt:          st.req.QCPrompt,
-			QCCriteria:        cloneReviseTriageCriteria(st.qcCriteria),
-			GatekeeperSummary: formatGatekeeperPassSummary(st.gatekeeperResults),
-			Issues:            blockers,
+			TaskGoal:            st.cfg.initialPrompt,
+			QCPrompt:            st.req.QCPrompt,
+			QCCriteria:          cloneReviseTriageCriteria(st.qcCriteria),
+			GatekeeperSummary:   formatGatekeeperPassSummary(st.gatekeeperResults),
+			WorkerSummary:       scrubReviseTriageField(redactor, collectReviseTriageWorkerSummary(st)),
+			GitDiffSummary:      scrubReviseTriageField(redactor, r.collectReviseTriageGitDiff(ctx, st, blockers)),
+			PriorHumanDecisions: scrubReviseTriageField(redactor, collectReviseTriagePriorHumanDecisions(st)),
+			Issues:              blockers,
 		},
 	})
 	if err != nil {
@@ -212,4 +224,160 @@ func (s *runState) emitReviseTriageWarning(text string) {
 		Text:              text,
 		ErrorMessage:      text,
 	})
+}
+
+const reviseTriageGitStatMaxBytes = 8 << 10
+
+func scrubReviseTriageField(redactor *redact.Redactor, value string) string {
+	if redactor == nil || strings.TrimSpace(value) == "" {
+		return value
+	}
+	return redactor.Scrub(value)
+}
+
+func collectReviseTriageWorkerSummary(st *runState) string {
+	if st == nil {
+		return ""
+	}
+	summary := strings.TrimSpace(st.lastWorkSummary)
+	artifactSummary := readReviseTriageSummaryFile(st.roots.artifactsDir)
+	switch {
+	case summary == "":
+		return artifactSummary
+	case artifactSummary == "" || strings.Contains(summary, artifactSummary):
+		return summary
+	default:
+		return summary + "\n\nsummary.md:\n" + artifactSummary
+	}
+}
+
+func readReviseTriageSummaryFile(artifactsDir string) string {
+	dir := strings.TrimSpace(artifactsDir)
+	if dir == "" {
+		return ""
+	}
+	file, err := os.Open(filepath.Join(dir, "summary.md"))
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = file.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(file, int64(reviseTriageWorkerSummaryMaxBytes)))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(strings.ToValidUTF8(string(raw), "\uFFFD"))
+}
+
+func collectReviseTriagePriorHumanDecisions(st *runState) string {
+	if st == nil {
+		return ""
+	}
+	var sections []string
+	if board := formatBoardDecisionContext(st.boardConversation); board != "" {
+		sections = append(sections, board)
+	}
+	if st.directive != nil {
+		if decision := strings.TrimSpace(arbitrationResumeDecision(st.directive)); decision != "" {
+			sections = append(sections, "Operator directive: "+decision)
+		}
+		if plan := strings.TrimSpace(st.directive.Plan()); plan != "" {
+			sections = append(sections, "Human-approved plan:\n"+plan)
+		}
+	}
+	if decision := strings.TrimSpace(st.freshQCHumanDecision); decision != "" {
+		sections = append(sections, "Human decision: "+decision)
+	}
+	if plan := strings.TrimSpace(st.freshQCHumanPlan); plan != "" {
+		sections = append(sections, "Human clarification:\n"+plan)
+	}
+	return strings.Join(sections, "\n\n")
+}
+
+func (r *WorkerRunner) collectReviseTriageGitDiff(ctx context.Context, st *runState, issues []session.QCIssue) string {
+	if r == nil || st == nil {
+		return ""
+	}
+	workspaceDir := strings.TrimSpace(st.roots.workspaceDir)
+	baseSHA := strings.TrimSpace(st.baseSHA)
+	if workspaceDir == "" || !git.IsValidCommitSHA(baseSHA) || r.deps.GitAdapter == nil {
+		return ""
+	}
+	headSHA, err := r.deps.GitAdapter.HeadSHA(ctx, workspaceDir)
+	if err != nil {
+		return ""
+	}
+	headSHA = strings.TrimSpace(headSHA)
+	if !git.IsValidCommitSHA(headSHA) || headSHA == baseSHA {
+		return ""
+	}
+	var sections []string
+	budget := reviseTriageGitDiffSummaryMaxBytes
+	if stat := runReviseTriageGitDiff(ctx, workspaceDir, []string{"--stat"}, baseSHA, headSHA, nil, minInt(reviseTriageGitStatMaxBytes, budget)); stat != "" {
+		section := "git diff --stat:\n" + stat
+		sections = append(sections, section)
+		budget -= len(section) + 2
+	}
+	if paths := reviseTriageIssuePaths(issues); len(paths) > 0 && budget > 0 {
+		if hunks := runReviseTriageGitDiff(ctx, workspaceDir, []string{"-U3"}, baseSHA, headSHA, paths, budget); hunks != "" {
+			sections = append(sections, "Targeted diff hunks:\n"+hunks)
+		}
+	}
+	return truncateUTF8Bytes(strings.Join(sections, "\n\n"), reviseTriageGitDiffSummaryMaxBytes)
+}
+
+func reviseTriageIssuePaths(issues []session.QCIssue) []string {
+	seen := make(map[string]struct{}, len(issues))
+	paths := make([]string, 0, len(issues))
+	for _, issue := range issues {
+		path := strings.TrimSpace(issue.Path)
+		if path == "" {
+			continue
+		}
+		if _, ok := seen[path]; ok {
+			continue
+		}
+		seen[path] = struct{}{}
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+func runReviseTriageGitDiff(ctx context.Context, workspaceDir string, flags []string, baseSHA, headSHA string, paths []string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	args := []string{"-C", workspaceDir, "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff"}
+	args = append(args, flags...)
+	args = append(args, baseSHA, headSHA, "--")
+	args = append(args, paths...)
+	cmd := exec.CommandContext(ctx, "git", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return ""
+	}
+	if err := cmd.Start(); err != nil {
+		return ""
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(stdout, int64(limit+1)))
+	if len(raw) > limit || readErr != nil {
+		_ = stdout.Close()
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil || (waitErr != nil && len(raw) <= limit) {
+		return ""
+	}
+	if len(raw) > limit {
+		raw = raw[:limit]
+	}
+	return strings.TrimSpace(strings.ToValidUTF8(string(raw), "\uFFFD"))
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

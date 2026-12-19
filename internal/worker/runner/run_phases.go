@@ -89,6 +89,9 @@ func (s *runState) absorbWorkResult(workRes session.WorkResult) {
 	if workRes.SessionID != "" {
 		s.lastWorkSessionID = workRes.SessionID
 	}
+	if summary := strings.TrimSpace(workRes.Outcome.Summary); summary != "" {
+		s.lastWorkSummary = summary
+	}
 	if len(workRes.Diaries) > 0 {
 		d := workRes.Diaries[len(workRes.Diaries)-1]
 		s.lastDiary = &d

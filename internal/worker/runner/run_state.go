@@ -204,6 +204,7 @@ type runState struct {
 
 	lastWorkSessionID string
 	lastQCSessionID   string
+	lastWorkSummary   string
 	lastWorkBase      harnessruntime.SessionConfig
 	lastQCBase        harnessruntime.SessionConfig
 	lastQCHarness     harnessspec.HarnessConfig
