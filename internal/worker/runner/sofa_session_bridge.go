@@ -65,6 +65,53 @@ func resolveOptionsToWire(opts harnessinstaller.ResolveOptions) *liveSessionReso
 	return wire
 }
 
+func resolveOptionsFromWire(wire *liveSessionResolveOptionsWire) harnessinstaller.ResolveOptions {
+	if wire == nil {
+		return harnessinstaller.ResolveOptions{}
+	}
+	opts := harnessinstaller.ResolveOptions{
+		PluginDir:          wire.PluginDir,
+		WorkingDir:         wire.WorkingDir,
+		UserHomeDir:        wire.UserHomeDir,
+		CacheRoot:          wire.CacheRoot,
+		MaxSingleFileBytes: wire.MaxSingleFileBytes,
+		MaxTotalBytes:      wire.MaxTotalBytes,
+		MaxEntries:         wire.MaxEntries,
+	}
+	if wire.LockFile != nil {
+		opts.LockFile = *wire.LockFile
+	}
+	return opts
+}
+
+func liveSessionRecordFromWire(wire liveSessionWireRecord) LiveSessionRecord {
+	return LiveSessionRecord{
+		Role:                wire.Role,
+		SessionID:           wire.SessionID,
+		SupportsSessionFork: wire.SupportsSessionFork,
+		HarnessName:         wire.HarnessName,
+		Model:               wire.Model,
+		Profile:             wire.Profile,
+		ReasoningEffort:     wire.ReasoningEffort,
+		Provider:            wire.Provider,
+		HarnessEnv:          wire.HarnessEnv,
+		HarnessOptionsJSON:  wire.HarnessOptionsJSON,
+		Sandbox:             wire.Sandbox,
+		ExecRoot:            wire.ExecRoot,
+		HostOS:              wire.HostOS,
+		BundleDir:           wire.BundleDir,
+		ImportsDir:          wire.ImportsDir,
+		ArtifactsDir:        wire.ArtifactsDir,
+		HostWorkspaceDir:    wire.HostWorkspaceDir,
+		HostSessionStoreDir: wire.HostSessionStoreDir,
+		WorkingDirectory:    wire.WorkingDirectory,
+		HarnessDir:          wire.HarnessDir,
+		Harness:             wire.Harness,
+		Platform:            wire.Platform,
+		ResolveOpts:         resolveOptionsFromWire(wire.ResolveOpts),
+	}
+}
+
 func sessionRegistrationFor(record LiveSessionRecord) nibworker.SessionRegistration {
 	wire := liveSessionWireRecord{
 		Role:                record.Role,

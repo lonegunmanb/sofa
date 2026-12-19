@@ -19,9 +19,11 @@ type SofaSidecarBridge struct {
 func (b *SofaSidecarBridge) Open(ctx context.Context, rec nibworker.SidecarOpenRecord) (nibworker.SidecarSession, error) {
 	var live LiveSessionRecord
 	if len(rec.RecordJSON) > 0 {
-		if err := json.Unmarshal(rec.RecordJSON, &live); err != nil {
+		var wire liveSessionWireRecord
+		if err := json.Unmarshal(rec.RecordJSON, &wire); err != nil {
 			return nil, nibworker.NewSidecarError(nibworker.SidecarErrorInvalidArgument, err, "decode live session record")
 		}
+		live = liveSessionRecordFromWire(wire)
 	}
 	if rec.Role != "" {
 		live.Role = rec.Role
