@@ -535,7 +535,9 @@ func (s *Server) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) error {
 	}()
 
 	result := sess.runTurn(turnCtx, start)
-	sess.closeOutstandingToolCalls(turnCtx)
+	if !sess.forcedClose.Load() {
+		sess.closeOutstandingToolCalls(turnCtx)
+	}
 	_ = sess.send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_TurnResult{TurnResult: result}})
 	return nil
 }
@@ -595,11 +597,12 @@ func (s *Server) CloseSession(ctx context.Context, req *harnessv1.CloseSessionRe
 	}
 	sess.markClosed()
 	if err := sess.acquireTurn(ctx); err != nil {
-		forceCloseClient(sess.currentClient())
-		_ = sess.acquireTurn(context.Background())
+		sess.detachTurn()
+		sess.shutdown()
+	} else {
+		sess.shutdown()
+		sess.releaseTurn()
 	}
-	sess.shutdown()
-	sess.releaseTurn()
 	return &harnessv1.CloseSessionResponse{}, nil
 }
 
@@ -686,9 +689,10 @@ type session struct {
 	sandbox  string
 	readOnly bool
 
-	launch *clientLaunchSpec
-	wedged atomic.Bool
-	closed atomic.Bool
+	launch      *clientLaunchSpec
+	wedged      atomic.Bool
+	closed      atomic.Bool
+	forcedClose atomic.Bool
 
 	lifecycleMu     sync.Mutex
 	lifecycleCtx    context.Context
@@ -697,6 +701,7 @@ type session struct {
 	turnGateOnce sync.Once
 	turnGate     chan struct{}
 	turnGen      atomic.Uint64
+	shutdownOnce sync.Once
 
 	configuredContextWindow    int64
 	configuredAutoCompactLimit int64
@@ -704,18 +709,20 @@ type session struct {
 	compacting                 bool
 	compactionFence            sync.Mutex
 
-	client appServerClient
-	broker *broker
+	client      appServerClient
+	broker      *broker
+	cleanupOnce sync.Once
 
 	hostTools []*harnessv1.HostToolSpec
 
 	// pendingSystemPrompt is prepended to the first turn input of a native fork.
 	pendingSystemPrompt string
 
-	sendMu sync.Mutex
-	stream harnessv1.AgentHarness_RunTurnServer
-	router *turnRouter
-	turnID string
+	sendMu       sync.Mutex
+	streamSendMu sync.Mutex
+	stream       harnessv1.AgentHarness_RunTurnServer
+	router       *turnRouter
+	turnID       string
 	// codexTurnID is the app-server turn id returned by turn/start, distinct
 	// from the host turn id in turnID. It fences stale turn/completed events.
 	codexTurnID  string
@@ -846,7 +853,9 @@ func (s *session) publishClient(client appServerClient) bool {
 func (s *session) beginTurn(stream harnessv1.AgentHarness_RunTurnServer, router *turnRouter, turnID string) uint64 {
 	gen := s.turnGen.Add(1)
 	s.sendMu.Lock()
-	s.stream = stream
+	if !s.forcedClose.Load() {
+		s.stream = stream
+	}
 	s.sendMu.Unlock()
 	s.eventsMu.Lock()
 	s.finalText.Reset()
@@ -1102,18 +1111,22 @@ func (s *session) turnContext() context.Context {
 
 // send writes a frame to the host when a turn is active.
 func (s *session) send(frame *harnessv1.PluginTurnFrame) error {
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
-	if s.stream == nil {
+	stream := s.outboundStream()
+	if stream == nil {
 		return nil
 	}
-	return s.stream.Send(frame)
+	s.streamSendMu.Lock()
+	defer s.streamSendMu.Unlock()
+	if s.forcedClose.Load() {
+		return nil
+	}
+	return stream.Send(frame)
 }
 
 // emitEvent sends one SessionEvent.
 func (s *session) emitEvent(mutate func(*harnessv1.SessionEvent)) error {
 	s.sendMu.Lock()
-	if s.stream == nil {
+	if s.stream == nil || s.forcedClose.Load() {
 		s.sendMu.Unlock()
 		return nil
 	}
@@ -1125,7 +1138,21 @@ func (s *session) emitEvent(mutate func(*harnessv1.SessionEvent)) error {
 	mutate(event)
 	stream := s.stream
 	s.sendMu.Unlock()
+	s.streamSendMu.Lock()
+	defer s.streamSendMu.Unlock()
+	if s.forcedClose.Load() {
+		return nil
+	}
 	return stream.Send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_Event{Event: event}})
+}
+
+func (s *session) outboundStream() harnessv1.AgentHarness_RunTurnServer {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if s.stream == nil || s.forcedClose.Load() {
+		return nil
+	}
+	return s.stream
 }
 
 // onNotification routes codex notifications into per-turn queues. Channel
@@ -2765,25 +2792,40 @@ func (s *session) currentRouter() *turnRouter {
 	return s.router
 }
 
-// cleanup releases bridge resources for a failed OpenSession.
-func (s *session) cleanup() {
-	s.markClosed()
-	if client := s.currentClient(); client != nil {
-		forceCloseClient(client)
-		s.setClient(nil)
-	}
-	if s.broker != nil {
-		_ = s.broker.Close()
-		s.broker = nil
-	}
+// detachTurn fences late outbound frames and releases any active turn's host
+// exchanges when a close deadline expires before RunTurn unwinds. It never
+// waits on the turn gate or the host stream.
+func (s *session) detachTurn() {
+	s.forcedClose.Store(true)
+	s.sendMu.Lock()
+	s.stream = nil
+	s.sendMu.Unlock()
+	s.currentRouter().close()
 }
 
-// shutdown releases all session resources.
+// cleanup releases bridge resources for a failed OpenSession.
+func (s *session) cleanup() {
+	s.cleanupOnce.Do(func() {
+		s.markClosed()
+		if client := s.currentClient(); client != nil {
+			forceCloseClient(client)
+			s.setClient(nil)
+		}
+		if s.broker != nil {
+			_ = s.broker.Close()
+			s.broker = nil
+		}
+	})
+}
+
+// shutdown releases all session resources once.
 func (s *session) shutdown() {
-	s.cleanup()
-	if s.dir != "" {
-		_ = os.RemoveAll(s.dir)
-	}
+	s.shutdownOnce.Do(func() {
+		s.cleanup()
+		if s.dir != "" {
+			_ = os.RemoveAll(s.dir)
+		}
+	})
 }
 
 // ---- helpers -------------------------------------------------------------

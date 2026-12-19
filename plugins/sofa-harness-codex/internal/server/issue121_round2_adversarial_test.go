@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +26,7 @@ func TestIssue121Round2Adversarial(t *testing.T) {
 		{"expired_preack_abort_has_no_effect", testIssue121ExpiredPreackAbort},
 		{"late_abort_error_cannot_poison_following_turns", testIssue121LateAbortError},
 		{"stale_notification_matrix", testIssue121StaleNotificationMatrix},
+		{"close_deadline_with_blocked_stream_send", testIssue121CloseBlockedStreamSend},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -529,5 +531,121 @@ func testIssue121StaleNotificationMatrix(t *testing.T) {
 	}
 	if len(warnings) != 1 || warnings[0] != "current-warning" {
 		t.Fatalf("successor warnings = %v, want [current-warning]", warnings)
+	}
+}
+
+// blockingFirstEventStream blocks the first SessionEvent Send until release
+// is closed while keeping Context live, reproducing a host stream whose Send
+// wedges an active RunTurn past the CloseSession deadline.
+type blockingFirstEventStream struct {
+	*fakeStream
+	blocked chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func newBlockingFirstEventStream(ctx context.Context) *blockingFirstEventStream {
+	return &blockingFirstEventStream{
+		fakeStream: newFakeStream(ctx),
+		blocked:    make(chan struct{}),
+		release:    make(chan struct{}),
+	}
+}
+
+func (b *blockingFirstEventStream) Send(frame *harnessv1.PluginTurnFrame) error {
+	if frame.GetEvent() != nil {
+		b.once.Do(func() {
+			close(b.blocked)
+			<-b.release
+		})
+	}
+	return b.fakeStream.Send(frame)
+}
+
+func testIssue121CloseBlockedStreamSend(t *testing.T) {
+	t.Setenv(fakeTurnEnv, "ok")
+
+	srv := newTestServer(t)
+	opened := openTestSession(t, srv, testProviderRequest(t))
+	if opened.GetError() != nil {
+		t.Fatalf("OpenSession: %v", opened.GetError())
+	}
+	sessionID := opened.GetSessionId()
+	sess := srv.session(sessionID)
+	if sess == nil {
+		t.Fatalf("session %q disappeared", sessionID)
+	}
+	oldClient := sess.currentClient()
+	sessDir := sess.dir
+
+	stream := newBlockingFirstEventStream(context.Background())
+	stream.in <- issue82StartFrame(sessionID, "host-turn-blocked", "block first event")
+	done := make(chan error, 1)
+	go func() { done <- srv.RunTurn(stream) }()
+
+	select {
+	case <-stream.blocked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("RunTurn never blocked on first event Send")
+	}
+
+	var releaseOnce sync.Once
+	releaseSend := func() { releaseOnce.Do(func() { close(stream.release) }) }
+	defer releaseSend()
+
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelClose()
+	closed := make(chan struct{})
+	started := time.Now()
+	go func() {
+		_, _ = srv.CloseSession(closeCtx, &harnessv1.CloseSessionRequest{SessionId: sessionID})
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(500 * time.Millisecond):
+		releaseSend()
+		t.Fatal("CloseSession exceeded its deadline while Send was blocked")
+	}
+	if elapsed := time.Since(started); elapsed >= 500*time.Millisecond {
+		releaseSend()
+		t.Fatalf("CloseSession took %v while Send was blocked, want <500ms", elapsed)
+	}
+
+	if srv.session(sessionID) != nil {
+		t.Fatal("closed session is still addressable")
+	}
+	if oldClient.Alive() {
+		t.Fatal("CloseSession left the child alive while Send was blocked")
+	}
+	if sess.currentClient() != nil {
+		t.Fatal("closed session retained a client")
+	}
+	if sess.broker != nil {
+		t.Fatal("closed session retained its bridge broker")
+	}
+	if _, err := os.Stat(sessDir); !os.IsNotExist(err) {
+		t.Fatalf("closed session scratch dir still exists: %v", err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("RunTurn unwound before Send was released: %v", err)
+	default:
+	}
+
+	releaseSend()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunTurn returned %v after release", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunTurn did not unwind within 3s after Send release")
+	}
+	close(stream.sent)
+	for frame := range stream.sent {
+		if frame.GetTurnResult() != nil {
+			t.Fatal("forced-closed turn emitted a late TurnResult")
+		}
 	}
 }
