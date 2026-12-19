@@ -313,6 +313,20 @@ func (r *RetryExecutor) recoverStalledTurn(
 		return true, stallRecoveryExhaustedError(state.stallRecoveries, r.Policy.LifecycleRetries, turnErr)
 	}
 	state.stallRecoveries++
+	if opts.OnEvent != nil {
+		sessionID := ""
+		if state.session != nil {
+			sessionID = state.session.ID()
+		}
+		opts.OnEvent(runtime.Event{
+			Kind:      runtime.EventSessionWarning,
+			SessionID: sessionID,
+			Text: fmt.Sprintf(
+				"recovering stalled turn (attempt %d/%d): resuming session",
+				state.stallRecoveries, r.Policy.LifecycleRetries,
+			),
+		})
+	}
 	resumed, err := r.resumeWithRetry(ctx, state.session, opts)
 	if err != nil {
 		return true, fmt.Errorf("resume stalled session: %w", err)
@@ -578,18 +592,22 @@ func stallWatchdogInterval(opts WatchdogTurnOptions) time.Duration {
 	return interval
 }
 
-func (watch stallWatchdog) handleTick() bool {
-	if watch.opts.Gates != nil && watch.opts.Gates.ActiveHostToolCalls() > 0 {
-		watch.lastActivity.Store(time.Now().UnixNano())
-		return false
-	}
+func (watch stallWatchdog) lastActivityTime() time.Time {
 	lastNs := watch.lastActivity.Load()
 	if watch.opts.Gates != nil {
 		if gateNs := watch.opts.Gates.LastActivity().UnixNano(); gateNs > lastNs {
 			lastNs = gateNs
 		}
 	}
-	if time.Since(time.Unix(0, lastNs)) < watch.opts.StallTimeout {
+	return time.Unix(0, lastNs)
+}
+
+func (watch stallWatchdog) handleTick() bool {
+	if watch.opts.Gates != nil && watch.opts.Gates.ActiveHostToolCalls() > 0 {
+		watch.lastActivity.Store(time.Now().UnixNano())
+		return false
+	}
+	if time.Since(watch.lastActivityTime()) < watch.opts.StallTimeout {
 		return false
 	}
 	watch.triggerStall()
@@ -597,12 +615,30 @@ func (watch stallWatchdog) handleTick() bool {
 }
 
 func (watch stallWatchdog) triggerStall() {
+	silence := time.Since(watch.lastActivityTime()).Round(time.Millisecond)
 	watch.abortAndWait(func() bool {
 		if watch.preemptRecordedLocked() || watch.stalled.Load() {
 			return false
 		}
 		watch.stalled.Store(true)
+		watch.emitStallWarning(silence)
 		return true
+	})
+}
+
+func (watch stallWatchdog) emitStallWarning(silence time.Duration) {
+	if watch.opts.OnEvent == nil {
+		return
+	}
+	sessionID := ""
+	if watch.sess != nil {
+		sessionID = watch.sess.ID()
+	}
+	watch.opts.OnEvent(runtime.Event{
+		Kind:         runtime.EventSessionWarning,
+		SessionID:    sessionID,
+		Text:         fmt.Sprintf("stall watchdog triggered after %s silence; aborting turn", silence),
+		ErrorMessage: fmt.Sprintf("stall watchdog triggered after %s silence; aborting turn", silence),
 	})
 }
 

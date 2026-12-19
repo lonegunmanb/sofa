@@ -22,6 +22,8 @@ import (
 	"github.com/lonegunmanb/sofa/pkg/harnessplugin"
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // OpenerOptions tunes plugin startup and logging behavior for GRPCClientOpener.
@@ -38,16 +40,26 @@ type OpenerOptions struct {
 // deadline. A dead plugin TCP endpoint must never be able to pin the host indefinitely.
 const defaultOpenSessionRPCTimeout = 45 * time.Second
 
+// Relauncher is implemented by session openers that can restart a dead underlying plugin
+// process and reconnect before resuming a session.
+type Relauncher interface {
+	Relaunch(ctx context.Context) error
+}
+
 // GRPCClientOpener implements Opener over a hashicorp/go-plugin AutoMTLS gRPC client.
 type GRPCClientOpener struct {
-	pluginClient *plugin.Client
-	addr         net.Addr
-	rpcClient    harnessv1.AgentHarnessClient
+	mu               sync.RWMutex
+	pluginClient     *plugin.Client
+	addr             net.Addr
+	rpcClient        harnessv1.AgentHarnessClient
+	buildConfig      func() (*plugin.ClientConfig, error)
+	appendSanitizers bool
 	// OpenTimeout bounds OpenSession when ctx carries no deadline. Values <= 0 use a 45s default.
 	OpenTimeout time.Duration
 }
 
 var _ Opener = (*GRPCClientOpener)(nil)
+var _ Relauncher = (*GRPCClientOpener)(nil)
 
 // NewGRPCClientOpener wraps an already-connected AgentHarnessClient as an Opener.
 func NewGRPCClientOpener(client harnessv1.AgentHarnessClient) *GRPCClientOpener {
@@ -164,40 +176,97 @@ func NewOpenerFromClientConfig(cfg *plugin.ClientConfig) (*GRPCClientOpener, err
 }
 
 func newOpenerFromClientConfig(cfg *plugin.ClientConfig, appendSanitizers bool) (*GRPCClientOpener, error) {
-	clientCfg, err := prepareClientConfig(cfg, appendSanitizers)
+	if cfg == nil {
+		return nil, errors.New("plugin client config is required")
+	}
+	template := cloneClientConfig(cfg)
+	client, addr, grpcClient, err := startPluginClient(cfg, appendSanitizers)
 	if err != nil {
 		return nil, err
+	}
+	return &GRPCClientOpener{
+		pluginClient:     client,
+		addr:             addr,
+		rpcClient:        grpcClient,
+		appendSanitizers: appendSanitizers,
+		buildConfig: func() (*plugin.ClientConfig, error) {
+			return cloneClientConfig(template), nil
+		},
+	}, nil
+}
+
+func startPluginClient(cfg *plugin.ClientConfig, appendSanitizers bool) (*plugin.Client, net.Addr, harnessv1.AgentHarnessClient, error) {
+	clientCfg, err := prepareClientConfig(cfg, appendSanitizers)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	client := plugin.NewClient(clientCfg)
 	addr, err := client.Start()
 	if err != nil {
 		client.Kill()
-		return nil, fmt.Errorf("start harness plugin: %w", err)
+		return nil, nil, nil, fmt.Errorf("start harness plugin: %w", err)
 	}
 	rpcClientProtocol, err := client.Client()
 	if err != nil {
 		client.Kill()
-		return nil, fmt.Errorf("connect harness plugin client: %w", err)
+		return nil, nil, nil, fmt.Errorf("connect harness plugin client: %w", err)
 	}
 	if err := waitForPluginPing(client, rpcClientProtocol, cfg.StartTimeout); err != nil {
 		client.Kill()
-		return nil, fmt.Errorf("wait for harness plugin health: %w", err)
+		return nil, nil, nil, fmt.Errorf("wait for harness plugin health: %w", err)
 	}
 	raw, err := rpcClientProtocol.Dispense(harnessplugin.PluginName)
 	if err != nil {
 		client.Kill()
-		return nil, fmt.Errorf("dispense %q plugin: %w", harnessplugin.PluginName, err)
+		return nil, nil, nil, fmt.Errorf("dispense %q plugin: %w", harnessplugin.PluginName, err)
 	}
 	grpcClient, ok := raw.(harnessv1.AgentHarnessClient)
 	if !ok {
 		client.Kill()
-		return nil, fmt.Errorf("dispensed plugin %T does not implement AgentHarnessClient", raw)
+		return nil, nil, nil, fmt.Errorf("dispensed plugin %T does not implement AgentHarnessClient", raw)
 	}
-	return &GRPCClientOpener{
-		pluginClient: client,
-		addr:         addr,
-		rpcClient:    grpcClient,
-	}, nil
+	return client, addr, grpcClient, nil
+}
+
+func cloneClientConfig(cfg *plugin.ClientConfig) *plugin.ClientConfig {
+	if cfg == nil {
+		return nil
+	}
+	cloned := *cfg
+	cloned.Cmd = cloneExecCommand(cfg.Cmd)
+	cloned.GRPCDialOptions = append([]grpc.DialOption(nil), cfg.GRPCDialOptions...)
+	if cfg.Plugins != nil {
+		cloned.Plugins = make(plugin.PluginSet, len(cfg.Plugins))
+		for name, p := range cfg.Plugins {
+			cloned.Plugins[name] = p
+		}
+	}
+	if cfg.AllowedProtocols != nil {
+		cloned.AllowedProtocols = append([]plugin.Protocol(nil), cfg.AllowedProtocols...)
+	}
+	return &cloned
+}
+
+func cloneExecCommand(cmd *exec.Cmd) *exec.Cmd {
+	if cmd == nil {
+		return nil
+	}
+	var args []string
+	if len(cmd.Args) > 1 {
+		args = append(args, cmd.Args[1:]...)
+	}
+	cloned := exec.CommandContext(context.Background(), cmd.Path, args...)
+	if len(cmd.Args) > 0 {
+		cloned.Args[0] = cmd.Args[0]
+	}
+	cloned.Dir = cmd.Dir
+	cloned.Env = append([]string(nil), cmd.Env...)
+	cloned.Stdin = cmd.Stdin
+	cloned.Stdout = cmd.Stdout
+	cloned.Stderr = cmd.Stderr
+	cloned.ExtraFiles = append([]*os.File(nil), cmd.ExtraFiles...)
+	cloned.SysProcAttr = cmd.SysProcAttr
+	return cloned
 }
 
 func prepareClientConfig(cfg *plugin.ClientConfig, appendSanitizers bool) (*plugin.ClientConfig, error) {
@@ -234,17 +303,109 @@ func waitForPluginPing(client *plugin.Client, proto plugin.ClientProtocol, timeo
 	}
 }
 
+func (o *GRPCClientOpener) currentRPCClient() harnessv1.AgentHarnessClient {
+	if o == nil {
+		return nil
+	}
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.rpcClient
+}
+
+func (o *GRPCClientOpener) canRelaunch() bool {
+	if o == nil {
+		return false
+	}
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.buildConfig != nil
+}
+
+func (o *GRPCClientOpener) needsRelaunch() bool {
+	if o == nil {
+		return false
+	}
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	if o.buildConfig == nil {
+		return false
+	}
+	return o.pluginClient == nil || o.pluginClient.Exited()
+}
+
+// Exited reports whether the underlying plugin process has exited.
+func (o *GRPCClientOpener) Exited() bool {
+	if o == nil {
+		return false
+	}
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.pluginClient != nil && o.pluginClient.Exited()
+}
+
+// EnsureAlive relaunches a dead plugin process when the opener supports relaunch.
+func (o *GRPCClientOpener) EnsureAlive(ctx context.Context) error {
+	if !o.needsRelaunch() {
+		return nil
+	}
+	return o.Relaunch(ctx)
+}
+
+// Relaunch kills the dead plugin client and starts a fresh one from the opener's template
+// configuration, preserving its command, environment, sandbox runner, and proxy wiring.
+func (o *GRPCClientOpener) Relaunch(ctx context.Context) error {
+	if o == nil {
+		return errors.New("opener is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.buildConfig == nil {
+		return errors.New("harness opener does not support relaunch")
+	}
+	if o.pluginClient != nil {
+		o.pluginClient.Kill()
+		o.pluginClient = nil
+	}
+	o.addr = nil
+	o.rpcClient = nil
+	cfg, err := o.buildConfig()
+	if err != nil {
+		return err
+	}
+	client, addr, rpcClient, err := startPluginClient(cfg, o.appendSanitizers)
+	if err != nil {
+		return err
+	}
+	o.pluginClient = client
+	o.addr = addr
+	o.rpcClient = rpcClient
+	return nil
+}
+
 // Addr returns the host-reachable network address of the connected plugin server.
 func (o *GRPCClientOpener) Addr() net.Addr {
 	if o == nil {
 		return nil
 	}
+	o.mu.RLock()
+	defer o.mu.RUnlock()
 	return o.addr
 }
 
 // ContainerID returns the running container or process ID reported by go-plugin's runner.
 func (o *GRPCClientOpener) ContainerID() string {
-	if o == nil || o.pluginClient == nil {
+	if o == nil {
+		return ""
+	}
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	if o.pluginClient == nil {
 		return ""
 	}
 	return o.pluginClient.ID()
@@ -252,11 +413,27 @@ func (o *GRPCClientOpener) ContainerID() string {
 
 // Close shuts down the underlying go-plugin client and removes any spawned container.
 func (o *GRPCClientOpener) Close() error {
-	if o == nil || o.pluginClient == nil {
+	if o == nil {
+		return nil
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.pluginClient == nil {
 		return nil
 	}
 	o.pluginClient.Kill()
+	o.pluginClient = nil
+	o.addr = nil
+	o.rpcClient = nil
 	return nil
+}
+
+func (o *GRPCClientOpener) getCapabilitiesRPC(ctx context.Context) (*harnessv1.GetCapabilitiesResponse, error) {
+	rpcClient := o.currentRPCClient()
+	if rpcClient == nil {
+		return nil, errors.New("harness opener is not connected")
+	}
+	return rpcClient.GetCapabilities(ctx, &harnessv1.GetCapabilitiesRequest{})
 }
 
 // Capabilities queries the plugin's GetCapabilities RPC.
@@ -264,7 +441,15 @@ func (o *GRPCClientOpener) Capabilities(ctx context.Context) (Capabilities, erro
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	resp, err := o.rpcClient.GetCapabilities(ctx, &harnessv1.GetCapabilitiesRequest{})
+	if err := o.EnsureAlive(ctx); err != nil {
+		return Capabilities{}, err
+	}
+	resp, err := o.getCapabilitiesRPC(ctx)
+	if err != nil && o.canRelaunch() && ctx.Err() == nil && isRelaunchableTransportError(err) {
+		if relaunchErr := o.Relaunch(ctx); relaunchErr == nil {
+			resp, err = o.getCapabilitiesRPC(ctx)
+		}
+	}
 	if err != nil {
 		return Capabilities{}, err
 	}
@@ -307,10 +492,16 @@ func (o *GRPCClientOpener) Open(ctx context.Context, cfg SessionConfig) (Session
 	if err := validateSessionConfig(cfg); err != nil {
 		return nil, err
 	}
+	if err := o.EnsureAlive(ctx); err != nil {
+		return nil, err
+	}
 	req := toProtoOpenSessionRequest(cfg)
-	callCtx, cancel := o.openCallContext(ctx)
-	defer cancel()
-	resp, err := o.rpcClient.OpenSession(callCtx, req)
+	resp, rpcClient, err := o.openSessionRPC(ctx, req)
+	if err != nil && o.canRelaunch() && ctx.Err() == nil && isRelaunchableTransportError(err) {
+		if relaunchErr := o.Relaunch(ctx); relaunchErr == nil {
+			resp, rpcClient, err = o.openSessionRPC(ctx, req)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -329,12 +520,52 @@ func (o *GRPCClientOpener) Open(ctx context.Context, cfg SessionConfig) (Session
 
 	return &GRPCSession{
 		id:                     sessionID,
-		client:                 o.rpcClient,
+		client:                 rpcClient,
 		preToolUseHook:         cfg.PreToolUseHook,
 		postToolUseHook:        cfg.PostToolUseHook,
 		postToolUseContextHook: cfg.PostToolUseContextHook,
 		toolHandlers:           handlers,
 	}, nil
+}
+
+func (o *GRPCClientOpener) openSessionRPC(
+	ctx context.Context,
+	req *harnessv1.OpenSessionRequest,
+) (*harnessv1.OpenSessionResponse, harnessv1.AgentHarnessClient, error) {
+	rpcClient := o.currentRPCClient()
+	if rpcClient == nil {
+		return nil, nil, errors.New("harness opener is not connected")
+	}
+	callCtx, cancel := o.openCallContext(ctx)
+	defer cancel()
+	resp, err := rpcClient.OpenSession(callCtx, req)
+	return resp, rpcClient, err
+}
+
+func isRelaunchableTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if status.Code(err) == codes.Unavailable {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"connection refused",
+		"transport is closing",
+		"transport is closed",
+		"broken pipe",
+		"connection reset by peer",
+		"error reading from server: eof",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func validateContextWindowConfig(cfg SessionConfig) error {

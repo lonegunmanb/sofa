@@ -1765,6 +1765,11 @@ func newSessionReopenerWithSummary(
 	setActive func(runtime.Session),
 ) func(ctx context.Context, resumeSessionID string) (runtime.Session, error) {
 	return func(ctx context.Context, resumeSessionID string) (runtime.Session, error) {
+		if relauncher, ok := opener.(runtime.Relauncher); ok {
+			if err := relauncher.Relaunch(ctx); err != nil {
+				return nil, err
+			}
+		}
 		cfg := base
 		cfg.SessionID = ""
 		cfg.ResumeSessionID = resumeSessionID

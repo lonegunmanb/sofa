@@ -865,6 +865,17 @@ func (o *llmProxyOpener) Open(ctx context.Context, cfg harnessruntime.SessionCon
 	return o.Opener.Open(ctx, cfg)
 }
 
+var _ harnessruntime.Relauncher = (*llmProxyOpener)(nil)
+
+// Relaunch forwards to the wrapped opener when it supports relaunching a dead plugin.
+func (o *llmProxyOpener) Relaunch(ctx context.Context) error {
+	relauncher, ok := o.Opener.(harnessruntime.Relauncher)
+	if !ok {
+		return nil
+	}
+	return relauncher.Relaunch(ctx)
+}
+
 func providerUsesProxyCredential(providerCfg *harnessruntime.ProviderConfig, virtualToken string) bool {
 	if providerCfg == nil {
 		return true
