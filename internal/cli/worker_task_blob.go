@@ -114,18 +114,6 @@ func newTaskBlobStoreResolverWithProvider(
 	}
 }
 
-func newTaskScopedPresignedStoreWithProvider(
-	client presignBlobClient,
-	cpProvider func() daprclient.Client,
-	fence *assignmentEpochFence,
-	runID, nodeAddr string,
-	epoch uint64,
-) (blob.Store, error) {
-	return newTaskScopedPresignedStoreWithProviderCtx(
-		context.Background(), client, cpProvider, fence, runID, nodeAddr, epoch,
-	)
-}
-
 func newTaskScopedPresignedStoreWithProviderCtx(
 	ctx context.Context,
 	client presignBlobClient,

@@ -332,7 +332,6 @@ func (r *workerOneShotRoutes) pollTrapExecutionEnv(ctx context.Context, req runn
 		RunID:         req.RunID,
 		NodeAddr:      req.HostNodeAddr,
 		Epoch:         req.Epoch,
-		BlobStore:     r.blobStore,
 		GitAdapter:    gitAdapter,
 		SandboxEngine: r.sandboxEngine,
 		HostEngineFor: func([]sandboxspec.AllocatedDevice) *sandboxruntime.HostEngine {
@@ -416,13 +415,17 @@ func (r *workerOneShotRoutes) secretValues(refs []string) []string {
 	}
 	slices.Sort(refs)
 	refs = slices.Compact(refs)
+	lookup := r.lookupEnv
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
 	values := make([]string, 0, len(refs))
 	for _, ref := range refs {
 		ref = strings.TrimSpace(ref)
 		if ref == "" {
 			continue
 		}
-		if value, ok := r.lookupEnv(ref); ok && value != "" {
+		if value, ok := lookup(ref); ok && value != "" {
 			values = append(values, value)
 		}
 	}

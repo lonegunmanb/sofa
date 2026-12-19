@@ -167,7 +167,7 @@ func TestSlice215cSidecarProductionFactoriesPublishEvents(t *testing.T) {
 			factory: func(t *testing.T, provider func() daprclient.Client) workerRuntimeOptions {
 				t.Helper()
 				return captureFactoryOptions(t, func() error {
-					_, err := newEmbeddedNibWorker(devServerConfig{AllowHostSandbox: true},
+					_, _, err := newEmbeddedNibWorkerWithRoutes(devServerConfig{AllowHostSandbox: true},
 						&devEnvironment{maxConc: 2, tempDir: t.TempDir()}, provider, newWorkerStartupSignal())
 					return err
 				})

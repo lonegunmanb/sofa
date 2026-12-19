@@ -333,7 +333,7 @@ func qcCaptureArchiveFactoryOptions(t *testing.T, mode string, boundary *qcPresi
 	}
 	client := nibclient.New(boundary.server.URL, boundary.token)
 	return captureFactoryOptions(t, func() error {
-		_, err := newEmbeddedNibWorker(devServerConfig{AllowHostSandbox: true},
+		_, _, err := newEmbeddedNibWorkerWithRoutes(devServerConfig{AllowHostSandbox: true},
 			&devEnvironment{maxConc: 2, tempDir: t.TempDir()},
 			func() daprclient.Client { return &recordingDaprClient{} },
 			newWorkerStartupSignal(), client)
@@ -439,7 +439,7 @@ func TestSlice215cProductionArchiveUnavailableStoreRetainsNothing(t *testing.T) 
 				})
 			default:
 				opts = captureFactoryOptions(t, func() error {
-					_, err := newEmbeddedNibWorker(devServerConfig{AllowHostSandbox: true},
+					_, _, err := newEmbeddedNibWorkerWithRoutes(devServerConfig{AllowHostSandbox: true},
 						&devEnvironment{maxConc: 2, tempDir: t.TempDir()},
 						func() daprclient.Client { return &recordingDaprClient{} },
 						newWorkerStartupSignal())

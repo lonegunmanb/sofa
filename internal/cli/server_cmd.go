@@ -833,17 +833,6 @@ func newEmbeddedNibServer(
 	return nibSrv, dispatcher, nil
 }
 
-func newEmbeddedNibWorker(
-	cfg devServerConfig,
-	env *devEnvironment,
-	cpClientProvider func() daprclient.Client,
-	registration *workerStartupSignal,
-	nibClients ...*nibclient.Client,
-) (*nibworker.TaskWorker, error) {
-	worker, _, err := newEmbeddedNibWorkerWithRoutes(cfg, env, cpClientProvider, registration, nibClients...)
-	return worker, err
-}
-
 func newEmbeddedNibWorkerWithRoutes(
 	cfg devServerConfig,
 	env *devEnvironment,
