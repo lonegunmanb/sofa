@@ -1,10 +1,11 @@
-package executor
+package runner
 
 import (
 	"context"
 
 	"github.com/lonegunmanb/sofa/internal/plan"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -40,13 +41,13 @@ type PollTrapRequest struct {
 	ChecksFailFast bool            `json:"checks_fail_fast,omitempty"`
 
 	// Shared trap surface.
-	PassOn            []string         `json:"pass_on,omitempty"`
-	Reworks           []TrapRework     `json:"reworks,omitempty"`
-	TimeoutNanos      *int64           `json:"timeout_nanos,omitempty"`
-	PollIntervalNanos *int64           `json:"poll_interval_nanos,omitempty"`
-	ExpectedHeadSHA   string           `json:"expected_head_sha,omitempty"`
-	ArmedAtUnixNano   int64            `json:"armed_at_unix_nano,omitempty"`
-	Caller            *ActionWireValue `json:"caller,omitempty"`
+	PassOn            []string              `json:"pass_on,omitempty"`
+	Reworks           []trapspec.TrapRework `json:"reworks,omitempty"`
+	TimeoutNanos      *int64                `json:"timeout_nanos,omitempty"`
+	PollIntervalNanos *int64                `json:"poll_interval_nanos,omitempty"`
+	ExpectedHeadSHA   string                `json:"expected_head_sha,omitempty"`
+	ArmedAtUnixNano   int64                 `json:"armed_at_unix_nano,omitempty"`
+	Caller            *ActionWireValue      `json:"caller,omitempty"`
 
 	SourceCredentials map[string]SourceCredential `json:"source_credentials,omitempty"`
 
@@ -77,23 +78,4 @@ type PollTrapResult struct {
 // TrapPoller runs exactly one poll attempt of a polling trap.
 type TrapPoller interface {
 	PollTrap(ctx context.Context, req PollTrapRequest, env ExecutionEnv) (PollTrapResult, error)
-}
-
-// TrapRework describes one rework target a trap may request when its probe fails. It carries no
-// JSON tags on purpose: the wire keys stay the Go field names, exactly as the frozen trap wire
-// already spells them.
-type TrapRework struct {
-	Name          string
-	On            []string
-	Target        string
-	TargetRaw     string
-	MaxReworks    int
-	MaxReworksSet bool
-}
-
-// Clone returns a copy that does not share the On slice with the receiver.
-func (r TrapRework) Clone() TrapRework {
-	cloned := r
-	cloned.On = append([]string(nil), r.On...)
-	return cloned
 }

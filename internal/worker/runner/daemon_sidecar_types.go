@@ -1,4 +1,4 @@
-package daemon
+package runner
 
 import (
 	"context"
@@ -65,10 +65,6 @@ var (
 	ErrSidecarBusy = errors.New("worker daemon: sidecar session is busy")
 	// ErrSidecarNodeNotRunning reports that no live node execution matches the request identity.
 	ErrSidecarNodeNotRunning = errors.New("worker daemon: node is not running")
-	// ErrSidecarSessionNotFound reports that no live harness session backs the requested role.
-	ErrSidecarSessionNotFound = errors.New("worker daemon: no live harness session for the requested role")
-	// ErrSidecarUnsupported reports that the harness cannot serve a native session fork.
-	ErrSidecarUnsupported = errors.New("worker daemon: harness does not support native session fork")
 	// ErrSidecarInvalidArgument reports a malformed sidecar request.
 	ErrSidecarInvalidArgument = errors.New("worker daemon: invalid sidecar request")
 )
@@ -175,27 +171,28 @@ type SidecarResetResponse struct {
 	Error     string `json:"error,omitempty"`
 }
 
-// sidecarBusinessError attaches one structured business code to a sentinel error.
-type sidecarBusinessError struct {
+// SidecarBusinessError attaches one structured business code to a sentinel error.
+type SidecarBusinessError struct {
 	code string
 	err  error
 }
 
-func (e *sidecarBusinessError) Error() string {
+func (e *SidecarBusinessError) Error() string {
 	if e == nil || e.err == nil {
 		return ""
 	}
 	return e.err.Error()
 }
 
-func (e *sidecarBusinessError) Unwrap() error {
+func (e *SidecarBusinessError) Unwrap() error {
 	if e == nil {
 		return nil
 	}
 	return e.err
 }
 
-func newSidecarError(code string, err error, formatAndArgs ...any) error {
+// NewSidecarError wraps a sentinel error with a structured sidecar business code.
+func NewSidecarError(code string, err error, formatAndArgs ...any) error {
 	if err == nil {
 		err = errors.New(code)
 	}
@@ -204,22 +201,22 @@ func newSidecarError(code string, err error, formatAndArgs ...any) error {
 			err = fmt.Errorf("%w: "+format, append([]any{err}, formatAndArgs[1:]...)...)
 		}
 	}
-	return &sidecarBusinessError{code: code, err: err}
+	return &SidecarBusinessError{code: code, err: err}
 }
 
 // SidecarErrorCode reports the structured business code of err, if it carries one.
 func SidecarErrorCode(err error) (string, bool) {
-	var biz *sidecarBusinessError
+	var biz *SidecarBusinessError
 	if errors.As(err, &biz) && biz.code != "" {
 		return biz.code, true
 	}
 	return "", false
 }
 
-// closedSidecarOpener is the fail-closed default when the host injects no sidecar opener.
-type closedSidecarOpener struct{}
+// ClosedSidecarOpener is the fail-closed default when the host injects no sidecar opener.
+type ClosedSidecarOpener struct{}
 
 // Open always reports that no sidecar session can be opened.
-func (closedSidecarOpener) Open(context.Context, LiveSessionRecord) (SidecarSession, error) {
-	return nil, newSidecarError(SidecarErrorUnsupported, ErrSidecarUnsupported)
+func (ClosedSidecarOpener) Open(context.Context, LiveSessionRecord) (SidecarSessionHandle, error) {
+	return nil, NewSidecarError(SidecarErrorUnsupported, ErrSidecarUnsupported)
 }

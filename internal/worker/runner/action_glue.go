@@ -3,13 +3,12 @@ package runner
 import (
 	"strings"
 
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	"github.com/zclconf/go-cty/cty"
 )
 
 // toRetryOverride projects the wire retry override onto the provider retry policy.
-func toRetryOverride(retry nibexecutor.ActionRetry) provider.RetryOverride {
+func toRetryOverride(retry ActionRetry) provider.RetryOverride {
 	return provider.RetryOverride{
 		LifecycleRetries:  retry.LifecycleRetries,
 		ModelCallRetries:  retry.ModelCallRetries,

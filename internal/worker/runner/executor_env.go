@@ -1,10 +1,12 @@
-package executor
+package runner
 
 import (
 	"context"
 	"net/http"
 	"time"
 
+	actionruntime "github.com/lonegunmanb/sofa/internal/action/runtime"
+	gitpkg "github.com/lonegunmanb/sofa/internal/git"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/harness"
@@ -31,14 +33,14 @@ type ExecutionEnv struct {
 	ControlPlane NodeControlPlane
 	// GitAdapter is the control-plane-configured Git boundary; nil asks the executor to build its
 	// own isolated adapter.
-	GitAdapter GitAdapter
+	GitAdapter gitpkg.GitAdapter
 	// SandboxEngine is the device-neutral sandbox boundary.
 	SandboxEngine sandboxruntime.Engine
 
 	// HostEngineFor and ContainerFor resolve the host-runtime and container boundaries for the
 	// concrete accelerator devices leased to this execution. Both are always non-nil.
 	HostEngineFor func(devices []sandboxspec.AllocatedDevice) *sandboxruntime.HostEngine
-	ContainerFor  func(devices []sandboxspec.AllocatedDevice) ContainerRunner
+	ContainerFor  func(devices []sandboxspec.AllocatedDevice) actionruntime.ContainerRunner
 
 	// LookupEnv resolves one environment reference to its value. Secret values never leave the
 	// process that owns them.
@@ -95,7 +97,7 @@ func (e ExecutionEnv) HostEngine(devices []sandboxspec.AllocatedDevice) *sandbox
 }
 
 // Container resolves the container boundary for the given devices.
-func (e ExecutionEnv) Container(devices []sandboxspec.AllocatedDevice) ContainerRunner {
+func (e ExecutionEnv) Container(devices []sandboxspec.AllocatedDevice) actionruntime.ContainerRunner {
 	if e.ContainerFor == nil {
 		return nil
 	}

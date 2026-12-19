@@ -1,10 +1,11 @@
-package executor
+package runner
 
 import (
 	"context"
 	"encoding/json"
 	"time"
 
+	gitpkg "github.com/lonegunmanb/sofa/internal/git"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/provider"
@@ -44,9 +45,9 @@ type ExecuteNodeRequest struct {
 	Epoch     uint64 `json:"epoch"`
 	RepoURL   string `json:"repo_url"`
 	// BasedSource carries the resolved upstream ref; the legacy HCL attribute was removed in 045.
-	BasedSource string     `json:"based_source,omitempty"`
-	BaseSHA     string     `json:"base_sha,omitempty"`
-	Auth        AuthConfig `json:"auth,omitempty"`
+	BasedSource string            `json:"based_source,omitempty"`
+	BaseSHA     string            `json:"base_sha,omitempty"`
+	Auth        gitpkg.AuthConfig `json:"auth,omitempty"`
 	// Worker is the host's decoded worker plan as opaque JSON. The substrate never interprets it:
 	// it is handed back to the injected NodeExecutor verbatim so a host keeps its own rich plan
 	// type, complete with HCL/cty decoding, on its own side of the boundary.
