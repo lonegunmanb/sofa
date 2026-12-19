@@ -95,6 +95,9 @@ func (s *Server) resolveSidecarTarget(ctx context.Context, runID, nodeAddr strin
 	if _, ok := sidecarWorkerKinds[sum.Kind]; !ok {
 		return sidecarResolution{nonWorker: true}
 	}
+	if s.isNibBackedNode(sum) {
+		return s.resolveNibSidecarTarget(ctx, runID, canonical, sum)
+	}
 
 	nodeState, err := s.cfg.Backend.GetNodeState(ctx, runID, canonical)
 	if err != nil || nodeState == nil {
@@ -114,6 +117,53 @@ func (s *Server) resolveSidecarTarget(ctx context.Context, runID, nodeAddr strin
 			nodeAddr:    canonical,
 			workerAppID: workerAppID,
 			epoch:       int64(nodeState.CurrentEpoch),
+		},
+	}
+}
+
+// resolveNibSidecarTarget resolves the live worker app id and epoch from the nib TaskActor projection
+// when the control plane runs in nib mode, where no legacy NodeActor holds the node state.
+func (s *Server) resolveNibSidecarTarget(
+	ctx context.Context,
+	runID, canonical string,
+	sum *run.NodeRunSummary,
+) sidecarResolution {
+	resp, apiErr := s.nibProxy().getTask(ctx, sum.TaskID, sum.Generation)
+	if apiErr != nil {
+		if apiErr.Status == http.StatusNotFound {
+			return sidecarResolution{}
+		}
+		return sidecarResolution{
+			status: http.StatusServiceUnavailable,
+			code:   codeWorkerUnavailable,
+			msg:    fmt.Sprintf("read nib task %q: %v", sum.TaskID, apiErr),
+		}
+	}
+	if resp == nil || !resp.Found {
+		return sidecarResolution{}
+	}
+	status, ok := nibTaskStatusToNodeStatus(resp.Status)
+	if !ok || status != run.StatusRunning {
+		return sidecarResolution{}
+	}
+	workerAppID := strings.TrimSpace(resp.AppID)
+	if workerAppID == "" {
+		return sidecarResolution{}
+	}
+	epoch := int64(resp.Generation)
+	if epoch == 0 {
+		epoch = int64(sum.CurrentEpoch)
+	}
+	if epoch == 0 {
+		return sidecarResolution{}
+	}
+	return sidecarResolution{
+		servable: true,
+		target: &sidecarTarget{
+			runID:       runID,
+			nodeAddr:    canonical,
+			workerAppID: workerAppID,
+			epoch:       epoch,
 		},
 	}
 }

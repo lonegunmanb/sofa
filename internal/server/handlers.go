@@ -1339,6 +1339,7 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		writeNibProxyOrInternalError(w, err)
 		return
 	}
+	s.mergeNibBoardConversation(runID, canonical, &detail)
 	s.applyNibTaskRuntime(r.Context(), runID, canonical, &summary, &detail)
 
 	// RunActor-owned trap gates (merge hosts, closed-PR workers) are parked on the run, so they are
@@ -1455,7 +1456,9 @@ func (s *Server) applyTaskStateToNodeDetail(
 		if terminalErr := strings.TrimSpace(resp.Terminal.ErrorMessage); terminalErr != "" {
 			reason = terminalErr
 		}
-		detail.Outcome = nibTerminalOutcome(resp.Terminal)
+	}
+	if outcome := nibTaskOutcome(resp); outcome != nil {
+		detail.Outcome = outcome
 	}
 	if reason != "" {
 		sum.ErrorMessage = reason
@@ -1467,35 +1470,152 @@ func (s *Server) applyTaskStateToNodeDetail(
 	detail.WorkerProcessID = strings.TrimSpace(resp.ProcessID)
 	detail.WorkerAppID = strings.TrimSpace(resp.AppID)
 	detail.ManualPaused = resp.Status == nibmodel.TaskStatusPaused || resp.Status == nibmodel.TaskStatusPausing
-	if rec, ok := s.loadNibTaskCheckpoint(ctx, resp); ok {
+	if rec, ok := s.loadNibTaskCheckpoint(ctx, sum.TaskID, resp); ok {
 		detail.Checkpoints = mergeCheckpointRecords(detail.Checkpoints, rec)
+		detail.Conversation = mergeConversationEntries(detail.Conversation, checkpointConversationEntry(rec))
 	}
 	return nil
 }
 
-func nibTerminalOutcome(terminal *task.TerminalReceipt) *runnerpkg.NodeOutcome {
-	if terminal == nil {
+// checkpointConversationKind tags the synthesized timeline entries that project a nib task's
+// structured checkpoint diary into the node conversation view.
+const checkpointConversationKind = session.ConversationKind("checkpoint")
+
+func checkpointConversationEntry(rec checkpoint.CheckpointRecord) session.ConversationEntry {
+	timelineSeq := rec.TimelineSeq
+	if timelineSeq == 0 {
+		timelineSeq = rec.Seq
+	}
+	return session.ConversationEntry{
+		ID:            fmt.Sprintf("checkpoint-%d-%d", rec.Epoch, rec.Seq),
+		TimelineSeq:   timelineSeq,
+		Epoch:         rec.Epoch,
+		CheckpointSeq: rec.Seq,
+		Kind:          checkpointConversationKind,
+		Text:          checkpointDiarySummary(rec),
+	}
+}
+
+func checkpointDiarySummary(rec checkpoint.CheckpointRecord) string {
+	var parts []string
+	appendSection := func(label string, items []string) {
+		if len(items) == 0 {
+			return
+		}
+		parts = append(parts, label+": "+strings.Join(items, "; "))
+	}
+	appendSection("completed", rec.Diary.Completed)
+	appendSection("decisions", rec.Diary.Decisions)
+	appendSection("test_evidence", rec.Diary.TestEvidence)
+	appendSection("next_steps", rec.Diary.NextSteps)
+	header := fmt.Sprintf("Checkpoint #%d", rec.Seq)
+	if rec.Status != "" {
+		header += " (" + string(rec.Status) + ")"
+	}
+	if len(parts) == 0 {
+		return header
+	}
+	return header + ": " + strings.Join(parts, " | ")
+}
+
+func mergeConversationEntries(existing []session.ConversationEntry, extra ...session.ConversationEntry) []session.ConversationEntry {
+	if len(extra) == 0 {
+		return existing
+	}
+	out := make([]session.ConversationEntry, 0, len(existing)+len(extra))
+	seen := make(map[string]struct{}, len(existing)+len(extra))
+	for _, entry := range existing {
+		if entry.ID != "" {
+			if _, ok := seen[entry.ID]; ok {
+				continue
+			}
+			seen[entry.ID] = struct{}{}
+		}
+		out = append(out, entry)
+	}
+	for _, entry := range extra {
+		if entry.ID != "" {
+			if _, ok := seen[entry.ID]; ok {
+				continue
+			}
+			seen[entry.ID] = struct{}{}
+		}
+		out = append(out, entry)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].TimelineSeq != out[j].TimelineSeq {
+			return out[i].TimelineSeq < out[j].TimelineSeq
+		}
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func (s *Server) mergeNibBoardConversation(runID, canonical string, detail *NodeDetailResponse) {
+	if s == nil || detail == nil {
+		return
+	}
+	entries := s.boardStore().list(runID, canonical)
+	if len(entries) == 0 {
+		return
+	}
+	detail.Conversation = mergeConversationEntries(detail.Conversation, entries...)
+	detail.PendingUnrepliedHumanCount = pendingHumanBoardCount(detail.Conversation)
+}
+
+func nibTaskOutcome(resp *task.GetTaskResp) *runnerpkg.NodeOutcome {
+	if resp == nil {
 		return nil
 	}
-	status := runnerpkg.OutcomeStatus("failed")
-	if terminal.Status == nibmodel.TaskStatusSucceeded {
-		status = "succeeded"
+	if terminal := resp.Terminal; terminal != nil {
+		status := runnerpkg.StatusFailed
+		if terminal.Status == nibmodel.TaskStatusSucceeded {
+			status = runnerpkg.StatusSucceeded
+		}
+		return &runnerpkg.NodeOutcome{
+			Status:        status,
+			FailureReason: strings.TrimSpace(terminal.ErrorMessage),
+		}
 	}
-	return &runnerpkg.NodeOutcome{
-		Status:        status,
-		FailureReason: strings.TrimSpace(terminal.ErrorMessage),
+	reason := strings.TrimSpace(resp.Reason)
+	switch resp.Status {
+	case nibmodel.TaskStatusSucceeded:
+		return &runnerpkg.NodeOutcome{Status: runnerpkg.StatusSucceeded}
+	case nibmodel.TaskStatusFailed, nibmodel.TaskStatusCanceled:
+		return &runnerpkg.NodeOutcome{Status: runnerpkg.StatusFailed, FailureReason: reason}
+	case nibmodel.TaskStatusPaused, nibmodel.TaskStatusPausing:
+		return &runnerpkg.NodeOutcome{Status: runnerpkg.StatusPaused, PauseReason: reason}
+	default:
+		return nil
 	}
+}
+
+func nibCheckpointBlobKey(taskID string, resp *task.GetTaskResp) string {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		taskID = strings.TrimSpace(resp.Spec.TaskID)
+	}
+	if taskID == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s/g%d-a%d/checkpoints/%d.json", taskID, resp.Generation, resp.Attempt, resp.CheckpointSeq)
 }
 
 const maxNibCheckpointProjectionBytes = 8 << 20
 
 // loadNibTaskCheckpoint reads the assigned checkpoint blob for a nib task. Every read failure is
 // fail-soft: a missing or corrupt archive must never break the node detail view.
-func (s *Server) loadNibTaskCheckpoint(ctx context.Context, resp *task.GetTaskResp) (checkpoint.CheckpointRecord, bool) {
+func (s *Server) loadNibTaskCheckpoint(ctx context.Context, taskID string, resp *task.GetTaskResp) (checkpoint.CheckpointRecord, bool) {
 	if s == nil || s.cfg.BlobStore == nil || resp == nil || resp.CheckpointSeq == 0 {
 		return checkpoint.CheckpointRecord{}, false
 	}
 	key := strings.TrimSpace(resp.CheckpointBlobKey)
+	if key == "" {
+		key = nibCheckpointBlobKey(taskID, resp)
+	}
 	if key == "" {
 		return checkpoint.CheckpointRecord{}, false
 	}
@@ -2270,6 +2390,19 @@ func (s *Server) handlePostBoardMessage(w http.ResponseWriter, r *http.Request) 
 
 	resp, err := s.cfg.Backend.EnqueueInterjection(r.Context(), runID, canonical, &req)
 	if err != nil {
+		if s.isNibBackedNode(sum) && matchesSentinel(err, err.Error(), run.ErrNodeNotFound) {
+			entry := s.boardStore().appendMessage(runID, canonical, req.Message, target, req.WaitForConfirmation, s.cfg.Clock().UTC())
+			messages := s.boardStore().list(runID, canonical)
+			writeJSON(w, http.StatusOK, run.EnqueueInterjectionResp{
+				ID:                  entry.ID,
+				Target:              entry.Target,
+				WaitForConfirmation: req.WaitForConfirmation,
+				Status:              run.InterjectionStatusPending,
+				QueuedCount:         len(messages),
+				Epoch:               sum.CurrentEpoch,
+			})
+			return
+		}
 		decodeBoardMessageError(w, err)
 		return
 	}
