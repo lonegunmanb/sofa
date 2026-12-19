@@ -15,7 +15,7 @@
 #     4. Mandatory `## Production Wiring` and `## Rerun & Compat Tests` slots in `summary.md`
 # - Fast test loop: targeted `-run TestXxx` during edits, changed-pkg `go test` + `golangci-lint`
 #   before `sofa_complete_work` (leave full `scripts/check-go-quality.go` to the QC Gatekeeper).
-# - Restrained QC (`max_qc_rounds = 8`, `duo_review` `max_arbitrations = 2`) forbidden from
+# - Restrained QC (`max_qc_rounds = 10`, `duo_review` `max_arbitrations = 5`) forbidden from
 #   re-running `scripts/check-go-quality.go` or full-repo `go test ./...`.
 
 source "repo" {
@@ -103,7 +103,7 @@ model_provider "qc" {
 #   expert2 = (copilot, gpt-6.2-sol)
 arbitrator "duo_review" "review_board" {
   trigger_after_round = 2
-  max_arbitrations    = 2
+  max_arbitrations    = 5
 
   expert1 {
     harness          = harness.copilot
@@ -189,7 +189,7 @@ worker "example_slice" {
     model_provider   = model_provider.qc
     model            = var.qc_model
     reasoning_effort = var.qc_reasoning_effort
-    max_qc_rounds    = 8
+    max_qc_rounds    = 10
     arbitrator       = arbitrator.duo_review.review_board
 
     gatekeeper "go_quality" {

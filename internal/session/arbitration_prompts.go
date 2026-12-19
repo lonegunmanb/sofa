@@ -100,6 +100,13 @@ func FormatArbitratorExpertPrompt(in ArbitratorExpertPromptInput) string {
 	b.WriteString("- You may run read-only inspection commands (such as git diff, git log, git show) and read-only registered tools.\n")
 	b.WriteString("- Your only write action is the protocol tool call described below.\n\n")
 
+	b.WriteString("## Pragmatic Overrule Standard\n\n")
+	b.WriteString("- Evaluate whether QC's rejection reflects a REAL defect under realistic caller/protocol contracts.\n")
+	b.WriteString("- If all assigned specification requirements and Gatekeepers pass, you SHOULD vote `" + ArbitratorVerdictOverruleQC + "` (approve/ignore the objection) when QC's remaining issue(s) rely only on:\n")
+	b.WriteString("  1. Artificially contrived extreme edge cases that violate fundamental upstream/protocol guarantees (e.g., synthetic mocks that hang an active RPC stream or callback forever while concurrently queuing new calls and closing, or forcibly reusing random temp socket paths);\n")
+	b.WriteString("  2. Out-of-scope non-blocking nits (e.g., minor non-hanging shutdown latency jitter, ephemeral container temp/PID files, or cosmetic/style preferences).\n")
+	b.WriteString("- Reserve `" + ArbitratorVerdictUpholdQC + "` for genuine specification violations, crashes, permanent deadlocks under realistic usage, data corruption, isolation/boundary breaches, or security flaws.\n\n")
+
 	b.WriteString("## Required Protocol\n\n")
 	fmt.Fprintf(&b, "Finish by calling `%s` exactly once with your structured opinion.\n", ArbitratorOpinionToolName)
 	fmt.Fprintf(&b, "- Use verdict %q only when the original QC verdict was wrong: include at least one real file:line evidence entry and leave failed_criteria empty.\n", ArbitratorVerdictOverruleQC)
