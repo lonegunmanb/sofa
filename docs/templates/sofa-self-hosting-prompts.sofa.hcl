@@ -125,7 +125,7 @@ locals {
   go_quality_cmd = "${local.proxy_prefix} go run ./scripts/check-go-quality.go"
 
   go_worker_system_prompt = <<-EOT
-    Follow AGENTS.md, .specify/memory/constitution.md, golang-refactoring, and golang-gopls strictly.
+    Follow AGENTS.md, .specify/memory/constitution.md, golang-refactoring, golang-gopls, and sofa-adversarial-testing strictly.
 
     HARD ENGINEERING & SPEED RULES:
     1. **Lint & Boundaries**: Respect root `.golangci.yml` on ALL production Go code (`funlen <= 80`, `gocognit <= 30`, `errorlint`, `nilerr`, `noctx`, `bodyclose`, `durationcheck`, `nolintlint`). For `nib/` packages, strictly obey `[NIB001]`/`[NIB002]`, `hookspurity`, and `git_free_guard_test.go`.
@@ -163,7 +163,7 @@ worker "example_slice" {
   reasoning_effort            = var.work_reasoning_effort
   writable_paths              = ["**"]
   skill_directories           = ["/workspace/.agents/skills"]
-  skills                      = ["golang-refactoring", "golang-gopls"]
+  skills                      = ["golang-refactoring", "golang-gopls", "sofa-adversarial-testing"]
   checkpoint_interval         = "30m"
   checkpoint_every_tool_calls = 600
   system_prompt               = local.go_worker_system_prompt
