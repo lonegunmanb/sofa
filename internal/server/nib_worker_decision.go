@@ -8,13 +8,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/blob"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/session"
@@ -25,16 +29,22 @@ type nibTaskResumer interface {
 }
 
 type nibWorkerDecisionMetadata struct {
-	Kind        run.DecisionCardKind            `json:"kind,omitempty"`
-	Epoch       uint64                          `json:"epoch,omitempty"`
-	Options     []string                        `json:"options,omitempty"`
-	Recommended string                          `json:"recommended,omitempty"`
-	Context     string                          `json:"context,omitempty"`
-	Category    session.DecisionCategory        `json:"category,omitempty"`
-	Tags        []string                        `json:"tags,omitempty"`
-	PauseReason string                          `json:"pause_reason,omitempty"`
-	Questions   []session.DecisionQuestion      `json:"questions,omitempty"`
-	Arbitration *run.ArbitrationDecisionContext `json:"arbitration,omitempty"`
+	Kind              run.DecisionCardKind            `json:"kind,omitempty"`
+	Epoch             uint64                          `json:"epoch,omitempty"`
+	Options           []string                        `json:"options,omitempty"`
+	Recommended       string                          `json:"recommended,omitempty"`
+	RecommendedReason string                          `json:"recommended_reason,omitempty"`
+	OptionHints       map[string]string               `json:"option_hints,omitempty"`
+	Context           string                          `json:"context,omitempty"`
+	Category          session.DecisionCategory        `json:"category,omitempty"`
+	Tags              []string                        `json:"tags,omitempty"`
+	PauseReason       string                          `json:"pause_reason,omitempty"`
+	Questions         []session.DecisionQuestion      `json:"questions,omitempty"`
+	Arbitration       *run.ArbitrationDecisionContext `json:"arbitration,omitempty"`
+	WidgetHTML        string                          `json:"widget_html,omitempty"`
+	WidgetBlobKey     string                          `json:"widget_blob_key,omitempty"`
+	WidgetSHA256      string                          `json:"widget_sha256,omitempty"`
+	HasWidget         bool                            `json:"has_widget,omitempty"`
 }
 
 type nibWorkerOutcomePayload struct {
@@ -78,15 +88,274 @@ func (s *Server) handleNibWorkerOutcomeDecision(ctx context.Context, event task.
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	_, apiErr := proxy.createDecision(ctx, req)
+	s.offloadNibDecisionWidget(ctx, &req)
+	saved, apiErr := proxy.createDecision(ctx, req)
 	if apiErr != nil && apiErr.Status != http.StatusConflict {
 		return
 	}
+	created := apiErr == nil
 	if taskID := strings.TrimSpace(req.TaskID); taskID != "" {
 		proxy.invalidateTask(taskID)
 	}
 	s.invalidateRunCache(event.RunID)
 	s.publishNibTaskStatus(event, run.StatusWaitingHuman)
+	if created {
+		s.publishNibDecisionRequested(ctx, event, req, saved)
+	}
+}
+
+func (s *Server) offloadNibDecisionWidget(ctx context.Context, req *nibclient.CreateDecisionRequest) {
+	if s == nil || req == nil || s.cfg.BlobStore == nil || len(req.Metadata) == 0 {
+		return
+	}
+	var meta nibWorkerDecisionMetadata
+	if err := json.Unmarshal(req.Metadata, &meta); err != nil || meta.WidgetHTML == "" {
+		return
+	}
+	runID := strings.TrimSpace(req.OwnerRef.ID)
+	cardID := strings.TrimSpace(req.ID)
+	if runID == "" || cardID == "" {
+		return
+	}
+	key := fmt.Sprintf("runs/%s/decisions/%s/widget.html", runID, cardID)
+	if err := blob.ValidateKey(key); err != nil {
+		return
+	}
+	sum := sha256.Sum256([]byte(meta.WidgetHTML))
+	digest := hex.EncodeToString(sum[:])
+	if !s.claimNibDecisionWidgetKey(ctx, key, meta.WidgetHTML, digest) {
+		return
+	}
+	meta.WidgetBlobKey = key
+	meta.WidgetSHA256 = digest
+	meta.HasWidget = true
+	meta.WidgetHTML = ""
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return
+	}
+	req.Metadata = raw
+}
+
+// claimNibDecisionWidgetKey ensures an outcome rejected by nib can never replace bytes referenced
+// by an already persisted card. Existing matching content is reused; conflicting content keeps the
+// request on its inline widget fallback so the stored blob stays intact.
+func (s *Server) claimNibDecisionWidgetKey(ctx context.Context, key, html, digest string) bool {
+	existing, err := s.cfg.BlobStore.Stat(ctx, key)
+	switch {
+	case err == nil:
+		return existing.SHA256 == digest
+	case !errors.Is(err, blob.ErrNotFound):
+		return false
+	}
+	_, err = s.cfg.BlobStore.Put(ctx, key, strings.NewReader(html), digest)
+	return err == nil
+}
+
+func (s *Server) publishNibDecisionRequested(
+	ctx context.Context,
+	event task.TaskEvent,
+	req nibclient.CreateDecisionRequest,
+	saved *nibclient.Decision,
+) {
+	if s == nil {
+		return
+	}
+	cardID := strings.TrimSpace(req.ID)
+	if cardID == "" {
+		return
+	}
+	runID := strings.TrimSpace(event.RunID)
+	if runID == "" {
+		runID = strings.TrimSpace(req.OwnerRef.ID)
+	}
+	nodeAddr := strings.TrimSpace(event.NodeAddr)
+	if nodeAddr == "" {
+		nodeAddr = strings.TrimSpace(req.OwnerRef.SubID)
+	}
+	summary := summarizeNibDecisionMetadata(req.Metadata)
+	deepLink := fmt.Sprintf(
+		"/decisions/%s?run=%s&node=%s",
+		url.PathEscape(cardID),
+		url.QueryEscape(runID),
+		url.QueryEscape(nodeAddr),
+	)
+	payload, err := json.Marshal(struct {
+		Kind         string   `json:"kind"`
+		CardID       string   `json:"card_id"`
+		RunID        string   `json:"run_id"`
+		NodeAddr     string   `json:"node_addr"`
+		Namespace    string   `json:"namespace,omitempty"`
+		Epoch        uint64   `json:"epoch,omitempty"`
+		TaskID       string   `json:"task_id,omitempty"`
+		DecisionKind string   `json:"decision_kind,omitempty"`
+		Category     string   `json:"category,omitempty"`
+		Tags         []string `json:"tags,omitempty"`
+		HasWidget    bool     `json:"has_widget"`
+		DeepLink     string   `json:"deeplink"`
+	}{
+		Kind:         "decision_requested",
+		CardID:       cardID,
+		RunID:        runID,
+		NodeAddr:     nodeAddr,
+		Namespace:    strings.TrimSpace(req.OwnerRef.Namespace),
+		Epoch:        event.Epoch,
+		TaskID:       strings.TrimSpace(req.TaskID),
+		DecisionKind: string(summary.Kind),
+		Category:     string(summary.Category),
+		Tags:         slices.Clone(summary.Tags),
+		HasWidget:    summary.HasWidget,
+		DeepLink:     deepLink,
+	})
+	if err != nil {
+		return
+	}
+	if s.hub != nil {
+		s.hub.Publish(WSEvent{
+			Topic:     run.DefaultRunEventsTopic,
+			Type:      "decision_requested",
+			RunID:     runID,
+			NodeAddr:  nodeAddr,
+			Epoch:     event.Epoch,
+			Timestamp: taskEventTimestamp(event),
+			Payload:   payload,
+		})
+	}
+	s.observeNibDecisionForEvents(ctx, event, req, saved)
+}
+
+func (s *Server) observeNibDecisionForEvents(
+	ctx context.Context,
+	event task.TaskEvent,
+	req nibclient.CreateDecisionRequest,
+	saved *nibclient.Decision,
+) {
+	if s == nil || s.mcpEvents == nil {
+		return
+	}
+	runID := strings.TrimSpace(event.RunID)
+	if runID == "" {
+		runID = strings.TrimSpace(req.OwnerRef.ID)
+	}
+	if runID == "" {
+		return
+	}
+	raw, err := json.Marshal(struct {
+		RunID string `json:"run_id"`
+	}{RunID: runID})
+	if err != nil {
+		return
+	}
+	obs, err := s.runObservation(ctx, raw)
+	if err != nil {
+		obs, err = s.nibDecisionRunObservation(ctx, runID)
+		if err != nil {
+			// Never feed an invented snapshot to the ingestor: without authoritative run state the
+			// projection would be overwritten and phantom transitions emitted. Skipping the journal
+			// observation keeps the last known run/node projection intact.
+			return
+		}
+	}
+	card := nibDecisionObservation(saved, req)
+	if card.CardID == "" {
+		return
+	}
+	base := obs
+	base.Decisions = slices.DeleteFunc(slices.Clone(obs.Decisions), func(existing mcpserver.DecisionObservation) bool {
+		return existing.CardID == card.CardID
+	})
+	// Seed the baseline on the first-ever observation so the newly created card is a transition,
+	// not part of the swallowed first snapshot.
+	_ = s.mcpEvents.ObserveRun(ctx, base)
+	next := base
+	next.Decisions = append(slices.Clone(base.Decisions), card)
+	_ = s.mcpEvents.ObserveRun(ctx, next)
+}
+
+// nibDecisionRunObservation builds an authoritative run projection straight from the run state
+// when runObservation cannot read the supplemental legacy decision listing. The namespace, status,
+// plan SHA and nodes still come from the control plane so the ingestor diffs no phantom run or
+// node transitions; the saved nib card supplies the decision transition itself.
+func (s *Server) nibDecisionRunObservation(ctx context.Context, runID string) (mcpserver.RunObservation, error) {
+	if s == nil || s.cfg.Backend == nil {
+		return mcpserver.RunObservation{}, errRunObservationUnavailable
+	}
+	state, err := s.cfg.Backend.GetRunState(ctx, runID)
+	if err != nil || state == nil {
+		return mcpserver.RunObservation{}, errRunObservationUnavailable
+	}
+	obs := mcpserver.RunObservation{
+		RunID:     runID,
+		Namespace: state.Namespace,
+		Status:    string(state.Status),
+		PlanSHA:   state.PlanSHA256,
+	}
+	for _, nodeState := range state.Nodes {
+		addr := strings.TrimSpace(nodeState.CanonicalAddress)
+		if addr == "" {
+			addr = strings.TrimSpace(nodeState.Address)
+		}
+		obs.Nodes = append(obs.Nodes, mcpserver.NodeObservation{
+			NodeAddr:     addr,
+			NodeKind:     nodeState.Kind,
+			Status:       string(nodeState.Status),
+			Epoch:        nodeState.CurrentEpoch,
+			WorkBranch:   nodeState.WorkBranch,
+			ErrorMessage: nodeState.ErrorMessage,
+			ReworkCount:  int(nodeState.CurrentEpoch) - 1,
+		})
+	}
+	return obs, nil
+}
+
+func nibDecisionObservation(saved *nibclient.Decision, req nibclient.CreateDecisionRequest) mcpserver.DecisionObservation {
+	var decision nibclient.Decision
+	if saved != nil {
+		decision = *saved
+	} else {
+		decision = nibclient.Decision{
+			ID:         req.ID,
+			OwnerRef:   req.OwnerRef,
+			TaskID:     req.TaskID,
+			Generation: req.Generation,
+			Status:     string(run.DecisionStatusPending),
+			Prompt:     req.Prompt,
+			Metadata:   req.Metadata,
+		}
+	}
+	card := decisionCardFromNib(decision)
+	cardID := strings.TrimSpace(card.CardID)
+	if cardID == "" {
+		cardID = strings.TrimSpace(req.ID)
+	}
+	status := strings.TrimSpace(string(card.Status))
+	if status == "" {
+		status = string(run.DecisionStatusPending)
+	}
+	nodeAddr := strings.TrimSpace(card.NodeAddr)
+	if nodeAddr == "" {
+		nodeAddr = strings.TrimSpace(req.OwnerRef.SubID)
+	}
+	return mcpserver.DecisionObservation{
+		CardID:    cardID,
+		NodeAddr:  nodeAddr,
+		Kind:      string(card.Kind),
+		Category:  string(card.Category),
+		Tags:      slices.Clone(card.Tags),
+		HasWidget: card.HasWidget || card.WidgetBlobKey != "" || card.WidgetHTML != "",
+		Status:    status,
+	}
+}
+
+func summarizeNibDecisionMetadata(raw json.RawMessage) nibWorkerDecisionMetadata {
+	var meta nibWorkerDecisionMetadata
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return meta
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return nibWorkerDecisionMetadata{}
+	}
+	return meta
 }
 
 func buildWorkerDecisionCreateRequest(event task.TaskEvent, payload nibWorkerOutcomePayload) (nibclient.CreateDecisionRequest, bool) {
@@ -122,10 +391,16 @@ func buildWorkerDecisionCreateRequest(event task.TaskEvent, payload nibWorkerOut
 		question = strings.TrimSpace(req.Question)
 		meta.Options = slices.Clone(req.Options)
 		meta.Recommended = strings.TrimSpace(req.Recommended)
+		meta.RecommendedReason = strings.TrimSpace(req.RecommendedReason)
+		meta.OptionHints = maps.Clone(req.OptionHints)
 		meta.Context = strings.TrimSpace(req.Context)
 		meta.Category = req.Category
 		meta.Tags = slices.Clone(req.Tags)
 		meta.Questions = slices.Clone(req.Questions)
+		if req.WidgetHTML != "" {
+			meta.WidgetHTML = req.WidgetHTML
+			meta.HasWidget = true
+		}
 		meta.PauseReason = strings.TrimSpace(payload.PauseReason)
 	default:
 		meta.Kind = run.DecisionKindPauseForHuman
@@ -273,6 +548,12 @@ func applyNibDecisionMetadata(card *run.DecisionCard, raw json.RawMessage) {
 	if meta.Recommended != "" {
 		card.Recommended = meta.Recommended
 	}
+	if meta.RecommendedReason != "" {
+		card.RecommendedReason = meta.RecommendedReason
+	}
+	if len(meta.OptionHints) > 0 {
+		card.OptionHints = maps.Clone(meta.OptionHints)
+	}
 	if meta.Context != "" {
 		card.Context = meta.Context
 	}
@@ -290,6 +571,18 @@ func applyNibDecisionMetadata(card *run.DecisionCard, raw json.RawMessage) {
 	}
 	if meta.Arbitration != nil {
 		card.Arbitration = meta.Arbitration
+	}
+	if meta.WidgetBlobKey != "" {
+		card.WidgetBlobKey = meta.WidgetBlobKey
+	}
+	if meta.WidgetSHA256 != "" {
+		card.WidgetSHA256 = meta.WidgetSHA256
+	}
+	if meta.WidgetHTML != "" {
+		card.WidgetHTML = meta.WidgetHTML
+	}
+	if meta.HasWidget || card.WidgetBlobKey != "" || card.WidgetHTML != "" {
+		card.HasWidget = true
 	}
 }
 
