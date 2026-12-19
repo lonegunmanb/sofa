@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -237,7 +238,12 @@ func (issue112FailingBlobStore) Put(context.Context, string, io.Reader, string) 
 // metadata is absent (cards live in nib), and the legacy decision projection stays empty.
 type issue112NibBackend struct {
 	Backend
-	state *run.GetRunStateResp
+	state       *run.GetRunStateResp
+	listFailure atomic.Bool
+}
+
+func (b *issue112NibBackend) setListFailure(fail bool) {
+	b.listFailure.Store(fail)
 }
 
 func (b *issue112NibBackend) GetRunState(context.Context, string) (*run.GetRunStateResp, error) {
@@ -252,6 +258,9 @@ func (b *issue112NibBackend) GetNodeState(context.Context, string, string) (*run
 }
 
 func (b *issue112NibBackend) ListDecisions(_ context.Context, runID string, _ *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {
+	if b.listFailure.Load() {
+		return nil, errors.New("simulated legacy decision read outage")
+	}
 	return &run.ListDecisionsResp{RunID: runID}, nil
 }
 
@@ -701,18 +710,24 @@ func TestIssue112_DecisionRequestedObservedByEventIngestor(t *testing.T) {
 	tests := []struct {
 		name                string
 		priorRunObservation bool
+		legacyReadOutage    bool
 	}{
 		{name: "live nib only card after prior run status", priorRunObservation: true},
 		{name: "live nib only card as first observation", priorRunObservation: false},
+		{
+			name:                "live nib only card preserves run projection during legacy read outage",
+			priorRunObservation: true,
+			legacyReadOutage:    true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			issue112AssertNibOnlySEPFlow(t, tc.priorRunObservation)
+			issue112AssertNibOnlySEPFlow(t, tc.priorRunObservation, tc.legacyReadOutage)
 		})
 	}
 }
 
-func issue112AssertNibOnlySEPFlow(t *testing.T, priorRunObservation bool) {
+func issue112AssertNibOnlySEPFlow(t *testing.T, priorRunObservation, legacyReadOutage bool) {
 	t.Helper()
 	ctx := context.Background()
 	real := startRealNibTestServer(t, nil)
@@ -755,6 +770,14 @@ func issue112AssertNibOnlySEPFlow(t *testing.T, priorRunObservation bool) {
 	require.NoError(t, err)
 	priorCursor := tail.Cursor
 	require.NotEmpty(t, priorCursor)
+	runTail, err := srv.mcpEvents.Poll(ctx, mcpserver.PollRequest{})
+	require.NoError(t, err)
+	runCursor := runTail.Cursor
+	require.NotEmpty(t, runCursor)
+
+	if legacyReadOutage {
+		inner.setListFailure(true)
+	}
 
 	outcome := issue112OutcomeEvent(t, "evt-live-1", issue112RequestDecisionPayload())
 	raw, err := json.Marshal(outcome)
@@ -785,6 +808,21 @@ func issue112AssertNibOnlySEPFlow(t *testing.T, priorRunObservation bool) {
 	require.Equal(t, true, data["has_widget"])
 	_, hasWidgetHTML := data["widget_html"]
 	require.False(t, hasWidgetHTML)
+
+	if legacyReadOutage {
+		// Once the legacy decision read recovers, replaying the same run status must not diff the
+		// decision publication's projection into phantom run transitions.
+		inner.setListFailure(false)
+		require.NoError(t, srv.HandlePubSubEvent(ctx, run.DefaultRunEventsTopic, []byte(`{"run_id":"run-1","status":"WAITING_HUMAN"}`)))
+		restoredFrames := issue112ReadHubFrames(t, ch, 1)
+		require.Zero(t, issue112CountFrameType(restoredFrames, "decision_requested"))
+		runPage, err := srv.mcpEvents.Poll(ctx, mcpserver.PollRequest{
+			Name:   mcpserver.EventRunStateChanged,
+			Cursor: &runCursor,
+		})
+		require.NoError(t, err)
+		require.Empty(t, runPage.Events)
+	}
 
 	replay := issue112OutcomeEvent(t, "evt-live-2", issue112RequestDecisionPayload())
 	raw, err = json.Marshal(replay)

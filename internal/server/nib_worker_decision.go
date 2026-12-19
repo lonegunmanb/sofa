@@ -248,9 +248,12 @@ func (s *Server) observeNibDecisionForEvents(
 	}
 	obs, err := s.runObservation(ctx, raw)
 	if err != nil {
-		obs = mcpserver.RunObservation{
-			RunID:     runID,
-			Namespace: strings.TrimSpace(req.OwnerRef.Namespace),
+		obs, err = s.nibDecisionRunObservation(ctx, runID)
+		if err != nil {
+			// Never feed an invented snapshot to the ingestor: without authoritative run state the
+			// projection would be overwritten and phantom transitions emitted. Skipping the journal
+			// observation keeps the last known run/node projection intact.
+			return
 		}
 	}
 	card := nibDecisionObservation(saved, req)
@@ -267,6 +270,42 @@ func (s *Server) observeNibDecisionForEvents(
 	next := base
 	next.Decisions = append(slices.Clone(base.Decisions), card)
 	_ = s.mcpEvents.ObserveRun(ctx, next)
+}
+
+// nibDecisionRunObservation builds an authoritative run projection straight from the run state
+// when runObservation cannot read the supplemental legacy decision listing. The namespace, status,
+// plan SHA and nodes still come from the control plane so the ingestor diffs no phantom run or
+// node transitions; the saved nib card supplies the decision transition itself.
+func (s *Server) nibDecisionRunObservation(ctx context.Context, runID string) (mcpserver.RunObservation, error) {
+	if s == nil || s.cfg.Backend == nil {
+		return mcpserver.RunObservation{}, errRunObservationUnavailable
+	}
+	state, err := s.cfg.Backend.GetRunState(ctx, runID)
+	if err != nil || state == nil {
+		return mcpserver.RunObservation{}, errRunObservationUnavailable
+	}
+	obs := mcpserver.RunObservation{
+		RunID:     runID,
+		Namespace: state.Namespace,
+		Status:    string(state.Status),
+		PlanSHA:   state.PlanSHA256,
+	}
+	for _, nodeState := range state.Nodes {
+		addr := strings.TrimSpace(nodeState.CanonicalAddress)
+		if addr == "" {
+			addr = strings.TrimSpace(nodeState.Address)
+		}
+		obs.Nodes = append(obs.Nodes, mcpserver.NodeObservation{
+			NodeAddr:     addr,
+			NodeKind:     nodeState.Kind,
+			Status:       string(nodeState.Status),
+			Epoch:        nodeState.CurrentEpoch,
+			WorkBranch:   nodeState.WorkBranch,
+			ErrorMessage: nodeState.ErrorMessage,
+			ReworkCount:  int(nodeState.CurrentEpoch) - 1,
+		})
+	}
+	return obs, nil
 }
 
 func nibDecisionObservation(saved *nibclient.Decision, req nibclient.CreateDecisionRequest) mcpserver.DecisionObservation {
