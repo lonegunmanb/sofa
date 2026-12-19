@@ -76,7 +76,7 @@ func finalizeTerminal(st *State, status model.TaskStatus, digest string, refs []
 	rec.TerminalStatus = status
 	rec.FinishedAt = finishedAt.UTC()
 	rec.UpdatedAt = now.UTC()
-	rec.clearLease()
+	clearTaskLease(rec)
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
 	rec.ManualPaused = false

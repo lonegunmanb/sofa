@@ -82,7 +82,7 @@ func WorkerDead(st *State, req *tasktypes.WorkerDeadReq, now time.Time) (WorkerD
 	st.PendingReleases = append(st.PendingReleases, tasktypes.PendingRelease{
 		LeaseID: rec.LeaseID, LeaseKey: rec.LeaseKey, RequestedAt: now.UTC(),
 	})
-	rec.clearLease()
+	clearTaskLease(rec)
 	rec.Status = model.TaskStatusPausing
 	rec.Attempt++
 	rec.RequeueAfterRelease = true

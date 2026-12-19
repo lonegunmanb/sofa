@@ -48,9 +48,9 @@ type State struct {
 	NextEventSeq    uint64                     `json:"next_event_seq,omitempty"`
 }
 
-// clearLease drops the active lease identity along with the worker attribution
+// clearTaskLease drops the active lease identity along with the worker attribution
 // captured when the lease was bound.
-func (rec *TaskRecord) clearLease() {
+func clearTaskLease(rec *TaskRecord) {
 	if rec == nil {
 		return
 	}

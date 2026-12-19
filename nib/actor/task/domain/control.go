@@ -80,7 +80,7 @@ func WaitHuman(st *State, req *tasktypes.WaitHumanReq, now time.Time) (WaitHuman
 		st.PendingReleases = append(st.PendingReleases, tasktypes.PendingRelease{
 			LeaseID: rec.LeaseID, LeaseKey: rec.LeaseKey, RequestedAt: now.UTC(),
 		})
-		rec.clearLease()
+		clearTaskLease(rec)
 	}
 	rec.Status = model.TaskStatusWaitingHuman
 	rec.PendingDecisionID = req.DecisionID
@@ -131,7 +131,7 @@ func resumeStatus(rec *TaskRecord, req *tasktypes.ResumeTaskReq, now time.Time) 
 	rec.Attempt++
 	rec.Status = model.TaskStatusQueued
 	rec.PendingDecisionID = ""
-	rec.clearLease()
+	clearTaskLease(rec)
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = false
 	rec.ManualPaused = false
@@ -167,7 +167,7 @@ func WaitForHuman(st *State, req *tasktypes.WaitForHumanReq, now time.Time) (Wai
 	st.PendingReleases = append(st.PendingReleases, tasktypes.PendingRelease{
 		LeaseID: rec.LeaseID, LeaseKey: rec.LeaseKey, RequestedAt: now.UTC(),
 	})
-	rec.clearLease()
+	clearTaskLease(rec)
 	rec.Status = model.TaskStatusPausing
 	rec.RequeueAfterRelease = false
 	rec.WaitForHumanAfterRelease = true
@@ -231,7 +231,7 @@ func applyPause(rec *TaskRecord, st *State, version uint64, now time.Time) {
 		LeaseID: rec.LeaseID, LeaseKey: rec.LeaseKey, RequestedAt: now.UTC(),
 	})
 	rec.Status = model.TaskStatusPausing
-	rec.clearLease()
+	clearTaskLease(rec)
 }
 
 // Cancel terminates an active task or writes a pre-submit interception record.
