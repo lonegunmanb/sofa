@@ -2789,6 +2789,8 @@ func harnessEventKindName(kind harnessruntime.EventKind) string {
 		return "context_pressure"
 	case harnessruntime.EventCompactionCompleted:
 		return "compaction_completed"
+	case EventKindQCVerdictSummary:
+		return QCVerdictSummaryKind
 	default:
 		return "unspecified"
 	}

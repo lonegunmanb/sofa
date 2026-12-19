@@ -457,15 +457,16 @@ type NodeDetailResponse struct {
 	QCSession       *NodeSessionDetail  `json:"qc_session,omitempty"`
 	// WorkerConfig is the sanitized effective configuration projection (slice 113). Dispatched
 	// nodes project the actor's DispatchSpec; PENDING nodes fall back to the compiled plan.
-	WorkerConfig         *run.WorkerConfigSummary      `json:"worker_config,omitempty"`
-	ActivePhase          SessionPhase                  `json:"active_phase,omitempty"`
-	Checkpoints          []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
-	PendingInterjections []session.HumanInterjection   `json:"pending_interjections,omitempty"`
-	InterjectionLog      []run.InterjectionRecord      `json:"interjection_log,omitempty"`
-	DecisionCards        []run.DecisionCard            `json:"decision_cards,omitempty"`
-	Artifacts            []artifact.PublishedArtifact  `json:"artifacts,omitempty"`
-	Outcome              *runnerpkg.NodeOutcome        `json:"outcome,omitempty"`
-	AfterSteps           []AfterStepView               `json:"after_steps,omitempty"`
+	WorkerConfig         *run.WorkerConfigSummary          `json:"worker_config,omitempty"`
+	ActivePhase          SessionPhase                      `json:"active_phase,omitempty"`
+	Checkpoints          []checkpoint.CheckpointRecord     `json:"checkpoints,omitempty"`
+	PendingInterjections []session.HumanInterjection       `json:"pending_interjections,omitempty"`
+	InterjectionLog      []run.InterjectionRecord          `json:"interjection_log,omitempty"`
+	DecisionCards        []run.DecisionCard                `json:"decision_cards,omitempty"`
+	Artifacts            []artifact.PublishedArtifact      `json:"artifacts,omitempty"`
+	Outcome              *runnerpkg.NodeOutcome            `json:"outcome,omitempty"`
+	AfterSteps           []AfterStepView                   `json:"after_steps,omitempty"`
+	QCVerdicts           []runnerpkg.QCRoundVerdictSummary `json:"qc_verdicts,omitempty"`
 	// Conversation is the cross-epoch board conversation projection (060d).
 	Conversation               []session.ConversationEntry `json:"conversation,omitempty"`
 	PendingUnrepliedHumanCount int                         `json:"pending_unreplied_human_count"`
@@ -1358,6 +1359,9 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 			detail.DecisionCards,
 			s.runOwnedTrapCards(r.Context(), runID, canonical),
 		)
+	}
+	if !boardOnly {
+		detail.QCVerdicts = s.projectNodeQCVerdicts(r.Context(), runID, canonical, detail.CurrentEpoch)
 	}
 
 	writeJSON(w, http.StatusOK, detail)

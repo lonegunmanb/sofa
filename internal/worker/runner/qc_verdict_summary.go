@@ -1,0 +1,112 @@
+package runner
+
+import (
+	"encoding/json"
+	"strings"
+	"time"
+
+	"github.com/lonegunmanb/sofa/internal/session"
+	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+)
+
+// QCVerdictSummaryKind is the node log event kind carrying one QC round's verdict summary.
+const QCVerdictSummaryKind = "qc_verdict_summary"
+
+// EventKindQCVerdictSummary is a runner-local sentinel kind mapped onto QCVerdictSummaryKind.
+const EventKindQCVerdictSummary = harnessruntime.EventKind(-1)
+
+// QCRoundVerdictIssueSummary is the trimmed open-issue projection carried in a verdict summary.
+type QCRoundVerdictIssueSummary struct {
+	ID        string `json:"id"`
+	Criterion string `json:"criterion"`
+	Code      string `json:"code"`
+	Severity  string `json:"severity"`
+	Message   string `json:"message"`
+	Path      string `json:"path"`
+}
+
+// QCRoundVerdictSummary is the compact per-round QC verdict summary emitted to the node log.
+type QCRoundVerdictSummary struct {
+	Round        int                          `json:"round"`
+	Decision     string                       `json:"decision"`
+	Summary      string                       `json:"summary"`
+	BlockerCount int                          `json:"blocker_count"`
+	NitCount     int                          `json:"nit_count"`
+	Issues       []QCRoundVerdictIssueSummary `json:"issues"`
+	Timestamp    time.Time                    `json:"timestamp"`
+}
+
+// BuildQCRoundVerdictSummary projects a QC verdict and its open issues into the compact summary.
+func BuildQCRoundVerdictSummary(round int, verdict session.QCVerdict, openIssues []session.QCIssue) QCRoundVerdictSummary {
+	out := QCRoundVerdictSummary{
+		Round:     round,
+		Decision:  strings.ToLower(strings.TrimSpace(verdict.Decision)),
+		Summary:   strings.TrimSpace(verdict.Summary),
+		Issues:    make([]QCRoundVerdictIssueSummary, 0, len(openIssues)),
+		Timestamp: time.Now().UTC(),
+	}
+	for _, issue := range openIssues {
+		if issue.Resolved {
+			continue
+		}
+		severity := normalizeQCIssueSeverity(issue.Severity)
+		if severity == session.QCSeverityBlocker {
+			out.BlockerCount++
+		} else {
+			out.NitCount++
+		}
+		out.Issues = append(out.Issues, QCRoundVerdictIssueSummary{
+			ID:        issue.ID,
+			Criterion: issue.Criterion,
+			Code:      issue.Code,
+			Severity:  severity,
+			Message:   issue.Message,
+			Path:      issue.Path,
+		})
+	}
+	return out
+}
+
+// ParseQCRoundVerdictSummary decodes a qc_verdict_summary log text payload.
+func ParseQCRoundVerdictSummary(text string) (QCRoundVerdictSummary, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return QCRoundVerdictSummary{}, false
+	}
+	var out QCRoundVerdictSummary
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+		return QCRoundVerdictSummary{}, false
+	}
+	if strings.TrimSpace(out.Decision) == "" {
+		return QCRoundVerdictSummary{}, false
+	}
+	return out, true
+}
+
+func normalizeQCIssueSeverity(raw string) string {
+	severity := strings.ToLower(strings.TrimSpace(raw))
+	if severity == "" {
+		return session.QCSeverityBlocker
+	}
+	return severity
+}
+
+func (s *runState) emitQCVerdictSummary(verdict session.QCVerdict, openIssues []session.QCIssue) {
+	if s == nil || s.req.OnEvent == nil {
+		return
+	}
+	summary := BuildQCRoundVerdictSummary(s.qcRound, verdict, openIssues)
+	encoded, err := json.Marshal(summary)
+	if err != nil {
+		return
+	}
+	s.req.OnEvent(harnessruntime.Event{
+		TimestampUnixNano: time.Now().UnixNano(),
+		Kind:              EventKindQCVerdictSummary,
+		SessionRole:       "qc",
+		Round:             s.qcRound,
+		SessionID:         s.lastQCSessionID,
+		Model:             s.lastQCBase.Model,
+		Text:              string(encoded),
+	})
+}

@@ -32,6 +32,7 @@ const (
 	EventWorkerDrained         = "sofa.worker.drained"
 	EventWorkerTaintsCleared   = "sofa.worker.taints_cleared"
 	EventWorkerLivenessChanged = "sofa.worker.liveness_changed"
+	EventQCVerdict             = "sofa.qc.verdict"
 	EventControlAggregate      = "sofa.control.event"
 	DefaultCapacityInterval    = 15 * time.Second
 	DefaultCapacityCooldown    = 5 * time.Minute
@@ -124,6 +125,31 @@ type BoardMessageObservation struct {
 	EntryID             string
 	WaitForConfirmation bool
 	Timestamp           time.Time
+}
+
+// QCVerdictIssueInput is one open QC issue carried by a sofa.qc.verdict event.
+type QCVerdictIssueInput struct {
+	ID        string `json:"id"`
+	Criterion string `json:"criterion"`
+	Code      string `json:"code"`
+	Severity  string `json:"severity"`
+	Message   string `json:"message"`
+	Path      string `json:"path"`
+}
+
+// QCVerdictEventInput is one per-round QC verdict summary observed from the node log stream.
+type QCVerdictEventInput struct {
+	RunID        string
+	NodeAddr     string
+	Namespace    string
+	Epoch        uint64
+	Round        int
+	Decision     string
+	Summary      string
+	BlockerCount int
+	NitCount     int
+	Issues       []QCVerdictIssueInput
+	Timestamp    time.Time
 }
 
 // ProcessObservation is one worker process snapshot used for capacity alerts.
@@ -884,6 +910,50 @@ func (i *EventIngestor) ObserveBoardMessage(ctx context.Context, msg BoardMessag
 	}})
 }
 
+// RecordQCVerdict writes one per-round QC verdict summary into the journal. The event id is
+// derived deterministically from (run_id, node_addr, epoch, round), so redelivered or durably
+// replayed observations collapse onto a single journal entry.
+func (i *EventIngestor) RecordQCVerdict(ctx context.Context, ev QCVerdictEventInput) error {
+	runID := strings.TrimSpace(ev.RunID)
+	nodeAddr := strings.TrimSpace(ev.NodeAddr)
+	if runID == "" || nodeAddr == "" {
+		return nil
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	namespace := firstNonEmpty(strings.TrimSpace(ev.Namespace), i.namespaces[runID])
+	ts := ev.Timestamp
+	if ts.IsZero() {
+		ts = i.now().UTC()
+	}
+	issues := ev.Issues
+	if issues == nil {
+		issues = []QCVerdictIssueInput{}
+	}
+	data := map[string]any{
+		"run_id":        runID,
+		"namespace":     namespace,
+		"node_addr":     nodeAddr,
+		"epoch":         ev.Epoch,
+		"round":         ev.Round,
+		"decision":      strings.ToLower(strings.TrimSpace(ev.Decision)),
+		"summary":       ev.Summary,
+		"blocker_count": ev.BlockerCount,
+		"nit_count":     ev.NitCount,
+		"issues":        issues,
+	}
+	return i.appendLocked(ctx, []mcpjournal.AppendEntry{{
+		EventID:   fmt.Sprintf("evt_qcverdict_%s_%s_e%d_r%d", runID, nodeAddr, ev.Epoch, ev.Round),
+		Name:      EventQCVerdict,
+		Namespace: namespace,
+		RunID:     runID,
+		NodeAddr:  nodeAddr,
+		Timestamp: ts.UTC(),
+		Data:      mustJSON(data),
+	}})
+}
+
 // workerEventProjection maps a registry lifecycle kind onto its SEP-3415 event name and the
 // deterministic event-id prefix the registry allocates for it.
 func workerEventProjection(kind string) (name, prefix string, ok bool) {
@@ -1476,6 +1546,10 @@ func matchesEventNameFilter(entryName string, data map[string]any, args map[stri
 		return listMatches(args, "reasons", asString(data["reason"]))
 	case EventWorkerLivenessChanged:
 		return listMatches(args, "target_statuses", asString(data["status"]))
+	case EventQCVerdict:
+		if value, ok := stringArg(args, "decision"); ok && value != "" {
+			return strings.EqualFold(asString(data["decision"]), value)
+		}
 	}
 	return true
 }

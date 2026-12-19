@@ -642,6 +642,26 @@ export interface NodeDetailResponse {
   qc_session?: NodeSessionDetail
   worker_config?: WorkerConfigSummary
   active_phase?: SessionPhase
+  qc_verdicts?: QCRoundVerdictSummary[]
+}
+
+export interface QCRoundVerdictIssueSummary {
+  id: string
+  criterion: string
+  code: string
+  severity: string
+  message: string
+  path: string
+}
+
+export interface QCRoundVerdictSummary {
+  round: number
+  decision: string
+  summary: string
+  blocker_count: number
+  nit_count: number
+  issues: QCRoundVerdictIssueSummary[]
+  timestamp: string
 }
 
 export type SessionPhase = 'work' | 'gatekeeper' | 'qc'

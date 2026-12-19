@@ -28,6 +28,7 @@ const (
 	eventRunStateChanged   = "sofa.run.state_changed"
 	eventDecisionRequested = "sofa.decision.requested"
 	eventDecisionResolved  = "sofa.decision.resolved"
+	eventQCVerdict         = "sofa.qc.verdict"
 	eventNodeAttention     = "sofa.node.attention_needed"
 	eventNodeBoardReplied  = "sofa.node.board_replied"
 	eventNodeStateChanged  = "sofa.node.state_changed"
@@ -45,7 +46,7 @@ const (
 func knownEventName(name string) bool {
 	switch name {
 	case eventRunStateChanged, eventDecisionRequested, eventDecisionResolved,
-		eventNodeAttention, eventNodeBoardReplied, eventNodeStateChanged,
+		eventQCVerdict, eventNodeAttention, eventNodeBoardReplied, eventNodeStateChanged,
 		eventClusterCapacity, eventControlAggregate,
 		eventWorkerTaskStarted, eventWorkerDrained, eventWorkerTaintsCleared, eventWorkerLivenessChanged:
 		return true

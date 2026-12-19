@@ -384,6 +384,7 @@ func (r *WorkerRunner) runQCRoundPhase(ctx context.Context, st *runState) (NodeO
 		return outcome, loopReturn, failErr
 	}
 	st.lastQCSessionID = qcRes.SessionID
+	st.emitQCVerdictSummary(qcRes.Verdict, st.qcLedger.OpenIssuesSnapshot())
 	if qcRes.Verdict.Decision != "revise" {
 		return NodeOutcome{}, loopNext, nil
 	}
