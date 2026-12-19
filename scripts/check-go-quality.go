@@ -97,6 +97,7 @@ type qualityScope struct {
 	lintRootPkgs   []string
 	lintCodex      bool
 	lintCopilot    bool
+	lintHarnessSDK bool
 	runNibBoundary bool
 	vetExtraPkgs   []string
 }
@@ -366,7 +367,8 @@ func collectChangedFiles() ([]string, bool) {
 func nearestGoPackageDir(relPath string) (string, bool) {
 	dir := filepath.ToSlash(filepath.Dir(relPath))
 	for {
-		if dir == "" || dir == "." || dir == "plugins" || strings.HasPrefix(dir, "plugins/") {
+		if dir == "" || dir == "." || dir == "plugins" || strings.HasPrefix(dir, "plugins/") ||
+			dir == "nib/sdk/go" || strings.HasPrefix(dir, "nib/sdk/go/") {
 			return "", false
 		}
 		entries, err := os.ReadDir(filepath.FromSlash(dir))
@@ -506,6 +508,8 @@ func computeScope(env []string) qualityScope {
 		case strings.HasPrefix(f, "plugins/sofa-harness-copilot/"):
 			scope.lintCopilot = true
 			addDir("examples")
+		case strings.HasPrefix(f, "nib/sdk/go/"):
+			scope.lintHarnessSDK = true
 		case strings.HasPrefix(f, "plugins/") || strings.HasPrefix(f, "scripts/"):
 			addDir("examples")
 			addDir("scripts")
@@ -535,7 +539,7 @@ func computeScope(env []string) qualityScope {
 	sort.Strings(scope.vetExtraPkgs)
 
 	if len(scope.directDirs) == 0 {
-		if nonDocChanged && !scope.lintCodex && !scope.lintCopilot {
+		if nonDocChanged && !scope.lintCodex && !scope.lintCopilot && !scope.lintHarnessSDK {
 			return qualityScope{full: true}
 		}
 		return scope
@@ -573,6 +577,18 @@ func makeLintCheck(lintBin, dir string, args []string, env []string) func() erro
 		}
 		return nil
 	}
+}
+
+func runGoInDir(env []string, dir string, args ...string) error {
+	cmd := exec.Command("go", args...)
+	cmd.Dir = filepath.FromSlash(dir)
+	cmd.Env = env
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("go %s (%s): %w", strings.Join(args, " "), dir, err)
+	}
+	return nil
 }
 
 func runGoVet(env []string, pkgs []string) error {
@@ -664,6 +680,16 @@ func buildStaticChecks(env []string, scope qualityScope) ([]func() error, error)
 		}
 	}
 
+	if scope.full || scope.lintHarnessSDK {
+		if _, err := os.Stat(filepath.FromSlash("nib/sdk/go/go.mod")); err == nil {
+			if hasLint {
+				sub := filepath.Join("nib", "sdk", "go")
+				checks = append(checks, makeLintCheck(lintBin, sub, []string{"run", "--allow-parallel-runners", "-c", "../../../.golangci.yml", "./..."}, env))
+			}
+			checks = append(checks, func() error { return runGoInDir(env, "nib/sdk/go", "vet", "./...") })
+		}
+	}
+
 	checks = append(checks, func() error {
 		buildCmd := exec.Command("go", "build", "./...")
 		buildCmd.Env = setEnvVar(env, "CGO_ENABLED", "0")
@@ -722,6 +748,9 @@ func runGoTests(env []string, scope qualityScope) error {
 	pkgs := []string{"./..."}
 	if !scope.full {
 		if len(scope.testPkgs) == 0 {
+			if scope.lintHarnessSDK {
+				return runGoInDir(env, "nib/sdk/go", "test", "-count=1", "./...")
+			}
 			fmt.Fprintf(os.Stderr, "check-go-quality: no Go packages affected by changed files; skipping go test\n")
 			return nil
 		}
@@ -739,6 +768,9 @@ func runGoTests(env []string, scope qualityScope) error {
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("go test -count=1: %w", err)
+	}
+	if scope.full || scope.lintHarnessSDK {
+		return runGoInDir(env, "nib/sdk/go", "test", "-count=1", "./...")
 	}
 	return nil
 }

@@ -20,14 +20,14 @@ type issue129ScriptedStep struct {
 }
 
 type issue129Session struct {
-	id         string
-	mu         sync.Mutex
-	steps      []issue129ScriptedStep
-	stepIdx    int
-	resumeCnt  int
-	closed     bool
-	abortCh    chan struct{}
-	onResume   func()
+	id        string
+	mu        sync.Mutex
+	steps     []issue129ScriptedStep
+	stepIdx   int
+	resumeCnt int
+	closed    bool
+	abortCh   chan struct{}
+	onResume  func()
 }
 
 func newIssue129Session(id string, steps []issue129ScriptedStep) *issue129Session {

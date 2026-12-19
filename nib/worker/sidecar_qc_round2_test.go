@@ -301,13 +301,18 @@ func TestSlice215cSidecarBusyClaimResetFenceAndIdleClose(t *testing.T) {
 			got, getErr := manager.Get(context.Background(), SidecarGetRequest{RunID: "r", NodeAddr: "worker.a", Epoch: 1})
 			return getErr == nil && !got.Running
 		}, 2*time.Second, 5*time.Millisecond)
-		var closed int
-		for _, ev := range sink.snapshot() {
-			if ev.Kind == SidecarEventSessionClosed {
-				closed++
+		countClosed := func() int {
+			closed := 0
+			for _, ev := range sink.snapshot() {
+				if ev.Kind == SidecarEventSessionClosed {
+					closed++
+				}
 			}
+			return closed
 		}
-		assert.Equal(t, 1, closed, "idle reclaim must publish exactly one session_closed event")
+		require.Eventually(t, func() bool { return countClosed() == 1 }, time.Second, 5*time.Millisecond,
+			"idle reclaim must publish a session_closed event")
+		assert.Equal(t, 1, countClosed(), "idle reclaim must publish exactly one session_closed event")
 	})
 }
 

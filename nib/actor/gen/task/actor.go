@@ -27,11 +27,11 @@ type TerminalNotifier func(receipt tasktypes.TerminalReceipt, owner model.OwnerR
 
 // Options configures the generated TaskActor boundaries.
 type Options struct {
-	ClientProvider    func() daprclient.Client
-	ReminderScheduler actorrt.ReminderScheduler
-	Clock             func() time.Time
-	Pinner            tasktypes.ArtifactPinner
-	Releaser          tasktypes.ClaimReleaser
+	ClientProvider        func() daprclient.Client
+	ReminderScheduler     actorrt.ReminderScheduler
+	Clock                 func() time.Time
+	Pinner                tasktypes.ArtifactPinner
+	Releaser              tasktypes.ClaimReleaser
 	RelayPublisher        relay.Publisher
 	TerminalNotifier      TerminalNotifier
 	HasDaprClient         bool
@@ -44,23 +44,23 @@ type Options struct {
 // on the hand-written TaskLogic because a spec without Effects generates no fx
 // field on the actor struct.
 type taskDeps struct {
-	actor             *TaskActor
-	reminderScheduler actorrt.ReminderScheduler
-	pinner            tasktypes.ArtifactPinner
-	releaser          tasktypes.ClaimReleaser
-	clock             func() time.Time
-	baseContext       func() context.Context
+	actor                 *TaskActor
+	reminderScheduler     actorrt.ReminderScheduler
+	pinner                tasktypes.ArtifactPinner
+	releaser              tasktypes.ClaimReleaser
+	clock                 func() time.Time
+	baseContext           func() context.Context
 	clientProvider        func() daprclient.Client
 	releasing             atomic.Bool
 	terminalNotifier      TerminalNotifier
 	suppressNonDaprOutbox bool
-	mirroring         atomic.Bool
-	mirrorMu          sync.Mutex
-	lastPinnedKey     string
-	lastNotifiedKey   string
-	lastReleasedKey   string
-	pendingPin        tasktypes.ArtifactPin
-	hasPendingPin     bool
+	mirroring             atomic.Bool
+	mirrorMu              sync.Mutex
+	lastPinnedKey         string
+	lastNotifiedKey       string
+	lastReleasedKey       string
+	pendingPin            tasktypes.ArtifactPin
+	hasPendingPin         bool
 }
 
 var _ actor.ReminderCallee = (*TaskActor)(nil)
@@ -82,12 +82,12 @@ func NewTaskActor(opts Options) *TaskActor {
 	}
 	a := &TaskActor{}
 	deps := &taskDeps{
-		actor:             a,
-		reminderScheduler: opts.ReminderScheduler,
-		pinner:            opts.Pinner,
-		releaser:          opts.Releaser,
-		clock:             clock,
-		baseContext:       opts.BaseContext,
+		actor:                 a,
+		reminderScheduler:     opts.ReminderScheduler,
+		pinner:                opts.Pinner,
+		releaser:              opts.Releaser,
+		clock:                 clock,
+		baseContext:           opts.BaseContext,
 		clientProvider:        opts.ClientProvider,
 		terminalNotifier:      opts.TerminalNotifier,
 		suppressNonDaprOutbox: opts.SuppressNonDaprOutbox,

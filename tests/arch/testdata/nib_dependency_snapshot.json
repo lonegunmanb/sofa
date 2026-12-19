@@ -240,6 +240,9 @@
         "github.com/lonegunmanb/sofa/nib/sched"
       ]
     },
+    "github.com/lonegunmanb/sofa/nib/tlcrunner": {
+      "imports": []
+    },
     "github.com/lonegunmanb/sofa/nib/tool/gotool": {
       "imports": []
     },
@@ -252,16 +255,23 @@
         "github.com/lonegunmanb/sofa/nib/tool/gotool"
       ]
     },
+    "github.com/lonegunmanb/sofa/nib/turnrt": {
+      "imports": []
+    },
     "github.com/lonegunmanb/sofa/nib/worker": {
       "imports": [
         "github.com/lonegunmanb/sofa/nib/actor/registry",
         "github.com/lonegunmanb/sofa/nib/actor/task",
         "github.com/lonegunmanb/sofa/nib/blob",
         "github.com/lonegunmanb/sofa/nib/daprhost",
+        "github.com/lonegunmanb/sofa/nib/devicehealth",
+        "github.com/lonegunmanb/sofa/nib/harness/runtime",
         "github.com/lonegunmanb/sofa/nib/llmproxy",
         "github.com/lonegunmanb/sofa/nib/model",
         "github.com/lonegunmanb/sofa/nib/protocol",
+        "github.com/lonegunmanb/sofa/nib/redact",
         "github.com/lonegunmanb/sofa/nib/sched",
+        "github.com/lonegunmanb/sofa/nib/worker/daemon",
         "github.com/lonegunmanb/sofa/nib/worker/executor",
         "github.com/lonegunmanb/sofa/nib/worker/secrets"
       ]
@@ -515,12 +525,14 @@
       "imports": [
         "github.com/hashicorp/hcl/v2",
         "github.com/lonegunmanb/golden",
+        "github.com/lonegunmanb/sofa/internal/action/runtime",
         "github.com/lonegunmanb/sofa/internal/actor/config",
         "github.com/lonegunmanb/sofa/internal/actor/gen/merge",
         "github.com/lonegunmanb/sofa/internal/actor/mcpjournal",
         "github.com/lonegunmanb/sofa/internal/actor/merge",
         "github.com/lonegunmanb/sofa/internal/actor/run",
         "github.com/lonegunmanb/sofa/internal/actor/run/sofahooks",
+        "github.com/lonegunmanb/sofa/internal/checkpoint",
         "github.com/lonegunmanb/sofa/internal/config",
         "github.com/lonegunmanb/sofa/internal/diverge",
         "github.com/lonegunmanb/sofa/internal/git",
@@ -530,6 +542,7 @@
         "github.com/lonegunmanb/sofa/internal/planner",
         "github.com/lonegunmanb/sofa/internal/project",
         "github.com/lonegunmanb/sofa/internal/sandbox/runtime",
+        "github.com/lonegunmanb/sofa/internal/sandbox/spec",
         "github.com/lonegunmanb/sofa/internal/server",
         "github.com/lonegunmanb/sofa/internal/session",
         "github.com/lonegunmanb/sofa/internal/spec",
@@ -544,12 +557,14 @@
         "github.com/lonegunmanb/sofa/nib/actor/task",
         "github.com/lonegunmanb/sofa/nib/artifact",
         "github.com/lonegunmanb/sofa/nib/blob",
+        "github.com/lonegunmanb/sofa/nib/blob/presigned",
         "github.com/lonegunmanb/sofa/nib/blob/s3",
         "github.com/lonegunmanb/sofa/nib/client",
         "github.com/lonegunmanb/sofa/nib/daprhost",
         "github.com/lonegunmanb/sofa/nib/harness",
         "github.com/lonegunmanb/sofa/nib/harness/installer",
         "github.com/lonegunmanb/sofa/nib/model",
+        "github.com/lonegunmanb/sofa/nib/redact",
         "github.com/lonegunmanb/sofa/nib/sandbox/runtime",
         "github.com/lonegunmanb/sofa/nib/sched",
         "github.com/lonegunmanb/sofa/nib/server",
@@ -557,7 +572,8 @@
         "github.com/lonegunmanb/sofa/nib/worker",
         "github.com/lonegunmanb/sofa/nib/worker/executor",
         "github.com/lonegunmanb/sofa/nib/worker/secrets",
-        "github.com/lonegunmanb/sofa/pkg/hosthelper/git"
+        "github.com/lonegunmanb/sofa/pkg/hosthelper/git",
+        "github.com/zclconf/go-cty/cty"
       ]
     },
     "github.com/lonegunmanb/sofa/internal/config": {
@@ -657,6 +673,12 @@
     },
     "github.com/lonegunmanb/sofa/internal/hcloverride": {
       "imports": []
+    },
+    "github.com/lonegunmanb/sofa/internal/llmclient": {
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/llmproxy",
+        "github.com/lonegunmanb/sofa/nib/redact"
+      ]
     },
     "github.com/lonegunmanb/sofa/internal/mcp/spec": {
       "imports": [
@@ -855,7 +877,9 @@
       "imports": []
     },
     "github.com/lonegunmanb/sofa/internal/tlcrunner": {
-      "imports": []
+      "imports": [
+        "github.com/lonegunmanb/sofa/nib/tlcrunner"
+      ]
     },
     "github.com/lonegunmanb/sofa/internal/tool/ctyvalidator": {
       "imports": [
@@ -960,6 +984,7 @@
         "github.com/lonegunmanb/sofa/internal/git",
         "github.com/lonegunmanb/sofa/internal/harness",
         "github.com/lonegunmanb/sofa/internal/harness/spec",
+        "github.com/lonegunmanb/sofa/internal/llmclient",
         "github.com/lonegunmanb/sofa/internal/plan",
         "github.com/lonegunmanb/sofa/internal/provider",
         "github.com/lonegunmanb/sofa/internal/sandbox/runtime",
@@ -984,6 +1009,7 @@
         "github.com/lonegunmanb/sofa/nib/session",
         "github.com/lonegunmanb/sofa/nib/spec",
         "github.com/lonegunmanb/sofa/nib/tool/runtime",
+        "github.com/lonegunmanb/sofa/nib/worker",
         "github.com/lonegunmanb/sofa/nib/worker/executor",
         "github.com/lonegunmanb/sofa/pkg/hosthelper/git",
         "github.com/zclconf/go-cty/cty",
