@@ -22,9 +22,9 @@ import (
 )
 
 const (
-	maxNibCheckpointProbeSeq    = 256
-	maxNibCheckpointProbeScopes = 16
-	maxNibCheckpointProbeKeys   = 1024
+	nibCheckpointProbePageSize      = 64
+	nibCheckpointHistoryPageSize    = 64
+	nibCheckpointListGenPrefixLimit = 512
 )
 
 type blobKeyLister interface {
@@ -32,167 +32,402 @@ type blobKeyLister interface {
 }
 
 type nibCheckpointKeySet struct {
-	keys []string
-	seen map[string]struct{}
+	keys        []string
+	seen        map[string]struct{}
+	digests     map[string]string
+	generations map[string]uint64
 }
 
 func newNibCheckpointKeySet() *nibCheckpointKeySet {
-	return &nibCheckpointKeySet{seen: map[string]struct{}{}}
+	return &nibCheckpointKeySet{
+		seen:        map[string]struct{}{},
+		digests:     map[string]string{},
+		generations: map[string]uint64{},
+	}
 }
 
-func (k *nibCheckpointKeySet) add(key string) {
+func (k *nibCheckpointKeySet) add(key string) bool {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return false
+	}
+	if _, ok := k.seen[key]; ok {
+		return false
+	}
+	k.seen[key] = struct{}{}
+	k.keys = append(k.keys, key)
+	return true
+}
+
+// shouldProbe reports whether a streamed legacy probe key is valid and not already
+// present among the exact/listed candidates, without retaining probe keys in memory.
+func (k *nibCheckpointKeySet) shouldProbe(key string) bool {
+	key = strings.TrimSpace(key)
+	if key == "" || blob.ValidateKey(key) != nil {
+		return false
+	}
+	_, ok := k.seen[key]
+	return !ok
+}
+
+func (k *nibCheckpointKeySet) setMeta(key, digest string, generation uint64) {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return
 	}
-	if _, ok := k.seen[key]; ok {
-		return
+	if d := strings.TrimSpace(digest); d != "" && k.digests[key] == "" {
+		k.digests[key] = d
 	}
-	k.seen[key] = struct{}{}
-	k.keys = append(k.keys, key)
-}
-
-func (k *nibCheckpointKeySet) addValid(key string) {
-	key = strings.TrimSpace(key)
-	if key == "" || blob.ValidateKey(key) != nil {
-		return
+	if generation > 0 && k.generations[key] == 0 {
+		k.generations[key] = generation
 	}
-	k.add(key)
-}
-
-func nibCheckpointSuffix(runID, nodeAddr string) string {
-	return "/runs/" + strings.TrimSpace(runID) + "/checkpoints/" + strings.TrimSpace(nodeAddr) + "/"
 }
 
 func (s *Server) nibCheckpointCandidateKeys(
 	ctx context.Context,
 	runID, nodeAddr, taskID string,
 	resp *task.GetTaskResp,
-) []string {
-	keys := newNibCheckpointKeySet()
-	if resp != nil && resp.CheckpointSeq != 0 {
-		key := strings.TrimSpace(resp.CheckpointBlobKey)
-		if key == "" {
-			key = nibCheckpointBlobKey(taskID, resp)
-		}
-		keys.add(key)
+) (*nibCheckpointKeySet, int) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	keys := newNibCheckpointKeySet()
+	if resp != nil {
+		if resp.CheckpointSeq != 0 {
+			key := strings.TrimSpace(resp.CheckpointBlobKey)
+			if key == "" {
+				key = nibCheckpointBlobKey(taskID, resp)
+			}
+			keys.add(key)
+			keys.setMeta(key, resp.CheckpointDigest, resp.Generation)
+		}
+		addNibHistoryRefKeys(keys, taskID, resp)
+	}
+	listedMatches := 0
 	if s != nil && s.cfg.BlobStore != nil {
 		if lister, ok := s.cfg.BlobStore.(blobKeyLister); ok {
-			if all, err := lister.List(ctx, ""); err == nil {
-				addListedNibCheckpointKeys(keys, all, runID, nodeAddr, taskID)
-				return keys.keys
-			}
+			listedMatches = addListedNibCheckpointKeys(ctx, lister, keys, runID, nodeAddr, taskID, resp)
 		}
 	}
-	addProbedNibCheckpointKeys(keys, runID, nodeAddr, taskID, resp)
-	return keys.keys
+	return keys, listedMatches
+}
+
+// nibLegacyProbeSeqLimit bounds legacy probing to sequences that predate the oldest
+// persisted checkpoint reference. Without persisted references it probes the full counter.
+func nibLegacyProbeSeqLimit(resp *task.GetTaskResp) uint64 {
+	if resp == nil {
+		return 0
+	}
+	limit := resp.CheckpointSeq
+	if len(resp.CheckpointHistory) == 0 {
+		return limit
+	}
+	var oldest uint64
+	for _, ref := range resp.CheckpointHistory {
+		if ref.Seq != 0 && (oldest == 0 || ref.Seq < oldest) {
+			oldest = ref.Seq
+		}
+	}
+	if oldest == 0 {
+		return limit
+	}
+	if oldest <= 1 {
+		return 0
+	}
+	if oldest-1 < limit {
+		return oldest - 1
+	}
+	return limit
+}
+
+// addNibHistoryRefKeys adds exact blob references persisted atomically with each accepted
+// checkpoint. They are read in bounded pages so a long-lived task cannot make one node read
+// unbounded even when the blob store cannot list keys.
+func addNibHistoryRefKeys(keys *nibCheckpointKeySet, taskID string, resp *task.GetTaskResp) {
+	if keys == nil || resp == nil || len(resp.CheckpointHistory) == 0 {
+		return
+	}
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		taskID = strings.TrimSpace(resp.Spec.TaskID)
+	}
+	for start := 0; start < len(resp.CheckpointHistory); start += nibCheckpointHistoryPageSize {
+		end := start + nibCheckpointHistoryPageSize
+		if end > len(resp.CheckpointHistory) {
+			end = len(resp.CheckpointHistory)
+		}
+		for _, ref := range resp.CheckpointHistory[start:end] {
+			key := strings.TrimSpace(ref.BlobKey)
+			if key == "" && ref.Seq != 0 && ref.Generation != 0 && taskID != "" {
+				key = fmt.Sprintf("%s/g%d-a%d/checkpoints/%d.json", taskID, ref.Generation, ref.Attempt, ref.Seq)
+			}
+			if key == "" {
+				continue
+			}
+			keys.add(key)
+			keys.setMeta(key, ref.OutcomeDigest, ref.Generation)
+		}
+	}
 }
 
 func addListedNibCheckpointKeys(
-	keys *nibCheckpointKeySet,
-	all []string,
-	runID, nodeAddr, taskID string,
-) {
-	suffix := nibCheckpointSuffix(runID, nodeAddr)
-	taskPrefix := strings.TrimSpace(taskID)
-	for _, key := range all {
-		if nibListedKeyMatches(key, suffix, taskPrefix) {
-			keys.add(key)
-		}
-	}
-}
-
-func nibListedKeyMatches(key, runnerSuffix, taskPrefix string) bool {
-	base := key[strings.LastIndex(key, "/")+1:]
-	if strings.Contains(base, "seq-") {
-		return strings.Contains("/"+key, runnerSuffix)
-	}
-	return taskPrefix != "" && strings.HasPrefix(key, taskPrefix+"/") &&
-		strings.Contains(key, "/checkpoints/") && strings.HasSuffix(base, ".json")
-}
-
-// addProbedNibCheckpointKeys discovers retained checkpoint blobs on stores that cannot list keys.
-// It probes the deterministic runner-mirror and task-scoped fallback layouts for the sequence
-// numbers guaranteed by the cumulative task checkpoint counter.
-func addProbedNibCheckpointKeys(
+	ctx context.Context,
+	lister blobKeyLister,
 	keys *nibCheckpointKeySet,
 	runID, nodeAddr, taskID string,
 	resp *task.GetTaskResp,
-) {
-	if resp == nil || resp.CheckpointSeq == 0 {
-		return
+) int {
+	matched := map[string]struct{}{}
+	for _, prefix := range nibCheckpointListPrefixes(runID, nodeAddr, taskID, resp) {
+		if ctx.Err() != nil {
+			break
+		}
+		all, err := lister.List(ctx, prefix)
+		if err != nil {
+			continue
+		}
+		for _, key := range all {
+			if !nibListedKeyMatches(key, runID, nodeAddr, taskID) {
+				continue
+			}
+			matched[strings.TrimSpace(key)] = struct{}{}
+			keys.add(key)
+		}
 	}
-	seqLimit := resp.CheckpointSeq
-	if seqLimit > maxNibCheckpointProbeSeq {
-		seqLimit = maxNibCheckpointProbeSeq
+	return len(matched)
+}
+
+// nibCheckpointListPrefixes scopes listing to the node, its task, and its generation scopes
+// instead of scanning the whole tenant bucket on every node detail request.
+func nibCheckpointListPrefixes(runID, nodeAddr, taskID string, resp *task.GetTaskResp) []string {
+	out := make([]string, 0, 8)
+	seen := map[string]struct{}{}
+	add := func(prefix string) {
+		prefix = strings.TrimSpace(prefix)
+		if prefix == "" {
+			return
+		}
+		if _, ok := seen[prefix]; ok {
+			return
+		}
+		seen[prefix] = struct{}{}
+		out = append(out, prefix)
+	}
+	if prefix := strings.TrimSpace(taskID); prefix != "" {
+		add(prefix + "/")
 	}
 	runSegs := nibProbeSegmentVariants(runID, "run")
 	nodeSegs := nibProbeSegmentVariants(nodeAddr, "node")
-	addNibRunnerProbeKeys(keys, runSegs, nodeSegs, "", seqLimit)
-	taskPrefix := strings.TrimSpace(taskID)
-	for _, scope := range nibCheckpointRunnerScopes(resp.Generation, resp.Attempt) {
-		addNibRunnerProbeKeys(keys, runSegs, nodeSegs, scope, seqLimit)
-		if taskPrefix != "" {
-			addNibTaskFallbackProbeKeys(keys, taskPrefix+"/"+scope, seqLimit)
-		}
-	}
-}
-
-func addNibRunnerProbeKeys(
-	keys *nibCheckpointKeySet,
-	runSegs, nodeSegs []string,
-	scopePrefix string,
-	seqLimit uint64,
-) {
 	for _, runSeg := range runSegs {
 		for _, nodeSeg := range nodeSegs {
-			for seq := uint64(1); seq <= seqLimit && len(keys.keys) < maxNibCheckpointProbeKeys; seq++ {
-				keys.addValid(fmt.Sprintf("%sruns/%s/checkpoints/%s/seq-%06d.json",
-					scopePrefix, runSeg, nodeSeg, seq))
+			add("runs/" + runSeg + "/checkpoints/" + nodeSeg + "/")
+		}
+	}
+	if resp == nil || resp.Generation == 0 {
+		return out
+	}
+	gen := resp.Generation
+	floor := uint64(1)
+	if gen > nibCheckpointListGenPrefixLimit {
+		floor = gen - nibCheckpointListGenPrefixLimit + 1
+	}
+	for g := gen; g >= floor; g-- {
+		add(fmt.Sprintf("g%d-", g))
+		if g == 1 {
+			break
+		}
+	}
+	return out
+}
+
+func nibCheckpointBaseLooksLikeBlob(base string) bool {
+	if !strings.HasSuffix(base, ".json") {
+		return false
+	}
+	if strings.HasPrefix(base, "seq-") {
+		return true
+	}
+	stem := strings.TrimSuffix(base, ".json")
+	if stem == "" {
+		return false
+	}
+	for i := 0; i < len(stem); i++ {
+		if stem[i] < '0' || stem[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func nibListedKeyMatches(key, runID, nodeAddr, taskID string) bool {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return false
+	}
+	base := key[strings.LastIndex(key, "/")+1:]
+	if !nibCheckpointBaseLooksLikeBlob(base) {
+		return false
+	}
+	if strings.HasPrefix(base, "seq-") {
+		for _, runSeg := range nibProbeSegmentVariants(runID, "run") {
+			for _, nodeSeg := range nibProbeSegmentVariants(nodeAddr, "node") {
+				if strings.Contains("/"+key, "/runs/"+runSeg+"/checkpoints/"+nodeSeg+"/") {
+					return true
+				}
 			}
 		}
 	}
-}
-
-func addNibTaskFallbackProbeKeys(keys *nibCheckpointKeySet, prefix string, seqLimit uint64) {
-	for seq := uint64(1); seq <= seqLimit && len(keys.keys) < maxNibCheckpointProbeKeys; seq++ {
-		keys.addValid(fmt.Sprintf("%scheckpoints/%d.json", prefix, seq))
+	if taskPrefix := strings.TrimSpace(taskID); taskPrefix != "" &&
+		strings.HasPrefix(key, taskPrefix+"/") && strings.Contains(key, "/checkpoints/") {
+		return true
 	}
+	return false
 }
 
-func nibCheckpointRunnerScopes(gen, attempt uint64) []string {
+// walkNibProbedCheckpointKeys discovers already-retained legacy checkpoint blobs on stores
+// that cannot list keys (or whose List permission is denied). Scopes are generated lazily and
+// ordered nearest-first (current attempt, prior attempts descending, then prior generations)
+// and sequences descend from the active counter until context cancellation, so retained
+// history is exhausted without a fixed scope cap or unbounded candidate materialization.
+func walkNibProbedCheckpointKeys(
+	ctx context.Context,
+	runID, nodeAddr, taskID string,
+	resp *task.GetTaskResp,
+	seqLimit uint64,
+	accept func(string) bool,
+) {
+	if ctx == nil || ctx.Err() != nil || resp == nil || resp.CheckpointSeq == 0 || seqLimit == 0 {
+		return
+	}
+	runSegs := nibProbeSegmentVariants(runID, "run")
+	nodeSegs := nibProbeSegmentVariants(nodeAddr, "node")
+	taskPrefix := strings.TrimSpace(taskID)
+	visitScope := func(scopePrefix string) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		if taskPrefix != "" {
+			if !walkNibTaskFallbackProbeKeys(ctx, taskPrefix+"/"+scopePrefix, seqLimit, accept) {
+				return false
+			}
+		}
+		return walkNibRunnerProbeKeys(ctx, runSegs, nodeSegs, scopePrefix, seqLimit, accept)
+	}
+	if !walkNibCheckpointProbeScopes(resp.Generation, resp.Attempt, visitScope) {
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	walkNibRunnerProbeKeys(ctx, runSegs, nodeSegs, "", seqLimit, accept)
+}
+
+func walkNibCheckpointProbeScopes(gen, attempt uint64, visit func(string) bool) bool {
 	if gen == 0 {
-		return nil
+		return true
 	}
 	if attempt == 0 {
 		attempt = 1
 	}
-	scopes := make([]string, 0, maxNibCheckpointProbeScopes)
-	seen := map[string]struct{}{}
-	add := func(g, a uint64) {
-		if len(scopes) >= maxNibCheckpointProbeScopes {
-			return
-		}
-		scope := fmt.Sprintf("g%d-a%d/", g, a)
-		if _, ok := seen[scope]; ok {
-			return
-		}
-		seen[scope] = struct{}{}
-		scopes = append(scopes, scope)
+	if !visit(fmt.Sprintf("g%d-a%d/", gen, attempt)) {
+		return false
 	}
-	addAttempts := func(g uint64) {
-		add(g, attempt)
-		for a := uint64(1); a < attempt && len(scopes) < maxNibCheckpointProbeScopes; a++ {
-			add(g, a)
+	for a := attempt; a > 1; {
+		a--
+		if !visit(fmt.Sprintf("g%d-a%d/", gen, a)) {
+			return false
 		}
 	}
-	addAttempts(gen)
-	for g := gen; g > 1 && len(scopes) < maxNibCheckpointProbeScopes; {
+	for g := gen; g > 1; {
 		g--
-		addAttempts(g)
+		for a := attempt; a >= 1; {
+			if !visit(fmt.Sprintf("g%d-a%d/", g, a)) {
+				return false
+			}
+			if a == 1 {
+				break
+			}
+			a--
+		}
 	}
-	return scopes
+	return true
+}
+
+func walkNibRunnerProbeKeys(
+	ctx context.Context,
+	runSegs, nodeSegs []string,
+	scopePrefix string,
+	seqLimit uint64,
+	accept func(string) bool,
+) bool {
+	for _, runSeg := range runSegs {
+		for _, nodeSeg := range nodeSegs {
+			for seq := seqLimit; seq > 0; seq-- {
+				if ctx.Err() != nil {
+					return false
+				}
+				key := fmt.Sprintf("%sruns/%s/checkpoints/%s/seq-%06d.json",
+					scopePrefix, runSeg, nodeSeg, seq)
+				if !accept(key) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func walkNibTaskFallbackProbeKeys(
+	ctx context.Context,
+	prefix string,
+	seqLimit uint64,
+	accept func(string) bool,
+) bool {
+	for seq := seqLimit; seq > 0; seq-- {
+		if ctx.Err() != nil {
+			return false
+		}
+		if !accept(fmt.Sprintf("%scheckpoints/%d.json", prefix, seq)) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) collectNibProbedCheckpointKeys(
+	ctx context.Context,
+	keys *nibCheckpointKeySet,
+	runID, nodeAddr, taskID string,
+	resp *task.GetTaskResp,
+	seqLimit uint64,
+	byID map[string]checkpoint.CheckpointRecord,
+) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	batch := make([]string, 0, nibCheckpointProbePageSize)
+	flush := func() bool {
+		if len(batch) == 0 {
+			return ctx.Err() == nil
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		s.collectNibCheckpointPage(ctx, batch, keys, resp, byID)
+		batch = batch[:0]
+		return ctx.Err() == nil
+	}
+	walkNibProbedCheckpointKeys(ctx, runID, nodeAddr, taskID, resp, seqLimit, func(key string) bool {
+		if !keys.shouldProbe(key) {
+			return true
+		}
+		batch = append(batch, key)
+		if len(batch) < nibCheckpointProbePageSize {
+			return true
+		}
+		return flush()
+	})
+	flush()
 }
 
 func nibProbeSegmentVariants(raw, fallback string) []string {
@@ -291,35 +526,82 @@ func (s *Server) loadNibCheckpointHistory(
 	if s == nil || s.cfg.BlobStore == nil {
 		return nil
 	}
-	keys := s.nibCheckpointCandidateKeys(ctx, runID, nodeAddr, taskID, resp)
-	if len(keys) == 0 {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	keys, listedMatches := s.nibCheckpointCandidateKeys(ctx, runID, nodeAddr, taskID, resp)
+	if keys == nil || len(keys.keys) == 0 {
 		return nil
 	}
 	byID := map[string]checkpoint.CheckpointRecord{}
-	digest := ""
-	if resp != nil {
-		digest = strings.TrimSpace(resp.CheckpointDigest)
-	}
-	for _, key := range keys {
-		useDigest := ""
-		if resp != nil && strings.TrimSpace(resp.CheckpointBlobKey) == key {
-			useDigest = digest
+	for start := 0; start < len(keys.keys); start += nibCheckpointProbePageSize {
+		if ctx.Err() != nil {
+			break
 		}
-		rec, ok := s.readNibCheckpointBlob(ctx, key, useDigest)
+		end := start + nibCheckpointProbePageSize
+		if end > len(keys.keys) {
+			end = len(keys.keys)
+		}
+		s.collectNibCheckpointPage(ctx, keys.keys[start:end], keys, resp, byID)
+	}
+	if listedMatches < 2 {
+		s.collectNibProbedCheckpointKeys(ctx, keys, runID, nodeAddr, taskID, resp,
+			nibLegacyProbeSeqLimit(resp), byID)
+	}
+	return sortedNibCheckpointRecords(byID)
+}
+
+func (s *Server) collectNibCheckpointPage(
+	ctx context.Context,
+	page []string,
+	keys *nibCheckpointKeySet,
+	resp *task.GetTaskResp,
+	byID map[string]checkpoint.CheckpointRecord,
+) {
+	for _, key := range page {
+		rec, ok := s.readNibCheckpointRecordForKey(ctx, key, keys, resp)
 		if !ok {
 			continue
 		}
-		if rec.Epoch == 0 && resp != nil {
-			rec.Epoch = resp.Generation
-		}
 		id := fmt.Sprintf("%d-%d", rec.Epoch, rec.Seq)
-		if existing, ok := byID[id]; ok {
-			if existing.TimelineSeq > rec.TimelineSeq {
-				continue
-			}
+		if existing, ok := byID[id]; ok && existing.TimelineSeq > rec.TimelineSeq {
+			continue
 		}
 		byID[id] = rec
 	}
+}
+
+func (s *Server) readNibCheckpointRecordForKey(
+	ctx context.Context,
+	key string,
+	keys *nibCheckpointKeySet,
+	resp *task.GetTaskResp,
+) (checkpoint.CheckpointRecord, bool) {
+	useDigest := keys.digests[key]
+	if useDigest == "" && resp != nil && strings.TrimSpace(resp.CheckpointBlobKey) == key {
+		useDigest = strings.TrimSpace(resp.CheckpointDigest)
+	}
+	rec, ok := s.readNibCheckpointBlob(ctx, key, useDigest)
+	if !ok {
+		return checkpoint.CheckpointRecord{}, false
+	}
+	if rec.Epoch == 0 {
+		rec.Epoch = nibCheckpointRecordEpoch(keys, key, resp)
+	}
+	return rec, true
+}
+
+func nibCheckpointRecordEpoch(keys *nibCheckpointKeySet, key string, resp *task.GetTaskResp) uint64 {
+	if generation := keys.generations[key]; generation > 0 {
+		return generation
+	}
+	if resp != nil {
+		return resp.Generation
+	}
+	return 0
+}
+
+func sortedNibCheckpointRecords(byID map[string]checkpoint.CheckpointRecord) []checkpoint.CheckpointRecord {
 	out := make([]checkpoint.CheckpointRecord, 0, len(byID))
 	for _, rec := range byID {
 		out = append(out, rec)
