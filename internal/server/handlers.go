@@ -1333,13 +1333,15 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		Artifacts:    summary.Artifacts,
 		AfterSteps:   formatAfterSteps(sum.AfterSteps, reveal),
 	}
-	s.applyNodeActorState(r.Context(), runID, canonical, boardOnly, &summary, &detail)
+	if !s.isNibBackedNode(&summary) {
+		s.applyNodeActorState(r.Context(), runID, canonical, boardOnly, &summary, &detail)
+	}
 	s.applyStaticWorkerConfig(r.Context(), runState, &summary, canonical, boardOnly, &detail)
-	if err := s.applyTaskStateToNodeDetail(r.Context(), &summary, &detail, fresh); err != nil {
+	if err := s.applyTaskStateToNodeDetail(r.Context(), runID, canonical, &summary, &detail, fresh); err != nil {
 		writeNibProxyOrInternalError(w, err)
 		return
 	}
-	s.mergeNibBoardConversation(runID, canonical, &detail)
+	s.applyNibBoardStateToDetail(r.Context(), runID, canonical, &detail)
 	s.applyNibTaskRuntime(r.Context(), runID, canonical, &summary, &detail)
 
 	// RunActor-owned trap gates (merge hosts, closed-PR workers) are parked on the run, so they are
@@ -1418,6 +1420,7 @@ func (s *Server) applyTaskStateToNodeSummary(
 
 func (s *Server) applyTaskStateToNodeDetail(
 	ctx context.Context,
+	runID, canonical string,
 	sum *run.NodeRunSummary,
 	detail *NodeDetailResponse,
 	fresh bool,
@@ -1464,13 +1467,13 @@ func (s *Server) applyTaskStateToNodeDetail(
 		sum.ErrorMessage = reason
 		detail.LastError = reason
 	}
-	if detail.CurrentEpoch == 0 && resp.Generation > 0 {
+	if resp.Generation > 0 {
 		detail.CurrentEpoch = resp.Generation
 	}
 	detail.WorkerProcessID = strings.TrimSpace(resp.ProcessID)
 	detail.WorkerAppID = strings.TrimSpace(resp.AppID)
-	detail.ManualPaused = resp.Status == nibmodel.TaskStatusPaused || resp.Status == nibmodel.TaskStatusPausing
-	if rec, ok := s.loadNibTaskCheckpoint(ctx, sum.TaskID, resp); ok {
+	detail.ManualPaused = resp.ManualPaused || resp.Status == nibmodel.TaskStatusPaused
+	for _, rec := range s.loadNibCheckpointHistory(ctx, runID, canonical, sum.TaskID, resp) {
 		detail.Checkpoints = mergeCheckpointRecords(detail.Checkpoints, rec)
 		detail.Conversation = mergeConversationEntries(detail.Conversation, checkpointConversationEntry(rec))
 	}
@@ -1555,15 +1558,7 @@ func mergeConversationEntries(existing []session.ConversationEntry, extra ...ses
 }
 
 func (s *Server) mergeNibBoardConversation(runID, canonical string, detail *NodeDetailResponse) {
-	if s == nil || detail == nil {
-		return
-	}
-	entries := s.boardStore().list(runID, canonical)
-	if len(entries) == 0 {
-		return
-	}
-	detail.Conversation = mergeConversationEntries(detail.Conversation, entries...)
-	detail.PendingUnrepliedHumanCount = pendingHumanBoardCount(detail.Conversation)
+	s.applyNibBoardStateToDetail(context.Background(), runID, canonical, detail)
 }
 
 func nibTaskOutcome(resp *task.GetTaskResp) *runnerpkg.NodeOutcome {
@@ -1662,85 +1657,6 @@ func mergeCheckpointRecords(existing []checkpoint.CheckpointRecord, record check
 		return out[i].Seq < out[j].Seq
 	})
 	return out
-}
-
-// nibBoardStore persists operator board messages for nodes backed by a nib task, where no legacy
-// NodeActor exists to own the conversation.
-type nibBoardStore struct {
-	mu       sync.Mutex
-	messages map[string][]session.ConversationEntry
-	seq      map[string]uint64
-}
-
-var nibBoardStores = struct {
-	mu       sync.Mutex
-	byServer map[*Server]*nibBoardStore
-}{byServer: map[*Server]*nibBoardStore{}}
-
-func (s *Server) boardStore() *nibBoardStore {
-	nibBoardStores.mu.Lock()
-	defer nibBoardStores.mu.Unlock()
-	store := nibBoardStores.byServer[s]
-	if store == nil {
-		store = &nibBoardStore{
-			messages: map[string][]session.ConversationEntry{},
-			seq:      map[string]uint64{},
-		}
-		nibBoardStores.byServer[s] = store
-	}
-	return store
-}
-
-func nibBoardKey(runID, nodeAddr string) string {
-	return runID + "\x00" + nodeAddr
-}
-
-func (b *nibBoardStore) list(runID, nodeAddr string) []session.ConversationEntry {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	entries := b.messages[nibBoardKey(runID, nodeAddr)]
-	out := make([]session.ConversationEntry, len(entries))
-	copy(out, entries)
-	return out
-}
-
-func (b *nibBoardStore) appendMessage(runID, nodeAddr, text, target string, wait bool, now time.Time) session.ConversationEntry {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	key := nibBoardKey(runID, nodeAddr)
-	b.seq[key]++
-	entry := session.ConversationEntry{
-		ID:                  uuid.NewString(),
-		TimelineSeq:         b.seq[key],
-		Kind:                session.ConversationKindHumanMessage,
-		Text:                text,
-		Target:              target,
-		WaitForConfirmation: wait,
-		CreatedAt:           now,
-		Source:              session.CallerSource{Kind: session.CallerKindHuman},
-	}
-	b.messages[key] = append(b.messages[key], entry)
-	return entry
-}
-
-func pendingHumanBoardCount(entries []session.ConversationEntry) int {
-	pending := 0
-	for i := 0; i < len(entries); i++ {
-		if entries[i].Kind != session.ConversationKindHumanMessage {
-			continue
-		}
-		replied := false
-		for j := i + 1; j < len(entries); j++ {
-			if entries[j].Kind == session.ConversationKindAgentReply {
-				replied = true
-				break
-			}
-		}
-		if !replied {
-			pending++
-		}
-	}
-	return pending
 }
 
 func (s *Server) isNibBackedNode(sum *run.NodeRunSummary) bool {
@@ -2308,17 +2224,20 @@ func (s *Server) handleListBoardMessages(w http.ResponseWriter, r *http.Request)
 	if canonical == "" {
 		canonical = nodeAddr
 	}
+	if s.isNibBackedNode(sum) {
+		messages := s.boardStore().list(runID, canonical)
+		if messages == nil {
+			messages = []session.ConversationEntry{}
+		}
+		writeJSON(w, http.StatusOK, BoardConversationResponse{
+			Conversation:               messages,
+			PendingUnrepliedHumanCount: pendingHumanBoardCount(messages),
+		})
+		return
+	}
 	ns, err := s.cfg.Backend.GetNodeState(r.Context(), runID, canonical)
 	if err != nil {
 		if matchesSentinel(err, err.Error(), run.ErrNodeNotFound) {
-			if s.isNibBackedNode(sum) {
-				messages := s.boardStore().list(runID, canonical)
-				writeJSON(w, http.StatusOK, BoardConversationResponse{
-					Conversation:               messages,
-					PendingUnrepliedHumanCount: pendingHumanBoardCount(messages),
-				})
-				return
-			}
 			writeJSONError(w, http.StatusNotFound, err.Error())
 			return
 		}
@@ -2388,21 +2307,43 @@ func (s *Server) handlePostBoardMessage(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if s.isNibBackedNode(sum) {
+		epoch := sum.CurrentEpoch
+		var taskResp *task.GetTaskResp
+		if resp, apiErr := s.nibTaskAuthoritative(r.Context(), sum.TaskID, sum.Generation); apiErr == nil && resp != nil && resp.Found {
+			if err := nibTaskTerminalError(resp); err != nil {
+				writeJSONError(w, http.StatusConflict, err.Error())
+				return
+			}
+			taskResp = resp
+			if resp.Generation != 0 {
+				epoch = resp.Generation
+			}
+		}
+		floor := maxCheckpointTimeline(s.loadNibCheckpointHistory(r.Context(), runID, canonical, sum.TaskID, taskResp))
+		entry, st := s.boardStore().appendInterjection(r.Context(), runID, canonical, nibBoardAppendInput{
+			ID:      req.ID,
+			Message: req.Message,
+			Target:  target,
+			Wait:    req.WaitForConfirmation,
+			Epoch:   epoch,
+			Floor:   floor,
+			Now:     s.cfg.Clock().UTC(),
+			Source:  req.Source,
+		})
+		writeJSON(w, http.StatusOK, run.EnqueueInterjectionResp{
+			ID:                  entry.ID,
+			Target:              entry.Target,
+			WaitForConfirmation: req.WaitForConfirmation,
+			Status:              run.InterjectionStatusPending,
+			QueuedCount:         len(st.Interjections),
+			Epoch:               entry.Epoch,
+		})
+		return
+	}
+
 	resp, err := s.cfg.Backend.EnqueueInterjection(r.Context(), runID, canonical, &req)
 	if err != nil {
-		if s.isNibBackedNode(sum) && matchesSentinel(err, err.Error(), run.ErrNodeNotFound) {
-			entry := s.boardStore().appendMessage(runID, canonical, req.Message, target, req.WaitForConfirmation, s.cfg.Clock().UTC())
-			messages := s.boardStore().list(runID, canonical)
-			writeJSON(w, http.StatusOK, run.EnqueueInterjectionResp{
-				ID:                  entry.ID,
-				Target:              entry.Target,
-				WaitForConfirmation: req.WaitForConfirmation,
-				Status:              run.InterjectionStatusPending,
-				QueuedCount:         len(messages),
-				Epoch:               sum.CurrentEpoch,
-			})
-			return
-		}
 		decodeBoardMessageError(w, err)
 		return
 	}
