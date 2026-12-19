@@ -64,14 +64,15 @@ func RegisterActors(svc common.Service, cfg ActorHostConfig) (*relay.DaprRelayBu
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return gentask.NewTaskActor(gentask.Options{
-			ClientProvider:    cfg.ClientProvider,
-			ReminderScheduler: reminders,
-			Pinner:            pinner,
-			Releaser:          gentask.InvokerClaimReleaser{Invoker: invoker},
-			RelayPublisher:    bus,
-			TerminalNotifier:  cfg.TerminalNotifier,
-			HasDaprClient:     cfg.ClientProvider != nil,
-			BaseContext:       cfg.BaseContext,
+			ClientProvider:        cfg.ClientProvider,
+			ReminderScheduler:     reminders,
+			Pinner:                pinner,
+			Releaser:              gentask.InvokerClaimReleaser{Invoker: invoker},
+			RelayPublisher:        bus,
+			TerminalNotifier:      cfg.TerminalNotifier,
+			HasDaprClient:         cfg.ClientProvider != nil,
+			SuppressNonDaprOutbox: true,
+			BaseContext:           cfg.BaseContext,
 		})
 	})
 	return bus, nil

@@ -1930,12 +1930,13 @@ func registerEmbeddedNibActors(svc common.Service, opts controlPlaneActorOptions
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return gentask.NewTaskActor(gentask.Options{
-			ClientProvider:    opts.clientProvider,
-			ReminderScheduler: reminders,
-			Pinner:            pinner,
-			Releaser:          gentask.InvokerClaimReleaser{Invoker: invoker},
-			RelayPublisher:    opts.wiring.relayPublisher,
-			HasDaprClient:     opts.clientProvider != nil,
+			ClientProvider:        opts.clientProvider,
+			ReminderScheduler:     reminders,
+			Pinner:                pinner,
+			Releaser:              gentask.InvokerClaimReleaser{Invoker: invoker},
+			RelayPublisher:        opts.wiring.relayPublisher,
+			HasDaprClient:         opts.clientProvider != nil,
+			SuppressNonDaprOutbox: true,
 		})
 	})
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,11 +32,12 @@ type Options struct {
 	Clock             func() time.Time
 	Pinner            tasktypes.ArtifactPinner
 	Releaser          tasktypes.ClaimReleaser
-	RelayPublisher    relay.Publisher
-	TerminalNotifier  TerminalNotifier
-	HasDaprClient     bool
-	Fallback          actorrt.FallbackHandler
-	BaseContext       func() context.Context
+	RelayPublisher        relay.Publisher
+	TerminalNotifier      TerminalNotifier
+	HasDaprClient         bool
+	SuppressNonDaprOutbox bool
+	Fallback              actorrt.FallbackHandler
+	BaseContext           func() context.Context
 }
 
 // taskDeps holds the per-instance boundaries of the generated actor. It lives
@@ -48,9 +50,10 @@ type taskDeps struct {
 	releaser          tasktypes.ClaimReleaser
 	clock             func() time.Time
 	baseContext       func() context.Context
-	clientProvider    func() daprclient.Client
-	releasing         atomic.Bool
-	terminalNotifier  TerminalNotifier
+	clientProvider        func() daprclient.Client
+	releasing             atomic.Bool
+	terminalNotifier      TerminalNotifier
+	suppressNonDaprOutbox bool
 	mirroring         atomic.Bool
 	mirrorMu          sync.Mutex
 	lastPinnedKey     string
@@ -85,8 +88,9 @@ func NewTaskActor(opts Options) *TaskActor {
 		releaser:          opts.Releaser,
 		clock:             clock,
 		baseContext:       opts.BaseContext,
-		clientProvider:    opts.ClientProvider,
-		terminalNotifier:  opts.TerminalNotifier,
+		clientProvider:        opts.ClientProvider,
+		terminalNotifier:      opts.TerminalNotifier,
+		suppressNonDaprOutbox: opts.SuppressNonDaprOutbox,
 	}
 	logic := NewTaskLogicWithClock(clock)
 	logic.deps = deps
@@ -571,6 +575,15 @@ func projectWaitHumanCtrl(prev TaskCtrl, dom TaskDomain) TaskCtrl {
 // the same atomic save. It enforces the cap before any row becomes visible.
 func (d *taskDeps) materializeOutbox(env *actorrt.PersistedEnvelope[TaskCtrl, TaskDomain]) error {
 	events := env.Domain.PendingEvents
+	if d.suppressNonDaprOutbox && len(events) > 0 {
+		filtered := make([]tasktypes.PendingEvent, 0, len(events))
+		for _, event := range events {
+			if !strings.Contains(event.TargetActorType, ".") {
+				filtered = append(filtered, event)
+			}
+		}
+		events = filtered
+	}
 	if len(env.Outbox)+len(events) > tasktypes.MaxPendingOutboxEvents {
 		return tasktypes.ErrOutboxBackpressure
 	}
@@ -578,6 +591,7 @@ func (d *taskDeps) materializeOutbox(env *actorrt.PersistedEnvelope[TaskCtrl, Ta
 		return tasktypes.ErrOutboxBackpressure
 	}
 	if len(events) == 0 {
+		env.Domain.PendingEvents = nil
 		return nil
 	}
 	actorID := ""

@@ -7128,10 +7128,10 @@ func (a *RunActor) intakeMergeNoticeLocked(ctx context.Context, notice *mergeapi
 	if err != nil {
 		a.mu.Unlock()
 		loaded, err = a.ensureArchiveLoaded(ctx, st)
+		a.mu.Lock()
 		if err != nil {
 			return persistedRunState{}, nil, nil, nil, err
 		}
-		a.mu.Lock()
 		st, exists, err = a.loadStateLocked(ctx)
 		if err != nil || !exists {
 			return persistedRunState{}, nil, nil, &OnMergeCandidateResultResp{Accepted: false, ErrorCode: ErrCodeNotFound}, nil //nolint:nilerr // a missing run after archive reload is surfaced as NotFound

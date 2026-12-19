@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,8 @@ import (
 
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/dapr/go-sdk/service/common"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/lonegunmanb/sofa/nib/protocol"
 )
@@ -122,6 +125,9 @@ func DefaultClassifyVerdict(
 	invokeErr error,
 ) protocol.AckVerdict {
 	if invokeErr != nil {
+		if isUnhostedActorError(invokeErr) {
+			return protocol.AckStaleOrDeleted
+		}
 		return protocol.AckRetryableError
 	}
 
@@ -241,6 +247,23 @@ func (b *RelayBus) DispatchOutbox(
 	return b.dispatchOutbox(ctx, env, true)
 }
 
+func isNonDaprActorTarget(targetActorType string) bool {
+	return strings.Contains(targetActorType, ".")
+}
+
+func isUnhostedActorError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if status.Code(err) == codes.Unimplemented {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "ERR_ACTOR_INSTANCE_MISSING") ||
+		strings.Contains(msg, "did not find address for actor") ||
+		(strings.Contains(msg, "actor type") && strings.Contains(msg, "not registered"))
+}
+
 func (b *RelayBus) dispatchOutbox(
 	ctx context.Context,
 	env protocol.OutboxEnvelope,
@@ -250,6 +273,15 @@ func (b *RelayBus) dispatchOutbox(
 		return false, ErrNilInvoker
 	}
 	if !validOutboxEnvelope(env) {
+		slog.Warn("relay: dropping invalid outbox envelope",
+			"message_id", env.MessageID,
+			"boundary", env.Boundary,
+			"sender_actor_type", env.SenderActorType,
+			"sender_actor_id", env.SenderActorID,
+			"target_actor_type", env.TargetActorType,
+			"target_actor_id", env.TargetActorID,
+			"target_method", env.TargetMethod,
+		)
 		return false, nil
 	}
 
@@ -260,7 +292,15 @@ func (b *RelayBus) dispatchOutbox(
 		verdict,
 	)
 	if directive.ClearOutboxItem && env.SenderActorType != "" && env.SenderActorID != "" {
-		_ = b.settleOutbox(ctx, env, verdict)
+		if err := b.settleOutbox(ctx, env, verdict); err != nil {
+			slog.Warn("relay: failed to settle outbox",
+				"message_id", env.MessageID,
+				"sender_actor_type", env.SenderActorType,
+				"sender_actor_id", env.SenderActorID,
+				"verdict", verdict,
+				"err", err,
+			)
+		}
 	}
 
 	if verdict != protocol.AckRetryableError || !honorRetry {
@@ -272,6 +312,18 @@ func (b *RelayBus) dispatchOutbox(
 }
 
 func (b *RelayBus) invokeOutboxTarget(ctx context.Context, env protocol.OutboxEnvelope) protocol.AckVerdict {
+	if isNonDaprActorTarget(env.TargetActorType) {
+		slog.Warn("relay: settling outbox targeting non-Dapr actor type",
+			"message_id", env.MessageID,
+			"boundary", env.Boundary,
+			"sender_actor_type", env.SenderActorType,
+			"sender_actor_id", env.SenderActorID,
+			"target_actor_type", env.TargetActorType,
+			"target_actor_id", env.TargetActorID,
+			"target_method", env.TargetMethod,
+		)
+		return protocol.AckStaleOrDeleted
+	}
 	// Target intake methods are pure reducers: a fast, caller-detached 5s bound.
 	stepCtx, cancel := protocol.NewStepContext(
 		context.WithoutCancel(ctx),
@@ -285,7 +337,28 @@ func (b *RelayBus) invokeOutboxTarget(ctx context.Context, env protocol.OutboxEn
 		env.TargetMethod,
 		env.Payload,
 	)
-	return b.classify(env.Boundary, rawResp, invokeErr)
+	verdict := b.classify(env.Boundary, rawResp, invokeErr)
+	if invokeErr != nil {
+		slog.Warn("relay: outbox target invoke failed",
+			"message_id", env.MessageID,
+			"boundary", env.Boundary,
+			"target_actor_type", env.TargetActorType,
+			"target_actor_id", env.TargetActorID,
+			"target_method", env.TargetMethod,
+			"verdict", verdict,
+			"err", invokeErr,
+		)
+	} else if verdict == protocol.AckRetryableError {
+		slog.Warn("relay: outbox target returned retryable verdict",
+			"message_id", env.MessageID,
+			"boundary", env.Boundary,
+			"target_actor_type", env.TargetActorType,
+			"target_actor_id", env.TargetActorID,
+			"target_method", env.TargetMethod,
+			"verdict", verdict,
+		)
+	}
+	return verdict
 }
 
 func (b *RelayBus) settleOutbox(
@@ -540,6 +613,11 @@ func (b *DaprRelayBus) HandleOutboxEvent(
 
 	var env protocol.OutboxEnvelope
 	if err := event.Struct(&env); err != nil {
+		slog.Warn("relay: failed to decode outbox event",
+			"event_id", event.ID,
+			"topic", event.Topic,
+			"err", err,
+		)
 		return false, nil //nolint:nilerr // malformed outbox deliveries are dropped deliberately
 	}
 	b.deliverOutboxEvent(ctx, env)
@@ -547,7 +625,19 @@ func (b *DaprRelayBus) HandleOutboxEvent(
 }
 
 func (b *DaprRelayBus) deliverOutboxEvent(ctx context.Context, env protocol.OutboxEnvelope) {
-	if b == nil || !validOutboxEnvelope(env) {
+	if b == nil {
+		return
+	}
+	if !validOutboxEnvelope(env) {
+		slog.Warn("relay: dropping invalid outbox event",
+			"message_id", env.MessageID,
+			"boundary", env.Boundary,
+			"sender_actor_type", env.SenderActorType,
+			"sender_actor_id", env.SenderActorID,
+			"target_actor_type", env.TargetActorType,
+			"target_actor_id", env.TargetActorID,
+			"target_method", env.TargetMethod,
+		)
 		return
 	}
 	key := outboxInboxKey(env)
@@ -580,6 +670,13 @@ func (b *DaprRelayBus) dispatchOutboxWithSettlement(
 		return
 	}
 	if err := b.settleOutbox(ctx, env, verdict); err != nil {
+		slog.Warn("relay: failed to settle outbox",
+			"message_id", env.MessageID,
+			"sender_actor_type", env.SenderActorType,
+			"sender_actor_id", env.SenderActorID,
+			"verdict", verdict,
+			"err", err,
+		)
 		b.outbox.markAccepted(key, verdict)
 		return
 	}
@@ -593,6 +690,13 @@ func (b *DaprRelayBus) retryOutboxSettlement(
 	verdict protocol.AckVerdict,
 ) {
 	if err := b.settleOutbox(ctx, env, verdict); err != nil {
+		slog.Warn("relay: failed to retry outbox settlement",
+			"message_id", env.MessageID,
+			"sender_actor_type", env.SenderActorType,
+			"sender_actor_id", env.SenderActorID,
+			"verdict", verdict,
+			"err", err,
+		)
 		b.outbox.markAccepted(key, verdict)
 		return
 	}
@@ -610,6 +714,11 @@ func (b *DaprRelayBus) HandleWakeEvent(
 
 	var wake protocol.WakeEnvelope
 	if err := event.Struct(&wake); err != nil {
+		slog.Warn("relay: failed to decode wake event",
+			"event_id", event.ID,
+			"topic", event.Topic,
+			"err", err,
+		)
 		return false, nil //nolint:nilerr // malformed wake deliveries are dropped deliberately
 	}
 	if !b.inbox.markSeen(wakeInboxKey(event)) {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -389,7 +390,17 @@ func (r *Runtime[TCtrl, TDom]) FlushHeadOutbox(
 	switch {
 	case r.cfg.RelayPublisher != nil:
 		r.registerAckReminder(ctx, effectiveID)
-		_ = r.cfg.RelayPublisher.PublishOutbox(ctx, head)
+		if err := r.cfg.RelayPublisher.PublishOutbox(ctx, head); err != nil {
+			slog.Warn("actorrt: failed to publish outbox envelope",
+				"actor_type", r.cfg.ActorType,
+				"actor_id", effectiveID,
+				"message_id", head.MessageID,
+				"target_actor_type", head.TargetActorType,
+				"target_actor_id", head.TargetActorID,
+				"target_method", head.TargetMethod,
+				"err", err,
+			)
+		}
 		return nil
 	case r.cfg.Fallback.DeliverOutbox != nil:
 		return r.drainFallback(ctx, mu, sm, head, effectiveID)

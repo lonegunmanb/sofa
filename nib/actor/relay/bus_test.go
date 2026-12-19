@@ -15,6 +15,8 @@ import (
 	"github.com/dapr/go-sdk/service/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/lonegunmanb/sofa/nib/protocol"
 )
@@ -1620,4 +1622,122 @@ func TestDeliveryInbox_EmptyKeyNeverDeduplicates(t *testing.T) {
 	inbox := newDeliveryInbox(2)
 	assert.True(t, inbox.markSeen(""))
 	assert.True(t, inbox.markSeen(""))
+}
+
+func TestDefaultClassifyVerdict_UnhostedActorErrorsSettleStale(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "ERR_ACTOR_INSTANCE_MISSING",
+			err:  errors.New("rpc error: code = Internal desc = ERR_ACTOR_INSTANCE_MISSING: did not find address for actor"),
+		},
+		{
+			name: "did not find address for actor",
+			err:  errors.New("did not find address for actor sofa.node/run-1"),
+		},
+		{
+			name: "actor type not registered",
+			err:  errors.New("actor type GhostActor is not registered"),
+		},
+		{
+			name: "grpc unimplemented",
+			err:  status.Error(codes.Unimplemented, "method OnTaskTerminal not found"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := DefaultClassifyVerdict(protocol.BoundaryWorkerToActor, nil, tc.err)
+			assert.Equal(t, protocol.AckStaleOrDeleted, got)
+		})
+	}
+}
+
+func TestDaprRelayBus_NonDaprTargetSettlesImmediatelyAndUnblocksMergeToRun(t *testing.T) {
+	t.Parallel()
+
+	invoker := &fakeInvoker{
+		handler: func(_ context.Context, actorType, _, method string, _ []byte) ([]byte, error) {
+			if actorType == "sofa.node" || actorType == "sofa.merge" {
+				t.Errorf("non-Dapr target %q must not be invoked via Dapr", actorType)
+				return nil, errors.New("unexpected invoke of non-Dapr target")
+			}
+			if method == "AckOutbox" {
+				return []byte(`{"cleared":true,"empty":true}`), nil
+			}
+			return []byte(`{"accepted":true}`), nil
+		},
+	}
+	bus, err := NewDaprRelayBus(nil, invoker)
+	require.NoError(t, err)
+	t.Cleanup(bus.Shutdown)
+
+	// Poisoned TaskActor outboxes targeting logical OwnerRef.Kinds.
+	poisonTargets := []string{"sofa.node", "sofa.merge"}
+	for i, targetType := range poisonTargets {
+		env := protocol.OutboxEnvelope{
+			MessageID:       fmt.Sprintf("TaskActor|task-%d|1", i+1),
+			Boundary:        protocol.BoundaryWorkerToActor,
+			SenderActorType: "TaskActor",
+			SenderActorID:   fmt.Sprintf("task-%d", i+1),
+			TargetActorType: targetType,
+			TargetActorID:   "run-1",
+			TargetMethod:    "OnTaskTerminal",
+			Payload:         json.RawMessage(`{"task_id":"task-1"}`),
+			CreatedAt:       time.Now().UTC(),
+		}
+		raw, marshalErr := json.Marshal(env)
+		require.NoError(t, marshalErr)
+		retry, handleErr := bus.HandleOutboxEvent(context.Background(), &common.TopicEvent{
+			ID:      fmt.Sprintf("poison-%d", i+1),
+			RawData: raw,
+		})
+		require.NoError(t, handleErr)
+		assert.False(t, retry)
+	}
+
+	// Legitimate MergeActor -> RunActor delivery alongside poisoned TaskActor rows.
+	mergeEnv := protocol.OutboxEnvelope{
+		MessageID:       "MergeActor|run-1::merge.main|1",
+		Boundary:        protocol.BoundaryMergeToRun,
+		SenderActorType: "MergeActor",
+		SenderActorID:   "run-1::merge.main",
+		TargetActorType: "RunActor",
+		TargetActorID:   "run-1",
+		TargetMethod:    "OnMergeCandidateResult",
+		Payload:         json.RawMessage(`{"run_id":"run-1","merge_node_addr":"merge.main"}`),
+		CreatedAt:       time.Now().UTC(),
+	}
+	rawMerge, err := json.Marshal(mergeEnv)
+	require.NoError(t, err)
+	retry, err := bus.HandleOutboxEvent(context.Background(), &common.TopicEvent{
+		ID:      "merge-1",
+		RawData: rawMerge,
+	})
+	require.NoError(t, err)
+	assert.False(t, retry)
+
+	assert.Empty(t, invoker.callsFor("OnTaskTerminal"), "non-Dapr targets must be settled without calling InvokeActor")
+	mergeCalls := invoker.callsFor("OnMergeCandidateResult")
+	require.Len(t, mergeCalls, 1)
+	assert.Equal(t, "RunActor", mergeCalls[0].actorType)
+	assert.Equal(t, "run-1", mergeCalls[0].actorID)
+
+	acks := invoker.callsFor("AckOutbox")
+	require.Len(t, acks, 3, "both poisoned TaskActor rows and the MergeActor row must settle")
+	for i := 0; i < 2; i++ {
+		assert.Equal(t, "TaskActor", acks[i].actorType)
+		var req protocol.AckOutboxReq
+		require.NoError(t, json.Unmarshal(acks[i].payload, &req))
+		assert.Equal(t, protocol.AckStaleOrDeleted, req.Verdict)
+	}
+	assert.Equal(t, "MergeActor", acks[2].actorType)
+	var mergeAck protocol.AckOutboxReq
+	require.NoError(t, json.Unmarshal(acks[2].payload, &mergeAck))
+	assert.Equal(t, protocol.AckAccepted, mergeAck.Verdict)
 }

@@ -876,3 +876,70 @@ func TestTerminalPinRestartRepairsExternalMirror(t *testing.T) {
 	_, unpins := restartPinner.snapshot()
 	assert.Contains(t, unpins, tasktypes.TerminalPinHolder(submitSpec(1).TaskID))
 }
+
+func TestSuppressNonDaprOutboxSkipsDottedOwnerKindAndPreservesDaprActorTarget(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("dotted OwnerRef.Kind skips outbox and unregisters retry reminder", func(t *testing.T) {
+		sink := &logSink{}
+		sm := actorrt.NewMemStateManager()
+		a := gentask.NewTaskActor(gentask.Options{
+			ReminderScheduler:     recordingScheduler{sink: sink},
+			Clock:                 func() time.Time { return testNow },
+			Releaser:              &closedClaimsReleaser{},
+			SuppressNonDaprOutbox: true,
+		})
+		a.SetID(testActorID)
+		a.SetStateManager(sm)
+
+		_, err := a.SubmitTask(ctx, submitReq(1))
+		require.NoError(t, err)
+		seedActive(t, sm, 1)
+
+		resp, err := a.CompleteTask(ctx, completeReq(1))
+		require.NoError(t, err)
+		require.True(t, resp.Accepted)
+
+		env, loadErr := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+		require.NoError(t, loadErr)
+		assert.Empty(t, env.Outbox, "sofa.node logical owner must not enqueue a Dapr outbox row")
+		assert.Empty(t, env.Domain.PendingEvents, "suppressed pending events must be drained")
+		assert.Contains(t, sink.unregs, tasktypes.RetryReminderName,
+			"retry reminder must unregister once releases close and outbox is empty")
+	})
+
+	t.Run("non-dotted Dapr actor owner still materializes outbox", func(t *testing.T) {
+		sink := &logSink{}
+		sm := actorrt.NewMemStateManager()
+		a := gentask.NewTaskActor(gentask.Options{
+			ReminderScheduler:     recordingScheduler{sink: sink},
+			Clock:                 func() time.Time { return testNow },
+			Releaser:              &closedClaimsReleaser{},
+			SuppressNonDaprOutbox: true,
+		})
+		a.SetID(testActorID)
+		a.SetStateManager(sm)
+
+		spec := submitSpec(1)
+		spec.Owner.Kind = "RunActor"
+		spec.TaskID = model.TaskID(spec.Owner, 1)
+		_, err := a.SubmitTask(ctx, &tasktypes.SubmitTaskReq{
+			Spec:           spec,
+			IssuedAt:       testNow.Add(-time.Minute),
+			SubmitDeadline: testNow.Add(10 * time.Minute),
+		})
+		require.NoError(t, err)
+		seedActive(t, sm, 1)
+
+		req := completeReq(1)
+		req.TaskID = spec.TaskID
+		resp, err := a.CompleteTask(ctx, req)
+		require.NoError(t, err)
+		require.True(t, resp.Accepted)
+
+		env, loadErr := actorrt.LoadEnvelope[gentask.TaskCtrl, gentask.TaskDomain](ctx, sm)
+		require.NoError(t, loadErr)
+		require.Len(t, env.Outbox, 1)
+		assert.Equal(t, "RunActor", env.Outbox[0].TargetActorType)
+	})
+}
