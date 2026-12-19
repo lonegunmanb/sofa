@@ -242,12 +242,13 @@ func (r *RetryExecutor) RunTurnWithPreemption(
 }
 
 type turnRetryState struct {
-	session            runtime.Session
-	prompt             string
-	continuationPrompt string
-	modelAttempt       int
-	stallRecoveries    int
-	transportReopens   int
+	session                       runtime.Session
+	prompt                        string
+	continuationPrompt            string
+	modelAttempt                  int
+	stallRecoveries               int
+	consecutiveZeroProgressStalls int
+	transportReopens              int
 }
 
 func (r *RetryExecutor) runTurnRetryLoop(
@@ -256,27 +257,30 @@ func (r *RetryExecutor) runTurnRetryLoop(
 	state *turnRetryState,
 ) (runtime.TurnSummary, TurnPreemptReason, error) {
 	for {
-		summary, stalled, preemptReason, turnErr := r.runSingleTurnWithWatchdog(ctx, state.session, state.prompt, opts)
+		outcome := r.runSingleTurnWithWatchdog(ctx, state.session, state.prompt, opts)
 		if opts.Gates != nil {
-			opts.Gates.AbortTurnCleanup(stalled || preemptReason != TurnPreemptNone || turnErr != nil)
+			opts.Gates.AbortTurnCleanup(outcome.stalled || outcome.preemptReason != TurnPreemptNone || outcome.err != nil)
 		}
 		if ctx.Err() != nil {
 			return runtime.TurnSummary{}, TurnPreemptNone, ctx.Err()
 		}
-		if preemptReason != TurnPreemptNone {
-			return r.finishPreemptedTurn(ctx, opts, summary, preemptReason)
+		if outcome.preemptReason != TurnPreemptNone {
+			return r.finishPreemptedTurn(ctx, opts, outcome.summary, outcome.preemptReason)
 		}
-		if stalled {
-			terminal, stopErr := r.recoverStalledTurn(ctx, opts, state, turnErr)
+		if outcome.madeProgress {
+			state.consecutiveZeroProgressStalls = 0
+		}
+		if outcome.stalled {
+			terminal, stopErr := r.recoverStalledTurn(ctx, opts, state, outcome.err)
 			if terminal {
 				return runtime.TurnSummary{}, TurnPreemptNone, stopErr
 			}
 			continue
 		}
-		if turnErr == nil {
-			return summary, TurnPreemptNone, nil
+		if outcome.err == nil {
+			return outcome.summary, TurnPreemptNone, nil
 		}
-		terminal, stopErr := r.retryTurnFailure(ctx, opts, state, turnErr)
+		terminal, stopErr := r.retryTurnFailure(ctx, opts, state, outcome.err)
 		if terminal {
 			return runtime.TurnSummary{}, TurnPreemptNone, stopErr
 		}
@@ -313,30 +317,107 @@ func (r *RetryExecutor) recoverStalledTurn(
 		return true, stallRecoveryExhaustedError(state.stallRecoveries, r.Policy.LifecycleRetries, turnErr)
 	}
 	state.stallRecoveries++
-	if opts.OnEvent != nil {
-		sessionID := ""
-		if state.session != nil {
-			sessionID = state.session.ID()
-		}
-		event := runtime.Event{
-			Kind:      runtime.EventSessionWarning,
-			SessionID: sessionID,
-			Text: fmt.Sprintf(
-				"recovering stalled turn (attempt %d/%d): resuming session",
-				state.stallRecoveries, r.Policy.LifecycleRetries,
-			),
-		}
-		if err := deliverWatchdogEvent(ctx, func() { opts.OnEvent(event) }); err != nil {
-			return true, err
-		}
+	state.consecutiveZeroProgressStalls++
+
+	escalate := state.consecutiveZeroProgressStalls >= 2 && opts.Reopen != nil
+	if err := r.emitStallRecoveryWarning(ctx, opts, state, escalate); err != nil {
+		return true, err
 	}
-	resumed, err := r.resumeWithRetry(ctx, state.session, opts)
+	var (
+		resumed runtime.Session
+		err     error
+	)
+	if escalate {
+		resumed, err = r.relaunchStalledSession(ctx, opts, state.session)
+	} else {
+		resumed, err = r.resumeWithRetry(ctx, state.session, opts)
+	}
 	if err != nil {
 		return true, fmt.Errorf("resume stalled session: %w", err)
 	}
 	state.session = resumed
 	state.prompt = appendGateRecentDiarySummary(state.continuationPrompt, opts.Gates)
 	return false, nil
+}
+
+func (r *RetryExecutor) emitStallRecoveryWarning(
+	ctx context.Context,
+	opts WatchdogTurnOptions,
+	state *turnRetryState,
+	escalate bool,
+) error {
+	if opts.OnEvent == nil {
+		return nil
+	}
+	sessionID := ""
+	if state.session != nil {
+		sessionID = state.session.ID()
+	}
+	text := fmt.Sprintf(
+		"recovering stalled turn (attempt %d/%d): resuming session",
+		state.stallRecoveries, r.Policy.LifecycleRetries,
+	)
+	if escalate {
+		text = fmt.Sprintf(
+			"consecutive zero-progress stall (attempt %d/%d): escalating to plugin relaunch",
+			state.stallRecoveries, r.Policy.LifecycleRetries,
+		)
+	}
+	event := runtime.Event{
+		Kind:      runtime.EventSessionWarning,
+		SessionID: sessionID,
+		Text:      text,
+	}
+	return deliverWatchdogEvent(ctx, func() { opts.OnEvent(event) })
+}
+
+// relaunchStalledSession closes the wedged session handle and forces a plugin
+// relaunch + session reopen via opts.Reopen after consecutive zero-progress stalls.
+func (r *RetryExecutor) relaunchStalledSession(
+	ctx context.Context,
+	opts WatchdogTurnOptions,
+	dead runtime.Session,
+) (runtime.Session, error) {
+	resumeSessionID := ""
+	if dead != nil {
+		resumeSessionID = dead.ID()
+	}
+	r.closeDeadSession(ctx, dead, opts)
+
+	limit := r.reopenAttemptLimit(opts)
+	timeout := resolveTimeout(opts.ReopenAttemptTimeout, defaultReopenAttemptTimeout)
+	var lastErr error
+	for attempt := 0; attempt < limit; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if attempt > 0 {
+			if sleepErr := r.sleepBackoff(ctx, attempt-1); sleepErr != nil {
+				return nil, sleepErr
+			}
+		}
+		openCtx := ctx
+		if generation, ok := runtime.SessionGeneration(dead); ok {
+			openCtx = runtime.WithFailedGeneration(ctx, generation)
+		}
+		fresh, err := boundedSessionOpen(openCtx, timeout, func(callCtx context.Context) (runtime.Session, error) {
+			return opts.Reopen(callCtx, resumeSessionID)
+		})
+		if err == nil {
+			if fresh == nil {
+				return nil, errors.New("reopen session returned a nil session")
+			}
+			return fresh, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if isPermanentError(err) || !r.isOpenRetryable(err) {
+			return nil, fmt.Errorf("relaunch stalled session: %w", err)
+		}
+		lastErr = err
+	}
+	return nil, fmt.Errorf("relaunch stalled session (%d/%d attempts): %w", limit, limit, lastErr)
 }
 
 func stallRecoveryExhaustedError(attempts, limit int, cause error) error {
@@ -387,15 +468,24 @@ func (r *RetryExecutor) reopenTurnAfterTransportFailure(
 	return false, nil
 }
 
+type singleTurnOutcome struct {
+	summary       runtime.TurnSummary
+	stalled       bool
+	madeProgress  bool
+	preemptReason TurnPreemptReason
+	err           error
+}
+
 func (r *RetryExecutor) runSingleTurnWithWatchdog(
 	ctx context.Context,
 	sess runtime.Session,
 	prompt string,
 	opts WatchdogTurnOptions,
-) (runtime.TurnSummary, bool, TurnPreemptReason, error) {
+) singleTurnOutcome {
 	var lastActivity atomic.Int64
 	lastActivity.Store(time.Now().UnixNano())
-	wrappedEvent := buildActivityEventWrapper(&lastActivity, opts)
+	var madeProgress atomic.Bool
+	wrappedEvent := buildActivityEventWrapper(&lastActivity, &madeProgress, opts)
 
 	var stalled atomic.Bool
 	var preemptReason atomic.Int32
@@ -434,7 +524,13 @@ func (r *RetryExecutor) runSingleTurnWithWatchdog(
 	watchWg.Wait()
 	waitForWarningSink(ctx, &warnWg)
 
-	return res.summary, stalled.Load(), TurnPreemptReason(preemptReason.Load()), res.err
+	return singleTurnOutcome{
+		summary:       res.summary,
+		stalled:       stalled.Load(),
+		madeProgress:  madeProgress.Load(),
+		preemptReason: TurnPreemptReason(preemptReason.Load()),
+		err:           res.err,
+	}
 }
 
 // deliverWatchdogEvent preserves ordered warning delivery for responsive sinks while letting a
@@ -473,15 +569,38 @@ type turnResult struct {
 	err     error
 }
 
-func buildActivityEventWrapper(lastActivity *atomic.Int64, opts WatchdogTurnOptions) func(runtime.Event) {
+func buildActivityEventWrapper(lastActivity *atomic.Int64, madeProgress *atomic.Bool, opts WatchdogTurnOptions) func(runtime.Event) {
 	return func(ev runtime.Event) {
 		lastActivity.Store(time.Now().UnixNano())
+		if madeProgress != nil && isTurnProgressEvent(ev.Kind) {
+			madeProgress.Store(true)
+		}
 		if opts.Gates != nil {
 			opts.Gates.TouchActivity()
 		}
 		if opts.OnEvent != nil {
 			opts.OnEvent(ev)
 		}
+	}
+}
+
+func isTurnProgressEvent(kind runtime.EventKind) bool {
+	switch kind {
+	case runtime.EventAssistantMessageDelta,
+		runtime.EventAssistantMessage,
+		runtime.EventAssistantReasoningDelta,
+		runtime.EventAssistantReasoning,
+		runtime.EventAssistantToolCallDelta,
+		runtime.EventToolExecutionStart,
+		runtime.EventToolExecutionProgress,
+		runtime.EventToolShellOutput,
+		runtime.EventToolExecutionComplete,
+		runtime.EventSubagentStarted,
+		runtime.EventSubagentCompleted,
+		runtime.EventSubagentFailed:
+		return true
+	default:
+		return false
 	}
 }
 

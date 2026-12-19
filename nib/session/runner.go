@@ -1247,7 +1247,7 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 		}
 		turnText.Reset()
 		observer := turnEventObserver(&turnText, p.OnEvent)
-		summary, preemptReason, err := runOneTurn(ctx, p, nextPrompt, observer)
+		summary, preemptReason, err := runOneTurn(ctx, &p, nextPrompt, observer)
 		if out, ok := p.Gates.Outcome(); ok {
 			return out, nil
 		}
@@ -1704,7 +1704,7 @@ func emitSessionWarning(onEvent func(runtime.Event), role string, round int, mod
 
 func runOneTurn(
 	ctx context.Context,
-	p turnLoopParams,
+	p *turnLoopParams,
 	prompt string,
 	onEvent func(runtime.Event),
 ) (runtime.TurnSummary, TurnPreemptReason, error) {
@@ -1716,12 +1716,22 @@ func runOneTurn(
 	if p.Gates != nil {
 		preemptCh = p.Gates.PreemptCh()
 	}
+	var reopen func(ctx context.Context, resumeSessionID string) (runtime.Session, error)
+	if p.ReopenSession != nil {
+		reopen = func(rctx context.Context, resumeSessionID string) (runtime.Session, error) {
+			fresh, err := p.ReopenSession(rctx, resumeSessionID)
+			if err == nil && fresh != nil {
+				p.Session = fresh
+			}
+			return fresh, err
+		}
+	}
 	return p.RetryExec.RunTurnWithPreemption(ctx, p.Session, prompt, WatchdogTurnOptions{
 		Gates:         p.Gates,
 		StallTimeout:  p.StallTimeout,
 		CheckInterval: p.CheckInterval,
 		OnEvent:       onEvent,
-		Reopen:        p.ReopenSession,
+		Reopen:        reopen,
 		CloseSession:  p.CloseSession,
 		PreemptCh:     preemptCh,
 	})

@@ -104,6 +104,14 @@ const fakeReleaseStartFileEnv = "SOFA_FAKE_RELEASE_START_FILE"
 // adversarial scripts (hold-completion, late-abort-error, stale notifications).
 const fakeRound2ControlDirEnv = "SOFA_FAKE_ROUND2_CONTROL_DIR"
 
+// fakeHangInterruptEnv makes turn/interrupt withhold its JSON-RPC reply to
+// simulate a wedged codex app-server subprocess.
+const fakeHangInterruptEnv = "SOFA_FAKE_HANG_INTERRUPT"
+
+// fakeHangResumeEnv makes thread/resume withhold its JSON-RPC reply to
+// simulate a wedged codex app-server subprocess during ResumeSession.
+const fakeHangResumeEnv = "SOFA_FAKE_HANG_RESUME"
+
 // issue82OrphanMessage is the exact provider error payload from GitHub Issue #82.
 const issue82OrphanMessage = `{"error":{"message":"No tool output found for tool call call_00_sMYpX45p2RgeiLpuxv4t1049.","type":"invalid_request_error","code":"invalid_request_error"}}`
 
@@ -211,6 +219,10 @@ func runFakeAppServer() {
 						ThreadID string `json:"threadId"`
 					}
 					_ = json.Unmarshal(frame.Params, &params)
+					if strings.TrimSpace(os.Getenv(fakeHangResumeEnv)) == "1" {
+						state.logEvent("thread/resume-hung:" + params.ThreadID)
+						continue
+					}
 					if params.ThreadID == "thread-gone" {
 						writeFrame(map[string]any{"id": frame.ID, "error": map[string]any{
 							"code": -32600, "message": "thread not found: " + params.ThreadID}})
@@ -298,6 +310,10 @@ func runFakeAppServer() {
 						TurnID   string `json:"turnId"`
 					}
 					_ = json.Unmarshal(frame.Params, &params)
+					if strings.TrimSpace(os.Getenv(fakeHangInterruptEnv)) == "1" {
+						state.logEvent("turn/interrupt-hung:" + params.ThreadID + ":" + strings.TrimSpace(params.TurnID))
+						continue
+					}
 					strict := strings.TrimSpace(os.Getenv(fakeStrictInterruptEnv)) != ""
 					turnID := strings.TrimSpace(params.TurnID)
 					if strict {

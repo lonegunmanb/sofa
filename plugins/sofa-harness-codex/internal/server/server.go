@@ -38,6 +38,10 @@ const (
 	// turnInterruptSettleTimeout bounds how long a cancelled turn waits for the
 	// matching turn/completed before the next turn may start on the same thread.
 	turnInterruptSettleTimeout = 2 * time.Second
+	// defaultAppServerLivenessTimeout bounds control RPCs (turn/interrupt,
+	// thread/resume, turn/start) to codex app-server so a wedged child is killed
+	// and surfaced as codes.Unavailable instead of hanging indefinitely.
+	defaultAppServerLivenessTimeout = 10 * time.Second
 )
 
 // Option customizes a Server for tests.
@@ -97,16 +101,27 @@ func WithClock(fn func() time.Time) Option {
 	}
 }
 
+// WithLivenessTimeout overrides the bounded liveness timeout for codex app-server
+// control RPCs (turn/interrupt, initialize/thread/resume, turn/start).
+func WithLivenessTimeout(d time.Duration) Option {
+	return func(s *Server) {
+		if d > 0 {
+			s.livenessTimeout = d
+		}
+	}
+}
+
 // Server implements the 7-RPC AgentHarness service on top of codex app-server.
 type Server struct {
 	harnessv1.UnimplementedAgentHarnessServer
 
-	version      string
-	execPath     func() (string, error)
-	lookPath     func(string) (string, error)
-	isContainer  containerDetector
-	clock        func() time.Time
-	resolveCodex codexResolver
+	version         string
+	execPath        func() (string, error)
+	lookPath        func(string) (string, error)
+	isContainer     containerDetector
+	clock           func() time.Time
+	resolveCodex    codexResolver
+	livenessTimeout time.Duration
 
 	mu       sync.Mutex
 	sessions map[string]*session
@@ -115,13 +130,14 @@ type Server struct {
 // New constructs a Server.
 func New(opts ...Option) *Server {
 	s := &Server{
-		version:      defaultVersion,
-		execPath:     os.Executable,
-		lookPath:     lookPathDefault,
-		isContainer:  detectContainer,
-		clock:        time.Now,
-		resolveCodex: resolveCodexBinary,
-		sessions:     make(map[string]*session),
+		version:         defaultVersion,
+		execPath:        os.Executable,
+		lookPath:        lookPathDefault,
+		isContainer:     detectContainer,
+		clock:           time.Now,
+		resolveCodex:    resolveCodexBinary,
+		livenessTimeout: defaultAppServerLivenessTimeout,
+		sessions:        make(map[string]*session),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -534,9 +550,12 @@ func (s *Server) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) error {
 		}
 	}()
 
-	result := sess.runTurn(turnCtx, start)
+	result, rpcErr := sess.runTurn(turnCtx, start)
 	if !sess.forcedClose.Load() {
 		sess.closeOutstandingToolCalls(turnCtx)
+	}
+	if rpcErr != nil {
+		return rpcErr
 	}
 	_ = sess.send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_TurnResult{TurnResult: result}})
 	return nil
@@ -553,6 +572,9 @@ func (s *Server) AbortTurn(ctx context.Context, req *harnessv1.AbortTurnRequest)
 		ctx = context.Background()
 	}
 	if err := sess.abortTurn(ctx, req.GetTurnId()); err != nil {
+		if errors.Is(err, errAppServerUnresponsive) {
+			return nil, status.Errorf(codes.Unavailable, "%v", err)
+		}
 		return &harnessv1.AbortTurnResponse{Error: contextErrorDetail(err)}, nil
 	}
 	return &harnessv1.AbortTurnResponse{}, nil
@@ -570,6 +592,9 @@ func (s *Server) ResumeSession(ctx context.Context, req *harnessv1.ResumeSession
 		if sess.closed.Load() {
 			return &harnessv1.ResumeSessionResponse{Error: errorDetail(
 				harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "session %q is closed", req.GetSessionId())}, nil
+		}
+		if errors.Is(err, errAppServerUnresponsive) {
+			return nil, status.Errorf(codes.Unavailable, "%v", err)
 		}
 		return &harnessv1.ResumeSessionResponse{Error: contextErrorDetail(err)}, nil
 	}
@@ -771,7 +796,34 @@ type sequencedNote struct {
 	note appserver.Notification
 }
 
-var errSessionClosed = errors.New("session is closed")
+var (
+	errSessionClosed         = errors.New("session is closed")
+	errAppServerUnresponsive = errors.New("codex app-server unresponsive")
+)
+
+func (s *session) livenessTimeout() time.Duration {
+	if s != nil && s.server != nil && s.server.livenessTimeout > 0 {
+		return s.server.livenessTimeout
+	}
+	return defaultAppServerLivenessTimeout
+}
+
+// killClientIfCurrent terminates a wedged app-server subprocess only if it is
+// still the session's active client, so late timeouts never kill a successor.
+func (s *session) killClientIfCurrent(client appServerClient) {
+	if client == nil {
+		return
+	}
+	s.mu().Lock()
+	if s.client != client {
+		s.mu().Unlock()
+		return
+	}
+	s.wedged.Store(true)
+	s.client = nil
+	s.mu().Unlock()
+	forceCloseClient(client)
+}
 
 func (s *session) gateCh() chan struct{} {
 	s.turnGateOnce.Do(func() {
@@ -1058,12 +1110,15 @@ func (s *session) opErr(ctx context.Context) error {
 }
 
 func (s *session) attachReplacement(ctx context.Context, client appServerClient, launch *clientLaunchSpec) error {
-	callCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, s.livenessTimeout())
 	defer cancel()
 	if err := client.Call(callCtx, "initialize", appserver.InitializeParams{
 		ClientInfo:   appserver.ClientInfo{Name: harnessName, Title: "sofa", Version: s.server.version},
 		Capabilities: launch.capabilities,
 	}, nil); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && !s.closed.Load() {
+			return fmt.Errorf("%w: initialize timed out: %w", errAppServerUnresponsive, err)
+		}
 		return err
 	}
 	if err := s.opErr(ctx); err != nil {
@@ -1079,6 +1134,9 @@ func (s *session) attachReplacement(ctx context.Context, client appServerClient,
 		Sandbox:        s.sandbox,
 		Config:         s.hookConfig,
 	}, &resumed); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && !s.closed.Load() {
+			return fmt.Errorf("%w: thread/resume timed out: %w", errAppServerUnresponsive, err)
+		}
 		return err
 	}
 	return s.opErr(ctx)
@@ -1239,24 +1297,24 @@ func (s *session) onServerRequest(method string, _ json.RawMessage) (any, *appse
 }
 
 // runTurn drives one codex turn to completion.
-func (s *session) runTurn(ctx context.Context, start *harnessv1.StartTurnRequest) *harnessv1.TurnResult {
+func (s *session) runTurn(ctx context.Context, start *harnessv1.StartTurnRequest) (*harnessv1.TurnResult, error) {
 	result := &harnessv1.TurnResult{TurnId: start.GetTurnId()}
 	client := s.currentClient()
 	if client == nil {
 		result.Error = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "session is not connected")
-		return result
+		return result, nil
 	}
 	s.mu().Lock()
 	notes, turnDone, turnErrs := s.notes, s.turnDone, s.turnErrs
 	s.mu().Unlock()
 	if notes == nil {
 		result.Error = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "turn was not initialized")
-		return result
+		return result, nil
 	}
 	prompt, err := s.consumeTurnPrompt(ctx, start.GetPrompt())
 	if err != nil {
 		result.Error = contextErrorDetail(err)
-		return result
+		return result, nil
 	}
 	params := appserver.TurnStartParams{
 		ThreadID:       s.id,
@@ -1268,16 +1326,23 @@ func (s *session) runTurn(ctx context.Context, start *harnessv1.StartTurnRequest
 		SandboxPolicy:  s.sandboxPolicyValue(),
 	}
 	var started appserver.TurnStartResult
-	if err := client.Call(ctx, "turn/start", params, &started); err != nil {
+	startCtx, cancelStart := context.WithTimeout(ctx, s.livenessTimeout())
+	startErr := client.Call(startCtx, "turn/start", params, &started)
+	cancelStart()
+	if startErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// turn/start may already have reached the child; without a known
 			// Codex turn id this child cannot be settled safely.
 			s.wedged.Store(true)
 			result.Error = contextErrorDetail(ctxErr)
-			return result
+			return result, nil
 		}
-		result.Error = classifyCodexError(err)
-		return result
+		if errors.Is(startErr, context.DeadlineExceeded) {
+			s.killClientIfCurrent(client)
+			return nil, status.Errorf(codes.Unavailable, "%v: turn/start timed out: %v", errAppServerUnresponsive, startErr)
+		}
+		result.Error = classifyCodexError(startErr)
+		return result, nil
 	}
 	codexTurnID := strings.TrimSpace(started.Turn.ID)
 	s.mu().Lock()
@@ -1307,7 +1372,7 @@ func (s *session) runTurn(ctx context.Context, start *harnessv1.StartTurnRequest
 		close(noteLoopDone)
 	}()
 
-	return s.awaitTurn(ctx, start.GetTurnId(), codexTurnID, client, notes, turnDone, turnErrs, noteSync, noteLoopDone, result)
+	return s.awaitTurn(ctx, start.GetTurnId(), codexTurnID, client, notes, turnDone, turnErrs, noteSync, noteLoopDone, result), nil
 }
 
 func (s *session) consumeTurnPrompt(ctx context.Context, raw string) (string, error) {
@@ -1416,25 +1481,26 @@ func (s *session) settleInterruptedTurn(client appServerClient, hostTurnID, acti
 
 // markWedgedIfActive marks the session wedged only when the captured client and
 // owning host turn are still the active turn. Late failures for retired turns
-// must not poison a healthy successor.
-func (s *session) markWedgedIfActive(client appServerClient, hostTurnID, codexTurnID string) {
+// must not poison a healthy successor. It reports whether the client was marked.
+func (s *session) markWedgedIfActive(client appServerClient, hostTurnID, codexTurnID string) bool {
 	if s.closed.Load() {
-		return
+		return false
 	}
 	hostTurnID = strings.TrimSpace(hostTurnID)
 	codexTurnID = strings.TrimSpace(codexTurnID)
 	s.mu().Lock()
 	defer s.mu().Unlock()
 	if s.closed.Load() || client == nil || s.client != client {
-		return
+		return false
 	}
 	if hostTurnID == "" || s.turnID != hostTurnID {
-		return
+		return false
 	}
 	if codexTurnID != "" && s.codexTurnID != "" && s.codexTurnID != codexTurnID {
-		return
+		return false
 	}
 	s.wedged.Store(true)
+	return true
 }
 
 // drainNotes flushes notifications that arrived before turn/completed.
@@ -1993,7 +2059,9 @@ func (s *session) abortTurn(ctx context.Context, requestedTurnID string) error {
 	s.mu().Unlock()
 	err := s.interruptTurn(ctx, client, activeCodexID)
 	if err != nil {
-		s.markWedgedIfActive(client, activeHostID, activeCodexID)
+		if s.markWedgedIfActive(client, activeHostID, activeCodexID) && errors.Is(err, errAppServerUnresponsive) {
+			s.killClientIfCurrent(client)
+		}
 	}
 	return err
 }
@@ -2009,12 +2077,16 @@ func (s *session) interruptTurn(ctx context.Context, client appServerClient, cod
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	sendCtx, cancel := context.WithTimeout(ctx, s.livenessTimeout())
 	defer cancel()
-	return client.Call(sendCtx, "turn/interrupt", appserver.TurnInterruptParams{
+	err := client.Call(sendCtx, "turn/interrupt", appserver.TurnInterruptParams{
 		ThreadID: s.id,
 		TurnID:   codexTurnID,
 	}, nil)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: turn/interrupt timed out: %w", errAppServerUnresponsive, err)
+	}
+	return err
 }
 
 // hostToolList renders the host tools for codex's MCP tool discovery.
