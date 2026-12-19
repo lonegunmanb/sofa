@@ -107,10 +107,11 @@ func (w *TaskWorker) sidecarRegistryFor(runID, nodeAddr string, epoch int64) (*e
 
 func sidecarOwnerMatchesNode(subID, nodeAddr string) bool {
 	subID = strings.TrimSpace(subID)
+	nodeAddr = strings.TrimSpace(nodeAddr)
 	if subID == "" || nodeAddr == "" {
 		return false
 	}
-	return subID == nodeAddr || strings.HasPrefix(subID, nodeAddr+":")
+	return subID == nodeAddr
 }
 
 func resolveSidecarSession(registry *executor.SessionRegistry, role string) (executor.SessionRegistration, error) {
