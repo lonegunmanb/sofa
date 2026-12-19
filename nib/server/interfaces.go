@@ -21,6 +21,7 @@ type TaskClient interface {
 	SubmitDecision(ctx context.Context, req *task.SubmitDecisionReq) (*task.SubmitDecisionResp, error)
 	WaitHuman(ctx context.Context, req *task.WaitHumanReq) (*task.WaitHumanResp, error)
 	BindLease(ctx context.Context, req *task.BindLeaseReq) (*task.BindLeaseResp, error)
+	WorkerDead(ctx context.Context, taskID string, req *task.WorkerDeadReq) (*task.WorkerDeadResp, error)
 }
 
 // RegistryClient is the consumer-side boundary over ProcessRegistryActor.

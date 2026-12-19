@@ -139,16 +139,35 @@ func (m *Manager) SaveCheckpoint(
 		return CheckpointRecord{}, err
 	}
 
+	baseSHA := m.resolveCheckpointBaseSHA(ctx, epoch, seq, ckptBranch, initialSHA)
 	return CheckpointRecord{
 		Seq:               seq,
 		Epoch:             epoch,
 		Branch:            ckptBranch,
+		BaseSHA:           baseSHA,
 		InitialSHA:        initialSHA,
 		FinalSHA:          finalSHA,
 		ArtifactsSnapshot: cloneObjectMeta(artifactsSnap),
 		Diary:             cloneDiaryInput(diary),
 		Status:            StatusComplete,
 	}, nil
+}
+
+func (m *Manager) resolveCheckpointBaseSHA(ctx context.Context, epoch, seq uint64, branch, fallback string) string {
+	records, err := m.stateStore.ListCheckpoints(ctx)
+	if err == nil {
+		for _, rec := range records {
+			if rec.Seq == seq && git.IsValidCommitSHA(rec.BaseSHA) {
+				return rec.BaseSHA
+			}
+		}
+		for _, rec := range records {
+			if rec.Epoch == epoch && rec.Branch == branch && git.IsValidCommitSHA(rec.BaseSHA) {
+				return rec.BaseSHA
+			}
+		}
+	}
+	return fallback
 }
 
 func validateSaveCheckpointInput(ctx context.Context, epoch uint64, workspaceDir string, diary session.DiaryInput) error {
@@ -577,7 +596,11 @@ func (m *Manager) fenceRecoveryBranch(ctx context.Context, newEpoch uint64, rec 
 	if tip != "" && tip != rec.FinalSHA {
 		return fmt.Errorf("checkpoint: cross-epoch recovery refused: new branch %q already points at %s; expected absent or %s", newBranch, tip, rec.FinalSHA)
 	}
-	if err := m.stateStore.RegisterCheckpointBranch(ctx, newEpoch, m.repoURL, newBranch, rec.FinalSHA); err != nil {
+	pinnedBase := strings.TrimSpace(rec.BaseSHA)
+	if !git.IsValidCommitSHA(pinnedBase) {
+		pinnedBase = rec.FinalSHA
+	}
+	if err := m.stateStore.RegisterCheckpointBranch(ctx, newEpoch, m.repoURL, newBranch, pinnedBase); err != nil {
 		return err
 	}
 	m.markEpochBranchRegistered(newEpoch, newBranch)

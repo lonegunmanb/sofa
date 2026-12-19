@@ -911,8 +911,11 @@ func (r *WorkerRunner) verifyApproveE2Checkpoint(ctx context.Context, req NodeEx
 	}
 	// A node that started from a deterministic migration binds the checkpoint branch with R1 as its
 	// pinned base, so the approved pause checkpoint legitimately records R1 instead of the clean M1
-	// dispatch base.
-	if recBaseSHA != currentBaseSHA && !r.migrationStartMatchesApproveE2Base(ctx, req, recBaseSHA) {
+	// dispatch base. Similarly, a resumed checkpoint whose BaseSHA was pinned to an earlier pause
+	// checkpoint SHA is valid when the checkpoint branch still descends from currentBaseSHA.
+	if recBaseSHA != currentBaseSHA &&
+		!r.migrationStartMatchesApproveE2Base(ctx, req, recBaseSHA) &&
+		!r.approveE2BranchContainsCurrentBase(ctx, req, rec, currentBaseSHA) {
 		return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 checkpoint seq %d base_sha %q does not match current base %q",
 			rec.Seq, rec.BaseSHA, currentBaseSHA)
 	}
@@ -960,6 +963,17 @@ func (r *WorkerRunner) migrationStartMatchesApproveE2Base(ctx context.Context, r
 		return false
 	}
 	return bound == recBaseSHA
+}
+
+// approveE2BranchContainsCurrentBase reports whether rec's remote checkpoint branch still descends
+// from currentBaseSHA (for example, when rec was written after a cooperative pause/resume attempt
+// that pinned the checkpoint branch at the resumed commit SHA rather than the node's original base).
+func (r *WorkerRunner) approveE2BranchContainsCurrentBase(ctx context.Context, req NodeExecutionRequest, rec checkpoint.CheckpointRecord, currentBaseSHA string) bool {
+	if r == nil || r.deps.GitAdapter == nil || !git.IsValidCommitSHA(currentBaseSHA) || strings.TrimSpace(rec.Branch) == "" {
+		return false
+	}
+	_, contains, err := r.deps.GitAdapter.BranchContainsSHA(ctx, req.RepoURL, rec.Branch, currentBaseSHA, req.Auth)
+	return err == nil && contains
 }
 
 // publishApprovedE2 is the approve_e2 fast path: the human approved the frozen e2 tree verbatim, so

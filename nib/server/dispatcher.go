@@ -17,7 +17,10 @@ import (
 	"github.com/lonegunmanb/sofa/nib/worker"
 )
 
-const defaultDispatcherInterval = 200 * time.Millisecond
+const (
+	defaultDispatcherInterval = 200 * time.Millisecond
+	defaultLaunchTimeout      = 60 * time.Second
+)
 
 var (
 	errDispatcherNoTasks    = errors.New("nib server: dispatcher task client is nil")
@@ -28,12 +31,13 @@ var (
 // binds the lease to the task attempt, starts execution, and compensates a
 // rejected bind or failed dispatch by releasing the claim.
 type Dispatcher struct {
-	Tasks    TaskClient
-	Registry RegistryClient
-	Workers  WorkerInvoker
-	Hub      *WSHub
-	Clock    func() time.Time
-	Interval time.Duration
+	Tasks         TaskClient
+	Registry      RegistryClient
+	Workers       WorkerInvoker
+	Hub           *WSHub
+	Clock         func() time.Time
+	Interval      time.Duration
+	LaunchTimeout time.Duration
 
 	mu      sync.Mutex
 	tracked map[string]*trackedTask
@@ -41,13 +45,15 @@ type Dispatcher struct {
 }
 
 type trackedTask struct {
-	taskID       string
-	generation   uint64
-	claimSeq     uint64
-	leaseKey     string
-	issuedAt     time.Time
-	pending      bool
-	nextEligible time.Time
+	taskID           string
+	generation       uint64
+	claimSeq         uint64
+	leaseKey         string
+	issuedAt         time.Time
+	pending          bool
+	nextEligible     time.Time
+	launchingLeaseID string
+	launchingSince   time.Time
 }
 
 func (d *Dispatcher) clock() time.Time {
@@ -62,6 +68,13 @@ func (d *Dispatcher) interval() time.Duration {
 		return d.Interval
 	}
 	return defaultDispatcherInterval
+}
+
+func (d *Dispatcher) launchTimeout() time.Duration {
+	if d != nil && d.LaunchTimeout > 0 {
+		return d.LaunchTimeout
+	}
+	return defaultLaunchTimeout
 }
 
 // TrackTask registers a task id for placement. Repeated calls with the same
@@ -167,8 +180,9 @@ func (d *Dispatcher) stepTask(ctx context.Context, taskID string) error {
 		return fmt.Errorf("nib server: dispatcher GetTask %q: %w", taskID, err)
 	}
 	if !d.isDispatchable(taskID, snap.generation, taskResp) {
-		return nil
+		return d.maybeRecoverStuckLaunch(ctx, taskID, taskResp)
 	}
+	d.clearLaunching(taskID)
 	snap = d.beginClaim(taskID, taskResp.Attempt)
 	claimReq := buildClaimRequest(snap, taskResp)
 	claimResp, err := d.Registry.ClaimSlot(ctx, claimReq)
@@ -296,12 +310,54 @@ func (d *Dispatcher) dispatchGranted(
 	if startErr != nil || startResp == nil || !startResp.Accepted {
 		failure := describeStartFailure(startErr, startResp)
 		suspectErr := d.reportSuspect(ctx, claimResp.ProcessID, failure)
+		rollbackErr := d.rollbackLaunch(ctx, snap.taskID, claimResp.LeaseID, claimReq.LeaseKey, claimResp.ProcessID, claimResp.AppID, "start_task failed: "+failure)
 		releaseErr := d.releaseLease(ctx, claimResp.LeaseID, claimReq.LeaseKey)
 		d.rotateClaim(snap.taskID, d.interval())
-		return errors.Join(describeStartError(startErr, failure), suspectErr, releaseErr)
+		return errors.Join(describeStartError(startErr, failure), suspectErr, rollbackErr, releaseErr)
 	}
 	d.rotateClaim(snap.taskID, 0)
 	d.publishDispatched(snap, taskResp, claimResp, claimReq.LeaseKey, bindResp.Attempt)
+	return nil
+}
+
+func (d *Dispatcher) maybeRecoverStuckLaunch(ctx context.Context, taskID string, resp *task.GetTaskResp) error {
+	if resp == nil || !resp.Found || resp.Status != model.TaskStatusLaunching {
+		d.clearLaunching(taskID)
+		return nil
+	}
+	leaseID := strings.TrimSpace(resp.LeaseID)
+	leaseKey := strings.TrimSpace(resp.LeaseKey)
+	if leaseID == "" && leaseKey == "" {
+		return nil
+	}
+	if !d.launchTimedOut(taskID, leaseID) {
+		return nil
+	}
+	reason := fmt.Sprintf("launch timeout exceeded (%s) without StartExecution", d.launchTimeout())
+	rollbackErr := d.rollbackLaunch(ctx, taskID, leaseID, leaseKey, resp.ProcessID, resp.AppID, reason)
+	releaseErr := d.releaseLease(ctx, leaseID, leaseKey)
+	d.clearLaunching(taskID)
+	d.rotateClaim(taskID, d.interval())
+	return errors.Join(rollbackErr, releaseErr)
+}
+
+func (d *Dispatcher) rollbackLaunch(
+	ctx context.Context,
+	taskID, leaseID, leaseKey, processID, appID, reason string,
+) error {
+	if d.Tasks == nil {
+		return nil
+	}
+	_, err := d.Tasks.WorkerDead(ctx, taskID, &task.WorkerDeadReq{
+		LeaseID:   leaseID,
+		LeaseKey:  leaseKey,
+		ProcessID: processID,
+		AppID:     appID,
+		Reason:    reason,
+	})
+	if err != nil {
+		return fmt.Errorf("nib server: dispatcher WorkerDead: %w", err)
+	}
 	return nil
 }
 
@@ -468,6 +524,31 @@ func (d *Dispatcher) dropTask(taskID string, generation uint64) {
 	d.mu.Lock()
 	if tracked, ok := d.tracked[taskID]; ok && tracked.generation == generation {
 		delete(d.tracked, taskID)
+	}
+	d.mu.Unlock()
+}
+
+func (d *Dispatcher) launchTimedOut(taskID, leaseID string) bool {
+	now := d.clock()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	tracked, ok := d.tracked[taskID]
+	if !ok {
+		return false
+	}
+	if tracked.launchingLeaseID != leaseID || tracked.launchingSince.IsZero() {
+		tracked.launchingLeaseID = leaseID
+		tracked.launchingSince = now
+		return false
+	}
+	return now.Sub(tracked.launchingSince) >= d.launchTimeout()
+}
+
+func (d *Dispatcher) clearLaunching(taskID string) {
+	d.mu.Lock()
+	if tracked, ok := d.tracked[taskID]; ok {
+		tracked.launchingLeaseID = ""
+		tracked.launchingSince = time.Time{}
 	}
 	d.mu.Unlock()
 }

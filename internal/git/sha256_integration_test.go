@@ -125,4 +125,30 @@ func TestCLIAdapter_SHA256RepositoryEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, out2.Conflicted)
 	require.Len(t, out2.RebasedSHA, 64)
+
+	// 6. DeleteRemoteBranches succeeds on a SHA-256 remote regardless of process CWD
+	// (both from a SHA-1 repository CWD and from a non-Git directory CWD — issue #124).
+	sha1CWD := filepath.Join(root, "sha1-cwd")
+	runSHA256Git(t, root, "init", sha1CWD)
+	nonGitCWD := filepath.Join(root, "non-git-cwd")
+	require.NoError(t, os.MkdirAll(nonGitCWD, 0o755))
+
+	t.Chdir(sha1CWD)
+	deleted1, err := adapter.DeleteRemoteBranches(ctx, bareDir, []string{candBranch}, AuthConfig{})
+	require.NoError(t, err)
+	require.Equal(t, []string{candBranch}, deleted1)
+
+	t.Chdir(nonGitCWD)
+	deleted2, err := adapter.DeleteRemoteBranches(ctx, bareDir, []string{anchorBranch}, AuthConfig{})
+	require.NoError(t, err)
+	require.Equal(t, []string{anchorBranch}, deleted2)
+
+	// Confirm both deleted branches are actually gone on the SHA-256 remote while main remains.
+	_, err = adapter.ResolveBranchSHA(ctx, bareDir, candBranch, AuthConfig{})
+	require.Error(t, err)
+	_, err = adapter.ResolveBranchSHA(ctx, bareDir, anchorBranch, AuthConfig{})
+	require.Error(t, err)
+	mainAfter, err := adapter.ResolveBranchSHA(ctx, bareDir, "main", AuthConfig{})
+	require.NoError(t, err)
+	require.Equal(t, baseSHA, mainAfter)
 }

@@ -186,6 +186,18 @@ func (c DaprTaskClient) BindLease(ctx context.Context, req *task.BindLeaseReq) (
 	return &resp, nil
 }
 
+// WorkerDead implements TaskClient.
+func (c DaprTaskClient) WorkerDead(ctx context.Context, taskID string, req *task.WorkerDeadReq) (*task.WorkerDeadResp, error) {
+	if strings.TrimSpace(taskID) == "" || req == nil {
+		return nil, errors.New("nib server: WorkerDead task_id and request are required")
+	}
+	var resp task.WorkerDeadResp
+	if err := c.invoke(ctx, taskID, "WorkerDead", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 var _ TaskClient = DaprTaskClient{}
 
 // DaprRegistryClient adapts a Dapr client to the ProcessRegistryActor boundary.

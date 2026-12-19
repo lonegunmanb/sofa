@@ -221,6 +221,10 @@ func (c *dispatchTaskClient) BindLease(_ context.Context, req *task.BindLeaseReq
 	return &task.BindLeaseResp{Accepted: true, Attempt: c.attempt}, nil
 }
 
+func (c *dispatchTaskClient) WorkerDead(context.Context, string, *task.WorkerDeadReq) (*task.WorkerDeadResp, error) {
+	return &task.WorkerDeadResp{Accepted: true, Requeued: true}, nil
+}
+
 func (c *dispatchTaskClient) StartExecution(context.Context, *task.StartExecutionReq) (*task.StartExecutionResp, error) {
 	return &task.StartExecutionResp{Accepted: true, Status: model.TaskStatusRunning}, nil
 }

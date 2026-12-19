@@ -9233,8 +9233,18 @@ func (a *RunActor) DeleteRun(ctx context.Context, req *DeleteRunReq) (*DeleteRun
 // launchDeleteCleanup runs the destructive cleanup detached from the caller or reminder turn.
 func (a *RunActor) launchDeleteCleanup(ctx context.Context, runID string) {
 	go func() {
-		if _, err := a.finishDelete(context.WithoutCancel(ctx)); err != nil {
+		resp, err := a.finishDelete(context.WithoutCancel(ctx))
+		if err != nil {
 			slog.Warn("run: async delete failed", "run_id", runID, "error", err)
+			return
+		}
+		if resp != nil && !resp.Deleted && strings.TrimSpace(resp.ErrorMessage) != "" {
+			slog.Warn("run: async delete incomplete",
+				"run_id", runID,
+				"status", resp.Status,
+				"error_code", resp.ErrorCode,
+				"error", resp.ErrorMessage,
+			)
 		}
 	}()
 }

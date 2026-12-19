@@ -13,6 +13,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
+	taskdomain "github.com/lonegunmanb/sofa/nib/actor/task/domain"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/server"
 	"github.com/lonegunmanb/sofa/nib/worker"
@@ -161,6 +162,10 @@ func TestDispatcherStartTaskFailureReportsSuspectAndReleases(t *testing.T) {
 	require.Len(t, registryClient.suspects, 1)
 	assert.Equal(t, "proc-1", registryClient.suspects[0].ProcessID)
 	assert.Contains(t, registryClient.suspects[0].Reason, "capacity exhausted")
+	require.Len(t, tasks.deads, 1)
+	assert.Equal(t, "lease-1", tasks.deads[0].LeaseID)
+	assert.Equal(t, "t1|g1|a0|c1", tasks.deads[0].LeaseKey)
+	assert.Contains(t, tasks.deads[0].Reason, "capacity exhausted")
 	require.Len(t, registryClient.releases, 1)
 }
 
@@ -341,4 +346,153 @@ func TestDispatcherValidationErrors(t *testing.T) {
 	err = dispatcher.Step(context.Background())
 	require.Error(t, err)
 	assert.True(t, strings.Contains(err.Error(), "registry client"))
+}
+
+// TestDispatcherStartTaskFailureUnbindsLaunchingTaskAndRequeues verifies issue #123:
+// when StartTask fails after BindLease succeeds, Dispatcher notifies TaskActor via WorkerDead
+// so the real TaskActor domain transitions LAUNCHING -> PAUSING -> QUEUED (Attempt++) and
+// re-dispatches on the next step instead of remaining stranded in LAUNCHING.
+func TestDispatcherStartTaskFailureUnbindsLaunchingTaskAndRequeues(t *testing.T) {
+	now := time.Date(2026, 6, 7, 0, 0, 0, 0, time.UTC)
+	st := taskdomain.NewState()
+	owner := model.OwnerRef{Namespace: "sofa", Kind: "run", ID: "run-1", SubID: "worker.s002"}
+	taskID := model.TaskID(owner, 1)
+	submitVerdict, submitResp := taskdomain.Submit(&st, &task.SubmitTaskReq{
+		Spec: model.TaskSpec{
+			TaskID:     taskID,
+			Generation: 1,
+			Executor:   "demo.exec",
+			Owner:      owner,
+		},
+		IssuedAt:       now,
+		SubmitDeadline: now.Add(time.Minute),
+	}, now)
+	require.Equal(t, taskdomain.SubmitAccepted, submitVerdict, "submit reason: %+v", submitResp)
+
+	tasks := &fakeTaskClient{}
+	tasks.getFn = func(_ context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
+		return taskdomain.Project(st, *req), nil
+	}
+	tasks.bindFn = func(_ context.Context, req *task.BindLeaseReq) (*task.BindLeaseResp, error) {
+		_, resp := taskdomain.BindLease(&st, req, now)
+		return resp, nil
+	}
+	tasks.deadFn = func(_ context.Context, _ string, req *task.WorkerDeadReq) (*task.WorkerDeadResp, error) {
+		_, resp := taskdomain.WorkerDead(&st, req, now)
+		return resp, nil
+	}
+
+	registryClient := &fakeRegistryClient{}
+	claimCount := 0
+	registryClient.claimFn = func(_ context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
+		claimCount++
+		return &registry.ClaimSlotResp{
+			Granted:   true,
+			LeaseID:   "lease-" + string(rune('0'+claimCount)),
+			ProcessID: "proc-1",
+			AppID:     "worker-1",
+		}, nil
+	}
+	registryClient.releaseFn = func(_ context.Context, req *registry.ReleaseSlotReq) (*registry.ReleaseSlotResp, error) {
+		// Simulate ProcessRegistryActor ClosedClaims confirmation back to TaskActor.
+		if len(st.PendingReleases) > 0 {
+			_, _ = taskdomain.ConfirmRelease(&st, &task.ConfirmReleaseReq{
+				TaskID:      taskID,
+				Generation:  1,
+				LeaseID:     req.LeaseID,
+				LeaseKey:    req.LeaseKey,
+				Closed:      true,
+				ConfirmedAt: now,
+			}, now)
+		}
+		return &registry.ReleaseSlotResp{Released: true}, nil
+	}
+
+	workers := &fakeWorkerInvoker{}
+	startAttempt := 0
+	workers.startFn = func(context.Context, string, *worker.StartTaskReq) (*worker.StartTaskResp, error) {
+		startAttempt++
+		if startAttempt == 1 {
+			return &worker.StartTaskResp{Accepted: false, Reason: "worker at max concurrency"}, nil
+		}
+		return &worker.StartTaskResp{Accepted: true, ProcessID: "proc-1"}, nil
+	}
+
+	dispatcher := &server.Dispatcher{
+		Tasks:    tasks,
+		Registry: registryClient,
+		Workers:  workers,
+		Clock:    func() time.Time { return now },
+		Interval: 5 * time.Millisecond,
+	}
+	dispatcher.TrackTask(taskID, 1)
+
+	// Step 1: BindLease succeeds (LAUNCHING), StartTask fails -> WorkerDead + ReleaseSlot -> QUEUED (Attempt 2).
+	err := dispatcher.Step(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "max concurrency")
+	require.Equal(t, model.TaskStatusQueued, st.Task.Status, "TaskActor must not remain stuck in LAUNCHING")
+	assert.Equal(t, uint64(2), st.Task.Attempt)
+	assert.Empty(t, st.Task.LeaseID)
+
+	// Step 2: After retry interval, Dispatcher claims a new lease and StartTask succeeds on Attempt 2.
+	now = now.Add(10 * time.Millisecond)
+	require.NoError(t, dispatcher.Step(context.Background()))
+	require.Equal(t, model.TaskStatusLaunching, st.Task.Status)
+	assert.Equal(t, uint64(2), st.Task.Attempt)
+	assert.Equal(t, "lease-2", st.Task.LeaseID)
+	require.Len(t, workers.starts, 2)
+	assert.Equal(t, uint64(2), workers.starts[1].req.Attempt)
+}
+
+// TestDispatcherRecoversStuckLaunchingTaskAfterLaunchTimeout proves that even if a task is
+// already stranded in LAUNCHING (e.g. dispatcher crash between BindLease and StartTask),
+// Dispatcher rolls back the lease once LaunchTimeout elapses without StartExecution.
+func TestDispatcherRecoversStuckLaunchingTaskAfterLaunchTimeout(t *testing.T) {
+	now := time.Date(2026, 6, 8, 0, 0, 0, 0, time.UTC)
+	tasks := &fakeTaskClient{}
+	tasks.getFn = func(_ context.Context, req *task.GetTaskReq) (*task.GetTaskResp, error) {
+		return &task.GetTaskResp{
+			Found:      true,
+			Generation: req.Generation,
+			Attempt:    1,
+			Status:     model.TaskStatusLaunching,
+			LeaseID:    "lease-stuck",
+			LeaseKey:   "t1|g1|a0|c1",
+			ProcessID:  "proc-1",
+			AppID:      "worker-1",
+			Spec:       model.TaskSpec{TaskID: "t1", Generation: req.Generation, Executor: "demo.exec"},
+		}, nil
+	}
+	registryClient := &fakeRegistryClient{}
+	dispatcher := &server.Dispatcher{
+		Tasks:         tasks,
+		Registry:      registryClient,
+		Workers:       &fakeWorkerInvoker{},
+		Clock:         func() time.Time { return now },
+		Interval:      5 * time.Millisecond,
+		LaunchTimeout: 30 * time.Second,
+	}
+	dispatcher.TrackTask("t1", 1)
+
+	// First observation starts the launch timer; no rollback yet.
+	require.NoError(t, dispatcher.Step(context.Background()))
+	assert.Empty(t, tasks.deads)
+	assert.Empty(t, registryClient.releases)
+
+	// Before LaunchTimeout elapses, still no rollback.
+	now = now.Add(29 * time.Second)
+	require.NoError(t, dispatcher.Step(context.Background()))
+	assert.Empty(t, tasks.deads)
+	assert.Empty(t, registryClient.releases)
+
+	// Once LaunchTimeout elapses, Dispatcher rolls back via WorkerDead + ReleaseSlot.
+	now = now.Add(2 * time.Second)
+	require.NoError(t, dispatcher.Step(context.Background()))
+	require.Len(t, tasks.deads, 1)
+	assert.Equal(t, "lease-stuck", tasks.deads[0].LeaseID)
+	assert.Equal(t, "t1|g1|a0|c1", tasks.deads[0].LeaseKey)
+	assert.Contains(t, tasks.deads[0].Reason, "launch timeout exceeded")
+	require.Len(t, registryClient.releases, 1)
+	assert.Equal(t, "lease-stuck", registryClient.releases[0].LeaseID)
 }

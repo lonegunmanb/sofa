@@ -101,6 +101,7 @@ type fakeTaskClient struct {
 	decisionFn func(context.Context, *task.SubmitDecisionReq) (*task.SubmitDecisionResp, error)
 	waitFn     func(context.Context, *task.WaitHumanReq) (*task.WaitHumanResp, error)
 	bindFn     func(context.Context, *task.BindLeaseReq) (*task.BindLeaseResp, error)
+	deadFn     func(context.Context, string, *task.WorkerDeadReq) (*task.WorkerDeadResp, error)
 
 	submits   []task.SubmitTaskReq
 	gets      []task.GetTaskReq
@@ -111,6 +112,7 @@ type fakeTaskClient struct {
 	decisions []task.SubmitDecisionReq
 	waits     []task.WaitHumanReq
 	binds     []task.BindLeaseReq
+	deads     []task.WorkerDeadReq
 }
 
 func (f *fakeTaskClient) SubmitTask(ctx context.Context, req *task.SubmitTaskReq) (*task.SubmitTaskResp, error) {
@@ -215,6 +217,17 @@ func (f *fakeTaskClient) BindLease(ctx context.Context, req *task.BindLeaseReq) 
 		return fn(ctx, req)
 	}
 	return &task.BindLeaseResp{Accepted: true, Attempt: req.Attempt}, nil
+}
+
+func (f *fakeTaskClient) WorkerDead(ctx context.Context, taskID string, req *task.WorkerDeadReq) (*task.WorkerDeadResp, error) {
+	f.mu.Lock()
+	f.deads = append(f.deads, *req)
+	fn := f.deadFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, taskID, req)
+	}
+	return &task.WorkerDeadResp{Accepted: true, Requeued: true}, nil
 }
 
 type fakeRegistryClient struct {

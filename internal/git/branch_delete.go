@@ -3,6 +3,7 @@ package git
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 )
@@ -40,11 +41,11 @@ func (a *CLIAdapter) DeleteRemoteBranches(
 	}
 	defer cleanup()
 
-	existing, err := a.lsRemoteHeadRefs(ctx, cleanURL, env, secrets)
+	existing, objectFormat, err := a.lsRemoteHeadRefs(ctx, cleanURL, env, secrets)
 	if err != nil {
 		return nil, err
 	}
-	return a.deleteRemoteBranchChunks(ctx, cleanURL, targets, existing, env, secrets)
+	return a.deleteRemoteBranchChunks(ctx, cleanURL, targets, existing, objectFormat, env, secrets)
 }
 
 func normalizeBranchDeleteTargets(branches []string) ([]string, error) {
@@ -92,25 +93,54 @@ func (a *CLIAdapter) withRemoteBranchDeleteTimeout(ctx context.Context) (context
 
 func (a *CLIAdapter) lsRemoteHeadRefs(
 	ctx context.Context, repoURL string, env, secrets []string,
-) (map[string]struct{}, error) {
+) (map[string]struct{}, string, error) {
 	callCtx, cancel := a.withRemoteBranchDeleteTimeout(ctx)
 	defer cancel()
 	stdout, _, _, err := a.runRemoteGit(callCtx, "", env, secrets, "ls-remote", "--heads", repoURL)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return parseRemoteHeadRefs(stdout), nil
+	refs, objectFormat := parseRemoteHeadRefs(stdout)
+	return refs, objectFormat, nil
 }
 
-func parseRemoteHeadRefs(stdout string) map[string]struct{} {
+func parseRemoteHeadRefs(stdout string) (map[string]struct{}, string) {
 	refs := make(map[string]struct{})
+	objectFormat := ""
 	for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) >= 2 && strings.HasPrefix(fields[1], "refs/heads/") {
 			refs[fields[1]] = struct{}{}
+			if objectFormat == "" {
+				objectFormat = objectFormatForSHA(fields[0])
+			}
 		}
 	}
-	return refs
+	return refs, objectFormat
+}
+
+func (a *CLIAdapter) initBranchDeleteRepo(
+	ctx context.Context, objectFormat string, env, secrets []string,
+) (string, func(), error) {
+	if a != nil && a.runGitHook != nil {
+		return "", func() {}, nil
+	}
+	tmpDir, err := os.MkdirTemp("", "sofa-branch-delete-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("create branch delete workdir: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(tmpDir) }
+	initArgs := []string{"init", "--bare"}
+	if objectFormat == "sha256" {
+		initArgs = append(initArgs, "--object-format=sha256")
+	}
+	initCtx, cancel := a.withRemoteBranchDeleteTimeout(ctx)
+	defer cancel()
+	if _, _, _, err := a.runGit(initCtx, tmpDir, env, secrets, initArgs...); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("init branch delete repo: %w", err)
+	}
+	return tmpDir, cleanup, nil
 }
 
 func (a *CLIAdapter) deleteRemoteBranchChunks(
@@ -118,6 +148,7 @@ func (a *CLIAdapter) deleteRemoteBranchChunks(
 	repoURL string,
 	branches []string,
 	existing map[string]struct{},
+	objectFormat string,
 	env, secrets []string,
 ) ([]string, error) {
 	confirmed := make(map[string]struct{}, len(branches))
@@ -129,10 +160,18 @@ func (a *CLIAdapter) deleteRemoteBranchChunks(
 		}
 		confirmed[branch] = struct{}{}
 	}
+	if len(toDelete) == 0 {
+		return orderedConfirmedBranches(branches, confirmed), nil
+	}
+	pushWorkDir, cleanupRepo, err := a.initBranchDeleteRepo(ctx, objectFormat, env, secrets)
+	if err != nil {
+		return orderedConfirmedBranches(branches, confirmed), err
+	}
+	defer cleanupRepo()
 	for start := 0; start < len(toDelete); start += RemoteBranchDeleteChunkSize {
 		end := min(start+RemoteBranchDeleteChunkSize, len(toDelete))
 		chunk := toDelete[start:end]
-		chunkConfirmed, err := a.deleteRemoteBranchChunk(ctx, repoURL, chunk, env, secrets)
+		chunkConfirmed, err := a.deleteRemoteBranchChunk(ctx, pushWorkDir, repoURL, chunk, env, secrets)
 		for _, branch := range chunkConfirmed {
 			confirmed[branch] = struct{}{}
 		}
@@ -144,11 +183,11 @@ func (a *CLIAdapter) deleteRemoteBranchChunks(
 }
 
 func (a *CLIAdapter) deleteRemoteBranchChunk(
-	ctx context.Context, repoURL string, chunk, env, secrets []string,
+	ctx context.Context, pushWorkDir, repoURL string, chunk, env, secrets []string,
 ) ([]string, error) {
 	callCtx, cancel := a.withRemoteBranchDeleteTimeout(ctx)
 	defer cancel()
-	stdout, stderr, pushErr := a.pushBranchDeleteChunk(callCtx, repoURL, chunk, env, secrets)
+	stdout, stderr, pushErr := a.pushBranchDeleteChunk(callCtx, pushWorkDir, repoURL, chunk, env, secrets)
 	if pushErr == nil {
 		return chunk, nil
 	}
@@ -164,14 +203,14 @@ func (a *CLIAdapter) deleteRemoteBranchChunk(
 }
 
 func (a *CLIAdapter) pushBranchDeleteChunk(
-	ctx context.Context, repoURL string, chunk, env, secrets []string,
+	ctx context.Context, pushWorkDir, repoURL string, chunk, env, secrets []string,
 ) (string, string, error) {
 	args := make([]string, 0, 3+len(chunk))
 	args = append(args, "push", "--porcelain", repoURL)
 	for _, branch := range chunk {
 		args = append(args, ":"+fullBranchRef(branch))
 	}
-	stdout, stderr, _, err := a.runRemoteGit(ctx, "", env, secrets, args...)
+	stdout, stderr, _, err := a.runRemoteGit(ctx, pushWorkDir, env, secrets, args...)
 	if err != nil {
 		return stdout, stderr, fmt.Errorf("delete remote branches in %s: %w", repoURL, err)
 	}
@@ -192,7 +231,7 @@ func (a *CLIAdapter) confirmRemoteBranchesAbsent(
 	if err != nil {
 		return nil, err
 	}
-	exists := parseRemoteHeadRefs(stdout)
+	exists, _ := parseRemoteHeadRefs(stdout)
 	confirmed := make(map[string]struct{}, len(chunk))
 	for _, branch := range chunk {
 		if _, ok := exists[fullBranchRef(branch)]; !ok {

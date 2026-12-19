@@ -69,6 +69,10 @@ func (f *waitFakeTaskClient) BindLease(context.Context, *task.BindLeaseReq) (*ta
 	return nil, errors.New("unexpected BindLease call")
 }
 
+func (f *waitFakeTaskClient) WorkerDead(context.Context, string, *task.WorkerDeadReq) (*task.WorkerDeadResp, error) {
+	return nil, errors.New("unexpected WorkerDead call")
+}
+
 func newWaitTestServer(t *testing.T, tasks server.TaskClient) *server.Server {
 	t.Helper()
 	srv, err := server.New(server.Config{

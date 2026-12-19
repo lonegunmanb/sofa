@@ -346,3 +346,135 @@ func TestWorkerRunnerApproveE2RejectsSeqMismatch(t *testing.T) {
 	assert.Empty(t, seeded.git.pushedCommits)
 	assert.Zero(t, seeded.store.artifactPutCount())
 }
+
+// TestWorkerRunnerApproveE2SucceedsAfterPauseResumeCheckpoint verifies issue #122:
+//  1. A resumed nib attempt that imports a pause checkpoint preserves the original BaseSHA on
+//     subsequent checkpoints rather than clearing or overwriting it with the resumed HEAD SHA.
+//  2. Even when an existing checkpoint record recorded an intermediate resumed SHA as BaseSHA,
+//     approve_e2 succeeds when its remote checkpoint branch descends from req.BaseSHA, while
+//     a checkpoint from an unrelated base is still rejected.
+func TestWorkerRunnerApproveE2SucceedsAfterPauseResumeCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	shaPause := strings.Repeat("d", 40)
+	shaArb := strings.Repeat("e", 40)
+	shaFinal := strings.Repeat("f", 40)
+	shaUnrelatedBase := strings.Repeat("9", 40)
+
+	t.Run("imported pause checkpoint preserves original BaseSHA for approve_e2", func(t *testing.T) {
+		local, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+		require.NoError(t, err)
+		store := &countingBlobStore{Store: local}
+		fakeGit := &hostFakeGitAdapter{fakeGitAdapter: newFakeGitAdapter(shaBase)}
+
+		// Attempt 1 pauses at seq 1 (BaseSHA = shaBase, FinalSHA = shaPause).
+		cp1, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1})
+		require.NoError(t, err)
+		mgr1, err := checkpoint.NewManager(checkpoint.ManagerConfig{
+			RunID:       resumeRunID,
+			NodeAddr:    resumeNodeAddr,
+			RepoURL:     resumeRepoURL,
+			StateStore:  cp1,
+			GitAdapter:  fakeGit,
+			BlobStore:   store,
+			ArtifactSvc: artifact.NewService(store, artifact.ServiceOptions{}),
+		})
+		require.NoError(t, err)
+		fakeGit.nextCommitSHAs = []string{shaPause}
+		pauseRec, err := mgr1.SaveCheckpoint(ctx, 1, t.TempDir(), t.TempDir(), nil, session.DiaryInput{
+			Completed: []string{"cooperative pause checkpoint"},
+		})
+		require.NoError(t, err)
+		require.Equal(t, shaBase, pauseRec.BaseSHA)
+
+		// Attempt 2 starts on a fresh control plane, imports pauseRec, and saves seq 2 at arbitration.
+		cp2, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1})
+		require.NoError(t, err)
+		require.NoError(t, cp2.ImportCheckpoint(ctx, pauseRec))
+		mgr2, err := checkpoint.NewManager(checkpoint.ManagerConfig{
+			RunID:       resumeRunID,
+			NodeAddr:    resumeNodeAddr,
+			RepoURL:     resumeRepoURL,
+			StateStore:  cp2,
+			GitAdapter:  fakeGit,
+			BlobStore:   store,
+			ArtifactSvc: artifact.NewService(store, artifact.ServiceOptions{}),
+		})
+		require.NoError(t, err)
+		fakeGit.headSHA = shaPause
+		fakeGit.nextCommitSHAs = []string{shaArb}
+		arbRec, err := mgr2.SaveCheckpoint(ctx, 1, t.TempDir(), t.TempDir(), nil, session.DiaryInput{
+			Completed: []string{"duo_review pause after resume"},
+		})
+		require.NoError(t, err)
+		require.Equal(t, shaBase, arbRec.BaseSHA, "resumed checkpoint must preserve original BaseSHA")
+		require.Equal(t, shaPause, arbRec.InitialSHA, "resumed checkpoint InitialSHA tracks resumed HEAD")
+		require.NoError(t, cp2.AdvanceEpoch(2))
+
+		fakeGit.nextCommitSHAs = []string{shaFinal}
+		outcome, runErr := runApproveE2Directive(t, cp2, fakeGit, store, approveE2Worker(), &runner.ArbitrationResumeDirective{
+			Action:        runner.ArbitrationDirectiveApproveE2,
+			TriggerRound:  2,
+			CheckpointSeq: arbRec.Seq,
+			FinalSHA:      arbRec.FinalSHA,
+			HasArtifacts:  false,
+			ResultJSON:    json.RawMessage(`{"approved":true}`),
+		}, shaBase)
+		require.NoError(t, runErr)
+		require.Equal(t, runner.StatusSucceeded, outcome.Status)
+		require.NotEmpty(t, fakeGit.pushedCommits)
+	})
+
+	t.Run("legacy paused-base checkpoint accepted when branch descends from current base, rejected otherwise", func(t *testing.T) {
+		local, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+		require.NoError(t, err)
+		store := &countingBlobStore{Store: local}
+		fakeGit := &hostFakeGitAdapter{fakeGitAdapter: newFakeGitAdapter(shaPause)}
+		cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1})
+		require.NoError(t, err)
+		mgr, err := checkpoint.NewManager(checkpoint.ManagerConfig{
+			RunID:       resumeRunID,
+			NodeAddr:    resumeNodeAddr,
+			RepoURL:     resumeRepoURL,
+			StateStore:  cp,
+			GitAdapter:  fakeGit,
+			BlobStore:   store,
+			ArtifactSvc: artifact.NewService(store, artifact.ServiceOptions{}),
+		})
+		require.NoError(t, err)
+		fakeGit.nextCommitSHAs = []string{shaArb}
+		arbRec, err := mgr.SaveCheckpoint(ctx, 1, t.TempDir(), t.TempDir(), nil, session.DiaryInput{
+			Completed: []string{"legacy resumed checkpoint with paused BaseSHA"},
+		})
+		require.NoError(t, err)
+		require.Equal(t, shaPause, arbRec.BaseSHA)
+		require.NoError(t, cp.AdvanceEpoch(2))
+
+		// Unrelated base NOT in checkpoint branch must still be rejected.
+		outcome, runErr := runApproveE2Directive(t, cp, fakeGit, store, approveE2Worker(), &runner.ArbitrationResumeDirective{
+			Action:        runner.ArbitrationDirectiveApproveE2,
+			TriggerRound:  2,
+			CheckpointSeq: arbRec.Seq,
+			FinalSHA:      arbRec.FinalSHA,
+			HasArtifacts:  false,
+			ResultJSON:    json.RawMessage(`{"approved":true}`),
+		}, shaUnrelatedBase)
+		require.Error(t, runErr)
+		assert.Contains(t, runErr.Error(), "does not match current base")
+		require.Equal(t, runner.StatusFailed, outcome.Status)
+
+		// Original base present as ancestor on the checkpoint branch must succeed.
+		fakeGit.branchContains[arbRec.Branch][shaBase] = true
+		fakeGit.nextCommitSHAs = []string{shaFinal}
+		outcome, runErr = runApproveE2Directive(t, cp, fakeGit, store, approveE2Worker(), &runner.ArbitrationResumeDirective{
+			Action:        runner.ArbitrationDirectiveApproveE2,
+			TriggerRound:  2,
+			CheckpointSeq: arbRec.Seq,
+			FinalSHA:      arbRec.FinalSHA,
+			HasArtifacts:  false,
+			ResultJSON:    json.RawMessage(`{"approved":true}`),
+		}, shaBase)
+		require.NoError(t, runErr)
+		require.Equal(t, runner.StatusSucceeded, outcome.Status)
+		require.NotEmpty(t, fakeGit.pushedCommits)
+	})
+}
