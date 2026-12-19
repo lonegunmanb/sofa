@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/lonegunmanb/sofa/internal/legacybridge"
 	"io"
 	"math"
 	"mime/multipart"

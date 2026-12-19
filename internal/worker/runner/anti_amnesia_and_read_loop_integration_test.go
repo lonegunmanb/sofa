@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/lonegunmanb/sofa/internal/legacybridge"
 	"io"
 	"os"
 	"os/exec"
