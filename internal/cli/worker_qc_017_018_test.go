@@ -333,7 +333,7 @@ func qcCaptureArchiveFactoryOptions(t *testing.T, mode string, boundary *qcPresi
 	}
 	client := nibclient.New(boundary.server.URL, boundary.token)
 	return captureFactoryOptions(t, func() error {
-		_, err := newEmbeddedNibWorker(devServerConfig{AllowHostSandbox: true},
+		_, _, err := newEmbeddedNibWorkerWithRoutes(devServerConfig{AllowHostSandbox: true},
 			&devEnvironment{maxConc: 2, tempDir: t.TempDir()},
 			func() daprclient.Client { return &recordingDaprClient{} },
 			newWorkerStartupSignal(), client)
@@ -439,7 +439,7 @@ func TestSlice215cProductionArchiveUnavailableStoreRetainsNothing(t *testing.T) 
 				})
 			default:
 				opts = captureFactoryOptions(t, func() error {
-					_, err := newEmbeddedNibWorker(devServerConfig{AllowHostSandbox: true},
+					_, _, err := newEmbeddedNibWorkerWithRoutes(devServerConfig{AllowHostSandbox: true},
 						&devEnvironment{maxConc: 2, tempDir: t.TempDir()},
 						func() daprclient.Client { return &recordingDaprClient{} },
 						newWorkerStartupSignal())
@@ -450,7 +450,9 @@ func TestSlice215cProductionArchiveUnavailableStoreRetainsNothing(t *testing.T) 
 			require.NotNil(t, opts.TaskBlobStore)
 			resolved, err := opts.TaskBlobStore(context.Background(), "r", "worker.a", 1)
 			require.NoError(t, err)
-			require.Nil(t, resolved)
+			require.NotNil(t, resolved)
+			_, putErr := resolved.Put(context.Background(), runner.NodeLogBlobKey("r", "worker.a", 1), strings.NewReader("unavailable"), "")
+			require.Error(t, putErr)
 
 			wd, tasks := qcBuildArchiveWorker(t, opts, &qcArchiveExecutor{})
 			qcDispatchArchiveTask(t, wd, tasks, `{"run_id":"r","node_addr":"worker.a","epoch":1}`)

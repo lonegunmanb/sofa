@@ -168,7 +168,7 @@ func startStandaloneWorker(
 		appID = "sofa-worker-" + processID
 	}
 
-	wd, err := workerDaemonNew(workerRuntimeOptions{
+	runtimeOpts := workerRuntimeOptions{
 		ProcessID:              processID,
 		AppID:                  appID,
 		DevMode:                false,
@@ -186,7 +186,7 @@ func startStandaloneWorker(
 		Warnf:                  daemonWarnf(command, "sofa worker"),
 		ToolCacheDir:           startup.toolCacheDir,
 		BlobStore:              blobStore,
-		TaskBlobStore:          newEnvTaskBlobStoreResolver(os.LookupEnv),
+		TaskBlobStore:          newEnvTaskBlobStoreResolverWithProvider(os.LookupEnv, cpClientProvider),
 		SandboxEngine:          eng,
 		TempDir:                startup.tempDir,
 		PluginDir:              strings.TrimSpace(cfg.pluginDir),
@@ -199,7 +199,8 @@ func startStandaloneWorker(
 			authorizer:     embeddedSecretAuthorizer(),
 		},
 		HostHelpers: defaultWorkerHostHelpers(),
-	})
+	}
+	wd, err := workerDaemonNew(runtimeOpts)
 	if err != nil {
 		return fmt.Errorf("create TaskWorker: %w", err)
 	}
@@ -277,8 +278,12 @@ func serveStandaloneWorker(
 	wd *nibworker.TaskWorker,
 	listen, appToken string,
 	maxConcurrency int,
+	oneShot ...*workerOneShotRoutes,
 ) error {
 	mux := wd.MuxWithAppToken(appToken)
+	for _, routes := range oneShot {
+		routes.register(mux)
+	}
 	svc := daprhttp.NewServiceWithMux(listen, mux)
 
 	svcErrCh := make(chan error, 1)
@@ -584,6 +589,27 @@ type workerRuntimeOptions struct {
 	HostHelpers            map[string]nibworker.HostHelperRegistration
 	SidecarOpener          nibworker.SidecarOpener
 	SidecarEventSink       nibworker.SidecarEventSink
+	ActionGitHubAPIBase    string
+	ActionHTTPClient       *http.Client
+}
+
+// WorkerRuntimeOptions is the exported alias of the canonical runtime option set used to assemble
+// a production TaskWorker without legacy daemons.
+type WorkerRuntimeOptions = workerRuntimeOptions
+
+// NewTaskWorkerFromRuntimeOptions builds the production canonical TaskWorker and registers the
+// execute_action and poll_trap callback routes on its router.
+func NewTaskWorkerFromRuntimeOptions(opts WorkerRuntimeOptions) (*nibworker.TaskWorker, error) {
+	return newTaskWorkerFromRuntimeOptions(opts)
+}
+
+// RegisterCanonicalWorkerRoutes installs the production execute_action and poll_trap callback
+// routes on an already-built TaskWorker.
+func RegisterCanonicalWorkerRoutes(worker *nibworker.TaskWorker, opts WorkerRuntimeOptions) {
+	if worker == nil {
+		return
+	}
+	worker.RegisterRoutes(newWorkerOneShotRoutes(opts, worker).register)
 }
 
 func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.TaskWorker, error) {
@@ -611,7 +637,7 @@ func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.Task
 	if taskBlobStore == nil {
 		taskBlobStore = newEnvTaskBlobStoreResolver(os.LookupEnv)
 	}
-	return nibworker.NewTaskWorker(nibworker.Options{
+	worker, err := nibworker.NewTaskWorker(nibworker.Options{
 		ProcessID:        processID,
 		AppID:            appID,
 		Executors:        executors,
@@ -633,12 +659,20 @@ func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.Task
 		Tasks:                opts.Tasks,
 		BlobStore:            opts.BlobStore,
 		TaskBlobStore:        taskBlobStore,
+		SofaTaskAdapter:      true,
 		SecretResolver:       opts.SecretResolver,
 		HostHelpers:          opts.HostHelpers,
 		DeviceProbe:          opts.DeviceProbe,
 		DeviceHealthInterval: opts.DeviceHealthInterval,
 		Warnf:                opts.Warnf,
 	})
+	if err != nil {
+		return nil, err
+	}
+	resolvedOpts := opts
+	resolvedOpts.TaskBlobStore = taskBlobStore
+	RegisterCanonicalWorkerRoutes(worker, resolvedOpts)
+	return worker, nil
 }
 
 func buildSofaRuntimeExecutors(
@@ -714,7 +748,7 @@ func unwrapSofaWorkerExecutor(exec nibexecutor.TaskExecutor) (*runner.SofaWorker
 
 // workerDaemonNew makes TaskWorker construction injectable so startup tests can capture the
 // resolved capacity/labels without a live Dapr sidecar.
-var workerDaemonNew = newTaskWorkerFromRuntimeOptions
+var workerDaemonNew = NewTaskWorkerFromRuntimeOptions
 
 // hostCapacityFlags are the startup knobs that shape the reported node capacity.
 type hostCapacityFlags struct {

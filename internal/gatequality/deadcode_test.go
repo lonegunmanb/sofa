@@ -31,11 +31,11 @@ func TestDiffDeadcode_UnlistedReachabilityFails(t *testing.T) {
 
 func TestDiffDeadcode_AllowlistedPasses(t *testing.T) {
 	findings := []DeadcodeFinding{
-		{File: "internal/legacy/old.go", Line: 8, Column: 2, Symbol: "LegacyThing"},
+		{File: "internal/oldpkg/old.go", Line: 8, Column: 2, Symbol: "LegacyThing"},
 		{File: "pkg/sdk/client.go", Line: 40, Column: 6, Symbol: "Client.Call"},
 	}
 	entries := []AllowlistEntry{
-		{Key: "internal/legacy/old.go LegacyThing", Line: 1},
+		{Key: "internal/oldpkg/old.go LegacyThing", Line: 1},
 		{Key: "pkg/sdk/client.go Client.Call", Line: 2},
 	}
 
@@ -121,7 +121,7 @@ func TestParseDeadcodeAllowlist(t *testing.T) {
 	text := strings.Join([]string{
 		"# Generated legacy allowlist",
 		"",
-		"internal/legacy/old.go LegacyThing # legacy compatibility shim",
+		"internal/oldpkg/old.go LegacyThing # legacy compatibility shim",
 		"pkg/sdk/client.go\tClient.Call # public SDK entrypoint",
 		"  # indented comment",
 	}, "\n")
@@ -133,7 +133,7 @@ func TestParseDeadcodeAllowlist(t *testing.T) {
 	if len(entries) != 2 {
 		t.Fatalf("expected 2 entries, got %+v", entries)
 	}
-	if entries[0].Key != "internal/legacy/old.go LegacyThing" || entries[0].Reason != "legacy compatibility shim" {
+	if entries[0].Key != "internal/oldpkg/old.go LegacyThing" || entries[0].Reason != "legacy compatibility shim" {
 		t.Fatalf("unexpected first entry: %+v", entries[0])
 	}
 	if entries[0].Line != 3 {
@@ -148,10 +148,10 @@ func TestParseDeadcodeAllowlist_RejectsMalformedAndDuplicateEntries(t *testing.T
 	if _, err := ParseDeadcodeAllowlist("only-one-token # reason\n"); err == nil {
 		t.Fatal("expected malformed allowlist entry to fail")
 	}
-	if _, err := ParseDeadcodeAllowlist("internal/legacy/old.go LegacyThing\n"); err == nil {
+	if _, err := ParseDeadcodeAllowlist("internal/oldpkg/old.go LegacyThing\n"); err == nil {
 		t.Fatal("expected missing inline reason to fail")
 	}
-	duplicate := "internal/legacy/old.go LegacyThing # reason\ninternal/legacy/old.go LegacyThing # reason\n"
+	duplicate := "internal/oldpkg/old.go LegacyThing # reason\ninternal/oldpkg/old.go LegacyThing # reason\n"
 	if _, err := ParseDeadcodeAllowlist(duplicate); err == nil {
 		t.Fatal("expected duplicate allowlist entry to fail")
 	}

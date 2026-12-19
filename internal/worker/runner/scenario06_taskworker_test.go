@@ -173,9 +173,10 @@ func matrixExecuteScenario06ThroughTaskWorker(
 		Executors:      registryExec,
 		Capacity:       nibworker.Capacity{MaxConcurrency: 1, Arch: runtime.GOOS + "/" + runtime.GOARCH},
 		Registry:       &matrixLogRegistry{},
-		Tasks:          tasks,
-		BlobStore:      store,
-		SecretResolver: resolver,
+		Tasks:           tasks,
+		BlobStore:       store,
+		SofaTaskAdapter: true,
+		SecretResolver:  resolver,
 	})
 	require.NoError(t, err)
 	t.Cleanup(worker.Stop)

@@ -1,8 +1,7 @@
 // Package daemon contains the worker-daemon-side policies that keep node log
-// archival from turning a completed execution into a failed one. The historical
-// four-verb WorkerDaemon was retired with the historical control-plane stack; these
-// helpers depend only on nib packages so the new worker can adopt them without
-// importing retired packages.
+// archival from turning a completed execution into a failed one. These helpers
+// depend only on nib packages so the worker can adopt them without importing a
+// legacy stack.
 package daemon
 
 import (

@@ -648,7 +648,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 	}
 
 	var sidecarMgr atomic.Pointer[daprhost.Manager]
-	srv, err := newDevServer(cfg, opts, env, cpClientProvider, adapter, gitAdapter, relayBus, &sidecarMgr, wiring, plane.client, plane.worker)
+	srv, err := newDevServer(cfg, opts, env, cpClientProvider, adapter, gitAdapter, relayBus, &sidecarMgr, wiring, plane.client, plane.worker, plane.oneShot)
 	if err != nil {
 		_ = plane.stop(context.Background())
 		return err
@@ -754,6 +754,7 @@ type nibWorkPlane struct {
 	server       *nibserver.Server
 	dispatcher   *nibserver.Dispatcher
 	worker       *nibworker.TaskWorker
+	oneShot      *workerOneShotRoutes
 	client       *nibclient.Client
 	registration *workerStartupSignal
 	workerDone   chan error
@@ -784,13 +785,13 @@ func newEmbeddedNibWorkPlane(
 	}
 	client := nibclient.New("http://"+nibSrv.PublicAddr(), cfg.APIToken)
 	registration := newWorkerStartupSignal()
-	worker, err := newEmbeddedNibWorker(cfg, env, cpClientProvider, registration, client)
+	worker, oneShot, err := newEmbeddedNibWorkerWithRoutes(cfg, env, cpClientProvider, registration, client)
 	if err != nil {
 		_ = nibSrv.Stop(context.Background())
 		return nil, err
 	}
 	return &nibWorkPlane{
-		server: nibSrv, dispatcher: dispatcher, worker: worker, client: client, registration: registration,
+		server: nibSrv, dispatcher: dispatcher, worker: worker, oneShot: oneShot, client: client, registration: registration,
 	}, nil
 }
 
@@ -832,22 +833,22 @@ func newEmbeddedNibServer(
 	return nibSrv, dispatcher, nil
 }
 
-func newEmbeddedNibWorker(
+func newEmbeddedNibWorkerWithRoutes(
 	cfg devServerConfig,
 	env *devEnvironment,
 	cpClientProvider func() daprclient.Client,
 	registration *workerStartupSignal,
 	nibClients ...*nibclient.Client,
-) (*nibworker.TaskWorker, error) {
+) (*nibworker.TaskWorker, *workerOneShotRoutes, error) {
 	executors, err := newEmbeddedSofaExecutors(cfg, env)
 	if err != nil {
-		return nil, fmt.Errorf("build co-located nib executors: %w", err)
+		return nil, nil, fmt.Errorf("build co-located nib executors: %w", err)
 	}
-	taskBlobStore := newEnvTaskBlobStoreResolver(os.LookupEnv)
+	taskBlobStore := newEnvTaskBlobStoreResolverWithProvider(os.LookupEnv, cpClientProvider)
 	if len(nibClients) > 0 && nibClients[0] != nil {
-		taskBlobStore = newTaskBlobStoreResolver(nibClients[0])
+		taskBlobStore = newTaskBlobStoreResolverWithProvider(nibClients[0], cpClientProvider)
 	}
-	worker, err := workerDaemonNew(workerRuntimeOptions{
+	runtimeOpts := workerRuntimeOptions{
 		AppID:                  "sofa-dev",
 		DevMode:                true,
 		AllowHostSandbox:       cfg.AllowHostSandbox,
@@ -879,11 +880,12 @@ func newEmbeddedNibWorker(
 			authorizer:     embeddedSecretAuthorizer(),
 		},
 		HostHelpers: defaultWorkerHostHelpers(),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("create co-located nib worker: %w", err)
 	}
-	return worker, nil
+	worker, err := workerDaemonNew(runtimeOpts)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create co-located nib worker: %w", err)
+	}
+	return worker, newWorkerOneShotRoutes(runtimeOpts, worker), nil
 }
 
 func newEmbeddedSofaExecutors(cfg devServerConfig, env *devEnvironment) (*nibexecutor.BuiltinExecutor, error) {
@@ -1224,7 +1226,7 @@ func (p *nibWorkPlane) stop(ctx context.Context) error {
 	return nil
 }
 
-func mountNibWorkerHandlers(srv *server.Server, w *nibworker.TaskWorker) error {
+func mountNibWorkerHandlers(srv *server.Server, w *nibworker.TaskWorker, oneShot ...*workerOneShotRoutes) error {
 	if srv == nil || w == nil {
 		return nil
 	}
@@ -1233,8 +1235,14 @@ func mountNibWorkerHandlers(srv *server.Server, w *nibworker.TaskWorker) error {
 		return errors.New("internal server handler is not a chi mux")
 	}
 	handler := w.Mux()
-	for _, route := range []string{"/ping", "/start_task", "/abort_task", "/pause_task"} {
+	for _, route := range []string{
+		"/ping", "/start_task", "/abort_task", "/pause_task",
+		"/sidecar_ask", "/sidecar_get", "/sidecar_reset",
+	} {
 		mux.Handle(route, handler)
+	}
+	for _, routes := range oneShot {
+		routes.register(mux)
 	}
 	return nil
 }
@@ -1251,6 +1259,7 @@ func newDevServer(
 	wiring controlPlaneWiring,
 	nibClient *nibclient.Client,
 	nibWorker *nibworker.TaskWorker,
+	oneShot ...*workerOneShotRoutes,
 ) (*server.Server, error) {
 	var nibControlClient server.NibClient
 	if nibClient != nil {
@@ -1298,7 +1307,7 @@ func newDevServer(
 	if err != nil {
 		return nil, fmt.Errorf("create server: %w", err)
 	}
-	if err := mountNibWorkerHandlers(srv, nibWorker); err != nil {
+	if err := mountNibWorkerHandlers(srv, nibWorker, oneShot...); err != nil {
 		return nil, err
 	}
 	return srv, nil

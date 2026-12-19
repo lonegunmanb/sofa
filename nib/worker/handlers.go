@@ -29,6 +29,28 @@ func (w *TaskWorker) Mux() *chi.Mux {
 	return w.MuxWithAppToken("")
 }
 
+type workerRouteHook func(*chi.Mux)
+
+// RegisterRoutes adds a host-supplied route registrar to every router built by Mux/MuxWithAppToken.
+func (w *TaskWorker) RegisterRoutes(hook func(*chi.Mux)) {
+	if w == nil || hook == nil {
+		return
+	}
+	w.mu.Lock()
+	w.routeHooks = append(w.routeHooks, hook)
+	w.mu.Unlock()
+}
+
+// HasRouteHooks reports whether host route registrars were added to this worker.
+func (w *TaskWorker) HasRouteHooks() bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.routeHooks) > 0
+}
+
 // MuxWithAppToken returns the worker router that requires the Dapr
 // app-api-token header when appToken is non-empty.
 func (w *TaskWorker) MuxWithAppToken(appToken string) *chi.Mux {
@@ -43,6 +65,14 @@ func (w *TaskWorker) MuxWithAppToken(appToken string) *chi.Mux {
 	mux.Post("/sidecar_ask", w.handleSidecarAsk)
 	mux.Post("/sidecar_get", w.handleSidecarGet)
 	mux.Post("/sidecar_reset", w.handleSidecarReset)
+	w.mu.Lock()
+	hooks := append([]workerRouteHook(nil), w.routeHooks...)
+	w.mu.Unlock()
+	for _, hook := range hooks {
+		if hook != nil {
+			hook(mux)
+		}
+	}
 	return mux
 }
 
@@ -395,101 +425,6 @@ func secretErrorStatus(code secrets.ErrorCode) int {
 	default:
 		return http.StatusInternalServerError
 	}
-}
-
-func (w *TaskWorker) sidecarManager() *SidecarManager {
-	if w == nil {
-		return nil
-	}
-	return w.sidecar
-}
-
-func (w *TaskWorker) handleSidecarAsk(wr http.ResponseWriter, r *http.Request) {
-	var req SidecarAskRequest
-	if !decodeJSON(wr, r, &req) {
-		return
-	}
-	if err := validateSidecarIdentity(req.RunID, req.NodeAddr); err != nil {
-		writeJSON(wr, http.StatusOK, sidecarAskEnvelope(err))
-		return
-	}
-	manager := w.sidecarManager()
-	if manager == nil {
-		writeJSON(wr, http.StatusOK, sidecarAskEnvelope(NewSidecarError(SidecarErrorNodeNotRunning, ErrSidecarNodeNotRunning)))
-		return
-	}
-	resp, err := manager.Ask(r.Context(), req)
-	if err != nil {
-		writeJSON(wr, http.StatusOK, sidecarAskEnvelope(err))
-		return
-	}
-	writeJSON(wr, http.StatusOK, resp)
-}
-
-func (w *TaskWorker) handleSidecarGet(wr http.ResponseWriter, r *http.Request) {
-	var req SidecarGetRequest
-	if !decodeJSON(wr, r, &req) {
-		return
-	}
-	if err := validateSidecarIdentity(req.RunID, req.NodeAddr); err != nil {
-		writeJSON(wr, http.StatusOK, sidecarGetEnvelope(err))
-		return
-	}
-	manager := w.sidecarManager()
-	if manager == nil {
-		writeJSON(wr, http.StatusOK, SidecarGetResponse{Roles: []SidecarSessionStatus{}})
-		return
-	}
-	resp, err := manager.Get(r.Context(), req)
-	if err != nil {
-		writeJSON(wr, http.StatusOK, sidecarGetEnvelope(err))
-		return
-	}
-	writeJSON(wr, http.StatusOK, resp)
-}
-
-func (w *TaskWorker) handleSidecarReset(wr http.ResponseWriter, r *http.Request) {
-	var req SidecarResetRequest
-	if !decodeJSON(wr, r, &req) {
-		return
-	}
-	if err := validateSidecarIdentity(req.RunID, req.NodeAddr); err != nil {
-		writeJSON(wr, http.StatusOK, sidecarResetEnvelope(err))
-		return
-	}
-	manager := w.sidecarManager()
-	if manager == nil {
-		writeJSON(wr, http.StatusOK, SidecarResetResponse{})
-		return
-	}
-	resp, err := manager.Reset(r.Context(), req)
-	if err != nil {
-		writeJSON(wr, http.StatusOK, sidecarResetEnvelope(err))
-		return
-	}
-	writeJSON(wr, http.StatusOK, resp)
-}
-
-func validateSidecarIdentity(runID, nodeAddr string) error {
-	if strings.TrimSpace(runID) == "" || strings.TrimSpace(nodeAddr) == "" {
-		return NewSidecarError(SidecarErrorInvalidArgument, ErrSidecarInvalidArgument, "run_id and node_addr are required")
-	}
-	return nil
-}
-
-func sidecarAskEnvelope(err error) SidecarAskResponse {
-	code, message := sidecarErrorCode(err)
-	return SidecarAskResponse{ErrorCode: code, Error: message}
-}
-
-func sidecarGetEnvelope(err error) SidecarGetResponse {
-	code, message := sidecarErrorCode(err)
-	return SidecarGetResponse{Roles: []SidecarSessionStatus{}, ErrorCode: code, Error: message}
-}
-
-func sidecarResetEnvelope(err error) SidecarResetResponse {
-	code, message := sidecarErrorCode(err)
-	return SidecarResetResponse{ErrorCode: code, Error: message}
 }
 
 func decodeJSON(wr http.ResponseWriter, r *http.Request, dst any) bool {

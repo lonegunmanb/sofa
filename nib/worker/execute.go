@@ -487,14 +487,16 @@ func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		resolved, err := w.opts.TaskBlobStore(ctx, runID, nodeAddr, epoch)
+		resolveCtx := contextWithTaskAssignmentScope(ctx, act.assign.Generation, act.assign.Attempt, act.assign.LeaseID)
+		resolved, err := w.opts.TaskBlobStore(resolveCtx, runID, nodeAddr, epoch)
 		if err != nil {
 			w.warnf("resolve task blob store: %v", err)
 		} else {
 			store = resolved
 		}
 	}
-	if runID != "" && nodeAddr != "" {
+	sofaAdapter := w.opts.SofaTaskAdapter
+	if sofaAdapter && runID != "" && nodeAddr != "" {
 		archive = newNodeLogArchiveSink(store, w.opts.Clock, w.processID, runID, nodeAddr, epoch)
 	}
 	rt := &taskRuntime{
@@ -511,11 +513,16 @@ func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
 		blobStore:  store,
 	}
 	rt.cp = &taskCheckpointStore{
-		worker:  w,
-		act:     act,
-		assign:  act.assign,
-		lastSeq: act.assign.CheckpointSeq,
-		secrets: act.secrets,
+		worker:       w,
+		act:          act,
+		assign:       act.assign,
+		store:        store,
+		runID:        runID,
+		nodeAddr:     nodeAddr,
+		epoch:        epoch,
+		canonicalKey: sofaAdapter && runID != "" && nodeAddr != "",
+		lastSeq:      act.assign.CheckpointSeq,
+		secrets:      act.secrets,
 	}
 	return rt
 }
@@ -654,12 +661,17 @@ type blobArtifactStore struct {
 }
 
 type taskCheckpointStore struct {
-	worker  *TaskWorker
-	act     *activeTask
-	assign  executor.AssignedTask
-	mu      sync.Mutex
-	lastSeq uint64
-	secrets *secrets.ResolvedSecrets
+	worker       *TaskWorker
+	act          *activeTask
+	assign       executor.AssignedTask
+	store        blob.Store
+	runID        string
+	nodeAddr     string
+	epoch        uint64
+	canonicalKey bool
+	mu           sync.Mutex
+	lastSeq      uint64
+	secrets      *secrets.ResolvedSecrets
 }
 
 func (s *taskCheckpointStore) Save(ctx context.Context, cp executor.Checkpoint) (uint64, error) {
@@ -726,15 +738,23 @@ func (s *taskCheckpointStore) persistBlob(ctx context.Context, cp executor.Check
 	if len(cp.Data) == 0 {
 		return key, cp.OutcomeDigest, nil
 	}
-	if s.worker.opts.BlobStore == nil {
+	store := s.store
+	if store == nil && s.worker != nil {
+		store = s.worker.opts.BlobStore
+	}
+	if store == nil {
 		return "", "", ErrNoBlobStore
 	}
 	if key == "" {
-		key = fmt.Sprintf("%s/g%d-a%d/checkpoints/%d.json", s.assign.TaskID, s.assign.Generation, s.assign.Attempt, seq)
+		if s.canonicalKey {
+			key = checkpointBlobKey(s.runID, s.nodeAddr, s.epoch, seq)
+		} else {
+			key = fmt.Sprintf("%s/g%d-a%d/checkpoints/%d.json", s.assign.TaskID, s.assign.Generation, s.assign.Attempt, seq)
+		}
 	}
 	sum := sha256.Sum256(cp.Data)
 	digest := hex.EncodeToString(sum[:])
-	meta, err := s.worker.opts.BlobStore.Put(ctx, key, bytes.NewReader(cp.Data), digest)
+	meta, err := store.Put(ctx, key, bytes.NewReader(cp.Data), digest)
 	if err != nil {
 		return "", "", err
 	}
