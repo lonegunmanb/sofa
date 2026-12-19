@@ -1,7 +1,6 @@
 package domain
 
 import (
-	"fmt"
 	"time"
 
 	tasktypes "github.com/lonegunmanb/sofa/nib/actor/task"
@@ -100,9 +99,4 @@ func WriteTombstone(st *State, taskID string, generation uint64, action, reason 
 		TaskID: taskID, Generation: generation, Action: action, Reason: reason,
 		IssuedAt: now.UTC(), ExpiresAt: now.Add(tasktypes.TombstoneTTL).UTC(),
 	}
-}
-
-// ErrTaskIdentity formats a stable identity mismatch reason.
-func ErrTaskIdentity(taskID string, generation uint64) string {
-	return fmt.Sprintf("task identity mismatch for %s generation %d", taskID, generation)
 }
