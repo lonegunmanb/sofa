@@ -315,6 +315,12 @@ func (c *Client) call(ctx context.Context, method string, params, out any, gate 
 	if params != nil {
 		frame["params"] = params
 	}
+	if err := ctx.Err(); err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return err
+	}
 	if err := c.writeJSONGated(frame, gate); err != nil {
 		c.mu.Lock()
 		delete(c.pending, id)

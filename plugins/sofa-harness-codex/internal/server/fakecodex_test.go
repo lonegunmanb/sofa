@@ -71,6 +71,30 @@ const fakeForkEnv = "SOFA_FAKE_FORK_ERROR"
 // fakeTerminalStatusEnv selects a terminal commandExecution status.
 const fakeTerminalStatusEnv = "SOFA_FAKE_TERMINAL_STATUS"
 
+// fakeStartHoldPromptEnv makes turn/start accept but withhold the reply for any
+// prompt containing this substring, mirroring an ambiguous pre-ack cancel.
+const fakeStartHoldPromptEnv = "SOFA_FAKE_START_HOLD_PROMPT"
+
+// fakeHoldInitFileEnv, when the named file exists, makes initialize withhold
+// its reply so tests can race CloseSession against a replacement startup.
+const fakeHoldInitFileEnv = "SOFA_FAKE_HOLD_INIT_FILE"
+
+// fakeReleaseInitFileEnv optionally gates the withheld initialize reply.
+const fakeReleaseInitFileEnv = "SOFA_FAKE_RELEASE_INIT_FILE"
+
+// fakeStrictInterruptEnv makes turn/interrupt enforce Codex's required turnId.
+const fakeStrictInterruptEnv = "SOFA_FAKE_STRICT_INTERRUPT"
+
+// fakeFirstTurnIDEnv pins the first turn's returned Codex turn id.
+const fakeFirstTurnIDEnv = "SOFA_FAKE_FIRST_TURN_ID"
+
+// fakeBarrierGateEnv gates the second turn of the barrier-race script.
+const fakeBarrierGateEnv = "SOFA_FAKE_BARRIER_GATE"
+
+// fakeLateInterruptNotesEnv enables stale post-completion notifications from
+// an interrupted turn so tests can prove successor turns filter them.
+const fakeLateInterruptNotesEnv = "SOFA_FAKE_LATE_INTERRUPT_NOTES"
+
 // issue82OrphanMessage is the exact provider error payload from GitHub Issue #82.
 const issue82OrphanMessage = `{"error":{"message":"No tool output found for tool call call_00_sMYpX45p2RgeiLpuxv4t1049.","type":"invalid_request_error","code":"invalid_request_error"}}`
 
@@ -142,7 +166,26 @@ func runFakeAppServer() {
 					if path := os.Getenv(fakeInitParamsEnv); path != "" {
 						_ = os.WriteFile(path, frame.Params, 0o600)
 					}
-					writeFrame(map[string]any{"id": frame.ID, "result": map[string]any{"userAgent": "fake-codex/0"}})
+					id := append(json.RawMessage(nil), frame.ID...)
+					result := map[string]any{"id": id, "result": map[string]any{"userAgent": "fake-codex/0"}}
+					holdPath := strings.TrimSpace(os.Getenv(fakeHoldInitFileEnv))
+					if holdPath != "" {
+						if _, statErr := os.Stat(holdPath); statErr == nil {
+							state.logEvent("initialize-held")
+							releasePath := strings.TrimSpace(os.Getenv(fakeReleaseInitFileEnv))
+							go func() {
+								if releasePath != "" {
+									waitForFakeGate(releasePath)
+								} else {
+									time.Sleep(10 * time.Second)
+								}
+								state.logEvent("initialize-released")
+								writeFrame(result)
+							}()
+							continue
+						}
+					}
+					writeFrame(result)
 				case "thread/start":
 					recordThreadParams(frame.Method, frame.Params)
 					threadID := state.allocateThreadID()
@@ -203,6 +246,21 @@ func runFakeAppServer() {
 					for _, item := range params.Input {
 						prompt += item.Text
 					}
+					holdPrompt := strings.TrimSpace(os.Getenv(fakeStartHoldPromptEnv))
+					if holdPrompt != "" {
+						if activeID := state.activeTurnID(params.ThreadID); activeID != "" {
+							state.logEvent("turn/start-rejected:" + params.ThreadID + ":" + activeID)
+							writeFrame(map[string]any{"id": frame.ID, "error": map[string]any{
+								"code": -32602, "message": "previous turn is still running"}})
+							continue
+						}
+						if strings.Contains(prompt, holdPrompt) {
+							turn := state.beginTurn(params.ThreadID)
+							turn.prompt = prompt
+							state.logEvent("turn/start-held:" + turn.threadID + ":" + turn.turnID)
+							continue
+						}
+					}
 					turn := state.beginTurn(params.ThreadID)
 					turn.prompt = prompt
 					turn.wedged = state.turnMode == "interrupt-wedge" && strings.Contains(prompt, "wedge")
@@ -214,15 +272,31 @@ func runFakeAppServer() {
 				case "turn/interrupt":
 					var params struct {
 						ThreadID string `json:"threadId"`
+						TurnID   string `json:"turnId"`
 					}
 					_ = json.Unmarshal(frame.Params, &params)
+					strict := strings.TrimSpace(os.Getenv(fakeStrictInterruptEnv)) != ""
+					turnID := strings.TrimSpace(params.TurnID)
+					if strict {
+						activeID := state.activeTurnID(params.ThreadID)
+						if turnID == "" || activeID == "" || activeID != turnID {
+							state.logEvent("turn/interrupt-invalid:" + params.ThreadID + ":" + turnID)
+							writeFrame(map[string]any{"id": frame.ID, "error": map[string]any{
+								"code": -32602, "message": "invalid turnId"}})
+							continue
+						}
+					}
 					if state.interruptThread(params.ThreadID) {
 						state.logEvent("turn/interrupt-failed:" + params.ThreadID)
 						writeFrame(map[string]any{"id": frame.ID, "error": map[string]any{
 							"code": -32603, "message": "turn interrupt failed"}})
 						continue
 					}
-					state.logEvent("turn/interrupt:" + params.ThreadID)
+					if strict {
+						state.logEvent("turn/interrupt:" + params.ThreadID + ":" + turnID)
+					} else {
+						state.logEvent("turn/interrupt:" + params.ThreadID)
+					}
 					writeFrame(map[string]any{"id": frame.ID, "result": map[string]any{}})
 				case "turn/steer":
 					var params struct {
@@ -250,6 +324,7 @@ type fakeAppState struct {
 	turnMode    string
 	uniqueIDs   bool
 	isInitial   bool
+	firstTurnID string
 
 	mu            sync.Mutex
 	nextThread    int
@@ -282,7 +357,8 @@ func newFakeAppState() *fakeAppState {
 	state := &fakeAppState{
 		issue82Mode:   issue82,
 		turnMode:      turnMode,
-		uniqueIDs:     issue82 != "" || turnMode == "interrupted-tool" || turnMode == "stale-completion" || turnMode == "interrupt-wedge",
+		uniqueIDs:     issue82 != "" || turnMode == "interrupted-tool" || turnMode == "interrupted-second" || turnMode == "stale-completion" || turnMode == "interrupt-wedge" || turnMode == "barrier-race",
+		firstTurnID:   strings.TrimSpace(os.Getenv(fakeFirstTurnIDEnv)),
 		turnsByThread: map[string]int{},
 		active:        map[string]*fakeTurn{},
 	}
@@ -324,6 +400,9 @@ func (s *fakeAppState) beginTurn(threadID string) *fakeTurn {
 	if s.uniqueIDs {
 		turnID = fmt.Sprintf("turn-issue82-%d-%d", os.Getpid(), s.nextTurn)
 	}
+	if s.nextTurn == 1 && s.firstTurnID != "" {
+		turnID = s.firstTurnID
+	}
 	turn := &fakeTurn{
 		threadID:  threadID,
 		turnID:    turnID,
@@ -340,6 +419,15 @@ func (s *fakeAppState) finishTurn(turn *fakeTurn) {
 	if s.active[turn.threadID] == turn {
 		delete(s.active, turn.threadID)
 	}
+}
+
+func (s *fakeAppState) activeTurnID(threadID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if turn := s.active[threadID]; turn != nil {
+		return turn.turnID
+	}
+	return ""
 }
 
 // interruptThread signals the active turn and reports whether it is wedged and
@@ -398,6 +486,20 @@ func scriptTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
 			return
 		}
 		scriptNormalTurn(notify, state, turn)
+		return
+	case "interrupted-second":
+		if turn.number == 2 {
+			scriptInterruptedToolTurn(notify, state, turn)
+			return
+		}
+		scriptNormalTurn(notify, state, turn)
+		return
+	case "barrier-race":
+		if turn.number == 1 {
+			scriptInterruptedToolTurn(notify, state, turn)
+			return
+		}
+		scriptBarrierTurn(notify, state, turn)
 		return
 	case "stale-completion":
 		scriptStaleCompletionTurn(notify, state, turn)
@@ -470,6 +572,27 @@ func scriptInterruptedToolTurn(notify func(string, any), state *fakeAppState, tu
 		"threadId": turn.threadID,
 		"turn":     map[string]any{"id": turn.turnID, "status": "interrupted"},
 	})
+	if strings.TrimSpace(os.Getenv(fakeLateInterruptNotesEnv)) != "" {
+		go func() {
+			for i := 1; i <= 5; i++ {
+				time.Sleep(10 * time.Millisecond)
+				notify("item/agentMessage/delta", map[string]any{
+					"threadId": turn.threadID, "turnId": turn.turnID,
+					"itemId": "stale-msg", "delta": "stale-A",
+				})
+				state.logEvent(fmt.Sprintf("turn/stale-note:%d", i))
+			}
+		}()
+	}
+}
+
+// scriptBarrierTurn holds the successor turn open until the test releases the
+// gate so stale notifications from the interrupted turn are dispatched while a
+// fresh turn is active.
+func scriptBarrierTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
+	state.logEvent("turn/barrier-started:" + turn.turnID)
+	waitForFakeGate(strings.TrimSpace(os.Getenv(fakeBarrierGateEnv)))
+	scriptNormalTurn(notify, state, turn)
 }
 
 func scriptOrphanTurn(notify func(string, any), state *fakeAppState, turn *fakeTurn) {
