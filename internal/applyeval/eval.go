@@ -1492,6 +1492,11 @@ func validateWorkerQC(cfg *workerspec.Config, scope string) error {
 	if !hasCriteria && len(cfg.QC.Gatekeepers) == 0 {
 		return fmt.Errorf("%s qc must declare at least one gatekeeper or non-empty criteria", scope)
 	}
+	if cfg.QC.ReviseTriage != nil {
+		if _, err := workerspec.EffectiveReviseTriageSettings(*cfg); err != nil {
+			return fmt.Errorf("%s: %w", scope, err)
+		}
+	}
 	return nil
 }
 
@@ -1734,6 +1739,10 @@ func decodeQCFromPlanVal(val cty.Value, plannedQC *workerspec.QCConfig, scope st
 	if err != nil {
 		return nil, err
 	}
+	reviseTriage, err := decodeQCReviseTriageFromPlanVal(val, scope)
+	if err != nil {
+		return nil, err
+	}
 	return &workerspec.QCConfig{
 		Criteria:                  criteria,
 		Harness:                   defaultNullObject(attrOrNil(val, "harness")),
@@ -1755,6 +1764,7 @@ func decodeQCFromPlanVal(val cty.Value, plannedQC *workerspec.QCConfig, scope st
 		Arbitrator:                arbitratorVal,
 		ArbitratorAddr:            arbitratorAddr,
 		ArbitratorConfig:          arbitratorCfg,
+		ReviseTriage:              reviseTriage,
 		Gatekeepers:               gatekeepers,
 		ToolIDs:                   readStringSliceAttr(val, "tool_ids"),
 		ToolCallQuota:             readOptionalIntMap(attrOrNil(val, "tool_call_quota")),
@@ -1765,6 +1775,36 @@ func decodeQCFromPlanVal(val cty.Value, plannedQC *workerspec.QCConfig, scope st
 		DisabledSkills:            readStringSliceAttr(val, "disabled_skills"),
 		Retry:                     decodeRetryOverrideFromPlanConfig(attrOrNil(val, "retry")),
 	}, nil
+}
+
+func decodeQCReviseTriageFromPlanVal(val cty.Value, scope string) (*workerspec.QCReviseTriageSpec, error) {
+	raw := attrOrNil(val, "revise_triage")
+	if raw == cty.NilVal {
+		return nil, nil
+	}
+	unmarked, _ := raw.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() {
+		return nil, nil
+	}
+	if !unmarked.IsWhollyKnown() || !unmarked.Type().IsObjectType() {
+		return nil, fmt.Errorf("%s qc revise_triage must be a known object", scope)
+	}
+	spec := workerspec.DefaultQCReviseTriageSpec()
+	spec.Enabled = readBoolAttr(raw, "enabled", true)
+	spec.ModelProvider = defaultNullObject(attrOrNil(raw, "model_provider"))
+	spec.ModelProviderSet = readBoolAttr(raw, "model_provider_set", hasAttr(raw, "model_provider"))
+	spec.Model = readStringAttr(raw, "model")
+	spec.ReasoningEffort = readStringAttr(raw, "reasoning_effort")
+	if timeout := strings.TrimSpace(readStringAttr(raw, "timeout")); timeout != "" {
+		spec.Timeout = timeout
+	}
+	if n, ok := readOptionalIntAttr(raw, "max_output_tokens"); ok {
+		spec.MaxOutputTokens = n
+	}
+	if err := workerspec.ValidateQCReviseTriageSpec(spec); err != nil {
+		return nil, fmt.Errorf("%s qc revise_triage: %w", scope, err)
+	}
+	return spec, nil
 }
 
 func applyPlanContextAndReadQuota(cfg *workerspec.Config, val cty.Value, scope string) error {

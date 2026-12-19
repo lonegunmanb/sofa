@@ -460,6 +460,9 @@ func effectiveNibProviderAddresses(worker workerspec.Config) []string {
 	workAddr := workerspec.BlockAddress(worker.ModelProvider)
 	add(workAddr)
 	add(workerspec.EffectiveQCSettings(worker).ModelProvider)
+	if worker.QC != nil && worker.QC.ReviseTriage != nil && worker.QC.ReviseTriage.Enabled && worker.QC.ReviseTriage.ModelProviderSet {
+		add(workerspec.BlockAddress(worker.QC.ReviseTriage.ModelProvider))
+	}
 	if worker.QC != nil && worker.QC.ArbitratorConfig != nil && worker.QC.ArbitratorConfig.DuoReview != nil {
 		duo := worker.QC.ArbitratorConfig.DuoReview
 		for _, expert := range []struct {
