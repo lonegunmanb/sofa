@@ -9,7 +9,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/model"
 )
@@ -51,7 +50,7 @@ func TestNibTerminalAdoptionSurfacesScrubbedFailureMessage(t *testing.T) {
 				Nodes: map[string]*nodeStateRecord{
 					"worker.w1": {
 						Address: "worker.w1", CanonicalAddress: "worker.w1", Kind: "worker",
-						Status: node.StatusRunning, CurrentEpoch: 1, TaskID: taskID,
+						Status: StatusRunning, CurrentEpoch: 1, TaskID: taskID,
 						Generation: 1, IssuedAt: issuedAt,
 					},
 				},
@@ -82,7 +81,7 @@ func TestNibTerminalAdoptionSurfacesScrubbedFailureMessage(t *testing.T) {
 			require.True(t, ok)
 			rec := cur.Nodes["worker.w1"]
 			require.NotNil(t, rec)
-			assert.Equal(t, node.StatusFailed, rec.Status)
+			assert.Equal(t, StatusFailed, rec.Status)
 			assert.Equal(t, tc.want, rec.ErrorMessage)
 			assert.Equal(t, RunStatusFailed, cur.Status)
 			assert.Equal(t, fmt.Sprintf("node worker.w1 failed: %s", tc.want), cur.ErrorMessage)

@@ -15,7 +15,6 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/nib/session"
 )
 
@@ -37,14 +36,14 @@ func TestMCPResources_RequestURIEchoAndEscapedNodeAddress(t *testing.T) {
 		Address:          exoticNode,
 		CanonicalAddress: exoticNode,
 		Kind:             "worker",
-		Status:           node.StatusRunning,
+		Status:           run.StatusRunning,
 		CurrentEpoch:     1,
 	})
-	f.backend.nodeState[exoticNode] = &node.GetNodeStateResp{
+	f.backend.nodeState[exoticNode] = &run.GetNodeStateResp{
 		RunID:        mcpTestRunID,
 		NodeAddr:     exoticNode,
 		CurrentEpoch: 1,
-		Status:       node.StatusRunning,
+		Status:       run.StatusRunning,
 		Conversation: []session.ConversationEntry{{
 			ID:          "msg-exotic",
 			TimelineSeq: 5,

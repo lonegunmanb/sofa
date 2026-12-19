@@ -18,7 +18,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/cli"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/nib/blob"
@@ -45,7 +44,7 @@ type stdioFakeBackend struct {
 	server.Backend
 
 	mu            sync.Mutex
-	interjections []node.EnqueueInterjectionReq
+	interjections []run.EnqueueInterjectionReq
 	startCalls    []run.StartRunReq
 	started       map[string]bool
 }
@@ -69,7 +68,7 @@ func (b *stdioFakeBackend) GetRunState(_ context.Context, runID string) (*run.Ge
 		Nodes: []run.NodeRunSummary{{
 			Address:          mcpStdioTestNode,
 			CanonicalAddress: mcpStdioTestNode,
-			Status:           node.StatusRunning,
+			Status:           run.StatusRunning,
 		}},
 	}, nil
 }
@@ -80,11 +79,11 @@ func (b *stdioFakeBackend) wasStarted(runID string) bool {
 	return b.started[runID]
 }
 
-func (b *stdioFakeBackend) GetNodeState(_ context.Context, _, nodeAddr string) (*node.GetNodeStateResp, error) {
+func (b *stdioFakeBackend) GetNodeState(_ context.Context, _, nodeAddr string) (*run.GetNodeStateResp, error) {
 	if nodeAddr != mcpStdioTestNode {
 		return nil, run.ErrNodeNotFound
 	}
-	return &node.GetNodeStateResp{NodeAddr: nodeAddr, Status: node.StatusRunning, CurrentEpoch: 1}, nil
+	return &run.GetNodeStateResp{NodeAddr: nodeAddr, Status: run.StatusRunning, CurrentEpoch: 1}, nil
 }
 
 func (b *stdioFakeBackend) ListDecisions(context.Context, string, *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {
@@ -95,13 +94,13 @@ func (b *stdioFakeBackend) ListNodeTrapDecisions(context.Context, string, string
 	return &run.ListDecisionsResp{}, nil
 }
 
-func (b *stdioFakeBackend) EnqueueInterjection(_ context.Context, _, _ string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error) {
+func (b *stdioFakeBackend) EnqueueInterjection(_ context.Context, _, _ string, req *run.EnqueueInterjectionReq) (*run.EnqueueInterjectionResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.interjections = append(b.interjections, *req)
-	return &node.EnqueueInterjectionResp{
+	return &run.EnqueueInterjectionResp{
 		ID:     fmt.Sprintf("interjection-%d", len(b.interjections)),
-		Status: node.InterjectionStatusPending,
+		Status: run.InterjectionStatusPending,
 		Epoch:  1,
 	}, nil
 }
@@ -121,10 +120,10 @@ func (b *stdioFakeBackend) StartRun(_ context.Context, req *run.StartRunReq) (*r
 	return &run.StartRunResp{Accepted: true, RunID: req.RunID, Status: run.RunStatusRunning}, nil
 }
 
-func (b *stdioFakeBackend) interjectionLog() []node.EnqueueInterjectionReq {
+func (b *stdioFakeBackend) interjectionLog() []run.EnqueueInterjectionReq {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return append([]node.EnqueueInterjectionReq(nil), b.interjections...)
+	return append([]run.EnqueueInterjectionReq(nil), b.interjections...)
 }
 
 func (b *stdioFakeBackend) startLog() []run.StartRunReq {

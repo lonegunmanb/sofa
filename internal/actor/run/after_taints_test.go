@@ -12,8 +12,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	"github.com/stretchr/testify/assert"
@@ -178,7 +177,7 @@ func TestRunActor_AfterActionIsZeroSlot(t *testing.T) {
 	}
 	slots.assertZero(t)
 	close(release)
-	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	slots.assertZero(t)
 	assert.Equal(t, 1, h.actionDisp.dispatchCount())
 }
@@ -204,17 +203,17 @@ func TestRunActor_ProbeTrapPollsZeroSlot(t *testing.T) {
 		o.SlotManager = slots
 	})
 	h.actionDisp.queuePolls(
-		daemon.PollTrapResponse{State: "WAITING", Summary: "pending"},
-		daemon.PollTrapResponse{State: "PASS", Summary: "ready"},
+		runner.PollTrapResponse{State: "WAITING", Summary: "pending"},
+		runner.PollTrapResponse{State: "PASS", Summary: "ready"},
 	)
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
 	awaitPolls(t, h, 1)
-	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusArmed)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusArmed)
 	awaitAfterStepSettled(t, h, "worker.w1", 0)
 	slots.assertZero(t)
 	h.clock.Advance(time.Minute)
 	h.runActor.ReminderCall(run.TrapPollReminderName("worker.w1", 0, 1), nil, "", "")
-	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	slots.assertZero(t)
 }
 
@@ -262,7 +261,7 @@ func TestRunActor_HumanTrapUsesTasklessNibDecisionCenter(t *testing.T) {
 		o.DecisionClient = decisions
 	})
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
-	summary := awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+	summary := awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusWaitingHuman)
 	cardID := strings.TrimSpace(summary.AfterSteps[0].TrapCardID)
 	require.NotEmpty(t, cardID)
 	require.Eventually(t, func() bool { return decisions.decisionCount() == 1 },
@@ -271,15 +270,15 @@ func TestRunActor_HumanTrapUsesTasklessNibDecisionCenter(t *testing.T) {
 	assert.Equal(t, 0, h.actionDisp.dispatchCount(), "the chain must remain parked before approval")
 	slots.assertZero(t)
 
-	assertNibTrapListed(t, h, cardID, node.DecisionStatusPending)
+	assertNibTrapListed(t, h, cardID, run.DecisionStatusPending)
 	decisions.answer(cardID, `{"selected_option":"approve"}`)
 	_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "trap_answer"})
 	require.NoError(t, err)
-	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	assert.Equal(t, 1, h.actionDisp.dispatchCount())
 	slots.assertZero(t)
 	assert.Zero(t, decisions.taskLinkedCount(), "a human trap must never create a task-linked decision")
-	answered := assertNibTrapListed(t, h, cardID, node.DecisionStatusAnswered)
+	answered := assertNibTrapListed(t, h, cardID, run.DecisionStatusAnswered)
 	assert.Equal(t, "approve", answered.SelectedOption)
 
 	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "trap_answer"})
@@ -296,7 +295,7 @@ func TestRunActor_HumanTrapDecisionIDsAreUniquePerRun(t *testing.T) {
 		o.DecisionClient = decisions
 	})
 	h1.completeNode(t, "worker.w1", git.WorkBranchName(h1.runID, "worker.w1"), shaW1, nil)
-	summary1 := awaitAfterStepStatus(t, h1, "worker.w1", 0, node.StatusWaitingHuman)
+	summary1 := awaitAfterStepStatus(t, h1, "worker.w1", 0, run.StatusWaitingHuman)
 	cardID1 := strings.TrimSpace(summary1.AfterSteps[0].TrapCardID)
 	require.NotEmpty(t, cardID1)
 	require.Eventually(t, func() bool { return decisions.decisionCount() == 1 },
@@ -306,7 +305,7 @@ func TestRunActor_HumanTrapDecisionIDsAreUniquePerRun(t *testing.T) {
 		o.DecisionClient = decisions
 	})
 	h2.completeNode(t, "worker.w1", git.WorkBranchName(h2.runID, "worker.w1"), shaW1, nil)
-	summary2 := awaitAfterStepStatus(t, h2, "worker.w1", 0, node.StatusWaitingHuman)
+	summary2 := awaitAfterStepStatus(t, h2, "worker.w1", 0, run.StatusWaitingHuman)
 	cardID2 := strings.TrimSpace(summary2.AfterSteps[0].TrapCardID)
 	require.NotEmpty(t, cardID2)
 	assert.NotEqual(t, cardID1, cardID2,
@@ -344,7 +343,7 @@ func assertTasklessHumanDecision(
 	assert.Equal(t, "Ship this slice?", req.Prompt)
 }
 
-func assertNibTrapListed(t *testing.T, h *runHarness, cardID string, want node.DecisionCardStatus) node.DecisionCard {
+func assertNibTrapListed(t *testing.T, h *runHarness, cardID string, want run.DecisionCardStatus) run.DecisionCard {
 	t.Helper()
 	resp, err := h.runActor.ListDecisions(h.ctx, &run.ListDecisionsReq{})
 	require.NoError(t, err)
@@ -354,11 +353,11 @@ func assertNibTrapListed(t *testing.T, h *runHarness, cardID string, want node.D
 			continue
 		}
 		assert.Equal(t, want, card.Status)
-		assert.Equal(t, node.DecisionKindTrapHuman, card.Kind)
+		assert.Equal(t, run.DecisionKindTrapHuman, card.Kind)
 		assert.Equal(t, "worker.w1", card.NodeAddr)
 		assert.Equal(t, "Ship this slice?", card.Question)
 		return card
 	}
 	t.Fatalf("decision card %q not found in %+v", cardID, resp.Decisions)
-	return node.DecisionCard{}
+	return run.DecisionCard{}
 }

@@ -17,7 +17,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
@@ -215,7 +214,7 @@ func TestRealNibWorkerFailureSurfacesScrubbedRootCauseAcrossActorBoundary(t *tes
 	require.NoError(t, err)
 
 	nodeState := qcNodeSummary(t, h, "worker.w1")
-	assert.Equal(t, node.StatusFailed, nodeState.Status)
+	assert.Equal(t, run.StatusFailed, nodeState.Status)
 	assert.Contains(t, nodeState.ErrorMessage, "provider gateway failure:")
 	assert.Contains(t, nodeState.ErrorMessage, redact.Placeholder)
 	assert.True(t, utf8.ValidString(nodeState.ErrorMessage))
@@ -325,7 +324,7 @@ func TestRealNibWorkerShortSecretFailureIsScrubbedAcrossActorBoundary(t *testing
 	require.NoError(t, err)
 
 	nodeState := qcNodeSummary(t, h, "worker.w1")
-	assert.Equal(t, node.StatusFailed, nodeState.Status)
+	assert.Equal(t, run.StatusFailed, nodeState.Status)
 	assert.Contains(t, nodeState.ErrorMessage, "provider gateway failure:")
 	assert.NotContains(t, nodeState.ErrorMessage, shortSecret)
 

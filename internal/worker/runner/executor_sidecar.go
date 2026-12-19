@@ -1,4 +1,4 @@
-package executor
+package runner
 
 import (
 	"context"
@@ -97,6 +97,10 @@ func IsSidecarRole(role string) bool {
 		return false
 	}
 }
+
+func isSidecarRole(role string) bool { return IsSidecarRole(role) }
+
+func normalizeSidecarRole(role string) string { return NormalizeSidecarRole(role) }
 
 // Clone returns a deep copy whose maps and byte slices never alias the receiver, so a caller can
 // never mutate registry state through a snapshot.
@@ -224,8 +228,9 @@ func (r *LiveSessionRegistry) Snapshot() []LiveSessionRecord {
 	return out
 }
 
-// SidecarSession is one open read-only forked harness session a worker daemon drives.
-type SidecarSession interface {
+// SidecarSessionHandle is one open read-only forked harness session a worker daemon drives.
+// The concrete *SidecarSession in this package satisfies it.
+type SidecarSessionHandle interface {
 	// ID returns the plugin session id of the sidecar.
 	ID() string
 	// RunTurn streams one answer from the forked session.
@@ -236,7 +241,7 @@ type SidecarSession interface {
 
 // SidecarOpener forks a live harness session into a read-only sidecar.
 type SidecarOpener interface {
-	Open(ctx context.Context, rec LiveSessionRecord) (SidecarSession, error)
+	Open(ctx context.Context, rec LiveSessionRecord) (SidecarSessionHandle, error)
 }
 
 // SidecarSessionRegistrar is the name the substrate design uses for SidecarOpener: the seam that

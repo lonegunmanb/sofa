@@ -17,7 +17,6 @@ import (
 	actormerge "github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/model"
 	nibworker "github.com/lonegunmanb/sofa/nib/worker/executor"
@@ -236,7 +235,7 @@ func TestIssue106_BareRepoNibWorkerPromotionBeforeDownstream(t *testing.T) {
 	assert.Equal(t, workRefA, bPayload.BasedSource)
 	assert.Equal(t, shaA, bPayload.BaseSHA)
 	assert.Equal(t, shaA, bWorkTip)
-	assert.Equal(t, node.StatusSucceeded, qcNodeSummary(t, h, "worker.a").Status)
+	assert.Equal(t, run.StatusSucceeded, qcNodeSummary(t, h, "worker.a").Status)
 	assert.Equal(t, shaA, itBareRevParse(t, bareDir, "refs/heads/"+workRefA))
 }
 
@@ -290,7 +289,7 @@ func TestIssue106_BareRepoNibWorkerPromotionFailureBlocksDownstream(t *testing.T
 	}
 	assert.False(t, issue106RefExists(t, bareDir, "refs/heads/"+workRefA))
 	assert.Equal(t, 1, nibFake.submittedCount(), "a failed promotion must never dispatch worker.b")
-	assert.NotEqual(t, node.StatusSucceeded, qcNodeSummary(t, h, "worker.a").Status)
+	assert.NotEqual(t, run.StatusSucceeded, qcNodeSummary(t, h, "worker.a").Status)
 	assert.NotEqual(t, run.RunStatusSucceeded, qcRunStatus(t, h))
 
 	adapter.setFailTarget("")
@@ -316,7 +315,7 @@ func TestIssue106_BareRepoNibWorkerPromotionFailureBlocksDownstream(t *testing.T
 	assert.Equal(t, shaA, bPayload.BaseSHA)
 	assert.Equal(t, 2, nibFake.submittedCount(), "a retried promotion must unblock worker.b once it succeeds")
 	assert.Equal(t, shaA, itBareRevParse(t, bareDir, "refs/heads/"+workRefA))
-	assert.Equal(t, node.StatusSucceeded, qcNodeSummary(t, h, "worker.a").Status)
+	assert.Equal(t, run.StatusSucceeded, qcNodeSummary(t, h, "worker.a").Status)
 }
 
 type issue106MergeCheckpointStore struct {
@@ -532,7 +531,7 @@ func TestIssue106_BareRepoNibMergeBaseParityAndWorkPromotion(t *testing.T) {
 	sharedMergeTarget := git.WorkBranchName(runID, "merge.integrate")
 	finalMergedSHA := mergeDigests["worker.b"].MergedCommitSHA
 	mergeSummary := qcNodeSummary(t, h, "merge.integrate")
-	assert.Equal(t, node.StatusSucceeded, mergeSummary.Status)
+	assert.Equal(t, run.StatusSucceeded, mergeSummary.Status)
 	assert.Equal(t, finalMergedSHA, mergeSummary.CommitSHA)
 	assert.Equal(t, finalMergedSHA, itBareRevParse(t, bareDir, "refs/heads/"+sharedMergeTarget),
 		"the shared merge work branch must serve the final integrated commit")

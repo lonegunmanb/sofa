@@ -13,10 +13,9 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/uidemo"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -160,7 +159,7 @@ func TestDemoServerPresetRunsAndDAGInvariants(t *testing.T) {
 	assert.GreaterOrEqual(t, len(scaleDetail.Nodes), 30)
 	succeededChildrenByParent := map[string]int{}
 	for _, n := range scaleDetail.Nodes {
-		if n.ParentDynamicAddr != "" && n.Status == node.StatusSucceeded {
+		if n.ParentDynamicAddr != "" && n.Status == run.StatusSucceeded {
 			succeededChildrenByParent[n.ParentDynamicAddr]++
 		}
 	}
@@ -207,7 +206,7 @@ func TestDemoServerRichSurfacesLogsVarsHCLPreviewsAndWorkers(t *testing.T) {
 
 	// 3. Artifact preview ticket + sandboxed HTML content + WorkerConfig/QC + decision_request board join.
 	runningDetail := getJSON[struct {
-		WorkerConfig *node.WorkerConfigSummary `json:"worker_config"`
+		WorkerConfig *run.WorkerConfigSummary `json:"worker_config"`
 	}](t, baseURL+"/api/v1/runs/"+uidemo.RunIDInteractive+"/nodes/"+nodeParam)
 	require.NotNil(t, runningDetail.WorkerConfig, "expected rich worker_config on running node")
 	require.NotNil(t, runningDetail.WorkerConfig.QC, "expected QC config block")
@@ -254,12 +253,12 @@ func TestDemoServerRichSurfacesLogsVarsHCLPreviewsAndWorkers(t *testing.T) {
 
 	// 4. Decision widget ticket + CSP sandboxed widget HTML.
 	decisions := getJSON[struct {
-		Decisions []node.DecisionCard `json:"decisions"`
+		Decisions []run.DecisionCard `json:"decisions"`
 	}](t, baseURL+"/api/v1/decisions")
 	require.NotEmpty(t, decisions.Decisions)
-	var widgetCard *node.DecisionCard
+	var widgetCard *run.DecisionCard
 	for i := range decisions.Decisions {
-		if decisions.Decisions[i].HasWidget && decisions.Decisions[i].Status == node.DecisionStatusPending {
+		if decisions.Decisions[i].HasWidget && decisions.Decisions[i].Status == run.DecisionStatusPending {
 			widgetCard = &decisions.Decisions[i]
 			break
 		}
@@ -314,7 +313,7 @@ func TestDemoServerInteractiveMutationsAndWebSocketEvents(t *testing.T) {
 		require.NoError(t, readErr)
 		var ev server.WSEvent
 		require.NoError(t, json.Unmarshal(data, &ev))
-		if ev.Topic == daemon.EventsTopic {
+		if ev.Topic == runner.EventsTopic {
 			gotLogEvent = true
 			break
 		}
@@ -344,7 +343,7 @@ func TestDemoServerInteractiveMutationsAndWebSocketEvents(t *testing.T) {
 
 	// Submit decision answer -> transitions card to ANSWERED.
 	decisions := getJSON[struct {
-		Decisions []node.DecisionCard `json:"decisions"`
+		Decisions []run.DecisionCard `json:"decisions"`
 	}](t, baseURL+"/api/v1/decisions?run_id="+uidemo.RunIDInteractive+"&status=PENDING")
 	require.NotEmpty(t, decisions.Decisions)
 	card := decisions.Decisions[0]
@@ -399,13 +398,13 @@ func TestDemoServerStage12MidExecutionRunLogsDiaryAndArtifacts(t *testing.T) {
 	assert.Equal(t, run.RunStatusRunning, detail.Status)
 	require.Len(t, detail.Nodes, 21)
 
-	counts := map[node.NodeStatus]int{}
+	counts := map[run.NodeStatus]int{}
 	for _, n := range detail.Nodes {
 		counts[n.Status]++
 	}
-	assert.Equal(t, 10, counts[node.StatusSucceeded])
-	assert.Equal(t, 2, counts[node.StatusRunning])
-	assert.Equal(t, 9, counts[node.StatusPending])
+	assert.Equal(t, 10, counts[run.StatusSucceeded])
+	assert.Equal(t, 2, counts[run.StatusRunning])
+	assert.Equal(t, 9, counts[run.StatusPending])
 
 	// 2. Multi-epoch logs + structured Diary checkpoints on RUNNING node worker.s183.
 	s183Param := b64Node(uidemo.Stage12RunningNodeA)
@@ -413,10 +412,10 @@ func TestDemoServerStage12MidExecutionRunLogsDiaryAndArtifacts(t *testing.T) {
 		Summary      run.NodeRunSummary        `json:"summary"`
 		Checkpoints  []map[string]any          `json:"checkpoints"`
 		Conversation []map[string]any          `json:"conversation"`
-		WorkerConfig *node.WorkerConfigSummary `json:"worker_config"`
+		WorkerConfig *run.WorkerConfigSummary  `json:"worker_config"`
 		QCSession    *server.NodeSessionDetail `json:"qc_session"`
 	}](t, baseURL+"/api/v1/runs/"+uidemo.RunIDStage12+"/nodes/"+s183Param)
-	assert.Equal(t, node.StatusRunning, s183Detail.Summary.Status)
+	assert.Equal(t, run.StatusRunning, s183Detail.Summary.Status)
 	assert.Equal(t, uint64(2), s183Detail.Summary.CurrentEpoch)
 	require.Len(t, s183Detail.Checkpoints, 2)
 	require.GreaterOrEqual(t, len(s183Detail.Conversation), 3)
@@ -440,7 +439,7 @@ func TestDemoServerStage12MidExecutionRunLogsDiaryAndArtifacts(t *testing.T) {
 		Summary     run.NodeRunSummary `json:"summary"`
 		Checkpoints []map[string]any   `json:"checkpoints"`
 	}](t, baseURL+"/api/v1/runs/"+uidemo.RunIDStage12+"/nodes/"+s185Param)
-	assert.Equal(t, node.StatusRunning, s185Detail.Summary.Status)
+	assert.Equal(t, run.StatusRunning, s185Detail.Summary.Status)
 	require.Len(t, s185Detail.Checkpoints, 2)
 
 	// 4. Completed node worker.s175 exposes summary.md artifact previewable via ticket.

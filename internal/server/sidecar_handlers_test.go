@@ -15,9 +15,8 @@ import (
 	"github.com/dapr/go-sdk/service/common"
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -34,22 +33,22 @@ type sidecarTestBackend struct {
 
 	runState     *run.GetRunStateResp
 	runStateErr  error
-	nodeState    *node.GetNodeStateResp
+	nodeState    *run.GetNodeStateResp
 	nodeStateErr error
 
-	askResp   daemon.SidecarAskResponse
+	askResp   runner.SidecarAskResponse
 	askErr    error
-	getResp   daemon.SidecarGetResponse
+	getResp   runner.SidecarGetResponse
 	getErr    error
-	resetResp daemon.SidecarResetResponse
+	resetResp runner.SidecarResetResponse
 	resetErr  error
 
 	askAppIDs   []string
-	askCalls    []daemon.SidecarAskRequest
+	askCalls    []runner.SidecarAskRequest
 	getAppIDs   []string
-	getCalls    []daemon.SidecarGetRequest
+	getCalls    []runner.SidecarGetRequest
 	resetAppIDs []string
-	resetCalls  []daemon.SidecarResetRequest
+	resetCalls  []runner.SidecarResetRequest
 
 	nodeStateCalls int
 }
@@ -66,7 +65,7 @@ func (b *sidecarTestBackend) GetRunState(_ context.Context, runID string) (*run.
 	return b.runState, nil
 }
 
-func (b *sidecarTestBackend) GetNodeState(_ context.Context, runID, nodeAddr string) (*node.GetNodeStateResp, error) {
+func (b *sidecarTestBackend) GetNodeState(_ context.Context, runID, nodeAddr string) (*run.GetNodeStateResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.nodeStateCalls++
@@ -79,7 +78,7 @@ func (b *sidecarTestBackend) GetNodeState(_ context.Context, runID, nodeAddr str
 	return b.nodeState, nil
 }
 
-func (b *sidecarTestBackend) SidecarAsk(_ context.Context, workerAppID string, req daemon.SidecarAskRequest) (daemon.SidecarAskResponse, error) {
+func (b *sidecarTestBackend) SidecarAsk(_ context.Context, workerAppID string, req runner.SidecarAskRequest) (runner.SidecarAskResponse, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.askAppIDs = append(b.askAppIDs, workerAppID)
@@ -87,7 +86,7 @@ func (b *sidecarTestBackend) SidecarAsk(_ context.Context, workerAppID string, r
 	return b.askResp, b.askErr
 }
 
-func (b *sidecarTestBackend) SidecarGet(_ context.Context, workerAppID string, req daemon.SidecarGetRequest) (daemon.SidecarGetResponse, error) {
+func (b *sidecarTestBackend) SidecarGet(_ context.Context, workerAppID string, req runner.SidecarGetRequest) (runner.SidecarGetResponse, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.getAppIDs = append(b.getAppIDs, workerAppID)
@@ -95,7 +94,7 @@ func (b *sidecarTestBackend) SidecarGet(_ context.Context, workerAppID string, r
 	return b.getResp, b.getErr
 }
 
-func (b *sidecarTestBackend) SidecarReset(_ context.Context, workerAppID string, req daemon.SidecarResetRequest) (daemon.SidecarResetResponse, error) {
+func (b *sidecarTestBackend) SidecarReset(_ context.Context, workerAppID string, req runner.SidecarResetRequest) (runner.SidecarResetResponse, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.resetAppIDs = append(b.resetAppIDs, workerAppID)
@@ -117,14 +116,14 @@ func newSidecarRoutingBackend() *sidecarTestBackend {
 			Namespace: "default",
 			Status:    run.RunStatusRunning,
 			Nodes: []run.NodeRunSummary{
-				{Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: node.StatusRunning, CurrentEpoch: 3},
-				{Address: "merge.main", CanonicalAddress: "merge.main", Kind: "merge", Status: node.StatusRunning, CurrentEpoch: 1},
+				{Address: "worker.a", CanonicalAddress: "worker.a", Kind: "worker", Status: run.StatusRunning, CurrentEpoch: 3},
+				{Address: "merge.main", CanonicalAddress: "merge.main", Kind: "merge", Status: run.StatusRunning, CurrentEpoch: 1},
 			},
 		},
-		nodeState: &node.GetNodeStateResp{
+		nodeState: &run.GetNodeStateResp{
 			RunID:        "run-1",
 			NodeAddr:     "worker.a",
-			Status:       node.StatusRunning,
+			Status:       run.StatusRunning,
 			WorkerAppID:  "worker-app-7",
 			CurrentEpoch: 3,
 		},
@@ -173,7 +172,7 @@ const workerSidecarPath = "/api/v1/runs/run-1/nodes/worker.a/sidecar-ask"
 // owning worker daemon.
 func TestSidecarAskAcceptsRunningWorker(t *testing.T) {
 	backend := newSidecarRoutingBackend()
-	backend.askResp = daemon.SidecarAskResponse{
+	backend.askResp = runner.SidecarAskResponse{
 		TurnID:           "sturn-1",
 		SidecarSessionID: "side-1",
 		SourceRole:       "qc",
@@ -194,7 +193,7 @@ func TestSidecarAskAcceptsRunningWorker(t *testing.T) {
 
 	require.Len(t, backend.askCalls, 1)
 	assert.Equal(t, "worker-app-7", backend.askAppIDs[0])
-	assert.Equal(t, daemon.SidecarAskRequest{
+	assert.Equal(t, runner.SidecarAskRequest{
 		RunID:       "run-1",
 		NodeAddr:    "worker.a",
 		Epoch:       3,
@@ -208,7 +207,7 @@ func TestSidecarAskAcceptsRunningWorker(t *testing.T) {
 // worker can resolve the node's active phase.
 func TestSidecarAskDefaultsRoleToActive(t *testing.T) {
 	backend := newSidecarRoutingBackend()
-	backend.askResp = daemon.SidecarAskResponse{TurnID: "sturn-1"}
+	backend.askResp = runner.SidecarAskResponse{TurnID: "sturn-1"}
 	ts := newSidecarHTTPServer(t, backend)
 
 	resp := sidecarRequest(t, ts, http.MethodPost, workerSidecarPath, `{"question":"status?"}`)
@@ -273,10 +272,10 @@ func TestSidecarAskResolutionErrors(t *testing.T) {
 		assert.Equal(t, "WORKER_UNAVAILABLE", decodeBody(t, resp)["code"])
 	})
 
-	livenessCases := map[string]*node.GetNodeStateResp{
-		"not running":      {RunID: "run-1", NodeAddr: "worker.a", Status: node.StatusSucceeded, WorkerAppID: "worker-app-7", CurrentEpoch: 3},
-		"no worker app id": {RunID: "run-1", NodeAddr: "worker.a", Status: node.StatusRunning, CurrentEpoch: 3},
-		"zero epoch":       {RunID: "run-1", NodeAddr: "worker.a", Status: node.StatusRunning, WorkerAppID: "worker-app-7"},
+	livenessCases := map[string]*run.GetNodeStateResp{
+		"not running":      {RunID: "run-1", NodeAddr: "worker.a", Status: run.StatusSucceeded, WorkerAppID: "worker-app-7", CurrentEpoch: 3},
+		"no worker app id": {RunID: "run-1", NodeAddr: "worker.a", Status: run.StatusRunning, CurrentEpoch: 3},
+		"zero epoch":       {RunID: "run-1", NodeAddr: "worker.a", Status: run.StatusRunning, WorkerAppID: "worker-app-7"},
 	}
 	for name, state := range livenessCases {
 		t.Run(name, func(t *testing.T) {
@@ -309,12 +308,12 @@ func TestSidecarBackendErrorMapping(t *testing.T) {
 		status int
 		code   string
 	}{
-		{"invalid argument", &daemon.SidecarRPCError{Code: daemon.SidecarErrorInvalidArgument, Message: "question is required"}, http.StatusBadRequest, "INVALID_ARGUMENT"},
-		{"session missing", &daemon.SidecarRPCError{Code: daemon.SidecarErrorSessionNotFound, Message: "no session"}, http.StatusNotFound, "SESSION_NOT_FOUND"},
-		{"node not running", &daemon.SidecarRPCError{Code: daemon.SidecarErrorNodeNotRunning}, http.StatusConflict, "NODE_NOT_RUNNING"},
-		{"busy", &daemon.SidecarRPCError{Code: daemon.SidecarErrorBusy, Message: "in flight"}, http.StatusConflict, "SIDECAR_BUSY"},
-		{"unsupported", &daemon.SidecarRPCError{Code: daemon.SidecarErrorUnsupported}, http.StatusUnprocessableEntity, "UNSUPPORTED_CAPABILITY"},
-		{"internal", &daemon.SidecarRPCError{Code: daemon.SidecarErrorInternal, Message: "boom"}, http.StatusServiceUnavailable, "WORKER_UNAVAILABLE"},
+		{"invalid argument", &runner.SidecarRPCError{Code: runner.SidecarErrorInvalidArgument, Message: "question is required"}, http.StatusBadRequest, "INVALID_ARGUMENT"},
+		{"session missing", &runner.SidecarRPCError{Code: runner.SidecarErrorSessionNotFound, Message: "no session"}, http.StatusNotFound, "SESSION_NOT_FOUND"},
+		{"node not running", &runner.SidecarRPCError{Code: runner.SidecarErrorNodeNotRunning}, http.StatusConflict, "NODE_NOT_RUNNING"},
+		{"busy", &runner.SidecarRPCError{Code: runner.SidecarErrorBusy, Message: "in flight"}, http.StatusConflict, "SIDECAR_BUSY"},
+		{"unsupported", &runner.SidecarRPCError{Code: runner.SidecarErrorUnsupported}, http.StatusUnprocessableEntity, "UNSUPPORTED_CAPABILITY"},
+		{"internal", &runner.SidecarRPCError{Code: runner.SidecarErrorInternal, Message: "boom"}, http.StatusServiceUnavailable, "WORKER_UNAVAILABLE"},
 		{"transport", errors.New("dapr: connection refused"), http.StatusServiceUnavailable, "WORKER_UNAVAILABLE"},
 	}
 	for _, tc := range cases {
@@ -337,23 +336,23 @@ func TestSidecarBackendErrorMapping(t *testing.T) {
 func TestSidecarGetReturnsWorkerProjection(t *testing.T) {
 	backend := newSidecarRoutingBackend()
 	completed := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
-	backend.getResp = daemon.SidecarGetResponse{
+	backend.getResp = runner.SidecarGetResponse{
 		Running:    true,
 		Supported:  true,
 		SessionID:  "side-1",
 		ActiveRole: "work",
-		Roles: []daemon.SidecarSessionStatus{
+		Roles: []runner.SidecarSessionStatus{
 			{SessionID: "src-work", Role: "work", SupportsSessionFork: true, Active: true},
 			{SessionID: "src-qc", Role: "qc", SupportsSessionFork: false},
 		},
-		Turns: []daemon.SidecarTurnRecord{{
+		Turns: []runner.SidecarTurnRecord{{
 			TurnID:           "sturn-1",
 			SidecarSessionID: "side-1",
 			SourceRole:       "work",
 			SourceSessionID:  "src-work",
 			Question:         "what changed?",
 			Answer:           "three files",
-			Status:           daemon.SidecarTurnCompleted,
+			Status:           runner.SidecarTurnCompleted,
 			StartedAt:        completed.Add(-time.Minute),
 			CompletedAt:      &completed,
 		}},
@@ -378,7 +377,7 @@ func TestSidecarGetReturnsWorkerProjection(t *testing.T) {
 
 	require.Len(t, backend.getCalls, 1)
 	assert.Equal(t, "worker-app-7", backend.getAppIDs[0])
-	assert.Equal(t, daemon.SidecarGetRequest{RunID: "run-1", NodeAddr: "worker.a", Epoch: 3}, backend.getCalls[0])
+	assert.Equal(t, runner.SidecarGetRequest{RunID: "run-1", NodeAddr: "worker.a", Epoch: 3}, backend.getCalls[0])
 }
 
 // TestSidecarGetShortCircuitsWithoutWorkerRPC pins the optimistic-empty answers for a dead node and a
@@ -386,7 +385,7 @@ func TestSidecarGetReturnsWorkerProjection(t *testing.T) {
 func TestSidecarGetShortCircuitsWithoutWorkerRPC(t *testing.T) {
 	t.Run("node not running", func(t *testing.T) {
 		backend := newSidecarRoutingBackend()
-		backend.nodeState = &node.GetNodeStateResp{RunID: "run-1", NodeAddr: "worker.a", Status: node.StatusWaitingHuman, WorkerAppID: "worker-app-7", CurrentEpoch: 3}
+		backend.nodeState = &run.GetNodeStateResp{RunID: "run-1", NodeAddr: "worker.a", Status: run.StatusWaitingHuman, WorkerAppID: "worker-app-7", CurrentEpoch: 3}
 		ts := newSidecarHTTPServer(t, backend)
 
 		resp := sidecarRequest(t, ts, http.MethodGet, workerSidecarPath, "")
@@ -415,7 +414,7 @@ func TestSidecarGetShortCircuitsWithoutWorkerRPC(t *testing.T) {
 
 	t.Run("worker business rejection", func(t *testing.T) {
 		backend := newSidecarRoutingBackend()
-		backend.getErr = &daemon.SidecarRPCError{Code: daemon.SidecarErrorNodeNotRunning}
+		backend.getErr = &runner.SidecarRPCError{Code: runner.SidecarErrorNodeNotRunning}
 		ts := newSidecarHTTPServer(t, backend)
 
 		resp := sidecarRequest(t, ts, http.MethodGet, workerSidecarPath, "")
@@ -429,17 +428,17 @@ func TestSidecarGetShortCircuitsWithoutWorkerRPC(t *testing.T) {
 func TestSidecarDeleteIsIdempotent(t *testing.T) {
 	t.Run("live node closes once, then reports false", func(t *testing.T) {
 		backend := newSidecarRoutingBackend()
-		backend.resetResp = daemon.SidecarResetResponse{Closed: true}
+		backend.resetResp = runner.SidecarResetResponse{Closed: true}
 		ts := newSidecarHTTPServer(t, backend)
 
 		resp := sidecarRequest(t, ts, http.MethodDelete, workerSidecarPath, "")
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 		assert.Equal(t, true, decodeBody(t, resp)["closed"])
 		require.Len(t, backend.resetCalls, 1)
-		assert.Equal(t, daemon.SidecarResetRequest{RunID: "run-1", NodeAddr: "worker.a", Epoch: 3}, backend.resetCalls[0])
+		assert.Equal(t, runner.SidecarResetRequest{RunID: "run-1", NodeAddr: "worker.a", Epoch: 3}, backend.resetCalls[0])
 		assert.Equal(t, "worker-app-7", backend.resetAppIDs[0])
 
-		backend.resetResp = daemon.SidecarResetResponse{Closed: false}
+		backend.resetResp = runner.SidecarResetResponse{Closed: false}
 		resp = sidecarRequest(t, ts, http.MethodDelete, workerSidecarPath, "")
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 		assert.Equal(t, false, decodeBody(t, resp)["closed"])
@@ -447,7 +446,7 @@ func TestSidecarDeleteIsIdempotent(t *testing.T) {
 
 	t.Run("not running is a closed:false no-op", func(t *testing.T) {
 		backend := newSidecarRoutingBackend()
-		backend.nodeState = &node.GetNodeStateResp{RunID: "run-1", NodeAddr: "worker.a", Status: node.StatusFailed, WorkerAppID: "worker-app-7", CurrentEpoch: 3}
+		backend.nodeState = &run.GetNodeStateResp{RunID: "run-1", NodeAddr: "worker.a", Status: run.StatusFailed, WorkerAppID: "worker-app-7", CurrentEpoch: 3}
 		ts := newSidecarHTTPServer(t, backend)
 
 		resp := sidecarRequest(t, ts, http.MethodDelete, workerSidecarPath, "")
@@ -469,7 +468,7 @@ func TestSidecarDeleteIsIdempotent(t *testing.T) {
 
 	t.Run("worker rejection maps to a coded conflict", func(t *testing.T) {
 		backend := newSidecarRoutingBackend()
-		backend.resetErr = &daemon.SidecarRPCError{Code: daemon.SidecarErrorBusy, Message: "preempting"}
+		backend.resetErr = &runner.SidecarRPCError{Code: runner.SidecarErrorBusy, Message: "preempting"}
 		ts := newSidecarHTTPServer(t, backend)
 
 		resp := sidecarRequest(t, ts, http.MethodDelete, workerSidecarPath, "")
@@ -478,7 +477,7 @@ func TestSidecarDeleteIsIdempotent(t *testing.T) {
 	})
 }
 
-func sidecarEventPayload(t *testing.T, ev daemon.SidecarEvent) []byte {
+func sidecarEventPayload(t *testing.T, ev runner.SidecarEvent) []byte {
 	t.Helper()
 	raw, err := json.Marshal(ev)
 	require.NoError(t, err)
@@ -496,28 +495,28 @@ func TestSidecarEventsFanOutOnDedicatedTopic(t *testing.T) {
 	ts := httptest.NewServer(mux)
 	defer ts.Close()
 
-	sidecar := dialWorkerWS(t, ts.URL, token, "?topics="+daemon.SidecarEventsTopic)
-	logs := dialWorkerWS(t, ts.URL, token, "?topics="+daemon.EventsTopic)
-	scoped := dialWorkerWS(t, ts.URL, token, "?topics="+daemon.SidecarEventsTopic+"&run_id=run-1")
-	otherRun := dialWorkerWS(t, ts.URL, token, "?topics="+daemon.SidecarEventsTopic+"&run_id=run-2")
+	sidecar := dialWorkerWS(t, ts.URL, token, "?topics="+runner.SidecarEventsTopic)
+	logs := dialWorkerWS(t, ts.URL, token, "?topics="+runner.EventsTopic)
+	scoped := dialWorkerWS(t, ts.URL, token, "?topics="+runner.SidecarEventsTopic+"&run_id=run-1")
+	otherRun := dialWorkerWS(t, ts.URL, token, "?topics="+runner.SidecarEventsTopic+"&run_id=run-2")
 	started := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 
-	raw := sidecarEventPayload(t, daemon.SidecarEvent{
+	raw := sidecarEventPayload(t, runner.SidecarEvent{
 		RunID:            "run-1",
 		NodeAddr:         "worker.a",
 		Epoch:            3,
 		SidecarSessionID: "side-1",
 		SourceRole:       "work",
 		TurnID:           "sturn-1",
-		Kind:             daemon.SidecarEventTurnStarted,
+		Kind:             runner.SidecarEventTurnStarted,
 		Timestamp:        started,
 	})
-	require.NoError(t, srv.HandlePubSubEvent(context.Background(), daemon.SidecarEventsTopic, raw))
+	require.NoError(t, srv.HandlePubSubEvent(context.Background(), runner.SidecarEventsTopic, raw))
 
 	ev, err := sidecar.next(10 * time.Second)
 	require.NoError(t, err)
-	assert.Equal(t, daemon.SidecarEventsTopic, ev.Topic)
-	assert.Equal(t, daemon.SidecarEventTurnStarted, ev.Type, "the sidecar kind must become the WSEvent type")
+	assert.Equal(t, runner.SidecarEventsTopic, ev.Topic)
+	assert.Equal(t, runner.SidecarEventTurnStarted, ev.Type, "the sidecar kind must become the WSEvent type")
 	assert.Equal(t, "run-1", ev.RunID)
 	assert.Equal(t, "worker.a", ev.NodeAddr)
 	assert.Equal(t, uint64(3), ev.Epoch)
@@ -526,7 +525,7 @@ func TestSidecarEventsFanOutOnDedicatedTopic(t *testing.T) {
 
 	ev, err = scoped.next(10 * time.Second)
 	require.NoError(t, err)
-	assert.Equal(t, daemon.SidecarEventTurnStarted, ev.Type)
+	assert.Equal(t, runner.SidecarEventTurnStarted, ev.Type)
 
 	_, err = logs.next(300 * time.Millisecond)
 	assert.ErrorIs(t, err, errWSTestTimeout, "a sofa-events subscriber must never see sidecar frames")
@@ -538,30 +537,30 @@ func TestSidecarEventsFanOutOnDedicatedTopic(t *testing.T) {
 // guarantee that a delta flood never disconnects a subscriber.
 func TestSidecarEventFramesAreDeltaDroppableAndControlSafe(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{daemon.SidecarEventDelta, daemon.SidecarEventReasoningDelta} {
-		assert.True(t, isDroppableStreamingFrame(WSEvent{Topic: daemon.SidecarEventsTopic, Type: kind}), kind)
+	for _, kind := range []string{runner.SidecarEventDelta, runner.SidecarEventReasoningDelta} {
+		assert.True(t, isDroppableStreamingFrame(WSEvent{Topic: runner.SidecarEventsTopic, Type: kind}), kind)
 	}
 	for _, kind := range []string{
-		daemon.SidecarEventTurnStarted,
-		daemon.SidecarEventToolStart,
-		daemon.SidecarEventToolComplete,
-		daemon.SidecarEventTurnCompleted,
-		daemon.SidecarEventTurnFailed,
-		daemon.SidecarEventSessionClosed,
+		runner.SidecarEventTurnStarted,
+		runner.SidecarEventToolStart,
+		runner.SidecarEventToolComplete,
+		runner.SidecarEventTurnCompleted,
+		runner.SidecarEventTurnFailed,
+		runner.SidecarEventSessionClosed,
 	} {
-		assert.False(t, isDroppableStreamingFrame(WSEvent{Topic: daemon.SidecarEventsTopic, Type: kind}), kind)
+		assert.False(t, isDroppableStreamingFrame(WSEvent{Topic: runner.SidecarEventsTopic, Type: kind}), kind)
 	}
-	assert.False(t, isDroppableStreamingFrame(WSEvent{Topic: daemon.EventsTopic, Type: daemon.SidecarEventDelta}),
+	assert.False(t, isDroppableStreamingFrame(WSEvent{Topic: runner.EventsTopic, Type: runner.SidecarEventDelta}),
 		"the sidecar rule must not leak onto the main log topic")
 
 	hub := NewWSHub(4)
 	defer hub.Close()
 	var cancelled bool
-	_, frames, ok := hub.subscribe("run-1", map[string]struct{}{daemon.SidecarEventsTopic: {}}, func() { cancelled = true })
+	_, frames, ok := hub.subscribe("run-1", map[string]struct{}{runner.SidecarEventsTopic: {}}, func() { cancelled = true })
 	require.True(t, ok)
 
 	for i := 0; i < 200; i++ {
-		hub.Publish(WSEvent{Topic: daemon.SidecarEventsTopic, Type: daemon.SidecarEventDelta, RunID: "run-1", Payload: json.RawMessage(`{}`)})
+		hub.Publish(WSEvent{Topic: runner.SidecarEventsTopic, Type: runner.SidecarEventDelta, RunID: "run-1", Payload: json.RawMessage(`{}`)})
 	}
 	assert.False(t, cancelled, "a delta overflow must never kick the subscriber")
 	for i := 0; i < 4; i++ {
@@ -569,18 +568,18 @@ func TestSidecarEventFramesAreDeltaDroppableAndControlSafe(t *testing.T) {
 		case raw := <-frames:
 			var ev WSEvent
 			require.NoError(t, json.Unmarshal(raw, &ev))
-			assert.Equal(t, daemon.SidecarEventDelta, ev.Type)
+			assert.Equal(t, runner.SidecarEventDelta, ev.Type)
 		default:
 			require.FailNow(t, "the buffered deltas must be readable")
 		}
 	}
 
-	hub.Publish(WSEvent{Topic: daemon.SidecarEventsTopic, Type: daemon.SidecarEventTurnCompleted, RunID: "run-1", Payload: json.RawMessage(`{"text":"final"}`)})
+	hub.Publish(WSEvent{Topic: runner.SidecarEventsTopic, Type: runner.SidecarEventTurnCompleted, RunID: "run-1", Payload: json.RawMessage(`{"text":"final"}`)})
 	select {
 	case raw := <-frames:
 		var ev WSEvent
 		require.NoError(t, json.Unmarshal(raw, &ev))
-		assert.Equal(t, daemon.SidecarEventTurnCompleted, ev.Type)
+		assert.Equal(t, runner.SidecarEventTurnCompleted, ev.Type)
 		assert.Contains(t, string(ev.Payload), "final")
 	case <-time.After(2 * time.Second):
 		require.FailNow(t, "sidecar.turn_completed must always be delivered")
@@ -599,22 +598,22 @@ func TestPubSubSubscriptionsBridgeSidecarTopic(t *testing.T) {
 	var sidecar *pubSubSubscription
 	for _, sub := range srv.pubSubSubscriptions() {
 		candidate := sub
-		if candidate.topic == daemon.SidecarEventsTopic {
+		if candidate.topic == runner.SidecarEventsTopic {
 			sidecar = &candidate
 		}
 	}
 	require.NotNil(t, sidecar, "the server must subscribe sofa.node.sidecar")
 	assert.Equal(t, "/pubsub/sofa-node-sidecar", sidecar.route)
 
-	_, frames, subscribed := srv.hub.subscribe("run-1", map[string]struct{}{daemon.SidecarEventsTopic: {}}, nil)
+	_, frames, subscribed := srv.hub.subscribe("run-1", map[string]struct{}{runner.SidecarEventsTopic: {}}, nil)
 	require.True(t, subscribed)
 
-	raw := sidecarEventPayload(t, daemon.SidecarEvent{
+	raw := sidecarEventPayload(t, runner.SidecarEvent{
 		RunID:    "run-1",
 		NodeAddr: "worker.a",
 		Epoch:    3,
 		TurnID:   "sturn-1",
-		Kind:     daemon.SidecarEventTurnCompleted,
+		Kind:     runner.SidecarEventTurnCompleted,
 		Text:     "final answer",
 	})
 	retry, err := sidecar.handle(context.Background(), &common.TopicEvent{RawData: raw})
@@ -625,7 +624,7 @@ func TestPubSubSubscriptionsBridgeSidecarTopic(t *testing.T) {
 	case msg := <-frames:
 		var frame WSEvent
 		require.NoError(t, json.Unmarshal(msg, &frame))
-		assert.Equal(t, daemon.SidecarEventTurnCompleted, frame.Type)
+		assert.Equal(t, runner.SidecarEventTurnCompleted, frame.Type)
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "the sidecar subscription must fan the frame out to /api/v1/ws")
 	}

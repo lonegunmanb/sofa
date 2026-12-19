@@ -3,7 +3,7 @@ package minimaldomain
 import (
 	"context"
 
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
+	"github.com/lonegunmanb/sofa/internal/git"
 	nibspec "github.com/lonegunmanb/sofa/internal/spec"
 )
 
@@ -12,13 +12,13 @@ import (
 // exists only because RunActor keeps branch-anchor/promotion responsibilities in the host boundary.
 type stubGitAdapter struct{}
 
-var _ nibexecutor.GitAdapter = stubGitAdapter{}
+var _ git.GitAdapter = stubGitAdapter{}
 
-func (stubGitAdapter) ResolveBranchSHA(context.Context, string, string, nibexecutor.AuthConfig) (string, error) {
+func (stubGitAdapter) ResolveBranchSHA(context.Context, string, string, git.AuthConfig) (string, error) {
 	return miniBaseSHA, nil
 }
 
-func (stubGitAdapter) PrepareWorkspace(context.Context, string, string, string, string, nibexecutor.AuthConfig) error {
+func (stubGitAdapter) PrepareWorkspace(context.Context, string, string, string, string, git.AuthConfig) error {
 	return nil
 }
 
@@ -30,15 +30,15 @@ func (stubGitAdapter) StatusPaths(context.Context, string) ([]nibspec.ChangedPat
 
 func (stubGitAdapter) RevertPaths(context.Context, string, []string) error { return nil }
 
-func (stubGitAdapter) CommitAllAndPush(context.Context, string, string, string, string, nibexecutor.AuthConfig) (string, bool, error) {
+func (stubGitAdapter) CommitAllAndPush(context.Context, string, string, string, string, git.AuthConfig) (string, bool, error) {
 	return miniCommitSHA, true, nil
 }
 
-func (stubGitAdapter) PushCommit(context.Context, string, string, string, string, string, nibexecutor.AuthConfig) error {
+func (stubGitAdapter) PushCommit(context.Context, string, string, string, string, string, git.AuthConfig) error {
 	return nil
 }
 
-func (stubGitAdapter) BranchContainsSHA(_ context.Context, _ string, _ string, targetSHA string, _ nibexecutor.AuthConfig) (string, bool, error) {
+func (stubGitAdapter) BranchContainsSHA(_ context.Context, _ string, _ string, targetSHA string, _ git.AuthConfig) (string, bool, error) {
 	if targetSHA == "" {
 		targetSHA = miniCommitSHA
 	}
@@ -52,20 +52,20 @@ func (stubGitAdapter) SquashCommitsSinceBase(_ context.Context, _ string, _ stri
 	return headSHA, false, nil
 }
 
-func (stubGitAdapter) DeleteRemoteBranch(context.Context, string, string, nibexecutor.AuthConfig) error {
+func (stubGitAdapter) DeleteRemoteBranch(context.Context, string, string, git.AuthConfig) error {
 	return nil
 }
 
-func (stubGitAdapter) RebaseCandidate(_ context.Context, _, _, candidateBranch, _ string, _ nibexecutor.AuthConfig) (nibexecutor.RebaseOutcome, error) {
-	return nibexecutor.RebaseOutcome{TargetSHA: miniBaseSHA, RebasedSHA: candidateBranch}, nil
+func (stubGitAdapter) RebaseCandidate(_ context.Context, _, _, candidateBranch, _ string, _ git.AuthConfig) (git.RebaseOutcome, error) {
+	return git.RebaseOutcome{TargetSHA: miniBaseSHA, RebasedSHA: candidateBranch}, nil
 }
 
-func (stubGitAdapter) IntegrateCandidate(_ context.Context, _, _, candidateBranch, _ string, _ nibexecutor.MergeStrategy, _ string, _ nibexecutor.AuthConfig) (nibexecutor.RebaseOutcome, error) {
-	return nibexecutor.RebaseOutcome{TargetSHA: miniBaseSHA, RebasedSHA: candidateBranch}, nil
+func (stubGitAdapter) IntegrateCandidate(_ context.Context, _, _, candidateBranch, _ string, _ git.MergeStrategy, _ string, _ git.AuthConfig) (git.RebaseOutcome, error) {
+	return git.RebaseOutcome{TargetSHA: miniBaseSHA, RebasedSHA: candidateBranch}, nil
 }
 
 // AnchorBranchAtCommit is the narrow anchor seam RunActor type-asserts. A no-op success is exactly
 // what a blob-only domain needs: the branch token is only a durable identity, never a Git ref.
-func (stubGitAdapter) AnchorBranchAtCommit(context.Context, string, string, string, string, nibexecutor.AuthConfig) error {
+func (stubGitAdapter) AnchorBranchAtCommit(context.Context, string, string, string, string, git.AuthConfig) error {
 	return nil
 }

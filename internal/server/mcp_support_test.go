@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/nib/blob"
@@ -227,23 +226,23 @@ func TestUploadTicket_StatelessSingleUseViaPreallocatedRunID(t *testing.T) {
 
 func TestServer_RespondDecisionRoutesMergeTrapToRunActor(t *testing.T) {
 	trapNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
-	mergeTrap := node.DecisionCard{
+	mergeTrap := run.DecisionCard{
 		CardID:    "card-merge-human",
 		RunID:     "run-trap",
 		NodeAddr:  "merge.main",
 		Epoch:     1,
-		Kind:      node.DecisionKindTrapHuman,
+		Kind:      run.DecisionKindTrapHuman,
 		TrapType:  "human",
 		TrapName:  "approve",
 		Question:  "Approve merge",
-		Status:    node.DecisionStatusPending,
+		Status:    run.DecisionStatusPending,
 		Options:   []string{"approve", "reject"},
 		CreatedAt: trapNow,
 		UpdatedAt: trapNow,
 	}
 	prClosed := mergeTrap
 	prClosed.CardID = "card-pr-closed"
-	prClosed.Kind = node.DecisionKindTrapPRClosed
+	prClosed.Kind = run.DecisionKindTrapPRClosed
 	prClosed.TrapType = "github_pr"
 	prClosed.TrapName = "merge_pr"
 
@@ -252,9 +251,9 @@ func TestServer_RespondDecisionRoutesMergeTrapToRunActor(t *testing.T) {
 		RunID:         "run-trap",
 		Namespace:     "default",
 		Status:        run.RunStatusWaitingHuman,
-		TrapDecisions: []node.DecisionCard{mergeTrap, prClosed},
+		TrapDecisions: []run.DecisionCard{mergeTrap, prClosed},
 	}
-	backend.runTrapCards["merge.main"] = []node.DecisionCard{mergeTrap, prClosed}
+	backend.runTrapCards["merge.main"] = []run.DecisionCard{mergeTrap, prClosed}
 
 	caching := server.NewCachingBackend(backend, server.StateCacheOptions{})
 	srv, _ := newOpsTestServer(t, caching, nil)

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/lonegunmanb/sofa/internal/legacybridge"
 	"io"
 	"maps"
 	"net"
@@ -32,11 +33,9 @@ import (
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	appcfg "github.com/lonegunmanb/sofa/internal/config"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/node/sofahooks"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	"github.com/lonegunmanb/sofa/internal/session"
@@ -267,11 +266,11 @@ func stageITGoTools(launchReq runner.SessionLaunchRequest) error {
 	return nil
 }
 
-func (r *itNodeOutcomeReporter) ReportNodeOutcome(ctx context.Context, report daemon.NodeOutcomeReport) error {
+func (r *itNodeOutcomeReporter) ReportNodeOutcome(ctx context.Context, report runner.NodeOutcomeReport) error {
 	if r.killed != nil && r.killed.Load() {
 		return context.Canceled
 	}
-	stub, err := node.NewClientStubForNode(report.RunID, report.NodeAddr, r.client)
+	stub, err := run.NewClientStubForNode(report.RunID, report.NodeAddr, r.client)
 	if err != nil {
 		return err
 	}
@@ -283,7 +282,7 @@ type itMergeResultReporter struct {
 	client daprclient.Client
 }
 
-func (r *itMergeResultReporter) ReportCandidateResult(ctx context.Context, report daemon.MergeOutcomeReport) error {
+func (r *itMergeResultReporter) ReportCandidateResult(ctx context.Context, report runner.MergeOutcomeReport) error {
 	stub := merge.NewClientStub(report.MergeActorID, r.client)
 	_, err := stub.ReportCandidateResult(ctx, &report)
 	return err
@@ -406,7 +405,7 @@ output "final_branch" {
 				})
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-				return node.NewNodeActor(node.Options{
+				return legacybridge.NewNodeActor(legacybridge.NodeOptions{
 					ClientProvider:    cpClientProvider,
 					SlotRetryInterval: 150 * time.Millisecond,
 					Hooks:             sofahooks.New(),
@@ -502,14 +501,14 @@ output "final_branch" {
 	step2ReleaseCh := make(chan struct{})
 	var worker1Killed atomic.Bool
 
-	wd1, err := daemon.New(daemon.Options{
+	wd1, err := legacybridge.NewWorkerDaemon(legacybridge.WorkerDaemonOptions{
 		ProcessID:         "proc-run-it-1",
 		AppID:             "sofa-worker-it-1",
 		FixedAppID:        "sofa-worker-it-1",
 		MaxConcurrency:    2,
 		Arch:              "linux/amd64",
-		Registry:          daemon.NewDaprRegistryClient(w1Client),
-		PubSub:            daemon.NewDaprPubSubPublisher(w1Client),
+		Registry:          runner.NewDaprRegistryClient(w1Client),
+		PubSub:            runner.NewDaprPubSubPublisher(w1Client),
 		BlobStore:         blobStore,
 		NodeReporter:      &itNodeOutcomeReporter{client: w1Client, killed: &worker1Killed},
 		HeartbeatInterval: 150 * time.Millisecond,
@@ -517,7 +516,7 @@ output "final_branch" {
 		NodeExecutor: &runner.SofaNodeExecutor{
 			BlobStore: blobStore,
 			DepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-				remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(w1Client, req.RunID, req.NodeAddr, req.Epoch)
+				remoteCP, cpErr := run.NewRemoteNodeControlPlaneForNode(w1Client, req.RunID, req.NodeAddr, req.Epoch)
 				if cpErr != nil {
 					return runner.WorkerRunnerDeps{}, cpErr
 				}
@@ -592,16 +591,16 @@ output "final_branch" {
 	worker1Killed.Store(true)
 	close(step2ReleaseCh)
 
-	step1ActorID, err := node.EncodeNodeActorID(runID, "worker.step1")
+	step1ActorID, err := run.EncodeNodeActorID(runID, "worker.step1")
 	require.NoError(t, err)
-	step2ActorID, err := node.EncodeNodeActorID(runID, "worker.step2")
+	step2ActorID, err := run.EncodeNodeActorID(runID, "worker.step2")
 	require.NoError(t, err)
 	_ = runtime.GetActorRuntimeInstanceContext().Deactivate(ctx, run.OperatorActorType, run.GlobalOperatorActorID)
 	_ = runtime.GetActorRuntimeInstanceContext().Deactivate(ctx, run.RunActorType, runID)
 	_ = runtime.GetActorRuntimeInstanceContext().Deactivate(ctx, actorcfg.ActorType, actorcfg.GlobalActorID)
 	_ = runtime.GetActorRuntimeInstanceContext().Deactivate(ctx, registry.ActorType, registry.GlobalActorID)
-	_ = runtime.GetActorRuntimeInstanceContext().Deactivate(ctx, node.ActorType, step1ActorID)
-	_ = runtime.GetActorRuntimeInstanceContext().Deactivate(ctx, node.ActorType, step2ActorID)
+	_ = runtime.GetActorRuntimeInstanceContext().Deactivate(ctx, run.ActorType, step1ActorID)
+	_ = runtime.GetActorRuntimeInstanceContext().Deactivate(ctx, run.ActorType, step2ActorID)
 
 	cpClientRef.Store(nil)
 	require.NoError(t, mgrCP1.Stop(ctx))
@@ -665,14 +664,14 @@ output "final_branch" {
 		step1ReranOnW2    bool
 	)
 
-	wd2, err := daemon.New(daemon.Options{
+	wd2, err := legacybridge.NewWorkerDaemon(legacybridge.WorkerDaemonOptions{
 		ProcessID:         "proc-run-it-2",
 		AppID:             "sofa-worker-it-2",
 		FixedAppID:        "sofa-worker-it-2",
 		MaxConcurrency:    2,
 		Arch:              "linux/amd64",
-		Registry:          daemon.NewDaprRegistryClient(w2Client),
-		PubSub:            daemon.NewDaprPubSubPublisher(w2Client),
+		Registry:          runner.NewDaprRegistryClient(w2Client),
+		PubSub:            runner.NewDaprPubSubPublisher(w2Client),
 		BlobStore:         blobStore,
 		SandboxEngine:     &itSandboxEngine{},
 		NodeReporter:      &itNodeOutcomeReporter{client: w2Client},
@@ -682,7 +681,7 @@ output "final_branch" {
 		NodeExecutor: &runner.SofaNodeExecutor{
 			BlobStore: blobStore,
 			DepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-				remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(w2Client, req.RunID, req.NodeAddr, req.Epoch)
+				remoteCP, cpErr := run.NewRemoteNodeControlPlaneForNode(w2Client, req.RunID, req.NodeAddr, req.Epoch)
 				if cpErr != nil {
 					return runner.WorkerRunnerDeps{}, cpErr
 				}
@@ -754,7 +753,7 @@ output "final_branch" {
 		return st.Status == run.RunStatusSucceeded
 	}, 20*time.Second, 200*time.Millisecond)
 	if !ok {
-		ns2, _ := node.NewClientStub(step2ActorID, cpClient2).GetState(ctx, &node.GetNodeStateReq{})
+		ns2, _ := run.NewClientStub(step2ActorID, cpClient2).GetState(ctx, &run.GetNodeStateReq{})
 		regResp, _ := cpClient2.InvokeActor(ctx, &daprclient.InvokeActorRequest{
 			ActorType: registry.ActorType, ActorID: registry.GlobalActorID, Method: "ListProcesses", Data: []byte(`{}`),
 		})
@@ -782,11 +781,11 @@ output "final_branch" {
 		}
 	}
 	require.NotNil(t, step2Summary)
-	assert.Equal(t, node.StatusSucceeded, step2Summary.Status)
+	assert.Equal(t, run.StatusSucceeded, step2Summary.Status)
 	assert.GreaterOrEqual(t, step2Summary.CurrentEpoch, uint64(2))
 
 	require.NotNil(t, mergeSummary)
-	assert.Equal(t, node.StatusSucceeded, mergeSummary.Status)
+	assert.Equal(t, run.StatusSucceeded, mergeSummary.Status)
 	assert.Equal(t, git.WorkBranchName(runID, "merge.final"), mergeSummary.WorkBranch)
 
 	finalOut, ok := finalState.Outputs["final_branch"]
@@ -892,7 +891,7 @@ func startAfterChainITEnv(
 	runID string,
 	hclBody string,
 	bareDir string,
-	hook func(daemon.ExecuteActionRequest),
+	hook func(runner.ExecuteActionRequest),
 ) *itAfterChainEnv {
 	t.Helper()
 	return startAfterChainITEnvWithOptions(t, ctx, runID, hclBody, bareDir, itAfterChainOptions{hook: hook})
@@ -902,10 +901,10 @@ func startAfterChainITEnv(
 // original behaviour: no observation hooks and no host sandbox on the worker daemon.
 type itAfterChainOptions struct {
 	// hook runs for every real `execute_action` invocation before the daemon handles it.
-	hook func(daemon.ExecuteActionRequest)
+	hook func(runner.ExecuteActionRequest)
 	// onPoll runs for every real `poll_trap` invocation before the daemon handles it, so a
 	// poll-counting test observes the exact number of polls the RunActor dispatched.
-	onPoll func(daemon.PollTrapRequest)
+	onPoll func(runner.PollTrapRequest)
 	// devMode allows `sandbox { runtime = "host" }` steps, which a `trap "probe"` needs when
 	// the probe tool must run without a container runtime.
 	devMode bool
@@ -1013,7 +1012,7 @@ func startAfterChainITEnvWithOptions(
 		})
 	})
 	cpSvc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-		return node.NewNodeActor(node.Options{
+		return legacybridge.NewNodeActor(legacybridge.NodeOptions{
 			ClientProvider:    cpClientProvider,
 			SlotRetryInterval: 150 * time.Millisecond,
 			Hooks:             sofahooks.New(),
@@ -1078,7 +1077,7 @@ func startAfterChainITEnvWithOptions(
 					http.Error(w, "read execute_action body: "+readErr.Error(), http.StatusInternalServerError)
 					return
 				}
-				var actionReq daemon.ExecuteActionRequest
+				var actionReq runner.ExecuteActionRequest
 				if unmarshalErr := json.Unmarshal(raw, &actionReq); unmarshalErr != nil {
 					http.Error(w, "decode execute_action body: "+unmarshalErr.Error(), http.StatusBadRequest)
 					return
@@ -1101,7 +1100,7 @@ func startAfterChainITEnvWithOptions(
 					http.Error(w, "read poll_trap body: "+readErr.Error(), http.StatusInternalServerError)
 					return
 				}
-				var pollReq daemon.PollTrapRequest
+				var pollReq runner.PollTrapRequest
 				if unmarshalErr := json.Unmarshal(raw, &pollReq); unmarshalErr != nil {
 					http.Error(w, "decode poll_trap body: "+unmarshalErr.Error(), http.StatusBadRequest)
 					return
@@ -1128,15 +1127,15 @@ func startAfterChainITEnvWithOptions(
 	wClient, err := wMgr.Start(ctx)
 	require.NoError(t, err)
 
-	wd, err := daemon.New(daemon.Options{
+	wd, err := legacybridge.NewWorkerDaemon(legacybridge.WorkerDaemonOptions{
 		ProcessID:           "proc-after-chain-it",
 		AppID:               workerAppID,
 		FixedAppID:          workerAppID,
 		DevMode:             opts.devMode,
 		MaxConcurrency:      2,
 		Arch:                "linux/amd64",
-		Registry:            daemon.NewDaprRegistryClient(wClient),
-		PubSub:              daemon.NewDaprPubSubPublisher(wClient),
+		Registry:            runner.NewDaprRegistryClient(wClient),
+		PubSub:              runner.NewDaprPubSubPublisher(wClient),
 		BlobStore:           blobStore,
 		GitAdapter:          decorateGitAdapter(git.NewCLIAdapter(git.CLIAdapterOptions{})),
 		ActionGitHubAPIBase: opts.actionGitHubAPIBase,
@@ -1149,7 +1148,7 @@ func startAfterChainITEnvWithOptions(
 		NodeExecutor: &runner.SofaNodeExecutor{
 			BlobStore: blobStore,
 			DepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-				remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(wClient, req.RunID, req.NodeAddr, req.Epoch)
+				remoteCP, cpErr := run.NewRemoteNodeControlPlaneForNode(wClient, req.RunID, req.NodeAddr, req.Epoch)
 				if cpErr != nil {
 					return runner.WorkerRunnerDeps{}, cpErr
 				}
@@ -1307,11 +1306,11 @@ output "pushed_sha" {
 	step := host.AfterSteps[0]
 	assert.Equal(t, 0, step.Index)
 	assert.Equal(t, "action.git_push.release", step.Address)
-	assert.Equal(t, node.StatusSucceeded, step.Status)
+	assert.Equal(t, run.StatusSucceeded, step.Status)
 	assert.Equal(t, "after-chain/release", step.UpdatedBranch)
 	assert.NotEmpty(t, step.UpdatedSHA)
 	require.NotNil(t, step.Output, "a successful step must persist its evaluated output")
-	assert.Equal(t, node.StatusSucceeded, host.Status)
+	assert.Equal(t, run.StatusSucceeded, host.Status)
 	assert.Equal(t, "after-chain/release", host.WorkBranch)
 	assert.Equal(t, step.UpdatedSHA, host.CommitSHA)
 
@@ -1335,13 +1334,13 @@ output "pushed_sha" {
 	}
 
 	// The read-model mirror on the worker's NodeActor reflects the authoritative chain.
-	nodeActorID, err := node.EncodeNodeActorID(runID, "worker.step1")
+	nodeActorID, err := run.EncodeNodeActorID(runID, "worker.step1")
 	require.NoError(t, err)
-	nodeState, err := node.NewClientStub(nodeActorID, env.cpClient).GetState(ctx, &node.GetNodeStateReq{})
+	nodeState, err := run.NewClientStub(nodeActorID, env.cpClient).GetState(ctx, &run.GetNodeStateReq{})
 	require.NoError(t, err)
 	require.Len(t, nodeState.AfterSteps, 1, "the NodeActor read model must mirror after_steps")
 	assert.Equal(t, "action.git_push.release", nodeState.AfterSteps[0].Address)
-	assert.Equal(t, node.StatusSucceeded, nodeState.AfterSteps[0].Status)
+	assert.Equal(t, run.StatusSucceeded, nodeState.AfterSteps[0].Status)
 	assert.Equal(t, "after-chain/release", nodeState.AfterSteps[0].UpdatedBranch)
 }
 
@@ -1400,7 +1399,7 @@ worker "step1" {
 	var invocationMu sync.Mutex
 	var stepOrder []int
 
-	hook := func(req daemon.ExecuteActionRequest) {
+	hook := func(req runner.ExecuteActionRequest) {
 		invocationMu.Lock()
 		stepOrder = append(stepOrder, req.StepIndex)
 		invocationMu.Unlock()
@@ -1442,9 +1441,9 @@ worker "step1" {
 
 	pausedHost := itAfterChainHostSummary(t, env, "worker.step1")
 	require.Len(t, pausedHost.AfterSteps, 2)
-	assert.Equal(t, node.StatusSucceeded, pausedHost.AfterSteps[0].Status,
+	assert.Equal(t, run.StatusSucceeded, pausedHost.AfterSteps[0].Status,
 		"a completed step must survive the pause")
-	assert.Equal(t, node.StatusPending, pausedHost.AfterSteps[1].Status,
+	assert.Equal(t, run.StatusPending, pausedHost.AfterSteps[1].Status,
 		"the not-yet-dispatched step must stay PENDING")
 
 	// No new step may be dispatched while the run is parked.
@@ -1465,8 +1464,8 @@ worker "step1" {
 
 	resumedHost := itAfterChainHostSummary(t, env, "worker.step1")
 	require.Len(t, resumedHost.AfterSteps, 2)
-	assert.Equal(t, node.StatusSucceeded, resumedHost.AfterSteps[0].Status)
-	assert.Equal(t, node.StatusSucceeded, resumedHost.AfterSteps[1].Status)
+	assert.Equal(t, run.StatusSucceeded, resumedHost.AfterSteps[0].Status)
+	assert.Equal(t, run.StatusSucceeded, resumedHost.AfterSteps[1].Status)
 	assert.Equal(t, "after-chain/second", resumedHost.WorkBranch,
 		"the last non-empty (branch, sha) pair must win")
 	assert.Equal(t, itBareRevParse(t, env.bareDir, "refs/heads/after-chain/second"), resumedHost.CommitSHA)
@@ -1551,7 +1550,7 @@ output "trap_host_branch" {
 	var pollTimes []time.Time
 	env := startAfterChainITEnvWithOptions(t, ctx, runID, hclBody, bareDir, itAfterChainOptions{
 		devMode: true,
-		onPoll: func(req daemon.PollTrapRequest) {
+		onPoll: func(req runner.PollTrapRequest) {
 			pollMu.Lock()
 			defer pollMu.Unlock()
 			pollTimes = append(pollTimes, time.Now())
@@ -1576,7 +1575,7 @@ output "trap_host_branch" {
 	// t=0: the arm poll really crossed daprd, ran the probe tool once and parked the step.
 	require.Eventually(t, func() bool {
 		step, ok := afterStep()
-		return ok && step.Status == node.StatusArmed && step.LastObserved == "pending"
+		return ok && step.Status == run.StatusArmed && step.LastObserved == "pending"
 	}, 90*time.Second, 200*time.Millisecond,
 		"the arm poll must park the trap as ARMED with a WAITING observation")
 
@@ -1596,14 +1595,14 @@ output "trap_host_branch" {
 	// A WAITING probe keeps the step armed and the run unfinished; only the reminder may poll.
 	require.Never(t, func() bool {
 		step, found := afterStep()
-		return found && step.Status != node.StatusArmed
+		return found && step.Status != run.StatusArmed
 	}, 2*time.Second, 200*time.Millisecond, "a WAITING probe must never settle the step")
 
 	require.NoError(t, os.WriteFile(markerPath, []byte("ready\n"), 0o644))
 
 	require.Eventually(t, func() bool {
 		step, found := afterStep()
-		return found && step.Status == node.StatusSucceeded
+		return found && step.Status == run.StatusSucceeded
 	}, 60*time.Second, 200*time.Millisecond,
 		"a real periodic reminder must poll again and adopt the PASS")
 
@@ -1619,7 +1618,7 @@ output "trap_host_branch" {
 
 	settled, ok := afterStep()
 	require.True(t, ok)
-	assert.Equal(t, node.StatusSucceeded, settled.Status)
+	assert.Equal(t, run.StatusSucceeded, settled.Status)
 	assert.Equal(t, "ready", settled.LastObserved)
 
 	pollMu.Lock()
@@ -1635,7 +1634,7 @@ func startAfterChainITEnvWithRepoURL(
 	ctx context.Context,
 	runID string,
 	hclTemplate string,
-	hook func(daemon.ExecuteActionRequest),
+	hook func(runner.ExecuteActionRequest),
 ) *itAfterChainEnv {
 	t.Helper()
 	bareDir, _ := initBareRepoForRunIT(t)
@@ -1745,7 +1744,7 @@ output "final_commit" {
 	}, 90*time.Second, 250*time.Millisecond, "the serialized_worker rolling chain never finished")
 
 	parent := itAfterChainHostSummary(t, env, "serialized_worker.impl")
-	require.Equal(t, node.StatusSucceeded, parent.Status, "the coordinator must succeed once the last slice did")
+	require.Equal(t, run.StatusSucceeded, parent.Status, "the coordinator must succeed once the last slice did")
 	require.Len(t, parent.Slices, 2, "both slices must be reported on the coordinator record")
 
 	mu.Lock()
@@ -1757,8 +1756,8 @@ output "final_commit" {
 	require.True(t, sawFile, "slice-1 must read the file published by slice-0")
 
 	first, second := parent.Slices[0], parent.Slices[1]
-	assert.Equal(t, node.StatusSucceeded, first.Status)
-	assert.Equal(t, node.StatusSucceeded, second.Status)
+	assert.Equal(t, run.StatusSucceeded, first.Status)
+	assert.Equal(t, run.StatusSucceeded, second.Status)
 	require.NotEmpty(t, first.CommitSHA, "slice-0 must publish a commit")
 	assert.Equal(t, first.CommitSHA, second.BaseSHA,
 		"slice-1 must be dispatched from slice-0's published commit, never an independently resolved branch tip")

@@ -21,7 +21,7 @@ import (
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
 	mergedomain "github.com/lonegunmanb/sofa/internal/actor/merge/domain"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/actor/relay"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
@@ -778,7 +778,7 @@ func (s *daprReminderScheduler) UnregisterSlotRetryReminder(ctx context.Context,
 type ClientStub struct {
 	ActorID               string
 	EnqueueCandidate      func(context.Context, *mergetypes.EnqueueCandidateReq) (*mergetypes.EnqueueCandidateResp, error)
-	ReportCandidateResult func(context.Context, *daemon.MergeOutcomeReport) (*mergetypes.ReportCandidateResultResp, error)
+	ReportCandidateResult func(context.Context, *runner.MergeOutcomeReport) (*mergetypes.ReportCandidateResultResp, error)
 	CancelByRun           func(context.Context, *mergetypes.CancelByRunReq) (*mergetypes.CancelByRunResp, error)
 	GetState              func(context.Context, *mergetypes.GetMergeStateReq) (*mergetypes.GetMergeStateResp, error)
 	Recover               func(context.Context, *mergetypes.RecoverReq) (*mergetypes.RecoverResp, error)

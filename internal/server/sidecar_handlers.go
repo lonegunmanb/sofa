@@ -11,9 +11,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
-	runner "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
+	runnerpkg "github.com/lonegunmanb/sofa/internal/worker/runner"
 )
 
 // Coded error codes of the read-only sidecar control plane (slice 172). The set is frozen: the CLI
@@ -106,7 +104,7 @@ func (s *Server) resolveSidecarTarget(ctx context.Context, runID, nodeAddr strin
 		return sidecarResolution{}
 	}
 	workerAppID := strings.TrimSpace(nodeState.WorkerAppID)
-	if nodeState.Status != node.StatusRunning || workerAppID == "" || nodeState.CurrentEpoch == 0 {
+	if nodeState.Status != run.StatusRunning || workerAppID == "" || nodeState.CurrentEpoch == 0 {
 		return sidecarResolution{}
 	}
 	return sidecarResolution{
@@ -124,7 +122,7 @@ func (s *Server) resolveSidecarTarget(ctx context.Context, runID, nodeAddr strin
 // a business rejection carried inside a successful RPC; anything else is a transport failure and can
 // only mean the owning worker daemon is unreachable.
 func decodeSidecarError(w http.ResponseWriter, err error) {
-	var rpcErr *daemon.SidecarRPCError
+	var rpcErr *runnerpkg.SidecarRPCError
 	if !errors.As(err, &rpcErr) {
 		writeCodedJSONError(w, http.StatusServiceUnavailable, codeWorkerUnavailable, err.Error())
 		return
@@ -134,15 +132,15 @@ func decodeSidecarError(w http.ResponseWriter, err error) {
 		msg = rpcErr.Error()
 	}
 	switch rpcErr.Code {
-	case daemon.SidecarErrorInvalidArgument:
+	case runnerpkg.SidecarErrorInvalidArgument:
 		writeCodedJSONError(w, http.StatusBadRequest, codeInvalidArgument, msg)
-	case daemon.SidecarErrorSessionNotFound:
+	case runnerpkg.SidecarErrorSessionNotFound:
 		writeCodedJSONError(w, http.StatusNotFound, codeSessionNotFound, msg)
-	case daemon.SidecarErrorNodeNotRunning:
+	case runnerpkg.SidecarErrorNodeNotRunning:
 		writeCodedJSONError(w, http.StatusConflict, codeNodeNotRunning, msg)
-	case daemon.SidecarErrorBusy:
+	case runnerpkg.SidecarErrorBusy:
 		writeCodedJSONError(w, http.StatusConflict, codeSidecarBusy, msg)
-	case daemon.SidecarErrorUnsupported:
+	case runnerpkg.SidecarErrorUnsupported:
 		writeCodedJSONError(w, http.StatusUnprocessableEntity, codeUnsupportedCapability, msg)
 	default:
 		writeCodedJSONError(w, http.StatusServiceUnavailable, codeWorkerUnavailable, msg)
@@ -188,13 +186,13 @@ func (s *Server) handleSidecarAsk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	role := strings.ToLower(strings.TrimSpace(body.SessionRole))
-	if role != "" && role != runner.SidecarRoleWork && role != runner.SidecarRoleQC {
+	if role != "" && role != runnerpkg.SidecarRoleWork && role != runnerpkg.SidecarRoleQC {
 		writeCodedJSONError(w, http.StatusBadRequest, codeInvalidArgument,
-			fmt.Sprintf("session_role must be empty, %q or %q", runner.SidecarRoleWork, runner.SidecarRoleQC))
+			fmt.Sprintf("session_role must be empty, %q or %q", runnerpkg.SidecarRoleWork, runnerpkg.SidecarRoleQC))
 		return
 	}
 
-	resp, err := s.cfg.Backend.SidecarAsk(r.Context(), res.target.workerAppID, daemon.SidecarAskRequest{
+	resp, err := s.cfg.Backend.SidecarAsk(r.Context(), res.target.workerAppID, runnerpkg.SidecarAskRequest{
 		RunID:       res.target.runID,
 		NodeAddr:    res.target.nodeAddr,
 		Epoch:       res.target.epoch,
@@ -221,7 +219,7 @@ func (s *Server) handleSidecarGet(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, emptySidecarGetResponse())
 		return
 	}
-	resp, err := s.cfg.Backend.SidecarGet(r.Context(), res.target.workerAppID, daemon.SidecarGetRequest{
+	resp, err := s.cfg.Backend.SidecarGet(r.Context(), res.target.workerAppID, runnerpkg.SidecarGetRequest{
 		RunID:    res.target.runID,
 		NodeAddr: res.target.nodeAddr,
 		Epoch:    res.target.epoch,
@@ -231,7 +229,7 @@ func (s *Server) handleSidecarGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if resp.Roles == nil {
-		resp.Roles = []daemon.SidecarSessionStatus{}
+		resp.Roles = []runnerpkg.SidecarSessionStatus{}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -245,10 +243,10 @@ func (s *Server) handleSidecarReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !res.servable {
-		writeJSON(w, http.StatusOK, daemon.SidecarResetResponse{Closed: false})
+		writeJSON(w, http.StatusOK, runnerpkg.SidecarResetResponse{Closed: false})
 		return
 	}
-	resp, err := s.cfg.Backend.SidecarReset(r.Context(), res.target.workerAppID, daemon.SidecarResetRequest{
+	resp, err := s.cfg.Backend.SidecarReset(r.Context(), res.target.workerAppID, runnerpkg.SidecarResetRequest{
 		RunID:    res.target.runID,
 		NodeAddr: res.target.nodeAddr,
 		Epoch:    res.target.epoch,
@@ -262,11 +260,11 @@ func (s *Server) handleSidecarReset(w http.ResponseWriter, r *http.Request) {
 
 // emptySidecarGetResponse is the optimistic-empty projection of a node that cannot serve a sidecar:
 // the caller learns the capability is absent instead of receiving an error it must special-case.
-func emptySidecarGetResponse() daemon.SidecarGetResponse {
-	return daemon.SidecarGetResponse{
+func emptySidecarGetResponse() runnerpkg.SidecarGetResponse {
+	return runnerpkg.SidecarGetResponse{
 		Running:   false,
 		Supported: false,
-		Roles:     []daemon.SidecarSessionStatus{},
-		Turns:     []daemon.SidecarTurnRecord{},
+		Roles:     []runnerpkg.SidecarSessionStatus{},
+		Turns:     []runnerpkg.SidecarTurnRecord{},
 	}
 }

@@ -12,8 +12,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -171,13 +170,13 @@ func TestRunActor_AsyncPendingGitOpKeepsNodePendingAndNeverPersistsPlaintextSecr
 	require.Eventually(t, func() bool {
 		h.pumpAsync(t, "anchor_progress")
 		persisted := persistedNodeRecord(t, loadPersistedRunStateMap(t, h.runSM), "worker.slow")
-		require.NotEqual(t, string(node.StatusQueuedSlot), persisted["status"],
+		require.NotEqual(t, string(run.StatusQueuedSlot), persisted["status"],
 			"a node whose base anchor is still unpublished must never enter QUEUED_SLOT")
 		return h.nodeCtrl.snapshot(h.runID, "worker.fast").startCalls > 0
 	}, 10*time.Second, 2*time.Millisecond, "the fast sibling must be dispatched while the slow anchor is in flight")
 
 	slowPersisted := persistedNodeRecord(t, loadPersistedRunStateMap(t, h.runSM), "worker.slow")
-	assert.Equal(t, string(node.StatusPending), slowPersisted["status"],
+	assert.Equal(t, string(run.StatusPending), slowPersisted["status"],
 		"the node suspended on its anchor publication must stay PENDING")
 	pending, ok := slowPersisted["pending_git_op"].(map[string]any)
 	require.True(t, ok, "the suspension must be persisted so a restart can resume it")
@@ -266,7 +265,7 @@ func TestRunActor_ZeroCandidateMergeWaitsForAsyncAnchorBeforeSucceeding(t *testi
 
 	h.pumpAsync(t, "merge_anchor")
 	mergeRec := persistedNodeRecord(t, loadPersistedRunStateMap(t, h.runSM), "merge.integrate")
-	assert.Equal(t, string(node.StatusPending), mergeRec["status"])
+	assert.Equal(t, string(run.StatusPending), mergeRec["status"])
 	assert.NotContains(t, mergeRec, "base_anchor_published")
 	pending, ok := mergeRec["pending_git_op"].(map[string]any)
 	require.True(t, ok, "the merge suspension must be persisted")
@@ -277,7 +276,7 @@ func TestRunActor_ZeroCandidateMergeWaitsForAsyncAnchorBeforeSucceeding(t *testi
 		h.pumpAsync(t, "merge_anchor_done")
 		state := loadPersistedRunStateMap(t, h.runSM)
 		rec := persistedNodeRecord(t, state, "merge.integrate")
-		return rec["status"] == string(node.StatusSucceeded)
+		return rec["status"] == string(run.StatusSucceeded)
 	}, 10*time.Second, 2*time.Millisecond,
 		"the zero-candidate merge must converge once BaseAnchorPublished is latched")
 
@@ -519,7 +518,7 @@ type asyncFaultNodeController struct {
 	completeBranch string
 }
 
-func (c *asyncFaultNodeController) StartOrResume(ctx context.Context, runID, addr string, req *node.StartOrResumeReq) (*node.StartOrResumeResp, error) {
+func (c *asyncFaultNodeController) StartOrResume(ctx context.Context, runID, addr string, req *run.StartOrResumeReq) (*run.StartOrResumeResp, error) {
 	if c.failAddr != "" && addr == c.failAddr {
 		return nil, c.transientErr
 	}
@@ -571,12 +570,12 @@ func TestRunActor_ConcurrentDispatchesIsolateErrorsAndNeverRegressFastCompletedN
 
 	state := loadPersistedRunStateMap(t, h.runSM)
 	w02 := persistedNodeRecord(t, state, "worker.w02")
-	assert.Equal(t, string(node.StatusSucceeded), w02["status"],
+	assert.Equal(t, string(run.StatusSucceeded), w02["status"],
 		"a node that reported SUCCEEDED before the write-back must never regress to QUEUED_SLOT")
 	assert.Equal(t, shaW1, w02["commit_sha"])
 
 	w01 := persistedNodeRecord(t, state, "worker.w01")
-	assert.Equal(t, string(node.StatusPending), w01["status"],
+	assert.Equal(t, string(run.StatusPending), w01["status"],
 		"a transient StartOrResume error returns the node to PENDING for the next pass")
 	assert.Contains(t, w01["error_message"], "transient actor RPC failure")
 	assert.NotEqual(t, string(run.RunStatusFailed), state["status"],
@@ -661,7 +660,7 @@ func TestRunActor_AsyncTrapPollPersistsReplyAndWakes(t *testing.T) {
 	}, 10*time.Second, 2*time.Millisecond, "the poll must be dispatched through the TaskDispatcher")
 	assert.Zero(t, h.actionDisp.pollCount(), "async mode must never poll the worker inline")
 
-	reply := stampPollResponse(poll.Req, daemon.PollTrapResponse{State: "PASS"})
+	reply := stampPollResponse(poll.Req, runner.PollTrapResponse{State: "PASS"})
 	resp, err := h.runActor.OnTrapPollResult(h.ctx, &run.TrapPollResultReq{
 		RunID:        h.runID,
 		HostNodeAddr: poll.HostNodeAddr,
@@ -676,7 +675,7 @@ func TestRunActor_AsyncTrapPollPersistsReplyAndWakes(t *testing.T) {
 	require.NotNil(t, resp)
 	require.True(t, resp.Accepted, resp.ErrorMessage)
 
-	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusSucceeded)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusSucceeded)
 	reasons := make([]string, 0, len(pub.wakeSnapshot()))
 	for _, wake := range pub.wakeSnapshot() {
 		reasons = append(reasons, wake.Reason)
@@ -729,7 +728,7 @@ trap "human" "review" {
 	sliceOne := serializedAddr("one")
 	h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
 	h.pumpAsync(t, "node_event")
-	awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
+	awaitAfterStepStatus(t, h, sliceOne, 0, run.StatusWaitingHuman)
 	require.NotNil(t, pendingTrapCard(h, sliceOne))
 
 	advanceBefore := len(h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls)

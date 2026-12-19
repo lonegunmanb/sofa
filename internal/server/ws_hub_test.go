@@ -19,8 +19,8 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 )
 
@@ -41,7 +41,7 @@ func TestWSHubTopicFilterDropsUnsubscribedTopics(t *testing.T) {
 	require.True(t, ok)
 
 	for i := 0; i < 1000; i++ {
-		hub.Publish(WSEvent{Topic: daemon.EventsTopic, Type: "assistant_message_delta", Payload: json.RawMessage(`{}`)})
+		hub.Publish(WSEvent{Topic: runner.EventsTopic, Type: "assistant_message_delta", Payload: json.RawMessage(`{}`)})
 	}
 	hub.Publish(WSEvent{Topic: run.DefaultRunEventsTopic, Type: "run_status:RUNNING", Payload: json.RawMessage(`{}`)})
 
@@ -79,7 +79,7 @@ func TestWSHubOverflowDropsStreamingDeltasWithoutKicking(t *testing.T) {
 		if i%2 == 1 {
 			typ = "tool_shell_output"
 		}
-		hub.Publish(WSEvent{Topic: daemon.EventsTopic, Type: typ, Payload: json.RawMessage(`{}`)})
+		hub.Publish(WSEvent{Topic: runner.EventsTopic, Type: typ, Payload: json.RawMessage(`{}`)})
 	}
 
 	assert.False(t, cancelled.Load(), "dropping streaming deltas must not kick the subscriber")
@@ -128,9 +128,9 @@ func TestWSHubSubscribeParsesTopicList(t *testing.T) {
 		{name: "whitespace only", raw: "   ", want: nil},
 		{name: "comma separated with blanks", raw: " sofa.run.events , ,sofa-events ", want: map[string]struct{}{
 			run.DefaultRunEventsTopic: {},
-			daemon.EventsTopic:        {},
+			runner.EventsTopic:        {},
 		}},
-		{name: "duplicates collapse", raw: "sofa-events,sofa-events", want: map[string]struct{}{daemon.EventsTopic: {}}},
+		{name: "duplicates collapse", raw: "sofa-events,sofa-events", want: map[string]struct{}{runner.EventsTopic: {}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -194,7 +194,7 @@ func TestWebSocketTopicsQueryFilter(t *testing.T) {
 	require.NoError(t, conn.Ping(ctx), "the WebSocket must be subscribed before publishing")
 
 	for i := 0; i < 1000; i++ {
-		srv.hub.Publish(WSEvent{Topic: daemon.EventsTopic, Type: "assistant_message_delta", Payload: json.RawMessage(`{}`)})
+		srv.hub.Publish(WSEvent{Topic: runner.EventsTopic, Type: "assistant_message_delta", Payload: json.RawMessage(`{}`)})
 	}
 	srv.hub.Publish(WSEvent{Topic: run.DefaultRunEventsTopic, Type: "run_status:RUNNING", Payload: json.RawMessage(`{}`)})
 

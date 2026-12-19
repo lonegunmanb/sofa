@@ -9,7 +9,6 @@ import (
 	"time"
 
 	gitx "github.com/lonegunmanb/sofa/internal/git/substrate"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibartifact "github.com/lonegunmanb/sofa/nib/artifact"
@@ -248,11 +247,11 @@ func nibTerminalCheckStatus(rec *nodeStateRecord) bool {
 		return false
 	}
 	switch rec.Status {
-	case node.StatusQueuedSlot, node.StatusRunning:
+	case StatusQueuedSlot, StatusRunning:
 		return true
-	case node.StatusPending:
+	case StatusPending:
 		return rec.SubmitUnconfirmed || rec.ResumeInFlight || rec.TerminalAckPending
-	case node.StatusSucceeded, node.StatusFailed:
+	case StatusSucceeded, StatusFailed:
 		return rec.TerminalAckPending || rec.TerminalAdoptedGen != nibNodeGeneration(rec)
 	default:
 		return rec.TerminalAckPending
@@ -352,7 +351,7 @@ func (a *RunActor) markNibResultUnknown(ctx context.Context, check nibTerminalCh
 		return nil
 	}
 	msg := nibResultUnknownMessage(reason)
-	rec.Status = node.StatusFailed
+	rec.Status = StatusFailed
 	rec.ResultUnknown = true
 	rec.ErrorMessage = msg
 	rec.SubmitUnconfirmed = false
@@ -377,7 +376,7 @@ func (a *RunActor) resetNibTaskForReauthorize(ctx context.Context, check nibTerm
 		rec.TerminalAckPending || rec.ResultUnknown {
 		return nil
 	}
-	rec.Status = node.StatusPending
+	rec.Status = StatusPending
 	rec.SubmitUnconfirmed = false
 	rec.ResumeInFlight = false
 	rec.ReauthorizedAt = a.nibClock()
@@ -490,22 +489,22 @@ func applyNibTerminalAdoptionLocked(cur *persistedRunState, rec *nodeStateRecord
 			rec.WorkBranch = gitx.WorkBranchName(runBranchNamespaces, cur.RunID, rec.CanonicalAddress)
 			rec.CommitSHA = ""
 			rec.WorkPromotionPending = true
-			rec.Status = node.StatusRunning
+			rec.Status = StatusRunning
 		} else {
-			rec.Status = node.StatusSucceeded
+			rec.Status = StatusSucceeded
 		}
 		rec.ErrorMessage = ""
 	case model.TaskStatusCanceled:
-		rec.Status = node.StatusFailed
+		rec.Status = StatusFailed
 		rec.ErrorMessage = "nib task canceled"
 	default:
-		rec.Status = node.StatusFailed
+		rec.Status = StatusFailed
 		rec.ErrorMessage = strings.TrimSpace(ad.FailureReport)
 		if rec.ErrorMessage == "" {
 			rec.ErrorMessage = "nib task failed"
 		}
 	}
-	if rec.Status == node.StatusFailed && !isDivergeCandidateRecord(rec) &&
+	if rec.Status == StatusFailed && !isDivergeCandidateRecord(rec) &&
 		!cur.ManualPaused && cur.Status == RunStatusRunning {
 		cur.Status = RunStatusFailed
 		cur.ErrorMessage = fmt.Sprintf("node %s failed: %s", ad.NodeAddr, rec.ErrorMessage)
@@ -562,7 +561,7 @@ func (a *RunActor) markNibTerminalAcked(ctx context.Context, taskID string, gene
 func (b *NibTaskBridge) reauthorizeNibWorker(
 	ctx context.Context,
 	generation, epoch uint64,
-	req *node.StartOrResumeReq,
+	req *StartOrResumeReq,
 	candidateID string,
 ) (*task.SubmitTaskResp, string, error) {
 	spec, err := b.buildWorkerTaskSpec(generation, epoch, req, candidateID)
@@ -660,7 +659,7 @@ func applyNibReworkSourceResetLocked(rec *nodeStateRecord, advance mergeReworkAd
 	if strings.TrimSpace(advance.baseSHA) != "" {
 		rec.BaseSHA = advance.baseSHA
 	}
-	rec.Status = node.StatusPending
+	rec.Status = StatusPending
 	rec.Result = nil
 	rec.Artifacts = nil
 	rec.CommitSHA = ""

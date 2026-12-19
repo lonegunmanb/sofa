@@ -10,8 +10,7 @@ import (
 
 	"github.com/dapr/go-sdk/actor"
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
+	gitpkg "github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -97,14 +96,14 @@ func (m *probeStateManager) seed(t *testing.T, stateName string, value any) {
 	require.NoError(t, m.Save(context.Background()))
 }
 
-// probeGitAdapter satisfies executor.GitAdapter by embedding the interface: these tests only exercise the
+// probeGitAdapter satisfies gitpkg.GitAdapter by embedding the interface: these tests only exercise the
 // paths the dispatcher actually calls.
 type probeGitAdapter struct {
-	executor.GitAdapter
+	gitpkg.GitAdapter
 	mu         sync.Mutex
 	resolved   []string
 	anchored   []string
-	auths      []executor.AuthConfig
+	auths      []gitpkg.AuthConfig
 	resolveFn  func(repoURL, ref string) (string, error)
 	anchorErr  error
 	branchTips map[string]string
@@ -113,7 +112,7 @@ type probeGitAdapter struct {
 	maxActive  int
 }
 
-func (p *probeGitAdapter) ResolveBranchSHA(_ context.Context, repoURL, ref string, auth executor.AuthConfig) (string, error) {
+func (p *probeGitAdapter) ResolveBranchSHA(_ context.Context, repoURL, ref string, auth gitpkg.AuthConfig) (string, error) {
 	p.mu.Lock()
 	p.resolved = append(p.resolved, repoURL+"@"+ref)
 	p.auths = append(p.auths, auth)
@@ -124,7 +123,7 @@ func (p *probeGitAdapter) ResolveBranchSHA(_ context.Context, repoURL, ref strin
 	return "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678", nil
 }
 
-func (p *probeGitAdapter) AnchorBranchAtCommit(_ context.Context, repoURL, baseSHA, targetBranch, expectedOldSHA string, auth executor.AuthConfig) error {
+func (p *probeGitAdapter) AnchorBranchAtCommit(_ context.Context, repoURL, baseSHA, targetBranch, expectedOldSHA string, auth gitpkg.AuthConfig) error {
 	p.mu.Lock()
 	p.anchored = append(p.anchored, baseSHA+"->"+targetBranch)
 	p.auths = append(p.auths, auth)
@@ -143,7 +142,7 @@ func (p *probeGitAdapter) AnchorBranchAtCommit(_ context.Context, repoURL, baseS
 	return p.anchorErr
 }
 
-func (p *probeGitAdapter) BranchContainsSHA(_ context.Context, repoURL, remoteBranch, targetSHA string, _ executor.AuthConfig) (string, bool, error) {
+func (p *probeGitAdapter) BranchContainsSHA(_ context.Context, repoURL, remoteBranch, targetSHA string, _ gitpkg.AuthConfig) (string, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	tip := p.branchTips[remoteBranch]
@@ -167,14 +166,14 @@ func (p *probeConfigManager) ResolveForNode(_ context.Context, req *actorcfg.Res
 
 type probeNodeController struct {
 	NodeController
-	recordAfterSteps func(ctx context.Context, runID, canon string, req *node.RecordAfterStepsReq)
+	recordAfterSteps func(ctx context.Context, runID, canon string, req *RecordAfterStepsReq)
 }
 
-func (p *probeNodeController) RecordAfterSteps(ctx context.Context, runID, canon string, req *node.RecordAfterStepsReq) (*node.RecordAfterStepsResp, error) {
+func (p *probeNodeController) RecordAfterSteps(ctx context.Context, runID, canon string, req *RecordAfterStepsReq) (*RecordAfterStepsResp, error) {
 	if p.recordAfterSteps != nil {
 		p.recordAfterSteps(ctx, runID, canon, req)
 	}
-	return &node.RecordAfterStepsResp{}, nil
+	return &RecordAfterStepsResp{}, nil
 }
 
 // probeRelayPublisher flips the actor into async mode without binding a Dapr client.
@@ -265,13 +264,13 @@ func TestRunActor_OnAfterStepResultUnlocksBeforeMirroringToNodeActor(t *testing.
 				Address:          "worker.w1",
 				CanonicalAddress: "worker.w1",
 				Kind:             "worker",
-				Status:           node.StatusRunning,
+				Status:           StatusRunning,
 				CurrentEpoch:     1,
 				AfterSteps: []AfterStepRecord{{
 					Index:   0,
 					Address: "action.tool.publish",
 					Kind:    AfterKindAction,
-					Status:  node.StatusRunning,
+					Status:  StatusRunning,
 				}},
 			},
 		},
@@ -281,7 +280,7 @@ func TestRunActor_OnAfterStepResultUnlocksBeforeMirroringToNodeActor(t *testing.
 	var muFree bool
 	var mirroredRunID, mirroredCanon string
 	var mirroredSteps int
-	ctrl := &probeNodeController{recordAfterSteps: func(ctx context.Context, gotRunID, canon string, req *node.RecordAfterStepsReq) {
+	ctrl := &probeNodeController{recordAfterSteps: func(ctx context.Context, gotRunID, canon string, req *RecordAfterStepsReq) {
 		mirroredRunID = gotRunID
 		mirroredCanon = canon
 		mirroredSteps = len(req.AfterSteps)
@@ -343,7 +342,7 @@ func TestRunActor_GitTaskResultStaleTokenIsIgnored(t *testing.T) {
 			"worker.w1": {
 				CanonicalAddress: "worker.w1",
 				Kind:             "worker",
-				Status:           node.StatusPending,
+				Status:           StatusPending,
 				CurrentEpoch:     4,
 				BaseSHA:          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 				BaseAnchorRef:    "sofa/base/run-git-stale/worker.w1",
@@ -421,7 +420,7 @@ func TestRunActor_GitTaskResultFailureFailsRun(t *testing.T) {
 			"worker.w1": {
 				CanonicalAddress: "worker.w1",
 				Kind:             "worker",
-				Status:           node.StatusPending,
+				Status:           StatusPending,
 				CurrentEpoch:     2,
 				PendingGitOp: &PendingGitOpRecord{
 					Kind: GitOpResolveRef, Token: "tok-1", NodeEpoch: 2,
@@ -439,11 +438,11 @@ func TestRunActor_GitTaskResultFailureFailsRun(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, resp.Accepted)
 	assert.Equal(t, RunStatusFailed, resp.RunStatus)
-	assert.Equal(t, node.StatusFailed, resp.NodeStatus)
+	assert.Equal(t, StatusFailed, resp.NodeStatus)
 
 	st := probeLoadState(t, sm)
 	assert.Equal(t, RunStatusFailed, st.Status)
-	assert.Equal(t, node.StatusFailed, st.Nodes["worker.w1"].Status)
+	assert.Equal(t, StatusFailed, st.Nodes["worker.w1"].Status)
 	assert.Contains(t, st.ErrorMessage, "remote unreachable")
 	assert.Nil(t, st.Nodes["worker.w1"].PendingGitOp)
 }
@@ -594,13 +593,13 @@ func TestRunActor_OnTrapPollResultTransportFailureClearsInFlight(t *testing.T) {
 			"worker.w1": {
 				CanonicalAddress: "worker.w1",
 				Kind:             "worker",
-				Status:           node.StatusRunning,
+				Status:           StatusRunning,
 				CurrentEpoch:     1,
 				AfterSteps: []AfterStepRecord{{
 					Index:           0,
 					Address:         "trap.probe.gate",
 					Kind:            AfterKindTrap,
-					Status:          node.StatusArmed,
+					Status:          StatusArmed,
 					PollInFlight:    true,
 					PollStartedAt:   started,
 					TrapType:        "probe",
@@ -629,7 +628,7 @@ func TestRunActor_OnTrapPollResultTransportFailureClearsInFlight(t *testing.T) {
 	st := probeLoadState(t, sm)
 	assert.False(t, st.Nodes["worker.w1"].AfterSteps[0].PollInFlight,
 		"a lost poll must clear the in-flight marker so the reminder retries")
-	assert.Equal(t, node.StatusArmed, st.Nodes["worker.w1"].AfterSteps[0].Status,
+	assert.Equal(t, StatusArmed, st.Nodes["worker.w1"].AfterSteps[0].Status,
 		"the step itself must stay ARMED")
 	assert.Empty(t, pub.wakeReasons(), "a reply with no state must not wake a turn")
 }

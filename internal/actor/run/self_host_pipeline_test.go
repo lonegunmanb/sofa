@@ -24,7 +24,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/applyeval"
 	appcfg "github.com/lonegunmanb/sofa/internal/config"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
@@ -796,7 +795,7 @@ func TestIntegration_SelfHostPipeline_TwoSlicePRProgression(t *testing.T) {
 		}
 		approved := 0
 		for _, card := range resp.Decisions {
-			if card.Status != node.DecisionStatusPending || card.Kind != node.DecisionKindTrapHuman {
+			if card.Status != run.DecisionStatusPending || card.Kind != run.DecisionKindTrapHuman {
 				continue
 			}
 			approvedMu.Lock()
@@ -805,11 +804,11 @@ func TestIntegration_SelfHostPipeline_TwoSlicePRProgression(t *testing.T) {
 			if seen {
 				continue
 			}
-			stub, stubErr := node.NewClientStubForNode(runID, card.NodeAddr, env.cpClient)
+			stub, stubErr := run.NewClientStubForNode(runID, card.NodeAddr, env.cpClient)
 			if stubErr != nil {
 				continue
 			}
-			if _, submitErr := stub.SubmitDecision(ctx, &node.SubmitDecisionReq{
+			if _, submitErr := stub.SubmitDecision(ctx, &run.SubmitDecisionReq{
 				CardID:         card.CardID,
 				SelectedOption: "approve",
 			}); submitErr != nil {
@@ -837,7 +836,7 @@ func TestIntegration_SelfHostPipeline_TwoSlicePRProgression(t *testing.T) {
 	assertNoAfterChainRegistrySlots(t, ctx, env)
 
 	parent := itAfterChainHostSummary(t, env, "serialized_worker.implement_slices")
-	require.Equal(t, node.StatusSucceeded, parent.Status)
+	require.Equal(t, run.StatusSucceeded, parent.Status)
 	require.Len(t, parent.Slices, 2, "the ordered slice plan must expand into exactly two slices")
 
 	mu.Lock()
@@ -848,8 +847,8 @@ func TestIntegration_SelfHostPipeline_TwoSlicePRProgression(t *testing.T) {
 	require.Equal(t, slice1, order[len(order)-1], "slice-1 must be the last slice to run")
 
 	first, second := parent.Slices[0], parent.Slices[1]
-	assert.Equal(t, node.StatusSucceeded, first.Status)
-	assert.Equal(t, node.StatusSucceeded, second.Status)
+	assert.Equal(t, run.StatusSucceeded, first.Status)
+	assert.Equal(t, run.StatusSucceeded, second.Status)
 
 	creates, patches, polls, totalPulls := api.snapshot()
 	require.Len(t, creates, 2, "each slice opens exactly one pull request")

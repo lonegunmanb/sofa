@@ -8,7 +8,6 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/mergeapi"
 	"github.com/lonegunmanb/sofa/internal/git/substrate"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 	"github.com/stretchr/testify/assert"
@@ -56,7 +55,7 @@ func newEnqueueStopProbeRun(t *testing.T, ctrl MergeController) (*RunActor, pers
 				Address:          "merge.top",
 				CanonicalAddress: "merge.top",
 				Kind:             "merge",
-				Status:           node.StatusRunning,
+				Status:           StatusRunning,
 				CurrentEpoch:     1,
 				MergeCandidates:  map[string]MergeCandidateTrack{},
 				EnqueuedSources:  map[string]string{},
@@ -128,11 +127,11 @@ type enqueueStopNodeController struct {
 	starts []string
 }
 
-func (c *enqueueStopNodeController) StartOrResume(_ context.Context, _, canon string, _ *node.StartOrResumeReq) (*node.StartOrResumeResp, error) {
+func (c *enqueueStopNodeController) StartOrResume(_ context.Context, _, canon string, _ *StartOrResumeReq) (*StartOrResumeResp, error) {
 	c.mu.Lock()
 	c.starts = append(c.starts, canon)
 	c.mu.Unlock()
-	return &node.StartOrResumeResp{Status: node.StatusFailed, ErrorMessage: "dispatch exploded"}, nil
+	return &StartOrResumeResp{Status: StatusFailed, ErrorMessage: "dispatch exploded"}, nil
 }
 
 func (c *enqueueStopNodeController) startCount() int {
@@ -158,7 +157,7 @@ func enqueueStopSuccessWorker(runID, address string) *nodeStateRecord {
 		Address:             address,
 		CanonicalAddress:    address,
 		Kind:                "worker",
-		Status:              node.StatusSucceeded,
+		Status:              StatusSucceeded,
 		CurrentEpoch:        1,
 		WorkBranch:          "main",
 		CandidateBranch:     "sofa/candidate/" + address,
@@ -185,7 +184,7 @@ func TestRunActorReconcileEnqueuesOneMergeAfterDispatchFailure(t *testing.T) {
 		Address:             "worker.fail",
 		CanonicalAddress:    "worker.fail",
 		Kind:                "worker",
-		Status:              node.StatusPending,
+		Status:              StatusPending,
 		CurrentEpoch:        1,
 		BasedSource:         "main",
 		BaseSHA:             substrateTestSHA,
@@ -198,7 +197,7 @@ func TestRunActorReconcileEnqueuesOneMergeAfterDispatchFailure(t *testing.T) {
 		Address:             "merge.top",
 		CanonicalAddress:    "merge.top",
 		Kind:                "merge",
-		Status:              node.StatusPending,
+		Status:              StatusPending,
 		CurrentEpoch:        1,
 		MergeEpoch:          1,
 		BasedSource:         "main",

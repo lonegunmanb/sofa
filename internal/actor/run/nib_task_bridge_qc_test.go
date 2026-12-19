@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/golden"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
@@ -44,7 +43,7 @@ func TestQC213bPayloadRejectsSensitivePromptBeforeHTTP(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(matJSON), markedSecret, "the existing JSON codec unmarks values before transport")
 
-	req := &node.StartOrResumeReq{
+	req := &StartOrResumeReq{
 		RunID:                 "run-qc-sensitive",
 		NodeAddr:              "worker.w1",
 		Namespace:             "dev",
@@ -63,7 +62,7 @@ func TestQC213bPayloadRejectsSensitivePromptBeforeHTTP(t *testing.T) {
 		UpstreamURL: "https://example.test/repo.git",
 	})
 	require.NoError(t, err)
-	varReq := &node.StartOrResumeReq{
+	varReq := &StartOrResumeReq{
 		RunID:              "run-qc-sensitive-var",
 		NodeAddr:           "worker.w1",
 		Namespace:          "dev",
@@ -75,7 +74,7 @@ func TestQC213bPayloadRejectsSensitivePromptBeforeHTTP(t *testing.T) {
 	require.ErrorIs(t, err, ErrNibTaskPayloadSensitive)
 	assert.Empty(t, srv.snapshot())
 
-	sysReq := &node.StartOrResumeReq{
+	sysReq := &StartOrResumeReq{
 		RunID:                 "run-qc-sensitive-system",
 		NodeAddr:              "worker.w1",
 		Namespace:             "dev",
@@ -107,7 +106,7 @@ func TestQC213bSecretRefsMatchConsumerLookups(t *testing.T) {
 		ModelProvider: cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal("model_provider.default")}),
 	})
 	require.NoError(t, err)
-	req := &node.StartOrResumeReq{
+	req := &StartOrResumeReq{
 		RunID:           "run-qc-secrets",
 		NodeAddr:        "worker.w1",
 		TokenRef:        strPtr("GH_PAT"),
@@ -182,7 +181,7 @@ func TestQC213bResourcesFromWorkerSandboxObject(t *testing.T) {
 	}
 	objectRaw, err := json.Marshal(objectWorker)
 	require.NoError(t, err)
-	spec, err := bridge.BuildWorkerTaskSpec(1, 1, &node.StartOrResumeReq{
+	spec, err := bridge.BuildWorkerTaskSpec(1, 1, &StartOrResumeReq{
 		RunID:        "run-qc-resources",
 		NodeAddr:     "worker.w1",
 		RequiredArch: "amd64",
@@ -202,7 +201,7 @@ func TestQC213bResourcesFromWorkerSandboxObject(t *testing.T) {
 	stringWorker := workerspec.Config{Sandbox: cty.StringVal("sandbox.gpu")}
 	stringRaw, err := json.Marshal(stringWorker)
 	require.NoError(t, err)
-	strSpec, err := bridge.BuildWorkerTaskSpec(1, 1, &node.StartOrResumeReq{
+	strSpec, err := bridge.BuildWorkerTaskSpec(1, 1, &StartOrResumeReq{
 		RunID:     "run-qc-resources",
 		NodeAddr:  "worker.w2",
 		Worker:    stringRaw,
@@ -240,14 +239,14 @@ func TestQC213bDeleteSelectorUsesNonterminalOwnedTasks(t *testing.T) {
 	const canon = "worker.w1"
 	taskID := nibTaskID(runID, canon, NibTaskRoleWorker, 1)
 	for _, tc := range []struct {
-		status node.NodeStatus
+		status NodeStatus
 		want   bool
 	}{
-		{status: node.StatusPaused, want: true},
-		{status: node.StatusWaitingHuman, want: true},
-		{status: node.StatusQueuedSlot, want: true},
-		{status: node.StatusSucceeded, want: false},
-		{status: node.StatusFailed, want: false},
+		{status: StatusPaused, want: true},
+		{status: StatusWaitingHuman, want: true},
+		{status: StatusQueuedSlot, want: true},
+		{status: StatusSucceeded, want: false},
+		{status: StatusFailed, want: false},
 	} {
 		rec := &nodeStateRecord{Kind: "worker", Status: tc.status, TaskID: taskID}
 		assert.Equal(t, tc.want, nibTaskCancelableOnDelete(rec), "status %s", tc.status)
@@ -269,7 +268,7 @@ func TestQC213bResumeWritebackCASPreservesSupersedingState(t *testing.T) {
 				Address:          canon,
 				CanonicalAddress: canon,
 				Kind:             "worker",
-				Status:           node.StatusPending,
+				Status:           StatusPending,
 				CurrentEpoch:     1,
 				TaskID:           taskID,
 				Generation:       1,
@@ -288,7 +287,7 @@ func TestQC213bResumeWritebackCASPreservesSupersedingState(t *testing.T) {
 
 	require.NoError(t, a.mutateNode(ctx, canon, func(rec *nodeStateRecord) {
 		rec.ControlVersion = 3
-		rec.Status = node.StatusWaitingHuman
+		rec.Status = StatusWaitingHuman
 		rec.PendingDecisionID = "card-new"
 		rec.DecisionAnswered = true
 	}))
@@ -299,7 +298,7 @@ func TestQC213bResumeWritebackCASPreservesSupersedingState(t *testing.T) {
 	require.True(t, ok)
 	rec := cur.Nodes[canon]
 	assert.Equal(t, uint64(3), rec.ControlVersion, "a delayed resume reply must not roll back a newer control version")
-	assert.Equal(t, node.StatusWaitingHuman, rec.Status, "a delayed resume reply must not clear a newer pending decision")
+	assert.Equal(t, StatusWaitingHuman, rec.Status, "a delayed resume reply must not clear a newer pending decision")
 	assert.Equal(t, "card-new", rec.PendingDecisionID)
 	assert.True(t, rec.DecisionAnswered)
 }
@@ -331,7 +330,7 @@ func TestQC213bResumeAndControlSaveErrorsPropagate(t *testing.T) {
 				Address:          canon,
 				CanonicalAddress: canon,
 				Kind:             "worker",
-				Status:           node.StatusPending,
+				Status:           StatusPending,
 				CurrentEpoch:     1,
 				TaskID:           taskID,
 				Generation:       1,
@@ -349,7 +348,7 @@ func TestQC213bResumeAndControlSaveErrorsPropagate(t *testing.T) {
 	require.Error(t, a.recordNibTaskResumed(ctx, canon, req, model.TaskStatusQueued),
 		"a failed resume writeback must propagate its save error")
 	require.Error(t, a.mutateNode(ctx, canon, func(rec *nodeStateRecord) {
-		rec.Status = node.StatusQueuedSlot
+		rec.Status = StatusQueuedSlot
 	}))
 	_, err = a.advanceNibControlTargets(ctx, []string{canon})
 	require.Error(t, err, "failed control-version persistence must be reported")
@@ -369,7 +368,7 @@ func TestQC213bAdvanceControlTargetsReconstructsPreSubmitIdentity(t *testing.T) 
 				Address:          canon,
 				CanonicalAddress: canon,
 				Kind:             "worker",
-				Status:           node.StatusQueuedSlot,
+				Status:           StatusQueuedSlot,
 				CurrentEpoch:     1,
 				Generation:       1,
 			},

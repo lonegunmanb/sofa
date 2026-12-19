@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
@@ -149,7 +148,7 @@ func TestNibTerminalAckActorPersistsBeforeAck(t *testing.T) {
 		Nodes: map[string]*nodeStateRecord{
 			"worker.w1": {
 				Address: "worker.w1", CanonicalAddress: "worker.w1", Kind: "worker",
-				Status: node.StatusRunning, CurrentEpoch: 1, TaskID: taskID, Generation: 1, IssuedAt: issuedAt,
+				Status: StatusRunning, CurrentEpoch: 1, TaskID: taskID, Generation: 1, IssuedAt: issuedAt,
 			},
 		},
 	})
@@ -180,7 +179,7 @@ func TestNibTerminalAckActorPersistsBeforeAck(t *testing.T) {
 		require.True(t, ok)
 		rec := cur.Nodes["worker.w1"]
 		require.True(t, rec.TerminalAckPending, "upper state must be persisted before ACK is sent")
-		assert.Equal(t, node.StatusSucceeded, rec.Status)
+		assert.Equal(t, StatusSucceeded, rec.Status)
 		return &task.AckTaskTerminalResp{Accepted: true}, nil
 	}
 	check := nibTerminalCheck{canonAddr: "worker.w1", taskID: taskID, generation: 1, issuedAt: issuedAt}
@@ -208,12 +207,12 @@ func TestNibTerminalAckSevenDayCutoff(t *testing.T) {
 
 	expired := runNibMissingTaskCase(t, "run-cutoff-expired", issuedAt, issuedAt.Add(horizon))
 	assert.True(t, expired.ResultUnknown)
-	assert.Equal(t, node.StatusFailed, expired.Status)
+	assert.Equal(t, StatusFailed, expired.Status)
 	assert.True(t, strings.HasPrefix(expired.ErrorMessage, nibResultUnknownPrefix))
 
 	inside := runNibMissingTaskCase(t, "run-cutoff-inside", issuedAt, issuedAt.Add(horizon-time.Second))
 	assert.False(t, inside.ResultUnknown)
-	assert.Equal(t, node.StatusPending, inside.Status)
+	assert.Equal(t, StatusPending, inside.Status)
 	assert.False(t, inside.ReauthorizedAt.IsZero())
 }
 
@@ -226,7 +225,7 @@ func runNibMissingTaskCase(t *testing.T, runID string, issuedAt, now time.Time) 
 		Nodes: map[string]*nodeStateRecord{
 			"worker.w1": {
 				Address: "worker.w1", CanonicalAddress: "worker.w1", Kind: "worker",
-				Status: node.StatusRunning, CurrentEpoch: 1, TaskID: taskID, Generation: 1, IssuedAt: issuedAt,
+				Status: StatusRunning, CurrentEpoch: 1, TaskID: taskID, Generation: 1, IssuedAt: issuedAt,
 			},
 		},
 	})
@@ -264,7 +263,7 @@ func TestNibTerminalAckReauthorizeSubmitInsideWindow(t *testing.T) {
 	act := dispatchNodeAction{
 		canonAddr: "worker.w1", taskID: nibTaskID(runID, "worker.w1", NibTaskRoleWorker, 1),
 		generation: 1, epoch: 1, reauthorize: true,
-		req: &node.StartOrResumeReq{RunID: runID, NodeAddr: "worker.w1", Worker: workerRaw},
+		req: &StartOrResumeReq{RunID: runID, NodeAddr: "worker.w1", Worker: workerRaw},
 	}
 	out := startNibTaskNode(context.Background(), bridge, act)
 	require.NoError(t, out.err)
@@ -285,7 +284,7 @@ func TestNibTerminalAckReworkGenerationIncrement(t *testing.T) {
 		Nodes: map[string]*nodeStateRecord{
 			"worker.impl": {
 				Address: "worker.impl", CanonicalAddress: "worker.impl", Kind: "worker",
-				Status: node.StatusSucceeded, CurrentEpoch: 1, TaskID: oldTaskID, Generation: 2,
+				Status: StatusSucceeded, CurrentEpoch: 1, TaskID: oldTaskID, Generation: 2,
 				ControlVersion: 4, IssuedAt: time.Now().UTC(), TerminalAckPending: true,
 				TerminalAdoptedGen: 2, TerminalOutcomeDigest: "old", ReauthorizedAt: time.Now().UTC(),
 			},
@@ -303,7 +302,7 @@ func TestNibTerminalAckReworkGenerationIncrement(t *testing.T) {
 	assert.Equal(t, uint64(3), rec.Generation, "rework must advance Generation by exactly one")
 	assert.Empty(t, rec.TaskID)
 	assert.NotEqual(t, oldTaskID, nibTaskID(runID, "worker.impl", NibTaskRoleWorker, rec.Generation))
-	assert.Equal(t, node.StatusPending, rec.Status)
+	assert.Equal(t, StatusPending, rec.Status)
 	assert.Equal(t, "new-base", rec.BaseSHA)
 	assert.Equal(t, "refs/2", rec.BasedSource)
 	assert.False(t, rec.TerminalAckPending)
@@ -346,7 +345,7 @@ func TestNibTerminalAckIgnoresStaleAcknowledgedReceipt(t *testing.T) {
 		Nodes: map[string]*nodeStateRecord{
 			"worker.w1": {
 				Address: "worker.w1", CanonicalAddress: "worker.w1", Kind: "worker",
-				Status: node.StatusRunning, CurrentEpoch: 1, TaskID: taskID, Generation: 1,
+				Status: StatusRunning, CurrentEpoch: 1, TaskID: taskID, Generation: 1,
 				IssuedAt: now.Add(-time.Hour), TerminalAdoptedGen: 1,
 			},
 		},
@@ -390,7 +389,7 @@ func TestNibTerminalAckIgnoresSupersededGeneration(t *testing.T) {
 		Nodes: map[string]*nodeStateRecord{
 			"worker.w1": {
 				Address: "worker.w1", CanonicalAddress: "worker.w1", Kind: "worker",
-				Status: node.StatusRunning, CurrentEpoch: 1, TaskID: newTaskID, Generation: 2,
+				Status: StatusRunning, CurrentEpoch: 1, TaskID: newTaskID, Generation: 2,
 				IssuedAt: now,
 			},
 		},
@@ -414,7 +413,7 @@ func TestNibTerminalAckIgnoresSupersededGeneration(t *testing.T) {
 	require.NoError(t, loadErr)
 	require.True(t, ok)
 	assert.Equal(t, newTaskID, cur.Nodes["worker.w1"].TaskID)
-	assert.Equal(t, node.StatusRunning, cur.Nodes["worker.w1"].Status)
+	assert.Equal(t, StatusRunning, cur.Nodes["worker.w1"].Status)
 }
 
 func TestNibTerminalAckWakeAdvancesGeneration(t *testing.T) {
@@ -428,13 +427,13 @@ func TestNibTerminalAckWakeAdvancesGeneration(t *testing.T) {
 		Nodes: map[string]*nodeStateRecord{
 			"worker.w1": {
 				Address: "worker.w1", CanonicalAddress: "worker.w1", Kind: "worker",
-				Status: node.StatusFailed, CurrentEpoch: 2, TaskID: taskID, Generation: 1,
+				Status: StatusFailed, CurrentEpoch: 2, TaskID: taskID, Generation: 1,
 				IssuedAt: now, TerminalAdoptedGen: 1, TerminalOutcomeDigest: "old",
 			},
 		},
 	})
 	a := newProbeRunActor(t, runID, sm, RunOptions{NibClient: &nibTerminalTestClient{}})
-	require.NoError(t, a.advanceNibGenerationOnWake(context.Background(), "worker.w1", 2, node.StatusFailed))
+	require.NoError(t, a.advanceNibGenerationOnWake(context.Background(), "worker.w1", 2, StatusFailed))
 	cur, ok, err := a.loadStateLocked(context.Background())
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -444,7 +443,7 @@ func TestNibTerminalAckWakeAdvancesGeneration(t *testing.T) {
 	assert.True(t, rec.IssuedAt.IsZero())
 	assert.Zero(t, rec.TerminalAdoptedGen)
 	assert.Empty(t, rec.TerminalOutcomeDigest)
-	assert.Equal(t, node.StatusFailed, rec.Status)
+	assert.Equal(t, StatusFailed, rec.Status)
 }
 
 func TestNibTerminalAckPRClosedReworkAdvancesGeneration(t *testing.T) {
@@ -456,20 +455,20 @@ func TestNibTerminalAckPRClosedReworkAdvancesGeneration(t *testing.T) {
 		Nodes: map[string]*nodeStateRecord{
 			"worker.w1": {
 				Address: "worker.w1", CanonicalAddress: "worker.w1", Kind: "worker",
-				Status: node.StatusWaitingHuman, CurrentEpoch: 1, TaskID: taskID, Generation: 1,
+				Status: StatusWaitingHuman, CurrentEpoch: 1, TaskID: taskID, Generation: 1,
 				IssuedAt: time.Now().UTC(), TerminalAdoptedGen: 1,
 			},
 		},
 	}
 	rec := st.Nodes["worker.w1"]
-	card := &node.DecisionCard{CardID: "card-1", Epoch: 1, TrapName: "pr:check"}
-	step := &AfterStepRecord{Address: "worker.w1::after[pr]", Status: node.StatusWaitingHuman}
+	card := &DecisionCard{CardID: "card-1", Epoch: 1, TrapName: "pr:check"}
+	step := &AfterStepRecord{Address: "worker.w1::after[pr]", Status: StatusWaitingHuman}
 	applyPRClosedContinueRework(st, rec, card, step, "42", false)
 	assert.Equal(t, uint64(2), rec.Generation)
 	assert.Empty(t, rec.TaskID)
 	assert.Zero(t, rec.TerminalAdoptedGen)
 	assert.True(t, rec.IssuedAt.IsZero())
-	assert.Equal(t, node.StatusPending, rec.Status)
+	assert.Equal(t, StatusPending, rec.Status)
 }
 
 func TestWorkPromotionDivergeSelectsBestCandidate(t *testing.T) {

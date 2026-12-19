@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	trapruntime "github.com/lonegunmanb/sofa/internal/trap/runtime"
@@ -29,16 +28,16 @@ func NewSofaTrapPoller() *SofaTrapPoller {
 // PollTrap runs exactly one poll attempt of a polling trap.
 func (p *SofaTrapPoller) PollTrap(
 	ctx context.Context,
-	req nibexecutor.PollTrapRequest,
-	env nibexecutor.ExecutionEnv,
-) (nibexecutor.PollTrapResult, error) {
+	req PollTrapRequest,
+	env ExecutionEnv,
+) (PollTrapResult, error) {
 	config, caller, err := buildTrapPollConfig(req)
 	if err != nil {
-		return nibexecutor.PollTrapResult{}, err
+		return PollTrapResult{}, err
 	}
 	dispatcher, err := buildTrapDispatcher(req, env)
 	if err != nil {
-		return nibexecutor.PollTrapResult{}, err
+		return PollTrapResult{}, err
 	}
 	now := trapPollNow(req)
 
@@ -53,9 +52,9 @@ func (p *SofaTrapPoller) PollTrap(
 		LookupEnv: env.Lookup,
 	})
 	if err != nil {
-		return nibexecutor.PollTrapResult{}, err
+		return PollTrapResult{}, err
 	}
-	return nibexecutor.PollTrapResult{
+	return PollTrapResult{
 		State:            string(outcome.State),
 		Output:           outcome.Output,
 		Summary:          outcome.Summary,
@@ -70,7 +69,7 @@ func (p *SofaTrapPoller) PollTrap(
 	}, nil
 }
 
-func buildTrapPollConfig(req nibexecutor.PollTrapRequest) (trapspec.TrapConfig, cty.Value, error) {
+func buildTrapPollConfig(req PollTrapRequest) (trapspec.TrapConfig, cty.Value, error) {
 	sandbox, err := decodeOptionalWireValue(req.SandboxRef, "sandbox")
 	if err != nil {
 		return trapspec.TrapConfig{}, cty.NilVal, err
@@ -120,7 +119,7 @@ func buildTrapPollConfig(req nibexecutor.PollTrapRequest) (trapspec.TrapConfig, 
 	return config, caller, nil
 }
 
-func buildTrapDispatcher(req nibexecutor.PollTrapRequest, env nibexecutor.ExecutionEnv) (*trapruntime.Dispatcher, error) {
+func buildTrapDispatcher(req PollTrapRequest, env ExecutionEnv) (*trapruntime.Dispatcher, error) {
 	probeRunner, err := newProbeRunner(req, env)
 	if err != nil {
 		return nil, err
@@ -143,7 +142,7 @@ func buildTrapDispatcher(req nibexecutor.PollTrapRequest, env nibexecutor.Execut
 	return dispatcher, nil
 }
 
-func trapPollNow(req nibexecutor.PollTrapRequest) time.Time {
+func trapPollNow(req PollTrapRequest) time.Time {
 	if req.NowNanos != nil {
 		return time.Unix(0, *req.NowNanos)
 	}
@@ -153,7 +152,7 @@ func trapPollNow(req nibexecutor.PollTrapRequest) time.Time {
 // newProbeRunner builds the one-invocation probe adapter. It reuses the frozen
 // runtime.NewActionToolProbeRunner so tool compilation, staging, container execution, env
 // filtering and sandbox selection are never duplicated, and it never registers a worker slot.
-func newProbeRunner(req nibexecutor.PollTrapRequest, env nibexecutor.ExecutionEnv) (trapruntime.ProbeRunner, error) {
+func newProbeRunner(req PollTrapRequest, env ExecutionEnv) (trapruntime.ProbeRunner, error) {
 	return trapruntime.NewActionToolProbeRunner(trapruntime.ActionToolProbeRunnerOptions{
 		Tools: func(id string) (plan.ToolSpec, bool) {
 			if strings.TrimSpace(req.Tool.ID) != "" && strings.TrimSpace(id) == strings.TrimSpace(req.Tool.ID) {
@@ -180,7 +179,7 @@ func newProbeRunner(req nibexecutor.PollTrapRequest, env nibexecutor.ExecutionEn
 
 // githubPRPollOptions builds the `github_pr` handler options. Tokens are resolved only from
 // declared `env_refs` or the source credential references, and never logged.
-func githubPRPollOptions(req nibexecutor.PollTrapRequest, env nibexecutor.ExecutionEnv) trapruntime.GitHubPRHandlerOptions {
+func githubPRPollOptions(req PollTrapRequest, env ExecutionEnv) trapruntime.GitHubPRHandlerOptions {
 	return trapruntime.GitHubPRHandlerOptions{
 		APIBase:    env.GitHubAPIBase,
 		HTTPClient: env.HTTPClient,
@@ -197,7 +196,7 @@ func githubPRPollOptions(req nibexecutor.PollTrapRequest, env nibexecutor.Execut
 
 // decodeOptionalWireValue decodes one optional wire value, treating an empty payload as absent so
 // the trap handlers apply their own null defaults.
-func decodeOptionalWireValue(value nibexecutor.ActionWireValue, field string) (cty.Value, error) {
+func decodeOptionalWireValue(value ActionWireValue, field string) (cty.Value, error) {
 	if value.IsEmpty() {
 		return cty.NilVal, nil
 	}
@@ -209,7 +208,7 @@ func decodeOptionalWireValue(value nibexecutor.ActionWireValue, field string) (c
 }
 
 // cloneReworkConfigs deep-copies the rework list so the frozen config is never aliased.
-func cloneReworkConfigs(reworks []nibexecutor.TrapRework) []trapspec.ReworkConfig {
+func cloneReworkConfigs(reworks []trapspec.TrapRework) []trapspec.ReworkConfig {
 	if len(reworks) == 0 {
 		return nil
 	}

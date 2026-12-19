@@ -6,7 +6,6 @@ import (
 
 	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/model"
@@ -126,7 +125,7 @@ func TestBuildWorkerTaskSpecScopesSelectedHarnessEnvRefsOnly(t *testing.T) {
 
 	gitRef := "GH_PAT"
 	llmRef := "LLM_KEY"
-	req := &node.StartOrResumeReq{
+	req := &StartOrResumeReq{
 		RunID:    "run-mixed-harness-scope",
 		NodeAddr: "worker.w1",
 		Worker:   workerRaw,
@@ -180,7 +179,7 @@ func TestBuildWorkerTaskSpecRejectsGitAndLLMSecretScopeCollision(t *testing.T) {
 	require.NoError(t, err)
 
 	const sharedSecret = "SHARED_GIT_AND_LLM_SECRET"
-	_, err = NewNibTaskBridge(nil, nil).BuildWorkerTaskSpec(1, 1, &node.StartOrResumeReq{
+	_, err = NewNibTaskBridge(nil, nil).BuildWorkerTaskSpec(1, 1, &StartOrResumeReq{
 		RunID:    "run-git-llm-scope-collision",
 		NodeAddr: "worker.w1",
 		Worker:   workerRaw,

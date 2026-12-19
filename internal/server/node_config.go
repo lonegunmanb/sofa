@@ -5,10 +5,9 @@ import (
 	"strings"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/applyeval"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
-	actornode "github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/node/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
@@ -29,7 +28,7 @@ func (s *Server) resolveStaticWorkerConfig(
 	runState *run.GetRunStateResp,
 	summary *run.NodeRunSummary,
 	canon string,
-) (*actornode.WorkerConfigSummary, *NodeSessionDetail, *NodeSessionDetail) {
+) (*run.WorkerConfigSummary, *NodeSessionDetail, *NodeSessionDetail) {
 	if s == nil || s.cfg.BlobStore == nil || runState == nil {
 		return nil, nil, nil
 	}
@@ -358,7 +357,7 @@ func plainStringLeaves(val cty.Value) []string {
 // redactWorkerConfigSummary scrubs the free-text prompt and criteria fields. A redactor is only
 // built when the plan actually declares sensitive variables; the summary never carries credential
 // material in the first place, so this is a defensive second pass.
-func redactWorkerConfigSummary(summary *actornode.WorkerConfigSummary, redactor *redact.Redactor) {
+func redactWorkerConfigSummary(summary *run.WorkerConfigSummary, redactor *redact.Redactor) {
 	if summary == nil || redactor == nil {
 		return
 	}

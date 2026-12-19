@@ -1,4 +1,4 @@
-package executor
+package git
 
 import (
 	"context"
@@ -67,3 +67,6 @@ type GitAdapter interface {
 	RebaseCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, workDir string, auth AuthConfig) (RebaseOutcome, error)
 	IntegrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, candidateCommitSHA string, strategy MergeStrategy, workDir string, auth AuthConfig) (RebaseOutcome, error)
 }
+
+// Adapter is the historical name of GitAdapter.
+type Adapter = GitAdapter

@@ -4,15 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/lonegunmanb/sofa/internal/legacybridge"
 	"sync"
 	"testing"
 	"time"
 
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/node/sofahooks"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
@@ -43,23 +42,23 @@ func (noopNodeSlotManager) ReportSuspect(context.Context, *registry.ReportSuspec
 
 type noopNodeWorkerDispatcher struct{ starts int }
 
-func (d *noopNodeWorkerDispatcher) StartNode(context.Context, string, daemon.StartNodeRequest) (daemon.StartNodeResponse, error) {
+func (d *noopNodeWorkerDispatcher) StartNode(context.Context, string, runner.ExecuteNodeRequest) (runner.StartNodeResponse, error) {
 	d.starts++
-	return daemon.StartNodeResponse{Accepted: true}, nil
+	return runner.StartNodeResponse{Accepted: true}, nil
 }
-func (d *noopNodeWorkerDispatcher) AbortNode(context.Context, string, daemon.AbortNodeRequest) (daemon.AbortNodeResponse, error) {
-	return daemon.AbortNodeResponse{Aborted: true}, nil
+func (d *noopNodeWorkerDispatcher) AbortNode(context.Context, string, runner.AbortNodeRequest) (runner.AbortNodeResponse, error) {
+	return runner.AbortNodeResponse{Aborted: true}, nil
 }
-func (d *noopNodeWorkerDispatcher) PauseNode(context.Context, string, daemon.PauseNodeRequest) (daemon.PauseNodeResponse, error) {
-	return daemon.PauseNodeResponse{Accepted: true}, nil
+func (d *noopNodeWorkerDispatcher) PauseNode(context.Context, string, runner.PauseNodeRequest) (runner.PauseNodeResponse, error) {
+	return runner.PauseNodeResponse{Accepted: true}, nil
 }
 
 type noopNodeRunNotifier struct{}
 
-func (noopNodeRunNotifier) RegisterManagedBranch(context.Context, node.RegisterManagedBranchReq) error {
+func (noopNodeRunNotifier) RegisterManagedBranch(context.Context, run.RegisterManagedBranchReq) error {
 	return nil
 }
-func (noopNodeRunNotifier) NotifyNodeEvent(context.Context, node.NodeEventNotification) protocol.AckVerdict {
+func (noopNodeRunNotifier) NotifyNodeEvent(context.Context, run.NodeEventNotification) protocol.AckVerdict {
 	return protocol.AckAccepted
 }
 
@@ -74,7 +73,7 @@ func (noopNodeReminderScheduler) UnregisterSlotRetryReminder(context.Context, st
 
 // realNodeRig is one real NodeActor plus the boundaries the failed-node wake touches.
 type realNodeRig struct {
-	actor      *node.NodeActor
+	actor      *legacybridge.NodeActor
 	workers    *noopNodeWorkerDispatcher
 	runID      string
 	nodeAddr   string
@@ -91,13 +90,13 @@ func newRealNodeRig(t *testing.T, runID, nodeAddr string) *realNodeRig {
 
 // newRealNodeRigWithNotifier is newRealNodeRig with an explicit Run-notification boundary, so a test
 // can route the node's lifecycle events into the real RunActor.
-func newRealNodeRigWithNotifier(t *testing.T, runID, nodeAddr string, notifier node.RunNotifier) *realNodeRig {
+func newRealNodeRigWithNotifier(t *testing.T, runID, nodeAddr string, notifier run.RunNotifier) *realNodeRig {
 	t.Helper()
 	ctx := context.Background()
-	actorID, err := node.EncodeNodeActorID(runID, nodeAddr)
+	actorID, err := run.EncodeNodeActorID(runID, nodeAddr)
 	require.NoError(t, err)
 	workers := &noopNodeWorkerDispatcher{}
-	a := node.NewNodeActor(node.Options{
+	a := legacybridge.NewNodeActor(legacybridge.NodeOptions{
 		ConfigResolver:    noopNodeConfigResolver{},
 		SlotManager:       noopNodeSlotManager{},
 		WorkerDispatcher:  workers,
@@ -109,7 +108,7 @@ func newRealNodeRigWithNotifier(t *testing.T, runID, nodeAddr string, notifier n
 	a.SetID(actorID)
 	a.SetStateManager(newMemoryStateManager())
 
-	start, err := a.StartOrResume(ctx, &node.StartOrResumeReq{
+	start, err := a.StartOrResume(ctx, &run.StartOrResumeReq{
 		RunID:       runID,
 		NodeAddr:    nodeAddr,
 		Namespace:   "default",
@@ -121,24 +120,24 @@ func newRealNodeRigWithNotifier(t *testing.T, runID, nodeAddr string, notifier n
 	require.True(t, start.Accepted)
 	epoch := start.Epoch
 
-	_, err = a.SaveQCLedgerSnapshot(ctx, &node.SaveQCLedgerSnapshotReq{Epoch: epoch, Snapshot: []byte(`{"ledger":"keep-me"}`)})
+	_, err = a.SaveQCLedgerSnapshot(ctx, &run.SaveQCLedgerSnapshotReq{Epoch: epoch, Snapshot: []byte(`{"ledger":"keep-me"}`)})
 	require.NoError(t, err)
 
 	branch := "sofa/ckpt/" + runID + "/" + nodeAddr + "/e1/0001"
-	seq, err := a.BeginCheckpoint(ctx, &node.BeginCheckpointReq{
+	seq, err := a.BeginCheckpoint(ctx, &run.BeginCheckpointReq{
 		Epoch: epoch, Branch: branch, InitialSHA: shaBase,
 		Diary: session.DiaryInput{Completed: []string{"wake work"}},
 	})
 	require.NoError(t, err)
-	_, err = a.CompleteCheckpoint(ctx, &node.CompleteCheckpointReq{Epoch: epoch, Seq: seq.Seq, FinalSHA: shaW1})
+	_, err = a.CompleteCheckpoint(ctx, &run.CompleteCheckpointReq{Epoch: epoch, Seq: seq.Seq, FinalSHA: shaW1})
 	require.NoError(t, err)
 
-	outcome, err := a.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+	outcome, err := a.ReportNodeOutcome(ctx, &runner.NodeOutcomeReport{
 		RunID: runID, NodeAddr: nodeAddr, Epoch: epoch,
 		Outcome: runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: "boom"},
 	})
 	require.NoError(t, err)
-	require.Equal(t, node.StatusFailed, outcome.Status)
+	require.Equal(t, run.StatusFailed, outcome.Status)
 	return &realNodeRig{actor: a, workers: workers, runID: runID, nodeAddr: nodeAddr, epoch: epoch, checkpoint: seq.Seq}
 }
 
@@ -152,7 +151,7 @@ type realEnqueueNodeController struct {
 	calls int
 }
 
-func (c *realEnqueueNodeController) EnqueueInterjection(ctx context.Context, _, _ string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error) {
+func (c *realEnqueueNodeController) EnqueueInterjection(ctx context.Context, _, _ string, req *run.EnqueueInterjectionReq) (*run.EnqueueInterjectionResp, error) {
 	c.calls++
 	if c.fail != nil {
 		return nil, c.fail
@@ -179,13 +178,13 @@ func failRunNode(t *testing.T, h *runHarness, addr string, epoch uint64) {
 	t.Helper()
 	h.nodeCtrl.mu.Lock()
 	rec := h.nodeCtrl.getOrInit(h.runID, addr)
-	rec.status = node.StatusFailed
+	rec.status = run.StatusFailed
 	h.nodeCtrl.mu.Unlock()
-	_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:        h.runID,
 		NodeAddr:     addr,
 		Epoch:        epoch,
-		Status:       node.StatusFailed,
+		Status:       run.StatusFailed,
 		ErrorMessage: "worker crashed",
 		OccurredAt:   time.Now().UTC(),
 	})
@@ -216,16 +215,16 @@ func TestRunActor_WakeFailedNodeUsesRealNodeRecoveryPath(t *testing.T) {
 		"a failed-node wake must never take the destructive reset path")
 
 	// The real NodeActor opened a fresh epoch without clearing the recovery state.
-	nodeState, err := rig.actor.GetState(h.ctx, &node.GetNodeStateReq{})
+	nodeState, err := rig.actor.GetState(h.ctx, &run.GetNodeStateReq{})
 	require.NoError(t, err)
 	assert.Greater(t, nodeState.CurrentEpoch, rig.epoch, "the wake must open a fresh epoch")
-	ledger, err := rig.actor.LoadQCLedgerSnapshot(h.ctx, &node.LoadQCLedgerSnapshotReq{})
+	ledger, err := rig.actor.LoadQCLedgerSnapshot(h.ctx, &run.LoadQCLedgerSnapshotReq{})
 	require.NoError(t, err)
 	assert.Equal(t, []byte(`{"ledger":"keep-me"}`), ledger.Snapshot, "the QC ledger must survive the wake")
 	require.Len(t, nodeState.Checkpoints, 1, "checkpoint history must survive the wake")
 	assert.Equal(t, rig.checkpoint, nodeState.Checkpoints[0].Seq)
 
-	board, err := rig.actor.ListConversation(h.ctx, &node.ListConversationReq{})
+	board, err := rig.actor.ListConversation(h.ctx, &run.ListConversationReq{})
 	require.NoError(t, err)
 	require.NotEmpty(t, board.Entries)
 	last := board.Entries[len(board.Entries)-1]
@@ -238,7 +237,7 @@ func TestRunActor_WakeFailedNodeUsesRealNodeRecoveryPath(t *testing.T) {
 	assert.Empty(t, state.ErrorMessage)
 	for _, n := range state.Nodes {
 		if n.Address == "worker.w2" {
-			assert.Equal(t, node.StatusFailed, n.Status, "a failed sibling must never be resurrected")
+			assert.Equal(t, run.StatusFailed, n.Status, "a failed sibling must never be resurrected")
 		}
 	}
 	assert.Empty(t, fakeEnqueuedInterjections(h.nodeCtrl, runID, "worker.w2"))
@@ -328,7 +327,7 @@ func TestRunActor_WakeFailedNodeHonoursNodeLevelPause(t *testing.T) {
 	failRunNode(t, h, nodeAddr, rig.epoch)
 	awaitRunStatus(t, h, run.RunStatusFailed)
 
-	paused, err := rig.actor.PauseNode(h.ctx, &node.PauseNodeReq{Reason: "operator inspecting the node"})
+	paused, err := rig.actor.PauseNode(h.ctx, &run.PauseNodeReq{Reason: "operator inspecting the node"})
 	require.NoError(t, err)
 	require.True(t, paused.Paused)
 	require.False(t, afterChainState(t, h).ManualPaused, "the Run itself stays unpaused")
@@ -368,7 +367,7 @@ func TestRunActor_WakeFailedNodeUsesTheSharedNodeEventTransition(t *testing.T) {
 	assert.Equal(t, run.RunStatusRunning, state.Status)
 	assert.Empty(t, state.ErrorMessage)
 	retried := nodeRunSummary(t, h, nodeAddr)
-	assert.Equal(t, node.StatusQueuedSlot, retried.Status)
+	assert.Equal(t, run.StatusQueuedSlot, retried.Status)
 	assert.Empty(t, retried.ErrorMessage,
 		"the shared node-event transition clears the stale failure text on the retried node")
 }
@@ -398,9 +397,9 @@ func TestRunActor_WakeFailedNodeRejectsDestructiveConversationClear(t *testing.T
 	assert.Empty(t, h.nodeCtrl.snapshot(runID, nodeAddr).resetCalls)
 }
 
-func mustNodeEpoch(t *testing.T, a *node.NodeActor) uint64 {
+func mustNodeEpoch(t *testing.T, a *legacybridge.NodeActor) uint64 {
 	t.Helper()
-	state, err := a.GetState(context.Background(), &node.GetNodeStateReq{})
+	state, err := a.GetState(context.Background(), &run.GetNodeStateReq{})
 	require.NoError(t, err)
 	return state.CurrentEpoch
 }
@@ -409,11 +408,11 @@ func mustNodeEpoch(t *testing.T, a *node.NodeActor) uint64 {
 // exactly the production board-message -> node event notification -> Run wake path.
 type boardWakeRunNotifier struct{ h *runHarness }
 
-func (boardWakeRunNotifier) RegisterManagedBranch(context.Context, node.RegisterManagedBranchReq) error {
+func (boardWakeRunNotifier) RegisterManagedBranch(context.Context, run.RegisterManagedBranchReq) error {
 	return nil
 }
 
-func (n boardWakeRunNotifier) NotifyNodeEvent(ctx context.Context, event node.NodeEventNotification) protocol.AckVerdict {
+func (n boardWakeRunNotifier) NotifyNodeEvent(ctx context.Context, event run.NodeEventNotification) protocol.AckVerdict {
 	notice := event
 	resp, err := n.h.runActor.OnNodeEvent(ctx, &notice)
 	if err != nil || resp == nil || !resp.Accepted || resp.StaleEpoch {
@@ -446,13 +445,13 @@ func TestRunActor_BoardMessageLeavesTheRunUntouchedWhenTheNodeRefusesTheWake(t *
 	for _, addr := range []string{"worker.w1", "worker.w2"} {
 		rec := h.nodeCtrl.snapshot(runID, addr)
 		h.nodeCtrl.mu.Lock()
-		h.nodeCtrl.getOrInit(runID, addr).status = node.StatusFailed
+		h.nodeCtrl.getOrInit(runID, addr).status = run.StatusFailed
 		h.nodeCtrl.mu.Unlock()
-		_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		_, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID:        runID,
 			NodeAddr:     addr,
 			Epoch:        rec.epoch,
-			Status:       node.StatusFailed,
+			Status:       run.StatusFailed,
 			ErrorMessage: "worker crashed",
 			OccurredAt:   time.Now().UTC(),
 		})
@@ -460,9 +459,9 @@ func TestRunActor_BoardMessageLeavesTheRunUntouchedWhenTheNodeRefusesTheWake(t *
 	}
 	awaitRunStatus(t, h, run.RunStatusFailed)
 
-	actorID, err := node.EncodeNodeActorID(runID, nodeAddr)
+	actorID, err := run.EncodeNodeActorID(runID, nodeAddr)
 	require.NoError(t, err)
-	realNode := node.NewNodeActor(node.Options{
+	realNode := legacybridge.NewNodeActor(legacybridge.NodeOptions{
 		ConfigResolver:    noopNodeConfigResolver{},
 		SlotManager:       noopNodeSlotManager{},
 		WorkerDispatcher:  &noopNodeWorkerDispatcher{},
@@ -473,7 +472,7 @@ func TestRunActor_BoardMessageLeavesTheRunUntouchedWhenTheNodeRefusesTheWake(t *
 	})
 	realNode.SetID(actorID)
 	realNode.SetStateManager(newMemoryStateManager())
-	start, err := realNode.StartOrResume(h.ctx, &node.StartOrResumeReq{
+	start, err := realNode.StartOrResume(h.ctx, &run.StartOrResumeReq{
 		RunID:       runID,
 		NodeAddr:    nodeAddr,
 		Namespace:   "default",
@@ -483,19 +482,19 @@ func TestRunActor_BoardMessageLeavesTheRunUntouchedWhenTheNodeRefusesTheWake(t *
 	})
 	require.NoError(t, err)
 	require.True(t, start.Accepted)
-	outcome, err := realNode.ReportNodeOutcome(h.ctx, &daemon.NodeOutcomeReport{
+	outcome, err := realNode.ReportNodeOutcome(h.ctx, &runner.NodeOutcomeReport{
 		RunID: runID, NodeAddr: nodeAddr, Epoch: start.Epoch,
 		Outcome: runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: "boom"},
 	})
 	require.NoError(t, err)
-	require.Equal(t, node.StatusFailed, outcome.Status)
+	require.Equal(t, run.StatusFailed, outcome.Status)
 
 	// The operator paused the node itself, so the message is recorded without a wake.
-	_, err = realNode.PauseNode(h.ctx, &node.PauseNodeReq{Reason: "operator hold"})
+	_, err = realNode.PauseNode(h.ctx, &run.PauseNodeReq{Reason: "operator hold"})
 	require.NoError(t, err)
 	before := mustRunDocument(t, h)
 
-	_, err = realNode.EnqueueInterjection(h.ctx, &node.EnqueueInterjectionReq{Message: "retry w1"})
+	_, err = realNode.EnqueueInterjection(h.ctx, &run.EnqueueInterjectionReq{Message: "retry w1"})
 	require.NoError(t, err)
 
 	assert.Equal(t, before, mustRunDocument(t, h), "a refused wake must leave the run document byte-identical")
@@ -517,13 +516,13 @@ func TestRunActor_BoardMessageNotificationWakesOnlyTargetFailedNode(t *testing.T
 	failNodeRecord := func(addr string) {
 		rec := h.nodeCtrl.snapshot(runID, addr)
 		h.nodeCtrl.mu.Lock()
-		h.nodeCtrl.getOrInit(runID, addr).status = node.StatusFailed
+		h.nodeCtrl.getOrInit(runID, addr).status = run.StatusFailed
 		h.nodeCtrl.mu.Unlock()
-		_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		_, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID:        runID,
 			NodeAddr:     addr,
 			Epoch:        rec.epoch,
-			Status:       node.StatusFailed,
+			Status:       run.StatusFailed,
 			ErrorMessage: "worker crashed",
 			OccurredAt:   time.Now().UTC(),
 		})
@@ -535,10 +534,10 @@ func TestRunActor_BoardMessageNotificationWakesOnlyTargetFailedNode(t *testing.T
 	w1Failed := h.nodeCtrl.snapshot(runID, "worker.w1")
 
 	// A real NodeActor owns w1 and reports its events straight into the RunActor.
-	actorID, err := node.EncodeNodeActorID(runID, nodeAddr)
+	actorID, err := run.EncodeNodeActorID(runID, nodeAddr)
 	require.NoError(t, err)
 	workers := &noopNodeWorkerDispatcher{}
-	realNode := node.NewNodeActor(node.Options{
+	realNode := legacybridge.NewNodeActor(legacybridge.NodeOptions{
 		ConfigResolver:    noopNodeConfigResolver{},
 		SlotManager:       noopNodeSlotManager{},
 		WorkerDispatcher:  workers,
@@ -550,7 +549,7 @@ func TestRunActor_BoardMessageNotificationWakesOnlyTargetFailedNode(t *testing.T
 	realNode.SetID(actorID)
 	realNode.SetStateManager(newMemoryStateManager())
 
-	start, err := realNode.StartOrResume(h.ctx, &node.StartOrResumeReq{
+	start, err := realNode.StartOrResume(h.ctx, &run.StartOrResumeReq{
 		RunID:       runID,
 		NodeAddr:    nodeAddr,
 		Namespace:   "default",
@@ -560,19 +559,19 @@ func TestRunActor_BoardMessageNotificationWakesOnlyTargetFailedNode(t *testing.T
 	})
 	require.NoError(t, err)
 	require.True(t, start.Accepted)
-	_, err = realNode.SaveQCLedgerSnapshot(h.ctx, &node.SaveQCLedgerSnapshotReq{
+	_, err = realNode.SaveQCLedgerSnapshot(h.ctx, &run.SaveQCLedgerSnapshotReq{
 		Epoch: start.Epoch, Snapshot: []byte(`{"ledger":"keep-me"}`),
 	})
 	require.NoError(t, err)
-	outcome, err := realNode.ReportNodeOutcome(h.ctx, &daemon.NodeOutcomeReport{
+	outcome, err := realNode.ReportNodeOutcome(h.ctx, &runner.NodeOutcomeReport{
 		RunID: runID, NodeAddr: nodeAddr, Epoch: start.Epoch,
 		Outcome: runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: "boom"},
 	})
 	require.NoError(t, err)
-	require.Equal(t, node.StatusFailed, outcome.Status)
+	require.Equal(t, run.StatusFailed, outcome.Status)
 
 	// The human posts a single board message; nothing else calls into the RunActor.
-	_, err = realNode.EnqueueInterjection(h.ctx, &node.EnqueueInterjectionReq{
+	_, err = realNode.EnqueueInterjection(h.ctx, &run.EnqueueInterjectionReq{
 		Message: "the flaky test is fixed upstream, retry w1",
 	})
 	require.NoError(t, err)
@@ -582,17 +581,17 @@ func TestRunActor_BoardMessageNotificationWakesOnlyTargetFailedNode(t *testing.T
 	assert.Empty(t, state.ErrorMessage)
 	for _, n := range state.Nodes {
 		if n.Address == "worker.w2" {
-			assert.Equal(t, node.StatusFailed, n.Status, "a failed sibling must never be resurrected by another node's message")
+			assert.Equal(t, run.StatusFailed, n.Status, "a failed sibling must never be resurrected by another node's message")
 		}
 	}
-	assert.Equal(t, node.StatusFailed, h.nodeCtrl.snapshot(runID, "worker.w2").status)
+	assert.Equal(t, run.StatusFailed, h.nodeCtrl.snapshot(runID, "worker.w2").status)
 	assert.Greater(t, mustNodeEpoch(t, realNode), start.Epoch, "the notified node must advance to a fresh epoch")
 	assert.Equal(t, w1Failed.epoch, h.nodeCtrl.snapshot(runID, "worker.w1").epoch,
 		"the wake originates on the node, not through a Run-side epoch bump")
 	assert.Empty(t, fakeEnqueuedInterjections(h.nodeCtrl, runID, "worker.w1"))
 	assert.Empty(t, h.nodeCtrl.snapshot(runID, "worker.w1").resetCalls, "a board-message wake is never a destructive rerun reset")
 
-	ledger, err := realNode.LoadQCLedgerSnapshot(h.ctx, &node.LoadQCLedgerSnapshotReq{})
+	ledger, err := realNode.LoadQCLedgerSnapshot(h.ctx, &run.LoadQCLedgerSnapshotReq{})
 	require.NoError(t, err)
 	assert.Equal(t, []byte(`{"ledger":"keep-me"}`), ledger.Snapshot, "the wake must keep the QC ledger")
 }
@@ -602,7 +601,7 @@ func TestRunActor_BoardMessageNotificationWakesOnlyTargetFailedNode(t *testing.T
 type deferredRunNotifier struct {
 	mu     sync.Mutex
 	target *runHarness
-	events []node.NodeEventNotification
+	events []run.NodeEventNotification
 }
 
 func (n *deferredRunNotifier) setTarget(h *runHarness) {
@@ -611,17 +610,17 @@ func (n *deferredRunNotifier) setTarget(h *runHarness) {
 	n.target = h
 }
 
-func (n *deferredRunNotifier) deliveredEvents() []node.NodeEventNotification {
+func (n *deferredRunNotifier) deliveredEvents() []run.NodeEventNotification {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return append([]node.NodeEventNotification(nil), n.events...)
+	return append([]run.NodeEventNotification(nil), n.events...)
 }
 
-func (n *deferredRunNotifier) RegisterManagedBranch(context.Context, node.RegisterManagedBranchReq) error {
+func (n *deferredRunNotifier) RegisterManagedBranch(context.Context, run.RegisterManagedBranchReq) error {
 	return nil
 }
 
-func (n *deferredRunNotifier) NotifyNodeEvent(ctx context.Context, event node.NodeEventNotification) protocol.AckVerdict {
+func (n *deferredRunNotifier) NotifyNodeEvent(ctx context.Context, event run.NodeEventNotification) protocol.AckVerdict {
 	n.mu.Lock()
 	n.events = append(n.events, event)
 	target := n.target
@@ -670,7 +669,7 @@ func TestRunActor_WakeFailedNodeKeepsTheDispatchedNodeStatus(t *testing.T) {
 
 	var sawRunning bool
 	for _, event := range notifier.deliveredEvents() {
-		if event.NodeAddr == nodeAddr && event.Status == node.StatusRunning && event.Epoch > rig.epoch {
+		if event.NodeAddr == nodeAddr && event.Status == run.StatusRunning && event.Epoch > rig.epoch {
 			sawRunning = true
 		}
 	}
@@ -681,13 +680,13 @@ func TestRunActor_WakeFailedNodeKeepsTheDispatchedNodeStatus(t *testing.T) {
 	for _, n := range state.Nodes {
 		switch n.Address {
 		case nodeAddr:
-			assert.Equal(t, node.StatusRunning, n.Status,
+			assert.Equal(t, run.StatusRunning, n.Status,
 				"the wake must never regress a dispatched node back to QUEUED_SLOT")
 		case "worker.w2":
-			assert.Equal(t, node.StatusFailed, n.Status, "a failed sibling must stay failed")
+			assert.Equal(t, run.StatusFailed, n.Status, "a failed sibling must stay failed")
 		}
 	}
-	assert.Equal(t, node.StatusRunning, wake.NodeStatus,
+	assert.Equal(t, run.StatusRunning, wake.NodeStatus,
 		"the wake response must report the status the node itself published")
 	assert.Equal(t, run.RunStatusRunning, wake.RunStatus)
 }

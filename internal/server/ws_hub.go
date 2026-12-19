@@ -12,8 +12,8 @@ import (
 	"github.com/coder/websocket"
 	"github.com/dapr/go-sdk/service/common"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
@@ -164,11 +164,11 @@ func (c *wsClient) wantsTopic(topic string) bool {
 // node-log REST tail.
 func isDroppableStreamingFrame(ev WSEvent) bool {
 	switch ev.Topic {
-	case daemon.SidecarEventsTopic:
+	case runner.SidecarEventsTopic:
 		// Only the incremental sidecar frames are disposable: the control frames carry the turn
 		// lifecycle and the final scrubbed answer, so they must never be dropped.
-		return ev.Type == daemon.SidecarEventDelta || ev.Type == daemon.SidecarEventReasoningDelta
-	case daemon.EventsTopic:
+		return ev.Type == runner.SidecarEventDelta || ev.Type == runner.SidecarEventReasoningDelta
+	case runner.EventsTopic:
 		return strings.HasSuffix(ev.Type, "_delta") || ev.Type == "tool_shell_output"
 	default:
 		return false
@@ -208,7 +208,7 @@ func (h *WSHub) HandlePubSubEvent(_ context.Context, topic string, rawData []byt
 	if topic == registry.DefaultWorkerEventsTopic {
 		return h.handleWorkerLifecycleEvent(topic, trimmed)
 	}
-	if topic == daemon.SidecarEventsTopic {
+	if topic == runner.SidecarEventsTopic {
 		return h.handleSidecarEvent(topic, trimmed)
 	}
 	var meta struct {
@@ -278,7 +278,7 @@ func (h *WSHub) handleWorkerLifecycleEvent(topic, trimmed string) error {
 // lives on its own topic, so it is projected explicitly: SidecarEvent.Kind becomes the WSEvent type
 // and the run scope is always the emitting node's run.
 func (h *WSHub) handleSidecarEvent(topic, trimmed string) error {
-	var ev daemon.SidecarEvent
+	var ev runner.SidecarEvent
 	if err := json.Unmarshal([]byte(trimmed), &ev); err != nil {
 		return fmt.Errorf("server: decode sidecar event on %q: %w", topic, err)
 	}
@@ -310,7 +310,7 @@ func (s *Server) observeForEvents(ctx context.Context, topic string, rawData []b
 		return
 	}
 	switch topic {
-	case daemon.SidecarEventsTopic:
+	case runner.SidecarEventsTopic:
 		// The read-only sidecar conversation is live, delta-granular and never archived, so it must
 		// never append to the SEP-3415 journal.
 		return
@@ -441,8 +441,8 @@ type pubSubSubscription struct {
 // separate function so the wiring is unit-testable without standing up a Dapr service.
 func (s *Server) pubSubSubscriptions() []pubSubSubscription {
 	subs := []pubSubSubscription{
-		{topic: daemon.EventsTopic, route: "/pubsub/sofa-events", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
-			return false, s.HandlePubSubEvent(ctx, daemon.EventsTopic, e.RawData)
+		{topic: runner.EventsTopic, route: "/pubsub/sofa-events", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
+			return false, s.HandlePubSubEvent(ctx, runner.EventsTopic, e.RawData)
 		}},
 		{topic: run.DefaultRunEventsTopic, route: "/pubsub/sofa-run-events", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
 			return false, s.HandlePubSubEvent(ctx, run.DefaultRunEventsTopic, e.RawData)
@@ -455,8 +455,8 @@ func (s *Server) pubSubSubscriptions() []pubSubSubscription {
 		}},
 		// The read-only sidecar conversation rides its own topic: it is delta-granular, lossy by
 		// design and never shares the node log topic.
-		{topic: daemon.SidecarEventsTopic, route: "/pubsub/sofa-node-sidecar", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
-			return false, s.HandlePubSubEvent(ctx, daemon.SidecarEventsTopic, e.RawData)
+		{topic: runner.SidecarEventsTopic, route: "/pubsub/sofa-node-sidecar", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
+			return false, s.HandlePubSubEvent(ctx, runner.SidecarEventsTopic, e.RawData)
 		}},
 		{topic: task.TopicTaskLogs, route: "/pubsub/nib-task-logs", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
 			return false, s.HandlePubSubEvent(ctx, task.TopicTaskLogs, e.RawData)

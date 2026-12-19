@@ -15,7 +15,6 @@ import (
 	"time"
 
 	runtimepb "github.com/dapr/dapr/pkg/proto/runtime/v1"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/lonegunmanb/sofa/nib/sysinfo"
 	"github.com/spf13/cobra"
@@ -472,11 +471,11 @@ var errDaemonCaptureStop = errors.New("daemon capture stop")
 
 // captureDaemonOptions replaces daemon construction so startup wiring can be asserted
 // without a live Dapr sidecar or worker runtime.
-func captureDaemonOptions(t *testing.T) *daemon.Options {
+func captureDaemonOptions(t *testing.T) *legacyWorkerDaemonOptions {
 	t.Helper()
-	var captured daemon.Options
+	var captured legacyWorkerDaemonOptions
 	original := workerDaemonNew
-	workerDaemonNew = func(opts daemon.Options) (*daemon.WorkerDaemon, error) {
+	workerDaemonNew = func(opts legacyWorkerDaemonOptions) (*legacyWorkerDaemon, error) {
 		captured = opts
 		return nil, errDaemonCaptureStop
 	}
@@ -1381,7 +1380,7 @@ func TestWorkerAllowHostSandboxFlagWiresDaemonAndCapability(t *testing.T) {
 	)
 	require.ErrorIs(t, err, errDaemonCaptureStop)
 
-	assert.True(t, captured.AllowHostSandbox, "the flag must reach daemon.Options so every host gate opens")
+	assert.True(t, captured.AllowHostSandbox, "the flag must reach legacyWorkerDaemonOptions so every host gate opens")
 	assert.True(t, gotOpts.AllowHostSandbox, "the flag must reach the host probe options")
 	assert.Contains(t, runtimeSet(captured.Attributes["runtime"]), "host",
 		"a host-capable worker must advertise the host runtime capability, got %q", captured.Attributes["runtime"])
@@ -2013,7 +2012,7 @@ func TestWorkerRejectsInvalidStartupTaintsBeforeDapr(t *testing.T) {
 
 // TestDevServerRegistrationCarriesStartupTaints lives here rather than in server_cmd_test.go
 // because proving the resolved set reaches the embedded WorkerDaemon needs the in-package
-// daemon.Options capture hook.
+// legacyWorkerDaemonOptions capture hook.
 func TestDevServerRegistrationCarriesStartupTaints(t *testing.T) {
 	captured := captureDaemonOptions(t)
 	reader := &cliFakeReader{

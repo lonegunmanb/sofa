@@ -4,11 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	"strings"
 	"time"
 
 	"github.com/hashicorp/hcl/v2"
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	nibspec "github.com/lonegunmanb/sofa/internal/spec"
 	nibartifact "github.com/lonegunmanb/sofa/nib/artifact"
@@ -218,7 +218,7 @@ type TrapConfig struct {
 	PollInterval   *time.Duration
 	EnvRefs        map[string]string
 	PassOn         []string
-	Reworks        []nibexecutor.TrapRework
+	Reworks        []trapspec.TrapRework
 	ChecksFailFast bool
 	Input          cty.Value
 	Tool           string

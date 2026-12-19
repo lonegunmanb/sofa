@@ -16,7 +16,6 @@ import (
 	run "github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 )
 
 type batchDeleteCall struct {
@@ -276,13 +275,13 @@ worker "build" {
 
 		// The node never learned which branches the failed attempt already deleted, so its stale
 		// snapshot still advertises the pruned checkpoint alongside the remaining branch.
-		entries := make([]node.RefEntry, 0, len(before))
+		entries := make([]run.RefEntry, 0, len(before))
 		for _, branch := range before {
-			kind := node.RefKindWork
+			kind := run.RefKindWork
 			if branch == checkpoint {
-				kind = node.RefKindCheckpoint
+				kind = run.RefKindCheckpoint
 			}
-			entries = append(entries, node.RefEntry{
+			entries = append(entries, run.RefEntry{
 				RepoURL: repo, Branch: branch, BaseSHA: shaBase, Kind: kind,
 				OwnerNode: "worker.build", Epoch: 1, Registered: true,
 			})

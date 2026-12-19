@@ -18,17 +18,16 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/version"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 )
 
 // daemonEventsTopicName is the WorkerDaemon streaming topic the board-chat frames arrive on.
-const daemonEventsTopicName = daemon.EventsTopic
+const daemonEventsTopicName = runner.EventsTopic
 
 // errRunObservationUnavailable is the best-effort sentinel for a frame that cannot be projected
 // into a run snapshot. The ingestor is an observability sidecar, so this is never surfaced.
@@ -158,7 +157,7 @@ type StaticWorkerResolver func(
 	runState *run.GetRunStateResp,
 	summary *run.NodeRunSummary,
 	canon string,
-) (*node.WorkerConfigSummary, *NodeSessionDetail, *NodeSessionDetail)
+) (*run.WorkerConfigSummary, *NodeSessionDetail, *NodeSessionDetail)
 
 // RouterExtension mounts domain-specific routes on the authenticated public router.
 type RouterExtension func(r chi.Router)

@@ -18,9 +18,9 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/server"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 )
 
@@ -461,13 +461,13 @@ func TestEventIngestor_ProductionPubSubAndSamplerSeams(t *testing.T) {
 		`{"kind":"interjection","run_id":"run_pubsub"}`,
 		`{"not_board":"x"}`,
 	} {
-		require.NoError(t, f.srv.HandlePubSubEvent(ctx, daemon.EventsTopic, []byte(raw)))
+		require.NoError(t, f.srv.HandlePubSubEvent(ctx, runner.EventsTopic, []byte(raw)))
 	}
 	assert.Zero(t, f.backend.runStateReadCount(), "a non-board frame must not read run state")
 
 	// A board frame is classified and observed without the ingestor reading run state. The
 	// websocket hub may still refresh its decision projection, so only the delta below is pinned.
-	require.NoError(t, f.srv.HandlePubSubEvent(ctx, daemon.EventsTopic,
+	require.NoError(t, f.srv.HandlePubSubEvent(ctx, runner.EventsTopic,
 		[]byte(`{"kind":"board_message","run_id":"run_pubsub","node_addr":"worker.alpha","epoch":1,"timeline_seq":7,"entry_id":"entry_1"}`)))
 	afterBoard := f.backend.runStateReadCount()
 

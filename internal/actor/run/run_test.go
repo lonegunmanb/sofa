@@ -25,8 +25,6 @@ import (
 	appcfg "github.com/lonegunmanb/sofa/internal/config"
 	"github.com/lonegunmanb/sofa/internal/diverge"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
@@ -170,26 +168,26 @@ func (m *memoryStateManager) Flush(_ context.Context) {
 
 type fakeNodeRecord struct {
 	epoch        uint64
-	status       node.NodeStatus
-	lastReq      *node.StartOrResumeReq
+	status       run.NodeStatus
+	lastReq      *run.StartOrResumeReq
 	startCalls   int
 	startEpochs  []uint64
-	pauseCalls   []node.PauseNodeReq
-	advanceCalls []node.AdvanceForReworkReq
-	resetCalls   []node.ResetForRerunReq
-	cards        []node.DecisionCard
-	seedCalls    []node.SeedReusedNodeReq
-	afterSteps   []node.AfterStepRecord
+	pauseCalls   []run.PauseNodeReq
+	advanceCalls []run.AdvanceForReworkReq
+	resetCalls   []run.ResetForRerunReq
+	cards        []run.DecisionCard
+	seedCalls    []run.SeedReusedNodeReq
+	afterSteps   []run.NodeAfterStepRecord
 }
 
 type fakeNodeController struct {
 	mu              sync.Mutex
 	records         map[string]*fakeNodeRecord
-	startStatus     node.NodeStatus
+	startStatus     run.NodeStatus
 	advanceFailures int
 	// seedHook injects SeedReusedNode behaviour per attempt: a non-nil error simulates an RPC
 	// failure and a non-nil response simulates a refusal (Accepted=false at a given epoch).
-	seedHook     func(runID, addr string, attempt int) (*node.SeedReusedNodeResp, error)
+	seedHook     func(runID, addr string, attempt int) (*run.SeedReusedNodeResp, error)
 	seedAttempts map[string]int
 	// onResetForRerun observes RunActor-persisted state at the moment ResetForRerun is called,
 	// i.e. after the cascade reset and before the follow-up Reconcile can re-derive any field.
@@ -208,20 +206,20 @@ func (f *fakeNodeController) getOrInit(runID, addr string) *fakeNodeRecord {
 	k := f.key(runID, addr)
 	rec, ok := f.records[k]
 	if !ok {
-		rec = &fakeNodeRecord{epoch: 1, status: node.StatusPending}
+		rec = &fakeNodeRecord{epoch: 1, status: run.StatusPending}
 		f.records[k] = rec
 	}
 	return rec
 }
 
-func (f *fakeNodeController) StartOrResume(_ context.Context, runID, canonicalNodeAddr string, req *node.StartOrResumeReq) (*node.StartOrResumeResp, error) {
+func (f *fakeNodeController) StartOrResume(_ context.Context, runID, canonicalNodeAddr string, req *run.StartOrResumeReq) (*run.StartOrResumeResp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	rec := f.getOrInit(runID, canonicalNodeAddr)
-	if rec.status == node.StatusPaused || rec.status == node.StatusFailed || rec.status == node.StatusWaitingHuman {
+	if rec.status == run.StatusPaused || rec.status == run.StatusFailed || rec.status == run.StatusWaitingHuman {
 		rec.epoch++
 	}
-	status := node.StatusRunning
+	status := run.StatusRunning
 	if f.startStatus != "" {
 		status = f.startStatus
 	}
@@ -229,14 +227,14 @@ func (f *fakeNodeController) StartOrResume(_ context.Context, runID, canonicalNo
 	rec.lastReq = req
 	rec.startCalls++
 	rec.startEpochs = append(rec.startEpochs, rec.epoch)
-	return &node.StartOrResumeResp{
+	return &run.StartOrResumeResp{
 		Accepted: true,
 		Epoch:    rec.epoch,
 		Status:   status,
 	}, nil
 }
 
-func (f *fakeNodeController) SeedReusedNode(_ context.Context, runID, canonicalNodeAddr string, req *node.SeedReusedNodeReq) (*node.SeedReusedNodeResp, error) {
+func (f *fakeNodeController) SeedReusedNode(_ context.Context, runID, canonicalNodeAddr string, req *run.SeedReusedNodeReq) (*run.SeedReusedNodeResp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.seedAttempts == nil {
@@ -255,11 +253,11 @@ func (f *fakeNodeController) SeedReusedNode(_ context.Context, runID, canonicalN
 	}
 	rec := f.getOrInit(runID, canonicalNodeAddr)
 	if len(rec.seedCalls) > 0 {
-		return &node.SeedReusedNodeResp{AlreadySeeded: true, Epoch: rec.epoch, Status: rec.status}, nil
+		return &run.SeedReusedNodeResp{AlreadySeeded: true, Epoch: rec.epoch, Status: rec.status}, nil
 	}
 	rec.seedCalls = append(rec.seedCalls, *req)
-	rec.status = node.StatusSucceeded
-	return &node.SeedReusedNodeResp{Seeded: true, Epoch: rec.epoch, Status: node.StatusSucceeded}, nil
+	rec.status = run.StatusSucceeded
+	return &run.SeedReusedNodeResp{Seeded: true, Epoch: rec.epoch, Status: run.StatusSucceeded}, nil
 }
 
 // seedAttemptCount reports how many SeedReusedNode RPCs reached a node.
@@ -269,44 +267,44 @@ func (f *fakeNodeController) seedAttemptCount(runID, addr string) int {
 	return f.seedAttempts[f.key(runID, addr)]
 }
 
-func (f *fakeNodeController) PauseNode(_ context.Context, runID, canonicalNodeAddr string, req *node.PauseNodeReq) (*node.PauseNodeResp, error) {
+func (f *fakeNodeController) PauseNode(_ context.Context, runID, canonicalNodeAddr string, req *run.PauseNodeReq) (*run.PauseNodeResp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	rec := f.getOrInit(runID, canonicalNodeAddr)
 	rec.pauseCalls = append(rec.pauseCalls, *req)
 	if req.Force {
-		if rec.status == node.StatusRunning || rec.status == node.StatusQueuedSlot {
+		if rec.status == run.StatusRunning || rec.status == run.StatusQueuedSlot {
 			rec.epoch++
 		}
-		rec.status = node.StatusPaused
-		return &node.PauseNodeResp{
+		rec.status = run.StatusPaused
+		return &run.PauseNodeResp{
 			Paused:        true,
 			Epoch:         rec.epoch,
 			Status:        rec.status,
 			AbortedWorker: true,
 		}, nil
 	}
-	if rec.status == node.StatusRunning {
+	if rec.status == run.StatusRunning {
 		// Slice 162: a non-forced pause on a RUNNING node keeps the worker alive and reports a
 		// pending cooperative pause instead of flipping the node to PAUSED.
-		return &node.PauseNodeResp{
+		return &run.PauseNodeResp{
 			Paused:       false,
 			PausePending: true,
 			Epoch:        rec.epoch,
 			Status:       rec.status,
 		}, nil
 	}
-	if rec.status == node.StatusQueuedSlot || rec.status == node.StatusPending {
-		rec.status = node.StatusPaused
+	if rec.status == run.StatusQueuedSlot || rec.status == run.StatusPending {
+		rec.status = run.StatusPaused
 	}
-	return &node.PauseNodeResp{
+	return &run.PauseNodeResp{
 		Paused: true,
 		Epoch:  rec.epoch,
 		Status: rec.status,
 	}, nil
 }
 
-func (f *fakeNodeController) AdvanceForRework(_ context.Context, runID, canonicalNodeAddr string, req *node.AdvanceForReworkReq) (*node.AdvanceForReworkResp, error) {
+func (f *fakeNodeController) AdvanceForRework(_ context.Context, runID, canonicalNodeAddr string, req *run.AdvanceForReworkReq) (*run.AdvanceForReworkResp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	rec := f.getOrInit(runID, canonicalNodeAddr)
@@ -316,35 +314,35 @@ func (f *fakeNodeController) AdvanceForRework(_ context.Context, runID, canonica
 		return nil, errors.New("injected advance failure")
 	}
 	rec.epoch++
-	rec.status = node.StatusPending
-	return &node.AdvanceForReworkResp{
+	rec.status = run.StatusPending
+	return &run.AdvanceForReworkResp{
 		Epoch:  rec.epoch,
-		Status: node.StatusPending,
+		Status: run.StatusPending,
 	}, nil
 }
 
-func (f *fakeNodeController) ResetForRerun(_ context.Context, runID, canonicalNodeAddr string, req *node.ResetForRerunReq) (*node.ResetForRerunResp, error) {
+func (f *fakeNodeController) ResetForRerun(_ context.Context, runID, canonicalNodeAddr string, req *run.ResetForRerunReq) (*run.ResetForRerunResp, error) {
 	f.mu.Lock()
 	rec := f.getOrInit(runID, canonicalNodeAddr)
 	rec.epoch++
-	rec.status = node.StatusPending
+	rec.status = run.StatusPending
 	rec.resetCalls = append(rec.resetCalls, *req)
 	epoch, hook := rec.epoch, f.onResetForRerun
 	f.mu.Unlock()
 	if hook != nil {
 		hook(runID, canonicalNodeAddr)
 	}
-	return &node.ResetForRerunResp{
+	return &run.ResetForRerunResp{
 		Epoch:  epoch,
-		Status: node.StatusPending,
+		Status: run.StatusPending,
 	}, nil
 }
 
-func (f *fakeNodeController) GetNodeState(_ context.Context, runID, canonicalNodeAddr string) (*node.GetNodeStateResp, error) {
+func (f *fakeNodeController) GetNodeState(_ context.Context, runID, canonicalNodeAddr string) (*run.GetNodeStateResp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	rec := f.getOrInit(runID, canonicalNodeAddr)
-	return &node.GetNodeStateResp{
+	return &run.GetNodeStateResp{
 		RunID:         runID,
 		NodeAddr:      canonicalNodeAddr,
 		CurrentEpoch:  rec.epoch,
@@ -353,21 +351,21 @@ func (f *fakeNodeController) GetNodeState(_ context.Context, runID, canonicalNod
 	}, nil
 }
 
-func (f *fakeNodeController) RecordAfterSteps(_ context.Context, runID, canonicalNodeAddr string, req *node.RecordAfterStepsReq) (*node.RecordAfterStepsResp, error) {
+func (f *fakeNodeController) RecordAfterSteps(_ context.Context, runID, canonicalNodeAddr string, req *run.RecordAfterStepsReq) (*run.RecordAfterStepsResp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	rec := f.getOrInit(runID, canonicalNodeAddr)
 	rec.afterSteps = slices.Clone(req.AfterSteps)
-	return &node.RecordAfterStepsResp{Recorded: len(rec.afterSteps), Status: rec.status}, nil
+	return &run.RecordAfterStepsResp{Recorded: len(rec.afterSteps), Status: rec.status}, nil
 }
 
-func (f *fakeNodeController) RaiseTrapDecision(_ context.Context, runID, canonicalNodeAddr string, req *node.RaiseTrapDecisionReq) (*node.RaiseTrapDecisionResp, error) {
+func (f *fakeNodeController) RaiseTrapDecision(_ context.Context, runID, canonicalNodeAddr string, req *run.RaiseTrapDecisionReq) (*run.RaiseTrapDecisionResp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	rec := f.getOrInit(runID, canonicalNodeAddr)
 	for i := range rec.cards {
-		if rec.cards[i].CardID == req.CardID && rec.cards[i].Status == node.DecisionStatusPending {
-			return &node.RaiseTrapDecisionResp{
+		if rec.cards[i].CardID == req.CardID && rec.cards[i].Status == run.DecisionStatusPending {
+			return &run.RaiseTrapDecisionResp{
 				Accepted: true,
 				Card:     rec.cards[i],
 				Epoch:    rec.epoch,
@@ -375,10 +373,10 @@ func (f *fakeNodeController) RaiseTrapDecision(_ context.Context, runID, canonic
 			}, nil
 		}
 	}
-	card := node.DecisionCard{
+	card := run.DecisionCard{
 		CardID:      req.CardID,
-		Kind:        node.DecisionKindTrapHuman,
-		Status:      node.DecisionStatusPending,
+		Kind:        run.DecisionKindTrapHuman,
+		Status:      run.DecisionStatusPending,
 		Question:    req.Prompt,
 		Context:     req.Context,
 		TrapType:    req.TrapType,
@@ -390,17 +388,17 @@ func (f *fakeNodeController) RaiseTrapDecision(_ context.Context, runID, canonic
 		Epoch:       rec.epoch,
 	}
 	rec.cards = append(rec.cards, card)
-	rec.status = node.StatusWaitingHuman
-	return &node.RaiseTrapDecisionResp{
+	rec.status = run.StatusWaitingHuman
+	return &run.RaiseTrapDecisionResp{
 		Accepted: true,
 		Card:     card,
 		Epoch:    rec.epoch,
-		Status:   node.StatusWaitingHuman,
+		Status:   run.StatusWaitingHuman,
 	}, nil
 }
 
 // afterStepsMirror returns the read-model mirror recorded for one node.
-func (f *fakeNodeController) afterStepsMirror(runID, addr string) []node.AfterStepRecord {
+func (f *fakeNodeController) afterStepsMirror(runID, addr string) []run.NodeAfterStepRecord {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	rec := f.getOrInit(runID, addr)
@@ -428,7 +426,7 @@ func (f *fakeNodeController) snapshot(runID, addr string) fakeNodeRecord {
 type fakeNibTaskClient struct {
 	ctrl run.NodeController
 	mu   sync.Mutex
-	reqs map[string]*node.StartOrResumeReq
+	reqs map[string]*run.StartOrResumeReq
 	stat map[string]model.TaskStatus
 }
 
@@ -436,9 +434,9 @@ var compatNibClients sync.Map
 
 func newCompatNibClient(ctrl run.NodeController) run.NibTaskClient {
 	if ctrl == nil {
-		return &fakeNibTaskClient{reqs: make(map[string]*node.StartOrResumeReq), stat: make(map[string]model.TaskStatus)}
+		return &fakeNibTaskClient{reqs: make(map[string]*run.StartOrResumeReq), stat: make(map[string]model.TaskStatus)}
 	}
-	client := &fakeNibTaskClient{ctrl: ctrl, reqs: make(map[string]*node.StartOrResumeReq), stat: make(map[string]model.TaskStatus)}
+	client := &fakeNibTaskClient{ctrl: ctrl, reqs: make(map[string]*run.StartOrResumeReq), stat: make(map[string]model.TaskStatus)}
 	actual, _ := compatNibClients.LoadOrStore(ctrl, client)
 	return actual.(*fakeNibTaskClient)
 }
@@ -493,7 +491,7 @@ func (f *fakeNibTaskClient) PauseTask(ctx context.Context, req task.PauseTaskReq
 	if !ok {
 		return &task.PauseTaskResp{Accepted: true, Status: model.TaskStatusPaused}, nil
 	}
-	resp, err := f.ctrl.PauseNode(ctx, startReq.RunID, startReq.NodeAddr, &node.PauseNodeReq{
+	resp, err := f.ctrl.PauseNode(ctx, startReq.RunID, startReq.NodeAddr, &run.PauseNodeReq{
 		Reason: req.Reason,
 		Force:  false,
 	})
@@ -543,7 +541,7 @@ func (f *fakeNibTaskClient) CancelTask(ctx context.Context, req task.CancelTaskR
 	if !ok {
 		return &task.CancelTaskResp{Accepted: true, Status: model.TaskStatusCanceled}, nil
 	}
-	_, err := f.ctrl.PauseNode(ctx, startReq.RunID, startReq.NodeAddr, &node.PauseNodeReq{
+	_, err := f.ctrl.PauseNode(ctx, startReq.RunID, startReq.NodeAddr, &run.PauseNodeReq{
 		Reason: req.Reason,
 		Force:  true,
 	})
@@ -556,14 +554,14 @@ func (f *fakeNibTaskClient) CancelTask(ctx context.Context, req task.CancelTaskR
 	return &task.CancelTaskResp{Accepted: true, Status: model.TaskStatusCanceled}, nil
 }
 
-func (f *fakeNibTaskClient) lookupReq(taskID string) (*node.StartOrResumeReq, bool) {
+func (f *fakeNibTaskClient) lookupReq(taskID string) (*run.StartOrResumeReq, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	req, ok := f.reqs[taskID]
 	return req, ok
 }
 
-func startReqFromTaskSpec(spec model.TaskSpec) (*node.StartOrResumeReq, error) {
+func startReqFromTaskSpec(spec model.TaskSpec) (*run.StartOrResumeReq, error) {
 	payload, err := runner.DecodeSofaWorkerTaskPayload(spec.Payload)
 	if err != nil {
 		return nil, err
@@ -577,7 +575,7 @@ func startReqFromTaskSpec(spec model.TaskSpec) (*node.StartOrResumeReq, error) {
 		envKeys = append(envKeys, ref.Name)
 	}
 	planKey, planSHA := taskSpecPlanArchive(spec.Inputs)
-	return &node.StartOrResumeReq{
+	return &run.StartOrResumeReq{
 		RunID:           payload.RunID,
 		NodeAddr:        payload.NodeAddr,
 		RequiredEnvKeys: envKeys,
@@ -616,19 +614,19 @@ func taskSpecPlanArchive(inputs []model.ArtifactRef) (string, string) {
 	return "", ""
 }
 
-func taskStatusFromNode(status node.NodeStatus) model.TaskStatus {
+func taskStatusFromNode(status run.NodeStatus) model.TaskStatus {
 	switch status {
-	case node.StatusQueuedSlot:
+	case run.StatusQueuedSlot:
 		return model.TaskStatusQueued
-	case node.StatusRunning:
+	case run.StatusRunning:
 		return model.TaskStatusRunning
-	case node.StatusPaused:
+	case run.StatusPaused:
 		return model.TaskStatusPaused
-	case node.StatusWaitingHuman:
+	case run.StatusWaitingHuman:
 		return model.TaskStatusWaitingHuman
-	case node.StatusSucceeded:
+	case run.StatusSucceeded:
 		return model.TaskStatusSucceeded
-	case node.StatusFailed:
+	case run.StatusFailed:
 		return model.TaskStatusFailed
 	default:
 		return model.TaskStatusQueued
@@ -1585,14 +1583,14 @@ func (h *runHarness) completeNode(t *testing.T, canonAddr, workBranch, commitSHA
 	t.Helper()
 	rec := h.nodeCtrl.snapshot(h.runID, canonAddr)
 	h.nodeCtrl.mu.Lock()
-	h.nodeCtrl.getOrInit(h.runID, canonAddr).status = node.StatusSucceeded
+	h.nodeCtrl.getOrInit(h.runID, canonAddr).status = run.StatusSucceeded
 	h.nodeCtrl.mu.Unlock()
 
-	_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: canonAddr,
 		Epoch:    rec.epoch,
-		Status:   node.StatusSucceeded,
+		Status:   run.StatusSucceeded,
 		Outcome: &runner.NodeOutcome{
 			Status:     runner.StatusSucceeded,
 			WorkBranch: workBranch,
@@ -1769,7 +1767,7 @@ output "merged_branch" {
 
 	// Only worker.discover should be dispatched initially.
 	discRec := h.nodeCtrl.snapshot(h.runID, "worker.discover")
-	assert.Equal(t, node.StatusRunning, discRec.status)
+	assert.Equal(t, run.StatusRunning, discRec.status)
 	assert.Equal(t, shaBase, discRec.lastReq.BaseSHA)
 
 	// Complete worker.discover -> module.verify_mod binds inputs and expands dynamic_worker.checks into 3 keys (k1, k2, k3).
@@ -1780,9 +1778,9 @@ output "merged_branch" {
 	k1Addr := "module.verify_mod.dynamic_worker.checks[k1]"
 	k2Addr := "module.verify_mod.dynamic_worker.checks[k2]"
 	k3Addr := "module.verify_mod.dynamic_worker.checks[k3]"
-	assert.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, k1Addr).status)
-	assert.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, k2Addr).status)
-	assert.Equal(t, node.StatusPending, h.nodeCtrl.snapshot(h.runID, k3Addr).status, "module.parallelism = 2 must hold k3 PENDING")
+	assert.Equal(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, k1Addr).status)
+	assert.Equal(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, k2Addr).status)
+	assert.Equal(t, run.StatusPending, h.nodeCtrl.snapshot(h.runID, k3Addr).status, "module.parallelism = 2 must hold k3 PENDING")
 
 	// Simulate cold restart before k1 finishes! Verify persisted DynamicKeys survive cold re-hydration without re-evaluation.
 	h.rebuildColdRunActor(t)
@@ -1796,7 +1794,7 @@ output "merged_branch" {
 	assert.Equal(t, k1Addr, enq[0].SourceNodeAddr)
 	assert.Equal(t, git.CandidateBranchName(h.runID, k1Addr, 1), enq[0].CandidateBranch)
 	assert.Equal(t, shaW1, enq[0].CandidateCommitSHA)
-	assert.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, k3Addr).status, "slot freed by k1 must dispatch k3")
+	assert.Equal(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, k3Addr).status, "slot freed by k1 must dispatch k3")
 
 	// Complete k2 and k3 -> both stream into MergeActor.
 	k2Branch := git.WorkBranchName(h.runID, k2Addr)
@@ -2081,7 +2079,7 @@ worker "step3" {
 	assert.Equal(t, []string{"https://github.com/example/sofa.git main"}, h.gitAdapter.resolved())
 	h.completeNode(t, "worker.step1", b1, shaW1, nil)
 	h.completeNode(t, "worker.step2", b2, shaW2, nil)
-	assert.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.step3").status)
+	assert.Equal(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.step3").status)
 	// No reverse branch lookup for hops whose upstream already carries a pinned commit SHA.
 	assert.Equal(t, []string{"https://github.com/example/sofa.git main"}, h.gitAdapter.resolved())
 	for _, ref := range h.gitAdapter.resolved() {
@@ -2092,11 +2090,11 @@ worker "step3" {
 	// First fallback from step3 -> step1 (within max_reworks = 1):
 	// step1 must AdvanceForRework to epoch=2 with FallbackArtifacts; step2 & step3 must ResetForRerun to epoch=2.
 	fbArt := artifact.PublishedArtifact{ID: "art_diag_1", Name: "diag", Type: "file", RelPath: "diag.txt"}
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: "worker.step3",
 		Epoch:    1,
-		Status:   node.StatusFallbackTriggered,
+		Status:   run.StatusFallbackTriggered,
 		Outcome: &runner.NodeOutcome{
 			Status:            runner.StatusFallbackTriggered,
 			FallbackName:      "rework_step1",
@@ -2111,27 +2109,27 @@ worker "step3" {
 	s2 := h.nodeCtrl.snapshot(h.runID, "worker.step2")
 	s3 := h.nodeCtrl.snapshot(h.runID, "worker.step3")
 	assert.Equal(t, uint64(2), s1.epoch)
-	assert.Equal(t, node.StatusRunning, s1.status)
+	assert.Equal(t, run.StatusRunning, s1.status)
 	require.Len(t, s1.advanceCalls, 1)
 	assert.Equal(t, "qc_exhausted", s1.advanceCalls[0].Reason)
 	assert.Len(t, s1.advanceCalls[0].FallbackArtifacts, 1)
 
 	assert.Equal(t, uint64(2), s2.epoch)
-	assert.Equal(t, node.StatusPending, s2.status)
+	assert.Equal(t, run.StatusPending, s2.status)
 	require.Len(t, s2.resetCalls, 1)
 
 	assert.Equal(t, uint64(2), s3.epoch)
-	assert.Equal(t, node.StatusPending, s3.status)
+	assert.Equal(t, run.StatusPending, s3.status)
 	require.Len(t, s3.resetCalls, 1)
 
 	// Re-complete step1 & step2 at epoch=2, then trigger fallback a SECOND time -> exceeds max_reworks=1 -> Run FAILED!
 	h.completeNode(t, "worker.step1", b1, shaW1, nil)
 	h.completeNode(t, "worker.step2", b2, shaW2, nil)
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: "worker.step3",
 		Epoch:    2,
-		Status:   node.StatusFallbackTriggered,
+		Status:   run.StatusFallbackTriggered,
 		Outcome: &runner.NodeOutcome{
 			Status:         runner.StatusFallbackTriggered,
 			FallbackName:   "rework_step1",
@@ -2209,11 +2207,11 @@ worker "step3" {
 	h.completeNode(t, "worker.step1", b1, shaW1, nil)
 	h.completeNode(t, "worker.step2", b2, shaW2, nil)
 
-	notice := &node.NodeEventNotification{
+	notice := &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: "worker.step3",
 		Epoch:    1,
-		Status:   node.StatusFallbackTriggered,
+		Status:   run.StatusFallbackTriggered,
 		Outcome: &runner.NodeOutcome{
 			Status:            runner.StatusFallbackTriggered,
 			FallbackName:      "rework_step1",
@@ -2349,11 +2347,11 @@ worker "step3" {
 	require.NoError(t, err)
 	h.useDaprRelayMode(t)
 
-	resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	resp, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: "worker.step3",
 		Epoch:    1,
-		Status:   node.StatusFallbackTriggered,
+		Status:   run.StatusFallbackTriggered,
 		Outcome: &runner.NodeOutcome{
 			Status:         runner.StatusFallbackTriggered,
 			FallbackName:   "rework_step1",
@@ -2474,10 +2472,10 @@ merge "integrate" {
 	bRec := h.nodeCtrl.snapshot(h.runID, bAddr)
 	assert.Equal(t, uint64(1), aRec.epoch)
 	assert.Empty(t, aRec.advanceCalls)
-	assert.Equal(t, node.StatusSucceeded, aRec.status)
+	assert.Equal(t, run.StatusSucceeded, aRec.status)
 
 	assert.Equal(t, uint64(2), bRec.epoch)
-	assert.Equal(t, node.StatusRunning, bRec.status)
+	assert.Equal(t, run.StatusRunning, bRec.status)
 	require.Len(t, bRec.advanceCalls, 1)
 	assert.Equal(t, shaMerge, bRec.advanceCalls[0].BaseSHA)
 	assert.Equal(t, mergeBranch, bRec.advanceCalls[0].BasedSource)
@@ -2636,11 +2634,11 @@ preserve "keep_w1" {
 	require.Len(t, w1PauseCalls, 1)
 	assert.False(t, w1PauseCalls[0].Force, "a plain Pause must ask the worker to hand in, not abort it")
 
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:      h.runID,
 		NodeAddr:   "worker.w1",
 		Epoch:      h.nodeCtrl.snapshot(h.runID, "worker.w1").epoch,
-		Status:     node.StatusPaused,
+		Status:     run.StatusPaused,
 		OccurredAt: time.Now().UTC(),
 	})
 	require.NoError(t, err)
@@ -2648,7 +2646,7 @@ preserve "keep_w1" {
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusPaused, handInState.Status,
 		"w1 was the only worker in flight, so its hand-in settles the Run")
-	assert.Equal(t, node.StatusPending, h.nodeCtrl.snapshot(h.runID, "worker.w2").status,
+	assert.Equal(t, run.StatusPending, h.nodeCtrl.snapshot(h.runID, "worker.w2").status,
 		"the downstream worker must never start while the Run is paused")
 
 	w1Branch := git.WorkBranchName(h.runID, "worker.w1")
@@ -2669,12 +2667,12 @@ preserve "keep_w1" {
 	st, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusPaused, st.Status)
-	assert.Equal(t, node.StatusPending, h.nodeCtrl.snapshot(h.runID, "worker.w2").status)
+	assert.Equal(t, run.StatusPending, h.nodeCtrl.snapshot(h.runID, "worker.w2").status)
 
 	// ResumeRun -> dispatches w2; then Pause("immediate") -> aborts w2 & increments epoch -> ResumeRun -> w2 finishes -> SUCCEEDED!
 	_, err = h.runClient.ResumeRun(h.ctx, &run.ResumeRunReq{})
 	require.NoError(t, err)
-	assert.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w2").status)
+	assert.Equal(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w2").status)
 
 	immResp, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Immediate: true})
 	require.NoError(t, err)
@@ -2843,13 +2841,13 @@ merge "integrate" {
 
 	// Simulate WAITING_HUMAN + ListDecisions.
 	hDec.nodeCtrl.mu.Lock()
-	hDec.nodeCtrl.getOrInit(hDec.runID, "worker.w1").status = node.StatusWaitingHuman
-	hDec.nodeCtrl.getOrInit(hDec.runID, "worker.w1").cards = []node.DecisionCard{
-		{CardID: "card-1", RunID: hDec.runID, NodeAddr: "worker.w1", Epoch: 1, Status: node.DecisionStatusPending, Question: "Proceed?"},
+	hDec.nodeCtrl.getOrInit(hDec.runID, "worker.w1").status = run.StatusWaitingHuman
+	hDec.nodeCtrl.getOrInit(hDec.runID, "worker.w1").cards = []run.DecisionCard{
+		{CardID: "card-1", RunID: hDec.runID, NodeAddr: "worker.w1", Epoch: 1, Status: run.DecisionStatusPending, Question: "Proceed?"},
 	}
 	hDec.nodeCtrl.mu.Unlock()
-	_, err = hDec.runActor.OnNodeEvent(hDec.ctx, &node.NodeEventNotification{
-		RunID: hDec.runID, NodeAddr: "worker.w1", Epoch: 1, Status: node.StatusWaitingHuman,
+	_, err = hDec.runActor.OnNodeEvent(hDec.ctx, &run.NodeEventNotification{
+		RunID: hDec.runID, NodeAddr: "worker.w1", Epoch: 1, Status: run.StatusWaitingHuman,
 	})
 	require.NoError(t, err)
 
@@ -2889,16 +2887,16 @@ type syncFailNodeController struct {
 	failMsg  string
 }
 
-func (s *syncFailNodeController) StartOrResume(_ context.Context, _ string, canonicalNodeAddr string, _ *node.StartOrResumeReq) (*node.StartOrResumeResp, error) {
+func (s *syncFailNodeController) StartOrResume(_ context.Context, _ string, canonicalNodeAddr string, _ *run.StartOrResumeReq) (*run.StartOrResumeResp, error) {
 	if canonicalNodeAddr == s.failAddr {
-		return &node.StartOrResumeResp{
+		return &run.StartOrResumeResp{
 			Accepted:     false,
 			Epoch:        1,
-			Status:       node.StatusFailed,
+			Status:       run.StatusFailed,
 			ErrorMessage: s.failMsg,
 		}, nil
 	}
-	return &node.StartOrResumeResp{Accepted: true, Epoch: 1, Status: node.StatusRunning}, nil
+	return &run.StartOrResumeResp{Accepted: true, Epoch: 1, Status: run.StatusRunning}, nil
 }
 
 type fakeProcessLister struct {
@@ -2922,7 +2920,7 @@ func (f *fakeProcessLister) ListProcesses(_ context.Context, _ *registry.ListPro
 
 type actionDispatchCall struct {
 	AppID string
-	Req   daemon.ExecuteActionRequest
+	Req   runner.ExecuteActionRequest
 }
 
 // fakeWorkerActionDispatcher records `execute_action` invocations and replays queued
@@ -2930,36 +2928,36 @@ type actionDispatchCall struct {
 type fakeWorkerActionDispatcher struct {
 	mu     sync.Mutex
 	calls  []actionDispatchCall
-	queued []daemon.ExecuteActionResponse
+	queued []runner.ExecuteActionResponse
 	err    error
-	onCall func(appID string, req daemon.ExecuteActionRequest) (daemon.ExecuteActionResponse, error)
+	onCall func(appID string, req runner.ExecuteActionRequest) (runner.ExecuteActionResponse, error)
 	// pollCalls records every `poll_trap` invocation; pollQueued replays canned poll outcomes.
 	pollCalls  []pollTrapCall
-	pollQueued []daemon.PollTrapResponse
+	pollQueued []runner.PollTrapResponse
 	pollErr    error
-	onPoll     func(appID string, req daemon.PollTrapRequest) (daemon.PollTrapResponse, error)
+	onPoll     func(appID string, req runner.PollTrapRequest) (runner.PollTrapResponse, error)
 	// pollMutate corrupts an already stamped reply so a test can replay a reply that violates
 	// one fencing rule. It runs in the dispatch goroutine, outside the actor lock.
-	pollMutate func(req daemon.PollTrapRequest, resp *daemon.PollTrapResponse)
+	pollMutate func(req runner.PollTrapRequest, resp *runner.PollTrapResponse)
 }
 
 // pollTrapCall is one recorded `poll_trap` dispatch.
 type pollTrapCall struct {
 	AppID string
-	Req   daemon.PollTrapRequest
+	Req   runner.PollTrapRequest
 }
 
 // PollTrap records the dispatch and replays the queued outcome. A queued response that does not
 // echo the request identity is stamped with it, so tests only assert on the interesting fields.
-func (f *fakeWorkerActionDispatcher) PollTrap(_ context.Context, appID string, req daemon.PollTrapRequest) (daemon.PollTrapResponse, error) {
+func (f *fakeWorkerActionDispatcher) PollTrap(_ context.Context, appID string, req runner.PollTrapRequest) (runner.PollTrapResponse, error) {
 	f.mu.Lock()
 	f.pollCalls = append(f.pollCalls, pollTrapCall{AppID: appID, Req: req})
-	var resp daemon.PollTrapResponse
+	var resp runner.PollTrapResponse
 	if len(f.pollQueued) > 0 {
 		resp = f.pollQueued[0]
 		f.pollQueued = f.pollQueued[1:]
 	} else {
-		resp = daemon.PollTrapResponse{State: "WAITING", Summary: "pending"}
+		resp = runner.PollTrapResponse{State: "WAITING", Summary: "pending"}
 	}
 	err := f.pollErr
 	fn := f.onPoll
@@ -2976,7 +2974,7 @@ func (f *fakeWorkerActionDispatcher) PollTrap(_ context.Context, appID string, r
 }
 
 // stampPollResponse fills the fencing identity of a canned response from its request.
-func stampPollResponse(req daemon.PollTrapRequest, resp daemon.PollTrapResponse) daemon.PollTrapResponse {
+func stampPollResponse(req runner.PollTrapRequest, resp runner.PollTrapResponse) runner.PollTrapResponse {
 	if resp.ProcessID == "" {
 		resp.ProcessID = req.ProcessID
 	}
@@ -3000,21 +2998,21 @@ func stampPollResponse(req daemon.PollTrapRequest, resp daemon.PollTrapResponse)
 }
 
 // setPollMutate installs a reply corruptor used by the fencing tests.
-func (f *fakeWorkerActionDispatcher) setPollMutate(mutate func(req daemon.PollTrapRequest, resp *daemon.PollTrapResponse)) {
+func (f *fakeWorkerActionDispatcher) setPollMutate(mutate func(req runner.PollTrapRequest, resp *runner.PollTrapResponse)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pollMutate = mutate
 }
 
 // setPollHook installs a full reply override used by the delayed-reply test.
-func (f *fakeWorkerActionDispatcher) setPollHook(fn func(appID string, req daemon.PollTrapRequest) (daemon.PollTrapResponse, error)) {
+func (f *fakeWorkerActionDispatcher) setPollHook(fn func(appID string, req runner.PollTrapRequest) (runner.PollTrapResponse, error)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.onPoll = fn
 }
 
 // queuePolls appends canned poll outcomes.
-func (f *fakeWorkerActionDispatcher) queuePolls(responses ...daemon.PollTrapResponse) {
+func (f *fakeWorkerActionDispatcher) queuePolls(responses ...runner.PollTrapResponse) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pollQueued = append(f.pollQueued, responses...)
@@ -3034,15 +3032,15 @@ func (f *fakeWorkerActionDispatcher) pollCount() int {
 	return len(f.pollCalls)
 }
 
-func (f *fakeWorkerActionDispatcher) ExecuteAction(_ context.Context, appID string, req daemon.ExecuteActionRequest) (daemon.ExecuteActionResponse, error) {
+func (f *fakeWorkerActionDispatcher) ExecuteAction(_ context.Context, appID string, req runner.ExecuteActionRequest) (runner.ExecuteActionResponse, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, actionDispatchCall{AppID: appID, Req: req})
-	var resp daemon.ExecuteActionResponse
+	var resp runner.ExecuteActionResponse
 	if len(f.queued) > 0 {
 		resp = f.queued[0]
 		f.queued = f.queued[1:]
 	} else {
-		resp = daemon.ExecuteActionResponse{Accepted: true}
+		resp = runner.ExecuteActionResponse{Accepted: true}
 	}
 	err := f.err
 	fn := f.onCall
@@ -3053,7 +3051,7 @@ func (f *fakeWorkerActionDispatcher) ExecuteAction(_ context.Context, appID stri
 	return resp, err
 }
 
-func (f *fakeWorkerActionDispatcher) queue(responses ...daemon.ExecuteActionResponse) {
+func (f *fakeWorkerActionDispatcher) queue(responses ...runner.ExecuteActionResponse) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.queued = append(f.queued, responses...)
@@ -3073,16 +3071,16 @@ func (f *fakeWorkerActionDispatcher) callsSnapshot() []actionDispatchCall {
 
 type cleanupCall struct {
 	AppID string
-	Req   daemon.CleanupRunRequest
+	Req   runner.CleanupRunRequest
 }
 
 type fakeWorkerCleaner struct {
 	mu     sync.Mutex
 	calls  []cleanupCall
-	onCall func(ctx context.Context, appID string, req daemon.CleanupRunRequest) (daemon.CleanupRunResponse, error)
+	onCall func(ctx context.Context, appID string, req runner.CleanupRunRequest) (runner.CleanupRunResponse, error)
 }
 
-func (f *fakeWorkerCleaner) CleanupRun(ctx context.Context, appID string, req daemon.CleanupRunRequest) (daemon.CleanupRunResponse, error) {
+func (f *fakeWorkerCleaner) CleanupRun(ctx context.Context, appID string, req runner.CleanupRunRequest) (runner.CleanupRunResponse, error) {
 	f.mu.Lock()
 	f.calls = append(f.calls, cleanupCall{AppID: appID, Req: req})
 	fn := f.onCall
@@ -3090,7 +3088,7 @@ func (f *fakeWorkerCleaner) CleanupRun(ctx context.Context, appID string, req da
 	if fn != nil {
 		return fn(ctx, appID, req)
 	}
-	return daemon.CleanupRunResponse{Removed: true}, nil
+	return runner.CleanupRunResponse{Removed: true}, nil
 }
 
 func (f *fakeWorkerCleaner) snapshotCalls() []cleanupCall {
@@ -3115,18 +3113,18 @@ func TestRunActor_DispatchDecoupledAndDeleteRunCleansWorkerBundles(t *testing.T)
 	hungRelease := make(chan struct{})
 	defer close(hungRelease)
 	workerCleaner := &fakeWorkerCleaner{
-		onCall: func(ctx context.Context, appID string, _ daemon.CleanupRunRequest) (daemon.CleanupRunResponse, error) {
+		onCall: func(ctx context.Context, appID string, _ runner.CleanupRunRequest) (runner.CleanupRunResponse, error) {
 			if appID == "sofa-worker-hung" {
 				select {
 				case <-ctx.Done():
-					return daemon.CleanupRunResponse{}, ctx.Err()
+					return runner.CleanupRunResponse{}, ctx.Err()
 				case <-hungRelease:
 				}
 			}
 			if appID == "sofa-worker-2" {
-				return daemon.CleanupRunResponse{}, errors.New("suspect worker unreachable")
+				return runner.CleanupRunResponse{}, errors.New("suspect worker unreachable")
 			}
-			return daemon.CleanupRunResponse{Removed: true}, nil
+			return runner.CleanupRunResponse{Removed: true}, nil
 		},
 	}
 
@@ -3940,7 +3938,7 @@ func TestRunActor_MergeFailureKeepsNotificationMetadataVerbatim(t *testing.T) {
 	state := loadPersistedRunStateMap(t, h.runSM)
 	assert.Equal(t, string(run.RunStatusFailed), state["status"])
 	mergeRec := persistedNodeRecord(t, state, "merge.integrate")
-	assert.Equal(t, string(node.StatusFailed), mergeRec["status"])
+	assert.Equal(t, string(run.StatusFailed), mergeRec["status"])
 	assert.Equal(t, resultBranch, mergeRec["target_branch"], "Result.TargetBranch must win verbatim")
 	assert.Equal(t, resultBranch, mergeRec["work_branch"])
 	assert.Equal(t, paddedSHA, mergeRec["latest_target_sha"], "failure must not trim the SHA")
@@ -4125,7 +4123,7 @@ func TestRunActor_LegacyPersistedBaseWithoutBasedSourceFallsBackToUpstreamRef(t 
 		rec := persistedNodeRecord(t, state, dAddr)
 		rec["based_source"] = ""
 		require.Equal(t, shaMerge, rec["base_sha"])
-		rec["status"] = string(node.StatusPending)
+		rec["status"] = string(run.StatusPending)
 	})
 
 	resp, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "test"})
@@ -4353,7 +4351,7 @@ func TestRunActor_MergeReworkExhaustedBudgetSkipsTargetFallback(t *testing.T) {
 	state := loadPersistedRunStateMap(t, h.runSM)
 	assert.Equal(t, string(run.RunStatusFailed), state["status"])
 	mergeRec := persistedNodeRecord(t, state, "merge.integrate")
-	assert.Equal(t, string(node.StatusFailed), mergeRec["status"])
+	assert.Equal(t, string(run.StatusFailed), mergeRec["status"])
 	assert.NotContains(t, mergeRec, "target_branch",
 		"exhausted rework must not derive or write the fallback target branch")
 	assert.NotContains(t, mergeRec, "work_branch")
@@ -4663,11 +4661,11 @@ merge "integrate" {
 	require.NotEmpty(t, step2SourceBefore)
 
 	step3 := h.nodeCtrl.snapshot(h.runID, "worker.step3")
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: "worker.step3",
 		Epoch:    step3.epoch,
-		Status:   node.StatusFallbackTriggered,
+		Status:   run.StatusFallbackTriggered,
 		Outcome: &runner.NodeOutcome{
 			Status:         runner.StatusFallbackTriggered,
 			FallbackName:   "rework_step1",
@@ -4773,7 +4771,7 @@ merge "integrate" {
 	require.NoError(t, err)
 	require.Equal(t, run.RunStatusSucceeded, state.Status)
 	mergeRec := findRunNodeSummary(t, state, "merge.integrate")
-	assert.Equal(t, node.StatusSucceeded, mergeRec.Status)
+	assert.Equal(t, run.StatusSucceeded, mergeRec.Status)
 	assert.Equal(t, shaMerge, mergeRec.CommitSHA)
 	assert.Empty(t, mergeRec.ErrorMessage)
 }
@@ -5217,7 +5215,7 @@ func newCountingNodeController(inner run.NodeController) *countingNodeController
 	return &countingNodeController{NodeController: inner}
 }
 
-func (c *countingNodeController) GetNodeState(ctx context.Context, runID, canonicalNodeAddr string) (*node.GetNodeStateResp, error) {
+func (c *countingNodeController) GetNodeState(ctx context.Context, runID, canonicalNodeAddr string) (*run.GetNodeStateResp, error) {
 	c.mu.Lock()
 	c.calls = append(c.calls, canonicalNodeAddr)
 	c.mu.Unlock()
@@ -5478,8 +5476,8 @@ worker "w1" {
 				"run_id":    h.runID,
 				"node_addr": "merge.gate",
 				"epoch":     float64(1),
-				"kind":      string(node.DecisionKindTrapHuman),
-				"status":    string(node.DecisionStatusPending),
+				"kind":      string(run.DecisionKindTrapHuman),
+				"status":    string(run.DecisionStatusPending),
 				"question":  "Approve the merge?",
 			},
 		}
@@ -5492,8 +5490,8 @@ worker "w1" {
 	card := state.TrapDecisions[0]
 	assert.Equal(t, "trap-card-1", card.CardID)
 	assert.Equal(t, "merge.gate", card.NodeAddr)
-	assert.Equal(t, node.DecisionStatusPending, card.Status)
-	assert.Equal(t, node.DecisionKindTrapHuman, card.Kind)
+	assert.Equal(t, run.DecisionStatusPending, card.Status)
+	assert.Equal(t, run.DecisionKindTrapHuman, card.Kind)
 	assert.Equal(t, "Approve the merge?", card.Question)
 
 	all, err := h.runClient.ListDecisions(h.ctx, &run.ListDecisionsReq{})
@@ -5535,21 +5533,21 @@ func TestListDecisionsPrunesByWorkerStatus(t *testing.T) {
 	require.NotNil(t, counting)
 
 	type workerPlan struct {
-		status  node.NodeStatus
-		cardSts node.DecisionCardStatus
+		status  run.NodeStatus
+		cardSts run.DecisionCardStatus
 	}
 	plan := make(map[string]workerPlan, 17)
 	for i := 1; i <= 17; i++ {
 		addr := fmt.Sprintf("worker.w%02d", i)
 		switch {
 		case i <= 10:
-			plan[addr] = workerPlan{status: node.StatusSucceeded, cardSts: node.DecisionStatusAnswered}
+			plan[addr] = workerPlan{status: run.StatusSucceeded, cardSts: run.DecisionStatusAnswered}
 		case i <= 15:
-			plan[addr] = workerPlan{status: node.StatusPending, cardSts: node.DecisionStatusPending}
+			plan[addr] = workerPlan{status: run.StatusPending, cardSts: run.DecisionStatusPending}
 		case i == 16:
-			plan[addr] = workerPlan{status: node.StatusWaitingHuman, cardSts: node.DecisionStatusPending}
+			plan[addr] = workerPlan{status: run.StatusWaitingHuman, cardSts: run.DecisionStatusPending}
 		default:
-			plan[addr] = workerPlan{status: node.StatusPaused, cardSts: node.DecisionStatusPending}
+			plan[addr] = workerPlan{status: run.StatusPaused, cardSts: run.DecisionStatusPending}
 		}
 	}
 
@@ -5557,12 +5555,12 @@ func TestListDecisionsPrunesByWorkerStatus(t *testing.T) {
 	for addr, p := range plan {
 		rec := h.nodeCtrl.getOrInit(runID, addr)
 		rec.status = p.status
-		rec.cards = []node.DecisionCard{{
+		rec.cards = []run.DecisionCard{{
 			CardID:   "card-" + addr,
 			RunID:    runID,
 			NodeAddr: addr,
 			Epoch:    1,
-			Kind:     node.DecisionKindRequestDecision,
+			Kind:     run.DecisionKindRequestDecision,
 			Status:   p.cardSts,
 			Question: "decision for " + addr,
 		}}
@@ -5573,7 +5571,7 @@ func TestListDecisionsPrunesByWorkerStatus(t *testing.T) {
 		for addr, p := range plan {
 			rec := persistedNodeRecord(t, state, addr)
 			rec["status"] = string(p.status)
-			if p.status == node.StatusSucceeded {
+			if p.status == run.StatusSucceeded {
 				rec["work_branch"] = git.WorkBranchName(runID, addr)
 				rec["commit_sha"] = shaBase
 			}
@@ -5581,7 +5579,7 @@ func TestListDecisionsPrunesByWorkerStatus(t *testing.T) {
 	})
 
 	counting.reset()
-	pending, err := h.runClient.ListDecisions(h.ctx, &run.ListDecisionsReq{Status: node.DecisionStatusPending})
+	pending, err := h.runClient.ListDecisions(h.ctx, &run.ListDecisionsReq{Status: run.DecisionStatusPending})
 	require.NoError(t, err)
 
 	calls := counting.recorded()
@@ -5604,7 +5602,7 @@ func TestListDecisionsPrunesByWorkerStatus(t *testing.T) {
 	assert.Len(t, all.Decisions, 17)
 	answered := 0
 	for _, c := range all.Decisions {
-		if c.Status == node.DecisionStatusAnswered {
+		if c.Status == run.DecisionStatusAnswered {
 			answered++
 		}
 	}
@@ -5628,7 +5626,7 @@ type faultingNodeController struct {
 	nilErrAddr string
 }
 
-func (f *faultingNodeController) GetNodeState(ctx context.Context, runID, canonicalNodeAddr string) (*node.GetNodeStateResp, error) {
+func (f *faultingNodeController) GetNodeState(ctx context.Context, runID, canonicalNodeAddr string) (*run.GetNodeStateResp, error) {
 	if canonicalNodeAddr == f.errAddr {
 		return nil, f.err
 	}
@@ -5730,23 +5728,23 @@ func TestListDecisionsIncludesCoordinatorHosts(t *testing.T) {
 	// worker.seed already succeeded, so it must be pruned from a PENDING fan-out while its
 	// answered card stays visible in the unfiltered history.
 	hosts := map[string]struct {
-		status  node.NodeStatus
-		cardSts node.DecisionCardStatus
+		status  run.NodeStatus
+		cardSts run.DecisionCardStatus
 	}{
-		"worker.seed":             {node.StatusSucceeded, node.DecisionStatusAnswered},
-		"dynamic_worker.fan":      {node.StatusWaitingHuman, node.DecisionStatusPending},
-		"serialized_worker.chain": {node.StatusPaused, node.DecisionStatusPending},
+		"worker.seed":             {run.StatusSucceeded, run.DecisionStatusAnswered},
+		"dynamic_worker.fan":      {run.StatusWaitingHuman, run.DecisionStatusPending},
+		"serialized_worker.chain": {run.StatusPaused, run.DecisionStatusPending},
 	}
 	h.nodeCtrl.mu.Lock()
 	for addr, host := range hosts {
 		rec := h.nodeCtrl.getOrInit(runID, addr)
 		rec.status = host.status
-		rec.cards = []node.DecisionCard{{
+		rec.cards = []run.DecisionCard{{
 			CardID:   "card-" + addr,
 			RunID:    runID,
 			NodeAddr: addr,
 			Epoch:    1,
-			Kind:     node.DecisionKindRequestDecision,
+			Kind:     run.DecisionKindRequestDecision,
 			Status:   host.cardSts,
 			Question: "decision for " + addr,
 		}}
@@ -5761,7 +5759,7 @@ func TestListDecisionsIncludesCoordinatorHosts(t *testing.T) {
 	})
 
 	counting.reset()
-	pending, err := h.runClient.ListDecisions(h.ctx, &run.ListDecisionsReq{Status: node.DecisionStatusPending})
+	pending, err := h.runClient.ListDecisions(h.ctx, &run.ListDecisionsReq{Status: run.DecisionStatusPending})
 	require.NoError(t, err)
 	calls := counting.recorded()
 	slices.Sort(calls)
@@ -5968,8 +5966,8 @@ worker "w1" {
 				"run_id":    runID,
 				"node_addr": "merge.gate",
 				"epoch":     float64(1),
-				"kind":      string(node.DecisionKindTrapHuman),
-				"status":    string(node.DecisionStatusPending),
+				"kind":      string(run.DecisionKindTrapHuman),
+				"status":    string(run.DecisionStatusPending),
 				"question":  "Approve?",
 			},
 		}
@@ -5990,7 +5988,7 @@ worker "w1" {
 		first.Outputs[k] = out
 	}
 	first.TrapDecisions[0].Question = "mutated question"
-	first.TrapDecisions = append(first.TrapDecisions, node.DecisionCard{CardID: "injected"})
+	first.TrapDecisions = append(first.TrapDecisions, run.DecisionCard{CardID: "injected"})
 
 	second, err := h.runActor.GetRunState(h.ctx, &run.GetRunStateReq{})
 	require.NoError(t, err)
@@ -6093,7 +6091,7 @@ func TestRunActor_StartRunSeededDivergedRunSkipsReusedUpstream(t *testing.T) {
 		},
 		SeededNodes: map[string]run.SeededNodeSpec{
 			"worker.plan": {
-				Status:      node.StatusSucceeded,
+				Status:      run.StatusSucceeded,
 				BasedSource: "main",
 				BaseSHA:     shaBase,
 				RepoURL:     divergeRepoURL,
@@ -6101,7 +6099,7 @@ func TestRunActor_StartRunSeededDivergedRunSkipsReusedUpstream(t *testing.T) {
 				CommitSHA:   shaW1,
 				Result:      &result,
 				Artifacts:   []artifact.PublishedArtifact{reusedArtifact},
-				ReusedFrom:  &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+				ReusedFrom:  &run.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
 			},
 		},
 		SeededArtifacts: map[string]artifact.PublishedArtifact{reusedArtifact.ID: reusedArtifact},
@@ -6126,7 +6124,7 @@ func TestRunActor_StartRunSeededDivergedRunSkipsReusedUpstream(t *testing.T) {
 	assert.JSONEq(t, result, *planRec.seedCalls[0].Result)
 	require.Len(t, planRec.seedCalls[0].Artifacts, 1)
 	assert.Equal(t, "art-plan-1", planRec.seedCalls[0].Artifacts[0].ID)
-	assert.Equal(t, node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1}, planRec.seedCalls[0].ReusedFrom)
+	assert.Equal(t, run.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1}, planRec.seedCalls[0].ReusedFrom)
 
 	implRec := h.nodeCtrl.snapshot(h.runID, "worker.impl")
 	require.Equal(t, 1, implRec.startCalls, "the diverged start node must dispatch in the first reconcile")
@@ -6148,7 +6146,7 @@ func TestRunActor_StartRunSeededDivergedRunSkipsReusedUpstream(t *testing.T) {
 		}
 	}
 	require.NotNil(t, reused)
-	assert.Equal(t, node.StatusSucceeded, reused.Status)
+	assert.Equal(t, run.StatusSucceeded, reused.Status)
 	assert.Equal(t, shaW1, reused.CommitSHA)
 	assert.Equal(t, reusedBranch, reused.WorkBranch)
 	require.Len(t, reused.Artifacts, 1)
@@ -6227,25 +6225,25 @@ merge "integrate" {
 	require.NoError(t, err)
 	seeded := map[string]run.SeededNodeSpec{
 		"dynamic_worker.tasks": {
-			Status:          node.StatusSucceeded,
+			Status:          run.StatusSucceeded,
 			Kind:            "dynamic_worker",
 			DynamicExpanded: true,
 			DynamicKeys:     []string{"b", "a"},
 			DynamicElements: map[string]run.WireValue{"b": seededElemB, "a": seededElemA},
-			ReusedFrom:      &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+			ReusedFrom:      &run.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
 		},
 	}
 	for i, key := range []string{"a", "b"} {
 		addr := "dynamic_worker.tasks[" + key + "]"
 		seeded[addr] = run.SeededNodeSpec{
-			Status:      node.StatusSucceeded,
+			Status:      run.StatusSucceeded,
 			Kind:        "worker",
 			BasedSource: "main",
 			BaseSHA:     shaBase,
 			RepoURL:     divergeRepoURL,
 			WorkBranch:  git.WorkBranchName(h.runID, addr),
 			CommitSHA:   []string{shaW1, shaW2}[i],
-			ReusedFrom:  &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+			ReusedFrom:  &run.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
 		}
 	}
 
@@ -6278,7 +6276,7 @@ merge "integrate" {
 		}
 	}
 	require.NotNil(t, parentNode)
-	assert.Equal(t, node.StatusSucceeded, parentNode.Status,
+	assert.Equal(t, run.StatusSucceeded, parentNode.Status,
 		"the reused expanded parent must stay SUCCEEDED")
 	assert.Equal(t, map[string]bool{
 		"dynamic_worker.tasks[a]": true,
@@ -6401,7 +6399,7 @@ func TestRunActor_SeededDivergedRunSurvivesParentRunDeletion(t *testing.T) {
 		},
 		SeededNodes: map[string]run.SeededNodeSpec{
 			"worker.plan": {
-				Status:      node.StatusSucceeded,
+				Status:      run.StatusSucceeded,
 				BasedSource: "main",
 				BaseSHA:     shaBase,
 				RepoURL:     divergeRepoURL,
@@ -6415,7 +6413,7 @@ func TestRunActor_SeededDivergedRunSurvivesParentRunDeletion(t *testing.T) {
 					RelPath: "plan.json",
 					BlobKey: childArtifactKey,
 				}},
-				ReusedFrom: &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+				ReusedFrom: &run.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
 			},
 		},
 		SeededArtifacts: map[string]artifact.PublishedArtifact{
@@ -6510,13 +6508,13 @@ func startRunSeedReq(t *testing.T, h *runHarness, meta blob.ObjectMeta) *run.Sta
 		},
 		SeededNodes: map[string]run.SeededNodeSpec{
 			"worker.plan": {
-				Status:      node.StatusSucceeded,
+				Status:      run.StatusSucceeded,
 				BasedSource: "main",
 				BaseSHA:     shaBase,
 				RepoURL:     divergeRepoURL,
 				WorkBranch:  git.WorkBranchName(h.runID, "worker.plan"),
 				CommitSHA:   shaW1,
-				ReusedFrom:  &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+				ReusedFrom:  &run.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
 			},
 		},
 		SeededLedgerEntries: []git.BranchEntry{
@@ -6569,7 +6567,7 @@ func TestRunActor_StartRunSeedRPCFailureIsRecoveredOnRetry(t *testing.T) {
 	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
 		"main.sofa.hcl": divergePipelinePlan(),
 	})
-	h.nodeCtrl.seedHook = func(_, _ string, attempt int) (*node.SeedReusedNodeResp, error) {
+	h.nodeCtrl.seedHook = func(_, _ string, attempt int) (*run.SeedReusedNodeResp, error) {
 		if attempt == 1 {
 			return nil, errors.New("node actor unavailable")
 		}
@@ -6607,9 +6605,9 @@ func TestRunActor_StartRunSeedRefusalBlocksAcceptanceUntilConfirmed(t *testing.T
 	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
 		"main.sofa.hcl": divergePipelinePlan(),
 	})
-	h.nodeCtrl.seedHook = func(_, _ string, attempt int) (*node.SeedReusedNodeResp, error) {
+	h.nodeCtrl.seedHook = func(_, _ string, attempt int) (*run.SeedReusedNodeResp, error) {
 		if attempt == 1 {
-			return &node.SeedReusedNodeResp{Epoch: 1, Status: node.StatusPending}, nil
+			return &run.SeedReusedNodeResp{Epoch: 1, Status: run.StatusPending}, nil
 		}
 		return nil, nil
 	}
@@ -6631,8 +6629,8 @@ func TestRunActor_StartRunSeedRefusalAtAdvancedEpochIsObsolete(t *testing.T) {
 	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
 		"main.sofa.hcl": divergePipelinePlan(),
 	})
-	h.nodeCtrl.seedHook = func(_, _ string, _ int) (*node.SeedReusedNodeResp, error) {
-		return &node.SeedReusedNodeResp{Epoch: 4, Status: node.StatusPending}, nil
+	h.nodeCtrl.seedHook = func(_, _ string, _ int) (*run.SeedReusedNodeResp, error) {
+		return &run.SeedReusedNodeResp{Epoch: 4, Status: run.StatusPending}, nil
 	}
 
 	resp, err := h.runClient.StartRun(h.ctx, startRunSeedReq(t, h, meta))
@@ -6666,13 +6664,13 @@ func TestRunActor_PinnedMergeKeepsRefDifferentFromPlanUpstream(t *testing.T) {
 		},
 		SeededNodes: map[string]run.SeededNodeSpec{
 			"worker.plan": {
-				Status:      node.StatusSucceeded,
+				Status:      run.StatusSucceeded,
 				BasedSource: "main",
 				BaseSHA:     shaBase,
 				RepoURL:     divergeRepoURL,
 				WorkBranch:  pinnedRef,
 				CommitSHA:   shaW1,
-				ReusedFrom:  &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+				ReusedFrom:  &run.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
 			},
 		},
 		PinnedNodeBases: map[string]run.PinnedBaseSpec{
@@ -6762,7 +6760,7 @@ merge "integrate" {
 
 	persisted = loadPersistedRunStateMap(t, h.runSM)
 	parentRec := persistedNodeRecord(t, persisted, "dynamic_worker.tasks")
-	assert.Equal(t, string(node.StatusSucceeded), parentRec["status"],
+	assert.Equal(t, string(run.StatusSucceeded), parentRec["status"],
 		"the aggregate must converge once every instance succeeded")
 
 	rerunResp, err := h.runActor.RerunNode(h.ctx, &run.RerunNodeReq{
@@ -6806,13 +6804,13 @@ func TestRunActor_BaseAnchorUsesResolvedCredentials(t *testing.T) {
 	req := startRunSeedReq(t, h, meta)
 	req.SeededNodes = map[string]run.SeededNodeSpec{
 		"worker.plan": {
-			Status:      node.StatusSucceeded,
+			Status:      run.StatusSucceeded,
 			BasedSource: "main",
 			BaseSHA:     shaBase,
 			RepoURL:     divergeRepoURL,
 			WorkBranch:  reusedBranch,
 			CommitSHA:   shaW1,
-			ReusedFrom:  &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+			ReusedFrom:  &run.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
 		},
 	}
 	req.PinnedNodeBases = map[string]run.PinnedBaseSpec{
@@ -6864,13 +6862,13 @@ func TestRunActor_PinnedMergeRerunRebaselinesCoherently(t *testing.T) {
 		},
 		SeededNodes: map[string]run.SeededNodeSpec{
 			"worker.plan": {
-				Status:      node.StatusSucceeded,
+				Status:      run.StatusSucceeded,
 				BasedSource: "main",
 				BaseSHA:     shaBase,
 				RepoURL:     divergeRepoURL,
 				WorkBranch:  pinnedRef,
 				CommitSHA:   shaW1,
-				ReusedFrom:  &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+				ReusedFrom:  &run.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
 			},
 		},
 		PinnedNodeBases: map[string]run.PinnedBaseSpec{
@@ -7029,7 +7027,7 @@ func TestRunActor_ReconcileRefusesToPlanBeforeSeeding(t *testing.T) {
 	h.gitAdapter.setBranchSHA(divergeRepoURL, git.WorkBranchName("run-2", "worker.plan"), shaW1)
 
 	failing := true
-	h.nodeCtrl.seedHook = func(_, _ string, _ int) (*node.SeedReusedNodeResp, error) {
+	h.nodeCtrl.seedHook = func(_, _ string, _ int) (*run.SeedReusedNodeResp, error) {
 		if failing {
 			return nil, errors.New("node actor unavailable")
 		}
@@ -7095,13 +7093,13 @@ func newPinnedRepinFixture(t *testing.T) *pinnedRepinFixture {
 		},
 		SeededNodes: map[string]run.SeededNodeSpec{
 			"worker.plan": {
-				Status:      node.StatusSucceeded,
+				Status:      run.StatusSucceeded,
 				BasedSource: "main",
 				BaseSHA:     shaBase,
 				RepoURL:     divergeRepoURL,
 				WorkBranch:  pinnedRef,
 				CommitSHA:   shaW1,
-				ReusedFrom:  &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+				ReusedFrom:  &run.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
 			},
 		},
 		PinnedNodeBases: map[string]run.PinnedBaseSpec{
@@ -7455,13 +7453,13 @@ func TestRunActor_StartRunRejectsNodeOverrideTargetingReusedNode(t *testing.T) {
 		PlanSHA256:  meta.SHA256,
 		SeededNodes: map[string]run.SeededNodeSpec{
 			"worker.plan": {
-				Status:      node.StatusSucceeded,
+				Status:      run.StatusSucceeded,
 				BasedSource: "main",
 				BaseSHA:     shaBase,
 				RepoURL:     divergeRepoURL,
 				WorkBranch:  reusedBranch,
 				CommitSHA:   shaW1,
-				ReusedFrom:  &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+				ReusedFrom:  &run.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
 			},
 		},
 		NodeOverrides: map[string]run.PersistedNodeOverride{
@@ -7538,23 +7536,23 @@ worker "still_pending" {
 
 	// Both workers park in WAITING_HUMAN with a PENDING decision card.
 	h.nodeCtrl.mu.Lock()
-	h.nodeCtrl.getOrInit(h.runID, "worker.answered").status = node.StatusWaitingHuman
-	h.nodeCtrl.getOrInit(h.runID, "worker.still_pending").status = node.StatusWaitingHuman
+	h.nodeCtrl.getOrInit(h.runID, "worker.answered").status = run.StatusWaitingHuman
+	h.nodeCtrl.getOrInit(h.runID, "worker.still_pending").status = run.StatusWaitingHuman
 	h.nodeCtrl.mu.Unlock()
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:        h.runID,
 		NodeAddr:     "worker.answered",
 		Epoch:        1,
-		Status:       node.StatusWaitingHuman,
-		DecisionCard: &node.DecisionCard{CardID: "card-1", Status: node.DecisionStatusPending},
+		Status:       run.StatusWaitingHuman,
+		DecisionCard: &run.DecisionCard{CardID: "card-1", Status: run.DecisionStatusPending},
 	})
 	require.NoError(t, err)
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:        h.runID,
 		NodeAddr:     "worker.still_pending",
 		Epoch:        1,
-		Status:       node.StatusWaitingHuman,
-		DecisionCard: &node.DecisionCard{CardID: "card-2", Status: node.DecisionStatusPending},
+		Status:       run.StatusWaitingHuman,
+		DecisionCard: &run.DecisionCard{CardID: "card-2", Status: run.DecisionStatusPending},
 	})
 	require.NoError(t, err)
 
@@ -7565,12 +7563,12 @@ worker "still_pending" {
 
 	// Simulate the operator answering worker.answered's decision card while paused (no auto-resume),
 	// while worker.still_pending still has a PENDING card.
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:        h.runID,
 		NodeAddr:     "worker.answered",
 		Epoch:        1,
-		Status:       node.StatusWaitingHuman,
-		DecisionCard: &node.DecisionCard{CardID: "card-1", Status: node.DecisionStatusAnswered},
+		Status:       run.StatusWaitingHuman,
+		DecisionCard: &run.DecisionCard{CardID: "card-1", Status: run.DecisionStatusAnswered},
 	})
 	require.NoError(t, err)
 
@@ -7579,9 +7577,9 @@ worker "still_pending" {
 	require.NoError(t, err)
 	require.True(t, resumeResp.Resumed)
 
-	assert.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.answered").status,
+	assert.Equal(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.answered").status,
 		"WAITING_HUMAN worker with all decision cards answered must be resumed")
-	assert.Equal(t, node.StatusWaitingHuman, h.nodeCtrl.snapshot(h.runID, "worker.still_pending").status,
+	assert.Equal(t, run.StatusWaitingHuman, h.nodeCtrl.snapshot(h.runID, "worker.still_pending").status,
 		"WAITING_HUMAN worker with a pending decision card must stay WAITING_HUMAN")
 }
 
@@ -7803,7 +7801,7 @@ worker "w1" {
 	}
 	assert.Zero(t, h.nodeCtrl.snapshot(h.runID, "arbitrator.duo_review.board").startCalls,
 		"arbitrator blocks must never be dispatched to a NodeActor")
-	requireRunNodeStatus(t, h, "worker.w1", node.StatusRunning)
+	requireRunNodeStatus(t, h, "worker.w1", run.StatusRunning)
 
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
 	assert.Equal(t, run.RunStatusSucceeded, afterChainState(t, h).Status)

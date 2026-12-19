@@ -13,7 +13,6 @@ import (
 
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/model"
@@ -209,7 +208,7 @@ func TestQC213bQueuedDispatchStaysActiveAcrossReconcileAndPublicPauseResume(t *t
 	qcSimplePlan(t, h)
 
 	nodeState := qcNodeSummary(t, h, "worker.w1")
-	assert.Equal(t, node.StatusQueuedSlot, nodeState.Status,
+	assert.Equal(t, run.StatusQueuedSlot, nodeState.Status,
 		"an accepted QUEUED task must not regress to dispatchable PENDING")
 	assert.NotEmpty(t, nodeState.TaskID)
 	assert.Equal(t, uint64(1), nodeState.Generation)
@@ -218,14 +217,14 @@ func TestQC213bQueuedDispatchStaysActiveAcrossReconcileAndPublicPauseResume(t *t
 	_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "second-pass"})
 	require.NoError(t, err)
 	assert.Len(t, srv.callsOfKind("submit"), 1, "a queued pre-running task must not be submitted twice")
-	assert.Equal(t, node.StatusQueuedSlot, qcNodeSummary(t, h, "worker.w1").Status)
+	assert.Equal(t, run.StatusQueuedSlot, qcNodeSummary(t, h, "worker.w1").Status)
 
 	pauseResp, err := h.runActor.PauseRun(h.ctx, &run.PauseRunReq{Reason: "operator"})
 	require.NoError(t, err)
 	require.NotNil(t, pauseResp)
 	assert.True(t, pauseResp.Paused)
 	assert.Equal(t, run.RunStatusPaused, qcRunStatus(t, h))
-	assert.Equal(t, node.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status,
+	assert.Equal(t, run.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status,
 		"an accepted PAUSED pause response must settle the node out of QUEUED_SLOT")
 	pauses := srv.callsOfKind("pause")
 	require.Len(t, pauses, 1)
@@ -246,7 +245,7 @@ func TestQC213bQueuedDispatchStaysActiveAcrossReconcileAndPublicPauseResume(t *t
 	assert.Greater(t, resumeReq.ControlVersion, pauseReq.ControlVersion,
 		"resume must carry a strictly increasing ControlVersion")
 	assert.Len(t, srv.callsOfKind("submit"), 1, "resuming a parked task must not resubmit it")
-	assert.Equal(t, node.StatusQueuedSlot, qcNodeSummary(t, h, "worker.w1").Status)
+	assert.Equal(t, run.StatusQueuedSlot, qcNodeSummary(t, h, "worker.w1").Status)
 }
 
 func TestQC213bForcePauseCancelIsTerminalAndResumeSubmitsNewGeneration(t *testing.T) {
@@ -254,13 +253,13 @@ func TestQC213bForcePauseCancelIsTerminalAndResumeSubmitsNewGeneration(t *testin
 	h := newQCNibHarness(t, "run-qc-force-pause", srv)
 	qcSimplePlan(t, h)
 	first := qcNodeSummary(t, h, "worker.w1")
-	require.Equal(t, node.StatusQueuedSlot, first.Status)
+	require.Equal(t, run.StatusQueuedSlot, first.Status)
 
 	_, err := h.runActor.PauseRun(h.ctx, &run.PauseRunReq{Immediate: true, Reason: "force"})
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusPaused, qcRunStatus(t, h))
 	paused := qcNodeSummary(t, h, "worker.w1")
-	assert.Equal(t, node.StatusPaused, paused.Status)
+	assert.Equal(t, run.StatusPaused, paused.Status)
 	assert.Equal(t, first.Generation+1, paused.Generation, "CANCELED is terminal: resume must use a fresh generation")
 	assert.Empty(t, paused.TaskID)
 	require.Len(t, srv.callsOfKind("cancel"), 1)
@@ -288,14 +287,14 @@ func TestQC213bGraceExpiredForceCancelAndFreshGenerationResume(t *testing.T) {
 	_, err := h.runActor.PauseRun(h.ctx, &run.PauseRunReq{GraceSeconds: intPtr(30)})
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusPausing, qcRunStatus(t, h))
-	assert.Equal(t, node.StatusRunning, qcNodeSummary(t, h, "worker.w1").Status)
+	assert.Equal(t, run.StatusRunning, qcNodeSummary(t, h, "worker.w1").Status)
 
 	h.clock.Advance(30 * time.Second)
 	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "grace_expired"})
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusPaused, qcRunStatus(t, h))
 	paused := qcNodeSummary(t, h, "worker.w1")
-	assert.Equal(t, node.StatusPaused, paused.Status)
+	assert.Equal(t, run.StatusPaused, paused.Status)
 	assert.Equal(t, first.Generation+1, paused.Generation)
 	assert.Empty(t, paused.TaskID)
 	require.Len(t, srv.callsOfKind("cancel"), 1)
@@ -317,20 +316,20 @@ func TestQC213bDecisionPendingThenAnsweredFence(t *testing.T) {
 	qcSimplePlan(t, h)
 	taskState := qcNodeSummary(t, h, "worker.w1")
 
-	pending := &node.DecisionCard{CardID: "card-1", Status: node.DecisionStatusPending}
-	_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
-		RunID: h.runID, NodeAddr: "worker.w1", Epoch: 1, Status: node.StatusWaitingHuman, DecisionCard: pending,
+	pending := &run.DecisionCard{CardID: "card-1", Status: run.DecisionStatusPending}
+	_, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
+		RunID: h.runID, NodeAddr: "worker.w1", Epoch: 1, Status: run.StatusWaitingHuman, DecisionCard: pending,
 	})
 	require.NoError(t, err)
-	assert.Equal(t, node.StatusWaitingHuman, qcNodeSummary(t, h, "worker.w1").Status)
+	assert.Equal(t, run.StatusWaitingHuman, qcNodeSummary(t, h, "worker.w1").Status)
 
 	_, err = h.runActor.ResumeRun(h.ctx, &run.ResumeRunReq{})
 	require.NoError(t, err)
 	assert.Empty(t, srv.callsOfKind("resume"), "an unanswered pending card must never trigger ResumeTask")
 
-	answered := &node.DecisionCard{CardID: "card-1", Status: node.DecisionStatusAnswered}
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
-		RunID: h.runID, NodeAddr: "worker.w1", Epoch: 1, Status: node.StatusWaitingHuman, DecisionCard: answered,
+	answered := &run.DecisionCard{CardID: "card-1", Status: run.DecisionStatusAnswered}
+	_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
+		RunID: h.runID, NodeAddr: "worker.w1", Epoch: 1, Status: run.StatusWaitingHuman, DecisionCard: answered,
 	})
 	require.NoError(t, err)
 
@@ -343,7 +342,7 @@ func TestQC213bDecisionPendingThenAnsweredFence(t *testing.T) {
 	assert.Equal(t, taskState.TaskID, resumeReq.TaskID)
 	assert.Equal(t, "card-1", resumeReq.DecisionID)
 	assert.Equal(t, uint64(1), resumeReq.ControlVersion)
-	assert.Equal(t, node.StatusQueuedSlot, qcNodeSummary(t, h, "worker.w1").Status)
+	assert.Equal(t, run.StatusQueuedSlot, qcNodeSummary(t, h, "worker.w1").Status)
 	assert.Len(t, srv.callsOfKind("submit"), 1)
 }
 
@@ -353,21 +352,21 @@ func TestQC213bAnsweredDecisionPausedThenResumedKeepsExactKey(t *testing.T) {
 	qcSimplePlan(t, h)
 	taskState := qcNodeSummary(t, h, "worker.w1")
 
-	_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
-		RunID: h.runID, NodeAddr: "worker.w1", Epoch: 1, Status: node.StatusWaitingHuman,
-		DecisionCard: &node.DecisionCard{CardID: "card-1", Status: node.DecisionStatusPending},
+	_, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
+		RunID: h.runID, NodeAddr: "worker.w1", Epoch: 1, Status: run.StatusWaitingHuman,
+		DecisionCard: &run.DecisionCard{CardID: "card-1", Status: run.DecisionStatusPending},
 	})
 	require.NoError(t, err)
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
-		RunID: h.runID, NodeAddr: "worker.w1", Epoch: 2, Status: node.StatusQueuedSlot,
-		DecisionCard: &node.DecisionCard{CardID: "card-1", Status: node.DecisionStatusAnswered},
+	_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
+		RunID: h.runID, NodeAddr: "worker.w1", Epoch: 2, Status: run.StatusQueuedSlot,
+		DecisionCard: &run.DecisionCard{CardID: "card-1", Status: run.DecisionStatusAnswered},
 	})
 	require.NoError(t, err)
-	require.Equal(t, node.StatusQueuedSlot, qcNodeSummary(t, h, "worker.w1").Status)
+	require.Equal(t, run.StatusQueuedSlot, qcNodeSummary(t, h, "worker.w1").Status)
 
 	_, err = h.runActor.PauseRun(h.ctx, &run.PauseRunReq{Reason: "operator"})
 	require.NoError(t, err)
-	require.Equal(t, node.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status)
+	require.Equal(t, run.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status)
 
 	_, err = h.runActor.ResumeRun(h.ctx, &run.ResumeRunReq{})
 	require.NoError(t, err)
@@ -386,12 +385,12 @@ func TestQC213bDeleteCancelsParkedWaitingHumanTask(t *testing.T) {
 	h := newQCNibHarness(t, "run-qc-delete-waiting", srv)
 	qcSimplePlan(t, h)
 	taskState := qcNodeSummary(t, h, "worker.w1")
-	_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
-		RunID: h.runID, NodeAddr: "worker.w1", Epoch: 1, Status: node.StatusWaitingHuman,
-		DecisionCard: &node.DecisionCard{CardID: "card-1", Status: node.DecisionStatusPending},
+	_, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
+		RunID: h.runID, NodeAddr: "worker.w1", Epoch: 1, Status: run.StatusWaitingHuman,
+		DecisionCard: &run.DecisionCard{CardID: "card-1", Status: run.DecisionStatusPending},
 	})
 	require.NoError(t, err)
-	require.Equal(t, node.StatusWaitingHuman, qcNodeSummary(t, h, "worker.w1").Status)
+	require.Equal(t, run.StatusWaitingHuman, qcNodeSummary(t, h, "worker.w1").Status)
 
 	resp, err := h.runActor.DeleteRun(h.ctx, &run.DeleteRunReq{})
 	require.NoError(t, err)
@@ -410,7 +409,7 @@ func TestQC213bDeleteCancelsPausedTaskAndPropagatesCancelFailure(t *testing.T) {
 	taskState := qcNodeSummary(t, h, "worker.w1")
 	_, err := h.runActor.PauseRun(h.ctx, &run.PauseRunReq{Reason: "operator"})
 	require.NoError(t, err)
-	require.Equal(t, node.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status)
+	require.Equal(t, run.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status)
 
 	resp, err := h.runActor.DeleteRun(h.ctx, &run.DeleteRunReq{})
 	require.NoError(t, err)
@@ -439,7 +438,7 @@ func TestQC213bProductionConstructionWithoutNibClientFailsClosed(t *testing.T) {
 	})
 	qcSimplePlan(t, h)
 	n := qcNodeSummary(t, h, "worker.w1")
-	assert.Equal(t, node.StatusPending, n.Status)
+	assert.Equal(t, run.StatusPending, n.Status)
 	assert.Contains(t, n.ErrorMessage, run.ErrNibTaskClientMissing.Error(),
 		"production construction with ClientProvider and no nib client must not fall back to NodeController")
 	assert.Empty(t, srv.callsOfKind("submit"))
@@ -503,7 +502,7 @@ output "branch" {
 		t.Fatal("StartRun did not return after releasing SubmitTask")
 	}
 	assert.Len(t, srv.callsOfKind("submit"), 1)
-	assert.Equal(t, node.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status,
+	assert.Equal(t, run.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status,
 		"the late SubmitTask reply must not resurrect a node that was paused while submitting")
 }
 

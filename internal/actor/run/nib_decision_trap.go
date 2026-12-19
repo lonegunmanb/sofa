@@ -8,19 +8,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/lonegunmanb/sofa/internal/plan"
+	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/nib/client"
+	"github.com/lonegunmanb/sofa/nib/model"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/plan"
-	"github.com/lonegunmanb/sofa/internal/session"
-	"github.com/lonegunmanb/sofa/nib/client"
-	"github.com/lonegunmanb/sofa/nib/model"
-	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
 const (
@@ -41,7 +39,7 @@ type NibDecisionClient interface {
 // released. It carries no TaskID or slot lease by construction.
 type nibDecisionCreateAction struct {
 	owner model.OwnerRef
-	req   *node.RaiseTrapDecisionReq
+	req   *RaiseTrapDecisionReq
 }
 
 // nibTrapDecisionOwner binds a taskless Decision Center record to one parked human trap step.
@@ -121,8 +119,8 @@ func (a *RunActor) listNibDecisions(ctx context.Context, runID string) (*client.
 func (a *RunActor) listNibHumanTrapDecisionCards(
 	ctx context.Context,
 	runID string,
-	metadata []node.DecisionCard,
-) ([]node.DecisionCard, error) {
+	metadata []DecisionCard,
+) ([]DecisionCard, error) {
 	if a.opts.DecisionClient == nil {
 		return nil, nil
 	}
@@ -133,16 +131,16 @@ func (a *RunActor) listNibHumanTrapDecisionCards(
 	if resp == nil {
 		return nil, nil
 	}
-	metaByID := make(map[string]node.DecisionCard, len(metadata))
+	metaByID := make(map[string]DecisionCard, len(metadata))
 	for _, card := range metadata {
 		metaByID[card.CardID] = card
 	}
-	cards := make([]node.DecisionCard, 0, len(resp.Decisions))
+	cards := make([]DecisionCard, 0, len(resp.Decisions))
 	for _, decision := range resp.Decisions {
 		if !isNibHumanTrapDecision(decision) {
 			continue
 		}
-		var meta *node.DecisionCard
+		var meta *DecisionCard
 		if card, ok := metaByID[decision.ID]; ok {
 			meta = &card
 		}
@@ -157,9 +155,9 @@ func buildNibTrapMetadataCard(
 	st *persistedRunState,
 	canon string,
 	rec *nodeStateRecord,
-	req *node.RaiseTrapDecisionReq,
+	req *RaiseTrapDecisionReq,
 	now time.Time,
-) node.DecisionCard {
+) DecisionCard {
 	options := slices.Clone(req.TrapOptions)
 	optionIDs := make([]string, 0, len(options))
 	for _, option := range options {
@@ -171,13 +169,13 @@ func buildNibTrapMetadataCard(
 			artifactIDs = append(artifactIDs, art.ID)
 		}
 	}
-	return node.DecisionCard{
+	return DecisionCard{
 		CardID:      req.CardID,
 		RunID:       st.RunID,
 		NodeAddr:    canon,
 		Epoch:       trapExecutionEpoch(rec),
-		Kind:        node.DecisionKindTrapHuman,
-		Status:      node.DecisionStatusPending,
+		Kind:        DecisionKindTrapHuman,
+		Status:      DecisionStatusPending,
 		Question:    req.Prompt,
 		Context:     req.Context,
 		Options:     optionIDs,
@@ -188,7 +186,7 @@ func buildNibTrapMetadataCard(
 		Artifacts:   slices.Clone(req.Artifacts),
 		ArtifactIDs: artifactIDs,
 		Category:    session.DecisionCategoryReleaseGate,
-		Snapshot: &node.DecisionContextSnapshot{
+		Snapshot: &DecisionContextSnapshot{
 			NodeKind:   rec.Kind,
 			WorkBranch: rec.WorkBranch,
 			CommitSHA:  req.CommitSHA,
@@ -198,7 +196,7 @@ func buildNibTrapMetadataCard(
 	}
 }
 
-func upsertNibTrapCardMetadata(st *persistedRunState, card node.DecisionCard) {
+func upsertNibTrapCardMetadata(st *persistedRunState, card DecisionCard) {
 	for i := range st.NibTrapDecisions {
 		if st.NibTrapDecisions[i].CardID == card.CardID {
 			st.NibTrapDecisions[i] = card
@@ -208,7 +206,7 @@ func upsertNibTrapCardMetadata(st *persistedRunState, card node.DecisionCard) {
 	st.NibTrapDecisions = append(st.NibTrapDecisions, card)
 }
 
-func cloneNibTrapCard(in node.DecisionCard) node.DecisionCard {
+func cloneNibTrapCard(in DecisionCard) DecisionCard {
 	out := in
 	out.Options = slices.Clone(in.Options)
 	out.TrapOptions = slices.Clone(in.TrapOptions)
@@ -221,16 +219,16 @@ func cloneNibTrapCard(in node.DecisionCard) node.DecisionCard {
 	return out
 }
 
-func nibDecisionToCard(runID string, decision client.Decision, meta *node.DecisionCard) node.DecisionCard {
-	var card node.DecisionCard
+func nibDecisionToCard(runID string, decision client.Decision, meta *DecisionCard) DecisionCard {
+	var card DecisionCard
 	if meta != nil {
 		card = cloneNibTrapCard(*meta)
 	} else {
-		card = node.DecisionCard{
+		card = DecisionCard{
 			CardID:    decision.ID,
 			RunID:     runID,
 			NodeAddr:  decision.OwnerRef.SubID,
-			Kind:      node.DecisionKindTrapHuman,
+			Kind:      DecisionKindTrapHuman,
 			Question:  decision.Prompt,
 			Epoch:     nibDecisionEpoch(decision.OwnerRef.CorrelationID),
 			CreatedAt: decision.CreatedAt,
@@ -250,10 +248,10 @@ func nibDecisionToCard(runID string, decision client.Decision, meta *node.Decisi
 	if card.Epoch == 0 {
 		card.Epoch = nibDecisionEpoch(decision.OwnerRef.CorrelationID)
 	}
-	card.Status = node.DecisionStatusPending
+	card.Status = DecisionStatusPending
 	if strings.EqualFold(strings.TrimSpace(decision.Status), nibDecisionStatusAnswered) {
 		selected, feedback, _ := decodeNibDecisionAnswer(decision.Answer)
-		card.Status = node.DecisionStatusAnswered
+		card.Status = DecisionStatusAnswered
 		card.SelectedOption = selected
 		card.AnswerText = feedback
 		card.ResultJSON = decision.Answer
@@ -351,7 +349,7 @@ func hasWaitingNibHumanTrap(st *persistedRunState) bool {
 			continue
 		}
 		for _, step := range rec.AfterSteps {
-			if step.Status == node.StatusWaitingHuman && strings.TrimSpace(step.TrapCardID) != "" {
+			if step.Status == StatusWaitingHuman && strings.TrimSpace(step.TrapCardID) != "" {
 				return true
 			}
 		}
@@ -380,7 +378,7 @@ func findNibTrapHost(st *persistedRunState, decision client.Decision) (string, *
 
 func findWaitingTrapStepIndex(rec *nodeStateRecord, cardID string) int {
 	for i, step := range rec.AfterSteps {
-		if step.TrapCardID == cardID && step.Status == node.StatusWaitingHuman {
+		if step.TrapCardID == cardID && step.Status == StatusWaitingHuman {
 			return i
 		}
 	}
@@ -416,11 +414,11 @@ func (a *RunActor) applyNibHumanTrapDecision(ctx context.Context, runID string, 
 		return
 	}
 	selected, feedback, outcome := decodeNibDecisionAnswer(decision.Answer)
-	notice := &node.NodeEventNotification{
+	notice := &NodeEventNotification{
 		RunID:    cur.RunID,
 		NodeAddr: canon,
 		Epoch:    trapExecutionEpoch(rec),
-		TrapAnswer: &node.TrapAnswer{
+		TrapAnswer: &TrapAnswer{
 			CardID:         decision.ID,
 			SelectedOption: selected,
 			AnswerText:     feedback,
@@ -431,7 +429,7 @@ func (a *RunActor) applyNibHumanTrapDecision(ctx context.Context, runID string, 
 	}
 	act, err := applyTrapAnswerLocked(&cur, loaded, rec, notice, a.opts.NodeController == nil)
 	if err != nil {
-		if errors.Is(err, node.ErrInvalidInput) || errors.Is(err, node.ErrInvalidDecision) {
+		if errors.Is(err, ErrInvalidInput) || errors.Is(err, ErrInvalidDecision) {
 			createAct, rotated, rotateErr := a.rotateNibTrapCardLocked(ctx, &cur, loaded, canon, rec, stepIndex, decision.ID)
 			if rotateErr != nil || !rotated {
 				a.mu.Unlock()
@@ -473,7 +471,7 @@ func (a *RunActor) rotateNibTrapCardLocked(
 		return nibDecisionCreateAction{}, false, nil
 	}
 	step := &rec.AfterSteps[stepIndex]
-	if step.TrapCardID != oldCardID || step.Status != node.StatusWaitingHuman {
+	if step.TrapCardID != oldCardID || step.Status != StatusWaitingHuman {
 		return nibDecisionCreateAction{}, false, nil
 	}
 	step.TrapCardAttempt++

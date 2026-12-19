@@ -7,7 +7,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
 
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/plan"
 )
 
@@ -44,7 +43,7 @@ func TestCollectMergeCandidateSources_SerializedRequiresCompletePair(t *testing.
 				"serialized_worker.impl": {
 					CanonicalAddress: "serialized_worker.impl",
 					Kind:             "serialized_worker",
-					Status:           node.StatusSucceeded,
+					Status:           StatusSucceeded,
 					WorkBranch:       branch,
 					CommitSHA:        sha,
 				},
