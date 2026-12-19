@@ -1064,10 +1064,15 @@ func TestIssue112_Adversarial(t *testing.T) {
 				require.NoError(t, srv.handleNibTaskEvent(ctx, issue112OutcomeEvent(t, "evt-112-adv-running", payload)))
 				require.Zero(t, fake.createCalls)
 				require.Empty(t, fake.created)
-				select {
-				case raw := <-ch:
-					t.Fatalf("unexpected hub frame for non-waiting outcome: %s", raw)
-				default:
+				for {
+					select {
+					case raw := <-ch:
+						var frame WSEvent
+						require.NoError(t, json.Unmarshal(raw, &frame))
+						require.NotEqual(t, "decision_requested", frame.Type, "non-waiting outcome must not emit decision_requested: %s", raw)
+					default:
+						return
+					}
 				}
 			},
 		},

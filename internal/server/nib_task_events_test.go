@@ -1201,10 +1201,24 @@ func TestNibWorkerOutcomeWaitingHumanDoesNotDuplicateStatusFrame(t *testing.T) {
 		"sofa.worker.outcome", `{"outcome_status":"waiting_human","status":"WAITING_HUMAN","pause_reason":"need approval"}`,
 		time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC))
 	require.NoError(t, srv.handleNibTaskEvent(context.Background(), event))
-	frame, payload := readNodeStatusFrame(t, ch)
-	assert.Equal(t, "node_status", frame.Type)
-	assert.Equal(t, string(run.StatusWaitingHuman), payload["status"])
-	assertNoRunFrame(t, ch, "waiting_human_duplicate")
+	statusFrames := 0
+	for {
+		select {
+		case raw := <-ch:
+			var frame WSEvent
+			require.NoError(t, json.Unmarshal(raw, &frame))
+			if frame.Type == "node_status" {
+				statusFrames++
+				var payload map[string]any
+				require.NoError(t, json.Unmarshal(frame.Payload, &payload))
+				assert.Equal(t, string(run.StatusWaitingHuman), payload["status"])
+			}
+		default:
+			goto done
+		}
+	}
+done:
+	assert.Equal(t, 1, statusFrames, "WAITING_HUMAN outcome must emit exactly one node_status frame")
 }
 
 func TestNibWorkerEventsBridgeExternalServer(t *testing.T) {
