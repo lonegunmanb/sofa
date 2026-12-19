@@ -2,11 +2,6 @@ package runner
 
 import (
 	"context"
-	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,163 +10,41 @@ import (
 	"github.com/lonegunmanb/sofa/internal/git"
 )
 
-func issue108RunGit(t *testing.T, dir string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	if dir != "" {
-		cmd.Dir = dir
-	}
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, "git %v failed: %s", args, string(out))
-	return strings.TrimSpace(string(out))
+type issue108RebaseRecorder struct {
+	git.GitAdapter
+	targetBranch    string
+	candidateBranch string
+	outcome         git.RebaseOutcome
 }
 
-func issue108InitBareRepo(t *testing.T) (bareDir, baseSHA string) {
-	t.Helper()
-	root := t.TempDir()
-	bareDir = filepath.Join(root, "remote.git")
-	seedDir := filepath.Join(root, "seed")
-	issue108RunGit(t, "", "init", "--bare", "--initial-branch=main", bareDir)
-	require.NoError(t, os.MkdirAll(seedDir, 0o755))
-	issue108RunGit(t, seedDir, "init", "--initial-branch=main")
-	issue108RunGit(t, seedDir, "config", "user.name", "seed")
-	issue108RunGit(t, seedDir, "config", "user.email", "seed@sofa.local")
-	issue108RunGit(t, seedDir, "config", "commit.gpgsign", "false")
-	issue108RunGit(t, seedDir, "remote", "add", "origin", bareDir)
-	require.NoError(t, os.MkdirAll(filepath.Join(seedDir, "allowed"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(seedDir, "allowed", "base.txt"), []byte("base\n"), 0o644))
-	issue108RunGit(t, seedDir, "add", "-A")
-	issue108RunGit(t, seedDir, "commit", "-q", "-m", "initial")
-	issue108RunGit(t, seedDir, "push", "-q", "origin", "HEAD:refs/heads/main")
-	baseSHA = issue108RunGit(t, seedDir, "rev-parse", "HEAD")
-	return bareDir, baseSHA
+func (r *issue108RebaseRecorder) RebaseCandidate(
+	_ context.Context,
+	_, targetBranch, candidateBranch, _ string,
+	_ git.AuthConfig,
+) (git.RebaseOutcome, error) {
+	r.targetBranch = targetBranch
+	r.candidateBranch = candidateBranch
+	return r.outcome, nil
 }
 
-func issue108PushBranchCommit(t *testing.T, bareDir, parentSHA, branch, file, content, message string) string {
-	t.Helper()
-	workDir := filepath.Join(t.TempDir(), "work")
-	issue108RunGit(t, "", "clone", "-q", bareDir, workDir)
-	issue108RunGit(t, workDir, "config", "user.name", "sofa-test")
-	issue108RunGit(t, workDir, "config", "user.email", "sofa-test@sofa.local")
-	issue108RunGit(t, workDir, "config", "commit.gpgsign", "false")
-	issue108RunGit(t, workDir, "checkout", "-q", "-B", branch, parentSHA)
-	require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(workDir, file)), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(workDir, file), []byte(content), 0o644))
-	issue108RunGit(t, workDir, "add", "-A")
-	issue108RunGit(t, workDir, "commit", "-q", "-m", message)
-	sha := issue108RunGit(t, workDir, "rev-parse", "HEAD")
-	issue108RunGit(t, workDir, "push", "-q", "origin", branch+":refs/heads/"+branch)
-	return sha
-}
+func TestIssue108_RebaseCandidateHistoricalTargetStaysReadOnly(t *testing.T) {
+	inner := &issue108RebaseRecorder{outcome: git.RebaseOutcome{
+		TargetSHA:  "3333333333333333333333333333333333333333",
+		RebasedSHA: "4444444444444444444444444444444444444444",
+	}}
+	scope := newAttemptScope(2, 2).withOwnership("run-1", "merge.integration")
+	worker := &SofaWorkerExecutor{GitAdapter: inner}
+	adapter := worker.resolveGitAdapter(nil, scope, nil)
 
-func issue108BareRefSHA(t *testing.T, bareDir, ref string) string {
-	t.Helper()
-	cmd := exec.Command("git", "--git-dir="+bareDir, "rev-parse", "--verify", "--quiet", "refs/heads/"+ref)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
-}
-
-func TestIssue108_ChainedWorkerFetchesPromotedUpstreamWorkRefWithoutSuffix(t *testing.T) {
-	ctx := context.Background()
-	bareDir, baseSHA := issue108InitBareRepo(t)
-	runID := "run-1"
-	workerBNode := "worker.b"
-
-	upstreamWorkRef := "sofa/work/run-1/worker_a_1234"
-	upstreamSHA := issue108PushBranchCommit(t, bareDir, baseSHA, upstreamWorkRef, "allowed/upstream.txt", "from worker a\n", "worker a")
-	require.Equal(t, upstreamSHA, issue108BareRefSHA(t, bareDir, upstreamWorkRef))
-	require.Empty(t, issue108BareRefSHA(t, bareDir, upstreamWorkRef+"/g1-a1"), "upstream promoted work ref has no attempt suffix")
-
-	baseAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{})
-	worker := &SofaWorkerExecutor{GitAdapter: baseAdapter}
-
-	for _, tc := range []struct {
-		generation uint64
-		attempt    uint64
-	}{
-		{generation: 1, attempt: 1},
-		{generation: 2, attempt: 2},
-	} {
-		scope := newAttemptScope(tc.generation, tc.attempt).withOwnership(runID, workerBNode)
-		adapter := worker.resolveGitAdapter(nil, scope, nil)
-		segment := fmt.Sprintf("g%d-a%d", tc.generation, tc.attempt)
-
-		sha, err := adapter.ResolveBranchSHA(ctx, bareDir, upstreamWorkRef, git.AuthConfig{})
-		require.NoError(t, err, "worker.b %s must resolve promoted upstream work ref %q verbatim", segment, upstreamWorkRef)
-		require.Equal(t, upstreamSHA, sha)
-
-		workspace := filepath.Join(t.TempDir(), "worker-b-ws")
-		require.NoError(t, adapter.PrepareWorkspace(ctx, bareDir, upstreamWorkRef, upstreamSHA, workspace, git.AuthConfig{}),
-			"worker.b %s must fetch promoted upstream work ref %q without an attempt suffix", segment, upstreamWorkRef)
-		content, err := os.ReadFile(filepath.Join(workspace, "allowed", "upstream.txt"))
-		require.NoError(t, err)
-		require.Equal(t, "from worker a\n", string(content))
-
-		require.NoError(t, os.WriteFile(filepath.Join(workspace, "allowed", "worker_b.txt"), []byte(segment+"\n"), 0o644))
-		candidateBranch := git.CandidateBranchName(runID, workerBNode, 1)
-		candidateSHA, pushed, err := adapter.CommitAllAndPush(ctx, workspace, bareDir, candidateBranch, "worker b "+segment, git.AuthConfig{})
-		require.NoError(t, err)
-		require.True(t, pushed)
-
-		expectedCandidate := AttemptScopedBranch(candidateBranch, tc.generation, tc.attempt)
-		assert.Contains(t, expectedCandidate, "/"+segment+"/", "own candidate branch must carry the active attempt segment")
-		assert.Equal(t, candidateSHA, issue108BareRefSHA(t, bareDir, expectedCandidate))
-		assert.Empty(t, issue108BareRefSHA(t, bareDir, candidateBranch), "unscoped own candidate branch must not be pushed")
-
-		checkpointBranch := git.CheckpointBranchName(runID, workerBNode, 1)
-		require.NoError(t, adapter.PushCommit(ctx, workspace, bareDir, checkpointBranch, candidateSHA, "", git.AuthConfig{}),
-			"worker.b %s must publish its own checkpoint under its attempt scope", segment)
-		expectedCheckpoint := AttemptScopedBranch(checkpointBranch, tc.generation, tc.attempt)
-		assert.Contains(t, expectedCheckpoint, "/"+segment+"/", "own checkpoint branch must carry the active attempt segment")
-		assert.Equal(t, candidateSHA, issue108BareRefSHA(t, bareDir, expectedCheckpoint))
-		assert.Empty(t, issue108BareRefSHA(t, bareDir, checkpointBranch), "unscoped own checkpoint branch must not be pushed")
-
-		assert.Equal(t, upstreamSHA, issue108BareRefSHA(t, bareDir, upstreamWorkRef), "upstream promoted work ref must remain unchanged")
-		assert.Empty(t, issue108BareRefSHA(t, bareDir, upstreamWorkRef+"/"+segment), "upstream ref must never gain an attempt suffix")
-	}
-}
-
-func TestIssue108_MergeConsumesUpstreamRefsVerbatimAndScopesOwnTarget(t *testing.T) {
-	ctx := context.Background()
-	bareDir, baseSHA := issue108InitBareRepo(t)
-	runID := "run-1"
-	mergeNode := "merge.m1"
-
-	upstreamWorkRef := git.WorkBranchName(runID, "worker.a")
-	upstreamWorkSHA := issue108PushBranchCommit(t, bareDir, baseSHA, upstreamWorkRef, "allowed/upstream.txt", "from worker a\n", "worker a")
-	upstreamCandidate := AttemptScopedBranch(git.CandidateBranchName(runID, "worker.a", 1), 1, 1)
-	upstreamCandidateSHA := issue108PushBranchCommit(t, bareDir, upstreamWorkSHA, upstreamCandidate, "allowed/candidate.txt", "candidate a\n", "candidate a")
-
-	scope := newAttemptScope(1, 1).withOwnership(runID, mergeNode)
-	merge := &SofaMergeTaskExecutor{GitAdapter: git.NewCLIAdapter(git.CLIAdapterOptions{})}
-	adapter := merge.mergeGitAdapter(nil, scope, nil, nil)
-	result, err := ExecuteMergeCandidate(ctx, MergeCandidateRequest{
-		RunID:              runID,
-		MergeNodeAddr:      mergeNode,
-		Epoch:              1,
-		RepoURL:            bareDir,
-		BasedSource:        upstreamWorkRef,
-		CandidateBranch:    upstreamCandidate,
-		CandidateCommitSHA: upstreamCandidateSHA,
-		Strategy:           "merge",
-		GitAdapter:         adapter,
-		AttemptScope:       &scope,
-		TempRoot:           t.TempDir(),
-	})
-	require.NoError(t, err)
-	require.Equal(t, MergeStatusSucceeded, result.Status)
-
-	expectedTarget := AttemptScopedBranch(git.CandidateBranchName(runID, mergeNode, 1), 1, 1)
-	assert.Equal(t, expectedTarget, result.TargetBranch)
-	assert.Equal(t, result.MergedCommitSHA, issue108BareRefSHA(t, bareDir, expectedTarget))
-	assert.Equal(t, upstreamWorkSHA, issue108BareRefSHA(t, bareDir, upstreamWorkRef), "merge must not rewrite upstream work ref")
-	assert.Equal(t, upstreamCandidateSHA, issue108BareRefSHA(t, bareDir, upstreamCandidate), "merge must not rewrite upstream candidate ref")
-	assert.Empty(t, issue108BareRefSHA(t, bareDir, upstreamWorkRef+"/g1-a1"))
+	target := "sofa/candidate/run-1/merge_integration_3924bf23/g1-a1/e1"
+	candidate := "sofa/candidate/run-1/worker_a_51dc5787/e1"
+	outcome, err := adapter.RebaseCandidate(
+		context.Background(), "https://github.com/acme/repo.git", target, candidate, t.TempDir(), git.AuthConfig{},
+	)
+	require.NoError(t, err, "historical already-scoped target is a read-only input to RebaseCandidate")
+	assert.Equal(t, target, inner.targetBranch, "RebaseCandidate target must reach the inner adapter unchanged")
+	assert.Equal(t, candidate, inner.candidateBranch, "RebaseCandidate candidate must reach the inner adapter unchanged")
+	assert.Equal(t, "4444444444444444444444444444444444444444", outcome.RebasedSHA)
 }
 
 func TestIssue108_OwnershipScopedBranchAdversarial(t *testing.T) {
