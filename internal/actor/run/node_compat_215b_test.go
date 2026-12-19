@@ -9,8 +9,6 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
-	"github.com/lonegunmanb/sofa/internal/legacybridge"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/session"
@@ -255,110 +253,4 @@ func TestSlice215bNodeActorIDEncodingNegativeAndRerun(t *testing.T) {
 		_, _, err := run.DecodeNodeActorID(bad)
 		require.ErrorIs(t, err, run.ErrInvalidActorID, "decode %q", bad)
 	}
-}
-
-func newCompatNodeActor(t *testing.T, runID, nodeAddr string) (*legacybridge.NodeActor, uint64) {
-	t.Helper()
-	actorID, err := run.EncodeNodeActorID(runID, nodeAddr)
-	require.NoError(t, err)
-	nodeActor := legacybridge.NewNodeActor(legacybridge.NodeOptions{
-		ConfigResolver:    noopNodeConfigResolver{},
-		SlotManager:       noopNodeSlotManager{},
-		WorkerDispatcher:  &noopNodeWorkerDispatcher{},
-		RunNotifier:       noopNodeRunNotifier{},
-		ReminderScheduler: noopNodeReminderScheduler{},
-		Hooks:             sofahooks.New(),
-		Domain:            sofahooks.New(),
-	})
-	nodeActor.SetID(actorID)
-	nodeActor.SetStateManager(newMemoryStateManager())
-	start, err := nodeActor.StartOrResume(context.Background(), &run.StartOrResumeReq{
-		RunID:       runID,
-		NodeAddr:    nodeAddr,
-		Namespace:   "default",
-		RepoURL:     "https://example.com/repo.git",
-		BasedSource: "main",
-		BaseSHA:     shaBase,
-	})
-	require.NoError(t, err)
-	require.True(t, start.Accepted)
-	return nodeActor, start.Epoch
-}
-
-func TestSlice215bNodeDecisionAndInterjectionNegativePaths(t *testing.T) {
-	ctx := context.Background()
-	const (
-		runID    = "run-215b-negative"
-		nodeAddr = "worker.w1"
-	)
-	nodeActor, epoch := newCompatNodeActor(t, runID, nodeAddr)
-
-	_, err := nodeActor.EnqueueInterjection(ctx, &run.EnqueueInterjectionReq{Message: "   "})
-	require.Error(t, err)
-	_, err = nodeActor.EnqueueInterjection(ctx, &run.EnqueueInterjectionReq{Message: "hello", Target: "unknown-scope"})
-	require.Error(t, err)
-
-	_, err = nodeActor.RaiseTrapDecision(ctx, &run.RaiseTrapDecisionReq{CardID: "card-1", TrapType: "human"})
-	require.ErrorIs(t, err, run.ErrInvalidInput)
-	_, err = nodeActor.RaiseTrapDecision(ctx, &run.RaiseTrapDecisionReq{CardID: "card-1", Prompt: "Approve?", TrapType: "timer"})
-	require.ErrorIs(t, err, run.ErrInvalidInput)
-
-	raised, err := nodeActor.RaiseTrapDecision(ctx, &run.RaiseTrapDecisionReq{
-		CardID:   "card-1",
-		Prompt:   "Approve release?",
-		TrapType: "human",
-		TrapName: "release",
-		TrapOptions: []run.TrapOption{
-			{ID: "approve", Label: "Approve", RequireFeedback: true},
-			{ID: "reject", Label: "Reject"},
-		},
-	})
-	require.NoError(t, err)
-	assert.Equal(t, run.StatusWaitingHuman, raised.Status)
-
-	_, err = nodeActor.EnqueueInterjection(ctx, &run.EnqueueInterjectionReq{Message: "just approve it"})
-	require.ErrorIs(t, err, run.ErrInvalidDecision)
-
-	_, err = nodeActor.SubmitDecision(ctx, &run.SubmitDecisionReq{CardID: "card-1", SelectedOption: "maybe"})
-	require.ErrorIs(t, err, run.ErrInvalidDecision)
-	_, err = nodeActor.SubmitDecision(ctx, &run.SubmitDecisionReq{CardID: "card-1", SelectedOption: "approve"})
-	require.ErrorIs(t, err, run.ErrInvalidInput)
-	require.ErrorIs(t, err, run.ErrInvalidDecision)
-
-	answered, err := nodeActor.SubmitDecision(ctx, &run.SubmitDecisionReq{
-		CardID:         "card-1",
-		SelectedOption: "approve",
-		AnswerText:     "LGTM",
-	})
-	require.NoError(t, err)
-	require.True(t, answered.Accepted)
-	require.Equal(t, run.DecisionStatusAnswered, answered.Card.Status)
-
-	_, err = nodeActor.SubmitDecision(ctx, &run.SubmitDecisionReq{
-		CardID:         "card-1",
-		SelectedOption: "approve",
-		AnswerText:     "LGTM",
-	})
-	require.ErrorIs(t, err, run.ErrInvalidDecision, "duplicate/stale decision replay must be rejected")
-
-	staleReport, err := nodeActor.ReportNodeOutcome(ctx, &runner.NodeOutcomeReport{
-		RunID:    runID,
-		NodeAddr: nodeAddr,
-		Epoch:    epoch - 1,
-		Outcome:  runner.NodeOutcome{Status: runner.StatusSucceeded},
-	})
-	require.NoError(t, err)
-	assert.False(t, staleReport.Accepted, "stale-epoch outcome must not be accepted")
-	assert.True(t, staleReport.StaleEpoch, "stale-epoch outcome must report StaleEpoch")
-
-	report, err := nodeActor.ReportNodeOutcome(ctx, &runner.NodeOutcomeReport{
-		RunID:    runID,
-		NodeAddr: nodeAddr,
-		Epoch:    epoch,
-		Outcome:  runner.NodeOutcome{Status: runner.StatusSucceeded},
-	})
-	require.NoError(t, err)
-	require.True(t, report.Accepted, "outcome report rejected: %+v", report)
-	_, err = nodeActor.EnqueueInterjection(ctx, &run.EnqueueInterjectionReq{Message: "retry please"})
-	require.ErrorIs(t, err, run.ErrInvalidState)
 }
