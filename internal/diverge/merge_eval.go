@@ -699,6 +699,9 @@ func decodeNodeHCL(req ApplyHCLOverrideRequest, kind, shortName, source string, 
 		if diags := validateOverrideQCArbitrator(&cfg, ctx, req.NodeAddr); len(diags) > 0 {
 			return nil, nil, nil, diags
 		}
+		if diags := validateOverrideReviseTriage(&cfg, req.NodeAddr); len(diags) > 0 {
+			return nil, nil, nil, diags
+		}
 		return &cfg, nil, nil, nil
 	case "dynamic_worker":
 		block := &workerspec.DynamicWorkerBlock{BaseBlock: golden.NewBaseBlock(base, hb)}
@@ -708,6 +711,9 @@ func decodeNodeHCL(req ApplyHCLOverrideRequest, kind, shortName, source string, 
 		dynamic := block.DynamicWorkerConfig()
 		for i := range dynamic.Items {
 			if diags := validateOverrideQCArbitrator(&dynamic.Items[i].Config, ctx, req.NodeAddr); len(diags) > 0 {
+				return nil, nil, nil, diags
+			}
+			if diags := validateOverrideReviseTriage(&dynamic.Items[i].Config, req.NodeAddr); len(diags) > 0 {
 				return nil, nil, nil, diags
 			}
 		}
@@ -746,6 +752,23 @@ func validateOverrideQCArbitrator(cfg *workerspec.Config, ctx *hcl.EvalContext, 
 		return []Diagnostic{{
 			NodeAddr: nodeAddr,
 			Summary:  "failed to validate qc arbitrator",
+			Detail:   err.Error(),
+		}}
+	}
+	return nil
+}
+
+// validateOverrideReviseTriage re-applies the effective revise_triage validation to the
+// fully merged override config so a qc explicit null provider or out-of-range bounds fails
+// during diverge override decode.
+func validateOverrideReviseTriage(cfg *workerspec.Config, nodeAddr string) []Diagnostic {
+	if cfg == nil || cfg.QC == nil || cfg.QC.ReviseTriage == nil {
+		return nil
+	}
+	if _, err := workerspec.EffectiveReviseTriageSettings(*cfg); err != nil {
+		return []Diagnostic{{
+			NodeAddr: nodeAddr,
+			Summary:  "failed to validate qc revise_triage",
 			Detail:   err.Error(),
 		}}
 	}

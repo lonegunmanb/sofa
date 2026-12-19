@@ -212,6 +212,25 @@ func TestQCReviseTriageEffectiveSettingsInheritanceAndValidation(t *testing.T) {
 		require.True(t, settings.ModelProviderScoped)
 	})
 
+	t.Run("revise triage explicit null provider fails with worker provider", func(t *testing.T) {
+		w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model_provider = model_provider.openai
+  model         = "gpt-5"
+  system_prompt = "sys"
+  qc {
+    criteria = { correctness = "ok" }
+    revise_triage { model_provider = null }
+  }
+}`, reviseTriageProviderVariables())
+		require.NoError(t, err)
+		err = w.validatePlannedReviseTriage()
+		require.Error(t, err)
+		require.ErrorContains(t, err, "model_provider")
+	})
+
 	t.Run("does not inherit arbitrator expert provider", func(t *testing.T) {
 		vars := testArbitratorVariables(2, "claude", "claude-opus", "codex", "gpt-5-codex")
 		w, err := decodeQCWorker(t, `    criteria = { correctness = "ok" }
@@ -332,6 +351,34 @@ dynamic_worker "verify" {
 	require.NoError(t, err)
 	require.Equal(t, 30*time.Second, dur)
 	require.Equal(t, 1024, rt.MaxOutputTokens)
+	require.NotNil(t, d.planned.Items[0].block)
+	require.NoError(t, d.planned.Items[0].block.validatePlannedReviseTriage())
+}
+
+func TestDynamicWorkerReviseTriagePlanRejectsNullProvider(t *testing.T) {
+	d, err := decodeDynamicWorkerHCL(t, `
+dynamic_worker "verify" {
+  workers = [{
+    name           = "one"
+    upstream       = source.repo
+    sandbox        = sandbox.go_env
+    harness        = harness.local
+    model_provider = model_provider.fast
+    model          = "gpt-5"
+    system_prompt  = "sys"
+    qc = {
+      criteria       = { ok = "yes" }
+      model_provider = null
+      revise_triage  = {}
+    }
+  }]
+}
+`, reviseTriageProviderVariables())
+	require.NoError(t, err)
+	require.NotNil(t, d.planned.Items[0].block)
+	err = d.planned.Items[0].block.validatePlannedReviseTriage()
+	require.Error(t, err)
+	require.ErrorContains(t, err, "model_provider")
 }
 
 func TestSerializedWorkerQCReviseTriageRoundTrip(t *testing.T) {
@@ -358,4 +405,6 @@ serialized_worker "implement" {
 	require.NotNil(t, rt)
 	require.Equal(t, "model_provider.fast", BlockAddress(rt.ModelProvider))
 	require.Equal(t, "fast-model", rt.Model)
+	require.NotNil(t, d.planned.Items[0].block)
+	require.NoError(t, d.planned.Items[0].block.validatePlannedReviseTriage())
 }

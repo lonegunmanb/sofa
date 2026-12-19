@@ -533,112 +533,149 @@ func decodeQCReviseTriage(block *golden.HclBlock, ctx *hcl.EvalContext, deferred
 	if err := validateNestedBlockSchema(block, "qc revise_triage", reviseTriageAllowedAttrs, nil); err != nil {
 		return nil, err
 	}
+	decoder := &reviseTriageDecoder{block: block, ctx: ctx, deferred: deferred}
 	result := DefaultQCReviseTriageSpec()
-	unknown := false
-	evalAttr := func(name string) (cty.Value, bool, error) {
-		attr, ok := block.Attributes()[name]
-		if !ok {
-			return cty.NilVal, false, nil
-		}
-		value, diags := attr.Expr.Value(ctx)
-		if diags.HasErrors() {
-			return cty.NilVal, true, diags
-		}
-		unmarked, _ := value.UnmarkDeep()
-		if unmarked == cty.NilVal || unmarked.IsNull() {
-			return cty.NilVal, true, nil
-		}
-		if !unmarked.IsWhollyKnown() {
-			unknown = true
-			if deferred != nil {
-				*deferred = true
-			}
-			return cty.NilVal, true, nil
-		}
-		return value, true, nil
-	}
-	if value, present, err := evalAttr("enabled"); err != nil {
+	if err := decoder.decodeEnabled(&result.Enabled); err != nil {
 		return nil, err
-	} else if present && value != cty.NilVal {
-		unmarked, _ := value.UnmarkDeep()
-		if !unmarked.Type().Equals(cty.Bool) {
-			return nil, fail("qc revise_triage enabled must be a bool")
-		}
-		result.Enabled = unmarked.True()
 	}
-	if value, present, err := evalAttr("timeout"); err != nil {
+	if err := decoder.decodeTimeout(&result.Timeout); err != nil {
 		return nil, err
-	} else if present && value != cty.NilVal {
-		unmarked, _ := value.UnmarkDeep()
-		if !unmarked.Type().Equals(cty.String) {
-			return nil, fail("qc revise_triage timeout must be a string")
-		}
-		result.Timeout = strings.TrimSpace(unmarked.AsString())
-		if result.Timeout == "" {
-			result.Timeout = defaultReviseTriageTimeoutText
-		}
 	}
-	if value, present, err := evalAttr("max_output_tokens"); err != nil {
+	if err := decoder.decodeMaxTokens(&result.MaxOutputTokens); err != nil {
 		return nil, err
-	} else if present && value != cty.NilVal {
-		unmarked, _ := value.UnmarkDeep()
-		tokens, err := ctyToWholeInt(unmarked, "qc revise_triage max_output_tokens")
-		if err != nil {
-			return nil, err
-		}
-		result.MaxOutputTokens = tokens
 	}
-	for _, field := range []struct {
-		name string
-		dst  *string
-	}{
-		{name: "model", dst: &result.Model},
-		{name: "reasoning_effort", dst: &result.ReasoningEffort},
-	} {
-		value, present, err := evalAttr(field.name)
-		if err != nil {
-			return nil, err
-		}
-		if !present || value == cty.NilVal {
-			continue
-		}
-		unmarked, _ := value.UnmarkDeep()
-		if !unmarked.Type().Equals(cty.String) {
-			return nil, fail("qc revise_triage %s must be a string", field.name)
-		}
-		*field.dst = strings.TrimSpace(unmarked.AsString())
+	if err := decoder.decodeStringAttr("model", &result.Model); err != nil {
+		return nil, err
 	}
-	if attr, ok := block.Attributes()["model_provider"]; ok {
-		result.ModelProviderSet = true
-		value, diags := attr.Expr.Value(ctx)
-		if diags.HasErrors() {
-			return nil, diags
-		}
-		unmarked, _ := value.UnmarkDeep()
-		switch {
-		case unmarked == cty.NilVal || unmarked.IsNull():
-			result.ModelProvider = cty.NullVal(cty.EmptyObject)
-		case !unmarked.IsWhollyKnown():
-			result.ModelProvider = value
-			unknown = true
-			if deferred != nil {
-				*deferred = true
-			} else {
-				return nil, fail("qc revise_triage model_provider must reference a model_provider block")
-			}
-		default:
-			if err := validateBlockReference(value, "model_provider", "qc revise_triage model_provider"); err != nil {
-				return nil, err
-			}
-			result.ModelProvider = value
-		}
+	if err := decoder.decodeStringAttr("reasoning_effort", &result.ReasoningEffort); err != nil {
+		return nil, err
 	}
-	if !unknown {
+	if err := decoder.decodeProvider(&result.ModelProvider, &result.ModelProviderSet); err != nil {
+		return nil, err
+	}
+	if !decoder.unknown {
 		if err := ValidateQCReviseTriageSpec(result); err != nil {
 			return nil, err
 		}
 	}
 	return result, nil
+}
+
+type reviseTriageAttr struct {
+	present bool
+	unknown bool
+	value   cty.Value
+	raw     cty.Value
+}
+
+type reviseTriageDecoder struct {
+	block    *golden.HclBlock
+	ctx      *hcl.EvalContext
+	deferred *bool
+	unknown  bool
+}
+
+func (d *reviseTriageDecoder) eval(name string) (reviseTriageAttr, error) {
+	attr, ok := d.block.Attributes()[name]
+	if !ok {
+		return reviseTriageAttr{}, nil
+	}
+	value, diags := attr.Expr.Value(d.ctx)
+	if diags.HasErrors() {
+		return reviseTriageAttr{}, diags
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() {
+		return reviseTriageAttr{present: true}, nil
+	}
+	if !unmarked.IsWhollyKnown() {
+		d.unknown = true
+		if d.deferred != nil {
+			*d.deferred = true
+		}
+		return reviseTriageAttr{present: true, unknown: true, raw: value}, nil
+	}
+	return reviseTriageAttr{present: true, value: value}, nil
+}
+
+func (d *reviseTriageDecoder) decodeEnabled(dst *bool) error {
+	attr, err := d.eval("enabled")
+	if err != nil || !attr.present || attr.unknown || attr.value == cty.NilVal {
+		return err
+	}
+	unmarked, _ := attr.value.UnmarkDeep()
+	if !unmarked.Type().Equals(cty.Bool) {
+		return fail("qc revise_triage enabled must be a bool")
+	}
+	*dst = unmarked.True()
+	return nil
+}
+
+func (d *reviseTriageDecoder) decodeTimeout(dst *string) error {
+	attr, err := d.eval("timeout")
+	if err != nil || !attr.present || attr.unknown || attr.value == cty.NilVal {
+		return err
+	}
+	unmarked, _ := attr.value.UnmarkDeep()
+	if !unmarked.Type().Equals(cty.String) {
+		return fail("qc revise_triage timeout must be a string")
+	}
+	*dst = strings.TrimSpace(unmarked.AsString())
+	if *dst == "" {
+		*dst = defaultReviseTriageTimeoutText
+	}
+	return nil
+}
+
+func (d *reviseTriageDecoder) decodeMaxTokens(dst *int) error {
+	attr, err := d.eval("max_output_tokens")
+	if err != nil || !attr.present || attr.unknown || attr.value == cty.NilVal {
+		return err
+	}
+	unmarked, _ := attr.value.UnmarkDeep()
+	tokens, err := ctyToWholeInt(unmarked, "qc revise_triage max_output_tokens")
+	if err != nil {
+		return err
+	}
+	*dst = tokens
+	return nil
+}
+
+func (d *reviseTriageDecoder) decodeStringAttr(name string, dst *string) error {
+	attr, err := d.eval(name)
+	if err != nil || !attr.present || attr.unknown || attr.value == cty.NilVal {
+		return err
+	}
+	unmarked, _ := attr.value.UnmarkDeep()
+	if !unmarked.Type().Equals(cty.String) {
+		return fail("qc revise_triage %s must be a string", name)
+	}
+	*dst = strings.TrimSpace(unmarked.AsString())
+	return nil
+}
+
+func (d *reviseTriageDecoder) decodeProvider(dst *cty.Value, set *bool) error {
+	attr, err := d.eval("model_provider")
+	if err != nil || !attr.present {
+		return err
+	}
+	*set = true
+	if attr.unknown {
+		*dst = attr.raw
+		if d.deferred == nil {
+			return fail("qc revise_triage model_provider must reference a model_provider block")
+		}
+		return nil
+	}
+	if attr.value == cty.NilVal {
+		*dst = cty.NullVal(cty.EmptyObject)
+		return nil
+	}
+	if err := validateBlockReference(attr.value, "model_provider", "qc revise_triage model_provider"); err != nil {
+		return err
+	}
+	*dst = attr.value
+	return nil
 }
 
 // decodeQCArbitrator decodes the optional `arbitrator` reference from its already-evaluated
