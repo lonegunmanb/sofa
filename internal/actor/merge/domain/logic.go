@@ -63,25 +63,6 @@ func (f CancelFilter) Matches(k TicketKey) bool {
 	return true
 }
 
-// LatestStamp decides whether a delivered merge notification may be re-stamped
-// with the newest target tip, and returns the stamped tip.
-//
-// The tip is only refreshed for a successful result of the same merge epoch that
-// produced the latest tip: a cross-epoch notification keeps the SHA it was
-// created with, which is what merge_test.go:1971 pins.
-func LatestStamp(noticeEpoch, latestEpoch uint64, latestSHA, noticeSHA string, succeeded bool) (string, bool) {
-	if !succeeded {
-		return noticeSHA, false
-	}
-	if noticeEpoch != latestEpoch {
-		return noticeSHA, false
-	}
-	if strings.TrimSpace(latestSHA) == "" {
-		return noticeSHA, false
-	}
-	return latestSHA, true
-}
-
 // AdvanceLatestTarget folds one successful integration into the target tip.
 // An empty candidate tip never rewinds the tracked branch, which is why the
 // caller falls back to the previous SHA.

@@ -148,6 +148,9 @@ type LocalRunCallbackInvoker struct {
 	Actor *RunActor
 }
 
+// The invoker is an intentional exported test/embedded-deployment seam; the Dapr deployment
+// injects its own client-backed RunCallbackInvoker.
+
 // InvokeOnGitTaskResult implements RunCallbackInvoker.
 func (i *LocalRunCallbackInvoker) InvokeOnGitTaskResult(ctx context.Context, _ string, req *GitTaskResultReq) (*GitTaskResultResp, error) {
 	if i == nil || i.Actor == nil {

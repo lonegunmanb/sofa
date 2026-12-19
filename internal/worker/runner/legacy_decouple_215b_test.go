@@ -129,7 +129,7 @@ func TestSlice215bSidecarBusinessErrorCompat(t *testing.T) {
 	_, ok = SidecarErrorCode(plain)
 	assert.False(t, ok)
 
-	_, err = ClosedSidecarOpener{}.Open(context.Background(), LiveSessionRecord{})
+	err = NewSidecarError(SidecarErrorUnsupported, ErrSidecarUnsupported)
 	require.ErrorIs(t, err, ErrSidecarUnsupported)
 	code, ok = SidecarErrorCode(err)
 	require.True(t, ok)

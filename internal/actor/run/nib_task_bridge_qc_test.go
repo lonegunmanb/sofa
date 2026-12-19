@@ -291,7 +291,8 @@ func TestQC213bResumeWritebackCASPreservesSupersedingState(t *testing.T) {
 		rec.PendingDecisionID = "card-new"
 		rec.DecisionAnswered = true
 	}))
-	require.NoError(t, a.recordNibTaskResumed(ctx, canon, req, model.TaskStatusQueued))
+	_, err = a.recordNibTaskResumedOutcome(ctx, canon, req, model.TaskStatusQueued)
+	require.NoError(t, err)
 
 	cur, ok, err := a.loadStateLocked(ctx)
 	require.NoError(t, err)
@@ -345,7 +346,8 @@ func TestQC213bResumeAndControlSaveErrorsPropagate(t *testing.T) {
 	req := targets[0].req
 
 	sm.fail.Store(true)
-	require.Error(t, a.recordNibTaskResumed(ctx, canon, req, model.TaskStatusQueued),
+	_, err = a.recordNibTaskResumedOutcome(ctx, canon, req, model.TaskStatusQueued)
+	require.Error(t, err,
 		"a failed resume writeback must propagate its save error")
 	require.Error(t, a.mutateNode(ctx, canon, func(rec *nodeStateRecord) {
 		rec.Status = StatusQueuedSlot
