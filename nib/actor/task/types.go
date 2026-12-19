@@ -315,6 +315,8 @@ type GetTaskResp struct {
 	Attempt           uint64           `json:"attempt,omitempty"`
 	LeaseID           string           `json:"lease_id,omitempty"`
 	LeaseKey          string           `json:"lease_key,omitempty"`
+	ProcessID         string           `json:"process_id,omitempty"`
+	AppID             string           `json:"app_id,omitempty"`
 	CheckpointSeq     uint64           `json:"checkpoint_seq,omitempty"`
 	CheckpointDigest  string           `json:"checkpoint_digest,omitempty"`
 	CheckpointBlobKey string           `json:"checkpoint_blob_key,omitempty"`

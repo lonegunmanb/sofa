@@ -20,6 +20,8 @@ func Project(st State, req tasktypes.GetTaskReq) *tasktypes.GetTaskResp {
 		Spec:              cloneSpec(rec.Spec),
 		LeaseID:           rec.LeaseID,
 		LeaseKey:          rec.LeaseKey,
+		ProcessID:         rec.ProcessID,
+		AppID:             rec.AppID,
 		CheckpointDigest:  rec.CheckpointDigest,
 		CheckpointBlobKey: rec.CheckpointBlobKey,
 		ControlVersion:    rec.AppliedControlVersion,

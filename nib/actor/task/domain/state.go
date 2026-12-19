@@ -16,6 +16,8 @@ type TaskRecord struct {
 	Attempt                  uint64                `json:"attempt"`
 	LeaseID                  string                `json:"lease_id,omitempty"`
 	LeaseKey                 string                `json:"lease_key,omitempty"`
+	ProcessID                string                `json:"process_id,omitempty"`
+	AppID                    string                `json:"app_id,omitempty"`
 	CheckpointSeq            uint64                `json:"checkpoint_seq,omitempty"`
 	CheckpointDigest         string                `json:"checkpoint_digest,omitempty"`
 	CheckpointBlobKey        string                `json:"checkpoint_blob_key,omitempty"`
@@ -42,6 +44,16 @@ type State struct {
 	PendingReleases []tasktypes.PendingRelease `json:"pending_releases,omitempty"`
 	PendingEvents   []tasktypes.PendingEvent   `json:"pending_events,omitempty"`
 	NextEventSeq    uint64                     `json:"next_event_seq,omitempty"`
+}
+
+// clearLease drops the active lease identity along with the worker attribution
+// captured when the lease was bound.
+func (rec *TaskRecord) clearLease() {
+	if rec == nil {
+		return
+	}
+	rec.LeaseID, rec.LeaseKey = "", ""
+	rec.ProcessID, rec.AppID = "", ""
 }
 
 // NewState returns an empty domain document.
