@@ -1,7 +1,6 @@
 package runner_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +20,7 @@ import (
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/redact"
 	nibsession "github.com/lonegunmanb/sofa/nib/session"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1142,9 +1142,13 @@ func matrixScenario6Turn(
 ) (harnessruntime.TurnSummary, error) {
 	delta := strings.Repeat("r", 600)
 	for i := 0; i < 40000; i++ {
+		text := delta
+		if i == 0 {
+			text += " " + matrixScenario6RedactionSecret
+		}
 		onEvent(harnessruntime.Event{
 			Kind:        harnessruntime.EventAssistantReasoningDelta,
-			Text:        delta,
+			Text:        text,
 			MessageID:   "reason-flood",
 			SessionRole: "worker",
 			Round:       1,
@@ -1165,59 +1169,27 @@ func matrixScenario6Turn(
 	return harnessruntime.TurnSummary{TurnID: "flood-turn", FinalContent: "done"}, nil
 }
 
-func matrixScenario6Executor(
-	t *testing.T,
-	store blob.Store,
-	template, baseSHA string,
-	opener *matrixOpener,
-) *runner.SofaNodeExecutor {
+func matrixScenario6Request(t *testing.T, baseSHA string) runner.NodeExecutionRequest {
 	t.Helper()
-	return &runner.SofaNodeExecutor{
-		BlobStore: store,
-		DepsProvider: func(_ context.Context, _ runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-			cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1})
-			if err != nil {
-				return runner.WorkerRunnerDeps{}, err
-			}
-			fakeGit := newFakeGitAdapter(baseSHA)
-			fakeGit.nextCommitSHAs = []string{shaCkpt1}
-			fakeGit.onPrepare = func(destDir string) { matrixPrepareRepoAt(t, destDir, template) }
-			launcher := &scriptedSessionLauncher{openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
-				func(string, runner.SessionLaunchRequest) harnessruntime.Opener { return opener },
-			}}
-			return runner.WorkerRunnerDeps{
-				ControlPlane:    cp,
-				GitAdapter:      &hostFakeGitAdapter{fakeGitAdapter: fakeGit},
-				SandboxEngine:   &mockSandboxEngine{},
-				SessionLauncher: launcher,
-			}, nil
+	return runner.NodeExecutionRequest{
+		RunID:       "run-matrix-log",
+		NodeAddr:    "worker.log",
+		Epoch:       1,
+		RepoURL:     "https://example.invalid/repo.git",
+		BasedSource: "main",
+		BaseSHA:     baseSHA,
+		Worker: workerspec.Config{
+			Sandbox:      baseSandboxRef("host"),
+			Harness:      baseHarnessRef("copilot"),
+			Model:        "gpt-5",
+			SystemPrompt: cty.StringVal("sys"),
+			Prompt:       cty.StringVal("emit reasoning flood"),
 		},
-	}
-}
-
-func matrixScenario6Request(t *testing.T, baseSHA string) runner.ExecuteNodeRequest {
-	t.Helper()
-	workerRaw, err := json.Marshal(workerspec.Config{
-		Sandbox:      baseSandboxRef("host"),
-		Harness:      baseHarnessRef("copilot"),
-		Model:        "gpt-5",
-		SystemPrompt: cty.StringVal("sys"),
-		Prompt:       cty.StringVal("emit reasoning flood"),
-	})
-	require.NoError(t, err)
-	return runner.ExecuteNodeRequest{
-		ProcessID:      "proc-matrix-log",
-		LeaseID:        "lease-matrix-log",
-		RunID:          "run-matrix-log",
-		NodeAddr:       "worker.log",
-		Epoch:          1,
-		RepoURL:        "https://example.invalid/repo.git",
-		BasedSource:    "main",
-		BaseSHA:        baseSHA,
-		Worker:         workerRaw,
 		Sandboxes:      hostSandboxes(),
 		Harnesses:      hostHarnesses(),
 		ModelProviders: testProviders(),
+		TempRoot:       t.TempDir(),
+		HostOS:         runtime.GOOS,
 	}
 }
 
@@ -1225,7 +1197,8 @@ func TestAntiAmnesiaScenario06ReasoningFloodLogArchive(t *testing.T) {
 	ctx := context.Background()
 	template := matrixInitRepo(t, map[string]string{"internal/app.go": "package internal\n"})
 	baseSHA := matrixGit(t, template, "rev-parse", "HEAD")
-	store, err := blob.NewLocalStore(t.TempDir())
+	blobDir := t.TempDir()
+	store, err := blob.NewLocalStore(blobDir)
 	require.NoError(t, err)
 	sess := newMatrixSession("log-flood", matrixScenario6Turn)
 	opener := &matrixOpener{
@@ -1233,19 +1206,8 @@ func TestAntiAmnesiaScenario06ReasoningFloodLogArchive(t *testing.T) {
 		sessions: []*matrixSession{sess},
 	}
 	req := matrixScenario6Request(t, baseSHA)
-	archive := &matrixLogArchive{store: store, req: req}
-	gate := nibsession.NewReasoningLogGate(nibsession.ReasoningLogGateConfig{})
-	outcome, err := matrixScenario6Executor(t, store, template, baseSHA, opener).ExecuteNode(ctx, req, runner.ExecutionEnv{
-		BlobStore: store,
-		TempRoot:  t.TempDir(),
-		HostOS:    runtime.GOOS,
-		AllowHost: true,
-		OnEvent:   func(ev harnessruntime.Event) { gate.Process(ev, archive.emit) },
-	})
-	require.NoError(t, err)
-	assert.Equal(t, runner.StatusSucceeded, outcome.Status, outcome.FailureReason)
-	gate.Flush(archive.emit)
-	require.NoError(t, archive.finish(ctx))
+	matrixExecuteScenario06ThroughTaskWorker(t, ctx, store, template, baseSHA, opener, req)
+
 	events := matrixArchivedEvents(t, ctx, store, req.RunID, req.NodeAddr, req.Epoch)
 	counts, reasoningTruncated := matrixArchivedSummary(events)
 	assert.True(t, reasoningTruncated, "40,000 reasoning deltas must engage the 4 MiB reasoning sub-quota")
@@ -1254,105 +1216,18 @@ func TestAntiAmnesiaScenario06ReasoningFloodLogArchive(t *testing.T) {
 	assert.Equal(t, 1, counts["tool_execution_complete"])
 	assert.Equal(t, 1, counts["assistant_message"])
 	matrixAssertArchivedFramesIntact(t, events)
-}
-
-type matrixLogArchive struct {
-	mu    sync.Mutex
-	store blob.Store
-	req   runner.ExecuteNodeRequest
-	buf   bytes.Buffer
-}
-
-func (a *matrixLogArchive) emit(ev harnessruntime.Event) {
-	ts := time.Now().UTC()
-	if ev.TimestampUnixNano > 0 {
-		ts = time.Unix(0, ev.TimestampUnixNano).UTC()
+	archivedText := ""
+	for _, ev := range events {
+		archivedText += ev.Text + " " + ev.Error + " "
+		assert.NotContains(t, ev.Text, matrixScenario6RedactionSecret)
+		assert.NotContains(t, ev.Error, matrixScenario6RedactionSecret)
 	}
-	logEv := runner.LogEvent{
-		Timestamp:   ts,
-		RunID:       a.req.RunID,
-		NodeAddr:    a.req.NodeAddr,
-		Epoch:       a.req.Epoch,
-		ProcessID:   a.req.ProcessID,
-		EventID:     ev.EventID,
-		Kind:        matrixEventKindLabel(ev.Kind),
-		ToolCallID:  ev.ToolCallID,
-		ToolName:    ev.ToolName,
-		Text:        ev.Text,
-		Error:       ev.ErrorMessage,
-		Usage:       ev.Usage,
-		SessionRole: ev.SessionRole,
-		Round:       ev.Round,
-		SessionID:   ev.SessionID,
-		Model:       ev.Model,
-	}
-	line, err := json.Marshal(logEv)
-	if err != nil {
-		return
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.buf.Write(line)
-	a.buf.WriteByte('\n')
-}
+	assert.Contains(t, archivedText, redact.Placeholder, "the injected sentinel must be archived in redacted form")
 
-func (a *matrixLogArchive) finish(ctx context.Context) error {
-	a.mu.Lock()
-	data := append([]byte(nil), a.buf.Bytes()...)
-	a.mu.Unlock()
-	_, err := a.store.Put(ctx, runner.NodeLogBlobKey(a.req.RunID, a.req.NodeAddr, a.req.Epoch), bytes.NewReader(data), "")
-	return err
-}
-
-func matrixEventKindLabel(kind harnessruntime.EventKind) string {
-	switch kind {
-	case harnessruntime.EventAssistantMessageDelta:
-		return "assistant_message_delta"
-	case harnessruntime.EventAssistantMessage:
-		return "assistant_message"
-	case harnessruntime.EventAssistantReasoningDelta:
-		return "assistant_reasoning_delta"
-	case harnessruntime.EventAssistantReasoning:
-		return "assistant_reasoning"
-	case harnessruntime.EventAssistantUsage:
-		return "assistant_usage"
-	case harnessruntime.EventAssistantToolCallDelta:
-		return "assistant_tool_call_delta"
-	case harnessruntime.EventToolExecutionStart:
-		return "tool_execution_start"
-	case harnessruntime.EventToolExecutionProgress:
-		return "tool_execution_progress"
-	case harnessruntime.EventToolShellOutput:
-		return "tool_shell_output"
-	case harnessruntime.EventToolExecutionComplete:
-		return "tool_execution_complete"
-	case harnessruntime.EventSubagentStarted:
-		return "subagent_started"
-	case harnessruntime.EventSubagentCompleted:
-		return "subagent_completed"
-	case harnessruntime.EventSubagentFailed:
-		return "subagent_failed"
-	case harnessruntime.EventSessionWarning:
-		return "session_warning"
-	case harnessruntime.EventSessionIdle:
-		return "session_idle"
-	case harnessruntime.EventGatekeeperStart:
-		return "gatekeeper_start"
-	case harnessruntime.EventGatekeeperFailure:
-		return "gatekeeper_failure"
-	case harnessruntime.EventGatekeeperResult:
-		return "gatekeeper_result"
-	case harnessruntime.EventHumanInterjection:
-		return "human_interjection"
-	case harnessruntime.EventBoardMessage:
-		return "board_message"
-	case harnessruntime.EventContextPressure:
-		return "context_pressure"
-	case harnessruntime.EventCompactionCompleted:
-		return "compaction_completed"
-	default:
-		return "event"
-	}
+	fresh, err := blob.NewLocalStore(blobDir)
+	require.NoError(t, err)
+	freshEvents := matrixArchivedEvents(t, ctx, fresh, req.RunID, req.NodeAddr, req.Epoch)
+	assert.Equal(t, len(events), len(freshEvents), "a fresh reader over the same backing store must read the same archive")
 }
 
 func matrixArchivedEvents(t *testing.T, ctx context.Context, store blob.Store, runID, nodeAddr string, epoch uint64) []runner.LogEvent {

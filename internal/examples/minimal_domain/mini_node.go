@@ -624,6 +624,43 @@ func cloneNodeOutcome(outcome *runner.NodeOutcome) *runner.NodeOutcome {
 	return &cloned
 }
 
+func validateMiniDecisionSubmission(card *run.DecisionCard, req *run.SubmitDecisionReq, selected, answer string) error {
+	if len(req.AnswerText) > session.MaxDecisionAnswerTextBytes {
+		return fmt.Errorf("%w: answer_text exceeds maximum length", run.ErrInvalidDecision)
+	}
+	if card.Kind == run.DecisionKindTrapHuman {
+		option, ok := lookupMiniTrapOption(card.TrapOptions, selected)
+		if !ok {
+			return fmt.Errorf("%w: option %q is not valid for decision card %q", run.ErrInvalidDecision, selected, card.CardID)
+		}
+		if option.RequireFeedback && answer == "" {
+			return fmt.Errorf("%w: %w: option %q requires feedback, answer_text is required", run.ErrInvalidInput, run.ErrInvalidDecision, selected)
+		}
+	} else if len(card.Questions) == 0 && selected == "" && answer == "" && len(req.Answers) == 0 {
+		return fmt.Errorf("%w: decision card %q requires a selected option or answer", run.ErrInvalidDecision, card.CardID)
+	}
+	return nil
+}
+
+func (n *nodeActor) notifyDecisionEvent(event run.NodeEventNotification) {
+	if n.notifier != nil {
+		_ = n.notifier.NotifyNodeEvent(context.Background(), event)
+	}
+}
+
+func (n *nodeActor) decisionEventResponse(
+	answered run.DecisionCard, status run.NodeStatus, epoch uint64, now time.Time,
+) *run.SubmitDecisionResp {
+	event := run.NodeEventNotification{
+		RunID: n.runID, NodeAddr: n.nodeAddr, Epoch: epoch,
+		Status: status, DecisionCard: &answered, OccurredAt: now,
+	}
+	n.notifyDecisionEvent(event)
+	return &run.SubmitDecisionResp{
+		Accepted: true, Card: &answered, Epoch: epoch, Status: status,
+	}
+}
+
 func (n *nodeActor) SubmitDecision(ctx context.Context, req *run.SubmitDecisionReq) (*run.SubmitDecisionResp, error) {
 	if req == nil {
 		return nil, fmt.Errorf("%w: submit decision request is required", run.ErrInvalidInput)
@@ -635,26 +672,12 @@ func (n *nodeActor) SubmitDecision(ctx context.Context, req *run.SubmitDecisionR
 		n.mu.Unlock()
 		return nil, err
 	}
-	if len(req.AnswerText) > session.MaxDecisionAnswerTextBytes {
-		n.mu.Unlock()
-		return nil, fmt.Errorf("%w: answer_text exceeds maximum length", run.ErrInvalidDecision)
-	}
 	card := &n.decisionCards[idx]
 	selected := strings.TrimSpace(req.SelectedOption)
 	answer := strings.TrimSpace(req.AnswerText)
-	if card.Kind == run.DecisionKindTrapHuman {
-		option, ok := lookupMiniTrapOption(card.TrapOptions, selected)
-		if !ok {
-			n.mu.Unlock()
-			return nil, fmt.Errorf("%w: option %q is not valid for decision card %q", run.ErrInvalidDecision, selected, card.CardID)
-		}
-		if option.RequireFeedback && answer == "" {
-			n.mu.Unlock()
-			return nil, fmt.Errorf("%w: %w: option %q requires feedback, answer_text is required", run.ErrInvalidInput, run.ErrInvalidDecision, selected)
-		}
-	} else if len(card.Questions) == 0 && selected == "" && answer == "" && len(req.Answers) == 0 {
+	if err := validateMiniDecisionSubmission(card, req, selected, answer); err != nil {
 		n.mu.Unlock()
-		return nil, fmt.Errorf("%w: decision card %q requires a selected option or answer", run.ErrInvalidDecision, card.CardID)
+		return nil, err
 	}
 	card.Status = run.DecisionStatusAnswered
 	card.SelectedOption = selected
@@ -681,36 +704,19 @@ func (n *nodeActor) SubmitDecision(ctx context.Context, req *run.SubmitDecisionR
 		n.confirmAwaitingInterjectionsLocked(now)
 	}
 	paused := req.RunPaused || n.status == run.StatusPaused || (n.manualPaused && n.status != run.StatusWaitingHuman)
+	status := n.status
+	epoch := n.currentEpoch
 	if paused {
-		event := run.NodeEventNotification{
-			RunID: n.runID, NodeAddr: n.nodeAddr, Epoch: n.currentEpoch,
-			Status: n.status, DecisionCard: &answered, OccurredAt: now,
-		}
-		resp := &run.SubmitDecisionResp{
-			Accepted: true, Card: &answered, Epoch: n.currentEpoch, Status: n.status,
-		}
 		n.mu.Unlock()
-		if n.notifier != nil {
-			_ = n.notifier.NotifyNodeEvent(context.Background(), event)
-		}
-		return resp, nil
+		return n.decisionEventResponse(answered, status, epoch, now), nil
 	}
 	if answered.Kind == run.DecisionKindTrapHuman {
-		if n.status == run.StatusWaitingHuman {
-			n.status = run.StatusRunning
-		}
-		event := run.NodeEventNotification{
-			RunID: n.runID, NodeAddr: n.nodeAddr, Epoch: n.currentEpoch,
-			Status: n.status, DecisionCard: &answered, OccurredAt: now,
-		}
-		resp := &run.SubmitDecisionResp{
-			Accepted: true, Card: &answered, Epoch: n.currentEpoch, Status: n.status,
+		if status == run.StatusWaitingHuman {
+			status = run.StatusRunning
+			n.status = status
 		}
 		n.mu.Unlock()
-		if n.notifier != nil {
-			_ = n.notifier.NotifyNodeEvent(context.Background(), event)
-		}
-		return resp, nil
+		return n.decisionEventResponse(answered, status, epoch, now), nil
 	}
 	n.currentEpoch++
 	n.manualPaused = false
@@ -719,15 +725,13 @@ func (n *nodeActor) SubmitDecision(ctx context.Context, req *run.SubmitDecisionR
 	n.leaseKey = ""
 	n.lastError = ""
 	n.status = run.StatusQueuedSlot
-	epoch := n.currentEpoch
+	epoch = n.currentEpoch
 	event := run.NodeEventNotification{
 		RunID: n.runID, NodeAddr: n.nodeAddr, Epoch: epoch,
 		Status: run.StatusQueuedSlot, DecisionCard: &answered, OccurredAt: now,
 	}
 	n.mu.Unlock()
-	if n.notifier != nil {
-		_ = n.notifier.NotifyNodeEvent(context.Background(), event)
-	}
+	n.notifyDecisionEvent(event)
 	if err := n.dispatchCurrentEpoch(ctx, epoch, true); err != nil {
 		return &run.SubmitDecisionResp{ //nolint:nilerr // dispatch failures are surfaced in the typed response.
 			Accepted: true, Card: &answered, Epoch: epoch, Status: run.StatusFailed, AutoResumed: true,

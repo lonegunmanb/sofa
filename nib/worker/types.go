@@ -95,6 +95,12 @@ type Options struct {
 	DeviceHealthInterval time.Duration
 	// Warnf receives non-fatal degradation warnings such as partial GPU probes.
 	Warnf func(format string, args ...any)
+	// SidecarManager overrides the worker's read-only sidecar manager (tests and embedded hosts).
+	SidecarManager *SidecarManager
+	// SidecarOpener forks live harness sessions for read-only sidecar asks.
+	SidecarOpener SidecarOpener
+	// SidecarEventSink publishes sidecar streaming events to sofa.node.sidecar.
+	SidecarEventSink SidecarEventSink
 }
 
 // TaskEventSink accepts fenced work-plane task events for one assignment.
@@ -214,4 +220,5 @@ type TaskWorker struct {
 	llmProxy            *llmproxy.Manager
 	devices             []sched.NodeDeviceGroup
 	registered          chan struct{}
+	sidecar             *SidecarManager
 }

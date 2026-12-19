@@ -40,6 +40,9 @@ func (w *TaskWorker) MuxWithAppToken(appToken string) *chi.Mux {
 	mux.Post("/start_task", w.handleStartTask)
 	mux.Post("/abort_task", w.handleAbortTask)
 	mux.Post("/pause_task", w.handlePauseTask)
+	mux.Post("/sidecar_ask", w.handleSidecarAsk)
+	mux.Post("/sidecar_get", w.handleSidecarGet)
+	mux.Post("/sidecar_reset", w.handleSidecarReset)
 	return mux
 }
 
@@ -392,6 +395,101 @@ func secretErrorStatus(code secrets.ErrorCode) int {
 	default:
 		return http.StatusInternalServerError
 	}
+}
+
+func (w *TaskWorker) sidecarManager() *SidecarManager {
+	if w == nil {
+		return nil
+	}
+	return w.sidecar
+}
+
+func (w *TaskWorker) handleSidecarAsk(wr http.ResponseWriter, r *http.Request) {
+	var req SidecarAskRequest
+	if !decodeJSON(wr, r, &req) {
+		return
+	}
+	if err := validateSidecarIdentity(req.RunID, req.NodeAddr); err != nil {
+		writeJSON(wr, http.StatusOK, sidecarAskEnvelope(err))
+		return
+	}
+	manager := w.sidecarManager()
+	if manager == nil {
+		writeJSON(wr, http.StatusOK, sidecarAskEnvelope(NewSidecarError(SidecarErrorNodeNotRunning, ErrSidecarNodeNotRunning)))
+		return
+	}
+	resp, err := manager.Ask(r.Context(), req)
+	if err != nil {
+		writeJSON(wr, http.StatusOK, sidecarAskEnvelope(err))
+		return
+	}
+	writeJSON(wr, http.StatusOK, resp)
+}
+
+func (w *TaskWorker) handleSidecarGet(wr http.ResponseWriter, r *http.Request) {
+	var req SidecarGetRequest
+	if !decodeJSON(wr, r, &req) {
+		return
+	}
+	if err := validateSidecarIdentity(req.RunID, req.NodeAddr); err != nil {
+		writeJSON(wr, http.StatusOK, sidecarGetEnvelope(err))
+		return
+	}
+	manager := w.sidecarManager()
+	if manager == nil {
+		writeJSON(wr, http.StatusOK, SidecarGetResponse{Roles: []SidecarSessionStatus{}})
+		return
+	}
+	resp, err := manager.Get(r.Context(), req)
+	if err != nil {
+		writeJSON(wr, http.StatusOK, sidecarGetEnvelope(err))
+		return
+	}
+	writeJSON(wr, http.StatusOK, resp)
+}
+
+func (w *TaskWorker) handleSidecarReset(wr http.ResponseWriter, r *http.Request) {
+	var req SidecarResetRequest
+	if !decodeJSON(wr, r, &req) {
+		return
+	}
+	if err := validateSidecarIdentity(req.RunID, req.NodeAddr); err != nil {
+		writeJSON(wr, http.StatusOK, sidecarResetEnvelope(err))
+		return
+	}
+	manager := w.sidecarManager()
+	if manager == nil {
+		writeJSON(wr, http.StatusOK, SidecarResetResponse{})
+		return
+	}
+	resp, err := manager.Reset(r.Context(), req)
+	if err != nil {
+		writeJSON(wr, http.StatusOK, sidecarResetEnvelope(err))
+		return
+	}
+	writeJSON(wr, http.StatusOK, resp)
+}
+
+func validateSidecarIdentity(runID, nodeAddr string) error {
+	if strings.TrimSpace(runID) == "" || strings.TrimSpace(nodeAddr) == "" {
+		return NewSidecarError(SidecarErrorInvalidArgument, ErrSidecarInvalidArgument, "run_id and node_addr are required")
+	}
+	return nil
+}
+
+func sidecarAskEnvelope(err error) SidecarAskResponse {
+	code, message := sidecarErrorCode(err)
+	return SidecarAskResponse{ErrorCode: code, Error: message}
+}
+
+func sidecarGetEnvelope(err error) SidecarGetResponse {
+	code, message := sidecarErrorCode(err)
+	return SidecarGetResponse{Roles: []SidecarSessionStatus{}, ErrorCode: code, Error: message}
+}
+
+func sidecarResetEnvelope(err error) SidecarResetResponse {
+	code, message := sidecarErrorCode(err)
+	return SidecarResetResponse{ErrorCode: code, Error: message}
 }
 
 func decodeJSON(wr http.ResponseWriter, r *http.Request, dst any) bool {

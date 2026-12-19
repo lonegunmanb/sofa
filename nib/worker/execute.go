@@ -35,12 +35,14 @@ func (w *TaskWorker) runTask(act *activeTask) {
 	defer act.clearSecrets()
 	defer act.closeProxy()
 	defer w.finalizePauseHandoff(act)
+	defer w.cleanupSidecarNode(act)
 	rt := newTaskRuntime(w, act)
 	defer rt.closeHostHelper()
 	defer rt.finalizeEvents()
 	if !w.beginExecution(act) {
 		return
 	}
+	w.registerSidecarNode(act)
 	w.emitTaskStarted(act)
 	outcome, execErr := w.executors.Execute(act.ctx, act.assign, rt)
 	rt.finalizeEvents()
@@ -468,19 +470,26 @@ type taskRuntime struct {
 	cp         *taskCheckpointStore
 	secrets    *secrets.ResolvedSecrets
 	events     *scrubbingEventSink
+	archive    *nodeLogArchiveSink
 	proxy      *llmproxy.Attempt
 	sessions   *executor.SessionRegistry
 	hostHelper *hostHelperState
 }
 
 func newTaskRuntime(w *TaskWorker, act *activeTask) *taskRuntime {
+	var archive *nodeLogArchiveSink
+	runID, nodeAddr, epoch := assignmentRouting(act.assign)
+	if w.opts.BlobStore != nil && runID != "" && nodeAddr != "" {
+		archive = newNodeLogArchiveSink(w.opts.BlobStore, w.opts.Clock, w.processID, runID, nodeAddr, epoch)
+	}
 	rt := &taskRuntime{
 		worker:     w,
 		active:     act,
 		assign:     act.assign,
 		pauseCh:    act.pauseCh,
 		secrets:    act.secrets,
-		events:     newScrubbingEventSink(newTaskRuntimeEventSink(w, act), act.secrets),
+		events:     newScrubbingEventSink(newTaskRuntimeEventSink(w, act, archive), act.secrets),
+		archive:    archive,
 		proxy:      act.proxy,
 		sessions:   act.sessions,
 		hostHelper: newHostHelperState(),
@@ -595,12 +604,17 @@ func (r *taskRuntime) Events() executor.EventSink {
 }
 
 func (r *taskRuntime) finalizeEvents() {
-	if r.events == nil {
+	if r.events == nil && r.archive == nil {
 		return
 	}
 	ctx, cancel := protocol.NewStepContext(context.Background(), protocol.DefaultStepRPCTimeout)
 	defer cancel()
-	_ = r.events.Finalize(ctx)
+	if r.events != nil {
+		_ = r.events.Finalize(ctx)
+	}
+	if r.archive != nil {
+		_ = r.archive.finalize(ctx)
+	}
 }
 
 func (r *taskRuntime) Secrets() executor.SecretAccess {

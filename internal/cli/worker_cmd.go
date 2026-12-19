@@ -198,6 +198,62 @@ func defaultWorkerHostHelpers() map[string]nibworker.HostHelperRegistration {
 	}
 }
 
+type standaloneWorkerWait struct {
+	registered     bool
+	workerReturned bool
+	svcReturned    bool
+	runErr         error
+}
+
+func waitForStandaloneWorkerReady(
+	ctx context.Context,
+	wd *nibworker.TaskWorker,
+	svcErrCh, workerErrCh <-chan error,
+) standaloneWorkerWait {
+	var state standaloneWorkerWait
+	for ctx.Err() == nil && !state.svcReturned && state.runErr == nil {
+		select {
+		case <-ctx.Done():
+			return state
+		case <-wd.Ready():
+			state.registered = true
+			return state
+		case err := <-svcErrCh:
+			state.svcReturned = true
+			if err != nil {
+				state.runErr = fmt.Errorf("worker callback server exited: %w", err)
+			}
+			return state
+		case err := <-workerErrCh:
+			state.workerReturned = true
+			if err != nil {
+				state.runErr = fmt.Errorf("start TaskWorker: %w", err)
+			}
+			return state
+		}
+	}
+	return state
+}
+
+func awaitStandaloneWorkerShutdown(
+	ctx context.Context, svcErrCh, workerErrCh <-chan error,
+) (workerReturned, svcReturned bool, runErr error) {
+	select {
+	case <-ctx.Done():
+	case err := <-svcErrCh:
+		svcReturned = true
+		if err != nil {
+			runErr = fmt.Errorf("worker callback server exited: %w", err)
+		}
+	case err := <-workerErrCh:
+		workerReturned = true
+		if err != nil {
+			runErr = fmt.Errorf("start TaskWorker: %w", err)
+		}
+	}
+	return workerReturned, svcReturned, runErr
+}
+
 func serveStandaloneWorker(
 	ctx context.Context,
 	command *cobra.Command,
@@ -220,60 +276,32 @@ func serveStandaloneWorker(
 	workerErrCh := make(chan error, 1)
 	go func() { workerErrCh <- wd.Start(ctx) }()
 
-	var runErr error
-	workerReturned := false
-	svcReturned := false
-	registered := false
-	for !registered && runErr == nil && ctx.Err() == nil && !svcReturned {
-		select {
-		case <-ctx.Done():
-		case <-wd.Ready():
-			registered = true
-		case err := <-svcErrCh:
-			svcReturned = true
-			if err != nil {
-				runErr = fmt.Errorf("worker callback server exited: %w", err)
-			}
-		case err := <-workerErrCh:
-			workerReturned = true
-			if err != nil {
-				runErr = fmt.Errorf("start TaskWorker: %w", err)
-			}
-		}
-	}
-
-	if registered && runErr == nil && ctx.Err() == nil {
+	state := waitForStandaloneWorkerReady(ctx, wd, svcErrCh, workerErrCh)
+	if state.registered && state.runErr == nil && ctx.Err() == nil {
 		_, _ = fmt.Fprintf(command.OutOrStdout(), "sofa worker listening on %s (process_id=%s, app_id=%s, max_concurrency=%d)\n",
 			listen, wd.ProcessID(), wd.AppID(), maxConcurrency)
-		select {
-		case <-ctx.Done():
-		case err := <-svcErrCh:
-			svcReturned = true
-			if err != nil {
-				runErr = fmt.Errorf("worker callback server exited: %w", err)
-			}
-		case err := <-workerErrCh:
-			workerReturned = true
-			if err != nil {
-				runErr = fmt.Errorf("start TaskWorker: %w", err)
-			}
+		workerReturned, svcReturned, runErr := awaitStandaloneWorkerShutdown(ctx, svcErrCh, workerErrCh)
+		state.workerReturned = state.workerReturned || workerReturned
+		state.svcReturned = state.svcReturned || svcReturned
+		if state.runErr == nil {
+			state.runErr = runErr
 		}
 	}
 
 	wd.Stop()
-	if !workerReturned {
+	if !state.workerReturned {
 		select {
 		case err := <-workerErrCh:
-			if runErr == nil && err != nil {
-				runErr = fmt.Errorf("start TaskWorker: %w", err)
+			if state.runErr == nil && err != nil {
+				state.runErr = fmt.Errorf("start TaskWorker: %w", err)
 			}
 		case <-time.After(2 * time.Second):
 		}
 	}
-	if svcReturned {
-		return runErr
+	if state.svcReturned {
+		return state.runErr
 	}
-	return errors.Join(runErr, svc.Stop())
+	return errors.Join(state.runErr, svc.Stop())
 }
 
 func resolveWorkerStartup(ctx context.Context, command *cobra.Command, opts Options, cfg workerCommandConfig) (*workerStartup, error) {
@@ -536,6 +564,8 @@ type workerRuntimeOptions struct {
 	Tasks                  nibworker.TaskClient
 	SecretResolver         secrets.SecretResolver
 	HostHelpers            map[string]nibworker.HostHelperRegistration
+	SidecarOpener          nibworker.SidecarOpener
+	SidecarEventSink       nibworker.SidecarEventSink
 }
 
 func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.TaskWorker, error) {
@@ -547,10 +577,16 @@ func newTaskWorkerFromRuntimeOptions(opts workerRuntimeOptions) (*nibworker.Task
 			return nil, err
 		}
 	}
+	sidecarOpener := opts.SidecarOpener
+	if sidecarOpener == nil {
+		sidecarOpener = buildWorkerSidecarOpener(executors, opts.ToolCacheDir)
+	}
 	return nibworker.NewTaskWorker(nibworker.Options{
-		ProcessID: opts.ProcessID,
-		AppID:     opts.AppID,
-		Executors: executors,
+		ProcessID:        opts.ProcessID,
+		AppID:            opts.AppID,
+		Executors:        executors,
+		SidecarOpener:    sidecarOpener,
+		SidecarEventSink: opts.SidecarEventSink,
 		Capacity: nibworker.Capacity{
 			MaxConcurrency:         opts.MaxConcurrency,
 			Arch:                   opts.Arch,
@@ -606,18 +642,42 @@ func buildSofaRuntimeExecutors(
 }
 
 func newWorkerSessionLauncher(toolCacheDir string, startTimeout time.Duration) runner.SessionLauncher {
-	installer := harnessinstaller.NewInstaller()
-	return &runner.DispatchSessionLauncher{
-		Host: &runner.HostSessionLauncher{
-			Installer:    installer,
-			ToolCacheDir: toolCacheDir,
-			StartTimeout: startTimeout,
-		},
-		Container: &runner.ContainerSessionLauncher{
-			Installer:    installer,
-			ToolCacheDir: toolCacheDir,
-			StartTimeout: startTimeout,
-		},
+	return devSessionLauncher(harnessinstaller.NewInstaller(), toolCacheDir, startTimeout)
+}
+
+func buildWorkerSidecarOpener(executors nibexecutor.ExecutorRegistry, toolCacheDir string) nibworker.SidecarOpener {
+	launcher := workerSidecarLauncher(executors, toolCacheDir)
+	sidecarExecutor := &runner.SidecarExecutor{
+		ContainerLauncher: launcher,
+		HostLauncher:      launcher,
+		Installer:         harnessinstaller.NewInstaller(),
+		StartTimeout:      2 * time.Minute,
+	}
+	return &runner.SofaSidecarBridge{Opener: &runner.SofaSidecarOpener{Executor: sidecarExecutor}}
+}
+
+func workerSidecarLauncher(executors nibexecutor.ExecutorRegistry, toolCacheDir string) runner.SessionLauncher {
+	if executors != nil {
+		if exec, ok := executors.Lookup(runner.SofaWorkerExecutorName); ok {
+			if workerExecutor, found := unwrapSofaWorkerExecutor(exec); found && workerExecutor.SessionLauncher != nil {
+				return workerExecutor.SessionLauncher
+			}
+		}
+	}
+	return newWorkerSessionLauncher(toolCacheDir, 2*time.Minute)
+}
+
+func unwrapSofaWorkerExecutor(exec nibexecutor.TaskExecutor) (*runner.SofaWorkerExecutor, bool) {
+	switch typed := exec.(type) {
+	case *runner.SofaWorkerExecutor:
+		return typed, typed != nil
+	case *embeddedTempRootExecutor:
+		if typed == nil {
+			return nil, false
+		}
+		return unwrapSofaWorkerExecutor(typed.inner)
+	default:
+		return nil, false
 	}
 }
 

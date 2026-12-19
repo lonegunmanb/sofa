@@ -65,6 +65,13 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 	if opts.DeviceHealthInterval <= 0 {
 		opts.DeviceHealthInterval = DefaultDeviceHealthInterval
 	}
+	sidecar := opts.SidecarManager
+	if sidecar == nil {
+		sidecar = NewSidecarManager(SidecarManagerOptions{
+			Opener:    opts.SidecarOpener,
+			EventSink: opts.SidecarEventSink,
+		})
+	}
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	return &TaskWorker{
 		opts:          opts,
@@ -82,6 +89,7 @@ func NewTaskWorker(opts Options) (*TaskWorker, error) {
 		llmProxy:      llmProxy,
 		devices:       devicehealth.Clone(opts.Capacity.Devices),
 		registered:    make(chan struct{}),
+		sidecar:       sidecar,
 	}, nil
 }
 
@@ -243,6 +251,9 @@ func (w *TaskWorker) Stop() {
 		w.cancelRun()
 		close(w.stopCh)
 		w.stopActive(true)
+		if w.sidecar != nil {
+			w.sidecar.CleanupAll()
+		}
 		w.closeLLMProxy()
 		w.closeExecutors()
 	})
@@ -313,6 +324,9 @@ func (w *TaskWorker) selfFence(ctx context.Context, authoritativeTaints []string
 		w.taints = append([]string(nil), authoritativeTaints...)
 	}
 	w.mu.Unlock()
+	if w.sidecar != nil {
+		w.sidecar.CleanupAll()
+	}
 	if w.opts.OnProcessIDChanged != nil {
 		w.opts.OnProcessIDChanged(oldID, newID)
 	}
