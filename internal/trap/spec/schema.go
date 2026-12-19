@@ -13,7 +13,6 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/zclconf/go-cty/cty"
@@ -95,9 +94,7 @@ type TrapConfig struct {
 }
 
 // ReworkConfig is one decoded `rework` nested block.
-//
-// Deprecated: use nibexecutor.TrapRework instead.
-type ReworkConfig = nibexecutor.TrapRework
+type ReworkConfig = TrapRework
 
 // TrapOption is one decoded `option` nested block of a human trap.
 type TrapOption struct {

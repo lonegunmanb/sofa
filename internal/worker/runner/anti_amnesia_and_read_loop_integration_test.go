@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/lonegunmanb/sofa/internal/legacybridge"
 	"io"
 	"os"
 	"os/exec"
@@ -15,11 +16,6 @@ import (
 	"time"
 
 	"github.com/dapr/go-sdk/service/common"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	"github.com/zclconf/go-cty/cty"
-
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/session"
 	runner "github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
@@ -27,6 +23,9 @@ import (
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	nibsession "github.com/lonegunmanb/sofa/nib/session"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/zclconf/go-cty/cty"
 )
 
 // ---------------------------------------------------------------------------
@@ -1197,7 +1196,7 @@ func matrixScenario6Executor(
 	}
 }
 
-func matrixScenario6Request(t *testing.T, baseSHA string) daemon.StartNodeRequest {
+func matrixScenario6Request(t *testing.T, baseSHA string) runner.ExecuteNodeRequest {
 	t.Helper()
 	workerRaw, err := json.Marshal(workerspec.Config{
 		Sandbox:      baseSandboxRef("host"),
@@ -1207,7 +1206,7 @@ func matrixScenario6Request(t *testing.T, baseSHA string) daemon.StartNodeReques
 		Prompt:       cty.StringVal("emit reasoning flood"),
 	})
 	require.NoError(t, err)
-	return daemon.StartNodeRequest{
+	return runner.ExecuteNodeRequest{
 		ProcessID:      "proc-matrix-log",
 		LeaseID:        "lease-matrix-log",
 		RunID:          "run-matrix-log",
@@ -1237,7 +1236,7 @@ func TestAntiAmnesiaScenario06ReasoningFloodLogArchive(t *testing.T) {
 	}
 	req := matrixScenario6Request(t, baseSHA)
 	svc := &matrixServiceStub{}
-	d, err := daemon.New(daemon.Options{
+	d, err := legacybridge.NewWorkerDaemon(legacybridge.WorkerDaemonOptions{
 		ProcessID:         req.ProcessID,
 		AppID:             "sofa-worker-" + req.ProcessID,
 		MaxConcurrency:    registry.DefaultWorkerMaxConcurrency,
@@ -1270,28 +1269,28 @@ func TestAntiAmnesiaScenario06ReasoningFloodLogArchive(t *testing.T) {
 	matrixAssertArchivedFramesIntact(t, events)
 }
 
-func matrixArchivedEvents(t *testing.T, ctx context.Context, store blob.Store, runID, nodeAddr string, epoch uint64) []daemon.LogEvent {
+func matrixArchivedEvents(t *testing.T, ctx context.Context, store blob.Store, runID, nodeAddr string, epoch uint64) []runner.LogEvent {
 	t.Helper()
-	key := daemon.NodeLogBlobKey(runID, nodeAddr, epoch)
+	key := runner.NodeLogBlobKey(runID, nodeAddr, epoch)
 	require.Eventually(t, func() bool { _, statErr := store.Stat(ctx, key); return statErr == nil }, 10*time.Second, 20*time.Millisecond)
 	rc, _, err := store.Get(ctx, key, "")
 	require.NoError(t, err)
 	defer func() { _ = rc.Close() }()
 	raw, err := io.ReadAll(rc)
 	require.NoError(t, err)
-	events := make([]daemon.LogEvent, 0)
+	events := make([]runner.LogEvent, 0)
 	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		var ev daemon.LogEvent
+		var ev runner.LogEvent
 		require.NoError(t, json.Unmarshal([]byte(line), &ev), "archived JSONL line must be valid JSON")
 		events = append(events, ev)
 	}
 	return events
 }
 
-func matrixArchivedSummary(events []daemon.LogEvent) (map[string]int, bool) {
+func matrixArchivedSummary(events []runner.LogEvent) (map[string]int, bool) {
 	counts := map[string]int{}
 	reasoningTruncated := false
 	for _, ev := range events {
@@ -1303,9 +1302,9 @@ func matrixArchivedSummary(events []daemon.LogEvent) (map[string]int, bool) {
 	return counts, reasoningTruncated
 }
 
-func matrixArchivedEventByKind(t *testing.T, events []daemon.LogEvent, kind string) daemon.LogEvent {
+func matrixArchivedEventByKind(t *testing.T, events []runner.LogEvent, kind string) runner.LogEvent {
 	t.Helper()
-	var matches []daemon.LogEvent
+	var matches []runner.LogEvent
 	for _, ev := range events {
 		if ev.Kind == kind {
 			matches = append(matches, ev)
@@ -1315,7 +1314,7 @@ func matrixArchivedEventByKind(t *testing.T, events []daemon.LogEvent, kind stri
 	return matches[0]
 }
 
-func matrixAssertArchivedFramesIntact(t *testing.T, events []daemon.LogEvent) {
+func matrixAssertArchivedFramesIntact(t *testing.T, events []runner.LogEvent) {
 	t.Helper()
 	start := matrixArchivedEventByKind(t, events, "tool_execution_start")
 	assert.Equal(t, "tc-shell", start.ToolCallID)
@@ -1643,10 +1642,10 @@ func (matrixPubSubStub) PublishEvent(context.Context, string, string, any) error
 
 type matrixNodeReporter struct {
 	mu      sync.Mutex
-	reports []daemon.NodeOutcomeReport
+	reports []runner.NodeOutcomeReport
 }
 
-func (r *matrixNodeReporter) ReportNodeOutcome(_ context.Context, report daemon.NodeOutcomeReport) error {
+func (r *matrixNodeReporter) ReportNodeOutcome(_ context.Context, report runner.NodeOutcomeReport) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.reports = append(r.reports, report)
@@ -1659,10 +1658,10 @@ func (r *matrixNodeReporter) count() int {
 	return len(r.reports)
 }
 
-func (r *matrixNodeReporter) snapshot() []daemon.NodeOutcomeReport {
+func (r *matrixNodeReporter) snapshot() []runner.NodeOutcomeReport {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]daemon.NodeOutcomeReport(nil), r.reports...)
+	return append([]runner.NodeOutcomeReport(nil), r.reports...)
 }
 
 type matrixServiceStub struct {
@@ -1678,7 +1677,7 @@ func (s *matrixServiceStub) AddServiceInvocationHandler(route string, fn common.
 	return nil
 }
 
-func matrixInvokeStartNode(t *testing.T, svc *matrixServiceStub, req daemon.StartNodeRequest) daemon.StartNodeResponse {
+func matrixInvokeStartNode(t *testing.T, svc *matrixServiceStub, req runner.ExecuteNodeRequest) runner.StartNodeResponse {
 	t.Helper()
 	handler, ok := svc.handlers["start_node"]
 	require.True(t, ok, "start_node handler must be registered")
@@ -1690,7 +1689,7 @@ func matrixInvokeStartNode(t *testing.T, svc *matrixServiceStub, req daemon.Star
 		Data:        raw,
 	})
 	require.NoError(t, err)
-	var resp daemon.StartNodeResponse
+	var resp runner.StartNodeResponse
 	if out != nil && len(out.Data) > 0 {
 		require.NoError(t, json.Unmarshal(out.Data, &resp))
 	}

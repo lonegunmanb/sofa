@@ -10,8 +10,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -22,14 +21,14 @@ import (
 // blueprint §3.7 contract.
 
 type pauseResumeQueueAfterStep struct {
-	Status           node.NodeStatus `json:"status"`
-	Kind             string          `json:"kind"`
-	TrapType         string          `json:"trap_type"`
-	ArmedAt          time.Time       `json:"armed_at"`
-	DeadlineAt       *time.Time      `json:"deadline_at"`
-	PollLastAt       time.Time       `json:"poll_last_at"`
-	PollReminderName string          `json:"poll_reminder_name"`
-	DispatchInFlight bool            `json:"dispatch_in_flight"`
+	Status           run.NodeStatus `json:"status"`
+	Kind             string         `json:"kind"`
+	TrapType         string         `json:"trap_type"`
+	ArmedAt          time.Time      `json:"armed_at"`
+	DeadlineAt       *time.Time     `json:"deadline_at"`
+	PollLastAt       time.Time      `json:"poll_last_at"`
+	PollReminderName string         `json:"poll_reminder_name"`
+	DispatchInFlight bool           `json:"dispatch_in_flight"`
 }
 
 type pauseResumeQueueState struct {
@@ -39,7 +38,7 @@ type pauseResumeQueueState struct {
 	PauseGraceDeadline time.Time     `json:"pause_grace_deadline"`
 	PausedAt           time.Time     `json:"paused_at"`
 	Nodes              map[string]struct {
-		Status     node.NodeStatus             `json:"status"`
+		Status     run.NodeStatus              `json:"status"`
 		AfterSteps []pauseResumeQueueAfterStep `json:"after_steps"`
 	} `json:"nodes"`
 	TrapPollReminders map[string]time.Time `json:"trap_poll_reminders"`
@@ -107,13 +106,13 @@ func sendPausedNodeEvent(t *testing.T, h *runHarness, canonAddr string) {
 	t.Helper()
 	rec := h.nodeCtrl.snapshot(h.runID, canonAddr)
 	h.nodeCtrl.mu.Lock()
-	h.nodeCtrl.getOrInit(h.runID, canonAddr).status = node.StatusPaused
+	h.nodeCtrl.getOrInit(h.runID, canonAddr).status = run.StatusPaused
 	h.nodeCtrl.mu.Unlock()
-	_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:      h.runID,
 		NodeAddr:   canonAddr,
 		Epoch:      rec.epoch,
-		Status:     node.StatusPaused,
+		Status:     run.StatusPaused,
 		OccurredAt: time.Now().UTC(),
 	})
 	require.NoError(t, err)
@@ -126,7 +125,7 @@ func (r *statusRecordingOperatorIndex) has(status run.RunStatus) bool {
 func TestResumeRun_DuringPausingIsQueued(t *testing.T) {
 	t.Parallel()
 	h := startPauseSingleRun(t, "run-resume-queue-pausing", pauseSingleWorkerHCL)
-	require.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
+	require.Equal(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
 
 	pause, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{GraceSeconds: intPtr(30)})
 	require.NoError(t, err)
@@ -153,7 +152,7 @@ func TestResumeRun_QueuedResumeAppliesInReconcileAfterNodeHandIn(t *testing.T) {
 	t.Parallel()
 	rec := &statusRecordingOperatorIndex{}
 	h := startPauseResumeQueueRun(t, "run-resume-queue-handin", pauseSingleWorkerHCL, withRecordedOperatorStatuses(rec))
-	require.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
+	require.Equal(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
 
 	_, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{GraceSeconds: intPtr(30)})
 	require.NoError(t, err)
@@ -175,7 +174,7 @@ func TestResumeRun_QueuedResumeAppliesInReconcileAfterNodeHandIn(t *testing.T) {
 	assert.Zero(t, st.PausedAt)
 	rec2 := h.nodeCtrl.snapshot(h.runID, "worker.w1")
 	assert.Equal(t, startsBefore+1, rec2.startCalls, "the reset node must be dispatched again")
-	assert.Equal(t, node.StatusRunning, st.Nodes["worker.w1"].Status)
+	assert.Equal(t, run.StatusRunning, st.Nodes["worker.w1"].Status)
 	assert.True(t, h.remSched.isRegistered(run.DefaultReconcileReminderName),
 		"the applied resume must re-arm the reconcile reminder")
 
@@ -191,7 +190,7 @@ func TestResumeRun_QueuedResumeAppliesInReconcileAfterNodeHandIn(t *testing.T) {
 func TestResumeRun_QueuedResumeNotAppliedInsideNodeEventCallback(t *testing.T) {
 	t.Parallel()
 	h := startPauseSingleRun(t, "run-resume-queue-async", pauseSingleWorkerHCL)
-	require.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
+	require.Equal(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
 
 	pub := &relayAsyncPublisher{}
 	h.useRelayAsyncMode(t, pub, nil, nil)
@@ -219,7 +218,7 @@ func TestResumeRun_QueuedResumeNotAppliedInsideNodeEventCallback(t *testing.T) {
 	assert.True(t, pauseResumeQueueStateOf(t, h).ResumeQueued,
 		"the queued resume must stay pending until the reconcile turn runs")
 
-	h.pumpAsync(t, "node_event:"+string(node.StatusPaused))
+	h.pumpAsync(t, "node_event:"+string(run.StatusPaused))
 
 	st := pauseResumeQueueStateOf(t, h)
 	assert.Equal(t, run.RunStatusRunning, st.Status)
@@ -232,14 +231,14 @@ func TestResumeRun_QueuedResumeAppliesViaReconcileSettle(t *testing.T) {
 	t.Parallel()
 	rec := &statusRecordingOperatorIndex{}
 	h := startPauseResumeQueueRun(t, "run-resume-queue-settle", pauseSingleTwoWorkerHCL, withRecordedOperatorStatuses(rec))
-	require.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
-	require.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w2").status)
+	require.Equal(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
+	require.Equal(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w2").status)
 
 	// worker.w1 finished its work; worker.w2 handed in, so the reconcile paused branch converges.
-	setPauseSingleNodeStatus(t, h, "worker.w1", node.StatusSucceeded)
-	setPauseSingleNodeStatus(t, h, "worker.w2", node.StatusPaused)
-	setPauseSingleFakeNodeStatus(h, "worker.w1", node.StatusSucceeded)
-	setPauseSingleFakeNodeStatus(h, "worker.w2", node.StatusPaused)
+	setPauseSingleNodeStatus(t, h, "worker.w1", run.StatusSucceeded)
+	setPauseSingleNodeStatus(t, h, "worker.w2", run.StatusPaused)
+	setPauseSingleFakeNodeStatus(h, "worker.w1", run.StatusSucceeded)
+	setPauseSingleFakeNodeStatus(h, "worker.w2", run.StatusPaused)
 	patchPauseSingleState(t, h, func(doc map[string]any) {
 		doc["status"] = string(run.RunStatusPausing)
 		doc["manual_paused"] = true
@@ -257,7 +256,7 @@ func TestResumeRun_QueuedResumeAppliesViaReconcileSettle(t *testing.T) {
 		"the settle observed inside the planner must hand the same pass over to the queued resume")
 	assert.False(t, st.ResumeQueued)
 	assert.Zero(t, st.PausedAt)
-	assert.Equal(t, node.StatusSucceeded, st.Nodes["worker.w1"].Status)
+	assert.Equal(t, run.StatusSucceeded, st.Nodes["worker.w1"].Status)
 	assert.Equal(t, startedW1, h.nodeCtrl.snapshot(h.runID, "worker.w1").startCalls,
 		"a succeeded worker must never be restarted by the resume")
 	assert.Equal(t, startedW2+1, h.nodeCtrl.snapshot(h.runID, "worker.w2").startCalls,
@@ -294,7 +293,7 @@ worker "w1" {
 	awaitAfterDispatches(t, h, 1)
 	host := afterChainNode(t, h, "worker.w1")
 	require.Len(t, host.AfterSteps, 2)
-	require.Equal(t, node.StatusRunning, host.AfterSteps[0].Status)
+	require.Equal(t, run.StatusRunning, host.AfterSteps[0].Status)
 
 	_, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{GraceSeconds: intPtr(30)})
 	require.NoError(t, err)
@@ -314,7 +313,7 @@ worker "w1" {
 	})
 	require.NoError(t, err)
 
-	awaitAfterStepStatus(t, h, "worker.w1", 1, node.StatusArmed)
+	awaitAfterStepStatus(t, h, "worker.w1", 1, run.StatusArmed)
 	st := pauseResumeQueueStateOf(t, h)
 	assert.Equal(t, run.RunStatusRunning, st.Status)
 	assert.False(t, st.ResumeQueued)
@@ -327,7 +326,7 @@ worker "w1" {
 func TestPauseRun_ClearsQueuedResume(t *testing.T) {
 	t.Parallel()
 	h := startPauseSingleRun(t, "run-resume-queue-cancel", pauseSingleWorkerHCL)
-	require.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
+	require.Equal(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
 
 	_, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{GraceSeconds: intPtr(30)})
 	require.NoError(t, err)
@@ -347,13 +346,13 @@ func TestPauseRun_ClearsQueuedResume(t *testing.T) {
 	assert.Equal(t, run.RunStatusPaused, st.Status, "a cancelled queued resume must never resurrect the run")
 	assert.False(t, st.ResumeQueued)
 	assert.True(t, st.ManualPaused, "the pause intent stays authoritative once the resume was cancelled")
-	assert.Equal(t, node.StatusPaused, st.Nodes["worker.w1"].Status)
+	assert.Equal(t, run.StatusPaused, st.Nodes["worker.w1"].Status)
 }
 
 func TestResumeRun_WhenPausedStillResumesImmediately(t *testing.T) {
 	t.Parallel()
 	h := startPauseSingleRun(t, "run-resume-queue-paused", pauseSingleWorkerHCL)
-	require.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
+	require.Equal(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
 
 	_, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{})
 	require.NoError(t, err)
@@ -373,7 +372,7 @@ func TestResumeRun_WhenPausedStillResumesImmediately(t *testing.T) {
 func TestResumeRun_ClearsDeadlineAndPausedAt(t *testing.T) {
 	t.Parallel()
 	h := startPauseSingleRun(t, "run-resume-queue-deadline", pauseSingleWorkerHCL)
-	require.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
+	require.Equal(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
 
 	_, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{GraceSeconds: intPtr(30)})
 	require.NoError(t, err)
@@ -423,7 +422,7 @@ worker "w1" {
 	awaitAfterDispatches(t, h, 1)
 	host := afterChainNode(t, h, "worker.w1")
 	require.Len(t, host.AfterSteps, 1)
-	require.Equal(t, node.StatusRunning, host.AfterSteps[0].Status)
+	require.Equal(t, run.StatusRunning, host.AfterSteps[0].Status)
 	require.True(t, host.AfterSteps[0].DispatchInFlight)
 
 	_, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Immediate: true})
@@ -433,7 +432,7 @@ worker "w1" {
 
 	resumed := afterChainNode(t, h, "worker.w1")
 	require.Len(t, resumed.AfterSteps, 1)
-	assert.Equal(t, node.StatusRunning, resumed.AfterSteps[0].Status,
+	assert.Equal(t, run.StatusRunning, resumed.AfterSteps[0].Status,
 		"an in-flight after action must keep its single attempt across pause/resume")
 	assert.Equal(t, 1, h.actionDisp.dispatchCount(),
 		"the resume must never start a second instance of the same action")
@@ -447,7 +446,7 @@ worker "w1" {
 	})
 	require.NoError(t, err)
 	settled := afterChainNode(t, h, "worker.w1")
-	assert.Equal(t, node.StatusSucceeded, settled.AfterSteps[0].Status,
+	assert.Equal(t, run.StatusSucceeded, settled.AfterSteps[0].Status,
 		"the late callback of the original attempt must settle the step")
 }
 
@@ -473,7 +472,7 @@ worker "w1" {
 	awaitAfterDispatches(t, h, 1)
 	host := afterChainNode(t, h, "worker.w1")
 	require.Len(t, host.AfterSteps, 1)
-	require.Equal(t, node.StatusRunning, host.AfterSteps[0].Status)
+	require.Equal(t, run.StatusRunning, host.AfterSteps[0].Status)
 
 	// Freeze the step in QUEUED_SLOT with a far-future retry: only a PENDING reset can dispatch it.
 	patchPauseSingleState(t, h, func(doc map[string]any) {
@@ -481,7 +480,7 @@ worker "w1" {
 		doc["manual_paused"] = true
 		doc["paused_at"] = h.clock.Now()
 		step := pauseResumeQueueAfterStepDoc(t, doc, "worker.w1", 0)
-		step["status"] = string(node.StatusQueuedSlot)
+		step["status"] = string(run.StatusQueuedSlot)
 		step["next_slot_retry_at"] = h.clock.Now().Add(time.Hour)
 	})
 
@@ -491,7 +490,7 @@ worker "w1" {
 	awaitAfterDispatches(t, h, 2)
 	resumed := afterChainNode(t, h, "worker.w1")
 	require.Len(t, resumed.AfterSteps, 1)
-	assert.Equal(t, node.StatusRunning, resumed.AfterSteps[0].Status,
+	assert.Equal(t, run.StatusRunning, resumed.AfterSteps[0].Status,
 		"the QUEUED_SLOT lease is released by the pause, so the resume must start a fresh attempt")
 	assert.Equal(t, 2, h.actionDisp.dispatchCount(), "the reset step must be dispatched exactly once more")
 }
@@ -522,9 +521,9 @@ trap "probe" "gate" {
 	}
 	body += "}\n"
 	h := startProbeTrapRun(t, runID, body, "[trap.probe.gate]")
-	h.actionDisp.queuePolls(daemon.PollTrapResponse{State: "WAITING", Summary: "checks running"})
+	h.actionDisp.queuePolls(runner.PollTrapResponse{State: "WAITING", Summary: "checks running"})
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
-	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusArmed)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusArmed)
 	awaitPolls(t, h, 1)
 	awaitAfterStepSettled(t, h, "worker.w1", 0)
 	name := run.TrapPollReminderName("worker.w1", 0, 1)
@@ -661,7 +660,7 @@ func TestTrapPoll_PausedDurationNotCountedTowardsTimeout(t *testing.T) {
 
 	resumed := afterChainNode(t, h, "worker.w1")
 	require.Len(t, resumed.AfterSteps, 1)
-	assert.Equal(t, node.StatusArmed, resumed.AfterSteps[0].Status,
+	assert.Equal(t, run.StatusArmed, resumed.AfterSteps[0].Status,
 		"the paused window must not consume the trap timeout")
 	require.NotNil(t, resumed.AfterSteps[0].DeadlineAt)
 	assert.Equal(t, t0.Add(25*time.Minute), resumed.AfterSteps[0].ArmedAt)

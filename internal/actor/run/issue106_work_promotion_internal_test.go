@@ -7,7 +7,6 @@ import (
 
 	mergeapi "github.com/lonegunmanb/sofa/internal/actor/merge"
 	gitx "github.com/lonegunmanb/sofa/internal/git/substrate"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/protocol"
@@ -23,7 +22,7 @@ func newIssue106NibWorkerRecord(runID string) (*persistedRunState, *nodeStateRec
 		Address:          addr,
 		CanonicalAddress: addr,
 		Kind:             "worker",
-		Status:           node.StatusRunning,
+		Status:           StatusRunning,
 		CurrentEpoch:     2,
 		RepoURL:          "https://github.com/example/sofa.git",
 		TaskID:           "task-1",
@@ -52,7 +51,7 @@ func TestIssue106NibWorkerAdoptionDefersSuccessUntilPromotion(t *testing.T) {
 	assert.Equal(t, wantCandidate, rec.CandidateBranch)
 	assert.Equal(t, gitx.WorkBranchName(runBranchNamespaces, "run-106-adopt", rec.CanonicalAddress), rec.WorkBranch)
 	assert.True(t, rec.WorkPromotionPending)
-	assert.Equal(t, node.StatusRunning, rec.Status,
+	assert.Equal(t, StatusRunning, rec.Status,
 		"a nib worker must not become SUCCEEDED before the shared sofa/work ref is confirmed")
 	assert.Empty(t, rec.CommitSHA, "the candidate commit must be resolved before promotion")
 	assert.False(t, workPromotionPublished(st, rec))
@@ -65,7 +64,7 @@ func TestIssue106NibWorkerAdoptionAttemptZeroKeepsLegacySuccess(t *testing.T) {
 		RunID: "run-106-legacy", NodeAddr: rec.CanonicalAddress, TaskID: rec.TaskID,
 		Generation: 2, Attempt: 0, Status: model.TaskStatusSucceeded, FinishedAt: time.Now().UTC(),
 	})
-	assert.Equal(t, node.StatusSucceeded, rec.Status)
+	assert.Equal(t, StatusSucceeded, rec.Status)
 	assert.False(t, rec.WorkPromotionPending)
 	assert.Empty(t, rec.CandidateBranch)
 	assert.True(t, workPromotionPublished(st, rec))
@@ -106,7 +105,7 @@ func newIssue106MergeRecord(runID, addr string) (*persistedRunState, *nodeStateR
 		Address:          addr,
 		CanonicalAddress: addr,
 		Kind:             "merge",
-		Status:           node.StatusRunning,
+		Status:           StatusRunning,
 		CurrentEpoch:     2,
 		RepoURL:          "https://github.com/example/sofa.git",
 		WorkBranch:       shared,
@@ -163,7 +162,7 @@ func TestIssue106MergeScopedTargetNormalizesAndGatesSharedPromotion(t *testing.T
 
 	require.True(t, finalizeMergedTracksLocked(st))
 	assert.True(t, rec.WorkPromotionPending)
-	assert.Equal(t, node.StatusRunning, rec.Status,
+	assert.Equal(t, StatusRunning, rec.Status,
 		"a scoped merge result must not become SUCCEEDED before shared promotion confirmation")
 	assert.False(t, workPromotionPublished(st, rec))
 
@@ -191,6 +190,6 @@ func TestIssue106MergeSharedTargetKeepsLegacyImmediateSuccess(t *testing.T) {
 	assert.False(t, rec.WorkPromotionPending)
 
 	require.True(t, finalizeMergedTracksLocked(st))
-	assert.Equal(t, node.StatusSucceeded, rec.Status)
+	assert.Equal(t, StatusSucceeded, rec.Status)
 	assert.True(t, strings.TrimSpace(rec.CommitSHA) != "")
 }

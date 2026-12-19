@@ -11,7 +11,7 @@ import (
 
 	daprclient "github.com/dapr/go-sdk/client"
 
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
@@ -169,7 +169,7 @@ func ReadMergeCheckpoint(ctx context.Context, store blob.Store, key string) (*Me
 type ClientStub struct {
 	ActorID               string
 	EnqueueCandidate      func(context.Context, *EnqueueCandidateReq) (*EnqueueCandidateResp, error)
-	ReportCandidateResult func(context.Context, *daemon.MergeOutcomeReport) (*ReportCandidateResultResp, error)
+	ReportCandidateResult func(context.Context, *runner.MergeOutcomeReport) (*ReportCandidateResultResp, error)
 	CancelByRun           func(context.Context, *CancelByRunReq) (*CancelByRunResp, error)
 	GetState              func(context.Context, *GetMergeStateReq) (*GetMergeStateResp, error)
 	Recover               func(context.Context, *RecoverReq) (*RecoverResp, error)

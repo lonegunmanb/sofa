@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -128,7 +127,7 @@ type pauseSingleRunState struct {
 	PauseGraceDeadline time.Time     `json:"pause_grace_deadline"`
 	PausedAt           time.Time     `json:"paused_at"`
 	Nodes              map[string]struct {
-		Status          node.NodeStatus   `json:"status"`
+		Status          run.NodeStatus    `json:"status"`
 		EnqueuedSources map[string]string `json:"enqueued_sources"`
 		MergeCandidates map[string]any    `json:"merge_candidates"`
 	} `json:"nodes"`
@@ -150,27 +149,27 @@ func pauseSingleNodeDoc(t *testing.T, doc map[string]any, canon string) map[stri
 	return rec
 }
 
-func setPauseSingleNodeStatus(t *testing.T, h *runHarness, canon string, status node.NodeStatus) {
+func setPauseSingleNodeStatus(t *testing.T, h *runHarness, canon string, status run.NodeStatus) {
 	t.Helper()
 	patchPauseSingleState(t, h, func(doc map[string]any) {
 		pauseSingleNodeDoc(t, doc, canon)["status"] = string(status)
 	})
 }
 
-func setPauseSingleFakeNodeStatus(h *runHarness, canon string, status node.NodeStatus) {
+func setPauseSingleFakeNodeStatus(h *runHarness, canon string, status run.NodeStatus) {
 	h.nodeCtrl.mu.Lock()
 	h.nodeCtrl.getOrInit(h.runID, canon).status = status
 	h.nodeCtrl.mu.Unlock()
 }
 
-func pauseSinglePauseCalls(h *runHarness, canon string) []node.PauseNodeReq {
+func pauseSinglePauseCalls(h *runHarness, canon string) []run.PauseNodeReq {
 	return h.nodeCtrl.snapshot(h.runID, canon).pauseCalls
 }
 
 func TestPauseRun_NoInFlightGoesStraightToPaused(t *testing.T) {
 	t.Parallel()
 	h := startPauseSingleRun(t, "run-pause-single-pending", pauseSingleWorkerHCL)
-	setPauseSingleNodeStatus(t, h, "worker.w1", node.StatusPending)
+	setPauseSingleNodeStatus(t, h, "worker.w1", run.StatusPending)
 
 	resp, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{})
 	require.NoError(t, err)
@@ -189,7 +188,7 @@ func TestPauseRun_NoInFlightGoesStraightToPaused(t *testing.T) {
 func TestPauseRun_RunningWorkerGetsCooperativeRequestAndRunGoesPausing(t *testing.T) {
 	t.Parallel()
 	h := startPauseSingleRun(t, "run-pause-single-running", pauseSingleWorkerHCL)
-	require.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
+	require.Equal(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
 
 	resp, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Reason: "operator"})
 	require.NoError(t, err)
@@ -206,20 +205,20 @@ func TestPauseRun_RunningWorkerGetsCooperativeRequestAndRunGoesPausing(t *testin
 func TestPauseRun_QueuedSlotWorkerPausedImmediately(t *testing.T) {
 	t.Parallel()
 	h := startPauseSingleRun(t, "run-pause-single-queued", pauseSingleWorkerHCL)
-	setPauseSingleNodeStatus(t, h, "worker.w1", node.StatusQueuedSlot)
-	setPauseSingleFakeNodeStatus(h, "worker.w1", node.StatusQueuedSlot)
+	setPauseSingleNodeStatus(t, h, "worker.w1", run.StatusQueuedSlot)
+	setPauseSingleFakeNodeStatus(h, "worker.w1", run.StatusQueuedSlot)
 
 	resp, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{})
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusPaused, resp.Status,
 		"a queued (not yet started) worker is paused synchronously")
-	assert.Equal(t, node.StatusPaused, pauseSingleState(t, h).Nodes["worker.w1"].Status)
+	assert.Equal(t, run.StatusPaused, pauseSingleState(t, h).Nodes["worker.w1"].Status)
 }
 
 func TestPauseRun_ImmediateForcesEverything(t *testing.T) {
 	t.Parallel()
 	h := startPauseSingleRun(t, "run-pause-single-force", pauseSingleWorkerAndMergeHCL)
-	setPauseSingleNodeStatus(t, h, "merge.local_int", node.StatusRunning)
+	setPauseSingleNodeStatus(t, h, "merge.local_int", run.StatusRunning)
 	patchPauseSingleState(t, h, func(doc map[string]any) {
 		rec := pauseSingleNodeDoc(t, doc, "merge.local_int")
 		rec["repo_url"] = "https://github.com/example/sofa.git"
@@ -269,7 +268,7 @@ func TestPauseRun_NonForceDoesNotCancelMergeTickets(t *testing.T) {
 	h := startPauseSingleRun(t, "run-pause-single-merge-keep", pauseSingleWorkerAndMergeHCL)
 	patchPauseSingleState(t, h, func(doc map[string]any) {
 		rec := pauseSingleNodeDoc(t, doc, "merge.local_int")
-		rec["status"] = string(node.StatusRunning)
+		rec["status"] = string(run.StatusRunning)
 		rec["repo_url"] = "https://github.com/example/sofa.git"
 		rec["target_branch"] = "sofa/run-pause-single-merge-keep/merge.local_int"
 		rec["enqueued_sources"] = map[string]any{"worker.w1": "ENQUEUED"}
@@ -384,9 +383,9 @@ func TestPauseRun_SkipsHostsWithIncompleteAfterChain(t *testing.T) {
 	// still outstanding must never receive a pause request.
 	patchPauseSingleState(t, h, func(doc map[string]any) {
 		rec := pauseSingleNodeDoc(t, doc, "worker.w1")
-		rec["status"] = string(node.StatusRunning)
+		rec["status"] = string(run.StatusRunning)
 		rec["after_steps"] = []any{
-			map[string]any{"index": 0, "address": "action.tool.publish", "kind": "action", "status": string(node.StatusPending)},
+			map[string]any{"index": 0, "address": "action.tool.publish", "kind": "action", "status": string(run.StatusPending)},
 		}
 	})
 
@@ -399,8 +398,8 @@ func TestPauseRun_SkipsHostsWithIncompleteAfterChain(t *testing.T) {
 func TestPauseRun_NonForceSettlesWhenOnlyQueuedNodesRemain(t *testing.T) {
 	t.Parallel()
 	h := startPauseSingleRun(t, "run-pause-single-settle", pauseSingleWorkerHCL)
-	setPauseSingleNodeStatus(t, h, "worker.w1", node.StatusQueuedSlot)
-	setPauseSingleFakeNodeStatus(h, "worker.w1", node.StatusQueuedSlot)
+	setPauseSingleNodeStatus(t, h, "worker.w1", run.StatusQueuedSlot)
+	setPauseSingleFakeNodeStatus(h, "worker.w1", run.StatusQueuedSlot)
 
 	resp, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{})
 	require.NoError(t, err)
@@ -431,11 +430,11 @@ func TestPauseRun_NodeHandInSettlesRunPaused(t *testing.T) {
 	require.NoError(t, err)
 	rec := h.nodeCtrl.snapshot(h.runID, "worker.w1")
 
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:      h.runID,
 		NodeAddr:   "worker.w1",
 		Epoch:      rec.epoch,
-		Status:     node.StatusPaused,
+		Status:     run.StatusPaused,
 		OccurredAt: time.Now().UTC(),
 	})
 	require.NoError(t, err)
@@ -451,26 +450,26 @@ func TestPauseRun_NodeHandInSettlesRunPaused(t *testing.T) {
 func TestPauseRun_WaitsForEveryInFlightWorkerToHandIn(t *testing.T) {
 	t.Parallel()
 	h := startPauseSingleRun(t, "run-pause-single-two-workers", pauseSingleTwoWorkerHCL)
-	require.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
-	require.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w2").status)
+	require.Equal(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
+	require.Equal(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w2").status)
 
 	_, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{})
 	require.NoError(t, err)
 	require.Equal(t, run.RunStatusPausing, pauseSingleState(t, h).Status)
 
 	w1 := h.nodeCtrl.snapshot(h.runID, "worker.w1")
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID: h.runID, NodeAddr: "worker.w1", Epoch: w1.epoch,
-		Status: node.StatusPaused, OccurredAt: time.Now().UTC(),
+		Status: run.StatusPaused, OccurredAt: time.Now().UTC(),
 	})
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusPausing, pauseSingleState(t, h).Status,
 		"worker.w2 is still in flight, so the Run must stay PAUSING")
 
 	w2 := h.nodeCtrl.snapshot(h.runID, "worker.w2")
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID: h.runID, NodeAddr: "worker.w2", Epoch: w2.epoch,
-		Status: node.StatusPaused, OccurredAt: time.Now().UTC(),
+		Status: run.StatusPaused, OccurredAt: time.Now().UTC(),
 	})
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusPaused, pauseSingleState(t, h).Status,

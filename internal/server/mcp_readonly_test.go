@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
@@ -88,26 +87,26 @@ func seedReadOnlyProjectionRun(t *testing.T, store *countingBlobStore, backend *
 		Address:          "source.project",
 		CanonicalAddress: "source.project",
 		Kind:             "source",
-		Status:           node.StatusSucceeded,
+		Status:           run.StatusSucceeded,
 	})
-	backend.nodes[divergeSourceRunID+"\x00worker.impl"].WorkerConfig = &node.WorkerConfigSummary{
+	backend.nodes[divergeSourceRunID+"\x00worker.impl"].WorkerConfig = &run.WorkerConfigSummary{
 		Source:     "dispatch",
 		Model:      "gpt-5",
-		Harness:    &node.ResolvedHarnessSummary{Name: "copilot"},
+		Harness:    &run.ResolvedHarnessSummary{Name: "copilot"},
 		Permission: "workspace-write",
 		ToolIDs:    []string{"repo.edit"},
 	}
-	backend.nodes[divergeSourceRunID+"\x00worker.impl"].DecisionCards = []node.DecisionCard{{
+	backend.nodes[divergeSourceRunID+"\x00worker.impl"].DecisionCards = []run.DecisionCard{{
 		CardID:     "card-impl",
 		RunID:      divergeSourceRunID,
 		NodeAddr:   "worker.impl",
-		Kind:       node.DecisionKindPauseForHuman,
-		Status:     node.DecisionStatusPending,
+		Kind:       run.DecisionKindPauseForHuman,
+		Status:     run.DecisionStatusPending,
 		Question:   "retry the failing step?",
 		Context:    "the worker failed on the last checkpoint",
 		Options:    []string{"retry", "abort"},
 		WidgetHTML: "<div>agent html</div>",
-		Snapshot: &node.DecisionContextSnapshot{
+		Snapshot: &run.DecisionContextSnapshot{
 			NodeKind:          "worker",
 			WorkBranch:        "sofa/run-1/worker-impl",
 			CommitSHA:         divergeImplSHA,

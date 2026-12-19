@@ -17,9 +17,8 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/server"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/stretchr/testify/assert"
@@ -192,7 +191,7 @@ func seedDivergeSourceRun(t *testing.T, store *countingBlobStore, backend *memBa
 
 	artifactKey := fmt.Sprintf("runs/%s/artifacts/art-plan.zip", divergeSourceRunID)
 	artifactSHA := putBlob(t, store, artifactKey, []byte("plan artifact body"))
-	logKey := daemon.NodeLogBlobKey(divergeSourceRunID, "worker.plan", 1)
+	logKey := runner.NodeLogBlobKey(divergeSourceRunID, "worker.plan", 1)
 	putBlob(t, store, logKey, []byte(`{"kind":"log","data":"plan ok"}`+"\n"))
 
 	backend.mu.Lock()
@@ -203,7 +202,7 @@ func seedDivergeSourceRun(t *testing.T, store *countingBlobStore, backend *memBa
 			Address:          "worker.plan",
 			CanonicalAddress: "worker.plan",
 			Kind:             "worker",
-			Status:           node.StatusSucceeded,
+			Status:           run.StatusSucceeded,
 			CurrentEpoch:     1,
 			WorkBranch:       git.WorkBranchName(divergeSourceRunID, "worker.plan"),
 			CommitSHA:        divergeImplSHA,
@@ -223,7 +222,7 @@ func seedDivergeSourceRun(t *testing.T, store *countingBlobStore, backend *memBa
 			Address:          "worker.impl",
 			CanonicalAddress: "worker.impl",
 			Kind:             "worker",
-			Status:           node.StatusFailed,
+			Status:           run.StatusFailed,
 			CurrentEpoch:     1,
 			WorkBranch:       git.WorkBranchName(divergeSourceRunID, "worker.impl"),
 			CommitSHA:        divergeImplSHA,
@@ -231,16 +230,16 @@ func seedDivergeSourceRun(t *testing.T, store *countingBlobStore, backend *memBa
 			RepoURL:          divergeRepoURL,
 		},
 	}
-	backend.nodes[divergeSourceRunID+"\x00worker.plan"] = &node.GetNodeStateResp{
+	backend.nodes[divergeSourceRunID+"\x00worker.plan"] = &run.GetNodeStateResp{
 		RunID:        divergeSourceRunID,
 		NodeAddr:     "worker.plan",
-		Status:       node.StatusSucceeded,
+		Status:       run.StatusSucceeded,
 		CurrentEpoch: 1,
 	}
-	backend.nodes[divergeSourceRunID+"\x00worker.impl"] = &node.GetNodeStateResp{
+	backend.nodes[divergeSourceRunID+"\x00worker.impl"] = &run.GetNodeStateResp{
 		RunID:        divergeSourceRunID,
 		NodeAddr:     "worker.impl",
-		Status:       node.StatusFailed,
+		Status:       run.StatusFailed,
 		CurrentEpoch: 1,
 	}
 	// A source-Run scoped secret must never be inherited by the diverged Run.
@@ -383,7 +382,7 @@ func TestDivergeEndpoint_ClonesUpstreamAppliesHCLOverrideAndSurvivesSourceDelete
 	rc, _, err := store.Store.Get(context.Background(), newArtifactKey, "")
 	require.NoError(t, err, "the reused upstream artifact blob must exist under the new run id")
 	_ = rc.Close()
-	newLogKey := daemon.NodeLogBlobKey(created.RunID, "worker.plan", 1)
+	newLogKey := runner.NodeLogBlobKey(created.RunID, "worker.plan", 1)
 	rc, _, err = store.Store.Get(context.Background(), newLogKey, "")
 	require.NoError(t, err, "the reused upstream log stream must exist under the new run id")
 	_ = rc.Close()
@@ -413,13 +412,13 @@ func TestDivergeEndpoint_GuardsUnfinishedUpstreamInvalidHCLAndHostSandbox(t *tes
 
 	// 1. An unfinished upstream must reject the diverge with 409 naming the node.
 	backend.mu.Lock()
-	backend.runs[divergeSourceRunID].Nodes[0].Status = node.StatusRunning
+	backend.runs[divergeSourceRunID].Nodes[0].Status = run.StatusRunning
 	backend.mu.Unlock()
 	resp409, body409 := doJSON(t, http.MethodPost, ts.URL+"/api/v1/runs/"+divergeSourceRunID+"/nodes/worker.impl/diverge", `{"base_mode":"current"}`)
 	require.Equal(t, http.StatusConflict, resp409.StatusCode, string(body409))
 	assert.Contains(t, string(body409), "worker.plan")
 	backend.mu.Lock()
-	backend.runs[divergeSourceRunID].Nodes[0].Status = node.StatusSucceeded
+	backend.runs[divergeSourceRunID].Nodes[0].Status = run.StatusSucceeded
 	backend.mu.Unlock()
 
 	// 2. A read-only contract attribute must be rejected with positional diagnostics.
@@ -520,7 +519,7 @@ func TestDivergeEndpoint_NilAnchorerPreservesExistenceAndUpstreamGuards(t *testi
 	backend.mu.Lock()
 	for i := range backend.runs[divergeSourceRunID].Nodes {
 		if backend.runs[divergeSourceRunID].Nodes[i].Address == "worker.plan" {
-			backend.runs[divergeSourceRunID].Nodes[i].Status = node.StatusRunning
+			backend.runs[divergeSourceRunID].Nodes[i].Status = run.StatusRunning
 		}
 	}
 	backend.mu.Unlock()
@@ -532,7 +531,7 @@ func TestDivergeEndpoint_NilAnchorerPreservesExistenceAndUpstreamGuards(t *testi
 	backend.mu.Lock()
 	for i := range backend.runs[divergeSourceRunID].Nodes {
 		if backend.runs[divergeSourceRunID].Nodes[i].Address == "worker.plan" {
-			backend.runs[divergeSourceRunID].Nodes[i].Status = node.StatusSucceeded
+			backend.runs[divergeSourceRunID].Nodes[i].Status = run.StatusSucceeded
 		}
 	}
 	backend.mu.Unlock()

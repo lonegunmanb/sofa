@@ -8,9 +8,10 @@ package mergeapi
 import (
 	"time"
 
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
+	"github.com/lonegunmanb/sofa/internal/git"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	nibspec "github.com/lonegunmanb/sofa/internal/spec"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 )
 
 // TicketStatus represents the lifecycle state of a queued merge candidate ticket.
@@ -50,7 +51,7 @@ type CandidateTicket struct {
 	RequiredEnvKeys []string                   `json:"required_env_keys,omitempty"`
 	TokenRef        *string                    `json:"token_ref,omitempty"`
 	SSHKeyRef       *string                    `json:"ssh_key_ref,omitempty"`
-	Auth            nibexecutor.AuthConfig     `json:"auth,omitempty"`
+	Auth            git.AuthConfig             `json:"auth,omitempty"`
 	RequiredArch    string                     `json:"required_arch,omitempty"`
 	Sandbox         sandboxspec.SandboxConfig  `json:"sandbox"`
 	Gatekeepers     []nibspec.GatekeeperConfig `json:"gatekeepers,omitempty"`
@@ -79,17 +80,17 @@ type CandidateTicket struct {
 
 // MergeCandidateNotification informs a run actor of a merge candidate's outcome.
 type MergeCandidateNotification struct {
-	RequestID       string                           `json:"request_id"`
-	RunID           string                           `json:"run_id"`
-	MergeNodeAddr   string                           `json:"merge_node_addr"`
-	MergeEpoch      uint64                           `json:"merge_epoch"`
-	SourceNodeAddr  string                           `json:"source_node_addr"`
-	SourceEpoch     uint64                           `json:"source_epoch"`
-	CandidateBranch string                           `json:"candidate_branch"`
-	TargetBranch    string                           `json:"target_branch"`
-	Result          nibexecutor.MergeCandidateResult `json:"result"`
-	ErrorMessage    string                           `json:"error_message,omitempty"`
-	OccurredAt      time.Time                        `json:"occurred_at"`
+	RequestID       string                      `json:"request_id"`
+	RunID           string                      `json:"run_id"`
+	MergeNodeAddr   string                      `json:"merge_node_addr"`
+	MergeEpoch      uint64                      `json:"merge_epoch"`
+	SourceNodeAddr  string                      `json:"source_node_addr"`
+	SourceEpoch     uint64                      `json:"source_epoch"`
+	CandidateBranch string                      `json:"candidate_branch"`
+	TargetBranch    string                      `json:"target_branch"`
+	Result          runner.MergeCandidateResult `json:"result"`
+	ErrorMessage    string                      `json:"error_message,omitempty"`
+	OccurredAt      time.Time                   `json:"occurred_at"`
 }
 
 // EnqueueCandidateReq submits a candidate branch for serial integration onto the target branch.
@@ -115,7 +116,7 @@ type EnqueueCandidateReq struct {
 	RequiredEnvKeys []string                   `json:"required_env_keys,omitempty"`
 	TokenRef        *string                    `json:"token_ref,omitempty"`
 	SSHKeyRef       *string                    `json:"ssh_key_ref,omitempty"`
-	Auth            nibexecutor.AuthConfig     `json:"auth,omitempty"`
+	Auth            git.AuthConfig             `json:"auth,omitempty"`
 	RequiredArch    string                     `json:"required_arch,omitempty"`
 	Sandbox         sandboxspec.SandboxConfig  `json:"sandbox"`
 	Gatekeepers     []nibspec.GatekeeperConfig `json:"gatekeepers,omitempty"`

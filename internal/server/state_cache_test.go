@@ -13,9 +13,8 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/server"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -86,7 +85,7 @@ func (f *fakeRunBackend) GetRunState(ctx context.Context, runID string) (*run.Ge
 	return &run.GetRunStateResp{RunID: runID, Status: run.RunStatusRunning}, nil
 }
 
-func (f *fakeRunBackend) GetNodeState(context.Context, string, string) (*node.GetNodeStateResp, error) {
+func (f *fakeRunBackend) GetNodeState(context.Context, string, string) (*run.GetNodeStateResp, error) {
 	return nil, errors.New("fake: node state unavailable")
 }
 
@@ -118,14 +117,14 @@ func (f *fakeRunBackend) RerunNode(context.Context, string, *run.RerunNodeReq) (
 	return &run.RerunNodeResp{}, nil
 }
 
-func (f *fakeRunBackend) EnqueueInterjection(context.Context, string, string, *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error) {
+func (f *fakeRunBackend) EnqueueInterjection(context.Context, string, string, *run.EnqueueInterjectionReq) (*run.EnqueueInterjectionResp, error) {
 	f.recordWrite("EnqueueInterjection")
-	return &node.EnqueueInterjectionResp{}, nil
+	return &run.EnqueueInterjectionResp{}, nil
 }
 
-func (f *fakeRunBackend) SubmitDecision(context.Context, string, string, *node.SubmitDecisionReq) (*node.SubmitDecisionResp, error) {
+func (f *fakeRunBackend) SubmitDecision(context.Context, string, string, *run.SubmitDecisionReq) (*run.SubmitDecisionResp, error) {
 	f.recordWrite("SubmitDecision")
-	return &node.SubmitDecisionResp{}, nil
+	return &run.SubmitDecisionResp{}, nil
 }
 
 func (f *fakeRunBackend) SubmitTrapDecision(context.Context, string, *run.SubmitTrapDecisionReq) (*run.SubmitTrapDecisionResp, error) {
@@ -316,11 +315,11 @@ func TestCachingBackend_WriteMethodsInvalidateRun(t *testing.T) {
 			return err
 		}},
 		{"EnqueueInterjection", func(ctx context.Context, c *server.CachingBackend) error {
-			_, err := c.EnqueueInterjection(ctx, "run-1", "source.project", &node.EnqueueInterjectionReq{})
+			_, err := c.EnqueueInterjection(ctx, "run-1", "source.project", &run.EnqueueInterjectionReq{})
 			return err
 		}},
 		{"SubmitDecision", func(ctx context.Context, c *server.CachingBackend) error {
-			_, err := c.SubmitDecision(ctx, "run-1", "source.project", &node.SubmitDecisionReq{})
+			_, err := c.SubmitDecision(ctx, "run-1", "source.project", &run.SubmitDecisionReq{})
 			return err
 		}},
 		{"DeleteRunScope", func(ctx context.Context, c *server.CachingBackend) error {
@@ -470,7 +469,7 @@ func TestServer_RunEventPubSubInvalidatesCacheButDaemonEventsDoNot(t *testing.T)
 	require.NoError(t, err)
 	assert.Equal(t, 2, backend.countCall("run-1"), "a run event must invalidate the projection")
 
-	require.NoError(t, srv.HandlePubSubEvent(ctx, daemon.EventsTopic, payload))
+	require.NoError(t, srv.HandlePubSubEvent(ctx, runner.EventsTopic, payload))
 
 	_, err = cache.GetRunState(ctx, "run-1")
 	require.NoError(t, err)
@@ -485,13 +484,13 @@ func TestServer_GetNodeAndArtifactRetryOnStaleCacheMiss(t *testing.T) {
 			st := &run.GetRunStateResp{
 				RunID:  runID,
 				Status: run.RunStatusRunning,
-				Nodes:  []run.NodeRunSummary{{Address: "source.project", Status: node.StatusSucceeded}},
+				Nodes:  []run.NodeRunSummary{{Address: "source.project", Status: run.StatusSucceeded}},
 			}
 			if n > 1 {
 				st.Nodes = append(st.Nodes, run.NodeRunSummary{
 					Address:          "slices[0].build",
 					CanonicalAddress: "slices[0].build",
-					Status:           node.StatusSucceeded,
+					Status:           run.StatusSucceeded,
 				})
 			}
 			return st, nil
@@ -524,7 +523,7 @@ func TestServer_GetNodeAndArtifactRetryOnStaleCacheMiss(t *testing.T) {
 			st := &run.GetRunStateResp{
 				RunID:  runID,
 				Status: run.RunStatusRunning,
-				Nodes:  []run.NodeRunSummary{{Address: "source.project", Status: node.StatusSucceeded}},
+				Nodes:  []run.NodeRunSummary{{Address: "source.project", Status: run.StatusSucceeded}},
 			}
 			if n > 1 {
 				st.Nodes[0].Artifacts = []artifact.PublishedArtifact{{ID: "art-1"}}

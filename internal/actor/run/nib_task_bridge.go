@@ -10,7 +10,6 @@ import (
 	"time"
 
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
@@ -227,7 +226,7 @@ func nibNodeHasOutstandingDispatch(rec *nodeStateRecord) bool {
 	if rec == nil {
 		return false
 	}
-	return rec.Status == node.StatusQueuedSlot || rec.Status == node.StatusRunning ||
+	return rec.Status == StatusQueuedSlot || rec.Status == StatusRunning ||
 		rec.SubmitUnconfirmed || rec.ResumeInFlight
 }
 
@@ -280,14 +279,14 @@ func (b *NibTaskBridge) BuildTaskSpec(req NibTaskRequest) (model.TaskSpec, error
 // BuildWorkerTaskSpec maps a legacy node dispatch request onto a nib TaskSpec.
 // The payload is the opaque sofa.worker.v1 attempt payload with its fence bound
 // to the deterministic TaskID and generation.
-func (b *NibTaskBridge) BuildWorkerTaskSpec(generation, epoch uint64, req *node.StartOrResumeReq) (model.TaskSpec, error) {
+func (b *NibTaskBridge) BuildWorkerTaskSpec(generation, epoch uint64, req *StartOrResumeReq) (model.TaskSpec, error) {
 	return b.buildWorkerTaskSpec(generation, epoch, req, "")
 }
 
 // buildWorkerTaskSpec builds a worker TaskSpec optionally bound to one Diverge candidate identity.
 func (b *NibTaskBridge) buildWorkerTaskSpec(
 	generation, epoch uint64,
-	req *node.StartOrResumeReq,
+	req *StartOrResumeReq,
 	candidateID string,
 ) (model.TaskSpec, error) {
 	nibReq, err := b.buildWorkerNibRequest(generation, epoch, req, candidateID)
@@ -301,7 +300,7 @@ func (b *NibTaskBridge) buildWorkerTaskSpec(
 // both single-node dispatch and Diverge candidate submission.
 func (b *NibTaskBridge) buildWorkerNibRequest(
 	generation, epoch uint64,
-	req *node.StartOrResumeReq,
+	req *StartOrResumeReq,
 	candidateID string,
 ) (NibTaskRequest, error) {
 	if req == nil {
@@ -365,7 +364,7 @@ func nibPlanArchiveInputs(planBlobKey, planSHA256 string) []model.ArtifactRef {
 }
 
 // nibCredentialRefs prefers the top-level git credential refs and falls back to the Auth block.
-func nibCredentialRefs(req *node.StartOrResumeReq) (*string, *string) {
+func nibCredentialRefs(req *StartOrResumeReq) (*string, *string) {
 	tokenRef := req.TokenRef
 	if tokenRef == nil {
 		tokenRef = req.Auth.TokenRef
@@ -379,7 +378,7 @@ func nibCredentialRefs(req *node.StartOrResumeReq) (*string, *string) {
 
 // workerSensitiveValues gathers every value that must never appear plaintext in a serialized
 // TaskSpec.Payload: known sensitive input-variable values plus prompts explicitly marked sensitive.
-func workerSensitiveValues(req *node.StartOrResumeReq) []string {
+func workerSensitiveValues(req *StartOrResumeReq) []string {
 	values := append([]string(nil), req.SensitiveVarValues...)
 	if req.PromptSensitive && strings.TrimSpace(req.Prompt) != "" {
 		values = append(values, req.Prompt)
@@ -560,7 +559,7 @@ func resolveNibHarnessConfig(catalog map[string]harnessspec.HarnessConfig, ref c
 	return harnessspec.HarnessConfig{}, false
 }
 
-func nibNodeExecutionRequest(req *node.StartOrResumeReq, epoch uint64) (runner.NodeExecutionRequest, error) {
+func nibNodeExecutionRequest(req *StartOrResumeReq, epoch uint64) (runner.NodeExecutionRequest, error) {
 	workerCfg, err := decodeNibWorkerConfig(req.Worker)
 	if err != nil {
 		return runner.NodeExecutionRequest{}, err
@@ -785,7 +784,7 @@ func derefString(v *string) string {
 }
 
 // DispatchWorker builds and submits the task for one node dispatch.
-func (b *NibTaskBridge) DispatchWorker(ctx context.Context, generation, epoch uint64, req *node.StartOrResumeReq) (*task.SubmitTaskResp, string, error) {
+func (b *NibTaskBridge) DispatchWorker(ctx context.Context, generation, epoch uint64, req *StartOrResumeReq) (*task.SubmitTaskResp, string, error) {
 	spec, err := b.BuildWorkerTaskSpec(generation, epoch, req)
 	if err != nil {
 		return nil, "", err
@@ -802,7 +801,7 @@ func (b *NibTaskBridge) DispatchWorker(ctx context.Context, generation, epoch ui
 func (b *NibTaskBridge) DispatchDivergeWorker(
 	ctx context.Context,
 	generation, epoch uint64,
-	req *node.StartOrResumeReq,
+	req *StartOrResumeReq,
 	candidateID string,
 ) (*task.SubmitTaskResp, string, error) {
 	spec, err := b.buildWorkerTaskSpec(generation, epoch, req, candidateID)
@@ -938,33 +937,33 @@ func validateNibDecisionFence(req NibResumeRequest) error {
 }
 
 // nibTaskStatusToNodeStatus maps nib's closed task enumeration onto RunActor's node status.
-func nibTaskStatusToNodeStatus(status model.TaskStatus) node.NodeStatus {
+func nibTaskStatusToNodeStatus(status model.TaskStatus) NodeStatus {
 	switch status {
 	case model.TaskStatusQueued, model.TaskStatusClaiming, model.TaskStatusLaunching:
-		return node.StatusQueuedSlot
+		return StatusQueuedSlot
 	case model.TaskStatusRunning:
-		return node.StatusRunning
+		return StatusRunning
 	case model.TaskStatusWaitingHuman, model.TaskStatusDecisionAnswered:
-		return node.StatusWaitingHuman
+		return StatusWaitingHuman
 	case model.TaskStatusPausing:
-		return node.StatusRunning
+		return StatusRunning
 	case model.TaskStatusPaused:
-		return node.StatusPaused
+		return StatusPaused
 	case model.TaskStatusSucceeded:
-		return node.StatusSucceeded
+		return StatusSucceeded
 	case model.TaskStatusFailed, model.TaskStatusCanceled:
-		return node.StatusFailed
+		return StatusFailed
 	default:
-		return node.StatusPending
+		return StatusPending
 	}
 }
 
 // nibSubmitRespToStartResp adapts a nib SubmitTaskResp to the RunActor fold shape.
-func nibSubmitRespToStartResp(resp *task.SubmitTaskResp, epoch uint64) *node.StartOrResumeResp {
+func nibSubmitRespToStartResp(resp *task.SubmitTaskResp, epoch uint64) *StartOrResumeResp {
 	if resp == nil {
 		return nil
 	}
-	return &node.StartOrResumeResp{
+	return &StartOrResumeResp{
 		Accepted:     resp.Accepted,
 		Epoch:        epoch,
 		Status:       nibTaskStatusToNodeStatus(resp.Status),
@@ -973,11 +972,11 @@ func nibSubmitRespToStartResp(resp *task.SubmitTaskResp, epoch uint64) *node.Sta
 }
 
 // nibResumeRespToStartResp adapts a nib ResumeTaskResp to the RunActor dispatch fold shape.
-func nibResumeRespToStartResp(resp *task.ResumeTaskResp, epoch uint64) *node.StartOrResumeResp {
+func nibResumeRespToStartResp(resp *task.ResumeTaskResp, epoch uint64) *StartOrResumeResp {
 	if resp == nil {
 		return nil
 	}
-	return &node.StartOrResumeResp{
+	return &StartOrResumeResp{
 		Accepted:     resp.Accepted,
 		Epoch:        epoch,
 		Status:       nibTaskStatusToNodeStatus(resp.Status),

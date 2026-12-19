@@ -13,8 +13,7 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/dapr/go-sdk/service/common"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
@@ -31,9 +30,9 @@ type miniRuntime struct {
 	NodeAddr string
 	Store    *blob.LocalStore
 	Registry *genregistry.ProcessRegistryActor
-	Node     *node.NodeActor
+	Node     *nodeActor
 	Run      *run.RunActor
-	Daemon   *daemon.WorkerDaemon
+	Daemon   *workerDaemon
 	Backend  *miniBackend
 	Executor *miniExecutor
 
@@ -116,15 +115,15 @@ func newMiniNodeActor(
 	store *blob.LocalStore,
 	runID string,
 	nodeAddr string,
-) (*node.NodeActor, error) {
-	nodeActor := node.NewNodeActor(node.Options{
+) (*nodeActor, error) {
+	nodeActor := newNodeActor(nodeActorOptions{
 		SlotManager:      reg,
 		WorkerDispatcher: dispatcher,
 		RunNotifier:      notifier,
 		BlobStore:        store,
 		Clock:            func() time.Time { return time.Now().UTC() },
 	})
-	nodeID, err := node.EncodeNodeActorID(runID, nodeAddr)
+	nodeID, err := run.EncodeNodeActorID(runID, nodeAddr)
 	if err != nil {
 		return nil, fmt.Errorf("encode node actor id: %w", err)
 	}
@@ -133,7 +132,7 @@ func newMiniNodeActor(
 	return nodeActor, nil
 }
 
-func newMiniRunActor(runID string, store *blob.LocalStore, nodeActor *node.NodeActor) *run.RunActor {
+func newMiniRunActor(runID string, store *blob.LocalStore, nodeActor *nodeActor) *run.RunActor {
 	controller := &miniNodeController{actor: nodeActor}
 	runActor := run.NewRunActor(run.RunOptions{
 		BlobStore:      store,
@@ -151,11 +150,11 @@ func newMiniRunActor(runID string, store *blob.LocalStore, nodeActor *node.NodeA
 func newMiniWorkerDaemon(
 	store *blob.LocalStore,
 	executor *miniExecutor,
-	nodeActor *node.NodeActor,
+	nodeActor *nodeActor,
 	processID string,
 	appID string,
-) (*daemon.WorkerDaemon, error) {
-	workerDaemon, err := daemon.New(daemon.Options{
+) (*workerDaemon, error) {
+	workerDaemon, err := newWorkerDaemon(workerDaemonOptions{
 		ProcessID:    processID,
 		AppID:        appID,
 		DevMode:      true,
@@ -193,8 +192,8 @@ type miniDispatcher struct {
 	service *miniDaprService
 }
 
-func (d *miniDispatcher) StartNode(ctx context.Context, appID string, req daemon.StartNodeRequest) (daemon.StartNodeResponse, error) {
-	var resp daemon.StartNodeResponse
+func (d *miniDispatcher) StartNode(ctx context.Context, appID string, req runner.ExecuteNodeRequest) (runner.StartNodeResponse, error) {
+	var resp runner.StartNodeResponse
 	if d == nil || d.service == nil {
 		return resp, errors.New("minimal domain: worker dispatcher is not wired")
 	}
@@ -202,14 +201,14 @@ func (d *miniDispatcher) StartNode(ctx context.Context, appID string, req daemon
 	return resp, err
 }
 
-func (d *miniDispatcher) AbortNode(ctx context.Context, appID string, req daemon.AbortNodeRequest) (daemon.AbortNodeResponse, error) {
-	var resp daemon.AbortNodeResponse
+func (d *miniDispatcher) AbortNode(ctx context.Context, appID string, req runner.AbortNodeRequest) (runner.AbortNodeResponse, error) {
+	var resp runner.AbortNodeResponse
 	err := d.service.invoke(ctx, "abort_node", req, &resp)
 	return resp, err
 }
 
-func (d *miniDispatcher) PauseNode(ctx context.Context, appID string, req daemon.PauseNodeRequest) (daemon.PauseNodeResponse, error) {
-	var resp daemon.PauseNodeResponse
+func (d *miniDispatcher) PauseNode(ctx context.Context, appID string, req runner.PauseNodeRequest) (runner.PauseNodeResponse, error) {
+	var resp runner.PauseNodeResponse
 	err := d.service.invoke(ctx, "pause_node", req, &resp)
 	return resp, err
 }
@@ -220,11 +219,11 @@ type miniRunNotifier struct {
 	run *run.RunActor
 }
 
-func (n *miniRunNotifier) RegisterManagedBranch(context.Context, node.RegisterManagedBranchReq) error {
+func (n *miniRunNotifier) RegisterManagedBranch(context.Context, run.RegisterManagedBranchReq) error {
 	return nil
 }
 
-func (n *miniRunNotifier) NotifyNodeEvent(ctx context.Context, event node.NodeEventNotification) protocol.AckVerdict {
+func (n *miniRunNotifier) NotifyNodeEvent(ctx context.Context, event run.NodeEventNotification) protocol.AckVerdict {
 	if n == nil || n.run == nil {
 		return protocol.AckRetryableError
 	}
@@ -248,54 +247,54 @@ func (n *miniRunNotifier) NotifyNodeEvent(ctx context.Context, event node.NodeEv
 
 // miniNodeController is the RunActor NodeController SPI over the single NodeActor of this example.
 type miniNodeController struct {
-	actor *node.NodeActor
+	actor *nodeActor
 }
 
-func (c *miniNodeController) StartOrResume(ctx context.Context, runID, nodeAddr string, req *node.StartOrResumeReq) (*node.StartOrResumeResp, error) {
+func (c *miniNodeController) StartOrResume(ctx context.Context, runID, nodeAddr string, req *run.StartOrResumeReq) (*run.StartOrResumeResp, error) {
 	cloned := *req
 	cloned.RunID = runID
 	cloned.NodeAddr = nodeAddr
 	return c.actor.StartOrResume(ctx, &cloned)
 }
 
-func (c *miniNodeController) PauseNode(ctx context.Context, _ string, _ string, req *node.PauseNodeReq) (*node.PauseNodeResp, error) {
+func (c *miniNodeController) PauseNode(ctx context.Context, _ string, _ string, req *run.PauseNodeReq) (*run.PauseNodeResp, error) {
 	return c.actor.PauseNode(ctx, req)
 }
 
-func (c *miniNodeController) AdvanceForRework(ctx context.Context, _ string, _ string, req *node.AdvanceForReworkReq) (*node.AdvanceForReworkResp, error) {
+func (c *miniNodeController) AdvanceForRework(ctx context.Context, _ string, _ string, req *run.AdvanceForReworkReq) (*run.AdvanceForReworkResp, error) {
 	return c.actor.AdvanceForRework(ctx, req)
 }
 
-func (c *miniNodeController) ResetForRerun(ctx context.Context, _ string, _ string, req *node.ResetForRerunReq) (*node.ResetForRerunResp, error) {
+func (c *miniNodeController) ResetForRerun(ctx context.Context, _ string, _ string, req *run.ResetForRerunReq) (*run.ResetForRerunResp, error) {
 	return c.actor.ResetForRerun(ctx, req)
 }
 
-func (c *miniNodeController) SeedReusedNode(context.Context, string, string, *node.SeedReusedNodeReq) (*node.SeedReusedNodeResp, error) {
+func (c *miniNodeController) SeedReusedNode(context.Context, string, string, *run.SeedReusedNodeReq) (*run.SeedReusedNodeResp, error) {
 	return nil, errors.New("minimal domain: node reuse is not used")
 }
 
-func (c *miniNodeController) GetNodeState(ctx context.Context, _ string, _ string) (*node.GetNodeStateResp, error) {
-	return c.actor.GetState(ctx, &node.GetNodeStateReq{})
+func (c *miniNodeController) GetNodeState(ctx context.Context, _ string, _ string) (*run.GetNodeStateResp, error) {
+	return c.actor.GetState(ctx, &run.GetNodeStateReq{})
 }
 
-func (c *miniNodeController) RecordAfterSteps(ctx context.Context, _ string, _ string, req *node.RecordAfterStepsReq) (*node.RecordAfterStepsResp, error) {
+func (c *miniNodeController) RecordAfterSteps(ctx context.Context, _ string, _ string, req *run.RecordAfterStepsReq) (*run.RecordAfterStepsResp, error) {
 	return c.actor.RecordAfterSteps(ctx, req)
 }
 
-func (c *miniNodeController) RaiseTrapDecision(ctx context.Context, _ string, _ string, req *node.RaiseTrapDecisionReq) (*node.RaiseTrapDecisionResp, error) {
+func (c *miniNodeController) RaiseTrapDecision(ctx context.Context, _ string, _ string, req *run.RaiseTrapDecisionReq) (*run.RaiseTrapDecisionResp, error) {
 	return c.actor.RaiseTrapDecision(ctx, req)
 }
 
-func (c *miniNodeController) EnqueueInterjection(ctx context.Context, _ string, _ string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error) {
+func (c *miniNodeController) EnqueueInterjection(ctx context.Context, _ string, _ string, req *run.EnqueueInterjectionReq) (*run.EnqueueInterjectionResp, error) {
 	return c.actor.EnqueueInterjection(ctx, req)
 }
 
 // miniNodeReporter is the daemon NodeResultReporter SPI.
 type miniNodeReporter struct {
-	actor *node.NodeActor
+	actor *nodeActor
 }
 
-func (r *miniNodeReporter) ReportNodeOutcome(ctx context.Context, report daemon.NodeOutcomeReport) error {
+func (r *miniNodeReporter) ReportNodeOutcome(ctx context.Context, report runner.NodeOutcomeReport) error {
 	if r == nil || r.actor == nil {
 		return errors.New("minimal domain: node reporter is not wired")
 	}

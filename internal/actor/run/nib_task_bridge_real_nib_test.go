@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
@@ -528,7 +527,7 @@ func TestRound2ResumeDeliveryAfterNewerPause(t *testing.T) {
 	h := newRealNibRunHarness(t, "run-round2-qc017", srv)
 	startRealNibPlan(t, h, realNibSimplePlan)
 	first := qcNodeSummary(t, h, "worker.w1")
-	require.Equal(t, node.StatusQueuedSlot, first.Status)
+	require.Equal(t, run.StatusQueuedSlot, first.Status)
 
 	_, err := h.runActor.PauseRun(h.ctx, &run.PauseRunReq{Reason: "initial"})
 	require.NoError(t, err)
@@ -547,7 +546,7 @@ func TestRound2ResumeDeliveryAfterNewerPause(t *testing.T) {
 	close(ic.release)
 	waitNibDone(t, resumeDone, "ResumeRun after delayed delivery")
 	assert.Equal(t, run.RunStatusPaused, qcRunStatus(t, h))
-	assert.Equal(t, node.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status)
+	assert.Equal(t, run.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status)
 	assert.Equal(t, model.TaskStatusPaused, srv.store.snapshot(first.TaskID).Status,
 		"a delayed resume must not leave nib queued behind a completed pause")
 }
@@ -557,7 +556,7 @@ func TestRound2ResumeLostReplyAfterNewerPause(t *testing.T) {
 	h := newRealNibRunHarness(t, "run-round2-qc017-lost", srv)
 	startRealNibPlan(t, h, realNibSimplePlan)
 	first := qcNodeSummary(t, h, "worker.w1")
-	require.Equal(t, node.StatusQueuedSlot, first.Status)
+	require.Equal(t, run.StatusQueuedSlot, first.Status)
 
 	_, err := h.runActor.PauseRun(h.ctx, &run.PauseRunReq{Reason: "initial"})
 	require.NoError(t, err)
@@ -581,7 +580,7 @@ func TestRound2ResumeLostReplyAfterNewerPause(t *testing.T) {
 		t.Fatal("timed out waiting for ResumeRun after lost reply")
 	}
 	assert.Equal(t, run.RunStatusPaused, qcRunStatus(t, h))
-	assert.Equal(t, node.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status)
+	assert.Equal(t, run.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status)
 	assert.Equal(t, model.TaskStatusPaused, srv.store.snapshot(first.TaskID).Status,
 		"a lost resume reply must not leave nib queued behind a completed pause")
 }
@@ -607,7 +606,7 @@ func TestRound2UnconfirmedLeasePauseKeepsActive(t *testing.T) {
 	_, err = h.runActor.PauseRun(h.ctx, &run.PauseRunReq{Reason: "operator"})
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusPausing, qcRunStatus(t, h))
-	assert.Equal(t, node.StatusRunning, qcNodeSummary(t, h, "worker.w1").Status,
+	assert.Equal(t, run.StatusRunning, qcNodeSummary(t, h, "worker.w1").Status,
 		"an accepted PAUSING response must keep the node active")
 	assert.Equal(t, model.TaskStatusPausing, srv.store.snapshot(nodeState.TaskID).Status)
 
@@ -615,7 +614,7 @@ func TestRound2UnconfirmedLeasePauseKeepsActive(t *testing.T) {
 	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "confirm_release"})
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusPaused, qcRunStatus(t, h))
-	assert.Equal(t, node.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status)
+	assert.Equal(t, run.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status)
 	assert.Equal(t, model.TaskStatusPaused, srv.store.snapshot(nodeState.TaskID).Status)
 }
 
@@ -637,7 +636,7 @@ func TestRound2ForceCancelRetryAfterFailure(t *testing.T) {
 		_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "retry_force"})
 		require.NoError(t, err)
 		assert.Equal(t, run.RunStatusPaused, qcRunStatus(t, h))
-		assert.Equal(t, node.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status)
+		assert.Equal(t, run.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status)
 		assert.Equal(t, model.TaskStatusCanceled, srv.store.snapshot(first.TaskID).Status)
 	})
 
@@ -668,7 +667,7 @@ func TestRound2ForceCancelRetryAfterFailure(t *testing.T) {
 		_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "retry_grace_force"})
 		require.NoError(t, err)
 		assert.Equal(t, run.RunStatusPaused, qcRunStatus(t, h))
-		assert.Equal(t, node.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status)
+		assert.Equal(t, run.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status)
 		assert.Equal(t, model.TaskStatusCanceled, srv.store.snapshot(first.TaskID).Status)
 	})
 }
@@ -716,14 +715,14 @@ func TestAuditControlsDelayedSubmitAfterForceCancel(t *testing.T) {
 	waitNibSignal(t, ic.entered, "submit reply hold")
 
 	first := qcNodeSummary(t, h, "worker.w1")
-	require.Equal(t, node.StatusQueuedSlot, first.Status)
+	require.Equal(t, run.StatusQueuedSlot, first.Status)
 	require.Equal(t, uint64(1), first.Generation)
 	require.NotEmpty(t, first.TaskID)
 
 	_, err := h.runActor.PauseRun(h.ctx, &run.PauseRunReq{Immediate: true, Reason: "force"})
 	require.NoError(t, err)
 	paused := qcNodeSummary(t, h, "worker.w1")
-	assert.Equal(t, node.StatusPaused, paused.Status)
+	assert.Equal(t, run.StatusPaused, paused.Status)
 	assert.Equal(t, uint64(2), paused.Generation)
 	assert.Empty(t, paused.TaskID)
 	assert.Equal(t, model.TaskStatusCanceled, srv.store.snapshot(first.TaskID).Status)
@@ -731,7 +730,7 @@ func TestAuditControlsDelayedSubmitAfterForceCancel(t *testing.T) {
 	close(ic.release)
 	waitNibDone(t, done, "StartRun after delayed submit")
 	after := qcNodeSummary(t, h, "worker.w1")
-	assert.Equal(t, node.StatusPaused, after.Status)
+	assert.Equal(t, run.StatusPaused, after.Status)
 	assert.Equal(t, uint64(2), after.Generation)
 	assert.Empty(t, after.TaskID, "the delayed generation-1 reply must not restore the canceled identity")
 
@@ -759,12 +758,12 @@ func TestAuditControlsPreSubmitPauseTombstoneRecoversOnResume(t *testing.T) {
 	_, err := h.runActor.PauseRun(h.ctx, &run.PauseRunReq{Reason: "operator"})
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusPaused, qcRunStatus(t, h))
-	assert.Equal(t, node.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status)
+	assert.Equal(t, run.StatusPaused, qcNodeSummary(t, h, "worker.w1").Status)
 
 	close(ic.release)
 	waitNibDone(t, done, "StartRun after tombstoned submit")
 	rejected := qcNodeSummary(t, h, "worker.w1")
-	assert.Equal(t, node.StatusPaused, rejected.Status)
+	assert.Equal(t, run.StatusPaused, rejected.Status)
 	assert.Equal(t, uint64(2), rejected.Generation)
 	assert.Empty(t, rejected.TaskID, "a confirmed pre-submit tombstone must abandon generation 1")
 	submits, resps := srv.store.submitsCopy()
@@ -793,7 +792,7 @@ func TestAuditControlsPauseFencesInFlightResumeReply(t *testing.T) {
 	h := newRealNibRunHarness(t, "run-qc-013", srv)
 	startRealNibPlan(t, h, realNibSimplePlan)
 	first := qcNodeSummary(t, h, "worker.w1")
-	require.Equal(t, node.StatusQueuedSlot, first.Status)
+	require.Equal(t, run.StatusQueuedSlot, first.Status)
 
 	_, err := h.runActor.PauseRun(h.ctx, &run.PauseRunReq{Reason: "initial"})
 	require.NoError(t, err)
@@ -807,7 +806,7 @@ func TestAuditControlsPauseFencesInFlightResumeReply(t *testing.T) {
 	}()
 	waitNibSignal(t, ic.entered, "resume reply hold")
 	require.Equal(t, model.TaskStatusQueued, srv.store.snapshot(first.TaskID).Status)
-	assert.Equal(t, node.StatusPending, qcNodeSummary(t, h, "worker.w1").Status)
+	assert.Equal(t, run.StatusPending, qcNodeSummary(t, h, "worker.w1").Status)
 
 	_, err = h.runActor.PauseRun(h.ctx, &run.PauseRunReq{Reason: "race"})
 	require.NoError(t, err)
@@ -818,7 +817,7 @@ func TestAuditControlsPauseFencesInFlightResumeReply(t *testing.T) {
 	waitNibDone(t, resumeDone, "ResumeRun after raced pause")
 	assert.Equal(t, run.RunStatusPaused, qcRunStatus(t, h))
 	paused := qcNodeSummary(t, h, "worker.w1")
-	assert.Equal(t, node.StatusPaused, paused.Status)
+	assert.Equal(t, run.StatusPaused, paused.Status)
 	assert.Equal(t, first.TaskID, paused.TaskID)
 	assert.Equal(t, model.TaskStatusPaused, srv.store.snapshot(first.TaskID).Status)
 	assert.Len(t, srv.store.resumesCopy(), 1)
@@ -836,7 +835,7 @@ func TestAuditControlsLostSubmitReplyThenPauseStopsQueuedTask(t *testing.T) {
 	require.True(t, resps[0].Accepted, "submit rejected: %s", resps[0].Reason)
 
 	nodeState := qcNodeSummary(t, h, "worker.w1")
-	assert.Equal(t, node.StatusPending, nodeState.Status)
+	assert.Equal(t, run.StatusPending, nodeState.Status)
 	assert.NotEmpty(t, nodeState.TaskID)
 	require.Equal(t, model.TaskStatusQueued, srv.store.snapshot(nodeState.TaskID).Status)
 
@@ -844,7 +843,7 @@ func TestAuditControlsLostSubmitReplyThenPauseStopsQueuedTask(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusPaused, qcRunStatus(t, h))
 	paused := qcNodeSummary(t, h, "worker.w1")
-	assert.Equal(t, node.StatusPaused, paused.Status)
+	assert.Equal(t, run.StatusPaused, paused.Status)
 	assert.Equal(t, nodeState.TaskID, paused.TaskID)
 	assert.Equal(t, model.TaskStatusPaused, srv.store.snapshot(nodeState.TaskID).Status,
 		"an ambiguous accepted submission must remain eligible for stop")
@@ -865,7 +864,7 @@ func TestAuditControlsMissingParkedTaskResumeRebuildsFreshGeneration(t *testing.
 	_, err := h.runActor.PauseRun(h.ctx, &run.PauseRunReq{Reason: "operator"})
 	require.NoError(t, err)
 	paused := qcNodeSummary(t, h, "worker.w1")
-	assert.Equal(t, node.StatusPaused, paused.Status)
+	assert.Equal(t, run.StatusPaused, paused.Status)
 	assert.NotEmpty(t, paused.TaskID)
 	assert.False(t, srv.store.snapshot(paused.TaskID).Found, "the lost request never created a nib task")
 

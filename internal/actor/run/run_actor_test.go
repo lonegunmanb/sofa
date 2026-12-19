@@ -17,8 +17,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/blob"
@@ -82,13 +80,13 @@ dynamic_worker "checks" {
 	return h
 }
 
-func sendNodeStatusEvent(t *testing.T, h *runHarness, canonAddr string, status node.NodeStatus) {
+func sendNodeStatusEvent(t *testing.T, h *runHarness, canonAddr string, status run.NodeStatus) {
 	t.Helper()
 	rec := h.nodeCtrl.snapshot(h.runID, canonAddr)
 	h.nodeCtrl.mu.Lock()
 	h.nodeCtrl.getOrInit(h.runID, canonAddr).status = status
 	h.nodeCtrl.mu.Unlock()
-	_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:      h.runID,
 		NodeAddr:   canonAddr,
 		Epoch:      rec.epoch,
@@ -98,12 +96,12 @@ func sendNodeStatusEvent(t *testing.T, h *runHarness, canonAddr string, status n
 	require.NoError(t, err)
 }
 
-func requireNodeStatus(t *testing.T, h *runHarness, key string, want node.NodeStatus) {
+func requireNodeStatus(t *testing.T, h *runHarness, key string, want run.NodeStatus) {
 	t.Helper()
 	assert.Equal(t, want, h.nodeCtrl.snapshot(h.runID, dynamicInstanceAddr(key)).status, "unexpected status for %s", key)
 }
 
-func requireRunNodeStatus(t *testing.T, h *runHarness, canonAddr string, want node.NodeStatus) {
+func requireRunNodeStatus(t *testing.T, h *runHarness, canonAddr string, want run.NodeStatus) {
 	t.Helper()
 	state, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
 	require.NoError(t, err)
@@ -127,42 +125,42 @@ func TestRunActor_DynamicWorkerParallelismDispatchesSortedBatchesAndRefills(t *t
   `)
 
 	// Expansion keys are sorted, so exactly the first two instances are in flight.
-	requireNodeStatus(t, h, "k1", node.StatusRunning)
-	requireNodeStatus(t, h, "k2", node.StatusRunning)
+	requireNodeStatus(t, h, "k1", run.StatusRunning)
+	requireNodeStatus(t, h, "k2", run.StatusRunning)
 	for _, k := range []string{"k3", "k4", "k5"} {
-		requireNodeStatus(t, h, k, node.StatusPending)
+		requireNodeStatus(t, h, k, run.StatusPending)
 	}
 
 	// A PAUSED sibling leaves the active set and must immediately free a slot for k3.
-	sendNodeStatusEvent(t, h, dynamicInstanceAddr("k1"), node.StatusPaused)
-	requireNodeStatus(t, h, "k1", node.StatusPaused)
-	requireNodeStatus(t, h, "k2", node.StatusRunning)
-	requireNodeStatus(t, h, "k3", node.StatusRunning)
-	requireNodeStatus(t, h, "k4", node.StatusPending)
-	requireNodeStatus(t, h, "k5", node.StatusPending)
+	sendNodeStatusEvent(t, h, dynamicInstanceAddr("k1"), run.StatusPaused)
+	requireNodeStatus(t, h, "k1", run.StatusPaused)
+	requireNodeStatus(t, h, "k2", run.StatusRunning)
+	requireNodeStatus(t, h, "k3", run.StatusRunning)
+	requireNodeStatus(t, h, "k4", run.StatusPending)
+	requireNodeStatus(t, h, "k5", run.StatusPending)
 
 	// SUCCEEDED also frees a slot: k4 replaces k2.
 	h.completeNode(t, dynamicInstanceAddr("k2"), git.WorkBranchName(h.runID, dynamicInstanceAddr("k2")), shaW2, nil)
-	requireNodeStatus(t, h, "k3", node.StatusRunning)
-	requireNodeStatus(t, h, "k4", node.StatusRunning)
-	requireNodeStatus(t, h, "k5", node.StatusPending)
+	requireNodeStatus(t, h, "k3", run.StatusRunning)
+	requireNodeStatus(t, h, "k4", run.StatusRunning)
+	requireNodeStatus(t, h, "k5", run.StatusPending)
 
 	// Resuming re-queues the paused instance in sorted order once a slot is free.
 	resume, err := h.runClient.ResumeRun(h.ctx, &run.ResumeRunReq{})
 	require.NoError(t, err)
 	require.True(t, resume.Resumed)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), node.StatusPending)
-	assert.NotEqual(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, dynamicInstanceAddr("k1")).status,
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), run.StatusPending)
+	assert.NotEqual(t, run.StatusRunning, h.nodeCtrl.snapshot(h.runID, dynamicInstanceAddr("k1")).status,
 		"k1 must stay parked while k3/k4 occupy both parallelism slots")
 
 	h.completeNode(t, dynamicInstanceAddr("k3"), git.WorkBranchName(h.runID, dynamicInstanceAddr("k3")), shaW3, nil)
-	requireNodeStatus(t, h, "k1", node.StatusRunning)
-	requireNodeStatus(t, h, "k4", node.StatusRunning)
-	requireNodeStatus(t, h, "k5", node.StatusPending)
+	requireNodeStatus(t, h, "k1", run.StatusRunning)
+	requireNodeStatus(t, h, "k4", run.StatusRunning)
+	requireNodeStatus(t, h, "k5", run.StatusPending)
 
 	h.completeNode(t, dynamicInstanceAddr("k4"), git.WorkBranchName(h.runID, dynamicInstanceAddr("k4")), shaW1, nil)
-	requireNodeStatus(t, h, "k1", node.StatusRunning)
-	requireNodeStatus(t, h, "k5", node.StatusRunning)
+	requireNodeStatus(t, h, "k1", run.StatusRunning)
+	requireNodeStatus(t, h, "k5", run.StatusRunning)
 
 	h.completeNode(t, dynamicInstanceAddr("k1"), git.WorkBranchName(h.runID, dynamicInstanceAddr("k1")), shaW1, nil)
 	h.completeNode(t, dynamicInstanceAddr("k5"), git.WorkBranchName(h.runID, dynamicInstanceAddr("k5")), shaW2, nil)
@@ -180,16 +178,16 @@ func TestRunActor_DynamicWorkerParallelismOneRunsOneAtATime(t *testing.T) {
     k3 = "3"
   `)
 
-	requireNodeStatus(t, h, "k1", node.StatusRunning)
-	requireNodeStatus(t, h, "k2", node.StatusPending)
-	requireNodeStatus(t, h, "k3", node.StatusPending)
+	requireNodeStatus(t, h, "k1", run.StatusRunning)
+	requireNodeStatus(t, h, "k2", run.StatusPending)
+	requireNodeStatus(t, h, "k3", run.StatusPending)
 
 	h.completeNode(t, dynamicInstanceAddr("k1"), git.WorkBranchName(h.runID, dynamicInstanceAddr("k1")), shaW1, nil)
-	requireNodeStatus(t, h, "k2", node.StatusRunning)
-	requireNodeStatus(t, h, "k3", node.StatusPending)
+	requireNodeStatus(t, h, "k2", run.StatusRunning)
+	requireNodeStatus(t, h, "k3", run.StatusPending)
 
 	h.completeNode(t, dynamicInstanceAddr("k2"), git.WorkBranchName(h.runID, dynamicInstanceAddr("k2")), shaW2, nil)
-	requireNodeStatus(t, h, "k3", node.StatusRunning)
+	requireNodeStatus(t, h, "k3", run.StatusRunning)
 
 	h.completeNode(t, dynamicInstanceAddr("k3"), git.WorkBranchName(h.runID, dynamicInstanceAddr("k3")), shaW3, nil)
 
@@ -207,25 +205,25 @@ func TestRunActor_DynamicWorkerParallelismCountsWaitingHumanAsActive(t *testing.
     k4 = "4"
   `)
 
-	requireNodeStatus(t, h, "k1", node.StatusRunning)
-	requireNodeStatus(t, h, "k2", node.StatusRunning)
-	requireNodeStatus(t, h, "k3", node.StatusPending)
-	requireNodeStatus(t, h, "k4", node.StatusPending)
+	requireNodeStatus(t, h, "k1", run.StatusRunning)
+	requireNodeStatus(t, h, "k2", run.StatusRunning)
+	requireNodeStatus(t, h, "k3", run.StatusPending)
+	requireNodeStatus(t, h, "k4", run.StatusPending)
 
 	// WAITING_HUMAN holds a concurrency slot even though the container is idle.
-	sendNodeStatusEvent(t, h, dynamicInstanceAddr("k1"), node.StatusWaitingHuman)
+	sendNodeStatusEvent(t, h, dynamicInstanceAddr("k1"), run.StatusWaitingHuman)
 	_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "waiting_human_probe"})
 	require.NoError(t, err)
-	requireNodeStatus(t, h, "k1", node.StatusWaitingHuman)
-	requireNodeStatus(t, h, "k2", node.StatusRunning)
-	requireNodeStatus(t, h, "k3", node.StatusPending)
-	requireNodeStatus(t, h, "k4", node.StatusPending)
+	requireNodeStatus(t, h, "k1", run.StatusWaitingHuman)
+	requireNodeStatus(t, h, "k2", run.StatusRunning)
+	requireNodeStatus(t, h, "k3", run.StatusPending)
+	requireNodeStatus(t, h, "k4", run.StatusPending)
 
 	// Completing the waiting sibling releases the slot for the next sorted instance.
 	h.completeNode(t, dynamicInstanceAddr("k1"), git.WorkBranchName(h.runID, dynamicInstanceAddr("k1")), shaW1, nil)
-	requireNodeStatus(t, h, "k2", node.StatusRunning)
-	requireNodeStatus(t, h, "k3", node.StatusRunning)
-	requireNodeStatus(t, h, "k4", node.StatusPending)
+	requireNodeStatus(t, h, "k2", run.StatusRunning)
+	requireNodeStatus(t, h, "k3", run.StatusRunning)
+	requireNodeStatus(t, h, "k4", run.StatusPending)
 }
 
 func TestRunActor_DynamicWorkerWithoutParallelismKeepsUnboundedFanOut(t *testing.T) {
@@ -239,7 +237,7 @@ func TestRunActor_DynamicWorkerWithoutParallelismKeepsUnboundedFanOut(t *testing
   `)
 
 	for _, k := range []string{"k1", "k2", "k3", "k4", "k5"} {
-		requireNodeStatus(t, h, k, node.StatusRunning)
+		requireNodeStatus(t, h, k, run.StatusRunning)
 	}
 }
 
@@ -318,9 +316,9 @@ func TestRunActor_DynamicWorkerParallelismPersistedAndReacquiredAfterColdActivat
 	nodes = persistedNodes(t, h)
 	require.NotNil(t, nodes[parent].Parallelism, "reconciliation must re-acquire the planned parallelism")
 	assert.Equal(t, 2, *nodes[parent].Parallelism)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), node.StatusRunning)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k2"), node.StatusRunning)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusPending)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), run.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k2"), run.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), run.StatusPending)
 	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k1")))
 	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k2")))
 	assert.Zero(t, startCalls(t, h, dynamicInstanceAddr("k3")))
@@ -334,13 +332,13 @@ func TestRunActor_DynamicWorkerQueuedSlotSiblingsHoldSlotsAcrossReconciles(t *te
     k3 = "3"
   `, func(h *runHarness) {
 		h.nodeCtrl.mu.Lock()
-		h.nodeCtrl.startStatus = node.StatusQueuedSlot
+		h.nodeCtrl.startStatus = run.StatusQueuedSlot
 		h.nodeCtrl.mu.Unlock()
 	})
 
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), node.StatusQueuedSlot)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k2"), node.StatusQueuedSlot)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusPending)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), run.StatusQueuedSlot)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k2"), run.StatusQueuedSlot)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), run.StatusPending)
 	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k1")))
 	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k2")))
 	assert.Zero(t, startCalls(t, h, dynamicInstanceAddr("k3")))
@@ -350,20 +348,20 @@ func TestRunActor_DynamicWorkerQueuedSlotSiblingsHoldSlotsAcrossReconciles(t *te
 		_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "queued_slot_probe"})
 		require.NoError(t, err)
 	}
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusPending)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), run.StatusPending)
 	assert.Zero(t, startCalls(t, h, dynamicInstanceAddr("k3")), "queued slot siblings must not be oversubscribed")
 
 	// Promoting a sibling to RUNNING does not free a slot.
-	sendNodeStatusEvent(t, h, dynamicInstanceAddr("k1"), node.StatusRunning)
+	sendNodeStatusEvent(t, h, dynamicInstanceAddr("k1"), run.StatusRunning)
 	_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "running_probe"})
 	require.NoError(t, err)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusPending)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), run.StatusPending)
 	assert.Zero(t, startCalls(t, h, dynamicInstanceAddr("k3")))
 
 	// Completing k2 frees one slot and dispatches k3 exactly once.
 	h.completeNode(t, dynamicInstanceAddr("k2"), git.WorkBranchName(h.runID, dynamicInstanceAddr("k2")), shaW2, nil)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), node.StatusRunning)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusQueuedSlot)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), run.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), run.StatusQueuedSlot)
 	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k3")))
 }
 
@@ -421,16 +419,16 @@ dynamic_worker "checks" {
 
 	discoverBranch := git.WorkBranchName(h.runID, "worker.discover")
 	h.completeNode(t, "worker.discover", discoverBranch, shaW1, nil)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), node.StatusRunning)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k2"), node.StatusRunning)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusPending)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), run.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k2"), run.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), run.StatusPending)
 
 	// A sibling fallback must cascade to the ancestor and re-apply the configured limit.
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: dynamicInstanceAddr("k1"),
 		Epoch:    1,
-		Status:   node.StatusFallbackTriggered,
+		Status:   run.StatusFallbackTriggered,
 		Outcome: &runner.NodeOutcome{
 			Status:         runner.StatusFallbackTriggered,
 			FallbackName:   "rework",
@@ -443,9 +441,9 @@ dynamic_worker "checks" {
 
 	discoverRec := h.nodeCtrl.snapshot(h.runID, "worker.discover")
 	assert.Equal(t, uint64(2), discoverRec.epoch)
-	assert.Equal(t, node.StatusRunning, discoverRec.status)
+	assert.Equal(t, run.StatusRunning, discoverRec.status)
 	require.Len(t, discoverRec.advanceCalls, 1)
-	requireRunNodeStatus(t, h, "dynamic_worker.checks", node.StatusPending)
+	requireRunNodeStatus(t, h, "dynamic_worker.checks", run.StatusPending)
 
 	// Re-expansion after the cascade re-dispatches the same instances, so compare deltas.
 	before := map[string]int{
@@ -454,16 +452,16 @@ dynamic_worker "checks" {
 		"k3": startCalls(t, h, dynamicInstanceAddr("k3")),
 	}
 	h.completeNode(t, "worker.discover", discoverBranch, shaW2, nil)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), node.StatusRunning)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k2"), node.StatusRunning)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusPending)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), run.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k2"), run.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), run.StatusPending)
 	assert.Equal(t, before["k1"]+1, startCalls(t, h, dynamicInstanceAddr("k1")))
 	assert.Equal(t, before["k2"]+1, startCalls(t, h, dynamicInstanceAddr("k2")))
 	assert.Equal(t, before["k3"], startCalls(t, h, dynamicInstanceAddr("k3")))
 
 	h.completeNode(t, dynamicInstanceAddr("k2"), git.WorkBranchName(h.runID, dynamicInstanceAddr("k2")), shaW3, nil)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), node.StatusRunning)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), run.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), run.StatusRunning)
 	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k3")))
 }
 
@@ -621,17 +619,17 @@ func newRunHarnessWithNodeControllerTuned(t *testing.T, runID string, wrap func(
 // per-node isolation a struct field would give.
 var fakeEnqueueLog = struct {
 	sync.Mutex
-	byFake map[*fakeNodeController]map[string][]node.EnqueueInterjectionReq
-}{byFake: make(map[*fakeNodeController]map[string][]node.EnqueueInterjectionReq)}
+	byFake map[*fakeNodeController]map[string][]run.EnqueueInterjectionReq
+}{byFake: make(map[*fakeNodeController]map[string][]run.EnqueueInterjectionReq)}
 
 // EnqueueInterjection keeps the fake a complete NodeController: it models the real node's
 // behaviour of opening a new epoch and leaving FAILED when the wake is not run-paused.
-func (f *fakeNodeController) EnqueueInterjection(_ context.Context, runID, canonicalNodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error) {
+func (f *fakeNodeController) EnqueueInterjection(_ context.Context, runID, canonicalNodeAddr string, req *run.EnqueueInterjectionReq) (*run.EnqueueInterjectionResp, error) {
 	f.mu.Lock()
 	rec := f.getOrInit(runID, canonicalNodeAddr)
-	if !req.RunPaused && rec.status == node.StatusFailed {
+	if !req.RunPaused && rec.status == run.StatusFailed {
 		rec.epoch++
-		rec.status = node.StatusQueuedSlot
+		rec.status = run.StatusQueuedSlot
 	}
 	epoch := rec.epoch
 	f.mu.Unlock()
@@ -639,7 +637,7 @@ func (f *fakeNodeController) EnqueueInterjection(_ context.Context, runID, canon
 	fakeEnqueueLog.Lock()
 	perNode := fakeEnqueueLog.byFake[f]
 	if perNode == nil {
-		perNode = make(map[string][]node.EnqueueInterjectionReq)
+		perNode = make(map[string][]run.EnqueueInterjectionReq)
 		fakeEnqueueLog.byFake[f] = perNode
 	}
 	key := f.key(runID, canonicalNodeAddr)
@@ -647,17 +645,17 @@ func (f *fakeNodeController) EnqueueInterjection(_ context.Context, runID, canon
 	queued := len(perNode[key])
 	fakeEnqueueLog.Unlock()
 
-	return &node.EnqueueInterjectionResp{
+	return &run.EnqueueInterjectionResp{
 		ID:                  "int-" + req.Message,
 		WaitForConfirmation: req.WaitForConfirmation,
-		Status:              node.InterjectionStatusPending,
+		Status:              run.InterjectionStatusPending,
 		QueuedCount:         queued,
 		Epoch:               epoch,
 	}, nil
 }
 
 // fakeEnqueuedInterjections returns the wake requests the fake recorded for one node.
-func fakeEnqueuedInterjections(f *fakeNodeController, runID, addr string) []node.EnqueueInterjectionReq {
+func fakeEnqueuedInterjections(f *fakeNodeController, runID, addr string) []run.EnqueueInterjectionReq {
 	fakeEnqueueLog.Lock()
 	defer fakeEnqueueLog.Unlock()
 	perNode := fakeEnqueueLog.byFake[f]
@@ -665,7 +663,7 @@ func fakeEnqueuedInterjections(f *fakeNodeController, runID, addr string) []node
 		return nil
 	}
 	recorded := perNode[f.key(runID, addr)]
-	out := make([]node.EnqueueInterjectionReq, len(recorded))
+	out := make([]run.EnqueueInterjectionReq, len(recorded))
 	copy(out, recorded)
 	return out
 }
@@ -721,7 +719,7 @@ func afterChainNode(t *testing.T, h *runHarness, canon string) run.NodeRunSummar
 }
 
 // awaitAfterNode polls the run state until the node reaches want.
-func awaitAfterNode(t *testing.T, h *runHarness, canon string, want node.NodeStatus) run.NodeRunSummary {
+func awaitAfterNode(t *testing.T, h *runHarness, canon string, want run.NodeStatus) run.NodeRunSummary {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	var last run.NodeRunSummary
@@ -756,13 +754,13 @@ func blockActionDispatches(h *runHarness) (release chan struct{}, calls chan str
 	release = make(chan struct{})
 	calls = make(chan struct{}, 16)
 	h.actionDisp.mu.Lock()
-	h.actionDisp.onCall = func(_ string, _ daemon.ExecuteActionRequest) (daemon.ExecuteActionResponse, error) {
+	h.actionDisp.onCall = func(_ string, _ runner.ExecuteActionRequest) (runner.ExecuteActionResponse, error) {
 		select {
 		case calls <- struct{}{}:
 		default:
 		}
 		<-release
-		return daemon.ExecuteActionResponse{Accepted: true}, nil
+		return runner.ExecuteActionResponse{Accepted: true}, nil
 	}
 	h.actionDisp.mu.Unlock()
 	return release, calls
@@ -822,11 +820,11 @@ worker "w2" {
 	require.NoError(t, err)
 	release, _ := blockActionDispatches(h)
 	h.actionDisp.mu.Lock()
-	h.actionDisp.onCall = func(_ string, _ daemon.ExecuteActionRequest) (daemon.ExecuteActionResponse, error) {
+	h.actionDisp.onCall = func(_ string, _ runner.ExecuteActionRequest) (runner.ExecuteActionResponse, error) {
 		<-release
-		return daemon.ExecuteActionResponse{
+		return runner.ExecuteActionResponse{
 			Accepted:      true,
-			Output:        daemon.ActionWireValue{TypeJSON: out.TypeJSON, ValueJSON: out.ValueJSON},
+			Output:        runner.ActionWireValue{TypeJSON: out.TypeJSON, ValueJSON: out.ValueJSON},
 			UpdatedURL:    "https://github.com/example/sofa/pull/7",
 			UpdatedBranch: "sofa/after-publish",
 			UpdatedSHA:    shaW2,
@@ -837,11 +835,11 @@ worker "w2" {
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
 
 	host := afterChainNode(t, h, "worker.w1")
-	require.Equal(t, node.StatusRunning, host.Status, "host must stay RUNNING while the chain is incomplete")
+	require.Equal(t, run.StatusRunning, host.Status, "host must stay RUNNING while the chain is incomplete")
 	require.Len(t, host.AfterSteps, 1)
 	assert.Equal(t, "action.tool.publish", host.AfterSteps[0].Address)
-	assert.Equal(t, node.StatusRunning, host.AfterSteps[0].Status)
-	assert.Equal(t, node.StatusPending, afterChainNode(t, h, "worker.w2").Status,
+	assert.Equal(t, run.StatusRunning, host.AfterSteps[0].Status)
+	assert.Equal(t, run.StatusPending, afterChainNode(t, h, "worker.w2").Status,
 		"downstream nodes must stay PENDING while the host chain is incomplete")
 
 	calls := awaitAfterDispatches(t, h, 1)
@@ -852,12 +850,12 @@ worker "w2" {
 
 	close(release)
 
-	host = awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	host = awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	assert.Equal(t, "sofa/after-publish", host.WorkBranch, "the chain must adopt the updated branch")
 	assert.Equal(t, shaW2, host.CommitSHA, "the chain must adopt the updated SHA")
 	require.Len(t, host.AfterSteps, 1)
-	assert.Equal(t, node.StatusSucceeded, host.AfterSteps[0].Status)
-	awaitAfterNode(t, h, "worker.w2", node.StatusRunning)
+	assert.Equal(t, run.StatusSucceeded, host.AfterSteps[0].Status)
+	awaitAfterNode(t, h, "worker.w2", run.StatusRunning)
 }
 
 func TestRunActor_AfterChainFeedsPredecessorOutputsForward(t *testing.T) {
@@ -889,9 +887,9 @@ worker "w1" {
 		"pr_url":    cty.StringVal("https://example.test/pr/7"),
 	}))
 	require.NoError(t, err)
-	h.actionDisp.queue(daemon.ExecuteActionResponse{
+	h.actionDisp.queue(runner.ExecuteActionResponse{
 		Accepted: true,
-		Output:   daemon.ActionWireValue{TypeJSON: prepared.TypeJSON, ValueJSON: prepared.ValueJSON},
+		Output:   runner.ActionWireValue{TypeJSON: prepared.TypeJSON, ValueJSON: prepared.ValueJSON},
 	})
 
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
@@ -909,7 +907,7 @@ worker "w1" {
 	assert.Equal(t, "https://example.test/pr/7", cfg.GetAttr("path").AsString(),
 		"step 2 config must read the published output of step 1")
 
-	host := awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	host := awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	assert.Len(t, host.AfterSteps, 2)
 }
 
@@ -961,7 +959,7 @@ dynamic_worker "checks" {
 	for _, key := range []string{"k1", "k2"} {
 		host := afterChainNode(t, h, dynamicInstanceAddr(key))
 		require.Len(t, host.AfterSteps, 1)
-		assert.Equal(t, node.StatusRunning, host.AfterSteps[0].Status)
+		assert.Equal(t, run.StatusRunning, host.AfterSteps[0].Status)
 	}
 }
 
@@ -995,16 +993,16 @@ merge "integrate" {
 	release, _ := blockActionDispatches(h)
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
 
-	assert.Equal(t, node.StatusPending, afterChainNode(t, h, "worker.w2").Status)
-	assert.Equal(t, node.StatusPending, afterChainNode(t, h, "merge.integrate").Status)
+	assert.Equal(t, run.StatusPending, afterChainNode(t, h, "worker.w2").Status)
+	assert.Equal(t, run.StatusPending, afterChainNode(t, h, "merge.integrate").Status)
 	h.mergeCtrl.mu.Lock()
 	assert.Empty(t, h.mergeCtrl.enqueued, "a merge must not enqueue a source with an incomplete after chain")
 	h.mergeCtrl.mu.Unlock()
 
 	close(release)
 
-	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
-	awaitAfterNode(t, h, "worker.w2", node.StatusRunning)
+	awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
+	awaitAfterNode(t, h, "worker.w2", run.StatusRunning)
 }
 
 func TestRunActor_PauseAndResumeResumeAtNextPendingAfterStep(t *testing.T) {
@@ -1029,11 +1027,11 @@ worker "w1" {
 	release := make(chan struct{})
 	blocking := make(chan struct{}, 8)
 	h.actionDisp.mu.Lock()
-	h.actionDisp.onCall = func(_ string, req daemon.ExecuteActionRequest) (daemon.ExecuteActionResponse, error) {
+	h.actionDisp.onCall = func(_ string, req runner.ExecuteActionRequest) (runner.ExecuteActionResponse, error) {
 		if req.StepIndex == 0 {
 			blocking <- struct{}{}
 			<-release
-			return daemon.ExecuteActionResponse{Accepted: true}, nil
+			return runner.ExecuteActionResponse{Accepted: true}, nil
 		}
 		panic("step 0 must complete before step 1 is dispatched")
 	}
@@ -1049,8 +1047,8 @@ worker "w1" {
 
 	// The callback settles the in-flight step; only then may the run reach PAUSED.
 	h.actionDisp.mu.Lock()
-	h.actionDisp.onCall = func(_ string, _ daemon.ExecuteActionRequest) (daemon.ExecuteActionResponse, error) {
-		return daemon.ExecuteActionResponse{Accepted: true}, nil
+	h.actionDisp.onCall = func(_ string, _ runner.ExecuteActionRequest) (runner.ExecuteActionResponse, error) {
+		return runner.ExecuteActionResponse{Accepted: true}, nil
 	}
 	h.actionDisp.mu.Unlock()
 	close(release)
@@ -1067,17 +1065,17 @@ worker "w1" {
 	}
 	host := afterChainNode(t, h, "worker.w1")
 	require.Len(t, host.AfterSteps, 2)
-	require.Equal(t, node.StatusSucceeded, host.AfterSteps[0].Status, "a completed step must survive a pause")
-	require.Equal(t, node.StatusPending, host.AfterSteps[1].Status, "the interrupted step must be reset to PENDING")
+	require.Equal(t, run.StatusSucceeded, host.AfterSteps[0].Status, "a completed step must survive a pause")
+	require.Equal(t, run.StatusPending, host.AfterSteps[1].Status, "the interrupted step must be reset to PENDING")
 	assert.Equal(t, 1, h.actionDisp.dispatchCount())
 
 	resume, err := h.runClient.ResumeRun(h.ctx, &run.ResumeRunReq{})
 	require.NoError(t, err)
 	assert.True(t, resume.Resumed)
 
-	host = awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	host = awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	require.Len(t, host.AfterSteps, 2)
-	assert.Equal(t, node.StatusSucceeded, host.AfterSteps[1].Status)
+	assert.Equal(t, run.StatusSucceeded, host.AfterSteps[1].Status)
 	calls := h.actionDisp.callsSnapshot()
 	assert.Equal(t, 2, len(calls), "resume must dispatch only the pending step")
 	assert.Equal(t, 1, calls[1].Req.StepIndex)
@@ -1105,7 +1103,7 @@ worker "w1" {
 	awaitAfterDispatches(t, h, 1)
 	host := afterChainNode(t, h, "worker.w1")
 	require.Len(t, host.AfterSteps, 1)
-	require.Equal(t, node.StatusRunning, host.AfterSteps[0].Status)
+	require.Equal(t, run.StatusRunning, host.AfterSteps[0].Status)
 
 	pause, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Immediate: true, Reason: "test"})
 	require.NoError(t, err)
@@ -1131,7 +1129,7 @@ worker "w1" {
 
 	host = afterChainNode(t, h, "worker.w1")
 	assert.Empty(t, host.AfterSteps, "a stale callback must not resurrect a cleared chain")
-	assert.NotEqual(t, node.StatusSucceeded, host.Status)
+	assert.NotEqual(t, run.StatusSucceeded, host.Status)
 }
 
 func TestRunActor_AfterStepResultDropsForeignRunID(t *testing.T) {
@@ -1158,7 +1156,7 @@ worker "w1" {
 	beforeRun := afterChainState(t, h)
 	beforeHost := afterChainNode(t, h, "worker.w1")
 	require.Len(t, beforeHost.AfterSteps, 1)
-	require.Equal(t, node.StatusRunning, beforeHost.AfterSteps[0].Status)
+	require.Equal(t, run.StatusRunning, beforeHost.AfterSteps[0].Status)
 	require.Equal(t, run.RunStatusRunning, beforeRun.Status)
 
 	// A callback delivered for another run must never cross the run boundary, even when the
@@ -1205,7 +1203,7 @@ worker "w2" {
 `)
 
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
-	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	require.Len(t, afterChainNode(t, h, "worker.w1").AfterSteps, 1)
 
 	resp, err := h.runClient.RerunNode(h.ctx, &run.RerunNodeReq{NodeAddr: "worker.w1", Reason: "test"})
@@ -1214,7 +1212,7 @@ worker "w2" {
 
 	host := afterChainNode(t, h, "worker.w1")
 	assert.Empty(t, host.AfterSteps, "rerun must clear the after chain")
-	assert.NotEqual(t, node.StatusSucceeded, host.Status)
+	assert.NotEqual(t, run.StatusSucceeded, host.Status)
 	assert.Empty(t, h.nodeCtrl.afterStepsMirror(h.runID, "worker.w1"),
 		"the read-model mirror must be cleared as well")
 }
@@ -1235,16 +1233,16 @@ worker "w1" {
 `)
 
 	h.actionDisp.mu.Lock()
-	h.actionDisp.onCall = func(_ string, _ daemon.ExecuteActionRequest) (daemon.ExecuteActionResponse, error) {
-		return daemon.ExecuteActionResponse{}, errors.New("worker exploded")
+	h.actionDisp.onCall = func(_ string, _ runner.ExecuteActionRequest) (runner.ExecuteActionResponse, error) {
+		return runner.ExecuteActionResponse{}, errors.New("worker exploded")
 	}
 	h.actionDisp.mu.Unlock()
 
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
 
-	host := awaitAfterNode(t, h, "worker.w1", node.StatusFailed)
+	host := awaitAfterNode(t, h, "worker.w1", run.StatusFailed)
 	require.Len(t, host.AfterSteps, 1)
-	assert.Equal(t, node.StatusFailed, host.AfterSteps[0].Status)
+	assert.Equal(t, run.StatusFailed, host.AfterSteps[0].Status)
 	assert.Contains(t, host.AfterSteps[0].ErrorMessage, "worker exploded")
 	assert.Equal(t, run.RunStatusFailed, afterChainState(t, h).Status)
 }
@@ -1276,7 +1274,7 @@ worker "w1" {
 	h.procLister.mu.Unlock()
 
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
-	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 
 	calls := h.actionDisp.callsSnapshot()
 	require.Len(t, calls, 1)
@@ -1307,19 +1305,19 @@ worker "w1" {
 
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
 
-	host := awaitAfterNode(t, h, "worker.w1", node.StatusFailed)
+	host := awaitAfterNode(t, h, "worker.w1", run.StatusFailed)
 	require.Len(t, host.AfterSteps, 1)
-	assert.Equal(t, node.StatusFailed, host.AfterSteps[0].Status)
+	assert.Equal(t, run.StatusFailed, host.AfterSteps[0].Status)
 	assert.Contains(t, host.AfterSteps[0].ErrorMessage, "no healthy worker available")
 	assert.Empty(t, h.actionDisp.callsSnapshot())
 	assert.Equal(t, run.RunStatusFailed, afterChainState(t, h).Status)
 }
 
 // pendingTrapCard returns the newest PENDING decision card mirrored on the host NodeActor.
-func pendingTrapCard(h *runHarness, hostCanon string) *node.DecisionCard {
+func pendingTrapCard(h *runHarness, hostCanon string) *run.DecisionCard {
 	rec := h.nodeCtrl.snapshot(h.runID, hostCanon)
 	for i := len(rec.cards) - 1; i >= 0; i-- {
-		if rec.cards[i].Status == node.DecisionStatusPending {
+		if rec.cards[i].Status == run.DecisionStatusPending {
 			card := rec.cards[i]
 			return &card
 		}
@@ -1337,12 +1335,12 @@ func submitTrapAnswer(
 	card := pendingTrapCard(h, hostCanon)
 	require.NotNil(t, card, "no pending trap card on %s", hostCanon)
 	rec := h.nodeCtrl.snapshot(h.runID, hostCanon)
-	_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: hostCanon,
 		Epoch:    rec.epoch,
-		Status:   node.StatusRunning,
-		TrapAnswer: &node.TrapAnswer{
+		Status:   run.StatusRunning,
+		TrapAnswer: &run.TrapAnswer{
 			CardID:         card.CardID,
 			TrapType:       "human",
 			TrapName:       "review",
@@ -1368,7 +1366,7 @@ func processSlotSum(h *runHarness) int {
 }
 
 // awaitAfterStepStatus polls the run state until the host step reaches want.
-func awaitAfterStepStatus(t *testing.T, h *runHarness, hostCanon string, index int, want node.NodeStatus) run.NodeRunSummary {
+func awaitAfterStepStatus(t *testing.T, h *runHarness, hostCanon string, index int, want run.NodeStatus) run.NodeRunSummary {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	var last run.NodeRunSummary
@@ -1432,11 +1430,11 @@ worker "w1" {
 
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
 
-	host := awaitAfterStepStatus(t, h, "worker.w1", 1, node.StatusPending)
+	host := awaitAfterStepStatus(t, h, "worker.w1", 1, run.StatusPending)
 	require.Len(t, host.AfterSteps, 3)
-	require.Equal(t, node.StatusWaitingHuman, host.AfterSteps[0].Status)
+	require.Equal(t, run.StatusWaitingHuman, host.AfterSteps[0].Status)
 	require.Equal(t, "trap.human.review", host.AfterSteps[0].Address)
-	assert.Equal(t, node.StatusRunning, host.Status, "the host stays RUNNING while parked on a trap")
+	assert.Equal(t, run.StatusRunning, host.Status, "the host stays RUNNING while parked on a trap")
 	assert.Equal(t, 1, startCalls(t, h, "worker.w1"))
 	assert.Equal(t, 0, h.actionDisp.dispatchCount(), "later steps must not run ahead of the human trap")
 	require.NotNil(t, pendingTrapCard(h, "worker.w1"))
@@ -1458,9 +1456,9 @@ worker "w1" {
 
 	// Completing the re-run re-resolves and re-executes the FULL chain from step 0.
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW2, nil)
-	host = awaitAfterStepStatus(t, h, "worker.w1", 1, node.StatusPending)
+	host = awaitAfterStepStatus(t, h, "worker.w1", 1, run.StatusPending)
 	require.Len(t, host.AfterSteps, 3, "the whole after chain must be re-resolved")
-	assert.Equal(t, node.StatusWaitingHuman, host.AfterSteps[0].Status, "the human card must be raised again")
+	assert.Equal(t, run.StatusWaitingHuman, host.AfterSteps[0].Status, "the human card must be raised again")
 	require.Len(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").cards, 2, "the re-run must raise a fresh card")
 	assert.Equal(t, 2, startCalls(t, h, "worker.w1"))
 	assert.Equal(t, 0, h.actionDisp.dispatchCount())
@@ -1496,21 +1494,21 @@ worker "w1" {
 `)
 
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
-	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusWaitingHuman)
 
 	err := submitTrapAnswer(t, h, "worker.w1", "reject", "   ", "revise")
 	require.Error(t, err)
-	assert.ErrorIs(t, err, node.ErrInvalidInput)
-	assert.ErrorIs(t, err, node.ErrInvalidDecision)
+	assert.ErrorIs(t, err, run.ErrInvalidInput)
+	assert.ErrorIs(t, err, run.ErrInvalidDecision)
 	assert.Contains(t, err.Error(), "required")
 
 	card := pendingTrapCard(h, "worker.w1")
 	require.NotNil(t, card)
-	assert.Equal(t, node.DecisionStatusPending, card.Status, "a rejected answer must leave the card PENDING")
+	assert.Equal(t, run.DecisionStatusPending, card.Status, "a rejected answer must leave the card PENDING")
 
 	host := afterChainNode(t, h, "worker.w1")
 	require.Len(t, host.AfterSteps, 1)
-	assert.Equal(t, node.StatusWaitingHuman, host.AfterSteps[0].Status, "the chain must not advance")
+	assert.Equal(t, run.StatusWaitingHuman, host.AfterSteps[0].Status, "the chain must not advance")
 	assert.Equal(t, uint64(1), h.nodeCtrl.snapshot(h.runID, "worker.w1").epoch)
 	assert.Equal(t, 1, startCalls(t, h, "worker.w1"))
 }
@@ -1546,17 +1544,17 @@ worker "w1" {
 `)
 
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
-	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusWaitingHuman)
 
 	require.NoError(t, submitTrapAnswer(t, h, "worker.w1", "reject", "first pass", "revise"))
 	assert.Equal(t, uint64(2), h.nodeCtrl.snapshot(h.runID, "worker.w1").epoch)
 
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW2, nil)
-	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusWaitingHuman)
 
 	require.NoError(t, submitTrapAnswer(t, h, "worker.w1", "reject", "second pass", "revise"))
 
-	requireRunNodeStatus(t, h, "worker.w1", node.StatusFailed)
+	requireRunNodeStatus(t, h, "worker.w1", run.StatusFailed)
 	state := afterChainState(t, h)
 	assert.Equal(t, run.RunStatusFailed, state.Status)
 	assert.Contains(t, state.ErrorMessage, "max_reworks")
@@ -1599,7 +1597,7 @@ worker "w1" {
 
 	branch := git.WorkBranchName(h.runID, "worker.w1")
 	h.completeNode(t, "worker.w1", branch, shaW1, nil)
-	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusWaitingHuman)
 
 	for round := 1; round <= 5; round++ {
 		require.NoError(t, submitTrapAnswer(t, h, "worker.w1", "reject",
@@ -1607,13 +1605,13 @@ worker "w1" {
 		assert.Equal(t, uint64(round+1), h.nodeCtrl.snapshot(h.runID, "worker.w1").epoch,
 			"rework %d must advance the host exactly once", round)
 		h.completeNode(t, "worker.w1", branch, fmt.Sprintf("%040x", 0xa00+round), nil)
-		awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+		awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusWaitingHuman)
 	}
 
 	// The sixth accepted rework exceeds the omitted `max_reworks` default of 5.
 	require.NoError(t, submitTrapAnswer(t, h, "worker.w1", "reject", "revision 6", "revise"))
 
-	requireRunNodeStatus(t, h, "worker.w1", node.StatusFailed)
+	requireRunNodeStatus(t, h, "worker.w1", run.StatusFailed)
 	state := afterChainState(t, h)
 	assert.Equal(t, run.RunStatusFailed, state.Status)
 	assert.Contains(t, state.ErrorMessage, "max_reworks")
@@ -1662,15 +1660,15 @@ worker "w1" {
 `)
 
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
-	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusWaitingHuman)
 	require.NoError(t, submitTrapAnswer(t, h, "worker.w1", "approve", "", "approve"))
 
 	// The harness dispatcher completes the `action` step inline, so waiting on the armed timer
 	// implies both the human trap step and the action step already succeeded.
-	host := awaitAfterStepStatus(t, h, "worker.w1", 2, node.StatusArmed)
+	host := awaitAfterStepStatus(t, h, "worker.w1", 2, run.StatusArmed)
 	require.Len(t, host.AfterSteps, 3)
-	assert.Equal(t, node.StatusSucceeded, host.AfterSteps[0].Status)
-	assert.Equal(t, node.StatusSucceeded, host.AfterSteps[1].Status)
+	assert.Equal(t, run.StatusSucceeded, host.AfterSteps[0].Status)
+	assert.Equal(t, run.StatusSucceeded, host.AfterSteps[1].Status)
 	timerStep := host.AfterSteps[2]
 	assert.Equal(t, "trap.timer.bake", timerStep.Address)
 	assert.Equal(t, "timer", timerStep.TrapType)
@@ -1679,7 +1677,7 @@ worker "w1" {
 
 	assert.Equal(t, 1, h.actionDisp.dispatchCount(), "the timer must never dispatch an action")
 	assert.Equal(t, 0, processSlotSum(h), "an armed timer must occupy zero worker slots")
-	assert.Equal(t, node.StatusRunning, host.Status)
+	assert.Equal(t, run.StatusRunning, host.Status)
 	assert.Equal(t, run.RunStatusRunning, afterChainState(t, h).Status)
 
 	reminderName := run.TrapTimerReminderName("worker.w1", 2)
@@ -1700,9 +1698,9 @@ worker "w1" {
 	h.clock.Advance(11 * time.Minute)
 	h.runActor.ReminderCall(reminderName, nil, "", "")
 
-	host = awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	host = awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	require.Len(t, host.AfterSteps, 3)
-	assert.Equal(t, node.StatusSucceeded, host.AfterSteps[2].Status)
+	assert.Equal(t, run.StatusSucceeded, host.AfterSteps[2].Status)
 	require.NotNil(t, host.AfterSteps[2].Output)
 	completedType, err := ctyjson.ImpliedType(host.AfterSteps[2].Output.ValueJSON)
 	require.NoError(t, err)
@@ -1761,12 +1759,12 @@ merge "integrate" {
 `)
 
 	h.completeNode(t, "worker.w0", git.WorkBranchName(h.runID, "worker.w0"), shaW1, nil)
-	awaitAfterNode(t, h, "worker.w1", node.StatusRunning)
+	awaitAfterNode(t, h, "worker.w1", run.StatusRunning)
 	require.Eventually(t, func() bool { return len(h.mergeCtrl.enqueuedSnapshots()) == 1 }, 5*time.Second, 2*time.Millisecond,
 		"the merge must enqueue once its source chain is complete")
 
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW2, nil)
-	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusWaitingHuman)
 
 	require.NoError(t, submitTrapAnswer(t, h, "worker.w1", "reject", "restart upstream", "revise"))
 
@@ -1782,7 +1780,7 @@ merge "integrate" {
 	assert.Empty(t, afterChainNode(t, h, "worker.w1").AfterSteps)
 
 	assert.NotEmpty(t, h.mergeCtrl.cancelSnapshots(), "an enqueued merge must be cancelled by the cascade")
-	requireRunNodeStatus(t, h, "merge.integrate", node.StatusPending)
+	requireRunNodeStatus(t, h, "merge.integrate", run.StatusPending)
 	assert.Equal(t, run.RunStatusRunning, afterChainState(t, h).Status)
 }
 
@@ -1830,13 +1828,13 @@ worker "w1" {
 // ---------------------------------------------------------------------------
 
 // pollWireValue encodes a cty value as the wire shape `PollTrapResponse.Output` carries.
-func pollWireValue(t *testing.T, v cty.Value) daemon.ActionWireValue {
+func pollWireValue(t *testing.T, v cty.Value) runner.ActionWireValue {
 	t.Helper()
 	typeJSON, err := ctyjson.MarshalType(v.Type())
 	require.NoError(t, err)
 	valueJSON, err := ctyjson.Marshal(v, v.Type())
 	require.NoError(t, err)
-	return daemon.ActionWireValue{TypeJSON: typeJSON, ValueJSON: valueJSON}
+	return runner.ActionWireValue{TypeJSON: typeJSON, ValueJSON: valueJSON}
 }
 
 // awaitPolls waits until the fake dispatcher recorded at least want poll attempts.
@@ -1914,13 +1912,13 @@ func startProbeTrapRun(t *testing.T, runID, trapBody, after string) *runHarness 
 }
 
 // pendingPRClosedCard returns the pending RunActor-owned `trap_pr_closed` card.
-func pendingPRClosedCard(t *testing.T, h *runHarness) *node.DecisionCard {
+func pendingPRClosedCard(t *testing.T, h *runHarness) *run.DecisionCard {
 	t.Helper()
 	resp, err := h.runActor.ListDecisions(h.ctx, &run.ListDecisionsReq{})
 	require.NoError(t, err)
 	for i := range resp.Decisions {
-		if resp.Decisions[i].Kind == node.DecisionKindTrapPRClosed &&
-			resp.Decisions[i].Status == node.DecisionStatusPending {
+		if resp.Decisions[i].Kind == run.DecisionKindTrapPRClosed &&
+			resp.Decisions[i].Status == run.DecisionStatusPending {
 			card := resp.Decisions[i]
 			return &card
 		}
@@ -1999,10 +1997,10 @@ func TestRunActorTrapProbeImmediatePollAndDefaultInterval(t *testing.T) {
 	assert.NotNil(t, calls[0].Req.Caller)
 
 	host := awaitAfterStepObserved(t, h, "worker.w1", 0, "pending")
-	assert.Equal(t, node.StatusArmed, host.AfterSteps[0].Status)
+	assert.Equal(t, run.StatusArmed, host.AfterSteps[0].Status)
 	assert.Equal(t, time.Minute, host.AfterSteps[0].PollInterval)
 	assert.Equal(t, shaW1, host.AfterSteps[0].ExpectedHeadSHA)
-	assert.Equal(t, node.StatusRunning, host.Status)
+	assert.Equal(t, run.StatusRunning, host.Status)
 	assert.Equal(t, run.RunStatusRunning, afterChainState(t, h).Status)
 	assert.Equal(t, 0, processSlotSum(h), "a polling trap must never hold a worker slot")
 	assert.Equal(t, 0, h.actionDisp.dispatchCount(), "a polling trap must never dispatch an after action")
@@ -2031,8 +2029,8 @@ func TestRunActorTrapProbePassAdvancesChain(t *testing.T) {
 	h := startProbeTrapRun(t, "run-trap-poll-pass", "", "[trap.probe.gate, action.tool.publish]")
 
 	h.actionDisp.queuePolls(
-		daemon.PollTrapResponse{State: "WAITING", Summary: "pending"},
-		daemon.PollTrapResponse{
+		runner.PollTrapResponse{State: "WAITING", Summary: "pending"},
+		runner.PollTrapResponse{
 			State:   "PASS",
 			Summary: "ready",
 			Output: pollWireValue(t, cty.ObjectVal(map[string]cty.Value{
@@ -2043,7 +2041,7 @@ func TestRunActorTrapProbePassAdvancesChain(t *testing.T) {
 	)
 
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
-	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusArmed)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusArmed)
 	awaitPolls(t, h, 1)
 	assert.Equal(t, 0, h.actionDisp.dispatchCount(), "the next step must stay parked while polling")
 	awaitAfterStepSettled(t, h, "worker.w1", 0)
@@ -2052,7 +2050,7 @@ func TestRunActorTrapProbePassAdvancesChain(t *testing.T) {
 	reminderName := run.TrapPollReminderName("worker.w1", 0, 1)
 	h.runActor.ReminderCall(reminderName, nil, "", "")
 
-	host := awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusSucceeded)
+	host := awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusSucceeded)
 	require.NotNil(t, host.AfterSteps[0].Output)
 	passedType, err := ctyjson.ImpliedType(host.AfterSteps[0].Output.ValueJSON)
 	require.NoError(t, err)
@@ -2062,7 +2060,7 @@ func TestRunActorTrapProbePassAdvancesChain(t *testing.T) {
 
 	dispatches := awaitAfterDispatches(t, h, 1)
 	assert.Len(t, dispatches, 1, "a PASS must dispatch the next after step exactly once")
-	awaitAfterStepStatus(t, h, "worker.w1", 1, node.StatusSucceeded)
+	awaitAfterStepStatus(t, h, "worker.w1", 1, run.StatusSucceeded)
 	assert.False(t, h.remSched.isRegistered(reminderName), "a PASS must unregister the poll reminder")
 	assert.Equal(t, 0, processSlotSum(h))
 	awaitRunStatus(t, h, run.RunStatusSucceeded)
@@ -2080,9 +2078,9 @@ trap "probe" "gate" {
 }
 `, "[trap.probe.gate]")
 
-	h.actionDisp.queuePolls(daemon.PollTrapResponse{State: "WAITING", Summary: "checks running"})
+	h.actionDisp.queuePolls(runner.PollTrapResponse{State: "WAITING", Summary: "checks running"})
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
-	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusArmed)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusArmed)
 	awaitPolls(t, h, 1)
 	awaitAfterStepObserved(t, h, "worker.w1", 0, "checks running")
 
@@ -2090,9 +2088,9 @@ trap "probe" "gate" {
 	reminderName := run.TrapPollReminderName("worker.w1", 0, 1)
 	h.runActor.ReminderCall(reminderName, nil, "", "")
 
-	host := awaitAfterNode(t, h, "worker.w1", node.StatusFailed)
+	host := awaitAfterNode(t, h, "worker.w1", run.StatusFailed)
 	require.Len(t, host.AfterSteps, 1)
-	assert.Equal(t, node.StatusFailed, host.AfterSteps[0].Status)
+	assert.Equal(t, run.StatusFailed, host.AfterSteps[0].Status)
 	assert.Equal(t, "timeout", host.AfterSteps[0].Outcome)
 	assert.Contains(t, host.AfterSteps[0].ErrorMessage, "5m0s")
 	assert.Contains(t, host.AfterSteps[0].ErrorMessage, "checks running",
@@ -2123,7 +2121,7 @@ trap "probe" "gate" {
 }
 `, "[trap.probe.gate]")
 
-	reworkResp := daemon.PollTrapResponse{
+	reworkResp := runner.PollTrapResponse{
 		State: "REWORK", ReworkName: "improve", ReworkOn: "needs_work", Summary: "needs work",
 	}
 	h.actionDisp.queuePolls(reworkResp)
@@ -2145,12 +2143,12 @@ trap "probe" "gate" {
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
 	awaitPolls(t, h, 2)
 	host := awaitAfterStep(t, h, "worker.w1", 0, "stale rework notice", func(r run.AfterStepRecord) bool {
-		return r.Status == node.StatusArmed && strings.Contains(r.LastObserved, "rework already requested")
+		return r.Status == run.StatusArmed && strings.Contains(r.LastObserved, "rework already requested")
 	})
 
 	rec = h.nodeCtrl.snapshot(h.runID, "worker.w1")
 	assert.Len(t, rec.advanceCalls, 1, "an unchanged head SHA must never trigger a second rework")
-	assert.Equal(t, node.StatusArmed, host.AfterSteps[0].Status, "the trap must keep polling")
+	assert.Equal(t, run.StatusArmed, host.AfterSteps[0].Status, "the trap must keep polling")
 	assert.Equal(t, 0, processSlotSum(h))
 }
 
@@ -2174,14 +2172,14 @@ trap "probe" "gate" {
 	awaitPolls(t, h, 1)
 
 	host := awaitAfterStepSettled(t, h, "worker.w1", 0)
-	assert.Equal(t, node.StatusArmed, host.AfterSteps[0].Status)
-	assert.Equal(t, node.StatusRunning, host.Status)
+	assert.Equal(t, run.StatusArmed, host.AfterSteps[0].Status)
+	assert.Equal(t, run.StatusRunning, host.Status)
 	assert.Equal(t, run.RunStatusRunning, afterChainState(t, h).Status)
 
 	// The outer timeout still applies once the transport keeps failing.
 	h.clock.Advance(6 * time.Minute)
 	h.runActor.ReminderCall(run.TrapPollReminderName("worker.w1", 0, 1), nil, "", "")
-	host = awaitAfterNode(t, h, "worker.w1", node.StatusFailed)
+	host = awaitAfterNode(t, h, "worker.w1", run.StatusFailed)
 	require.Len(t, host.AfterSteps, 1)
 	assert.Equal(t, "timeout", host.AfterSteps[0].Outcome)
 	assert.Equal(t, 0, processSlotSum(h))
@@ -2199,7 +2197,7 @@ trap "github_pr" "ship" {
 }
 `, "[trap.github_pr.ship]")
 
-	h.actionDisp.queuePolls(daemon.PollTrapResponse{
+	h.actionDisp.queuePolls(runner.PollTrapResponse{
 		State:         "PASS",
 		Summary:       "merged",
 		Output:        pollWireValue(t, cty.ObjectVal(map[string]cty.Value{"outcome": cty.StringVal("merged")})),
@@ -2215,9 +2213,9 @@ trap "github_pr" "ship" {
 	assert.Equal(t, []string{"merged"}, calls[0].Req.PassOn)
 
 	awaitRunStatus(t, h, run.RunStatusSucceeded)
-	host := awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	host := awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	require.Len(t, host.AfterSteps, 1)
-	assert.Equal(t, node.StatusSucceeded, host.AfterSteps[0].Status)
+	assert.Equal(t, run.StatusSucceeded, host.AfterSteps[0].Status)
 	assert.Equal(t, "main", host.WorkBranch, "a merged PR must publish its base branch upstream")
 	assert.Equal(t, "merge123", host.CommitSHA, "a merged PR must publish its merge commit upstream")
 	assert.Equal(t, run.RunStatusSucceeded, afterChainState(t, h).Status)
@@ -2238,8 +2236,8 @@ trap "github_pr" "ship" {
 `
 
 // prClosedResponse is the frozen 052b closed-without-merge outcome.
-func prClosedResponse() daemon.PollTrapResponse {
-	return daemon.PollTrapResponse{
+func prClosedResponse() runner.PollTrapResponse {
+	return runner.PollTrapResponse{
 		State:        "PR_CLOSED",
 		Summary:      "PR #42 was closed without being merged",
 		LastObserved: "closed",
@@ -2258,7 +2256,7 @@ func parkOnClosedPR(t *testing.T, h *runHarness, sha string) run.NodeRunSummary 
 	t.Helper()
 	h.actionDisp.queuePolls(prClosedResponse())
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), sha, nil)
-	host := awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+	host := awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusWaitingHuman)
 	awaitRunStatus(t, h, run.RunStatusWaitingHuman)
 	return host
 }
@@ -2270,7 +2268,7 @@ func TestRunActorTrapPRClosedRaisesRunActorCardAndWaits(t *testing.T) {
 
 	host := parkOnClosedPR(t, h, shaW1)
 	require.Len(t, host.AfterSteps, 1)
-	assert.Equal(t, node.StatusWaitingHuman, host.AfterSteps[0].Status)
+	assert.Equal(t, run.StatusWaitingHuman, host.AfterSteps[0].Status)
 	assert.Equal(t, 0, processSlotSum(h), "a closed PR must never hold a worker slot")
 
 	card := pendingPRClosedCard(t, h)
@@ -2307,8 +2305,8 @@ func TestRunActorListDecisionsScopesRunOwnedTrapsToHost(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, scoped.Decisions, 1)
 	assert.Equal(t, card.CardID, scoped.Decisions[0].CardID)
-	assert.Equal(t, node.DecisionKindTrapPRClosed, scoped.Decisions[0].Kind)
-	assert.Equal(t, node.DecisionStatusPending, scoped.Decisions[0].Status)
+	assert.Equal(t, run.DecisionKindTrapPRClosed, scoped.Decisions[0].Kind)
+	assert.Equal(t, run.DecisionStatusPending, scoped.Decisions[0].Status)
 
 	other, err := h.runActor.ListDecisions(h.ctx, &run.ListDecisionsReq{NodeAddr: "worker.unrelated"})
 	require.NoError(t, err)
@@ -2322,7 +2320,7 @@ func TestRunActorTrapPRClosedContinueReworkBypassesMaxReworks(t *testing.T) {
 	h := startProbeTrapRun(t, "run-trap-poll-continue", prClosedTrapRoots, "[trap.github_pr.ship]")
 
 	// Exhaust the single allowed rework through the ordinary `changes_requested` path.
-	h.actionDisp.queuePolls(daemon.PollTrapResponse{
+	h.actionDisp.queuePolls(runner.PollTrapResponse{
 		State: "REWORK", ReworkName: "improve", ReworkOn: "changes_requested", Summary: "please fix",
 	})
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
@@ -2343,7 +2341,7 @@ func TestRunActorTrapPRClosedContinueReworkBypassesMaxReworks(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.True(t, answer.Accepted)
-	assert.Equal(t, node.DecisionStatusAnswered, answer.Card.Status)
+	assert.Equal(t, run.DecisionStatusAnswered, answer.Card.Status)
 	assert.Equal(t, run.RunStatusRunning, answer.RunStatus)
 
 	rec := awaitAdvanceCalls(t, h, "worker.w1", 2)
@@ -2371,7 +2369,7 @@ func TestRunActorTrapPRClosedAbortFailsRunCleanly(t *testing.T) {
 	assert.True(t, answer.Accepted)
 	assert.Equal(t, run.RunStatusFailed, answer.RunStatus)
 
-	host := awaitAfterNode(t, h, "worker.w1", node.StatusFailed)
+	host := awaitAfterNode(t, h, "worker.w1", run.StatusFailed)
 	require.Len(t, host.AfterSteps, 1)
 	assert.Equal(t, "aborted", host.AfterSteps[0].Outcome)
 	assert.Contains(t, host.AfterSteps[0].ErrorMessage, "closed without merge; run aborted by human")
@@ -2416,19 +2414,19 @@ func TestRunActorTrapPollColdStartHealsInFlightAndReminder(t *testing.T) {
 
 	release := make(chan struct{})
 	var once sync.Once
-	h.actionDisp.setPollHook(func(_ string, req daemon.PollTrapRequest) (daemon.PollTrapResponse, error) {
+	h.actionDisp.setPollHook(func(_ string, req runner.PollTrapRequest) (runner.PollTrapResponse, error) {
 		var first bool
 		once.Do(func() { first = true })
 		if first {
 			<-release
 		}
-		return stampPollResponse(req, daemon.PollTrapResponse{State: "WAITING", Summary: "pending"}), nil
+		return stampPollResponse(req, runner.PollTrapResponse{State: "WAITING", Summary: "pending"}), nil
 	})
 	defer close(release)
 
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
 	awaitPolls(t, h, 1)
-	host := awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusArmed)
+	host := awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusArmed)
 	require.True(t, host.AfterSteps[0].PollInFlight, "an outstanding dispatch must stay in flight")
 
 	// Cold activation: a brand new actor over the same persisted state, with the dispatch still
@@ -2443,7 +2441,7 @@ func TestRunActorTrapPollColdStartHealsInFlightAndReminder(t *testing.T) {
 		"cold start must re-register the periodic poll reminder")
 
 	host = awaitAfterStepSettled(t, h, "worker.w1", 0)
-	assert.Equal(t, node.StatusArmed, host.AfterSteps[0].Status)
+	assert.Equal(t, run.StatusArmed, host.AfterSteps[0].Status)
 	assert.Equal(t, 0, processSlotSum(h))
 }
 
@@ -2456,7 +2454,7 @@ func TestRunActorTrapPollColdStartRecoversLostReminder(t *testing.T) {
 
 	// The scheduler is down for the whole arming phase, so no registration ever happened.
 	h.remSched.failEnsures()
-	h.actionDisp.queuePolls(daemon.PollTrapResponse{State: "WAITING", Summary: "pending"})
+	h.actionDisp.queuePolls(runner.PollTrapResponse{State: "WAITING", Summary: "pending"})
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
 	awaitPolls(t, h, 1)
 	awaitAfterStepObserved(t, h, "worker.w1", 0, "pending")
@@ -2487,8 +2485,8 @@ func TestRunActorTrapPollReminderIgnoredAfterTerminalRun(t *testing.T) {
 	h := startProbeTrapRun(t, "run-trap-poll-terminal", "", "[trap.probe.gate]")
 
 	h.actionDisp.queuePolls(
-		daemon.PollTrapResponse{State: "WAITING", Summary: "pending"},
-		daemon.PollTrapResponse{
+		runner.PollTrapResponse{State: "WAITING", Summary: "pending"},
+		runner.PollTrapResponse{
 			State:  "PASS",
 			Output: pollWireValue(t, cty.ObjectVal(map[string]cty.Value{"outcome": cty.StringVal("ready")})),
 		},
@@ -2517,33 +2515,33 @@ func TestRunActorTrapPollReplyFences(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name   string
-		mutate func(req daemon.PollTrapRequest, resp *daemon.PollTrapResponse)
+		mutate func(req runner.PollTrapRequest, resp *runner.PollTrapResponse)
 	}{
-		{name: "not-accepted", mutate: func(_ daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+		{name: "not-accepted", mutate: func(_ runner.PollTrapRequest, resp *runner.PollTrapResponse) {
 			resp.Accepted = false
 		}},
-		{name: "empty-process", mutate: func(_ daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+		{name: "empty-process", mutate: func(_ runner.PollTrapRequest, resp *runner.PollTrapResponse) {
 			resp.ProcessID = ""
 		}},
-		{name: "wrong-process", mutate: func(_ daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+		{name: "wrong-process", mutate: func(_ runner.PollTrapRequest, resp *runner.PollTrapResponse) {
 			resp.ProcessID = "proc-other"
 		}},
-		{name: "empty-host", mutate: func(_ daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+		{name: "empty-host", mutate: func(_ runner.PollTrapRequest, resp *runner.PollTrapResponse) {
 			resp.HostNodeAddr = ""
 		}},
-		{name: "wrong-host", mutate: func(_ daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+		{name: "wrong-host", mutate: func(_ runner.PollTrapRequest, resp *runner.PollTrapResponse) {
 			resp.HostNodeAddr = "worker.w2"
 		}},
-		{name: "wrong-run", mutate: func(_ daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+		{name: "wrong-run", mutate: func(_ runner.PollTrapRequest, resp *runner.PollTrapResponse) {
 			resp.RunID = "run-somebody-else"
 		}},
-		{name: "wrong-epoch", mutate: func(_ daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+		{name: "wrong-epoch", mutate: func(_ runner.PollTrapRequest, resp *runner.PollTrapResponse) {
 			resp.Epoch = 9
 		}},
-		{name: "wrong-step", mutate: func(_ daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+		{name: "wrong-step", mutate: func(_ runner.PollTrapRequest, resp *runner.PollTrapResponse) {
 			resp.StepIndex = 3
 		}},
-		{name: "stale-head-sha", mutate: func(_ daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+		{name: "stale-head-sha", mutate: func(_ runner.PollTrapRequest, resp *runner.PollTrapResponse) {
 			resp.ExpectedHeadSHA = "0000000000000000000000000000000000000000"
 		}},
 	}
@@ -2553,7 +2551,7 @@ func TestRunActorTrapPollReplyFences(t *testing.T) {
 			t.Parallel()
 			runID := fmt.Sprintf("run-trap-poll-fence-%d", i)
 			h := startProbeTrapRun(t, runID, "", "[trap.probe.gate]")
-			h.actionDisp.setPollMutate(func(req daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+			h.actionDisp.setPollMutate(func(req runner.PollTrapRequest, resp *runner.PollTrapResponse) {
 				resp.State = "PASS"
 				resp.Output = pollWireValue(t, cty.ObjectVal(map[string]cty.Value{"outcome": cty.StringVal("ready")}))
 				tc.mutate(req, resp)
@@ -2564,7 +2562,7 @@ func TestRunActorTrapPollReplyFences(t *testing.T) {
 
 			host := afterChainNode(t, h, "worker.w1")
 			require.Len(t, host.AfterSteps, 1)
-			assert.Equal(t, node.StatusArmed, host.AfterSteps[0].Status,
+			assert.Equal(t, run.StatusArmed, host.AfterSteps[0].Status,
 				"a fenced reply must never resolve the armed step")
 			assert.Empty(t, host.AfterSteps[0].LastObserved, "a fenced reply must not be observed")
 			assert.Nil(t, host.AfterSteps[0].Output, "a fenced reply must not publish output")
@@ -2580,7 +2578,7 @@ func TestRunActorTrapPollReplyFences(t *testing.T) {
 func TestRunActorTrapPollReplyRejectedAfterRunDeletion(t *testing.T) {
 	t.Parallel()
 	h := startProbeTrapRun(t, "run-trap-poll-fence-deleted", "", "[trap.probe.gate]")
-	h.actionDisp.setPollMutate(func(_ daemon.PollTrapRequest, _ *daemon.PollTrapResponse) {
+	h.actionDisp.setPollMutate(func(_ runner.PollTrapRequest, _ *runner.PollTrapResponse) {
 		// The dispatch runs outside the actor lock, so a concurrent operator delete is safe here.
 		_, err := h.runActor.DeleteRun(h.ctx, &run.DeleteRunReq{})
 		require.NoError(t, err)
@@ -2593,7 +2591,7 @@ func TestRunActorTrapPollReplyRejectedAfterRunDeletion(t *testing.T) {
 	assert.Equal(t, run.RunStatusDeleted, st.Status, "a late reply must not resurrect a deleted run")
 	host := afterChainNode(t, h, "worker.w1")
 	require.Len(t, host.AfterSteps, 1)
-	assert.NotEqual(t, node.StatusSucceeded, host.AfterSteps[0].Status)
+	assert.NotEqual(t, run.StatusSucceeded, host.AfterSteps[0].Status)
 	assert.Empty(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").advanceCalls)
 }
 
@@ -2609,7 +2607,7 @@ trap "probe" "gate" {
   timeout   = "5m"
 }
 `, "[trap.probe.gate]")
-	h.actionDisp.setPollMutate(func(_ daemon.PollTrapRequest, _ *daemon.PollTrapResponse) {
+	h.actionDisp.setPollMutate(func(_ runner.PollTrapRequest, _ *runner.PollTrapResponse) {
 		h.clock.Advance(6 * time.Minute)
 	})
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
@@ -2618,7 +2616,7 @@ trap "probe" "gate" {
 
 	host := afterChainNode(t, h, "worker.w1")
 	require.Len(t, host.AfterSteps, 1)
-	assert.NotEqual(t, node.StatusSucceeded, host.AfterSteps[0].Status,
+	assert.NotEqual(t, run.StatusSucceeded, host.AfterSteps[0].Status,
 		"a reply past the deadline must not resolve the step")
 	assert.Nil(t, host.AfterSteps[0].Output, "a reply past the deadline must not publish output")
 	assert.Empty(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").advanceCalls)
@@ -2633,14 +2631,14 @@ func TestRunActorTrapPollDropsSupersededReply(t *testing.T) {
 	blockFirst := make(chan struct{})
 	firstPassed := make(chan struct{})
 	var once sync.Once
-	h.actionDisp.setPollHook(func(_ string, req daemon.PollTrapRequest) (daemon.PollTrapResponse, error) {
+	h.actionDisp.setPollHook(func(_ string, req runner.PollTrapRequest) (runner.PollTrapResponse, error) {
 		var first bool
 		once.Do(func() { first = true })
 		if !first {
-			return stampPollResponse(req, daemon.PollTrapResponse{State: "WAITING", Summary: "fresh"}), nil
+			return stampPollResponse(req, runner.PollTrapResponse{State: "WAITING", Summary: "fresh"}), nil
 		}
 		<-blockFirst
-		resp := stampPollResponse(req, daemon.PollTrapResponse{State: "PASS"})
+		resp := stampPollResponse(req, runner.PollTrapResponse{State: "PASS"})
 		resp.Output = pollWireValue(t, cty.ObjectVal(map[string]cty.Value{"outcome": cty.StringVal("stale")}))
 		close(firstPassed)
 		return resp, nil
@@ -2648,7 +2646,7 @@ func TestRunActorTrapPollDropsSupersededReply(t *testing.T) {
 
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
 	awaitPolls(t, h, 1)
-	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusArmed)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusArmed)
 
 	// The first dispatch hangs, the grace window elapses and a second poll supersedes it.
 	h.clock.Advance(2 * time.Minute)
@@ -2662,7 +2660,7 @@ func TestRunActorTrapPollDropsSupersededReply(t *testing.T) {
 	<-firstPassed
 	awaitNoMorePolls(t, h, 2)
 	host := awaitAfterStepSettled(t, h, "worker.w1", 0)
-	assert.Equal(t, node.StatusArmed, host.AfterSteps[0].Status,
+	assert.Equal(t, run.StatusArmed, host.AfterSteps[0].Status,
 		"a superseded dispatch must never resolve the step")
 	assert.Equal(t, "fresh", host.AfterSteps[0].LastObserved)
 	assert.Empty(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").advanceCalls)
@@ -2685,7 +2683,7 @@ func TestRunActorTrapPRClosedCardSurvivesReconcile(t *testing.T) {
 	}
 	host := afterChainNode(t, h, "worker.w1")
 	require.Len(t, host.AfterSteps, 1)
-	assert.Equal(t, node.StatusWaitingHuman, host.AfterSteps[0].Status)
+	assert.Equal(t, run.StatusWaitingHuman, host.AfterSteps[0].Status)
 }
 
 // TestRunActorTrapPollRemindersSweptOnRunDeletion unregisters every armed poll reminder when the
@@ -2693,7 +2691,7 @@ func TestRunActorTrapPRClosedCardSurvivesReconcile(t *testing.T) {
 func TestRunActorTrapPollRemindersSweptOnRunDeletion(t *testing.T) {
 	t.Parallel()
 	h := startProbeTrapRun(t, "run-trap-poll-sweep-delete", "", "[trap.probe.gate]")
-	h.actionDisp.queuePolls(daemon.PollTrapResponse{State: "WAITING", Summary: "pending"})
+	h.actionDisp.queuePolls(runner.PollTrapResponse{State: "WAITING", Summary: "pending"})
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
 	awaitPolls(t, h, 1)
 	awaitAfterStepObserved(t, h, "worker.w1", 0, "pending")
@@ -2747,8 +2745,8 @@ worker "w2" {
 }
 `
 	h := startAfterChainRun(t, "run-trap-poll-sweep-terminal", body)
-	h.actionDisp.setPollHook(func(_ string, req daemon.PollTrapRequest) (daemon.PollTrapResponse, error) {
-		return stampPollResponse(req, daemon.PollTrapResponse{State: "WAITING", Summary: "pending"}), nil
+	h.actionDisp.setPollHook(func(_ string, req runner.PollTrapRequest) (runner.PollTrapResponse, error) {
+		return stampPollResponse(req, runner.PollTrapResponse{State: "WAITING", Summary: "pending"}), nil
 	})
 	for _, canon := range []string{"worker.w1", "worker.w2"} {
 		h.completeNode(t, canon, git.WorkBranchName(h.runID, canon), shaW1, nil)
@@ -2881,20 +2879,20 @@ worker "w2" {
 	for _, addr := range []string{"worker.w1", "worker.w2"} {
 		rec := h.nodeCtrl.snapshot(h.runID, addr)
 		h.nodeCtrl.mu.Lock()
-		h.nodeCtrl.getOrInit(h.runID, addr).status = node.StatusFailed
+		h.nodeCtrl.getOrInit(h.runID, addr).status = run.StatusFailed
 		h.nodeCtrl.mu.Unlock()
-		_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		_, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID:        h.runID,
 			NodeAddr:     addr,
 			Epoch:        rec.epoch,
-			Status:       node.StatusFailed,
+			Status:       run.StatusFailed,
 			ErrorMessage: "worker crashed",
 			OccurredAt:   time.Now().UTC(),
 		})
 		require.NoError(t, err)
 	}
 	awaitRunStatus(t, h, run.RunStatusFailed)
-	require.Equal(t, node.StatusFailed, h.nodeCtrl.snapshot(h.runID, "worker.w2").status)
+	require.Equal(t, run.StatusFailed, h.nodeCtrl.snapshot(h.runID, "worker.w2").status)
 
 	w1 := h.nodeCtrl.snapshot(h.runID, "worker.w1")
 	wake, err := h.runActor.WakeFailedNode(h.ctx, &run.WakeFailedNodeReq{
@@ -2911,10 +2909,10 @@ worker "w2" {
 	assert.Empty(t, state.ErrorMessage)
 	for _, n := range state.Nodes {
 		if n.Address == "worker.w2" {
-			assert.Equal(t, node.StatusFailed, n.Status, "a failed sibling must never be resurrected")
+			assert.Equal(t, run.StatusFailed, n.Status, "a failed sibling must never be resurrected")
 		}
 	}
-	assert.Equal(t, node.StatusFailed, h.nodeCtrl.snapshot(h.runID, "worker.w2").status)
+	assert.Equal(t, run.StatusFailed, h.nodeCtrl.snapshot(h.runID, "worker.w2").status)
 
 	woken := h.nodeCtrl.snapshot(h.runID, "worker.w1")
 	assert.Greater(t, woken.epoch, w1.epoch, "the woken node must move onto a fresh epoch")
@@ -2934,7 +2932,7 @@ worker "w2" {
 	assert.False(t, stale.Accepted)
 	assert.True(t, stale.StaleEpoch)
 	assert.Equal(t, run.ErrCodeStaleEpoch, stale.ErrorCode)
-	assert.Equal(t, node.StatusFailed, h.nodeCtrl.snapshot(h.runID, "worker.w2").status)
+	assert.Equal(t, run.StatusFailed, h.nodeCtrl.snapshot(h.runID, "worker.w2").status)
 }
 
 func TestRunActor_WakeFailedNodeRejectsNonFailedNode(t *testing.T) {
@@ -2964,11 +2962,11 @@ worker "w1" {
 }
 `)
 
-	notice := &node.NodeEventNotification{
+	notice := &run.NodeEventNotification{
 		RunID:      h.runID,
 		NodeAddr:   "worker.w1",
 		Epoch:      1,
-		Status:     node.StatusQueuedSlot,
+		Status:     run.StatusQueuedSlot,
 		OccurredAt: time.Now().UTC(),
 	}
 	for i := 0; i < 2; i++ {
@@ -2977,7 +2975,7 @@ worker "w1" {
 		require.NotNil(t, resp)
 		assert.True(t, resp.Accepted)
 	}
-	assert.Contains(t, []node.NodeStatus{node.StatusQueuedSlot, node.StatusRunning},
+	assert.Contains(t, []run.NodeStatus{run.StatusQueuedSlot, run.StatusRunning},
 		h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
 	assert.Len(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").resetCalls, 0,
 		"a queue notification must never reset the node")
@@ -3019,8 +3017,8 @@ type blockingResetNodeController struct {
 func (c *blockingResetNodeController) ResetForRerun(
 	ctx context.Context,
 	runID, canonicalNodeAddr string,
-	req *node.ResetForRerunReq,
-) (*node.ResetForRerunResp, error) {
+	req *run.ResetForRerunReq,
+) (*run.ResetForRerunResp, error) {
 	select {
 	case c.started <- struct{}{}:
 	default:
@@ -3038,8 +3036,8 @@ func (c *failingResetNodeController) ResetForRerun(
 	context.Context,
 	string,
 	string,
-	*node.ResetForRerunReq,
-) (*node.ResetForRerunResp, error) {
+	*run.ResetForRerunReq,
+) (*run.ResetForRerunResp, error) {
 	return nil, c.err
 }
 
@@ -3116,11 +3114,11 @@ worker "w1" {
 		t.Fatal("RerunNode invoked ResetForRerun before returning")
 	default:
 	}
-	stale, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	stale, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: "worker.w1",
 		Epoch:    1,
-		Status:   node.StatusFailed,
+		Status:   run.StatusFailed,
 		Outcome: &runner.NodeOutcome{
 			FailureReason: "late failure from the pre-rerun epoch",
 		},
@@ -3128,20 +3126,20 @@ worker "w1" {
 	require.NoError(t, err)
 	assert.True(t, stale.StaleEpoch, "pending recovery fences events from the pre-reset epoch")
 	assert.Equal(t, run.RunStatusRunning, afterChainState(t, h).Status)
-	conflicting, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	conflicting, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: "worker.w1",
 		Epoch:    2,
-		Status:   node.StatusFailed,
+		Status:   run.StatusFailed,
 	})
 	require.NoError(t, err)
 	assert.True(t, conflicting.StaleEpoch,
 		"the optimistic epoch remains fenced while its reset is still pending")
-	ahead, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	ahead, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: "worker.w1",
 		Epoch:    3,
-		Status:   node.StatusFailed,
+		Status:   run.StatusFailed,
 	})
 	require.NoError(t, err)
 	assert.True(t, ahead.StaleEpoch,
@@ -3237,11 +3235,11 @@ worker "w1" {
 	require.NoError(t, err)
 	assert.Len(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").resetCalls, 1,
 		"the completed reset is checkpointed and not repeated")
-	late, err := fresh.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	late, err := fresh.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: "worker.w1",
 		Epoch:    1,
-		Status:   node.StatusFailed,
+		Status:   run.StatusFailed,
 	})
 	require.NoError(t, err)
 	assert.True(t, late.StaleEpoch, "the rerun fence remains active after recovery is checkpointed")
@@ -3371,11 +3369,11 @@ worker "w1" {
 
 	eventDone := make(chan *run.OnNodeEventResp, 1)
 	go func() {
-		resp, _ := fresh.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		resp, _ := fresh.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID:    h.runID,
 			NodeAddr: "worker.w1",
 			Epoch:    1,
-			Status:   node.StatusFailed,
+			Status:   run.StatusFailed,
 		})
 		eventDone <- resp
 	}()
@@ -3507,12 +3505,12 @@ func (g *guardedNodeController) check(name string) {
 	}
 }
 
-func (g *guardedNodeController) AdvanceForRework(ctx context.Context, runID, addr string, req *node.AdvanceForReworkReq) (*node.AdvanceForReworkResp, error) {
+func (g *guardedNodeController) AdvanceForRework(ctx context.Context, runID, addr string, req *run.AdvanceForReworkReq) (*run.AdvanceForReworkResp, error) {
 	g.check("AdvanceForRework")
 	return g.fakeNodeController.AdvanceForRework(ctx, runID, addr, req)
 }
 
-func (g *guardedNodeController) ResetForRerun(ctx context.Context, runID, addr string, req *node.ResetForRerunReq) (*node.ResetForRerunResp, error) {
+func (g *guardedNodeController) ResetForRerun(ctx context.Context, runID, addr string, req *run.ResetForRerunReq) (*run.ResetForRerunResp, error) {
 	g.check("ResetForRerun")
 	return g.fakeNodeController.ResetForRerun(ctx, runID, addr, req)
 }
@@ -3523,12 +3521,12 @@ func answerTrap(t *testing.T, h *runHarness, hostCanon, trapName, option, feedba
 	card := pendingTrapCard(h, hostCanon)
 	require.NotNil(t, card, "no pending trap card on %s", hostCanon)
 	rec := h.nodeCtrl.snapshot(h.runID, hostCanon)
-	return h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	return h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: hostCanon,
 		Epoch:    rec.epoch,
-		Status:   node.StatusRunning,
-		TrapAnswer: &node.TrapAnswer{
+		Status:   run.StatusRunning,
+		TrapAnswer: &run.TrapAnswer{
 			CardID:         card.CardID,
 			TrapType:       "human",
 			TrapName:       trapName,
@@ -3744,7 +3742,7 @@ trap "human" "review" {
 			sliceOne := serializedAddr("one")
 			h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
 			h.pumpAsync(t, "node_event")
-			awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
+			awaitAfterStepStatus(t, h, sliceOne, 0, run.StatusWaitingHuman)
 			require.NotNil(t, pendingTrapCard(h, sliceOne))
 
 			advanceBefore := len(h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls)
@@ -3812,7 +3810,7 @@ trap "github_pr" "ship" {
 		h.actionDisp.queuePolls(prClosedResponse())
 		h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
 		h.pumpAsync(t, "node_event")
-		awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
+		awaitAfterStepStatus(t, h, sliceOne, 0, run.StatusWaitingHuman)
 		card := pendingPRClosedCard(t, h)
 		require.NotNil(t, card)
 
@@ -3887,18 +3885,18 @@ worker "w1" {
 		t.Helper()
 		h := startAfterChainRun(t, runID, trapRoots)
 		h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
-		awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+		awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusWaitingHuman)
 		require.NotNil(t, pendingTrapCard(h, "worker.w1"), "the parked card must exist")
 		epoch := persistedNodeEpoch(t, h, "worker.w1")
 		// The host reports the park itself: only then is the node record WAITING_HUMAN, which is the
 		// status the monotonicity rule must protect.
-		resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		resp, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID: h.runID, NodeAddr: "worker.w1", Epoch: epoch,
-			Status: node.StatusWaitingHuman, OccurredAt: time.Now().UTC(),
+			Status: run.StatusWaitingHuman, OccurredAt: time.Now().UTC(),
 		})
 		require.NoError(t, err)
 		require.True(t, resp.Accepted)
-		require.Equal(t, node.StatusWaitingHuman, afterChainNode(t, h, "worker.w1").Status)
+		require.Equal(t, run.StatusWaitingHuman, afterChainNode(t, h, "worker.w1").Status)
 		return h, persistedNodeEpoch(t, h, "worker.w1")
 	}
 
@@ -3907,9 +3905,9 @@ worker "w1" {
 		h, epoch := park(t, "run-110-monotonic-dup")
 		before := afterChainNode(t, h, "worker.w1").Status
 
-		resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		resp, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID: h.runID, NodeAddr: "worker.w1", Epoch: epoch,
-			Status: node.StatusRunning, OccurredAt: time.Now().UTC(),
+			Status: run.StatusRunning, OccurredAt: time.Now().UTC(),
 		})
 		require.NoError(t, err)
 		assert.True(t, resp.Duplicate, "a same-epoch late RUNNING after WAITING_HUMAN must be a duplicate")
@@ -3918,7 +3916,7 @@ worker "w1" {
 			"a duplicate progress event must never regress the parked node")
 		assert.NotNil(t, pendingTrapCard(h, "worker.w1"),
 			"a duplicate progress event must never hide the pending decision card")
-		pending, err := h.runActor.ListDecisions(h.ctx, &run.ListDecisionsReq{Status: node.DecisionStatusPending})
+		pending, err := h.runActor.ListDecisions(h.ctx, &run.ListDecisionsReq{Status: run.DecisionStatusPending})
 		require.NoError(t, err)
 		assert.NotEmpty(t, pending.Decisions, "the parked decision must stay discoverable through ListDecisions")
 	})
@@ -3927,13 +3925,13 @@ worker "w1" {
 		t.Parallel()
 		h, epoch := park(t, "run-110-monotonic-paused")
 
-		resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		resp, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID: h.runID, NodeAddr: "worker.w1", Epoch: epoch,
-			Status: node.StatusPaused, OccurredAt: time.Now().UTC(),
+			Status: run.StatusPaused, OccurredAt: time.Now().UTC(),
 		})
 		require.NoError(t, err)
 		assert.False(t, resp.Duplicate, "PAUSED is never superseded by the guarded status set")
-		assert.Equal(t, node.StatusPaused, afterChainNode(t, h, "worker.w1").Status)
+		assert.Equal(t, run.StatusPaused, afterChainNode(t, h, "worker.w1").Status)
 	})
 
 	t.Run("trap_pass_applies", func(t *testing.T) {
@@ -3950,7 +3948,7 @@ worker "w1" {
 		// Async mode persists the reduction and defers the Node RPC to Reconcile, so the run state -
 		// not the node-side card snapshot - is the observable contract here.
 		step := afterChainNode(t, h, "worker.w1").AfterSteps[0]
-		assert.Equal(t, node.StatusSucceeded, step.Status, "an explicit trap pass must settle the parked step")
+		assert.Equal(t, run.StatusSucceeded, step.Status, "an explicit trap pass must settle the parked step")
 	})
 }
 
@@ -4000,9 +3998,9 @@ merge "integrate" {
 	upsertsBefore := idx.count()
 	framesBefore := len(runProjectionFrames(h))
 	epoch := h.nodeCtrl.snapshot(h.runID, "worker.a").epoch
-	resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	resp, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID: h.runID, NodeAddr: "worker.a", Epoch: epoch,
-		Status: node.StatusPaused, OccurredAt: time.Now().UTC(),
+		Status: run.StatusPaused, OccurredAt: time.Now().UTC(),
 	})
 	require.NoError(t, err)
 	assert.True(t, resp.Accepted)
@@ -4257,11 +4255,11 @@ worker "w1" {
 	unregistersBefore := h.remSched.reconcileUnregisters()
 
 	rec := h.nodeCtrl.snapshot(h.runID, "worker.w1")
-	_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:        h.runID,
 		NodeAddr:     "worker.w1",
 		Epoch:        rec.epoch,
-		Status:       node.StatusFailed,
+		Status:       run.StatusFailed,
 		ErrorMessage: "unit tests failed",
 		OccurredAt:   time.Now().UTC(),
 	})
@@ -4314,13 +4312,13 @@ worker "w1" {
 	sliceOne := "worker.w1"
 	h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
 	h.pumpAsync(t, "node_event")
-	awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
+	awaitAfterStepStatus(t, h, sliceOne, 0, run.StatusWaitingHuman)
 	require.NotNil(t, pendingTrapCard(h, sliceOne))
 
 	// The host keeps the slot while its after chain runs, so the pass below cannot change the node
 	// status: only the after-step payload moves.
 	statusBefore := afterChainNode(t, h, sliceOne).Status
-	require.Equal(t, node.StatusRunning, statusBefore)
+	require.Equal(t, run.StatusRunning, statusBefore)
 	framesBefore := len(runProjectionFrames(h))
 	upsertsBefore := index.count()
 
@@ -4348,8 +4346,8 @@ func TestRunActor_ArmedAfterChainHostRejectsLateSameEpochProgress(t *testing.T) 
 		sliceOne := serializedAddr("one")
 		h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
 		h.pumpAsync(t, "node_event")
-		awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
-		require.Equal(t, node.StatusRunning, afterChainNode(t, h, sliceOne).Status,
+		awaitAfterStepStatus(t, h, sliceOne, 0, run.StatusWaitingHuman)
+		require.Equal(t, run.StatusRunning, afterChainNode(t, h, sliceOne).Status,
 			"the armed host must keep the slot while the chain drains")
 		return h
 	}
@@ -4360,13 +4358,13 @@ func TestRunActor_ArmedAfterChainHostRejectsLateSameEpochProgress(t *testing.T) 
 		sliceOne := serializedAddr("one")
 		epoch := persistedNodeEpoch(t, h, sliceOne)
 
-		resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		resp, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID: h.runID, NodeAddr: sliceOne, Epoch: epoch,
-			Status: node.StatusQueuedSlot, OccurredAt: time.Now().UTC(),
+			Status: run.StatusQueuedSlot, OccurredAt: time.Now().UTC(),
 		})
 		require.NoError(t, err)
 		assert.True(t, resp.Duplicate, "a late same-epoch QUEUED_SLOT must not regress an armed host")
-		assert.Equal(t, node.StatusRunning, afterChainNode(t, h, sliceOne).Status)
+		assert.Equal(t, run.StatusRunning, afterChainNode(t, h, sliceOne).Status)
 	})
 
 	t.Run("late_running_is_duplicate", func(t *testing.T) {
@@ -4375,13 +4373,13 @@ func TestRunActor_ArmedAfterChainHostRejectsLateSameEpochProgress(t *testing.T) 
 		sliceOne := serializedAddr("one")
 		epoch := persistedNodeEpoch(t, h, sliceOne)
 
-		resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		resp, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID: h.runID, NodeAddr: sliceOne, Epoch: epoch,
-			Status: node.StatusRunning, OccurredAt: time.Now().UTC(),
+			Status: run.StatusRunning, OccurredAt: time.Now().UTC(),
 		})
 		require.NoError(t, err)
 		assert.True(t, resp.Duplicate, "a late same-epoch RUNNING must not be treated as fresh progress")
-		assert.Equal(t, node.StatusRunning, afterChainNode(t, h, sliceOne).Status)
+		assert.Equal(t, run.StatusRunning, afterChainNode(t, h, sliceOne).Status)
 	})
 
 	t.Run("first_dispatch_still_applies", func(t *testing.T) {
@@ -4406,22 +4404,22 @@ worker "w2" {
 		h.pumpAsync(t, "node_event")
 
 		epoch := persistedNodeEpoch(t, h, "worker.w2")
-		resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		resp, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID: h.runID, NodeAddr: "worker.w2", Epoch: epoch,
-			Status: node.StatusQueuedSlot, OccurredAt: time.Now().UTC(),
+			Status: run.StatusQueuedSlot, OccurredAt: time.Now().UTC(),
 		})
 		require.NoError(t, err)
 		assert.False(t, resp.Duplicate, "a first QUEUED_SLOT is real progress")
-		assert.Equal(t, node.StatusQueuedSlot, afterChainNode(t, h, "worker.w2").Status)
+		assert.Equal(t, run.StatusQueuedSlot, afterChainNode(t, h, "worker.w2").Status)
 
-		resp, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		resp, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID: h.runID, NodeAddr: "worker.w2", Epoch: epoch,
-			Status: node.StatusRunning, OccurredAt: time.Now().UTC(),
+			Status: run.StatusRunning, OccurredAt: time.Now().UTC(),
 		})
 		require.NoError(t, err)
 		assert.False(t, resp.Duplicate,
 			"a host that has not finished its own work must still accept its first RUNNING")
-		assert.Equal(t, node.StatusRunning, afterChainNode(t, h, "worker.w2").Status)
+		assert.Equal(t, run.StatusRunning, afterChainNode(t, h, "worker.w2").Status)
 	})
 }
 
@@ -4446,7 +4444,7 @@ func newFlakyResetController(inner *fakeNodeController, failAddr string) *flakyR
 	}
 }
 
-func (f *flakyResetController) ResetForRerun(ctx context.Context, runID, addr string, req *node.ResetForRerunReq) (*node.ResetForRerunResp, error) {
+func (f *flakyResetController) ResetForRerun(ctx context.Context, runID, addr string, req *run.ResetForRerunReq) (*run.ResetForRerunResp, error) {
 	f.mu.Lock()
 	f.attempts[addr]++
 	if f.failing && addr == f.failAddr {
@@ -4517,7 +4515,7 @@ trap "human" "review" {
 
 	h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
 	h.pumpAsync(t, "node_event")
-	awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
+	awaitAfterStepStatus(t, h, sliceOne, 0, run.StatusWaitingHuman)
 	require.NotNil(t, pendingTrapCard(h, sliceOne))
 
 	advanceBefore := len(h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls)
@@ -4591,14 +4589,14 @@ worker "w1" {
 	h.useRelayAsyncMode(t, &relayAsyncPublisher{}, nil, nil)
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
 	h.pumpAsync(t, "node_event")
-	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusWaitingHuman)
 	require.NotNil(t, pendingTrapCard(h, "worker.w1"))
 
 	// The host reports the park itself, which is what makes the card discoverable through a
 	// PENDING listing (only WAITING_HUMAN/PAUSED hosts are fanned out).
-	parked, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	parked, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID: h.runID, NodeAddr: "worker.w1", Epoch: persistedNodeEpoch(t, h, "worker.w1"),
-		Status: node.StatusWaitingHuman, OccurredAt: time.Now().UTC(),
+		Status: run.StatusWaitingHuman, OccurredAt: time.Now().UTC(),
 	})
 	require.NoError(t, err)
 	require.True(t, parked.Accepted)
@@ -4613,12 +4611,12 @@ worker "w1" {
 
 		card := pendingTrapCard(h, "worker.w1")
 		require.NotNil(t, card, "attempt %d: the rejected card must stay PENDING", attempt)
-		assert.Equal(t, node.DecisionStatusPending, card.Status, "attempt %d", attempt)
-		pending, err := h.runActor.ListDecisions(h.ctx, &run.ListDecisionsReq{Status: node.DecisionStatusPending})
+		assert.Equal(t, run.DecisionStatusPending, card.Status, "attempt %d", attempt)
+		pending, err := h.runActor.ListDecisions(h.ctx, &run.ListDecisionsReq{Status: run.DecisionStatusPending})
 		require.NoError(t, err)
 		assert.NotEmpty(t, pending.Decisions, "attempt %d: the card must stay discoverable", attempt)
 	}
-	assert.Equal(t, node.StatusWaitingHuman, afterChainNode(t, h, "worker.w1").AfterSteps[0].Status,
+	assert.Equal(t, run.StatusWaitingHuman, afterChainNode(t, h, "worker.w1").AfterSteps[0].Status,
 		"an invalid answer must never advance the chain")
 }
 
@@ -4635,18 +4633,18 @@ func TestRunActor_DuplicateTrapCardReplayPreservesReworkBudget(t *testing.T) {
 
 	h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
 	h.pumpAsync(t, "node_event")
-	awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
+	awaitAfterStepStatus(t, h, sliceOne, 0, run.StatusWaitingHuman)
 	card := pendingTrapCard(h, sliceOne)
 	require.NotNil(t, card)
 
 	// The envelope is captured once: a replay must be the ORIGINAL event, not a re-read of the
 	// node-side epoch (which moves when ResetForRerun bumps it).
-	notice := &node.NodeEventNotification{
+	notice := &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: sliceOne,
 		Epoch:    h.nodeCtrl.snapshot(h.runID, sliceOne).epoch,
-		Status:   node.StatusRunning,
-		TrapAnswer: &node.TrapAnswer{
+		Status:   run.StatusRunning,
+		TrapAnswer: &run.TrapAnswer{
 			CardID:         card.CardID,
 			TrapType:       "human",
 			TrapName:       "review",
@@ -4752,11 +4750,11 @@ worker "w2" {
 	upsertsBefore := index.count()
 	startsBefore := h.nodeCtrl.snapshot(h.runID, "worker.w2").startCalls
 	rec := h.nodeCtrl.snapshot(h.runID, "worker.w1")
-	notice := &node.NodeEventNotification{
+	notice := &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: "worker.w1",
 		Epoch:    rec.epoch,
-		Status:   node.StatusSucceeded,
+		Status:   run.StatusSucceeded,
 		Outcome: &runner.NodeOutcome{
 			Status:     runner.StatusSucceeded,
 			WorkBranch: git.WorkBranchName(h.runID, "worker.w1"),
@@ -4944,7 +4942,7 @@ merge "integrate" {
 	mergeState, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
 	require.NoError(t, err)
 	mergeSummary := findRunNodeSummary(t, mergeState, "merge.integrate")
-	require.Equal(t, node.StatusRunning, mergeSummary.Status,
+	require.Equal(t, run.StatusRunning, mergeSummary.Status,
 		"a merge with two pending sources must stay RUNNING after one source completes")
 
 	framesBefore := len(runProjectionFrames(h))
@@ -5088,7 +5086,7 @@ func TestRunActor_AsyncTrapAbortDefersReminderTeardown(t *testing.T) {
 	h.actionDisp.queuePolls(prClosedResponse())
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
 	h.pumpAsync(t, "node_event")
-	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusWaitingHuman)
 	awaitRunStatus(t, h, run.RunStatusWaitingHuman)
 	card := pendingPRClosedCard(t, h)
 	require.NotNil(t, card)
@@ -5164,28 +5162,28 @@ worker "w1" {
 	rec := h.nodeCtrl.snapshot(h.runID, "worker.w1")
 	host := "worker.w1"
 	branch := git.WorkBranchName(h.runID, host)
-	_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:      h.runID,
 		NodeAddr:   host,
 		Epoch:      rec.epoch,
-		Status:     node.StatusSucceeded,
+		Status:     run.StatusSucceeded,
 		OccurredAt: time.Now().UTC(),
 		Outcome:    &runner.NodeOutcome{WorkBranch: branch, CommitSHA: shaW1},
 	})
 	require.NoError(t, err)
 	statusBefore := afterChainNode(t, h, host).Status
-	require.Equal(t, node.StatusRunning, statusBefore,
+	require.Equal(t, run.StatusRunning, statusBefore,
 		"the first completion must arm the chain and keep the host RUNNING")
 	framesBefore := len(runProjectionFrames(h))
 	upsertsBefore := index.count()
 
 	// Re-reporting the completion at a NEW epoch with a new tip cannot move the status (the chain is
 	// already materialized and armed), so the only observable change is the published commit.
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:      h.runID,
 		NodeAddr:   host,
 		Epoch:      rec.epoch + 1,
-		Status:     node.StatusSucceeded,
+		Status:     run.StatusSucceeded,
 		OccurredAt: time.Now().UTC(),
 		Outcome:    &runner.NodeOutcome{WorkBranch: branch, CommitSHA: shaW2},
 	})
@@ -5256,7 +5254,7 @@ func TestRunActor_LegacyAdvanceFailureDoesNotRepeatSuffixResets(t *testing.T) {
 
 	h.actionDisp.queuePolls(prClosedResponse())
 	h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
-	awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
+	awaitAfterStepStatus(t, h, sliceOne, 0, run.StatusWaitingHuman)
 	awaitRunStatus(t, h, run.RunStatusWaitingHuman)
 	card := pendingPRClosedCard(t, h)
 	require.NotNil(t, card)

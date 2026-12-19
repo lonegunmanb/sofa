@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
@@ -405,9 +404,9 @@ type nibTestStateBackend struct {
 
 	mu              sync.Mutex
 	runStates       map[string]*run.GetRunStateResp
-	nodeStates      map[string]*node.GetNodeStateResp
-	legacyDecisions map[string][]node.DecisionCard
-	nibTrapMetadata map[string][]node.DecisionCard
+	nodeStates      map[string]*run.GetNodeStateResp
+	legacyDecisions map[string][]run.DecisionCard
+	nibTrapMetadata map[string][]run.DecisionCard
 	decisionErr     error
 	listRunsCalls   int
 	listDecCalls    int
@@ -431,16 +430,16 @@ func (b *nibTestStateBackend) GetRunState(_ context.Context, runID string) (*run
 	return &cp, nil
 }
 
-func (b *nibTestStateBackend) GetNodeState(_ context.Context, runID, nodeAddr string) (*node.GetNodeStateResp, error) {
+func (b *nibTestStateBackend) GetNodeState(_ context.Context, runID, nodeAddr string) (*run.GetNodeStateResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.getNodeCalls++
 	if ns, ok := b.nodeStates[runID+"|"+nodeAddr]; ok {
 		cp := *ns
-		cp.DecisionCards = append([]node.DecisionCard(nil), ns.DecisionCards...)
+		cp.DecisionCards = append([]run.DecisionCard(nil), ns.DecisionCards...)
 		return &cp, nil
 	}
-	return &node.GetNodeStateResp{RunID: runID, NodeAddr: nodeAddr}, nil
+	return &run.GetNodeStateResp{RunID: runID, NodeAddr: nodeAddr}, nil
 }
 
 func (b *nibTestStateBackend) ListRuns(context.Context, *run.ListRunsReq) (*run.ListRunsResp, error) {
@@ -457,10 +456,10 @@ func (b *nibTestStateBackend) ListDecisions(_ context.Context, runID string, req
 	if b.decisionErr != nil {
 		return nil, b.decisionErr
 	}
-	decisions := append([]node.DecisionCard(nil), b.legacyDecisions[runID]...)
+	decisions := append([]run.DecisionCard(nil), b.legacyDecisions[runID]...)
 	decisions = append(decisions, b.nibTrapMetadata[runID]...)
 	if req != nil && strings.TrimSpace(req.NodeAddr) != "" {
-		scoped := make([]node.DecisionCard, 0, len(decisions))
+		scoped := make([]run.DecisionCard, 0, len(decisions))
 		for _, card := range decisions {
 			if card.NodeAddr == req.NodeAddr {
 				scoped = append(scoped, card)
@@ -471,7 +470,7 @@ func (b *nibTestStateBackend) ListDecisions(_ context.Context, runID string, req
 	return &run.ListDecisionsResp{Decisions: decisions}, nil
 }
 
-func (b *nibTestStateBackend) SubmitDecision(context.Context, string, string, *node.SubmitDecisionReq) (*node.SubmitDecisionResp, error) {
+func (b *nibTestStateBackend) SubmitDecision(context.Context, string, string, *run.SubmitDecisionReq) (*run.SubmitDecisionResp, error) {
 	b.mu.Lock()
 	b.submitCalls++
 	b.mu.Unlock()
@@ -489,12 +488,12 @@ func (b *nibTestStateBackend) ListNodeTrapDecisions(_ context.Context, runID, no
 	b.mu.Lock()
 	b.trapListCalls++
 	b.mu.Unlock()
-	return &run.ListDecisionsResp{Decisions: []node.DecisionCard{{
+	return &run.ListDecisionsResp{Decisions: []run.DecisionCard{{
 		CardID:   "legacy-trap",
 		RunID:    runID,
 		NodeAddr: nodeAddr,
-		Kind:     node.DecisionKindTrapHuman,
-		Status:   node.DecisionStatusPending,
+		Kind:     run.DecisionKindTrapHuman,
+		Status:   run.DecisionStatusPending,
 	}}}, nil
 }
 
@@ -969,17 +968,17 @@ func TestNibProxyRunStateAggregatesTaskStatusFromNibClient(t *testing.T) {
 					Address:          nodeAddr,
 					CanonicalAddress: nodeAddr,
 					Kind:             "worker",
-					Status:           node.StatusPending,
+					Status:           run.StatusPending,
 					TaskID:           taskID,
 					Generation:       2,
 				}},
 			},
 		},
-		nodeStates: map[string]*node.GetNodeStateResp{
+		nodeStates: map[string]*run.GetNodeStateResp{
 			runID + "|" + nodeAddr: {
 				RunID:        runID,
 				NodeAddr:     nodeAddr,
-				Status:       node.StatusPending,
+				Status:       run.StatusPending,
 				CurrentEpoch: 3,
 			},
 		},
@@ -997,7 +996,7 @@ func TestNibProxyRunStateAggregatesTaskStatusFromNibClient(t *testing.T) {
 	var detail RunDetailResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
 	require.Len(t, detail.Nodes, 1)
-	assert.Equal(t, node.StatusRunning, detail.Nodes[0].Status)
+	assert.Equal(t, run.StatusRunning, detail.Nodes[0].Status)
 	assert.Equal(t, uint64(7), detail.Nodes[0].ControlVersion)
 	assert.Equal(t, 1, state.taskCallCount())
 	state.mu.Lock()
@@ -1028,7 +1027,7 @@ func TestNibProxyRunStateAggregatesTaskStatusFromNibClient(t *testing.T) {
 	detail = RunDetailResponse{}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
 	require.Len(t, detail.Nodes, 1)
-	assert.Equal(t, node.StatusWaitingHuman, detail.Nodes[0].Status)
+	assert.Equal(t, run.StatusWaitingHuman, detail.Nodes[0].Status)
 	assert.Equal(t, "approval required", detail.Nodes[0].ErrorMessage)
 	assert.Equal(t, uint64(8), detail.Nodes[0].ControlVersion)
 	assert.Equal(t, 2, state.taskCallCount(), "decision answer must invalidate task cache")
@@ -1037,10 +1036,10 @@ func TestNibProxyRunStateAggregatesTaskStatusFromNibClient(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var nodeDetail NodeDetailResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &nodeDetail))
-	assert.Equal(t, node.StatusWaitingHuman, nodeDetail.Status)
+	assert.Equal(t, run.StatusWaitingHuman, nodeDetail.Status)
 	assert.Equal(t, "approval required", nodeDetail.LastError)
 	require.NotNil(t, nodeDetail.Summary)
-	assert.Equal(t, node.StatusWaitingHuman, nodeDetail.Summary.Status)
+	assert.Equal(t, run.StatusWaitingHuman, nodeDetail.Summary.Status)
 	assert.Equal(t, 2, state.taskCallCount(), "node read must reuse the cached task snapshot")
 }
 
@@ -1057,7 +1056,7 @@ func TestNibProxyRunStateSurfacesTaskErrorsAndToleratesMissingTasks(t *testing.T
 					Address:          "worker.bad",
 					CanonicalAddress: "worker.bad",
 					Kind:             "worker",
-					Status:           node.StatusRunning,
+					Status:           run.StatusRunning,
 					TaskID:           "task-bad",
 					Generation:       1,
 				}},
@@ -1068,7 +1067,7 @@ func TestNibProxyRunStateSurfacesTaskErrorsAndToleratesMissingTasks(t *testing.T
 					Address:          "worker.gone",
 					CanonicalAddress: "worker.gone",
 					Kind:             "worker",
-					Status:           node.StatusSucceeded,
+					Status:           run.StatusSucceeded,
 					TaskID:           "task-missing",
 					Generation:       1,
 				}},
@@ -1094,7 +1093,7 @@ func TestNibProxyRunStateSurfacesTaskErrorsAndToleratesMissingTasks(t *testing.T
 	var detail RunDetailResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
 	require.Len(t, detail.Nodes, 1)
-	assert.Equal(t, node.StatusSucceeded, detail.Nodes[0].Status,
+	assert.Equal(t, run.StatusSucceeded, detail.Nodes[0].Status,
 		"a reaped nib task must preserve the RunActor projection")
 }
 
@@ -1123,31 +1122,31 @@ func TestNibProxyDecisionRestNeverFallsBackToLegacyBackend(t *testing.T) {
 					Address:          "worker.one",
 					CanonicalAddress: "worker.one",
 					Kind:             "worker",
-					Status:           node.StatusRunning,
+					Status:           run.StatusRunning,
 				}},
 			},
 		},
-		nodeStates: map[string]*node.GetNodeStateResp{
+		nodeStates: map[string]*run.GetNodeStateResp{
 			"run-1|worker.one": {
 				RunID:    "run-1",
 				NodeAddr: "worker.one",
-				Status:   node.StatusRunning,
-				DecisionCards: []node.DecisionCard{{
+				Status:   run.StatusRunning,
+				DecisionCards: []run.DecisionCard{{
 					CardID:   "dec-nib",
 					RunID:    "run-1",
 					NodeAddr: "worker.one",
 					Context:  "presentation context",
 					Options:  []string{"approve", "reject"},
-					Category: node.DecisionCategory("architecture"),
+					Category: run.DecisionCategory("architecture"),
 				}},
 			},
 		},
-		legacyDecisions: map[string][]node.DecisionCard{
+		legacyDecisions: map[string][]run.DecisionCard{
 			"run-1": {{
 				CardID:   "dec-legacy",
 				RunID:    "run-1",
 				NodeAddr: "worker.one",
-				Status:   node.DecisionStatusPending,
+				Status:   run.DecisionStatusPending,
 				Question: "legacy only",
 			}},
 		},
@@ -1171,7 +1170,7 @@ func TestNibProxyDecisionRestNeverFallsBackToLegacyBackend(t *testing.T) {
 	assert.Equal(t, "team-a", listed.Decisions[0].Namespace)
 	assert.Equal(t, "presentation context", listed.Decisions[0].Context)
 	assert.Equal(t, []string{"approve", "reject"}, listed.Decisions[0].Options)
-	assert.Equal(t, node.DecisionCategory("architecture"), listed.Decisions[0].Category)
+	assert.Equal(t, run.DecisionCategory("architecture"), listed.Decisions[0].Category)
 
 	rec = doNibProxyRequest(t, srv, http.MethodGet, "/api/v1/decisions/dec-legacy", "")
 	assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
@@ -1365,7 +1364,7 @@ func TestNibProxyDecisionAnswerRejectsMissingAndMismatchedDecision(t *testing.T)
 			"run-1": {
 				RunID: "run-1", Namespace: "default", Status: run.RunStatusWaitingHuman,
 				Nodes: []run.NodeRunSummary{{
-					Address: "worker.one", CanonicalAddress: "worker.one", Kind: "worker", Status: node.StatusWaitingHuman,
+					Address: "worker.one", CanonicalAddress: "worker.one", Kind: "worker", Status: run.StatusWaitingHuman,
 				}},
 			},
 		},
@@ -1420,7 +1419,7 @@ func TestNibProxyDecisionsExcludeOtherOwnersAndKinds(t *testing.T) {
 		runStates: map[string]*run.GetRunStateResp{
 			"run-1": {
 				RunID: "run-1", Status: run.RunStatusRunning,
-				Nodes: []run.NodeRunSummary{{Address: "worker.one", CanonicalAddress: "worker.one", Kind: "worker", Status: node.StatusRunning}},
+				Nodes: []run.NodeRunSummary{{Address: "worker.one", CanonicalAddress: "worker.one", Kind: "worker", Status: run.StatusRunning}},
 			},
 		},
 	}
@@ -1471,15 +1470,15 @@ func TestNibProxyDecisionAnswerValidationAndStructuredRoundTrip(t *testing.T) {
 		runStates: map[string]*run.GetRunStateResp{
 			"run-1": {
 				RunID: "run-1", Status: run.RunStatusWaitingHuman,
-				Nodes: []run.NodeRunSummary{{Address: "worker.one", CanonicalAddress: "worker.one", Kind: "worker", Status: node.StatusWaitingHuman}},
+				Nodes: []run.NodeRunSummary{{Address: "worker.one", CanonicalAddress: "worker.one", Kind: "worker", Status: run.StatusWaitingHuman}},
 			},
 		},
-		nodeStates: map[string]*node.GetNodeStateResp{
+		nodeStates: map[string]*run.GetNodeStateResp{
 			"run-1|worker.one": {
-				RunID: "run-1", NodeAddr: "worker.one", Status: node.StatusWaitingHuman,
-				DecisionCards: []node.DecisionCard{{
+				RunID: "run-1", NodeAddr: "worker.one", Status: run.StatusWaitingHuman,
+				DecisionCards: []run.DecisionCard{{
 					CardID: "dec-structured", RunID: "run-1", NodeAddr: "worker.one",
-					Kind: node.DecisionKindRequestDecision, Status: node.DecisionStatusPending,
+					Kind: run.DecisionKindRequestDecision, Status: run.DecisionStatusPending,
 					Context: "choose carefully", Questions: questions,
 				}},
 			},
@@ -1527,7 +1526,7 @@ func TestNibProxyDecisionAnswerValidationAndStructuredRoundTrip(t *testing.T) {
 
 	rec = doNibProxyRequest(t, srv, http.MethodGet, "/api/v1/decisions/dec-structured?run=run-1", "")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	var card node.DecisionCard
+	var card run.DecisionCard
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &card))
 	assert.Equal(t, resolved.Card.Answers, card.Answers)
 	assert.NotEmpty(t, card.ResultJSON)
@@ -1553,16 +1552,16 @@ func TestNibProxyTaskLinkedDecisionAnswerUsesNodeContract(t *testing.T) {
 				RunID: "run-1", Status: run.RunStatusWaitingHuman,
 				Nodes: []run.NodeRunSummary{{
 					Address: "worker.one", CanonicalAddress: "worker.one", Kind: "worker",
-					Status: node.StatusWaitingHuman, CurrentEpoch: 7,
+					Status: run.StatusWaitingHuman, CurrentEpoch: 7,
 				}},
 			},
 		},
-		nodeStates: map[string]*node.GetNodeStateResp{
+		nodeStates: map[string]*run.GetNodeStateResp{
 			"run-1|worker.one": {
-				RunID: "run-1", NodeAddr: "worker.one", Status: node.StatusWaitingHuman,
-				DecisionCards: []node.DecisionCard{{
+				RunID: "run-1", NodeAddr: "worker.one", Status: run.StatusWaitingHuman,
+				DecisionCards: []run.DecisionCard{{
 					CardID: "dec-task", RunID: "run-1", NodeAddr: "worker.one",
-					Kind: node.DecisionKindArbitration, Status: node.DecisionStatusPending,
+					Kind: run.DecisionKindArbitration, Status: run.DecisionStatusPending,
 					Epoch: 7, Questions: questions,
 				}},
 			},
@@ -1582,16 +1581,16 @@ func TestNibProxyTaskLinkedDecisionAnswerUsesNodeContract(t *testing.T) {
 	assert.Contains(t, raw, "epoch")
 	assert.Contains(t, raw, "status")
 	assert.Contains(t, raw, "auto_resumed")
-	var resolved node.SubmitDecisionResp
+	var resolved run.SubmitDecisionResp
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resolved))
 	assert.True(t, resolved.Accepted)
 	require.NotNil(t, resolved.Card)
 	assert.Equal(t, "dec-task", resolved.Card.CardID)
-	assert.Equal(t, node.DecisionKindArbitration, resolved.Card.Kind)
+	assert.Equal(t, run.DecisionKindArbitration, resolved.Card.Kind)
 	require.Len(t, resolved.Card.Answers, 1)
 	assert.Equal(t, []string{"yes"}, resolved.Card.Answers["q1"].SelectedOptions)
 	assert.Equal(t, uint64(7), resolved.Epoch)
-	assert.Equal(t, node.StatusWaitingHuman, resolved.Status)
+	assert.Equal(t, run.StatusWaitingHuman, resolved.Status)
 	assert.False(t, resolved.AutoResumed)
 
 	require.Len(t, client.answerIDs, 1)
@@ -1609,11 +1608,11 @@ func TestNibProxyTaskLinkedDecisionAnswerUsesNodeContract(t *testing.T) {
 
 	rec = doNibProxyRequest(t, srv, http.MethodGet, "/api/v1/decisions/dec-task?run=run-1", "")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	var card node.DecisionCard
+	var card run.DecisionCard
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &card))
 	require.Len(t, card.Answers, 1)
 	assert.Equal(t, []string{"yes"}, card.Answers["q1"].SelectedOptions)
-	assert.Equal(t, node.DecisionKindArbitration, card.Kind)
+	assert.Equal(t, run.DecisionKindArbitration, card.Kind)
 	assert.Equal(t, "ANSWERED", string(card.Status))
 }
 
@@ -1630,16 +1629,16 @@ func TestNibProxyNodeDetailUsesNibDecisionMembership(t *testing.T) {
 				RunID: "run-1", Namespace: "team-a", Status: run.RunStatusWaitingHuman,
 				Nodes: []run.NodeRunSummary{{
 					Address: "worker.one", CanonicalAddress: "worker.one", Kind: "worker",
-					Status: node.StatusWaitingHuman, CurrentEpoch: 3,
+					Status: run.StatusWaitingHuman, CurrentEpoch: 3,
 				}},
 			},
 		},
-		nodeStates: map[string]*node.GetNodeStateResp{
+		nodeStates: map[string]*run.GetNodeStateResp{
 			"run-1|worker.one": {
-				RunID: "run-1", NodeAddr: "worker.one", Status: node.StatusWaitingHuman,
-				DecisionCards: []node.DecisionCard{
-					{CardID: "legacy-only", RunID: "run-1", NodeAddr: "worker.one", Status: node.DecisionStatusPending, Question: "legacy"},
-					{CardID: "dec-nib-1", RunID: "run-1", NodeAddr: "worker.one", Kind: node.DecisionKindTrapHuman, Status: node.DecisionStatusAnswered, Context: "meta context"},
+				RunID: "run-1", NodeAddr: "worker.one", Status: run.StatusWaitingHuman,
+				DecisionCards: []run.DecisionCard{
+					{CardID: "legacy-only", RunID: "run-1", NodeAddr: "worker.one", Status: run.DecisionStatusPending, Question: "legacy"},
+					{CardID: "dec-nib-1", RunID: "run-1", NodeAddr: "worker.one", Kind: run.DecisionKindTrapHuman, Status: run.DecisionStatusAnswered, Context: "meta context"},
 				},
 			},
 		},
@@ -1659,15 +1658,15 @@ func TestNibProxyNodeDetailUsesNibDecisionMembership(t *testing.T) {
 		ids = append(ids, card.CardID)
 	}
 	assert.ElementsMatch(t, []string{"dec-nib-1", "dec-nib-2"}, ids)
-	var card1 node.DecisionCard
+	var card1 run.DecisionCard
 	for _, card := range detail.DecisionCards {
 		if card.CardID == "dec-nib-1" {
 			card1 = card
 		}
 	}
-	assert.Equal(t, node.DecisionStatusPending, card1.Status, "nib status must not be overwritten by legacy metadata")
+	assert.Equal(t, run.DecisionStatusPending, card1.Status, "nib status must not be overwritten by legacy metadata")
 	assert.Equal(t, "meta context", card1.Context)
-	assert.Equal(t, node.DecisionKindTrapHuman, card1.Kind)
+	assert.Equal(t, run.DecisionKindTrapHuman, card1.Kind)
 	assert.Equal(t, uint64(3), card1.Epoch)
 	assert.Zero(t, backend.trapListCount(), "node detail must not read legacy trap cards on the nib path")
 	listRuns, listDecisions, _, _, _, _ := backend.calls()
@@ -1688,7 +1687,7 @@ func TestNibProxyUnscopedDecisionListAppliesRunStatusVisibility(t *testing.T) {
 		})
 	}
 	real := startRealNibTestServer(t, seed)
-	nodes := []run.NodeRunSummary{{Address: "worker.one", CanonicalAddress: "worker.one", Kind: "worker", Status: node.StatusRunning}}
+	nodes := []run.NodeRunSummary{{Address: "worker.one", CanonicalAddress: "worker.one", Kind: "worker", Status: run.StatusRunning}}
 	backend := &nibTestStateBackend{
 		runStates: map[string]*run.GetRunStateResp{
 			"run-running":   {RunID: "run-running", Status: run.RunStatusRunning, Nodes: nodes},
@@ -1913,13 +1912,13 @@ func TestNibProxyFreshRunReadsInvalidateTaskCache(t *testing.T) {
 				RunID: runID, Status: run.RunStatusRunning,
 				Nodes: []run.NodeRunSummary{{
 					Address: nodeAddr, CanonicalAddress: nodeAddr, Kind: "worker",
-					Status: node.StatusPending, TaskID: taskID, Generation: 2,
+					Status: run.StatusPending, TaskID: taskID, Generation: 2,
 				}},
 			},
 		},
-		nodeStates: map[string]*node.GetNodeStateResp{
+		nodeStates: map[string]*run.GetNodeStateResp{
 			runID + "|" + nodeAddr: {
-				RunID: runID, NodeAddr: nodeAddr, Status: node.StatusPending, CurrentEpoch: 2,
+				RunID: runID, NodeAddr: nodeAddr, Status: run.StatusPending, CurrentEpoch: 2,
 			},
 		},
 	}
@@ -1929,7 +1928,7 @@ func TestNibProxyFreshRunReadsInvalidateTaskCache(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	readRunStatus := func(target string, noCache bool) node.NodeStatus {
+	readRunStatus := func(target string, noCache bool) run.NodeStatus {
 		req := httptest.NewRequest(http.MethodGet, target, nil)
 		if noCache {
 			req.Header.Set("Cache-Control", "no-cache")
@@ -1943,7 +1942,7 @@ func TestNibProxyFreshRunReadsInvalidateTaskCache(t *testing.T) {
 		return detail.Nodes[0].Status
 	}
 
-	assert.Equal(t, node.StatusRunning, readRunStatus("/api/v1/runs/"+runID, false))
+	assert.Equal(t, run.StatusRunning, readRunStatus("/api/v1/runs/"+runID, false))
 	assert.Equal(t, 1, state.taskCallCount())
 
 	state.mu.Lock()
@@ -1951,7 +1950,7 @@ func TestNibProxyFreshRunReadsInvalidateTaskCache(t *testing.T) {
 		Found: true, Generation: 2, Status: model.TaskStatusWaitingHuman, ControlVersion: 2,
 	}
 	state.mu.Unlock()
-	assert.Equal(t, node.StatusWaitingHuman, readRunStatus("/api/v1/runs/"+runID+"?fresh=true", false))
+	assert.Equal(t, run.StatusWaitingHuman, readRunStatus("/api/v1/runs/"+runID+"?fresh=true", false))
 	assert.Equal(t, 2, state.taskCallCount(), "fresh=true must invalidate the correlated task cache")
 
 	state.mu.Lock()
@@ -1959,7 +1958,7 @@ func TestNibProxyFreshRunReadsInvalidateTaskCache(t *testing.T) {
 		Found: true, Generation: 2, Status: model.TaskStatusSucceeded, ControlVersion: 3,
 	}
 	state.mu.Unlock()
-	assert.Equal(t, node.StatusSucceeded, readRunStatus("/api/v1/runs/"+runID, true))
+	assert.Equal(t, run.StatusSucceeded, readRunStatus("/api/v1/runs/"+runID, true))
 	assert.Equal(t, 3, state.taskCallCount(), "Cache-Control: no-cache must invalidate the correlated task cache")
 
 	state.mu.Lock()
@@ -1971,7 +1970,7 @@ func TestNibProxyFreshRunReadsInvalidateTaskCache(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var detail NodeDetailResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
-	assert.Equal(t, node.StatusFailed, detail.Status)
+	assert.Equal(t, run.StatusFailed, detail.Status)
 	assert.Equal(t, 4, state.taskCallCount(), "fresh node reads must invalidate the correlated task cache")
 }
 
@@ -1987,17 +1986,17 @@ func TestNibProxyHumanTrapMetadataSurvivesRunActorProjection(t *testing.T) {
 		Status:   "PENDING",
 		Prompt:   "Approve deployment?",
 	}})
-	metadata := node.DecisionCard{
+	metadata := run.DecisionCard{
 		CardID:   cardID,
 		RunID:    runID,
 		NodeAddr: nodeAddr,
-		Kind:     node.DecisionKindTrapHuman,
-		Status:   node.DecisionStatusPending,
+		Kind:     run.DecisionKindTrapHuman,
+		Status:   run.DecisionStatusPending,
 		Question: "Approve deployment?",
 		Context:  "deploy context",
 		TrapType: "human",
 		TrapName: "deploy",
-		TrapOptions: []node.TrapOption{
+		TrapOptions: []run.TrapOption{
 			{ID: "approve", Label: "Approve"},
 			{ID: "reject", Label: "Reject", RequireFeedback: true},
 		},
@@ -2012,11 +2011,11 @@ func TestNibProxyHumanTrapMetadataSurvivesRunActorProjection(t *testing.T) {
 				RunID: runID, Status: run.RunStatusWaitingHuman,
 				Nodes: []run.NodeRunSummary{{
 					Address: nodeAddr, CanonicalAddress: nodeAddr, Kind: "worker",
-					Status: node.StatusWaitingHuman, CurrentEpoch: 3,
+					Status: run.StatusWaitingHuman, CurrentEpoch: 3,
 				}},
 			},
 		},
-		nibTrapMetadata: map[string][]node.DecisionCard{runID: {metadata}},
+		nibTrapMetadata: map[string][]run.DecisionCard{runID: {metadata}},
 	}
 	srv, err := New(Config{
 		PublicAddr: "127.0.0.1:0", DevMode: true,
@@ -2045,10 +2044,10 @@ func TestNibProxyHumanTrapMetadataSurvivesRunActorProjection(t *testing.T) {
 		"taskless trap metadata must come from the scoped RunActor decision projection")
 }
 
-func assertNibTrapMetadataProjected(t *testing.T, card node.DecisionCard, want node.DecisionCard) {
+func assertNibTrapMetadataProjected(t *testing.T, card run.DecisionCard, want run.DecisionCard) {
 	t.Helper()
 	assert.Equal(t, want.CardID, card.CardID)
-	assert.Equal(t, node.DecisionStatusPending, card.Status, "nib owns the decision status")
+	assert.Equal(t, run.DecisionStatusPending, card.Status, "nib owns the decision status")
 	assert.Equal(t, want.Context, card.Context)
 	assert.Equal(t, want.TrapType, card.TrapType)
 	assert.Equal(t, want.TrapName, card.TrapName)
@@ -2073,28 +2072,28 @@ func TestNibProxyDecisionAnswerRejectsInvalidTrapArbitrationAndOversizedAnswers(
 		runStates: map[string]*run.GetRunStateResp{
 			runID: {
 				RunID: runID, Status: run.RunStatusWaitingHuman,
-				Nodes: []run.NodeRunSummary{{Address: nodeAddr, CanonicalAddress: nodeAddr, Kind: "worker", Status: node.StatusWaitingHuman}},
+				Nodes: []run.NodeRunSummary{{Address: nodeAddr, CanonicalAddress: nodeAddr, Kind: "worker", Status: run.StatusWaitingHuman}},
 			},
 		},
-		nodeStates: map[string]*node.GetNodeStateResp{
+		nodeStates: map[string]*run.GetNodeStateResp{
 			runID + "|" + nodeAddr: {
-				RunID: runID, NodeAddr: nodeAddr, Status: node.StatusWaitingHuman,
-				DecisionCards: []node.DecisionCard{
+				RunID: runID, NodeAddr: nodeAddr, Status: run.StatusWaitingHuman,
+				DecisionCards: []run.DecisionCard{
 					{
 						CardID: "dec-trap-feedback", RunID: runID, NodeAddr: nodeAddr,
-						Kind: node.DecisionKindTrapHuman, Status: node.DecisionStatusPending,
+						Kind: run.DecisionKindTrapHuman, Status: run.DecisionStatusPending,
 						Options:     []string{"approve", "reject"},
-						TrapOptions: []node.TrapOption{{ID: "approve", RequireFeedback: true}, {ID: "reject"}},
+						TrapOptions: []run.TrapOption{{ID: "approve", RequireFeedback: true}, {ID: "reject"}},
 					},
 					{
 						CardID: "dec-arb-clarify", RunID: runID, NodeAddr: nodeAddr,
-						Kind: node.DecisionKindArbitration, Status: node.DecisionStatusPending,
+						Kind: run.DecisionKindArbitration, Status: run.DecisionStatusPending,
 						Options:     arbOptions,
-						Arbitration: &node.ArbitrationDecisionContext{TriggerRound: 2},
+						Arbitration: &run.ArbitrationDecisionContext{TriggerRound: 2},
 					},
 					{
 						CardID: "dec-node-big", RunID: runID, NodeAddr: nodeAddr,
-						Kind: node.DecisionKindRequestDecision, Status: node.DecisionStatusPending,
+						Kind: run.DecisionKindRequestDecision, Status: run.DecisionStatusPending,
 					},
 				},
 			},
@@ -2151,18 +2150,18 @@ func TestNibProxyRunOwnedTrapAnswerReturnsTrapAnswerAndRunStatus(t *testing.T) {
 				RunID: runID, Status: run.RunStatusWaitingHuman,
 				Nodes: []run.NodeRunSummary{{
 					Address: nodeAddr, CanonicalAddress: nodeAddr, Kind: "worker",
-					Status: node.StatusWaitingHuman, CurrentEpoch: 3,
+					Status: run.StatusWaitingHuman, CurrentEpoch: 3,
 				}},
 			},
 		},
-		nodeStates: map[string]*node.GetNodeStateResp{
+		nodeStates: map[string]*run.GetNodeStateResp{
 			runID + "|" + nodeAddr: {
-				RunID: runID, NodeAddr: nodeAddr, Status: node.StatusWaitingHuman,
-				DecisionCards: []node.DecisionCard{{
+				RunID: runID, NodeAddr: nodeAddr, Status: run.StatusWaitingHuman,
+				DecisionCards: []run.DecisionCard{{
 					CardID: cardID, RunID: runID, NodeAddr: nodeAddr,
-					Kind: node.DecisionKindTrapHuman, Status: node.DecisionStatusPending,
+					Kind: run.DecisionKindTrapHuman, Status: run.DecisionStatusPending,
 					TrapType: "human", TrapName: "release",
-					TrapOptions: []node.TrapOption{{ID: "approve"}, {ID: "reject"}},
+					TrapOptions: []run.TrapOption{{ID: "approve"}, {ID: "reject"}},
 					Options:     []string{"approve", "reject"},
 					CommitSHA:   "deadbeef", ArtifactIDs: []string{"artifact-1", "artifact-2"}, Epoch: 3,
 				}},
@@ -2214,7 +2213,7 @@ func TestNibProxyScopedDecisionLookupEnforcesRunAndNodeScope(t *testing.T) {
 				RunID: "run-1", Status: run.RunStatusRunning,
 				Nodes: []run.NodeRunSummary{{
 					Address: "worker.alias", CanonicalAddress: "worker.one",
-					Kind: "worker", Status: node.StatusRunning,
+					Kind: "worker", Status: run.StatusRunning,
 				}},
 			},
 		},
@@ -2230,7 +2229,7 @@ func TestNibProxyScopedDecisionLookupEnforcesRunAndNodeScope(t *testing.T) {
 
 	rec = doNibProxyRequest(t, srv, http.MethodGet, "/api/v1/decisions/dec-arb?run=run-1&node=worker.alias", "")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	var card node.DecisionCard
+	var card run.DecisionCard
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &card))
 	assert.Equal(t, "dec-arb", card.CardID)
 
@@ -2276,7 +2275,7 @@ func TestNibProxyTrapAnswerRejectsDeletingAndDeletedRuns(t *testing.T) {
 			runStates[tc.runID] = &run.GetRunStateResp{
 				RunID: tc.runID, Status: tc.status,
 				Nodes: []run.NodeRunSummary{{
-					Address: "worker.one", CanonicalAddress: "worker.one", Kind: "worker", Status: node.StatusRunning,
+					Address: "worker.one", CanonicalAddress: "worker.one", Kind: "worker", Status: run.StatusRunning,
 				}},
 			}
 		}
@@ -2311,7 +2310,7 @@ func TestNibProxyArbitrationAnswerRequiresSelectedContext(t *testing.T) {
 	)
 	options := []string{"approve_e2", "adopt_expert1", "adopt_expert2", "clarify_and_rework", "fail"}
 	validSHA := strings.Repeat("a", 40)
-	contexts := map[string]*node.ArbitrationDecisionContext{
+	contexts := map[string]*run.ArbitrationDecisionContext{
 		"dec-arb-no-expert1":    {TriggerRound: 2},
 		"dec-arb-no-expert2":    {TriggerRound: 2},
 		"dec-arb-no-fp":         {TriggerRound: 2},
@@ -2328,15 +2327,15 @@ func TestNibProxyArbitrationAnswerRequiresSelectedContext(t *testing.T) {
 		"dec-arb-ok-approve": {TriggerRound: 2, CheckpointSeq: 4, FinalSHA: validSHA},
 	}
 	seeds := make([]nibclient.Decision, 0, len(contexts))
-	cards := make([]node.DecisionCard, 0, len(contexts))
+	cards := make([]run.DecisionCard, 0, len(contexts))
 	for id, arb := range contexts {
 		seeds = append(seeds, nibclient.Decision{
 			ID: id, OwnerRef: nibTestOwner(runID, nodeAddr), TaskID: "task-" + id, Generation: 1,
 			Status: "PENDING", Prompt: "Arbitrate?",
 		})
-		cards = append(cards, node.DecisionCard{
-			CardID: id, RunID: runID, NodeAddr: nodeAddr, Kind: node.DecisionKindArbitration,
-			Status: node.DecisionStatusPending, Options: options, Arbitration: arb,
+		cards = append(cards, run.DecisionCard{
+			CardID: id, RunID: runID, NodeAddr: nodeAddr, Kind: run.DecisionKindArbitration,
+			Status: run.DecisionStatusPending, Options: options, Arbitration: arb,
 		})
 	}
 	real := startRealNibTestServer(t, seeds)
@@ -2349,11 +2348,11 @@ func TestNibProxyArbitrationAnswerRequiresSelectedContext(t *testing.T) {
 		runStates: map[string]*run.GetRunStateResp{
 			runID: {
 				RunID: runID, Status: run.RunStatusWaitingHuman,
-				Nodes: []run.NodeRunSummary{{Address: nodeAddr, CanonicalAddress: nodeAddr, Kind: "worker", Status: node.StatusWaitingHuman}},
+				Nodes: []run.NodeRunSummary{{Address: nodeAddr, CanonicalAddress: nodeAddr, Kind: "worker", Status: run.StatusWaitingHuman}},
 			},
 		},
-		nodeStates: map[string]*node.GetNodeStateResp{
-			runID + "|" + nodeAddr: {RunID: runID, NodeAddr: nodeAddr, Status: node.StatusWaitingHuman, DecisionCards: cards},
+		nodeStates: map[string]*run.GetNodeStateResp{
+			runID + "|" + nodeAddr: {RunID: runID, NodeAddr: nodeAddr, Status: run.StatusWaitingHuman, DecisionCards: cards},
 		},
 	}
 	client := &recordingNibClient{NibClient: nibclient.New(real.ts.URL, nibTestToken)}
@@ -2470,7 +2469,7 @@ func TestNibProxyTaskLinkedDecisionRejectsRepeatedAnswer(t *testing.T) {
 		runStates: map[string]*run.GetRunStateResp{
 			runID: {
 				RunID: runID, Status: run.RunStatusWaitingHuman,
-				Nodes: []run.NodeRunSummary{{Address: nodeAddr, CanonicalAddress: nodeAddr, Kind: "worker", Status: node.StatusWaitingHuman}},
+				Nodes: []run.NodeRunSummary{{Address: nodeAddr, CanonicalAddress: nodeAddr, Kind: "worker", Status: run.StatusWaitingHuman}},
 			},
 		},
 	}
@@ -2509,7 +2508,7 @@ func TestNibProxyPartialOwnerAliasAnswerUsesCanonicalNode(t *testing.T) {
 		runStates: map[string]*run.GetRunStateResp{
 			runID: {
 				RunID: runID, Status: run.RunStatusWaitingHuman,
-				Nodes: []run.NodeRunSummary{{Address: alias, CanonicalAddress: canonical, Kind: "worker", Status: node.StatusWaitingHuman}},
+				Nodes: []run.NodeRunSummary{{Address: alias, CanonicalAddress: canonical, Kind: "worker", Status: run.StatusWaitingHuman}},
 			},
 		},
 	}

@@ -10,8 +10,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
@@ -124,7 +122,7 @@ func awaitNibWaitingCardForHost(
 	var cardID string
 	for time.Now().Before(deadline) {
 		nodeState := afterChainNode(t, h, hostCanon)
-		if len(nodeState.AfterSteps) > 0 && nodeState.AfterSteps[0].Status == node.StatusWaitingHuman {
+		if len(nodeState.AfterSteps) > 0 && nodeState.AfterSteps[0].Status == run.StatusWaitingHuman {
 			cardID = strings.TrimSpace(nodeState.AfterSteps[0].TrapCardID)
 			if cardID != "" && decisions.decisionCount() >= wantDecisions {
 				return cardID
@@ -222,7 +220,7 @@ merge "integrate" {
 }
 `
 
-func findListedDecision(t *testing.T, resp *run.ListDecisionsResp, cardID string) node.DecisionCard {
+func findListedDecision(t *testing.T, resp *run.ListDecisionsResp, cardID string) run.DecisionCard {
 	t.Helper()
 	require.NotNil(t, resp)
 	for _, card := range resp.Decisions {
@@ -231,7 +229,7 @@ func findListedDecision(t *testing.T, resp *run.ListDecisionsResp, cardID string
 		}
 	}
 	t.Fatalf("decision card %q not found in %+v", cardID, resp.Decisions)
-	return node.DecisionCard{}
+	return run.DecisionCard{}
 }
 
 func recordNodeSuccessAtEpoch(
@@ -241,11 +239,11 @@ func recordNodeSuccessAtEpoch(
 	epoch uint64,
 ) {
 	t.Helper()
-	_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: canon,
 		Epoch:    epoch,
-		Status:   node.StatusSucceeded,
+		Status:   run.StatusSucceeded,
 		Outcome: &runner.NodeOutcome{
 			Status:     runner.StatusSucceeded,
 			WorkBranch: workBranch,
@@ -287,13 +285,13 @@ func TestRunActor_NibOnlyHumanTrapCardPreservesMetadata(t *testing.T) {
 	resp, err := h.runActor.ListDecisions(h.ctx, &run.ListDecisionsReq{})
 	require.NoError(t, err)
 	card := findListedDecision(t, resp, cardID)
-	assert.Equal(t, node.DecisionStatusPending, card.Status)
+	assert.Equal(t, run.DecisionStatusPending, card.Status)
 	assert.Equal(t, "human", card.TrapType)
 	assert.Equal(t, "review", card.TrapName)
 	assert.Equal(t, shaW1, card.CommitSHA)
 	assert.ElementsMatch(t, []string{"approve", "reject"}, card.Options)
 	require.Len(t, card.TrapOptions, 2)
-	options := make(map[string]node.TrapOption, len(card.TrapOptions))
+	options := make(map[string]run.TrapOption, len(card.TrapOptions))
 	for _, option := range card.TrapOptions {
 		options[option.ID] = option
 	}
@@ -365,15 +363,15 @@ func TestRunActor_NibOnlyInvalidAnswerRotatesCardForCorrection(t *testing.T) {
 
 	resp, err := h.runActor.ListDecisions(h.ctx, &run.ListDecisionsReq{})
 	require.NoError(t, err)
-	assert.Equal(t, node.DecisionStatusAnswered, findListedDecision(t, resp, firstCardID).Status)
+	assert.Equal(t, run.DecisionStatusAnswered, findListedDecision(t, resp, firstCardID).Status)
 	second := findListedDecision(t, resp, secondCardID)
-	assert.Equal(t, node.DecisionStatusPending, second.Status)
+	assert.Equal(t, run.DecisionStatusPending, second.Status)
 	assert.ElementsMatch(t, []string{"approve", "reject"}, second.Options)
 
 	decisions.answer(secondCardID, `{"selected_option":"approve"}`)
 	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "trap_answer"})
 	require.NoError(t, err)
-	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	assert.Equal(t, 1, h.actionDisp.dispatchCount())
 	submits := nibTasks.submitCount()
 
@@ -413,7 +411,7 @@ func TestRunActor_NibOnlyHumanTrapRejectionReworksAndRegates(t *testing.T) {
 	decisions.answer(secondCardID, `{"selected_option":"approve"}`)
 	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "trap_answer"})
 	require.NoError(t, err)
-	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	assert.Equal(t, 1, h.actionDisp.dispatchCount())
 	submits := nibTasks.submitCount()
 
@@ -445,7 +443,7 @@ func TestRunActor_ZeroSlotActionSelectsTolerationEligibleWorker(t *testing.T) {
 	calls := h.actionDisp.callsSnapshot()
 	require.Len(t, calls, 1)
 	assert.Equal(t, "worker-b", calls[0].AppID, "tainted ineligible worker must never be selected")
-	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	slots.assertZero(t)
 }
 
@@ -464,7 +462,7 @@ func TestRunActor_ZeroSlotActionFailsWithNoEligibleWorker(t *testing.T) {
 	h.procLister.mu.Unlock()
 
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
-	awaitAfterNode(t, h, "worker.w1", node.StatusFailed)
+	awaitAfterNode(t, h, "worker.w1", run.StatusFailed)
 	assert.Zero(t, h.actionDisp.dispatchCount(), "no tainted ineligible worker may run the action")
 	slots.assertZero(t)
 }
@@ -482,7 +480,7 @@ func TestRunActor_WebhookTrapObservationAdvancesWithoutWorkerPoll(t *testing.T) 
 	h.procLister.mu.Unlock()
 	workBranch := git.WorkBranchName(h.runID, "worker.w1")
 	h.completeNode(t, "worker.w1", workBranch, shaW1, nil)
-	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusArmed)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusArmed)
 	startCallsBefore := h.nodeCtrl.snapshot(h.runID, "worker.w1").startCalls
 	assert.Zero(t, h.actionDisp.pollCount(), "arming must not require a worker poll to park the gate")
 
@@ -497,7 +495,7 @@ func TestRunActor_WebhookTrapObservationAdvancesWithoutWorkerPoll(t *testing.T) 
 	require.NoError(t, err)
 	require.NotNil(t, waitingResp)
 	assert.True(t, waitingResp.Accepted)
-	assert.Equal(t, node.StatusArmed, afterChainNode(t, h, "worker.w1").AfterSteps[0].Status)
+	assert.Equal(t, run.StatusArmed, afterChainNode(t, h, "worker.w1").AfterSteps[0].Status)
 	assert.Zero(t, h.actionDisp.pollCount(), "control-plane observation must not poll a worker")
 	slots.assertZero(t)
 
@@ -511,7 +509,7 @@ func TestRunActor_WebhookTrapObservationAdvancesWithoutWorkerPoll(t *testing.T) 
 	require.NoError(t, err)
 	require.NotNil(t, passResp)
 	assert.True(t, passResp.Accepted)
-	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	assert.Zero(t, h.actionDisp.pollCount(), "the gate must advance without a worker poll")
 	assert.Equal(t, startCallsBefore, h.nodeCtrl.snapshot(h.runID, "worker.w1").startCalls,
 		"the webhook transition must not create a placeholder worker task")
@@ -532,7 +530,7 @@ func TestRunActor_NibOnlyPRClosedContinueReworkDispatchesFreshGeneration(t *test
 	h.procLister.mu.Unlock()
 	workBranch := git.WorkBranchName(h.runID, "worker.w1")
 	h.completeNode(t, "worker.w1", workBranch, shaW1, nil)
-	armed := awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusArmed)
+	armed := awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusArmed)
 	startCallsBefore := h.nodeCtrl.snapshot(h.runID, "worker.w1").startCalls
 
 	observation, err := h.runActor.OnWebhookTrapObservation(h.ctx, &run.WebhookTrapObservationReq{
@@ -655,12 +653,12 @@ func TestRunActor_NibOnlyMergeReworkDispatchesFreshGeneration(t *testing.T) {
 		implRec["task_id"] = implGeneration2TaskID
 		implRec["generation"] = float64(2)
 		implRec["current_epoch"] = float64(1)
-		implRec["status"] = string(node.StatusRunning)
+		implRec["status"] = string(run.StatusRunning)
 
 		mergeRec := persistedNodeRecord(t, state, "merge.integrate")
 		mergeRec["merge_epoch"] = float64(1)
 		mergeRec["current_epoch"] = float64(1)
-		mergeRec["status"] = string(node.StatusRunning)
+		mergeRec["status"] = string(run.StatusRunning)
 		mergeRec["merge_candidates"] = map[string]any{
 			"worker.impl": map[string]any{
 				"source_epoch": float64(1),
@@ -697,7 +695,7 @@ func TestRunActor_NibOnlyMergeReworkDispatchesFreshGeneration(t *testing.T) {
 		"merge rework must advance the source generation exactly once")
 	assert.Equal(t, reworkBranch, implAfterNotice["based_source"])
 	assert.Equal(t, newTargetSHA, implAfterNotice["base_sha"])
-	assert.Equal(t, string(node.StatusPending), implAfterNotice["status"])
+	assert.Equal(t, string(run.StatusPending), implAfterNotice["status"])
 
 	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "merge_rework"})
 	require.NoError(t, err)
@@ -760,7 +758,7 @@ func TestRunActor_WebhookProbeRejectsPRClosedPreservingArmedGate(t *testing.T) {
 	h.procLister.processes = nil
 	h.procLister.mu.Unlock()
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
-	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusArmed)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusArmed)
 	awaitAfterStepSettled(t, h, "worker.w1", 0)
 	armed := afterChainNode(t, h, "worker.w1")
 	reminderName := run.TrapPollReminderName("worker.w1", 0, armed.CurrentEpoch)
@@ -782,7 +780,7 @@ func TestRunActor_WebhookProbeRejectsPRClosedPreservingArmedGate(t *testing.T) {
 
 	afterReject := afterChainNode(t, h, "worker.w1")
 	require.Len(t, afterReject.AfterSteps, 1)
-	assert.Equal(t, node.StatusArmed, afterReject.AfterSteps[0].Status,
+	assert.Equal(t, run.StatusArmed, afterReject.AfterSteps[0].Status,
 		"rejected PR_CLOSED must keep the probe armed")
 	assert.Equal(t, pollInFlightBefore, afterReject.AfterSteps[0].PollInFlight,
 		"rejected PR_CLOSED must preserve poll-in-flight state")
@@ -806,7 +804,7 @@ func TestRunActor_WebhookProbeRejectsPRClosedPreservingArmedGate(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, passResp)
 	assert.True(t, passResp.Accepted, "the armed probe must still accept PASS")
-	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	slots.assertZero(t)
 }
 
@@ -827,7 +825,7 @@ func TestRunActor_MergeHumanTrapRerunRequiresFreshEpochApproval(t *testing.T) {
 	decisions.answer(firstCardID, `{"selected_option":"approve"}`)
 	_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "trap_answer"})
 	require.NoError(t, err)
-	awaitAfterNode(t, h, "merge.integrate", node.StatusSucceeded)
+	awaitAfterNode(t, h, "merge.integrate", run.StatusSucceeded)
 
 	rerun, err := h.runActor.RerunNode(h.ctx, &run.RerunNodeReq{
 		NodeAddr: "merge.integrate",
@@ -844,9 +842,9 @@ func TestRunActor_MergeHumanTrapRerunRequiresFreshEpochApproval(t *testing.T) {
 	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "stale_approval_probe"})
 	require.NoError(t, err)
 	waiting := afterChainNode(t, h, "merge.integrate")
-	assert.Equal(t, node.StatusWaitingHuman, waiting.AfterSteps[0].Status,
+	assert.Equal(t, run.StatusWaitingHuman, waiting.AfterSteps[0].Status,
 		"the previous epoch approval must not complete the rerun")
-	assert.NotEqual(t, node.StatusSucceeded, waiting.Status,
+	assert.NotEqual(t, run.StatusSucceeded, waiting.Status,
 		"the rerun merge must remain parked until its own card is answered")
 
 	listed, err := h.runActor.ListDecisions(h.ctx, &run.ListDecisionsReq{NodeAddr: "merge.integrate"})
@@ -858,7 +856,7 @@ func TestRunActor_MergeHumanTrapRerunRequiresFreshEpochApproval(t *testing.T) {
 	decisions.answer(secondCardID, `{"selected_option":"approve"}`)
 	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "trap_answer"})
 	require.NoError(t, err)
-	awaitAfterNode(t, h, "merge.integrate", node.StatusSucceeded)
+	awaitAfterNode(t, h, "merge.integrate", run.StatusSucceeded)
 	slots.assertZero(t)
 }
 
@@ -876,7 +874,7 @@ func TestRunActor_MergeWebhookReplayFencedByMergeEpoch(t *testing.T) {
 	h.procLister.mu.Unlock()
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
 	completeSuccessfulMergeCandidate(t, h, awaitMergeEnqueueForEpoch(t, h, "merge.integrate", 1), shaMerge)
-	awaitAfterStepStatus(t, h, "merge.integrate", 0, node.StatusArmed)
+	awaitAfterStepStatus(t, h, "merge.integrate", 0, run.StatusArmed)
 	awaitAfterStepSettled(t, h, "merge.integrate", 0)
 	require.True(t, h.remSched.isRegistered(run.TrapPollReminderName("merge.integrate", 0, 1)),
 		"merge epoch-1 probe must register its epoch-1 reminder")
@@ -892,7 +890,7 @@ func TestRunActor_MergeWebhookReplayFencedByMergeEpoch(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, firstResp)
 	assert.True(t, firstResp.Accepted)
-	awaitAfterNode(t, h, "merge.integrate", node.StatusSucceeded)
+	awaitAfterNode(t, h, "merge.integrate", run.StatusSucceeded)
 
 	rerun, err := h.runActor.RerunNode(h.ctx, &run.RerunNodeReq{
 		NodeAddr: "merge.integrate",
@@ -901,7 +899,7 @@ func TestRunActor_MergeWebhookReplayFencedByMergeEpoch(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, rerun.Accepted, rerun.ErrorMessage)
 	completeSuccessfulMergeCandidate(t, h, awaitMergeEnqueueForEpoch(t, h, "merge.integrate", 2), shaMerge2)
-	awaitAfterStepStatus(t, h, "merge.integrate", 0, node.StatusArmed)
+	awaitAfterStepStatus(t, h, "merge.integrate", 0, run.StatusArmed)
 	awaitAfterStepSettled(t, h, "merge.integrate", 0)
 	require.True(t, h.remSched.isRegistered(run.TrapPollReminderName("merge.integrate", 0, 2)),
 		"merge epoch-2 probe must register its epoch-2 reminder")
@@ -912,8 +910,8 @@ func TestRunActor_MergeWebhookReplayFencedByMergeEpoch(t *testing.T) {
 	assert.False(t, staleResp.Accepted, "replayed epoch-1 PASS must not release the epoch-2 gate")
 	assert.True(t, staleResp.IgnoredStale)
 	afterStale := afterChainNode(t, h, "merge.integrate")
-	assert.Equal(t, node.StatusArmed, afterStale.AfterSteps[0].Status)
-	assert.NotEqual(t, node.StatusSucceeded, afterStale.Status)
+	assert.Equal(t, run.StatusArmed, afterStale.AfterSteps[0].Status)
+	assert.NotEqual(t, run.StatusSucceeded, afterStale.Status)
 	assert.Equal(t, run.RunStatusRunning, afterChainState(t, h).Status)
 
 	secondReq := *firstReq
@@ -923,7 +921,7 @@ func TestRunActor_MergeWebhookReplayFencedByMergeEpoch(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, secondResp)
 	assert.True(t, secondResp.Accepted)
-	awaitAfterNode(t, h, "merge.integrate", node.StatusSucceeded)
+	awaitAfterNode(t, h, "merge.integrate", run.StatusSucceeded)
 	slots.assertZero(t)
 }
 
@@ -987,7 +985,7 @@ func TestRunActor_ZeroSlotHostSandboxActionSelectsHostCapableWorker(t *testing.T
 	})
 	setMixedHostWorkerPool(h)
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
-	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 
 	calls := h.actionDisp.callsSnapshot()
 	require.Len(t, calls, 1)
@@ -1006,7 +1004,7 @@ func TestRunActor_ZeroSlotHostSandboxProbeSelectsHostCapableWorker(t *testing.T)
 		opts.SlotManager = slots
 	})
 	setMixedHostWorkerPool(h)
-	h.actionDisp.queuePolls(daemon.PollTrapResponse{State: "PASS", Summary: "ready"})
+	h.actionDisp.queuePolls(runner.PollTrapResponse{State: "PASS", Summary: "ready"})
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
 
 	calls := awaitPolls(t, h, 1)
@@ -1014,7 +1012,7 @@ func TestRunActor_ZeroSlotHostSandboxProbeSelectsHostCapableWorker(t *testing.T)
 	assert.Equal(t, "worker-c", calls[0].AppID,
 		"host sandbox probe must ignore the host-disabled idle worker and pick the least loaded host-capable worker")
 	assert.Equal(t, "host", calls[0].Req.Sandbox.Runtime)
-	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	slots.assertZero(t)
 }
 
@@ -1032,7 +1030,7 @@ func TestRunActor_NibOnlyWorkerRerunRequiresFreshHumanTrapDecision(t *testing.T)
 	decisions.answer(firstCardID, `{"selected_option":"approve"}`)
 	_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "trap_answer"})
 	require.NoError(t, err)
-	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	require.Equal(t, 1, h.actionDisp.dispatchCount())
 
 	rerun, err := h.runActor.RerunNode(h.ctx, &run.RerunNodeReq{NodeAddr: "worker.w1", Reason: "qc014 fresh generation"})
@@ -1053,9 +1051,9 @@ func TestRunActor_NibOnlyWorkerRerunRequiresFreshHumanTrapDecision(t *testing.T)
 	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "stale_approval_probe"})
 	require.NoError(t, err)
 	waiting := afterChainNode(t, h, "worker.w1")
-	assert.Equal(t, node.StatusWaitingHuman, waiting.AfterSteps[0].Status,
+	assert.Equal(t, run.StatusWaitingHuman, waiting.AfterSteps[0].Status,
 		"the previous generation approval must not release the rerun gate")
-	assert.NotEqual(t, node.StatusSucceeded, waiting.Status)
+	assert.NotEqual(t, run.StatusSucceeded, waiting.Status)
 	assert.Equal(t, 1, h.actionDisp.dispatchCount(), "the rerun after action must wait for fresh approval")
 
 	listed, err := h.runActor.ListDecisions(h.ctx, &run.ListDecisionsReq{NodeAddr: "worker.w1"})
@@ -1066,7 +1064,7 @@ func TestRunActor_NibOnlyWorkerRerunRequiresFreshHumanTrapDecision(t *testing.T)
 	decisions.answer(secondCardID, `{"selected_option":"approve"}`)
 	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "trap_answer"})
 	require.NoError(t, err)
-	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	assert.Equal(t, 2, h.actionDisp.dispatchCount())
 	slots.assertZero(t)
 }
@@ -1083,7 +1081,7 @@ func TestRunActor_NibOnlyWorkerRerunFencesStaleProbeWebhook(t *testing.T) {
 	h.procLister.mu.Unlock()
 	workBranch := git.WorkBranchName(h.runID, "worker.w1")
 	h.completeNode(t, "worker.w1", workBranch, shaW1, nil)
-	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusArmed)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusArmed)
 	awaitAfterStepSettled(t, h, "worker.w1", 0)
 
 	firstReq := &run.WebhookTrapObservationReq{
@@ -1097,7 +1095,7 @@ func TestRunActor_NibOnlyWorkerRerunFencesStaleProbeWebhook(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, firstResp)
 	assert.True(t, firstResp.Accepted)
-	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 
 	rerun, err := h.runActor.RerunNode(h.ctx, &run.RerunNodeReq{NodeAddr: "worker.w1", Reason: "qc014 webhook rerun"})
 	require.NoError(t, err)
@@ -1109,7 +1107,7 @@ func TestRunActor_NibOnlyWorkerRerunFencesStaleProbeWebhook(t *testing.T) {
 
 	rerunEpoch := afterChainNode(t, h, "worker.w1").CurrentEpoch
 	recordNodeSuccessAtEpoch(t, h, "worker.w1", workBranch, shaW1, rerunEpoch)
-	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusArmed)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, run.StatusArmed)
 	awaitAfterStepSettled(t, h, "worker.w1", 0)
 	require.True(t, h.remSched.isRegistered(run.TrapPollReminderName("worker.w1", 0, 2)),
 		"rerun probe must register its generation-2 reminder")
@@ -1120,8 +1118,8 @@ func TestRunActor_NibOnlyWorkerRerunFencesStaleProbeWebhook(t *testing.T) {
 	assert.False(t, staleResp.Accepted, "replayed generation-1 PASS must not release the rerun gate")
 	assert.True(t, staleResp.IgnoredStale)
 	afterStale := afterChainNode(t, h, "worker.w1")
-	assert.Equal(t, node.StatusArmed, afterStale.AfterSteps[0].Status)
-	assert.NotEqual(t, node.StatusSucceeded, afterStale.Status)
+	assert.Equal(t, run.StatusArmed, afterStale.AfterSteps[0].Status)
+	assert.NotEqual(t, run.StatusSucceeded, afterStale.Status)
 
 	secondReq := *firstReq
 	secondReq.Epoch = 2
@@ -1130,6 +1128,6 @@ func TestRunActor_NibOnlyWorkerRerunFencesStaleProbeWebhook(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, secondResp)
 	assert.True(t, secondResp.Accepted)
-	awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	slots.assertZero(t)
 }

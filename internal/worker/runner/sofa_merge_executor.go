@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/git"
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/model"
@@ -30,8 +29,8 @@ func NewSofaMergeExecutor() *SofaMergeExecutor {
 // ExecuteMergeCandidate runs one deterministic candidate rebase plus gatekeeper merge check.
 func (e *SofaMergeExecutor) ExecuteMergeCandidate(
 	ctx context.Context,
-	req nibexecutor.MergeCandidateRequest,
-) (nibexecutor.MergeCandidateResult, error) {
+	req MergeCandidateRequest,
+) (MergeCandidateResult, error) {
 	gitAdapter := req.GitAdapter
 	if gitAdapter == nil {
 		lookupEnv := req.LookupEnv

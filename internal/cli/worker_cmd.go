@@ -17,10 +17,9 @@ import (
 	daprhttp "github.com/dapr/go-sdk/service/http"
 	"github.com/go-chi/chi/v5"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
+	runpkg "github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/node/sofahooks"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
@@ -160,7 +159,7 @@ func startStandaloneWorker(
 	platform := detectTargetPlatformBestEffort(ctx, containerEng)
 
 	adapter := &daprControlPlaneAdapter{provider: cpClientProvider}
-	wd, err := workerDaemonNew(daemon.Options{
+	wd, err := workerDaemonNew(legacyWorkerDaemonOptions{
 		AppID:                  startup.appID,
 		DevMode:                false,
 		AllowHostSandbox:       cfg.allowHost,
@@ -198,7 +197,7 @@ func startStandaloneWorker(
 
 func newWorkerTaskBlobURLMinter(cpClientProvider func() daprclient.Client) func(context.Context, string, string, uint64) (presigned.URLMinter, error) {
 	return func(ctx context.Context, runID, nodeAddr string, epoch uint64) (presigned.URLMinter, error) {
-		remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(cpClientProvider(), runID, nodeAddr, epoch)
+		remoteCP, cpErr := runpkg.NewRemoteNodeControlPlaneForNode(cpClientProvider(), runID, nodeAddr, epoch)
 		if cpErr != nil {
 			return nil, cpErr
 		}
@@ -217,7 +216,7 @@ func newWorkerNodeExecutor(
 	return &runner.SofaNodeExecutor{
 		BlobStore: blobStore,
 		DepsProvider: func(ctx context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-			remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(cpClientProvider(), req.RunID, req.NodeAddr, req.Epoch)
+			remoteCP, cpErr := runpkg.NewRemoteNodeControlPlaneForNode(cpClientProvider(), req.RunID, req.NodeAddr, req.Epoch)
 			if cpErr != nil {
 				return runner.WorkerRunnerDeps{}, cpErr
 			}
@@ -233,7 +232,7 @@ func newWorkerNodeExecutor(
 			})
 			installer := harnessinstaller.NewInstaller()
 			taskStore := blobStore
-			if resolved, ok := daemon.TaskBlobStoreFromContext(ctx); ok {
+			if resolved, ok := runner.TaskBlobStoreFromContext(ctx); ok {
 				taskStore = resolved
 			}
 			return runner.WorkerRunnerDeps{
@@ -254,7 +253,7 @@ func newWorkerNodeExecutor(
 func serveStandaloneWorker(
 	ctx context.Context,
 	command *cobra.Command,
-	wd *daemon.WorkerDaemon,
+	wd *legacyWorkerDaemon,
 	listen, appToken string,
 	maxConcurrency int,
 ) error {
@@ -545,7 +544,7 @@ func resolveWorkerBlobFlags(bf blobStoreFlags, stateDir string) (explicit bool, 
 // nodeScopedURLMinter mints per-task presigned URLs through the run's NodeActor, which
 // enforces the epoch fence and the key allow-list.
 type nodeScopedURLMinter struct {
-	cp    *node.RemoteNodeControlPlane
+	cp    *runpkg.RemoteNodeControlPlane
 	epoch uint64
 }
 
@@ -565,7 +564,7 @@ func (m *nodeScopedURLMinter) mint(ctx context.Context, method, key, sha256Hex s
 	if m == nil || m.cp == nil {
 		return blob.PresignedURL{}, fmt.Errorf("mint %s url for %q: %w", strings.ToLower(method), key, blob.ErrPresignerUnavailable)
 	}
-	return m.cp.MintScopedBlobURL(ctx, node.MintScopedBlobURLReq{
+	return m.cp.MintScopedBlobURL(ctx, runpkg.MintScopedBlobURLReq{
 		Epoch:     m.epoch,
 		Method:    method,
 		Key:       key,
@@ -577,12 +576,12 @@ func (m *nodeScopedURLMinter) mint(ctx context.Context, method, key, sha256Hex s
 // Compile-time unused import guard for merge/node if needed in worker tests.
 var (
 	_ = merge.ActorType
-	_ = node.ActorType
+	_ = runpkg.ActorType
 )
 
 // workerDaemonNew makes daemon construction injectable so startup tests can capture the
 // resolved capacity/labels without a live Dapr sidecar.
-var workerDaemonNew = daemon.New
+var workerDaemonNew = newLegacyWorkerDaemon
 
 // hostCapacityFlags are the startup knobs that shape the reported node capacity.
 type hostCapacityFlags struct {

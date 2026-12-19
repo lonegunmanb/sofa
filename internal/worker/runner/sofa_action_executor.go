@@ -7,7 +7,6 @@ import (
 	"time"
 
 	actionruntime "github.com/lonegunmanb/sofa/internal/action/runtime"
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/zclconf/go-cty/cty"
@@ -26,19 +25,19 @@ func NewSofaActionExecutor() *SofaActionExecutor {
 // ExecuteAction runs exactly one configured action.
 func (e *SofaActionExecutor) ExecuteAction(
 	ctx context.Context,
-	req nibexecutor.ExecuteActionRequest,
-	env nibexecutor.ExecutionEnv,
-) (nibexecutor.ExecuteActionResult, error) {
+	req ExecuteActionRequest,
+	env ExecutionEnv,
+) (ExecuteActionResult, error) {
 	want := actionruntime.ActionAddress{Type: req.Action.Type, Name: req.Action.Name, Key: req.Action.Key}
 	config, err := actionConfig(req.Config)
 	if err != nil {
-		return nibexecutor.ExecuteActionResult{}, fmt.Errorf("decode config: %w", err)
+		return ExecuteActionResult{}, fmt.Errorf("decode config: %w", err)
 	}
 	caller := cty.NilVal
 	if req.Caller != nil {
 		decoded, decodeErr := req.Caller.Decode()
 		if decodeErr != nil {
-			return nibexecutor.ExecuteActionResult{}, fmt.Errorf("decode caller: %w", decodeErr)
+			return ExecuteActionResult{}, fmt.Errorf("decode caller: %w", decodeErr)
 		}
 		caller = decoded
 	}
@@ -63,7 +62,7 @@ func (e *SofaActionExecutor) ExecuteAction(
 		Git:       env.GitAdapter,
 	})
 	if err != nil {
-		return nibexecutor.ExecuteActionResult{}, err
+		return ExecuteActionResult{}, err
 	}
 	return actionResult(result), nil
 }
@@ -76,9 +75,9 @@ func actionTimeout(nanos *int64) *time.Duration {
 	return &value
 }
 
-func actionResult(result actionruntime.Result) nibexecutor.ExecuteActionResult {
+func actionResult(result actionruntime.Result) ExecuteActionResult {
 	updatedURL, updatedBranch, updatedSHA := actionUpdatedFields(result.Output)
-	return nibexecutor.ExecuteActionResult{
+	return ExecuteActionResult{
 		Output:        result.Output,
 		Attempts:      result.Attempts,
 		DurationNanos: result.Duration.Nanoseconds(),
@@ -90,8 +89,8 @@ func actionResult(result actionruntime.Result) nibexecutor.ExecuteActionResult {
 
 func buildActionHandlers(
 	want actionruntime.ActionAddress,
-	req nibexecutor.ExecuteActionRequest,
-	env nibexecutor.ExecutionEnv,
+	req ExecuteActionRequest,
+	env ExecutionEnv,
 	lookupEnv func(string) (string, bool),
 ) []actionruntime.Handler {
 	return []actionruntime.Handler{
@@ -145,7 +144,7 @@ func buildActionHandlers(
 
 // actionConfig decodes the action configuration, defaulting an absent payload to the empty object
 // the executor expects. A decoded cty.NilVal also falls back to the empty object.
-func actionConfig(wire nibexecutor.ActionWireValue) (cty.Value, error) {
+func actionConfig(wire ActionWireValue) (cty.Value, error) {
 	if wire.IsEmpty() {
 		return cty.EmptyObjectVal, nil
 	}

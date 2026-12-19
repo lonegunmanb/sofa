@@ -7,7 +7,6 @@ import (
 	"sync"
 
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
@@ -16,7 +15,7 @@ import (
 
 func withCompatNibClient(opts RunOptions) RunOptions {
 	if opts.NibClient == nil && opts.NibBridge == nil && opts.NodeController != nil {
-		opts.NibClient = &probeCompatNibClient{ctrl: opts.NodeController, reqs: make(map[string]*node.StartOrResumeReq), stat: make(map[string]model.TaskStatus)}
+		opts.NibClient = &probeCompatNibClient{ctrl: opts.NodeController, reqs: make(map[string]*StartOrResumeReq), stat: make(map[string]model.TaskStatus)}
 	}
 	return opts
 }
@@ -24,7 +23,7 @@ func withCompatNibClient(opts RunOptions) RunOptions {
 type probeCompatNibClient struct {
 	ctrl NodeController
 	mu   sync.Mutex
-	reqs map[string]*node.StartOrResumeReq
+	reqs map[string]*StartOrResumeReq
 	stat map[string]model.TaskStatus
 }
 
@@ -65,7 +64,7 @@ func (c *probeCompatNibClient) PauseTask(ctx context.Context, req task.PauseTask
 	if !ok {
 		return &task.PauseTaskResp{Accepted: true, Status: model.TaskStatusPaused}, nil
 	}
-	resp, err := c.ctrl.PauseNode(ctx, startReq.RunID, startReq.NodeAddr, &node.PauseNodeReq{Reason: req.Reason})
+	resp, err := c.ctrl.PauseNode(ctx, startReq.RunID, startReq.NodeAddr, &PauseNodeReq{Reason: req.Reason})
 	if err != nil || resp == nil {
 		return nil, err
 	}
@@ -100,7 +99,7 @@ func (c *probeCompatNibClient) CancelTask(ctx context.Context, req task.CancelTa
 	if !ok {
 		return &task.CancelTaskResp{Accepted: true, Status: model.TaskStatusCanceled}, nil
 	}
-	if _, err := c.ctrl.PauseNode(ctx, startReq.RunID, startReq.NodeAddr, &node.PauseNodeReq{Reason: req.Reason, Force: true}); err != nil {
+	if _, err := c.ctrl.PauseNode(ctx, startReq.RunID, startReq.NodeAddr, &PauseNodeReq{Reason: req.Reason, Force: true}); err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
@@ -109,14 +108,14 @@ func (c *probeCompatNibClient) CancelTask(ctx context.Context, req task.CancelTa
 	return &task.CancelTaskResp{Accepted: true, Status: model.TaskStatusCanceled}, nil
 }
 
-func (c *probeCompatNibClient) lookup(taskID string) (*node.StartOrResumeReq, bool) {
+func (c *probeCompatNibClient) lookup(taskID string) (*StartOrResumeReq, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	req, ok := c.reqs[taskID]
 	return req, ok
 }
 
-func probeStartReqFromTaskSpec(spec model.TaskSpec) (*node.StartOrResumeReq, error) {
+func probeStartReqFromTaskSpec(spec model.TaskSpec) (*StartOrResumeReq, error) {
 	payload, err := runner.DecodeSofaWorkerTaskPayload(spec.Payload)
 	if err != nil {
 		return nil, err
@@ -130,7 +129,7 @@ func probeStartReqFromTaskSpec(spec model.TaskSpec) (*node.StartOrResumeReq, err
 		envKeys = append(envKeys, ref.Name)
 	}
 	planKey, planSHA := probeTaskSpecPlanArchive(spec.Inputs)
-	return &node.StartOrResumeReq{
+	return &StartOrResumeReq{
 		RunID: payload.RunID, NodeAddr: payload.NodeAddr, RequiredEnvKeys: envKeys,
 		Auth:    git.AuthConfig{TokenRef: payload.Auth.TokenRef, SSHKeyRef: payload.Auth.SSHKeyRef},
 		RepoURL: payload.RepoURL, BasedSource: payload.BasedSource, BaseSHA: payload.BaseSHA,
@@ -151,19 +150,19 @@ func probeTaskSpecPlanArchive(inputs []model.ArtifactRef) (string, string) {
 	return "", ""
 }
 
-func probeTaskStatusFromNode(status node.NodeStatus) model.TaskStatus {
+func probeTaskStatusFromNode(status NodeStatus) model.TaskStatus {
 	switch status {
-	case node.StatusQueuedSlot:
+	case StatusQueuedSlot:
 		return model.TaskStatusQueued
-	case node.StatusRunning:
+	case StatusRunning:
 		return model.TaskStatusRunning
-	case node.StatusPaused:
+	case StatusPaused:
 		return model.TaskStatusPaused
-	case node.StatusWaitingHuman:
+	case StatusWaitingHuman:
 		return model.TaskStatusWaitingHuman
-	case node.StatusSucceeded:
+	case StatusSucceeded:
 		return model.TaskStatusSucceeded
-	case node.StatusFailed:
+	case StatusFailed:
 		return model.TaskStatusFailed
 	default:
 		return model.TaskStatusQueued

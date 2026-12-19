@@ -20,10 +20,9 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/cli"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/server"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -301,7 +300,7 @@ worker "build" {
 			require.NoError(t, err)
 			defer func() { _ = conn.CloseNow() }()
 
-			logPayload, _ := json.Marshal(daemon.LogEvent{
+			logPayload, _ := json.Marshal(runner.LogEvent{
 				RunID:    "run-fg-cancel",
 				NodeAddr: "worker.build",
 				Epoch:    1,
@@ -309,7 +308,7 @@ worker "build" {
 				Text:     "streaming worker log line",
 			})
 			evBytes, _ := json.Marshal(server.WSEvent{
-				Topic:    daemon.EventsTopic,
+				Topic:    runner.EventsTopic,
 				Type:     "assistant_message_delta",
 				RunID:    "run-fg-cancel",
 				NodeAddr: "worker.build",
@@ -489,7 +488,7 @@ func TestOpsAndDecisionsRespondAutoPopulatesCardMetadata(t *testing.T) {
 	var (
 		mu              sync.Mutex
 		gotRespondBody  map[string]any
-		gotInterject    node.EnqueueInterjectionReq
+		gotInterject    run.EnqueueInterjectionReq
 		gotPauseBody    map[string]any
 		gotRevealQuery  string
 		gotLogEpoch     string
@@ -547,21 +546,21 @@ func TestOpsAndDecisionsRespondAutoPopulatesCardMetadata(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(run.DeleteRunResp{Deleted: true, Status: run.RunStatusDeleted})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/runs/run-1/nodes/worker.build/diary-messages":
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&gotInterject))
-			_ = json.NewEncoder(w).Encode(node.EnqueueInterjectionResp{ID: "ij-1", Status: node.InterjectionStatusPending})
+			_ = json.NewEncoder(w).Encode(run.EnqueueInterjectionResp{ID: "ij-1", Status: run.InterjectionStatusPending})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/decisions":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"decisions": []node.DecisionCard{
+				"decisions": []run.DecisionCard{
 					{
 						CardID:   "dec-trap-1",
 						RunID:    "run-1",
 						NodeAddr: "worker.build",
-						Kind:     node.DecisionKindTrapHuman,
-						Status:   node.DecisionStatusPending,
+						Kind:     run.DecisionKindTrapHuman,
+						Status:   run.DecisionStatusPending,
 						Question: "Ship this change?",
 						Context:  "The agent finished the implement node.",
 						TrapType: "human",
 						TrapName: "approval",
-						TrapOptions: []node.TrapOption{
+						TrapOptions: []run.TrapOption{
 							{ID: "approve", Label: "Approve"},
 							{ID: "rework", Label: "Rework", RequireFeedback: true},
 						},
@@ -572,8 +571,8 @@ func TestOpsAndDecisionsRespondAutoPopulatesCardMetadata(t *testing.T) {
 						CardID:   "dec-trap-pr-1",
 						RunID:    "run-1",
 						NodeAddr: "worker.build",
-						Kind:     node.DecisionKindTrapPRClosed,
-						Status:   node.DecisionStatusPending,
+						Kind:     run.DecisionKindTrapPRClosed,
+						Status:   run.DecisionStatusPending,
 						Context:  "PR #42 was closed without merge.",
 						TrapType: "github_pr",
 						TrapName: "ship",
@@ -586,7 +585,7 @@ func TestOpsAndDecisionsRespondAutoPopulatesCardMetadata(t *testing.T) {
 			mu.Lock()
 			gotRespondBody = body
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(node.SubmitDecisionResp{Accepted: true, Status: node.StatusSucceeded})
+			_ = json.NewEncoder(w).Encode(run.SubmitDecisionResp{Accepted: true, Status: run.StatusSucceeded})
 		default:
 			http.NotFound(w, r)
 		}
@@ -766,16 +765,16 @@ func TestDecisionsRespondValidatesTrapCardsClientSide(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/decisions":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"decisions": []node.DecisionCard{
+				"decisions": []run.DecisionCard{
 					{
 						CardID:   "dec-trap-human",
 						RunID:    "run-1",
 						NodeAddr: "worker.build",
-						Kind:     node.DecisionKindTrapHuman,
-						Status:   node.DecisionStatusPending,
+						Kind:     run.DecisionKindTrapHuman,
+						Status:   run.DecisionStatusPending,
 						TrapType: "human",
 						TrapName: "approval",
-						TrapOptions: []node.TrapOption{
+						TrapOptions: []run.TrapOption{
 							{ID: "approve", Label: "Approve"},
 							{ID: "rework", Label: "Rework", RequireFeedback: true},
 						},
@@ -784,8 +783,8 @@ func TestDecisionsRespondValidatesTrapCardsClientSide(t *testing.T) {
 						CardID:   "dec-trap-pr",
 						RunID:    "run-1",
 						NodeAddr: "worker.build",
-						Kind:     node.DecisionKindTrapPRClosed,
-						Status:   node.DecisionStatusPending,
+						Kind:     run.DecisionKindTrapPRClosed,
+						Status:   run.DecisionStatusPending,
 						Options:  []string{"continue_rework", "abort_run"},
 					},
 				},
@@ -796,7 +795,7 @@ func TestDecisionsRespondValidatesTrapCardsClientSide(t *testing.T) {
 			mu.Lock()
 			responded = append(responded, body)
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(node.SubmitDecisionResp{Accepted: true, Status: node.StatusSucceeded})
+			_ = json.NewEncoder(w).Encode(run.SubmitDecisionResp{Accepted: true, Status: run.StatusSucceeded})
 		default:
 			http.NotFound(w, r)
 		}
@@ -872,7 +871,7 @@ func TestDecisionsRespondRejectsLegacyApprovalFlags(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"decisions": []node.DecisionCard{}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"decisions": []run.DecisionCard{}})
 	}))
 	defer srv.Close()
 

@@ -9,7 +9,6 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
@@ -141,9 +140,9 @@ func TestRunActor_DivergeRuntimeSubmitsAdoptsAndPromotesBestCandidate(t *testing
 		},
 		SeededNodes: map[string]run.SeededNodeSpec{
 			"worker.plan": {
-				Status: node.StatusSucceeded, BasedSource: "main", BaseSHA: shaBase,
+				Status: run.StatusSucceeded, BasedSource: "main", BaseSHA: shaBase,
 				RepoURL: divergeRepoURL, WorkBranch: reusedBranch, CommitSHA: shaW1,
-				ReusedFrom: &node.ReusedNodeOrigin{SourceRunID: "run-parent", SourceEpoch: 1},
+				ReusedFrom: &run.ReusedNodeOrigin{SourceRunID: "run-parent", SourceEpoch: 1},
 			},
 		},
 		SeededLedgerEntries: []git.BranchEntry{
@@ -178,8 +177,8 @@ func TestRunActor_DivergeRuntimeSubmitsAdoptsAndPromotesBestCandidate(t *testing
 		}
 		require.NotEmpty(t, candidate)
 		candAddr := "worker.impl:diverge:" + candidate
-		_, eventErr := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
-			RunID: runID, NodeAddr: candAddr, Epoch: 1, Status: node.StatusSucceeded,
+		_, eventErr := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
+			RunID: runID, NodeAddr: candAddr, Epoch: 1, Status: run.StatusSucceeded,
 			Outcome: &runner.NodeOutcome{
 				Status: runner.StatusSucceeded, WorkBranch: "candidate/" + candidate,
 				CommitSHA: commits[candidate],
@@ -203,7 +202,7 @@ func TestRunActor_DivergeRuntimeSubmitsAdoptsAndPromotesBestCandidate(t *testing
 		}
 	}
 	require.NotNil(t, parent)
-	assert.Equal(t, node.StatusSucceeded, parent.Status)
+	assert.Equal(t, run.StatusSucceeded, parent.Status)
 	assert.Equal(t, shaW2, parent.CommitSHA, "the higher-priority candidate must win")
 
 	implBranch := git.WorkBranchName(runID, "worker.impl")

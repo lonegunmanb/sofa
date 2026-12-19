@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"sync"
 
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
+	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
@@ -18,11 +18,11 @@ import (
 type miniNibTaskClient struct {
 	controller *miniNodeController
 	mu         sync.Mutex
-	requests   map[string]*node.StartOrResumeReq
+	requests   map[string]*run.StartOrResumeReq
 }
 
 func newMiniNibTaskClient(controller *miniNodeController) *miniNibTaskClient {
-	return &miniNibTaskClient{controller: controller, requests: make(map[string]*node.StartOrResumeReq)}
+	return &miniNibTaskClient{controller: controller, requests: make(map[string]*run.StartOrResumeReq)}
 }
 
 func (c *miniNibTaskClient) SubmitTask(
@@ -77,7 +77,7 @@ func (c *miniNibTaskClient) PauseTask(
 	if !ok {
 		return &task.PauseTaskResp{Accepted: true, Status: model.TaskStatusPaused}, nil
 	}
-	resp, err := c.controller.PauseNode(ctx, startReq.RunID, startReq.NodeAddr, &node.PauseNodeReq{Reason: req.Reason})
+	resp, err := c.controller.PauseNode(ctx, startReq.RunID, startReq.NodeAddr, &run.PauseNodeReq{Reason: req.Reason})
 	if err != nil || resp == nil {
 		return nil, err
 	}
@@ -115,7 +115,7 @@ func (c *miniNibTaskClient) CancelTask(
 	if !ok {
 		return &task.CancelTaskResp{Accepted: true, Status: model.TaskStatusCanceled}, nil
 	}
-	if _, err := c.controller.PauseNode(ctx, startReq.RunID, startReq.NodeAddr, &node.PauseNodeReq{
+	if _, err := c.controller.PauseNode(ctx, startReq.RunID, startReq.NodeAddr, &run.PauseNodeReq{
 		Reason: req.Reason,
 		Force:  true,
 	}); err != nil {
@@ -124,20 +124,20 @@ func (c *miniNibTaskClient) CancelTask(
 	return &task.CancelTaskResp{Accepted: true, Status: model.TaskStatusCanceled}, nil
 }
 
-func (c *miniNibTaskClient) remember(taskID string, req *node.StartOrResumeReq) {
+func (c *miniNibTaskClient) remember(taskID string, req *run.StartOrResumeReq) {
 	c.mu.Lock()
 	c.requests[taskID] = req
 	c.mu.Unlock()
 }
 
-func (c *miniNibTaskClient) lookup(taskID string) (*node.StartOrResumeReq, bool) {
+func (c *miniNibTaskClient) lookup(taskID string) (*run.StartOrResumeReq, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	req, ok := c.requests[taskID]
 	return req, ok
 }
 
-func startRequestFromTaskSpec(spec model.TaskSpec) (*node.StartOrResumeReq, error) {
+func startRequestFromTaskSpec(spec model.TaskSpec) (*run.StartOrResumeReq, error) {
 	payload, err := runner.DecodeSofaWorkerTaskPayload(spec.Payload)
 	if err != nil {
 		return nil, err
@@ -154,7 +154,7 @@ func startRequestFromTaskSpec(spec model.TaskSpec) (*node.StartOrResumeReq, erro
 	for _, ref := range spec.SecretRefs {
 		envKeys = append(envKeys, ref.Name)
 	}
-	return &node.StartOrResumeReq{
+	return &run.StartOrResumeReq{
 		RunID:           payload.RunID,
 		NodeAddr:        payload.NodeAddr,
 		RequiredEnvKeys: envKeys,
@@ -178,19 +178,19 @@ func startRequestFromTaskSpec(spec model.TaskSpec) (*node.StartOrResumeReq, erro
 	}, nil
 }
 
-func miniTaskStatus(status node.NodeStatus) model.TaskStatus {
+func miniTaskStatus(status run.NodeStatus) model.TaskStatus {
 	switch status {
-	case node.StatusQueuedSlot:
+	case run.StatusQueuedSlot:
 		return model.TaskStatusQueued
-	case node.StatusRunning:
+	case run.StatusRunning:
 		return model.TaskStatusRunning
-	case node.StatusPaused:
+	case run.StatusPaused:
 		return model.TaskStatusPaused
-	case node.StatusWaitingHuman:
+	case run.StatusWaitingHuman:
 		return model.TaskStatusWaitingHuman
-	case node.StatusSucceeded:
+	case run.StatusSucceeded:
 		return model.TaskStatusSucceeded
-	case node.StatusFailed:
+	case run.StatusFailed:
 		return model.TaskStatusFailed
 	default:
 		return model.TaskStatusQueued

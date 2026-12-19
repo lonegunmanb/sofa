@@ -11,7 +11,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/nib/blob"
 )
 
@@ -19,32 +18,32 @@ import (
 // snapshot a real NodeActor now returns on PauseNode / GetNodeState (slice 108b).
 type branchReportingNodeController struct {
 	*fakeNodeController
-	branches map[string][]node.RefEntry
+	branches map[string][]run.RefEntry
 }
 
 func newBranchReportingNodeController(base *fakeNodeController) *branchReportingNodeController {
-	return &branchReportingNodeController{fakeNodeController: base, branches: map[string][]node.RefEntry{}}
+	return &branchReportingNodeController{fakeNodeController: base, branches: map[string][]run.RefEntry{}}
 }
 
-func (c *branchReportingNodeController) report(canonAddr string, entries ...node.RefEntry) {
+func (c *branchReportingNodeController) report(canonAddr string, entries ...run.RefEntry) {
 	c.branches[canonAddr] = entries
 }
 
-func (c *branchReportingNodeController) PauseNode(ctx context.Context, runID, canonicalNodeAddr string, req *node.PauseNodeReq) (*node.PauseNodeResp, error) {
+func (c *branchReportingNodeController) PauseNode(ctx context.Context, runID, canonicalNodeAddr string, req *run.PauseNodeReq) (*run.PauseNodeResp, error) {
 	resp, err := c.fakeNodeController.PauseNode(ctx, runID, canonicalNodeAddr, req)
 	if err != nil || resp == nil {
 		return resp, err
 	}
-	resp.RegisteredBranches = append([]node.RefEntry(nil), c.branches[canonicalNodeAddr]...)
+	resp.RegisteredBranches = append([]run.RefEntry(nil), c.branches[canonicalNodeAddr]...)
 	return resp, nil
 }
 
-func (c *branchReportingNodeController) GetNodeState(ctx context.Context, runID, canonicalNodeAddr string) (*node.GetNodeStateResp, error) {
+func (c *branchReportingNodeController) GetNodeState(ctx context.Context, runID, canonicalNodeAddr string) (*run.GetNodeStateResp, error) {
 	resp, err := c.fakeNodeController.GetNodeState(ctx, runID, canonicalNodeAddr)
 	if err != nil || resp == nil {
 		return resp, err
 	}
-	resp.RegisteredBranches = append([]node.RefEntry(nil), c.branches[canonicalNodeAddr]...)
+	resp.RegisteredBranches = append([]run.RefEntry(nil), c.branches[canonicalNodeAddr]...)
 	return resp, nil
 }
 
@@ -122,14 +121,14 @@ func TestRunActor_RecoveredEpochCheckpointWithDifferentBaseSHAMergesCleanly(t *t
 	ckpt3 := git.CheckpointBranchName(h.runID, canon, 3)
 
 	// Epoch 1 pushes its checkpoint at the dispatch base commit.
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: canon,
 		Epoch:    1,
-		Status:   node.StatusRunning,
-		RegisteredBranches: []node.RefEntry{{
+		Status:   run.StatusRunning,
+		RegisteredBranches: []run.RefEntry{{
 			RepoURL: repoURL, Branch: ckpt1, BaseSHA: shaBase,
-			Kind: node.RefKindCheckpoint, OwnerNode: canon, Epoch: 1, Registered: true,
+			Kind: run.RefKindCheckpoint, OwnerNode: canon, Epoch: 1, Registered: true,
 		}},
 	})
 	require.NoError(t, err)
@@ -152,14 +151,14 @@ func TestRunActor_RecoveredEpochCheckpointWithDifferentBaseSHAMergesCleanly(t *t
 	assert.True(t, replay.OK, "a byte-identical replay must be a no-op success, got %+v", replay)
 
 	// The trailing node snapshot still carries epoch 1 (stale) plus the new epoch 2.
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+	_, err = h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 		RunID:    h.runID,
 		NodeAddr: canon,
 		Epoch:    2,
-		Status:   node.StatusRunning,
-		RegisteredBranches: []node.RefEntry{
-			{RepoURL: repoURL, Branch: ckpt1, BaseSHA: shaBase, Kind: node.RefKindCheckpoint, OwnerNode: canon, Epoch: 1, Registered: true},
-			{RepoURL: repoURL, Branch: ckpt2, BaseSHA: shaCkpt1, Kind: node.RefKindCheckpoint, OwnerNode: canon, Epoch: 2, Registered: true},
+		Status:   run.StatusRunning,
+		RegisteredBranches: []run.RefEntry{
+			{RepoURL: repoURL, Branch: ckpt1, BaseSHA: shaBase, Kind: run.RefKindCheckpoint, OwnerNode: canon, Epoch: 1, Registered: true},
+			{RepoURL: repoURL, Branch: ckpt2, BaseSHA: shaCkpt1, Kind: run.RefKindCheckpoint, OwnerNode: canon, Epoch: 2, Registered: true},
 		},
 	})
 	require.NoError(t, err)
@@ -200,12 +199,12 @@ func TestRunActor_DeleteRunCollectsUnsyncedBranchesFromRunningAndFailedNodes(t *
 	// checkpoint branch locally in the NodeActor, but the registration never reached this ledger.
 	for _, ev := range []struct {
 		addr   string
-		status node.NodeStatus
+		status run.NodeStatus
 	}{
-		{"worker.w1", node.StatusRunning},
-		{"worker.w2", node.StatusFailed},
+		{"worker.w1", run.StatusRunning},
+		{"worker.w2", run.StatusFailed},
 	} {
-		_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		_, err := h.runActor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID: h.runID, NodeAddr: ev.addr, Epoch: 1, Status: ev.status,
 		})
 		require.NoError(t, err)
@@ -213,13 +212,13 @@ func TestRunActor_DeleteRunCollectsUnsyncedBranchesFromRunningAndFailedNodes(t *
 
 	ckpt1 := git.CheckpointBranchName(h.runID, "worker.w1", 1)
 	ckpt2 := git.CheckpointBranchName(h.runID, "worker.w2", 1)
-	ctrl.report("worker.w1", node.RefEntry{
+	ctrl.report("worker.w1", run.RefEntry{
 		RepoURL: repoURL, Branch: ckpt1, BaseSHA: shaBase,
-		Kind: node.RefKindCheckpoint, OwnerNode: "worker.w1", Epoch: 1, Registered: true,
+		Kind: run.RefKindCheckpoint, OwnerNode: "worker.w1", Epoch: 1, Registered: true,
 	})
-	ctrl.report("worker.w2", node.RefEntry{
+	ctrl.report("worker.w2", run.RefEntry{
 		RepoURL: repoURL, Branch: ckpt2, BaseSHA: shaBase,
-		Kind: node.RefKindCheckpoint, OwnerNode: "worker.w2", Epoch: 1, Registered: true,
+		Kind: run.RefKindCheckpoint, OwnerNode: "worker.w2", Epoch: 1, Registered: true,
 	})
 
 	// Neither branch is in the ledger yet, so a pre-pause PlanCleanup could not have seen them.

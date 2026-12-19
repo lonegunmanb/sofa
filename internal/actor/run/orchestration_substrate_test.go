@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/hashicorp/hcl/v2"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -156,15 +155,15 @@ func TestSubstrateStaticDAGAdvancesInDependencyOrder(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, res.dispatches, 1, "only the root node is ready")
 	assert.Equal(t, "worker.first", res.dispatches[0].canonAddr)
-	assert.Equal(t, node.StatusQueuedSlot, st.Nodes["worker.first"].Status)
-	assert.Equal(t, node.StatusPending, st.Nodes["worker.second"].Status)
+	assert.Equal(t, StatusQueuedSlot, st.Nodes["worker.first"].Status)
+	assert.Equal(t, StatusPending, st.Nodes["worker.second"].Status)
 
-	st.Nodes["worker.first"].Status = node.StatusSucceeded
+	st.Nodes["worker.first"].Status = StatusSucceeded
 	res, err = a.planReconcileActionsLocked(context.Background(), st, loaded)
 	require.NoError(t, err)
 	require.Len(t, res.dispatches, 1, "the dependent becomes ready after its upstream succeeds")
 	assert.Equal(t, "worker.second", res.dispatches[0].canonAddr)
-	assert.Equal(t, node.StatusQueuedSlot, st.Nodes["worker.second"].Status)
+	assert.Equal(t, StatusQueuedSlot, st.Nodes["worker.second"].Status)
 }
 
 // TestSubstrateDynamicExpansionHonoursParallelismLimit pins the generic dynamic expansion: every
@@ -189,8 +188,8 @@ func TestSubstrateDynamicExpansionHonoursParallelismLimit(t *testing.T) {
 	assert.Equal(t, []string{"a", "b", "c"}, parent.DynamicKeys)
 	assert.Len(t, res.dispatches, 1, "parallelism=1 dispatches one instance per pass")
 	assert.Equal(t, "dynamic_worker.fanout[a]", res.dispatches[0].canonAddr)
-	assert.Equal(t, node.StatusQueuedSlot, st.Nodes["dynamic_worker.fanout[a]"].Status)
-	assert.Equal(t, node.StatusPending, st.Nodes["dynamic_worker.fanout[b]"].Status)
+	assert.Equal(t, StatusQueuedSlot, st.Nodes["dynamic_worker.fanout[a]"].Status)
+	assert.Equal(t, StatusPending, st.Nodes["dynamic_worker.fanout[b]"].Status)
 }
 
 // TestSubstrateWaitingHumanPropagatesAndClears pins the generic WAITING_HUMAN projection: a waiting
@@ -207,12 +206,12 @@ func TestSubstrateWaitingHumanPropagatesAndClears(t *testing.T) {
 
 	_, err := a.planReconcileActionsLocked(context.Background(), st, loaded)
 	require.NoError(t, err)
-	st.Nodes["worker.first"].Status = node.StatusWaitingHuman
+	st.Nodes["worker.first"].Status = StatusWaitingHuman
 	_, err = a.planReconcileActionsLocked(context.Background(), st, loaded)
 	require.NoError(t, err)
 	assert.Equal(t, RunStatusWaitingHuman, st.Status)
 
-	st.Nodes["worker.first"].Status = node.StatusSucceeded
+	st.Nodes["worker.first"].Status = StatusSucceeded
 	res, err := a.planReconcileActionsLocked(context.Background(), st, loaded)
 	require.NoError(t, err)
 	assert.Equal(t, RunStatusRunning, st.Status)
@@ -231,7 +230,7 @@ func TestSubstrateCooperativePauseAndResume(t *testing.T) {
 		Address:          "worker.first",
 		CanonicalAddress: "worker.first",
 		Kind:             "worker",
-		Status:           node.StatusQueuedSlot,
+		Status:           StatusQueuedSlot,
 		CurrentEpoch:     1,
 	}
 	st.ManualPaused = true
@@ -256,14 +255,14 @@ func TestSubstrateCooperativePauseAndResume(t *testing.T) {
 	assert.True(t, st.ForcePause)
 
 	// Confirming the forced cancellation settles the run; the resume reducer rewinds the worker.
-	st.Nodes["worker.first"].Status = node.StatusPaused
+	st.Nodes["worker.first"].Status = StatusPaused
 	assert.False(t, a.settlePausedRunLocked(context.Background(), st))
 	assert.Equal(t, RunStatusPaused, st.Status)
 	assert.False(t, st.ForcePause)
 	require.Empty(t, a.applyResumeReducerLocked(st))
 	assert.False(t, st.ManualPaused)
 	assert.Equal(t, RunStatusRunning, st.Status)
-	assert.Equal(t, node.StatusPending, st.Nodes["worker.first"].Status)
+	assert.Equal(t, StatusPending, st.Nodes["worker.first"].Status)
 
 	res, err = a.planReconcileActionsLocked(context.Background(), st, loaded)
 	require.NoError(t, err)
@@ -290,15 +289,15 @@ func TestSubstrateAfterChainDispatchesAfterHostCompletes(t *testing.T) {
 	require.Len(t, res.dispatches, 1)
 	assert.Equal(t, "worker.first", res.dispatches[0].canonAddr)
 
-	st.Nodes["worker.first"].Status = node.StatusSucceeded
+	st.Nodes["worker.first"].Status = StatusSucceeded
 	res, err = a.planReconcileActionsLocked(context.Background(), st, loaded)
 	require.NoError(t, err)
 	host := st.Nodes["worker.first"]
 	require.NotNil(t, host)
 	assert.True(t, host.AfterChainArmed)
-	assert.Equal(t, node.StatusRunning, host.Status, "an armed chain keeps the host gating its downstream")
+	assert.Equal(t, StatusRunning, host.Status, "an armed chain keeps the host gating its downstream")
 	require.Len(t, res.afterDispatches, 1)
 	assert.Equal(t, "worker.first", res.afterDispatches[0].hostCanon)
 	assert.Equal(t, "publish", res.afterDispatches[0].req.Action.Name)
-	assert.Equal(t, node.StatusRunning, host.AfterSteps[0].Status)
+	assert.Equal(t, StatusRunning, host.AfterSteps[0].Status)
 }

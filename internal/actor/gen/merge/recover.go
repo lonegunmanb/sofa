@@ -11,7 +11,7 @@ import (
 
 	gendomain "github.com/lonegunmanb/sofa/internal/actor/gen/merge/domain"
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
 	"github.com/lonegunmanb/sofa/nib/protocol"
 )
@@ -122,7 +122,7 @@ func (a *MergeActor) reconcileQueueReminder(ctx context.Context, ctrl MergeCtrl,
 // already reached a terminal history row.
 func (a *MergeActor) ReportCandidateResult(
 	ctx context.Context,
-	report *daemon.MergeOutcomeReport,
+	report *runner.MergeOutcomeReport,
 ) (*mergetypes.ReportCandidateResultResp, error) {
 	if report == nil || strings.TrimSpace(report.RequestID) == "" {
 		return &mergetypes.ReportCandidateResultResp{Accepted: false, IgnoredStale: true}, nil

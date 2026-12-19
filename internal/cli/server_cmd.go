@@ -27,11 +27,8 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	runsofahooks "github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
+	"github.com/lonegunmanb/sofa/internal/actor/run/sofahooks"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	"github.com/lonegunmanb/sofa/internal/legacy/node/sofahooks"
-	"github.com/lonegunmanb/sofa/internal/legacy/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/webui"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
@@ -1200,8 +1197,8 @@ func newDevWorkerDaemon(
 	cpClientProvider func() daprclient.Client,
 	adapter *daprControlPlaneAdapter,
 	wiring controlPlaneWiring,
-) (*daemon.WorkerDaemon, error) {
-	wd, err := workerDaemonNew(daemon.Options{
+) (*legacyWorkerDaemon, error) {
+	wd, err := workerDaemonNew(legacyWorkerDaemonOptions{
 		AppID:                  "sofa-dev",
 		FixedAppID:             "sofa-dev",
 		DevMode:                true,
@@ -1241,7 +1238,7 @@ func newDevNodeExecutor(env *devEnvironment, cpClientProvider func() daprclient.
 	return &runner.SofaNodeExecutor{
 		BlobStore: env.blobStore,
 		DepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
-			remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(cpClientProvider(), req.RunID, req.NodeAddr, req.Epoch)
+			remoteCP, cpErr := run.NewRemoteNodeControlPlaneForNode(cpClientProvider(), req.RunID, req.NodeAddr, req.Epoch)
 			if cpErr != nil {
 				return runner.WorkerRunnerDeps{}, cpErr
 			}
@@ -1779,7 +1776,7 @@ func registerControlPlaneActors(svc common.Service, opts controlPlaneActorOption
 		return actorcfg.NewConfigActor(opts.clientProvider)
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-		return node.NewNodeActor(node.Options{
+		return newLegacyNodeActor(legacyNodeActorOptions{
 			ClientProvider: opts.clientProvider,
 			BlobStore:      opts.blobStore,
 			RelayPublisher: opts.wiring.relayPublisher,
@@ -1902,8 +1899,8 @@ func newControlPlaneRunActorOptions(
 		GitAdapter:         gitAdapter,
 		TaskDispatcher:     wiring.taskDispatcher,
 		ArtifactPinner:     wiring.artifactPinner,
-		PublicationFactory: runsofahooks.NewPublicationControllerFactory(gitAdapter),
-		Hooks:              runsofahooks.SofaRunHooks{},
+		PublicationFactory: sofahooks.NewPublicationControllerFactory(gitAdapter),
+		Hooks:              sofahooks.SofaRunHooks{},
 	}
 }
 
@@ -2150,11 +2147,11 @@ func (a *daprControlPlaneAdapter) ReleaseSlot(ctx context.Context, req *registry
 // the allocation granted to the node execution it serves (slice 065). Optional on RegistryClient,
 // mandatory here: the daemon probes for it and would otherwise run every one-shot grantless.
 func (a *daprControlPlaneAdapter) ListProcesses(ctx context.Context, req *registry.ListProcessesReq) (*registry.ListProcessesResp, error) {
-	return daemon.ListSlotLeases(ctx, a.provider(), req)
+	return runner.ListSlotLeases(ctx, a.provider(), req)
 }
 
 // Compile-time guard: the adapter handed to the daemon must always serve the lease view.
-var _ daemon.LeaseLister = (*daprControlPlaneAdapter)(nil)
+var _ runner.LeaseLister = (*daprControlPlaneAdapter)(nil)
 
 func (a *daprControlPlaneAdapter) PublishEvent(ctx context.Context, pubsubName, topicName string, data any) error {
 	return a.provider().PublishEvent(ctx, pubsubName, topicName, data)
@@ -2178,8 +2175,8 @@ func (p *daprWorkerEventPublisher) PublishWorkerEvent(ctx context.Context, pubSu
 // The generated actor only ever holds the interface, so a signature drift must fail the build.
 var _ registry.WorkerEventPublisher = (*daprWorkerEventPublisher)(nil)
 
-func (a *daprControlPlaneAdapter) ReportNodeOutcome(ctx context.Context, report daemon.NodeOutcomeReport) error {
-	stub, err := node.NewClientStubForNode(report.RunID, report.NodeAddr, a.provider())
+func (a *daprControlPlaneAdapter) ReportNodeOutcome(ctx context.Context, report runner.NodeOutcomeReport) error {
+	stub, err := run.NewClientStubForNode(report.RunID, report.NodeAddr, a.provider())
 	if err != nil {
 		return err
 	}
@@ -2187,7 +2184,7 @@ func (a *daprControlPlaneAdapter) ReportNodeOutcome(ctx context.Context, report 
 	return err
 }
 
-func (a *daprControlPlaneAdapter) ReportCandidateResult(ctx context.Context, report daemon.MergeOutcomeReport) error {
+func (a *daprControlPlaneAdapter) ReportCandidateResult(ctx context.Context, report runner.MergeOutcomeReport) error {
 	stub := merge.NewClientStub(report.MergeActorID, a.provider())
 	_, err := stub.ReportCandidateResult(ctx, &report)
 	return err

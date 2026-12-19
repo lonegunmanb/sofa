@@ -12,7 +12,6 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/session"
@@ -365,7 +364,7 @@ func (s *Server) MCPPostBoardMessage(ctx context.Context, q mcpserver.BoardMessa
 		return nil, boardBlockedByDecision(nodeAddr, string(card.Kind), card.CardID)
 	}
 
-	resp, err := s.cfg.Backend.EnqueueInterjection(ctx, runID, canonical, &node.EnqueueInterjectionReq{
+	resp, err := s.cfg.Backend.EnqueueInterjection(ctx, runID, canonical, &run.EnqueueInterjectionReq{
 		Message:             message,
 		Target:              target,
 		WaitForConfirmation: q.WaitForConfirmation,
@@ -395,17 +394,17 @@ func boardBlockedByDecision(nodeAddr, kind, cardID string) error {
 }
 
 // pendingNodeDecision reports whether a NodeActor still owns a pending decision card for the node.
-func (s *Server) pendingNodeDecision(ctx context.Context, runID, nodeAddr string) (node.DecisionCard, bool) {
+func (s *Server) pendingNodeDecision(ctx context.Context, runID, nodeAddr string) (run.DecisionCard, bool) {
 	st, err := s.cfg.Backend.GetNodeState(ctx, runID, nodeAddr)
 	if err != nil || st == nil {
-		return node.DecisionCard{}, false
+		return run.DecisionCard{}, false
 	}
 	for _, card := range st.DecisionCards {
-		if card.Status == node.DecisionStatusPending {
+		if card.Status == run.DecisionStatusPending {
 			return card, true
 		}
 	}
-	return node.DecisionCard{}, false
+	return run.DecisionCard{}, false
 }
 
 // --------------------------------------------------------------------------- sofa_respond_decision

@@ -17,7 +17,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
@@ -34,17 +33,6 @@ import (
 )
 
 const toolSofaQCListIssues = "sofa_qc_list_issues"
-
-// WithSecretRedactor attaches the execution redactor to ctx. A nil redactor leaves ctx untouched.
-// The context key lives in nib/worker/executor so the daemon and the runner share exactly one.
-func WithSecretRedactor(ctx context.Context, r *redact.Redactor) context.Context {
-	return nibexecutor.WithSecretRedactor(ctx, r)
-}
-
-// SecretRedactorFromContext returns the redactor attached by WithSecretRedactor, if any.
-func SecretRedactorFromContext(ctx context.Context) *redact.Redactor {
-	return nibexecutor.SecretRedactorFromContext(ctx)
-}
 
 // WorkerRunner orchestrates single-node Work -> Freeze -> Gatekeeper -> Read-Only QC -> Publish execution.
 type WorkerRunner struct {

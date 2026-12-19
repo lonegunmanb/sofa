@@ -13,7 +13,6 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/stretchr/testify/assert"
@@ -114,13 +113,13 @@ func TestRunActorRealGitPublishesDurableBaseAnchorOnFirstPin(t *testing.T) {
 		},
 		SeededNodes: map[string]run.SeededNodeSpec{
 			"worker.plan": {
-				Status:      node.StatusSucceeded,
+				Status:      run.StatusSucceeded,
 				BasedSource: "main",
 				BaseSHA:     baseSHA,
 				RepoURL:     bareDir,
 				WorkBranch:  childWorkRef,
 				CommitSHA:   pinnedSHA,
-				ReusedFrom:  &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+				ReusedFrom:  &run.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
 			},
 		},
 		SeededLedgerEntries: []git.BranchEntry{
@@ -300,7 +299,7 @@ func TestRunActorRealGitSeededDivergedRunSurvivesParentDeletion(t *testing.T) {
 		},
 		SeededNodes: map[string]run.SeededNodeSpec{
 			"worker.plan": {
-				Status:      node.StatusSucceeded,
+				Status:      run.StatusSucceeded,
 				BasedSource: "main",
 				BaseSHA:     baseSHA,
 				RepoURL:     bareDir,
@@ -313,7 +312,7 @@ func TestRunActorRealGitSeededDivergedRunSurvivesParentDeletion(t *testing.T) {
 					RelPath: "plan.json",
 					BlobKey: childArtifactKey,
 				}},
-				ReusedFrom: &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+				ReusedFrom: &run.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
 			},
 		},
 		SeededArtifacts: map[string]artifact.PublishedArtifact{
@@ -478,13 +477,13 @@ func TestRunActorRealGitReplayedBaseAnchorRepinKeepsItsLease(t *testing.T) {
 		},
 		SeededNodes: map[string]run.SeededNodeSpec{
 			"worker.plan": {
-				Status:      node.StatusSucceeded,
+				Status:      run.StatusSucceeded,
 				BasedSource: "main",
 				BaseSHA:     pinnedSHA,
 				RepoURL:     bareDir,
 				WorkBranch:  childWorkRef,
 				CommitSHA:   pinnedSHA,
-				ReusedFrom:  &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+				ReusedFrom:  &run.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
 			},
 		},
 		SeededLedgerEntries: []git.BranchEntry{
@@ -525,13 +524,13 @@ func TestRunActorRealGitReplayedBaseAnchorRepinKeepsItsLease(t *testing.T) {
 		}
 		epoch := h.nodeCtrl.snapshot(h.runID, "worker.plan").epoch
 		h.nodeCtrl.mu.Lock()
-		h.nodeCtrl.getOrInit(h.runID, "worker.plan").status = node.StatusSucceeded
+		h.nodeCtrl.getOrInit(h.runID, "worker.plan").status = run.StatusSucceeded
 		h.nodeCtrl.mu.Unlock()
-		_, _ = actor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		_, _ = actor.OnNodeEvent(h.ctx, &run.NodeEventNotification{
 			RunID:    h.runID,
 			NodeAddr: "worker.plan",
 			Epoch:    epoch,
-			Status:   node.StatusSucceeded,
+			Status:   run.StatusSucceeded,
 			Outcome: &runner.NodeOutcome{
 				Status:     runner.StatusSucceeded,
 				WorkBranch: childWorkRef,

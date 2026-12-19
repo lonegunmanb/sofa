@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
+	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -12,16 +12,16 @@ func TestPrintDecisionHintRendersTrapHumanCard(t *testing.T) {
 	t.Parallel()
 
 	var buf bytes.Buffer
-	printDecisionHint(&buf, node.DecisionCard{
+	printDecisionHint(&buf, run.DecisionCard{
 		CardID:   "dec-1",
 		NodeAddr: "worker.build",
-		Kind:     node.DecisionKindTrapHuman,
-		Status:   node.DecisionStatusPending,
+		Kind:     run.DecisionKindTrapHuman,
+		Status:   run.DecisionStatusPending,
 		Question: "Ship this change?",
 		Context:  "agent finished the implement node",
 		TrapType: "human",
 		TrapName: "approval",
-		TrapOptions: []node.TrapOption{
+		TrapOptions: []run.TrapOption{
 			{ID: "approve", Label: "Approve"},
 			{ID: "rework", Label: "Rework", RequireFeedback: true},
 		},
@@ -50,11 +50,11 @@ func TestPrintDecisionHintRendersTrapPRClosedCard(t *testing.T) {
 	t.Parallel()
 
 	var buf bytes.Buffer
-	printDecisionHint(&buf, node.DecisionCard{
+	printDecisionHint(&buf, run.DecisionCard{
 		CardID:   "dec-pr-1",
 		NodeAddr: "worker.build",
-		Kind:     node.DecisionKindTrapPRClosed,
-		Status:   node.DecisionStatusPending,
+		Kind:     run.DecisionKindTrapPRClosed,
+		Status:   run.DecisionStatusPending,
 		Context:  "PR #42 closed without merge",
 		TrapType: "github_pr",
 		TrapName: "ship",

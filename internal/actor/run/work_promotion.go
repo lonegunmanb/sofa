@@ -3,14 +3,13 @@ package run
 import (
 	"context"
 	"fmt"
+	"github.com/lonegunmanb/sofa/internal/git"
 	"strings"
 	"time"
 
 	"slices"
 
 	"github.com/lonegunmanb/sofa/internal/git/substrate"
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
-	nibexecutor "github.com/lonegunmanb/sofa/internal/legacy/worker/executor"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
@@ -146,10 +145,10 @@ func workPromotionPublished(st *persistedRunState, rec *nodeStateRecord) bool {
 }
 
 // promotionCapableGit is the narrow Git surface the dispatcher needs for work promotion. It is
-// intentionally not part of nibexecutor.GitAdapter so unrelated host-only fakes keep compiling.
+// intentionally not part of git.GitAdapter so unrelated host-only fakes keep compiling.
 type promotionCapableGit interface {
-	AnchorBranchAtCommit(ctx context.Context, repoURL, commitSHA, targetBranch, expectedOldSHA string, auth nibexecutor.AuthConfig) error
-	BranchContainsSHA(ctx context.Context, repoURL, remoteBranch, targetSHA string, auth nibexecutor.AuthConfig) (string, bool, error)
+	AnchorBranchAtCommit(ctx context.Context, repoURL, commitSHA, targetBranch, expectedOldSHA string, auth git.AuthConfig) error
+	BranchContainsSHA(ctx context.Context, repoURL, remoteBranch, targetSHA string, auth git.AuthConfig) (string, bool, error)
 }
 
 // workPromotionAction is one synchronous publication executed after the actor lock is released.
@@ -202,8 +201,8 @@ func (a *RunActor) planWorkPromotionsLocked(st *persistedRunState, res *reconcil
 func (a *RunActor) planOneWorkPromotionLocked(st *persistedRunState, rec *nodeStateRecord, now time.Time, async bool, res *reconcilePlanResult) error {
 	// A host whose own work finished keeps RUNNING while its after chain drains; its work
 	// commit must still be promoted so those steps (and downstream consumers) can start.
-	workDone := rec.WorkPromotionPending || rec.Status == node.StatusSucceeded ||
-		(rec.Status == node.StatusRunning && rec.AfterChainArmed)
+	workDone := rec.WorkPromotionPending || rec.Status == StatusSucceeded ||
+		(rec.Status == StatusRunning && rec.AfterChainArmed)
 	if !workDone {
 		return nil
 	}
@@ -301,9 +300,9 @@ func (a *RunActor) finalizeWorkPromotionPendingLocked(
 			return err
 		}
 		if hasChain {
-			rec.Status = node.StatusRunning
+			rec.Status = StatusRunning
 		} else {
-			rec.Status = node.StatusSucceeded
+			rec.Status = StatusSucceeded
 		}
 		if rec.ParentDynamicAddr != "" {
 			if dynRec := st.Nodes[rec.ParentDynamicAddr]; dynRec != nil {
@@ -601,8 +600,8 @@ func (a *RunActor) foldWorkCandidateResolution(ctx context.Context, nodeAddr, ca
 	return nil
 }
 
-func (a *RunActor) resolveWorkPromotionAuth(ctx context.Context, tokenRef, sshKeyRef *string) (nibexecutor.AuthConfig, error) {
-	auth := nibexecutor.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}
+func (a *RunActor) resolveWorkPromotionAuth(ctx context.Context, tokenRef, sshKeyRef *string) (git.AuthConfig, error) {
+	auth := git.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}
 	var keys []string
 	if tokenRef != nil {
 		keys = append(keys, *tokenRef)
@@ -899,7 +898,7 @@ func ensureDivergeCandidateRecord(
 		Address:          addr,
 		CanonicalAddress: addr,
 		Kind:             divergeCandidateKind,
-		Status:           node.StatusPending,
+		Status:           StatusPending,
 		CurrentEpoch:     epoch,
 		RepoURL:          parent.RepoURL,
 		BasedSource:      parent.BasedSource,
@@ -976,7 +975,7 @@ func (a *RunActor) reconcileDivergeGroupsLocked(st *persistedRunState, res *reco
 	for _, parentAddr := range parents {
 		group := st.DivergeGroups[parentAddr]
 		parent := st.Nodes[parentAddr]
-		if parent == nil || parent.Status == node.StatusSucceeded || parent.Status == node.StatusFailed {
+		if parent == nil || parent.Status == StatusSucceeded || parent.Status == StatusFailed {
 			continue
 		}
 		results, settled := collectDivergeResults(st, group)
@@ -1021,9 +1020,9 @@ func divergeCandidateSettled(rec *nodeStateRecord) bool {
 		return false
 	}
 	switch rec.Status {
-	case node.StatusFailed:
+	case StatusFailed:
 		return true
-	case node.StatusSucceeded:
+	case StatusSucceeded:
 		return strings.TrimSpace(rec.CommitSHA) != ""
 	default:
 		return false
@@ -1031,7 +1030,7 @@ func divergeCandidateSettled(rec *nodeStateRecord) bool {
 }
 
 func divergeCandidateTaskStatus(rec *nodeStateRecord) model.TaskStatus {
-	if rec != nil && rec.Status == node.StatusSucceeded {
+	if rec != nil && rec.Status == StatusSucceeded {
 		return model.TaskStatusSucceeded
 	}
 	return model.TaskStatusFailed
@@ -1058,7 +1057,7 @@ func applyDivergeWinnerLocked(parent *nodeStateRecord, best DivergeCandidateResu
 	if parent == nil {
 		return
 	}
-	parent.Status = node.StatusSucceeded
+	parent.Status = StatusSucceeded
 	parent.ErrorMessage = ""
 	parent.CommitSHA = strings.TrimSpace(best.CommitSHA)
 	if winner == nil {
@@ -1081,7 +1080,7 @@ func (a *RunActor) markDivergeGroupFailedLocked(
 		return
 	}
 	reason := divergeGroupFailureReason(st, group)
-	parent.Status = node.StatusFailed
+	parent.Status = StatusFailed
 	parent.ErrorMessage = reason
 	if !st.ManualPaused && st.Status == RunStatusRunning {
 		st.Status = RunStatusFailed
@@ -1118,8 +1117,8 @@ func resetDivergeParentForRedispatchLocked(st *persistedRunState, candidate *nod
 				continue
 			}
 			parent := st.Nodes[parentAddr]
-			if parent != nil && parent.Status == node.StatusFailed {
-				parent.Status = node.StatusPending
+			if parent != nil && parent.Status == StatusFailed {
+				parent.Status = StatusPending
 				parent.ErrorMessage = ""
 			}
 			if !st.ManualPaused && st.Status == RunStatusFailed {

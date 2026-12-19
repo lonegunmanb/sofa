@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/legacy/node"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
@@ -168,7 +167,7 @@ func TestNibTaskBridgeBuildWorkerTaskSpecFenceAndSecrets(t *testing.T) {
 		Tolerations: []string{"gpu"},
 	})
 	require.NoError(t, err)
-	req := &node.StartOrResumeReq{
+	req := &StartOrResumeReq{
 		RunID:           "run-9",
 		NodeAddr:        "worker.qc",
 		Namespace:       "dev",
@@ -288,7 +287,7 @@ func TestNibTaskBridgeRunActorDispatchAndControl(t *testing.T) {
 				Address:          "worker.w1",
 				CanonicalAddress: "worker.w1",
 				Kind:             "worker",
-				Status:           node.StatusPending,
+				Status:           StatusPending,
 				CurrentEpoch:     1,
 				TaskID:           nibTaskID(runID, "worker.w1", NibTaskRoleWorker, 1),
 				Generation:       1,
@@ -305,7 +304,7 @@ func TestNibTaskBridgeRunActorDispatchAndControl(t *testing.T) {
 		generation:     1,
 		controlVersion: 0,
 		epoch:          1,
-		req: &node.StartOrResumeReq{
+		req: &StartOrResumeReq{
 			RunID:     runID,
 			NodeAddr:  "worker.w1",
 			Namespace: "dev",
@@ -331,7 +330,7 @@ func TestNibTaskBridgeRunActorDispatchAndControl(t *testing.T) {
 
 	require.NoError(t, a.mutateNode(ctx, "worker.w1", func(rec *nodeStateRecord) {
 		rec.TaskID = nibTaskID(runID, "worker.w1", NibTaskRoleWorker, rec.Generation)
-		rec.Status = node.StatusWaitingHuman
+		rec.Status = StatusWaitingHuman
 		rec.PendingDecisionID = "card-9"
 		rec.DecisionAnswered = true
 		rec.ControlVersion = 0
@@ -346,7 +345,7 @@ func TestNibTaskBridgeRunActorDispatchAndControl(t *testing.T) {
 	cur, ok, err := a.loadStateLocked(ctx)
 	require.NoError(t, err)
 	require.True(t, ok)
-	assert.Equal(t, node.StatusQueuedSlot, cur.Nodes["worker.w1"].Status)
+	assert.Equal(t, StatusQueuedSlot, cur.Nodes["worker.w1"].Status)
 	assert.Equal(t, uint64(1), cur.Nodes["worker.w1"].ControlVersion)
 	assert.Empty(t, cur.Nodes["worker.w1"].PendingDecisionID)
 	assert.False(t, cur.Nodes["worker.w1"].DecisionAnswered)
@@ -400,6 +399,11 @@ func TestNibTaskBridgeWorkerDeathNoUpperRedispatch(t *testing.T) {
 		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
+		// Slice 215b relocated the pure NodeActor DTOs (OnWorkerDeadResp and the typed
+		// ClientStub field) into this package. Those declarations are not RunActor hooks.
+		if name == "node_types.go" || name == "node_client_stub.go" {
+			continue
+		}
 		raw, readErr := os.ReadFile(filepath.Join(".", name))
 		require.NoError(t, readErr)
 		assert.NotContains(t, string(raw), "OnWorkerDead", "production file %s must not hook OnWorkerDead", name)
@@ -410,7 +414,7 @@ func TestNibTaskBridgeWorkerDeathNoUpperRedispatch(t *testing.T) {
 	bridge := NewNibTaskBridge(client, nil)
 	workerRaw, err := json.Marshal(workerspec.Config{UpstreamURL: "https://example.test/repo.git"})
 	require.NoError(t, err)
-	req := &node.StartOrResumeReq{RunID: "run-dead", NodeAddr: "worker.w1", Worker: workerRaw}
+	req := &StartOrResumeReq{RunID: "run-dead", NodeAddr: "worker.w1", Worker: workerRaw}
 	resp, taskID, err := bridge.DispatchWorker(context.Background(), 1, 1, req)
 	require.NoError(t, err)
 	require.True(t, resp.Accepted)
@@ -424,7 +428,7 @@ func TestNibTaskBridgeWorkerDeathNoUpperRedispatch(t *testing.T) {
 		Status:   model.TaskStatusFailed,
 		Reason:   "worker_dead",
 	}, 1)
-	assert.Equal(t, node.StatusFailed, start.Status)
+	assert.Equal(t, StatusFailed, start.Status)
 	assert.Len(t, srv.snapshot(), 1)
 }
 
@@ -440,6 +444,6 @@ func TestNibTaskBridgePreservesQueuedPreRunningStatus(t *testing.T) {
 			Status:   status,
 		}, 1)
 		require.NotNil(t, resp)
-		assert.Equal(t, node.StatusQueuedSlot, resp.Status, "status %s must remain active", status)
+		assert.Equal(t, StatusQueuedSlot, resp.Status, "status %s must remain active", status)
 	}
 }
