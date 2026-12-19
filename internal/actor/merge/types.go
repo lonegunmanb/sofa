@@ -163,6 +163,7 @@ type ReminderScheduler interface {
 type EnqueueCandidateReq = mergeapi.EnqueueCandidateReq
 
 // EnqueueCandidateResp confirms queue acceptance and reports deduplication status.
+//
 // Deprecated: use mergeapi.EnqueueCandidateResp instead.
 type EnqueueCandidateResp = mergeapi.EnqueueCandidateResp
 
@@ -175,10 +176,12 @@ type ReportCandidateResultResp struct {
 }
 
 // CancelByRunReq cancels pending/in-flight merge tickets matching RunID and optional MergeNodeAddr/SourceNodeAddr.
+//
 // Deprecated: use mergeapi.CancelByRunReq instead.
 type CancelByRunReq = mergeapi.CancelByRunReq
 
 // CancelByRunResp reports how many pending and in-flight tickets were cancelled.
+//
 // Deprecated: use mergeapi.CancelByRunResp instead.
 type CancelByRunResp = mergeapi.CancelByRunResp
 
@@ -191,18 +194,22 @@ type TryDispatchResp struct {
 }
 
 // GetMergeStateReq queries the current persistent state of a MergeActor.
+//
 // Deprecated: use mergeapi.GetMergeStateReq instead.
 type GetMergeStateReq = mergeapi.GetMergeStateReq
 
 // GetMergeStateResp returns a defensive snapshot of the MergeActor queue and LatestTargetSHA.
+//
 // Deprecated: use mergeapi.GetMergeStateResp instead.
 type GetMergeStateResp = mergeapi.GetMergeStateResp
 
 // RecoverReq asks a MergeActor to reconcile a cold snapshot with its domain state.
+//
 // Deprecated: use mergeapi.RecoverReq instead.
 type RecoverReq = mergeapi.RecoverReq
 
 // RecoverResp reports the repairs a cold-snapshot reconciliation applied.
+//
 // Deprecated: use mergeapi.RecoverResp instead.
 type RecoverResp = mergeapi.RecoverResp
 

@@ -1,6 +1,6 @@
 # Tasks: Enable `gocritic` Linter
 
-- [x] T001 Add `gocritic` with `deferInLoop` to `.golangci.yml` and exclude `assignOp` on `contracts/actors/`.
+- [x] T001 Add `gocritic` with `deferInLoop` to `.golangci.yml` and exclude `assignOp` only on root `^contracts/actors/`.
 - [x] T002 Fix `exitAfterDefer` in `cmd/sofa-ui-demo/main.go`.
 - [x] T003 Fix `deferInLoop` in `internal/mcpserver/resources.go` via helper extraction.
 - [x] T004 Fix `appendAssign` in `internal/diverge/merge_eval.go`, `internal/mcpserver/mcpserver_write_test.go`, `internal/plan/plan_test.go`.

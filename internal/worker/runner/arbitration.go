@@ -525,11 +525,12 @@ func (r *WorkerRunner) buildDuoExpertToolExecutor(
 		return nil, err
 	}
 	containerIPCDir := ""
-	if isHost {
+	switch {
+	case isHost:
 		containerIPCDir = ""
-	} else if expert.Role == sandboxruntime.NodeExpert1Role {
+	case expert.Role == sandboxruntime.NodeExpert1Role:
 		containerIPCDir = sandboxruntime.NodeExpert1ToolIPCDir
-	} else {
+	default:
 		containerIPCDir = sandboxruntime.NodeExpert2ToolIPCDir
 	}
 	return toolruntime.NewExecutor(toolruntime.ExecutorOptions{

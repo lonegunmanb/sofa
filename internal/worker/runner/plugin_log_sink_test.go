@@ -87,6 +87,32 @@ func TestPluginLogSinkPersistsAfterExecRootRemoval(t *testing.T) {
 	assert.Contains(t, content, "hclog-line")
 }
 
+type discardWriteCloser struct{}
+
+func (discardWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
+func (discardWriteCloser) Close() error                { return nil }
+
+func TestPluginLogSinkFragmentedWritesGrowAmortized(t *testing.T) {
+	sink := newPluginLogSinkFromFile("", discardWriteCloser{}, nil)
+	chunk := bytes.Repeat([]byte("x"), 4096)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range 256 {
+		n, err := sink.Write(chunk)
+		require.NoError(t, err)
+		require.Equal(t, len(chunk), n)
+	}
+	runtime.ReadMemStats(&after)
+	sink.mu.Lock()
+	pending := len(sink.buffers[pluginLogChannelRaw])
+	sink.mu.Unlock()
+	assert.Equal(t, 256*4096, pending, "every fragment must be buffered until a newline arrives")
+	allocated := after.TotalAlloc - before.TotalAlloc
+	assert.LessOrEqual(t, allocated, uint64(16<<20),
+		"fragmented writes must grow the pending line amortized instead of copying it on every write")
+	require.NoError(t, sink.Close())
+}
+
 func TestPluginLogSinkFlushesPartialLineOnClose(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "plugin-logs", "partial.log")
 	sink, err := newPluginLogSink(logPath, nil)

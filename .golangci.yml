@@ -36,7 +36,7 @@ linters:
       require-explanation: true
   exclusions:
     rules:
-      - path: contracts/actors/
+      - path: ^contracts/actors/
         linters:
           - gocritic
         text: assignOp
