@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	dapr "github.com/dapr/go-sdk/client"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
@@ -1130,4 +1131,100 @@ func TestRunActor_NibOnlyWorkerRerunFencesStaleProbeWebhook(t *testing.T) {
 	assert.True(t, secondResp.Accepted)
 	awaitAfterNode(t, h, "worker.w1", run.StatusSucceeded)
 	slots.assertZero(t)
+}
+
+// TestRunActor_NibMergeReworkWithClientProviderDoesNotAutoWireNodeController is the Issue #119
+// regression test: in sofa server, RunOptions sets ClientProvider alongside NibClient/NibBridge
+// with NodeController left nil. NewRunActor must NOT auto-wire a legacy DaprNodeController when
+// NibClient or NibBridge is configured, so MergeStatusReworkSource takes applyNibReworkAdvance
+// (advancing Generation and clearing TaskID) instead of invoking a non-existent legacy NodeActor.
+func TestRunActor_NibMergeReworkWithClientProviderDoesNotAutoWireNodeController(t *testing.T) {
+	t.Parallel()
+	const runID = "run-119-nib-rework-with-client-provider"
+	const reworkBranch = "refs/heads/rework-result"
+	const newTargetSHA = shaMerge2
+
+	nibTasks := &nibOnlyTaskClient{}
+	h := startAfterChainRunWithNodeControllerTuned(
+		t,
+		runID,
+		nibMergeReworkRoots,
+		func(*fakeNodeController) run.NodeController { return nil },
+		func(opts *run.RunOptions) {
+			opts.ClientProvider = func() dapr.Client { return nil }
+			opts.NibBridge = run.NewNibTaskBridge(nibTasks, nil)
+		},
+	)
+
+	initialSubmissions := nibTasks.snapshot()
+	var implOwner model.OwnerRef
+	for _, spec := range initialSubmissions {
+		payload, err := runner.DecodeSofaWorkerTaskPayload(spec.Payload)
+		require.NoError(t, err)
+		if payload.NodeAddr == "worker.impl" {
+			implOwner = spec.Owner
+			break
+		}
+	}
+	require.NotEmpty(t, implOwner.ID, "initial Nib dispatch must include worker.impl")
+	implGen1TaskID := model.TaskID(implOwner, 1)
+
+	patchPersistedRunState(t, h.runSM, func(state map[string]any) {
+		implRec := persistedNodeRecord(t, state, "worker.impl")
+		implRec["task_id"] = implGen1TaskID
+		implRec["generation"] = float64(1)
+		implRec["current_epoch"] = float64(1)
+		implRec["status"] = string(run.StatusSucceeded)
+
+		mergeRec := persistedNodeRecord(t, state, "merge.integrate")
+		mergeRec["merge_epoch"] = float64(1)
+		mergeRec["current_epoch"] = float64(1)
+		mergeRec["status"] = string(run.StatusRunning)
+		mergeRec["merge_candidates"] = map[string]any{
+			"worker.impl": map[string]any{
+				"source_epoch": float64(1),
+				"state":        string(protocol.MergeTrackEnqueued),
+			},
+		}
+	})
+
+	notice := &merge.MergeCandidateNotification{
+		RunID:          runID,
+		MergeNodeAddr:  "merge.integrate",
+		MergeEpoch:     1,
+		SourceNodeAddr: "worker.impl",
+		SourceEpoch:    1,
+		TargetBranch:   reworkBranch,
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusReworkSource,
+			TargetBranch:    reworkBranch,
+			LatestTargetSHA: newTargetSHA,
+			FailureReport:   "gatekeeper failed",
+		},
+		OccurredAt: time.Now().UTC(),
+	}
+	resp, err := h.runActor.OnMergeCandidateResult(h.ctx, notice)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.True(t, resp.Accepted)
+
+	// Because opts.ClientProvider is set, RunActor is in async mode: OnMergeCandidateResult
+	// persists MergeTrackReworkAdvancing and defers applyReconcileReworkAdvances to Reconcile.
+	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "merge_rework_issue_119"})
+	require.NoError(t, err)
+
+	afterReconcileState := loadPersistedRunStateMap(t, h.runSM)
+	implAfter := persistedNodeRecord(t, afterReconcileState, "worker.impl")
+	assert.Equal(t, float64(2), implAfter["generation"],
+		"merge rework must advance nib generation from 1 to 2")
+	assert.Equal(t, reworkBranch, implAfter["based_source"])
+	assert.Equal(t, newTargetSHA, implAfter["base_sha"])
+
+	afterReconcile := nibTasks.snapshot()
+	require.Len(t, afterReconcile, len(initialSubmissions)+1,
+		"rework reconcile must dispatch a fresh generation-2 TaskSpec")
+	freshSpec := afterReconcile[len(afterReconcile)-1]
+	assert.Equal(t, uint64(2), freshSpec.Generation)
+	assert.NotEqual(t, implGen1TaskID, freshSpec.TaskID)
+	assert.Equal(t, freshSpec.TaskID, implAfter["task_id"])
 }

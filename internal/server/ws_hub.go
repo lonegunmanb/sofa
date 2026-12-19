@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -349,11 +350,106 @@ func (s *Server) observeForEvents(ctx context.Context, topic string, rawData []b
 		}
 		_ = s.mcpEvents.ObserveWorkerEvent(ctx, frame)
 	case run.DefaultRunEventsTopic:
-		obs, err := s.runObservation(ctx, rawData)
-		if err != nil {
-			return
+		// Never call Backend.GetRunState / ListDecisions synchronously on the Dapr PubSub HTTP
+		// delivery goroutine: RunActor publishes sofa.run.events while holding Dapr's single-
+		// threaded actor turn lock (reentrancy is disabled), so a synchronous GetRunState call
+		// after invalidateRunCache deadlocks the actor turn.
+		s.enqueueRunObservation(rawData)
+	}
+}
+
+const runObservationTimeout = 15 * time.Second
+
+// enqueueRunObservation coalesces run-level observation work by run_id and schedules it on a
+// background worker bounded by the server's stop lifecycle.
+func (s *Server) enqueueRunObservation(rawData []byte) {
+	if s.mcpEvents == nil || s.cfg.Backend == nil {
+		return
+	}
+	var meta struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.Unmarshal(rawData, &meta); err != nil || strings.TrimSpace(meta.RunID) == "" {
+		return
+	}
+	runID := strings.TrimSpace(meta.RunID)
+	copied := bytes.Clone(rawData)
+
+	s.runObsMu.Lock()
+	if s.runObsClosed {
+		s.runObsMu.Unlock()
+		return
+	}
+	if s.runObsPending == nil {
+		s.runObsPending = make(map[string][]byte)
+		s.runObsWake = make(chan struct{}, 1)
+		s.runObsCtx, s.runObsCancel = context.WithCancel(context.Background())
+		s.runObsDone = make(chan struct{})
+		go s.runObservationLoop()
+	}
+	if _, exists := s.runObsPending[runID]; !exists {
+		s.runObsOrder = append(s.runObsOrder, runID)
+	}
+	s.runObsPending[runID] = copied
+	wake := s.runObsWake
+	s.runObsMu.Unlock()
+
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Server) runObservationLoop() {
+	defer close(s.runObsDone)
+	for {
+		payload, ok := s.popRunObservation()
+		if ok {
+			obsCtx, cancel := context.WithTimeout(s.runObsCtx, runObservationTimeout)
+			obs, err := s.runObservation(obsCtx, payload)
+			if err == nil {
+				_ = s.mcpEvents.ObserveRun(obsCtx, obs)
+			}
+			cancel()
+			continue
 		}
-		_ = s.mcpEvents.ObserveRun(ctx, obs)
+		select {
+		case <-s.runObsCtx.Done():
+			return
+		case <-s.runObsWake:
+		}
+	}
+}
+
+func (s *Server) popRunObservation() ([]byte, bool) {
+	s.runObsMu.Lock()
+	defer s.runObsMu.Unlock()
+	if s.runObsClosed || len(s.runObsOrder) == 0 {
+		return nil, false
+	}
+	runID := s.runObsOrder[0]
+	s.runObsOrder = s.runObsOrder[1:]
+	payload, ok := s.runObsPending[runID]
+	delete(s.runObsPending, runID)
+	return payload, ok
+}
+
+// stopRunObserver cancels and drains the async run-event observer. It is idempotent and safe when
+// no run events were ever enqueued.
+func (s *Server) stopRunObserver() {
+	s.runObsMu.Lock()
+	s.runObsClosed = true
+	cancel := s.runObsCancel
+	done := s.runObsDone
+	s.runObsPending = nil
+	s.runObsOrder = nil
+	s.runObsMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
 	}
 }
 
