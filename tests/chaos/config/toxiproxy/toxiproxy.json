@@ -1,52 +1,50 @@
-{
-  "proxies": [
-    {
-      "name": "toxi_cp_dapr",
-      "listen": "0.0.0.0:15000",
-      "upstream": "cp-node:15000",
-      "enabled": true
-    },
-    {
-      "name": "toxi_sofa_cp_dapr",
-      "listen": "0.0.0.0:15003",
-      "upstream": "sofa-cp:15003",
-      "enabled": true
-    },
-    {
-      "name": "toxi_w1_dapr",
-      "listen": "0.0.0.0:15001",
-      "upstream": "worker-1:15001",
-      "enabled": true
-    },
-    {
-      "name": "toxi_w2_dapr",
-      "listen": "0.0.0.0:15002",
-      "upstream": "worker-2:15002",
-      "enabled": true
-    },
-    {
-      "name": "toxi_placement",
-      "listen": "0.0.0.0:15005",
-      "upstream": "dapr-placement:50005",
-      "enabled": true
-    },
-    {
-      "name": "toxi_vgw",
-      "listen": "0.0.0.0:17070",
-      "upstream": "versitygw:7070",
-      "enabled": true
-    },
-    {
-      "name": "toxi_redis",
-      "listen": "0.0.0.0:16379",
-      "upstream": "redis:6379",
-      "enabled": true
-    },
-    {
-      "name": "toxi_consul",
-      "listen": "0.0.0.0:18500",
-      "upstream": "consul:8500",
-      "enabled": true
-    }
-  ]
-}
+[
+  {
+    "name": "toxi_cp_dapr",
+    "listen": "0.0.0.0:15000",
+    "upstream": "cp-node:15000",
+    "enabled": true
+  },
+  {
+    "name": "toxi_sofa_cp_dapr",
+    "listen": "0.0.0.0:15003",
+    "upstream": "sofa-cp:15003",
+    "enabled": true
+  },
+  {
+    "name": "toxi_w1_dapr",
+    "listen": "0.0.0.0:15001",
+    "upstream": "worker-1:15001",
+    "enabled": true
+  },
+  {
+    "name": "toxi_w2_dapr",
+    "listen": "0.0.0.0:15002",
+    "upstream": "worker-2:15002",
+    "enabled": true
+  },
+  {
+    "name": "toxi_placement",
+    "listen": "0.0.0.0:15005",
+    "upstream": "dapr-placement:50005",
+    "enabled": true
+  },
+  {
+    "name": "toxi_vgw",
+    "listen": "0.0.0.0:17070",
+    "upstream": "versitygw:7070",
+    "enabled": true
+  },
+  {
+    "name": "toxi_redis",
+    "listen": "0.0.0.0:16379",
+    "upstream": "redis:6379",
+    "enabled": true
+  },
+  {
+    "name": "toxi_consul",
+    "listen": "0.0.0.0:18500",
+    "upstream": "consul:8500",
+    "enabled": true
+  }
+]

@@ -5,3 +5,23 @@ metadata:
 spec:
   tracing:
     samplingRate: "0"
+  # Dapr resolves name-resolution components through Configuration.nameResolution
+  # (a Component of type nameresolution.consul is rejected by daprd). Peers
+  # register with DAPR_HOST_IP=toxiproxy and DAPR_PORT=<per-node proxy port>, so
+  # every resolved address is a Toxiproxy listener rather than a direct peer IP.
+  # The custom check keeps Consul health tied to this agent because the default
+  # daprd health URL uses toxiproxy:3500, which nothing listens on.
+  nameResolution:
+    component: consul
+    configuration:
+      client:
+        address: "toxiproxy:18500"
+        scheme: "http"
+        datacenter: "dc1"
+      selfRegister: true
+      selfDeregister: true
+      checks:
+        - name: "consul-agent"
+          http: "http://127.0.0.1:8500/v1/status/leader"
+          interval: "2s"
+          timeout: "1s"

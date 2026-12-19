@@ -305,15 +305,43 @@ func TestComposeOfficialServiceDiscoveryNoDNS(t *testing.T) {
 		if strings.Contains(string(raw), "nameresolution.dns") {
 			t.Errorf("%s uses the non-existent dns name resolution component", entry.Name())
 		}
+		if strings.Contains(string(raw), "nameresolution.consul") {
+			t.Errorf("%s uses a Component for name resolution; Dapr requires Configuration.spec.nameResolution", entry.Name())
+		}
 	}
-	if !types["nameresolution.consul"] {
-		t.Error("missing official nameresolution.consul component")
+	if types["nameresolution.consul"] || types["nameresolution.dns"] {
+		t.Errorf("components must not declare name resolution types: %v", types)
 	}
-	consul, err := os.ReadFile(filepath.Join("config", "dapr", "components", "consul.yaml"))
+	configRaw, err := os.ReadFile(filepath.Join("config", "dapr", "config.yaml"))
 	if err != nil {
-		t.Fatalf("read consul.yaml: %v", err)
+		t.Fatalf("read dapr config.yaml: %v", err)
 	}
-	mustContain(t, string(consul), "toxiproxy:18500", "consul component must resolve through toxiproxy")
+	var daprConfig struct {
+		Spec struct {
+			NameResolution struct {
+				Component     string `yaml:"component"`
+				Configuration struct {
+					Client struct {
+						Address string `yaml:"address"`
+					} `yaml:"client"`
+					SelfRegister bool `yaml:"selfRegister"`
+				} `yaml:"configuration"`
+			} `yaml:"nameResolution"`
+		} `yaml:"spec"`
+	}
+	if err := yaml.Unmarshal(configRaw, &daprConfig); err != nil {
+		t.Fatalf("parse dapr config.yaml: %v", err)
+	}
+	if daprConfig.Spec.NameResolution.Component != "consul" {
+		t.Errorf("nameResolution.component = %q, want consul", daprConfig.Spec.NameResolution.Component)
+	}
+	if daprConfig.Spec.NameResolution.Configuration.Client.Address != "toxiproxy:18500" {
+		t.Errorf("consul address = %q, want toxiproxy:18500", daprConfig.Spec.NameResolution.Configuration.Client.Address)
+	}
+	if !daprConfig.Spec.NameResolution.Configuration.SelfRegister {
+		t.Error("consul selfRegister must be enabled")
+	}
+	mustContain(t, string(configRaw), "toxiproxy:18500", "consul resolver must resolve through toxiproxy")
 }
 
 func TestComposeVersityGWPresignAndNoNometa(t *testing.T) {
@@ -352,15 +380,13 @@ func TestToxiproxyBridgesEveryCrossSubnetFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read toxiproxy.json: %v", err)
 	}
-	var cfg struct {
-		Proxies []struct {
-			Name     string `json:"name"`
-			Listen   string `json:"listen"`
-			Upstream string `json:"upstream"`
-			Enabled  bool   `json:"enabled"`
-		} `json:"proxies"`
+	var proxies []struct {
+		Name     string `json:"name"`
+		Listen   string `json:"listen"`
+		Upstream string `json:"upstream"`
+		Enabled  bool   `json:"enabled"`
 	}
-	if err := json.Unmarshal(raw, &cfg); err != nil {
+	if err := json.Unmarshal(raw, &proxies); err != nil {
 		t.Fatalf("parse toxiproxy.json: %v", err)
 	}
 	want := map[string]string{
@@ -375,7 +401,7 @@ func TestToxiproxyBridgesEveryCrossSubnetFlow(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	listen := map[string]string{}
-	for _, proxy := range cfg.Proxies {
+	for _, proxy := range proxies {
 		if upstream, ok := want[proxy.Name]; ok && proxy.Upstream != upstream {
 			t.Errorf("%s upstream = %q, want %q", proxy.Name, proxy.Upstream, upstream)
 		}
