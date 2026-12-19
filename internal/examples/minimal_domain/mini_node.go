@@ -48,6 +48,14 @@ type nodeActor struct {
 	outcome              *runner.NodeOutcome
 	qcLedger             []byte
 	afterSteps           []run.NodeAfterStepRecord
+	lastRerunSequence    uint64
+	checkpointBranches   map[string]branchRegistration
+	workBranches         map[string]branchRegistration
+}
+
+type branchRegistration struct {
+	Epoch   uint64
+	BaseSHA string
 }
 
 func newLocalNodeActor(
@@ -272,29 +280,18 @@ func (n *nodeActor) PauseNode(ctx context.Context, req *run.PauseNodeReq) (*run.
 	}, nil
 }
 
-func (n *nodeActor) AdvanceForRework(_ context.Context, req *run.AdvanceForReworkReq) (*run.AdvanceForReworkResp, error) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if req != nil && req.ExpectedEpoch != 0 && req.ExpectedEpoch != n.currentEpoch {
-		return nil, fmt.Errorf("advance for rework: stale epoch %d", req.ExpectedEpoch)
+func (n *nodeActor) AdvanceForRework(ctx context.Context, req *run.AdvanceForReworkReq) (*run.AdvanceForReworkResp, error) {
+	if req == nil {
+		req = &run.AdvanceForReworkReq{}
 	}
-	n.currentEpoch++
-	n.status = run.StatusQueuedSlot
-	n.manualPaused = false
-	n.pausePending = false
-	n.leaseID = ""
-	n.leaseKey = ""
-	n.lastError = ""
-	n.outcome = nil
-	if req != nil && req.ClearCheckpoints {
-		n.checkpoints = nil
-	}
-	return &run.AdvanceForReworkResp{Epoch: n.currentEpoch, Status: n.status}, nil
-}
-
-func (n *nodeActor) ResetForRerun(_ context.Context, req *run.ResetForRerunReq) (*run.ResetForRerunResp, error) {
+	now := n.now()
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	if req.ExpectedEpoch > 0 && n.currentEpoch >= req.ExpectedEpoch {
+		resp := &run.AdvanceForReworkResp{Epoch: n.currentEpoch, Status: n.status}
+		n.mu.Unlock()
+		return resp, nil
+	}
+	oldEpoch, oldStatus, runID, nodeAddr := n.currentEpoch, n.status, n.runID, n.nodeAddr
 	n.currentEpoch++
 	n.status = run.StatusPending
 	n.manualPaused = false
@@ -303,16 +300,135 @@ func (n *nodeActor) ResetForRerun(_ context.Context, req *run.ResetForRerunReq) 
 	n.leaseKey = ""
 	n.lastError = ""
 	n.outcome = nil
-	if req != nil {
-		if req.ClearInterjections {
-			n.pendingInterjections = nil
+	n.invalidatePendingCardsLocked(now, "superseded by rework")
+	if req.ClearCheckpoints {
+		n.checkpoints = nil
+		n.qcLedger = nil
+	}
+	n.applyBaselineLocked(req.BaseSHA, req.BasedSource, false)
+	if reason := strings.TrimSpace(req.Reason); reason != "" {
+		rec := n.appendInterjectionLocked("", "[Rework Required] "+reason, session.InterjectionTargetWorker, false, session.CallerSource{}, now)
+		n.appendConversationEntryCountedLocked(session.ConversationKindHumanMessage, "[Rework Required] "+reason, false, func(e *session.ConversationEntry) {
+			e.ID = conversationEntryID(e.TimelineSeq, rec.ID)
+			e.Target = session.InterjectionTargetWorker
+		}, now)
+	}
+	epoch := n.currentEpoch
+	resp := &run.AdvanceForReworkResp{Epoch: epoch, Status: n.status}
+	n.mu.Unlock()
+	if shouldAbortAttempt(oldStatus) && n.dispatcher != nil {
+		resp.AbortedWorker = true
+		_, _ = n.dispatcher.AbortNode(ctxOrBackground(ctx), n.appID, runner.AbortNodeRequest{
+			RunID: runID, NodeAddr: nodeAddr, Epoch: oldEpoch,
+		})
+	}
+	return resp, nil
+}
+
+func (n *nodeActor) ResetForRerun(ctx context.Context, req *run.ResetForRerunReq) (*run.ResetForRerunResp, error) {
+	if req == nil {
+		req = &run.ResetForRerunReq{}
+	}
+	now := n.now()
+	n.mu.Lock()
+	if req.RerunSequence != 0 && req.RerunSequence <= n.lastRerunSequence {
+		resp := &run.ResetForRerunResp{Epoch: n.currentEpoch, Status: n.status}
+		n.mu.Unlock()
+		return resp, nil
+	}
+	oldEpoch, oldStatus, runID, nodeAddr := n.currentEpoch, n.status, n.runID, n.nodeAddr
+	n.currentEpoch++
+	if req.RerunSequence != 0 {
+		n.lastRerunSequence = req.RerunSequence
+	}
+	n.status = run.StatusPending
+	n.manualPaused = false
+	n.pausePending = false
+	n.leaseID = ""
+	n.leaseKey = ""
+	n.lastError = ""
+	n.outcome = nil
+	n.checkpoints = nil
+	n.qcLedger = nil
+	if req.ClearInterjections {
+		n.pendingInterjections = nil
+	}
+	n.invalidatePendingCardsLocked(now, "reset for rerun")
+	n.applyBaselineLocked(req.BaseSHA, req.BasedSource, req.ClearBaseSHA)
+	n.resetRerunConversationLocked(req, now)
+	epoch := n.currentEpoch
+	resp := &run.ResetForRerunResp{Epoch: epoch, Status: n.status}
+	n.mu.Unlock()
+	if shouldAbortAttempt(oldStatus) && n.dispatcher != nil {
+		resp.AbortedWorker = true
+		_, _ = n.dispatcher.AbortNode(ctxOrBackground(ctx), n.appID, runner.AbortNodeRequest{
+			RunID: runID, NodeAddr: nodeAddr, Epoch: oldEpoch,
+		})
+	}
+	return resp, nil
+}
+
+func shouldAbortAttempt(status run.NodeStatus) bool {
+	return status == run.StatusRunning || status == run.StatusQueuedSlot
+}
+
+func ctxOrBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func (n *nodeActor) applyBaselineLocked(baseSHA, basedSource string, clear bool) {
+	if n.dispatch == nil {
+		return
+	}
+	if clear {
+		n.dispatch.BaseSHA = ""
+		n.dispatch.BasedSource = ""
+	}
+	if sha := strings.TrimSpace(baseSHA); sha != "" {
+		n.dispatch.BaseSHA = sha
+	}
+	if src := strings.TrimSpace(basedSource); src != "" {
+		n.dispatch.BasedSource = src
+	}
+}
+
+func (n *nodeActor) resetRerunConversationLocked(req *run.ResetForRerunReq, now time.Time) {
+	reason := strings.TrimSpace(req.Reason)
+	if req.ClearConversation {
+		for i := range n.conversation {
+			n.conversation[i].Archived = true
 		}
-		if req.ClearConversation {
-			n.conversation = nil
-			n.nextTimelineSeq = 1
+		n.pendingInterjections = nil
+		n.pendingUnreplied = 0
+	} else {
+		n.appendConversationEntryCountedLocked(session.ConversationKindRerunDivider,
+			"rerun: workspace reset to the base revision, earlier conversation retained", false, nil, now)
+	}
+	if reason != "" {
+		n.appendConversationEntryCountedLocked(session.ConversationKindHumanMessage, reason, true, func(e *session.ConversationEntry) {
+			e.Target = session.InterjectionTargetWorker
+		}, now)
+	}
+}
+
+func (n *nodeActor) invalidatePendingCardsLocked(now time.Time, reason string) {
+	for i := range n.decisionCards {
+		if n.decisionCards[i].Status == run.DecisionStatusPending {
+			n.decisionCards[i].Status = run.DecisionStatusInvalidated
+			n.decisionCards[i].InvalidatedReason = reason
+			n.decisionCards[i].UpdatedAt = now
 		}
 	}
-	return &run.ResetForRerunResp{Epoch: n.currentEpoch, Status: n.status}, nil
+}
+
+func conversationEntryID(seq uint64, identity string) string {
+	if strings.TrimSpace(identity) == "" {
+		return fmt.Sprintf("talk-%d", seq)
+	}
+	return fmt.Sprintf("talk-%d-%s", seq, strings.TrimSpace(identity))
 }
 
 func (n *nodeActor) ReportNodeOutcome(_ context.Context, req *runner.NodeOutcomeReport) (*run.ReportNodeOutcomeResp, error) {
@@ -340,6 +456,13 @@ func (n *nodeActor) ReportNodeOutcome(_ context.Context, req *runner.NodeOutcome
 	outcome := req.Outcome
 	if req.ErrMessage != "" && outcome.FailureReason == "" {
 		outcome.FailureReason = req.ErrMessage
+	}
+	if n.status == run.StatusPaused && outcome.Status == runner.StatusSucceeded {
+		resp := &run.ReportNodeOutcomeResp{
+			Accepted: false, CurrentEpoch: n.currentEpoch, Status: n.status,
+		}
+		n.mu.Unlock()
+		return resp, nil
 	}
 	var card *run.DecisionCard
 	switch outcome.Status {
@@ -374,7 +497,9 @@ func (n *nodeActor) ReportNodeOutcome(_ context.Context, req *runner.NodeOutcome
 		Accepted: true, CurrentEpoch: n.currentEpoch, Status: n.status, DecisionCard: cloneCardPtr(card),
 	}
 	n.mu.Unlock()
-	_ = n.notifier.NotifyNodeEvent(context.Background(), event)
+	if n.notifier != nil {
+		_ = n.notifier.NotifyNodeEvent(context.Background(), event)
+	}
 	return resp, nil
 }
 
@@ -501,46 +626,62 @@ func cloneNodeOutcome(outcome *runner.NodeOutcome) *runner.NodeOutcome {
 
 func (n *nodeActor) SubmitDecision(ctx context.Context, req *run.SubmitDecisionReq) (*run.SubmitDecisionResp, error) {
 	if req == nil {
-		return nil, fmt.Errorf("submit decision: request is required")
+		return nil, fmt.Errorf("%w: submit decision request is required", run.ErrInvalidInput)
 	}
 	now := n.now()
 	n.mu.Lock()
-	idx := -1
-	for i := range n.decisionCards {
-		if n.decisionCards[i].CardID == req.CardID {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
+	idx, err := n.findPendingDecisionCardIndexLocked(req.CardID)
+	if err != nil {
 		n.mu.Unlock()
-		return nil, fmt.Errorf("decision card %q not found", req.CardID)
+		return nil, err
 	}
-	if n.decisionCards[idx].Status != run.DecisionStatusPending {
+	if len(req.AnswerText) > session.MaxDecisionAnswerTextBytes {
 		n.mu.Unlock()
-		return nil, fmt.Errorf("decision card %q is not pending", req.CardID)
+		return nil, fmt.Errorf("%w: answer_text exceeds maximum length", run.ErrInvalidDecision)
 	}
 	card := &n.decisionCards[idx]
+	selected := strings.TrimSpace(req.SelectedOption)
+	answer := strings.TrimSpace(req.AnswerText)
+	if card.Kind == run.DecisionKindTrapHuman {
+		option, ok := lookupMiniTrapOption(card.TrapOptions, selected)
+		if !ok {
+			n.mu.Unlock()
+			return nil, fmt.Errorf("%w: option %q is not valid for decision card %q", run.ErrInvalidDecision, selected, card.CardID)
+		}
+		if option.RequireFeedback && answer == "" {
+			n.mu.Unlock()
+			return nil, fmt.Errorf("%w: %w: option %q requires feedback, answer_text is required", run.ErrInvalidInput, run.ErrInvalidDecision, selected)
+		}
+	} else if len(card.Questions) == 0 && selected == "" && answer == "" && len(req.Answers) == 0 {
+		n.mu.Unlock()
+		return nil, fmt.Errorf("%w: decision card %q requires a selected option or answer", run.ErrInvalidDecision, card.CardID)
+	}
 	card.Status = run.DecisionStatusAnswered
-	card.SelectedOption = req.SelectedOption
-	card.AnswerText = req.AnswerText
+	card.SelectedOption = selected
+	card.AnswerText = answer
 	if req.Answers != nil {
 		card.Answers = req.Answers
 	}
 	card.UpdatedAt = now
 	card.AnsweredAt = &now
 	answered := cloneDecisionCard(*card)
-	n.appendConversationEntryLocked(session.ConversationKindDecisionResponse, req.SelectedOption, func(e *session.ConversationEntry) {
+	text := answer
+	if text == "" {
+		text = selected
+	}
+	n.appendConversationEntryLocked(session.ConversationKindDecisionResponse, text, func(e *session.ConversationEntry) {
 		e.CardID = answered.CardID
 		e.DecisionKind = string(answered.Kind)
 		e.Question = answered.Question
 		e.SelectedOption = answered.SelectedOption
+		e.Source = req.Source.Normalize()
 	}, now)
 	if answered.Kind == run.DecisionKindRequestDecision {
-		n.appendInterjectionLocked("decision:"+answered.CardID, formatMiniDecision(answered), session.InterjectionTargetWorker, false, now)
+		n.appendInterjectionLocked("decision:"+answered.CardID, formatMiniDecision(answered), session.InterjectionTargetWorker, false, req.Source, now)
 		n.confirmAwaitingInterjectionsLocked(now)
 	}
-	if req.RunPaused || n.status == run.StatusPaused || (n.manualPaused && n.status != run.StatusWaitingHuman) {
+	paused := req.RunPaused || n.status == run.StatusPaused || (n.manualPaused && n.status != run.StatusWaitingHuman)
+	if paused {
 		event := run.NodeEventNotification{
 			RunID: n.runID, NodeAddr: n.nodeAddr, Epoch: n.currentEpoch,
 			Status: n.status, DecisionCard: &answered, OccurredAt: now,
@@ -549,7 +690,26 @@ func (n *nodeActor) SubmitDecision(ctx context.Context, req *run.SubmitDecisionR
 			Accepted: true, Card: &answered, Epoch: n.currentEpoch, Status: n.status,
 		}
 		n.mu.Unlock()
-		_ = n.notifier.NotifyNodeEvent(context.Background(), event)
+		if n.notifier != nil {
+			_ = n.notifier.NotifyNodeEvent(context.Background(), event)
+		}
+		return resp, nil
+	}
+	if answered.Kind == run.DecisionKindTrapHuman {
+		if n.status == run.StatusWaitingHuman {
+			n.status = run.StatusRunning
+		}
+		event := run.NodeEventNotification{
+			RunID: n.runID, NodeAddr: n.nodeAddr, Epoch: n.currentEpoch,
+			Status: n.status, DecisionCard: &answered, OccurredAt: now,
+		}
+		resp := &run.SubmitDecisionResp{
+			Accepted: true, Card: &answered, Epoch: n.currentEpoch, Status: n.status,
+		}
+		n.mu.Unlock()
+		if n.notifier != nil {
+			_ = n.notifier.NotifyNodeEvent(context.Background(), event)
+		}
 		return resp, nil
 	}
 	n.currentEpoch++
@@ -565,7 +725,9 @@ func (n *nodeActor) SubmitDecision(ctx context.Context, req *run.SubmitDecisionR
 		Status: run.StatusQueuedSlot, DecisionCard: &answered, OccurredAt: now,
 	}
 	n.mu.Unlock()
-	_ = n.notifier.NotifyNodeEvent(context.Background(), event)
+	if n.notifier != nil {
+		_ = n.notifier.NotifyNodeEvent(context.Background(), event)
+	}
 	if err := n.dispatchCurrentEpoch(ctx, epoch, true); err != nil {
 		return &run.SubmitDecisionResp{ //nolint:nilerr // dispatch failures are surfaced in the typed response.
 			Accepted: true, Card: &answered, Epoch: epoch, Status: run.StatusFailed, AutoResumed: true,
@@ -577,6 +739,53 @@ func (n *nodeActor) SubmitDecision(ctx context.Context, req *run.SubmitDecisionR
 	}
 	n.mu.Unlock()
 	return resp, nil
+}
+
+func (n *nodeActor) findPendingDecisionCardIndexLocked(cardID string) (int, error) {
+	id := strings.TrimSpace(cardID)
+	if id != "" {
+		idx := -1
+		for i := range n.decisionCards {
+			if n.decisionCards[i].CardID == id {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return -1, fmt.Errorf("%w: decision card %q not found", run.ErrInvalidDecision, id)
+		}
+		if n.decisionCards[idx].Status != run.DecisionStatusPending {
+			return -1, fmt.Errorf("%w: decision card %q has status %s, expected PENDING",
+				run.ErrInvalidDecision, id, n.decisionCards[idx].Status)
+		}
+		return idx, nil
+	}
+	idx := -1
+	for i := range n.decisionCards {
+		if n.decisionCards[i].Status == run.DecisionStatusPending {
+			if idx >= 0 {
+				return -1, fmt.Errorf("%w: multiple pending decision cards, card_id is required", run.ErrInvalidDecision)
+			}
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return -1, fmt.Errorf("%w: no pending decision card", run.ErrInvalidDecision)
+	}
+	return idx, nil
+}
+
+func lookupMiniTrapOption(options []run.TrapOption, selected string) (run.TrapOption, bool) {
+	selected = strings.TrimSpace(selected)
+	if selected == "" {
+		return run.TrapOption{}, false
+	}
+	for _, option := range options {
+		if strings.TrimSpace(option.ID) == selected || strings.TrimSpace(option.Label) == selected {
+			return option, true
+		}
+	}
+	return run.TrapOption{}, false
 }
 
 func formatMiniDecision(card run.DecisionCard) string {
@@ -592,24 +801,30 @@ func (n *nodeActor) EnqueueInterjection(_ context.Context, req *run.EnqueueInter
 	}
 	message := strings.TrimSpace(req.Message)
 	if message == "" {
-		return nil, fmt.Errorf("enqueue interjection: message is required")
+		return nil, fmt.Errorf("%w: interjection message is required", run.ErrInvalidInput)
 	}
 	target, err := session.NormalizeInterjectionTarget(req.Target)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", run.ErrInvalidInput, err)
 	}
 	now := n.now()
 	n.mu.Lock()
 	if n.status == run.StatusSucceeded || n.status == run.StatusFailed {
 		status := n.status
 		n.mu.Unlock()
-		return nil, fmt.Errorf("cannot enqueue interjection on a %s node", status)
+		return nil, fmt.Errorf("%w: cannot enqueue interjection on a %s node", run.ErrInvalidState, status)
 	}
-	rec := n.appendInterjectionLocked(req.ID, message, target, req.WaitForConfirmation, now)
+	if card := n.pendingSubmitDecisionOnlyCardLocked(); card != nil {
+		n.mu.Unlock()
+		return nil, fmt.Errorf("%w: pending %s decision %q must be resolved with SubmitDecision",
+			run.ErrInvalidDecision, card.Kind, card.CardID)
+	}
+	source := req.Source.Normalize()
+	rec := n.appendInterjectionLocked(req.ID, message, target, req.WaitForConfirmation, source, now)
 	n.appendConversationEntryLocked(session.ConversationKindHumanMessage, message, func(e *session.ConversationEntry) {
 		e.Target = target
 		e.WaitForConfirmation = req.WaitForConfirmation
-		e.Source = req.Source
+		e.Source = source
 	}, now)
 	resp := &run.EnqueueInterjectionResp{
 		ID: rec.ID, Target: target, WaitForConfirmation: req.WaitForConfirmation,
@@ -620,9 +835,20 @@ func (n *nodeActor) EnqueueInterjection(_ context.Context, req *run.EnqueueInter
 	return resp, nil
 }
 
+func (n *nodeActor) pendingSubmitDecisionOnlyCardLocked() *run.DecisionCard {
+	for i := range n.decisionCards {
+		card := &n.decisionCards[i]
+		if card.Status == run.DecisionStatusPending && card.Kind == run.DecisionKindTrapHuman {
+			return card
+		}
+	}
+	return nil
+}
+
 func (n *nodeActor) appendInterjectionLocked(
 	explicitID, message, target string,
 	waitForConfirmation bool,
+	source session.CallerSource,
 	now time.Time,
 ) run.InterjectionRecord {
 	id := strings.TrimSpace(explicitID)
@@ -632,6 +858,7 @@ func (n *nodeActor) appendInterjectionLocked(
 	}
 	n.pendingInterjections = append(n.pendingInterjections, session.HumanInterjection{
 		ID: id, Message: message, Target: target, WaitForConfirmation: waitForConfirmation,
+		Source: source.Normalize(),
 	})
 	rec := run.InterjectionRecord{
 		ID: id, Message: message, Target: target, WaitForConfirmation: waitForConfirmation,
@@ -667,34 +894,74 @@ func (n *nodeActor) DrainInterjections(ctx context.Context, req *run.DrainInterj
 }
 
 func (n *nodeActor) drainInterjectionsLocked(role string) []session.HumanInterjection {
-	items := make([]session.HumanInterjection, 0, len(n.pendingInterjections))
-	remaining := n.pendingInterjections[:0]
-	var drainedIDs []string
+	if len(n.pendingInterjections) == 0 {
+		return nil
+	}
+	normalized, err := session.NormalizeInterjectionTarget(role)
+	if err != nil {
+		normalized = session.InterjectionTargetWorker
+	}
+	role = normalized
+	now := n.now()
+	records := make(map[string]*run.InterjectionRecord, len(n.interjectionLog))
+	for i := range n.interjectionLog {
+		records[n.interjectionLog[i].ID] = &n.interjectionLog[i]
+	}
+	remaining := make([]session.HumanInterjection, 0, len(n.pendingInterjections))
+	var drained []session.HumanInterjection
 	for _, item := range n.pendingInterjections {
-		target, err := session.NormalizeInterjectionTarget(item.Target)
-		if err == nil && session.InterjectionTargetIncludesRole(target, role) {
-			item.Target = target
-			items = append(items, item)
-			drainedIDs = append(drainedIDs, item.ID)
+		rec := records[item.ID]
+		target := item.Target
+		if rec != nil && rec.Target != "" {
+			target = rec.Target
+		}
+		if !session.InterjectionTargetIncludesRole(target, role) {
+			remaining = append(remaining, item)
 			continue
 		}
-		remaining = append(remaining, item)
+		item.Target = target
+		if rec != nil {
+			if slices.Contains(rec.DeliveredTo, role) {
+				if !miniInterjectionFullyDelivered(*rec) {
+					remaining = append(remaining, item)
+				}
+				continue
+			}
+			rec.DeliveredTo = append(rec.DeliveredTo, role)
+			markMiniInterjectionDelivery(rec, now)
+			drained = append(drained, item)
+			if !miniInterjectionFullyDelivered(*rec) {
+				remaining = append(remaining, item)
+			}
+			continue
+		}
+		drained = append(drained, item)
 	}
 	n.pendingInterjections = remaining
-	if len(drainedIDs) > 0 {
-		now := n.now()
-		ids := make(map[string]struct{}, len(drainedIDs))
-		for _, id := range drainedIDs {
-			ids[id] = struct{}{}
-		}
-		for i := range n.interjectionLog {
-			if _, ok := ids[n.interjectionLog[i].ID]; ok {
-				n.interjectionLog[i].Status = run.InterjectionStatusDrained
-				n.interjectionLog[i].DrainedAt = &now
-			}
+	return drained
+}
+
+func markMiniInterjectionDelivery(rec *run.InterjectionRecord, now time.Time) {
+	if rec.DrainedAt == nil {
+		rec.DrainedAt = &now
+	}
+	switch {
+	case !miniInterjectionFullyDelivered(*rec):
+		rec.Status = run.InterjectionStatusPartiallyDrained
+	case rec.WaitForConfirmation:
+		rec.Status = run.InterjectionStatusAwaitingConfirmation
+	default:
+		rec.Status = run.InterjectionStatusDrained
+	}
+}
+
+func miniInterjectionFullyDelivered(rec run.InterjectionRecord) bool {
+	for _, role := range session.InterjectionDeliveryRoles(rec.Target) {
+		if !slices.Contains(rec.DeliveredTo, role) {
+			return false
 		}
 	}
-	return items
+	return true
 }
 
 func (n *nodeActor) HasPendingInterjections(_ context.Context, req *run.HasPendingInterjectionsReq) (*run.HasPendingInterjectionsResp, error) {
@@ -726,31 +993,53 @@ func (n *nodeActor) RecordAfterSteps(_ context.Context, req *run.RecordAfterStep
 
 func (n *nodeActor) RaiseTrapDecision(_ context.Context, req *run.RaiseTrapDecisionReq) (*run.RaiseTrapDecisionResp, error) {
 	if req == nil {
-		return nil, fmt.Errorf("raise trap decision: request is required")
+		return nil, fmt.Errorf("%w: raise trap decision request is required", run.ErrInvalidInput)
+	}
+	cardID := strings.TrimSpace(req.CardID)
+	if cardID == "" {
+		return nil, fmt.Errorf("%w: card_id is required", run.ErrInvalidInput)
+	}
+	prompt := strings.TrimSpace(req.Prompt)
+	if prompt == "" {
+		return nil, fmt.Errorf("%w: prompt is required", run.ErrInvalidInput)
+	}
+	trapType := strings.TrimSpace(req.TrapType)
+	if trapType != "human" {
+		return nil, fmt.Errorf("%w: unsupported trap_type %q", run.ErrInvalidInput, req.TrapType)
 	}
 	now := n.now()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for i := range n.decisionCards {
-		if n.decisionCards[i].Status == run.DecisionStatusPending {
-			n.decisionCards[i].Status = run.DecisionStatusInvalidated
-			n.decisionCards[i].InvalidatedReason = "superseded by a trap decision"
+		if n.decisionCards[i].CardID == cardID {
+			if n.decisionCards[i].Status == run.DecisionStatusPending {
+				return &run.RaiseTrapDecisionResp{
+					Accepted: true, Card: cloneDecisionCard(n.decisionCards[i]),
+					Epoch: n.currentEpoch, Status: n.status,
+				}, nil
+			}
+			return nil, fmt.Errorf("%w: decision card %q already exists with status %s",
+				run.ErrInvalidDecision, cardID, n.decisionCards[i].Status)
 		}
-	}
-	cardID := strings.TrimSpace(req.CardID)
-	if cardID == "" {
-		n.nextCardSeq++
-		cardID = fmt.Sprintf("trap-%s-%d", strings.ReplaceAll(n.nodeAddr, ".", "-"), n.nextCardSeq)
 	}
 	card := run.DecisionCard{
 		CardID: cardID, RunID: n.runID, NodeAddr: n.nodeAddr, Epoch: n.currentEpoch,
 		Kind: run.DecisionKindTrapHuman, Status: run.DecisionStatusPending,
-		Question: req.Prompt, Context: req.Context, TrapOptions: slices.Clone(req.TrapOptions),
-		TrapType: req.TrapType, TrapName: req.TrapName, CommitSHA: req.CommitSHA,
+		Question: prompt, Context: req.Context, TrapOptions: slices.Clone(req.TrapOptions),
+		TrapType: trapType, TrapName: req.TrapName, CommitSHA: req.CommitSHA,
 		Artifacts: slices.Clone(req.Artifacts), ArtifactIDs: slices.Clone(req.ArtifactIDs),
+		Category:  session.DecisionCategoryReleaseGate,
 		CreatedAt: now, UpdatedAt: now,
 	}
 	n.decisionCards = append(n.decisionCards, card)
+	n.status = run.StatusWaitingHuman
+	n.appendConversationEntryLocked(session.ConversationKindDecisionRequest, prompt, func(e *session.ConversationEntry) {
+		e.CardID = card.CardID
+		e.DecisionKind = string(card.Kind)
+		e.Question = card.Question
+		e.Context = card.Context
+		e.WaitForConfirmation = true
+	}, now)
 	return &run.RaiseTrapDecisionResp{
 		Accepted: true, Card: cloneDecisionCard(card), Epoch: n.currentEpoch, Status: n.status,
 	}, nil
@@ -759,6 +1048,16 @@ func (n *nodeActor) RaiseTrapDecision(_ context.Context, req *run.RaiseTrapDecis
 func (n *nodeActor) appendConversationEntryLocked(
 	kind session.ConversationKind,
 	text string,
+	mutate func(*session.ConversationEntry),
+	now time.Time,
+) *session.ConversationEntry {
+	return n.appendConversationEntryCountedLocked(kind, text, true, mutate, now)
+}
+
+func (n *nodeActor) appendConversationEntryCountedLocked(
+	kind session.ConversationKind,
+	text string,
+	counted bool,
 	mutate func(*session.ConversationEntry),
 	now time.Time,
 ) *session.ConversationEntry {
@@ -772,7 +1071,7 @@ func (n *nodeActor) appendConversationEntryLocked(
 		mutate(&entry)
 	}
 	n.conversation = append(n.conversation, entry)
-	if kind == session.ConversationKindHumanMessage {
+	if counted && kind == session.ConversationKindHumanMessage {
 		n.pendingUnreplied++
 	}
 	return &n.conversation[len(n.conversation)-1]
