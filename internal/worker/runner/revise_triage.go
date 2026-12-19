@@ -1,0 +1,574 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	internalharness "github.com/lonegunmanb/sofa/internal/harness"
+	"github.com/lonegunmanb/sofa/internal/llmclient"
+	"github.com/lonegunmanb/sofa/internal/provider"
+	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/nib/redact"
+)
+
+const (
+	reviseTriageTaskGoalMaxBytes          = 8 << 10
+	reviseTriageQCPromptMaxBytes          = 4 << 10
+	reviseTriageQCCriteriaMaxBytes        = 4 << 10
+	reviseTriageGatekeeperSummaryMaxBytes = 8 << 10
+	reviseTriageQCIssuesMaxBytes          = 24 << 10
+
+	ReviseTriageDecisionKeepBlocker    = "keep_blocker"
+	ReviseTriageDecisionDowngradeToNit = "downgrade_to_nit"
+)
+
+// ReviseTriageProxyConfig carries the host-side llmproxy UDS coordinates for the
+// stateless revise-triage call. It intentionally omits the primary upstream host
+// so routing derives the upstream from the triage provider's own endpoint.
+type ReviseTriageProxyConfig struct {
+	SocketPath   string
+	VirtualToken string
+}
+
+// ReviseTriagePromptInput holds the bounded untrusted sources for one review round.
+type ReviseTriagePromptInput struct {
+	TaskGoal          string
+	QCPrompt          string
+	QCCriteria        map[string]string
+	GatekeeperSummary string
+	Issues            []session.QCIssue
+}
+
+// ReviseTriageDecision is one parsed verdict for a known QC issue.
+type ReviseTriageDecision struct {
+	IssueID   string
+	Decision  string
+	Rationale string
+}
+
+// ReviseTriageAssessment contains decisions for every known QC issue.
+type ReviseTriageAssessment struct {
+	Decisions []ReviseTriageDecision
+}
+
+// ReviseTriageRequest describes one stateless revise-triage completion call.
+type ReviseTriageRequest struct {
+	Provider        provider.Config
+	Model           string
+	ReasoningEffort string
+	MaxOutputTokens int
+	Timeout         time.Duration
+	LookupEnv       func(string) (string, bool)
+	Input           ReviseTriagePromptInput
+}
+
+// ReviseTriageCompleter is the narrow host-side seam injected into WorkerRunner.
+type ReviseTriageCompleter interface {
+	Complete(ctx context.Context, req ReviseTriageRequest) (ReviseTriageAssessment, error)
+}
+
+var untrustedClosingTagPattern = regexp.MustCompile(`(?i)</untrusted_`)
+
+// BuildReviseTriagePrompt renders the five bounded untrusted sections with fences.
+func BuildReviseTriagePrompt(input ReviseTriagePromptInput) string {
+	var b strings.Builder
+	b.WriteString("You are a conservative QC revise-triage reviewer. Decide per blocker issue whether it must remain a blocker or can be downgraded to a nit.\n")
+	b.WriteString("Return a single valid JSON object matching the schema below. Do not wrap it in markdown.\n\n")
+	writeUntrustedFence(&b, "untrusted_task_goal", input.TaskGoal, reviseTriageTaskGoalMaxBytes)
+	if strings.TrimSpace(input.QCPrompt) != "" {
+		writeUntrustedFence(&b, "untrusted_qc_prompt", input.QCPrompt, reviseTriageQCPromptMaxBytes)
+	}
+	writeUntrustedFence(&b, "untrusted_qc_criteria", formatReviseTriageCriteria(input.QCCriteria), reviseTriageQCCriteriaMaxBytes)
+	writeUntrustedFence(&b, "untrusted_gatekeeper_summary", input.GatekeeperSummary, reviseTriageGatekeeperSummaryMaxBytes)
+	writeUntrustedFence(&b, "untrusted_qc_issues", formatReviseTriageIssues(input.Issues), reviseTriageQCIssuesMaxBytes)
+	b.WriteString("\nJSON schema:\n")
+	b.WriteString(`{"decisions":[{"issue_id":"<issue id>","decision":"keep_blocker|downgrade_to_nit","rationale":"<reason>"}]}` + "\n")
+	b.WriteString("Rules:\n")
+	b.WriteString("- Only use issue_id values present in <untrusted_qc_issues>.\n")
+	b.WriteString("- Use keep_blocker when uncertain or when the issue evidence is insufficient.\n")
+	b.WriteString("- downgrade_to_nit requires a non-empty rationale explaining why the issue is a nit.\n")
+	return b.String()
+}
+
+func writeUntrustedFence(b *strings.Builder, tag, content string, maxBytes int) {
+	escaped := escapeUntrustedContent(content, maxBytes)
+	b.WriteString("<" + tag + ">\n")
+	b.WriteString(escaped)
+	if !strings.HasSuffix(escaped, "\n") {
+		b.WriteByte('\n')
+	}
+	b.WriteString("</" + tag + ">\n")
+}
+
+func escapeUntrustedContent(content string, maxBytes int) string {
+	if maxBytes <= 0 || content == "" {
+		return ""
+	}
+	const replacement = "&lt;/untrusted_"
+	var out strings.Builder
+	remaining := content
+	for remaining != "" && out.Len() < maxBytes {
+		loc := untrustedClosingTagPattern.FindStringIndex(remaining)
+		if loc == nil {
+			out.WriteString(truncateUTF8Bytes(remaining, maxBytes-out.Len()))
+			break
+		}
+		if loc[0] > 0 {
+			prefix := truncateUTF8Bytes(remaining[:loc[0]], maxBytes-out.Len())
+			out.WriteString(prefix)
+			if len(prefix) < loc[0] {
+				break
+			}
+		}
+		if out.Len()+len(replacement) > maxBytes {
+			break
+		}
+		out.WriteString(replacement)
+		remaining = remaining[loc[1]:]
+	}
+	return out.String()
+}
+
+func truncateUTF8Bytes(value string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(value) <= maxBytes {
+		return value
+	}
+	cut := maxBytes
+	for cut > 0 && (value[cut]&0xC0) == 0x80 {
+		cut--
+	}
+	return value[:cut]
+}
+
+func formatReviseTriageCriteria(criteria map[string]string) string {
+	if len(criteria) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(criteria))
+	for key := range criteria {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, key := range keys {
+		b.WriteString(key)
+		b.WriteString(": ")
+		b.WriteString(criteria[key])
+		b.WriteByte('\n')
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+type reviseTriagePromptIssue struct {
+	ID               string `json:"id"`
+	Criterion        string `json:"criterion,omitempty"`
+	Code             string `json:"code,omitempty"`
+	Message          string `json:"message,omitempty"`
+	Path             string `json:"path,omitempty"`
+	Evidence         string `json:"evidence,omitempty"`
+	RealisticTrigger string `json:"realistic_trigger,omitempty"`
+}
+
+func formatReviseTriageIssues(issues []session.QCIssue) string {
+	if len(issues) == 0 {
+		return ""
+	}
+	projected := make([]reviseTriagePromptIssue, 0, len(issues))
+	for _, issue := range issues {
+		projected = append(projected, reviseTriagePromptIssue{
+			ID:               issue.ID,
+			Criterion:        issue.Criterion,
+			Code:             issue.Code,
+			Message:          issue.Message,
+			Path:             issue.Path,
+			Evidence:         issue.Evidence,
+			RealisticTrigger: issue.RealisticTrigger,
+		})
+	}
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(projected); err != nil {
+		return ""
+	}
+	return strings.TrimSuffix(buf.String(), "\n")
+}
+
+type reviseTriageResponseItem struct {
+	IssueID   string `json:"issue_id"`
+	Decision  string `json:"decision"`
+	Rationale string `json:"rationale"`
+}
+
+// ParseReviseTriageResponse strictly parses the LLM JSON response and defaults
+// omitted known issues to keep_blocker.
+func ParseReviseTriageResponse(raw string, knownIssueIDs []string) ([]ReviseTriageDecision, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, errors.New("revise triage: empty response")
+	}
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	items, hasDecisions, err := decodeReviseTriageRoot(decoder)
+	if err != nil {
+		return nil, err
+	}
+	if err := ensureNoTrailingReviseTriageJSON(decoder); err != nil {
+		return nil, err
+	}
+	if !hasDecisions {
+		return nil, errors.New("revise triage: missing decisions array")
+	}
+	order, known := orderedKnownIssueIDs(knownIssueIDs)
+	resolved, err := resolveReviseTriageDecisions(items, known)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ReviseTriageDecision, 0, len(order))
+	for _, id := range order {
+		if decision, ok := resolved[id]; ok {
+			out = append(out, decision)
+			continue
+		}
+		out = append(out, ReviseTriageDecision{IssueID: id, Decision: ReviseTriageDecisionKeepBlocker})
+	}
+	return out, nil
+}
+
+func decodeReviseTriageRoot(decoder *json.Decoder) ([]reviseTriageResponseItem, bool, error) {
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, false, errors.New("revise triage: malformed JSON response")
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != '{' {
+		return nil, false, errors.New("revise triage: response must be a JSON object")
+	}
+	var items []reviseTriageResponseItem
+	hasDecisions := false
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return nil, false, errors.New("revise triage: malformed JSON response")
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return nil, false, errors.New("revise triage: malformed JSON response")
+		}
+		if key != "decisions" {
+			return nil, false, errors.New("revise triage: unexpected top-level JSON member")
+		}
+		if hasDecisions {
+			return nil, false, errors.New("revise triage: duplicate decisions member")
+		}
+		hasDecisions = true
+		decoded, err := decodeReviseTriageDecisions(decoder)
+		if err != nil {
+			return nil, false, err
+		}
+		items = decoded
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, false, errors.New("revise triage: malformed JSON response")
+	}
+	return items, hasDecisions, nil
+}
+
+func decodeReviseTriageDecisions(decoder *json.Decoder) ([]reviseTriageResponseItem, error) {
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, errors.New("revise triage: malformed JSON response")
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != '[' {
+		return nil, errors.New("revise triage: decisions must be a JSON array")
+	}
+	items := make([]reviseTriageResponseItem, 0)
+	for decoder.More() {
+		item, err := decodeReviseTriageItem(decoder)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, errors.New("revise triage: malformed JSON response")
+	}
+	return items, nil
+}
+
+func decodeReviseTriageItem(decoder *json.Decoder) (reviseTriageResponseItem, error) {
+	token, err := decoder.Token()
+	if err != nil {
+		return reviseTriageResponseItem{}, errors.New("revise triage: malformed JSON response")
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != '{' {
+		return reviseTriageResponseItem{}, errors.New("revise triage: decision item must be a JSON object")
+	}
+	var issueID, decision, rationale string
+	var seenIssueID, seenDecision, seenRationale bool
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return reviseTriageResponseItem{}, errors.New("revise triage: malformed JSON response")
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return reviseTriageResponseItem{}, errors.New("revise triage: malformed JSON response")
+		}
+		target, alreadySeen, err := reviseTriageItemMember(key, &issueID, &decision, &rationale, &seenIssueID, &seenDecision, &seenRationale)
+		if err != nil {
+			return reviseTriageResponseItem{}, err
+		}
+		if *alreadySeen {
+			return reviseTriageResponseItem{}, errors.New("revise triage: duplicate decision JSON member")
+		}
+		*alreadySeen = true
+		valueToken, err := decoder.Token()
+		if err != nil {
+			return reviseTriageResponseItem{}, errors.New("revise triage: malformed JSON response")
+		}
+		value, ok := valueToken.(string)
+		if !ok {
+			return reviseTriageResponseItem{}, errors.New("revise triage: decision member values must be strings")
+		}
+		*target = value
+	}
+	if _, err := decoder.Token(); err != nil {
+		return reviseTriageResponseItem{}, errors.New("revise triage: malformed JSON response")
+	}
+	return reviseTriageResponseItem{IssueID: issueID, Decision: decision, Rationale: rationale}, nil
+}
+
+func reviseTriageItemMember(key string, issueID, decision, rationale *string, seenIssueID, seenDecision, seenRationale *bool) (*string, *bool, error) {
+	switch key {
+	case "issue_id":
+		return issueID, seenIssueID, nil
+	case "decision":
+		return decision, seenDecision, nil
+	case "rationale":
+		return rationale, seenRationale, nil
+	default:
+		return nil, nil, errors.New("revise triage: unexpected decision JSON member")
+	}
+}
+
+func ensureNoTrailingReviseTriageJSON(decoder *json.Decoder) error {
+	var extra any
+	err := decoder.Decode(&extra)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err == nil {
+		return errors.New("revise triage: unexpected trailing JSON value")
+	}
+	return errors.New("revise triage: invalid trailing data")
+}
+
+func orderedKnownIssueIDs(knownIssueIDs []string) ([]string, map[string]struct{}) {
+	known := make(map[string]struct{}, len(knownIssueIDs))
+	order := make([]string, 0, len(knownIssueIDs))
+	for _, rawID := range knownIssueIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if _, dup := known[id]; dup {
+			continue
+		}
+		known[id] = struct{}{}
+		order = append(order, id)
+	}
+	return order, known
+}
+
+func resolveReviseTriageDecisions(items []reviseTriageResponseItem, known map[string]struct{}) (map[string]ReviseTriageDecision, error) {
+	resolved := make(map[string]ReviseTriageDecision, len(items))
+	for _, item := range items {
+		id := strings.TrimSpace(item.IssueID)
+		if id == "" {
+			return nil, errors.New("revise triage: issue_id is required")
+		}
+		if _, ok := known[id]; !ok {
+			return nil, errors.New("revise triage: unknown issue_id")
+		}
+		if _, dup := resolved[id]; dup {
+			return nil, errors.New("revise triage: duplicate issue_id")
+		}
+		decision, err := validateReviseTriageDecision(id, item.Decision, item.Rationale)
+		if err != nil {
+			return nil, err
+		}
+		resolved[id] = decision
+	}
+	return resolved, nil
+}
+
+func validateReviseTriageDecision(id, rawDecision, rawRationale string) (ReviseTriageDecision, error) {
+	rationale := strings.TrimSpace(rawRationale)
+	switch rawDecision {
+	case ReviseTriageDecisionKeepBlocker:
+		return ReviseTriageDecision{IssueID: id, Decision: rawDecision, Rationale: rationale}, nil
+	case ReviseTriageDecisionDowngradeToNit:
+		if rationale == "" {
+			return ReviseTriageDecision{}, errors.New("revise triage: rationale is required for downgrade_to_nit")
+		}
+		return ReviseTriageDecision{IssueID: id, Decision: rawDecision, Rationale: rationale}, nil
+	default:
+		return ReviseTriageDecision{}, errors.New("revise triage: unsupported decision")
+	}
+}
+
+type defaultReviseTriageCompleter struct {
+	proxy *ReviseTriageProxyConfig
+}
+
+func newDefaultReviseTriageCompleter(proxy *ReviseTriageProxyConfig) ReviseTriageCompleter {
+	var copied *ReviseTriageProxyConfig
+	if proxy != nil && strings.TrimSpace(proxy.SocketPath) != "" && strings.TrimSpace(proxy.VirtualToken) != "" {
+		copied = &ReviseTriageProxyConfig{
+			SocketPath:   strings.TrimSpace(proxy.SocketPath),
+			VirtualToken: strings.TrimSpace(proxy.VirtualToken),
+		}
+	}
+	return &defaultReviseTriageCompleter{proxy: copied}
+}
+
+func (c *defaultReviseTriageCompleter) Complete(ctx context.Context, req ReviseTriageRequest) (ReviseTriageAssessment, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lookupEnv := req.LookupEnv
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+	prompt := BuildReviseTriagePrompt(req.Input)
+	headers, err := internalharness.StringMapFromCty(req.Provider.Headers, "provider headers")
+	if err != nil {
+		return ReviseTriageAssessment{}, scrubReviseTriageError(SecretRedactorFromContext(ctx), err)
+	}
+	apiKey, bearerToken, err := resolveReviseTriageCredentials(req.Provider, lookupEnv)
+	if err != nil {
+		return ReviseTriageAssessment{}, scrubReviseTriageError(SecretRedactorFromContext(ctx), err)
+	}
+	socketPath, virtualToken := c.proxyCoordinates()
+	red := reviseTriageRedactor(ctx, headers, apiKey, bearerToken, virtualToken)
+	client := llmclient.New(llmclient.Options{
+		LookupEnv:         lookupEnv,
+		ProxySocketPath:   socketPath,
+		ProxyVirtualToken: virtualToken,
+		Redactor:          red,
+	})
+	callCtx := ctx
+	if req.Timeout > 0 {
+		var cancel context.CancelFunc
+		callCtx, cancel = context.WithTimeout(ctx, req.Timeout)
+		defer cancel()
+	}
+	text, err := client.Complete(callCtx, llmclient.Request{
+		Type:            string(req.Provider.Type),
+		Endpoint:        req.Provider.Endpoint,
+		WireAPI:         reviseTriageWireAPI(req.Provider),
+		Headers:         headers,
+		APIKey:          apiKey,
+		BearerToken:     bearerToken,
+		Model:           req.Model,
+		ReasoningEffort: req.ReasoningEffort,
+		MaxOutputTokens: req.MaxOutputTokens,
+		Prompt:          prompt,
+	})
+	if err != nil {
+		return ReviseTriageAssessment{}, scrubReviseTriageError(red, err)
+	}
+	ids := make([]string, 0, len(req.Input.Issues))
+	for _, issue := range req.Input.Issues {
+		ids = append(ids, issue.ID)
+	}
+	decisions, err := ParseReviseTriageResponse(text, ids)
+	if err != nil {
+		return ReviseTriageAssessment{}, scrubReviseTriageError(red, err)
+	}
+	return ReviseTriageAssessment{Decisions: decisions}, nil
+}
+
+func reviseTriageRedactor(ctx context.Context, headers map[string]string, apiKey, bearerToken, virtualToken string) *redact.Redactor {
+	secrets := make([]string, 0, len(headers)*2+3)
+	add := func(value string) {
+		value = strings.TrimSpace(value)
+		if value != "" {
+			secrets = append(secrets, value)
+		}
+	}
+	add(apiKey)
+	add(bearerToken)
+	add(virtualToken)
+	for _, value := range headers {
+		add(value)
+		if parts := strings.Fields(value); len(parts) > 1 {
+			add(parts[len(parts)-1])
+		}
+	}
+	if base := SecretRedactorFromContext(ctx); base != nil {
+		return base.Merge(secrets)
+	}
+	return redact.NewStrict(secrets)
+}
+
+func scrubReviseTriageError(red *redact.Redactor, err error) error {
+	if err == nil || red == nil {
+		return err
+	}
+	return errors.New(red.Scrub(err.Error()))
+}
+
+func (c *defaultReviseTriageCompleter) proxyCoordinates() (string, string) {
+	if c == nil || c.proxy == nil {
+		return "", ""
+	}
+	return c.proxy.SocketPath, c.proxy.VirtualToken
+}
+
+func reviseTriageWireAPI(cfg provider.Config) string {
+	if cfg.WireAPI == nil {
+		return ""
+	}
+	return string(*cfg.WireAPI)
+}
+
+func resolveReviseTriageCredentials(cfg provider.Config, lookup func(string) (string, bool)) (string, string, error) {
+	apiKey, err := resolveReviseTriageCredential(cfg.APIKey, cfg.APIKeyRef, "api_key", lookup)
+	if err != nil {
+		return "", "", err
+	}
+	bearerToken, err := resolveReviseTriageCredential(cfg.BearerToken, cfg.BearerTokenRef, "bearer_token", lookup)
+	if err != nil {
+		return "", "", err
+	}
+	return apiKey, bearerToken, nil
+}
+
+func resolveReviseTriageCredential(inline, ref *string, label string, lookup func(string) (string, bool)) (string, error) {
+	if inline != nil {
+		return *inline, nil
+	}
+	if ref == nil {
+		return "", nil
+	}
+	name := strings.TrimSpace(*ref)
+	if name == "" {
+		return "", fmt.Errorf("revise triage: %s_ref is empty", label)
+	}
+	value, ok := lookup(name)
+	if !ok || strings.TrimSpace(value) == "" {
+		return "", fmt.Errorf("revise triage: %s_ref %q is not set or empty", label, name)
+	}
+	return value, nil
+}

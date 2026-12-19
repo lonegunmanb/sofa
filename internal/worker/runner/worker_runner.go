@@ -50,6 +50,9 @@ func NewWorkerRunner(deps WorkerRunnerDeps) (*WorkerRunner, error) {
 	if deps.BlobStore == nil {
 		return nil, errors.New("worker runner: blob_store is required")
 	}
+	if deps.ReviseTriage == nil {
+		deps.ReviseTriage = newDefaultReviseTriageCompleter(deps.LLMProxy)
+	}
 	return &WorkerRunner{deps: deps}, nil
 }
 

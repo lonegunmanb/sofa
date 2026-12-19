@@ -168,11 +168,11 @@ func matrixExecuteScenario06ThroughTaskWorker(
 		},
 	})
 	worker, err := nibworker.NewTaskWorker(nibworker.Options{
-		ProcessID:      matrixScenario6ProcessID,
-		AppID:          "sofa-worker-" + matrixScenario6ProcessID,
-		Executors:      registryExec,
-		Capacity:       nibworker.Capacity{MaxConcurrency: 1, Arch: runtime.GOOS + "/" + runtime.GOARCH},
-		Registry:       &matrixLogRegistry{},
+		ProcessID:       matrixScenario6ProcessID,
+		AppID:           "sofa-worker-" + matrixScenario6ProcessID,
+		Executors:       registryExec,
+		Capacity:        nibworker.Capacity{MaxConcurrency: 1, Arch: runtime.GOOS + "/" + runtime.GOARCH},
+		Registry:        &matrixLogRegistry{},
 		Tasks:           tasks,
 		BlobStore:       store,
 		SofaTaskAdapter: true,
