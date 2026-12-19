@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/task"
+	"github.com/lonegunmanb/sofa/nib/blob"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/nib/session"
@@ -25,16 +27,22 @@ type nibTaskResumer interface {
 }
 
 type nibWorkerDecisionMetadata struct {
-	Kind        run.DecisionCardKind            `json:"kind,omitempty"`
-	Epoch       uint64                          `json:"epoch,omitempty"`
-	Options     []string                        `json:"options,omitempty"`
-	Recommended string                          `json:"recommended,omitempty"`
-	Context     string                          `json:"context,omitempty"`
-	Category    session.DecisionCategory        `json:"category,omitempty"`
-	Tags        []string                        `json:"tags,omitempty"`
-	PauseReason string                          `json:"pause_reason,omitempty"`
-	Questions   []session.DecisionQuestion      `json:"questions,omitempty"`
-	Arbitration *run.ArbitrationDecisionContext `json:"arbitration,omitempty"`
+	Kind              run.DecisionCardKind            `json:"kind,omitempty"`
+	Epoch             uint64                          `json:"epoch,omitempty"`
+	Options           []string                        `json:"options,omitempty"`
+	Recommended       string                          `json:"recommended,omitempty"`
+	RecommendedReason string                          `json:"recommended_reason,omitempty"`
+	OptionHints       map[string]string               `json:"option_hints,omitempty"`
+	Context           string                          `json:"context,omitempty"`
+	Category          session.DecisionCategory        `json:"category,omitempty"`
+	Tags              []string                        `json:"tags,omitempty"`
+	PauseReason       string                          `json:"pause_reason,omitempty"`
+	Questions         []session.DecisionQuestion      `json:"questions,omitempty"`
+	Arbitration       *run.ArbitrationDecisionContext `json:"arbitration,omitempty"`
+	WidgetHTML        string                          `json:"widget_html,omitempty"`
+	WidgetBlobKey     string                          `json:"widget_blob_key,omitempty"`
+	WidgetSHA256      string                          `json:"widget_sha256,omitempty"`
+	HasWidget         bool                            `json:"has_widget,omitempty"`
 }
 
 type nibWorkerOutcomePayload struct {
@@ -78,15 +86,125 @@ func (s *Server) handleNibWorkerOutcomeDecision(ctx context.Context, event task.
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	s.offloadNibDecisionWidget(ctx, &req)
 	_, apiErr := proxy.createDecision(ctx, req)
 	if apiErr != nil && apiErr.Status != http.StatusConflict {
 		return
 	}
+	created := apiErr == nil
 	if taskID := strings.TrimSpace(req.TaskID); taskID != "" {
 		proxy.invalidateTask(taskID)
 	}
 	s.invalidateRunCache(event.RunID)
 	s.publishNibTaskStatus(event, run.StatusWaitingHuman)
+	if created {
+		s.publishNibDecisionRequested(ctx, event, req)
+	}
+}
+
+func (s *Server) offloadNibDecisionWidget(ctx context.Context, req *nibclient.CreateDecisionRequest) {
+	if s == nil || req == nil || s.cfg.BlobStore == nil || len(req.Metadata) == 0 {
+		return
+	}
+	var meta nibWorkerDecisionMetadata
+	if err := json.Unmarshal(req.Metadata, &meta); err != nil || meta.WidgetHTML == "" {
+		return
+	}
+	runID := strings.TrimSpace(req.OwnerRef.ID)
+	cardID := strings.TrimSpace(req.ID)
+	if runID == "" || cardID == "" {
+		return
+	}
+	key := fmt.Sprintf("runs/%s/decisions/%s/widget.html", runID, cardID)
+	if err := blob.ValidateKey(key); err != nil {
+		return
+	}
+	sum := sha256.Sum256([]byte(meta.WidgetHTML))
+	digest := hex.EncodeToString(sum[:])
+	if _, err := s.cfg.BlobStore.Put(ctx, key, strings.NewReader(meta.WidgetHTML), digest); err != nil {
+		return
+	}
+	meta.WidgetBlobKey = key
+	meta.WidgetSHA256 = digest
+	meta.HasWidget = true
+	meta.WidgetHTML = ""
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return
+	}
+	req.Metadata = raw
+}
+
+func (s *Server) publishNibDecisionRequested(ctx context.Context, event task.TaskEvent, req nibclient.CreateDecisionRequest) {
+	if s == nil {
+		return
+	}
+	cardID := strings.TrimSpace(req.ID)
+	if cardID == "" {
+		return
+	}
+	runID := strings.TrimSpace(event.RunID)
+	if runID == "" {
+		runID = strings.TrimSpace(req.OwnerRef.ID)
+	}
+	nodeAddr := strings.TrimSpace(event.NodeAddr)
+	if nodeAddr == "" {
+		nodeAddr = strings.TrimSpace(req.OwnerRef.SubID)
+	}
+	summary := summarizeNibDecisionMetadata(req.Metadata)
+	payload, err := json.Marshal(struct {
+		Kind         string   `json:"kind"`
+		CardID       string   `json:"card_id"`
+		RunID        string   `json:"run_id"`
+		NodeAddr     string   `json:"node_addr"`
+		Namespace    string   `json:"namespace,omitempty"`
+		Epoch        uint64   `json:"epoch,omitempty"`
+		TaskID       string   `json:"task_id,omitempty"`
+		DecisionKind string   `json:"decision_kind,omitempty"`
+		Category     string   `json:"category,omitempty"`
+		Tags         []string `json:"tags,omitempty"`
+		HasWidget    bool     `json:"has_widget"`
+		DeepLink     string   `json:"deeplink"`
+	}{
+		Kind:         "decision_requested",
+		CardID:       cardID,
+		RunID:        runID,
+		NodeAddr:     nodeAddr,
+		Namespace:    strings.TrimSpace(req.OwnerRef.Namespace),
+		Epoch:        event.Epoch,
+		TaskID:       strings.TrimSpace(req.TaskID),
+		DecisionKind: string(summary.Kind),
+		Category:     string(summary.Category),
+		Tags:         slices.Clone(summary.Tags),
+		HasWidget:    summary.HasWidget,
+		DeepLink:     fmt.Sprintf("/decisions/%s?run=%s&node=%s", cardID, runID, nodeAddr),
+	})
+	if err != nil {
+		return
+	}
+	if s.hub != nil {
+		s.hub.Publish(WSEvent{
+			Topic:     run.DefaultRunEventsTopic,
+			Type:      "decision_requested",
+			RunID:     runID,
+			NodeAddr:  nodeAddr,
+			Epoch:     event.Epoch,
+			Timestamp: taskEventTimestamp(event),
+			Payload:   payload,
+		})
+	}
+	s.observeForEvents(ctx, run.DefaultRunEventsTopic, payload)
+}
+
+func summarizeNibDecisionMetadata(raw json.RawMessage) nibWorkerDecisionMetadata {
+	var meta nibWorkerDecisionMetadata
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return meta
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return nibWorkerDecisionMetadata{}
+	}
+	return meta
 }
 
 func buildWorkerDecisionCreateRequest(event task.TaskEvent, payload nibWorkerOutcomePayload) (nibclient.CreateDecisionRequest, bool) {
@@ -122,10 +240,16 @@ func buildWorkerDecisionCreateRequest(event task.TaskEvent, payload nibWorkerOut
 		question = strings.TrimSpace(req.Question)
 		meta.Options = slices.Clone(req.Options)
 		meta.Recommended = strings.TrimSpace(req.Recommended)
+		meta.RecommendedReason = strings.TrimSpace(req.RecommendedReason)
+		meta.OptionHints = maps.Clone(req.OptionHints)
 		meta.Context = strings.TrimSpace(req.Context)
 		meta.Category = req.Category
 		meta.Tags = slices.Clone(req.Tags)
 		meta.Questions = slices.Clone(req.Questions)
+		if req.WidgetHTML != "" {
+			meta.WidgetHTML = req.WidgetHTML
+			meta.HasWidget = true
+		}
 		meta.PauseReason = strings.TrimSpace(payload.PauseReason)
 	default:
 		meta.Kind = run.DecisionKindPauseForHuman
@@ -273,6 +397,12 @@ func applyNibDecisionMetadata(card *run.DecisionCard, raw json.RawMessage) {
 	if meta.Recommended != "" {
 		card.Recommended = meta.Recommended
 	}
+	if meta.RecommendedReason != "" {
+		card.RecommendedReason = meta.RecommendedReason
+	}
+	if len(meta.OptionHints) > 0 {
+		card.OptionHints = maps.Clone(meta.OptionHints)
+	}
 	if meta.Context != "" {
 		card.Context = meta.Context
 	}
@@ -290,6 +420,18 @@ func applyNibDecisionMetadata(card *run.DecisionCard, raw json.RawMessage) {
 	}
 	if meta.Arbitration != nil {
 		card.Arbitration = meta.Arbitration
+	}
+	if meta.WidgetBlobKey != "" {
+		card.WidgetBlobKey = meta.WidgetBlobKey
+	}
+	if meta.WidgetSHA256 != "" {
+		card.WidgetSHA256 = meta.WidgetSHA256
+	}
+	if meta.WidgetHTML != "" {
+		card.WidgetHTML = meta.WidgetHTML
+	}
+	if meta.HasWidget || card.WidgetBlobKey != "" || card.WidgetHTML != "" {
+		card.HasWidget = true
 	}
 }
 
