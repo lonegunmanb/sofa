@@ -8,10 +8,10 @@ import (
 
 	daprclient "github.com/dapr/go-sdk/client"
 
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	nibworker "github.com/lonegunmanb/sofa/nib/worker"
-	"github.com/lonegunmanb/sofa/internal/worker/runner"
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 )
 
 // daprLeaseLister reads live slot leases through the ProcessRegistryActor boundary using the

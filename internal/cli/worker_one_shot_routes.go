@@ -34,16 +34,21 @@ const (
 // previously served by the legacy WorkerDaemon. They are mounted on the TaskWorker router
 // so after-step actions and polling traps keep working without changing nib protocol types.
 type workerOneShotRoutes struct {
-	worker        *nibworker.TaskWorker
-	allowHost     bool
-	blobStore     blob.Store
-	taskBlobStore func(ctx context.Context, runID, nodeAddr string, epoch uint64) (blob.Store, error)
-	sandboxEngine sandboxruntime.Engine
-	tempDir       string
-	pluginDir     string
-	lookupEnv     func(string) (string, bool)
-	actionExec    runner.ActionExecutor
-	trapPoller    runner.TrapPoller
+	worker           *nibworker.TaskWorker
+	allowHost        bool
+	blobStore        blob.Store
+	taskBlobStore    func(ctx context.Context, runID, nodeAddr string, epoch uint64) (blob.Store, error)
+	sandboxEngine    sandboxruntime.Engine
+	tempDir          string
+	pluginDir        string
+	lookupEnv        func(string) (string, bool)
+	actionExec       runner.ActionExecutor
+	trapPoller       runner.TrapPoller
+	leaseLister      runner.LeaseLister
+	warnf            func(format string, args ...any)
+	hostEngine       *sandboxruntime.HostEngine
+	container        actionruntime.ContainerRunner
+	containerFactory func([]sandboxspec.AllocatedDevice) actionruntime.ContainerRunner
 }
 
 func newWorkerOneShotRoutes(opts workerRuntimeOptions, worker *nibworker.TaskWorker) *workerOneShotRoutes {
@@ -59,6 +64,8 @@ func newWorkerOneShotRoutes(opts workerRuntimeOptions, worker *nibworker.TaskWor
 		lookupEnv:     lookup,
 		actionExec:    runner.NewSofaActionExecutor(),
 		trapPoller:    runner.NewSofaTrapPoller(),
+		leaseLister:   leaseListerFromRegistry(opts.Registry),
+		warnf:         opts.Warnf,
 	}
 }
 
@@ -140,8 +147,8 @@ func (r *workerOneShotRoutes) validateExecuteAction(req runner.ExecuteActionRequ
 	}
 	if !r.allowHost && req.Action.Type == actionTypeTool && strings.TrimSpace(req.Sandbox.Runtime) == sandboxspec.HostRuntime {
 		return fmt.Errorf(
-			"daemon: action %s.%s: sandbox %q uses runtime %q, which requires \"sofa worker --allow-host-sandbox\" (or single-node \"sofa server --dev\" mode)",
-			req.Action.Type, req.Action.Name, req.SandboxAddress, sandboxspec.HostRuntime,
+			"daemon: action %s: sandbox %q uses runtime %q, which requires \"sofa worker --allow-host-sandbox\" (or single-node \"sofa server --dev\" mode)",
+			req.Action.String(), req.SandboxAddress, sandboxspec.HostRuntime,
 		)
 	}
 	if !req.Config.IsEmpty() {
@@ -166,6 +173,7 @@ func (r *workerOneShotRoutes) actionExecutionEnv(
 	if err != nil {
 		return runner.ExecutionEnv{}, err
 	}
+	devices := r.resolveOneShotDevices(ctx, req.RunID, req.HostNodeAddr, req.Epoch, req.AllocatedDevices)
 	gitAdapter := gitpkg.NewCLIAdapter(gitpkg.CLIAdapterOptions{LookupEnv: r.lookupEnv})
 	return runner.ExecutionEnv{
 		RunID:         req.RunID,
@@ -176,10 +184,10 @@ func (r *workerOneShotRoutes) actionExecutionEnv(
 		GitAdapter:    gitAdapter,
 		SandboxEngine: r.sandboxEngine,
 		HostEngineFor: func([]sandboxspec.AllocatedDevice) *sandboxruntime.HostEngine {
-			return sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter})
+			return r.hostEngineFor(devices, gitAdapter)
 		},
 		ContainerFor: func([]sandboxspec.AllocatedDevice) actionruntime.ContainerRunner {
-			return nil
+			return r.containerRunnerFor(devices)
 		},
 		LookupEnv: r.lookupEnv,
 		AllowHost: r.allowHost,
@@ -187,6 +195,30 @@ func (r *workerOneShotRoutes) actionExecutionEnv(
 		HostOS:    runtime.GOOS,
 		PluginDir: strings.TrimSpace(r.pluginDir),
 	}, nil
+}
+
+func (r *workerOneShotRoutes) hostEngineFor(
+	devices []sandboxspec.AllocatedDevice,
+	gitAdapter gitpkg.Adapter,
+) *sandboxruntime.HostEngine {
+	if r != nil && r.hostEngine != nil {
+		return r.hostEngine.WithAllocatedDevices(devices)
+	}
+	return sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}).
+		WithAllocatedDevices(devices)
+}
+
+func (r *workerOneShotRoutes) containerRunnerFor(devices []sandboxspec.AllocatedDevice) actionruntime.ContainerRunner {
+	if r == nil {
+		return NewOneShotContainerRunner(devices)
+	}
+	if r.containerFactory != nil {
+		return r.containerFactory(devices)
+	}
+	if r.container != nil {
+		return r.container
+	}
+	return NewOneShotContainerRunner(devices)
 }
 
 func (r *workerOneShotRoutes) resolveTaskStore(
@@ -225,23 +257,20 @@ func (r *workerOneShotRoutes) pollTrap(ctx context.Context, req runner.PollTrapR
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	redactor := r.redactorForPollTrap(req)
+	redactor := newPollTrapRedactor(r.secretValues(pollTrapSecretRefs(req)))
 	if err := r.validatePollTrap(req); err != nil {
-		return runner.PollTrapResponse{}, scrubOneShotError(redactor, err)
+		return runner.PollTrapResponse{}, redactor.redactError(err)
 	}
 	env := r.pollTrapExecutionEnv(ctx, req)
 	result, err := r.trapPoller.PollTrap(ctx, req, env)
 	if err != nil {
-		return runner.PollTrapResponse{}, scrubOneShotError(redactor, err)
+		return runner.PollTrapResponse{}, redactor.redactError(err)
 	}
-	output, err := runner.EncodeActionWireValue(result.Output)
+	output, err := runner.EncodeActionWireValue(redactor.redactValue(result.Output))
 	if err != nil {
-		return runner.PollTrapResponse{}, scrubOneShotError(redactor, fmt.Errorf("daemon: poll_trap encode output: %w", err))
+		return runner.PollTrapResponse{}, redactor.redactError(fmt.Errorf("daemon: poll_trap encode output: %w", err))
 	}
-	details := make(map[string]string, len(result.Details))
-	for key, value := range result.Details {
-		details[key] = redactor.Scrub(value)
-	}
+	details := redactPollTrapDetails(redactor, result.Details)
 	return runner.PollTrapResponse{
 		ProcessID:        r.processID(),
 		RunID:            req.RunID,
@@ -251,14 +280,14 @@ func (r *workerOneShotRoutes) pollTrap(ctx context.Context, req runner.PollTrapR
 		Accepted:         true,
 		State:            result.State,
 		Output:           output,
-		Summary:          redactor.Scrub(result.Summary),
-		ReworkName:       redactor.Scrub(result.ReworkName),
-		ReworkOn:         redactor.Scrub(result.ReworkOn),
-		LastObserved:     redactor.Scrub(result.LastObserved),
+		Summary:          redactor.redactText(result.Summary),
+		ReworkName:       redactor.redactText(result.ReworkName),
+		ReworkOn:         redactor.redactText(result.ReworkOn),
+		LastObserved:     redactor.redactText(result.LastObserved),
 		Details:          details,
-		UpdatedURL:       redactor.Scrub(result.UpdatedURL),
-		UpdatedBranch:    redactor.Scrub(result.UpdatedBranch),
-		UpdatedSHA:       redactor.Scrub(result.UpdatedSHA),
+		UpdatedURL:       redactor.redactText(result.UpdatedURL),
+		UpdatedBranch:    redactor.redactText(result.UpdatedBranch),
+		UpdatedSHA:       redactor.redactText(result.UpdatedSHA),
 		ExpectedHeadSHA:  req.ExpectedHeadSHA,
 		ArmedAtUnixNano:  req.ArmedAtUnixNano,
 		PolledAtUnixNano: result.PolledAtUnixNano,
@@ -297,6 +326,7 @@ func (r *workerOneShotRoutes) validatePollTrap(req runner.PollTrapRequest) error
 }
 
 func (r *workerOneShotRoutes) pollTrapExecutionEnv(ctx context.Context, req runner.PollTrapRequest) runner.ExecutionEnv {
+	devices := r.resolveOneShotDevices(ctx, req.RunID, req.HostNodeAddr, req.Epoch, req.AllocatedDevices)
 	gitAdapter := gitpkg.NewCLIAdapter(gitpkg.CLIAdapterOptions{LookupEnv: r.lookupEnv})
 	return runner.ExecutionEnv{
 		RunID:         req.RunID,
@@ -306,10 +336,10 @@ func (r *workerOneShotRoutes) pollTrapExecutionEnv(ctx context.Context, req runn
 		GitAdapter:    gitAdapter,
 		SandboxEngine: r.sandboxEngine,
 		HostEngineFor: func([]sandboxspec.AllocatedDevice) *sandboxruntime.HostEngine {
-			return sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter})
+			return r.hostEngineFor(devices, gitAdapter)
 		},
 		ContainerFor: func([]sandboxspec.AllocatedDevice) actionruntime.ContainerRunner {
-			return nil
+			return r.containerRunnerFor(devices)
 		},
 		LookupEnv: r.lookupEnv,
 		AllowHost: r.allowHost,
@@ -344,6 +374,10 @@ func positivePRNumber(value runner.ActionWireValue) bool {
 }
 
 func (r *workerOneShotRoutes) redactorForAction(req runner.ExecuteActionRequest) *redact.Redactor {
+	return redact.New(r.secretValues(actionSecretRefs(req)))
+}
+
+func actionSecretRefs(req runner.ExecuteActionRequest) []string {
 	refs := make([]string, 0, len(req.EnvRefs)+len(req.SourceCredentials)*2+len(req.SecretKeys))
 	refs = append(refs, req.SecretKeys...)
 	for _, ref := range req.EnvRefs {
@@ -357,10 +391,10 @@ func (r *workerOneShotRoutes) redactorForAction(req runner.ExecuteActionRequest)
 			refs = append(refs, *cred.SSHKeyRef)
 		}
 	}
-	return redact.New(r.secretValues(refs))
+	return refs
 }
 
-func (r *workerOneShotRoutes) redactorForPollTrap(req runner.PollTrapRequest) *redact.Redactor {
+func pollTrapSecretRefs(req runner.PollTrapRequest) []string {
 	refs := make([]string, 0, len(req.EnvRefs)+len(req.SourceCredentials)*2)
 	for _, ref := range req.EnvRefs {
 		refs = append(refs, ref)
@@ -373,7 +407,7 @@ func (r *workerOneShotRoutes) redactorForPollTrap(req runner.PollTrapRequest) *r
 			refs = append(refs, *cred.SSHKeyRef)
 		}
 	}
-	return redact.New(r.secretValues(refs))
+	return refs
 }
 
 func (r *workerOneShotRoutes) secretValues(refs []string) []string {
@@ -393,7 +427,7 @@ func (r *workerOneShotRoutes) secretValues(refs []string) []string {
 		}
 	}
 	slices.SortStableFunc(values, func(a, b string) int { return len(b) - len(a) })
-	return values
+	return slices.Compact(values)
 }
 
 func scrubOneShotError(r *redact.Redactor, err error) error {

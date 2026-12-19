@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"maps"
 	"strings"
 
 	"github.com/zclconf/go-cty/cty"
@@ -96,11 +95,4 @@ func redactPollTrapDetails(redactor *pollTrapRedactor, details map[string]string
 		cloned[key] = redactor.redactText(value)
 	}
 	return cloned
-}
-
-func cloneStringMap(src map[string]string) map[string]string {
-	if len(src) == 0 {
-		return nil
-	}
-	return maps.Clone(src)
 }
