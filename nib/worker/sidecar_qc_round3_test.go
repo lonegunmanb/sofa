@@ -23,16 +23,6 @@ func (f qcRound3OpenFunc) Open(ctx context.Context, rec SidecarOpenRecord) (Side
 	return f(ctx, rec)
 }
 
-type qcRound3Session struct{}
-
-func (qcRound3Session) ID() string { return "work-1" }
-
-func (qcRound3Session) RunTurn(context.Context, string, func(SidecarStreamEvent)) (SidecarTurnSummary, error) {
-	return SidecarTurnSummary{TurnID: "sturn-1", FinalContent: "ok"}, nil
-}
-
-func (qcRound3Session) Close(context.Context) error { return nil }
-
 func newQC215cLiveSidecarWorker(
 	t *testing.T,
 	opener SidecarOpener,

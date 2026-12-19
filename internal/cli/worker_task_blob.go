@@ -95,10 +95,6 @@ func newEnvTaskBlobStoreResolverWithProvider(
 	}
 }
 
-func newTaskBlobStoreResolver(client presignBlobClient) func(context.Context, string, string, uint64) (blob.Store, error) {
-	return newTaskBlobStoreResolverWithProvider(client, nil)
-}
-
 func newTaskBlobStoreResolverWithProvider(
 	client presignBlobClient,
 	cpProvider func() daprclient.Client,
@@ -111,10 +107,6 @@ func newTaskBlobStoreResolverWithProvider(
 		}
 		return newTaskScopedPresignedStoreWithProvider(client, cpProvider, fence, runID, nodeAddr, epoch)
 	}
-}
-
-func newTaskScopedPresignedStore(client presignBlobClient, runID, nodeAddr string, epoch uint64) (blob.Store, error) {
-	return newTaskScopedPresignedStoreWithProvider(client, nil, &assignmentEpochFence{}, runID, nodeAddr, epoch)
 }
 
 func newTaskScopedPresignedStoreWithProvider(
@@ -254,6 +246,8 @@ func (m *taskScopedBlobMinter) authorizeWithControlPlane(ctx context.Context, ke
 	return approved, unavailable, nil
 }
 
+var errScopedMintMethodUnavailable = errors.New("scoped mint method unavailable")
+
 func invokeScopedMintCheck(
 	ctx context.Context,
 	provider func() daprclient.Client,
@@ -273,9 +267,40 @@ func invokeScopedMintCheck(
 	if client == nil {
 		return false, true, nil
 	}
+	approved, mintErr := callScopedMint(ctx, client, runID, nodeAddr, epoch, key, method, sha256Hex, sizeBytes)
+	if mintErr == nil {
+		return approved, false, nil
+	}
+	if !isControlPlaneMethodUnavailable(mintErr) {
+		return false, false, mintErr
+	}
+	approved, checked, stateErr := callGetStateMint(ctx, client, runID, nodeAddr, epoch, key, method)
+	if !checked {
+		return false, true, nil
+	}
+	if stateErr != nil {
+		return false, false, stateErr
+	}
+	return approved, false, nil
+}
+
+func callScopedMint(
+	ctx context.Context,
+	client daprclient.Client,
+	runID, nodeAddr string,
+	epoch uint64,
+	key, method, sha256Hex string,
+	sizeBytes int64,
+) (approved bool, err error) {
+	defer func() {
+		if recover() != nil {
+			approved = false
+			err = errScopedMintMethodUnavailable
+		}
+	}()
 	cp, cpErr := runpkg.NewRemoteNodeControlPlaneForNode(client, runID, nodeAddr, epoch)
 	if cpErr != nil {
-		return false, false, cpErr
+		return false, cpErr
 	}
 	_, mintErr := cp.MintScopedBlobURL(ctx, runpkg.MintScopedBlobURLReq{
 		Epoch:     epoch,
@@ -285,17 +310,92 @@ func invokeScopedMintCheck(
 		SizeBytes: sizeBytes,
 	})
 	if mintErr != nil {
-		if isControlPlaneMethodUnavailable(mintErr) {
-			return false, true, nil
-		}
-		return false, false, mintErr
+		return false, mintErr
 	}
-	return true, false, nil
+	return true, nil
+}
+
+func callGetStateMint(
+	ctx context.Context,
+	client daprclient.Client,
+	runID, nodeAddr string,
+	epoch uint64,
+	key, method string,
+) (approved bool, checked bool, err error) {
+	defer func() {
+		if recover() != nil {
+			approved = false
+			checked = false
+			err = nil
+		}
+	}()
+	stub, stubErr := runpkg.NewClientStubForNode(runID, nodeAddr, client)
+	if stubErr != nil {
+		return false, false, stubErr
+	}
+	if stub.GetState == nil {
+		return false, false, nil
+	}
+	state, stateErr := stub.GetState(ctx, &runpkg.GetNodeStateReq{})
+	if stateErr != nil {
+		return false, true, stateErr
+	}
+	if state == nil || state.CurrentEpoch != epoch || state.ManualPaused || state.Status != runpkg.StatusRunning {
+		return false, true, fmt.Errorf("%w: task epoch %d is not active for %s", checkpoint.ErrStaleEpoch, epoch, nodeAddr)
+	}
+	return stateDispatchAllowsKey(state, runID, nodeAddr, epoch, key, method), true, nil
+}
+
+func stateDispatchAllowsKey(
+	state *runpkg.GetNodeStateResp,
+	runID, nodeAddr string,
+	epoch uint64,
+	key, method string,
+) bool {
+	if key == runner.NodeLogBlobKey(runID, nodeAddr, epoch) {
+		return true
+	}
+	runSeg := sanitizeRunSegment(runID)
+	if strings.HasPrefix(key, "runs/"+runSeg+"/checkpoints/") {
+		suffix := strings.TrimPrefix(key, "runs/"+runSeg+"/checkpoints/")
+		slash := strings.IndexByte(suffix, '/')
+		if slash > 0 && suffix[:slash] == sanitizeNodeSegment(nodeAddr) {
+			objectEpoch, ok := checkpointObjectEpoch(suffix[slash+1:])
+			return ok && (method != http.MethodPut || objectEpoch == epoch)
+		}
+		return false
+	}
+	if strings.HasPrefix(key, "runs/"+runSeg+"/artifacts/") {
+		name := strings.TrimPrefix(key, "runs/"+runSeg+"/artifacts/")
+		return method == http.MethodPut && isArtifactObjectName(name)
+	}
+	if method != http.MethodPut && strings.HasPrefix(key, "runs/"+runSeg+"/plan/") {
+		suffix := strings.TrimPrefix(key, "runs/"+runSeg+"/plan/")
+		if suffix != "" && !strings.Contains(suffix, "/") {
+			return true
+		}
+	}
+	if method != http.MethodPut && state.Dispatch != nil {
+		if state.Dispatch.PlanBlobKey != "" && key == state.Dispatch.PlanBlobKey {
+			return true
+		}
+		for _, imp := range state.Dispatch.Imports {
+			for _, src := range imp.Sources {
+				if src.Artifact.BlobKey != "" && key == src.Artifact.BlobKey {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func isControlPlaneMethodUnavailable(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, errScopedMintMethodUnavailable) {
+		return true
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "method") && (strings.Contains(msg, "not found") || strings.Contains(msg, "unknown") || strings.Contains(msg, "not implemented"))

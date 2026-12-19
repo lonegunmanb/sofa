@@ -525,6 +525,7 @@
         "github.com/lonegunmanb/sofa/internal/actor/merge",
         "github.com/lonegunmanb/sofa/internal/actor/run",
         "github.com/lonegunmanb/sofa/internal/actor/run/sofahooks",
+        "github.com/lonegunmanb/sofa/internal/checkpoint",
         "github.com/lonegunmanb/sofa/internal/config",
         "github.com/lonegunmanb/sofa/internal/diverge",
         "github.com/lonegunmanb/sofa/internal/git",

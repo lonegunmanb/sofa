@@ -843,9 +843,9 @@ func newEmbeddedNibWorker(
 	if err != nil {
 		return nil, fmt.Errorf("build co-located nib executors: %w", err)
 	}
-	taskBlobStore := newEnvTaskBlobStoreResolver(os.LookupEnv)
+	taskBlobStore := newEnvTaskBlobStoreResolverWithProvider(os.LookupEnv, cpClientProvider)
 	if len(nibClients) > 0 && nibClients[0] != nil {
-		taskBlobStore = newTaskBlobStoreResolver(nibClients[0])
+		taskBlobStore = newTaskBlobStoreResolverWithProvider(nibClients[0], cpClientProvider)
 	}
 	worker, err := workerDaemonNew(workerRuntimeOptions{
 		AppID:                  "sofa-dev",
