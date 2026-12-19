@@ -83,14 +83,13 @@ func (n *nodeActor) StartOrResume(ctx context.Context, req *run.StartOrResumeReq
 	if req == nil {
 		return nil, fmt.Errorf("start or resume: request is required")
 	}
+	n.mu.Lock()
 	if req.RunID != "" {
 		n.runID = req.RunID
 	}
 	if req.NodeAddr != "" {
 		n.nodeAddr = req.NodeAddr
 	}
-
-	n.mu.Lock()
 	if n.status == run.StatusRunning && !n.manualPaused && !req.ForceResume {
 		resp := &run.StartOrResumeResp{
 			Accepted: true, Epoch: n.currentEpoch, Status: n.status,
@@ -239,16 +238,22 @@ func (n *nodeActor) PauseNode(ctx context.Context, req *run.PauseNodeReq) (*run.
 	n.manualPaused = true
 	epoch := n.currentEpoch
 	if req.Force {
+		// Advance the epoch before aborting so a late outcome from the aborted attempt
+		// is rejected as stale instead of reopening the paused node.
+		n.currentEpoch++
+		newEpoch := n.currentEpoch
 		n.status = run.StatusPaused
 		n.pausePending = false
 		n.leaseID = ""
 		n.leaseKey = ""
 		n.lastError = req.Reason
+		runID := n.runID
+		nodeAddr := n.nodeAddr
 		n.mu.Unlock()
 		_, _ = n.dispatcher.AbortNode(context.Background(), n.appID, runner.AbortNodeRequest{
-			RunID: n.runID, NodeAddr: n.nodeAddr, Epoch: epoch,
+			RunID: runID, NodeAddr: nodeAddr, Epoch: epoch,
 		})
-		return &run.PauseNodeResp{Paused: true, Epoch: epoch, Status: run.StatusPaused}, nil
+		return &run.PauseNodeResp{Paused: true, Epoch: newEpoch, Status: run.StatusPaused}, nil
 	}
 	n.pausePending = true
 	status := n.status
