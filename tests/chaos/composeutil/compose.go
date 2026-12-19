@@ -55,6 +55,13 @@ func (b Backend) Exec(ctx context.Context, run Runner, dir, composeFile, service
 	return b.exec(ctx, run, dir, composeFile, extra)
 }
 
+// Kill sends SIGKILL to the service's main container process. Compose kill is
+// sent from outside the container, because PID 1 ignores SIGKILL from inside
+// its own PID namespace.
+func (b Backend) Kill(ctx context.Context, run Runner, dir, composeFile, service string) ([]byte, error) {
+	return b.exec(ctx, run, dir, composeFile, []string{"kill", service})
+}
+
 // Logs tails a service's logs, bounded by the caller's context.
 func (b Backend) Logs(ctx context.Context, run Runner, dir, composeFile, service string) ([]byte, error) {
 	return b.exec(ctx, run, dir, composeFile, []string{"logs", "--no-color", "--tail", "200", service})

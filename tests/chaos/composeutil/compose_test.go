@@ -64,6 +64,19 @@ func TestExecRunsInService(t *testing.T) {
 	}
 }
 
+func TestKillTargetsService(t *testing.T) {
+	t.Parallel()
+	backend := Backend{Prefix: []string{"podman-compose"}}
+	run, rec := recorder(nil, nil)
+	if _, err := backend.Kill(context.Background(), run, ".", "compose.yaml", "worker-1"); err != nil {
+		t.Fatalf("Kill: %v", err)
+	}
+	want := []string{"podman-compose", "-f", "compose.yaml", "-p", "sofa-chaos", "kill", "worker-1"}
+	if !reflect.DeepEqual(rec.argv, want) {
+		t.Fatalf("argv = %v, want %v", rec.argv, want)
+	}
+}
+
 func TestCommandFailureWrapsOutput(t *testing.T) {
 	t.Parallel()
 	backend := Backend{Name: "docker compose", Prefix: []string{"docker", "compose"}}

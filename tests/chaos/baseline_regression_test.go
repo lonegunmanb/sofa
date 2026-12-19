@@ -374,9 +374,9 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 
 func killChaosService(t *testing.T, ctx context.Context, backend composeutil.Backend, dir, composeFile, service string) {
 	t.Helper()
-	out, err := backend.Exec(ctx, composeutil.SystemRunner(), dir, composeFile, service, "sh", "-c", "kill -9 1")
+	out, err := backend.Kill(ctx, composeutil.SystemRunner(), dir, composeFile, service)
 	if err != nil {
-		t.Logf("kill -9 %s returned (container may already be stopped): %v: %s", service, err, strings.TrimSpace(string(out)))
+		t.Logf("kill %s returned (container may already be stopped): %v: %s", service, err, strings.TrimSpace(string(out)))
 	}
 	if err := sleepContext(ctx, time.Second); err != nil {
 		t.Fatalf("kill %s: %v", service, err)
