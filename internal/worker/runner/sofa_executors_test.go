@@ -1709,6 +1709,7 @@ func TestSofaMergeTaskExecutorAttemptScopedSuccess(t *testing.T) {
 	rig.executor.Ledger = git.NewLedger()
 	req := newSofaExecMergeRequest(t, "run-merge-success")
 	candidate1 := sofaExecScopedBranch(git.CandidateBranchName("run-merge-success", "worker.integration", 1), "g1-a1")
+	req.CandidateBranch = candidate1
 	sofaExecSeedBranch(rig.git.fakeGitAdapter, candidate1, shaCkpt1)
 	rig.git.rebaseOutcomes = []git.RebaseOutcome{
 		{TargetSHA: shaBase, RebasedSHA: shaRebase},
@@ -1750,6 +1751,7 @@ func TestSofaMergeTaskExecutorAttemptScopedSuccess(t *testing.T) {
 	candidate2 := sofaExecScopedBranch(git.CandidateBranchName("run-merge-success", "worker.integration", 1), "g1-a2")
 	sofaExecSeedBranch(rig.git.fakeGitAdapter, candidate2, shaCkpt2)
 	req2 := req
+	req2.CandidateBranch = candidate2
 	req2.CandidateCommitSHA = shaCkpt2
 	req2.TempRoot = t.TempDir()
 	task2 := newSofaExecMergeTask(t, req2, "task-merge-2", 1, 2, "lease-merge-2")
@@ -1793,6 +1795,7 @@ func TestSofaMergeTaskExecutorConflictAndGatekeeperFailures(t *testing.T) {
 	req := newSofaExecMergeRequest(t, "run-merge-fail")
 	target := sofaExecScopedBranch(git.CandidateBranchName("run-merge-fail", "merge.integration", 1), "g1-a1")
 	candidate := sofaExecScopedBranch(git.CandidateBranchName("run-merge-fail", "worker.integration", 1), "g1-a1")
+	req.CandidateBranch = candidate
 
 	t.Run("conflict settles failed without advancing the target branch", func(t *testing.T) {
 		rig := newSofaExecMergeRig(t)
@@ -1912,6 +1915,8 @@ func TestSofaMergeTaskExecutorAcceptsPreGrantPayloadAndReusesItOnNewLease(t *tes
 			Generation: 1,
 		},
 	}
+	candidate := sofaExecScopedBranch(git.CandidateBranchName("run-merge-pregrant", "worker.integration", 1), "g1-a1")
+	req.CandidateBranch = candidate
 	raw, err := runner.EncodeSofaMergeTaskPayload(runner.NewSofaMergeTaskPayload(task, req))
 	require.NoError(t, err)
 	task.Spec.Payload = raw
@@ -1927,7 +1932,6 @@ func TestSofaMergeTaskExecutorAcceptsPreGrantPayloadAndReusesItOnNewLease(t *tes
 		t.Run(assignment.name, func(t *testing.T) {
 			rig := newSofaExecMergeRig(t)
 			segment := fmt.Sprintf("g1-a%d", assignment.attempt)
-			candidate := sofaExecScopedBranch(git.CandidateBranchName("run-merge-pregrant", "worker.integration", 1), segment)
 			sofaExecSeedBranch(rig.git.fakeGitAdapter, candidate, shaCkpt1)
 			rig.git.rebaseOutcomes = []git.RebaseOutcome{
 				{TargetSHA: shaBase, RebasedSHA: shaRebase},

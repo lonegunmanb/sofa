@@ -1119,11 +1119,15 @@ var (
 )
 
 func (a *attemptScopedGitAdapter) ResolveBranchSHA(ctx context.Context, repoURL, branch string, auth git.AuthConfig) (string, error) {
-	return a.inner.ResolveBranchSHA(ctx, repoURL, a.scope.scopeOwnedBranch(a.scope.runID, a.scope.nodeAddr, branch), auth)
+	// Branch inputs (upstream work refs, based_source, previous checkpoints) are explicit
+	// payload/restore refs and must be consumed verbatim, even when they share this node's
+	// candidate/checkpoint namespace.
+	return a.inner.ResolveBranchSHA(ctx, repoURL, strings.TrimSpace(branch), auth)
 }
 
 func (a *attemptScopedGitAdapter) PrepareWorkspace(ctx context.Context, repoURL, fetchBranch, pinSHA, destDir string, auth git.AuthConfig) error {
-	return a.inner.PrepareWorkspace(ctx, repoURL, a.scope.scopeOwnedBranch(a.scope.runID, a.scope.nodeAddr, fetchBranch), pinSHA, destDir, auth)
+	// Workspace startup and previous-epoch restoration consume explicit source refs verbatim.
+	return a.inner.PrepareWorkspace(ctx, repoURL, strings.TrimSpace(fetchBranch), pinSHA, destDir, auth)
 }
 
 func (a *attemptScopedGitAdapter) HeadSHA(ctx context.Context, workspaceDir string) (string, error) {
@@ -1171,11 +1175,10 @@ func (a *attemptScopedGitAdapter) DeleteRemoteBranch(ctx context.Context, repoUR
 }
 
 func (a *attemptScopedGitAdapter) RebaseCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, workDir string, auth git.AuthConfig) (git.RebaseOutcome, error) {
-	target, err := a.scope.scopeOwnedBranchWrite(a.scope.runID, a.scope.nodeAddr, targetBranch)
-	if err != nil {
-		return git.RebaseOutcome{}, err
-	}
-	return a.inner.RebaseCandidate(ctx, repoURL, target, a.scope.scopeOwnedBranch(a.scope.runID, a.scope.nodeAddr, candidateBranch), workDir, auth)
+	// RebaseCandidate only reads the remote target ref locally; publication happens via
+	// PushCommit. Keep both refs on the read path so historical target attempts are not
+	// rejected by the active attempt's write fence.
+	return a.inner.RebaseCandidate(ctx, repoURL, a.scope.scopeOwnedBranch(a.scope.runID, a.scope.nodeAddr, targetBranch), a.scope.scopeOwnedBranch(a.scope.runID, a.scope.nodeAddr, candidateBranch), workDir, auth)
 }
 
 func (a *attemptScopedGitAdapter) IntegrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, candidateCommitSHA string, strategy git.MergeStrategy, workDir string, auth git.AuthConfig) (git.RebaseOutcome, error) {
@@ -1191,17 +1194,18 @@ func (a *attemptScopedGitAdapter) IntegrateCandidateAt(ctx context.Context, repo
 	if err != nil {
 		return git.RebaseOutcome{}, err
 	}
+	candidate := a.scope.scopeOwnedBranch(a.scope.runID, a.scope.nodeAddr, candidateBranch)
 	if integrator, ok := a.inner.(git.ExpectedVersionIntegrator); ok {
-		return integrator.IntegrateCandidateAt(ctx, repoURL, target, a.scope.scopeOwnedBranch(a.scope.runID, a.scope.nodeAddr, candidateBranch), expectedCandidateSHA, strategy, workDir, auth)
+		return integrator.IntegrateCandidateAt(ctx, repoURL, target, candidate, expectedCandidateSHA, strategy, workDir, auth)
 	}
-	head, contains, err := a.BranchContainsSHA(ctx, repoURL, candidateBranch, expectedCandidateSHA, auth)
+	head, contains, err := a.BranchContainsSHA(ctx, repoURL, candidate, expectedCandidateSHA, auth)
 	if err != nil {
 		return git.RebaseOutcome{}, err
 	}
 	if !contains || !strings.EqualFold(head, expectedCandidateSHA) {
 		return git.RebaseOutcome{}, &git.CandidateVersionMismatchError{Expected: expectedCandidateSHA, Actual: head}
 	}
-	return a.IntegrateCandidate(ctx, repoURL, target, candidateBranch, expectedCandidateSHA, strategy, workDir, auth)
+	return a.IntegrateCandidate(ctx, repoURL, target, candidate, expectedCandidateSHA, strategy, workDir, auth)
 }
 
 func (a *attemptScopedGitAdapter) CommitQCBoundary(ctx context.Context, workspaceDir string, round int) (git.QCBoundary, error) {
@@ -1233,7 +1237,8 @@ func (a *attemptScopedGitAdapter) BuildMigrationStart(ctx context.Context, works
 	if !ok {
 		return git.MigrationStartResult{}, a.unsupported("migration start")
 	}
-	req.SourceBranch = a.scope.scopeOwnedBranch(a.scope.runID, a.scope.nodeAddr, req.SourceBranch)
+	// SourceBranch is the historical previous-baseline checkpoint ref; preserve it verbatim.
+	req.SourceBranch = strings.TrimSpace(req.SourceBranch)
 	return starter.BuildMigrationStart(ctx, workspaceDir, req)
 }
 
