@@ -187,12 +187,12 @@ func pollWorkerEvents(t *testing.T, ingestor *mcpserver.EventIngestor, name stri
 
 type blockingRunObservationBackend struct {
 	Backend
-	mu           sync.Mutex
-	state        *run.GetRunStateResp
-	getEntered   chan struct{}
-	releaseGet   chan struct{}
-	invalidated  atomic.Int32
-	enterOnce    sync.Once
+	mu          sync.Mutex
+	state       *run.GetRunStateResp
+	getEntered  chan struct{}
+	releaseGet  chan struct{}
+	invalidated atomic.Int32
+	enterOnce   sync.Once
 }
 
 func (b *blockingRunObservationBackend) InvalidateRun(_ string) {

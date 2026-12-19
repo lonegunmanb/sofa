@@ -10,28 +10,32 @@ import (
 
 // TaskRecord is the rich, persisted task document owned by the pure domain.
 type TaskRecord struct {
-	TaskID                   string                `json:"task_id"`
-	Spec                     model.TaskSpec        `json:"spec"`
-	Generation               uint64                `json:"generation"`
-	Attempt                  uint64                `json:"attempt"`
-	LeaseID                  string                `json:"lease_id,omitempty"`
-	LeaseKey                 string                `json:"lease_key,omitempty"`
-	CheckpointSeq            uint64                `json:"checkpoint_seq,omitempty"`
-	CheckpointDigest         string                `json:"checkpoint_digest,omitempty"`
-	CheckpointBlobKey        string                `json:"checkpoint_blob_key,omitempty"`
-	Status                   model.TaskStatus      `json:"status"`
-	AppliedControlVersion    uint64                `json:"applied_control_version,omitempty"`
-	PendingDecisionID        string                `json:"pending_decision_id,omitempty"`
-	DecisionAnswer           json.RawMessage       `json:"decision_answer,omitempty"`
-	IssuedAt                 time.Time             `json:"issued_at"`
-	SubmitDeadline           time.Time             `json:"submit_deadline"`
-	UpdatedAt                time.Time             `json:"updated_at"`
-	FinishedAt               time.Time             `json:"finished_at,omitempty"`
-	ArtifactPin              tasktypes.ArtifactPin `json:"artifact_pin"`
-	TerminalStatus           model.TaskStatus      `json:"terminal_status,omitempty"`
-	ResultUnknown            bool                  `json:"result_unknown,omitempty"`
-	RequeueAfterRelease      bool                  `json:"requeue_after_release,omitempty"`
-	WaitForHumanAfterRelease bool                  `json:"wait_for_human_after_release,omitempty"`
+	TaskID                   string                    `json:"task_id"`
+	Spec                     model.TaskSpec            `json:"spec"`
+	Generation               uint64                    `json:"generation"`
+	Attempt                  uint64                    `json:"attempt"`
+	LeaseID                  string                    `json:"lease_id,omitempty"`
+	LeaseKey                 string                    `json:"lease_key,omitempty"`
+	ProcessID                string                    `json:"process_id,omitempty"`
+	AppID                    string                    `json:"app_id,omitempty"`
+	CheckpointSeq            uint64                    `json:"checkpoint_seq,omitempty"`
+	CheckpointDigest         string                    `json:"checkpoint_digest,omitempty"`
+	CheckpointBlobKey        string                    `json:"checkpoint_blob_key,omitempty"`
+	CheckpointHistory        []tasktypes.CheckpointRef `json:"checkpoint_history,omitempty"`
+	Status                   model.TaskStatus          `json:"status"`
+	AppliedControlVersion    uint64                    `json:"applied_control_version,omitempty"`
+	PendingDecisionID        string                    `json:"pending_decision_id,omitempty"`
+	DecisionAnswer           json.RawMessage           `json:"decision_answer,omitempty"`
+	IssuedAt                 time.Time                 `json:"issued_at"`
+	SubmitDeadline           time.Time                 `json:"submit_deadline"`
+	UpdatedAt                time.Time                 `json:"updated_at"`
+	FinishedAt               time.Time                 `json:"finished_at,omitempty"`
+	ArtifactPin              tasktypes.ArtifactPin     `json:"artifact_pin"`
+	TerminalStatus           model.TaskStatus          `json:"terminal_status,omitempty"`
+	ResultUnknown            bool                      `json:"result_unknown,omitempty"`
+	RequeueAfterRelease      bool                      `json:"requeue_after_release,omitempty"`
+	WaitForHumanAfterRelease bool                      `json:"wait_for_human_after_release,omitempty"`
+	ManualPaused             bool                      `json:"manual_paused,omitempty"`
 }
 
 // State is the persisted TaskActor domain document.
@@ -42,6 +46,16 @@ type State struct {
 	PendingReleases []tasktypes.PendingRelease `json:"pending_releases,omitempty"`
 	PendingEvents   []tasktypes.PendingEvent   `json:"pending_events,omitempty"`
 	NextEventSeq    uint64                     `json:"next_event_seq,omitempty"`
+}
+
+// clearLease drops the active lease identity along with the worker attribution
+// captured when the lease was bound.
+func (rec *TaskRecord) clearLease() {
+	if rec == nil {
+		return
+	}
+	rec.LeaseID, rec.LeaseKey = "", ""
+	rec.ProcessID, rec.AppID = "", ""
 }
 
 // NewState returns an empty domain document.
@@ -60,6 +74,7 @@ func (s State) Clone() State {
 		task := *s.Task
 		task.Spec = cloneSpec(s.Task.Spec)
 		task.DecisionAnswer = cloneRaw(s.Task.DecisionAnswer)
+		task.CheckpointHistory = append([]tasktypes.CheckpointRef(nil), s.Task.CheckpointHistory...)
 		task.ArtifactPin.Refs = cloneRefs(s.Task.ArtifactPin.Refs)
 		out.Task = &task
 	}

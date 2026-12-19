@@ -857,6 +857,11 @@ func (s *Server) applyNibTaskRuntime(ctx context.Context, runID, canonical strin
 		return
 	}
 	events := query.Events
+	if snapshot, _ := s.nibTaskAuthoritative(ctx, scope.TaskID, scope.Generation); snapshot != nil && snapshot.Found {
+		if structured := structuredWorkerOutcomeFromEvents(events, scope, snapshot); structured != nil {
+			detail.Outcome = structured
+		}
+	}
 	digest := runtimeDigestFromTaskEvents(events)
 	if digest == nil {
 		return

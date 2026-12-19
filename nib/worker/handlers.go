@@ -40,6 +40,9 @@ func (w *TaskWorker) MuxWithAppToken(appToken string) *chi.Mux {
 	mux.Post("/start_task", w.handleStartTask)
 	mux.Post("/abort_task", w.handleAbortTask)
 	mux.Post("/pause_task", w.handlePauseTask)
+	mux.Post("/sidecar_ask", w.handleSidecarAsk)
+	mux.Post("/sidecar_get", w.handleSidecarGet)
+	mux.Post("/sidecar_reset", w.handleSidecarReset)
 	return mux
 }
 
