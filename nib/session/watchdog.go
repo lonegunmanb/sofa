@@ -313,6 +313,23 @@ func (r *RetryExecutor) recoverStalledTurn(
 		return true, stallRecoveryExhaustedError(state.stallRecoveries, r.Policy.LifecycleRetries, turnErr)
 	}
 	state.stallRecoveries++
+	if opts.OnEvent != nil {
+		sessionID := ""
+		if state.session != nil {
+			sessionID = state.session.ID()
+		}
+		event := runtime.Event{
+			Kind:      runtime.EventSessionWarning,
+			SessionID: sessionID,
+			Text: fmt.Sprintf(
+				"recovering stalled turn (attempt %d/%d): resuming session",
+				state.stallRecoveries, r.Policy.LifecycleRetries,
+			),
+		}
+		if err := deliverWatchdogEvent(ctx, func() { opts.OnEvent(event) }); err != nil {
+			return true, err
+		}
+	}
 	resumed, err := r.resumeWithRetry(ctx, state.session, opts)
 	if err != nil {
 		return true, fmt.Errorf("resume stalled session: %w", err)
@@ -386,6 +403,7 @@ func (r *RetryExecutor) runSingleTurnWithWatchdog(
 	var abortMu sync.Mutex
 	stopWatch := make(chan struct{})
 	var watchWg sync.WaitGroup
+	var warnWg sync.WaitGroup
 	abortGrace := resolveAbortGrace(opts.AbortGracePeriod)
 
 	// The turn runs on its own child context so the watchdog can break a gRPC stream that
@@ -409,12 +427,45 @@ func (r *RetryExecutor) runSingleTurnWithWatchdog(
 		turnFinishedCh: turnFinishedCh,
 		abortGrace:     abortGrace,
 		wg:             &watchWg,
+		warnWg:         &warnWg,
 	})
 	res := runSessionTurn(turnCtx, sess, prompt, wrappedEvent, &turnFinished, &abortMu, turnFinishedCh)
 	close(stopWatch)
 	watchWg.Wait()
+	waitForWarningSink(ctx, &warnWg)
 
 	return res.summary, stalled.Load(), TurnPreemptReason(preemptReason.Load()), res.err
+}
+
+// deliverWatchdogEvent preserves ordered warning delivery for responsive sinks while letting a
+// canceled parent return promptly even when the sink is blocked.
+func deliverWatchdogEvent(ctx context.Context, emit func()) error {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		emit()
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func waitForWarningSink(ctx context.Context, wg *sync.WaitGroup) {
+	if wg == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 type turnResult struct {
@@ -455,6 +506,7 @@ type turnWatchConfig struct {
 	turnFinishedCh <-chan struct{}
 	abortGrace     time.Duration
 	wg             *sync.WaitGroup
+	warnWg         *sync.WaitGroup
 }
 
 func startTurnWatchdogs(cfg turnWatchConfig) {
@@ -474,6 +526,7 @@ func startTurnWatchdogs(cfg turnWatchConfig) {
 		stopWatch:      cfg.stopWatch,
 		turnFinishedCh: cfg.turnFinishedCh,
 		abortGrace:     cfg.abortGrace,
+		warnWg:         cfg.warnWg,
 	}
 	if cfg.opts.StallTimeout > 0 {
 		cfg.wg.Add(1)
@@ -525,6 +578,7 @@ type stallWatchdog struct {
 	stopWatch      <-chan struct{}
 	turnFinishedCh <-chan struct{}
 	abortGrace     time.Duration
+	warnWg         *sync.WaitGroup
 }
 
 func runStallWatchdog(watch stallWatchdog) {
@@ -578,18 +632,22 @@ func stallWatchdogInterval(opts WatchdogTurnOptions) time.Duration {
 	return interval
 }
 
-func (watch stallWatchdog) handleTick() bool {
-	if watch.opts.Gates != nil && watch.opts.Gates.ActiveHostToolCalls() > 0 {
-		watch.lastActivity.Store(time.Now().UnixNano())
-		return false
-	}
+func (watch stallWatchdog) lastActivityTime() time.Time {
 	lastNs := watch.lastActivity.Load()
 	if watch.opts.Gates != nil {
 		if gateNs := watch.opts.Gates.LastActivity().UnixNano(); gateNs > lastNs {
 			lastNs = gateNs
 		}
 	}
-	if time.Since(time.Unix(0, lastNs)) < watch.opts.StallTimeout {
+	return time.Unix(0, lastNs)
+}
+
+func (watch stallWatchdog) handleTick() bool {
+	if watch.opts.Gates != nil && watch.opts.Gates.ActiveHostToolCalls() > 0 {
+		watch.lastActivity.Store(time.Now().UnixNano())
+		return false
+	}
+	if time.Since(watch.lastActivityTime()) < watch.opts.StallTimeout {
 		return false
 	}
 	watch.triggerStall()
@@ -597,12 +655,45 @@ func (watch stallWatchdog) handleTick() bool {
 }
 
 func (watch stallWatchdog) triggerStall() {
+	silence := time.Since(watch.lastActivityTime()).Round(time.Millisecond)
 	watch.abortAndWait(func() bool {
 		if watch.preemptRecordedLocked() || watch.stalled.Load() {
 			return false
 		}
 		watch.stalled.Store(true)
+		watch.scheduleStallWarning(silence)
 		return true
+	})
+}
+
+func (watch stallWatchdog) scheduleStallWarning(silence time.Duration) {
+	if watch.opts.OnEvent == nil {
+		return
+	}
+	if watch.warnWg != nil {
+		watch.warnWg.Add(1)
+		go func() {
+			defer watch.warnWg.Done()
+			watch.emitStallWarning(silence)
+		}()
+		return
+	}
+	go watch.emitStallWarning(silence)
+}
+
+func (watch stallWatchdog) emitStallWarning(silence time.Duration) {
+	if watch.opts.OnEvent == nil {
+		return
+	}
+	sessionID := ""
+	if watch.sess != nil {
+		sessionID = watch.sess.ID()
+	}
+	watch.opts.OnEvent(runtime.Event{
+		Kind:         runtime.EventSessionWarning,
+		SessionID:    sessionID,
+		Text:         fmt.Sprintf("stall watchdog triggered after %s silence; aborting turn", silence),
+		ErrorMessage: fmt.Sprintf("stall watchdog triggered after %s silence; aborting turn", silence),
 	})
 }
 
@@ -749,7 +840,11 @@ func (r *RetryExecutor) reopenDeadSession(
 		}
 		*attempts++
 
-		fresh, err := boundedSessionOpen(ctx, timeout, func(callCtx context.Context) (runtime.Session, error) {
+		openCtx := ctx
+		if generation, ok := runtime.SessionGeneration(dead); ok {
+			openCtx = runtime.WithFailedGeneration(ctx, generation)
+		}
+		fresh, err := boundedSessionOpen(openCtx, timeout, func(callCtx context.Context) (runtime.Session, error) {
 			return opts.Reopen(callCtx, resumeSessionID)
 		})
 		if err == nil {

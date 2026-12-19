@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"testing"
 
 	"github.com/hashicorp/go-plugin"
@@ -16,7 +17,7 @@ func TestPrepareClientConfigDoesNotDuplicateHarnessSanitizers(t *testing.T) {
 	base := baseClientConfig(OpenerOptions{})
 	require.Len(t, base.GRPCDialOptions, 2)
 
-	builtIn, err := prepareClientConfig(base, false)
+	builtIn, err := prepareClientConfigBase(context.Background(), base, false)
 	require.NoError(t, err)
 	assert.Len(t, builtIn.GRPCDialOptions, 2, "built-in openers must not append the sanitizers a second time")
 	assert.NotSame(t, base, builtIn)
@@ -24,18 +25,18 @@ func TestPrepareClientConfigDoesNotDuplicateHarnessSanitizers(t *testing.T) {
 	execCfg := ExecClientConfig(ExecRunnerSpec{}, OpenerOptions{})
 	require.Len(t, execCfg.GRPCDialOptions, 2)
 
-	empty, err := prepareClientConfig(&plugin.ClientConfig{}, true)
+	empty, err := prepareClientConfigBase(context.Background(), &plugin.ClientConfig{}, true)
 	require.NoError(t, err)
 	assert.Len(t, empty.GRPCDialOptions, 2, "externally supplied empty configs still get both sanitizer chains")
 
 	custom := &plugin.ClientConfig{GRPCDialOptions: []grpc.DialOption{
 		grpc.WithChainUnaryInterceptor(grpcutf8.UnaryClientInterceptor()),
 	}}
-	external, err := prepareClientConfig(custom, true)
+	external, err := prepareClientConfigBase(context.Background(), custom, true)
 	require.NoError(t, err)
 	assert.Len(t, custom.GRPCDialOptions, 1, "caller config must never be mutated")
 	assert.Len(t, external.GRPCDialOptions, 3, "external configs receive exactly one unary and one stream chain option")
 
-	_, err = prepareClientConfig(nil, true)
+	_, err = prepareClientConfigBase(context.Background(), nil, true)
 	require.Error(t, err)
 }

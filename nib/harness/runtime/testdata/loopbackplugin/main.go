@@ -7,6 +7,9 @@ import (
 	"os"
 	"sync"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/lonegunmanb/sofa/pkg/harnessplugin"
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 )
@@ -54,6 +57,9 @@ func (s *loopbackServer) GetCapabilities(_ context.Context, _ *harnessv1.GetCapa
 }
 
 func (s *loopbackServer) OpenSession(_ context.Context, req *harnessv1.OpenSessionRequest) (*harnessv1.OpenSessionResponse, error) {
+	if req.SessionId == "invalid" || req.ResumeSessionId == "invalid" {
+		return nil, status.Error(codes.InvalidArgument, "invalid input label: broken pipe")
+	}
 	if req.ResumeSessionId == "missing-session" {
 		return &harnessv1.OpenSessionResponse{
 			Error: &harnessv1.ErrorDetail{
@@ -74,6 +80,9 @@ func (s *loopbackServer) OpenSession(_ context.Context, req *harnessv1.OpenSessi
 	}
 
 	sessionID := req.SessionId
+	if sessionID == "" && req.ResumeSessionId != "" {
+		sessionID = req.ResumeSessionId
+	}
 	if sessionID == "" {
 		sessionID = "sess-loopback-1"
 	}
@@ -215,106 +224,44 @@ func (s *loopbackServer) runHooksAndParallel(stream harnessv1.AgentHarness_RunTu
 		return err
 	}
 
-	// 1. PreToolUse allow -> PostToolUse failure
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_PreToolUse{
-			PreToolUse: &harnessv1.PreToolUseRequest{
-				HookCallId:    "hook-allow-1",
-				ToolCallId:    "tc-bash-1",
-				ToolName:      "bash",
-				ArgumentsJson: []byte(`{"cmd":"ls"}`),
-			},
-		},
-	}); err != nil {
-		return err
-	}
-	allowFrame, err := stream.Recv()
+	allowDec, err := exchangePreToolUse(stream, &harnessv1.PreToolUseRequest{
+		HookCallId:    "hook-allow-1",
+		ToolCallId:    "tc-bash-1",
+		ToolName:      "bash",
+		ArgumentsJson: []byte(`{"cmd":"ls"}`),
+	})
 	if err != nil {
 		return err
 	}
-	allowDec := allowFrame.GetPreToolUseDecision()
 	if allowDec == nil || !allowDec.Allow {
 		return fmt.Errorf("expected allow decision for bash")
 	}
-
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_PostToolUse{
-			PostToolUse: &harnessv1.PostToolUseRequest{
-				HookCallId:   "hook-post-1",
-				ToolCallId:   "tc-bash-1",
-				ToolName:     "bash",
-				Succeeded:    false,
-				ErrorMessage: "command exited 1",
-			},
-		},
+	if err := exchangePostToolUse(stream, &harnessv1.PostToolUseRequest{
+		HookCallId:   "hook-post-1",
+		ToolCallId:   "tc-bash-1",
+		ToolName:     "bash",
+		Succeeded:    false,
+		ErrorMessage: "command exited 1",
 	}); err != nil {
 		return err
 	}
-	postFrame, err := stream.Recv()
-	if err != nil {
-		return err
-	}
-	if postFrame.GetPostToolUseAck() == nil {
-		return fmt.Errorf("expected PostToolUseAck")
-	}
 
-	// 2. PreToolUse deny
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_PreToolUse{
-			PreToolUse: &harnessv1.PreToolUseRequest{
-				HookCallId:    "hook-deny-1",
-				ToolCallId:    "tc-edit-1",
-				ToolName:      "edit",
-				ArgumentsJson: []byte(`{"path":"forbidden.txt"}`),
-			},
-		},
-	}); err != nil {
-		return err
-	}
-	denyFrame, err := stream.Recv()
+	denyDec, err := exchangePreToolUse(stream, &harnessv1.PreToolUseRequest{
+		HookCallId:    "hook-deny-1",
+		ToolCallId:    "tc-edit-1",
+		ToolName:      "edit",
+		ArgumentsJson: []byte(`{"path":"forbidden.txt"}`),
+	})
 	if err != nil {
 		return err
 	}
-	denyDec := denyFrame.GetPreToolUseDecision()
 	if denyDec == nil || denyDec.Allow {
 		return fmt.Errorf("expected deny decision for edit")
 	}
 
-	// 3. Parallel InvokeHostTool (send two before receiving either)
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_InvokeHostTool{
-			InvokeHostTool: &harnessv1.InvokeHostToolRequest{
-				ToolCallId:    "call-par-a",
-				ToolName:      "tool_a",
-				ArgumentsJson: []byte(`{"side":"a"}`),
-			},
-		},
-	}); err != nil {
+	toolResults, err := exchangeParallelHostTools(stream)
+	if err != nil {
 		return err
-	}
-	if err := stream.Send(&harnessv1.PluginTurnFrame{
-		Payload: &harnessv1.PluginTurnFrame_InvokeHostTool{
-			InvokeHostTool: &harnessv1.InvokeHostToolRequest{
-				ToolCallId:    "call-par-b",
-				ToolName:      "tool_b",
-				ArgumentsJson: []byte(`{"side":"b"}`),
-			},
-		},
-	}); err != nil {
-		return err
-	}
-
-	toolResults := make(map[string]string, 2)
-	for len(toolResults) < 2 {
-		f, err := stream.Recv()
-		if err != nil {
-			return err
-		}
-		resp := f.GetInvokeHostToolResponse()
-		if resp == nil {
-			return fmt.Errorf("expected InvokeHostToolResponse")
-		}
-		toolResults[resp.ToolCallId] = resp.TextResultForLlm
 	}
 
 	summary := map[string]any{
@@ -334,6 +281,75 @@ func (s *loopbackServer) runHooksAndParallel(stream harnessv1.AgentHarness_RunTu
 			},
 		},
 	})
+}
+
+func exchangePreToolUse(
+	stream harnessv1.AgentHarness_RunTurnServer,
+	req *harnessv1.PreToolUseRequest,
+) (*harnessv1.PreToolUseDecision, error) {
+	if err := stream.Send(&harnessv1.PluginTurnFrame{
+		Payload: &harnessv1.PluginTurnFrame_PreToolUse{PreToolUse: req},
+	}); err != nil {
+		return nil, err
+	}
+	frame, err := stream.Recv()
+	if err != nil {
+		return nil, err
+	}
+	return frame.GetPreToolUseDecision(), nil
+}
+
+func exchangePostToolUse(
+	stream harnessv1.AgentHarness_RunTurnServer,
+	req *harnessv1.PostToolUseRequest,
+) error {
+	if err := stream.Send(&harnessv1.PluginTurnFrame{
+		Payload: &harnessv1.PluginTurnFrame_PostToolUse{PostToolUse: req},
+	}); err != nil {
+		return err
+	}
+	frame, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	if frame.GetPostToolUseAck() == nil {
+		return fmt.Errorf("expected PostToolUseAck")
+	}
+	return nil
+}
+
+func exchangeParallelHostTools(stream harnessv1.AgentHarness_RunTurnServer) (map[string]string, error) {
+	for _, call := range []struct {
+		id, tool, args string
+	}{
+		{"call-par-a", "tool_a", `{"side":"a"}`},
+		{"call-par-b", "tool_b", `{"side":"b"}`},
+	} {
+		if err := stream.Send(&harnessv1.PluginTurnFrame{
+			Payload: &harnessv1.PluginTurnFrame_InvokeHostTool{
+				InvokeHostTool: &harnessv1.InvokeHostToolRequest{
+					ToolCallId:    call.id,
+					ToolName:      call.tool,
+					ArgumentsJson: []byte(call.args),
+				},
+			},
+		}); err != nil {
+			return nil, err
+		}
+	}
+	toolResults := make(map[string]string, 2)
+	for len(toolResults) < 2 {
+		frame, err := stream.Recv()
+		if err != nil {
+			return nil, err
+		}
+		resp := frame.GetInvokeHostToolResponse()
+		if resp == nil {
+			return nil, fmt.Errorf("expected InvokeHostToolResponse")
+		}
+		toolResults[resp.ToolCallId] = resp.TextResultForLlm
+	}
+	return toolResults, nil
 }
 
 func (s *loopbackServer) sendContextPressureEvents(stream harnessv1.AgentHarness_RunTurnServer) error {
@@ -662,6 +678,21 @@ func (s *loopbackServer) CloseSession(_ context.Context, req *harnessv1.CloseSes
 	return &harnessv1.CloseSessionResponse{}, nil
 }
 
+func maybeWithholdHandshake() {
+	countFile := os.Getenv("SOFA_LOOPBACK_HANG_ON_LAUNCH_FILE")
+	if countFile == "" {
+		return
+	}
+	if _, err := os.Stat(countFile); err == nil {
+		if marker := os.Getenv("SOFA_LOOPBACK_PID_MARKER"); marker != "" {
+			_ = os.WriteFile(marker, []byte(fmt.Sprintf("%d", os.Getpid())), 0o600)
+		}
+		select {}
+	}
+	_ = os.WriteFile(countFile, []byte(fmt.Sprintf("%d", os.Getpid())), 0o600)
+}
+
 func main() {
+	maybeWithholdHandshake()
 	harnessplugin.Serve(newLoopbackServer())
 }

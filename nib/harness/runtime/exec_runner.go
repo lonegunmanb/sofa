@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -69,6 +71,7 @@ type ExecContainerRunner struct {
 	containerPort int
 	entrypoint    string
 	args          []string
+	pidFile       string
 	logger        hclog.Logger
 
 	cmd        *exec.Cmd
@@ -162,6 +165,7 @@ func newExecContainerRunner(logger hclog.Logger, cmd *exec.Cmd, spec ExecRunnerS
 		containerPort: norm.ContainerPluginPort,
 		entrypoint:    norm.Entrypoint,
 		args:          args,
+		pidFile:       newPluginPIDFile(),
 		logger:        logger,
 		waitDone:      make(chan struct{}),
 	}, nil
@@ -216,7 +220,7 @@ func (r *ExecContainerRunner) Start(ctx context.Context) error {
 
 	// Bind a context for noctx lint; go-plugin cancels startCtx right after Start returns, so a
 	// background context is used deliberately and shutdown stays managed by Kill.
-	cmd := exec.CommandContext(context.Background(), r.runtimeBin, r.args...)
+	cmd := exec.CommandContext(context.Background(), r.runtimeBin, r.startArgs()...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("attach exec stdout pipe: %w", err)
@@ -241,6 +245,57 @@ func (r *ExecContainerRunner) Start(ctx context.Context) error {
 		c: stderr,
 	}
 	return nil
+}
+
+// startArgs wraps the role entrypoint so the launched plugin records its exact in-container PID
+// before exec'ing, giving this generation a targeted stop handle independent of the go-plugin
+// controller RPC. Args() keeps the logical argv unchanged for callers and tests.
+func (r *ExecContainerRunner) startArgs() []string {
+	if len(r.args) < 2 || r.pidFile == "" {
+		return r.args
+	}
+	prefix := r.args[:len(r.args)-2]
+	containerName := r.args[len(r.args)-2]
+	entrypoint := r.args[len(r.args)-1]
+	script := fmt.Sprintf("echo $$ > '%s'; exec \"$1\"", r.pidFile)
+	out := make([]string, 0, len(prefix)+6)
+	out = append(out, prefix...)
+	out = append(out, containerName, "/bin/sh", "-c", script, "sofa-harness", entrypoint)
+	return out
+}
+
+func newPluginPIDFile() string {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Sprintf("/tmp/sofa-plugin-%d.pid", time.Now().UnixNano())
+	}
+	return "/tmp/sofa-plugin-" + hex.EncodeToString(raw[:]) + ".pid"
+}
+
+// ForceStop terminates only the exact in-container process launched by this runner. It works
+// independently of a blocked go-plugin controller Shutdown and never stops the shared epoch
+// container or any sibling role process.
+func (r *ExecContainerRunner) ForceStop(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var stopErr error
+	if r.pidFile != "" && r.containerName != "" && r.runtimeBin != "" {
+		script := fmt.Sprintf(
+			"p=$(cat '%[1]s' 2>/dev/null); rm -f '%[1]s'; "+
+				"if [ -n \"$p\" ]; then kill -9 \"$p\" 2>/dev/null || true; "+
+				"i=0; while [ -d \"/proc/$p\" ] && [ $i -lt 50 ]; do sleep 0.02; i=$((i+1)); done; fi",
+			r.pidFile,
+		)
+		cmd := exec.CommandContext(ctx, r.runtimeBin, "exec", r.containerName, "/bin/sh", "-c", script)
+		if err := cmd.Run(); err != nil {
+			stopErr = fmt.Errorf("force-stop harness plugin in container %q: %w", r.containerName, err)
+		}
+	}
+	if r.cmd != nil && r.cmd.Process != nil {
+		_ = r.cmd.Process.Kill()
+	}
+	return stopErr
 }
 
 // Wait waits for the local exec process to exit.
