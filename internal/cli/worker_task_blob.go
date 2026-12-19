@@ -2,11 +2,19 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 
+	daprclient "github.com/dapr/go-sdk/client"
+	runpkg "github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/blob/presigned"
@@ -18,39 +26,104 @@ const (
 	envTaskBlobAPIToken   = "SOFA_API_TOKEN"
 )
 
+var checkpointObjectRe = regexp.MustCompile(`^seq-([0-9]{6})-e([0-9]+)-artifacts\.zip$`)
+
 // presignBlobClient is the control-plane boundary that mints short-lived object
 // capabilities for a single task shard.
 type presignBlobClient interface {
 	PresignBlob(ctx context.Context, req nibclient.PresignBlobRequest) (*nibclient.PresignBlobResponse, error)
 }
 
+// assignmentEpochFence tracks the newest observed epoch for every (run, node)
+// assignment in this worker process so a retained store from an older epoch
+// fails closed even before reaching the control plane.
+type assignmentEpochFence struct {
+	mu     sync.Mutex
+	latest map[string]uint64
+}
+
+func (f *assignmentEpochFence) observe(runID, nodeAddr string, epoch uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.latest == nil {
+		f.latest = map[string]uint64{}
+	}
+	key := runID + "\x00" + nodeAddr
+	if epoch > f.latest[key] {
+		f.latest[key] = epoch
+	}
+}
+
+func (f *assignmentEpochFence) check(runID, nodeAddr string, epoch uint64) error {
+	if f == nil {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if current := f.latest[runID+"\x00"+nodeAddr]; current > 0 && epoch < current {
+		return fmt.Errorf("%w: task epoch %d is stale (current %d)", checkpoint.ErrStaleEpoch, epoch, current)
+	}
+	return nil
+}
+
 // newEnvTaskBlobStoreResolver builds a per-task blob store resolver from the
-// control-plane API environment. A missing server address leaves archival
-// disabled (zero-credential mode without a reachable control plane).
+// control-plane API environment, falling back to the worker's Dapr control
+// plane when no HTTP endpoint is configured.
 func newEnvTaskBlobStoreResolver(lookup func(string) (string, bool)) func(context.Context, string, string, uint64) (blob.Store, error) {
+	return newEnvTaskBlobStoreResolverWithProvider(lookup, nil)
+}
+
+func newEnvTaskBlobStoreResolverWithProvider(
+	lookup func(string) (string, bool),
+	cpProvider func() daprclient.Client,
+) func(context.Context, string, string, uint64) (blob.Store, error) {
 	if lookup == nil {
 		lookup = func(string) (string, bool) { return "", false }
 	}
+	fence := &assignmentEpochFence{}
 	return func(_ context.Context, runID, nodeAddr string, epoch uint64) (blob.Store, error) {
+		fence.observe(runID, nodeAddr, epoch)
+		if strings.TrimSpace(runID) == "" || strings.TrimSpace(nodeAddr) == "" || epoch == 0 {
+			return nil, errors.New("task blob scope requires run_id, node_addr and a non-zero epoch")
+		}
 		addr := strings.TrimSpace(envOrDefault(lookup, envTaskBlobServerAddr, ""))
 		if addr == "" {
-			return nil, nil
+			return newDaprTaskScopedStore(cpProvider, fence, runID, nodeAddr, epoch)
 		}
 		client := nibclient.New(addr, strings.TrimSpace(envOrDefault(lookup, envTaskBlobAPIToken, "")))
-		return newTaskScopedPresignedStore(client, runID, nodeAddr, epoch)
+		return newTaskScopedPresignedStoreWithProvider(client, cpProvider, fence, runID, nodeAddr, epoch)
 	}
 }
 
 func newTaskBlobStoreResolver(client presignBlobClient) func(context.Context, string, string, uint64) (blob.Store, error) {
+	return newTaskBlobStoreResolverWithProvider(client, nil)
+}
+
+func newTaskBlobStoreResolverWithProvider(
+	client presignBlobClient,
+	cpProvider func() daprclient.Client,
+) func(context.Context, string, string, uint64) (blob.Store, error) {
+	fence := &assignmentEpochFence{}
 	return func(_ context.Context, runID, nodeAddr string, epoch uint64) (blob.Store, error) {
+		fence.observe(runID, nodeAddr, epoch)
 		if client == nil {
 			return nil, nil
 		}
-		return newTaskScopedPresignedStore(client, runID, nodeAddr, epoch)
+		return newTaskScopedPresignedStoreWithProvider(client, cpProvider, fence, runID, nodeAddr, epoch)
 	}
 }
 
 func newTaskScopedPresignedStore(client presignBlobClient, runID, nodeAddr string, epoch uint64) (blob.Store, error) {
+	return newTaskScopedPresignedStoreWithProvider(client, nil, &assignmentEpochFence{}, runID, nodeAddr, epoch)
+}
+
+func newTaskScopedPresignedStoreWithProvider(
+	client presignBlobClient,
+	cpProvider func() daprclient.Client,
+	fence *assignmentEpochFence,
+	runID, nodeAddr string,
+	epoch uint64,
+) (blob.Store, error) {
 	if client == nil {
 		return nil, nil
 	}
@@ -59,30 +132,47 @@ func newTaskScopedPresignedStore(client presignBlobClient, runID, nodeAddr strin
 	}
 	minter := &taskScopedBlobMinter{
 		client:     client,
+		cpProvider: cpProvider,
+		fence:      fence,
 		runID:      runID,
 		nodeAddr:   nodeAddr,
 		epoch:      epoch,
 		nodeLogKey: runner.NodeLogBlobKey(runID, nodeAddr, epoch),
+		runSeg:     sanitizeRunSegment(runID),
+		nodeSeg:    sanitizeNodeSegment(nodeAddr),
+	}
+	return presigned.New(presigned.Options{Minter: minter, PutMinter: minter})
+}
+
+func newDaprTaskScopedStore(
+	cpProvider func() daprclient.Client,
+	fence *assignmentEpochFence,
+	runID, nodeAddr string,
+	epoch uint64,
+) (blob.Store, error) {
+	if strings.TrimSpace(runID) == "" || strings.TrimSpace(nodeAddr) == "" || epoch == 0 {
+		return nil, errors.New("task blob scope requires run_id, node_addr and a non-zero epoch")
+	}
+	minter := &daprTaskBlobMinter{
+		cpProvider: cpProvider,
+		fence:      fence,
+		runID:      runID,
+		nodeAddr:   nodeAddr,
+		epoch:      epoch,
 	}
 	return presigned.New(presigned.Options{Minter: minter, PutMinter: minter})
 }
 
 type taskScopedBlobMinter struct {
 	client     presignBlobClient
+	cpProvider func() daprclient.Client
+	fence      *assignmentEpochFence
 	runID      string
 	nodeAddr   string
 	epoch      uint64
 	nodeLogKey string
-}
-
-func (m *taskScopedBlobMinter) authorize(key string) error {
-	if err := blob.ValidateKey(key); err != nil {
-		return err
-	}
-	if key == m.nodeLogKey {
-		return nil
-	}
-	return fmt.Errorf("task blob key %q is not authorized for (%s, %s, epoch %d)", key, m.runID, m.nodeAddr, m.epoch)
+	runSeg     string
+	nodeSeg    string
 }
 
 func (m *taskScopedBlobMinter) MintGetURL(ctx context.Context, key string) (blob.PresignedURL, error) {
@@ -98,8 +188,23 @@ func (m *taskScopedBlobMinter) MintPutURL(ctx context.Context, key, sha256Hex st
 }
 
 func (m *taskScopedBlobMinter) presign(ctx context.Context, key, method, sha256Hex string, sizeBytes int64) (blob.PresignedURL, error) {
-	if err := m.authorize(key); err != nil {
+	method = strings.ToUpper(strings.TrimSpace(method))
+	if err := validateTaskBlobRequest(key, method, sha256Hex, sizeBytes); err != nil {
 		return blob.PresignedURL{}, err
+	}
+	if err := m.fence.check(m.runID, m.nodeAddr, m.epoch); err != nil {
+		return blob.PresignedURL{}, err
+	}
+	localAllowed, hardDenied := m.localAllow(key, method)
+	if hardDenied {
+		return blob.PresignedURL{}, fmt.Errorf("%w: task blob key %q is not authorized for (%s, %s, epoch %d)", blob.ErrInvalidKey, key, m.runID, m.nodeAddr, m.epoch)
+	}
+	approved, unavailable, err := m.authorizeWithControlPlane(ctx, key, method, sha256Hex, sizeBytes)
+	if err != nil {
+		return blob.PresignedURL{}, err
+	}
+	if !approved && (!localAllowed || !unavailable) {
+		return blob.PresignedURL{}, fmt.Errorf("%w: task blob key %q is not authorized for (%s, %s, epoch %d)", blob.ErrInvalidKey, key, m.runID, m.nodeAddr, m.epoch)
 	}
 	resp, err := m.client.PresignBlob(ctx, nibclient.PresignBlobRequest{
 		Key:       key,
@@ -119,4 +224,245 @@ func (m *taskScopedBlobMinter) presign(ctx context.Context, key, method, sha256H
 		ExpiresAt: resp.ExpiresAt,
 		Headers:   resp.Headers,
 	}, nil
+}
+
+func validateTaskBlobRequest(key, method, sha256Hex string, sizeBytes int64) error {
+	if err := blob.ValidateKey(key); err != nil {
+		return err
+	}
+	switch method {
+	case http.MethodGet, http.MethodHead:
+		return nil
+	case http.MethodPut:
+		if !blob.IsValidSHA256Hex(sha256Hex) || sizeBytes < 0 {
+			return fmt.Errorf("%w: PUT requires a valid sha256 and non-negative size", blob.ErrInvalidKey)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: method %q is not supported", blob.ErrInvalidKey, method)
+	}
+}
+
+func (m *taskScopedBlobMinter) authorizeWithControlPlane(ctx context.Context, key, method, sha256Hex string, sizeBytes int64) (bool, bool, error) {
+	if m.cpProvider == nil {
+		return false, true, nil
+	}
+	approved, unavailable, err := invokeScopedMintCheck(ctx, m.cpProvider, m.runID, m.nodeAddr, m.epoch, key, method, sha256Hex, sizeBytes)
+	if err != nil {
+		return false, unavailable, err
+	}
+	return approved, unavailable, nil
+}
+
+func invokeScopedMintCheck(
+	ctx context.Context,
+	provider func() daprclient.Client,
+	runID, nodeAddr string,
+	epoch uint64,
+	key, method, sha256Hex string,
+	sizeBytes int64,
+) (approved bool, unavailable bool, err error) {
+	defer func() {
+		if recover() != nil {
+			approved = false
+			unavailable = true
+			err = nil
+		}
+	}()
+	client := provider()
+	if client == nil {
+		return false, true, nil
+	}
+	cp, cpErr := runpkg.NewRemoteNodeControlPlaneForNode(client, runID, nodeAddr, epoch)
+	if cpErr != nil {
+		return false, false, cpErr
+	}
+	_, mintErr := cp.MintScopedBlobURL(ctx, runpkg.MintScopedBlobURLReq{
+		Epoch:     epoch,
+		Method:    method,
+		Key:       key,
+		SHA256:    sha256Hex,
+		SizeBytes: sizeBytes,
+	})
+	if mintErr != nil {
+		if isControlPlaneMethodUnavailable(mintErr) {
+			return false, true, nil
+		}
+		return false, false, mintErr
+	}
+	return true, false, nil
+}
+
+func isControlPlaneMethodUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "method") && (strings.Contains(msg, "not found") || strings.Contains(msg, "unknown") || strings.Contains(msg, "not implemented"))
+}
+
+func (m *taskScopedBlobMinter) localAllow(key, method string) (allowed bool, hardDenied bool) {
+	if key == m.nodeLogKey {
+		return true, false
+	}
+	ownLogPrefix := "runs/" + m.runSeg + "/logs/"
+	if strings.HasPrefix(key, ownLogPrefix) {
+		return false, true
+	}
+	ownCheckpointPrefix := "runs/" + m.runSeg + "/checkpoints/"
+	if strings.HasPrefix(key, ownCheckpointPrefix) {
+		suffix := strings.TrimPrefix(key, ownCheckpointPrefix)
+		slash := strings.IndexByte(suffix, '/')
+		if slash <= 0 {
+			return false, true
+		}
+		segment := suffix[:slash]
+		name := suffix[slash+1:]
+		if segment != m.nodeSeg {
+			return false, true
+		}
+		objectEpoch, ok := checkpointObjectEpoch(name)
+		if !ok {
+			return false, true
+		}
+		if method == http.MethodPut && objectEpoch != m.epoch {
+			return false, true
+		}
+		return true, false
+	}
+	ownArtifactPrefix := "runs/" + m.runSeg + "/artifacts/"
+	if strings.HasPrefix(key, ownArtifactPrefix) {
+		name := strings.TrimPrefix(key, ownArtifactPrefix)
+		if method == http.MethodPut {
+			if isArtifactObjectName(name) {
+				return true, false
+			}
+			return false, true
+		}
+		return false, false
+	}
+	if method == http.MethodPut {
+		return false, true
+	}
+	if strings.HasPrefix(key, "runs/"+m.runSeg+"/plan/") {
+		suffix := strings.TrimPrefix(key, "runs/"+m.runSeg+"/plan/")
+		if suffix != "" && !strings.Contains(suffix, "/") {
+			return true, false
+		}
+		return false, true
+	}
+	return false, false
+}
+
+type daprTaskBlobMinter struct {
+	cpProvider func() daprclient.Client
+	fence      *assignmentEpochFence
+	runID      string
+	nodeAddr   string
+	epoch      uint64
+}
+
+func (m *daprTaskBlobMinter) MintGetURL(ctx context.Context, key string) (blob.PresignedURL, error) {
+	return m.mint(ctx, key, http.MethodGet, "", 0)
+}
+
+func (m *daprTaskBlobMinter) MintHeadURL(ctx context.Context, key string) (blob.PresignedURL, error) {
+	return m.mint(ctx, key, http.MethodHead, "", 0)
+}
+
+func (m *daprTaskBlobMinter) MintPutURL(ctx context.Context, key, sha256Hex string, sizeBytes int64) (blob.PresignedURL, error) {
+	return m.mint(ctx, key, http.MethodPut, sha256Hex, sizeBytes)
+}
+
+func (m *daprTaskBlobMinter) mint(ctx context.Context, key, method, sha256Hex string, sizeBytes int64) (got blob.PresignedURL, err error) {
+	method = strings.ToUpper(strings.TrimSpace(method))
+	if err := validateTaskBlobRequest(key, method, sha256Hex, sizeBytes); err != nil {
+		return blob.PresignedURL{}, err
+	}
+	if err := m.fence.check(m.runID, m.nodeAddr, m.epoch); err != nil {
+		return blob.PresignedURL{}, err
+	}
+	if m.cpProvider == nil {
+		return blob.PresignedURL{}, errors.New("no control plane configured for task blob minting")
+	}
+	defer func() {
+		if recover() != nil {
+			got = blob.PresignedURL{}
+			err = errors.New("control plane unavailable for task blob minting")
+		}
+	}()
+	client := m.cpProvider()
+	if client == nil {
+		return blob.PresignedURL{}, errors.New("control plane unavailable for task blob minting")
+	}
+	cp, cpErr := runpkg.NewRemoteNodeControlPlaneForNode(client, m.runID, m.nodeAddr, m.epoch)
+	if cpErr != nil {
+		return blob.PresignedURL{}, cpErr
+	}
+	return cp.MintScopedBlobURL(ctx, runpkg.MintScopedBlobURLReq{
+		Epoch:     m.epoch,
+		Method:    method,
+		Key:       key,
+		SHA256:    sha256Hex,
+		SizeBytes: sizeBytes,
+	})
+}
+
+func checkpointObjectEpoch(name string) (uint64, bool) {
+	match := checkpointObjectRe.FindStringSubmatch(name)
+	if len(match) != 3 {
+		return 0, false
+	}
+	epoch, err := strconv.ParseUint(match[2], 10, 64)
+	if err != nil || epoch == 0 {
+		return 0, false
+	}
+	return epoch, true
+}
+
+func isArtifactObjectName(name string) bool {
+	return name != "" && !strings.Contains(name, "/") && strings.HasSuffix(name, ".zip")
+}
+
+func sanitizeRunSegment(runID string) string {
+	var b strings.Builder
+	for _, r := range runID {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+			continue
+		}
+		if b.Len() > 0 && !strings.HasSuffix(b.String(), "-") {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-_")
+	if out == "" {
+		return "run"
+	}
+	return out
+}
+
+func sanitizeNodeSegment(nodeAddr string) string {
+	var b strings.Builder
+	for _, r := range nodeAddr {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+			continue
+		}
+		if b.Len() > 0 && !strings.HasSuffix(b.String(), "_") {
+			b.WriteByte('_')
+		}
+	}
+	prefix := strings.Trim(b.String(), "_-")
+	if prefix == "" {
+		prefix = "node"
+	}
+	if len(prefix) > 64 {
+		prefix = strings.TrimRight(prefix[:64], "_-")
+		if prefix == "" {
+			prefix = "node"
+		}
+	}
+	sum := sha256.Sum256([]byte(nodeAddr))
+	return prefix + "_" + hex.EncodeToString(sum[:4])
 }
