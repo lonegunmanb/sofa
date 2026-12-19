@@ -730,7 +730,9 @@ func (s *Server) handleCreateDecision(w http.ResponseWriter, r *http.Request) {
 	}
 	decision := client.Decision{
 		ID: req.ID, OwnerRef: req.OwnerRef, TaskID: req.TaskID, Generation: req.Generation,
-		Status: DecisionStatusPending, Prompt: req.Prompt, CreatedAt: s.now(),
+		Status: DecisionStatusPending, Prompt: req.Prompt,
+		Metadata: append(json.RawMessage(nil), req.Metadata...),
+		CreatedAt: s.now(),
 	}
 	if err := store.Save(r.Context(), decision); err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "DECISION_STORE_ERROR", err.Error())

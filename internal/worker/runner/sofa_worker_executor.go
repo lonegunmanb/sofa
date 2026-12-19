@@ -1766,6 +1766,10 @@ func (e *SofaWorkerExecutor) prepareRun(ctx context.Context, task nibworker.Assi
 	baseEngine := e.baseSandboxEngine(gitAdapter)
 	sandboxEngine := e.resolveSandboxEngine(baseEngine, proxy)
 	launcher := e.resolveSessionLauncher(proxy)
+	if directive := extractArbitrationDirective(task.DecisionAnswer); directive != nil {
+		payload.ArbitrationDirective = directive
+		payload.ArbitrationCompleted = true
+	}
 	controlPlane, err := e.resolveControlPlane(ctx, task, payload, rt, scope, secretAccess)
 	if err != nil {
 		if cleanup != nil {
@@ -2027,8 +2031,10 @@ func (e *SofaWorkerExecutor) resolveControlPlane(ctx context.Context, task nibwo
 	if err := importAssignedCheckpoint(ctx, task, rt, base); err != nil {
 		return nil, err
 	}
-	if err := enqueueDecisionAnswer(base, task.DecisionAnswer, "decision-"+task.TaskID, session.InterjectionTargetWorker); err != nil {
-		return nil, err
+	if extractArbitrationDirective(task.DecisionAnswer) == nil {
+		if err := enqueueDecisionAnswer(base, task.DecisionAnswer, "decision-"+task.TaskID, session.InterjectionTargetWorker); err != nil {
+			return nil, err
+		}
 	}
 	if err := drainRuntimeDecisions(ctx, rt.Decisions(), base, task.TaskID, session.InterjectionTargetWorker); err != nil {
 		return nil, err
@@ -2331,9 +2337,57 @@ type workerOutcomeEvent struct {
 	FallbackReason  string                   `json:"fallback_reason,omitempty"`
 	PauseReason     string                   `json:"pause_reason,omitempty"`
 	FailureReason   string                   `json:"failure_reason,omitempty"`
-	DecisionRequest *session.DecisionRequest `json:"decision_request,omitempty"`
-	OutcomeDigest   string                   `json:"outcome_digest"`
-	FinishedAt      time.Time                `json:"finished_at"`
+	DecisionRequest     *session.DecisionRequest    `json:"decision_request,omitempty"`
+	ArbitrationDecision *ArbitrationDecisionPayload `json:"arbitration_decision,omitempty"`
+	OutcomeDigest       string                      `json:"outcome_digest"`
+	FinishedAt          time.Time                   `json:"finished_at"`
+}
+
+func extractArbitrationDirective(raw json.RawMessage) *ArbitrationResumeDirective {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed[0] != '{' {
+		return nil
+	}
+	var env struct {
+		ArbitrationDirective *ArbitrationResumeDirective `json:"arbitration_directive,omitempty"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &env); err != nil || env.ArbitrationDirective == nil {
+		return nil
+	}
+	if strings.TrimSpace(string(env.ArbitrationDirective.Action)) == "" {
+		return nil
+	}
+	return env.ArbitrationDirective
+}
+
+func scrubArbitrationDecisionStrict(secrets nibworker.SecretAccess, in *ArbitrationDecisionPayload) *ArbitrationDecisionPayload {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.RouteReason = scrubStrictSecretMessage(secrets, in.RouteReason)
+	out.SplitReason = scrubStrictSecretMessage(secrets, in.SplitReason)
+	out.QCSummary = scrubStrictSecretMessage(secrets, in.QCSummary)
+	if len(in.FailedCriteria) > 0 {
+		out.FailedCriteria = make([]string, len(in.FailedCriteria))
+		for i, c := range in.FailedCriteria {
+			out.FailedCriteria[i] = scrubStrictSecretMessage(secrets, c)
+		}
+	}
+	if in.Expert1 != nil {
+		cp := *in.Expert1
+		cp.Summary = scrubStrictSecretMessage(secrets, cp.Summary)
+		cp.RemediationPlan = scrubStrictSecretMessage(secrets, cp.RemediationPlan)
+		out.Expert1 = &cp
+	}
+	if in.Expert2 != nil {
+		cp := *in.Expert2
+		cp.Summary = scrubStrictSecretMessage(secrets, cp.Summary)
+		cp.RemediationPlan = scrubStrictSecretMessage(secrets, cp.RemediationPlan)
+		out.Expert2 = &cp
+	}
+	out.ResultJSON = scrubStrictRawMessage(secrets, in.ResultJSON, false)
+	return &out
 }
 
 func emitWorkerOutcome(ctx context.Context, sink nibworker.EventSink, bundle *workerRunBundle, outcome NodeOutcome, status model.TaskStatus, digest string, refs []model.ArtifactRef) {
@@ -2356,8 +2410,9 @@ func emitWorkerOutcome(ctx context.Context, sink nibworker.EventSink, bundle *wo
 		FallbackReason:  scrubStrictSecretMessage(bundle.secrets, outcome.FallbackReason),
 		PauseReason:     scrubStrictSecretMessage(bundle.secrets, outcome.PauseReason),
 		FailureReason:   scrubStrictSecretMessage(bundle.secrets, outcome.FailureReason),
-		DecisionRequest: scrubDecisionRequestStrict(bundle.secrets, outcome.DecisionRequest),
-		OutcomeDigest:   digest,
+		DecisionRequest:     scrubDecisionRequestStrict(bundle.secrets, outcome.DecisionRequest),
+		ArbitrationDecision: scrubArbitrationDecisionStrict(bundle.secrets, outcome.ArbitrationDecision),
+		OutcomeDigest:       digest,
 		FinishedAt:      time.Now().UTC(),
 	}
 	data, err := json.Marshal(event)

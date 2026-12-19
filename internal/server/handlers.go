@@ -2784,7 +2784,7 @@ func (s *Server) answerNibDecision(ctx context.Context, req RespondDecisionReque
 	if err := validateNibDecisionResponse(card, req); err != nil {
 		return nil, true, wrapNibProxyError(badRequestAPIError(err.Error()))
 	}
-	resp, apiErr := proxy.submitDecisionAnswer(ctx, *decision, req)
+	resp, apiErr := proxy.submitDecisionAnswer(ctx, *decision, card, req)
 	if apiErr != nil {
 		return nil, true, wrapNibProxyError(apiErr)
 	}
@@ -2814,10 +2814,15 @@ func (s *Server) answerNibDecision(ctx context.Context, req RespondDecisionReque
 	if answered.NodeAddr == "" {
 		answered.NodeAddr = card.NodeAddr
 	}
+	autoResumed := false
+	var resumedStatus nibmodel.TaskStatus
 	if taskID := strings.TrimSpace(resolved.TaskID); taskID != "" {
+		if resp.Accepted {
+			autoResumed, resumedStatus = proxy.resumeTaskAfterDecision(ctx, taskID, resolved.Generation, resolved.ID)
+		}
 		proxy.invalidateTask(taskID)
 	}
-	return buildNibDecisionResolution(ctx, proxy, resolved, answered, req, st, resp.Accepted), true, nil
+	return buildNibDecisionResolution(ctx, proxy, resolved, answered, req, st, resp.Accepted, autoResumed, resumedStatus), true, nil
 }
 
 func validateNibDecisionPreconditions(decision nibclient.Decision, st *run.GetRunStateResp) error {
@@ -2889,12 +2894,18 @@ func buildNibDecisionResolution(
 	req RespondDecisionRequest,
 	st *run.GetRunStateResp,
 	accepted bool,
+	autoResumed bool,
+	resumedStatus nibmodel.TaskStatus,
 ) *DecisionResolution {
 	if strings.TrimSpace(resolved.TaskID) == "" {
 		return buildNibTrapDecisionResolution(resolved, answered, req, st, accepted)
 	}
 	status := run.StatusWaitingHuman
-	if taskResp, apiErr := proxy.getTask(ctx, resolved.TaskID, resolved.Generation); apiErr == nil &&
+	if autoResumed {
+		if mapped, ok := nibTaskStatusToNodeStatus(resumedStatus); ok {
+			status = mapped
+		}
+	} else if taskResp, apiErr := proxy.getTask(ctx, resolved.TaskID, resolved.Generation); apiErr == nil &&
 		taskResp != nil && taskResp.Found {
 		if mapped, ok := nibTaskStatusToNodeStatus(taskResp.Status); ok {
 			status = mapped
@@ -2915,7 +2926,7 @@ func buildNibDecisionResolution(
 			Card:        &answered,
 			Epoch:       epoch,
 			Status:      status,
-			AutoResumed: false,
+			AutoResumed: autoResumed,
 		},
 	}
 }

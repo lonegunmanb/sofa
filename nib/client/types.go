@@ -155,6 +155,7 @@ type Decision struct {
 	Generation uint64          `json:"generation,omitempty"`
 	Status     string          `json:"status"`
 	Prompt     string          `json:"prompt,omitempty"`
+	Metadata   json.RawMessage `json:"metadata,omitempty"`
 	Answer     json.RawMessage `json:"answer,omitempty"`
 	CreatedAt  time.Time       `json:"created_at,omitempty"`
 	AnsweredAt time.Time       `json:"answered_at,omitempty"`
@@ -164,11 +165,12 @@ type Decision struct {
 // empty the decision is a pure control-plane Human Trap and OwnerRef must be
 // valid.
 type CreateDecisionRequest struct {
-	ID         string         `json:"id,omitempty"`
-	OwnerRef   model.OwnerRef `json:"owner_ref"`
-	TaskID     string         `json:"task_id,omitempty"`
-	Generation uint64         `json:"generation,omitempty"`
-	Prompt     string         `json:"prompt,omitempty"`
+	ID         string          `json:"id,omitempty"`
+	OwnerRef   model.OwnerRef  `json:"owner_ref"`
+	TaskID     string          `json:"task_id,omitempty"`
+	Generation uint64          `json:"generation,omitempty"`
+	Prompt     string          `json:"prompt,omitempty"`
+	Metadata   json.RawMessage `json:"metadata,omitempty"`
 }
 
 // DecisionFilter narrows GET /api/v1/decisions. Empty fields are ignored.

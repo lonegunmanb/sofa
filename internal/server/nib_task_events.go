@@ -97,7 +97,7 @@ func (s *Server) nibTaskEventClock() time.Time {
 	return time.Now().UTC()
 }
 
-func (s *Server) handleNibTaskEvent(_ context.Context, event task.TaskEvent) error {
+func (s *Server) handleNibTaskEvent(ctx context.Context, event task.TaskEvent) error {
 	if s == nil {
 		return nil
 	}
@@ -110,8 +110,11 @@ func (s *Server) handleNibTaskEvent(_ context.Context, event task.TaskEvent) err
 		s.invalidateRunCache(stored.RunID)
 	}
 	s.publishNibTaskLog(stored)
-	if stored.Type == task.TaskEventTaskStarted {
+	switch stored.Type {
+	case task.TaskEventTaskStarted:
 		s.publishNibTaskRunningStatus(stored)
+	case "sofa.worker.outcome":
+		s.handleNibWorkerOutcomeDecision(ctx, stored)
 	}
 	return nil
 }
@@ -148,6 +151,10 @@ func (s *Server) publishNibTaskLog(event task.TaskEvent) {
 }
 
 func (s *Server) publishNibTaskRunningStatus(event task.TaskEvent) {
+	s.publishNibTaskStatus(event, run.StatusRunning)
+}
+
+func (s *Server) publishNibTaskStatus(event task.TaskEvent, status run.NodeStatus) {
 	if s == nil || s.hub == nil || strings.TrimSpace(event.RunID) == "" || strings.TrimSpace(event.NodeAddr) == "" {
 		return
 	}
@@ -161,7 +168,7 @@ func (s *Server) publishNibTaskRunningStatus(event task.TaskEvent) {
 		Kind:     "node_status",
 		RunID:    event.RunID,
 		NodeAddr: event.NodeAddr,
-		Status:   string(run.StatusRunning),
+		Status:   string(status),
 		Epoch:    event.Epoch,
 	})
 	if err != nil {

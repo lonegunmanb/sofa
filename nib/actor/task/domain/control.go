@@ -42,12 +42,31 @@ func WaitHuman(st *State, req *tasktypes.WaitHumanReq, now time.Time) (WaitHuman
 	if rec.Generation != req.Generation || strings.TrimSpace(req.DecisionID) == "" {
 		return WaitHumanRejected, &tasktypes.WaitHumanResp{Status: rec.Status, Reason: "identity or decision_id mismatch"}
 	}
-	if rec.Status.IsTerminal() || rec.Status == model.TaskStatusPausing || rec.Status == model.TaskStatusPaused {
+	if rec.Status.IsTerminal() || rec.Status == model.TaskStatusPaused {
 		return WaitHumanRejected, &tasktypes.WaitHumanResp{Status: rec.Status, Reason: "task cannot wait for a human decision from its current status"}
+	}
+	if rec.Status == model.TaskStatusPausing {
+		if !rec.WaitForHumanAfterRelease {
+			return WaitHumanRejected, &tasktypes.WaitHumanResp{Status: rec.Status, Reason: "task cannot wait for a human decision from its current status"}
+		}
+		if rec.PendingDecisionID == req.DecisionID {
+			return WaitHumanDuplicate, &tasktypes.WaitHumanResp{Accepted: true, Duplicate: true, Status: rec.Status}
+		}
+		if rec.PendingDecisionID != "" {
+			return WaitHumanRejected, &tasktypes.WaitHumanResp{Status: rec.Status, Reason: "task is already waiting on a different decision"}
+		}
+		rec.PendingDecisionID = req.DecisionID
+		rec.UpdatedAt = now.UTC()
+		return WaitHumanAccepted, &tasktypes.WaitHumanResp{Accepted: true, Status: rec.Status}
 	}
 	if rec.Status == model.TaskStatusWaitingHuman {
 		if rec.PendingDecisionID == req.DecisionID {
 			return WaitHumanDuplicate, &tasktypes.WaitHumanResp{Accepted: true, Duplicate: true, Status: rec.Status}
+		}
+		if rec.PendingDecisionID == "" {
+			rec.PendingDecisionID = req.DecisionID
+			rec.UpdatedAt = now.UTC()
+			return WaitHumanAccepted, &tasktypes.WaitHumanResp{Accepted: true, Status: rec.Status}
 		}
 		return WaitHumanRejected, &tasktypes.WaitHumanResp{Status: rec.Status, Reason: "task is already waiting on a different decision"}
 	}
