@@ -4,9 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
-	"sync"
-	"time"
 )
 
 // KeyLister is implemented by stores that can enumerate keys under a prefix.
@@ -115,116 +112,6 @@ func (g *GC) SweepPrefix(ctx context.Context, prefix string) (GCResult, error) {
 		return GCResult{}, fmt.Errorf("blob gc: list %q: %w", prefix, err)
 	}
 	return g.Sweep(ctx, keys)
-}
-
-// LoopOptions configures a periodic garbage-collection loop.
-type LoopOptions struct {
-	// Interval is the time between sweeps. A non-positive interval disables sweeping while the
-	// loop keeps waiting for context cancellation.
-	Interval time.Duration
-	// Prefix restricts sweeps to keys beginning with Prefix.
-	Prefix string
-	// OnResult, when set, observes every successful sweep.
-	OnResult func(GCResult)
-	// OnError, when set, observes every failed sweep. Context cancellation is not reported.
-	OnError func(error)
-}
-
-// Run sweeps Prefix every Interval tick until ctx is canceled. It returns nil on graceful
-// cancellation.
-func (g *GC) Run(ctx context.Context, opts LoopOptions) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if opts.Interval <= 0 {
-		<-ctx.Done()
-		return nil
-	}
-	ticker := time.NewTicker(opts.Interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-			g.runSweep(ctx, opts)
-		}
-	}
-}
-
-func (g *GC) runSweep(ctx context.Context, opts LoopOptions) {
-	result, err := g.SweepPrefix(ctx, opts.Prefix)
-	if err != nil {
-		if ctx.Err() != nil {
-			return
-		}
-		if opts.OnError != nil {
-			opts.OnError(err)
-		}
-		return
-	}
-	if opts.OnResult != nil {
-		opts.OnResult(result)
-	}
-}
-
-// StartPeriodicGC validates the collector and starts Run in the background. The returned stop
-// function cancels the loop and blocks until it has exited, giving callers graceful shutdown.
-func StartPeriodicGC(ctx context.Context, store Store, protector Protector, opts LoopOptions) (func(), error) {
-	collector, err := NewGC(store, protector)
-	if err != nil {
-		return nil, err
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	loopCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = collector.Run(loopCtx, opts)
-	}()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			cancel()
-			<-done
-		})
-	}, nil
-}
-
-type artifactGCProtector struct {
-	pins  Protector
-	guard KeyGuardProvider
-}
-
-// ArtifactGCProtector restricts deletion to artifact blobs under runs/<run>/artifacts/ and
-// defers those keys to pins. Durable plan, checkpoint, log and decision blobs outside the
-// artifacts namespace are always protected from GC.
-func ArtifactGCProtector(pins Protector) Protector {
-	if pins == nil {
-		return nil
-	}
-	guard, _ := pins.(KeyGuardProvider)
-	return artifactGCProtector{pins: pins, guard: guard}
-}
-
-func (p artifactGCProtector) IsProtected(key string) bool {
-	if !isArtifactBlobKey(key) {
-		return true
-	}
-	return p.pins.IsProtected(key)
-}
-
-func (p artifactGCProtector) KeyGuard() *KeyGuard {
-	if p.guard == nil {
-		return nil
-	}
-	return p.guard.KeyGuard()
-}
-
-func isArtifactBlobKey(key string) bool {
-	return strings.HasPrefix(key, "runs/") && strings.Contains(key, "/artifacts/")
 }
 
 var _ KeyLister = (*LocalStore)(nil)

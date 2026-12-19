@@ -14,6 +14,7 @@ import (
 	"github.com/dapr/go-sdk/service/common"
 	"github.com/spf13/cobra"
 
+	"github.com/lonegunmanb/sofa/internal/cli/blobgc"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/daprhost"
@@ -43,6 +44,8 @@ type serverConfig struct {
 	redisTLS           bool
 	dev                bool
 	blob               blobFlags
+	blobGCInterval     time.Duration
+	blobGCPrefix       string
 }
 
 type serverBase struct {
@@ -84,8 +87,34 @@ func newServerCommand() *cobra.Command {
 	cmd.Flags().StringVar(&cfg.redisPassword, "redis-password", envDefault("NIB_REDIS_PASSWORD"), "Redis password for cluster pubsub.redis (env: NIB_REDIS_PASSWORD)")
 	cmd.Flags().BoolVar(&cfg.redisTLS, "redis-tls", false, "enable TLS for cluster pubsub.redis")
 	cmd.Flags().BoolVar(&cfg.dev, "dev", false, "allow tokenless loopback development mode")
+	cmd.Flags().DurationVar(&cfg.blobGCInterval, "blob-gc-interval", time.Hour, "periodic blob garbage collection interval (0 disables)")
+	cmd.Flags().StringVar(&cfg.blobGCPrefix, "blob-gc-prefix", "runs/", "blob key prefix eligible for garbage collection")
 	bindBlobFlags(cmd, &cfg.blob)
 	return cmd
+}
+
+func startServerBlobGC(
+	ctx context.Context,
+	store blob.Store,
+	pins artifact.PinStore,
+	cfg serverConfig,
+	cmd *cobra.Command,
+) (func(), error) {
+	if cfg.blobGCInterval <= 0 {
+		return func() {}, nil
+	}
+	var onError func(error)
+	if cmd != nil && cmd.ErrOrStderr() != nil {
+		errOut := cmd.ErrOrStderr()
+		onError = func(err error) {
+			_, _ = fmt.Fprintf(errOut, "nib server: warning: blob gc sweep failed: %v\n", err)
+		}
+	}
+	return blobgc.Start(ctx, store, pins, blobgc.Options{
+		Interval: cfg.blobGCInterval,
+		Prefix:   cfg.blobGCPrefix,
+		OnError:  onError,
+	})
 }
 
 func runServerCommand(ctx context.Context, cmd *cobra.Command, cfg serverConfig) error {
@@ -151,10 +180,15 @@ func runManagedServer(ctx context.Context, cmd *cobra.Command, cfg serverConfig,
 	base.appToken = mgr.AppAPIToken()
 	var clientRef atomic.Pointer[daprclient.Client]
 	provider := clientProvider(&clientRef)
-	srv, dispatcher, err := newServerBundle(cfg, base, provider)
+	srv, dispatcher, pinStore, err := newServerBundle(cfg, base, provider)
 	if err != nil {
 		return err
 	}
+	stopBlobGC, err := startServerBlobGC(ctx, base.blobStore, pinStore, cfg, cmd)
+	if err != nil {
+		return fmt.Errorf("initialize blob garbage collector: %w", err)
+	}
+	defer stopBlobGC()
 	if err := srv.StartInternal(ctx); err != nil {
 		return fmt.Errorf("start internal server: %w", err)
 	}
@@ -196,11 +230,17 @@ func runExternalServer(ctx context.Context, cmd *cobra.Command, cfg serverConfig
 	clientRef.Store(&client)
 	base.internalAddr = internalAddr
 	base.appToken = cfg.appAPIToken
-	srv, dispatcher, err := newServerBundle(cfg, base, clientProvider(&clientRef))
+	srv, dispatcher, pinStore, err := newServerBundle(cfg, base, clientProvider(&clientRef))
 	if err != nil {
 		client.Close()
 		return err
 	}
+	stopBlobGC, err := startServerBlobGC(ctx, base.blobStore, pinStore, cfg, cmd)
+	if err != nil {
+		client.Close()
+		return fmt.Errorf("initialize blob garbage collector: %w", err)
+	}
+	defer stopBlobGC()
 	if err := srv.StartInternal(ctx); err != nil {
 		client.Close()
 		return fmt.Errorf("start internal server: %w", err)
@@ -214,16 +254,16 @@ func runExternalServer(ctx context.Context, cmd *cobra.Command, cfg serverConfig
 	return stopServer(srv, nil, client)
 }
 
-func newServerBundle(cfg serverConfig, base serverBase, provider server.DaprClientProvider) (*server.Server, *server.Dispatcher, error) {
+func newServerBundle(cfg serverConfig, base serverBase, provider server.DaprClientProvider) (*server.Server, *server.Dispatcher, artifact.PinStore, error) {
 	pinStore, err := artifact.NewFilePinStore(filepath.Join(base.stateDir, "artifact-pins.json"))
 	if err != nil {
-		return nil, nil, fmt.Errorf("initialize artifact pin store: %w", err)
+		return nil, nil, nil, fmt.Errorf("initialize artifact pin store: %w", err)
 	}
 	var decisionStore server.DecisionStore
 	if strings.TrimSpace(base.stateDir) != "" {
 		decisionStore, err = server.NewFileDecisionStoreWithClock(filepath.Join(base.stateDir, "nib-decisions.json"), base.clock)
 		if err != nil {
-			return nil, nil, fmt.Errorf("initialize decision store: %w", err)
+			return nil, nil, nil, fmt.Errorf("initialize decision store: %w", err)
 		}
 	} else {
 		decisionStore = server.NewMemoryDecisionStore(base.clock)
@@ -251,9 +291,9 @@ func newServerBundle(cfg serverConfig, base serverBase, provider server.DaprClie
 		},
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("create nib server: %w", err)
+		return nil, nil, nil, fmt.Errorf("create nib server: %w", err)
 	}
-	return srv, dispatcher, nil
+	return srv, dispatcher, pinStore, nil
 }
 
 func stopServer(srv *server.Server, mgr *daprhost.Manager, client daprclient.Client) error {

@@ -46,8 +46,9 @@ func newPresignTestStore(t *testing.T) *Store {
 		o.UsePathStyle = true
 		o.BaseEndpoint = aws.String(cfg.Endpoint)
 	})
-	store, err := newStoreWithPresignClient(cfg, client, awss3.NewPresignClient(client))
+	store, err := newStoreWithClient(cfg, client)
 	require.NoError(t, err)
+	store.presign = awss3.NewPresignClient(client)
 	return store
 }
 
