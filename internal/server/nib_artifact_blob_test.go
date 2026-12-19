@@ -14,12 +14,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/nib/artifact"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	nibclient "github.com/lonegunmanb/sofa/nib/client"
+	nibserver "github.com/lonegunmanb/sofa/nib/server"
 	"github.com/stretchr/testify/require"
 )
 
@@ -367,6 +369,22 @@ func TestIssue114_Adversarial(t *testing.T) {
 			wantStatus: http.StatusInternalServerError,
 		},
 		{
+			name: "negative malformed signed URL does not expose capability",
+			setup: func(t *testing.T, _ *issue114BlobServer, _ string) (server.NibClient, blob.Store, *issue114FakeNibClient) {
+				fake := &issue114FakeNibClient{fn: func(context.Context, nibclient.PresignBlobRequest) (*nibclient.PresignBlobResponse, error) {
+					return &nibclient.PresignBlobResponse{URL: "://invalid?cap=qc114-secret-cap", Method: http.MethodGet}, nil
+				}}
+				return fake, nil, fake
+			},
+			runID: "run-issue114-malformed", artifactID: "art-malformed",
+			wantStatus:     http.StatusInternalServerError,
+			wantPresignKey: "runs/run-issue114-malformed/artifacts/art-malformed.zip",
+			check: func(t *testing.T, _ *http.Response, body string, _ *issue114FakeNibClient, _ *issue114BlobServer) {
+				require.NotContains(t, body, "qc114-secret-cap")
+				require.NotContains(t, body, "cap=")
+			},
+		},
+		{
 			name: "negative entry query traversal is rejected",
 			setup: func(t *testing.T, blobs *issue114BlobServer, baseURL string) (server.NibClient, blob.Store, *issue114FakeNibClient) {
 				key := "runs/run-issue114-dir/artifacts/art-dir.zip"
@@ -409,6 +427,8 @@ func TestIssue114_Adversarial(t *testing.T) {
 				art.Type, art.RelPath, art.SHA256 = "file", "dist/index.html", fileDigest
 			case "art-big":
 				art.Type, art.RelPath, art.SHA256 = "file", "dist/index.html", fileDigest
+			case "art-malformed":
+				art.Type, art.RelPath, art.SHA256 = "file", "dist/index.html", fileDigest
 			}
 			ts := issue114Server(t, nibClient, localStore, tc.runID, art)
 			resp, body := issue114Get(t, ts.URL, tc.runID, tc.artifactID, tc.query)
@@ -438,6 +458,83 @@ func TestIssue114_Adversarial(t *testing.T) {
 }
 
 const dirKey = "runs/run-issue114-dir/artifacts/art-dir.zip"
+
+func TestIssue114_RemoteFetchErrorHidesSignedURL(t *testing.T) {
+	const (
+		runID      = "run-qc114"
+		key        = "runs/run-qc114/artifacts/report.zip"
+		nibToken   = "nib-qc114-token"
+		artifactID = "report"
+	)
+	zipBytes := issue114Zip(t, map[string]string{"payload": `{"ok":true}`})
+	digest := issue114Digest(zipBytes)
+
+	remoteStore, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+	_, err = remoteStore.Put(context.Background(), key, bytes.NewReader(zipBytes), digest)
+	require.NoError(t, err)
+	emptyLocalStore, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+
+	nibSrv, err := nibserver.New(nibserver.Config{
+		PublicAddr:     "127.0.0.1:0",
+		InternalAddr:   "127.0.0.1:0",
+		APIToken:       nibToken,
+		BlobStore:      remoteStore,
+		BlobSigningKey: []byte("qc114-signing-key"),
+		BlobPresignTTL: 5 * time.Minute,
+	})
+	require.NoError(t, err)
+
+	abortedURL := make(chan string, 1)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/blobs/"+key {
+			if r.URL.Query().Get("cap") == "" {
+				http.Error(w, "missing capability", http.StatusBadRequest)
+				return
+			}
+			signedURL := "http://" + r.Host + r.URL.RequestURI()
+			select {
+			case abortedURL <- signedURL:
+			default:
+			}
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+				return
+			}
+			conn, _, hijackErr := hijacker.Hijack()
+			if hijackErr != nil {
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		nibSrv.PublicHandler().ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	client := nibclient.New(proxy.URL, nibToken)
+	sofia := issue114Server(t, client, emptyLocalStore, runID, artifact.PublishedArtifact{
+		ID:        artifactID,
+		Name:      artifactID,
+		Type:      "file",
+		RelPath:   "reports/data.json",
+		BlobKey:   key,
+		SHA256:    digest,
+		SizeBytes: int64(len(zipBytes)),
+	})
+	resp, body := issue114Get(t, sofia.URL, runID, artifactID, "")
+	require.Equal(t, http.StatusInternalServerError, resp.StatusCode, body)
+	select {
+	case signedURL := <-abortedURL:
+		require.Contains(t, signedURL, "cap=")
+		require.NotContains(t, body, signedURL)
+		require.NotContains(t, body, "?cap=")
+	case <-time.After(time.Second):
+		t.Fatal("expected signed remote blob GET to be aborted")
+	}
+}
 
 func issue114TestArtifact(runID, artifactID string) artifact.PublishedArtifact {
 	key := "runs/" + runID + "/artifacts/" + artifactID + ".zip"

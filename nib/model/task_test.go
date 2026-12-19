@@ -1,10 +1,16 @@
 package model_test
 
 import (
+	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/lonegunmanb/sofa/nib/artifact"
+	"github.com/lonegunmanb/sofa/nib/blob"
 	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/stretchr/testify/require"
 )
@@ -60,21 +66,24 @@ func TestIssue114_Adversarial(t *testing.T) {
 		{name: "positive file artifact", mutate: func(r *model.ArtifactRef) {}},
 		{name: "positive directory artifact", mutate: func(r *model.ArtifactRef) { r.Type = "directory"; r.RelPath = "site" }},
 		{name: "positive nested rel_path", mutate: func(r *model.ArtifactRef) { r.RelPath = "a/b/c.js" }},
+		{name: "positive trailing space matches publisher", mutate: func(r *model.ArtifactRef) { r.RelPath = "report.txt " }},
+		{name: "positive leading space matches publisher", mutate: func(r *model.ArtifactRef) { r.RelPath = " report.txt" }},
+		{name: "positive digit colon matches publisher", mutate: func(r *model.ArtifactRef) { r.RelPath = "1:report.txt" }},
 		{name: "positive legacy empty rel_path", mutate: func(r *model.ArtifactRef) { r.Type = ""; r.RelPath = "" }},
-		{name: "negative parent traversal", mutate: func(r *model.ArtifactRef) { r.RelPath = "../etc/passwd" }, wantErr: true},
+		{name: "negative parent traversal", mutate: func(r *model.ArtifactRef) { r.RelPath = "../report.txt" }, wantErr: true},
 		{name: "negative embedded traversal", mutate: func(r *model.ArtifactRef) { r.RelPath = "dist/../../etc/passwd" }, wantErr: true},
-		{name: "negative absolute path", mutate: func(r *model.ArtifactRef) { r.RelPath = "/etc/passwd" }, wantErr: true},
+		{name: "negative absolute path", mutate: func(r *model.ArtifactRef) { r.RelPath = "/report.txt" }, wantErr: true},
+		{name: "negative alpha drive path", mutate: func(r *model.ArtifactRef) { r.RelPath = "C:report.txt" }, wantErr: true},
 		{name: "negative windows drive path", mutate: func(r *model.ArtifactRef) { r.RelPath = "C:/Windows/win.ini" }, wantErr: true},
 		{name: "negative backslash path", mutate: func(r *model.ArtifactRef) { r.RelPath = `dist\index.html` }, wantErr: true},
 		{name: "negative nul byte path", mutate: func(r *model.ArtifactRef) { r.RelPath = "dist/index.html\x00.png" }, wantErr: true},
+		{name: "negative whitespace only", mutate: func(r *model.ArtifactRef) { r.RelPath = "   " }, wantErr: true},
 		{name: "negative single dot segment", mutate: func(r *model.ArtifactRef) { r.RelPath = "./dist/index.html" }, wantErr: true},
 		{name: "negative embedded dot segment", mutate: func(r *model.ArtifactRef) { r.RelPath = "dist/./index.html" }, wantErr: true},
 		{name: "negative empty segment", mutate: func(r *model.ArtifactRef) { r.RelPath = "dist//index.html" }, wantErr: true},
 		{name: "negative trailing slash", mutate: func(r *model.ArtifactRef) { r.RelPath = "dist/" }, wantErr: true},
 		{name: "negative dot only", mutate: func(r *model.ArtifactRef) { r.RelPath = "." }, wantErr: true},
 		{name: "negative dotdot only", mutate: func(r *model.ArtifactRef) { r.RelPath = ".." }, wantErr: true},
-		{name: "negative leading whitespace", mutate: func(r *model.ArtifactRef) { r.RelPath = " dist/index.html" }, wantErr: true},
-		{name: "negative trailing whitespace", mutate: func(r *model.ArtifactRef) { r.RelPath = "dist/index.html " }, wantErr: true},
 		{name: "negative empty name", mutate: func(r *model.ArtifactRef) { r.Name = " " }, wantErr: true},
 		{name: "negative empty blob_key", mutate: func(r *model.ArtifactRef) { r.BlobKey = "" }, wantErr: true},
 		{name: "negative size", mutate: func(r *model.ArtifactRef) { r.SizeBytes = -1 }, wantErr: true},
@@ -92,6 +101,80 @@ func TestIssue114_Adversarial(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestIssue114PublishedPathsValidateAsTaskInputs(t *testing.T) {
+	t.Parallel()
+	t.Run("synthetic metadata validates on every OS", func(t *testing.T) {
+		t.Parallel()
+		for _, basename := range []string{"report.txt ", "1:report.txt", "report.txt"} {
+			t.Run(basename, func(t *testing.T) {
+				t.Parallel()
+				ref := model.ArtifactRef{
+					Name:    "report",
+					Type:    "file",
+					RelPath: basename,
+					BlobKey: "runs/run-qc114/artifacts/report.zip",
+				}
+				require.NoError(t, taskSpecForInput(ref).Validate())
+			})
+		}
+	})
+
+	tests := []struct {
+		name          string
+		basename      string
+		skipOnWindows bool
+	}{
+		{name: "trailing space", basename: "report.txt ", skipOnWindows: true},
+		{name: "digit colon", basename: "1:report.txt", skipOnWindows: true},
+		{name: "ordinary", basename: "report.txt"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if runtime.GOOS == "windows" && tc.skipOnWindows {
+				t.Skip("fixture filename is not portable on Windows; synthetic metadata coverage runs unconditionally above")
+			}
+			published := publishFixtureArtifact(t, "run-qc114", tc.basename)
+			ref := model.ArtifactRef{
+				Name:      published.Name,
+				Type:      published.Type,
+				RelPath:   published.RelPath,
+				BlobKey:   published.BlobKey,
+				Digest:    published.SHA256,
+				SizeBytes: published.SizeBytes,
+			}
+			require.NoError(t, taskSpecForInput(ref).Validate())
+		})
+	}
+}
+
+func taskSpecForInput(ref model.ArtifactRef) model.TaskSpec {
+	return model.TaskSpec{
+		TaskID:   "consumer",
+		Owner:    model.OwnerRef{Namespace: "sofa", Kind: "sofa.node", ID: "run-qc114"},
+		Executor: "qc.fixture",
+		Payload:  json.RawMessage(`{}`),
+		Inputs:   []model.ArtifactRef{ref},
+	}
+}
+
+func publishFixtureArtifact(t *testing.T, runID, basename string) artifact.PublishedArtifact {
+	t.Helper()
+	artifactsDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(artifactsDir, basename), []byte("preview"), 0o600))
+	store, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+	svc := artifact.NewService(store, artifact.ServiceOptions{})
+	published, err := svc.Publish(context.Background(), runID, artifactsDir, []artifact.Artifact{{
+		Name: "report", Type: "file", Path: basename,
+	}})
+	require.NoError(t, err)
+	require.Len(t, published, 1)
+	require.Equal(t, "file", published[0].Type)
+	require.Equal(t, basename, published[0].RelPath)
+	return published[0]
 }
 
 func validTaskSpec() model.TaskSpec {

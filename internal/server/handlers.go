@@ -3820,7 +3820,7 @@ func (s *Server) handleArtifactContent(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusNotFound, "artifact blob not found")
 			return
 		}
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeJSONError(w, http.StatusInternalServerError, "failed to read artifact blob")
 		return
 	}
 

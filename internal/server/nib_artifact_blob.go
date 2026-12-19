@@ -112,14 +112,14 @@ func (s artifactBlobSource) readRemoteArtifactBlob(ctx context.Context, blobKey,
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, presign.URL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("build remote artifact blob request: %w", err)
+		return nil, fmt.Errorf("build remote artifact blob request %q: invalid signed URL", blobKey)
 	}
 	for key, value := range presign.Headers {
 		req.Header.Set(key, value)
 	}
 	resp, err := s.httpClient().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("fetch remote artifact blob %q: %w", blobKey, err)
+		return nil, fmt.Errorf("fetch remote artifact blob %q: remote fetch failed", blobKey)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotFound {
@@ -133,7 +133,7 @@ func (s artifactBlobSource) readRemoteArtifactBlob(ctx context.Context, blobKey,
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxArtifactPreviewBlobBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read remote artifact blob %q: %w", blobKey, err)
+		return nil, fmt.Errorf("read remote artifact blob %q: remote read failed", blobKey)
 	}
 	if int64(len(data)) > maxArtifactPreviewBlobBytes {
 		return nil, fmt.Errorf("remote artifact blob %q exceeds preview size limit", blobKey)

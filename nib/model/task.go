@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"strconv"
 	"strings"
 )
@@ -267,13 +268,16 @@ func (a ArtifactRef) Validate() error {
 }
 
 func isSafeArtifactRelPath(rel string) bool {
-	if rel == "" || strings.TrimSpace(rel) != rel || strings.HasPrefix(rel, "/") {
+	if strings.TrimSpace(rel) == "" {
 		return false
 	}
 	if strings.ContainsAny(rel, "\\\x00") {
 		return false
 	}
-	if len(rel) >= 2 && rel[1] == ':' {
+	if strings.HasPrefix(rel, "/") || path.IsAbs(rel) {
+		return false
+	}
+	if len(rel) >= 2 && isASCIIAlpha(rel[0]) && rel[1] == ':' {
 		return false
 	}
 	for _, segment := range strings.Split(rel, "/") {
@@ -281,7 +285,15 @@ func isSafeArtifactRelPath(rel string) bool {
 			return false
 		}
 	}
+	cleaned := path.Clean(rel)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return false
+	}
 	return true
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 // TaskSpec is the opaque, secret-reference-only task submitted to nib.
