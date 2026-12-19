@@ -269,10 +269,8 @@ nib/actor/relay/bus.go turnLockedInvoker.InvokeActor # nib substrate API/helper 
 nib/actor/relay/bus.go turnLockedInvoker.acquireTurn # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actor/relay/bus.go turnLockedInvoker.releaseTurn # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actor/task/domain/state.go NewState # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/actorrt/envelope.go MapTrueCount # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actorrt/envelope.go SeqPrepend # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actorrt/envelope.go SeqTail # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
-nib/actorrt/envelope.go SortedKeys # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actorrt/mem_harness.go MemHarness.Fallback # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actorrt/mem_harness.go MemHarness.FallbackDeliveries # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/actorrt/mem_harness.go MemHarness.OutOfOrderDeliveries # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
@@ -387,6 +385,22 @@ nib/server/server.go Server.RelayBus # nib substrate API/helper retained outside
 nib/server/server.go Server.SetAppAPIToken # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/server/server.go Server.Start # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/server/server.go Server.StopPublic # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
+nib/session/gen/turngate/domain/correlate.go BindModifiedArguments # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/manifest.go CheckPauseGate # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/manifest.go EffectiveCategory # pure TurnGate domain compatibility alias retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/manifest.go EvaluateReadOnlyEscalation # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go AppendAdvisoryContext # pure TurnGate domain compatibility alias retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go AppendPendingAdvisory # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go ConsumePendingAdvisory # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go DeliverAdvisories # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go DeliverPendingAdvisory # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go HandoffDenialReason # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go PostCheckpointHandoffGuidance # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go RemoveAdvisoryPart # pure TurnGate domain public API retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go RemovePendingAdvisory # pure TurnGate domain compatibility alias retained for downstream embedders and domain tests
+nib/session/gen/turngate/domain/policy.go advisoryBlockPresent # helper for pure TurnGate domain public advisory APIs retained for domain tests
+nib/session/gen/turngate/domain/policy.go advisoryBlocks # helper for pure TurnGate domain public advisory APIs retained for domain tests
+nib/session/gen/turngate/service.go NewTurnGateLogic # generated TurnGate logic compatibility constructor retained for downstream embedders
 nib/session/read_budget.go IsExemptProtocolTool # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/session/recent_diary.go CheckpointDiaryFromRecord # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products
 nib/session/watchdog.go RetryExecutor.RunTurnWithRetryAndWatchdog # nib substrate API/helper retained outside cmd/sofa and cmd/nib roots for tests and downstream products

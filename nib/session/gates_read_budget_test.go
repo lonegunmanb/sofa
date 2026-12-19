@@ -636,7 +636,7 @@ func TestGateController_EventOnlyAdvisorySurvivesTurnCleanup(t *testing.T) {
 		gates.BeginTurn()
 
 		assert.Empty(t, gates.pendingPostCompletions)
-		assert.Empty(t, gates.inFlightReadMeta)
+		assert.Equal(t, 0, gates.turnGate.activeCount())
 		next, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
 			ToolCallID:     "b",
 			ToolName:       "shell",
@@ -1283,8 +1283,10 @@ func TestGateController_AnonymousPostDoesNotBorrowNamedMetadata(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, third.Allow)
 	assert.Contains(t, third.DenyReason, "Duplicate read")
-	assert.Contains(t, gates.inFlightNonHost, "tc:named-1")
-	assert.Contains(t, gates.inFlightReadMeta, "tc:named-1")
+	_slotNamed1, okNamed1 := gates.turnGate.slotFor("tc:named-1")
+	assert.True(t, okNamed1)
+	assert.Equal(t, "shell", _slotNamed1.toolName)
+	assert.True(t, okNamed1)
 }
 
 func TestGateController_TurnCleanupClearsReadMetadata(t *testing.T) {
@@ -1303,13 +1305,13 @@ func TestGateController_TurnCleanupClearsReadMetadata(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.True(t, pre.Allow)
-	require.Len(t, gates.inFlightReadMeta, 1)
-	require.Contains(t, gates.inFlightReadMeta, "tc:a")
+	require.Equal(t, 1, gates.turnGate.activeCount())
+	_, okSlotA := gates.turnGate.slotFor("tc:a")
+	require.True(t, okSlotA)
 
 	gates.AbortTurnCleanup(true)
-	assert.Empty(t, gates.inFlightReadMeta)
-	assert.Empty(t, gates.inFlightNonHost)
-	assert.Empty(t, gates.anonReadMeta)
+	assert.Equal(t, 0, gates.turnGate.activeCount())
+	assert.Empty(t, gates.turnGate.allSlots())
 	assert.Empty(t, gates.settledReadCalls)
 	assert.Equal(t, 0, gates.ActiveToolCalls())
 	remaining, _ := quota.Remaining("shell")
@@ -1334,8 +1336,8 @@ func TestGateController_TurnCleanupClearsReadMetadata(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, pre2.Allow)
 	gates.EndTurn()
-	assert.Empty(t, gates.inFlightReadMeta)
-	assert.Empty(t, gates.inFlightNonHost)
+	assert.Equal(t, 0, gates.turnGate.activeCount())
+	assert.Equal(t, 0, gates.turnGate.activeCount())
 }
 
 func TestGateController_StaleProbeDoesNotResetBudget(t *testing.T) {

@@ -120,3 +120,74 @@ func TestIssue74MismatchedFailedPostRollsBackQuotaOnce(t *testing.T) {
 	remaining, _ = quota.Remaining("bash")
 	assert.Equal(t, 1, remaining, "duplicate terminal outcomes must not over-roll back")
 }
+
+func TestIssue74TurnGateFlushReclaimsOrphanButKeepsConcurrentCallBlocking(t *testing.T) {
+	ctx := context.Background()
+	flushCalls := 0
+	quota, err := NewQuotaTracker(map[string]int{"shell_probe": 2, "read_probe": 2})
+	require.NoError(t, err)
+	gates := newSlice238Gate(GateControllerConfig{
+		Quota: quota,
+		FlushHook: func(context.Context) error {
+			flushCalls++
+			return nil
+		},
+	})
+	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{})
+	completeWork := handlers[ToolSofaCompleteWork]
+	require.NotNil(t, completeWork)
+
+	orphan, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID: "shell-orphan",
+		ToolName:   "shell_probe",
+		Category:   runtime.ToolCategoryExec,
+	})
+	require.NoError(t, err)
+	require.True(t, orphan.Allow, orphan.DenyReason)
+	concurrent, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID: "read-concurrent",
+		ToolName:   "read_probe",
+		Category:   runtime.ToolCategoryRead,
+	})
+	require.NoError(t, err)
+	require.True(t, concurrent.Allow, concurrent.DenyReason)
+	remaining, limited := quota.Remaining("shell_probe")
+	require.True(t, limited)
+	assert.Equal(t, 1, remaining)
+
+	gen := gates.governor.Generation()
+	gates.ObserveSessionEvent(gen, runtime.Event{Kind: runtime.EventModelStepStarted})
+	gates.ObserveSessionEvent(gen, runtime.Event{Kind: runtime.EventModelStepStarted})
+
+	out, err := completeWork(ctx, runtime.ToolInvocation{
+		ToolCallID:    "done-blocked",
+		ToolName:      ToolSofaCompleteWork,
+		ArgumentsJSON: []byte(`{"summary":"done"}`),
+	})
+	require.NoError(t, err)
+	assert.Contains(t, out.TextResultForLLM, "still in flight")
+	assert.Contains(t, out.TextResultForLLM, `"accepted":false`)
+	assert.GreaterOrEqual(t, flushCalls, 1)
+	_, orphanPresent := gates.turnGate.slotFor(correlationKey("shell-orphan"))
+	assert.False(t, orphanPresent)
+	_, concurrentPresent := gates.turnGate.slotFor(correlationKey("read-concurrent"))
+	assert.True(t, concurrentPresent)
+	assert.Equal(t, 1, gates.turnGate.activeCount())
+	remaining, _ = quota.Remaining("shell_probe")
+	assert.Equal(t, 2, remaining)
+
+	_, err = gates.PostToolUseContext(ctx, runtime.PostToolUseInput{
+		ToolCallID: "read-concurrent",
+		ToolName:   "read_probe",
+		Succeeded:  true,
+	})
+	require.NoError(t, err)
+	out, err = completeWork(ctx, runtime.ToolInvocation{
+		ToolCallID:    "done-ok",
+		ToolName:      ToolSofaCompleteWork,
+		ArgumentsJSON: []byte(`{"summary":"done"}`),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, runtime.HostToolResultSuccess, out.ResultType, out.TextResultForLLM)
+	assert.NotContains(t, out.TextResultForLLM, "still in flight")
+}

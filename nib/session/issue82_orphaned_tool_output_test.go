@@ -618,3 +618,38 @@ func TestIssue82_RepeatedFreshSessionRecoveryPreservesPendingInterjections(t *te
 	assert.Contains(t, warnings[0].Text, "1/2")
 	assert.Contains(t, warnings[1].Text, "2/2")
 }
+
+func TestIssue82TurnGateStreamStartedCallNotReclaimedAsOrphan(t *testing.T) {
+	ctx := context.Background()
+	gates := newSlice238Gate(GateControllerConfig{})
+	_, handlers := WorkProtocolTools(gates, WorkProtocolOptions{})
+	completeWork := handlers[ToolSofaCompleteWork]
+	require.NotNil(t, completeWork)
+
+	pre, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+		ToolCallID: "shell-live",
+		ToolName:   "shell_probe",
+		Category:   runtime.ToolCategoryExec,
+	})
+	require.NoError(t, err)
+	require.True(t, pre.Allow, pre.DenyReason)
+	gen := gates.governor.Generation()
+	gates.ObserveSessionEvent(gen, runtime.Event{
+		Kind:       runtime.EventToolExecutionStart,
+		ToolCallID: "shell-live",
+		ToolName:   "shell_probe",
+	})
+	gates.ObserveSessionEvent(gen, runtime.Event{Kind: runtime.EventModelStepStarted})
+	gates.ObserveSessionEvent(gen, runtime.Event{Kind: runtime.EventModelStepStarted})
+
+	out, err := completeWork(ctx, runtime.ToolInvocation{
+		ToolCallID:    "done-live",
+		ToolName:      ToolSofaCompleteWork,
+		ArgumentsJSON: []byte(`{"summary":"done"}`),
+	})
+	require.NoError(t, err)
+	assert.Contains(t, out.TextResultForLLM, "still in flight")
+	assert.Contains(t, out.TextResultForLLM, `"accepted":false`)
+	_, livePresent := gates.turnGate.slotFor(correlationKey("shell-live"))
+	assert.True(t, livePresent)
+}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/session/gen/turngate/domain"
 )
 
 // OutcomeStatus classifies the completed state of a Work or QC session phase.
@@ -124,11 +125,16 @@ type GateControllerConfig struct {
 	SupportsPostToolContext bool
 	// DenyFeedbackMode controls whether pending advisories can be attached to PreToolUse deny output.
 	DenyFeedbackMode runtime.DenyFeedbackMode
-}
-
-type nonHostReservation struct {
-	toolName      string
-	quotaReserved bool
+	// BuiltinTools is the v2 handshake builtin tool manifest. When empty and
+	// ProtocolVersion < 2 a transitional legacy classification table is used.
+	BuiltinTools []runtime.BuiltinToolSpec
+	// ReadOnlyExecMode grades exec execution in read-only sessions: deny
+	// (default), allow, or pure_read_only.
+	ReadOnlyExecMode domain.ReadOnlyExecMode
+	// FlushHook is invoked at host-tool drain barriers before checking activeNonHost.
+	FlushHook runtime.FlushFunc
+	// ProtocolVersion selects the v2 strict tool manifest when >= 2.
+	ProtocolVersion uint32
 }
 
 // GateController enforces the four host safety gates across PreToolUse, PostToolUse, and InvokeHostTool.
@@ -157,6 +163,7 @@ type GateController struct {
 	governor               *ContextGovernor
 	factLedger             *ExecutionFactLedger
 	preemptCh              chan TurnPreemptReason
+	turnGate               *turnGateAdapter
 
 	mu                             sync.Mutex
 	activeHostTools                int
@@ -174,8 +181,6 @@ type GateController struct {
 	remediationExhausted           bool
 	consecutiveNoChangeCheckpoints int
 	lastCheckpointCommitSHA        string
-	inFlightReadMeta               map[string]inFlightReadRecord
-	anonReadMeta                   map[string][]inFlightReadRecord
 	settledReadCalls               map[string]struct{}
 	pendingPostCompletions         map[string]*pendingPostCompletion
 	nextPostCompletionSeq          uint64
@@ -209,8 +214,6 @@ type GateController struct {
 	turnCheckpointCalls  int
 	turnRejectedHandoffs int
 
-	inFlightNonHost map[string]nonHostReservation
-	anonByTool      map[string]int
 	// settlingNonHost tracks non-host PostToolUseContext callbacks from reservation
 	// release through workspace probing and fact-ledger/budget settlement. These
 	// callbacks remain active work for idle and forced-handoff barriers.
@@ -232,6 +235,7 @@ type GateController struct {
 // reservation, no matter how many aliases report the same terminal outcome.
 type fallbackQuotaReservation struct {
 	toolName   string
+	keys       []string
 	rolledBack bool
 }
 
@@ -269,40 +273,43 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 	governor := NewContextGovernor()
 	governor.SetExemptReadOnly(IsExemptSession(cfg.SessionRole, cfg.PermissionMode))
 	controller := &GateController{
-		hooks:                        hooks,
-		quota:                        cfg.Quota,
-		checkpointEveryRounds:        cfg.CheckpointEveryRounds,
-		checkpointToolCalls:          cfg.CheckpointToolCalls,
-		checkpointInterval:           cfg.CheckpointInterval,
-		now:                          now,
-		writablePaths:                slices.Clone(cfg.WritablePaths),
-		onActivity:                   cfg.OnActivity,
-		negotiationOnly:              cfg.NegotiationOnly,
-		onEvent:                      cfg.OnEvent,
-		boardHooks:                   boardHooks,
-		hostIdleCh:                   idle,
-		toolsIdleCh:                  toolsIdle,
-		toolsIdle:                    true,
-		lastActivityUnixNano:         initialNow.UnixNano(),
-		lastCheckpointAt:             initialNow,
-		unrepliedHumanMessages:       cfg.InitialUnrepliedHumanCount,
-		suppressHumanBoardGate:       cfg.SuppressHumanBoardGate,
-		pauseRequested:               cfg.PauseRequested,
-		sessionRole:                  cfg.SessionRole,
-		permissionMode:               cfg.PermissionMode,
-		noChangeSoftThreshold:        softThreshold,
-		noChangeHardThreshold:        hardThreshold,
-		workspaceProbe:               cfg.WorkspaceProbe,
-		readBucket:                   NewCappedReadOnlyBucket(cfg.ReadOnlyCallCap, cfg.SessionRole, cfg.PermissionMode),
-		readDedup:                    &SnapshotReadDedup{},
-		governor:                     governor,
-		factLedger:                   NewExecutionFactLedger(),
-		preemptCh:                    make(chan TurnPreemptReason, 4),
-		inFlightNonHost:              make(map[string]nonHostReservation),
-		anonByTool:                   make(map[string]int),
+		hooks:                  hooks,
+		quota:                  cfg.Quota,
+		checkpointEveryRounds:  cfg.CheckpointEveryRounds,
+		checkpointToolCalls:    cfg.CheckpointToolCalls,
+		checkpointInterval:     cfg.CheckpointInterval,
+		now:                    now,
+		writablePaths:          slices.Clone(cfg.WritablePaths),
+		onActivity:             cfg.OnActivity,
+		negotiationOnly:        cfg.NegotiationOnly,
+		onEvent:                cfg.OnEvent,
+		boardHooks:             boardHooks,
+		hostIdleCh:             idle,
+		toolsIdleCh:            toolsIdle,
+		toolsIdle:              true,
+		lastActivityUnixNano:   initialNow.UnixNano(),
+		lastCheckpointAt:       initialNow,
+		unrepliedHumanMessages: cfg.InitialUnrepliedHumanCount,
+		suppressHumanBoardGate: cfg.SuppressHumanBoardGate,
+		pauseRequested:         cfg.PauseRequested,
+		sessionRole:            cfg.SessionRole,
+		permissionMode:         cfg.PermissionMode,
+		noChangeSoftThreshold:  softThreshold,
+		noChangeHardThreshold:  hardThreshold,
+		workspaceProbe:         cfg.WorkspaceProbe,
+		readBucket:             NewCappedReadOnlyBucket(cfg.ReadOnlyCallCap, cfg.SessionRole, cfg.PermissionMode),
+		readDedup:              &SnapshotReadDedup{},
+		governor:               governor,
+		factLedger:             NewExecutionFactLedger(),
+		preemptCh:              make(chan TurnPreemptReason, 4),
+		turnGate: newTurnGateAdapter(turnGateAdapterConfig{
+			BuiltinTools:     cfg.BuiltinTools,
+			ProtocolVersion:  cfg.ProtocolVersion,
+			ReadOnly:         IsExemptSession(cfg.SessionRole, cfg.PermissionMode),
+			ReadOnlyExecMode: cfg.ReadOnlyExecMode,
+			FlushHook:        cfg.FlushHook,
+		}),
 		fallbackQuotaByCall:          make(map[string]*fallbackQuotaReservation),
-		inFlightReadMeta:             make(map[string]inFlightReadRecord),
-		anonReadMeta:                 make(map[string][]inFlightReadRecord),
 		settledReadCalls:             make(map[string]struct{}),
 		pendingPostCompletions:       make(map[string]*pendingPostCompletion),
 		supportsPostToolContext:      cfg.SupportsPostToolContext,
@@ -340,8 +347,12 @@ func (g *GateController) SetSessionRole(role string) {
 	if g.readBucket != nil {
 		g.readBucket.SetSessionContext(role, g.permissionMode)
 	}
+	readOnly := IsExemptSession(role, g.permissionMode)
 	if g.governor != nil {
-		g.governor.SetExemptReadOnly(IsExemptSession(role, g.permissionMode))
+		g.governor.SetExemptReadOnly(readOnly)
+	}
+	if g.turnGate != nil {
+		g.turnGate.setReadOnly(readOnly)
 	}
 	if isReadOnlyCheckpointRole(role) {
 		g.recentDiaries = nil
@@ -459,25 +470,22 @@ func (g *GateController) WaitForZeroActiveTools(ctx context.Context) error {
 }
 
 func (g *GateController) nonHostInFlightLocked() int {
-	n := len(g.inFlightNonHost) + g.settlingNonHost
-	for _, cnt := range g.anonByTool {
-		n += cnt
+	active := 0
+	if g.turnGate != nil {
+		active = g.turnGate.activeCount()
 	}
-	return n
+	return active + g.settlingNonHost
 }
 
 // nonHostInFlightExcludingLocked counts in-flight non-host tools other than
 // excludeKey. A duplicate PreToolUse for the current call must not consider its
 // own reservation as another concurrent tool.
 func (g *GateController) nonHostInFlightExcludingLocked(excludeKey string) int {
-	n := g.nonHostInFlightLocked()
-	if excludeKey == "" {
-		return n
+	active := 0
+	if g.turnGate != nil {
+		active = g.turnGate.activeExcluding(excludeKey)
 	}
-	if _, reserved := g.inFlightNonHost[excludeKey]; reserved {
-		n--
-	}
-	return n
+	return active + g.settlingNonHost
 }
 
 func (g *GateController) enterHostToolCallLocked() {
@@ -523,34 +531,18 @@ func (g *GateController) AbortTurnCleanup(turnFailed bool) {
 }
 
 func (g *GateController) cleanupNonHostLocked(rollbackQuota bool) {
-	if rollbackQuota && g.quota != nil {
-		for _, res := range g.inFlightNonHost {
-			if res.quotaReserved {
-				g.quota.Rollback(res.toolName)
-			}
-		}
-		for toolName, cnt := range g.anonByTool {
-			if _, limited := g.quota.Remaining(toolName); limited {
-				for i := 0; i < cnt; i++ {
-					g.quota.Rollback(toolName)
+	if g.turnGate != nil {
+		if rollbackQuota && g.quota != nil {
+			for _, slot := range g.turnGate.allSlots() {
+				if slot.quotaReserved {
+					g.quota.Rollback(slot.toolName)
 				}
 			}
 		}
-	}
-	if len(g.inFlightNonHost) > 0 {
-		clear(g.inFlightNonHost)
-	}
-	if len(g.anonByTool) > 0 {
-		clear(g.anonByTool)
+		g.turnGate.clearSlots()
 	}
 	if len(g.fallbackQuotaByCall) > 0 {
 		clear(g.fallbackQuotaByCall)
-	}
-	if len(g.inFlightReadMeta) > 0 {
-		clear(g.inFlightReadMeta)
-	}
-	if len(g.anonReadMeta) > 0 {
-		clear(g.anonReadMeta)
 	}
 	if len(g.settledReadCalls) > 0 {
 		clear(g.settledReadCalls)
@@ -729,11 +721,20 @@ func (g *GateController) AdvanceGeneration() {
 // ObserveSessionEvent feeds one session event into the generation-fenced context governor.
 // It returns true when a passive-compaction recovery snapshot must be enqueued by the caller.
 func (g *GateController) ObserveSessionEvent(gen uint64, ev runtime.Event) bool {
-	if g == nil || ev.SubagentName != "" {
+	if g == nil {
 		return false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.governor != nil && gen != g.governor.Generation() {
+		return false
+	}
+	if g.observeTurnGateEventLocked(ev) {
+		return false
+	}
+	if ev.SubagentName != "" {
+		return false
+	}
 	if g.governor == nil {
 		return false
 	}
@@ -763,6 +764,26 @@ func (g *GateController) ObserveSessionEvent(gen uint64, ev runtime.Event) bool 
 	default:
 		return false
 	}
+}
+
+func (g *GateController) observeTurnGateEventLocked(ev runtime.Event) bool {
+	if g.turnGate == nil {
+		return false
+	}
+	switch ev.Kind {
+	case runtime.EventToolExecutionStart:
+		g.turnGate.observeStreamStart(ev)
+	case runtime.EventToolExecutionComplete:
+		g.turnGate.observeStreamComplete(ev)
+	case runtime.EventModelStepStarted:
+		if ev.SubagentName != "" {
+			return false
+		}
+		g.turnGate.observeModelStep(context.Background())
+	default:
+		return false
+	}
+	return true
 }
 
 func (g *GateController) observeContextPressureLocked(
@@ -961,7 +982,14 @@ func (g *GateController) finishHandoffAfterToolLocked(currentIsHost bool) bool {
 	if !g.handoffDrainingLocked() || g.roundComplete || g.hasOutcome || g.governor == nil || g.handoffPreemptSignaled {
 		return false
 	}
-	if !g.onlyCurrentToolActiveLocked(currentIsHost) {
+	active := g.activeHostTools + g.nonHostInFlightLocked()
+	if currentIsHost {
+		if g.activeHostTools <= 0 {
+			return false
+		}
+		active--
+	}
+	if active != 0 {
 		return false
 	}
 	if g.governor.HandoffCheckpointReady() {
@@ -980,17 +1008,6 @@ func (g *GateController) finishHandoffAfterToolLocked(currentIsHost bool) bool {
 		return true
 	}
 	return false
-}
-
-func (g *GateController) onlyCurrentToolActiveLocked(currentIsHost bool) bool {
-	active := g.activeHostTools + g.nonHostInFlightLocked()
-	if currentIsHost {
-		if g.activeHostTools <= 0 {
-			return false
-		}
-		active--
-	}
-	return active == 0
 }
 
 // PendingTurnPreempt reports a handoff or blind-feedback preemption that became ready after the
@@ -1324,11 +1341,16 @@ func (g *GateController) PreToolUse(
 	} else {
 		additionalCtx = nextCtx
 	}
-	output, quotaReserved := g.reservePreToolQuotaLocked(input, additionalCtx)
-	if output != nil {
-		return *output, nil
+	existingMerge := g.turnGate != nil && g.turnGate.preToolCorrelatesExisting(input)
+	var quotaReserved bool
+	if !existingMerge {
+		output, reserved := g.reservePreToolQuotaLocked(input, additionalCtx)
+		if output != nil {
+			return *output, nil
+		}
+		quotaReserved = reserved
 	}
-	exemptScratchpad, denyOut := g.preToolReadGuardLocked(input, additionalCtx)
+	exemptScratchpad, denyOut := g.preToolReadGuardLocked(input, additionalCtx, existingMerge)
 	if denyOut != nil {
 		if quotaReserved {
 			g.quota.Rollback(input.ToolName)
@@ -1338,7 +1360,7 @@ func (g *GateController) PreToolUse(
 	if handoffGrace && g.governor != nil {
 		g.governor.ConsumeHandoffGrace()
 	}
-	g.recordAllowedPreToolLocked(input, quotaReserved, exemptScratchpad)
+	g.recordAllowedPreToolLocked(ctx, input, quotaReserved, exemptScratchpad)
 	additionalCtx = g.consumePendingForAllowLocked(additionalCtx)
 	return runtime.PreToolUseOutput{Allow: true, AdditionalContext: additionalCtx}, nil
 }
@@ -1439,24 +1461,62 @@ func (g *GateController) duplicatePreToolOutputLocked(
 	additionalCtx string,
 ) *runtime.PreToolUseOutput {
 	key := correlationKey(input.ToolCallID)
-	if key == "" {
+	if key == "" || g.turnGate == nil {
 		return nil
 	}
-	res, exists := g.inFlightNonHost[key]
+	slot, exists := g.turnGate.slotFor(key)
 	if !exists {
 		return nil
 	}
-	if res.toolName != input.ToolName {
+	if slot.toolName != input.ToolName {
 		return &runtime.PreToolUseOutput{
 			Allow:             false,
 			DenyReason:        "tool call id is already in flight for a different tool",
 			AdditionalContext: additionalCtx,
 		}
 	}
+	g.turnGate.mergeSlotCategory(key, input.Category)
+	if deny := g.readOnlyPreToolDenyLocked(input, slot.quotaReserved, additionalCtx); deny != nil {
+		if removed, ok := g.turnGate.removeSlotByKey(key); ok && removed.quotaReserved && g.quota != nil {
+			g.quota.Rollback(removed.toolName)
+		}
+		return deny
+	}
 	return &runtime.PreToolUseOutput{
 		Allow:             true,
 		AdditionalContext: g.consumePendingForAllowLocked(additionalCtx),
 	}
+}
+
+// readOnlyPreToolDenyLocked evaluates the graded read-only policy for a tool
+// observation. A second observation for an already-admitted call may escalate
+// its category (for example HOOK READ -> PERMISSION WRITE) and flip to deny.
+func (g *GateController) readOnlyPreToolDenyLocked(
+	input runtime.PreToolUseInput,
+	existingReservation bool,
+	additionalCtx string,
+) *runtime.PreToolUseOutput {
+	if g.turnGate == nil || !g.turnGate.readOnlyEnabled() {
+		return nil
+	}
+	decision := g.turnGate.evaluateReadOnly(
+		input,
+		"",
+		existingReservation,
+		g.PauseRequested(),
+		g.mustPauseForHuman,
+	)
+	if decision.Allowed {
+		return nil
+	}
+	reason := strings.TrimSpace(decision.Reason)
+	if reason == "" {
+		reason = strings.TrimSpace(decision.Code)
+	}
+	if reason == "" {
+		reason = "denied by read-only policy"
+	}
+	return g.preToolReadDenyLocked(reason, additionalCtx)
 }
 
 func (g *GateController) preToolRoundGateLocked(additionalCtx string) (*runtime.PreToolUseOutput, string) {
@@ -1549,17 +1609,14 @@ func (g *GateController) reservePreToolQuotaLocked(
 	return nil, reserved
 }
 
-func (g *GateController) recordAllowedPreToolLocked(input runtime.PreToolUseInput, quotaReserved, exemptScratchpad bool) {
-	key := correlationKey(input.ToolCallID)
-	if key != "" {
-		g.inFlightNonHost[key] = nonHostReservation{
-			toolName:      input.ToolName,
-			quotaReserved: quotaReserved,
-		}
-	} else {
-		g.anonByTool[input.ToolName]++
+func (g *GateController) recordAllowedPreToolLocked(
+	ctx context.Context,
+	input runtime.PreToolUseInput,
+	quotaReserved, exemptScratchpad bool,
+) {
+	if g.turnGate != nil {
+		g.turnGate.addPreToolSlot(ctx, input, quotaReserved, exemptScratchpad)
 	}
-	g.rememberReadMetaLocked(input, exemptScratchpad)
 	g.syncToolsIdleLocked()
 	g.lastActivityUnixNano = g.now().UnixNano()
 	g.recordBusinessToolCallLocked()
@@ -1619,59 +1676,39 @@ type completionRelease struct {
 
 func (g *GateController) releaseNonHostCompletionLocked(input runtime.PostToolUseInput) completionRelease {
 	key := correlationKey(input.ToolCallID)
-	if key == "" {
-		return g.releaseAnonymousCompletionLocked(input)
-	}
-	if res, found := g.inFlightNonHost[key]; found {
-		meta := g.takeNamedReadMetaLocked(key)
-		delete(g.inFlightNonHost, key)
-		g.rememberReleasedQuotaLocked(key, res, input.Succeeded)
-		return completionRelease{settle: true, meta: meta, keys: []string{key}}
-	}
-	if entry, pending := g.fallbackQuotaByCall[key]; pending {
-		g.applyFallbackQuotaLocked(key, entry, input.Succeeded)
-		return completionRelease{keys: []string{key}}
-	}
-	if _, settled := g.settledReadCalls[key]; settled {
-		return completionRelease{keys: []string{key}}
-	}
-	if isEventFallbackPostInput(input) {
-		return completionRelease{}
-	}
-	aliasKey, res, ok := g.uniqueReservationForToolLocked(input.ToolName)
-	if !ok {
-		return completionRelease{}
-	}
-	meta := g.takeNamedReadMetaLocked(aliasKey)
-	delete(g.inFlightNonHost, aliasKey)
-	g.rememberReleasedQuotaLocked(key, res, input.Succeeded)
-	if entry, pending := g.fallbackQuotaByCall[key]; pending && aliasKey != key {
-		// Share the same reservation so the canonical id can also observe the
-		// definitive outcome without ever rolling quota back twice.
-		g.fallbackQuotaByCall[aliasKey] = entry
-	}
-	return completionRelease{settle: true, meta: meta, keys: []string{key, aliasKey}}
-}
-
-func (g *GateController) releaseAnonymousCompletionLocked(input runtime.PostToolUseInput) completionRelease {
-	cnt := g.anonByTool[input.ToolName]
-	if cnt <= 0 {
-		return completionRelease{}
-	}
-	if cnt == 1 {
-		delete(g.anonByTool, input.ToolName)
-	} else {
-		g.anonByTool[input.ToolName] = cnt - 1
-	}
-	if g.quota != nil && !input.Succeeded {
-		if _, limited := g.quota.Remaining(input.ToolName); limited {
-			g.quota.Rollback(input.ToolName)
+	if key != "" {
+		if entry, pending := g.fallbackQuotaByCall[key]; pending {
+			g.applyFallbackQuotaLocked(key, entry, input.Succeeded)
+			return completionRelease{keys: fallbackAliasKeys(key, entry)}
+		}
+		if _, settled := g.settledReadCalls[key]; settled {
+			return completionRelease{keys: []string{key}}
 		}
 	}
-	return completionRelease{
-		settle: true,
-		meta:   g.popAnonymousReadMetaLocked(input.ToolName, input.CommandPreview),
+	if g.turnGate != nil {
+		if slot := g.turnGate.completeTool(input); slot != nil {
+			keys := completionKeys(key, slot.boundIDs)
+			if len(keys) > 0 {
+				g.markReadSettledLocked(keys)
+				g.rememberReleasedQuotaLocked(keys, slot, input.Succeeded)
+				return completionRelease{settle: true, meta: slot.meta, keys: keys}
+			}
+			if g.quota != nil && !input.Succeeded {
+				if _, limited := g.quota.Remaining(input.ToolName); limited {
+					g.quota.Rollback(input.ToolName)
+				}
+			}
+			return completionRelease{settle: true, meta: slot.meta}
+		}
 	}
+	return completionRelease{}
+}
+
+func fallbackAliasKeys(key string, entry *fallbackQuotaReservation) []string {
+	if entry != nil && len(entry.keys) > 0 {
+		return entry.keys
+	}
+	return []string{key}
 }
 
 func (g *GateController) markReadSettledLocked(keys []string) {
@@ -1688,58 +1725,64 @@ func (g *GateController) markReadSettledLocked(keys []string) {
 	}
 }
 
-func (g *GateController) rememberReleasedQuotaLocked(key string, res nonHostReservation, succeeded bool) {
-	if !res.quotaReserved {
+func completionKeys(key string, boundIDs []string) []string {
+	keys := make([]string, 0, len(boundIDs)+1)
+	if key != "" {
+		keys = append(keys, key)
+	}
+	for _, bound := range boundIDs {
+		boundKey := correlationKey(bound)
+		if boundKey == "" {
+			continue
+		}
+		duplicate := false
+		for _, existing := range keys {
+			if existing == boundKey {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			keys = append(keys, boundKey)
+		}
+	}
+	return keys
+}
+
+func (g *GateController) rememberReleasedQuotaLocked(keys []string, slot *adapterSlot, succeeded bool) {
+	if slot == nil || !slot.quotaReserved || len(keys) == 0 {
 		return
 	}
 	if succeeded {
-		g.fallbackQuotaByCall[key] = &fallbackQuotaReservation{toolName: res.toolName}
+		entry := &fallbackQuotaReservation{
+			toolName: slot.toolName,
+			keys:     append([]string(nil), keys...),
+		}
+		for _, key := range keys {
+			if key != "" {
+				g.fallbackQuotaByCall[key] = entry
+			}
+		}
 		return
 	}
 	if g.quota != nil {
-		g.quota.Rollback(res.toolName)
+		g.quota.Rollback(slot.toolName)
 	}
 }
 
 func (g *GateController) applyFallbackQuotaLocked(key string, entry *fallbackQuotaReservation, succeeded bool) {
-	if entry == nil {
-		delete(g.fallbackQuotaByCall, key)
+	keys := []string{key}
+	if entry != nil && len(entry.keys) > 0 {
+		keys = entry.keys
+	}
+	for _, alias := range keys {
+		delete(g.fallbackQuotaByCall, alias)
+	}
+	if entry == nil || succeeded || entry.rolledBack || g.quota == nil {
 		return
 	}
-	if succeeded {
-		delete(g.fallbackQuotaByCall, key)
-		return
-	}
-	if !entry.rolledBack && g.quota != nil {
-		entry.rolledBack = true
-		g.quota.Rollback(entry.toolName)
-	}
-}
-
-// uniqueReservationForToolLocked returns the only live reservation whose tool
-// family matches. Ambiguous same-tool concurrency is deliberately not guessed.
-func (g *GateController) uniqueReservationForToolLocked(toolName string) (string, nonHostReservation, bool) {
-	family := gateToolFamily(toolName)
-	if family == "" {
-		return "", nonHostReservation{}, false
-	}
-	var matchKey string
-	var match nonHostReservation
-	count := 0
-	for key, res := range g.inFlightNonHost {
-		if gateToolFamily(res.toolName) != family {
-			continue
-		}
-		count++
-		matchKey, match = key, res
-		if count > 1 {
-			return "", nonHostReservation{}, false
-		}
-	}
-	if count != 1 {
-		return "", nonHostReservation{}, false
-	}
-	return matchKey, match, true
+	entry.rolledBack = true
+	g.quota.Rollback(entry.toolName)
 }
 
 // gateToolFamily normalizes the names different harnesses use for one logical
@@ -1756,6 +1799,29 @@ func gateToolFamily(name string) string {
 	default:
 		return strings.ToLower(strings.TrimSpace(name))
 	}
+}
+
+// RegisterHostToolSpec publishes host-tool metadata (category and barrier policy)
+// to the turn gate adapter.
+func (g *GateController) RegisterHostToolSpec(spec runtime.HostToolSpec) {
+	if g == nil || g.turnGate == nil {
+		return
+	}
+	g.turnGate.registerHostToolSpec(spec)
+}
+
+// RegisterHostToolSpecs publishes a batch of host-tool metadata records.
+func (g *GateController) RegisterHostToolSpecs(specs []runtime.HostToolSpec) {
+	for _, spec := range specs {
+		g.RegisterHostToolSpec(spec)
+	}
+}
+
+func (g *GateController) hostRequiresDrain(toolName string, kind HostToolKind) bool {
+	if g.turnGate != nil {
+		return g.turnGate.hostRequiresDrain(toolName, isHandoffKind(kind))
+	}
+	return isHandoffKind(kind)
 }
 
 // WrapHostTool wraps any host-managed tool (protocol, typed tool, or MCP resource reader)
@@ -1796,19 +1862,51 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 			return gateDenyFailure(fmt.Sprintf("drain human interjections: %v", err)), nil
 		}
 
+		requiresDrain := g.hostRequiresDrain(toolName, kind)
+		if requiresDrain && g.turnGate != nil {
+			reclaimed, ack := g.turnGate.flushAndReclaim(ctx)
+			g.rollbackReclaimedQuota(reclaimed)
+			if !ack {
+				g.mu.Lock()
+				g.turnRejectedHandoffs++
+				g.mu.Unlock()
+				out := modelProtocolRejection(appendContext(
+					"cannot complete or hand off round: host drain flush was not acknowledged; retain current tool calls and retry after the harness transport recovers",
+					interjectionCtx,
+				))
+				return out, nil
+			}
+		}
 		denial, interjectionCtx, quotaReserved, admitted := g.admitHostToolCall(
-			toolName, call.ArgumentsJSON, kind, quotaKey, interjectionCtx,
+			toolName, call.ArgumentsJSON, kind, quotaKey, interjectionCtx, requiresDrain,
 		)
 		if !admitted {
 			g.appendPendingAdvisoryToToolOutput(denial)
 			return *denial, nil
 		}
 
-		out, callErr := handler(ctx, call)
+		var out runtime.ToolOutput
+		var callErr error
+		if g.turnGate != nil {
+			out, callErr = g.turnGate.executeHostTool(ctx, toolName, call, handler)
+		} else {
+			out, callErr = handler(ctx, call)
+		}
 		g.finishHostToolCall(
 			ctx, toolName, call.ArgumentsJSON, kind, quotaKey, quotaReserved, interjectionCtx, &out, callErr,
 		)
 		return out, callErr
+	}
+}
+
+func (g *GateController) rollbackReclaimedQuota(reclaimed []*adapterSlot) {
+	if g == nil || g.quota == nil {
+		return
+	}
+	for _, slot := range reclaimed {
+		if slot != nil && slot.quotaReserved {
+			g.quota.Rollback(slot.toolName)
+		}
 	}
 }
 
@@ -1817,6 +1915,7 @@ func (g *GateController) admitHostToolCall(
 	argsJSON []byte,
 	kind HostToolKind,
 	quotaKey, interjectionCtx string,
+	requiresDrain bool,
 ) (*runtime.ToolOutput, string, bool, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -1846,7 +1945,7 @@ func (g *GateController) admitHostToolCall(
 	if out := g.hostToolHumanGateLocked(toolName, kind, interjectionCtx); out != nil {
 		return out, interjectionCtx, false, false
 	}
-	if out := g.hostToolCompletionGateLocked(kind, interjectionCtx); out != nil {
+	if out := g.hostToolCompletionGateLocked(kind, requiresDrain, interjectionCtx); out != nil {
 		return out, interjectionCtx, false, false
 	}
 	reserved := false
@@ -1965,15 +2064,16 @@ func (g *GateController) hostToolHumanGateLocked(toolName string, kind HostToolK
 	return &out
 }
 
-func (g *GateController) hostToolCompletionGateLocked(kind HostToolKind, interjectionCtx string) *runtime.ToolOutput {
+func (g *GateController) hostToolCompletionGateLocked(kind HostToolKind, requiresDrain bool, interjectionCtx string) *runtime.ToolOutput {
 	// Completion and termination stay blocked until every human board message has a reply.
 	if isCompletionKind(kind) && g.unrepliedHumanMessages > 0 {
 		g.turnRejectedHandoffs++
 		out := modelProtocolRejection(appendContext(unansweredHumanBoardMessageRejection, interjectionCtx))
 		return &out
 	}
-	// Gate 3 concurrent barrier includes this call in nonHostInFlightLocked.
-	if isHandoffKind(kind) && (g.activeHostTools+g.nonHostInFlightLocked()) > 1 {
+	// Barrier host tools wait for a Flush plus zero in-flight non-host calls;
+	// non-barrier host tools (pure queries and board replies) never block here.
+	if requiresDrain && (g.activeHostTools-1+g.nonHostInFlightLocked()) > 0 {
 		g.turnRejectedHandoffs++
 		out := modelProtocolRejection(appendContext(
 			"cannot complete or hand off round while other tool calls are still in flight; wait for concurrent tools to finish first. If these are abnormal residual counts, finish the current turn without calling any more tools, then retry in the next turn "+g.inFlightDiagnosticLocked(),
@@ -1985,14 +2085,9 @@ func (g *GateController) hostToolCompletionGateLocked(kind HostToolKind, interje
 }
 
 func (g *GateController) inFlightDiagnosticLocked() string {
-	names := make([]string, 0, len(g.inFlightNonHost))
-	for _, reservation := range g.inFlightNonHost {
-		names = append(names, reservation.toolName)
-	}
-	for toolName, count := range g.anonByTool {
-		for i := 0; i < count; i++ {
-			names = append(names, toolName)
-		}
+	var names []string
+	if g.turnGate != nil {
+		names = g.turnGate.diagnosticToolNames()
 	}
 	sort.Strings(names)
 	return fmt.Sprintf("[active_host=%d, non_host=%s]", g.activeHostTools, strings.Join(names, ","))

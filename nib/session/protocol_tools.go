@@ -187,58 +187,14 @@ func WorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runti
 	if gates != nil && strings.TrimSpace(opts.SessionRole) != "" {
 		gates.SetSessionRole(opts.SessionRole)
 	}
-	specs := make([]runtime.HostToolSpec, 0, 10)
-	handlers := make(map[string]runtime.ToolHandler, 10)
-
-	specs = append(specs, runtime.HostToolSpec{
-		Name:                 ToolSofaCheckpoint,
-		Description:          "Persist a structured progress diary and workspace checkpoint before continuing or handing off.",
-		ParametersJSONSchema: checkpointSchemaJSON(),
-	})
-	handlers[ToolSofaCheckpoint] = gates.WrapHostTool(ToolSofaCheckpoint, HostToolCheckpoint, "", checkpointHandler(gates, opts.WritablePaths))
-
-	specs = append(specs, runtime.HostToolSpec{
-		Name:                 ToolSofaPause,
-		Description:          "Hand control back to the run controller after it requested a pause: persist a structured progress diary and workspace checkpoint, then stop.",
-		ParametersJSONSchema: checkpointSchemaJSON(),
-	})
-	handlers[ToolSofaPause] = gates.WrapHostTool(ToolSofaPause, HostToolHandoff, "", pauseHandler(gates, opts.WritablePaths))
-
-	if !opts.HasCustomTerminate {
-		specs = append(specs, runtime.HostToolSpec{
-			Name:                 ToolSofaCompleteWork,
-			Description:          "Signal that all requested work is complete and ready for gatekeeper/QC verification.",
-			ParametersJSONSchema: completeWorkSchemaJSON(),
-		})
-		handlers[ToolSofaCompleteWork] = gates.WrapHostTool(ToolSofaCompleteWork, HostToolCompleteWork, "", completeWorkHandler(gates, opts.WritablePaths))
-	}
-
-	specs = append(specs, runtime.HostToolSpec{
-		Name:                 ToolSofaRequestDecision,
-		Description:          "Pause execution to ask the human operator a structured decision question.",
-		ParametersJSONSchema: requestDecisionSchemaJSON(),
-	})
-	handlers[ToolSofaRequestDecision] = gates.WrapHostTool(ToolSofaRequestDecision, HostToolHandoff, "", requestDecisionHandler(gates))
-
-	specs = append(specs, runtime.HostToolSpec{
-		Name:                 ToolSofaPauseForHuman,
-		Description:          "Pause execution and hand control back to the human operator after addressing their interjection.",
-		ParametersJSONSchema: pauseForHumanSchemaJSON(),
-	})
-	handlers[ToolSofaPauseForHuman] = gates.WrapHostTool(ToolSofaPauseForHuman, HostToolHandoff, "", pauseForHumanHandler(gates))
-
-	specs = append(specs, runtime.HostToolSpec{
-		Name:                 ToolSofaPostMessage,
-		Description:          "Reply to the human operator on the node board without ending the turn. Use this to answer human messages before completing work.",
-		ParametersJSONSchema: postMessageSchemaJSON(),
-	})
-	handlers[ToolSofaPostMessage] = gates.WrapHostTool(ToolSofaPostMessage, HostToolBoardReply, "", postMessageHandler(gates))
+	specs, handlers := baseWorkProtocolTools(gates, opts)
 
 	if len(opts.AgentEscalatedFallbacks) > 0 {
 		specs = append(specs, runtime.HostToolSpec{
 			Name:                 ToolSofaEscalate,
 			Description:          "Escalate to a declared upstream fallback worker when the current task cannot proceed without upstream changes.",
 			ParametersJSONSchema: escalateSchemaJSON(),
+			RequiresNonHostDrain: true,
 		})
 		handlers[ToolSofaEscalate] = gates.WrapHostTool(ToolSofaEscalate, HostToolHandoff, "", escalateHandler(gates, opts.AgentEscalatedFallbacks))
 	}
@@ -261,12 +217,69 @@ func WorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runti
 	}
 	if gates != nil {
 		gates.SetQCListIssuesAvailable(opts.Ledger != nil)
+		gates.RegisterHostToolSpecs(specs)
 	}
 
 	return specs, handlers
 }
 
 // QCProtocolTools builds HostToolSpecs and gated ToolHandlers for a QC audit session.
+func baseWorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
+	specs := make([]runtime.HostToolSpec, 0, 10)
+	handlers := make(map[string]runtime.ToolHandler, 10)
+
+	specs = append(specs, runtime.HostToolSpec{
+		Name:                 ToolSofaCheckpoint,
+		Description:          "Persist a structured progress diary and workspace checkpoint before continuing or handing off.",
+		ParametersJSONSchema: checkpointSchemaJSON(),
+		RequiresNonHostDrain: true,
+	})
+	handlers[ToolSofaCheckpoint] = gates.WrapHostTool(ToolSofaCheckpoint, HostToolCheckpoint, "", checkpointHandler(gates, opts.WritablePaths))
+
+	specs = append(specs, runtime.HostToolSpec{
+		Name:                 ToolSofaPause,
+		Description:          "Hand control back to the run controller after it requested a pause: persist a structured progress diary and workspace checkpoint, then stop.",
+		ParametersJSONSchema: checkpointSchemaJSON(),
+		RequiresNonHostDrain: true,
+	})
+	handlers[ToolSofaPause] = gates.WrapHostTool(ToolSofaPause, HostToolHandoff, "", pauseHandler(gates, opts.WritablePaths))
+
+	if !opts.HasCustomTerminate {
+		specs = append(specs, runtime.HostToolSpec{
+			Name:                 ToolSofaCompleteWork,
+			Description:          "Signal that all requested work is complete and ready for gatekeeper/QC verification.",
+			ParametersJSONSchema: completeWorkSchemaJSON(),
+			RequiresNonHostDrain: true,
+		})
+		handlers[ToolSofaCompleteWork] = gates.WrapHostTool(ToolSofaCompleteWork, HostToolCompleteWork, "", completeWorkHandler(gates, opts.WritablePaths))
+	}
+
+	specs = append(specs, runtime.HostToolSpec{
+		Name:                 ToolSofaRequestDecision,
+		Description:          "Pause execution to ask the human operator a structured decision question.",
+		ParametersJSONSchema: requestDecisionSchemaJSON(),
+		RequiresNonHostDrain: true,
+	})
+	handlers[ToolSofaRequestDecision] = gates.WrapHostTool(ToolSofaRequestDecision, HostToolHandoff, "", requestDecisionHandler(gates))
+
+	specs = append(specs, runtime.HostToolSpec{
+		Name:                 ToolSofaPauseForHuman,
+		Description:          "Pause execution and hand control back to the human operator after addressing their interjection.",
+		ParametersJSONSchema: pauseForHumanSchemaJSON(),
+		RequiresNonHostDrain: true,
+	})
+	handlers[ToolSofaPauseForHuman] = gates.WrapHostTool(ToolSofaPauseForHuman, HostToolHandoff, "", pauseForHumanHandler(gates))
+
+	specs = append(specs, runtime.HostToolSpec{
+		Name:                 ToolSofaPostMessage,
+		Description:          "Reply to the human operator on the node board without ending the turn. Use this to answer human messages before completing work.",
+		ParametersJSONSchema: postMessageSchemaJSON(),
+	})
+	handlers[ToolSofaPostMessage] = gates.WrapHostTool(ToolSofaPostMessage, HostToolBoardReply, "", postMessageHandler(gates))
+
+	return specs, handlers
+}
+
 func QCProtocolTools(gates *GateController, ledger QCLedger) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
 	specs := []runtime.HostToolSpec{
 		{
@@ -283,6 +296,7 @@ func QCProtocolTools(gates *GateController, ledger QCLedger) ([]runtime.HostTool
 			Name:                 ToolSofaQCSubmitVerdict,
 			Description:          "Submit final QC verdict ('pass' when 0 open blocker issues remain; open suggestions and nits do not block pass, or 'revise' when >=1 open blocker issues exist).",
 			ParametersJSONSchema: qcSubmitVerdictSchemaJSON(),
+			RequiresNonHostDrain: true,
 		},
 	}
 	handlers := map[string]runtime.ToolHandler{
@@ -293,6 +307,9 @@ func QCProtocolTools(gates *GateController, ledger QCLedger) ([]runtime.HostTool
 	if ledger != nil {
 		specs = append(specs, qcListIssuesToolSpec())
 		handlers[ToolSofaQCListIssues] = wrapReadOnlyHostTool(gates, ToolSofaQCListIssues, qcListIssuesHandler(ledger, false))
+	}
+	if gates != nil {
+		gates.RegisterHostToolSpecs(specs)
 	}
 	return specs, handlers
 }
@@ -310,6 +327,7 @@ func WorkNegotiationProtocolTools(
 		Name:                 ToolSofaQCRespondReview,
 		Description:          "Respond to every pending open QC blocker with accept or dispute and a concrete rationale. Workspace and shell tools are locked during this negotiation turn.",
 		ParametersJSONSchema: qcRespondReviewSchemaJSON(),
+		RequiresNonHostDrain: true,
 	}}
 	handlers := map[string]runtime.ToolHandler{
 		ToolSofaQCRespondReview: gates.WrapHostTool(
@@ -318,6 +336,9 @@ func WorkNegotiationProtocolTools(
 			"",
 			qcRespondReviewHandler(gates, ledger, pendingIDs, round, state),
 		),
+	}
+	if gates != nil {
+		gates.RegisterHostToolSpecs(specs)
 	}
 	return specs, handlers, state
 }
@@ -335,6 +356,7 @@ func QCNegotiationProtocolTools(
 		Name:                 ToolSofaQCResolveDisputes,
 		Description:          "Adjudicate every disputed QC blocker by withdraw, downgrade, or uphold with a concrete rationale.",
 		ParametersJSONSchema: qcResolveDisputesSchemaJSON(),
+		RequiresNonHostDrain: true,
 	}}
 	handlers := map[string]runtime.ToolHandler{
 		ToolSofaQCResolveDisputes: gates.WrapHostTool(
@@ -343,6 +365,9 @@ func QCNegotiationProtocolTools(
 			"",
 			qcResolveDisputesHandler(gates, ledger, disputedIDs, round, state),
 		),
+	}
+	if gates != nil {
+		gates.RegisterHostToolSpecs(specs)
 	}
 	return specs, handlers, state
 }
@@ -387,6 +412,7 @@ func ArbitratorProtocolTools(
 		Name:                 ArbitratorOpinionToolName,
 		Description:          "Submit your structured, read-only expert opinion on the disputed QC verdict. verdict must be overrule_qc (with file:line evidence and no failed_criteria) or uphold_qc (with failed_criteria and a remediation_plan).",
 		ParametersJSONSchema: arbitratorOpinionSchemaJSON(),
+		RequiresNonHostDrain: true,
 	}}
 	handlers := map[string]runtime.ToolHandler{
 		ArbitratorOpinionToolName: gates.WrapHostTool(
@@ -395,6 +421,9 @@ func ArbitratorProtocolTools(
 			"",
 			arbitratorOpinionHandler(gates, criteria, expertRole, state),
 		),
+	}
+	if gates != nil {
+		gates.RegisterHostToolSpecs(specs)
 	}
 	return specs, handlers, state
 }
@@ -441,6 +470,12 @@ func arbitratorOpinionHandler(
 // WrapCustomTerminateHandler wraps a custom terminate tool binding so Executor.Invoke's
 // Accepted flag and ValidateWorkspaceForHandoff are checked before setting roundComplete.
 func WrapCustomTerminateHandler(gates *GateController, exec *toolruntime.Executor, binding toolruntime.ToolBinding, quotaKey string, writablePaths []string) runtime.ToolHandler {
+	if gates != nil {
+		gates.RegisterHostToolSpec(runtime.HostToolSpec{
+			Name:                 binding.EffectiveName(),
+			RequiresNonHostDrain: true,
+		})
+	}
 	return gates.WrapHostTool(binding.EffectiveName(), HostToolCustomTerminate, quotaKey, func(ctx context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
 		if exec == nil {
 			msg := fmt.Sprintf("tool executor is not configured for terminate tool %q", binding.EffectiveName())
@@ -805,6 +840,7 @@ func qcListIssuesToolSpec() runtime.HostToolSpec {
 		Name:                 ToolSofaQCListIssues,
 		Description:          "Read-only query of the host-owned QC issue ledger. status defaults to \"open\" (unresolved issues); use \"all\" to include resolved issues. Returns open_count and the current issues without modifying the ledger or workspace.",
 		ParametersJSONSchema: qcListIssuesSchemaJSON(),
+		RequiresNonHostDrain: false,
 	}
 }
 

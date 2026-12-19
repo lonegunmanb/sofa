@@ -1,0 +1,1244 @@
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/lonegunmanb/sofa/nib/harness/runtime"
+	"github.com/lonegunmanb/sofa/nib/session/gen/turngate"
+	"github.com/lonegunmanb/sofa/nib/session/gen/turngate/domain"
+	"github.com/lonegunmanb/sofa/nib/turnrt"
+)
+
+// adapterSlot carries the rich per-call metadata that the generated TurnGateCtrl
+// intentionally keeps as scalar slot status. Slot lifecycle and in-flight counts
+// remain owned by TurnGateActor; this record only carries correlation metadata
+// used by the existing read-budget and diagnostic paths.
+type adapterSlot struct {
+	actorKey         string
+	toolName         string
+	category         domain.Category
+	observedCategory domain.Category
+	canonicalFamily  string
+	subjectKeys      []string
+	boundIDs         []string
+	expectsStream    bool
+	streamStarted    bool
+	completed        bool
+	approvedStep     int64
+	quotaReserved    bool
+	exemptScratchpad bool
+	anonymous        bool
+	subagentID       string
+	meta             inFlightReadRecord
+	admissionSeq     uint64
+	observedChannels map[domain.ObservationChannel]struct{}
+}
+
+func (s *adapterSlot) markChannel(channel domain.ObservationChannel) {
+	if s == nil || channel == domain.ObservationChannelUnknown {
+		return
+	}
+	if s.observedChannels == nil {
+		s.observedChannels = make(map[domain.ObservationChannel]struct{})
+	}
+	s.observedChannels[channel] = struct{}{}
+}
+
+func (s *adapterSlot) observedChannel(channel domain.ObservationChannel) bool {
+	if s == nil || channel == domain.ObservationChannelUnknown || s.observedChannels == nil {
+		return false
+	}
+	_, ok := s.observedChannels[channel]
+	return ok
+}
+
+func (s *adapterSlot) hasBoundID(rawID string) bool {
+	if s == nil || rawID == "" {
+		return false
+	}
+	for _, bound := range s.boundIDs {
+		if bound == rawID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *adapterSlot) domainSlot(modelStepSeq int64) domain.InFlightSlot {
+	family := s.canonicalFamily
+	if family == "" {
+		family = domain.CanonicalToolFamily(s.toolName)
+	}
+	return domain.InFlightSlot{
+		SlotID:                  s.actorKey,
+		ToolName:                s.toolName,
+		EffectiveCategory:       domain.MergeCategory(s.category, s.observedCategory),
+		CanonicalToolFamily:     family,
+		SubjectKeys:             append([]string(nil), s.subjectKeys...),
+		BoundIDs:                append([]string(nil), s.boundIDs...),
+		ExpectsStreamStart:      s.expectsStream,
+		Approved:                true,
+		StreamStarted:           s.streamStarted,
+		Completed:               s.completed,
+		ApprovedStep:            s.approvedStep,
+		ModelStepSeq:            modelStepSeq,
+		ReadOnlyReservationHeld: s.quotaReserved,
+		SubagentID:              s.subagentID,
+	}
+}
+
+type pendingHostExecution struct {
+	ctx     context.Context
+	call    runtime.ToolInvocation
+	name    string
+	handler runtime.ToolHandler
+	done    chan struct{}
+	out     runtime.ToolOutput
+	err     error
+	once    sync.Once
+}
+
+func (p *pendingHostExecution) complete(out runtime.ToolOutput, err error) {
+	p.once.Do(func() {
+		p.out = out
+		p.err = err
+		close(p.done)
+	})
+}
+
+type turnGateAdapter struct {
+	mu               sync.Mutex
+	flushMu          sync.Mutex
+	actor            *turngate.TurnGateActor
+	manifest         domain.ToolManifest
+	hostSpecs        map[string]runtime.HostToolSpec
+	readOnly         bool
+	readOnlyExecMode domain.ReadOnlyExecMode
+	protocolVersion  uint32
+	flushHook        runtime.FlushFunc
+	flushContext     context.Context
+	lastFlushAck     bool
+	fx               *turnGateEffects
+	slots            map[string]*adapterSlot
+	hostPending      map[string]*pendingHostExecution
+	modelStepSeq     int64
+	seq              uint64
+	admissionSeq     uint64
+	workDir          string
+}
+
+const defaultAdapterWorkDir = "/workspace"
+
+// TurnGateEffects is implemented by turnGateEffects so the generated actor can
+// invoke FlushHook and dispatch queued host tool handlers at its cut points.
+type turnGateEffects struct {
+	adapter *turnGateAdapter
+}
+
+func (*turnGateEffects) IsActorEffects() {}
+
+func (e *turnGateEffects) Flush() {
+	if e == nil || e.adapter == nil {
+		return
+	}
+	e.adapter.effectFlush()
+}
+
+func (e *turnGateEffects) ExecuteHostTool(p0 string) {
+	if e == nil || e.adapter == nil {
+		return
+	}
+	e.adapter.effectExecuteHostTool(p0)
+}
+
+type turnGateAdapterConfig struct {
+	BuiltinTools     []runtime.BuiltinToolSpec
+	ProtocolVersion  uint32
+	ReadOnly         bool
+	ReadOnlyExecMode domain.ReadOnlyExecMode
+	FlushHook        runtime.FlushFunc
+}
+
+func newTurnGateAdapter(cfg turnGateAdapterConfig) *turnGateAdapter {
+	mode := domain.ParseReadOnlyExecMode(cfg.ReadOnlyExecMode)
+	if strings.TrimSpace(string(cfg.ReadOnlyExecMode)) == "" && cfg.ProtocolVersion < 2 && len(cfg.BuiltinTools) == 0 {
+		// Legacy v1 stubs without a manifest keep pre-slice read-only exec behavior.
+		mode = domain.ReadOnlyExecAllow
+	}
+	a := &turnGateAdapter{
+		hostSpecs:        make(map[string]runtime.HostToolSpec),
+		readOnly:         cfg.ReadOnly,
+		readOnlyExecMode: mode,
+		protocolVersion:  cfg.ProtocolVersion,
+		flushHook:        cfg.FlushHook,
+		slots:            make(map[string]*adapterSlot),
+		hostPending:      make(map[string]*pendingHostExecution),
+		workDir:          defaultAdapterWorkDir,
+	}
+	a.manifest = domain.ToolManifest{Builtins: buildBuiltinManifest(cfg)}
+	a.fx = &turnGateEffects{adapter: a}
+	a.actor = a.newActorLocked()
+	return a
+}
+
+func buildBuiltinManifest(cfg turnGateAdapterConfig) []domain.BuiltinToolSpec {
+	if len(cfg.BuiltinTools) > 0 {
+		out := make([]domain.BuiltinToolSpec, 0, len(cfg.BuiltinTools))
+		for _, spec := range cfg.BuiltinTools {
+			out = append(out, domain.BuiltinToolSpec{
+				Name:               spec.Name,
+				Category:           runtimeToDomainCategory(spec.Category),
+				PathArgKeys:        append([]string(nil), spec.PathArgKeys...),
+				ExpectsStreamStart: spec.ExpectsStreamStart,
+			})
+		}
+		return out
+	}
+	if cfg.ProtocolVersion < 2 {
+		return legacyBuiltinManifest()
+	}
+	return nil
+}
+
+// legacyBuiltinManifest keeps legacy v1 test stubs working when callers do not
+// provide BuiltinTools. TODO(slice-251): delete after v1 protocol removal.
+func legacyBuiltinManifest() []domain.BuiltinToolSpec {
+	type legacySpec struct {
+		name     string
+		category domain.Category
+		stream   bool
+	}
+	specs := []legacySpec{
+		{"bash", domain.CategoryExec, true},
+		{"shell", domain.CategoryExec, true},
+		{"powershell", domain.CategoryExec, true},
+		{"pwsh", domain.CategoryExec, true},
+		{"sh", domain.CategoryExec, true},
+		{"cmd", domain.CategoryExec, true},
+		{"exec_command", domain.CategoryExec, true},
+		{"unified_exec", domain.CategoryExec, true},
+		{"local_shell", domain.CategoryExec, true},
+		{"local_shell_call", domain.CategoryExec, true},
+		{"locallshellcall", domain.CategoryExec, true},
+		{"run_command", domain.CategoryExec, true},
+		{"run_cmd", domain.CategoryExec, true},
+		{"apply_patch", domain.CategoryWrite, true},
+		{"applypatch", domain.CategoryWrite, true},
+		{"filechange", domain.CategoryWrite, true},
+		{"file_change", domain.CategoryWrite, true},
+		{"patch", domain.CategoryWrite, true},
+		{"write_file", domain.CategoryWrite, true},
+		{"write", domain.CategoryWrite, true},
+		{"edit", domain.CategoryWrite, true},
+		{"create_file", domain.CategoryWrite, true},
+		{"view", domain.CategoryRead, false},
+		{"view_image", domain.CategoryRead, false},
+		{"view_file", domain.CategoryRead, false},
+		{"view_file_chunked", domain.CategoryRead, false},
+		{"view_file_outline", domain.CategoryRead, false},
+		{"view_code_item", domain.CategoryRead, false},
+		{"view_content_chunk", domain.CategoryRead, false},
+		{"read", domain.CategoryRead, false},
+		{"read_file", domain.CategoryRead, false},
+		{"notebookread", domain.CategoryRead, false},
+		{"read_notebook", domain.CategoryRead, false},
+		{"grep", domain.CategoryRead, false},
+		{"grep_search", domain.CategoryRead, false},
+		{"glob", domain.CategoryRead, false},
+		{"glob_files", domain.CategoryRead, false},
+		{"list_dir", domain.CategoryRead, false},
+		{"list_directory", domain.CategoryRead, false},
+		{"search", domain.CategoryRead, false},
+		{"search_directory", domain.CategoryRead, false},
+		{"find_file", domain.CategoryRead, false},
+		{"find_by_name", domain.CategoryRead, false},
+		{"ls", domain.CategoryRead, false},
+		{"skill_lookup", domain.CategoryRead, false},
+		{"web_search", domain.CategoryRead, false},
+		{"websearch", domain.CategoryRead, false},
+		{"todo_draft", domain.CategoryMeta, false},
+		{"todowrite", domain.CategoryMeta, false},
+		{"report_intent", domain.CategoryMeta, false},
+		{"update_steps", domain.CategoryMeta, false},
+		{"task_boundary", domain.CategoryMeta, false},
+	}
+	out := make([]domain.BuiltinToolSpec, 0, len(specs))
+	for _, spec := range specs {
+		out = append(out, domain.BuiltinToolSpec{
+			Name:               spec.name,
+			Category:           spec.category,
+			ExpectsStreamStart: spec.stream,
+		})
+	}
+	return out
+}
+
+func runtimeToDomainCategory(cat runtime.ToolCategory) domain.Category {
+	switch cat {
+	case runtime.ToolCategoryRead:
+		return domain.CategoryRead
+	case runtime.ToolCategoryWrite:
+		return domain.CategoryWrite
+	case runtime.ToolCategoryExec:
+		return domain.CategoryExec
+	case runtime.ToolCategoryMeta:
+		return domain.CategoryMeta
+	default:
+		return domain.CategoryUnspecified
+	}
+}
+
+func (a *turnGateAdapter) newActorLocked() *turngate.TurnGateActor {
+	domainCfg := domain.TurnGateDomain{
+		Manifest:         cloneManifest(a.manifest),
+		ReadOnlyExecMode: a.readOnlyExecMode,
+		// Per-call synthetic slot keys are not real tool names; graded read-only
+		// policy is evaluated in the adapter against the real tool name first.
+		ReadOnly: false,
+	}
+	logic := turngate.NewTurnGateLogicWithConfig(domainCfg)
+	actor, err := turngate.NewTurnGateActor(
+		turnrt.Config[turngate.TurnGateCtrl, turngate.TurnGateDomain]{
+			MachineType: "TurnGate",
+			MachineID:   "session-gate",
+		},
+		logic,
+		a.fx,
+	)
+	if err != nil {
+		return nil
+	}
+	return actor
+}
+
+func cloneManifest(in domain.ToolManifest) domain.ToolManifest {
+	out := domain.ToolManifest{
+		MCPReadOnlyWhitelist: append([]string(nil), in.MCPReadOnlyWhitelist...),
+	}
+	out.Builtins = make([]domain.BuiltinToolSpec, len(in.Builtins))
+	for i, spec := range in.Builtins {
+		spec.PathArgKeys = append([]string(nil), spec.PathArgKeys...)
+		out.Builtins[i] = spec
+	}
+	out.HostTools = make([]domain.HostToolSpec, len(in.HostTools))
+	for i, spec := range in.HostTools {
+		spec.PathArgKeys = append([]string(nil), spec.PathArgKeys...)
+		out.HostTools[i] = spec
+	}
+	return out
+}
+
+func (a *turnGateAdapter) nextActorKey(prefix string) string {
+	a.seq++
+	return fmt.Sprintf("%s:%d", prefix, a.seq)
+}
+
+func (a *turnGateAdapter) readOnlyEnabled() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.readOnly
+}
+
+func (a *turnGateAdapter) setReadOnly(readOnly bool) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.readOnly = readOnly
+	a.mu.Unlock()
+}
+
+func (a *turnGateAdapter) registerHostToolSpec(spec runtime.HostToolSpec) {
+	if a == nil {
+		return
+	}
+	name := strings.TrimSpace(spec.Name)
+	if name == "" {
+		return
+	}
+	a.mu.Lock()
+	a.hostSpecs[strings.ToLower(name)] = spec
+	a.rebuildHostManifestLocked()
+	a.mu.Unlock()
+}
+
+func (a *turnGateAdapter) rebuildHostManifestLocked() {
+	names := make([]string, 0, len(a.hostSpecs))
+	for name := range a.hostSpecs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	hosts := make([]domain.HostToolSpec, 0, len(names))
+	for _, name := range names {
+		spec := a.hostSpecs[name]
+		hosts = append(hosts, domain.HostToolSpec{
+			Name:                 spec.Name,
+			Category:             domain.CategoryUnspecified,
+			RequiresNonHostDrain: spec.RequiresNonHostDrain,
+		})
+	}
+	a.manifest.HostTools = hosts
+}
+
+func (a *turnGateAdapter) ensureHostTool(toolName string, defaultDrain bool) {
+	if a == nil {
+		return
+	}
+	name := strings.ToLower(strings.TrimSpace(toolName))
+	if name == "" {
+		return
+	}
+	a.mu.Lock()
+	if _, ok := a.hostSpecs[name]; !ok {
+		a.hostSpecs[name] = runtime.HostToolSpec{
+			Name:                 toolName,
+			RequiresNonHostDrain: defaultDrain,
+		}
+		a.rebuildHostManifestLocked()
+	}
+	a.mu.Unlock()
+}
+
+func (a *turnGateAdapter) barrierPolicy(toolName string, defaultDrain bool) domain.HostToolBarrierPolicy {
+	a.ensureHostTool(toolName, defaultDrain)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return domain.HostToolBarrierPolicyFor(a.manifest, toolName)
+}
+
+func (a *turnGateAdapter) evaluateReadOnly(
+	input runtime.PreToolUseInput,
+	escalation domain.Category,
+	existingReservation bool,
+	pauseRequested, paused bool,
+) domain.ReadOnlyDecision {
+	if a == nil || !a.readOnly {
+		return domain.ReadOnlyDecision{Allowed: true}
+	}
+	a.mu.Lock()
+	manifest := cloneManifest(a.manifest)
+	mode := a.readOnlyExecMode
+	a.mu.Unlock()
+	return domain.EvaluateReadOnlyPolicy(manifest, domain.ReadOnlyRequest{
+		ToolName:                input.ToolName,
+		Category:                runtimeToDomainCategory(input.Category),
+		EscalationCategory:      escalation,
+		ReadOnlyExecMode:        mode,
+		SubagentID:              input.SubagentID,
+		PauseRequested:          pauseRequested,
+		Paused:                  paused,
+		ReadOnlyReservationHeld: existingReservation,
+	})
+}
+
+func runtimeToDomainChannel(ch runtime.ObservationChannel) domain.ObservationChannel {
+	switch ch {
+	case runtime.ObservationChannelHook:
+		return domain.ObservationChannelHook
+	case runtime.ObservationChannelStream:
+		return domain.ObservationChannelStream
+	case runtime.ObservationChannelPermission:
+		return domain.ObservationChannelPermission
+	default:
+		return domain.ObservationChannelUnknown
+	}
+}
+
+func observationArguments(toolName string, args []byte, preview string) []byte {
+	if len(args) > 0 || strings.TrimSpace(preview) == "" {
+		return append([]byte(nil), args...)
+	}
+	if domain.CanonicalToolFamily(toolName) != "shell" {
+		return nil
+	}
+	payload, err := json.Marshal(map[string]string{"command": preview})
+	if err != nil {
+		return nil
+	}
+	return payload
+}
+
+func buildPreToolMeta(input runtime.PreToolUseInput, exemptScratchpad bool) inFlightReadRecord {
+	readKey, _ := BuildCanonicalReadKey(
+		input.Category, input.ToolName, input.ArgumentsJSON, input.CommandPreview,
+	)
+	return inFlightReadRecord{
+		canonicalReadKey: readKey,
+		commandPreview:   input.CommandPreview,
+		toolName:         input.ToolName,
+		category:         input.Category,
+		argsJSON:         append([]byte(nil), input.ArgumentsJSON...),
+		recordFactRead:   !isExemptProtocolTool(input.ToolName) && isFactReadCandidate(input),
+		exemptScratchpad: exemptScratchpad,
+	}
+}
+
+func applyDomainSlot(slot *adapterSlot, updated domain.InFlightSlot) {
+	slot.subjectKeys = append([]string(nil), updated.SubjectKeys...)
+	slot.boundIDs = append([]string(nil), updated.BoundIDs...)
+	slot.streamStarted = updated.StreamStarted
+	slot.completed = updated.Completed
+	if strings.TrimSpace(string(updated.EffectiveCategory)) != "" {
+		slot.category = updated.EffectiveCategory
+		slot.observedCategory = updated.EffectiveCategory
+	}
+	if updated.CanonicalToolFamily != "" {
+		slot.canonicalFamily = updated.CanonicalToolFamily
+	}
+}
+
+func (a *turnGateAdapter) ensureActorLocked() *turngate.TurnGateActor {
+	if a.actor == nil {
+		a.actor = a.newActorLocked()
+	}
+	return a.actor
+}
+
+func (a *turnGateAdapter) domainConfigLocked() domain.TurnGateDomain {
+	return domain.TurnGateDomain{
+		Manifest:         cloneManifest(a.manifest),
+		ReadOnlyExecMode: a.readOnlyExecMode,
+		WorkDir:          a.workDir,
+	}
+}
+
+func sortedSlotKeys(slots map[string]*adapterSlot) []string {
+	keys := make([]string, 0, len(slots))
+	for key := range slots {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func (a *turnGateAdapter) domainSlotsLocked() []domain.InFlightSlot {
+	keys := sortedSlotKeys(a.slots)
+	out := make([]domain.InFlightSlot, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, a.slots[key].domainSlot(a.modelStepSeq))
+	}
+	return out
+}
+
+// preCorrelationSlotsLocked excludes same-channel slots that already processed a
+// pre/permission observation on the incoming channel. Same-channel repeated
+// observations with no native ID are distinct invocations, while cross-channel
+// observations (HOOK + PERMISSION) still correlate to one slot.
+func (a *turnGateAdapter) preCorrelationSlotsLocked(obs domain.ToolObservation) []domain.InFlightSlot {
+	keys := sortedSlotKeys(a.slots)
+	out := make([]domain.InFlightSlot, 0, len(keys))
+	filterChannel := (obs.Kind == domain.ObservationKindPreTool || obs.Kind == domain.ObservationKindPermission) &&
+		obs.Channel != domain.ObservationChannelUnknown
+	rawID := strings.TrimSpace(obs.ToolCallID)
+	for _, key := range keys {
+		slot := a.slots[key]
+		if filterChannel && slot.observedChannel(obs.Channel) && !slot.hasBoundID(rawID) {
+			continue
+		}
+		out = append(out, slot.domainSlot(a.modelStepSeq))
+	}
+	return out
+}
+
+func (a *turnGateAdapter) preToolCorrelatesExisting(input runtime.PreToolUseInput) bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	obs := a.preToolObservationLocked(input, false)
+	_, res := domain.CorrelateObservation(a.domainConfigLocked(), a.preCorrelationSlotsLocked(obs), obs)
+	if !res.Matched {
+		return false
+	}
+	_, ok := a.slots[res.SlotID]
+	return ok
+}
+
+func slotMatchesSubject(slot *adapterSlot, category domain.Category, family, key string) bool {
+	if slot == nil || key == "" {
+		return false
+	}
+	slotFamily := slot.canonicalFamily
+	if slotFamily == "" {
+		slotFamily = domain.CanonicalToolFamily(slot.toolName)
+	}
+	if slotFamily != family {
+		return false
+	}
+	if domain.MergeCategory(slot.category, slot.observedCategory) != category {
+		return false
+	}
+	for _, candidate := range slot.subjectKeys {
+		if candidate == key {
+			return true
+		}
+	}
+	return false
+}
+
+func slotConflictsWithObservation(slot *adapterSlot, obs domain.ToolObservation) bool {
+	rawID := strings.TrimSpace(obs.ToolCallID)
+	if rawID == "" || len(slot.boundIDs) == 0 || slot.hasBoundID(rawID) {
+		return false
+	}
+	if obs.Kind == domain.ObservationKindStreamStart &&
+		(obs.Channel == domain.ObservationChannelStream || obs.Channel == domain.ObservationChannelUnknown) &&
+		!slot.streamStarted && !slot.completed {
+		return false
+	}
+	return true
+}
+
+func (a *turnGateAdapter) matchSubjectSlotLocked(
+	obs domain.ToolObservation,
+	archive func(*adapterSlot) bool,
+) *adapterSlot {
+	fingerprint := domain.ExtractObservationSubject(a.manifest, obs, a.workDir)
+	key := fingerprint.PrimarySubjectKey
+	if key == "" {
+		return nil
+	}
+	spec := domain.LookupTool(a.manifest, obs.ToolName)
+	category := domain.MergeCategory(spec.Category, obs.Category)
+	family := domain.CanonicalToolFamily(obs.ToolName)
+	var best *adapterSlot
+	for _, slot := range a.slots {
+		if slot.completed || (archive != nil && archive(slot)) {
+			continue
+		}
+		if slotConflictsWithObservation(slot, obs) {
+			continue
+		}
+		if !slotMatchesSubject(slot, category, family, key) {
+			continue
+		}
+		if obs.Channel != domain.ObservationChannelUnknown &&
+			len(slot.observedChannels) > 0 && !slot.observedChannel(obs.Channel) {
+			continue
+		}
+		if best == nil || slot.admissionSeq < best.admissionSeq {
+			best = slot
+		}
+	}
+	return best
+}
+
+func (a *turnGateAdapter) toolPathArgKeysLocked(toolName string) []string {
+	spec := domain.LookupTool(a.manifest, toolName)
+	return append([]string(nil), spec.PathArgKeys...)
+}
+
+func (a *turnGateAdapter) preToolObservationLocked(
+	input runtime.PreToolUseInput,
+	quotaReserved bool,
+) domain.ToolObservation {
+	channel := runtimeToDomainChannel(input.Channel)
+	kind := domain.ObservationKindPreTool
+	if channel == domain.ObservationChannelPermission {
+		kind = domain.ObservationKindPermission
+	}
+	return domain.ToolObservation{
+		Kind:                kind,
+		Channel:             channel,
+		ToolCallID:          strings.TrimSpace(input.ToolCallID),
+		ToolName:            input.ToolName,
+		Category:            runtimeToDomainCategory(input.Category),
+		ArgumentsJSON:       observationArguments(input.ToolName, input.ArgumentsJSON, input.CommandPreview),
+		PathArgKeys:         a.toolPathArgKeysLocked(input.ToolName),
+		SubagentID:          input.SubagentID,
+		ApprovedStep:        a.modelStepSeq,
+		ModelStepSeq:        a.modelStepSeq,
+		ReadOnlyReservation: quotaReserved,
+	}
+}
+
+func (a *turnGateAdapter) addPreToolSlot(
+	ctx context.Context,
+	input runtime.PreToolUseInput,
+	quotaReserved, exemptScratchpad bool,
+) *adapterSlot {
+	meta := buildPreToolMeta(input, exemptScratchpad)
+	a.mu.Lock()
+	obs := a.preToolObservationLocked(input, quotaReserved)
+	_, res := domain.CorrelateObservation(a.domainConfigLocked(), a.preCorrelationSlotsLocked(obs), obs)
+	if res.Matched {
+		if existing, ok := a.slots[res.SlotID]; ok {
+			applyDomainSlot(existing, res.Slot)
+			existing.markChannel(obs.Channel)
+			existing.quotaReserved = existing.quotaReserved || quotaReserved
+			existing.exemptScratchpad = existing.exemptScratchpad || exemptScratchpad
+			if existing.meta.canonicalReadKey == "" {
+				existing.meta = meta
+			}
+			actorKey := existing.actorKey
+			a.mu.Unlock()
+			a.observePreActor(ctx, actorKey)
+			return existing
+		}
+	}
+	dom := res.Slot
+	a.admissionSeq++
+	slot := &adapterSlot{
+		actorKey:         a.nextActorKey("slot"),
+		toolName:         input.ToolName,
+		category:         dom.EffectiveCategory,
+		observedCategory: dom.EffectiveCategory,
+		canonicalFamily:  dom.CanonicalToolFamily,
+		subjectKeys:      append([]string(nil), dom.SubjectKeys...),
+		boundIDs:         append([]string(nil), dom.BoundIDs...),
+		expectsStream:    dom.ExpectsStreamStart || a.toolExpectsStreamLocked(input.ToolName),
+		approvedStep:     a.modelStepSeq,
+		quotaReserved:    quotaReserved,
+		exemptScratchpad: exemptScratchpad,
+		anonymous:        strings.TrimSpace(input.ToolCallID) == "",
+		subagentID:       input.SubagentID,
+		meta:             meta,
+		admissionSeq:     a.admissionSeq,
+	}
+	slot.markChannel(obs.Channel)
+	if strings.TrimSpace(string(slot.category)) == "" {
+		slot.category = runtimeToDomainCategory(input.Category)
+		slot.observedCategory = slot.category
+	}
+	if slot.canonicalFamily == "" {
+		slot.canonicalFamily = domain.CanonicalToolFamily(input.ToolName)
+	}
+	a.slots[slot.actorKey] = slot
+	actorKey := slot.actorKey
+	a.mu.Unlock()
+	a.observePreActor(ctx, actorKey)
+	return slot
+}
+
+func (a *turnGateAdapter) observePreActor(ctx context.Context, actorKey string) {
+	a.mu.Lock()
+	actor := a.ensureActorLocked()
+	a.mu.Unlock()
+	if actor != nil {
+		_, _ = actor.OnObservePre(ctx, turngate.ObservePreRequest{
+			ToolCall: actorKey,
+			Decision: "ALLOW",
+		})
+	}
+}
+
+func (a *turnGateAdapter) toolExpectsStreamLocked(toolName string) bool {
+	spec := domain.LookupTool(a.manifest, toolName)
+	return spec.ExpectsStreamStart && spec.Registered
+}
+
+func adapterRawCallID(key string) string {
+	return strings.TrimPrefix(strings.TrimSpace(key), "tc:")
+}
+
+func (a *turnGateAdapter) findBoundSlotLocked(rawID string) *adapterSlot {
+	if rawID == "" {
+		return nil
+	}
+	for _, key := range sortedSlotKeys(a.slots) {
+		slot := a.slots[key]
+		if slot.actorKey == "id:"+rawID {
+			return slot
+		}
+		for _, bound := range slot.boundIDs {
+			if bound == rawID {
+				return slot
+			}
+		}
+	}
+	return nil
+}
+
+func (a *turnGateAdapter) slotFor(key string) (*adapterSlot, bool) {
+	if a == nil || key == "" {
+		return nil, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	slot := a.findBoundSlotLocked(adapterRawCallID(key))
+	return slot, slot != nil
+}
+
+func (a *turnGateAdapter) mergeSlotCategory(key string, cat runtime.ToolCategory) {
+	if a == nil || key == "" {
+		return
+	}
+	a.mu.Lock()
+	if slot := a.findBoundSlotLocked(adapterRawCallID(key)); slot != nil {
+		slot.observedCategory = domain.MergeCategory(slot.observedCategory, runtimeToDomainCategory(cat))
+	}
+	a.mu.Unlock()
+}
+
+func (a *turnGateAdapter) removeSlotByKey(key string) (*adapterSlot, bool) {
+	if a == nil || key == "" {
+		return nil, false
+	}
+	a.mu.Lock()
+	slot := a.findBoundSlotLocked(adapterRawCallID(key))
+	if slot != nil {
+		a.removeSlotLocked(slot)
+	}
+	a.mu.Unlock()
+	if slot == nil {
+		return nil, false
+	}
+	a.observePost(slot.actorKey)
+	return slot, true
+}
+
+func (a *turnGateAdapter) observePost(actorKey string) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	actor := a.actor
+	a.mu.Unlock()
+	if actor != nil {
+		_, _ = actor.OnObservePost(context.Background(), turngate.ObservePostRequest{ToolCall: actorKey})
+	}
+}
+
+func (a *turnGateAdapter) firstAnonymousSlotLocked(toolName string) *adapterSlot {
+	var oldest *adapterSlot
+	for _, slot := range a.slots {
+		if !slot.anonymous || slot.toolName != toolName || slot.completed {
+			continue
+		}
+		if oldest == nil || slot.admissionSeq < oldest.admissionSeq {
+			oldest = slot
+		}
+	}
+	return oldest
+}
+
+func (a *turnGateAdapter) uniqueNamedFamilySlotLocked(toolName string) *adapterSlot {
+	family := gateToolFamily(toolName)
+	if family == "" {
+		return nil
+	}
+	var match *adapterSlot
+	count := 0
+	for _, key := range sortedSlotKeys(a.slots) {
+		slot := a.slots[key]
+		if slot.anonymous || gateToolFamily(slot.toolName) != family {
+			continue
+		}
+		count++
+		match = slot
+	}
+	if count != 1 {
+		return nil
+	}
+	return match
+}
+
+func (a *turnGateAdapter) postToolObservationLocked(input runtime.PostToolUseInput) domain.ToolObservation {
+	return domain.ToolObservation{
+		Kind:          domain.ObservationKindStreamComplete,
+		Channel:       runtimeToDomainChannel(input.Channel),
+		ToolCallID:    strings.TrimSpace(input.ToolCallID),
+		ToolName:      input.ToolName,
+		ArgumentsJSON: observationArguments(input.ToolName, input.ArgumentsJSON, input.CommandPreview),
+		PathArgKeys:   a.toolPathArgKeysLocked(input.ToolName),
+		SubagentID:    input.SubagentID,
+		ApprovedStep:  a.modelStepSeq,
+		ModelStepSeq:  a.modelStepSeq,
+	}
+}
+
+func (a *turnGateAdapter) completeTool(input runtime.PostToolUseInput) *adapterSlot {
+	if a == nil {
+		return nil
+	}
+	rawID := strings.TrimSpace(input.ToolCallID)
+	a.mu.Lock()
+	if rawID != "" {
+		if slot := a.findBoundSlotLocked(rawID); slot != nil {
+			a.removeSlotLocked(slot)
+			a.mu.Unlock()
+			a.observePost(slot.actorKey)
+			return slot
+		}
+	}
+	obs := a.postToolObservationLocked(input)
+	_, res := domain.CorrelateObservation(a.domainConfigLocked(), a.domainSlotsLocked(), obs)
+	if res.Matched {
+		if slot, ok := a.slots[res.SlotID]; ok {
+			applyDomainSlot(slot, res.Slot)
+			a.removeSlotLocked(slot)
+			a.mu.Unlock()
+			a.observePost(slot.actorKey)
+			return slot
+		}
+	}
+	slot := a.matchSubjectSlotLocked(obs, nil)
+	if slot == nil {
+		slot = a.completionFallbackLocked(input, rawID, len(obs.ArgumentsJSON) == 0)
+	}
+	if slot != nil {
+		a.removeSlotLocked(slot)
+	}
+	a.mu.Unlock()
+	if slot != nil {
+		a.observePost(slot.actorKey)
+	}
+	return slot
+}
+
+func (a *turnGateAdapter) completionFallbackLocked(
+	input runtime.PostToolUseInput,
+	rawID string,
+	argsEmpty bool,
+) *adapterSlot {
+	if !argsEmpty || isEventFallbackPostInput(input) ||
+		strings.TrimSpace(input.CommandPreview) != "" {
+		return nil
+	}
+	if rawID == "" {
+		if a.protocolVersion >= 2 {
+			return nil
+		}
+		// Legacy v1 harnesses emit anonymous hook pairs with mismatched hook IDs
+		// and no subject metadata; preserve the original FIFO release behavior.
+		return a.firstAnonymousSlotLocked(input.ToolName)
+	}
+	return a.uniqueNamedFamilySlotLocked(input.ToolName)
+}
+
+func (a *turnGateAdapter) activeCount() int {
+	if a == nil {
+		return 0
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.slots)
+}
+
+func (a *turnGateAdapter) hostRequiresDrain(toolName string, defaultDrain bool) bool {
+	if a == nil {
+		return defaultDrain
+	}
+	return a.barrierPolicy(toolName, defaultDrain) == domain.BarrierDrainNonHost
+}
+
+func (a *turnGateAdapter) activeExcluding(key string) int {
+	n := a.activeCount()
+	if key == "" {
+		return n
+	}
+	if _, ok := a.slotFor(key); ok && n > 0 {
+		return n - 1
+	}
+	return n
+}
+
+func (a *turnGateAdapter) diagnosticToolNames() []string {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	names := make([]string, 0, len(a.slots))
+	for _, key := range sortedSlotKeys(a.slots) {
+		names = append(names, a.slots[key].toolName)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func (a *turnGateAdapter) allSlots() []*adapterSlot {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.allSlotsLocked()
+}
+
+func (a *turnGateAdapter) allSlotsLocked() []*adapterSlot {
+	keys := sortedSlotKeys(a.slots)
+	out := make([]*adapterSlot, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, a.slots[key])
+	}
+	return out
+}
+
+func (a *turnGateAdapter) observeStreamStart(ev runtime.Event) bool {
+	return a.observeStreamEvent(ev, domain.ObservationKindStreamStart)
+}
+
+func (a *turnGateAdapter) observeStreamComplete(ev runtime.Event) bool {
+	return a.observeStreamEvent(ev, domain.ObservationKindStreamComplete)
+}
+
+func (a *turnGateAdapter) observeStreamEvent(ev runtime.Event, kind domain.ObservationKind) bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	obs := domain.ToolObservation{
+		Kind:          kind,
+		Channel:       domain.ObservationChannelStream,
+		ToolCallID:    strings.TrimSpace(ev.ToolCallID),
+		ToolName:      ev.ToolName,
+		ArgumentsJSON: observationArguments(ev.ToolName, ev.ArgumentsJSON, ""),
+		PathArgKeys:   a.toolPathArgKeysLocked(ev.ToolName),
+		SubagentID:    ev.SubagentName,
+		ApprovedStep:  a.modelStepSeq,
+		ModelStepSeq:  a.modelStepSeq,
+	}
+	_, res := domain.CorrelateObservation(a.domainConfigLocked(), a.domainSlotsLocked(), obs)
+	slot := a.slots[res.SlotID]
+	if res.Matched && slot != nil {
+		applyDomainSlot(slot, res.Slot)
+		slot.markChannel(obs.Channel)
+	}
+	if slot == nil && kind == domain.ObservationKindStreamStart {
+		slot = a.matchSubjectSlotLocked(obs, func(s *adapterSlot) bool {
+			return s.streamStarted
+		})
+		if slot != nil {
+			slot.streamStarted = true
+			slot.approvedStep = a.modelStepSeq
+			slot.markChannel(obs.Channel)
+			if rawID := strings.TrimSpace(obs.ToolCallID); rawID != "" && !slot.hasBoundID(rawID) {
+				slot.boundIDs = append(slot.boundIDs, rawID)
+			}
+		}
+	}
+	actor := a.actor
+	a.mu.Unlock()
+	if slot == nil {
+		return false
+	}
+	return a.notifyStreamActor(kind, actor, slot)
+}
+
+func (a *turnGateAdapter) notifyStreamActor(
+	kind domain.ObservationKind,
+	actor *turngate.TurnGateActor,
+	slot *adapterSlot,
+) bool {
+	if actor == nil {
+		return kind == domain.ObservationKindStreamStart
+	}
+	if kind == domain.ObservationKindStreamStart {
+		resp, err := actor.OnObserveStreamStart(context.Background(), turngate.ObserveStreamStartRequest{ToolCall: slot.actorKey})
+		if err != nil {
+			return false
+		}
+		if !resp.Accepted {
+			a.mu.Lock()
+			slot.streamStarted = false
+			a.mu.Unlock()
+			return false
+		}
+		return true
+	}
+	resp, err := actor.OnObserveStreamComplete(context.Background(), turngate.ObserveStreamCompleteRequest{ToolCall: slot.actorKey})
+	return err == nil && resp.Completed
+}
+
+func (a *turnGateAdapter) observeModelStep(ctx context.Context) int64 {
+	if a == nil {
+		return 0
+	}
+	a.mu.Lock()
+	a.modelStepSeq++
+	seq := a.modelStepSeq
+	actor := a.actor
+	a.mu.Unlock()
+	if actor != nil {
+		_, _ = actor.OnObserveModelStep(ctx, turngate.ObserveModelStepRequest{})
+	}
+	return seq
+}
+
+func (a *turnGateAdapter) effectFlush() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	hook := a.flushHook
+	ctx := a.flushContext
+	version := a.protocolVersion
+	a.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ack := false
+	if hook != nil {
+		ack = hook(ctx) == nil
+	} else if version < 2 {
+		// Legacy v1 configurations with no flush hook keep pre-slice compatibility.
+		ack = true
+	}
+	a.mu.Lock()
+	a.lastFlushAck = ack
+	a.mu.Unlock()
+}
+
+func (a *turnGateAdapter) flushAndReclaim(ctx context.Context) ([]*adapterSlot, bool) {
+	if a == nil {
+		return nil, false
+	}
+	a.flushMu.Lock()
+	defer a.flushMu.Unlock()
+	a.mu.Lock()
+	a.flushContext = ctx
+	a.lastFlushAck = false
+	a.mu.Unlock()
+	a.fx.Flush()
+	a.mu.Lock()
+	ack := a.lastFlushAck
+	a.mu.Unlock()
+	if !ack {
+		return nil, false
+	}
+	return a.reclaimOrphans(true), true
+}
+
+func (a *turnGateAdapter) reclaimOrphans(flushAck bool) []*adapterSlot {
+	a.mu.Lock()
+	all := a.allSlotsLocked()
+	snap := make([]domain.InFlightSlot, 0, len(all))
+	byID := make(map[string]*adapterSlot, len(all))
+	for _, slot := range all {
+		domSlot := slot.domainSlot(a.modelStepSeq)
+		snap = append(snap, domSlot)
+		byID[domSlot.SlotID] = slot
+	}
+	result := domain.ReclaimOrphansAfterFlushAck(snap, flushAck, a.modelStepSeq)
+	reclaimed := make([]*adapterSlot, 0, len(result.Reclaimed))
+	for _, rec := range result.Reclaimed {
+		slot, ok := byID[rec.Slot.SlotID]
+		if !ok {
+			continue
+		}
+		a.removeSlotLocked(slot)
+		reclaimed = append(reclaimed, slot)
+	}
+	a.mu.Unlock()
+	for _, slot := range reclaimed {
+		a.observePost(slot.actorKey)
+	}
+	return reclaimed
+}
+
+func (a *turnGateAdapter) removeSlotLocked(slot *adapterSlot) {
+	if slot == nil {
+		return
+	}
+	delete(a.slots, slot.actorKey)
+}
+
+func (a *turnGateAdapter) clearSlots() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	old := a.actor
+	a.actor = nil
+	clear(a.slots)
+	a.modelStepSeq = 0
+	a.seq = 0
+	a.admissionSeq = 0
+	pending := a.hostPending
+	clear(a.hostPending)
+	a.mu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+	for _, pe := range pending {
+		pe.complete(runtime.ToolOutput{}, fmt.Errorf("turn cleaned up before host tool execution"))
+	}
+}
+
+func (a *turnGateAdapter) executeHostTool(
+	ctx context.Context,
+	toolName string,
+	call runtime.ToolInvocation,
+	handler runtime.ToolHandler,
+) (runtime.ToolOutput, error) {
+	if handler == nil {
+		return runtime.ToolOutput{}, fmt.Errorf("host tool %q has no handler", toolName)
+	}
+	if a == nil {
+		return invokeHostHandler(ctx, toolName, handler, call)
+	}
+	a.mu.Lock()
+	actor := a.ensureActorLocked()
+	hostKey := a.nextActorKey("host")
+	pe := &pendingHostExecution{
+		ctx:     ctx,
+		call:    call,
+		name:    toolName,
+		handler: handler,
+		done:    make(chan struct{}),
+	}
+	a.hostPending[hostKey] = pe
+	a.mu.Unlock()
+	if actor == nil {
+		a.mu.Lock()
+		delete(a.hostPending, hostKey)
+		a.mu.Unlock()
+		return invokeHostHandler(ctx, toolName, handler, call)
+	}
+	if _, err := actor.OnAdmitHostTool(ctx, turngate.AdmitHostToolRequest{
+		ToolCall:      hostKey,
+		RequiresDrain: false,
+	}); err != nil {
+		a.mu.Lock()
+		delete(a.hostPending, hostKey)
+		a.mu.Unlock()
+		return invokeHostHandler(ctx, toolName, handler, call)
+	}
+	select {
+	case <-pe.done:
+		return pe.out, pe.err
+	case <-ctx.Done():
+		return runtime.ToolOutput{}, ctx.Err()
+	}
+}
+
+func (a *turnGateAdapter) effectExecuteHostTool(actorKey string) {
+	a.mu.Lock()
+	pe := a.hostPending[actorKey]
+	if pe != nil {
+		delete(a.hostPending, actorKey)
+	}
+	a.mu.Unlock()
+	if pe == nil {
+		return
+	}
+	go func(exec *pendingHostExecution) {
+		out, err := invokeHostHandler(exec.ctx, exec.name, exec.handler, exec.call)
+		exec.complete(out, err)
+	}(pe)
+}
+
+func invokeHostHandler(
+	ctx context.Context,
+	toolName string,
+	handler runtime.ToolHandler,
+	call runtime.ToolInvocation,
+) (out runtime.ToolOutput, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = runtime.ToolOutput{}
+			err = fmt.Errorf("host tool %q panicked: %v", toolName, r)
+		}
+	}()
+	return handler(ctx, call)
+}
