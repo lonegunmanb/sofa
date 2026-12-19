@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -195,17 +194,17 @@ func maxCheckpointTimeline(records []checkpoint.CheckpointRecord) uint64 {
 // control plane and the live worker control plane. JSON field names match
 // runner.persistedControlPlaneState so both writers interoperate.
 type nibBoardNodeState struct {
-	Interjections          []session.HumanInterjection          `json:"interjections,omitempty"`
-	Conversation           []session.ConversationEntry          `json:"conversation,omitempty"`
-	NextTimelineSeq        uint64                               `json:"next_timeline_seq,omitempty"`
-	PendingUnrepliedCount  int                                  `json:"pending_unreplied_count,omitempty"`
-	InterjectionDelivered  map[string][]string                  `json:"interjection_delivered,omitempty"`
-	CheckpointTimelineSeqs map[uint64]uint64                    `json:"checkpoint_timeline_seqs,omitempty"`
-	InterjectionLog        []run.InterjectionRecord             `json:"interjection_log,omitempty"`
-	RegisteredWorkBranches map[string]json.RawMessage           `json:"registered_work_branches,omitempty"`
-	QCLedgerSnapshot       []byte                               `json:"qc_ledger_snapshot,omitempty"`
-	MigrationStartSHA      string                               `json:"migration_start_sha,omitempty"`
-	MigrationStartEpoch    uint64                               `json:"migration_start_epoch,omitempty"`
+	Interjections          []session.HumanInterjection `json:"interjections,omitempty"`
+	Conversation           []session.ConversationEntry `json:"conversation,omitempty"`
+	NextTimelineSeq        uint64                      `json:"next_timeline_seq,omitempty"`
+	PendingUnrepliedCount  int                         `json:"pending_unreplied_count,omitempty"`
+	InterjectionDelivered  map[string][]string         `json:"interjection_delivered,omitempty"`
+	CheckpointTimelineSeqs map[uint64]uint64           `json:"checkpoint_timeline_seqs,omitempty"`
+	InterjectionLog        []run.InterjectionRecord    `json:"interjection_log,omitempty"`
+	RegisteredWorkBranches map[string]json.RawMessage  `json:"registered_work_branches,omitempty"`
+	QCLedgerSnapshot       []byte                      `json:"qc_ledger_snapshot,omitempty"`
+	MigrationStartSHA      string                      `json:"migration_start_sha,omitempty"`
+	MigrationStartEpoch    uint64                      `json:"migration_start_epoch,omitempty"`
 }
 
 func cloneNibBoardState(st *nibBoardNodeState) *nibBoardNodeState {
@@ -415,11 +414,6 @@ func (b *nibBoardStore) appendInterjection(
 	return entry, cloneNibBoardState(st)
 }
 
-func (b *nibBoardStore) queuedInterjectionCount(ctx context.Context, runID, nodeAddr string) int {
-	st := b.snapshot(ctx, runID, nodeAddr)
-	return len(st.Interjections)
-}
-
 func (s *Server) applyNibBoardStateToDetail(
 	ctx context.Context,
 	runID, canonical string,
@@ -503,8 +497,4 @@ func pendingHumanBoardCount(entries []session.ConversationEntry) int {
 		}
 	}
 	return count
-}
-
-func isBlobNotFound(err error) bool {
-	return errors.Is(err, blob.ErrNotFound)
 }
