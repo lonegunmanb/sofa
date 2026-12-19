@@ -22,6 +22,9 @@ import (
 )
 
 func TestGRPCClientOpenerCrashRelaunchRemovesOwnedSocket_Issue121(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("host go-plugin listens on TCP on Windows, not Unix sockets")
+	}
 	pluginBin := buildRelaunchLoopbackPlugin(t)
 	tmpDir := t.TempDir()
 	t.Setenv("TMPDIR", tmpDir)
