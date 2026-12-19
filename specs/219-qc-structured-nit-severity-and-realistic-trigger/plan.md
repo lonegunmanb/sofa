@@ -18,7 +18,8 @@
    `nit`/`suggestion` non-blocking in `SubmitVerdict` in `internal/session/qc_ledger.go`.
 3. Update `sofa_qc_open_issues` schema/description and `sofa_qc_list_issues` projection in
    `nib/session/protocol_tools.go`.
-4. Render `- Realistic trigger:` and strengthen `## Pragmatic Overrule Standard` in
+4. Render per-issue normalized severity (`- Severity: nit|blocker|suggestion`), render
+   `- Realistic trigger:` only when non-empty, and strengthen `## Pragmatic Overrule Standard` in
    `internal/session/arbitration_prompts.go`.
 5. Add built-in QC start/continuation severity guidance in `nib/session/runner.go`.
 6. Normalize the delivered QC system prompt at `prepareQCPhase` assembly so the inherited
@@ -35,7 +36,7 @@
 | `Restore` legacy snapshots | Missing `severity` defaults to blocker; missing `realistic_trigger` still restores | `internal/session/qc_ledger.go` `Restore` | `TestQCLedgerLegacySnapshotDefaultsSeverityAndRejectsUnknownSeverity` + `TestQCLedgerLegacySnapshotWithoutRealisticTriggerRestores` |
 | `sofa_qc_list_issues` JSON output | Existing fields (`id`, `criterion`, `code`, `severity`, `status`, `path`, `message`, `evidence`, `repair_hint`, `opened_round`, `resolved_round`) unchanged; additive `realistic_trigger` (`omitempty`) | `nib/session/protocol_tools.go` `projectQCListIssue` | `TestQCListIssuesDefaultOpenAndAllFiltering` + `TestQCListIssuesProjectsRealisticTrigger` |
 | `FormatHistoryForPrompt` format | Existing headings/fields unchanged; additive `- Realistic trigger:` line only when non-empty | `internal/session/qc_ledger.go` `FormatHistoryForPrompt` | `TestQCLedgerSnapshotRestoreAndHistoryAreStable` + `TestQCLedgerBlockerRequiresRealisticTriggerAtomically` |
-| `FormatArbitratorExpertPrompt` ledger rendering | Existing fields/sections unchanged; additive `- Realistic trigger:` line only when non-empty | `internal/session/arbitration_prompts.go` `FormatArbitratorExpertPrompt` | `TestFormatArbitratorExpertPromptRendersRealisticTriggerOnlyWhenPresent` |
+| `FormatArbitratorExpertPrompt` ledger rendering | Existing fields/sections unchanged; additive per-issue `- Severity:` line (normalizing omitted severity to `blocker`) and additive `- Realistic trigger:` line only when non-empty | `internal/session/arbitration_prompts.go` `FormatArbitratorExpertPrompt` | `TestFormatArbitratorExpertPrompt`, `TestFormatArbitratorExpertPromptOmitsEmptyRealisticTrigger`, `TestFormatArbitratorExpertPromptRendersSeverityPerIssue` |
 | `DowngradeIssue` | Still requires an open blocker and converts to suggestion | `nib/session/protocol_tools.go` `qcResolveDisputesHandler` | `TestQCLedgerSeverityControlsVerdictsAndDowngrade` |
 | QC system prompt verdict rule | Inherited host legacy clause rewritten to blocker-only at QC assembly; idempotent when already blocker-only | `nib/session/runner.go` `prepareQCPhase` / `normalizeQCVerdictContract` | `TestQCVerdictPromptContract_BlockerOnly` |
 | QC start/continuation prompts | Existing task prompt preserved; additive severity/trigger guidance stating pass requires zero open blockers and revise requires at least one open blocker | `nib/session/runner.go` `RunQCPhase` / `qcProtocolReminderPrompt` | `TestQCVerdictPromptContract_BlockerOnly` |

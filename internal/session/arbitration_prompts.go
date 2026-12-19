@@ -80,6 +80,7 @@ func FormatArbitratorExpertPrompt(in ArbitratorExpertPromptInput) string {
 	} else {
 		for _, issue := range cloneQCIssues(in.QCIssues) {
 			fmt.Fprintf(&b, "### %s [%s]\n", issue.ID, issue.Criterion)
+			fmt.Fprintf(&b, "- Severity: %s\n", issueSeverity(issue))
 			fmt.Fprintf(&b, "- Code: %s\n", issue.Code)
 			fmt.Fprintf(&b, "- Message: %s\n", issue.Message)
 			if issue.Path != "" {
