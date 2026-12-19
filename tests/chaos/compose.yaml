@@ -1,18 +1,18 @@
-# Stage 13 Slice 194 chaos topology.
+# Stage 13 Slice 216a chaos topology.
 #
 # Physical isolation: cp-node, worker-1 and worker-2 live on three separate
 # bridge networks (cp_net / w1_net / w2_net). Toxiproxy is the ONLY container
 # attached to all three, so every cross-plane byte (registry heartbeat, reverse
 # service-invocation ping, actor placement, S3 presign traffic) must traverse it.
 #
-# Every node launches its own external daprd with an explicit
+# Each node launches its own external daprd with an explicit
 # --dapr-internal-grpc-listen-address=0.0.0.0 and a distinct
 # --dapr-internal-grpc-port; sidecar network-mode overrides are never used so the
 # same file runs on Docker and Podman.
 #
-# SOFA_CHAOS_IMAGE must contain both `daprd` and the `sofa` binary. The worker
-# image additionally must NOT ship docker/podman CLIs so a pure host node skips
-# the NVIDIA CDI gate and uses the read-only nvidia-smi stub instead.
+# SOFA_CHAOS_IMAGE must contain `daprd`, `nib`, `sofa` and `sofa-executor`. The
+# Worker image additionally must NOT ship docker/podman CLIs so a pure host node
+# skips the NVIDIA CDI gate and uses the read-only nvidia-smi stub instead.
 name: sofa-chaos
 
 networks:
@@ -28,6 +28,7 @@ volumes:
   redis_data:
   consul_data:
   cp_state:
+  sofa_cp_state:
   w1_state:
   w2_state:
 
@@ -104,6 +105,8 @@ services:
       DAPR_HTTP_PORT: "3500"
       DAPR_GRPC_PORT: "50001"
       APP_API_TOKEN: ${SOFA_CHAOS_APP_API_TOKEN:-chaos-app-token}
+      AWS_ACCESS_KEY_ID: ${SOFA_CHAOS_S3_ACCESS_KEY:-chaos-access}
+      AWS_SECRET_ACCESS_KEY: ${SOFA_CHAOS_S3_SECRET_KEY:-chaos-secret}
       # Slice 195 fast-clock passthrough: unset variables expand to empty and nib/
       # falls back to the 4737adb production defaults.
       NIB_REGISTRY_HEARTBEAT_INTERVAL: ${NIB_REGISTRY_HEARTBEAT_INTERVAL:-}
@@ -121,8 +124,9 @@ services:
     networks:
       - cp_net
     command:
-      # daprd's app channel targets sofa server's internal Dapr callback listener
-      # (50050 in distributed mode); the public router answers 404 for /v1.0/actors/*.
+      # daprd's app channel targets the nib server internal Dapr callback
+      # listener (loopback 127.0.0.1:50050 in the same container); the public
+      # router answers 404 for /v1.0/actors/*.
       - /bin/sh
       - -c
       - |
@@ -139,8 +143,76 @@ services:
           --placement-host-address toxiproxy:15005 \
           --components-path /components \
           --config /config/config.yaml &
-        exec /usr/local/bin/sofa server \
+        exec /usr/local/bin/nib server \
+          --app-id cp-node \
           --listen 0.0.0.0:8080 \
+          --internal-listen 127.0.0.1:50050 \
+          --state-dir /var/lib/sofa \
+          --dapr-grpc-port 50001 \
+          --api-token chaos-api-token \
+          --app-api-token "${APP_API_TOKEN}" \
+          --s3-endpoint http://toxiproxy:17070 \
+          --s3-force-path-style \
+          --s3-bucket sofa-chaos \
+          --s3-region us-east-1
+
+  sofa-cp:
+    image: ${SOFA_CHAOS_IMAGE:-ghcr.io/lonegunmanb/sofa:chaos-stage13}
+    depends_on:
+      - cp-node
+      - toxiproxy
+      - redis
+      - consul
+      - dapr-placement
+      - versitygw
+    environment:
+      DAPR_HOST_IP: toxiproxy
+      DAPR_PORT: "15003"
+      DAPR_HTTP_PORT: "3500"
+      DAPR_GRPC_PORT: "50001"
+      APP_API_TOKEN: ${SOFA_CHAOS_APP_API_TOKEN:-chaos-app-token}
+      NIB_API_TOKEN: chaos-api-token
+      AWS_ACCESS_KEY_ID: ${SOFA_CHAOS_S3_ACCESS_KEY:-chaos-access}
+      AWS_SECRET_ACCESS_KEY: ${SOFA_CHAOS_S3_SECRET_KEY:-chaos-secret}
+      # Slice 195 fast-clock passthrough: unset variables expand to empty and nib/
+      # falls back to the 4737adb production defaults.
+      NIB_REGISTRY_HEARTBEAT_INTERVAL: ${NIB_REGISTRY_HEARTBEAT_INTERVAL:-}
+      NIB_REGISTRY_SUSPECT_TIMEOUT: ${NIB_REGISTRY_SUSPECT_TIMEOUT:-}
+      NIB_REGISTRY_PROBE_INTERVAL: ${NIB_REGISTRY_PROBE_INTERVAL:-}
+      NIB_REGISTRY_DEAD_THRESHOLD: ${NIB_REGISTRY_DEAD_THRESHOLD:-}
+      NIB_OUTBOX_RETRY_BASE: ${NIB_OUTBOX_RETRY_BASE:-}
+    ports:
+      - "18081:8080"
+    volumes:
+      - ./config/dapr:/config:ro
+      - ./config/dapr/components:/components:ro
+      - sofa_cp_state:/var/lib/sofa
+    networks:
+      - cp_net
+    command:
+      # Pure control plane: connects to the external nib work plane via
+      # --nib-endpoint (zero local TaskActor/ProcessRegistryActor/worker) while
+      # keeping its own Dapr sidecar for sofa control-plane actors.
+      - /bin/sh
+      - -c
+      - |
+        daprd \
+          --app-id sofa-cp \
+          --app-port 50050 \
+          --app-protocol http \
+          --app-token "${APP_API_TOKEN}" \
+          --dapr-http-port 3500 \
+          --dapr-grpc-port 50001 \
+          --dapr-listen-addresses 0.0.0.0 \
+          --dapr-internal-grpc-listen-address 0.0.0.0 \
+          --dapr-internal-grpc-port 15003 \
+          --placement-host-address toxiproxy:15005 \
+          --components-path /components \
+          --config /config/config.yaml &
+        exec /usr/local/bin/sofa server \
+          --nib-endpoint http://cp-node:8080 \
+          --listen 0.0.0.0:8080 \
+          --internal-listen 127.0.0.1:50050 \
           --state-dir /var/lib/sofa \
           --dapr-grpc-port 50001 \
           --api-token chaos-api-token \
@@ -161,6 +233,8 @@ services:
       DAPR_HTTP_PORT: "3500"
       DAPR_GRPC_PORT: "50001"
       APP_API_TOKEN: ${SOFA_CHAOS_APP_API_TOKEN:-chaos-app-token}
+      AWS_ACCESS_KEY_ID: ${SOFA_CHAOS_S3_ACCESS_KEY:-chaos-access}
+      AWS_SECRET_ACCESS_KEY: ${SOFA_CHAOS_S3_SECRET_KEY:-chaos-secret}
       # Slice 195 fast-clock passthrough: unset variables expand to empty and nib/
       # falls back to the 4737adb production defaults.
       NIB_REGISTRY_HEARTBEAT_INTERVAL: ${NIB_REGISTRY_HEARTBEAT_INTERVAL:-}
@@ -193,13 +267,18 @@ services:
           --placement-host-address toxiproxy:15005 \
           --components-path /components \
           --config /config/config.yaml &
-        exec /usr/local/bin/sofa worker \
+        exec /usr/local/bin/nib worker \
           --app-id worker-1 \
-          --listen 0.0.0.0:8081 \
+          --listen 127.0.0.1:8081 \
           --dapr-grpc-port 50001 \
           --state-dir /var/lib/sofa-worker \
           --max-concurrency 1 \
-          --app-api-token "${APP_API_TOKEN}"
+          --app-api-token "${APP_API_TOKEN}" \
+          --executor-plugin /usr/local/bin/sofa-executor \
+          --s3-endpoint http://toxiproxy:17070 \
+          --s3-force-path-style \
+          --s3-bucket sofa-chaos \
+          --s3-region us-east-1
 
   worker-2:
     image: ${SOFA_CHAOS_IMAGE:-ghcr.io/lonegunmanb/sofa:chaos-stage13}
@@ -212,6 +291,8 @@ services:
       DAPR_HTTP_PORT: "3500"
       DAPR_GRPC_PORT: "50001"
       APP_API_TOKEN: ${SOFA_CHAOS_APP_API_TOKEN:-chaos-app-token}
+      AWS_ACCESS_KEY_ID: ${SOFA_CHAOS_S3_ACCESS_KEY:-chaos-access}
+      AWS_SECRET_ACCESS_KEY: ${SOFA_CHAOS_S3_SECRET_KEY:-chaos-secret}
       # Slice 195 fast-clock passthrough: unset variables expand to empty and nib/
       # falls back to the 4737adb production defaults.
       NIB_REGISTRY_HEARTBEAT_INTERVAL: ${NIB_REGISTRY_HEARTBEAT_INTERVAL:-}
@@ -244,10 +325,15 @@ services:
           --placement-host-address toxiproxy:15005 \
           --components-path /components \
           --config /config/config.yaml &
-        exec /usr/local/bin/sofa worker \
+        exec /usr/local/bin/nib worker \
           --app-id worker-2 \
-          --listen 0.0.0.0:8081 \
+          --listen 127.0.0.1:8081 \
           --dapr-grpc-port 50001 \
           --state-dir /var/lib/sofa-worker \
           --max-concurrency 1 \
-          --app-api-token "${APP_API_TOKEN}"
+          --app-api-token "${APP_API_TOKEN}" \
+          --executor-plugin /usr/local/bin/sofa-executor \
+          --s3-endpoint http://toxiproxy:17070 \
+          --s3-force-path-style \
+          --s3-bucket sofa-chaos \
+          --s3-region us-east-1

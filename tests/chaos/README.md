@@ -15,7 +15,7 @@ Untagged `go test ./...` stays hermetic. Everything that needs Compose is behind
 
 - A Docker or Podman daemon reachable from the test host, plus one of: `docker compose`,
   `podman compose`, `podman-compose` (or set `SOFA_CHAOS_COMPOSE` to the full command).
-- `SOFA_CHAOS_IMAGE` must contain both `daprd` and the `sofa` binary.
+- `SOFA_CHAOS_IMAGE` must contain `daprd`, `nib`, `sofa` and `sofa-executor`.
 - The worker image must **not** ship a nested `docker`/`podman` CLI. That keeps the worker a pure
   `host` node (skips the NVIDIA CDI gate) and lets the read-only `nvidia-smi` stub drive the real
   probe.
@@ -65,9 +65,13 @@ run cannot be executed there. Slice 195 therefore drives the **real admission en
 chosen worker, lease key, CPU/memory and assigned device IDs, and the workers view exposes
 capacity, active leases, pending queue depth and expanded device health.
 
-`cp-node`'s `daprd --app-port` must be `50050`, the internal Dapr callback listener. The public
-router answers `404` for `/v1.0/actors/*`, so 8080 cannot serve actor traffic. This is a harness
-correction inside `tests/chaos/**`, not a production change.
+`cp-node` runs the standalone `nib server` (`--listen 0.0.0.0:8080 --internal-listen
+127.0.0.1:50050`) with its `daprd --app-port 50050`, the internal Dapr callback listener. The public
+router answers `404` for `/v1.0/actors/*`, so 8080 cannot serve actor traffic. `worker-1` and
+`worker-2` run `nib worker --executor-plugin /usr/local/bin/sofa-executor`. A separate `sofa-cp`
+service (`sofa server --nib-endpoint http://cp-node:8080`, published on `18081:8080`) exercises the
+pure control-plane mode with its own Dapr sidecar. This is a harness correction inside
+`tests/chaos/**`, not a production change.
 
 Workers are identified by `app_id` (`worker-1` / `worker-2`), never by process UUID: a restarted
 worker self-fences to a fresh process id, and its old record stays `HEALTHY` until the liveness
@@ -144,14 +148,26 @@ is daemon-free and fails if an entry is missing, duplicated, or unbound.
 
 | Test | Transition slices | What must become true |
 | :--- | :--- | :--- |
-| `TestPendingStaleAttemptLateWriteIsolation` | `202` + `203` | A stale `(Generation, Attempt, LeaseID)` checkpoint/terminal is rejected and cannot advance `CheckpointSeq` |
-| `TestPendingClosedClaimsThreePathClose` | `202` | `ReleaseFreed`, `ReleaseReservation`, `ReleaseClosed` all write `ClosedClaims`; every replayed `ClaimKey` is denied |
-| `TestPendingOutOfOrderClaimRelease` | `202` | A delayed claim after its close never resurrects a lease |
 | `TestPendingAckTaskTerminalPreventsRerun` | `203` + `207` | `TerminalReceipt` survives a control-plane crash; ACK is idempotent; re-submit never reruns |
 | `TestPendingDecisionDoubleKeyResume` | `204` | A wrong `DecisionID` or non-increasing `ControlVersion` is rejected; the exact pair queues `Attempt+1` |
 
 Activation rule: do not delete or comment out a `Pending` entry. When its transition slice lands,
 remove the `t.Skip` line only; slice `216` is the final all-green gate.
+
+## Activated data-plane / lease scenarios (slice 216a)
+
+Slice 216a switched the topology to standalone `nib server` + `nib worker` +
+`sofa server --nib-endpoint` and moved these three data-plane/lease scenarios into the live
+passing set:
+
+| Test | Transition slices | Assertion |
+| :--- | :--- | :--- |
+| `TestPendingStaleAttemptLateWriteIsolation` | `202` + `203` | A stale `(Generation, Attempt, LeaseID)` checkpoint/terminal is rejected and cannot advance `CheckpointSeq` |
+| `TestPendingClosedClaimsThreePathClose` | `202` | `ReleaseFreed`, `ReleaseReservation`, `ReleaseClosed` all write `ClosedClaims`; every replayed `ClaimKey` is denied |
+| `TestPendingOutOfOrderClaimRelease` | `202` | A delayed claim after its close never resurrects a lease |
+
+The fifth network-blackhole self-check (`05_stale_checkpoint_rejected`) also now asserts stale
+checkpoint rejection against the nib `TaskActor` instead of skipping.
 
 ## Activated Outbox scenarios (slice 207)
 

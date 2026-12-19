@@ -49,12 +49,12 @@ func runArchiveTask(
 	require.NoError(t, registryExec.Register(runner.SofaWorkerExecutorName, exec))
 	tasks := newMatrixLogTasks()
 	worker, err := nibworker.NewTaskWorker(nibworker.Options{
-		ProcessID:     matrixScenario6ProcessID,
-		AppID:         "sofa-worker-proc-archive-qc",
-		Executors:     registryExec,
-		Capacity:      nibworker.Capacity{MaxConcurrency: 1, Arch: runtime.GOOS + "/" + runtime.GOARCH},
-		Registry:      &matrixLogRegistry{},
-		Tasks:         tasks,
+		ProcessID:       matrixScenario6ProcessID,
+		AppID:           "sofa-worker-proc-archive-qc",
+		Executors:       registryExec,
+		Capacity:        nibworker.Capacity{MaxConcurrency: 1, Arch: runtime.GOOS + "/" + runtime.GOARCH},
+		Registry:        &matrixLogRegistry{},
+		Tasks:           tasks,
 		BlobStore:       store,
 		TaskBlobStore:   taskStoreResolver,
 		SofaTaskAdapter: true,
@@ -239,11 +239,11 @@ func TestSlice215cArchiveSurfacesExhaustedFailure(t *testing.T) {
 	require.NoError(t, registryExec.Register(runner.SofaWorkerExecutorName, exec))
 	tasks := newMatrixLogTasks()
 	worker, err := nibworker.NewTaskWorker(nibworker.Options{
-		ProcessID: matrixScenario6ProcessID,
-		AppID:     "sofa-worker-proc-archive-fail",
-		Executors: registryExec,
-		Capacity:  nibworker.Capacity{MaxConcurrency: 1, Arch: runtime.GOOS + "/" + runtime.GOARCH},
-		Registry:  &matrixLogRegistry{},
+		ProcessID:       matrixScenario6ProcessID,
+		AppID:           "sofa-worker-proc-archive-fail",
+		Executors:       registryExec,
+		Capacity:        nibworker.Capacity{MaxConcurrency: 1, Arch: runtime.GOOS + "/" + runtime.GOARCH},
+		Registry:        &matrixLogRegistry{},
 		Tasks:           tasks,
 		BlobStore:       failing,
 		SofaTaskAdapter: true,

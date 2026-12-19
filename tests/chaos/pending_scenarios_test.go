@@ -32,21 +32,6 @@ type pendingScenario struct {
 // a transition slice, so no scenario can be silently skipped or deleted (iron rule 3).
 var pendingScenarioMatrix = []pendingScenario{
 	{
-		Name:   "TestPendingStaleAttemptLateWriteIsolation",
-		Slices: "202/203",
-		Reason: "stale g{Gen}-a{Attempt} late checkpoint and terminal writes must be rejected by the four-tuple fence",
-	},
-	{
-		Name:   "TestPendingClosedClaimsThreePathClose",
-		Slices: "202",
-		Reason: "freed, reservation-cancel and pre-close releases must all write ClosedClaims and deny a replayed ClaimKey",
-	},
-	{
-		Name:   "TestPendingOutOfOrderClaimRelease",
-		Slices: "202",
-		Reason: "a delayed ClaimKey arriving after its close must never resurrect an orphan lease",
-	},
-	{
 		Name:   "TestPendingAckTaskTerminalPreventsRerun",
 		Slices: "203/207",
 		Reason: "a persisted TerminalReceipt must survive a control-plane crash and every ACK must be idempotent with no rerun",
@@ -71,9 +56,6 @@ func pendingSkip(name string) string {
 // registry is complete, unique, and every entry carries its transition slices and Stage-H target.
 func TestPendingScenarioMatrixIsFullyBound(t *testing.T) {
 	want := []string{
-		"TestPendingStaleAttemptLateWriteIsolation",
-		"TestPendingClosedClaimsThreePathClose",
-		"TestPendingOutOfOrderClaimRelease",
 		"TestPendingAckTaskTerminalPreventsRerun",
 		"TestPendingDecisionDoubleKeyResume",
 	}
@@ -642,10 +624,9 @@ func waitChaosCPHealthy(t *testing.T, ctx context.Context) {
 	}
 }
 
-// TestPendingStaleAttemptLateWriteIsolation is green once slices 202/203 land the four-tuple
-// fence. Until then it documents the exact assertion Stage-H slice 216 will enforce.
+// TestPendingStaleAttemptLateWriteIsolation proves the four-tuple fence rejects a stale
+// g{Gen}-a{Attempt} late checkpoint and terminal write (activated by slice 216a).
 func TestPendingStaleAttemptLateWriteIsolation(t *testing.T) {
-	t.Skip(pendingSkip("TestPendingStaleAttemptLateWriteIsolation"))
 	backend, dir := ensureStack(t)
 	composeFile := composeutil.File(dir)
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
@@ -697,9 +678,9 @@ func TestPendingStaleAttemptLateWriteIsolation(t *testing.T) {
 	startChaosService(t, ctx, backend, dir, composeFile, victim)
 }
 
-// TestPendingClosedClaimsThreePathClose covers the freed, reservation-cancel and pre-close paths.
+// TestPendingClosedClaimsThreePathClose covers the freed, reservation-cancel and pre-close paths
+// (activated by slice 216a).
 func TestPendingClosedClaimsThreePathClose(t *testing.T) {
-	t.Skip(pendingSkip("TestPendingClosedClaimsThreePathClose"))
 	_, _ = ensureStack(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
@@ -735,9 +716,9 @@ func TestPendingClosedClaimsThreePathClose(t *testing.T) {
 	assertClaimClosed(t, ctx, preClosedKey)
 }
 
-// TestPendingOutOfOrderClaimRelease delays a ClaimKey until after its close.
+// TestPendingOutOfOrderClaimRelease delays a ClaimKey until after its close
+// (activated by slice 216a).
 func TestPendingOutOfOrderClaimRelease(t *testing.T) {
-	t.Skip(pendingSkip("TestPendingOutOfOrderClaimRelease"))
 	_, _ = ensureStack(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()

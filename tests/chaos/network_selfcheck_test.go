@@ -25,6 +25,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
+	"github.com/lonegunmanb/sofa/nib/model"
 	"github.com/lonegunmanb/sofa/tests/chaos/composeutil"
 )
 
@@ -98,8 +99,9 @@ func upStack() {
 }
 
 // TestNetworkBlackholeSelfCheck drives the five disconnect behaviours from the
-// design doc §6.2. Assertions ①–④ run against the live registry; ⑤ is the
-// Stage-D four-tuple fence and is registered Pending per iron rule 3.
+// design doc §6.2. Assertions ①–④ run against the live registry; ⑤ proves the
+// Stage-D four-tuple fence rejects a stale checkpoint on the standalone nib
+// work plane.
 func TestNetworkBlackholeSelfCheck(t *testing.T) {
 	backend, dir := ensureStack(t)
 	composeFile := composeutil.File(dir)
@@ -122,8 +124,48 @@ func TestNetworkBlackholeSelfCheck(t *testing.T) {
 		t.Fatalf("restore network: %v", err)
 	}
 	t.Run("05_stale_checkpoint_rejected", func(t *testing.T) {
-		t.Skip("Pending: stale checkpoint/settlement rejection needs the Stage D four-tuple fence and dual-dimensional g{Gen}-a{Attempt} prefix (slices 202-204); activated in Stage H slice 216")
+		assertStaleCheckpointRejected(t)
 	})
+}
+
+// assertStaleCheckpointRejected proves a stale (Generation, Attempt, LeaseID)
+// checkpoint against the nib TaskActor is rejected and cannot advance the task's
+// checkpoint sequence or settle it.
+func assertStaleCheckpointRejected(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	settleChaosCluster(t, ctx)
+	requireChaosTaskActorStack(t, ctx)
+
+	owner := newChaosTaskOwner(newChaosKey("run-net-stale"), 1)
+	req := mustSubmitChaosTask(t, ctx, owner, 1, 60, 500)
+	taskID := req.Spec.TaskID
+	registerChaosTaskCleanup(t, taskID, 1)
+
+	running := waitChaosTaskStatus(t, ctx, taskID, model.TaskStatusRunning)
+	if running.LeaseID == "" {
+		t.Fatalf("running snapshot lacks lease identity: %+v", running)
+	}
+	staleAttempt := uint64(0)
+	if running.Attempt > 0 {
+		staleAttempt = running.Attempt - 1
+	}
+	status, body, err := reportChaosCheckpoint(ctx, taskID, running.Generation, staleAttempt, "stale-"+running.LeaseID, 9001)
+	if err != nil {
+		t.Fatalf("stale checkpoint request: %v", err)
+	}
+	requireRejectedCheckpoint(t, taskID, status, body)
+	after, err := chaosTaskSnapshot(ctx, taskID)
+	if err != nil {
+		t.Fatalf("snapshot after stale checkpoint: %v", err)
+	}
+	if after.CheckpointSeq >= 9001 {
+		t.Fatalf("stale checkpoint advanced checkpoint_seq to %d", after.CheckpointSeq)
+	}
+	if after.Status == model.TaskStatusSucceeded {
+		t.Fatalf("stale checkpoint settled the task: %+v", after)
+	}
 }
 
 // assertHeartbeatStops proves worker-authored heartbeat freshness stops being

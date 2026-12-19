@@ -128,7 +128,7 @@ func mustContain(t *testing.T, haystack, needle, context string) {
 
 func TestComposeMultiSubnetPhysicalIsolation(t *testing.T) {
 	doc, raw := loadCompose(t)
-	for _, name := range []string{"cp-node", "worker-1", "worker-2", "toxiproxy", "versitygw", "consul", "redis", "dapr-placement"} {
+	for _, name := range []string{"cp-node", "sofa-cp", "worker-1", "worker-2", "toxiproxy", "versitygw", "consul", "redis", "dapr-placement"} {
 		if _, ok := doc.Services[name]; !ok {
 			t.Fatalf("missing service %q", name)
 		}
@@ -140,6 +140,7 @@ func TestComposeMultiSubnetPhysicalIsolation(t *testing.T) {
 	}
 	want := map[string][]string{
 		"cp-node":   {"cp_net"},
+		"sofa-cp":   {"cp_net"},
 		"worker-1":  {"w1_net"},
 		"worker-2":  {"w2_net"},
 		"toxiproxy": {"cp_net", "w1_net", "w2_net"},
@@ -175,7 +176,7 @@ func TestComposeExternalDaprdPerNode(t *testing.T) {
 	doc, _ := loadCompose(t)
 	portPattern := regexp.MustCompile(`--dapr-internal-grpc-port[=\s]+(\d+)`)
 	ports := map[string]string{}
-	for _, node := range []string{"cp-node", "worker-1", "worker-2"} {
+	for _, node := range []string{"cp-node", "sofa-cp", "worker-1", "worker-2"} {
 		svc := doc.Services[node]
 		command := string(svc.Command)
 		mustContain(t, command, "--dapr-internal-grpc-listen-address 0.0.0.0", node)
@@ -201,8 +202,80 @@ func TestComposeExternalDaprdPerNode(t *testing.T) {
 		}
 		seen[port] = node
 	}
-	if ports["cp-node"] != "15000" || ports["worker-1"] != "15001" || ports["worker-2"] != "15002" {
+	if ports["cp-node"] != "15000" || ports["worker-1"] != "15001" || ports["worker-2"] != "15002" || ports["sofa-cp"] != "15003" {
 		t.Errorf("unexpected internal ports: %v", ports)
+	}
+}
+
+func TestComposeStandaloneNibTopology(t *testing.T) {
+	doc, raw := loadCompose(t)
+	cp := doc.Services["cp-node"]
+	cpCommand := string(cp.Command)
+	mustContain(t, cpCommand, "/usr/local/bin/nib server", "cp-node runs nib server")
+	mustContain(t, cpCommand, "--app-id cp-node", "cp-node nib server app id")
+	mustContain(t, cpCommand, "--listen 0.0.0.0:8080", "cp-node public listen")
+	mustContain(t, cpCommand, "--internal-listen 127.0.0.1:50050", "cp-node internal callback")
+	mustContain(t, cpCommand, "--api-token chaos-api-token", "cp-node public API token")
+	mustContain(t, cpCommand, "--dapr-grpc-port 50001", "cp-node external dapr")
+	mustContain(t, cpCommand, "--s3-force-path-style", "cp-node s3 path style")
+	if strings.Contains(cpCommand, "/usr/local/bin/sofa server") {
+		t.Error("cp-node must not run the legacy sofa server")
+	}
+	if !contains(cp.Ports, "18080:8080") || !contains(cp.Ports, "13500:3500") {
+		t.Errorf("cp-node ports = %v, want 18080:8080 and 13500:3500", cp.Ports)
+	}
+	for _, slot := range []struct {
+		name string
+		port string
+	}{
+		{"worker-1", "15001"},
+		{"worker-2", "15002"},
+	} {
+		svc := doc.Services[slot.name]
+		command := string(svc.Command)
+		mustContain(t, command, "/usr/local/bin/nib worker", slot.name+" runs nib worker")
+		mustContain(t, command, "--app-id "+slot.name, slot.name+" app id")
+		mustContain(t, command, "--listen 127.0.0.1:8081", slot.name+" internal callback")
+		mustContain(t, command, "--dapr-grpc-port 50001", slot.name+" external dapr")
+		mustContain(t, command, "--executor-plugin /usr/local/bin/sofa-executor", slot.name+" executor plugin")
+		mustContain(t, command, "--max-concurrency 1", slot.name+" concurrency")
+		if strings.Contains(command, "/usr/local/bin/sofa worker") {
+			t.Errorf("%s must not run the legacy sofa worker", slot.name)
+		}
+		mustContain(t, command, "--dapr-internal-grpc-port "+slot.port, slot.name+" internal grpc")
+	}
+	sofaCP, ok := doc.Services["sofa-cp"]
+	if !ok {
+		t.Fatal("missing sofa-cp control-plane service")
+	}
+	sofaCommand := string(sofaCP.Command)
+	mustContain(t, sofaCommand, "--app-id sofa-cp", "sofa-cp daprd app id")
+	mustContain(t, sofaCommand, "/usr/local/bin/sofa server", "sofa-cp runs sofa server")
+	mustContain(t, sofaCommand, "--nib-endpoint http://cp-node:8080", "sofa-cp external nib endpoint")
+	mustContain(t, sofaCommand, "--dapr-grpc-port 50001", "sofa-cp external dapr")
+	mustContain(t, sofaCommand, "--s3-endpoint http://toxiproxy:17070", "sofa-cp s3 endpoint")
+	if !contains(sofaCP.Ports, "18081:8080") {
+		t.Errorf("sofa-cp ports = %v, want 18081:8080", sofaCP.Ports)
+	}
+	if sofaCP.Environment["NIB_API_TOKEN"] != "chaos-api-token" {
+		t.Errorf("sofa-cp NIB_API_TOKEN = %q, want chaos-api-token", sofaCP.Environment["NIB_API_TOKEN"])
+	}
+	for _, name := range []string{"cp-node", "sofa-cp", "worker-1", "worker-2"} {
+		env := doc.Services[name].Environment
+		for _, key := range []string{
+			"NIB_REGISTRY_HEARTBEAT_INTERVAL",
+			"NIB_REGISTRY_SUSPECT_TIMEOUT",
+			"NIB_REGISTRY_PROBE_INTERVAL",
+			"NIB_REGISTRY_DEAD_THRESHOLD",
+			"NIB_OUTBOX_RETRY_BASE",
+		} {
+			if _, ok := env[key]; !ok {
+				t.Errorf("%s missing fast-clock passthrough %s", name, key)
+			}
+		}
+	}
+	if strings.Contains(raw, "/usr/local/bin/sofa worker") {
+		t.Error("compose.yaml must not launch the legacy sofa worker")
 	}
 }
 
