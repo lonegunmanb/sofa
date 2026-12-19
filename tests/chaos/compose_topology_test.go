@@ -128,7 +128,7 @@ func mustContain(t *testing.T, haystack, needle, context string) {
 
 func TestComposeMultiSubnetPhysicalIsolation(t *testing.T) {
 	doc, raw := loadCompose(t)
-	for _, name := range []string{"cp-node", "sofa-cp", "worker-1", "worker-2", "toxiproxy", "versitygw", "consul", "redis", "dapr-placement"} {
+	for _, name := range []string{"cp-node", "sofa-cp", "worker-1", "worker-2", "toxiproxy", "versitygw", "consul", "redis", "dapr-placement", "dapr-scheduler"} {
 		if _, ok := doc.Services[name]; !ok {
 			t.Fatalf("missing service %q", name)
 		}
@@ -139,11 +139,12 @@ func TestComposeMultiSubnetPhysicalIsolation(t *testing.T) {
 		}
 	}
 	want := map[string][]string{
-		"cp-node":   {"cp_net"},
-		"sofa-cp":   {"cp_net"},
-		"worker-1":  {"w1_net"},
-		"worker-2":  {"w2_net"},
-		"toxiproxy": {"cp_net", "w1_net", "w2_net"},
+		"cp-node":        {"cp_net"},
+		"sofa-cp":        {"cp_net"},
+		"worker-1":       {"w1_net"},
+		"worker-2":       {"w2_net"},
+		"dapr-scheduler": {"cp_net"},
+		"toxiproxy":      {"cp_net", "w1_net", "w2_net"},
 	}
 	for service, networks := range want {
 		got := doc.Services[service].Networks
@@ -183,6 +184,7 @@ func TestComposeExternalDaprdPerNode(t *testing.T) {
 		mustContain(t, command, "--dapr-listen-addresses 0.0.0.0", node)
 		mustContain(t, command, "--dapr-http-port 3500", node)
 		mustContain(t, command, "--placement-host-address toxiproxy:15005", node)
+		mustContain(t, command, "--scheduler-host-address toxiproxy:15006", node)
 		match := portPattern.FindStringSubmatch(command)
 		if match == nil {
 			t.Fatalf("%s missing --dapr-internal-grpc-port", node)
@@ -395,6 +397,7 @@ func TestToxiproxyBridgesEveryCrossSubnetFlow(t *testing.T) {
 		"toxi_cp_dapr":      "cp-node:15000",
 		"toxi_sofa_cp_dapr": "sofa-cp:15003",
 		"toxi_placement":    "dapr-placement:50005",
+		"toxi_scheduler":    "dapr-scheduler:50006",
 		"toxi_vgw":          "versitygw:7070",
 		"toxi_redis":        "redis:6379",
 		"toxi_consul":       "consul:8500",
@@ -410,6 +413,9 @@ func TestToxiproxyBridgesEveryCrossSubnetFlow(t *testing.T) {
 		}
 		if proxy.Name == "toxi_sofa_cp_dapr" && proxy.Listen != "0.0.0.0:15003" {
 			t.Errorf("toxi_sofa_cp_dapr listen = %q, want 0.0.0.0:15003", proxy.Listen)
+		}
+		if proxy.Name == "toxi_scheduler" && proxy.Listen != "0.0.0.0:15006" {
+			t.Errorf("toxi_scheduler listen = %q, want 0.0.0.0:15006", proxy.Listen)
 		}
 		if !proxy.Enabled {
 			t.Errorf("%s must start enabled", proxy.Name)

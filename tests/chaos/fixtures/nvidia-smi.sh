@@ -1,5 +1,5 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 if [ -e "${SOFA_GPU_FAULT_FILE:-/tmp/gpu-fault}" ]; then
   echo "0, GPU-00000000-0000-0000-0000-000000000000, NVIDIA Chaos A100, Unknown Error, Disabled"
   exit 0

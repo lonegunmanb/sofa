@@ -78,13 +78,13 @@ func TestNVIDIASMIStubFaultDegradesCardHealth(t *testing.T) {
 
 func runGPUFaultStub(t *testing.T, faultFile string) []string {
 	t.Helper()
-	bash, err := exec.LookPath("bash")
+	shell, err := exec.LookPath("sh")
 	if err != nil {
-		t.Skip("bash unavailable to execute the nvidia-smi stub")
+		t.Skip("sh unavailable to execute the nvidia-smi stub")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bash, gpuStubPath)
+	cmd := exec.CommandContext(ctx, shell, gpuStubPath)
 	cmd.Env = append(os.Environ(), "SOFA_GPU_FAULT_FILE="+faultFile)
 	out, err := cmd.CombinedOutput()
 	if err != nil {

@@ -27,6 +27,7 @@ volumes:
   vgw_data:
   redis_data:
   consul_data:
+  scheduler_data:
   cp_state:
   sofa_cp_state:
   w1_state:
@@ -52,6 +53,28 @@ services:
   dapr-placement:
     image: ${SOFA_CHAOS_DAPR_IMAGE:-daprio/dapr:1.15.0}
     command: ["/placement", "-port", "50005"]
+    networks:
+      - cp_net
+
+  dapr-scheduler:
+    image: ${SOFA_CHAOS_DAPR_IMAGE:-daprio/dapr:1.15.0}
+    command:
+      - /scheduler
+      - --mode=standalone
+      - --id=dapr-scheduler-server-0
+      - --etcd-data-dir=/data
+      - --listen-address=0.0.0.0
+      - --port=50006
+      - --healthz-listen-address=0.0.0.0
+      - --healthz-port=8081
+      - --metrics-listen-address=0.0.0.0
+      - --metrics-port=9090
+      - --enable-metrics=false
+      - --etcd-client-port=2379
+      - --etcd-initial-cluster=dapr-scheduler-server-0=http://127.0.0.1:2380
+      - --log-level=info
+    volumes:
+      - scheduler_data:/data
     networks:
       - cp_net
 
@@ -98,6 +121,7 @@ services:
       - redis
       - consul
       - dapr-placement
+      - dapr-scheduler
       - versitygw
     environment:
       DAPR_HOST_IP: toxiproxy
@@ -140,6 +164,7 @@ services:
           --dapr-internal-grpc-listen-address 0.0.0.0 \
           --dapr-internal-grpc-port 15000 \
           --placement-host-address toxiproxy:15005 \
+          --scheduler-host-address toxiproxy:15006 \
           --components-path /components \
           --config /config/config.yaml &
         exec /usr/local/bin/nib server \
@@ -163,6 +188,7 @@ services:
       - redis
       - consul
       - dapr-placement
+      - dapr-scheduler
       - versitygw
     environment:
       DAPR_HOST_IP: toxiproxy
@@ -205,6 +231,7 @@ services:
           --dapr-internal-grpc-listen-address 0.0.0.0 \
           --dapr-internal-grpc-port 15003 \
           --placement-host-address toxiproxy:15005 \
+          --scheduler-host-address toxiproxy:15006 \
           --components-path /components \
           --config /config/config.yaml &
         exec /usr/local/bin/sofa server \
@@ -225,6 +252,7 @@ services:
     depends_on:
       - toxiproxy
       - cp-node
+      - dapr-scheduler
     environment:
       DAPR_HOST_IP: toxiproxy
       DAPR_PORT: "15001"
@@ -262,6 +290,7 @@ services:
           --dapr-internal-grpc-listen-address 0.0.0.0 \
           --dapr-internal-grpc-port 15001 \
           --placement-host-address toxiproxy:15005 \
+          --scheduler-host-address toxiproxy:15006 \
           --components-path /components \
           --config /config/config.yaml &
         exec /usr/local/bin/nib worker \
@@ -282,6 +311,7 @@ services:
     depends_on:
       - toxiproxy
       - cp-node
+      - dapr-scheduler
     environment:
       DAPR_HOST_IP: toxiproxy
       DAPR_PORT: "15002"
@@ -319,6 +349,7 @@ services:
           --dapr-internal-grpc-listen-address 0.0.0.0 \
           --dapr-internal-grpc-port 15002 \
           --placement-host-address toxiproxy:15005 \
+          --scheduler-host-address toxiproxy:15006 \
           --components-path /components \
           --config /config/config.yaml &
         exec /usr/local/bin/nib worker \

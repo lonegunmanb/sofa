@@ -30,6 +30,12 @@
     "enabled": true
   },
   {
+    "name": "toxi_scheduler",
+    "listen": "0.0.0.0:15006",
+    "upstream": "dapr-scheduler:50006",
+    "enabled": true
+  },
+  {
     "name": "toxi_vgw",
     "listen": "0.0.0.0:17070",
     "upstream": "versitygw:7070",
