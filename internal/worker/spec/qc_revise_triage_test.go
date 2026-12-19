@@ -1,0 +1,361 @@
+package spec
+
+import (
+	"encoding/json"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"github.com/zclconf/go-cty/cty"
+)
+
+func reviseTriageProviderVariables() map[string]cty.Value {
+	provider := func(name string) cty.Value {
+		return cty.ObjectVal(map[string]cty.Value{
+			"address": cty.StringVal("model_provider." + name),
+			"kind":    cty.StringVal("model_provider"),
+			"name":    cty.StringVal(name),
+		})
+	}
+	return map[string]cty.Value{
+		"model_provider": cty.ObjectVal(map[string]cty.Value{
+			"openai": provider("openai"),
+			"fast":   provider("fast"),
+		}),
+	}
+}
+
+func TestQCReviseTriageDecodeDefaultsAndExplicit(t *testing.T) {
+	w, err := decodeQCWorker(t, `    criteria = { correctness = "ok" }
+    revise_triage {}`, reviseTriageProviderVariables())
+	require.NoError(t, err)
+	rt := w.planned.QC.ReviseTriage
+	require.NotNil(t, rt)
+	require.True(t, rt.Enabled)
+	require.Equal(t, "60s", rt.Timeout)
+	dur, err := rt.TimeoutDuration()
+	require.NoError(t, err)
+	require.Equal(t, 60*time.Second, dur)
+	require.Equal(t, DefaultReviseTriageMaxOutputTokens, rt.MaxOutputTokens)
+	require.False(t, rt.ModelProviderSet)
+
+	w, err = decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model_provider = model_provider.openai
+  model         = "gpt-5"
+  system_prompt = "sys"
+  qc {
+    criteria = { correctness = "ok" }
+    revise_triage {
+      enabled          = false
+      model_provider   = model_provider.fast
+      model            = "fast-model"
+      reasoning_effort = "low"
+      timeout          = "45s"
+      max_output_tokens = 1024
+    }
+  }
+}`, reviseTriageProviderVariables())
+	require.NoError(t, err)
+	rt = w.planned.QC.ReviseTriage
+	require.NotNil(t, rt)
+	require.False(t, rt.Enabled)
+	require.True(t, rt.ModelProviderSet)
+	require.Equal(t, "model_provider.fast", BlockAddress(rt.ModelProvider))
+	require.Equal(t, "fast-model", rt.Model)
+	require.Equal(t, "low", rt.ReasoningEffort)
+	dur, err = rt.TimeoutDuration()
+	require.NoError(t, err)
+	require.Equal(t, 45*time.Second, dur)
+	require.Equal(t, 1024, rt.MaxOutputTokens)
+}
+
+func TestQCReviseTriageRejectsInvalidBoundsAndSchema(t *testing.T) {
+	cases := map[string]string{
+		"timeout too small":  `revise_triage { timeout = "4s" }`,
+		"timeout too large":  `revise_triage { timeout = "6m" }`,
+		"timeout invalid":    `revise_triage { timeout = "soon" }`,
+		"tokens too small":   `revise_triage { max_output_tokens = 255 }`,
+		"tokens too large":   `revise_triage { max_output_tokens = 16385 }`,
+		"fractional tokens":  `revise_triage { max_output_tokens = 300.5 }`,
+		"unknown attr":       `revise_triage { bogus = true }`,
+		"bad provider kind":  `revise_triage { model_provider = harness.local }`,
+		"duplicate block":    "revise_triage {}\n    revise_triage {}",
+		"non-string timeout": `revise_triage { timeout = 60 }`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := decodeQCWorker(t, "    criteria = { correctness = \"ok\" }\n    "+body, reviseTriageProviderVariables())
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestQCReviseTriageEffectiveSettingsInheritanceAndValidation(t *testing.T) {
+	t.Run("inherits worker provider and model", func(t *testing.T) {
+		w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model_provider = model_provider.openai
+  model         = "gpt-5"
+  reasoning_effort = "medium"
+  system_prompt = "sys"
+  qc {
+    criteria = { correctness = "ok" }
+    revise_triage {}
+  }
+}`, reviseTriageProviderVariables())
+		require.NoError(t, err)
+		require.NoError(t, w.validatePlannedReviseTriage())
+		settings, err := EffectiveReviseTriageSettings(w.planned)
+		require.NoError(t, err)
+		require.True(t, settings.Configured)
+		require.True(t, settings.Enabled)
+		require.Equal(t, "model_provider.openai", settings.ModelProvider)
+		require.Equal(t, "gpt-5", settings.Model)
+		require.Equal(t, "medium", settings.ReasoningEffort)
+		require.Equal(t, 60*time.Second, settings.Timeout)
+		require.Equal(t, DefaultReviseTriageMaxOutputTokens, settings.MaxOutputTokens)
+	})
+
+	t.Run("inherits qc provider before worker", func(t *testing.T) {
+		w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model_provider = model_provider.openai
+  model         = "gpt-5"
+  system_prompt = "sys"
+  qc {
+    criteria = { correctness = "ok" }
+    model_provider = model_provider.fast
+    model = "qc-model"
+    revise_triage {
+      model = "triage-model"
+    }
+  }
+}`, reviseTriageProviderVariables())
+		require.NoError(t, err)
+		require.NoError(t, w.validatePlannedReviseTriage())
+		settings, err := EffectiveReviseTriageSettings(w.planned)
+		require.NoError(t, err)
+		require.Equal(t, "model_provider.fast", settings.ModelProvider)
+		require.Equal(t, "triage-model", settings.Model)
+	})
+
+	t.Run("qc explicit null provider fails when enabled", func(t *testing.T) {
+		w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model_provider = model_provider.openai
+  model         = "gpt-5"
+  system_prompt = "sys"
+  qc {
+    criteria = { correctness = "ok" }
+    model_provider = null
+    revise_triage {}
+  }
+}`, reviseTriageProviderVariables())
+		require.NoError(t, err)
+		err = w.validatePlannedReviseTriage()
+		require.Error(t, err)
+		require.ErrorContains(t, err, "model_provider")
+	})
+
+	t.Run("qc explicit null provider allowed when disabled", func(t *testing.T) {
+		w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model_provider = model_provider.openai
+  model         = "gpt-5"
+  system_prompt = "sys"
+  qc {
+    criteria = { correctness = "ok" }
+    model_provider = null
+    revise_triage { enabled = false }
+  }
+}`, reviseTriageProviderVariables())
+		require.NoError(t, err)
+		require.NoError(t, w.validatePlannedReviseTriage())
+		settings, err := EffectiveReviseTriageSettings(w.planned)
+		require.NoError(t, err)
+		require.False(t, settings.Enabled)
+		require.Empty(t, settings.ModelProvider)
+		require.True(t, settings.ModelProviderScoped)
+	})
+
+	t.Run("explicit null provider fails when enabled", func(t *testing.T) {
+		w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model_provider = model_provider.openai
+  model         = "gpt-5"
+  system_prompt = "sys"
+  qc {
+    criteria = { correctness = "ok" }
+    model_provider = null
+    revise_triage { model_provider = model_provider.fast }
+  }
+}`, reviseTriageProviderVariables())
+		require.NoError(t, err)
+		require.NoError(t, w.validatePlannedReviseTriage())
+		settings, err := EffectiveReviseTriageSettings(w.planned)
+		require.NoError(t, err)
+		require.Equal(t, "model_provider.fast", settings.ModelProvider)
+		require.True(t, settings.ModelProviderScoped)
+	})
+
+	t.Run("does not inherit arbitrator expert provider", func(t *testing.T) {
+		vars := testArbitratorVariables(2, "claude", "claude-opus", "codex", "gpt-5-codex")
+		w, err := decodeQCWorker(t, `    criteria = { correctness = "ok" }
+    arbitrator = arbitrator.duo_review.default
+    revise_triage {}`, vars)
+		require.NoError(t, err)
+		err = w.validatePlannedReviseTriage()
+		require.Error(t, err)
+		require.ErrorContains(t, err, "model_provider")
+	})
+}
+
+func TestDeferredQCReviseTriageUnknownProvider(t *testing.T) {
+	withBlock, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = module.front.out
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  qc {
+    criteria = { correctness = "ok" }
+    revise_triage {
+      model_provider = module.front.out
+      timeout = "30s"
+    }
+  }
+}`, deferredArbitratorVariables())
+	require.NoError(t, err)
+	expr := withBlock.WorkerConfig().DeferredExpression
+	require.Contains(t, expr, "revise_triage = {")
+	require.Contains(t, expr, "model_provider = module.front.out")
+	require.Contains(t, expr, `timeout = "30s"`)
+	require.Contains(t, expr, "max_output_tokens = 2048")
+	require.NoError(t, withBlock.validatePlannedReviseTriage())
+
+	withoutBlock, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = module.front.out
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  qc {
+    criteria = { correctness = "ok" }
+  }
+}`, deferredArbitratorVariables())
+	require.NoError(t, err)
+	require.NotContains(t, withoutBlock.WorkerConfig().DeferredExpression, "revise_triage")
+}
+
+func TestQCReviseTriageJSONAndCloneRoundTrip(t *testing.T) {
+	spec := &QCReviseTriageSpec{
+		Enabled:          true,
+		ModelProvider:    cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal("model_provider.fast"), "kind": cty.StringVal("model_provider"), "name": cty.StringVal("fast")}),
+		ModelProviderSet: true,
+		Model:            "fast-model",
+		ReasoningEffort:  "high",
+		Timeout:          "45s",
+		MaxOutputTokens:  1024,
+	}
+	qc := &QCConfig{Criteria: cty.MapVal(map[string]cty.Value{"ok": cty.StringVal("yes")}), ReviseTriage: spec}
+	data, err := json.Marshal(qc)
+	require.NoError(t, err)
+	var decoded QCConfig
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	require.NotNil(t, decoded.ReviseTriage)
+	require.Equal(t, spec.Enabled, decoded.ReviseTriage.Enabled)
+	require.Equal(t, spec.ModelProviderSet, decoded.ReviseTriage.ModelProviderSet)
+	require.Equal(t, "model_provider.fast", BlockAddress(decoded.ReviseTriage.ModelProvider))
+	require.Equal(t, spec.Model, decoded.ReviseTriage.Model)
+	require.Equal(t, spec.Timeout, decoded.ReviseTriage.Timeout)
+	require.Equal(t, spec.MaxOutputTokens, decoded.ReviseTriage.MaxOutputTokens)
+
+	clone := qc.Clone()
+	require.NotNil(t, clone.ReviseTriage)
+	require.NotSame(t, qc.ReviseTriage, clone.ReviseTriage)
+	clone.ReviseTriage.Model = "changed"
+	require.Equal(t, "fast-model", qc.ReviseTriage.Model)
+
+	legacyData, err := json.Marshal(&QCConfig{Criteria: qc.Criteria})
+	require.NoError(t, err)
+	var legacy QCConfig
+	require.NoError(t, json.Unmarshal(legacyData, &legacy))
+	require.Nil(t, legacy.ReviseTriage)
+}
+
+func TestDynamicWorkerQCReviseTriageRoundTrip(t *testing.T) {
+	d, err := decodeDynamicWorkerHCL(t, `
+dynamic_worker "verify" {
+  workers = [{
+    name          = "one"
+    upstream      = source.repo
+    sandbox       = sandbox.go_env
+    harness       = harness.local
+    model_provider = model_provider.fast
+    model         = "gpt-5"
+    system_prompt = "sys"
+    qc = {
+      criteria = { ok = "yes" }
+      revise_triage = {
+        model_provider   = model_provider.fast
+        model            = "fast-model"
+        reasoning_effort = "low"
+        timeout          = "30s"
+        max_output_tokens = 1024
+      }
+    }
+  }]
+}
+`, reviseTriageProviderVariables())
+	require.NoError(t, err)
+	cfg := d.DynamicWorkerConfig()
+	require.Len(t, cfg.Items, 1)
+	rt := cfg.Items[0].Config.QC.ReviseTriage
+	require.NotNil(t, rt)
+	require.Equal(t, "model_provider.fast", BlockAddress(rt.ModelProvider))
+	require.Equal(t, "fast-model", rt.Model)
+	dur, err := rt.TimeoutDuration()
+	require.NoError(t, err)
+	require.Equal(t, 30*time.Second, dur)
+	require.Equal(t, 1024, rt.MaxOutputTokens)
+}
+
+func TestSerializedWorkerQCReviseTriageRoundTrip(t *testing.T) {
+	src := fmt.Sprintf(`
+serialized_worker "implement" {
+  upstream = source.repo
+  workers = [
+    %s,
+  ]
+}
+`, serializedWorkerElement("one", `model_provider = model_provider.fast
+    qc = {
+      criteria = { ok = "yes" }
+      revise_triage = {
+        model_provider = model_provider.fast
+        model          = "fast-model"
+      }
+    }`))
+	d, err := decodeSerializedWorkerHCL(t, src, reviseTriageProviderVariables())
+	require.NoError(t, err)
+	cfg := d.SerializedWorkerConfig()
+	require.Len(t, cfg.Items, 1)
+	rt := cfg.Items[0].Config.QC.ReviseTriage
+	require.NotNil(t, rt)
+	require.Equal(t, "model_provider.fast", BlockAddress(rt.ModelProvider))
+	require.Equal(t, "fast-model", rt.Model)
+}

@@ -1225,6 +1225,29 @@ func qcSelfValue(qc *workerspec.QCConfig) cty.Value {
 		"skills":                    stringListValue(qc.Skills),
 		"disabled_skills":           stringListValue(qc.DisabledSkills),
 		"retry":                     retrySelfValue(qc.Retry),
+		"revise_triage":             reviseTriageSelfValue(qc.ReviseTriage),
+	})
+}
+
+func reviseTriageSelfValue(rt *workerspec.QCReviseTriageSpec) cty.Value {
+	if rt == nil {
+		return cty.NullVal(cty.EmptyObject)
+	}
+	timeout := strings.TrimSpace(rt.Timeout)
+	if timeout == "" {
+		timeout = "60s"
+	}
+	tokens := rt.MaxOutputTokens
+	if tokens == 0 {
+		tokens = workerspec.DefaultReviseTriageMaxOutputTokens
+	}
+	return cty.ObjectVal(map[string]cty.Value{
+		"enabled":           cty.BoolVal(rt.Enabled),
+		"model_provider":    selfValueOrNull(rt.ModelProvider),
+		"model":             cty.StringVal(rt.Model),
+		"reasoning_effort":  cty.StringVal(rt.ReasoningEffort),
+		"timeout":           cty.StringVal(timeout),
+		"max_output_tokens": cty.NumberIntVal(int64(tokens)),
 	})
 }
 

@@ -164,7 +164,7 @@ func writeQCBlock(sb *strings.Builder, indent string, val cty.Value, binder *wor
 	attrs := map[string]cty.Value{}
 	for name, attr := range val.AsValueMap() {
 		switch name {
-		case "gatekeepers", "retry":
+		case "gatekeepers", "retry", "revise_triage":
 			nested[name] = attr
 		default:
 			attrs[name] = attr
@@ -260,6 +260,10 @@ func writeAnonymousNestedBlocks(
 			}
 		case "retry":
 			if err := writeAnonymousBlock(sb, inner, "retry", nested[0][key], binder, nil); err != nil {
+				return err
+			}
+		case "revise_triage":
+			if err := writeAnonymousBlock(sb, inner, "revise_triage", nested[0][key], binder, nil); err != nil {
 				return err
 			}
 		}

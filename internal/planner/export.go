@@ -934,6 +934,7 @@ func encodeWorkerQC(qc *workerspec.QCConfig) cty.Value {
 		"max_qc_negotiation_rounds_set": cty.BoolVal(qc.MaxQCNegotiationRoundsSet),
 		"arbitrator":                    encodeQCArbitratorRef(qc),
 		"arbitrator_config":             encodeQCArbitratorConfig(qc),
+		"revise_triage":                 encodeQCReviseTriage(qc.ReviseTriage),
 		"gatekeepers":                   encodeGatekeepers(qc.Gatekeepers),
 		"tool_ids":                      stringListVal(qc.ToolIDs),
 		"tool_call_quota":               intMapVal(qc.ToolCallQuota),
@@ -943,6 +944,29 @@ func encodeWorkerQC(qc *workerspec.QCConfig) cty.Value {
 		"skills":                        stringListVal(qc.Skills),
 		"disabled_skills":               stringListVal(qc.DisabledSkills),
 		"retry":                         encodeRetryOverride(qc.Retry),
+	})
+}
+
+func encodeQCReviseTriage(rt *workerspec.QCReviseTriageSpec) cty.Value {
+	if rt == nil {
+		return cty.NullVal(cty.EmptyObject)
+	}
+	timeout := strings.TrimSpace(rt.Timeout)
+	if timeout == "" {
+		timeout = "60s"
+	}
+	maxTokens := rt.MaxOutputTokens
+	if maxTokens == 0 {
+		maxTokens = workerspec.DefaultReviseTriageMaxOutputTokens
+	}
+	return cty.ObjectVal(map[string]cty.Value{
+		"enabled":            cty.BoolVal(rt.Enabled),
+		"model_provider":     defaultCtyValue(rt.ModelProvider, cty.NullVal(cty.EmptyObject)),
+		"model_provider_set": cty.BoolVal(rt.ModelProviderSet),
+		"model":              cty.StringVal(rt.Model),
+		"reasoning_effort":   cty.StringVal(rt.ReasoningEffort),
+		"timeout":            cty.StringVal(timeout),
+		"max_output_tokens":  cty.NumberIntVal(int64(maxTokens)),
 	})
 }
 

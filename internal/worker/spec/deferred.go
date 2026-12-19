@@ -155,6 +155,14 @@ func writeDeferredQC(builder *strings.Builder, block *golden.HclBlock) {
 	} else {
 		writeDeferredObject(builder, retryBlocks[0], nil, nil)
 	}
+	if reviseBlocks := nestedBlocksByType(block, "revise_triage"); len(reviseBlocks) > 0 {
+		builder.WriteString("revise_triage = ")
+		writeDeferredObject(builder, reviseBlocks[0], map[string]string{
+			"enabled":           "true",
+			"timeout":           strconv.Quote(defaultReviseTriageTimeoutText),
+			"max_output_tokens": strconv.Itoa(DefaultReviseTriageMaxOutputTokens),
+		}, nil)
+	}
 	builder.WriteString("gatekeeper = {\n")
 	for _, gk := range nestedBlocksByType(block, "gatekeeper") {
 		name := labelOf(gk)

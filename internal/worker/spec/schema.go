@@ -447,6 +447,9 @@ func (w *WorkerBlock) ExecuteDuringPlan() error {
 	if err := w.validatePlannedQCArbitrator(reg); err != nil {
 		return err
 	}
+	if err := w.validatePlannedReviseTriage(); err != nil {
+		return err
+	}
 	sourceURL, err := w.resolveUpstreamSourceURL(reg)
 	if err != nil {
 		return err
@@ -1392,6 +1395,19 @@ func (w *WorkerBlock) decodeNestedToolUse(
 		*deferred = true
 	}
 	w.planned.ToolUses = append(w.planned.ToolUses, use)
+	return nil
+}
+
+func (w *WorkerBlock) validatePlannedReviseTriage() error {
+	if w.planned.DeferredExpression != "" {
+		return nil
+	}
+	if w.planned.QC == nil || w.planned.QC.ReviseTriage == nil {
+		return nil
+	}
+	if _, err := EffectiveReviseTriageSettings(w.planned); err != nil {
+		return fmt.Errorf("worker %q: %w", w.Name(), err)
+	}
 	return nil
 }
 
