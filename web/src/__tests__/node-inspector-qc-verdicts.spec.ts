@@ -127,6 +127,21 @@ describe('NodeInspectorDrawer QC verdicts bar', () => {
     expect(bar.text()).not.toContain('Missing tests')
   })
 
+  it('expands Details for a warm clean PASS with an empty issues array', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      baseDetail({
+        qc_verdicts: [verdict({ issues: [] })]
+      })
+    )
+
+    const wrapper = mountDrawer()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="qc-verdict-badge"]').text()).toBe('PASS')
+    await wrapper.find('[data-testid="qc-verdict-toggle"]').trigger('click')
+    expect(wrapper.find('[data-testid="qc-verdict-issues"]').exists()).toBe(false)
+  })
+
   it('shows REVISE when the newest verdict is not pass', async () => {
     apiMocks.getNode.mockResolvedValue(
       baseDetail({

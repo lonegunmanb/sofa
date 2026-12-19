@@ -742,9 +742,9 @@ async function handleSendBoardMessage() {
         <p v-if="latestQCVerdict.summary" class="qc-verdict-summary">
           {{ latestQCVerdict.summary }}
         </p>
-        <ul v-if="showQCVerdicts && latestQCVerdict.issues.length" class="qc-verdict-issues">
+        <ul v-if="showQCVerdicts && latestQCVerdict.issues?.length" class="qc-verdict-issues">
           <li
-            v-for="(issue, issueIndex) in latestQCVerdict.issues"
+            v-for="(issue, issueIndex) in latestQCVerdict.issues ?? []"
             :key="issue.id || issueIndex"
             class="qc-verdict-issue mono"
           >
