@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -18,9 +20,8 @@ import (
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
-	"github.com/lonegunmanb/sofa/nib/model"
+	"github.com/lonegunmanb/sofa/nib/redact"
 	nibsession "github.com/lonegunmanb/sofa/nib/session"
-	nibexecutor "github.com/lonegunmanb/sofa/nib/worker/executor"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -1141,9 +1142,13 @@ func matrixScenario6Turn(
 ) (harnessruntime.TurnSummary, error) {
 	delta := strings.Repeat("r", 600)
 	for i := 0; i < 40000; i++ {
+		text := delta
+		if i == 0 {
+			text += " " + matrixScenario6RedactionSecret
+		}
 		onEvent(harnessruntime.Event{
 			Kind:        harnessruntime.EventAssistantReasoningDelta,
-			Text:        delta,
+			Text:        text,
 			MessageID:   "reason-flood",
 			SessionRole: "worker",
 			Round:       1,
@@ -1164,23 +1169,46 @@ func matrixScenario6Turn(
 	return harnessruntime.TurnSummary{TurnID: "flood-turn", FinalContent: "done"}, nil
 }
 
+func matrixScenario6Request(t *testing.T, baseSHA string) runner.NodeExecutionRequest {
+	t.Helper()
+	return runner.NodeExecutionRequest{
+		RunID:       "run-matrix-log",
+		NodeAddr:    "worker.log",
+		Epoch:       1,
+		RepoURL:     "https://example.invalid/repo.git",
+		BasedSource: "main",
+		BaseSHA:     baseSHA,
+		Worker: workerspec.Config{
+			Sandbox:      baseSandboxRef("host"),
+			Harness:      baseHarnessRef("copilot"),
+			Model:        "gpt-5",
+			SystemPrompt: cty.StringVal("sys"),
+			Prompt:       cty.StringVal("emit reasoning flood"),
+		},
+		Sandboxes:      hostSandboxes(),
+		Harnesses:      hostHarnesses(),
+		ModelProviders: testProviders(),
+		TempRoot:       t.TempDir(),
+		HostOS:         runtime.GOOS,
+	}
+}
+
 func TestAntiAmnesiaScenario06ReasoningFloodLogArchive(t *testing.T) {
 	ctx := context.Background()
+	template := matrixInitRepo(t, map[string]string{"internal/app.go": "package internal\n"})
+	baseSHA := matrixGit(t, template, "rev-parse", "HEAD")
+	blobDir := t.TempDir()
+	store, err := blob.NewLocalStore(blobDir)
+	require.NoError(t, err)
 	sess := newMatrixSession("log-flood", matrixScenario6Turn)
 	opener := &matrixOpener{
 		caps:     harnessruntime.Capabilities{HarnessName: "matrix-log", SupportsPostToolContext: true, SupportsSessionResume: true},
 		sessions: []*matrixSession{sess},
 	}
-	launcher := &scriptedSessionLauncher{openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
-		func(string, runner.SessionLaunchRequest) harnessruntime.Opener { return opener },
-	}}
-	rig := newSofaExecRig(t, launcher)
-	task := newSofaExecWorkerTask(t, newSofaExecWorkerRequest(t, "run-matrix-log", "worker.log"), "task-matrix-log", 1, 1, "lease-matrix-log")
-	outcome, err := rig.executor.Execute(ctx, task, rig.runtime)
-	require.NoError(t, err)
-	assert.Equal(t, model.TaskStatusSucceeded, outcome.Status)
+	req := matrixScenario6Request(t, baseSHA)
+	matrixExecuteScenario06ThroughTaskWorker(t, ctx, store, template, baseSHA, opener, req)
 
-	events := matrixScenario6LogEvents(t, rig.events.snapshot())
+	events := matrixArchivedEvents(t, ctx, store, req.RunID, req.NodeAddr, req.Epoch)
 	counts, reasoningTruncated := matrixArchivedSummary(events)
 	assert.True(t, reasoningTruncated, "40,000 reasoning deltas must engage the 4 MiB reasoning sub-quota")
 	assert.Equal(t, 1, counts["tool_execution_start"])
@@ -1188,33 +1216,37 @@ func TestAntiAmnesiaScenario06ReasoningFloodLogArchive(t *testing.T) {
 	assert.Equal(t, 1, counts["tool_execution_complete"])
 	assert.Equal(t, 1, counts["assistant_message"])
 	matrixAssertArchivedFramesIntact(t, events)
+	archivedText := ""
+	for _, ev := range events {
+		archivedText += ev.Text + " " + ev.Error + " "
+		assert.NotContains(t, ev.Text, matrixScenario6RedactionSecret)
+		assert.NotContains(t, ev.Error, matrixScenario6RedactionSecret)
+	}
+	assert.Contains(t, archivedText, redact.Placeholder, "the injected sentinel must be archived in redacted form")
+
+	fresh, err := blob.NewLocalStore(blobDir)
+	require.NoError(t, err)
+	freshEvents := matrixArchivedEvents(t, ctx, fresh, req.RunID, req.NodeAddr, req.Epoch)
+	assert.Equal(t, len(events), len(freshEvents), "a fresh reader over the same backing store must read the same archive")
 }
 
-func matrixScenario6LogEvents(t *testing.T, emitted []nibexecutor.Event) []runner.LogEvent {
+func matrixArchivedEvents(t *testing.T, ctx context.Context, store blob.Store, runID, nodeAddr string, epoch uint64) []runner.LogEvent {
 	t.Helper()
-	events := make([]runner.LogEvent, 0, len(emitted))
-	for _, item := range emitted {
-		var payload struct {
-			Kind        string `json:"kind"`
-			Text        string `json:"text"`
-			ToolCallID  string `json:"tool_call_id"`
-			ToolName    string `json:"tool_name"`
-			SessionRole string `json:"session_role"`
-			SessionID   string `json:"session_id"`
+	key := runner.NodeLogBlobKey(runID, nodeAddr, epoch)
+	require.Eventually(t, func() bool { _, statErr := store.Stat(ctx, key); return statErr == nil }, 10*time.Second, 20*time.Millisecond)
+	rc, _, err := store.Get(ctx, key, "")
+	require.NoError(t, err)
+	defer func() { _ = rc.Close() }()
+	raw, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	events := make([]runner.LogEvent, 0)
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
 		}
-		require.NoError(t, json.Unmarshal(item.Payload, &payload), "emitted harness event payload must be valid JSON")
-		kind := payload.Kind
-		if kind == "" {
-			kind = strings.TrimPrefix(item.Type, "harness.")
-		}
-		events = append(events, runner.LogEvent{
-			Kind:        kind,
-			Text:        payload.Text,
-			ToolCallID:  payload.ToolCallID,
-			ToolName:    payload.ToolName,
-			SessionRole: payload.SessionRole,
-			SessionID:   payload.SessionID,
-		})
+		var ev runner.LogEvent
+		require.NoError(t, json.Unmarshal([]byte(line), &ev), "archived JSONL line must be valid JSON")
+		events = append(events, ev)
 	}
 	return events
 }

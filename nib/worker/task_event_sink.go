@@ -31,8 +31,11 @@ func (f *taskEventFanout) Emit(ctx context.Context, event executor.Event) error 
 	return firstErr
 }
 
-func newTaskRuntimeEventSink(w *TaskWorker, act *activeTask) executor.EventSink {
+func newTaskRuntimeEventSink(w *TaskWorker, act *activeTask, archive executor.EventSink) executor.EventSink {
 	var sinks []executor.EventSink
+	if archive != nil {
+		sinks = append(sinks, archive)
+	}
 	if w.opts.EventSink != nil {
 		sinks = append(sinks, w.opts.EventSink)
 	}
