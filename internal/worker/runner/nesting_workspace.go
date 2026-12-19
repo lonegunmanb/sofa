@@ -95,14 +95,6 @@ func (n *nestingWorkspace) WorkDir() string {
 	return n.workDir
 }
 
-// LedgerDir is the trusted repo that owns every verdict and published commit.
-func (n *nestingWorkspace) LedgerDir() string {
-	if n == nil {
-		return ""
-	}
-	return n.ledgerDir
-}
-
 // SyncWorktree mirrors the work worktree into the trusted repo. Every verdict and every checkpoint
 // must be preceded by a sync so the trusted repo -- not the corruptible work directory -- is the
 // state that gets judged and committed.

@@ -9,7 +9,7 @@ import (
 )
 
 func TestTaskBackedLifecycleIsDeterministicAndPure(t *testing.T) {
-	state := NewState()
+	state := State{}
 	candidate := mergetypes.CandidateTicket{
 		RequestID:     "t1",
 		RunID:         "r1",
@@ -82,7 +82,7 @@ func admittedState(t *testing.T) (State, mergetypes.CandidateTicket) {
 		MergeEpoch:    2,
 		TargetBranch:  "sofa/work/r1/merge.int",
 	}
-	state, admitted := NewState().Admit("t1", "r1", "task-1", 7, candidate, false, 100)
+	state, admitted := State{}.Admit("t1", "r1", "task-1", 7, candidate, false, 100)
 	if !admitted {
 		t.Fatal("ticket was not admitted")
 	}

@@ -50,7 +50,7 @@ func TestReminderAdapterUnregisterRechecksDurableState(t *testing.T) {
 		t.Helper()
 		env := actorrt.PersistedEnvelope[MergeCtrl, MergeDomain]{
 			Control: ctrl,
-			Domain:  NewMergeDomain(),
+			Domain:  MergeDomain{},
 		}
 		require.NoError(t, sm.Set(ctx, actorrt.KeyActorEnvelope, env))
 		require.NoError(t, sm.Save(ctx))

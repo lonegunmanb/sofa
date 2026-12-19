@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,9 +31,19 @@ func TestAsyncDeleteRunStateReachesSEP3415Wire(t *testing.T) {
 	}
 	f.backend.mu.Unlock()
 
-	// Prime the journal so the DELETING transition below has a predecessor to diff against.
+	// Capture the initial RUNNING baseline deterministically before changing the fixture: the
+	// observation worker processes queued run IDs in order, so once the sentinel's GetRunState
+	// has been entered the RUNNING observation has fully completed.
+	baseReads := f.backend.runStateReadCount()
 	require.NoError(t, f.srv.HandlePubSubEvent(ctx, run.DefaultRunEventsTopic,
 		[]byte(`{"run_id":"`+runID+`"}`)))
+	const barrierRunID = "run_async_delete_observer_barrier"
+	require.NoError(t, f.srv.HandlePubSubEvent(ctx, run.DefaultRunEventsTopic,
+		[]byte(`{"run_id":"`+barrierRunID+`"}`)))
+	require.Eventually(t, func() bool {
+		return f.backend.runStateReadCount() == baseReads+2
+	}, 5*time.Second, 10*time.Millisecond,
+		"the initial RUNNING observation must complete before the fixture changes")
 
 	poll := func(cursor string) map[string]any {
 		t.Helper()
@@ -55,7 +66,9 @@ func TestAsyncDeleteRunStateReachesSEP3415Wire(t *testing.T) {
 	setStatus := func(status run.RunStatus) {
 		t.Helper()
 		f.backend.mu.Lock()
-		f.backend.runState.Status = status
+		next := *f.backend.runState
+		next.Status = status
+		f.backend.runState = &next
 		f.backend.mu.Unlock()
 	}
 
@@ -76,14 +89,28 @@ func TestAsyncDeleteRunStateReachesSEP3415Wire(t *testing.T) {
 		return order, byStatus, fmt.Sprint(page["cursor"])
 	}
 
+	awaitStatus := func(cursor, want string) (map[string]map[string]any, string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			order, byStatus, next := statuses(cursor)
+			if len(order) == 1 && order[0] == want {
+				return byStatus, next
+			}
+			if time.Now().After(deadline) {
+				require.FailNow(t, "transition not observable over SEP-3415",
+					"want=%s got=%v", want, order)
+			}
+			<-time.After(10 * time.Millisecond)
+		}
+	}
+
 	// The actor's async delete publishes DELETING before it starts the background cleanup.
 	setStatus(run.RunStatusDeleting)
 	require.NoError(t, f.srv.HandlePubSubEvent(ctx, run.DefaultRunEventsTopic,
 		[]byte(`{"run_id":"`+runID+`"}`)))
 
-	order, byStatus, cursor := statuses(bootCursor)
-	require.Equal(t, []string{string(run.RunStatusDeleting)}, order,
-		"the DELETING transition must be observable over SEP-3415")
+	byStatus, cursor := awaitStatus(bootCursor, string(run.RunStatusDeleting))
 	assert.Equal(t, string(run.RunStatusRunning), fmt.Sprint(byStatus[string(run.RunStatusDeleting)]["prev_status"]))
 	assert.Equal(t, runID, fmt.Sprint(byStatus[string(run.RunStatusDeleting)]["run_id"]))
 
@@ -92,9 +119,7 @@ func TestAsyncDeleteRunStateReachesSEP3415Wire(t *testing.T) {
 	require.NoError(t, f.srv.HandlePubSubEvent(ctx, run.DefaultRunEventsTopic,
 		[]byte(`{"run_id":"`+runID+`"}`)))
 
-	order, byStatus, _ = statuses(cursor)
-	require.Equal(t, []string{string(run.RunStatusDeleted)}, order,
-		"the DELETED completion must be observable over SEP-3415")
+	byStatus, _ = awaitStatus(cursor, string(run.RunStatusDeleted))
 	assert.Equal(t, string(run.RunStatusDeleting), fmt.Sprint(byStatus[string(run.RunStatusDeleted)]["prev_status"]),
 		"the DELETED observation must diff against DELETING, not against RUNNING")
 	assert.Equal(t, "default", fmt.Sprint(byStatus[string(run.RunStatusDeleted)]["namespace"]))

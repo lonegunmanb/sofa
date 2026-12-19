@@ -21,7 +21,6 @@ import (
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
 	mergedomain "github.com/lonegunmanb/sofa/internal/actor/merge/domain"
 	"github.com/lonegunmanb/sofa/internal/git"
-	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/actor/relay"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
@@ -771,50 +770,4 @@ func (s *daprReminderScheduler) UnregisterSlotRetryReminder(ctx context.Context,
 		ActorID:   actorID,
 		Name:      reminderName,
 	})
-}
-
-// ClientStub provides a type-safe Dapr Actor client wrapper over MergeActor
-// populated via daprclient.Client.ImplActorClientStub.
-type ClientStub struct {
-	ActorID               string
-	EnqueueCandidate      func(context.Context, *mergetypes.EnqueueCandidateReq) (*mergetypes.EnqueueCandidateResp, error)
-	ReportCandidateResult func(context.Context, *runner.MergeOutcomeReport) (*mergetypes.ReportCandidateResultResp, error)
-	CancelByRun           func(context.Context, *mergetypes.CancelByRunReq) (*mergetypes.CancelByRunResp, error)
-	GetState              func(context.Context, *mergetypes.GetMergeStateReq) (*mergetypes.GetMergeStateResp, error)
-	Recover               func(context.Context, *mergetypes.RecoverReq) (*mergetypes.RecoverResp, error)
-}
-
-// Type implements actor.Client.
-func (c *ClientStub) Type() string { return ActorType }
-
-// ID implements actor.Client.
-func (c *ClientStub) ID() string { return c.ActorID }
-
-// NewClientStub constructs a ClientStub for actorID bound to client via ImplActorClientStub.
-func NewClientStub(actorID string, client daprclient.Client) *ClientStub {
-	stub := &ClientStub{ActorID: actorID}
-	if client != nil {
-		client.ImplActorClientStub(stub)
-	}
-	return stub
-}
-
-// NewClientStubForTarget resolves the deterministic actor id of a merge target and
-// binds a stub to it.
-func NewClientStubForTarget(repoURL, effectiveTargetBranch string, client daprclient.Client) (*ClientStub, error) {
-	actorID, err := mergetypes.MergeActorID(repoURL, effectiveTargetBranch)
-	if err != nil {
-		return nil, err
-	}
-	return NewClientStub(actorID, client), nil
-}
-
-// ActorIDForTarget exposes the deterministic actor id of one merge target.
-func ActorIDForTarget(repoURL, effectiveTargetBranch string) (string, error) {
-	return mergetypes.MergeActorID(repoURL, effectiveTargetBranch)
-}
-
-// TargetBranchForNode resolves the managed target branch of a merge node.
-func TargetBranchForNode(runID, mergeNodeCanonicalAddr string) (string, error) {
-	return mergetypes.EffectiveTargetBranch(runID, mergeNodeCanonicalAddr)
 }

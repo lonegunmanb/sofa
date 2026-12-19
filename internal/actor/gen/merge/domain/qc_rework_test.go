@@ -41,7 +41,7 @@ func admittedAt(nanos int64) State {
 		MergeEpoch:    2,
 		TargetBranch:  "sofa/work/r1/merge.int",
 	}
-	state, _ := NewState().Admit("t1", "r1", "task-1", 7, candidate, false, nanos)
+	state, _ := State{}.Admit("t1", "r1", "task-1", 7, candidate, false, nanos)
 	state, _ = state.BeginSubmit("t1", nanos)
 	return state
 }
@@ -125,7 +125,7 @@ func TestCancelTaskMissingHonorsSevenDayCutoff(t *testing.T) {
 
 func TestBeginSubmitUsesLatestCompletedSameEpochIntegrationBase(t *testing.T) {
 	t.Parallel()
-	state := NewState()
+	state := State{}
 	first := mergetypes.CandidateTicket{
 		RequestID:     "t1",
 		RunID:         "r1",
