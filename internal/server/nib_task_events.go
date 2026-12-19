@@ -776,6 +776,7 @@ func (s *Server) projectNibNodeLogs(
 		return nibNodeLogPage{}, err != nil, err
 	}
 	events := query.Events
+	s.persistNibQCVerdictEvents(ctx, events, runID, canonical)
 	hasEpoch := epoch == 0 || len(events) > 0
 	events, filtered := trimTaskEventTail(events, tailLines)
 	page := nibNodeLogPage{

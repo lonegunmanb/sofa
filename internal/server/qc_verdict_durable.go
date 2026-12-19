@@ -35,7 +35,16 @@ func durableQCVerdictKey(runID, nodeAddr string) string {
 }
 
 func (s *Server) readDurableQCVerdictRecords(ctx context.Context, runID, nodeAddr string) []durableQCVerdictRecord {
-	if s == nil || s.cfg.BlobStore == nil || ctx == nil {
+	if s == nil || ctx == nil {
+		return nil
+	}
+	s.qcVerdictPersistMu.Lock()
+	defer s.qcVerdictPersistMu.Unlock()
+	return s.readDurableQCVerdictRecordsLocked(ctx, runID, nodeAddr)
+}
+
+func (s *Server) readDurableQCVerdictRecordsLocked(ctx context.Context, runID, nodeAddr string) []durableQCVerdictRecord {
+	if s.cfg.BlobStore == nil {
 		return nil
 	}
 	rc, _, err := s.cfg.BlobStore.Get(ctx, durableQCVerdictKey(runID, nodeAddr), "")
@@ -59,10 +68,13 @@ func (s *Server) persistDurableQCVerdictRecord(ctx context.Context, record durab
 	}
 	s.qcVerdictPersistMu.Lock()
 	defer s.qcVerdictPersistMu.Unlock()
-	records := s.readDurableQCVerdictRecords(ctx, record.RunID, record.NodeAddr)
+	records := s.readDurableQCVerdictRecordsLocked(ctx, record.RunID, record.NodeAddr)
 	replaced := false
 	for index := range records {
 		if records[index].Epoch == record.Epoch && records[index].Round == record.Round {
+			if records[index].EventID == record.EventID && sameQCVerdictSummary(records[index].Summary, record.Summary) {
+				return
+			}
 			records[index] = record
 			replaced = true
 			break
@@ -84,6 +96,28 @@ func (s *Server) persistDurableQCVerdictRecord(ctx context.Context, record durab
 	_, _ = s.cfg.BlobStore.Put(ctx, durableQCVerdictKey(record.RunID, record.NodeAddr), bytes.NewReader(encoded), "")
 }
 
+func sameQCVerdictSummary(a, b runner.QCRoundVerdictSummary) bool {
+	left, err := json.Marshal(a)
+	if err != nil {
+		return false
+	}
+	right, err := json.Marshal(b)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(left, right)
+}
+
+// persistNibQCVerdictEvents archives every QC verdict found in a fenced Nib event page.
+func (s *Server) persistNibQCVerdictEvents(ctx context.Context, events []task.TaskEvent, fallbackRunID, fallbackNodeAddr string) {
+	for _, event := range events {
+		if taskEventToDaemonLog(event).Kind != runner.QCVerdictSummaryKind {
+			continue
+		}
+		s.persistNibQCVerdictEvent(ctx, event, fallbackRunID, fallbackNodeAddr)
+	}
+}
+
 // persistNibQCVerdictEvent archives an accepted, scoped Nib verdict independently of the bounded
 // task event window and the MCP event journal. Fallback identifiers let projection backfill
 // records from fenced Nib history even when the task event itself omits run/node metadata.
@@ -103,9 +137,9 @@ func (s *Server) persistNibQCVerdictEvent(ctx context.Context, event task.TaskEv
 	if runID == "" {
 		runID = strings.TrimSpace(fallbackRunID)
 	}
-	nodeAddr := strings.TrimSpace(fallbackNodeAddr)
+	nodeAddr := strings.TrimSpace(logEvent.NodeAddr)
 	if nodeAddr == "" {
-		nodeAddr = strings.TrimSpace(logEvent.NodeAddr)
+		nodeAddr = strings.TrimSpace(fallbackNodeAddr)
 	}
 	if runID == "" || nodeAddr == "" {
 		return

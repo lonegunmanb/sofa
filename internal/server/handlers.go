@@ -1366,7 +1366,7 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 			originalAddr = canonical
 		}
 		detail.QCVerdicts = s.projectNodeQCVerdictsForNode(
-			r.Context(), runID, canonical, originalAddr, sum, detail.CurrentEpoch,
+			r.Context(), runID, canonical, originalAddr, &summary, detail.CurrentEpoch,
 		)
 	}
 

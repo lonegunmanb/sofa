@@ -61,12 +61,34 @@ func (s *Server) projectNodeQCVerdictsForNode(
 	if s == nil {
 		return nil
 	}
-	seen := s.collectShardQCVerdicts(ctx, runID, nodeAddr, currentEpoch)
-	s.collectNibHistoryQCVerdicts(ctx, seen, runID, nodeAddr, originalAddr, sum)
+	history := make(map[projectedQCVerdictKey]runnerpkg.QCRoundVerdictSummary)
+	s.collectNibHistoryQCVerdicts(ctx, history, runID, nodeAddr, originalAddr, sum)
+	durable := make(map[projectedQCVerdictKey]runnerpkg.QCRoundVerdictSummary)
 	for _, addr := range uniqueQCVerdictAddrs(nodeAddr, originalAddr) {
 		for key, summary := range s.collectDurableQCVerdicts(ctx, runID, addr) {
-			seen[key] = summary
+			durable[key] = summary
 		}
+	}
+	maxEpoch := currentEpoch
+	if sum != nil && sum.CurrentEpoch > maxEpoch {
+		maxEpoch = sum.CurrentEpoch
+	}
+	for key := range history {
+		if key.epoch > maxEpoch {
+			maxEpoch = key.epoch
+		}
+	}
+	for key := range durable {
+		if key.epoch > maxEpoch {
+			maxEpoch = key.epoch
+		}
+	}
+	seen := s.collectShardQCVerdicts(ctx, runID, nodeAddr, maxEpoch)
+	for key, summary := range history {
+		seen[key] = summary
+	}
+	for key, summary := range durable {
+		seen[key] = summary
 	}
 	return sortProjectedQCVerdicts(seen)
 }
